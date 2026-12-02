@@ -71,7 +71,8 @@ A fix ships as a new release that carries a new version of each affected runtime
   release's pack against the SHA-256 values pinned in `model.lock.json`. Do not change the lock, or point a site file at a model
   folder, to load files from a source you do not trust.
 - **Release assets.** A release's bundles, engine binaries and approvals are tied together by hashes, and the approval's own hash
-  is recorded in this repository's git tree at the release tag. How to check both is in the
+  is recorded in this repository's git tree at the release tag. Once releases carry them, each asset also has a signed
+  attestation that ties it to the reviewed release commit (not to how it was built). How to check all of this is in the
   [operator security notes](docs/SECURITY_NOTES.md), section "Verify what you download".
 
 ## What this repository's pipeline protects

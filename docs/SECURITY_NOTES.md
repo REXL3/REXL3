@@ -110,18 +110,30 @@ have=$(sha256sum "$APPROVAL" | cut -d' ' -f1)
 of each engine binary. The user guide (section 4.3) and the README's install steps compare them; run those checks after step 1,
 so that the hashes you compare against are the ones the repository recorded.
 
-**3. Check the build provenance attestation.**
+**3. Check the release attestation.**
 
-> **Pending.** This step describes build-provenance attestations that the release workflow is being changed to produce for
-> v0.1.4. It applies only to releases whose notes say their assets are attested; until that change has landed and a release
-> carries attestations, steps 1 and 2 are the check.
+> **Pending.** This step depends on a change that is still under review: a maintainer-run workflow on `main`,
+> `attest-release.yml`, that signs an attestation for every asset of a published release. It applies only to releases whose
+> notes say their assets are attested; until then, steps 1 and 2 are the check.
 
-With the GitHub CLI (version 2.49 or later, signed in), for each downloaded asset:
+With the GitHub CLI 2.51.0 or later (Ubuntu 24.04's own `gh` 2.45 has no `attestation` command; install a current release from
+cli.github.com), for each downloaded asset:
 
 ```bash
-gh attestation verify "$BUNDLE" --repo REXL3/REXL3
-gh attestation verify "$APPROVAL" --repo REXL3/REXL3
+gh attestation verify "$BUNDLE" -R REXL3/REXL3 \
+  --signer-workflow REXL3/REXL3/.github/workflows/attest-release.yml \
+  --source-ref refs/heads/main --deny-self-hosted-runners
 ```
 
-The command succeeds only when GitHub holds a signed statement that this repository's release workflow built or published that
-exact file. A failure means the file did not come from that workflow: stop.
+Repeat it for the approval and each engine binary. Keep `--signer-workflow` and `--source-ref`: without them an attestation made
+by any other workflow or branch of this repository would also pass.
+
+What a passing check proves: that workflow, run from `main` on a GitHub-hosted runner, found these exact bytes on the published,
+immutable release and matched each one to the SHA-256 that the reviewed release commit names for it. What it does not prove: how
+the bytes were built. The engine binaries and archives are built and sealed on maintainer-operated GB10 machines, not on a
+GitHub runner, so the attestation ties a file to the reviewed release, not to a build. A failure means the file is not the one
+that release names: stop.
+
+A complement that also works for releases from before attestations (GitHub CLI 2.75.0 or later) is GitHub's own immutable-release
+attestation: `gh release verify-asset "$TAG" "$BUNDLE" -R REXL3/REXL3`. It proves the file is an asset of that release, not which
+commit named it.

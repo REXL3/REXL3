@@ -468,6 +468,7 @@ launcher prints an error **token** in capitals; the table lists the common ones 
 | `MODEL_DOWNLOAD_APPROVAL_REQUIRED` | The model is missing and you did not consent | Review the size, then add `--accept-model-download` |
 | `INSUFFICIENT_MODEL_DISK` | Not enough free disk for the remaining download | Free space, then rerun `setup`; partial files already count |
 | `MODEL_DOWNLOAD_FAILED` | Network or access problem | Restore access, rerun `setup`: it resumes at the same pin |
+| `MODEL_REVISION_NOT_FOUND` (v0.1.4 bundles), or `MODEL_DOWNLOAD_FAILED` at the same file on every retry | The pack's Hugging Face repository no longer has the revision the lock pins | Do not edit the lock. Follow 8.1 |
 | `MODEL_INTEGRITY`, hash or fingerprint mismatch | Corrupt or changed model files | Stop. Do not edit hashes. Keep the evidence and report it |
 | `PORT_OCCUPIED_OR_UNAVAILABLE`, `GPU_LOCK_BUSY`, `GPU_BUSY_OR_IDLE_PROBE_FAILED` | Another process owns the port or GPU | Stop that workload yourself; the launcher never kills others |
 | `READINESS_TIMEOUT` or a smoke failure | The server did not become healthy in time | Run `logs --no-follow` and `diagnostics`; let cleanup finish; report |
@@ -475,6 +476,64 @@ launcher prints an error **token** in capitals; the table lists the common ones 
 | `finish_reason: length` or empty `content` | Output budget used up, often by thinking | Raise `max_tokens` or lower reasoning effort (5.3) |
 | HTTP 400 on an unfamiliar field | An unsupported request field (5.10) | Read `error.message` and remove the field |
 | The client cannot connect | Wrong host or port, or the server is not ready | Check `status`, `/health/ready`, and the profile's port; a single-node server is loopback-only, a two-node server listens on the leader's address |
+
+
+### 8.1 The locked model revision is gone
+
+A recipe downloads each pack at the exact commit its `model.lock.json` pins. If the pack's repository on
+Hugging Face is rewritten later, that commit disappears and every fresh `setup` fails: bundles from
+v0.1.4 stop with `MODEL_REVISION_NOT_FOUND`, which names the repository and revision; earlier bundles
+stop with `MODEL_DOWNLOAD_FAILED` at the same file on every retry. To tell the two apart on an earlier
+bundle, ask the Hub for the locked revision (anonymous; `404` means the revision is gone):
+
+```bash
+python3 -c 'import json;[print(p["repo"], p["revision"]) for p in json.load(open("model.lock.json"))["packs"].values()]' |
+  while read -r repo rev; do
+    echo "$repo $rev $(curl -s -o /dev/null -w '%{http_code}' "https://huggingface.co/api/models/$repo/revision/$rev")"
+  done
+```
+
+The lock is still right and must not be edited: the launcher checks every file's size and SHA-256
+against it, whichever revision the files came from. The manual route:
+
+1. **Find the revision to use.** The maintainers name a revision that holds the same files in the
+   model's pack sheet under [docs/packs/](packs/README.md), the runtime's `KNOWN_ISSUES.md` or the
+   release notes. If none is named, report the runtime id, repository and revision (section 11). Any
+   other revision works only if every locked file in it is byte-identical; `setup` refuses anything
+   else.
+2. **Download only the locked files** of that pack's role (`target`, or `draft` for a draft pack) with
+   the runtime's own Hugging Face client (`./launch.sh --yes install-deps` installs it), from the
+   extracted bundle directory:
+
+   ```bash
+   umask 022                          # setup refuses directories that others can write
+   ROLE=target                        # the role whose revision is gone
+   REV=REPLACE_WITH_THE_NAMED_REVISION
+   MODEL_DIR=REPLACE_WITH_AN_ABSOLUTE_DIRECTORY  # see step 3 for where
+   export RUNTIME_ID=$(python3 -c 'import json;print(json.load(open("profile.json"))["runtime_id"])')
+   REPO=$(python3 -c 'import json,sys;print(json.load(open("model.lock.json"))["packs"][sys.argv[1]]["repo"])' "$ROLE")
+   HF=$(python3 -c 'import json,os;d=os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share");print(json.load(open(os.path.join(d,"rexl3",os.environ["RUNTIME_ID"],"python-environment.json")))["hf"])')
+   python3 -c 'import json,sys;print("\n".join(json.load(open("model.lock.json"))["packs"][sys.argv[1]]["files"]))' "$ROLE" |
+     xargs -d '\n' "$HF" download "$REPO" --revision "$REV" --local-dir "$MODEL_DIR"
+   ```
+
+   Downloads without a token are rate-limited; the client reads `HF_TOKEN` from the environment. Never
+   put a token on a command line or in a site file.
+3. **Point the runtime at the files**, depending on the profile:
+   - *A single-node profile whose `site_fields` include `model_dir`:* any directory you own. Write a
+     site file `{"model_dir": "<MODEL_DIR>"}` (the bundle's `docs/SETUP.md` shows how), then
+     `./launch.sh --yes setup --site <site>` verifies the copy read-only and downloads nothing. Use the
+     same `--site` for `verify`, `start`, `status`, `logs` and `stop`.
+   - *A two-node profile:* its site names a `model_dir` for each rank. Put the same files in each
+     rank's `model_dir`.
+   - *A profile without `model_dir` (one with a draft pack):* set `MODEL_DIR` in step 2 to the
+     directory the launcher reads for the **locked** revision,
+     `${XDG_DATA_HOME:-$HOME/.local/share}/rexl3/<runtime-id>/models/<role>/<locked revision>`, then run
+     `./launch.sh --yes setup --accept-model-download`. It hashes the files already there and
+     downloads only what is still missing.
+
+A later version of the recipe normally pins the new revision directly. The DeepSeek-V4.1 pack sheets
+show this route for their version 1 trees.
 
 ## 9. Security and privacy
 

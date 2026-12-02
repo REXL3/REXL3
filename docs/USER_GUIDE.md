@@ -139,7 +139,7 @@ APPROVAL=$(ls "$DL"/*-approval.json); BUNDLE=$(ls "$DL"/*-bundle.tar.gz)
 ```
 
 Without the `-p` patterns, `gh release download` fetches every model's assets. The `bundle.archive`
-field inside the approval is the archive's name in the development release, not the asset's name on
+field inside the approval is the archive's name when the bundle was built, not the asset's name on
 this release, so never use it to find the downloaded file.
 
 ### 4.3 Verify before you extract
@@ -355,7 +355,8 @@ it sent `enable_thinking: true`, the reasoning comes back in `reasoning_content`
 against `max_tokens`. With thinking turned off, this model still writes reasoning text and a stray
 `</think>` into the answer (a known issue of the recipe), so leave it on. In v0.1.1 and v0.1.2 the same
 recipe does not think unless asked. GLM-5.3-Flash always thinks: `enable_thinking: false` has no effect,
-and the response says so in the `X-Rexl3-Note` header.
+and the response says so in the `X-Rexl3-Note` header. To lower its thinking, send
+`chat_template_kwargs: {"reasoning_effort": "low"}`.
 
 Thinking uses context and time: a long thought plus a long answer must fit `max_model_len`.
 
@@ -577,7 +578,7 @@ tracked belongs in an issue. A report needs:
    `finish_reason`.
 6. What you checked and what you could not check on your machine.
 
-If you are proposing a fix, new feature, drafter binding, kernel speedup, or runtime improvement rather than reporting a failure, use the **Tester finding, fix, or feature proof** template (`.github/ISSUE_TEMPLATE/tester-fix-or-improvement.yml`, title prefix `[finding] `). **Do not open bare feature requests:** build your change against this repository's engine source tree (`crates/`, `Cargo.toml`, `SOURCE_BUILD.md`), validate it on your own setup at the profile's full context window (`--max-model-len` in its sealed `profile.json`: 262,144, 524,288 or 1,048,576 depending on the profile), and include the complete `git diff` plus measured before/after validation evidence so the maintainers can test it in `REXL3/REXL3-dev` and promote it to `REXL3/REXL3`.
+If you are proposing a fix, new feature, drafter binding, kernel speedup, or runtime improvement rather than reporting a failure, use the **Tester finding, fix, or feature proof** template (`.github/ISSUE_TEMPLATE/tester-fix-or-improvement.yml`, title prefix `[finding] `). **Do not open bare feature requests:** build your change against this repository's engine source tree (`crates/`, `Cargo.toml`, `SOURCE_BUILD.md`), validate it on your own setup at the profile's full context window (`--max-model-len` in its sealed `profile.json`: 262,144, 524,288 or 1,048,576 depending on the profile), and include the complete `git diff` plus measured before/after validation evidence so the maintainers can test it and promote it into a release.
 
 Do not include raw logs, prompts or responses you do not want shared, credentials, or SSH keys. For a
 security problem follow [SECURITY](../SECURITY.md) instead: never an issue and never a chat channel.

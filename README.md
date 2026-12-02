@@ -18,10 +18,10 @@ This repository is the **production** repository. It holds:
 - the stdlib-Python verifier and promotion tools in `tools/`;
 - the AGPL-3.0 corresponding source of the engine release (`crates/`, `third_party/`, `testdata/`, `Cargo.toml`,
   `Cargo.lock`, `rust-toolchain.toml`, `SOURCE_BUILD.md`, `SOURCE_IDENTITY.json`), a snapshot of the
-  development repository at the release's engine commit.
+  engine source at the release's engine commit.
 
-Engine development, model validation and sealing happen in the development repository,
-`REXL3/REXL3-dev`; the engine source here is a snapshot of it, `SOURCE_BUILD.md` says how to build it,
+Engine development, model validation and sealing happen before a release reaches this repository;
+the engine source here is a snapshot taken at the release's engine commit, `SOURCE_BUILD.md` says how to build it,
 and [docs/REPRODUCIBLE_BUILDS.md](docs/REPRODUCIBLE_BUILDS.md) says what must match for two builds to
 give the same binaries.
 Rules for contributing are in
@@ -133,7 +133,7 @@ install a released recipe from the release's assets, never from a development ch
 A release holds the assets of **every** model in it. Each model has an approval record named
 `<runtime-id>-v<N>-approval.json` and a runnable bundle named `<runtime-id>-v<N>-bundle.tar.gz`, plus
 source archives you do not need to run it. Download only your model's two files. The
-`bundle.archive` field inside the approval is the archive's name in the development release, not the
+`bundle.archive` field inside the approval is the archive's name when the bundle was built, not the
 release asset's name, so never use it to find the file. The steps:
 
 ```bash
@@ -247,7 +247,7 @@ earlier digest of a version keep verifying); an unlisted version or digest is re
 ## Run your own model or recipe (advanced)
 
 Advanced users can point the engine at their own model directory or pack with the server binary
-`rexl3-serve` (built from the dev repository), e.g.:
+`rexl3-serve` (built from this repository's engine source, see `SOURCE_BUILD.md`), e.g.:
 
 ```bash
 rexl3-serve --model <model-dir> [--draft <draft-dir>] --host 127.0.0.1 --port 8889 \
@@ -263,12 +263,12 @@ rexl3-serve --model <model-dir> [--draft <draft-dir>] --host 127.0.0.1 --port 88
   default.
 - **Your own profile:** a runtime profile is a JSON file (`rexl3.runtime-profile.v1`) that pins argv,
   environment, capabilities and the model lock. Writing a new profile and getting it sealed is the
-  promotion path described in this repository's [docs/PROMOTION.md](docs/PROMOTION.md) and the dev
-  repository's `CONTRIBUTING.md`.
+  promotion path described in this repository's [docs/PROMOTION.md](docs/PROMOTION.md) and
+  [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Engine features
 
-All details below are read from the engine's source on dev main.
+All details below are read from the engine source in this repository (`crates/`).
 
 ### OpenAI-compatible API
 
@@ -413,7 +413,7 @@ Always use the structured templates in `.github/ISSUE_TEMPLATE/` (including when
   own setup at the profile's full context window (`--max-model-len` in its sealed `profile.json`:
   262,144, 524,288 or 1,048,576 depending on the profile)**,
   together with exactness checks (`drafted == serial`) and measured before/after numbers so the
-  maintainers can test it in `REXL3/REXL3-dev`, validate it, and promote it to `REXL3/REXL3`.
+  maintainers can test it, validate it, and promote it into a release.
 
 Issues are public: anyone can read them, and only invited testers and the maintainers can open or
 comment on them. Testers submit code as a `git diff` in an issue and do not open pull requests. Never paste raw logs, prompts, credentials or tokens. Report a security problem via [SECURITY.md](SECURITY.md), never as an issue.
@@ -426,7 +426,6 @@ and that repository's own licence governs the weights. Third-party notices are i
 `THIRD_PARTY_NOTICES.md` and `sbom/`.
 
 Binaries in a release archive are built from the source commit recorded in the recipe's approval
-record (`approval.json` in the sealed tree, `<runtime-id>-v<N>-approval.json` on the release), in the
-dev repository. The same Corresponding Source is in this repository (`SOURCE_BUILD.md`,
+record (`approval.json` in the sealed tree, `<runtime-id>-v<N>-approval.json` on the release). The same Corresponding Source is in this repository (`SOURCE_BUILD.md`,
 `SOURCE_IDENTITY.json`) and is attached to each release as an asset; anyone who receives a binary and
 needs its Corresponding Source can also ask the maintainers.

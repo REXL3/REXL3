@@ -2,9 +2,9 @@
 
 ## Reporting a vulnerability
 
-Report a vulnerability **privately**. Use GitHub's private vulnerability reporting: open this repository's **Security** tab and
-choose **Report a vulnerability**. If you cannot use it, write to **[TO BE SET BY THE MAINTAINERS: security contact address]**.
-Do not open a public issue, pull request or discussion for it, and do not post a proof of concept in public.
+Report a vulnerability **privately**, through GitHub's private vulnerability reporting: open this repository's **Security** tab
+and choose **Report a vulnerability**. This is the only channel. Do not open a public issue, pull request or discussion for it,
+and do not post a proof of concept in public.
 
 Say which release and runtime you used (the release tag `v<X.Y.Z>`, the `runtime_id` and its version `v<N>`; `rexl3-serve
 --version` prints the engine version and commit), the profile, what you did and what happened.
@@ -24,8 +24,7 @@ In scope:
 
 ## What to expect
 
-- An acknowledgement within **[TO BE SET BY THE MAINTAINERS: N] working days** and an assessment within **[TO BE SET BY THE
-  MAINTAINERS: M] working days**, through the channel you used.
+- An acknowledgement within **5 working days** and an assessment within **10 working days**, in the private report.
 - A fix is made in the development repository first and ships in the next release; a critical fix may ship sooner as a patch
   release. A released version is never edited in place. The release notes and `CHANGELOG.md` name the fix and credit you unless
   you ask otherwise.

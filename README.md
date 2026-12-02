@@ -415,8 +415,11 @@ Always use the structured templates in `.github/ISSUE_TEMPLATE/` (including when
   together with exactness checks (`drafted == serial`) and measured before/after numbers so the
   maintainers can test it, validate it, and promote it into a release.
 
-Issues are public: anyone can read them, and only invited testers and the maintainers can open or
-comment on them. Testers submit code as a `git diff` in an issue and do not open pull requests. Never paste raw logs, prompts, credentials or tokens. Report a security problem via [SECURITY.md](SECURITY.md), never as an issue.
+Issues are public: anyone can read them and anyone can open one. If you only need to report a failure,
+use the short **Bug report** form (`.github/ISSUE_TEMPLATE/bug-report.yml`, `[bug] `): the release tag, the
+runtime id and profile, what happened, the steps, and the output of `./launch.sh diagnostics`. Questions,
+help with a setup, and ideas without a tested patch go to
+[Discussions](https://github.com/REXL3/REXL3/discussions). Testers submit code as a `git diff` in an issue and do not open pull requests. Never paste raw logs, prompts, credentials or tokens. Report a security problem via [SECURITY.md](SECURITY.md), never as an issue.
 
 ## Licence and corresponding source
 

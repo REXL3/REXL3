@@ -1,0 +1,3 @@
+## New features and improvements
+
+- A daily read-only check, `pack-revisions`, confirms that every pack revision a runtime on `main` pins still exists on Hugging Face, with every locked file at its locked size and, for the large files, its SHA-256. It checks anonymously, as an install does, and names the runtime, pack and revision of any pin that stops resolving, so a rewritten pack repository is caught before a fresh install fails (#128, reported by @Blackwellboy). The two sealed DeepSeek-V4.1 version 1 trees, whose pinned revision is gone, pass only through a reviewed record that the revision their pack sheets name still holds the same files.

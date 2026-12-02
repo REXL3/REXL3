@@ -11,8 +11,8 @@ pack, the serving profile and every file in the tree.
 
 This repository is the **production** repository. It holds:
 
-- the sealed recipe trees under `runtimes/<family>/<model>/`, each produced by the dev repository's
-  approval and promotion tooling and never edited by hand;
+- the sealed recipe trees under `runtimes/<family>/<model>/`, each produced by the maintainers'
+  approval and promotion tooling ([docs/PROMOTION.md](docs/PROMOTION.md)) and never edited by hand;
 - the policy that decides which trees production accepts (`runtimes/templates/APPROVED.json` and
   `runtimes/templates/APPROVALS.json`);
 - the stdlib-Python verifier and promotion tools in `tools/`;
@@ -114,7 +114,7 @@ per runtime. Versioning is SemVer 0.x; the first release is **v0.1.0**.
   only after every in-scope model PR has been validated and merged. No model gets its own release or
   release candidate; a later release may add a single newly validated model as a new version only
   after v0.1.0 is released.
-- Every model in a release is either sealed on the dev freeze commit, or carries forward a previously
+- Every model in a release is either sealed on the release's freeze commit, or carries forward a previously
   sealed approval whose newer engine commits do not touch its scope, or re-seals on the new engine
   build with carried gate receipts; the freeze exists only so the whole group is validated on one
   engine build, and is never a release per model.
@@ -374,8 +374,8 @@ Every released model must deliver, and prove at its real context and slot count:
 Every PR to `main` must pass four required checks, each of which always reports (job-level conditions
 that succeed as a no-op; never workflow-level path or branch filters):
 
-- `verify` — the production gate: from the protected base revision, it downloads the authenticated dev
-  release assets for newly added or changed candidate trees (`tools/fetch_dev_assets.py`, diff-scoped against
+- `verify` — the production gate: from the protected base revision, it downloads the authenticated seal
+  assets (approvals and archives) for newly added or changed candidate trees (`tools/fetch_dev_assets.py`, diff-scoped against
   `main` with 4-worker concurrency; full sweep on `main` pushes), verifies every tree, `MODEL.json`, `LATEST`,
   and immutable/append-only registry anchor under `runtimes/templates/APPROVALS.json` +
   `runtimes/templates/approvals/<family>/<model>.json` (`tools/verify_runtime_tree.py`), and runs the unit tests.

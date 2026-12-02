@@ -1,0 +1,33 @@
+name: pack-revisions
+# Not required: scheduled daily + manual, read-only. Every pack revision a runtime tree on main pins
+# (runtimes/**/model.lock.json, sealed and current) must still resolve on Hugging Face at that exact
+# commit, with every locked file listed at its locked size and, where the Hub reports one, its SHA-256.
+# Anonymous, like a user's install. A sealed pin whose files the maintainers found byte-identical at a
+# later commit passes only through its reviewed record in .github/pack-revision-successors.json. The job
+# fails loudly naming the runtime, the pack and the revision; it never writes anything.
+on:
+  schedule:
+    - cron: '41 11 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: pack-revisions
+jobs:
+  pack-revisions:
+    name: pack-revisions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out main (locks and the reviewed successor records)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          path: repo
+          persist-credentials: false
+      - name: Check every pinned pack revision on Hugging Face
+        run: |
+          set -uo pipefail
+          python3 -B -E -s repo/tools/ci_pack_revisions.py \
+            --root repo \
+            --successors repo/.github/pack-revision-successors.json

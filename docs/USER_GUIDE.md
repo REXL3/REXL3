@@ -26,8 +26,8 @@ then keep the recipe's `KNOWN_ISSUES.md` beside you.
 | [SECURITY](../SECURITY.md) | Reporting a vulnerability, the threat model | Security |
 
 If this guide and the bundle disagree, follow the bundle and tell the maintainers (section 11).
-The examples in this guide download with the GitHub CLI (`gh`); the bundle's own examples use `curl`
-against the public release URL.
+The examples in this guide download with `curl` over HTTPS from the public release; they need no
+GitHub account, login or GitHub CLI.
 
 Conventions: commands are for Bash on the GB10 host unless said otherwise. `$TAG` is a release tag
 such as `v0.1.1`. A line starting with `#` inside a code block is a comment.
@@ -44,7 +44,7 @@ such as `v0.1.1`. A line starting with `#` inside a code block is a comment.
 | Privileges | A normal user with `sudo` available **for system packages only**. Never run `./launch.sh start` or the whole launcher as root; it refuses. |
 | System services | systemd 255 or newer with cgroup v2 and a working login user manager (the installer checks). |
 | Network | Outbound HTTPS to GitHub (the release) and Hugging Face (the model), and to the Ubuntu and NVIDIA package repositories. |
-| GitHub access | The repository and its releases are public. The examples here use the GitHub CLI, `gh`, logged in (`gh auth login`, then `gh auth status`). Opening or commenting on an issue needs a tester invitation (section 11). |
+| GitHub access | None to install: the repository and its releases are public, and the examples here download with `curl`, `python3` and coreutils, which Ubuntu 24.04 has. Opening or commenting on an issue needs a tester invitation (section 11). |
 | Time | Plan for the model download (size is in the recipe docs) and a first start that verifies every model file. The launcher gives no fixed start-up time because it depends on disk and network. |
 
 ### 2.2 What the launcher will and will not do
@@ -64,30 +64,43 @@ such as `v0.1.1`. A line starting with `#` inside a code block is a comment.
 
 ## 3. Quick start
 
-For a single-node recipe:
+For a single-node recipe, paste this block whole. It runs in a subshell: the first failed check
+(`sha256sum` prints `FAILED`) stops it without closing your terminal, and nothing is placed in the
+install directory until every check has passed. Sections 4.2 to 4.4 explain each step.
 
 ```bash
-TAG=v0.1.1                        # the exact release tag from the GitHub releases page
-RUNTIME_ID=<runtime-id>           # the prefix of your model's asset names (section 4.2)
+TAG=v0.1.3
+RUNTIME_ID=<runtime-id>                  # from the model table, e.g. qwen38-27b-dflash2-exl3-4.00
+( set -euo pipefail                      # a subshell: a failed check stops it here, not your shell
+BASE="https://github.com/REXL3/REXL3/releases/download/$TAG"
+DEST="$HOME/rexl3/$TAG/$RUNTIME_ID"; test ! -e "$DEST"   # install each version into a new directory
+get() { curl -fsSL --proto '=https' --proto-redir '=https' -o "$2" "$1"; }
+DL=$(mktemp -d "$HOME/rexl3-dl.XXXXXX"); cd "$DL"; echo "downloads kept in $DL"
+# 1. The release manifest at the tag names your model's version and its approval's SHA-256
+get "https://raw.githubusercontent.com/REXL3/REXL3/$TAG/releases/$TAG/manifest.json" manifest.json
+PICK=$(python3 -I -c 'import json,sys
+[m] = [m for m in json.load(open(sys.argv[1]))["models"] if m["runtime_id"] == sys.argv[2]]
+print(m["version"], m["approval_sha256"])' manifest.json "$RUNTIME_ID")
+read -r N SHA <<<"$PICK"
+get "$BASE/$RUNTIME_ID-$N-approval.json" approval.json
+echo "$SHA  approval.json" | sha256sum -c -
+# 2. The bundle's SHA-256 must equal bundle.sha256 in the approval, before anything is extracted
+get "$BASE/$RUNTIME_ID-$N-bundle.tar.gz" bundle.tar.gz
+python3 -I -c 'import json,sys;print(json.load(open(sys.argv[1]))["bundle"]["sha256"]+"  bundle.tar.gz")' approval.json | sha256sum -c -
+# 3. Each engine binary the approval names (the bundle ships without bin/), checked the same way
+python3 -I -c 'import json,sys
+for p, i in json.load(open(sys.argv[1]))["engine_binaries"].items(): print(i["asset"], i["sha256"], p)' approval.json > binaries.txt
+while read -r asset sha path; do get "$BASE/$asset" "$asset"; echo "$sha  $asset" | sha256sum -c -; done < binaries.txt
+# 4. Extract, place each binary at its path with mode 0755, then move the tree into place
+mkdir tree; tar -xzf bundle.tar.gz -C tree
+while read -r asset sha path; do install -D -m 0755 "$asset" "tree/$path"; done < binaries.txt
+mkdir -p "$(dirname "$DEST")"; mv -T tree "$DEST"; echo "INSTALLED in $DEST" )
+```
 
-DL=$(mktemp -d "$HOME/rexl3-dl.XXXXXX")
-gh release download "$TAG" -R REXL3/REXL3 -D "$DL" \
-  -p "${RUNTIME_ID}-*-approval.json" -p "${RUNTIME_ID}-*-bundle.tar.gz"
-APPROVAL=$(ls "$DL"/*-approval.json); BUNDLE=$(ls "$DL"/*-bundle.tar.gz)   # exactly one of each
-want=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["bundle"]["sha256"])' "$APPROVAL")
-have=$(sha256sum "$BUNDLE" | cut -d' ' -f1)
-[ "$want" = "$have" ] && echo BUNDLE_OK || echo "HASH MISMATCH: do not extract"   # section 4.3
-mkdir -p "$HOME/rexl3/$TAG/$RUNTIME_ID" && tar -xzf "$BUNDLE" -C "$HOME/rexl3/$TAG/$RUNTIME_ID"
+Then, if it printed `INSTALLED`:
+
+```bash
 cd "$HOME/rexl3/$TAG/$RUNTIME_ID"
-python3 -c 'import json,sys
-for p,i in (json.load(open(sys.argv[1])).get("engine_binaries") or {}).items(): print(i["asset"], i["sha256"], p)' "$APPROVAL" |
-while read -r asset sha path; do                # the engine binaries the approval names (section 4.4)
-  mkdir -p "$(dirname "$path")"
-  gh release download "$TAG" -R REXL3/REXL3 -p "$asset" -O "$path" --clobber
-  [ "$(sha256sum "$path" | cut -d' ' -f1)" = "$sha" ] && chmod 0755 "$path" && echo "BINARY_OK $path" \
-    || { echo "HASH MISMATCH: $path"; rm -f "$path"; }
-done
-
 ./launch.sh --yes install-deps          # system packages and a private Python environment
 ./launch.sh doctor                      # read-only checks; must exit 0
 ./launch.sh print-command               # what will run, including the profile's --port
@@ -118,69 +131,56 @@ an edit. Pick the version a maintainer told you to test.
 
 A release holds the assets of **every** model in it. For each model there is an approval record,
 `<runtime-id>-v<N>-approval.json`, and a runnable bundle, `<runtime-id>-v<N>-bundle.tar.gz`. The
-`-source.tar.gz`, `-engine-source.tar.gz` and `-evidence.tar.gz` archives with the same prefix, and the
-engine artifacts, are not needed to run a model. A release may publish the engine source once for all
-its models, as `rexl3-engine-source-<X.Y.Z>-<8hex>.tar.gz`, in place of one `-engine-source.tar.gz`
-per model; the release notes list it under "Assets and checksums". A release may also keep its
-`-evidence.tar.gz` archives off the release page; its notes then say so and give each archive's
-sha256. `<runtime-id>` is the prefix of your model's asset
-names on the release page (the [README](../README.md) lists the first-release runtime ids). Download
-only your model's two files, into a fresh directory each time:
+bundle ships without its engine binaries (`bin/rexl3-serve`, and `bin/rexl3-cluster` for a two-node
+recipe): they are assets of the same release, named in the approval's `engine_binaries`. The
+`-source.tar.gz`, `-engine-source.tar.gz` and `-evidence.tar.gz` archives with the same prefix are not
+needed to run a model. A release may publish the engine source once for all its models, as
+`rexl3-engine-source-<X.Y.Z>-<8hex>.tar.gz`, in place of one `-engine-source.tar.gz` per model; the
+release notes list it under "Assets and checksums". A release may also keep its `-evidence.tar.gz`
+archives off the release page; its notes then say so and give each archive's sha256.
 
-```bash
-gh auth status                                     # confirm you are logged in
-DL=$(mktemp -d "$HOME/rexl3-dl.XXXXXX")
-gh release download "$TAG" -R REXL3/REXL3 -D "$DL" \
-  -p "${RUNTIME_ID}-*-approval.json" -p "${RUNTIME_ID}-*-bundle.tar.gz"
-ls -l "$DL"                                        # exactly one approval and one bundle
-APPROVAL=$(ls "$DL"/*-approval.json); BUNDLE=$(ls "$DL"/*-bundle.tar.gz)
-```
-
-Without the `-p` patterns, `gh release download` fetches every model's assets. The `bundle.archive`
-field inside the approval is the archive's name in the development release, not the asset's name on
-this release, so never use it to find the downloaded file.
+`<runtime-id>` is the prefix of your model's asset names on the release page (the
+[README](../README.md) lists the runtime ids). `v<N>` is that model's version in the release. The
+release manifest in this repository at the tag, `releases/<tag>/manifest.json`, gives both, with the
+SHA-256 of each model's approval (`approval_sha256`). The quick start (section 3) reads `v<N>` and
+that SHA-256 from the manifest at
+`https://raw.githubusercontent.com/REXL3/REXL3/$TAG/releases/$TAG/manifest.json`, then downloads each
+asset from `https://github.com/REXL3/REXL3/releases/download/$TAG/<asset name>` with plain `curl`, into
+a fresh directory each time. Never use a latest-release redirect. The `bundle.archive` field inside the
+approval is the archive's name in the development release, not the asset's name on this release, so
+never use it to find a file.
 
 ### 4.3 Verify before you extract
 
-The approval records the bundle's SHA-256 (`bundle.sha256`) and size (`bundle.bytes`). Compare them
-yourself:
+Each file is checked against a SHA-256 before it is used, in this order:
+
+1. the approval against `approval_sha256` in the manifest at the tag;
+2. the bundle against `bundle.sha256` in the approval (its size is `bundle.bytes`);
+3. each engine binary against its `sha256` in the approval's `engine_binaries` (and `bytes`).
+
+The quick start runs `sha256sum -c` for each, inside a `set -euo pipefail` subshell, so a mismatch
+stops it before anything is extracted or made executable. To look at the values yourself in the
+download directory:
 
 ```bash
-python3 -c 'import json,sys;b=json.load(open(sys.argv[1]))["bundle"];print(b["sha256"], b["bytes"])' "$APPROVAL"
-sha256sum "$BUNDLE"; stat -c %s "$BUNDLE"
+python3 -c 'import json,sys;b=json.load(open(sys.argv[1]))["bundle"];print(b["sha256"], b["bytes"])' approval.json
+sha256sum approval.json bundle.tar.gz; stat -c %s bundle.tar.gz
 ```
 
-The hashes and the sizes must be identical. If they differ, **stop**: do not extract or run the
-archive, download it again from the release, and if it still differs report it (section 11). The
-bundle's `README.md`, section "Download and verify before extracting", shows a stricter
-verify-and-extract program (it rejects links, path traversal and duplicates before writing anything).
-As sealed it cannot be used with this release, even after renaming the downloaded files: it expects
-assets named `approval.json` and the approval's `bundle.archive`, and it checks for approval schema
-version 1, while released approvals are version 2. Use the commands in this section instead; the
-[README](../README.md)'s "Install and run a recipe" has the same verify steps.
+If a hash or a size differs, **stop**: do not extract or run anything, download again into a new
+directory, and if it still differs report it (section 11). The bundle's `README.md`, section "Download
+and verify before extracting", shows a stricter verify-and-extract program (it also rejects links,
+path traversal and duplicates before writing anything). As sealed in v0.1.0 to v0.1.3 it cannot be
+used with them, even after renaming the downloaded files: it expects assets named `approval.json` and
+the approval's `bundle.archive`, and it checks for approval schema version 1, while released approvals
+are version 2. Use the quick start instead.
 
 ### 4.4 Extract
 
-```bash
-mkdir -p "$HOME/rexl3/$TAG/$RUNTIME_ID" && tar -xzf "$BUNDLE" -C "$HOME/rexl3/$TAG/$RUNTIME_ID"
-cd "$HOME/rexl3/$TAG/$RUNTIME_ID"
-```
-
-The bundle ships without its engine binaries (`bin/rexl3-serve`, and `bin/rexl3-cluster` for a
-two-node recipe). They are assets of the same release, named with their SHA-256 in the approval's
-`engine_binaries`. Download each one, check its hash, and install it at its path with mode 0755,
-before `install-deps` (which refuses a bundle with a missing binary):
-
-```bash
-python3 -c 'import json,sys
-for p,i in (json.load(open(sys.argv[1])).get("engine_binaries") or {}).items(): print(i["asset"], i["sha256"], p)' "$APPROVAL" |
-while read -r asset sha path; do                # the engine binaries the approval names (section 4.4)
-  mkdir -p "$(dirname "$path")"
-  gh release download "$TAG" -R REXL3/REXL3 -p "$asset" -O "$path" --clobber
-  [ "$(sha256sum "$path" | cut -d' ' -f1)" = "$sha" ] && chmod 0755 "$path" && echo "BINARY_OK $path" \
-    || { echo "HASH MISMATCH: $path"; rm -f "$path"; }
-done
-```
+The quick start extracts the verified bundle into a new directory, installs each verified engine binary
+at the path the approval gives it (`bin/...`) with mode 0755, and only then moves the tree to
+`$HOME/rexl3/$TAG/$RUNTIME_ID`. It refuses a destination that already exists. `install-deps` refuses a
+bundle whose engine binary is missing, so do not skip that step.
 
 Use a new directory for every version. Never extract over a bundle that is running. Keep the download
 directory (the bundle and its approval file): you need them for updates, rollback and bug reports.
@@ -537,7 +537,7 @@ security problem follow [SECURITY](../SECURITY.md) instead: never an issue and n
 | Term | Meaning |
 | --- | --- |
 | Recipe | A sealed, hash-pinned runtime for one model under `runtimes/<family>/<model>/`: profile, launcher, locks, approval |
-| Bundle | The runnable archive of a recipe (a release asset). It ships without the engine binaries, which are separate assets of the same release named in the approval's `engine_binaries` (section 4.4) |
+| Bundle | The runnable archive of a recipe (a release asset). It ships without the engine binaries, which are separate assets of the same release named in the approval's `engine_binaries` (section 4.2) |
 | Model folder | The `runtimes/<family>/<model>/` tree; `<model>` never carries a quantization format or bit width |
 | Profile | One approved way to run the recipe: window, slots, topology, flags |
 | Slot | One request being processed at the same time |

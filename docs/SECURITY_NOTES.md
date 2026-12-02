@@ -13,7 +13,7 @@ A single-node profile listens on `127.0.0.1`, and the launcher refuses any other
 tunnel over SSH instead of changing the address:
 
 ```bash
-ssh -L 8889:127.0.0.1:8889 user@gb10-host     # then point the client at http://127.0.0.1:8889
+ssh -L 8889:127.0.0.1:8889 <user>@<your-gb10-host>     # then point the client at http://127.0.0.1:8889
 ```
 
 Use the profile's own port (`./launch.sh print-command` shows it). Never forward the port from your router to the internet.

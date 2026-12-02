@@ -28,7 +28,7 @@ In scope:
 - A fix is made in the development repository first and ships in the next release; a critical fix may ship sooner as a patch
   release. A released version is never edited in place. The release notes and `CHANGELOG.md` name the fix and credit you unless
   you ask otherwise.
-- Please allow **[TO BE SET BY THE MAINTAINERS: D] days**, or until a fix is released if that is sooner, before you disclose in
+- Please allow **90 days**, or until a fix is released if that is sooner, before you disclose in
   public.
 
 ## Supported versions

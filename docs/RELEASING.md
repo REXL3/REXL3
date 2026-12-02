@@ -2,7 +2,9 @@
 
 One product version for the engine and its recipes. Releases are cut only by maintainers personally —
 never by agents, never by automation. Agents never create, edit, publish or delete releases or tags
-(CONTRIBUTING.md section 7).
+(CONTRIBUTING.md section 7). After a release is published, a maintainer runs the `attest-release`
+workflow, which signs attestations for its assets and changes nothing in the release ("Release
+attestations" below).
 
 ## Versioning
 
@@ -267,11 +269,17 @@ rulesets or settings):
    merge commit, a draft release with the notes and assets, verifies uploaded digests, then publishes.
 5. The maintainer restores the tag ruleset; `python3 tools/cut_release.py --version vX.Y.Z --verify`
    confirms the lock is restored and the published release matches the manifest.
+6. The maintainer runs the `attest-release` workflow from `main` for the tag and checks one asset
+   ("Release attestations" below):
+
+   ```bash
+   gh workflow run attest-release.yml -R REXL3/REXL3 --ref main -f tag=vX.Y.Z
+   ```
 
 ### Agents and the ceremony
 
 An agent that prepares a release runs only the read-only steps: the dry run (step 2) and, after the maintainer has
-published, `--verify`. For each write step (3, 4 and 5) it posts a decision packet (AGENTS.md, Always 9) with the exact
+published, `--verify`. For each write step (3, 4, 5 and 6) it posts a decision packet (AGENTS.md, Always 9) with the exact
 command, the tag, the release PR merge commit printed in the `DRY_RUN_OK` line, the checkout whose
 `releases/<version>/NOTES.md` becomes the release body, and what is restored afterwards. `cut_release.py` tags the
 release PR's merge commit but reads `NOTES.md` from the checkout it runs in, so the packet names that checkout and the
@@ -280,6 +288,56 @@ command, tag or checkout needs a new packet.
 
 `--publish` and `--verify` are mutually exclusive; `--repo` defaults to `REXL3/REXL3` and
 `--repo-root` to `.`; refusals print `CUT_REFUSED: ...` on stderr and exit 2.
+
+## Release attestations
+
+Every asset of a published release (approvals, bundles, wrapper and engine source archives, evidence
+archives when published, engine binaries) gets a GitHub artifact attestation: a SLSA build-provenance
+statement signed through Sigstore and stored with this repository. The `attest-release` workflow
+(`.github/workflows/attest-release.yml`) makes it. A maintainer runs the workflow from `main` after
+the ceremony (step 6); it refuses any other branch.
+
+- Its first job has a read-only token. It runs `tools/attest_release.py` from `main` with the release
+  tag checked out as data, and refuses unless the release is published and immutable, the tag points
+  at a commit that `main` contains, the manifest, notes and registry at that commit agree, the
+  published asset names equal the expected set, and every asset's downloaded bytes have the SHA-256
+  the release commit names for it (the manifest's approval hash and engine artifacts, and each sealed
+  approval's bundle, source, engine-source, evidence and engine-binary records). It passes only
+  `<sha256>  <name>` lines on.
+- Its second job alone can mint the OIDC token and write attestations. It runs no repository code: it
+  checks the line format and calls `actions/attest-build-provenance`, pinned by commit, with those
+  lines as subjects.
+- It can be re-run, and run for a release published before it existed (v0.1.0 to v0.1.3). A second run
+  adds another attestation for the same digests.
+
+What an attestation proves: this repository's `attest-release` workflow, from `main`, on a GitHub-hosted
+runner, found these exact bytes on the release and matched each one to the digest that the reviewed
+release commit names. A replaced or extra asset, a release cut from a commit outside `main`, or bytes
+the sealed approvals do not name gets no attestation.
+
+What it does not prove: how the bytes were built. The engine binaries and archives are built and sealed
+on maintainer-operated GB10 hosts in the development repository and reach this release through the
+ceremony; no GitHub-hosted runner builds them. The attestation's "build" is this check, not a
+compilation. Trust in the build itself still rests on the maintainers' hosts and on the
+corresponding source published with the release.
+
+Users verify a downloaded asset with GitHub CLI 2.51.0 or later (the `gh` in Ubuntu 24.04's own
+archive is older; install a current release from cli.github.com):
+
+```bash
+gh attestation verify <asset> -R REXL3/REXL3 \
+  --signer-workflow REXL3/REXL3/.github/workflows/attest-release.yml \
+  --source-ref refs/heads/main --deny-self-hosted-runners
+```
+
+It passes only for an attestation signed by this workflow, run from `main` of this repository on a
+GitHub-hosted runner, for exactly those bytes. Without `--signer-workflow` and `--source-ref` it would
+also accept an attestation from any other workflow or branch of the repository.
+
+Separately, GitHub itself signs a release attestation for every immutable release (all published
+releases have one). It binds the tag, its commit and every asset digest; `gh release verify vX.Y.Z -R
+REXL3/REXL3` and `gh release verify-asset vX.Y.Z <asset> -R REXL3/REXL3` (GitHub CLI 2.75.0 or later)
+check it. It proves the bytes are that release's assets, not which commit named them.
 
 ## Immutability
 
@@ -327,6 +385,9 @@ At the ceremony:
       uploaded digests, publishes.
 - [ ] Maintainer restores the tag ruleset; `python3 tools/cut_release.py --version vX.Y.Z --verify` confirms the
       lock is restored and the release matches the manifest.
+- [ ] Maintainer runs `gh workflow run attest-release.yml -R REXL3/REXL3 --ref main -f tag=vX.Y.Z`; the run
+      prints `SUBJECTS_OK` with the release's asset count and both jobs pass; `gh attestation verify` (above)
+      passes on one downloaded asset.
 
 After the release:
 

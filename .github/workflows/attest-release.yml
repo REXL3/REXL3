@@ -1,0 +1,105 @@
+name: attest-release
+# Signs GitHub artifact attestations (SLSA build provenance, Sigstore) for every asset of a published
+# product release. A maintainer runs it from main after the cut_release ceremony (docs/RELEASING.md,
+# "Release attestations"):  gh workflow run attest-release.yml -R REXL3/REXL3 --ref main -f tag=vX.Y.Z
+#   - code comes from main only: the job refuses any other ref, so every attestation names this file on
+#     refs/heads/main, the one signer identity users check (`gh attestation verify ... --source-ref
+#     refs/heads/main`);
+#   - the release tag is checked out as inert data. Nothing from it is executed, imported or sourced;
+#   - the first job has a read-only token. It checks every published asset against the digests the
+#     release commit names (tools/attest_release.py) and passes only `<sha256>  <name>` lines on;
+#   - the second job alone may mint an OIDC token and write attestations. It runs no repository code:
+#     it checks the line format and calls the pinned attestation action.
+# What an attestation proves: this workflow, from main, on a GitHub-hosted runner, found these exact bytes
+# on the immutable release and matched each one to the digest the reviewed release commit names. It does
+# not prove how the engine binaries were built: they are built on maintainer-operated GB10 hosts and come
+# from the development release (docs/RELEASING.md).
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published product release tag (vX.Y.Z)
+        required: true
+        type: string
+permissions: {}
+concurrency:
+  group: attest-release-${{ inputs.tag }}
+  cancel-in-progress: false
+defaults:
+  run:
+    shell: bash
+jobs:
+  subjects:
+    name: subjects
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      checksums: ${{ steps.subjects.outputs.checksums }}
+    steps:
+      - name: Check the tag name
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::tag must be vX.Y.Z"
+            exit 1
+          fi
+      # Protected revision: main at the commit this run was dispatched on.
+      - name: Check out main (tools and policy)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: base
+          persist-credentials: false
+      # Data only. Never executed.
+      - name: Check out the release tag (data only)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          path: release
+          persist-credentials: false
+      - name: Check every published asset against the release commit
+        id: subjects
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REXL3_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          OUT: ${{ runner.temp }}/subjects.sha256
+        run: |
+          set -euo pipefail
+          umask 022
+          python3 -B -E -s base/tools/attest_release.py \
+            --version "$TAG" \
+            --repo-root release \
+            --release-commit "$(git -C release rev-parse 'HEAD^{commit}')" \
+            --main-commit "$GITHUB_SHA" \
+            --out "$OUT"
+          { echo 'checksums<<SUBJECTS_EOF'; cat "$OUT"; echo 'SUBJECTS_EOF'; } >> "$GITHUB_OUTPUT"
+  attest:
+    name: attest
+    needs: subjects
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      - name: Write the checked subjects
+        env:
+          CHECKSUMS: ${{ needs.subjects.outputs.checksums }}
+          OUT: ${{ runner.temp }}/subjects.sha256
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$CHECKSUMS" > "$OUT"
+          if [ ! -s "$OUT" ] || grep -Evq '^[0-9a-f]{64}  [A-Za-z0-9][A-Za-z0-9._+-]*$' "$OUT"; then
+            echo "::error::malformed subjects file"
+            exit 1
+          fi
+          wc -l < "$OUT"
+      - name: Attest the release assets
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: ${{ runner.temp }}/subjects.sha256

@@ -463,5 +463,9 @@ branch, review and check rules above.
 
 ## 9. Reporting problems
 
-A pack that misbehaves: send the output of `./launch.sh diagnostics` (an allow-list; read it before
-sharing) to the maintainers. A security problem: follow `SECURITY.md` and do not open a public issue.
+- A pack that misbehaves: open an issue with the **Bug report** form (`.github/ISSUE_TEMPLATE/bug-report.yml`),
+  open to everyone, and include the output of `./launch.sh diagnostics` (an allow-list; read it before
+  sharing). Testers and agents use the tester templates (`AGENTS.md` section 4).
+- A question, help with a setup, or an idea without a tested patch: GitHub Discussions
+  (`https://github.com/REXL3/REXL3/discussions`), not an issue.
+- A security problem: follow `SECURITY.md` and report it privately; never a public issue or discussion.

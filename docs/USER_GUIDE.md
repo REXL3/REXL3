@@ -44,7 +44,7 @@ such as `v0.1.1`. A line starting with `#` inside a code block is a comment.
 | Privileges | A normal user with `sudo` available **for system packages only**. Never run `./launch.sh start` or the whole launcher as root; it refuses. |
 | System services | systemd 255 or newer with cgroup v2 and a working login user manager (the installer checks). |
 | Network | Outbound HTTPS to GitHub (the release) and Hugging Face (the model), and to the Ubuntu and NVIDIA package repositories. |
-| GitHub access | The repository and its releases are public. The examples here use the GitHub CLI, `gh`, logged in (`gh auth login`, then `gh auth status`). Opening or commenting on an issue needs a tester invitation (section 11). |
+| GitHub access | The repository and its releases are public. The examples here use the GitHub CLI, `gh`, logged in (`gh auth login`, then `gh auth status`). Anyone can open an issue or a discussion (section 11). |
 | Time | Plan for the model download (size is in the recipe docs) and a first start that verifies every model file. The launcher gives no fixed start-up time because it depends on disk and network. |
 
 ### 2.2 What the launcher will and will not do
@@ -510,11 +510,12 @@ is attached to the release as a source archive, and you can ask the maintainers 
 Before opening a new issue, search existing open and closed issues (`gh issue list -R REXL3/REXL3 --state all`)
 and check the recipe's `KNOWN_ISSUES.md`; if an open issue already tracks the same problem or bottleneck,
 add your reproduction, diagnostics, or proposed fix as a comment on that issue rather than opening a duplicate.
-Open **one issue per problem** in this repository: Issues, New issue, **Tester report**. The form asks
-for the facts below. Issues are public: anyone can read them, and only invited testers and the
-maintainers can open or comment on them, so write nothing in one that you want kept private. For a quick question, or to compare notes with other
-testers, use the testers' Discord server (your invitation names it); anything you want looked at and
-tracked belongs in an issue. A report needs:
+Open **one issue per problem** in this repository: Issues, New issue, **Bug report** (open to everyone;
+testers who traced a problem can use **Tester report**, which asks for more). The forms ask for the
+facts below. Issues are public: anyone can read them, so write nothing in one that you want kept
+private. For a question, help with a setup, or an idea without a tested patch, use
+[Discussions](https://github.com/REXL3/REXL3/discussions); anything you want looked at and tracked
+belongs in an issue. A report needs:
 
 1. The release tag, the bundle asset name (`<runtime-id>-v<N>-bundle.tar.gz`) and its SHA-256
    (`bundle.sha256` in the approval file), and the profile you ran.

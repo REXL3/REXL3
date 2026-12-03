@@ -1,0 +1,3 @@
+## New features and improvements
+
+- Every asset of a release now gets a signed GitHub artifact attestation. A maintainer runs the new `attest-release` workflow from `main` after publishing; it first checks each published asset's bytes against the digests the reviewed release commit names, then signs those digests. Check a downloaded asset with GitHub CLI 2.51.0 or later: `gh attestation verify <asset> -R REXL3/REXL3 --signer-workflow REXL3/REXL3/.github/workflows/attest-release.yml --source-ref refs/heads/main --deny-self-hosted-runners`. The attestation proves the asset is the one the release names; it does not prove how the engine binaries were built, which happens on maintainer-operated GB10 hosts (docs/RELEASING.md, "Release attestations") (#207).

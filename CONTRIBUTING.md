@@ -245,6 +245,15 @@ is run as `python3 tools/governance_audit.py --repo-root PATH --repo OWNER/REPO 
 (`--codeowners` defaults to `<repo-root>/.github/CODEOWNERS`; `REXL3_REPO`/`GH_TOKEN` environment
 fallbacks apply) and prints `PASS governance-audit` or one `FAIL <problem>` per problem.
 
+`pack-revisions` is scheduled daily plus manual, read-only and anonymous (no token). It fails when a
+pack revision that any `runtimes/**/model.lock.json` on main pins no longer resolves on Hugging Face at
+that exact commit, or a locked file is missing there or differs in size or (where the Hub lists one)
+SHA-256, or the repository is not visible anonymously. A sealed pin whose revision is gone passes only
+through its reviewed record in `.github/pack-revision-successors.json` (schema
+`rexl3.pack-revision-successors.v1`: `repo`, `revision`, `successor`, `reason`, `reference`), and only
+while the successor holds every locked file; a record that no lock uses, or whose revision resolves
+again, fails. Network failures are reported as `UNCHECKED`, never as a missing revision.
+
 ## 6. Checks before you open a PR
 
 ```bash
@@ -319,6 +328,16 @@ per problem:
 
 ```bash
 python3 tools/governance_audit.py --repo-root PATH --repo OWNER/REPO --token TOKEN
+```
+
+**`tools/ci_pack_revisions.py`** — the `pack-revisions` check (section 5). One line per pinned
+revision (`PASS`, `SUPERSEDED`, `FAIL <problem>`, `UNCHECKED <reason>`) naming the runtime trees, roles,
+repository and revision, then a summary; exit 0 when all pass, 1 on any failure or unchecked pin, 2 on
+a usage error or an unreadable lock or record. `--root` defaults to `.`; without `--successors` no pin
+may be gone:
+
+```bash
+python3 tools/ci_pack_revisions.py --root PATH --successors .github/pack-revision-successors.json
 ```
 
 **`tools/promote_runtime.py`** — creates the sealed tree and the `model/<model>` PR
@@ -463,5 +482,9 @@ branch, review and check rules above.
 
 ## 9. Reporting problems
 
-A pack that misbehaves: send the output of `./launch.sh diagnostics` (an allow-list; read it before
-sharing) to the maintainers. A security problem: follow `SECURITY.md` and do not open a public issue.
+- A pack that misbehaves: open an issue with the **Bug report** form (`.github/ISSUE_TEMPLATE/bug-report.yml`),
+  open to everyone, and include the output of `./launch.sh diagnostics` (an allow-list; read it before
+  sharing). Testers and agents use the tester templates (`AGENTS.md` section 4).
+- A question, help with a setup, or an idea without a tested patch: GitHub Discussions
+  (`https://github.com/REXL3/REXL3/discussions`), not an issue.
+- A security problem: follow `SECURITY.md` and report it privately; never a public issue or discussion.

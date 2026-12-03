@@ -1,0 +1,71 @@
+name: Bug report
+description: Something in a released REXL3 recipe does not work (install, download, start, a request or a wrong answer). Open to everyone.
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting. One report per problem.
+
+        - **Search first.** If an open issue already covers your problem, add your details there as a comment instead of opening a new one.
+        - **Not a security problem.** A vulnerability goes to the private channel in [SECURITY.md](https://github.com/REXL3/REXL3/blob/main/SECURITY.md), never to an issue.
+        - **Not a question or an idea.** Questions, help with a setup, and ideas without a tested patch go to [Discussions](https://github.com/REXL3/REXL3/discussions).
+        - **Issues are public.** Anyone can read them. Do not paste raw logs, private prompts or responses, credentials, tokens or SSH keys.
+
+        The commands, the exit codes and the error tokens are explained in the [user guide](https://github.com/REXL3/REXL3/blob/main/docs/USER_GUIDE.md) (section 8, Troubleshooting).
+  - type: input
+    id: release
+    attributes:
+      label: Release tag
+      description: The release you downloaded, for example v0.1.3.
+      placeholder: v0.1.3
+    validations:
+      required: true
+  - type: input
+    id: runtime
+    attributes:
+      label: Runtime id and profile
+      description: The runtime id and version from the bundle name (`<runtime-id>-v<N>-bundle.tar.gz`) and the profile you ran (write "default" if you did not choose one).
+      placeholder: "qwen38-27b-dflash2-exl3-4.00-v5, default profile"
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened, and what you expected
+      description: Include the capitalised error token the launcher or server printed, if there was one.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to repeat it
+      description: The exact commands you ran, in order, and the exit code of the one that failed. For a bad answer, the request you sent (with anything private removed).
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Output of ./launch.sh diagnostics
+      description: Run `./launch.sh diagnostics` in the bundle folder and read the output before pasting it. It is an allow-list report with no prompts, responses, raw logs, environment values or credentials. If you could not run it (for example the download or the install failed first), say where you stopped and paste the last lines the failing command printed.
+      render: json
+    validations:
+      required: true
+  - type: textarea
+    id: anything-else
+    attributes:
+      label: Anything else
+      description: Optional. Your host if it is not a GB10 on Ubuntu 24.04, what you already tried, and whether it worked in an earlier release.
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: Before sending
+      options:
+        - label: I searched the open and closed issues and the recipe's KNOWN_ISSUES.md, and no open issue already tracks this problem.
+          required: true
+        - label: I read what I pasted, and it contains nothing I want kept private.
+          required: true
+        - label: This is not a security problem.
+          required: true

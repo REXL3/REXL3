@@ -17,7 +17,7 @@ def text(name):
 class WorkflowStructureTest(unittest.TestCase):
     def test_workflows_exist(self):
         for name in ('verify.yml', 'pr-rules.yml', 'model-completeness.yml', 'local-validation.yml', 'governance-audit.yml',
-                     'attest-release.yml'):
+                     'attest-release.yml', 'pack-revisions.yml'):
             self.assertTrue((WORKFLOWS / name).is_file(), name)
 
     def test_no_workflow_level_filters(self):
@@ -52,7 +52,7 @@ class WorkflowStructureTest(unittest.TestCase):
 
     def test_base_tools_only(self):
         for name in ('verify.yml', 'pr-rules.yml', 'model-completeness.yml', 'local-validation.yml', 'governance-audit.yml',
-                     'attest-release.yml'):
+                     'attest-release.yml', 'pack-revisions.yml'):
             body = text(name)
             for call in re.findall(r'python3 -B -E -s ([\w./-]+)', body):
                 self.assertTrue(call.startswith(('base/', 'repo/')), name + ': ' + call)
@@ -75,6 +75,19 @@ class WorkflowStructureTest(unittest.TestCase):
         self.assertRegex(body, r'(?m)^permissions:\s*\n\s+contents: read')
         self.assertNotIn('statuses: write', body)
         self.assertNotIn('pull_request_target', body)
+
+    def test_pack_revisions_is_daily_read_only_anonymous_on_main(self):
+        body = text('pack-revisions.yml')
+        self.assertRegex(body, r'(?m)^\s+schedule:')
+        self.assertRegex(body, r'(?m)^\s+- cron:')
+        self.assertRegex(body, r'(?m)^\s+workflow_dispatch:')
+        # contents: read is the only permission (no other key under permissions:)
+        self.assertRegex(body, r'(?m)^permissions:\n  contents: read\n(?! )')
+        self.assertRegex(body, r'(?m)^\s+ref: main$')
+        self.assertIn('repo/tools/ci_pack_revisions.py', body)
+        self.assertIn('--successors repo/.github/pack-revision-successors.json', body)
+        for unwanted in ('pull_request', 'push:', ': write', 'secrets.', 'github.token', 'HF_TOKEN'):
+            self.assertNotIn(unwanted, body)
 
     def test_verify_is_unpinned_diff_scoped_and_full_on_push(self):
         body = text('verify.yml')

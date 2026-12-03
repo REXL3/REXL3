@@ -1,8 +1,11 @@
 blank_issues_enabled: false
 contact_links:
   - name: Report a security problem (privately, not as an issue)
-    url: https://github.com/REXL3/REXL3/blob/main/SECURITY.md
-    about: Do not open an issue for a vulnerability. SECURITY.md says how to report one privately.
-  - name: Read AGENTS.md first (required template sections & coded-proof rule for features/fixes)
+    url: https://github.com/REXL3/REXL3/security/advisories/new
+    about: Do not open an issue for a vulnerability. Report it privately through GitHub's private vulnerability reporting; SECURITY.md says what to include.
+  - name: Ask a question or share an idea
+    url: https://github.com/REXL3/REXL3/discussions
+    about: Questions, help with a setup, and ideas without a tested patch go to Discussions, not to issues.
+  - name: Testers and agents - read AGENTS.md first (required sections and the coded-proof rule)
     url: https://github.com/REXL3/REXL3/blob/main/AGENTS.md
-    about: End-to-end quickstart for AI agents and testers. Feature/improvement proposals require a locally tested git diff and full-context validation receipt (no bare feature requests).
+    about: The tester templates ask for more than the bug form. A proposed feature or improvement needs a locally tested git diff and a full-context validation receipt (no bare feature requests).

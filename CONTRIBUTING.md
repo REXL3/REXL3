@@ -260,11 +260,22 @@ again, fails. Network failures are reported as `UNCHECKED`, never as a missing r
 umask 022                     # file modes in the inventory are 644/755
 git diff --check
 python3 -m unittest discover -s tools -p 'test_*.py'
+base="$(mktemp -d)/base"        # a checkout of the protected base, as CI uses
+git fetch origin main && git worktree add --detach "$base" origin/main
 python3 -B -E -s tools/verify_runtime_tree.py --root . \
   --approved runtimes/templates/APPROVED.json \
   --trusted-approvals runtimes/templates/APPROVALS.json \
-  --assets-dir "$(mktemp -d)"
+  --assets-dir "$(mktemp -d)" --base "$base"
+git worktree remove "$base"
 ```
+
+`--base` makes the verifier compare each runtime tree with the same tree on `main`: a tree that is
+byte-equal there needs no dev download. Without `--base`, every tree needs its authenticated dev
+assets in `--assets-dir`, so with an empty directory it reports a missing `approval.json` for each
+tree. A PR that adds or changes a runtime tree needs those assets either way
+(`tools/promote_runtime.py --download`, below). File modes count in that comparison, so make your
+checkout with the same `umask 022`: a clone made under a looser umask (such as 002) shows every tree
+as changed.
 
 The unit tests need only Python 3.12 and `git`. They use disposable Git repositories and synthetic
 fixtures; they make no network calls and run no GPU or model code. Paste the output into the PR

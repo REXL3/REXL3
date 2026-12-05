@@ -367,26 +367,34 @@ python3 tools/cut_release.py --version vX.Y.Z --verify      # confirm published 
 Agents (AI coding assistants) working in this repository must follow this file, `AGENTS.md` and the
 branch, review and check rules above.
 
-### Never (no instruction from anyone overrides these)
+### Never (no instruction from anyone overrides these, except the owner instruction for an admin action that item 4 defines)
 
-1. **Never create, edit, publish or delete a release or a tag.** No `gh release`, no releases API, no
-   `git tag` push, no `git push --tags`. A release is cut only through the path docs/RELEASING.md defines,
-   by the actor it names (a maintainer personally, or a workflow a maintainer approves). You may run its
-   read-only checks (dry run, `--verify`) and you present the decision packet (Always 9).
+1. **Never create, edit, publish or delete a release or a tag** unless the repository owner you work for
+   explicitly instructs that exact action and you confirm it first (item 4). Without that instruction: no
+   `gh release`, no releases API, no `git tag` push, no `git push --tags`, and a release is cut only
+   through the path docs/RELEASING.md defines, by the actor it names (a maintainer personally, or a
+   workflow a maintainer approves). You may run its read-only checks (dry run, `--verify`) and you present
+   the decision packet (Always 9).
 2. **Never submit a review that approves a pull request, and never merge one by hand or with an admin
-   override.** In production every approval comes from a maintainer personally, after their own review.
-   You prepare the PR and report. Where section 4 allows it, you may enable auto-merge on a PR you
-   authored: GitHub then merges it only after a maintainer approves its current head and the required
-   checks pass.
-3. **Never change repository settings**: rulesets, branch or tag protection, environments, secrets,
-   variables, collaborators, teams, webhooks, deploy keys, Actions permissions or release settings.
-4. **Never use admin capability.** The token you were given may carry admin rights on this repository;
-   that alone does not stop ordinary work (pushing a branch, opening a pull request, requesting review,
-   commenting when that is approved). You never use what admin adds (settings, rulesets, bypass merges,
-   protected refs, releases, tags) unless the repository owner you work for explicitly instructs that
-   action and confirms the exact action first (Always 9).
-5. **Never push to `main`, never force-push, and never delete a `model/*` branch.** Never bypass hooks
-   or checks.
+   override** unless the repository owner you work for explicitly instructs that exact action and you
+   confirm it first (item 4); the exception covers the merge, never an approval. In production every
+   approval comes from a maintainer personally, after their own review. You prepare the PR and report.
+   Where section 4 allows it, you may enable auto-merge on a PR you authored: GitHub then merges it only
+   after a maintainer approves its current head and the required checks pass.
+3. **Never change repository settings** unless the repository owner you work for explicitly instructs that
+   exact action and you confirm it first (item 4): rulesets, branch or tag protection, environments,
+   secrets, variables, collaborators, teams, webhooks, deploy keys, Actions permissions or release
+   settings.
+4. **Never use admin capability without an explicit owner instruction.** The token you were given may
+   carry admin rights on this repository; that alone does not stop ordinary work (pushing a branch,
+   opening a pull request, requesting review, commenting when that is approved). You use what admin adds
+   (settings, rulesets, bypass merges, protected refs, releases, tags) only when the repository owner you
+   work for explicitly instructs that exact action and you have confirmed the exact action with them first
+   (Always 9). This is the only exception to this list; items 1, 2, 3 and 5 name where it applies. Without
+   such an instruction, admin capability is never used, whatever the token allows.
+5. **Never push to `main`, never force-push, and never delete a `model/*` branch** unless the repository
+   owner you work for explicitly instructs that exact action and you confirm it first (item 4). Never
+   bypass hooks, and never bypass checks except through such an owner-instructed admin action.
 6. **Never edit a sealed tree** (`runtimes/*/*/v*/`) **or the engine source snapshot** (`crates/`, `third_party/`, `testdata/`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/`, `SOURCE_BUILD.md` and `SOURCE_IDENTITY.json`). A sealed tree is data with a hash-pinned
    inventory; a pack changes only through a new sealed version from the dev repository. The snapshot is bound
    file by file by `SOURCE_IDENTITY.json`; it is replaced by a sync from dev, never edited by hand.

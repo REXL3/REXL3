@@ -250,7 +250,7 @@ def check_rulesets(repo_root, repo, token, live=None):
 
 
 def check_immutable_releases(repo, token):
-    """Read the repo-level immutable-releases setting; fail closed when unreadable or explicitly disabled.
+    """Read the repo-level immutable-releases setting; fail closed unless `enabled` is the boolean true.
 
     The GitHub Actions workflow token cannot read this repository-settings endpoint and receives
     HTTP 403; the change is still verifiable by a maintainer (or a token with repository-admin
@@ -266,8 +266,10 @@ def check_immutable_releases(repo, token):
         doc = json.loads(raw.decode('utf-8'))
     except (ValueError, UnicodeError):
         return ['immutable releases setting returned an unreadable response'], None
-    if not isinstance(doc, dict) or doc.get('enabled') is False:
-        return ['immutable releases are disabled'], None
+    if not isinstance(doc, dict) or doc.get('enabled') is not True:
+        if isinstance(doc, dict) and doc.get('enabled') is False:
+            return ['immutable releases are disabled'], None
+        return ['immutable releases setting returned no boolean `enabled`; cannot verify (fail closed)'], None
     return [], raw.decode('utf-8', 'replace')[:80]
 
 

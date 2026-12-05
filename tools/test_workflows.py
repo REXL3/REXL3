@@ -16,7 +16,8 @@ def text(name):
 
 class WorkflowStructureTest(unittest.TestCase):
     def test_workflows_exist(self):
-        for name in ('verify.yml', 'pr-rules.yml', 'model-completeness.yml', 'local-validation.yml', 'governance-audit.yml'):
+        for name in ('verify.yml', 'pr-rules.yml', 'model-completeness.yml', 'local-validation.yml', 'governance-audit.yml',
+                     'attest-release.yml', 'pack-revisions.yml'):
             self.assertTrue((WORKFLOWS / name).is_file(), name)
 
     def test_no_workflow_level_filters(self):
@@ -50,7 +51,8 @@ class WorkflowStructureTest(unittest.TestCase):
             self.assertNotRegex(body, r'(?m)^\s*(cd|working-directory:)\s+\.?/?candidate', name)
 
     def test_base_tools_only(self):
-        for name in ('verify.yml', 'pr-rules.yml', 'model-completeness.yml', 'local-validation.yml', 'governance-audit.yml'):
+        for name in ('verify.yml', 'pr-rules.yml', 'model-completeness.yml', 'local-validation.yml', 'governance-audit.yml',
+                     'attest-release.yml', 'pack-revisions.yml'):
             body = text(name)
             for call in re.findall(r'python3 -B -E -s ([\w./-]+)', body):
                 self.assertTrue(call.startswith(('base/', 'repo/')), name + ': ' + call)
@@ -73,6 +75,19 @@ class WorkflowStructureTest(unittest.TestCase):
         self.assertRegex(body, r'(?m)^permissions:\s*\n\s+contents: read')
         self.assertNotIn('statuses: write', body)
         self.assertNotIn('pull_request_target', body)
+
+    def test_pack_revisions_is_daily_read_only_anonymous_on_main(self):
+        body = text('pack-revisions.yml')
+        self.assertRegex(body, r'(?m)^\s+schedule:')
+        self.assertRegex(body, r'(?m)^\s+- cron:')
+        self.assertRegex(body, r'(?m)^\s+workflow_dispatch:')
+        # contents: read is the only permission (no other key under permissions:)
+        self.assertRegex(body, r'(?m)^permissions:\n  contents: read\n(?! )')
+        self.assertRegex(body, r'(?m)^\s+ref: main$')
+        self.assertIn('repo/tools/ci_pack_revisions.py', body)
+        self.assertIn('--successors repo/.github/pack-revision-successors.json', body)
+        for unwanted in ('pull_request', 'push:', ': write', 'secrets.', 'github.token', 'HF_TOKEN'):
+            self.assertNotIn(unwanted, body)
 
     def test_verify_is_unpinned_diff_scoped_and_full_on_push(self):
         body = text('verify.yml')
@@ -132,6 +147,40 @@ class WorkflowStructureTest(unittest.TestCase):
                 self.assertNotIn('${{ github.event.pull_request', '\n'.join(body),
                                  name + ' run body interpolates PR event fields inline')
                 i = j
+
+    def test_attest_release_runs_from_main_with_split_permissions(self):
+        body = text('attest-release.yml')
+        # Manual dispatch from main only: one signer identity (refs/heads/main), no pull-request or tag trigger.
+        on = body.split('\non:\n', 1)[1].split('\npermissions:', 1)[0]
+        self.assertRegex(on, r'^  workflow_dispatch:\n')
+        self.assertNotRegex(on, r'(?m)^  (pull_request|pull_request_target|pull_request_review|push|release|schedule)')
+        self.assertRegex(body, r'(?m)^permissions: \{\}$')
+        self.assertEqual(body.count("if: github.ref == 'refs/heads/main'"), 1)
+        jobs = body.split('\njobs:\n', 1)[1]
+        subjects, attest = jobs.split('\n  attest:\n', 1)
+        self.assertIn("if: github.ref == 'refs/heads/main'", subjects)
+        self.assertIn('needs: subjects', attest)
+        # The read job: read-only token, base tool, release tag checked out as data.
+        self.assertRegex(subjects, r'permissions:\n\s+contents: read\n\s+outputs:')
+        self.assertNotIn('id-token', subjects)
+        self.assertNotIn('attestations', subjects)
+        self.assertIn('python3 -B -E -s base/tools/attest_release.py', subjects)
+        self.assertIn('--repo-root release', subjects)
+        self.assertIn('--main-commit "$GITHUB_SHA"', subjects)
+        self.assertNotRegex(subjects, r'(python3?|bash|sh|source)\s+\.?/?release/')
+        self.assertNotRegex(subjects, r'(?m)^\s*(cd|working-directory:)\s+\.?/?release')
+        # The signing job: exactly the two write permissions, no checkout, no repository code.
+        perms = attest.split('permissions:\n', 1)[1].split('\n    steps:', 1)[0]
+        self.assertEqual(sorted(line.strip() for line in perms.splitlines()), ['attestations: write', 'id-token: write'])
+        self.assertNotIn('actions/checkout', attest)
+        self.assertNotIn('python', attest)
+        self.assertRegex(attest, r'uses: actions/attest-build-provenance@[0-9a-f]{40} ')
+        self.assertIn('subject-checksums:', attest)
+        self.assertIn("grep -Evq '^[0-9a-f]{64}  [A-Za-z0-9][A-Za-z0-9._+-]*$'", attest)
+        # The dispatch input reaches a shell only through env.
+        for line in body.splitlines():
+            if 'inputs.tag' in line:
+                self.assertRegex(line.strip(), r'^(TAG: |ref: refs/tags/|group: attest-release-)', line)
 
     def test_ruleset_copies_match_section_8(self):
         import json

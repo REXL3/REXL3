@@ -1,0 +1,12 @@
+{
+  "schema": "rexl3.pack-revision-successors.v1",
+  "successors": [
+    {
+      "repo": "vcruz305/DSV4.1-Flash-1017-SAGE-REXL3-1.55bpw",
+      "revision": "cba79c67582950ea44a4a449b3bb85b800748a35",
+      "successor": "c40cf25cc3148bae95ac27483505c883840bf8a7",
+      "reason": "The repository history was rewritten after the v0.1.0 seal. Its one commit holds all 24 locked files with the same size and SHA-256 (checked by the reporter and by the maintainers). The DeepSeek-V4.1 v1 trees are sealed and keep the old pin; v2 pins the successor.",
+      "reference": "REXL3/REXL3#128, docs/packs/deepseek-v4.1-flash-1017.md"
+    }
+  ]
+}

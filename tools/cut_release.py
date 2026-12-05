@@ -26,11 +26,13 @@ import urllib.request
 try:
     from . import release_evidence as e
     from . import model_layout as m
-    from .release_manifest import validate_manifest
+    from .release_manifest import (validate_manifest, shared_engine_sources, shared_source_name, SOURCE_ARCHIVES,
+                                   evidence_published)
 except ImportError:
     import release_evidence as e
     import model_layout as m
-    from release_manifest import validate_manifest
+    from release_manifest import (validate_manifest, shared_engine_sources, shared_source_name, SOURCE_ARCHIVES,
+                                  evidence_published)
 
 DEV_REPO = 'REXL3/REXL3-dev'
 API = 'https://api.github.com'
@@ -149,8 +151,11 @@ def immutable_releases(api, repo):
         doc = json.loads(raw.decode('utf-8'))
     except (ValueError, UnicodeError):
         raise ValueError('immutable releases setting returned an unreadable response') from None
-    if not isinstance(doc, dict) or doc.get('enabled') is False:
-        raise ValueError('immutable releases are disabled')
+    # Fail closed: only an explicit JSON `true` confirms the setting. A missing key, `null`, `false` or any
+    # other value (an API shape change, a proxy answering `{}`) refuses the cut.
+    enabled = doc.get('enabled') if isinstance(doc, dict) else None
+    if enabled is not True:
+        raise ValueError('immutable releases are not confirmed enabled (enabled=' + json.dumps(enabled)[:40] + ')')
     return True
 
 
@@ -246,15 +251,27 @@ def asset_prefix(item):
 
 
 def model_assets(manifest, repo_root=None):
-    """Expected release asset names: five per model (approval + four archives) plus engine artifacts.
+    """Expected release asset names: per-model approval and archives plus engine artifacts.
 
     Every carried-forward model's engine binaries (the assets its sealed approval names in
     ``engine_binaries``) are also release assets: they are staged from that model's qualified
     engine release, so a mixed-engine release publishes each model's own engine build. The
     carried engine assets are read from the local prod tree when ``repo_root`` is given.
+
+    A manifest with ``engine.source_archives`` publishes each named engine corresponding-source
+    archive once: every model maps to one of them by its sealed digest and size, and no model
+    keeps a per-model engine-source asset. A manifest without the key is unchanged.
+
+    A manifest with ``evidence_assets: "dev-release"`` publishes no per-model evidence archive: the
+    archives stay on the development release, where download_dev_assets still verifies each one
+    against its sealed approval. A manifest without the key is unchanged.
     """
+    kinds = ('bundle', 'source', 'engine-source', 'evidence')
+    if not evidence_published(manifest):
+        kinds = kinds[:-1]
     names = set(manifest['engine']['artifacts'])
-    shared_sources = {}
+    shared_sources = dict(shared_engine_sources(manifest, repo_root))
+    names.update(shared_sources.values())
     if repo_root is not None:
         root = Path(repo_root)
         for item in manifest['models']:
@@ -274,7 +291,7 @@ def model_assets(manifest, repo_root=None):
     for item in manifest['models']:
         prefix = asset_prefix(item)
         names.add(f'{prefix}-approval.json')
-        for kind in ('bundle', 'source', 'engine-source', 'evidence'):
+        for kind in kinds:
             if kind == 'engine-source' and (item['family'], item['model'], item['version']) in shared_sources:
                 continue
             names.add(f'{prefix}-{kind}.tar.gz')
@@ -345,6 +362,10 @@ def download_dev_assets(api, manifest, repo_root):
     Legacy approve-* releases retain their exact inventory checks. A unified release
     supplies one prefixed approval per model; only that approval's bound archives are
     selected. Separate evidence stages and per-model verification remain mandatory.
+
+    With ``evidence_assets: "dev-release"`` in the manifest nothing above changes: every evidence
+    archive is still downloaded, extracted and verified against its sealed approval. Only the last
+    step differs: the verified archive is not copied into the upload directory.
     """
     root = Path(repo_root)
     registry = e.load_registry(root / 'runtimes/templates/APPROVALS.json')
@@ -352,6 +373,8 @@ def download_dev_assets(api, manifest, repo_root):
     work = Path(tempfile.mkdtemp(prefix='.cut-release-'))
     release_cache = {}
     byte_cache = {}
+    source_archives = manifest['engine'].get(SOURCE_ARCHIVES)
+    publish_evidence = evidence_published(manifest)
     original_api = api
 
     class DownloadCache:
@@ -455,15 +478,28 @@ def download_dev_assets(api, manifest, repo_root):
         (work / (prefix + '-approval.json')).write_bytes(approval.read_bytes())
         for kind, field in (('bundle', 'bundle'), ('source', 'source_asset'), ('engine-source', 'engine_source_asset'),
                             ('evidence', 'evidence_asset')):
+            if kind == 'evidence' and not publish_evidence:
+                # Verified above against the sealed approval; it stays on the development release.
+                continue
             archive = doc[field]['archive']
             shared = archive == e.shared_engine_source_name(tag)
             target = work / (archive if shared else f'{prefix}-{kind}.tar.gz')
             data = (dest / archive).read_bytes()
+            if kind == 'engine-source' and source_archives is not None:
+                # One shared archive per sealed digest: the approval still names its own digest and
+                # size, and the bytes just verified against it must be the manifest's bytes.
+                shared = True
+                target = work / shared_source_name(doc, source_archives)
+                record = source_archives[target.name]
+                e.require(len(data) == record['bytes'] and hashlib_hex(data) == record['sha256'],
+                          'engine source bytes differ from the manifest: ' + target.name)
             if target.exists():
                 e.require(shared and e.sha256_file(target) == e.sha256_file(dest / archive),
                           'release asset collision: ' + target.name)
             else:
                 target.write_bytes(data)
+    for name in source_archives or {}:
+        e.require((work / name).is_file(), 'manifest names an engine source archive no model was sealed from: ' + name)
     # Engine artifacts named by the manifest come from the dev engine release.
     engine_tag = manifest['engine']['engine_release_tag']
     engine_release = original_api.get(f'/repos/{DEV_REPO}/releases/tags/{urllib.parse.quote(engine_tag, safe="")}')
@@ -509,10 +545,23 @@ def upload_assets(api, repo, release_id, work, manifest, repo_root=None):
         raise ValueError('release assets missing after upload: ' + ', '.join(sorted(missing)))
 
 
-def verify_published(api, repo, version, merge_commit, manifest, *, draft_ok=False, repo_root=None):
-    release = api.get(f'/repos/{repo}/releases/tags/{urllib.parse.quote(version, safe="")}')
+def verify_published(api, repo, version, merge_commit, manifest, *, draft_ok=False, release_id=None,
+                     repo_root=None):
+    if draft_ok and release_id is None:
+        raise ValueError('draft verification needs the release id')
+    if draft_ok:
+        release = api.get(f'/repos/{repo}/releases/{release_id}')
+    else:
+        release = api.get(f'/repos/{repo}/releases/tags/{urllib.parse.quote(version, safe="")}')
     if release is None:
         raise ValueError('published release missing')
+    if draft_ok:
+        if release.get('id') != release_id:
+            raise ValueError('draft release id mismatch')
+        if release.get('tag_name') != version:
+            raise ValueError('draft release tag mismatch')
+        if release.get('draft') is not True:
+            raise ValueError('draft release is not a draft')
     if not draft_ok and (release.get('draft') or release.get('prerelease')):
         raise ValueError('release is draft/prerelease')
     ref = api.get(f'/repos/{repo}/git/ref/tags/{version}')
@@ -527,6 +576,10 @@ def verify_published(api, repo, version, merge_commit, manifest, *, draft_ok=Fal
             raise ValueError('asset not uploaded: ' + name)
         if asset.get('digest') and not re.fullmatch(r'sha256:[0-9a-f]{64}', asset['digest']):
             raise ValueError('unexpected asset digest format: ' + name)
+    for name, record in (manifest['engine'].get(SOURCE_ARCHIVES) or {}).items():
+        asset = assets[name]
+        if asset.get('size') != record['bytes'] or asset.get('digest') not in (None, 'sha256:' + record['sha256']):
+            raise ValueError('published engine source differs from the manifest: ' + name)
     return release
 
 
@@ -550,6 +603,9 @@ def cut(api, repo, version, mode, repo_root='.'):
     immutable_releases(api, repo)
     manifest = check_local_main(repo_root, version, api=api)
     if mode == 'dry':
+        if not evidence_published(manifest):
+            print('EVIDENCE_ON_DEV_RELEASE the manifest keeps the per-model evidence archives on the development '
+                  'release: --publish verifies each one against its sealed approval and does not upload it')
         print(f'DRY_RUN_OK would tag {version} at {merge_commit} and publish the release with the verified dev assets')
         return 0
     # --publish: create the tag (ruleset must currently allow exactly this tag), draft release, upload, verify, publish.
@@ -564,7 +620,8 @@ def cut(api, repo, version, mode, repo_root='.'):
     if not isinstance(release, dict) or not release.get('id'):
         raise ValueError('draft release creation failed')
     upload_assets(api, repo, release['id'], work, manifest, repo_root=repo_root)
-    published = verify_published(api, repo, version, merge_commit, manifest, draft_ok=True, repo_root=repo_root)
+    published = verify_published(api, repo, version, merge_commit, manifest,
+                                 draft_ok=True, release_id=release['id'], repo_root=repo_root)
     api.patch(f'/repos/{repo}/releases/{release["id"]}', {'draft': False})
     print(f'PUBLISHED {version} id={published["id"]} at {merge_commit}')
     return 0

@@ -222,6 +222,11 @@ no-op, never workflow-level path or branch filters):
 - `verify` (existing tree verifier; keep its trust model). Diff-scoped `--base` verification skips
   only authenticated transport/archive work for unchanged trees; `MODEL.json`, `LATEST`, approval
   and registry checks always run, and new/changed anchors require full downloads in the same run.
+  A new anchor is accepted only from a `release/v<X.Y.Z>` head branch of this repository (never a
+  fork) whose `releases/v<X.Y.Z>/manifest.json` lists it with the same approval hash and runtime id;
+  the check runs before any dev asset is downloaded (`tools/release_anchor.py`). A green `verify`
+  proves the bytes equal a published dev seal. It does not authorize the anchor: the maintainers'
+  review of the release PR does (docs/PROMOTION.md, "Trust boundary").
 - `pr-rules`: title (above), branch name, path scope per branch type, `changes/unreleased/` fragment
   present for `model/*` and for `engine/*` PRs that change behavior (tools/workflows), not for DOCS-only.
 - `model-completeness`: runs `tools/check_model_branch.py` for `model/<model>` PRs; no-op success otherwise.
@@ -240,17 +245,37 @@ is run as `python3 tools/governance_audit.py --repo-root PATH --repo OWNER/REPO 
 (`--codeowners` defaults to `<repo-root>/.github/CODEOWNERS`; `REXL3_REPO`/`GH_TOKEN` environment
 fallbacks apply) and prints `PASS governance-audit` or one `FAIL <problem>` per problem.
 
+`pack-revisions` is scheduled daily plus manual, read-only and anonymous (no token). It fails when a
+pack revision that any `runtimes/**/model.lock.json` on main pins no longer resolves on Hugging Face at
+that exact commit, or a locked file is missing there or differs in size or (where the Hub lists one)
+SHA-256, or the repository is not visible anonymously. A sealed pin whose revision is gone passes only
+through its reviewed record in `.github/pack-revision-successors.json` (schema
+`rexl3.pack-revision-successors.v1`: `repo`, `revision`, `successor`, `reason`, `reference`), and only
+while the successor holds every locked file; a record that no lock uses, or whose revision resolves
+again, fails. Network failures are reported as `UNCHECKED`, never as a missing revision.
+
 ## 6. Checks before you open a PR
 
 ```bash
 umask 022                     # file modes in the inventory are 644/755
 git diff --check
 python3 -m unittest discover -s tools -p 'test_*.py'
+base="$(mktemp -d)/base"        # a checkout of the protected base, as CI uses
+git fetch origin main && git worktree add --detach "$base" origin/main
 python3 -B -E -s tools/verify_runtime_tree.py --root . \
   --approved runtimes/templates/APPROVED.json \
   --trusted-approvals runtimes/templates/APPROVALS.json \
-  --assets-dir "$(mktemp -d)"
+  --assets-dir "$(mktemp -d)" --base "$base"
+git worktree remove "$base"
 ```
+
+`--base` makes the verifier compare each runtime tree with the same tree on `main`: a tree that is
+byte-equal there needs no dev download. Without `--base`, every tree needs its authenticated dev
+assets in `--assets-dir`, so with an empty directory it reports a missing `approval.json` for each
+tree. A PR that adds or changes a runtime tree needs those assets either way
+(`tools/promote_runtime.py --download`, below). File modes count in that comparison, so make your
+checkout with the same `umask 022`: a clone made under a looser umask (such as 002) shows every tree
+as changed.
 
 The unit tests need only Python 3.12 and `git`. They use disposable Git repositories and synthetic
 fixtures; they make no network calls and run no GPU or model code. Paste the output into the PR
@@ -316,6 +341,16 @@ per problem:
 python3 tools/governance_audit.py --repo-root PATH --repo OWNER/REPO --token TOKEN
 ```
 
+**`tools/ci_pack_revisions.py`** — the `pack-revisions` check (section 5). One line per pinned
+revision (`PASS`, `SUPERSEDED`, `FAIL <problem>`, `UNCHECKED <reason>`) naming the runtime trees, roles,
+repository and revision, then a summary; exit 0 when all pass, 1 on any failure or unchecked pin, 2 on
+a usage error or an unreadable lock or record. `--root` defaults to `.`; without `--successors` no pin
+may be gone:
+
+```bash
+python3 tools/ci_pack_revisions.py --root PATH --successors .github/pack-revision-successors.json
+```
+
 **`tools/promote_runtime.py`** — creates the sealed tree and the `model/<model>` PR
 (`docs/PROMOTION.md`). `--version` is an integer `<N>`; `--target-commit` is the exact production base
 commit; `--assets-dir` is the root of a durable, verified dev-asset cache, one model version per
@@ -328,12 +363,19 @@ maintainer-written anchor for a version the registry does not hold yet (docs/PRO
 writing; when `MODEL.json` is new, `--display-name`, `--engine-family`, `--pack-format`,
 `--architecture` (repeatable) and `--pack KEY=VALUE` (repeatable) supply the metadata:
 
+Record the protected main base once before the first promotion. Reuse the same immutable
+`BASE_COMMIT` on the first and every later promotion; after the first commit, the release branch's
+`HEAD` is no longer an ancestor of `origin/main` and is not a valid replacement:
+
 ```bash
+git fetch origin main
+BASE_COMMIT="$(git rev-parse origin/main)"
+
 python3 tools/promote_runtime.py \
   --family <family> --model <model> --version <N> \
   --approve-tag engine-v<X.Y.Z>-<8hex> \
   --release-branch release/v<X.Y.Z> \
-  --target-commit "$(git rev-parse HEAD)" --prod-checkout "$PWD" \
+  --target-commit "$BASE_COMMIT" --prod-checkout "$PWD" \
   --assets-dir <durable-dev-assets> [--download] \
   --approved runtimes/templates/APPROVED.json \
   --trusted-approvals runtimes/templates/APPROVALS.json \
@@ -360,6 +402,15 @@ python3 tools/assemble_release_notes.py --repo-root PATH --version vX.Y.Z
 python3 tools/cut_release.py --version vX.Y.Z              # dry run (default)
 python3 tools/cut_release.py --version vX.Y.Z --publish    # tag + draft release, verify, publish
 python3 tools/cut_release.py --version vX.Y.Z --verify      # confirm published release matches manifest
+```
+
+**`tools/release_manifest.py`** — read-only; prints the optional `engine.source_archives` manifest
+block (one shared engine-source archive per distinct sealed digest, docs/RELEASING.md) for the
+models `releases/v<X.Y.Z>/manifest.json` lists. `--repo-root` defaults to `.`. Refusals print
+`MANIFEST_REFUSED: ...` on stderr and exit 2:
+
+```bash
+python3 tools/release_manifest.py --repo-root PATH --version vX.Y.Z --source-archives
 ```
 
 ## 7. Agent protocol (binding)
@@ -453,5 +504,9 @@ branch, review and check rules above.
 
 ## 9. Reporting problems
 
-A pack that misbehaves: send the output of `./launch.sh diagnostics` (an allow-list; read it before
-sharing) to the maintainers. A security problem: follow `SECURITY.md` and do not open a public issue.
+- A pack that misbehaves: open an issue with the **Bug report** form (`.github/ISSUE_TEMPLATE/bug-report.yml`),
+  open to everyone, and include the output of `./launch.sh diagnostics` (an allow-list; read it before
+  sharing). Testers and agents use the tester templates (`AGENTS.md` section 4).
+- A question, help with a setup, or an idea without a tested patch: GitHub Discussions
+  (`https://github.com/REXL3/REXL3/discussions`), not an issue.
+- A security problem: follow `SECURITY.md` and report it privately; never a public issue or discussion.

@@ -11,38 +11,58 @@ pack, the serving profile and every file in the tree.
 
 This repository is the **production** repository. It holds:
 
-- the sealed recipe trees under `runtimes/<family>/<model>/`, each produced by the dev repository's
-  approval and promotion tooling and never edited by hand;
+- the sealed recipe trees under `runtimes/<family>/<model>/`, each produced by the maintainers'
+  approval and promotion tooling ([docs/PROMOTION.md](docs/PROMOTION.md)) and never edited by hand;
 - the policy that decides which trees production accepts (`runtimes/templates/APPROVED.json` and
   `runtimes/templates/APPROVALS.json`);
 - the stdlib-Python verifier and promotion tools in `tools/`;
 - the AGPL-3.0 corresponding source of the engine release (`crates/`, `third_party/`, `testdata/`, `Cargo.toml`,
   `Cargo.lock`, `rust-toolchain.toml`, `SOURCE_BUILD.md`, `SOURCE_IDENTITY.json`), a snapshot of the
-  development repository at the release's engine commit.
+  engine source at the release's engine commit.
 
-Engine development, model validation and sealing happen in the development repository,
-`REXL3/REXL3-dev`; the engine source here is a snapshot of it, and `SOURCE_BUILD.md` says how to build it.
+Engine development, model validation and sealing happen before a release reaches this repository;
+the engine source here is a snapshot taken at the release's engine commit, `SOURCE_BUILD.md` says how to build it,
+and [docs/REPRODUCIBLE_BUILDS.md](docs/REPRODUCIBLE_BUILDS.md) says what must match for two builds to
+give the same binaries.
 Rules for contributing are in
 [CONTRIBUTING.md](CONTRIBUTING.md); how a recipe gets here is in [docs/PROMOTION.md](docs/PROMOTION.md).
 
-> **Status: v0.1.0 is released; v0.1.1 is being prepared.** The v0.1.0 models are published as
-> assets of the [v0.1.0 release](https://github.com/REXL3/REXL3/releases/tag/v0.1.0), built from
-> engine commit `afc9b5dfb69d070a306ffe6696d9b4f96db4ddec`. The v0.1.1 models below are sealed on
-> engine commit `75031112ba1279b6da97d5604be5160648cc9f2c` and are published as assets of the
-> v0.1.1 release when it is tagged; until then, install from v0.1.0.
+> **Status: v0.1.3 is the latest release.** The v0.1.3 models below are published as assets of
+> the [v0.1.3 release](https://github.com/REXL3/REXL3/releases/tag/v0.1.3), built from engine
+> commit `0c8bc43cf37318210544cd54da80b5b0bb6ccd76`. It is a fix release: every recipe in it was
+> qualified again on that one engine build. The earlier versions stay available: the
+> [v0.1.1 release](https://github.com/REXL3/REXL3/releases/tag/v0.1.1) and the
+> [v0.1.2 release](https://github.com/REXL3/REXL3/releases/tag/v0.1.2) (the same recipes, repackaged),
+> both on engine commit `75031112ba1279b6da97d5604be5160648cc9f2c`, and the
+> [v0.1.0 release](https://github.com/REXL3/REXL3/releases/tag/v0.1.0), built from engine commit
+> `afc9b5dfb69d070a306ffe6696d9b4f96db4ddec`.
 
-## v0.1.1 models
+## v0.1.3 models
 
 | Model | Version | Architecture | Runtime id | Profiles: context, nodes, port | Vision | Pack sheet |
 | --- | --- | --- | --- | --- | --- | --- |
-| Qwen3.8-27B | v4 | `qwen3_5` (family `qwen`) | `qwen38-27b-dflash2-exl3-4.00` | `qwen38-single-262k`: 262,144 tokens, one node, port 8889 | on | [qwen3.8-27b](docs/packs/qwen3.8-27b.md) |
-| Qwen3.8-Flash-Next | v3 | `qwen4_exp` (family `qwen_flash_next`) | `qwen38-flash-next-exl3-3.05` | `qwen38-flash-next-single-262k` (default) and `qwen38-flash-next-single-262k-draft`: 262,144 tokens, one node, port 8899 | off | [qwen3.8-flash-next](docs/packs/qwen3.8-flash-next.md) |
-| GLM-5.3-Flash | v2 | `glm` (glm5_next) | `glm53-flash-sage-2.25` | `glm53-flash-single`: 262,144 tokens, one node, port 8950 | on | [glm-5.3-flash](docs/packs/glm-5.3-flash.md) |
-| GLM-5.3-Flash, two nodes | v1 | `glm` (glm5_next) | `glm53-flash-tp2-sage-2.25` | `glm53-flash-tp2-1m`: 1,048,576 tokens, two nodes, port 8950 | on | [glm-5.3-flash-tp2](docs/packs/glm-5.3-flash-tp2.md) |
-| RED-SNOW-5.3-Flash, two nodes | v1 | `glm` (glm5_next) | `redsnow-5.3-flash-tp2-sage-4.91` | `redsnow-tp2-512k`: 524,288 tokens, two nodes, port 8952 | on | [red-snow-5.3-flash-tp2](docs/packs/red-snow-5.3-flash-tp2.md) |
-| Nemotron-3.5-Super-VL | v2 | `nemotron_h_omni` | `nemotron35-super-vl-sage-3.85` | `nemotron35-super-vl-single-1m`: 1,048,576 tokens, one node, port 9100 | on | [nemotron-3.5-super-vl](docs/packs/nemotron-3.5-super-vl.md) |
-| MiniCPM-V-4.7-35B-A3B | v1 | `minicpmv4_7` | `minicpmv47-35b-a3b-rexl3-sage-6.08` | `minicpmv47-single-262k`: 262,144 tokens, one node, port 8889 | on | [minicpm-v-4.7-35b-a3b](docs/packs/minicpm-v-4.7-35b-a3b.md) |
-| DeepSeek-V4.1-Flash-1017, two nodes | v1 | `deepseek_v41` (family `deepseek-v4.1`) | `dsv41-flash-1017-sage-rexl3-1.55` | `dsv41-tp2-1m`: 1,048,576 tokens, two nodes, port 8940 | off | [deepseek-v4.1-flash-1017-tp2](docs/packs/deepseek-v4.1-flash-1017-tp2.md) |
+| Qwen3.8-27B | v5 | `qwen3_5` (family `qwen`) | `qwen38-27b-dflash2-exl3-4.00` | `qwen38-single-262k`: 262,144 tokens, one node, port 8889 | on | [qwen3.8-27b](docs/packs/qwen3.8-27b.md) |
+| Qwen3.8-Flash-Next | v4 | `qwen4_exp` (family `qwen_flash_next`) | `qwen38-flash-next-exl3-3.05` | `qwen38-flash-next-single-262k` (default) and `qwen38-flash-next-single-262k-draft`: 262,144 tokens, one node, port 8899 | off | [qwen3.8-flash-next](docs/packs/qwen3.8-flash-next.md) |
+| CYBER-FROST-3.8 | v1 | `qwen4_exp` (family `qwen_flash_next`) | `cyberfrost-3.8-sage-rexl3-3.35` | `cyberfrost-3.8-single-262k`: 262,144 tokens, one node, port 8899 | off | [cyber-frost-3.8](docs/packs/cyber-frost-3.8.md) |
+| GLM-5.3-Flash | v3 | `glm` (glm5_next) | `glm53-flash-sage-2.25` | `glm53-flash-single`: 262,144 tokens, one node, port 8950 | on | [glm-5.3-flash](docs/packs/glm-5.3-flash.md) |
+| GLM-5.3-Flash, two nodes | v2 | `glm` (glm5_next) | `glm53-flash-tp2-sage-2.25` | `glm53-flash-tp2-1m`: 1,048,576 tokens, two nodes, port 8950 | on | [glm-5.3-flash-tp2](docs/packs/glm-5.3-flash-tp2.md) |
+| RED-SNOW-5.3-Flash, two nodes | v2 | `glm` (glm5_next) | `redsnow-5.3-flash-tp2-sage-4.91` | `redsnow-tp2-512k`: 524,288 tokens, two nodes, port 8952 | on | [red-snow-5.3-flash-tp2](docs/packs/red-snow-5.3-flash-tp2.md) |
+| Nemotron-3.5-Super-VL | v3 | `nemotron_h_omni` | `nemotron35-super-vl-sage-3.85` | `nemotron35-super-vl-single-1m`: 1,048,576 tokens, one node, port 9100 | on | [nemotron-3.5-super-vl](docs/packs/nemotron-3.5-super-vl.md) |
+| MiniCPM-V-4.7-35B-A3B | v2 | `minicpmv4_7` | `minicpmv47-35b-a3b-rexl3-sage-6.08` | `minicpmv47-single-262k`: 262,144 tokens, one node, port 8889 | on | [minicpm-v-4.7-35b-a3b](docs/packs/minicpm-v-4.7-35b-a3b.md) |
+| DeepSeek-V4.1-Flash-1017 | v2 | `deepseek_v41` (family `deepseek-v4.1`) | `dsv41-flash-1017-sage-1.55` | `dsv41-single-262k`: 262,144 tokens, one node, port 8940 | off | [deepseek-v4.1-flash-1017](docs/packs/deepseek-v4.1-flash-1017.md) |
+| DeepSeek-V4.1-Flash-1017, two nodes | v2 | `deepseek_v41` (family `deepseek-v4.1`) | `dsv41-flash-1017-sage-rexl3-1.55` | `dsv41-tp2-1m`: 1,048,576 tokens, two nodes, port 8940 | off | [deepseek-v4.1-flash-1017-tp2](docs/packs/deepseek-v4.1-flash-1017-tp2.md) |
+| Ling-3.1-Flash-1019 | v2 | `bailing_moe_v3` | `ling31-flash-1019-sage-1.51` | `ling31-single-262k`: 262,144 tokens, one node, port 8889 | off | [ling-3.1-flash-1019](docs/packs/ling-3.1-flash-1019.md) |
+
+Notes on this table:
+
+- **GLM-5.3-Flash, single node:** its `profile.json` also lists the opt-in choice
+  `glm53-flash-2.48-dflash-single`, which is not part of v0.1.3; use the default choice.
+- **CYBER-FROST-3.8** is new in v0.1.3. Its `profile.json` also lists the opt-in choice
+  `cyberfrost-3.8-dflash-single-262k`, which is not part of v0.1.3; use the default choice.
+- **DeepSeek-V4.1-Flash-1017, single node,** is in v0.1.0 and v0.1.3, and not in v0.1.1 or v0.1.2.
+- **RED-SNOW-5.3-Flash** has no single-node recipe in v0.1.3.
+- A pack sheet names the version it describes. Where that is an earlier version than this table's, the
+  v0.1.3 release notes hold the current version's figures.
 
 ## First release (v0.1.0) models
 
@@ -67,8 +87,8 @@ or port can differ from the table above. A recipe with vision off says so in its
 **The `tp2` two-node profiles** (GLM-5.3-Flash's `glm53-flash-tp2-1m`, RED-SNOW-5.3-Flash's
 `redsnow-tp2-512k` and DeepSeek-V4.1-Flash-1017's `dsv41-tp2-1m`) listen on the leader node's network
 address, not on localhost, and the server has no API key and no request log. Run them only on a
-private, trusted network, or behind a firewall or an SSH tunnel. An API key option is planned for the
-next release.
+private, trusted network, or behind a firewall or an SSH tunnel. An API key option is planned for a
+later release.
 
 ## Supported hardware
 
@@ -94,7 +114,7 @@ per runtime. Versioning is SemVer 0.x; the first release is **v0.1.0**.
   only after every in-scope model PR has been validated and merged. No model gets its own release or
   release candidate; a later release may add a single newly validated model as a new version only
   after v0.1.0 is released.
-- Every model in a release is either sealed on the dev freeze commit, or carries forward a previously
+- Every model in a release is either sealed on the release's freeze commit, or carries forward a previously
   sealed approval whose newer engine commits do not touch its scope, or re-seals on the new engine
   build with carried gate receipts; the freeze exists only so the whole group is validated on one
   engine build, and is never a release per model.
@@ -110,48 +130,72 @@ per runtime. Versioning is SemVer 0.x; the first release is **v0.1.0**.
 A **recipe** is one sealed runtime tree: the model, its serving profile, and the launcher. Operators
 install a released recipe from the release's assets, never from a development checkout.
 
-A release holds the assets of **every** model in it. Each model has an approval record named
-`<runtime-id>-v<N>-approval.json` and a runnable bundle named `<runtime-id>-v<N>-bundle.tar.gz`, plus
-source and evidence archives you do not need to run it. Download only your model's two files. The
-`bundle.archive` field inside the approval is the archive's name in the development release, not the
-release asset's name, so never use it to find the file. The steps:
+Everything is public: installing needs no GitHub account, no login and no GitHub CLI, only `curl`,
+`python3` and coreutils, as on any Ubuntu 24.04 host. A release holds the assets of **every** model in
+it. Your model needs three kinds: its approval record `<runtime-id>-v<N>-approval.json`, its bundle
+`<runtime-id>-v<N>-bundle.tar.gz`, and the engine binaries the approval names (the bundle ships without
+`bin/`). `v<N>` is your model's version in that release; the release manifest in this repository at
+the tag (`releases/<tag>/manifest.json`) gives it, with the SHA-256 of the approval. Each file is
+checked against a SHA-256 before it is used: the approval against the manifest, the bundle and each
+binary against the approval.
+
+Paste this block whole. It runs in a subshell, so the first failed check (`sha256sum` prints
+`FAILED`) stops it without closing your terminal, and nothing is placed in the install directory
+until every check has passed:
 
 ```bash
-# 1. Download your model's approval and bundle from the exact tag
-TAG=v0.1.1
-RUNTIME_ID=<runtime-id>          # the prefix of your model's asset names on the release page
-DL=$(mktemp -d "$HOME/rexl3-dl.XXXXXX")
-gh release download "$TAG" -R REXL3/REXL3 -D "$DL" \
-  -p "${RUNTIME_ID}-*-approval.json" -p "${RUNTIME_ID}-*-bundle.tar.gz"
-APPROVAL=$(ls "$DL"/*-approval.json); BUNDLE=$(ls "$DL"/*-bundle.tar.gz)   # exactly one of each
+TAG=v0.1.3
+RUNTIME_ID=<runtime-id>                  # from the model table, e.g. qwen38-27b-dflash2-exl3-4.00
+( set -euo pipefail                      # a subshell: a failed check stops it here, not your shell
+BASE="https://github.com/REXL3/REXL3/releases/download/$TAG"
+DEST="$HOME/rexl3/$TAG/$RUNTIME_ID"; test ! -e "$DEST"   # install each version into a new directory
+get() { curl -fsSL --proto '=https' --proto-redir '=https' -o "$2" "$1"; }
+DL=$(mktemp -d "$HOME/rexl3-dl.XXXXXX"); cd "$DL"; echo "downloads kept in $DL"
+# 1. The release manifest at the tag names your model's version and its approval's SHA-256
+get "https://raw.githubusercontent.com/REXL3/REXL3/$TAG/releases/$TAG/manifest.json" manifest.json
+PICK=$(python3 -I -c 'import json,sys
+[m] = [m for m in json.load(open(sys.argv[1]))["models"] if m["runtime_id"] == sys.argv[2]]
+print(m["version"], m["approval_sha256"])' manifest.json "$RUNTIME_ID")
+read -r N SHA <<<"$PICK"
+get "$BASE/$RUNTIME_ID-$N-approval.json" approval.json
+echo "$SHA  approval.json" | sha256sum -c -
+# 2. The bundle's SHA-256 must equal bundle.sha256 in the approval, before anything is extracted
+get "$BASE/$RUNTIME_ID-$N-bundle.tar.gz" bundle.tar.gz
+python3 -I -c 'import json,sys;print(json.load(open(sys.argv[1]))["bundle"]["sha256"]+"  bundle.tar.gz")' approval.json | sha256sum -c -
+# 3. Each engine binary the approval names (the bundle ships without bin/), checked the same way
+python3 -I -c 'import json,sys
+for p, i in json.load(open(sys.argv[1]))["engine_binaries"].items(): print(i["asset"], i["sha256"], p)' approval.json > binaries.txt
+while read -r asset sha path; do get "$BASE/$asset" "$asset"; echo "$sha  $asset" | sha256sum -c -; done < binaries.txt
+# 4. Extract, place each binary at its path with mode 0755, then move the tree into place
+mkdir tree; tar -xzf bundle.tar.gz -C tree
+while read -r asset sha path; do install -D -m 0755 "$asset" "tree/$path"; done < binaries.txt
+mkdir -p "$(dirname "$DEST")"; mv -T tree "$DEST"; echo "INSTALLED in $DEST" )
+```
 
-# 2. Verify before extracting: the bundle's SHA-256 must equal bundle.sha256 in the approval
-want=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["bundle"]["sha256"])' "$APPROVAL")
-have=$(sha256sum "$BUNDLE" | cut -d' ' -f1)
-[ "$want" = "$have" ] && echo BUNDLE_OK || echo "HASH MISMATCH: do not extract"
+If a check fails, do not use the files: download again into a new directory, and if it still fails
+report it (see "Reporting a problem" below). Keep the download directory the block prints (approval,
+manifest and bundle) for updates, rollback and bug reports. Then run the launcher lifecycle:
 
-# 3. Extract into a new directory
-mkdir -p "$HOME/rexl3/$TAG/$RUNTIME_ID" && tar -xzf "$BUNDLE" -C "$HOME/rexl3/$TAG/$RUNTIME_ID"
+```bash
 cd "$HOME/rexl3/$TAG/$RUNTIME_ID"
-
-# 4. Fetch the engine binaries the approval names (the bundle ships without bin/), check each one's
-#    SHA-256 against the approval, and install it at its path with mode 0755
-python3 -c 'import json,sys
-for p,i in (json.load(open(sys.argv[1])).get("engine_binaries") or {}).items(): print(i["asset"], i["sha256"], p)' "$APPROVAL" |
-while read -r asset sha path; do
-  mkdir -p "$(dirname "$path")"
-  gh release download "$TAG" -R REXL3/REXL3 -p "$asset" -O "$path" --clobber
-  [ "$(sha256sum "$path" | cut -d' ' -f1)" = "$sha" ] && chmod 0755 "$path" && echo "BINARY_OK $path" \
-    || { echo "HASH MISMATCH: $path"; rm -f "$path"; }
-done
-
-# 5. Run the launcher lifecycle
 ./launch.sh --yes install-deps                # pinned system packages and a private Python environment
 ./launch.sh doctor                            # read-only checks; must exit 0
 ./launch.sh print-command                     # the exact command, including the profile's port
 ./launch.sh --yes setup --accept-model-download   # downloads and verifies the pinned model
 ./launch.sh --yes start                       # foreground; verified READY before serving
 ```
+
+From v0.1.3 the launcher judges host packages by known-working versions, not by one exact build. Any
+NVIDIA 580-branch driver build from 580.142 is accepted. A build after 580.178.04, the highest that
+v0.1.3 was qualified on, prints the warning `DRIVER_NOT_YET_QUALIFIED` and the command continues.
+`DEPENDENCY_NOT_YET_QUALIFIED`, `NATIVE_NOT_YET_QUALIFIED` and `REBOOT_PENDING` are warnings in the same
+way. Results on a version newer than the qualified ones are not covered by the release's qualification
+evidence. A two-node recipe also needs `libnccl2` 2.30.7 or later, the same version on both nodes.
+Section 8 of the [user guide](docs/USER_GUIDE.md) lists what is still refused.
+
+The recipes of v0.1.1 and v0.1.2 pin the driver packages at exactly `580.173.02-0ubuntu0.24.04.1`, and
+their `install-deps` and `doctor` exit 20 on a host that has moved past that build: see "Known issues"
+in the [v0.1.1 release notes](releases/v0.1.1/NOTES.md), or use v0.1.3.
 
 Run the launcher as your normal user, never with `sudo`. `--yes` approves routine package
 installation only; the model download needs the separate `--accept-model-download` consent. From a
@@ -215,7 +259,7 @@ earlier digest of a version keep verifying); an unlisted version or digest is re
 ## Run your own model or recipe (advanced)
 
 Advanced users can point the engine at their own model directory or pack with the server binary
-`rexl3-serve` (built from the dev repository), e.g.:
+`rexl3-serve` (built from this repository's engine source, see `SOURCE_BUILD.md`), e.g.:
 
 ```bash
 rexl3-serve --model <model-dir> [--draft <draft-dir>] --host 127.0.0.1 --port 8889 \
@@ -231,12 +275,12 @@ rexl3-serve --model <model-dir> [--draft <draft-dir>] --host 127.0.0.1 --port 88
   default.
 - **Your own profile:** a runtime profile is a JSON file (`rexl3.runtime-profile.v1`) that pins argv,
   environment, capabilities and the model lock. Writing a new profile and getting it sealed is the
-  promotion path described in this repository's [docs/PROMOTION.md](docs/PROMOTION.md) and the dev
-  repository's `CONTRIBUTING.md`.
+  promotion path described in this repository's [docs/PROMOTION.md](docs/PROMOTION.md) and
+  [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Engine features
 
-All details below are read from the engine's source on dev main.
+All details below are read from the engine source in this repository (`crates/`).
 
 ### OpenAI-compatible API
 
@@ -253,8 +297,10 @@ All details below are read from the engine's source on dev main.
 | `GET /metrics` | Prometheus text: requests, queue, tokens, speculation, prefix-cache counters, build info |
 
 `response_format` values `json_object` and `json_schema` are refused (plain text only). `n` other
-than 1, `logit_bias`, non-zero penalties, `tool_choice` `required`/named function,
-`parallel_tool_calls` and per-token logprobs are refused by name with a 400.
+than 1, `logit_bias`, non-zero penalties, `tool_choice` `required`/named function and per-token
+logprobs are refused by name with a 400. From v0.1.3 `parallel_tool_calls` is accepted: `true`, null
+or absent returns every tool call the reply makes, and `false` ends the reply at its first complete
+tool call. Earlier releases refuse the field with a 400.
 
 ### Speculative decoding
 
@@ -290,7 +336,7 @@ Image input is inline base64 in a data URI (`image_url` part). Remote HTTPS imag
 under an owner vision exception; see the capability contract below); `--max-image-tokens` bounds image tokens. Towers exist for Qwen, GLM
 (glm5_next, 24-layer), MiniCPM-V-4.7 and Nemotron Omni; the Nemotron engine also accepts video as a
 frame list (`--max-video-frames`, `--max-video-tokens`, `--video-pruning-rate`, `--video-evs-strict`,
-`--no-video`), but no first-release profile declares video (`capabilities.video` is `false` in every
+`--no-video`), but no released profile declares video (`capabilities.video` is `false` in every
 profile). Audio is refused by every family.
 
 ### Reasoning controls
@@ -307,8 +353,9 @@ thought.
 ### Memory admission planning
 
 Before reading a weight, the engine plans from `MemAvailable` and **refuses a configuration that does
-not fit** (fail-closed). `REXL3_MEMORY_FLOOR_GIB` sets the free-memory floor (default 8, fractions
-allowed, ≥0.25 validated). KV pool and slots are sized from the plan (`--slots`, `--kv-tokens`,
+not fit** (fail-closed). `REXL3_MEMORY_FLOOR_GIB` sets the free-memory floor (engine default 8, fractions
+allowed, ≥0.25 validated; a recipe's `profile.json` can set its own, as Ling-3.1-Flash-1019 does with
+1.5 from v0.1.3). KV pool and slots are sized from the plan (`--slots`, `--kv-tokens`,
 `--kv-headroom-tokens`); the prefix cache is carved from spare memory.
 
 ### EXL3 formats
@@ -339,8 +386,8 @@ Every released model must deliver, and prove at its real context and slot count:
 Every PR to `main` must pass four required checks, each of which always reports (job-level conditions
 that succeed as a no-op; never workflow-level path or branch filters):
 
-- `verify` — the production gate: from the protected base revision, it downloads the authenticated dev
-  release assets for newly added or changed candidate trees (`tools/fetch_dev_assets.py`, diff-scoped against
+- `verify` — the production gate: from the protected base revision, it downloads the authenticated seal
+  assets (approvals and archives) for newly added or changed candidate trees (`tools/fetch_dev_assets.py`, diff-scoped against
   `main` with 4-worker concurrency; full sweep on `main` pushes), verifies every tree, `MODEL.json`, `LATEST`,
   and immutable/append-only registry anchor under `runtimes/templates/APPROVALS.json` +
   `runtimes/templates/approvals/<family>/<model>.json` (`tools/verify_runtime_tree.py`), and runs the unit tests.
@@ -375,12 +422,16 @@ Always use the structured templates in `.github/ISSUE_TEMPLATE/` (including when
   **no bare feature requests.** Because this repository ships the complete engine source tree (`crates/`,
   `Cargo.toml`, `SOURCE_BUILD.md`), any proposed feature, drafter integration, kernel optimization, or
   runtime improvement must include a **working `git diff` that you built, tested, and validated on your
-  own setup at the profile's full supported context (`262,144` for `tp1` / `1,048,576` for `tp2`)**,
+  own setup at the profile's full context window (`--max-model-len` in its sealed `profile.json`:
+  262,144, 524,288 or 1,048,576 depending on the profile)**,
   together with exactness checks (`drafted == serial`) and measured before/after numbers so the
-  maintainers can test it in `REXL3/REXL3-dev`, validate it, and promote it to `REXL3/REXL3`.
+  maintainers can test it, validate it, and promote it into a release.
 
-Issues are public: anyone can read them, and only invited testers and the maintainers can open or
-comment on them. Testers submit code as a `git diff` in an issue and do not open pull requests. Never paste raw logs, prompts, credentials or tokens. Report a security problem via [SECURITY.md](SECURITY.md), never as an issue.
+Issues are public: anyone can read them and anyone can open one. If you only need to report a failure,
+use the short **Bug report** form (`.github/ISSUE_TEMPLATE/bug-report.yml`, `[bug] `): the release tag, the
+runtime id and profile, what happened, the steps, and the output of `./launch.sh diagnostics`. Questions,
+help with a setup, and ideas without a tested patch go to
+[Discussions](https://github.com/REXL3/REXL3/discussions). Testers submit code as a `git diff` in an issue and do not open pull requests. Never paste raw logs, prompts, credentials or tokens. Report a security problem via [SECURITY.md](SECURITY.md), never as an issue.
 
 ## Licence and corresponding source
 
@@ -390,7 +441,6 @@ and that repository's own licence governs the weights. Third-party notices are i
 `THIRD_PARTY_NOTICES.md` and `sbom/`.
 
 Binaries in a release archive are built from the source commit recorded in the recipe's approval
-record (`approval.json` in the sealed tree, `<runtime-id>-v<N>-approval.json` on the release), in the
-dev repository. The same Corresponding Source is in this repository (`SOURCE_BUILD.md`,
+record (`approval.json` in the sealed tree, `<runtime-id>-v<N>-approval.json` on the release). The same Corresponding Source is in this repository (`SOURCE_BUILD.md`,
 `SOURCE_IDENTITY.json`) and is attached to each release as an asset; anyone who receives a binary and
 needs its Corresponding Source can also ask the maintainers.

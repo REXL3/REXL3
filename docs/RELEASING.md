@@ -2,7 +2,9 @@
 
 One product version for the engine and its recipes. Releases are cut only by maintainers personally —
 never by agents, never by automation. Agents never create, edit, publish or delete releases or tags
-(CONTRIBUTING.md section 7).
+(CONTRIBUTING.md section 7). After a release is published, a maintainer runs the `attest-release`
+workflow, which signs attestations for its assets and changes nothing in the release ("Release
+attestations" below).
 
 ## Versioning
 
@@ -90,7 +92,9 @@ A `release/v<X.Y.Z>` branch is opened by a maintainer only (CONTRIBUTING.md sect
   {`dev_commit`, `dev_tree`, `engine_release_tag`, artifact digests}, `models` [{`family`, `model`,
   `version` (v<N>), `runtime_id`, `approval_sha256`, and for a carried-forward model
   `carried_forward`, `qualified_engine_release_tag`, `qualification_tier`, `scope_diff_base`}],
-  `notes`. The release PR attaches the release-scope classification (`tools/release_scope.py
+  `notes`. Two keys are optional: `engine.source_archives` ("Shared engine source archive" below) and
+  the top-level `evidence_assets` ("Evidence archives kept on the development release" below). The
+  release PR attaches the release-scope classification (`tools/release_scope.py
   classify` output) for each model, naming its tier and its scope base (the exact commit the tier
   was assessed against).
 - `releases/v<X.Y.Z>/NOTES.md` — the assembled release notes.
@@ -148,6 +152,107 @@ verification; carried-gate sources must be pinned by the protected base registry
   unknown headings, empty fragments and duplicate slugs are refused (`NOTES_REFUSED: ...` on stderr,
   exit 2).
 
+## Shared engine source archive
+
+Every sealed approval names its own engine corresponding-source archive (`engine_source_asset`, with
+its sha256 and size). When several models are sealed from one engine build those archives are the
+same bytes, and a release that lists them per model publishes the same archive once per model.
+
+A manifest may carry the optional key `engine.source_archives` to publish each distinct archive once:
+
+```json
+"source_archives": {
+  "rexl3-engine-source-<X.Y.Z>-<8hex>.tar.gz": {"sha256": "<64 hex>", "bytes": <size>}
+}
+```
+
+- The name is the unified engine-source name of the dev engine release the approval was built on
+  (`engine-v<X.Y.Z>-<8hex>`: the approval's unified tag, or the release its `engine_binaries` name).
+  A later unified seal on the same engine release names the same asset.
+- Print the block for the models a manifest lists (read-only; it reads the sealed approvals on the
+  checkout and refuses two approvals that give one name different bytes):
+
+  ```bash
+  python3 tools/release_manifest.py --repo-root PATH --version vX.Y.Z --source-archives
+  ```
+
+- With the key, `tools/cut_release.py` requires every model's sealed `engine_source_asset` sha256
+  and size to equal exactly one entry, and every entry to be used. The approval is not changed: it
+  still names its own digest, and the tool maps it to the shared asset by that digest. `--publish`
+  downloads each model's archive from its dev release, verifies it against the approval as before,
+  and writes the shared asset once; a second archive for the same name with other bytes, or bytes
+  that differ from the manifest, is refused. `--verify` also compares the published asset's size and
+  digest with the manifest. An approval sealed with its own bundled executables and a legacy tag
+  names no engine release and cannot share; a manifest that lists such a model omits the key.
+- The expected asset set is then four assets per model (approval, bundle, wrapper source, evidence),
+  one shared engine-source asset per distinct digest, and the engine artifacts. It is three assets
+  per model (approval, bundle, wrapper source) when the manifest also keeps the evidence archives on
+  the development release (next section).
+- Without the key nothing changes: `v0.1.0` and `v0.1.1` keep their per-model
+  `<runtime-id>-v<N>-engine-source.tar.gz` assets and verify as published. To verify an older
+  release, run `--verify` with `--repo-root` at an export of that release's tag when main has since
+  moved a model's `MODEL.json` on.
+- `tools/assemble_release_notes.py` lists each shared archive with its sha256 and size under "Assets
+  and checksums".
+
+A release that ships already-sealed approvals again on the same engine build (a packaging release)
+lists the same models, versions and approval hashes, and the same `engine` block, plus
+`engine.source_archives`. Its models are not `carried_forward` (that names an earlier engine release
+than the manifest's). Its release PR changes only `releases/v<X.Y.Z>/`, `CHANGELOG.md` and the
+consumed fragments: no tree and no registry anchor changes, so nothing is resealed or requalified.
+
+## Evidence archives kept on the development release
+
+Every sealed approval binds one evidence archive (`evidence_asset`: its name, sha256, size and the
+sha256 of every file in it). The archive holds the qualification receipts and the raw run files they
+reference, and those run files can include details of the hosts the qualification ran on. By
+default a release publishes one `<runtime-id>-v<N>-evidence.tar.gz` per model.
+
+A manifest may carry the optional top-level key `evidence_assets` to keep those archives on the
+development release instead of publishing them:
+
+```json
+"evidence_assets": "dev-release"
+```
+
+- `"dev-release"` is the only accepted value. Any other value and the key inside `engine` or a
+  model entry are refused. The manifest's top-level keys are a closed set (`schema`, `version`,
+  `engine`, `models`, `notes`, `evidence_assets`; `tools/release_manifest.py`), so a misspelt
+  switch is refused instead of ignored. Check the mode before `--publish` all the same: the dry run
+  and the assembled notes both state it (below), and a published release cannot be changed.
+- Verification does not change. `tools/cut_release.py --publish` still downloads every model's
+  evidence archive from its development release, unpacks it in that model's own stage and verifies
+  it against the sealed approval with every other asset (archive digest, size and file inventory,
+  every receipt and every raw file a receipt references). A missing or altered archive refuses the
+  cut before the tag or the draft release exists.
+- What changes is the published asset set: the verified evidence archive is not uploaded, and it is
+  not expected on the release. The expected set is then the approval, the bundle and the wrapper
+  source per model, the engine source (per model, or shared with `engine.source_archives`) and the
+  engine artifacts. `--publish` and `--verify` both require exactly that set, so `--verify` refuses a
+  release of such a manifest that carries an evidence archive. The dry run prints an
+  `EVIDENCE_ON_DEV_RELEASE` line before `DRY_RUN_OK`, so the mode is visible before `--publish`.
+- Nothing sealed changes. The approval, its registry anchor and the promoted tree are the same bytes
+  either way, and the approval still names the evidence archive and its digest. The pull-request
+  checks (`verify`, `model-completeness`) read the development release, not the product release, and
+  authenticate each tree against the full evidence exactly as before.
+- `tools/assemble_release_notes.py` reads each model's sealed approval from the checkout (pinned to
+  the manifest's `approval_sha256`). The "Evidence" column then says the archive is not a release
+  asset, and "Assets and checksums" lists each archive's name, sha256 and size with the development
+  release that holds it, and states that the archives are not published with the release and are
+  available to the maintainers. A model's free-text `evidence` field is not shown for such a
+  manifest.
+- What a reader of the product release gives up: the published approval lists the digest of the
+  evidence archive and of every file in it, but the files themselves cannot be downloaded, so the
+  receipts cannot be re-checked from the product release alone. The bundle, the wrapper source and
+  the engine source are still published and still match the digests in the published approval. The
+  pack sheets (`docs/packs/`) for such a release must not point readers to an evidence release asset.
+- Without the key nothing changes: `v0.1.0`, `v0.1.1` and `v0.1.2` published their evidence
+  archives and verify as published.
+
+The switch is per release and is decided by the maintainers in the release PR, where the manifest
+is reviewed. It has to be on `main` in the tools before the ceremony: an older `cut_release.py`
+does not know the key and would publish the archives.
+
 ## The cut_release ceremony (maintainers only)
 
 No GitHub App. The ceremony is run by a maintainer personally on their own machine with an
@@ -164,11 +269,17 @@ rulesets or settings):
    merge commit, a draft release with the notes and assets, verifies uploaded digests, then publishes.
 5. The maintainer restores the tag ruleset; `python3 tools/cut_release.py --version vX.Y.Z --verify`
    confirms the lock is restored and the published release matches the manifest.
+6. The maintainer runs the `attest-release` workflow from `main` for the tag and checks one asset
+   ("Release attestations" below):
+
+   ```bash
+   gh workflow run attest-release.yml -R REXL3/REXL3 --ref main -f tag=vX.Y.Z
+   ```
 
 ### Agents and the ceremony
 
 An agent that prepares a release runs only the read-only steps: the dry run (step 2) and, after the maintainer has
-published, `--verify`. For each write step (3, 4 and 5) it posts a decision packet (AGENTS.md, Always 9) with the exact
+published, `--verify`. For each write step (3, 4, 5 and 6) it posts a decision packet (AGENTS.md, Always 9) with the exact
 command, the tag, the release PR merge commit printed in the `DRY_RUN_OK` line, the checkout whose
 `releases/<version>/NOTES.md` becomes the release body, and what is restored afterwards. `cut_release.py` tags the
 release PR's merge commit but reads `NOTES.md` from the checkout it runs in, so the packet names that checkout and the
@@ -177,6 +288,56 @@ command, tag or checkout needs a new packet.
 
 `--publish` and `--verify` are mutually exclusive; `--repo` defaults to `REXL3/REXL3` and
 `--repo-root` to `.`; refusals print `CUT_REFUSED: ...` on stderr and exit 2.
+
+## Release attestations
+
+Every asset of a published release (approvals, bundles, wrapper and engine source archives, evidence
+archives when published, engine binaries) gets a GitHub artifact attestation: a SLSA build-provenance
+statement signed through Sigstore and stored with this repository. The `attest-release` workflow
+(`.github/workflows/attest-release.yml`) makes it. A maintainer runs the workflow from `main` after
+the ceremony (step 6); it refuses any other branch.
+
+- Its first job has a read-only token. It runs `tools/attest_release.py` from `main` with the release
+  tag checked out as data, and refuses unless the release is published and immutable, the tag points
+  at a commit that `main` contains, the manifest, notes and registry at that commit agree, the
+  published asset names equal the expected set, and every asset's downloaded bytes have the SHA-256
+  the release commit names for it (the manifest's approval hash and engine artifacts, and each sealed
+  approval's bundle, source, engine-source, evidence and engine-binary records). It passes only
+  `<sha256>  <name>` lines on.
+- Its second job alone can mint the OIDC token and write attestations. It runs no repository code: it
+  checks the line format and calls `actions/attest-build-provenance`, pinned by commit, with those
+  lines as subjects.
+- It can be re-run, and run for a release published before it existed (v0.1.0 to v0.1.3). A second run
+  adds another attestation for the same digests.
+
+What an attestation proves: this repository's `attest-release` workflow, from `main`, on a GitHub-hosted
+runner, found these exact bytes on the release and matched each one to the digest that the reviewed
+release commit names. A replaced or extra asset, a release cut from a commit outside `main`, or bytes
+the sealed approvals do not name gets no attestation.
+
+What it does not prove: how the bytes were built. The engine binaries and archives are built and sealed
+on maintainer-operated GB10 hosts in the development repository and reach this release through the
+ceremony; no GitHub-hosted runner builds them. The attestation's "build" is this check, not a
+compilation. Trust in the build itself still rests on the maintainers' hosts and on the
+corresponding source published with the release.
+
+Users verify a downloaded asset with GitHub CLI 2.51.0 or later (the `gh` in Ubuntu 24.04's own
+archive is older; install a current release from cli.github.com):
+
+```bash
+gh attestation verify <asset> -R REXL3/REXL3 \
+  --signer-workflow REXL3/REXL3/.github/workflows/attest-release.yml \
+  --source-ref refs/heads/main --deny-self-hosted-runners
+```
+
+It passes only for an attestation signed by this workflow, run from `main` of this repository on a
+GitHub-hosted runner, for exactly those bytes. Without `--signer-workflow` and `--source-ref` it would
+also accept an attestation from any other workflow or branch of the repository.
+
+Separately, GitHub itself signs a release attestation for every immutable release (all published
+releases have one). It binds the tag, its commit and every asset digest; `gh release verify vX.Y.Z -R
+REXL3/REXL3` and `gh release verify-asset vX.Y.Z <asset> -R REXL3/REXL3` (GitHub CLI 2.75.0 or later)
+check it. It proves the bytes are that release's assets, not which commit named them.
 
 ## Immutability
 
@@ -206,6 +367,11 @@ At the release PR:
 - [ ] The single PR contains every promoted tree, its modular registry anchor and pack doc, and the
       corresponding engine source; diff-scoped verification fully authenticated every new/changed tree.
 - [ ] The manifest lists the agreed release group (all in-scope models; no model outside the group).
+- [ ] If the manifest carries `engine.source_archives`, the block equals the output of
+      `tools/release_manifest.py --source-archives` for this manifest.
+- [ ] If the release keeps its evidence archives on the development release, the manifest carries
+      `"evidence_assets": "dev-release"`, the dry run prints `EVIDENCE_ON_DEV_RELEASE`, and no pack
+      sheet or note points to an evidence release asset.
 - [ ] `releases/v<X.Y.Z>/NOTES.md` assembled from fragments via
       `tools/assemble_release_notes.py`; `CHANGELOG.md` entry added; consumed
       `changes/unreleased/*.md` fragments deleted.
@@ -219,6 +385,9 @@ At the ceremony:
       uploaded digests, publishes.
 - [ ] Maintainer restores the tag ruleset; `python3 tools/cut_release.py --version vX.Y.Z --verify` confirms the
       lock is restored and the release matches the manifest.
+- [ ] Maintainer runs `gh workflow run attest-release.yml -R REXL3/REXL3 --ref main -f tag=vX.Y.Z`; the run
+      prints `SUBJECTS_OK` with the release's asset count and both jobs pass; `gh attestation verify` (above)
+      passes on one downloaded asset.
 
 After the release:
 

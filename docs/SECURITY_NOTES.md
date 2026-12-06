@@ -41,8 +41,14 @@ too; use it on a machine that other people log in to, because any local account 
 
 ## 4. Firewall the two-node link
 
-The two nodes exchange every prompt, as token ids, over the fabric addresses in your site file. That traffic is not encrypted,
-and the nodes do not authenticate each other beyond checking that they run the same build and pack.
+The two nodes exchange every prompt, as token ids, over the fabric addresses in your site file. That traffic is not encrypted.
+
+From v0.1.4, `./launch.sh start` draws a new group key for every start and hands it to each rank without putting it in a
+command line, environment variable or log. The leader drops a connection to `tp_port` that does not identify itself as a rank
+or does not prove that key, without ending the group's boot (`event=tp_connection_dropped` in the leader's log); the boot log of
+each rank shows `event=tp_auth mode=hmac`. This keeps other processes out of the group. It does not protect the frames after the
+rendezvous: a machine that can sit in the path on the fabric network can still read or change them. Ranks started by hand run
+without a key (`mode=none`). Releases before v0.1.4 check only that both nodes run the same build and pack.
 
 - Use a dedicated cable or a VLAN for the fabric addresses. Do not bridge or route that network to your LAN.
 - On the leader, accept connections to `tp_port` only from the follower's fabric address, and NCCL's TCP ports only between the
@@ -93,6 +99,21 @@ binary and the shell environment it runs.
 Do all three before you extract or run anything. Stop at the first mismatch: do not extract or run the files, download them
 again, and if they still differ, report it as described in SECURITY.md.
 
+**The install script.** From v0.1.4 a release also carries `rexl3-install.sh`, which runs steps 1 and 2 itself before it
+installs anything. The README's install command checks the script's SHA-256 before running it. To check the script against the
+same git-tree anchor as step 1 instead, compare it with the value the release manifest records for it:
+
+```bash
+curl -fsSL "https://raw.githubusercontent.com/REXL3/REXL3/$TAG/releases/$TAG/manifest.json" -o manifest.json
+want=$(python3 -c 'import json,sys
+print(json.load(open(sys.argv[1]))["engine"]["artifacts"].get("rexl3-install.sh",""))' manifest.json)
+have=$(sha256sum rexl3-install.sh | cut -d' ' -f1)
+[ -n "$want" ] && [ "$want" = "$have" ] && echo INSTALLER_OK || { echo "INSTALLER MISMATCH: stop"; exit 1; }
+```
+
+Read the script before you run it if you like; it does not use `sudo` and refuses to run as root. Releases before v0.1.4 have no install script: use the
+three steps below.
+
 **1. Check the approval against this repository's git tree.** Each release's manifest, committed at the release tag, records the
 SHA-256 of every approval it ships. Tags in this repository cannot be moved or deleted, so this anchor does not travel with the
 release assets. With `$TAG`, `$RUNTIME_ID` and the downloaded approval `$APPROVAL` as in the user guide (section 4.2):
@@ -112,9 +133,9 @@ so that the hashes you compare against are the ones the repository recorded.
 
 **3. Check the release attestation.**
 
-> **Pending.** This step depends on a change that is still under review: a maintainer-run workflow on `main`,
-> `attest-release.yml`, that signs an attestation for every asset of a published release. It applies only to releases whose
-> notes say their assets are attested; until then, steps 1 and 2 are the check.
+> **Only for attested releases.** A maintainer-run workflow on `main`, `attest-release.yml`, signs an attestation for every
+> asset of a published release. This step applies only to releases whose notes say their assets are attested; for any other
+> release, steps 1 and 2 are the check.
 
 With the GitHub CLI 2.51.0 or later (Ubuntu 24.04's own `gh` 2.45 has no `attestation` command; install a current release from
 cli.github.com), for each downloaded asset:

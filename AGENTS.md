@@ -33,42 +33,12 @@ Before running a model, read its pack sheet (`docs/packs/<model>.md`) and its `r
 
 ### 2. End-to-end launch workflow on a GB10 host
 
-Follow [docs/USER_GUIDE.md](docs/USER_GUIDE.md) section 3:
+Install with the commands in the [README](README.md), section "Install and run a recipe" (the steps are explained in [docs/USER_GUIDE.md](docs/USER_GUIDE.md) sections 3 and 4). They need no GitHub account, login or GitHub CLI: every asset is public and is downloaded with plain `curl` over HTTPS, and each file is checked against the release's SHA-256 values before it is used. Do not keep a copy of those commands here or in your own notes: use the README's, at the tag you are testing. They install into `~/rexl3/<tag>/<runtime-id>`. Then, from that directory:
 
 ```bash
-TAG=v0.1.1
-RUNTIME_ID=qwen38-27b-dflash2-exl3-4.00   # choose from the table above
-
-DL=$(mktemp -d "$HOME/rexl3-dl.XXXXXX")
-gh release download "$TAG" -R REXL3/REXL3 -D "$DL" \
-  -p "${RUNTIME_ID}-*-approval.json" -p "${RUNTIME_ID}-*-bundle.tar.gz"
-APPROVAL=$(ls "$DL"/*-approval.json)
-BUNDLE=$(ls "$DL"/*-bundle.tar.gz)
-
-# 1. Verify bundle archive SHA-256 against the sealed approval before extracting
-want=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["bundle"]["sha256"])' "$APPROVAL")
-have=$(sha256sum "$BUNDLE" | cut -d' ' -f1)
-[ "$want" = "$have" ] && echo BUNDLE_OK || { echo "HASH MISMATCH"; exit 1; }
-
-mkdir -p "$HOME/rexl3/$TAG/$RUNTIME_ID"
-tar -xzf "$BUNDLE" -C "$HOME/rexl3/$TAG/$RUNTIME_ID"
-cd "$HOME/rexl3/$TAG/$RUNTIME_ID"
-
-# 2. Fetch the engine binaries the approval names (the bundle ships without bin/), check each one's
-#    SHA-256 against the approval, and install it at its path with mode 0755
-python3 -c 'import json,sys
-for p,i in (json.load(open(sys.argv[1])).get("engine_binaries") or {}).items(): print(i["asset"], i["sha256"], p)' "$APPROVAL" |
-while read -r asset sha path; do
-  mkdir -p "$(dirname "$path")"
-  gh release download "$TAG" -R REXL3/REXL3 -p "$asset" -O "$path" --clobber
-  [ "$(sha256sum "$path" | cut -d' ' -f1)" = "$sha" ] && chmod 0755 "$path" && echo "BINARY_OK $path" \
-    || { echo "HASH MISMATCH: $path"; rm -f "$path"; }
-done
-
-# 3. Install pinned dependencies, run read-only doctor, download/verify model weights, and start
-./launch.sh --yes install-deps
-./launch.sh doctor
-./launch.sh --yes setup --accept-model-download
+./launch.sh --yes install-deps                    # asks for sudo for the pinned system packages only
+./launch.sh doctor                                # read-only checks; must exit 0
+./launch.sh --yes setup --accept-model-download   # downloads and verifies the model
 ./launch.sh verify
 ./launch.sh --yes start
 ```

@@ -66,37 +66,17 @@ such as `v0.1.3`. A line starting with `#` inside a code block is a comment.
 
 ## 3. Quick start
 
-For a single-node recipe, paste this block whole. It runs in a subshell: the first failed check
-(`sha256sum` prints `FAILED`) stops it without closing your terminal, and nothing is placed in the
-install directory until every check has passed. Sections 4.2 to 4.4 explain each step.
+For a single-node recipe, run this. It downloads the release's install script, checks its SHA-256
+against the value the release notes list for `rexl3-install.sh` under "Assets and checksums", and only
+then runs it. If `sha256sum` prints `FAILED`, the script does not run. Section 4.2 says what the script
+checks; to read it first, run the `curl` line alone, open the file, then run the rest.
 
 ```bash
-TAG=v0.1.3
+TAG=v0.1.4
 RUNTIME_ID=<runtime-id>                  # from the model table, e.g. qwen38-27b-dflash2-exl3-4.00
-( set -euo pipefail                      # a subshell: a failed check stops it here, not your shell
-BASE="https://github.com/REXL3/REXL3/releases/download/$TAG"
-DEST="$HOME/rexl3/$TAG/$RUNTIME_ID"; test ! -e "$DEST"   # install each version into a new directory
-get() { curl -fsSL --proto '=https' --proto-redir '=https' -o "$2" "$1"; }
-DL=$(mktemp -d "$HOME/rexl3-dl.XXXXXX"); cd "$DL"; echo "downloads kept in $DL"
-# 1. The release manifest at the tag names your model's version and its approval's SHA-256
-get "https://raw.githubusercontent.com/REXL3/REXL3/$TAG/releases/$TAG/manifest.json" manifest.json
-PICK=$(python3 -I -c 'import json,sys
-[m] = [m for m in json.load(open(sys.argv[1]))["models"] if m["runtime_id"] == sys.argv[2]]
-print(m["version"], m["approval_sha256"])' manifest.json "$RUNTIME_ID")
-read -r N SHA <<<"$PICK"
-get "$BASE/$RUNTIME_ID-$N-approval.json" approval.json
-echo "$SHA  approval.json" | sha256sum -c -
-# 2. The bundle's SHA-256 must equal bundle.sha256 in the approval, before anything is extracted
-get "$BASE/$RUNTIME_ID-$N-bundle.tar.gz" bundle.tar.gz
-python3 -I -c 'import json,sys;print(json.load(open(sys.argv[1]))["bundle"]["sha256"]+"  bundle.tar.gz")' approval.json | sha256sum -c -
-# 3. Each engine binary the approval names (the bundle ships without bin/), checked the same way
-python3 -I -c 'import json,sys
-for p, i in json.load(open(sys.argv[1]))["engine_binaries"].items(): print(i["asset"], i["sha256"], p)' approval.json > binaries.txt
-while read -r asset sha path; do get "$BASE/$asset" "$asset"; echo "$sha  $asset" | sha256sum -c -; done < binaries.txt
-# 4. Extract, place each binary at its path with mode 0755, then move the tree into place
-mkdir tree; tar -xzf bundle.tar.gz -C tree
-while read -r asset sha path; do install -D -m 0755 "$asset" "tree/$path"; done < binaries.txt
-mkdir -p "$(dirname "$DEST")"; mv -T tree "$DEST"; echo "INSTALLED in $DEST" )
+curl -fsSLO --proto '=https' "https://github.com/REXL3/REXL3/releases/download/$TAG/rexl3-install.sh" &&
+  echo "<sha256 of rexl3-install.sh>  rexl3-install.sh" | sha256sum -c - &&
+  bash rexl3-install.sh --tag "$TAG" --runtime-id "$RUNTIME_ID"
 ```
 
 Then, if it printed `INSTALLED`:
@@ -131,6 +111,18 @@ an edit. Pick the version a maintainer told you to test.
 
 ### 4.2 Download the release
 
+The install script (section 3) does sections 4.2 to 4.4 for you, in this order, and stops at the
+first failed check: it refuses a host that is not Linux; reads `v<N>` and the approval's SHA-256 from
+the release manifest at the tag; checks the approval; refuses a host whose machine type (`uname -m`)
+differs from the one in the engine binaries' asset names (`-linux-aarch64-`); checks the bundle and each
+engine binary (size and SHA-256); extracts only plain files that the approval lists, each with its
+SHA-256, size and mode; places each binary with mode 0755; and only then moves the tree to
+`~/rexl3/<tag>/<runtime-id>`, keeping the approval, manifest and bundle archive in
+`<runtime-id>.release/` beside it. It exits 2 on a usage error, 3 on a missing tool, an existing
+destination, root or an unsupported host, 4 when a download fails and 5 when a check fails, and it
+removes what it downloaded. It never uses `sudo`. The rest of this section, and sections 4.3 and 4.4,
+describe the same steps by hand, for a host where you cannot run the script.
+
 A release holds the assets of **every** model in it. For each model there is an approval record,
 `<runtime-id>-v<N>-approval.json`, and a runnable bundle, `<runtime-id>-v<N>-bundle.tar.gz`. The
 bundle ships without its engine binaries (`bin/rexl3-serve`, and `bin/rexl3-cluster` for a two-node
@@ -144,7 +136,7 @@ archives off the release page; its notes then say so and give each archive's sha
 `<runtime-id>` is the prefix of your model's asset names on the release page (the
 [README](../README.md) lists the runtime ids). `v<N>` is that model's version in the release. The
 release manifest in this repository at the tag, `releases/<tag>/manifest.json`, gives both, with the
-SHA-256 of each model's approval (`approval_sha256`). The quick start (section 3) reads `v<N>` and
+SHA-256 of each model's approval (`approval_sha256`). The manual route (section 4.4) reads `v<N>` and
 that SHA-256 from the manifest at
 `https://raw.githubusercontent.com/REXL3/REXL3/$TAG/releases/$TAG/manifest.json`, then downloads each
 asset from `https://github.com/REXL3/REXL3/releases/download/$TAG/<asset name>` with plain `curl`, into
@@ -160,9 +152,9 @@ Each file is checked against a SHA-256 before it is used, in this order:
 2. the bundle against `bundle.sha256` in the approval (its size is `bundle.bytes`);
 3. each engine binary against its `sha256` in the approval's `engine_binaries` (and `bytes`).
 
-The quick start runs `sha256sum -c` for each, inside a `set -euo pipefail` subshell, so a mismatch
-stops it before anything is extracted or made executable. To look at the values yourself in the
-download directory:
+The manual route (section 4.4) runs `sha256sum -c` for each, inside a `set -euo pipefail` subshell,
+so a mismatch stops it before anything is extracted or made executable. To look at the values yourself
+in the download directory:
 
 ```bash
 python3 -c 'import json,sys;b=json.load(open(sys.argv[1]))["bundle"];print(b["sha256"], b["bytes"])' approval.json
@@ -175,17 +167,50 @@ and verify before extracting", shows a stricter verify-and-extract program (it a
 path traversal and duplicates before writing anything). As sealed in v0.1.0 to v0.1.3 it cannot be
 used with them, even after renaming the downloaded files: it expects assets named `approval.json` and
 the approval's `bundle.archive`, and it checks for approval schema version 1, while released approvals
-are version 2. Use the quick start instead.
+are version 2. Use the install script (section 3) or the manual route (section 4.4) instead.
 
 ### 4.4 Extract
 
-The quick start extracts the verified bundle into a new directory, installs each verified engine binary
-at the path the approval gives it (`bin/...`) with mode 0755, and only then moves the tree to
-`$HOME/rexl3/$TAG/$RUNTIME_ID`. It refuses a destination that already exists. `install-deps` refuses a
+The install script, or the manual route below, extracts the verified bundle into a new directory,
+installs each verified engine binary at the path the approval gives it (`bin/...`) with mode 0755, and
+only then moves the tree to `$HOME/rexl3/$TAG/$RUNTIME_ID`. It refuses a destination that already exists. `install-deps` refuses a
 bundle whose engine binary is missing, so do not skip that step.
 
 Use a new directory for every version. Never extract over a bundle that is running. Keep the download
 directory (the bundle and its approval file): you need them for updates, rollback and bug reports.
+
+**Manual route.** Without the install script, paste this block whole. It runs in a subshell, so the
+first failed check (`sha256sum` prints `FAILED`) stops it without closing your terminal, and nothing is
+placed in the install directory until every check has passed:
+
+```bash
+TAG=v0.1.4
+RUNTIME_ID=<runtime-id>                  # from the model table, e.g. qwen38-27b-dflash2-exl3-4.00
+( set -euo pipefail                      # a subshell: a failed check stops it here, not your shell
+BASE="https://github.com/REXL3/REXL3/releases/download/$TAG"
+DEST="$HOME/rexl3/$TAG/$RUNTIME_ID"; test ! -e "$DEST"   # install each version into a new directory
+get() { curl -fsSL --proto '=https' --proto-redir '=https' -o "$2" "$1"; }
+DL=$(mktemp -d "$HOME/rexl3-dl.XXXXXX"); cd "$DL"; echo "downloads kept in $DL"
+# 1. The release manifest at the tag names your model's version and its approval's SHA-256
+get "https://raw.githubusercontent.com/REXL3/REXL3/$TAG/releases/$TAG/manifest.json" manifest.json
+PICK=$(python3 -I -c 'import json,sys
+[m] = [m for m in json.load(open(sys.argv[1]))["models"] if m["runtime_id"] == sys.argv[2]]
+print(m["version"], m["approval_sha256"])' manifest.json "$RUNTIME_ID")
+read -r N SHA <<<"$PICK"
+get "$BASE/$RUNTIME_ID-$N-approval.json" approval.json
+echo "$SHA  approval.json" | sha256sum -c -
+# 2. The bundle's SHA-256 must equal bundle.sha256 in the approval, before anything is extracted
+get "$BASE/$RUNTIME_ID-$N-bundle.tar.gz" bundle.tar.gz
+python3 -I -c 'import json,sys;print(json.load(open(sys.argv[1]))["bundle"]["sha256"]+"  bundle.tar.gz")' approval.json | sha256sum -c -
+# 3. Each engine binary the approval names (the bundle ships without bin/), checked the same way
+python3 -I -c 'import json,sys
+for p, i in json.load(open(sys.argv[1]))["engine_binaries"].items(): print(i["asset"], i["sha256"], p)' approval.json > binaries.txt
+while read -r asset sha path; do get "$BASE/$asset" "$asset"; echo "$sha  $asset" | sha256sum -c -; done < binaries.txt
+# 4. Extract, place each binary at its path with mode 0755, then move the tree into place
+mkdir tree; tar -xzf bundle.tar.gz -C tree
+while read -r asset sha path; do install -D -m 0755 "$asset" "tree/$path"; done < binaries.txt
+mkdir -p "$(dirname "$DEST")"; mv -T tree "$DEST"; echo "INSTALLED in $DEST" )
+```
 
 ### 4.5 Install the dependencies, then run `doctor`
 

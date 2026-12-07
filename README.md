@@ -131,54 +131,37 @@ A **recipe** is one sealed runtime tree: the model, its serving profile, and the
 install a released recipe from the release's assets, never from a development checkout.
 
 Everything is public: installing needs no GitHub account, no login and no GitHub CLI, only `curl`,
-`python3` and coreutils, as on any Ubuntu 24.04 host. A release holds the assets of **every** model in
-it. Your model needs three kinds: its approval record `<runtime-id>-v<N>-approval.json`, its bundle
-`<runtime-id>-v<N>-bundle.tar.gz`, and the engine binaries the approval names (the bundle ships without
-`bin/`). `v<N>` is your model's version in that release; the release manifest in this repository at
-the tag (`releases/<tag>/manifest.json`) gives it, with the SHA-256 of the approval. Each file is
-checked against a SHA-256 before it is used: the approval against the manifest, the bundle and each
-binary against the approval.
-
-Paste this block whole. It runs in a subshell, so the first failed check (`sha256sum` prints
-`FAILED`) stops it without closing your terminal, and nothing is placed in the install directory
-until every check has passed:
+Python 3.11 or later and coreutils, as on any Ubuntu 24.04 host. Each release carries an install script,
+`rexl3-install.sh`. This command downloads it, checks its SHA-256 (the value the release notes list
+under "Assets and checksums"), and only then runs it:
 
 ```bash
-TAG=v0.1.3
+TAG=v0.1.4
 RUNTIME_ID=<runtime-id>                  # from the model table, e.g. qwen38-27b-dflash2-exl3-4.00
-( set -euo pipefail                      # a subshell: a failed check stops it here, not your shell
-BASE="https://github.com/REXL3/REXL3/releases/download/$TAG"
-DEST="$HOME/rexl3/$TAG/$RUNTIME_ID"; test ! -e "$DEST"   # install each version into a new directory
-get() { curl -fsSL --proto '=https' --proto-redir '=https' -o "$2" "$1"; }
-DL=$(mktemp -d "$HOME/rexl3-dl.XXXXXX"); cd "$DL"; echo "downloads kept in $DL"
-# 1. The release manifest at the tag names your model's version and its approval's SHA-256
-get "https://raw.githubusercontent.com/REXL3/REXL3/$TAG/releases/$TAG/manifest.json" manifest.json
-PICK=$(python3 -I -c 'import json,sys
-[m] = [m for m in json.load(open(sys.argv[1]))["models"] if m["runtime_id"] == sys.argv[2]]
-print(m["version"], m["approval_sha256"])' manifest.json "$RUNTIME_ID")
-read -r N SHA <<<"$PICK"
-get "$BASE/$RUNTIME_ID-$N-approval.json" approval.json
-echo "$SHA  approval.json" | sha256sum -c -
-# 2. The bundle's SHA-256 must equal bundle.sha256 in the approval, before anything is extracted
-get "$BASE/$RUNTIME_ID-$N-bundle.tar.gz" bundle.tar.gz
-python3 -I -c 'import json,sys;print(json.load(open(sys.argv[1]))["bundle"]["sha256"]+"  bundle.tar.gz")' approval.json | sha256sum -c -
-# 3. Each engine binary the approval names (the bundle ships without bin/), checked the same way
-python3 -I -c 'import json,sys
-for p, i in json.load(open(sys.argv[1]))["engine_binaries"].items(): print(i["asset"], i["sha256"], p)' approval.json > binaries.txt
-while read -r asset sha path; do get "$BASE/$asset" "$asset"; echo "$sha  $asset" | sha256sum -c -; done < binaries.txt
-# 4. Extract, place each binary at its path with mode 0755, then move the tree into place
-mkdir tree; tar -xzf bundle.tar.gz -C tree
-while read -r asset sha path; do install -D -m 0755 "$asset" "tree/$path"; done < binaries.txt
-mkdir -p "$(dirname "$DEST")"; mv -T tree "$DEST"; echo "INSTALLED in $DEST" )
+curl -fsSLO --proto '=https' "https://github.com/REXL3/REXL3/releases/download/$TAG/rexl3-install.sh" &&
+  echo "<sha256 of rexl3-install.sh>  rexl3-install.sh" | sha256sum -c - &&
+  bash rexl3-install.sh --tag "$TAG" --runtime-id "$RUNTIME_ID"
 ```
 
-If a check fails, do not use the files: download again into a new directory, and if it still fails
-report it (see "Reporting a problem" below). Keep the download directory the block prints (approval,
-manifest and bundle) for updates, rollback and bug reports. Then run the launcher lifecycle:
+To read the script before you run it, run the `curl` line alone, open `rexl3-install.sh`, compare
+`sha256sum rexl3-install.sh` with the release notes, then run the `bash` line.
+
+The script runs as your normal user and never uses `sudo`. It refuses a host that is not Linux, or whose
+machine type differs from the engine binaries', before the large downloads (`UNSUPPORTED_HOST`). It reads
+your model's version and its approval's SHA-256 from the release manifest in this repository at the tag
+(`releases/<tag>/manifest.json`), then checks each file against a SHA-256 before it uses it: the approval
+against the manifest, the bundle, every file in it and each engine binary against the approval. Only then
+does the tree appear in `~/rexl3/<tag>/<runtime-id>`, with the approval, manifest and bundle archive kept
+beside it in `<runtime-id>.release/` for updates, rollback and bug reports. Any failed check stops it
+with a non-zero exit and removes what it downloaded. If a check fails, run it again, and if it
+still fails report it (see "Reporting a problem" below). To install without the
+script, follow section 4 of the [user guide](docs/USER_GUIDE.md).
+
+Then run the launcher lifecycle:
 
 ```bash
 cd "$HOME/rexl3/$TAG/$RUNTIME_ID"
-./launch.sh --yes install-deps                # pinned system packages and a private Python environment
+./launch.sh --yes install-deps                # asks for sudo for the pinned system packages only
 ./launch.sh doctor                            # read-only checks; must exit 0
 ./launch.sh print-command                     # the exact command, including the profile's port
 ./launch.sh --yes setup --accept-model-download   # downloads and verifies the pinned model

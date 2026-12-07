@@ -294,7 +294,8 @@ do not use the Hugging Face repository name.
 ## 5. Using the server
 
 The server speaks the OpenAI chat-completions protocol. Point any OpenAI-compatible client at
-`http://127.0.0.1:<port>/v1` with any non-empty API key (the server does not check keys).
+`http://127.0.0.1:<port>/v1` with an API key: the key from your `api_key_file` if you configured one (from v0.1.4),
+otherwise any non-empty value (a server without a key does not check it).
 
 ### 5.1 A first request
 
@@ -588,18 +589,22 @@ show this route for their version 1 trees.
 
 ## 9. Security and privacy
 
-- The server has **no authentication and no TLS**. A single-node profile listens on `127.0.0.1` and the
-  launcher refuses a non-loopback address for it. Keep it that way. To reach it from another machine use
-  an SSH tunnel or put your own reverse proxy in front of it that terminates TLS, authenticates clients
-  and limits request size and time.
+- The server has **no TLS**. Releases before v0.1.4 have **no authentication**; from v0.1.4 the site
+  option `api_key_file` makes every route except the health routes require `Authorization: Bearer <key>`.
+  A single-node profile listens on `127.0.0.1` and the launcher refuses a non-loopback address for it.
+  Keep it that way. To reach it from another machine use an SSH tunnel or put your own reverse proxy in
+  front of it that terminates TLS, authenticates clients and limits request size and time. The
+  [operator security notes](SECURITY_NOTES.md) cover keys, ports, firewalls and release verification.
 - A two-node profile is the exception: its HTTP API binds the leader's `address` from your site file,
   the leader also listens on the site's `tp_port` for the follower, and the follower serves no HTTP.
   Any client that can reach the leader's port can use the server, so keep both nodes on a private
   network or firewall the ports.
 - The two-node profiles (`glm53-flash-tp2-1m`, `redsnow-tp2-512k` and `dsv41-tp2-1m`) listen on the
-  leader node's network address, not on localhost, and the server has no API key and no request log.
-  Run them only on a private, trusted network, or behind a firewall or an SSH tunnel. An API key
-  option is planned for a later release.
+  leader node's network address, not on localhost, and the server keeps no request log. From v0.1.4
+  they do not start without an API key (`api_key_file` and `nodes.leader.api_key_file` in the site
+  file), and the two ranks prove a per-start group key to each other on `tp_port`. Releases before
+  v0.1.4 have neither: run them only on a private, trusted network, or behind a firewall or an SSH
+  tunnel. The link between the nodes is unencrypted in every release.
 - Prompts and answers are held in memory and written to the server log only as the log shows; do not
   paste raw logs, prompts, environment dumps or credentials into a report. `diagnostics` is an
   allow-list for this reason, but read it before you share it.

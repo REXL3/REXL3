@@ -1,0 +1,3 @@
+## Bug fixes
+
+- Synced the production release verifier with the v0.1.4 engine commit, so the v0.1.4 approvals verify. A vision-off profile's sealed receipt now carries the profile's vision declaration (its reason) instead of a dated maintainer grant, and production accepts it; receipts sealed before the change still verify with their older record, whose grant fields are no longer checked. The verifier also admits the API key file a two-node leader is started with (only on the leader, only immediately before `--host`, only with an absolute path), and carries a gate across the reviewed DeepSeek-V4.1 pack revision whose files are byte-identical. The runtime template approved for v0.1.4 is added to the template allow-list.

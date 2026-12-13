@@ -379,14 +379,16 @@ def vision_off_profile(*names):
         for name in names}}
 
 
-OWNER_EXCEPTION = dict(granted_by='am423', granted='2026-11-01', expires='2099-12-31',
-                       reason='synthetic owner exception')
+OWNER_EXCEPTION = dict(reason='synthetic vision declaration')
+# The record receipts sealed before declarations carried; read, never checked for a grantor or a date.
+LEGACY_RECORD = dict(granted_by='am423', granted='2026-11-01', expires='2020-01-01',
+                     reason='synthetic owner exception')
 LOCK = {'schema': 'rexl3.model-lock.v1', 'packs': {'target': {'repo': 'synthetic/model'},
                                                    'draft': {'repo': 'synthetic/draft'}}}
 
 
 class VisionExceptionContractTest(unittest.TestCase):
-    """Vision off: a does-not-fit justification, or an unexpired owner exception sealed in every receipt."""
+    """Vision off: a does-not-fit justification, or a vision declaration sealed in every receipt."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -402,7 +404,7 @@ class VisionExceptionContractTest(unittest.TestCase):
         self.assertEqual(c.resolve_vision_off(['other'], vision_off_profile('single'), None), ['other'])
 
     def test_a_packaged_profile_the_approval_does_not_name_is_not_judged(self):
-        # tp1 approved alone (D38/D53): the unapproved tp2 choice needs no owner exception and its flags are not judged.
+        # tp1 approved alone (D38/D53): the unapproved tp2 choice needs no vision declaration and its flags are not judged.
         profile = vision_off_profile('single', 'tp2')
         approval = {'profiles': {'single': {}}}
         view = c.approved_view(profile, approval)
@@ -413,26 +415,27 @@ class VisionExceptionContractTest(unittest.TestCase):
         for none in (None, {}, {'profiles': {}}):
             self.assertIs(c.approved_view(profile, none), profile)
 
-    def test_a_valid_owner_exception_on_every_profile_is_accepted(self):
+    def test_a_valid_declaration_on_every_profile_is_accepted(self):
         self.assertEqual(self.vision_problems({'single': OWNER_EXCEPTION}), [])
-        self.assertEqual(self.vision_problems({'single': OWNER_EXCEPTION, 'tp2': dict(OWNER_EXCEPTION,
-                                               granted_by='vcruz305')}, names=('single', 'tp2')), [])
+        # A legacy grant record of an older sealed receipt is read; its grantor and dates are never checked.
+        self.assertEqual(self.vision_problems({'single': OWNER_EXCEPTION, 'tp2': dict(LEGACY_RECORD,
+                                               granted_by='someone-else')}, names=('single', 'tp2')), [])
 
-    def test_a_missing_expired_or_malformed_exception_is_refused(self):
+    def test_a_missing_or_malformed_declaration_is_refused(self):
         cases = {
             'no receipts read': None,
             'no record': {'single': None},
-            'expired': {'single': dict(OWNER_EXCEPTION, expires='2020-01-01')},
-            'not a maintainer': {'single': dict(OWNER_EXCEPTION, granted_by='mallory')},
             'no reason': {'single': dict(OWNER_EXCEPTION, reason=' ')},
-            'bad date': {'single': dict(OWNER_EXCEPTION, expires='2026-13-01')},
             'extra field': {'single': dict(OWNER_EXCEPTION, tracking='x')},
+            'a grant field on a declaration': {'single': dict(OWNER_EXCEPTION, granted_by='am423')},
+            'a partial legacy record': {'single': {k: LEGACY_RECORD[k] for k in ('granted_by', 'expires', 'reason')}},
+            'a legacy record without a reason': {'single': dict(LEGACY_RECORD, reason='')},
         }
         for name, exceptions in cases.items():
             with self.subTest(case=name):
                 problems = self.vision_problems(exceptions)
                 self.assertEqual(len(problems), 1, problems)
-                self.assertIn('no valid owner vision exception is sealed (single: ', problems[0])
+                self.assertIn('no valid vision declaration is sealed (single: ', problems[0])
 
     def test_every_vision_off_profile_needs_its_own_exception(self):
         problems = self.vision_problems({'single': OWNER_EXCEPTION}, names=('single', 'tp2'))
@@ -483,7 +486,7 @@ class VisionExceptionContractTest(unittest.TestCase):
         code, lines = self.run_check(fx)
         self.assertEqual(code, 1, '\n'.join(lines))
         self.assertTrue(any(line.startswith('FAIL tree') for line in lines), lines)
-        self.assertTrue(any(line.startswith('FAIL capability contract') and 'no valid owner vision exception' in line
+        self.assertTrue(any(line.startswith('FAIL capability contract') and 'no valid vision declaration' in line
                             for line in lines), lines)
 
 

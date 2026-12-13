@@ -399,16 +399,16 @@ def sealed_vision_exceptions(approval_doc, asset_root):
 
 
 # The capability_problems finding for a model with vision off on every profile and no does-not-fit
-# justification. An unexpired owner vision exception sealed in every profile's receipt resolves it.
+# justification. A vision declaration (the profile's reason) sealed in every profile's receipt resolves it.
 VISION_OFF_PROBLEM = 'vision is off and MODEL.json records no does-not-fit justification'
 
 
 def resolve_vision_off(problems, profile, vision_exceptions):
-    """Accept an owner vision exception in place of a does-not-fit justification.
+    """Accept a sealed vision declaration in place of a does-not-fit justification.
 
     ``vision_exceptions`` maps profile -> record (sealed_vision_exceptions). The VISION_OFF_PROBLEM
     finding is dropped when every profile's record passes release_evidence.validate_vision_exception;
-    otherwise it stays, naming each profile whose record is missing, expired or malformed.
+    otherwise it stays, naming each profile whose record is missing or malformed.
     """
     if VISION_OFF_PROBLEM not in problems:
         return problems
@@ -420,7 +420,7 @@ def resolve_vision_off(problems, profile, vision_exceptions):
             refused.append(f'{name}: {error}')
     rest = [problem for problem in problems if problem != VISION_OFF_PROBLEM]
     if refused:
-        rest.append(VISION_OFF_PROBLEM + ' and no valid owner vision exception is sealed ('
+        rest.append(VISION_OFF_PROBLEM + ' and no valid vision declaration is sealed ('
                     + '; '.join(refused) + ')')
     return rest
 

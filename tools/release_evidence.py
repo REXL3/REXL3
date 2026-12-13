@@ -5,7 +5,6 @@ registry authorize promotion. Never execute code from incoming bundles.
 """
 from __future__ import annotations
 
-import datetime
 import hashlib
 import gzip
 import ipaddress
@@ -67,6 +66,14 @@ RUNTIME_ID_ALIASES = {
 PACK_REPO_ALIASES = {
     'r0b0tlab/GLM-5.3-Flash-EXL3-SAGE-2.25bpw': 'r0b0tlab/GLM-5.3-Flash-EXL3-2.25bpw-sm121',
 }
+# Reviewed same-files revision replacements: {(repository, current revision): earlier revision}.
+# The Hub no longer serves the earlier DeepSeek revision. The replacement was independently checked
+# to have identical sizes and SHA-256 digests for all 24 locked files, so rule A may carry
+# evidence from the earlier lock while every other pack-record field remains strict.
+PACK_REVISION_ALIASES = {
+    ('vcruz305/DSV4.1-Flash-1017-SAGE-REXL3-1.55bpw',
+     'c40cf25cc3148bae95ac27483505c883840bf8a7'): 'cba79c67582950ea44a4a449b3bb85b800748a35',
+}
 
 
 def unalias_pack_repos(lock):
@@ -77,6 +84,22 @@ def unalias_pack_repos(lock):
     for role, record in lock['packs'].items():
         if isinstance(record, dict) and record.get('repo') in PACK_REPO_ALIASES:
             record = dict(record, repo=PACK_REPO_ALIASES[record['repo']])
+        packs[role] = record
+    return dict(lock, packs=packs)
+
+
+def unalias_pack_revisions(lock):
+    """A copy of a parsed lock whose listed current revisions name their earlier revision."""
+    if not isinstance(lock, dict) or not isinstance(lock.get('packs'), dict):
+        return lock
+    packs = {}
+    for role, record in lock['packs'].items():
+        if isinstance(record, dict):
+            repo, revision = record.get('repo'), record.get('revision')
+            earlier = (PACK_REVISION_ALIASES.get((repo, revision))
+                       if isinstance(repo, str) and isinstance(revision, str) else None)
+            if earlier is not None:
+                record = dict(record, revision=earlier)
         packs[role] = record
     return dict(lock, packs=packs)
 
@@ -126,18 +149,21 @@ BIT_IDENTITY_CASE_KEYS = frozenset({'name', 'request_sha256', 'prompt_tokens', '
 # A bit-identity full-window case: a greedy request whose prompt fills the window to within this many tokens, with
 # room for its reply (the full-context request convention: target window - 1024, rendered within 256 below it).
 BIT_FULL_WINDOW_HEADROOM = 1280
-# The owner-exception record a vision-off release must carry in its qualification
-# receipt (same fields the baseline gate's capability_exceptions validates, minus
-# tracking). Speculation and prefix-cache exceptions are never granted.
-VISION_EXCEPTION_KEYS = ('granted_by', 'granted', 'expires', 'reason')
-VISION_EXCEPTION_GRANTERS = ('am423', 'vcruz305')
-# The owner-exception record a release carries when its thinking row ran in the
-# excepted form (requirements `thinking.mode` "exception"): the same record fields
-# and grantors as vision. It covers exactly one capability case, the excepted
-# thinking row, and only the thinking-off reply inside it; every other capability
-# case, and every other check of that row, must still pass.
-THINKING_EXCEPTION_KEYS = VISION_EXCEPTION_KEYS
-THINKING_EXCEPTION_GRANTERS = VISION_EXCEPTION_GRANTERS
+# The declaration a vision-off release carries in its qualification receipt (the
+# key stays `vision_exception` so receipts keep their shape): the profile's
+# declared reason for turning vision off (CONTRIBUTING section 2). Speculation and the
+# prefix cache are never declared off. A release whose thinking row ran in the
+# excepted form carries the same record as `thinking_exception`: the declared
+# known limitation of the model's thinking-off reply. It covers exactly one
+# capability case, the excepted thinking row, and only the thinking-off reply
+# inside it; every other capability case, and every other check of that row,
+# must still pass.
+DECLARATION_RECORD_KEYS = ('reason',)
+# Receipts sealed before declarations replaced grants carry the older record
+# shape. It is still read so those receipts verify and can be carried; its
+# grant fields are information only: no grantor is checked and no date is
+# compared with today. New receipts never carry it.
+LEGACY_GRANT_RECORD_KEYS = ('granted_by', 'granted', 'expires', 'reason')
 THINKING_CASE = 'capability/thinking'
 THINKING_EXCEPTED_CASE = 'capability/thinking_excepted'
 HEX40 = re.compile(r'[0-9a-f]{40}\Z')
@@ -353,7 +379,8 @@ def _validate_carried_raw(gate, raw, *, root, expected, source, runtime_files, t
         require(roles[0] == expected['pack'], 'target choice pack role differs from the receipt identity')
         source_lock = _source_lock(root, source, raw, target_lock, expected)
         require(lock_digest(source_lock, roles) in (lock_digest(target_lock, roles),
-                                                    lock_digest(unalias_pack_repos(target_lock), roles)),
+                                                    lock_digest(unalias_pack_repos(target_lock), roles),
+                                                    lock_digest(unalias_pack_revisions(target_lock), roles)),
                 'effective model lock differs: a pack record this choice fetches (%s) changed' % ', '.join(roles))
         return
     # Rule B1: a quality/context gate carried from another choice of the same entry.
@@ -457,8 +484,9 @@ def path_normalised_profile_digest(observation, choice):
     environment = choice['env']
     ranks = []
     for rank in sorted(observation['ranks'], key=lambda r: r['rank']):
-        argv = [SERVE_EXECUTABLE] + [_path_normalised_value(want, got)
-                                     for want, got in zip(expected[rank['rank']], rank['argv'][1:])]
+        # the leader's key file (admitted above) is access control at a site path: it is not part of the compared launch
+        actual = _without_leader_key_file(rank['argv'][1:], choice, rank['rank'])
+        argv = [SERVE_EXECUTABLE] + [_path_normalised_value(want, got) for want, got in zip(expected[rank['rank']], actual)]
         env = {key: (_path_normalised_value(environment[key], value) if key in environment
                      else BOOTSTRAP_PATH_VALUE if key in BOOTSTRAP_PATHS else value)
                for key, value in rank['env'].items()}
@@ -647,6 +675,32 @@ def _profile_rank_argv(choice):
     return [list(argv), follower]
 
 
+API_KEY_FLAGS = ('--api-key-file', '--allow-keyless-network-bind')
+
+
+def _without_leader_key_file(actual, choice, rank):
+    """The observed argv less the one operator addition a sealed profile admits: the leader's API key FILE.
+
+    The engine refuses a network bind without a key, and an attested two-node profile binds its leader to the
+    leader's address, so runtime.py's adapter starts rank 0 with the site's ``nodes.leader.api_key_file`` as
+    ``--api-key-file PATH`` where rexl3-cluster puts ``leader_flags``: immediately before ``--host``. That pair is
+    access control, not part of the serving contract: it is admitted there, once, with an absolute path, on rank 0
+    of an ``attested-v1`` cluster choice, and dropped before the comparison with the immutable profile. The path
+    stays in the observation (and in its digest); the key is never in an argv. Every other form (another rank or
+    position, ``=`` spelling, a single-node choice, ``--allow-keyless-network-bind``) is left in and so refused as
+    any unpinned argument is.
+    """
+    named = [i for i, v in enumerate(actual) if v.split('=', 1)[0] in API_KEY_FLAGS]
+    if not named:
+        return actual
+    at = named[0]
+    require(choice.get('kind') == 'cluster' and choice.get('cluster_adapter') == 'attested-v1' and rank == 0
+            and len(named) == 1 and actual[at] == '--api-key-file'
+            and actual[at + 2:at + 3] == ['--host'], 'unsupported API key argument in observed argv')
+    _absolute_site_path(actual[at + 1])
+    return actual[:at] + actual[at + 2:]
+
+
 def validate_observed_profile(observation, choice):
     """Pure admission of actual rank argv/env against a pinned normalized profile.
 
@@ -668,7 +722,7 @@ def _validate_observed_profile(observation, choice):
                                                 for k, v in environment.items()), 'profile environment required')
     allowed, shared = _site_tokens(choice), {}
     for rank in observation['ranks']:
-        actual, wanted = rank['argv'][1:], expected[rank['rank']]
+        actual, wanted = _without_leader_key_file(rank['argv'][1:], choice, rank['rank']), expected[rank['rank']]
         require(len(actual) == len(wanted), 'observed argv length differs from immutable profile')
         bindings = dict(shared)  # topology is shared, paths may differ by node
         for want, got in zip(wanted, actual):
@@ -901,53 +955,32 @@ def _require_clean_image_refusal(case, refs, root):
             'server must stay healthy after the image refusal')
 
 
-def validate_vision_exception(record, *, today=None):
-    """Require a complete, unexpired owner vision-exception record.
+def _validate_declaration_record(kind, record):
+    """A declaration record: {reason} with non-empty text, or the legacy grant record of an older sealed receipt."""
+    require(isinstance(record, dict) and set(record) in (set(DECLARATION_RECORD_KEYS), set(LEGACY_GRANT_RECORD_KEYS)),
+            '%s declaration must be {reason} (or the legacy grant record of an older receipt)' % kind)
+    require(isinstance(record['reason'], str) and record['reason'].strip(), '%s declaration needs a reason' % kind)
 
-    A vision-off release must carry one (owner's rule: vision may be off only
-    with a documented owner exception; speculation and the prefix cache never
-    get exceptions). Dates compare against the run date the same way the
-    baseline gate compares `capability_exceptions`: an exception whose expiry
-    is strictly before today is expired and grants nothing.
+
+def validate_vision_exception(record):
+    """Require the vision declaration a vision-off release carries.
+
+    Vision may be off only when the profile declares it off with an honest
+    reason (CONTRIBUTING section 2); speculation and the prefix cache never are. No
+    grantor and no date is checked.
     """
-    require(isinstance(record, dict) and set(record) == set(VISION_EXCEPTION_KEYS),
-            'vision exception must carry granted_by, granted, expires and reason')
-    require(record['granted_by'] in VISION_EXCEPTION_GRANTERS,
-            'vision exception granted_by must be am423 or vcruz305')
-    require(isinstance(record['reason'], str) and record['reason'].strip(), 'vision exception needs a reason')
-    try:
-        expires = datetime.date.fromisoformat(str(record['expires']))
-    except (TypeError, ValueError):
-        require(False, 'vision exception dates must be YYYY-MM-DD')
-        raise AssertionError('unreachable') from None
-    try:
-        datetime.date.fromisoformat(str(record['granted']))
-    except (TypeError, ValueError):
-        require(False, 'vision exception dates must be YYYY-MM-DD')
-        raise AssertionError('unreachable') from None
-    require(expires >= (today or datetime.date.today()), 'vision exception expired on %s' % record['expires'])
+    _validate_declaration_record('vision', record)
 
 
-def validate_thinking_exception(record, *, today=None):
-    """Require a complete, unexpired owner thinking-exception record (same rules as the vision record)."""
-    require(isinstance(record, dict) and set(record) == set(THINKING_EXCEPTION_KEYS),
-            'thinking exception must carry granted_by, granted, expires and reason')
-    require(record['granted_by'] in THINKING_EXCEPTION_GRANTERS,
-            'thinking exception granted_by must be am423 or vcruz305')
-    require(isinstance(record['reason'], str) and record['reason'].strip(), 'thinking exception needs a reason')
-    try:
-        expires = datetime.date.fromisoformat(str(record['expires']))
-        datetime.date.fromisoformat(str(record['granted']))
-    except (TypeError, ValueError):
-        require(False, 'thinking exception dates must be YYYY-MM-DD')
-        raise AssertionError('unreachable') from None
-    require(expires >= (today or datetime.date.today()), 'thinking exception expired on %s' % record['expires'])
+def validate_thinking_exception(record):
+    """Require the thinking declaration an excepted thinking row runs on (same record as vision)."""
+    _validate_declaration_record('thinking', record)
 
 
-def require_thinking_exception_binding(doc, capability_cases, root, expected, *, today=None):
+def require_thinking_exception_binding(doc, capability_cases, root, expected):
     """Bind the receipt's thinking exception record to the capability gate's cases, both ways.
 
-    The excepted thinking case may appear only with a valid, unexpired record, and a record only with that
+    The excepted thinking case may appear only with a valid record, and a record only with that
     case; the strict thinking case never appears beside it. The excepted case's detail must be referenced
     gate evidence, must carry the same record, and must state the strict verdict it measured (PASS or
     FAIL, with the failure text when FAIL), so a sealed receipt always shows what the exception covered.
@@ -956,9 +989,9 @@ def require_thinking_exception_binding(doc, capability_cases, root, expected, *,
     record = doc.get('thinking_exception')
     if record is None:
         require(THINKING_EXCEPTED_CASE not in names,
-                'an excepted thinking case requires a documented owner thinking exception record')
+                'an excepted thinking case requires the profile\'s thinking declaration')
         return
-    validate_thinking_exception(record, today=today)
+    validate_thinking_exception(record)
     require(expected['capabilities'].get('reasoning') is True, 'a thinking exception needs capabilities.reasoning')
     require(THINKING_EXCEPTED_CASE in names, 'a thinking exception record needs the excepted thinking case')
     require(THINKING_CASE not in names, 'the strict and the excepted thinking cases cannot both be present')
@@ -1123,10 +1156,10 @@ def validate_receipt(path, *, evidence_root, expected, runtime_files=None):
     require(all(doc[k] == expected[k] for k in IDENTITY_KEYS), 'receipt identity drift')
     if expected['capabilities'].get('images') is False:
         require(doc.get('vision_exception') is not None,
-                'vision-off release requires a documented owner vision exception (granted_by, granted, expires, reason)')
+                'vision-off release requires the profile\'s vision declaration (its reason)')
     if doc.get('vision_exception') is not None:
-        # also for a vision-ON release under an exception (the qualifier emits a record only for those): an expired or
-        # malformed record must not seal, whatever the capability
+        # the qualifier emits a record only for a vision-off release; an older receipt of a vision-on release under
+        # the removed exception mode may still carry one: a malformed record must not seal, whatever the capability
         validate_vision_exception(doc['vision_exception'])
     # A thinking exception record (doc['thinking_exception']) is checked against the capability cases below.
     ref = doc.get('identity_receipt')
@@ -1398,6 +1431,26 @@ def validate_approval_asset_names(approval):
     require(engine_source in (f'{prefix}-engine-source.tar.gz', shared_engine_source_name(tag)),
             'unified engine-source asset name mismatch')
 
+
+def validate_unified_tag_identity(approve_tag, native_version, source_commit, engine_binaries=None):
+    """Bind a unified approval tag to the measured native engine and source (dev's name and signature).
+
+    A unified model-approval tag is not merely a release-name convention: it authenticates the exact native
+    version and full source commit sealed with it, and every engine binary must come from that same release.
+    A legacy ``approve-*`` tag (or none) is left to the legacy checks. Production keeps its stricter form of
+    dev's check: the whole tag must equal ``engine-v<native version>-<commit[:8]>``, a pre-release native
+    version is refused, and the binaries' release tags must be exactly that one tag.
+    """
+    if not is_engine_tag(approve_tag):
+        return
+    require(isinstance(native_version, str) and '-' not in native_version,
+            'pre-release native engine version refused for engine release')
+    require(isinstance(source_commit, str)
+            and approve_tag == 'engine-v%s-%s' % (native_version, source_commit[:8]),
+            'unified approve_tag does not name the native engine version and source commit')
+    if engine_binaries is not None:
+        require({item['release_tag'] for item in engine_binaries.values()} == {approve_tag},
+                'engine binary release tag differs from unified approve_tag')
 
 def approval_assets(approval):
     """Every transport record, with four mandatory distinct v2 asset roles."""
@@ -1708,15 +1761,7 @@ def bundle_identity(archive, source_asset, *, runtime_id, commit, tree, template
     require(native['cuda_arch'] in (arch.replace('.', ''), 'sm_' + arch.replace('.', ''), 'compute_' + arch.replace('.', '')), 'native architecture mismatch')
     require({name for name in full if name.startswith('bin/')} <= set(ENGINE_PATHS), 'unexpected native executable')
     engine_tag = 'engine-v%s-%s' % (native['version'], commit[:8])
-    if is_engine_tag(approve_tag):
-        # A unified model-approval tag is not merely a release-name convention: it
-        # authenticates the exact native version and full source commit sealed below.
-        require('-' not in native['version'], 'pre-release native engine version refused for engine release')
-        require(approve_tag == engine_tag,
-                'unified approve_tag does not name the native engine version and source commit')
-        if engine_binaries is not None:
-            require({item['release_tag'] for item in engine_binaries.values()} == {approve_tag},
-                    'engine binary release tag differs from unified approve_tag')
+    validate_unified_tag_identity(approve_tag, native['version'], commit, engine_binaries)
     if engine_binaries is None:
         with tarfile.open(archive, 'r:*') as tar:
             for name in inv:

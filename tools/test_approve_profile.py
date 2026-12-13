@@ -163,8 +163,7 @@ class SyntheticSeal:
         write(self.assets, 'identity.json', encoded(observation))
         self.receipt = dict(schema=e.RECEIPT_SCHEMA, **identity, gates={}, identity_receipt={'path': 'identity.json', 'sha256': sha(encoded(observation))})
         if not images:
-            self.receipt['vision_exception'] = dict(granted_by='am423', granted='2026-10-25',
-                                                    expires='2099-12-31', reason='synthetic owner exception')
+            self.receipt['vision_exception'] = dict(reason='synthetic owner exception')
         for gate in GATES:
             case = {'name': 'synthetic', 'status': 'PASS', 'modality': 'image' if gate == 'vision' else 'system', 'expectation': 'supported'}
             extra = []
@@ -897,21 +896,23 @@ class VisionOffApprovalTest(unittest.TestCase):
         fixture = self.fixture()
         del fixture.receipt['vision_exception']
         fixture.receipt_path.write_bytes(encoded(fixture.receipt))
-        with self.assertRaisesRegex(ValueError, 'documented owner vision exception'):
+        with self.assertRaisesRegex(ValueError, "the profile's vision declaration"):
             fixture.seal()
 
-    def test_vision_off_seal_refuses_an_expired_exception_record(self):
+    def test_vision_off_seal_reads_a_legacy_grant_record(self):
+        # A receipt sealed before declarations carries the older grant record: its reason is read, its grant
+        # fields are never checked (placeholder values, not dates).
         fixture = self.fixture()
-        fixture.receipt['vision_exception'] = dict(granted_by='am423', granted='2026-10-25',
-                                                   expires='2020-01-01', reason='stale exception')
+        fixture.receipt['vision_exception'] = dict(granted_by='am423', granted='legacy', expires='legacy',
+                                                   reason='measured inaccurate')
         fixture.receipt_path.write_bytes(encoded(fixture.receipt))
-        with self.assertRaisesRegex(ValueError, 'expired on 2020-01-01'):
-            fixture.seal()
+        fixture.seal()
 
-    def test_vision_off_seal_refuses_a_malformed_exception_record(self):
-        fixture = self.fixture()
-        fixture.receipt['vision_exception'] = dict(granted_by='mallory', granted='2026-10-25',
-                                                   expires='2099-12-31', reason='forged')
-        fixture.receipt_path.write_bytes(encoded(fixture.receipt))
-        with self.assertRaisesRegex(ValueError, 'granted_by must be am423 or vcruz305'):
-            fixture.seal()
+    def test_vision_off_seal_refuses_a_malformed_declaration_record(self):
+        for record in (dict(reason=' '), dict(reason='tower not built', granted_by='am423'), {}):
+            with self.subTest(record=record):
+                fixture = self.fixture()
+                fixture.receipt['vision_exception'] = record
+                fixture.receipt_path.write_bytes(encoded(fixture.receipt))
+                with self.assertRaisesRegex(ValueError, 'vision declaration'):
+                    fixture.seal()

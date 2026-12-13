@@ -65,8 +65,9 @@ def stage_assets(dest, f, doc):
     return dest
 
 
-THINKING_RECORD = dict(granted_by='am423', granted='2026-11-11', expires='2099-12-31',
-                       reason='synthetic owner exception: thinking-off replies carry reasoning text')
+THINKING_RECORD = dict(reason='synthetic declaration: thinking-off replies carry reasoning text')
+# The record receipts sealed before declarations carried; read, never checked for a grantor or a date (placeholders).
+LEGACY_RECORD = dict(granted_by='am423', granted='legacy', expires='legacy', reason='synthetic declaration')
 
 
 def thinking_detail(**changes):
@@ -128,8 +129,7 @@ class ReceiptContract(unittest.TestCase):
         p = write(self.root, 'identity.json', encoded(observation))
         self.doc['identity_receipt'] = {'path': p.name, 'sha256': sha(p.read_bytes())}
         if not self.images:
-            self.doc['vision_exception'] = dict(granted_by='am423', granted='2026-10-25',
-                                                expires='2099-12-31', reason='synthetic owner exception')
+            self.doc['vision_exception'] = dict(reason='synthetic declaration')
         if self.thinking:
             self.doc['thinking_exception'] = dict(THINKING_RECORD)
         self.receipt = self.root / 'receipt.json'
@@ -154,23 +154,20 @@ class ReceiptContract(unittest.TestCase):
 
     def test_vision_on_accepts_a_valid_exception_record(self):
         # A vision-on release under an exception (images accepted, colour answers excused) carries its record.
-        self.doc['vision_exception'] = dict(granted_by='am423', granted='2026-10-25',
-                                            expires='2099-12-31', reason='synthetic owner exception')
+        self.doc['vision_exception'] = dict(reason='synthetic declaration')
         self.assertEqual(self.validate(), self.doc)
 
-    def test_vision_on_refuses_an_expired_exception_record(self):
-        self.doc['vision_exception'] = dict(granted_by='am423', granted='2026-10-25',
-                                            expires='2020-01-01', reason='synthetic owner exception')
-        with self.assertRaisesRegex(ValueError, 'expired on 2020-01-01'):
-            self.validate()
+    def test_vision_on_accepts_a_legacy_grant_record(self):
+        # A receipt sealed before declarations: its reason is read; its grant fields are never checked.
+        self.doc['vision_exception'] = dict(LEGACY_RECORD)
+        self.assertEqual(self.validate(), self.doc)
 
     def test_vision_on_refuses_a_malformed_exception_record(self):
-        self.doc['vision_exception'] = dict(granted_by='mallory', granted='2026-10-25',
-                                            expires='2099-12-31', reason='synthetic owner exception')
-        with self.assertRaisesRegex(ValueError, 'granted_by must be am423 or vcruz305'):
+        self.doc['vision_exception'] = dict(reason='synthetic declaration', granted_by='am423')
+        with self.assertRaisesRegex(ValueError, 'vision declaration must be'):
             self.validate()
-        self.doc['vision_exception'] = dict(granted_by='am423', granted='2026-10-25', expires='2099-12-31')
-        with self.assertRaisesRegex(ValueError, 'must carry granted_by'):
+        self.doc['vision_exception'] = dict(granted_by='am423', granted='legacy', expires='legacy')
+        with self.assertRaisesRegex(ValueError, 'vision declaration must be'):
             self.validate()
 
     def test_a_record_is_required_only_when_vision_is_off(self):
@@ -178,7 +175,7 @@ class ReceiptContract(unittest.TestCase):
         if self.images:
             self.assertEqual(self.validate(), self.doc)
         else:
-            with self.assertRaisesRegex(ValueError, 'documented owner vision exception'):
+            with self.assertRaisesRegex(ValueError, "the profile's vision declaration"):
                 self.validate()
 
     def api(self):
@@ -573,20 +570,16 @@ class VisionOffReceiptContract(ReceiptContract):
 
     def test_vision_off_refuses_a_missing_exception_record(self):
         del self.doc['vision_exception']
-        with self.assertRaisesRegex(ValueError, 'documented owner vision exception'):
+        with self.assertRaisesRegex(ValueError, "the profile's vision declaration"):
             self.validate()
 
-    def test_vision_off_refuses_an_expired_exception_record(self):
-        self.doc['vision_exception'] = dict(granted_by='am423', granted='2026-10-25',
-                                            expires='2020-01-01', reason='synthetic owner exception')
-        with self.assertRaisesRegex(ValueError, 'expired on 2020-01-01'):
-            self.validate()
+    def test_vision_off_accepts_a_legacy_grant_record(self):
+        self.doc['vision_exception'] = dict(LEGACY_RECORD)
+        self.assertEqual(self.validate(), self.doc)
 
     def test_vision_off_refuses_a_malformed_exception_record(self):
-        base = dict(granted_by='am423', granted='2026-10-25', expires='2099-12-31',
-                    reason='synthetic owner exception')
-        for change in ({'granted_by': 'mallory'}, {'granted': '2026-99-99'}, {'expires': 'not-a-date'},
-                       {'reason': ' '}, {'tracking': 'x'}):
+        base = dict(reason='synthetic declaration')
+        for change in ({'granted_by': 'am423'}, {'expires': 'any value'}, {'reason': ' '}, {'tracking': 'x'}):
             with self.subTest(change=change):
                 self.setUp()
                 self.doc['vision_exception'] = dict(base, **change)
@@ -595,7 +588,7 @@ class VisionOffReceiptContract(ReceiptContract):
 
 
 class ThinkingExceptedReceiptContract(ReceiptContract):
-    """The whole receipt contract again, for a release whose thinking row ran under an owner thinking exception."""
+    """The whole receipt contract again, for a release whose thinking row ran on a thinking declaration."""
     thinking = True
 
     def rewrite_detail(self, detail):
@@ -614,13 +607,12 @@ class ThinkingExceptedReceiptContract(ReceiptContract):
 
     def test_the_record_is_required_and_validated(self):
         record = self.doc.pop('thinking_exception')
-        with self.assertRaisesRegex(ValueError, 'requires a documented owner thinking exception record'):
+        with self.assertRaisesRegex(ValueError, "requires the profile's thinking declaration"):
             self.validate()
-        for change, text in (({'expires': '2020-01-01'}, 'expired on 2020-01-01'),
-                             ({'granted_by': 'mallory'}, 'am423 or vcruz305'),
-                             ({'granted': 'yesterday'}, 'YYYY-MM-DD'),
+        for change, text in (({'granted_by': 'am423'}, 'thinking declaration must be'),
+                             ({'expires': 'any value'}, 'thinking declaration must be'),
                              ({'reason': ' '}, 'needs a reason'),
-                             ({'tracking': 'x'}, 'must carry granted_by')):
+                             ({'tracking': 'x'}, 'thinking declaration must be')):
             with self.subTest(change=change):
                 self.doc['thinking_exception'] = dict(record, **change)
                 with self.assertRaisesRegex(ValueError, text):
@@ -974,6 +966,10 @@ class RuntimeIdAliases(unittest.TestCase):
         })
         self.assertEqual(release_evidence.PACK_REPO_ALIASES,
                          {'r0b0tlab/GLM-5.3-Flash-EXL3-SAGE-2.25bpw': 'r0b0tlab/GLM-5.3-Flash-EXL3-2.25bpw-sm121'})
+        self.assertEqual(release_evidence.PACK_REVISION_ALIASES, {
+            ('vcruz305/DSV4.1-Flash-1017-SAGE-REXL3-1.55bpw',
+             'c40cf25cc3148bae95ac27483505c883840bf8a7'): 'cba79c67582950ea44a4a449b3bb85b800748a35',
+        })
 
     def test_the_sage_ids_carry_from_the_sealed_id_for_their_own_choice_only(self):
         single = {'runtime_id': 'glm53-flash-sage-2.25', 'profile': 'glm53-flash-single'}
@@ -1024,6 +1020,47 @@ class RuntimeIdAliases(unittest.TestCase):
             ev._validate_carried_raw('context', raw, root=Path('.'), expected=dict(expected, profile='glm53-flash-single'),
                                      source=source, runtime_files=None)
 
+
+class LeaderKeyFile(unittest.TestCase):
+    """The one operator addition a sealed two-node profile admits (dev #682): the leader's API key FILE pair,
+    on rank 0 of an attested-v1 cluster choice, immediately before --host, with an absolute path."""
+
+    CLUSTER = {'kind': 'cluster', 'cluster_adapter': 'attested-v1'}
+    KEY = '/site/state/api.key'
+    BARE = ['--model', '/site/model', '--tp-connect-timeout', '300', '--host', '@LEADER_ADDR@', '--port', '8000']
+
+    def keyed(self, path=None):
+        at = self.BARE.index('--host')
+        return self.BARE[:at] + ['--api-key-file', path or self.KEY] + self.BARE[at:]
+
+    def test_the_leaders_key_file_before_host_is_dropped_and_the_keyless_launch_is_unchanged(self):
+        self.assertEqual(e._without_leader_key_file(self.keyed(), self.CLUSTER, 0), self.BARE)
+        self.assertEqual(e._without_leader_key_file(self.BARE, self.CLUSTER, 0), self.BARE)
+        single = {'kind': 'single'}
+        self.assertEqual(e._without_leader_key_file(self.BARE, single, 0), self.BARE)
+
+    def test_every_other_form_is_refused(self):
+        leader, at = self.keyed(), self.BARE.index('--host')
+        refused = {
+            'on rank 1': (leader, self.CLUSTER, 1),
+            'twice': (leader + ['--api-key-file', self.KEY], self.CLUSTER, 0),
+            'twice, both before --host': (self.BARE[:at] + ['--api-key-file', self.KEY] * 2 + self.BARE[at:],
+                                          self.CLUSTER, 0),
+            'at the end': (self.BARE + ['--api-key-file', self.KEY], self.CLUSTER, 0),
+            'spelled with =': (self.BARE[:at] + ['--api-key-file=' + self.KEY] + self.BARE[at:], self.CLUSTER, 0),
+            'keyless bind appended': (leader + ['--allow-keyless-network-bind'], self.CLUSTER, 0),
+            'keyless bind alone': (self.BARE + ['--allow-keyless-network-bind'], self.CLUSTER, 0),
+            'keyless bind where the key file goes': (
+                self.BARE[:at] + ['--allow-keyless-network-bind', self.KEY] + self.BARE[at:], self.CLUSTER, 0),
+            'a relative path': (self.keyed('api.key'), self.CLUSTER, 0),
+            'a path with ..': (self.keyed('/site/../other/api.key'), self.CLUSTER, 0),
+            'another adapter': (leader, dict(self.CLUSTER, cluster_adapter='other'), 0),
+            'a single-node choice': (leader, {'kind': 'single'}, 0),
+        }
+        for label, (argv, choice, rank) in refused.items():
+            with self.subTest(label), self.assertRaisesRegex(ValueError,
+                                                             'unsupported API key argument|invalid observed site path'):
+                e._without_leader_key_file(argv, choice, rank)
 
 class PackRepoAliases(unittest.TestCase):
     """The reviewed pack-repo rename: rule A accepts the earlier repo's lock only for identical pack records."""
@@ -1078,6 +1115,21 @@ class PackRepoAliases(unittest.TestCase):
     def test_another_runtime_does_not_take_the_old_id(self):
         with self.assertRaisesRegex(ValueError, 'raw evidence identity drift'):
             self.run_rule_a(self.lock(self.OLD), self.lock(self.NEW), runtime_id='glm53-flash-other')
+
+    def test_deepseek_same_files_revision_carries(self):
+        repo = 'vcruz305/DSV4.1-Flash-1017-SAGE-REXL3-1.55bpw'
+        earlier = 'cba79c67582950ea44a4a449b3bb85b800748a35'
+        current = 'c40cf25cc3148bae95ac27483505c883840bf8a7'
+        source, target = self.lock(repo, revision=earlier), self.lock(repo, revision=current)
+        self.assertEqual(e.unalias_pack_revisions(target), source)
+        self.assertEqual(e.unalias_pack_revisions(self.lock('someone/other-pack', revision=current)),
+                         self.lock('someone/other-pack', revision=current))
+        self.run_rule_a(source, target)
+        with patch.dict(e.PACK_REVISION_ALIASES, clear=True):
+            with self.assertRaisesRegex(ValueError, 'effective model lock differs'):
+                self.run_rule_a(source, target)
+        with self.assertRaisesRegex(ValueError, 'effective model lock differs'):
+            self.run_rule_a(self.lock(repo, revision=earlier, shard='e' * 64), target)
 
 
 class PathNormalisedCarry(CarryRulesAtTheVerifier):

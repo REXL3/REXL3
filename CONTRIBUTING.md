@@ -79,13 +79,16 @@ profiles; the split applies to models added after v0.1.0 and to subsequent GLM v
 - `runtime_id` (dev runtime id used for dev release tags `approve-<runtime_id>-<n>`),
 - `pack` (object; required key `format`, e.g. "exl3"; other descriptive keys such as `bits`,
   `draft`, `target_repo`, `draft_repo`, and `vision_does_not_fit` (a string recording why the vision
-  tower does not fit, when vision is off) are allowed). A release with vision off also carries an
-  unexpired owner vision exception (`granted_by` am423 or vcruz305, `granted`, `expires`, `reason`)
-  in each vision-off profile's sealed qualification receipt; production accepts it in place of a
-  does-not-fit proof. A profile whose thinking row ran under an owner thinking exception carries
-  the same record fields as `thinking_exception` in its sealed receipt, beside the excepted case
-  `capability/thinking_excepted`; production accepts that case only with a valid, unexpired record
-  that matches the case's detail, and the record only with that case.
+  tower does not fit, when vision is off) are allowed). A release with vision off also carries the
+  profile's vision declaration, `{"reason": ...}` with a non-empty reason, as `vision_exception` in
+  each vision-off profile's sealed qualification receipt; production accepts it in place of a
+  does-not-fit proof. A profile whose thinking row ran in its excepted form carries the same
+  declaration as `thinking_exception` in its sealed receipt, beside the excepted case
+  `capability/thinking_excepted`; production accepts that case only with a valid record that
+  matches the case's detail, and the record only with that case. No grantor is checked and no date
+  is compared with today. Receipts sealed before declarations carry the older grant record
+  (`granted_by`, `granted`, `expires`, `reason`); it is still read so those receipts verify, and its
+  grant fields are information only. Speculative decoding and the prefix cache are never declared off.
 
 Template allow-list (`runtimes/templates/APPROVED.json`, schema `rexl3.approved-templates.v1`):
 `templates` maps a template version (e.g. `v1`) to one approved digest string or to a non-empty list

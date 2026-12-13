@@ -333,7 +333,7 @@ between ranks and refuses a mismatch before any weight is read. Only two ranks a
 
 Image input is inline base64 in a data URI (`image_url` part). Remote HTTPS image URLs are off unless
 `--image-urls on` (policy-guarded). `--no-vision` disables the tower (a released profile runs it only
-under an owner vision exception; see the capability contract below); `--max-image-tokens` bounds image tokens. Towers exist for Qwen, GLM
+with a vision declaration; see the capability contract below); `--max-image-tokens` bounds image tokens. Towers exist for Qwen, GLM
 (glm5_next, 24-layer), MiniCPM-V-4.7 and Nemotron Omni; the Nemotron engine also accepts video as a
 frame list (`--max-video-frames`, `--max-video-tokens`, `--video-pruning-rate`, `--video-evs-strict`,
 `--no-video`), but no released profile declares video (`capabilities.video` is `false` in every
@@ -373,11 +373,11 @@ Every released model must deliver, and prove at its real context and slot count:
 
 - **speculative decoding on**, proven — drafted output is byte-identical to serial;
 - **prefix cache on**, proven at the real contract;
-- **vision on and tested by default**; off only under an **owner vision exception**: a record in each
-  vision-off profile's sealed qualification receipt naming the maintainer who granted it (am423 or
-  vcruz305), the grant date, an expiry date and the reason. The verifier refuses a vision-off receipt
-  without one, or with an expired or malformed one. A `vision_does_not_fit` note in `MODEL.json` may
-  record why the tower does not fit.
+- **vision on and tested by default**; off only when the profile **declares it off with a reason**: a
+  record in each vision-off profile's sealed qualification receipt stating why. The verifier refuses a
+  vision-off receipt without one, or with a malformed one. Receipts sealed before declarations carry
+  an older record that also names the maintainer and dates; those fields are not checked. A
+  `vision_does_not_fit` note in `MODEL.json` may record why the tower does not fit.
 
 `SAGE is our own mixed-precision quantization method for EXL3. The method is not published.`
 

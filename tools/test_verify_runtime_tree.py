@@ -65,6 +65,19 @@ class VerifyTest(unittest.TestCase):
         with patch.dict(e.RUNTIME_ID_ALIASES, {('synthetic-renamed', 'single'): 'synthetic-demo'}):
             self.assertEqual(self.verify(), [])
 
+    def test_tree_under_the_earlier_pack_runtime_id_passes_with_the_reviewed_pack_change(self):
+        # MODEL.json names the new pack's runtime id; the v1 tree was sealed on the earlier pack's id.
+        doc = self.f.model_doc(FAMILY, MODEL, runtime_id='synthetic-newpack')
+        write(self.tree.parent, 'MODEL.json', e.json_bytes(doc))
+        self.assertTrue(self.verify())
+        with patch.dict(m.MODEL_PACK_CHANGES, {'synthetic-newpack': 'synthetic-demo'}):
+            self.assertEqual(self.verify(), [])
+        for changes in ({'synthetic-newpack': 'synthetic-other'},       # another earlier id
+                        {'synthetic-other': 'synthetic-demo'},          # another current id
+                        {'synthetic-demo': 'synthetic-newpack'}):       # the wrong direction
+            with self.subTest(changes=changes), patch.dict(m.MODEL_PACK_CHANGES, changes):
+                self.assertTrue(self.verify())
+
     def test_renamed_runtime_alias_is_exact(self):
         doc = self.f.model_doc(FAMILY, MODEL, runtime_id='synthetic-renamed')
         write(self.tree.parent, 'MODEL.json', e.json_bytes(doc))

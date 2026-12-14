@@ -170,7 +170,11 @@ caches the verified files in `<assets-dir>/<family>/<model>/v<N>/` (with the eng
 its `engine/`), the directory the promotion then reads. The tool then writes `MODEL.json` (or validates an existing one against the
 derived metadata; a mismatch is a hard refusal, never an overwrite, except a reviewed runtime rename:
 MODEL.json moves to the runtime's current id, and a reviewed pack-repo rename, only when nothing else changes and
-every sealed tree in the folder still matches it), extracts the tree, writes
+every sealed tree in the folder still matches it; and a reviewed pack change (`MODEL_PACK_CHANGES` in
+`tools/model_layout.py`): MODEL.json moves from the earlier pack's runtime id to the listed new one and to the
+new pack description (which must differ from the earlier one), only when nothing else changes and every
+sealed tree in the folder still matches it),
+extracts the tree, writes
 `LATEST`, verifies against the registry, and commits `FEAT: Promoted <model> v<N>`. With
 `--release-branch` it commits locally on `release/v<X.Y.Z>`, together with the new module anchor
 when there is one, and never pushes. Without it, it commits branch `model/<model>` and opens a PR

@@ -1,6 +1,7 @@
 """Model layout contract tests: naming regexes, MODEL.json schema and the capability contract."""
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 from tools import model_layout as m
@@ -197,6 +198,119 @@ class RenamedRuntimeTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'differs'):
             m.write_or_validate_model_json(path, family='glm-5.3', model='empty',
                                            doc=dict(self.doc(self.NEW, self.NEW_REPO), model='empty'))
+
+
+class PackChangeTest(unittest.TestCase):
+    """A model whose pack changed: v2-v4 sealed on the earlier pack's runtime id, v5 on the new pack's id, MODEL.json
+    naming the new id and describing the new pack (MODEL_PACK_CHANGES, exact direct successors only)."""
+    OLD, NEW = 'qwen38-flash-next-exl3-3.05', 'qwen38-flash-next-sage-rexl3-3.67'
+    PROFILE = 'qwen38-flash-next-single-262k'
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.folder = Path(self.tmp.name) / 'runtimes' / 'qwen3.8' / 'qwen3.8-flash-next'
+        for version in (2, 3, 4):
+            self.write_tree(version, dict(runtime_id=self.OLD, profiles={self.PROFILE: {}}))
+
+    def write_tree(self, version, approval):
+        tree = self.folder / f'v{version}'
+        tree.mkdir(parents=True, exist_ok=True)
+        (tree / 'approval.json').write_bytes(e.json_bytes(approval))
+
+    def doc(self, runtime_id, bits, repo, revision, **changes):
+        doc = m.model_json_doc(family='qwen3.8', model='qwen3.8-flash-next', display_name='Qwen3.8-Flash-Next',
+                               architectures=['Qwen4ExpForConditionalGeneration'], engine_family='qwen_flash_next',
+                               runtime_id=runtime_id, pack={'format': 'exl3', 'bits': bits, 'target_repo': repo,
+                                                            'target_revision': revision})
+        return dict(doc, **changes)
+
+    def old_doc(self, **changes):
+        return self.doc(self.OLD, '3.05', 'turboderp/Qwen3.8-Flash-Next-exl3', '6' * 40, **changes)
+
+    def new_doc(self, **changes):
+        return self.doc(self.NEW, '3.67', 'r0b0tlab/Qwen3.8-Flash-Next-EXL3-3.67bpw-SAGE-REXL3', '8' * 40, **changes)
+
+    def write_model_json(self, doc):
+        path = self.folder / 'MODEL.json'
+        path.write_bytes(e.json_bytes(doc))
+        return path
+
+    def promote(self, doc):
+        return m.write_or_validate_model_json(self.folder / 'MODEL.json', family='qwen3.8',
+                                              model='qwen3.8-flash-next', doc=doc)
+
+    def test_the_reviewed_entry_is_listed(self):
+        self.assertEqual(m.MODEL_PACK_CHANGES.get(self.NEW), self.OLD)
+
+    def test_matches_the_current_id_and_the_earlier_pack_id(self):
+        old_tree = dict(runtime_id=self.OLD, profiles={self.PROFILE: {}})
+        new_tree = dict(runtime_id=self.NEW, profiles={self.PROFILE: {}})
+        self.assertTrue(m.model_runtime_id_matches(self.NEW, new_tree))
+        self.assertTrue(m.model_runtime_id_matches(self.NEW, old_tree))
+        self.assertTrue(m.model_runtime_id_matches(self.OLD, old_tree))      # unchanged folders still match
+
+    def test_refuses_every_other_pairing(self):
+        new_tree = dict(runtime_id=self.NEW, profiles={self.PROFILE: {}})
+        self.assertFalse(m.model_runtime_id_matches(self.OLD, new_tree))     # one way only
+        self.assertFalse(m.model_runtime_id_matches(self.NEW, dict(runtime_id='qwen38-flash-next-exl3-3.00',
+                                                                   profiles={self.PROFILE: {}})))
+        self.assertFalse(m.model_runtime_id_matches('qwen38-flash-next-sage-rexl3', new_tree))   # no prefix match
+        # the pack table never turns into a runtime-id alias for carried gates
+        self.assertNotIn((self.NEW, self.PROFILE), e.RUNTIME_ID_ALIASES)
+
+    def test_follows_a_chain_of_reviewed_pack_changes_back_only(self):
+        later = 'qwen38-flash-next-sage-rexl3-4.00'
+        old_tree = dict(runtime_id=self.OLD, profiles={self.PROFILE: {}})
+        with unittest.mock.patch.dict(m.MODEL_PACK_CHANGES, {later: self.NEW, self.OLD: later}):
+            self.assertTrue(m.model_runtime_id_matches(later, old_tree))     # 4.00 -> 3.67 -> 3.05
+            self.assertTrue(m.model_runtime_id_matches(later, dict(runtime_id=self.NEW, profiles={})))
+            # a cycle in the table terminates and matches nothing outside it
+            self.assertFalse(m.model_runtime_id_matches(later, dict(runtime_id='other-id', profiles={})))
+
+    def test_promotion_moves_model_json_to_the_new_pack(self):
+        self.write_model_json(self.old_doc())
+        new = self.new_doc()
+        path = self.promote(new)
+        self.assertEqual(path.read_bytes(), e.json_bytes(new))
+        self.assertEqual(path.stat().st_mode & 0o777, 0o644)
+        self.write_tree(5, dict(runtime_id=self.NEW, profiles={self.PROFILE: {}}))
+        self.promote(new)                                                    # idempotent once moved
+        with self.assertRaisesRegex(ValueError, 'differs'):
+            self.promote(self.old_doc())                                     # never moved back
+        self.assertEqual(path.read_bytes(), e.json_bytes(new))
+
+    def test_promotion_refuses_a_pack_change_that_changes_anything_else(self):
+        old = self.old_doc()
+        path = self.write_model_json(old)
+        for doc in (self.new_doc(display_name='Changed'),
+                    self.new_doc(engine_family='qwen'),
+                    self.new_doc(architectures=['Other']),
+                    self.new_doc(extra='x'),
+                    dict(self.old_doc(), runtime_id=self.NEW),                       # new id, earlier pack copied
+                    self.doc('qwen38-flash-next-sage-rexl3-4.00', '4.00', 'r0b0tlab/other', '9' * 40),   # unlisted
+                    self.old_doc(pack=dict(self.old_doc()['pack'], bits='3.67'))):   # same id, other pack
+            with self.subTest(doc=doc):
+                with self.assertRaisesRegex(ValueError, 'differs'):
+                    self.promote(doc)
+                self.assertEqual(path.read_bytes(), e.json_bytes(old))
+
+    def test_promotion_refuses_when_a_sealed_tree_would_no_longer_match(self):
+        old = self.old_doc()
+        path = self.write_model_json(old)
+        self.write_tree(1, dict(runtime_id='qwen38-flash-next-exl3-2.50', profiles={self.PROFILE: {}}))
+        with self.assertRaisesRegex(ValueError, 'differs'):
+            self.promote(self.new_doc())
+        self.assertEqual(path.read_bytes(), e.json_bytes(old))
+
+    def test_promotion_refuses_a_pack_change_from_an_id_the_folder_never_sealed(self):
+        # MODEL.json names the earlier id but no tree is sealed under it: nothing to keep, so no move.
+        other = self.folder.parent / 'empty'
+        other.mkdir(parents=True)
+        path = other / 'MODEL.json'
+        path.write_bytes(e.json_bytes(dict(self.old_doc(), model='empty')))
+        with self.assertRaisesRegex(ValueError, 'differs'):
+            m.write_or_validate_model_json(path, family='qwen3.8', model='empty', doc=dict(self.new_doc(), model='empty'))
 
 
 class CapabilityContractTest(unittest.TestCase):

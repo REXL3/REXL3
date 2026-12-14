@@ -114,6 +114,11 @@ lowercase hex digits of the full sealed source commit; referenced engine binarie
 After a reviewed runtime rename, MODEL.json names the current id and a tree sealed under the earlier id
 still agrees only through its exact reviewed pair in `RUNTIME_ID_ALIASES` (`tools/release_evidence.py`,
 keyed by current id and a profile choice that tree seals); any other mismatch is refused.
+When a model's pack changes (a later sealed version on another pack), the model keeps its folder and its
+earlier versions: MODEL.json names the new pack's runtime id and describes the new pack, and a tree sealed
+under the earlier id still agrees only through its reviewed entry in `MODEL_PACK_CHANGES`
+(`tools/model_layout.py`, new id to earlier id). That table is not an alias: it never lets evidence or a
+model lock of one pack stand for the other.
 
 ## 3. Branches and PR scope
 

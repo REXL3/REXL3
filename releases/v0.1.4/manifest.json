@@ -128,6 +128,20 @@
       "speculative_decoding": "DFlash2 draft (auto, default); MTP in qwen38-flash-next-single-262k-mtp",
       "version": "v5",
       "vision": "off (declared: vision tower not built)"
+    },
+    {
+      "approval_sha256": "42f0ce7bdc2f801fbe95b89e7c78edd6aac2d2294ff46d27cac88136a1361650",
+      "architectures": "MiniCPMV4_7ForConditionalGeneration",
+      "context": "262,144 (single-node)",
+      "evidence": "minicpmv47-35b-a3b-rexl3-sage-6.08-v3-evidence.tar.gz",
+      "family": "minicpm-v-4.7",
+      "model": "minicpm-v-4.7-35b-a3b",
+      "pack_format": "EXL3 6.08 bpw + DSpark 6.00 bpw",
+      "prefix_cache": "on",
+      "runtime_id": "minicpmv47-35b-a3b-rexl3-sage-6.08",
+      "speculative_decoding": "DSpark draft (auto)",
+      "version": "v3",
+      "vision": "on (image)"
     }
   ],
   "notes": "REXL3 v0.1.4 on engine 0.1.4 (engine commit 5dc1d10c): every listed runtime is sealed on that one build. It adds Qwen4-35B-A3B and Inkling-2-Mini, an API key and network-bind safety for the server, structured output and exact sampling penalties.",

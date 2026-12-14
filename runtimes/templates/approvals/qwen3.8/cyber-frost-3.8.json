@@ -14,6 +14,26 @@
       "runtime_id": "cyberfrost-3.8-sage-rexl3-3.35",
       "source_commit": "0c8bc43cf37318210544cd54da80b5b0bb6ccd76",
       "source_tree": "5776f1387f040f3c0762c42dc33214512e1194db"
+    },
+    "qwen3.8/cyber-frost-3.8/v2": {
+      "approval_sha256": "988642d7bdb471fba0476774d74d2116f18de95eb60f14505150c00e080f4a5d",
+      "approve_tag": "engine-v0.1.4-5dc1d10c",
+      "binary_sha256": "bdb996b35d452cac1fe5e51f90163bd67c67526389467e30e4b5c8a7a4033de2",
+      "profiles": {
+        "cyberfrost-3.8-dflash-single-262k": {
+          "receipt": {
+            "sha256": "2b5e65faef01f70375a4b809089734c00c4f7a7b3ebcc4b62d2cd321bd8143a1"
+          }
+        },
+        "cyberfrost-3.8-single-262k": {
+          "receipt": {
+            "sha256": "d0adc844ce42aae5f0abeb59f1e29818b5de570bc0749c097f725a56ba189c12"
+          }
+        }
+      },
+      "runtime_id": "cyberfrost-3.8-sage-rexl3-3.35",
+      "source_commit": "5dc1d10c4cee1364e7a5d69066777a7d1f6afd0e",
+      "source_tree": "1e8616d08295c114fd486927b720095d88406482"
     }
   },
   "schema": "rexl3.approval-registry.v1"

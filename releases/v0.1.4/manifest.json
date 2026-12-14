@@ -144,7 +144,7 @@
       "vision": "on (image)"
     }
   ],
-  "notes": "REXL3 v0.1.4 on engine 0.1.4 (engine commit 5dc1d10c): every listed runtime is sealed on that one build. It adds Qwen4-35B-A3B and Inkling-2-Mini, an API key and network-bind safety for the server, structured output and exact sampling penalties.",
+  "notes": "REXL3 v0.1.4 on engine 0.1.4 (engine commit 5dc1d10c): every listed runtime is sealed on that one build. It adds Qwen4-35B-A3B and Inkling-2-Mini, moves Qwen3.8-Flash-Next to a new 3.67 bpw pack with DFlash2 drafting as its default, requalifies MiniCPM-V-4.7 with the model card's sampling defaults and structured output, and brings an API key and network-bind safety for the server, structured output and exact sampling penalties.",
   "schema": "rexl3.release-manifest.v1",
   "version": "v0.1.4"
 }

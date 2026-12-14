@@ -142,6 +142,20 @@
       "speculative_decoding": "DSpark draft (auto)",
       "version": "v3",
       "vision": "on (image)"
+    },
+    {
+      "approval_sha256": "79060b8902d459ed1619705d10979313c5d127c50c24795176853df5107819ab",
+      "architectures": "Qwen3_5ForConditionalGeneration",
+      "context": "262,144 (single-node)",
+      "evidence": "qwen38-27b-dflash2-exl3-4.00-v6-evidence.tar.gz",
+      "family": "qwen3.8",
+      "model": "qwen3.8-27b",
+      "pack_format": "EXL3 4.00 bpw + DFlash2 4.00 bpw",
+      "prefix_cache": "on",
+      "runtime_id": "qwen38-27b-dflash2-exl3-4.00",
+      "speculative_decoding": "DFlash2 draft (auto)",
+      "version": "v6",
+      "vision": "on (image)"
     }
   ],
   "notes": "REXL3 v0.1.4 on engine 0.1.4 (engine commit 5dc1d10c): every listed runtime is sealed on that one build. It adds Qwen4-35B-A3B and Inkling-2-Mini, moves Qwen3.8-Flash-Next to a new 3.67 bpw pack with DFlash2 drafting as its default, requalifies MiniCPM-V-4.7 with the model card's sampling defaults and structured output, and brings an API key and network-bind safety for the server, structured output and exact sampling penalties.",

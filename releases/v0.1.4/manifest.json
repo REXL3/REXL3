@@ -114,6 +114,20 @@
       "speculative_decoding": "MTP (mtp, default); DFlash2 draft in qwen4-35b-a3b-single-262k",
       "version": "v1",
       "vision": "off (declared: vision tower not built)"
+    },
+    {
+      "approval_sha256": "c063152035071cb4f5b1292256aecc10ee60f77af53c03672e74fe8fd443366c",
+      "architectures": "Qwen4ExpForConditionalGeneration",
+      "context": "262,144 (single-node)",
+      "evidence": "qwen38-flash-next-sage-rexl3-3.67-v5-evidence.tar.gz",
+      "family": "qwen3.8",
+      "model": "qwen3.8-flash-next",
+      "pack_format": "EXL3 3.67 bpw (+ DFlash2 4.00 bpw draft, default)",
+      "prefix_cache": "on",
+      "runtime_id": "qwen38-flash-next-sage-rexl3-3.67",
+      "speculative_decoding": "DFlash2 draft (auto, default); MTP in qwen38-flash-next-single-262k-mtp",
+      "version": "v5",
+      "vision": "off (declared: vision tower not built)"
     }
   ],
   "notes": "REXL3 v0.1.4 on engine 0.1.4 (engine commit 5dc1d10c): every listed runtime is sealed on that one build. It adds Qwen4-35B-A3B and Inkling-2-Mini, an API key and network-bind safety for the server, structured output and exact sampling penalties.",

@@ -1,0 +1,20 @@
+{
+  "approvals": {
+    "inkling-2/inkling-2-mini/v1": {
+      "approval_sha256": "1ccc320825bcd4ae2c6b1bb7943bab8a6115a18589bbdf3241abae12e55223e5",
+      "approve_tag": "engine-v0.1.4-5dc1d10c",
+      "binary_sha256": "bdb996b35d452cac1fe5e51f90163bd67c67526389467e30e4b5c8a7a4033de2",
+      "profiles": {
+        "inkling2-mini-single-262k": {
+          "receipt": {
+            "sha256": "c29ae995c279555c5e2150fb57ea123b4495a845a48aa851f9194a5c21c5507f"
+          }
+        }
+      },
+      "runtime_id": "inkling2-mini-sage-4.23",
+      "source_commit": "5dc1d10c4cee1364e7a5d69066777a7d1f6afd0e",
+      "source_tree": "1e8616d08295c114fd486927b720095d88406482"
+    }
+  },
+  "schema": "rexl3.approval-registry.v1"
+}

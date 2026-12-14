@@ -14,6 +14,21 @@
       "runtime_id": "minicpmv47-35b-a3b-rexl3-sage-6.08",
       "source_commit": "0c8bc43cf37318210544cd54da80b5b0bb6ccd76",
       "source_tree": "5776f1387f040f3c0762c42dc33214512e1194db"
+    },
+    "minicpm-v-4.7/minicpm-v-4.7-35b-a3b/v3": {
+      "approval_sha256": "42f0ce7bdc2f801fbe95b89e7c78edd6aac2d2294ff46d27cac88136a1361650",
+      "approve_tag": "engine-v0.1.4-5dc1d10c",
+      "binary_sha256": "bdb996b35d452cac1fe5e51f90163bd67c67526389467e30e4b5c8a7a4033de2",
+      "profiles": {
+        "minicpmv47-single-262k": {
+          "receipt": {
+            "sha256": "fa5072df9ed5c81b1a51137765e25974e13baf15024b093a0fa4a954892d2ca6"
+          }
+        }
+      },
+      "runtime_id": "minicpmv47-35b-a3b-rexl3-sage-6.08",
+      "source_commit": "5dc1d10c4cee1364e7a5d69066777a7d1f6afd0e",
+      "source_tree": "1e8616d08295c114fd486927b720095d88406482"
     }
   },
   "schema": "rexl3.approval-registry.v1"

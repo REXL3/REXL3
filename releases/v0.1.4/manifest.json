@@ -2,6 +2,7 @@
   "engine": {
     "artifacts": {
       "rexl3-cluster-0.1.4-5dc1d10c-linux-aarch64-sm121": "ea7502f78d05461220f61bc18011716d693d0cd66b376de1462159e8d8b9e845",
+      "rexl3-install.sh": "bca39649b3ba1cc62ca5313af65b5555e5def170a7501c1a3ce8af9dc87927b2",
       "rexl3-serve-0.1.4-5dc1d10c-linux-aarch64-sm121": "bdb996b35d452cac1fe5e51f90163bd67c67526389467e30e4b5c8a7a4033de2"
     },
     "dev_commit": "5dc1d10c4cee1364e7a5d69066777a7d1f6afd0e",

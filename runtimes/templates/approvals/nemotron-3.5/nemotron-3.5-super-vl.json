@@ -14,6 +14,21 @@
       "runtime_id": "nemotron35-super-vl-sage-3.85",
       "source_commit": "0c8bc43cf37318210544cd54da80b5b0bb6ccd76",
       "source_tree": "5776f1387f040f3c0762c42dc33214512e1194db"
+    },
+    "nemotron-3.5/nemotron-3.5-super-vl/v4": {
+      "approval_sha256": "5bd7152534187bfe07a76fc3e020d943e6ca1fc486a9ee2d0d1ad2775a6a5945",
+      "approve_tag": "engine-v0.1.4-5dc1d10c",
+      "binary_sha256": "bdb996b35d452cac1fe5e51f90163bd67c67526389467e30e4b5c8a7a4033de2",
+      "profiles": {
+        "nemotron35-super-vl-single-1m": {
+          "receipt": {
+            "sha256": "cf49e404933141025e921d197800c598070f343b8d5dc20922ae91a7f75e4e90"
+          }
+        }
+      },
+      "runtime_id": "nemotron35-super-vl-sage-3.85",
+      "source_commit": "5dc1d10c4cee1364e7a5d69066777a7d1f6afd0e",
+      "source_tree": "1e8616d08295c114fd486927b720095d88406482"
     }
   },
   "schema": "rexl3.approval-registry.v1"

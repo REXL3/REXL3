@@ -23,6 +23,20 @@ TOPIC_RE = re.compile(r'[a-z0-9]+(-[a-z0-9]+)*\Z')
 VERSION_RE = re.compile(r'v([1-9][0-9]*)\Z')
 PRODUCT_VERSION_RE = re.compile(r'v[0-9]+\.[0-9]+\.[0-9]+\Z')
 
+# Reviewed pack changes: {current runtime_id: earlier runtime_id}. A model whose pack changed (a later sealed version
+# from dev on a different pack, for example another bit width or repository) keeps its earlier versions in the same
+# folder. MODEL.json names the current runtime id and describes the current pack; a tree sealed under the listed
+# earlier id still belongs to the folder (model_runtime_id_matches), and promotion moves MODEL.json from the earlier
+# id to the current one (_pack_change_model_json_ok). This is not a rename: the packs differ, so the table never feeds
+# carried-gate, bit-identity or model-lock matching (release_evidence.RUNTIME_ID_ALIASES and the pack alias tables
+# stay the only rules there). Exact ids only; one entry per change.
+#
+# Qwen3.8-Flash-Next: versions 2 to 4 are sealed on the 3.05 bpw EXL3 pack; version 5 (v0.1.4) on the 3.67 bpw
+# SAGE-REXL3 pack.
+MODEL_PACK_CHANGES = {
+    'qwen38-flash-next-sage-rexl3-3.67': 'qwen38-flash-next-exl3-3.05',
+}
+
 MODEL_REQUIRED = ('schema', 'family', 'model', 'display_name', 'architectures',
                   'engine_family', 'runtime_id', 'pack')
 
@@ -99,17 +113,33 @@ def model_runtime_id_matches(model_runtime_id, approval):
 
     MODEL.json names the folder's current runtime id. A tree's approval matches when its runtime_id is that id,
     or when it is exactly the reviewed earlier id of that runtime for a profile choice the approval seals
-    (release_evidence.RUNTIME_ID_ALIASES, keyed (current id, profile) -> earlier id). Nothing else matches: an
+    (release_evidence.RUNTIME_ID_ALIASES, keyed (current id, profile) -> earlier id), or when it is an id the model
+    used before a reviewed pack change (MODEL_PACK_CHANGES, followed back from the current id). Nothing else matches: an
     approval naming a later id under a MODEL.json that names the earlier one is refused, as is any other id."""
     runtime_id = approval.get('runtime_id') if isinstance(approval, dict) else None
     if not isinstance(runtime_id, str) or not isinstance(model_runtime_id, str):
         return False
     if runtime_id == model_runtime_id:
         return True
+    if _earlier_pack_runtime(model_runtime_id, runtime_id):
+        return True
     profiles = approval.get('profiles')
     if not isinstance(profiles, dict):
         return False
     return any(e.RUNTIME_ID_ALIASES.get((model_runtime_id, name)) == runtime_id for name in profiles)
+
+
+def _earlier_pack_runtime(model_runtime_id, runtime_id):
+    """Whether ``runtime_id`` is an id the model used before one or more reviewed pack changes (MODEL_PACK_CHANGES),
+    walking back from ``model_runtime_id``. One way only: a later id never matches an earlier MODEL.json."""
+    seen = {model_runtime_id}
+    earlier = MODEL_PACK_CHANGES.get(model_runtime_id)
+    while isinstance(earlier, str) and earlier not in seen:
+        if earlier == runtime_id:
+            return True
+        seen.add(earlier)
+        earlier = MODEL_PACK_CHANGES.get(earlier)
+    return False
 
 
 def _sealed_approvals(folder):
@@ -129,6 +159,8 @@ def _renamed_model_json_ok(existing, doc, folder):
     old_id, new_id = existing.get('runtime_id'), doc.get('runtime_id')
     if old_id == new_id:
         return False
+    if _earlier_pack_runtime(new_id, old_id):
+        return False    # a reviewed pack change, not a rename: only _pack_change_model_json_ok may move it
     expected = dict(existing, runtime_id=new_id)
     pack = existing.get('pack')
     new_pack = doc.get('pack')
@@ -146,9 +178,29 @@ def _renamed_model_json_ok(existing, doc, folder):
     return any(approval.get('runtime_id') == old_id for approval in approvals)
 
 
+def _pack_change_model_json_ok(existing, doc, folder):
+    """A reviewed pack change (MODEL_PACK_CHANGES): the existing MODEL.json may be replaced by ``doc`` only when
+    ``doc`` names the id listed as the direct successor of the existing MODEL.json's runtime id, describes a pack
+    that differs from the existing one (metadata copied from the earlier MODEL.json is refused), and nothing else
+    changes. Every sealed tree in the folder must still match the new MODEL.json, and at least one must be sealed
+    under the existing id."""
+    old_id, new_id = existing.get('runtime_id'), doc.get('runtime_id')
+    if old_id == new_id or not isinstance(new_id, str) or MODEL_PACK_CHANGES.get(new_id) != old_id:
+        return False
+    if not isinstance(doc.get('pack'), dict) or doc['pack'] == existing.get('pack'):
+        return False
+    if dict(existing, runtime_id=new_id, pack=doc['pack']) != doc:
+        return False
+    approvals = _sealed_approvals(folder)
+    if not approvals or not all(model_runtime_id_matches(new_id, approval) for approval in approvals):
+        return False
+    return any(approval.get('runtime_id') == old_id for approval in approvals)
+
+
 def write_or_validate_model_json(path, *, family, model, doc):
     """Write MODEL.json when absent; validate bytes for byte when present. Never overwrite, except that a
-    reviewed runtime rename moves MODEL.json to the runtime's current id (_renamed_model_json_ok)."""
+    reviewed runtime rename moves MODEL.json to the runtime's current id (_renamed_model_json_ok) and a reviewed
+    pack change moves it to the new pack's runtime id and pack description (_pack_change_model_json_ok)."""
     path = e.checked_path(path)
     validate_model_doc(doc, family, model)
     data = e.json_bytes(doc)
@@ -157,7 +209,8 @@ def write_or_validate_model_json(path, *, family, model, doc):
             return path
         e.require(path.is_file() and not path.is_symlink(), 'existing MODEL.json is not a regular file')
         existing = validate_model_doc(parse_model_json(path), family, model)
-        e.require(_renamed_model_json_ok(existing, doc, path.parent),
+        e.require(_renamed_model_json_ok(existing, doc, path.parent)
+                  or _pack_change_model_json_ok(existing, doc, path.parent),
                   'existing MODEL.json differs from the derived metadata')
         path.write_bytes(data)
         path.chmod(0o644)

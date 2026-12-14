@@ -14,6 +14,21 @@
       "runtime_id": "qwen38-27b-dflash2-exl3-4.00",
       "source_commit": "0c8bc43cf37318210544cd54da80b5b0bb6ccd76",
       "source_tree": "5776f1387f040f3c0762c42dc33214512e1194db"
+    },
+    "qwen3.8/qwen3.8-27b/v6": {
+      "approval_sha256": "79060b8902d459ed1619705d10979313c5d127c50c24795176853df5107819ab",
+      "approve_tag": "engine-v0.1.4-5dc1d10c",
+      "binary_sha256": "bdb996b35d452cac1fe5e51f90163bd67c67526389467e30e4b5c8a7a4033de2",
+      "profiles": {
+        "qwen38-single-262k": {
+          "receipt": {
+            "sha256": "531d35d02fa92961078ccd35ab04940e966ccc029d670f7662242b1efa40b678"
+          }
+        }
+      },
+      "runtime_id": "qwen38-27b-dflash2-exl3-4.00",
+      "source_commit": "5dc1d10c4cee1364e7a5d69066777a7d1f6afd0e",
+      "source_tree": "1e8616d08295c114fd486927b720095d88406482"
     }
   },
   "schema": "rexl3.approval-registry.v1"

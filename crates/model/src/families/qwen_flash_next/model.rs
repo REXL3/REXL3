@@ -26,7 +26,7 @@
 //! `qsa::attend` with 32 parts, `ple::proj_window`) belong to windows alone and are not reachable from a prefill.
 #![allow(dead_code)]
 
-use super::config::FlashNextConfig;
+use super::config::{FlashNextConfig, Geom};
 use super::device::{FlashNextLayer, FlashNextWeights, MixerWeights, PleWeights};
 use super::graph_cache::{logs_evictions, GraphLru, GraphStats, CHAIN_GRAPH_CAP, WINDOW_GRAPH_CAP};
 use super::ngram::TokContext;
@@ -36,15 +36,15 @@ use crate::forward::{Candidates, Mode, PrefillPath};
 use crate::kvtables::{KvTables, BLOCK_TOKENS};
 use crate::pack::Pack;
 use crate::rows::RowBatch;
-use gb_cuda::attention::{self, BlockTable, KvHeads, PagedKv, RowIndex};
+use gb_cuda::attention::{self, BlockTable, PagedKv, RowIndex};
 use gb_cuda::exl3_linear::{Dtype, Exl3Weights, MAX_DECODE_ROWS};
 use gb_cuda::fn_mhc::{self, Mixer, PreScratch};
 use gb_cuda::gdn::{self, Batch, PreInputs, PreWeights, Record};
 use gb_cuda::glue::AttnPrepCfg;
-use gb_cuda::graph::{CaptureError, Graph};
+use gb_cuda::graph::{self, is_sticky, CaptureError, Graph};
 use gb_cuda::moe::{MoeDims, MoeExperts, SharedExpert};
 use gb_cuda::moe_prefill::{finish_shared, PrefillScratch, SharedScratchBig};
-use gb_cuda::rt::HostStage;
+use gb_cuda::rt::{Event, HostStage};
 use gb_cuda::{fmoe, fn_glue, fn_moe, glue, hcx, logprob, mtpk, ple, qfn_verify, qsa, CudaError, DevBuf, Stream};
 use gb_engine::RowRequest;
 use std::collections::BTreeMap;
@@ -67,6 +67,12 @@ pub const WINDOW_ROWS: usize = 64;
 pub const MAX_CANDIDATES: usize = 64;
 /// Columns of the shared LM head a draft is read from (ids past it are never drafted; verification reads all of them).
 pub const MTP_HEAD_N: usize = 65536;
+
+/// How the head's rows sit in `FlashNextModel::logits`: bf16, `vocab` wide, every column the vocabulary (`g_topk` reads `vocab`).
+pub fn head_layout(vocab: usize) -> crate::full_row::RowLayout {
+    crate::full_row::RowLayout { dtype: crate::full_row::RowDtype::Bf16, stride: vocab, valid: vocab }
+}
+
 /// The candidate domain of the MTP drafter: the first [`MTP_HEAD_N`] ids of the shared LM head, the same prefix
 /// `mtpk::pick` reads.
 pub(crate) fn draft_head_nv(vocab: usize) -> usize {
@@ -98,6 +104,17 @@ pub(crate) fn draft_head_prefix_bytes(k: usize, nv: usize, bits: usize) -> usize
 
 /// Longest MTP draft chain.
 pub const MAX_DRAFTS: usize = 16;
+/// Positions a slot's KV may run past its admitted tokens: the pool room's `write_ahead_tokens` ([`FlashNextModel::kv_pool_room`]). A round
+/// carries at most [`MAX_DRAFTS`] rows of drafts (the MTP chain's cap; DFlash2 drafts `crate::draft::DRAFTS`), so no round writes further past
+/// the admitted tokens than this. The engine also caps every draft at `max_new - generated - 1`, so this reserve is one page of slack that
+/// does not rest on that cap holding, and the pool's rounding reserve per slot (`plan::pool_write_ahead_pages`) covers it.
+pub const POOL_WRITE_AHEAD_TOKENS: usize = MAX_DRAFTS;
+const _: () = assert!(POOL_WRITE_AHEAD_TOKENS >= crate::draft::DRAFTS);
+const _: () = assert!(POOL_WRITE_AHEAD_TOKENS <= crate::plan::POOL_WRITE_AHEAD_MAX_TOKENS);
+/// The pool-page cache's view of a KV page table (`gb_engine::Backend::prefix_pool_room`): [`crate::kvtables::pool_room_of`], shared with the
+/// other paged families.
+pub use crate::kvtables::pool_room_of;
+
 /// Rows a prefill chunk scores and selects at once.
 pub const QSA_SLAB: usize = 256;
 /// Contexts up to this many tokens attend densely (every block would be selected there, so it is the same function).
@@ -172,20 +189,22 @@ fn put_table(stage: &mut HostStage, table: &mut BlockTable, tables: &[Vec<u32>],
 /// history (bf16 `[slots][3][10240]`).
 pub struct FlashNextGdnPools {
     pub slots: usize,
+    /// The build the pools are laid out for (48 value heads and 10,240 conv channels on Flash-Next).
+    pub shape: gdn::GdnShape,
     pub s: Vec<DevBuf>,
     pub conv: Vec<DevBuf>,
 }
 
 impl FlashNextGdnPools {
     /// Zeroed pools for `layers` gated delta net layers and `slots` sequence slots.
-    pub fn new(layers: usize, slots: usize) -> Result<Self, ModelError> {
+    pub fn new(layers: usize, slots: usize, shape: gdn::GdnShape) -> Result<Self, ModelError> {
         let mut s = Vec::with_capacity(layers);
         let mut conv = Vec::with_capacity(layers);
         for _ in 0..layers {
-            s.push(DevBuf::zeroed(slots * gdn::S_SLOT_ELEMS * 4)?);
-            conv.push(DevBuf::zeroed(slots * gdn::CONV_SLOT_ELEMS * 2)?);
+            s.push(DevBuf::zeroed(slots * shape.s_slot_elems() * 4)?);
+            conv.push(DevBuf::zeroed(slots * shape.conv_slot_elems() * 2)?);
         }
-        Ok(Self { slots, s, conv })
+        Ok(Self { slots, shape, s, conv })
     }
 
     /// Zero one slot's state in every layer (a new sequence starts from a zero state).
@@ -193,9 +212,10 @@ impl FlashNextGdnPools {
         if slot >= self.slots {
             return Err(ModelError::Request(format!("slot {slot} of {}", self.slots)));
         }
+        let (s_bytes, conv_bytes) = (self.shape.s_slot_elems() * 4, self.shape.conv_slot_elems() * 2);
         for (s, conv) in self.s.iter_mut().zip(self.conv.iter_mut()) {
-            s.memset_range_async(slot * gdn::S_SLOT_ELEMS * 4, gdn::S_SLOT_ELEMS * 4, 0, st)?;
-            conv.memset_range_async(slot * gdn::CONV_SLOT_ELEMS * 2, gdn::CONV_SLOT_ELEMS * 2, 0, st)?;
+            s.memset_range_async(slot * s_bytes, s_bytes, 0, st)?;
+            conv.memset_range_async(slot * conv_bytes, conv_bytes, 0, st)?;
         }
         Ok(())
     }
@@ -362,11 +382,43 @@ enum StackSrc {
     Head(usize),
 }
 
+/// A debug readout of the residual streams for comparing a forward with a reference layer by layer: after each trunk layer in
+/// `layers`, a prefill chunk's streams (fp32 `[rows, hc * hidden]`, the stream order of the checkpoint's `[.., hc, hidden]`) are
+/// downloaded and pushed to `states` with the layer's index. It costs a device sync per probed layer; windows are not probed.
+#[derive(Default)]
+pub struct StateProbe {
+    pub layers: Vec<usize>,
+    pub states: Vec<(usize, Vec<f32>)>,
+}
+
+/// One sequence of the trunk stack: its slot, the trunk position of its first row, and where its rows sit in `x_streams` (`row0`, the
+/// first row, and `rows`, the count). A window of several sequences keeps each sequence's rows in batch order, so the MTP head can draft
+/// for every slot of the window from its own rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StackSeq {
+    slot: usize,
+    pos0: usize,
+    row0: usize,
+    rows: usize,
+}
+
+/// The side-stream overlap state of [`FlashNextModel`] (Qwen4-35B-A3B only): a second stream, its EXL3 decode workspace and
+/// the three events that fork, mark and join the sibling projections of a window.
+struct SideOverlap {
+    stream: Stream,
+    ws: DevBuf,
+    ev_fork: Event,
+    ev_mid: Event,
+    ev_join: Event,
+}
+
 pub struct FlashNextModel {
     pub cfg: FlashNextConfig,
+    /// The kernel builds the config's shapes run on (`FlashNextConfig::geom`).
+    pub geom: Geom,
     pub opts: ModelOptions,
     pub stream: Stream,
-    /// Paged KV of the 12 trunk attention layers, in layer order (`PagedKv::with_kv_heads(pages, KvHeads::Two)`).
+    /// Paged KV of the 12 trunk attention layers, in layer order (`PagedKv::with_shape(pages, geom.attn)`).
     pub kv: Vec<PagedKv>,
     /// The MTP layer's paged KV (same page table); `None` without an MTP head.
     pub mtp_kv: Option<PagedKv>,
@@ -394,6 +446,11 @@ pub struct FlashNextModel {
     draft_lm_head: Option<Exl3Weights>,
     /// The DFlash2 draft (`--draft`), when one drafts instead of the MTP head ([`FlashNextModel::enable_dflash`]).
     dflash: Option<DflashState>,
+    /// The trunk layer about to run, for the draft tap a layer takes of its own attention input (`dflash_tap_mixed`); `None` in the MTP
+    /// layer and once taken.
+    tap_at: Option<usize>,
+    /// A debug readout for layer-by-layer comparison with a reference forward: `None` in serving.
+    pub state_probe: Option<StateProbe>,
     /// Rows the scratch was sized for: `max(WINDOW_ROWS, opts.prefill_rows)`.
     rows: usize,
     rowidx: RowIndex,
@@ -430,6 +487,10 @@ pub struct FlashNextModel {
     /// EXL3 decode workspace, EXL3 pinned-prefill scratch, the GDN prefill workspace, the dense attention partials,
     /// the FrostMoE window workspace and the HCX pre-mix scratch.
     ws: DevBuf,
+    /// The side-stream overlap state of the Qwen4-35B-A3B member only (`None` for every other member): the second stream, its
+    /// EXL3 decode workspace and the events for the multi-stream overlap of independent sibling projections (`in_proj_a/b` +
+    /// `in_proj_z` on GDN; `k_proj` + `v_proj` + QSA indexer on full attention).
+    side: Option<SideOverlap>,
     prefill_ws: DevBuf,
     gdn_prefill_ws: DevBuf,
     attn_ws: DevBuf,
@@ -455,6 +516,9 @@ pub struct FlashNextModel {
     /// (which bake the record pointers) stay consistent with the ping-pong sets.
     window_par: bool,
     logits: DevBuf,
+    /// The finished prompt's last logits row of each slot whose request reads full rows, on the host (`prefill_chunk`): the MTP head
+    /// writes `logits` row 0 right after the prompt's head, inside the same backend call, and a burst's next prompt writes it again.
+    pub prompt_rows: crate::full_row::HostRows,
     topk_ws: DevBuf,
     topk_ids: DevBuf,
     topk_vals: DevBuf,
@@ -495,10 +559,8 @@ pub struct FlashNextModel {
     one_row: RowIndex,
     /// Drafts after the first one whose probability is below this are not verified.
     mtp_conf: f32,
-    /// Trunk positions of the rows now in `x_streams` (the last window or prefill chunk of one sequence).
-    stack_pos0: usize,
-    stack_rows: usize,
-    stack_slot: usize,
+    /// The sequences whose trunk rows are now in `x_streams` (the last window or prefill chunk), see [`StackSeq`].
+    stack: Vec<StackSeq>,
     /// Rows of the last prefill chunk or window whose collapsed trunk rows are still in `x_mixed` (0 once the MTP head
     /// has overwritten them).
     mixed_rows: usize,
@@ -508,6 +570,8 @@ pub struct FlashNextModel {
     /// Replayable windows and draft chains, and the context the grid of the one being run covers.
     graphs: GraphLru<WindowKey, Graph>,
     mtp_graphs: GraphLru<ChainKey, Graph>,
+    /// Captured 30-layer GDN conv-commit graphs keyed by `n_seq` (eliminates 30 eager kernel launches per step).
+    conv_commit_graphs: std::collections::HashMap<usize, Graph>,
     /// Windows and chains that ran eagerly, and captures the runtime refused (`graph_stats`).
     graph_eager: u64,
     graph_capture_failures: u64,
@@ -607,8 +671,36 @@ fn check_opts(opts: &ModelOptions) -> Result<(), ModelError> {
 
 /// One EXL3 linear of a trunk batch: the decode GEMV for a window and for the prefill of a short prompt, the pinned
 /// fixed-algorithm GEMM for every chunk of a longer one. The choice is the mode's, never `m`'s (see [`PrefillPath`]).
+/// Measured EXL3 decode `(sk, wk)` overrides for Qwen4-35B-A3B (`(0, 0)` = default `plan_for`).
+/// Keeps Flash-Next and all other families on their exact default plans; row-count invariant per shape.
+fn qwen4_linear_plan(member: super::config::Member, k: usize, n: usize) -> (usize, usize) {
+    if member != super::config::Member::Qwen4Moe {
+        return (0, 0);
+    }
+    match gb_cuda::rt::compute_capability() {
+        // RTX 4090 / Ada (sm_89, 128+ SMs): measured inside captured CUDA graphs at M=1 and M=8.
+        Some((8, 9)) => match (k, n) {
+            (2048, 8192) => (4, 4),
+            (2048, 4096) => (8, 4),
+            (4096, 2048) => (16, 4),
+            (2048, 512 | 640) => (16, 4),
+            _ => (0, 0),
+        },
+        // DGX Spark GB10 (sm_121, 48 SMs, PDL + side-stream overlap): verified in live nsys across M=1..8.
+        Some((12, 1)) => match (k, n) {
+            (2048, 8192) => (4, 4),
+            (2048, 4096) => (1, 8),
+            (4096, 2048) => (2, 8),
+            (2048, 512 | 640) => (16, 4),
+            _ => (0, 0),
+        },
+        _ => (0, 0),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn lin(
+    member: super::config::Member,
     wt: &Exl3Weights,
     x: &DevBuf,
     y: &mut DevBuf,
@@ -620,7 +712,10 @@ fn lin(
 ) -> Result<(), ModelError> {
     match mode {
         Mode::Prefill(PrefillPath::Tiled) => wt.forward_prefill_pinned(x, y, m, Dtype::BF16, pws, st)?,
-        Mode::Window | Mode::Prefill(PrefillPath::Gemv) => wt.forward(x, y, m, Dtype::BF16, Dtype::BF16, ws, st)?,
+        Mode::Window | Mode::Prefill(PrefillPath::Gemv) => {
+            let (sk, wk) = qwen4_linear_plan(member, wt.k, wt.n);
+            wt.forward_planned(x, y, m, Dtype::BF16, Dtype::BF16, sk, wk, ws, st)?
+        }
     }
     Ok(())
 }
@@ -748,10 +843,14 @@ fn prefill_scratch_need(w: &FlashNextWeights, hc: usize, rows: usize) -> usize {
 }
 
 /// The decode workspace: the widest of every linear at the decode kernel's row limit, and of the LM head at a window.
-fn decode_scratch_need(w: &FlashNextWeights, window_rows: usize) -> usize {
+fn decode_scratch_need(member: super::config::Member, w: &FlashNextWeights, window_rows: usize) -> usize {
     let mut need = 1 << 20;
     for x in forward_linears(w) {
         need = need.max(x.workspace_bytes(MAX_DECODE_ROWS));
+        let (sk, _) = qwen4_linear_plan(member, x.k, x.n);
+        if sk > 0 {
+            need = need.max(gb_cuda::exl3_linear::linear_workspace_bytes_planned(MAX_DECODE_ROWS, x.k, x.n, sk));
+        }
     }
     if let Some(m) = &w.mtp {
         need = need.max(m.fc_hidden.workspace_bytes(MAX_DECODE_ROWS));
@@ -888,8 +987,9 @@ impl FlashNextModel {
     /// The pack's config, checked against what the kernels are built for (before any weight is read).
     fn load_config(dir: &Path, opts: &ModelOptions) -> Result<FlashNextConfig, ModelError> {
         check_opts(opts)?;
-        let cfg = FlashNextConfig::from_dir(dir).map_err(ModelError::Config)?;
+        let mut cfg = FlashNextConfig::from_dir(dir).map_err(ModelError::Config)?;
         cfg.check_shapes().map_err(ModelError::Config)?;
+        cfg.bringup_skip_ngram();
         if cfg.rms_norm_eps as f32 != EPS {
             return Err(ModelError::Config(format!(
                 "rms_norm_eps {} (the Flash-Next kernels are built for {EPS})",
@@ -907,8 +1007,16 @@ impl FlashNextModel {
         let (ch, pd) = (hc * h, cfg.ple_embed_dim);
         let (top_k, num_experts, interm) = (cfg.experts_per_tok, cfg.experts, cfg.moe_intermediate);
         let (q_dim, kv_dim) = (cfg.heads * cfg.head_dim, cfg.kv_heads * cfg.head_dim);
+        let geom = cfg.geom().map_err(ModelError::Config)?;
+        let (gshape, vh, v_dim) = (geom.gdn, geom.gdn.value_heads(), geom.gdn.v_dim());
         let rows = WINDOW_ROWS.max(prefill_rows);
         init_pinned_prefill(&w, hc, prefill_rows)?;
+        // Blackwell/Hopper programmatic dependent launch (SM >= 90): overlaps launch/weight-prefetch
+        // between dependent EXL3, HCX and MoE kernels without altering any bit. No-op on SM < 90.
+        // On by default for Qwen4-35B-A3B only; Flash-Next stays at 0 until it has its own ABBA run.
+        let pdl_default = if cfg.member == super::config::Member::Qwen4Moe { 7 } else { 0 };
+        let pdl = std::env::var("REXL3_GLM_PDL").ok().and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(pdl_default) & 7;
+        gb_cuda::exl3_linear::set_pdl_mask(pdl).map_err(|e| ModelError::Config(format!("pdl mask: {e}")))?;
         let lin_layers = cfg.linear_layers();
         let full_layers = cfg.full_layers();
         let max_blocks = max_context.div_ceil(BLOCK_TOKENS);
@@ -934,13 +1042,13 @@ impl FlashNextModel {
         let has_qsa = w.has_qsa() && env_on("REXL3_QSA");
 
         let mut bytes_kv = 0u64;
-        let kv = (0..full_layers).map(|_| PagedKv::with_kv_heads(kv_pages, KvHeads::Two)).collect::<Result<Vec<_>, _>>()?;
+        let kv = (0..full_layers).map(|_| PagedKv::with_shape(kv_pages, geom.attn)).collect::<Result<Vec<_>, _>>()?;
         for c in &kv {
             bytes_kv += (c.k.bytes() + c.v.bytes()) as u64;
         }
         let mtp_kv = match has_mtp {
             true => {
-                let c = PagedKv::with_kv_heads(kv_pages, KvHeads::Two)?;
+                let c = PagedKv::with_shape(kv_pages, geom.attn)?;
                 bytes_kv += (c.k.bytes() + c.v.bytes()) as u64;
                 Some(c)
             }
@@ -952,13 +1060,13 @@ impl FlashNextModel {
             (0..planes).map(|_| DevBuf::zeroed(kv_pages * qsa::PAGE_BLOCKS * qsa::DK * 2)).collect::<Result<Vec<_>, _>>()?;
         bytes_kv += qsa_pool.iter().map(|b| b.bytes() as u64).sum::<u64>();
 
-        let pools = FlashNextGdnPools::new(lin_layers, slots)?;
+        let pools = FlashNextGdnPools::new(lin_layers, slots, gshape)?;
         let qsa_ring = (0..planes).map(|_| DevBuf::zeroed(slots * QSA_RING * qsa::DK * 2)).collect::<Result<Vec<_>, _>>()?;
         let ple_ring = DevBuf::zeroed(if w.ple.is_some() { slots * PLE_RING * ch * 2 } else { 1 })?;
         let bytes_state = pools.bytes() + qsa_ring.iter().map(|b| b.bytes() as u64).sum::<u64>() + ple_ring.bytes() as u64;
 
         let pws_bytes = prefill_scratch_need(&w, hc, rows);
-        let ws_bytes = decode_scratch_need(&w, WINDOW_ROWS);
+        let ws_bytes = decode_scratch_need(cfg.member, &w, WINDOW_ROWS);
         let nb_cap = max_context.div_ceil(qsa::CR);
         let fast = std::env::var("REXL3_FAST").map(|v| v != "0").unwrap_or(true);
         let ple_on = w.ple.is_some();
@@ -1024,6 +1132,21 @@ impl FlashNextModel {
             (false, None)
         };
 
+        // the side-stream overlap state: the Qwen4-35B-A3B member only (`run_layer` forks it for a window)
+        let side_overlap = if cfg.member == super::config::Member::Qwen4Moe {
+            Some(SideOverlap {
+                stream: Stream::new_nonblocking()?,
+                ws: DevBuf::zeroed(
+                    gb_cuda::exl3_linear::linear_workspace_bytes_planned(WINDOW_ROWS, h, v_dim.max(kv_dim).max(qsa::QK), 16)
+                        .max(1),
+                )?,
+                ev_fork: Event::new()?,
+                ev_mid: Event::new()?,
+                ev_join: Event::new()?,
+            })
+        } else {
+            None
+        };
         let mut m = Self {
             stream: Stream::new_nonblocking()?,
             kv,
@@ -1051,32 +1174,35 @@ impl FlashNextModel {
             inj_attn: DevBuf::zeroed(rows * hc * 4)?,
             inj_mlp: DevBuf::zeroed(rows * hc * 4)?,
             block_out: DevBuf::zeroed(rows * h * 2)?,
-            mixer_out: DevBuf::zeroed_view(rows * q_dim.max(gdn::VALUE_HEADS * gdn::HEAD_DIM) * 2)?,
+            mixer_out: DevBuf::zeroed_view(rows * q_dim.max(v_dim) * 2)?,
             router_logits: DevBuf::zeroed(rows * num_experts * 2)?,
             topk_indices: DevBuf::zeroed(rows * (top_k + 1) * 4)?,
             topk_weights: DevBuf::zeroed(rows * (top_k + 1) * 4)?,
             act_workspace: DevBuf::zeroed(fn_moe::coopmk_workspace_bytes(rows, top_k + 1, interm))?,
             moe_out: DevBuf::zeroed(rows * h * 2)?,
             sh_gate_scalar: DevBuf::zeroed(rows * 2)?,
-            qkv: DevBuf::zeroed(rows * (2 * q_dim).max(gdn::CONV_DIM) * 2)?,
-            z: DevBuf::zeroed(rows * gdn::VALUE_HEADS * gdn::HEAD_DIM * 2)?,
-            ga: DevBuf::zeroed(rows * gdn::VALUE_HEADS * 2)?,
-            gb: DevBuf::zeroed(rows * gdn::VALUE_HEADS * 2)?,
+            qkv: DevBuf::zeroed(rows * (2 * q_dim).max(gshape.conv_dim()) * 2)?,
+            z: DevBuf::zeroed(rows * v_dim * 2)?,
+            ga: DevBuf::zeroed(rows * vh * 2)?,
+            gb: DevBuf::zeroed(rows * vh * 2)?,
             fk: DevBuf::zeroed(rows * kv_dim * 2)?,
             fv: DevBuf::zeroed(rows * kv_dim * 2)?,
             fq: DevBuf::zeroed_view(rows * q_dim * 2)?,
             fk2: DevBuf::zeroed(rows * kv_dim * 2)?,
             fgate: DevBuf::zeroed(rows * q_dim * 2)?,
             ws: DevBuf::zeroed(ws_bytes)?,
+            side: side_overlap,
             prefill_ws: DevBuf::zeroed(pws_bytes)?,
-            gdn_prefill_ws: DevBuf::zeroed(gdn::prefill_workspace_bytes(rows))?,
-            attn_ws: DevBuf::zeroed(attention::decode_workspace_bytes(WINDOW_ROWS, max_context))?,
-            fmoe_ws: fmoe::workspace(WINDOW_ROWS, top_k, h, interm, fmoe::DEFAULT_KC)?,
+            gdn_prefill_ws: DevBuf::zeroed(gdn::prefill_workspace_bytes_shaped(gshape, rows))?,
+            attn_ws: DevBuf::zeroed(attention::decode_workspace_bytes_for(geom.attn, WINDOW_ROWS, max_context))?,
+            fmoe_ws: fmoe::workspace(WINDOW_ROWS, top_k, h, interm, geom.moe_kc)?,
             hcx_scratch: DevBuf::zeroed(hcx::scratch_bytes(hc, rank))?,
-            win_qkv: (0..lin_layers).map(|_| DevBuf::zeroed(WINDOW_ROWS * gdn::CONV_DIM * 2)).collect::<Result<Vec<_>, _>>()?,
+            win_qkv: (0..lin_layers)
+                .map(|_| DevBuf::zeroed(WINDOW_ROWS * gshape.conv_dim() * 2))
+                .collect::<Result<Vec<_>, _>>()?,
             recs_pool: [
-                (0..lin_layers).map(|_| Record::alloc(WINDOW_ROWS)).collect::<Result<Vec<_>, _>>()?,
-                (0..lin_layers).map(|_| Record::alloc(WINDOW_ROWS)).collect::<Result<Vec<_>, _>>()?,
+                (0..lin_layers).map(|_| Record::alloc_shaped(WINDOW_ROWS, gshape)).collect::<Result<Vec<_>, _>>()?,
+                (0..lin_layers).map(|_| Record::alloc_shaped(WINDOW_ROWS, gshape)).collect::<Result<Vec<_>, _>>()?,
             ],
             owed_keep: DevBuf::zeroed((slots + 1) * 4)?,
             owed_row0: DevBuf::zeroed((slots + 1) * 4)?,
@@ -1087,6 +1213,7 @@ impl FlashNextModel {
             owed_slots: Vec::new(),
             window_par: false,
             logits: DevBuf::zeroed(WINDOW_ROWS * cfg.vocab * 2)?,
+            prompt_rows: crate::full_row::HostRows::new(opts.slots, head_layout(cfg.vocab)),
             topk_ws: DevBuf::zeroed(glue::topk_workspace_bytes(WINDOW_ROWS, cfg.vocab, MAX_CANDIDATES))?,
             topk_ids: DevBuf::zeroed(WINDOW_ROWS * MAX_CANDIDATES * 4)?,
             topk_vals: DevBuf::zeroed(WINDOW_ROWS * MAX_CANDIDATES * 4)?,
@@ -1108,7 +1235,11 @@ impl FlashNextModel {
             qsa_sel_n: DevBuf::zeroed_view(one(has_qsa, rows * 4))?,
             qsa_ws: DevBuf::zeroed(one(
                 has_qsa,
-                qsa::attend_workspace_bytes(rows, 1).max(qsa::attend_workspace_bytes(WINDOW_ROWS, qsa::WINDOW_PARTS)),
+                qsa::attend_workspace_bytes_of(cfg.heads, rows, 1).max(qsa::attend_workspace_bytes_of(
+                    cfg.heads,
+                    WINDOW_ROWS,
+                    qsa::WINDOW_PARTS,
+                )),
             ))?,
             mtp_streams: DevBuf::zeroed_view(one(has_mtp, rows * ch * 4))?,
             mtp_xs: DevBuf::zeroed_view(one(has_mtp, rows * ch * 2))?,
@@ -1118,18 +1249,19 @@ impl FlashNextModel {
             chain_pos: DevBuf::zeroed(MAX_DRAFTS * 4)?,
             drafts_dev: DevBuf::zeroed(MAX_DRAFTS * 4)?,
             conf_dev: DevBuf::zeroed(MAX_DRAFTS * 4)?,
-            zero_kv: DevBuf::zeroed(one(has_mtp, KvHeads::Two.token_elems() * 2))?,
+            zero_kv: DevBuf::zeroed(one(has_mtp, geom.attn.kv_heads().token_elems() * 2))?,
             one_row: RowIndex { slot: DevBuf::zeroed(4)?, pos: DevBuf::zeroed(4)?, rows: 1 },
             mtp_conf: std::env::var("REXL3_MTP_CONF").ok().and_then(|v| v.parse().ok()).unwrap_or(0.60),
-            stack_pos0: 0,
-            stack_rows: 0,
-            stack_slot: 0,
+            stack: Vec::new(),
             mixed_rows: 0,
             last_window: None,
             pending: BTreeMap::new(),
             dflash: None,
+            tap_at: None,
+            state_probe: None,
             graphs: GraphLru::new(WINDOW_GRAPH_CAP),
             mtp_graphs: GraphLru::new(CHAIN_GRAPH_CAP),
+            conv_commit_graphs: std::collections::HashMap::new(),
             graph_eager: 0,
             graph_capture_failures: 0,
             attn_ctx: None,
@@ -1152,6 +1284,7 @@ impl FlashNextModel {
             bytes_scratch: 0,
             w,
             cfg,
+            geom,
             opts,
         };
         m.bytes_scratch = m.scratch_bytes();
@@ -1166,6 +1299,12 @@ impl FlashNextModel {
         self.cfg.vocab
     }
 
+    /// The KV pool's physical state for a pool-page prefix cache (`gb_engine::Backend::prefix_pool_room`): [`pool_room_of`] over this
+    /// model's page table, with the write-ahead [`POOL_WRITE_AHEAD_TOKENS`].
+    pub fn kv_pool_room(&self) -> gb_engine::PoolRoom {
+        pool_room_of(&self.kv_tab, POOL_WRITE_AHEAD_TOKENS)
+    }
+
     pub fn has_mtp(&self) -> bool {
         self.w.mtp.is_some()
     }
@@ -1176,10 +1315,11 @@ impl FlashNextModel {
             return Err(ModelError::Request(format!("slot {slot} of {}", self.opts.slots)));
         }
         self.flush()?;
+        self.prompt_rows.forget(slot);
         self.mtp_done.remove(&slot);
         self.pending.remove(&slot);
         self.dflash_begin(slot);
-        self.stack_rows = 0;
+        self.stack.clear();
         self.mixed_rows = 0;
         self.pools.reset_slot(slot, &self.stream)?;
         let ch = self.cfg.hc_streams * self.cfg.hidden;
@@ -1199,8 +1339,10 @@ impl FlashNextModel {
 
     /// End the sequence in `slot` and give back its pages.
     pub fn end_slot(&mut self, slot: usize) {
+        self.prompt_rows.forget(slot);
         self.pending.remove(&slot);
         self.mtp_done.remove(&slot);
+        self.stack.retain(|s| s.slot != slot);
         if slot < self.opts.slots {
             self.kv_tab.release(slot);
             self.table_dirty = true;
@@ -1240,7 +1382,10 @@ impl FlashNextModel {
         self.mixed_rows = b.rows;
         self.dflash_prefill_chunk(b.seq_slot[0] as usize, b.positions[0] as usize, b.rows)?;
         let Some(count) = want else { return Ok(None) };
-        self.candidates_of_last_row(b.rows, count)
+        let c = self.candidates_of_last_row(b.rows, count)?;
+        // the prompt's head row (buffer row 0) for a watched slot, before the caller's `mtp_after_prefill` can write row 0 again
+        self.prompt_rows.keep(b.seq_slot[0] as usize, 0, &self.logits, 0, &self.stream)?;
+        Ok(c)
     }
 
     /// A decode / verify window over one or more sequences: candidates for every row. The window's recurrent state is
@@ -1450,6 +1595,17 @@ impl FlashNextModel {
         Ok(row.into_iter().map(|v| f32::from_bits((v as u32) << 16)).collect())
     }
 
+    /// Row `row` of the last window's head output (`window_candidates`, `window_candidates_dv`), widened to f32: the values its top-k
+    /// read. A read of the buffer, never a second head run. Valid until the next call that runs a head (the MTP head included, which
+    /// runs in the engine's draft round, before the window).
+    pub fn window_row(&mut self, row: usize) -> Result<Vec<f32>, ModelError> {
+        if row >= WINDOW_ROWS {
+            return Err(ModelError::Request(format!("logits row {row} of a window of at most {WINDOW_ROWS} rows")));
+        }
+        self.sync()?;
+        Ok(crate::full_row::read_row(&self.logits, row, head_layout(self.cfg.vocab))?)
+    }
+
     /// Keep the first `keep` rows of `slot`'s last window.
     pub fn commit(&mut self, slot: usize, keep: usize) {
         self.pending.insert(slot, keep);
@@ -1560,9 +1716,64 @@ impl FlashNextModel {
             rows: win.rows,
             n_slots: self.pools.slots,
         };
-        // the conv half runs now: the next window's `pre` reads the conv pool before the window kernel starts
-        for li in 0..self.win_qkv.len() {
-            gdn::commit_conv(&self.stream, &self.win_qkv[li], &mut self.pools.conv[li], &batch, &self.owed_keep)?;
+        // the conv half runs now: the next window's `pre` reads the conv pool before the window kernel starts.
+        // Capture all linear layers' conv commits into one CUDA graph keyed by `n_seq` (`commit_conv_shaped` depends
+        // only on `n_seq` and the static `win_qkv`/`pools.conv`/`owed_*` buffers), avoiding 30 eager launches per step.
+        let n_seq = win.n_seq();
+        // the Qwen4-35B-A3B member only: the other members keep their eager commit (no new launch path)
+        let can_graph = self.use_graphs && self.cfg.member == super::config::Member::Qwen4Moe && !self.win_qkv.is_empty();
+        if can_graph {
+            if let Some(g) = self.conv_commit_graphs.get(&n_seq) {
+                g.launch(&self.stream)?;
+            } else if self.conv_commit_graphs.len() < 16 {
+                let geom_gdn = self.geom.gdn;
+                let stream = &self.stream;
+                let win_qkv = &self.win_qkv;
+                let conv_pools = &mut self.pools.conv;
+                let owed_keep = &self.owed_keep;
+                let mut run_conv = || -> Result<(), ModelError> {
+                    for li in 0..win_qkv.len() {
+                        gdn::commit_conv_shaped(geom_gdn, stream, &win_qkv[li], &mut conv_pools[li], &batch, owed_keep)?;
+                    }
+                    Ok(())
+                };
+                match Graph::capture(stream, &mut run_conv) {
+                    Ok(g) => {
+                        g.launch(stream)?;
+                        self.conv_commit_graphs.insert(n_seq, g);
+                    }
+                    Err(CaptureError::Closure(e)) => return Err(e),
+                    Err(CaptureError::Refused(e)) => {
+                        if let Some(fatal) = CaptureError::<ModelError>::Refused(e).fatal() {
+                            return Err(gb_cuda::CudaError(fatal.0).into());
+                        }
+                        self.graph_capture_failures += 1;
+                        run_conv()?;
+                    }
+                }
+            } else {
+                for li in 0..self.win_qkv.len() {
+                    gdn::commit_conv_shaped(
+                        self.geom.gdn,
+                        &self.stream,
+                        &self.win_qkv[li],
+                        &mut self.pools.conv[li],
+                        &batch,
+                        &self.owed_keep,
+                    )?;
+                }
+            }
+        } else {
+            for li in 0..self.win_qkv.len() {
+                gdn::commit_conv_shaped(
+                    self.geom.gdn,
+                    &self.stream,
+                    &self.win_qkv[li],
+                    &mut self.pools.conv[li],
+                    &batch,
+                    &self.owed_keep,
+                )?;
+            }
         }
         self.owed_pending = true;
         self.owed_n_seq = win.n_seq();
@@ -1590,7 +1801,10 @@ impl FlashNextModel {
         }
         let rows = ids.len();
         // the head reads the trunk's stack, which must still hold exactly this chunk
-        if rows == 0 || self.stack_slot != slot || self.stack_pos0 != first || self.stack_rows < rows {
+        let Some(st) = self.stack_of(slot) else {
+            return Ok(());
+        };
+        if rows == 0 || st.pos0 != first || st.rows < rows {
             return Ok(());
         }
         if !self.mtp_done.contains_key(&slot) {
@@ -1602,10 +1816,38 @@ impl FlashNextModel {
         // The stateless prefill body is the only path for supported prefill calls: it writes the persistent MTP KV
         // and QSA indexer state, skipping the head's attention output / MoE / collapse / LM head, which the draft
         // chain re-derives from trunk rows (and falls back to the full `mtp_body` for unsupported mixer/mode).
-        self.mtp_prefill_body(&b, StackSrc::Trunk(0), mode)?;
+        self.mtp_prefill_body(&b, StackSrc::Trunk(st.row0), mode)?;
         self.sync()?;
         self.mtp_done.insert(slot, first + rows);
         Ok(())
+    }
+
+    /// The trunk stack's entry for `slot`: where its rows of the last window or prefill chunk sit, if they are on the device.
+    fn stack_of(&self, slot: usize) -> Option<StackSeq> {
+        self.stack.iter().find(|s| s.slot == slot).copied()
+    }
+
+    /// Whether the MTP head can draft `k` tokens for `slot` now, from a history of `tokens` tokens (the last one not yet run through the
+    /// trunk). Host state only: no device work is queued for a draft the head cannot make.
+    pub fn mtp_can_draft(&self, slot: usize, tokens: usize, k: usize) -> bool {
+        self.mtp_catch_up(slot, tokens, k).is_some()
+    }
+
+    /// The head's catch-up for a draft of `k` tokens for `slot` over `tokens` tokens: the trunk positions `start..end` whose MTP rows it
+    /// has not written yet, with the stack entry their rows sit in. `None` when the head cannot draft for the slot: no MTP head, none of
+    /// the slot's trunk rows on the device, nothing new to absorb, or rows that do not reach the history.
+    fn mtp_catch_up(&self, slot: usize, tokens: usize, k: usize) -> Option<(StackSeq, usize, usize)> {
+        if !self.has_mtp() || k == 0 || tokens < 2 {
+            return None;
+        }
+        let st = self.stack_of(slot)?;
+        let end = tokens - 1;
+        let start = self.mtp_done.get(&slot).copied().unwrap_or(0).max(st.pos0);
+        if st.rows == 0 || end <= start || end > st.pos0 + st.rows || end - start > WINDOW_ROWS || end + k > self.opts.max_context
+        {
+            return None;
+        }
+        Some((st, start, end))
     }
 
     /// Up to `k` MTP drafts for `slot`, whose history is `tokens` (the last one not yet run through the trunk). The head
@@ -1618,15 +1860,10 @@ impl FlashNextModel {
     pub fn mtp_propose(&mut self, slot: usize, tokens: &[u32], k: usize) -> Result<Vec<u32>, ModelError> {
         let k_max = k.min(MAX_DRAFTS);
         let k = k_max;
-        if !self.has_mtp() || k == 0 || tokens.len() < 2 || self.stack_rows == 0 || self.stack_slot != slot {
+        // the trunk positions `start..end` still need their MTP rows, and `st` is where the slot's trunk rows sit in `x_streams`
+        let Some((st, start, end)) = self.mtp_catch_up(slot, tokens.len(), k) else {
             return Ok(Vec::new());
-        }
-        let end = tokens.len() - 1; // trunk positions [start, end) still need their MTP rows
-        let start = self.mtp_done.get(&slot).copied().unwrap_or(0).max(self.stack_pos0);
-        if end <= start || end > self.stack_pos0 + self.stack_rows || end - start > WINDOW_ROWS || end + k > self.opts.max_context
-        {
-            return Ok(Vec::new());
-        }
+        };
         if !self.mtp_done.contains_key(&slot) {
             self.zero_mtp_row0(slot)?;
         }
@@ -1653,7 +1890,7 @@ impl FlashNextModel {
         let pos: Vec<i32> = (0..k).map(|j| (end + j) as i32).collect();
         put(&mut self.stage, &mut self.chain_pos, &pos, &self.stream)?;
         let live = end + k;
-        let src_row = start - self.stack_pos0;
+        let src_row = st.row0 + (start - st.pos0);
         let key = ChainKey::for_chain(&b, src_row, k, AttnGrid::cover(live, self.opts.max_context), self.graph_features());
         self.run_graph(Self::chain_graphs, key, live, |m| m.mtp_chain(&b, src_row, k))?;
         // `mtp_body` does this during capture/eager, but replay does not execute its host bookkeeping.
@@ -1896,7 +2133,7 @@ impl FlashNextModel {
         let (rows, d, hc, pd) = (b.rows, self.cfg.hidden, self.cfg.hc_streams, self.cfg.ple_embed_dim);
         let (ch, slots, t) = (hc * d, self.pools.slots, &p.table);
         let st = &self.stream;
-        ple::rows(&self.ple_packed, &p.head_bias, &mut self.ple_emb, rows, t.heads, t.k, st)?;
+        ple::rows_of(&self.ple_packed, &p.head_bias, &mut self.ple_emb, rows, t.heads, self.geom.ple_row, t.k, st)?;
         // a window and a prefill chunk each keep their own bits whatever their size (a short last chunk included)
         let proj = match mode {
             Mode::Window => ple::proj_window,
@@ -2021,26 +2258,97 @@ impl FlashNextModel {
 
         // 1. attention hyper-connection pre-mix
         self.pre_mix(&layer.attn_hc.mixer(), true, mode, rows)?;
+        // a draft that reads this layer's attention input as the tap of the layer before takes it here (nothing otherwise)
+        if let Some(i) = self.tap_at.take() {
+            self.dflash_tap_mixed(i, rows)?;
+        }
 
         // 2. the mixer: a gated delta net or grouped-query attention
+        let overlap = window && self.cfg.member == super::config::Member::Qwen4Moe;
         match &layer.mixer {
             MixerWeights::Linear(m) => {
                 let st = &self.stream;
                 let qkv_buf = if window { &mut self.win_qkv[li] } else { &mut self.qkv };
-                lin(&m.in_proj_qkv, &self.x_mixed, qkv_buf, rows, mode, &mut self.ws, &mut self.prefill_ws, st)?;
-                lin(&m.in_proj_z, &self.x_mixed, &mut self.z, rows, mode, &mut self.ws, &mut self.prefill_ws, st)?;
-                g_small_linear_pair(
-                    &self.x_mixed,
-                    &m.in_proj_a,
-                    &self.ga,
-                    &m.in_proj_b,
-                    &self.gb,
-                    rows,
-                    h,
-                    gdn::VALUE_HEADS,
-                    gdn::VALUE_HEADS,
-                    st,
-                )?;
+                if overlap {
+                    let sd = self
+                        .side
+                        .as_mut()
+                        .ok_or_else(|| ModelError::Request("the side-stream overlap state is missing".into()))?;
+                    let side = &sd.stream;
+                    graph::fork(st, side, &sd.ev_fork)?;
+                    lin(
+                        self.cfg.member,
+                        &m.in_proj_qkv,
+                        &self.x_mixed,
+                        qkv_buf,
+                        rows,
+                        mode,
+                        &mut self.ws,
+                        &mut self.prefill_ws,
+                        st,
+                    )?;
+                    g_small_linear_pair(
+                        &self.x_mixed,
+                        &m.in_proj_a,
+                        &self.ga,
+                        &m.in_proj_b,
+                        &self.gb,
+                        rows,
+                        h,
+                        self.geom.gdn.value_heads(),
+                        self.geom.gdn.value_heads(),
+                        side,
+                    )?;
+                    sd.ev_mid.record(side)?;
+                    lin(
+                        self.cfg.member,
+                        &m.in_proj_z,
+                        &self.x_mixed,
+                        &mut self.z,
+                        rows,
+                        mode,
+                        &mut sd.ws,
+                        &mut self.prefill_ws,
+                        side,
+                    )?;
+                    sd.ev_join.record(side)?;
+                    graph::wait(st, &sd.ev_mid)?;
+                } else {
+                    lin(
+                        self.cfg.member,
+                        &m.in_proj_qkv,
+                        &self.x_mixed,
+                        qkv_buf,
+                        rows,
+                        mode,
+                        &mut self.ws,
+                        &mut self.prefill_ws,
+                        st,
+                    )?;
+                    lin(
+                        self.cfg.member,
+                        &m.in_proj_z,
+                        &self.x_mixed,
+                        &mut self.z,
+                        rows,
+                        mode,
+                        &mut self.ws,
+                        &mut self.prefill_ws,
+                        st,
+                    )?;
+                    g_small_linear_pair(
+                        &self.x_mixed,
+                        &m.in_proj_a,
+                        &self.ga,
+                        &m.in_proj_b,
+                        &self.gb,
+                        rows,
+                        h,
+                        self.geom.gdn.value_heads(),
+                        self.geom.gdn.value_heads(),
+                        st,
+                    )?;
+                }
 
                 let batch =
                     Batch { seq_start: &self.seq_start, slot: &self.seq_slot, n_seq: b.n_seq(), rows, n_slots: self.pools.slots };
@@ -2057,7 +2365,8 @@ impl FlashNextModel {
                     }
                 } else {
                     let inp = PreInputs { qkv: &self.qkv, a: &self.ga, b: &self.gb };
-                    gdn::prefill(
+                    gdn::prefill_shaped(
+                        self.geom.gdn,
                         st,
                         &inp,
                         &wts,
@@ -2068,24 +2377,46 @@ impl FlashNextModel {
                         &mut self.mixer_out,
                     )?;
                 }
+                if overlap {
+                    let sd = self
+                        .side
+                        .as_ref()
+                        .ok_or_else(|| ModelError::Request("the side-stream overlap state is missing".into()))?;
+                    graph::wait(st, &sd.ev_join)?;
+                }
                 fn_glue::gated_rmsnorm_sigmoid(
                     None,
                     &self.z,
                     &m.norm,
                     &mut self.mixer_out,
                     rows,
-                    gdn::VALUE_HEADS,
-                    gdn::HEAD_DIM,
+                    self.geom.gdn.value_heads(),
+                    self.geom.gdn.head_dim(),
                     EPS,
                     st,
                 )?;
-                lin(&m.out_proj, &self.mixer_out, &mut self.block_out, rows, mode, &mut self.ws, &mut self.prefill_ws, st)?;
+                lin(
+                    self.cfg.member,
+                    &m.out_proj,
+                    &self.mixer_out,
+                    &mut self.block_out,
+                    rows,
+                    mode,
+                    &mut self.ws,
+                    &mut self.prefill_ws,
+                    st,
+                )?;
             }
             MixerWeights::Full(m) => {
                 let st = &self.stream;
-                lin(&m.q_proj, &self.x_mixed, &mut self.qkv, rows, mode, &mut self.ws, &mut self.prefill_ws, st)?;
-                lin(&m.k_proj, &self.x_mixed, &mut self.fk, rows, mode, &mut self.ws, &mut self.prefill_ws, st)?;
-                lin(&m.v_proj, &self.x_mixed, &mut self.fv, rows, mode, &mut self.ws, &mut self.prefill_ws, st)?;
+                let n_planes = if self.qsa { self.qsa_pool.len() } else { 0 };
+                let slots = self.pools.slots;
+                let kv = match fi {
+                    Some(i) => &mut self.kv[i],
+                    None => self.mtp_kv.as_mut().ok_or_else(|| ModelError::Request("this pack has no MTP head".into()))?,
+                };
+                let pages = kv.n_blocks;
+                let plane = m.indexer.as_ref().filter(|_| n_planes > 0).map(|_| fi.unwrap_or(n_planes - 1));
                 let pcfg = AttnPrepCfg {
                     heads: self.cfg.heads,
                     kv_heads: self.cfg.kv_heads,
@@ -2095,72 +2426,211 @@ impl FlashNextModel {
                     eps: EPS,
                     theta: self.cfg.rope_theta as f32,
                 };
-                g_attn_prep(
-                    &pcfg,
-                    &self.qkv,
-                    &self.fk,
-                    &self.positions,
-                    &m.q_norm,
-                    &m.k_norm,
-                    &self.fq,
-                    &self.fgate,
-                    &self.fk2,
-                    rows,
-                    st,
-                )?;
-
-                let n_planes = if self.qsa { self.qsa_pool.len() } else { 0 };
-                let slots = self.pools.slots;
-                let kv = match fi {
-                    Some(i) => &mut self.kv[i],
-                    None => self.mtp_kv.as_mut().ok_or_else(|| ModelError::Request("this pack has no MTP head".into()))?,
-                };
-                let pages = kv.n_blocks;
-                attention::kv_write(&self.fk2, &self.fv, &self.rowidx, &self.table, kv, rows, st)?;
-                let live = self.attn_ctx.unwrap_or_else(|| Self::live_of(b));
-
-                // QSA: the indexer planes are kept current on every forward, and selection takes over for a row once
-                // its own position is past the dense range (below it every block would be selected, so it is the same
-                // function). The threshold is the ROW's position, never the batch's size or last position, so no chunk
-                // grid and no window shape can move a row's arithmetic.
-                let plane = m.indexer.as_ref().filter(|_| n_planes > 0).map(|_| fi.unwrap_or(n_planes - 1));
-                if let (Some(ix), Some(plane)) = (m.indexer.as_ref(), plane) {
-                    lin(&ix.qk_proj, &self.x_mixed, &mut self.qsa_qk, rows, mode, &mut self.ws, &mut self.prefill_ws, st)?;
-                    qsa::stage(
-                        &self.qsa_qk,
-                        &ix.q_norm,
+                if overlap {
+                    let sd = self
+                        .side
+                        .as_mut()
+                        .ok_or_else(|| ModelError::Request("the side-stream overlap state is missing".into()))?;
+                    let side = &sd.stream;
+                    graph::fork(st, side, &sd.ev_fork)?;
+                    lin(
+                        self.cfg.member,
+                        &m.q_proj,
+                        &self.x_mixed,
+                        &mut self.qkv,
+                        rows,
+                        mode,
+                        &mut self.ws,
+                        &mut self.prefill_ws,
+                        st,
+                    )?;
+                    lin(
+                        self.cfg.member,
+                        &m.k_proj,
+                        &self.x_mixed,
+                        &mut self.fk,
+                        rows,
+                        mode,
+                        &mut sd.ws,
+                        &mut self.prefill_ws,
+                        side,
+                    )?;
+                    lin(
+                        self.cfg.member,
+                        &m.v_proj,
+                        &self.x_mixed,
+                        &mut self.fv,
+                        rows,
+                        mode,
+                        &mut sd.ws,
+                        &mut self.prefill_ws,
+                        side,
+                    )?;
+                    sd.ev_mid.record(side)?;
+                    if let (Some(ix), Some(plane)) = (m.indexer.as_ref(), plane) {
+                        lin(
+                            self.cfg.member,
+                            &ix.qk_proj,
+                            &self.x_mixed,
+                            &mut self.qsa_qk,
+                            rows,
+                            mode,
+                            &mut sd.ws,
+                            &mut self.prefill_ws,
+                            side,
+                        )?;
+                        qsa::stage(
+                            &self.qsa_qk,
+                            &ix.q_norm,
+                            &self.positions,
+                            &mut self.qsa_q,
+                            &mut self.qsa_kraw,
+                            rows,
+                            EPS,
+                            self.cfg.rope_theta as f32,
+                            side,
+                        )?;
+                        let seqs = qsa::Seqs {
+                            positions: &self.positions,
+                            seq_start: &self.seq_start,
+                            seq_slot: &self.seq_slot,
+                            n_seq: b.n_seq(),
+                            rows,
+                        };
+                        qsa::pool(
+                            &self.qsa_kraw,
+                            &self.qsa_ring[plane],
+                            &ix.k_norm,
+                            &seqs,
+                            &self.table,
+                            &mut self.qsa_pool[plane],
+                            pages,
+                            slots,
+                            QSA_RING,
+                            EPS,
+                            self.cfg.rope_theta as f32,
+                            side,
+                        )?;
+                        qsa::ring_store(&self.qsa_kraw, &mut self.qsa_ring[plane], &seqs, slots, QSA_RING, side)?;
+                    }
+                    sd.ev_join.record(side)?;
+                    graph::wait(st, &sd.ev_mid)?;
+                    g_attn_prep(
+                        &pcfg,
+                        &self.qkv,
+                        &self.fk,
                         &self.positions,
-                        &mut self.qsa_q,
-                        &mut self.qsa_kraw,
+                        &m.q_norm,
+                        &m.k_norm,
+                        &self.fq,
+                        &self.fgate,
+                        &self.fk2,
                         rows,
-                        EPS,
-                        self.cfg.rope_theta as f32,
                         st,
                     )?;
-                    let seqs = qsa::Seqs {
-                        positions: &self.positions,
-                        seq_start: &self.seq_start,
-                        seq_slot: &self.seq_slot,
-                        n_seq: b.n_seq(),
+                    attention::kv_write(&self.fk2, &self.fv, &self.rowidx, &self.table, kv, rows, st)?;
+                    graph::wait(st, &sd.ev_join)?;
+                } else {
+                    lin(
+                        self.cfg.member,
+                        &m.q_proj,
+                        &self.x_mixed,
+                        &mut self.qkv,
                         rows,
-                    };
-                    qsa::pool(
-                        &self.qsa_kraw,
-                        &self.qsa_ring[plane],
-                        &ix.k_norm,
-                        &seqs,
-                        &self.table,
-                        &mut self.qsa_pool[plane],
-                        pages,
-                        slots,
-                        QSA_RING,
-                        EPS,
-                        self.cfg.rope_theta as f32,
+                        mode,
+                        &mut self.ws,
+                        &mut self.prefill_ws,
                         st,
                     )?;
-                    qsa::ring_store(&self.qsa_kraw, &mut self.qsa_ring[plane], &seqs, slots, QSA_RING, st)?;
+                    lin(
+                        self.cfg.member,
+                        &m.k_proj,
+                        &self.x_mixed,
+                        &mut self.fk,
+                        rows,
+                        mode,
+                        &mut self.ws,
+                        &mut self.prefill_ws,
+                        st,
+                    )?;
+                    lin(
+                        self.cfg.member,
+                        &m.v_proj,
+                        &self.x_mixed,
+                        &mut self.fv,
+                        rows,
+                        mode,
+                        &mut self.ws,
+                        &mut self.prefill_ws,
+                        st,
+                    )?;
+                    g_attn_prep(
+                        &pcfg,
+                        &self.qkv,
+                        &self.fk,
+                        &self.positions,
+                        &m.q_norm,
+                        &m.k_norm,
+                        &self.fq,
+                        &self.fgate,
+                        &self.fk2,
+                        rows,
+                        st,
+                    )?;
+                    attention::kv_write(&self.fk2, &self.fv, &self.rowidx, &self.table, kv, rows, st)?;
+                    // QSA: the indexer planes are kept current on every forward, and selection takes over for a row once
+                    // its own position is past the dense range (below it every block would be selected, so it is the same
+                    // function). The threshold is the ROW's position, never the batch's size or last position, so no chunk
+                    // grid and no window shape can move a row's arithmetic.
+                    if let (Some(ix), Some(plane)) = (m.indexer.as_ref(), plane) {
+                        lin(
+                            self.cfg.member,
+                            &ix.qk_proj,
+                            &self.x_mixed,
+                            &mut self.qsa_qk,
+                            rows,
+                            mode,
+                            &mut self.ws,
+                            &mut self.prefill_ws,
+                            st,
+                        )?;
+                        qsa::stage(
+                            &self.qsa_qk,
+                            &ix.q_norm,
+                            &self.positions,
+                            &mut self.qsa_q,
+                            &mut self.qsa_kraw,
+                            rows,
+                            EPS,
+                            self.cfg.rope_theta as f32,
+                            st,
+                        )?;
+                        let seqs = qsa::Seqs {
+                            positions: &self.positions,
+                            seq_start: &self.seq_start,
+                            seq_slot: &self.seq_slot,
+                            n_seq: b.n_seq(),
+                            rows,
+                        };
+                        qsa::pool(
+                            &self.qsa_kraw,
+                            &self.qsa_ring[plane],
+                            &ix.k_norm,
+                            &seqs,
+                            &self.table,
+                            &mut self.qsa_pool[plane],
+                            pages,
+                            slots,
+                            QSA_RING,
+                            EPS,
+                            self.cfg.rope_theta as f32,
+                            st,
+                        )?;
+                        qsa::ring_store(&self.qsa_kraw, &mut self.qsa_ring[plane], &seqs, slots, QSA_RING, st)?;
+                    }
                 }
-                let qrow = attention::Q_ROW_ELEMS * 2;
+                let live = self.attn_ctx.unwrap_or_else(|| Self::live_of(b));
+                let qrow = self.geom.attn.q_row_elems() * 2;
                 let qd = qsa::N_HEADS * qsa::DK * 2;
                 let nb_cap = live.div_ceil(qsa::CR);
                 let is_sparse = |r: usize| plane.is_some() && b.positions[r] as usize >= QSA_DENSE_CTX;
@@ -2233,7 +2703,17 @@ impl FlashNextModel {
                     r0 = r1;
                 }
                 g_gate_mul(&self.mixer_out, &self.fgate, rows * self.cfg.heads * self.cfg.head_dim, st)?;
-                lin(&m.o_proj, &self.mixer_out, &mut self.block_out, rows, mode, &mut self.ws, &mut self.prefill_ws, st)?;
+                lin(
+                    self.cfg.member,
+                    &m.o_proj,
+                    &self.mixer_out,
+                    &mut self.block_out,
+                    rows,
+                    mode,
+                    &mut self.ws,
+                    &mut self.prefill_ws,
+                    st,
+                )?;
             }
         }
 
@@ -2264,7 +2744,7 @@ impl FlashNextModel {
         let tables = layer.moe.tables();
         if window {
             let shape =
-                fmoe::Shape { t: rows, ne: num_experts, top_k, h, i: interm, kc: fmoe::DEFAULT_KC, max_tokens: WINDOW_ROWS };
+                fmoe::Shape { t: rows, ne: num_experts, top_k, h, i: interm, kc: self.geom.moe_kc, max_tokens: WINDOW_ROWS };
             fmoe::forward_row_staged(
                 &self.x_mixed,
                 &self.router_logits,
@@ -2277,6 +2757,7 @@ impl FlashNextModel {
                 fmoe::SwigluLimit::default(),
                 &mut self.fmoe_ws,
                 st,
+                self.cfg.member == super::config::Member::Qwen4Moe,
             )?;
         } else if let (Some(pf), Some(ex)) = (self.moe_pf.as_mut(), moe_layer.and_then(|i| self.moe_experts[i].as_ref())) {
             // The grouped MoE prefill (`REXL3_FLASH_NEXT_GROUPED_MOE_PREFILL=1` and a supported shape): the SAME router
@@ -2361,18 +2842,34 @@ impl FlashNextModel {
             let moe_layer = self.moe_pf.as_ref().map(|_| i);
             match layer.mixer {
                 MixerWeights::Linear(_) => {
+                    self.tap_at = Some(i);
                     self.run_layer(layer, li, None, b, mode, moe_layer, owed)?;
                     li += 1;
                 }
                 MixerWeights::Full(_) => {
+                    self.tap_at = Some(i);
                     self.run_layer(layer, 0, Some(fi), b, mode, moe_layer, owed)?;
                     fi += 1;
                 }
             }
             // the DFlash2 draft's tap of this layer's output (nothing without a draft)
             self.dflash_tap(i, rows)?;
+            if matches!(mode, Mode::Prefill(_)) && self.state_probe.as_ref().is_some_and(|p| p.layers.contains(&i)) {
+                self.probe_state(i, rows)?;
+            }
         }
         self.collapse(&w.head_hc.mixer(), mode, rows)
+    }
+
+    /// The readout of [`StateProbe`]: a sync and a download, so prefill only (a window may be a captured graph).
+    fn probe_state(&mut self, layer: usize, rows: usize) -> Result<(), ModelError> {
+        let n = rows * self.cfg.hc_streams * self.cfg.hidden;
+        self.sync()?;
+        let mut bytes = vec![0u8; n * 4];
+        self.x_streams.download_range(0, &mut bytes)?;
+        let state = bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        self.state_probe.as_mut().expect("checked by the caller").states.push((layer, state));
+        Ok(())
     }
 
     /// The device work of one window: every layer, the full LM head, top-`count` per row. No host sync, no upload.
@@ -2416,13 +2913,17 @@ impl FlashNextModel {
         Ok(())
     }
 
+    /// The trunk stack after a forward of `b`: every sequence of the batch keeps its rows (see [`StackSeq`]), so the MTP head can draft
+    /// for each of them from this window. A slot listed twice keeps its first sequence, whose rows are the ones on the device.
     fn note_stack(&mut self, b: &RowBatch) {
-        if b.n_seq() == 1 {
-            self.stack_pos0 = b.positions[0] as usize;
-            self.stack_rows = b.rows;
-            self.stack_slot = b.seq_slot[0] as usize;
-        } else {
-            self.stack_rows = 0;
+        self.stack.clear();
+        for i in 0..b.n_seq() {
+            let rows = b.seq_rows(i);
+            let slot = b.seq_slot[i] as usize;
+            if rows.is_empty() || self.stack.iter().any(|s| s.slot == slot) {
+                continue;
+            }
+            self.stack.push(StackSeq { slot, pos0: b.positions[rows.start] as usize, row0: rows.start, rows: rows.len() });
         }
     }
 
@@ -2544,8 +3045,8 @@ impl FlashNextModel {
             self.pre_mix(&mtp.layer.attn_hc.mixer(), true, mode, rows)?;
             let MixerWeights::Full(m) = &mtp.layer.mixer else { unreachable!() };
             let st = &self.stream;
-            lin(&m.k_proj, &self.x_mixed, &mut self.fk, rows, mode, &mut self.ws, &mut self.prefill_ws, st)?;
-            lin(&m.v_proj, &self.x_mixed, &mut self.fv, rows, mode, &mut self.ws, &mut self.prefill_ws, st)?;
+            lin(self.cfg.member, &m.k_proj, &self.x_mixed, &mut self.fk, rows, mode, &mut self.ws, &mut self.prefill_ws, st)?;
+            lin(self.cfg.member, &m.v_proj, &self.x_mixed, &mut self.fv, rows, mode, &mut self.ws, &mut self.prefill_ws, st)?;
             let pcfg = AttnPrepCfg {
                 heads: self.cfg.heads,
                 kv_heads: self.cfg.kv_heads,
@@ -2575,7 +3076,17 @@ impl FlashNextModel {
             let slots = self.pools.slots;
             let plane = m.indexer.as_ref().filter(|_| n_planes > 0).map(|_| n_planes - 1);
             if let (Some(ix), Some(plane)) = (m.indexer.as_ref(), plane) {
-                lin(&ix.qk_proj, &self.x_mixed, &mut self.qsa_qk, rows, mode, &mut self.ws, &mut self.prefill_ws, st)?;
+                lin(
+                    self.cfg.member,
+                    &ix.qk_proj,
+                    &self.x_mixed,
+                    &mut self.qsa_qk,
+                    rows,
+                    mode,
+                    &mut self.ws,
+                    &mut self.prefill_ws,
+                    st,
+                )?;
                 qsa::stage(
                     &self.qsa_qk,
                     &ix.q_norm,
@@ -2720,7 +3231,7 @@ impl FlashNextModel {
             let t0 = std::time::Instant::now();
             let cap = match Graph::begin(&self.stream) {
                 Ok(c) => c,
-                Err(e) if e.is_fatal() => return Err(ModelError::Cuda(e)),
+                Err(e) if begin_refusal_is_fatal(&e) => return Err(ModelError::Cuda(e)),
                 Err(e) => {
                     eprintln!("rexl3 level=warn graph capture refused ({e}): running Flash-Next windows eagerly");
                     self.use_graphs = false;
@@ -2763,6 +3274,13 @@ impl FlashNextModel {
         map.get(&key).expect("resident or just inserted").launch(&self.stream)?;
         Ok(())
     }
+}
+
+/// Whether a refused `Graph::begin` must stop the process: only a sticky device fault does. The capture's own refusals (the 900-series)
+/// and the other non-sticky codes run the window eagerly, as the finish path does (`CaptureError::fatal`). `CudaError::is_fatal` is
+/// wrong here: it fails closed on every code outside its retryable list, so it would call a 900-series refusal fatal.
+pub fn begin_refusal_is_fatal(e: &gb_cuda::CudaError) -> bool {
+    is_sticky(e.0)
 }
 
 #[cfg(test)]
@@ -3168,6 +3686,77 @@ mod tests {
         let replayed = run(&dir, true, false);
         assert_eq!((replayed.1, replayed.2), (gcap, mgcap), "expected replay, not new captures");
         assert_eq!(replayed.0, eager, "replayed deferred windows differ bit for bit from eager flush");
+    }
+
+    /// Real-pack gate (`REXL3_FN_REAL=1`, `REXL3_FLASH_NEXT_DIR`, an idle CUDA device): a window of two streams leaves each slot's trunk rows
+    /// on the device, and the MTP head drafts for both from them. Every round's drafts equal those of the same two streams run one window
+    /// per stream (the same commits, the same histories), bit for bit, and each round drafts for both.
+    #[test]
+    fn real_pack_multi_slot_mtp_drafts_equal_the_serial_drafts_of_each_slot() {
+        use std::path::PathBuf;
+        if std::env::var("REXL3_FN_REAL").ok().as_deref() != Some("1") {
+            eprintln!("not run: REXL3_FN_REAL=1 and REXL3_FLASH_NEXT_DIR are required for multi-slot draft parity");
+            return;
+        }
+        let dir = PathBuf::from(std::env::var("REXL3_FLASH_NEXT_DIR").expect("set the real-pack directory"));
+        assert!(dir.join("config.json").exists(), "missing real-pack config.json");
+        assert!(gb_cuda::device_available(), "real-pack draft parity needs an idle CUDA device");
+        let opts = ModelOptions { slots: 2, kv_pages: 128, max_context: 8192, prefill_rows: 1024, warm: false };
+        const N: usize = 128;
+        const ROWS: usize = 3;
+        const KEEP: usize = 2;
+        const ROUNDS: usize = 3;
+        // `together`: each round is one window over both streams; otherwise one window per stream, in slot order. Within a window's
+        // group the commits and then the draft calls follow the window, so a stream sees the same trunk and head state either way.
+        let run = |together: bool| -> Vec<Vec<Vec<u32>>> {
+            let mut m = FlashNextModel::load(&dir, opts).unwrap();
+            let vocab = m.vocab_size() as u64;
+            let path = PrefillPath::for_prompt(N);
+            let mut next = [0u32; 2];
+            let mut history: Vec<Vec<u32>> = Vec::new();
+            for (slot, next_slot) in next.iter_mut().enumerate() {
+                m.begin_slot(slot).unwrap();
+                let prompt: Vec<u32> =
+                    (0..N).map(|i| (((i as u64 + 1) * 2_654_435_761 + slot as u64 * 40_503) % (vocab - 16) + 8) as u32).collect();
+                let b = RowBatch::from_requests(&[RowRequest { slot, first_position: 0, tokens: prompt.clone() }]);
+                let last = m.prefill_chunk(&b, path, Some(1)).unwrap().expect("the prompt's last row has candidates");
+                m.mtp_after_prefill(slot, 0, &prompt, None, path).unwrap();
+                *next_slot = last.ids[0] as u32;
+                let mut h = prompt;
+                h.push(*next_slot);
+                history.push(h);
+            }
+            let mut drafts: Vec<Vec<Vec<u32>>> = vec![Vec::new(); 2];
+            let groups: Vec<Vec<usize>> = if together { vec![vec![0, 1]] } else { vec![vec![0], vec![1]] };
+            let mut pos = N;
+            for _round in 0..ROUNDS {
+                for group in &groups {
+                    let reqs: Vec<RowRequest> = group
+                        .iter()
+                        .map(|&s| RowRequest { slot: s, first_position: pos as u64, tokens: vec![next[s]; ROWS] })
+                        .collect();
+                    let b = RowBatch::from_requests(&reqs);
+                    m.window_candidates_dv(&b, 4).unwrap().expect("the device gather returns candidates");
+                    assert_eq!(m.stack.len(), group.len(), "the window keeps every stream's trunk rows");
+                    for &s in group {
+                        m.commit(s, KEEP);
+                        history[s].extend(vec![next[s]; ROWS]);
+                    }
+                    for &s in group {
+                        drafts[s].push(m.mtp_propose(s, &history[s], 4).unwrap());
+                    }
+                }
+                pos += ROWS;
+            }
+            drafts
+        };
+        let multi = run(true);
+        let serial = run(false);
+        assert_eq!(multi, serial, "a stream's drafts from a two-stream window differ from its own window's");
+        assert!(
+            multi.iter().all(|s| s.iter().all(|d| !d.is_empty())),
+            "every round drafted for both streams (parity would be vacuous)"
+        );
     }
 
     /// The one switch a prefill chunk is allowed to make, and the row counts that must not change it.

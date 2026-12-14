@@ -201,6 +201,23 @@ fn a_panic_while_the_engine_is_loading_ends_the_process_instead_of_serving_loadi
     assert!(log.contains("injected panic while building the engine"), "{log}");
 }
 
+#[test]
+fn a_refused_boot_exits_101_with_its_reason_and_no_panic_text() {
+    // mutation: raise the refusal with `panic!` in main.rs `refuse_start` (as before) and the panic hook prints `panicked at` and the
+    // backtrace note; drop the `Refused` arm in runtime::spawn_with and the refusal is reported as `panicked=true`
+    let (status, log) = run_to_exit(&common::fixture_dir(), &["--mock", "refuse_boot=1"], 15 * SEC);
+    let status = status.unwrap_or_else(|| panic!("still running after the engine refused to boot:\n{log}"));
+    assert_eq!(status.code(), Some(101), "the exit status of a refused boot is unchanged:\n{log}");
+    assert_eq!(
+        log.matches("error: cannot start the engine: injected refusal while building the engine").count(),
+        1,
+        "the refusal is printed once as its own error line:\n{log}"
+    );
+    assert!(log.contains("event=engine_failed panicked=false boot_refused=true"), "{log}");
+    assert!(log.contains("event=exit code=101"), "{log}");
+    assert!(!log.contains("panicked at") && !log.contains("RUST_BACKTRACE"), "a refused boot is not a panic:\n{log}");
+}
+
 /// Start the binary on `dir` with `extra` arguments and wait up to `within` for it to exit; a process still running then is killed
 /// and reported as `None`. Returns its status and what it wrote to stderr.
 fn run_to_exit(dir: &std::path::Path, extra: &[&str], within: Duration) -> (Option<ExitStatus>, String) {
@@ -399,6 +416,32 @@ fn loading_sigterm_is_cooperative_joined_and_not_a_clean_exit_racing_boot() {
 }
 
 #[test]
+fn a_sigterm_during_a_load_that_reaches_no_checkpoint_exits_0_at_the_grace_not_at_the_watchdog() {
+    // mutation: join the loader with no deadline: the shutdown watchdog then aborts at grace + 3 s (SIGABRT, signal 6), as before
+    let grace: u64 = 2;
+    let mut p = Proc::start_mode(
+        &common::unstoppable_dir(),
+        &["--mock", "boot_block_ms=60000", "--shutdown-grace", &grace.to_string()],
+        false,
+    );
+    let signalled = Instant::now();
+    p.sigterm();
+    let status = p
+        .wait_exit(Duration::from_secs(grace) + 3 * SEC)
+        .unwrap_or_else(|| panic!("the load held the process past its grace:\n{}", p.log()));
+    let took = signalled.elapsed();
+    assert_eq!(status.code(), Some(0), "a signal (the watchdog's abort) is not a clean stop: {status:?}\n{}", p.log());
+    assert!(
+        took < Duration::from_secs(grace + 2),
+        "exited {took:?} after SIGTERM: at the grace, before the watchdog at {} s",
+        grace + 3
+    );
+    assert!(p.log().contains("event=shutdown_load_unjoined"), "{}", p.log());
+    assert!(!p.log().contains("event=shutdown_watchdog") && !p.log().contains("event=drained"), "{}", p.log());
+    assert!(p.refuses_connections());
+}
+
+#[test]
 fn a_wedged_safe_boundary_hits_an_explicit_failure_watchdog() {
     use std::os::unix::process::ExitStatusExt;
     let mut p = Proc::start(&["--mock", "step_ms=60000,vocab=4096", "--shutdown-grace", "1"]);
@@ -495,4 +538,23 @@ fn the_modes_that_only_print_are_not_re_executed() {
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(!err.contains("event=reexec"), "{args:?}: {err}");
     }
+}
+
+/// The native tokenizer's absence is reported, not silent: started with it switched off, the server says which tokenizer serves and why,
+/// and still answers; started normally, it says the native one is ready and prints no such line.
+#[test]
+fn a_native_tokenizer_that_does_not_load_is_reported_at_boot() {
+    let dir = common::unstoppable_dir();
+    let chat = serde_json::json!({"model": "mock", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 2});
+    let off = Proc::start_env(&dir, &["--mock", "step_ms=1,vocab=4096"], true, &[("REXL3_DISABLE_TOKS", Some("1"))]);
+    let log = off.log();
+    let line = log.lines().find(|l| l.contains("event=toks_unavailable")).unwrap_or_else(|| panic!("no report:\n{log}"));
+    assert!(line.contains("level=warn") && line.contains("serving=tokenizers") && line.contains("REXL3_DISABLE_TOKS"), "{line}");
+    assert!(!log.contains("event=toks_ready"), "{log}");
+    assert_eq!(http_timeout(off.port, "POST", "/v1/chat/completions", Some(&chat), 20 * SEC).status, 200);
+    drop(off);
+    let on = Proc::start_env(&dir, &["--mock", "step_ms=1,vocab=4096"], true, &[("REXL3_DISABLE_TOKS", None)]);
+    let log = on.log();
+    assert!(log.contains("event=toks_ready") && !log.contains("event=toks_unavailable"), "{log}");
+    drop(on);
 }

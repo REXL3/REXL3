@@ -143,10 +143,10 @@ fn a_pinned_pack_with_a_tensor_removed_or_its_dtype_changed_is_refused_without_t
             assert_ne!(fp, pin, "{var}: {what} ({tensor}) kept {name}'s fingerprint");
             assert_eq!(fingerprint::validated_pack(&fp, None), None, "{var}: {what} ({tensor}) is still validated");
             let _g = facts_lock();
-            let e = check_packs(&pack, None, false).expect_err("refused without the flag").to_string();
+            let e = check_packs(&dir, &pack, None, false).expect_err("refused without the flag").to_string();
             assert!(e.contains("is not one this release was validated on") && e.contains(&fp), "{var}: {what}: {e}");
             assert!(e.contains("--allow-unvalidated-pack"), "{e}");
-            check_packs(&pack, None, true).unwrap_or_else(|e| panic!("{var}: {what}: refused with the flag: {e}"));
+            check_packs(&dir, &pack, None, true).unwrap_or_else(|e| panic!("{var}: {what}: refused with the flag: {e}"));
             assert_eq!(fact("pack_validated").as_deref(), Some("no (--allow-unvalidated-pack)"));
             eprintln!("{var}: {what} ({tensor}): {fp}, refused without the flag");
         }

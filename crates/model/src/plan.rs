@@ -79,6 +79,29 @@ impl MemoryPlan {
             .with_kv_tokens(self.kv_tokens))
     }
 
+    /// The KV pool this plan's model allocates and the admission its engine runs, as one value ([`gb_sched::Pools`]): the admission exactly as
+    /// [`MemoryPlan::admission`] builds it, and the pool as `kv_blocks` live pages plus the prefix cache's `cache.page_blocks`. A family reads
+    /// the page count it allocates from `pools.kv()` and hands the same value to the engine's builder, so the two cannot be sized apart.
+    pub fn pools(
+        &self,
+        model: gb_sched::ModelMemory,
+        slots: usize,
+        max_model_len: usize,
+    ) -> Result<gb_sched::Pools, MemoryError> {
+        gb_sched::Pools::planned(
+            gb_sched::PlannedPool {
+                admit_bytes: self.admit_bytes,
+                kv_tokens: self.kv_tokens,
+                kv_blocks: self.kv_blocks,
+                page_tokens: BLOCK_TOKENS,
+                cache: self.cache,
+            },
+            model,
+            slots,
+            max_model_len,
+        )
+    }
+
     /// Bytes the engine allocates beyond the weights under this plan for `slots` slots: the engine and vision reserves, the slots' state, the KV
     /// pool's pages, the prefix cache (its snapshot slots and its pages) and the resident `W_q` budget. Always at most `free - floor` of the call
     /// that made the plan (the test `a_plan_never_asks_for_more_than_it_was_given`); the boot error of an allocation that fails anyway quotes it.
@@ -96,6 +119,50 @@ impl MemoryPlan {
 /// The least a shrunk slot count must leave each slot, in tokens of the KV pool: a count whose pool holds less is not a boot but a refusal that
 /// looks like one (the pool is shared, so four slots with 17,664 tokens between them hold a conversation of 4,400 tokens each).
 pub const MIN_TOKENS_PER_SLOT: u64 = 4096;
+
+/// The KV pool a family's planner is given, in tokens: `--kv-tokens` when set, else one full-length context.
+///
+/// `--kv-tokens` is the pool for all sequences together (`ServeOptions::kv_tokens`), so it may run past one context, up to
+/// `slots` full contexts: the most `slots` sequences can hold at once. Past that it is refused by name at boot, here, instead of
+/// being cut down to one context while the boot reports success.
+pub fn requested_kv_tokens(kv_tokens: Option<usize>, slots: usize, max_context: usize) -> Result<u64, String> {
+    requested_kv_tokens_for_window(kv_tokens, slots, max_context, max_context)
+}
+
+/// [`requested_kv_tokens`] for a family that clamps `--max-model-len` to the context its pack serves: `window` is that flag as the
+/// caller gave it, so the refusal names the value that was asked for and the clamp, never the clamped value as though it were the flag.
+pub fn requested_kv_tokens_for_window(
+    kv_tokens: Option<usize>,
+    slots: usize,
+    max_context: usize,
+    window: usize,
+) -> Result<u64, String> {
+    let Some(asked) = kv_tokens else {
+        return Ok(max_context as u64);
+    };
+    let most = (slots as u64).saturating_mul(max_context as u64);
+    if asked as u64 > most {
+        let named = if window == max_context {
+            format!("--max-model-len {max_context}")
+        } else {
+            format!("--max-model-len {window}, clamped to this pack's {max_context}-token context")
+        };
+        return Err(format!(
+            "--kv-tokens {asked} is more than --slots {slots} x {named} = {most}, the most {slots} sequences can hold together; \
+             lower --kv-tokens to {most} or less, or raise --slots or --max-model-len"
+        ));
+    }
+    Ok(asked as u64)
+}
+
+/// `--kv-tokens` for a family that fixes its own KV pool (`pool` says what it is): refused by name at boot, before any weight is
+/// read, instead of being ignored.
+pub fn refuse_kv_tokens_fixed(kv_tokens: Option<usize>, family: &str, pool: &str) -> Result<(), String> {
+    match kv_tokens {
+        None => Ok(()),
+        Some(asked) => Err(format!("--kv-tokens {asked} is not read by {family}: its KV pool is {pool}; drop --kv-tokens")),
+    }
+}
 
 /// A slot count and the plan that goes with it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -144,6 +211,134 @@ where
     plan_at(requested).map(|plan| SlotChoice { requested, slots: requested, plan })
 }
 
+/// The step of the windows [`fit_window`] tries below the requested one, in tokens: four 256-token KV pages, the unit the refusal of a short
+/// pool already suggests a `--max-model-len` in.
+pub const FIT_GRID_TOKENS: u64 = 1024;
+
+/// The window a boot-to-fit boot runs at ([`fit_window`]): what was asked for, what the plan holds, the least it would boot at, and the
+/// planner's refusal at the requested window when it was reduced (its words name why the requested window did not fit).
+#[derive(Debug)]
+pub struct WindowFit<T, E> {
+    pub requested: u64,
+    pub granted: u64,
+    pub minimum: u64,
+    pub plan: T,
+    /// The refusal at `requested`; `None` when the requested window fit.
+    pub refused_at_requested: Option<E>,
+}
+
+impl<T, E> WindowFit<T, E> {
+    /// The boot runs at a smaller window than was asked for.
+    pub fn reduced(&self) -> bool {
+        self.granted < self.requested
+    }
+}
+
+/// Boot-to-fit: the requested window when its plan fits, else the largest window on the [`FIT_GRID_TOKENS`] grid below it, down to
+/// `minimum`, whose plan fits. `plan_at(window)` is the family's whole boot plan at that window (the pool, the reserves sized by it and the
+/// prefix cache sized from it), so the window granted is planned exactly as a boot asked for it would be: nothing about the plan at a window
+/// depends on the window that was asked for first. Only refusals `retry` says memory could lift are retried at a smaller window; any other
+/// refusal, and a search that finds nothing at or above `minimum`, return the refusal at the requested window. A requested window at or
+/// below `minimum` is never reduced. Windows are tried widest first, so the result is the widest that fits without assuming a plan's
+/// fit is monotone in the window.
+pub fn fit_window<T, E>(
+    requested: u64,
+    minimum: u64,
+    retry: impl Fn(&E) -> bool,
+    mut plan_at: impl FnMut(u64) -> Result<T, E>,
+) -> Result<WindowFit<T, E>, E> {
+    let refused = match plan_at(requested) {
+        Ok(plan) => return Ok(WindowFit { requested, granted: requested, minimum, plan, refused_at_requested: None }),
+        Err(e) => e,
+    };
+    if !retry(&refused) {
+        return Err(refused);
+    }
+    let mut window = requested.saturating_sub(1) / FIT_GRID_TOKENS * FIT_GRID_TOKENS;
+    while window >= minimum.max(FIT_GRID_TOKENS) {
+        if let Ok(plan) = plan_at(window) {
+            return Ok(WindowFit { requested, granted: window, minimum, plan, refused_at_requested: Some(refused) });
+        }
+        window -= FIT_GRID_TOKENS;
+    }
+    Err(refused)
+}
+
+/// What a boot will hold before its plan is made, predicted before the pack is loaded (or before it exists): the planner's input
+/// for a quantizer, a profile generator or any tool that sizes a pack for a box without booting it.
+///
+/// `available_bytes` is the box's `MemAvailable` before the load, read by the family's own rule (`reading`). `resident_bytes` is
+/// everything the boot makes resident before it plans: the target's weights as loaded, plus the draft's and the vision tower's
+/// weights where the family loads them before the plan. It is resident bytes, not pack bytes: a family that pages its experts, or
+/// stores a tensor on the device in another form than in the pack, says what it keeps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PredictedResidency {
+    pub available_bytes: u64,
+    pub resident_bytes: u64,
+    pub reading: AvailableReading,
+}
+
+/// How a family's boot reads the available bytes it plans from, on a unified-memory box.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AvailableReading {
+    /// Rounded down to [`crate::hostmem::PLAN_QUANTUM`] ([`crate::hostmem::planning_free`]): most families.
+    Quantum,
+    /// To the byte ([`crate::hostmem::planning_free_exact`]): the families whose plan is a few GiB wide on a full box.
+    Exact,
+}
+
+impl PredictedResidency {
+    /// What the planner is given: the available bytes read as the family's boot reads them, less the resident bytes. `NoRoom`
+    /// when the resident bytes alone do not fit.
+    pub fn free_after_weights(&self) -> Result<u64, PlanError> {
+        let host = crate::hostmem::MemInfo { available: self.available_bytes, ..Default::default() };
+        let available = match self.reading {
+            AvailableReading::Quantum => crate::hostmem::planning_free(0, Some(&host)),
+            AvailableReading::Exact => crate::hostmem::planning_free_exact(0, Some(&host)),
+        };
+        available
+            .checked_sub(self.resident_bytes)
+            .ok_or(PlanError::NoRoom { allocatable: available, needed: self.resident_bytes })
+    }
+}
+
+/// A plan made from predicted bytes ([`plan_from_predicted`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PredictedPlan {
+    pub residency: PredictedResidency,
+    /// What the planner was given ([`PredictedResidency::free_after_weights`]).
+    pub free_after_weights: u64,
+    /// The slot count and the plan for it, exactly as [`choose_slots`] returns them.
+    pub choice: SlotChoice,
+}
+
+impl PredictedPlan {
+    /// The bytes the boot would hold under this plan: the resident bytes and everything the plan allocates beyond them
+    /// ([`MemoryPlan::planned_bytes`]). The floor is not included: it is what the plan leaves free.
+    pub fn total_bytes(&self) -> u64 {
+        self.residency.resident_bytes.saturating_add(self.choice.plan.planned_bytes(self.choice.slots))
+    }
+}
+
+/// The plan a boot would make, from predicted bytes instead of measured free memory. `plan_at(free, slots)` is the family's own boot
+/// plan for that many slots given `free` bytes after the weights (the same function its boot calls, so the plan is the boot's plan,
+/// not a copy of its arithmetic); `requested`, `auto` and `kv_tokens_cap` are [`choose_slots`]'s. Adds nothing to the arithmetic of
+/// any planner: a boot whose measured free bytes equal [`PredictedResidency::free_after_weights`] makes exactly this plan.
+pub fn plan_from_predicted<F>(
+    residency: PredictedResidency,
+    requested: usize,
+    auto: bool,
+    kv_tokens_cap: u64,
+    plan_at: F,
+) -> Result<PredictedPlan, PlanError>
+where
+    F: Fn(u64, usize) -> Result<MemoryPlan, PlanError>,
+{
+    let free = residency.free_after_weights()?;
+    let choice = choose_slots(requested, auto, kv_tokens_cap, |slots| plan_at(free, slots))?;
+    Ok(PredictedPlan { residency, free_after_weights: free, choice })
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum PlanError {
     /// Nothing is left for the KV cache after the reserves, the floor and the slot state.
@@ -161,7 +356,8 @@ pub enum PlanError {
     /// An explicit prefix-cache size cut by pages first ([`plan_memory_cached_windowed`]) that is under the least that is a cache: the
     /// minimum snapshot slots and the pages of [`gb_sched::prefix::MIN_CACHE_REACH_TOKENS`] tokens.
     CacheBelowMinimumReach { bytes: u64, minimum_bytes: u64 },
-    /// A pool-page prefix cache ([`plan_memory_pool_cached`]) asked for with more than one sequence slot: its room step is proven for one.
+    /// A pool-page prefix cache asked for with more than one sequence slot by a family whose graph budget is proven for one (GLM: the one-slot
+    /// CUDA graph budget of `--prefix-cache pool`). The planner takes any count ([`plan_memory_pool_cached`]); the family refuses by this name.
     PoolCacheNeedsOneSlot { slots: usize },
 }
 
@@ -256,6 +452,7 @@ pub fn plan_memory_cached(
         wq_budget_bytes,
         0,
         CacheSizing::Legacy,
+        0,
     )
 }
 
@@ -295,6 +492,7 @@ pub fn plan_memory_cached_with_draft(
         wq_budget_bytes,
         draft_bytes,
         CacheSizing::Legacy,
+        0,
     )
 }
 
@@ -332,6 +530,7 @@ pub fn plan_memory_cached_windowed_with_draft(
         wq_budget_bytes,
         draft_bytes,
         CacheSizing::Window { window_tokens },
+        0,
     )
 }
 
@@ -371,18 +570,60 @@ pub fn plan_memory_cached_windowed(
         wq_budget_bytes,
         0,
         CacheSizing::Window { window_tokens },
+        0,
     )
+}
+
+/// The most positions a sequence slot may write past the tokens it reserved, in a pool-page prefix cache: the room a live slot is owed
+/// (`gb_engine::PoolRoom::write_ahead_tokens`) is at most this, for every family that builds one (Flash-Next and Qwen4: the draft depth
+/// `MAX_DRAFTS`; GLM: its NextN depth). [`pool_write_ahead_pages`] is proven for this bound.
+pub const POOL_WRITE_AHEAD_MAX_TOKENS: usize = 16;
+
+/// The pages a pool of `slots` slots keeps beyond the one rounding page each slot keeps ([`plan_memory_pool_cached`]), so that the live
+/// slots' reserved tokens and their write-ahead always fit: [`write_ahead_reserve_pages`] at [`POOL_WRITE_AHEAD_MAX_TOKENS`] and
+/// `BLOCK_TOKENS`. Zero up to 17 slots at 16 write-ahead tokens and 256-token pages.
+pub fn pool_write_ahead_pages(slots: usize) -> usize {
+    write_ahead_reserve_pages(slots, POOL_WRITE_AHEAD_MAX_TOKENS, BLOCK_TOKENS)
+}
+
+/// `floor(slots * (write_ahead - 1) / block)`: the pages a `slots`-slot pool of `block`-token pages keeps beyond its admitted pages, so that
+/// the reserved tokens `T_i` of the slots (`sum T_i <= (kv_blocks - slots - reserve) * block`) and a write-ahead of `write_ahead` tokens
+/// (`write_ahead <= block`) need at most `kv_blocks` pages: `sum ceil((T_i + w) / block) <= kv_blocks`. Proof: write `T_i = block * k_i + r_i`.
+/// Slot i needs `k_i + 1` pages, and one more exactly when `r_i > block - w`, which costs at least `block - w + 1` tokens of the budget.
+/// With `E` slots taking the extra page, `block * sum k_i + E * (block - w + 1) <= sum T_i`, so the pages needed are at most
+/// `kv_blocks - reserve + floor(E * (w - 1) / block)` (a page count is an integer), and `E <= slots` with `reserve` the floor of
+/// `slots * (w - 1) / block` makes that at most `kv_blocks`.
+pub fn write_ahead_reserve_pages(slots: usize, write_ahead: usize, block: usize) -> usize {
+    slots * write_ahead.saturating_sub(1) / block
+}
+
+/// The reach a prefix cache reports at boot: a region cache's own pages, or for a pool-page cache (`pool`) the whole pool (`kv_tokens`), since
+/// its entries keep any of the pool's idle pages and the cache has none of its own.
+pub fn prefix_reach_tokens(plan: &MemoryPlan, pool: bool) -> u64 {
+    if pool {
+        plan.kv_tokens
+    } else {
+        plan.cache.reach_tokens()
+    }
+}
+
+/// The reach warning of a boot, when the reach falls short of the window. Never for a pool-page cache: a prompt the pool cannot hold is refused
+/// at admission (`min(max_model_len, kv_tokens)`), and `--prefix-cache-mib` is no remedy for it, so the warning would name the wrong cause.
+pub fn prefix_reach_warning(reach: u64, pool: bool, window: u64) -> Option<&'static str> {
+    (!pool && reach < window).then_some("a prompt longer than the reach is never served from the cache; raise --prefix-cache-mib")
 }
 
 /// The plan of a POOL-PAGE prefix cache (`--prefix-cache pool`): the cache keeps its entries in the KV pool's idle pages and has no pages of its own
 /// (`cache.page_blocks == 0`), so the pool is exactly the plan without a cache and holds the admitted window once, not twice. Its snapshot slots
 /// come first: [`gb_sched::prefix::MIN_CACHE_SNAPSHOT_SLOTS`] out of the allocatable bytes before the pool is sized (a cache, however tight the box),
 /// then, with `buy_from_spare`, more from what the pool left, under the cache margin, up to the window rule's wanted count. Without it the slots
-/// are exactly the minimum: at the one sequence slot the mode serves, the entries share the pool's pages with the live sequence, so a third
+/// are exactly the minimum: with a live sequence, the entries share the pool's pages with it, so a third
 /// entry adds a distinct prefix, not reach, and the spare it is bought from may be memory the boot allocates elsewhere (a plan that does not
 /// charge everything it allocates: the RED-SNOW two-node rank at 1,048,576 tokens bought 6 more, 0.41 GiB, out of a spare its unmodelled
-/// buffers used). The KV pool is the same either way. One sequence slot only (refused by name otherwise): the engine's room step
-/// (`gb_engine::Engine` `pool_room`) evicts idle entries for the pages a live sequence may still claim.
+/// buffers used). The KV pool is the same either way. Any slot count: the pool keeps [`pool_write_ahead_pages`] pages beyond the rounding page
+/// of each slot, so the reserved tokens of the live slots and their write-ahead fit, and the engine's room step (`gb_engine::Engine`
+/// `pool_room`) evicts idle entries for the pages they may still claim. A family that prices its graph budget for one slot refuses the
+/// count itself (GLM: [`PlanError::PoolCacheNeedsOneSlot`]).
 #[allow(clippy::too_many_arguments)]
 pub fn plan_memory_pool_cached(
     profile: &MemoryProfile,
@@ -396,8 +637,47 @@ pub fn plan_memory_pool_cached(
     window_tokens: u64,
     buy_from_spare: bool,
 ) -> Result<MemoryPlan, PlanError> {
-    if slots != 1 {
-        return Err(PlanError::PoolCacheNeedsOneSlot { slots });
+    plan_memory_pool_cached_reserved(
+        profile,
+        free_bytes,
+        floor_bytes,
+        slots,
+        kv_tokens_cap,
+        vision_reserve_bytes,
+        snapshot_bytes,
+        wq_budget_bytes,
+        window_tokens,
+        buy_from_spare,
+        0,
+    )
+}
+
+/// What a pool-page cache's purchase keeps free of the spare, beyond the cache margin ([`cache_margin_bytes`]), when a family's activation
+/// reserve does not prove what the pool leaves free (`families::qwen_flash_next::engine::plan_for_slots`). The reserve prices the workspaces
+/// it models and estimates the rest, and a boot that does not charge everything it allocates has overrun its plan: one measured 2.4 GiB over
+/// it (`docs/PREFIX_CACHE.md`). Four GiB covers that with room to spare, and a tight 24 GB box has less than that to spend.
+pub const POOL_UNPROVEN_SPARE_BYTES: u64 = 4 << 30;
+
+/// [`plan_memory_pool_cached`] with `unproven_spare_bytes` of the spare kept out of the purchase as well as the cache margin. The purchase is
+/// `min(room / snapshot_bytes, wanted - 2)` snapshot slots, `room` being the spare less `unproven_spare_bytes` and the cache margin, so a spare
+/// at or under that reserve buys nothing (the minimum two) and a generous one reaches the window rule's wanted count (`max(8, 4 x slots)`,
+/// 32 at eight slots and 64 at sixteen). The KV pool is the same at every spare: the purchase only takes memory the pool does not need.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_memory_pool_cached_reserved(
+    profile: &MemoryProfile,
+    free_bytes: u64,
+    floor_bytes: u64,
+    slots: usize,
+    kv_tokens_cap: u64,
+    vision_reserve_bytes: u64,
+    snapshot_bytes: u64,
+    wq_budget_bytes: u64,
+    window_tokens: u64,
+    buy_from_spare: bool,
+    unproven_spare_bytes: u64,
+) -> Result<MemoryPlan, PlanError> {
+    if slots == 0 {
+        return Err(PlanError::NoSlots);
     }
     if snapshot_bytes == 0 {
         return Err(PlanError::Overflow("a snapshot slot of 0 bytes"));
@@ -407,6 +687,7 @@ pub fn plan_memory_pool_cached(
     if free_bytes < carve {
         return Err(PlanError::NoRoom { allocatable: free_bytes, needed: carve });
     }
+    let reserve = pool_write_ahead_pages(slots);
     let mut plan = plan_memory_cached_with(
         profile,
         free_bytes - carve,
@@ -419,9 +700,20 @@ pub fn plan_memory_pool_cached(
         wq_budget_bytes,
         0,
         CacheSizing::Legacy,
+        reserve,
     )?;
+    // the pool holds every slot's rounding page, the write-ahead reserve and at least one page to admit
+    if plan.kv_blocks < slots + reserve + 1 {
+        let allocatable = (free_bytes - carve)
+            .saturating_sub(profile.engine_reserve_bytes())
+            .saturating_sub(vision_reserve_bytes)
+            .saturating_sub(floor_bytes)
+            .saturating_sub(wq_budget_bytes);
+        let needed = plan.state_bytes_per_slot * slots as u64 + (slots + reserve + 1) as u64 * plan.block_bytes;
+        return Err(PlanError::NoRoom { allocatable, needed });
+    }
     let wanted = if buy_from_spare { WindowRule { window_tokens, live_slots: slots }.wanted_slots() } else { base };
-    let room = plan.spare_bytes.saturating_sub(cache_margin_bytes(plan.spare_bytes));
+    let room = plan.spare_bytes.saturating_sub(unproven_spare_bytes.saturating_add(cache_margin_bytes(plan.spare_bytes)));
     let more = (room / snapshot_bytes).min(wanted.saturating_sub(base));
     plan.cache =
         CacheBudget { snapshot_slots: (base + more) as usize, page_blocks: 0, snapshot_bytes, page_bytes: plan.block_bytes };
@@ -452,6 +744,7 @@ fn plan_memory_cached_with(
     wq_budget_bytes: u64,
     draft_bytes: u64,
     sizing: CacheSizing,
+    admit_reserve_pages: usize,
 ) -> Result<MemoryPlan, PlanError> {
     if slots == 0 {
         return Err(PlanError::NoSlots);
@@ -505,9 +798,11 @@ fn plan_memory_cached_with(
     let kv_bytes = allocatable - slot_state;
     // every sequence may waste part of its last page, so keep `slots` pages beyond what the token budget implies
     let mut kv_blocks = kv_bytes.checked_div(block_bytes).ok_or(PlanError::Overflow("page size"))? as usize;
-    let cap_blocks = (kv_tokens_cap as usize).div_ceil(BLOCK_TOKENS) + slots;
+    // the pages kept beyond the admitted tokens: one rounding page per slot, and a pool-page cache's write-ahead reserve
+    let rounding = slots + admit_reserve_pages;
+    let cap_blocks = (kv_tokens_cap as usize).div_ceil(BLOCK_TOKENS) + rounding;
     kv_blocks = kv_blocks.min(cap_blocks).max(1);
-    let admit_kv_blocks = kv_blocks.saturating_sub(slots).max(1);
+    let admit_kv_blocks = kv_blocks.saturating_sub(rounding).max(1);
     let kv_tokens = (admit_kv_blocks * BLOCK_TOKENS) as u64;
     let admit_bytes = kv_tokens
         .checked_mul(profile.kv_bytes_per_token())
@@ -551,6 +846,79 @@ mod tests {
     use crate::memory::{MemoryOptions, VisionOptions, ENCODERS_IN_FLIGHT};
     use gb_sched::{Admission, KvLayerClass, KvLayout, MemoryModel, ModelMemory, StepShape, VisionMemory};
 
+    /// `MemoryPlan::pools` is `MemoryPlan::admission` plus the page count every family computed by hand: over plans with arbitrary numbers
+    /// (the method reads the plan's fields and nothing else), the admission is the same value and the pool is `kv_blocks + cache.page_blocks`.
+    #[test]
+    fn pools_gives_the_admission_and_the_page_count_of_the_plan() {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |bound: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % bound
+        };
+        for case in 0..2000 {
+            let cache = if case % 3 == 0 {
+                gb_sched::prefix::CacheBudget::NONE
+            } else {
+                gb_sched::prefix::CacheBudget {
+                    snapshot_slots: next(64) as usize,
+                    page_blocks: next(1 << 14) as usize,
+                    snapshot_bytes: next(1 << 30),
+                    page_bytes: next(1 << 24),
+                }
+            };
+            let plan = MemoryPlan {
+                kv_blocks: 1 + next(1 << 14) as usize,
+                block_bytes: 1 + next(1 << 24),
+                state_bytes_per_slot: next(1 << 30),
+                kv_tokens: 1 + next(1 << 21),
+                admit_bytes: next(1 << 37),
+                engine_reserve_bytes: next(1 << 30),
+                vision_reserve_bytes: next(1 << 30),
+                cache,
+                spare_bytes: next(1 << 34),
+                wq_budget_bytes: next(1 << 30),
+                draft_bytes: next(1 << 30),
+            };
+            let model = || gb_sched::ModelMemory {
+                weights_bytes: 0,
+                kv_bytes_per_token: 1 + (case as u64 % 97) * 1024,
+                state_bytes_per_slot: (case as u64 % 13) << 20,
+                activation_reserve: 0,
+            };
+            let (slots, len) = (1 + next(16) as usize, 1 + next(1 << 20) as usize);
+            let old = plan.admission(model(), slots, len).unwrap();
+            let pools = plan.pools(model(), slots, len).unwrap();
+            assert_eq!(format!("{:?}", pools.admission()), format!("{old:?}"), "case {case}");
+            assert_eq!(pools.kv().total_pages(), plan.kv_blocks + plan.cache.page_blocks, "case {case}");
+            assert_eq!(pools.kv().live_pages(), plan.kv_blocks);
+            assert_eq!(pools.kv().page_tokens(), BLOCK_TOKENS);
+            assert_eq!(pools.cache(), plan.cache);
+            assert_eq!(format!("{:?}", pools.into_admission()), format!("{old:?}"), "case {case}");
+        }
+        // a model the admission refuses is refused by both, with the same error
+        let zero =
+            gb_sched::ModelMemory { weights_bytes: 0, kv_bytes_per_token: 0, state_bytes_per_slot: 0, activation_reserve: 0 };
+        let plan = MemoryPlan {
+            kv_blocks: 17,
+            block_bytes: 1 << 20,
+            state_bytes_per_slot: 0,
+            kv_tokens: 4096,
+            admit_bytes: 1 << 30,
+            engine_reserve_bytes: 0,
+            vision_reserve_bytes: 0,
+            cache: gb_sched::prefix::CacheBudget::NONE,
+            spare_bytes: 0,
+            wq_budget_bytes: 0,
+            draft_bytes: 0,
+        };
+        assert_eq!(
+            plan.pools(zero.clone(), 1, 4096).unwrap_err().to_string(),
+            plan.admission(zero, 1, 4096).unwrap_err().to_string()
+        );
+    }
+
     const QWEN_CONFIG: &str = include_str!("../../../testdata/qwen38/config.json");
     const GLM_CONFIG: &str = include_str!("../../../testdata/glm53/config.json");
     const GIB: u64 = 1 << 30;
@@ -566,6 +934,79 @@ mod tests {
     fn glm_profile(mtp: bool) -> MemoryProfile {
         let c = GlmConfig::from_json(&serde_json::from_str(GLM_CONFIG).unwrap()).unwrap();
         glm_memory::memory_profile(&c, &MemoryOptions { mtp, ..MemoryOptions::serving_defaults() }).unwrap()
+    }
+
+    // ---- boot-to-fit (`fit_window`)
+
+    /// A plan that holds at most `holds` tokens; `Err(true)` is a memory refusal, `Err(false)` any other.
+    fn holds(holds: u64, memory: bool) -> impl FnMut(u64) -> Result<u64, bool> {
+        move |w| if w <= holds { Ok(w) } else { Err(memory) }
+    }
+
+    #[test]
+    fn a_window_that_fits_is_granted_as_asked() {
+        // mutation: start the search below `requested` and this boot is reduced although the window fits
+        let f = fit_window(262_144, 131_072, |e: &bool| *e, holds(262_144, true)).unwrap();
+        assert_eq!((f.requested, f.granted, f.plan), (262_144, 262_144, 262_144));
+        assert!(!f.reduced() && f.refused_at_requested.is_none());
+    }
+
+    #[test]
+    fn a_window_that_does_not_fit_boots_at_the_widest_grid_window_that_does() {
+        // a pool of 250,368 tokens: 250,880 is past it, 249,856 (the grid point below) is the widest that fits
+        let mut tried = Vec::new();
+        let mut plan = holds(250_368, true);
+        let f = fit_window(
+            262_144,
+            131_072,
+            |e: &bool| *e,
+            |w| {
+                tried.push(w);
+                plan(w)
+            },
+        )
+        .unwrap();
+        assert_eq!((f.granted, f.minimum, f.refused_at_requested), (249_856, 131_072, Some(true)));
+        assert!(f.reduced());
+        assert_eq!(tried.first(), Some(&262_144), "the requested window is tried first");
+        assert!(tried.windows(2).all(|p| p[0] > p[1]), "widest first: {tried:?}");
+        assert!(tried[1..].iter().all(|w| w % FIT_GRID_TOKENS == 0), "{tried:?}");
+        // a requested window off the grid steps to the grid point below it
+        assert_eq!(fit_window(200_000, 1024, |e: &bool| *e, holds(199_999, true)).unwrap().granted, 199_680);
+        // the minimum itself is granted when it is what fits
+        assert_eq!(fit_window(262_144, 131_072, |e: &bool| *e, holds(131_072, true)).unwrap().granted, 131_072);
+    }
+
+    #[test]
+    fn below_the_minimum_the_refusal_at_the_requested_window_stands() {
+        // mutation: drop the `minimum` bound and this boots at 130,048 tokens
+        assert!(fit_window(262_144, 131_072, |e: &bool| *e, holds(131_071, true)).unwrap_err());
+        // a window at or below the minimum is never reduced
+        let mut calls = 0;
+        let mut plan = holds(100_000, true);
+        let r = fit_window(
+            131_072,
+            131_072,
+            |e: &bool| *e,
+            |w| {
+                calls += 1;
+                plan(w)
+            },
+        );
+        assert!(r.is_err() && calls == 1, "{calls} plans");
+        // a refusal memory cannot lift (inconsistent options) is not retried at all
+        let mut calls = 0;
+        let mut plan = holds(0, false);
+        let r = fit_window(
+            262_144,
+            131_072,
+            |e: &bool| *e,
+            |w| {
+                calls += 1;
+                plan(w)
+            },
+        );
+        assert_eq!((r.unwrap_err(), calls), (false, 1));
     }
 
     // ---- planner arithmetic
@@ -614,16 +1055,155 @@ mod tests {
                 (bought.cache.snapshot_slots - base.cache.snapshot_slots) as u64 * snap
             );
         }
-        assert_eq!(
-            plan_memory_pool_cached(&p, free, 4 * GIB, 2, window, 0, snap, 0, window, false).unwrap_err(),
-            PlanError::PoolCacheNeedsOneSlot { slots: 2 }
-        );
-        // one slot only, refused by name
-        let e = plan_memory_pool_cached(&p, free, 4 * GIB, 2, window, 0, snap, 0, window, true).unwrap_err();
-        assert_eq!(e, PlanError::PoolCacheNeedsOneSlot { slots: 2 });
-        assert!(e.to_string().contains("--prefix-cache pool") && e.to_string().contains("--slots 1"), "{e}");
+        // any slot count is planned: two slots keep the same pool (its rounding and reserve aside) and no pages of their own
+        let two = plan_memory_pool_cached(&p, free, 4 * GIB, 2, window, 0, snap, 0, window, false).unwrap();
+        assert_eq!((two.cache.page_blocks, two.cache.snapshot_slots as u64), (0, gb_sched::prefix::MIN_CACHE_SNAPSHOT_SLOTS));
         // a box that cannot hold the reserves, the minimum snapshot slots and a page is refused, not given a cache of nothing
         assert!(plan_memory_pool_cached(&p, 6 * GIB, 4 * GIB, 1, window, 0, snap, 0, window, true).is_err());
+    }
+
+    /// Any slot count is planned: the pool is the window's pages, the rounding of each slot and the write-ahead reserve, and the planned bytes
+    /// stay within what was given. The reserve is zero up to 17 slots and one page from 18.
+    #[test]
+    fn a_pool_page_cache_plans_any_slot_count_with_the_write_ahead_reserve() {
+        let p = qwen_profile();
+        let snap = 70 << 20;
+        let window = 262_144u64;
+        let free = 60 * GIB;
+        for slots in [1usize, 2, 8, 16, 17, 18, 32] {
+            let plan = plan_memory_pool_cached(&p, free, 4 * GIB, slots, window, 0, snap, 0, window, false).unwrap();
+            let reserve = pool_write_ahead_pages(slots);
+            assert_eq!(
+                (plan.cache.page_blocks, plan.cache.snapshot_slots as u64),
+                (0, gb_sched::prefix::MIN_CACHE_SNAPSHOT_SLOTS),
+                "slots {slots}"
+            );
+            assert_eq!(plan.kv_tokens, window, "slots {slots}: the window is the admitted pool");
+            assert_eq!(
+                plan.kv_blocks,
+                window as usize / BLOCK_TOKENS + slots + reserve,
+                "slots {slots}: window, rounding and reserve"
+            );
+            assert!(
+                plan.planned_bytes(slots) + 4 * GIB <= free,
+                "slots {slots}: planned {} of {free}",
+                plan.planned_bytes(slots)
+            );
+        }
+        assert_eq!((pool_write_ahead_pages(16), pool_write_ahead_pages(17), pool_write_ahead_pages(18)), (0, 0, 1));
+        // zero slots is still refused, by the same name as any plan without one
+        assert_eq!(
+            plan_memory_pool_cached(&p, free, 4 * GIB, 0, window, 0, snap, 0, window, false).unwrap_err(),
+            PlanError::NoSlots
+        );
+    }
+
+    /// The write-ahead reserve by enumeration rather than by its algebra: for small pages and write-aheads, slot counts of up to four, and every
+    /// way the admitted tokens can be reserved by the slots, the pages the live slots need with their write-ahead fit in the pool. Without the
+    /// reserve some pool does not, so the reserve is not slack.
+    #[test]
+    fn the_write_ahead_reserve_holds_every_reservation_by_enumeration() {
+        fn fits(block: usize, w: usize, slots: usize, reserve: usize, kv_blocks: usize) -> bool {
+            fn each(left: usize, n: usize, cur: &mut Vec<usize>, f: &mut dyn FnMut(&[usize]) -> bool) -> bool {
+                if n == 0 {
+                    return f(&cur[..]);
+                }
+                (1..=left).all(|t| {
+                    cur.push(t);
+                    let ok = each(left - t, n - 1, cur, f);
+                    cur.pop();
+                    ok
+                })
+            }
+            let admitted = kv_blocks - slots - reserve;
+            each(admitted * block, slots, &mut Vec::new(), &mut |t: &[usize]| {
+                t.iter().map(|&x| (x + w).div_ceil(block)).sum::<usize>() <= kv_blocks
+            })
+        }
+        for block in 2..=5usize {
+            for w in 1..=block {
+                for slots in 1..=4usize {
+                    let reserve = write_ahead_reserve_pages(slots, w, block);
+                    for kv_blocks in (slots + reserve + 1)..=(slots + reserve + 4) {
+                        assert!(fits(block, w, slots, reserve, kv_blocks), "block {block} w {w} slots {slots} pages {kv_blocks}");
+                    }
+                }
+            }
+        }
+        assert!((3..=8).any(|kv| !fits(4, 3, 2, 0, kv)), "without the reserve a two-slot pool of 4-token pages is short");
+    }
+
+    /// The purchase past the minimum: a spare at or under the unproven reserve and the cache margin buys nothing, then one more slot per snapshot's
+    /// worth of spare, up to the wanted count. The KV pool and the page count do not move, the purchase is exactly what it takes from the spare, and
+    /// a generous box reaches the wanted count (32 at eight slots, 64 at sixteen).
+    #[test]
+    fn the_pool_cache_buys_snapshot_slots_past_the_unproven_reserve_up_to_the_wanted_count() {
+        let p = qwen_profile();
+        let snap = 70 << 20;
+        let window = 262_144u64;
+        for slots in [1usize, 2, 8, 16] {
+            let wanted = WindowRule { window_tokens: window, live_slots: slots }.wanted_slots();
+            let mut last = 0u64;
+            let mut grants = 0;
+            for g in 8..=80u64 {
+                let free = g * GIB;
+                let (Ok(none), Ok(plan)) = (
+                    plan_memory_pool_cached_reserved(
+                        &p,
+                        free,
+                        4 * GIB,
+                        slots,
+                        window,
+                        0,
+                        snap,
+                        0,
+                        window,
+                        false,
+                        POOL_UNPROVEN_SPARE_BYTES,
+                    ),
+                    plan_memory_pool_cached_reserved(
+                        &p,
+                        free,
+                        4 * GIB,
+                        slots,
+                        window,
+                        0,
+                        snap,
+                        0,
+                        window,
+                        true,
+                        POOL_UNPROVEN_SPARE_BYTES,
+                    ),
+                ) else {
+                    continue;
+                };
+                grants += 1;
+                let n = plan.cache.snapshot_slots as u64;
+                assert_eq!(
+                    (plan.cache.page_blocks, plan.kv_blocks, plan.kv_tokens),
+                    (0, none.kv_blocks, none.kv_tokens),
+                    "{slots} slots at {g} GiB: the KV pool does not move"
+                );
+                assert!(
+                    plan.planned_bytes(slots) + 4 * GIB <= free,
+                    "{slots} slots at {g} GiB: planned {}",
+                    plan.planned_bytes(slots)
+                );
+                assert!((2..=wanted).contains(&n), "{slots} slots at {g} GiB: {n} snapshot slots, wanted {wanted}");
+                assert_eq!(
+                    none.spare_bytes - plan.spare_bytes,
+                    (n - 2) * snap,
+                    "{slots} slots at {g} GiB: the purchase is what it takes"
+                );
+                if none.spare_bytes <= POOL_UNPROVEN_SPARE_BYTES + cache_margin_bytes(none.spare_bytes) {
+                    assert_eq!(n, 2, "{slots} slots at {g} GiB: a tight spare buys nothing");
+                }
+                assert!(n >= last, "{slots} slots at {g} GiB: the purchase grows with the spare");
+                last = n;
+            }
+            assert!(grants > 0, "{slots} slots: some box in the sweep holds the plan");
+            assert_eq!(last, wanted, "{slots} slots: a generous box reaches the wanted count");
+        }
     }
 
     #[test]

@@ -61,7 +61,7 @@ fn engine(mut m: GlmModel, mode: SpecMode) -> Eng {
         m.set_mtp_vocab(VocabMode::Adaptive(0.9));
         cfg.restricted_head = true;
     }
-    engine_over(GlmBackend::with_spec(m, cfg), admission, true)
+    engine_over(GlmBackend::with_spec(m, cfg), gb_sched::Pools::for_tests(admission), true)
 }
 
 fn request(prompt: &[u32], sampling: Sampling, max_new: usize, draft: bool) -> Request {

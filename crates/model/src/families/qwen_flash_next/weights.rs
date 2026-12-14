@@ -92,13 +92,12 @@ pub struct WeightMap {
 
 fn specification(name: &str) -> (&'static str, Kind, Transform) {
     if name.contains(inventory::NGRAM_SHARD) {
-        return ("I16", Kind::Sidecar, Transform::None);
+        // coded rows, or the stored table's own bf16 rows
+        return (if name.ends_with(".weight") { "BF16" } else { "I16" }, Kind::Sidecar, Transform::None);
     }
-    if name.contains(".ple.ple_embedding.ngram_embedding.") {
-        if name.ends_with(".head_bias") {
-            return ("F16", Kind::Sidecar, Transform::None);
-        }
-        return ("I64", Kind::Sidecar, Transform::None);
+    if name.contains(".ple.ple_embedding.") {
+        // the table's hash parameters (under `ngram_embedding`, or the source checkpoint's names beside it) and its bias
+        return (if name.ends_with(".head_bias") { "F16" } else { "I64" }, Kind::Sidecar, Transform::None);
     }
     if let Some(suffix) = name.rsplit('.').next() {
         match suffix {
@@ -313,11 +312,18 @@ impl WeightMap {
         }
         // The scanner declines n-gram shard trellises as EXL3 linears (no scales).
         // Read their checked header independently; this does not map or read the 32 GB payload.
-        for file in [inventory::NGRAM_FILE, inventory::MTP_MIXER_FILE].into_iter().filter(|file| {
-            (*file != inventory::NGRAM_FILE || !cfg.ple_layer_ids.is_empty())
-                && (*file != inventory::MTP_MIXER_FILE || cfg.mtp_layers > 0)
+        let table_file = inventory::ngram_file(dir);
+        for file in [table_file, inventory::MTP_MIXER_FILE].into_iter().filter(|file| {
+            (*file != table_file || !cfg.ple_layer_ids.is_empty()) && (*file != inventory::MTP_MIXER_FILE || cfg.mtp_layers > 0)
         }) {
             let path = dir.join(file);
+            // a pack that carries the MTP head's input mixer in its indexed shards has no patch file beside them
+            if file == inventory::MTP_MIXER_FILE
+                && !path.exists()
+                && tensors.keys().any(|k| k.starts_with("mtp.hyper_connection_mixer."))
+            {
+                continue;
+            }
             let (header, data_len, entries) = read_header_checked(&path).map_err(|e| vec![e.to_string()])?;
             for (name, v) in entries {
                 let dtype = v["dtype"].as_str().ok_or_else(|| vec![format!("{file}:{name}: dtype")])?;
@@ -379,5 +385,89 @@ impl WeightMap {
                 .then(a.name.cmp(&b.name))
         });
         LoadPlan { items, sidecars, regions: self.regions.clone() }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::families::qwen_flash_next::config::tests::FLASH_NEXT_CONFIG;
+
+    const TABLE: &str = include_str!("../../../../../testdata/qwen_flash_next/tensor_inventory.tsv");
+    const STAGE: &str = "model.language_model.layers.1.ple.ple_embedding";
+
+    fn cfg() -> FlashNextConfig {
+        FlashNextConfig::from_json(&serde_json::from_str(FLASH_NEXT_CONFIG).unwrap()).unwrap()
+    }
+
+    /// The committed pack with its n-gram table in the source checkpoint's spelling: the 128 coded shards become BF16 `shard_<i>.weight`
+    /// rows of the same count, the hash parameters move beside the stage under the source names, and no `head_bias` is written.
+    fn source_spelled(mut t: Tensors) -> Tensors {
+        let coded: Vec<(usize, Vec<usize>)> =
+            (0..128).map(|i| (i, t.remove(&format!("{STAGE}.ngram_embedding.shard_{i}.trellis")).unwrap().1)).collect();
+        t.retain(|k, _| !k.contains(".ple.ple_embedding.ngram_embedding."));
+        for (name, dtype, shape) in [
+            ("ngram_heads_offsets", "I64", vec![16]),
+            ("ngram_heads_vocab_sizes", "I64", vec![16]),
+            ("layer_multipliers", "I64", vec![3]),
+        ] {
+            t.insert(format!("{STAGE}.{name}"), (dtype.into(), shape));
+        }
+        for (i, shape) in coded {
+            t.insert(format!("{STAGE}.ngram_embedding.shard_{i}.weight"), ("BF16".into(), vec![shape[0], 160]));
+        }
+        t
+    }
+
+    #[test]
+    fn the_hash_parameters_in_either_spelling_are_i64_host_sidecars_and_the_bias_is_f16() {
+        for name in [
+            format!("{STAGE}.ngram_heads_offsets"),
+            format!("{STAGE}.layer_multipliers"),
+            format!("{STAGE}.ngram_embedding.head_offsets"),
+            format!("{STAGE}.ngram_embedding.layer_multipliers"),
+        ] {
+            assert_eq!(specification(&name), ("I64", Kind::Sidecar, Transform::None), "{name}");
+        }
+        let bias = format!("{STAGE}.ngram_embedding.head_bias");
+        assert_eq!(specification(&bias), ("F16", Kind::Sidecar, Transform::None));
+        let shard = format!("{STAGE}.ngram_embedding.shard_3");
+        assert_eq!(specification(&format!("{shard}.weight")), ("BF16", Kind::Sidecar, Transform::None));
+        assert_eq!(specification(&format!("{shard}.trellis")), ("I16", Kind::Sidecar, Transform::None));
+    }
+
+    /// A stored table in the source spelling, with no bias, binds: its parameters are host sidecars, its shards are the table, and the
+    /// device uploads none of it.
+    #[test]
+    fn a_stored_table_in_the_source_spelling_binds_with_its_bias_implicit() {
+        let t = source_spelled(inventory::expand_table(TABLE).unwrap());
+        let map = WeightMap::bind(&cfg(), &t).unwrap_or_else(|e| panic!("{:#?}", &e[..e.len().min(8)]));
+        for name in ["ngram_heads_offsets", "ngram_heads_vocab_sizes", "layer_multipliers"] {
+            assert_eq!(map.slots[&format!("{STAGE}.{name}")].kind, Kind::Sidecar, "{name}");
+            assert_eq!(map.slots[&format!("{STAGE}.{name}")].dtype, "I64", "{name}");
+        }
+        assert_eq!(map.slots[&format!("{STAGE}.ngram_embedding.shard_127.weight")].dtype, "BF16");
+        assert!(!map.slots.contains_key(&format!("{STAGE}.ngram_embedding.head_bias")), "no bias is written, none is bound");
+        assert_eq!(inventory::ngram_table(&cfg(), &t), Some((128, inventory::NGRAM_STORED_BITS)));
+        assert!(map.load_plan().items.iter().all(|s| !s.name.contains(inventory::NGRAM_SHARD)));
+    }
+
+    /// The source spelling's parameters are checked as the renamed ones are: their dtype, that they are present, and a bias that is
+    /// present is checked for shape.
+    #[test]
+    fn the_source_spelling_checks_each_parameter_and_a_present_bias() {
+        let base = source_spelled(inventory::expand_table(TABLE).unwrap());
+        let mut wrong = base.clone();
+        wrong.get_mut(&format!("{STAGE}.ngram_heads_offsets")).unwrap().0 = "F16".into();
+        let e = WeightMap::bind(&cfg(), &wrong).unwrap_err();
+        assert!(e.iter().any(|m| m.contains("ngram_heads_offsets: dtype F16, expected I64")), "{e:?}");
+        let mut missing = base.clone();
+        missing.remove(&format!("{STAGE}.ngram_heads_vocab_sizes"));
+        let e = WeightMap::bind(&cfg(), &missing).unwrap_err();
+        assert!(e.iter().any(|m| m.contains("ngram_heads_vocab_sizes: missing")), "{e:?}");
+        let mut bias = base;
+        bias.insert(format!("{STAGE}.ngram_embedding.head_bias"), ("F16".into(), vec![16, 159]));
+        let e = WeightMap::bind(&cfg(), &bias).unwrap_err();
+        assert!(e.iter().any(|m| m.contains("head_bias: shape [16, 159]")), "{e:?}");
     }
 }

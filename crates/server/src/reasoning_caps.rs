@@ -63,11 +63,14 @@ pub struct TemplateVar {
     /// Giving it is the client's own thinking choice: `--default-thinking off` then inserts nothing.
     #[serde(skip)]
     pub is_choice: bool,
+    /// For an inert variable: what the response says (`X-Rexl3-Note`) when a request gives it, since the template does nothing with it.
+    #[serde(skip)]
+    pub note: Option<String>,
 }
 
 impl TemplateVar {
     pub fn new(name: &str, ty: VarType) -> Self {
-        Self { name: name.into(), ty, role: VarRole::Control, template_default: None, is_choice: false }
+        Self { name: name.into(), ty, role: VarRole::Control, template_default: None, is_choice: false, note: None }
     }
     pub fn boolean(name: &str) -> Self {
         Self::new(name, VarType::Boolean)
@@ -85,6 +88,12 @@ impl TemplateVar {
     }
     pub fn choice(mut self) -> Self {
         self.is_choice = true;
+        self
+    }
+    /// An inert variable whose giving the response notes (`reasoning_controls::thinking_ignored`).
+    pub fn inert_with_note(mut self, note: &str) -> Self {
+        self.role = VarRole::Inert;
+        self.note = Some(note.into());
         self
     }
 }
@@ -114,11 +123,19 @@ pub struct EffortLevel {
     pub requires: Map<String, Value>,
     /// The reasoning budget (thinking tokens) of a request at this level that names none.
     pub default_budget: Option<usize>,
+    /// The template's own value for this level, when it maps names to values (exposure, and finding the level the template's default
+    /// is: `reasoning_controls::effective_default`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<Value>,
 }
 
 impl EffortLevel {
     pub fn new(name: &str, thinks: bool) -> Self {
-        Self { name: name.into(), thinks, sets: Map::new(), requires: Map::new(), default_budget: None }
+        Self { name: name.into(), thinks, sets: Map::new(), requires: Map::new(), default_budget: None, value: None }
+    }
+    pub fn value(mut self, v: impl Into<Value>) -> Self {
+        self.value = Some(v.into());
+        self
     }
     pub fn sets(mut self, var: &str, v: impl Into<Value>) -> Self {
         self.sets.insert(var.into(), v.into());
@@ -637,8 +654,9 @@ impl ReasoningSupport {
     pub fn for_format(format: &dyn crate::chat_format::ChatFormat, tok: &crate::tokenizer::Tok, unverified: bool) -> Self {
         let template = format.chat_template();
         let messages = json!([{"role": "user", "content": "hi"}]);
-        let probe =
-            |k: &Map<String, Value>| format.render(&messages, k).map(|r| r.starts_in_reasoning).map_err(|e| e.to_string());
+        let probe = |k: &Map<String, Value>| {
+            format.render(&messages, k).map(|r| format.prompt_asks_reasoning(&r)).map_err(|e| e.to_string())
+        };
         let token_id = |t: &str| tok.token_to_id(t);
         let facts = TemplateFacts {
             reads: template.map(|t| t.variables()),
@@ -697,6 +715,17 @@ impl ReasoningSupport {
             json!({"template_thinks": c.template_thinks_by_default, "server": default.name(), "thinks": effective});
         if let Some(level) = default.effort() {
             default_json["effort"] = json!(level);
+        }
+        // the level and value a request that names nothing gets, when they are known (the boot's `event=reasoning_defaults` line says the same)
+        let eff = crate::reasoning_controls::effective_default(c, default);
+        if let Some(level) = eff.level {
+            default_json["level"] = json!(level);
+        }
+        if let Some(v) = eff.value {
+            default_json["effort_value"] = v;
+        }
+        if default_json.get("level").is_some() || default_json.get("effort_value").is_some() {
+            default_json["source"] = json!(eff.source);
         }
         json!({
             "reasons": c.reasons,

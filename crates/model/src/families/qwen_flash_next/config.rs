@@ -6,11 +6,15 @@
 //! hyper-connection residual streams, a hashed n-gram embedding stage (PLE) before one layer, and one MTP layer.
 
 use crate::family::{Ffn, LayerSpec, Mixer, Residual};
+use gb_cuda::attention::AttnShape;
+use gb_cuda::gdn::GdnShape;
 use serde_json::Value;
 use std::path::Path;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct FlashNextConfig {
+    /// Which model of the recipe this is (from `model_type`): it picks the sizes `check_shapes` accepts and the draft that fits.
+    pub member: Member,
     pub hidden: usize,
     pub layers: usize,
     pub layer_types: Vec<String>,
@@ -106,6 +110,7 @@ impl FlashNextConfig {
             .unwrap_or("none")
             .to_string();
         Ok(Self {
+            member: Member::of(root),
             hidden: u("hidden_size")?,
             layers: u("num_hidden_layers")?,
             layer_types,
@@ -174,33 +179,79 @@ impl FlashNextConfig {
 
     /// The geometry the Flash-Next kernels implement. Anything else is refused by name before a weight is read: a pack with
     /// another shape would load and then compute a different function.
-    pub fn check_shapes(&self) -> Result<(), String> {
+    /// The kernel builds this config's layers run on, or the first size no build exists for. The engine reads every head count and
+    /// row width from here, never from a kernel module's default constants.
+    pub fn geom(&self) -> Result<Geom, String> {
+        let gdn = GdnShape::from_counts(self.lin_key_heads, self.lin_value_heads, self.lin_key_dim, self.lin_value_dim)
+            .ok_or_else(|| {
+                format!("no gated delta net build for {} key x {} value heads", self.lin_key_heads, self.lin_value_heads)
+            })?;
+        let attn = AttnShape::from_counts(self.heads, self.kv_heads)
+            .filter(|&s| self.head_dim == gb_cuda::attention::HEAD_DIM && gb_cuda::qsa::attend_q_heads(s).is_some())
+            .ok_or_else(|| {
+                format!("no attention build with a sparse path for {} query over {} KV heads", self.heads, self.kv_heads)
+            })?;
+        let heads = self.ngram_size.saturating_sub(1) * self.heads_per_ngram;
+        let ple_row = if heads == 0 { 0 } else { self.ple_embed_dim / heads };
+        if heads == 0 || ple_row * heads != self.ple_embed_dim || !gb_cuda::ple::ROWS_BUILT.contains(&ple_row) {
+            return Err(format!("no n-gram row decode for ple_embed_dim {} in {heads} heads", self.ple_embed_dim));
+        }
+        // the window MoE's K chunks: Flash-Next's 10 at its width, and at 2,048 the count measured inside Qwen4-35B-A3B
+        let moe_kc = [gb_cuda::fmoe::DEFAULT_KC, QWEN4_MOE_KC]
+            .into_iter()
+            .find(|&kc| gb_cuda::fmoe::kc_valid(self.hidden, kc))
+            .ok_or_else(|| format!("no window MoE chunking for hidden_size {}", self.hidden))?;
+        Ok(Geom { gdn, attn, ple_row, moe_kc })
+    }
+
+    /// Every size of this config the member's kernels do not implement, by name (empty: the pack runs).
+    pub fn shape_problems(&self) -> Vec<String> {
+        let q4 = self.member == Member::Qwen4Moe;
+        let pick = |flash_next: usize, qwen4: usize| if q4 { qwen4 } else { flash_next };
         let mut bad = Vec::new();
         let mut want = |name: &str, got: usize, exp: usize| {
             if got != exp {
                 bad.push(format!("{name} {got} (the kernels implement {exp})"));
             }
         };
-        want("hidden_size", self.hidden, 2560);
-        want("num_attention_heads", self.heads, 24);
+        want("hidden_size", self.hidden, pick(2560, 2048));
+        if q4 {
+            want("vocab_size", self.vocab, 248_320);
+        }
+        want("num_attention_heads", self.heads, pick(24, 16));
         want("num_key_value_heads", self.kv_heads, 2);
         want("head_dim", self.head_dim, 256);
         want("rotary dims", self.rotary_dim, 64);
         want("linear_num_key_heads", self.lin_key_heads, 16);
-        want("linear_num_value_heads", self.lin_value_heads, 48);
+        want("linear_num_value_heads", self.lin_value_heads, pick(48, 32));
         want("linear_key_head_dim", self.lin_key_dim, 128);
         want("linear_value_head_dim", self.lin_value_dim, 128);
         want("linear_conv_kernel_dim", self.lin_conv_kernel, 4);
+        if q4 {
+            want("num_experts", self.experts, 256);
+            want("num_experts_per_tok", self.experts_per_tok, 8);
+            want("moe_intermediate_size", self.moe_intermediate, 512);
+            want("shared_expert_intermediate_size", self.shared_intermediate, 512);
+        }
         want("hc_count", self.hc_streams, 4);
+        if q4 {
+            want("hc_lowrank", self.hc_lowrank, 256);
+        }
         want("indexer_n_heads", self.indexer_heads, 4);
         want("indexer_head_dim", self.indexer_head_dim, 128);
         want("indexer_kv_heads", self.indexer_kv_heads, 1);
         want("indexer_budget", self.indexer_budget, 2048);
         want("indexer_compress_ratio", self.indexer_compress_ratio, 4);
         want("ngram_size", self.ngram_size, 3);
+        if q4 {
+            want("heads_per_ngram", self.heads_per_ngram, 8);
+        }
         want("ple_conv_kernel_size", self.ple_conv_kernel, 4);
         want("ple_embed_dim", self.ple_embed_dim, self.hidden);
         want("ple_layer_ids (count)", self.ple_layer_ids.len(), 1);
+        if q4 && self.mtp_layers > 1 {
+            bad.push(format!("mtp_num_hidden_layers {} (the MTP head is one layer)", self.mtp_layers));
+        }
         if self.layer_types.len() != self.layers {
             bad.push(format!("layer_types has {} entries for {} layers", self.layer_types.len(), self.layers));
         }
@@ -210,11 +261,123 @@ impl FlashNextConfig {
         if self.ple_layer_ids.first().is_some_and(|&i| i == 0 || i > self.layers) {
             bad.push(format!("ple_layer_ids {:?} (the stage runs before decoder layer id - 1)", self.ple_layer_ids));
         }
+        bad
+    }
+
+    /// The bring-up switch for a Qwen4 probe pack that has no n-gram table yet: `REXL3_BRINGUP_QWEN4_NO_NGRAM=1` runs the model with
+    /// the n-gram stage SKIPPED (the stage's weights and the table are neither required nor loaded). That is not the model's
+    /// function: it exists to compare the layers of a partial pack with the reference, and the boot says so. Call it after
+    /// [`FlashNextConfig::check_shapes`]. Returns whether it applied.
+    pub fn bringup_skip_ngram(&mut self) -> bool {
+        if self.member != Member::Qwen4Moe
+            || self.ple_layer_ids.is_empty()
+            || std::env::var("REXL3_BRINGUP_QWEN4_NO_NGRAM").as_deref() != Ok("1")
+        {
+            return false;
+        }
+        eprintln!(
+            "rexl3 level=warn event=bringup_no_ngram note=\"REXL3_BRINGUP_QWEN4_NO_NGRAM=1: the n-gram stage is skipped; this is not the model's function\""
+        );
+        self.ple_layer_ids.clear();
+        true
+    }
+
+    /// The sizes the member's kernels are built for. Anything else is refused by name before a weight is read.
+    pub fn check_shapes(&self) -> Result<(), String> {
+        let bad = self.shape_problems();
         if bad.is_empty() {
             Ok(())
         } else {
-            Err(format!("Qwen3.8-Flash-Next pack not supported: {}", bad.join("; ")))
+            Err(format!("{} pack not supported: {}", self.member.name(), bad.join("; ")))
         }
+    }
+}
+
+/// K chunks for Qwen4-35B-A3B's window MoE (H = 2048, 256 experts, top-8 + shared, expert width 512: MiniCPM-V-4.7's shape, measured
+/// again inside this model). The whole model on a 4-bit pack, one GB10, depth 4,096, three runs a count (the ignored bench
+/// `bench_prefill_and_decode` of tests/qwen4_moe_forward.rs with this constant changed):
+///
+/// | K chunks | 8-row verify window, ms | serial step, ms (runs 2 and 3) |
+/// |---|---|---|
+/// | 4 | 26.33 / 26.31 / 26.42 | 14.05 / 14.24 |
+/// | 8 | 25.17 / 25.21 / 25.20 | 13.79 / 13.69 |
+/// | 16 | 25.38 / 25.44 / 25.46 | 13.93 / 13.69 |
+///
+/// 8 is 4.4% ahead of 4 on the window (which repeats to 0.1%) and about 3% on a serial step; 16 is no better than 8.
+pub const QWEN4_MOE_KC: usize = 8;
+
+/// Which model of the Flash-Next recipe a config describes: the recipe is one engine, the members differ in widths, in the draft
+/// that fits them and in what the draft reads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Member {
+    /// Qwen3.8-Flash-Next (hidden 2,560; and every config that does not say otherwise).
+    #[default]
+    FlashNext,
+    /// Qwen4-35B-A3B (`model_type` `qwen4_moe`; hidden 2,048).
+    Qwen4Moe,
+}
+
+/// What a DFlash2 draft reads as the tap of trunk layer `L`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TapRead {
+    /// The mean of the hyper-connection streams after layer `L` (`fn_mhc::hc_tap`).
+    StreamMean,
+    /// The hidden-wide read layer `L + 1`'s attention pre-mix makes of the streams after layer `L` (the layer's own input, copied).
+    NextAttnMix,
+}
+
+impl Member {
+    /// The member a `config.json` names.
+    pub fn of(root: &Value) -> Self {
+        match root.get("model_type").and_then(|v| v.as_str()) {
+            Some("qwen4_moe") => Self::Qwen4Moe,
+            _ => Self::FlashNext,
+        }
+    }
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::FlashNext => "Qwen3.8-Flash-Next",
+            Self::Qwen4Moe => "Qwen4-MoE",
+        }
+    }
+    /// The DFlash2 draft geometry that fits the member.
+    pub const fn draft_geom(self) -> &'static crate::draft::DraftGeom {
+        match self {
+            Self::FlashNext => &crate::draft::DraftGeom::FLASH_NEXT,
+            Self::Qwen4Moe => &crate::draft::DraftGeom::QWEN4_MOE,
+        }
+    }
+    /// What the member's draft was trained to read at a tap. Qwen4's reads the next layer's attention input: measured on the bf16
+    /// reference with the published drafter, that read drafts 3.8 accepted tokens a block of 8 and the stream mean 2.7.
+    pub const fn tap_read(self) -> TapRead {
+        match self {
+            Self::FlashNext => TapRead::StreamMean,
+            Self::Qwen4Moe => TapRead::NextAttnMix,
+        }
+    }
+}
+
+/// The kernel builds one member of the Flash-Next recipe runs on ([`FlashNextConfig::geom`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Geom {
+    /// The gated delta net build (value heads per key head, conv channels, state slot sizes).
+    pub gdn: GdnShape,
+    /// The grouped-query attention build of the full-attention layers and the MTP layer, and of the sparse attention over it.
+    pub attn: AttnShape,
+    /// Elements of one n-gram table row (`ple_embed_dim / heads`).
+    pub ple_row: usize,
+    /// K chunks of the window MoE's gate/up pass (`fmoe::Shape::kc`: `hidden / 128` must be a multiple).
+    pub moe_kc: usize,
+}
+
+impl Geom {
+    /// Qwen3.8-Flash-Next: 48 value heads, 24 query over 2 KV heads, n-gram rows of 160 (the module defaults of the kernels).
+    pub const FLASH_NEXT: Geom =
+        Geom { gdn: GdnShape::Hv48, attn: AttnShape::Q24Kv2, ple_row: gb_cuda::ple::ROW, moe_kc: gb_cuda::fmoe::DEFAULT_KC };
+
+    /// u16 words of one packed n-gram table row at `bits` bits a code.
+    pub const fn ple_row_words(&self, bits: usize) -> usize {
+        1 + self.ple_row * bits / 16
     }
 }
 
@@ -242,6 +405,8 @@ pub(crate) mod tests {
         assert_eq!((c.eos_token_id, c.mtp_layers, c.quant_method.as_str()), (248_044, 1, "exl3"));
         assert_eq!(c.conv_channels(), 10_240);
         c.check_shapes().unwrap();
+        assert_eq!(c.geom().unwrap(), Geom::FLASH_NEXT);
+        assert_eq!(Geom::FLASH_NEXT.ple_row_words(5), super::super::inventory::ngram_row_words(5));
         // every fourth layer is full attention
         let specs = c.layer_specs();
         assert_eq!(specs.len(), 48);

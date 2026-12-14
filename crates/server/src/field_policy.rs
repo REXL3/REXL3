@@ -62,16 +62,10 @@ pub fn validate_fields_with(body: &Value, reasoning: &[String]) -> Result<(), Ap
             return Err(bad(field, format!("{field} is not supported by this server")));
         }
     }
-    if let Some(v) = non_null(body, "response_format") {
-        if v.as_object().is_none_or(|o| o.len() != 1 || o.get("type") != Some(&Value::String("text".into()))) {
-            return Err(bad(
-                "response_format",
-                "response_format supports only {\"type\":\"text\"}; json_object and json_schema are not supported",
-            ));
-        }
-    }
-    // `logprobs` is accepted only in the shape `prompt_logprobs` implements (a bool or an integer 0..=20): the sampler-side
-    // per-generated-token logprobs it otherwise names are not served (see `prompt_logprobs` on /v1/completions).
+    // the shape only; the chat path compiles the grammar (`structured`), and the plain completions endpoint refuses anything but text
+    crate::structured::ResponseFormat::parse(body)?;
+    // the shape only (a bool or an integer 0..=20). The per-generated-token logprobs it names are not served: `api::parse_params_with`
+    // refuses a non-neutral value by name unless the request gives an explicit `prompt_logprobs` (the /v1/completions prompt readout).
     if let Some(v) = non_null(body, "logprobs") {
         let ok = match v {
             Value::Bool(_) => true,
@@ -82,10 +76,9 @@ pub fn validate_fields_with(body: &Value, reasoning: &[String]) -> Result<(), Ap
             return Err(bad("logprobs", "logprobs must be a boolean or an integer from 0 to 20"));
         }
     }
-    if let Some(v) = non_null(body, "logit_bias") {
-        if !matches!(v,Value::Object(m) if m.is_empty()) {
-            return Err(bad("logit_bias", "logit_bias is not supported by this server (only an empty object is accepted)"));
-        }
+    // the entries (token ids to biases in [-100, 0]) are checked with the other penalties (`api::parse_params`)
+    if non_null(body, "logit_bias").is_some_and(|v| !v.is_object()) {
+        return Err(bad("logit_bias", "logit_bias must be an object of token ids to numbers"));
     }
     if let Some(v) = non_null(body, "stream_options") {
         let o = v.as_object().ok_or_else(|| bad("stream_options", "stream_options must be an object"))?;
@@ -171,6 +164,9 @@ pub fn validate_completions_with(body: &Value, reasoning: &[String]) -> Result<(
     if boolean(body, "return_token_ids", false)? {
         return Err(bad("return_token_ids", "return_token_ids is supported only by chat completions"));
     }
+    if crate::structured::ResponseFormat::parse(body)? != crate::structured::ResponseFormat::Text {
+        return Err(bad("response_format", "response_format json_object and json_schema are served by chat completions only"));
+    }
     crate::reasoning_controls::refuse_top_level(body, reasoning, "by the plain completions endpoint")
 }
 
@@ -194,6 +190,11 @@ pub fn validate_chat_with(
         .ok_or_else(|| bad("messages", "messages is required"))?
         .as_array()
         .ok_or_else(|| bad("messages", "messages must be a list"))?;
+    // An empty conversation has nothing to answer. Refused here, for every model family and before any template runs: what a
+    // chat template does with an empty list (an error, a refusal of its own, or a prompt with no turn) is not the client's concern.
+    if messages.is_empty() {
+        return Err(bad("messages", "messages must contain at least one message"));
+    }
     if messages.len() > MAX_MESSAGES {
         return Err(large("messages", format!("messages is limited to {MAX_MESSAGES} entries")));
     }
@@ -207,7 +208,9 @@ pub fn validate_chat_with(
             .get("role")
             .and_then(Value::as_str)
             .ok_or_else(|| bad("messages", format!("messages[{i}].role must be a string")))?;
-        if !["system", "user", "assistant", "tool"].contains(&role) {
+        // `developer` is the OpenAI chat API's newer name for a system instruction: accepted, and rendered as a system turn
+        // (`tools::normalize_messages`, and the formats that build their prompt without a template).
+        if !["system", "developer", "user", "assistant", "tool"].contains(&role) {
             return Err(bad("messages", format!("messages[{i}].role is unsupported")));
         }
         for k in ["name", "tool_call_id", "reasoning_content", "reasoning"] {
@@ -325,6 +328,18 @@ pub fn validate_tools(tools: Option<&Value>) -> Result<(), ApiError> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn an_empty_messages_list_is_refused_by_validation_with_the_field_named() {
+        let e = validate_chat(&json!({"messages": []}), &Limits::default()).unwrap_err();
+        assert_eq!((e.status, e.param.as_deref()), (400, Some("messages")));
+        assert_eq!(e.message, "messages must contain at least one message");
+        // the neighbouring refusals keep their own texts, and one message is enough
+        assert_eq!(validate_chat(&json!({}), &Limits::default()).unwrap_err().message, "messages is required");
+        assert_eq!(validate_chat(&json!({"messages": {}}), &Limits::default()).unwrap_err().message, "messages must be a list");
+        validate_chat(&json!({"messages": [{"role": "user", "content": "hi"}]}), &Limits::default()).unwrap();
+        validate_chat(&json!({"messages": [{"role": "system", "content": "only a system turn"}]}), &Limits::default()).unwrap();
+    }
 
     #[test]
     fn bfcl_return_schema_is_bounded_prompt_documentation_not_an_output_constraint() {

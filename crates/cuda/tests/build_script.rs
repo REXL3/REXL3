@@ -1,13 +1,15 @@
 //! The helpers of the crate's build script (`build.rs`), which `cargo test` does not otherwise compile: how many nvcc
-//! processes run at once, the bounded pool that runs them, and the host-only flag filter.
+//! processes run at once, the bounded pool that runs them, and the host-only flag filter. Also the per-arch golden selection that
+//! reads the arch the build script exports (`common::golden`): this target has no `gb_no_cuda` gate, so the stub build runs it too.
 
 #[allow(dead_code)]
 #[path = "../build.rs"]
 mod build_script;
+mod common;
 
 use build_script::{
-    host_flags, initial_kernel_hash, invalidate_stamp_before_compile, kernel_build_stamp, kernel_object_is_fresh, nvcc_jobs,
-    run_bounded, NVCC_FLAGS,
+    fold_kernel_source, host_flags, initial_kernel_hash, invalidate_stamp_before_compile, kernel_build_stamp,
+    kernel_object_is_fresh, nvcc_jobs, rerun_env, run_bounded, NVCC_FLAGS,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -149,4 +151,103 @@ fn changed_identity_is_stale_and_an_aborted_arch_switch_leaves_no_stamp() {
     assert!(identity_changed);
     assert!(!kernel_object_is_fresh(&src, &obj, None, identity_changed));
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The kernel hash of a `csrc/` holding `files`, as the build script folds it (sorted by name).
+fn hash_of(files: &[(&str, &str)]) -> u64 {
+    let mut hash = initial_kernel_hash("sm_121", NVCC_FLAGS);
+    let mut files = files.to_vec();
+    files.sort();
+    for (name, text) in files {
+        fold_kernel_source(&mut hash, name, text.as_bytes());
+    }
+    hash
+}
+
+/// REXL3/REXL3#141: `attention_kv2.cu` is one `#include "attention.cu"`. Its object is compared with its own source and
+/// the newest header only, so what makes it stale when `attention.cu` changes is the build identity.
+#[test]
+fn a_changed_included_kernel_source_makes_the_including_object_stale() {
+    let d = std::env::temp_dir().join(format!("rexl3-kernel-include-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let includer = d.join("attention_kv2.cu");
+    let object = d.join("attention_kv2.o");
+    std::fs::write(&includer, "#include \"attention.cu\"\n").unwrap();
+    std::fs::write(&object, "object").unwrap();
+    let old = SystemTime::now() - Duration::from_secs(60);
+    let times = std::fs::FileTimes::new().set_modified(old);
+    std::fs::File::options().write(true).open(&includer).unwrap().set_times(times).unwrap();
+
+    let includer_text = "#include \"attention.cu\"\n";
+    let before = hash_of(&[("attention.cu", "kernel v1"), ("attention_kv2.cu", includer_text), ("common.cuh", "h")]);
+    let after = hash_of(&[("attention.cu", "kernel v2"), ("attention_kv2.cu", includer_text), ("common.cuh", "h")]);
+    assert_ne!(before, after, "the included file's bytes are part of the kernel hash");
+    let stamp = |hash| kernel_build_stamp("sm_121", NVCC_FLAGS, "13.0.88", hash);
+
+    // nothing changed: the object, newer than its own source, is reused
+    assert!(kernel_object_is_fresh(&includer, &object, None, false));
+    // only `attention.cu` changed: the includer's own source is still older than its object, and it is stale all the same
+    let identity_changed = stamp(before) != stamp(after);
+    assert!(identity_changed);
+    assert!(!kernel_object_is_fresh(&includer, &object, None, identity_changed));
+    // a renamed file with the same bytes is a different identity too
+    assert_ne!(before, hash_of(&[("attention2.cu", "kernel v1"), ("attention_kv2.cu", includer_text), ("common.cuh", "h")]));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn every_variable_the_script_reads_reruns_it() {
+    let vars = rerun_env();
+    for v in ["REXL3_CUDA_ARCH", "GB_CUDA_ARCH", "REXL3_NO_CUDA", "GB_NO_CUDA", "CUDA_HOME", "CUDA_PATH"] {
+        assert!(vars.iter().any(|x| x == v), "{v} is read by the build script and must rerun it");
+    }
+    assert_eq!(vars.len(), 6, "{vars:?}");
+}
+
+// ---------------------------------------------------------------------------------------------------- per-arch golden selection
+// `common::golden`: which file and which pin a built arch reads, and the named failure when an arch has none. CPU only; this target
+// has no `gb_no_cuda` gate, so the stub build (CI) runs these too.
+
+#[test]
+fn golden_select_the_reference_arch_reads_the_historical_files_unchanged() {
+    let root = common::repo_root();
+    assert_eq!(common::golden::REFERENCE_ARCH, "sm_121");
+    for name in ["golden_mla.txt", "golden_kda.txt"] {
+        let path = common::golden::file_for(&root, "sm_121", name);
+        assert_eq!(path, root.join("testdata/gpu").join(name));
+        let (read_path, text) = common::golden::read_for(&root, "sm_121", name).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(read_path, path);
+        assert_eq!(text.as_bytes(), std::fs::read(&path).unwrap().as_slice());
+        assert!(!text.is_empty(), "{name} is empty");
+    }
+}
+
+#[test]
+fn golden_select_another_arch_reads_its_own_folder() {
+    let root = common::repo_root();
+    assert_eq!(common::golden::file_for(&root, "sm_86", "golden_mla.txt"), root.join("testdata/gpu/sm_86/golden_mla.txt"));
+}
+
+#[test]
+fn golden_select_an_arch_without_a_golden_file_fails_by_name() {
+    let root = common::repo_root();
+    let err = common::golden::read_for(&root, "sm_0", "golden_mla.txt").unwrap_err();
+    assert!(err.starts_with("no committed golden for sm_0: "), "{err}");
+    assert!(err.contains("testdata/gpu/sm_0/golden_mla.txt"), "{err}");
+}
+
+#[test]
+fn golden_select_an_arch_without_a_pin_fails_by_name() {
+    let table: &[(&str, u64)] = &[("sm_121", 7)];
+    assert_eq!(common::golden::pin_for(table, "sm_121", "x"), Ok(7));
+    let err = common::golden::pin_for(table, "sm_86", "the x hash").unwrap_err();
+    assert!(err.starts_with("no committed golden for sm_86: the x hash"), "{err}");
+}
+
+#[test]
+fn golden_select_the_built_arch_is_the_build_scripts() {
+    // `crates/cuda/build.rs` exports the arch it compiled for, `none` in a stub build.
+    let arch = common::golden::built_arch();
+    assert!(arch == "none" || arch.starts_with("sm_"), "{arch}");
 }

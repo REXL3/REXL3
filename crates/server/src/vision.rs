@@ -225,6 +225,194 @@ pub fn expand_placeholders(ids: &[u32], token: u32, literal: &str, counts: &[usi
     Ok((out, spans))
 }
 
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+// Inkling-2-Mini image preprocessing (`vision.py`, `processor_config.json`, `sglang_inkling2_vision.py`).
+
+/// The native ViT patch side of the Inkling-2-Mini tower (`vision_config.native_patch_size`).
+pub const INKLING2_NATIVE_PATCH: usize = 20;
+/// The adapter's spatial merge (`vision_config.adapter_merge_size`): 2 x 2 native patches become one LM token.
+pub const INKLING2_MERGE: usize = 2;
+/// The pixel side of one merged cell (`native x merge`, 40): the processor resizes to whole cells (`processor_config.size`).
+pub const INKLING2_CELL_SIDE: usize = INKLING2_NATIVE_PATCH * INKLING2_MERGE;
+/// Floats in one native patch: 3 channels x native x native (the tower's `patch_embedding` input width).
+pub const INKLING2_PATCH_DIM: usize = 3 * INKLING2_NATIVE_PATCH * INKLING2_NATIVE_PATCH;
+/// `vision.py`'s default cell budget (`image_patches(max_cells=256)`), the reference's own setting; the server passes its
+/// `--max-image-tokens` instead, and any image is shrunk to fit it, never refused for size.
+pub const INKLING2_REFERENCE_MAX_CELLS: usize = 256;
+
+/// `vision.py` `choose_grid`: the `(h, w)` of merged cells with `h * w <= max_cells` whose aspect `w / h` is closest to the image's
+/// (`height`, `width` in pixels); ties go to the most cells. Python's `round` (half to even) is reproduced.
+pub fn inkling2_choose_grid(height: usize, width: usize, max_cells: usize) -> (usize, usize) {
+    let aspect = width as f64 / height as f64;
+    let mut best: Option<((f64, i64), (usize, usize))> = None;
+    for h in 1..=max_cells {
+        let w = (max_cells / h).min((h as f64 * aspect).round_ties_even() as usize).max(1);
+        let key = (((w as f64 / h as f64) / aspect).ln().abs(), -((h * w) as i64));
+        if best.is_none_or(|(k, _)| key < k) {
+            best = Some((key, (h, w)));
+        }
+    }
+    best.map_or((1, 1), |(_, hw)| hw)
+}
+
+/// Inkling-2-Mini's image preprocessing for a server whose cell budget is `max_cells` (one LM token per merged cell).
+///
+/// The contract is `vision.py` (`image_patches`): the image is resized (PIL bicubic) to `h x w` cells of 40 px, `h * w <= max_cells`,
+/// scaled to [0, 1] and normalised by `mean` / `std`. The tower's own input is `2 * p - 1` (its `_renormalize` maps CLIP-normalised
+/// patches back to [-1, 1] before the patch embedding, and REXL3's encoder takes the renormalised patches), so the values emitted here
+/// are `(p - mean) / std` with the processor's `mean = std = 0.5`, which is the same `2p - 1`. The CLIP statistics of `vision.py` cancel
+/// in that round trip; the only numerical difference is the reference's bf16 rounding of the intermediate.
+///
+/// The patch layout is the tower's: the `(h, m, w, m)` order of the 2 x 2 native patches of each cell, each patch flattened as
+/// `(row, col, channel)`, so `patches` is the native patch grid `(2h, 2w)` in row-major order (`n_patches = 4 h w`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Inkling2Preprocessing {
+    pub native_patch: usize,
+    pub merge: usize,
+    pub mean: [f32; 3],
+    pub std: [f32; 3],
+    pub max_cells: usize,
+}
+
+impl Inkling2Preprocessing {
+    /// The preprocessing of `processor_config.json`: `image_processor.image_mean` / `image_std` (3 each) and `size` (height and width
+    /// both equal to the cell side, `native x merge`). A processor that says otherwise is refused by name.
+    pub fn from_processor_config(json: &Value, max_cells: usize) -> Result<Self, String> {
+        let ip = json.get("image_processor").ok_or("processor_config.json: no image_processor")?;
+        let triple = |key: &str| -> Result<[f32; 3], String> {
+            let a = ip.get(key).and_then(|v| v.as_array()).ok_or_else(|| format!("processor_config.json: no {key}"))?;
+            if a.len() != 3 {
+                return Err(format!("processor_config.json: {key} must have 3 values"));
+            }
+            let mut out = [0f32; 3];
+            for (o, v) in out.iter_mut().zip(a) {
+                *o = v.as_f64().ok_or_else(|| format!("processor_config.json: {key} must be numbers"))? as f32;
+            }
+            Ok(out)
+        };
+        let (mean, std) = (triple("image_mean")?, triple("image_std")?);
+        if std.iter().any(|&s| !(s > 0.0)) {
+            return Err("processor_config.json: image_std must be positive".into());
+        }
+        let side = |k: &str| ip.get("size").and_then(|s| s.get(k)).and_then(|v| v.as_u64());
+        if side("height") != Some(INKLING2_CELL_SIDE as u64) || side("width") != Some(INKLING2_CELL_SIDE as u64) {
+            return Err(format!(
+                "processor_config.json: size must be {INKLING2_CELL_SIDE}x{INKLING2_CELL_SIDE} (the merged cell)"
+            ));
+        }
+        Self::new(mean, std, max_cells)
+    }
+
+    /// The preprocessing of the pinned tower with these statistics and cell budget.
+    pub fn new(mean: [f32; 3], std: [f32; 3], max_cells: usize) -> Result<Self, String> {
+        if max_cells == 0 {
+            return Err("the Inkling-2-Mini image cell budget must be at least 1".into());
+        }
+        Ok(Self { native_patch: INKLING2_NATIVE_PATCH, merge: INKLING2_MERGE, mean, std, max_cells })
+    }
+
+    /// The merged-cell grid `(h, w)` of an image of `width x height` pixels under this budget.
+    pub fn cell_grid(&self, width: usize, height: usize) -> Result<(usize, usize), VisionError> {
+        if width == 0 || height == 0 {
+            return Err(VisionError::Unsupported(format!("{width}x{height}: both sides must be at least 1 pixel")));
+        }
+        Ok(inkling2_choose_grid(height, width, self.max_cells))
+    }
+}
+
+impl gb_vision::preprocessor::ImagePreprocessor for Inkling2Preprocessing {
+    fn family(&self) -> &'static str {
+        "inkling2-mini"
+    }
+
+    fn id(&self) -> String {
+        let bits = |a: &[f32; 3]| a.iter().map(|v| format!("{:08x}", v.to_bits())).collect::<Vec<_>>().join(",");
+        format!(
+            "inkling2-mini-v1:p{}m{}:cells{}:mean{}:std{}",
+            self.native_patch,
+            self.merge,
+            self.max_cells,
+            bits(&self.mean),
+            bits(&self.std)
+        )
+    }
+
+    /// PNG, JPEG or WebP to RGB with the alpha channel dropped (`vision.py`: `image.convert("RGB")`).
+    fn decode(&self, bytes: &[u8]) -> Result<gb_vision::Rgb, VisionError> {
+        gb_vision::rgb_decode::decode_rgb(bytes, gb_vision::rgb_decode::AlphaPolicy::Drop)
+    }
+
+    fn plan(&self, width: usize, height: usize) -> Result<gb_vision::preprocessor::ImagePlan, VisionError> {
+        let (h, w) = self.cell_grid(width, height)?;
+        let side = self.native_patch * self.merge;
+        Ok(gb_vision::preprocessor::ImagePlan {
+            canvas: (w * side, h * side),
+            grid: (1, h * self.merge, w * self.merge),
+            tokens: h * w,
+        })
+    }
+
+    fn preprocess(&self, img: &gb_vision::Rgb) -> Result<gb_vision::Preprocessed, VisionError> {
+        if img.data.len() != img.width * img.height * 3 {
+            return Err(VisionError::Decode("RGB buffer does not match its size".into()));
+        }
+        let plan = self.plan(img.width, img.height)?;
+        let (cw, ch) = plan.canvas;
+        let resized = gb_vision::resize::bicubic_rgb(&img.data, img.width, img.height, cw, ch);
+        let p = self.native_patch;
+        let (gh, gw) = (plan.grid.1, plan.grid.2); // native patch grid
+        let mut patches = Vec::with_capacity(gh * gw * INKLING2_PATCH_DIM);
+        for pr in 0..gh {
+            for pc in 0..gw {
+                for dy in 0..p {
+                    for dx in 0..p {
+                        let y = pr * p + dy;
+                        let x = pc * p + dx;
+                        let at = (y * cw + x) * 3;
+                        for c in 0..3 {
+                            let v = (resized[at + c] as f32 / 255.0 - self.mean[c]) / self.std[c];
+                            patches.push(gb_vision::f32_to_f16_bits(v));
+                        }
+                    }
+                }
+            }
+        }
+        debug_assert_eq!(gh, plan.canvas.1 / p);
+        debug_assert_eq!(gw * p, cw);
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for bytes in [&(cw as u64).to_le_bytes()[..], &(ch as u64).to_le_bytes()[..], &resized[..]] {
+            for &b in bytes {
+                h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        Ok(gb_vision::Preprocessed { size: (cw, ch), grid: plan.grid, patches, patch_dim: INKLING2_PATCH_DIM, pixel_hash: h })
+    }
+}
+
+/// The registry id of the Inkling-2-Mini family (`families::inkling2_loop`).
+pub const INKLING2_FAMILY: &str = "inkling2_loop";
+
+/// The image preprocessing of the family `family_id` for the pack at `dir`, when the family's preprocessing is built in this crate.
+///
+/// `gb_model::serve::image_preprocessor` asks the family itself, but `gb-model` cannot depend on this crate, so a family whose
+/// preprocessing is here is dispatched by the server (`main.rs`, when the family answers `None`). `Ok(None)` for every other family.
+/// The Inkling-2-Mini processor is read from the pack's `processor_config.json` (its mean, std and cell size, refused by name when
+/// they differ from the tower's), with `max_cells` the server's per-image token budget (one language-model token per merged cell).
+pub fn family_image_preprocessor(
+    family_id: &str,
+    dir: &std::path::Path,
+    max_cells: usize,
+) -> Result<Option<std::sync::Arc<dyn gb_vision::preprocessor::ImagePreprocessor>>, String> {
+    if family_id != INKLING2_FAMILY {
+        return Ok(None);
+    }
+    let path = dir.join("processor_config.json");
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let json: Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    let pp = Inkling2Preprocessing::from_processor_config(&json, max_cells)?;
+    Ok(Some(std::sync::Arc::new(pp)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,7 +1,9 @@
 //! The NVMe spill store for Ling-3.1 prefix snapshots (design: `plans/2026-11-01-rexl3-roadmap/notes/2026-11-06-ling-262k-full-cache-strategy.md`, section 4).
 //!
 //! A snapshot is one file under `$XDG_CACHE_HOME/rexl3/prefix/<namespace>` (else `~/.cache/rexl3/prefix/<namespace>`), purged
-//! when the store opens (a boot), with a size quota. The quota is `--prefix-cache-mib` when the operator passed it, else
+//! when the store opens (a boot) and when it is dropped (a clean stop), with a size quota. The directory is private to the
+//! account that serves (mode 0700, [`private_dir`]) and every file in it is created 0600: a snapshot is model state computed
+//! from a client's prompt, and no other account on the host may read it. The quota is `--prefix-cache-mib` when the operator passed it, else
 //! `min(free_disk_bytes / 4, 64 GiB)`. Writes and reads stream through one reusable staging buffer
 //! ([`SPILL_STAGING_BYTES`], 64 MiB); every block of the payload is checksummed in the header
 //! (FNV-1a 64-bit), and a read verifies every block — a missing or corrupted file is an error the caller turns into a cache
@@ -40,7 +42,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 /// The magic of a spill snapshot file.
@@ -124,6 +126,30 @@ fn open_flags(io: SpillIo) -> i32 {
     }
 }
 
+/// The mode of the spill directory and of every file in it: the owner only.
+pub const DIR_MODE: u32 = 0o700;
+pub const FILE_MODE: u32 = 0o600;
+
+/// Makes `dir` a directory only this account can enter: created 0700 with its missing parents, and one that is already there
+/// (an earlier build made it with the process umask) is tightened to 0700. Refused: a path that is a symbolic link or not a
+/// directory, and a directory another account owns, since its owner could read or replace what is written into it.
+pub fn private_dir(dir: &Path) -> io::Result<()> {
+    fs::DirBuilder::new().recursive(true).mode(DIR_MODE).create(dir)?;
+    let meta = fs::symlink_metadata(dir)?;
+    if !meta.file_type().is_dir() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "the spill directory is a link or not a directory"));
+    }
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    if meta.uid() != me {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "the spill directory belongs to another account"));
+    }
+    if meta.mode() & 0o7777 != DIR_MODE {
+        fs::set_permissions(dir, fs::Permissions::from_mode(DIR_MODE))?;
+    }
+    Ok(())
+}
+
 /// Whether `dir`'s filesystem takes an aligned `O_DIRECT` write (tmpfs, for one, refuses the open). Linux only.
 #[cfg(target_os = "linux")]
 pub fn direct_supported(dir: &Path) -> bool {
@@ -132,6 +158,7 @@ pub fn direct_supported(dir: &Path) -> bool {
         .write(true)
         .create(true)
         .truncate(true)
+        .mode(FILE_MODE)
         .custom_flags(libc::O_DIRECT)
         .open(&probe)
         .and_then(|mut f| f.write_all(&Staging::new(DIRECT_ALIGN)))
@@ -167,10 +194,8 @@ impl SpillConfig {
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
         let dir = base.join("rexl3").join("prefix").join(namespace_hex);
-        if fs::create_dir_all(&dir).is_err() {
-            return None;
-        }
-        if !dir.is_dir() {
+        if let Err(e) = private_dir(&dir) {
+            eprintln!("rexl3 level=warn event=ling31_spill_dir_refused reason=\"{e}\"");
             return None;
         }
         let quota_bytes = match explicit_quota_mib {
@@ -331,11 +356,23 @@ pub struct SpillStore {
     last_path: PathBuf,
 }
 
+/// A store that goes away takes its snapshots with it: they are of no use to the next boot (which purges them anyway) and
+/// they are a client's data at rest. A process that is killed or aborts does not run this; the next boot's purge covers it.
+impl Drop for SpillStore {
+    fn drop(&mut self) {
+        if let Some(w) = self.writer.take() {
+            drop(w.file);
+        }
+        self.reader = None;
+        let _ = self.purge();
+    }
+}
+
 impl SpillStore {
     /// Open the store: create the directory and purge every snapshot file in it (a boot). A fresh store is empty. Its files use
     /// direct I/O when the staging size is aligned and the directory's filesystem takes `O_DIRECT`, else the page cache.
     pub fn open(cfg: SpillConfig) -> Result<Self, SpillError> {
-        fs::create_dir_all(&cfg.dir)?;
+        private_dir(&cfg.dir)?;
         let io = if cfg.staging_bytes > 0 && cfg.staging_bytes % DIRECT_ALIGN == 0 && direct_supported(&cfg.dir) {
             SpillIo::Direct
         } else {
@@ -347,7 +384,7 @@ impl SpillStore {
     /// [`Self::open`] with the I/O mode named. [`SpillIo::Direct`] needs a [`DIRECT_ALIGN`]-multiple staging size and a
     /// filesystem that takes `O_DIRECT`, else the open fails.
     pub fn open_io(cfg: SpillConfig, io: SpillIo) -> Result<Self, SpillError> {
-        fs::create_dir_all(&cfg.dir)?;
+        private_dir(&cfg.dir)?;
         if io == SpillIo::Direct {
             if cfg.staging_bytes == 0 || cfg.staging_bytes % DIRECT_ALIGN != 0 {
                 return Err(SpillError::Corrupt(format!(
@@ -452,8 +489,13 @@ impl SpillStore {
         let need = 88 + (payload_len.div_ceil(self.cfg.staging_bytes as u64) as usize) * 8;
         let header_len = if self.io == SpillIo::Direct { align_up(need) } else { need };
         let path = self.path_of(id);
-        let mut file =
-            OpenOptions::new().write(true).create(true).truncate(true).custom_flags(open_flags(self.io)).open(&path)?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(FILE_MODE)
+            .custom_flags(open_flags(self.io))
+            .open(&path)?;
         let mut hdr = Staging::new(header_len);
         hdr[..8].copy_from_slice(&MAGIC);
         hdr[8..12].copy_from_slice(&VERSION.to_le_bytes());
@@ -840,6 +882,72 @@ mod tests {
             p.extend_from_slice(&v.to_le_bytes());
         }
         p
+    }
+
+    fn mode_of(p: &Path) -> u32 {
+        fs::metadata(p).unwrap().mode() & 0o7777
+    }
+
+    #[test]
+    fn the_directory_and_every_snapshot_are_private_to_the_owner() {
+        let dir = test_dir("private");
+        remove_dir(&dir);
+        // a directory an earlier build left behind, open to everyone, with a stale snapshot in it
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
+        fs::write(dir.join(format!("{:016x}.{EXT}", 9)), b"stale").unwrap();
+        let mut st = SpillStore::open_at(dir.clone(), 1 << 30, 64 << 10).unwrap();
+        assert_eq!(mode_of(&dir), DIR_MODE, "an existing directory is tightened");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0, "the stale snapshot is purged at open");
+        let p = payload();
+        st.start_write(1, M, p.len() as u64).unwrap();
+        assert_eq!(mode_of(&dir.join(format!("{:016x}.{EXT}", 1))), FILE_MODE, "private from the moment it is created");
+        st.push_bytes(&p).unwrap();
+        st.finish_write().unwrap();
+        let path = st.last_path().to_path_buf();
+        assert_eq!(mode_of(&path), FILE_MODE);
+        // a fresh directory, parents included, is made private too
+        let nested = dir.join("a").join("b");
+        private_dir(&nested).unwrap();
+        assert_eq!((mode_of(&dir.join("a")), mode_of(&nested)), (DIR_MODE, DIR_MODE));
+        drop(st);
+        remove_dir(&dir);
+    }
+
+    #[test]
+    fn a_store_that_is_dropped_removes_its_snapshots_and_nothing_else() {
+        let dir = test_dir("drop-purge");
+        remove_dir(&dir);
+        let mut st = SpillStore::open_at(dir.clone(), 1 << 30, 64 << 10).unwrap();
+        let p = payload();
+        for id in [1u64, 2] {
+            st.start_write(id, M, p.len() as u64).unwrap();
+            st.push_bytes(&p).unwrap();
+            st.finish_write().unwrap();
+        }
+        // a third capture is still being written when the store goes away
+        st.start_write(3, M, p.len() as u64).unwrap();
+        st.push_bytes(&p[..100]).unwrap();
+        fs::write(dir.join("notes.txt"), b"not ours").unwrap();
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 4);
+        drop(st);
+        let left: Vec<_> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, ["notes.txt"], "every snapshot is gone, a file that is not a snapshot stays");
+        remove_dir(&dir);
+    }
+
+    #[test]
+    fn a_directory_that_is_a_link_or_a_file_is_refused() {
+        let base = test_dir("refused");
+        remove_dir(&base);
+        fs::create_dir_all(base.join("real")).unwrap();
+        std::os::unix::fs::symlink(base.join("real"), base.join("link")).unwrap();
+        fs::write(base.join("file"), b"x").unwrap();
+        assert!(private_dir(&base.join("link")).is_err(), "a symbolic link to a directory");
+        assert!(private_dir(&base.join("file")).is_err(), "a regular file");
+        assert!(SpillStore::open_at(base.join("link"), 1 << 30, 64 << 10).is_err());
+        assert!(fs::read_dir(base.join("real")).unwrap().next().is_none(), "nothing was written through the link");
+        remove_dir(&base);
     }
 
     #[test]

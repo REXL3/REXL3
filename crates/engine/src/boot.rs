@@ -10,6 +10,16 @@ thread_local! { static CANCEL: std::cell::RefCell<Option<Arc<AtomicBool>>> = con
 /// Typed cooperative stop, NOT an engine panic. Only raised at quiescent safe boundaries.
 #[derive(Debug)]
 pub struct Cancelled;
+/// A boot the engine refused by name (a memory plan that does not fit, an unvalidated pack, a pack the loader refuses), NOT an engine
+/// panic. Raised by [`refuse`] from the engine builder after the caller has printed its `error: cannot start the engine: ...` line; the
+/// runtime reports it as a refused boot (`event=engine_failed panicked=false boot_refused=true`) and the process exits 101 as before.
+#[derive(Debug)]
+pub struct Refused(pub String);
+/// End the engine build with [`Refused`]. `resume_unwind` does not run the panic hook, so a refusal prints no `thread ... panicked at`
+/// text and no backtrace note: the reason is printed once by the caller and once on the fatal lines.
+pub fn refuse(reason: impl Into<String>) -> ! {
+    std::panic::resume_unwind(Box::new(Refused(reason.into())))
+}
 pub fn install_cancel(flag: Arc<AtomicBool>) {
     CANCEL.with(|c| *c.borrow_mut() = Some(flag));
 }

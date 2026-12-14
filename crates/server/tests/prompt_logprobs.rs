@@ -85,14 +85,57 @@ fn appending_a_token_adds_one_entry_and_changes_none_before_it() {
     assert!((b[8]["logprob"].as_f64().unwrap() - want).abs() < 1e-5);
 }
 
-/// A model family whose engine reads out only the prompt's last row answers `prompt_logprobs` (and `logprobs`, which requests
-/// it) with a 400 that names it, not a 500 after scoring the whole prompt; its plain completions are unaffected.
+/// `logprobs` and `top_logprobs` are the OpenAI names for the log-probabilities of GENERATED tokens, which this server does not
+/// serve. Alone, they are refused by name with a pointer to `prompt_logprobs`: an OpenAI client that sets `logprobs: 5` must not get
+/// an empty completion with a prompt readout in place of the text it asked for. With an explicit `prompt_logprobs` they are
+/// tolerated (the readout's `k` is `prompt_logprobs`), and the neutral values change nothing.
+#[test]
+fn logprobs_without_an_explicit_prompt_logprobs_is_refused_by_name() {
+    let s = start(Opts::default());
+    let ids = [5u32, 6, 7, 8];
+    for (field, v) in [("logprobs", json!(true)), ("logprobs", json!(1)), ("logprobs", json!(5)), ("top_logprobs", json!(3))] {
+        let mut body = json!({"model": "mock", "prompt": ids, "max_tokens": 4});
+        body[field] = v.clone();
+        let r = post(&s, body);
+        assert_eq!(r.status, 400, "{field}={v}: {}", r.body);
+        let e = &r.json()["error"];
+        assert_eq!(e["param"], field, "{field}={v}: {}", r.body);
+        assert!(e["message"].as_str().unwrap().contains("prompt_logprobs"), "{field}={v}: {}", r.body);
+    }
+    // an explicit prompt_logprobs is the readout, whatever the OpenAI fields beside it say
+    let r = post(
+        &s,
+        json!({"model": "mock", "prompt": ids, "max_tokens": 4, "prompt_logprobs": 2, "logprobs": true, "top_logprobs": 5}),
+    );
+    assert_eq!(r.status, 200, "{}", r.body);
+    let v = r.json();
+    assert_eq!(v["prompt_logprobs"].as_array().unwrap().len(), ids.len());
+    assert_eq!(v["prompt_logprobs"][1]["top_ids"].as_array().unwrap().len(), 2, "k is prompt_logprobs: {}", r.body);
+    assert_eq!(v["prompt_logprobs"], readout(&s, &ids, 2)["prompt_logprobs"]);
+    // the neutral values are a plain completion: text is generated, no readout
+    for neutral in [json!({"logprobs": false}), json!({"logprobs": 0}), json!({"logprobs": null}), json!({"top_logprobs": 0})] {
+        let mut body = json!({"model": "mock", "prompt": ids, "max_tokens": 4, "temperature": 0.0});
+        body.as_object_mut().unwrap().extend(neutral.as_object().unwrap().clone());
+        let r = post(&s, body);
+        assert_eq!(r.status, 200, "{neutral}: {}", r.body);
+        let v = r.json();
+        assert!(v.get("prompt_logprobs").is_none(), "{neutral}: {}", r.body);
+        assert!(v["usage"]["completion_tokens"].as_u64().unwrap() > 0, "{neutral}: {}", r.body);
+    }
+    // `false` is neutral for the OpenAI fields but not for `prompt_logprobs`, which takes a count and keeps refusing it
+    let r = post(&s, json!({"model": "mock", "prompt": ids, "max_tokens": 4, "prompt_logprobs": false}));
+    assert_eq!(r.status, 400, "prompt_logprobs=false: {}", r.body);
+    assert_eq!(r.json()["error"]["param"], "prompt_logprobs", "{}", r.body);
+}
+
+/// A model family whose engine reads out only the prompt's last row answers `prompt_logprobs` with a 400 that names it, not a
+/// 500 after scoring the whole prompt; its plain completions are unaffected.
 #[test]
 fn a_family_without_the_full_readout_refuses_prompt_logprobs_with_a_400() {
     let mut o = Opts::default();
     o.mock.last_row_only = true;
     let s = start(o);
-    for ask in [json!({"prompt_logprobs": 1}), json!({"logprobs": true}), json!({"top_logprobs": 2})] {
+    for ask in [json!({"prompt_logprobs": 1}), json!({"prompt_logprobs": 2, "logprobs": true})] {
         let mut body = json!({"model": "mock", "prompt": [5, 6, 7, 8], "max_tokens": 1});
         body.as_object_mut().unwrap().extend(ask.as_object().unwrap().clone());
         let r = post(&s, body);

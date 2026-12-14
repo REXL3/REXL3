@@ -96,6 +96,9 @@ pub struct Opts {
     /// Declare `kv_tokens` as the pool (`Admission::with_kv_tokens`), as a memory plan does for the real engines. Off by default: most tests
     /// state a byte capacity only, and `lifecycle.rs` relies on that to reach the engine's own `NeverFits` refusal.
     pub pool: bool,
+    /// The window the engine's memory plan granted (`Admission::with_max_context`), below `max_model_len` when a boot-to-fit boot reduced
+    /// it (`plan::fit_window`); `None`: the engine declares no window of its own.
+    pub engine_window: Option<usize>,
     pub queue_depth: usize,
     pub queue_timeout: Duration,
     pub request_timeout: Duration,
@@ -116,8 +119,17 @@ pub struct Opts {
     pub default_thinking: gb_server::reasoning_controls::DefaultThinking,
     /// `--reasoning-unverified`.
     pub reasoning_unverified: bool,
+    /// Serve behind `gb_server::access::guard` with this policy, as `rexl3-serve` does; `None` serves the bare router.
+    pub host_policy: Option<gb_server::access::HostPolicy>,
+    /// The API key of `--api-key-file` (served behind `gb_server::access::guard`, with `host_policy` or the default one).
+    pub api_key: Option<gb_server::access::ApiKey>,
     /// Build the engine with this instead of the CPU mock (a scripted engine that answers chosen ids, for instance).
     pub engine: Option<Arc<dyn Fn() -> Box<dyn ServeEngine> + Send + Sync>>,
+    /// The profile's per-mode sampling defaults (`--sampling-defaults`); a penalty default also makes the boot require penalties, as
+    /// `rexl3-serve` does.
+    pub sampling_defaults: Option<gb_server::api::ModeDefaults>,
+    /// Return without waiting for the engine to turn ready (a test of a refused boot reads `Server::fatal` instead).
+    pub boot_may_fail: bool,
 }
 
 impl Default for Opts {
@@ -130,6 +142,7 @@ impl Default for Opts {
             max_model_len: 4096,
             kv_tokens: 1 << 20,
             pool: false,
+            engine_window: None,
             queue_depth: 64,
             queue_timeout: Duration::from_secs(30),
             request_timeout: Duration::from_secs(1800),
@@ -149,7 +162,11 @@ impl Default for Opts {
             format: None,
             default_thinking: Default::default(),
             reasoning_unverified: false,
+            host_policy: None,
+            api_key: None,
             engine: None,
+            sampling_defaults: None,
+            boot_may_fail: false,
         }
     }
 }
@@ -206,10 +223,15 @@ pub fn start(o: Opts) -> Server {
         unready_after: o.unready_after,
         exit_after: o.exit_after,
         on_fatal: Arc::new(move |info| hook.lock().unwrap().push(info.clone())),
+        require_penalties: o
+            .sampling_defaults
+            .as_ref()
+            .filter(|d| d.has_penalty())
+            .map(|_| "--sampling-defaults (test) sets a sampling penalty default".to_string()),
         ..RuntimeConfig::default()
     };
     let cache_enabled = o.prefix_cache_enabled;
-    let (slots, mock, kv_tokens, pool) = (o.slots, o.mock.clone(), o.kv_tokens as u64, o.pool);
+    let (slots, mock, kv_tokens, pool, engine_window) = (o.slots, o.mock.clone(), o.kv_tokens as u64, o.pool, o.engine_window);
     let custom = o.engine.clone();
     let (handle, th) = spawn_with(
         Box::new(move || {
@@ -224,6 +246,10 @@ pub fn start(o: Opts) -> Server {
                 ..Default::default()
             });
             let admission = Admission::new(kv_tokens * 1024 + slots as u64 * (1 << 20), 0, mm, slots).unwrap();
+            let admission = match engine_window {
+                Some(w) => admission.with_max_context(w as u64),
+                None => admission,
+            };
             let engine = Engine::new(
                 mock.build(vocab, slots),
                 if pool { admission.with_kv_tokens(kv_tokens) } else { admission },
@@ -246,12 +272,13 @@ pub fn start(o: Opts) -> Server {
     let reasoning_caps =
         Arc::new(gb_server::reasoning_caps::ReasoningSupport::for_format(&*format, &tok, o.reasoning_unverified));
     let reply_stop = gb_server::http::reply_stop_set(&tok, &*format);
+    let defaults = GenDefaults::from_dir(&d).with_mode(o.sampling_defaults.clone());
     let state = Arc::new(AppState {
         handle,
         tok,
         format,
         reply_stop,
-        defaults: GenDefaults::from_dir(&d),
+        defaults,
         model_name: "mock".into(),
         model_aliases: o.model_aliases.clone(),
         request_budget: gb_server::budget::RequestBudget::new(o.request_limits.clone()).unwrap(),
@@ -267,16 +294,24 @@ pub fn start(o: Opts) -> Server {
                 pp: Arc::new(gb_vision::Preprocessing::qwen38()),
                 gate: gb_server::preparation::PreparationGate::new(Default::default()).unwrap(),
                 ingress: gb_server::vision_ingress::HttpsIngress::new(Default::default()).unwrap(),
+                cache: Default::default(),
             })
         }),
     });
     let rt = tokio::runtime::Runtime::new().unwrap();
     let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
     let port = listener.local_addr().unwrap().port();
-    let app = router(state.clone());
+    let app = match (o.host_policy.clone(), o.api_key.clone()) {
+        (None, None) => router(state.clone()),
+        (hosts, key) => {
+            gb_server::access::guard(router(state.clone()), gb_server::access::Access { hosts: hosts.unwrap_or_default(), key })
+        }
+    };
     rt.spawn(async move { axum::serve(listener, app).await.unwrap() });
     let s = Server { port, state, fatal, engine_thread: Some(th), _rt: rt };
-    s.wait(Duration::from_secs(10), "the engine to be ready", |s| s.state.handle.metrics.ready());
+    if !o.boot_may_fail {
+        s.wait(Duration::from_secs(10), "the engine to be ready", |s| s.state.handle.metrics.ready());
+    }
     s
 }
 
@@ -297,7 +332,7 @@ impl Reply {
     }
 }
 
-fn parse_reply(raw: &[u8]) -> Reply {
+pub fn parse_reply(raw: &[u8]) -> Reply {
     let text = String::from_utf8_lossy(raw).to_string();
     let (head, rest) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
     let mut lines = head.lines();
@@ -328,7 +363,7 @@ pub fn dechunk(mut s: &str) -> String {
 fn request_text(method: &str, path: &str, body: Option<&Value>) -> String {
     let b = body.map(|b| b.to_string()).unwrap_or_default();
     format!(
-        "{method} {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{b}",
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{b}",
         b.len()
     )
 }
@@ -346,7 +381,7 @@ pub fn http_timeout(port: u16, method: &str, path: &str, body: Option<&Value>, t
 /// One request with exactly the bytes and headers given (no `Content-Type` unless `headers` names one): for what a JSON client cannot send,
 /// a body that is not JSON, no content type, a `Content-Length` the body does not match.
 pub fn raw(port: u16, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8], timeout: Duration) -> Reply {
-    let mut head = format!("{method} {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n");
+    let mut head = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
     for (k, v) in headers {
         head.push_str(&format!("{k}: {v}\r\n"));
     }

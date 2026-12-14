@@ -162,6 +162,53 @@ fn actual_prefill_counts_cached_and_cancelled_work_not_admitted_prompt() {
     assert_eq!(value(&text, "rexl3_kv_pool_tokens_used"), 0.0);
 }
 
+/// The KV page gauges follow the share of the pool the admitted sequences reserve, and a request the pool cannot take beside the
+/// running one is deferred for want of KV memory: `rexl3_admission_kv_wait_total` counts those passes.
+#[test]
+fn kv_pages_track_the_reserved_share_and_a_kv_full_deferral_is_counted() {
+    let s = start(Opts {
+        pool: true,
+        slots: 2,
+        kv_tokens: 4096,
+        mock: MockOptions { vocab: 4096, step_ms: 5, ..Default::default() },
+        ..Default::default()
+    });
+    s.wait(Duration::from_secs(5), "the first capacity snapshot", |s| {
+        s.handle().metrics.observability.capacity.lock().unwrap().is_some()
+    });
+    let idle = scrape(s.port);
+    assert_eq!(value(&idle, "rexl3_kv_cache_pages_total"), 16.0);
+    assert_eq!(value(&idle, "rexl3_kv_cache_pages_free"), value(&idle, "rexl3_kv_cache_pages_total"));
+    assert_eq!(value(&idle, "rexl3_kv_cache_usage_ratio"), 0.0);
+    assert_eq!(value(&idle, "rexl3_admission_kv_wait_total"), 0.0);
+
+    // 10 + 1000 tokens reserved: 4 of the pool's 16 pages
+    let long = Conn::post(s.port, "/v1/completions", &completion_body(&[5; 10], 1000, true));
+    s.wait(Duration::from_secs(5), "the long request's reservation", |s| {
+        s.handle().metrics.observability.capacity.lock().unwrap().is_some_and(|(used, _)| used == 1010)
+    });
+    let busy = scrape(s.port);
+    assert_eq!(value(&busy, "rexl3_kv_cache_pages_free"), 12.0);
+    assert!(value(&busy, "rexl3_kv_cache_usage_ratio") > 0.0);
+    assert_eq!(value(&busy, "rexl3_kv_cache_usage_ratio"), 0.25);
+
+    // 3,504 tokens fit the pool alone but not beside the 1,010 reserved: the admission is deferred for want of KV memory
+    let mut waiting = Conn::post(s.port, "/v1/completions", &completion_body(&[5; 3500], 4, true));
+    s.wait(Duration::from_secs(5), "a KV-full deferral", |s| s.metric(|m| &m.observability.kv_waits) > 0);
+    let deferred = scrape(s.port);
+    assert!(value(&deferred, "rexl3_admission_kv_wait_total") >= 1.0);
+    assert_eq!(value(&deferred, "rexl3_kv_cache_pages_free"), 12.0, "the deferred prompt reserves nothing");
+
+    // the long request's client leaves: its reservation returns, and the deferred prompt is admitted and finishes
+    drop(long);
+    s.wait(Duration::from_secs(5), "the long request cancelled", |s| s.metric(|m| &m.cancelled) > 0);
+    assert!(waiting.read_until(Duration::from_secs(10), |t| t.contains("[DONE]")), "the deferred prompt was never admitted");
+    s.wait(Duration::from_secs(5), "every reservation released", |s| {
+        s.handle().metrics.observability.capacity.lock().unwrap().is_some_and(|(used, _)| used == 0)
+    });
+    assert_eq!(value(&scrape(s.port), "rexl3_kv_cache_pages_free"), 16.0);
+}
+
 #[test]
 fn undeclared_kv_capacity_is_absent_not_fake_zero() {
     let s = start(Opts { pool: false, ..Default::default() });

@@ -305,7 +305,7 @@ const PLE_SLOTS: [&str; 6] =
 /// The n-gram `head_bias` (f16 `[heads, ROW]`) the PLE stage adds to every gathered row, as the table read it from the
 /// sidecar file, checked against the stage width the config asks for.
 fn ple_head_bias<'t>(table: &'t NgramTable, cfg: &FlashNextConfig) -> Result<&'t [u16], ModelError> {
-    let width = table.heads * gb_cuda::ple::ROW;
+    let width = table.heads * cfg.geom().map_err(ModelError::Config)?.ple_row;
     if width != cfg.ple_embed_dim {
         return Err(ModelError::Config(format!("n-gram table width {width} != ple_embed_dim {}", cfg.ple_embed_dim)));
     }
@@ -529,8 +529,13 @@ impl FlashNextWeights {
         ctx.finish()?;
         w.init_ptr_tables()?;
         if let Some(p) = &w.ple {
-            super::ngram::warm_preflight(warm, Some(&p.table))
-                .map_err(|e| ModelError::Config(format!("n-gram warm failed: {e}")))?;
+            if cfg.member == super::config::Member::Qwen4Moe {
+                // this member's table warm (up to 38 GiB) runs behind readiness: see `ngram::warm_background` for the measurement
+                super::ngram::warm_background(warm, Some(&p.table));
+            } else {
+                super::ngram::warm_preflight(warm, Some(&p.table))
+                    .map_err(|e| ModelError::Config(format!("n-gram warm failed: {e}")))?;
+            }
         }
         Ok(w)
     }

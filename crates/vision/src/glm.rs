@@ -662,9 +662,7 @@ pub(crate) mod reference {
         out
     }
 
-    fn fnv(h: u64, bytes: &[u8]) -> u64 {
-        bytes.iter().fold(h, |h, &b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3))
-    }
+    use crate::key::fnv1a64_update as fnv;
 
     pub(crate) fn preprocess_f32(p: &GlmPreprocessing, img: &Rgb) -> Result<(Vec<f32>, Geometry), VisionError> {
         let (canvas, g) = canvas_rgb(p, img)?;

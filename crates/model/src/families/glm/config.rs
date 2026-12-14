@@ -29,6 +29,11 @@ pub struct MlaConfig {
     pub v_head_dim: usize,
 }
 
+/// The one attention shape the MLA kernels are compiled for: heads, latent width (`kv_lora_rank`), `qk_nope_head_dim` and
+/// `v_head_dim` (`gb_cuda::mla::{N_HEADS, LATENT_DIM, NOPE_DIM}`; the kernels read keys and values at the same width).
+pub const MLA_KERNEL_SHAPE: [usize; 4] =
+    [gb_cuda::mla::N_HEADS, gb_cuda::mla::LATENT_DIM, gb_cuda::mla::NOPE_DIM, gb_cuda::mla::NOPE_DIM];
+
 impl MlaConfig {
     pub fn qk_head_dim(&self) -> usize {
         self.qk_nope_head_dim + self.qk_rope_head_dim
@@ -497,6 +502,19 @@ impl GlmConfig {
                 "config.json: `text_config.num_key_value_heads` must equal `num_attention_heads` (MLA caches one latent)".into(),
             );
         }
+        // The attention kernels are compiled for one shape (`gb_cuda::mla`): another one with the same tensor sizes would
+        // reach them and panic or be read with the wrong strides, so it is refused here with both shapes.
+        let found = [mla.heads, mla.kv_lora_rank, mla.qk_nope_head_dim, mla.v_head_dim];
+        if found != MLA_KERNEL_SHAPE {
+            let show = |v: [usize; 4]| {
+                format!("num_attention_heads={}, kv_lora_rank={}, qk_nope_head_dim={}, v_head_dim={}", v[0], v[1], v[2], v[3])
+            };
+            return Err(format!(
+                "config.json: the `text_config` attention shape is {}; the attention kernels are built for {} only",
+                show(found),
+                show(MLA_KERNEL_SHAPE)
+            ));
+        }
 
         // ---- the indexer
         expect_true(t, tp, "index_kpool_compress")?;
@@ -877,6 +895,37 @@ mod tests {
         let mut v = real_json();
         edit(&mut v);
         GlmConfig::from_json(&v).unwrap_err()
+    }
+
+    #[test]
+    fn an_attention_shape_the_kernels_are_not_built_for_is_refused_with_both_shapes() {
+        // the fixture's own shape is the kernels' shape
+        let c = real();
+        assert_eq!([c.mla.heads, c.mla.kv_lora_rank, c.mla.qk_nope_head_dim, c.mla.v_head_dim], MLA_KERNEL_SHAPE);
+        assert_eq!(MLA_KERNEL_SHAPE, [64, 512, 256, 256]);
+        let supported = "built for num_attention_heads=64, kv_lora_rank=512, qk_nope_head_dim=256, v_head_dim=256 only";
+        // each field alone, the other checks of the parser kept satisfied
+        let e = err_with(|v| {
+            v["text_config"]["num_attention_heads"] = json!(32);
+            v["text_config"]["num_key_value_heads"] = json!(32);
+        });
+        assert!(e.contains("attention shape is num_attention_heads=32, kv_lora_rank=512") && e.contains(supported), "{e}");
+        let e = err_with(|v| v["text_config"]["kv_lora_rank"] = json!(256));
+        assert!(e.contains("kv_lora_rank=256") && e.contains(supported), "{e}");
+        let e = err_with(|v| v["text_config"]["v_head_dim"] = json!(128));
+        assert!(e.contains("v_head_dim=128") && e.contains(supported), "{e}");
+        let e = err_with(|v| {
+            v["text_config"]["qk_nope_head_dim"] = json!(192);
+            v["text_config"]["qk_head_dim"] = json!(192);
+        });
+        assert!(e.contains("qk_nope_head_dim=192, v_head_dim=256") && e.contains(supported), "{e}");
+        // the same total kv_b rows a head (192 + 320 = 512) as the supported shape: sizes alone would not catch it
+        let e = err_with(|v| {
+            v["text_config"]["qk_nope_head_dim"] = json!(192);
+            v["text_config"]["qk_head_dim"] = json!(192);
+            v["text_config"]["v_head_dim"] = json!(320);
+        });
+        assert!(e.contains("qk_nope_head_dim=192, v_head_dim=320") && e.contains(supported), "{e}");
     }
 
     #[test]

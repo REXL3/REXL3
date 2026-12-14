@@ -169,7 +169,7 @@ fn the_cache_is_planned_allocated_and_priced() {
         (st.snapshot_slots, st.page_blocks, st.bytes_budget),
         (cache.snapshot_slots as u64, cache.page_blocks as u64, cache.bytes())
     );
-    let caps = rig.eng.backend.prefix_caps().unwrap();
+    let caps = rig.eng.backend.prefix_store().caps().unwrap();
     assert_eq!(caps.budget, cache);
     assert_eq!(
         caps.namespace,
@@ -656,7 +656,7 @@ fn the_coopmk_prefill_arm_restores_exactly_too() {
     let _arm = EnvGuard::set("REXL3_MINICPM_PREFILL_MOE", "coopmk");
     let Some(mut rig) = Rig::load(3, 4096, 1024, 4) else { return };
     assert!(!rig.eng.backend.m.prefill_moe_grouped());
-    let ns = rig.eng.backend.prefix_caps().unwrap().namespace;
+    let ns = rig.eng.backend.prefix_store().caps().unwrap().namespace;
     assert_eq!(
         ns,
         prefix::namespace_of(

@@ -144,6 +144,8 @@ impl<B: Backend> Engine<B> {
             passed: 0,
             full_row: true,
             budget: None,
+            constraint: None,
+            penalties: None,
         });
         Ok(id)
     }

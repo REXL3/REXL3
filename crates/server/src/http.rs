@@ -87,6 +87,8 @@ pub struct VisionHandle {
     pub pp: Arc<dyn gb_vision::preprocessor::ImagePreprocessor>,
     pub gate: Arc<crate::preparation::PreparationGate>,
     pub ingress: Arc<crate::vision_ingress::HttpsIngress>,
+    /// The encodings of the images this server has seen (`vision_cache`); off when its budget is zero.
+    pub cache: Arc<crate::vision_cache::VisionFeatureCache>,
 }
 
 impl Default for VisionHandle {
@@ -97,6 +99,7 @@ impl Default for VisionHandle {
             pp: Arc::new(gb_vision::Preprocessing::qwen38()),
             gate: crate::preparation::PreparationGate::new(Default::default()).expect("valid preparation defaults"),
             ingress: crate::vision_ingress::HttpsIngress::new(Default::default()).expect("valid ingress defaults"),
+            cache: Default::default(),
         }
     }
 }
@@ -142,7 +145,15 @@ impl axum::extract::FromRequest<Arc<AppState>> for ApiJson {
         raw.grow_to(declared.unwrap_or(0)).map_err(err)?;
         let mut bytes: Vec<u8> = Vec::new();
         let mut stream = req.into_body().into_data_stream();
-        while let Some(chunk) = stream.next().await {
+        // a body that stalls or trickles gives its reservation back (`budget::BodyClock`); `raw` is dropped with the early return
+        let mut clock = crate::budget::BodyClock::new(Instant::now(), limits.body_read_timeout);
+        loop {
+            let chunk = match tokio::time::timeout_at(clock.wait_until(bytes.len()).into(), stream.next()).await {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => break,
+                Err(_) => return Err(err(crate::budget::body_too_slow(limits.body_read_timeout))),
+            };
+            clock.progress(Instant::now());
             let chunk = chunk.map_err(|_| err(ApiError::bad("the request body could not be read")))?;
             let next = bytes.len().checked_add(chunk.len()).filter(|n| *n <= limits.body_bytes).ok_or_else(|| {
                 err(too_large(format!("the request body is too large (the limit is {} MiB)", limits.body_bytes >> 20)))
@@ -221,7 +232,7 @@ async fn deadline_layer(
         }
         Err(_) => {
             hook(&SeqError { kind: FailKind::RequestTimeout, message: "the end-to-end request deadline expired".into() });
-            err(ApiError::status(504, "request_timeout", "the end-to-end request deadline expired"))
+            err(ApiError::status(504, "request_timeout", "the end-to-end request deadline expired").with_code("request_timeout"))
         }
     }
 }
@@ -429,7 +440,22 @@ async fn models(State(s): State<Arc<AppState>>) -> Json<Value> {
         "draft_validated": gb_engine::boot::facts().into_iter().find(|(n, _)| *n == "draft_validated").map(|(_, v)| v),
         // what reasoning/thinking controls the model offers (docs/REASONING_CAPABILITIES.md)
         "reasoning": s.reasoning_caps.exposure(s.default_thinking),
+        // the response_format types chat completions serve (`structured`)
+        "response_format": ["text", "json_object", "json_schema"],
+        // the sampling fields this server applies; the penalties only when the backend reads full logits rows back
+        "sampling": sampling_fields(s.handle.metrics.penalties_applied()),
+        // what a request that sends no sampling field gets, per reply kind, and the model card the profile's defaults come from
+        "sampling_defaults": s.defaults.effective(),
     }]}))
+}
+
+/// The sampling request fields a server applies (`/v1/models` `sampling`): the keyed sampler's always, the penalties when `penalties`.
+pub fn sampling_fields(penalties: bool) -> Vec<&'static str> {
+    let mut f = vec!["temperature", "top_p", "top_k", "min_p", "seed"];
+    if penalties {
+        f.extend(["presence_penalty", "frequency_penalty", "repetition_penalty", "logit_bias"]);
+    }
+    f
 }
 
 /// The `system_fingerprint` every response carries (see [`crate::build_info::BuildInfo::fingerprint`]).
@@ -638,11 +664,11 @@ async fn metrics(State(s): State<Arc<AppState>>) -> String {
     );
     // KV usage/capacity are emitted together from one declared engine snapshot by observability::render.
     // Do not independently render boot facts here: engine boot racing this scrape could duplicate the family.
-    // the vLLM-style label r0b0bench's NIAH lane reads to size its haystacks: what one prompt can really be, so it is the effective limit
+    // the vLLM-style label a client reads to size its prompts: what one prompt can really be, so it is the effective limit
     put(
         "rexl3_cache_config_info",
         "gauge",
-        "The per-request limit as a kv_cache_size_tokens label (read by r0b0bench) and the configured window; always 1.",
+        "The per-request limit as a kv_cache_size_tokens label and the configured window; always 1.",
         &[(format!("{{kv_cache_size_tokens=\"{limit}\",configured_max_model_len=\"{}\"}}", s.max_model_len), "1".into())],
     );
     if let Some(v) = &s.vision {
@@ -693,6 +719,7 @@ async fn metrics(State(s): State<Arc<AppState>>) -> String {
                 ("{result=\"bad_type\"}".into(), g(&v.ingress.bad_type).to_string()),
             ],
         );
+        out.push_str(&crate::observability::render_vision_cache(&v.cache));
     }
     if let Ok(spec) = m.spec.lock() {
         out.push_str(&crate::spec_metrics::render(&spec));
@@ -703,11 +730,28 @@ async fn metrics(State(s): State<Arc<AppState>>) -> String {
     if let Some(g) = m.graphs.lock().ok().and_then(|g| *g) {
         out.push_str(&crate::graph_metrics::render(&g));
     }
+    if let Some(p) = m.penalties.lock().ok().and_then(|p| *p) {
+        out.push_str(&penalty_metrics(&p));
+    }
     if let Some(g) = gb_model::tp_status::snapshot() {
         out.push_str(&crate::tp_metrics::render(&g, gb_model::tp_status::groups_lost()));
     }
     m.observability.render(&mut out);
     out
+}
+
+/// `/metrics` text for the sampling penalties (emitted only once a penalised row was sampled, so traffic without penalties serves the text
+/// it served before): penalised rows, and the rows whose candidate cut could not be proven exact and were recomputed from the full logits
+/// row.
+pub fn penalty_metrics(p: &gb_engine::PenaltyStats) -> String {
+    format!(
+        "# HELP rexl3_penalty_rows_total Rows sampled with sampling penalties.\n# TYPE rexl3_penalty_rows_total counter\n\
+         rexl3_penalty_rows_total {}\n\
+         # HELP rexl3_penalty_full_row_fallbacks_total Penalised rows whose top candidates could not be proven to hold the answer, \
+         recomputed exactly from the full logits row.\n# TYPE rexl3_penalty_full_row_fallbacks_total counter\n\
+         rexl3_penalty_full_row_fallbacks_total {}\n",
+        p.rows, p.fallbacks
+    )
 }
 
 /// What the generation task sends to the response writer.
@@ -813,6 +857,165 @@ impl StopMatcher {
     }
 }
 
+/// The decoded text one reply may produce before the request is ended as backpressure.
+const REPLY_TEXT_BUDGET: usize = 8 << 20;
+
+/// Why a reply ended before the engine's own end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ended {
+    /// A `stop` string matched.
+    StopString,
+    /// The tool-call block that ends the reply closed (a DSML calls block, or the first call under `parallel_tool_calls: false`).
+    ToolCalls,
+}
+
+/// What one engine message added to a reply.
+#[derive(Debug, Default)]
+struct RoundText {
+    reasoning: String,
+    content: String,
+    calls: Vec<crate::tools::ToolCall>,
+    /// The message's tokens that belong to the reply: all of them, unless the reply ended inside it.
+    kept: usize,
+    ended: Option<Ended>,
+}
+
+/// The text side of one reply: committed token ids in; reasoning, content and tool calls out; and the token counts the usage reports.
+///
+/// The engine sends a drafted round (several tokens verified at once) as one message, the serial path one token per message. The text
+/// must not depend on which: [`ReplyText::read`] walks a message token by token through the decoder, the reasoning splitter, the tool
+/// splitter and the stop matcher, and stops at the token that ends the reply. The tokens after it in the same message are not part of the
+/// reply: not shown, not counted in `completion_tokens` or `reasoning_tokens`, not returned as `token_ids` (REXL3/REXL3#196).
+struct ReplyText {
+    dec: StreamDecoder,
+    split: ReasoningSplitter,
+    thinking: ReasoningCount,
+    stop: StopMatcher,
+    tools: Option<crate::tools::ToolSplitter>,
+    /// A family that marks its reply structure with special tokens reads reasoning and content from the ids
+    /// (`ChatFormat::reply_reader`); it then takes the place of the decoder, the reasoning splitter and the reasoning count.
+    reader: Option<Box<dyn crate::chat_format::ReplyReader>>,
+    /// Structural control markers whose tokens may be marked `special: true` in a family's
+    /// tokenizer (e.g. Qwen4's `</think>`, `<tool_call>`, `</tool_call>`). When
+    /// `skip_special_tokens` strips such a token to `""`, feeding its marker text into the
+    /// reasoning/tool splitters lets them split cleanly without leaking the token into output.
+    reasoning_close_marker: Option<(u32, String)>,
+    tool_open_marker: Option<(u32, String)>,
+    tool_close_marker: Option<(u32, String)>,
+    /// Tool calls parsed so far.
+    calls: usize,
+    /// Tokens of the reply so far (what `completion_tokens` reports).
+    tokens: usize,
+    /// Decoded bytes so far (against [`REPLY_TEXT_BUDGET`]).
+    bytes: usize,
+}
+
+impl ReplyText {
+    /// Feed one engine message. `None`: the reply passed its text budget (the caller ends the request).
+    fn read(&mut self, tok: &Tok, ids: &[u32]) -> Option<RoundText> {
+        let mut round = RoundText::default();
+        for one in ids.chunks(1) {
+            round.kept += 1;
+            self.tokens += 1;
+            let split = match self.reader.as_mut() {
+                Some(r) => r.push(tok, one),
+                None => {
+                    self.thinking.push(one);
+                    let mut text = self.dec.push(tok, one);
+                    if text.is_empty() {
+                        let id = one[0];
+                        if self.split.in_reasoning() {
+                            if let Some((_, marker)) = self.reasoning_close_marker.as_ref().filter(|(cid, _)| *cid == id) {
+                                text.push_str(marker);
+                            }
+                        } else if self.tools.is_some() {
+                            if let Some((_, marker)) = self.tool_open_marker.as_ref().filter(|(oid, _)| *oid == id) {
+                                text.push_str(marker);
+                            } else if let Some((_, marker)) = self.tool_close_marker.as_ref().filter(|(cid, _)| *cid == id) {
+                                text.push_str(marker);
+                            }
+                        }
+                    }
+                    self.split.push(&text)
+                }
+            };
+            self.bytes = self.bytes.saturating_add(split.reasoning.len() + split.content.len());
+            if self.bytes > REPLY_TEXT_BUDGET {
+                return None;
+            }
+            round.ended = self.take_split(split, &mut round);
+            if round.ended.is_some() {
+                break;
+            }
+        }
+        Some(round)
+    }
+
+    /// The end of a reply the engine finished itself: what the decoder, the splitters and the stop matcher still hold.
+    fn finish(&mut self, tok: &Tok) -> RoundText {
+        let mut round = RoundText::default();
+        let split = match self.reader.as_mut() {
+            Some(r) => r.finish(tok),
+            None => {
+                let mut split = self.split.push(&self.dec.finish(tok));
+                let rest = self.split.finish();
+                split.reasoning.push_str(&rest.reasoning);
+                split.content.push_str(&rest.content);
+                split
+            }
+        };
+        round.reasoning = split.reasoning;
+        let (mut visible, mut calls) = self.tool_text(&split.content);
+        if let Some(t) = self.tools.as_mut() {
+            let (v, c) = t.finish();
+            visible.push_str(&v);
+            calls.extend(c);
+        }
+        self.calls += calls.len();
+        round.calls = calls;
+        let (shown, matched) = self.stop.push(&visible);
+        round.content = shown;
+        if matched {
+            round.ended = Some(Ended::StopString);
+        } else {
+            round.content.push_str(&self.stop.finish());
+        }
+        round
+    }
+
+    /// The reasoning tokens of the reply so far (`usage.completion_tokens_details.reasoning_tokens`).
+    fn reasoning_tokens(&self) -> usize {
+        self.reader.as_ref().map_or_else(|| self.thinking.tokens(), |r| r.reasoning_tokens())
+    }
+
+    /// One token's reasoning and content into `round`; whether it ended the reply.
+    fn take_split(&mut self, split: crate::reasoning::Split, round: &mut RoundText) -> Option<Ended> {
+        round.reasoning.push_str(&split.reasoning);
+        let (visible, calls) = self.tool_text(&split.content);
+        self.calls += calls.len();
+        round.calls.extend(calls);
+        let (shown, matched) = self.stop.push(&visible);
+        round.content.push_str(&shown);
+        if matched {
+            return Some(Ended::StopString);
+        }
+        if self.calls > 0 && self.tools.as_ref().is_some_and(|t| t.is_closed()) {
+            // the reply ends here, before the engine's own end: the text the stop matcher still holds back (in case it begins a stop
+            // string) is the end of the reply's text, not a match
+            round.content.push_str(&self.stop.finish());
+            return Some(Ended::ToolCalls);
+        }
+        None
+    }
+
+    fn tool_text(&mut self, content: &str) -> (String, Vec<crate::tools::ToolCall>) {
+        match self.tools.as_mut() {
+            Some(t) => t.push(content),
+            None => (content.to_string(), Vec::new()),
+        }
+    }
+}
+
 fn gib(bytes: u64) -> String {
     if bytes >= 1 << 30 {
         format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64)
@@ -870,7 +1073,9 @@ fn refusal_error(r: Refusal, max_model_len: usize) -> ApiError {
         Refusal::ShuttingDown => ApiError::status(503, "server_shutting_down", "the server is shutting down"),
         Refusal::EngineDown(m) => ApiError::status(503, "service_unavailable", format!("the engine has stopped: {m}")),
         Refusal::Rejected(e) => submit_error(e, max_model_len),
-        Refusal::RequestTimeout => ApiError::status(504, "request_timeout", "the request deadline expired before admission"),
+        Refusal::RequestTimeout => {
+            ApiError::status(504, "request_timeout", "the request deadline expired before admission").with_code("request_timeout")
+        }
         Refusal::DeadlineTooShort { floor, left } => ApiError::bad(format!(
                 "this prompt needs at least {:.0} s of prefill on this server and its deadline leaves {:.0} s (--request-timeout): shorten the \
                  prompt, or ask the operator for a longer --request-timeout",
@@ -904,6 +1109,9 @@ async fn start(
     tools: Option<crate::tools::ToolSchemas>,
     one_tool_call: bool,
     reasoning_budget: Option<gb_engine::ReasoningBudget>,
+    constraint: crate::runtime::SharedConstraint,
+    reader: Option<Box<dyn crate::chat_format::ReplyReader>>,
+    penalties: Option<gb_engine::Penalties>,
 ) -> Result<Started, ApiError> {
     let plen = prompt.len();
     if plen == 0 {
@@ -935,6 +1143,8 @@ async fn start(
         images,
         cache: p.prefix_cache,
         reasoning_budget,
+        constraint,
+        penalties,
     };
     let submit_at = std::time::Instant::now();
     s.handle.metrics.observability.preprocessing.record(submit_at.duration_since(arrival.0));
@@ -950,11 +1160,7 @@ async fn start(
     let want_ids = p.return_token_ids;
     let stall = s.handle.write_stall;
     tokio::spawn(async move {
-        let mut dec = StreamDecoder::new(skip);
-        let mut rs = ReasoningSplitter::with_close(starts_in_reasoning, reasoning_caps.close());
-        let mut thinking = ReasoningCount::new(starts_in_reasoning, reasoning_caps.close_id);
-        let mut stopper = StopMatcher::new(stops);
-        let mut tool_split = tools.map(|t| {
+        let tool_split = tools.map(|t| {
             let split = format.tool_splitter(t);
             if one_tool_call {
                 split.at_most_one_call()
@@ -962,9 +1168,30 @@ async fn start(
                 split
             }
         });
-        let mut n_calls = 0usize;
-        let mut n_tokens = 0usize;
-        let mut decoded_bytes = 0usize;
+        let tool_syntax = format.tool_syntax();
+        let reasoning_close_marker = reasoning_caps.close_id.map(|id| (id, reasoning_caps.close().to_string()));
+        let (tool_open_marker, tool_close_marker) = if tool_split.is_some() {
+            (
+                tok.token_to_id(tool_syntax.open).map(|id| (id, tool_syntax.open.to_string())),
+                tok.token_to_id(tool_syntax.close).map(|id| (id, tool_syntax.close.to_string())),
+            )
+        } else {
+            (None, None)
+        };
+        let mut reply = ReplyText {
+            dec: StreamDecoder::new(skip),
+            split: ReasoningSplitter::with_close(starts_in_reasoning, reasoning_caps.close()),
+            thinking: ReasoningCount::new(starts_in_reasoning, reasoning_caps.close_id),
+            stop: StopMatcher::new(stops),
+            tools: tool_split,
+            reader,
+            reasoning_close_marker,
+            tool_open_marker,
+            tool_close_marker,
+            calls: 0,
+            tokens: 0,
+            bytes: 0,
+        };
         let mut last_batch: Option<std::time::Instant> = None;
         let mut stopped_by_string = false;
         let mut info: Option<DoneInfo> = None;
@@ -995,50 +1222,24 @@ async fn start(
                         o.submit_ttft.record(now.duration_since(submit_at));
                     }
                     last_batch = Some(now);
-                    n_tokens += ids.len();
-                    thinking.push(&ids);
-                    let piece = dec.push(&tok, &ids);
-                    decoded_bytes = decoded_bytes.saturating_add(piece.len());
-                    if decoded_bytes > 8 << 20 {
+                    let Some(round) = reply.read(&tok, &ids) else {
                         handle.cancel(ticket);
                         otx.fail(SeqError {
                             kind: FailKind::Backpressure,
                             message: "the response text budget was exceeded".into(),
                         });
                         return;
-                    }
-                    let split = rs.push(&piece);
-                    let (visible, calls) = match tool_split.as_mut() {
-                        Some(t) => t.push(&split.content),
-                        None => (split.content, Vec::new()),
                     };
-                    n_calls += calls.len();
-                    let (mut content, hit) = stopper.push(&visible);
-                    // the first call under `parallel_tool_calls: false` ends the reply here: the text the stop matcher still holds
-                    // back (in case it begins a stop string) is the end of the reply's text, not a match
-                    if one_tool_call && !hit && n_calls > 0 && tool_split.as_ref().is_some_and(|t| t.is_closed()) {
-                        content.push_str(&stopper.finish());
-                    }
-                    let ids = if want_ids { ids } else { Vec::new() };
-                    // a closed DSML calls block ends the reply here (`dsml_done` below), before the engine's own end: the text the
-                    // stop matcher still holds back (in case it begins a stop string) is the end of the reply's text, not a match
-                    let content = if !hit && n_calls > 0 && tool_split.as_ref().is_some_and(|t| t.is_closed()) {
-                        content + &stopper.finish()
-                    } else {
-                        content
-                    };
-                    if (!split.reasoning.is_empty() || !content.is_empty() || !ids.is_empty() || !calls.is_empty())
-                        && otx
-                            .send_wait(Out::Text { reasoning: split.reasoning, content, ids, calls }, deadline, stall)
-                            .await
-                            .is_err()
+                    // only the round's tokens up to the one that ended the reply are the reply's
+                    let ids = if want_ids { ids[..round.kept].to_vec() } else { Vec::new() };
+                    let RoundText { reasoning, content, calls, ended, .. } = round;
+                    if (!reasoning.is_empty() || !content.is_empty() || !ids.is_empty() || !calls.is_empty())
+                        && otx.send_wait(Out::Text { reasoning, content, ids, calls }, deadline, stall).await.is_err()
                     {
                         handle.cancel(ticket); // the client left
                         return;
                     }
-                    // a closed DSML calls block, or the first call under `parallel_tool_calls: false`, ends the reply
-                    let dsml_done = tool_split.as_ref().is_some_and(|t| t.is_closed()) && n_calls > 0;
-                    if hit || dsml_done {
+                    if ended.is_some() {
                         stopped_by_string = true;
                         handle.cancel(ticket);
                         // The engine's Done arrives when it finishes the step it is on (cancel flushes an output). A fixed,
@@ -1064,37 +1265,16 @@ async fn start(
             }
         }
         if !stopped_by_string {
-            let tail = dec.finish(&tok);
-            let mut split = rs.push(&tail);
-            let fin = rs.finish();
-            split.reasoning.push_str(&fin.reasoning);
-            split.content.push_str(&fin.content);
-            let (mut visible, mut calls) = match tool_split.as_mut() {
-                Some(t) => t.push(&split.content),
-                None => (split.content, Vec::new()),
-            };
-            if let Some(t) = tool_split.as_mut() {
-                let (v, c) = t.finish();
-                visible.push_str(&v);
-                calls.extend(c);
-            }
-            n_calls += calls.len();
-            let (mut content, hit) = stopper.push(&visible);
-            if hit {
-                stopped_by_string = true;
-            } else {
-                content.push_str(&stopper.finish());
-            }
-            if (!split.reasoning.is_empty() || !content.is_empty() || !calls.is_empty())
-                && otx
-                    .send_wait(Out::Text { reasoning: split.reasoning, content, ids: Vec::new(), calls }, deadline, stall)
-                    .await
-                    .is_err()
+            let RoundText { reasoning, content, calls, ended, .. } = reply.finish(&tok);
+            stopped_by_string = ended.is_some();
+            if (!reasoning.is_empty() || !content.is_empty() || !calls.is_empty())
+                && otx.send_wait(Out::Text { reasoning, content, ids: Vec::new(), calls }, deadline, stall).await.is_err()
             {
                 handle.cancel(ticket);
                 return;
             }
         }
+        let (n_tokens, n_calls) = (reply.tokens, reply.calls);
         let (finish, error, d) = match info {
             Some(d) if stopped_by_string => {
                 (api::finish_with_calls("stop", n_calls), None, DoneInfo { finish: None, error: None, ..d })
@@ -1117,7 +1297,7 @@ async fn start(
                 DoneInfo { finish: None, error: None, rounds: 0, drafted: 0, accepted: 0, cached_tokens: 0 },
             ),
         };
-        let usage = api::usage_json(plen, n_tokens, d.drafted, d.accepted, d.rounds, d.cached_tokens, thinking.tokens());
+        let usage = api::usage_json(plen, n_tokens, d.drafted, d.accepted, d.rounds, d.cached_tokens, reply.reasoning_tokens());
         if otx.send_wait(Out::Done { finish, usage, error }, deadline, stall).await.is_err() {
             handle.cancel(ticket);
         } else {
@@ -1181,6 +1361,9 @@ fn chat_prompt(s: &AppState, body: &Value) -> Result<(Vec<u32>, bool), ApiError>
     }
     s.format.check_media(messages, s.vision.is_some())?;
     let kwargs = s.reasoning(body)?.kwargs;
+    if let Some(encoded) = s.format.encode_chat(&s.tok, messages, &kwargs, s.request_budget.limits.rendered_bytes) {
+        return encoded;
+    }
     let rendered = s.format.render_bounded(messages, &kwargs, s.request_budget.limits.rendered_bytes).map_err(|e| match e {
         TemplateError::Limit => crate::budget::too_large("rendered prompt byte limit exceeded"),
         TemplateError::Raised(m) => ApiError::bad(m),
@@ -1247,6 +1430,12 @@ async fn chat_prompt_mm(
         let (ids, reasoning) = prepare_text(s, body, lease, work).await?;
         return Ok((ids, reasoning, Vec::new()));
     }
+    // A request whose images the feature cache holds is answered under its URL-copy credit alone: no preparation bytes, no ViT scratch.
+    if v.cache.enabled() {
+        if let Some(done) = cached_images_prompt(s, v, body, lease.clone(), work, retained.unwrap()).await? {
+            return Ok(done);
+        }
+    }
     // Acquire before allocating URL copies/rendering/decoder input; waiting requests cannot allocate an uncharged ImageRef backlog.
     let permit =
         v.gate.acquire(crate::preparation::image_work_bytes(v.limits.max_tokens_per_image)?, retained.unwrap(), work).await?;
@@ -1260,6 +1449,8 @@ async fn chat_prompt_mm(
     let rt = tokio::runtime::Handle::current();
     let svc = v.slot.get().cloned().ok_or_else(|| ApiError::bad("the image encoder is not available on this server"))?;
     let (limits, pp) = (v.limits, v.pp.clone());
+    let cache = v.cache.clone();
+    let encoder = crate::vision_cache::encoder_identity(&*pp, limits.max_tokens_per_image, svc.max_tokens);
     // everything that changes what the model sees of an image is in the key: its resized pixels and size (`Preprocessed::pixel_hash`) and the
     // preprocessing's own identity (`ImagePreprocessor::id`, FNV-1a here)
     let pp_id = pp.id().bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
@@ -1301,14 +1492,20 @@ async fn chat_prompt_mm(
                     ));
                 }
                 work.check()?;
+                // The cache first: an image it holds is not decoded, preprocessed or encoded again.
+                let ck = crate::vision_cache::Key { content: crate::vision_cache::digest(&bytes), encoder };
+                if let Some(hit) = cache.get(&ck) {
+                    eprintln!("rexl3 event=image_cached message={} part={} tokens={}", r.message, r.part, hit.tokens);
+                    out.push((hit.encoded(), hit.image_key));
+                    continue;
+                }
                 let pre = crate::vision::prepare_bytes(r, &bytes, &limits, &*pp, Some(&work))?;
                 let t1 = std::time::Instant::now();
                 work.check()?;
-                let enc = svc
-                    .encode_checked(&pre, || {
-                        work.check().map_err(|_| gb_model::error::ModelError::Request("image work cancelled".into()))
-                    })
-                    .map_err(|e| work.check().err().unwrap_or_else(|| encode_error(r, e)))?;
+                let enc = crate::vision_cache::encode_relieving(&cache, &svc, &pre, &|| {
+                    work.check().map_err(|_| gb_model::error::ModelError::Request("image work cancelled".into()))
+                })
+                .map_err(|e| work.check().err().unwrap_or_else(|| encode_error(r, e)))?;
                 work.check()?;
                 gate.processed.fetch_add(1, Ordering::Relaxed);
                 eprintln!(
@@ -1322,6 +1519,7 @@ async fn chat_prompt_mm(
                 t1.elapsed().as_secs_f64() * 1e3
             );
                 let key = gb_sched::image_content_hash(pre.pixel_hash, pre.size.0 as u32, pre.size.1 as u32, pp_id);
+                cache.insert(ck, enc.tokens, enc.merged, enc.features.clone(), key);
                 out.push((enc, key));
             }
             Ok::<_, ApiError>((ids, in_reasoning, out))
@@ -1336,11 +1534,97 @@ async fn chat_prompt_mm(
         eprintln!("rexl3 level=error event=image_worker_join_error");
         ApiError::status(500, "server_error", "internal image preparation worker failed (InternalJoinError)")
     })??;
+    let (ids, images) = place_encoded(s, &ids, encoded)?;
+    Ok((ids, in_reasoning, images))
+}
+
+/// The prompt of a request whose every image the feature cache holds. `None` when one is missing, or when an image is not a `data:` URI
+/// or needs a check only the full path makes; the full path then encodes what it must and refuses what it must. Such a request takes
+/// the URL-copy credit it needs and no preparation byte credit, because a hit needs no decode, no preprocessing and no encoder scratch:
+/// it does not queue behind the images that do. Every limit it checks is the full path's own, so a request is refused by the same error
+/// whichever path it takes.
+async fn cached_images_prompt(
+    s: &Arc<AppState>,
+    v: &VisionHandle,
+    body: &Arc<Value>,
+    lease: Arc<crate::budget::RequestLease>,
+    work: &crate::preparation::RequestWork,
+    retained: usize,
+) -> Result<Option<(Vec<u32>, bool, Vec<gb_engine::ImageSpan>)>, ApiError> {
+    let Some(svc) = v.slot.get().cloned() else {
+        return Ok(None);
+    };
+    let permit = v.gate.acquire(0, retained, work).await?;
+    let state = s.clone();
+    let render_body = body.clone();
+    let work = work.clone();
+    let (cache, limits) = (v.cache.clone(), v.limits);
+    let encoder = crate::vision_cache::encoder_identity(&*v.pp, limits.max_tokens_per_image, svc.max_tokens);
+    let job = crate::preparation::PreparationJob::new((render_body, lease), permit);
+    let found = tokio::task::spawn_blocking(move || {
+        let (render_body, _lease) = job.inputs(); // the owners drop before the job's credits return
+        probe_cached(&state, render_body, &work, &cache, &limits, encoder)
+    })
+    .await
+    .map_err(|_| ApiError::status(500, "server_error", "internal image preparation worker failed (InternalJoinError)"))??;
+    match found {
+        Some((ids, in_reasoning, encoded)) => {
+            let (ids, images) = place_encoded(s, &ids, encoded)?;
+            Ok(Some((ids, in_reasoning, images)))
+        }
+        None => Ok(None),
+    }
+}
+
+/// The blocking half of [`cached_images_prompt`]: every image keyed by its raw bytes and looked up, all or nothing.
+fn probe_cached(
+    s: &AppState,
+    body: &Value,
+    work: &crate::preparation::RequestWork,
+    cache: &crate::vision_cache::VisionFeatureCache,
+    limits: &crate::vision::Limits,
+    encoder: u64,
+) -> Result<Option<(Vec<u32>, bool, Vec<(gb_model::serve::EncodedImage, u64)>)>, ApiError> {
+    work.check()?;
+    let messages = body.get("messages").unwrap_or(&Value::Null);
+    let refs = s.format.extract_images(messages, limits)?;
+    let max_url = limits.max_bytes.saturating_div(3).saturating_mul(4).saturating_add(64);
+    let mut keys = Vec::with_capacity(refs.len());
+    let mut total = 0usize;
+    for r in &refs {
+        work.check()?;
+        if !r.url.starts_with("data:") || r.url.len() > max_url {
+            return Ok(None);
+        }
+        let Ok(bytes) = gb_vision::decode::data_uri_bytes(&r.url) else {
+            return Ok(None);
+        };
+        total = total.saturating_add(bytes.len());
+        if bytes.len() > limits.max_bytes || total > limits.max_total_bytes {
+            return Ok(None);
+        }
+        keys.push(crate::vision_cache::Key { content: crate::vision_cache::digest(&bytes), encoder });
+    }
+    let Some(hits) = cache.get_all(&keys) else {
+        return Ok(None);
+    };
+    work.check()?;
+    let (ids, in_reasoning) = chat_prompt(s, body)?;
+    let encoded = hits.iter().map(|h| (h.encoded(), h.image_key)).collect();
+    Ok(Some((ids, in_reasoning, encoded)))
+}
+
+/// The engine's view of encoded images: each image's run of placeholder tokens in the prompt, with its features and prefix-cache key.
+fn place_encoded(
+    s: &AppState,
+    ids: &[u32],
+    encoded: Vec<(gb_model::serve::EncodedImage, u64)>,
+) -> Result<(Vec<u32>, Vec<gb_engine::ImageSpan>), ApiError> {
     let refs: Vec<crate::chat_format::EncodedRef<'_>> = encoded
         .iter()
         .map(|(e, _)| crate::chat_format::EncodedRef { tokens: e.tokens, merged: e.merged, features: &*e.features })
         .collect();
-    let (ids, placed) = s.format.place_images(&s.tok, &ids, &refs)?;
+    let (ids, placed) = s.format.place_images(&s.tok, ids, &refs)?;
     drop(refs);
     let images = placed
         .iter()
@@ -1353,7 +1637,7 @@ async fn chat_prompt_mm(
             key: key.max(1), // 0 is "unknown": a key that hashes to it still names this image
         })
         .collect();
-    Ok((ids, in_reasoning, images))
+    Ok((ids, images))
 }
 
 /// The prompt of a request with a video part (`ChatFormat::video`): the preparation gate is charged for the frames before any is copied, then
@@ -1374,7 +1658,8 @@ async fn video_prompt(
     let permit = v.gate.acquire(vf.work_bytes(&v.limits)?, retained, work).await?;
     work.check()?;
     let svc = v.slot.get().cloned().ok_or_else(|| ApiError::bad("the image encoder is not available on this server"))?;
-    let (state, work, ingress, gate, limits) = (s.clone(), work.clone(), v.ingress.clone(), v.gate.clone(), v.limits);
+    let (state, work, ingress, gate, limits, cache) =
+        (s.clone(), work.clone(), v.ingress.clone(), v.gate.clone(), v.limits, v.cache.clone());
     let rt = tokio::runtime::Handle::current();
     let job = crate::preparation::PreparationJob::new((body.clone(), lease), permit);
     tokio::task::spawn_blocking(move || {
@@ -1388,7 +1673,7 @@ async fn video_prompt(
             state.format.check_media(messages, state.vision.is_some())?;
             let kwargs = state.reasoning(body)?.kwargs;
             let vf = state.format.video().ok_or_else(|| ApiError::bad("video input is not enabled on this server"))?;
-            let encoder = crate::formats::nemotron_omni::prep::ServiceVideoEncoder::new(&svc, Some(&work));
+            let encoder = crate::formats::nemotron_omni::prep::ServiceVideoEncoder::new(&svc, &cache, Some(&work));
             let mut fetch = |r: &crate::vision::ImageRef| -> Result<Vec<u8>, ApiError> {
                 if r.url.starts_with("data:") {
                     crate::formats::nemotron_omni::prep::data_uri(r, &limits)
@@ -1402,7 +1687,17 @@ async fn video_prompt(
             let t0 = std::time::Instant::now();
             let ing = if vf.takes_frames() {
                 // a format whose video is frames through its image encoder (MiniCPM-V): the service, not a tubelet encoder
-                vf.ingest_frames(&state.tok, messages, &kwargs, &limits, budget.rendered_bytes, &svc, Some(&work), &mut fetch)?
+                vf.ingest_frames(
+                    &state.tok,
+                    messages,
+                    &kwargs,
+                    &limits,
+                    budget.rendered_bytes,
+                    &svc,
+                    &cache,
+                    Some(&work),
+                    &mut fetch,
+                )?
             } else {
                 vf.ingest(&state.tok, messages, &kwargs, &limits, budget.rendered_bytes, &encoder, Some(&work), &mut fetch)?
             };
@@ -1505,6 +1800,47 @@ fn with_note(mut response: Response, note: Option<String>) -> Response {
     response
 }
 
+/// The token rule of a chat request's `response_format` (`structured`): empty for text. Compiled here, before the request is queued, so
+/// a schema the grammar engine cannot take is a 400 that names it.
+fn structured_rule(
+    s: &AppState,
+    body: &Value,
+    in_reasoning: bool,
+    with_tools: bool,
+) -> Result<crate::runtime::SharedConstraint, ApiError> {
+    use crate::field_policy::bad;
+    use crate::structured::{GrammarRule, ResponseFormat};
+    let format = ResponseFormat::parse(body)?;
+    if matches!(format, ResponseFormat::Text) {
+        return Ok(Default::default());
+    }
+    if with_tools {
+        return Err(bad(
+            "response_format",
+            "response_format json_object or json_schema together with tools is not supported; send tool_choice \"none\" or no tools",
+        ));
+    }
+    let close = s.reasoning_caps.close_id;
+    if in_reasoning && close.is_none() {
+        return Err(bad(
+            "response_format",
+            "this model's reply starts in a reasoning block with no one-token close, so the structured part cannot be told apart; \
+             turn thinking off for this request",
+        ));
+    }
+    let env = s.tok.grammar_env().map_err(|e| ApiError::status(500, "server_error", format!("structured output: {e}")))?;
+    let counters = s.handle.metrics.observability.structured.clone();
+    let Some(matcher) = env.matcher_for(&format, close, "response_format", &counters)? else { return Ok(Default::default()) };
+    Ok(crate::runtime::SharedConstraint::new(Box::new(GrammarRule::new(
+        matcher,
+        &env,
+        in_reasoning,
+        close,
+        s.reply_stop.clone(),
+        counters,
+    ))))
+}
+
 async fn chat(
     State(s): State<Arc<AppState>>,
     Extension(RequestDeadline(deadline, failure_hook)): Extension<RequestDeadline>,
@@ -1518,7 +1854,7 @@ async fn chat(
         Ok(m) => m,
         Err(e) => return err(e),
     };
-    let p = match api::parse_params_with(body, &s.defaults, &s.reasoning_fields()) {
+    let mut p = match api::parse_params_with(body, &s.defaults, &s.reasoning_fields()) {
         Ok(p) => p,
         Err(e) => return err(e),
     };
@@ -1564,9 +1900,38 @@ async fn chat(
         Ok(_) => None,
         Err(e) => return err(e),
     };
+    // the reply's mode is known now: the profile's defaults for it fill the sampling and penalty fields the request left out
+    // (`--sampling-defaults`; the pack's generation_config.json and the built-in values where the profile states nothing)
+    if let Err(e) = p.for_reply(&s.defaults, in_reasoning) {
+        return err(e);
+    }
+    let penalties = match p.penalties.resolve(s.defaults.penalty_default(Some(in_reasoning))) {
+        Ok(x) => x,
+        Err(e) => return err(e),
+    };
     let tool_schemas = crate::tools::ToolSchemas::from_request(body);
+    // a grammar is compiled (and, on the first one, the tokenizer's grammar view built) on a blocking thread: it is CPU work of up to a second
+    let constraint = if body.get("response_format").is_some_and(|f| !f.is_null()) {
+        let (st, b, tools) = (s.clone(), body.clone(), tool_schemas.is_some());
+        match tokio::task::spawn_blocking(move || structured_rule(&st, &b, in_reasoning, tools)).await {
+            Ok(Ok(c)) => c,
+            Ok(Err(e)) => return err(e),
+            Err(e) => return err(ApiError::status(500, "server_error", format!("structured output: {e}"))),
+        }
+    } else {
+        Default::default()
+    };
     // already type-checked with the other fields (`field_policy::validate_fields_with`); absent or null means true
     let one_tool_call = !crate::field_policy::boolean(body, "parallel_tool_calls", true).unwrap_or(true);
+    // a family whose reply structure is in special tokens reads the chat reply from its ids (`ChatFormat::reply_reader`)
+    let reader = s.format.reply_reader(
+        &s.tok,
+        crate::chat_format::ReplyStart {
+            starts_in_reasoning: in_reasoning,
+            skip_special: p.skip_special,
+            tools: tool_schemas.is_some(),
+        },
+    );
     drop(request);
     drop(lease);
     let Started { mut rx, plen, guard, failure_hook } = match start(
@@ -1579,6 +1944,9 @@ async fn chat(
         tool_schemas,
         one_tool_call,
         reasoning_budget,
+        constraint,
+        reader,
+        penalties,
     )
     .await
     {
@@ -1977,6 +2345,11 @@ async fn completions(
     if p.prompt_logprobs > 0 {
         return prompt_logprobs(&s, ids, &model, p.prompt_logprobs, deadline, s.max_model_len).await;
     }
+    // plain completions have no reply mode to pick a profile default by: only the request's own penalty fields apply
+    let penalties = match p.penalties.resolve(s.defaults.penalty_default(None)) {
+        Ok(x) => x,
+        Err(e) => return err(e),
+    };
     let Started { mut rx, guard, failure_hook, .. } = match start(
         &s,
         (arrival, RequestDeadline(deadline, failure_hook)),
@@ -1987,6 +2360,10 @@ async fn completions(
         None,
         false,
         None,
+        Default::default(),
+        // a completion is the raw text: no reply reader
+        None,
+        penalties,
     )
     .await
     {
@@ -2071,6 +2448,10 @@ fn rand_id() -> u64 {
     let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
     t.wrapping_mul(0x9E3779B97F4A7C15) ^ N.fetch_add(1, Ordering::Relaxed)
 }
+
+#[cfg(test)]
+#[path = "../tests/http_unit/special_markers.rs"]
+mod special_markers;
 
 #[cfg(test)]
 mod tests {
@@ -2242,6 +2623,134 @@ mod tests {
         assert_eq!(handle.metrics.observability.sse[1].load(Ordering::Relaxed), 1);
         handle.shutdown();
         thread.join().unwrap();
+    }
+
+    fn mock_tok() -> Tok {
+        // a folder per call: tests run in parallel, and one copying the file while another reads it gives the reader an empty file
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("rexl3-reply-text-tok-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fx = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mock_model/tokenizer.json");
+        std::fs::copy(fx, dir.join("tokenizer.json")).unwrap();
+        Tok::from_dir(&dir).unwrap()
+    }
+
+    fn reply_text(stops: &[&str]) -> ReplyText {
+        ReplyText {
+            dec: StreamDecoder::new(true),
+            split: ReasoningSplitter::new(false),
+            thinking: ReasoningCount::new(false, None),
+            stop: StopMatcher::new(stops.iter().map(|s| s.to_string()).collect()),
+            tools: None,
+            reader: None,
+            reasoning_close_marker: None,
+            tool_open_marker: None,
+            tool_close_marker: None,
+            calls: 0,
+            tokens: 0,
+            bytes: 0,
+        }
+    }
+
+    /// (content, tokens kept, how it ended) of `ids` fed in messages of `round` tokens.
+    fn read_in_rounds(tok: &Tok, ids: &[u32], round: usize, stops: &[&str]) -> (String, usize, Option<Ended>) {
+        let mut r = reply_text(stops);
+        let mut content = String::new();
+        for m in ids.chunks(round) {
+            let t = r.read(tok, m).unwrap();
+            content.push_str(&t.content);
+            if t.ended.is_some() {
+                return (content, r.tokens, t.ended);
+            }
+        }
+        content.push_str(&r.finish(tok).content);
+        (content, r.tokens, None)
+    }
+
+    #[test]
+    fn a_reply_reads_the_same_whatever_the_round_size() {
+        let tok = mock_tok();
+        let ids = tok.encode("one two three STOP four five six seven eight").unwrap();
+        let through = (1..=ids.len()).find(|&n| tok.decode(&ids[..n], false).contains("STOP")).unwrap();
+        for round in [1, 2, 3, 5, 8, ids.len()] {
+            assert_eq!(
+                read_in_rounds(&tok, &ids, round, &["STOP"]),
+                ("one two three ".to_string(), through, Some(Ended::StopString)),
+                "rounds of {round}"
+            );
+            // without a stop the whole reply is read, and counted, however it is split
+            assert_eq!(read_in_rounds(&tok, &ids, round, &[]), (tok.decode(&ids, false), ids.len(), None), "rounds of {round}");
+        }
+    }
+
+    /// A reader of our own for the test: the decoded text up to the first `|` is reasoning (counted a token at a time), the rest content.
+    struct BarReader {
+        dec: StreamDecoder,
+        in_reasoning: bool,
+        reasoning: usize,
+    }
+
+    impl crate::chat_format::ReplyReader for BarReader {
+        fn push(&mut self, tok: &Tok, ids: &[u32]) -> crate::reasoning::Split {
+            let text = self.dec.push(tok, ids);
+            let mut split = crate::reasoning::Split { reasoning: String::new(), content: String::new() };
+            if self.in_reasoning {
+                self.reasoning += ids.len();
+            }
+            for ch in text.chars() {
+                if self.in_reasoning && ch == '|' {
+                    self.in_reasoning = false;
+                } else if self.in_reasoning {
+                    split.reasoning.push(ch);
+                } else {
+                    split.content.push(ch);
+                }
+            }
+            split
+        }
+        fn finish(&mut self, tok: &Tok) -> crate::reasoning::Split {
+            let tail = self.dec.finish(tok);
+            if self.in_reasoning {
+                crate::reasoning::Split { reasoning: tail, content: String::new() }
+            } else {
+                crate::reasoning::Split { reasoning: String::new(), content: tail }
+            }
+        }
+        fn reasoning_tokens(&self) -> usize {
+            self.reasoning
+        }
+    }
+
+    #[test]
+    fn a_reply_read_by_a_family_reader_reads_and_counts_the_same_whatever_the_round_size() {
+        let tok = mock_tok();
+        let ids = tok.encode("think more | one two STOP three four five").unwrap();
+        let through = (1..=ids.len()).find(|&n| tok.decode(&ids[..n], false).contains("STOP")).unwrap();
+        let mut want: Option<(String, String, usize, usize)> = None;
+        for round in [1, 2, 3, 5, 8, ids.len()] {
+            let mut r = reply_text(&["STOP"]);
+            r.reader = Some(Box::new(BarReader { dec: StreamDecoder::new(true), in_reasoning: true, reasoning: 0 }));
+            let (mut reasoning, mut content, mut ended) = (String::new(), String::new(), None);
+            for m in ids.chunks(round) {
+                let t = r.read(&tok, m).unwrap();
+                reasoning.push_str(&t.reasoning);
+                content.push_str(&t.content);
+                assert!(t.kept <= m.len());
+                if t.ended.is_some() {
+                    ended = t.ended;
+                    break;
+                }
+            }
+            assert_eq!(ended, Some(Ended::StopString), "rounds of {round}");
+            assert_eq!(r.tokens, through, "rounds of {round}: only the tokens up to the stop are the reply's");
+            let got = (reasoning, content, r.tokens, r.reasoning_tokens());
+            assert!(got.1.ends_with("two "), "{got:?}");
+            match &want {
+                None => want = Some(got),
+                Some(w) => assert_eq!(&got, w, "rounds of {round}"),
+            }
+        }
     }
 
     #[test]

@@ -227,14 +227,11 @@ impl ImagePreprocessor for Dsv4Preprocessing {
                 at += PATCH_K;
             }
         }
-        // FNV-1a over the canvas's RGB bytes and its size: equal for equal model inputs
-        let mut hash = 0xcbf2_9ce4_8422_2325u64;
-        for b in canvas.iter() {
-            hash = (hash ^ *b as u64).wrapping_mul(0x0100_0000_01b3);
-        }
+        // FNV-1a over the canvas's RGB bytes, then the size folded in by xor and a prime multiply: equal for equal model inputs
+        let mut hash = crate::key::fnv1a64_update(crate::key::FNV1A64_OFFSET, &canvas);
         for v in [w, h] {
             hash ^= v as u64;
-            hash = hash.wrapping_mul(0x0100_0000_01b3);
+            hash = hash.wrapping_mul(crate::key::FNV1A64_PRIME);
         }
         Ok(Preprocessed { size: p.canvas, grid: p.grid, patches, patch_dim: PATCH_K, pixel_hash: hash })
     }

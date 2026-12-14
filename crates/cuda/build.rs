@@ -52,6 +52,27 @@ pub fn initial_kernel_hash(arch: &str, flags: &[&str]) -> u64 {
     hash
 }
 
+/// Folds one file of `csrc/` (its name, then its bytes) into the kernel hash. Every file is folded, a `.cu` that other
+/// kernel sources `#include` as well, so a change to any of them changes the hash, the build stamp with it, and makes
+/// every object stale: an including file is never left compiled against the old text of what it includes.
+pub fn fold_kernel_source(hash: &mut u64, file_name: &str, bytes: &[u8]) {
+    fnv1a(hash, file_name.as_bytes());
+    fnv1a(hash, bytes);
+}
+
+/// The settings read through [`setting`]: each has a `REXL3_` and an old `GB_` spelling.
+pub const SETTINGS: &[&str] = &["CUDA_ARCH", "NO_CUDA"];
+
+/// The toolkit locations [`find_cuda`] reads.
+pub const CUDA_ROOT_ENV: &[&str] = &["CUDA_HOME", "CUDA_PATH"];
+
+/// Every environment variable this script reads to decide what it builds: Cargo reruns the script when one changes.
+pub fn rerun_env() -> Vec<String> {
+    let mut vars: Vec<String> = SETTINGS.iter().flat_map(|v| [format!("REXL3_{v}"), format!("GB_{v}")]).collect();
+    vars.extend(CUDA_ROOT_ENV.iter().map(|v| v.to_string()));
+    vars
+}
+
 /// The persisted identity that decides whether every object must be recompiled.
 pub fn kernel_build_stamp(arch: &str, flags: &[&str], nvcc_version: &str, kernel_hash: u64) -> String {
     format!("arch={arch}\nnvcc_flags={}\nnvcc_version={nvcc_version}\nkernel_hash={kernel_hash:016x}\n", flags.join(" "))
@@ -185,10 +206,8 @@ fn main() {
     println!("cargo:rerun-if-changed=csrc");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=kernel_build.rs");
-    println!("cargo:rerun-if-env-changed=CUDA_HOME");
-    for v in ["CUDA_ARCH", "NO_CUDA"] {
-        println!("cargo:rerun-if-env-changed=REXL3_{v}");
-        println!("cargo:rerun-if-env-changed=GB_{v}");
+    for v in rerun_env() {
+        println!("cargo:rerun-if-env-changed={v}");
     }
     println!("cargo::rustc-check-cfg=cfg(gb_no_cuda)");
     let Some(cuda) = find_cuda() else {
@@ -206,8 +225,7 @@ fn main() {
     let mut all: Vec<PathBuf> = fs::read_dir("csrc").expect("csrc").filter_map(|e| e.ok().map(|e| e.path())).collect();
     all.sort();
     for p in &all {
-        fnv1a(&mut hash, p.file_name().unwrap().to_string_lossy().as_bytes());
-        fnv1a(&mut hash, &fs::read(p).expect("read a kernel source"));
+        fold_kernel_source(&mut hash, &p.file_name().unwrap().to_string_lossy(), &fs::read(p).expect("read a kernel source"));
     }
     println!("cargo:rustc-env=REXL3_NVCC_VERSION={nvcc_version}");
     println!("cargo:rustc-env=REXL3_CUDA_ARCH={arch}");

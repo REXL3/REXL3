@@ -39,13 +39,13 @@ use crate::family::BuildCtx;
 use crate::hostmem;
 use crate::lockstep::{self, BootGate, FollowerConfig, FollowerExit, Rendezvous, TpTimeouts};
 use crate::pack::PackError;
-use crate::plan::{plan_memory_cached_windowed, plan_memory_pool_cached};
+use crate::plan::{plan_memory_cached_windowed, plan_memory_pool_cached, PlanError};
 use crate::serve::{gib, interactive_prefix_config_from_env, memory_options, ServeOptions, TpOptions};
 use gb_cuda::moe::ExpertOwnership;
 use gb_cuda::nccl::{NcclComm, NcclUniqueId};
 use gb_engine::{boot, Drafter, Engine, EngineConfig, NoDrafts, ServeEngine};
 use gb_exl3::checkpoint::Checkpoint;
-use gb_sched::{Admission, CostModel, ModelMemory};
+use gb_sched::{CostModel, ModelMemory};
 use gb_spec::CopyDrafter;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -439,7 +439,7 @@ pub struct RankPlan {
     pub own: Option<ExpertOwnership>,
     pub mo: ModelOptions,
     pub chunk: usize,
-    pub admission: Admission,
+    pub pools: gb_sched::Pools,
     pub weight_bytes: u64,
     /// Rank 0 serving images: the tower's weights and scratch, out of what the pool is planned from (0 on a follower).
     pub tower_bytes: u64,
@@ -479,14 +479,15 @@ pub fn plan_rank(o: &ServeOptions) -> Result<RankPlan, ModelError> {
     let t = std::time::Instant::now();
     let ck = gb_exl3::checkpoint::scan(&o.model_dir, false).map_err(|e| ModelError::Pack(PackError::Io(e.to_string())))?;
     let scan_s = t.elapsed().as_secs_f64();
-    let fingerprint = check_pack(&ck, super::engine::draft_check_of(o, &cfg)?.as_ref(), o.allow_unvalidated_pack)?;
+    let fingerprint = check_pack(&o.model_dir, &ck, super::engine::draft_check_of(o, &cfg)?.as_ref(), o.allow_unvalidated_pack)?;
     crate::shapes::check_driver(&gb_cuda::rt::versions()).map_err(ModelError::Config)?;
     gb_cuda::rt::init_context()?;
     let (cuda_free, _) = gb_cuda::rt::mem_info()?;
     let host = hostmem::MemInfo::read();
-    let free_now = hostmem::planning_free(cuda_free as u64, host.as_ref());
+    let integrated = hostmem::device_integrated();
+    let free_now = hostmem::planning_free_on(cuda_free as u64, host.as_ref(), integrated);
     // the rank's reading to the MiB and what the whole-GiB rounding leaves out of the plan (the single node prints `memory_view`)
-    eprintln!("{}", hostmem::memory_view_exact_line(cuda_free as u64, host.as_ref(), o.floor_bytes));
+    eprintln!("{}", hostmem::memory_view_exact_line_on(cuda_free as u64, host.as_ref(), o.floor_bytes, integrated));
     let own = rank_ownership(o, &cfg)?;
     let p = RankPlan { fingerprint, ..plan_from(o, cfg, ck, free_now, scan_s, own)? };
     if p.priced.total() > 0 {
@@ -667,8 +668,13 @@ fn plan_from_splits_with(
     let snapshot_bytes = super::prefix::snapshot_bytes(&cfg, mtp).map_err(ModelError::Config)?;
     // `--prefix-cache pool`: snapshot slots and no pages of their own on every rank (the entries keep the pool's idle pages)
     let plan = if o.prefix_pool {
-        // `REXL3_GLM_PLAN_PRICE_UNMODELLED=1`: the minimum snapshot slots, none bought from the spare
-        plan_memory_pool_cached(&profile, free, o.floor_bytes, o.slots, kv_cap, vision_reserve, snapshot_bytes, 0, o.max_model_len as u64, !price)
+        // one slot only, as `engine::plan_for_slots` (the one-slot graph budget prices this mode's graph caches)
+        if o.slots != 1 {
+            Err(PlanError::PoolCacheNeedsOneSlot { slots: o.slots })
+        } else {
+            // `REXL3_GLM_PLAN_PRICE_UNMODELLED=1`: the minimum snapshot slots, none bought from the spare
+            plan_memory_pool_cached(&profile, free, o.floor_bytes, o.slots, kv_cap, vision_reserve, snapshot_bytes, 0, o.max_model_len as u64, !price)
+        }
     } else {
         plan_memory_cached_windowed(
             &profile,
@@ -685,7 +691,7 @@ fn plan_from_splits_with(
     }
     .map_err(|e| ModelError::Config(format!("this rank cannot plan {} slots: {e} (free {:.1} GiB after the pack's {:.1} GiB and the vision tower's {:.2} GiB, vision reserve {:.2} GiB)", o.slots, gib(free), gib(weight_bytes), gib(tower_bytes), gib(vision_reserve))))?;
     let mm = ModelMemory::from_profile(&profile, 0, 0);
-    let admission = plan.admission(mm, o.slots, o.max_model_len).map_err(|e| ModelError::Config(e.to_string()))?;
+    let pools = plan.pools(mm, o.slots, o.max_model_len).map_err(|e| ModelError::Config(e.to_string()))?;
     // the pool holds the pages the cache may keep on top of the pages admission hands out
     let kv_blocks = plan.kv_blocks + plan.cache.page_blocks;
     let mo = ModelOptions { slots: o.slots, kv_blocks, max_context: o.max_model_len, layers: cfg.layers.len() };
@@ -701,7 +707,7 @@ fn plan_from_splits_with(
         own,
         mo,
         chunk,
-        admission,
+        pools,
         weight_bytes,
         tower_bytes,
         vision_reserve,
@@ -1121,7 +1127,7 @@ pub fn build_leader(
     }
     let own_budget =
         backend.spec.as_ref().is_some_and(|s| matches!(s.cfg.mode, gb_spec::SpecMode::Auto | gb_spec::SpecMode::Mtp));
-    let engine = engine_over_budget(backend, p.admission, o.drafting, own_budget);
+    let engine = engine_over_budget(backend, p.pools, o.drafting, own_budget);
     let engine = if p.cache.enabled() { engine.with_prefix_cache(interactive_prefix_config_from_env()?) } else { engine };
     // the encoder is published only now that the engine exists: a request that carries an image cannot arrive before
     if let Some(t) = tower {
@@ -1152,15 +1158,15 @@ fn load_leader_draft(o: &ServeOptions) -> Result<Option<super::engine::LoadedDra
 
 /// The engine over rank 0's backend: the single-node GLM engine's configuration (`engine::engine_over` without a backend drafter: the
 /// measured step table, and the engine's copy drafter per sequence when drafting is on).
-pub fn engine_over<B: gb_engine::Backend>(backend: B, admission: Admission, drafting: bool) -> Engine<B> {
-    engine_over_budget(backend, admission, drafting, false)
+pub fn engine_over<B: gb_engine::Backend>(backend: B, pools: gb_sched::Pools, drafting: bool) -> Engine<B> {
+    engine_over_budget(backend, pools, drafting, false)
 }
 
 /// [`engine_over`]; with `own_budget` (`--spec auto|mtp`: the arbiter or the fixed depth decides) the flat row budget of
 /// `engine::engine_over`, so the engine keeps every draft it is offered exactly as one node's does.
 pub fn engine_over_budget<B: gb_engine::Backend>(
     backend: B,
-    admission: Admission,
+    pools: gb_sched::Pools,
     drafting: bool,
     own_budget: bool,
 ) -> Engine<B> {
@@ -1174,7 +1180,13 @@ pub fn engine_over_budget<B: gb_engine::Backend>(
     } else {
         CostModel::from_table(STEP_MS.to_vec())
     };
-    Engine::new(backend, admission, EngineConfig { max_rows: WINDOW_ROWS, max_drafts: MAX_DRAFTS, cost, drafting }, make)
+    gb_engine::EngineBuilder::new(
+        backend,
+        pools,
+        EngineConfig { max_rows: WINDOW_ROWS, max_drafts: MAX_DRAFTS, cost, drafting },
+        make,
+    )
+    .build()
 }
 
 /// A follower (rank 1): checks, connects, plans as rank 0 does, gates, loads with rank 0's options, says Ready, replays.

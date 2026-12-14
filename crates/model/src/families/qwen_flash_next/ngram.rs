@@ -1,7 +1,8 @@
 //! Host n-gram sidecar reader and per-request token context.
 //!
-//! `NgramTable::open(dir, cfg)` mmaps only the n-gram safetensors file, validates its metadata,
-//! and keeps packed rows on the host; `gather(history, 2, output)` returns interleaved u16 words
+//! `NgramTable::open(dir, cfg)` mmaps only the n-gram safetensors file (the stored rows when the pack
+//! has them, `inventory::ngram_file`, else the coded table), validates its metadata,
+//! and keeps the rows on the host; `gather(history, 2, output)` returns interleaved u16 words
 //! for the PLE device decoder. `row_ids` is pure and shared by the oracle test. `warm` streams
 //! the whole file on a completion-tracked worker: readiness waits for its successful completion
 //! (`finish_warm` / `warm_preflight`) before serving, so cold mapped-table faults never hit the
@@ -16,6 +17,8 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
+/// Flash-Next's row width, for the tests (the table reads its own from the config: `FlashNextConfig::geom`).
+#[cfg(test)]
 const ROW: usize = 160;
 const RING: usize = 128;
 /// Bytes faulted per read of the warm worker: small enough that progress and cancellation stay
@@ -171,12 +174,63 @@ const READAHEAD_THREADS: usize = 8;
 /// Set while a read-ahead worker runs (one table a process).
 static READAHEAD_BUSY: AtomicBool = AtomicBool::new(false);
 
+/// Heads a gather keeps its row ids on the stack for. Every Flash-Next and Qwen4-MoE table has 16 (`(ngram_size - 1) * heads_per_ngram`); a
+/// wider table gets one buffer hoisted above the gather's loop, so it allocates once per gather, never per position.
+const STACK_HEADS: usize = 32;
+
+/// The shape of a stored table read from its shard headers, for a file whose metadata does not carry it: `(rows, shard_rows, row_dim)`.
+/// Shard 0's shape gives the shard rows and the width, and the rows of the consecutive `shard_<i>.weight` tensors give the table's. The
+/// caller checks every shard's extent against these counts, so a shard set that does not add up to them is refused there.
+fn stored_extent(head: &Value, prefix: &str) -> Result<(usize, usize, usize), String> {
+    let shape = |i: usize| -> Option<Vec<usize>> {
+        head.get(format!("{prefix}.shard_{i}.weight").as_str())?["shape"]
+            .as_array()?
+            .iter()
+            .map(|d| d.as_u64().map(|n| n as usize))
+            .collect()
+    };
+    let mut shards = Vec::new();
+    while let Some(s) = shape(shards.len()) {
+        shards.push(s);
+    }
+    let first = shards.first().filter(|s| s.len() == 2).ok_or("ngram stored rows: no shard_0.weight of [rows, row_dim]")?;
+    let rows = shards
+        .iter()
+        .try_fold(0usize, |acc, s| acc.checked_add(s.first().copied().unwrap_or(0)))
+        .ok_or("ngram stored rows: row count overflow")?;
+    Ok((rows, first[0], first[1]))
+}
+
+/// Writes one row's words into `dst` from `src`, its `2 * dst.len()` bytes as the file holds them (little-endian u16 words). On a
+/// little-endian target the bytes are the words' memory, so they are copied as they lie.
+#[cfg(target_endian = "little")]
+#[inline]
+fn copy_row_words(src: &[u8], dst: &mut [u16]) {
+    assert_eq!(src.len(), dst.len() * 2, "a row's bytes and words disagree");
+    // SAFETY: `dst` is `dst.len()` initialised u16 values, which are `2 * dst.len() == src.len()` bytes of writable memory (asserted
+    // above). `src` lies in the table's read-only mapping and `dst` is the caller's buffer, so the two cannot overlap. Every bit pattern is
+    // a valid u16, so the file's bytes are a valid value of `dst`.
+    unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().cast::<u8>(), src.len()) };
+}
+
+/// Writes one row's words into `dst` from `src` (little-endian u16 words) by decoding each word, on a big-endian target.
+#[cfg(not(target_endian = "little"))]
+#[inline]
+fn copy_row_words(src: &[u8], dst: &mut [u16]) {
+    assert_eq!(src.len(), dst.len() * 2, "a row's bytes and words disagree");
+    for (w, b) in dst.iter_mut().zip(src.chunks_exact(2)) {
+        *w = u16::from_le_bytes([b[0], b[1]]);
+    }
+}
+
 pub struct NgramTable {
     map: Mapped,
     path: PathBuf,
     base: usize,
     pub rows: usize,
+    /// Code bits of a row (1..=8), or `inventory::NGRAM_STORED_BITS` for stored rows.
     pub k: usize,
+    /// u16 words of one row as gathered: a scale and the codes, or a stored row's values.
     pub words: usize,
     pub heads: usize,
     pub heads_per_ngram: usize,
@@ -191,7 +245,7 @@ pub struct NgramTable {
 
 impl NgramTable {
     pub fn open(dir: &Path, cfg: &FlashNextConfig) -> Result<Self, String> {
-        let path = dir.join(inventory::NGRAM_FILE);
+        let path = dir.join(inventory::ngram_file(dir));
         let map = Mapped::open(&path)?;
         let bytes = map.bytes();
         let hlen = usize::try_from(u64::from_le_bytes(bytes[..8].try_into().unwrap())).map_err(|e| e.to_string())?;
@@ -201,22 +255,41 @@ impl NgramTable {
             .ok_or("ngram header exceeds file")?;
         let head: Value = serde_json::from_slice(&bytes[8..data]).map_err(|e| e.to_string())?;
         let meta = &head["__metadata__"];
-        if meta["format"] != "exl3_ngram_trellis" || meta["codebook"] != "mul1" {
+        // stored rows: the source table's bf16 values, gathered as they are (a row is `row_dim` words, no scale, no code). Two spellings of
+        // that format: `ngram_rows_bf16` (the file `tools/ngram_rows_pack.py` writes) and `qwen4_ngram_bf16` (a Qwen4 pack's own
+        // `ngram_embedding.safetensors`: the table as the source checkpoint holds it, with the hash parameters under its names).
+        let is_qwen4_bf16 = meta["format"].as_str() == Some("qwen4_ngram_bf16");
+        let stored = is_qwen4_bf16 || meta["format"].as_str() == Some("ngram_rows_bf16");
+        if !stored && (meta["format"] != "exl3_ngram_trellis" || meta["codebook"] != "mul1") {
             return Err("unsupported ngram format or codebook".into());
         }
         let number = |n: &str| -> Result<usize, String> {
             meta[n].as_str().ok_or_else(|| format!("metadata {n}"))?.parse().map_err(|_| format!("metadata {n}"))
         };
-        let (k, rows, shard_rows, dim) = (number("K")?, number("rows")?, number("shard_rows")?, number("row_dim")?);
-        if dim != ROW || !(1..=8).contains(&k) || shard_rows == 0 || rows == 0 || cfg.ngram_size != 3 {
+        let k = if stored { inventory::NGRAM_STORED_BITS } else { number("K")? };
+        let layer = cfg.ple_layer_ids.first().and_then(|&id| id.checked_sub(1)).ok_or("no valid PLE layer")?;
+        let stage = format!("model.language_model.layers.{layer}.ple.ple_embedding");
+        let prefix = format!("{stage}.ngram_embedding");
+        // For `qwen4_ngram_bf16` (or stored tables without metadata counts), derive exact `(rows, shard_rows, row_dim)` from shard
+        // headers (source shards are prime-padded per shard while metadata may record nominal counts). `ngram_rows_bf16` and coded
+        // tables keep strict metadata checking.
+        let (rows, shard_rows, dim) = if is_qwen4_bf16 || (stored && meta["rows"].is_null()) {
+            let (r, sr, d) = stored_extent(&head, &prefix)?;
+            if !meta["row_dim"].is_null() && number("row_dim")? != d {
+                return Err("unsupported ngram row geometry".into());
+            }
+            (r, sr, d)
+        } else {
+            (number("rows")?, number("shard_rows")?, number("row_dim")?)
+        };
+        let geom = cfg.geom()?;
+        if dim != geom.ple_row || !(stored || (1..=8).contains(&k)) || shard_rows == 0 || rows == 0 || cfg.ngram_size != 3 {
             return Err("unsupported ngram row geometry".into());
         }
-        let words = inventory::ngram_row_words(k);
-        let layer = cfg.ple_layer_ids.first().and_then(|&id| id.checked_sub(1)).ok_or("no valid PLE layer")?;
-        let prefix = format!("model.language_model.layers.{layer}.ple.ple_embedding.ngram_embedding");
-        let span = |name: &str, dtype: &str, shape: &[usize]| -> Result<std::ops::Range<usize>, String> {
-            let full = format!("{prefix}.{name}");
-            let t = head.get(&full).ok_or_else(|| format!("{full}: missing"))?;
+        let words = if stored { geom.ple_row } else { geom.ple_row_words(k) };
+        let (shard_suffix, shard_dtype) = if stored { ("weight", "BF16") } else { ("trellis", "I16") };
+        let span_named = |full: &str, dtype: &str, shape: &[usize]| -> Result<std::ops::Range<usize>, String> {
+            let t = head.get(full).ok_or_else(|| format!("{full}: missing"))?;
             if t["dtype"] != dtype
                 || t["shape"].as_array().is_none_or(|a| {
                     a.iter().map(Value::as_u64).collect::<Option<Vec<_>>>().as_deref()
@@ -234,25 +307,47 @@ impl NgramTable {
             }
             Ok(data + a as usize..data + b as usize)
         };
+        let span = |name: &str, dtype: &str, shape: &[usize]| span_named(&format!("{prefix}.{name}"), dtype, shape);
         let n_shards = rows.div_ceil(shard_rows);
-        let base = span("shard_0.trellis", "I16", &[rows.min(shard_rows), words])?.start;
+        let base = span(&format!("shard_0.{shard_suffix}"), shard_dtype, &[rows.min(shard_rows), words])?.start;
         for s in 0..n_shards {
-            let count = shard_rows.min(rows - s * shard_rows);
-            let range = span(&format!("shard_{s}.trellis"), "I16", &[count, words])?;
-            if range.start != base + s * shard_rows * words * 2 {
+            let used = s.checked_mul(shard_rows).ok_or("ngram shard row offset overflow")?;
+            let rem = rows.checked_sub(used).ok_or("ngram shard row count overflow")?;
+            let count = shard_rows.min(rem);
+            let range = span(&format!("shard_{s}.{shard_suffix}"), shard_dtype, &[count, words])?;
+            let expected = used
+                .checked_mul(words)
+                .and_then(|n| n.checked_mul(2))
+                .and_then(|n| base.checked_add(n))
+                .ok_or("ngram shard byte offset overflow")?;
+            if range.start != expected {
                 return Err(format!("shard_{s} is not contiguous"));
             }
         }
         let heads = (cfg.ngram_size - 1) * cfg.heads_per_ngram;
-        let parse_i64 = |n: &str, len: usize| -> Result<Vec<i64>, String> {
-            let range = span(n, "I64", &[len])?;
-            Ok(bytes[range].chunks_exact(8).map(|b| i64::from_le_bytes(b.try_into().unwrap())).collect())
+        // The hash parameters sit under the table's prefix. A stored table may instead keep the source checkpoint's names beside its stage
+        // (`<stage>.ngram_heads_offsets`, ...), read only when the renamed name is absent: a file that has both is read as it always was.
+        let param = |renamed: &str, source: &str, len: usize| -> Result<std::ops::Range<usize>, String> {
+            if stored && head.get(format!("{prefix}.{renamed}").as_str()).is_none() {
+                span_named(&format!("{stage}.{source}"), "I64", &[len])
+            } else {
+                span(renamed, "I64", &[len])
+            }
         };
-        let offsets = parse_i64("head_offsets", heads)?;
-        let sizes = parse_i64("head_vocab_sizes", heads)?;
-        let multipliers = parse_i64("layer_multipliers", cfg.ngram_size)?;
-        let bias = span("head_bias", "F16", &[heads, ROW])?;
-        let head_bias = bytes[bias].chunks_exact(2).map(|b| u16::from_le_bytes(b.try_into().unwrap())).collect();
+        let i64s = |range: std::ops::Range<usize>| -> Vec<i64> {
+            bytes[range].chunks_exact(8).map(|b| i64::from_le_bytes(b.try_into().unwrap())).collect()
+        };
+        let offsets = i64s(param("head_offsets", "ngram_heads_offsets", heads)?);
+        let sizes = i64s(param("head_vocab_sizes", "ngram_heads_vocab_sizes", heads)?);
+        let multipliers = i64s(param("layer_multipliers", "layer_multipliers", cfg.ngram_size)?);
+        // A stored table's bias may be absent: its rows are the table's own values, so the bias is the zero the stored-rows writer stores.
+        // A coded table's bias is a real per-head value and stays required.
+        let head_bias: Vec<u16> = if stored && head.get(format!("{prefix}.head_bias").as_str()).is_none() {
+            vec![0; heads * geom.ple_row]
+        } else {
+            let bias = span("head_bias", "F16", &[heads, geom.ple_row])?;
+            bytes[bias].chunks_exact(2).map(|b| u16::from_le_bytes(b.try_into().unwrap())).collect()
+        };
         for (j, (&offset, &size)) in offsets.iter().zip(&sizes).enumerate() {
             if offset < 0 || size <= 0 || offset.checked_add(size).is_none_or(|end| end as u64 > rows as u64) {
                 return Err(format!("head {j} outside the ngram table"));
@@ -363,20 +458,26 @@ impl NgramTable {
         std::hint::black_box(sink);
     }
 
-    /// The rows of positions `first..first + out.len() / (heads * words)` (after `ctx` context tokens of `history`) into `out`.
+    /// The rows of positions `first..first + out.len() / (heads * words)` (after `ctx` context tokens of `history`) into `out`. One buffer of
+    /// row ids serves the whole gather (on the stack for a table of up to [`STACK_HEADS`] heads), so no position allocates, and each row's
+    /// words go in through [`copy_row_words`].
     fn gather_rows(&self, history: &[u32], ctx: usize, first: usize, out: &mut [u16]) -> Result<(), String> {
         let all = self.map.bytes();
+        let row_bytes = self.words * 2;
+        let mut on_stack = [0i64; STACK_HEADS];
+        let mut hoisted = Vec::new();
+        let ids: &mut [i64] = if self.heads <= STACK_HEADS {
+            &mut on_stack[..self.heads]
+        } else {
+            hoisted.resize(self.heads, 0);
+            &mut hoisted[..]
+        };
         for (p, dst) in out.chunks_exact_mut(self.heads * self.words).enumerate() {
             let q = first + p + ctx;
-            let mut ids = vec![0; self.heads];
-            self.row_ids(history[q], history[q - 1], history[q - 2], &mut ids)?;
+            self.row_ids(history[q], history[q - 1], history[q - 2], ids)?;
             for (j, &id) in ids.iter().enumerate() {
-                let at = self.base + id as usize * self.words * 2;
-                for (w, b) in
-                    dst[j * self.words..(j + 1) * self.words].iter_mut().zip(all[at..at + self.words * 2].chunks_exact(2))
-                {
-                    *w = u16::from_le_bytes(b.try_into().unwrap());
-                }
+                let at = self.base + id as usize * row_bytes;
+                copy_row_words(&all[at..at + row_bytes], &mut dst[j * self.words..(j + 1) * self.words]);
             }
         }
         Ok(())
@@ -431,6 +532,33 @@ pub fn warm_preflight(warm: bool, table: Option<&Arc<NgramTable>>) -> Result<(),
     }
 }
 
+/// The warm that does not hold readiness: start the same completion-tracked worker and return at once; a reporter thread logs
+/// the outcome. The rows are served from the map while the worker runs, so the bits are those of a warmed table; what differs
+/// is where the first reads wait. Measured for Qwen4-35B-A3B's stored rows (38.15 GiB, one GB10, file not in the page cache):
+/// the preflight holds readiness for 37 s (ready at 40 s against 6 s), while serving unwarmed costs prefill nothing and decode
+/// of new text about 3.5 ms a token until its rows are resident. Off or no table bypasses outright, as in the preflight. A read
+/// failure is logged with the file's name and does not stop the server: the preflight is the form that refuses to serve.
+pub fn warm_background(warm: bool, table: Option<&Arc<NgramTable>>) -> Option<Arc<WarmHandle>> {
+    let handle = warm_if(warm, table?)?;
+    let start = std::time::Instant::now();
+    gb_engine::boot::mark("ngram_warm_started", None);
+    let h = Arc::clone(&handle);
+    std::thread::Builder::new()
+        .name("qwen-ngram-warm-report".into())
+        .spawn(move || match h.wait() {
+            Ok(()) => {
+                eprintln!(
+                    "rexl3 event=qwen_ngram_warm done bytes={} secs={:.3} background=1",
+                    h.bytes_read(),
+                    start.elapsed().as_secs_f64()
+                )
+            }
+            Err(e) => eprintln!("rexl3 level=error event=qwen_ngram_warm failed background=1 error=\"{e}\""),
+        })
+        .expect("spawn the n-gram warm reporter");
+    Some(handle)
+}
+
 /// Per-slot token ring. Rejected draft positions are replaced by the next store at the same indices.
 pub struct TokContext {
     ring: Vec<[u32; RING]>,
@@ -458,3 +586,269 @@ impl TokContext {
 #[cfg(test)]
 #[path = "ngram_tests.rs"]
 mod tests;
+
+/// The native-format tests: a table in the source checkpoint's spelling (BF16 shards, the hash parameters under the source names, no
+/// bias), the coded table's unchanged spelling and refusals, the gather against a word-by-word reference, and the stack buffer's fallback.
+#[cfg(test)]
+mod native_format_tests {
+    use super::*;
+    use crate::families::qwen4_moe::config::tests::real;
+    use std::io::Write;
+
+    /// The code bits of the coded fixture table.
+    const K: usize = 8;
+
+    /// The Qwen4-MoE text config: 16 heads of 128-wide stored rows, the geometry the source checkpoint's table has.
+    fn qwen4_cfg() -> FlashNextConfig {
+        real().text
+    }
+
+    /// The word of row `r` at position `w` in every fixture table: an arbitrary 16-bit pattern, NaN and infinity bit patterns among them.
+    /// A gather moves words and never decodes them, so the checks compare bits.
+    fn word(r: usize, w: usize) -> u16 {
+        ((r.wrapping_mul(40_503) ^ w.wrapping_mul(9_973) ^ 0x5a5a) & 0xffff) as u16
+    }
+
+    fn fresh_dir(tag: &str) -> PathBuf {
+        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = CALLS.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("rexl3-ngram-native-{tag}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// How a fixture table is spelled on disk.
+    #[derive(Clone, Copy, Default)]
+    struct Spell {
+        /// Coded (`I16` `trellis` shards, `exl3_ngram_trellis`) rather than stored (`BF16` `weight` shards).
+        coded: bool,
+        /// The hash parameters under the source checkpoint's names, beside the stage, rather than under the table's prefix.
+        source: bool,
+        /// A `head_bias` tensor of nonzero values.
+        bias: bool,
+        /// The metadata carries `rows`, `shard_rows` and `row_dim` (a coded table always does).
+        counts: bool,
+        /// A hash parameter the file leaves out, by its renamed or source name (`""`: none).
+        drop: &'static str,
+    }
+
+    /// Writes a `rows`-row table in `shard_rows`-row shards of `dim` words per stored row to `dir/ngram_embedding.safetensors`, spelled as
+    /// `spell` says, under the PLE layer of `cfg`. A coded row is `1 + dim * K / 16` words. Heads take the table's two halves (offset 0 or
+    /// `rows / 2`, size `rows / 2`), so every row id lands in the table, and a row's words are [`word`] of its global index.
+    fn write_table(dir: &Path, cfg: &FlashNextConfig, spell: Spell, rows: usize, shard_rows: usize, dim: usize) -> PathBuf {
+        let layer = cfg.ple_layer_ids.first().copied().unwrap() - 1;
+        let stage = format!("model.language_model.layers.{layer}.ple.ple_embedding");
+        let prefix = format!("{stage}.ngram_embedding");
+        let heads = (cfg.ngram_size - 1) * cfg.heads_per_ngram;
+        let words = if spell.coded { 1 + dim * K / 16 } else { dim };
+        let (shard, dtype) = if spell.coded { ("trellis", "I16") } else { ("weight", "BF16") };
+        let mut entries: Vec<(String, &str, Vec<usize>, Vec<u8>)> = Vec::new();
+        for i in 0..rows.div_ceil(shard_rows) {
+            let first = i * shard_rows;
+            let count = shard_rows.min(rows - first);
+            let bytes: Vec<u8> =
+                (first..first + count).flat_map(|g| (0..words).flat_map(move |w| word(g, w).to_le_bytes())).collect();
+            entries.push((format!("{prefix}.shard_{i}.{shard}"), dtype, vec![count, words], bytes));
+        }
+        let as_i64 = |v: &[i64]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let offsets: Vec<i64> = (0..heads).map(|j| if j % 2 == 0 { 0 } else { (rows / 2) as i64 }).collect();
+        let sizes = vec![(rows / 2) as i64; heads];
+        let params: [(&str, &str, Vec<i64>, usize); 3] = [
+            ("head_offsets", "ngram_heads_offsets", offsets, heads),
+            ("head_vocab_sizes", "ngram_heads_vocab_sizes", sizes, heads),
+            ("layer_multipliers", "layer_multipliers", vec![101, 1009, 10007], cfg.ngram_size),
+        ];
+        for (renamed, source, values, len) in params {
+            if spell.drop == renamed || spell.drop == source {
+                continue;
+            }
+            let name = if spell.source { format!("{stage}.{source}") } else { format!("{prefix}.{renamed}") };
+            entries.push((name, "I64", vec![len], as_i64(&values)));
+        }
+        if spell.bias {
+            let bias: Vec<u8> = (0..heads * dim).flat_map(|k| word(1 + k / dim, k % dim).to_le_bytes()).collect();
+            entries.push((format!("{prefix}.head_bias"), "F16", vec![heads, dim], bias));
+        }
+        let mut meta = serde_json::Map::new();
+        if spell.coded {
+            meta.insert("format".into(), "exl3_ngram_trellis".into());
+            meta.insert("codebook".into(), "mul1".into());
+            meta.insert("K".into(), K.to_string().into());
+        } else {
+            meta.insert("format".into(), (if spell.source { "qwen4_ngram_bf16" } else { "ngram_rows_bf16" }).into());
+        }
+        if spell.counts || spell.coded {
+            meta.insert("rows".into(), rows.to_string().into());
+            meta.insert("shard_rows".into(), shard_rows.to_string().into());
+            meta.insert("row_dim".into(), dim.to_string().into());
+        }
+        let mut root = serde_json::Map::new();
+        let mut data = Vec::new();
+        for (name, dtype, shape, bytes) in entries {
+            let at = data.len();
+            data.extend_from_slice(&bytes);
+            root.insert(name, serde_json::json!({"dtype": dtype, "shape": shape, "data_offsets": [at, data.len()]}));
+        }
+        root.insert("__metadata__".into(), serde_json::Value::Object(meta));
+        let header = serde_json::Value::Object(root).to_string();
+        let path = dir.join(inventory::NGRAM_FILE);
+        let mut file = std::fs::File::create(&path).unwrap();
+        file.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
+        file.write_all(header.as_bytes()).unwrap();
+        file.write_all(&data).unwrap();
+        path
+    }
+
+    /// `n` token ids spread over the vocabulary (the rows the gather reads land all over the table).
+    fn history(n: usize) -> Vec<u32> {
+        (0..n as u32).map(|i| i.wrapping_mul(2_654_435_761) % 151_000 + 3).collect()
+    }
+
+    /// The gather of `history` (two context tokens) equals the table's rows read one word at a time from the mapping, on one thread
+    /// (a short history) and on several (a long one), and is not all one value.
+    fn assert_gather_is_the_reference(t: &NgramTable, history: &[u32]) {
+        let ctx = 2;
+        let mut got = vec![0u16; (history.len() - ctx) * t.heads * t.words];
+        t.gather(history, ctx, &mut got).unwrap();
+        let all = t.map.bytes();
+        let mut want = Vec::with_capacity(got.len());
+        for q in ctx..history.len() {
+            let mut ids = vec![0i64; t.heads];
+            t.row_ids(history[q], history[q - 1], history[q - 2], &mut ids).unwrap();
+            for &id in &ids {
+                let at = t.base + id as usize * t.words * 2;
+                for w in 0..t.words {
+                    want.push(u16::from_le_bytes([all[at + 2 * w], all[at + 2 * w + 1]]));
+                }
+            }
+        }
+        assert_eq!(got, want, "the gather differs from the word-by-word reference");
+        assert!(want.iter().any(|&w| w != want[0]), "the rows read are all one value: the comparison is vacuous");
+    }
+
+    #[test]
+    fn a_stored_table_in_the_source_spelling_opens_without_a_bias_or_counts_and_gathers_exactly() {
+        let cfg = qwen4_cfg();
+        let dir = fresh_dir("source");
+        write_table(&dir, &cfg, Spell { source: true, ..Spell::default() }, 64, 16, 128);
+        let t = NgramTable::open(&dir, &cfg).unwrap();
+        assert_eq!((t.k, t.words, t.rows, t.heads), (inventory::NGRAM_STORED_BITS, 128, 64, 16));
+        assert_eq!(t.head_bias, vec![0u16; 16 * 128], "an absent bias reads as the zero the stored-rows writer stores");
+        assert_eq!(t.offsets[1], 32);
+        assert_gather_is_the_reference(&t, &history(102));
+        assert_gather_is_the_reference(&t, &history(12));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_stored_table_in_the_renamed_spelling_reads_its_bias_and_counts_from_its_metadata() {
+        let cfg = qwen4_cfg();
+        let dir = fresh_dir("renamed");
+        write_table(&dir, &cfg, Spell { bias: true, counts: true, ..Spell::default() }, 64, 16, 128);
+        let t = NgramTable::open(&dir, &cfg).unwrap();
+        assert_eq!((t.k, t.words, t.rows), (inventory::NGRAM_STORED_BITS, 128, 64));
+        assert_eq!((t.head_bias[0], t.head_bias[128 + 5]), (word(1, 0), word(2, 5)), "the bias the file holds is read");
+        assert_gather_is_the_reference(&t, &history(102));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_coded_table_keeps_its_renamed_spelling_and_its_required_bias() {
+        let cfg = qwen4_cfg();
+        let dir = fresh_dir("coded");
+        write_table(&dir, &cfg, Spell { coded: true, bias: true, ..Spell::default() }, 64, 16, 128);
+        let t = NgramTable::open(&dir, &cfg).unwrap();
+        assert_eq!((t.k, t.words), (K, 1 + 128 * K / 16));
+        assert_eq!(t.head_bias[128 + 5], word(2, 5));
+        assert_gather_is_the_reference(&t, &history(102));
+        // a coded table without its bias, or spelled the source checkpoint's way, is refused by name as it always was
+        let dir_nb = fresh_dir("coded-no-bias");
+        write_table(&dir_nb, &cfg, Spell { coded: true, ..Spell::default() }, 64, 16, 128);
+        assert!(NgramTable::open(&dir_nb, &cfg).err().expect("refused").contains("head_bias: missing"));
+        let dir_src = fresh_dir("coded-source");
+        write_table(&dir_src, &cfg, Spell { coded: true, source: true, bias: true, ..Spell::default() }, 64, 16, 128);
+        assert!(NgramTable::open(&dir_src, &cfg).err().expect("refused").contains("head_offsets: missing"));
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(dir_nb);
+        let _ = std::fs::remove_dir_all(dir_src);
+    }
+
+    #[test]
+    fn a_malformed_huge_shard_shape_is_refused_without_overflow_panic() {
+        let cfg = qwen4_cfg();
+        let dir = fresh_dir("huge-shape");
+        let prefix = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding";
+        let header = serde_json::json!({
+            "__metadata__": { "format": "qwen4_ngram_bf16" },
+            format!("{prefix}.shard_0.weight"): { "dtype": "BF16", "shape": [u64::MAX, 128], "data_offsets": [0, 256] },
+            format!("{prefix}.shard_1.weight"): { "dtype": "BF16", "shape": [1, 128], "data_offsets": [256, 512] },
+        });
+        let hbytes = serde_json::to_vec(&header).unwrap();
+        let mut raw = Vec::with_capacity(8 + hbytes.len() + 512);
+        raw.extend_from_slice(&(hbytes.len() as u64).to_le_bytes());
+        raw.extend_from_slice(&hbytes);
+        raw.resize(8 + hbytes.len() + 512, 0);
+        std::fs::write(dir.join(inventory::NGRAM_FILE), raw).unwrap();
+        let e = NgramTable::open(&dir, &cfg).err().expect("refused without panic");
+        assert!(e.contains("overflow"), "{e}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_source_spelled_table_missing_a_hash_parameter_is_refused_by_that_name() {
+        let cfg = qwen4_cfg();
+        let dir = fresh_dir("source-missing");
+        write_table(&dir, &cfg, Spell { source: true, drop: "ngram_heads_vocab_sizes", ..Spell::default() }, 64, 16, 128);
+        let e = NgramTable::open(&dir, &cfg).err().expect("refused");
+        assert!(e.contains("ngram_heads_vocab_sizes: missing"), "{e}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_table_of_more_heads_than_the_stack_buffer_gathers_through_the_hoisted_one() {
+        let mut cfg = qwen4_cfg();
+        cfg.heads_per_ngram = 20; // (3 - 1) * 20 = 40 heads of 128 words
+        cfg.ple_embed_dim = 40 * 128;
+        let dir = fresh_dir("wide");
+        write_table(&dir, &cfg, Spell { source: true, ..Spell::default() }, 64, 16, 128);
+        let t = NgramTable::open(&dir, &cfg).unwrap();
+        assert_eq!(t.heads, 40);
+        assert!(t.heads > STACK_HEADS, "the table must take the hoisted buffer");
+        assert_gather_is_the_reference(&t, &history(40));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_row_copy_is_the_scalar_decode_bit_for_bit_at_every_length() {
+        for words in [1usize, 2, 7, 64, 128, 129] {
+            let src: Vec<u8> = (0..2 * words).map(|i| (i.wrapping_mul(131) ^ 0x80) as u8).collect();
+            let mut dst = vec![0u16; words];
+            copy_row_words(&src, &mut dst);
+            let want: Vec<u16> = src.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+            assert_eq!(dst, want, "{words} words");
+        }
+        // the patterns a float decoder would trip on (negative zero, bf16 NaNs, the smallest subnormal) move as they lie
+        let mut dst = [0u16; 4];
+        copy_row_words(&[0x00, 0x80, 0xc0, 0x7f, 0xff, 0xff, 0x01, 0x00], &mut dst);
+        assert_eq!(dst, [0x8000, 0x7fc0, 0xffff, 0x0001]);
+    }
+
+    #[test]
+    #[should_panic(expected = "a row's bytes and words disagree")]
+    fn a_row_whose_bytes_and_words_disagree_is_refused() {
+        copy_row_words(&[0u8; 3], &mut [0u16; 1]);
+    }
+
+    #[test]
+    fn the_stored_extent_is_read_from_the_shard_headers() {
+        let shard = |n: usize, w: usize| serde_json::json!({"dtype": "BF16", "shape": [n, w], "data_offsets": [0, 0]});
+        let head = serde_json::json!({
+            "p.shard_0.weight": shard(16, 128),
+            "p.shard_1.weight": shard(16, 128),
+            "p.shard_2.weight": shard(8, 128),
+        });
+        assert_eq!(stored_extent(&head, "p"), Ok((40, 16, 128)));
+        assert!(stored_extent(&serde_json::json!({}), "p").is_err());
+    }
+}

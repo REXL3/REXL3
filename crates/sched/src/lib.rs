@@ -6,9 +6,13 @@
 //! at startup; the step-time table comes from timing real forwards on the box.
 #![forbid(unsafe_code)]
 
+pub mod backfill;
 pub mod memory;
+pub mod pages;
+pub mod pools;
 pub mod prefix;
 pub use memory::{KvLayerClass, KvLayout, KvPlane, MemoryError, MemoryModel, MemoryProfile, StepShape, VisionMemory};
+pub use pools::{KvPoolSpec, PlannedPool, Pools};
 
 // ------------------------------------------------------------------ memory
 
@@ -75,6 +79,7 @@ pub enum AdmitError {
 /// Fail-closed admission. Every sequence reserves its whole budget (state slot + KV for
 /// prompt + max_tokens) before it runs; there is no preemption, so an admitted sequence can
 /// always finish. A unified-memory OOM on GB10 can hang the host, so refusing early is the point.
+/// The page-based alternative, with hold and resume, is [`pages::PagePool`]. The engine still admits with this type.
 #[derive(Debug)]
 pub struct Admission {
     capacity: u64,
@@ -634,6 +639,12 @@ pub struct DraftCost {
     /// block per sequence, so the same number of drafting streams costs more ms at 16 rows, and a 16-row block halves the rows a
     /// decode round may hold (`128 / block`), which halves `group`. 0 means "the trained 8" for tables written before the knob.
     block: usize,
+    /// Draft milliseconds per context token of a drafting stream ([`DraftCost::with_depth`]): a drafter that attends over the whole
+    /// context costs more at depth. 0 (the default) leaves the cost depth-free, as every table written before the knob.
+    kv_ms_per_token: f64,
+    /// Milliseconds per draft row and context token ([`DraftCost::with_depth`]): what each drafted row adds at depth, its draft step and
+    /// the extra verify row's attention over the stream's context. 0 by default.
+    row_kv_ms_per_token: f64,
 }
 
 impl DraftCost {
@@ -649,6 +660,8 @@ impl DraftCost {
             fixed_ms,
             group: usize::MAX,
             block: 0,
+            kv_ms_per_token: 0.0,
+            row_kv_ms_per_token: 0.0,
         })
     }
     /// `try_new` for tables written in code.
@@ -668,6 +681,29 @@ impl DraftCost {
     pub fn with_block(mut self, rows: usize) -> Self {
         self.block = rows.max(1);
         self
+    }
+    /// A draft whose cost grows with the context its streams hold: `per_token` ms per context token of a drafting stream (the drafter's
+    /// attention over the context) and `per_row_token` ms per draft row and context token (each drafted row's draft step and verify row at
+    /// depth). Both 0 is the depth-free cost, bit for bit. Fails on a negative or non-finite rate.
+    pub fn with_depth(mut self, per_token: f64, per_row_token: f64) -> Result<Self, String> {
+        for (what, v) in [("per context token", per_token), ("per row and context token", per_row_token)] {
+            if !v.is_finite() || v < 0.0 {
+                return Err(format!("draft depth cost {what} {v} ms is not finite and non-negative"));
+            }
+        }
+        self.kv_ms_per_token = per_token;
+        self.row_kv_ms_per_token = per_row_token;
+        Ok(self)
+    }
+    /// The depth part of a round's draft ([`DraftCost::with_depth`]) for this shape: the drafting streams' share of the round's context
+    /// tokens, and every head row at the mean context of a stream (exact for one stream; the planner knows only the round's total).
+    pub fn depth_ms(&self, s: &RoundShape) -> f64 {
+        if s.drafting == 0 || (self.kv_ms_per_token == 0.0 && self.row_kv_ms_per_token == 0.0) {
+            return 0.0;
+        }
+        let streams = s.streams.max(1) as f64;
+        let kv = s.kv_tokens as f64;
+        self.kv_ms_per_token * kv * (s.drafting as f64 / streams) + self.row_kv_ms_per_token * s.head_rows as f64 * kv / streams
     }
     /// One draft round of `n` sequences and `rows` rows through the head, at this draft's block.
     fn round_ms(&self, n: usize, rows: usize) -> f64 {
@@ -808,7 +844,7 @@ impl RoundCost {
 
     fn ms_with(&self, step_ms: f64, s: &RoundShape, charge: DraftCharge) -> f64 {
         let draft = match (&self.draft, charge) {
-            (Some(d), DraftCharge::Planned) => d.ms(s.drafting, s.head_rows),
+            (Some(d), DraftCharge::Planned) => d.ms(s.drafting, s.head_rows) + d.depth_ms(s),
             (_, DraftCharge::Spent(ms)) => ms,
             _ => 0.0,
         };
@@ -1197,6 +1233,42 @@ mod tests {
         let b = plan_round(&exact, &d, 64, true);
         assert!(b.rows <= 32, "the cliff makes row 33 cost 10 ms: {b:?}");
         assert!(a.rows > 32, "the smeared table prices row 33 at about a millisecond: {a:?}");
+    }
+
+    /// A draft priced by depth: nothing changes at depth 0 or without the knob, and the planner turns drafts down where the drafter's
+    /// context cost outruns what the drafts save.
+    #[test]
+    fn a_draft_priced_by_depth_is_cut_where_it_no_longer_pays() {
+        let verify = StepCost::from_grid(vec![(1, 1, 20.0), (1, 2, 26.0), (1, 4, 30.0), (1, 8, 39.0)]);
+        let draft = DraftCost::new(vec![(1, 2.0)], vec![(1, 0.5), (7, 3.5)], 0.0);
+        let rc = |d: DraftCost, kv: f64| RoundCost {
+            verify: verify.clone(),
+            tree_verify: None,
+            draft: Some(d),
+            kv_ms_per_token: kv,
+            kv_pass_ms_per_token: 0.0,
+            fixed_ms: 0.0,
+        };
+        let flat = rc(draft.clone(), 0.0);
+        let zero = rc(draft.clone().with_depth(0.0, 0.0).unwrap(), 0.0);
+        let deep = rc(draft.clone().with_depth(4e-4, 1e-5).unwrap(), 1.6e-4);
+        let d = |kv: u64| [Demand::from_conditional(&[0.65], 7).with_kv_tokens(kv)];
+        for kv in [0u64, 2_400, 261_000] {
+            assert_eq!(
+                plan_round(&flat, &d(kv), 64, false),
+                plan_round(&zero, &d(kv), 64, false),
+                "a zero depth cost is the old cost"
+            );
+        }
+        assert_eq!(plan_round(&deep, &d(0), 64, false), plan_round(&flat, &d(0), 64, false), "depth 0 costs nothing extra");
+        assert!(plan_round(&deep, &d(2_400), 64, false).alloc[0] > 0, "short contexts still draft");
+        assert_eq!(
+            plan_round(&deep, &d(261_000), 64, false).alloc[0],
+            0,
+            "a deep context whose draft costs too much runs serially"
+        );
+        assert!(DraftCost::new(vec![(1, 1.0)], vec![(1, 1.0)], 0.0).with_depth(-1.0, 0.0).is_err());
+        assert!(DraftCost::new(vec![(1, 1.0)], vec![(1, 1.0)], 0.0).with_depth(0.0, f64::NAN).is_err());
     }
 
     fn round_cost() -> RoundCost {

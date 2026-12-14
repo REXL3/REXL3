@@ -1330,6 +1330,8 @@ impl DsparkGpu {
         }
         self.active_slot = slot;
         let already_seeded = self.seeded_pos[slot] == Some(start_pos);
+        // what a capture's body changes on the host without running a kernel: every eager fallback starts from it
+        let found = RoundHostState::save(&self.seeded_pos, slot);
         let reach = self.cfg.window.min(start_pos + 1);
         let n_kv = reach + self.cfg.block_size;
         let walk_rows = max_drafts.clamp(1, self.cfg.block_size);
@@ -1385,7 +1387,8 @@ impl DsparkGpu {
                     Err(e) if crate::graph::is_capture_code(e.0) => {
                         map.insert(key, g);
                         self.graph_refusals += 1;
-                        return self.draft_round_body(slot, taps, anchor, start_pos, max_drafts, sampling, capture_k, params, st);
+                        return self
+                            .eager_round(found, slot, taps, anchor, start_pos, max_drafts, sampling, capture_k, params, st);
                     }
                     Err(e) => return Err(e),
                 }
@@ -1406,16 +1409,22 @@ impl DsparkGpu {
                                 Err(e) if crate::graph::is_capture_code(e.0) => {
                                     self.graph_refusals += 1;
                                     // the launch was refused: run the eager body (nothing ran)
-                                    return self.draft_round_body(
-                                        slot, taps, anchor, start_pos, max_drafts, sampling, capture_k, params, st,
+                                    return self.eager_round(
+                                        found, slot, taps, anchor, start_pos, max_drafts, sampling, capture_k, params, st,
                                     );
                                 }
                                 Err(e) => return Err(e),
                             }
                         }
-                        Err(CaptureError::Closure(e)) => return Err(e),
+                        Err(CaptureError::Closure(e)) => {
+                            if capture_refusal_is_fatal(&e) {
+                                return Err(e);
+                            }
+                            self.graph_refusals += 1;
+                            // capture invalidated inside closure: fall back to the eager body
+                        }
                         Err(CaptureError::Refused(e)) => {
-                            if e.is_fatal() {
+                            if capture_refusal_is_fatal(&e) {
                                 return Err(e);
                             }
                             self.graph_refusals += 1;
@@ -1424,7 +1433,7 @@ impl DsparkGpu {
                     }
                 }
                 Err(e) => {
-                    if e.is_fatal() {
+                    if capture_refusal_is_fatal(&e) {
                         return Err(e);
                     }
                     self.graph_refusals += 1;
@@ -1433,6 +1442,27 @@ impl DsparkGpu {
         }
 
         // Eager (or after a refused capture): the same body, same params block.
+        self.eager_round(found, slot, taps, anchor, start_pos, max_drafts, sampling, capture_k, params, st)
+    }
+
+    /// The eager draft round, from the host state the round `found`. A capture records [`Self::draft_round_body`] without
+    /// running a kernel, but the body still marks the slot seeded; an eager run after a refused or invalidated capture (or a
+    /// refused launch) that kept that mark would skip the trunk tap's projection and window-ring write, which then never ran.
+    #[allow(clippy::too_many_arguments)]
+    fn eager_round(
+        &mut self,
+        found: RoundHostState,
+        slot: usize,
+        taps: &DevBuf,
+        anchor: i32,
+        start_pos: usize,
+        max_drafts: usize,
+        sampling: Option<MtpWalkSampling>,
+        capture_k: Option<usize>,
+        params: Option<&DevBuf>,
+        st: &Stream,
+    ) -> Result<Option<DsparkLattice>, CudaError> {
+        found.restore(&mut self.seeded_pos);
         self.draft_round_body(slot, taps, anchor, start_pos, max_drafts, sampling, capture_k, params, st)
     }
 
@@ -2729,4 +2759,90 @@ pub fn set_round_graphs_enabled(v: bool) -> bool {
 
 fn round_graphs_enabled() -> bool {
     ROUND_GRAPHS_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The host state a draft round's body changes: the slot's seeded position (`DsparkGpu::seeded_pos`), set once the stages
+/// have been launched (or, in a capture, recorded). Saved when the round starts and put back before an eager fallback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RoundHostState {
+    slot: usize,
+    seeded_pos: Option<usize>,
+}
+
+impl RoundHostState {
+    fn save(seeded_pos: &[Option<usize>; MAX_SLOTS], slot: usize) -> Self {
+        Self { slot, seeded_pos: seeded_pos[slot] }
+    }
+
+    fn restore(self, seeded_pos: &mut [Option<usize>; MAX_SLOTS]) {
+        seeded_pos[self.slot] = self.seeded_pos;
+    }
+}
+
+/// Only sticky device faults terminate the round during graph capture; 900-series capture refusals
+/// (`crate::graph::is_capture_code`) fall back to the eager body (`crates/cuda/src/graph.rs`).
+#[inline]
+fn capture_refusal_is_fatal(e: &CudaError) -> bool {
+    crate::graph::is_sticky(e.0)
+}
+
+#[cfg(test)]
+mod round_graph_error_tests {
+    use super::*;
+
+    #[test]
+    fn capture_codes_fall_back_to_eager_and_sticky_faults_stay_fatal() {
+        for code in 900..=910 {
+            assert!(!capture_refusal_is_fatal(&CudaError(code)), "code {code} must fall back to eager");
+        }
+        // cudaErrorIllegalAddress (700) is a sticky device fault and stays fatal.
+        assert!(capture_refusal_is_fatal(&CudaError(700)));
+    }
+
+    /// A capture's body marks the slot seeded without running the tap's window write; the eager fallback must see the slot as
+    /// the round found it, and only that slot is touched.
+    #[test]
+    fn an_eager_fallback_after_a_capture_starts_from_the_seeded_position_the_round_found() {
+        for before in [None, Some(6usize)] {
+            let mut seeded = [Some(3usize); MAX_SLOTS];
+            let slot = MAX_SLOTS - 1;
+            seeded[slot] = before;
+            let start_pos = 7;
+            let found = RoundHostState::save(&seeded, slot);
+            // what `draft_round_body` does to the host while a capture records it
+            seeded[slot] = Some(start_pos);
+            found.restore(&mut seeded);
+            assert_eq!(seeded[slot], before);
+            assert_ne!(seeded[slot], Some(start_pos), "the eager body would skip the tap projection and window write");
+            assert!(seeded[..slot].iter().all(|&p| p == Some(3)), "another slot's mark changed");
+        }
+        // a round whose slot was already seeded at this position keeps that mark
+        let mut seeded = [None; MAX_SLOTS];
+        seeded[0] = Some(7);
+        let found = RoundHostState::save(&seeded, 0);
+        seeded[0] = Some(7);
+        found.restore(&mut seeded);
+        assert_eq!(seeded[0], Some(7));
+    }
+
+    /// Every eager run of a draft round goes through `eager_round` (which restores the host state); only the capture calls
+    /// the body directly.
+    #[test]
+    fn every_eager_draft_round_restores_the_host_state_first() {
+        let code = include_str!("dsv4_mtp_gpu.rs").split("#[cfg(test)]\nmod round_graph_error_tests").next().unwrap();
+        let calls: Vec<usize> = code
+            .lines()
+            .enumerate()
+            .filter(|(_, l)| l.contains(&["self.draft_round", "_body("].concat()))
+            .map(|(i, _)| i + 1)
+            .collect();
+        assert_eq!(calls.len(), 2, "the capture and `eager_round` only; got lines {calls:?}");
+        let eager = code.find("    fn eager_round(").expect("eager_round");
+        let body = &code[eager..];
+        let restore = body.find("found.restore(&mut self.seeded_pos);").expect("eager_round restores");
+        let call = body.find(&["self.draft_round", "_body("].concat()).expect("eager_round runs the body");
+        assert!(restore < call, "eager_round runs the body before it restores the host state");
+        let capture = code.find("match Graph::begin(st)").expect("the capture");
+        assert!(code[capture..].contains(&["self.draft_round", "_body("].concat()));
+    }
 }

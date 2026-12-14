@@ -145,6 +145,30 @@ mod ffi {
             force_mma: i32,
             stream: *mut c_void,
         ) -> i32;
+        pub fn gb_fp8_linear_bf16(
+            x: *const c_void,
+            w: *const u8,
+            s: *const u8,
+            y: *mut c_void,
+            m: i32,
+            k: i32,
+            n: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        pub fn gb_fp8_linear_pair_bf16(
+            x: *const c_void,
+            w1: *const u8,
+            s1: *const u8,
+            y1: *mut c_void,
+            n1: i32,
+            w2: *const u8,
+            s2: *const u8,
+            y2: *mut c_void,
+            n2: i32,
+            m: i32,
+            k: i32,
+            stream: *mut c_void,
+        ) -> i32;
         pub fn gb_fp8_dequant(w: *const u8, s: *const u8, out: *mut c_void, n: i32, k: i32, stream: *mut c_void) -> i32;
         /// Test-only classic-path entry points (the production [`Self::forward`] path is the pipelined
         /// small-M kernel; these exist so the A/B tests can compare new vs classic bit-for-bit without any
@@ -216,6 +240,38 @@ impl Fp8Weights {
             return Err(Fp8Error::ScaleNotFinite { n_tile: i / kt, k_tile: i % kt, bits: 0xFF });
         }
         Ok(Self { w: DevBuf::from_slice(w)?, s: DevBuf::from_slice(s)?, n, k, exl3: None })
+    }
+
+    /// Wrap pre-allocated device weight `[n, k]` and scale `[n/32, k/32]` buffers (e.g. from the load arena).
+    pub fn from_buffers(n: usize, k: usize, w: DevBuf, s: DevBuf) -> Result<Self, Fp8Error> {
+        if n == 0 || k == 0 || n % TILE != 0 {
+            return Err(Fp8Error::NotTiled { what: "n", value: n, tile: TILE });
+        }
+        if k % TILE != 0 {
+            return Err(Fp8Error::NotTiled { what: "k", value: k, tile: TILE });
+        }
+        if w.bytes() < n * k {
+            return Err(Fp8Error::BufferTooSmall { what: "w", need: n * k, have: w.bytes() });
+        }
+        let s_need = (n / TILE) * (k / TILE);
+        if s.bytes() < s_need {
+            return Err(Fp8Error::BufferTooSmall { what: "scale", need: s_need, have: s.bytes() });
+        }
+        Ok(Self { w, s, n, k, exl3: None })
+    }
+
+    /// The device weight and scale buffers (for parity checks / buffer inventories).
+    pub fn buffers(&self) -> [(&'static str, &DevBuf); 2] {
+        [("fp8_w", &self.w), ("fp8_s", &self.s)]
+    }
+
+    /// Total bytes owned on device (weights + E8M0 scales).
+    pub fn total_bytes(&self) -> usize {
+        if let Some((exl, _)) = &self.exl3 {
+            exl.weight_bytes()
+        } else {
+            self.n * self.k + (self.n / TILE) * (self.k / TILE)
+        }
     }
 
     /// `[N, K]`.
@@ -369,6 +425,80 @@ impl Fp8Weights {
         #[cfg(gb_no_cuda)]
         {
             let _ = (w1, y1, w2, y2, x, m, x_dtype, force_mma, st);
+            Err(Fp8Error::Cuda(INVALID))
+        }
+    }
+
+    /// `y [m, n] = layer(x [m, k])`, bf16 in and bf16 out, asynchronous on `st`.
+    pub fn forward_bf16(&self, x: &DevBuf, y: &mut DevBuf, m: usize, st: &Stream) -> Result<(), Fp8Error> {
+        self.check_io(x, y, m, Dtype::BF16)?;
+        if let Some((exl, ws_mu)) = &self.exl3 {
+            let mut ws = ws_mu.lock().unwrap();
+            exl.forward_chunked(x, y, m, Dtype::BF16, Dtype::BF16, &mut ws, st)?;
+            return Ok(());
+        }
+        #[cfg(not(gb_no_cuda))]
+        unsafe {
+            CudaError::check(ffi::gb_fp8_linear_bf16(
+                x.ptr(),
+                self.w.ptr() as *const u8,
+                self.s.ptr() as *const u8,
+                y.ptr(),
+                m as i32,
+                self.k as i32,
+                self.n as i32,
+                st.raw(),
+            ))?;
+            Ok(())
+        }
+        #[cfg(gb_no_cuda)]
+        {
+            let _ = (x, y, m, st);
+            Err(Fp8Error::Cuda(INVALID))
+        }
+    }
+
+    /// Fused `y1 [m, n1] = w1(x)` and `y2 [m, n2] = w2(x)` in one launch, bf16 in and bf16 out.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_pair_bf16(
+        w1: &Self,
+        y1: &mut DevBuf,
+        w2: &Self,
+        y2: &mut DevBuf,
+        x: &DevBuf,
+        m: usize,
+        st: &Stream,
+    ) -> Result<(), Fp8Error> {
+        if w1.k != w2.k {
+            return Err(Fp8Error::ShapeMismatch { what: "pair k", expected: w1.k, got: w2.k });
+        }
+        if w1.exl3.is_some() || w2.exl3.is_some() {
+            w1.forward_bf16(x, y1, m, st)?;
+            return w2.forward_bf16(x, y2, m, st);
+        }
+        w1.check_io(x, y1, m, Dtype::BF16)?;
+        w2.check_io(x, y2, m, Dtype::BF16)?;
+        #[cfg(not(gb_no_cuda))]
+        unsafe {
+            CudaError::check(ffi::gb_fp8_linear_pair_bf16(
+                x.ptr(),
+                w1.w.ptr() as *const u8,
+                w1.s.ptr() as *const u8,
+                y1.ptr(),
+                w1.n as i32,
+                w2.w.ptr() as *const u8,
+                w2.s.ptr() as *const u8,
+                y2.ptr(),
+                w2.n as i32,
+                m as i32,
+                w1.k as i32,
+                st.raw(),
+            ))?;
+            Ok(())
+        }
+        #[cfg(gb_no_cuda)]
+        {
+            let _ = (w1, y1, w2, y2, x, m, st);
             Err(Fp8Error::Cuda(INVALID))
         }
     }
@@ -563,4 +693,84 @@ pub fn reference_row(x: &[f32], w: &[u8], s: &[u8], k: usize, n_row: usize) -> f
         acc += x[kk] as f64 * e4m3_to_f32(w[n_row * k + kk]) as f64 * sc;
     }
     acc
+}
+
+#[cfg(test)]
+mod bf16_tests {
+    use super::*;
+
+    fn f32_to_bf16_bits(v: f32) -> u16 {
+        let u = v.to_bits();
+        let lsb = (u >> 16) & 1;
+        ((u.wrapping_add(0x7FFF + lsb)) >> 16) as u16
+    }
+
+    fn bf16_bits_to_f32(b: u16) -> f32 {
+        f32::from_bits((b as u32) << 16)
+    }
+
+    #[test]
+    fn bf16_fp8_single_and_pair_match_host_reference() {
+        let (k, n1, n2) = (256usize, 128usize, 64usize);
+        let mk_w = |n: usize, seed: u64| -> Vec<u8> {
+            let mut s = seed;
+            let mut out = Vec::with_capacity(n * k * 2);
+            for _ in 0..n * k {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let v = ((s >> 40) as f32 / (1u32 << 24) as f32 - 0.5) * 0.4;
+                out.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
+            }
+            out
+        };
+        let raw1 = mk_w(n1, 17);
+        let raw2 = mk_w(n2, 91);
+        let (w1, s1) = pack_bf16(n1, k, &raw1).unwrap();
+        let (w2, s2) = pack_bf16(n2, k, &raw2).unwrap();
+        assert_eq!(w1.len(), n1 * k);
+        assert_eq!(s1.len(), (n1 / TILE) * (k / TILE));
+        assert!(!s1.contains(&0xFF) && !s2.contains(&0xFF));
+        if !crate::rt::device_available() {
+            return;
+        }
+        let d1 = Fp8Weights::new(n1, k, &w1, &s1).unwrap();
+        let d2 = Fp8Weights::new(n2, k, &w2, &s2).unwrap();
+        let st = Stream::new().unwrap();
+        for m in [1usize, 2, 4, 8] {
+            let mut x_bf16 = Vec::with_capacity(m * k);
+            let mut x_f32 = Vec::with_capacity(m * k);
+            for i in 0..m * k {
+                let v = ((i as f32 * 0.13).sin()) * 0.5;
+                let b = f32_to_bf16_bits(v);
+                x_bf16.push(b);
+                x_f32.push(bf16_bits_to_f32(b));
+            }
+            let xd = DevBuf::from_slice(&x_bf16).unwrap();
+            let mut y1 = DevBuf::zeroed(m * n1 * 2).unwrap();
+            let mut y2 = DevBuf::zeroed(m * n2 * 2).unwrap();
+            let mut yp1 = DevBuf::zeroed(m * n1 * 2).unwrap();
+            let mut yp2 = DevBuf::zeroed(m * n2 * 2).unwrap();
+            d1.forward_bf16(&xd, &mut y1, m, &st).unwrap();
+            d2.forward_bf16(&xd, &mut y2, m, &st).unwrap();
+            Fp8Weights::forward_pair_bf16(&d1, &mut yp1, &d2, &mut yp2, &xd, m, &st).unwrap();
+            st.sync().unwrap();
+            let mut h1 = vec![0u16; m * n1];
+            let mut h2 = vec![0u16; m * n2];
+            let mut hp1 = vec![0u16; m * n1];
+            let mut hp2 = vec![0u16; m * n2];
+            y1.download(&mut h1).unwrap();
+            y2.download(&mut h2).unwrap();
+            yp1.download(&mut hp1).unwrap();
+            yp2.download(&mut hp2).unwrap();
+            assert_eq!(h1, hp1, "m={m}: single vs pair y1 bit mismatch");
+            assert_eq!(h2, hp2, "m={m}: single vs pair y2 bit mismatch");
+            for r in 0..m {
+                for c in 0..n1 {
+                    let got = bf16_bits_to_f32(h1[r * n1 + c]);
+                    let want = reference_row(&x_f32[r * k..(r + 1) * k], &w1, &s1, k, c) as f32;
+                    let tol = want.abs() * 0.02 + 2e-2;
+                    assert!((got - want).abs() <= tol, "m={m} r={r} c={c}: got {got} want {want}");
+                }
+            }
+        }
+    }
 }

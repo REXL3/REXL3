@@ -33,6 +33,7 @@ struct Batching {
 }
 
 impl Backend for Batching {
+    gb_engine::plain_hooks!(set_prefill_row_limit, step_budget, graph_counters, prefix_store, prefix_free_pages, full_row);
     fn vocab_size(&self) -> usize {
         self.inner.vocab_size()
     }

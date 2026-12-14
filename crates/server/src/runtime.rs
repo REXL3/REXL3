@@ -15,6 +15,7 @@ use gb_engine::score::{ScoreRequest, Scored};
 use gb_engine::{Backend, Engine, FinishReason, Request, ServeEngine, SubmitError};
 pub use gb_model::exit::FatalExit;
 use gb_sampling::Sampling;
+use gb_sched::backfill::{self, may_overtake, Backfill, HeadAging};
 use gb_sched::AdmitError;
 use std::collections::{HashMap, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -40,6 +41,34 @@ pub struct GenRequest {
     pub cache: bool,
     /// The reply's reasoning budget (`gb_engine::ReasoningBudget`): `None` for every request that did not ask for one.
     pub reasoning_budget: Option<gb_engine::ReasoningBudget>,
+    /// The reply's token rule (a `response_format` grammar): empty for every request without one.
+    pub constraint: SharedConstraint,
+    /// The reply's sampling penalties (`gb_engine::penalty`): `None` for every request whose penalties are neutral.
+    pub penalties: Option<gb_engine::Penalties>,
+}
+
+/// A request's token rule on its way to the engine thread ([`gb_engine::TokenConstraint`]). A rule is stateful and belongs to one
+/// sequence: the engine takes it once; a clone of the request shares the same (then empty) slot.
+#[derive(Clone, Default)]
+pub struct SharedConstraint(Option<Arc<Mutex<Option<Box<dyn gb_engine::TokenConstraint>>>>>);
+
+impl SharedConstraint {
+    pub fn new(rule: Box<dyn gb_engine::TokenConstraint>) -> Self {
+        Self(Some(Arc::new(Mutex::new(Some(rule)))))
+    }
+    /// The rule, once; `None` without one.
+    pub fn take(&self) -> Option<Box<dyn gb_engine::TokenConstraint>> {
+        self.0.as_ref().and_then(|m| m.lock().unwrap_or_else(|e| e.into_inner()).take())
+    }
+    pub fn is_some(&self) -> bool {
+        self.0.is_some()
+    }
+}
+
+impl std::fmt::Debug for SharedConstraint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() { "SharedConstraint(rule)" } else { "SharedConstraint(none)" })
+    }
 }
 
 /// What a running sequence sends back.
@@ -192,6 +221,8 @@ pub struct Metrics {
     pub decisions_cached_tokens: AtomicU64,
     score_supported: std::sync::atomic::AtomicBool,
     score_rows_supported: std::sync::atomic::AtomicBool,
+    /// Whether the engine applies non-neutral sampling penalties (its backend reads full logits rows back): set once at boot.
+    penalties_applied: std::sync::atomic::AtomicBool,
     pub observability: crate::observability::Observability,
     /// Requests admitted to the engine (they got a slot).
     pub requests: AtomicU64,
@@ -231,6 +262,9 @@ pub struct Metrics {
     pub prefix: std::sync::Mutex<gb_engine::PrefixStats>,
     /// The backend's CUDA-graph cache counters, refreshed after every step; `None` for an engine without graphs (nothing is exported then).
     pub graphs: std::sync::Mutex<Option<gb_engine::GraphCounters>>,
+    /// The sampling penalties' counters (`gb_engine::PenaltyStats`), refreshed after every step; `None` until a penalised row was sampled
+    /// (nothing is exported then).
+    pub penalties: std::sync::Mutex<Option<gb_engine::PenaltyStats>>,
     /// The whole boot, including a component's warm preflight. Defaults to complete; a component
     /// that must finish before readiness holds it false, and the runtime sets it once `make` returns.
     ready_complete: std::sync::atomic::AtomicBool,
@@ -255,6 +289,12 @@ impl Metrics {
         Some(self.request_limit.load(Ordering::Acquire)).filter(|&n| n > 0)
     }
     /// The limit a client should plan against: the engine's, never above the configured `window`; the window until the engine has said.
+    /// Whether this server applies non-neutral sampling penalties (`presence_penalty`, `frequency_penalty`, `repetition_penalty`,
+    /// `logit_bias`): its backend reads full logits rows back. False until the engine is built.
+    pub fn penalties_applied(&self) -> bool {
+        self.penalties_applied.load(Ordering::Acquire)
+    }
+
     pub fn effective_limit(&self, window: usize) -> usize {
         self.request_limit().map_or(window, |n| (n as usize).min(window))
     }
@@ -484,14 +524,17 @@ pub struct FatalInfo {
     pub reason: String,
     /// The engine thread panicked (as opposed to a reported fatal error).
     pub panicked: bool,
+    /// The engine refused to boot by name (`gb_engine::boot::refuse`: a memory plan that does not fit, a pack it will not serve); not a
+    /// panic, but it ends the process with the same 101 a boot refusal always had (`docs/REQUEST_CONTRACT.md`).
+    pub boot_refused: bool,
     /// How the process ends (`RuntimeConfig::fatal_exit`): a tensor-parallel group's ends with `_exit`, not `exit`.
     pub exit: FatalExit,
 }
 
 impl FatalInfo {
-    /// The process exit status for this failure: 101 for a panic (Rust's own), 70 (EX_SOFTWARE) otherwise.
+    /// The process exit status for this failure: 101 for a panic (Rust's own) or a refused boot, 70 (EX_SOFTWARE) otherwise.
     pub fn exit_code(&self) -> i32 {
-        if self.panicked {
+        if self.panicked || self.boot_refused {
             101
         } else {
             70
@@ -529,6 +572,13 @@ pub struct RuntimeConfig {
     /// stderr flushed and `_exit`, with no atexit handler, so the CUDA runtime's exit-time teardown of a context whose communicator was
     /// aborted and whose engine was leaked cannot fault (observed: status 139 where 70 was logged). Every other family keeps `exit`.
     pub fatal_exit: FatalExit,
+    /// Opt-in backfill past a blocked queue head (`gb_sched::backfill`). A request that fits may be admitted past a front that
+    /// does not fit, for as long as the front has waited `max_wait_rounds` admission rounds, and only into the room the front
+    /// does not need (`may_overtake`). The default is strict FIFO, as before: nothing overtakes a request that does not fit.
+    pub admission_backfill: Backfill,
+    /// Why this server needs a runtime that applies sampling penalties (a profile's `--sampling-defaults` sets a penalty default):
+    /// the boot is refused by name, before the server turns ready, when the engine cannot apply them. `None`: no such need.
+    pub require_penalties: Option<String>,
 }
 
 impl Default for RuntimeConfig {
@@ -546,6 +596,8 @@ impl Default for RuntimeConfig {
             exit_after: 10,
             leak_engine_on_fatal: false,
             fatal_exit: FatalExit::Exit,
+            admission_backfill: Backfill::default(),
+            require_penalties: None,
             on_fatal: Arc::new(|info| {
                 eprintln!("rexl3 level=fatal event=exit code={} reason=\"{}\"", info.exit_code(), info.reason);
                 if info.exit == FatalExit::Exit {
@@ -629,9 +681,16 @@ pub fn spawn_with(make: Box<dyn FnOnce() -> Box<dyn ServeEngine> + Send>, cfg: R
                 // cancelled at the checkpoint above still drops it
                 let mut held = Held { engine: Some(engine), leak_on_unwind: cfg.leak_engine_on_fatal };
                 let engine = held.engine.as_mut().expect("the engine is held until the closure ends");
+                let probe = gb_engine::Penalties { presence: 1.0, ..Default::default() };
+                let penalties = engine.validate_penalties(&probe);
+                if let (Some(why), Err(e)) = (&cfg.require_penalties, &penalties) {
+                    // before the server turns ready: a profile whose defaults would refuse every request that leaves a field out
+                    gb_engine::boot::refuse(format!("{why}, but this runtime does not apply sampling penalties: {e}"));
+                }
                 m.set_ready_complete(true);
                 m.score_supported.store(engine.score_supported(), Ordering::Release);
                 m.score_rows_supported.store(engine.score_rows_supported(), Ordering::Release);
+                m.penalties_applied.store(penalties.is_ok(), Ordering::Release);
                 snapshot(engine.as_ref(), &m);
                 m.set_request_limit(engine.request_limit()); // before the server turns ready: no accepted request sees the window alone
                 gb_engine::boot::mark("ready", None);
@@ -656,13 +715,21 @@ pub fn spawn_with(make: Box<dyn FnOnce() -> Box<dyn ServeEngine> + Send>, cfg: R
             }));
             let info = match outcome {
                 Ok(Exit::Stopped) => return,
-                Ok(Exit::Fatal(reason)) => FatalInfo { reason, panicked: false, exit: cfg.fatal_exit },
+                Ok(Exit::Fatal(reason)) => FatalInfo { reason, panicked: false, boot_refused: false, exit: cfg.fatal_exit },
                 Err(payload) if payload.is::<gb_engine::boot::Cancelled>() => {
                     eprintln!("rexl3 level=info event=boot_cancelled quiesced=true");
                     m.set_state(State::Draining);
                     return;
                 }
-                Err(payload) => FatalInfo { reason: panic_message(payload.as_ref()), panicked: true, exit: cfg.fatal_exit },
+                Err(payload) => match payload.downcast::<gb_engine::boot::Refused>() {
+                    Ok(refused) => FatalInfo { reason: refused.0, panicked: false, boot_refused: true, exit: cfg.fatal_exit },
+                    Err(payload) => FatalInfo {
+                        reason: panic_message(payload.as_ref()),
+                        panicked: true,
+                        boot_refused: false,
+                        exit: cfg.fatal_exit,
+                    },
+                },
             };
             die(&info, &rx, &mut lp, &m, &cfg);
         })
@@ -715,6 +782,228 @@ mod last_progress_tests {
     }
 }
 
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+    use gb_engine::{Event, Output, StepError};
+    use gb_sched::{Admission, ModelMemory};
+    use gb_spec::stats::SpecStats;
+
+    /// A `ServeEngine` that admits the way the engine does today: `prompt + max_new` tokens reserved up front in a pool of
+    /// `kv_tokens`. It exercises the admission hook. It does not decode.
+    struct Pool {
+        admission: Admission,
+        /// Running sequences by id: their slot and the tokens they reserved.
+        running: HashMap<u64, (usize, u64)>,
+        next: u64,
+        /// Prompt lengths in the order the engine admitted them.
+        admitted: Vec<usize>,
+        kv_tokens: u64,
+    }
+
+    impl Pool {
+        fn new(kv_tokens: u64, slots: usize) -> Self {
+            let mm = ModelMemory { weights_bytes: 0, kv_bytes_per_token: 1024, state_bytes_per_slot: 0, activation_reserve: 0 };
+            let admission = Admission::new(kv_tokens * 1024, 0, mm, slots).unwrap().with_kv_tokens(kv_tokens);
+            Self { admission, running: HashMap::new(), next: 1, admitted: Vec::new(), kv_tokens }
+        }
+
+        /// A running sequence ends: its reservation returns to the pool.
+        fn finish(&mut self, id: u64) {
+            let (slot, _) = self.running.remove(&id).expect("a running sequence");
+            self.admission.release(slot);
+        }
+    }
+
+    impl ServeEngine for Pool {
+        fn validate(&self, _req: &Request) -> Result<(), SubmitError> {
+            Ok(())
+        }
+        fn would_admit(&self, req: &Request) -> Result<(), AdmitError> {
+            self.admission.can_admit((req.prompt.len() + req.max_new) as u64).map(|_| ())
+        }
+        fn submit_deferred(&mut self, req: Request) -> Result<u64, SubmitError> {
+            let tokens = (req.prompt.len() + req.max_new) as u64;
+            let slot = self.admission.admit(tokens)?;
+            let id = self.next;
+            self.next += 1;
+            self.running.insert(id, (slot, tokens));
+            self.admitted.push(req.prompt.len());
+            Ok(id)
+        }
+        fn kv_stats(&self) -> Option<(u64, u64)> {
+            let reserved = self.running.values().map(|&(_, tokens)| tokens).sum();
+            Some((reserved, self.kv_tokens))
+        }
+        fn busy(&self) -> bool {
+            !self.running.is_empty()
+        }
+        fn step(&mut self) -> Result<bool, StepError> {
+            Ok(false)
+        }
+        fn cancel(&mut self, id: u64) -> bool {
+            if self.running.contains_key(&id) {
+                self.finish(id);
+                true
+            } else {
+                false
+            }
+        }
+        fn abort_all(&mut self) -> usize {
+            0
+        }
+        fn fail_active(&mut self, _why: &str) -> usize {
+            0
+        }
+        fn active(&self) -> usize {
+            self.running.len()
+        }
+        fn prefilling(&self) -> usize {
+            0
+        }
+        fn take_events(&mut self) -> Vec<Event> {
+            Vec::new()
+        }
+        fn take_failed(&mut self) -> Vec<(u64, String)> {
+            Vec::new()
+        }
+        fn take_outputs(&mut self) -> Vec<Output> {
+            Vec::new()
+        }
+        fn spec_stats(&self) -> SpecStats {
+            SpecStats::default()
+        }
+    }
+
+    fn request(prompt: usize, max_new: usize) -> Request {
+        Request {
+            prompt: vec![0; prompt],
+            sampling: Sampling::default(),
+            max_new,
+            stop: Vec::new(),
+            draft: false,
+            images: Vec::new(),
+            cache: false,
+        }
+    }
+
+    fn queued(ticket: Ticket, prompt: usize, max_new: usize) -> Queued {
+        let (events, _rx) = crate::flow::channel::<SeqMsg>();
+        Queued {
+            score: None,
+            ticket,
+            req: request(prompt, max_new),
+            budget: None,
+            constraint: None,
+            penalties: None,
+            events,
+            since: Instant::now(),
+            deadline: Instant::now() + Duration::from_secs(3600),
+        }
+    }
+
+    /// A 262,144-token pool with a 200,000-token request running, so 62,144 tokens are left. The queue holds a 128K-prompt
+    /// head (132,096 tokens, blocked) and three short requests (2,560 tokens each, all fitting).
+    fn blocked_head() -> (Pool, u64, Loop) {
+        let mut pool = Pool::new(262_144, 8);
+        let running = pool.submit_deferred(request(199_488, 512)).unwrap();
+        let mut lp = Loop::default();
+        lp.queue.push_back(queued(1, 131_072, 1_024));
+        lp.queue.push_back(queued(2, 2_048, 512));
+        lp.queue.push_back(queued(3, 2_048, 512));
+        lp.queue.push_back(queued(4, 2_048, 512));
+        (pool, running, lp)
+    }
+
+    fn tickets(lp: &Loop) -> Vec<Ticket> {
+        lp.queue.iter().map(|q| q.ticket).collect()
+    }
+
+    #[test]
+    fn default_policy_holds_the_line_behind_a_blocked_128k_head() {
+        let (mut pool, _running, mut lp) = blocked_head();
+        let before = pool.admitted.len();
+        admit(&mut pool, &mut lp, &Metrics::default(), Backfill::default());
+        assert!(pool.admitted[before..].is_empty(), "no request overtook the head");
+        assert_eq!(tickets(&lp), vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn opt_in_backfill_passes_the_shorts_inside_its_window_and_holds_the_line_after_it() {
+        let (mut pool, running, mut lp) = blocked_head();
+        let policy = Backfill { max_wait_rounds: 2 };
+        let before = pool.admitted.len();
+        // round 1: the head is first seen blocked; the room it does not need takes the three shorts
+        admit(&mut pool, &mut lp, &Metrics::default(), policy);
+        assert_eq!(
+            pool.admitted[before..].to_vec(),
+            vec![2_048, 2_048, 2_048],
+            "the shorts fit in the room the head does not need"
+        );
+        assert_eq!(tickets(&lp), vec![1], "the head waits");
+        // round 2: still inside the window of 2 rounds
+        lp.queue.push_back(queued(5, 2_048, 512));
+        admit(&mut pool, &mut lp, &Metrics::default(), policy);
+        assert_eq!(pool.admitted.len(), before + 4, "round 2 is inside the window");
+        // round 3: the window has closed, so a short that fits waits behind the head
+        lp.queue.push_back(queued(6, 2_048, 512));
+        admit(&mut pool, &mut lp, &Metrics::default(), policy);
+        assert_eq!(pool.admitted.len(), before + 4, "round 3: the window has closed");
+        assert_eq!(tickets(&lp), vec![1, 6]);
+        // the running request ends: the head fits, goes first, and the late short follows
+        pool.finish(running);
+        admit(&mut pool, &mut lp, &Metrics::default(), policy);
+        assert_eq!(pool.admitted[before..].to_vec(), vec![2_048, 2_048, 2_048, 2_048, 131_072, 2_048]);
+        assert!(lp.queue.is_empty());
+    }
+
+    #[test]
+    fn the_reservation_refuses_an_overtaker_that_would_take_the_heads_room() {
+        // 100,000 and 50,000 tokens run. The head (132,096) is blocked with 112,144 free, so a 40,000 request overtakes it.
+        // Once the 50,000 ends, 122,144 are free: a second 100,000 request fits, but with the 40,000 overtaker running it would
+        // leave the head short when the running work ends (40,000 + 100,000 + 132,096 > 262,144), so it waits.
+        let mut pool = Pool::new(262_144, 8);
+        let big = pool.submit_deferred(request(99_488, 512)).unwrap();
+        let mid = pool.submit_deferred(request(49_488, 512)).unwrap();
+        let before = pool.admitted.len();
+        let mut lp = Loop::default();
+        lp.queue.push_back(queued(1, 131_072, 1_024));
+        lp.queue.push_back(queued(2, 39_488, 512));
+        let policy = Backfill { max_wait_rounds: 9 };
+        admit(&mut pool, &mut lp, &Metrics::default(), policy);
+        assert_eq!(pool.admitted[before..].to_vec(), vec![39_488], "the overtaker fits past the blocked head");
+        pool.finish(mid);
+        lp.queue.push_back(queued(3, 99_488, 512));
+        admit(&mut pool, &mut lp, &Metrics::default(), policy);
+        assert_eq!(pool.admitted[before..].to_vec(), vec![39_488], "the 100,000 request fits, but it would take the head's room");
+        assert_eq!(tickets(&lp), vec![1, 3]);
+        // the big request ends: the head fits behind the overtaker and goes; the 100,000 request still waits for room
+        pool.finish(big);
+        admit(&mut pool, &mut lp, &Metrics::default(), policy);
+        assert_eq!(pool.admitted[before..].to_vec(), vec![39_488, 131_072], "the head goes once its room is free");
+        assert_eq!(tickets(&lp), vec![3]);
+    }
+
+    #[test]
+    fn a_queue_that_all_fits_is_admitted_in_arrival_order_under_either_policy() {
+        for policy in [Backfill::default(), Backfill { max_wait_rounds: 4 }] {
+            let mut pool = Pool::new(262_144, 8);
+            let mut lp = Loop::default();
+            for (t, prompt) in [(1, 4_096), (2, 1_024), (3, 8_192)] {
+                lp.queue.push_back(queued(t, prompt, 512));
+            }
+            admit(&mut pool, &mut lp, &Metrics::default(), policy);
+            assert_eq!(pool.admitted, vec![4_096, 1_024, 8_192], "{policy:?}");
+            assert!(lp.queue.is_empty());
+        }
+    }
+
+    #[test]
+    fn the_page_size_matches_the_kv_pool_page() {
+        assert_eq!(gb_sched::pages::KV_PAGE_TOKENS, gb_model::kvtables::BLOCK_TOKENS);
+    }
+}
+
 fn panic_message(p: &(dyn std::any::Any + Send)) -> String {
     let msg = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned());
     format!("the engine thread panicked: {}", msg.unwrap_or_else(|| "(no message)".into()))
@@ -727,6 +1016,10 @@ struct Queued {
     req: Request,
     /// The request's reasoning budget, handed to the engine with it.
     budget: Option<gb_engine::ReasoningBudget>,
+    /// The request's token rule, handed to the engine with it.
+    constraint: Option<Box<dyn gb_engine::TokenConstraint>>,
+    /// The request's sampling penalties, handed to the engine with it.
+    penalties: Option<gb_engine::Penalties>,
     events: StreamSender<SeqMsg>,
     since: Instant,
     deadline: Instant,
@@ -748,11 +1041,15 @@ struct ScoreStream {
     ticket: Ticket,
     out: oneshot::Sender<Result<Scored, SeqError>>,
     deadline: Instant,
+    /// Tokens this request reserved while it overtook a blocked head (0 otherwise): see `gb_sched::backfill::may_overtake`.
+    charged: u64,
 }
 struct Stream {
     ticket: Ticket,
     tx: StreamSender<SeqMsg>,
     deadline: Instant,
+    /// Tokens this request reserved while it overtook a blocked head (0 otherwise): see `gb_sched::backfill::may_overtake`.
+    charged: u64,
 }
 
 #[derive(Default)]
@@ -766,6 +1063,10 @@ struct Loop {
     draining: Option<Instant>,
     /// Recoverable step errors in a row.
     consecutive: u32,
+    /// Admission rounds so far: the clock the backfill window counts (`gb_sched::backfill`).
+    round: u64,
+    /// The queue's front request, as `RuntimeConfig::admission_backfill` tracks it.
+    aging: HeadAging,
 }
 
 enum Exit {
@@ -815,7 +1116,7 @@ fn run(engine: &mut dyn ServeEngine, rx: &Receiver<Cmd>, lp: &mut Loop, m: &Metr
         expire_scores(engine, lp, m);
         expire_requests(engine, lp, m);
         expire_queue(lp, m, cfg);
-        admit(engine, lp, m);
+        admit(engine, lp, m, cfg.admission_backfill);
         let request_deadline = lp.streams.values().map(|s| s.deadline).chain(lp.scores.values().map(|s| s.deadline)).min();
         let work_deadline = lp.draining.into_iter().chain(request_deadline).min();
         engine.set_slice_deadline(work_deadline);
@@ -911,6 +1212,7 @@ fn snapshot(engine: &dyn ServeEngine, m: &Metrics) {
     *o.prefill.lock().unwrap_or_else(|e| e.into_inner()) = engine.prefill_stats();
     *m.prefix.lock().unwrap_or_else(|e| e.into_inner()) = engine.prefix_stats();
     *m.graphs.lock().unwrap_or_else(|e| e.into_inner()) = engine.graph_counters();
+    *m.penalties.lock().unwrap_or_else(|e| e.into_inner()) = engine.penalty_stats();
     *o.snapshot_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
 }
 
@@ -973,6 +1275,8 @@ fn enqueue_score(
         ticket,
         req: placeholder,
         budget: None,
+        constraint: None,
+        penalties: None,
         events,
         since: Instant::now(),
         deadline,
@@ -1035,6 +1339,8 @@ fn enqueue(
         return refuse(ack, Refusal::ShuttingDown);
     }
     let req_budget = req.reasoning_budget;
+    let constraint = req.constraint.take();
+    let penalties = req.penalties;
     let req = Request {
         prompt: req.prompt,
         sampling: req.sampling,
@@ -1046,6 +1352,10 @@ fn enqueue(
     };
     let budget = req_budget;
     if let Err(e) = engine.validate(&req) {
+        return refuse(ack, Refusal::Rejected(e));
+    }
+    // penalties this engine cannot apply exactly are refused now, by field name, not after the request waited for a slot
+    if let Some(e) = penalties.as_ref().and_then(|p| engine.validate_penalties(p).err()) {
         return refuse(ack, Refusal::Rejected(e));
     }
     // a request whose prefill cannot finish before its deadline, even at the backend's optimistic rate and from the longest cached prefix, is
@@ -1061,17 +1371,55 @@ fn enqueue(
         m.queue_full.fetch_add(1, Ordering::Relaxed);
         return refuse(ack, Refusal::QueueFull { depth: cfg.queue_depth });
     }
-    lp.queue.push_back(Queued { ticket, req, budget, events, since: Instant::now(), deadline, score: None });
+    lp.queue.push_back(Queued {
+        ticket,
+        req,
+        budget,
+        constraint,
+        penalties,
+        events,
+        since: Instant::now(),
+        deadline,
+        score: None,
+    });
     let _ = ack.send(Ok(()));
 }
 
-/// Move requests from the front of the queue into the engine while they fit. Strictly in order: a request that does not fit yet
-/// holds the line (a later, smaller one never overtakes it).
-fn admit(engine: &mut dyn ServeEngine, lp: &mut Loop, m: &Metrics) {
-    while let Some(front) = lp.queue.front() {
-        match front.score.as_ref().map_or_else(|| engine.would_admit(&front.req), |s| engine.score_would_admit(&s.0)) {
-            Ok(()) => {}
-            Err(AdmitError::NoSlot | AdmitError::NoMemory { .. }) if engine.busy() => break, // wait for a running sequence to finish
+/// What admitting a queued request would answer now, without reserving anything: a score or a generation request.
+fn fits(engine: &dyn ServeEngine, q: &Queued) -> Result<(), AdmitError> {
+    q.score.as_ref().map_or_else(|| engine.would_admit(&q.req), |s| engine.score_would_admit(&s.0))
+}
+
+/// What a queued request reserves from the KV pool, in tokens: a score its prompt, a generation its whole budget.
+fn needs(q: &Queued) -> u64 {
+    match &q.score {
+        Some((req, _, _)) => req.prompt.len() as u64,
+        None => (q.req.prompt.len() + q.req.max_new) as u64,
+    }
+}
+
+/// The tokens the requests admitted past a blocked head still hold. Each leaves the count when its stream ends.
+fn overtaken_tokens(lp: &Loop) -> u64 {
+    lp.streams.values().map(|s| s.charged).chain(lp.scores.values().map(|s| s.charged)).sum()
+}
+
+/// Move requests from the queue into the engine while they fit, the front first. By default this is strict: a request that does
+/// not fit yet holds the line, and a later, smaller one never overtakes it. With `policy` set, a later request that fits may
+/// overtake a blocked front for as long as the front has waited `policy.max_wait_rounds` rounds, and only into the room the front
+/// does not need (`gb_sched::backfill`).
+fn admit(engine: &mut dyn ServeEngine, lp: &mut Loop, m: &Metrics, policy: Backfill) {
+    lp.round += 1;
+    loop {
+        let Some(front) = lp.queue.front() else { return };
+        let head = front.ticket;
+        let head_fits = match fits(&*engine, front) {
+            Ok(()) => true,
+            // the head waits for a running sequence to give its KV memory back; each pass that defers it for that is counted
+            Err(AdmitError::NoMemory { .. }) if engine.busy() => {
+                m.observability.kv_waits.fetch_add(1, Ordering::Relaxed);
+                false
+            }
+            Err(AdmitError::NoSlot) if engine.busy() => false, // wait for a running sequence to finish
             Err(e) => {
                 // idle and still no room (or an error `validate` should have caught): waiting cannot help
                 let q = lp.queue.pop_front().unwrap();
@@ -1079,8 +1427,21 @@ fn admit(engine: &mut dyn ServeEngine, lp: &mut Loop, m: &Metrics) {
                 q.fail(SeqError::new(FailKind::Engine, format!("no capacity for this request: {e:?}")));
                 continue;
             }
-        }
-        let q = lp.queue.pop_front().unwrap();
+        };
+        let queued = lp.queue.len();
+        // The room the head does not need is what overtakers may take (`may_overtake`), counted against the tokens the
+        // overtakers already run with. Without a capacity to reserve against, nothing overtakes.
+        let capacity = engine.kv_stats().map(|(_, total)| total);
+        let head_need = needs(&lp.queue[0]);
+        let charged = overtaken_tokens(lp);
+        let Some(at) = backfill::pick(policy, &mut lp.aging, head, lp.round, queued, head_fits, |i| {
+            let q = &lp.queue[i];
+            fits(&*engine, q).is_ok() && capacity.is_some_and(|c| may_overtake(c, head_need, charged, needs(q)))
+        }) else {
+            return;
+        };
+        let q = lp.queue.remove(at).expect("pick returns a queued position");
+        let charged_now = if at > 0 { needs(&q) } else { 0 };
         if let Some((req, out, deadline)) = q.score {
             let plen = req.prompt.len() as u64;
             match engine.score_submit(req) {
@@ -1088,7 +1449,7 @@ fn admit(engine: &mut dyn ServeEngine, lp: &mut Loop, m: &Metrics) {
                     m.decisions_admitted.fetch_add(1, Ordering::Relaxed);
                     m.decision_prompt_tokens.fetch_add(plen, Ordering::Relaxed);
                     lp.admitted.insert(q.ticket, id);
-                    lp.scores.insert(id, ScoreStream { ticket: q.ticket, out, deadline });
+                    lp.scores.insert(id, ScoreStream { ticket: q.ticket, out, deadline, charged: charged_now });
                 }
                 Err(e) => {
                     m.rejected.fetch_add(1, Ordering::Relaxed);
@@ -1098,13 +1459,13 @@ fn admit(engine: &mut dyn ServeEngine, lp: &mut Loop, m: &Metrics) {
             continue;
         }
         let plen = q.req.prompt.len() as u64;
-        match engine.submit_deferred_with_budget(q.req, q.budget) {
+        match engine.submit_deferred_with_penalties(q.req, q.budget, q.constraint, q.penalties) {
             Ok(id) => {
                 m.observability.queue.record(q.since.elapsed());
                 m.requests.fetch_add(1, Ordering::Relaxed);
                 m.prompt_tokens.fetch_add(plen, Ordering::Relaxed);
                 lp.admitted.insert(q.ticket, id);
-                lp.streams.insert(id, Stream { ticket: q.ticket, tx: q.events, deadline: q.deadline });
+                lp.streams.insert(id, Stream { ticket: q.ticket, tx: q.events, deadline: q.deadline, charged: charged_now });
             }
             Err(e) => {
                 m.rejected.fetch_add(1, Ordering::Relaxed);
@@ -1228,7 +1589,10 @@ fn fail_everything(lp: &mut Loop, why: SeqError) {
 /// The engine cannot go on: refuse everything, answer every request with an error, and hand over to `on_fatal`.
 fn die(info: &FatalInfo, rx: &Receiver<Cmd>, lp: &mut Loop, m: &Metrics, cfg: &RuntimeConfig) {
     m.set_state(State::Failed);
-    eprintln!("rexl3 level=fatal event=engine_failed panicked={} reason=\"{}\"", info.panicked, info.reason);
+    eprintln!(
+        "rexl3 level=fatal event=engine_failed panicked={} boot_refused={} reason=\"{}\"",
+        info.panicked, info.boot_refused, info.reason
+    );
     let why = SeqError::new(FailKind::EngineDown, format!("the engine failed: {}", info.reason));
     let watch: Vec<StreamSender<SeqMsg>> =
         lp.streams.values().map(|s| s.tx.clone()).chain(lp.queue.iter().map(|q| q.events.clone())).collect();

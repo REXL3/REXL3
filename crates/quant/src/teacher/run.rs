@@ -31,7 +31,15 @@ fn err(e: impl std::fmt::Display) -> QuantError {
     QuantError::Shape(e.to_string())
 }
 
-fn write_hessians(dir: &Path, h: &Hessians, counts: &crate::capture::Counts, layer: usize) -> Result<()> {
+/// Writes one module of a capture folder (`crate::capture_folder`): the H of every qmap, its counts, and which linears read it.
+fn write_hessians(
+    dir: &Path,
+    h: &Hessians,
+    counts: &crate::capture::Counts,
+    layer: usize,
+    cfg: &super::config::Config,
+    specs: &[super::config::Target],
+) -> Result<()> {
     std::fs::create_dir_all(dir).map_err(err)?;
     let parts: Vec<Part> = h
         .iter()
@@ -48,8 +56,29 @@ fn write_hessians(dir: &Path, h: &Hessians, counts: &crate::capture::Counts, lay
         .iter()
         .map(|(q, (r, d))| (q.clone(), json!({"count": r, "dropped": d, "k": h.get(q).map(|x| x.0)})))
         .collect();
-    let info = json!({"module": layer + 1, "qmaps": qm, "routing_counts": counts.routing.get(&layer)});
+    let readers = readers_of(cfg, specs, h);
+    // each module is captured against the modules before it quantized (`run`), from the family's Rust teacher
+    let info = json!({"module": layer + 1, "qmaps": qm, "routing_counts": counts.routing.get(&layer), "readers": readers,
+                      "prefix": "quantized", "route": "rust"});
     std::fs::write(dir.join("capture.json"), serde_json::to_string_pretty(&info).map_err(err)?).map_err(err)
+}
+
+/// The linears that read each captured qmap: `capture.json` `readers`. The qmaps are the capture's own
+/// (`config::qmap_of` in all-experts mode, as `prefix` captures: every routed expert's and the shared expert's gate/up
+/// read `<p>.mlp.experts.input`).
+fn readers_of<'a>(
+    cfg: &super::config::Config,
+    specs: &'a [super::config::Target],
+    h: &Hessians,
+) -> BTreeMap<String, Vec<&'a str>> {
+    let mut readers: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    for t in specs {
+        let q = super::config::qmap_of(cfg, t, true);
+        if h.contains_key(&q) {
+            readers.entry(q).or_default().push(t.key.as_str());
+        }
+    }
+    readers
 }
 
 /// Differing elements (by bits) and the largest absolute difference.
@@ -129,7 +158,7 @@ pub fn run(cfg: &RunConfig) -> Result<Value> {
         let counts = cap.counts.clone();
         let hess = cap.finish(&g)?;
         let capture_s = c1.elapsed().as_secs_f64();
-        write_hessians(&mdir, &hess, &counts, l)?;
+        write_hessians(&mdir, &hess, &counts, l, &t.cfg, &super::config::targets(&t.cfg, l))?;
         let cmp = match &odir {
             Some(d) if d.join("hessians.safetensors").exists() => Some(compare_module(d, &hess, &counts, l)?),
             _ => None,
@@ -140,6 +169,11 @@ pub fn run(cfg: &RunConfig) -> Result<Value> {
             let q0 = Instant::now();
             let qs = quantize_layer(&mut g, &t, l, &hess, cfg.bits, (l + 1) as u64)?;
             let quantize_s = q0.elapsed().as_secs_f64();
+            // tensors rounded without calibration, by name and reason (empty when every Hessian calibrated)
+            let uncalibrated: Vec<Value> = qs
+                .iter()
+                .filter_map(|q| q.out.uncalibrated.as_ref().map(|u| json!({"key": q.key, "reason": u.to_string()})))
+                .collect();
             let specs = super::config::targets(&t.cfg, l);
             let deq = qs.into_iter().map(|q| (q.key, q.weight)).collect();
             let a0 = Instant::now();
@@ -149,6 +183,7 @@ pub fn run(cfg: &RunConfig) -> Result<Value> {
                 hq[i] = t.forward(&g, &lq, &hq[i], b)?;
             }
             rep["quantize_s"] = json!(quantize_s);
+            rep["uncalibrated"] = json!(uncalibrated);
             rep["advance_s"] = json!(a0.elapsed().as_secs_f64());
         }
         eprintln!(" -- module {}: {}", l + 1, serde_json::to_string(&rep).unwrap_or_default());
@@ -156,4 +191,36 @@ pub fn run(cfg: &RunConfig) -> Result<Value> {
     }
     Ok(json!({"model": cfg.model, "batches": batches.len(), "rows": rows.ids.len(), "bits": cfg.bits,
               "capture_gemm": format!("{:?}", cfg.opts.capture_gemm), "modules": report, "times": times}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readers_name_the_linears_of_each_captured_qmap() {
+        let c = super::super::config::Config::from_json(
+            &serde_json::from_str(include_str!("../../../../testdata/minicpmv4_7/config.json")).unwrap(),
+            None,
+        )
+        .unwrap();
+        let specs = super::super::config::targets(&c, 3);
+        let attn = specs.iter().find(|t| t.key.ends_with("self_attn.q_proj")).unwrap().group.clone();
+        let experts = "model.language_model.layers.3.mlp.experts.input".to_string();
+        let h: Hessians = [(attn.clone(), (4, vec![0.0; 16], 1)), (experts.clone(), (4, vec![0.0; 16], 1))].into_iter().collect();
+        let r = readers_of(&c, &specs, &h);
+        assert_eq!(r.len(), 2, "only captured qmaps are listed");
+        // all-experts mode: every routed expert's gate/up and the shared expert's gate/up read one input
+        let ex = &r[experts.as_str()];
+        assert_eq!(ex.len(), 2 * 256 + 2, "{}", ex.len());
+        assert!(
+            ex.iter().any(|k| k.ends_with("experts.255.up_proj")) && ex.iter().any(|k| k.ends_with("shared_expert.gate_proj"))
+        );
+        let keys = &r[attn.as_str()];
+        assert!(
+            ["q_proj", "k_proj", "v_proj"].iter().all(|p| keys.iter().any(|k| k.ends_with(&format!("self_attn.{p}")))),
+            "{keys:?}"
+        );
+        assert!(!keys.iter().any(|k| k.ends_with("o_proj")));
+    }
 }

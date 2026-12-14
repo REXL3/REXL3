@@ -1,0 +1,15 @@
+32 over 8, block 8, causal true, block only to window 8894420fc255cf92
+32 over 8, block 8, causal false, block only to window 569246281a33a615
+32 over 8, block 16, causal true, block only to window f5d7a446b506fa5f
+16 over 2, block 8, causal true, block only to window 8afa6eb0413e8480
+16 over 2, block 8, causal false, block only to window 648fdc02614eac73
+32 over 8, block 8, causal true, past the window and the ring 80c1b1903efbe2af
+32 over 8, block 8, causal false, past the window and the ring 2c380583e5491103
+32 over 8, block 16, causal true, past the window and the ring 4e82f8e18c004520
+16 over 2, block 8, causal true, past the window and the ring 8c3ce214a2d0b141
+16 over 2, block 8, causal false, past the window and the ring 14440ac6b5d79fe1
+32 over 8, block 8, causal true, edges 316fa4db6feba89a
+32 over 8, block 8, causal false, edges f02296e24bafe654
+32 over 8, block 16, causal true, edges 9e72fa74ecf2955d
+16 over 2, block 8, causal true, edges 567b17c801ca0696
+16 over 2, block 8, causal false, edges 4749b31e281b4ce1

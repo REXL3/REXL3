@@ -121,7 +121,7 @@ mod readout_support;
 use readout_support::{bits, check_against_row, check_rows, compare};
 
 fn readout(b: &mut NemotronBackend<NemotronModel>, slot: usize, prompt: &[u32], grid: usize) -> (RowRecords, Vec<f32>) {
-    assert!(b.set_prefill_row_limit(Some(grid)));
+    assert!(b.set_prefill_row_limit(Some(grid)).applied());
     b.score_begin(slot, true);
     let mut done = 0;
     let last = loop {
@@ -222,7 +222,7 @@ fn real_pack_readout_oracle_and_repeatable_generation() {
     let first = b.m.prefill_chunk(&generation_batch, Some(live_prompt.len() - 1)).unwrap().unwrap();
     let mut interleaved_generation = vec![first.ids[0] as u32];
     b.score_begin(0, true);
-    assert!(b.set_prefill_row_limit(Some(37)));
+    assert!(b.set_prefill_row_limit(Some(37)).applied());
     let (mut readout_done, mut interleaved_steps, mut interleaved_last) = (0, 0, Vec::new());
     for _ in 1..8 {
         if readout_done < prompt.len() {

@@ -302,9 +302,21 @@ pub trait TreeRoundHost {
 /// assembled in the REQUEST's row order (row `r`'s output read from its designated window's row) — the shape
 /// `Backend::step_tree` answers with, whatever order the windows ran in.
 pub fn verify_tree<H: TreeRoundHost>(host: &mut H, w: &TreeWindows, candidates: usize) -> Result<Vec<RowOutput>, String> {
+    verify_tree_with(host, w, candidates, |_, _| Ok(()))
+}
+
+/// [`verify_tree`], calling `after_path(host, p)` right after path `p`'s window ran, while its head output is still the host's last:
+/// the next path's window writes it again (the sampling penalties keep a watched slot's rows there, `Dsv41Backend::step_tree`).
+pub fn verify_tree_with<H: TreeRoundHost>(
+    host: &mut H,
+    w: &TreeWindows,
+    candidates: usize,
+    mut after_path: impl FnMut(&mut H, usize) -> Result<(), String>,
+) -> Result<Vec<RowOutput>, String> {
     let mut per_path = Vec::with_capacity(w.paths.len());
     for p in 0..w.paths.len() {
         per_path.push(host.tree_path_window(&w.window_tokens(p), w.first_position, candidates)?);
+        after_path(host, p)?;
     }
     let mut out = Vec::with_capacity(w.tokens.len());
     out.push(per_path[0][0].clone());

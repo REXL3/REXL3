@@ -20,6 +20,9 @@ impl Part {
     pub fn i16(name: String, shape: Vec<usize>, v: &[i16]) -> Part {
         Part { name, dtype: "I16", shape, bytes: v.iter().flat_map(|x| x.to_le_bytes()).collect() }
     }
+    pub fn f32(name: String, shape: Vec<usize>, v: &[f32]) -> Part {
+        Part { name, dtype: "F32", shape, bytes: v.iter().flat_map(|x| x.to_le_bytes()).collect() }
+    }
     pub fn i32_scalar(name: String, v: i32) -> Part {
         Part { name, dtype: "I32", shape: vec![], bytes: v.to_le_bytes().to_vec() }
     }

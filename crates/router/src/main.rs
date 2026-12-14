@@ -56,6 +56,7 @@ use std::time::Duration;
 
 const USAGE: &str = "usage: rexl3-router --endpoint URL [--endpoint URL ...] [--bind IP:PORT (0.0.0.0:8080)]
   [--admin-bind IP:PORT (admin API off when absent)] [--admin-token TOKEN | env REXL3_ROUTER_ADMIN_TOKEN]
+  [--backend-api-key-file PATH (the backends' --api-key-file key: sent to read their /metrics, required on the router's /metrics)]
   [--probe-interval-ms N (2000)] [--probe-timeout-ms N (2000)] [--probe-fail-threshold K (3)] [--probe-recover-threshold M (2)]
   [--probe-path PATH (/health/ready)]
   [--affinity-capacity N (100000)] [--affinity-ttl-secs N (1800)] [--affinity-prefix-bytes N (32768)] [--affinity-max-skew N (16)]
@@ -92,6 +93,10 @@ fn parse_args(args: impl IntoIterator<Item = String>, env_token: Option<String>)
             "--bind" => o.bind = val("--bind")?,
             "--admin-bind" => o.admin_bind = Some(val("--admin-bind")?),
             "--admin-token" => o.admin_token = Some(val("--admin-token")?).filter(|t| !t.is_empty()),
+            "--backend-api-key-file" => {
+                let path = val("--backend-api-key-file")?;
+                o.cfg.backend_api_key = Some(app::BackendKey::from_file(std::path::Path::new(&path))?);
+            }
             "--probe-interval-ms" => {
                 o.cfg.probe_interval = Duration::from_millis(num("--probe-interval-ms", val("--probe-interval-ms")?)?)
             }
@@ -222,6 +227,28 @@ mod arg_tests {
 
     fn parse(args: &[&str]) -> Result<Opts, String> {
         parse_args(args.iter().map(|s| s.to_string()), None)
+    }
+
+    #[test]
+    fn the_backend_key_comes_from_a_private_file() {
+        use std::os::unix::fs::PermissionsExt;
+        assert!(parse(&["--endpoint", "http://a:1"]).ok().unwrap().cfg.backend_api_key.is_none());
+        let dir = std::env::temp_dir().join(format!("rexl3-router-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("key");
+        std::fs::write(&file, "test-key-0123456\n").unwrap();
+        let arg = file.to_str().unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let e = parse(&["--endpoint", "http://a:1", "--backend-api-key-file", arg]).err().unwrap();
+        assert!(e.contains("chmod 600") && !e.contains("test-key"), "{e}");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let o = parse(&["--endpoint", "http://a:1", "--backend-api-key-file", arg]).ok().unwrap();
+        assert_eq!(o.cfg.backend_api_key.unwrap().bearer(), "Bearer test-key-0123456");
+        std::fs::write(&file, "short\n").unwrap();
+        assert!(parse(&["--endpoint", "http://a:1", "--backend-api-key-file", arg]).is_err());
+        assert!(parse(&["--endpoint", "http://a:1", "--backend-api-key-file", dir.join("absent").to_str().unwrap()]).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

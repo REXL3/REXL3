@@ -3,9 +3,22 @@
 # once every lock is held the launcher releases the barrier (the go step below, same order) and the servers start together
 # rendezvous: --tp-peer 203.0.113.1:29600 on every rank; leader http://198.51.100.1:8080
 ### ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 rexl3@198.51.100.1 bash -s   # node A1: start rank 0
-d=/tmp/rexl3-cluster-example-4node/tp4
+IFS= read -r k || k=
+s="$HOME"/.local/state/rexl3-cluster/example-4node
+d="$HOME"/.local/state/rexl3-cluster/example-4node/tp4
+rexl3_private_state() {
+  umask 077
+  mkdir -p "$d" 2>/dev/null || return 1
+  if [ -L "$d" ] || [ ! -d "$d" ] || [ ! -O "$d" ]; then return 2; fi
+  chmod 700 "$d" 2>/dev/null || return 2
+  if [ -L "$s" ]; then return 2; fi
+  local u m; u=$(stat -c %u "$s" 2>/dev/null) || return 2; m=$(stat -c %a "$s" 2>/dev/null) || return 2
+  if [ "$u" != "$(id -u)" ] && [ "$u" != 0 ]; then return 2; fi
+  case "$m" in [1357]???) ;; *[2367]?|*[2367]) return 2 ;; esac
+  return 0
+}
 bin=/opt/rexl3/rexl3-serve
-mkdir -p "$d" || { echo state_dir_unwritable; exit 74; }
+rexl3_private_state; case $? in 0) ;; 1) echo state_dir_unwritable; exit 74 ;; *) echo state_dir_unsafe; exit 74 ;; esac
 touch "$d/launcher.beat"
 if [ -s "$d/rank0.pid" ]; then
   p=$(cat "$d/rank0.pid")
@@ -14,7 +27,13 @@ if [ -s "$d/rank0.pid" ]; then
   fi
 fi
 rm -f "$d/rank0.pid" "$d/rank0.wpid" "$d/rank0.exit" "$d/rank0.state" "$d/rank0.go" "$d/rank0.stop"
+case $k in *[!0-9a-f]*) k= ;; esac
+[ ${#k} -eq 64 ] || { echo group_key_invalid; exit 74; }
+rm -f "$d/tp.key"
+printf 'rexl3-tp-key-v1 %s\n' "$k" > "$d/tp.key" || { echo group_key_unwritable; exit 74; }
+k=
 [ -s "$d/rank0.log" ] && mv -f "$d/rank0.log" "$d/rank0.log.prev"
+rm -f "$d/rank0.run"
 cat > "$d/rank0.run" <<'REXL3_RUN'
 #!/usr/bin/env bash
 # rexl3-cluster: cluster example-4node group tp4 rank 0 of 4 on node A1
@@ -22,10 +41,13 @@ cat > "$d/rank0.run" <<'REXL3_RUN'
 # Two-phase start: the lock is taken first and the server is NOT started until the launcher has seen every rank's lock
 # held and writes this rank's go file, so no rank's connect clock runs while another rank still queues for its lock.
 for f in /proc/$$/fd/*; do n=${f##*/}; [ "$n" -gt 2 ] 2>/dev/null && [ "$n" -lt 255 ] && eval "exec $n>&-"; done 2>/dev/null
-d=/tmp/rexl3-cluster-example-4node/tp4
+d="$HOME"/.local/state/rexl3-cluster/example-4node/tp4
 bin=/opt/rexl3/rexl3-serve
 lock=/tmp/rexl3-gpu.lock
 echo $$ > "$d/rank0.wpid"
+key="$d/tp.key"
+exec 8<"$key" || { echo group_key_missing > "$d/rank0.state"; echo 78 > "$d/rank0.exit"; exit 78; }
+rm -f "$key"
 [ -e "$lock" ] || : > "$lock"
 exec 9<"$lock"
 if ! flock -w 300 9; then
@@ -53,8 +75,9 @@ export NCCL_MAX_NCHANNELS=4
 export NCCL_PROTO=Simple
 export NCCL_SOCKET_IFNAME==eth1
 export REXL3_NEMO_GRAPHS=on
-/opt/rexl3/rexl3-serve --model /srv/models/big-moe-exl3 --allow-unvalidated-pack --backend cuda --no-vision --slots 8 --max-model-len 65536 --kv-tokens 65536 --prefill-chunk 256 --spec auto --prefix-cache off --served-model-name big --host 0.0.0.0 --port 8080 --tp-ranks 4 --tp-rank 0 --tp-peer 203.0.113.1:29600 --tp-connect-timeout 600 --tp-ready-timeout 900 --tp-peer-timeout 15 --shutdown-grace 30 >> "$d/rank0.log" 2>&1 &
+/opt/rexl3/rexl3-serve --model /srv/models/big-moe-exl3 --allow-unvalidated-pack --backend cuda --no-vision --slots 8 --max-model-len 65536 --kv-tokens 65536 --prefill-chunk 256 --spec auto --prefix-cache off --served-model-name big --host 0.0.0.0 --port 8080 --tp-ranks 4 --tp-rank 0 --tp-peer 203.0.113.1:29600 --tp-connect-timeout 600 --tp-ready-timeout 900 --tp-peer-timeout 15 --shutdown-grace 30 <&8 8<&- >> "$d/rank0.log" 2>&1 &
 pid=$!
+exec 8<&-
 echo "$pid" > "$d/rank0.pid"
 echo running > "$d/rank0.state"
 # the watcher: it ends within a poll of the server, signals only the server it started (same start time, same binary),
@@ -95,9 +118,22 @@ setsid nohup bash "$d/rank0.run" </dev/null >/dev/null 2>&1 &
 echo "launched group tp4 rank 0"
 ### end
 ### ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 rexl3@198.51.100.2 bash -s   # node A2: start rank 1
-d=/tmp/rexl3-cluster-example-4node/tp4
+IFS= read -r k || k=
+s="$HOME"/.local/state/rexl3-cluster/example-4node
+d="$HOME"/.local/state/rexl3-cluster/example-4node/tp4
+rexl3_private_state() {
+  umask 077
+  mkdir -p "$d" 2>/dev/null || return 1
+  if [ -L "$d" ] || [ ! -d "$d" ] || [ ! -O "$d" ]; then return 2; fi
+  chmod 700 "$d" 2>/dev/null || return 2
+  if [ -L "$s" ]; then return 2; fi
+  local u m; u=$(stat -c %u "$s" 2>/dev/null) || return 2; m=$(stat -c %a "$s" 2>/dev/null) || return 2
+  if [ "$u" != "$(id -u)" ] && [ "$u" != 0 ]; then return 2; fi
+  case "$m" in [1357]???) ;; *[2367]?|*[2367]) return 2 ;; esac
+  return 0
+}
 bin=/opt/rexl3/rexl3-serve
-mkdir -p "$d" || { echo state_dir_unwritable; exit 74; }
+rexl3_private_state; case $? in 0) ;; 1) echo state_dir_unwritable; exit 74 ;; *) echo state_dir_unsafe; exit 74 ;; esac
 touch "$d/launcher.beat"
 if [ -s "$d/rank1.pid" ]; then
   p=$(cat "$d/rank1.pid")
@@ -106,7 +142,13 @@ if [ -s "$d/rank1.pid" ]; then
   fi
 fi
 rm -f "$d/rank1.pid" "$d/rank1.wpid" "$d/rank1.exit" "$d/rank1.state" "$d/rank1.go" "$d/rank1.stop"
+case $k in *[!0-9a-f]*) k= ;; esac
+[ ${#k} -eq 64 ] || { echo group_key_invalid; exit 74; }
+rm -f "$d/tp.key"
+printf 'rexl3-tp-key-v1 %s\n' "$k" > "$d/tp.key" || { echo group_key_unwritable; exit 74; }
+k=
 [ -s "$d/rank1.log" ] && mv -f "$d/rank1.log" "$d/rank1.log.prev"
+rm -f "$d/rank1.run"
 cat > "$d/rank1.run" <<'REXL3_RUN'
 #!/usr/bin/env bash
 # rexl3-cluster: cluster example-4node group tp4 rank 1 of 4 on node A2
@@ -114,10 +156,13 @@ cat > "$d/rank1.run" <<'REXL3_RUN'
 # Two-phase start: the lock is taken first and the server is NOT started until the launcher has seen every rank's lock
 # held and writes this rank's go file, so no rank's connect clock runs while another rank still queues for its lock.
 for f in /proc/$$/fd/*; do n=${f##*/}; [ "$n" -gt 2 ] 2>/dev/null && [ "$n" -lt 255 ] && eval "exec $n>&-"; done 2>/dev/null
-d=/tmp/rexl3-cluster-example-4node/tp4
+d="$HOME"/.local/state/rexl3-cluster/example-4node/tp4
 bin=/opt/rexl3/rexl3-serve
 lock=/tmp/rexl3-gpu.lock
 echo $$ > "$d/rank1.wpid"
+key="$d/tp.key"
+exec 8<"$key" || { echo group_key_missing > "$d/rank1.state"; echo 78 > "$d/rank1.exit"; exit 78; }
+rm -f "$key"
 [ -e "$lock" ] || : > "$lock"
 exec 9<"$lock"
 if ! flock -w 300 9; then
@@ -145,8 +190,9 @@ export NCCL_MAX_NCHANNELS=4
 export NCCL_PROTO=Simple
 export NCCL_SOCKET_IFNAME==eth1
 export REXL3_NEMO_GRAPHS=on
-/opt/rexl3/rexl3-serve --model /srv/models/big-moe-exl3 --allow-unvalidated-pack --backend cuda --no-vision --slots 8 --max-model-len 65536 --kv-tokens 65536 --prefill-chunk 256 --spec auto --prefix-cache off --tp-ranks 4 --tp-rank 1 --tp-peer 203.0.113.1:29600 --tp-connect-timeout 600 --tp-ready-timeout 900 --tp-peer-timeout 15 --shutdown-grace 30 >> "$d/rank1.log" 2>&1 &
+/opt/rexl3/rexl3-serve --model /srv/models/big-moe-exl3 --allow-unvalidated-pack --backend cuda --no-vision --slots 8 --max-model-len 65536 --kv-tokens 65536 --prefill-chunk 256 --spec auto --prefix-cache off --tp-ranks 4 --tp-rank 1 --tp-peer 203.0.113.1:29600 --tp-connect-timeout 600 --tp-ready-timeout 900 --tp-peer-timeout 15 --shutdown-grace 30 <&8 8<&- >> "$d/rank1.log" 2>&1 &
 pid=$!
+exec 8<&-
 echo "$pid" > "$d/rank1.pid"
 echo running > "$d/rank1.state"
 # the watcher: it ends within a poll of the server, signals only the server it started (same start time, same binary),
@@ -180,9 +226,22 @@ setsid nohup bash "$d/rank1.run" </dev/null >/dev/null 2>&1 &
 echo "launched group tp4 rank 1"
 ### end
 ### ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 rexl3@198.51.100.3 bash -s   # node A3: start rank 2
-d=/tmp/rexl3-cluster-example-4node/tp4
+IFS= read -r k || k=
+s="$HOME"/.local/state/rexl3-cluster/example-4node
+d="$HOME"/.local/state/rexl3-cluster/example-4node/tp4
+rexl3_private_state() {
+  umask 077
+  mkdir -p "$d" 2>/dev/null || return 1
+  if [ -L "$d" ] || [ ! -d "$d" ] || [ ! -O "$d" ]; then return 2; fi
+  chmod 700 "$d" 2>/dev/null || return 2
+  if [ -L "$s" ]; then return 2; fi
+  local u m; u=$(stat -c %u "$s" 2>/dev/null) || return 2; m=$(stat -c %a "$s" 2>/dev/null) || return 2
+  if [ "$u" != "$(id -u)" ] && [ "$u" != 0 ]; then return 2; fi
+  case "$m" in [1357]???) ;; *[2367]?|*[2367]) return 2 ;; esac
+  return 0
+}
 bin=/opt/rexl3/rexl3-serve
-mkdir -p "$d" || { echo state_dir_unwritable; exit 74; }
+rexl3_private_state; case $? in 0) ;; 1) echo state_dir_unwritable; exit 74 ;; *) echo state_dir_unsafe; exit 74 ;; esac
 touch "$d/launcher.beat"
 if [ -s "$d/rank2.pid" ]; then
   p=$(cat "$d/rank2.pid")
@@ -191,7 +250,13 @@ if [ -s "$d/rank2.pid" ]; then
   fi
 fi
 rm -f "$d/rank2.pid" "$d/rank2.wpid" "$d/rank2.exit" "$d/rank2.state" "$d/rank2.go" "$d/rank2.stop"
+case $k in *[!0-9a-f]*) k= ;; esac
+[ ${#k} -eq 64 ] || { echo group_key_invalid; exit 74; }
+rm -f "$d/tp.key"
+printf 'rexl3-tp-key-v1 %s\n' "$k" > "$d/tp.key" || { echo group_key_unwritable; exit 74; }
+k=
 [ -s "$d/rank2.log" ] && mv -f "$d/rank2.log" "$d/rank2.log.prev"
+rm -f "$d/rank2.run"
 cat > "$d/rank2.run" <<'REXL3_RUN'
 #!/usr/bin/env bash
 # rexl3-cluster: cluster example-4node group tp4 rank 2 of 4 on node A3
@@ -199,10 +264,13 @@ cat > "$d/rank2.run" <<'REXL3_RUN'
 # Two-phase start: the lock is taken first and the server is NOT started until the launcher has seen every rank's lock
 # held and writes this rank's go file, so no rank's connect clock runs while another rank still queues for its lock.
 for f in /proc/$$/fd/*; do n=${f##*/}; [ "$n" -gt 2 ] 2>/dev/null && [ "$n" -lt 255 ] && eval "exec $n>&-"; done 2>/dev/null
-d=/tmp/rexl3-cluster-example-4node/tp4
+d="$HOME"/.local/state/rexl3-cluster/example-4node/tp4
 bin=/opt/rexl3/rexl3-serve
 lock=/tmp/rexl3-gpu.lock
 echo $$ > "$d/rank2.wpid"
+key="$d/tp.key"
+exec 8<"$key" || { echo group_key_missing > "$d/rank2.state"; echo 78 > "$d/rank2.exit"; exit 78; }
+rm -f "$key"
 [ -e "$lock" ] || : > "$lock"
 exec 9<"$lock"
 if ! flock -w 300 9; then
@@ -230,8 +298,9 @@ export NCCL_MAX_NCHANNELS=4
 export NCCL_PROTO=Simple
 export NCCL_SOCKET_IFNAME==eth1
 export REXL3_NEMO_GRAPHS=on
-/opt/rexl3/rexl3-serve --model /srv/models/big-moe-exl3 --allow-unvalidated-pack --backend cuda --no-vision --slots 8 --max-model-len 65536 --kv-tokens 65536 --prefill-chunk 256 --spec auto --prefix-cache off --tp-ranks 4 --tp-rank 2 --tp-peer 203.0.113.1:29600 --tp-connect-timeout 600 --tp-ready-timeout 900 --tp-peer-timeout 15 --shutdown-grace 30 >> "$d/rank2.log" 2>&1 &
+/opt/rexl3/rexl3-serve --model /srv/models/big-moe-exl3 --allow-unvalidated-pack --backend cuda --no-vision --slots 8 --max-model-len 65536 --kv-tokens 65536 --prefill-chunk 256 --spec auto --prefix-cache off --tp-ranks 4 --tp-rank 2 --tp-peer 203.0.113.1:29600 --tp-connect-timeout 600 --tp-ready-timeout 900 --tp-peer-timeout 15 --shutdown-grace 30 <&8 8<&- >> "$d/rank2.log" 2>&1 &
 pid=$!
+exec 8<&-
 echo "$pid" > "$d/rank2.pid"
 echo running > "$d/rank2.state"
 # the watcher: it ends within a poll of the server, signals only the server it started (same start time, same binary),
@@ -265,9 +334,22 @@ setsid nohup bash "$d/rank2.run" </dev/null >/dev/null 2>&1 &
 echo "launched group tp4 rank 2"
 ### end
 ### ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 rexl3@198.51.100.4 bash -s   # node A4: start rank 3
-d=/tmp/rexl3-cluster-example-4node/tp4
+IFS= read -r k || k=
+s="$HOME"/.local/state/rexl3-cluster/example-4node
+d="$HOME"/.local/state/rexl3-cluster/example-4node/tp4
+rexl3_private_state() {
+  umask 077
+  mkdir -p "$d" 2>/dev/null || return 1
+  if [ -L "$d" ] || [ ! -d "$d" ] || [ ! -O "$d" ]; then return 2; fi
+  chmod 700 "$d" 2>/dev/null || return 2
+  if [ -L "$s" ]; then return 2; fi
+  local u m; u=$(stat -c %u "$s" 2>/dev/null) || return 2; m=$(stat -c %a "$s" 2>/dev/null) || return 2
+  if [ "$u" != "$(id -u)" ] && [ "$u" != 0 ]; then return 2; fi
+  case "$m" in [1357]???) ;; *[2367]?|*[2367]) return 2 ;; esac
+  return 0
+}
 bin=/opt/rexl3/rexl3-serve
-mkdir -p "$d" || { echo state_dir_unwritable; exit 74; }
+rexl3_private_state; case $? in 0) ;; 1) echo state_dir_unwritable; exit 74 ;; *) echo state_dir_unsafe; exit 74 ;; esac
 touch "$d/launcher.beat"
 if [ -s "$d/rank3.pid" ]; then
   p=$(cat "$d/rank3.pid")
@@ -276,7 +358,13 @@ if [ -s "$d/rank3.pid" ]; then
   fi
 fi
 rm -f "$d/rank3.pid" "$d/rank3.wpid" "$d/rank3.exit" "$d/rank3.state" "$d/rank3.go" "$d/rank3.stop"
+case $k in *[!0-9a-f]*) k= ;; esac
+[ ${#k} -eq 64 ] || { echo group_key_invalid; exit 74; }
+rm -f "$d/tp.key"
+printf 'rexl3-tp-key-v1 %s\n' "$k" > "$d/tp.key" || { echo group_key_unwritable; exit 74; }
+k=
 [ -s "$d/rank3.log" ] && mv -f "$d/rank3.log" "$d/rank3.log.prev"
+rm -f "$d/rank3.run"
 cat > "$d/rank3.run" <<'REXL3_RUN'
 #!/usr/bin/env bash
 # rexl3-cluster: cluster example-4node group tp4 rank 3 of 4 on node A4
@@ -284,10 +372,13 @@ cat > "$d/rank3.run" <<'REXL3_RUN'
 # Two-phase start: the lock is taken first and the server is NOT started until the launcher has seen every rank's lock
 # held and writes this rank's go file, so no rank's connect clock runs while another rank still queues for its lock.
 for f in /proc/$$/fd/*; do n=${f##*/}; [ "$n" -gt 2 ] 2>/dev/null && [ "$n" -lt 255 ] && eval "exec $n>&-"; done 2>/dev/null
-d=/tmp/rexl3-cluster-example-4node/tp4
+d="$HOME"/.local/state/rexl3-cluster/example-4node/tp4
 bin=/opt/rexl3/rexl3-serve
 lock=/tmp/rexl3-gpu.lock
 echo $$ > "$d/rank3.wpid"
+key="$d/tp.key"
+exec 8<"$key" || { echo group_key_missing > "$d/rank3.state"; echo 78 > "$d/rank3.exit"; exit 78; }
+rm -f "$key"
 [ -e "$lock" ] || : > "$lock"
 exec 9<"$lock"
 if ! flock -w 300 9; then
@@ -315,8 +406,9 @@ export NCCL_MAX_NCHANNELS=4
 export NCCL_PROTO=Simple
 export NCCL_SOCKET_IFNAME==eth1
 export REXL3_NEMO_GRAPHS=on
-/opt/rexl3/rexl3-serve --model /srv/models/big-moe-exl3 --allow-unvalidated-pack --backend cuda --no-vision --slots 8 --max-model-len 65536 --kv-tokens 65536 --prefill-chunk 256 --spec auto --prefix-cache off --tp-ranks 4 --tp-rank 3 --tp-peer 203.0.113.1:29600 --tp-connect-timeout 600 --tp-ready-timeout 900 --tp-peer-timeout 15 --shutdown-grace 30 >> "$d/rank3.log" 2>&1 &
+/opt/rexl3/rexl3-serve --model /srv/models/big-moe-exl3 --allow-unvalidated-pack --backend cuda --no-vision --slots 8 --max-model-len 65536 --kv-tokens 65536 --prefill-chunk 256 --spec auto --prefix-cache off --tp-ranks 4 --tp-rank 3 --tp-peer 203.0.113.1:29600 --tp-connect-timeout 600 --tp-ready-timeout 900 --tp-peer-timeout 15 --shutdown-grace 30 <&8 8<&- >> "$d/rank3.log" 2>&1 &
 pid=$!
+exec 8<&-
 echo "$pid" > "$d/rank3.pid"
 echo running > "$d/rank3.state"
 # the watcher: it ends within a poll of the server, signals only the server it started (same start time, same binary),
@@ -350,7 +442,7 @@ setsid nohup bash "$d/rank3.run" </dev/null >/dev/null 2>&1 &
 echo "launched group tp4 rank 3"
 ### end
 ### ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 rexl3@198.51.100.1 bash -s   # node A1: release the start barrier of rank 0 (once every rank reports `locked`)
-d=/tmp/rexl3-cluster-example-4node/tp4
+d="$HOME"/.local/state/rexl3-cluster/example-4node/tp4
 r=0
 w=$(cat "$d/rank0.wpid" 2>/dev/null)
 if [ -n "$w" ] && kill -0 "$w" 2>/dev/null && tr '\0' ' ' < "/proc/$w/cmdline" 2>/dev/null | grep -qF -- "rank0.run"; then
@@ -360,7 +452,7 @@ else
 fi
 ### end
 ### ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 rexl3@198.51.100.2 bash -s   # node A2: release the start barrier of rank 1 (once every rank reports `locked`)
-d=/tmp/rexl3-cluster-example-4node/tp4
+d="$HOME"/.local/state/rexl3-cluster/example-4node/tp4
 r=1
 w=$(cat "$d/rank1.wpid" 2>/dev/null)
 if [ -n "$w" ] && kill -0 "$w" 2>/dev/null && tr '\0' ' ' < "/proc/$w/cmdline" 2>/dev/null | grep -qF -- "rank1.run"; then
@@ -370,7 +462,7 @@ else
 fi
 ### end
 ### ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 rexl3@198.51.100.3 bash -s   # node A3: release the start barrier of rank 2 (once every rank reports `locked`)
-d=/tmp/rexl3-cluster-example-4node/tp4
+d="$HOME"/.local/state/rexl3-cluster/example-4node/tp4
 r=2
 w=$(cat "$d/rank2.wpid" 2>/dev/null)
 if [ -n "$w" ] && kill -0 "$w" 2>/dev/null && tr '\0' ' ' < "/proc/$w/cmdline" 2>/dev/null | grep -qF -- "rank2.run"; then
@@ -380,7 +472,7 @@ else
 fi
 ### end
 ### ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 rexl3@198.51.100.4 bash -s   # node A4: release the start barrier of rank 3 (once every rank reports `locked`)
-d=/tmp/rexl3-cluster-example-4node/tp4
+d="$HOME"/.local/state/rexl3-cluster/example-4node/tp4
 r=3
 w=$(cat "$d/rank3.wpid" 2>/dev/null)
 if [ -n "$w" ] && kill -0 "$w" 2>/dev/null && tr '\0' ' ' < "/proc/$w/cmdline" 2>/dev/null | grep -qF -- "rank3.run"; then

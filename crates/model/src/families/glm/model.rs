@@ -251,12 +251,21 @@ struct PendingWindow {
     win: RowBatch,
 }
 
+/// How the head's rows sit in the logits scratch: fp16, `cfg.vocab` wide, the first `TOKENIZER_VOCAB` columns the tokenizer's ids (the
+/// padding past them is never read, as the top-k never reads it).
+pub fn head_layout(cfg: &GlmConfig) -> crate::full_row::RowLayout {
+    crate::full_row::RowLayout { dtype: crate::full_row::RowDtype::F16, stride: cfg.vocab, valid: TOKENIZER_VOCAB }
+}
+
 pub struct GlmModel {
     pub cfg: GlmConfig,
     pub dev: GlmDevice,
     pub stream: Stream,
     pub max_context: usize,
     pub slots: usize,
+    /// The finished prompt's last logits row of each slot whose request reads full rows, on the host: a burst's prompts are sampled
+    /// after the call that ran all their heads, each of which wrote row 0 of the logits.
+    pub prompt_rows: crate::full_row::HostRows,
     layers: usize,
     /// One pool per KDA layer among the layers run, in layer order.
     pools: Vec<kda::Pool>,
@@ -503,6 +512,7 @@ impl GlmModel {
             stream: Stream::new()?,
             max_context: o.max_context,
             slots: o.slots,
+            prompt_rows: crate::full_row::HostRows::new(o.slots, head_layout(&cfg)),
             layers,
             pools,
             latent,
@@ -860,6 +870,7 @@ impl GlmModel {
             p.reset_slot(slot, st)?;
         }
         self.kv_tab.release(slot);
+        self.prompt_rows.forget(slot);
         self.mtp_begin(slot);
         self.dflash_begin(slot);
         self.p2_seg[slot] = None;
@@ -869,6 +880,7 @@ impl GlmModel {
     /// Give back a slot's pages and forget its pending commit.
     pub fn end_slot(&mut self, slot: usize) {
         self.pending.remove(&slot);
+        self.prompt_rows.forget(slot);
         self.kv_tab.release(slot);
         self.p2_seg[slot] = None;
     }
@@ -2384,6 +2396,17 @@ impl GlmModel {
         Ok(all[from * v..(from + n) * v].to_vec())
     }
 
+    /// Row `row` of the last window's logits (`window_candidates`), widened to f32 over the tokenizer's vocabulary: the values its top-k
+    /// read. Valid until the next call that runs the head.
+    pub fn window_row(&mut self, row: usize) -> Result<Vec<f32>, ModelError> {
+        let rows = self.s.logits.bytes() / (self.cfg.vocab * 2);
+        if row >= rows {
+            return Err(ModelError::Request(format!("logits row {row} of a scratch of {rows} rows")));
+        }
+        self.stream.sync()?;
+        Ok(crate::full_row::read_row(&self.s.logits, row, head_layout(&self.cfg))?)
+    }
+
     /// Candidates for every row of a window step (decode or verify): the window, the head, the top-k.
     pub fn window_candidates(&mut self, b: &RowBatch, count: usize) -> Result<Candidates, ModelError> {
         if count == 0 || count > MAX_CANDIDATES {
@@ -2419,7 +2442,10 @@ impl GlmModel {
                 self.forward(&b, Mode::Prefill, Head::LastRow)?;
                 self.mtp_prefill_chunk(slot, start, tokens)?;
                 self.dflash_prefill_chunk(slot, start, tokens.len())?;
-                self.candidates_of(1, count).map(Some)
+                let c = self.candidates_of(1, count)?;
+                // the prompt's last row (row 0 of the logits, which the top-k just read), kept past the burst's later heads
+                self.prompt_rows.keep(slot, 0, &self.s.logits, 0, &self.stream)?;
+                Ok(Some(c))
             }
         }
     }

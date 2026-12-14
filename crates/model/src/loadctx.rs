@@ -14,6 +14,7 @@ use crate::error::ModelError;
 use crate::pack::Pack;
 use gb_cuda::arena::Arena;
 use gb_cuda::exl3_linear::Exl3Weights;
+use gb_cuda::fp8_linear::{pack_bf16, Fp8Weights, TILE as FP8_TILE};
 use gb_cuda::loader::{LoadError, Loader, Options, Report, Xform};
 use gb_cuda::DevBuf;
 use gb_exl3::f16::f64_to_f16;
@@ -182,6 +183,30 @@ impl<'p> LoadCtx<'p> {
             pack.f32_from_bf16(&name, &shape, add_one).map(|v| bytes_of_f32(&v)).map_err(|e| io::Error::other(e.to_string()))
         })?;
         Ok(dst)
+    }
+
+    /// A bf16 `[n, k]` weight quantised in memory to FP8 E4M3 with per-32x32 E8M0 scales on a loader thread.
+    pub fn fp8_from_bf16(&mut self, pack: &'p Pack, name: &str, n: usize, k: usize) -> Result<Fp8Weights, ModelError> {
+        let _e = pack.entry(name, "BF16", &[n, k])?;
+        if self.mode == LoadMode::Serial {
+            let v = pack.bf16(name, &[n, k])?;
+            let raw = bytes_of_u16(&v);
+            let (w, s) = pack_bf16(n, k, &raw).map_err(|e| ModelError::Config(format!("{name}: {e}")))?;
+            return Fp8Weights::new(n, k, &w, &s).map_err(|e| ModelError::Config(format!("{name}: {e}")));
+        }
+        let w_len = n * k;
+        let s_len = (n / FP8_TILE) * (k / FP8_TILE);
+        let name_owned = name.to_string();
+        let buf = self.computed(w_len + s_len, move || {
+            let v = pack.bf16(&name_owned, &[n, k])?;
+            let raw = bytes_of_u16(&v);
+            let (mut w, s) = pack_bf16(n, k, &raw).map_err(|e| ModelError::Config(format!("{name_owned}: {e}")))?;
+            w.extend_from_slice(&s);
+            Ok(w)
+        })?;
+        let w_buf = buf.subview(0, w_len);
+        let s_buf = buf.subview(w_len, s_len);
+        Fp8Weights::from_buffers(n, k, w_buf, s_buf).map_err(|e| ModelError::Config(format!("{name}: {e}")))
     }
 
     /// `len` bytes that `f` computes on a loader thread (for tensors that need a rearrangement); serial mode runs `f` now.

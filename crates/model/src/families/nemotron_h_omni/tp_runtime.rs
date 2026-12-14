@@ -671,6 +671,21 @@ impl<R: NemotronRuntime> NemotronRuntime for lockstep::TpLeader<NemoRt<R>> {
         self.inner().model().vocab_size()
     }
 
+    /// The leader reads its own rows: `lm_head_logits` allreduces the head's scatter, so every rank holds the whole row and no call is
+    /// forwarded.
+
+    fn window_row(&mut self, row: usize) -> Result<Vec<f32>, ModelError> {
+        self.inner_mut().model_mut().window_row(row)
+    }
+
+    fn host_rows(&self) -> Option<&crate::full_row::HostRows> {
+        self.inner().model().host_rows()
+    }
+
+    fn host_rows_mut(&mut self) -> Option<&mut crate::full_row::HostRows> {
+        self.inner_mut().model_mut().host_rows_mut()
+    }
+
     fn has_mtp(&self) -> bool {
         self.inner().model().has_mtp()
     }
@@ -1042,9 +1057,38 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_pool_page_cache_reports_the_pool_room_and_holds_no_pages_of_its_own() {
+        use super::super::backend::NemotronBackend;
+        use gb_engine::Backend;
+        use gb_sched::prefix::CacheBudget;
+        let opts = ModelOptions { slots: 2, kv_pages: 64, max_context: 4096, prefill_rows: 8, layers: None, mtp: false };
+        let pool = CacheBudget { snapshot_slots: 2, page_blocks: 0, snapshot_bytes: 1, page_bytes: 1 };
+        let region = CacheBudget { page_blocks: 16, ..pool };
+        let base = || NemotronBackend::with_runtime(Mock::new(Log::default()), 8, &opts).unwrap();
+        // a region cache reports no pool room
+        assert!(base().with_prefix_cache(77, region).unwrap().prefix_pool_room().is_none());
+        // a pool-page cache is refused for a budget with pages of its own, and reports the runtime's pool otherwise
+        assert!(base().with_pool_prefix_cache(77, region).is_err());
+        let be = base().with_pool_prefix_cache(77, pool).unwrap();
+        let room = be.prefix_pool_room().expect("the pool-page cache reports the runtime's pool");
+        assert_eq!((room.pool_pages, room.write_ahead_tokens), (64, 16));
+        // no page count of its own: the page-aware eviction stays off
+        assert!(be.prefix_free_pages().reported().is_none());
+    }
+
     impl NemotronRuntime for Mock {
         fn vocab_size(&self) -> usize {
             self.vocab
+        }
+        fn kv_pool_room(&self) -> Option<gb_engine::PoolRoom> {
+            Some(gb_engine::PoolRoom {
+                page_tokens: 256,
+                pool_pages: 64,
+                free_pages: 64,
+                slot_pages: vec![0; 2],
+                write_ahead_tokens: 16,
+            })
         }
         fn has_mtp(&self) -> bool {
             self.mtp

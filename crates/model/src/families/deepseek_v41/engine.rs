@@ -267,6 +267,13 @@ pub fn admit_pack(
 /// device the answer is judged against. Everything admission reads that is not the expert budget. `window_bytes` is the
 /// streaming window as the layout will allocate it ([`load::window_bytes_for`]).
 fn request_for(window_bytes: u64, o: &ServeOptions, device: u64) -> Result<AdmissionRequest, ModelError> {
+    // the pool is one whole window per slot (`finish_engine` admits `context x slots`): `--kv-tokens` is refused here, not ignored
+    crate::plan::refuse_kv_tokens_fixed(
+        o.kv_tokens,
+        "DeepSeek-V4.1",
+        &format!("one whole window per slot (--slots {} x --max-model-len {})", o.slots, o.max_model_len),
+    )
+    .map_err(ModelError::Config)?;
     if o.slots == 0 {
         return Err(ModelError::Config("--slots must be at least 1".into()));
     }
@@ -327,6 +334,9 @@ fn scan_and_admit(
     tp_group: Option<&crate::serve::TpOptions>,
 ) -> Result<ScannedRank, ModelError> {
     let t = std::time::Instant::now();
+    // The knob first: a boot that would serve tree rounds is refused by name before the pack is touched, so the refusal
+    // costs the process its start-up and nothing else (no page-cache eviction, no scan, no weight mapped).
+    refuse_spec_tree()?;
     let _ = MODEL_DIR.set(o.model_dir.clone());
     evict_safetensors_page_cache(&o.model_dir, true);
     trim_heap();
@@ -1050,6 +1060,32 @@ fn load_rank(
     Ok(LoadedRank { model, final_admission, per_token })
 }
 
+/// Refuse `REXL3_DSV41_SPEC_TREE` by name, before this rank reads a byte of the pack.
+///
+/// Tree drafting on DeepSeek-V4.1 is not exact, so no boot may run it: a `C=1` tree round already diverges from the
+/// serial chain (first at token 42), and at `C=2` it diverges *silently* between two runs of one prompt, because a
+/// round's `keep == 0` seats return before `verify_degraded` restores the compressor carry. The family therefore
+/// refuses the knob at the head of every boot (single rank, group leader, follower) instead of serving a number nobody
+/// can reproduce, and the server exits 1 with this line before any weight is mapped. `0`, empty and unset all boot as
+/// before: the shipped profiles set none of them.
+pub fn refuse_spec_tree() -> Result<(), ModelError> {
+    refuse_spec_tree_from(|k| gb_cuda::dsv4_moe::runtime_env(k))
+}
+
+/// [`refuse_spec_tree`] over an injected environment, so a test reads the same decision without the process's.
+pub fn refuse_spec_tree_from(env: impl Fn(&str) -> Option<String>) -> Result<(), ModelError> {
+    match env("REXL3_DSV41_SPEC_TREE").as_deref().map(str::trim) {
+        None | Some("") | Some("0") => Ok(()),
+        Some(v) => Err(ModelError::Config(format!(
+            "REXL3_DSV41_SPEC_TREE={v}: tree drafting on DeepSeek-V4.1 is refused until it is exact. A tree round is \
+             inexact at one sequence (it diverges from the serial chain first at token 42) and at two it is silently \
+             divergent: the seats a round keeps nothing in (`keep == 0`) return before `verify_degraded` restores the \
+             compressor carry, so two runs of one prompt disagree. Unset it or set it to 0; no shipped DeepSeek-V4.1 \
+             profile enables it."
+        ))),
+    }
+}
+
 /// A KV format's short name, for this file's refusals.
 fn kv_name(kv: gb_cuda::dsv4_kvq4::KvFmt) -> &'static str {
     match kv {
@@ -1073,13 +1109,9 @@ fn finish_engine<R: super::tp_runtime::Dsv41Runtime>(
     )
     .map_err(ModelError::Config)?;
     let drafting = o.drafting && o.spec.drafts();
-    let spec_tree = drafting
-        && matches!(o.spec, crate::serve::SpecMode::Auto | crate::serve::SpecMode::Mtp)
-        && rt.trees_capable()
-        && gb_cuda::dsv4_moe::runtime_env("REXL3_DSV41_SPEC_TREE").is_some_and(|v| v.trim() != "0");
-    if spec_tree {
-        eprintln!("rexl3 event=dsv41_spec_trees verify=path_windows window_rows={} knob=REXL3_DSV41_SPEC_TREE", window_rows);
-    }
+    // No tree rounds here: [`refuse_spec_tree`] refused `REXL3_DSV41_SPEC_TREE` at the head of the boot, so this engine
+    // only ever runs chain rounds. The tree path (`super::tree`) stays in the crate for the day it is exact; until then
+    // the knob has no effect but the refusal.
     if rt.spec_learn_on() {
         eprintln!("rexl3 event=dsv41_spec_learn learn=on knob=REXL3_DSV41_SPEC_LEARN");
     }
@@ -1126,10 +1158,12 @@ fn finish_engine<R: super::tp_runtime::Dsv41Runtime>(
         } else {
             Box::new(|| Box::new(NoDrafts) as Box<dyn gb_engine::Drafter>)
         };
-    let mut eng = Engine::new(backend, admitted, EngineConfig { max_rows: window_rows, max_drafts, cost, drafting }, make);
-    if spec_tree {
-        eng = eng.with_trees(gb_engine::TreeConfig::default());
-    }
+    // this family admits by its own plan (`plan::admit`), not `MemoryPlan`: the admission above is its own until X233
+    let pools =
+        gb_sched::Pools::hand_derived("own admission plan, no MemoryPlan yet; X233", gb_sched::KvPoolSpec::unsized_(), admitted);
+    let mut eng =
+        gb_engine::EngineBuilder::new(backend, pools, EngineConfig { max_rows: window_rows, max_drafts, cost, drafting }, make)
+            .build();
     if cache_on {
         let mut pcfg = crate::serve::prefix_config_from_env()?;
         if std::env::var_os("REXL3_PREFIX_MIN_CUT").is_none() {
@@ -1311,6 +1345,32 @@ mod tests {
 
     fn options() -> ServeOptions {
         ServeOptions::new(std::path::PathBuf::from("/nonexistent"))
+    }
+
+    /// `REXL3_DSV41_SPEC_TREE` is refused at the head of every boot: `1` (and any value but `0`) is an error that names
+    /// the knob and says why, while unset, empty and `0` boot exactly as before. The refusal is read off an injected
+    /// environment, so the cases do not race one another or the process's own environment.
+    #[test]
+    fn the_spec_tree_knob_is_refused_by_name_and_zero_still_boots() {
+        let from = |v: Option<&str>| refuse_spec_tree_from(|_| v.map(str::to_string));
+        for v in [None, Some(""), Some("0"), Some(" 0 ")] {
+            assert!(from(v).is_ok(), "REXL3_DSV41_SPEC_TREE={v:?} must boot");
+        }
+        for v in ["1", " 1 ", "true", "on", "2"] {
+            let e = from(Some(v)).expect_err("a tree round is not exact: the boot must refuse");
+            let msg = e.to_string();
+            assert!(msg.contains("REXL3_DSV41_SPEC_TREE"), "the refusal names the knob: {msg}");
+            assert!(msg.contains("refused until it is exact"), "the refusal says why: {msg}");
+            assert!(!msg.contains("nonexistent"), "the refusal is decided before any pack is read: {msg}");
+        }
+    }
+
+    #[test]
+    fn kv_tokens_is_refused_by_name_because_the_pool_is_one_window_per_slot() {
+        let mut o = options();
+        o.kv_tokens = Some(65_536);
+        let refused = request_for(0, &o, 121 << 30).err().expect("--kv-tokens is refused").to_string();
+        assert!(refused.contains("--kv-tokens 65536") && refused.contains("DeepSeek-V4.1"), "{refused}");
     }
 
     /// Admission prices the model's scratch at the rows the rank builds it at, on a single node and on each rank of a

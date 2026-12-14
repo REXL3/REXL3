@@ -12,7 +12,8 @@
 use super::FlashNextModel;
 use crate::draft::{Absorb, Draft, DraftReq, Picked, TAPS};
 use crate::error::ModelError;
-use crate::families::qwen_flash_next::dflash::{tap_of, CtxBook, WINDOW};
+use crate::families::qwen_flash_next::config::{Member, TapRead};
+use crate::families::qwen_flash_next::dflash::{tap_of_in, CtxBook, WINDOW};
 use gb_cuda::dflash2::DraftCtxLayout;
 use gb_cuda::{fn_mhc, DevBuf};
 use gb_sampling::Sampling;
@@ -30,6 +31,9 @@ pub struct DflashState {
     absorbed_window: BTreeSet<usize>,
     /// Bytes of the draft's weights.
     pub weight_bytes: u64,
+    /// The selector margin below which a greedy walk stops (see [`default_min_margin`]: [`GREEDY_MIN_MARGIN`] for Flash-Next,
+    /// [`QWEN4_GREEDY_MIN_MARGIN`] for Qwen4-MoE; a test may lower it to 0 to read whole walks).
+    pub min_margin: f32,
     /// Rows absorbed and rounds drafted (telemetry).
     pub absorbed: u64,
     pub rounds: u64,
@@ -66,10 +70,24 @@ pub fn tap_buffer_bytes(rows: usize, hidden: usize) -> u64 {
 /// Sampled walks stay complete: this cutoff was calibrated only for greedy decoding.
 const GREEDY_MIN_MARGIN: f32 = 2.0;
 
+/// The greedy cutoff of Qwen4-35B-A3B. [`GREEDY_MIN_MARGIN`] (calibrated on Qwen3.8-27B) truncated 92.5% of the greedy rounds of the
+/// RadixArk Qwen4-35B-A3B DFlash2 draft before its 7th position on an RTX 4090 and GB10. A live sweep of `{0.0, 0.5, 1.0, 2.0}` on both
+/// GPUs showed `0.0` (no greedy truncation; rely on the arbiter's depth choice) gives the highest overall and code throughput.
+const QWEN4_GREEDY_MIN_MARGIN: f32 = 0.0;
+
+/// The greedy cutoff a serving boot of `member` uses: [`GREEDY_MIN_MARGIN`] (`2.0`) for Flash-Next,
+/// [`QWEN4_GREEDY_MIN_MARGIN`] (`0.0`) for Qwen4-MoE.
+pub fn default_min_margin(member: Member) -> f32 {
+    match member {
+        Member::FlashNext => GREEDY_MIN_MARGIN,
+        Member::Qwen4Moe => QWEN4_GREEDY_MIN_MARGIN,
+    }
+}
+
 /// Keep at least the first pick, but do not pay target verify rows beyond the first low-margin pick.
-fn truncate_low_margin(mut p: Picked, sampling: Sampling) -> Picked {
+fn truncate_low_margin(mut p: Picked, sampling: Sampling, min_margin: f32) -> Picked {
     if sampling.temperature == 0.0 && !p.tokens.is_empty() {
-        let keep = p.margin.iter().enumerate().find(|(_, &m)| m < GREEDY_MIN_MARGIN).map_or(p.tokens.len(), |(i, _)| i + 1);
+        let keep = p.margin.iter().enumerate().find(|(_, &m)| m < min_margin).map_or(p.tokens.len(), |(i, _)| i + 1);
         p.tokens.truncate(keep);
         p.score.truncate(keep);
         p.margin.truncate(keep);
@@ -97,11 +115,21 @@ impl FlashNextModel {
                 draft.geom.hidden
             )));
         }
-        if super::super::dflash::TAP_LAYERS.iter().any(|&l| l >= layers) {
+        let want = self.cfg.member.draft_geom();
+        if draft.geom.tap_layers != want.tap_layers || draft.geom.name != want.name {
             return Err(ModelError::Config(format!(
-                "the draft taps layers {:?} of a model of {layers} layers",
-                super::super::dflash::TAP_LAYERS
+                "a {} draft (taps {:?}) for a {} target, whose draft is {} (taps {:?})",
+                draft.geom.name,
+                draft.geom.tap_layers,
+                self.cfg.member.name(),
+                want.name,
+                want.tap_layers
             )));
+        }
+        // a tap reads layer L's output, or the next layer's read of it: that layer must exist
+        let reach = usize::from(self.cfg.member.tap_read() == TapRead::NextAttnMix);
+        if want.tap_layers.iter().any(|&l| l + reach >= layers) {
+            return Err(ModelError::Config(format!("the draft taps layers {:?} of a model of {layers} layers", want.tap_layers)));
         }
         if draft.slots < self.opts.slots {
             return Err(ModelError::Config(format!(
@@ -144,6 +172,7 @@ impl FlashNextModel {
             from: vec![0; self.opts.slots],
             absorbed_window: BTreeSet::new(),
             weight_bytes: weight_bytes + added as u64,
+            min_margin: default_min_margin(self.cfg.member),
             absorbed: 0,
             rounds: 0,
         });
@@ -156,6 +185,13 @@ impl FlashNextModel {
 
     pub fn dflash(&self) -> Option<&DflashState> {
         self.dflash.as_ref()
+    }
+
+    /// Measurement only: the margin below which a greedy walk stops (see [`DflashState::min_margin`]). Serving never calls it.
+    pub fn set_dflash_min_margin(&mut self, min_margin: f32) {
+        if let Some(d) = self.dflash.as_mut() {
+            d.min_margin = min_margin;
+        }
     }
 
     /// The slot's draft context bookkeeping.
@@ -178,12 +214,42 @@ impl FlashNextModel {
         }
     }
 
-    /// The forward's tap after trunk layer `layer` (a device launch on the model's stream; inside a window graph when one is captured).
+    /// The forward's tap after trunk layer `layer` (a device launch on the model's stream; inside a window graph when one is captured):
+    /// the mean of the streams, for a member whose draft reads that ([`TapRead::StreamMean`]).
     pub(super) fn dflash_tap(&mut self, layer: usize, rows: usize) -> Result<(), ModelError> {
-        let Some(t) = tap_of(layer) else { return Ok(()) };
+        if self.cfg.member.tap_read() != TapRead::StreamMean {
+            return Ok(());
+        }
         let Some(d) = self.dflash.as_mut() else { return Ok(()) };
+        let Some(t) = tap_of_in(&d.draft.geom, layer) else { return Ok(()) };
         let (h, hc) = (self.cfg.hidden, self.cfg.hc_streams);
         fn_mhc::hc_tap(&self.x_streams, &mut d.taps, h, hc, TAPS * h, t * h, rows, &self.stream)?;
+        Ok(())
+    }
+
+    /// The tap of trunk layer `layer - 1` for a member whose draft reads the next layer's attention input ([`TapRead::NextAttnMix`]):
+    /// called by layer `layer` right after its attention pre-mix, it copies that read (`x_mixed`, bf16 `[rows, hidden]`) into the tap's
+    /// column band. An existing kernel as it is (`glue::copy_rows`); nothing is computed for the draft.
+    pub(super) fn dflash_tap_mixed(&mut self, layer: usize, rows: usize) -> Result<(), ModelError> {
+        if layer == 0 || self.cfg.member.tap_read() != TapRead::NextAttnMix {
+            return Ok(());
+        }
+        let Some(d) = self.dflash.as_mut() else { return Ok(()) };
+        let Some(t) = tap_of_in(&d.draft.geom, layer - 1) else { return Ok(()) };
+        let h = self.cfg.hidden;
+        assert!(self.x_mixed.bytes() >= rows * h * 2 && d.taps.bytes() >= rows * TAPS * h * 2);
+        // SAFETY: `x_mixed` holds `rows` rows of `h` bf16 and `taps` `rows` rows of `TAPS * h` (asserted); the band starts at `t * h`.
+        unsafe {
+            gb_cuda::glue::copy_rows(
+                self.x_mixed.ptr().cast_const(),
+                h,
+                (d.taps.ptr() as *mut u16).add(t * h).cast(),
+                TAPS * h,
+                rows,
+                h,
+                &self.stream,
+            )?;
+        }
         Ok(())
     }
 
@@ -301,7 +367,7 @@ impl FlashNextModel {
         let mut out = Vec::with_capacity(reqs.len());
         for chunk in reqs.chunks(d.draft.max_seqs) {
             let picked = d.draft.propose_batch_scored(&w.embed, &w.lm_head, cfg.vocab, chunk, stream)?;
-            out.extend(picked.into_iter().zip(chunk).map(|(p, r)| truncate_low_margin(p, *r.sampling).tokens));
+            out.extend(picked.into_iter().zip(chunk).map(|(p, r)| truncate_low_margin(p, *r.sampling, d.min_margin).tokens));
         }
         d.rounds += 1;
         Ok(out)
@@ -360,14 +426,37 @@ mod margin_tests {
         let p = Picked { tokens: vec![10, 11, 12, 13], score: vec![0.0; 4], margin: vec![8.0, 1.0, 7.0, 0.0], lattice: None };
         let greedy = Sampling { temperature: 0.0, ..Sampling::default() };
         let sampled = Sampling { temperature: 1.0, ..Sampling::default() };
-        assert_eq!(truncate_low_margin(p.clone(), greedy).tokens, vec![10, 11]);
-        assert_eq!(truncate_low_margin(p, sampled).tokens, vec![10, 11, 12, 13]);
+        assert_eq!(truncate_low_margin(p.clone(), greedy, GREEDY_MIN_MARGIN).tokens, vec![10, 11]);
+        assert_eq!(truncate_low_margin(p, sampled, GREEDY_MIN_MARGIN).tokens, vec![10, 11, 12, 13]);
     }
 
     #[test]
     fn a_greedy_walk_always_keeps_its_first_draft() {
         let p = Picked { tokens: vec![10, 11], score: vec![0.0; 2], margin: vec![1.0, 0.0], lattice: None };
         let greedy = Sampling { temperature: 0.0, ..Sampling::default() };
-        assert_eq!(truncate_low_margin(p, greedy).tokens, vec![10]);
+        assert_eq!(truncate_low_margin(p, greedy, GREEDY_MIN_MARGIN).tokens, vec![10]);
+    }
+
+    /// The same walk under the two cutoffs: a margin of 1.5 or 0.7 is cut by Flash-Next's 2.0 and kept by Qwen4's 0.0.
+    #[test]
+    fn the_qwen4_cutoff_keeps_the_low_margin_drafts_the_flash_next_cutoff_cuts() {
+        let p = Picked { tokens: vec![10, 11, 12], score: vec![0.0; 3], margin: vec![1.5, 0.7, 3.0], lattice: None };
+        let greedy = Sampling { temperature: 0.0, ..Sampling::default() };
+        assert_eq!(truncate_low_margin(p.clone(), greedy, GREEDY_MIN_MARGIN).tokens, vec![10]);
+        assert_eq!(truncate_low_margin(p, greedy, QWEN4_GREEDY_MIN_MARGIN).tokens, vec![10, 11, 12]);
+    }
+
+    /// `0` disables the greedy truncation: a margin (a gap, never below zero) is never below it.
+    #[test]
+    fn a_zero_cutoff_never_truncates_a_greedy_walk() {
+        let p = Picked { tokens: vec![10, 11, 12], score: vec![0.0; 3], margin: vec![0.0, 0.0, 0.25], lattice: None };
+        let greedy = Sampling { temperature: 0.0, ..Sampling::default() };
+        assert_eq!(truncate_low_margin(p, greedy, 0.0).tokens, vec![10, 11, 12]);
+    }
+
+    #[test]
+    fn default_min_margin_selects_each_members_cutoff() {
+        assert_eq!(default_min_margin(Member::Qwen4Moe), 0.0);
+        assert_eq!(default_min_margin(Member::FlashNext), GREEDY_MIN_MARGIN);
     }
 }

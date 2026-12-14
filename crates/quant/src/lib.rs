@@ -1,30 +1,44 @@
-//! REXL3's EXL3 quantizer (`rexl3-quant`). Produces `-REXL3-SAGE` packs.
+//! REXL3's EXL3 quantizer (`rexl3-quant`). Produces `-SAGE-REXL3` packs.
 //!
 //! Stages, in pipeline order: `source` (read the model), `calib` (calibration sets), `teacher` (reference forward),
 //! `capture` (input statistics), `sense` and `predict` (per-tensor loss model), `alloc` (bit allocation), `core` and
 //! `encode` (per-tensor quantization), `polish`, `eval`, `pack` (the written pack) and `auto` (the guided pipeline).
+//! `fp8` decodes block-scaled FP8 source weights on the device, and `ffi` is the C ABI (`include/rexl3_quant.h`) for
+//! callers that keep their tensors on the GPU.
 //! `exl3_trellis` is the tile encoder (`csrc/exl3_trellis.cu`) and `gpu` holds the cuBLAS / cuSOLVER bindings this crate
-//! uses; nothing here is linked into the serving binary.
+//! uses; nothing here is linked into the serving binary. `hy_v4_flash` holds what the quantizer knows about one model
+//! family (its tensor roles and its routed-expert layers). `advanced` holds the advanced tier's measurement stages
+//! (`check`, `stats`, `floor`, `scan`, `eval`).
 
 #![cfg_attr(gb_quant_no_cuda, allow(dead_code, unused_imports))]
 
+pub mod advanced;
 pub mod alloc;
 pub mod auto;
 pub mod bank;
 pub mod bench;
 pub mod calib;
 pub mod capture;
+pub mod capture_folder;
 pub mod core;
 pub mod encode;
+pub mod encode_model;
 pub mod eval;
 pub mod exl3_trellis;
+pub mod ffi;
+pub mod fp8;
 pub mod gpu;
+pub mod hy_v4_flash;
+pub mod inventory;
+pub mod lowp;
 pub mod pack;
+pub mod pack_model;
 pub mod polish;
 pub mod predict;
 pub mod sense;
 pub mod source;
 pub mod teacher;
+pub mod validate;
 
 /// The pack name suffix of this quantizer's output.
-pub const PACK_SUFFIX: &str = "-REXL3-SAGE";
+pub const PACK_SUFFIX: &str = "-SAGE-REXL3";

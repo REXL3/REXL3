@@ -1461,6 +1461,14 @@ pub struct NemotronModel {
     attn_bytes: u64,
     /// The prefix cache's snapshot arena (`snapshot.rs`), once `enable_snapshots` allocated it.
     pub(super) snaps: Option<super::snapshot::SnapArena>,
+    /// The finished prompt's last logits row of each slot whose request reads full rows, on the host: a burst's prompts are sampled
+    /// after the call that ran all their heads, and each head wrote the logits from row 0.
+    pub prompt_rows: crate::full_row::HostRows,
+}
+
+/// How the head's rows sit in `Bufs::logits`: f32, `vocab` wide, every column the vocabulary.
+pub fn head_layout(vocab: usize) -> crate::full_row::RowLayout {
+    crate::full_row::RowLayout { dtype: crate::full_row::RowDtype::F32, stride: vocab, valid: vocab }
 }
 
 /// This rank's device weights of a tensor-parallel group (`topo.ranks > 1`), from `tp_shard` (`nemotron/tp-weights`): a sharded linear
@@ -1883,6 +1891,7 @@ impl NemotronModel {
             lag_table,
             vocab,
             eps: cfg.eps as f32,
+            prompt_rows: crate::full_row::HostRows::new(slots, head_layout(vocab)),
             window_rows,
             slots: SlotTable::new(slots),
             kv_tab: KvTables::new(opts.kv_pages, slots, max_blocks),
@@ -2041,6 +2050,7 @@ impl NemotronModel {
         self.check_alive()?;
         self.slots.begin(slot)?;
         self.window.forget(slot);
+        self.prompt_rows.forget(slot);
         self.kv_tab.release(slot);
         self.table_dirty = true;
         self.mtp_reset_slot(slot);
@@ -2098,6 +2108,7 @@ impl NemotronModel {
 
     /// Releases the slot and its KV pages. Idempotent.
     pub fn end_slot(&mut self, slot: usize) {
+        self.prompt_rows.forget(slot);
         if self.slots.end(slot) {
             self.window.forget(slot);
             self.kv_tab.release(slot);
@@ -2284,6 +2295,8 @@ impl NemotronModel {
                 for s in &seqs {
                     self.slots.advance(s.slot, s.rows)?;
                 }
+                // each finished prompt's head row, kept before the MTP hook or the burst's next head can write the logits
+                self.keep_prompt_rows(b, head)?;
                 // the MTP head's cache is built chunk by chunk with the prompt, from this slice's post-`norm_f` rows (still in `bufs.xn`:
                 // the forward ended synchronised). It only proposes: a failure here switches the slots' drafting off and costs the trunk
                 // nothing, unless the device itself is lost.
@@ -2348,6 +2361,37 @@ impl NemotronModel {
         let r = self.prefill_chunk(b, want);
         self.core.splice.clear();
         r
+    }
+
+    /// Keep the head rows a prefill slice just wrote, each as its prompt's slot's finished prompt row: `Head::Row(r)` wrote batch row
+    /// `r`'s logits to row 0, `Head::Rows(n)` the gathered rows (`core.gather`, still set) to rows `0..n`.
+    fn keep_prompt_rows(&mut self, b: &RowBatch, head: Head) -> Result<(), ModelError> {
+        if !self.prompt_rows.any() {
+            return Ok(());
+        }
+        let slot_of = |row: usize| -> Option<usize> {
+            (0..b.seq_slot.len()).rev().find(|&i| b.seq_start[i] as usize <= row).map(|i| b.seq_slot[i] as usize)
+        };
+        let wanted: Vec<usize> = match head {
+            Head::Row(r) => vec![r],
+            Head::Rows(n) => self.core.gather.iter().copied().take(n).collect(),
+            _ => return Ok(()),
+        };
+        for (i, r) in wanted.into_iter().enumerate() {
+            if let Some(slot) = slot_of(r) {
+                self.prompt_rows.keep(slot, 0, &self.core.bufs.logits, i, &self.core.stream)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Row `row` of the last window's logits, widened to f32: the values its top-k read. Valid until the next call that runs the head.
+    pub fn window_row(&mut self, row: usize) -> Result<Vec<f32>, ModelError> {
+        if row >= self.window_rows {
+            return Err(ModelError::Request(format!("logits row {row} of a window of at most {} rows", self.window_rows)));
+        }
+        self.core.stream.sync()?;
+        Ok(crate::full_row::read_row(&self.core.bufs.logits, row, head_layout(self.vocab))?)
     }
 
     /// A verify or decode window over one or more sequences: candidates for every row (`count` per row), the state untouched until
@@ -2776,6 +2820,15 @@ impl NemotronRuntime for NemotronModel {
     fn window_candidates_fused(&mut self, b: &RowBatch, count: usize) -> Result<Candidates, ModelError> {
         NemotronModel::window_candidates_fused(self, b, count)
     }
+    fn window_row(&mut self, row: usize) -> Result<Vec<f32>, ModelError> {
+        NemotronModel::window_row(self, row)
+    }
+    fn host_rows(&self) -> Option<&crate::full_row::HostRows> {
+        Some(&self.prompt_rows)
+    }
+    fn host_rows_mut(&mut self) -> Option<&mut crate::full_row::HostRows> {
+        Some(&mut self.prompt_rows)
+    }
     fn prefill_rows_supported(&self) -> bool {
         // the batched prefill is the single rank's (a TP rank's prefill is the serial slices it was verified with)
         self.core.tp.topology().is_single()
@@ -2834,6 +2887,9 @@ impl NemotronRuntime for NemotronModel {
     }
     fn free_snapshots(&self) -> usize {
         NemotronModel::free_snapshots(self)
+    }
+    fn kv_pool_room(&self) -> Option<gb_engine::PoolRoom> {
+        Some(crate::kvtables::pool_room_of(&self.kv_tab, crate::plan::POOL_WRITE_AHEAD_MAX_TOKENS))
     }
     fn snapshot_slot(&mut self, slot: usize, len: usize) -> Result<Option<gb_engine::PrefixHandle>, ModelError> {
         NemotronModel::snapshot_slot(self, slot, len)

@@ -9,10 +9,13 @@
 pub mod decode;
 pub mod dsv4;
 pub mod glm;
+pub mod inkling2;
+pub mod key;
 pub mod layout;
 pub mod minicpmv;
 pub mod nemotron;
 pub mod nemotron_video;
+pub mod posemb;
 pub mod preprocessor;
 pub mod resample;
 pub mod resize;
@@ -23,6 +26,8 @@ pub mod torch_resample;
 pub mod webp;
 
 use std::fmt;
+
+use key::{fnv1a64_update as fnv, FNV1A64_OFFSET as FNV_OFFSET, FNV1A64_PRIME as FNV_PRIME};
 
 /// Preprocessor settings (`preprocessor_config.json` of the pack).
 #[derive(Clone, Debug, PartialEq)]
@@ -173,13 +178,6 @@ pub fn f32_to_f16_bits(v: f32) -> u16 {
     h
 }
 
-const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-const FNV_PRIME: u64 = 0x0100_0000_01b3;
-
-fn fnv(h: u64, bytes: &[u8]) -> u64 {
-    bytes.iter().fold(h, |h, &b| (h ^ b as u64).wrapping_mul(FNV_PRIME))
-}
-
 /// `FNV_PRIME^n` modulo 2^64: what FNV-1a does to its state over `n` zero bytes (`(h ^ 0) * prime` each), so a run of black padding costs a
 /// logarithmic number of multiplications instead of a byte-at-a-time chain.
 fn prime_pow(mut n: usize) -> u64 {
@@ -285,10 +283,6 @@ pub fn preprocess_with(img: &Rgb, p: &Preprocessing, max_workers: usize) -> Resu
 #[cfg(test)]
 pub(crate) mod reference {
     use super::*;
-
-    fn fnv(h: u64, bytes: &[u8]) -> u64 {
-        bytes.iter().fold(h, |h, &b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3))
-    }
 
     /// The hash lines of `preprocess` below, as a function of a canvas.
     pub(crate) fn pixel_hash(width: usize, height: usize, canvas: &[u8]) -> u64 {

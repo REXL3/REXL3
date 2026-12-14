@@ -85,6 +85,18 @@ mod ffi {
         pub fn rq_gs_err(
             out: *mut f64, dec: *const f32, t: *const f32, inv_s: *const f32, sets: i64, len: i64, stream: *mut c_void,
         ) -> i32;
+        pub fn rq_add_rows_to_tiles_batched(
+            tiles: *mut f32, x: *const f32, cache: *const f32, stride: i64, row0: i64, n: i64, batch: i64, stream: *mut c_void,
+        ) -> i32;
+        pub fn rq_tiles_to_rows_and_states_batched(
+            q: *mut f32, states: *mut i16, values: *const f32, tile_states: *const i16, stride: i64, states_stride: i64,
+            row0: i64, n: i64, batch: i64, stream: *mut c_void,
+        ) -> i32;
+        pub fn rq_f32_to_bf16(out: *mut u16, src: *const f32, rows: i64, cols: i64, transpose: i32, stream: *mut c_void) -> i32;
+        pub fn rq_sub_rows_batched(
+            err: *mut f32, x: *const f32, q: *const f32, stride: i64, err_stride: i64, row0: i64, rows: i64, n: i64,
+            batch: i64, stream: *mut c_void,
+        ) -> i32;
     }
 }
 
@@ -158,6 +170,59 @@ impl Gpu {
         };
         Ok(())
     }
+
+    /// [`Gpu::sgemm`] over `batch` problems, operand i of problem b at `ptr + b * stride` (a stride of 0 shares one
+    /// operand across the batch).
+    ///
+    /// # Safety
+    /// As [`Gpu::sgemm`], for every problem of the batch.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn sgemm_strided_batched(
+        &self,
+        ta: Op,
+        tb: Op,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        a: *const f32,
+        lda: usize,
+        stride_a: usize,
+        b: *const f32,
+        ldb: usize,
+        stride_b: usize,
+        beta: f32,
+        c: *mut f32,
+        ldc: usize,
+        stride_c: usize,
+        batch: usize,
+    ) -> Result<()> {
+        if k == 0 || batch == 0 {
+            return Ok(());
+        }
+        unsafe {
+            self.blas.sgemm_strided_batched(
+                ta,
+                tb,
+                m as i32,
+                n as i32,
+                k as i32,
+                alpha,
+                a,
+                lda as i32,
+                stride_a as i64,
+                b,
+                ldb as i32,
+                stride_b as i64,
+                beta,
+                c,
+                ldc as i32,
+                stride_c as i64,
+                batch as i32,
+            )?
+        };
+        Ok(())
+    }
 }
 
 /// A row-major fp32 matrix on the device.
@@ -200,11 +265,180 @@ impl Mat {
         self.buf.download(&mut v)?;
         Ok(v)
     }
+    /// A copy of a (rows x cols) row-major fp32 matrix at a device address the caller owns (it waits for the copy).
+    ///
+    /// # Safety
+    /// `ptr` addresses `rows * cols` live device f32 values that nothing writes until this returns.
+    pub unsafe fn copy_from_device(g: &Gpu, ptr: *const f32, rows: usize, cols: usize) -> Result<Mat> {
+        if ptr.is_null() || rows == 0 || cols == 0 {
+            return Err(QuantError::Shape(format!("copy of a {rows} x {cols} matrix from {ptr:?}")));
+        }
+        let m = Mat::alloc(rows, cols)?;
+        let rc = unsafe {
+            crate::gpu::rt::cudaMemcpyAsync(
+                m.ptr() as *mut core::ffi::c_void,
+                ptr as *const core::ffi::c_void,
+                rows * cols * 4,
+                crate::gpu::rt::DEVICE_TO_DEVICE,
+                g.s(),
+            )
+        };
+        ck(rc)?;
+        g.sync()?;
+        Ok(m)
+    }
     pub fn clone_on(&self, g: &Gpu) -> Result<Mat> {
         let mut m = Mat::alloc(self.rows, self.cols)?;
         m.buf.copy_from(&self.buf, self.len() * 4, &g.stream)?;
         Ok(m)
     }
+}
+
+/// `batch` row-major fp32 matrices of one shape, one after another in one device buffer.
+#[derive(Debug)]
+pub struct MatBatch {
+    pub buf: DevBuf,
+    pub batch: usize,
+    pub rows: usize,
+    pub cols: usize,
+}
+
+impl MatBatch {
+    pub fn alloc(batch: usize, rows: usize, cols: usize) -> Result<MatBatch> {
+        Ok(MatBatch { buf: DevBuf::alloc(batch * rows * cols * 4)?, batch, rows, cols })
+    }
+    pub fn zeros(batch: usize, rows: usize, cols: usize) -> Result<MatBatch> {
+        Ok(MatBatch { buf: DevBuf::zeroed(batch * rows * cols * 4)?, batch, rows, cols })
+    }
+    /// Values from one matrix to the next.
+    pub fn stride(&self) -> usize {
+        self.rows * self.cols
+    }
+    pub fn ptr(&self) -> *mut f32 {
+        self.buf.ptr() as *mut f32
+    }
+    /// The address of element (i, j) of the first matrix; matrix b's is [`MatBatch::stride`] values further per b.
+    pub fn at(&self, i: usize, j: usize) -> *mut f32 {
+        assert!(i <= self.rows && j < self.cols.max(1), "({i}, {j}) outside {} x {}", self.rows, self.cols);
+        unsafe { self.ptr().add(i * self.cols + j) }
+    }
+    /// Copies `m` into matrix `b` (asynchronously on the context's stream).
+    pub fn set(&mut self, g: &Gpu, b: usize, m: &Mat) -> Result<()> {
+        if b >= self.batch || m.rows != self.rows || m.cols != self.cols {
+            return Err(QuantError::Shape(format!(
+                "{} x {} into matrix {b} of {} x {} x {}",
+                m.rows, m.cols, self.batch, self.rows, self.cols
+            )));
+        }
+        let bytes = self.stride() * 4;
+        self.buf.copy_from_at(b * bytes, &m.buf, 0, bytes, &g.stream)?;
+        Ok(())
+    }
+    /// A copy of matrix `b`.
+    pub fn get(&self, g: &Gpu, b: usize) -> Result<Mat> {
+        if b >= self.batch {
+            return Err(QuantError::Shape(format!("matrix {b} of a batch of {}", self.batch)));
+        }
+        let mut m = Mat::alloc(self.rows, self.cols)?;
+        let bytes = self.stride() * 4;
+        m.buf.copy_from_at(0, &self.buf, b * bytes, bytes, &g.stream)?;
+        Ok(m)
+    }
+}
+
+/// tiles (batch x cols/16 tiles, trellis order) = rows `row0..row0 + 16` of x + cache, matrix by matrix.
+pub(crate) fn add_rows_to_tiles_batched(g: &Gpu, tiles: &DevBuf, x: &MatBatch, cache: &MatBatch, row0: usize) -> Result<()> {
+    let (b, k, n) = (x.batch, x.rows, x.cols);
+    if (cache.batch, cache.rows, cache.cols) != (b, k, n) || row0 + 16 > k || n % 16 != 0 || tiles.bytes() < b * n * 16 * 4 {
+        return Err(QuantError::Shape(format!("batched tiles of rows {row0}.. of {b} x {k} x {n}")));
+    }
+    let s = x.stride() as i64;
+    ck(unsafe {
+        ffi::rq_add_rows_to_tiles_batched(
+            tiles.ptr() as *mut f32,
+            x.ptr(),
+            cache.ptr(),
+            s,
+            row0 as i64,
+            n as i64,
+            b as i64,
+            g.s(),
+        )
+    })
+}
+
+/// Rows `row0..row0 + 16` of every matrix of q from the encoded tiles' values, and the tiles' states into `states`
+/// ([batch, rows/16, cols/16, 256] int16).
+pub(crate) fn tiles_to_rows_and_states_batched(
+    g: &Gpu,
+    q: &MatBatch,
+    states: &DevBuf,
+    enc: &crate::exl3_trellis::Encoded,
+    row0: usize,
+) -> Result<()> {
+    let (b, k, n) = (q.batch, q.rows, q.cols);
+    let tiles = b * (n / 16);
+    if row0 % 16 != 0 || row0 + 16 > k || n % 16 != 0 || enc.n_tiles < tiles || states.bytes() < b * k * n * 2 {
+        return Err(QuantError::Shape(format!("batched rows {row0}.. of {b} x {k} x {n} from {} tiles", enc.n_tiles)));
+    }
+    ck(unsafe {
+        ffi::rq_tiles_to_rows_and_states_batched(
+            q.ptr(),
+            states.ptr() as *mut i16,
+            enc.values.ptr() as *const f32,
+            enc.states.ptr() as *const i16,
+            q.stride() as i64,
+            (k * n) as i64,
+            row0 as i64,
+            n as i64,
+            b as i64,
+            g.s(),
+        )
+    })
+}
+
+/// err[b, 0..rows] = x[b, row0..row0 + rows] - q[b, row0..row0 + rows], matrix by matrix.
+pub(crate) fn sub_rows_batched(g: &Gpu, err: &MatBatch, x: &MatBatch, q: &MatBatch, row0: usize, rows: usize) -> Result<()> {
+    let (b, k, n) = (x.batch, x.rows, x.cols);
+    if (q.batch, q.rows, q.cols) != (b, k, n) || err.batch != b || err.cols != n || rows > err.rows || row0 + rows > k {
+        return Err(QuantError::Shape(format!("batched difference of rows {row0}..+{rows} of {b} x {k} x {n}")));
+    }
+    ck(unsafe {
+        ffi::rq_sub_rows_batched(
+            err.ptr(),
+            x.ptr(),
+            q.ptr(),
+            x.stride() as i64,
+            err.stride() as i64,
+            row0 as i64,
+            rows as i64,
+            n as i64,
+            b as i64,
+            g.s(),
+        )
+    })
+}
+
+/// fp32 to bf16 bits, round to nearest even; a NaN stays a quiet NaN with its sign and top payload bits (a plain
+/// rounding would carry a payload held only in the low 16 bits into the exponent and give an infinity). The device
+/// conversion ([`bf16_into`]) computes the same bits.
+pub fn f32_to_bf16(v: f32) -> u16 {
+    let u = v.to_bits();
+    if u & 0x7fff_ffff > 0x7f80_0000 {
+        return ((u >> 16) | 0x0040) as u16;
+    }
+    (u.wrapping_add(0x7fff + ((u >> 16) & 1)) >> 16) as u16
+}
+
+/// Writes bf16(m) to `out` on the context's stream: (rows x cols) row-major, or (cols x rows) with `transpose`.
+///
+/// # Safety
+/// `out` addresses `m.rows * m.cols` writable device u16 values that stay live until the stream has run the conversion.
+pub unsafe fn bf16_into(g: &Gpu, m: &Mat, out: *mut u16, transpose: bool) -> Result<()> {
+    if out.is_null() {
+        return Err(QuantError::Shape("bf16 output: null pointer".into()));
+    }
+    ck(unsafe { ffi::rq_f32_to_bf16(out, m.ptr(), m.rows as i64, m.cols as i64, transpose as i32, g.s()) })
 }
 
 /// A device copy of host values (indices, scales).
@@ -435,4 +669,62 @@ pub fn gs_err(g: &Gpu, dec: &DevBuf, t: &DevBuf, inv_s: &DevBuf, sets: usize, le
 /// f32(sum / n): the mean of an fp64 sum, rounded once.
 pub fn mean32(sum: f64, n: usize) -> f32 {
     (sum / n as f64) as f32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// bf16 by the definition: the nearest bf16 value in f64, ties to the even mantissa.
+    fn bf16_nearest(v: f32) -> u16 {
+        let u = v.to_bits();
+        let (lo, hi) = ((u >> 16) as u16, ((u >> 16) as u16).wrapping_add(1));
+        let val = |b: u16| f32::from_bits((b as u32) << 16) as f64;
+        let (dl, dh) = ((v as f64 - val(lo)).abs(), (val(hi) - v as f64).abs());
+        if u & 0xffff == 0 || dl < dh {
+            lo
+        } else if dh < dl {
+            hi
+        } else if lo & 1 == 0 {
+            lo
+        } else {
+            hi
+        }
+    }
+
+    #[test]
+    fn bf16_rounds_to_nearest_even_and_keeps_nans() {
+        // ties both ways, the largest finite value rounding up to infinity, signed zeros, subnormals, infinities
+        let cases: [(u32, u16); 10] = [
+            (0x3f80_0000, 0x3f80),
+            (0x3f80_8000, 0x3f80),
+            (0x3f81_8000, 0x3f82),
+            (0x3f80_8001, 0x3f81),
+            (0x7f7f_ffff, 0x7f80),
+            (0x8000_0000, 0x8000),
+            (0x0000_0001, 0x0000),
+            (0x0000_8001, 0x0001),
+            (0x7f80_0000, 0x7f80),
+            (0xff80_0000, 0xff80),
+        ];
+        for (bits, want) in cases {
+            assert_eq!(f32_to_bf16(f32::from_bits(bits)), want, "{bits:#010x}");
+        }
+        // NaNs, including one whose payload is only in the low 16 bits, stay NaNs with their sign
+        for bits in [0x7f80_0001u32, 0x7fc0_0000, 0xff80_0001, 0x7fff_ffff, 0xffc0_1234] {
+            let b = f32_to_bf16(f32::from_bits(bits));
+            assert!(f32::from_bits((b as u32) << 16).is_nan(), "{bits:#010x} -> {b:#06x}");
+            assert_eq!(b & 0x8000, ((bits >> 16) & 0x8000) as u16);
+        }
+        // finite values agree with the definition (a sweep of patterns across the range)
+        let mut s = 0x1234_5678u32;
+        for _ in 0..200_000 {
+            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let v = f32::from_bits(s);
+            // below 2^127, so the next bf16 above is finite and the definition's two candidates are both numbers
+            if s & 0x7fff_ffff < 0x7f00_0000 {
+                assert_eq!(f32_to_bf16(v), bf16_nearest(v), "{s:#010x}");
+            }
+        }
+    }
 }

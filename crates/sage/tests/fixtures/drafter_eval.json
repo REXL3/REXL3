@@ -1,0 +1,24 @@
+{
+  "anchors": 3,
+  "depth": 2,
+  "difference": {
+    "ci95": [
+      -2.0,
+      1.0
+    ],
+    "est": -0.3333333333333333,
+    "method": "95% row bootstrap, 10,000 resamples, SplitMix64 seed 0, anchor resamples"
+  },
+  "method": "greedy proposals accepted as a prefix of the target's tokens on identical anchors (the first miss ends the round); paired by anchor",
+  "pack_accepted_per_round": 1.3333333333333333,
+  "pack_match_rate_by_position": [
+    0.6666666666666666,
+    1.0
+  ],
+  "role": "drafter",
+  "source_accepted_per_round": 1.6666666666666667,
+  "source_match_rate_by_position": [
+    1.0,
+    0.6666666666666666
+  ]
+}

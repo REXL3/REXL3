@@ -767,7 +767,9 @@ impl SpecRig {
                 .collect();
             if !segs.is_empty() {
                 let t = Instant::now();
-                let r = self.draft.ingest_taps_batch(&segs, &self.ring, &self.stream).and_then(|_| Ok(self.stream.sync()?));
+                // not host-sync-free: the index uploads inside `ingest_taps_batch` block the host until the ring copies and the
+                // fc/rmsnorm launches there are done (see its doc). That wait makes the ring rows safe to overwrite afterwards.
+                let r = self.draft.ingest_taps_batch(&segs, &self.ring, &self.stream);
                 self.counters.absorb_ns += t.elapsed().as_nanos() as u64;
                 match r {
                     Ok(()) => {

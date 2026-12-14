@@ -137,7 +137,9 @@ __global__ void __launch_bounds__(32 * 8)
 
 // ---------------------------------------------------------------------------------------------------------------
 // 3. Draft attention. 8..16 query rows per sequence (the draft block: REXL3_DRAFT_BLOCK, 8 the trained value), 32 q heads,
-//    8 kv heads (group 4), head_dim 128. Row t (query position P+t) sees ctx keys kpos in [max(0,P-window)... with
+//    8 kv heads (group 4), head_dim 128; or 16 q heads over 2 kv heads (group 8: the Qwen4 draft), the same kernel built with
+//    GQA = 8 for the 8-row block (64 queries a kv head, the count of the 16-row block at group 4). A query's arithmetic does not
+//    depend on the group: its scores, its running softmax and its P.V sums are its own, in the same order. Row t (query position P+t) sees ctx keys kpos in [max(0,P-window)... with
 //    kpos >= P+t-window, kpos < P] and block keys 0..=t. Phase 1: one block per (key chunk, kv head, sequence) writes
 //    (m, l, acc[128]) per (row, q head); chunk `nchunks` is the in-block chunk (causal, or bidirectional for a draft trained so), ONE 64-key tile whatever the
 //    block: keys `block..63` of it are padding and never visible (vis = key <= i). Phase 2 merges chunks in index order.
@@ -148,7 +150,6 @@ __global__ void __launch_bounds__(32 * 8)
 //    not change with the block, so rows 0..7 of a 16-block are the 8-block's bits exactly (attn_block16_levels_1_to_7_
 //    equal_block8 pins it: the deeper levels must not move the trained ones).
 // ---------------------------------------------------------------------------------------------------------------
-constexpr int GQA = 4;
 constexpr int KT = 64;          // keys per chunk
 constexpr int AT = 256;         // threads
 constexpr int KSTRIDE_W = 65;   // K tile row stride in 32-bit words (odd: conflict free per-thread row reads)
@@ -160,7 +161,7 @@ constexpr float LOG2E = 1.4426950408889634f;
 constexpr int TPB = 2;      // tiles (of KT keys) per block; the block keeps a running softmax across them
 constexpr int QSUB = 32;    // queries the softmax and P.V passes handle at once (one pass at the trained block 8)
 
-template <int ROWS>
+template <int GQA, int ROWS>
 __global__ void __launch_bounds__(AT)
     attn_split_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ bk, const __nv_bfloat16* __restrict__ bv,
                       const __nv_bfloat16* __restrict__ kc, const __nv_bfloat16* __restrict__ vc, const int* __restrict__ slots,
@@ -252,9 +253,10 @@ __global__ void __launch_bounds__(AT)
         }
         __syncthreads();
 
-        // ---- scores: thread = (key, q head); loops over the block's rows ----
-        {
-            const int key = tid & (KT - 1), hq = tid >> 6;
+        // ---- scores: thread = (key, q head); loops over the block's rows (4 q heads a pass: one pass at group 4, two at group 8) ----
+#pragma unroll
+        for (int hp = 0; hp < GQA / 4; ++hp) {
+            const int key = tid & (KT - 1), hq = (tid >> 6) + 4 * hp;
             float sc[ROWS];
 #pragma unroll
             for (int i = 0; i < ROWS; ++i) sc[i] = 0.f;
@@ -443,7 +445,7 @@ struct WalkSampling {
 __global__ void __launch_bounds__(WT)
     walk_kernel(const int* __restrict__ anchor, const int* __restrict__ ids, const float* __restrict__ vals, const void* gate, int gate_f32,
                 const __half* __restrict__ pred_cb, const __half* __restrict__ succ_cb, int* __restrict__ out, float* conf, int rows, int k,
-                int rank, const WalkSampling* __restrict__ ws, const int* __restrict__ row_off, float* margin) {
+                int rank, const WalkSampling* __restrict__ ws, const int* __restrict__ row_off, float* margin, float cap) {
     extern __shared__ float smem[];
     float* a_g = smem;          // [rank]
     float* scores = smem + rank;  // [k]
@@ -466,7 +468,12 @@ __global__ void __launch_bounds__(WT)
             for (int r = lane; r < rank; r += 32) dot = __fmaf_rn(a_g[r], __half2float(b_row[r]), dot);
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
-            if (lane == 0) scores[c] = u_row[c] + dot;
+            if (lane == 0) {
+                // cap > 0: the selector's score softcapped after the correction (`cap * tanh(s / cap)`, Inkling-2-Mini's draft);
+                // cap == 0 is the plain sum, as every other draft has always run it
+                const float s = u_row[c] + dot;
+                scores[c] = cap > 0.f ? cap * tanhf(s / cap) : s;
+            }
         }
         __syncthreads();
         if (t == 0) {
@@ -535,7 +542,7 @@ static int attn_nchunks(int window) { return (window + KT * TPB - 1) / (KT * TPB
 // (`REXL3_DRAFT_BLOCK`). Anything else is refused at the launcher, as before.
 static bool attn_rows_ok(int rows) { return rows == 8 || rows == 16; }
 
-template <int ROWS>
+template <int GQA, int ROWS>
 static int attn_launch(const void* q, const void* block_k, const void* block_v, const void* kc, const void* vc, const void* slots,
                        const void* P, int n_seq, int n_q_heads, int n_kv_heads, int cap, int window, int causal, void* ws,
                        void* out, void* stream) {
@@ -543,12 +550,12 @@ static int attn_launch(const void* q, const void* block_k, const void* block_v, 
     // Qs, Ss, s_alpha, s_m, s_l: dynamic shared (NQ=64 of a 16-block is past the 48 KB static limit); the tile stays static
     const size_t smem = (size_t)(NQ * HD + NQ * SSTRIDE + 3 * NQ) * sizeof(float);
     if (smem > 48 * 1024) {  // past the default dynamic limit: opt the kernel in (no allocation, no stream sync)
-        cudaError_t e = cudaFuncSetAttribute(attn_split_kernel<ROWS>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
+        cudaError_t e = cudaFuncSetAttribute(attn_split_kernel<GQA, ROWS>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
         if (e != cudaSuccess) return (int)e;
     }
     const int nchunks = attn_nchunks(window);
     dim3 grid(nchunks + 1, n_kv_heads, n_seq);
-    attn_split_kernel<ROWS><<<grid, AT, smem, gb_stream(stream)>>>(
+    attn_split_kernel<GQA, ROWS><<<grid, AT, smem, gb_stream(stream)>>>(
         (const __nv_bfloat16*)q, (const __nv_bfloat16*)block_k, (const __nv_bfloat16*)block_v, (const __nv_bfloat16*)kc,
         (const __nv_bfloat16*)vc, (const int*)slots, (const int*)P, (float*)ws, cap, window, nchunks, n_kv_heads, n_q_heads,
         causal);
@@ -566,7 +573,8 @@ GB_EXPORT size_t gb_dflash_attn_workspace_bytes(int n_seq, int window, int n_q_h
 
 // q: bf16 [n_seq*rows, n_q_heads, 128] (q_norm + rope applied); block_k, block_v: bf16 [n_seq*rows, n_kv_heads, 128] (k_norm + rope for k);
 // kc, vc: bf16 [n_slots, cap, n_kv_heads, 128] (this layer's ring); slots, P: i32 [n_seq] (cache slot, position of block row 0 = number of
-// committed context tokens); out: bf16 [n_seq*rows, n_q_heads*128]. n_q_heads == 4 * n_kv_heads. window: 2048. cap >= window.
+// committed context tokens); out: bf16 [n_seq*rows, n_q_heads*128]. n_q_heads == 4 * n_kv_heads, or 8 * n_kv_heads at rows 8. window: 2048.
+// cap >= window.
 // rows: the draft block, 8 (the trained value) or 16 (the depth study's; REXL3_DRAFT_BLOCK).
 // `causal`: 1 for block rows that see block rows 0..=t (the Qwen3.8 draft, as the engine has always run it), 0 for a bidirectional block
 // (every row sees every block row; the GLM-5.3-Flash draft, whose config says `is_causal: false`). The context keys are the same either way.
@@ -574,11 +582,18 @@ GB_EXPORT int gb_dflash_attn_vis(const void* q, const void* block_k, const void*
                                  const void* P, int n_seq, int n_q_heads, int n_kv_heads, int cap, int window, int rows, int causal,
                                  void* ws, void* out, void* stream) {
     if (n_seq <= 0) return 0;
-    if (n_q_heads != GQA * n_kv_heads || cap < window || window <= 0 || !attn_rows_ok(rows) || (causal != 0 && causal != 1))
+    if (n_kv_heads <= 0 || cap < window || window <= 0 || !attn_rows_ok(rows) || (causal != 0 && causal != 1))
         return (int)cudaErrorInvalidValue;
+    if (n_q_heads == 8 * n_kv_heads) {  // group 8 is built for the trained 8-row block only
+        if (rows != 8) return (int)cudaErrorInvalidValue;
+        return attn_launch<8, 8>(q, block_k, block_v, kc, vc, slots, P, n_seq, n_q_heads, n_kv_heads, cap, window, causal, ws, out,
+                                 stream);
+    }
+    if (n_q_heads != 4 * n_kv_heads) return (int)cudaErrorInvalidValue;
     if (rows == 16)
-        return attn_launch<16>(q, block_k, block_v, kc, vc, slots, P, n_seq, n_q_heads, n_kv_heads, cap, window, causal, ws, out, stream);
-    return attn_launch<8>(q, block_k, block_v, kc, vc, slots, P, n_seq, n_q_heads, n_kv_heads, cap, window, causal, ws, out, stream);
+        return attn_launch<4, 16>(q, block_k, block_v, kc, vc, slots, P, n_seq, n_q_heads, n_kv_heads, cap, window, causal, ws, out,
+                                  stream);
+    return attn_launch<4, 8>(q, block_k, block_v, kc, vc, slots, P, n_seq, n_q_heads, n_kv_heads, cap, window, causal, ws, out, stream);
 }
 
 // The causal block (the Qwen3.8 draft's): `gb_dflash_attn_vis` with causal = 1.
@@ -600,7 +615,7 @@ GB_EXPORT int gb_dflash_selector_walk_keyed(const void* anchor, const void* topk
     const size_t smem = (size_t)(rank + k) * sizeof(float);
     walk_kernel<<<n_seq, WT, smem, gb_stream(stream)>>>((const int*)anchor, (const int*)topk_ids, (const float*)topk_vals, gate, gate_is_f32,
                                                         (const __half*)pred_codebook, (const __half*)succ_codebook, (int*)out_tokens,
-                                                        (float*)conf, rows, k, rank, (const WalkSampling*)sampling, nullptr, nullptr);
+                                                        (float*)conf, rows, k, rank, (const WalkSampling*)sampling, nullptr, nullptr, 0.f);
     return GB_CHECK_LAUNCH();
 }
 
@@ -616,7 +631,23 @@ GB_EXPORT int gb_dflash_selector_walk_ragged(const void* anchor, const void* top
     const size_t smem = (size_t)(rank + k) * sizeof(float);
     walk_kernel<<<n_seq, WT, smem, gb_stream(stream)>>>((const int*)anchor, (const int*)topk_ids, (const float*)topk_vals, gate, gate_is_f32,
                                                         (const __half*)pred_codebook, (const __half*)succ_codebook, (int*)out_tokens,
-                                                        (float*)conf, 0, k, rank, (const WalkSampling*)sampling, (const int*)row_off, (float*)margin);
+                                                        (float*)conf, 0, k, rank, (const WalkSampling*)sampling, (const int*)row_off, (float*)margin, 0.f);
+    return GB_CHECK_LAUNCH();
+}
+
+// `gb_dflash_selector_walk_ragged` with the score softcapped after the correction: each candidate's score is `cap * tanh((unary + edge) /
+// cap)` before the pick (argmax or the keyed draw), as Inkling-2-Mini's DFlash2 selector was trained (`selector_softcap_mode:
+// after_correction`, cap = its `final_logit_softcapping`). `cap > 0`; the unary values are the head's raw logits.
+GB_EXPORT int gb_dflash_selector_walk_ragged_capped(const void* anchor, const void* topk_ids, const void* topk_vals, const void* gate,
+                                                    int gate_is_f32, const void* pred_codebook, const void* succ_codebook, int n_seq, int k,
+                                                    int rank, const void* sampling, const void* row_off, float cap, void* out_tokens,
+                                                    void* conf, void* margin, void* stream) {
+    if (n_seq <= 0) return 0;
+    if (k < 1 || k > 64 || rank < 1 || !row_off || !(cap > 0.f)) return (int)cudaErrorInvalidValue;
+    const size_t smem = (size_t)(rank + k) * sizeof(float);
+    walk_kernel<<<n_seq, WT, smem, gb_stream(stream)>>>((const int*)anchor, (const int*)topk_ids, (const float*)topk_vals, gate, gate_is_f32,
+                                                        (const __half*)pred_codebook, (const __half*)succ_codebook, (int*)out_tokens,
+                                                        (float*)conf, 0, k, rank, (const WalkSampling*)sampling, (const int*)row_off, (float*)margin, cap);
     return GB_CHECK_LAUNCH();
 }
 

@@ -8,7 +8,7 @@ use super::spec::{DraftSpec, Pick};
 use crate::error::ModelError;
 use crate::forward::{Candidates, PrefillPath};
 use crate::rows::RowBatch;
-use gb_engine::prefix::{PrefixCaps, PrefixHandle};
+use gb_engine::prefix::{CacheBudget, PrefixCaps, PrefixHandle};
 use gb_engine::score::RowRecords;
 use gb_engine::{Backend, BackendError, CutStep, ImageSpan, PrefillStep, Proposal, ProposeRequest, RowOutput, RowRequest};
 use std::collections::BTreeMap;
@@ -40,6 +40,11 @@ pub trait FlashNextRuntime {
     fn commit(&mut self, slot: usize, keep: usize);
     fn flush(&mut self) -> Result<(), ModelError>;
     fn mtp_propose(&mut self, slot: usize, tokens: &[u32], k: usize) -> Result<Vec<u32>, ModelError>;
+    /// Whether the head can draft `k` tokens for `slot` now, from host state only: a `false` queues no device work. A runtime
+    /// without a head keeps the default (`true`) and answers nothing from `mtp_propose`.
+    fn mtp_can_draft(&self, _slot: usize, _tokens: usize, _k: usize) -> bool {
+        true
+    }
     fn cached_slice(&mut self, _arena: &mut SnapshotArena, _req: SliceRequest<'_>) -> Result<SliceResult, ModelError> {
         Err(ModelError::Config("prefix snapshots need the device model".into()))
     }
@@ -90,9 +95,33 @@ pub trait FlashNextRuntime {
     fn graph_stats(&self) -> Option<GraphStats> {
         None
     }
+    /// The KV pool's room for a pool-page prefix cache (`--prefix-cache pool`, [`FlashNextModel::kv_pool_room`]); `None` for a runtime whose
+    /// pages are not a shared pool.
+    fn kv_pool_room(&self) -> Option<gb_engine::PoolRoom> {
+        None
+    }
+    /// Which member of the Flash-Next engine family this runtime serves (selects the DFlash2 arbiter's verify step table).
+    fn member(&self) -> super::config::Member {
+        super::config::Member::FlashNext
+    }
+    /// Row `row` of the last window's logits, widened to f32 (the sampling penalties' full-row read). Refused by default.
+    fn window_row(&mut self, _row: usize) -> Result<Vec<f32>, ModelError> {
+        Err(ModelError::NotBuilt("this Flash-Next runtime keeps no logits rows".into()))
+    }
+    /// The prompt rows the runtime keeps on the host for the slots whose request reads full rows (`None`: it keeps none, and full rows
+    /// cannot be read: `Backend::full_rows`).
+    fn host_rows(&self) -> Option<&crate::full_row::HostRows> {
+        None
+    }
+    fn host_rows_mut(&mut self) -> Option<&mut crate::full_row::HostRows> {
+        None
+    }
 }
 
 impl FlashNextRuntime for FlashNextModel {
+    fn member(&self) -> super::config::Member {
+        self.cfg.member
+    }
     fn vocab_size(&self) -> usize {
         self.vocab_size()
     }
@@ -104,6 +133,15 @@ impl FlashNextRuntime for FlashNextModel {
     }
     fn end_slot(&mut self, slot: usize) {
         self.end_slot(slot)
+    }
+    fn window_row(&mut self, row: usize) -> Result<Vec<f32>, ModelError> {
+        self.window_row(row)
+    }
+    fn host_rows(&self) -> Option<&crate::full_row::HostRows> {
+        Some(&self.prompt_rows)
+    }
+    fn host_rows_mut(&mut self) -> Option<&mut crate::full_row::HostRows> {
+        Some(&mut self.prompt_rows)
     }
     fn ple_readahead(&mut self, history: &[u32]) {
         self.ple_readahead(history)
@@ -135,6 +173,9 @@ impl FlashNextRuntime for FlashNextModel {
     }
     fn mtp_propose(&mut self, slot: usize, tokens: &[u32], k: usize) -> Result<Vec<u32>, ModelError> {
         self.mtp_propose(slot, tokens, k)
+    }
+    fn mtp_can_draft(&self, slot: usize, tokens: usize, k: usize) -> bool {
+        self.mtp_can_draft(slot, tokens, k)
     }
     fn cached_slice(&mut self, arena: &mut SnapshotArena, req: SliceRequest<'_>) -> Result<SliceResult, ModelError> {
         prefix::slice_with_cuts(self, arena, req)
@@ -175,6 +216,9 @@ impl FlashNextRuntime for FlashNextModel {
     fn graph_stats(&self) -> Option<GraphStats> {
         Some(self.graph_stats())
     }
+    fn kv_pool_room(&self) -> Option<gb_engine::PoolRoom> {
+        Some(self.kv_pool_room())
+    }
 }
 
 pub struct FlashNextBackend<M: FlashNextRuntime = FlashNextModel> {
@@ -189,10 +233,15 @@ pub struct FlashNextBackend<M: FlashNextRuntime = FlashNextModel> {
     error: Option<BackendError>,
     fatal: Option<BackendError>,
     prefix: Option<(SnapshotArena, String)>,
+    /// `--prefix-cache pool` (`with_pool_prefix_cache`): the entries keep the KV pool's idle pages, and the budget holds none of its own.
+    prefix_pool: bool,
     /// The DFlash2 draft's arbiter (`spec.rs`), made at the first draft round of a runtime that drafts with one.
     spec: Option<DraftSpec>,
     /// The `prompt_logprobs` readouts in flight, by slot (`Backend::score_begin`): the records of the rows scored so far.
     records: BTreeMap<usize, RowRecords>,
+    /// The slot and logits rows of each request of the last window (`step`, `step_verified`), in its order (`RowBatch::seq_rows`);
+    /// recorded only while some slot is watched (`Backend::watch_full_rows`).
+    last_rows: crate::full_row::StepRows,
 }
 
 fn nan_row(n: usize) -> RowOutput {
@@ -205,6 +254,10 @@ fn row_of(c: &Candidates, r: usize, n: usize) -> RowOutput {
         values: c.vals[r * c.count..r * c.count + n].to_vec(),
     }
 }
+
+/// The check [`FlashNextBackend::with_pool_prefix_cache`] runs before anything is allocated: a pool-page budget holds no pages of its own.
+/// A budget that did would have the pool hold pages nobody may use.
+pub use crate::kvtables::refuse_own_pages;
 
 /// A resumed slice ends at the next absolute chunk boundary, not `done + chunk`.
 fn next_chunk_end(done: usize, total: usize, chunk: usize) -> usize {
@@ -219,6 +272,16 @@ impl FlashNextBackend<FlashNextModel> {
 
     pub fn with_prefix_cache(mut self, budget: gb_sched::prefix::CacheBudget, fingerprint: String) -> Result<Self, ModelError> {
         self.prefix = Some((SnapshotArena::new(&self.m, budget)?, fingerprint));
+        Ok(self)
+    }
+
+    /// [`FlashNextBackend::with_prefix_cache`] for a pool-page cache (`--prefix-cache pool`): the budget has no pages of its own
+    /// (`plan::plan_memory_pool_cached`), its entries keep idle pages of the KV pool, and the engine's room step evicts them for a live sequence
+    /// (`Backend::prefix_pool_room`). Refused by [`refuse_own_pages`] before any snapshot slot is allocated.
+    pub fn with_pool_prefix_cache(mut self, budget: CacheBudget, fingerprint: String) -> Result<Self, ModelError> {
+        refuse_own_pages(&budget)?;
+        self = self.with_prefix_cache(budget, fingerprint)?;
+        self.prefix_pool = true;
         Ok(self)
     }
 }
@@ -236,8 +299,10 @@ impl<M: FlashNextRuntime> FlashNextBackend<M> {
             error: None,
             fatal: None,
             prefix: None,
+            prefix_pool: false,
             spec: None,
             records: BTreeMap::new(),
+            last_rows: Vec::new(),
         }
     }
 
@@ -391,8 +456,11 @@ impl<M: FlashNextRuntime> FlashNextBackend<M> {
     fn propose_dflash(&mut self, reqs: &[ProposeRequest<'_>]) -> Vec<Option<Proposal>> {
         let mut out: Vec<Option<Proposal>> = vec![None; reqs.len()];
         let ready: Vec<bool> = reqs.iter().map(|r| r.max > 0 && self.m.dflash_ready(r.slot, r.tokens.len())).collect();
+        let member = self.m.member();
         let FlashNextBackend { spec, .. } = self;
-        let spec = spec.get_or_insert_with(|| DraftSpec::new(super::engine::STEP_MS));
+        let spec = spec.get_or_insert_with(|| {
+            DraftSpec::new(member, super::engine::step_table_for(member, crate::hostmem::device_integrated()))
+        });
         let picks = spec.choose(&reqs.iter().zip(&ready).map(|(r, &ok)| (r.slot, r.tokens, r.max, ok)).collect::<Vec<_>>());
         let asked: Vec<usize> = (0..reqs.len()).filter(|&i| matches!(picks[i], Pick::Draft(_))).collect();
         let mut drafted: Vec<Vec<u32>> = vec![Vec::new(); reqs.len()];
@@ -437,9 +505,99 @@ impl<M: FlashNextRuntime> FlashNextBackend<M> {
         }
         out
     }
+
+    /// The MTP head's drafts for every stream of the round, in one call. Each stream drafts at its own depth (the adaptive one, kept per
+    /// slot); a stream the head cannot draft for this round (its trunk rows are no longer on the device, or nothing new to absorb) is left
+    /// to its own drafter. The streams that can draft are planned first, from host state, so a round where none can draft runs no head
+    /// work at all (`mtp_can_draft` queues nothing). Drafts only decide how many rows the verify window carries, never which token is
+    /// committed.
+    fn propose_mtp(&mut self, reqs: &[ProposeRequest<'_>]) -> Vec<Option<Proposal>> {
+        let mut out: Vec<Option<Proposal>> = vec![None; reqs.len()];
+        if self.dead() || self.mtp_k == 0 {
+            return out;
+        }
+        let plan: Vec<(usize, usize)> = reqs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| {
+                let k = self.mtp_depth(r.slot, r.max);
+                (k > 0 && self.m.mtp_can_draft(r.slot, r.tokens.len(), k)).then_some((i, k))
+            })
+            .collect();
+        for (i, k) in plan {
+            if self.dead() {
+                break;
+            }
+            let r = &reqs[i];
+            match self.m.mtp_propose(r.slot, r.tokens, k) {
+                Ok(mut tokens) if !tokens.is_empty() => {
+                    tokens.truncate(k);
+                    out[i] = Some(Proposal { tokens, ..Default::default() });
+                }
+                Ok(_) => {}
+                Err(e) => self.record(&format!("draft of slot {}", r.slot), &e),
+            }
+        }
+        out
+    }
+
+    /// The MTP depth of `slot` for this round: the adaptive one (the last commit's accepted drafts plus two, at most `mtp_k`) or `mtp_k`,
+    /// capped by the request's own limit.
+    fn mtp_depth(&self, slot: usize, max: usize) -> usize {
+        let k = if self.adaptive {
+            self.last_acc.get(&slot).copied().unwrap_or(2).saturating_add(2).min(self.mtp_k)
+        } else {
+            self.mtp_k
+        };
+        k.min(max)
+    }
+}
+
+impl<M: FlashNextRuntime> FlashNextBackend<M> {
+    /// Host copies of prompt rows made since the backend was built (zero while no slot is watched).
+    pub fn full_row_copies(&self) -> u64 {
+        self.m.host_rows().map_or(0, |h| h.copies())
+    }
+
+    /// Record the rows of the window about to run for `reqs` (`full_row::record_step`: nothing while no slot is watched).
+    fn note_window(&mut self, reqs: &[RowRequest], b: &RowBatch) {
+        let rows = reqs.iter().enumerate().map(|(i, q)| (q.slot, b.seq_rows(i).collect()));
+        crate::full_row::record_step(&mut self.last_rows, self.m.host_rows(), rows);
+    }
 }
 
 impl<M: FlashNextRuntime> Backend for FlashNextBackend<M> {
+    /// Step rows are read from the window's logits buffer (the MTP head writes it in the draft round, before the window); a prompt's
+    /// last row is kept on the host by the model as its head writes it, before `mtp_after_prefill` runs the head again.
+    fn full_rows(&self) -> gb_engine::FullRows {
+        if self.m.host_rows().is_some() {
+            gb_engine::FullRows::Readable
+        } else {
+            gb_engine::FullRows::Unsupported("qwen_flash_next: this runtime keeps no logits rows")
+        }
+    }
+    fn full_row(&mut self, at: gb_engine::RowAt) -> gb_engine::FullRow {
+        let got = match at {
+            gb_engine::RowAt::Step { req, row } => crate::full_row::step_row_at(&self.last_rows, self.m.host_rows(), req, row)
+                .and_then(|r| self.m.window_row(r).map_err(|e| e.to_string())),
+            gb_engine::RowAt::Prefill { slot } => match self.m.host_rows() {
+                Some(h) => h.get(slot, 0),
+                None => Err("this runtime keeps no logits rows".into()),
+            },
+        };
+        crate::full_row::answer("qwen_flash_next", "qwen_flash_next: this row is not held", at, got)
+    }
+    fn watch_full_rows(&mut self, slot: usize, on: bool) {
+        if let Some(h) = self.m.host_rows_mut() {
+            h.watch(slot, on);
+        }
+    }
+    fn step_budget(&self) -> gb_engine::StepBudgetSource {
+        gb_engine::StepBudgetSource::BORROWED_GB10_QWEN
+    }
+    fn prefix_free_pages(&self) -> gb_engine::FreePages {
+        gb_engine::FreePages::NotReported("no page count yet; PR-B1a turns it on")
+    }
     /// Row-invariant slicing: the GDN prefill is chunk-invariant (`gb_cuda::gdn::prefill`), the pinned prefill GEMM row invariant and the
     /// prefill path keyed on the prompt's total, so the engine's slices go on the absolute grid of the limit with the same bits (the
     /// off-grid cuts of the prefix cache rely on the same property).
@@ -480,20 +638,28 @@ impl<M: FlashNextRuntime> Backend for FlashNextBackend<M> {
             self.fatal.clone().unwrap_or_else(|| BackendError::retryable(format!("prompt readout of slot {slot}: {e}")))
         })
     }
-    fn set_prefill_row_limit(&mut self, rows: Option<usize>) -> bool {
+    fn set_prefill_row_limit(&mut self, rows: Option<usize>) -> gb_engine::RowLimit {
         self.deadline_rows = rows.map(|r| r.max(1));
-        true
+        gb_engine::RowLimit::Applied
     }
-    fn prefix_caps(&self) -> Option<PrefixCaps> {
-        self.prefix
-            .as_ref()
-            .map(|(arena, fingerprint)| prefix::caps(arena, fingerprint, &gb_cuda::exl3_linear::prefill_pin_name()))
+    fn prefix_store(&self) -> gb_engine::PrefixStore {
+        gb_engine::PrefixStore::from_caps(
+            self.prefix
+                .as_ref()
+                .map(|(arena, fingerprint)| prefix::caps(arena, fingerprint, &gb_cuda::exl3_linear::prefill_pin_name())),
+            "no prefix cache at this boot",
+        )
     }
     fn prefix_path(&self, total: usize) -> Option<u32> {
         self.prefix.as_ref().and_then(|_| prefix::path(total))
     }
     fn prefix_free_snapshots(&self) -> usize {
         self.prefix.as_ref().map_or(0, |(arena, _)| arena.free_count())
+    }
+    /// The room a pool-page cache needs from the KV pool. No `prefix_free_pages` override: a pool-page cache holds no pages of its own, so
+    /// there is no page count for the engine's page-aware eviction (it stays off, as for GLM).
+    fn prefix_pool_room(&self) -> Option<gb_engine::PoolRoom> {
+        (self.prefix.is_some() && self.prefix_pool).then(|| self.m.kv_pool_room()).flatten()
     }
     fn prefix_restore(&mut self, slot: usize, handle: &PrefixHandle, len: usize) -> Result<(), String> {
         self.spec_begin(slot);
@@ -633,12 +799,14 @@ impl<M: FlashNextRuntime> Backend for FlashNextBackend<M> {
 
     fn step(&mut self, reqs: &[RowRequest], candidates: usize) -> Vec<Vec<RowOutput>> {
         let nans = || reqs.iter().map(|r| r.tokens.iter().map(|_| nan_row(candidates)).collect()).collect();
+        self.last_rows.clear();
         if self.dead() {
             return nans();
         }
         let t = std::time::Instant::now();
         let run = (|| -> Result<_, ModelError> {
             let b = RowBatch::from_requests(reqs);
+            self.note_window(reqs, &b);
             let c = self.m.window_candidates(&b, candidates)?;
             Ok((0..reqs.len()).map(|i| b.seq_rows(i).map(|r| row_of(&c, r, candidates)).collect()).collect())
         })();
@@ -648,6 +816,7 @@ impl<M: FlashNextRuntime> Backend for FlashNextBackend<M> {
                 rows
             }
             Err(e) => {
+                self.last_rows.clear();
                 self.record("window step", &e);
                 nans()
             }
@@ -659,10 +828,15 @@ impl<M: FlashNextRuntime> Backend for FlashNextBackend<M> {
     /// (`FlashNextRuntime::window_candidates_dv`), so the round reads back `rows * 4` bytes instead of
     /// `rows * count * 8`. The gathered rows are the same candidates the full download would give a
     /// greedy sampler (column 0 of the sorted table), so the engine's accept/counters are untouched.
+    /// "Greedy" is the engine's flag, which is clear for a constrained request: its rule may refuse the
+    /// argmax, and then its sample is the best ALLOWED candidate, which only the full table has. A window
+    /// with any flag clear is exactly [`Backend::step`]. The candidate count does not matter here: an
+    /// unconstrained greedy sampler needs column 0 at any count (its default `top_k` asks for 28).
     /// When the runtime does not gather and for any batch with a sampled request, this is exactly
     /// [`Backend::step`].
     fn step_verified(&mut self, reqs: &[RowRequest], candidates: usize, greedy: &[bool]) -> Vec<Vec<RowOutput>> {
         let nans = || reqs.iter().map(|r| r.tokens.iter().map(|_| nan_row(candidates)).collect()).collect();
+        self.last_rows.clear();
         if self.dead() {
             return nans();
         }
@@ -673,6 +847,8 @@ impl<M: FlashNextRuntime> Backend for FlashNextBackend<M> {
         let t = std::time::Instant::now();
         let run = (|| -> Result<_, ModelError> {
             let b = RowBatch::from_requests(reqs);
+            // the gather packs the top-k table only: the window's logits rows are the same as `step`'s
+            self.note_window(reqs, &b);
             if let Some(c) = self.m.window_candidates_dv(&b, candidates)? {
                 debug_assert_eq!(c.count, 1, "the gather returns one candidate per row");
                 return Ok((0..reqs.len())
@@ -689,6 +865,7 @@ impl<M: FlashNextRuntime> Backend for FlashNextBackend<M> {
                 rows
             }
             Err(e) => {
+                self.last_rows.clear();
                 self.record("window step", &e);
                 nans()
             }
@@ -712,45 +889,28 @@ impl<M: FlashNextRuntime> Backend for FlashNextBackend<M> {
         if !self.dead() {
             self.m.end_slot(slot);
         }
+        // the slot's next request says for itself whether it reads full rows
+        if let Some(h) = self.m.host_rows_mut() {
+            h.watch(slot, false);
+        }
     }
 
     fn propose_batch(&mut self, reqs: &[ProposeRequest<'_>]) -> Vec<Option<Vec<u32>>> {
         self.propose_batch_scored(reqs).into_iter().map(|p| p.map(|p| p.tokens)).collect()
     }
 
-    fn graph_counters(&self) -> Option<gb_engine::GraphCounters> {
-        self.m.graph_stats().map(|s| s.counters())
+    fn graph_counters(&self) -> gb_engine::GraphTelemetry {
+        gb_engine::GraphTelemetry::from_counters(
+            self.m.graph_stats().map(|s| s.counters()),
+            "the runtime keeps no graph cache at this boot",
+        )
     }
 
     fn propose_batch_scored(&mut self, reqs: &[ProposeRequest<'_>]) -> Vec<Option<Proposal>> {
         if !self.dead() && self.m.has_dflash() {
             return self.propose_dflash(reqs);
         }
-        if self.dead() || self.mtp_k == 0 || reqs.len() != 1 {
-            return vec![None; reqs.len()];
-        }
-        let r = &reqs[0];
-        let k = if self.adaptive {
-            self.last_acc.get(&r.slot).copied().unwrap_or(2).saturating_add(2).min(self.mtp_k)
-        } else {
-            self.mtp_k
-        };
-        let k = k.min(r.max);
-        if k == 0 {
-            return vec![None];
-        }
-        let result = self.m.mtp_propose(r.slot, r.tokens, k);
-        match result {
-            Ok(mut tokens) if !tokens.is_empty() => {
-                tokens.truncate(k);
-                vec![Some(Proposal { tokens, ..Default::default() })]
-            }
-            Ok(_) => vec![None],
-            Err(e) => {
-                self.record(&format!("draft of slot {}", r.slot), &e);
-                vec![None]
-            }
-        }
+        self.propose_mtp(reqs)
     }
 }
 

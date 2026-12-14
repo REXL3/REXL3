@@ -9,6 +9,9 @@
 //! - `Drop`: RGBA, LA and palette images lose alpha and `tRNS` entirely (`transparency` in `info` is ignored by `convert("RGB")`).
 //! - `CompositeWhite`: `convert("RGBA")` honours `tRNS` for palette and gray images (the key colour becomes alpha 0) and then pastes onto white
 //!   with Pillow's `MULDIV255`; an RGB image is returned untouched, so an RGB `tRNS` key is ignored.
+//! - `CompositeCheckerboard8`: the same alpha sources, composited with the Inkling2 `convert_to_rgb` (`image_processing_inkling2.py`,
+//!   transformers@046bdb8cc2) onto an 8 px checkerboard of 204 and 153. Not implemented: an RGB image with a `tRNS` key, which the
+//!   reference's `convert("RGBA")` would key out; it stays RGB here.
 //! - 16-bit samples: RGB, RGBA and gray+alpha keep the high byte; 16-bit gray (Pillow mode `I;16`) is converted with Pillow's `I;16 -> L` rule,
 //!   `high != 0 ? 255 : low`, which saturates every sample of 256 or more (so a 16-bit gray photograph becomes nearly white, in both references).
 //! - 1, 2 and 4-bit gray are scaled to 0..255; palettes are expanded.
@@ -26,6 +29,8 @@ pub enum AlphaPolicy {
     Drop,
     /// ExLlamaV3 `convert_to_rgb`: composited onto white.
     CompositeWhite,
+    /// HuggingFace Inkling2 `convert_to_rgb`: composited onto the 8 px checkerboard of 204 and 153 ([`checkerboard8`]).
+    CompositeCheckerboard8,
 }
 
 fn bad(m: impl Into<String>) -> VisionError {
@@ -47,8 +52,10 @@ pub fn decode_rgb(bytes: &[u8], policy: AlphaPolicy) -> Result<Rgb, VisionError>
     }
 }
 
-/// Pillow's `MULDIV255`-based paste of `x` with alpha `a` onto white (the same function as `decode::over_white`).
-fn over_white(x: u8, a: u8) -> u8 {
+/// `x` over white with alpha `a`: Pillow's `paste` onto a white RGBA canvas then `convert("RGB")`. The blend is
+/// `(canvas * (255 - a) + x * a) / 255` rounded, with Pillow's `MULDIV255(a, b) = (t = a * b + 128, ((t >> 8) + t) >> 8)`. The one copy in
+/// the crate: the Qwen path (`decode`), the PNG paths here and the WebP path all use it.
+pub(crate) fn over_white(x: u8, a: u8) -> u8 {
     let mul = |p: u32, q: u32| -> u32 {
         let t = p * q + 128;
         ((t >> 8) + t) >> 8
@@ -57,10 +64,25 @@ fn over_white(x: u8, a: u8) -> u8 {
     (mul(255, inv) + mul(x as u32, m)).min(255) as u8
 }
 
-fn apply(policy: AlphaPolicy, x: u8, a: u8) -> u8 {
+/// The Inkling2 background at pixel `(x, y)`: 204 where `x // 8 + y // 8` is even, 153 where it is odd (`convert_to_rgb`).
+fn checkerboard8(x: usize, y: usize) -> u32 {
+    if (x / 8 + y / 8) % 2 == 0 {
+        204
+    } else {
+        153
+    }
+}
+
+/// One 8-bit sample `c` of pixel `(x, y)` with alpha `a`, under `policy`. The checkerboard is the reference's integer formula
+/// `(c * a + background * (255 - a) + 127) // 255` (int32 tensors there, so the floor is the same).
+pub(crate) fn composite(policy: AlphaPolicy, x: usize, y: usize, c: u8, a: u8) -> u8 {
     match policy {
-        AlphaPolicy::Drop => x,
-        AlphaPolicy::CompositeWhite => over_white(x, a),
+        AlphaPolicy::Drop => c,
+        AlphaPolicy::CompositeWhite => over_white(c, a),
+        AlphaPolicy::CompositeCheckerboard8 => {
+            let (c, a) = (c as u32, a as u32);
+            ((c * a + checkerboard8(x, y) * (255 - a) + 127) / 255) as u8
+        }
     }
 }
 
@@ -107,8 +129,13 @@ fn decode_png(bytes: &[u8], policy: AlphaPolicy) -> Result<Rgb, VisionError> {
     match (fr.color_type, sixteen) {
         (png::ColorType::Rgb, false) => out.extend_from_slice(data),
         (png::ColorType::Rgba, false) => {
-            for p in data.chunks_exact(4) {
-                out.extend([apply(policy, p[0], p[3]), apply(policy, p[1], p[3]), apply(policy, p[2], p[3])]);
+            for (i, p) in data.chunks_exact(4).enumerate() {
+                let (x, y) = (i % w, i / w);
+                out.extend([
+                    composite(policy, x, y, p[0], p[3]),
+                    composite(policy, x, y, p[1], p[3]),
+                    composite(policy, x, y, p[2], p[3]),
+                ]);
             }
         }
         (png::ColorType::Grayscale, false) => {
@@ -117,8 +144,8 @@ fn decode_png(bytes: &[u8], policy: AlphaPolicy) -> Result<Rgb, VisionError> {
             }
         }
         (png::ColorType::GrayscaleAlpha, false) => {
-            for p in data.chunks_exact(2) {
-                let g = apply(policy, p[0], p[1]);
+            for (i, p) in data.chunks_exact(2).enumerate() {
+                let g = composite(policy, i % w, i / w, p[0], p[1]);
                 out.extend([g, g, g]);
             }
         }
@@ -130,8 +157,8 @@ fn decode_png(bytes: &[u8], policy: AlphaPolicy) -> Result<Rgb, VisionError> {
         }
         // 16-bit gray with a tRNS key: Pillow's I;16 image plus a `transparency` entry; the sample rule is the same, the key adds alpha
         (png::ColorType::GrayscaleAlpha, true) => {
-            for p in data.chunks_exact(4) {
-                let g = apply(policy, gray16(p[0], p[1]), p[2]);
+            for (i, p) in data.chunks_exact(4).enumerate() {
+                let g = composite(policy, i % w, i / w, gray16(p[0], p[1]), p[2]);
                 out.extend([g, g, g]);
             }
         }
@@ -155,7 +182,34 @@ mod tests {
         );
         // a = 0 gives white, a = 255 keeps the value, in between Pillow's rounding
         assert_eq!((over_white(10, 0), over_white(10, 255), over_white(0, 128), over_white(255, 7)), (255, 10, 127, 255));
-        assert_eq!((apply(AlphaPolicy::Drop, 10, 0), apply(AlphaPolicy::CompositeWhite, 10, 0)), (10, 255));
+        assert_eq!((composite(AlphaPolicy::Drop, 0, 0, 10, 0), composite(AlphaPolicy::CompositeWhite, 0, 0, 10, 0)), (10, 255));
+        // the Inkling2 checkerboard: a = 0 is the background (204 on the first 8 px block, 153 on the next), a = 255 keeps the sample
+        let cb = AlphaPolicy::CompositeCheckerboard8;
+        assert_eq!(
+            (composite(cb, 0, 0, 10, 0), composite(cb, 8, 0, 10, 0), composite(cb, 0, 8, 10, 0), composite(cb, 8, 8, 10, 0)),
+            (204, 153, 153, 204)
+        );
+        assert_eq!((composite(cb, 7, 7, 10, 255), composite(cb, 9, 3, 10, 255)), (10, 10));
+    }
+
+    #[test]
+    fn over_white_is_the_copies_it_replaced_on_every_sample_and_alpha() {
+        // the WebP copy and the Qwen-path copy in decode.rs, verbatim: the one shared function must be them for every (x, a)
+        let muldiv = |p: u32, q: u32| -> u32 {
+            let t = p * q + 128;
+            ((t >> 8) + t) >> 8
+        };
+        let webp_copy = |x: u8, a: u8| (muldiv(255, 255 - a as u32) + muldiv(x as u32, a as u32)).min(255) as u8;
+        let decode_copy = |x: u8, a: u8| {
+            let (m, inv) = (a as u32, 255 - a as u32);
+            (muldiv(255, inv) + muldiv(x as u32, m)).min(255) as u8
+        };
+        for x in 0..=255u8 {
+            for a in 0..=255u8 {
+                assert_eq!(over_white(x, a), webp_copy(x, a), "webp copy at ({x}, {a})");
+                assert_eq!(over_white(x, a), decode_copy(x, a), "decode copy at ({x}, {a})");
+            }
+        }
     }
 
     #[test]

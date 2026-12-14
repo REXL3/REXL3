@@ -106,6 +106,17 @@ pub struct Stray {
     pub indexed_in: Option<String>,
 }
 
+/// Whether `shard` names a file of the model folder itself: one plain file name ending `.safetensors`, so that joining it to the
+/// folder cannot leave the folder (no separator, no `.` or `..`, no absolute path) and the loader opens only files that the pack
+/// scan, which lists the folder's own files, has seen.
+pub fn shard_name_ok(shard: &str) -> bool {
+    let mut parts = Path::new(shard).components();
+    matches!((parts.next(), parts.next()), (Some(std::path::Component::Normal(one)), None) if one.to_str() == Some(shard))
+        && shard.len() > ".safetensors".len()
+        && shard.ends_with(".safetensors")
+        && !shard.contains(['\\', '\0'])
+}
+
 /// `model.safetensors.index.json`: the map from tensor name to shard, and the index's own total size.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Index {
@@ -120,6 +131,12 @@ impl Index {
         let mut weight_map = BTreeMap::new();
         for (name, shard) in map {
             let shard = shard.as_str().ok_or_else(|| format!("{INDEX_FILE}: `{name}` does not name a shard"))?;
+            if !shard_name_ok(shard) {
+                return Err(format!(
+                    "{INDEX_FILE}: `{name}` names the shard {shard:?}, which is not a `.safetensors` file name in the model folder \
+                     (a shard is named by its file name alone: no directory, no `..`)"
+                ));
+            }
             weight_map.insert(name.clone(), shard.to_string());
         }
         let total_size = v.get("metadata").and_then(|m| m.get("total_size")).and_then(Value::as_u64);
@@ -270,6 +287,43 @@ mod tests {
 
     fn index(pairs: &[(&str, &str)]) -> Index {
         Index { weight_map: pairs.iter().map(|(n, s)| (n.to_string(), s.to_string())).collect(), total_size: None }
+    }
+
+    #[test]
+    fn an_index_may_name_only_shard_files_of_the_model_folder() {
+        for ok in ["model-00001-of-00012.safetensors", "model.safetensors", "a b.safetensors", "..weights.safetensors"] {
+            assert!(shard_name_ok(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            ".safetensors",
+            "model.bin",
+            "model.safetensors.tmp",
+            "../model.safetensors",
+            "../../other/model.safetensors",
+            "sub/model.safetensors",
+            "./model.safetensors",
+            "/abs/model.safetensors",
+            "sub\\model.safetensors",
+            "model.safetensors/",
+            "..",
+            "nul\0.safetensors",
+        ] {
+            assert!(!shard_name_ok(bad), "{bad:?}");
+            let text = serde_json::json!({"weight_map": {"backbone.embeddings.weight": bad}}).to_string();
+            let e = Index::from_json(&text).unwrap_err();
+            assert!(e.contains("backbone.embeddings.weight") && e.contains("model folder"), "{bad:?}: {e}");
+        }
+        // an index that leaves the folder is refused before any file it names is opened
+        let dir = std::env::temp_dir().join(format!("rexl3-nemo-index-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("pack")).unwrap();
+        std::fs::write(dir.join("outside.safetensors"), b"not a shard").unwrap();
+        let text = serde_json::json!({"weight_map": {"backbone.embeddings.weight": "../outside.safetensors"}}).to_string();
+        std::fs::write(dir.join("pack").join(INDEX_FILE), text).unwrap();
+        let e = Inventory::read(&dir.join("pack")).unwrap_err();
+        assert!(e.contains("model folder") && !e.contains("header"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

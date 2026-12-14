@@ -8,7 +8,10 @@
 //! device's free and the host's `MemAvailable`. This test pins the choice at the public seam, so a family's
 //! boot can be read against the box's class.
 
-use gb_model::hostmem::{memory_view_line_on, planning_free, planning_free_on, MemInfo};
+use gb_model::hostmem::{
+    memory_view_exact_line, memory_view_exact_line_on, memory_view_line, memory_view_line_on, planning_free, planning_free_on,
+    MemInfo,
+};
 use gb_model::serve::{floor_bytes_for_device, TpOptions, DISCRETE_MEMORY_FLOOR};
 
 const GIB: u64 = 1 << 30;
@@ -59,9 +62,9 @@ fn an_integrated_device_keeps_the_host_only_rule_byte_identical() {
 fn the_memory_view_line_names_the_class_and_the_figure_it_planned_from() {
     let h = rtx_host();
     let l = memory_view_line_on(51 * GIB, Some(&h), 8 * GIB, false);
-    assert!(l.contains("planned_from=cuda_free_min_mem_available"), "{l}");
-    assert!(l.contains("plan_free_gib=51.0"), "{l}");
-    assert!(l.contains("cuda_free_gib=51.0"), "{l}");
+    assert!(l.contains("device=discrete") && l.contains("planned_from=device"), "{l}");
+    assert!(l.contains("plan_free_gib=51.00"), "{l}");
+    assert!(l.contains("cuda_free_gib=51.00"), "{l}");
     let l = memory_view_line_on(51 * GIB, Some(&h), 8 * GIB, true);
     assert!(l.contains("planned_from=mem_available"), "{l}");
     assert!(l.contains("plan_free_gib=116.0"), "{l}");
@@ -74,4 +77,46 @@ fn a_four_rank_group_validates_rank_two() {
     assert!(tp.is_group());
     assert!(tp.validate().is_ok());
     assert_eq!((tp.ranks, tp.rank), (4, 2));
+}
+
+/// The RTX 3090 of the X203 P0 discovery run: a 24 GiB card with 4.7 GiB free once the weights are resident, on a host with 30 GiB of
+/// MemAvailable. The plan is the card's 4.7 GiB to the byte, and the boot line says so (`planned_from=device`); the unified-memory rule
+/// would have planned 30 GiB and died in `cudaMalloc` (the run's line: `planned_from=mem_available plan_free_gib=25.0`).
+#[test]
+fn a_24_gib_card_with_4_7_gib_free_plans_from_the_device_not_the_host() {
+    let free = (4.7 * GIB as f64) as u64;
+    let h = MemInfo { total: 30 * GIB, free: 20 * GIB, available: 30 * GIB, cached: 9 * GIB };
+    assert_eq!(planning_free_on(free, Some(&h), false), free);
+    let l = memory_view_line_on(free, Some(&h), 8 * GIB, false);
+    assert!(l.starts_with("rexl3 event=memory_view device=discrete "), "{l}");
+    assert!(l.contains("planned_from=device") && l.contains("plan_free_gib=4.70") && l.contains("cuda_free_gib=4.70"), "{l}");
+    assert!(!l.contains("planned_from=mem_available"), "{l}");
+    let x = memory_view_exact_line_on(free, Some(&h), 8 * GIB, false);
+    assert!(
+        x.contains("device=discrete") && x.contains("planned_from=device") && x.contains("rounding_remainder_mib=0.000"),
+        "{x}"
+    );
+    // the same box read as unified memory is the old rule (what the discrete card must no longer get)
+    assert_eq!(planning_free_on(free, Some(&h), true), 30 * GIB);
+}
+
+#[test]
+fn a_discrete_card_bound_by_the_host_says_so() {
+    let h = MemInfo { total: 32 * GIB, free: 4 * GIB, available: 6 * GIB, cached: 2 * GIB };
+    let l = memory_view_line_on(20 * GIB, Some(&h), GIB, false);
+    assert!(l.contains("device=discrete") && l.contains("planned_from=mem_available") && l.contains("plan_free_gib=6.00"), "{l}");
+}
+
+/// The GB10 keeps its lines to the byte: the device-aware forms at `integrated` == true are the integrated-only ones.
+#[test]
+fn the_integrated_lines_are_unchanged() {
+    let h = rtx_host();
+    for free in [0, 12 * GIB, 30 * GIB + 7, 116 * GIB] {
+        assert_eq!(memory_view_line_on(free, Some(&h), 8 * GIB, true), memory_view_line(free, Some(&h), 8 * GIB));
+        assert_eq!(memory_view_line_on(free, None, 8 * GIB, true), memory_view_line(free, None, 8 * GIB));
+        assert_eq!(memory_view_exact_line_on(free, Some(&h), 8 * GIB, true), memory_view_exact_line(free, Some(&h), 8 * GIB));
+        assert_eq!(planning_free_on(free, Some(&h), true), planning_free(free, Some(&h)));
+    }
+    let l = memory_view_line_on(30 * GIB, Some(&h), 8 * GIB, true);
+    assert!(!l.contains("device=") && l.contains("planned_from=mem_available"), "{l}");
 }

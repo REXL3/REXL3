@@ -112,6 +112,7 @@ fn request(prompt: Vec<u32>, images: Vec<ImageSpan>, max_new: usize) -> Request 
 struct Shared(Rc<RefCell<MiniCpmBackend>>);
 
 impl Backend for Shared {
+    gb_engine::plain_hooks!(set_prefill_row_limit, step_budget, graph_counters, prefix_store, prefix_free_pages, full_row);
     fn vocab_size(&self) -> usize {
         self.0.borrow().vocab_size()
     }
@@ -294,7 +295,8 @@ fn ingest_messages(
         if has_media {
             let vf = format.video().expect("video is on");
             let mut fetch = |im: &ImageRef| data_uri(im, &limits);
-            let ing = vf.ingest_frames(tok, messages, &kwargs, &limits, 8 << 20, svc, None, &mut fetch).unwrap();
+            let ing =
+                vf.ingest_frames(tok, messages, &kwargs, &limits, 8 << 20, svc, &Default::default(), None, &mut fetch).unwrap();
             return (ing.ids, ing.images);
         }
     }

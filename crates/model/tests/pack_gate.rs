@@ -74,7 +74,10 @@ fn the_gate_reads_no_config_text() {
     let code = include_str!("../src/serve.rs").split("#[cfg(test)]").next().unwrap();
     let body = &code[code.find("pub fn check_pack_dirs(").unwrap()..code.find("pub fn check_packs(").unwrap()];
     assert!(!body.contains("config.json") && !body.contains("read_to_string"), "check_pack_dirs reads the config again");
-    assert!(body.contains("check_packs(&target, draft.as_ref(), o.allow_unvalidated_pack)"), "the gate takes the flag alone");
+    assert!(
+        body.contains("check_packs(&o.model_dir, &target, draft.as_ref(), o.allow_unvalidated_pack)"),
+        "the gate takes the flag alone"
+    );
 }
 
 /// The shipped DeepSeek-V4.1 recipes (`dsv41-single-262k`, `dsv41-tp2-1m`) boot their pack without `--draft` and without
@@ -114,6 +117,6 @@ fn the_pack_gate_returns_the_targets_fingerprint() {
     let _turn = FACTS.lock().unwrap_or_else(|e| e.into_inner());
     let dir = toy_pack("returns-fp", "{}");
     let pack = Pack::open(&dir).unwrap();
-    assert_eq!(gb_model::serve::check_packs(&pack, None, true).unwrap(), fingerprint(&pack.ck));
+    assert_eq!(gb_model::serve::check_packs(&dir, &pack, None, true).unwrap(), fingerprint(&pack.ck));
     std::fs::remove_dir_all(dir).unwrap();
 }

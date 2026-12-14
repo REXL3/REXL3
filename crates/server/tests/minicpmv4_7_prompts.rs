@@ -146,7 +146,7 @@ fn ingest(r: &Rig, messages: &Value) -> gb_server::formats::nemotron_omni::prep:
     let vf = r.format.video().expect("video is on");
     let limits = r.limits;
     let mut fetch = |im: &ImageRef| data_uri(im, &limits);
-    vf.ingest_frames(&r.tok, messages, &kwargs, &limits, 8 << 20, &r.svc, None, &mut fetch).unwrap()
+    vf.ingest_frames(&r.tok, messages, &kwargs, &limits, 8 << 20, &r.svc, &Default::default(), None, &mut fetch).unwrap()
 }
 
 fn hf_ids(e: &Env, name: &str) -> Vec<u32> {

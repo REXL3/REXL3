@@ -381,6 +381,16 @@ pub fn evaluate(c: &Cluster, g: &Group, facts: &[NodeFacts]) -> Vec<Finding> {
         }
         match f.get("state_dir").map(String::as_str) {
             Some("ok") => {}
+            Some("unsafe") => out.push(Finding::new(
+                Level::Fail,
+                "state_dir",
+                format!(
+                    "{} on node {} is not private to the serving account (it or its parent is a link, belongs to another account, or \
+                     its parent is writable by others): remove it or name another `state_dir`",
+                    c.group_state_dir(g),
+                    nf.node
+                ),
+            )),
             _ => out.push(Finding::new(
                 Level::Fail,
                 "state_dir",

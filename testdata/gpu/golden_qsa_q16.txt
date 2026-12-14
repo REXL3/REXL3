@@ -1,0 +1,27 @@
+slot 0 pool plane (650 blocks) 7061fc032bd9ebf9
+slot 1 pool plane (1027 blocks) ae009148e409c525
+slot 2 pool plane (2250 blocks) 0d3b8b352941a1a5
+R1 slot0 p2599 queries 4efbd38a5b7822e4
+R1 slot0 p2599 selection f9409b68652a4224 sizes [512]
+R1 slot0 p2599 attention (window parts) 4b72e87212bff1ee
+R1 slot0 p2599 attention (one part) 63f2425f5b339689
+R1 slot2 p8999 queries 545345d88aaddf98
+R1 slot2 p8999 selection f3e213105ebbec02 sizes [512]
+R1 slot2 p8999 attention (window parts) cc41de2b7bb6e8dc
+R1 slot2 p8999 attention (one part) cc41de2b7bb6e8dc
+R3 slot1 around the threshold queries 3c03c0a8b8f42984
+R3 slot1 around the threshold selection 65412614e25d316d sizes [512, 512, 512]
+R3 slot1 around the threshold attention (window parts) b5411e2c1bf98cc7
+R3 slot1 around the threshold attention (one part) 5ca247d7583a215c
+R9 slot1 p4100 queries eff4f442bccd6869
+R9 slot1 p4100 selection fe965c90d2192a4a sizes [512, 512, 512, 512, 512, 512, 512, 512, 512]
+R9 slot1 p4100 attention (window parts) c71da7155d185ba9
+R9 slot1 p4100 attention (one part) 279f070e4c5bc0d1
+mixed slots queries efa783411d62283e
+mixed slots selection 0b39c766e99a1260 sizes [512, 512, 512, 512, 512, 512]
+mixed slots attention (window parts) 6942baeb948d9f37
+mixed slots attention (one part) 21f823bea3e49e96
+R40 slot2 queries dee1a4aa36d1b7e9
+R40 slot2 selection 03eb5b8c8a13ca68 sizes [512, 512, 512, 512, 512, 512, 512, 512, 512, 512, 512, 512, 512, 512, 512, 512, 512, 512, 512, 512, 512, 512, 512, 512, 512, 512, 512, 512, 512, 512, 512, 512, 512, 512, 512, 512, 512, 512, 512, 512]
+R40 slot2 attention (window parts) 2efed789e88034f1
+R40 slot2 attention (one part) d06b04fb50cc671d

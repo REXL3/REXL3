@@ -35,18 +35,15 @@ impl BuildInfo {
     /// no such field.
     ///
     /// A process serving DeepSeek-V4.1 whose cache is the q4 plane (`--kv-dtype q4`, `REXL3_DSV41_KV`)
-    /// carries `kvq4` (fused with the Nemotron KV suffix when both apply); an f16 DSV4.1 process has
-    /// no such field.
+    /// carries `kvq4`; an f16 DSV4.1 process has no such field.
+    ///
+    /// The KV field names the format of the family that serves ([`kv_field`]): a serving process never carries another
+    /// family's setting. A process that serves no pack (`--version`) reports both settings of its environment, as before.
     pub fn fingerprint(&self) -> String {
         let kv = gb_cuda::nemotron_attn::configured_kv_dtype().unwrap_or_default();
         // DSV4.1's cache is selected separately (`--kv-dtype q4`, `REXL3_DSV41_KV`): a q4 process says so
         let q4 = gb_cuda::dsv4_kvq4::configured_fmt(gb_cuda::dsv4_kvq4::KvFmt::F16) == Ok(gb_cuda::dsv4_kvq4::KvFmt::Q4);
-        let suffix = match (kv_suffix(kv), q4) {
-            (None, false) => None,
-            (Some(s), false) => Some(s.to_string()),
-            (None, true) => Some("kvq4".to_string()),
-            (Some(s), true) => Some(format!("{s}q4")),
-        };
+        let suffix = kv_field(serving_family(), kv, q4);
         let mut s = Self::compose(
             self.commit,
             &self.cuda,
@@ -94,6 +91,41 @@ impl BuildInfo {
     }
 }
 
+static SERVING_FAMILY: OnceLock<String> = OnceLock::new();
+
+/// Records the family (`ModelFamily::id`) of the pack this process serves, once, before the start line: from then on
+/// [`BuildInfo::fingerprint`] names that family's KV format only.
+pub fn set_serving_family(id: &str) {
+    let _ = SERVING_FAMILY.set(id.to_string());
+}
+
+/// The family recorded by [`set_serving_family`]; `None` in a process that serves no pack (`--version`, the mock backend).
+pub fn serving_family() -> Option<&'static str> {
+    SERVING_FAMILY.get().map(String::as_str)
+}
+
+/// The KV field of the fingerprint: the cache format in use, when it is not the family's fp16.
+///
+/// * DeepSeek-V4.1 serving: `kvq4` for the q4 plane, nothing for fp16. Nemotron's setting is not this family's and is left out
+///   (it used to be fused in: `--kv-dtype int8` reported `kvi8q4` while the q4 cache served, REXL3/REXL3#111).
+/// * Nemotron serving: `kvi8` for int8, nothing for fp16.
+/// * Any other family serving: nothing; its one cache format is part of the kernels the fingerprint already names.
+/// * No pack (`family` is `None`): both settings of the environment, the format `--version` has always printed, so a
+///   launcher that reads `--version` under a profile's environment sees what it saw before.
+pub fn kv_field(family: Option<&str>, nemotron: gb_cuda::nemotron_attn::KvDtype, dsv41_q4: bool) -> Option<String> {
+    match family {
+        Some(crate::kv_dtype::DEEPSEEK_V41) => dsv41_q4.then(|| "kvq4".to_string()),
+        Some(crate::kv_dtype::NEMOTRON) => kv_suffix(nemotron).map(str::to_string),
+        Some(_) => None,
+        None => match (kv_suffix(nemotron), dsv41_q4) {
+            (None, false) => None,
+            (Some(s), false) => Some(s.to_string()),
+            (None, true) => Some("kvq4".to_string()),
+            (Some(s), true) => Some(format!("{s}q4")),
+        },
+    }
+}
+
 /// The fingerprint field of a KV element type: none for fp16 (the default), `kvi8` for int8.
 pub fn kv_suffix(kv: gb_cuda::nemotron_attn::KvDtype) -> Option<&'static str> {
     match kv {
@@ -134,6 +166,32 @@ mod tests {
             BuildInfo::compose(b.commit, &b.cuda, Some("pfp1r256a1".into()), None),
             "fp_4180196abcde_01234567_cbnone_pfp1r256a1"
         );
+    }
+
+    #[test]
+    fn the_kv_field_names_the_serving_familys_format_only() {
+        use gb_cuda::nemotron_attn::KvDtype::{Int8, F16};
+        // DeepSeek-V4.1: the shipped profiles (q4) keep `kvq4` whatever Nemotron's setting says; fp16 adds nothing
+        assert_eq!(kv_field(Some("deepseek_v41"), F16, true).as_deref(), Some("kvq4"));
+        assert_eq!(kv_field(Some("deepseek_v41"), Int8, true).as_deref(), Some("kvq4"), "was kvi8q4 (REXL3/REXL3#111)");
+        assert_eq!(kv_field(Some("deepseek_v41"), Int8, false), None);
+        assert_eq!(kv_field(Some("deepseek_v41"), F16, false), None);
+        // Nemotron: int8 is `kvi8` whatever DeepSeek-V4.1's setting says; fp16 adds nothing
+        assert_eq!(kv_field(Some("nemotron_h_omni"), Int8, false).as_deref(), Some("kvi8"));
+        assert_eq!(kv_field(Some("nemotron_h_omni"), Int8, true).as_deref(), Some("kvi8"), "was kvi8q4");
+        assert_eq!(kv_field(Some("nemotron_h_omni"), F16, true), None, "was kvq4");
+        assert_eq!(kv_field(Some("nemotron_h_omni"), F16, false), None);
+        // a family with one cache format never carries a KV field
+        for family in ["glm5_next", "qwen3_5", "qwen_flash_next", "bailing_moe_v3", "minicpmv4_7"] {
+            for (kv, q4) in [(F16, false), (F16, true), (Int8, false), (Int8, true)] {
+                assert_eq!(kv_field(Some(family), kv, q4), None, "{family}");
+            }
+        }
+        // no pack served (`--version`): the environment's settings, unchanged
+        assert_eq!(kv_field(None, F16, false), None);
+        assert_eq!(kv_field(None, F16, true).as_deref(), Some("kvq4"));
+        assert_eq!(kv_field(None, Int8, false).as_deref(), Some("kvi8"));
+        assert_eq!(kv_field(None, Int8, true).as_deref(), Some("kvi8q4"));
     }
 
     #[test]

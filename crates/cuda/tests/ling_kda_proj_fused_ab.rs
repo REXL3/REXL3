@@ -19,6 +19,19 @@ const N12_TRIPLE: usize = 8192;
 const CB: i32 = 2;
 
 use common::Rng;
+
+/// Bytes of the `(sequence, head)` int32 counters `gb_ling_kda_window_and_norm` needs for every `(heads, r_step, n_seq,
+/// rows)` combination a test runs on one buffer: the largest `n_seq * heads`, not the first one's (REXL3/REXL3#179).
+fn head_cnt_bytes(combos: &[(usize, usize, usize, usize)]) -> usize {
+    combos.iter().map(|&(heads, _, n_seq, _)| heads * n_seq).max().expect("at least one combination") * 4
+}
+
+#[test]
+fn the_head_counters_are_sized_for_the_largest_combination() {
+    // 8 heads x 1 sequence comes first; 64 heads x 2 sequences is the one that sets the size
+    assert_eq!(head_cnt_bytes(&[(8, 8, 1, 8), (64, 8, 1, 4), (64, 8, 2, 8), (8, 4, 2, 8)]), 64 * 2 * 4);
+    assert_eq!(head_cnt_bytes(&[(8, 8, 1, 1)]), 32);
+}
 use gb_cuda::attention::{BlockTable, RowIndex};
 use gb_cuda::exl3_linear::{linear_workspace_bytes, Dtype, Exl3Weights};
 use gb_cuda::glue;
@@ -1283,7 +1296,8 @@ fn ling_kda_window_and_norm_matches_separate() {
     combos.push((8, 4, 2, 8)); // the R = 4 profile
     let combos_len = combos.len();
 
-    let mut head_cnt: Option<DevBuf> = None;
+    // one counter per (sequence, head), sized for the largest combination: the kernel indexes it `seq * heads + head`
+    let head_cnt = DevBuf::zeroed(head_cnt_bytes(&combos)).unwrap();
     let mut done = 0usize;
     for (heads0, r_step, n_seq0, rows0) in combos {
         let (heads, n_seq, rows) = (heads0 as i32, n_seq0 as i32, rows0 as i32);
@@ -1341,10 +1355,6 @@ fn ling_kda_window_and_norm_matches_separate() {
         let mut out_a = DevBuf::zeroed(y_bytes).unwrap();
         let mut out_b = DevBuf::zeroed(y_bytes).unwrap();
 
-        if head_cnt.is_none() {
-            head_cnt = Some(DevBuf::zeroed(n_seq0 * heads0 * 4).unwrap());
-        }
-
         // reference: two separate launches
         let rc = unsafe {
             gb_kda_window(
@@ -1371,7 +1381,7 @@ fn ling_kda_window_and_norm_matches_separate() {
         assert_eq!(rc, 0, "separate norm rc={rc}");
 
         // fused: one launch
-        let hc = head_cnt.as_ref().unwrap();
+        let hc = &head_cnt;
         let rc = unsafe {
             gb_ling_kda_window_and_norm(
                 q_b.ptr() as *const f32,
@@ -1732,7 +1742,9 @@ fn silu_mul_linear_add_rmsnorm_matches_separate() {
     let cb = 2i32;
     let eps = 1e-6f32;
     let nw = nw_for(k, n, k2);
-    for &m in &[1usize, 8] {
+    // 16 is the widest window rotated into the plain layout; 17, 33 and 64 take the fragment layout
+    // (group_tiles(m) >= 2), which the fused rotation once skipped (every row from 16 on came out non-finite).
+    for &m in &[1usize, 8, 16, 17, 33, 64] {
         for trial in 0..3 {
             let g: Vec<u16> = (0..m * k).map(|_| bf(r.uniform(-1.0, 1.0))).collect();
             let u: Vec<u16> = (0..m * k).map(|_| bf(r.uniform(-1.0, 1.0))).collect();
@@ -1820,6 +1832,84 @@ fn silu_mul_linear_add_rmsnorm_matches_separate() {
     }
 }
 
+// The fused swiglu + down projection of a wide decode/verify window (17, 33 or 64 rows: the fragment layout)
+// equals the same rows run as 16-row windows (the plain layout), bit for bit, and every output is finite.
+// A window's result must not depend on how many rows share it (batched == solo, drafted == serial).
+#[test]
+#[ignore]
+fn silu_mul_linear_add_rmsnorm_wide_window_equals_16_row_splits() {
+    let Some(st) = gpu() else { return };
+    let lin_cnt = DevBuf::zeroed(1024).unwrap();
+    let mut r = Rng(0x5117);
+    // the dense FFN down_proj shape of bailing_moe_v3 (k = 10240, n = dim = 4096, k2 = 7, codebook 2)
+    let k = 10240usize;
+    let n = 4096usize;
+    let k2 = 7usize;
+    let cb = 2i32;
+    let eps = 1e-6f32;
+    let nw = nw_for(k, n, k2);
+    let t: Vec<u32> = (0..nw).map(|_| r.next_u64() as u32).collect();
+    let s: Vec<u16> = (0..k).map(|_| f16(r.uniform(-0.5, 0.5) as f64)).collect();
+    let v: Vec<u16> = (0..n).map(|_| f16(r.uniform(-0.5, 0.5) as f64)).collect();
+    let w_norm: Vec<f32> = (0..n).map(|_| r.uniform(0.5, 1.5)).collect();
+    let t_d = DevBuf::from_slice(&t).unwrap();
+    let s_d = DevBuf::from_slice(&s).unwrap();
+    let v_d = DevBuf::from_slice(&v).unwrap();
+    let w_d = DevBuf::from_slice(&w_norm).unwrap();
+    let run = |g: &[u16], u: &[u16], hidden: &[u16], m: usize| -> (Vec<u16>, Vec<u16>) {
+        let g_d = DevBuf::from_slice(g).unwrap();
+        let u_d = DevBuf::from_slice(u).unwrap();
+        let hidden_d = DevBuf::from_slice(hidden).unwrap();
+        let mut out_hidden = DevBuf::from_slice(hidden).unwrap();
+        let mut y = DevBuf::zeroed(m * n * 2).unwrap();
+        let mut ws = DevBuf::zeroed(linear_workspace_bytes(m, k, n, k2 / 2)).unwrap();
+        silu_mul_linear_add_rmsnorm(
+            &g_d,
+            &u_d,
+            &t_d,
+            &s_d,
+            &v_d,
+            &hidden_d,
+            &w_d,
+            &mut out_hidden,
+            &mut y,
+            m,
+            k,
+            n,
+            k2,
+            cb,
+            n,
+            eps,
+            &mut ws,
+            &Prerot::default(),
+            Some(&lin_cnt),
+            &st,
+        )
+        .unwrap();
+        (dl::<u16>(&out_hidden, &st), dl::<u16>(&y, &st))
+    };
+    for &m in &[17usize, 33, 64] {
+        let g: Vec<u16> = (0..m * k).map(|_| bf(r.uniform(-1.0, 1.0))).collect();
+        let u: Vec<u16> = (0..m * k).map(|_| bf(r.uniform(-1.0, 1.0))).collect();
+        let hidden: Vec<u16> = (0..m * n).map(|_| bf(r.uniform(-1.0, 1.0))).collect();
+        let (wide_h, wide_y) = run(&g, &u, &hidden, m);
+        let (mut split_h, mut split_y) = (Vec::with_capacity(m * n), Vec::with_capacity(m * n));
+        let mut r0 = 0;
+        while r0 < m {
+            let rows = (m - r0).min(16);
+            let (h, y) = run(&g[r0 * k..(r0 + rows) * k], &u[r0 * k..(r0 + rows) * k], &hidden[r0 * n..(r0 + rows) * n], rows);
+            split_h.extend_from_slice(&h);
+            split_y.extend_from_slice(&y);
+            r0 += rows;
+        }
+        let finite = |x: &[u16]| x.iter().all(|&b| (b & 0x7f80) != 0x7f80);
+        assert!(finite(&wide_h) && finite(&wide_y), "m={m}: the wide window produced non-finite values");
+        let ok = check_eq(&format!("m={m} hidden_out"), &split_h, &wide_h) & check_eq(&format!("m={m} y"), &split_y, &wide_y);
+        assert!(ok, "m={m}: the wide window differs from its 16-row splits");
+        eprintln!("m={m}: wide window == 16-row splits, all finite");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Fusion 3: `norm_rot_in_triple` / `norm_rot_in_pair` (rmsnorm / add_rmsnorm fused into the rotation)
 // against `glue::rmsnorm`/`glue::add_rmsnorm` + `fused_decode_triple`/`fused_decode_pair`.
@@ -1897,7 +1987,7 @@ fn norm_triple_case(dim: usize, res: bool, m: usize, trial: usize, r: &mut Rng, 
     let mut g_b_d = DevBuf::zeroed(m * n12 * 2).unwrap();
     let mut ws_b = DevBuf::zeroed(workspace_bytes(m, k)).unwrap();
     let (res_h, ho) = if res { (Some(&res_d), Some(&mut hidden_b_d)) } else { (None, None) };
-    norm_rot_in_triple(
+    let fused = norm_rot_in_triple(
         &x_d,
         res_h,
         &w_d,
@@ -1916,8 +2006,14 @@ fn norm_triple_case(dim: usize, res: bool, m: usize, trial: usize, r: &mut Rng, 
         eps,
         &mut ws_b,
         st,
-    )
-    .unwrap();
+    );
+    // The fused norm rotates into the plain layout only: a window of two or more 16-row groups is refused, and the
+    // caller runs the separate launches.
+    if m > 16 {
+        assert!(fused.is_err(), "m={m}: the fused norm+triple must refuse a fragment-layout window");
+        return;
+    }
+    fused.unwrap();
 
     let tag = format!("res={res} m={m} t{trial}");
     let ok = check_eq(&format!("{tag} norm"), &dl::<u16>(&norm_a_d, &st), &dl::<u16>(&norm_b_d, &st))
@@ -1940,7 +2036,7 @@ fn norm_rot_in_triple_matches_separate() {
     let mut r = Rng(0x7137);
     for &dim in &[2048usize, 4096] {
         for &res in &[false, true] {
-            for &m in &[1usize, 8] {
+            for &m in &[1usize, 8, 16, 17] {
                 for trial in 0..2 {
                     norm_triple_case(dim, res, m, trial, &mut r, &st);
                 }
@@ -1961,7 +2057,7 @@ fn norm_rot_in_pair_matches_separate() {
     let eps = 1e-6f32;
     let nw = nw_for(k, n, k2);
     for &res in &[false, true] {
-        for &m in &[1usize, 8] {
+        for &m in &[1usize, 8, 16, 17] {
             for trial in 0..2 {
                 let x: Vec<u16> = (0..m * k).map(|_| bf(r.uniform(-1.0, 1.0))).collect();
                 let resv: Vec<u16> = (0..m * k).map(|_| bf(r.uniform(-1.0, 1.0))).collect();
@@ -2017,7 +2113,7 @@ fn norm_rot_in_pair_matches_separate() {
                 let mut yb_f_d = DevBuf::zeroed(m * n * 2).unwrap();
                 let mut ws_b = DevBuf::zeroed(pair_workspace_bytes(m, k, n, n)).unwrap();
                 let (res_h, ho) = if res { (Some(&res_d), Some(&mut hidden_b_d)) } else { (None, None) };
-                norm_rot_in_pair(
+                let fused = norm_rot_in_pair(
                     &x_d,
                     res_h,
                     &w_d,
@@ -2033,8 +2129,12 @@ fn norm_rot_in_pair_matches_separate() {
                     eps,
                     &mut ws_b,
                     &st,
-                )
-                .unwrap();
+                );
+                if m > 16 {
+                    assert!(fused.is_err(), "m={m}: the fused norm+pair must refuse a fragment-layout window");
+                    continue;
+                }
+                fused.unwrap();
 
                 let tag = format!("res={res} m={m} t{trial}");
                 let ok = check_eq(&format!("{tag} norm"), &dl::<u16>(&norm_a_d, &st), &dl::<u16>(&norm_b_d, &st))
@@ -2726,7 +2826,8 @@ fn ling_kda_window_and_norm_prerot_matches_separate() {
 
     let eps = 1e-5f32;
     let combos: Vec<(usize, usize, usize, usize)> = vec![(8, 8, 1, 8), (64, 8, 1, 4), (64, 8, 2, 8), (8, 4, 2, 8)];
-    let mut head_cnt: Option<DevBuf> = None;
+    // one counter per (sequence, head), sized for the largest combination: the kernel indexes it `seq * heads + head`
+    let head_cnt = DevBuf::zeroed(head_cnt_bytes(&combos)).unwrap();
     for (heads0, r_step, n_seq0, rows0) in combos {
         let (heads, n_seq, rows) = (heads0 as i32, n_seq0 as i32, rows0 as i32);
         let lens: Vec<i32> = {
@@ -2787,10 +2888,6 @@ fn ling_kda_window_and_norm_prerot_matches_separate() {
         let mut xh_ref = DevBuf::zeroed(y_bytes).unwrap();
         let mut xh_fused = DevBuf::zeroed(y_bytes).unwrap();
 
-        if head_cnt.is_none() {
-            head_cnt = Some(DevBuf::zeroed(n_seq0 * heads0 * 4).unwrap());
-        }
-
         // reference: window + norm, then the separate o_proj input rotation of the gated output
         let rc = unsafe {
             gb_kda_window(
@@ -2829,7 +2926,7 @@ fn ling_kda_window_and_norm_prerot_matches_separate() {
         assert_eq!(rc, 0, "separate rotate_in rc={rc}");
 
         // fused: window + norm + the o_proj rotation in one launch
-        let hc = head_cnt.as_ref().unwrap();
+        let hc = &head_cnt;
         let rc = unsafe {
             gb_ling_kda_window_and_norm(
                 q_b.ptr() as *const f32,

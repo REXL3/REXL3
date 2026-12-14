@@ -339,11 +339,13 @@ fn a_ratio_one_layer_gets_its_own_plane() {
     let old = ctx.div_ceil(cfg.ratio_hint()) + 1;
     assert_eq!(old, 16_385);
     assert!(ctx.div_ceil(1) > old, "a ratio-1 layer writes past a plane sized from ratio_hint");
-    // and the allocation follows the per-layer count
+    // and the allocation follows the per-layer count: layer 20 is the candidate-source layer so its candidate mask
+    // scales with its 32,769 compressed slots, while layer 2 holds a single PLANE_ROWS column at serving contexts
     let a = Dsv4Planes::bytes(&cfg, ctx, 2, KvFmt::F16);
     let b = Dsv4Planes::bytes(&cfg, ctx, 20, KvFmt::F16);
-    let per = 512 * 2 + 128 * 2 + 128; // the compressed entry, the index key and the level-1 mask byte
-    assert_eq!(b - a, (32_769 - 16_385) * per, "layer 20's plane is the larger one");
+    let per = 512 * 2 + 128 * 2;
+    let extra_mask = 128 * (32_769 - 1);
+    assert_eq!(b - a, (32_769 - 16_385) * per + extra_mask, "layer 20's plane is the larger one");
     // q4 is 2.83x smaller on the same shape
     let q = Dsv4Planes::bytes(&cfg, ctx, 20, KvFmt::Q4);
     println!("[planes] layer 20 at 32K: f16 {b} B, q4 {q} B ({:.2}x)", b as f64 / q as f64);

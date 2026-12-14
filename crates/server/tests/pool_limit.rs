@@ -17,6 +17,12 @@ const SEC: Duration = Duration::from_secs(1);
 /// The configured window, and the pool: a prompt of 1,300 tokens is inside the window and past the pool.
 const WINDOW: usize = 4096;
 const POOL: usize = 1000;
+/// New tokens of the replies these tests run to their end. The mock decodes one token a step and the engine thread hands each step's
+/// tokens to the reply without waiting (`gb_server::flow`): a reply of more than `flow::CAPACITY` messages, from a mock at 0 ms a step,
+/// overflows the backlog whenever the reader is not scheduled for those few milliseconds, and the server rightly fails it `503
+/// server_overloaded` (seen on a loaded GB10 test lane). Below the capacity, tokens and the end included, no schedule can overflow it.
+const NEW: usize = 60;
+const _: () = assert!(NEW < gb_server::flow::CAPACITY);
 
 fn server(pool: bool, step_ms: u64) -> Server {
     start(Opts {
@@ -81,13 +87,13 @@ fn a_prompt_past_the_pool_is_refused_at_once_naming_the_planned_limit() {
 
 #[test]
 fn the_generation_budget_is_clipped_to_the_room_the_pool_leaves() {
-    // a prompt of 900 tokens asks for 500 new ones: the pool holds 1,000, so the reply is 100 tokens and ends as `length`, as it would at the window
-    // mutation: compute `room` from the window in `start` and the request is admitted for 1,400 tokens and refused by the engine instead
+    // a prompt of 940 tokens asks for 500 new ones: the pool holds 1,000, so the reply is 60 tokens and ends as `length`, as it would at the window
+    // mutation: compute `room` from the window in `start` and the request is admitted for 1,440 tokens and refused by the engine instead
     let s = server(true, 0);
-    let r = post(&s, &completion_body(&tokens(900, 3), 500, false));
+    let r = post(&s, &completion_body(&tokens(POOL - NEW, 3), 500, false));
     assert_eq!(r.status, 200, "{}", r.body);
     let j = r.json();
-    assert_eq!(j["usage"]["completion_tokens"], 100, "{j}");
+    assert_eq!(j["usage"]["completion_tokens"], NEW, "{j}");
     assert_eq!(j["choices"][0]["finish_reason"], "length");
 }
 
@@ -131,13 +137,16 @@ fn the_models_list_and_the_metrics_report_the_limit_and_keep_the_configured_wind
 
 #[test]
 fn two_requests_that_fit_alone_but_not_together_wait_for_each_other_and_both_finish() {
-    // each is 700 tokens (600 prompt + 100 new) of a pool of 1,000: together 1,400. The idle slots' state would let both in at once.
+    // each is 660 tokens (600 prompt + 60 new) of a pool of 1,000: together 1,320. The idle slots' state would let both in at once.
     // mutation: delete the running sum in `Admission::can_admit` (or `with_kv_tokens`) and the second is admitted beside the first
-    let s = server(true, 15);
-    let (a, b) = (completion_body(&tokens(600, 4), 100, false), completion_body(&tokens(600, 5), 100, false));
+    // 25 ms a step: the first runs for 1.5 s, the window in which the second is seen queued
+    let s = server(true, 25);
+    let (a, b) = (completion_body(&tokens(600, 4), NEW, false), completion_body(&tokens(600, 5), NEW, false));
     let solo = |body: &Value| {
         let one = server(true, 0);
-        post(&one, body).json()
+        let r = post(&one, body);
+        assert_eq!(r.status, 200, "the solo reply: {}", r.body);
+        r.json()
     };
     let (want_a, want_b) = (solo(&a), solo(&b));
     let port = s.port;
@@ -151,9 +160,45 @@ fn two_requests_that_fit_alone_but_not_together_wait_for_each_other_and_both_fin
     // each reply is what it is alone: the wait changed nothing but the time
     for (got, want) in [(first.json(), want_a), (second.json(), want_b)] {
         assert_eq!(got["choices"][0]["text"], want["choices"][0]["text"]);
-        assert_eq!(got["usage"]["completion_tokens"], 100);
+        assert_eq!(got["usage"]["completion_tokens"], NEW);
     }
     assert_eq!(s.metric(|m| &m.failed_sequences), 0, "no request was failed for the other");
     assert_eq!(s.metric(|m| &m.rejected), 0);
     s.wait(5 * SEC, "the engine to be empty", |s| s.in_flight() == 0);
+}
+
+#[test]
+fn a_boot_to_fit_window_is_the_limit_the_server_advertises_and_enforces() {
+    // A boot-to-fit boot (`plan::fit_window`, the Ling family's `plan_boot_to_fit`) plans a window below `--max-model-len` and builds its
+    // admission with it (`MemoryPlan::admission(.., granted)`). The pool here is far larger than that window, so the window alone binds: the
+    // server reports the granted window as the limit, keeps the configured one beside it, refuses a prompt past it at once and serves one
+    // inside it. mutation (checked): drop `engine_window` (the admission declares no window of its own, as with the configured window) and
+    // the advertised limit is the configured 4,096 and the long prompt is admitted
+    const GRANTED: usize = 2048;
+    let s = start(Opts {
+        max_model_len: WINDOW,
+        kv_tokens: 1 << 20,
+        pool: true,
+        engine_window: Some(GRANTED),
+        slots: 1,
+        mock: MockOptions { vocab: 4096, ..Default::default() },
+        ..Default::default()
+    });
+    let (status, body) = http(s.port, "GET", "/v1/models", None);
+    assert_eq!(status, 200, "{body}");
+    let m = serde_json::from_str::<Value>(&body).unwrap()["data"][0].clone();
+    assert_eq!((m["max_model_len"].clone(), m["configured_max_model_len"].clone()), (GRANTED.into(), WINDOW.into()), "{m}");
+    let (_, text) = http(s.port, "GET", "/metrics", None);
+    assert!(text.contains(&format!("rexl3_max_model_len {GRANTED}\n")), "{text}");
+    assert!(text.contains(&format!("rexl3_configured_max_model_len {WINDOW}\n")), "{text}");
+    // past the granted window, inside the configured one: refused at once, naming the granted limit
+    let r = post(&s, &completion_body(&tokens(GRANTED + 100, 7), 1, false));
+    assert_eq!(r.status, 400, "{}", r.body);
+    let e = r.json()["error"].clone();
+    assert_eq!(e["code"].as_str(), Some("context_length_exceeded"), "{e}");
+    let msg = e["message"].as_str().unwrap();
+    assert!(msg.starts_with(&format!("This model's maximum context length is {GRANTED} tokens")), "{msg}");
+    // inside it: served
+    assert_eq!(post(&s, &completion_body(&tokens(GRANTED - 100, 8), 1, false)).status, 200);
+    assert_eq!(s.metric(|m| &m.requests), 1, "only the one that fit was admitted");
 }

@@ -3,8 +3,12 @@
 //! changing. Needs no model folder: every input is a committed fixture (`tests/fixtures`, from tools/gen_glm_template_fixtures.py and
 //! tools/gen_template_fixtures.py). The real-tokenizer checks are in `tests/tokenizer.rs`.
 
+use gb_engine::ImageSpan;
+use gb_model::families::deepseek_v41::backend::whole_image_splices;
+use gb_model::families::deepseek_v41::vision::{SpanPlan, OUT_HIDDEN};
+use gb_model::families::deepseek_v41::vision_serve::Dsv41ImageFeatures;
 use gb_server::api;
-use gb_server::chat_format::{render_normalized, ChatFormat, FormatEntry, FormatRegistry, RenderedChat};
+use gb_server::chat_format::{render_normalized, ChatFormat, EncodedRef, FormatEntry, FormatRegistry, Placed, RenderedChat};
 use gb_server::formats::glm::vision::GlmImageGeometry;
 use gb_server::reasoning::ReasoningSplitter;
 use gb_server::template::{ChatTemplate, TemplateError};
@@ -99,7 +103,10 @@ fn mini_tok() -> (Dir, Tok) {
 #[test]
 fn a_model_is_matched_by_architecture_then_model_type() {
     let r = FormatRegistry::builtin();
-    assert_eq!(r.ids(), vec!["qwen", "glm5_next", "mimo", "nemotron_omni", "minicpmv", "deepseek_v41", "bailing_moe_v3"]);
+    assert_eq!(
+        r.ids(),
+        vec!["qwen", "glm5_next", "mimo", "nemotron_omni", "minicpmv", "deepseek_v41", "bailing_moe_v3", "inkling2", "qwen4"]
+    );
     assert_eq!(r.for_config(&json_fixture("qwen38_config_head.json")).unwrap().id, "qwen");
     assert_eq!(r.for_config(&json_fixture("glm53_config_head.json")).unwrap().id, "glm5_next");
     // model_type alone, and as the fallback when the architecture is one nobody registered
@@ -221,7 +228,18 @@ fn a_new_family_works_through_the_lookup_without_touching_shared_code() {
     let reg = FormatRegistry::builtin().with(TOY).unwrap();
     assert_eq!(
         reg.ids(),
-        vec!["qwen", "glm5_next", "mimo", "nemotron_omni", "minicpmv", "deepseek_v41", "bailing_moe_v3", "toy"]
+        vec![
+            "qwen",
+            "glm5_next",
+            "mimo",
+            "nemotron_omni",
+            "minicpmv",
+            "deepseek_v41",
+            "bailing_moe_v3",
+            "inkling2",
+            "qwen4",
+            "toy"
+        ]
     );
     let f = reg.open(dir.path(), None).unwrap();
     assert_eq!(f.id(), "toy");
@@ -989,4 +1007,83 @@ fn deepseek_mini_tok() -> (Dir, Tok) {
     let d = Dir::new("tok-ds", &[("tokenizer.json", &tj.to_string())]);
     let t = Tok::from_dir(d.path()).unwrap();
     (d, t)
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// deepseek_v41 image spans: the expansion the format writes, and the splice the model makes over it
+
+/// One image as the encoder hands it to the format: one row per cell of its merged grid (the features are not read here).
+fn encoded_image(merged: (usize, usize)) -> EncodedRef<'static> {
+    EncodedRef { tokens: merged.0 * merged.1, merged, features: &() }
+}
+
+/// One 13 x 13 image is its family's 184-position span (`13 * 14 + 2`), not the 169 aligner rows, and the chat tokens after it survive.
+#[test]
+fn deepseek_v41_expands_a_13x13_image_to_the_184_position_span() {
+    let f = open_deepseek_v41();
+    let (_d, tok) = deepseek_mini_tok();
+    let (img, _) = f.image_placeholder(&tok).unwrap();
+    let (ids, placed) = f.place_images(&tok, &[0, img, 40, 41], &[encoded_image((13, 13))]).unwrap();
+    // 39 x 39 patches are the 13 x 13 merged grid the model splices with
+    let span = SpanPlan::new(0, 39, 39).unwrap().len();
+    assert_eq!(span, 184);
+    assert_eq!(placed, vec![Placed { start: 1, tokens: span, merged: (13, 13) }]);
+    assert_eq!(ids.len(), 1 + span + 2);
+    assert!(ids[1..1 + span].iter().all(|&t| t == img), "every position of the span carries the placeholder");
+    assert_eq!(&ids[1 + span..], &[40, 41], "the chat tokens after the span are untouched");
+}
+
+/// Two images, each over its own placeholder run: both spans are exact, and the text between them and after the second is not a span.
+#[test]
+fn deepseek_v41_places_two_images_with_the_text_around_them_intact() {
+    let f = open_deepseek_v41();
+    let (_d, tok) = deepseek_mini_tok();
+    let (img, _) = f.image_placeholder(&tok).unwrap();
+    let (ids, placed) = f.place_images(&tok, &[0, img, 40, img, 41], &[encoded_image((13, 13)), encoded_image((2, 3))]).unwrap();
+    let (a, b) = (SpanPlan::new(0, 39, 39).unwrap().len(), SpanPlan::new(0, 6, 9).unwrap().len());
+    assert_eq!((a, b), (184, 10));
+    assert_eq!(
+        placed,
+        vec![Placed { start: 1, tokens: a, merged: (13, 13) }, Placed { start: 2 + a, tokens: b, merged: (2, 3) }],
+        "the second span follows the text token 40"
+    );
+    assert_eq!(ids.len(), 1 + a + 1 + b + 1);
+    assert_eq!(ids[1 + a], 40, "the text between the two images");
+    assert!(ids[1..1 + a].iter().chain(&ids[2 + a..2 + a + b]).all(|&t| t == img), "both spans are placeholder runs");
+    assert_eq!(ids.last(), Some(&41), "the text after the second image");
+}
+
+/// The encoder's rows fill the grid one to one. Output that does not is refused, not expanded to a span the splice would not fill.
+#[test]
+fn deepseek_v41_refuses_encoder_rows_that_do_not_fill_the_grid() {
+    let f = open_deepseek_v41();
+    let (_d, tok) = deepseek_mini_tok();
+    let (img, _) = f.image_placeholder(&tok).unwrap();
+    let short = EncodedRef { tokens: 168, merged: (13, 13), features: &() };
+    let e = f.place_images(&tok, &[0, img], &[short]).err().unwrap();
+    assert!(e.message.contains("168 rows for a 13x13 grid"), "{}", e.message);
+    let e = f.place_images(&tok, &[0, img, img], &[encoded_image((13, 13))]).err().unwrap();
+    assert!(e.message.contains("2 image placeholders but 1 images"), "{}", e.message);
+}
+
+/// What the format writes is what the model splices: the whole splice over the expanded prompt covers the span exactly and stops where
+/// the chat tokens begin.
+#[test]
+fn the_span_the_format_writes_is_the_span_the_model_splices() {
+    let f = open_deepseek_v41();
+    let (_d, tok) = deepseek_mini_tok();
+    let (img, _) = f.image_placeholder(&tok).unwrap();
+    let (ids, placed) = f.place_images(&tok, &[0, img, 40, 41], &[encoded_image((13, 13))]).unwrap();
+    // the features the tower returns for this grid: one row per cell
+    let features: std::sync::Arc<dyn std::any::Any + Send + Sync> = std::sync::Arc::new(Dsv41ImageFeatures {
+        rows: vec![0.0; 169 * OUT_HIDDEN],
+        tokens: 169,
+        merged: (13, 13),
+        key: 1,
+        permit: None,
+    });
+    let image = ImageSpan { start: placed[0].start, tokens: placed[0].tokens, merged: placed[0].merged, features, key: 1 };
+    let whole = whole_image_splices(&ids, &[image], img).unwrap();
+    assert_eq!((whole[0].dst, whole[0].n), (1, 184));
+    assert_eq!(whole[0].dst + whole[0].n, ids.len() - 2, "the splice ends where the chat tokens begin");
 }

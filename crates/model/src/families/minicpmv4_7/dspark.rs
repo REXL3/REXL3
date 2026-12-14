@@ -1,7 +1,7 @@
-//! The DSpark draft of MiniCPM-V-4.7 (`openbmb/MiniCPM-V-4.7-35B-A3B-DSpark`): the block forward, stand-alone (E4a of
-//! `docs/MINICPMV4_7_INTEGRATION_PLAN.md`). Nothing here knows the engine, the target's forward or the `Backend`: a target forward
+//! The DSpark draft of MiniCPM-V-4.7 (`openbmb/MiniCPM-V-4.7-35B-A3B-DSpark`): the block forward, stand-alone. Nothing here knows
+//! the engine, the target's forward or the `Backend`: a target forward
 //! hands it tap rows ([`DraftModel::ingest_taps`]) and asks for 15 drafted tokens with their confidences
-//! ([`DraftModel::propose`]); E4b wires those two calls into the engine's rounds.
+//! ([`DraftModel::propose`]); the engine's rounds make those two calls.
 //!
 //! # Semantics (pinned by the torch oracle `tools/minicpm_v47/dspark_ref.py` and its acceptance gate, section 11 of the plan)
 //!
@@ -40,9 +40,11 @@ use crate::pack::Pack;
 use core::ffi::c_void;
 use gb_cuda::attention::{self, AttnShape, BlockTable, PagedKv, RowIndex};
 use gb_cuda::dflash2::{self, GateDtype, WalkSampling};
-use gb_cuda::exl3_linear::{linear_workspace_bytes, Dtype, Exl3Weights};
+use gb_cuda::exl3_linear::{linear_workspace_bytes, prefill_scratch_bytes, Dtype, Exl3Weights};
 use gb_cuda::glue::{self, AttnPrepCfg};
+use gb_cuda::graph::{is_sticky, CaptureError, Graph};
 use gb_cuda::{dspark as kern, glm_vision, DevBuf, Stream};
+use std::collections::HashMap;
 use std::path::Path;
 
 pub const HIDDEN: usize = 2048;
@@ -67,6 +69,19 @@ pub const ATTN: AttnShape = AttnShape::Q8Kv2;
 pub const KV_BYTES_PER_TOKEN: usize = LAYERS * 2 * KV_HEADS * HEAD_DIM * 2;
 /// Rows of one decode-kernel call: draft linears run in chunks of this many rows, so a row's bits never depend on the chunking.
 pub const CHUNK_ROWS: usize = 128;
+/// Attention chunk of the decode kernel (`CHUNK` in attention.cu): the window is `ceil(context / 512)` chunks and only that count
+/// reaches the kernel, so a window rounded up to whole chunks is the same launch as the exact window (and one graph serves all of it).
+const ATTN_CHUNK: usize = 512;
+
+/// The attention window a captured block is keyed on: `max_ctx` rounded up to whole decode-kernel chunks, capped at `ctx_cap`.
+pub fn graph_attn_window(max_ctx: usize, ctx_cap: usize) -> usize {
+    (max_ctx.div_ceil(ATTN_CHUNK) * ATTN_CHUNK).min(ctx_cap)
+}
+
+/// Whether the draft block runs as a CUDA graph: `REXL3_DSPARK_GRAPH=0` runs it eagerly, any other value or none captures it.
+pub fn block_graphs_enabled(var: &dyn Fn(&str) -> Option<String>) -> bool {
+    var("REXL3_DSPARK_GRAPH").is_none_or(|v| v != "0")
+}
 /// Rows of one dense (cuBLAS) call of the reference path.
 const DENSE_ROWS: usize = 256;
 
@@ -604,6 +619,24 @@ fn lin_rows(l: &Lin, x: &DevBuf, y: &mut DevBuf, rows: usize, sc: &mut LinScratc
     Ok(())
 }
 
+/// Prefill absorption uses the same row-invariant pinned cublasLt path as the target, one launch per projection
+/// instead of four 128-row decode GEMV launches. Decode-ring ingestion stays on `lin_rows` so its established bits
+/// and rollback semantics are unchanged; the dense reference path keeps its original chunking.
+fn lin_rows_prefill(
+    l: &Lin,
+    x: &DevBuf,
+    y: &mut DevBuf,
+    rows: usize,
+    sc: &mut LinScratch,
+    st: &Stream,
+) -> Result<(), ModelError> {
+    match l {
+        Lin::Exl3(w) => w.forward_prefill_pinned(x, y, rows, Dtype::BF16, &mut sc.ws, st)?,
+        Lin::Dense { .. } => return lin_rows(l, x, y, rows, sc, st),
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn lin_chunk(
     l: &Lin,
@@ -624,6 +657,178 @@ fn lin_chunk(
         }
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+/// The device side of one draft round: the block's embedding, the five layers, the head over the block's rows, the candidates,
+/// the Markov walk and the confidence head. Every launch reads its per-round inputs from the device buffers the caller uploaded
+/// (ids, positions, slots, walk parameters), so the same launches replay as a CUDA graph; `dump` (the stage tests) needs syncs and
+/// is only ever passed on the eager path.
+fn block_forward(
+    cfg: &DSparkConfig,
+    w: &Weights,
+    kv: &mut DraftKv,
+    sc: &mut LinScratch,
+    bk: &mut BlockBufs,
+    embed: &DevBuf,
+    head: &Head<'_>,
+    rows: usize,
+    n: usize,
+    max_ctx: usize,
+    k_top: usize,
+    poison_pad: bool,
+    mut dump: Option<&mut StageDump>,
+    st: &Stream,
+) -> Result<(), ModelError> {
+    let vocab = cfg.vocab;
+    let rd = |b: &DevBuf, n: usize| -> Result<Vec<u16>, ModelError> {
+        let mut v = vec![0u16; n];
+        b.download_range(0, &mut v)?;
+        Ok(v)
+    };
+    unsafe {
+        glue::embed(cp(embed), cp(&bk.ids), bk.x.ptr(), rows, HIDDEN, vocab, st)?;
+    }
+    if let Some(d) = dump.as_deref_mut() {
+        st.sync()?;
+        d.block_embed = rd(&bk.x, rows * HIDDEN)?;
+    }
+    unsafe {
+        glue::rmsnorm(cp(&bk.x), cp(&w.layers[0].input_norm), bk.h.ptr(), rows, HIDDEN, EPS, st)?;
+    }
+    for (l, layer) in w.layers.iter().enumerate() {
+        lin_rows(&layer.q, &bk.h, &mut bk.q, rows, sc, st)?;
+        lin_rows(&layer.k, &bk.h, &mut bk.k, rows, sc, st)?;
+        lin_rows(&layer.v, &bk.h, &mut bk.v, rows, sc, st)?;
+        unsafe {
+            glue::attn_prep(
+                &BLOCK_PREP,
+                cp(&bk.q),
+                cp(&bk.k),
+                cp(&bk.pos),
+                cp(&layer.q_norm),
+                cp(&layer.k_norm),
+                bk.q2.ptr(),
+                std::ptr::null_mut(),
+                bk.k2.ptr(),
+                rows,
+                st,
+            )?;
+        }
+        attention::kv_write(&bk.k2, &bk.v, &bk.kv_rows, &kv.table, &mut kv.layers[l], rows, st)?;
+        attention::attn_decode(&bk.q2, &kv.layers[l], &kv.table, &bk.att_rows, rows, &mut bk.att, max_ctx, &mut bk.attn_ws, st)?;
+        lin_rows(&layer.o, &bk.att, &mut bk.o, rows, sc, st)?;
+        // x = bf16(o + x) is the residual after attention; h = post_attention_layernorm(x)
+        unsafe {
+            glue::add_rmsnorm(cp(&bk.o), cp(&bk.x), cp(&layer.post_norm), bk.x.ptr(), bk.h.ptr(), rows, HIDDEN, EPS, st)?;
+        }
+        lin_rows(&layer.gate, &bk.h, &mut bk.g, rows, sc, st)?;
+        lin_rows(&layer.up, &bk.h, &mut bk.u, rows, sc, st)?;
+        unsafe {
+            glue::swiglu(cp(&bk.g), cp(&bk.u), bk.sw.ptr(), rows * INTERMEDIATE, st)?;
+        }
+        lin_rows(&layer.down, &bk.sw, &mut bk.o, rows, sc, st)?;
+        // x = bf16(mlp + x) is the layer's output; h = the next layer's input_layernorm (or the final norm) of it
+        let next = if l + 1 < LAYERS { &w.layers[l + 1].input_norm } else { &w.norm };
+        unsafe {
+            glue::add_rmsnorm(cp(&bk.o), cp(&bk.x), cp(next), bk.x.ptr(), bk.h.ptr(), rows, HIDDEN, EPS, st)?;
+        }
+        if let Some(d) = dump.as_deref_mut() {
+            st.sync()?;
+            d.layer_out.push(rd(&bk.x, rows * HIDDEN)?);
+        }
+    }
+    if let Some(d) = dump {
+        st.sync()?;
+        d.final_norm = rd(&bk.h, rows * HIDDEN)?;
+    }
+    // the block's rows through the target's head; the candidates are the top-K of the BASE logits
+    let stride = head.stride();
+    match head {
+        Head::Exl3 { w: hw, .. } => {
+            // the workspace was sized at construction for `HeadKind::Exl3 { bits }` (checked at the top of this call)
+            hw.forward(&bk.h, &mut bk.logits, rows, Dtype::BF16, Dtype::BF16, &mut bk.head_ws, st)?;
+        }
+        Head::Dense { w: hw, .. } => {
+            kern::bf16_to_f16_copy(&bk.h, &mut bk.head_xh, rows * HIDDEN, &mut sc.bad, st)?;
+            glm_vision::gemm(&bk.head_xh, HIDDEN, hw, &mut bk.logits16, stride, rows, HIDDEN, stride, false, &mut sc.cublas, st)?;
+            kern::f16_to_bf16_copy(&bk.logits16, &mut bk.logits, rows * stride, st)?;
+        }
+    }
+    if poison_pad && stride > head.valid() {
+        // the test knob: the head's pad columns hold the largest finite bf16, so a top-K that read them would return a pad id
+        st.sync()?;
+        let pad = stride - head.valid();
+        let junk = vec![0x7f7fu16; pad];
+        for r in 0..rows {
+            bk.logits.subview((r * stride + head.valid()) * 2, pad * 2).upload(&junk)?;
+        }
+    }
+    unsafe {
+        glue::topk_valid(
+            cp(&bk.logits),
+            rows,
+            stride,
+            head.valid(),
+            k_top,
+            bk.top_ids.ptr(),
+            bk.top_vals.ptr(),
+            bk.top_ws.ptr(),
+            bk.top_ws.bytes(),
+            st,
+        )?;
+    }
+    dflash2::selector_walk_keyed(
+        &bk.anchors,
+        &bk.top_ids,
+        &bk.top_vals,
+        &bk.ones,
+        GateDtype::F32,
+        &w.markov_w1,
+        &w.markov_w2,
+        n,
+        BLOCK,
+        k_top,
+        RANK,
+        &mut bk.out_tokens,
+        Some(&bk.walk),
+        None,
+        st,
+    )?;
+    kern::confidence(
+        &bk.h,
+        &bk.out_tokens,
+        &bk.anchors,
+        &w.markov_w1,
+        &w.conf_w,
+        &w.conf_b,
+        &mut bk.conf,
+        n,
+        BLOCK,
+        HIDDEN,
+        RANK,
+        vocab,
+        st,
+    )?;
+    Ok(())
+}
+
+/// What a captured block graph is valid for: every host-side scalar and buffer address its launches bake in (the per-round inputs
+/// live in fixed device buffers and are not part of the key).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct BlockKey {
+    streams: usize,
+    attn_ctx: usize,
+    k_top: usize,
+    embed: usize,
+    head: usize,
+}
+
+fn head_ptr(h: &Head<'_>) -> usize {
+    match h {
+        Head::Exl3 { w, .. } => *w as *const Exl3Weights as usize,
+        Head::Dense { w, .. } => *w as *const DevBuf as usize,
+    }
 }
 
 impl DraftModel {
@@ -654,7 +859,11 @@ impl DraftModel {
             (HIDDEN, INTERMEDIATE),
             (INTERMEDIATE, HIDDEN),
         ];
-        let ws_bytes = shapes.iter().map(|&(k, n)| linear_workspace_bytes(CHUNK_ROWS, k, n, 8)).max().unwrap_or(0);
+        let ws_bytes = shapes
+            .iter()
+            .map(|&(k, n)| linear_workspace_bytes(CHUNK_ROWS, k, n, 8).max(prefill_scratch_bytes(cr, k, n)))
+            .max()
+            .unwrap_or(0);
         let max_k = shapes.iter().map(|s| s.0).max().unwrap_or(0);
         let max_n = shapes.iter().map(|s| s.1).max().unwrap_or(0);
         let (dxb, dyb) = if dense { (DENSE_ROWS * max_k * 2, DENSE_ROWS * max_n * 2) } else { (16, 16) };
@@ -716,7 +925,20 @@ impl DraftModel {
             conf: z(rows * 4)?,
             walk: z(opts.max_streams * std::mem::size_of::<WalkSampling>())?,
         };
-        let model = Self { cfg: cfg.clone(), w, kv, len: vec![0; opts.slots], opts, sc, cx, bk, poison_pad: false };
+        let use_graphs = block_graphs_enabled(&|k| std::env::var(k).ok());
+        let model = Self {
+            cfg: cfg.clone(),
+            w,
+            kv,
+            len: vec![0; opts.slots],
+            opts,
+            sc,
+            cx,
+            bk,
+            poison_pad: false,
+            graphs: HashMap::new(),
+            use_graphs,
+        };
         let bytes = model.weight_bytes() + model.kv.bytes() as usize + model.scratch_bytes();
         Ok((model, bytes))
     }
@@ -857,7 +1079,7 @@ impl DraftModel {
     }
 
     /// Declare that rows `0..len` of `slot` are already in its pages: a prefix-cache restore that shared a snapshot's draft pages by
-    /// reference (E6b's seam; the draft's page ids are the target's). The committed length becomes `len`; the caller owns the claim and
+    /// reference (the prefix-cache seam; the draft's page ids are the target's). The committed length becomes `len`; the caller owns the claim and
     /// must have installed the slot's page list ([`DraftModel::set_blocks`]) first.
     pub fn adopt_len(&mut self, slot: usize, len: usize) -> Result<(), ModelError> {
         if slot >= self.opts.slots {
@@ -933,7 +1155,7 @@ impl DraftModel {
             unsafe {
                 glue::copy_rows(taps.ptr_at((taps_row0 + c0) * tap_w * 2), tap_w, cx.fc_in.ptr(), tap_w, c, tap_w, st)?;
             }
-            lin_rows(&w.fc, &cx.fc_in, &mut cx.ctx, c, sc, st)?;
+            lin_rows_prefill(&w.fc, &cx.fc_in, &mut cx.ctx, c, sc, st)?;
             if let Some(d) = dump.as_deref_mut().filter(|_| c0 == 0) {
                 st.sync()?;
                 d.fc = vec![0u16; c * HIDDEN];
@@ -951,8 +1173,8 @@ impl DraftModel {
             cx.pos.upload(&pos)?;
             cx.rows.upload(&vec![slot as i32; c], &pos)?;
             for (l, layer) in w.layers.iter().enumerate() {
-                lin_rows(&layer.k, &cx.ctx, &mut cx.kproj, c, sc, st)?;
-                lin_rows(&layer.v, &cx.ctx, &mut cx.vproj, c, sc, st)?;
+                lin_rows_prefill(&layer.k, &cx.ctx, &mut cx.kproj, c, sc, st)?;
+                lin_rows_prefill(&layer.v, &cx.ctx, &mut cx.vproj, c, sc, st)?;
                 unsafe {
                     glue::attn_prep(
                         &CTX_PREP,
@@ -981,6 +1203,9 @@ impl DraftModel {
     /// to its own slot's pages at its own position. A row's bits do not depend on the other rows of the pass (every linear is the
     /// row-invariant decode kernel in chunks of at most 128 rows; the prep and the page write are per row), so the pages hold exactly what
     /// one [`DraftModel::ingest_taps`] call per slot would have written. At most `max_ctx_rows` rows in all, no slot twice, no hole.
+    /// Not host-sync-free: the two index uploads are synchronous copies on `st`, so the host waits there for the tap copies
+    /// and the `fc`/`hidden_norm` launches queued before them. The ring rows are read before this returns, which is what lets
+    /// the caller overwrite them afterwards; the layer loop after the uploads is asynchronous.
     pub fn ingest_taps_batch(&mut self, segs: &[IngestSeg], taps: &DevBuf, st: &Stream) -> Result<(), ModelError> {
         let total: usize = segs.iter().map(|g| g.rows).sum();
         if segs.is_empty() || total == 0 {
@@ -1051,6 +1276,7 @@ impl DraftModel {
                 pos.push((g.pos0 + i) as i32);
             }
         }
+        // blocking copies (`cudaMemcpy`): the host waits here for the tap copies and the fc/hidden_norm launches above
         cx.pos.upload(&pos)?;
         cx.rows.upload(&slots, &pos)?;
         for (l, layer) in w.layers.iter().enumerate() {
@@ -1113,7 +1339,8 @@ impl DraftModel {
     }
 
     /// [`DraftModel::propose`] that also reads back the block's activations (the stage tests).
-    #[allow(clippy::too_many_arguments)]
+    // not `entry()`: a capture the runtime refuses must leave the map untouched and run the block eagerly instead
+    #[allow(clippy::too_many_arguments, clippy::map_entry)]
     pub fn propose_debug(
         &mut self,
         embed: &DevBuf,
@@ -1199,165 +1426,58 @@ impl DraftModel {
             .collect();
         let max_ctx = reqs.iter().map(|r| r.p).max().unwrap_or(0) + BLOCK;
 
-        let Self { cfg, w, kv, sc, bk, poison_pad, .. } = self;
+        let ctx_cap = self.opts.max_context + BLOCK;
+        let Self { cfg, w, kv, sc, bk, poison_pad, graphs, use_graphs, .. } = self;
         bk.ids.upload(&ids)?;
         bk.pos.upload(&pos)?;
         bk.anchors.upload(&anchors)?;
         bk.kv_rows.upload(&kv_slot, &pos)?;
         bk.att_rows.upload(&kv_slot, &att_pos)?;
         bk.walk.upload(&walks)?;
-        let vocab = cfg.vocab;
         let rd = |b: &DevBuf, n: usize| -> Result<Vec<u16>, ModelError> {
             let mut v = vec![0u16; n];
             b.download_range(0, &mut v)?;
             Ok(v)
         };
-        unsafe {
-            glue::embed(cp(embed), cp(&bk.ids), bk.x.ptr(), rows, HIDDEN, vocab, st)?;
-        }
-        if let Some(d) = dump.as_deref_mut() {
-            st.sync()?;
-            d.block_embed = rd(&bk.x, rows * HIDDEN)?;
-        }
-        unsafe {
-            glue::rmsnorm(cp(&bk.x), cp(&w.layers[0].input_norm), bk.h.ptr(), rows, HIDDEN, EPS, st)?;
-        }
-        for (l, layer) in w.layers.iter().enumerate() {
-            lin_rows(&layer.q, &bk.h, &mut bk.q, rows, sc, st)?;
-            lin_rows(&layer.k, &bk.h, &mut bk.k, rows, sc, st)?;
-            lin_rows(&layer.v, &bk.h, &mut bk.v, rows, sc, st)?;
-            unsafe {
-                glue::attn_prep(
-                    &BLOCK_PREP,
-                    cp(&bk.q),
-                    cp(&bk.k),
-                    cp(&bk.pos),
-                    cp(&layer.q_norm),
-                    cp(&layer.k_norm),
-                    bk.q2.ptr(),
-                    std::ptr::null_mut(),
-                    bk.k2.ptr(),
-                    rows,
-                    st,
-                )?;
-            }
-            attention::kv_write(&bk.k2, &bk.v, &bk.kv_rows, &kv.table, &mut kv.layers[l], rows, st)?;
-            attention::attn_decode(
-                &bk.q2,
-                &kv.layers[l],
-                &kv.table,
-                &bk.att_rows,
-                rows,
-                &mut bk.att,
-                max_ctx,
-                &mut bk.attn_ws,
-                st,
-            )?;
-            lin_rows(&layer.o, &bk.att, &mut bk.o, rows, sc, st)?;
-            // x = bf16(o + x) is the residual after attention; h = post_attention_layernorm(x)
-            unsafe {
-                glue::add_rmsnorm(cp(&bk.o), cp(&bk.x), cp(&layer.post_norm), bk.x.ptr(), bk.h.ptr(), rows, HIDDEN, EPS, st)?;
-            }
-            lin_rows(&layer.gate, &bk.h, &mut bk.g, rows, sc, st)?;
-            lin_rows(&layer.up, &bk.h, &mut bk.u, rows, sc, st)?;
-            unsafe {
-                glue::swiglu(cp(&bk.g), cp(&bk.u), bk.sw.ptr(), rows * INTERMEDIATE, st)?;
-            }
-            lin_rows(&layer.down, &bk.sw, &mut bk.o, rows, sc, st)?;
-            // x = bf16(mlp + x) is the layer's output; h = the next layer's input_layernorm (or the final norm) of it
-            let next = if l + 1 < LAYERS { &w.layers[l + 1].input_norm } else { &w.norm };
-            unsafe {
-                glue::add_rmsnorm(cp(&bk.o), cp(&bk.x), cp(next), bk.x.ptr(), bk.h.ptr(), rows, HIDDEN, EPS, st)?;
-            }
-            if let Some(d) = dump.as_deref_mut() {
-                st.sync()?;
-                d.layer_out.push(rd(&bk.x, rows * HIDDEN)?);
-            }
-        }
-        if let Some(d) = dump.as_deref_mut() {
-            st.sync()?;
-            d.final_norm = rd(&bk.h, rows * HIDDEN)?;
-        }
-        // the block's rows through the target's head; the candidates are the top-K of the BASE logits
         let stride = head.stride();
-        match head {
-            Head::Exl3 { w: hw, .. } => {
-                // the workspace was sized at construction for `HeadKind::Exl3 { bits }` (checked at the top of this call)
-                hw.forward(&bk.h, &mut bk.logits, rows, Dtype::BF16, Dtype::BF16, &mut bk.head_ws, st)?;
+        let attn_ctx = graph_attn_window(max_ctx, ctx_cap);
+        let key = BlockKey { streams: n, attn_ctx, k_top, embed: embed.ptr() as usize, head: head_ptr(head) };
+        let mut launched = false;
+        if dump.is_none() && !*poison_pad && *use_graphs {
+            if !graphs.contains_key(&key) {
+                match Graph::begin(st) {
+                    Ok(cap) => {
+                        let ran = block_forward(cfg, w, kv, sc, bk, embed, head, rows, n, attn_ctx, k_top, false, None, st);
+                        match cap.finish(ran) {
+                            Ok(g) => {
+                                graphs.insert(key, g);
+                            }
+                            Err(CaptureError::Closure(e)) => return Err(e),
+                            Err(e) => {
+                                if let Some(f) = e.fatal() {
+                                    return Err(ModelError::Cuda(gb_cuda::CudaError(f.0)));
+                                }
+                                eprintln!("rexl3 level=warn {e}: running the DSpark block eagerly");
+                                *use_graphs = false;
+                            }
+                        }
+                    }
+                    // a refused begin is recoverable like the finish path's refusals: only a sticky device fault is fatal
+                    Err(e) if is_sticky(e.0) => return Err(ModelError::Cuda(e)),
+                    Err(e) => {
+                        eprintln!("rexl3 level=warn graph capture refused ({e}): running the DSpark block eagerly");
+                        *use_graphs = false;
+                    }
+                }
             }
-            Head::Dense { w: hw, .. } => {
-                kern::bf16_to_f16_copy(&bk.h, &mut bk.head_xh, rows * HIDDEN, &mut sc.bad, st)?;
-                glm_vision::gemm(
-                    &bk.head_xh,
-                    HIDDEN,
-                    hw,
-                    &mut bk.logits16,
-                    stride,
-                    rows,
-                    HIDDEN,
-                    stride,
-                    false,
-                    &mut sc.cublas,
-                    st,
-                )?;
-                kern::f16_to_bf16_copy(&bk.logits16, &mut bk.logits, rows * stride, st)?;
+            if let Some(g) = graphs.get(&key) {
+                g.launch(st)?;
+                launched = true;
             }
         }
-        if *poison_pad && stride > head.valid() {
-            // the test knob: the head's pad columns hold the largest finite bf16, so a top-K that read them would return a pad id
-            st.sync()?;
-            let pad = stride - head.valid();
-            let junk = vec![0x7f7fu16; pad];
-            for r in 0..rows {
-                bk.logits.subview((r * stride + head.valid()) * 2, pad * 2).upload(&junk)?;
-            }
+        if !launched {
+            block_forward(cfg, w, kv, sc, bk, embed, head, rows, n, attn_ctx, k_top, *poison_pad, dump.as_deref_mut(), st)?;
         }
-        unsafe {
-            glue::topk_valid(
-                cp(&bk.logits),
-                rows,
-                stride,
-                head.valid(),
-                k_top,
-                bk.top_ids.ptr(),
-                bk.top_vals.ptr(),
-                bk.top_ws.ptr(),
-                bk.top_ws.bytes(),
-                st,
-            )?;
-        }
-        dflash2::selector_walk_keyed(
-            &bk.anchors,
-            &bk.top_ids,
-            &bk.top_vals,
-            &bk.ones,
-            GateDtype::F32,
-            &w.markov_w1,
-            &w.markov_w2,
-            n,
-            BLOCK,
-            k_top,
-            RANK,
-            &mut bk.out_tokens,
-            Some(&bk.walk),
-            None,
-            st,
-        )?;
-        kern::confidence(
-            &bk.h,
-            &bk.out_tokens,
-            &bk.anchors,
-            &w.markov_w1,
-            &w.conf_w,
-            &w.conf_b,
-            &mut bk.conf,
-            n,
-            BLOCK,
-            HIDDEN,
-            RANK,
-            vocab,
-            st,
-        )?;
         st.sync()?;
         if let Some(d) = dump {
             d.stride = stride;
@@ -1393,6 +1513,9 @@ pub struct DraftModel {
     bk: BlockBufs,
     /// Test knob ([`DraftModel::poison_pad_columns`]).
     poison_pad: bool,
+    /// CUDA graphs of the block forward, keyed by [`BlockKey`]; `REXL3_DSPARK_GRAPH=0` runs the block eagerly.
+    graphs: HashMap<BlockKey, Graph>,
+    use_graphs: bool,
 }
 
 #[cfg(test)]

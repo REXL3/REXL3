@@ -170,6 +170,16 @@ impl Source {
         self.map.keys()
     }
 
+    /// The stored dtype of `name` (`BF16`, `F32`, ...).
+    pub fn dtype(&self, name: &str) -> Option<&str> {
+        self.map.get(name).map(|e| e.dtype.as_str())
+    }
+
+    /// Bytes `name` takes on disk.
+    pub fn bytes(&self, name: &str) -> Option<u64> {
+        self.map.get(name).map(|e| e.len)
+    }
+
     fn entry(&self, name: &str) -> io::Result<&Entry> {
         self.map.get(name).ok_or_else(|| bad(format!("{}: no tensor {name}", self.dir.display())))
     }
@@ -210,6 +220,40 @@ impl Source {
     pub fn f32(&self, name: &str) -> io::Result<Vec<f32>> {
         self.raw(name)?.to_f32()
     }
+}
+
+/// One expert of a ModelOpt-quantized stacked expert tensor `weight` (`[experts, rows, stored]`), decoded to fp32
+/// `[rows, cols]`. NVFP4 when `<weight>_amax` exists (U8 codes, F8_E4M3 `<weight>_scale`, F32 `<weight>_amax` and
+/// `<weight>_outer_scale_denominator`); MXFP8 when `weight` is F8_E4M3 with a U8 (E8M0) `<weight>_scale`.
+/// Anything else is refused by name.
+pub fn modelopt_expert(src: &Source, weight: &str, expert: usize) -> io::Result<Loaded> {
+    use crate::lowp;
+    let w = src.raw_rows(weight, expert, 1)?;
+    let s = src.raw_rows(&format!("{weight}_scale"), expert, 1)?;
+    let (rows, stored) = match w.shape.as_slice() {
+        [1, r, c] => (*r, *c),
+        other => return Err(bad(format!("{weight}: shape {other:?} is not a stacked expert tensor"))),
+    };
+    let amax = format!("{weight}_amax");
+    let (cols, data) = if src.has(&amax) {
+        if w.dtype != "U8" || s.dtype != "F8_E4M3" {
+            return Err(bad(format!("{weight}: NVFP4 needs U8 codes and F8_E4M3 scales, not {} and {}", w.dtype, s.dtype)));
+        }
+        let a = src.f32(&amax)?;
+        let d = src.f32(&format!("{weight}_outer_scale_denominator"))?;
+        let (Some(&a), [d]) = (a.get(expert), d.as_slice()) else {
+            return Err(bad(format!("{weight}: amax has no expert {expert} or the denominator is not one value")));
+        };
+        let cols = stored * 2;
+        let v = lowp::nvfp4(&w.bytes, &s.bytes, a / *d, rows, cols).map_err(|e| bad(format!("{weight}: {e:?}")))?;
+        (cols, v)
+    } else if w.dtype == "F8_E4M3" && s.dtype == "U8" {
+        let v = lowp::mxfp8(&w.bytes, &s.bytes, rows, stored).map_err(|e| bad(format!("{weight}: {e:?}")))?;
+        (stored, v)
+    } else {
+        return Err(bad(format!("{weight}: not a ModelOpt NVFP4 or MXFP8 expert tensor ({} with {} scales)", w.dtype, s.dtype)));
+    };
+    Ok(Loaded { shape: vec![rows, cols], data })
 }
 
 #[cfg(test)]

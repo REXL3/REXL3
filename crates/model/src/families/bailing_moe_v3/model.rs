@@ -25,20 +25,28 @@ use super::load::EmbeddingSidecar;
 use super::spill::{SpillMeta, SpillStore};
 use crate::error::ModelError;
 use crate::forward::Candidates;
+use crate::graph_cache::{GraphLru, GRAPH_CACHE_CAP};
 use gb_cuda::attention::{BlockTable, RowIndex};
 use gb_cuda::exl3_linear::Dtype;
 use gb_cuda::glm_glue;
-use gb_cuda::graph::{CaptureError, Graph};
+use gb_cuda::graph::{is_sticky, CaptureError, Graph};
 use gb_cuda::kda::{self, Params};
+use gb_cuda::ling_kda_proj_fused::TOPK_COUNTER_BYTES;
 use gb_cuda::ling_mla_attn;
 use gb_cuda::mla_gated::{self, MlaGatedCache};
 use gb_cuda::rt::{CudaError, DevBuf, HostStage, Stream};
 use gb_cuda::{fmoe, glue, ling_fmoe};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
 /// Rows of the widest decode/verify window.
 pub const ROWS: usize = WINDOW_ROWS;
+
+/// How the head's logits rows sit in `Scratch::logits`: fp16, `vocab` wide, every column the vocabulary (the top-k reads
+/// `cfg.vocab` columns of a `cfg.vocab` stride).
+pub fn head_layout(cfg: &BailingConfig) -> crate::full_row::RowLayout {
+    crate::full_row::RowLayout { dtype: crate::full_row::RowDtype::F16, stride: cfg.vocab, valid: cfg.vocab }
+}
 /// The prefill chunk the engine was built for is carried at run time: `BailingModel::prefill_rows` (from the engine's
 /// memory options, `alloc::prefill_chunk_for`), with `alloc::DEFAULT_PREFILL_CHUNK` (2,048) the default. 2,048 rows
 /// amortize the MoE weight reads (every routed expert tile runs many tokens per pass) and the EXL3 prefill GEMMs (the
@@ -446,6 +454,12 @@ pub fn kda_alloc_bytes(cfg: &BailingConfig, prefill_rows: usize) -> u64 {
 /// bytes are copied into `stage`, which keeps them until the model's next [`BailingModel::sync`], so `v` may be a temporary.
 /// `DevBuf::upload` would not do: it is a pageable `cudaMemcpy` on the legacy default stream, which the model's non-blocking
 /// stream does not wait for, and it may return before its DMA lands.
+/// The fused top-k's workspace past its per-row counters ([`TOPK_COUNTER_BYTES`]): the scratch another top-k may use on this buffer.
+/// A non-owning view: it must not outlive `ws`.
+fn topk_pools(ws: &DevBuf) -> core::mem::ManuallyDrop<DevBuf> {
+    ws.slice(TOPK_COUNTER_BYTES, ws.bytes() - TOPK_COUNTER_BYTES)
+}
+
 fn put<T: Copy>(stage: &mut HostStage, dst: &mut DevBuf, v: &[T], st: &Stream, what: &str) -> Result<(), ModelError> {
     stage.upload(dst, v, st).map_err(|e: CudaError| ModelError::Config(format!("{what} upload: {e}")))
 }
@@ -561,8 +575,11 @@ pub struct BailingModel {
     embed_host: Vec<u8>,
     /// Device-resident MTP tap rings (`bf16 [CAP_TAPS, hidden]` per slot): D2D copies only, host copies at snapshots.
     pub dev_taps: Vec<DevBuf>,
+    /// The finished prompt's last logits row of each slot whose request reads full rows (`keep_head_row`, on the host): the engine
+    /// samples a burst's prompts after the call that ran all their heads, and each head overwrote `s.logits` row 0.
+    pub head_rows: crate::full_row::HostRows,
     /// CUDA graphs of the trunk decode/verify kernels, keyed by window shape.
-    graphs: HashMap<WindowGraphKey, Graph>,
+    graphs: GraphLru<WindowGraphKey, Graph>,
     /// Shapes already run eagerly once (the second visit captures, later ones replay).
     seen_shapes: HashSet<WindowGraphKey>,
     /// Graph replay is on; a refused capture falls back to eager runs.
@@ -644,6 +661,7 @@ impl BailingModel {
             .map_err(|e| ModelError::Config(format!("block table: {e}")))?;
         let free_blocks: Vec<u32> = (0..n_pages as u32).rev().collect();
         let s = Scratch::new(&cfg, prefill_rows)?;
+        let head_rows = crate::full_row::HostRows::new(slots, head_layout(&cfg));
         // the bf16 embedding table (1.20 GiB for Ling-3.1): where the GPU reads pageable memory (the GB10), the shard's own bytes in
         // place, so it takes no device memory and its pages stay reclaimable page cache, and the host gathers the rows a step needs
         // (`embed_rows_in_place`); elsewhere a device copy of the same bytes, gathered by `glue::embed`. Either way a row is the same
@@ -747,7 +765,8 @@ impl BailingModel {
             embed_in_place,
             embed_host: Vec::new(),
             dev_taps,
-            graphs: HashMap::new(),
+            head_rows,
+            graphs: GraphLru::new(GRAPH_CACHE_CAP),
             seen_shapes: HashSet::new(),
             use_graphs,
             snaps: None,
@@ -3477,6 +3496,11 @@ impl BailingModel {
         Ok(())
     }
 
+    /// What the window graph cache has done: replays, captures, evictions (the engine's `GraphCounters`).
+    pub fn graph_counters(&self) -> gb_engine::GraphCounters {
+        self.graphs.graph_counters()
+    }
+
     /// Run `body` (the trunk decode/verify kernel launches) for a window shape: eagerly on first sight (so lazy kernel
     /// initialization happens outside capture), captured into a [`Graph`] on the second sight and replayed from then on.
     /// A refused capture silently falls back to eager runs.
@@ -3488,8 +3512,8 @@ impl BailingModel {
         if !self.use_graphs {
             return body(self);
         }
-        if self.graphs.contains_key(&key) {
-            self.graphs[&key].launch(&self.stream)?;
+        if let Some(g) = self.graphs.get(&key) {
+            g.launch(&self.stream)?;
             return Ok(());
         }
         if !self.seen_shapes.contains(&key) {
@@ -3497,7 +3521,7 @@ impl BailingModel {
             self.seen_shapes.insert(key);
             return Ok(());
         }
-        let mut map = std::mem::take(&mut self.graphs);
+        let mut map = self.graphs.take();
         let r = self.capture_and_launch(&mut map, key, body);
         self.graphs = map;
         r
@@ -3507,13 +3531,13 @@ impl BailingModel {
     #[allow(clippy::map_entry)]
     fn capture_and_launch(
         &mut self,
-        map: &mut HashMap<WindowGraphKey, Graph>,
+        map: &mut GraphLru<WindowGraphKey, Graph>,
         key: WindowGraphKey,
         body: impl Fn(&mut Self) -> Result<(), ModelError>,
     ) -> Result<(), ModelError> {
         let cap = match Graph::begin(&self.stream) {
             Ok(c) => c,
-            Err(e) if e.is_fatal() => return Err(ModelError::Cuda(e)),
+            Err(e) if begin_refusal_is_fatal(&e) => return Err(ModelError::Cuda(e)),
             Err(e) => {
                 eprintln!("rexl3 level=warn ling31 graph capture refused ({e}): running decode windows eagerly");
                 self.use_graphs = false;
@@ -3523,6 +3547,8 @@ impl BailingModel {
         let ran = body(self);
         match cap.finish(ran) {
             Ok(g) => {
+                // the victims' launches are done before they are destroyed: `make_room` waits for the stream first
+                map.make_room(|| self.stream.sync()).map_err(ModelError::Cuda)?;
                 map.insert(key, g);
             }
             Err(CaptureError::Closure(e)) => return Err(e),
@@ -3536,7 +3562,7 @@ impl BailingModel {
             }
         }
         // always launch the instantiated graph on the capture round too
-        map[&key].launch(&self.stream)?;
+        map.peek(&key).expect("a graph resident after its capture").launch(&self.stream)?;
         Ok(())
     }
 
@@ -3580,6 +3606,7 @@ impl BailingModel {
 
     pub fn begin_slot(&mut self, slot: usize) -> Result<(), ModelError> {
         self.flush()?;
+        self.head_rows.forget(slot);
         self.invalidate_batch();
         let st = &self.stream;
         for p in &mut self.pools {
@@ -3598,6 +3625,7 @@ impl BailingModel {
 
     pub fn end_slot(&mut self, slot: usize) {
         self.pending.remove(&slot);
+        self.head_rows.forget(slot);
         self.release_pages(slot);
         if let Some(m) = self.mtp.as_mut() {
             m.slots[slot].absorbed = 0;
@@ -3705,7 +3733,8 @@ impl BailingModel {
     fn queue_topk(&mut self, rows: usize, count: usize) -> Result<(), ModelError> {
         // The fused single-launch top-k covers every shape the engine queues (rows <= ROWS, count <= 64,
         // vocab-wide columns) and returns `cudaErrorInvalidValue` for a shape it does not cover; fall back
-        // to the two-launch glm top-k (bit-identical ids/vals) then. Both need the same workspace bytes.
+        // to the two-launch glm top-k (bit-identical ids/vals) then. The glm top-k uses its workspace from the first byte, so it
+        // gets the part past the fused top-k's self-resetting counters (`TOPK_COUNTER_BYTES`), which it would otherwise clobber.
         match gb_cuda::ling_kda_proj_fused::topk_f16(
             &self.s.logits,
             rows,
@@ -3726,7 +3755,7 @@ impl BailingModel {
                 count,
                 &mut self.s.topk_ids,
                 &mut self.s.topk_vals,
-                &mut self.s.topk_ws,
+                &mut topk_pools(&self.s.topk_ws),
                 &self.stream,
             )
             .map_err(|e| ModelError::Config(format!("topk: {e}"))),
@@ -3749,12 +3778,10 @@ impl BailingModel {
     /// Candidates for every row of a window step.
     pub fn window_candidates(&mut self, b: &crate::rows::RowBatch, count: usize) -> Result<Candidates, ModelError> {
         self.flush()?;
-        let max_pos = b.positions.iter().copied().max().unwrap_or(0) as usize;
-        let mut seen = std::collections::BTreeSet::new();
-        for &sl in &b.seq_slot {
-            if seen.insert(sl) {
-                self.ensure_pages(sl as usize, max_pos)?;
-            }
+        // each slot's pages cover its own rows only: the batch-wide highest position gave every short sequence the pages of the
+        // longest one beside it, which its admission never reserved, so a shared pool ran out under running sequences (X140)
+        for (sl, max_pos) in b.slot_max_positions() {
+            self.ensure_pages(sl, max_pos)?;
         }
         self.forward_trunk(b, false, count)?;
         let mut seq_len = Vec::with_capacity(b.n_seq());
@@ -3847,7 +3874,7 @@ impl BailingModel {
             || k == 0
             || k > logprob::MAX_TOP
             || k > vocab
-            || logprob::workspace_bytes_f16(ROWS, vocab, k) > self.s.topk_ws.bytes()
+            || logprob::workspace_bytes_f16(ROWS, vocab, k) + TOPK_COUNTER_BYTES > self.s.topk_ws.bytes()
         {
             return Err(ModelError::Request(format!(
                 "a readout of {} rows with the top {k} of {vocab} (a chunk holds {} rows)",
@@ -3859,6 +3886,11 @@ impl BailingModel {
         // the top values
         const { assert!(logprob::MAX_TOP + 2 <= 64) };
         let (ids_at, norm_at) = (ROWS * 4, ROWS * logprob::MAX_TOP * 4);
+        // the readout's top-k (the glm two-launch kernel) uses its workspace from the first byte: it gets the part of `topk_ws` past
+        // the fused decode/verify top-k's self-resetting per-row counters. Given the whole buffer, it overwrote them, and every
+        // later window then folded some rows' candidates early or never (wrong verify candidates, accepted garbage drafts) until
+        // the server restarted.
+        let pools = topk_pools(&self.s.topk_ws);
         let mut at = 0;
         while at < chosen.len() {
             let n = (chosen.len() - at).min(ROWS);
@@ -3878,8 +3910,8 @@ impl BailingModel {
                     self.s.topk_vals.ptr_at(norm_at),
                     self.s.topk_ids.ptr_at(ids_at),
                     self.s.topk_vals.ptr(),
-                    self.s.topk_ws.ptr(),
-                    self.s.topk_ws.bytes(),
+                    pools.ptr(),
+                    pools.bytes(),
                     &self.stream,
                 )
             }
@@ -3911,6 +3943,28 @@ impl BailingModel {
         let mut raw = vec![0u16; self.cfg.vocab];
         self.s.logits.download_range(0, &mut raw)?;
         Ok(raw.into_iter().map(|v| gb_exl3::f16::f16_to_f64(v) as f32).collect())
+    }
+
+    /// Row `row` of the head's logits of the last window (`window_candidates`), widened to f32: the values its top-k was cut from,
+    /// read from the buffer the head wrote (never by running the head again: a decode window may have run `linear_prerot`, a different
+    /// kernel from the one-row head). Valid until the next call that runs the head (`prefill_chunk`, `tap_candidates`, an MTP draft
+    /// without the restricted head).
+    pub fn window_row(&mut self, row: usize) -> Result<Vec<f32>, ModelError> {
+        if row >= ROWS {
+            return Err(ModelError::Request(format!("logits row {row} of a window of at most {ROWS} rows")));
+        }
+        self.sync()?;
+        crate::full_row::read_row(&self.s.logits, row, head_layout(&self.cfg))
+            .map_err(|e| ModelError::Config(format!("logits row: {e}")))
+    }
+
+    /// Keep the head's row 0 (the row `prefill_chunk` and `tap_candidates` just wrote: the finished prompt's last row) for `slot`,
+    /// on the host, when `slot` is watched (`HostRows::watch`); nothing at all happens otherwise.
+    pub fn keep_head_row(&mut self, slot: usize) -> Result<(), ModelError> {
+        self.head_rows
+            .keep(slot, 0, &self.s.logits, 0, &self.stream)
+            .map_err(|e| ModelError::Config(format!("head row: {e}")))?;
+        Ok(())
     }
 
     // ------------------------------------------------------------------------------------------------------ MTP drafter
@@ -4753,6 +4807,13 @@ impl BailingModel {
         }
         Ok(())
     }
+}
+
+/// Whether a refused `Graph::begin` must stop the process: only a sticky device fault does. The capture's own refusals (the 900-series)
+/// and the other non-sticky codes run the window eagerly, as the finish path does (`CaptureError::fatal`). `CudaError::is_fatal` is
+/// wrong here: it fails closed on every code outside its retryable list, so it would call a 900-series refusal fatal.
+pub fn begin_refusal_is_fatal(e: &gb_cuda::CudaError) -> bool {
+    is_sticky(e.0)
 }
 
 #[cfg(test)]

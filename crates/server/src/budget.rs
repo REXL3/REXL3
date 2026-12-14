@@ -24,6 +24,13 @@ pub const DEFAULT_WINDOW_TOKENS: usize = 262_144;
 pub const DEFAULT_PROCESSING_RESERVE_BYTES: usize = 2 << 30;
 /// How long a tokenizer call may wait for the reserve before it is answered 429.
 pub const DEFAULT_TOKENIZER_WAIT: Duration = Duration::from_secs(60);
+/// How long a request body may go without a byte arriving, and the head start a body gets before it must keep
+/// [`BODY_MIN_BYTES_PER_SEC`] (`--body-read-timeout` default).
+pub const DEFAULT_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// The slowest a request body may arrive, averaged from the moment its head was read, once the head start is over: 256 KiB a second
+/// (2 Mbit/s). A body's declared length is charged against the request-byte budget before its first byte arrives, so a body that is
+/// declared and then held back, or trickled, would otherwise keep other clients out for as long as the whole request may take.
+pub const BODY_MIN_BYTES_PER_SEC: u64 = 256 << 10;
 /// A decision label (at most 32 bytes) is appended to a prompt that is at the cap before the pair is encoded again.
 const TOKENIZER_SLACK_BYTES: usize = 64;
 
@@ -46,6 +53,8 @@ pub struct Limits {
     pub processing_reserve_bytes: usize,
     /// How long a tokenizer call waits for the reserve before it is answered 429 (not a flag).
     pub tokenizer_wait: Duration,
+    /// `--body-read-timeout`: see [`BodyClock`].
+    pub body_read_timeout: Duration,
 }
 impl Default for Limits {
     fn default() -> Self {
@@ -66,6 +75,7 @@ impl Limits {
             preparation_queue: 64,
             processing_reserve_bytes: DEFAULT_PROCESSING_RESERVE_BYTES,
             tokenizer_wait: DEFAULT_TOKENIZER_WAIT,
+            body_read_timeout: DEFAULT_BODY_READ_TIMEOUT,
         };
         l.processing_reserve_bytes = l.derived_reserve();
         l
@@ -95,6 +105,9 @@ impl Limits {
         {
             return Err("request limits must be positive".into());
         }
+        if self.body_read_timeout.is_zero() {
+            return Err("the body read timeout must be positive".into());
+        }
         if self.json_depth > 128 {
             return Err("max-json-depth must not exceed 128".into());
         }
@@ -116,6 +129,51 @@ impl Limits {
         }
         Ok(())
     }
+}
+
+/// The clock of one request body. A body is cut off (408) when either rule is broken; both are checked before every wait for more:
+///
+/// - **no silence longer than the timeout**: a byte must arrive within `timeout` of the last one (of the head, for the first);
+/// - **a floor on the average rate after a head start**: at `t` seconds after the head, at least
+///   `BODY_MIN_BYTES_PER_SEC x (t - timeout)` bytes must have arrived. A body of up to `timeout x BODY_MIN_BYTES_PER_SEC` (7.5 MiB
+///   at the default) is therefore never held to a rate, and the largest body (`--max-body-mib` 64) may take `timeout + 256` s.
+///
+/// The first rule frees a declared-and-stalled upload's reservation after `timeout`; the second stops a trickle from holding it. A
+/// client on a link slower than the floor, sending more than the head start covers, needs a larger `--body-read-timeout` or a
+/// proxy that buffers. The end-to-end request deadline still applies on top.
+#[derive(Clone, Copy, Debug)]
+pub struct BodyClock {
+    start: Instant,
+    last: Instant,
+    timeout: Duration,
+}
+impl BodyClock {
+    pub fn new(now: Instant, timeout: Duration) -> Self {
+        Self { start: now, last: now, timeout }
+    }
+    /// Bytes arrived at `now`.
+    pub fn progress(&mut self, now: Instant) {
+        self.last = now;
+    }
+    /// When the wait for the next bytes ends, with `received` bytes so far: the earlier of the two rules' limits.
+    pub fn wait_until(&self, received: usize) -> Instant {
+        let earned = Duration::from_secs_f64(received as f64 / BODY_MIN_BYTES_PER_SEC as f64);
+        (self.last + self.timeout).min(self.start + self.timeout + earned)
+    }
+}
+/// The refusal of a body that broke its [`BodyClock`].
+pub fn body_too_slow(timeout: Duration) -> ApiError {
+    ApiError::status(
+        408,
+        "request_timeout",
+        format!(
+            "the request body stalled or arrived too slowly: no byte for {} s, or less than {} KiB/s on average after the first {} s \
+             (--body-read-timeout)",
+            timeout.as_secs(),
+            BODY_MIN_BYTES_PER_SEC >> 10,
+            timeout.as_secs()
+        ),
+    )
 }
 
 /// The tokenizer stage's share of the processing reserve. Tokenizing a prompt costs [`TOKENIZER_BYTES_PER_RENDERED_BYTE`] bytes of memory per

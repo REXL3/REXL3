@@ -70,7 +70,7 @@ impl MemoryModel for DeepseekV41Memory<'_> {
             planes: vec![latent],
         });
         // one class per distinct compressed-entry rate: a pool must not straddle a page, so a ratio that does not divide the
-        // page is refused by the layout rather than priced approximately
+        // page is refused rather than priced approximately (the config parser accepts `SUPPORTED_COMPRESS_RATIOS` only)
         for ratio in [1u64, 2] {
             let layers = (0..self.cfg.layers).filter(|&l| self.cfg.compress.ratio(l) as u64 == ratio).count() as u64;
             if layers > 0 {

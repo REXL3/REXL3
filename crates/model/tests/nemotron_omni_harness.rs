@@ -151,7 +151,8 @@ impl Shared {
 }
 
 impl Backend for Shared {
-    fn set_prefill_row_limit(&mut self, rows: Option<usize>) -> bool {
+    gb_engine::plain_hooks!(step_budget, graph_counters, prefix_store, prefix_free_pages, full_row);
+    fn set_prefill_row_limit(&mut self, rows: Option<usize>) -> gb_engine::RowLimit {
         self.inner.borrow_mut().set_prefill_row_limit(rows)
     }
     fn quiesce(&mut self) -> Result<(), String> {

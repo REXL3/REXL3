@@ -166,10 +166,16 @@ impl DraftConfig {
             config_causal: self.config_causal,
             hidden: self.hidden,
             intermediate: self.intermediate,
+            q_heads: self.heads,
+            kv_heads: self.kv_heads,
             mask_token: self.mask_token as i32,
             eps: self.rms_eps as f32,
             rope_theta: self.rope_theta,
             block_causal: true,
+            n_taps: crate::draft::TAPS,
+            head_cols: 0,
+            head_valid: 0,
+            select_softcap: 0.0,
         };
         for known in crate::draft::DraftGeom::KNOWN {
             let mut candidate = geom;

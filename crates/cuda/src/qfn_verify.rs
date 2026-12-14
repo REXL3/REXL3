@@ -193,21 +193,26 @@ mod tests {
     }
 
     /// Run the kernel with the wrapper for `(rows, count)` and return the full output buffers (capacity 64).
+    ///
+    /// Every input copy, memset and the launch are ordered on one non-blocking stream: the inputs go up
+    /// through [`crate::rt::HostStage`] and the outputs are zeroed with `memset_async`. `DevBuf::from_slice`,
+    /// `DevBuf::upload` and `DevBuf::zeroed` run on the legacy default stream, which a non-blocking stream
+    /// does not wait for, and a pageable `cudaMemcpy` can return before its copy has landed in device
+    /// memory: under the build gate's parallel CUDA lanes the kernel read the tail of `vals` before it
+    /// landed (rows=64 count=64, ids right, row 58's value stale).
     fn gather_on_device(ids: &[i32], vals: &[f32], count: usize, rows: usize) -> (Vec<i32>, Vec<f32>) {
         let st = crate::rt::Stream::new_nonblocking().expect("stream");
-        let ids_dev = crate::rt::DevBuf::from_slice(ids).expect("ids");
-        let vals_dev = crate::rt::DevBuf::from_slice(vals).expect("vals");
+        let mut stage = crate::rt::HostStage::new();
+        let mut ids_dev = crate::rt::DevBuf::alloc(std::mem::size_of_val(ids)).expect("ids");
+        let mut vals_dev = crate::rt::DevBuf::alloc(std::mem::size_of_val(vals)).expect("vals");
+        stage.upload(&mut ids_dev, ids, &st).expect("upload ids");
+        stage.upload(&mut vals_dev, vals, &st).expect("upload vals");
         let mut out_ids = crate::rt::DevBuf::alloc(64 * 4).expect("out_ids");
         let mut out_vals = crate::rt::DevBuf::alloc(64 * 4).expect("out_vals");
-        // Zero the outputs on the LAUNCH stream. `DevBuf::zeroed` runs `cudaMemset` on the legacy
-        // default stream, which does not synchronize with a non-blocking stream: under GPU contention
-        // the memset can complete after the kernel writes (wiping the results). A stream-ordered
-        // memset closes that race, and the inputs (`from_slice`) are safe because a pageable `cudaMemcpy`
-        // is synchronous and completes before the launch.
         out_ids.memset_async(0, &st).expect("zero ids");
         out_vals.memset_async(0, &st).expect("zero vals");
         unsafe { greedy_gather(&ids_dev, &vals_dev, count, rows, &mut out_ids, &mut out_vals, &st) }.expect("gather");
-        st.sync().expect("sync");
+        stage.sync(&st).expect("sync");
         (out_ids.to_vec().expect("ids back"), out_vals.to_vec().expect("vals back"))
     }
 
@@ -269,18 +274,22 @@ mod tests {
         }
         let (rows, count) = (3usize, 28usize);
         let (ids, vals) = table(rows, count, true);
+        // the inputs and the sentinels go up on the launch stream, like `gather_on_device`'s
         let st = crate::rt::Stream::new_nonblocking().expect("stream");
-        let ids_dev = crate::rt::DevBuf::from_slice(&ids).expect("ids");
-        let vals_dev = crate::rt::DevBuf::from_slice(&vals).expect("vals");
+        let mut stage = crate::rt::HostStage::new();
+        let mut ids_dev = crate::rt::DevBuf::alloc(std::mem::size_of_val(ids.as_slice())).expect("ids");
+        let mut vals_dev = crate::rt::DevBuf::alloc(std::mem::size_of_val(vals.as_slice())).expect("vals");
+        stage.upload(&mut ids_dev, &ids, &st).expect("upload ids");
+        stage.upload(&mut vals_dev, &vals, &st).expect("upload vals");
         let sentinel = 0x7F7F_7F7Fi32;
         let mut out_ids = vec![sentinel; 64];
         let mut out_vals = vec![sentinel as f32; 64];
-        let mut out_ids_dev = crate::rt::DevBuf::zeroed(64 * 4).expect("out_ids");
-        let mut out_vals_dev = crate::rt::DevBuf::zeroed(64 * 4).expect("out_vals");
-        out_ids_dev.upload(&out_ids).expect("upload ids");
-        out_vals_dev.upload(&out_vals).expect("upload vals");
+        let mut out_ids_dev = crate::rt::DevBuf::alloc(64 * 4).expect("out_ids");
+        let mut out_vals_dev = crate::rt::DevBuf::alloc(64 * 4).expect("out_vals");
+        stage.upload(&mut out_ids_dev, &out_ids, &st).expect("upload sentinel ids");
+        stage.upload(&mut out_vals_dev, &out_vals, &st).expect("upload sentinel vals");
         unsafe { greedy_gather(&ids_dev, &vals_dev, count, rows, &mut out_ids_dev, &mut out_vals_dev, &st) }.expect("gather");
-        st.sync().expect("sync");
+        stage.sync(&st).expect("sync");
         out_ids_dev.download(&mut out_ids).expect("download ids");
         out_vals_dev.download(&mut out_vals).expect("download vals");
         // the live slice equals the mirror

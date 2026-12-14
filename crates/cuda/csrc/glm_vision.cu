@@ -23,6 +23,7 @@
 #include <stdint.h>
 
 #include "common.cuh"
+#include "vision_common.cuh"
 
 namespace {
 
@@ -33,10 +34,9 @@ constexpr int QKV = 3 * D;    // fused qkv row
 
 constexpr int ERR_INVALID = (int)cudaErrorInvalidValue;
 
-__device__ __forceinline__ float h2f(half h) { return __half2float(h); }
+using gb_vision_common::h2f;   // fp16 -> fp32 (shared with dsv4_vision.cu)
+using gb_vision_common::hadd;  // fp16 `a + b`, one rounding (shared with dsv4_vision.cu's bias add)
 __device__ __forceinline__ float bf2f(__nv_bfloat16 b) { return __bfloat162float(b); }
-// fp16 `a + b` as torch does it on half tensors: both exact in fp32, one rounding
-__device__ __forceinline__ half hadd(half a, half b) { return __float2half_rn(__half2float(a) + __half2float(b)); }
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
@@ -49,6 +49,8 @@ __device__ __forceinline__ float warp_sum(float v) {
 // ------------------------------------------------------------------------------------------------------------------
 
 // bf16 -> fp16 in place (round to nearest even, as `tensor.to(torch.float16)`); counts results that are not finite.
+// NOT shared with dsv4_vision.cu's bf16_to_f16_k, which has another overflow rule (it writes 0 for a value fp16 cannot
+// hold, and counts it). This rule is the one nemotron_h_omni's vision.rs calls, so it stays exactly as it is.
 __global__ void bf16_to_f16_k(uint16_t* p, size_t n, int* bad) {
     for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
         const float f = __uint_as_float(((uint32_t)p[i]) << 16);
@@ -293,19 +295,19 @@ __global__ void swiglu_merger_k(half* __restrict__ gu, int M, int ld, float limi
     }
 }
 
-// bias add in place: x [rows, n] fp16 += bias [n] (fp16 add, as `y += bias` on a half tensor)
+// bias add in place: x [rows, n] fp16 += bias [n] (fp16 add, as `y += bias` on a half tensor). The body is shared.
 __global__ void bias_add_f16_k(half* __restrict__ x, const half* __restrict__ bias, int n, size_t total) {
-    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (size_t)gridDim.x * blockDim.x)
-        x[i] = hadd(x[i], bias[i % n]);
+    gb_vision_common::bias_add_f16(x, bias, n, total);
 }
 
-// fp32 [rows, n] += fp16 bias [n] (the patch embedding's `y += self.bias` on an fp32 tensor)
+// fp32 [rows, n] += fp16 bias [n] (the patch embedding's `y += self.bias` on an fp32 tensor). The body is shared.
 __global__ void bias_add_f32_k(float* __restrict__ x, const half* __restrict__ bias, int n, size_t total) {
-    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (size_t)gridDim.x * blockDim.x) x[i] += h2f(bias[i % n]);
+    gb_vision_common::bias_add_f32(x, bias, n, total);
 }
 
 // The image's rows replace the embedding rows of its placeholder tokens in the four mHC streams: streams [rows][4][4096] f32 <- feats [n][4096] f32.
 // An embedding is the same row in all four streams (docs/GLM53.md).
+// NOT shared with dsv4_vision.cu's splice_k, which has the same name and another layout (the fp16 span with its delimiters).
 __global__ void splice_k(float* __restrict__ streams, const float* __restrict__ feats, int dst_row, int src_row, int n, int hidden, int nstreams) {
     const int r = blockIdx.x;
     const float4* f = (const float4*)(feats + (size_t)(src_row + r) * hidden);

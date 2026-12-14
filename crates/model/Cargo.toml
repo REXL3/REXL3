@@ -19,3 +19,7 @@ serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
 crc32fast = "1"
 libc = "0.2"
+
+[dev-dependencies]
+# `Engine::new` for the tests; a family builds its engine with `EngineBuilder`
+gb-engine = { path = "../engine", features = ["testing"] }

@@ -88,6 +88,8 @@ pub struct GlmTpBackend<R: GlmMtpRuntime + ImageRuntime + PrefixRuntime> {
     /// Snapshots taken at a slice end whose drafter book was not sound (`SnapMeta::mtp_ok` false): a warm turn from one of them would not
     /// draft. 0 is the expected count (the book is built chunk by chunk up to the slice's end).
     snaps_without_drafts: u64,
+    /// The logits rows of each request of the last `step`, in its order (`RowBatch::seq_rows`).
+    last_rows: crate::full_row::StepRows,
 }
 
 impl<R: GlmMtpRuntime + ImageRuntime + PrefixRuntime> GlmTpBackend<R> {
@@ -111,6 +113,7 @@ impl<R: GlmMtpRuntime + ImageRuntime + PrefixRuntime> GlmTpBackend<R> {
             snaps: BTreeMap::new(),
             book: lockstep::SnapshotBook::default(),
             snaps_without_drafts: 0,
+            last_rows: Vec::new(),
         }
     }
 
@@ -508,10 +511,50 @@ impl<R: GlmMtpRuntime + ImageRuntime + PrefixRuntime> Drop for GlmTpBackend<R> {
     }
 }
 
+impl<R: GlmMtpRuntime + ImageRuntime + PrefixRuntime> GlmTpBackend<R> {
+    /// Host copies of prompt rows the leader made since the backend was built (zero while no slot is watched).
+    pub fn full_row_copies(&self) -> u64 {
+        self.leader.inner().local_host_rows().map_or(0, |h| h.copies())
+    }
+}
+
 impl<R: GlmMtpRuntime + ImageRuntime + PrefixRuntime> Backend for GlmTpBackend<R> {
-    fn set_prefill_row_limit(&mut self, rows: Option<usize>) -> bool {
+    /// Read on the leader alone: its head output holds the whole vocabulary (a split head swaps the peer's half in), so no call is forwarded.
+    fn full_rows(&self) -> gb_engine::FullRows {
+        if self.leader.inner().local_host_rows().is_some() {
+            gb_engine::FullRows::Readable
+        } else {
+            gb_engine::FullRows::Unsupported("glm (tensor parallel): this rank runtime keeps no logits rows")
+        }
+    }
+    /// Only the leader's rows are watched: the follower never keeps a row.
+    fn watch_full_rows(&mut self, slot: usize, on: bool) {
+        if let Some(h) = self.leader.inner_mut().local_host_rows_mut() {
+            h.watch(slot, on);
+        }
+    }
+    fn full_row(&mut self, at: gb_engine::RowAt) -> gb_engine::FullRow {
+        let got = match at {
+            gb_engine::RowAt::Step { req, row } => {
+                crate::full_row::step_row_at(&self.last_rows, self.leader.inner().local_host_rows(), req, row)
+                    .and_then(|r| self.leader.inner_mut().local_window_row(r).map_err(|e| e.to_string()))
+            }
+            gb_engine::RowAt::Prefill { slot } => match self.leader.inner().local_host_rows() {
+                Some(h) => h.get(slot, 0),
+                None => Err("this rank runtime keeps no logits rows".into()),
+            },
+        };
+        crate::full_row::answer("glm_tp", "glm (tensor parallel): this row is not held", at, got)
+    }
+    fn step_budget(&self) -> gb_engine::StepBudgetSource {
+        gb_engine::StepBudgetSource::BORROWED_GB10_QWEN
+    }
+    fn prefix_free_pages(&self) -> gb_engine::FreePages {
+        gb_engine::FreePages::NotReported("no page count yet; PR-B1a turns it on")
+    }
+    fn set_prefill_row_limit(&mut self, rows: Option<usize>) -> gb_engine::RowLimit {
         self.deadline_rows = rows;
-        true
+        gb_engine::RowLimit::Applied
     }
 
     fn set_decode_waiting(&mut self, waiting: bool) {
@@ -519,8 +562,8 @@ impl<R: GlmMtpRuntime + ImageRuntime + PrefixRuntime> Backend for GlmTpBackend<R
     }
 
     /// Rank 0's own graph cache (`/metrics`); a follower prints its own (`tp_follower_stats`, `tp_glm_graphs`).
-    fn graph_counters(&self) -> Option<gb_engine::GraphCounters> {
-        self.leader.inner().graph_counters()
+    fn graph_counters(&self) -> gb_engine::GraphTelemetry {
+        gb_engine::GraphTelemetry::from_counters(self.leader.inner().graph_counters(), "rank 0 keeps no graph cache at this boot")
     }
 
     /// Rank 0's device idle and every follower caught up with the calls before this one (a barrier).
@@ -592,8 +635,8 @@ impl<R: GlmMtpRuntime + ImageRuntime + PrefixRuntime> Backend for GlmTpBackend<R
         self.slice_at(slot, prompt, images, done, candidates, &[]).step
     }
 
-    fn prefix_caps(&self) -> Option<PrefixCaps> {
-        self.prefix
+    fn prefix_store(&self) -> gb_engine::PrefixStore {
+        gb_engine::PrefixStore::from_caps(self.prefix, "no prefix cache at this boot")
     }
 
     /// One path id for every total, as `GlmBackend`'s: GLM has one arithmetic, on every rank.
@@ -706,10 +749,16 @@ impl<R: GlmMtpRuntime + ImageRuntime + PrefixRuntime> Backend for GlmTpBackend<R
 
     fn step(&mut self, reqs: &[RowRequest], candidates: usize) -> Vec<Vec<RowOutput>> {
         let nans = || reqs.iter().map(|q| q.tokens.iter().map(|_| nan_row(candidates)).collect()).collect();
+        self.last_rows.clear();
         if self.dead() {
             return nans();
         }
         let b = RowBatch::from_requests(reqs);
+        crate::full_row::record_step(
+            &mut self.last_rows,
+            self.leader.inner().local_host_rows(),
+            reqs.iter().enumerate().map(|(i, q)| (q.slot, b.seq_rows(i).collect())),
+        );
         if let Some(s) = self.spec.as_mut() {
             for q in reqs {
                 s.on_step(q.slot, q.tokens.len());
@@ -733,6 +782,7 @@ impl<R: GlmMtpRuntime + ImageRuntime + PrefixRuntime> Backend for GlmTpBackend<R
                 out
             }
             Err(e) => {
+                self.last_rows.clear();
                 self.record("window step", &e);
                 nans()
             }
@@ -748,6 +798,10 @@ impl<R: GlmMtpRuntime + ImageRuntime + PrefixRuntime> Backend for GlmTpBackend<R
 
     fn release(&mut self, slot: usize) {
         self.drop_slot(slot);
+        // the slot's next request says for itself whether it reads full rows
+        if let Some(h) = self.leader.inner_mut().local_host_rows_mut() {
+            h.watch(slot, false);
+        }
     }
 
     /// As `GlmBackend::propose_batch` over the leader, with the slots' image spans (a draft window over an image row stays host-only on
@@ -1370,7 +1424,7 @@ pub(crate) mod tests {
     fn a_cached_prompt_replays_on_the_follower_with_seq_keyed_handles() {
         use super::super::contract::PrefillContract::P2;
         let (mut be, l0, l1, h) = cache_group(128, P2, 4, None);
-        assert_eq!((be.prefix_caps().map(|c| c.namespace), be.prefix_path(600)), (Some(7), Some(prefix::PATH_ID)));
+        assert_eq!((be.prefix_store().caps().map(|c| c.namespace), be.prefix_path(600)), (Some(7), Some(prefix::PATH_ID)));
         let p: Vec<u32> = (0..600).map(|i| (i * 7 % 1000) as u32).collect();
         let (cold, caps) = cut_slices(&mut be, 0, &p, 0, &[272, 528]);
         assert_eq!(caps.iter().map(|c| c.len).collect::<Vec<_>>(), [272, 528]);
@@ -1586,7 +1640,8 @@ pub(crate) mod tests {
         use gb_sched::{Admission, ModelMemory};
         let (be, l0, l1, h) = cache_group(128, P2, 4, None);
         let mm = ModelMemory { weights_bytes: 0, kv_bytes_per_token: 1, state_bytes_per_slot: 1, activation_reserve: 0 };
-        let mut e = engine_over(be, Admission::new(1 << 30, 0, mm, 4).unwrap(), false).with_prefix_cache(PrefixConfig::default());
+        let mut e = engine_over(be, gb_sched::Pools::for_tests(Admission::new(1 << 30, 0, mm, 4).unwrap()), false)
+            .with_prefix_cache(PrefixConfig::default());
         let prompt: Vec<u32> = (0..1100).map(|i| (i * 5 % 1000) as u32).collect();
         let mut outputs = Vec::new();
         for _ in 0..2 {
@@ -1643,7 +1698,11 @@ pub(crate) mod tests {
         let budget = CacheBudget { snapshot_slots: 4, page_blocks: 32, snapshot_bytes: 4096, page_bytes: 1 << 20 };
         let be = GlmTpBackend::new(leader, 128, 4).with_contract(P2).with_prefix_cache(7, budget).unwrap();
         let mm = ModelMemory { weights_bytes: 0, kv_bytes_per_token: 1, state_bytes_per_slot: 1, activation_reserve: 0 };
-        (engine_over(be, Admission::new(1 << 30, 0, mm, 4).unwrap(), false).with_prefix_cache(PrefixConfig::default()), h)
+        (
+            engine_over(be, gb_sched::Pools::for_tests(Admission::new(1 << 30, 0, mm, 4).unwrap()), false)
+                .with_prefix_cache(PrefixConfig::default()),
+            h,
+        )
     }
 
     /// One request to its end on `e`: its output, or the engine's error.
@@ -1897,7 +1956,7 @@ pub(crate) mod tests {
         let be = be.with_vision(vision());
         let mm = ModelMemory { weights_bytes: 0, kv_bytes_per_token: 1, state_bytes_per_slot: 1, activation_reserve: 0 };
         let adm = Admission::new(1 << 30, 0, mm, 4).unwrap();
-        let mut e = engine_over(be, adm, false);
+        let mut e = engine_over(be, gb_sched::Pools::for_tests(adm), false);
         let f = host(6, 3);
         let prompt = vec![1, 2, 7, 7, 7, 7, 7, 7, 3, 4];
         let images = vec![ImageSpan { start: 2, tokens: 6, merged: (1, 6), features: f.clone(), key: 0 }];

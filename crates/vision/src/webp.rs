@@ -21,8 +21,8 @@
 //!
 //! Pixel parity with libwebp (Pillow's decoder): see `docs/VISION.md`, section "WebP".
 
-use crate::decode::{orient, tiff_orientation, MAX_DECODED_PIXELS};
-use crate::rgb_decode::AlphaPolicy;
+use crate::decode::{orient, oriented_xy, tiff_orientation, MAX_DECODED_PIXELS};
+use crate::rgb_decode::{composite, AlphaPolicy};
 use crate::{Rgb, VisionError};
 use std::ops::Range;
 
@@ -195,7 +195,7 @@ pub(crate) fn header(bytes: &[u8]) -> Result<Header, VisionError> {
     Ok(Header { width: w, height: h, lossless, alpha, orientation, riff_len, lossy_alpha })
 }
 
-/// Decode a still WebP to RGB: alpha (when the file declares it) dropped or composited onto white per `policy`, EXIF orientation applied.
+/// Decode a still WebP to RGB: alpha (when the file declares it) dropped, or composited per `policy`, EXIF orientation applied.
 pub fn decode(bytes: &[u8], policy: AlphaPolicy) -> Result<Rgb, VisionError> {
     let hd = header(bytes)?;
     let n = hd.width * hd.height;
@@ -220,10 +220,12 @@ pub fn decode(bytes: &[u8], policy: AlphaPolicy) -> Result<Rgb, VisionError> {
             }
             let mut buf = pixels(&riff, hd.width, hd.height, false)?;
             drop(riff);
-            if let (AlphaPolicy::CompositeWhite, Some(alpha)) = (policy, alpha) {
-                for (p, &a) in buf.chunks_exact_mut(3).zip(&alpha) {
-                    for x in p {
-                        *x = over_white(*x, a);
+            if let Some(alpha) = alpha.filter(|_| policy != AlphaPolicy::Drop) {
+                let (o, w, h) = (hd.orientation, hd.width, hd.height);
+                for (i, (p, &a)) in buf.chunks_exact_mut(3).zip(&alpha).enumerate() {
+                    let (x, y) = oriented_xy(o, w, h, i % w, i / w);
+                    for c in p {
+                        *c = composite(policy, x, y, *c, a);
                     }
                 }
             }
@@ -241,15 +243,16 @@ pub fn decode(bytes: &[u8], policy: AlphaPolicy) -> Result<Rgb, VisionError> {
             }
             let mut buf = pixels(&file, hd.width, hd.height, true)?;
             drop(file);
-            rgba_to_rgb(&mut buf, n, |r, g, b, _| [r, g, b]);
+            rgba_to_rgb(&mut buf, n, |_, r, g, b, _| [r, g, b]);
             buf
         }
         None => {
             let mut buf = pixels(&bytes[..hd.riff_len], hd.width, hd.height, hd.alpha)?;
             if hd.alpha {
-                rgba_to_rgb(&mut buf, n, |r, g, b, a| match policy {
-                    AlphaPolicy::Drop => [r, g, b],
-                    AlphaPolicy::CompositeWhite => [over_white(r, a), over_white(g, a), over_white(b, a)],
+                let (o, width, height) = (hd.orientation, hd.width, hd.height);
+                rgba_to_rgb(&mut buf, n, |i, r, g, b, a| {
+                    let (x, y) = oriented_xy(o, width, height, i % width, i / width);
+                    [composite(policy, x, y, r, a), composite(policy, x, y, g, a), composite(policy, x, y, b, a)]
                 });
             }
             buf
@@ -272,10 +275,10 @@ fn pixels(file: &[u8], w: usize, h: usize, want_alpha: bool) -> Result<Vec<u8>, 
     Ok(buf)
 }
 
-/// RGBA -> RGB in place through `f`: pixel i is read before bytes 3i..3i+3 (all at or below 4i+2) are written; then the tail is freed.
-fn rgba_to_rgb(buf: &mut Vec<u8>, n: usize, f: impl Fn(u8, u8, u8, u8) -> [u8; 3]) {
+/// RGBA -> RGB in place through `f(i, r, g, b, a)` (`i` is the pixel index): pixel i is read before bytes 3i..3i+3 (all at or below 4i+2) are written; then the tail is freed.
+fn rgba_to_rgb(buf: &mut Vec<u8>, n: usize, f: impl Fn(usize, u8, u8, u8, u8) -> [u8; 3]) {
     for i in 0..n {
-        let px = f(buf[4 * i], buf[4 * i + 1], buf[4 * i + 2], buf[4 * i + 3]);
+        let px = f(i, buf[4 * i], buf[4 * i + 1], buf[4 * i + 2], buf[4 * i + 3]);
         buf[3 * i..3 * i + 3].copy_from_slice(&px);
     }
     buf.truncate(3 * n);
@@ -360,15 +363,6 @@ fn unfilter(a: &mut [u8], w: usize, h: usize, filter: u8) {
             }
         }
     }
-}
-
-/// Pillow's `MULDIV255` paste onto white (the PNG paths' rule).
-fn over_white(x: u8, a: u8) -> u8 {
-    let mul = |p: u32, q: u32| -> u32 {
-        let t = p * q + 128;
-        ((t >> 8) + t) >> 8
-    };
-    (mul(255, 255 - a as u32) + mul(x as u32, a as u32)).min(255) as u8
 }
 
 #[cfg(test)]

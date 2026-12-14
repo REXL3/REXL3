@@ -1397,8 +1397,14 @@ pub fn linear_prerot(
     CudaError::check(rc)
 }
 
+/// Bytes at the start of a [`topk_f16`] workspace that hold its per-row fused-combine counters (64 int32; zero when the buffer
+/// is allocated, self-resetting after each launch). The stage-1 pools follow them. Another kernel that borrows the same
+/// buffer as scratch must start past them: a counter left non-zero makes that row's LAST-CTA election fire early or never,
+/// on every later launch, and the row's top-k is then wrong.
+pub const TOPK_COUNTER_BYTES: usize = 256;
+
 /// Workspace bytes [`topk_f16`] needs (0 for an unsupported shape): the stage-1 pools of
-/// `glm_glue::topk_workspace_bytes`, plus the `rows` int32 fused-combine counters.
+/// `glm_glue::topk_workspace_bytes`, plus the `rows` int32 fused-combine counters ([`TOPK_COUNTER_BYTES`]).
 pub fn topk_workspace_bytes(rows: usize, valid: usize, count: usize) -> usize {
     if rows > i32::MAX as usize || valid > i32::MAX as usize || count > i32::MAX as usize {
         return 0;

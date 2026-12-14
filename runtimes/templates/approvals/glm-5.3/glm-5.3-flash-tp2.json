@@ -14,6 +14,21 @@
       "runtime_id": "glm53-flash-tp2-sage-2.25",
       "source_commit": "0c8bc43cf37318210544cd54da80b5b0bb6ccd76",
       "source_tree": "5776f1387f040f3c0762c42dc33214512e1194db"
+    },
+    "glm-5.3/glm-5.3-flash-tp2/v3": {
+      "approval_sha256": "b6be2f9cdfda8beb00e471b17c037c6833329ec740a482c2961c0a693dc1b208",
+      "approve_tag": "engine-v0.1.4-5dc1d10c",
+      "binary_sha256": "bdb996b35d452cac1fe5e51f90163bd67c67526389467e30e4b5c8a7a4033de2",
+      "profiles": {
+        "glm53-flash-tp2-1m": {
+          "receipt": {
+            "sha256": "9bc5c8d8d961b661c64dac58ce9d97faa6a3f5af82dbe61a3421cc2f08e50095"
+          }
+        }
+      },
+      "runtime_id": "glm53-flash-tp2-sage-2.25",
+      "source_commit": "5dc1d10c4cee1364e7a5d69066777a7d1f6afd0e",
+      "source_tree": "1e8616d08295c114fd486927b720095d88406482"
     }
   },
   "schema": "rexl3.approval-registry.v1"

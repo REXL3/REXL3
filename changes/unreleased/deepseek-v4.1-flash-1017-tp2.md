@@ -1,0 +1,6 @@
+## Highlights
+
+- **DeepSeek-V4.1-Flash-1017 two-node** (EXL3 1.55 bits per weight, SAGE), version 3: the same pack (revision `c40cf25c`) and two-node profile (`dsv41-tp2-1m`: two GB10s, 1,048,576 tokens, 1 slot, port 8940, speculative decoding `auto`, prefix cache on, text only), requalified on engine 0.1.4 (commit `5dc1d10c`, `rexl3-serve` `bdb996b3…`, `rexl3-cluster` `ea7502f7…`) with a fresh full gate chain. The profile now declares `json_schema` structured output, which version 2 did not.
+  - Gates: all 11 passed with fresh evidence and none carried. Exactness 68 of 68, chunked prefill equal to whole prefill, drafted output equal to serial output and cached equal to cold at the full 1,048,576-token window, exact sampling penalties, and context needles up to the full window.
+  - Speed on the release binaries: 37.6 tok/s generation for one stream (median of 3 runs). Prompt speed 891 and 550 tok/s at 50% and 100% of the 1,048,576-token window (median of 3 runs), with no swap.
+  - Q200 with `reasoning_effort` `off`, greedy, a 32,768-token budget for text and BFCL, client on a third host: GSM8K 78/80, HumanEval 40/40, IFEval 35/40, hard reasoning 16/20 (graded by an independent reviewer), BFCL hard-20 13/20; replies that ran to the budget count as incorrect, and all 4 hard-reasoning misses are such replies. Every suite is at or above its floor.

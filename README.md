@@ -41,10 +41,6 @@ Rules for contributing are in
 
 ## v0.1.4 models
 
-<!-- TODO(v0.1.4 cut): rows marked "pending" keep their v0.1.3 values until the runtime is sealed on
-     engine 5dc1d10c and added to the release PR; then set the version (and any changed id, profile or
-     port) from the sealed approval, or remove the row if the runtime is not in the release. -->
-
 | Model | Version | Architecture | Runtime id | Profiles: context, nodes, port | Vision | Pack sheet |
 | --- | --- | --- | --- | --- | --- | --- |
 | Qwen3.8-27B | v6 | `qwen3_5` (family `qwen`) | `qwen38-27b-dflash2-exl3-4.00` | `qwen38-single-262k`: 262,144 tokens, one node, port 8889 | on | [qwen3.8-27b](docs/packs/qwen3.8-27b.md) |
@@ -53,11 +49,11 @@ Rules for contributing are in
 | CYBER-FROST-3.8 | v2 | `qwen4_exp` (family `qwen_flash_next`) | `cyberfrost-3.8-sage-rexl3-3.35` | `cyberfrost-3.8-single-262k` (default, MTP) and `cyberfrost-3.8-dflash-single-262k` (DFlash2): 262,144 tokens, one node, port 8899 | off | [cyber-frost-3.8](docs/packs/cyber-frost-3.8.md) |
 | GLM-5.3-Flash | v4 | `glm` (glm5_next) | `glm53-flash-sage-2.25` | `glm53-flash-single` (default) and `glm53-flash-2.48-dflash-single`: 262,144 tokens, one node, port 8950 | on | [glm-5.3-flash](docs/packs/glm-5.3-flash.md) |
 | GLM-5.3-Flash, two nodes | v3 | `glm` (glm5_next) | `glm53-flash-tp2-sage-2.25` | `glm53-flash-tp2-1m`: 1,048,576 tokens, two nodes, port 8950 | on | [glm-5.3-flash-tp2](docs/packs/glm-5.3-flash-tp2.md) |
-| RED-SNOW-5.3-Flash, two nodes | v2 <!-- TODO(v0.1.4 cut): pending --> | `glm` (glm5_next) | `redsnow-5.3-flash-tp2-sage-4.91` | `redsnow-tp2-512k`: 524,288 tokens, two nodes, port 8952 | on | [red-snow-5.3-flash-tp2](docs/packs/red-snow-5.3-flash-tp2.md) |
+| RED-SNOW-5.3-Flash, two nodes | v3 | `glm` (glm5_next) | `redsnow-5.3-flash-tp2-sage-4.91` | `redsnow-tp2-512k`: 524,288 tokens, two nodes, port 8952 | on | [red-snow-5.3-flash-tp2](docs/packs/red-snow-5.3-flash-tp2.md) |
 | Nemotron-3.5-Super-VL | v4 | `nemotron_h_omni` | `nemotron35-super-vl-sage-3.85` | `nemotron35-super-vl-single-1m`: 1,048,576 tokens, one node, port 9100 | on | [nemotron-3.5-super-vl](docs/packs/nemotron-3.5-super-vl.md) |
 | MiniCPM-V-4.7-35B-A3B | v3 | `minicpmv4_7` | `minicpmv47-35b-a3b-rexl3-sage-6.08` | `minicpmv47-single-262k`: 262,144 tokens, one node, port 8889 | on | [minicpm-v-4.7-35b-a3b](docs/packs/minicpm-v-4.7-35b-a3b.md) |
-| DeepSeek-V4.1-Flash-1017 | v2 <!-- TODO(v0.1.4 cut): pending --> | `deepseek_v41` (family `deepseek-v4.1`) | `dsv41-flash-1017-sage-1.55` | `dsv41-single-262k`: 262,144 tokens, one node, port 8940 | off | [deepseek-v4.1-flash-1017](docs/packs/deepseek-v4.1-flash-1017.md) |
-| DeepSeek-V4.1-Flash-1017, two nodes | v2 <!-- TODO(v0.1.4 cut): pending --> | `deepseek_v41` (family `deepseek-v4.1`) | `dsv41-flash-1017-sage-rexl3-1.55` | `dsv41-tp2-1m`: 1,048,576 tokens, two nodes, port 8940 | off | [deepseek-v4.1-flash-1017-tp2](docs/packs/deepseek-v4.1-flash-1017-tp2.md) |
+| DeepSeek-V4.1-Flash-1017 | v3 | `deepseek_v41` (family `deepseek-v4.1`) | `dsv41-flash-1017-sage-1.55` | `dsv41-single-262k`: 262,144 tokens, one node, port 8940 | off | [deepseek-v4.1-flash-1017](docs/packs/deepseek-v4.1-flash-1017.md) |
+| DeepSeek-V4.1-Flash-1017, two nodes | v3 | `deepseek_v41` (family `deepseek-v4.1`) | `dsv41-flash-1017-sage-rexl3-1.55` | `dsv41-tp2-1m`: 1,048,576 tokens, two nodes, port 8940 | off | [deepseek-v4.1-flash-1017-tp2](docs/packs/deepseek-v4.1-flash-1017-tp2.md) |
 | Ling-3.1-Flash-1019 | v3 | `bailing_moe_v3` | `ling31-flash-1019-sage-1.51` | `ling31-single-262k`: 262,144 tokens, one node, port 8889 | off | [ling-3.1-flash-1019](docs/packs/ling-3.1-flash-1019.md) |
 | Inkling-2-Mini | v1 | `inkling2_loop` | `inkling2-mini-sage-4.23` | `inkling2-mini-single-262k`: 262,144 tokens, one node, port 8961 | on | [inkling-2-mini](docs/packs/inkling-2-mini.md) |
 

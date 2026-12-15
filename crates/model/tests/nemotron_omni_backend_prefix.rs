@@ -34,7 +34,9 @@ use gb_model::hostmem::MemInfo;
 use gb_model::serve::{PrefixCacheOption, ServeOptions, SpecMode};
 use gb_sampling::Sampling;
 use gb_sched::{Admission, CostModel, ModelMemory};
-use nemotron_omni_backend_support::{fake_features, Call, FakeRuntime, HeadScript, Site, SlotImage, SnapFake, SnapFault, VOCAB};
+use nemotron_omni_backend_support::{
+    copyable, fake_features, feature_id, Call, FakeRuntime, HeadScript, Site, SlotImage, SnapFake, SnapFault, VOCAB,
+};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
@@ -217,7 +219,7 @@ fn a_runtime_that_cannot_snapshot_has_no_cache_and_the_backend_refuses_one_by_na
         NemotronBackend::with_runtime(FakeRuntime::new(2), 64, &opts).unwrap().with_prefix_cache(NS, budget(4)).err().unwrap();
     assert!(e.to_string().contains("cannot snapshot"), "{e}");
     let b = NemotronBackend::with_runtime(FakeRuntime::new(2), 64, &opts).unwrap();
-    assert!(b.prefix_caps().is_none() && b.prefix_path(1000).is_none());
+    assert!(b.prefix_store().caps().is_none() && b.prefix_path(1000).is_none());
     // a budget that holds no entry is refused too
     let e = NemotronBackend::with_runtime(runtime(2, 2, SnapFault::None), 64, &model_options(2))
         .unwrap()
@@ -245,7 +247,7 @@ fn a_backend_without_a_cache_ignores_the_cuts_it_is_handed_and_runs_the_plain_sl
 #[test]
 fn the_caps_the_path_and_the_free_count_follow_the_cache() {
     let mut b = snap_backend(2, 3, SnapFault::None);
-    let caps = b.prefix_caps().expect("a cache");
+    let caps = b.prefix_store().caps().expect("a cache");
     assert_eq!((caps.namespace, caps.budget), (NS, budget(3)));
     // the path follows the position rule: a prompt whose rows are all below 8,192 is the tree's arithmetic alone, a longer one has rows
     // the flash kernel computed (tripwire: the id is the prompt's total, not the length of a slice or of a cut)
@@ -770,6 +772,50 @@ fn with_image(prompt: Vec<u32>, span: ImageSpan, max_new: usize) -> Request {
     Request { images: vec![span], ..greedy(prompt, max_new) }
 }
 
+/// The fake's image arithmetic does not depend on where a buffer happens to be: an image's id is read from its buffer, and a test's
+/// images get the same ids on every run. (The id used to be the buffer's address, so the replies after an image differed from run to
+/// run, and the test below failed on the runs whose reply reached the two tokens before an image.)
+#[test]
+fn the_fakes_image_ids_are_distinct_per_image_and_the_same_on_every_run() {
+    // each on a thread of its own, as a test is: the same ids both times, whatever addresses the buffers get
+    let ids = || {
+        std::thread::spawn(|| {
+            let (a, b, c) = (fake_features(128, (32, 4)), fake_features(128, (32, 4)), fake_features(8, (2, 4)));
+            // the same image is the same id however often it is asked
+            assert_eq!(feature_id(&a.buf), feature_id(&a.buf));
+            [feature_id(&a.buf), feature_id(&b.buf), feature_id(&c.buf)]
+        })
+        .join()
+        .unwrap()
+    };
+    let (first, second) = (ids(), ids());
+    assert_eq!(first, second);
+    assert!(first[0] != first[1] && first[1] != first[2] && first[0] != first[2], "{first:?}");
+}
+
+/// An image row's token is far past the vocabulary, and the mock's copy rule uses the token it copies as an index into the logits: the
+/// fake leaves the rule out when that token is an image row's, and only then.
+#[test]
+fn the_fake_never_asks_the_mock_to_copy_an_image_rows_token() {
+    let image_row = 0x4000_0000 | 77u32;
+    // ... 5 7 <image row> ... 5 7: the latest earlier `5 7` is followed by the image row
+    let ctx = [1, 5, 7, image_row, 9, 5, 7];
+    assert_eq!(copyable(&ctx), &[5, 7], "the last two tokens alone decide");
+    assert_eq!(gb_engine::mock::mock_logits(copyable(&ctx), VOCAB).len(), VOCAB);
+    // followed by a text token: the copy rule stays
+    let ctx = [1, 5, 7, 300, 9, 5, 7];
+    assert_eq!(copyable(&ctx), &ctx);
+    // an image row inside the context, not the one to copy: untouched
+    let ctx = [image_row, 5, 7, 300, 9, 5, 7];
+    assert_eq!(copyable(&ctx), &ctx);
+    // an image row among the last two tokens is not an index either way (it only seeds the default pick, taken modulo the vocabulary)
+    let ctx = [3, 4, 5, image_row];
+    assert_eq!(gb_engine::mock::mock_logits(copyable(&ctx), VOCAB).len(), VOCAB);
+    for short in [&[][..], &[5][..], &[5, 7][..]] {
+        assert_eq!(copyable(short), short);
+    }
+}
+
 #[test]
 fn an_image_prefix_is_keyed_by_its_content_a_cut_never_falls_inside_it_and_the_reply_is_the_uncached_one() {
     let (img_a, img_b) = (fake_features(128, (32, 4)), fake_features(128, (32, 4)));
@@ -1085,9 +1131,33 @@ fn weights(head: bool) -> u64 {
 
 fn plan_on(fam: &FamilyPlan, o: &ServeOptions, avail: u64, w: u64, snapshots: bool) -> Result<ServePlan, String> {
     let h = host(avail);
-    let inp = PlanInputs { cuda_free: avail, host: Some(&h), weight_bytes: w, model_max_context: cfg().max_context };
+    let inp =
+        PlanInputs { integrated: true, cuda_free: avail, host: Some(&h), weight_bytes: w, model_max_context: cfg().max_context };
     let r = if snapshots { plan_serving_for::<SnapFake>(fam, o, &inp) } else { plan_serving_for::<FakeRuntime>(fam, o, &inp) };
     r.map_err(|e| e.to_string())
+}
+
+#[test]
+fn a_discrete_card_is_planned_from_its_own_free_bytes() {
+    let o = options(2, 262_144);
+    let fam = family(true, false);
+    let h = host(115 * GIB);
+    let inp = |integrated: bool, cuda_free: u64| PlanInputs {
+        integrated,
+        cuda_free,
+        host: Some(&h),
+        weight_bytes: weights(true),
+        model_max_context: cfg().max_context,
+    };
+    // the GB10 plans from MemAvailable (115 GiB) whatever the device says, as before
+    let unified = plan_serving_for::<SnapFake>(&fam, &o, &inp(true, 20 * GIB)).unwrap();
+    let reference = plan_on(&fam, &o, 115 * GIB, weights(true), true).unwrap();
+    assert_eq!((unified.plan.clone(), unified.model.clone()), (reference.plan.clone(), reference.model.clone()));
+    // a discrete card with 20 GiB free cannot hold the 63.6 GiB pack: refused against the card's figure, not the host's
+    assert!(plan_serving_for::<SnapFake>(&fam, &o, &inp(false, 20 * GIB)).is_err());
+    // with the device's free equal to MemAvailable (a whole number of GiB) the two classes plan the same pool
+    let d = plan_serving_for::<SnapFake>(&fam, &o, &inp(false, 115 * GIB)).unwrap();
+    assert_eq!(d.plan.kv_blocks, reference.plan.kv_blocks);
 }
 
 #[test]
@@ -1103,6 +1173,7 @@ fn the_cache_is_carved_only_for_a_runtime_type_that_can_snapshot() {
         &fam,
         &o,
         &PlanInputs {
+            integrated: true,
             cuda_free: 115 * GIB,
             host: Some(&host(115 * GIB)),
             weight_bytes: weights(true),
@@ -1432,7 +1503,13 @@ fn build_wires_the_arena_the_budget_and_the_engine_and_the_cached_engine_serves(
     let mut o = options(2, 262_144);
     o.spec = SpecMode::Mtp;
     let h = host(115 * GIB);
-    let inp = PlanInputs { cuda_free: 115 * GIB, host: Some(&h), weight_bytes: weights(true), model_max_context: 1 << 20 };
+    let inp = PlanInputs {
+        integrated: true,
+        cuda_free: 115 * GIB,
+        host: Some(&h),
+        weight_bytes: weights(true),
+        model_max_context: 1 << 20,
+    };
     let mut seen = Vec::new();
     let mut engine = build(&fam, &BuildCtx { options: &o }, &inp, |opts| {
         seen.push(opts.clone());
@@ -1460,7 +1537,7 @@ fn build_wires_the_arena_the_budget_and_the_engine_and_the_cached_engine_serves(
     assert!(st.enabled && st.hits == 1 && st.snapshot_slots == 18 && st.page_blocks == 2304, "{st:?}");
     assert!(engine.backend.m.violations.is_empty());
     // the namespace is the pack's identity and the head's presence, the budget the plan's
-    let caps = engine.backend.prefix_caps().unwrap();
+    let caps = engine.backend.prefix_store().caps().unwrap();
     assert_eq!(caps.namespace, prefix::namespace_of(&prefix::pack_identity(pack_dir()).unwrap(), true));
     assert_eq!((caps.budget.snapshot_slots, caps.budget.page_blocks), (18, 2304));
     // with the cache off the same boot is the plain one
@@ -1507,6 +1584,7 @@ fn assemble_refuses_what_the_plan_and_the_runtime_disagree_about() {
         &fam,
         &o,
         &PlanInputs {
+            integrated: true,
             cuda_free: 115 * GIB,
             host: Some(&host(115 * GIB)),
             weight_bytes: weights(true),

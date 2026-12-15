@@ -1590,18 +1590,23 @@ __global__ void __launch_bounds__(256) ling_mla_rot_out_qnorm_qb_rot_in_kernel(
 // SwiGLU fused into the input rotation of `gb_ling_linear_add_rmsnorm`'s rot_in stage: each warp loads four
 // g/u bf16 pairs, computes the exact `ew_vec_k<OpSwiglu>` element (silu_f(g) * u rounded to bf16; glue.cu
 // compiles --fmad=false, so the op sequence is explicit RN intrinsics here), then runs the identical rot_in
-// math (suh fp16 scaling, the 128-point Walsh-Hadamard butterfly, HAD_SCALE, fp16 stores) into xh. Grid and
-// block are ling_rot_in_kernel's; each output element is the separate `glue::swiglu` + rot_in's, bit for bit.
+// math (suh fp16 scaling, the 128-point Walsh-Hadamard butterfly, HAD_SCALE, fp16 stores) into xh. Each output
+// element is the separate `glue::swiglu` + rot_in's, bit for bit.
+// FRAG = false: grid and block are ling_rot_in_kernel's, plain [M, K] stores (windows of up to 16 rows).
+// FRAG = true: grid and stores are ling_rot_in_frag_kernel's (M rounded up to 16 rows, padding rows repeat row
+// M - 1, MMA fragment order), the layout the decode plan reads once a window spans two or more 16-row groups
+// (group_tiles(m) >= 2). The per-element math is the same in both.
+template <bool FRAG>
 __global__ void __launch_bounds__(128) ling_silu_mul_rot_in_kernel(
     const __nv_bfloat16* __restrict__ g, const __nv_bfloat16* __restrict__ u,
-    const half* __restrict__ suh, half* __restrict__ xh, int K) {
+    const half* __restrict__ suh, half* __restrict__ xh, int K, int M) {
     pdl_wait();
     const int blk = blockIdx.y * 4 + (threadIdx.x >> 5), row = blockIdx.x, lane = threadIdx.x & 31;
     if (blk * 128 >= K) return;
     const int k = blk * 128 + 4 * lane;
     float s[4], v[4];
     load4(suh, F16, k, s);
-    const size_t at = (size_t)row * K + k;
+    const size_t at = (size_t)(FRAG ? min(row, M - 1) : row) * K + k;
     const uint2 gu = *reinterpret_cast<const uint2*>(g + at);
     const uint2 uu = *reinterpret_cast<const uint2*>(u + at);
     const float2 ga = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&gu.x));
@@ -1622,8 +1627,21 @@ __global__ void __launch_bounds__(128) ling_silu_mul_rot_in_kernel(
     fwht128(v, lane);
 #pragma unroll
     for (int j = 0; j < 4; ++j) v[j] *= HAD_SCALE;
-    store4(xh, F16, at, v);
+    if constexpr (!FRAG) {
+        store4(xh, F16, at, v);
+    } else {
+        uint32_t* xf = reinterpret_cast<uint32_t*>(xh);
+        const half2 pair[2] = {__floats2half2_rn(v[0], v[1]), __floats2half2_rn(v[2], v[3])};
+        const int mt = row >> 4, gq = row & 7, rh = (row >> 3) & 1, KT = K >> 4;
+#pragma unroll
+        for (int q = 0; q < 2; ++q) {
+            const int col = k + 2 * q, kt = col >> 4, kk = col & 15;
+            xf[(((size_t)mt * KT + kt) * 32 + gq * 4 + ((kk & 7) >> 1)) * 4 + 2 * (kk >> 3) + rh] =
+                *reinterpret_cast<const uint32_t*>(&pair[q]);
+        }
+    }
 }
+
 
 // One launch replacing glue.cu's rmsnorm_k<false>/<true> + exl3_linear.cu's rot_in TRIPLE for the layer input
 // norm: row r of x (bf16 [rows][dim], dim == k <= 4096) is normalised with the exact rmsnorm_k math (explicit
@@ -2317,7 +2335,8 @@ GB_EXPORT int gb_ling_linear_add_rmsnorm(const void* x, int x_dtype, const void*
 // --fmad=false op order reproduced with explicit RN intrinsics) in place of `x`, then the layer's own decode
 // plan on the rotated input and the rot_out + add_rmsnorm epilogue. Bit-identical per element to `glue::swiglu`
 // + `gb_ling_linear_add_rmsnorm`. The dense FFN down_proj site of bailing_moe_v3 (k2 = 7, codebook 2,
-// k = 10240, n = dim = 4096, rows <= 8). m <= 64 (the non-fragment rotation layout).
+// k = 10240, n = dim = 4096). m <= 64: windows of up to 16 rows rotate into the plain layout, wider ones into
+// the fragment layout the decode plan reads (group_tiles(m) >= 2), as gb_ling_linear_add_rmsnorm does.
 GB_EXPORT int gb_ling_silu_mul_linear_add_rmsnorm(const void* g, const void* u, const void* trellis, const void* suh,
                                                  const void* svh, const void* hidden, const float* norm_w,
                                                  void* hidden_out, void* y, int m, int k, int n, int k2, int codebook,
@@ -2346,9 +2365,18 @@ GB_EXPORT int gb_ling_silu_mul_linear_add_rmsnorm(const void* g, const void* u, 
     const int gy_single = (k / 128 + 3) / 4;
     int rc = 0;
     if (!skip_rot_in) {
-        const dim3 grid((unsigned)m, (unsigned)gy_single);
-        rc = launch_k(pdl, ling_silu_mul_rot_in_kernel, grid, dim3(128), 0, st,
-                      (const __nv_bfloat16*)g, (const __nv_bfloat16*)u, (const half*)suh, xh, k);
+        // The decode plan reads its input in fragment order once the window spans two or more 16-row groups
+        // (as gb_ling_linear_add_rmsnorm's rotate_in / rotate_in_frag switch); windows of up to 16 rows keep
+        // the plain layout and the original launch.
+        if (group_tiles(m) >= 2) {
+            const dim3 grid((unsigned)((m + 15) / 16 * 16), (unsigned)gy_single);
+            rc = launch_k(pdl, ling_silu_mul_rot_in_kernel<true>, grid, dim3(128), 0, st,
+                          (const __nv_bfloat16*)g, (const __nv_bfloat16*)u, (const half*)suh, xh, k, m);
+        } else {
+            const dim3 grid((unsigned)m, (unsigned)gy_single);
+            rc = launch_k(pdl, ling_silu_mul_rot_in_kernel<false>, grid, dim3(128), 0, st,
+                          (const __nv_bfloat16*)g, (const __nv_bfloat16*)u, (const half*)suh, xh, k, m);
+        }
         if (rc) return rc;
     }
     const int tw = 4 * k2;
@@ -2384,6 +2412,10 @@ GB_EXPORT int gb_ling_norm_rot_in_triple(const void* x, const void* res, const f
                                          void* workspace, size_t workspace_bytes, void* stream,
                                          const int32_t* token_ids, const void* embed_table, int vocab) {
     using namespace lingproj;
+    // The fused norm kernel rotates into the plain layout only; the decode plan reads the fragment layout once
+    // the window spans two or more 16-row groups. Refuse those windows (the caller then runs the separate
+    // launches) rather than hand the linear kernels a layout they do not read.
+    if (group_tiles(m) >= 2) return (int)cudaErrorInvalidValue;
     if (m < 1 || m > 64 || dim <= 0 || dim > 4096 || dim % 8 != 0 || k <= 0 || k > 4096 || k % 128 != 0 ||
         k != dim || eps <= 0.0f || !x || !w || !y ||
         !shape_ok_k2(k, n0, k2_0, codebook) || !shape_ok_k2(k, n1, k2_12, codebook) || !shape_ok_k2(k, n2, k2_12, codebook) ||
@@ -2434,6 +2466,10 @@ GB_EXPORT int gb_ling_norm_rot_in_pair(const void* x, const void* res, const flo
                                        int m, int k, int k2, int codebook, int dim, float eps,
                                        void* workspace, size_t workspace_bytes, void* stream) {
     using namespace lingproj;
+    // The fused norm kernel rotates into the plain layout only; the decode plan reads the fragment layout once
+    // the window spans two or more 16-row groups. Refuse those windows (the caller then runs the separate
+    // launches) rather than hand the linear kernels a layout they do not read.
+    if (group_tiles(m) >= 2) return (int)cudaErrorInvalidValue;
     if (m < 1 || m > 64 || dim <= 0 || dim > 4096 || dim % 8 != 0 || k <= 0 || k > 4096 || k % 128 != 0 ||
         k != dim || eps <= 0.0f || !x || !w || !y ||
         !shape_ok_k2(k, n0, k2, codebook) || !shape_ok_k2(k, n1, k2, codebook) ||
@@ -2703,8 +2739,9 @@ GB_EXPORT int gb_ling_silu_mul_rot_in(const void* g, const void* u, const void* 
     const bool pdl = pdl_exl3();
     const int gy_single = (k / 128 + 3) / 4;
     const dim3 grid((unsigned)m, (unsigned)gy_single);
-    return launch_k(pdl, ling_silu_mul_rot_in_kernel, grid, dim3(128), 0, st,
-                    (const __nv_bfloat16*)g, (const __nv_bfloat16*)u, (const half*)suh, (half*)xh, k);
+    // the P2 GEMM reads the plain [m, k] layout (gb_glm_p2_rotate's), whatever m is
+    return launch_k(pdl, ling_silu_mul_rot_in_kernel<false>, grid, dim3(128), 0, st,
+                    (const __nv_bfloat16*)g, (const __nv_bfloat16*)u, (const half*)suh, (half*)xh, k, m);
 }
 
 // The linear half of `gb_exl3_linear_k2` on a caller-provided rotated input `xh` (fp16 [m, k], e.g. written by
@@ -2732,11 +2769,11 @@ GB_EXPORT int gb_ling_exl3_linear_prerot(const void* trellis, const void* svh, c
     return dispatch_single(k2, codebook, a, st);
 }
 
-// Bytes of workspace gb_ling_topk_f16 needs (0 for an unsupported shape): 256 bytes of int32 fused-combine counters
+// Bytes of workspace gb_ling_topk_f16 needs (0 for an unsupported shape, more than 64 rows included): 256 bytes of int32 fused-combine counters
 // (64 rows max) at offset 0, then the stage-1 pools of `gb_glm_topk_f16_workspace_bytes`.
 GB_EXPORT size_t gb_ling_topk_f16_workspace_bytes(int rows, int valid, int count) {
     using namespace lingproj;
-    if (rows <= 0 || valid <= 0 || count <= 0 || count > 64) return 0;
+    if (rows <= 0 || rows > 64 || valid <= 0 || count <= 0 || count > 64) return 0;
     // fixed layout: [0, 256) holds the 64 int32 self-resetting per-row combine counters and [256, ...) the stage-1
     // pools. The counters sit in a region the pools never touch, so varying `rows`/`count` across calls on one buffer
     // cannot leave candidate bits where `row_cnt` is read (the old row-tail layout put `row_cnt` inside a previous
@@ -2751,7 +2788,10 @@ GB_EXPORT size_t gb_ling_topk_f16_workspace_bytes(int rows, int valid, int count
 GB_EXPORT int gb_ling_topk_f16(const void* logits, int rows, int stride, int valid, int count, int* ids, float* vals,
                                void* workspace, size_t ws_bytes, void* stream) {
     using namespace lingproj;
-    if (rows < 0 || valid < 1 || valid > stride || count < 1 || count > 64 || count > valid) return (int)cudaErrorInvalidValue;
+    // rows <= 64: the counter region at the head of the workspace holds 64 int32 counters, and row 64's would be the
+    // first pool's candidates
+    if (rows < 0 || rows > 64 || valid < 1 || valid > stride || count < 1 || count > 64 || count > valid)
+        return (int)cudaErrorInvalidValue;
     if (rows == 0) return 0;
     if (!logits || !ids || !vals || !workspace || !aligned16(workspace)) return (int)cudaErrorInvalidValue;
     if (ws_bytes < gb_ling_topk_f16_workspace_bytes(rows, valid, count)) return (int)cudaErrorInvalidValue;

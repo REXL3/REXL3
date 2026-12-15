@@ -506,14 +506,14 @@ mod gpu {
         lin2_b: DevBuf,
     }
 
-    /// What the bf16 -> fp16 conversion of the weights did (the overflow check of the plan, risk "bf16 tower to fp16 range").
+    /// What the half-precision -> fp16 conversion of the weights did (including the overflow/underflow check of the plan).
     #[derive(Clone, Debug, Default, PartialEq)]
     pub struct ConvertReport {
         pub tensors: usize,
         pub elements: u64,
         /// Elements whose magnitude exceeds fp16's 65504 (they would be infinite).
         pub overflow: u64,
-        /// Non-zero bf16 elements that became fp16 zero (below half of the smallest subnormal).
+        /// Non-zero elements that became fp16 zero (below half of the smallest subnormal).
         pub flushed_to_zero: u64,
         /// Elements that became fp16 subnormals (less than 6.1e-5 in magnitude: reduced precision).
         pub subnormal: u64,
@@ -522,28 +522,75 @@ mod gpu {
     }
 
     impl ConvertReport {
-        fn absorb(&mut self, bf16: &[u16]) {
+        fn begin_tensor(&mut self, elements: usize) {
             self.tensors += 1;
-            self.elements += bf16.len() as u64;
-            for &b in bf16 {
-                let v = crate::num::bf16_to_f32(b);
-                let a = v.abs();
-                if a > self.max_abs {
-                    self.max_abs = a;
-                }
-                if a > 65504.0 {
-                    self.overflow += 1;
-                } else if a != 0.0 && a < 5.960_464_5e-8 * 0.5 {
-                    self.flushed_to_zero += 1;
-                } else if a != 0.0 && a < 6.103_515_6e-5 {
-                    self.subnormal += 1;
-                }
+            self.elements += elements as u64;
+        }
+
+        fn value(&mut self, v: f32) {
+            let a = v.abs();
+            if a > self.max_abs {
+                self.max_abs = a;
+            }
+            if a > 65504.0 {
+                self.overflow += 1;
+            } else if a != 0.0 && a < 5.960_464_5e-8 * 0.5 {
+                self.flushed_to_zero += 1;
+            } else if a != 0.0 && a < 6.103_515_6e-5 {
+                self.subnormal += 1;
+            }
+        }
+
+        fn absorb(&mut self, dtype: &str, half: &[u16]) {
+            self.begin_tensor(half.len());
+            for &h in half {
+                self.value(f32_of(dtype, h));
             }
         }
     }
 
-    fn f16_of(b: u16) -> u16 {
-        gb_exl3::f16::f64_to_f16(crate::num::bf16_to_f32(b) as f64)
+    pub(crate) fn f32_of(dtype: &str, h: u16) -> f32 {
+        match dtype {
+            "BF16" => crate::num::bf16_to_f32(h),
+            "F16" => gb_exl3::f16::f16_to_f64(h) as f32,
+            _ => unreachable!("validated half dtype {dtype}"),
+        }
+    }
+
+    pub(crate) fn f16_of(dtype: &str, h: u16) -> u16 {
+        match dtype {
+            "BF16" => gb_exl3::f16::f64_to_f16(crate::num::bf16_to_f32(h) as f64),
+            "F16" => h,
+            _ => unreachable!("validated half dtype {dtype}"),
+        }
+    }
+
+    /// Transpose an EXL3 dense `[k_pad, n_pad]` (`y = x @ W`) into the checkpoint's `[n_out, k_in]` matrix, convert only the active
+    /// elements to fp16, and zero-pad the destination to the GEMM's dimensions.
+    pub(crate) fn decoded_mat16(
+        dense: &[f64],
+        (k_pad, n_pad): (usize, usize),
+        (rows, cols): (usize, usize),
+        (rows_to, cols_to): (usize, usize),
+        report: &mut ConvertReport,
+    ) -> Result<Vec<u16>, Box<dyn Error>> {
+        if rows > n_pad || cols > k_pad || dense.len() != k_pad * n_pad || rows_to < rows || cols_to < cols {
+            return Err(format!(
+                "decoded vision matrix: dense [{k_pad}, {n_pad}] ({} elements), active [{rows}, {cols}], destination [{rows_to}, {cols_to}]",
+                dense.len()
+            )
+            .into());
+        }
+        report.begin_tensor(rows * cols);
+        let mut out = vec![0u16; rows_to * cols_to];
+        for row in 0..rows {
+            for col in 0..cols {
+                let v = dense[col * n_pad + row];
+                report.value(v as f32);
+                out[row * cols_to + col] = gb_exl3::f16::f64_to_f16(v);
+            }
+        }
+        Ok(out)
     }
 
     /// The vision tensors of a MiniCPM-V-4.7 checkpoint (or an EXL3 pack: the tower is copied through unchanged) on the device.
@@ -562,43 +609,75 @@ mod gpu {
     const VT: &str = "model.vision_tower.";
     const MG: &str = "model.merger.mlp.0.";
 
-    /// Reads and converts the checkpoint's tensors (one pass, counting what the fp16 conversion did).
+    /// Reads and converts the checkpoint's tensors (one pass, counting what the fp16 conversion did). Vision EXL3 groups are already
+    /// densely decoded by `Weights::load`; all plain tensors may be either BF16 or F16.
     struct Loader<'a> {
         ck: &'a gb_exl3::checkpoint::Checkpoint,
         dir: &'a Path,
+        decoded: &'a std::collections::BTreeMap<String, Vec<f64>>,
         report: ConvertReport,
     }
 
     impl Loader<'_> {
-        /// The raw bf16 bits of `name`, checked for dtype and shape.
-        fn raw(&self, name: &str, shape: &[usize]) -> Result<Vec<u16>, Box<dyn Error>> {
+        /// The raw half-precision bits of `name`, checked for dtype and exact shape.
+        fn raw(&self, name: &str, shape: &[usize]) -> Result<(String, Vec<u16>), Box<dyn Error>> {
             let e = self.ck.plain.get(name).ok_or_else(|| format!("{name}: not a plain tensor of {}", self.dir.display()))?;
-            if e.dtype != "BF16" || e.shape != shape {
-                return Err(format!("{name}: {} {:?}, want BF16 {shape:?}", e.dtype, e.shape).into());
+            if (e.dtype != "BF16" && e.dtype != "F16") || e.shape != shape {
+                return Err(format!("{name}: {} {:?}, want BF16 or F16 {shape:?}", e.dtype, e.shape).into());
             }
-            Ok(self.ck.read_u16(e)?)
+            Ok((e.dtype.clone(), self.ck.read_u16(e)?))
+        }
+
+        /// A vector's raw half-precision bits. An EXL3 pack may Hadamard-pad the bias to a multiple of 128; only its first `n` values
+        /// are active.
+        fn raw_vec(&self, name: &str, n: usize) -> Result<(String, Vec<u16>), Box<dyn Error>> {
+            let e = self
+                .ck
+                .plain
+                .get(name)
+                .or_else(|| self.ck.part(name))
+                .ok_or_else(|| format!("{name}: not a plain tensor or EXL3 bias of {}", self.dir.display()))?;
+            let padded = n.div_ceil(128) * 128;
+            if (e.dtype != "BF16" && e.dtype != "F16") || (e.shape != [n] && e.shape != [padded]) {
+                return Err(format!("{name}: {} {:?}, want BF16 or F16 [{n}] or [{padded}]", e.dtype, e.shape).into());
+            }
+            let raw = self.ck.read_u16(e)?;
+            Ok((e.dtype.clone(), raw[..n].to_vec()))
         }
 
         /// A matrix to fp16, zero padded to `rows_to` x `cols_to` (the checkpoint's `[out, in]` layout).
-        fn mat16(&mut self, name: &str, shape: &[usize], rows_to: usize, cols_to: usize) -> Result<DevBuf, Box<dyn Error>> {
-            let raw = self.raw(name, shape)?;
-            self.report.absorb(&raw);
+        fn matrix16(&mut self, name: &str, shape: &[usize], rows_to: usize, cols_to: usize) -> Result<Vec<u16>, Box<dyn Error>> {
+            let base = name.strip_suffix(".weight").ok_or_else(|| format!("{name}: not a linear weight"))?;
             let (r, c) = (shape[0], shape[1]);
+            if let Some(dense) = self.decoded.get(base) {
+                let g = self.ck.groups.get(base).ok_or_else(|| format!("{base}: decoded but absent from the EXL3 scan"))?;
+                let (kp, np) = (c.div_ceil(128) * 128, r.div_ceil(128) * 128);
+                if (g.k, g.n) != (kp, np) {
+                    return Err(format!("{base}: EXL3 shape [{}, {}], want [{kp}, {np}]", g.k, g.n).into());
+                }
+                return decoded_mat16(dense, (kp, np), (r, c), (rows_to, cols_to), &mut self.report);
+            }
+            let (dtype, raw) = self.raw(name, shape)?;
+            self.report.absorb(&dtype, &raw);
             let mut out = vec![0u16; rows_to * cols_to];
             for row in 0..r {
                 for col in 0..c {
-                    out[row * cols_to + col] = f16_of(raw[row * c + col]);
+                    out[row * cols_to + col] = f16_of(&dtype, raw[row * c + col]);
                 }
             }
-            Ok(DevBuf::from_slice(&out)?)
+            Ok(out)
+        }
+
+        fn mat16(&mut self, name: &str, shape: &[usize], rows_to: usize, cols_to: usize) -> Result<DevBuf, Box<dyn Error>> {
+            Ok(DevBuf::from_slice(&self.matrix16(name, shape, rows_to, cols_to)?)?)
         }
 
         /// A vector widened to fp32 (exact), zero padded to `to` entries.
         fn vec32(&self, name: &str, n: usize, to: usize) -> Result<DevBuf, Box<dyn Error>> {
-            let raw = self.raw(name, &[n])?;
+            let (dtype, raw) = self.raw_vec(name, n)?;
             let mut v = vec![0f32; to];
             for (d, &s) in v.iter_mut().zip(&raw) {
-                *d = crate::num::bf16_to_f32(s);
+                *d = f32_of(&dtype, s);
             }
             Ok(DevBuf::from_slice(&v)?)
         }
@@ -608,14 +687,12 @@ mod gpu {
             let mut w = vec![0u16; 3 * HIDDEN * HIDDEN];
             let mut b = vec![0f32; 3 * HIDDEN];
             for (k, nm) in ["q_proj", "k_proj", "v_proj"].iter().enumerate() {
-                let raw = self.raw(&format!("{prefix}self_attn.{nm}.weight"), &[HIDDEN, HIDDEN])?;
-                self.report.absorb(&raw);
-                for (d, &s) in w[k * HIDDEN * HIDDEN..(k + 1) * HIDDEN * HIDDEN].iter_mut().zip(&raw) {
-                    *d = f16_of(s);
-                }
-                let braw = self.raw(&format!("{prefix}self_attn.{nm}.bias"), &[HIDDEN])?;
+                let base = format!("{prefix}self_attn.{nm}");
+                let raw = self.matrix16(&format!("{base}.weight"), &[HIDDEN, HIDDEN], HIDDEN, HIDDEN)?;
+                w[k * HIDDEN * HIDDEN..(k + 1) * HIDDEN * HIDDEN].copy_from_slice(&raw);
+                let (dtype, braw) = self.raw_vec(&format!("{base}.bias"), HIDDEN)?;
                 for (d, &s) in b[k * HIDDEN..(k + 1) * HIDDEN].iter_mut().zip(&braw) {
-                    *d = crate::num::bf16_to_f32(s);
+                    *d = f32_of(&dtype, s);
                 }
             }
             Ok((DevBuf::from_slice(&w)?, DevBuf::from_slice(&b)?))
@@ -623,26 +700,65 @@ mod gpu {
     }
 
     impl Weights {
-        /// Reads the 459 tower, merger and projector tensors from the checkpoint folder's safetensors (through its index when it has
-        /// one); every tensor is checked for dtype (BF16) and shape.
+        /// Reads the tower, merger and projector from the checkpoint folder's safetensors (through its index when it has one).
+        /// Plain tensors may be BF16 or F16. EXL3 groups under the two vision prefixes are decoded once, in parallel on 12 workers.
         pub fn load(dir: &Path) -> Result<Weights, Box<dyn Error>> {
-            let ck = gb_exl3::checkpoint::scan(dir, false)?;
-            let mut ld = Loader { ck: &ck, dir, report: ConvertReport::default() };
+            let ck = gb_exl3::checkpoint::scan(dir, true)?;
+            let prefixes: Vec<String> = ck
+                .groups
+                .keys()
+                .filter(|p| p.starts_with("model.vision_tower.") || p.starts_with("model.merger."))
+                .cloned()
+                .collect();
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let decoded = std::thread::scope(|scope| -> Result<std::collections::BTreeMap<String, Vec<f64>>, String> {
+                let workers = 12.min(prefixes.len());
+                let handles: Vec<_> = (0..workers)
+                    .map(|_| {
+                        let next = &next;
+                        let prefixes = &prefixes;
+                        let ck = &ck;
+                        scope.spawn(move || {
+                            let mut out = Vec::new();
+                            let mut tables = std::collections::HashMap::new();
+                            loop {
+                                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let Some(prefix) = prefixes.get(i) else { break };
+                                let lg = ck.load_group(prefix).map_err(|e| format!("{prefix}: {e}"))?;
+                                let table =
+                                    tables.entry(lg.group.codebook).or_insert_with(|| gb_exl3::codebook(lg.group.codebook));
+                                let dense =
+                                    gb_exl3::decode_weight(&lg.trellis, lg.kt, lg.nt, lg.group.bits, table, &lg.suh, &lg.svh);
+                                out.push((prefix.clone(), dense));
+                            }
+                            Ok::<Vec<(String, Vec<f64>)>, String>(out)
+                        })
+                    })
+                    .collect();
+                let mut decoded = std::collections::BTreeMap::new();
+                for handle in handles {
+                    let part = handle.join().map_err(|_| "a vision EXL3 decoder thread panicked".to_string())??;
+                    decoded.extend(part);
+                }
+                Ok(decoded)
+            })?;
+            let mut ld = Loader { ck: &ck, dir, decoded: &decoded, report: ConvertReport::default() };
             let patch_w = {
-                let raw = ld.raw(&format!("{VT}embeddings.patch_embedding.weight"), &[HIDDEN, 3, PATCH, PATCH])?;
-                ld.report.absorb(&raw);
+                let (dtype, raw) = ld.raw(&format!("{VT}embeddings.patch_embedding.weight"), &[HIDDEN, 3, PATCH, PATCH])?;
+                ld.report.absorb(&dtype, &raw);
                 let mut out = vec![0u16; HIDDEN * PATCH_PADDED];
                 for row in 0..HIDDEN {
                     for col in 0..PATCH_DIM {
-                        out[row * PATCH_PADDED + col] = f16_of(raw[row * PATCH_DIM + col]);
+                        out[row * PATCH_PADDED + col] = f16_of(&dtype, raw[row * PATCH_DIM + col]);
                     }
                 }
                 DevBuf::from_slice(&out)?
             };
             let patch_b = ld.vec32(&format!("{VT}embeddings.patch_embedding.bias"), HIDDEN, HIDDEN)?;
             let pos = {
-                let raw = ld.raw(&format!("{VT}embeddings.position_embedding.weight"), &[POS_SIDE * POS_SIDE, HIDDEN])?;
-                DevBuf::from_slice(&raw.iter().map(|&b| crate::num::bf16_to_f32(b)).collect::<Vec<f32>>())?
+                let (dtype, raw) =
+                    ld.raw(&format!("{VT}embeddings.position_embedding.weight"), &[POS_SIDE * POS_SIDE, HIDDEN])?;
+                DevBuf::from_slice(&raw.iter().map(|&h| f32_of(&dtype, h)).collect::<Vec<f32>>())?
             };
             let mut layers = Vec::with_capacity(LAYERS);
             for l in 0..LAYERS {
@@ -1178,6 +1294,26 @@ mod gpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decoded_exl3_matrices_transpose_into_torch_layout_and_ignore_padding() {
+        let (kp, np) = (256, 128);
+        let mut dense = vec![999.0; kp * np];
+        for col in 0..3 {
+            for row in 0..2 {
+                dense[col * np + row] = (col * 10 + row) as f64 + 0.25;
+            }
+        }
+        let mut report = ConvertReport::default();
+        let got = decoded_mat16(&dense, (kp, np), (2, 3), (4, 4), &mut report).unwrap();
+        let values: Vec<f64> = got.iter().map(|&h| gb_exl3::f16::f16_to_f64(h)).collect();
+        assert_eq!(values, vec![0.25, 10.25, 20.25, 0.0, 1.25, 11.25, 21.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!((report.tensors, report.elements), (1, 6));
+        assert_eq!(report.max_abs, 21.25);
+        assert_eq!(f16_of("F16", 0x3e00), 0x3e00);
+        assert_eq!(f32_of("F16", 0x3e00), 1.5);
+        assert_eq!(f32_of("BF16", 0x3fc0), 1.5);
+    }
 
     #[test]
     fn constants_match_the_checkpoint() {

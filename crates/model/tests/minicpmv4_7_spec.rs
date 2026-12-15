@@ -89,6 +89,7 @@ fn env_usize(key: &str, default: usize) -> usize {
 struct Shared(Rc<RefCell<MiniCpmBackend>>);
 
 impl Backend for Shared {
+    gb_engine::plain_hooks!(set_prefill_row_limit, step_budget, graph_counters, prefix_store, prefix_free_pages, full_row);
     fn vocab_size(&self) -> usize {
         self.0.borrow().vocab_size()
     }
@@ -2010,7 +2011,7 @@ fn a_snapshot_resumes_a_draft_context_only_for_the_draft_that_made_it_and_only_w
         t
     };
     // donor 1 (a valid context, draft A) and donor 2 (its draft context lost to an injected failure before its first chunk)
-    let ns_a = rig.eng.backend.prefix_caps().unwrap().namespace;
+    let ns_a = rig.eng.backend.prefix_store().caps().unwrap().namespace;
     let good = take_cuts(&mut rig.eng.backend, 0, &prompt_ids, &[300]);
     rig.m().spec_mut().unwrap().inject.fail_slot = Some(2);
     let bad = take_cuts(&mut rig.eng.backend, 2, &prompt_ids, &[300]);
@@ -2033,14 +2034,14 @@ fn a_snapshot_resumes_a_draft_context_only_for_the_draft_that_made_it_and_only_w
     let b = rig.m().spec_sizes();
     let r8 = SpecRig::new(&cfg8, &d8, b).unwrap();
     rig.m().attach_spec(r8).unwrap();
-    let ns_b = rig.eng.backend.prefix_caps().unwrap().namespace;
+    let ns_b = rig.eng.backend.prefix_store().caps().unwrap().namespace;
     assert_ne!(ns_a, ns_b, "the namespace names the draft: a snapshot of draft A is not found by an engine running draft B");
     rig.eng.backend.prefix_restore(1, &good[0].handle, 300).unwrap();
     assert!(!propose_at(&mut rig, 1), "draft B resumed the context draft A made");
     rig.eng.backend.release(1);
     // (4) no draft at all: the restore still works (the target's state) and nothing breaks
     rig.m().detach_spec().unwrap();
-    let ns_none = rig.eng.backend.prefix_caps().unwrap().namespace;
+    let ns_none = rig.eng.backend.prefix_store().caps().unwrap().namespace;
     assert_ne!(ns_a, ns_none);
     rig.eng.backend.prefix_restore(1, &good[0].handle, 300).unwrap();
     rig.eng.backend.release(1);

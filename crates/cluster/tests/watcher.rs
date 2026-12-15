@@ -5,7 +5,8 @@
 //! - the run-time budget: SIGTERM at the budget, SIGKILL 20 s later for a server that ignores SIGTERM, the reason in `rank0.stop`;
 //! - a lost group: rank 0's run script stops a leader whose `/health` says the group is lost (it used to wait for the budget);
 //! - signals reach only the process the script started (`same`: start time and binary);
-//! - descriptors the starter left open (a lock) are closed before anything else runs.
+//! - descriptors the starter left open (a lock) are closed before anything else runs;
+//! - the server of a group rank reads the launch's group key on its standard input (the stand-in exits 99 otherwise).
 
 use gb_cluster::schema::Cluster;
 use gb_cluster::script;
@@ -25,6 +26,9 @@ mode = os.environ.get("FAKE_MODE", "exit:1")
 args = sys.argv[1:]
 port = int(args[args.index("--port") + 1]) if "--port" in args else 0
 t0 = time.time()
+# a rank of a group gets the launch's group key on standard input (the run script's key file, already unlinked)
+if "--tp-ranks" in args and sys.stdin.buffer.read(16) != b"rexl3-tp-key-v1 ":
+    sys.exit(99)
 if mode == "noterm":
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
 if mode.startswith("exit:"):
@@ -97,6 +101,10 @@ impl Rig {
         std::fs::create_dir_all(&sd).unwrap();
         std::fs::write(sd.join("rank0.go"), b"").unwrap();
         std::fs::write(sd.join("launcher.beat"), b"").unwrap();
+        // what the launch script writes from the key `up` sent
+        let key = sd.join(script::GROUP_KEY_FILE);
+        std::fs::write(&key, format!("rexl3-tp-key-v1 {}\n", "5a".repeat(32))).unwrap();
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
         let run = sd.join("rank0.run");
         std::fs::write(&run, script::run_script_opts(&c, &g, 0, None, lost_stop_s)).unwrap();
         Rig { dir, run }

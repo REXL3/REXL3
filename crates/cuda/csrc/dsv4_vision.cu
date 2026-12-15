@@ -19,6 +19,8 @@
 #include <cuda_fp16.h>
 #include <cstdint>
 
+#include "vision_common.cuh"
+
 #define GB_CHECK(rc)                                                                                                   \
     do {                                                                                                               \
         cudaError_t e_ = (rc);                                                                                          \
@@ -27,7 +29,7 @@
 
 namespace {
 
-__device__ __forceinline__ float h2f(const __half h) { return __half2float(h); }
+using gb_vision_common::h2f;  // fp16 -> fp32, shared with glm_vision.cu
 __device__ __forceinline__ __half f2h(const float f) { return __float2half_rn(f); }
 
 // -------------------------------------------------------------------------------------------------------------------
@@ -35,6 +37,8 @@ __device__ __forceinline__ __half f2h(const float f) { return __float2half_rn(f)
 // -------------------------------------------------------------------------------------------------------------------
 
 // bf16 bits -> f16 in place; a value that is not finite in f16 is counted in `bad` and written as 0.
+// NOT shared with glm_vision.cu's bf16_to_f16_k: that one keeps an out-of-range value as inf and counts it, and
+// nemotron_h_omni calls that one. Different overflow rule, so different arithmetic: do not unify.
 __global__ void bf16_to_f16_k(uint16_t* p, size_t n, int* bad) {
     for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
         const float v = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&p[i]));
@@ -82,16 +86,14 @@ __global__ void rmsnorm_k(const float* __restrict__ x, const float* __restrict__
         y[(size_t)r * dim + i] = f2h(w[i] * (x[(size_t)r * dim + i] * s));
 }
 
-// fp32 [rows, n] += fp16 bias [n]
+// bias add: fp32 [rows, n] += fp16 bias [n]. The body is shared with glm_vision.cu.
 __global__ void bias_add_f32_k(float* __restrict__ x, const __half* __restrict__ bias, int n, size_t total) {
-    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (size_t)gridDim.x * blockDim.x)
-        x[i] += h2f(bias[i % (size_t)n]);
+    gb_vision_common::bias_add_f32(x, bias, n, total);
 }
 
-// fp16 [rows, n] += fp16 bias [n]
+// bias add: fp16 [rows, n] += fp16 bias [n]. The body is shared with glm_vision.cu.
 __global__ void bias_add_f16_k(__half* __restrict__ x, const __half* __restrict__ bias, int n, size_t total) {
-    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (size_t)gridDim.x * blockDim.x)
-        x[i] = f2h(h2f(x[i]) + h2f(bias[i % (size_t)n]));
+    gb_vision_common::bias_add_f16(x, bias, n, total);
 }
 
 // gu[.., :inter] = silu(gu[.., :inter]) * gu[.., inter:2*inter], in place, row stride `ld`.
@@ -317,6 +319,7 @@ __global__ void aligner_gather_k(const __half* __restrict__ x, __half* __restric
 
 // -------------------------------------------------------------------------------------------------------------------
 // the span splice: [START] ([IMAGE] * w [NEW_LINE]) * h [END] over the text stream's rows.
+// NOT shared with glm_vision.cu's splice_k, which has the same name and another layout (fp32 rows fanned into mHC streams).
 // -------------------------------------------------------------------------------------------------------------------
 
 __global__ void splice_k(__half* __restrict__ dst, const __half* __restrict__ feats, int start, int n_llm_h, int n_llm_w,

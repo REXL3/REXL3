@@ -206,3 +206,52 @@ fn serde_context_wrapper_renders_nested_json() {
     let t = ChatTemplate::new("{{ n }}|{{ flag }}|{{ obj.k }}|{{ obj.arr[0] }}|{{ obj.arr | length }}").unwrap();
     assert_eq!(t.render(&json!([]), false, &kwargs).unwrap(), "42|True|v|1|2");
 }
+
+/// Behaviours that changed between minijinja 3.0.4 and 3.1.0 and that a chat template can reach (a user-supplied one, or
+/// a future pack's). Each assertion below fails on 3.0.4, where `[][::-1]` and a reverse loop over an empty `messages`
+/// panic inside the engine, a negative-step slice with an explicit stop keeps one item too many, and `length` / `items`
+/// of an undefined name is an error. The shipped templates do not reach these forms (the fixture tests above pin them).
+#[test]
+fn minijinja_3_1_slice_and_undefined_behaviour() {
+    let render =
+        |src: &str, messages: Value| ChatTemplate::new(src).unwrap().render(&messages, false, &serde_json::Map::new()).unwrap();
+    // The reverse slice the Qwen, Ling and MiniCPM templates run over `messages`, on an empty list: empty, not a panic.
+    assert_eq!(render("{% for m in messages[::-1] %}{{ m.role }}{% endfor %}|{{ messages|length }}", json!([])), "|0");
+    assert_eq!(render("{{ [][::-1] }}", json!([])), "[]");
+    // The same loop on a non-empty list still walks it backwards.
+    let msgs = json!([{"role": "system"}, {"role": "user"}, {"role": "assistant"}]);
+    assert_eq!(render("{% for m in messages[::-1] %}{{ m.role }},{% endfor %}", msgs), "assistant,user,system,");
+    // A negative step with an explicit stop excludes the stop, as in Python.
+    assert_eq!(render("{{ [1,2,3,4,5][3:0:-1] }}", json!([])), "[4, 3, 2]");
+    // `length` and `items` of an undefined name behave as in Jinja2.
+    assert_eq!(render("{{ nope|length }}", json!([])), "0");
+    assert_eq!(render("{{ nope|items|list }}", json!([])), "[]");
+}
+
+/// A render is bounded in steps as well as in bytes: a template that loops without writing ends with an error instead of holding a
+/// preparation place, and the shipped templates stay far inside the budget on the largest conversation the server admits.
+#[test]
+fn a_template_that_loops_without_end_is_stopped_and_real_templates_stay_inside_the_budget() {
+    use gb_server::template::RENDER_FUEL;
+    let spin = "{%- for a in range(100000) -%}{%- for b in range(100000) -%}{%- for c in range(100000) -%}{%- endfor -%}{%- endfor -%}{%- endfor -%}done";
+    let t = ChatTemplate::new(spin).unwrap();
+    let t0 = std::time::Instant::now();
+    match t.render(&json!([{"role": "user", "content": "hi"}]), true, &Default::default()) {
+        Err(TemplateError::Render(m)) => assert!(m.contains("did not finish within its step budget"), "{m}"),
+        other => panic!("an endless template rendered: {other:?}"),
+    }
+    assert!(t0.elapsed() < std::time::Duration::from_secs(60), "the budget took {:?} to spend", t0.elapsed());
+    // the same template inside the bounded writer the request path uses: still an error, not a wait
+    assert!(gb_server::template::with_render_limit(1 << 20, || t.render(&json!([]), true, &Default::default())).is_err());
+    // the server's message cap (10,000) on both shipped templates, alternating roles
+    let messages: Vec<Value> = (0..10_000)
+        .map(|i| json!({"role": if i % 2 == 0 { "user" } else { "assistant" }, "content": format!("message {i}")}))
+        .collect();
+    // with a tenth of the budget, so the margin is at least tenfold
+    for (name, file) in [("qwen", "qwen38_chat_template.jinja"), ("glm", "glm53_chat_template.jinja")] {
+        let source = std::fs::read_to_string(format!("{DIR}/{file}")).unwrap();
+        let t = ChatTemplate::with_fuel(&source, RENDER_FUEL / 10).unwrap();
+        let out = t.render(&Value::Array(messages.clone()), true, &Default::default());
+        assert!(out.is_ok(), "{name}: 10,000 messages did not render inside {} steps: {:?}", RENDER_FUEL / 10, out.err());
+    }
+}

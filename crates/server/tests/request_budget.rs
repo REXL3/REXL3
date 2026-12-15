@@ -39,7 +39,8 @@ fn wrong_models_and_wrong_scalar_types_are_not_silently_accepted() {
 fn output_affecting_unsupported_fields_are_refused_by_name() {
     let s = start(Opts::default());
     for (field, v) in [
-        ("response_format", json!({"type":"json_object"})),
+        // json_object and json_schema are served (`structured_output.rs`); an unknown format type is still refused by name
+        ("response_format", json!({"type":"regex"})),
         // `top_logprobs: 0` is now a valid off switch for the prompt_logprobs readout; the unsupported
         // shapes are the above-cap and non-numeric ones, refused by name below.
         ("top_logprobs", json!(21)),
@@ -422,4 +423,81 @@ fn endpoint_specific_output_fields_cannot_be_silently_discarded() {
     {
         assert_eq!(post(&s, "/v1/chat/completions/render", chat_body(json!({"chat_template_kwargs":kw}))).status, 400);
     }
+}
+
+#[test]
+fn the_body_clock_allows_a_head_start_then_holds_a_body_to_a_rate() {
+    use gb_server::budget::{BodyClock, BODY_MIN_BYTES_PER_SEC};
+    use std::time::Instant;
+    let (t0, timeout) = (Instant::now(), Duration::from_secs(30));
+    let rate = BODY_MIN_BYTES_PER_SEC as usize;
+    let mut c = BodyClock::new(t0, timeout);
+    // nothing yet: the first byte must come within the timeout
+    assert_eq!(c.wait_until(0), t0 + timeout);
+    // bytes at 10 s: the silence limit moves, the rate limit moves by what the bytes earned (one second per `rate` bytes)
+    c.progress(t0 + Duration::from_secs(10));
+    assert_eq!(c.wait_until(rate), t0 + Duration::from_secs(31), "the rate rule is the earlier one");
+    assert_eq!(c.wait_until(20 * rate), t0 + Duration::from_secs(40), "the silence rule is the earlier one");
+    // 64 MiB at exactly the floor may take the head start plus 256 s; a body that then goes silent still has only the timeout
+    assert_eq!(BodyClock::new(t0, timeout).wait_until(64 << 20), t0 + timeout);
+    c.progress(t0 + Duration::from_secs(280));
+    assert_eq!(c.wait_until(64 << 20), t0 + Duration::from_secs(286));
+    // a trickle: a byte every 29 s keeps the silence rule happy and is cut by the rate rule once the head start is over
+    let mut slow = BodyClock::new(t0, timeout);
+    slow.progress(t0 + Duration::from_secs(29));
+    let limit = slow.wait_until(1);
+    assert!(limit > t0 + timeout && limit < t0 + Duration::from_secs(31), "{:?}", limit - t0);
+}
+
+#[test]
+fn tcp_stalled_and_trickled_bodies_give_their_reservation_back_and_a_body_in_pieces_is_served() {
+    let limits =
+        Limits { body_bytes: 1 << 20, total_bytes: 2 << 20, body_read_timeout: Duration::from_secs(1), ..Limits::default() };
+    let s = start(Opts { request_limits: limits, ..Opts::default() });
+    let head = |len: usize| {
+        format!("POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {len}\r\n\r\n")
+    };
+    // two uploads that declare the largest body and send nothing more hold the whole request-byte budget
+    let mut stalled: Vec<TcpStream> = (0..2)
+        .map(|_| {
+            let mut c = socket(s.port);
+            c.write_all(head(1 << 20).as_bytes()).unwrap();
+            c.write_all(b"{").unwrap();
+            c
+        })
+        .collect();
+    s.wait(Duration::from_secs(5), "both declarations charged", |s| s.state.request_budget.used() == 2 << 20);
+    assert_eq!(post(&s, "/v1/chat/completions", chat_body(json!({"max_tokens":1}))).status, 429, "the budget is full");
+    // ... for the body read timeout, not for the request deadline (1,800 s by default)
+    s.wait(Duration::from_secs(5), "the stalled reservations to be released", |s| s.state.request_budget.used() == 0);
+    assert_eq!(post(&s, "/v1/chat/completions", chat_body(json!({"max_tokens":1}))).status, 200);
+    for c in &mut stalled {
+        let r = read_response(c);
+        assert!(r.starts_with("HTTP/1.1 408"), "{r}");
+        assert!(r.contains("request_timeout") && r.contains("--body-read-timeout"), "{r}");
+    }
+    // a trickle (a byte every 300 ms, never silent for the timeout) is cut once the head start is over
+    let mut trickle = socket(s.port);
+    trickle.write_all(head(1 << 20).as_bytes()).unwrap();
+    let t = std::time::Instant::now();
+    while t.elapsed() < Duration::from_secs(4) && trickle.write_all(b" ").is_ok() {
+        std::thread::sleep(Duration::from_millis(300));
+        if s.state.request_budget.used() == 0 && t.elapsed() > Duration::from_millis(600) {
+            break;
+        }
+    }
+    assert!(t.elapsed() < Duration::from_secs(4), "a trickled body held its reservation for {:?}", t.elapsed());
+    assert!(read_response(&mut trickle).starts_with("HTTP/1.1 408"));
+    // a small body that arrives in pieces with pauses shorter than the timeout is served
+    let body = chat_body(json!({"max_tokens":1})).to_string();
+    let (a, b) = body.split_at(body.len() / 2);
+    let mut pieces = socket(s.port);
+    pieces.write_all(head(body.len()).as_bytes()).unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    pieces.write_all(a.as_bytes()).unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    pieces.write_all(b.as_bytes()).unwrap();
+    let r = read_response(&mut pieces);
+    assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+    assert_eq!(s.state.request_budget.used(), 0);
 }

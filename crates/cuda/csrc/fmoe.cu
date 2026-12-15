@@ -17,10 +17,13 @@
 //     rotation. The last group of a down column block combines all experts per token in top-k order.
 #include "common.cuh"
 #include "exl3_linear_decode.cuh"
+#include "pdl.cuh"
 #include <cstdlib>
 #include <cstring>
 
 namespace fmoe {
+
+inline bool pdl_moe() { return gbp_pdl::on(gbp_pdl::kMoe); }
 
 constexpr int GT = 8;             // tokens a group (mma n8)
 constexpr int WARPS = 4;          // warps a block
@@ -152,13 +155,36 @@ __device__ __forceinline__ void lane_origin(int lane, int& i0, int& off0) {
     off0 = s0 & 31;
 }
 
-template <int K2>
+// L2 evict-first load of one 32-bit word (the packed trellis tiles stream through once per call). It is the same
+// ld.global.nc read as __ldg; the cache policy is a hint and cannot change the loaded bits. Precondition: `p` points into
+// immutable global weight memory (never written during the kernel), so no `"memory"` clobber is needed. The form is
+// createpolicy + ld.global.nc.L2::cache_hint, which needs sm_80+. The direct `ld.global.nc.L2::evict_first` spelling is
+// not valid PTX below sm_100 (and only for 256-bit accesses on CUDA 12.8), so do not use it. Older archs take __ldg.
+__device__ __forceinline__ uint32_t ldg_evict_first(const uint32_t* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint32_t v;
+    asm("{\n\t"
+        ".reg .b64 pol, addr;\n\t"
+        "cvta.to.global.u64 addr, %1;\n\t"
+        "createpolicy.fractional.L2::evict_first.b64 pol, 1.0;\n\t"
+        "ld.global.nc.L2::cache_hint.b32 %0, [addr], pol;\n\t"
+        "}"
+        : "=r"(v)
+        : "l"(p));
+    return v;
+#else
+    return __ldg(p);
+#endif
+}
+
+
+template <int K2, bool EF = false>
 __device__ __forceinline__ void tile_load(const uint32_t* __restrict__ tile, int i0, uint32_t (&w)[GeoK<K2>::NL]) {
 #pragma unroll
     for (int q = 0; q < GeoK<K2>::NL; ++q) {
         int idx = i0 + q;
         if (idx >= GeoK<K2>::NW) idx -= GeoK<K2>::NW;
-        w[q] = __ldg(tile + idx);
+        w[q] = EF ? ldg_evict_first(tile + idx) : __ldg(tile + idx);
     }
 }
 
@@ -192,7 +218,7 @@ __device__ __forceinline__ void tile_decode(const uint32_t* w, int off0, uint32_
 
 // acc[j] += W^T tile (kt, nb * 8 + j) * B(kt) for kt in [0, nkt), tiles of row kt at base + kt * stride_k + j * NW.
 // getb(kt, b0, b1) supplies the B fragment (the group's tokens) of k tile kt.
-template <int K2, class GetB>
+template <int K2, bool EF = false, class GetB>
 __device__ __forceinline__ void run_tiles(const uint32_t* __restrict__ base, size_t stride_k, int nkt, int lane,
                                           float (&acc)[8][4], GetB getb) {
     constexpr int NW = GeoK<K2>::NW, NL = GeoK<K2>::NL;
@@ -200,13 +226,13 @@ __device__ __forceinline__ void run_tiles(const uint32_t* __restrict__ base, siz
     lane_origin<K2>(lane, i0, off0);
     uint32_t cur[8][NL], nxt[8][NL];
 #pragma unroll
-    for (int j = 0; j < 8; ++j) tile_load<K2>(base + j * NW, i0, cur[j]);
+    for (int j = 0; j < 8; ++j) tile_load<K2, EF>(base + j * NW, i0, cur[j]);
 #pragma unroll 1
     for (int kt = 0; kt < nkt; ++kt) {
         if (kt + 1 < nkt) {
             const uint32_t* row = base + (size_t)(kt + 1) * stride_k;
 #pragma unroll
-            for (int j = 0; j < 8; ++j) tile_load<K2>(row + j * NW, i0, nxt[j]);
+            for (int j = 0; j < 8; ++j) tile_load<K2, EF>(row + j * NW, i0, nxt[j]);
         }
         uint32_t b0, b1;
         getb(kt, b0, b1);
@@ -223,21 +249,21 @@ __device__ __forceinline__ void run_tiles(const uint32_t* __restrict__ base, siz
     }
 }
 
-template <class GetB>
+template <bool EF = false, class GetB>
 __device__ __forceinline__ bool run_tiles_bits(int k2, const uint32_t* base, size_t stride_k, int nkt, int lane,
                                                float (&acc)[8][4], GetB getb) {
     switch (k2) {
-        case 2: run_tiles<2>(base, stride_k, nkt, lane, acc, getb); return true;
-        case 3: run_tiles<3>(base, stride_k, nkt, lane, acc, getb); return true;
-        case 4: run_tiles<4>(base, stride_k, nkt, lane, acc, getb); return true;
-        case 5: run_tiles<5>(base, stride_k, nkt, lane, acc, getb); return true;
-        case 6: run_tiles<6>(base, stride_k, nkt, lane, acc, getb); return true;
-        case 7: run_tiles<7>(base, stride_k, nkt, lane, acc, getb); return true;
-        case 8: run_tiles<8>(base, stride_k, nkt, lane, acc, getb); return true;
-        case 10: run_tiles<10>(base, stride_k, nkt, lane, acc, getb); return true;
-        case 12: run_tiles<12>(base, stride_k, nkt, lane, acc, getb); return true;
-        case 14: run_tiles<14>(base, stride_k, nkt, lane, acc, getb); return true;
-        case 16: run_tiles<16>(base, stride_k, nkt, lane, acc, getb); return true;
+        case 2: run_tiles<2, EF>(base, stride_k, nkt, lane, acc, getb); return true;
+        case 3: run_tiles<3, EF>(base, stride_k, nkt, lane, acc, getb); return true;
+        case 4: run_tiles<4, EF>(base, stride_k, nkt, lane, acc, getb); return true;
+        case 5: run_tiles<5, EF>(base, stride_k, nkt, lane, acc, getb); return true;
+        case 6: run_tiles<6, EF>(base, stride_k, nkt, lane, acc, getb); return true;
+        case 7: run_tiles<7, EF>(base, stride_k, nkt, lane, acc, getb); return true;
+        case 8: run_tiles<8, EF>(base, stride_k, nkt, lane, acc, getb); return true;
+        case 10: run_tiles<10, EF>(base, stride_k, nkt, lane, acc, getb); return true;
+        case 12: run_tiles<12, EF>(base, stride_k, nkt, lane, acc, getb); return true;
+        case 14: run_tiles<14, EF>(base, stride_k, nkt, lane, acc, getb); return true;
+        case 16: run_tiles<16, EF>(base, stride_k, nkt, lane, acc, getb); return true;
         default: return false;
     }
 }
@@ -410,6 +436,216 @@ __global__ void __launch_bounds__(ROUTE_THREADS) route_kernel(const void* __rest
         r.hdr[2] = T;
         r.hdr[3] = KT;
     }
+}
+
+// Fast single-warp router for T == 1, single-GPU (own == nullptr), NE <= 256: zero __syncthreads, zero O(E^2) scans,
+// 8 logits/lane, single expf pass. Identical tie-breaks and IEEE fp32 softmax reduction order as route_kernel.
+__global__ void __launch_bounds__(32) route_kernel_t1_256(const void* __restrict__ logits, int logits_f32,
+                                                          const __nv_bfloat16* __restrict__ shared_gate,
+                                                          void* route_base, int emax, int NE, int K) {
+    gbp_pdl::pdl_wait();
+    const int lane = threadIdx.x;
+    const int KT = K + (shared_gate ? 1 : 0);
+    Route r = route_view(route_base, emax);
+    float l[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int e = lane + 32 * i;
+        l[i] = e < NE ? route_logit(logits, logits_f32, (size_t)e) : -INFINITY;
+    }
+    __shared__ float s_vk[16];
+    __shared__ int s_ik[17];
+    __shared__ float s_wt[17];
+    float top_v = 0.f;
+    for (int k = 0; k < K; ++k) {
+        float bv = -INFINITY;
+        int bi = 0x7fffffff;
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+            if (l[i] > bv) { bv = l[i]; bi = lane + 32 * i; }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+            if (lane + 32 * i == bi) l[i] = -INFINITY;
+        if (k == 0) top_v = bv;
+        if (lane == 0) { s_vk[k] = bv; s_ik[k] = bi; }
+    }
+    __syncwarp();
+    if (lane == 0) {
+        float ek[16];
+        float sum = 0.f;
+        for (int k = 0; k < K; ++k) {
+            ek[k] = expf(s_vk[k] - top_v);
+            sum += ek[k];
+        }
+        const float inv = 1.f / sum;
+        for (int k = 0; k < K; ++k) s_wt[k] = ek[k] * inv;
+        if (shared_gate) {
+            s_ik[K] = NE;
+            s_wt[K] = 1.f / (1.f + expf(-__bfloat162float(shared_gate[0])));
+        }
+        r.hdr[0] = KT;
+        r.hdr[1] = KT;
+        r.hdr[2] = 1;
+        r.hdr[3] = KT;
+    }
+    __syncwarp();
+    if (lane < KT) {
+        r.g_exp[lane] = s_ik[lane];
+        r.g_ntok[lane] = 1;
+        r.g_off[lane] = lane;
+        r.s_tok[lane] = 0;
+        r.s_w[lane] = s_wt[lane];
+        r.e_slot[lane] = lane;
+    }
+    gbp_pdl::pdl_trigger();
+}
+
+template <int MAX_I>
+__global__ void __launch_bounds__(ROUTE_THREADS) route_kernel_t(const void* __restrict__ logits, int logits_f32,
+                                                                const __nv_bfloat16* __restrict__ shared_gate,
+                                                                const int* __restrict__ own, void* route_base, int emax,
+                                                                int T, int NE, int K) {
+    gbp_pdl::pdl_wait();
+    __shared__ int s_exp[ROUTE_EMAX];
+    __shared__ float s_wt[ROUTE_EMAX];
+    __shared__ int s_rank[ROUTE_EMAX];
+    __shared__ int s_gid[ROUTE_EMAX];
+    __shared__ int s_ntok[ROUTE_EMAX];
+    __shared__ int s_goff[ROUTE_EMAX];
+    // per-warp top-k scratch (the winners every lane of the warp agree on): in shared memory so the dynamic `k`
+    // indexing of the winners never touches the local/stack memory (STACK: 0)
+    __shared__ float s_vk[ROUTE_THREADS / 32][16];
+    __shared__ int s_ik[ROUTE_THREADS / 32][16];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nwarp = blockDim.x >> 5;
+    const int KT = K + (shared_gate ? 1 : 0);
+    const int E = T * KT;
+    Route r = route_view(route_base, emax);
+
+    // 1. top-k a token, one warp a token. NE <= 32 * MAX_I: lane holds experts lane + 32 i.
+    for (int tok = warp; tok < T; tok += nwarp) {
+        float l[MAX_I];
+#pragma unroll
+        for (int i = 0; i < MAX_I; ++i) {
+            const int e = lane + 32 * i;
+            l[i] = e < NE ? route_logit(logits, logits_f32, (size_t)tok * NE + e) : -INFINITY;
+        }
+        float* vk = s_vk[warp];
+        int* ik = s_ik[warp];
+        float top_v = 0.f;
+        for (int k = 0; k < K; ++k) {
+            float bv = -INFINITY;
+            int bi = 0x7fffffff;
+#pragma unroll
+            for (int i = 0; i < MAX_I; ++i)
+                if (l[i] > bv) { bv = l[i]; bi = lane + 32 * i; }
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+                const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+            }
+#pragma unroll
+            for (int i = 0; i < MAX_I; ++i)
+                if (lane + 32 * i == bi) l[i] = -INFINITY;
+            if (k == 0) top_v = bv;
+            if (lane == 0) { vk[k] = bv; ik[k] = bi; }
+        }
+        if (lane == 0) {
+            float ek[16];
+            float sum = 0.f;
+            for (int k = 0; k < K; ++k) {
+                ek[k] = expf(vk[k] - top_v);
+                sum += ek[k];
+            }
+            const float inv = 1.f / sum;
+            for (int k = 0; k < K; ++k) {
+                s_exp[tok * KT + k] = ik[k];
+                s_wt[tok * KT + k] = ek[k] * inv;
+            }
+            if (shared_gate) {
+                s_exp[tok * KT + K] = NE;
+                s_wt[tok * KT + K] = 1.f / (1.f + expf(-__bfloat162float(shared_gate[tok])));
+            }
+        }
+    }
+    __syncthreads();
+
+    // 2. rank of every entry among the entries of its expert (entries are token-major, so tokens ascend in a group).
+    // The unfilled local-TP path compacts unowned selections out here, so every active CTA warp gets owned work.
+    for (int i = tid; i < E; i += blockDim.x) {
+        const int e = s_exp[i];
+        if (own && !own[e]) {
+            r.e_slot[i] = -1;
+            s_rank[i] = -1;
+            continue;
+        }
+        int rank = 0;
+        for (int j = 0; j < i; ++j) rank += (!own || own[s_exp[j]]) && s_exp[j] == e;
+        s_rank[i] = rank;
+    }
+    __syncthreads();
+    // 3. group leaders (rank % 8 == 0) get ids in entry order; their size; then offsets in group order
+    for (int i = tid; i < E; i += blockDim.x) {
+        if (s_rank[i] >= 0 && s_rank[i] % GT == 0) {
+            int gid = 0;
+            for (int j = 0; j < i; ++j) gid += s_rank[j] >= 0 && (s_rank[j] % GT) == 0;
+            const int e = s_exp[i];
+            int n = 0;
+            for (int j = i; j < E; ++j)
+                n += s_rank[j] >= 0 && s_exp[j] == e && s_rank[j] >= s_rank[i] && s_rank[j] < s_rank[i] + GT;
+            s_gid[i] = gid;
+            s_ntok[gid] = n;
+        }
+    }
+    __syncthreads();
+    for (int i = tid; i < E; i += blockDim.x) {
+        if (s_rank[i] >= 0 && s_rank[i] % GT == 0) {
+            const int gid = s_gid[i];
+            int off = 0;
+            for (int q = 0; q < gid; ++q) off += s_ntok[q];
+            s_goff[gid] = off;
+        }
+    }
+    __syncthreads();
+    // 4. every entry: its group (the leader with the same expert and chunk), slot = group offset + rank % 8
+    for (int i = tid; i < E; i += blockDim.x) {
+        const int e = s_exp[i], rk = s_rank[i];
+        if (rk < 0) continue;
+        int lead = i;
+        if (rk % GT) {
+            const int want = rk - rk % GT;
+            for (int j = 0; j < i; ++j)
+                if (s_exp[j] == e && s_rank[j] == want) { lead = j; break; }
+        }
+        const int gid = s_gid[lead];
+        const int slot = s_goff[gid] + rk % GT;
+        r.s_tok[slot] = i / KT;
+        r.s_w[slot] = s_wt[i];
+        r.e_slot[i] = slot;
+        if (lead == i) {
+            r.g_exp[gid] = e;
+            r.g_ntok[gid] = s_ntok[gid];
+            r.g_off[gid] = s_goff[gid];
+        }
+    }
+    if (tid == 0) {
+        int U = 0, V = 0;
+        for (int i = 0; i < E; ++i) {
+            U += s_rank[i] >= 0 && (s_rank[i] % GT) == 0;
+            V += s_rank[i] >= 0;
+        }
+        r.hdr[0] = U;
+        r.hdr[1] = V;
+        r.hdr[2] = T;
+        r.hdr[3] = KT;
+    }
+    gbp_pdl::pdl_trigger();
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -634,6 +870,233 @@ __global__ void __launch_bounds__(ROUTE_THREADS) route_group_kernel(const void* 
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// Kernel 1c: spill route. route_kernel (softmax, group = 0) and route_group_kernel (group-limited noaux_tc, group = 1),
+// with their six per-entry scratch arrays in global memory: the workspace's spill region (6 * emax words) in place of
+// the ROUTE_EMAX-sized __shared__ arrays. fmoe_run launches it only when T * (top_k + shared) > ROUTE_EMAX, so every shape
+// at or below ROUTE_EMAX still runs the shared-memory kernels above, unchanged. The routing arithmetic is the same; only
+// where the scratch lives differs. One block, as before. Every entry is written before it is read, so the region is never
+// zeroed.
+// ---------------------------------------------------------------------------------------------------------------
+__global__ void __launch_bounds__(ROUTE_THREADS) route_spill_kernel(const void* __restrict__ logits, int logits_f32,
+                                                                    const __nv_bfloat16* __restrict__ shared_gate,
+                                                                    const float* __restrict__ expert_bias, float scale,
+                                                                    const int* __restrict__ own, void* route_base, int emax,
+                                                                    int T, int NE, int K, int n_group, int topk_group,
+                                                                    int group, int* spill) {
+    // per-warp scratch in shared memory (fixed size: K <= 16, one warp a token)
+    __shared__ float s_suk[ROUTE_THREADS / 32][16];
+    __shared__ int s_ik[ROUTE_THREADS / 32][16];
+    __shared__ float s_gs[ROUTE_THREADS / 32][8];
+    // per-entry scratch in the spill region: each array is emax words long (E <= emax since T <= max_tokens)
+    int* s_exp = spill;
+    float* s_wt = reinterpret_cast<float*>(spill + emax);
+    int* s_rank = spill + 2 * emax;
+    int* s_gid = spill + 3 * emax;
+    int* s_ntok = spill + 4 * emax;
+    int* s_goff = spill + 5 * emax;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nwarp = blockDim.x >> 5;
+    const int KT = K + (shared_gate ? 1 : 0);
+    const int E = T * KT;
+    Route r = route_view(route_base, emax);
+
+    // 1. top-k a token, one warp a token: the softmax router, or the group-limited noaux_tc router
+    if (!group) {
+        for (int tok = warp; tok < T; tok += nwarp) {
+            float l[16];
+    #pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                const int e = lane + 32 * i;
+                l[i] = e < NE ? route_logit(logits, logits_f32, (size_t)tok * NE + e) : -INFINITY;
+            }
+            float* vk = s_suk[warp];
+            int* ik = s_ik[warp];
+            float top_v = 0.f;
+            for (int k = 0; k < K; ++k) {
+                float bv = -INFINITY;
+                int bi = 0x7fffffff;
+    #pragma unroll
+                for (int i = 0; i < 16; ++i)
+                    if (l[i] > bv) { bv = l[i]; bi = lane + 32 * i; }
+    #pragma unroll
+                for (int o = 16; o > 0; o >>= 1) {
+                    const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+                    const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+                    if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+                }
+    #pragma unroll
+                for (int i = 0; i < 16; ++i)
+                    if (lane + 32 * i == bi) l[i] = -INFINITY;
+                if (k == 0) top_v = bv;
+                if (lane == 0) { vk[k] = bv; ik[k] = bi; }
+            }
+            if (lane == 0) {
+                float sum = 0.f;
+                for (int k = 0; k < K; ++k) sum += expf(vk[k] - top_v);
+                const float inv = 1.f / sum;
+                for (int k = 0; k < K; ++k) {
+                    s_exp[tok * KT + k] = ik[k];
+                    s_wt[tok * KT + k] = expf(vk[k] - top_v) * inv;
+                }
+                if (shared_gate) {
+                    s_exp[tok * KT + K] = NE;
+                    s_wt[tok * KT + K] = 1.f / (1.f + expf(-__bfloat162float(shared_gate[tok])));
+                }
+            }
+        }
+    } else {
+        for (int tok = warp; tok < T; tok += nwarp) {
+            float* suk = s_suk[warp];
+            int* ik = s_ik[warp];
+            float* gs = s_gs[warp];
+    #pragma unroll
+            for (int g = 0; g < 8; ++g) {
+                const int e0 = 64 * g + lane, e1 = e0 + 32;
+                const float lg0 = e0 < NE ? route_logit(logits, logits_f32, (size_t)tok * NE + e0) : -INFINITY;
+                const float lg1 = e1 < NE ? route_logit(logits, logits_f32, (size_t)tok * NE + e1) : -INFINITY;
+                const float su0 = e0 < NE ? 1.0f / (1.0f + expf(-lg0)) : -INFINITY;
+                const float su1 = e1 < NE ? 1.0f / (1.0f + expf(-lg1)) : -INFINITY;
+                const float sb0 = e0 < NE ? su0 + expert_bias[e0] : -INFINITY;
+                const float sb1 = e1 < NE ? su1 + expert_bias[e1] : -INFINITY;
+                float a, b;
+                g2(sb0, sb1, a, b);
+                g_butterfly(a, b);
+                gs[g] = a + b;
+            }
+            // the topk_group groups by (score DESC, index ASC)
+            uint32_t sel = 0u;  // bit g: group g selected (register state)
+            for (int q = 0; q < topk_group; ++q) {
+                float bv = -INFINITY;
+                int bg = 0x7fffffff;
+    #pragma unroll
+                for (int g = 0; g < 8; ++g)
+                    if (!(sel & (1u << g)) && (gs[g] > bv || (gs[g] == bv && g < bg))) {
+                        bv = gs[g];
+                        bg = g;
+                    }
+                if (bg >= 8) bg = q;  // NaN-safe: never select a bogus group
+                sel |= 1u << bg;
+            }
+            // top-k across the full expert set, only the selected groups' experts
+            uint32_t excl = 0u;  // bit i: expert lane + 32i already picked (per-lane register state)
+            for (int k = 0; k < K; ++k) {
+            float bv = -INFINITY;
+            float bsu = -INFINITY;
+            int bi = 0x7fffffff;
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                if (excl & (1u << i)) continue;
+                const int e = lane + 32 * i;
+                if (e >= NE || !(sel & (1u << group_of(e)))) continue;
+                const float lg = route_logit(logits, logits_f32, (size_t)tok * NE + e);
+                const float su = 1.0f / (1.0f + expf(-lg));
+                const float sb = su + expert_bias[e];
+                if (sb > bv) { bv = sb; bsu = su; bi = e; }
+            }
+    #pragma unroll
+                for (int o = 16; o > 0; o >>= 1) {
+                    const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+                    const float osu = __shfl_xor_sync(0xffffffffu, bsu, o);
+                    const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+                    if (ov > bv || (ov == bv && oi < bi)) {
+                        bv = ov;
+                        bsu = osu;
+                        bi = oi;
+                    }
+                }
+                // exclude the picked expert on the lane that owns it (bi is warp-uniform after the reduction)
+                if ((bi & 31) == lane && bi < NE) excl |= 1u << (bi >> 5);
+                if (bi >= NE) bi = k;  // NaN-safe: keep a valid expert id
+                if (lane == 0) { suk[k] = bsu; ik[k] = bi; }
+            }
+            if (lane == 0) {
+                float sum = 0.f;
+                for (int k = 0; k < K; ++k) sum += suk[k];  // the selected entries' unbiased sigmoid scores
+                const float inv = 1.f / (sum + 1e-20f);
+                for (int k = 0; k < K; ++k) {
+                    s_exp[tok * KT + k] = ik[k];
+                    s_wt[tok * KT + k] = suk[k] * inv * scale;
+                }
+                if (shared_gate) {
+                    s_exp[tok * KT + K] = NE;
+                    s_wt[tok * KT + K] = 1.f / (1.f + expf(-__bfloat162float(shared_gate[tok])));
+                }
+            }
+        }
+    }
+    __syncthreads();
+    // 2. rank of every entry among the entries of its expert (entries are token-major, so tokens ascend in a group).
+    // The unfilled local-TP path compacts unowned selections out here, so every active CTA warp gets owned work.
+    for (int i = tid; i < E; i += blockDim.x) {
+        const int e = s_exp[i];
+        if (own && !own[e]) {
+            r.e_slot[i] = -1;
+            s_rank[i] = -1;
+            continue;
+        }
+        int rank = 0;
+        for (int j = 0; j < i; ++j) rank += (!own || own[s_exp[j]]) && s_exp[j] == e;
+        s_rank[i] = rank;
+    }
+    __syncthreads();
+    // 3. group leaders (rank % 8 == 0) get ids in entry order; their size; then offsets in group order
+    for (int i = tid; i < E; i += blockDim.x) {
+        if (s_rank[i] >= 0 && s_rank[i] % GT == 0) {
+            int gid = 0;
+            for (int j = 0; j < i; ++j) gid += s_rank[j] >= 0 && (s_rank[j] % GT) == 0;
+            const int e = s_exp[i];
+            int n = 0;
+            for (int j = i; j < E; ++j)
+                n += s_rank[j] >= 0 && s_exp[j] == e && s_rank[j] >= s_rank[i] && s_rank[j] < s_rank[i] + GT;
+            s_gid[i] = gid;
+            s_ntok[gid] = n;
+        }
+    }
+    __syncthreads();
+    for (int i = tid; i < E; i += blockDim.x) {
+        if (s_rank[i] >= 0 && s_rank[i] % GT == 0) {
+            const int gid = s_gid[i];
+            int off = 0;
+            for (int q = 0; q < gid; ++q) off += s_ntok[q];
+            s_goff[gid] = off;
+        }
+    }
+    __syncthreads();
+    // 4. every entry: its group (the leader with the same expert and chunk), slot = group offset + rank % 8
+    for (int i = tid; i < E; i += blockDim.x) {
+        const int e = s_exp[i], rk = s_rank[i];
+        if (rk < 0) continue;
+        int lead = i;
+        if (rk % GT) {
+            const int want = rk - rk % GT;
+            for (int j = 0; j < i; ++j)
+                if (s_exp[j] == e && s_rank[j] == want) { lead = j; break; }
+        }
+        const int gid = s_gid[lead];
+        const int slot = s_goff[gid] + rk % GT;
+        r.s_tok[slot] = i / KT;
+        r.s_w[slot] = s_wt[i];
+        r.e_slot[i] = slot;
+        if (lead == i) {
+            r.g_exp[gid] = e;
+            r.g_ntok[gid] = s_ntok[gid];
+            r.g_off[gid] = s_goff[gid];
+        }
+    }
+    if (tid == 0) {
+        int U = 0, V = 0;
+        for (int i = 0; i < E; ++i) {
+            U += s_rank[i] >= 0 && (s_rank[i] % GT) == 0;
+            V += s_rank[i] >= 0;
+        }
+        r.hdr[0] = U;
+        r.hdr[1] = V;
+        r.hdr[2] = T;
+        r.hdr[3] = KT;
+    }
+}
+
+
+// ---------------------------------------------------------------------------------------------------------------
 // Kernel 2: gate + up (+ SwiGLU, + rotation into the down layer's input space)
 // part:  [emax][2][KC][I] fp32,   cnt: [emax][I / 128] int (zero at rest),   xd: [emax][I] fp16 (rotated for down)
 // ---------------------------------------------------------------------------------------------------------------
@@ -773,6 +1236,124 @@ __global__ void __launch_bounds__(WARPS * 32, 4) gate_up_kernel(GateUpArgs a) {
     if (lane == 0) a.cnt[grp * NB + nb] = 0;
 }
 
+// Qwen4-35B-A3B legacy split-K gate/up (qwen4 path only): PDL, evict-first loads, xrows-row staging.
+__global__ void __launch_bounds__(WARPS * 32, 4) gate_up_kernel_q4(GateUpArgs a) {
+    gbp_pdl::pdl_wait();
+    extern __shared__ __align__(16) half smem_x[];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const Route r = route_view(const_cast<void*>(a.route), a.emax);
+    const int NB = a.I >> 7;
+    const int jobs = 2 * NB * a.KC;
+    const int job = blockIdx.x * WARPS + warp;
+    const int grp = job / jobs;
+    if (grp >= r.hdr[0]) return;
+    int q = job - grp * jobs;
+    const int kc = q % a.KC;
+    q /= a.KC;
+    const int nb = q % NB;
+    const int mat = q / NB;  // 0 gate, 1 up
+
+    const int e = r.g_exp[grp], ntok = r.g_ntok[grp], off = r.g_off[grp];
+    if (a.own && !a.own[e]) return;
+    const float limit = (e == a.ne) ? a.shared_limit : a.routed_limit;
+    const int bits = a.ktab[e * 3 + mat];
+    const uint32_t* T = reinterpret_cast<const uint32_t*>(mat ? a.uT[e] : a.gT[e]);
+    const half* su = reinterpret_cast<const half*>(mat ? a.uSu[e] : a.gSu[e]);
+
+    const int kblocks = (a.H >> 7) / a.KC;  // 128-wide k blocks this warp covers
+    const int kb0 = kc * kblocks;
+    const int xstride = kblocks * 128 + 8;  // +8 halves: conflict-free B fragment reads
+    const int xrows = a.xrows > 0 ? a.xrows : GT;
+    half* xs = smem_x + warp * xrows * xstride;
+
+    // stage only this group's `ntok` tokens rotated by this matrix's suh (zero dead-row stores for T < GT)
+    for (int c = 0; c < ntok; ++c) {
+        const int tok = r.s_tok[off + c];
+        for (int b = 0; b < kblocks; ++b) {
+            float v[4], s[4];
+            const int k = (kb0 + b) * 128 + 4 * lane;
+            ld_bf16x4(a.x + (size_t)tok * a.H + k, v);
+            ld_f16x4(su + k, s);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) v[i] *= s[i];
+            had128(v, lane);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) v[i] *= RS128;
+            st_f16x4(xs + c * xstride + b * 128 + 4 * lane, v);
+        }
+    }
+    __syncwarp();
+
+    const int g = lane >> 2, t = lane & 3;
+    const size_t tw = 4 * (size_t)bits;  // K2 words a tile (4 * K2)
+    const size_t stride_k = (size_t)(a.I >> 4) * tw;
+    const uint32_t* base = T + (size_t)(kb0 * 8) * stride_k + (size_t)nb * 8 * tw;
+    const bool valid_g = g < ntok;
+    const half* xrow = xs + (valid_g ? g : 0) * xstride + 2 * t;
+    auto getb = [&](int kt, uint32_t& b0, uint32_t& b1) {
+        b0 = valid_g ? *reinterpret_cast<const uint32_t*>(xrow + kt * 16) : 0u;
+        b1 = valid_g ? *reinterpret_cast<const uint32_t*>(xrow + kt * 16 + 8) : 0u;
+    };
+    float acc[8][4];
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+#pragma unroll
+        for (int c = 0; c < 4; ++c) acc[j][c] = 0.f;
+    run_tiles_bits<true>(bits, base, stride_k, kblocks * 8, lane, acc, getb);
+
+    const size_t pstride_mat = (size_t)a.KC * a.I;
+    store_partials(acc, lane, ntok, [&](int c) {
+        return a.part + ((size_t)(off + c) * 2 + mat) * pstride_mat + (size_t)kc * a.I + nb * 128;
+    });
+    __threadfence();
+    int last = 0;
+    if (lane == 0) last = atomicAdd(a.cnt + grp * NB + nb, 1) == 2 * a.KC - 1;
+    last = __shfl_sync(0xffffffffu, last, 0);
+    if (!last) return;
+    __threadfence();
+
+    // finish column block nb of every token of the group
+    const half* gsv = reinterpret_cast<const half*>(a.gSv[e]);
+    const half* usv = reinterpret_cast<const half*>(a.uSv[e]);
+    const half* dsu = reinterpret_cast<const half*>(a.dSu[e]);
+    const int col = nb * 128 + 4 * lane;
+    float sg[4], sv[4], sd[4];
+    ld_f16x4(gsv + col, sg);
+    ld_f16x4(usv + col, sv);
+    ld_f16x4(dsu + col, sd);
+    for (int c = 0; c < ntok; ++c) {
+        const int slot = off + c;
+        const float* pg = a.part + ((size_t)slot * 2 + 0) * pstride_mat + col;
+        const float* pu = a.part + ((size_t)slot * 2 + 1) * pstride_mat + col;
+        float vg[4] = {0.f, 0.f, 0.f, 0.f}, vu[4] = {0.f, 0.f, 0.f, 0.f};
+        for (int k = 0; k < a.KC; ++k) {
+            const float4 x0 = ldcg4(pg + (size_t)k * a.I);
+            const float4 x1 = ldcg4(pu + (size_t)k * a.I);
+            vg[0] += x0.x; vg[1] += x0.y; vg[2] += x0.z; vg[3] += x0.w;
+            vu[0] += x1.x; vu[1] += x1.y; vu[2] += x1.z; vu[3] += x1.w;
+        }
+        had128(vg, lane);
+        had128(vu, lane);
+        float act[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float gv = vg[i] * RS128 * sg[i];
+            float uv = vu[i] * RS128 * sv[i];
+            if (limit > 0.0f) {
+                gv = fminf(gv, limit);
+                uv = fmaxf(-limit, fminf(uv, limit));
+            }
+            act[i] = gv / (1.f + __expf(-gv)) * uv * sd[i];
+        }
+        had128(act, lane);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) act[i] *= RS128;
+        st_f16x4(a.xd + (size_t)slot * a.I + col, act);
+    }
+    if (lane == 0) a.cnt[grp * NB + nb] = 0;
+    gbp_pdl::pdl_trigger();
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Kernel 3: down (+ per-expert finish, + top-k combine per token)
 // partd: [emax][I / 128][H] fp32, y: [emax][H] fp32, cntd: [emax][H / 128], cntc: [H / 128]
@@ -795,7 +1376,107 @@ struct DownArgs {
     const int* own;
     int pairs;
     int fill_unowned;
+    // token rows staged a warp by down_kernel_smem only: min(T, GT) (down_kernel does not read it)
+    int xrows;
 };
+
+// In-CTA shared-memory K-reduction for down_proj when KCD == I / 128 == 4 (I = 512, Qwen4-35B-A3B).
+// One 4-warp CTA owns all 4 K-chunks of one (grp, nb): eliminates global `partd` writes, global `cntd` atomics,
+// two __threadfence() barriers, and 4x __ldcg global re-reads, and parallelizes finish + combine across all 4 warps.
+// Sums k = 0..KCD-1 in exact ascending order, producing identical bits to down_kernel.
+template <int KCD>
+__global__ void __launch_bounds__(KCD * 32, 4) down_kernel_smem(DownArgs a) {
+    gbp_pdl::pdl_wait();
+    extern __shared__ __align__(16) float s_part[];  // [KCD][xrows][132] fp32
+    __shared__ int s_lastc;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const Route r = route_view(const_cast<void*>(a.route), a.emax);
+    const int NBD = a.H >> 7;
+    const int grp = blockIdx.x / NBD;
+    const int U = r.hdr[0];
+    if (grp >= U) return;
+    const int nb = blockIdx.x - grp * NBD;
+    const int kc = warp;
+    const int e = r.g_exp[grp], ntok = r.g_ntok[grp], off = r.g_off[grp];
+    const int bits = a.ktab[e * 3 + 2];
+    const uint32_t* T = reinterpret_cast<const uint32_t*>(a.dT[e]);
+    const int g = lane >> 2, t = lane & 3;
+
+    uint32_t bx[8][2];
+    {
+        const int c = g < ntok ? g : 0;
+        const half* src = a.xd + (size_t)(off + c) * a.I + kc * 128 + 2 * t;
+#pragma unroll
+        for (int kt = 0; kt < 8; ++kt) {
+            bx[kt][0] = g < ntok ? __ldcg(reinterpret_cast<const unsigned int*>(src + kt * 16)) : 0u;
+            bx[kt][1] = g < ntok ? __ldcg(reinterpret_cast<const unsigned int*>(src + kt * 16 + 8)) : 0u;
+        }
+    }
+    const size_t tw = 4 * (size_t)bits;
+    const size_t stride_k = (size_t)(a.H >> 4) * tw;
+    const uint32_t* base = T + (size_t)(kc * 8) * stride_k + (size_t)nb * 8 * tw;
+    auto getb = [&](int kt, uint32_t& b0, uint32_t& b1) {
+        uint32_t x0 = bx[0][0], x1 = bx[0][1];
+#pragma unroll
+        for (int i = 1; i < 8; ++i)
+            if (kt == i) { x0 = bx[i][0]; x1 = bx[i][1]; }
+        b0 = x0;
+        b1 = x1;
+    };
+    float acc[8][4];
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+#pragma unroll
+        for (int c = 0; c < 4; ++c) acc[j][c] = 0.f;
+    run_tiles_bits<true>(bits, base, stride_k, 8, lane, acc, getb);
+
+    constexpr int PSTRIDE = 132;
+    const int xrows = a.xrows;
+    store_partials(acc, lane, ntok, [&](int c) {
+        return s_part + ((size_t)kc * xrows + c) * PSTRIDE;
+    });
+    __syncthreads();
+
+    const half* dsv = reinterpret_cast<const half*>(a.dSv[e]);
+    const int col = nb * 128 + 4 * lane;
+    float sv[4];
+    ld_f16x4(dsv + col, sv);
+    for (int c = warp; c < ntok; c += KCD) {
+        const int slot = off + c;
+        float v[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int k = 0; k < KCD; ++k) {
+            const float* p = s_part + ((size_t)k * xrows + c) * PSTRIDE + 4 * lane;
+            v[0] += p[0]; v[1] += p[1]; v[2] += p[2]; v[3] += p[3];
+        }
+        had128(v, lane);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] *= RS128 * sv[i];
+        *reinterpret_cast<float4*>(a.y + (size_t)slot * a.H + col) = make_float4(v[0], v[1], v[2], v[3]);
+    }
+    if (a.pairs) return;
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) s_lastc = (atomicAdd(a.cntc + nb, 1) == U - 1);
+    __syncthreads();
+    if (!s_lastc) return;
+    __threadfence();
+
+    const int Tn = r.hdr[2], KT = r.hdr[3];
+    for (int tok = warp; tok < Tn; tok += KCD) {
+        float v[4] = {0.f, 0.f, 0.f, 0.f};
+        for (int k = 0; k < KT; ++k) {
+            const int slot = r.e_slot[tok * KT + k];
+            const float w = r.s_w[slot];
+            const float4 x = ldcg4(a.y + (size_t)slot * a.H + col);
+            v[0] += w * x.x; v[1] += w * x.y; v[2] += w * x.z; v[3] += w * x.w;
+        }
+        st_bf16x4(a.out + (size_t)tok * a.H + col, v);
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) a.cntc[nb] = 0;
+    gbp_pdl::pdl_trigger();
+}
 
 __global__ void __launch_bounds__(WARPS * 32, 4) down_kernel(DownArgs a) {
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -1087,6 +1768,152 @@ __global__ void __launch_bounds__(NKC * 32, ROWS ? 2 : 0) gate_up_kernel_smem(Ga
 #pragma unroll
             for (int c = 0; c < 4; ++c) acc[j][c] = 0.f;
         run_tiles_bits(bits, base, stride_k, kblocks * 8, lane, acc, getb);
+        // every warp stages its up partials into the same rows (the gate rows are consumed above)
+        store_partials(acc, lane, ntok, [&](int c) { return s_part + warp * XR * 128 + c * 128; });
+        __syncthreads();
+        if (warp == 0) {
+            const half* gsv = reinterpret_cast<const half*>(a.gSv[e]);
+            const half* usv = reinterpret_cast<const half*>(a.uSv[e]);
+            const half* dsu = reinterpret_cast<const half*>(a.dSu[e]);
+            const int col = nb * 128 + 4 * lane;
+            float sg[4], sv[4], sd[4];
+            ld_f16x4(gsv + col, sg);
+            ld_f16x4(usv + col, sv);
+            ld_f16x4(dsu + col, sd);
+            for (int c = 0; c < ntok; ++c) {
+                const int slot = off + c;
+                float vu[4];
+                vu[0] = vu[1] = vu[2] = vu[3] = 0.f;
+                for (int k = 0; k < NKC; ++k) {
+                    const float4 x = *reinterpret_cast<const float4*>(s_part + k * XR * 128 + c * 128 + 4 * lane);
+                    vu[0] += x.x; vu[1] += x.y; vu[2] += x.z; vu[3] += x.w;
+                }
+                had128(vu, lane);
+                const float4 vg4 = *reinterpret_cast<const float4*>(s_part + NKC * XR * 128 + c * 128 + 4 * lane);
+                const float vg[4] = {vg4.x, vg4.y, vg4.z, vg4.w};
+                float act[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    float gv = vg[i] * RS128 * sg[i];
+                    float uv = vu[i] * RS128 * sv[i];
+                    if (limit > 0.0f) {
+                        gv = fminf(gv, limit);
+                        uv = fmaxf(-limit, fminf(uv, limit));
+                    }
+                    act[i] = gv / (1.f + __expf(-gv)) * uv * sd[i];
+                }
+                had128(act, lane);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) act[i] *= RS128;
+                st_f16x4(a.xd + (size_t)slot * a.I + col, act);
+            }
+        }
+    }
+}
+
+// Qwen4-35B-A3B fused smem gate/up (qwen4 path only): PDL and evict-first loads.
+template <int NKC, bool ROWS = false>
+__global__ void __launch_bounds__(NKC * 32, ROWS ? 2 : 0) gate_up_kernel_smem_q4(GateUpArgs a) {
+    gbp_pdl::pdl_wait();
+    extern __shared__ __align__(16) half smem_x[];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    if (warp >= NKC) return;
+    const Route r = route_view(const_cast<void*>(a.route), a.emax);
+    const int NB = a.I >> 7;
+    const int grp = blockIdx.x / NB;
+    const int nb = blockIdx.x % NB;
+    if (grp >= r.hdr[0]) return;
+    const int kc = warp;
+
+    const int e = r.g_exp[grp], ntok = r.g_ntok[grp], off = r.g_off[grp];
+    if (a.own && !a.own[e]) return;  // the whole block is this group's: every warp leaves together
+    const float limit = (e == a.ne) ? a.shared_limit : a.routed_limit;
+    const int kblocks = (a.H >> 7) / NKC;
+    const int kb0 = kc * kblocks;
+    const int xstride = kblocks * 128 + 8;  // +8 halves: conflict-free B fragment reads
+    const int XR = ROWS ? a.xrows : GT;     // token rows staged (and partial rows kept) a warp
+    half* xs = smem_x + warp * XR * xstride;
+    float* s_part = reinterpret_cast<float*>(smem_x + NKC * XR * xstride);
+
+    const int g = lane >> 2, t = lane & 3;
+    // stage the group's tokens rotated by this matrix's suh (same as the legacy kernel's staging loop)
+    auto stage = [&](const half* su) {
+        for (int c = 0; c < XR; ++c) {
+            for (int b = 0; b < kblocks; ++b) {
+                float v[4] = {0.f, 0.f, 0.f, 0.f};
+                if (c < ntok) {
+                    const int tok = r.s_tok[off + c];
+                    const int k = (kb0 + b) * 128 + 4 * lane;
+                    float s[4];
+                    ld_bf16x4(a.x + (size_t)tok * a.H + k, v);
+                    ld_f16x4(su + k, s);
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) v[i] *= s[i];
+                    had128(v, lane);
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) v[i] *= RS128;
+                }
+                st_f16x4(xs + c * xstride + b * 128 + 4 * lane, v);
+            }
+        }
+        __syncwarp();
+    };
+    auto getb = [&](int kt, uint32_t& b0, uint32_t& b1) {
+        const half* xrow = xs + (ROWS ? min(g, XR - 1) : g) * xstride + 2 * t;
+        b0 = *reinterpret_cast<const uint32_t*>(xrow + kt * 16);
+        b1 = *reinterpret_cast<const uint32_t*>(xrow + kt * 16 + 8);
+    };
+
+    // ---- gate phase: mma, stage partials, reduce in warp 0 ----
+    // `acc` is reused by the up phase below (the gate partials are consumed before the up mma overwrites it).
+    float acc[8][4];
+    {
+        const int bits = a.ktab[e * 3 + 0];
+        stage(reinterpret_cast<const half*>(a.gSu[e]));
+        const uint32_t* T = reinterpret_cast<const uint32_t*>(a.gT[e]);
+        const size_t tw = 4 * (size_t)bits;
+        const size_t stride_k = (size_t)(a.I >> 4) * tw;
+        const uint32_t* base = T + (size_t)(kb0 * 8) * stride_k + (size_t)nb * 8 * tw;
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+#pragma unroll
+            for (int c = 0; c < 4; ++c) acc[j][c] = 0.f;
+        run_tiles_bits<true>(bits, base, stride_k, kblocks * 8, lane, acc, getb);
+        // every warp (including warp 0) stages its gate partials; row warp = kc
+        store_partials(acc, lane, ntok, [&](int c) { return s_part + warp * XR * 128 + c * 128; });
+    }
+    __syncthreads();
+    if (warp == 0) {
+        const int col = nb * 128 + 4 * lane;
+        for (int c = 0; c < ntok; ++c) {
+            // gate sum in the exact legacy order: 0 + p0 + p1 + ... + p_{KC-1}
+            float vg[4];
+            vg[0] = vg[1] = vg[2] = vg[3] = 0.f;
+            for (int k = 0; k < NKC; ++k) {
+                const float4 x = *reinterpret_cast<const float4*>(s_part + k * XR * 128 + c * 128 + 4 * lane);
+                vg[0] += x.x; vg[1] += x.y; vg[2] += x.z; vg[3] += x.w;
+            }
+            had128(vg, lane);
+            // keep the merged gate vector in the spare shared row until the up phase's activation
+            *reinterpret_cast<float4*>(s_part + NKC * XR * 128 + c * 128 + 4 * lane) =
+                make_float4(vg[0], vg[1], vg[2], vg[3]);
+        }
+    }
+    __syncthreads();
+
+    // ---- up phase: mma, stage partials, reduce in warp 0, SwiGLU against the stored gate vector ----
+    {
+        const int bits = a.ktab[e * 3 + 1];
+        stage(reinterpret_cast<const half*>(a.uSu[e]));
+        const uint32_t* T = reinterpret_cast<const uint32_t*>(a.uT[e]);
+        const size_t tw = 4 * (size_t)bits;
+        const size_t stride_k = (size_t)(a.I >> 4) * tw;
+        const uint32_t* base = T + (size_t)(kb0 * 8) * stride_k + (size_t)nb * 8 * tw;
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+#pragma unroll
+            for (int c = 0; c < 4; ++c) acc[j][c] = 0.f;
+        run_tiles_bits<true>(bits, base, stride_k, kblocks * 8, lane, acc, getb);
         // every warp stages its up partials into the same rows (the gate rows are consumed above)
         store_partials(acc, lane, ntok, [&](int c) { return s_part + warp * XR * 128 + c * 128; });
         __syncthreads();
@@ -1843,7 +2670,7 @@ using namespace fmoe;
 
 // Workspace layout (bytes, each part 256-aligned): route | part | xd | partd | y | cnt | cntd | cntc
 struct FmoeWs {
-    char *route, *part, *xd, *partd, *y, *cnt, *cntd, *cntc;
+    char *route, *part, *xd, *partd, *y, *cnt, *cntd, *cntc, *spill;
     size_t total;
 };
 
@@ -1861,6 +2688,7 @@ static FmoeWs fmoe_layout(char* base, int emax, int H, int I, int KC) {
     w.cnt = take((size_t)emax * (I / 128) * 4);
     w.cntd = take((size_t)emax * (H / 128) * 4);
     w.cntc = take((size_t)(H / 128) * 4);
+    w.spill = take((size_t)6 * emax * 4);  // route_spill_kernel's scratch
     w.total = o;
     return w;
 }
@@ -1875,12 +2703,26 @@ GB_EXPORT size_t gb_fmoe_workspace_bytes(int max_tokens, int top_k, int H, int I
 // otherwise — Ling-3.1's router_dtype = fp32) and the shared expert gated by
 // sigmoid(shared_gate [T] bf16). Pointer tables hold NE + 1 entries (the shared expert last); ktab [NE + 1][3] holds
 // the EXL3 K2 (twice the bits, 2..16) of gate, up, down. T <= max_tokens of the workspace, T <= 64, NE <= 512,
-// top_k <= 16, H % 128 == 0, I % 128 == 0, (H/128) % KC == 0.
+// top_k <= 16, H % 128 == 0, I % 128 == 0, (H/128) % KC == 0. A route past ROUTE_EMAX entries (T * (top_k + 1) with the shared
+// expert) runs over the workspace's spill region (route_spill_kernel), not the shared-memory route kernels.
 // Routing: expert_bias == nullptr (or n_group < 2) selects the legacy top-k softmax (no bias, weight = softmax of the
 // logits, no scale); otherwise the group-limited noaux_tc router runs (sigmoid scores + expert_bias, top-2 per group,
 // topk_group groups of NE / n_group = 64 experts, weights = normalized unbiased sigmoid scores * scale).
 // SwiGLU clamps: routed_limit applies to the routed experts, shared_limit to the shared expert (entry NE); <= 0: none.
-// Test/debug hook: when 1, gb_fmoe_forward uses the legacy global-partial kernels (A/B bit-exactness tests).
+static bool fmoe_is_sm87() {
+    static int v = -1;
+    if (v < 0) {
+        int dev = 0, maj = 0, min = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
+        cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev);
+        v = (maj == 8 && min == 7) ? 1 : 0;
+    }
+    return v != 0;
+}
+
+// Test/debug hook (gb_fmoe_set_legacy): 0 auto; > 0 the legacy global-partial kernels; < 0 the fused smem gate/up on the
+// Qwen4 path (see fmoe_run). For every other caller any nonzero value selects the legacy kernels, as before.
 static int g_fmoe_legacy = 0;
 static int fmoe_run(const void* x, const void* logits, int logits_f32, const void* shared_gate, const uint64_t* gT,
                     const uint64_t* gSu, const uint64_t* gSv, const uint64_t* uT, const uint64_t* uSu,
@@ -1888,9 +2730,11 @@ static int fmoe_run(const void* x, const void* logits, int logits_f32, const voi
                     const int* ktab, void* out, int T, int NE, int top_k, int H, int I, int KC,
                     int max_tokens, void* ws, void* stream, const float* expert_bias, int n_group,
                     int topk_group, float routed_limit, float shared_limit, float routed_scaling, const int* own, int pairs,
-                    int fill_unowned, int row_staged = 0) {
-    if (T < 1 || T > 64 || T > max_tokens || NE > 512 || top_k > 16 || H % 128 || I % 128 || KC < 1 ||
-        (H / 128) % KC)
+                    int fill_unowned, int row_staged = 0, int qwen4 = 0) {
+    // refused before anything is launched: no workspace, a shape the kernels cannot take, or no routed experts or top-k.
+    // A route past ROUTE_EMAX entries is not refused: it spills to the workspace (route_spill_kernel, below).
+    if (!ws || T < 1 || T > 64 || T > max_tokens || NE < 1 || NE > 512 || top_k < 1 || top_k > 16 || H % 128 || I % 128 ||
+        KC < 1 || (H / 128) % KC)
         return (int)cudaErrorInvalidValue;
     const bool group = expert_bias != nullptr && n_group >= 2 && topk_group >= 1;
     if (group ? (NE % n_group != 0 || NE / n_group != 64 || topk_group > n_group)
@@ -1900,24 +2744,60 @@ static int fmoe_run(const void* x, const void* logits, int logits_f32, const voi
     const int emax = max_tokens * (top_k + 1);
     FmoeWs w = fmoe_layout(static_cast<char*>(ws), emax, H, I, KC);
     const int E = T * (top_k + (shared_gate ? 1 : 0));
+    // the spill region holds emax = max_tokens * (top_k + 1) entries: a route past that is refused before any launch
+    if (E > emax) return (int)cudaErrorInvalidValue;
+
+    // `qwen4` is set only by gb_fmoe_forward_row_staged_qwen4 (the Qwen4-35B-A3B caller). Every other caller takes the base
+    // router, gate/up and down launches, with no PDL attribute, exactly as before the Qwen4 fast paths. q4gu: the Qwen4
+    // gate/up and down kernels, which are for the Qwen4-35B-A3B shape only (KC 8, H 2048, I 512). The router fast paths
+    // are shape-generic.
+    const bool q4 = qwen4 != 0;
+    const bool q4gu = q4 && KC == 8 && H == 2048 && I == 512;
+    const bool pdl = q4 && pdl_moe();
 
     // Only the unfilled local combine may discard unowned selections: the all-reduce pairs path still needs their
     // original slots for the -0.0 fill. Grids below stay at the fixed E upper bound, preserving graph capture.
     const int* route_own = own && !fill_unowned ? own : nullptr;
-    if (group)
+    if (E > ROUTE_EMAX) {
+        // past the shared-memory capacity: the same routers over the workspace's spill region (route_spill_kernel)
+        route_spill_kernel<<<1, ROUTE_THREADS, 0, st>>>(logits, logits_f32, (const __nv_bfloat16*)shared_gate, expert_bias,
+                                                        routed_scaling, route_own, w.route, emax, T, NE, top_k, n_group,
+                                                        topk_group, group ? 1 : 0, reinterpret_cast<int*>(w.spill));
+    } else if (group)
         route_group_kernel<<<1, ROUTE_THREADS, 0, st>>>(logits, logits_f32, (const __nv_bfloat16*)shared_gate,
                                                         expert_bias, routed_scaling, route_own, w.route, emax, T, NE, top_k,
                                                         n_group, topk_group);
-    else
+    else if (!q4)
         route_kernel<<<1, ROUTE_THREADS, 0, st>>>(logits, logits_f32, (const __nv_bfloat16*)shared_gate, route_own,
                                                  w.route, emax, T, NE, top_k);
+    else {
+        int rc0 = 0;
+        if (T == 1 && !route_own && NE <= 256 && top_k <= 16) {
+            rc0 = gbp_pdl::launch_pdl(pdl, route_kernel_t1_256, dim3(1), dim3(32), 0, st, logits, logits_f32,
+                                      (const __nv_bfloat16*)shared_gate, w.route, emax, NE, top_k);
+        } else {
+            int rthreads = ((T + 3) / 4) * 128;
+            if (rthreads < 64) rthreads = 64;
+            if (rthreads > ROUTE_THREADS) rthreads = ROUTE_THREADS;
+            rc0 = (NE <= 256)
+                      ? gbp_pdl::launch_pdl(pdl, route_kernel_t<8>, dim3(1), dim3(rthreads), 0, st, logits, logits_f32,
+                                            (const __nv_bfloat16*)shared_gate, route_own, w.route, emax, T, NE, top_k)
+                      : gbp_pdl::launch_pdl(pdl, route_kernel_t<16>, dim3(1), dim3(rthreads), 0, st, logits, logits_f32,
+                                            (const __nv_bfloat16*)shared_gate, route_own, w.route, emax, T, NE, top_k);
+        }
+        if (rc0) return rc0;
+    }
     int rc = GB_CHECK_LAUNCH();
     if (rc) return rc;
 
+    // token rows a warp the Qwen4 gate/up and down kernels stage (a group never holds more tokens than the call)
+    const int xrows_t = T < GT ? T : GT;
     GateUpArgs ga{(const __nv_bfloat16*)x, w.route, emax, gT, gSu, gSv, uT, uSu, uSv, dSu, ktab,
-                  (float*)w.part, (int*)w.cnt, (half*)w.xd, H, I, KC, NE, routed_limit, shared_limit, own};
+                  (float*)w.part, (int*)w.cnt, (half*)w.xd, H, I, KC, NE, routed_limit, shared_limit, own, xrows_t};
     const int jobs_a = E * 2 * (I / 128) * KC;
-    const size_t smem_a = (size_t)WARPS * GT * ((H / 128 / KC) * 128 + 8) * sizeof(half);
+    // the Qwen4 legacy gate/up stages xrows_t rows a warp; the base gate_up_kernel stages GT (its dead rows are zero stores)
+    const int rows_a = q4gu ? xrows_t : GT;
+    const size_t smem_a = (size_t)WARPS * rows_a * ((H / 128 / KC) * 128 + 8) * sizeof(half);
     // the staged tokens live in the default 48 KiB of dynamic shared memory (the legacy kernel never raises its limit): at most 5 blocks of
     // 128 a chunk, so H = 2048 (16 blocks) takes KC 4, 8 and 16 and Flash-Next's H = 2560 (20 blocks) KC 4, 5, 10 and 20
     if (smem_a > 48 * 1024) return (int)cudaErrorInvalidValue;
@@ -1928,16 +2808,30 @@ static int fmoe_run(const void* x, const void* logits, int logits_f32, const voi
     // path stays the legacy down_kernel (bit-exact, the wave-6 67.07 tok/s winner).
     // On 142-SM L40S, Cyberfrost TP leaves too few useful fused CTAs after ownership exits. The legacy split-K
     // grid was 25-26% faster at one row and remained no slower through 16 rows (KC=10, cold 16-layer rotation).
-    const bool use_gu_smem = !g_fmoe_legacy && !(own && H == 2560 && I == 640);
-    // `row_staged` (gb_fmoe_forward_row_staged only): at KC 10 and T <= 4, gate_up_kernel_smem<10, true> stages min(T, GT) token rows
-    // and fits two CTAs an SM (two of its 43,648 B at four rows fit the 100 KiB carveout; five rows would not). Same bits.
-    if (row_staged && use_gu_smem && KC == 10 && T <= 4 && (H / 128) % KC == 0) {
+    // sm_87 (Jetson AGX Orin, 16 SMs): the fused smem gate/up CTA has only 36 CTAs at KC 4 (2-3 per SM, 25% theoretical
+    // occupancy) and serialises gate then up inside each CTA. The legacy global-partial kernel (72 CTAs, bit-exact with the
+    // fused path, per-chunk reductions in the same order) is 2-7% faster at 1-64 rows there, so KC 4 is routed to it on sm_87 only.
+    // The base gate/up choice for every caller but Qwen4-35B-A3B: the fused smem gate/up unless the legacy hook is set, and
+    // KC 4 on sm_87 takes the legacy kernel (see the comments above the base kernels). Qwen4 (q4gu): the split-K legacy gate/up
+    // at T in {1, 3, 4, 6, 7, 8}, where it beats the smem kernel with the same bits; the smem gate/up otherwise. The forced
+    // smem hook (g_fmoe_legacy < 0) selects the smem gate/up on the Qwen4 path.
+    const bool qwen4_split_k = q4gu && g_fmoe_legacy >= 0 && T <= 8 && T != 2 && T != 5;
+    const bool use_gu_smem = (q4 ? g_fmoe_legacy <= 0 : g_fmoe_legacy == 0) && !qwen4_split_k && !(own && H == 2560 && I == 640) &&
+                             !(KC == 4 && fmoe_is_sm87());
+    // `row_staged` (gb_fmoe_forward_row_staged only): at KC 10 and T <= 4, gate_up_kernel_smem<10, true> stages min(T, GT) token
+    // rows and fits two CTAs an SM (two of its 43,648 B at four rows fit the 100 KiB carveout; five rows would not). Qwen4 (KC 8,
+    // T in {2, 5}, or T <= 5 under the forced smem hook): gate_up_kernel_smem_q4<8, true>. Same bits.
+    const bool rs_q4 = q4gu && (T == 2 || T == 5 || (g_fmoe_legacy < 0 && T <= 5));
+    if (row_staged && use_gu_smem && ((KC == 10 && T <= 4) || rs_q4) && (H / 128) % KC == 0) {
         const int kblocks = (H / 128) / KC;
-        ga.xrows = T < GT ? T : GT;
-        const size_t smem_rs = (size_t)KC * ga.xrows * (kblocks * 128 + 8) * sizeof(half) + (size_t)(KC + 1) * ga.xrows * 128 * sizeof(float);
+        const size_t smem_rs = (size_t)KC * xrows_t * (kblocks * 128 + 8) * sizeof(half) + (size_t)(KC + 1) * xrows_t * 128 * sizeof(float);
         if (smem_rs <= 48 * 1024) {
-            gate_up_kernel_smem<10, true><<<E * (I / 128), 320, smem_rs, st>>>(ga);
-            rc = GB_CHECK_LAUNCH();
+            if (KC == 10) {
+                gate_up_kernel_smem<10, true><<<E * (I / 128), 320, smem_rs, st>>>(ga);
+                rc = GB_CHECK_LAUNCH();
+            } else {
+                rc = gbp_pdl::launch_pdl(pdl, gate_up_kernel_smem_q4<8, true>, dim3(E * (I / 128)), dim3(256), smem_rs, st, ga);
+            }
             if (rc) return rc;
             goto down_launch;
         }
@@ -1947,6 +2841,13 @@ static int fmoe_run(const void* x, const void* logits, int logits_f32, const voi
         const size_t smem_gu = (size_t)KC * GT * (kblocks * 128 + 8) * sizeof(half) + (size_t)(KC + 1) * GT * 128 * sizeof(float);
         if (smem_gu <= 100 * 1024) {
             const int grid_gu = E * (I / 128);
+            if (q4gu) {
+                if (smem_gu > 48 * 1024)
+                    cudaFuncSetAttribute(gate_up_kernel_smem_q4<8>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem_gu);
+                rc = gbp_pdl::launch_pdl(pdl, gate_up_kernel_smem_q4<8>, dim3(grid_gu), dim3(256), smem_gu, st, ga);
+                if (rc) return rc;
+                goto down_launch;
+            }
             switch (KC) {
                 case 2:
                     if (smem_gu > 48 * 1024) cudaFuncSetAttribute(gate_up_kernel_smem<2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem_gu);
@@ -1984,13 +2885,23 @@ static int fmoe_run(const void* x, const void* logits, int logits_f32, const voi
             goto down_launch;
         }
     }
-    gate_up_kernel<<<(jobs_a + WARPS - 1) / WARPS, WARPS * 32, smem_a, st>>>(ga);
-    rc = GB_CHECK_LAUNCH();
+    if (q4gu) {
+        rc = gbp_pdl::launch_pdl(pdl, gate_up_kernel_q4, dim3((jobs_a + WARPS - 1) / WARPS), dim3(WARPS * 32), smem_a, st, ga);
+    } else {
+        gate_up_kernel<<<(jobs_a + WARPS - 1) / WARPS, WARPS * 32, smem_a, st>>>(ga);
+        rc = GB_CHECK_LAUNCH();
+    }
     if (rc) return rc;
 
 down_launch:
     DownArgs da{(const half*)w.xd, w.route, emax, dT, dSv, ktab, (float*)w.partd, (float*)w.y, (int*)w.cntd,
-                (int*)w.cntc, (__nv_bfloat16*)out, H, I, own, pairs, fill_unowned};
+                (int*)w.cntc, (__nv_bfloat16*)out, H, I, own, pairs, fill_unowned, xrows_t};
+    if (q4gu && g_fmoe_legacy <= 0 && !own) {
+        // the Qwen4 smem down kernel: four K chunks of 128 (I 512), one CTA per (group, block), no global partials
+        const size_t smem_d = (size_t)4 * xrows_t * 132 * sizeof(float);
+        return gbp_pdl::launch_pdl(pdl, down_kernel_smem<4>, dim3(E * (H / 128)), dim3(4 * 32), smem_d, st, da);
+    }
+    // the base down kernel, a plain launch for every caller (the Qwen4 legacy and TP paths included)
     const int jobs_b = E * (H / 128) * (I / 128);
     down_kernel<<<(jobs_b + WARPS - 1) / WARPS, WARPS * 32, 0, st>>>(da);
     return GB_CHECK_LAUNCH();
@@ -2018,6 +2929,19 @@ GB_EXPORT int gb_fmoe_forward_row_staged(const void* x, const void* logits, int 
     return fmoe_run(x, logits, logits_f32, shared_gate, gT, gSu, gSv, uT, uSu, uSv, dT, dSu, dSv, ktab, out, T, NE, top_k, H, I, KC,
                     max_tokens, ws, stream, expert_bias, n_group, topk_group, routed_limit, shared_limit, routed_scaling, nullptr, 0, 0,
                     1);
+}
+
+// gb_fmoe_forward_row_staged for Qwen4-35B-A3B only (the caller passes it when the member is Qwen4Moe): the same call with the
+// Qwen4 fast paths on (fmoe_run's qwen4). Every other family keeps gb_fmoe_forward_row_staged and its base launches.
+GB_EXPORT int gb_fmoe_forward_row_staged_qwen4(const void* x, const void* logits, int logits_f32, const void* shared_gate, const uint64_t* gT,
+                                               const uint64_t* gSu, const uint64_t* gSv, const uint64_t* uT, const uint64_t* uSu,
+                                               const uint64_t* uSv, const uint64_t* dT, const uint64_t* dSu, const uint64_t* dSv,
+                                               const int* ktab, void* out, int T, int NE, int top_k, int H, int I, int KC,
+                                               int max_tokens, void* ws, void* stream, const float* expert_bias, int n_group,
+                                               int topk_group, float routed_limit, float shared_limit, float routed_scaling) {
+    return fmoe_run(x, logits, logits_f32, shared_gate, gT, gSu, gSv, uT, uSu, uSv, dT, dSu, dSv, ktab, out, T, NE, top_k, H, I, KC,
+                    max_tokens, ws, stream, expert_bias, n_group, topk_group, routed_limit, shared_limit, routed_scaling, nullptr, 0, 0,
+                    1, 1);
 }
 
 // Pairs mode of gb_fmoe_forward for a rank of a tensor-parallel group: the same route (every rank routes alike), the gate/up and down
@@ -2084,10 +3008,10 @@ GB_EXPORT int gb_fmoe_cast_f32_bf16(const float* src, void* dst, long long elems
     return GB_CHECK_LAUNCH();
 }
 
-// Test/debug hook: force the legacy global-partial kernels (0 or 1); returns the previous setting.
+// Test/debug hook: 0 = auto (default), >0 = force legacy global-partial kernels, <0 = force fused smem kernels; returns previous mode.
 GB_EXPORT int gb_fmoe_set_legacy(int legacy) {
     const int prev = g_fmoe_legacy;
-    g_fmoe_legacy = legacy != 0;
+    g_fmoe_legacy = legacy > 0 ? 1 : (legacy < 0 ? -1 : 0);
     return prev;
 }
 
@@ -2183,14 +3107,15 @@ GB_EXPORT size_t gb_fmoep_workspace_bytes(int max_tokens, int top_k, int NE, int
 // Prefill MoE: out [T][H] bf16 from x [T][H] bf16, router logits [T][NE] (bf16 or fp32, `logits_f32`) and the
 // shared expert gated by
 // sigmoid(shared_gate [T] bf16). Same tables as gb_fmoe_forward (ktab holds K2, 2..16). T <= max_tokens,
-// NE + 1 <= 1024, top_k <= 16, H % 256 == 0, I % 128 == 0. Routing and SwiGLU clamps as gb_fmoe_forward.
+// NE <= 512, top_k <= 16, H % 256 == 0, I % 128 == 0. Routing and SwiGLU clamps as gb_fmoe_forward.
 GB_EXPORT int gb_fmoep_forward(const void* x, const void* logits, int logits_f32, const void* shared_gate, const uint64_t* gT,
                                const uint64_t* gSu, const uint64_t* gSv, const uint64_t* uT, const uint64_t* uSu,
                                const uint64_t* uSv, const uint64_t* dT, const uint64_t* dSu, const uint64_t* dSv,
                                const int* ktab, void* out, int T, int NE, int top_k, int H, int I, int max_tokens,
                                void* ws, void* stream, const float* expert_bias, int n_group, int topk_group,
                                float routed_limit, float shared_limit, float routed_scaling) {
-    if (T < 1 || T > max_tokens || NE < 1 || NE + 1 > 1024 || top_k < 1 || top_k > 16 || H % 256 || I % 128 || !shared_gate)
+    // NE <= 512: both route kernels score 16 experts a lane (512 a warp), the grouped one 8 groups of 64
+    if (T < 1 || T > max_tokens || NE < 1 || NE > 512 || top_k < 1 || top_k > 16 || H % 256 || I % 128 || !shared_gate)
         return (int)cudaErrorInvalidValue;
     const bool group = expert_bias != nullptr && n_group >= 2 && topk_group >= 1;
     if (group ? (NE % n_group != 0 || NE / n_group != 64 || topk_group > n_group)

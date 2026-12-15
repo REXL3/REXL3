@@ -1328,15 +1328,16 @@ fn golden_mla_hashes() {
     std::fs::write(path, golden_lines()).unwrap();
 }
 
-/// The committed golden file matches a fresh run (a kernel change that moves bits must regenerate it in its own commit).
+/// The committed golden file of the built arch matches a fresh run (a kernel change that moves bits must regenerate it in its own
+/// commit). `sm_121` reads `testdata/gpu/golden_mla.txt`, another arch `testdata/gpu/<arch>/golden_mla.txt` (`common::golden`); with
+/// `REXL3_GOLDEN_WRITE=1` this writes the built arch's file instead.
 #[test]
 fn mla_hashes_match_committed_file() {
     if gpu().is_none() {
         return;
     }
-    let path = common::repo_root().join("testdata/gpu/golden_mla.txt");
-    let want = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     let got = golden_lines();
+    let (path, want) = common::golden::check_file("golden_mla.txt", &got);
     if got != want {
         let diff: Vec<String> = got
             .lines()
@@ -1725,16 +1726,16 @@ fn fused_attention_equals_the_two_kernel_path_bit_for_bit() {
     eprintln!("{compared} row results of the fused attention bit-identical to the two-kernel path (2 dtypes)");
 }
 
-/// The fused kernel against the COMMITTED golden of the decode kernels (`testdata/gpu/golden_mla.txt`): the `o_lat` hash of every dense
-/// case below 2,048 tokens and of every sparse case in that file, recomputed by the fused kernel, equals the committed hash. Ties the new
-/// kernel to the file that pins the decode path, independent of the in-process two-kernel comparison above.
+/// The fused kernel against the COMMITTED golden of the decode kernels (the built arch's `golden_mla.txt`, see `common::golden`):
+/// the `o_lat` hash of every dense case below 2,048 tokens and of every sparse case in that file, recomputed by the fused kernel,
+/// equals the committed hash. Ties the new kernel to the file that pins the decode path, independent of the in-process two-kernel
+/// comparison above. A built arch with no committed file fails by name.
 #[test]
 fn fused_attention_reproduces_the_committed_decode_golden() {
     if gpu_pf().is_none() {
         return;
     }
-    let path = common::repo_root().join("testdata/gpu/golden_mla.txt");
-    let golden = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let (_, golden) = common::golden::read("golden_mla.txt");
     let o_lat_of = |prefix: &str| -> String {
         let l = golden.lines().find(|l| l.starts_with(prefix)).unwrap_or_else(|| panic!("no golden line starts with {prefix:?}"));
         let at = l.find("o_lat ").unwrap() + 6;

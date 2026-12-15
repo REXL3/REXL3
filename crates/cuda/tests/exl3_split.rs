@@ -429,3 +429,322 @@ fn the_strip_copy_is_priced_to_the_byte() {
     }
     eprintln!("a strip copy's weight_bytes == its parts in {checked} cases");
 }
+
+/// Plans for a card, by measurement: `gb_exl3_linear_ex` at every (K splits, warps a block) a shape admits (`plan_ok`: 64 splits at
+/// most, four or eight warps, the K tiles divisible by their product), beside the plan the shape picks for itself (`plan_for`), at the
+/// row counts a decode step and a verify window run. Times are event-timed over 20 calls after 5 warm-ups, launch and all. The share of
+/// a card's read is arithmetic over the trellis bytes, printed when `REXL3_PLAN_SWEEP_READ_GBS` names a measured read bandwidth.
+/// `REXL3_PLAN_SWEEP` is `k:n:bits:m,...`; the default is the Inkling-2-Mini attention projections at 6 bits, at 1 and 8 rows. A plan
+/// that changes the K splits changes the reduction order: whatever this picks is scored against the oracle row before it ships.
+/// `--ignored`.
+#[test]
+#[ignore]
+fn bench_plan_sweep_decode() {
+    gpu!();
+    use gb_cuda::exl3_linear::decode_plan;
+    use gb_cuda::moe::EventTimer;
+    extern "C" {
+        fn gb_exl3_linear_ex_workspace_bytes(m: i32, k: i32, n: i32, sk: i32, partials: i32) -> usize;
+        #[allow(clippy::too_many_arguments)]
+        fn gb_exl3_linear_ex(
+            x: *const core::ffi::c_void,
+            x_dtype: i32,
+            trellis: *const core::ffi::c_void,
+            stride_n: i32,
+            suh: *const core::ffi::c_void,
+            svh: *const core::ffi::c_void,
+            bias: *const core::ffi::c_void,
+            y: *mut core::ffi::c_void,
+            y_dtype: i32,
+            m: i32,
+            k: i32,
+            n: i32,
+            bits: i32,
+            codebook: i32,
+            sk: i32,
+            wk: i32,
+            z: *mut core::ffi::c_void,
+            workspace: *mut core::ffi::c_void,
+            workspace_bytes: usize,
+            stream: *mut core::ffi::c_void,
+        ) -> i32;
+    }
+    let st = Stream::new().unwrap();
+    let t = EventTimer::new(2).unwrap();
+    let spec = std::env::var("REXL3_PLAN_SWEEP")
+        .unwrap_or_else(|_| "2304:3072:6:1,2304:3072:6:8,2304:1024:6:1,2304:1024:6:8,3072:2304:6:1,3072:2304:6:8".to_string());
+    let read_gbs: f64 = std::env::var("REXL3_PLAN_SWEEP_READ_GBS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0.0);
+    for item in spec.split(',') {
+        let f: Vec<usize> = item.split(':').map(|v| v.trim().parse().expect("REXL3_PLAN_SWEEP is k:n:bits:m")).collect();
+        let (k, n, bits, m) = (f[0], f[1], f[2], f[3]);
+        assert!((1..=128).contains(&m), "the entry takes 1 to 128 rows");
+        let w = synth(k, n, bits, Codebook::Mul1, false, 5);
+        let (own_sk, own_wk) = decode_plan(k, n).unwrap();
+        let buffer =
+            |name: &str| w.buffers().into_iter().find(|(nm, _)| *nm == name).map(|(_, b)| b.ptr()).expect("a weight buffer");
+        let (trellis, suh, svh) = (buffer("trellis"), buffer("suh"), buffer("svh"));
+        let x = DevBuf::from_slice(&input(&mut Rng(7), m, k)).unwrap();
+        let mut y = DevBuf::zeroed(m * n * 4).unwrap();
+        let trellis_bytes = (k / 16) * (n / 16) * 16 * bits; // as `synth` sizes it
+        let mut results: Vec<(f64, usize, usize)> = Vec::new();
+        for wk in [4usize, 8] {
+            for sk in 1..=64usize {
+                if (k / 16) % (sk * wk) != 0 {
+                    continue;
+                }
+                let ws_bytes = unsafe { gb_exl3_linear_ex_workspace_bytes(m as i32, k as i32, n as i32, sk as i32, 0) };
+                let mut ws = DevBuf::zeroed(ws_bytes.max(16)).unwrap();
+                let mut call = || {
+                    unsafe {
+                        gb_exl3_linear_ex(
+                            x.ptr(),
+                            Dtype::F16 as i32,
+                            trellis,
+                            n as i32,
+                            suh,
+                            svh,
+                            core::ptr::null_mut(),
+                            y.ptr(),
+                            Dtype::F32 as i32,
+                            m as i32,
+                            k as i32,
+                            n as i32,
+                            bits as i32,
+                            2, // the codebook's code: Mul1
+                            sk as i32,
+                            wk as i32,
+                            core::ptr::null_mut(),
+                            ws.ptr(),
+                            ws_bytes,
+                            st.raw(),
+                        )
+                    }
+                };
+                assert_eq!(call(), 0, "gb_exl3_linear_ex refused sk={sk} wk={wk} for {k}x{n} at {m} rows");
+                st.sync().unwrap();
+                for _ in 0..5 {
+                    call();
+                }
+                st.sync().unwrap();
+                t.record(0, &st).unwrap();
+                for _ in 0..20 {
+                    call();
+                }
+                t.record(1, &st).unwrap();
+                st.sync().unwrap();
+                results.push((t.ms(0, 1).unwrap() as f64 / 20.0, sk, wk));
+            }
+        }
+        results.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let own_ms = results.iter().find(|(_, sk, wk)| *sk == own_sk && *wk == own_wk).map_or(f64::NAN, |r| r.0);
+        let (best_ms, best_sk, best_wk) = results[0];
+        let share = |ms: f64| {
+            if read_gbs > 0.0 {
+                format!(" ({:.0} % of a {read_gbs} GB/s read)", 100.0 * trellis_bytes as f64 / 1e9 / (ms / 1e3) / read_gbs)
+            } else {
+                String::new()
+            }
+        };
+        println!(
+            "plan {k}x{n} {bits}-bit m={m} ({trellis_bytes} bytes of trellis): own ({own_sk},{own_wk}) {own_ms:.4} ms{}; best ({best_sk},{best_wk}) {best_ms:.4} ms{}; {:.2}x; {} plans timed, the next three: {}",
+            share(own_ms),
+            share(best_ms),
+            own_ms / best_ms,
+            results.len(),
+            results[1..4.min(results.len())].iter().map(|r| format!("({},{}) {:.4}", r.1, r.2, r.0)).collect::<Vec<_>>().join(" ")
+        );
+    }
+}
+
+/// The n-batch of the chain's rotation stages ([`gb_cuda::exl3_split::forward_batch`]) is the single-layer chain bit for bit:
+/// five layers of one K (the widths of an Inkling-2-Mini visit's attention projections: q, k, v, rel, gate), each with its own
+/// plan and partials, three of them reading the same input rows, at 1, 8 and 16 rows, fp16 and bf16 inputs and fp16, bf16 and fp32
+/// outputs. Above 16 rows the batch is refused (the plain rotation form's domain).
+#[test]
+fn the_batched_rotation_chain_is_the_single_layer_chain_bit_for_bit() {
+    gpu!();
+    use gb_cuda::exl3_split::{batch_workspace_bytes, forward_batch, BATCH_MAX_ROWS};
+    let st = Stream::new().unwrap();
+    let shapes = [(2304usize, 3072usize), (2304, 1024), (2304, 1024), (2304, 2048), (2304, 128)];
+    let layers: Vec<Exl3Weights> =
+        shapes.iter().enumerate().map(|(i, &(k, n))| synth(k, n, 6, Codebook::Mul1, i % 2 == 0, 700 + i as u64)).collect();
+    let refs: Vec<&Exl3Weights> = layers.iter().collect();
+    let which = [0usize, 1, 2, 0, 0]; // q, rel and gate read the visit's h_a rows; k and v their own
+    for &m in &[1usize, 8, BATCH_MAX_ROWS] {
+        for (x_dtype, y_dtype) in [(Dtype::F16, Dtype::F16), (Dtype::BF16, Dtype::BF16), (Dtype::BF16, Dtype::F32)] {
+            let mut r = Rng(90_000 + m as u64 + 10 * x_dtype as u64 + 100 * y_dtype as u64);
+            let rows: Vec<Vec<u16>> = (0..3)
+                .map(|_| {
+                    (0..m * 2304)
+                        .map(|_| match x_dtype {
+                            Dtype::F16 => f64_to_f16(normal(&mut r)),
+                            _ => (normal(&mut r) as f32).to_bits() as u16, // bf16: the fp32's upper half
+                        })
+                        .collect()
+                })
+                .collect();
+            let xd: Vec<DevBuf> = rows.iter().map(|v| DevBuf::from_slice(v).unwrap()).collect();
+            let xr: Vec<&DevBuf> = (0..5).map(|i| &xd[which[i]]).collect();
+            let mut want: Vec<Vec<u8>> = Vec::new();
+            for (i, w) in layers.iter().enumerate() {
+                let mut ws = DevBuf::zeroed(w.workspace_bytes(m).max(16)).unwrap();
+                let mut y = DevBuf::zeroed((m * w.n * y_dtype.size()).max(16)).unwrap();
+                w.forward_any(&xd[which[i]], &mut y, m, x_dtype, y_dtype, &mut ws, &st).unwrap();
+                st.sync().unwrap();
+                want.push(y.to_vec::<u8>().unwrap());
+            }
+            let mut ys: Vec<DevBuf> =
+                layers.iter().map(|w| DevBuf::zeroed((m * w.n * y_dtype.size()).max(16)).unwrap()).collect();
+            let ws = DevBuf::zeroed(batch_workspace_bytes(&refs, m).max(16)).unwrap();
+            // the decode kernels as one launch of their blocks, then one launch a layer: the same outputs either way
+            let grouped: Vec<Vec<u8>> = {
+                let mut yrefs: Vec<&mut DevBuf> = ys.iter_mut().collect();
+                forward_batch(&refs, &xr, &mut yrefs, m, x_dtype, y_dtype, true, &ws, &st).unwrap();
+                st.sync().unwrap();
+                ys.iter().map(|y| y.to_vec::<u8>().unwrap()).collect()
+            };
+            {
+                let mut yrefs: Vec<&mut DevBuf> = ys.iter_mut().collect();
+                forward_batch(&refs, &xr, &mut yrefs, m, x_dtype, y_dtype, false, &ws, &st).unwrap();
+                st.sync().unwrap();
+            }
+            for i in 0..5 {
+                let got = ys[i].to_vec::<u8>().unwrap();
+                let differ = got.iter().zip(&want[i]).filter(|(a, b)| a != b).count();
+                let first: Vec<String> = got
+                    .iter()
+                    .zip(&want[i])
+                    .enumerate()
+                    .filter(|(_, (a, b))| a != b)
+                    .take(4)
+                    .map(|(j, (a, b))| format!("@{j}: got {a:02x} want {b:02x}"))
+                    .collect();
+                assert!(
+                    differ == 0 && got.len() == want[i].len() && grouped[i] == want[i],
+                    "layer {i} ({}x{}) at m={m} dtypes {}->{}: {differ} of {} bytes differ from the single-layer chain (per-layer \
+                     kernels; the grouped launch differs in {} bytes): {}",
+                    layers[i].k,
+                    layers[i].n,
+                    x_dtype as i32,
+                    y_dtype as i32,
+                    got.len(),
+                    grouped[i].iter().zip(&want[i]).filter(|(a, b)| a != b).count(),
+                    first.join(", ")
+                );
+            }
+        }
+    }
+    // the plain form's domain: 17 rows is refused by name, before any launch
+    let mut r = Rng(5);
+    let rows: Vec<u16> = (0..17 * 2304).map(|_| f64_to_f16(normal(&mut r))).collect();
+    let x = DevBuf::from_slice(&rows).unwrap();
+    let mut ys: Vec<DevBuf> = layers.iter().map(|w| DevBuf::zeroed((17 * w.n * 2).max(16)).unwrap()).collect();
+    let ws = DevBuf::zeroed(batch_workspace_bytes(&refs, BATCH_MAX_ROWS + 1).max(16)).unwrap();
+    let mut yrefs: Vec<&mut DevBuf> = ys.iter_mut().collect();
+    let xr: Vec<&DevBuf> = (0..5).map(|_| &x).collect();
+    assert!(forward_batch(&refs, &xr, &mut yrefs, BATCH_MAX_ROWS + 1, Dtype::F16, Dtype::F16, true, &ws, &st).is_err());
+}
+
+/// A batch of one layer (grid.z = 1) is the single-layer chain bit for bit, on every layer of the visit's five: the n-kernels
+/// with one descriptor are their single-layer kernels.
+#[test]
+fn a_batch_of_one_layer_is_the_single_layer_chain_bit_for_bit() {
+    gpu!();
+    use gb_cuda::exl3_split::{batch_workspace_bytes, forward_batch};
+    let st = Stream::new().unwrap();
+    let shapes = [(2304usize, 3072usize), (2304, 1024), (2304, 1024), (2304, 2048), (2304, 128)];
+    let layers: Vec<Exl3Weights> =
+        shapes.iter().enumerate().map(|(i, &(k, n))| synth(k, n, 6, Codebook::Mul1, i % 2 == 0, 700 + i as u64)).collect();
+    let m = 8usize;
+    let mut r = Rng(90_001);
+    let rows: Vec<Vec<u16>> = (0..3).map(|_| input(&mut r, m, 2304)).collect();
+    let xd: Vec<DevBuf> = rows.iter().map(|v| DevBuf::from_slice(v).unwrap()).collect();
+    let which = [0usize, 1, 2, 0, 0];
+    for i in 0..5 {
+        let w = &layers[i];
+        let mut ws = DevBuf::zeroed(w.workspace_bytes(m).max(16)).unwrap();
+        let mut y = DevBuf::zeroed(m * w.n * 2).unwrap();
+        w.forward_any(&xd[which[i]], &mut y, m, Dtype::F16, Dtype::F16, &mut ws, &st).unwrap();
+        st.sync().unwrap();
+        let want = y.to_vec::<u8>().unwrap();
+        let refs: Vec<&Exl3Weights> = vec![w];
+        let xr: Vec<&DevBuf> = vec![&xd[which[i]]];
+        let mut ys: Vec<DevBuf> = vec![DevBuf::zeroed((m * w.n * 2).max(16)).unwrap()];
+        let ws2 = DevBuf::zeroed(batch_workspace_bytes(&refs, m).max(16)).unwrap();
+        let mut yrefs: Vec<&mut DevBuf> = ys.iter_mut().collect();
+        forward_batch(&refs, &xr, &mut yrefs, m, Dtype::F16, Dtype::F16, true, &ws2, &st).unwrap();
+        st.sync().unwrap();
+        assert_eq!(ys[0].to_vec::<u8>().unwrap(), want, "layer {i} ({}x{}) alone in a batch", w.k, w.n);
+    }
+}
+
+/// The cost of a decode step's attention projections (48 visits x five layers) one layer at a time against the batch, as a
+/// captured graph (the engine's decode is graph-replayed, so launch latency is the graph node's), event-timed over ABBA arms:
+/// the median of the paired ratios.     cargo test --release -p gb-cuda --test exl3_split bench_projection_batch -- --ignored --nocapture
+#[test]
+#[ignore]
+fn bench_projection_batch() {
+    use gb_cuda::exl3_split::{batch_workspace_bytes, forward_batch};
+    use gb_cuda::graph::Graph;
+    use gb_cuda::moe::EventTimer;
+    gpu!();
+    let st = Stream::new_nonblocking().unwrap();
+    let shapes = [(2304usize, 3072usize), (2304, 1024), (2304, 1024), (2304, 2048), (2304, 128)];
+    let layers: Vec<Exl3Weights> =
+        shapes.iter().enumerate().map(|(i, &(k, n))| synth(k, n, 6, Codebook::Mul1, i % 2 == 0, 700 + i as u64)).collect();
+    let refs: Vec<&Exl3Weights> = layers.iter().collect();
+    let which = [0usize, 1, 2, 0, 0];
+    let trellis_bytes: usize = layers.iter().map(|w| (w.k / 16) * (w.n / 16) * 16 * w.bits * 2).sum();
+    for &m in &[1usize, 8] {
+        let mut r = Rng(90_000 + m as u64);
+        let rows: Vec<Vec<u16>> = (0..3).map(|_| input(&mut r, m, 2304)).collect();
+        let xd: Vec<DevBuf> = rows.iter().map(|v| DevBuf::from_slice(v).unwrap()).collect();
+        let xr: Vec<&DevBuf> = (0..5).map(|i| &xd[which[i]]).collect();
+        let mut ys: Vec<DevBuf> = layers.iter().map(|w| DevBuf::zeroed((m * w.n * 2).max(16)).unwrap()).collect();
+        let ws_one = layers.iter().map(|w| w.workspace_bytes(m)).max().unwrap().max(16);
+        let ws_bytes = ws_one.max(batch_workspace_bytes(&refs, m)).max(16);
+        let t = EventTimer::new(2).unwrap();
+        let visits = 48usize;
+        let mut times: Vec<(bool, f64)> = Vec::new();
+        for batch in [false, true, true, false, false, true, true, false] {
+            let ws = DevBuf::zeroed(ws_bytes).unwrap();
+            let mut wss: Vec<DevBuf> = layers.iter().map(|w| DevBuf::zeroed(w.workspace_bytes(m).max(16)).unwrap()).collect();
+            let g = Graph::capture(&st, || -> Result<(), gb_cuda::CudaError> {
+                for _ in 0..visits {
+                    if batch {
+                        let mut yrefs: Vec<&mut DevBuf> = ys.iter_mut().collect();
+                        forward_batch(&refs, &xr, &mut yrefs, m, Dtype::F16, Dtype::F16, true, &ws, &st)?;
+                    } else {
+                        for (i, w) in layers.iter().enumerate() {
+                            w.forward(&xd[which[i]], &mut ys[i], m, Dtype::F16, Dtype::F16, &mut wss[i], &st)?;
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+            for _ in 0..3 {
+                g.launch(&st).unwrap();
+            }
+            st.sync().unwrap();
+            t.record(0, &st).unwrap();
+            for _ in 0..10 {
+                g.launch(&st).unwrap();
+            }
+            t.record(1, &st).unwrap();
+            st.sync().unwrap();
+            times.push((batch, t.ms(0, 1).unwrap() as f64 / 10.0));
+        }
+        let med = |b: bool| {
+            let mut v: Vec<f64> = times.iter().filter(|(x, _)| *x == b).map(|(_, t)| *t).collect();
+            v.sort_by(|a, b| a.total_cmp(b));
+            v[v.len() / 2]
+        };
+        let (one, bat) = (med(false), med(true));
+        println!(
+            "projections x{visits} visits m={m} ({trellis_bytes} bytes of trellis a visit): one layer at a time {one:.3} ms ({:.1} us a visit, 15 launches), batch {bat:.3} ms ({:.1} us a visit, 7 launches): {:.2}x; arms {:?}",
+            1000.0 * one / visits as f64, 1000.0 * bat / visits as f64, one / bat,
+            times.iter().map(|(b, t)| format!("{}:{:.3}", if *b { "batch" } else { "one" }, t)).collect::<Vec<_>>()
+        );
+    }
+}

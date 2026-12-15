@@ -1,5 +1,8 @@
 //! The `gb_engine::Backend` of the Bailing family: prefill chunks, decode/verify windows, the lazy KDA commit, the
-//! native `L72` MTP drafter and the prefix cache (snapshot at a cut, restore from a hit). The teacher-forced prompt readout
+//! native `L72` MTP drafter and the prefix cache (snapshot at a cut, restore from a hit). A prompt is prefilled one model chunk
+//! a `prefill_slice` ([`SlicePlan`]): the engine gets control back between chunks, so a cancelled or expired request stops at
+//! the next chunk instead of at the prompt's end. The chunks are the ones a whole-prompt call runs (`BailingModel::prefill_chunk`:
+//! `prefill_rows` rows from the segment's start, a new segment at the planned snapshot cut). The teacher-forced prompt readout
 //! (`prompt_logprobs`, `Backend::score_rows_supported`) runs one prefill chunk a slice and reduces every row of it on the device
 //! (`gb_cuda::logprob::rows_f16`: the head writes fp16); last-row scoring (`/v1/decisions`) is not served.
 
@@ -52,6 +55,79 @@ pub fn on_cut_grid(cut: usize, start: usize) -> bool {
     cut >= start && (cut - start) % super::engine::CUT_GRID == 0
 }
 
+/// What a prefill planned at its first slice, kept per slot until the prompt ends, fails or is released: the prompt's length, where the
+/// next slice must start, and the snapshot cuts it stops at (ascending). The plan is made ONCE, from the slot's state and the host's
+/// memory at the first slice, exactly as a whole-prompt call made it, so the chunk boundaries of a prompt do not depend on how many
+/// calls it takes or on what the host's memory does on the way.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlicePlan {
+    pub total: usize,
+    pub next: usize,
+    pub active: Vec<usize>,
+}
+
+/// The snapshot cuts a prefill segment that starts at `start` of a prompt of `total` tokens stops at: the cuts after `start`, on the
+/// segment's KDA chunk grid ([`on_cut_grid`]), that `allowed` accepts (the host-memory guard of a capturing call), and of those the
+/// last `limit`.
+pub fn plan_active_cuts(
+    cuts: &[usize],
+    start: usize,
+    total: usize,
+    limit: usize,
+    mut allowed: impl FnMut(usize) -> bool,
+) -> Vec<usize> {
+    let mut eligible: Vec<usize> =
+        cuts.iter().copied().filter(|&c| c > start && c <= total && on_cut_grid(c, start)).filter(|&c| allowed(c)).collect();
+    if eligible.len() > limit {
+        eligible.split_off(eligible.len() - limit)
+    } else {
+        eligible
+    }
+}
+
+/// Where the slice that starts at `done` ends: one model chunk (`rows` rows) on, the next planned cut, or the prompt's end, whichever
+/// is first. A whole-prompt call cuts a segment into `rows`-row chunks from the segment's start and begins a new segment at every
+/// planned cut; `done` is always a segment start plus a whole number of chunks, so these are the same boundaries.
+pub fn slice_end(done: usize, total: usize, rows: usize, active: &[usize]) -> usize {
+    let chunk_end = done.saturating_add(rows.max(1)).min(total);
+    active.iter().copied().find(|&c| c > done).map_or(chunk_end, |c| c.min(chunk_end))
+}
+
+/// How a prompt's prefill is handed to the engine. One slot: one chunk a call ([`SlicePlan`]), so the engine gets control back between
+/// chunks. More than one slot: the whole prompt in one call (the same chunks, run back to back), because a sliced prefill lets another
+/// slot's decode window run between two chunks of this prompt, and no pack test has yet compared that interleaving bit for bit with
+/// the whole-prompt call. The shipped profile serves one slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrefillMode {
+    Sliced,
+    Whole,
+}
+
+impl PrefillMode {
+    /// Why the engine's prefill row cap does not reach this mode ([`gb_engine::RowLimit::Unsupported`], printed at boot).
+    pub fn row_limit_reason(self) -> &'static str {
+        match self {
+            PrefillMode::Sliced => "one model chunk a slice (the chunk size is fixed for bit-exact prefill)",
+            PrefillMode::Whole => "whole prompt in one call (more than one slot)",
+        }
+    }
+    pub fn for_slots(slots: usize) -> Self {
+        if slots <= 1 {
+            PrefillMode::Sliced
+        } else {
+            PrefillMode::Whole
+        }
+    }
+
+    /// The boot line naming the mode (logged once by the engine builder).
+    pub fn boot_line(self) -> &'static str {
+        match self {
+            PrefillMode::Sliced => "rexl3 event=ling31_prefill sliced=on",
+            PrefillMode::Whole => "rexl3 level=info event=ling31_prefill sliced=off reason=\"slots>1, interleaving unproven\"",
+        }
+    }
+}
+
 /// The prefix cache namespace of this pack pair: everything a snapshot's bytes depend on besides the tokens
 /// (the pack's fingerprint, whether the MTP drafter is on, the page size, the cache formats, and the
 /// Gated-MLA arithmetic contract — P2's tensor-core bits differ from P1's, so a snapshot written under one
@@ -83,6 +159,13 @@ pub struct BailingBackend {
     /// (`alloc::prefill_chunk_for`: 128 to 4096 rows on the 16-row grid), so a readout only runs chunk sizes the server can
     /// run: 16-row chunk grids are not a served configuration and leave other bits now and then (see the real-pack test).
     pub readout_chunk: Option<usize>,
+    /// The slot and head-buffer rows of each request of the last `step`, in its order (`RowBatch::seq_rows`): where
+    /// [`BailingBackend::step_row`] reads a step row's full logits. Recorded only while some slot is watched.
+    last_rows: Vec<(usize, Vec<usize>)>,
+    /// The prefills in flight, by slot ([`SlicePlan`]).
+    slices: BTreeMap<usize, SlicePlan>,
+    /// Sliced or whole-prompt prefill ([`PrefillMode::for_slots`]).
+    pub prefill_mode: PrefillMode,
 }
 
 /// The token each row of prompt rows `from..to` is asked about: row `i` predicts `prompt[i + 1]`; the prompt's last row has none
@@ -99,7 +182,18 @@ pub fn readout_slice_end(done: usize, total: usize, chunk: usize) -> usize {
 
 impl BailingBackend {
     pub fn new(model: BailingModel, with_mtp: bool) -> Self {
-        Self { model, error: None, fatal: None, with_mtp, prefix: None, records: BTreeMap::new(), readout_chunk: None }
+        Self {
+            error: None,
+            fatal: None,
+            with_mtp,
+            prefix: None,
+            records: BTreeMap::new(),
+            readout_chunk: None,
+            last_rows: Vec::new(),
+            slices: BTreeMap::new(),
+            prefill_mode: PrefillMode::for_slots(model.slots),
+            model,
+        }
     }
 
     /// Enable the prefix cache: allocates `budget.snapshot_slots` snapshot slots. `namespace` binds every key to what
@@ -129,6 +223,7 @@ impl BailingBackend {
     }
 
     fn drop_slot(&mut self, slot: usize) {
+        self.slices.remove(&slot);
         self.model.end_slot(slot);
     }
 
@@ -158,9 +253,11 @@ impl BailingBackend {
         Ok(ScoreStep { done: end, row, captured: Vec::new() })
     }
 
-    /// Prefill `prompt` from `done` through `n`, taking a snapshot of the slot at each of `cuts` (ascending, absolute)
-    /// it passes when `capture` is set. The whole remaining prompt is prefilled in one call (chunked inside the model,
-    /// `PREFILL_ROWS` rows at a time); the cuts only add the snapshot points.
+    /// One slice of the prefill of `prompt` from `done`: one model chunk, ending early at a planned snapshot cut, where a snapshot of
+    /// the slot is taken when this call asks for one (`capture`, and the cut is among its `cuts`: ascending, absolute). The first slice
+    /// of a prompt plans its cuts ([`SlicePlan`]); the later ones follow that plan, so the prompt runs the chunks a whole-prompt call
+    /// runs (`BailingModel::prefill_chunk` over each segment) whatever the engine does between them. The last slice returns the last
+    /// row's candidates.
     fn prefill_at(
         &mut self,
         slot: usize,
@@ -185,86 +282,102 @@ impl BailingBackend {
                 // holds the last row, so it must not run again (a window of it would step every KDA state and conv history
                 // past it once more and rewrite its MLA rows from those). Its candidates are the head over its normed trunk
                 // row, which the restored MTP tap ring holds: the bytes and the kernel of the cold prefill's last row.
+                self.slices.remove(&slot);
                 let c = self.model.tap_candidates(slot, n - 1, candidates)?;
+                self.model.keep_head_row(slot)?;
                 return Ok(PrefillStep { done: n, row: Some(row_of(&c, 0, candidates)) });
             }
-            let has_prefix = self.prefix.is_some();
-            let cap_limit = if !capture {
-                cuts.len()
-            } else if has_prefix {
-                // at most one snapshot cut per prompt: the furthest eligible cut. More cuts would split the prompt into
-                // extra sub-calls and download redundant KDA states (each snapshot is ~540 MiB) for no cache benefit
-                self.model.prefix_free_snapshots().min(1)
-            } else {
-                0
+            // the plan of this prompt: the one its first slice made, or (a first slice: no plan, or one that is not this prompt's
+            // next slice) a new one
+            let planned = self.slices.get(&slot).filter(|p| p.total == n && p.next == done && done > 0).map(|p| p.active.clone());
+            let active = match planned {
+                Some(active) => active,
+                None => {
+                    let has_prefix = self.prefix.is_some();
+                    let cap_limit = if !capture {
+                        cuts.len()
+                    } else if has_prefix {
+                        // at most one snapshot cut per prompt: the furthest eligible cut. More cuts would split the prompt into
+                        // extra segments and download redundant KDA states (each snapshot is ~540 MiB) for no cache benefit
+                        self.model.prefix_free_snapshots().min(1)
+                    } else {
+                        0
+                    };
+                    // only cuts on the segment's KDA chunk grid (`engine::CUT_GRID` rows from its first row, `done`): a snapshot off
+                    // the grid would resume with other bits than a cold prefill (the engine's cuts are on it already,
+                    // `engine::prefix_config`). Cuts the host-memory guard declines (`BailingModel::can_snapshot_prefix`) are
+                    // counted, never silent
+                    let mut declined = 0u64;
+                    let mut first_declined: Option<super::model::SnapshotHeadroom> = None;
+                    let model = &self.model;
+                    let active = plan_active_cuts(cuts, done, n, cap_limit, |c| {
+                        if capture && !model.can_snapshot_prefix(c) {
+                            if let Some(h) = model.snapshot_headroom(c).filter(|h| h.avail < h.needed) {
+                                declined += 1;
+                                first_declined.get_or_insert(h);
+                            }
+                            return false;
+                        }
+                        true
+                    });
+                    if let Some(h) = first_declined {
+                        super::counters::note_skipped_low_memory(declined, h.avail, h.needed);
+                    }
+                    active
+                }
             };
-            // only cuts on the segment's KDA chunk grid (`engine::CUT_GRID` rows from its first row, `done`): a snapshot off the
-            // grid would resume with other bits than a cold prefill (the engine's cuts are on it already, `engine::prefix_config`)
-            let mut eligible: Vec<usize> = Vec::new();
-            // cuts the host-memory guard declined (`BailingModel::can_snapshot_prefix`): counted, never silent
-            let mut declined = 0u64;
-            let mut first_declined: Option<super::model::SnapshotHeadroom> = None;
-            for &c in cuts {
-                if !(c > done && c <= n && on_cut_grid(c, done)) {
-                    continue;
-                }
-                if capture && !self.model.can_snapshot_prefix(c) {
-                    if let Some(h) = self.model.snapshot_headroom(c).filter(|h| h.avail < h.needed) {
-                        declined += 1;
-                        first_declined.get_or_insert(h);
-                    }
-                    continue;
-                }
-                eligible.push(c);
+            let seg_end = slice_end(done, n, self.model.prefill_rows, &active);
+            if seg_end <= done || seg_end > n {
+                // never a slice that does not advance: the engine would call again for ever
+                return Err(crate::error::ModelError::Request(format!(
+                    "prefill slice {done}..{seg_end} of {n} does not advance"
+                )));
             }
-            if let Some(h) = first_declined {
-                super::counters::note_skipped_low_memory(declined, h.avail, h.needed);
+            if seg_end == n {
+                self.slices.remove(&slot);
+            } else {
+                self.slices.insert(slot, SlicePlan { total: n, next: seg_end, active: active.clone() });
             }
-            let active: Vec<usize> =
-                if eligible.len() > cap_limit { eligible.split_off(eligible.len() - cap_limit) } else { eligible };
-            let mut waypoints = active.clone();
-            if waypoints.last().copied() != Some(n) {
-                waypoints.push(n);
+            // the cut is planned once; a snapshot is taken there only for a call that still asks for it (the engine drops a cut it
+            // no longer wants and then calls without it: the slice still ends at the planned cut, so the chunks do not move)
+            let is_cut = active.contains(&seg_end) && capture && cuts.contains(&seg_end);
+            let want = (seg_end == n).then_some(candidates);
+            let last = self.model.prefill_chunk(slot, done, &prompt[done..seg_end], want)?;
+            if want.is_some() && last.is_some() {
+                // the prompt's last row, kept for a watched slot before a snapshot at the prompt's end can absorb the MTP layer
+                self.model.keep_head_row(slot)?;
             }
-            let mut cur = done;
-            let mut last = None;
-            for &seg_end in &waypoints {
-                let is_cut = active.contains(&seg_end);
-                let want = (seg_end == n).then_some(candidates);
-                last = self.model.prefill_chunk(slot, cur, &prompt[cur..seg_end], want)?;
-                if is_cut && capture && !self.model.can_snapshot_prefix(seg_end) {
-                    // the guard passed when the cut was planned and fails now (memory moved while the segment prefilled)
-                    if let Some(h) = self.model.snapshot_headroom(seg_end).filter(|h| h.avail < h.needed) {
-                        super::counters::note_skipped_low_memory(1, h.avail, h.needed);
-                    }
+            if is_cut && !self.model.can_snapshot_prefix(seg_end) {
+                // the guard passed when the cut was planned and fails now (memory moved while the segment prefilled)
+                if let Some(h) = self.model.snapshot_headroom(seg_end).filter(|h| h.avail < h.needed) {
+                    super::counters::note_skipped_low_memory(1, h.avail, h.needed);
                 }
-                if is_cut && capture && self.model.can_snapshot_prefix(seg_end) {
-                    if let Some(snap) = self.model.alloc_snapshot() {
-                        taken.push(snap);
-                        // pre-absorb L72 up to the cut so the snapshot's MTP state already has the absorbed pages
-                        // (`absorbed = seg_end - 1`, `head_dirty = false`): a warm hit then only re-absorbs the tail,
-                        // instead of re-absorbing the whole prompt inside the first `mtp_propose`
-                        match self
-                            .model
-                            .mtp_absorb_up_to(slot, &prompt[..seg_end])
-                            .and_then(|_| self.model.prefix_snapshot(slot, snap, seg_end))
-                        {
-                            Ok(()) => {
-                                taken.clear();
-                                captured.push(Captured { len: seg_end, handle: PrefixHandle { snap, pages: Vec::new() } });
-                            }
-                            Err(e) => {
-                                // the cut is lost and the prompt goes on cold: counted and logged, not swallowed
-                                super::counters::note_capture_failed(&e.to_string());
-                                taken.clear();
-                                self.model.release_prefix(snap);
-                            }
+            }
+            if is_cut && self.model.can_snapshot_prefix(seg_end) {
+                if let Some(snap) = self.model.alloc_snapshot() {
+                    taken.push(snap);
+                    // pre-absorb L72 up to the cut so the snapshot's MTP state already has the absorbed pages
+                    // (`absorbed = seg_end - 1`, `head_dirty = false`): a warm hit then only re-absorbs the tail,
+                    // instead of re-absorbing the whole prompt inside the first `mtp_propose`
+                    match self
+                        .model
+                        .mtp_absorb_up_to(slot, &prompt[..seg_end])
+                        .and_then(|_| self.model.prefix_snapshot(slot, snap, seg_end))
+                    {
+                        Ok(()) => {
+                            taken.clear();
+                            captured.push(Captured { len: seg_end, handle: PrefixHandle { snap, pages: Vec::new() } });
+                        }
+                        Err(e) => {
+                            // the cut is lost and the prompt goes on cold: counted and logged, not swallowed
+                            super::counters::note_capture_failed(&e.to_string());
+                            taken.clear();
+                            self.model.release_prefix(snap);
                         }
                     }
                 }
-                cur = seg_end;
             }
-            Ok(PrefillStep { done: n, row: last.map(|c| row_of(&c, 0, candidates)) })
+            Ok(PrefillStep { done: seg_end, row: if seg_end == n { last.map(|c| row_of(&c, 0, candidates)) } else { None } })
         })();
         match result {
             Ok(step) => CutStep { step, captured },
@@ -283,7 +396,97 @@ impl BailingBackend {
     }
 }
 
+impl BailingBackend {
+    /// The full logits of row `row` of request `req` of the last `step`, widened to f32 (`full_row::read_row` on the head buffer the
+    /// step's top-k read). The engine asks before it calls the backend again.
+    pub fn step_row(&mut self, req: usize, row: usize) -> Result<Vec<f32>, String> {
+        let (slot, rows) = self.last_rows.get(req).ok_or_else(|| format!("no request {req} in the last step"))?;
+        if !self.model.head_rows.watched(*slot) {
+            return Err(format!("slot {slot}'s request did not ask for full rows (Backend::watch_full_rows)"));
+        }
+        let at = *rows.get(row).ok_or_else(|| format!("no row {row} of request {req} in the last step"))?;
+        self.model.window_row(at).map_err(|e| e.to_string())
+    }
+
+    /// The full logits of the last prompt row of `slot`'s finished prefill, widened to f32 (kept only for a watched slot).
+    pub fn prefill_row(&mut self, slot: usize) -> Result<Vec<f32>, String> {
+        self.model.head_rows.get(slot, 0)
+    }
+
+    /// Host copies of prompt rows made since the backend was built (zero while no slot is watched).
+    pub fn full_row_copies(&self) -> u64 {
+        self.model.head_rows.copies()
+    }
+
+    /// [`Self::prefill_at`] under the backend's [`PrefillMode`]: one slice a call, or (more than one slot) every slice of the prompt in
+    /// this call, which are the chunks a whole-prompt call runs, with the snapshots it took.
+    fn prefill_mode_at(
+        &mut self,
+        slot: usize,
+        prompt: &[u32],
+        done: usize,
+        candidates: usize,
+        cuts: &[usize],
+        capture: bool,
+    ) -> CutStep {
+        let mut step = self.prefill_at(slot, prompt, done, candidates, cuts, capture);
+        if self.prefill_mode == PrefillMode::Sliced {
+            return step;
+        }
+        let mut captured = std::mem::take(&mut step.captured);
+        while step.step.done < prompt.len() {
+            let at = step.step.done;
+            let errors_before = (self.error.is_some(), self.fatal.is_some());
+            step = self.prefill_at(slot, prompt, at, candidates, cuts, capture);
+            if (self.error.is_some(), self.fatal.is_some()) != errors_before {
+                // this slice failed (it released its own snapshots and dropped the slot): the earlier slices' snapshots go too, as
+                // a failed whole-prompt call hands the engine none
+                for c in captured.drain(..) {
+                    self.model.release_prefix(c.handle.snap);
+                }
+            }
+            captured.append(&mut step.captured);
+        }
+        step.captured = captured;
+        step
+    }
+}
+
 impl Backend for BailingBackend {
+    fn full_rows(&self) -> gb_engine::FullRows {
+        gb_engine::FullRows::Readable
+    }
+    fn watch_full_rows(&mut self, slot: usize, on: bool) {
+        self.model.head_rows.watch(slot, on);
+    }
+    fn full_row(&mut self, at: gb_engine::RowAt) -> gb_engine::FullRow {
+        let got = match at {
+            gb_engine::RowAt::Step { req, row } => self.step_row(req, row),
+            gb_engine::RowAt::Prefill { slot } => self.prefill_row(slot),
+        };
+        match got {
+            Ok(v) => gb_engine::FullRow::Row(v),
+            Err(why) => {
+                eprintln!("rexl3 event=full_row_unavailable family=bailing_moe_v3 at={at:?} reason={why:?}");
+                gb_engine::FullRow::Unsupported("bailing_moe_v3: this row is no longer held")
+            }
+        }
+    }
+    /// Not supported (the engine prints the reason at boot): this backend slices prefill by a rule of its own.
+    /// Not supported in either [`PrefillMode`]: a slice is always one model chunk (or, with more than one slot, the whole prompt),
+    /// because the chunk boundaries are what the bit-exactness proofs fix. The reason names the mode this backend runs.
+    fn set_prefill_row_limit(&mut self, _rows: Option<usize>) -> gb_engine::RowLimit {
+        gb_engine::RowLimit::Unsupported(self.prefill_mode.row_limit_reason())
+    }
+    fn step_budget(&self) -> gb_engine::StepBudgetSource {
+        gb_engine::StepBudgetSource::BORROWED_GB10_QWEN
+    }
+    fn graph_counters(&self) -> gb_engine::GraphTelemetry {
+        gb_engine::GraphTelemetry::Counted(self.model.graph_counters())
+    }
+    fn prefix_free_pages(&self) -> gb_engine::FreePages {
+        gb_engine::FreePages::NotReported("no page count yet; PR-B1a turns it on")
+    }
     fn vocab_size(&self) -> usize {
         self.model.cfg.vocab
     }
@@ -335,6 +538,8 @@ impl Backend for BailingBackend {
         if self.dead() {
             return nan_row(candidates);
         }
+        // a whole piece in one call: not a slice of a planned prefill
+        self.slices.remove(&(slot as usize));
         let mut run = || -> Result<RowOutput, crate::error::ModelError> {
             if start == 0 {
                 self.model.begin_slot(slot as usize)?;
@@ -343,6 +548,7 @@ impl Backend for BailingBackend {
                 .model
                 .prefill_chunk(slot as usize, start as usize, tokens, Some(candidates))?
                 .ok_or_else(|| crate::error::ModelError::Request("empty prefill".into()))?;
+            self.model.keep_head_row(slot)?;
             let r = &c;
             Ok(RowOutput {
                 ids: r.ids[..candidates.min(r.count)].iter().map(|&x| x as u32).collect(),
@@ -368,7 +574,7 @@ impl Backend for BailingBackend {
         candidates: usize,
     ) -> PrefillStep {
         debug_assert!(images.is_empty(), "bailing_moe_v3 has no vision");
-        self.prefill_at(slot, prompt, done, candidates, &[], false).step
+        self.prefill_mode_at(slot, prompt, done, candidates, &[], false).step
     }
 
     fn prefill_slice_cuts(
@@ -381,7 +587,7 @@ impl Backend for BailingBackend {
         cuts: &[usize],
     ) -> CutStep {
         let cuts = if self.prefix.is_some() && images.is_empty() { cuts } else { &[] };
-        self.prefill_at(slot, prompt, done, candidates, cuts, true)
+        self.prefill_mode_at(slot, prompt, done, candidates, cuts, true)
     }
 
     fn step(&mut self, reqs: &[RowRequest], candidates: usize) -> Vec<Vec<RowOutput>> {
@@ -390,8 +596,12 @@ impl Backend for BailingBackend {
             return nans();
         }
         let b = RowBatch::from_requests(reqs);
+        self.last_rows.clear();
         match self.model.window_candidates(&b, candidates) {
             Ok(c) => {
+                if self.model.head_rows.any() {
+                    self.last_rows = reqs.iter().enumerate().map(|(i, q)| (q.slot, b.seq_rows(i).collect())).collect();
+                }
                 let out: Vec<Vec<RowOutput>> = (0..reqs.len())
                     .map(|i| {
                         b.seq_rows(i)
@@ -421,6 +631,8 @@ impl Backend for BailingBackend {
     fn release(&mut self, slot: usize) {
         self.records.remove(&slot); // a readout that was cancelled or failed leaves its records behind
         self.drop_slot(slot);
+        // the slot's next request says for itself whether it reads full rows
+        self.model.head_rows.watch(slot, false);
     }
 
     fn propose(&mut self, slot: usize, tokens: &[u32], _sampling: &Sampling, max: usize) -> Option<Vec<u32>> {
@@ -437,8 +649,8 @@ impl Backend for BailingBackend {
         }
     }
 
-    fn prefix_caps(&self) -> Option<PrefixCaps> {
-        self.prefix
+    fn prefix_store(&self) -> gb_engine::PrefixStore {
+        gb_engine::PrefixStore::from_caps(self.prefix, "no prefix cache at this boot")
     }
 
     /// The prefix cache's cut grid (the engine rounds every planned cut down to a multiple of this): the KDA
@@ -466,6 +678,8 @@ impl Backend for BailingBackend {
         if self.prefix.is_none() {
             return Err("this backend has no prefix cache".into());
         }
+        // a restore begins a new prompt in the slot: whatever was being prefilled there is gone
+        self.slices.remove(&slot);
         match self.model.restore_prefix(slot, handle.snap, &handle.pages, len) {
             Ok(()) => Ok(()),
             Err(e) => {
@@ -512,6 +726,146 @@ mod tests {
         // a segment that started off the grid keeps its own grid
         assert!(on_cut_grid(100 + 32, 100) && !on_cut_grid(128, 100));
         assert!(!on_cut_grid(10, 20));
+    }
+
+    /// One forward the model runs for a prompt: rows `start..end`, whether the head runs on its last row, and whether a snapshot is
+    /// taken at `end`.
+    type Piece = (usize, usize, bool, bool);
+
+    /// What ONE whole-prompt call ran before prefills were sliced, transcribed from that loop: the waypoints are the active cuts and
+    /// the prompt's end, each segment goes to `BailingModel::prefill_chunk` (chunks of `rows` rows from the segment's start, the head
+    /// on the last chunk of the last segment), and a snapshot follows a segment that ends at an active cut.
+    fn whole_call(done: usize, n: usize, rows: usize, cuts: &[usize], limit: usize, declined: &[usize]) -> Vec<Piece> {
+        let mut eligible: Vec<usize> = Vec::new();
+        for &c in cuts {
+            if !(c > done && c <= n && on_cut_grid(c, done)) || declined.contains(&c) {
+                continue;
+            }
+            eligible.push(c);
+        }
+        let active: Vec<usize> = if eligible.len() > limit { eligible.split_off(eligible.len() - limit) } else { eligible };
+        let mut waypoints = active.clone();
+        if waypoints.last().copied() != Some(n) {
+            waypoints.push(n);
+        }
+        let mut out = Vec::new();
+        let mut cur = done;
+        for &seg_end in &waypoints {
+            let mut at = cur;
+            while at < seg_end {
+                let end = (at + rows).min(seg_end);
+                out.push((at, end, seg_end == n && end == seg_end, active.contains(&seg_end) && end == seg_end));
+                at = end;
+            }
+            cur = seg_end;
+        }
+        out
+    }
+
+    /// The same prompt through the slices: the plan made at the first slice, then one [`slice_end`] a call. `drop_cuts_after` is the
+    /// call from which the engine passes no cuts any more (it does once its own list is empty); `usize::MAX` never.
+    fn sliced_calls(
+        done: usize,
+        n: usize,
+        rows: usize,
+        cuts: &[usize],
+        limit: usize,
+        declined: &[usize],
+        drop_cuts_after: usize,
+    ) -> (Vec<Piece>, usize) {
+        let active = plan_active_cuts(cuts, done, n, limit, |c| !declined.contains(&c));
+        let mut plan: Option<SlicePlan> = None;
+        let (mut out, mut at, mut calls) = (Vec::new(), done, 0usize);
+        while at < n {
+            // a later call finds the plan of this prompt at its own offset, as `prefill_at` does
+            let act = match &plan {
+                Some(p) if p.total == n && p.next == at => p.active.clone(),
+                _ => active.clone(),
+            };
+            let end = slice_end(at, n, rows, &act);
+            assert!(end > at && end <= n, "a slice must advance and stay inside the prompt ({at} -> {end} of {n})");
+            let asked: &[usize] = if calls >= drop_cuts_after { &[] } else { cuts };
+            out.push((at, end, end == n, act.contains(&end) && asked.contains(&end)));
+            plan = (end < n).then(|| SlicePlan { total: n, next: end, active: act });
+            at = end;
+            calls += 1;
+        }
+        (out, calls)
+    }
+
+    /// The bit-identity argument at one slot, without weights: a sliced prefill hands the model the same forwards, in the same order,
+    /// with the head and the snapshot at the same places, as the whole-prompt call it replaces. Cold prompts, restored starts on and
+    /// off the row grid, a cut at the prompt's end, no free snapshot, a cut the memory guard declines, cuts off the KDA grid.
+    #[test]
+    fn a_sliced_prefill_runs_the_forwards_of_the_whole_prompt_call() {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |m: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % m as u64) as usize
+        };
+        let mut with_cut = 0;
+        for case in 0..4000 {
+            let rows = [128usize, 256, 512, 1024, 2048, 4096][next(6)];
+            let done = if case % 3 == 0 { 0 } else { next(40) * 16 + if case % 7 == 0 { next(16) } else { 0 } };
+            let n = done + 1 + next(6 * rows);
+            let mut cuts: Vec<usize> = (0..next(4)).map(|_| done + next(n - done + 40)).collect();
+            if case % 11 == 0 {
+                cuts.push(n); // a cut at the prompt's end
+            }
+            if case % 5 == 0 {
+                cuts.push(done + (1 + next(((n - done) / 16).max(1))) * 16); // one surely on the grid
+            }
+            cuts.sort_unstable();
+            cuts.dedup();
+            let limit = [0usize, 1, 1, 1, 2][next(5)];
+            let declined: Vec<usize> = if case % 13 == 0 { cuts.iter().copied().rev().take(1).collect() } else { Vec::new() };
+            let want = whole_call(done, n, rows, &cuts, limit, &declined);
+            let (got, calls) = sliced_calls(done, n, rows, &cuts, limit, &declined, usize::MAX);
+            assert_eq!(got, want, "case {case}: done {done} n {n} rows {rows} cuts {cuts:?} limit {limit} declined {declined:?}");
+            assert_eq!(calls, want.len(), "one forward a call");
+            assert!(got.iter().all(|&(a, b, _, _)| b > a && b - a <= rows), "no slice is wider than a chunk");
+            assert_eq!(got.iter().filter(|p| p.2).count(), 1, "the head runs once, on the last row");
+            with_cut += usize::from(got.iter().any(|p| p.3));
+            // an engine that stops passing its cuts moves no boundary: only the snapshot is not taken
+            let (bare, _) = sliced_calls(done, n, rows, &cuts, limit, &declined, 1);
+            let ends = |v: &[Piece]| v.iter().map(|&(a, b, h, _)| (a, b, h)).collect::<Vec<_>>();
+            assert_eq!(ends(&bare), ends(&want), "case {case}: boundaries without the cuts");
+        }
+        assert!(with_cut > 200, "the cases must exercise snapshots ({with_cut})");
+    }
+
+    #[test]
+    fn one_slot_slices_and_more_slots_prefill_the_whole_prompt() {
+        assert_eq!(PrefillMode::for_slots(0), PrefillMode::Sliced);
+        assert_eq!(PrefillMode::for_slots(1), PrefillMode::Sliced, "the shipped profile serves one slot");
+        for slots in [2, 3, 8, 64] {
+            assert_eq!(PrefillMode::for_slots(slots), PrefillMode::Whole, "{slots} slots");
+        }
+        // the engine's row cap reaches neither mode; the boot reason names the one in use, not the pre-slicing "whole prompt"
+        let (one, many) = (PrefillMode::Sliced.row_limit_reason(), PrefillMode::Whole.row_limit_reason());
+        assert!(one.contains("one model chunk") && many.contains("whole prompt") && one != many);
+        assert!(!one.contains("PR-A5") && !many.contains("PR-A5"));
+        assert!(PrefillMode::Whole.boot_line().contains("sliced=off"));
+        assert!(PrefillMode::Sliced.boot_line().contains("sliced=on"));
+    }
+
+    #[test]
+    fn a_slice_is_one_chunk_or_ends_at_the_planned_cut() {
+        assert_eq!(slice_end(0, 2000, 512, &[]), 512);
+        assert_eq!(slice_end(1536, 2000, 512, &[]), 2000);
+        assert_eq!(slice_end(0, 2000, 512, &[1296]), 512);
+        assert_eq!(slice_end(1024, 2000, 512, &[1296]), 1296, "the slice stops at the cut");
+        assert_eq!(slice_end(1296, 2000, 512, &[1296]), 1808, "and the next segment's chunks start there");
+        assert_eq!(slice_end(0, 100, 0, &[]), 1, "a zero chunk still moves");
+        // the plan keeps the furthest cuts on the segment's grid, and none past the prompt or before the start
+        assert_eq!(plan_active_cuts(&[16, 100, 512, 1296, 3000], 0, 2000, 1, |_| true), vec![1296]);
+        assert_eq!(plan_active_cuts(&[16, 100, 512, 1296], 0, 2000, 2, |_| true), vec![512, 1296]);
+        assert_eq!(plan_active_cuts(&[512, 1296], 0, 2000, 1, |c| c != 1296), vec![512]);
+        assert_eq!(plan_active_cuts(&[512, 1296], 512, 2000, 1, |_| true), vec![1296]);
+        assert!(plan_active_cuts(&[512, 1296], 0, 2000, 0, |_| true).is_empty());
+        assert_eq!(plan_active_cuts(&[2000], 0, 2000, 1, |_| true), vec![2000]);
     }
 
     /// A readout asks every row about the prompt token after it, across slice boundaries too, and the last row about none; its

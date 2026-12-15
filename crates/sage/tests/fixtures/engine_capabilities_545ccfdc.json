@@ -1,0 +1,940 @@
+[
+  {
+    "block": 128,
+    "capture": {
+      "multi_node": {
+        "runner": false,
+        "split": "rows"
+      },
+      "reason": null,
+      "route": "rust",
+      "source_formats": [
+        "bf16",
+        "f16",
+        "f32"
+      ],
+      "teacher": "qwen3_5"
+    },
+    "family": "qwen3_5",
+    "reason": null,
+    "roles": {
+      "attention": {
+        "keep_precision": false,
+        "tier": "fast",
+        "widths": [
+          1.0,
+          2.0,
+          3.0,
+          4.0,
+          5.0,
+          6.0,
+          7.0,
+          8.0
+        ]
+      },
+      "embed": {
+        "keep_precision": true,
+        "tier": "fast",
+        "widths": []
+      },
+      "head": {
+        "keep_precision": false,
+        "tier": "fast",
+        "widths": [
+          1.0,
+          2.0,
+          3.0,
+          4.0,
+          5.0,
+          6.0,
+          7.0,
+          8.0
+        ]
+      },
+      "mlp": {
+        "keep_precision": false,
+        "tier": "fast",
+        "widths": [
+          1.0,
+          2.0,
+          3.0,
+          4.0,
+          5.0,
+          6.0,
+          7.0,
+          8.0
+        ]
+      },
+      "norm": {
+        "keep_precision": true,
+        "tier": "fast",
+        "widths": []
+      },
+      "vision": {
+        "keep_precision": false,
+        "tier": "fast",
+        "widths": [
+          1.0,
+          2.0,
+          3.0,
+          4.0,
+          5.0,
+          6.0,
+          7.0,
+          8.0
+        ]
+      }
+    },
+    "schema": "rexl3.capabilities.v1",
+    "servable": true,
+    "sha256": "sha256:7df4830f8e0009994df2b14bfe6ba0bebbf244aa66ccbe6233ac42910e28c0cd",
+    "shape_rules": [],
+    "speed": []
+  },
+  {
+    "block": 128,
+    "capture": {
+      "multi_node": {
+        "runner": false,
+        "split": null
+      },
+      "reason": "no calibration teacher for this family in this build; the generic route (reference-implementation hooks) is planned",
+      "route": "none",
+      "source_formats": [],
+      "teacher": null
+    },
+    "family": "glm5_next",
+    "reason": null,
+    "roles": {
+      "attention": {
+        "keep_precision": false,
+        "tier": "fast",
+        "widths": [
+          1.0,
+          2.0,
+          3.0,
+          4.0,
+          5.0,
+          6.0,
+          7.0,
+          8.0
+        ]
+      },
+      "embed": {
+        "keep_precision": true,
+        "tier": "fast",
+        "widths": []
+      },
+      "expert": {
+        "keep_precision": false,
+        "tier": "fast",
+        "widths": [
+          1.0,
+          2.0,
+          3.0,
+          4.0,
+          5.0,
+          6.0,
+          7.0,
+          8.0
+        ]
+      },
+      "head": {
+        "keep_precision": false,
+        "tier": "fast",
+        "widths": [
+          1.0,
+          2.0,
+          3.0,
+          4.0,
+          5.0,
+          6.0,
+          7.0,
+          8.0
+        ]
+      },
+      "mlp": {
+        "keep_precision": false,
+        "tier": "fast",
+        "widths": [
+          1.0,
+          2.0,
+          3.0,
+          4.0,
+          5.0,
+          6.0,
+          7.0,
+          8.0
+        ]
+      },
+      "mtp": {
+        "keep_precision": false,
+        "tier": "fast",
+        "widths": [
+          1.0,
+          2.0,
+          3.0,
+          4.0,
+          5.0,
+          6.0,
+          7.0,
+          8.0
+        ]
+      },
+      "norm": {
+        "keep_precision": true,
+        "tier": "fast",
+        "widths": []
+      },
+      "router": {
+        "keep_precision": true,
+        "tier": "fast",
+        "widths": []
+      },
+      "shared_expert": {
+        "keep_precision": false,
+        "tier": "fast",
+        "widths": [
+          1.0,
+          2.0,
+          3.0,
+          4.0,
+          5.0,
+          6.0,
+          7.0,
+          8.0
+        ]
+      },
+      "vision": {
+        "keep_precision": true,
+        "tier": "fast",
+        "widths": [
+          1.0,
+          2.0,
+          3.0,
+          4.0,
+          5.0,
+          6.0,
+          7.0,
+          8.0
+        ]
+      }
+    },
+    "schema": "rexl3.capabilities.v1",
+    "servable": true,
+    "sha256": "sha256:02f52b1dd423d1aab975ede57db0d3abd984d9bc327a460a5b06675a363ea6b8",
+    "shape_rules": [],
+    "speed": []
+  },
+  {
+    "block": 128,
+    "capture": {
+      "multi_node": {
+        "runner": false,
+        "split": null
+      },
+      "reason": "no calibration teacher for this family in this build; the generic route (reference-implementation hooks) is planned",
+      "route": "none",
+      "source_formats": [],
+      "teacher": null
+    },
+    "family": "qwen_flash_next",
+    "reason": null,
+    "roles": {
+      "attention": {
+        "keep_precision": false,
+        "tier": "fast",
+        "widths": [
+          1.0,
+          2.0,
+          3.0,
+          4.0,
+          5.0,
+          6.0,
+          7.0,
+          8.0
+        ]
+      },
+      "embed": {
+        "keep_precision": true,
+        "tier": "fast",
+        "widths": []
+      },
+      "expert": {
+        "keep_precision": false,
+        "tier": "fast",
+        "widths": [
+          1.0,
+          2.0,
+          3.0,
+          4.0,
+          5.0,
+          6.0,
+          7.0,
+          8.0
+        ]
+      },
+      "head": {
+        "keep_precision": false,
+        "tier": "fast",
+        "widths": [
+          1.0,
+          2.0,
+          3.0,
+          4.0,
+          5.0,
+          6.0,
+          7.0,
+          8.0
+        ]
+      },
+      "mtp": {
+        "keep_precision": false,
+        "tier": "fast",
+        "widths": [
+          1.0,
+          2.0,
+          3.0,
+          4.0,
+          5.0,
+          6.0,
+          7.0,
+          8.0
+        ]
+      },
+      "norm": {
+        "keep_precision": true,
+        "tier": "fast",
+        "widths": []
+      },
+      "router": {
+        "keep_precision": true,
+        "tier": "fast",
+        "widths": []
+      },
+      "shared_expert": {
+        "keep_precision": false,
+        "tier": "fast",
+        "widths": [
+          1.0,
+          2.0,
+          3.0,
+          4.0,
+          5.0,
+          6.0,
+          7.0,
+          8.0
+        ]
+      },
+      "vision": {
+        "keep_precision": true,
+        "reason": "not servable yet: the vision tower is not built for this family",
+        "tier": "none",
+        "widths": []
+      }
+    },
+    "schema": "rexl3.capabilities.v1",
+    "servable": true,
+    "sha256": "sha256:939f5806621e15478ba8989bd151e63a952d846cdbc12e78a0b398f8f78e5bfb",
+    "shape_rules": [],
+    "speed": []
+  },
+  {
+    "block": 128,
+    "capture": {
+      "multi_node": {
+        "runner": false,
+        "split": null
+      },
+      "reason": "no calibration teacher for this family in this build; the generic route (reference-implementation hooks) is planned",
+      "route": "none",
+      "source_formats": [],
+      "teacher": null
+    },
+    "family": "mimo_v2",
+    "reason": "not servable yet: this build has no engine for the family (its probe reports the components it needs)",
+    "roles": {
+      "attention": {
+        "keep_precision": false,
+        "reason": "not servable yet: this build has no engine for the family (its probe reports the components it needs)",
+        "tier": "none",
+        "widths": [
+          1.0,
+          2.0,
+          3.0,
+          4.0,
+          5.0,
+          6.0,
+          7.0,
+          8.0
+        ]
+      },
+      "embed": {
+        "keep_precision": true,
+        "reason": "not servable yet: this build has no engine for the family (its probe reports the components it needs)",
+        "tier": "none",
+        "widths": []
+      },
+      "expert": {
+        "keep_precision": false,
+        "reason": "not servable yet: this build has no engine for the family (its probe reports the components it needs)",
+        "tier": "none",
+        "widths": [
+          1.0,
+          2.0,
+          3.0,
+          4.0,
+          5.0,
+          6.0,
+          7.0,
+          8.0
+        ]
+      },
+      "head": {
+        "keep_precision": false,
+        "reason": "not servable yet: this build has no engine for the family (its probe reports the components it needs)",
+        "tier": "none",
+        "widths": [
+          1.0,
+          2.0,
+          3.0,
+          4.0,
+          5.0,
+          6.0,
+          7.0,
+          8.0
+        ]
+      },
+      "mlp": {
+        "keep_precision": false,
+        "reason": "not servable yet: this build has no engine for the family (its probe reports the components it needs)",
+        "tier": "none",
+        "widths": [
+          1.0,
+          2.0,
+          3.0,
+          4.0,
+          5.0,
+          6.0,
+          7.0,
+          8.0
+        ]
+      },
+      "norm": {
+        "keep_precision": true,
+        "reason": "not servable yet: this build has no engine for the family (its probe reports the components it needs)",
+        "tier": "none",
+        "widths": []
+      },
+      "router": {
+        "keep_precision": true,
+        "reason": "not servable yet: this build has no engine for the family (its probe reports the components it needs)",
+        "tier": "none",
+        "widths": []
+      }
+    },
+    "schema": "rexl3.capabilities.v1",
+    "servable": false,
+    "sha256": "sha256:6a61efd466b0871780a0b40c4f0d8d17dc24e8d278742de033b76856c444b41c",
+    "shape_rules": [],
+    "speed": []
+  },
+  {
+    "block": 128,
+    "capture": {
+      "multi_node": {
+        "runner": false,
+        "split": null
+      },
+      "reason": "no calibration teacher for this family in this build; the generic route (reference-implementation hooks) is planned",
+      "route": "none",
+      "source_formats": [],
+      "teacher": null
+    },
+    "family": "nemotron_h_omni",
+    "reason": null,
+    "roles": {
+      "attention": {
+        "keep_precision": false,
+        "tier": "fast",
+        "widths": [
+          1.0,
+          2.0,
+          3.0,
+          4.0,
+          5.0,
+          6.0,
+          7.0,
+          8.0
+        ]
+      },
+      "embed": {
+        "keep_precision": true,
+        "tier": "fast",
+        "widths": []
+      },
+      "expert": {
+        "fast_widths": [
+          2.0,
+          3.0,
+          4.0,
+          5.0,
+          6.0,
+          7.0,
+          8.0
+        ],
+        "keep_precision": true,
+        "reason": "1-bit experts run the generic MoE path; 2 to 8 bits run the fast path",
+        "tier": "generic",
+        "widths": [
+          1.0,
+          2.0,
+          3.0,
+          4.0,
+          5.0,
+          6.0,
+          7.0,
+          8.0
+        ]
+      },
+      "head": {
+        "keep_precision": true,
+        "tier": "fast",
+        "widths": [
+          1.0,
+          2.0,
+          3.0,
+          4.0,
+          5.0,
+          6.0,
+          7.0,
+          8.0
+        ]
+      },
+      "mlp": {
+        "keep_precision": true,
+        "tier": "fast",
+        "widths": [
+          1.0,
+          2.0,
+          3.0,
+          4.0,
+          5.0,
+          6.0,
+          7.0,
+          8.0
+        ]
+      },
+      "mtp": {
+        "keep_precision": true,
+        "tier": "fast",
+        "widths": [
+          1.0,
+          2.0,
+          3.0,
+          4.0,
+          5.0,
+          6.0,
+          7.0,
+          8.0
+        ]
+      },
+      "norm": {
+        "keep_precision": true,
+        "tier": "fast",
+        "widths": []
+      },
+      "router": {
+        "keep_precision": true,
+        "tier": "fast",
+        "widths": []
+      },
+      "shared_expert": {
+        "fast_widths": [
+          2.0,
+          3.0,
+          4.0,
+          5.0,
+          6.0,
+          7.0,
+          8.0
+        ],
+        "keep_precision": true,
+        "reason": "1-bit experts run the generic MoE path; 2 to 8 bits run the fast path",
+        "tier": "generic",
+        "widths": [
+          1.0,
+          2.0,
+          3.0,
+          4.0,
+          5.0,
+          6.0,
+          7.0,
+          8.0
+        ]
+      },
+      "vision": {
+        "keep_precision": true,
+        "tier": "fast",
+        "widths": []
+      }
+    },
+    "schema": "rexl3.capabilities.v1",
+    "servable": true,
+    "sha256": "sha256:cbe6a65699d7acee56c8e5216e466d7f8435fa70ffaee3929e4951295a6b60f8",
+    "shape_rules": [],
+    "speed": []
+  },
+  {
+    "block": 128,
+    "capture": {
+      "multi_node": {
+        "runner": false,
+        "split": "rows"
+      },
+      "reason": null,
+      "route": "rust",
+      "source_formats": [
+        "bf16",
+        "f16",
+        "f32"
+      ],
+      "teacher": "qwen3_5"
+    },
+    "family": "minicpmv4_7",
+    "reason": null,
+    "roles": {
+      "attention": {
+        "keep_precision": false,
+        "tier": "fast",
+        "widths": [
+          1.0,
+          2.0,
+          3.0,
+          4.0,
+          5.0,
+          6.0,
+          7.0,
+          8.0
+        ]
+      },
+      "embed": {
+        "keep_precision": true,
+        "tier": "fast",
+        "widths": []
+      },
+      "expert": {
+        "keep_precision": false,
+        "tier": "fast",
+        "widths": [
+          1.0,
+          2.0,
+          3.0,
+          4.0,
+          5.0,
+          6.0,
+          7.0,
+          8.0
+        ]
+      },
+      "head": {
+        "keep_precision": false,
+        "tier": "fast",
+        "widths": [
+          1.0,
+          2.0,
+          3.0,
+          4.0,
+          5.0,
+          6.0,
+          7.0,
+          8.0
+        ]
+      },
+      "norm": {
+        "keep_precision": true,
+        "tier": "fast",
+        "widths": []
+      },
+      "router": {
+        "keep_precision": true,
+        "tier": "fast",
+        "widths": []
+      },
+      "shared_expert": {
+        "keep_precision": false,
+        "tier": "fast",
+        "widths": [
+          1.0,
+          2.0,
+          3.0,
+          4.0,
+          5.0,
+          6.0,
+          7.0,
+          8.0
+        ]
+      },
+      "vision": {
+        "keep_precision": true,
+        "tier": "fast",
+        "widths": []
+      }
+    },
+    "schema": "rexl3.capabilities.v1",
+    "servable": true,
+    "sha256": "sha256:7d7bed1d76896ba9a89a69c61acc315114d8525ee3a0b7f253dd2d86e9abcc16",
+    "shape_rules": [
+      "(hidden, moe_intermediate) is one the MoE kernels are built for ((2560, 640), (2048, 512) or (3072, 1024)), and every (K, N) has a decode plan and a pinned prefill GEMM; a boot refuses any other shape by name"
+    ],
+    "speed": []
+  },
+  {
+    "block": 128,
+    "capture": {
+      "multi_node": {
+        "runner": false,
+        "split": null
+      },
+      "reason": "no calibration teacher for this family in this build; the generic route (reference-implementation hooks) is planned",
+      "route": "none",
+      "source_formats": [],
+      "teacher": null
+    },
+    "family": "deepseek_v41",
+    "reason": null,
+    "roles": {
+      "attention": {
+        "keep_precision": true,
+        "tier": "fast",
+        "widths": [
+          1.0,
+          2.0,
+          3.0,
+          4.0,
+          5.0,
+          6.0,
+          7.0,
+          8.0
+        ]
+      },
+      "embed": {
+        "keep_precision": true,
+        "tier": "fast",
+        "widths": []
+      },
+      "expert": {
+        "keep_precision": false,
+        "tier": "fast",
+        "widths": [
+          1.0,
+          2.0,
+          3.0,
+          4.0,
+          5.0,
+          6.0,
+          7.0,
+          8.0
+        ]
+      },
+      "head": {
+        "keep_precision": true,
+        "tier": "fast",
+        "widths": [
+          1.0,
+          2.0,
+          3.0,
+          4.0,
+          5.0,
+          6.0,
+          7.0,
+          8.0
+        ]
+      },
+      "mtp": {
+        "keep_precision": true,
+        "tier": "fast",
+        "widths": [
+          1.0,
+          2.0,
+          3.0,
+          4.0,
+          5.0,
+          6.0,
+          7.0,
+          8.0
+        ]
+      },
+      "norm": {
+        "keep_precision": true,
+        "tier": "fast",
+        "widths": []
+      },
+      "router": {
+        "keep_precision": true,
+        "tier": "fast",
+        "widths": []
+      },
+      "shared_expert": {
+        "keep_precision": true,
+        "tier": "fast",
+        "widths": [
+          1.0,
+          2.0,
+          3.0,
+          4.0,
+          5.0,
+          6.0,
+          7.0,
+          8.0
+        ]
+      },
+      "vision": {
+        "keep_precision": true,
+        "tier": "fast",
+        "widths": []
+      }
+    },
+    "schema": "rexl3.capabilities.v1",
+    "servable": true,
+    "sha256": "sha256:28cce3931bef8116caa54b613346990034cac4a17cdc89795055195965b18390",
+    "shape_rules": [],
+    "speed": []
+  },
+  {
+    "block": 128,
+    "capture": {
+      "multi_node": {
+        "runner": false,
+        "split": null
+      },
+      "reason": "no calibration teacher for this family in this build; the generic route (reference-implementation hooks) is planned",
+      "route": "none",
+      "source_formats": [],
+      "teacher": null
+    },
+    "family": "bailing_moe_v3",
+    "reason": null,
+    "roles": {
+      "attention": {
+        "keep_precision": false,
+        "tier": "fast",
+        "widths": [
+          1.0,
+          1.5,
+          2.0,
+          2.5,
+          3.0,
+          3.5,
+          4.0,
+          5.0,
+          6.0,
+          7.0,
+          8.0
+        ]
+      },
+      "embed": {
+        "keep_precision": true,
+        "tier": "fast",
+        "widths": []
+      },
+      "expert": {
+        "keep_precision": false,
+        "tier": "fast",
+        "widths": [
+          1.0,
+          1.5,
+          2.0,
+          2.5,
+          3.0,
+          3.5,
+          4.0,
+          5.0,
+          6.0,
+          7.0,
+          8.0
+        ]
+      },
+      "head": {
+        "keep_precision": false,
+        "tier": "fast",
+        "widths": [
+          1.0,
+          2.0,
+          3.0,
+          4.0,
+          5.0,
+          6.0,
+          7.0,
+          8.0
+        ]
+      },
+      "mlp": {
+        "keep_precision": false,
+        "tier": "fast",
+        "widths": [
+          1.0,
+          1.5,
+          2.0,
+          2.5,
+          3.0,
+          3.5,
+          4.0,
+          5.0,
+          6.0,
+          7.0,
+          8.0
+        ]
+      },
+      "mtp": {
+        "keep_precision": false,
+        "tier": "fast",
+        "widths": [
+          1.0,
+          1.5,
+          2.0,
+          2.5,
+          3.0,
+          3.5,
+          4.0,
+          5.0,
+          6.0,
+          7.0,
+          8.0
+        ]
+      },
+      "norm": {
+        "keep_precision": true,
+        "tier": "fast",
+        "widths": []
+      },
+      "router": {
+        "keep_precision": true,
+        "tier": "fast",
+        "widths": []
+      },
+      "shared_expert": {
+        "keep_precision": false,
+        "tier": "fast",
+        "widths": [
+          1.0,
+          1.5,
+          2.0,
+          2.5,
+          3.0,
+          3.5,
+          4.0,
+          5.0,
+          6.0,
+          7.0,
+          8.0
+        ]
+      }
+    },
+    "schema": "rexl3.capabilities.v1",
+    "servable": true,
+    "sha256": "sha256:3c32e832f5b6969e30aaba148562ec0df20dbf89528bf6bc3543eaaf1c4c0813",
+    "shape_rules": [],
+    "speed": []
+  }
+]

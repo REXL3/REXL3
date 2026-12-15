@@ -239,7 +239,20 @@ pub fn render_own_metrics(app: &App) -> String {
 async fn metrics(
     axum::extract::State(app): axum::extract::State<App>,
     axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+    headers: HeaderMap,
 ) -> Response {
+    // the backends ask for their key on `/metrics`; a router that holds the key must not hand their series to a caller without it
+    let key = app.cfg.backend_api_key.clone();
+    if let Some(k) = &key {
+        if !k.admits(headers.get_all(axum::http::header::AUTHORIZATION).iter().map(|v| v.as_bytes())) {
+            let body = serde_json::json!({"error": {
+                "message": "this router's /metrics requires the backends' API key: send `Authorization: Bearer <key>`",
+                "type": "invalid_request_error", "code": "invalid_api_key"}});
+            let mut r = (StatusCode::UNAUTHORIZED, axum::Json(body)).into_response();
+            r.headers_mut().insert(axum::http::header::WWW_AUTHENTICATE, axum::http::HeaderValue::from_static("Bearer"));
+            return r;
+        }
+    }
     let mut out = render_own_metrics(&app);
     if q.get("scope").map(String::as_str) != Some("router") {
         let backends = app.backends();
@@ -247,8 +260,13 @@ async fn metrics(
         let scrapes = backends.iter().map(|b| {
             let client = app.client.clone();
             let url = format!("{}/metrics", b.url);
+            let bearer = key.as_ref().map(|k| k.bearer());
             async move {
-                match client.get(url).timeout(timeout).send().await {
+                let mut req = client.get(url).timeout(timeout);
+                if let Some(b) = bearer {
+                    req = req.header(axum::http::header::AUTHORIZATION, b);
+                }
+                match req.send().await {
                     Ok(resp) if resp.status().is_success() => resp.text().await.unwrap_or_default(),
                     _ => String::new(),
                 }

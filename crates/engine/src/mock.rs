@@ -59,6 +59,8 @@ pub struct MockOptions {
     /// Sleep this long in every `step` (the mock is otherwise instantaneous, so a test could not observe a running request).
     pub step_ms: u64,
     pub boot_ms: u64,
+    /// Hold the boot this long with no checkpoint, before the checkpointed `boot_ms` wait (a weight read between two checkpoints).
+    pub boot_block_ms: u64,
     /// Sleep this long in every prefill slice.
     pub prefill_ms: u64,
     /// Prefill in slices of this many tokens (0: the whole prompt at once).
@@ -68,6 +70,8 @@ pub struct MockOptions {
     pub faults: Faults,
     /// Panic while the server builds the engine (the server checks this; the backend itself is never built).
     pub panic_boot: bool,
+    /// Refuse the boot by name while the server builds the engine, as a memory plan that does not fit does (`gb_engine::boot::refuse`).
+    pub refuse_boot: bool,
     /// A prefix cache of this many entries (0: none): paged KV, snapshot slots, a path-dependent state and a native draft, as
     /// `MockBackend::with_prefix_cache` gives them.
     pub prefix_cache: usize,
@@ -84,14 +88,19 @@ pub struct MockOptions {
     pub compact_rows: bool,
     /// Serve the `prompt_logprobs` readout only (`Backend::score_supported` false, `score_rows_supported` true).
     pub readout_only: bool,
+    /// Read full logits rows back (`Backend::full_row`), as the sampling penalties' exact fallback needs. Off: the mock refuses
+    /// penalised requests, as a backend without the readback does.
+    pub full_rows: bool,
 }
 
 impl MockOptions {
     /// `key=value,key=value`: `step_ms`, `prefill_ms`, `slice`, `vocab`, `panic_step`, `fatal_step`, `retry_step` (with
     /// `retry_count`, default 1), `panic_prefill`, `poison` (a token id), `panic_boot` (1: panic while building the engine),
+    /// `refuse_boot` (1: refuse the boot by name while building the engine),
     /// `prefix_cache` (entries of a prefix cache), `graphs` (1: report graph-cache counters), `prefill_floor_us` (a prefill floor a token),
     /// `last_row_only` (1: score the prompt's last row only, refusing `prompt_logprobs`), `compact_rows` (1: answer the
-    /// readout in the compact form), `readout_only` (1: serve the readout but not last-row scoring).
+    /// readout in the compact form), `readout_only` (1: serve the readout but not last-row scoring), `full_rows` (1: read full logits
+    /// rows back, so sampling penalties are served).
     pub fn parse(spec: &str) -> Result<Self, String> {
         let mut o = Self::default();
         for kv in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
@@ -99,6 +108,7 @@ impl MockOptions {
             let n: u64 = v.parse().map_err(|_| format!("--mock: `{v}` is not a number (in `{kv}`)"))?;
             match k {
                 "boot_ms" => o.boot_ms = n,
+                "boot_block_ms" => o.boot_block_ms = n,
                 "step_ms" => o.step_ms = n,
                 "prefill_ms" => o.prefill_ms = n,
                 "slice" => o.slice = n as usize,
@@ -113,12 +123,14 @@ impl MockOptions {
                 "panic_prefill" => o.faults.panic_at_prefill = Some(n),
                 "poison" => o.faults.poison_first_token = Some(n as u32),
                 "panic_boot" => o.panic_boot = n != 0,
+                "refuse_boot" => o.refuse_boot = n != 0,
                 "prefix_cache" => o.prefix_cache = n as usize,
                 "graphs" => o.graphs = n != 0,
                 "prefill_floor_us" => o.prefill_floor_us = n,
                 "last_row_only" => o.last_row_only = n != 0,
                 "compact_rows" => o.compact_rows = n != 0,
                 "readout_only" => o.readout_only = n != 0,
+                "full_rows" => o.full_rows = n != 0,
                 _ => return Err(format!("--mock: unknown option `{k}`")),
             }
         }
@@ -148,6 +160,9 @@ impl MockOptions {
         }
         if self.readout_only {
             b = b.with_readout_only();
+        }
+        if self.full_rows {
+            b = b.with_full_rows();
         }
         if self.prefix_cache > 0 {
             let units = self.prefix_cache;
@@ -180,7 +195,9 @@ pub fn mock_logits(ctx: &[u32], vocab: usize) -> Vec<f32> {
     let n = ctx.len();
     let copied = (n >= 3)
         .then(|| (0..n - 2).rev().find(|&i| ctx[i] as u64 == b && ctx[i + 1] as u64 == a).map(|i| ctx[i + 2] as usize))
-        .flatten();
+        .flatten()
+        // a context can hold ids outside the mock's vocabulary (an image placeholder's content hash): never copy one
+        .filter(|&t| t < vocab);
     let peak = copied.unwrap_or(((a * 31 + b * 7 + 3) % v) as usize);
     let second = ((a * 17 + 5) % v) as usize;
     let key = h(a, b);
@@ -389,6 +406,18 @@ pub struct MockBackend {
     records: std::collections::BTreeMap<usize, Option<crate::score::RowRecords>>,
     /// Serve the readout but not last-row scoring.
     readout_only: bool,
+    /// Keep every row's full logits for `Backend::full_row` (`with_full_rows`): the last step's, by request and row, and each slot's
+    /// last prompt row.
+    full_rows: bool,
+    last_step_full: Vec<Vec<Vec<f32>>>,
+    /// The slot of each request of the last step (`RowAt::Step { req, .. }`).
+    last_step_slots: Vec<usize>,
+    prefill_full: std::collections::HashMap<usize, Vec<f32>>,
+    /// The slots the engine watches (`Backend::watch_full_rows`): `full_row` refuses any other slot, as a real reader does, and a slot
+    /// must be unwatched before it is released.
+    watched: Vec<bool>,
+    /// How many times the engine started watching a slot (shared, so a test can read it while the engine owns the mock).
+    watches: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// What the GLM shape keeps per slot outside the pages.
@@ -433,7 +462,28 @@ impl MockBackend {
             compact_rows: false,
             records: Default::default(),
             readout_only: false,
+            full_rows: false,
+            last_step_full: Vec::new(),
+            last_step_slots: Vec::new(),
+            prefill_full: Default::default(),
+            watched: vec![false; slots],
+            watches: Default::default(),
         }
+    }
+    /// A counter of how many times the engine started watching a slot's full rows (`Backend::watch_full_rows(slot, true)`), readable
+    /// after the mock moved into an engine.
+    pub fn full_row_watches(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+        self.watches.clone()
+    }
+    /// Drop every held full row: the window of [`crate::RowAt`] closes at the next call into the backend.
+    fn forget_full_rows(&mut self) {
+        self.last_step_full.clear();
+        self.prefill_full.clear();
+    }
+    /// Read full logits rows back (`Backend::full_row`): the sampling penalties' exact fallback.
+    pub fn with_full_rows(mut self) -> Self {
+        self.full_rows = true;
+        self
     }
     /// Answer a `prompt_logprobs` readout in the compact form (`Backend::take_score_records`), kept per slot.
     pub fn with_compact_score_rows(mut self) -> Self {
@@ -665,7 +715,16 @@ impl MockBackend {
             g.carry[slot] = Self::tap(self.state[slot]);
         }
         let st = self.state[slot] ^ self.glm_digest(slot, n - 1);
-        self.row(&ctx, st, candidates)
+        let l = self.logits_at(&ctx, st);
+        self.prefill_row(slot, l, candidates)
+    }
+    /// The candidates of a prompt's last row `l`, keeping `l` for `full_row` when full rows are on.
+    fn prefill_row(&mut self, slot: usize, l: Vec<f32>, candidates: usize) -> RowOutput {
+        let (ids, values) = top_candidates(&l, candidates);
+        if self.full_rows {
+            self.prefill_full.insert(slot, l);
+        }
+        RowOutput { ids, values }
     }
     /// A snapshot of `slot`'s state after `len` tokens: the recurrent state, the draft ring's window, references to the pages.
     fn capture(&mut self, slot: usize, len: usize) -> Option<Captured> {
@@ -742,7 +801,10 @@ impl MockBackend {
         // like the CUDA backend, a step that failed hands back NaN rows along with its error
         let failed = self.latched.is_some() || self.error.is_some();
         let poison = self.faults.poison_first_token;
-        reqs.iter()
+        let keep_full = self.full_rows;
+        let mut full: Vec<Vec<Vec<f32>>> = Vec::new();
+        let out = reqs
+            .iter()
             .map(|(slot, tokens, parents, first)| {
                 let slot = *slot;
                 let poisoned = failed || poison.is_some_and(|t| self.ctx[slot].first() == Some(&t));
@@ -784,7 +846,9 @@ impl MockBackend {
                         }
                         let mut c = base.clone().unwrap_or_else(|| self.ctx[slot].clone());
                         c.extend(path.iter().rev().map(|&r| tokens[r]));
-                        let mut r = self.row(&c, states[j] ^ self.glm_digest(slot, *first as usize + j), candidates);
+                        let l = self.logits_at(&c, states[j] ^ self.glm_digest(slot, *first as usize + j));
+                        let (ids, values) = top_candidates(&l, candidates);
+                        let mut r = RowOutput { ids, values };
                         if self.fault == Fault::WindowDependent && j >= 1 {
                             // demote the top candidate below the second one
                             if r.values.len() > 1 {
@@ -796,11 +860,20 @@ impl MockBackend {
                         if poisoned {
                             r.values.iter_mut().for_each(|v| *v = f32::NAN);
                         }
-                        r
+                        (r, keep_full.then_some(l))
                     })
-                    .collect()
+                    .collect::<Vec<_>>()
             })
-            .collect()
+            .map(|rows: Vec<(RowOutput, Option<Vec<f32>>)>| {
+                full.push(rows.iter().filter_map(|(_, l)| l.clone()).collect());
+                rows.into_iter().map(|(r, _)| r).collect()
+            })
+            .collect();
+        if keep_full {
+            self.last_step_full = full;
+            self.last_step_slots = reqs.iter().map(|r| r.0).collect();
+        }
+        out
     }
     /// Loud failures on demand (see [`Faults`]).
     pub fn with_faults(mut self, faults: Faults) -> Self {
@@ -828,34 +901,38 @@ impl MockBackend {
         self.deep = true;
         self
     }
-    fn row(&self, ctx: &[u32], state: u64, candidates: usize) -> RowOutput {
+    /// The full logits of the row after `ctx` at recurrent state `state`.
+    fn logits_at(&self, ctx: &[u32], state: u64) -> Vec<f32> {
         let mut l = mock_logits(ctx, self.vocab);
         if self.deep && h(state, 99) % 4 == 0 {
             // a quarter of positions have their argmax decided by the recurrent state alone
             let k = (h(state, 7) % self.vocab as u64) as usize;
             l[k] = 7.0;
         }
-        let (ids, values) = top_candidates(&l, candidates);
-        RowOutput { ids, values }
+        l
     }
 }
 
 impl Backend for MockBackend {
-    fn set_prefill_row_limit(&mut self, rows: Option<usize>) -> bool {
+    fn set_prefill_row_limit(&mut self, rows: Option<usize>) -> crate::RowLimit {
         if self.no_row_limit {
-            return false;
+            return crate::RowLimit::Unsupported("mock built without a row limit");
         }
         self.deadline_rows = rows;
-        true
+        crate::RowLimit::Applied
     }
+    crate::plain_hooks!(step_budget);
     fn cold_step_budget(&self) -> Option<Duration> {
         Some(self.step_delay + self.prefill_delay + Duration::from_millis(50))
     }
     fn prefill_floor(&self, from: usize, to: usize) -> Option<Duration> {
         self.floor_per_token.map(|t| t.saturating_mul(to.saturating_sub(from) as u32))
     }
-    fn graph_counters(&self) -> Option<crate::GraphCounters> {
-        self.graphs.then(|| crate::GraphCounters {
+    fn graph_counters(&self) -> crate::GraphTelemetry {
+        if !self.graphs {
+            return crate::GraphTelemetry::NoGraphs;
+        }
+        crate::GraphTelemetry::Counted(crate::GraphCounters {
             replays: self.step_calls,
             eager_windows: self.slice_calls,
             ..Default::default()
@@ -928,6 +1005,37 @@ impl Backend for MockBackend {
     fn vocab_size(&self) -> usize {
         self.vocab
     }
+    fn full_rows(&self) -> crate::FullRows {
+        if self.full_rows {
+            crate::FullRows::Readable
+        } else {
+            crate::FullRows::Unsupported("mock: full rows off (--mock full_rows=1)")
+        }
+    }
+    fn full_row(&mut self, at: crate::RowAt) -> crate::FullRow {
+        if !self.full_rows {
+            return crate::FullRow::Unsupported("mock: full rows off (--mock full_rows=1)");
+        }
+        let slot = match at {
+            crate::RowAt::Step { req, .. } => self.last_step_slots.get(req).copied(),
+            crate::RowAt::Prefill { slot } => Some(slot),
+        };
+        if !slot.is_some_and(|s| self.watched.get(s).copied().unwrap_or(false)) {
+            return crate::FullRow::Unsupported("mock: that slot is not watched (Backend::watch_full_rows)");
+        }
+        let row = match at {
+            crate::RowAt::Step { req, row } => self.last_step_full.get(req).and_then(|r| r.get(row)).cloned(),
+            crate::RowAt::Prefill { slot } => self.prefill_full.get(&slot).cloned(),
+        };
+        row.map_or(crate::FullRow::Unsupported("mock: that row is no longer held"), crate::FullRow::Row)
+    }
+    fn watch_full_rows(&mut self, slot: usize, on: bool) {
+        assert!(self.watched[slot] != on, "slot {slot}: watch_full_rows({on}) twice in a row");
+        self.watched[slot] = on;
+        if on {
+            self.watches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
     fn take_error(&mut self) -> Option<BackendError> {
         // a fatal error sticks, as a device fault does; anything else is reported once
         self.latched.clone().or_else(|| self.error.take())
@@ -951,6 +1059,8 @@ impl Backend for MockBackend {
         candidates: usize,
         cuts: &[usize],
     ) -> crate::CutStep {
+        // a prompt row of another slot may still be read (several prompts finish in one `prefill_slices`); a step's rows may not
+        self.last_step_full.clear();
         self.slice_calls += 1;
         if self.faults.panic_at_prefill == Some(self.slice_calls) {
             panic!("injected panic in prefill slice {}", self.slice_calls);
@@ -976,8 +1086,8 @@ impl Backend for MockBackend {
         let r = self.prefill(slot, done as u64, &prompt[done..end], candidates);
         crate::CutStep { step: crate::PrefillStep { done: end, row: (end == n).then_some(r) }, captured: Vec::new() }
     }
-    fn prefix_caps(&self) -> Option<PrefixCaps> {
-        self.cache.as_ref().map(|c| c.caps)
+    fn prefix_store(&self) -> crate::PrefixStore {
+        crate::PrefixStore::from_caps(self.cache.as_ref().map(|c| c.caps), "mock built without a prefix cache")
     }
     fn prefix_path(&self, total: usize) -> Option<u32> {
         let c = self.cache.as_ref()?;
@@ -997,12 +1107,16 @@ impl Backend for MockBackend {
             write_ahead_tokens: 0,
         })
     }
-    fn prefix_free_pages(&self) -> Option<usize> {
+    fn prefix_free_pages(&self) -> crate::FreePages {
         // only the strict mode reports a real page count (the engine's page-aware planning then works against it); the loose mock's
         // oversized pool never runs out, so it keeps the pre-page-aware behavior
-        self.cache.as_ref().and_then(|c| c.strict_pages.then(|| c.caps.budget.page_blocks - c.held_pages))
+        crate::FreePages::from_count(
+            self.cache.as_ref().and_then(|c| c.strict_pages.then(|| c.caps.budget.page_blocks - c.held_pages)),
+            "the loose mock pool never runs out",
+        )
     }
     fn prefix_restore(&mut self, slot: usize, handle: &PrefixHandle, len: usize) -> Result<(), String> {
+        self.forget_full_rows();
         self.clear_slot(slot);
         let (Some(cache), Some(kv)) = (self.cache.as_ref(), self.kv.as_mut()) else { return Err("no prefix cache".into()) };
         let snap = cache.snaps.get(handle.snap as usize).and_then(|s| s.as_ref()).ok_or("the snapshot slot is empty")?;
@@ -1080,6 +1194,8 @@ impl Backend for MockBackend {
         cache.held_pages = cache.held.len();
     }
     fn propose(&mut self, slot: usize, tokens: &[u32], _s: &Sampling, max: usize) -> Option<Vec<u32>> {
+        // a drafting head may overwrite the trunk's logits buffer (MTP, NextN): the rows of the last call are gone
+        self.forget_full_rows();
         if self.glm.is_some() {
             // the GLM drafter reads its cache from the pages (a hit shares them): the entries of the committed positions `0..p` (the token at `p` has
             // not been fed), each built from its token and the tap before it (a restored carry builds the first entry after the cut); the pools of those
@@ -1138,7 +1254,8 @@ impl Backend for MockBackend {
         for &t in tokens {
             self.state[slot] = fold_state(self.state[slot], t);
         }
-        let mut r = self.row(&self.ctx[slot], self.state[slot], candidates);
+        let l = self.logits_at(&self.ctx[slot], self.state[slot]);
+        let mut r = self.prefill_row(slot, l, candidates);
         if self.fault == Fault::ChunkDependent && self.prefill_calls[slot] > 1 {
             r.values[0] = f32::from_bits(r.values[0].to_bits() ^ 1);
             // flip a tie-break-relevant bit and swap the top two so the sample can change
@@ -1150,6 +1267,7 @@ impl Backend for MockBackend {
         r
     }
     fn step(&mut self, reqs: &[RowRequest], candidates: usize) -> Vec<Vec<RowOutput>> {
+        self.forget_full_rows();
         // a chain: every row's parent is the row before it
         let chains: Vec<(usize, Vec<u32>, Vec<i32>, u64)> = reqs
             .iter()
@@ -1161,6 +1279,7 @@ impl Backend for MockBackend {
         self.trees
     }
     fn step_tree(&mut self, reqs: &[crate::TreeRequest], candidates: usize) -> Vec<Vec<RowOutput>> {
+        self.forget_full_rows();
         assert!(
             self.trees || reqs.iter().all(crate::TreeRequest::is_chain),
             "this backend does not verify trees (supports_trees is false)"
@@ -1170,6 +1289,7 @@ impl Backend for MockBackend {
         self.run_step(&trees, candidates)
     }
     fn commit_path(&mut self, slot: usize, path: &[usize]) {
+        self.forget_full_rows();
         let p = std::mem::take(&mut self.pending[slot]);
         let st = std::mem::take(&mut self.pending_state[slot]);
         let parents = std::mem::take(&mut self.pending_parents[slot]);
@@ -1202,6 +1322,7 @@ impl Backend for MockBackend {
         }
     }
     fn commit(&mut self, slot: usize, keep: usize) {
+        self.forget_full_rows();
         let p = std::mem::take(&mut self.pending[slot]);
         let st = std::mem::take(&mut self.pending_state[slot]);
         assert!(keep >= 1 && keep <= p.len(), "commit({keep}) of a {}-row step", p.len());
@@ -1219,7 +1340,10 @@ impl Backend for MockBackend {
         }
     }
     fn release(&mut self, slot: usize) {
+        assert!(!self.watched[slot], "slot {slot} released while its full rows are still watched");
+        self.forget_full_rows();
         self.records.remove(&slot);
+        self.prefill_full.remove(&slot);
         // the draft's ring is not cleared: the next owner of the slot finds the previous one's keys, as on the GPU
         self.clear_slot(slot);
     }
@@ -1305,5 +1429,141 @@ impl Drafter for ChainDrafter {
             ctx.push(t);
         }
         out
+    }
+}
+
+/// A token rule for the constrained-sampling tests ([`crate::TokenConstraint`]), with every verdict kind and a state that depends on the
+/// path's CONTENT (so a row judged at the wrong state shows up as a diverged reply). Index `n` counts the tokens committed under the rule
+/// plus the path; `prev` is the last of them (0 before any):
+/// - before `free_until` is committed (a stand-in for a reasoning close token), anything goes ([`crate::Verdict::Free`]);
+/// - `n == stop_at`: only `stop` ([`crate::Verdict::Forced`]);
+/// - `n % 11 == 5`: only `forced` ([`crate::Verdict::Forced`]);
+/// - `n % 7 == 3`: only ids `>= vocab - 4` (rarely among the candidates: the fallback `vocab - 1` is then committed);
+/// - otherwise: ids with `(id + prev) % 3 == 0`, fallback `3 - prev % 3` when none is a candidate.
+#[derive(Clone, Debug)]
+pub struct MockRule {
+    pub vocab: u32,
+    pub free_until: Option<u32>,
+    pub forced: u32,
+    pub stop: u32,
+    pub stop_at: usize,
+    /// Tokens committed while the rule was active.
+    pub committed: Vec<u32>,
+    /// Whether `free_until` has been committed (or there is none).
+    pub active: bool,
+    /// Rows judged, for the tests' vacuity checks: forced, fallen back, filtered.
+    pub calls: std::sync::Arc<std::sync::Mutex<[u64; 3]>>,
+}
+
+impl MockRule {
+    pub fn new(vocab: usize, stop: u32, stop_at: usize, free_until: Option<u32>) -> Self {
+        Self {
+            vocab: vocab as u32,
+            free_until,
+            forced: 7,
+            stop,
+            stop_at,
+            committed: Vec::new(),
+            active: free_until.is_none(),
+            calls: Default::default(),
+        }
+    }
+
+    /// (allowed(id), fallback) at index `n` after `prev`, or the forced token.
+    fn at(&self, n: usize, prev: u32) -> Result<u32, (u32, u32, u32)> {
+        if n == self.stop_at {
+            Ok(self.stop)
+        } else if n % 11 == 5 {
+            Ok(self.forced)
+        } else if n % 7 == 3 {
+            Err((0, 0, 0)) // narrow band
+        } else {
+            Err((1, prev % 3, 3 - prev % 3))
+        }
+    }
+
+    fn allows(&self, n: usize, prev: u32, t: u32) -> bool {
+        match self.at(n, prev) {
+            Ok(f) => t == f,
+            Err((0, ..)) => t >= self.vocab - 4,
+            Err((_, p, _)) => (t + p) % 3 == 0,
+        }
+    }
+
+    /// The rule's state after the committed tokens plus `path`: (active, index, prev).
+    fn state(&self, path: &[u32]) -> (bool, usize, u32) {
+        let mut active = self.active;
+        let mut n = self.committed.len();
+        let mut prev = self.committed.last().copied().unwrap_or(0);
+        for &t in path {
+            if active {
+                n += 1;
+                prev = t;
+            } else if Some(t) == self.free_until {
+                active = true;
+            }
+        }
+        (active, n, prev)
+    }
+}
+
+impl crate::TokenConstraint for MockRule {
+    fn verdict(&mut self, path: &[u32], ids: &[u32]) -> Result<crate::Verdict, String> {
+        // as a real grammar: nothing follows the end of the reply, so a path through the stop is a caller bug
+        if self.active && path.contains(&self.stop) {
+            return Err(format!("a path through the stop token {}", self.stop));
+        }
+        let (active, n, prev) = self.state(path);
+        if !active {
+            return Ok(crate::Verdict::Free);
+        }
+        let mut calls = self.calls.lock().unwrap();
+        match self.at(n, prev) {
+            Ok(t) => {
+                calls[0] += 1;
+                Ok(crate::Verdict::Forced(t))
+            }
+            Err((kind, _, fb)) => {
+                let keep: Vec<bool> = ids.iter().map(|&t| self.allows(n, prev, t)).collect();
+                if keep.iter().any(|&k| k) {
+                    calls[2] += 1;
+                } else {
+                    calls[1] += 1;
+                }
+                let otherwise = if kind == 0 { self.vocab - 1 } else { fb };
+                Ok(crate::Verdict::Allowed { keep, otherwise: Some(otherwise) })
+            }
+        }
+    }
+
+    fn valid_prefix(&mut self, drafts: &[u32]) -> usize {
+        for k in 0..drafts.len() {
+            let (active, n, prev) = self.state(&drafts[..k]);
+            if active && !self.allows(n, prev, drafts[k]) {
+                return k;
+            }
+        }
+        drafts.len()
+    }
+
+    fn commit(&mut self, t: u32) -> Result<(), String> {
+        let (active, n, prev) = self.state(&[]);
+        if !active {
+            if Some(t) == self.free_until {
+                self.active = true;
+            }
+            return Ok(());
+        }
+        // a fallback is always allowed; anything else must pass the rule
+        let fallback = match self.at(n, prev) {
+            Ok(_) => None,
+            Err((0, ..)) => Some(self.vocab - 1),
+            Err((_, _, fb)) => Some(fb),
+        };
+        if !self.allows(n, prev, t) && Some(t) != fallback {
+            return Err(format!("token {t} is not allowed at index {n}"));
+        }
+        self.committed.push(t);
+        Ok(())
     }
 }

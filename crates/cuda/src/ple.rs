@@ -10,8 +10,10 @@
 
 use crate::rt::{CudaError, DevBuf, Stream};
 
-/// Elements of one n-gram table row.
+/// Elements of one n-gram table row of Flash-Next (its 2,560-wide embedding in 16 heads).
 pub const ROW: usize = 160;
+/// The row widths the decode kernel is built for: [`ROW`], and the 128 of Qwen4-35B-A3B (2,048 in 16 heads).
+pub const ROWS_BUILT: [usize; 2] = [ROW, 128];
 
 /// Refuses a buffer smaller than what a launch touches, before anything is queued (`CudaError(1)`, as an invalid value).
 fn need(b: &DevBuf, bytes: usize, what: &str) -> Result<(), CudaError> {
@@ -44,12 +46,25 @@ mod ffi {
     }
 }
 
-/// u16 words of one packed `k`-bit table row.
+/// u16 words of one packed `k`-bit table row of [`ROW`] elements.
 pub fn words_per_row(k: usize) -> usize {
-    1 + ROW * k / 16
+    words_per_row_of(ROW, k)
 }
 
-/// Decode `rows * heads` gathered table rows into `emb` (entry `r * heads + h` is head `h` of row `r`).
+/// The `k` that names STORED table rows: the source table's own bf16 values, one u16 word an element, no scale and no code.
+pub const STORED_K: usize = 16;
+
+/// u16 words of one packed `k`-bit table row of `row` elements: its scale, then `row * k` bits. A stored row ([`STORED_K`]) is its
+/// `row` bf16 values.
+pub fn words_per_row_of(row: usize, k: usize) -> usize {
+    if k == STORED_K {
+        row
+    } else {
+        1 + row * k / 16
+    }
+}
+
+/// Decode `rows * heads` gathered table rows of [`ROW`] elements into `emb` (entry `r * heads + h` is head `h` of row `r`).
 pub fn rows(
     packed: &DevBuf,
     bias: &DevBuf,
@@ -59,11 +74,29 @@ pub fn rows(
     k: usize,
     st: &Stream,
 ) -> Result<(), CudaError> {
-    let words = words_per_row(k);
+    rows_of(packed, bias, emb, rows, heads, ROW, k, st)
+}
+
+/// [`rows`] for table rows of `row` elements (one of [`ROWS_BUILT`]): `bias` f16 `[heads][row]`, `emb` f16 `[rows][heads * row]`.
+/// `k` is the code width (1..=8), or [`STORED_K`] for gathered stored rows: then `emb = f16(row + bias)`, the sum in fp32.
+pub fn rows_of(
+    packed: &DevBuf,
+    bias: &DevBuf,
+    emb: &mut DevBuf,
+    rows: usize,
+    heads: usize,
+    row: usize,
+    k: usize,
+    st: &Stream,
+) -> Result<(), CudaError> {
+    if !ROWS_BUILT.contains(&row) {
+        return Err(CudaError(1));
+    }
+    let words = words_per_row_of(row, k);
     let e = rows * heads;
     need(packed, e * words * 2, "ple rows packed")?;
-    need(bias, heads * ROW * 2, "ple rows bias")?;
-    need(emb, e * ROW * 2, "ple rows emb")?;
+    need(bias, heads * row * 2, "ple rows bias")?;
+    need(emb, e * row * 2, "ple rows emb")?;
     let ep = emb.ptr();
     CudaError::check(unsafe {
         ffi::gb_ple_rows(packed.ptr(), bias.ptr(), ep, e as i32, heads as i32, k as i32, words as i32, st.raw())

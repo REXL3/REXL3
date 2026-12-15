@@ -38,6 +38,18 @@ __device__ __forceinline__ double block_sum(double v, double* sh) {
     return sh[0];
 }
 
+// Block-scaled FP8 (E4M3FN) to fp32: out[r, c] = table[fp8[r, c]] * scale[r / block_rows, c / block_cols], the scales
+// row-major with scale_cols per row of blocks; `table` is the 256-entry decode the host computes (src/fp8.rs).
+__global__ void dequant_fp8_blocks_kernel(float* out, const uint8_t* fp8, const float* table, const float* scale,
+                                          long long rows, long long cols, long long block_rows, long long block_cols,
+                                          long long scale_cols) {
+    const long long m = rows * cols;
+    for (long long t = blockIdx.x * (long long)blockDim.x + threadIdx.x; t < m; t += (long long)gridDim.x * blockDim.x) {
+        const long long r = t / cols, c = t % cols;
+        out[t] = table[fp8[t]] * scale[(r / block_rows) * scale_cols + c / block_cols];
+    }
+}
+
 // mode 0: x[i, j] *= v[j]; 1: x[i, j] *= v[i]; 2: x[i, j] /= v[j]; 3: x[i, j] /= v[i]
 __global__ void scale_kernel(float* x, long long rows, long long cols, long long ld, const float* v, int mode) {
     const long long n = rows * cols;
@@ -267,6 +279,66 @@ __global__ void scaled_copies_kernel(float* out, const float* x, const float* a,
         out[t] = x[t % n] * a[t / n];
 }
 
+// Batched forms of the rounding's row steps, over `batch` row-major (k, n) matrices `stride` values apart. Each matrix
+// gets exactly the arithmetic of the single-matrix steps (rq_binary, rq_rows_to_tiles, rq_tiles_to_rows).
+
+// tiles[b, tc, p] = x[b, row0 + r, 16 tc + c] + cache[b, row0 + r, 16 tc + c], (r, c) = pos_rc(p)
+__global__ void add_rows_to_tiles_batched_kernel(float* tiles, const float* x, const float* cache, long long stride,
+                                                 long long row0, long long n, long long batch) {
+    const long long tn = n / 16, m = batch * tn * 256;
+    for (long long t = blockIdx.x * (long long)blockDim.x + threadIdx.x; t < m; t += (long long)gridDim.x * blockDim.x) {
+        const long long tile = t >> 8, b = tile / tn, tc = tile % tn;
+        int r, c;
+        pos_rc((int)(t & 255), &r, &c);
+        const long long at = b * stride + (row0 + r) * n + 16 * tc + c;
+        tiles[t] = x[at] + cache[at];
+    }
+}
+
+// q[b, row0 + r, 16 tc + c] = values[b, tc, p]; states[b, row0 / 16, tc, p] = tile_states[b, tc, p]
+__global__ void tiles_to_rows_and_states_batched_kernel(float* q, int16_t* states, const float* values,
+                                                        const int16_t* tile_states, long long stride,
+                                                        long long states_stride, long long row0, long long n,
+                                                        long long batch) {
+    const long long tn = n / 16, m = batch * tn * 256;
+    for (long long t = blockIdx.x * (long long)blockDim.x + threadIdx.x; t < m; t += (long long)gridDim.x * blockDim.x) {
+        const long long tile = t >> 8, b = tile / tn, tc = tile % tn;
+        int r, c;
+        pos_rc((int)(t & 255), &r, &c);
+        q[b * stride + (row0 + r) * n + 16 * tc + c] = values[t];
+        states[b * states_stride + (row0 / 16) * tn * 256 + tc * 256 + (t & 255)] = tile_states[t];
+    }
+}
+
+// err[b, i, :] = x[b, row0 + i, :] - q[b, row0 + i, :] for `rows` rows; err's matrices are `err_stride` values apart
+__global__ void sub_rows_batched_kernel(float* err, const float* x, const float* q, long long stride, long long err_stride,
+                                        long long row0, long long rows, long long n, long long batch) {
+    const long long per = rows * n, m = batch * per;
+    for (long long t = blockIdx.x * (long long)blockDim.x + threadIdx.x; t < m; t += (long long)gridDim.x * blockDim.x) {
+        const long long b = t / per, e = t % per;
+        const long long at = b * stride + row0 * n + e;
+        err[b * err_stride + e] = x[at] - q[at];
+    }
+}
+
+// fp32 to bf16, round to nearest even; a NaN keeps its sign and top payload bits and stays a (quiet) NaN, where a plain
+// rounding would turn a NaN whose payload is in the low 16 bits into an infinity. Matches f32_to_bf16 in src/core/dev.rs.
+__device__ __forceinline__ uint16_t f32_to_bf16_rne(float v) {
+    uint32_t u = __float_as_uint(v);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t)((u >> 16) | 0x0040u);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return (uint16_t)(u >> 16);
+}
+
+// out = bf16(src) for a row-major (rows, cols) src; transposed (out is (cols, rows)) when `transpose`
+__global__ void f32_to_bf16_kernel(uint16_t* out, const float* src, long long rows, long long cols, int transpose) {
+    const long long m = rows * cols;
+    for (long long t = blockIdx.x * (long long)blockDim.x + threadIdx.x; t < m; t += (long long)gridDim.x * blockDim.x) {
+        const long long r = t / cols, c = t % cols;
+        out[transpose ? c * rows + r : t] = f32_to_bf16_rne(src[t]);
+    }
+}
+
 }  // namespace
 
 #define RQ_LAUNCH(kernel, n, ...)                                                                      \
@@ -347,6 +419,27 @@ RQ_EXPORT int rq_scaled_copies(float* out, const float* x, const float* a, long 
     RQ_LAUNCH(scaled_copies_kernel, n * sets, out, x, a, n, sets);
 }
 
+RQ_EXPORT int rq_add_rows_to_tiles_batched(float* tiles, const float* x, const float* cache, long long stride, long long row0,
+                                           long long n, long long batch, void* stream) {
+    RQ_LAUNCH(add_rows_to_tiles_batched_kernel, batch * (n / 16) * 256, tiles, x, cache, stride, row0, n, batch);
+}
+
+RQ_EXPORT int rq_tiles_to_rows_and_states_batched(float* q, int16_t* states, const float* values, const int16_t* tile_states,
+                                                  long long stride, long long states_stride, long long row0, long long n,
+                                                  long long batch, void* stream) {
+    RQ_LAUNCH(tiles_to_rows_and_states_batched_kernel, batch * (n / 16) * 256, q, states, values, tile_states, stride,
+              states_stride, row0, n, batch);
+}
+
+RQ_EXPORT int rq_sub_rows_batched(float* err, const float* x, const float* q, long long stride, long long err_stride,
+                                  long long row0, long long rows, long long n, long long batch, void* stream) {
+    RQ_LAUNCH(sub_rows_batched_kernel, batch * rows * n, err, x, q, stride, err_stride, row0, rows, n, batch);
+}
+
+RQ_EXPORT int rq_f32_to_bf16(uint16_t* out, const float* src, long long rows, long long cols, int transpose, void* stream) {
+    RQ_LAUNCH(f32_to_bf16_kernel, rows * cols, out, src, rows, cols, transpose);
+}
+
 RQ_EXPORT int rq_reduce(double* out, const float* a, const float* b, long long outputs, long long len, long long step,
                         long long ostride, int kind, void* stream) {
     if (outputs <= 0) return 0;
@@ -380,4 +473,11 @@ RQ_EXPORT int rq_gs_err(double* out, const float* dec, const float* t, const flo
     if (sets <= 0) return 0;
     gs_err_kernel<<<(unsigned)sets, RED_THREADS, 0, (cudaStream_t)stream>>>(out, dec, t, inv_s, len);
     return (int)cudaGetLastError();
+}
+
+RQ_EXPORT int rq_dequant_fp8_blocks(float* out, const uint8_t* fp8, const float* table, const float* scale, long long rows,
+                                    long long cols, long long block_rows, long long block_cols, void* stream) {
+    if (rows < 0 || cols < 0 || block_rows <= 0 || block_cols <= 0) return (int)cudaErrorInvalidValue;
+    const long long scale_cols = (cols + block_cols - 1) / block_cols;
+    RQ_LAUNCH(dequant_fp8_blocks_kernel, rows * cols, out, fp8, table, scale, rows, cols, block_rows, block_cols, scale_cols);
 }

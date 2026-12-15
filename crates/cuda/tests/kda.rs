@@ -1543,10 +1543,6 @@ fn golden_lines() -> String {
     out
 }
 
-fn golden_path() -> std::path::PathBuf {
-    common::repo_root().join("testdata/gpu/golden_kda.txt")
-}
-
 /// `REXL3_GOLDEN_OUT=golden_kda.txt cargo test --release -p gb-cuda --test kda golden_kda_hashes -- --ignored`
 /// (scripts/gpu_gate.sh diffs the file against testdata/gpu/golden_kda.txt).
 #[test]
@@ -1561,14 +1557,14 @@ fn golden_kda_hashes() {
     std::fs::write(path, out).unwrap();
 }
 
-/// The committed goldens still hold (the same comparison the gate script makes with diff, runnable by itself).
+/// The committed goldens of the built arch still hold (the same comparison the gate script makes with diff, runnable by itself).
+/// `sm_121` reads `testdata/gpu/golden_kda.txt`, another arch `testdata/gpu/<arch>/golden_kda.txt` (`common::golden`); a missing file
+/// fails by name, and `REXL3_GOLDEN_WRITE=1` writes the built arch's file instead.
 #[test]
 fn golden_kda_matches_committed() {
     need_gpu!();
-    let Ok(want) = std::fs::read_to_string(golden_path()) else {
-        return eprintln!("no committed golden_kda.txt: skipping");
-    };
     let got = golden_lines();
+    let (_, want) = common::golden::check_file("golden_kda.txt", &got);
     if got != want {
         let diff: Vec<String> =
             got.lines().zip(want.lines()).filter(|(a, b)| a != b).map(|(a, b)| format!("  got  {a}\n  want {b}")).collect();

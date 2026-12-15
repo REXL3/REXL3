@@ -1,6 +1,7 @@
 //! OpenAI-compatible serving for the engine.
 #![deny(unsafe_code)]
 
+pub mod access;
 pub mod api;
 pub mod budget;
 pub mod build_info;
@@ -12,6 +13,7 @@ pub mod flow;
 pub mod formats;
 pub mod graph_metrics;
 pub mod http;
+pub mod kv_dtype;
 pub mod latency;
 pub mod listen;
 pub mod observability;
@@ -22,9 +24,11 @@ pub mod reasoning_caps;
 pub mod reasoning_controls;
 pub mod runtime;
 pub mod spec_metrics;
+pub mod structured;
 pub mod template;
 pub mod tokenizer;
 pub mod tools;
 pub mod tp_metrics;
 pub mod vision;
+pub mod vision_cache;
 pub mod vision_ingress;

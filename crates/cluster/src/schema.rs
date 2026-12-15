@@ -52,6 +52,7 @@ pub const DERIVED_FLAGS: &[&str] = &[
 
 /// Flags that take no value (so the next token is not theirs).
 pub const BOOL_FLAGS: &[&str] = &[
+    "--allow-keyless-network-bind",
     "--no-vision",
     "--no-video",
     "--no-drafts",
@@ -403,11 +404,50 @@ fn port(r: &mut R<'_>, m: &Map<String, Value>, key: &str, path: &str) -> Option<
     Some(n as u16)
 }
 
+/// Adds an error for every string of `v`, object keys included, that holds a control character; `path` names where `v` sits.
+fn control_strings(v: &Value, path: &str, errs: &mut Vec<String>) {
+    const WHY: &str = "must not contain control characters (a line break, a tab, ...)";
+    match v {
+        Value::String(s) if s.chars().any(char::is_control) => errs.push(format!("{path}: {WHY}")),
+        Value::Array(a) => a.iter().enumerate().for_each(|(i, x)| control_strings(x, &format!("{path}[{i}]"), errs)),
+        Value::Object(o) => {
+            for (k, x) in o {
+                if k.chars().any(char::is_control) {
+                    errs.push(format!("{path}: a key {WHY}"));
+                } else {
+                    control_strings(x, &format!("{path}.{k}"), errs);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// What a group's `http_host` may be: an IPv4 or IPv6 address (bracketed or not) or a host name. Only letters, digits, `.`, `-`,
+/// `:` and one pair of brackets around the whole, and never a leading `-` (it would read as an option).
+pub fn valid_http_host(h: &str) -> bool {
+    let inner = h.strip_prefix('[').and_then(|x| x.strip_suffix(']')).unwrap_or(h);
+    !inner.is_empty()
+        && inner.len() <= 253
+        && !inner.starts_with('-')
+        && inner.chars().all(|c| c.is_ascii_alphanumeric() || ".-:".contains(c))
+        && (inner.len() == h.len() || inner.contains(':'))
+}
+
+/// Where a cluster keeps its state when the file names no `state_dir`: under the serving account's home on every node, which no
+/// other account can write. (It used to be `/tmp/rexl3-cluster-NAME`, a path any account on the node could create first.)
+pub fn default_state_dir(name: &str) -> String {
+    format!("$HOME/.local/state/rexl3-cluster/{name}")
+}
+
 impl Cluster {
     /// Parse and validate. Every problem found is returned (not the first only).
     pub fn parse(text: &str) -> Result<Cluster, Vec<String>> {
         let root: Value = serde_json::from_str(text).map_err(|e| vec![format!("cluster file: not valid JSON: {e}")])?;
         let mut errs = Vec::new();
+        // every string of a cluster file can end up in a script that runs on a node or in an ssh command line: none, key or
+        // value, may carry a line break or another control character, whatever quoting its use applies
+        control_strings(&root, "cluster file", &mut errs);
         let c = Cluster::from_value(&root, &mut errs);
         match c {
             Some(c) if errs.is_empty() => Ok(c),
@@ -454,7 +494,7 @@ impl Cluster {
         let default_user = r.string(m, "user", "cluster file", false);
         let binary = r.string(m, "binary", "cluster file", true).unwrap_or_default();
         let binary_max_ranks = r.uint(m, "binary_max_ranks", "cluster file", false);
-        let state_dir = r.string(m, "state_dir", "cluster file", false).unwrap_or_else(|| format!("/tmp/rexl3-cluster-{name}"));
+        let state_dir = r.string(m, "state_dir", "cluster file", false).unwrap_or_else(|| default_state_dir(&name));
         let lock_wait_s = r.uint(m, "lock_wait_s", "cluster file", false).unwrap_or(300);
         let max_runtime_s = r.uint(m, "max_runtime_s", "cluster file", false);
 
@@ -498,6 +538,11 @@ impl Cluster {
                         ],
                     );
                     let Some(nname) = r.string(o, "name", &path, true) else { continue };
+                    if !nname.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) {
+                        // a node's name is written into the scripts' comment lines and messages as it stands
+                        r.err(&path, format!("node name `{nname}` may hold only letters, digits, `-`, `_` and `.`"));
+                        continue;
+                    }
                     let path = format!("nodes[{i}] ({nname})");
                     let address = r.string(o, "address", &path, true).unwrap_or_default();
                     let fabric = r.string(o, "fabric_address", &path, false).unwrap_or_else(|| address.clone());
@@ -659,12 +704,17 @@ impl Cluster {
                     let ranks = read_rank_map(&mut r, o, &path);
                     let tp_port = port(&mut r, o, "tp_port", &path);
                     let http_port = port(&mut r, o, "http_port", &path);
+                    let http_host = r.string(o, "http_host", &path, false).unwrap_or_else(|| "0.0.0.0".into());
+                    if !valid_http_host(&http_host) {
+                        // it becomes `--host` and part of the run script's health probe
+                        r.err(&format!("{path}.http_host"), format!("`{http_host}` is not an address or a host name"));
+                    }
                     groups.push(Group {
                         name: gname,
                         ranks,
                         tp_port: tp_port.unwrap_or(0),
                         http_port: http_port.unwrap_or(0),
-                        http_host: r.string(o, "http_host", &path, false).unwrap_or_else(|| "0.0.0.0".into()),
+                        http_host,
                         leader_flags: r.strings(o, "leader_flags", &path),
                         min_free_gib: r.memreq(o, "min_free_gib", &path),
                     });
@@ -997,6 +1047,14 @@ impl Cluster {
         self.rank_node(g, rank).and_then(|n| self.runtime_paths.get(&n.name)).map(|p| p.1.as_str()).unwrap_or(&self.pack)
     }
 
+    /// The state directory without a trailing `/` (the parent of every group's directory).
+    pub fn state_root(&self) -> &str {
+        match self.state_dir.trim_end_matches('/') {
+            "" => "/",
+            s => s,
+        }
+    }
+
     pub fn group_state_dir(&self, g: &Group) -> String {
         format!("{}/{}", self.state_dir.trim_end_matches('/'), g.name)
     }
@@ -1175,6 +1233,48 @@ mod tests {
         assert_eq!(c.rank_binary(g, 1), "/four/bin/rexl3-serve");
         assert!(Cluster::parse(&text.replace("/four/model", "/four/../model")).is_err());
         assert!(Cluster::parse(&text.replace(r#""pack":"/four/model""#, r#""pack":"/four/model","flags":[]"#)).is_err());
+    }
+
+    /// The two strings that used to reach the generated scripts as they stood, and control characters anywhere.
+    #[test]
+    fn node_names_http_hosts_and_control_characters_are_checked_at_parse_time() {
+        // what the shipped files use still parses
+        for name in ["N1", "leader", "spark-tp0", "gn100_a", "node.4"] {
+            let text = TWO_NODE
+                .replace(r#"{"name": "N1","#, &format!(r#"{{"name": "{name}","#))
+                .replace(r#"["N1", "N4"]"#, &format!(r#"["{name}", "N4"]"#));
+            assert!(Cluster::parse(&text).is_ok(), "{name}: {:?}", Cluster::parse(&text).err());
+        }
+        for bad in ["N 1", "N1;x", "N1$(x)", "N1`x`", "N1'x", "N1/x", "N1#x", "N1\\nx"] {
+            let text = TWO_NODE.replace(r#"{"name": "N1","#, &format!(r#"{{"name": "{bad}","#));
+            let e = errs(&text);
+            assert!(has(&e, "may hold only letters, digits") || has(&e, "control characters"), "{bad:?}: {e:?}");
+        }
+        let host = |h: &str| TWO_NODE.replace(r#""http_port": 8941"#, &format!(r#""http_port": 8941, "http_host": "{h}""#));
+        for ok in ["0.0.0.0", "127.0.0.1", "192.0.2.2", "::", "[::]", "::1", "[fe80::1]", "leader.lab.example", "gb10-1"] {
+            assert!(valid_http_host(ok), "{ok}");
+            assert_eq!(Cluster::parse(&host(ok)).unwrap().groups[0].http_host, ok);
+        }
+        for bad in ["-oProxy", "a b", "a;b", "a/b", "$(x)", "a'b", "[a.example]", "[::1", "::1]", "a%eth0", "a\\nb", "a\\tb"] {
+            let e = errs(&host(bad));
+            assert!(has(&e, "is not an address or a host name") || has(&e, "control characters"), "{bad:?}: {e:?}");
+        }
+        assert!(!valid_http_host(""));
+        // a control character in any other string, a flag or an environment value is refused too
+        for (from, to) in [
+            (r#""binary": "/opt/rexl3/rexl3-serve""#, r#""binary": "/opt/rexl3/rexl3-serve\nx""#),
+            (r#""pack": "/models/p""#, r#""pack": "/models/p\u0007""#),
+            (r#""--backend", "cuda""#, r#""--backend", "cuda\nx""#),
+            (r#""REXL3_NEMO_GRAPHS": "on""#, r#""REXL3_NEMO_GRAPHS": "on\r""#),
+            (r#""reason": "taken out of service for maintenance""#, r#""reason": "taken out\nof service""#),
+            (r#""ranks": ["N1", "N4"]"#, r#""ranks": ["N1\n", "N4"]"#),
+            (r#""env_file": "$HOME/nccl.env""#, r#""env_file": "$HOME/nccl.env\n. /tmp/x""#),
+            (r#""REXL3_NEMO_GRAPHS": "on""#, r#""REXL3_NEMO_GRAPHS\n": "on""#),
+        ] {
+            let text = TWO_NODE.replace(from, to);
+            assert_ne!(text, TWO_NODE, "{from}");
+            assert!(has(&errs(&text), "control characters"), "{to}: {:?}", errs(&text));
+        }
     }
 
     fn errs(text: &str) -> Vec<String> {

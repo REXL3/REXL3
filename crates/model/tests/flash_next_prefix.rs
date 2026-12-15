@@ -372,7 +372,7 @@ fn the_engines_row_limit_leaves_the_same_bits() {
     let run = |b: &mut FlashNextBackend, slot: usize, limit_at: Limit| -> (Vec<usize>, Vec<u8>, Vec<gb_engine::RowOutput>) {
         let (mut ends, mut done) = (Vec::new(), 0);
         let last = loop {
-            assert!(b.set_prefill_row_limit(limit_at(done)));
+            assert!(b.set_prefill_row_limit(limit_at(done)).applied());
             let step = b.prefill_slice(slot, prompt, &[], done, 32);
             b.set_prefill_row_limit(None);
             done = step.done;

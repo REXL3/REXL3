@@ -572,6 +572,16 @@ impl GlmRank {
 impl LockstepRuntime for GlmRank {
     type Call = GlmCall;
 
+    fn local_window_row(&mut self, row: usize) -> Result<Vec<f32>, ModelError> {
+        self.m.window_row(row)
+    }
+    fn local_host_rows(&self) -> Option<&crate::full_row::HostRows> {
+        Some(&self.m.prompt_rows)
+    }
+    fn local_host_rows_mut(&mut self) -> Option<&mut crate::full_row::HostRows> {
+        Some(&mut self.m.prompt_rows)
+    }
+
     /// The tokenizer's vocabulary (what the backend offers), compared at Ready.
     fn vocab_size(&self) -> usize {
         TOKENIZER_VOCAB

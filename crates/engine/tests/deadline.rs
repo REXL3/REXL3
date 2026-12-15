@@ -126,5 +126,9 @@ fn an_in_flight_short_reply_finishes_inside_the_drain_grace_when_the_backend_lim
         assert!(!e.step().unwrap(), "an urgent step on a backend that cannot limit its rows is refused");
     }
     assert!(e.take_outputs().iter().all(|o| o.id != short), "the reply was cut");
+    // the refusals are counted, with the backend's reason (they were silent before)
+    let skips = e.urgent_skips();
+    assert_eq!((skips.row_limit_unsupported, skips.no_time), (4, 0));
+    assert_eq!(skips.why, Some("mock built without a row limit"));
     assert!(e.cancel(short));
 }

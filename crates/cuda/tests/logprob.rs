@@ -316,8 +316,8 @@ fn fnv<T: Copy>(v: &[T]) -> u64 {
     p.iter().fold(0xcbf29ce484222325u64, |h, x| (h ^ u64::from(*x)).wrapping_mul(0x100000001b3))
 }
 
-/// The kernel's bits on a fixed input (sm_121, the toolchain of `rust-toolchain.toml` and CUDA 13.0): a change of the
-/// reduction order, of the exponential or of the tie order moves a hash.
+/// The kernel's bits on a fixed input (per built arch, with the toolchain of `rust-toolchain.toml` and CUDA 13.0): a change of
+/// the reduction order, of the exponential or of the tie order moves a hash.
 #[test]
 fn golden_logprob_hashes() {
     gpu!();
@@ -327,12 +327,10 @@ fn golden_logprob_hashes() {
     let logits = head_like(&mut rng, rows, vocab);
     let chosen: Vec<i32> = (0..rows).map(|_| (rng.next_u64() as usize % vocab) as i32).collect();
     let o = run(&st, &logits, rows, vocab, vocab, k, &chosen);
-    let got = [("norm", fnv(&o.norm)), ("ids", fnv(&o.ids)), ("vals", fnv(&o.vals))];
-    eprintln!("golden_logprob_hashes: {got:x?}");
-    let want = [("norm", GOLDEN_NORM), ("ids", GOLDEN_IDS), ("vals", GOLDEN_VALS)];
-    assert_eq!(got, want, "got {got:x?}");
+    let got = [fnv(&o.norm), fnv(&o.ids), fnv(&o.vals)];
+    eprintln!("golden_logprob_hashes: norm, ids, vals {got:x?}");
+    common::golden::check_pin(GOLDEN, "the logprob kernel's norm, ids and vals hashes", got);
 }
 
-const GOLDEN_NORM: u64 = 0xd60aea9f15518c69;
-const GOLDEN_IDS: u64 = 0xd6c68419ccd258aa;
-const GOLDEN_VALS: u64 = 0xdae38c88b92a45e7;
+/// `[norm, ids, vals]` hashes, one row per GPU architecture (`common::golden`): an arch with no row fails by name.
+const GOLDEN: &[(&str, [u64; 3])] = &[("sm_121", [0xd60aea9f15518c69, 0xd6c68419ccd258aa, 0xdae38c88b92a45e7])];

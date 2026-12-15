@@ -815,8 +815,12 @@ pub fn attn_planes_bytes(cfg: &DeepseekV41Config, context: usize, slots: usize, 
 pub fn kv_bytes_per_token(cfg: &DeepseekV41Config, slots: usize, kv: KvQuant) -> u64 {
     let k = kernel_cfg(cfg);
     let fmt = kv.fmt();
-    let per_position = gb_cuda::dsv4_attn::Dsv4Planes::bytes_per_position(&k, fmt) as u64;
-    let per_slot: u64 = (0..cfg.layers).map(|l| per_position.div_ceil(k.ratio(l).max(1) as u64)).sum();
+    let per_slot: u64 = (0..cfg.layers)
+        .map(|l| {
+            let per_pos = gb_cuda::dsv4_attn::Dsv4Planes::bytes_per_position_for_layer(&k, l, fmt) as u64;
+            per_pos.div_ceil(k.ratio(l).max(1) as u64)
+        })
+        .sum();
     per_slot * slots as u64
 }
 
@@ -1330,19 +1334,20 @@ mod tests {
                 let b = attn_planes_bytes(&c, 65_536, slots, kv);
                 let measured = (a - b) / alloc::PAGE_TOKENS as u64;
                 assert_eq!(per_token, measured, "{slots} slot(s), {kv:?}");
-                // per layer: one compressed entry + one index key + one mask column, over that layer's own ratio
+                // per layer: one compressed entry + one index key (+ one mask column on candidate_source_layer), over that layer's own ratio
                 let by_hand: u64 = (0..c.layers)
                     .map(|l| {
-                        (gb_cuda::dsv4_attn::Dsv4Planes::bytes_per_position(&dcfg, kv.fmt()) as u64) / dcfg.ratio(l).max(1) as u64
+                        (gb_cuda::dsv4_attn::Dsv4Planes::bytes_per_position_for_layer(&dcfg, l, kv.fmt()) as u64)
+                            / dcfg.ratio(l).max(1) as u64
                     })
                     .sum();
                 assert_eq!(per_token, by_hand * slots as u64);
             }
         }
-        // fp16: 18 ratio-2 layers at 704 B a token and 22 at 1,408 (the ratio-1 layers, and the two that pool nothing but
-        // still own a plane); q4 is 2.44x less a token
-        assert_eq!(kv_bytes_per_token(&c, 1, KvQuant::F16), 18 * 704 + 22 * 1_408);
-        assert_eq!(kv_bytes_per_token(&c, 1, KvQuant::Q4), 18 * 288 + 22 * 576);
+        // fp16: 18 ratio-2 layers at 640 B, 21 ratio-1 layers at 1,280 B, and candidate_source_layer (20) at 1,408 B;
+        // q4: 18 at 224 B, 21 at 448 B, and layer 20 at 576 B (2.84x less a token)
+        assert_eq!(kv_bytes_per_token(&c, 1, KvQuant::F16), 18 * 640 + 21 * 1_280 + 1_408);
+        assert_eq!(kv_bytes_per_token(&c, 1, KvQuant::Q4), 18 * 224 + 21 * 448 + 576);
     }
 
     /// **Every expert resident: no tail, and therefore no window.** A device that holds the whole bank pays for the bank and

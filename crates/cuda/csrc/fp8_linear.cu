@@ -5,6 +5,24 @@
 
 namespace {
 
+template <int Y_DTYPE>
+__device__ __forceinline__ void store_y1(void* __restrict__ y, size_t idx, float v) {
+    if constexpr (Y_DTYPE == 0) {
+        static_cast<__half*>(y)[idx] = __float2half(v);
+    } else {
+        static_cast<__nv_bfloat16*>(y)[idx] = __float2bfloat16(v);
+    }
+}
+
+template <int Y_DTYPE>
+__device__ __forceinline__ void store_y2(void* __restrict__ y, size_t idx, float v0, float v1) {
+    if constexpr (Y_DTYPE == 0) {
+        *reinterpret_cast<__half2*>(static_cast<__half*>(y) + idx) = __floats2half2_rn(v0, v1);
+    } else {
+        *reinterpret_cast<__nv_bfloat162*>(static_cast<__nv_bfloat16*>(y) + idx) = __floats2bfloat162_rn(v0, v1);
+    }
+}
+
 /// 2^(b - 127); 0xFF is NaN in E8M0; 0 is 2^-127 (f32 subnormal).
 __device__ __forceinline__ float e8m0_scale(uint8_t b) {
     const uint32_t bits = (b == 0u) ? 0x00400000u : ((b == 0xFFu) ? 0x7fc00000u : ((uint32_t)b << 23));
@@ -58,11 +76,11 @@ __device__ __forceinline__ float4 cvt_u2_x(uint2 u) {
     }
 }
 
-template <int ROWS, int WARPS, int X_DTYPE>
+template <int ROWS, int WARPS, int X_DTYPE, int Y_DTYPE = 0>
 __device__ __forceinline__ void fp8_gemm_cta(const void* __restrict__ x,
                                              const uint8_t* __restrict__ w,
                                              const uint8_t* __restrict__ s,
-                                             __half* __restrict__ y,
+                                             void* __restrict__ y,
                                              int m,
                                              int k,
                                              int n,
@@ -190,42 +208,42 @@ __device__ __forceinline__ void fp8_gemm_cta(const void* __restrict__ x,
                 }
                 const int nc = n0 + c;
                 if (lane == 0 && nc < n) {
-                    y[(size_t)rc * n + nc] = __float2half(v);
+                    store_y1<Y_DTYPE>(y, (size_t)rc * n + nc, v);
                 }
             }
         }
     }
 }
 
-template <int ROWS, int WARPS, int X_DTYPE>
+template <int ROWS, int WARPS, int X_DTYPE, int Y_DTYPE = 0>
 __global__ void __launch_bounds__(WARPS * 32) fp8_gemm_kernel(const void* __restrict__ x,
                                                               const uint8_t* __restrict__ w,
                                                               const uint8_t* __restrict__ s,
-                                                              __half* __restrict__ y,
+                                                              void* __restrict__ y,
                                                               int m,
                                                               int k,
                                                               int n) {
-    fp8_gemm_cta<ROWS, WARPS, X_DTYPE>(x, w, s, y, m, k, n, (int)blockIdx.x);
+    fp8_gemm_cta<ROWS, WARPS, X_DTYPE, Y_DTYPE>(x, w, s, y, m, k, n, (int)blockIdx.x);
 }
 
-template <int ROWS, int WARPS, int X_DTYPE>
+template <int ROWS, int WARPS, int X_DTYPE, int Y_DTYPE = 0>
 __global__ void __launch_bounds__(WARPS * 32) fp8_gemm_pair_kernel(const void* __restrict__ x,
                                                                    const uint8_t* __restrict__ w1,
                                                                    const uint8_t* __restrict__ s1,
-                                                                   __half* __restrict__ y1,
+                                                                   void* __restrict__ y1,
                                                                    int n1,
                                                                    const uint8_t* __restrict__ w2,
                                                                    const uint8_t* __restrict__ s2,
-                                                                   __half* __restrict__ y2,
+                                                                   void* __restrict__ y2,
                                                                    int n2,
                                                                    int m,
                                                                    int k,
                                                                    int nb1) {
     const int bx = (int)blockIdx.x;
     if (bx < nb1) {
-        fp8_gemm_cta<ROWS, WARPS, X_DTYPE>(x, w1, s1, y1, m, k, n1, bx);
+        fp8_gemm_cta<ROWS, WARPS, X_DTYPE, Y_DTYPE>(x, w1, s1, y1, m, k, n1, bx);
     } else {
-        fp8_gemm_cta<ROWS, WARPS, X_DTYPE>(x, w2, s2, y2, m, k, n2, bx - nb1);
+        fp8_gemm_cta<ROWS, WARPS, X_DTYPE, Y_DTYPE>(x, w2, s2, y2, m, k, n2, bx - nb1);
     }
 }
 
@@ -257,11 +275,11 @@ __device__ __forceinline__ void cp_async_wait_fp8() {
     asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
 }
 
-template <int ROWS, int WARPS, int CPW, int X_DTYPE>
+template <int ROWS, int WARPS, int CPW, int X_DTYPE, int Y_DTYPE = 0>
 __device__ __forceinline__ void fp8_gemm_sk_cta(const void* __restrict__ x,
                                                 const uint8_t* __restrict__ w,
                                                 const uint8_t* __restrict__ s,
-                                                __half* __restrict__ y,
+                                                void* __restrict__ y,
                                                 int m,
                                                 int k,
                                                 int n,
@@ -375,42 +393,42 @@ __device__ __forceinline__ void fp8_gemm_sk_cta(const void* __restrict__ x,
                 }
                 const int nc = n0 + c;
                 if (lane == 0 && nc < n) {
-                    y[(size_t)rc * n + nc] = __float2half(v);
+                    store_y1<Y_DTYPE>(y, (size_t)rc * n + nc, v);
                 }
             }
         }
     }
 }
 
-template <int ROWS, int WARPS, int CPW, int X_DTYPE>
+template <int ROWS, int WARPS, int CPW, int X_DTYPE, int Y_DTYPE = 0>
 __global__ void __launch_bounds__(WARPS * 32) fp8_gemm_sk_kernel(const void* __restrict__ x,
                                                                   const uint8_t* __restrict__ w,
                                                                   const uint8_t* __restrict__ s,
-                                                                  __half* __restrict__ y,
+                                                                  void* __restrict__ y,
                                                                   int m,
                                                                   int k,
                                                                   int n) {
-    fp8_gemm_sk_cta<ROWS, WARPS, CPW, X_DTYPE>(x, w, s, y, m, k, n, (int)blockIdx.x);
+    fp8_gemm_sk_cta<ROWS, WARPS, CPW, X_DTYPE, Y_DTYPE>(x, w, s, y, m, k, n, (int)blockIdx.x);
 }
 
-template <int ROWS, int WARPS, int CPW, int X_DTYPE>
+template <int ROWS, int WARPS, int CPW, int X_DTYPE, int Y_DTYPE = 0>
 __global__ void __launch_bounds__(WARPS * 32) fp8_gemm_pair_sk_kernel(const void* __restrict__ x,
                                                                       const uint8_t* __restrict__ w1,
                                                                       const uint8_t* __restrict__ s1,
-                                                                      __half* __restrict__ y1,
+                                                                      void* __restrict__ y1,
                                                                       int n1,
                                                                       const uint8_t* __restrict__ w2,
                                                                       const uint8_t* __restrict__ s2,
-                                                                      __half* __restrict__ y2,
+                                                                      void* __restrict__ y2,
                                                                       int n2,
                                                                       int m,
                                                                       int k,
                                                                       int nb1) {
     const int bx = (int)blockIdx.x;
     if (bx < nb1) {
-        fp8_gemm_sk_cta<ROWS, WARPS, CPW, X_DTYPE>(x, w1, s1, y1, m, k, n1, bx);
+        fp8_gemm_sk_cta<ROWS, WARPS, CPW, X_DTYPE, Y_DTYPE>(x, w1, s1, y1, m, k, n1, bx);
     } else {
-        fp8_gemm_sk_cta<ROWS, WARPS, CPW, X_DTYPE>(x, w2, s2, y2, m, k, n2, bx - nb1);
+        fp8_gemm_sk_cta<ROWS, WARPS, CPW, X_DTYPE, Y_DTYPE>(x, w2, s2, y2, m, k, n2, bx - nb1);
     }
 }
 
@@ -481,12 +499,12 @@ __device__ __forceinline__ uint4 cvt8_bf16_to_f16(uint4 u) {
                       *reinterpret_cast<const uint32_t*>(&h3));
 }
 
-template <int BM, int BN, int M_WARPS, int N_WARPS, int STAGES, int MIN_BLOCKS, int X_DTYPE>
+template <int BM, int BN, int M_WARPS, int N_WARPS, int STAGES, int MIN_BLOCKS, int X_DTYPE, int Y_DTYPE = 0>
 __global__ void __launch_bounds__(M_WARPS * N_WARPS * 32, MIN_BLOCKS)
     fp8_mma_kernel(const void* __restrict__ x,
                    const uint8_t* __restrict__ w,
                    const uint8_t* __restrict__ s,
-                   __half* __restrict__ y,
+                   void* __restrict__ y,
                    int m,
                    int k,
                    int n) {
@@ -622,12 +640,10 @@ __global__ void __launch_bounds__(M_WARPS * N_WARPS * 32, MIN_BLOCKS)
             const int col = n_warp + nt * 8 + 2 * t;
             if (col < n) {
                 if (r0 < m) {
-                    *reinterpret_cast<__half2*>(y + (size_t)r0 * n + col) =
-                        __floats2half2_rn(acc[mt][nt][0], acc[mt][nt][1]);
+                    store_y2<Y_DTYPE>(y, (size_t)r0 * n + col, acc[mt][nt][0], acc[mt][nt][1]);
                 }
                 if (r1 < m) {
-                    *reinterpret_cast<__half2*>(y + (size_t)r1 * n + col) =
-                        __floats2half2_rn(acc[mt][nt][2], acc[mt][nt][3]);
+                    store_y2<Y_DTYPE>(y, (size_t)r1 * n + col, acc[mt][nt][2], acc[mt][nt][3]);
                 }
             }
         }
@@ -672,8 +688,8 @@ inline bool use_fp8_mma(int m, int k, int n, bool force = false) {
     return mode == 1;
 }
 
-template <int ROWS, int X_DTYPE>
-inline void launch_fp8_rows(const void* x, const uint8_t* w, const uint8_t* s, __half* out, int m, int k, int n, cudaStream_t st) {
+template <int ROWS, int X_DTYPE, int Y_DTYPE = 0>
+inline void launch_fp8_rows(const void* x, const uint8_t* w, const uint8_t* s, void* out, int m, int k, int n, cudaStream_t st) {
     const int rtiles = (m + ROWS - 1) / ROWS;
     if (ROWS <= 8) {
         // Production decode path: the pipelined small-M kernel (same bits as the classic kernel; see
@@ -682,21 +698,21 @@ inline void launch_fp8_rows(const void* x, const uint8_t* w, const uint8_t* s, _
         // double-buffer the K chunks in registers; rows>=5 keep the classic in-loop loads (no spill).
         constexpr int WARPS = 2, CPW = 2;
         const int bcols = WARPS * CPW;
-        fp8_gemm_sk_kernel<ROWS, WARPS, CPW, X_DTYPE><<<dim3((n + bcols - 1) / bcols, rtiles), WARPS * 32, 0, st>>>(x, w, s, out, m, k, n);
+        fp8_gemm_sk_kernel<ROWS, WARPS, CPW, X_DTYPE, Y_DTYPE><<<dim3((n + bcols - 1) / bcols, rtiles), WARPS * 32, 0, st>>>(x, w, s, out, m, k, n);
         return;
     }
     if (n <= 1280) {
         constexpr int WARPS = 2; // 8 cols/block -> 64 blocks at n=512, 160 blocks at n=1280
         const int bcols = WARPS * 4;
-        fp8_gemm_kernel<ROWS, WARPS, X_DTYPE><<<dim3((n + bcols - 1) / bcols, rtiles), WARPS * 32, 0, st>>>(x, w, s, out, m, k, n);
+        fp8_gemm_kernel<ROWS, WARPS, X_DTYPE, Y_DTYPE><<<dim3((n + bcols - 1) / bcols, rtiles), WARPS * 32, 0, st>>>(x, w, s, out, m, k, n);
     } else if (n <= 2560) {
         constexpr int WARPS = 4; // 16 cols/block -> 144 blocks at n=2304
         const int bcols = WARPS * 4;
-        fp8_gemm_kernel<ROWS, WARPS, X_DTYPE><<<dim3((n + bcols - 1) / bcols, rtiles), WARPS * 32, 0, st>>>(x, w, s, out, m, k, n);
+        fp8_gemm_kernel<ROWS, WARPS, X_DTYPE, Y_DTYPE><<<dim3((n + bcols - 1) / bcols, rtiles), WARPS * 32, 0, st>>>(x, w, s, out, m, k, n);
     } else {
         constexpr int WARPS = 8; // 32 cols/block
         const int bcols = WARPS * 4;
-        fp8_gemm_kernel<ROWS, WARPS, X_DTYPE><<<dim3((n + bcols - 1) / bcols, rtiles), WARPS * 32, 0, st>>>(x, w, s, out, m, k, n);
+        fp8_gemm_kernel<ROWS, WARPS, X_DTYPE, Y_DTYPE><<<dim3((n + bcols - 1) / bcols, rtiles), WARPS * 32, 0, st>>>(x, w, s, out, m, k, n);
     }
 }
 
@@ -721,12 +737,12 @@ inline void launch_fp8_rows_classic(const void* x, const uint8_t* w, const uint8
     }
 }
 
-template <int BM, int BN, int M_WARPS, int N_WARPS, int STAGES, int MIN_BLOCKS, int X_DTYPE>
+template <int BM, int BN, int M_WARPS, int N_WARPS, int STAGES, int MIN_BLOCKS, int X_DTYPE, int Y_DTYPE = 0>
 __global__ void __launch_bounds__(M_WARPS * N_WARPS * 32, MIN_BLOCKS)
     fp8_mma_bk32_kernel(const void* __restrict__ x,
                         const uint8_t* __restrict__ w,
                         const uint8_t* __restrict__ s,
-                        __half* __restrict__ y,
+                        void* __restrict__ y,
                         int m,
                         int k,
                         int n) {
@@ -858,57 +874,55 @@ __global__ void __launch_bounds__(M_WARPS * N_WARPS * 32, MIN_BLOCKS)
             const int col = n_warp + nt * 8 + 2 * t;
             if (col < n) {
                 if (r0 < m) {
-                    *reinterpret_cast<__half2*>(y + (size_t)r0 * n + col) =
-                        __floats2half2_rn(acc[mt][nt][0], acc[mt][nt][1]);
+                    store_y2<Y_DTYPE>(y, (size_t)r0 * n + col, acc[mt][nt][0], acc[mt][nt][1]);
                 }
                 if (r1 < m) {
-                    *reinterpret_cast<__half2*>(y + (size_t)r1 * n + col) =
-                        __floats2half2_rn(acc[mt][nt][2], acc[mt][nt][3]);
+                    store_y2<Y_DTYPE>(y, (size_t)r1 * n + col, acc[mt][nt][2], acc[mt][nt][3]);
                 }
             }
         }
     }
 }
 
-template <int X_DTYPE>
-inline void launch_fp8_dtype(const void* x, const uint8_t* w, const uint8_t* s, __half* out, int m, int k, int n, cudaStream_t st, bool force_mma = false) {
+template <int X_DTYPE, int Y_DTYPE = 0>
+inline void launch_fp8_dtype(const void* x, const uint8_t* w, const uint8_t* s, void* out, int m, int k, int n, cudaStream_t st, bool force_mma = false) {
     if (use_fp8_mma(m, k, n, force_mma)) {
         const int ctas_128 = ((m + 127) / 128) * (n / 128);
         const int ctas_64_128 = ((m + 63) / 64) * (n / 128);
         if (m >= 256 && ctas_128 >= 96) {
             const dim3 grid((unsigned)((m + 127) / 128), (unsigned)(n / 128));
-            fp8_mma_bk32_kernel<128, 128, 1, 8, 3, 2, X_DTYPE><<<grid, 256, 0, st>>>(x, w, s, out, m, k, n);
+            fp8_mma_bk32_kernel<128, 128, 1, 8, 3, 2, X_DTYPE, Y_DTYPE><<<grid, 256, 0, st>>>(x, w, s, out, m, k, n);
         } else if (ctas_64_128 < 48 && (n % 64) == 0) {
             const dim3 grid((unsigned)((m + 63) / 64), (unsigned)(n / 64));
-            fp8_mma_kernel<64, 64, 2, 2, 3, 2, X_DTYPE><<<grid, 128, 0, st>>>(x, w, s, out, m, k, n);
+            fp8_mma_kernel<64, 64, 2, 2, 3, 2, X_DTYPE, Y_DTYPE><<<grid, 128, 0, st>>>(x, w, s, out, m, k, n);
         } else {
             const dim3 grid((unsigned)((m + 63) / 64), (unsigned)(n / 128));
-            fp8_mma_kernel<64, 128, 1, 8, 3, 2, X_DTYPE><<<grid, 256, 0, st>>>(x, w, s, out, m, k, n);
+            fp8_mma_kernel<64, 128, 1, 8, 3, 2, X_DTYPE, Y_DTYPE><<<grid, 256, 0, st>>>(x, w, s, out, m, k, n);
         }
         return;
     }
     switch (m) {
-        case 1: launch_fp8_rows<1, X_DTYPE>(x, w, s, out, m, k, n, st); break;
-        case 2: launch_fp8_rows<2, X_DTYPE>(x, w, s, out, m, k, n, st); break;
-        case 3: launch_fp8_rows<3, X_DTYPE>(x, w, s, out, m, k, n, st); break;
-        case 4: launch_fp8_rows<4, X_DTYPE>(x, w, s, out, m, k, n, st); break;
-        case 5: launch_fp8_rows<5, X_DTYPE>(x, w, s, out, m, k, n, st); break;
-        case 6: launch_fp8_rows<6, X_DTYPE>(x, w, s, out, m, k, n, st); break;
+        case 1: launch_fp8_rows<1, X_DTYPE, Y_DTYPE>(x, w, s, out, m, k, n, st); break;
+        case 2: launch_fp8_rows<2, X_DTYPE, Y_DTYPE>(x, w, s, out, m, k, n, st); break;
+        case 3: launch_fp8_rows<3, X_DTYPE, Y_DTYPE>(x, w, s, out, m, k, n, st); break;
+        case 4: launch_fp8_rows<4, X_DTYPE, Y_DTYPE>(x, w, s, out, m, k, n, st); break;
+        case 5: launch_fp8_rows<5, X_DTYPE, Y_DTYPE>(x, w, s, out, m, k, n, st); break;
+        case 6: launch_fp8_rows<6, X_DTYPE, Y_DTYPE>(x, w, s, out, m, k, n, st); break;
         case 7:
-        case 8: launch_fp8_rows<8, X_DTYPE>(x, w, s, out, m, k, n, st); break;
-        default: launch_fp8_rows<16, X_DTYPE>(x, w, s, out, m, k, n, st); break;
+        case 8: launch_fp8_rows<8, X_DTYPE, Y_DTYPE>(x, w, s, out, m, k, n, st); break;
+        default: launch_fp8_rows<16, X_DTYPE, Y_DTYPE>(x, w, s, out, m, k, n, st); break;
     }
 }
 
-template <int ROWS, int X_DTYPE>
+template <int ROWS, int X_DTYPE, int Y_DTYPE = 0>
 inline void launch_fp8_pair_rows(const void* x,
                                  const uint8_t* w1,
                                  const uint8_t* s1,
-                                 __half* y1,
+                                 void* y1,
                                  int n1,
                                  const uint8_t* w2,
                                  const uint8_t* s2,
-                                 __half* y2,
+                                 void* y2,
                                  int n2,
                                  int m,
                                  int k,
@@ -921,7 +935,7 @@ inline void launch_fp8_pair_rows(const void* x,
         const int bcols = WARPS * CPW;
         const int nb1 = (n1 + bcols - 1) / bcols;
         const int nb2 = (n2 + bcols - 1) / bcols;
-        fp8_gemm_pair_sk_kernel<ROWS, WARPS, CPW, X_DTYPE><<<dim3(nb1 + nb2, rtiles), WARPS * 32, 0, st>>>(
+        fp8_gemm_pair_sk_kernel<ROWS, WARPS, CPW, X_DTYPE, Y_DTYPE><<<dim3(nb1 + nb2, rtiles), WARPS * 32, 0, st>>>(
             x, w1, s1, y1, n1, w2, s2, y2, n2, m, k, nb1);
         return;
     }
@@ -931,21 +945,21 @@ inline void launch_fp8_pair_rows(const void* x,
         const int bcols = WARPS * 4;
         const int nb1 = (n1 + bcols - 1) / bcols;
         const int nb2 = (n2 + bcols - 1) / bcols;
-        fp8_gemm_pair_kernel<ROWS, WARPS, X_DTYPE><<<dim3(nb1 + nb2, rtiles), WARPS * 32, 0, st>>>(
+        fp8_gemm_pair_kernel<ROWS, WARPS, X_DTYPE, Y_DTYPE><<<dim3(nb1 + nb2, rtiles), WARPS * 32, 0, st>>>(
             x, w1, s1, y1, n1, w2, s2, y2, n2, m, k, nb1);
     } else if (max_n <= 2560) {
         constexpr int WARPS = 4;
         const int bcols = WARPS * 4;
         const int nb1 = (n1 + bcols - 1) / bcols;
         const int nb2 = (n2 + bcols - 1) / bcols;
-        fp8_gemm_pair_kernel<ROWS, WARPS, X_DTYPE><<<dim3(nb1 + nb2, rtiles), WARPS * 32, 0, st>>>(
+        fp8_gemm_pair_kernel<ROWS, WARPS, X_DTYPE, Y_DTYPE><<<dim3(nb1 + nb2, rtiles), WARPS * 32, 0, st>>>(
             x, w1, s1, y1, n1, w2, s2, y2, n2, m, k, nb1);
     } else {
         constexpr int WARPS = 8;
         const int bcols = WARPS * 4;
         const int nb1 = (n1 + bcols - 1) / bcols;
         const int nb2 = (n2 + bcols - 1) / bcols;
-        fp8_gemm_pair_kernel<ROWS, WARPS, X_DTYPE><<<dim3(nb1 + nb2, rtiles), WARPS * 32, 0, st>>>(
+        fp8_gemm_pair_kernel<ROWS, WARPS, X_DTYPE, Y_DTYPE><<<dim3(nb1 + nb2, rtiles), WARPS * 32, 0, st>>>(
             x, w1, s1, y1, n1, w2, s2, y2, n2, m, k, nb1);
     }
 }
@@ -990,35 +1004,35 @@ inline void launch_fp8_pair_rows_classic(const void* x,
     }
 }
 
-template <int X_DTYPE>
+template <int X_DTYPE, int Y_DTYPE = 0>
 inline void launch_fp8_pair_dtype(const void* x,
                                   const uint8_t* w1,
                                   const uint8_t* s1,
-                                  __half* y1,
+                                  void* y1,
                                   int n1,
                                   const uint8_t* w2,
                                   const uint8_t* s2,
-                                  __half* y2,
+                                  void* y2,
                                   int n2,
                                   int m,
                                   int k,
                                   cudaStream_t st,
                                   bool force_mma = false) {
     if (use_fp8_mma(m, k, n1, force_mma) || use_fp8_mma(m, k, n2, force_mma)) {
-        launch_fp8_dtype<X_DTYPE>(x, w1, s1, y1, m, k, n1, st, force_mma);
-        launch_fp8_dtype<X_DTYPE>(x, w2, s2, y2, m, k, n2, st, force_mma);
+        launch_fp8_dtype<X_DTYPE, Y_DTYPE>(x, w1, s1, y1, m, k, n1, st, force_mma);
+        launch_fp8_dtype<X_DTYPE, Y_DTYPE>(x, w2, s2, y2, m, k, n2, st, force_mma);
         return;
     }
     switch (m) {
-        case 1: launch_fp8_pair_rows<1, X_DTYPE>(x, w1, s1, y1, n1, w2, s2, y2, n2, m, k, st); break;
-        case 2: launch_fp8_pair_rows<2, X_DTYPE>(x, w1, s1, y1, n1, w2, s2, y2, n2, m, k, st); break;
-        case 3: launch_fp8_pair_rows<3, X_DTYPE>(x, w1, s1, y1, n1, w2, s2, y2, n2, m, k, st); break;
-        case 4: launch_fp8_pair_rows<4, X_DTYPE>(x, w1, s1, y1, n1, w2, s2, y2, n2, m, k, st); break;
-        case 5: launch_fp8_pair_rows<5, X_DTYPE>(x, w1, s1, y1, n1, w2, s2, y2, n2, m, k, st); break;
-        case 6: launch_fp8_pair_rows<6, X_DTYPE>(x, w1, s1, y1, n1, w2, s2, y2, n2, m, k, st); break;
+        case 1: launch_fp8_pair_rows<1, X_DTYPE, Y_DTYPE>(x, w1, s1, y1, n1, w2, s2, y2, n2, m, k, st); break;
+        case 2: launch_fp8_pair_rows<2, X_DTYPE, Y_DTYPE>(x, w1, s1, y1, n1, w2, s2, y2, n2, m, k, st); break;
+        case 3: launch_fp8_pair_rows<3, X_DTYPE, Y_DTYPE>(x, w1, s1, y1, n1, w2, s2, y2, n2, m, k, st); break;
+        case 4: launch_fp8_pair_rows<4, X_DTYPE, Y_DTYPE>(x, w1, s1, y1, n1, w2, s2, y2, n2, m, k, st); break;
+        case 5: launch_fp8_pair_rows<5, X_DTYPE, Y_DTYPE>(x, w1, s1, y1, n1, w2, s2, y2, n2, m, k, st); break;
+        case 6: launch_fp8_pair_rows<6, X_DTYPE, Y_DTYPE>(x, w1, s1, y1, n1, w2, s2, y2, n2, m, k, st); break;
         case 7:
-        case 8: launch_fp8_pair_rows<8, X_DTYPE>(x, w1, s1, y1, n1, w2, s2, y2, n2, m, k, st); break;
-        default: launch_fp8_pair_rows<16, X_DTYPE>(x, w1, s1, y1, n1, w2, s2, y2, n2, m, k, st); break;
+        case 8: launch_fp8_pair_rows<8, X_DTYPE, Y_DTYPE>(x, w1, s1, y1, n1, w2, s2, y2, n2, m, k, st); break;
+        default: launch_fp8_pair_rows<16, X_DTYPE, Y_DTYPE>(x, w1, s1, y1, n1, w2, s2, y2, n2, m, k, st); break;
     }
 }
 
@@ -1148,6 +1162,54 @@ GB_EXPORT int gb_fp8_linear_pair(const void* x,
     } else {
         launch_fp8_pair_dtype<1>(x, w1, s1, out1, n1, w2, s2, out2, n2, m, k, st, force);
     }
+    return GB_CHECK_LAUNCH();
+}
+
+// BF16-input, BF16-output FP8 E4M3 block-scaled linear (for DFlash2 drafter projections).
+GB_EXPORT int gb_fp8_linear_bf16(const void* x,
+                                 const uint8_t* w,
+                                 const uint8_t* s,
+                                 void* y,
+                                 int m,
+                                 int k,
+                                 int n,
+                                 void* stream) {
+    if (x == nullptr || w == nullptr || s == nullptr || y == nullptr) {
+        return (int)cudaErrorInvalidValue;
+    }
+    const int bad = check_args(m, k, n, 1);
+    if (bad != 0) {
+        return bad;
+    }
+    launch_fp8_dtype<1, 1>(x, w, s, y, m, k, n, gb_stream(stream), false);
+    return GB_CHECK_LAUNCH();
+}
+
+GB_EXPORT int gb_fp8_linear_pair_bf16(const void* x,
+                                      const uint8_t* w1,
+                                      const uint8_t* s1,
+                                      void* y1,
+                                      int n1,
+                                      const uint8_t* w2,
+                                      const uint8_t* s2,
+                                      void* y2,
+                                      int n2,
+                                      int m,
+                                      int k,
+                                      void* stream) {
+    if (x == nullptr || w1 == nullptr || s1 == nullptr || y1 == nullptr ||
+        w2 == nullptr || s2 == nullptr || y2 == nullptr) {
+        return (int)cudaErrorInvalidValue;
+    }
+    int bad = check_args(m, k, n1, 1);
+    if (bad != 0) {
+        return bad;
+    }
+    bad = check_args(m, k, n2, 1);
+    if (bad != 0) {
+        return bad;
+    }
+    launch_fp8_pair_dtype<1, 1>(x, w1, s1, y1, n1, w2, s2, y2, n2, m, k, gb_stream(stream), false);
     return GB_CHECK_LAUNCH();
 }
 

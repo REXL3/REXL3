@@ -3,8 +3,9 @@
 //!     rexl3-serve --model DIR [--draft DIR] [--port 8889] [--host 127.0.0.1] [--max-model-len 262144]
 //!                 [--served-model-name NAME] [--backend mock|cuda] [--slots 8] [--spec auto|mtp|copy|none] [--no-drafts] [--allow-unvalidated-pack]
 //!                 [--chat-format ID] [--verify-pack] [--no-spec-tree] [--queue-depth 64] [--queue-timeout 300] [--shutdown-grace 8]
-//!                 [--header-read-timeout 30]
-//!                 [--prefix-cache on|off] [--prefix-cache-mib N]
+//!                 [--header-read-timeout 30] [--body-read-timeout 30] [--allowed-host NAME ...] [--api-key-file PATH]
+//!                 [--allow-keyless-network-bind]
+//!                 [--prefix-cache on|off|pool] [--prefix-cache-mib N]
 //!                 [--tp-ranks N --tp-rank 0..N-1 --tp-peer HOST:PORT]
 //!     rexl3-serve --version
 //!     rexl3-serve --print-fingerprints --model DIR [--draft DIR]
@@ -13,6 +14,7 @@
 //! The prefix cache is ON by default (`--prefix-cache off` or `--prefix-cache-mib 0` turn it off). It keeps the state of prompts already prefilled and resumes from the longest stored prefix of a new request (multi-turn
 //! chat and shared system prompts stop re-prefilling what they share; replies are byte-identical to the uncached path, `docs/PREFIX_CACHE.md`);
 //! `off` disables it, and `on` requires it (a family may not switch it off for lack of spare memory, which the default may do).
+//! `pool` also requires it and keeps its entries in the KV pool's idle pages, at any slot count, for families that share the KV pool (Qwen3.8, Flash-Next, Qwen4-MoE, GLM-5.3, Nemotron 3.5, MiniCPM-V 4.7).
 //! `--prefix-cache-mib N` sizes it: N MiB are carved out before the KV pool is sized, `0` disables it, and without it the
 //! cache takes what the KV plan leaves spare (at most half of it and 8 GiB, never any of the KV pool's share). A request opts out with
 //! `"prefix_cache": false` in its body. Families without a prefix cache ignore both flags.
@@ -37,7 +39,7 @@
 #![forbid(unsafe_code)]
 
 use gb_engine::mock::MockOptions;
-use gb_engine::{Drafter, Engine, EngineConfig, NoDrafts, ServeEngine};
+use gb_engine::{Drafter, EngineConfig, NoDrafts, ServeEngine};
 use gb_sched::{Admission, CostModel, ModelMemory};
 use gb_server::api::GenDefaults;
 use gb_server::build_info::BuildInfo;
@@ -54,6 +56,13 @@ struct Args {
     model: PathBuf,
     request_limits: gb_server::budget::Limits,
     model_aliases: Vec<String>,
+    /// `--allowed-host NAME` (repeatable): host names a request may be addressed to besides address literals, `localhost` and this
+    /// machine's own name. The check is on for a loopback `--host`, and for any other only when this flag is given (`gb_server::access`).
+    allowed_hosts: Vec<String>,
+    /// `--api-key-file PATH`: every route but the health routes needs `Authorization: Bearer <key>` (`gb_server::access`).
+    api_key_file: Option<PathBuf>,
+    /// `--allow-keyless-network-bind`: serve on a non-loopback `--host` without an API key (refused otherwise).
+    allow_keyless_network_bind: bool,
     draft: Option<PathBuf>,
     host: String,
     port: u16,
@@ -69,6 +78,8 @@ struct Args {
     prefill_chunk: usize,
     window_rows: usize,
     kv_tokens: Option<usize>,
+    /// `--kv-dtype` as written: resolved for the pack's family in `apply_family_defaults` (`gb_server::kv_dtype`).
+    kv_dtype: Option<String>,
     kv_headroom_tokens: usize,
     default_max_tokens: usize,
     /// `--default-thinking off|template`: what a chat request that names neither `enable_thinking` nor a `reasoning_effort` gets.
@@ -76,6 +87,9 @@ struct Args {
     /// `--default-reasoning-effort LEVEL`: the effort a chat request that names neither `enable_thinking` nor an effort gets (checked against
     /// the model once its reasoning capabilities are known; replaces `--default-thinking`'s insertion for such a request).
     default_reasoning_effort: Option<String>,
+    /// `--sampling-defaults FILE`: the profile's per-mode sampling defaults (`gb_server::api::ModeDefaults`), read and checked while the
+    /// arguments are parsed, so a bad file fails the start before anything loads.
+    sampling_defaults: Option<(PathBuf, gb_server::api::ModeDefaults)>,
     /// `--reasoning-unverified`: offer the family's declared reasoning controls even where the load-time check against the template fails
     /// (experts only; the boot line and `/v1/models` then say `verdict=overridden`).
     reasoning_unverified: bool,
@@ -88,15 +102,33 @@ struct Args {
     video_options: gb_server::chat_format::VideoOptions,
     image_preparation: gb_server::preparation::PreparationLimits,
     image_ingress: gb_server::vision_ingress::IngressPolicy,
+    /// `--vision-cache-mib N`: the byte budget of the image feature cache (`vision_cache`); 0 turns the cache off.
+    vision_cache_bytes: u64,
     allow_unvalidated_pack: bool,
     /// `--chat-format ID`: name a registered chat format instead of letting `config.json` choose.
     chat_format: Option<String>,
     print_fingerprints: bool,
     print_crc32: bool,
+    /// `--plan`: print the Inkling-2 loop family's boot plan for the pack (bytes by class, slot plan, cache) and exit; no weight loads.
+    plan: bool,
+    /// `--plan-json`: the plan as one JSON document instead of text.
+    plan_json: bool,
+    /// `--plan-windows W1,W2`: the windows to plan (default: `--max-model-len`).
+    plan_windows: Vec<usize>,
+    /// `--plan-expert-bpw R1,R2`: the expert rates to plan the pack at (default: the pack's own).
+    plan_expert_bits: Vec<f64>,
+    /// `--capabilities`: print the capability description (every family's, `--family ID`'s, or `--model DIR`'s) and exit.
+    capabilities: bool,
+    /// `--family ID`: the one family `--capabilities` prints.
+    family: Option<String>,
+    /// `--pack-layout`: print the pack layout of `--model DIR`'s family for that config (a pack's or a source checkpoint's) and exit.
+    pack_layout: bool,
     verify_pack: bool,
     spec_tree: bool,
     queue_depth: usize,
     queue_timeout_secs: u64,
+    /// `--admission-backfill-rounds N`: how many admission rounds a blocked queue head may be overtaken (strict FIFO when absent).
+    admission_backfill_rounds: Option<u64>,
     request_timeout_secs: u64,
     write_stall_secs: u64,
     heartbeat_stale_secs: u64,
@@ -109,7 +141,7 @@ struct Args {
     unready_after: u32,
     exit_after: u32,
     mock: MockOptions,
-    /// `--prefix-cache on|off`
+    /// `--prefix-cache on|off|pool`
     prefix_cache: Option<bool>,
     /// `--prefix-cache pool` (the cache on, kept in the KV pool's idle pages).
     prefix_pool: bool,
@@ -170,6 +202,9 @@ fn parse_from(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         model: PathBuf::new(),
         request_limits: gb_server::budget::Limits::default(),
         model_aliases: Vec::new(),
+        allowed_hosts: Vec::new(),
+        api_key_file: None,
+        allow_keyless_network_bind: false,
         draft: None,
         host: "127.0.0.1".into(),
         port: 8889,
@@ -183,10 +218,12 @@ fn parse_from(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         prefill_chunk: 4096,
         window_rows: gb_model::forward::WINDOW_ROWS,
         kv_tokens: None,
+        kv_dtype: None,
         kv_headroom_tokens: 0,
         default_max_tokens: 16384,
         default_thinking: gb_server::reasoning_controls::DefaultThinking::Off,
         default_reasoning_effort: None,
+        sampling_defaults: None,
         reasoning_unverified: false,
         vision: true,
         max_image_tokens: None,
@@ -194,14 +231,23 @@ fn parse_from(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         video_options: Default::default(),
         image_preparation: Default::default(),
         image_ingress: Default::default(),
+        vision_cache_bytes: gb_server::vision_cache::DEFAULT_BUDGET_BYTES,
         allow_unvalidated_pack: false,
         chat_format: None,
         print_fingerprints: false,
         print_crc32: false,
+        plan: false,
+        plan_json: false,
+        plan_windows: Vec::new(),
+        plan_expert_bits: Vec::new(),
+        capabilities: false,
+        pack_layout: false,
+        family: None,
         verify_pack: false,
         spec_tree: true,
         queue_depth: 64,
         queue_timeout_secs: 300,
+        admission_backfill_rounds: None,
         request_timeout_secs: 1800,
         write_stall_secs: 30,
         heartbeat_stale_secs: 60,
@@ -226,6 +272,9 @@ fn parse_from(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         match k.as_str() {
             "--model" => a.model = PathBuf::from(val("--model")?),
             "--model-alias" => a.model_aliases.push(val("--model-alias")?),
+            "--allowed-host" => a.allowed_hosts.push(val("--allowed-host")?),
+            "--api-key-file" => a.api_key_file = Some(PathBuf::from(val("--api-key-file")?)),
+            "--allow-keyless-network-bind" => a.allow_keyless_network_bind = true,
             "--max-body-mib" => a.request_limits.body_bytes = mib(&val(&k)?, &k)?,
             "--max-total-request-mib" => a.request_limits.total_bytes = mib(&val(&k)?, &k)?,
             "--max-rendered-prompt-mib" => {
@@ -276,29 +325,21 @@ fn parse_from(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
                     .ok_or("--default-thinking must be off or template")?
             }
             "--default-reasoning-effort" => a.default_reasoning_effort = Some(val("--default-reasoning-effort")?),
+            "--sampling-defaults" => {
+                let path = PathBuf::from(val("--sampling-defaults")?);
+                let d = gb_server::api::ModeDefaults::from_file(&path)?;
+                a.sampling_defaults = Some((path, d));
+            }
             "--reasoning-unverified" => a.reasoning_unverified = true,
             "--no-vision" => a.vision = false,
-            // the KV cache's element type (Nemotron): fp16 (default) or int8 (a power-of-two scale per token and kv head, opt-in for
-            // long-context decode, docs/NEMOTRON_KV_INT8.md). fp8 was evaluated and rejected: a named error. Carried to the model as
-            // REXL3_KV_DTYPE, set here before anything is built; every TP rank must pass the same value (compared at the rendezvous)
-            // Two families take this flag and each parses only its own spellings, so the value picks the family:
-            // `q4` is DeepSeek-V4.1's cache (`REXL3_DSV41_KV`), `int8` is Nemotron's (`REXL3_KV_DTYPE`), and `fp16`
-            // is both. An unknown value, and `fp8`, are still errors.
+            // the KV cache's format, per model family (`gb_server::kv_dtype`). The pack's family is not known here, so the value is
+            // kept as written and resolved in `apply_family_defaults`, which exports the family's own setting before anything is
+            // built; a value no family implements is refused now. Every TP rank must pass the same value (compared at the
+            // rendezvous).
             "--kv-dtype" => {
                 let v = val("--kv-dtype")?;
-                let dsv41 = gb_cuda::dsv4_kvq4::KvFmt::parse(&v).ok();
-                let nemotron = gb_cuda::nemotron_attn::KvDtype::parse(&v);
-                match (dsv41, nemotron) {
-                    (None, Err(e)) => return Err(format!("--kv-dtype: {e}")),
-                    (dsv41, nemotron) => {
-                        if let Some(f) = dsv41 {
-                            std::env::set_var(gb_cuda::dsv4_kvq4::KV_FMT_ENV, f.name());
-                        }
-                        if let Ok(d) = nemotron {
-                            std::env::set_var(gb_cuda::nemotron_attn::KV_DTYPE_ENV, d.name());
-                        }
-                    }
-                }
+                gb_server::kv_dtype::check_spelling(&v)?;
+                a.kv_dtype = Some(v);
             }
             "--image-urls" => {
                 a.image_ingress.enabled = match val("--image-urls")?.as_str() {
@@ -347,6 +388,13 @@ fn parse_from(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--max-image-tokens" => {
                 a.max_image_tokens = Some(val("--max-image-tokens")?.parse().map_err(|_| "--max-image-tokens must be a number")?)
             }
+            "--vision-cache-mib" => {
+                a.vision_cache_bytes = val("--vision-cache-mib")?
+                    .parse::<u64>()
+                    .ok()
+                    .and_then(|mib| mib.checked_mul(1 << 20))
+                    .ok_or("--vision-cache-mib must be a number of MiB (0 turns the cache off)")?
+            }
             "--no-video" => a.video = false,
             "--max-video-frames" => {
                 a.video_options.max_frames =
@@ -375,6 +423,19 @@ fn parse_from(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--chat-format" => a.chat_format = Some(val("--chat-format")?),
             "--print-fingerprints" => a.print_fingerprints = true,
             "--print-crc32" => a.print_crc32 = true,
+            "--plan" => a.plan = true,
+            "--plan-json" => a.plan_json = true,
+            "--plan-windows" => {
+                let v = val("--plan-windows")?;
+                a.plan_windows = number_list("--plan-windows", &v)?;
+            }
+            "--plan-expert-bpw" => {
+                let v = val("--plan-expert-bpw")?;
+                a.plan_expert_bits = number_list("--plan-expert-bpw", &v)?;
+            }
+            "--capabilities" => a.capabilities = true,
+            "--pack-layout" => a.pack_layout = true,
+            "--family" => a.family = Some(val("--family")?),
             "--verify-pack" => a.verify_pack = true,
             "--spec-tree" => a.spec_tree = true,
             "--no-spec-tree" => a.spec_tree = false,
@@ -386,6 +447,13 @@ fn parse_from(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--queue-timeout" => {
                 a.queue_timeout_secs =
                     val("--queue-timeout")?.parse().map_err(|_| "--queue-timeout must be a number of seconds")?
+            }
+            "--admission-backfill-rounds" => {
+                a.admission_backfill_rounds = Some(
+                    val("--admission-backfill-rounds")?
+                        .parse()
+                        .map_err(|_| "--admission-backfill-rounds must be a number of admission rounds")?,
+                )
             }
             "--request-timeout" => {
                 a.request_timeout_secs = val("--request-timeout")?.parse().map_err(|_| "invalid request timeout")?
@@ -402,6 +470,13 @@ fn parse_from(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             }
             "--header-read-timeout" => {
                 a.header_read_timeout_secs = val("--header-read-timeout")?.parse().map_err(|_| "invalid header read timeout")?
+            }
+            "--body-read-timeout" => {
+                let secs: u64 = val("--body-read-timeout")?.parse().map_err(|_| "invalid body read timeout")?;
+                if secs == 0 || secs > 86400 {
+                    return Err("lifecycle time budgets must be in 1..=86400 seconds".into());
+                }
+                a.request_limits.body_read_timeout = Duration::from_secs(secs);
             }
             "--shutdown-grace" => {
                 a.shutdown_grace_secs =
@@ -460,6 +535,28 @@ fn parse_from(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             other => return Err(format!("unknown argument {other}")),
         }
     }
+    if a.pack_layout {
+        if a.capabilities || a.family.is_some() {
+            return Err(
+                "--pack-layout prints one model's layout; it takes --model DIR alone, not --capabilities or --family".into()
+            );
+        }
+        if a.model.as_os_str().is_empty() {
+            return Err("--pack-layout needs --model DIR (a pack or a source checkpoint; only its config.json is read)".into());
+        }
+        return Ok(a);
+    }
+    if a.family.is_some() && !a.capabilities {
+        return Err("--family names the family `--capabilities` prints; it does nothing without it".into());
+    }
+    if a.capabilities {
+        if a.family.is_some() && !a.model.as_os_str().is_empty() {
+            return Err(
+                "--capabilities takes --family ID or --model DIR, not both (a pack's family is read from its config)".into()
+            );
+        }
+        return Ok(a);
+    }
     if a.model.as_os_str().is_empty() {
         return Err("--model is required".into());
     }
@@ -478,6 +575,11 @@ fn parse_from(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
     }
     if a.queue_timeout_secs == 0 {
         return Err("--queue-timeout must be at least 1 second".into());
+    }
+    if let Some(rounds) = a.admission_backfill_rounds {
+        if rounds == 0 || rounds > 1_000_000 {
+            return Err("--admission-backfill-rounds must be in 1..=1000000 (omit the flag for strict FIFO)".into());
+        }
     }
     for n in [
         a.request_timeout_secs,
@@ -505,6 +607,22 @@ fn parse_from(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         a.request_limits.processing_reserve_bytes = a.request_limits.derived_reserve();
     }
     a.request_limits.validate()?;
+    gb_server::access::HostPolicy::new(None, &a.allowed_hosts)?;
+    // a server other machines can reach is not started open by accident: it has a key, or the operator said it should have none
+    let network = !gb_server::access::is_loopback_bind(&a.host);
+    match (network, a.api_key_file.is_some(), a.allow_keyless_network_bind) {
+        (true, false, false) => {
+            return Err(format!(
+                "--host {} is reachable from other machines and no API key is set: start with --api-key-file PATH (a file only \
+                 you can read, holding one line of 16 or more characters), or pass --allow-keyless-network-bind to serve \
+                 everyone who can reach the port",
+                a.host
+            ))
+        }
+        (false, _, true) => return Err("--allow-keyless-network-bind has no effect on a loopback --host: remove it".into()),
+        (true, true, true) => return Err("--allow-keyless-network-bind has no effect with --api-key-file: remove one".into()),
+        _ => {}
+    }
     if a.model_aliases.iter().any(|s| s.is_empty() || s.len() > 256) {
         return Err("model aliases must be 1..256 bytes".into());
     }
@@ -517,6 +635,22 @@ fn parse_from(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         return Err("image preparation deadlines must be nonzero and at most one day".into());
     }
     Ok(a)
+}
+
+/// A comma-separated list of numbers for a flag (`--plan-windows 262144,131072`): blanks between commas are allowed, an empty list is not.
+fn number_list<T: std::str::FromStr>(flag: &str, value: &str) -> Result<Vec<T>, String> {
+    let mut out = Vec::new();
+    for part in value.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        out.push(p.parse().map_err(|_| format!("{flag}: {p:?} is not a number"))?);
+    }
+    if out.is_empty() {
+        return Err(format!("{flag}: expected at least one number"));
+    }
+    Ok(out)
 }
 
 fn mib(value: &str, name: &str) -> Result<usize, String> {
@@ -547,6 +681,13 @@ fn runtime_config(a: &Args) -> RuntimeConfig {
         unready_after: a.unready_after,
         exit_after: a.exit_after,
         leak_engine_on_fatal: is_tp_group(a),
+        admission_backfill: gb_sched::backfill::Backfill { max_wait_rounds: a.admission_backfill_rounds.unwrap_or(0) },
+        // a profile default that sets a penalty needs a runtime that applies penalties, or every request leaving the field out is refused
+        require_penalties: a
+            .sampling_defaults
+            .as_ref()
+            .filter(|(_, d)| d.has_penalty())
+            .map(|(path, _)| format!("--sampling-defaults {} sets a sampling penalty default", path.display())),
         ..RuntimeConfig::default()
     }
 }
@@ -597,6 +738,8 @@ fn start_engine(
             let cache_enabled = a.prefix_cache != Some(false) && a.prefix_cache_mib != Some(0);
             Ok(spawn_with(
                 Box::new(move || {
+                    // a load that reaches no checkpoint for this long (a weight read between two of them), then the checkpointed wait
+                    std::thread::sleep(Duration::from_millis(mock.boot_block_ms));
                     let until = std::time::Instant::now() + Duration::from_millis(mock.boot_ms);
                     while std::time::Instant::now() < until {
                         gb_engine::boot::checkpoint();
@@ -604,6 +747,9 @@ fn start_engine(
                     }
                     if mock.panic_boot {
                         panic!("injected panic while building the engine");
+                    }
+                    if mock.refuse_boot {
+                        refuse_start("injected refusal while building the engine");
                     }
                     let mm = ModelMemory {
                         weights_bytes: 0,
@@ -617,16 +763,18 @@ fn start_engine(
                         ghost_blocks: 1 << 12,
                         ..Default::default()
                     });
-                    let engine = Engine::new(
+                    let admission = Admission::new(capacity, 0, mm, slots)
+                        .unwrap_or_else(|e| refuse_start(e))
+                        .with_max_context(max_len)
+                        // the pool in tokens, as `MemoryPlan::admission` declares it for the real engines
+                        .with_kv_tokens(kv_tokens);
+                    let engine = gb_engine::EngineBuilder::new(
                         mock.build(vocab, slots),
-                        Admission::new(capacity, 0, mm, slots)
-                            .unwrap_or_else(|e| {
-                                eprintln!("error: cannot start the engine: {e}");
-                                panic!("cannot start the mock engine: {e}")
-                            })
-                            .with_max_context(max_len)
-                            // the pool in tokens, as `MemoryPlan::admission` declares it for the real engines
-                            .with_kv_tokens(kv_tokens),
+                        gb_sched::Pools::hand_derived(
+                            "the --mock backend has no memory plan",
+                            gb_sched::KvPoolSpec::unsized_(),
+                            admission,
+                        ),
                         EngineConfig {
                             max_rows: 64,
                             max_drafts: 7,
@@ -634,7 +782,8 @@ fn start_engine(
                             drafting,
                         },
                         Box::new(|| Box::new(NoDrafts) as Box<dyn Drafter>),
-                    );
+                    )
+                    .build();
                     Box::new(match prefix {
                         Some(p) => engine.with_prefix_cache(p),
                         None => engine,
@@ -646,18 +795,18 @@ fn start_engine(
         "cuda" => {
             // the registry picks the family from the pack's config and the family builds its engine; the server names no family
             let o = serve_options(a, vision_slot);
-            Ok(spawn_with(
-                Box::new(move || {
-                    gb_model::serve::start(&o).unwrap_or_else(|e| {
-                        eprintln!("error: cannot start the engine: {e}");
-                        panic!("cannot start the engine: {e}")
-                    })
-                }),
-                cfg,
-            ))
+            Ok(spawn_with(Box::new(move || gb_model::serve::start(&o).unwrap_or_else(|e| refuse_start(e))), cfg))
         }
         other => Err(format!("backend `{other}` is not available in this build")),
     }
+}
+
+/// End an engine build the engine refused (a memory plan that does not fit, an unvalidated pack, a pack the loader refuses): the
+/// `error:` line, then `gb_engine::boot::refuse`, which the runtime reports as a refused boot and ends with exit 101. Not a panic: no
+/// `thread 'rexl3-engine' panicked at` text and no backtrace note follow the refusal.
+fn refuse_start(e: impl std::fmt::Display) -> ! {
+    eprintln!("error: cannot start the engine: {e}");
+    gb_engine::boot::refuse(format!("cannot start the engine: {e}"))
 }
 
 /// `--print-fingerprints`: each pack's fingerprint and whether this release was validated on the pair.
@@ -671,6 +820,14 @@ fn print_fingerprints(a: &Args) -> Result<(), String> {
     };
     let d = draft.as_ref().map(|p| gb_model::fingerprint::fingerprint(&p.ck));
     println!("target    {t}");
+    // a Qwen4-MoE folder serves one of two n-gram tables: the line that tells the folders apart (the canonical fingerprint does not)
+    if let Some(served) = gb_model::families::qwen_flash_next::engine::served_fingerprint(&a.model, &target.ck) {
+        println!(
+            "served    {} ({})",
+            served.map_err(|e| e.to_string())?,
+            gb_model::families::qwen_flash_next::inventory::ngram_file(&a.model)
+        );
+    }
     if let (Some(d), Some(p)) = (&d, &draft) {
         println!("draft     {d}");
         println!("draft_check {}", gb_model::serve::draft_structure_line(&target, p));
@@ -680,17 +837,58 @@ fn print_fingerprints(a: &Args) -> Result<(), String> {
     let line = match gb_model::serve::pack_verdict(&t, d.as_deref().zip(structural.as_ref())) {
         // a draft validated by its structure: the target's entry
         Ok(v) if v.draft.as_deref().is_some_and(|x| x.starts_with("structural")) => format!("validated {}", v.pack),
-        // a listed pair, a target alone, or a refusal: the list's own line
-        _ => gb_model::fingerprint::validation_line(&t, d.as_deref()),
+        // a listed pair or a target alone: the list's own line
+        Ok(_) => gb_model::fingerprint::validation_line(&t, d.as_deref()),
+        // off the list: a local validation receipt that covers the pack, or the list's line and why a receipt beside it does not count
+        Err(_) => match gb_model::local_validation::check(&a.model, &t, d.as_deref()) {
+            Ok(Some(r)) => format!("validated {}", r.verdict()),
+            Ok(None) => gb_model::fingerprint::validation_line(&t, d.as_deref()),
+            Err(why) => format!("{} ({why})", gb_model::fingerprint::validation_line(&t, d.as_deref())),
+        },
     };
     println!("{line}");
     Ok(())
 }
 
+/// `--plan`: the Inkling-2 loop family's boot plan for the pack (`families::inkling2_loop::bootplan`) with the options the boot
+/// would take, printed and followed by an exit: the pack's bytes by class, the slot plan and the cache at each window and rate.
+fn plan_report(a: &Args) -> Result<String, String> {
+    let o = serve_options(a, None);
+    gb_model::families::inkling2_loop::bootplan::plan(&o, &a.plan_windows, &a.plan_expert_bits, a.plan_json)
+        .map_err(|e| e.to_string())
+}
+
+/// `--capabilities`: the capability description as JSON on stdout. With `--model DIR`, the pack's family with the memory and schedule
+/// its config gives; with `--family ID`, that family's; with neither, every family's, as an array.
+fn print_capabilities(a: &Args) -> Result<(), String> {
+    use gb_model::capabilities;
+    let doc = if !a.model.as_os_str().is_empty() {
+        capabilities::for_pack(&a.model)?.to_json()
+    } else if let Some(id) = &a.family {
+        let ids: Vec<String> = capabilities::all().into_iter().map(|c| c.family).collect();
+        capabilities::family(id)
+            .ok_or_else(|| format!("--family {id}: no such family (this build has {})", ids.join(", ")))?
+            .to_json()
+    } else {
+        serde_json::Value::Array(capabilities::all().iter().map(|c| c.to_json()).collect())
+    };
+    println!("{}", serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?);
+    Ok(())
+}
+
+/// `--pack-layout`: the layout of `--model DIR`'s pack as JSON on stdout (`gb_model::pack_layout`, schema `rexl3.pack-layout.v1`).
+fn print_pack_layout(a: &Args) -> Result<(), String> {
+    let doc = gb_model::pack_layout::for_model(&a.model)?.to_json();
+    println!("{}", serde_json::to_string(&doc).map_err(|e| e.to_string())?);
+    Ok(())
+}
+
 /// The malloc arena cap a process gets when nothing else names one (see [`reexec_arena_cap`]).
 const ARENA_CAP: &str = "2";
-/// Arguments after which the process prints and exits (`--version`, `--help`, `--print-fingerprints`, `--print-crc32`): never re-executed.
-const NON_SERVING_FLAGS: [&str; 6] = ["--version", "-V", "-h", "--help", "--print-fingerprints", "--print-crc32"];
+/// Arguments after which the process prints and exits (`--version`, `--help`, `--print-fingerprints`, `--print-crc32`, `--capabilities`,
+/// `--pack-layout`, `--plan`): never re-executed.
+const NON_SERVING_FLAGS: [&str; 9] =
+    ["--version", "-V", "-h", "--help", "--print-fingerprints", "--print-crc32", "--capabilities", "--pack-layout", "--plan"];
 
 /// The cap `main` should re-execute with, or `None` to go on as it is. `env` reads the process environment.
 fn arena_cap_wanted(env: impl Fn(&str) -> Option<String>) -> Option<&'static str> {
@@ -742,13 +940,39 @@ fn main() {
         .block_on(serve_main())
 }
 
-fn apply_family_defaults(a: &mut Args) {
-    if a.backend != "cuda" {
-        return;
+/// The image preprocessing built in the server for the pack's family (`vision::family_image_preprocessor`), at the server's per-image
+/// token budget. `Ok(None)` for a family whose preprocessing the model crate provides, or that has none.
+fn server_image_preprocessor(a: &Args) -> Result<Option<std::sync::Arc<dyn gb_vision::preprocessor::ImagePreprocessor>>, String> {
+    let (family, _) = gb_model::family::Registry::global().probe(&a.model).map_err(|e| e.to_string())?;
+    gb_server::vision::family_image_preprocessor(family.id(), &a.model, a.max_image_tokens.unwrap_or(4096))
+}
+
+/// The KV setting `--kv-dtype` selects for the pack's family, exported for the family's own readers (admission, the model,
+/// the prefix cache namespace and the TP plan flags all read it from there). A value the family does not implement is an
+/// error that names the values it accepts.
+fn apply_kv_dtype(family_id: &str, value: &str) -> Result<(), String> {
+    match gb_server::kv_dtype::resolve(family_id, value)? {
+        gb_server::kv_dtype::Selected::DeepseekV41(f) => std::env::set_var(gb_cuda::dsv4_kvq4::KV_FMT_ENV, f.name()),
+        gb_server::kv_dtype::Selected::Nemotron(d) => std::env::set_var(gb_cuda::nemotron_attn::KV_DTYPE_ENV, d.name()),
+        // the family's one format, stated: nothing to select
+        gb_server::kv_dtype::Selected::Fixed(_) => {}
     }
+    Ok(())
+}
+
+fn apply_family_defaults(a: &mut Args) -> Result<(), String> {
+    if a.backend != "cuda" {
+        return Ok(());
+    }
+    // a pack the registry cannot read is refused by the preflight, with its reason
     let Ok((family, plan)) = gb_model::family::Registry::global().probe(&a.model) else {
-        return;
+        return Ok(());
     };
+    if let Some(v) = &a.kv_dtype {
+        apply_kv_dtype(family.id(), v)?;
+    }
+    // `system_fingerprint` names the KV format of the family that serves, not of every family's setting
+    gb_server::build_info::set_serving_family(family.id());
     if family.id() == "deepseek_v41" {
         if std::env::var_os(gb_cuda::dsv4_kvq4::KV_FMT_ENV).is_none() {
             std::env::set_var(gb_cuda::dsv4_kvq4::KV_FMT_ENV, gb_cuda::dsv4_kvq4::KvFmt::Q4.name());
@@ -819,6 +1043,7 @@ fn apply_family_defaults(a: &mut Args) {
         eprintln!("rexl3 event=vision_disabled family={} reason=tower_not_built", family.id());
         a.vision = false;
     }
+    Ok(())
 }
 
 async fn serve_main() {
@@ -833,17 +1058,28 @@ async fn serve_main() {
             if !e.is_empty() {
                 eprintln!("error: {e}");
             }
-            eprintln!("usage: rexl3-serve --model DIR [--draft DIR] [--port 8889] [--host 127.0.0.1] [--max-model-len N] [--served-model-name NAME] [--backend mock|cuda] [--slots N (default 8; fewer when the box holds fewer, unless the flag is given)] [--spec auto|mtp|copy|none] [--no-drafts] [--default-max-tokens N (0 = whole window)] [--default-thinking off|template (default off: a request that names neither enable_thinking nor reasoning_effort does not think; template: the chat template's own default)] [--default-reasoning-effort LEVEL (a request that names no effort and does not turn thinking off gets this level; a request that names an effort or sets enable_thinking false keeps its own)] [--reasoning-unverified (offer declared reasoning controls the template check refuses)] [--kv-tokens N] [--kv-headroom-tokens N (0)] [--prefill-chunk N] [--window-rows N (up to 128)] [--no-vision] [--kv-dtype fp16|int8|q4 (Nemotron: fp16, the default and the qualified one, or int8; DeepSeek-V4.1: fp16 or q4, a 4-bit compressed plane and indexer keys, see crates/cuda/src/dsv4_kvq4.rs; int8 experimental: not qualified for v0.1.0 (the 1M NIAH, task-level recall and two-node exactness-at-depth checks are pending))] [--max-image-tokens N] [--no-video] [--max-video-frames N (32)] [--max-video-tokens N (4096)] [--video-pruning-rate Q (0 = off)] [--video-evs-strict] [--chat-format ID] [--allow-unvalidated-pack] [--intervention DIR (refused: not applied in this build)] [--verify-pack] [--no-spec-tree] [--prefix-cache on|off] [--prefix-cache-mib N] [--tp-ranks N (2 or more) --tp-rank 0..N-1 --tp-peer HOST:PORT (rank 0's rendezvous address, the same on every rank; REXL3_TP_RANKS, REXL3_TP_RANK, REXL3_TP_PEER) [--tp-connect-timeout SECS (default 900)] [--tp-ready-timeout SECS (default 1800)] [--tp-peer-timeout SECS (default 15)]] [--queue-depth N] [--queue-timeout SECS] [--request-timeout SECS (default 1800)] [--write-stall SECS (default 30)] [--heartbeat-stale-secs SECS (default 60)] [--loading-budget SECS (default 1800)] [--prefill-budget SECS (default 1800)] [--header-read-timeout SECS (default 30)] [--shutdown-grace SECS] [--unready-after N] [--exit-after N] [--mock SPEC (test only)]");
+            eprintln!("usage: rexl3-serve --model DIR [--draft DIR] [--port 8889] [--host 127.0.0.1] [--allowed-host NAME ...] [--body-read-timeout 30] [--api-key-file PATH] [--allow-keyless-network-bind] [--max-model-len N] [--served-model-name NAME] [--backend mock|cuda] [--slots N (default 8; fewer when the box holds fewer, unless the flag is given)] [--spec auto|mtp|copy|none] [--no-drafts] [--default-max-tokens N (0 = whole window)] [--default-thinking off|template (default off: a request that names neither enable_thinking nor reasoning_effort does not think; template: the chat template's own default)] [--default-reasoning-effort LEVEL (a request that names no effort and does not turn thinking off gets this level; a request that names an effort or sets enable_thinking false keeps its own)] [--reasoning-unverified (offer declared reasoning controls the template check refuses)] [--sampling-defaults FILE (the profile's per-mode sampling defaults, runtimes/SCHEMA.md)] [--kv-tokens N] [--kv-headroom-tokens N (0)] [--prefill-chunk N] [--window-rows N (up to 128)] [--no-vision] [{kv}] [--max-image-tokens N] [--no-video] [--max-video-frames N (32)] [--max-video-tokens N (4096)] [--video-pruning-rate Q (0 = off)] [--video-evs-strict] [--chat-format ID] [--allow-unvalidated-pack] [--intervention DIR (refused: not applied in this build)] [--verify-pack] [--no-spec-tree] [--prefix-cache on|off|pool] [--prefix-cache-mib N] [--tp-ranks N (2 or more) --tp-rank 0..N-1 --tp-peer HOST:PORT (rank 0's rendezvous address, the same on every rank; REXL3_TP_RANKS, REXL3_TP_RANK, REXL3_TP_PEER) [--tp-connect-timeout SECS (default 900)] [--tp-ready-timeout SECS (default 1800)] [--tp-peer-timeout SECS (default 15)]] [--queue-depth N] [--queue-timeout SECS] [--admission-backfill-rounds N (strict FIFO when omitted)] [--request-timeout SECS (default 1800)] [--write-stall SECS (default 30)] [--heartbeat-stale-secs SECS (default 60)] [--loading-budget SECS (default 1800)] [--prefill-budget SECS (default 1800)] [--header-read-timeout SECS (default 30)] [--shutdown-grace SECS] [--unready-after N] [--exit-after N] [--mock SPEC (test only)]", kv = gb_server::kv_dtype::USAGE);
             eprintln!("       Resource defaults: --max-body-mib 64 --max-total-request-mib 128 --max-json-nodes 300000 --max-json-depth 128 --max-rendered-prompt-mib (16 bytes per --max-model-len token, at least 1; 4 for 262144) --preparation-concurrency 2 --preparation-queue 64 --processing-reserve-mib (2048, or the price of one prompt at the rendered cap, 448 bytes a byte, when that is more); --model-alias NAME (repeatable). TLS/auth belongs at the loopback proxy, not a secret argv flag.");
-            eprintln!("image flags: --image-urls off|on (default off; security review required); --image-url-max-bytes N (10485760 max); --image-url-connect-timeout SEC (10); --image-url-total-timeout SEC (30); --image-preparation-bytes N (2147483648); --image-retained-bytes N (134217728); --image-preparation-workers N (2); --image-preparation-backlog N (64); --image-preparation-wait SEC (300); --image-preparation-deadline SEC (1800)");
+            eprintln!("image flags: --image-urls off|on (default off; security review required); --image-url-max-bytes N (10485760 max); --image-url-connect-timeout SEC (10); --image-url-total-timeout SEC (30); --image-preparation-bytes N (2147483648); --image-retained-bytes N (134217728); --image-preparation-workers N (2); --image-preparation-backlog N (64); --image-preparation-wait SEC (300); --image-preparation-deadline SEC (1800); --vision-cache-mib N (256; 0 turns the image feature cache off)");
             eprintln!("       rexl3-serve --version");
             eprintln!("       rexl3-serve --print-fingerprints --model DIR [--draft DIR]");
             eprintln!("       rexl3-serve --print-crc32 --model DIR");
+            eprintln!("       rexl3-serve --capabilities [--family ID | --model DIR]");
+            eprintln!("       rexl3-serve --pack-layout --model DIR");
+            eprintln!("       rexl3-serve --plan --model DIR [--draft DIR] [--max-model-len N] [--plan-windows W1,W2] [--plan-expert-bpw R1,R2] [--plan-json]");
             std::process::exit(2);
         }
     };
     if a.print_fingerprints {
         print_fingerprints(&a).unwrap_or_else(|e| fail(&e));
+        return;
+    }
+    if a.pack_layout {
+        print_pack_layout(&a).unwrap_or_else(|e| fail(&e));
+        return;
+    }
+    if a.capabilities {
+        print_capabilities(&a).unwrap_or_else(|e| fail(&e));
         return;
     }
     if a.print_crc32 {
@@ -852,13 +1088,24 @@ async fn serve_main() {
     }
     // the boot's prefill rows (`--prefill-chunk`, at most the prefill contract's cap) are a field of `system_fingerprint` when they are
     // not the default's: registered before the start line, so the start line, `/metrics` and every reply name the slice this process cuts
-    apply_family_defaults(&mut a);
+    apply_family_defaults(&mut a).unwrap_or_else(|e| fail(&e));
+    if a.plan {
+        println!("{}", plan_report(&a).unwrap_or_else(|e| fail(&e)));
+        return;
+    }
     let prefill_rows = gb_model::families::nemotron_h_omni::engine::prefill_rows(&serve_options(&a, None));
     gb_model::families::nemotron_h_omni::contract::set_boot_prefill_rows(prefill_rows);
     let b = BuildInfo::get();
     eprintln!("rexl3 event=start {}", b.lines().iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" "));
     // the tensor-parallel boot gate compares the engine commit (and the executable's own bytes) between the ranks
     gb_model::lockstep::set_build_commit(b.commit);
+    // a rank of a group started by `rexl3-cluster up` holds the launch's group key on standard input (`gb_model::tp_auth`); the
+    // rendezvous then admits only ranks that prove it. The key itself is never printed.
+    if a.tp.as_ref().is_some_and(|t| t.is_group()) {
+        let key = gb_model::tp_auth::group_key_from_stdin().unwrap_or_else(|e| fail(&format!("tensor-parallel group key: {e}")));
+        eprintln!("rexl3 event=tp_auth mode={}", if key.is_some() { "hmac" } else { "none" });
+        gb_model::tp_auth::set_group_key(key);
+    }
     // a tensor-parallel follower (rank 1) serves no HTTP and no tokenizer: it loads its shard and replays rank 0's calls
     if let Some(tp) = a.tp.clone().filter(|t| t.is_group() && t.rank > 0) {
         run_tp_follower(&a, tp, term, int).await;
@@ -870,6 +1117,11 @@ async fn serve_main() {
             a.max_image_tokens = Some(spec.max_image_tokens);
         }
     }
+    // the feature cache charges an image's encoding by the family's own row width (`VisionSpec::out_hidden`, at most four bytes a value)
+    let vision_out_hidden = match (vision_slot.is_some(), gb_model::serve::family_vision(&a.model)) {
+        (true, Ok(Some(spec))) => spec.out_hidden,
+        _ => 0,
+    };
     // Recognise the pack's family before the tokenizer and the chat format are read: an unsupported architecture is refused by name,
     // and a family whose components are not all built gets its memory plan and the not-built error. The family's plan also names its chat format, the one source of truth for it; `--chat-format` overrides.
     let family_format: Option<&'static str> = if a.backend == "cuda" {
@@ -921,33 +1173,46 @@ async fn serve_main() {
         vision_slot = None;
     }
 
-    // the family's image preprocessing, limited like the encoder is
+    // the family's image preprocessing, limited like the encoder is. A family whose preprocessing is built in this crate answers `None`
+    // from the model crate (`vision::family_image_preprocessor`, keyed on the registry's id): it is dispatched here.
     let image_pp = if vision_slot.is_some() {
         match gb_model::serve::image_preprocessor(&serve_options(&a, None)) {
             Ok(Some(pp)) => Some(pp),
-            Ok(None) => {
-                eprintln!("rexl3 event=vision_disabled reason=no_image_preprocessor");
-                a.vision = false;
-                vision_slot = None;
-                None
-            }
+            Ok(None) => match server_image_preprocessor(&a) {
+                Ok(Some(pp)) => Some(pp),
+                Ok(None) => {
+                    eprintln!("rexl3 event=vision_disabled reason=no_image_preprocessor");
+                    a.vision = false;
+                    vision_slot = None;
+                    None
+                }
+                Err(e) => fail(&format!("cannot set up image preprocessing: {e}")),
+            },
             Err(e) => fail(&format!("cannot set up image preprocessing: {e}")),
         }
     } else {
         None
     };
+    // the key is read before the port is bound and before the engine loads: a key file that cannot be used fails the start at once
+    let api_key = a.api_key_file.as_deref().map(|p| gb_server::access::ApiKey::from_file(p).unwrap_or_else(|e| fail(&e)));
+    eprintln!("rexl3 event=access api_key={}", if api_key.is_some() { "required" } else { "none" });
     let addr = format!("{}:{}", a.host, a.port);
     let listener = tokio::net::TcpListener::bind(&addr).await.unwrap_or_else(|e| fail(&format!("cannot bind {addr}: {e}")));
     let bound = listener.local_addr().map(|x| x.to_string()).unwrap_or(addr);
     let (handle, engine_thread) = start_engine(&a, tok.vocab, vision_slot.clone()).unwrap_or_else(|e| fail(&e));
     handle.metrics.observability.slots.store(a.slots as u64, std::sync::atomic::Ordering::Relaxed);
     let reply_stop = gb_server::http::reply_stop_set(&tok, &*format);
+    // the sampling defaults: the profile's per mode (`--sampling-defaults`), then the pack's generation_config.json, then built-in
+    let defaults = GenDefaults::from_dir(&a.model).with_mode(a.sampling_defaults.as_ref().map(|(_, d)| d.clone()));
+    if let Some((path, _)) = &a.sampling_defaults {
+        eprintln!("rexl3 event=sampling_defaults file={} effective={}", path.display(), defaults.effective());
+    }
     let state = Arc::new(AppState {
         handle,
         tok,
         format,
         reply_stop,
-        defaults: GenDefaults::from_dir(&a.model),
+        defaults,
         model_name: a.name.clone(),
         model_aliases: a.model_aliases.clone(),
         request_budget: gb_server::budget::RequestBudget::new(a.request_limits.clone()).unwrap_or_else(|e| fail(&e)),
@@ -962,6 +1227,7 @@ async fn serve_main() {
             pp,
             gate: gb_server::preparation::PreparationGate::new(a.image_preparation).unwrap_or_else(|e| fail(&e)),
             ingress: gb_server::vision_ingress::HttpsIngress::new(a.image_ingress).unwrap_or_else(|e| fail(&e)),
+            cache: Arc::new(gb_server::vision_cache::VisionFeatureCache::new(a.vision_cache_bytes, vision_out_hidden)),
         }),
     });
 
@@ -970,11 +1236,8 @@ async fn serve_main() {
         "rexl3 event=listening model={} addr=http://{bound} max_model_len={} backend={}",
         a.name, a.max_model_len, a.backend
     );
-    eprintln!(
-        "rexl3 event=reasoning_defaults default_thinking={} default_effort={}",
-        a.default_thinking.name(),
-        a.default_thinking.effort().unwrap_or("-")
-    );
+    // the flags as given, then what a request that names nothing actually gets (the same as `/v1/models` `reasoning.default`)
+    eprintln!("{}", gb_server::reasoning_controls::defaults_log_line(&state.reasoning_caps.caps, a.default_thinking));
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let monitor = state.handle.metrics.clone();
     tokio::spawn(async move {
@@ -998,7 +1261,10 @@ async fn serve_main() {
         int,
     ));
     // axum::serve's loop with a timer: a request head (and an idle keep-alive connection's next one) must come within the timeout
-    gb_server::listen::serve(listener, router(state), Duration::from_secs(a.header_read_timeout_secs), async move {
+    let hosts = gb_server::access::HostPolicy::for_this_machine(&a.host, &a.allowed_hosts).unwrap_or_else(|e| fail(&e));
+    eprintln!("rexl3 event=host_check enforced={}", hosts.enforced());
+    let app = gb_server::access::guard(router(state), gb_server::access::Access { hosts, key: api_key });
+    gb_server::listen::serve(listener, app, Duration::from_secs(a.header_read_timeout_secs), async move {
         let _ = stop_rx.await;
     })
     .await;
@@ -1103,8 +1369,23 @@ async fn shutdown_on_signal(
     if let Some(v) = &state.vision {
         v.gate.wait_idle().await;
     }
+    let joined = tokio::task::spawn_blocking(move || engine_thread.join());
+    let joined = if loading {
+        // A weight load stops only at its own checkpoints, and a read between two of them can outlast the grace (and the watchdog's
+        // grace + 3 s). Nothing is served until the engine is up, so a load still running at the grace is not waited for: the process
+        // ends now with `_exit` (no exit-time CUDA teardown racing the loader) and says so. A load that stops inside the grace is joined.
+        match tokio::time::timeout(grace.saturating_sub(t0.elapsed()), joined).await {
+            Ok(done) => done,
+            Err(_) => {
+                eprintln!("rexl3 level=warn event=shutdown_load_unjoined grace_ms={} quiesced=false", grace.as_millis());
+                gb_model::exit::end_process(0, gb_model::exit::FatalExit::Immediate)
+            }
+        }
+    } else {
+        joined.await
+    };
     // The watchdog handles actual wedges; never claim a clean stop after a failed join.
-    match tokio::task::spawn_blocking(move || engine_thread.join()).await {
+    match joined {
         Ok(Ok(())) => {}
         _ => {
             eprintln!("rexl3 level=fatal event=engine_join_failed");
@@ -1126,6 +1407,66 @@ fn fail(msg: &str) -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parsed(args: &[&str]) -> Result<Args, String> {
+        parse_from(args.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn capabilities_prints_without_a_model_and_family_needs_it() {
+        let a = parsed(&["--capabilities"]).unwrap();
+        assert!(a.capabilities && a.family.is_none() && a.model.as_os_str().is_empty());
+        assert_eq!(parsed(&["--capabilities", "--family", "glm5_next"]).unwrap().family.as_deref(), Some("glm5_next"));
+        assert!(parsed(&["--capabilities", "--model", "/m"]).unwrap().capabilities);
+        assert!(parsed(&["--model", "/m", "--family", "glm5_next"]).err().unwrap().contains("does nothing without it"));
+        assert!(parsed(&["--capabilities", "--family", "glm5_next", "--model", "/m"]).err().unwrap().contains("not both"));
+        // a mode that prints and exits is never re-executed
+        assert!(NON_SERVING_FLAGS.contains(&"--capabilities"));
+        let mut b = parsed(&["--capabilities"]).unwrap();
+        b.family = Some("no_such_family".into());
+        assert!(print_capabilities(&b).unwrap_err().contains("no such family"));
+    }
+
+    #[test]
+    fn sampling_defaults_are_read_while_the_arguments_are_parsed() {
+        // mutation: store the path without reading it (a bad file would only fail later, or never)
+        let dir = std::env::temp_dir().join(format!("rexl3-sampling-defaults-args-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = dir.join("good.json");
+        std::fs::write(
+            &good,
+            r#"{"schema": "rexl3.sampling-defaults.v1",
+                "source": {"repo": "Qwen/Qwen4-35B-A3B", "revision": "c06f0c19d9411aba77f8d5948f69ae825c7161cb", "quote": "line"},
+                "thinking": {}, "non_thinking": {"temperature": 0.7, "presence_penalty": 1.5}}"#,
+        )
+        .unwrap();
+        let a = parsed(&["--model", "/m", "--sampling-defaults", good.to_str().unwrap()]).unwrap();
+        let (_, d) = a.sampling_defaults.as_ref().unwrap();
+        assert_eq!(d.non_thinking.temperature, Some(0.7));
+        assert!(runtime_config(&a).require_penalties.unwrap().contains("sets a sampling penalty default"));
+        assert!(runtime_config(&parsed(&["--model", "/m"]).unwrap()).require_penalties.is_none());
+        let bad = dir.join("bad.json");
+        std::fs::write(&bad, r#"{"schema": "rexl3.sampling-defaults.v1"}"#).unwrap();
+        assert!(parsed(&["--model", "/m", "--sampling-defaults", bad.to_str().unwrap()]).err().unwrap().contains("bad.json"));
+        assert!(parsed(&["--model", "/m", "--sampling-defaults", "/no/such/file"]).is_err());
+    }
+
+    #[test]
+    fn pack_layout_takes_a_model_alone_and_prints_the_familys_declaration() {
+        assert!(parsed(&["--pack-layout", "--model", "/m"]).unwrap().pack_layout);
+        assert!(parsed(&["--pack-layout"]).err().unwrap().contains("needs --model DIR"));
+        assert!(parsed(&["--pack-layout", "--capabilities", "--model", "/m"]).err().unwrap().contains("--model DIR alone"));
+        assert!(parsed(&["--pack-layout", "--family", "glm5_next", "--model", "/m"])
+            .err()
+            .unwrap()
+            .contains("--model DIR alone"));
+        assert!(NON_SERVING_FLAGS.contains(&"--pack-layout"));
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/minicpmv4_7");
+        let a = parsed(&["--pack-layout", "--model", dir.to_str().unwrap()]).unwrap();
+        assert!(print_pack_layout(&a).is_ok());
+        let none = parsed(&["--pack-layout", "--model", "/no/such/dir"]).unwrap();
+        assert!(print_pack_layout(&none).unwrap_err().contains("config.json"));
+    }
 
     #[test]
     fn decisions_timeout_is_explicit_bounded_and_configurable() {
@@ -1211,6 +1552,30 @@ mod tests {
         assert!(opts(&["--model", "/m"]).intervention_dir.is_none());
     }
 
+    #[test]
+    fn the_plan_flags_parse_windows_and_rates() {
+        let a = parse_from(
+            ["--model", "/m", "--plan", "--plan-windows", "262144, 131072", "--plan-expert-bpw", "2,2.5"]
+                .iter()
+                .map(|s| s.to_string()),
+        )
+        .unwrap();
+        assert!(a.plan && !a.plan_json);
+        assert_eq!(a.plan_windows, vec![262_144, 131_072]);
+        assert_eq!(a.plan_expert_bits, vec![2.0, 2.5]);
+        assert!((a.plan_expert_bits[1] - 2.5).abs() < 1e-9);
+        assert!(
+            parse_from(["--model", "/m", "--plan-windows", "abc"].iter().map(|s| s.to_string())).is_err(),
+            "a window that is not a number is refused"
+        );
+        assert!(
+            parse_from(["--model", "/m", "--plan-expert-bpw", ""].iter().map(|s| s.to_string())).is_err(),
+            "an empty list is refused"
+        );
+        let plain = parse_from(["--model", "/m"].iter().map(|s| s.to_string())).unwrap();
+        assert!(!plain.plan && plain.plan_windows.is_empty() && plain.plan_expert_bits.is_empty(), "off by default");
+    }
+
     fn opts(args: &[&str]) -> gb_model::serve::ServeOptions {
         let a = parse_from(args.iter().map(|s| s.to_string())).unwrap();
         serve_options(&a, None)
@@ -1240,6 +1605,56 @@ mod tests {
         assert_eq!(opts(&["--model", "/m"]).kv_headroom_tokens, 0);
         assert_eq!(opts(&["--model", "/m", "--kv-headroom-tokens", "131072"]).kv_headroom_tokens, 131_072);
         assert!(parse_from(["--model", "/m", "--kv-headroom-tokens", "lots"].into_iter().map(str::to_string)).is_err());
+    }
+
+    #[test]
+    fn body_read_timeout_defaults_to_thirty_seconds_and_takes_whole_seconds_in_range() {
+        let parse = |extra: &[&str]| parse_from(["--model", "/m"].iter().chain(extra).map(|s| s.to_string()));
+        assert_eq!(parse(&[]).unwrap().request_limits.body_read_timeout, Duration::from_secs(30));
+        assert_eq!(parse(&["--body-read-timeout", "300"]).unwrap().request_limits.body_read_timeout, Duration::from_secs(300));
+        for bad in ["0", "86401", "-1", "1.5", "soon"] {
+            assert!(parse(&["--body-read-timeout", bad]).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_network_bind_needs_a_key_or_the_explicit_flag() {
+        let parse = |extra: &[&str]| parse_from(["--model", "/m"].iter().chain(extra).map(|s| s.to_string()));
+        // loopback: nothing asked, and the override is refused as a no-op
+        for host in ["127.0.0.1", "::1", "localhost"] {
+            assert!(parse(&["--host", host]).is_ok(), "{host}");
+            assert!(parse(&["--host", host, "--api-key-file", "/k"]).is_ok(), "{host}");
+            assert!(parse(&["--host", host, "--allow-keyless-network-bind"]).err().unwrap().contains("remove it"), "{host}");
+        }
+        assert!(parse(&["--allow-keyless-network-bind"]).is_err(), "the default host is loopback");
+        // any other address: a key, or the flag, never neither and never both
+        for host in ["0.0.0.0", "::", "192.0.2.20", "100.64.0.7", "gb10.lab.example"] {
+            let e = parse(&["--host", host]).err().unwrap();
+            assert!(e.contains("--api-key-file") && e.contains("--allow-keyless-network-bind") && e.contains(host), "{e}");
+            assert!(parse(&["--host", host, "--api-key-file", "/k"]).is_ok(), "{host}");
+            assert!(parse(&["--host", host, "--allow-keyless-network-bind"]).unwrap().allow_keyless_network_bind, "{host}");
+            assert!(parse(&["--host", host, "--api-key-file", "/k", "--allow-keyless-network-bind"]).is_err(), "{host}");
+        }
+    }
+
+    #[test]
+    fn api_key_file_is_off_by_default_and_takes_a_path() {
+        let parse = |extra: &[&str]| parse_from(["--model", "/m"].iter().chain(extra).map(|s| s.to_string()));
+        assert!(parse(&[]).unwrap().api_key_file.is_none());
+        assert_eq!(parse(&["--api-key-file", "/run/k"]).unwrap().api_key_file, Some(PathBuf::from("/run/k")));
+        assert!(parse(&["--api-key-file"]).is_err());
+    }
+
+    #[test]
+    fn allowed_host_is_repeatable_and_checked_at_parse_time() {
+        let parse = |extra: &[&str]| parse_from(["--model", "/m"].iter().chain(extra).map(|s| s.to_string()));
+        assert!(parse(&[]).unwrap().allowed_hosts.is_empty());
+        let a = parse(&["--allowed-host", "gb10.lab.example", "--allowed-host", "gateway"]).unwrap();
+        assert_eq!(a.allowed_hosts, ["gb10.lab.example", "gateway"]);
+        for bad in ["http://gb10", "gb10:8889", "localhost", ""] {
+            assert!(parse(&["--allowed-host", bad]).is_err(), "{bad:?}");
+        }
+        assert!(parse(&["--allowed-host", "a", "--allowed-host", "A"]).is_err(), "a name given twice");
     }
 
     #[test]
@@ -1375,13 +1790,186 @@ mod tests {
         assert_eq!((o.slots, o.slots_auto, o.window_rows), (3, false, 32));
     }
 
+    /// The tests that read or write the process's KV settings run one at a time.
+    static KV_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn clear_kv_env() {
+        std::env::remove_var(gb_cuda::dsv4_kvq4::KV_FMT_ENV);
+        std::env::remove_var(gb_cuda::nemotron_attn::KV_DTYPE_ENV);
+    }
+
+    fn family_dir(name: &str) -> String {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata").join(name).to_str().unwrap().to_string()
+    }
+
+    /// A scratch Nemotron checkpoint the registry probes: the fixture's config, and an index that lists every routed expert's
+    /// projections as EXL3 tensors (what the family's probe looks for; the fixture directory itself has no such index).
+    fn nemotron_checkpoint() -> String {
+        let config = std::fs::read_to_string(PathBuf::from(family_dir("nemotron_omni")).join("config.json")).unwrap();
+        let cfg =
+            gb_model::families::nemotron_h_omni::config::OmniConfig::from_json(&serde_json::from_str(&config).unwrap()).unwrap();
+        let mut weight_map = serde_json::Map::new();
+        for (layer, block) in cfg.pattern.chars().enumerate() {
+            if block != 'E' {
+                continue;
+            }
+            for expert in 0..cfg.experts {
+                for proj in ["up_proj", "down_proj"] {
+                    weight_map.insert(
+                        format!("language_model.backbone.layers.{layer}.mixer.experts.{expert}.{proj}.trellis"),
+                        serde_json::Value::from("model-00001-of-00001.safetensors"),
+                    );
+                }
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("rexl3-serve-kv-dtype-nemotron-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), config).unwrap();
+        let index = serde_json::json!({ "metadata": {}, "weight_map": weight_map });
+        std::fs::write(dir.join("model.safetensors.index.json"), index.to_string()).unwrap();
+        dir.to_str().unwrap().to_string()
+    }
+
+    fn boot_args(model: &str, kv: Option<&str>) -> Result<Args, String> {
+        let mut argv = vec!["--model".to_string(), model.to_string()];
+        if let Some(v) = kv {
+            argv.extend(["--kv-dtype".to_string(), v.to_string()]);
+        }
+        let mut a = parse_from(argv.into_iter())?;
+        apply_family_defaults(&mut a)?;
+        Ok(a)
+    }
+
+    #[test]
+    fn kv_dtype_is_kept_as_written_until_the_family_is_known() {
+        let _g = KV_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        clear_kv_env();
+        let a = parse_from(["--model", "/m", "--kv-dtype", "int8"].into_iter().map(String::from)).unwrap();
+        assert_eq!(a.kv_dtype.as_deref(), Some("int8"));
+        // parsing alone selects nothing for any family
+        assert!(std::env::var_os(gb_cuda::dsv4_kvq4::KV_FMT_ENV).is_none());
+        assert!(std::env::var_os(gb_cuda::nemotron_attn::KV_DTYPE_ENV).is_none());
+        // a value no family implements, and fp8, are refused by the parser
+        let e = parse_from(["--model", "/m", "--kv-dtype", "fp32"].into_iter().map(String::from)).err().unwrap();
+        assert!(e.starts_with("--kv-dtype fp32: not a KV cache format"), "{e}");
+        let e = parse_from(["--model", "/m", "--kv-dtype", "fp8"].into_iter().map(String::from)).err().unwrap();
+        assert!(e.contains("evaluated and rejected"), "{e}");
+        clear_kv_env();
+    }
+
+    #[test]
+    fn deepseek_v41_takes_q4_and_fp16_and_refuses_int8_by_name() {
+        let _g = KV_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = family_dir("deepseek_v41");
+        let dsv41 = || gb_cuda::dsv4_kvq4::configured_fmt(gb_cuda::dsv4_kvq4::KvFmt::F16).unwrap();
+        // the shipped profiles' argv: `--kv-dtype q4`, with and without the profile's `REXL3_DSV41_KV=q4`
+        for profile_env in [false, true] {
+            clear_kv_env();
+            if profile_env {
+                std::env::set_var(gb_cuda::dsv4_kvq4::KV_FMT_ENV, "q4");
+            }
+            boot_args(&dir, Some("q4")).unwrap();
+            assert_eq!(dsv41(), gb_cuda::dsv4_kvq4::KvFmt::Q4);
+            assert!(std::env::var_os(gb_cuda::nemotron_attn::KV_DTYPE_ENV).is_none(), "Nemotron's setting is not touched");
+            assert_eq!(
+                gb_server::build_info::kv_field(
+                    Some("deepseek_v41"),
+                    gb_cuda::nemotron_attn::configured_kv_dtype().unwrap(),
+                    true
+                )
+                .as_deref(),
+                Some("kvq4")
+            );
+        }
+        clear_kv_env();
+        boot_args(&dir, Some("fp16")).unwrap();
+        assert_eq!(dsv41(), gb_cuda::dsv4_kvq4::KvFmt::F16);
+        assert!(std::env::var_os(gb_cuda::nemotron_attn::KV_DTYPE_ENV).is_none());
+        // REXL3/REXL3#111: int8 was accepted, served q4 and reported `kvi8q4`
+        clear_kv_env();
+        let e = boot_args(&dir, Some("int8")).err().unwrap();
+        assert_eq!(
+            e,
+            "--kv-dtype int8: DeepSeek-V4.1 does not implement it; this model takes --kv-dtype q4 (the default) or fp16"
+        );
+        assert!(std::env::var_os(gb_cuda::nemotron_attn::KV_DTYPE_ENV).is_none(), "a refused value selects nothing");
+        assert!(std::env::var_os(gb_cuda::dsv4_kvq4::KV_FMT_ENV).is_none());
+        clear_kv_env();
+    }
+
+    #[test]
+    fn nemotron_takes_fp16_and_int8_and_refuses_q4_by_name() {
+        let _g = KV_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = nemotron_checkpoint();
+        for (value, want) in [("fp16", gb_cuda::nemotron_attn::KvDtype::F16), ("int8", gb_cuda::nemotron_attn::KvDtype::Int8)] {
+            clear_kv_env();
+            boot_args(&dir, Some(value)).unwrap();
+            assert_eq!(gb_cuda::nemotron_attn::configured_kv_dtype().unwrap(), want);
+            assert!(std::env::var_os(gb_cuda::dsv4_kvq4::KV_FMT_ENV).is_none(), "DeepSeek-V4.1's setting is not touched");
+        }
+        clear_kv_env();
+        let e = boot_args(&dir, Some("q4")).err().unwrap();
+        assert_eq!(
+            e,
+            "--kv-dtype q4: Nemotron 3.5 does not implement it; this model takes --kv-dtype fp16 (the default) or int8"
+        );
+        assert!(std::env::var_os(gb_cuda::dsv4_kvq4::KV_FMT_ENV).is_none(), "a refused value selects nothing");
+        clear_kv_env();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_family_with_one_cache_format_takes_its_own_format_and_selects_nothing() {
+        let _g = KV_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let nothing_selected = |what: &str| {
+            assert!(std::env::var_os(gb_cuda::dsv4_kvq4::KV_FMT_ENV).is_none(), "{what}");
+            assert!(std::env::var_os(gb_cuda::nemotron_attn::KV_DTYPE_ENV).is_none(), "{what}");
+        };
+        for (fixture, id, name, own) in [
+            ("glm53", "glm5_next", "GLM-5.3", "fp16"),
+            ("ling31-flash-1019", "bailing_moe_v3", "Ling-3.1", "bf16"),
+            ("qwen_flash_next", "qwen_flash_next", "Qwen3.8-Flash-Next", "bf16"),
+        ] {
+            let dir = family_dir(fixture);
+            // without the flag, and with the value that names the family's format: the same boot, nothing exported, and no KV
+            // field in the fingerprint either way
+            for kv in [None, Some(own)] {
+                clear_kv_env();
+                boot_args(&dir, kv).unwrap_or_else(|e| panic!("{fixture} with {kv:?}: {e}"));
+                nothing_selected(fixture);
+                assert_eq!(gb_server::build_info::kv_field(Some(id), gb_cuda::nemotron_attn::KvDtype::F16, false), None);
+            }
+            for value in ["fp16", "bf16", "q4", "int8"].into_iter().filter(|v| *v != own) {
+                let e = boot_args(&dir, Some(value)).err().unwrap();
+                let want = format!(
+                    "--kv-dtype {value}: {name} does not implement it; this model's KV cache is {own} and it takes --kv-dtype {own} only"
+                );
+                assert_eq!(e, want);
+                nothing_selected(fixture);
+            }
+        }
+        clear_kv_env();
+    }
+
+    #[test]
+    fn the_mock_backend_accepts_a_spelled_kv_dtype_and_selects_nothing() {
+        let _g = KV_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        clear_kv_env();
+        let mut a = parse_from(["--model", "/m", "--backend", "mock", "--kv-dtype", "q4"].into_iter().map(String::from)).unwrap();
+        apply_family_defaults(&mut a).unwrap();
+        assert!(std::env::var_os(gb_cuda::dsv4_kvq4::KV_FMT_ENV).is_none());
+        clear_kv_env();
+    }
+
     #[test]
     fn deepseek_v41_bare_model_flag_applies_q4_kv_and_aliases() {
+        let _g = KV_ENV.lock().unwrap_or_else(|e| e.into_inner());
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/deepseek_v41");
         std::env::remove_var(gb_cuda::dsv4_kvq4::KV_FMT_ENV);
         let mut a = parse_from(["--model", dir.to_str().unwrap()].into_iter().map(String::from)).unwrap();
         assert!(a.vision);
-        apply_family_defaults(&mut a);
+        apply_family_defaults(&mut a).unwrap();
         assert!(a.vision, "built vision_deepseek tower remains enabled by default");
         assert_eq!(a.slots, 1, "deepseek_v41 default slots_auto is 1");
         assert_eq!(
@@ -1399,11 +1987,32 @@ mod tests {
         }
         let mut a1m =
             parse_from(["--model", dir.to_str().unwrap(), "--max-model-len", "1048576"].into_iter().map(String::from)).unwrap();
-        apply_family_defaults(&mut a1m);
+        apply_family_defaults(&mut a1m).unwrap();
         assert_eq!(a1m.request_timeout_secs, 14_400);
         assert_eq!(a1m.prefill_budget_secs, 14_400);
         assert_eq!(a1m.decision_timeout_secs, 14_400);
         assert_eq!(a1m.queue_timeout_secs, 14_400);
         std::env::remove_var(gb_cuda::dsv4_kvq4::KV_FMT_ENV);
+    }
+
+    #[test]
+    fn admission_backfill_rounds_reach_the_runtime_and_default_to_strict_fifo() {
+        let model = env!("CARGO_MANIFEST_DIR");
+        let parse = |extra: &[&str]| {
+            let mut argv = vec!["--model", model];
+            argv.extend_from_slice(extra);
+            parse_from(argv.into_iter().map(String::from))
+        };
+        let strict = parse(&[]).unwrap();
+        assert_eq!(
+            runtime_config(&strict).admission_backfill,
+            gb_sched::backfill::Backfill::default(),
+            "strict FIFO without the flag"
+        );
+        let windowed = parse(&["--admission-backfill-rounds", "50"]).unwrap();
+        assert_eq!(runtime_config(&windowed).admission_backfill.max_wait_rounds, 50, "the flag reaches the runtime");
+        assert!(parse(&["--admission-backfill-rounds", "0"]).is_err(), "0 is the default: omit the flag instead");
+        assert!(parse(&["--admission-backfill-rounds", "1000001"]).is_err(), "the window is bounded");
+        assert!(parse(&["--admission-backfill-rounds", "soon"]).is_err());
     }
 }

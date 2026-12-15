@@ -105,9 +105,14 @@ pub fn planning_free(cuda_free: u64, host: Option<&MemInfo>) -> u64 {
 /// throws away up to a GiB of the small headroom a 24/32/48 GiB card has left after the weights (the 24 GiB card of the small-fit plan: free
 /// 2.69 GiB -> planned 2.00), so the discrete path keeps the exact bytes. Byte-identical to [`planning_free`] at `integrated` == true.
 pub fn planning_free_on(cuda_free: u64, host: Option<&MemInfo>, integrated: bool) -> u64 {
-    let free = match (host, integrated) {
-        (Some(h), true) => h.available,
-        (Some(h), false) => h.available.min(cuda_free),
+    planning_free_from_available(cuda_free, host.map(|h| h.available), integrated)
+}
+
+/// [`planning_free_on`] from the host's `MemAvailable` alone: what a plan that carries the figure and not the `MemInfo` applies.
+pub fn planning_free_from_available(cuda_free: u64, host_available: Option<u64>, integrated: bool) -> u64 {
+    let free = match (host_available, integrated) {
+        (Some(h), true) => h,
+        (Some(h), false) => h.min(cuda_free),
         (None, _) => cuda_free,
     };
     if integrated {
@@ -138,10 +143,45 @@ pub fn memory_view_line(cuda_free: u64, host: Option<&MemInfo>, floor: u64) -> S
     memory_view_line_on(cuda_free, host, floor, true)
 }
 
-/// [`memory_view_line`] for an explicit device class (see [`planning_free_on`] for `integrated`).
+/// Whether this process's device shares the host's memory (`cudaDevAttrIntegrated`, probed once by `gb_cuda`): true on the GB10, false
+/// on a discrete GPU, and false with no device (a boot path only asks after the device answered `cudaMemGetInfo`). Every boot path sizes
+/// its plan with [`planning_free_on`] and logs [`memory_view_line_on`] with this value, so a discrete card is never planned from the host's
+/// `MemAvailable`; on the GB10 that is [`planning_free`] and [`memory_view_line`] to the byte.
+pub fn device_integrated() -> bool {
+    gb_cuda::rt::device_is_integrated()
+}
+
+/// What a discrete device's plan was sized from: `device` when the card's own free bytes bound it (the usual case: VRAM is the smaller
+/// figure), `mem_available` when the host's figure is the smaller one.
+fn discrete_bound(cuda_free: u64, host: &MemInfo) -> &'static str {
+    if cuda_free <= host.available {
+        "device"
+    } else {
+        "mem_available"
+    }
+}
+
+/// [`memory_view_line`] for an explicit device class (see [`planning_free_on`] for `integrated`). The integrated line is
+/// [`memory_view_line`]'s, unchanged. A discrete device's line also says `device=discrete` and names the figure that bound its plan
+/// (`planned_from=device` when the card's free bytes did), with the exact plan in `plan_free_gib` (two decimals: a discrete plan is not
+/// rounded to a GiB).
 pub fn memory_view_line_on(cuda_free: u64, host: Option<&MemInfo>, floor: u64, integrated: bool) -> String {
     let planned = planning_free_on(cuda_free, host, integrated);
-    let from = if integrated { "mem_available" } else { "cuda_free_min_mem_available" };
+    if !integrated {
+        if let Some(h) = host {
+            return format!(
+                "rexl3 event=memory_view device=discrete cuda_free_gib={:.2} mem_free_gib={:.1} mem_available_gib={:.1} cached_gib={:.1} planned_from={} plan_free_gib={:.2} floor_gib={:.1}",
+                gib(cuda_free),
+                gib(h.free),
+                gib(h.available),
+                gib(h.cached),
+                discrete_bound(cuda_free, h),
+                gib(planned),
+                gib(floor)
+            );
+        }
+    }
+    let from = "mem_available";
     match host {
         Some(h) => format!(
             "rexl3 event=memory_view cuda_free_gib={:.1} mem_free_gib={:.1} mem_available_gib={:.1} cached_gib={:.1} planned_from={from} plan_free_gib={:.1} floor_gib={:.1}",
@@ -189,8 +229,29 @@ pub fn memory_view_line_unrounded(cuda_free: u64, host: Option<&MemInfo>, floor:
 /// (`rounding_remainder_mib`: free memory the plan never counts), so a rank's allocations can be read against the plan to the MiB. The
 /// single node's `memory_view` line is unchanged.
 pub fn memory_view_exact_line(cuda_free: u64, host: Option<&MemInfo>, floor: u64) -> String {
-    let planned = planning_free(cuda_free, host);
+    memory_view_exact_line_on(cuda_free, host, floor, true)
+}
+
+/// [`memory_view_exact_line`] for an explicit device class: the integrated line unchanged; a discrete device's line says
+/// `device=discrete` and names the figure that bound the plan, as [`memory_view_line_on`] does. A discrete plan is not rounded, so its
+/// `rounding_remainder_mib` is 0.
+pub fn memory_view_exact_line_on(cuda_free: u64, host: Option<&MemInfo>, floor: u64, integrated: bool) -> String {
+    let planned = planning_free_on(cuda_free, host, integrated);
     let mib = |b: u64| b as f64 / (1u64 << 20) as f64;
+    if !integrated {
+        if let Some(h) = host {
+            return format!(
+                "rexl3 event=memory_view_exact device=discrete cuda_free_mib={:.3} mem_free_mib={:.3} mem_available_mib={:.3} cached_mib={:.3} planned_from={} plan_free_mib={:.3} rounding_remainder_mib=0.000 floor_mib={:.3}",
+                mib(cuda_free),
+                mib(h.free),
+                mib(h.available),
+                mib(h.cached),
+                discrete_bound(cuda_free, h),
+                mib(planned),
+                mib(floor)
+            );
+        }
+    }
     let (from, read) = match host {
         Some(h) => ("mem_available", h.available),
         None => ("cuda_free", cuda_free),
@@ -368,5 +429,21 @@ mod tests {
         );
         let l = memory_view_line(30 * GIB, None, 8 * GIB);
         assert!(l.contains("planned_from=cuda_free") && l.contains("plan_free_gib=30.0") && l.contains("level=warn"), "{l}");
+    }
+
+    #[test]
+    fn the_available_only_planning_free_is_the_mem_info_one() {
+        // the plan carries MemAvailable alone: the same figure the MemInfo path takes, on both device classes
+        for (cuda, available, integrated) in
+            [(30 * GIB, 20 * GIB, false), (30 * GIB, 40 * GIB, false), (30 * GIB, 40 * GIB + 7, true)]
+        {
+            let m = MemInfo { total: 0, free: 0, available, cached: 0 };
+            assert_eq!(
+                planning_free_from_available(cuda, Some(available), integrated),
+                planning_free_on(cuda, Some(&m), integrated),
+                "cuda {cuda} available {available} integrated {integrated}"
+            );
+        }
+        assert_eq!(planning_free_from_available(30 * GIB, None, false), 30 * GIB);
     }
 }

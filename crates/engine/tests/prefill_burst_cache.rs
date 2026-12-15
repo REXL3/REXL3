@@ -18,8 +18,8 @@
 use gb_engine::mock::{mock_logits, ChainDrafter, Fault, MockBackend, PrefixFault};
 use gb_engine::{
     Backend, BackendError, CacheBudget, CutPolicy, CutStep, Drafter, Engine, EngineConfig, FinishReason, ImageSpan, Output,
-    PrefillJob, PrefillPolicy, PrefillStep, PrefixCaps, PrefixConfig, PrefixHandle, Proposal, ProposeRequest, Request, RowOutput,
-    RowRequest, StepError, TreeConfig, TreeRequest, PREFILL_PASS_GUARD,
+    PrefillJob, PrefillPolicy, PrefillStep, PrefixConfig, PrefixHandle, Proposal, ProposeRequest, Request, RowOutput, RowRequest,
+    StepError, TreeConfig, TreeRequest, PREFILL_PASS_GUARD,
 };
 use gb_sampling::Sampling;
 use gb_sched::{Admission, CostModel, ModelMemory};
@@ -86,6 +86,7 @@ impl Routed {
 }
 
 impl Backend for Routed {
+    gb_engine::plain_hooks!(set_prefill_row_limit, step_budget, graph_counters, prefix_free_pages, full_row);
     fn vocab_size(&self) -> usize {
         self.inner.vocab_size()
     }
@@ -163,8 +164,8 @@ impl Backend for Routed {
     fn propose(&mut self, slot: usize, tokens: &[u32], sampling: &Sampling, max: usize) -> Option<Vec<u32>> {
         self.inner.propose(slot, tokens, sampling, max)
     }
-    fn prefix_caps(&self) -> Option<PrefixCaps> {
-        self.inner.prefix_caps()
+    fn prefix_store(&self) -> gb_engine::PrefixStore {
+        self.inner.prefix_store()
     }
     fn prefix_path(&self, total: usize) -> Option<u32> {
         self.inner.prefix_path(total)

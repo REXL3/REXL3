@@ -197,6 +197,34 @@ pub fn image_mask_rows(rows: usize, splice: &[Dsv41Splice]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Runs one tower pass, then drains the stream, on every path. A pass that fails part-way has already queued launches on
+/// the stream, and the buffers they write must not be freed (or the next image's work started) before the stream is idle.
+/// The pass's error is the one reported; a drain error is reported only when the pass itself succeeded.
+pub fn run_then_drain<T>(
+    run: impl FnOnce() -> Result<T, ModelError>,
+    drain: impl FnOnce() -> Result<(), ModelError>,
+) -> Result<T, ModelError> {
+    let out = run();
+    let drained = drain();
+    let v = out?;
+    drained?;
+    Ok(v)
+}
+
+/// Refuses an image whose feature rows hold a NaN or an infinity. An fp16 overflow inside the tower ends as one of these
+/// in its output; spliced into the prompt it would reach every later token of the request, so it is refused by name
+/// instead (the MiniCPM tower refuses the same way). `rows` is `[tokens, OUT_HIDDEN]` in reading order.
+pub fn ensure_finite(rows: &[f32]) -> Result<(), ModelError> {
+    match rows.iter().position(|v| !v.is_finite()) {
+        None => Ok(()),
+        Some(i) => Err(ModelError::Request(format!(
+            "the vision tower produced a non-finite feature (row {}, column {}): an activation left the numeric range",
+            i / OUT_HIDDEN,
+            i % OUT_HIDDEN
+        ))),
+    }
+}
+
 /// The tower as the server's image encoder (`serve::ImageEncoder`): one image at a time, on the caller's thread
 /// (the `VisionService` serializes encodes), over the tower's own stream. The rows come back to the host — the
 /// prefill splice reads them there ([`Dsv41Splice::block`]).
@@ -256,33 +284,15 @@ impl ImageEncoder for Dsv41Encoder {
             ))
         })?;
         let mut out = DevBuf::alloc(bytes)?;
-        // `REXL3_DSV41_DUMP_FEATS=<dir>`: a bring-up probe, not a serving path — the patches and the feature rows of
-        // every encode land in <dir>/dump-<n>-{patches.u16,grid.txt,feats.f32} for a host reference to compare against.
-        let dump = std::env::var_os("REXL3_DSV41_DUMP_FEATS").map(|dir| {
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static N: AtomicU64 = AtomicU64::new(0);
-            std::fs::create_dir_all(&dir).ok();
-            (dir, N.fetch_add(1, Ordering::Relaxed))
-        });
-        if let Some((dir, n)) = &dump {
-            let p = std::path::Path::new(dir).join(format!("dump-{n}"));
-            let bits: &[u16] = &pre.patches;
-            let _ = std::fs::write(p.with_extension("patches.u16"), unsafe {
-                core::slice::from_raw_parts(bits.as_ptr().cast::<u8>(), bits.len() * 2)
-            });
-            let _ = std::fs::write(p.with_extension("grid.txt"), format!("{gh} {gw}\n"));
-        }
-        self.tower.encode(&pre.patches, (gh, gw), &mut out, &self.st)?;
-        self.st.sync()?;
+        let (tower, st) = (&mut self.tower, &self.st);
+        // One pass, and the stream is drained whatever the pass returned: launches queued before a failure must finish
+        // before `out` (and the budget permit it is charged to) are released.
+        run_then_drain(|| tower.encode(&pre.patches, (gh, gw), &mut out, st), || st.sync().map_err(ModelError::from))?;
         let rows: Vec<f32> = out.to_vec()?;
-        if let Some((dir, n)) = &dump {
-            let p = std::path::Path::new(dir).join(format!("dump-{n}"));
-            let bytes: &[u8] = unsafe { core::slice::from_raw_parts(rows.as_ptr().cast::<u8>(), rows.len() * 4) };
-            let _ = std::fs::write(p.with_extension("feats.f32"), bytes);
-        }
         if rows.len() != bytes / 4 {
             return Err(ModelError::Request(format!("{} feature values for {tokens} rows of {OUT_HIDDEN}", rows.len())));
         }
+        ensure_finite(&rows)?;
         Ok(EncodedImage {
             tokens,
             merged,

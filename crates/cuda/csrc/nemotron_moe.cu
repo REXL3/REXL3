@@ -1321,6 +1321,8 @@ GB_EXPORT int gb_nm_router_select(const void* logits, const void* bias, float sc
 
 GB_EXPORT int gb_nm_bucket(const void* pick, int P, int cap, void* cnt, void* lists, void* stream) {
     if (P < 1 || cap < 1 || !pick || !cnt || !lists) return (int)cudaErrorInvalidValue;
+    // an expert's list holds one pair a token at most, at a stride of `cap`: fewer than P / 22 entries could overrun into the next expert's
+    if ((long long)cap * kTopK < P) return (int)cudaErrorInvalidValue;
     nm_bucket<<<1, kExperts, 0, gb_stream(stream)>>>(static_cast<const int*>(pick), P, cap, static_cast<int*>(cnt),
                                                     static_cast<int*>(lists));
     return GB_CHECK_LAUNCH();
@@ -1387,6 +1389,9 @@ GB_EXPORT int gb_nm2_gemm4(const void* src, int div, int ksrc, const void* lists
     if (zgroups < 1 || div < 1 || K % 128 != 0 || N % 128 != 0 || S < 1 || (K / 16) % S != 0 || ksrc < K || npass < 1 || !src || !tab ||
         !partial || !out || !tickets || (active && !nact))
         return (int)cudaErrorInvalidValue;
+    // a routed group of up to `lcap` rows runs in passes of kRoutedRb rows, one ticket a pass: fewer than that many passes would index
+    // past the group's tickets
+    if (lists && (long long)npass * kRoutedRb < lcap) return (int)cudaErrorInvalidValue;
     const dim3 grid((unsigned)(N / 128), (unsigned)S, (unsigned)zgroups);
     return lists ? launch_pdl(nm2_gemm4<false>, grid, dim3(kFastThreads), gb_stream(stream), static_cast<const float*>(src), div, ksrc,
                               static_cast<const int*>(lists), static_cast<const int*>(cnt), static_cast<const int*>(active),
@@ -1407,6 +1412,9 @@ GB_EXPORT int gb_nm2_gemmk(const void* src, int div, int ksrc, const void* lists
     if (zgroups < 1 || div < 1 || K % 128 != 0 || N % 128 != 0 || S < 1 || (K / 16) % S != 0 || ksrc < K || npass < 1 || !src || !tab ||
         !partial || !out || !tickets || (active && !nact))
         return (int)cudaErrorInvalidValue;
+    // a routed group of up to `lcap` rows runs in passes of kRoutedRb rows, one ticket a pass: fewer than that many passes would index
+    // past the group's tickets
+    if (lists && (long long)npass * kRoutedRb < lcap) return (int)cudaErrorInvalidValue;
     const dim3 grid((unsigned)(N / 128), (unsigned)S, (unsigned)zgroups);
     return lists ? launch_pdl(nm2_gemmk<false>, grid, dim3(kFastThreads), gb_stream(stream), static_cast<const float*>(src), div, ksrc,
                               static_cast<const int*>(lists), static_cast<const int*>(cnt), static_cast<const int*>(active),
@@ -1482,6 +1490,8 @@ GB_EXPORT int gb_nm2_router_logits_g16(const void* h, const void* gate, void* lo
 GB_EXPORT int gb_nm2_select(const void* logits, const void* bias, float scale, void* pick, void* wts, int rows, int cap, void* cnt,
                             void* lists, void* active, void* nact, void* ctr, void* stream) {
     if (rows < 1 || cap < 1 || !logits || !bias || !pick || !wts || !cnt || !lists || !active || !nact || !ctr) return (int)cudaErrorInvalidValue;
+    // an expert's list holds one pair a row at most, at a stride of `cap`: fewer than `rows` entries could overrun into the next expert's
+    if (cap < rows) return (int)cudaErrorInvalidValue;
     return launch_pdl(nm2_select, dim3((unsigned)rows), dim3(512), gb_stream(stream), static_cast<const float*>(logits),
                       static_cast<const float*>(bias), scale, static_cast<int*>(pick), static_cast<float*>(wts), rows, cap,
                       static_cast<int*>(cnt), static_cast<int*>(lists), static_cast<int*>(active), static_cast<int*>(nact),

@@ -62,8 +62,9 @@ pub fn build_engine(o: &ServeOptions) -> Result<BailingEngine, ModelError> {
     // What is left once the weights are resident, less the unpriced boot overhead. This family plans from the host's MemAvailable to the
     // byte (`hostmem::planning_free_exact`), not from the whole-GiB figure the other families use: the pack leaves 6-10 GiB on one GB10,
     // the KV pool is linear in those bytes, and rounding down to a GiB left up to a GiB unplanned, which alone refused the shipped
-    // 262,144-token window on about one idle boot in seven. The pool and the cache follow MemAvailable between boots as a result;
-    // `plan_boot` still refuses a pool short of the window, so a boot is the full window or a named refusal, never a smaller one.
+    // 262,144-token window on about one idle boot in seven. The pool and the cache follow MemAvailable between boots as a result. A window
+    // that does not fit boots at the widest that does, down to `FIT_MIN_WINDOW_TOKENS` (`plan_boot_to_fit`), with a warning, and the
+    // admission's request limit is that window; below the minimum the boot is refused by name.
     let (cuda_free, _) = gb_cuda::rt::mem_info().unwrap_or((0, 0));
     let mut host = hostmem::MemInfo::read();
     eprintln!("{}", hostmem::memory_view_line_unrounded(cuda_free as u64, host.as_ref(), o.floor_bytes));
@@ -96,7 +97,7 @@ pub fn build_engine(o: &ServeOptions) -> Result<BailingEngine, ModelError> {
     } else {
         None
     };
-    let window_tokens = o.max_model_len as u64;
+    let requested_window = o.max_model_len as u64;
     let base = memory_options(o, with_mtp);
     let at = |rows: usize| profile_at(&cfg, &base, rows);
     let inputs = PlanInputs {
@@ -109,12 +110,19 @@ pub fn build_engine(o: &ServeOptions) -> Result<BailingEngine, ModelError> {
         kv_tokens_cap,
         cache: cache_request,
         snapshot_bytes,
-        window_tokens,
+        window_tokens: requested_window,
         in_place,
         with_mtp,
         spill: spill.clone(),
     };
-    let planned = plan_boot(&inputs).map_err(|e| ModelError::Config(e.to_string()))?;
+    let fit = plan_boot_to_fit(&inputs, FIT_MIN_WINDOW_TOKENS).map_err(|e| ModelError::Config(e.to_string()))?;
+    if let Some(why) = &fit.refused_at_requested {
+        eprintln!("{}", fit_warning(&fit, why));
+    }
+    let window_tokens = fit.granted;
+    boot::fact("max_model_len_requested", requested_window.to_string());
+    boot::fact("max_model_len_granted", window_tokens.to_string());
+    let planned = fit.plan;
     for r in &planned.rejected {
         eprintln!("{}", r.line());
     }
@@ -182,6 +190,7 @@ pub fn build_engine(o: &ServeOptions) -> Result<BailingEngine, ModelError> {
     let avail_after_model = hostmem::MemInfo::read().map(|h| h.available);
 
     let mut backend = BailingBackend::new(model, with_mtp);
+    eprintln!("{}", backend.prefill_mode.boot_line());
     if let Some(cfg) = &spill {
         match SpillStore::open(cfg.clone()) {
             Ok(store) => {
@@ -232,17 +241,20 @@ pub fn build_engine(o: &ServeOptions) -> Result<BailingEngine, ModelError> {
         gib(floor_bytes),
     );
     let mm = ModelMemory::from_profile(&profile, 0, 0);
-    let admission = plan.admission(mm, slots, o.max_model_len).map_err(|e| ModelError::Config(e.to_string()))?;
+    // the window granted, not the one asked for: the server advertises and enforces `Admission::request_limit` (`/v1/models` max_model_len,
+    // `rexl3_max_model_len`, `context_length_exceeded`), so no request is accepted that the pool cannot hold
+    let pools = plan.pools(mm, slots, window_tokens as usize).map_err(|e| ModelError::Config(e.to_string()))?;
 
     let make: Box<dyn Fn() -> Box<dyn Drafter>> = Box::new(|| Box::new(NoDrafts) as Box<dyn Drafter>);
     // Multi-draft MTP+PLD default (tuned on GB10): 3 drafts max (d0 + up to 2 chained).
     let max_drafts = 3usize;
-    let engine = Engine::new(
+    let engine = gb_engine::EngineBuilder::new(
         backend,
-        admission,
+        pools,
         EngineConfig { max_rows: super::alloc::WINDOW_ROWS, max_drafts, cost: cost_model(with_mtp), drafting: with_mtp },
         make,
-    );
+    )
+    .build();
     // what the load and the build freed goes back to the box (`release_freed_heap`), on its own thread: readiness does not wait for it
     drop(pack);
     let _ = std::thread::Builder::new().name("ling-heap-trim".into()).spawn(|| release_freed_heap("ready"));
@@ -254,6 +266,23 @@ pub fn build_engine(o: &ServeOptions) -> Result<BailingEngine, ModelError> {
     } else {
         Ok(engine)
     }
+}
+
+/// The warning of a boot-to-fit boot that runs at a smaller window than was asked for: the window requested, the window granted, the
+/// minimum, and why the requested one did not fit (the first chunk's refusal and the free bytes it was planned from).
+pub fn fit_warning(fit: &crate::plan::WindowFit<Planned, PlanRefused>, why: &PlanRefused) -> String {
+    let reason = why.tried.first().map_or("the memory plan refused it", |r| r.reason.as_str());
+    format!(
+        "rexl3 level=warn event=boot_window_fit requested_tokens={} granted_tokens={} minimum_tokens={} free_gib={:.2} floor_gib={:.1} \
+         reason=\"the requested window does not fit in the memory free at start-up: {reason}\" note=\"requests are limited to {} tokens \
+         (/v1/models max_model_len); free host memory and restart for the full window\"",
+        fit.requested,
+        fit.granted,
+        fit.minimum,
+        gib(why.free),
+        gib(why.floor),
+        fit.granted,
+    )
 }
 
 /// Hand the heap the boot has freed back to the box: once before the plan reads `MemAvailable` (`at` = `plan`) and once, on a thread of
@@ -463,6 +492,10 @@ pub struct PlanRefused {
     pub tried: Vec<Rejected>,
     /// The longest pool the narrowest chunk could hold, when the pool (not the cache) was what failed.
     pub pool_holds: Option<u64>,
+    /// The options themselves are inconsistent (no NextN layer for MTP): no amount of memory, and no smaller window, boots them.
+    pub options: bool,
+    /// Boot-to-fit ([`plan_boot_to_fit`]) also found no window of at least this many tokens that fits.
+    pub fit_minimum: Option<u64>,
 }
 
 impl std::fmt::Display for PlanRefused {
@@ -495,6 +528,10 @@ impl std::fmt::Display for PlanRefused {
                 t / 1024 * 1024
             ),
             None => write!(f, ". Free host memory, lower --max-model-len, or pass --prefix-cache off"),
+        }?;
+        match self.fit_minimum {
+            Some(m) => write!(f, ". No smaller window down to the {m}-token minimum fits either, so the boot is refused"),
+            None => Ok(()),
         }
     }
 }
@@ -632,13 +669,15 @@ fn judge(inp: &PlanInputs, chunk: usize) -> Result<Result<Chosen, Rejected>, Mod
 pub fn plan_boot(inp: &PlanInputs) -> Result<Planned, PlanRefused> {
     let candidates = chunk_candidates(inp.base.prefill_rows);
     let requested_chunk = candidates[0];
-    let refusal = |tried: Vec<Rejected>, pool_holds: Option<u64>, cache_requested: bool| PlanRefused {
+    let refusal = |tried: Vec<Rejected>, pool_holds: Option<u64>, cache_requested: bool, options: bool| PlanRefused {
         free: inp.free_after_weights,
         floor: inp.floor_bytes,
         window: inp.window_tokens,
         cache_requested,
         tried,
         pool_holds,
+        options,
+        fit_minimum: None,
     };
     let mut fits: Vec<Chosen> = Vec::new();
     let mut rejected: Vec<Rejected> = Vec::new();
@@ -650,14 +689,14 @@ pub fn plan_boot(inp: &PlanInputs) -> Result<Planned, PlanRefused> {
             Err(e) => {
                 let r =
                     Rejected { chunk: c, reason: e.to_string(), kv_pool_tokens: 0, scratch_bytes: 0, entries: 0, fits: false };
-                return Err(refusal(vec![r], None, false));
+                return Err(refusal(vec![r], None, false, true));
             }
         }
     }
     let reach: Vec<u64> = fits.iter().map(|c| reach_of(c, inp.window_tokens)).collect();
     let Some(at) = pick_by_reach(&reach, inp.window_tokens) else {
         let pool_holds = rejected.last().filter(|r| r.reason.starts_with("the KV pool holds")).map(|r| r.kv_pool_tokens);
-        return Err(refusal(rejected, pool_holds, !matches!(inp.cache, CacheRequest::Off)));
+        return Err(refusal(rejected, pool_holds, !matches!(inp.cache, CacheRequest::Off), false));
     };
     let chosen = fits.remove(at);
     let chosen_reach = reach[at];
@@ -680,6 +719,54 @@ pub fn plan_boot(inp: &PlanInputs) -> Result<Planned, PlanRefused> {
     }
     rejected.sort_by_key(|r| std::cmp::Reverse(r.chunk));
     Ok(Planned { chosen, rejected, requested_chunk })
+}
+
+/// The least window this family boots at when the requested one does not fit (boot-to-fit, [`plan_boot_to_fit`]): 131,072 tokens, half of
+/// the shipped `ling31-single-262k` window. Below it a boot would serve a window the profile was never meant for; the boot is refused
+/// instead (exit 101, restart with backoff: a GB10 gets its memory back over a minute or two after a large job). A `--max-model-len` at
+/// or below it is never reduced.
+pub const FIT_MIN_WINDOW_TOKENS: u64 = 131_072;
+
+impl PlanInputs<'_> {
+    /// These inputs at a window of `window` tokens instead of `window_tokens`. The KV pool asked for follows the window down by the same
+    /// number of tokens (`--kv-tokens` above the window keeps its surplus; one below it is kept while the window still holds it).
+    pub fn at_window(&self, window: u64) -> PlanInputs<'_> {
+        let kv_tokens_cap = if self.kv_tokens_cap >= self.window_tokens {
+            self.kv_tokens_cap - (self.window_tokens - window.min(self.window_tokens))
+        } else {
+            self.kv_tokens_cap.min(window)
+        };
+        PlanInputs {
+            cfg: self.cfg,
+            base: self.base,
+            profile_at: self.profile_at,
+            free_after_weights: self.free_after_weights,
+            floor_bytes: self.floor_bytes,
+            slots: self.slots,
+            kv_tokens_cap,
+            cache: self.cache,
+            snapshot_bytes: self.snapshot_bytes,
+            spill: self.spill.clone(),
+            window_tokens: window,
+            in_place: self.in_place,
+            with_mtp: self.with_mtp,
+        }
+    }
+}
+
+/// The plan a boot runs with, boot-to-fit (board Q258): [`plan_boot`] at the requested window when it fits, which is every boot that fit
+/// before. When it does not, the widest window below it, down to `minimum`, whose [`plan_boot`] fits ([`crate::plan::fit_window`]): the
+/// pool, the post-plan reserve, the prefill chunk and the prefix cache are all planned for the window granted, exactly as a boot asked for
+/// that window would plan them. Nothing at or above `minimum` fits: the refusal at the requested window, which says so.
+pub fn plan_boot_to_fit(inp: &PlanInputs, minimum: u64) -> Result<crate::plan::WindowFit<Planned, PlanRefused>, PlanRefused> {
+    crate::plan::fit_window(inp.window_tokens, minimum, |e: &PlanRefused| !e.options, |w| plan_boot(&inp.at_window(w))).map_err(
+        |mut e| {
+            if !e.options && inp.window_tokens > minimum {
+                e.fit_minimum = Some(minimum);
+            }
+            e
+        },
+    )
 }
 
 fn reach_of(c: &Chosen, window: u64) -> u64 {
@@ -801,12 +888,14 @@ mod tests {
         const SCRATCH: [(u64, u64); 6] = [
             // #256 (the split-key decode attention) added `mla_split_workspace` (`SPLIT_WS_BYTES`, 42,106,880 B) to the
             // real profile's scratch; the stand-in carries it too so `the_stand_in_is_the_real_profile` holds without kernels.
-            (128, 353_115_908),
-            (512, 733_041_668),
-            (1024, 1_239_610_116),
-            (2048, 2_252_747_012),
-            (4096, 4_279_020_804),
-            (u64::MAX, 4_279_020_804),
+            // #530 (the fmoe route spill) grew `moe_window_workspace` by its spill region, 6 x 64 window rows x (top-8 + 1)
+            // 4-byte words = 13,824 B, at every chunk size; the stand-in carries it too.
+            (128, 353_129_732),
+            (512, 733_055_492),
+            (1024, 1_239_623_940),
+            (2048, 2_252_760_836),
+            (4096, 4_279_034_628),
+            (u64::MAX, 4_279_034_628),
         ];
     }
 
@@ -967,7 +1056,11 @@ mod tests {
         // cache of fewer than two entries.
         let code = include_str!("engine.rs").split("#[cfg(test)]").next().unwrap();
         assert!(!code.contains("hostmem::planning_free("), "build_engine rounds MemAvailable down to a whole GiB again");
-        for needle in ["hostmem::planning_free_exact(cuda_free", "plan.admission(", "plan_boot(&inputs)"] {
+        for needle in [
+            "hostmem::planning_free_exact(cuda_free",
+            "plan.pools(mm, slots, window_tokens as usize)",
+            "plan_boot_to_fit(&inputs, FIT_MIN_WINDOW_TOKENS)",
+        ] {
             assert!(code.contains(needle), "build_engine no longer calls {needle}");
         }
         for l in code.lines().filter(|l| !l.trim_start().starts_with("//")) {
@@ -993,7 +1086,10 @@ mod tests {
         );
         assert!(!build[trim..].contains("fingerprint(&ck)"), "the fingerprint is taken once, before the records are dropped");
         let ready = at("release_freed_heap(\"ready\")");
-        assert!(at("Engine::new(") < ready && ready < at("prefix_config()?"), "the second trim runs once the engine is built");
+        assert!(
+            at("EngineBuilder::new(") < ready && ready < at("prefix_config()?"),
+            "the second trim runs once the engine is built"
+        );
     }
 
     /// What `boot` plans, as `(chunk, entries, reach_tokens)` or the refusal.
@@ -1109,6 +1205,11 @@ mod tests {
     /// store) at a floor, on a node with `after_weights` bytes of `MemAvailable` once the weights are resident, planned from those exact bytes
     /// as `build_engine` plans it.
     fn shipped_boot(after_weights: u64, floor: u64) -> Result<Planned, PlanRefused> {
+        with_shipped_inputs(after_weights, floor, plan_boot)
+    }
+
+    /// [`shipped_boot`]'s inputs, handed to `f`.
+    fn with_shipped_inputs<R>(after_weights: u64, floor: u64, f: impl FnOnce(&PlanInputs) -> R) -> R {
         let c = cfg();
         let host = crate::hostmem::MemInfo { available: after_weights, ..Default::default() };
         let free = crate::hostmem::planning_free_exact(0, Some(&host)).saturating_sub(BOOT_OVERHEAD_BYTES);
@@ -1119,7 +1220,7 @@ mod tests {
             quota_bytes: 64 << 30,
             staging_bytes: super::super::spill::SPILL_STAGING_BYTES,
         };
-        plan_boot(&PlanInputs {
+        f(&PlanInputs {
             cfg: &c,
             base,
             profile_at: &measured_at,
@@ -1220,5 +1321,130 @@ mod tests {
             );
             last = pool;
         }
+    }
+
+    /// The shipped argv's boot-to-fit plan ([`plan_boot_to_fit`] at [`FIT_MIN_WINDOW_TOKENS`]), as `build_engine` makes it.
+    fn shipped_fit(after_weights: u64) -> Result<crate::plan::WindowFit<Planned, PlanRefused>, PlanRefused> {
+        with_shipped_inputs(after_weights, SHIPPED_FLOOR, |i| plan_boot_to_fit(i, FIT_MIN_WINDOW_TOKENS))
+    }
+
+    #[test]
+    fn boot_to_fit_keeps_the_full_window_whenever_it_fits() {
+        // from the threshold up the boot is exactly the strict plan at 262,144 tokens: same chunk, pool, cache and free bytes
+        let least = least_after_weights(SHIPPED_FLOOR);
+        for after in [least, least + (300 << 20), 10 * GIB] {
+            let f = shipped_fit(after).expect("fits");
+            let strict = shipped_boot(after, SHIPPED_FLOOR).expect("fits");
+            assert_eq!((f.requested, f.granted), (262_144, 262_144));
+            assert!(!f.reduced() && f.refused_at_requested.is_none());
+            let (a, b) = (&f.plan.chosen, &strict.chosen);
+            assert_eq!((a.chunk, &a.plan, a.free, a.reserve), (b.chunk, &b.plan, b.free, b.reserve));
+        }
+    }
+
+    #[test]
+    fn boot_to_fit_boots_a_short_node_at_the_widest_window_that_fits() {
+        // 1 GiB under the threshold: the strict plan is refused (the pool is short of 262,144), boot-to-fit grants a smaller window on the
+        // 1,024-token grid, planned as a boot asked for that window would be, and the admission's request limit is that window
+        let least = least_after_weights(SHIPPED_FLOOR);
+        let after = least - GIB;
+        assert!(shipped_boot(after, SHIPPED_FLOOR).is_err(), "the full window does not fit here");
+        let f = shipped_fit(after).expect("boots at a smaller window");
+        let granted = f.granted;
+        assert!(f.reduced() && (FIT_MIN_WINDOW_TOKENS..262_144).contains(&granted), "granted {granted}");
+        assert_eq!(granted % crate::plan::FIT_GRID_TOKENS, 0);
+        let why = f.refused_at_requested.as_ref().expect("the refusal at the requested window");
+        assert!(why.tried[0].reason.contains("below the 262144-token window"), "{}", why.tried[0].reason);
+        let c = &f.plan.chosen;
+        assert_eq!(c.chunk, 512, "the asked chunk");
+        assert_eq!(c.plan.kv_tokens, granted, "the pool is the granted window");
+        assert!(
+            c.plan.cache.enabled() && reach_tokens(&c.plan.cache, granted) == granted,
+            "the cache reaches the granted window"
+        );
+        assert!(c.plan.planned_bytes(1) - c.plan.cache.bytes() + SHIPPED_FLOOR <= c.free, "the plan keeps its floor");
+        // the widest: one grid step more does not fit, and the plan is the strict plan at the granted window
+        let strict_at = |w: u64| with_shipped_inputs(after, SHIPPED_FLOOR, |i| plan_boot(&i.at_window(w)));
+        assert!(strict_at(granted + crate::plan::FIT_GRID_TOKENS).is_err());
+        assert_eq!(strict_at(granted).unwrap().chosen.plan, c.plan);
+        // the warning names the window requested, the window granted, the minimum and why
+        let w = fit_warning(&f, why);
+        for needle in [
+            "level=warn event=boot_window_fit",
+            "requested_tokens=262144",
+            &format!("granted_tokens={granted}"),
+            "minimum_tokens=131072",
+            "below the 262144-token window",
+        ] {
+            assert!(w.contains(needle), "{needle} not in {w}");
+        }
+        // what the server advertises and enforces: the admission `build_engine` makes (`plan.admission(mm, slots, window_tokens)`, pinned
+        // by `the_boot_sizes_its_plan_from_the_exact_free_bytes`) states the granted window as both its window and its pool
+        let mm = ModelMemory::from_profile(&c.profile, 0, 0);
+        let adm = c.plan.admission(mm, 1, granted as usize).unwrap();
+        assert_eq!((adm.request_limit(), adm.kv_tokens()), (Some(granted), Some(granted)));
+    }
+
+    #[test]
+    fn a_kv_pool_asked_above_the_window_keeps_its_surplus_at_a_smaller_window() {
+        with_shipped_inputs(8 * GIB, SHIPPED_FLOOR, |i| {
+            let wide = PlanInputs { kv_tokens_cap: 300_000, ..i.at_window(262_144) };
+            let w = wide.at_window(200_704);
+            assert_eq!((w.window_tokens, w.kv_tokens_cap), (200_704, 300_000 - (262_144 - 200_704)));
+            let narrow = PlanInputs { kv_tokens_cap: 150_000, ..i.at_window(262_144) };
+            assert_eq!(
+                narrow.at_window(200_704).kv_tokens_cap,
+                150_000,
+                "a pool below the window is kept while the window holds it"
+            );
+            assert_eq!(narrow.at_window(140_288).kv_tokens_cap, 140_288);
+        });
+    }
+
+    #[test]
+    fn the_minimum_window_needs_a_stated_memavailable() {
+        // the least MemAvailable after the weights, to the MiB, at which the shipped argv boots at all (at the 131,072-token minimum):
+        // with the 106.25 GiB of device regions and the server's own ~1.2 GiB before the plan, the KNOWN_ISSUES figures
+        let mut a = 5 * GIB;
+        while shipped_fit(a).is_err() {
+            a += 1 << 20;
+            assert!(a < 16 * GIB, "the shipped argv never boots");
+        }
+        let f = shipped_fit(a).unwrap();
+        assert!(
+            f.granted >= FIT_MIN_WINDOW_TOKENS && f.granted < FIT_MIN_WINDOW_TOKENS + crate::plan::FIT_GRID_TOKENS,
+            "{}",
+            f.granted
+        );
+        assert_eq!(
+            format!("{:.3} {:.3}", gib(a), gib(least_after_weights(SHIPPED_FLOOR))),
+            "7.017 8.454",
+            "131,072 tokens need 7.017 GiB after the weights (113.27 GiB at the plan), the full window 8.454 (114.70)"
+        );
+    }
+
+    #[test]
+    fn boot_to_fit_refuses_below_the_minimum_by_name() {
+        // a node that holds less than 131,072 tokens is refused, with the refusal at the requested window and the minimum named
+        // (the search bound itself is `plan::tests::below_the_minimum_the_refusal_at_the_requested_window_stands`)
+        let e = shipped_fit(5 * GIB).err().expect("refused");
+        assert_eq!(e.fit_minimum, Some(FIT_MIN_WINDOW_TOKENS));
+        let t = e.to_string();
+        assert!(t.contains("window=262144 tokens"), "{t}");
+        assert!(t.ends_with("No smaller window down to the 131072-token minimum fits either, so the boot is refused"), "{t}");
+        // a window at the minimum or below is never reduced: the strict refusal, without the boot-to-fit sentence
+        let e = with_shipped_inputs(5 * GIB, SHIPPED_FLOOR, |i| plan_boot_to_fit(&i.at_window(131_072), FIT_MIN_WINDOW_TOKENS))
+            .err()
+            .expect("refused");
+        assert_eq!((e.window, e.fit_minimum), (131_072, None));
+    }
+
+    #[test]
+    fn the_inputs_at_a_window_move_the_pool_with_it() {
+        with_shipped_inputs(8 * GIB, SHIPPED_FLOOR, |i| {
+            let w = i.at_window(200_704);
+            assert_eq!((w.window_tokens, w.kv_tokens_cap), (200_704, 200_704));
+            assert_eq!((w.free_after_weights, w.floor_bytes, w.slots), (i.free_after_weights, i.floor_bytes, i.slots));
+        });
     }
 }

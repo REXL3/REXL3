@@ -12,6 +12,7 @@ pub mod graph_cache;
 pub mod inventory;
 pub mod memory;
 pub mod model;
+pub mod mtp_budget;
 pub mod ngram;
 pub mod prefix;
 pub mod spec;
@@ -71,6 +72,12 @@ impl ModelFamily for FlashNextFamily {
     }
 
     fn prefix_cache(&self) -> bool {
+        true
+    }
+
+    /// `--prefix-cache pool` (`engine::build_engine`): the cache keeps its entries in the KV pool's idle pages and plans no pages of its own
+    /// (`engine::plan_for_slots`), at any slot count (the planner's write-ahead reserve).
+    fn prefix_cache_in_pool(&self) -> bool {
         true
     }
 

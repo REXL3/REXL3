@@ -65,6 +65,7 @@ fn env_usize(key: &str, default: usize) -> usize {
 struct Shared(Rc<RefCell<MiniCpmBackend>>);
 
 impl Backend for Shared {
+    gb_engine::plain_hooks!(step_budget, graph_counters, prefix_store, prefix_free_pages, full_row);
     fn vocab_size(&self) -> usize {
         self.0.borrow().vocab_size()
     }
@@ -96,7 +97,7 @@ impl Backend for Shared {
     fn release(&mut self, slot: usize) {
         self.0.borrow_mut().release(slot)
     }
-    fn set_prefill_row_limit(&mut self, rows: Option<usize>) -> bool {
+    fn set_prefill_row_limit(&mut self, rows: Option<usize>) -> gb_engine::RowLimit {
         self.0.borrow_mut().set_prefill_row_limit(rows)
     }
 }
@@ -547,7 +548,7 @@ fn the_engines_row_limit_leaves_the_same_bits() {
         b.release(slot);
         let (mut ends, mut done) = (Vec::new(), 0);
         let last = loop {
-            assert!(b.set_prefill_row_limit(limit_at(done)));
+            assert!(b.set_prefill_row_limit(limit_at(done)).applied());
             let step = b.prefill_slice(slot, &p, &[], done, 8);
             b.set_prefill_row_limit(None);
             done = step.done;

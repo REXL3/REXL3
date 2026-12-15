@@ -109,6 +109,7 @@ fn setup_in(
         pp: Arc::new(gb_vision::Preprocessing::qwen38()),
         gate: gate.clone(),
         ingress: HttpsIngress::new(IngressPolicy::default()).unwrap(),
+        cache: Default::default(),
     };
     let format = Arc::new(FixtureFormat(gb_server::chat_format::FormatRegistry::builtin().open(dir, None).unwrap()));
     (start(Opts { vision: Some(vision), format: Some(format), dir: Some(dir.to_path_buf()), ..Default::default() }), calls, gate)
@@ -231,6 +232,7 @@ fn an_aggregate_overrun_is_413_and_names_the_image() {
         pp: Arc::new(gb_vision::Preprocessing::qwen38()),
         gate: gate.clone(),
         ingress: HttpsIngress::new(Default::default()).unwrap(),
+        cache: Default::default(),
     };
     let format =
         Arc::new(FixtureFormat(gb_server::chat_format::FormatRegistry::builtin().open(&common::fixture_dir(), None).unwrap()));

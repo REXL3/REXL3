@@ -1,14 +1,14 @@
 //! Qwen3.8-Flash-Next prefill: the routed experts of [`crate::moe_prefill`] with the two grouped GEMMs replaced by ring-fed,
 //! column-owning kernels (`csrc/fn_moe_prefill.cu`): one launch each over slices of up to 16 tiles of one expert, a cp.async ring
 //! streaming the A rows and the raw trellis tiles, every warp decoding only its own column tiles. The sums keep the per-item kernels'
-//! K order (four chains of K / 64 k tiles, added in order), so the output equals [`MoeExperts::run_prefill_f32_wts`] bit for bit
+//! K order (per K split of the decode plan four chains added in order, the splits added in order), so the output equals [`MoeExperts::run_prefill_f32_wts`] bit for bit
 //! (`tests/fn_moe_prefill.rs` on synthetic layers; on the pack, the family's
 //! `real_pack_ring_fed_expert_gemms_equal_the_per_item_launches_on_every_layer`). The plan and the combine are the grouped path's
 //! launches; the rotation is `csrc/glm_p2_moe.cu`'s (the same values, stored row-major).
 //!
 //! One node only: a rank of a group keeps the per-item launches (`crate::moe_owned`), as does any bank this does not take
-//! ([`MoeExperts::ring_prefill`] is false: mixed widths, a codebook or width outside Mul1 at 2 to 4 bits, a decode plan with more
-//! than one K split, the single-block plan).
+//! ([`MoeExperts::ring_prefill`] is false: mixed widths, a codebook other than Mul1, the single-block plan). Flash-Next's experts
+//! have a one-split plan; Qwen4-35B-A3B's narrower ones (2,048 into 512) a four-split gate/up plan.
 
 use crate::exl3_linear::Dtype;
 use crate::moe::MoeExperts;
@@ -107,8 +107,8 @@ fn codebook_code(cb: gb_exl3::Codebook) -> i32 {
 
 impl MoeExperts {
     /// Whether [`MoeExperts::run_prefill_ring_f32_wts`] takes this bank with scratch `s`: every expert held, one width band,
-    /// gate and up fused, a width, codebook and decode plan (one K split of four warps) the ring-fed kernels reproduce, and the
-    /// parallel plan (whose per-expert offsets and counts the slice list is built from).
+    /// gate and up fused, a width (2 to 8 bits), codebook (Mul1) and decode plan (four warps at each of up to 8 K splits) the
+    /// ring-fed kernels reproduce, and the parallel plan (whose per-expert offsets and counts the slice list is built from).
     pub fn ring_prefill(&self, s: &PrefillScratch) -> bool {
         let d = self.dims;
         self.holds_every_expert()

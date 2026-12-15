@@ -95,6 +95,12 @@ pub fn guard() -> &'static Guard {
 /// with `slots` slots, a KV pool of `kv_tokens` tokens and the MTP head when `mtp`. Call it once per process: a second model does not
 /// fit in the pool.
 pub fn load(slots: usize, kv_tokens: usize, mtp: bool) -> Option<BailingModel> {
+    load_chunked(slots, kv_tokens, mtp, gb_model::families::bailing_moe_v3::alloc::DEFAULT_PREFILL_CHUNK)
+}
+
+/// [`load`] with a prefill chunk of `chunk` rows: the prefill scratch scales with it (4.0 GiB at 4,096 rows, 0.7 GiB at 512), the bits
+/// of a prompt do not (the row-invariant prefill).
+pub fn load_chunked(slots: usize, kv_tokens: usize, mtp: bool, chunk: usize) -> Option<BailingModel> {
     let dir = pack_dir()?;
     let g = guard();
     let t = std::time::Instant::now();
@@ -104,18 +110,9 @@ pub fn load(slots: usize, kv_tokens: usize, mtp: bool) -> Option<BailingModel> {
     let pack = BailingPack::from_inventory(&inv, cfg.clone()).unwrap();
     let loaded = load_pack(&dir, &pack, &mut |_, _| {}).unwrap();
     let dev = BailingDevice::build(&cfg, &pack.weights, loaded.regions).unwrap();
-    let m = BailingModel::new(
-        cfg,
-        dev,
-        loaded.embedding,
-        slots,
-        kv_tokens,
-        mtp,
-        gb_model::families::bailing_moe_v3::alloc::DEFAULT_PREFILL_CHUNK,
-    )
-    .unwrap();
+    let m = BailingModel::new(cfg, dev, loaded.embedding, slots, kv_tokens, mtp, chunk).unwrap();
     eprintln!(
-        "model ready in {:.1?}: {slots} slots, {kv_tokens} KV tokens, mtp {mtp}; MemAvailable {:.2} GiB (low {:.2})",
+        "model ready in {:.1?}: {slots} slots, {kv_tokens} KV tokens, chunk {chunk}, mtp {mtp}; MemAvailable {:.2} GiB (low {:.2})",
         t.elapsed(),
         gib(mem_available()),
         gib(g.low())

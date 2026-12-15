@@ -665,16 +665,22 @@ impl NemotronImagePrep {
 }
 
 /// The model side's video encoder (`gb_model::serve::VisionService`) behind the seam: the prepared frames in, a feature handle per tubelet
-/// out, under the service's lock and the request's cancellation. `encode_ms` is what the last encode took.
+/// out, under the service's lock and the request's cancellation. A refusal for want of feature memory gives the image cache's least
+/// recently used entries back first ([`crate::vision_cache::encode_video_relieving`]). `encode_ms` is what the last encode took.
 pub struct ServiceVideoEncoder<'a> {
     pub service: &'a gb_model::serve::VisionService,
+    pub cache: &'a crate::vision_cache::VisionFeatureCache,
     pub work: Option<&'a RequestWork>,
     pub encode_us: std::sync::atomic::AtomicU64,
 }
 
 impl<'a> ServiceVideoEncoder<'a> {
-    pub fn new(service: &'a gb_model::serve::VisionService, work: Option<&'a RequestWork>) -> Self {
-        Self { service, work, encode_us: std::sync::atomic::AtomicU64::new(0) }
+    pub fn new(
+        service: &'a gb_model::serve::VisionService,
+        cache: &'a crate::vision_cache::VisionFeatureCache,
+        work: Option<&'a RequestWork>,
+    ) -> Self {
+        Self { service, cache, work, encode_us: std::sync::atomic::AtomicU64::new(0) }
     }
 }
 
@@ -682,7 +688,7 @@ impl NemotronVideoEncoder for ServiceVideoEncoder<'_> {
     fn encode_video(&self, video: &PreparedVideo, keep: Option<KeepRows<'_>>) -> Result<EncodedVideo, ModelError> {
         let input = gb_model::serve::VideoInput { frames: &video.pre.frames, canvas: video.pre.canvas() };
         let t0 = std::time::Instant::now();
-        let encoded = self.service.encode_video_checked(&input, keep, || {
+        let encoded = crate::vision_cache::encode_video_relieving(self.cache, self.service, &input, keep, &|| {
             self.work.map_or(Ok(()), |w| w.check().map_err(|_| ModelError::Request("video work cancelled".into())))
         })?;
         self.encode_us.store(t0.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -732,6 +738,7 @@ pub trait VideoIngress: Send + Sync {
         _limits: &Limits,
         _render_limit: usize,
         _service: &gb_model::serve::VisionService,
+        _cache: &crate::vision_cache::VisionFeatureCache,
         _work: Option<&RequestWork>,
         _fetch: &mut dyn FnMut(&ImageRef) -> Result<Vec<u8>, ApiError>,
     ) -> Result<Ingested, ApiError> {

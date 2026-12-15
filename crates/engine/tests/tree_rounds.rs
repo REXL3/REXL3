@@ -117,8 +117,18 @@ impl Lat {
 }
 
 impl Backend for Lat {
+    gb_engine::plain_hooks!(set_prefill_row_limit, step_budget, graph_counters, prefix_store, prefix_free_pages);
     fn vocab_size(&self) -> usize {
         self.inner.vocab_size()
+    }
+    fn full_rows(&self) -> gb_engine::FullRows {
+        self.inner.full_rows()
+    }
+    fn full_row(&mut self, at: gb_engine::RowAt) -> gb_engine::FullRow {
+        self.inner.full_row(at)
+    }
+    fn watch_full_rows(&mut self, slot: usize, on: bool) {
+        self.inner.watch_full_rows(slot, on)
     }
     fn supports_trees(&self) -> bool {
         self.inner.supports_trees()
@@ -624,4 +634,101 @@ fn the_commit_time_rule_alone_keeps_tree_rounds_equal_to_serial() {
         assert_eq!(stats.forced, n, "flat {flat}");
         assert!(stats.cut_runs > 0, "flat {flat}: no accepted path crossed a budget's index; the cut was not exercised");
     }
+}
+
+// ---------------------------------------------------------------- constrained sampling on tree rounds (gb_engine::constraint)
+
+/// Each request under its own `MockRule`, all together on `e`; outputs in request order.
+fn run_constrained<B: Backend>(
+    e: &mut Engine<B>,
+    reqs: &[Request],
+    rules: &[gb_engine::mock::MockRule],
+) -> Vec<gb_engine::Output> {
+    let ids: Vec<u64> = reqs
+        .iter()
+        .zip(rules)
+        .map(|(r, c)| e.submit_deferred_constrained(r.clone(), None, Some(Box::new(c.clone()))).unwrap())
+        .collect();
+    e.run().unwrap();
+    assert!(e.take_failed().is_empty(), "a constrained sequence failed");
+    let mut outs = e.take_outputs();
+    outs.sort_by_key(|o| ids.iter().position(|&i| i == o.id).unwrap());
+    outs
+}
+
+#[test]
+fn constrained_tree_rounds_equal_serial_decoding() {
+    let mut reqs: Vec<Request> = repetitive_requests(3).into_iter().chain(requests(6)).collect();
+    for r in &mut reqs {
+        r.stop = vec![1];
+    }
+    let rules: Vec<_> =
+        (0..reqs.len()).map(|i| gb_engine::mock::MockRule::new(VOCAB, 1, 25 + (i % 4) * 19, (i % 3 == 1).then_some(9))).collect();
+    let serial: Vec<_> = reqs
+        .iter()
+        .zip(&rules)
+        .map(|(r, c)| {
+            run_constrained(&mut tree_engine(false, 64, false, true).0, std::slice::from_ref(r), std::slice::from_ref(c))
+                .remove(0)
+        })
+        .collect();
+    let (mut e, seen) = tree_engine(true, 64, false, true);
+    let drafted = run_constrained(&mut e, &reqs, &rules);
+    let mut accepted = 0;
+    for (i, (s, d)) in serial.iter().zip(&drafted).enumerate() {
+        assert_eq!(s.tokens, d.tokens, "request {i}: drafted (trees) != serial");
+        let mut replay = rules[i].clone();
+        for &t in &d.tokens {
+            gb_engine::TokenConstraint::commit(&mut replay, t).unwrap_or_else(|e| panic!("request {i}: {e}"));
+        }
+        accepted += d.accepted;
+    }
+    assert!(accepted > 0 && seen.borrow().windows > 0, "no constrained tree window landed a draft");
+    assert!(seen.borrow().branched > 0, "no branching tree was verified");
+}
+
+/// Each request with `pen` (sampling penalties), all together on `e`; outputs in request order.
+fn run_penalised<B: Backend>(e: &mut Engine<B>, reqs: &[Request], pen: &gb_engine::Penalties) -> Vec<gb_engine::Output> {
+    let ids: Vec<u64> =
+        reqs.iter().map(|r| e.submit_deferred_with_penalties(r.clone(), None, None, Some(pen.clone())).unwrap()).collect();
+    e.run().unwrap();
+    assert!(e.take_failed().is_empty(), "a penalised sequence failed");
+    let mut outs = e.take_outputs();
+    outs.sort_by_key(|o| ids.iter().position(|&i| i == o.id).unwrap());
+    outs
+}
+
+/// Sampling penalties read the history of a node's OWN root path (`constraint::walk_with`): tree rounds equal serial decoding with the
+/// penalties on, siblings included (a node never sees a sibling's token), the forced full-row fallback included.
+#[test]
+fn penalised_tree_rounds_equal_serial_decoding() {
+    let reqs: Vec<Request> = repetitive_requests(3).into_iter().chain(requests(6)).collect();
+    let mut accepted = 0;
+    for pen in [
+        gb_engine::Penalties::new(1.5, 0.0, 1.0, vec![]).unwrap(),
+        gb_engine::Penalties::new(0.5, 0.5, 1.3, vec![]).unwrap(),
+        gb_engine::Penalties::new(0.0, 0.0, 1.0, (0..480).map(|t| (t, -100.0)).collect()).unwrap(),
+        // raising values: every node reads its full row
+        gb_engine::Penalties::new(-1.0, -0.5, 0.8, vec![(5, 4.0)]).unwrap(),
+    ] {
+        let backend = || Lat::new(mock(true, Faults::default()).with_full_rows(), false);
+        let serial: Vec<_> = reqs
+            .iter()
+            .map(|r| {
+                let (b, seen) = backend();
+                run_penalised(&mut tree_engine_on(b, seen, false, 64, TreeConfig::default()).0, std::slice::from_ref(r), &pen)
+                    .remove(0)
+            })
+            .collect();
+        let (b, seen) = backend();
+        let (mut e, seen) = tree_engine_on(b, seen, true, 64, TreeConfig::default());
+        let drafted = run_penalised(&mut e, &reqs, &pen);
+        for (i, (s, d)) in serial.iter().zip(&drafted).enumerate() {
+            assert_eq!(s.tokens, d.tokens, "{pen:?}, request {i}: drafted (trees) != serial");
+            accepted += d.accepted;
+        }
+        assert!(seen.borrow().branched > 0, "no branching tree was verified");
+        assert!(e.penalty_stats().rows > 0);
+    }
+    assert!(accepted > 0, "no penalised tree window landed a draft");
 }

@@ -25,6 +25,11 @@ fn decision_dir() -> PathBuf {
         t["model"]["vocab"]["ye"] = json!(272);
         t["model"]["vocab"]["yes"] = json!(273);
         t["model"]["vocab"]["no"] = json!(274);
+        // ids 256..=271 are empty in the mock vocabulary, and the native tokenizer serves only a dense `model.vocab` (ids 0..n-1), so the
+        // gap is filled with unused tokens; without them every server here falls back to the slower `tokenizers` path.
+        for id in 256..272 {
+            t["model"]["vocab"][format!("<unused_{id}>")] = json!(id);
+        }
         t["model"]["merges"] = json!([["y", "e"], ["ye", "s"], ["n", "o"]]);
         std::fs::write(dir.join("tokenizer.json"), serde_json::to_vec(&t).unwrap()).unwrap();
         dir

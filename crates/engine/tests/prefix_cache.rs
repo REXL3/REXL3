@@ -7,7 +7,7 @@
 use gb_engine::mock::{ChainDrafter, Fault, MockBackend, PrefixFault};
 use gb_engine::{
     Backend, BackendError, CacheBudget, Captured, CutPolicy, CutStep, Drafter, Engine, EngineConfig, FinishReason, ImageSpan,
-    Output, PrefillStep, PrefixCaps, PrefixConfig, PrefixHandle, Request, RowOutput, RowRequest, SubmitError,
+    Output, PrefillStep, PrefixConfig, PrefixHandle, Request, RowOutput, RowRequest, SubmitError,
 };
 use gb_sampling::Sampling;
 use gb_sched::{Admission, CostModel, ModelMemory};
@@ -848,6 +848,7 @@ impl Flaky {
 }
 
 impl Backend for Flaky {
+    gb_engine::plain_hooks!(set_prefill_row_limit, step_budget, graph_counters, prefix_free_pages, full_row);
     fn vocab_size(&self) -> usize {
         self.inner.vocab_size()
     }
@@ -896,8 +897,8 @@ impl Backend for Flaky {
         }
         st
     }
-    fn prefix_caps(&self) -> Option<PrefixCaps> {
-        self.inner.prefix_caps()
+    fn prefix_store(&self) -> gb_engine::PrefixStore {
+        self.inner.prefix_store()
     }
     fn prefix_path(&self, total: usize) -> Option<u32> {
         self.inner.prefix_path(total)
@@ -1041,4 +1042,33 @@ fn an_unfinished_reply_is_still_a_finished_output_with_its_cached_count() {
 #[allow(dead_code)]
 fn _captured_is_public(c: Captured) -> usize {
     c.len
+}
+
+// ---------------------------------------------------------------- constrained sampling and the cache (gb_engine::constraint)
+
+#[test]
+fn a_constrained_cached_reply_equals_the_constrained_cold_reply() {
+    let shared = toks(41, 300);
+    let mut cached = cached_engine(8, PrefixFault::None, None);
+    let mut hits = 0;
+    for (k, temperature) in [(0u64, 0.0), (1, 0.7), (2, 1.0), (3, 0.0)] {
+        let mut prompt = shared.clone();
+        prompt.extend(toks(100 + k, 20));
+        let mut r = request(prompt, 70, 5 + k, temperature);
+        r.stop = vec![1];
+        let rule = gb_engine::mock::MockRule::new(VOCAB, 1, 40 + k as usize * 9, None);
+        let run = |e: &mut Engine<MockBackend>, r: Request| {
+            let id = e.submit_deferred_constrained(r, None, Some(Box::new(rule.clone()))).unwrap();
+            e.run().unwrap();
+            assert!(e.take_failed().is_empty());
+            e.take_outputs().into_iter().find(|o| o.id == id).unwrap()
+        };
+        let mut cold_req = r.clone();
+        cold_req.cache = false;
+        let cold = run(&mut plain_engine(None), cold_req);
+        let warm = run(&mut cached, r);
+        same_reply(&warm, &cold).unwrap_or_else(|e| panic!("request {k}: {e}"));
+        hits += (warm.cached_tokens > 0) as u32;
+    }
+    assert!(hits >= 2, "the shared prefix was not served from the cache ({hits} hits)");
 }

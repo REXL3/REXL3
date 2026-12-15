@@ -1,0 +1,118 @@
+{
+ "family": "hy_v4_flash",
+ "tp": 1,
+ "bandwidth_bytes_s": {
+  "value": 235000000000.0,
+  "label": "estimated",
+  "method": "GB10 memory bandwidth used by tools/roofline.py"
+ },
+ "experts": 512,
+ "experts_per_token": 16,
+ "placement": [
+  {
+   "match": "role:mtp",
+   "place": "rank0"
+  },
+  {
+   "match": "role:expert",
+   "place": "split"
+  },
+  {
+   "match": "model.layers.0.",
+   "place": "replicated"
+  },
+  {
+   "match": ".o_proj",
+   "place": "replicated"
+  },
+  {
+   "match": "q_a_proj",
+   "place": "replicated"
+  },
+  {
+   "match": "kv_a_proj",
+   "place": "replicated"
+  },
+  {
+   "match": "role:attention",
+   "place": "split"
+  },
+  {
+   "match": "role:shared_expert",
+   "place": "replicated"
+  }
+ ],
+ "kept_bytes_per_param": 2.0,
+ "spec": {
+  "depth": 5,
+  "accepted_per_round": {
+   "value": 3.84,
+   "label": "measured",
+   "method": "the stand-alone drafter's accepted tokens per round at depth 5, greedy, on five pooled prompts against the reference; the same figure is used for every row of the table (the drafter is not re-measured per recipe)"
+  },
+  "distinct_fraction": {
+   "1": 1.0,
+   "2": 0.85,
+   "3": 0.76,
+   "4": 0.71,
+   "5": 0.67,
+   "6": 0.635
+  },
+  "distinct_label": "estimated",
+  "distinct_method": "distinct routed experts of verify rows, measured from the reference routing at 1, 2, 3, 5 and 7 rows; the 4- and 6-row values are interpolated",
+  "draft_bytes_per_round": {
+   "value": 1200000000.0,
+   "label": "estimated",
+   "method": "the stand-alone drafter's linears at 4 bits, head read once a round, its context rows"
+  }
+ },
+ "kv_read_fixed_bytes": {
+  "value": 46006272,
+  "label": "estimated",
+  "method": "12 sparse layers x 2048 selected rows x 1152 B + 30 sliding layers x 512 rows x 1152 B"
+ },
+ "kv_read_bytes_per_depth_token": {
+  "value": 384,
+  "label": "estimated",
+  "method": "pooled indexer keys: 12 layers x 16 x 2 B per token of depth"
+ },
+ "depth": 8192,
+ "kv_bytes_per_token": {
+  "value": 7872,
+  "label": "imported",
+  "method": "12 sparse layers x (400 B latent rows + 256 B index rows) a token, from the published pack's fit model"
+ },
+ "kv_fixed_bytes_per_slot": {
+  "value": 17694720,
+  "label": "estimated",
+  "method": "30 sliding layers x 512 x 576 x 2 B"
+ },
+ "window": 262144,
+ "slots": 1,
+ "collectives_per_step": 0,
+ "collective_latency_s": {
+  "value": 1.5e-05,
+  "label": "estimated",
+  "method": "per collective over the node link"
+ },
+ "drafter_resident_bytes": {
+  "value": 1600000000.0,
+  "label": "estimated",
+  "method": "the stand-alone drafter at 4 bits"
+ },
+ "node_available_gib": {
+  "value": 114.0,
+  "label": "measured",
+  "method": "MemAvailable of a GB10 before boot, page cache dropped (engine qualification boots)"
+ },
+ "engine_floor_gib": {
+  "value": 8.0,
+  "label": "measured",
+  "method": "the engine planner's memory floor at boot (memory_view floor_gib)"
+ },
+ "other_resident_bytes": {
+  "value": 2147483648,
+  "label": "imported",
+  "method": "the n-gram tables' row cache when the tables are a memory-mapped sidecar (2 GiB, the published pack's fit model)"
+ }
+}

@@ -33,7 +33,7 @@ env | grep -E '^(REXL3_|NCCL_)' | sed 's/^/ambient./'
 echo "gpu_apps=$(nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null | grep -c .)"
 echo "serve_procs=$(ps -eo comm=,args= | awk '$1 == "rexl3-serve" && $0 !~ /--backend mock/ {n++} END {print n+0}')"
 lock=/tmp/rexl3-gpu.lock
-d=/tmp/rexl3-cluster-crs812-2node/g0
+d="$HOME"/.local/state/rexl3-cluster/crs812-2node/g0
 ours=
 ours="$ours $(cat "$d/rank0.pid" "$d/rank0.wpid" 2>/dev/null | tr '\n' ' ')"
 if [ -e "$lock" ]; then
@@ -50,8 +50,20 @@ if [ -e "$lock" ]; then
     echo "lock_ours=$mine"; echo "lock_holders=$holders"
   else echo lock_ours=0; fi
 else echo lock=free; echo lock_ours=0; fi
-d=/tmp/rexl3-cluster-crs812-2node/g0
-if mkdir -p "$d" 2>/dev/null && [ -w "$d" ]; then echo state_dir=ok; else echo state_dir=unwritable; fi
+s="$HOME"/.local/state/rexl3-cluster/crs812-2node
+d="$HOME"/.local/state/rexl3-cluster/crs812-2node/g0
+rexl3_private_state() {
+  umask 077
+  mkdir -p "$d" 2>/dev/null || return 1
+  if [ -L "$d" ] || [ ! -d "$d" ] || [ ! -O "$d" ]; then return 2; fi
+  chmod 700 "$d" 2>/dev/null || return 2
+  if [ -L "$s" ]; then return 2; fi
+  local u m; u=$(stat -c %u "$s" 2>/dev/null) || return 2; m=$(stat -c %a "$s" 2>/dev/null) || return 2
+  if [ "$u" != "$(id -u)" ] && [ "$u" != 0 ]; then return 2; fi
+  case "$m" in [1357]???) ;; *[2367]?|*[2367]) return 2 ;; esac
+  return 0
+}
+( rexl3_private_state ); case $? in 0) if [ -w "$d" ]; then echo state_dir=ok; else echo state_dir=unwritable; fi ;; 1) echo state_dir=unwritable ;; *) echo state_dir=unsafe ;; esac
 bin=/srv/rexl3/bin/rexl3-serve
 p=$(cat "$d/rank0.pid" 2>/dev/null)
 if [ -n "$p" ] && kill -0 "$p" 2>/dev/null && tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | grep -qF -- "$bin"; then echo "rank_running=$p"; fi
@@ -93,7 +105,7 @@ env | grep -E '^(REXL3_|NCCL_)' | sed 's/^/ambient./'
 echo "gpu_apps=$(nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null | grep -c .)"
 echo "serve_procs=$(ps -eo comm=,args= | awk '$1 == "rexl3-serve" && $0 !~ /--backend mock/ {n++} END {print n+0}')"
 lock=/tmp/rexl3-gpu.lock
-d=/tmp/rexl3-cluster-crs812-2node/g0
+d="$HOME"/.local/state/rexl3-cluster/crs812-2node/g0
 ours=
 ours="$ours $(cat "$d/rank1.pid" "$d/rank1.wpid" 2>/dev/null | tr '\n' ' ')"
 if [ -e "$lock" ]; then
@@ -110,8 +122,20 @@ if [ -e "$lock" ]; then
     echo "lock_ours=$mine"; echo "lock_holders=$holders"
   else echo lock_ours=0; fi
 else echo lock=free; echo lock_ours=0; fi
-d=/tmp/rexl3-cluster-crs812-2node/g0
-if mkdir -p "$d" 2>/dev/null && [ -w "$d" ]; then echo state_dir=ok; else echo state_dir=unwritable; fi
+s="$HOME"/.local/state/rexl3-cluster/crs812-2node
+d="$HOME"/.local/state/rexl3-cluster/crs812-2node/g0
+rexl3_private_state() {
+  umask 077
+  mkdir -p "$d" 2>/dev/null || return 1
+  if [ -L "$d" ] || [ ! -d "$d" ] || [ ! -O "$d" ]; then return 2; fi
+  chmod 700 "$d" 2>/dev/null || return 2
+  if [ -L "$s" ]; then return 2; fi
+  local u m; u=$(stat -c %u "$s" 2>/dev/null) || return 2; m=$(stat -c %a "$s" 2>/dev/null) || return 2
+  if [ "$u" != "$(id -u)" ] && [ "$u" != 0 ]; then return 2; fi
+  case "$m" in [1357]???) ;; *[2367]?|*[2367]) return 2 ;; esac
+  return 0
+}
+( rexl3_private_state ); case $? in 0) if [ -w "$d" ]; then echo state_dir=ok; else echo state_dir=unwritable; fi ;; 1) echo state_dir=unwritable ;; *) echo state_dir=unsafe ;; esac
 bin=/srv/rexl3/bin/rexl3-serve
 p=$(cat "$d/rank1.pid" 2>/dev/null)
 if [ -n "$p" ] && kill -0 "$p" 2>/dev/null && tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | grep -qF -- "$bin"; then echo "rank_running=$p"; fi

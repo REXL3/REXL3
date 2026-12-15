@@ -5,9 +5,11 @@
 //
 // The arithmetic of a (row, expert) pair, every rounding point and every sum order csrc/moe_prefill.cu's:
 //   input      A_g, A_u [sorted pair][K] fp16 = fp16((x[row] * suh[e]) H_128 / sqrt 128): rot_in's values, stored row-major;
-//   gate / up  per output, K in 4 consecutive ranges of PW = K / 16 / 4 k tiles (the decode plan's four warps at one K split; a
-//              plan with more splits is refused): range c's sum is one fresh fp32 m16n8k16 chain from +0.0 over its k tiles in
-//              order, and the output is ((c0 + c1) + c2) + c3, fp32 round to nearest: `reduce_sweep`'s `s = red[0]; s += red[w]`;
+//   gate / up  per output, K in SK splits of 4 consecutive ranges of PW = K / 16 / (4 SK) k tiles (the decode plan's four warps
+//              at each of its SK K splits): range c's sum is one fresh fp32 m16n8k16 chain from +0.0 over its k tiles in order,
+//              a split's sum is ((c0 + c1) + c2) + c3, fp32 round to nearest (`reduce_sweep`'s `s = red[0]; s += red[w]`), and
+//              the output is the splits' sums added in split order, (S0 + S1) + ... (`reduce_sweep`'s `*dst = s` for the first
+//              split and `d += s` for the rest); at SK = 1 (Flash-Next's plan) the output is the one split's sum;
 //              then H_128 / sqrt 128 * svh, silu(gate) clamped from above and up clamped to +-limit (limit > 0), the product,
 //              * suh_down, H_128 / sqrt 128, fp16: the down projection's A row (gateup_kernel's epilogue, expression for expression);
 //   down       the K sum in the same order, H_128 / sqrt 128 * svh_down: the pair's fp32 y (down_kernel's epilogue).
@@ -111,13 +113,14 @@ struct Args {
     float* y;                // MATS = 1: y [P][N] fp32 at the pair of each sorted row
     const int* spair;
     int K, N;
-    int PW;                  // k tiles of one K range (a chain)
+    int PW;                  // k tiles of one K range (a chain); four ranges make a K split
     float limit;
 };
 
 // One group: `tiles` (1..kMT) 16-row tiles of expert e from sorted row `row0`, `vrows` of them pairs. Leaves the group's outputs in
-// global memory. MATS = 2: gate and up with the SwiGLU epilogue; MATS = 1: down.
-template <int K2, int MATS>
+// global memory. MATS = 2: gate and up with the SwiGLU epilogue; MATS = 1: down. SPLIT: the plan has more than one K split (a second
+// level of sums; the one-split build keeps its own code, instruction for instruction).
+template <int K2, int MATS, bool SPLIT>
 __device__ __forceinline__ void run_group(const Args& g, unsigned char* smem, int e, int row0, int tiles, int vrows) {
     constexpr int WPM = kNW / MATS;                     // warps a matrix
     constexpr int TPW = 8 / WPM;                        // 16-column tiles a warp
@@ -172,6 +175,9 @@ __device__ __forceinline__ void run_group(const Args& g, unsigned char* smem, in
     // `s = red[0]` of csrc/moe_prefill.cu, with no first-range case in the loop (a select there spills registers).
     float acc[kMT][TPW][2][4];
     float tot[kMT][TPW][2][4];
+    // SPLIT: the open split's closed chains, summed in range order; a closed split joins `tot` in split order. Both start at -0.0
+    // for the same reason: the first addition is then the assignment of the reference.
+    float spl[SPLIT ? kMT : 1][TPW][2][4];
 #pragma unroll
     for (int p = 0; p < kMT; ++p)
 #pragma unroll
@@ -182,6 +188,7 @@ __device__ __forceinline__ void run_group(const Args& g, unsigned char* smem, in
                 for (int c = 0; c < 4; ++c) {
                     acc[p][j][h][c] = 0.f;
                     tot[p][j][h][c] = -0.f;
+                    if constexpr (SPLIT) spl[p][j][h][c] = -0.f;
                 }
 
     __syncthreads();  // nobody still reads the previous group's epilogue staging, which the ring overwrites
@@ -197,6 +204,7 @@ __device__ __forceinline__ void run_group(const Args& g, unsigned char* smem, in
     auto kloop = [&](auto ma_c) {
         constexpr int MA = decltype(ma_c)::value;
         int left = PW;       // k tiles until the open chain closes
+        int ranges = 4;      // SPLIT: chains until the open split closes
 #pragma unroll 1
         for (int kc = 0; kc < KC; ++kc) {
             cp_async_wait<kStages - 2>();
@@ -228,17 +236,35 @@ __device__ __forceinline__ void run_group(const Args& g, unsigned char* smem, in
                     }
                 }
                 if (--left == 0) {  // the range's last k tile: its chain joins the running sum, in range order
+                    if constexpr (SPLIT) {
+                        const bool closes = --ranges == 0;  // and the split's last range: the split joins the output's sum
 #pragma unroll
-                    for (int p = 0; p < MA; ++p)
+                        for (int p = 0; p < MA; ++p)
 #pragma unroll
-                        for (int j = 0; j < TPW; ++j)
+                            for (int j = 0; j < TPW; ++j)
 #pragma unroll
-                            for (int h = 0; h < 2; ++h)
+                                for (int h = 0; h < 2; ++h)
 #pragma unroll
-                                for (int c = 0; c < 4; ++c) {
-                                    tot[p][j][h][c] = __fadd_rn(tot[p][j][h][c], acc[p][j][h][c]);
-                                    acc[p][j][h][c] = 0.f;
-                                }
+                                    for (int c = 0; c < 4; ++c) {
+                                        const float sp = __fadd_rn(spl[p][j][h][c], acc[p][j][h][c]);
+                                        acc[p][j][h][c] = 0.f;
+                                        if (closes) tot[p][j][h][c] = __fadd_rn(tot[p][j][h][c], sp);
+                                        spl[p][j][h][c] = closes ? -0.f : sp;
+                                    }
+                        if (closes) ranges = 4;
+                    } else {
+#pragma unroll
+                        for (int p = 0; p < MA; ++p)
+#pragma unroll
+                            for (int j = 0; j < TPW; ++j)
+#pragma unroll
+                                for (int h = 0; h < 2; ++h)
+#pragma unroll
+                                    for (int c = 0; c < 4; ++c) {
+                                        tot[p][j][h][c] = __fadd_rn(tot[p][j][h][c], acc[p][j][h][c]);
+                                        acc[p][j][h][c] = 0.f;
+                                    }
+                    }
                     left = PW;
                 }
             }
@@ -324,14 +350,14 @@ __device__ __forceinline__ void run_group(const Args& g, unsigned char* smem, in
 
 // Block (x = 128-column block, y = slice): the slice's groups one after another. The slice is uniform over the block's threads, so
 // every barrier inside a group is reached by all of them.
-template <int K2, int MATS>
+template <int K2, int MATS, bool SPLIT>
 __global__ void __launch_bounds__(kNW * 32, MATS == 1 ? 2 : 1) gemm_kernel(const Args g) {
     extern __shared__ __align__(128) unsigned char smem[];
     if ((int)blockIdx.y >= g.slices[0].x) return;
     const int4 sl = g.slices[1 + blockIdx.y];
 #pragma unroll 1
     for (int g0 = 0; g0 < sl.z; g0 += kMT)
-        run_group<K2, MATS>(g, smem, sl.x, sl.y + 16 * g0, min(kMT, sl.z - g0), min(16 * kMT, sl.w - 16 * g0));
+        run_group<K2, MATS, SPLIT>(g, smem, sl.x, sl.y + 16 * g0, min(kMT, sl.z - g0), min(16 * kMT, sl.w - 16 * g0));
 }
 
 // One block, one expert a thread: the expert's tiles cut into slices of at most kGroups * kMT, the slices of all experts listed in
@@ -373,43 +399,61 @@ __global__ void __launch_bounds__(kSliceThreads) slices_kernel(const int* __rest
 // Slices at most for `sorted_rows` padded sorted rows over E experts (one partial slice an expert).
 long long slice_cap(long long sorted_rows, int E) { return sorted_rows / (16 * kGroups * kMT) + E; }
 
-template <int K2, int MATS>
+template <int K2, int MATS, bool SPLIT>
 int launch(const Args& a, long long cap, cudaStream_t st) {
     constexpr int sm = smem_bytes<K2, MATS>();
     static_assert(sm <= 101376, "a block's shared memory must fit what an SM gives one");
     static bool attr = false;  // idempotent; a race between host threads sets the same value twice
     if (!attr) {
-        const cudaError_t e = cudaFuncSetAttribute(gemm_kernel<K2, MATS>, cudaFuncAttributeMaxDynamicSharedMemorySize, sm);
+        const cudaError_t e = cudaFuncSetAttribute(gemm_kernel<K2, MATS, SPLIT>, cudaFuncAttributeMaxDynamicSharedMemorySize, sm);
         if (e != cudaSuccess) return (int)e;
         attr = true;
     }
-    gemm_kernel<K2, MATS><<<dim3((unsigned)(a.N / 128), (unsigned)cap), kNW * 32, sm, st>>>(a);
+    gemm_kernel<K2, MATS, SPLIT><<<dim3((unsigned)(a.N / 128), (unsigned)cap), kNW * 32, sm, st>>>(a);
     return GB_CHECK_LAUNCH();
 }
 
+// `split`: the plan has more than one K split.
 template <int MATS>
-int dispatch(int bits, const Args& a, long long cap, cudaStream_t st) {
+int dispatch(int bits, bool split, const Args& a, long long cap, cudaStream_t st) {
+    if (split) {
+        switch (bits) {
+            case 2: return launch<4, MATS, true>(a, cap, st);
+            case 3: return launch<6, MATS, true>(a, cap, st);
+            case 4: return launch<8, MATS, true>(a, cap, st);
+            case 5: return launch<10, MATS, true>(a, cap, st);
+            case 6: return launch<12, MATS, true>(a, cap, st);
+            case 7: return launch<14, MATS, true>(a, cap, st);
+            case 8: return launch<16, MATS, true>(a, cap, st);
+            default: return (int)cudaErrorInvalidValue;
+        }
+    }
     switch (bits) {
-        case 2: return launch<4, MATS>(a, cap, st);
-        case 3: return launch<6, MATS>(a, cap, st);
-        case 4: return launch<8, MATS>(a, cap, st);
+        case 2: return launch<4, MATS, false>(a, cap, st);
+        case 3: return launch<6, MATS, false>(a, cap, st);
+        case 4: return launch<8, MATS, false>(a, cap, st);
+        case 5: return launch<10, MATS, false>(a, cap, st);
+        case 6: return launch<12, MATS, false>(a, cap, st);
+        case 7: return launch<14, MATS, false>(a, cap, st);
+        case 8: return launch<16, MATS, false>(a, cap, st);
         default: return (int)cudaErrorInvalidValue;
     }
 }
 
-// K in four ranges of whole k tiles at one K split (gb_moe_default_plan's sk = 1, wk = 4).
+// K in SK splits of four ranges of whole k tiles (gb_moe_default_plan's sk at wk = 4).
+bool plan_ok(int K, int sk, int wk) { return sk >= 1 && sk <= 8 && wk == 4 && (K / 16) % (sk * 4) == 0; }
 bool gemm_args_ok(int K, int N, int sk, int wk, int E, long long sorted_rows) {
-    return sorted_rows >= 16 && K > 0 && N > 0 && K % 128 == 0 && N % 128 == 0 && sk == 1 && wk == 4 && (K / 16) % 4 == 0 && E >= 1 &&
-           E <= kSliceThreads;
+    return sorted_rows >= 16 && K > 0 && N > 0 && K % 128 == 0 && N % 128 == 0 && plan_ok(K, sk, wk) && E >= 1 && E <= kSliceThreads;
 }
 
 }  // namespace
 
-// Whether these GEMMs take a bank: the Mul1 codebook at 2 to 4 bits, widths multiples of 128, and the decode plan's K order one
-// they reproduce (one K split, four warps, for gate/up and for down). Any other bank keeps csrc/moe_prefill.cu's launches.
+// Whether these GEMMs take a bank: the Mul1 codebook at 2 to 8 bits, widths multiples of 128, and the decode plan's K order one
+// they reproduce (four warps at each of 1 to 8 K splits, for gate/up and for down). Any other bank keeps csrc/moe_prefill.cu's
+// launches.
 GB_EXPORT int gb_fn_pf_supported(int hidden, int inter, int bits_gu, int bits_d, int codebook, int sk_gu, int wk_gu, int sk_d, int wk_d) {
-    return hidden > 0 && inter > 0 && hidden % 128 == 0 && inter % 128 == 0 && bits_gu >= 2 && bits_gu <= 4 && bits_d >= 2 && bits_d <= 4 &&
-           codebook == CB_MUL1 && sk_gu == 1 && wk_gu == 4 && sk_d == 1 && wk_d == 4;
+    return hidden > 0 && inter > 0 && hidden % 128 == 0 && inter % 128 == 0 && bits_gu >= 2 && bits_gu <= 8 && bits_d >= 2 && bits_d <= 8 &&
+           codebook == CB_MUL1 && plan_ok(hidden, sk_gu, wk_gu) && plan_ok(inter, sk_d, wk_d);
 }
 
 // int4 entries the slice list needs for `sorted_rows` padded sorted rows (the plan's capacity) over E experts: its count, then the
@@ -428,7 +472,7 @@ GB_EXPORT int gb_fn_pf_slices(const void* toff, const void* cnt, void* slices, i
 // Gate and up with the SwiGLU epilogue (K = the model width, N = the expert width): ad [padded rows][N] fp16 row-major, the down
 // projection's A rows. a0 / a1: the rotated inputs [padded rows][K] fp16 row-major (gb_glm_p2m_rotate: rot_in's values). tg / tu:
 // per-expert trellis device addresses (uint64 [E]). slices: gb_fn_pf_slices's list. sk / wk: the layer's decode plan for two
-// matrices (refused unless 1 and 4). sorted_rows: the most padded sorted rows the chunk can have (it sizes the grid; blocks past the
+// matrices (refused unless wk is 4 and sk at most 8). sorted_rows: the most padded sorted rows the chunk can have (it sizes the grid; blocks past the
 // list's count return). limit <= 0: no clamp.
 GB_EXPORT int gb_fn_pf_gateup(const void* a0, const void* a1, const void* tg, const void* tu, const void* slices, const void* svh_g,
                               const void* svh_u, const void* suh_d, void* ad, int K, int N, int bits, int codebook, int sk, int wk, int E,
@@ -439,18 +483,18 @@ GB_EXPORT int gb_fn_pf_gateup(const void* a0, const void* a1, const void* tg, co
     const Args a{static_cast<const half*>(a0), static_cast<const half*>(a1), static_cast<const uint64_t*>(tg),
                  static_cast<const uint64_t*>(tu), static_cast<const int4*>(slices), static_cast<const half*>(svh_g),
                  static_cast<const half*>(svh_u), static_cast<const half*>(suh_d), static_cast<half*>(ad), nullptr, nullptr, K, N,
-                 K / 16 / 4, limit};
-    return dispatch<2>(bits, a, slice_cap(sorted_rows, E), gb_stream(stream));
+                 K / 16 / (4 * sk), limit};
+    return dispatch<2>(bits, sk > 1, a, slice_cap(sorted_rows, E), gb_stream(stream));
 }
 
 // Down with its epilogue (K = the expert width, N = the model width): y [P][N] fp32 at the pair of each sorted row (`spair`).
-// sk / wk: the layer's decode plan for one matrix (refused unless 1 and 4).
+// sk / wk: the layer's decode plan for one matrix (refused unless wk is 4 and sk at most 8).
 GB_EXPORT int gb_fn_pf_down(const void* ad, const void* td, const void* slices, const void* svh_d, const void* spair, void* y, int K, int N,
                             int bits, int codebook, int sk, int wk, int E, long long sorted_rows, void* stream) {
     if (!gemm_args_ok(K, N, sk, wk, E, sorted_rows) || codebook != CB_MUL1 || !ad || !td || !slices || !svh_d || !spair || !y)
         return (int)cudaErrorInvalidValue;
     const Args a{static_cast<const half*>(ad), nullptr, static_cast<const uint64_t*>(td), nullptr, static_cast<const int4*>(slices),
                  static_cast<const half*>(svh_d), nullptr, nullptr, nullptr, static_cast<float*>(y), static_cast<const int*>(spair), K, N,
-                 K / 16 / 4, 0.f};
-    return dispatch<1>(bits, a, slice_cap(sorted_rows, E), gb_stream(stream));
+                 K / 16 / (4 * sk), 0.f};
+    return dispatch<1>(bits, sk > 1, a, slice_cap(sorted_rows, E), gb_stream(stream));
 }

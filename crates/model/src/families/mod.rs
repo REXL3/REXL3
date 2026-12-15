@@ -9,10 +9,12 @@ use crate::family::ModelFamily;
 pub mod bailing_moe_v3;
 pub mod deepseek_v41;
 pub mod glm;
+pub mod inkling2_loop;
 pub mod mimo;
 pub mod minicpmv4_7;
 pub mod nemotron_h_omni;
 pub mod qwen;
+pub mod qwen4_moe;
 pub mod qwen_flash_next;
 
 /// Every family this release can probe. Qwen first (the one that runs), then the families being brought up.
@@ -25,4 +27,6 @@ pub static FAMILIES: &[&'static dyn ModelFamily] = &[
     &minicpmv4_7::MiniCpmFamily,
     &deepseek_v41::DeepseekV41Family,
     &bailing_moe_v3::BailingFamily,
+    &inkling2_loop::Inkling2LoopFamily,
+    &qwen4_moe::Qwen4MoeFamily,
 ];

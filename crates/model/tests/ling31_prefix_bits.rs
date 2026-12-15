@@ -12,7 +12,7 @@
 
 mod ling31_support;
 
-use gb_engine::{Backend, CacheBudget, RowOutput};
+use gb_engine::{Backend, CacheBudget, Captured, PrefillStep, RowOutput};
 use gb_model::families::bailing_moe_v3::backend::{prefix_namespace, snapshot_fixed_bytes, BailingBackend};
 use gb_model::families::bailing_moe_v3::config::BailingConfig;
 use gb_model::families::bailing_moe_v3::spill::SpillStore;
@@ -30,9 +30,39 @@ const N: usize = 2600;
 const CUT: usize = 1296;
 /// The same place off the grid.
 const OFF: usize = 1300;
+/// The chunk the shipped profile serves with (`--prefill-chunk 512`). The slicing test runs at it: the model of these tests is built
+/// with the default chunk (4,096 rows), which would prefill this prompt in one slice.
+const SERVED_CHUNK: usize = 512;
+/// A cut on the grid that is not a chunk boundary of the served chunk, several chunks in.
+const LATE: usize = 2304;
 
 fn same(a: &RowOutput, b: &RowOutput) -> bool {
     a.bits_eq(b)
+}
+
+/// A prefill as the engine runs it: one slice a call from `done`, `prefill_slice_cuts` with the cuts still ahead and `prefill_slice`
+/// once none is left. Returns the last step, the snapshots taken on the way and the number of slices.
+fn run_slices(be: &mut BailingBackend, toks: &[u32], mut done: usize, cuts: &[usize]) -> (PrefillStep, Vec<Captured>, usize) {
+    let mut cuts: Vec<usize> = cuts.to_vec();
+    let mut captured = Vec::new();
+    let mut slices = 0;
+    loop {
+        let step = if cuts.is_empty() && slices > 0 {
+            be.prefill_slice(0, toks, &[], done, 8)
+        } else {
+            let c = be.prefill_slice_cuts(0, toks, &[], done, 8, &cuts);
+            captured.extend(c.captured);
+            c.step
+        };
+        slices += 1;
+        assert!(step.done > done || done >= toks.len(), "a slice must advance ({done} -> {})", step.done);
+        assert_eq!(step.row.is_some(), step.done >= toks.len(), "only the last slice returns the row");
+        done = step.done;
+        cuts.retain(|&x| x > done);
+        if step.row.is_some() {
+            return (step, captured, slices);
+        }
+    }
 }
 
 #[test]
@@ -49,15 +79,41 @@ fn a_prefix_resumed_at_a_cut_leaves_the_cold_bits() {
         page_bytes: gb_cuda::mla_gated::MlaGatedCache::block_bytes(gb_cuda::exl3_linear::Dtype::BF16) as u64 * 10,
     };
     let mut be = BailingBackend::new(model, true).with_prefix_cache(prefix_namespace("test", true), budget).unwrap();
+    // the served chunk, for the whole-prompt calls and the slices alike (the model's buffers are sized for the larger default)
+    assert!(SERVED_CHUNK <= be.model.prefill_rows);
+    be.model.prefill_rows = SERVED_CHUNK;
     let toks = ids(7, N);
 
-    // the cold references: the whole prompt, and the prompt up to the cut, each in one slice
-    let cold_prefix = be.prefill_slice(0, &toks[..CUT], &[], 0, 8).row.unwrap();
-    let cold = be.prefill_slice(0, &toks, &[], 0, 8);
-    assert_eq!(cold.done, N);
-    let cold_row = cold.row.unwrap();
+    // the cold references: the whole prompt, and the prompt up to the cut, each in ONE call (`Backend::prefill`: the whole-prompt
+    // path, which the slices must equal)
+    let cold_prefix = be.prefill(0, 0, &toks[..CUT], 8);
+    let cold_row = be.prefill(0, 0, &toks, 8);
     let cold_d = slot_digest(&be.model, 0, N, 0);
     let cold_logits = logits_digest(&be.model);
+    // the control for X141 (a prefill that is not deterministic at small chunks): the whole-prompt call repeated leaves the same
+    // bits, so a difference below is the slices' and not the trunk's
+    let again = be.prefill(0, 0, &toks, 8);
+    let repeatable =
+        same(&again, &cold_row) && slot_digest(&be.model, 0, N, 0) == cold_d && logits_digest(&be.model) == cold_logits;
+    eprintln!("VERDICT whole-prompt call repeated: {}", if repeatable { "same bits" } else { "OTHER bits (X141)" });
+
+    // the slices, as the engine runs them (one model chunk a call): the bits of the whole-prompt call. Every verdict is printed
+    // before any assert, so one run on the pack says which case it is
+    assert!(N > be.model.prefill_rows, "the prompt must take more than one slice ({})", be.model.prefill_rows);
+    let (sliced, none, slices) = run_slices(&mut be, &toks, 0, &[]);
+    let sliced_row = same(sliced.row.as_ref().unwrap(), &cold_row);
+    let sliced_state = slot_digest(&be.model, 0, N, 0) == cold_d;
+    let sliced_logits = logits_digest(&be.model) == cold_logits;
+    eprintln!(
+        "VERDICT sliced ({slices} slices of {} rows) against the whole-prompt call: candidates {sliced_row}, state {sliced_state}, last-row logits {sliced_logits}",
+        be.model.prefill_rows
+    );
+    assert!(repeatable, "the whole-prompt call is not repeatable (X141): the comparisons with it cannot be read");
+    assert_eq!((sliced.done, slices), (N, N.div_ceil(be.model.prefill_rows)), "one chunk a slice");
+    assert!(none.is_empty());
+    assert!(sliced_row, "the sliced prefill's candidates");
+    assert!(sliced_state, "the sliced prefill's state");
+    assert!(sliced_logits, "the sliced prefill's last-row logits");
 
     // the grid, on the model: a prefill split at a multiple of 16 is the cold one; one split off it is reported
     for (split, must) in [(CUT, true), (OFF, false)] {
@@ -73,18 +129,21 @@ fn a_prefix_resumed_at_a_cut_leaves_the_cold_bits() {
     }
 
     // a mid-prompt cut: the donor's prefill takes the snapshot on the way and still leaves the cold bits
-    let donor = be.prefill_slice_cuts(0, &toks, &[], 0, 8, &[CUT]);
-    assert_eq!(donor.step.done, N);
-    assert!(same(donor.step.row.as_ref().unwrap(), &cold_row), "the donor's candidates");
-    assert_eq!(donor.captured.len(), 1, "one snapshot at the cut");
-    assert_eq!(donor.captured[0].len, CUT);
+    let (donor, donor_captured, _) = run_slices(&mut be, &toks, 0, &[CUT]);
+    assert_eq!(donor.done, N);
+    assert!(same(donor.row.as_ref().unwrap(), &cold_row), "the donor's candidates");
+    assert_eq!(donor_captured.len(), 1, "one snapshot at the cut");
+    assert_eq!(donor_captured[0].len, CUT);
     assert_eq!(slot_digest(&be.model, 0, N, 0), cold_d, "the donor's state");
-    let handle = donor.captured[0].handle.clone();
+    let handle = donor_captured[0].handle.clone();
 
-    // the slot restored from it (dirty: another prompt was there) and finished in one slice leaves the cold bits
-    let _ = be.prefill_slice(0, &ids(9, 700), &[], 0, 8);
+    // the slot restored from it (dirty: another prompt was there, cancelled between two slices) and finished leaves the cold bits
+    let dirty = ids(9, be.model.prefill_rows + 700);
+    let first = be.prefill_slice(0, &dirty, &[], 0, 8);
+    assert!(first.row.is_none() && first.done == be.model.prefill_rows, "the dirty prompt stops after its first chunk");
     be.prefix_restore(0, &handle, CUT).unwrap();
-    let resumed = be.prefill_slice_cuts(0, &toks, &[], CUT, 8, &[]);
+    let (resumed, _, _) = run_slices(&mut be, &toks, CUT, &[]);
+    let resumed = gb_engine::CutStep { step: resumed, captured: Vec::new() };
     assert_eq!(resumed.step.done, N);
     assert!(same(resumed.step.row.as_ref().unwrap(), &cold_row), "the resumed slot's candidates");
     assert_eq!(slot_digest(&be.model, 0, N, 0), cold_d, "the resumed slot's state");
@@ -107,14 +166,36 @@ fn a_prefix_resumed_at_a_cut_leaves_the_cold_bits() {
     }
 
     // with the snapshot slot free again, the backend takes no snapshot off the grid, and does take one on it
-    let off = be.prefill_slice_cuts(0, &toks, &[], 0, 8, &[OFF]);
-    assert!(off.captured.is_empty(), "a snapshot off the grid: {:?}", off.captured.iter().map(|c| c.len).collect::<Vec<_>>());
-    assert!(same(off.step.row.as_ref().unwrap(), &cold_row));
-    let on = be.prefill_slice_cuts(0, &toks, &[], 0, 8, &[CUT]);
-    assert_eq!(on.captured.iter().map(|c| c.len).collect::<Vec<_>>(), vec![CUT]);
-    for c in on.captured {
+    let (off, off_captured, _) = run_slices(&mut be, &toks, 0, &[OFF]);
+    assert!(off_captured.is_empty(), "a snapshot off the grid: {:?}", off_captured.iter().map(|c| c.len).collect::<Vec<_>>());
+    assert!(same(off.row.as_ref().unwrap(), &cold_row));
+    let (_, on_captured, _) = run_slices(&mut be, &toks, 0, &[CUT]);
+    assert_eq!(on_captured.iter().map(|c| c.len).collect::<Vec<_>>(), vec![CUT]);
+    for c in on_captured {
         be.prefix_release(c.handle);
     }
+    // an engine that drops its cut after the first slice: no snapshot, and the chunks still end at the planned cut (the cold bits)
+    let rows = be.model.prefill_rows;
+    assert!(LATE > rows && LATE < N && LATE % rows != 0, "the late cut must lie past the first chunk, off the chunk boundaries");
+    let first = be.prefill_slice_cuts(0, &toks, &[], 0, 8, &[LATE]);
+    assert!(first.captured.is_empty() && first.step.row.is_none());
+    assert_eq!(first.step.done, rows);
+    let mut ends = vec![first.step.done];
+    let last = loop {
+        let at = *ends.last().unwrap();
+        let step = be.prefill_slice(0, &toks, &[], at, 8);
+        assert!(step.done > at && step.done <= N, "a slice must advance ({at} -> {})", step.done);
+        ends.push(step.done);
+        if step.row.is_some() {
+            break step;
+        }
+    };
+    eprintln!("VERDICT dropped cut: slices end at {ends:?}");
+    assert!(ends.contains(&LATE), "the slices still end at the planned cut {LATE}: {ends:?}");
+    assert_eq!(last.done, N);
+    assert!(same(last.row.as_ref().unwrap(), &cold_row), "a dropped cut left other candidates");
+    assert_eq!(slot_digest(&be.model, 0, N, 0), cold_d, "a dropped cut left another state");
+    assert_eq!(be.prefix_free_snapshots(), 1, "no snapshot was taken for a cut the engine dropped");
     assert!(be.take_error().is_none());
     eprintln!("MemAvailable low {:.2} GiB", gib(guard().low()));
 }
@@ -143,30 +224,29 @@ fn a_prefix_resumed_from_disk_leaves_the_cold_bits() {
     let mut be = BailingBackend::new(model, true).with_prefix_cache(prefix_namespace("test", true), budget).unwrap();
     let toks = ids(7, N);
 
-    // the cold references, as in the RAM test
-    let cold_prefix = be.prefill_slice(0, &toks[..CUT], &[], 0, 8).row.unwrap();
-    let cold = be.prefill_slice(0, &toks, &[], 0, 8);
-    assert_eq!(cold.done, N);
-    let cold_row = cold.row.unwrap();
+    // the cold references, as in the RAM test (the whole-prompt call)
+    let cold_prefix = be.prefill(0, 0, &toks[..CUT], 8);
+    let cold_row = be.prefill(0, 0, &toks, 8);
     let cold_d = slot_digest(&be.model, 0, N, 0);
     let cold_logits = logits_digest(&be.model);
 
     // a mid-prompt cut, captured through the spill store
-    let donor = be.prefill_slice_cuts(0, &toks, &[], 0, 8, &[CUT]);
-    assert_eq!(donor.step.done, N);
-    assert!(same(donor.step.row.as_ref().unwrap(), &cold_row), "the donor's candidates");
-    assert_eq!(donor.captured.len(), 1, "one snapshot at the cut");
-    assert_eq!(donor.captured[0].len, CUT);
+    let (donor, donor_captured, _) = run_slices(&mut be, &toks, 0, &[CUT]);
+    assert_eq!(donor.done, N);
+    assert!(same(donor.row.as_ref().unwrap(), &cold_row), "the donor's candidates");
+    assert_eq!(donor_captured.len(), 1, "one snapshot at the cut");
+    assert_eq!(donor_captured[0].len, CUT);
     assert_eq!(slot_digest(&be.model, 0, N, 0), cold_d, "the donor's state");
-    let handle = donor.captured[0].handle.clone();
+    let handle = donor_captured[0].handle.clone();
     let files: Vec<_> =
         std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
     assert_eq!(files.len(), 1, "the snapshot is on disk: {files:?}");
 
     // restore from disk into a dirty slot and finish: the cold bits
-    let _ = be.prefill_slice(0, &ids(9, 700), &[], 0, 8);
+    let _ = be.prefill(0, 0, &ids(9, 700), 8);
     be.prefix_restore(0, &handle, CUT).unwrap();
-    let resumed = be.prefill_slice_cuts(0, &toks, &[], CUT, 8, &[]);
+    let (resumed, _, _) = run_slices(&mut be, &toks, CUT, &[]);
+    let resumed = gb_engine::CutStep { step: resumed, captured: Vec::new() };
     assert_eq!(resumed.step.done, N);
     assert!(same(resumed.step.row.as_ref().unwrap(), &cold_row), "the resumed slot's candidates");
     assert_eq!(slot_digest(&be.model, 0, N, 0), cold_d, "the resumed slot's state");

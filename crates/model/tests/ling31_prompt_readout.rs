@@ -9,7 +9,7 @@
 mod ling31_support;
 mod readout_support;
 use gb_engine::score::RowRecords;
-use gb_engine::Backend;
+use gb_engine::{Backend, RowRequest};
 use gb_model::families::bailing_moe_v3::backend::BailingBackend;
 use gb_model::families::bailing_moe_v3::config::BailingConfig;
 use ling31_support::{gib, guard, ids, load, pack_dir};
@@ -93,5 +93,48 @@ fn the_readout_is_chunk_invariant_repeatable_and_the_log_softmax_of_the_full_row
         assert!(worst <= 4e-6 && worst_lse <= 4e-6, "n={n}: {worst:e} / {worst_lse:e}");
         assert_eq!(bits(&readout(&mut b, 0, &p).0), bits(&rec), "n={n}: the readout after other work differs");
     }
+    eprintln!("MemAvailable low {:.2} GiB", gib(guard().low()));
+}
+
+/// The candidates (ids, value bits) of a fresh prefill of `p` in slot 0 (its last row), then of one 1-row or one 4-row window (the
+/// shipped verify window: the pending token and three drafts) after it: 1 + 1 + 1 + 4 rows.
+fn windows(b: &mut BailingBackend, p: &[u32]) -> Vec<(Vec<u32>, Vec<u32>)> {
+    let mut out = Vec::new();
+    for rows in [1usize, 4] {
+        let first = b.prefill(0, 0, p, 8);
+        out.push((first.ids, first.values.iter().map(|v| v.to_bits()).collect()));
+        let req = RowRequest { slot: 0, tokens: ids(rows as u64 + 11, rows), first_position: p.len() as u64 };
+        for row in b.step(&[req], 8).remove(0) {
+            out.push((row.ids, row.values.iter().map(|v| v.to_bits()).collect()));
+        }
+        b.release(0);
+        assert!(b.take_error().is_none());
+    }
+    out
+}
+
+/// A readout leaves the decode/verify windows' top-k as it found it: after a readout, the candidates of a 1-row and a 4-row
+/// window are the bits they had before it, and stay so on a repeat. The readout's own top-k once used the start of the shared
+/// top-k workspace as scratch, where the fused window top-k keeps its self-resetting per-row counters; every later window then
+/// folded some rows' candidates early or never, and the server accepted garbage drafts until it restarted (X146).
+#[test]
+#[ignore = "needs REXL3_LING_DIR and a CUDA device"]
+fn a_readout_leaves_the_window_top_k_unchanged() {
+    let Some(dir) = pack_dir() else { return };
+    let mtp = BailingConfig::from_dir(&dir).map(|c| c.layers.len() >= 72 && c.has_mtp()).unwrap_or(false);
+    let Some(model) = load(1, 32 * 256, mtp) else { return };
+    let mut b = BailingBackend::new(model, mtp);
+    let p = ids(7, 300);
+    let before = windows(&mut b, &p);
+    assert_eq!(windows(&mut b, &p), before, "the windows differ on a repeat without a readout");
+    // a readout of more than one chunk of records (`ROWS` rows a launch)
+    readout(&mut b, 0, &ids(5, 600));
+    let after = windows(&mut b, &p);
+    let differing: Vec<usize> = (0..before.len()).filter(|&r| after[r] != before[r]).collect();
+    assert!(
+        differing.is_empty(),
+        "after a readout the rows {differing:?} (prefill, 1-row window, prefill, 4-row window) have other candidates"
+    );
+    assert_eq!(windows(&mut b, &p), before, "a second round after the readout differs");
     eprintln!("MemAvailable low {:.2} GiB", gib(guard().low()));
 }

@@ -19,6 +19,7 @@ use gb_server::formats::deepseek_v41::DeepseekV41Format;
 use gb_server::tokenizer::Tok;
 use serde_json::{json, Value};
 use std::sync::Arc;
+use std::time::Duration;
 
 const EOS: u32 = 258; // the mock fixture's end of turn (an eos in its generation_config.json)
 const MAX_TOKENS: usize = 2000; // well above the script, so no reply here ends on length
@@ -60,6 +61,15 @@ impl ScriptBackend {
 }
 
 impl Backend for ScriptBackend {
+    gb_engine::plain_hooks!(
+        set_prefill_row_limit,
+        step_budget,
+        graph_counters,
+        take_error,
+        prefix_store,
+        prefix_free_pages,
+        full_row
+    );
     fn vocab_size(&self) -> usize {
         self.inner.vocab_size()
     }
@@ -211,7 +221,8 @@ fn keeps_the_text_the_stop_matcher_held_back(stream: bool) {
         }
     }
     assert!(wrong.is_empty(), "stream={stream}: want {want:?}, got {wrong:#?}");
-    assert_eq!(s.in_flight(), 0);
+    // a reply is answered before its sequence is retired: wait for the engine to let go of it
+    s.wait(Duration::from_secs(5), "every request retired", |s| s.in_flight() == 0);
 }
 
 #[test]
@@ -235,5 +246,6 @@ fn a_stop_string_before_the_dsml_block_still_ends_the_reply_at_the_match() {
             assert_eq!(finish, "stop", "stream={stream} stop={stop}");
         }
     }
-    assert_eq!(s.in_flight(), 0);
+    // a reply is answered before its sequence is retired: wait for the engine to let go of it
+    s.wait(Duration::from_secs(5), "every request retired", |s| s.in_flight() == 0);
 }

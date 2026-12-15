@@ -3,8 +3,9 @@
 //!
 //! Backend integration (text prompts only until Flash-Next vision is built):
 //! * At boot reserve `budget.snapshot_slots * snapshot_bytes(cfg, mtp)` outside admission and
-//!   `budget.page_blocks` extra KV pages; construct `SnapshotArena::new(model, budget)` once.
-//! * `prefix_caps` returns `caps(&arena, fingerprint, pin_name)`; `prefix_path(total)` returns
+//!   `budget.page_blocks` extra KV pages (none for a pool-page cache, `page_blocks == 0`: its entries keep idle pages of the KV pool, and the
+//!   engine's room step evicts them, `FlashNextModel::kv_pool_room`); construct `SnapshotArena::new(model, budget)` once.
+//! * `prefix_store` returns `caps(&arena, fingerprint, pin_name)`; `prefix_path(total)` returns
 //!   `path(total)` only when the arena exists. The fingerprint identifies the upstream pack description and sidecar headers,
 //!   not merely its directory; `pin_name` is `exl3_linear::prefill_pin_name()`.
 //! * `prefix_free_snapshots` returns `arena.free_count()`.
@@ -115,7 +116,7 @@ pub fn snapshot_bytes(cfg: &FlashNextConfig, mtp: bool) -> u64 {
 /// [`snapshot_bytes`] of a model that drafts with a DFlash2 draft when `draft`: each snapshot also keeps the draft's context window
 /// (K and V of its 5 layers for the last 2,048 positions, `Draft::window_snapshot_bytes`).
 pub fn snapshot_bytes_with(cfg: &FlashNextConfig, mtp: bool, draft: bool) -> u64 {
-    snapshot_bytes(cfg, mtp) + if draft { crate::draft::Draft::window_snapshot_bytes() } else { 0 }
+    snapshot_bytes(cfg, mtp) + if draft { cfg.member.draft_geom().window_snapshot_bytes() } else { 0 }
 }
 pub fn page_bytes(cfg: &FlashNextConfig, mtp: bool) -> u64 {
     let layers = cfg.full_layers() + usize::from(mtp);
@@ -192,7 +193,8 @@ impl SnapshotArena {
             .ok_or_else(|| ModelError::Config("prefix arena size overflow".into()))?;
         let (mut draft_k, mut draft_v) = (Vec::new(), Vec::new());
         if draft {
-            let per = budget.snapshot_slots * gb_cuda::dflash2::DraftCtxLayout::WINDOW * crate::draft::Draft::RING_ROW_BYTES;
+            let per =
+                budget.snapshot_slots * gb_cuda::dflash2::DraftCtxLayout::WINDOW * m.cfg.member.draft_geom().ring_row_bytes();
             for _ in 0..crate::draft::LAYERS {
                 draft_k.push(DevBuf::alloc(per)?);
                 draft_v.push(DevBuf::alloc(per)?);

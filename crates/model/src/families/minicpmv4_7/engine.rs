@@ -43,6 +43,10 @@ pub const STEP_MS: &[(usize, f64)] = &[(1, 15.0), (2, 17.7), (4, 20.8), (8, 25.3
 /// The most drafts one stream offers a round with no draft model (the copy drafter's block; a 16-row verify window is the family's
 /// ceiling, which the DSpark draft fills: `dspark::BLOCK` = 15 drafts).
 pub const MAX_DRAFTS: usize = 7;
+// the most positions a round writes past the admitted tokens (the native draft's block, the largest drafts) is within the planner's reserve
+const _: () = assert!(
+    super::dspark::BLOCK <= crate::plan::POOL_WRITE_AHEAD_MAX_TOKENS && MAX_DRAFTS <= crate::plan::POOL_WRITE_AHEAD_MAX_TOKENS
+);
 
 /// The verify step by (streams, rows of all streams together), with its commits: the engine's budget reads it, so the number of drafts
 /// that ride in a window follows what a window costs and not a guess. Replaces [`STEP_MS`] when a draft is attached (rows alone cannot
@@ -124,12 +128,68 @@ pub const DRAFT_ROUND_MS: &[(usize, f64)] = &[(1, 3.84), (2, 4.21), (3, 4.65), (
 /// budget is slightly optimistic about drafting at tens of thousands of tokens of context.
 pub const KV_MS_PER_TOKEN: f64 = 0.00012;
 
-/// The cost of a round with the DSpark draft, as the budget policies read it.
+/// One-stream verify step on Jetson AGX Orin (sm_87) by rows, measured warm on a 3.74 bpw target. It replaces the one-stream
+/// column of [`STEP_GRID`] on sm_87 only; the grid's other columns are not measured on sm_87 and keep their values.
+pub const SM87_ONE_STREAM_MS: &[(usize, f64)] = &[
+    (1, 23.65),
+    (2, 26.20),
+    (3, 28.75),
+    (4, 31.30),
+    (5, 33.85),
+    (6, 36.40),
+    (8, 41.50),
+    (10, 46.60),
+    (12, 51.70),
+    (14, 56.80),
+    (16, 61.90),
+];
+
+/// One stream's DSpark draft round on Jetson AGX Orin (sm_87), measured warm over five prompts (mean 8.5 ms). It replaces the
+/// one-stream entry of [`DRAFT_ROUND_MS`] on sm_87 only.
+pub const SM87_DRAFT_ONE_STREAM_MS: f64 = 8.5;
+
+/// The compute capability of Jetson AGX Orin.
+const SM87: (i32, i32) = (8, 7);
+
+/// The verify grid for a device of compute capability `sm`: [`STEP_GRID`] unless the device is sm_87, whose one-stream column
+/// is [`SM87_ONE_STREAM_MS`]. `None` (no device, or the capability could not be read) is the default grid.
+pub fn step_grid_for(sm: Option<(i32, i32)>) -> Vec<(usize, usize, f64)> {
+    let mut grid = STEP_GRID.to_vec();
+    if sm == Some(SM87) {
+        for row in grid.iter_mut().filter(|r| r.0 == 1) {
+            if let Some(&(_, ms)) = SM87_ONE_STREAM_MS.iter().find(|(rows, _)| *rows == row.1) {
+                row.2 = ms;
+            }
+        }
+    }
+    grid
+}
+
+/// The draft round by streams for a device of compute capability `sm`: [`DRAFT_ROUND_MS`] unless the device is sm_87. On sm_87 the
+/// one-stream entry is [`SM87_DRAFT_ONE_STREAM_MS`]; the entries for two or more streams are not measured there, so each is raised
+/// to at least the one-stream measurement, which keeps the table non-decreasing in streams.
+pub fn draft_round_ms_for(sm: Option<(i32, i32)>) -> Vec<(usize, f64)> {
+    let mut table = DRAFT_ROUND_MS.to_vec();
+    if sm == Some(SM87) {
+        for row in table.iter_mut() {
+            row.1 = if row.0 == 1 { SM87_DRAFT_ONE_STREAM_MS } else { row.1.max(SM87_DRAFT_ONE_STREAM_MS) };
+        }
+    }
+    table
+}
+
+/// The cost of a round with the DSpark draft, as the budget policies read it, on the default (GB10) tables.
 pub fn round_cost() -> RoundCost {
+    round_cost_for(None)
+}
+
+/// The cost of a round with the DSpark draft on a device of compute capability `sm` (see [`step_grid_for`] and
+/// [`draft_round_ms_for`]).
+pub fn round_cost_for(sm: Option<(i32, i32)>) -> RoundCost {
     RoundCost {
-        verify: StepCost::from_grid(STEP_GRID.to_vec()),
+        verify: StepCost::from_grid(step_grid_for(sm)),
         tree_verify: None,
-        draft: Some(DraftCost::new(DRAFT_ROUND_MS.to_vec(), vec![(1, 0.001), (128, 0.001)], 0.0).with_group(MAX_STREAMS)),
+        draft: Some(DraftCost::new(draft_round_ms_for(sm), vec![(1, 0.001), (128, 0.001)], 0.0).with_group(MAX_STREAMS)),
         kv_ms_per_token: KV_MS_PER_TOKEN,
         kv_pass_ms_per_token: 0.0,
         fixed_ms: 0.0,
@@ -249,7 +309,11 @@ pub fn engine_from(loaded: LoadedModel, o: &ServeOptions) -> Result<Engine<MiniC
         // the budget's page is the target's and the draft's: the pool's pages carry both
         let draft_page = plan.draft.as_ref().map_or(0, |d| memory::draft_page_bytes(&d.cfg));
         let arena = SnapshotArena::new_with_draft(&model_cfg, buf, cache, draft_page)?;
-        backend = backend.with_prefix_arena(arena, report.fingerprint.clone())?;
+        backend = if o.prefix_pool {
+            backend.with_pool_prefix_arena(arena, report.fingerprint.clone())?
+        } else {
+            backend.with_prefix_arena(arena, report.fingerprint.clone())?
+        };
         eprintln!(
             "rexl3 event=minicpm_prefix_cache entries={} pages={} arena_mib={:.1} pool_pages={}",
             cache.snapshot_slots,
@@ -259,7 +323,7 @@ pub fn engine_from(loaded: LoadedModel, o: &ServeOptions) -> Result<Engine<MiniC
         );
     }
     let mm = ModelMemory::from_profile(&profile, 0, 0);
-    let admission = plan.memory.admission(mm, slots, max_context).map_err(|e| ModelError::Config(e.to_string()))?;
+    let pools = plan.memory.pools(mm, slots, max_context).map_err(|e| ModelError::Config(e.to_string()))?;
     if let Some(slot) = &o.vision {
         publish_vision(o, slot, &profile, &plan, report.host_before.as_ref())?;
     }
@@ -273,13 +337,14 @@ pub fn engine_from(loaded: LoadedModel, o: &ServeOptions) -> Result<Engine<MiniC
         Box::new(|| Box::new(NoDrafts))
     };
     let max_drafts = if native { super::dspark::BLOCK } else { MAX_DRAFTS };
-    let engine = Engine::new(
+    let engine = gb_engine::EngineBuilder::new(
         backend,
-        admission,
+        pools,
         EngineConfig { max_rows: WINDOW_ROWS, max_drafts, cost: CostModel::from_table(STEP_MS.to_vec()), drafting },
         make,
-    );
-    // the engine runs the cache only when its backend offers one (`Backend::prefix_caps`), so this is a no-op without an arena
+    )
+    .build();
+    // the engine runs the cache only when its backend offers one (`Backend::prefix_store`), so this is a no-op without an arena
     let engine = engine.with_prefix_cache(minicpm_prefix_config(&|name| std::env::var(name).ok())?);
     if !native {
         return Ok(engine);
@@ -290,7 +355,7 @@ pub fn engine_from(loaded: LoadedModel, o: &ServeOptions) -> Result<Engine<MiniC
     let policy = crate::costs::budget_policy_from_env(BudgetPolicy::Scored)?;
     let learn = crate::costs::spec_learn_from_env()?;
     eprintln!("rexl3 event=spec_budget policy={} learn={learn} family=minicpmv4_7", format!("{policy:?}").to_lowercase());
-    Ok(engine.with_budget(policy, round_cost()).with_learning(learn))
+    Ok(engine.with_budget(policy, round_cost_for(gb_cuda::rt::compute_capability())).with_learning(learn))
 }
 
 /// Load the tower and publish it as the server's vision service (E5b). The plan priced it: its weights and workspace are compared with

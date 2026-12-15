@@ -11,3 +11,10 @@ license.workspace = true
 gb-sampling = { path = "../sampling" }
 gb-spec = { path = "../spec" }
 gb-sched = { path = "../sched" }
+
+[features]
+# `Engine::new`, which takes an admission that nothing ties to the backend's KV pool. For tests; a server uses `EngineBuilder`.
+testing = ["gb-sched/testing"]
+
+[dev-dependencies]
+gb-engine = { path = ".", features = ["testing"] }

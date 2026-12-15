@@ -83,6 +83,18 @@ pub trait NemotronRuntime {
     fn window_candidates_fused(&mut self, b: &RowBatch, count: usize) -> Result<Candidates, ModelError> {
         self.window_candidates(b, count)
     }
+    /// Row `row` of the last window's logits, widened to f32 (the sampling penalties' full-row read). Additive: refused by default.
+    fn window_row(&mut self, _row: usize) -> Result<Vec<f32>, ModelError> {
+        Err(ModelError::NotBuilt("this Nemotron runtime keeps no logits rows".into()))
+    }
+    /// The prompt rows the runtime keeps on the host for slots whose request reads full rows (`None`: it keeps none, and full rows
+    /// cannot be read: `Backend::full_rows`).
+    fn host_rows(&self) -> Option<&crate::full_row::HostRows> {
+        None
+    }
+    fn host_rows_mut(&mut self) -> Option<&mut crate::full_row::HostRows> {
+        None
+    }
     /// Whether [`NemotronRuntime::prefill_chunk_rows`] is built: the backend then puts the next slices of several waiting prompts through
     /// one forward (`Backend::prefill_slices`). Additive: a runtime that keeps the default is asked for one slice at a time.
     fn prefill_rows_supported(&self) -> bool {
@@ -151,6 +163,12 @@ pub trait NemotronRuntime {
     /// Snapshot slots no snapshot holds right now.
     fn free_snapshots(&self) -> usize {
         0
+    }
+
+    /// The KV pool's physical state for a pool-page prefix cache (`--prefix-cache pool`, `Backend::prefix_pool_room`); `None` for a runtime
+    /// whose pages are not a shared pool (and for every region cache).
+    fn kv_pool_room(&self) -> Option<gb_engine::PoolRoom> {
+        None
     }
 
     /// Snapshots `slot`'s state after exactly `len` tokens: the slot must be live with `len` tokens committed and nothing owed (a prefill
@@ -322,7 +340,7 @@ pub fn prefill_floor_secs_at(from: usize, to: usize, layers: usize, dense_tok_s:
 /// drafting and the round goes on (`SpecRuntime::propose`). The backend does no head work in `commit`: the runtime moves the tapped rows
 /// in its own `commit`.
 ///
-/// **The prefix cache** (M5, `docs/NEMOTRON_LONG_CONTEXT.md`): a backend built `with_prefix_cache` answers `prefix_caps`, `prefix_path` (the id of the
+/// **The prefix cache** (M5, `docs/NEMOTRON_LONG_CONTEXT.md`): a backend built `with_prefix_cache` answers `prefix_store`, `prefix_path` (the id of the
 /// arithmetic the prompt's rows run on by the position rule, `prefix::path_of`), `prefix_restore`, `prefix_release` and `prefill_slice_cuts` over the runtime's snapshot methods. A cut ends
 /// its slice (the grid after it is unchanged, `prefix::slice_end`) and the snapshot is taken after the slice; with no cuts `prefill_slice_cuts` is
 /// the slice `prefill_slice` runs (one routine). Without it the defaults mean "never cached".
@@ -354,6 +372,11 @@ pub struct NemotronBackend<M: NemotronRuntime = NemotronModel> {
     image_token: Option<u32>,
     /// The prefix cache's namespace and budget, when the backend has one (`with_prefix_cache`).
     prefix: Option<(u64, CacheBudget)>,
+    /// `--prefix-cache pool` (`with_pool_prefix_cache`): the entries keep the KV pool's idle pages, and the budget holds none of its own.
+    pool: bool,
+    /// The slot and logits rows of each request of the last `step`, in its order (`RowBatch::seq_rows`); recorded only while some
+    /// slot is watched.
+    last_rows: crate::full_row::StepRows,
 }
 
 impl NemotronBackend<NemotronModel> {
@@ -395,6 +418,8 @@ impl<M: NemotronRuntime> NemotronBackend<M> {
             slot_images: BTreeMap::new(),
             image_token: None,
             prefix: None,
+            pool: false,
+            last_rows: Vec::new(),
         })
     }
 
@@ -445,6 +470,16 @@ impl<M: NemotronRuntime> NemotronBackend<M> {
             return Err(ModelError::Config("the prefix cache needs a budget of at least one snapshot slot".into()));
         }
         self.prefix = Some((namespace, budget));
+        Ok(self)
+    }
+
+    /// [`NemotronBackend::with_prefix_cache`] for a pool-page cache (`--prefix-cache pool`): the budget holds no pages of its own
+    /// (`plan::plan_memory_pool_cached`), its entries keep idle pages of the KV pool, and the engine's room step evicts them for a live
+    /// sequence (`Backend::prefix_pool_room`). Refused before anything is allocated.
+    pub fn with_pool_prefix_cache(mut self, namespace: u64, budget: CacheBudget) -> Result<Self, ModelError> {
+        crate::kvtables::refuse_own_pages(&budget)?;
+        self = self.with_prefix_cache(namespace, budget)?;
+        self.pool = true;
         Ok(self)
     }
 
@@ -911,7 +946,43 @@ impl<M: NemotronRuntime> NemotronBackend<M> {
     }
 }
 
+impl<M: NemotronRuntime> NemotronBackend<M> {
+    /// Host copies of prompt rows made since the backend was built (zero while no slot is watched).
+    pub fn full_row_copies(&self) -> u64 {
+        self.m.host_rows().map_or(0, |h| h.copies())
+    }
+}
+
 impl<M: NemotronRuntime> Backend for NemotronBackend<M> {
+    fn full_rows(&self) -> gb_engine::FullRows {
+        if self.m.host_rows().is_some() {
+            gb_engine::FullRows::Readable
+        } else {
+            gb_engine::FullRows::Unsupported("nemotron_h_omni: this runtime keeps no logits rows")
+        }
+    }
+    fn watch_full_rows(&mut self, slot: usize, on: bool) {
+        if let Some(h) = self.m.host_rows_mut() {
+            h.watch(slot, on);
+        }
+    }
+    fn full_row(&mut self, at: gb_engine::RowAt) -> gb_engine::FullRow {
+        let got = match at {
+            gb_engine::RowAt::Step { req, row } => crate::full_row::step_row_at(&self.last_rows, self.m.host_rows(), req, row)
+                .and_then(|r| self.m.window_row(r).map_err(|e| e.to_string())),
+            gb_engine::RowAt::Prefill { slot } => match self.m.host_rows() {
+                Some(h) => h.get(slot, 0),
+                None => Err("this runtime keeps no logits rows".into()),
+            },
+        };
+        crate::full_row::answer("nemotron_h_omni", "nemotron_h_omni: this row is not held", at, got)
+    }
+    fn step_budget(&self) -> gb_engine::StepBudgetSource {
+        gb_engine::StepBudgetSource::BORROWED_GB10_QWEN
+    }
+    fn prefix_free_pages(&self) -> gb_engine::FreePages {
+        gb_engine::FreePages::NotReported("no page count yet; PR-B1a turns it on")
+    }
     fn score_rows_supported(&self) -> bool {
         self.m.row_records_supported()
     }
@@ -950,17 +1021,17 @@ impl<M: NemotronRuntime> Backend for NemotronBackend<M> {
 
     /// Slices are at most 64 rows, so a limit of 128 rows (the only one the engine asks for) is met without change; a smaller limit
     /// puts the slices on a finer grid, which the runtime's row invariance makes exact.
-    fn set_prefill_row_limit(&mut self, rows: Option<usize>) -> bool {
+    fn set_prefill_row_limit(&mut self, rows: Option<usize>) -> gb_engine::RowLimit {
         self.deadline_rows = rows.map(|r| r.max(1));
-        true
+        gb_engine::RowLimit::Applied
     }
 
     fn quiesce(&mut self) -> Result<(), String> {
         self.m.flush().map_err(|e| e.to_string())
     }
 
-    fn graph_counters(&self) -> Option<gb_engine::GraphCounters> {
-        self.m.graph_counters()
+    fn graph_counters(&self) -> gb_engine::GraphTelemetry {
+        gb_engine::GraphTelemetry::from_counters(self.m.graph_counters(), "the runtime keeps no graph cache at this boot")
     }
 
     /// [`prefill_floor_secs`] with the head's attention layer counted when the runtime has the head.
@@ -976,8 +1047,11 @@ impl<M: NemotronRuntime> Backend for NemotronBackend<M> {
     // ---- the prefix cache (`docs/NEMOTRON_LONG_CONTEXT.md`): the defaults of `Backend` mean "never cached", and so does a backend that was
     // not built `with_prefix_cache`.
 
-    fn prefix_caps(&self) -> Option<PrefixCaps> {
-        self.prefix.map(|(namespace, budget)| PrefixCaps { namespace, budget })
+    fn prefix_store(&self) -> gb_engine::PrefixStore {
+        gb_engine::PrefixStore::from_caps(
+            self.prefix.map(|(namespace, budget)| PrefixCaps { namespace, budget }),
+            "no prefix cache at this boot",
+        )
     }
 
     /// The arithmetic a prompt of `total` tokens runs on, by the position rule (`prefix::path_of`): the tree alone up to 8,192 tokens,
@@ -992,6 +1066,11 @@ impl<M: NemotronRuntime> Backend for NemotronBackend<M> {
         } else {
             0
         }
+    }
+    /// The room a pool-page cache needs from the KV pool. No `prefix_free_pages` override: a capture shares its slot's pages and a pool-page
+    /// cache holds none of its own, so the page-aware eviction stays off (as for GLM and Flash-Next).
+    fn prefix_pool_room(&self) -> Option<gb_engine::PoolRoom> {
+        (self.pool && self.prefix.is_some()).then(|| self.m.kv_pool_room()).flatten()
     }
 
     /// The sequence in `slot` starts over from `handle`: the slot is begun (its previous state and pages are dropped, the backend's own
@@ -1144,11 +1223,16 @@ impl<M: NemotronRuntime> Backend for NemotronBackend<M> {
 
     fn step(&mut self, reqs: &[RowRequest], candidates: usize) -> Vec<Vec<RowOutput>> {
         let nans = || reqs.iter().map(|r| r.tokens.iter().map(|_| nan_row(candidates)).collect()).collect();
+        self.last_rows.clear();
         if self.dead() {
             return nans();
         }
         if reqs.is_empty() {
             return Vec::new();
+        }
+        if self.m.host_rows().is_some_and(|h| h.any()) {
+            let b = RowBatch::from_requests(reqs);
+            self.last_rows = reqs.iter().enumerate().map(|(i, q)| (q.slot, b.seq_rows(i).collect())).collect();
         }
         let run = (|| -> Result<Vec<Vec<RowOutput>>, ModelError> {
             self.check_window(reqs, candidates)?;
@@ -1188,6 +1272,7 @@ impl<M: NemotronRuntime> Backend for NemotronBackend<M> {
                 rows
             }
             Err(e) => {
+                self.last_rows.clear();
                 // the rows are unusable and the state untouched: no window of this step is pending, and the engine decides the slots
                 for r in reqs {
                     self.windows.remove(&r.slot);
@@ -1230,6 +1315,10 @@ impl<M: NemotronRuntime> Backend for NemotronBackend<M> {
 
     fn release(&mut self, slot: usize) {
         self.drop_slot(slot);
+        // the slot's next request says for itself whether it reads full rows
+        if let Some(h) = self.m.host_rows_mut() {
+            h.watch(slot, false);
+        }
     }
 
     /// Drafts for the streams that may draft this round, with the head's confidence in each pick (`Proposal::conf`). One entry per

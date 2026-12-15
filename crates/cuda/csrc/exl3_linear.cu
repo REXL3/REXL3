@@ -222,11 +222,14 @@ __global__ void __launch_bounds__(128) rot_out_kernel(const float* __restrict__ 
 // both halves are in; with split K (SK > 1) a sweep writes its columns of the partials straight to Z.
 // (minBlocks = 1: left to itself ptxas caps a 128-thread block of the 2-pass kernel at 128 registers and the wide 3INST and MCG
 // trellises then spill a few bytes; asked for one block it uses what the decode needs.)
+// The decode kernel's block body: the 128-column tile `nb` of the K split `split` of one layer (the single kernel's block
+// (blockIdx.x, blockIdx.y); the grouped kernel's block mapped to its layer's tile). Every sum runs in its fixed order and there
+// are no atomics: a block's partials are its layer's whatever launch it came from.
 template <int K2, int CB, int WK, int NT, int H>
-__global__ void __launch_bounds__(WK * 32, 1) linear_kernel(
+__device__ __forceinline__ void linear_block(
     const half* __restrict__ xh, const uint32_t* __restrict__ T, long long stride_k, long long stride_nb,
     const half* __restrict__ svh, const half* __restrict__ bias, void* __restrict__ y, int y_dtype,
-    float* __restrict__ Z, int M, int K, int N, int SK, int ZM) {
+    float* __restrict__ Z, int M, int K, int N, int SK, int ZM, int nb, int split) {
     // ZM (lane E, the TP splits): write every split's fp32 partials to Z and finish nothing, also when SK == 1 (a rank's share of a
     // parent's K splits can be one split). The partials are the same sums the finishing paths use: the warp-order sum per split.
     constexpr int TW = tile_words<K2>();
@@ -239,7 +242,6 @@ __global__ void __launch_bounds__(WK * 32, 1) linear_kernel(
     const int RH = min(M, 8);                                 // rows of red a warp
     float* stage = red + WK * RH * RC;
 
-    const int nb = blockIdx.x, split = blockIdx.y;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int g = lane >> 2, t = lane & 3;
     const int per_warp = (K >> 4) / SK / WK;
@@ -412,6 +414,35 @@ __global__ void __launch_bounds__(WK * 32, 1) linear_kernel(
     }
 }
 
+template <int K2, int CB, int WK, int NT, int H>
+__global__ void __launch_bounds__(WK * 32, 1) linear_kernel(
+    const half* __restrict__ xh, const uint32_t* __restrict__ T, long long stride_k, long long stride_nb,
+    const half* __restrict__ svh, const half* __restrict__ bias, void* __restrict__ y, int y_dtype,
+    float* __restrict__ Z, int M, int K, int N, int SK, int ZM) {
+    linear_block<K2, CB, WK, NT, H>(xh, T, stride_k, stride_nb, svh, bias, y, y_dtype, Z, M, K, N, SK, ZM, blockIdx.x, blockIdx.y);
+}
+
+struct LinDesc { const half* xh; const uint32_t* T; const half* svh; const half* bias; void* y; float* Z; int N; };
+constexpr int kMaxGrouped = 8;
+struct LinGroup { int n; int M; int K; int SK; int ZM; int y_dtype; LinDesc d[kMaxGrouped]; };
+
+// n INDEPENDENT layers of one K, one plan (SK, WK), one width and one row count in one launch (Inkling-2-Mini's attention
+// projections): block x is a (layer, 128-column tile) pair, layer by layer in order, block y the K split; each block runs the
+// single kernel's block body on its layer's pointers, so the partials are the single launches' bit for bit. Five narrow layers
+// launched one at a time each fill a fraction of the card (32 of 82 SMs for 2304 x 1024); together they fill it.
+template <int K2, int CB, int WK, int NT, int H>
+__global__ void __launch_bounds__(WK * 32, 1) linear_grouped_kernel(LinGroup g) {
+    int layer = 0, nb = blockIdx.x;
+    while (layer + 1 < g.n && nb >= g.d[layer].N / 128) {
+        nb -= g.d[layer].N / 128;
+        ++layer;
+    }
+    const LinDesc& r = g.d[layer];
+    const long long tw = 8 * (K2 / 2);                   // the single launcher's strides: tiles of 4 * K2 words, 8 a row of 16
+    linear_block<K2, CB, WK, NT, H>(r.xh, r.T, (long long)(r.N / 16) * tw, 8LL * tw, r.svh, r.bias, r.y, g.y_dtype, r.Z, g.M,
+                                    g.K, r.N, g.SK, g.ZM, nb, blockIdx.y);
+}
+
 // W_q [K, N] fp16 from the trellis words (tile (kt, nt) at kt * stride_k + (nt / 8) * stride_nb): one warp per tile.
 template <int K2, int CB>
 __global__ void __launch_bounds__(32) unpack_kernel(const uint32_t* __restrict__ T, half* __restrict__ W, int N,
@@ -433,8 +464,13 @@ __global__ void __launch_bounds__(32) unpack_kernel(const uint32_t* __restrict__
 struct Plan { int sk, wk; };
 
 bool is_sm_89() { return gbx_cuda::compute_capability() == 809; }
+bool is_sm_87() { return gbx_cuda::compute_capability() == 807; }  // Jetson AGX Orin
 
 Plan plan_for(int k, int n) {
+    if (is_sm_87()) {
+        // Jetson AGX Orin (16 SMs): the 508 MB lm_head is faster with four warps.
+        if (k == 2048 && n == 248192) return {1, 4};
+    }
     const int blocks = 192, min_tiles = 8;
     const int kt = k / 16, nb = n / 128;
     if (is_sm_89()) {
@@ -611,18 +647,159 @@ int rotate_in_frag(const void* x, int x_dtype, const void* suh, void* xf, int m,
 
 bool dtype_ok(int d) { return d >= 0 && d <= 2; }
 
-// One cuBLAS handle per host thread, created on first use (the only allocation the library ever makes) and never
-// destroyed: destroying it at thread exit can run after the CUDA context is gone.
+// ---------------------------------------------------------------------------------------------------------------
+// n-batch of the chain's two rotation stages: n INDEPENDENT layers side by side in one launch, for a caller that runs several
+// layers of one K at once (Inkling-2-Mini's attention projections of a visit). blockIdx.z is the layer; a block does exactly what
+// the single-layer kernel does for its (layer, row, 128-block), so a layer's xh / y bits are its single launch's bits. The layers
+// share m and k (rot_in) or m (rot_out); a block past its layer's extent leaves after pdl_wait. The descriptors travel as kernel
+// parameters (no device copy): at most kMaxBatch layers.
+// ---------------------------------------------------------------------------------------------------------------
+constexpr int kMaxBatch = 8;
+struct RotInDesc { const void* x; const half* suh; half* xh; };
+struct RotOutDesc { const float* c; const half* svh; const half* bias; void* y; int n; int sk; };
+struct RotInBatch { int n; int k; RotInDesc d[kMaxBatch]; };
+struct RotOutBatch { int n; int m; RotOutDesc d[kMaxBatch]; };
+
+// rot_out_kernel's finish exactly as cicc compiles it from finish() for this toolchain (the single kernel's PTX, nvcc 13.0.88).
+// With a bias, sm_86, sm_89 and sm_90 round the first lane's `(v H) * svh` and then add the bias (the null test sits between
+// the two statements, so that lane is mul, mul, add) and contract the other three into fma; sm_120 and sm_121 hoist the test
+// and contract all four lanes into fma. Without a bias every lane is two multiplies on all five.
+// A kernel whose svh / bias come from a struct rather than __restrict__ kernel parameters compiles the same source to four
+// mul-mul-add lanes (no contraction), a one-ulp difference on a fraction of a biased layer's outputs, so the batch spells the
+// single kernel's arithmetic out with intrinsics instead of sharing finish(). The bit test in tests/exl3_split.rs is the guard
+// should the single kernel's codegen ever change.
+__device__ __forceinline__ void finish_like_single(float (&v)[4], int lane, const half* svh, const half* bias, int col) {
+    fwht128(v, lane);
+    if (bias) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+        constexpr int first_fma = 0;             // sm_120 / sm_121: every lane contracts
+#else
+        constexpr int first_fma = 1;             // sm_86 / sm_89 / sm_90: the first lane is mul, mul, add
+        v[0] = __fadd_rn(__fmul_rn(__fmul_rn(v[0], HAD_SCALE), __half2float(__ldg(svh + col))),
+                         __half2float(__ldg(bias + col)));
+#endif
+#pragma unroll
+        for (int j = first_fma; j < 4; ++j)
+            v[j] = __fmaf_rn(__fmul_rn(v[j], HAD_SCALE), __half2float(__ldg(svh + col + j)), __half2float(__ldg(bias + col + j)));
+    } else {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) v[j] = __fmul_rn(__fmul_rn(v[j], HAD_SCALE), __half2float(__ldg(svh + col + j)));
+    }
+}
+
+__global__ void __launch_bounds__(128) rot_in_n_kernel(RotInBatch b, int x_dtype) {
+    pdl_wait();
+    const int blk = blockIdx.y * 4 + (threadIdx.x >> 5), row = blockIdx.x, lane = threadIdx.x & 31;
+    if ((int)blockIdx.z >= b.n || blk * 128 >= b.k) return;
+    const RotInDesc r = b.d[blockIdx.z];
+    const int k = blk * 128 + 4 * lane;
+    float v[4], s[4];
+    load4(r.suh, F16, k, s);
+    load4(r.x, x_dtype, (size_t)row * b.k + k, v);
+    pdl_trigger();
+#pragma unroll
+    for (int j = 0; j < 4; ++j) v[j] *= s[j];
+    fwht128(v, lane);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) v[j] *= HAD_SCALE;
+    store4(r.xh, F16, (size_t)row * b.k + k, v);
+}
+
+__global__ void __launch_bounds__(128) rot_out_n_kernel(RotOutBatch b, int y_dtype) {
+    pdl_wait();                                  // c is the predecessor's output; first, early exits included
+    const int blk = blockIdx.y * 4 + (threadIdx.x >> 5), row = blockIdx.x, lane = threadIdx.x & 31;
+    if ((int)blockIdx.z >= b.n) return;
+    const RotOutDesc r = b.d[blockIdx.z];
+    if (blk * 128 >= r.n) return;
+    const int col = blk * 128 + 4 * lane;
+    const size_t at = (size_t)row * r.n + col;
+    float4 s = __ldcg(reinterpret_cast<const float4*>(r.c + at));
+    for (int q0 = 1; q0 < r.sk; q0 += 8) {       // a chunk's loads are issued together, the adds stay in order
+        float4 u[8];
+#pragma unroll
+        for (int d = 0; d < 8; ++d)
+            if (q0 + d < r.sk) u[d] = __ldcg(reinterpret_cast<const float4*>(r.c + (size_t)(q0 + d) * b.m * r.n + at));
+#pragma unroll
+        for (int d = 0; d < 8; ++d)
+            if (q0 + d < r.sk) { s.x += u[d].x; s.y += u[d].y; s.z += u[d].z; s.w += u[d].w; }
+    }
+    pdl_trigger();
+    float v[4] = {s.x, s.y, s.z, s.w};
+    finish_like_single(v, lane, r.svh, r.bias, col);
+    store4(r.y, y_dtype, at, v);
+}
+
+// n independent rot_in of one k in one launch: xh[i] [m, k] fp16 = (x[i] * suh[i]) H / sqrt(128), the plain (1..16-row) form;
+// bit for bit n calls of gb_exl3_rotate_in.
+GB_EXPORT int gb_exl3_rotate_in_n(const void* const* x, int x_dtype, const void* const* suh, void* const* xh, int n, int m, int k,
+                                  void* stream) {
+    if (n < 1 || n > kMaxBatch || m < 1 || m > 16 || k <= 0 || k % 128 || !dtype_ok(x_dtype)) return (int)cudaErrorInvalidValue;
+    RotInBatch b;
+    b.n = n;
+    b.k = k;
+    for (int i = 0; i < n; ++i) {
+        if (!x[i] || !suh[i] || !xh[i]) return (int)cudaErrorInvalidValue;
+        b.d[i] = RotInDesc{x[i], (const half*)suh[i], (half*)xh[i]};
+    }
+    const dim3 grid((unsigned)m, (unsigned)((k / 128 + 3) / 4), (unsigned)n);
+    return launch_k(pdl_exl3(), rot_in_n_kernel, grid, dim3(128), 0, gb_stream(stream), b, x_dtype);
+}
+
+// n independent finishes in one launch: y[i] [m, n_i] = (the q = 0 .. sk_i - 1 partials c[i][q] [m, n_i] added in order) H /
+// sqrt(128) * svh[i] + bias[i] (bias may be null per layer): gb_exl3_rotate_out_sk's arithmetic per layer.
+GB_EXPORT int gb_exl3_rotate_out_sk_n(const void* const* c, const void* const* svh, const void* const* bias, void* const* y,
+                                      const int* ns, const int* sks, int n, int m, int y_dtype, void* stream) {
+    if (n < 1 || n > kMaxBatch || m < 1 || !dtype_ok(y_dtype) || !ns || !sks) return (int)cudaErrorInvalidValue;
+    RotOutBatch b;
+    b.n = n;
+    b.m = m;
+    int nmax = 0;
+    for (int i = 0; i < n; ++i) {
+        if (!c[i] || !svh[i] || !y[i] || ns[i] <= 0 || ns[i] % 128 || sks[i] < 1 || sks[i] > 64)
+            return (int)cudaErrorInvalidValue;
+        b.d[i] = RotOutDesc{(const float*)c[i], (const half*)svh[i], (const half*)bias[i], y[i], ns[i], sks[i]};
+        nmax = ns[i] > nmax ? ns[i] : nmax;
+    }
+    const dim3 grid((unsigned)m, (unsigned)((nmax / 128 + 3) / 4), (unsigned)n);
+    return launch_k(pdl_exl3(), rot_out_n_kernel, grid, dim3(128), 0, gb_stream(stream), b, y_dtype);
+}
+
+// One cuBLAS handle and one cublasLt handle per host thread, created on first use and destroyed when the thread exits.
+// Pool threads come and go, and a handle that is never destroyed keeps its library resources for the life of the
+// process. A thread-local destructor can run after the CUDA runtime has been unloaded at process exit, and a handle
+// must not be touched then, so each destructor destroys only while cudaGetDevice still answers: it returns
+// cudaErrorCudartUnloading once the runtime is gone.
+bool cuda_runtime_alive() {
+    int dev = 0;
+    return cudaGetDevice(&dev) == cudaSuccess;
+}
+
+struct ThreadCublasHandle {
+    cublasHandle_t h = nullptr;
+    ~ThreadCublasHandle() {
+        if (h && cuda_runtime_alive()) cublasDestroy(h);
+        h = nullptr;
+    }
+};
+
+struct ThreadCublasLtHandle {
+    cublasLtHandle_t h = nullptr;
+    ~ThreadCublasLtHandle() {
+        if (h && cuda_runtime_alive()) cublasLtDestroy(h);
+        h = nullptr;
+    }
+};
+
 cublasHandle_t cublas_handle() {
-    static thread_local cublasHandle_t h = nullptr;
-    if (!h && cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) h = nullptr;
-    return h;
+    static thread_local ThreadCublasHandle t;
+    if (!t.h && cublasCreate(&t.h) != CUBLAS_STATUS_SUCCESS) t.h = nullptr;
+    return t.h;
 }
 
 cublasLtHandle_t lt_handle() {
-    static thread_local cublasLtHandle_t h = nullptr;
-    if (!h && cublasLtCreate(&h) != CUBLAS_STATUS_SUCCESS) h = nullptr;
-    return h;
+    static thread_local ThreadCublasLtHandle t;
+    if (!t.h && cublasLtCreate(&t.h) != CUBLAS_STATUS_SUCCESS) t.h = nullptr;
+    return t.h;
 }
 
 // The pinned prefill GEMM. cublasGemmEx picks its kernel per call from (M, N, K): above 16 rows the picks agree to the
@@ -671,9 +848,12 @@ bool has_algo_67() {
 }
 
 bool use_ada_prefill_pin() {
+    // Jetson AGX Orin (sm_87): algo 21 is pinned directly, without probing for algo 67 first.
+    if (is_sm_87()) return true;
     const int major = gbx_cuda::compute_capability_major();
-    // Algo 21 is qualified only as the pre-Hopper fallback. On sm_90+ (including GB10), or when the capability
-    // cannot be established, keep algo 67 selected so LtProblem::init fails with cudaErrorNotSupported if it is absent.
+    // Algo 21 is qualified only as the pre-Hopper fallback. Other pre-Hopper devices keep the default dispatch: algo 21 only
+    // when cublasLt lacks algo 67. On sm_90+ (including GB10), or when the capability cannot be established, keep algo 67
+    // selected so LtProblem::init fails with cudaErrorNotSupported if it is absent.
     return major >= 0 && major < 9 && !has_algo_67();
 }
 
@@ -824,6 +1004,35 @@ GB_EXPORT size_t gb_exl3_linear_ex_workspace_bytes(int m, int k, int n, int sk, 
     return b;
 }
 
+// gb_exl3_linear_ex and gb_exl3_linear_ex_pre: rotate = whether this call rotates x into the workspace (false: xh is there
+// already, the caller's gb_exl3_rotate_in_n).
+static int linear_ex_impl(const void* x, int x_dtype, const void* trellis, int stride_n, const void* suh, const void* svh,
+                          const void* bias, void* y, int y_dtype, int m, int k, int n, int bits, int codebook, int sk, int wk,
+                          void* z, void* workspace, size_t workspace_bytes, cudaStream_t st, bool rotate) {
+    if (m < 1 || m > kMaxRows || !shape_ok(k, n, bits, codebook) || !dtype_ok(y_dtype) || !trellis || !svh || (!y && !z) ||
+        !workspace || stride_n < n || stride_n % 128 || (rotate && (!dtype_ok(x_dtype) || !x || !suh)))
+        return (int)cudaErrorInvalidValue;
+    const Plan p = (sk == 0 && wk == 0) ? plan_for(k, n) : Plan{sk, wk};
+    if (!plan_ok(k, p.sk, p.wk)) return (int)cudaErrorInvalidValue;
+    if (workspace_bytes < gb_exl3_linear_ex_workspace_bytes(m, k, n, p.sk, z != nullptr)) return (int)cudaErrorInvalidValue;
+    char* ws = static_cast<char*>(workspace);
+    half* xh = reinterpret_cast<half*>(ws);
+    float* Z = z ? static_cast<float*>(z) : (p.sk > 1 ? reinterpret_cast<float*>(ws + xf_bytes(m, k)) : nullptr);
+    if (rotate) {
+        const int rc = group_tiles(m) >= 2 ? rotate_in_frag(x, x_dtype, suh, xh, m, k, st, pdl_exl3())
+                                           : rotate_in(x, x_dtype, suh, xh, m, k, st, pdl_exl3());
+        if (rc) return rc;
+    } else if (group_tiles(m) >= 2) {
+        return (int)cudaErrorInvalidValue;
+    }
+    const int tw = 8 * bits;
+    LinArgs a{xh, static_cast<const uint32_t*>(trellis), (long long)(stride_n / 16) * tw, 8LL * tw, (const half*)svh,
+              (const half*)bias, y, y_dtype, Z, m, k, n, p};
+    a.zmode = z != nullptr;
+    a.pdl = pdl_exl3();
+    return dispatch_linear(bits, codebook, a, st);
+}
+
 // y [m, n] (or the partials z) of an EXL3 layer on x [m, k], 1 <= m <= 128, with the plan (sk, wk) (0, 0: plan_for(k, n), the plain
 // layer). stride_n: N of the trellis rows (n for a layer stored whole; a column strip of a wider parent read in place passes the parent's
 // N, with trellis, svh and bias pointing at the strip's first 128-column block). z: when not null, the sk fp32 partials go to z[s][m][n]
@@ -832,24 +1041,60 @@ GB_EXPORT size_t gb_exl3_linear_ex_workspace_bytes(int m, int k, int n, int sk, 
 GB_EXPORT int gb_exl3_linear_ex(const void* x, int x_dtype, const void* trellis, int stride_n, const void* suh, const void* svh,
                                 const void* bias, void* y, int y_dtype, int m, int k, int n, int bits, int codebook, int sk, int wk,
                                 void* z, void* workspace, size_t workspace_bytes, void* stream) {
-    if (m < 1 || m > kMaxRows || !shape_ok(k, n, bits, codebook) || !dtype_ok(x_dtype) || !dtype_ok(y_dtype) || !x || !trellis ||
-        !suh || !svh || (!y && !z) || !workspace || stride_n < n || stride_n % 128)
+    return linear_ex_impl(x, x_dtype, trellis, stride_n, suh, svh, bias, y, y_dtype, m, k, n, bits, codebook, sk, wk, z, workspace,
+                          workspace_bytes, gb_stream(stream), true);
+}
+
+// gb_exl3_linear_ex on an input the caller rotated already: xh [m, k] fp16 sits in the workspace's first bytes (gb_exl3_rotate_in_n
+// writes it there for a batch), the plain 1..16-row form only (above 16 rows the decode kernel reads rot_in_frag's order, which
+// the batch does not write; refused). The same kernel, plan and partials as gb_exl3_linear_ex on the same trellis and svh, so the
+// same bits; the rest of the contract is gb_exl3_linear_ex's (z: the partials, nothing finished; null: finished into y).
+GB_EXPORT int gb_exl3_linear_ex_pre(const void* trellis, int stride_n, const void* svh, const void* bias, void* y, int y_dtype,
+                                    int m, int k, int n, int bits, int codebook, int sk, int wk, void* z, void* workspace,
+                                    size_t workspace_bytes, void* stream) {
+    return linear_ex_impl(nullptr, 0, trellis, stride_n, nullptr, svh, bias, y, y_dtype, m, k, n, bits, codebook, sk, wk, z,
+                          workspace, workspace_bytes, gb_stream(stream), false);
+}
+
+// n independent layers of one K, one plan (sk, wk) and one width, 1 <= m <= 16, in ONE launch of the decode kernel's blocks
+// (linear_grouped_kernel): xh[i] [m, K] fp16 rotated already (the batch's gb_exl3_rotate_in_n), the partials to z[i] [sk][m][n_i],
+// nothing finished (gb_exl3_rotate_out_sk_n finishes them). Every layer's plan must be (sk, wk) (its own, so the block body
+// reduces as its single launch would); anything else, or m above 16, is refused. Same bits as n calls of gb_exl3_linear_ex_pre.
+GB_EXPORT int gb_exl3_linear_grouped_pre(const void* const* xh, const void* const* trellis, const int* ns, const void* const* svh,
+                                         const void* const* bias, void* const* y, void* const* z, int n, int m, int k, int bits,
+                                         int codebook, int sk, int wk, int y_dtype, void* stream) {
+    if (n < 1 || n > kMaxGrouped || m < 1 || m > 16 || group_tiles(m) >= 2 || !shape_ok(k, 128, bits, codebook) || !dtype_ok(y_dtype) ||
+        !ns || !plan_ok(k, sk, wk))
         return (int)cudaErrorInvalidValue;
-    const Plan p = (sk == 0 && wk == 0) ? plan_for(k, n) : Plan{sk, wk};
-    if (!plan_ok(k, p.sk, p.wk)) return (int)cudaErrorInvalidValue;
-    if (workspace_bytes < gb_exl3_linear_ex_workspace_bytes(m, k, n, p.sk, z != nullptr)) return (int)cudaErrorInvalidValue;
+    LinGroup g;
+    g.n = n;
+    g.M = m;
+    g.K = k;
+    g.SK = sk;
+    g.ZM = 1;
+    g.y_dtype = y_dtype;
+    int tiles = 0;
+    for (int i = 0; i < n; ++i) {
+        if (!xh[i] || !trellis[i] || !svh[i] || !y[i] || !z[i] || ns[i] <= 0 || ns[i] % 128 || !shape_ok(k, ns[i], bits, codebook))
+            return (int)cudaErrorInvalidValue;
+        const Plan p = plan_for(k, ns[i]);
+        if (p.sk != sk || p.wk != wk) return (int)cudaErrorInvalidValue;
+        g.d[i] = LinDesc{(const half*)xh[i], (const uint32_t*)trellis[i], (const half*)svh[i], (const half*)bias[i], y[i], (float*)z[i],
+                         ns[i]};
+        tiles += ns[i] / 128;
+    }
+    const dim3 grid((unsigned)tiles, (unsigned)sk);
+    const int rh = m < 8 ? m : 8;
+    const size_t smem = (size_t)wk * rh * 128 * sizeof(float);   // launch_linear_nt's red for NT = 1, H = 1 (no stage under ZM)
     cudaStream_t st = gb_stream(stream);
-    char* ws = static_cast<char*>(workspace);
-    half* xh = reinterpret_cast<half*>(ws);
-    float* Z = z ? static_cast<float*>(z) : (p.sk > 1 ? reinterpret_cast<float*>(ws + xf_bytes(m, k)) : nullptr);
-    int rc = group_tiles(m) >= 2 ? rotate_in_frag(x, x_dtype, suh, xh, m, k, st, pdl_exl3()) : rotate_in(x, x_dtype, suh, xh, m, k, st, pdl_exl3());
-    if (rc) return rc;
-    const int tw = 8 * bits;
-    LinArgs a{xh, static_cast<const uint32_t*>(trellis), (long long)(stride_n / 16) * tw, 8LL * tw, (const half*)svh,
-              (const half*)bias, y, y_dtype, Z, m, k, n, p};
-    a.zmode = z != nullptr;
-    a.pdl = pdl_exl3();
-    return dispatch_linear(bits, codebook, a, st);
+#define GB_G(K2_, CB_)                                                                                                    \
+    if (2 * bits == K2_ && codebook == CB_) {                                                                             \
+        if (wk == 4) return launch_k(pdl_exl3(), linear_grouped_kernel<K2_, CB_, 4, 1, 1>, grid, dim3(128), smem, st, g); \
+        return launch_k(pdl_exl3(), linear_grouped_kernel<K2_, CB_, 8, 1, 1>, grid, dim3(256), smem, st, g);              \
+    }
+    GB_EXL3_FOR_ALL(GB_G)
+#undef GB_G
+    return (int)cudaErrorInvalidValue;
 }
 
 // y [m, n] = (c H / sqrt(128)) * svh + bias from sk fp32 partials c [sk][m][n] added in split order (the decode path's second kernel):
@@ -943,6 +1188,8 @@ GB_EXPORT int gb_exl3_prefill(const void* x, int x_dtype, const void* trellis, c
 
 // Human-readable identity of the pinned algorithm (a static string).
 GB_EXPORT const char* gb_exl3_prefill_pin_name() { return use_ada_prefill_pin() ? kPinAdaName : kPinName; }
+// 1 when cublasLt exposes algo 67 on the current device, else 0: the probe behind the default pre-Hopper dispatch. Test hook.
+GB_EXPORT int gb_exl3_prefill_algo67_available() { return has_algo_67() ? 1 : 0; }
 
 // The pinned algorithm's tile, stage count and custom option for a K x N layer (the cublasLt ids of pin_for): what the sweeps
 // (tests, tools) report and assert per shape. 0, or an error for a shape the pinned path does not take.
@@ -958,8 +1205,8 @@ GB_EXPORT int gb_exl3_prefill_pin_for(int k, int n, unsigned* tile, unsigned* st
 // The decode path's plan of a K x N layer: K splits and warps a block. The shape's alone (never the number of rows), so a layer
 // keeps one reduction order for every window width; the sweeps assert it per shape.
 // Test hook: which kernel families the GLM decode path launches with the programmatic-dependent-launch attribute (pdl.cuh): bit 1 the EXL3
-// chain (rot_in, the linear kernel, rot_out), bit 2 mHC, bit 4 the routed MoE chain; 7 all, 0 none (the default; REXL3_GLM_PDL sets it at
-// start). The bits do not depend on it; only the speed.
+// chain (rot_in, the linear kernel, rot_out), bit 2 mHC, bit 4 the routed MoE chain; 7 all, 0 none (the library default; the Flash-Next
+// loader sets 7 for Qwen4-35B-A3B and 0 for Flash-Next, and REXL3_GLM_PDL overrides at start). The bits do not depend on it; only the speed.
 GB_EXPORT int gb_pdl_set_mask(int mask) {
     gbp_pdl::g_mask = mask & gbp_pdl::kAll;
     return 0;

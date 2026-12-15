@@ -52,15 +52,16 @@ use super::spec::{SpecAsk, SpecProposal, SpecRig};
 use super::state::{GdnPools, ModelState};
 use crate::error::ModelError;
 use crate::forward::{Candidates, Mode, PrefillPath, SpliceOp};
+use crate::graph_cache::{GraphLru, GRAPH_CACHE_CAP};
 use crate::kvtables::{KvTables, BLOCK_TOKENS};
 use crate::rows::RowBatch;
 use gb_cuda::attention::{self, BlockTable, PagedKv, RowIndex};
 use gb_cuda::exl3_linear::{Dtype, Exl3Weights, MAX_DECODE_ROWS};
 use gb_cuda::gdn::{self, Batch, PreInputs, PreWeights, Record};
 use gb_cuda::glue::AttnPrepCfg;
-use gb_cuda::graph::{CaptureError, Graph};
+use gb_cuda::graph::{is_sticky, CaptureError, Graph};
 use gb_cuda::{fmoe, fn_moe, glue, logprob, DevBuf, Stream};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// Rows of the widest decode / verify window (four streams of 16 rows).
@@ -389,6 +390,13 @@ fn g_topk_valid(
     Ok(())
 }
 
+/// How the head's rows sit in the logits buffer: fp16 or bf16 (`logits_f16`), `stride` wide (the padded head), the first `vocab`
+/// columns the vocabulary.
+pub fn head_layout(logits_f16: bool, stride: usize, vocab: usize) -> crate::full_row::RowLayout {
+    use crate::full_row::{RowDtype, RowLayout};
+    RowLayout { dtype: if logits_f16 { RowDtype::F16 } else { RowDtype::Bf16 }, stride, valid: vocab }
+}
+
 pub struct MiniCpmModel {
     pub cfg: MiniCpmConfig,
     pub opts: ModelOptions,
@@ -450,6 +458,9 @@ pub struct MiniCpmModel {
     win_qkv: Vec<DevBuf>,
     recs: Vec<Record>,
     logits: DevBuf,
+    /// The finished prompt's last logits row of each slot whose request reads full rows, on the host: a burst's prompts are
+    /// sampled after the call that ran all their heads, each of which wrote row 0 of `logits`.
+    pub prompt_rows: crate::full_row::HostRows,
     /// Whether the head writes fp16 logits (else bf16): the top-k kernel and every consumer follow.
     logits_f16: bool,
     topk_ws: DevBuf,
@@ -469,7 +480,7 @@ pub struct MiniCpmModel {
     last_window: Option<RowBatch>,
     pending: BTreeMap<usize, usize>,
     /// Replayable windows, and the context the grid of the one being run covers.
-    graphs: HashMap<WindowKey, Graph>,
+    graphs: GraphLru<WindowKey, Graph>,
     attn_ctx: Option<usize>,
     use_graphs: bool,
     /// A page table change made outside a forward that the device table has not seen yet.
@@ -626,6 +637,7 @@ impl MiniCpmModel {
             win_qkv,
             recs,
             logits: DevBuf::zeroed(WINDOW_ROWS * stride * 2)?,
+            prompt_rows: crate::full_row::HostRows::new(opts.slots, head_layout(logits_f16, stride, vocab)),
             topk_ws: DevBuf::zeroed(topk_ws_bytes)?,
             logits_f16,
             topk_ids: DevBuf::zeroed(WINDOW_ROWS * MAX_CANDIDATES * 4)?,
@@ -638,7 +650,7 @@ impl MiniCpmModel {
             last_rows: 0,
             last_window: None,
             pending: BTreeMap::new(),
-            graphs: HashMap::new(),
+            graphs: GraphLru::new(GRAPH_CACHE_CAP),
             attn_ctx: None,
             use_graphs: env_on("REXL3_GRAPHS"),
             table_dirty: false,
@@ -805,6 +817,11 @@ impl MiniCpmModel {
         self.graphs.len()
     }
 
+    /// What the window graph cache has done: replays, captures, evictions (the engine's `GraphCounters`).
+    pub fn graph_counters(&self) -> gb_engine::GraphCounters {
+        self.graphs.graph_counters()
+    }
+
     /// Forget every captured window graph (the stream is drained first).
     pub fn clear_graphs(&mut self) -> Result<(), ModelError> {
         self.stream.sync()?;
@@ -837,6 +854,7 @@ impl MiniCpmModel {
         }
         self.flush()?;
         self.pending.remove(&slot);
+        self.prompt_rows.forget(slot);
         self.last_rows = 0;
         self.rope_delta[slot] = 0;
         self.pools.reset_slot(slot, &self.stream)?;
@@ -852,6 +870,7 @@ impl MiniCpmModel {
     /// End the sequence in `slot` and give back its pages.
     pub fn end_slot(&mut self, slot: usize) {
         self.pending.remove(&slot);
+        self.prompt_rows.forget(slot);
         if slot < self.opts.slots {
             if let Some(sp) = self.spec.as_mut() {
                 sp.end_slot(slot);
@@ -926,7 +945,25 @@ impl MiniCpmModel {
         self.forward(b, Mode::Prefill(path), splice)?;
         self.last_rows = b.rows;
         let Some(count) = want else { return Ok(None) };
-        self.candidates_of_last_row(b.rows, count)
+        let c = self.candidates_of_last_row(b.rows, count)?;
+        // the prompt's last row, kept past the heads of the burst's later prompts (row 0 of `logits`, which the top-k just read)
+        self.prompt_rows.keep(b.seq_slot[0] as usize, 0, &self.logits, 0, &self.stream)?;
+        Ok(c)
+    }
+
+    /// Row `row` of the last window's head output (`window_candidates`), widened to f32 over the real vocabulary: the values its
+    /// top-k read. Valid until the next call that runs the head.
+    pub fn window_row(&mut self, row: usize) -> Result<Vec<f32>, ModelError> {
+        if row >= WINDOW_ROWS {
+            return Err(ModelError::Request(format!("logits row {row} of a window of at most {WINDOW_ROWS} rows")));
+        }
+        self.stream.sync()?;
+        Ok(crate::full_row::read_row(&self.logits, row, self.head_layout())?)
+    }
+
+    /// How the head's rows sit in `logits`.
+    fn head_layout(&self) -> crate::full_row::RowLayout {
+        head_layout(self.logits_f16, self.logits_stride(), self.vocab_size())
     }
 
     /// A decode / verify window over one or more sequences: candidates for every row. The window's recurrent state is committed by
@@ -1709,7 +1746,7 @@ impl MiniCpmModel {
         }
         self.attn_ctx = Some(key.grid.ctx());
         let r = if self.use_graphs && !self.capture && self.prof.is_none() {
-            let mut map = std::mem::take(&mut self.graphs);
+            let mut map = self.graphs.take();
             let r = self.capture_and_launch(&mut map, key, body);
             self.graphs = map;
             r
@@ -1724,14 +1761,14 @@ impl MiniCpmModel {
     #[allow(clippy::map_entry)]
     fn capture_and_launch(
         &mut self,
-        map: &mut HashMap<WindowKey, Graph>,
+        map: &mut GraphLru<WindowKey, Graph>,
         key: WindowKey,
         body: impl Fn(&mut Self) -> Result<(), ModelError>,
     ) -> Result<(), ModelError> {
-        if !map.contains_key(&key) {
+        if map.get(&key).is_none() {
             let cap = match Graph::begin(&self.stream) {
                 Ok(c) => c,
-                Err(e) if e.is_fatal() => return Err(ModelError::Cuda(e)),
+                Err(e) if begin_refusal_is_fatal(&e) => return Err(ModelError::Cuda(e)),
                 Err(e) => {
                     eprintln!("rexl3 level=warn graph capture refused ({e}): running MiniCPM-V-4.7 windows eagerly");
                     self.use_graphs = false;
@@ -1741,6 +1778,8 @@ impl MiniCpmModel {
             let ran = body(self);
             match cap.finish(ran) {
                 Ok(g) => {
+                    // the victims' launches are done before they are destroyed: `make_room` waits for the stream first
+                    map.make_room(|| self.stream.sync()).map_err(ModelError::Cuda)?;
                     map.insert(key, g);
                 }
                 Err(CaptureError::Closure(e)) => return Err(e),
@@ -1754,9 +1793,16 @@ impl MiniCpmModel {
                 }
             }
         }
-        map[&key].launch(&self.stream)?;
+        map.peek(&key).expect("a graph resident after its capture").launch(&self.stream)?;
         Ok(())
     }
+}
+
+/// Whether a refused `Graph::begin` must stop the process: only a sticky device fault does. The capture's own refusals (the 900-series)
+/// and the other non-sticky codes run the window eagerly, as the finish path does (`CaptureError::fatal`). `CudaError::is_fatal` is
+/// wrong here: it fails closed on every code outside its retryable list, so it would call a 900-series refusal fatal.
+pub fn begin_refusal_is_fatal(e: &gb_cuda::CudaError) -> bool {
+    is_sticky(e.0)
 }
 
 #[cfg(test)]

@@ -362,6 +362,24 @@ fn the_wider_the_chunk_the_less_memory_is_left_for_the_pool_and_the_cache() {
     assert!(reserve(4096) - reserve(1024) > 5 * GIB / 2, "4,096 rows cost over 2.5 GiB more than 1,024");
 }
 
+/// The real profile's scratch at the five chunk sizes the stand-in table is measured at (`Measured::SCRATCH` in
+/// `bailing_moe_v3::engine`), pinned on a CUDA build. The fmoe route spill (#530) put 13,824 B of spill into the window workspace at
+/// every chunk: a change to the scratch moves these pins and the stand-in table together.
+#[test]
+fn the_real_profile_scratch_at_the_measured_chunks_is_pinned() {
+    if !gb_cuda::rt::kernels_built() {
+        eprintln!("not run: this build has no CUDA kernels");
+        return;
+    }
+    let c = cfg();
+    let base = MemoryOptions { mtp: true, ..MemoryOptions::serving_defaults() };
+    let pinned = [(128, 353_129_732), (512, 733_055_492), (1024, 1_239_623_940), (2048, 2_252_760_836), (4096, 4_279_034_628)];
+    for (rows, bytes) in pinned {
+        let scratch = profile_at(&c, &base, rows).unwrap().1.scratch_bytes();
+        assert_eq!(scratch, bytes, "scratch at {rows} rows");
+    }
+}
+
 const SPILL_META: SpillMeta =
     SpillMeta { namespace: 7, len_tokens: 512, n_pages: 1, n_kda_layers: 1, mtp: false, n_mla_caches: 1, page_block_bytes: 64 };
 

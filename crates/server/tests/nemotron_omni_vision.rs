@@ -462,6 +462,7 @@ fn http_server(with_vision: bool) -> (common::Server, Seen) {
             pp: Arc::new(NemotronPreprocessing::default()),
             gate: PreparationGate::new(Default::default()).unwrap(),
             ingress: HttpsIngress::new(IngressPolicy::default()).unwrap(),
+            cache: Default::default(),
         }
     });
     let s = start(Opts { dir: Some(model_dir()), vision, ..Default::default() });

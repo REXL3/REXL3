@@ -23,20 +23,26 @@ use std::path::Path;
 /// The slot bookkeeping of a draft context and the first prompt row it absorbs: the same host logic as GLM's (no device state).
 pub use crate::families::glm::dflash::{ctx_from, CtxBook, WINDOW};
 
-/// The trunk layers the draft taps (its config's `dflash_config.target_layer_ids`), in the order the fc reads them.
+/// The trunk layers the Flash-Next draft taps (its config's `dflash_config.target_layer_ids`), in the order the fc reads them. Another
+/// member of the recipe taps its own geometry's layers ([`tap_of_in`]).
 pub const TAP_LAYERS: [usize; TAPS] = DraftGeom::FLASH_NEXT.tap_layers;
 
-/// Which tap column the output of trunk layer `layer` goes to, if any.
+/// Which tap column the output of trunk layer `layer` goes to at Flash-Next's taps, if any.
 pub fn tap_of(layer: usize) -> Option<usize> {
-    TAP_LAYERS.iter().position(|&l| l == layer)
+    tap_of_in(&DraftGeom::FLASH_NEXT, layer)
+}
+
+/// Which tap column of a draft of `geom` the output of trunk layer `layer` goes to, if any.
+pub fn tap_of_in(geom: &DraftGeom, layer: usize) -> Option<usize> {
+    geom.tap_layers.iter().position(|&l| l == layer)
 }
 
 /// The structural check of the draft in `dir` for a Flash-Next target of `cfg` ([`crate::draft::check_draft_pack`]): its fingerprint and
 /// geometry, or every mismatch by name.
 pub fn check_dir(dir: &Path, cfg: &FlashNextConfig) -> Result<DraftCheck, ModelError> {
-    let expect = DraftExpect { hidden: cfg.hidden, vocab: cfg.vocab, tap_layers: TAP_LAYERS, target_layers: cfg.layers };
-    crate::draft::check_draft_pack(dir, &DraftGeom::FLASH_NEXT, &expect)
-        .map_err(|e| ModelError::Config(format!("{}: {e}", dir.display())))
+    let geom = cfg.member.draft_geom();
+    let expect = DraftExpect { hidden: cfg.hidden, vocab: cfg.vocab, tap_layers: geom.tap_layers, target_layers: cfg.layers };
+    crate::draft::check_draft_pack(dir, geom, &expect).map_err(|e| ModelError::Config(format!("{}: {e}", dir.display())))
 }
 
 #[cfg(test)]

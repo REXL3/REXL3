@@ -88,6 +88,11 @@ impl ModelFamily for NemotronOmniFamily {
     fn prefix_cache(&self) -> bool {
         <NemotronModel as backend::NemotronRuntime>::snapshots_supported()
     }
+    /// `--prefix-cache pool` (`engine::plan_serving_with_cache`, `NemotronBackend::with_pool_prefix_cache`): the cache keeps its entries in
+    /// the KV pool's idle pages and plans no pages of its own, at any slot count (`plan::plan_memory_pool_cached`).
+    fn prefix_cache_in_pool(&self) -> bool {
+        true
+    }
     fn probe(&self, dir: &Path) -> Result<FamilyPlan, FamilyError> {
         let root = read_config(dir)?;
         let cfg = OmniConfig::from_json(&root).map_err(FamilyError::Config)?;
@@ -188,6 +193,7 @@ impl ModelFamily for NemotronOmniFamily {
         let inp = PlanInputs {
             cuda_free: cuda_free as u64,
             host: host.as_ref(),
+            integrated: crate::hostmem::device_integrated(),
             weight_bytes: if tp.is_some() {
                 tp_boot::rank_weight_bytes(&plan, &layers, &cfg, weight_bytes, head_bytes, ctx.options)
             } else {

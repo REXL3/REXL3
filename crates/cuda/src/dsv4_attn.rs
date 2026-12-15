@@ -1974,9 +1974,16 @@ pub struct Dsv4Planes {
 }
 
 impl Dsv4Planes {
-    /// Bytes per compressed position across all four planes: one `head_dim` entry, one `index_dim` key and one mask column
-    /// ([`MAX_ROWS`] bytes, a row a query) — the derivative of [`Self::bytes`] in `max_seq`, which is what the scheduler
-    /// prices a token with.
+    /// Bytes per compressed position for `layer` at serving contexts (`max_seq >= 4096`): one `head_dim` entry,
+    /// one `index_dim` key, and (on `cfg.candidate_source_layer` only) one mask column ([`PLANE_ROWS`] bytes) — the
+    /// exact derivative of [`Self::bytes`] in `max_seq`.
+    pub fn bytes_per_position_for_layer(cfg: &Dsv4Config, layer: usize, fmt: crate::dsv4_kvq4::KvFmt) -> usize {
+        use crate::dsv4_kvq4::ROPE_DIMS;
+        let mask = if layer == cfg.candidate_source_layer { PLANE_ROWS } else { 0 };
+        fmt.row_bytes(cfg.head_dim, ROPE_DIMS) + fmt.row_bytes(cfg.index_dim, 0) + mask
+    }
+    /// Bytes per compressed position across all four planes (with the per-position mask column; see
+    /// [`Self::bytes_per_position_for_layer`] for the per-layer derivative at serving contexts).
     pub fn bytes_per_position(cfg: &Dsv4Config, fmt: crate::dsv4_kvq4::KvFmt) -> usize {
         use crate::dsv4_kvq4::ROPE_DIMS;
         fmt.row_bytes(cfg.head_dim, ROPE_DIMS) + fmt.row_bytes(cfg.index_dim, 0) + PLANE_ROWS
@@ -1988,6 +1995,28 @@ impl Dsv4Planes {
         // the window ring is fp16 in both layouts ([`Self::new`]); only the compressed plane and the indexer's keys move
         Self::bytes_of(cfg, max_seq, layer, fmt, crate::dsv4_kvq4::KvFmt::F16)
     }
+    /// Byte sizes of the five counted buffers (`window`, `compress`, `index_k`, `candidates`, `topk`),
+    /// stated once so [`Self::bytes_of`] and [`Self::with_window_fmt`] cannot drift.
+    fn plane_sizes(
+        cfg: &Dsv4Config,
+        max_seq: usize,
+        layer: usize,
+        fmt: crate::dsv4_kvq4::KvFmt,
+        win_fmt: crate::dsv4_kvq4::KvFmt,
+    ) -> (usize, usize, usize, usize, usize) {
+        use crate::dsv4_kvq4::ROPE_DIMS;
+        let nc = compress_slots(cfg, layer, max_seq);
+        let b_win = cfg.window * win_fmt.row_bytes(cfg.head_dim, ROPE_DIMS);
+        let b_cmp = nc * fmt.row_bytes(cfg.head_dim, ROPE_DIMS);
+        let b_ik = nc * fmt.row_bytes(cfg.index_dim, 0);
+        let b_cand = if max_seq >= 4096 && layer != cfg.candidate_source_layer { PLANE_ROWS } else { PLANE_ROWS * nc };
+        let b_topk = if max_seq == 1 && layer >= 2 && !cfg.is_kv_source(layer) {
+            64
+        } else {
+            PLANE_ROWS * (cfg.window + cfg.index_topk) * 4
+        };
+        (b_win, b_cmp, b_ik, b_cand, b_topk)
+    }
     /// [`Self::bytes`] with the window ring's format stated separately (it is fp16 by default).
     pub fn bytes_of(
         cfg: &Dsv4Config,
@@ -1996,13 +2025,8 @@ impl Dsv4Planes {
         fmt: crate::dsv4_kvq4::KvFmt,
         win_fmt: crate::dsv4_kvq4::KvFmt,
     ) -> usize {
-        use crate::dsv4_kvq4::ROPE_DIMS;
-        let nc = compress_slots(cfg, layer, max_seq);
-        cfg.window * win_fmt.row_bytes(cfg.head_dim, ROPE_DIMS)
-            + nc * fmt.row_bytes(cfg.head_dim, ROPE_DIMS)
-            + nc * fmt.row_bytes(cfg.index_dim, 0)
-            + PLANE_ROWS * nc
-            + PLANE_ROWS * (cfg.window + cfg.index_topk) * 4
+        let (b_win, b_cmp, b_ik, b_cand, b_topk) = Self::plane_sizes(cfg, max_seq, layer, fmt, win_fmt);
+        b_win + b_cmp + b_ik + b_cand + b_topk
     }
     pub fn new(cfg: &Dsv4Config, max_seq: usize, layer: usize, fmt: crate::dsv4_kvq4::KvFmt) -> Result<Self, CudaError> {
         Self::with_window_fmt(cfg, max_seq, layer, fmt, crate::dsv4_kvq4::KvFmt::F16)
@@ -2018,16 +2042,8 @@ impl Dsv4Planes {
         use crate::dsv4_kvq4::ROPE_DIMS;
         let nc = compress_slots(cfg, layer, max_seq);
         let align256 = |n: usize| (n + 255) & !255;
-        let b_win = cfg.window * win_fmt.row_bytes(cfg.head_dim, ROPE_DIMS);
+        let (b_win, b_cmp, b_ik, b_cand, b_topk) = Self::plane_sizes(cfg, max_seq, layer, fmt, win_fmt);
         let b_wbak = (cfg.window + 64) * win_fmt.row_bytes(cfg.head_dim, ROPE_DIMS);
-        let b_cmp = nc * fmt.row_bytes(cfg.head_dim, ROPE_DIMS);
-        let b_ik = nc * fmt.row_bytes(cfg.index_dim, 0);
-        let b_cand = if max_seq >= 4096 && layer != cfg.candidate_source_layer { PLANE_ROWS } else { PLANE_ROWS * nc };
-        let b_topk = if max_seq == 1 && layer >= 2 && !cfg.is_kv_source(layer) {
-            64
-        } else {
-            PLANE_ROWS * (cfg.window + cfg.index_topk) * 4
-        };
         let o0 = 0usize;
         let o1 = o0 + align256(b_win);
         let o2 = o1 + align256(b_wbak);
@@ -4578,16 +4594,17 @@ mod rope_share_tests {
         let mut total = 0usize;
         for layer in 0..cfg.n_layers {
             let nc = compress_slots(&cfg, layer, 32_768);
+            let b_cand = if layer != cfg.candidate_source_layer { PLANE_ROWS } else { PLANE_ROWS * nc };
             let expected = cfg.window * cfg.head_dim * 2
                 + nc * cfg.head_dim * 2
                 + nc * cfg.index_dim * 2
-                + PLANE_ROWS * nc
+                + b_cand
                 + PLANE_ROWS * (cfg.window + cfg.index_topk) * 4;
             assert_eq!(Dsv4Planes::bytes(&cfg, 32_768, layer, crate::dsv4_kvq4::KvFmt::F16), expected, "layer {layer}");
             total += expected;
         }
-        // 23.5 MB a layer at ratio 2, 34 MB at ratio 1: 1.48 GiB over the table's 43 layers (40 trunk + 3 NextN)
-        assert!((1_500_000_000..1_650_000_000).contains(&total), "{total}");
+        // ~21.4 MB a layer at ratio 2, ~42.4 MB at ratio 1: ~1.35 GiB over the table's 43 layers (40 trunk + 3 NextN)
+        assert!((1_300_000_000..1_500_000_000).contains(&total), "{total}");
     }
 }
 

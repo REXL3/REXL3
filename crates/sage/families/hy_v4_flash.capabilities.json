@@ -1,0 +1,23 @@
+{
+  "schema": "rexl3.capabilities.v1",
+  "family": "hy_v4_flash",
+  "block": 128,
+  "servable": false,
+  "reason": "not servable yet: the Hy4 flash engine family is not on main; this file stands in for `rexl3-serve --capabilities` until it is",
+  "capture": {
+    "route": "none",
+    "reason": "the Hy4 flash capture lane (per-layer routed records) is not on main"
+  },
+  "roles": {
+    "expert": {"widths": [1, 2, 3, 4, 5, 6, 7, 8], "keep_precision": false, "tier": "fast"},
+    "shared_expert": {"widths": [1, 2, 3, 4, 5, 6, 7, 8], "keep_precision": true, "tier": "fast"},
+    "attention": {"widths": [1, 2, 3, 4, 5, 6, 7, 8], "keep_precision": true, "tier": "fast"},
+    "mlp": {"widths": [1, 2, 3, 4, 5, 6, 7, 8], "keep_precision": true, "tier": "fast"},
+    "head": {"widths": [1, 2, 3, 4, 5, 6, 7, 8], "keep_precision": true, "tier": "fast"},
+    "mtp": {"widths": [1, 2, 3, 4, 5, 6, 7, 8], "keep_precision": true, "tier": "fast"},
+    "vision": {"widths": [], "keep_precision": true, "tier": "fast"},
+    "router": {"widths": [], "keep_precision": true, "tier": "fast"},
+    "embed": {"widths": [], "keep_precision": true, "tier": "fast"},
+    "norm": {"widths": [], "keep_precision": true, "tier": "fast"}
+  }
+}

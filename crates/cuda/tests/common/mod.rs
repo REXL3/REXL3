@@ -117,3 +117,98 @@ impl Rng {
 }
 
 pub mod exl3_synth;
+pub mod golden {
+    //! Committed goldens and bit pins per GPU architecture, selected by the arch this crate was built for.
+    //!
+    //! Serving is byte-exact within one architecture, not across architectures: a kernel may take another path on another arch (other
+    //! tensor-core shapes, another split), so its bits are pinned per arch, never with a tolerance. The built arch is the one
+    //! `crates/cuda/build.rs` compiled the kernels for (`REXL3_CUDA_ARCH`, default `sm_121`), exported to every target of this crate.
+    //!
+    //! - **Files.** The reference arch (`sm_121`, the GB10) keeps its goldens at their historical place, `testdata/gpu/<name>`, unchanged,
+    //!   because `scripts/gpu_gate.sh` and the docs read them there. Every other arch has its own copy at `testdata/gpu/<arch>/<name>`.
+    //! - **Inline pins.** A table of `(arch, value)` rows; the `sm_121` row is the value the test pinned before.
+    //! - **Missing.** A built arch with no committed golden fails with `no committed golden for <arch>: <what>`. It never passes or skips.
+    //! - **Regenerating** (only on the arch being pinned, only on purpose): `REXL3_GOLDEN_WRITE=1` makes [`check_file`] write the built
+    //!   arch's file instead of comparing, and [`check_pin`] print a `GOLDEN <what> <arch> <value>` line instead of asserting. Both say
+    //!   so on stderr. Review the written files and printed rows like any other golden change: in their own commit.
+
+    use std::fmt::Debug;
+    use std::path::{Path, PathBuf};
+
+    /// The arch whose goldens live at the historical, arch-less paths.
+    pub const REFERENCE_ARCH: &str = "sm_121";
+
+    /// The environment variable that turns comparisons into writes (files) and prints (pins).
+    pub const WRITE_ENV: &str = "REXL3_GOLDEN_WRITE";
+
+    /// The arch the kernels of this build were compiled for (`none` in a stub build).
+    pub fn built_arch() -> &'static str {
+        env!("REXL3_CUDA_ARCH")
+    }
+
+    /// True when this run regenerates goldens instead of checking them.
+    pub fn writing() -> bool {
+        std::env::var_os(WRITE_ENV).is_some_and(|v| !v.is_empty() && v != "0")
+    }
+
+    /// Where the committed golden `name` of `arch` lives under the repository root `root`.
+    pub fn file_for(root: &Path, arch: &str, name: &str) -> PathBuf {
+        if arch == REFERENCE_ARCH {
+            root.join("testdata/gpu").join(name)
+        } else {
+            root.join("testdata/gpu").join(arch).join(name)
+        }
+    }
+
+    /// The text of the committed golden `name` for `arch`, or the named error when that arch has none.
+    pub fn read_for(root: &Path, arch: &str, name: &str) -> Result<(PathBuf, String), String> {
+        let path = file_for(root, arch, name);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => Ok((path, text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Err(format!("no committed golden for {arch}: {} (regenerate it on {arch} with {WRITE_ENV}=1)", path.display()))
+            }
+            Err(e) => Err(format!("{}: {e}", path.display())),
+        }
+    }
+
+    /// The committed golden `name` of the built arch; panics with the named error when there is none.
+    pub fn read(name: &str) -> (PathBuf, String) {
+        read_for(&super::repo_root(), built_arch(), name).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// Checks a freshly computed golden text against the built arch's committed file `name` and returns the committed text and its path
+    /// for the caller's own comparison; with [`WRITE_ENV`] set it writes `got` there instead and returns it.
+    pub fn check_file(name: &str, got: &str) -> (PathBuf, String) {
+        let root = super::repo_root();
+        if writing() {
+            let path = file_for(&root, built_arch(), name);
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+            }
+            std::fs::write(&path, got).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            eprintln!("{WRITE_ENV}: wrote the {} golden {}", built_arch(), path.display());
+            return (path, got.to_string());
+        }
+        read(name)
+    }
+
+    /// The pinned value of `arch` in `table`, or the named error.
+    pub fn pin_for<T: Copy>(table: &[(&str, T)], arch: &str, what: &str) -> Result<T, String> {
+        table
+            .iter()
+            .find(|(a, _)| *a == arch)
+            .map(|(_, v)| *v)
+            .ok_or_else(|| format!("no committed golden for {arch}: {what} (print it on {arch} with {WRITE_ENV}=1)"))
+    }
+
+    /// Asserts `got` equals the built arch's row of `table`; with [`WRITE_ENV`] set it prints the row instead.
+    pub fn check_pin<T: Copy + PartialEq + Debug>(table: &[(&str, T)], what: &str, got: T) {
+        if writing() {
+            eprintln!("GOLDEN {what} {} {got:x?}", built_arch());
+            return;
+        }
+        let want = pin_for(table, built_arch(), what).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(got, want, "{what} ({}): the bits moved: got {got:x?}", built_arch());
+    }
+}

@@ -140,7 +140,9 @@ fn bench_decode_moe_kc_sweep() {
     let weight_bytes: usize = (0..E).map(|e| (0..3).map(|p| H * I * bits_of(p, e) / 8).sum::<usize>()).sum();
     eprintln!("layer weights {:.0} MB, {NE} experts, top-{TK} + shared, H {H} I {I}", weight_bytes as f64 / 1e6);
     let mut r = Rng(0xbe9c);
-    for rows in [1usize, 4, 8, 16, 32, 64] {
+    let only_legacy = std::env::var("MOE_BENCH_LEGACY").ok().as_deref() == Some("1");
+    let only_smem = std::env::var("MOE_BENCH_SMEM").ok().as_deref() == Some("1");
+    for rows in [1usize, 2, 3, 4, 8, 16, 32, 64] {
         // 64 distinct row sets
         let sets: Vec<(DevBuf, DevBuf, DevBuf)> = (0..64)
             .map(|_| {
@@ -151,7 +153,11 @@ fn bench_decode_moe_kc_sweep() {
             })
             .collect();
         let mut line = format!("rows {rows:>2}:");
-        for kc in [4usize, 8, 16] {
+        for (lg, kc) in [(false, 4usize), (false, 8), (false, 16), (true, 4), (true, 8)] {
+            if (lg && !only_legacy && only_smem) || (!lg && only_legacy) {
+                continue;
+            }
+            fmoe::set_legacy(lg);
             let mut ws = fmoe::workspace(64, TK, H, I, kc).unwrap();
             let mut out = DevBuf::zeroed(rows * H * 2).unwrap();
             let shape = fmoe::Shape { t: rows, ne: NE, top_k: TK, h: H, i: I, kc, max_tokens: 64 };
@@ -172,8 +178,14 @@ fn bench_decode_moe_kc_sweep() {
                 )
                 .unwrap();
             });
-            line += &format!("  frost kc={kc:<2} {:7.1} us ({:5.1} us/row)", ms * 1e3, ms * 1e3 / rows as f64);
+            line += &format!(
+                "  {} kc={kc:<2} {:7.1} us ({:5.1} us/row)",
+                if lg { "legacy" } else { "smem  " },
+                ms * 1e3,
+                ms * 1e3 / rows as f64
+            );
         }
+        fmoe::set_legacy(false);
         let mut sel = DevBuf::zeroed(rows * (TK + 1) * 4).unwrap();
         let mut rw = DevBuf::zeroed(rows * (TK + 1) * 4).unwrap();
         let mut act = DevBuf::zeroed(fn_moe::coopmk_workspace_bytes(rows, TK + 1, I)).unwrap();

@@ -6,7 +6,7 @@
 //! holds block `j` at `j % 64`). The raw-key ring is f16 `[slots][ring][128]`, indexed by position mod `ring`.
 #![allow(clippy::too_many_arguments)]
 
-use crate::attention::{BlockTable, KvHeads, PagedKv, BLOCK_TOKENS, HEAD_DIM, N_Q_HEADS};
+use crate::attention::{AttnShape, BlockTable, PagedKv, BLOCK_TOKENS, HEAD_DIM, N_Q_HEADS};
 use crate::rt::{CudaError, DevBuf, Stream};
 
 pub const DK: usize = 128;
@@ -54,6 +54,13 @@ mod ffi {
                              rows: i32, parts: i32, stream: *mut c_void) -> i32;
         pub fn gb_qsa_merge(part_o: *const c_void, part_m: *const c_void, part_l: *const c_void, out: *mut c_void,
                             rows: i32, parts: i32, stream: *mut c_void) -> i32;
+        // the same two kernels built for 16 query heads over 2 kv heads
+        pub fn gb_qsa_attend_q16(q: *const c_void, k_cache: *const c_void, v_cache: *const c_void, table: *const c_void,
+                                 max_blocks: i32, row_slot: *const c_void, positions: *const c_void, sel: *const c_void,
+                                 sel_n: *const c_void, part_o: *mut c_void, part_m: *mut c_void, part_l: *mut c_void,
+                                 rows: i32, parts: i32, stream: *mut c_void) -> i32;
+        pub fn gb_qsa_merge_q16(part_o: *const c_void, part_m: *const c_void, part_l: *const c_void, out: *mut c_void,
+                                rows: i32, parts: i32, stream: *mut c_void) -> i32;
     }
 }
 
@@ -226,14 +233,30 @@ pub fn topk(
     CudaError::check(unsafe { ffi::gb_qsa_topk(scores.ptr(), rr.pos.ptr(), rows as i32, nb_cap as i32, sp, np, st.raw()) })
 }
 
-/// Bytes of the partial sums [`attend`] needs for `rows` rows in `parts` parts.
+/// Bytes of the partial sums [`attend`] needs for `rows` rows in `parts` parts, at 24 query heads.
 pub fn attend_workspace_bytes(rows: usize, parts: usize) -> usize {
-    let pairs = rows * N_Q_HEADS * parts;
+    attend_workspace_bytes_of(N_Q_HEADS, rows, parts)
+}
+
+/// [`attend_workspace_bytes`] at `q_heads` query heads.
+pub fn attend_workspace_bytes_of(q_heads: usize, rows: usize, parts: usize) -> usize {
+    let pairs = rows * q_heads * parts;
     let a = |x: usize| x.div_ceil(256) * 256;
     a(pairs * HEAD_DIM * 4) + 2 * a(pairs * 4)
 }
 
-/// Attention of each row (`q`, `out` bf16 `[rows][24][256]`) over its selected blocks plus its tail block.
+/// The query heads the sparse attention is built for over 2 kv heads of 256: 24 (Flash-Next) and 16 (Qwen4-35B-A3B). `None` for a
+/// cache of any other shape.
+pub fn attend_q_heads(shape: AttnShape) -> Option<usize> {
+    match shape {
+        AttnShape::Q24Kv2 => Some(24),
+        AttnShape::Q16Kv2 => Some(16),
+        _ => None,
+    }
+}
+
+/// Attention of each row (`q`, `out` bf16 `[rows][q heads][256]`, the heads of `kv`'s shape) over its selected blocks plus its tail
+/// block.
 pub fn attend(
     q: &DevBuf,
     kv: &PagedKv,
@@ -246,44 +269,70 @@ pub fn attend(
     out: &mut DevBuf,
     st: &Stream,
 ) -> Result<(), CudaError> {
-    if kv.kv_heads != KvHeads::Two {
-        return Err(CudaError(1)); // the sparse attention is built for Flash-Next's 2 kv heads
-    }
+    // the sparse attention is built for 2 kv heads, at 24 or 16 query heads
+    let Some(q_heads) = attend_q_heads(kv.shape) else { return Err(CudaError(1)) };
     let rows = rr.rows;
     rr.check()?;
-    let qn = rows * N_Q_HEADS * HEAD_DIM * 2;
+    let qn = rows * q_heads * HEAD_DIM * 2;
     need(q, qn, "qsa attend q")?;
     need(sel, rows * TOPK * 4, "qsa attend sel")?;
     need(sel_n, rows * 4, "qsa attend sel_n")?;
     assert!(parts >= 1);
-    let ws_bytes = attend_workspace_bytes(rows, parts);
+    let ws_bytes = attend_workspace_bytes_of(q_heads, rows, parts);
     need(ws, ws_bytes, "qsa attend workspace")?;
     let base = ws.ptr() as *mut u8;
-    let pairs = rows * N_Q_HEADS * parts;
+    let pairs = rows * q_heads * parts;
     let a = |x: usize| x.div_ceil(256) * 256;
     let (o_b, m_b) = (a(pairs * HEAD_DIM * 4), a(pairs * 4));
     // SAFETY: the three parts lie inside the `ws_bytes` checked above
     let (po, pm, pl) = unsafe { (base, base.add(o_b), base.add(o_b + m_b)) };
     need(out, qn, "qsa attend out")?;
     let op = out.ptr();
+    let (rows_i, parts_i, mb) = (rows as i32, parts as i32, table.max_blocks as i32);
+    let (tp, sp, pp, selp, np) = (table.buf.ptr(), rr.slot.ptr(), rr.pos.ptr(), sel.ptr(), sel_n.ptr());
+    // SAFETY: every buffer was checked against what the launch touches; the two builds share one signature
     CudaError::check(unsafe {
-        ffi::gb_qsa_attend(
-            q.ptr(),
-            kv.k.ptr(),
-            kv.v.ptr(),
-            table.buf.ptr(),
-            table.max_blocks as i32,
-            rr.slot.ptr(),
-            rr.pos.ptr(),
-            sel.ptr(),
-            sel_n.ptr(),
-            po as _,
-            pm as _,
-            pl as _,
-            rows as i32,
-            parts as i32,
-            st.raw(),
-        )
+        match q_heads {
+            16 => ffi::gb_qsa_attend_q16(
+                q.ptr(),
+                kv.k.ptr(),
+                kv.v.ptr(),
+                tp,
+                mb,
+                sp,
+                pp,
+                selp,
+                np,
+                po as _,
+                pm as _,
+                pl as _,
+                rows_i,
+                parts_i,
+                st.raw(),
+            ),
+            _ => ffi::gb_qsa_attend(
+                q.ptr(),
+                kv.k.ptr(),
+                kv.v.ptr(),
+                tp,
+                mb,
+                sp,
+                pp,
+                selp,
+                np,
+                po as _,
+                pm as _,
+                pl as _,
+                rows_i,
+                parts_i,
+                st.raw(),
+            ),
+        }
     })?;
-    CudaError::check(unsafe { ffi::gb_qsa_merge(po as _, pm as _, pl as _, op, rows as i32, parts as i32, st.raw()) })
+    CudaError::check(unsafe {
+        match q_heads {
+            16 => ffi::gb_qsa_merge_q16(po as _, pm as _, pl as _, op, rows_i, parts_i, st.raw()),
+            _ => ffi::gb_qsa_merge(po as _, pm as _, pl as _, op, rows_i, parts_i, st.raw()),
+        }
+    })
 }

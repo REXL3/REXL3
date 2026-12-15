@@ -199,6 +199,62 @@ pub fn default_thinks(caps: &ReasoningCapabilities, default: DefaultThinking) ->
     caps.reasons && caps.template_thinks_by_default && !(default == DefaultThinking::Off && closes)
 }
 
+/// What a request that names no effort and no thinking switch gets under `default` ([`effective_default`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct EffectiveDefault {
+    pub thinks: bool,
+    /// The effort level, when known: the server's `--default-reasoning-effort`, or the level whose template value is the template's own default.
+    pub level: Option<String>,
+    /// The template's value for that effort (`EffortLevel::value`, or the effort variable's `template_default`), when known.
+    pub value: Option<Value>,
+    /// Where it comes from: `--default-reasoning-effort`, `--default-thinking off` (the switch inserted false), `template` (the template's own
+    /// default decides), or [`EffectiveDefault::NONE`] for a model that does not reason.
+    pub source: &'static str,
+}
+
+impl EffectiveDefault {
+    pub const NONE: &'static str = "-";
+
+    /// ` thinks=… level=… effort_value=… source=…`, the tail of the `event=reasoning_defaults` boot line.
+    pub fn log_fields(&self) -> String {
+        format!(
+            " thinks={} level={} effort_value={} source={}",
+            self.thinks,
+            self.level.as_deref().unwrap_or("-"),
+            self.value.as_ref().map_or("-".to_string(), |v| v.to_string()),
+            self.source
+        )
+    }
+}
+
+/// The `rexl3 event=reasoning_defaults` boot line: the server's flags as given, then what a request that names nothing gets.
+pub fn defaults_log_line(caps: &ReasoningCapabilities, default: DefaultThinking) -> String {
+    format!(
+        "rexl3 event=reasoning_defaults default_thinking={} default_effort={}{}",
+        default.name(),
+        default.effort().unwrap_or("-"),
+        effective_default(caps, default).log_fields()
+    )
+}
+
+/// The effective default of a request that names no effort and no thinking switch, under `default`.
+pub fn effective_default(caps: &ReasoningCapabilities, default: DefaultThinking) -> EffectiveDefault {
+    let thinks = default_thinks(caps, default);
+    if !caps.reasons {
+        return EffectiveDefault { thinks, level: None, value: None, source: EffectiveDefault::NONE };
+    }
+    if let DefaultThinking::Effort(level) = default {
+        let value = caps.level(level).and_then(|l| l.value.clone());
+        return EffectiveDefault { thinks, level: Some(level.to_string()), value, source: "--default-reasoning-effort" };
+    }
+    if default == DefaultThinking::Off && caps.switch.as_ref().is_some_and(|s| s.closes_block) {
+        return EffectiveDefault { thinks, level: None, value: None, source: "--default-thinking off" };
+    }
+    let value = caps.variables.iter().filter(|v| v.is_choice).find_map(|v| v.template_default.clone());
+    let level = value.as_ref().and_then(|x| caps.levels.iter().find(|l| l.value.as_ref() == Some(x))).map(|l| l.name.clone());
+    EffectiveDefault { thinks, level, value, source: "template" }
+}
+
 /// The values the request gives for `control`, through any of its aliases, in alias order (top-level fields as they come, the kwarg ones
 /// from `kw`).
 fn given<'a>(
@@ -357,7 +413,21 @@ fn how_to_think(caps: &ReasoningCapabilities) -> String {
 
 /// The note a response carries when the client asked for thinking off and the prompt opens a reasoning block anyway: the switch is a
 /// template variable, and a template that always opens a block cannot honour it. Nothing is invented for the prompt; the response says so.
+///
+/// It also carries the note of every inert variable the request gives that declares one (`TemplateVar::note`: a variable accepted for
+/// compatibility that the template does nothing with), joined with `; `.
 pub fn thinking_ignored(body: &Value, caps: &ReasoningCapabilities, in_reasoning: bool) -> Option<String> {
+    let mut notes: Vec<String> = switch_ignored(body, caps, in_reasoning).into_iter().collect();
+    let kw = non_null(body, "chat_template_kwargs").and_then(Value::as_object);
+    for v in caps.variables.iter().filter(|v| v.role == VarRole::Inert) {
+        if let (Some(note), Some(_)) = (&v.note, kw.and_then(|k| k.get(&v.name)).filter(|x| !x.is_null())) {
+            notes.push(note.clone());
+        }
+    }
+    (!notes.is_empty()).then(|| notes.join("; "))
+}
+
+fn switch_ignored(body: &Value, caps: &ReasoningCapabilities, in_reasoning: bool) -> Option<String> {
     if !in_reasoning {
         return None;
     }

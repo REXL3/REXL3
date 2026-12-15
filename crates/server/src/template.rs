@@ -12,6 +12,13 @@ use minijinja::value::{Kwargs, Serde, Value};
 use minijinja::{Environment, Error, ErrorKind};
 use serde_json::{Map, Value as Json};
 
+/// The steps one render may take (minijinja's fuel: about one unit per instruction the template executes, loop iterations
+/// included). The output of a render is bounded in bytes, but a template can loop without writing anything, and a render holds one
+/// of the few preparation places for as long as it runs, so a template that never ends would stall every request behind it. The
+/// largest prompts the server admits (10,000 messages, 64 tools) cost the shipped templates a few million steps; this is ten
+/// times that or more, and is spent in about a second.
+pub const RENDER_FUEL: u64 = 50_000_000;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TemplateError {
     /// The template itself called `raise_exception` (bad role, no messages, ...): the request is invalid.
@@ -329,7 +336,14 @@ impl ChatTemplate {
         String::from_utf8(out.out).map_err(|e| TemplateError::Render(e.to_string()))
     }
     pub fn new(source: &str) -> Result<Self, TemplateError> {
+        Self::with_fuel(source, RENDER_FUEL)
+    }
+
+    /// [`ChatTemplate::new`] with another step budget (tests measure the margin of real templates with a smaller one).
+    pub fn with_fuel(source: &str, fuel: u64) -> Result<Self, TemplateError> {
         let mut env = Environment::new();
+        // every render of this template, at boot and for a request, starts with this much
+        env.set_fuel(Some(fuel));
         env.set_syntax(
             SyntaxConfig::builder()
                 .trim_blocks(true)
@@ -399,6 +413,10 @@ impl ChatTemplate {
             ErrorKind::InvalidOperation if e.detail().is_some() && !format!("{e}").contains("unknown") => {
                 TemplateError::Raised(e.detail().unwrap_or_default().to_string())
             }
+            ErrorKind::OutOfFuel => TemplateError::Render(
+                "the chat template did not finish within its step budget (the pack's template loops too long for this request)"
+                    .to_string(),
+            ),
             _ => TemplateError::Render(format!("{e:#}")),
         })
     }

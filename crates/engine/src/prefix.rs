@@ -5,7 +5,7 @@
 pub use gb_sched::prefix::{CacheBudget, Captured, CutPolicy, Eviction, PrefixHandle};
 use gb_sched::prefix::{Ghost, PrefixIndex};
 
-/// What a backend that can be cached reports (see `Backend::prefix_caps`).
+/// What a backend that can be cached reports (see `Backend::prefix_store`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PrefixCaps {
     /// Everything that makes snapshots non-interchangeable (model and draft identity, dtypes, the pinned algorithm, the cache format):

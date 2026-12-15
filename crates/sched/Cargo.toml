@@ -8,3 +8,7 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+
+[features]
+# `Pools::for_tests`, an engine pool over a test's own admission. For tests; a server builds its pools from the memory plan.
+testing = []

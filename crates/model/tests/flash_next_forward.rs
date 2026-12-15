@@ -1157,3 +1157,55 @@ fn small_linear_pair_gpu_bit_exact() {
     }
     st.sync().unwrap();
 }
+
+/// A fingerprint of the real pack's forward for before/after comparisons of a refactor that must not move a bit: the candidate ids and
+/// logit bits of the last row of a tiled prefill short of and past the sparse-attention threshold, of a one-row and an eight-row decode
+/// window after each, and the tokens and draft chains of a speculative decode with the MTP head. Not a committed golden (it is a property
+/// of one pack): run it on both trees and compare the files.
+///
+///     REXL3_FN_REAL=1 REXL3_FLASH_NEXT_DIR=... REXL3_GOLDEN_OUT=fp.txt cargo test --release -p gb-model --test flash_next_forward \
+///         a_fingerprint_of_the_real_packs_forward -- --ignored --nocapture
+#[test]
+#[ignore]
+fn a_fingerprint_of_the_real_packs_forward() {
+    use std::fmt::Write;
+    let Some(dir) = real() else { return };
+    let path = std::env::var("REXL3_GOLDEN_OUT").expect("REXL3_GOLDEN_OUT");
+    let fnv = |s: &str| s.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+    let of = |c: &Candidates| fnv(&format!("{:?} {:?}", c.ids, c.vals));
+    let mut m = FlashNextModel::load(&dir, real_opts()).unwrap();
+    let mut out = String::new();
+    for total in [1031usize, 2600] {
+        let prompt = synthetic_prompt(total, m.vocab_size());
+        m.begin_slot(0).unwrap();
+        let grid = m.opts.prefill_rows.min(total);
+        let last = prefill_in_grid(&mut m, 0, &prompt, grid, 8);
+        writeln!(out, "prefill {total} last row {:016x}", of(&last)).unwrap();
+        let one = m.window_candidates(&chain(0, total, &[top1(&last, 0)]), 8).unwrap();
+        m.commit(0, 1);
+        writeln!(out, "prefill {total} window of 1 {:016x}", of(&one)).unwrap();
+        let rows: Vec<u32> = (0..8).map(|j| one.ids[j.min(one.count - 1)] as u32).collect();
+        let eight = m.window_candidates(&chain(0, total + 1, &rows), 8).unwrap();
+        m.commit(0, 8);
+        writeln!(out, "prefill {total} window of 8 {:016x}", of(&eight)).unwrap();
+        let after = m.window_candidates(&chain(0, total + 9, &[top1(&eight, 7)]), 8).unwrap();
+        m.commit(0, 1);
+        m.flush().unwrap();
+        writeln!(out, "prefill {total} window after the commit {:016x}", of(&after)).unwrap();
+    }
+    if m.mtp_kv.is_some() {
+        let prompt = synthetic_prompt(1031, m.vocab_size());
+        let run = spec_decode(&mut m, &prompt, 257, 4, 48);
+        writeln!(
+            out,
+            "mtp decode tokens {:016x} drafts {:016x} accepted {} of {}",
+            fnv(&format!("{:?}", run.tokens)),
+            fnv(&format!("{:?}", run.drafts)),
+            run.accepted,
+            run.proposed
+        )
+        .unwrap();
+    }
+    eprint!("{out}");
+    std::fs::write(path, out).unwrap();
+}

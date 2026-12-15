@@ -8,11 +8,20 @@
 #![forbid(unsafe_code)]
 
 pub mod boot;
+pub mod builder;
+pub mod caps;
+pub mod constraint;
 pub mod harness;
 pub mod mock;
+pub mod penalty;
 pub mod prefix;
 pub mod score;
 
+pub use builder::EngineBuilder;
+pub use caps::{DeclaredCaps, FreePages, GraphTelemetry, PrefixStore, RowLimit, StepBudgetSource};
+pub use constraint::{TokenConstraint, Verdict};
+pub use gb_sampling::penalty::Penalties;
+pub use penalty::{PenaltyRule, PenaltyStats};
 pub use prefix::{CacheBudget, Captured, CutPolicy, Eviction, PoolRoom, PrefixCaps, PrefixConfig, PrefixHandle, PrefixStats};
 use prefix::{PrefillCache, PrefixState};
 
@@ -134,6 +143,29 @@ enum Failure {
     Sampling(SamplingError),
     /// The backend reported a recoverable error in a call that served it.
     Backend(String),
+    /// Its token constraint ([`TokenConstraint`]) failed it: no allowed token and no fallback, or the rule's own error.
+    Constraint(String),
+    /// Its penalties' exact fallback had no usable full logits row ([`penalty`]).
+    Penalty(String),
+}
+
+impl From<penalty::PenaltyFailure> for Failure {
+    fn from(e: penalty::PenaltyFailure) -> Self {
+        match e {
+            penalty::PenaltyFailure::Sampling(e) => Failure::Sampling(e),
+            penalty::PenaltyFailure::Fallback(m) => Failure::Penalty(m),
+            penalty::PenaltyFailure::Constraint(c) => c.into(),
+        }
+    }
+}
+
+impl From<constraint::ConstraintError> for Failure {
+    fn from(e: constraint::ConstraintError) -> Self {
+        match e {
+            constraint::ConstraintError::Sampling(e) => Failure::Sampling(e),
+            constraint::ConstraintError::Rule(m) => Failure::Constraint(m),
+        }
+    }
 }
 
 impl Failure {
@@ -141,12 +173,16 @@ impl Failure {
         match self {
             Failure::Sampling(e) => e.to_string(),
             Failure::Backend(m) => m.clone(),
+            Failure::Constraint(m) => format!("constraint: {m}"),
+            Failure::Penalty(m) => format!("sampling penalties: {m}"),
         }
     }
     fn into_submit_error(self) -> SubmitError {
         match self {
             Failure::Sampling(e) => SubmitError::Sampling(e),
             Failure::Backend(m) => SubmitError::Backend(m),
+            Failure::Constraint(m) => SubmitError::Invalid(format!("constraint: {m}")),
+            Failure::Penalty(m) => SubmitError::Backend(format!("sampling penalties: {m}")),
         }
     }
 }
@@ -204,16 +240,54 @@ impl TreeRequest {
     }
 }
 
+/// A row whose full logits [`Backend::full_row`] reads back.
+///
+/// **When the engine may ask.** Only between the call that produced the row and the NEXT call into the backend of any kind: a further
+/// `step`/`step_verified`/`step_tree`, a prefill, `commit`, `release`, and the drafting calls (`propose*`, `draft_batch`) too. Several
+/// families' drafting heads (MTP, NextN) write their logits into the trunk's own logits buffer, so after `draft_batch` the row is gone. A
+/// backend may therefore keep exactly one call's rows and nothing more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowAt {
+    /// Row `row` of request `req` (indices into the `reqs` of the LAST `step`, `step_verified` or `step_tree` call).
+    Step { req: usize, row: usize },
+    /// The last prompt row of `slot`, from the prefill call that completed its prompt.
+    Prefill { slot: usize },
+}
+
+/// Whether a backend can read a full logits row back ([`Backend::full_rows`]): what admission asks before it accepts a request that needs
+/// one (sampling penalties, which the cut of candidates cannot always answer exactly).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FullRows {
+    /// [`Backend::full_row`] answers [`FullRow::Row`] for every [`RowAt`] the engine is allowed to ask for.
+    Readable,
+    /// It cannot, and why (named in the refusal a client gets, and in the boot line).
+    Unsupported(&'static str),
+}
+
+/// One full logits row ([`Backend::full_row`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum FullRow {
+    /// `vocab_size` values, bit-identical to the values the row's candidates were cut from (each candidate's value is the row's value at
+    /// its id). The engine checks every candidate against it and fails the sequence on a disagreement.
+    Row(Vec<f32>),
+    /// No row: the backend cannot read rows back ([`FullRows::Unsupported`]), or this row is no longer held. The engine fails the
+    /// sequence that needed it, never approximates.
+    Unsupported(&'static str),
+}
+
 /// What the engine needs from a model runtime.
 ///
 /// The contract: every row's output is bit-identical to what the same backend returns for that row in a
 /// one-row step. Batch composition, window width and chunking must not change a single bit.
 /// `harness` checks this.
 pub trait Backend {
-    /// Safe, row-invariant prefill slicing only. Return false for unsupported backends; never emulate by changing prompt length.
-    fn set_prefill_row_limit(&mut self, _rows: Option<usize>) -> bool {
-        false
-    }
+    /// Safe, row-invariant prefill slicing only. A backend that cannot cap its slices answers [`RowLimit::Unsupported`] with the reason;
+    /// never emulate by changing prompt length. Required: a backend that leaves it out does not compile, so an inert cap is a written
+    /// decision (the engine prints it at boot) and not a forgotten default.
+    fn set_prefill_row_limit(&mut self, rows: Option<usize>) -> RowLimit;
+    /// This family's step-time table ([`StepBudget`]), which sizes the prefill a step adds beside decoding streams, and where it comes from:
+    /// measured on this family, or borrowed from another until it is ([`StepBudgetSource::BORROWED_GB10_QWEN`]). Required.
+    fn step_budget(&self) -> StepBudgetSource;
     /// Before the prefill slices of a step: whether a sequence is decoding (each slice the step runs delays its next token). A backend
     /// with an adaptive slice (GLM's tensor-parallel rank 0) runs its big slices only when none is; the slices are row-invariant, so
     /// no bit depends on it. The default ignores it.
@@ -264,6 +338,17 @@ pub trait Backend {
         None
     }
     fn vocab_size(&self) -> usize;
+    /// Whether [`Backend::full_row`] answers ([`FullRows`]). Required: a family states it, with its reason when it cannot.
+    fn full_rows(&self) -> FullRows;
+    /// The full-vocabulary logits of one row this backend just handed candidates for ([`RowAt`], with its window: only until the next
+    /// call into the backend). Required; a backend that cannot answers [`FullRow::Unsupported`] with the same reason as [`Backend::full_rows`].
+    fn full_row(&mut self, at: RowAt) -> FullRow;
+    /// Whether `slot`'s request will read full rows ([`Backend::full_row`]): the engine says `true` when it admits a request with
+    /// sampling penalties, before the slot's first prefill (cold, restored from the prefix cache, or a full hit), and `false` when it
+    /// releases the slot. A backend keeps rows past their buffer's next write only for such slots, so a request without penalties
+    /// costs nothing and takes exactly the path it took before; a backend answers [`FullRow::Unsupported`] for a slot not watched.
+    /// Required: a backend that reads no full rows (or wraps one that does) must still answer, so that no wrapper drops the call.
+    fn watch_full_rows(&mut self, slot: usize, on: bool);
     /// Whether [`Backend::step_tree`] verifies real trees (a backend that does not keeps the default `false` and only ever gets chains).
     fn supports_trees(&self) -> bool {
         false
@@ -287,10 +372,8 @@ pub trait Backend {
     /// The first error recorded since the last call (cleared by the call). A backend whose methods cannot fail (they answer with
     /// NaN rows, an empty draft or nothing) says why here: the engine asks after every `prefill_slice`, `step`, `commit` and
     /// `propose_batch`, fails the sequences that call served when the error is recoverable, and stops when it is `fatal`.
-    /// The default never has an error to report.
-    fn take_error(&mut self) -> Option<BackendError> {
-        None
-    }
+    /// Required: a backend whose methods truly cannot fail answers `None`.
+    fn take_error(&mut self) -> Option<BackendError>;
     /// Append `tokens` to `slot`'s context starting at absolute position `start` and return the
     /// candidates predicting the position after the last one.
     fn prefill(&mut self, slot: usize, start: u64, tokens: &[u32], candidates: usize) -> RowOutput;
@@ -305,15 +388,35 @@ pub trait Backend {
     /// One forward over several sequences; returns, per request, one output per input token.
     fn step(&mut self, reqs: &[RowRequest], candidates: usize) -> Vec<Vec<RowOutput>>;
     /// [`Backend::step`] with the greedy flag of every request (`greedy[i]` is true exactly when request
-    /// `i` samples at temperature 0). A backend that can verify greedy windows on the device (fewer
-    /// readback bytes per round) overrides this; the default is exactly `step`. A backend must return
-    /// the same rows a `step` call would, whatever the flags say — they are only a hint to the backend.
+    /// `i` samples at temperature 0 and carries no token constraint: a constrained row's rule may refuse the
+    /// argmax, so its sample needs the full candidate table). A backend that can verify greedy windows on the
+    /// device (fewer readback bytes per round) overrides this; the default is exactly `step`. A backend must
+    /// return the same rows a `step` call would, whatever the flags say — they are only a hint to the backend.
     fn step_verified(&mut self, reqs: &[RowRequest], candidates: usize, greedy: &[bool]) -> Vec<Vec<RowOutput>> {
         assert_eq!(reqs.len(), greedy.len(), "step_verified: flags and requests differ in length");
         self.step(reqs, candidates)
     }
     /// Keep the first `keep` rows of `slot`'s last step (drop the rejected drafts' KV and state).
     fn commit(&mut self, slot: usize, keep: usize);
+    /// [`Backend::commit`] for several streams of one round, in one call: `commits[i]` is `(slot, keep)`. Returns one entry per commit, in
+    /// order: the recoverable error the backend recorded for that stream's commit, or `None`. A fatal error stops the call (the commits after
+    /// it are not made, and their entries are `None`), and the engine stops serving on it. The default commits one stream after another and
+    /// asks [`Backend::take_error`] after each, which is exactly the per-stream loop the engine ran before; a backend whose rollback serves
+    /// several streams in one pass overrides this.
+    fn commit_many(&mut self, commits: &[(usize, usize)]) -> Vec<Option<BackendError>> {
+        let mut errors: Vec<Option<BackendError>> = Vec::with_capacity(commits.len());
+        for &(slot, keep) in commits {
+            self.commit(slot, keep);
+            let error = self.take_error();
+            let fatal = error.as_ref().is_some_and(|e| e.fatal);
+            errors.push(error);
+            if fatal {
+                break;
+            }
+        }
+        errors.resize_with(commits.len(), || None);
+        errors
+    }
     fn release(&mut self, slot: usize);
     /// Drafts made by the backend itself, for drafters that need device state (DFlash2 reads the target's hidden
     /// states, which stay on the GPU). `tokens` is the sequence so far, ending with the one not yet fed. Return None
@@ -326,6 +429,13 @@ pub trait Backend {
     /// the prompt as text.
     fn prefill_mm(&mut self, slot: usize, start: u64, tokens: &[u32], _images: &[ImageSpan], candidates: usize) -> RowOutput {
         self.prefill(slot, start, tokens, candidates)
+    }
+    /// The positions one image takes in the prompt, for the merged grid its encoder produced (`ImageSpan::merged`). The default is one
+    /// position per grid cell, which is every family whose span is its encoder rows. A family whose span also holds delimiter positions
+    /// overrides it with its own layout (DeepSeek-V4.1: `n_llm_h * (n_llm_w + 1) + 2`). The engine accepts an `ImageSpan` only when its
+    /// `tokens` is this count, so the chat format that expands the placeholders must write exactly this many.
+    fn image_span_tokens(&self, merged: (usize, usize)) -> usize {
+        merged.0 * merged.1
     }
     /// Advance the prefill of `prompt` in `slot` by one slice: `done` tokens are already in the slot (0 starts it). The backend
     /// chooses the slice (a backend that prefills in chunks returns after one chunk, so the engine can run a decode round for the
@@ -367,11 +477,17 @@ pub trait Backend {
     fn propose_batch_scored(&mut self, reqs: &[ProposeRequest]) -> Vec<Option<Proposal>> {
         self.propose_batch(reqs).into_iter().map(|o| o.map(|tokens| Proposal { tokens, ..Default::default() })).collect()
     }
-
-    /// The backend's CUDA-graph cache counters, when it keeps one; `None` (the default) for a backend without graphs.
-    fn graph_counters(&self) -> Option<GraphCounters> {
-        None
+    /// The drafts of one speculative round, for every stream that asks for some, in one call: the engine's round loop makes exactly this call
+    /// whatever the family. `reqs` and the answer are in the same order, and `None` leaves a stream to its own drafter. The default is
+    /// [`Backend::propose_batch_scored`], so a backend that batches its drafter in any of the three hooks keeps its behaviour. A backend whose
+    /// head drafts for several streams in one pass (MTP, NextN, and the other batched heads) overrides this, and the engine needs no change.
+    fn draft_batch(&mut self, reqs: &[ProposeRequest]) -> Vec<Option<Proposal>> {
+        self.propose_batch_scored(reqs)
     }
+
+    /// The backend's CUDA-graph cache counters ([`GraphTelemetry::Counted`]), or why there are none: it runs graphs and does not count
+    /// them, or it runs none. Required.
+    fn graph_counters(&self) -> GraphTelemetry;
     /// A LOWER bound on the time to prefill positions `from..to` of a prompt (`from` tokens restored from the prefix cache), when the backend
     /// can state one (its family measured its rates; the bound must be optimistic, so a request it refuses could never have finished in
     /// time). `None` (the default): no bound, nothing is refused on time.
@@ -381,11 +497,10 @@ pub trait Backend {
 
     // ---- prefix cache (docs/PREFIX_CACHE.md). A backend that keeps the defaults is never cached.
 
-    /// What the backend reserved for a prefix cache (snapshot slots, KV pages) and the namespace its snapshots live in; `None`: this
-    /// backend cannot snapshot and restore a prompt's state (a family that has not proven it), so the engine never looks anything up.
-    fn prefix_caps(&self) -> Option<PrefixCaps> {
-        None
-    }
+    /// What the backend reserved for a prefix cache (snapshot slots, KV pages) and the namespace its snapshots live in
+    /// ([`PrefixStore::On`]), or [`PrefixStore::Off`] with the reason: this backend cannot snapshot and restore a prompt's state (a family
+    /// that has not proven it, or a boot without a cache), so the engine never looks anything up. Required.
+    fn prefix_store(&self) -> PrefixStore;
     /// The family's cut grid: every planned cut is rounded down to a multiple of this (0 or 1: off, the engine's
     /// `PrefixConfig::cut_align` default otherwise). A backend overrides it when its snapshots carry derived state whose
     /// restore is only exact on a structure boundary (the Bailing family's KDA recurrence resumes in 16-row chunks).
@@ -412,11 +527,9 @@ pub trait Backend {
         None
     }
     /// Pages of the cache's block pool no entry holds right now (the backend's own count: live slots and pending captures are outside the
-    /// index). `None` when the backend does not report a page count; planning then skips the page-aware eviction (every family that can run
-    /// out of pages should report it).
-    fn prefix_free_pages(&self) -> Option<usize> {
-        None
-    }
+    /// index), or [`FreePages::NotReported`] with the reason; planning then skips the page-aware eviction (every family that can run out of
+    /// pages should report it). Required.
+    fn prefix_free_pages(&self) -> FreePages;
     /// Put `slot` in the state a prefill of the first `len` tokens of the entry's prompt would have left it in: the sequence starts over from
     /// `handle` (the slot's previous state and pages are dropped, the entry's pages are shared by reference with the partial last page
     /// copied, the recurrent state, conv history and the draft's context are copied in, nothing is owed). The next `prefill_slice` is called
@@ -542,9 +655,10 @@ impl Drafter for CopyDrafter {
 pub struct ImageSpan {
     /// Index of the first placeholder token in the prompt.
     pub start: usize,
-    /// Placeholder tokens (= rows of encoder output).
+    /// Placeholder tokens: the span's length in the prompt, which is the backend's [`Backend::image_span_tokens`] for `merged` (one per
+    /// encoder row for a family whose span is its rows).
     pub tokens: usize,
-    /// The merged patch grid (rows, columns); `tokens == rows * columns`.
+    /// The merged patch grid (rows, columns) the encoder produced: one encoder row per cell.
     pub merged: (usize, usize),
     pub features: std::sync::Arc<dyn std::any::Any + Send + Sync>,
     /// The image's identity for the prefix cache: a hash of everything that decides its encoder output (the preprocessed pixels, their size, the
@@ -689,11 +803,28 @@ struct Seq {
     last_level_kept: bool,
     /// The reasoning budget while the thought is still open (`None` without a budget, and once `close` was committed).
     budget: Option<ReasoningBudget>,
+    /// The request's token constraint ([`Engine::submit_deferred_constrained`]); told of every committed token.
+    constraint: Option<Box<dyn TokenConstraint>>,
+    /// The first error the constraint returned for a committed token: the sequence fails at the end of the commit.
+    constraint_error: Option<String>,
+    /// The request's sampling penalties ([`Engine::submit_deferred_with_penalties`]); told of every committed token.
+    penalty: Option<PenaltyRule>,
 }
 
 impl Seq {
     fn generated(&self) -> usize {
         self.tokens.len() - self.prompt_len
+    }
+    /// The candidates this stream's rows are sampled from ([`constraint::candidates_for`]): the widest cut for a constrained or a
+    /// penalised stream.
+    fn candidates(&self, vocab: usize) -> usize {
+        constraint::candidates_for(&self.req.sampling, self.constraint.is_some() || self.penalty.is_some(), vocab)
+    }
+    /// The greedy flag `Backend::step_verified` gets: "samples at temperature 0, with no token constraint and no penalty". A constrained
+    /// row may refuse its argmax and a penalised row may move it, and both then need the row's candidates, which a greedy device verify
+    /// does not return.
+    fn device_greedy(&self) -> bool {
+        self.req.sampling.temperature == 0.0 && self.constraint.is_none() && self.penalty.is_none()
     }
     /// The most drafts a round may verify so that no row samples the budget's index while the thought is open (`None`: no limit).
     fn budget_draft_cap(&self) -> Option<usize> {
@@ -708,6 +839,15 @@ impl Seq {
         }
         if self.budget.is_some_and(|b| b.close == t) {
             self.budget = None;
+        }
+        if let Some(c) = self.constraint.as_mut() {
+            if let Err(e) = c.commit(t) {
+                self.constraint_error.get_or_insert(e);
+            }
+        }
+        // every committed token is generated history: a token the reasoning budget forced included
+        if let Some(r) = self.penalty.as_mut() {
+            r.commit(t);
         }
         self.tokens.push(t);
         if self.req.stop.contains(&t) {
@@ -814,6 +954,84 @@ impl PrefillPolicy {
 /// chunk, so that many short prompts share a step but a queue of long ones gets one chunk, as before.
 pub const PREFILL_STEP_ROWS: usize = 4096;
 
+/// Milliseconds one step may take while streams decode: the decode round plus the prefill slice it carries. A decoding stream waits about
+/// this long between two tokens, and the budget keeps the p95 decode gap under the 1.0 s target with a margin.
+pub const PREFILL_STEP_MS: f64 = 900.0;
+
+/// The least time a prefill slice is cut to while streams decode ([`decode_row_cap`]), however many decode: a prompt always makes progress.
+pub const PREFILL_MIN_SLICE_MS: f64 = 250.0;
+
+/// The KV tokens that weigh as much as one more decoding stream in a decode round's cost ([`StepBudget::decode_round_ms`]).
+pub const PREFILL_KV_STREAM_TOKENS: u64 = 32_768;
+
+/// What a step costs in milliseconds for one family: its decode round, and one prefill slice of `rows` rows, `prefill_fixed_ms +
+/// prefill_row_ms * rows`. While streams decode, the prefill a step adds is the time the decode round leaves in
+/// [`StepBudget::step_ms`], so the decoders' wait stays inside the budget whatever the family, and no slice is cut below
+/// [`PREFILL_MIN_SLICE_MS`]. A family with its own measurements overrides [`Backend::step_budget`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StepBudget {
+    /// The step's time budget, decode round included.
+    pub step_ms: f64,
+    /// The least time a prefill slice is given while streams decode.
+    pub min_slice_ms: f64,
+    /// The fixed cost of one prefill slice, whatever its rows.
+    pub prefill_fixed_ms: f64,
+    /// The cost of one prefill row.
+    pub prefill_row_ms: f64,
+    /// The fixed cost of a decode round.
+    pub decode_fixed_ms: f64,
+    /// The cost of one decoding stream in a decode round.
+    pub decode_stream_ms: f64,
+}
+
+impl StepBudget {
+    /// The GB10 table for the Qwen serve path, fitted to the 16-slot measurements of X218 #529 (am423's review). Solo prefill of slices
+    /// of 256, 819 and 4,096 rows ran at about 745, 983 and 1,125 tokens/s; a 16-stream decode round took about 96 ms; and a 256-row
+    /// slice beside 15 decoders gave a decode gap of about 435 ms, which this table reproduces.
+    pub const GB10_QWEN: StepBudget = StepBudget {
+        step_ms: PREFILL_STEP_MS,
+        min_slice_ms: PREFILL_MIN_SLICE_MS,
+        prefill_fixed_ms: 124.0,
+        prefill_row_ms: 0.858,
+        decode_fixed_ms: 30.0,
+        decode_stream_ms: 4.1,
+    };
+
+    /// Milliseconds one decode round takes for `decoding` streams that hold `kv_tokens` tokens in all.
+    pub fn decode_round_ms(&self, decoding: usize, kv_tokens: u64) -> f64 {
+        self.decode_fixed_ms + self.decode_stream_ms * (decoding as f64 + kv_tokens as f64 / PREFILL_KV_STREAM_TOKENS as f64)
+    }
+
+    /// Milliseconds one prefill slice of `rows` rows takes.
+    pub fn prefill_ms(&self, rows: usize) -> f64 {
+        self.prefill_fixed_ms + self.prefill_row_ms * rows as f64
+    }
+
+    /// The most rows a prefill slice may have in `ms` of time, at least one and at most [`PREFILL_STEP_ROWS`].
+    pub fn rows_within(&self, ms: f64) -> usize {
+        let rows = ((ms - self.prefill_fixed_ms) / self.prefill_row_ms).floor();
+        if rows < 1.0 {
+            1
+        } else {
+            (rows as usize).min(PREFILL_STEP_ROWS)
+        }
+    }
+}
+
+/// The most prompt rows one prefill slice may run in a step, given the streams decoding in it and the KV tokens they hold (the sum of their
+/// lengths). `None` when no stream decodes: no limit, so a lone prompt gets the backend's full chunk and the full [`PREFILL_STEP_ROWS`] budget,
+/// as before. Otherwise the rows whose slice fits in the time the decode round leaves in the step (`budget.step_ms` less
+/// [`StepBudget::decode_round_ms`]), and never less than `budget.min_slice_ms`. The decode round grows with the streams (one GEMM row each) and
+/// with their depth (attention reads every KV token), so the cap falls with both, and smoothly. Prefill is row-invariant, so the cut changes
+/// when a prompt's rows run, never a bit of any reply.
+pub fn decode_row_cap(budget: &StepBudget, decoding: usize, kv_tokens: u64) -> Option<usize> {
+    if decoding == 0 {
+        return None;
+    }
+    let left = (budget.step_ms - budget.decode_round_ms(decoding, kv_tokens)).max(budget.min_slice_ms);
+    Some(budget.rows_within(left))
+}
+
 /// Steps after which a waiting prompt that keeps being passed over for shorter ones is served first (`PrefillPolicy::Burst`).
 pub const PREFILL_PASS_GUARD: u32 = 8;
 
@@ -851,6 +1069,18 @@ impl Default for TreeConfig {
 pub struct PrefillStats {
     pub processed: u64,
     pub cached: u64,
+}
+
+/// Steps the engine refused near a request or drain deadline (`Engine::step` returned `Ok(false)` before any work), by reason. Counters only
+/// grow. A refused step runs nothing, decode rounds included, so a stream in flight waits until the deadline passes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UrgentSkips {
+    /// The step's estimated time did not fit before the deadline.
+    pub no_time: u64,
+    /// The backend cannot cap its prefill slices ([`RowLimit::Unsupported`]), so the step's length is unknown.
+    pub row_limit_unsupported: u64,
+    /// The backend's reason for the last `row_limit_unsupported` refusal.
+    pub why: Option<&'static str>,
 }
 
 /// What a backend's CUDA-graph cache has done so far (counters only grow). Hits are replays of a captured graph; misses are windows that ran
@@ -901,24 +1131,32 @@ pub struct Engine<B: Backend> {
     prefill_batching: bool,
     slice_deadline: Option<std::time::Instant>,
     max_step_time: std::time::Duration,
+    urgent_skips: UrgentSkips,
     /// Sequences that failed while the others went on (prefill, a row that could not be sampled, a backend error that served
     /// only them), with the reason (`take_failed`). Each is already released.
     failed: Vec<(u64, Failure)>,
     done: Vec<Output>,
     events: Vec<Event>,
     next_id: u64,
+    /// The slots whose request reads full rows (`Backend::watch_full_rows`): watched from admission until the slot is released.
+    full_row_slots: std::collections::BTreeSet<usize>,
     spec: SpecStats,
     /// The prefix cache, when the backend supports one and it was asked for (`with_prefix_cache`).
     prefix: Option<PrefixState>,
     /// Clip drafts at a reasoning budget's index (on unless a test turns it off to prove the commit-time rule alone).
     budget_clip: bool,
     budget_stats: BudgetStats,
+    penalty_stats: PenaltyStats,
 }
 
 struct Prefilling {
     full_row: bool,
     /// The request's reasoning budget ([`Engine::submit_deferred_with_budget`]).
     budget: Option<ReasoningBudget>,
+    /// The request's token constraint ([`Engine::submit_deferred_constrained`]).
+    constraint: Option<Box<dyn TokenConstraint>>,
+    /// The request's sampling penalties, never neutral ([`Engine::submit_deferred_with_penalties`]).
+    penalties: Option<Penalties>,
     id: u64,
     slot: usize,
     req: Request,
@@ -934,6 +1172,10 @@ struct Prefilling {
 }
 
 impl Prefilling {
+    /// The candidates the prompt's last row is sampled from ([`constraint::candidates_for`]).
+    fn candidates(&self, vocab: usize) -> usize {
+        constraint::candidates_for(&self.req.sampling, self.constraint.is_some() || self.penalties.is_some(), vocab)
+    }
     /// The prompt uses the prefix cache: it was restored from a hit, or it has snapshots to take or hold. Its slices run one prompt at a time
     /// (a restore resumes ONE slot; a snapshot is taken inside ONE prompt's chunk, `Backend::prefill_slice_cuts`); only a prompt that does not
     /// is handed to `Backend::prefill_slices` with others.
@@ -950,8 +1192,57 @@ enum SliceResult {
     Failed { why: String, captured: Vec<Captured> },
 }
 
+/// What one verify round decides for one sequence, before anything is applied or committed (`Engine::decode_round`). Not the
+/// constraint module's `Verdict` (what a rule allows at one state), which the crate re-exports.
+struct RoundVerdict {
+    /// The row samples the sequence commits from, with a reasoning budget's forced close applied.
+    samples: Vec<u32>,
+    /// The drafts accepted (after a budget's cut): the sequence commits `a + 1` tokens.
+    a: usize,
+    /// Set when the reasoning budget forced a close in this run: whether that close cut a drafted run short.
+    forced: Option<bool>,
+    /// Index, within the committed run, of the token that finishes the sequence, if one does.
+    finish_at: Option<usize>,
+}
+
+impl RoundVerdict {
+    /// The verdict of a sequence whose rows sampled `samples` against its `drafts`: the arithmetic the round's bookkeeping applies.
+    fn of(s: &Seq, drafts: &[u32], mut samples: Vec<u32>) -> RoundVerdict {
+        let mut a = accept(drafts, &samples);
+        let mut forced = None;
+        // the reasoning budget, on the tokens this round commits: a forced close ends the run there (rows past it were conditioned on the
+        // draft it replaces)
+        if let Some(b) = s.budget {
+            if let Some(j) = budget_force_in_run(b, s.generated(), a, |i| samples[i]) {
+                samples[j] = b.close;
+                forced = Some(j < a);
+                a = j;
+            }
+        }
+        // the run finishes the sequence at its first stop token, or at its length limit (`Seq::push`, token by token)
+        let generated = s.generated();
+        let finish_at = samples[..=a]
+            .iter()
+            .enumerate()
+            .find(|&(idx, &t)| s.req.stop.contains(&t) || generated + idx + 1 >= s.req.max_new)
+            .map(|(idx, _)| idx);
+        RoundVerdict { samples, a, forced, finish_at }
+    }
+}
+
 impl<B: Backend> Engine<B> {
+    #[cfg(any(test, feature = "testing"))]
     pub fn new(backend: B, admission: Admission, cfg: EngineConfig, make_drafter: Box<dyn Fn() -> Box<dyn Drafter>>) -> Self {
+        Self::assemble(backend, admission, cfg, make_drafter)
+    }
+
+    /// What [`Engine::new`] and [`EngineBuilder::build`] both do.
+    pub(crate) fn assemble(
+        backend: B,
+        admission: Admission,
+        cfg: EngineConfig,
+        make_drafter: Box<dyn Fn() -> Box<dyn Drafter>>,
+    ) -> Self {
         let round_cost = RoundCost {
             verify: StepCost::rows_only(cfg.cost.clone()),
             tree_verify: None,
@@ -978,14 +1269,17 @@ impl<B: Backend> Engine<B> {
             prefill_batching: true,
             slice_deadline: None,
             max_step_time: std::time::Duration::ZERO,
+            urgent_skips: UrgentSkips::default(),
             failed: Vec::new(),
             done: Vec::new(),
             events: Vec::new(),
             next_id: 0,
+            full_row_slots: Default::default(),
             spec: SpecStats::default(),
             prefix: None,
             budget_clip: true,
             budget_stats: BudgetStats::default(),
+            penalty_stats: PenaltyStats::default(),
         }
     }
 
@@ -1000,6 +1294,30 @@ impl<B: Backend> Engine<B> {
     /// How often reasoning budgets acted since the engine started.
     pub fn budget_stats(&self) -> BudgetStats {
         self.budget_stats
+    }
+
+    /// How often sampling penalties ran, and how often a row needed the full-row fallback, since the engine started.
+    pub fn penalty_stats(&self) -> PenaltyStats {
+        self.penalty_stats
+    }
+
+    /// Whether this engine applies `p` (neutral penalties are always accepted: they change nothing). Pure. Refuses by field name what
+    /// `Penalties::validate` refuses, a `logit_bias` id outside the vocabulary, and any penalty on a backend that cannot read a full
+    /// logits row back ([`Backend::full_rows`]), since the exact fallback needs one.
+    pub fn validate_penalties(&self, p: &Penalties) -> Result<(), SubmitError> {
+        let Some(field) = p.first_field() else { return Ok(()) };
+        p.validate().map_err(|e| SubmitError::Invalid(e.message))?;
+        let vocab = self.backend.vocab_size();
+        if let Some(&(id, _)) = p.logit_bias.iter().find(|&&(id, _)| id as usize >= vocab) {
+            return Err(SubmitError::Invalid(format!("logit_bias names token {id}, outside the vocabulary of {vocab}")));
+        }
+        if let FullRows::Unsupported(why) = self.backend.full_rows() {
+            return Err(SubmitError::Invalid(format!(
+                "{field} is not supported by this runtime yet: sampling penalties need the backend's full logits row for their exact \
+                 fallback ({why})"
+            )));
+        }
+        Ok(())
     }
 
     /// Choose how drafts are budgeted, with the cost of a round (verify step, draft, attention over the contexts) the `Curve` and
@@ -1034,10 +1352,10 @@ impl<B: Backend> Engine<B> {
     }
 
     /// Use the backend's prefix cache (`docs/PREFIX_CACHE.md`): look a prompt's prefix up before prefilling it, restore the state of the
-    /// longest stored one, and leave snapshots of this prompt behind. A backend that cannot snapshot (`Backend::prefix_caps` is `None`) or
+    /// longest stored one, and leave snapshots of this prompt behind. A backend that cannot snapshot (`Backend::prefix_store` is `Off`) or
     /// whose budget cannot hold two entries leaves the engine uncached, whatever this is asked.
     pub fn with_prefix_cache(mut self, cfg: PrefixConfig) -> Self {
-        if let Some(caps) = self.backend.prefix_caps() {
+        if let Some(caps) = self.backend.prefix_store().caps() {
             if caps.budget.enabled() {
                 // the family's own cut grid (its snapshots' derived-state boundary) when the config leaves it off
                 let cfg =
@@ -1120,11 +1438,14 @@ impl<B: Backend> Engine<B> {
         }
         let mut at = 0usize;
         for im in &req.images {
-            if im.tokens == 0
-                || im.tokens != im.merged.0 * im.merged.1
-                || im.start < at
-                || im.start + im.tokens > req.prompt.len()
-            {
+            let span = self.backend.image_span_tokens(im.merged);
+            if im.tokens == 0 || im.tokens != span {
+                return Err(SubmitError::Invalid(format!(
+                    "image span at {} of {} tokens ({}x{}) is not the {span} positions this model lays out for that grid",
+                    im.start, im.tokens, im.merged.0, im.merged.1
+                )));
+            }
+            if im.start < at || im.start + im.tokens > req.prompt.len() {
                 return Err(SubmitError::Invalid(format!(
                     "image span at {} of {} tokens ({}x{}) does not fit the prompt of {} tokens",
                     im.start,
@@ -1182,10 +1503,44 @@ impl<B: Backend> Engine<B> {
     /// [`Engine::submit_deferred`] with a reasoning budget ([`ReasoningBudget`]): the reply starts inside a thought, and `close` is
     /// committed at index `budget.after` unless the reply closed the thought before.
     pub fn submit_deferred_with_budget(&mut self, req: Request, budget: Option<ReasoningBudget>) -> Result<u64, SubmitError> {
+        self.submit_deferred_constrained(req, budget, None)
+    }
+
+    /// [`Engine::submit_deferred_with_budget`] with a token constraint ([`TokenConstraint`]): every token the reply commits, the first
+    /// included, is one the rule allows (or the rule's own choice where it allows none of the candidates). Drafting stays on; see the
+    /// `constraint` module for why the reply is still byte-identical to serial decoding.
+    pub fn submit_deferred_constrained(
+        &mut self,
+        req: Request,
+        budget: Option<ReasoningBudget>,
+        constraint: Option<Box<dyn TokenConstraint>>,
+    ) -> Result<u64, SubmitError> {
+        self.submit_deferred_with_penalties(req, budget, constraint, None)
+    }
+
+    /// [`Engine::submit_deferred_constrained`] with sampling penalties ([`penalty`]). Neutral penalties are dropped, so such a request
+    /// takes exactly the path of one without them. With a token constraint too, the constraint judges the penalised row
+    /// ([`penalty::PenaltyRule::choose_constrained`]).
+    pub fn submit_deferred_with_penalties(
+        &mut self,
+        req: Request,
+        budget: Option<ReasoningBudget>,
+        constraint: Option<Box<dyn TokenConstraint>>,
+        penalties: Option<Penalties>,
+    ) -> Result<u64, SubmitError> {
+        let penalties = penalties.filter(|p| !p.is_neutral());
+        if let Some(p) = &penalties {
+            self.validate_penalties(p)?;
+        }
         self.validate(&req)?;
         self.would_admit(&req)?;
         let tokens = Self::tokens_of(&req)?;
         let slot = self.admission.admit(tokens)?;
+        if penalties.is_some() {
+            // before the slot's first prefill, prefix restore or full hit: the backend keeps this slot's rows from now on
+            self.backend.watch_full_rows(slot, true);
+            self.full_row_slots.insert(slot);
+        }
         let id = self.next_id;
         self.next_id += 1;
         self.prefilling.push_back(Prefilling {
@@ -1199,6 +1554,8 @@ impl<B: Backend> Engine<B> {
             passed: 0,
             full_row: false,
             budget,
+            constraint,
+            penalties,
         });
         Ok(id)
     }
@@ -1238,10 +1595,18 @@ impl<B: Backend> Engine<B> {
         }
     }
 
-    /// Give a sequence's slot and memory back and record why it failed (the others go on).
-    fn fail_seq(&mut self, slot: usize, id: u64, why: Failure) {
+    /// Give a slot back to the backend and to admission, unwatching its full rows first if its request read them.
+    fn free_slot(&mut self, slot: usize) {
+        if self.full_row_slots.remove(&slot) {
+            self.backend.watch_full_rows(slot, false);
+        }
         self.backend.release(slot);
         self.admission.release(slot);
+    }
+
+    /// Give a sequence's slot and memory back and record why it failed (the others go on).
+    fn fail_seq(&mut self, slot: usize, id: u64, why: Failure) {
+        self.free_slot(slot);
         self.failed.push((id, why));
     }
 
@@ -1348,7 +1713,7 @@ impl<B: Backend> Engine<B> {
             for v in st.index.evict_for_snapshots(cuts.len(), free) {
                 self.backend.prefix_release(v);
             }
-            if let Some(free_pages) = self.backend.prefix_free_pages() {
+            if let Some(free_pages) = self.backend.prefix_free_pages().reported() {
                 // and room for every planned capture's pages (nested cuts share their pages, so the largest cut is what they need):
                 // evict the least recently used entries nothing pins until the pages fit. A cut the room could not be made for (only
                 // pinned entries were left) is skipped on its own, counted like one past the reach; the shorter cuts that fit stay.
@@ -1356,7 +1721,7 @@ impl<B: Backend> Engine<B> {
                 for v in st.index.evict_for_pages(need_pages, free_pages) {
                     self.backend.prefix_release(v);
                 }
-                let free_pages = self.backend.prefix_free_pages().unwrap_or(0);
+                let free_pages = self.backend.prefix_free_pages().reported().unwrap_or(0);
                 let planned = cuts.len();
                 cuts.retain(|&c| c.div_ceil(gb_sched::prefix::BLOCK_TOKENS) <= free_pages);
                 st.index.stats.no_room += (planned - cuts.len()) as u64;
@@ -1538,7 +1903,7 @@ impl<B: Backend> Engine<B> {
                 Err(e) => Ok(SliceResult::Failed { why: e.message, captured: Vec::new() }),
             };
         }
-        let cand = p.req.sampling.candidate_count(self.backend.vocab_size());
+        let cand = p.candidates(self.backend.vocab_size());
         let cuts: &[usize] = p.cache.as_ref().map_or(&[], |c| &c.cuts);
         let (step, captured) = if cuts.is_empty() {
             (self.backend.prefill_slice(p.slot, &p.req.prompt, &p.req.images, p.done, cand), Vec::new())
@@ -1611,13 +1976,50 @@ impl<B: Backend> Engine<B> {
                 self.prefix_commit(c);
             }
             let records = self.backend.take_score_records(p.slot);
-            self.backend.release(p.slot);
-            self.admission.release(p.slot);
+            self.free_slot(p.slot);
             let logits_rows = self.backend.take_score_rows();
             self.scores.push((p.id, score::Scored { logits_row: row.values, logits_rows, records, cached_tokens: p.hit }));
             return;
         }
-        let first = match try_choose(&row.values, &row.ids, p.req.prompt.len() as u64, &p.req.sampling) {
+        let vocab = self.backend.vocab_size();
+        let own = p.candidates(vocab);
+        let position = p.req.prompt.len() as u64;
+        // the penalties' history at the first token is the prompt alone
+        let penalty = p.penalties.take().map(|pen| PenaltyRule::new(pen, &p.req.prompt));
+        let first: Result<u32, Failure> = match (p.constraint.as_mut(), &penalty) {
+            (Some(c), None) => constraint::choose(c.as_mut(), &[], &row, own, position, &p.req.sampling).map_err(Failure::from),
+            (Some(c), Some(r)) => {
+                let (backend, slot) = (&mut self.backend, p.slot);
+                r.choose_constrained(
+                    c.as_mut(),
+                    &[],
+                    &row,
+                    own,
+                    vocab,
+                    position,
+                    &p.req.sampling,
+                    || backend.full_row(RowAt::Prefill { slot }),
+                    &mut self.penalty_stats,
+                )
+                .map_err(Failure::from)
+            }
+            (None, Some(r)) => {
+                let (backend, slot) = (&mut self.backend, p.slot);
+                r.choose(
+                    &[],
+                    &row,
+                    own,
+                    vocab,
+                    position,
+                    &p.req.sampling,
+                    || backend.full_row(RowAt::Prefill { slot }),
+                    &mut self.penalty_stats,
+                )
+                .map_err(Failure::from)
+            }
+            (None, None) => try_choose(&row.values, &row.ids, position, &p.req.sampling).map_err(Failure::Sampling),
+        };
+        let first = match first {
             // a budget of 0 thinking tokens forces the close as the first token (index 0 is always committed alone)
             Ok(t) => match p.budget {
                 Some(b) if b.after == 0 && t != b.close => {
@@ -1630,7 +2032,7 @@ impl<B: Backend> Engine<B> {
                 // the backend already holds this slot's prompt: give everything back (its snapshots included: a prompt whose last row
                 // could not be sampled is not trusted to have left sound state)
                 self.prefix_discard(p.cache.take(), Vec::new());
-                self.fail_seq(p.slot, p.id, Failure::Sampling(e));
+                self.fail_seq(p.slot, p.id, e);
                 return;
             }
         };
@@ -1658,8 +2060,14 @@ impl<B: Backend> Engine<B> {
             kept_depth: 0,
             last_level_kept: false,
             budget: p.budget,
+            constraint: p.constraint,
+            constraint_error: None,
+            penalty,
         };
-        if seq.push(first) {
+        let done = seq.push(first);
+        if let Some(m) = seq.constraint_error.take() {
+            self.fail_seq(seq.slot, seq.out.id, Failure::Constraint(m));
+        } else if done {
             self.finish(seq);
         } else {
             Self::report_progress(&mut self.events, &mut seq);
@@ -1694,8 +2102,7 @@ impl<B: Backend> Engine<B> {
     }
 
     fn finish(&mut self, mut seq: Seq) {
-        self.backend.release(seq.slot);
-        self.admission.release(seq.slot);
+        self.free_slot(seq.slot);
         seq.out.tokens = seq.tokens[seq.prompt_len..].to_vec();
         self.events.push(Event {
             id: seq.out.id,
@@ -1732,8 +2139,7 @@ impl<B: Backend> Engine<B> {
                 }
                 c => self.prefix_discard(c, Vec::new()),
             }
-            self.backend.release(p.slot);
-            self.admission.release(p.slot);
+            self.free_slot(p.slot);
             if p.full_row {
                 return true;
             }
@@ -1765,6 +2171,7 @@ impl<B: Backend> Engine<B> {
                     .max(self.max_step_time.saturating_mul(2) + std::time::Duration::from_millis(20))
         });
         if urgent && !self.work_fits() {
+            self.urgent_skips.no_time += 1;
             return Ok(false);
         }
         // A single score slice can still monopolize a decode turn if it contains
@@ -1773,17 +2180,45 @@ impl<B: Backend> Engine<B> {
         // retain the one-slice fairness guard; urgent teardown stays fail-closed.
         let mixed_score = self.prefilling.iter().any(|p| p.full_row)
             && (!self.active.is_empty() || self.prefilling.iter().any(|p| !p.full_row));
-        let limited = (urgent || mixed_score) && self.backend.set_prefill_row_limit(Some(128));
+        // While streams decode, the prefill a step adds is capped by their load ([`decode_row_cap`], read before this step's decode round):
+        // the backend cuts its slices to the cap when it can, and the step's row budget is the cap either way.
+        let decode_cap = if self.prefilling.is_empty() { None } else { self.decode_row_cap_now() };
+        let urgent_cap = (urgent || mixed_score).then_some(128);
+        let slice_cap = match (urgent_cap, decode_cap) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let answer = slice_cap.map(|rows| self.backend.set_prefill_row_limit(Some(rows)));
+        let limited = answer.is_some_and(RowLimit::applied);
         if urgent && !limited {
+            // Nothing is stepped, decode rounds included, until the deadline passes: the refusal is unchanged, and is now counted and
+            // said once (it was silent).
+            let why = match answer {
+                Some(RowLimit::Unsupported(why)) => why,
+                _ => "no cap was asked",
+            };
+            if self.urgent_skips.row_limit_unsupported == 0 {
+                eprintln!(
+                    "rexl3 level=warn event=urgent_steps_skipped reason=row_limit_unsupported why=\"{why}\" effect=\"no step runs \
+                     until the deadline passes\""
+                );
+            }
+            self.urgent_skips.row_limit_unsupported += 1;
+            self.urgent_skips.why = Some(why);
             return Ok(false);
         }
         let t = std::time::Instant::now();
-        let result = self.step_inner(urgent);
+        let result = self.step_inner(urgent, decode_cap.unwrap_or(PREFILL_STEP_ROWS));
         self.max_step_time = self.max_step_time.max(t.elapsed());
         if limited {
             self.backend.set_prefill_row_limit(None);
         }
         result
+    }
+
+    /// The steps refused near a deadline so far, by reason ([`UrgentSkips`]).
+    pub fn urgent_skips(&self) -> UrgentSkips {
+        self.urgent_skips
     }
 
     fn work_fits(&self) -> bool {
@@ -1796,13 +2231,14 @@ impl<B: Backend> Engine<B> {
         })
     }
 
-    fn step_inner(&mut self, urgent: bool) -> Result<bool, StepError> {
+    fn step_inner(&mut self, urgent: bool, step_rows: usize) -> Result<bool, StepError> {
         // one decode round for the running sequences, then one prefill slice for the next queued prompt in turn: a long prompt
         // delays the others by one slice a round instead of stalling them for its whole prefill, and a short prompt behind it
         // gets its slice at the next turn
         let more = if self.active.is_empty() { false } else { self.decode_round()? };
         // `Serial` runs one slice; `Burst` several while a burst of prompts waits, each to the prompt `pick_next_prefill` puts in front,
-        // and the backend gets them in one call when it can put short prompts through one forward
+        // and the backend gets them in one call when it can put short prompts through one forward. `step_rows` is the step's row budget
+        // (see [`decode_row_cap`]).
         if urgent && !self.work_fits() {
             return Ok(more);
         }
@@ -1816,13 +2252,13 @@ impl<B: Backend> Engine<B> {
             }
         }
         if slices >= 2 && self.prefill_batching {
-            self.advance_prefills(slices)?;
+            self.advance_prefills(slices, step_rows)?;
         } else {
             let mut rows = 0usize;
             for i in 0..slices {
                 if let Some(at) = self.choose_prefill() {
-                    let r = self.slice_rows(at);
-                    if i > 0 && rows + r > PREFILL_STEP_ROWS {
+                    let r = self.slice_rows(at, step_rows);
+                    if i > 0 && rows + r > step_rows {
                         break;
                     }
                     rows += r;
@@ -1836,10 +2272,16 @@ impl<B: Backend> Engine<B> {
         Ok(more || self.busy())
     }
 
-    /// Rows a slice of the waiting prompt at `at` counts against [`PREFILL_STEP_ROWS`]: what is left of it, at most one budget.
-    fn slice_rows(&self, at: usize) -> usize {
+    /// Rows a slice of the waiting prompt at `at` counts against the step's row budget `budget`: what is left of it, at most one budget.
+    fn slice_rows(&self, at: usize, budget: usize) -> usize {
         let p = &self.prefilling[at];
-        (p.req.prompt.len() - p.done).min(PREFILL_STEP_ROWS)
+        (p.req.prompt.len() - p.done).min(budget)
+    }
+
+    /// [`decode_row_cap`] for the streams decoding now: how many they are, and the KV tokens they hold, under this family's [`StepBudget`].
+    fn decode_row_cap_now(&self) -> Option<usize> {
+        let kv: u64 = self.active.iter().map(|s| s.tokens.len() as u64).sum();
+        decode_row_cap(&self.backend.step_budget().table(), self.active.len(), kv)
     }
 
     /// One slice for each of the next `k` waiting prompts (the order `pick_next_prefill` gives), in turn. Each prompt first consults the prefix
@@ -1851,13 +2293,13 @@ impl<B: Backend> Engine<B> {
     /// ends in the same tail, `settle_slice`, whichever call served it: a recoverable backend error fails the prompts whose rows the backend
     /// could not produce (NaN) and no other, a finished prompt is sampled, leaves its snapshots and joins the running set, an unfinished one
     /// goes to the back of the queue. A fatal error puts back every prompt not yet settled, in order, and stops.
-    fn advance_prefills(&mut self, k: usize) -> Result<(), StepError> {
+    fn advance_prefills(&mut self, k: usize, budget: usize) -> Result<(), StepError> {
         let mut picked: Vec<Option<Prefilling>> = Vec::new();
         let mut rows = 0usize;
         for i in 0..k {
             let Some(at) = self.choose_prefill() else { break };
-            let r = self.slice_rows(at);
-            if i > 0 && rows + r > PREFILL_STEP_ROWS {
+            let r = self.slice_rows(at, budget);
+            if i > 0 && rows + r > budget {
                 break;
             }
             rows += r;
@@ -1927,7 +2369,7 @@ impl<B: Backend> Engine<B> {
                     prompt: &p.req.prompt,
                     images: &p.req.images,
                     done: p.done,
-                    candidates: p.req.sampling.candidate_count(vocab),
+                    candidates: p.candidates(vocab),
                 })
                 .collect();
             self.backend.prefill_slices(&jobs)
@@ -2054,7 +2496,7 @@ impl<B: Backend> Engine<B> {
                     ProposeRequest { slot: s.slot, tokens: &s.tokens, sampling: &s.req.sampling, max: ask_max[i] }
                 })
                 .collect();
-            self.backend.propose_batch_scored(&reqs)
+            self.backend.draft_batch(&reqs)
         };
         // a recoverable drafting error only costs this round its native drafts (the sequences' own drafters fill in; drafts
         // never change what is emitted); a fatal one stops the engine
@@ -2066,6 +2508,14 @@ impl<B: Backend> Engine<B> {
                 Some(d) => d,
                 None => Proposal { tokens: s.drafter.propose(&s.tokens, &s.req.sampling, ask_max[i]), ..Default::default() },
             };
+        }
+        // a draft the stream's constraint refuses can never be accepted (it never equals a masked sample): do not spend verify rows on it
+        // or on anything after it
+        for (s, p) in self.active.iter_mut().zip(proposals.iter_mut()) {
+            if let Some(c) = s.constraint.as_mut() {
+                let k = c.valid_prefix(&p.tokens);
+                p.tokens.truncate(k);
+            }
         }
         let draft_ns = t_draft.elapsed().as_nanos() as u64;
         // what the draft that ran is modelled to have cost: a decision made after it holds the round to its whole-round rate
@@ -2132,10 +2582,10 @@ impl<B: Backend> Engine<B> {
             })
             .collect();
         let vocab = self.backend.vocab_size();
-        let cand = self.active.iter().map(|s| s.req.sampling.candidate_count(vocab)).max().unwrap();
-        // the backend may verify all-greedy windows on the device (fewer readback bytes); the flag of
-        // each request is exactly "samples at temperature 0" and a backend must ignore it if it cannot
-        let greedy: Vec<bool> = self.active.iter().map(|s| s.req.sampling.temperature == 0.0).collect();
+        let cand = self.active.iter().map(|s| s.candidates(vocab)).max().unwrap();
+        // the backend may verify all-greedy windows on the device (fewer readback bytes); the flag of each request is
+        // `Seq::device_greedy`, and a backend must ignore it if it cannot use it
+        let greedy: Vec<bool> = self.active.iter().map(Seq::device_greedy).collect();
         let t_verify = Instant::now();
         let outs = self.backend.step_verified(&reqs, cand, &greedy);
         let verify_ns = t_verify.elapsed().as_nanos() as u64;
@@ -2152,13 +2602,54 @@ impl<B: Backend> Engine<B> {
             }
         }
         // each sequence's rows are sampled on their own: one that cannot be (a NaN logit) fails alone below
-        let all_samples: Vec<Result<Vec<u32>, SamplingError>> = self
+        // a constrained or penalised stream's rows are sampled lazily along the accepted run, each at the state its drafts reached
+        // (`constraint::walk_with`)
+        let (backend, penalty_stats) = (&mut self.backend, &mut self.penalty_stats);
+        let all_samples: Vec<Result<Vec<u32>, Failure>> = self
             .active
-            .iter()
+            .iter_mut()
             .zip(&outs)
-            .map(|(s, rows)| {
+            .zip(&reqs)
+            .enumerate()
+            .map(|(i, ((s, rows), req))| {
                 let base = s.tokens.len() as u64;
-                rows.iter().enumerate().map(|(j, r)| try_choose(&r.values, &r.ids, base + j as u64, &s.req.sampling)).collect()
+                let own = s.candidates(vocab);
+                if let Some(r) = s.penalty.as_ref() {
+                    let parents: Vec<i32> = (0..req.tokens.len() as i32).map(|i| i - 1).collect();
+                    let mut rule = s.constraint.as_mut();
+                    return constraint::walk_with(&req.tokens, &parents, rows.len(), &s.req.stop, |path, j| {
+                        let full = || backend.full_row(RowAt::Step { req: i, row: j });
+                        let (at, sampling) = (base + j as u64, &s.req.sampling);
+                        match rule.as_mut() {
+                            Some(c) => {
+                                r.choose_constrained(c.as_mut(), path, &rows[j], own, vocab, at, sampling, full, penalty_stats)
+                            }
+                            None => r.choose(path, &rows[j], own, vocab, at, sampling, full, penalty_stats),
+                        }
+                    })
+                    .map_err(Failure::from);
+                }
+                match s.constraint.as_mut() {
+                    None => rows
+                        .iter()
+                        .enumerate()
+                        .map(|(j, r)| try_choose(&r.values, &r.ids, base + j as u64, &s.req.sampling).map_err(Failure::Sampling))
+                        .collect(),
+                    Some(c) => {
+                        let parents: Vec<i32> = (0..req.tokens.len() as i32).map(|i| i - 1).collect();
+                        constraint::walk(
+                            c.as_mut(),
+                            &req.tokens,
+                            &parents,
+                            rows,
+                            own,
+                            |j| base + j as u64,
+                            &s.req.sampling,
+                            &s.req.stop,
+                        )
+                        .map_err(Failure::from)
+                    }
+                }
             })
             .collect();
         let mut still = Vec::with_capacity(self.active.len());
@@ -2166,35 +2657,61 @@ impl<B: Backend> Engine<B> {
         let streams = reqs.len();
         let rows: usize = reqs.iter().map(|r| r.tokens.len()).sum();
         let mut commit_ns = 0u64;
-        for ((((mut s, req), samples), prop), preds) in
-            std::mem::take(&mut self.active).into_iter().zip(&reqs).zip(all_samples).zip(&proposals).zip(&margin_preds)
+        // Each sequence's verdict comes first, touching neither the sequence nor the backend: what it commits, whether it finishes, and what
+        // the backend keeps for it. The round's commits then go out as ONE call (`Backend::commit_many`), and the bookkeeping that depends on
+        // them runs in the order of the sequences, as the per-sequence loop ran it, so a fatal error stops at the sequence it came from.
+        let verdicts: Vec<Result<RoundVerdict, Failure>> = self
+            .active
+            .iter()
+            .zip(&reqs)
+            .zip(all_samples)
+            .map(|((s, req), samples)| samples.map(|samples| RoundVerdict::of(s, &req.tokens[1..], samples)))
+            .collect();
+        let mut commits: Vec<(usize, usize)> = Vec::new();
+        let mut commit_at: Vec<Option<usize>> = Vec::with_capacity(verdicts.len());
+        for (s, v) in self.active.iter().zip(&verdicts) {
+            commit_at.push(match v {
+                Ok(v) if v.finish_at.is_none() => {
+                    commits.push((s.slot, v.a + 1));
+                    Some(commits.len() - 1)
+                }
+                _ => None,
+            });
+        }
+        let t = Instant::now();
+        let mut answers = if commits.is_empty() { Vec::new() } else { self.backend.commit_many(&commits) };
+        commit_ns += t.elapsed().as_nanos() as u64;
+        if answers.len() != commits.len() {
+            return Err(StepError::BackendShape(format!("{} commit answers for {} commits", answers.len(), commits.len())));
+        }
+        // an error the backend recorded for the batch and did not pin on one commit belongs to every commit that came back clean
+        if let Some(m) = self.backend_fault()? {
+            for a in answers.iter_mut().filter(|a| a.is_none()) {
+                *a = Some(BackendError::retryable(m.clone()));
+            }
+        }
+        for (i, ((((mut s, req), verdict), prop), preds)) in
+            std::mem::take(&mut self.active).into_iter().zip(&reqs).zip(verdicts).zip(&proposals).zip(&margin_preds).enumerate()
         {
             if fatal.is_some() {
                 still.push(s); // the engine is stopping: leave the rest as they were
                 continue;
             }
-            let mut samples = match samples {
+            let v = match verdict {
                 Ok(v) => v,
                 Err(e) => {
-                    self.fail_seq(s.slot, s.out.id, Failure::Sampling(e));
+                    self.fail_seq(s.slot, s.out.id, e);
                     continue;
                 }
             };
             let drafts = &req.tokens[1..];
-            let mut a = accept(drafts, &samples);
-            // the reasoning budget, on the tokens this round commits: a forced close ends the run there (rows past it were conditioned
-            // on the draft it replaces)
-            if let Some(b) = s.budget {
-                if let Some(j) = budget_force_in_run(b, s.generated(), a, |i| samples[i]) {
-                    samples[j] = b.close;
-                    self.budget_stats.forced += 1;
-                    if j < a {
-                        self.budget_stats.cut_runs += 1;
-                    }
-                    a = j;
+            if let Some(cut) = v.forced {
+                self.budget_stats.forced += 1;
+                if cut {
+                    self.budget_stats.cut_runs += 1;
                 }
             }
-            s.stats.update(drafts.len(), a);
+            s.stats.update(drafts.len(), v.a);
             if drafts.is_empty() {
                 // a stream budgeted no drafts learns nothing from this round: every estimate that could keep it at zero drifts back
                 // to its prior (the legacy rate, the measured curve and the margin model's calibration)
@@ -2202,8 +2719,8 @@ impl<B: Backend> Engine<B> {
                 s.curve.relax();
                 s.cal.relax();
             }
-            s.cal.update(preds, drafts.len(), a);
-            s.curve.update(drafts.len(), a);
+            s.cal.update(preds, drafts.len(), v.a);
+            s.curve.update(drafts.len(), v.a);
             self.spec.record(
                 s.mode,
                 streams,
@@ -2211,35 +2728,42 @@ impl<B: Backend> Engine<B> {
                 &prop.conf[..prop.conf.len().min(drafts.len())],
                 &prop.margin[..prop.margin.len().min(drafts.len())],
                 drafts.len(),
-                a,
+                v.a,
             );
             s.out.rounds += 1;
             s.out.drafted += drafts.len() as u64;
-            s.out.accepted += a as u64;
+            s.out.accepted += v.a as u64;
             let mut finished = false;
-            for (idx, &t) in samples[..=a].iter().enumerate() {
+            for (idx, &t) in v.samples[..=v.a].iter().enumerate() {
                 if s.push(t) {
                     finished = true;
                     s.out.stopped_in_draft = s.out.stopped && idx > 0;
                     break;
                 }
             }
-            if finished {
+            debug_assert_eq!(finished, v.finish_at.is_some(), "the verdict and the bookkeeping disagree on the finish");
+            // the answer to this sequence's commit (every sequence that does not finish was asked for one), taken before the constraint
+            // check so that a fatal answer still stops the engine
+            let answer = commit_at[i].and_then(|k| answers[k].take());
+            if let Some(m) = s.constraint_error.take() {
+                // the rule could not follow a committed token: the sequence ends here (its slot is released, nothing more is committed)
+                self.fail_seq(s.slot, s.out.id, Failure::Constraint(m));
+                if let Some(e) = answer.filter(|e| e.fatal) {
+                    fatal = Some(StepError::Fatal(e.message));
+                }
+            } else if finished {
                 // no commit: the slot's rows are dropped with the slot
                 self.finish(s);
             } else {
-                let t = Instant::now();
-                self.backend.commit(s.slot, a + 1);
-                commit_ns += t.elapsed().as_nanos() as u64;
-                match self.backend_fault() {
-                    Ok(None) => {
+                match answer {
+                    None => {
                         Self::report_progress(&mut self.events, &mut s);
                         still.push(s);
                     }
                     // its state may be half-committed: this sequence ends here, the others are unaffected
-                    Ok(Some(m)) => self.fail_seq(s.slot, s.out.id, Failure::Backend(m)),
-                    Err(e) => {
-                        fatal = Some(e);
+                    Some(e) if !e.fatal => self.fail_seq(s.slot, s.out.id, Failure::Backend(e.message)),
+                    Some(e) => {
+                        fatal = Some(StepError::Fatal(e.message));
                         still.push(s);
                     }
                 }
@@ -2298,7 +2822,7 @@ impl<B: Backend> Engine<B> {
                     ProposeRequest { slot: s.slot, tokens: &s.tokens, sampling: &s.req.sampling, max: maxes[i] }
                 })
                 .collect();
-            self.backend.propose_batch_scored(&reqs)
+            self.backend.draft_batch(&reqs)
         };
         self.backend_fault()?;
         let mut proposals: Vec<Proposal> = vec![Proposal::default(); n];
@@ -2403,7 +2927,7 @@ impl<B: Backend> Engine<B> {
             })
             .collect();
         let vocab = self.backend.vocab_size();
-        let cand_count = self.active.iter().map(|s| s.req.sampling.candidate_count(vocab)).max().unwrap();
+        let cand_count = self.active.iter().map(|s| s.candidates(vocab)).max().unwrap();
         let t_verify = Instant::now();
         let outs = self.backend.step_tree(&reqs, cand_count);
         let verify_ns = t_verify.elapsed().as_nanos() as u64;
@@ -2419,18 +2943,53 @@ impl<B: Backend> Engine<B> {
             }
         }
         // every row is sampled at its OWN position (the sequence's length plus its depth): siblings share the draw of their depth
-        let all_samples: Vec<Result<Vec<u32>, SamplingError>> = self
+        // a constrained or penalised stream's rows are sampled lazily along the accepted path, each at the state its branch reached
+        // (`constraint::walk_with`): a node's penalties read its OWN root path, never a sibling's
+        let (backend, penalty_stats) = (&mut self.backend, &mut self.penalty_stats);
+        let all_samples: Vec<Result<Vec<u32>, Failure>> = self
             .active
-            .iter()
+            .iter_mut()
             .zip(&outs)
             .zip(&reqs)
-            .map(|((s, rows), req)| {
+            .enumerate()
+            .map(|(i, ((s, rows), req))| {
                 let base = s.tokens.len() as u64;
                 let depth = req.depths();
-                rows.iter()
-                    .enumerate()
-                    .map(|(j, r)| try_choose(&r.values, &r.ids, base + depth[j] as u64, &s.req.sampling))
-                    .collect()
+                let own = s.candidates(vocab);
+                if let Some(r) = s.penalty.as_ref() {
+                    let mut rule = s.constraint.as_mut();
+                    return constraint::walk_with(&req.tokens, &req.parents, rows.len(), &s.req.stop, |path, j| {
+                        let full = || backend.full_row(RowAt::Step { req: i, row: j });
+                        let (at, sampling) = (base + depth[j] as u64, &s.req.sampling);
+                        match rule.as_mut() {
+                            Some(c) => {
+                                r.choose_constrained(c.as_mut(), path, &rows[j], own, vocab, at, sampling, full, penalty_stats)
+                            }
+                            None => r.choose(path, &rows[j], own, vocab, at, sampling, full, penalty_stats),
+                        }
+                    })
+                    .map_err(Failure::from);
+                }
+                match s.constraint.as_mut() {
+                    None => rows
+                        .iter()
+                        .enumerate()
+                        .map(|(j, r)| {
+                            try_choose(&r.values, &r.ids, base + depth[j] as u64, &s.req.sampling).map_err(Failure::Sampling)
+                        })
+                        .collect(),
+                    Some(c) => constraint::walk(
+                        c.as_mut(),
+                        &req.tokens,
+                        &req.parents,
+                        rows,
+                        own,
+                        |j| base + depth[j] as u64,
+                        &s.req.sampling,
+                        &s.req.stop,
+                    )
+                    .map_err(Failure::from),
+                }
             })
             .collect();
         let mut still = Vec::with_capacity(n);
@@ -2448,7 +3007,7 @@ impl<B: Backend> Engine<B> {
             let samples = match samples {
                 Ok(v) => v,
                 Err(e) => {
-                    self.fail_seq(s.slot, s.out.id, Failure::Sampling(e));
+                    self.fail_seq(s.slot, s.out.id, e);
                     continue;
                 }
             };
@@ -2497,7 +3056,10 @@ impl<B: Backend> Engine<B> {
                     break;
                 }
             }
-            if finished {
+            if let Some(m) = s.constraint_error.take() {
+                // the rule could not follow a committed token: the sequence ends here (its slot is released, nothing more is committed)
+                self.fail_seq(s.slot, s.out.id, Failure::Constraint(m));
+            } else if finished {
                 // no commit: the slot's rows are dropped with the slot
                 self.finish(s);
             } else {
@@ -2537,13 +3099,11 @@ impl<B: Backend> Engine<B> {
     pub fn abort_all(&mut self) -> usize {
         let n = self.active.len() + self.prefilling.len();
         for s in std::mem::take(&mut self.active) {
-            self.backend.release(s.slot);
-            self.admission.release(s.slot);
+            self.free_slot(s.slot);
         }
         for mut p in std::mem::take(&mut self.prefilling) {
             self.prefix_discard(p.cache.take(), Vec::new());
-            self.backend.release(p.slot);
-            self.admission.release(p.slot);
+            self.free_slot(p.slot);
         }
         n
     }
@@ -2622,6 +3182,45 @@ pub trait ServeEngine {
             None => self.submit_deferred(req),
             Some(_) => Err(SubmitError::Invalid("this engine does not enforce a reasoning budget".into())),
         }
+    }
+    /// `submit_deferred_with_budget` with a token constraint ([`TokenConstraint`]). The default enforces none, so it refuses one (fails
+    /// closed) and passes a request without one on unchanged.
+    fn submit_deferred_constrained(
+        &mut self,
+        req: Request,
+        budget: Option<ReasoningBudget>,
+        constraint: Option<Box<dyn TokenConstraint>>,
+    ) -> Result<u64, SubmitError> {
+        match constraint {
+            None => self.submit_deferred_with_budget(req, budget),
+            Some(_) => Err(SubmitError::Invalid("this engine does not enforce a token constraint".into())),
+        }
+    }
+    /// Whether this engine applies the sampling penalties `p` (neutral ones always pass). Pure. The default applies none, so it
+    /// refuses any that are not neutral, naming the field.
+    fn validate_penalties(&self, p: &Penalties) -> Result<(), SubmitError> {
+        match p.first_field() {
+            None => Ok(()),
+            Some(f) => Err(SubmitError::Invalid(format!("{f} is not supported by this engine"))),
+        }
+    }
+    /// `submit_deferred_constrained` with sampling penalties ([`penalty`]): the one submit path that carries every per-request rule. The
+    /// default applies no penalties: it refuses penalties that are not neutral (fails closed) and passes the request on unchanged otherwise.
+    fn submit_deferred_with_penalties(
+        &mut self,
+        req: Request,
+        budget: Option<ReasoningBudget>,
+        constraint: Option<Box<dyn TokenConstraint>>,
+        penalties: Option<Penalties>,
+    ) -> Result<u64, SubmitError> {
+        match penalties.as_ref().and_then(Penalties::first_field) {
+            None => self.submit_deferred_constrained(req, budget, constraint),
+            Some(f) => Err(SubmitError::Invalid(format!("{f} is not supported by this engine"))),
+        }
+    }
+    /// The sampling penalties' counters ([`PenaltyStats`]); `None` until a penalised row was sampled (and for an engine without them).
+    fn penalty_stats(&self) -> Option<PenaltyStats> {
+        None
     }
     fn busy(&self) -> bool;
     fn step(&mut self) -> Result<bool, StepError>;
@@ -2714,6 +3313,30 @@ impl<B: Backend> ServeEngine for Engine<B> {
     fn submit_deferred_with_budget(&mut self, req: Request, budget: Option<ReasoningBudget>) -> Result<u64, SubmitError> {
         Engine::submit_deferred_with_budget(self, req, budget)
     }
+    fn submit_deferred_constrained(
+        &mut self,
+        req: Request,
+        budget: Option<ReasoningBudget>,
+        constraint: Option<Box<dyn TokenConstraint>>,
+    ) -> Result<u64, SubmitError> {
+        Engine::submit_deferred_constrained(self, req, budget, constraint)
+    }
+    fn validate_penalties(&self, p: &Penalties) -> Result<(), SubmitError> {
+        Engine::validate_penalties(self, p)
+    }
+    fn submit_deferred_with_penalties(
+        &mut self,
+        req: Request,
+        budget: Option<ReasoningBudget>,
+        constraint: Option<Box<dyn TokenConstraint>>,
+        penalties: Option<Penalties>,
+    ) -> Result<u64, SubmitError> {
+        Engine::submit_deferred_with_penalties(self, req, budget, constraint, penalties)
+    }
+    fn penalty_stats(&self) -> Option<PenaltyStats> {
+        let s = Engine::penalty_stats(self);
+        (s.rows > 0).then_some(s)
+    }
     fn busy(&self) -> bool {
         Engine::busy(self)
     }
@@ -2748,7 +3371,7 @@ impl<B: Backend> ServeEngine for Engine<B> {
         self.admission.request_limit()
     }
     fn graph_counters(&self) -> Option<GraphCounters> {
-        self.backend.graph_counters()
+        self.backend.graph_counters().counted()
     }
     fn prefill_floor(&self, req: &Request) -> Option<std::time::Duration> {
         Engine::prefill_floor(self, req)

@@ -480,6 +480,7 @@ pub fn follow(plan: FamilyPlan, ctx: &BuildCtx<'_>) -> Result<(), ModelError> {
         let inp = PlanInputs {
             cuda_free: cuda_free as u64,
             host: host.as_ref(),
+            integrated: crate::hostmem::device_integrated(),
             weight_bytes: rank_weight_bytes(&plan, &layers, &cfg, weight_bytes, head_bytes, o),
             model_max_context: cfg.max_context,
         };

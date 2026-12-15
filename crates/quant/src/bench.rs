@@ -292,7 +292,7 @@ fn stage_checks(g: &mut Gpu, e: &Entry, prep: &Prepared, opts: &Options) -> Resu
     } else {
         None
     };
-    let (q_r, st) = core::ldlq::one_sided_ordered(g, &x, &l, order.as_ref(), bits, opts.buf_rows)?;
+    let (q_r, st) = core::ldlq::one_sided_ordered(g, &x, &l, order.as_ref(), bits, opts.buf_rows, &opts.encode_options())?;
     out.insert("round_Q_r".into(), cmp(&io(e.f32s("round_Q_r"))?, &q_r.to_host(g)?));
     let st_host: Vec<i16> = core::dev::download(g, &st, k / 16 * (n / 16) * 256)?;
     let st_py = e.i16s("round_states").map_err(super::bench::io)?;

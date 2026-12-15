@@ -41,7 +41,7 @@
 //! `outside_images`), and the snapshot's [`Meta`] carries the offset of the text after the cut (the slot's rope delta, set before the
 //! capture and restored with it).
 //!
-//! Backend integration (`backend.rs`): `prefix_caps` is [`caps`], `prefix_path(total)` is [`path`] when the arena exists,
+//! Backend integration (`backend.rs`): `prefix_store` is [`caps`], `prefix_path(total)` is [`path`] when the arena exists,
 //! `prefix_restore` calls [`restore`] (on error the slot ends), `prefix_release` calls [`release`] exactly once per handle,
 //! `prefill_slice_cuts` calls [`slice_with_cuts`] and maps its [`SliceResult`] to the engine's `CutStep`; the same routine with no
 //! cuts is the uncached prefill path. A cut inside the natural chunk ENDS that slice at the cut: one more pinned W_q pass instead of a

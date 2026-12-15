@@ -11,9 +11,12 @@ use crate::rows::RowBatch;
 use crate::vision::ImageFeatures;
 use gb_cuda::dflash2::DraftCtxLayout;
 use gb_engine::{
-    Backend, BackendError, CacheBudget, Captured, CutStep, ImageSpan, PrefillJob, PrefillStep, PrefixCaps, PrefixHandle,
-    RowOutput, RowRequest, TreeRequest,
+    Backend, BackendError, CacheBudget, Captured, CutStep, ImageSpan, PoolRoom, PrefillJob, PrefillStep, PrefixCaps,
+    PrefixHandle, RowOutput, RowRequest, TreeRequest,
 };
+
+/// The draft depth a dense Qwen round writes past its admitted tokens is at most `MAX_DRAFT_BLOCK - 1`: the planner's write-ahead reserve covers it.
+const _: () = assert!(crate::draft::MAX_DRAFT_BLOCK - 1 <= crate::plan::POOL_WRITE_AHEAD_MAX_TOKENS);
 
 pub struct QwenBackend {
     pub m: Model,
@@ -26,8 +29,13 @@ pub struct QwenBackend {
     fatal: Option<BackendError>,
     /// The prefix cache this backend reserved (its namespace and budget), when one is enabled.
     prefix: Option<PrefixCaps>,
+    /// `--prefix-cache pool` (`with_pool_prefix_cache`): the entries keep the KV pool's idle pages, and the budget holds none of its own.
+    pool: bool,
     /// The `prompt_logprobs` readouts in flight, by slot (`Backend::score_begin`): the records of the rows scored so far.
     records: std::collections::BTreeMap<usize, gb_engine::score::RowRecords>,
+    /// The slot and head-buffer rows of each request of the last `step` or `step_tree`, in its order (`RowBatch::seq_rows`); recorded
+    /// only while some slot is watched (`Backend::watch_full_rows`).
+    last_rows: Vec<(usize, Vec<usize>)>,
 }
 
 fn nan_row(n: usize) -> RowOutput {
@@ -42,7 +50,17 @@ fn row_of(c: &Candidates, r: usize, n: usize) -> RowOutput {
 
 impl QwenBackend {
     pub fn new(m: Model, chunk: usize) -> Self {
-        Self { m, chunk, deadline_rows: None, error: None, fatal: None, prefix: None, records: Default::default() }
+        Self {
+            m,
+            chunk,
+            deadline_rows: None,
+            error: None,
+            fatal: None,
+            prefix: None,
+            pool: false,
+            records: Default::default(),
+            last_rows: Vec::new(),
+        }
     }
 
     /// Enable the prefix cache: allocates `budget.snapshot_slots` snapshot slots (the draft's window included when a draft is attached to the
@@ -51,6 +69,16 @@ impl QwenBackend {
     pub fn with_prefix_cache(mut self, namespace: u64, budget: CacheBudget) -> Result<Self, crate::error::ModelError> {
         self.m.enable_prefix_cache(budget.snapshot_slots)?;
         self.prefix = Some(PrefixCaps { namespace, budget });
+        Ok(self)
+    }
+
+    /// [`QwenBackend::with_prefix_cache`] for a pool-page cache (`--prefix-cache pool`): the budget holds no pages of its own
+    /// (`plan::plan_memory_pool_cached`), its entries keep idle pages of the KV pool, and the engine's room step evicts them for a live
+    /// sequence (`Backend::prefix_pool_room`). Refused before any snapshot slot is allocated.
+    pub fn with_pool_prefix_cache(mut self, namespace: u64, budget: CacheBudget) -> Result<Self, crate::error::ModelError> {
+        crate::kvtables::refuse_own_pages(&budget)?;
+        self = self.with_prefix_cache(namespace, budget)?;
+        self.pool = true;
         Ok(self)
     }
 
@@ -213,10 +241,48 @@ impl QwenBackend {
     }
 }
 
+impl QwenBackend {
+    /// Host copies of prompt rows made since the backend was built (zero while no slot is watched).
+    pub fn full_row_copies(&self) -> u64 {
+        self.m.prompt_rows.copies()
+    }
+}
+
 impl Backend for QwenBackend {
-    fn set_prefill_row_limit(&mut self, rows: Option<usize>) -> bool {
+    fn full_rows(&self) -> gb_engine::FullRows {
+        gb_engine::FullRows::Readable
+    }
+    fn watch_full_rows(&mut self, slot: usize, on: bool) {
+        self.m.prompt_rows.watch(slot, on);
+    }
+    fn full_row(&mut self, at: gb_engine::RowAt) -> gb_engine::FullRow {
+        let got = match at {
+            gb_engine::RowAt::Step { req, row } => match self.last_rows.get(req) {
+                Some((slot, _)) if !self.m.prompt_rows.watched(*slot) => {
+                    Err(format!("slot {slot}'s request did not ask for full rows (Backend::watch_full_rows)"))
+                }
+                Some((_, rows)) => match rows.get(row) {
+                    Some(&r) => self.m.window_row(r).map_err(|e| e.to_string()),
+                    None => Err(format!("no row {row} of request {req} in the last step")),
+                },
+                None => Err(format!("no request {req} in the last step")),
+            },
+            gb_engine::RowAt::Prefill { slot } => self.m.prompt_rows.get(slot, 0),
+        };
+        crate::full_row::answer("qwen", "qwen: this row is not held", at, got)
+    }
+    fn step_budget(&self) -> gb_engine::StepBudgetSource {
+        gb_engine::StepBudgetSource::Measured(gb_engine::StepBudget::GB10_QWEN)
+    }
+    fn graph_counters(&self) -> gb_engine::GraphTelemetry {
+        gb_engine::GraphTelemetry::Uncounted("counted in the model, not passed to the engine")
+    }
+    fn prefix_free_pages(&self) -> gb_engine::FreePages {
+        gb_engine::FreePages::NotReported("no page count yet; PR-B1a turns it on")
+    }
+    fn set_prefill_row_limit(&mut self, rows: Option<usize>) -> gb_engine::RowLimit {
         self.deadline_rows = rows;
-        true
+        gb_engine::RowLimit::Applied
     }
     fn quiesce(&mut self) -> Result<(), String> {
         gb_cuda::rt::device_sync().map_err(|e| e.to_string())
@@ -315,8 +381,8 @@ impl Backend for QwenBackend {
         self.prefill_slice_at(slot, prompt, images, done, candidates, &[]).step
     }
 
-    fn prefix_caps(&self) -> Option<PrefixCaps> {
-        self.prefix
+    fn prefix_store(&self) -> gb_engine::PrefixStore {
+        gb_engine::PrefixStore::from_caps(self.prefix, "no prefix cache at this boot")
     }
 
     /// Prompts above 128 tokens prefill on the pinned GEMM (path 1); a prompt of 128 or fewer is on the decode GEMV, whose state no other
@@ -328,6 +394,12 @@ impl Backend for QwenBackend {
 
     fn prefix_free_snapshots(&self) -> usize {
         self.m.snaps.as_ref().map_or(0, |s| s.free_count())
+    }
+    /// The room a pool-page cache needs from the KV pool. No `prefix_free_pages` override: a capture shares the pages of its slot and a
+    /// pool-page cache holds none of its own, so the engine's page-aware eviction (it would evict and drop captures against the pool's free
+    /// count) stays off, as for GLM and Flash-Next.
+    fn prefix_pool_room(&self) -> Option<PoolRoom> {
+        (self.pool && self.prefix.is_some()).then(|| self.m.kv_pool_room())
     }
 
     fn prefix_restore(&mut self, slot: usize, handle: &PrefixHandle, len: usize) -> Result<(), String> {
@@ -499,13 +571,18 @@ impl Backend for QwenBackend {
 
     fn step(&mut self, reqs: &[RowRequest], candidates: usize) -> Vec<Vec<RowOutput>> {
         let nans = || reqs.iter().map(|q| q.tokens.iter().map(|_| nan_row(candidates)).collect()).collect();
+        self.last_rows.clear();
         if self.dead() {
             return nans();
         }
         let b = RowBatch::from_requests(reqs);
+        if self.m.prompt_rows.any() {
+            self.last_rows = reqs.iter().enumerate().map(|(i, q)| (q.slot, b.seq_rows(i).collect())).collect();
+        }
         match self.m.window_candidates(&b, candidates) {
             Ok(c) => (0..reqs.len()).map(|i| b.seq_rows(i).map(|r| row_of(&c, r, candidates)).collect()).collect(),
             Err(e) => {
+                self.last_rows.clear();
                 self.record("window step", &e, false);
                 nans()
             }
@@ -518,13 +595,18 @@ impl Backend for QwenBackend {
 
     fn step_tree(&mut self, reqs: &[TreeRequest], candidates: usize) -> Vec<Vec<RowOutput>> {
         let nans = || reqs.iter().map(|q| q.tokens.iter().map(|_| nan_row(candidates)).collect()).collect();
+        self.last_rows.clear();
         if self.dead() {
             return nans();
         }
         let b = RowBatch::from_trees(reqs);
+        if self.m.prompt_rows.any() {
+            self.last_rows = reqs.iter().enumerate().map(|(i, q)| (q.slot, b.seq_rows(i).collect())).collect();
+        }
         match self.m.window_candidates(&b, candidates) {
             Ok(c) => (0..reqs.len()).map(|i| b.seq_rows(i).map(|r| row_of(&c, r, candidates)).collect()).collect(),
             Err(e) => {
+                self.last_rows.clear();
                 self.record("tree window step", &e, false);
                 nans()
             }
@@ -549,6 +631,8 @@ impl Backend for QwenBackend {
     fn release(&mut self, slot: usize) {
         self.records.remove(&slot); // a readout that was cancelled or failed leaves its records behind
         self.m.end_slot(slot);
+        // the slot's next request says for itself whether it reads full rows
+        self.m.prompt_rows.watch(slot, false);
     }
 
     fn propose_batch(&mut self, reqs: &[gb_engine::ProposeRequest]) -> Vec<Option<Vec<u32>>> {

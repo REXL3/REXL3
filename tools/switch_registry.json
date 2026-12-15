@@ -66,6 +66,15 @@
    "deprecated": false
   },
   {
+   "name": "REXL3_BRINGUP_QWEN4_NO_NGRAM",
+   "kind": "env",
+   "default": "unset",
+   "accepted": "1=skip the n-gram stage of a Qwen4-MoE pack that has no table yet (bring-up only: not the model's function)",
+   "reader": "crates/model/src/families/qwen_flash_next/config.rs:269",
+   "controls": "REXL3_BRINGUP_QWEN4_NO_NGRAM",
+   "deprecated": false
+  },
+  {
    "name": "REXL3_BUILD_COMMIT",
    "kind": "env",
    "default": null,
@@ -461,7 +470,7 @@
    "kind": "env",
    "default": null,
    "accepted": null,
-   "reader": "crates/model/src/families/deepseek_v41/backend.rs:567",
+   "reader": "crates/model/src/families/deepseek_v41/engine.rs:1065",
    "controls": "REXL3_DSV41_SPEC_TREE",
    "deprecated": false,
    "capability": "spec",
@@ -755,7 +764,7 @@
    "kind": "env",
    "default": null,
    "accepted": null,
-   "reader": "crates/cuda/src/exl3_linear.rs:227",
+   "reader": "crates/model/src/families/qwen_flash_next/model.rs:998",
    "controls": "REXL3_GLM_PDL",
    "deprecated": false
   },
@@ -877,6 +886,190 @@
    "deprecated": false
   },
   {
+   "name": "REXL3_INKLING2_DRAFT_NOISE",
+   "kind": "env",
+   "default": null,
+   "accepted": null,
+   "reader": "crates/model/src/families/inkling2_loop/backend.rs:183",
+   "controls": "REXL3_INKLING2_DRAFT_NOISE",
+   "deprecated": false,
+   "capability": "spec"
+  },
+  {
+   "name": "REXL3_INKLING2_BAR_FAST",
+   "kind": "env",
+   "default": null,
+   "accepted": [
+    "0",
+    "1",
+    "2"
+   ],
+   "reader": "crates/cuda/src/inkling2_loop.rs:440",
+   "controls": "REXL3_INKLING2_BAR_FAST",
+   "deprecated": false
+  },
+  {
+   "name": "REXL3_INKLING2_MG_TILE",
+   "kind": "env",
+   "default": null,
+   "accepted": [
+    "0",
+    "2",
+    "4",
+    "8"
+   ],
+   "reader": "crates/cuda/src/inkling2_loop.rs:445",
+   "controls": "REXL3_INKLING2_MG_TILE",
+   "deprecated": false
+  },
+  {
+   "name": "REXL3_INKLING2_GROUPED_MOE",
+   "kind": "env",
+   "default": null,
+   "accepted": [
+    "0"
+   ],
+   "reader": "crates/model/src/families/inkling2_loop/model.rs:183",
+   "controls": "REXL3_INKLING2_GROUPED_MOE",
+   "deprecated": false
+  },
+  {
+   "name": "REXL3_INKLING2_COST_CALIBRATE",
+   "kind": "env",
+   "default": null,
+   "accepted": [
+    "0",
+    "1"
+   ],
+   "reader": "crates/model/src/families/inkling2_loop/engine.rs:563",
+   "controls": "REXL3_INKLING2_COST_CALIBRATE",
+   "deprecated": false
+  },
+  {
+   "name": "REXL3_INKLING2_DRAFT_ATTN",
+   "kind": "env",
+   "default": null,
+   "accepted": [
+    "split",
+    "split1",
+    "serial"
+   ],
+   "reader": "crates/model/src/families/inkling2_loop/dspark.rs:309",
+   "controls": "REXL3_INKLING2_DRAFT_ATTN",
+   "deprecated": false
+  },
+  {
+   "name": "REXL3_INKLING2_BATCH_DECODE",
+   "kind": "env",
+   "default": null,
+   "accepted": [
+    "0",
+    "1"
+   ],
+   "reader": "crates/model/src/families/inkling2_loop/engine.rs:338",
+   "controls": "REXL3_INKLING2_BATCH_DECODE",
+   "deprecated": false
+  },
+  {
+   "name": "REXL3_INKLING2_PREFIX_MARGIN_GIB",
+   "kind": "env",
+   "default": null,
+   "accepted": [
+    "a margin in GiB from 0.25 to 8 (unset: the 8 GiB blanket)"
+   ],
+   "reader": "crates/model/src/families/inkling2_loop/engine.rs:272",
+   "controls": "REXL3_INKLING2_PREFIX_MARGIN_GIB",
+   "deprecated": false
+  },
+  {
+   "name": "REXL3_INKLING2_ACTIVATION_RESERVE_GIB",
+   "kind": "env",
+   "default": null,
+   "accepted": [
+    "a reserve in GiB from 0.25 to 5 (unset: the 5 GiB blanket)"
+   ],
+   "reader": "crates/model/src/families/inkling2_loop/memory.rs:38",
+   "controls": "REXL3_INKLING2_ACTIVATION_RESERVE_GIB",
+   "deprecated": false
+  },
+  {
+   "name": "REXL3_INKLING2_PROMPT_GEMM",
+   "kind": "env",
+   "default": null,
+   "accepted": [
+    "0",
+    "1"
+   ],
+   "reader": "crates/model/src/families/inkling2_loop/model.rs:204",
+   "controls": "REXL3_INKLING2_PROMPT_GEMM",
+   "deprecated": false
+  },
+  {
+   "name": "REXL3_INKLING2_WAIT_CHUNK",
+   "kind": "env",
+   "default": null,
+   "accepted": null,
+   "reader": "crates/model/src/families/inkling2_loop/engine.rs:345",
+   "controls": "REXL3_INKLING2_WAIT_CHUNK",
+   "deprecated": false
+  },
+  {
+   "name": "REXL3_INKLING2_ROUTE_CENSUS",
+   "kind": "env",
+   "default": null,
+   "accepted": "1 counts the distinct experts of every decode/verify visit (a sync a visit)",
+   "reader": "crates/model/src/families/inkling2_loop/model.rs:230",
+   "controls": "REXL3_INKLING2_ROUTE_CENSUS",
+   "deprecated": false
+  },
+  {
+   "name": "REXL3_INKLING2_VERIFY_GROUPED",
+   "kind": "env",
+   "default": null,
+   "accepted": "0 or 1 (1: verify windows take the grouped expert schedule; the SM86 profile sets it)",
+   "reader": "crates/model/src/families/inkling2_loop/model.rs:256",
+   "controls": "REXL3_INKLING2_VERIFY_GROUPED",
+   "deprecated": false
+  },
+  {
+   "name": "REXL3_INKLING2_PROJ_BATCH",
+   "kind": "env",
+   "default": null,
+   "accepted": "0 or 1 (unset or 1: a decode visit's attention projections batch the EXL3 chain's rotation stages; 0: the same-binary A/B arm)",
+   "reader": "crates/model/src/families/inkling2_loop/model.rs:329",
+   "controls": "REXL3_INKLING2_PROJ_BATCH",
+   "deprecated": false
+  },
+  {
+   "name": "REXL3_INKLING2_PROJ_GROUPED",
+   "kind": "env",
+   "default": null,
+   "accepted": "0 or 1 (unset or 1: the projection batch's decode kernels launch all their blocks together; 0: the same-binary A/B arm)",
+   "reader": "crates/model/src/families/inkling2_loop/model.rs:352",
+   "controls": "REXL3_INKLING2_PROJ_GROUPED",
+   "deprecated": false
+  },
+  {
+   "name": "REXL3_INKLING_DFLASH2_DIR",
+   "kind": "env",
+   "default": null,
+   "accepted": null,
+   "reader": "crates/model/src/families/inkling2_loop/dflash2.rs:222",
+   "controls": "REXL3_INKLING_DFLASH2_DIR",
+   "deprecated": false,
+   "capability": "spec"
+  },
+  {
+   "name": "REXL3_INKLING_DFLASH2_Q4_DIR",
+   "kind": "env",
+   "default": null,
+   "accepted": null,
+   "reader": "crates/model/src/families/inkling2_loop/dflash2.rs:246",
+   "controls": "REXL3_INKLING_DFLASH2_Q4_DIR",
+   "deprecated": false,
+   "capability": "spec"
+  },
+  {
    "name": "REXL3_KERNEL_HASH",
    "kind": "env",
    "default": null,
@@ -898,7 +1091,7 @@
    "name": "REXL3_KV_DTYPE",
    "kind": "env",
    "default": "fp16",
-   "accepted": "fp16|int8",
+   "accepted": "fp16|int8 (Nemotron); bf16|fp16|q4 (Inkling-2-Mini, q4 experimental and unqualified)",
    "reader": "crates/cuda/src/nemotron_attn.rs:114",
    "controls": "kv_dtype",
    "deprecated": false
@@ -1010,6 +1203,18 @@
    "reader": "crates/model/src/families/mimo/inventory.rs:4",
    "controls": "REXL3_MIMO_DIR",
    "deprecated": false
+  },
+  {
+   "name": "REXL3_DSPARK_GRAPH",
+   "kind": "env",
+   "default": null,
+   "accepted": "0 runs the DSpark draft block eagerly; unset or any other value captures it as a CUDA graph",
+   "reader": "crates/model/src/families/minicpmv4_7/dspark.rs:83",
+   "controls": "REXL3_DSPARK_GRAPH",
+   "deprecated": false,
+   "disabling_values": [
+    "0"
+   ]
   },
   {
    "name": "REXL3_MINICPM_DOWNSAMPLE",
@@ -1677,6 +1882,15 @@
    "deprecated": false
   },
   {
+   "name": "REXL3_QWEN4_DRAFT_DIR",
+   "kind": "env",
+   "default": null,
+   "accepted": null,
+   "reader": "crates/model/src/draft.rs:1825",
+   "controls": "REXL3_QWEN4_DRAFT_DIR",
+   "deprecated": false
+  },
+  {
    "name": "REXL3_QWEN_DIR",
    "kind": "env",
    "default": null,
@@ -1890,6 +2104,15 @@
    "accepted": null,
    "reader": "crates/cluster/src/ops.rs:991",
    "controls": "REXL3_RUN",
+   "deprecated": false
+  },
+  {
+   "name": "REXL3_SAGE",
+   "kind": "env",
+   "default": null,
+   "accepted": null,
+   "reader": "crates/quant/src/advanced/handoff.rs:16",
+   "controls": "REXL3_SAGE",
    "deprecated": false
   },
   {
@@ -2321,6 +2544,20 @@
    "deprecated": false
   },
   {
+   "name": "--sampling-defaults",
+   "kind": "flag",
+   "default": null,
+   "accepted": "path to a rexl3.sampling-defaults.v1 file (runtimes/SCHEMA.md)",
+   "reader": "crates/server/src/main.rs:324",
+   "controls": "sampling_defaults",
+   "boolean": false,
+   "repeatable": false,
+   "required": false,
+   "gate_bypass": false,
+   "deprecated": false,
+   "contract": true
+  },
+  {
    "name": "--draft",
    "kind": "flag",
    "default": null,
@@ -2339,6 +2576,19 @@
    "default": "10",
    "accepted": "int >= unready-after",
    "reader": "crates/server/src/main.rs:402",
+   "controls": "timeouts",
+   "boolean": false,
+   "repeatable": false,
+   "required": false,
+   "gate_bypass": false,
+   "deprecated": false
+  },
+  {
+   "name": "--body-read-timeout",
+   "kind": "flag",
+   "default": "30",
+   "accepted": "seconds",
+   "reader": "crates/server/src/main.rs:411",
    "controls": "timeouts",
    "boolean": false,
    "repeatable": false,
@@ -2419,6 +2669,19 @@
    "accepted": "int",
    "reader": "crates/server/src/main.rs:315",
    "controls": "image_preparation",
+   "boolean": false,
+   "repeatable": false,
+   "required": false,
+   "gate_bypass": false,
+   "deprecated": false
+  },
+  {
+   "name": "--vision-cache-mib",
+   "kind": "flag",
+   "default": "256",
+   "accepted": "int",
+   "reader": "crates/server/src/main.rs:381",
+   "controls": "vision_feature_cache",
    "boolean": false,
    "repeatable": false,
    "required": false,
@@ -2546,8 +2809,8 @@
    "name": "--kv-dtype",
    "kind": "flag",
    "default": null,
-   "accepted": "fp16|int8|q4 (family-picked)",
-   "reader": "crates/server/src/main.rs:280",
+   "accepted": "per family: deepseek_v41 q4|fp16, nemotron_h_omni fp16|int8; the one format of a family without a choice (glm5_next fp16; qwen3_5, qwen_flash_next, qwen4_moe, minicpmv4_7, bailing_moe_v3, inkling2_loop bf16)",
+   "reader": "crates/server/src/main.rs:288",
    "controls": [
     "kv_dtype",
     "kv_dtype_dsv41"
@@ -2744,6 +3007,45 @@
    "contract": true
   },
   {
+   "name": "--allowed-host",
+   "kind": "flag",
+   "default": null,
+   "accepted": "host name",
+   "reader": "crates/server/src/main.rs:233",
+   "controls": "allowed_host",
+   "boolean": false,
+   "repeatable": true,
+   "required": false,
+   "gate_bypass": false,
+   "deprecated": false
+  },
+  {
+   "name": "--api-key-file",
+   "kind": "flag",
+   "default": null,
+   "accepted": "path",
+   "reader": "crates/server/src/main.rs:237",
+   "controls": "api_key_file",
+   "boolean": false,
+   "repeatable": false,
+   "required": false,
+   "gate_bypass": false,
+   "deprecated": false
+  },
+  {
+   "name": "--allow-keyless-network-bind",
+   "kind": "flag",
+   "default": null,
+   "accepted": null,
+   "reader": "crates/server/src/main.rs:242",
+   "controls": "allow_keyless_network_bind",
+   "boolean": true,
+   "repeatable": false,
+   "required": false,
+   "gate_bypass": false,
+   "deprecated": false
+  },
+  {
    "name": "--model-alias",
    "kind": "flag",
    "default": null,
@@ -2930,12 +3232,103 @@
    "deprecated": false
   },
   {
+   "name": "--plan",
+   "kind": "flag",
+   "default": null,
+   "accepted": null,
+   "reader": "crates/server/src/main.rs:392",
+   "controls": "boot_plan",
+   "boolean": true,
+   "repeatable": false,
+   "required": false,
+   "gate_bypass": false,
+   "deprecated": false
+  },
+  {
+   "name": "--plan-json",
+   "kind": "flag",
+   "default": null,
+   "accepted": null,
+   "reader": "crates/server/src/main.rs:393",
+   "controls": "boot_plan",
+   "boolean": true,
+   "repeatable": false,
+   "required": false,
+   "gate_bypass": false,
+   "deprecated": false
+  },
+  {
+   "name": "--plan-windows",
+   "kind": "flag",
+   "default": null,
+   "accepted": "comma-separated token counts",
+   "reader": "crates/server/src/main.rs:394",
+   "controls": "boot_plan",
+   "boolean": false,
+   "repeatable": false,
+   "required": false,
+   "gate_bypass": false,
+   "deprecated": false
+  },
+  {
+   "name": "--plan-expert-bpw",
+   "kind": "flag",
+   "default": null,
+   "accepted": "comma-separated bits per weight",
+   "reader": "crates/server/src/main.rs:398",
+   "controls": "boot_plan",
+   "boolean": false,
+   "repeatable": false,
+   "required": false,
+   "gate_bypass": false,
+   "deprecated": false
+  },
+  {
    "name": "--print-fingerprints",
    "kind": "flag",
    "default": null,
    "accepted": null,
    "reader": "crates/server/src/main.rs:365",
    "controls": "diagnostics",
+   "boolean": true,
+   "repeatable": false,
+   "required": false,
+   "gate_bypass": false,
+   "deprecated": false
+  },
+  {
+   "name": "--capabilities",
+   "kind": "flag",
+   "default": null,
+   "accepted": null,
+   "reader": "crates/server/src/main.rs:384",
+   "controls": "diagnostics",
+   "boolean": true,
+   "repeatable": false,
+   "required": false,
+   "gate_bypass": false,
+   "deprecated": false
+  },
+  {
+   "name": "--family",
+   "kind": "flag",
+   "default": null,
+   "accepted": "a registered family id (rexl3-serve --capabilities lists them)",
+   "reader": "crates/server/src/main.rs:385",
+   "controls": "capabilities_family",
+   "boolean": false,
+   "repeatable": false,
+   "required": false,
+   "gate_bypass": false,
+   "deprecated": false
+  },
+  {
+   "name": "--pack-layout",
+   "kind": "flag",
+   "default": null,
+   "accepted": null,
+   "reader": "crates/server/src/main.rs:392",
+   "controls": "diagnostics_pack_layout",
    "boolean": true,
    "repeatable": false,
    "required": false,
@@ -2975,6 +3368,19 @@
    "accepted": "seconds",
    "reader": "crates/server/src/main.rs:375",
    "controls": "timeouts",
+   "boolean": false,
+   "repeatable": false,
+   "required": false,
+   "gate_bypass": false,
+   "deprecated": false
+  },
+  {
+   "name": "--admission-backfill-rounds",
+   "kind": "flag",
+   "default": null,
+   "accepted": "positive int, admission rounds (omit for strict FIFO)",
+   "reader": "crates/server/src/main.rs:405",
+   "controls": "admission_backfill",
    "boolean": false,
    "repeatable": false,
    "required": false,

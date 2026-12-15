@@ -1,8 +1,9 @@
 //! The remote scripts: what `up`, `down`, `status` and `check` run on a node (through `bash -s`), generated from the cluster file.
 //!
 //! Every script is plain bash that prints `key=value` lines, so the whole tool is testable by reading its output and `--dry-run` can
-//! show exactly what would run. The state of a rank lives on its node in `<state_dir>/<group>/rank<R>.{run,pid,exit,state,log}`:
-//! nothing is kept on the launcher, so `down` and `status` work from any host and after a launcher that was interrupted.
+//! show exactly what would run. The state of a rank lives on its node in `<state_dir>/<group>/rank<R>.{run,pid,exit,state,log}`, a
+//! directory private to the serving account ([`state_dir_guard`]); a group's launch also writes its group key there (`tp.key`,
+//! [`GROUP_KEY_FILE`]), which the run script unlinks as it starts. Nothing is kept on the launcher, so `down` and `status` work from any host and after a launcher that was interrupted.
 
 use crate::schema::{Cluster, Group, Node};
 
@@ -64,6 +65,76 @@ same() { [ -n \"$st0\" ] && [ \"$(stime \"$pid\")\" = \"$st0\" ] && { [ \"$(read
 tr '\\0' ' ' < \"/proc/$pid/cmdline\" 2>/dev/null | grep -qF -- \"$bin\"; }; }\n";
 
 /// The prefix that every rank file name has.
+/// Shell that sets `s` (the state directory) and `d` (the group's directory under it) and defines `rexl3_private_state`, which makes
+/// `d` a directory only this account can use before anything is written into it or run from it:
+///
+/// - everything it creates is private (`umask 077`, which the caller's shell keeps: run scripts, pid files and logs are 0600);
+/// - `d` must be a real directory (not a link) that this account owns; it is tightened to 0700 (an older build made it with the
+///   login umask);
+/// - `s` must not be a link, must belong to this account or to root, and must not be writable by group or others unless it is
+///   sticky (as `/tmp` is), so no other account can swap `d` for a directory of its own.
+///
+/// It returns 1 when the directory cannot be made and 2 when it exists and is not safe to use.
+pub fn state_dir_guard(c: &Cluster, g: &Group) -> String {
+    let mut s = String::new();
+    s.push_str(&format!(
+        "s={}
+",
+        qpath(c.state_root())
+    ));
+    s.push_str(&format!(
+        "d={}
+",
+        qpath(&c.group_state_dir(g))
+    ));
+    s.push_str(
+        "rexl3_private_state() {\n\
+\x20 umask 077\n\
+\x20 mkdir -p \"$d\" 2>/dev/null || return 1\n\
+\x20 if [ -L \"$d\" ] || [ ! -d \"$d\" ] || [ ! -O \"$d\" ]; then return 2; fi\n\
+\x20 chmod 700 \"$d\" 2>/dev/null || return 2\n\
+\x20 if [ -L \"$s\" ]; then return 2; fi\n\
+\x20 local u m; u=$(stat -c %u \"$s\" 2>/dev/null) || return 2; m=$(stat -c %a \"$s\" 2>/dev/null) || return 2\n\
+\x20 if [ \"$u\" != \"$(id -u)\" ] && [ \"$u\" != 0 ]; then return 2; fi\n\
+\x20 case \"$m\" in [1357]???) ;; *[2367]?|*[2367]) return 2 ;; esac\n\
+\x20 return 0\n\
+}\n",
+    );
+    s
+}
+
+/// The group key file of a launch, in the group's private state directory: written by [`launch_script`] from what the launcher
+/// sends after the script ([`with_group_key`]), opened by the run script as the server's standard input and unlinked before the
+/// server starts (`gb_model::tp_auth`). One line: `rexl3-tp-key-v1 <64 hex digits>`.
+pub const GROUP_KEY_FILE: &str = "tp.key";
+
+/// The first line of a group's launch script: the group key, which the launcher sends on the session's standard input right after
+/// this line (or after the whole script, when [`clean_script`] wraps it), so that it is never part of the script's text, a command
+/// line or an environment variable.
+const READ_GROUP_KEY: &str = "IFS= read -r k || k=\n";
+
+/// The bytes a launch session reads: `script` with the group key `key` (64 lowercase hex digits) put where its first line
+/// ([`READ_GROUP_KEY`]) reads it. `bash -s` reads its script from the pipe as it runs it, so the key is the line after the command
+/// that is running: after the first line of a plain script, after the whole `bash -c` of a cleaned one.
+pub fn with_group_key(c: &Cluster, script: &str, key: &str) -> String {
+    if c.runtime_paths.is_empty() {
+        let (first, rest) = script.split_once('\n').unwrap_or((script, ""));
+        format!("{first}\n{key}\n{rest}")
+    } else {
+        format!("{script}{key}\n")
+    }
+}
+
+/// A fresh group key: 32 bytes of the kernel's random source, as 64 lowercase hex digits.
+pub fn fresh_group_key() -> Result<String, String> {
+    use std::io::Read;
+    let mut b = [0u8; 32];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut b))
+        .map_err(|e| format!("cannot draw the group key from /dev/urandom: {e}"))?;
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+}
+
 fn rank_file(rank: usize, ext: &str) -> String {
     format!("\"$d/rank{rank}.{ext}\"")
 }
@@ -166,6 +237,17 @@ pub fn run_script_opts(c: &Cluster, g: &Group, rank: usize, budget_override_s: O
         s.push_str(&format!("stime $$ > {}\n", rank_file(rank, "wstart")));
     }
     s.push_str(&format!("echo $$ > {}\n", rank_file(rank, "wpid")));
+    if g.ranks.len() > 1 {
+        // the launch's group key: held open as fd 8 for the server's standard input and unlinked at once, so that from here on it
+        // lives only in that descriptor (and, once started, the server's)
+        s.push_str(&format!("key=\"$d/{GROUP_KEY_FILE}\"\n"));
+        s.push_str(&format!(
+            "exec 8<\"$key\" || {{ echo group_key_missing > {}; echo 78 > {}; exit 78; }}\n",
+            rank_file(rank, "state"),
+            rank_file(rank, "exit")
+        ));
+        s.push_str("rm -f \"$key\"\n");
+    }
     s.push_str("[ -e \"$lock\" ] || : > \"$lock\"\n");
     s.push_str("exec 9<\"$lock\"\n");
     s.push_str(&format!("if ! flock -w {} 9; then\n", c.lock_wait_s));
@@ -215,8 +297,14 @@ pub fn run_script_opts(c: &Cluster, g: &Group, rank: usize, budget_override_s: O
         s.push_str(&format!("export {k}={}\n", env_value(&k, &v)));
     }
     let cmd = server_cmd(c, g, rank);
-    s.push_str(&format!("{cmd} >> {} 2>&1 &\n", rank_file(rank, "log")));
-    s.push_str("pid=$!\n");
+    if g.ranks.len() > 1 {
+        s.push_str(&format!("{cmd} <&8 8<&- >> {} 2>&1 &\n", rank_file(rank, "log")));
+        s.push_str("pid=$!\n");
+        s.push_str("exec 8<&-\n");
+    } else {
+        s.push_str(&format!("{cmd} >> {} 2>&1 &\n", rank_file(rank, "log")));
+        s.push_str("pid=$!\n");
+    }
     if !c.runtime_paths.is_empty() {
         s.push_str(&format!("stime \"$pid\" > {}\n", rank_file(rank, "start")));
     }
@@ -315,9 +403,13 @@ printf 'GET /health HTTP/1.0\\r\\nHost: {h}\\r\\n\\r\\n' >&3 && timeout 2 cat <&
 pub fn launch_script(c: &Cluster, g: &Group, rank: usize, budget_override_s: Option<u64>) -> String {
     let run = run_script(c, g, rank, budget_override_s);
     let mut s = String::new();
-    s.push_str(&format!("d={}\n", qpath(&c.group_state_dir(g))));
+    let group = g.ranks.len() > 1;
+    if group {
+        s.push_str(READ_GROUP_KEY);
+    }
+    s.push_str(&state_dir_guard(c, g));
     s.push_str(&format!("bin={}\n", qpath(c.rank_binary(g, rank))));
-    s.push_str("mkdir -p \"$d\" || { echo state_dir_unwritable; exit 74; }\n");
+    s.push_str("rexl3_private_state; case $? in 0) ;; 1) echo state_dir_unwritable; exit 74 ;; *) echo state_dir_unsafe; exit 74 ;; esac\n");
     if g.ranks.len() > 1 {
         // the launcher's heartbeat starts now: a rank waiting at the start barrier gives up when it goes stale
         s.push_str("touch \"$d/launcher.beat\"\n");
@@ -339,12 +431,25 @@ pub fn launch_script(c: &Cluster, g: &Group, rank: usize, budget_override_s: Opt
         rank_file(rank, "go"),
         rank_file(rank, "stop")
     ));
+    if group {
+        // the key the launcher sent (64 hex digits, checked), written by builtins only (no process sees it in its arguments), into the
+        // private directory (umask 077); whatever sat at its path goes first
+        s.push_str("case $k in *[!0-9a-f]*) k= ;; esac\n");
+        s.push_str("[ ${#k} -eq 64 ] || { echo group_key_invalid; exit 74; }\n");
+        s.push_str(&format!("rm -f \"$d/{GROUP_KEY_FILE}\"\n"));
+        s.push_str(&format!(
+            "printf 'rexl3-tp-key-v1 %s\\n' \"$k\" > \"$d/{GROUP_KEY_FILE}\" || {{ echo group_key_unwritable; exit 74; }}\n"
+        ));
+        s.push_str("k=\n");
+    }
     s.push_str(&format!(
         "[ -s {} ] && mv -f {} {}\n",
         rank_file(rank, "log"),
         rank_file(rank, "log"),
         rank_file(rank, "log.prev")
     ));
+    // the run script is written fresh: whatever sits at its path (a link left in a directory that was once open to others) goes first
+    s.push_str(&format!("rm -f {}\n", rank_file(rank, "run")));
     s.push_str(&format!("cat > {} <<'REXL3_RUN'\n", rank_file(rank, "run")));
     s.push_str(&run);
     s.push_str("REXL3_RUN\n");
@@ -558,8 +663,11 @@ pub fn check_script(c: &Cluster, g: &Group, rank: usize, node: &Node) -> String 
     s.push_str("echo \"gpu_apps=$(nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null | grep -c .)\"\n");
     s.push_str("echo \"serve_procs=$(ps -eo comm=,args= | awk '$1 == \"rexl3-serve\" && $0 !~ /--backend mock/ {n++} END {print n+0}')\"\n");
     s.push_str(&lock_probe(c, g, node, &[rank]));
-    s.push_str(&format!("d={}\n", qpath(&c.group_state_dir(g))));
-    s.push_str("if mkdir -p \"$d\" 2>/dev/null && [ -w \"$d\" ]; then echo state_dir=ok; else echo state_dir=unwritable; fi\n");
+    s.push_str(&state_dir_guard(c, g));
+    s.push_str(
+        "( rexl3_private_state ); case $? in 0) if [ -w \"$d\" ]; then echo state_dir=ok; else echo state_dir=unwritable; fi ;; \
+1) echo state_dir=unwritable ;; *) echo state_dir=unsafe ;; esac\n",
+    );
     s.push_str(&format!("bin={}\n", qpath(c.rank_binary(g, rank))));
     s.push_str(&format!("p=$(cat {} 2>/dev/null)\n", rank_file(rank, "pid")));
     s.push_str("if [ -n \"$p\" ] && kill -0 \"$p\" 2>/dev/null && tr '\\0' ' ' < \"/proc/$p/cmdline\" 2>/dev/null | grep -qF -- \"$bin\"; then echo \"rank_running=$p\"; fi\n");
@@ -665,6 +773,88 @@ mod tests {
         assert_eq!(qpath("$HOME/x y/z"), "\"$HOME\"/'x y/z'");
         assert_eq!(qpath("~/p/q"), "\"$HOME\"/p/q");
         assert_eq!(qpath("/abs/p"), "/abs/p");
+    }
+
+    /// Runs `body` (which starts with [`READ_GROUP_KEY`]) through a local `bash -s` session as a launch would send it, plain and
+    /// cleaned, and returns what it printed each time.
+    fn session_with_key(body: &str, key: &str) -> Vec<String> {
+        use crate::transport::{SshTransport, Transport};
+        let plain = Cluster::parse(crate::schema::tests_support::TWO_NODE).unwrap();
+        let mut cleaned = plain.clone();
+        cleaned.runtime_paths.insert("N1".into(), ("/bin/true".into(), "/tmp".into()));
+        let mut node = plain.nodes[0].clone();
+        node.local = true;
+        let t = SshTransport::new(&plain);
+        [plain, cleaned]
+            .iter()
+            .map(|c| {
+                let script = clean_script(c, format!("{READ_GROUP_KEY}{body}"));
+                assert!(!script.contains(key));
+                let r = t.run(&node, &with_group_key(c, &script, key), std::time::Duration::from_secs(20)).unwrap();
+                assert_eq!(r.status, 0, "{}", r.stderr);
+                r.stdout
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_group_key_reaches_a_launch_on_its_standard_input_in_both_session_forms() {
+        let key = "0123456789abcdef".repeat(4);
+        // the key is read by the first line, and the rest of the script still runs (and reads nothing more from the key line)
+        for out in session_with_key("echo \"k=$k\"\necho after\n", &key) {
+            assert_eq!(out, format!("k={key}\nafter\n"));
+        }
+    }
+
+    #[test]
+    fn a_launch_writes_the_key_file_private_and_the_run_script_hands_it_on_as_standard_input_then_unlinks_it() {
+        let dir = std::env::temp_dir().join(format!("rexl3-cluster-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = dir.to_str().unwrap();
+        let key = "fedcba9876543210".repeat(4);
+        // the key-writing lines of the launch script and the key hand-off of the run script, as generated, around a stand-in server
+        // (`stat` of its standard input, which must be the private, already unlinked key file, and its first line)
+        let (c, g) = {
+            let c = Cluster::parse(crate::schema::tests_support::TWO_NODE).unwrap();
+            let g = c.groups[0].clone();
+            (c, g)
+        };
+        let launch = launch_script(&c, &g, 1, None);
+        let write_key: String = launch
+            .lines()
+            .skip_while(|l| !l.starts_with("case $k in"))
+            .take_while(|l| !l.starts_with("k="))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert!(write_key.contains("printf 'rexl3-tp-key-v1"), "{write_key}");
+        let run = run_script(&c, &g, 1, None);
+        let open_key: String = run.lines().skip_while(|l| !l.starts_with("key=")).take(3).map(|l| format!("{l}\n")).collect();
+        assert!(run.contains("<&8 8<&-") && run.contains("exec 8<&-\n"), "{run}");
+        let body = format!(
+            "d={d}\numask 077\n{write_key}stat -c 'file %a' \"$d/tp.key\"\n{open_key}[ -e \"$d/tp.key\" ] || echo unlinked\n\
+             ( stat -L -c 'stdin %F %a %h' /proc/self/fd/0; head -c 15 ) <&8 8<&-\nexec 8<&-\n"
+        );
+        let outs = session_with_key(&body, &key);
+        for out in outs {
+            assert_eq!(out, "file 600\nunlinked\nstdin regular file 600 0\nrexl3-tp-key-v1", "{out}");
+        }
+        // a key that is not 64 hex digits is refused before anything is written
+        let bad = format!("d={d}\numask 077\n{write_key}echo written\n");
+        let plain = Cluster::parse(crate::schema::tests_support::TWO_NODE).unwrap();
+        let mut node = plain.nodes[0].clone();
+        node.local = true;
+        let t = crate::transport::SshTransport::new(&plain);
+        use crate::transport::Transport;
+        let r = t
+            .run(
+                &node,
+                &with_group_key(&plain, &format!("{READ_GROUP_KEY}{bad}"), "not-a-key"),
+                std::time::Duration::from_secs(20),
+            )
+            .unwrap();
+        assert!(r.stdout.contains("group_key_invalid") && !r.stdout.contains("written"), "{}", r.stdout);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

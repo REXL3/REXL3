@@ -26,7 +26,7 @@ use crate::plan::{
 };
 use crate::serve::{allocation_error, gib, interactive_prefix_config_from_env, mem_available, memory_options, ServeOptions};
 use gb_engine::{boot, Drafter, Engine, EngineConfig, NoDrafts};
-use gb_sched::{Admission, CostModel, MemoryProfile, ModelMemory};
+use gb_sched::{CostModel, MemoryProfile, ModelMemory};
 use gb_spec::{CopyDrafter, SpecMode};
 
 /// The GLM engine, before its type is erased.
@@ -139,8 +139,12 @@ fn plan_for_slots(
         Some(v) => profile.vision_reserve_bytes(0, v.concurrent_images(slots))?,
         None => 0,
     };
-    // `--prefix-cache pool`: the cache's entries keep the pool's idle pages, so it plans snapshot slots and no pages of its own
+    // `--prefix-cache pool`: the cache's entries keep the pool's idle pages, so it plans snapshot slots and no pages of its own. One slot
+    // only: the one-slot CUDA graph budget (`GraphBudget::for_boot`) prices this mode's graph caches, and no other count has one.
     if pool {
+        if slots != 1 {
+            return Err(PlanError::PoolCacheNeedsOneSlot { slots });
+        }
         // `REXL3_GLM_PLAN_PRICE_UNMODELLED=1`: the minimum snapshot slots, none bought from the spare
         let buy = !memory::price_unmodelled().map_err(|e| PlanError::Memory(gb_sched::MemoryError::Inconsistent(e)))?;
         return plan_memory_pool_cached(
@@ -254,7 +258,7 @@ pub fn build_engine(o: &ServeOptions) -> Result<GlmEngine, ModelError> {
     let draft_head = draft_head_planned(with_mtp && o.spec.drafts(), &pack.weights.lm_head, cfg.vocab)?;
     let scan_s = t.elapsed().as_secs_f64();
     boot::mark("packs_scanned", None);
-    let target_fingerprint = check_pack(&ck, draft_check_of(o, &cfg)?.as_ref(), o.allow_unvalidated_pack)?;
+    let target_fingerprint = check_pack(&o.model_dir, &ck, draft_check_of(o, &cfg)?.as_ref(), o.allow_unvalidated_pack)?;
     boot::mark("packs_checked", None);
     log_weight_map("glm5_next", &pack);
     // a pack that does not map, or one this release was not validated on, is refused above before the driver is asked anything
@@ -356,8 +360,10 @@ pub fn build_engine(o: &ServeOptions) -> Result<GlmEngine, ModelError> {
     let (cuda_free, _) = gb_cuda::rt::mem_info()?;
     let cuda_free = cuda_free as u64;
     let host = hostmem::MemInfo::read();
-    let free = hostmem::planning_free(cuda_free, host.as_ref());
-    eprintln!("{}", hostmem::memory_view_line(cuda_free, host.as_ref(), o.floor_bytes));
+    // the unified-memory rule above on the GB10; a discrete GPU plans from the smaller of its free bytes and MemAvailable
+    let integrated = hostmem::device_integrated();
+    let free = hostmem::planning_free_on(cuda_free, host.as_ref(), integrated);
+    eprintln!("{}", hostmem::memory_view_line_on(cuda_free, host.as_ref(), o.floor_bytes, integrated));
     // what the KV pool and the cache are planned from: the free memory less what is still to be allocated outside them (the draft head)
     let room = free.saturating_sub(draft_head);
     if draft_head > 0 {
@@ -556,14 +562,14 @@ pub fn build_engine(o: &ServeOptions) -> Result<GlmEngine, ModelError> {
         }
     }
     let mm = ModelMemory::from_profile(&profile, 0, 0);
-    let admission = plan.admission(mm, slots, o.max_model_len).map_err(|e| ModelError::Config(e.to_string()))?;
+    let pools = plan.pools(mm, slots, o.max_model_len).map_err(|e| ModelError::Config(e.to_string()))?;
     boot::mark("kv_planned", Some(gib(plan.kv_tokens * profile.kv_bytes_per_token())));
-    Ok(engine_over(backend, admission, o.drafting).with_prefix_cache(interactive_prefix_config_from_env()?))
+    Ok(engine_over(backend, pools, o.drafting).with_prefix_cache(interactive_prefix_config_from_env()?))
 }
 
 /// The engine over a backend: the step table of this model for the verify-row budget and, with `drafting`, the copy drafter per sequence as the
 /// fallback for a backend that offers no drafts of its own (a backend with a speculation runtime answers every `propose_batch` itself).
-pub fn engine_over(backend: GlmBackend, admission: Admission, drafting: bool) -> GlmEngine {
+pub fn engine_over(backend: GlmBackend, pools: gb_sched::Pools, drafting: bool) -> GlmEngine {
     // `--spec auto` hands the budget to the arbiter and `--spec mtp` drafts at the depth it was asked for: the engine's own row budget must not trim
     // either (it knows one acceptance rate per stream, whatever the drafter, and no draft cost). Flat: more rows never cost more, so it keeps every draft.
     let own_budget = backend.spec.as_ref().is_some_and(|s| matches!(s.cfg.mode, SpecMode::Auto | SpecMode::Mtp));
@@ -577,7 +583,13 @@ pub fn engine_over(backend: GlmBackend, admission: Admission, drafting: bool) ->
     } else {
         Box::new(|| Box::new(NoDrafts) as Box<dyn Drafter>)
     };
-    Engine::new(backend, admission, EngineConfig { max_rows: alloc::WINDOW_ROWS, max_drafts: 7, cost, drafting }, make)
+    gb_engine::EngineBuilder::new(
+        backend,
+        pools,
+        EngineConfig { max_rows: alloc::WINDOW_ROWS, max_drafts: 7, cost, drafting },
+        make,
+    )
+    .build()
 }
 
 /// The DFlash2 draft directory this boot drafts with: `--draft` when drafting is on. `--spec mtp` names the pack's NextN layer, so it is
@@ -680,8 +692,10 @@ pub(super) fn pack_validated_name(t: &str, alone: &'static str, draft: Option<&c
 /// The pack check of the GLM family: the TARGET against the validated list (refused unless the operator asks), the DRAFT, when one drafts,
 /// by its structure (`draft`, [`draft_check_of`]): a draft only proposes, so a structurally valid one needs no flag, and a listed pair keeps
 /// its name ([`pack_validated_name`]). A structural failure is refused by name unless the operator asks. Records the boot facts; returns the
-/// target's fingerprint.
+/// target's fingerprint. A target off the list with a local validation receipt in `target_dir` that covers it is served as `local`
+/// (`crate::local_validation`); a receipt that does not cover it is refused with every difference unless the operator asks.
 pub(super) fn check_pack(
+    target_dir: &std::path::Path,
     ck: &gb_exl3::checkpoint::Checkpoint,
     draft: Option<&Result<crate::draft::DraftCheck, crate::draft::DraftCheckError>>,
     allow_unvalidated: bool,
@@ -690,14 +704,31 @@ pub(super) fn check_pack(
     boot::fact("target_fingerprint", t.clone());
     match crate::fingerprint::validated_pack(&t, None) {
         Some(name) => boot::fact("pack_validated", pack_validated_name(&t, name, draft.and_then(|d| d.as_ref().ok()))),
-        None if allow_unvalidated => {
-            boot::fact("pack_validated", "no (--allow-unvalidated-pack)");
-            eprintln!("rexl3 level=warn event=unvalidated_pack target={t}");
-        }
         None => {
-            return Err(ModelError::Config(format!(
-            "this pack is not one this release was validated on (target {t}); pass --allow-unvalidated-pack to serve it anyway"
-        )))
+            let draft_fp = draft.and_then(|d| d.as_ref().ok()).map(|c| c.fingerprint.as_str());
+            let listed = format!("this pack is not one this release was validated on (target {t})");
+            match crate::local_validation::check(target_dir, &t, draft_fp) {
+                Ok(Some(r)) => {
+                    eprintln!("rexl3 event=pack_validated_local target={t} receipt={}", r.file_sha256);
+                    boot::fact("pack_validated", r.verdict());
+                }
+                Ok(None) if allow_unvalidated => {
+                    boot::fact("pack_validated", "no (--allow-unvalidated-pack)");
+                    eprintln!("rexl3 level=warn event=unvalidated_pack target={t}");
+                }
+                Err(receipt) if allow_unvalidated => {
+                    boot::fact("pack_validated", "no (--allow-unvalidated-pack)");
+                    eprintln!("rexl3 level=warn event=unvalidated_pack target={t} reason=\"{receipt}\"");
+                }
+                Ok(None) => {
+                    return Err(ModelError::Config(format!("{listed}; pass --allow-unvalidated-pack to serve it anyway")));
+                }
+                Err(receipt) => {
+                    return Err(ModelError::Config(format!(
+                        "{listed}; {receipt}; pass --allow-unvalidated-pack to serve it anyway"
+                    )));
+                }
+            }
         }
     }
     match draft {
@@ -770,6 +801,52 @@ mod tests {
     fn plan_at(free: u64) -> impl Fn(usize) -> Result<MemoryPlan, PlanError> {
         let (profile, vision) = shipped();
         move |slots| plan_for_slots(&profile, vision, free, FLOOR, CAP, slots, CacheRequest::Off, 0, CAP, false)
+    }
+
+    /// `--prefix-cache pool` is one slot in GLM: its graph caches are priced by the one-slot CUDA graph budget (`GraphBudget::for_boot`), so a
+    /// count of more is refused by name here, as it was before the planner took any count; one slot is the pool GLM plans.
+    #[test]
+    fn the_glm_pool_cache_is_planned_for_one_slot_and_refuses_more_by_name() {
+        if !gb_cuda::rt::kernels_built() {
+            eprintln!("not run: this build has no CUDA kernels (no nvcc), so the kernels' workspace sizes are not known");
+            return;
+        }
+        let (profile, vision) = shipped();
+        let at = |slots| plan_for_slots(&profile, vision, 115 << 30, FLOOR, CAP, slots, CacheRequest::Off, 70 << 20, CAP, true);
+        assert_eq!(at(2).unwrap_err(), PlanError::PoolCacheNeedsOneSlot { slots: 2 });
+        assert_eq!(at(1).unwrap().cache.page_blocks, 0, "one slot is the pool GLM plans, with no pages of its own");
+    }
+
+    #[test]
+    fn the_glm_pack_check_serves_a_pack_its_local_receipt_covers() {
+        use crate::local_validation::{tests::receipt_text, RECEIPT_FILE};
+        let _facts = crate::local_validation::tests::facts_lock();
+        let dir = std::env::temp_dir().join(format!("rexl3-glm-local-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), include_str!("../../../../../testdata/glm53/config.json")).unwrap();
+        let header = br#"{"x.weight":{"dtype":"BF16","shape":[2],"data_offsets":[0,4]}}"#;
+        let mut f = (header.len() as u64).to_le_bytes().to_vec();
+        f.extend_from_slice(header);
+        f.extend_from_slice(&[0, 0x3f, 0, 0x40]);
+        std::fs::write(dir.join("model.safetensors"), f).unwrap();
+        let ck = crate::pack::Pack::open(&dir).unwrap().ck;
+        let fp = crate::fingerprint::fingerprint(&ck);
+        // off the list, no receipt: the refusal it always was
+        let e = check_pack(&dir, &ck, None, false).unwrap_err().to_string();
+        assert!(
+            e.ends_with(&format!(
+                "this pack is not one this release was validated on (target {fp}); pass --allow-unvalidated-pack to serve it anyway"
+            )),
+            "{e}"
+        );
+        let cap = crate::capabilities::family("glm5_next").unwrap().sha256();
+        std::fs::write(dir.join(RECEIPT_FILE), receipt_text(&fp, None, "glm5_next", &cap, true)).unwrap();
+        assert_eq!(check_pack(&dir, &ck, None, false).unwrap(), fp);
+        std::fs::write(dir.join(RECEIPT_FILE), receipt_text(&fp, None, "glm5_next", "sha256:old", true)).unwrap();
+        let e = check_pack(&dir, &ck, None, false).unwrap_err().to_string();
+        assert!(e.contains("this engine exports") && e.contains("pass --allow-unvalidated-pack"), "{e}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -63,6 +63,8 @@ pub struct GlmBackend {
     prefix_pool: bool,
     /// `REXL3_GLM_DIGEST_LOG`: the candidates handed to the engine, per row (host only; off unless set).
     digests: DigestLog,
+    /// The logits rows of each request of the last `step`, in its order (`RowBatch::seq_rows`).
+    last_rows: crate::full_row::StepRows,
 }
 
 /// Whether none of the `rows` positions from `first` is in one of `spans` (the image spans of a prompt): the predicate behind
@@ -99,6 +101,7 @@ impl GlmBackend {
             prefix: None,
             prefix_pool: false,
             digests,
+            last_rows: Vec::new(),
         }
     }
 
@@ -119,6 +122,7 @@ impl GlmBackend {
             prefix: None,
             prefix_pool: false,
             digests,
+            last_rows: Vec::new(),
         }
     }
 
@@ -358,10 +362,42 @@ impl GlmBackend {
     }
 }
 
+impl GlmBackend {
+    /// Host copies of prompt rows made since the backend was built (zero while no slot is watched).
+    pub fn full_row_copies(&self) -> u64 {
+        self.m.prompt_rows.copies()
+    }
+}
+
 impl Backend for GlmBackend {
-    fn set_prefill_row_limit(&mut self, rows: Option<usize>) -> bool {
+    fn full_rows(&self) -> gb_engine::FullRows {
+        gb_engine::FullRows::Readable
+    }
+    fn watch_full_rows(&mut self, slot: usize, on: bool) {
+        self.m.prompt_rows.watch(slot, on);
+    }
+    fn full_row(&mut self, at: gb_engine::RowAt) -> gb_engine::FullRow {
+        let got = match at {
+            gb_engine::RowAt::Step { req, row } => {
+                crate::full_row::step_row_at(&self.last_rows, Some(&self.m.prompt_rows), req, row)
+                    .and_then(|r| self.m.window_row(r).map_err(|e| e.to_string()))
+            }
+            gb_engine::RowAt::Prefill { slot } => self.m.prompt_rows.get(slot, 0),
+        };
+        crate::full_row::answer("glm", "glm: this row is not held", at, got)
+    }
+    fn step_budget(&self) -> gb_engine::StepBudgetSource {
+        gb_engine::StepBudgetSource::BORROWED_GB10_QWEN
+    }
+    fn graph_counters(&self) -> gb_engine::GraphTelemetry {
+        gb_engine::GraphTelemetry::Uncounted("counted in the model, not passed to the engine")
+    }
+    fn prefix_free_pages(&self) -> gb_engine::FreePages {
+        gb_engine::FreePages::NotReported("no page count yet; PR-B1a turns it on")
+    }
+    fn set_prefill_row_limit(&mut self, rows: Option<usize>) -> gb_engine::RowLimit {
         self.deadline_rows = rows;
-        true
+        gb_engine::RowLimit::Applied
     }
     fn quiesce(&mut self) -> Result<(), String> {
         gb_cuda::rt::device_sync().map_err(|e| e.to_string())
@@ -431,8 +467,8 @@ impl Backend for GlmBackend {
         self.prefill_slice_at(slot, prompt, images, done, candidates, &[]).step
     }
 
-    fn prefix_caps(&self) -> Option<PrefixCaps> {
-        self.prefix
+    fn prefix_store(&self) -> gb_engine::PrefixStore {
+        gb_engine::PrefixStore::from_caps(self.prefix, "no prefix cache at this boot")
     }
 
     /// GLM has one arithmetic: a prompt of any length leaves the bits its tokens decoded alone leave, whatever the chunk grid, so one path id serves
@@ -515,10 +551,16 @@ impl Backend for GlmBackend {
 
     fn step(&mut self, reqs: &[RowRequest], candidates: usize) -> Vec<Vec<RowOutput>> {
         let nans = || reqs.iter().map(|q| q.tokens.iter().map(|_| nan_row(candidates)).collect()).collect();
+        self.last_rows.clear();
         if self.dead() {
             return nans();
         }
         let b = RowBatch::from_requests(reqs);
+        crate::full_row::record_step(
+            &mut self.last_rows,
+            Some(&self.m.prompt_rows),
+            reqs.iter().enumerate().map(|(i, q)| (q.slot, b.seq_rows(i).collect())),
+        );
         if let Some(s) = self.spec.as_mut() {
             for q in reqs {
                 s.on_step(q.slot, q.tokens.len());
@@ -542,6 +584,7 @@ impl Backend for GlmBackend {
                 out
             }
             Err(e) => {
+                self.last_rows.clear();
                 self.record("window step", &e, false);
                 nans()
             }
@@ -558,6 +601,8 @@ impl Backend for GlmBackend {
 
     fn release(&mut self, slot: usize) {
         self.drop_slot(slot);
+        // the slot's next request says for itself whether it reads full rows
+        self.m.prompt_rows.watch(slot, false);
     }
 
     /// Drafts for the streams that may draft this round. A drafting error (a recoverable one) costs the round its native drafts only: the

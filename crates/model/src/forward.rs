@@ -143,6 +143,11 @@ pub struct SpliceOp<'a> {
     pub n: usize,
 }
 
+/// How the head's rows sit in `Model::logits`: bf16, `vocab` wide, every column the vocabulary.
+pub fn head_layout(cfg: &QwenConfig) -> crate::full_row::RowLayout {
+    crate::full_row::RowLayout { dtype: crate::full_row::RowDtype::Bf16, stride: cfg.vocab, valid: cfg.vocab }
+}
+
 pub struct Model {
     pub cfg: QwenConfig,
     pub w: Weights,
@@ -165,6 +170,9 @@ pub struct Model {
     gdn_prefill_ws: DevBuf,
     attn_ws: DevBuf,
     logits: DevBuf,
+    /// The finished prompt's last logits row of each slot whose request reads full rows, on the host (`keep_prompt_row`): a burst's
+    /// prompts are sampled after the call that ran all their heads, and each head wrote `logits` from row 0.
+    pub prompt_rows: crate::full_row::HostRows,
     topk_ws: DevBuf,
     topk_ids: DevBuf,
     topk_vals: DevBuf,
@@ -628,6 +636,7 @@ impl Model {
             gdn_prefill_ws: DevBuf::zeroed(gdn::prefill_workspace_bytes_shaped(gdn_shape, prefill_rows))?,
             attn_ws: DevBuf::zeroed(attention::decode_workspace_bytes_for(attn_shape, window_rows, max_context))?,
             logits: DevBuf::zeroed(window_rows * cfg.vocab * 2)?,
+            prompt_rows: crate::full_row::HostRows::new(slots, head_layout(&cfg)),
             topk_ws: DevBuf::zeroed(glue::topk_workspace_bytes(window_rows, cfg.vocab, MAX_CANDIDATES))?,
             topk_ids: DevBuf::zeroed(window_rows * MAX_CANDIDATES * 4)?,
             topk_vals: DevBuf::zeroed(window_rows * MAX_CANDIDATES * 4)?,
@@ -725,6 +734,7 @@ impl Model {
     /// Start a sequence in `slot`: zero its recurrent state and drop any pages it held.
     pub fn begin_slot(&mut self, slot: usize) -> Result<(), ModelError> {
         self.flush()?;
+        self.prompt_rows.forget(slot);
         // the slot's old sequence is gone: its owed replay must never reach the zeroed state
         self.forget_owed(slot);
         self.rope_delta[slot] = 0;
@@ -736,6 +746,7 @@ impl Model {
     /// Give back a slot's pages and forget its pending commit.
     pub fn end_slot(&mut self, slot: usize) {
         self.pending.remove(&slot);
+        self.prompt_rows.forget(slot);
         self.forget_owed(slot);
         self.rope_delta[slot] = 0;
         self.kv_tab.release(slot);
@@ -906,6 +917,12 @@ impl Model {
         let tables: Vec<Vec<u32>> = (0..self.pools.slots).map(|s| self.kv_tab.blocks_of(s).to_vec()).collect();
         self.table.upload(&tables)?;
         Ok(())
+    }
+
+    /// The KV pool's physical state for a pool-page prefix cache (`--prefix-cache pool`, `Backend::prefix_pool_room`): the page table with the
+    /// planner's write-ahead reserve (`plan::POOL_WRITE_AHEAD_MAX_TOKENS`, the most positions a round writes past a slot's admitted tokens).
+    pub fn kv_pool_room(&self) -> gb_engine::PoolRoom {
+        crate::kvtables::pool_room_of(&self.kv_tab, crate::plan::POOL_WRITE_AHEAD_MAX_TOKENS)
     }
 
     /// Run the layers. Leaves the final-normed hidden state of every row in `s.h`, the tap rows in `s.taps`, and (in a
@@ -1747,13 +1764,32 @@ impl Model {
             w.lm_head.forward(&s.r, logits, 1, Dtype::BF16, Dtype::BF16, &mut s.ws, stream)?;
         }
         match head {
-            HeadMode::Candidates(count) => self.candidates_of(1, count).map(Some),
+            HeadMode::Candidates(count) => {
+                self.keep_prompt_row(slot, 0)?;
+                self.candidates_of(1, count).map(Some)
+            }
             HeadMode::FullLastRow => {
                 self.stream.sync()?;
                 Ok(None)
             }
             HeadMode::None => unreachable!(),
         }
+    }
+
+    /// Keep row `row` of the head buffer as `slot`'s finished prompt row, on the host, when `slot` is watched (nothing otherwise).
+    fn keep_prompt_row(&mut self, slot: usize, row: usize) -> Result<(), ModelError> {
+        self.prompt_rows.keep(slot, 0, &self.logits, row, &self.stream)?;
+        Ok(())
+    }
+
+    /// Row `row` of the last window's head output (`window_candidates`), widened to f32: the values its top-k read. Valid until the
+    /// next call that runs the head.
+    pub fn window_row(&mut self, row: usize) -> Result<Vec<f32>, ModelError> {
+        if row >= self.window_rows {
+            return Err(ModelError::Request(format!("logits row {row} of a window of at most {} rows", self.window_rows)));
+        }
+        self.stream.sync()?;
+        Ok(crate::full_row::read_row(&self.logits, row, head_layout(&self.cfg))?)
     }
 
     /// Download the one-row prefill head (ALWAYS row zero), immediately after FullLastRow.
@@ -2012,6 +2048,9 @@ impl Model {
                 }
             }
             w.lm_head.forward(&s.r, logits, prompts.len(), Dtype::BF16, Dtype::BF16, &mut s.ws, stream)?;
+        }
+        for (j, p) in prompts.iter().enumerate() {
+            self.keep_prompt_row(p.slot, j)?;
         }
         self.candidates_of(prompts.len(), want)
     }

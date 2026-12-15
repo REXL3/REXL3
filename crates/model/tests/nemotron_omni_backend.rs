@@ -152,11 +152,11 @@ fn a_deadline_limit_puts_slices_on_a_finer_grid_and_lifting_it_restores_the_grid
     let mut b = backend();
     let prompt = tokens(130, 4);
     // the engine asks for 128 rows: slices are at most 64 already, so nothing changes
-    assert!(b.set_prefill_row_limit(Some(128)));
+    assert!(b.set_prefill_row_limit(Some(128)).applied());
     assert_eq!(b.prefill_slice(0, &prompt, &[], 0, 3).done, 64);
-    assert!(b.set_prefill_row_limit(Some(16)));
+    assert!(b.set_prefill_row_limit(Some(16)).applied());
     assert_eq!(b.prefill_slice(0, &prompt, &[], 64, 3).done, 80);
-    assert!(b.set_prefill_row_limit(None));
+    assert!(b.set_prefill_row_limit(None).applied());
     assert_eq!(b.prefill_slice(0, &prompt, &[], 80, 3).done, 128);
     assert_eq!(b.prefill_slice(0, &prompt, &[], 128, 3).done, 130);
     assert_eq!(b.m.committed(0), Some(&prompt[..]));
@@ -630,6 +630,15 @@ fn a_fatal_error_stops_the_engine() {
 struct Shared(Rc<RefCell<Backend64>>);
 
 impl Backend for Shared {
+    gb_engine::plain_hooks!(
+        set_prefill_row_limit,
+        step_budget,
+        graph_counters,
+        take_error,
+        prefix_store,
+        prefix_free_pages,
+        full_row
+    );
     fn vocab_size(&self) -> usize {
         self.0.borrow().vocab_size()
     }

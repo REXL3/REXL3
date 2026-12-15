@@ -148,6 +148,56 @@ fn hcx_decode_fast_bit_exact_vs_ref_multi_pass() {
 }
 
 #[test]
+fn hcx_decode_fast_bit_exact_vs_ref_rows_10to16_and_32() {
+    // Every single-pass width 10..=16 (k2c_qfn_512 at 12, k2r at 10, 11 and 13..=16, so both k2 kernels are covered),
+    // then 32 as 16+16 (two full 16-row passes).
+    let Some(st) = gpu() else { return };
+    for t in (10usize..=16).chain([32usize]) {
+        for seed in 0..2u64 {
+            let mut rng = Rng(seed * 701 + t as u64);
+            let x: Vec<f32> = rng.vec(t * HC * H, -2.0, 2.0);
+            let nw = fill_half(&mut rng, HC * H);
+            let down = fill_half(&mut rng, R * HC * H);
+            let up = fill_half(&mut rng, HC * H * R);
+            let iw = fill_half(&mut rng, HC * HC * H);
+            let mut dx = DevBuf::zeroed(t * HC * H * 4).unwrap();
+            dx.upload(&x).unwrap();
+            let mut dnw = DevBuf::zeroed(HC * H * 2).unwrap();
+            dnw.upload(&nw).unwrap();
+            let mut ddown = DevBuf::zeroed(R * HC * H * 2).unwrap();
+            ddown.upload(&down).unwrap();
+            let mut dup = DevBuf::zeroed(HC * H * R * 2).unwrap();
+            dup.upload(&up).unwrap();
+            let mut diw = DevBuf::zeroed(HC * HC * H * 2).unwrap();
+            diw.upload(&iw).unwrap();
+            let scr = hcx::scratch_bytes(HC, R);
+            let mut y_new = DevBuf::zeroed(t * H * 2).unwrap();
+            let mut y_ref = DevBuf::zeroed(t * H * 2).unwrap();
+            let mut ij_new = DevBuf::zeroed(t * HC * 4).unwrap();
+            let mut ij_ref = DevBuf::zeroed(t * HC * 4).unwrap();
+            let mut s_new = DevBuf::zeroed(scr).unwrap();
+            let mut s_ref = DevBuf::zeroed(scr).unwrap();
+            let m = mixer(&dnw, &ddown, &dup, &diw);
+            hcx::pre(&dx, &m, &mut y_new, Some(&mut ij_new), &mut s_new, H, HC, R, EPS, t, &st).unwrap();
+            hcx::pre_ref(&dx, &m, &mut y_ref, Some(&mut ij_ref), &mut s_ref, H, HC, R, EPS, t, &st).unwrap();
+            let yn: Vec<u16> = dl(&y_new, &st);
+            let yr: Vec<u16> = dl(&y_ref, &st);
+            let inj_new: Vec<f32> = dl(&ij_new, &st);
+            let inj_ref: Vec<f32> = dl(&ij_ref, &st);
+            let yd = yn.iter().zip(&yr).filter(|(a, b)| a != b).count();
+            let id = inj_new.iter().zip(&inj_ref).filter(|(a, b)| a != b).count();
+            assert_eq!(
+                (yd, id),
+                (0, 0),
+                "hcx multi-pass bits differ at t={t} seed={seed}: y diff {yd}/{}, inj diff {id}/{}",
+                yn.len(),
+                inj_new.len()
+            );
+        }
+    }
+}
+
+#[test]
 fn hcx_decode_fast_bit_exact_vs_ref_single_c_iter_rank64() {
     // rank=64: every lane runs exactly one c-iteration, so the double-buffer prefetch path is never taken.
     // If this passes while rank=320 fails, the prefetch/swap is implicated; if it fails too, the core math is.
@@ -350,6 +400,17 @@ fn hc_post_regrid_bit_exact_vs_host() {
     }
 }
 
+#[test]
+fn hcx_scratch_is_sized_for_the_sixteen_row_pass() {
+    // P 16 x (rank 320 + 4 inject columns) x 4 streams + ss 16 x 4, fp32: the figure the memory plan prices as one item per
+    // decode state (`families/qwen_flash_next/memory.rs`, `the_hcx_pre_mix_scratch_is_priced_at_sixteen_rows_once_per_decode_state`).
+    if !gb_cuda::device_available() {
+        eprintln!("not run: no CUDA device");
+        return;
+    }
+    assert_eq!(hcx::scratch_bytes(HC, R), 83_200);
+}
+
 // ── Perf probe (print-only; no pass/fail on speed) ──
 // Times the decode hyper-connection kernels at the family's real shapes so a kernel/grid change can be judged on one
 // box under identical conditions: hc_post (post-injection) and the full hcx pre stage via the fast k1b/k2c path vs
@@ -428,5 +489,137 @@ fn hcx_perf_bench() {
             st.sync().unwrap();
         });
         println!("[hcx_bench] pre k1/k2 ref t={t}: {us_ref:.1} us (median of {ITERS})");
+    }
+}
+
+// ── Qwen4-35B-A3B shape: H = 2048, hc = 4, rank = 256 ──
+// The QFN fast path is templated on the shape (csrc/hcx.cu, Q_H / Q_RANK), so Qwen4 gets its own bit-exact checks and A/B
+// microbench. `hcx::pre_ref` (the reference k1/k2, shape-generic) defines the bits the fast path must reproduce.
+const Q4_H: usize = 2048;
+const Q4_R: usize = 256;
+
+fn median_of_us<F: FnMut()>(warm: u32, n: usize, mut f: F) -> f64 {
+    for _ in 0..warm {
+        f();
+    }
+    let mut us = Vec::with_capacity(n);
+    for _ in 0..n {
+        let t0 = std::time::Instant::now();
+        f();
+        us.push(t0.elapsed().as_secs_f64() * 1e6);
+    }
+    us.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    us[n / 2]
+}
+
+/// `hcx::pre` (fast) and `hcx::pre_ref` (reference) on the same random weights at shape (`h`, `r`) for `t` rows. With
+/// `inject` the mixer carries its inject weights (ninj = hc = 4); without, it has none (ninj = 0). Returns the bit-difference
+/// counts of y (bf16) and inj (f32, compared by bits).
+fn pre_bit_diffs(st: &Stream, h: usize, r: usize, t: usize, inject: bool, seed: u64) -> (usize, usize) {
+    let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(t as u64 * 131 + 17));
+    let x: Vec<f32> = rng.vec(t * HC * h, -2.0, 2.0);
+    let nw = fill_half(&mut rng, HC * h);
+    let down = fill_half(&mut rng, r * HC * h);
+    let up = fill_half(&mut rng, HC * h * r);
+    let iw = fill_half(&mut rng, HC * HC * h);
+    let mut dx = DevBuf::zeroed(t * HC * h * 4).unwrap();
+    dx.upload(&x).unwrap();
+    let mut dnw = DevBuf::zeroed(HC * h * 2).unwrap();
+    dnw.upload(&nw).unwrap();
+    let mut ddown = DevBuf::zeroed(r * HC * h * 2).unwrap();
+    ddown.upload(&down).unwrap();
+    let mut dup = DevBuf::zeroed(HC * h * r * 2).unwrap();
+    dup.upload(&up).unwrap();
+    let mut diw = DevBuf::zeroed(HC * HC * h * 2).unwrap();
+    diw.upload(&iw).unwrap();
+    let mix = fn_mhc::Mixer { norm: &dnw, down: &ddown, up: &dup, inject: inject.then_some(&diw) };
+    let scr = hcx::scratch_bytes(HC, r);
+    let mut s_new = DevBuf::zeroed(scr).unwrap();
+    let mut s_ref = DevBuf::zeroed(scr).unwrap();
+    let mut y_new = DevBuf::zeroed(t * h * 2).unwrap();
+    let mut y_ref = DevBuf::zeroed(t * h * 2).unwrap();
+    let mut ij_new = inject.then(|| DevBuf::zeroed(t * HC * 4).unwrap());
+    let mut ij_ref = inject.then(|| DevBuf::zeroed(t * HC * 4).unwrap());
+    hcx::pre(&dx, &mix, &mut y_new, ij_new.as_mut(), &mut s_new, h, HC, r, EPS, t, st).unwrap();
+    hcx::pre_ref(&dx, &mix, &mut y_ref, ij_ref.as_mut(), &mut s_ref, h, HC, r, EPS, t, st).unwrap();
+    let yn: Vec<u16> = dl(&y_new, st);
+    let yr: Vec<u16> = dl(&y_ref, st);
+    let yd = yn.iter().zip(&yr).filter(|(a, b)| a != b).count();
+    let id = match (&ij_new, &ij_ref) {
+        (Some(a), Some(b)) => {
+            let an: Vec<f32> = dl(a, st);
+            let br: Vec<f32> = dl(b, st);
+            an.iter().zip(&br).filter(|(p, q)| p.to_bits() != q.to_bits()).count()
+        }
+        _ => 0,
+    };
+    (yd, id)
+}
+
+#[test]
+fn qwen4_hcx_fast_bit_exact_vs_ref_rows_1to16_and_32() {
+    // Every single-pass width 1..=16 (k1b_qfn / k1p2_qfn and k2c_qfn_512 or k2r_qfn / persistent at the Qwen4 shape; which
+    // k1/k2 pair runs depends on the box's SM count), then 32 as two 16-row passes (or four 8-row passes on >= 100 SMs).
+    // Both inject counts: ninj = 4 and ninj = 0.
+    let Some(st) = gpu() else { return };
+    for inject in [true, false] {
+        for t in (1..=16usize).chain([32usize]) {
+            for seed in 0..2u64 {
+                let (yd, id) = pre_bit_diffs(&st, Q4_H, Q4_R, t, inject, seed);
+                assert_eq!(
+                    (yd, id),
+                    (0, 0),
+                    "qwen4 hcx bits differ at t={t} ninj={} seed={seed}: y diff {yd}, inj diff {id}",
+                    if inject { HC } else { 0 }
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn qwen4_hcx_pre_fast_vs_ref_microbench() {
+    // Print-only A/B of hcx::pre (fast QFN path) against hcx::pre_ref at the Qwen4 shape, T = 1..=8, ninj 4 and 0. Every cell is
+    // warmed, then ITERS runs are timed end-to-end (launch + stream sync) and the median is reported (no pass/fail on speed).
+    const ITERS: usize = 400;
+    const WARM: u32 = 60;
+    let Some(st) = gpu() else { return };
+    let t_max = 8usize;
+    let mut rng = Rng(0x5EED_0424u64);
+    let x: Vec<f32> = rng.vec(t_max * HC * Q4_H, -2.0, 2.0);
+    let nw = fill_half(&mut rng, HC * Q4_H);
+    let down = fill_half(&mut rng, Q4_R * HC * Q4_H);
+    let up = fill_half(&mut rng, HC * Q4_H * Q4_R);
+    let iw = fill_half(&mut rng, HC * HC * Q4_H);
+    let mut dx = DevBuf::zeroed(t_max * HC * Q4_H * 4).unwrap();
+    dx.upload(&x).unwrap();
+    let mut dnw = DevBuf::zeroed(HC * Q4_H * 2).unwrap();
+    dnw.upload(&nw).unwrap();
+    let mut ddown = DevBuf::zeroed(Q4_R * HC * Q4_H * 2).unwrap();
+    ddown.upload(&down).unwrap();
+    let mut dup = DevBuf::zeroed(HC * Q4_H * Q4_R * 2).unwrap();
+    dup.upload(&up).unwrap();
+    let mut diw = DevBuf::zeroed(HC * HC * Q4_H * 2).unwrap();
+    diw.upload(&iw).unwrap();
+    let scr = hcx::scratch_bytes(HC, Q4_R);
+    let mut s_new = DevBuf::zeroed(scr).unwrap();
+    let mut s_ref = DevBuf::zeroed(scr).unwrap();
+    let mut y = DevBuf::zeroed(t_max * Q4_H * 2).unwrap();
+    for inject in [true, false] {
+        let ninj = if inject { HC } else { 0 };
+        let mix = fn_mhc::Mixer { norm: &dnw, down: &ddown, up: &dup, inject: inject.then_some(&diw) };
+        let mut ij = inject.then(|| DevBuf::zeroed(t_max * HC * 4).unwrap());
+        for t in 1..=8usize {
+            let us_fast = median_of_us(WARM, ITERS, || {
+                hcx::pre(&dx, &mix, &mut y, ij.as_mut(), &mut s_new, Q4_H, HC, Q4_R, EPS, t, &st).unwrap();
+                st.sync().unwrap();
+            });
+            println!("[hcx_bench] qwen4 pre k1b/k2c t={t} ninj={ninj}: {us_fast:.1} us (median of {ITERS})");
+            let us_ref = median_of_us(WARM, ITERS, || {
+                hcx::pre_ref(&dx, &mix, &mut y, ij.as_mut(), &mut s_ref, Q4_H, HC, Q4_R, EPS, t, &st).unwrap();
+                st.sync().unwrap();
+            });
+            println!("[hcx_bench] qwen4 pre k1/k2 ref t={t} ninj={ninj}: {us_ref:.1} us (median of {ITERS})");
+        }
     }
 }

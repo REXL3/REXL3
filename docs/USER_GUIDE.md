@@ -60,8 +60,9 @@ such as `v0.1.3`. A line starting with `#` inside a code block is a comment.
   `--allow-driver-change` flag after agreeing it with your administrator.
 - It starts the server as your user. A single-node profile binds `127.0.0.1` only, and the launcher
   refuses any other address for it. A two-node profile binds the HTTP API to the leader's `address`
-  from your site file, with no authentication or TLS, so keep both nodes on a private network or
-  firewall the port (section 9).
+  from your site file. From v0.1.4 it needs an API key (`api_key_file`) and does not start on a network
+  address without one; there is no TLS, so keep both nodes on a private network or firewall the port
+  (section 9).
 - It stops only the process it started. It never uses a broad kill.
 - It stays attached to your terminal while serving (`start` is a foreground command).
 
@@ -449,7 +450,8 @@ or a named function, `parallel_tool_calls` before v0.1.3 (section 5.6), per-toke
 Before v0.1.4 also `response_format` of `json_object` or `json_schema`, `logit_bias` and non-zero
 `presence_penalty`, `frequency_penalty` or `repetition_penalty`. From v0.1.4 chat completions serve
 both JSON formats, and the penalties and `logit_bias` are applied exactly where `GET /v1/models` lists
-them under `sampling`; a runtime that cannot apply one still refuses it by name. There is no authentication, no TLS and no multi-model routing.
+them under `sampling`; a runtime that cannot apply one still refuses it by name. There is no TLS and no multi-model routing,
+and before v0.1.4 there is no authentication (from v0.1.4 see `api_key_file`, section 9).
 
 ## 6. Day-to-day operation
 

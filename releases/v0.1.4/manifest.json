@@ -184,6 +184,20 @@
       "speculative_decoding": "MTP (auto)",
       "version": "v3",
       "vision": "off (declared in the recipe; see Known issues)"
+    },
+    {
+      "approval_sha256": "79cae548a2255f1b688541aa62228e67551175560e93a320a2276a6870405f9a",
+      "architectures": "Glm5NextForConditionalGeneration",
+      "context": "524,288 (two-node)",
+      "evidence": "redsnow-5.3-flash-tp2-sage-4.91-v3-evidence.tar.gz",
+      "family": "glm-5.3",
+      "model": "red-snow-5.3-flash-tp2",
+      "pack_format": "EXL3 4.91 bpw",
+      "prefix_cache": "on (pool-page)",
+      "runtime_id": "redsnow-5.3-flash-tp2-sage-4.91",
+      "speculative_decoding": "MTP (auto)",
+      "version": "v3",
+      "vision": "on (image)"
     }
   ],
   "notes": "REXL3 v0.1.4 on engine 0.1.4 (engine commit 5dc1d10c): every listed runtime is sealed on that one build. It adds Qwen4-35B-A3B and Inkling-2-Mini, moves Qwen3.8-Flash-Next to a new 3.67 bpw pack with DFlash2 drafting as its default, requalifies Qwen3.8-27B and MiniCPM-V-4.7 with the model card's sampling defaults and structured output, and brings an API key and network-bind safety for the server, structured output and exact sampling penalties.",

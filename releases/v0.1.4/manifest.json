@@ -170,6 +170,20 @@
       "speculative_decoding": "MTP (auto)",
       "version": "v3",
       "vision": "off (declared in the recipe; see Known issues)"
+    },
+    {
+      "approval_sha256": "b7f27e0b7622e6d29bdf3453e1ca0c369a8f4adde548ad9148d80fc5b9351f5a",
+      "architectures": "DeepseekV41ForCausalLM",
+      "context": "1,048,576 (two-node, dsv41-tp2-1m)",
+      "evidence": "dsv41-flash-1017-sage-rexl3-1.55-v3-evidence.tar.gz",
+      "family": "deepseek-v4.1",
+      "model": "deepseek-v4.1-flash-1017-tp2",
+      "pack_format": "EXL3 1.55 bpw",
+      "prefix_cache": "on",
+      "runtime_id": "dsv41-flash-1017-sage-rexl3-1.55",
+      "speculative_decoding": "MTP (auto)",
+      "version": "v3",
+      "vision": "off (declared in the recipe; see Known issues)"
     }
   ],
   "notes": "REXL3 v0.1.4 on engine 0.1.4 (engine commit 5dc1d10c): every listed runtime is sealed on that one build. It adds Qwen4-35B-A3B and Inkling-2-Mini, moves Qwen3.8-Flash-Next to a new 3.67 bpw pack with DFlash2 drafting as its default, requalifies Qwen3.8-27B and MiniCPM-V-4.7 with the model card's sampling defaults and structured output, and brings an API key and network-bind safety for the server, structured output and exact sampling penalties.",

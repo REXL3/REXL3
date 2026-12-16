@@ -9,9 +9,10 @@ size, which request switches it honours, its measured behaviour) is in that reci
 `profile.json`, `KNOWN_ISSUES.md` and `docs/` (inside the bundle you extract). Read this guide once,
 then keep the recipe's `KNOWN_ISSUES.md` beside you.
 
-> **Status: v0.1.3 is the latest release; v0.1.0, v0.1.1 and v0.1.2 remain available.** The GitHub
+> **Status: v0.1.4 is the latest release; v0.1.0 to v0.1.3 remain available.** The GitHub
 > releases page names the exact tags; use the tag of the release that holds your model. Where this guide
-> says "from v0.1.3", a recipe from an earlier release behaves as that release's notes describe.
+> says "from v0.1.3" or "from v0.1.4", a recipe from an earlier release behaves as that release's notes
+> describe.
 
 ## 1. How the documentation fits together
 
@@ -59,8 +60,9 @@ such as `v0.1.3`. A line starting with `#` inside a code block is a comment.
   `--allow-driver-change` flag after agreeing it with your administrator.
 - It starts the server as your user. A single-node profile binds `127.0.0.1` only, and the launcher
   refuses any other address for it. A two-node profile binds the HTTP API to the leader's `address`
-  from your site file, with no authentication or TLS, so keep both nodes on a private network or
-  firewall the port (section 9).
+  from your site file. From v0.1.4 it needs an API key (`api_key_file`) and does not start on a network
+  address without one; there is no TLS, so keep both nodes on a private network or firewall the port
+  (section 9).
 - It stops only the process it started. It never uses a broad kill.
 - It stays attached to your terminal while serving (`start` is a foreground command).
 
@@ -441,11 +443,15 @@ answer use one request at a time.
 
 ### 5.10 Not supported
 
-Refused by name with a 400, so you can find them quickly: `response_format` of `json_object` or
-`json_schema` (only plain text), `n` other than 1, `logit_bias`, non-zero `presence_penalty`,
-`frequency_penalty` or `repetition_penalty`, `tool_choice` `required` or a named function,
-`parallel_tool_calls` before v0.1.3 (section 5.6), per-token output `logprobs`, video and audio input, remote image URLs, and
-fine-tuned or alternative model ids. There is no authentication, no TLS and no multi-model routing.
+Refused by name with a 400, so you can find them quickly: `n` other than 1, `tool_choice` `required`
+or a named function, `parallel_tool_calls` before v0.1.3 (section 5.6), per-token output `logprobs`
+(and, from v0.1.4, `logprobs` or `top_logprobs` on `/v1/completions` without an explicit
+`prompt_logprobs`), video and audio input, remote image URLs, and fine-tuned or alternative model ids.
+Before v0.1.4 also `response_format` of `json_object` or `json_schema`, `logit_bias` and non-zero
+`presence_penalty`, `frequency_penalty` or `repetition_penalty`. From v0.1.4 chat completions serve
+both JSON formats, and the penalties and `logit_bias` are applied exactly where `GET /v1/models` lists
+them under `sampling`; a runtime that cannot apply one still refuses it by name. There is no TLS and no multi-model routing,
+and before v0.1.4 there is no authentication (from v0.1.4 see `api_key_file`, section 9).
 
 ## 6. Day-to-day operation
 

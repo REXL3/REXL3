@@ -27,42 +27,50 @@ give the same binaries.
 Rules for contributing are in
 [CONTRIBUTING.md](CONTRIBUTING.md); how a recipe gets here is in [docs/PROMOTION.md](docs/PROMOTION.md).
 
-> **Status: v0.1.3 is the latest release.** The v0.1.3 models below are published as assets of
-> the [v0.1.3 release](https://github.com/REXL3/REXL3/releases/tag/v0.1.3), built from engine
-> commit `0c8bc43cf37318210544cd54da80b5b0bb6ccd76`. It is a fix release: every recipe in it was
-> qualified again on that one engine build. The earlier versions stay available: the
+> **Status: v0.1.4 is the latest release.** The v0.1.4 models below are published as assets of
+> the [v0.1.4 release](https://github.com/REXL3/REXL3/releases/tag/v0.1.4), built from engine
+> commit `5dc1d10c4cee1364e7a5d69066777a7d1f6afd0e`. Every recipe in it was sealed on that one
+> engine build. The earlier versions stay available: the
+> [v0.1.3 release](https://github.com/REXL3/REXL3/releases/tag/v0.1.3), built from engine commit
+> `0c8bc43cf37318210544cd54da80b5b0bb6ccd76`; the
 > [v0.1.1 release](https://github.com/REXL3/REXL3/releases/tag/v0.1.1) and the
 > [v0.1.2 release](https://github.com/REXL3/REXL3/releases/tag/v0.1.2) (the same recipes, repackaged),
-> both on engine commit `75031112ba1279b6da97d5604be5160648cc9f2c`, and the
+> both on engine commit `75031112ba1279b6da97d5604be5160648cc9f2c`; and the
 > [v0.1.0 release](https://github.com/REXL3/REXL3/releases/tag/v0.1.0), built from engine commit
 > `afc9b5dfb69d070a306ffe6696d9b4f96db4ddec`.
 
-## v0.1.3 models
+## v0.1.4 models
 
 | Model | Version | Architecture | Runtime id | Profiles: context, nodes, port | Vision | Pack sheet |
 | --- | --- | --- | --- | --- | --- | --- |
-| Qwen3.8-27B | v5 | `qwen3_5` (family `qwen`) | `qwen38-27b-dflash2-exl3-4.00` | `qwen38-single-262k`: 262,144 tokens, one node, port 8889 | on | [qwen3.8-27b](docs/packs/qwen3.8-27b.md) |
-| Qwen3.8-Flash-Next | v4 | `qwen4_exp` (family `qwen_flash_next`) | `qwen38-flash-next-exl3-3.05` | `qwen38-flash-next-single-262k` (default) and `qwen38-flash-next-single-262k-draft`: 262,144 tokens, one node, port 8899 | off | [qwen3.8-flash-next](docs/packs/qwen3.8-flash-next.md) |
-| CYBER-FROST-3.8 | v1 | `qwen4_exp` (family `qwen_flash_next`) | `cyberfrost-3.8-sage-rexl3-3.35` | `cyberfrost-3.8-single-262k`: 262,144 tokens, one node, port 8899 | off | [cyber-frost-3.8](docs/packs/cyber-frost-3.8.md) |
-| GLM-5.3-Flash | v3 | `glm` (glm5_next) | `glm53-flash-sage-2.25` | `glm53-flash-single`: 262,144 tokens, one node, port 8950 | on | [glm-5.3-flash](docs/packs/glm-5.3-flash.md) |
-| GLM-5.3-Flash, two nodes | v2 | `glm` (glm5_next) | `glm53-flash-tp2-sage-2.25` | `glm53-flash-tp2-1m`: 1,048,576 tokens, two nodes, port 8950 | on | [glm-5.3-flash-tp2](docs/packs/glm-5.3-flash-tp2.md) |
-| RED-SNOW-5.3-Flash, two nodes | v2 | `glm` (glm5_next) | `redsnow-5.3-flash-tp2-sage-4.91` | `redsnow-tp2-512k`: 524,288 tokens, two nodes, port 8952 | on | [red-snow-5.3-flash-tp2](docs/packs/red-snow-5.3-flash-tp2.md) |
-| Nemotron-3.5-Super-VL | v3 | `nemotron_h_omni` | `nemotron35-super-vl-sage-3.85` | `nemotron35-super-vl-single-1m`: 1,048,576 tokens, one node, port 9100 | on | [nemotron-3.5-super-vl](docs/packs/nemotron-3.5-super-vl.md) |
-| MiniCPM-V-4.7-35B-A3B | v2 | `minicpmv4_7` | `minicpmv47-35b-a3b-rexl3-sage-6.08` | `minicpmv47-single-262k`: 262,144 tokens, one node, port 8889 | on | [minicpm-v-4.7-35b-a3b](docs/packs/minicpm-v-4.7-35b-a3b.md) |
-| DeepSeek-V4.1-Flash-1017 | v2 | `deepseek_v41` (family `deepseek-v4.1`) | `dsv41-flash-1017-sage-1.55` | `dsv41-single-262k`: 262,144 tokens, one node, port 8940 | off | [deepseek-v4.1-flash-1017](docs/packs/deepseek-v4.1-flash-1017.md) |
-| DeepSeek-V4.1-Flash-1017, two nodes | v2 | `deepseek_v41` (family `deepseek-v4.1`) | `dsv41-flash-1017-sage-rexl3-1.55` | `dsv41-tp2-1m`: 1,048,576 tokens, two nodes, port 8940 | off | [deepseek-v4.1-flash-1017-tp2](docs/packs/deepseek-v4.1-flash-1017-tp2.md) |
-| Ling-3.1-Flash-1019 | v2 | `bailing_moe_v3` | `ling31-flash-1019-sage-1.51` | `ling31-single-262k`: 262,144 tokens, one node, port 8889 | off | [ling-3.1-flash-1019](docs/packs/ling-3.1-flash-1019.md) |
+| Qwen3.8-27B | v6 | `qwen3_5` (family `qwen`) | `qwen38-27b-dflash2-exl3-4.00` | `qwen38-single-262k`: 262,144 tokens, one node, port 8889 | on | [qwen3.8-27b](docs/packs/qwen3.8-27b.md) |
+| Qwen3.8-Flash-Next | v5 | `qwen4_exp` (family `qwen_flash_next`) | `qwen38-flash-next-sage-rexl3-3.67` | `qwen38-flash-next-single-262k` (default, DFlash2, 16 slots) and `qwen38-flash-next-single-262k-mtp` (MTP, 2 slots): 262,144 tokens, one node, port 8899 | off | [qwen3.8-flash-next](docs/packs/qwen3.8-flash-next.md) |
+| Qwen4-35B-A3B | v1 | `qwen4_moe` (family `qwen4_moe`) | `qwen4-35b-a3b-sage-rexl3-5.89` | `qwen4-35b-a3b-single-262k-mtp` (default, MTP) and `qwen4-35b-a3b-single-262k` (DFlash2): 262,144 tokens, one node, 16 slots, port 8965 | off | [qwen4-35b-a3b](docs/packs/qwen4-35b-a3b.md) |
+| CYBER-FROST-3.8 | v2 | `qwen4_exp` (family `qwen_flash_next`) | `cyberfrost-3.8-sage-rexl3-3.35` | `cyberfrost-3.8-single-262k` (default, MTP) and `cyberfrost-3.8-dflash-single-262k` (DFlash2): 262,144 tokens, one node, port 8899 | off | [cyber-frost-3.8](docs/packs/cyber-frost-3.8.md) |
+| GLM-5.3-Flash | v4 | `glm` (glm5_next) | `glm53-flash-sage-2.25` | `glm53-flash-single` (default) and `glm53-flash-2.48-dflash-single`: 262,144 tokens, one node, port 8950 | on | [glm-5.3-flash](docs/packs/glm-5.3-flash.md) |
+| GLM-5.3-Flash, two nodes | v3 | `glm` (glm5_next) | `glm53-flash-tp2-sage-2.25` | `glm53-flash-tp2-1m`: 1,048,576 tokens, two nodes, port 8950 | on | [glm-5.3-flash-tp2](docs/packs/glm-5.3-flash-tp2.md) |
+| RED-SNOW-5.3-Flash, two nodes | v3 | `glm` (glm5_next) | `redsnow-5.3-flash-tp2-sage-4.91` | `redsnow-tp2-512k`: 524,288 tokens, two nodes, port 8952 | on | [red-snow-5.3-flash-tp2](docs/packs/red-snow-5.3-flash-tp2.md) |
+| Nemotron-3.5-Super-VL | v4 | `nemotron_h_omni` | `nemotron35-super-vl-sage-3.85` | `nemotron35-super-vl-single-1m`: 1,048,576 tokens, one node, port 9100 | on | [nemotron-3.5-super-vl](docs/packs/nemotron-3.5-super-vl.md) |
+| MiniCPM-V-4.7-35B-A3B | v3 | `minicpmv4_7` | `minicpmv47-35b-a3b-rexl3-sage-6.08` | `minicpmv47-single-262k`: 262,144 tokens, one node, port 8889 | on | [minicpm-v-4.7-35b-a3b](docs/packs/minicpm-v-4.7-35b-a3b.md) |
+| DeepSeek-V4.1-Flash-1017 | v3 | `deepseek_v41` (family `deepseek-v4.1`) | `dsv41-flash-1017-sage-1.55` | `dsv41-single-262k`: 262,144 tokens, one node, port 8940 | off | [deepseek-v4.1-flash-1017](docs/packs/deepseek-v4.1-flash-1017.md) |
+| DeepSeek-V4.1-Flash-1017, two nodes | v3 | `deepseek_v41` (family `deepseek-v4.1`) | `dsv41-flash-1017-sage-rexl3-1.55` | `dsv41-tp2-1m`: 1,048,576 tokens, two nodes, port 8940 | off | [deepseek-v4.1-flash-1017-tp2](docs/packs/deepseek-v4.1-flash-1017-tp2.md) |
+| Ling-3.1-Flash-1019 | v3 | `bailing_moe_v3` | `ling31-flash-1019-sage-1.51` | `ling31-single-262k`: 262,144 tokens, one node, port 8889 | off | [ling-3.1-flash-1019](docs/packs/ling-3.1-flash-1019.md) |
+| Inkling-2-Mini | v1 | `inkling2_loop` | `inkling2-mini-sage-4.23` | `inkling2-mini-single-262k`: 262,144 tokens, one node, port 8961 | on | [inkling-2-mini](docs/packs/inkling-2-mini.md) |
 
 Notes on this table:
 
-- **GLM-5.3-Flash, single node:** its `profile.json` also lists the opt-in choice
-  `glm53-flash-2.48-dflash-single`, which is not part of v0.1.3; use the default choice.
-- **CYBER-FROST-3.8** is new in v0.1.3. Its `profile.json` also lists the opt-in choice
-  `cyberfrost-3.8-dflash-single-262k`, which is not part of v0.1.3; use the default choice.
-- **DeepSeek-V4.1-Flash-1017, single node,** is in v0.1.0 and v0.1.3, and not in v0.1.1 or v0.1.2.
-- **RED-SNOW-5.3-Flash** has no single-node recipe in v0.1.3.
+- **Qwen4-35B-A3B** and **Inkling-2-Mini** are new in v0.1.4.
+- **Qwen3.8-Flash-Next** version 5 serves a new pack, `r0b0tlab/Qwen3.8-Flash-Next-EXL3-3.67bpw-SAGE-REXL3`, under a
+  new runtime id. Its default choice now drafts with DFlash2 at 16 slots; the MTP head is the opt-in choice. The
+  `qwen38-flash-next-single-262k-draft` choice of earlier versions is gone.
+- **GLM-5.3-Flash, single node,** and **CYBER-FROST-3.8** have both of their choices in v0.1.4, including the
+  opt-in drafting choices that were not part of v0.1.3.
+- **Inkling-2-Mini:** its `profile.json` also lists two choices for a 24 GiB card (`inkling2-mini-sm86-single-64k`
+  and `inkling2-mini-sm86-dflash-single-64k`), which are not part of v0.1.4; use the GB10 choice.
+- **RED-SNOW-5.3-Flash** has no single-node recipe in v0.1.4.
+- **Two-node profiles need an API key** from v0.1.4 (below, and the v0.1.4 release notes, "Breaking changes").
 - A pack sheet names the version it describes. Where that is an earlier version than this table's, the
-  v0.1.3 release notes hold the current version's figures.
+  v0.1.4 release notes hold the current version's figures.
 
 ## First release (v0.1.0) models
 
@@ -86,9 +94,12 @@ or port can differ from the table above. A recipe with vision off says so in its
 
 **The `tp2` two-node profiles** (GLM-5.3-Flash's `glm53-flash-tp2-1m`, RED-SNOW-5.3-Flash's
 `redsnow-tp2-512k` and DeepSeek-V4.1-Flash-1017's `dsv41-tp2-1m`) listen on the leader node's network
-address, not on localhost, and the server has no API key and no request log. Run them only on a
-private, trusted network, or behind a firewall or an SSH tunnel. An API key option is planned for a
-later release.
+address, not on localhost, and the server has no request log. From v0.1.4 they need an API key:
+`rexl3-serve` does not start on a network address without one, so name a key file in the site file
+(`api_key_file` and `nodes.leader.api_key_file`; the recipe's `docs/SETUP.md` has the steps), and
+clients send `Authorization: Bearer <key>`. The key is sent in clear text, and the link between the two
+nodes is not encrypted: run them on a private, trusted network, or behind a firewall or an SSH tunnel.
+Recipes of v0.1.3 and earlier have no API key at all.
 
 ## Supported hardware
 
@@ -211,7 +222,8 @@ curl -s http://127.0.0.1:$PORT/v1/chat/completions \
 
 Each profile pins its own port (`http_port` in `profile.json`; the model table above lists them), and
 two recipes can pin the same port, so take it from `print-command` and never assume one. `./launch.sh status`, `logs`, `stop`, `verify` and `diagnostics`
-operate from a second terminal. The server has no authentication and no TLS. A single-node profile
+operate from a second terminal. The server has no TLS, and from v0.1.4 an optional API key (site option
+`api_key_file`; required for two-node profiles). A single-node profile
 binds `127.0.0.1` only; a two-node profile binds the leader's address from your site file, so keep both
 nodes on a private network or firewall the port (see [SECURITY.md](SECURITY.md) and
 [docs/USER_GUIDE.md](docs/USER_GUIDE.md) section 2.2).
@@ -296,9 +308,10 @@ All details below are read from the engine source in this repository (`crates/`)
 | `GET /health`, `/health/ready`, `/v1/health` | 200 when ready; 503 while loading/draining/failed; under TP=2 the body carries `tensor_parallel` |
 | `GET /metrics` | Prometheus text: requests, queue, tokens, speculation, prefix-cache counters, build info |
 
-`response_format` values `json_object` and `json_schema` are refused (plain text only). `n` other
-than 1, `logit_bias`, non-zero penalties, `tool_choice` `required`/named function and per-token
-logprobs are refused by name with a 400. From v0.1.3 `parallel_tool_calls` is accepted: `true`, null
+From v0.1.4 chat completions serve `response_format` `json_object` and `json_schema`, and
+`presence_penalty`, `frequency_penalty`, `repetition_penalty` and `logit_bias` are applied exactly where
+`GET /v1/models` lists them under `sampling` (v0.1.3 and earlier refuse all of these). `n` other than 1,
+`tool_choice` `required`/named function and per-token logprobs are refused by name with a 400. From v0.1.3 `parallel_tool_calls` is accepted: `true`, null
 or absent returns every tool call the reply makes, and `false` ends the reply at its first complete
 tool call. Earlier releases refuse the field with a 400.
 

@@ -7,6 +7,7 @@ use axum::{
     middleware::Next,
     response::Response,
 };
+use gb_sched::pages::KV_PAGE_TOKENS;
 use std::{
     fmt::Write,
     sync::{
@@ -34,6 +35,8 @@ pub const ROUTES: &[&str] = &[
 pub struct Arrival(pub Instant);
 #[derive(Default)]
 pub struct Observability {
+    /// What `response_format` grammars have cost (`structured::Counters`); shared with each request's rule.
+    pub structured: std::sync::Arc<crate::structured::Counters>,
     pub http_entered: AtomicU64,
     pub http_codes: [AtomicU64; 15],
     pub http_route_codes: [[AtomicU64; CODES.len() + 1]; ROUTES.len()],
@@ -42,6 +45,8 @@ pub struct Observability {
     pub prefill: Mutex<Option<gb_engine::PrefillStats>>,
     pub capacity: Mutex<Option<(u64, u64)>>,
     pub admission_bytes: Mutex<Option<(u64, u64)>>,
+    /// Admission passes that deferred the queue head for want of KV memory (`rexl3_admission_kv_wait_total`).
+    pub kv_waits: AtomicU64,
     pub slots: AtomicU64,
     pub snapshot_at: Mutex<Option<Instant>>,
     pub sse: [AtomicU64; 3],
@@ -71,6 +76,7 @@ impl Observability {
     }
     pub fn render(&self, out: &mut String) {
         let g = |a: &AtomicU64| a.load(Relaxed);
+        self.structured.render(out);
         fn one(out: &mut String, name: &str, kind: &str, help: &str, v: impl std::fmt::Display) {
             let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {v}");
         }
@@ -122,7 +128,38 @@ impl Observability {
                 used,
             );
             one(out, "rexl3_kv_pool_tokens", "gauge", "Declared planned KV token capacity; not GPU free memory.", pool);
+            // the same snapshot in pages (see `kv_pages`): what the admitted sequences reserve, rounded up to whole pages
+            if let Some((total, free, ratio)) = kv_pages(used, pool) {
+                one(
+                    out,
+                    "rexl3_kv_cache_pages_total",
+                    "gauge",
+                    "KV pages of 256 tokens in the declared pool; admission view, not allocator memory.",
+                    total,
+                );
+                one(
+                    out,
+                    "rexl3_kv_cache_pages_free",
+                    "gauge",
+                    "KV pages of 256 tokens the admitted sequences do not reserve; admission view, not allocator memory.",
+                    free,
+                );
+                one(
+                    out,
+                    "rexl3_kv_cache_usage_ratio",
+                    "gauge",
+                    "Share of the declared KV pool's pages that admitted sequences reserve, 0 to 1; admission view, not allocator memory.",
+                    format!("{ratio:.6}"),
+                );
+            }
         }
+        one(
+            out,
+            "rexl3_admission_kv_wait_total",
+            "counter",
+            "Admission passes that deferred the queued head request for lack of KV memory; a request waiting through N passes adds N.",
+            g(&self.kv_waits),
+        );
         if let Some((used, total)) = *self.admission_bytes.lock().unwrap_or_else(|e| e.into_inner()) {
             one(
                 out,
@@ -178,6 +215,59 @@ impl Observability {
             (&self.http_headers, "rexl3_http_headers_seconds", "HTTP entry to response header creation, all routes; for streaming excludes terminal body duration."),
         ] { h.render(out, name, help); }
     }
+}
+
+/// The KV pool in pages of [`KV_PAGE_TOKENS`] tokens, and how much of it the reserved tokens cover: `(total, free, used ratio)`.
+/// The pool rounds up to a whole page, and so do the reservations in total, so the used pages never exceed the pool's. `None`
+/// for an empty pool. This is the admission's view (what admitted sequences reserve), not the allocator's.
+pub fn kv_pages(reserved: u64, pool: u64) -> Option<(u64, u64, f64)> {
+    let page = KV_PAGE_TOKENS as u64;
+    let total = pool.div_ceil(page);
+    if total == 0 {
+        return None;
+    }
+    let used = reserved.div_ceil(page).min(total);
+    Some((total, total - used, used as f64 / total as f64))
+}
+
+/// The vision feature cache's families: images answered from the cache, images it did not hold, entries given up, and the bytes the
+/// entries are charged (an upper bound of their feature bytes, see `vision_cache`). All four are written whenever vision is on; they
+/// stay at zero while the cache is off.
+pub fn render_vision_cache(cache: &crate::vision_cache::VisionFeatureCache) -> String {
+    fn one(out: &mut String, name: &str, kind: &str, help: &str, v: impl std::fmt::Display) {
+        let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {v}");
+    }
+    let s = cache.stats();
+    let mut out = String::new();
+    one(
+        &mut out,
+        "rexl3_vision_cache_hits_total",
+        "counter",
+        "Images answered from the vision feature cache: no decode, preprocessing or encoder pass.",
+        s.hits,
+    );
+    one(
+        &mut out,
+        "rexl3_vision_cache_misses_total",
+        "counter",
+        "Images the vision feature cache did not hold, so they were decoded, preprocessed and encoded.",
+        s.misses,
+    );
+    one(
+        &mut out,
+        "rexl3_vision_cache_evictions_total",
+        "counter",
+        "Cache entries given up for the byte budget, or for a live encode that found the feature budget exhausted.",
+        s.evictions,
+    );
+    one(
+        &mut out,
+        "rexl3_vision_cache_bytes",
+        "gauge",
+        "Bytes the cached image encodings are charged; an upper bound of their feature bytes.",
+        s.bytes,
+    );
+    out
 }
 
 pub fn safe_id(value: Option<&str>) -> String {
@@ -285,5 +375,39 @@ mod tests {
             assert!(id.starts_with("req-"));
         }
         assert_eq!(route("/secret-user-text"), "other");
+    }
+
+    #[test]
+    fn kv_pages_are_the_reserved_share_of_the_declared_pool() {
+        assert_eq!(kv_pages(0, 4096), Some((16, 16, 0.0)));
+        assert_eq!(kv_pages(14, 4096), Some((16, 15, 1.0 / 16.0)), "a reservation of any size takes whole pages");
+        assert_eq!(kv_pages(4096, 4096), Some((16, 0, 1.0)));
+        assert_eq!(kv_pages(5000, 4096), Some((16, 0, 1.0)), "reserved tokens cannot exceed the pool: the ratio clamps");
+        assert_eq!(kv_pages(1, 4000), Some((16, 15, 1.0 / 16.0)), "a partial last page is still a page");
+        assert_eq!(kv_pages(0, 0), None);
+    }
+
+    #[test]
+    fn kv_gauges_come_from_the_capacity_snapshot_and_the_wait_counter_is_always_exported() {
+        let o = Observability::default();
+        *o.capacity.lock().unwrap() = Some((0, 4096));
+        let mut text = String::new();
+        o.render(&mut text);
+        assert!(text.contains("\nrexl3_kv_cache_pages_total 16\n"), "{text}");
+        assert!(text.contains("\nrexl3_kv_cache_pages_free 16\n"), "{text}");
+        assert!(text.contains("\nrexl3_kv_cache_usage_ratio 0.000000\n"), "{text}");
+        assert!(text.contains("\nrexl3_admission_kv_wait_total 0\n"), "{text}");
+        o.kv_waits.fetch_add(3, Relaxed);
+        *o.capacity.lock().unwrap() = Some((1010, 4096));
+        let mut text = String::new();
+        o.render(&mut text);
+        assert!(text.contains("\nrexl3_kv_cache_pages_free 12\n"), "{text}");
+        assert!(text.contains("\nrexl3_kv_cache_usage_ratio 0.250000\n"), "{text}");
+        assert!(text.contains("\nrexl3_admission_kv_wait_total 3\n"), "{text}");
+        *o.capacity.lock().unwrap() = None;
+        let mut text = String::new();
+        o.render(&mut text);
+        assert!(!text.contains("rexl3_kv_cache_"), "an undeclared pool has no page gauges:\n{text}");
+        assert!(text.contains("\nrexl3_admission_kv_wait_total 3\n"));
     }
 }

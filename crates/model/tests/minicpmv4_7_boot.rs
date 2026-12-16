@@ -133,7 +133,8 @@ fn an_unknown_pack_is_refused_unless_the_operator_allows_it_and_the_family_names
     if let Some(name) = gb_model::fingerprint::validated_pack(&fp, None) {
         // a pack the validated list names (E7: the shipping pack) passes the check without the operator's flag; the boot of such a pack
         // is a device test (`minicpmv4_7_validated.rs`), so only the check itself runs here
-        gb_model::serve::check_packs(&pack, None, false).unwrap_or_else(|e| panic!("{name} is listed and was refused: {e}"));
+        gb_model::serve::check_packs(&dir, &pack, None, false)
+            .unwrap_or_else(|e| panic!("{name} is listed and was refused: {e}"));
     } else {
         // a pack with no entry is refused before the device is touched
         let mut o = options(&dir, 1);

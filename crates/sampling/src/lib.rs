@@ -18,6 +18,8 @@
 //! resolved by noise. For every positive temperature the two agree bit for bit.)
 #![forbid(unsafe_code)]
 
+pub mod penalty;
+
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::fmt;

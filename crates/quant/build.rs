@@ -31,6 +31,20 @@ fn setting(name: &str) -> Option<String> {
     env::var(format!("REXL3_{name}")).ok().or_else(|| env::var(format!("GB_{name}")).ok())
 }
 
+/// The settings read through [`setting`]: each has a `REXL3_` and an old `GB_` spelling.
+pub const SETTINGS: &[&str] = &["NO_CUDA", "CUDA_ARCH"];
+
+/// The toolkit locations [`find_cuda`] reads.
+pub const CUDA_ROOT_ENV: &[&str] = &["CUDA_HOME", "CUDA_PATH"];
+
+/// Every environment variable this script reads to decide what it builds: Cargo reruns the script when one changes.
+/// Both spellings of each setting are listed, so the kernels are recompiled when `GB_CUDA_ARCH` changes too.
+pub fn rerun_env() -> Vec<String> {
+    let mut vars: Vec<String> = SETTINGS.iter().flat_map(|v| [format!("REXL3_{v}"), format!("GB_{v}")]).collect();
+    vars.extend(CUDA_ROOT_ENV.iter().map(|v| v.to_string()));
+    vars
+}
+
 fn find_cuda() -> Option<PathBuf> {
     if setting("NO_CUDA").is_some() {
         return None;
@@ -61,7 +75,7 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=csrc");
     println!("cargo:rerun-if-changed=../cuda/kernel_build.rs");
-    for v in ["REXL3_NO_CUDA", "GB_NO_CUDA", "REXL3_CUDA_ARCH", "CUDA_HOME", "CUDA_PATH"] {
+    for v in rerun_env() {
         println!("cargo:rerun-if-env-changed={v}");
     }
     let Some(cuda) = find_cuda() else {

@@ -1,6 +1,7 @@
 //! Decode PNG, JPEG and WebP bytes (and `data:` URIs) to 8-bit RGB the way ExLlamaV3's `convert_to_rgb` leaves them: transparent
 //! regions composited onto white, grayscale and palette images expanded, and the EXIF orientation of a JPEG or WebP applied.
 
+use crate::rgb_decode::over_white;
 use crate::{Rgb, VisionError};
 
 fn bad(m: impl Into<String>) -> VisionError {
@@ -62,19 +63,6 @@ pub fn decode(bytes: &[u8]) -> Result<Rgb, VisionError> {
     } else {
         Err(VisionError::Unsupported(UNSUPPORTED_FORMAT.into()))
     }
-}
-
-/// `x` over white with alpha `a`, Pillow's `paste` onto a white RGBA canvas then `convert("RGB")`: `(x*a + 255*(255-a) + 127) / 255` style
-/// rounding is Pillow's `MULDIV255`, reproduced here.
-fn over_white(x: u8, a: u8) -> u8 {
-    // Pillow ImagingPaste with a mask on an RGBA canvas: out = BLEND(canvas, src, mask) = (canvas*(255-m) + src*m) / 255 rounded,
-    // via MULDIV255(a, b) = (tmp = a*b + 128, ((tmp >> 8) + tmp) >> 8)
-    let mul = |p: u32, q: u32| -> u32 {
-        let t = p * q + 128;
-        ((t >> 8) + t) >> 8
-    };
-    let (m, inv) = (a as u32, 255 - a as u32);
-    (mul(255, inv) + mul(x as u32, m)).min(255) as u8
 }
 
 fn decode_png(bytes: &[u8]) -> Result<Rgb, VisionError> {
@@ -202,6 +190,21 @@ pub(crate) fn orient(img: Rgb, o: u16) -> Rgb {
     Rgb { width: nw, height: nh, data: out }
 }
 
+/// The position, in the image [`orient`] returns, of raw pixel `(sx, sy)` of a `w x h` image: the inverse of its source map. The reference
+/// applies `exif_transpose` before the processor composites, so a rule that depends on position (the Inkling2 checkerboard) is evaluated here.
+pub(crate) fn oriented_xy(o: u16, w: usize, h: usize, sx: usize, sy: usize) -> (usize, usize) {
+    match o {
+        2 => (w - 1 - sx, sy),
+        3 => (w - 1 - sx, h - 1 - sy),
+        4 => (sx, h - 1 - sy),
+        5 => (sy, sx),
+        6 => (h - 1 - sy, sx),
+        7 => (h - 1 - sy, w - 1 - sx),
+        8 => (sy, w - 1 - sx),
+        _ => (sx, sy),
+    }
+}
+
 fn decode_jpeg(bytes: &[u8]) -> Result<Rgb, VisionError> {
     use zune_jpeg::zune_core::{colorspace::ColorSpace, options::DecoderOptions};
     let opts = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGB).set_max_width(16384).set_max_height(16384);
@@ -266,5 +269,23 @@ mod tests {
         let o = orient(img, 6);
         assert_eq!((o.width, o.height), (1, 2));
         assert_eq!(o.data, vec![1, 1, 1, 2, 2, 2]);
+    }
+
+    #[test]
+    fn oriented_xy_is_the_inverse_of_orients_source_map() {
+        // a 5 x 3 image whose pixel (x, y) holds (x, y, 0): for every EXIF orientation, the raw pixel that `oriented_xy` maps to (x, y)
+        // is the one `orient` puts there (the rotations swap the sides)
+        let (w, h) = (5usize, 3usize);
+        let data: Vec<u8> = (0..h).flat_map(|y| (0..w).flat_map(move |x| [x as u8, y as u8, 0])).collect();
+        for o in 1..=8u16 {
+            let out = orient(Rgb { width: w, height: h, data: data.clone() }, o);
+            for y in 0..out.height {
+                for x in 0..out.width {
+                    let at = (y * out.width + x) * 3;
+                    let (sx, sy) = (out.data[at] as usize, out.data[at + 1] as usize);
+                    assert_eq!(oriented_xy(o, w, h, sx, sy), (x, y), "orientation {o}: raw ({sx}, {sy})");
+                }
+            }
+        }
     }
 }

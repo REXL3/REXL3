@@ -167,6 +167,7 @@ fn server_cap(format: OmniFormat, vision: bool, mode: Mode, cap: usize) -> (comm
             pp: Arc::new(NemotronPreprocessing::default()),
             gate: PreparationGate::new(Default::default()).unwrap(),
             ingress: HttpsIngress::new(IngressPolicy::default()).unwrap(),
+            cache: Default::default(),
         }
     });
     let f: Arc<dyn ChatFormat> = Arc::new(format);

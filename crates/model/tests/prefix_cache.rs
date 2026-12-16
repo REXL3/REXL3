@@ -365,7 +365,7 @@ fn six_concurrent_sharers() {
 fn eviction_cancel_and_the_books() {
     // two entries at most (700 MiB is two units): five distinct prompts evict, and a cancelled prefill gives back what it had
     let Some(mut e) = engine(PrefixCacheOption::Mib(700), 3, 997) else { return };
-    let caps = e.backend.prefix_caps().unwrap();
+    let caps = e.backend.prefix_store().caps().unwrap();
     assert_eq!(caps.budget.snapshot_slots, 2, "700 MiB is two entries");
     let total_pages = e.backend.m.kv_tab.free_blocks();
     let prompts: Vec<Vec<u32>> = (0..5).map(|i| random_prompt(1500, 40 + i)).collect();
@@ -742,7 +742,7 @@ fn cached_replies_equal_uncached_replies_with_trees() {
 #[ignore]
 fn the_snapshot_pool_is_what_the_plan_says() {
     let Some(e) = engine(PrefixCacheOption::Mib(3000), 4, 4096) else { return };
-    let caps = e.backend.prefix_caps().unwrap();
+    let caps = e.backend.prefix_store().caps().unwrap();
     let m = &e.backend.m;
     let sn = m.snaps.as_ref().unwrap();
     // the snapshot pool allocates exactly the slots and bytes the plan counted

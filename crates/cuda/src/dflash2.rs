@@ -70,6 +70,10 @@ impl DraftCtxLayout {
     pub fn qwen38(slots: usize) -> Self {
         Self { layers: 5, slots, cap: Self::DEFAULT_CAP, kv_heads: 8, head_dim: 128, window: Self::WINDOW }
     }
+    /// A draft of `kv_heads` key/value heads x 128 (8, or the 2 of the 16-over-2 drafts): 5 layers, cap 2560, window 2048.
+    pub fn with_kv_heads(slots: usize, kv_heads: usize) -> Self {
+        Self { kv_heads, ..Self::qwen38(slots) }
+    }
     /// bf16 elements of one layer's K (or V) buffer for one slot.
     pub fn elems_per_slot_layer(&self) -> usize {
         self.cap * self.kv_heads * self.head_dim
@@ -224,6 +228,25 @@ mod gpu {
                 rank: i32,
                 sampling: *const c_void,
                 row_off: *const c_void,
+                out_tokens: *mut c_void,
+                conf: *mut c_void,
+                margin: *mut c_void,
+                stream: *mut c_void,
+            ) -> i32;
+            pub fn gb_dflash_selector_walk_ragged_capped(
+                anchor: *const c_void,
+                topk_ids: *const c_void,
+                topk_vals: *const c_void,
+                gate: *const c_void,
+                gate_is_f32: i32,
+                pred_codebook: *const c_void,
+                succ_codebook: *const c_void,
+                n_seq: i32,
+                k: i32,
+                rank: i32,
+                sampling: *const c_void,
+                row_off: *const c_void,
+                cap: f32,
                 out_tokens: *mut c_void,
                 conf: *mut c_void,
                 margin: *mut c_void,
@@ -625,6 +648,100 @@ mod gpu {
                 rank as i32,
                 sampling.map_or(core::ptr::null(), |b| b.ptr() as *const _),
                 row_off.ptr(),
+                out_tokens.ptr(),
+                cp,
+                mp,
+                stream.raw(),
+            )
+        };
+        CudaError::check(rc)
+    }
+
+    /// [`selector_walk_ragged`] with every candidate's score softcapped after the correction, `cap * tanh(score / cap)`, before the pick
+    /// (`selector_softcap_mode: after_correction`, the Inkling-2-Mini draft's). `cap == 0` is [`selector_walk_ragged`] itself (the same
+    /// launch every other draft makes); `cap > 0` launches `gb_dflash_selector_walk_ragged_capped`. The cap is monotone, so a greedy walk
+    /// picks the same candidates either way (up to ties the cap creates past f32 resolution); a keyed draw sees the capped scores.
+    #[allow(clippy::too_many_arguments)]
+    pub fn selector_walk_ragged_cap(
+        anchor: &DevBuf,
+        topk_ids: &DevBuf,
+        topk_vals: &DevBuf,
+        gate: &DevBuf,
+        gate_dtype: GateDtype,
+        pred_codebook: &DevBuf,
+        succ_codebook: &DevBuf,
+        n_seq: usize,
+        total_rows: usize,
+        k: usize,
+        rank: usize,
+        out_tokens: &mut DevBuf,
+        sampling: Option<&DevBuf>,
+        row_off: &DevBuf,
+        cap: f32,
+        conf: Option<&mut DevBuf>,
+        margin: Option<&mut DevBuf>,
+        stream: &Stream,
+    ) -> Result<(), CudaError> {
+        if cap == 0.0 {
+            return selector_walk_ragged(
+                anchor,
+                topk_ids,
+                topk_vals,
+                gate,
+                gate_dtype,
+                pred_codebook,
+                succ_codebook,
+                n_seq,
+                total_rows,
+                k,
+                rank,
+                out_tokens,
+                sampling,
+                row_off,
+                conf,
+                margin,
+                stream,
+            );
+        }
+        if let Some(sm) = sampling {
+            need(sm, n_seq * core::mem::size_of::<WalkSampling>(), "walk sampling");
+        }
+        let gb = if gate_dtype == GateDtype::F32 { 4 } else { 2 };
+        need(anchor, n_seq * 4, "walk anchor");
+        need(row_off, (n_seq + 1) * 4, "walk row offsets");
+        need(topk_ids, total_rows * k * 4, "walk ids");
+        need(topk_vals, total_rows * k * 4, "walk vals");
+        need(gate, total_rows * rank * gb, "walk gate");
+        need(out_tokens, total_rows * 4, "walk out");
+        let cp = match conf {
+            Some(c) => {
+                need(c, total_rows * 4, "walk conf");
+                c.ptr()
+            }
+            None => core::ptr::null_mut(),
+        };
+        let mp = match margin {
+            Some(m) => {
+                need(m, total_rows * 4, "walk margin");
+                m.ptr()
+            }
+            None => core::ptr::null_mut(),
+        };
+        let rc = unsafe {
+            ffi::gb_dflash_selector_walk_ragged_capped(
+                anchor.ptr(),
+                topk_ids.ptr(),
+                topk_vals.ptr(),
+                gate.ptr(),
+                (gate_dtype == GateDtype::F32) as i32,
+                pred_codebook.ptr(),
+                succ_codebook.ptr(),
+                n_seq as i32,
+                k as i32,
+                rank as i32,
+                sampling.map_or(core::ptr::null(), |b| b.ptr() as *const _),
+                row_off.ptr(),
+                cap,
                 out_tokens.ptr(),
                 cp,
                 mp,
@@ -1354,10 +1471,27 @@ mod tests {
             rows: usize,
             causal: bool,
         ) -> (f64, Vec<u16>) {
+            run_attn_case_heads(st, ps, slots_of, seed, bench_iters, rows, causal, 32, 8)
+        }
+
+        /// [`run_attn_case_vis`] at `q_heads` over `kv_heads` (32 over 8, or the 16 over 2 of the group-8 build).
+        #[allow(clippy::too_many_arguments)]
+        fn run_attn_case_heads(
+            st: &Stream,
+            ps: &[usize],
+            slots_of: &[usize],
+            seed: u64,
+            bench_iters: usize,
+            rows: usize,
+            causal: bool,
+            q_heads: usize,
+            kv_heads: usize,
+        ) -> (f64, Vec<u16>) {
             let n_seq = ps.len();
-            let layout = DraftCtxLayout::qwen38(4);
+            let layout = DraftCtxLayout::with_kv_heads(4, kv_heads);
+            let dims = cpu::Dims { q_heads, kv_heads, ..D };
             let mut rng = Rng(seed);
-            let (kvw, qw) = (8 * 128, 32 * 128);
+            let (kvw, qw) = (kv_heads * 128, q_heads * 128);
             // stale garbage everywhere first: anything the kernel wrongly reads shows up
             let mut kc_h: Vec<u16> =
                 rng.vec(layout.bytes_per_layer_buffer() / 2, -50.0, 50.0).iter().map(|&x| f32_to_bf16(x)).collect();
@@ -1389,19 +1523,22 @@ mod tests {
             let slots: Vec<i32> = slots_of.iter().map(|&s| s as i32).collect();
             let pv: Vec<i32> = ps.iter().map(|&p| p as i32).collect();
             let (dslots, dp) = (DevBuf::from_slice(&slots).unwrap(), DevBuf::from_slice(&pv).unwrap());
-            let mut ws = DevBuf::alloc(attn_workspace_bytes(n_seq, 2048, 32, rows)).unwrap();
+            let mut ws = DevBuf::alloc(attn_workspace_bytes(n_seq, 2048, q_heads, rows)).unwrap();
             ws.memset_async(0xFF, st).unwrap(); // NaN bytes: the kernel must not read what it did not write
             let mut out = DevBuf::zeroed(n_seq * rows * qw * 2).unwrap();
             let run = |ws: &mut DevBuf, out: &mut DevBuf| {
-                attn_vis(&dq, &dbk, &dbv, &dkc, &dvc, &dslots, &dp, n_seq, 32, 8, layout.cap, 2048, rows, causal, ws, out, st)
-                    .unwrap();
+                attn_vis(
+                    &dq, &dbk, &dbv, &dkc, &dvc, &dslots, &dp, n_seq, q_heads, kv_heads, layout.cap, 2048, rows, causal, ws, out,
+                    st,
+                )
+                .unwrap();
             };
             run(&mut ws, &mut out);
             st.sync().unwrap();
             let got: Vec<u16> = out.to_vec().unwrap();
             for s in 0..n_seq {
                 let want = cpu::attention_vis(
-                    &D,
+                    &dims,
                     &q[s * rows * qw..(s + 1) * rows * qw],
                     &bk[s * rows * kvw..(s + 1) * rows * kvw],
                     &bv[s * rows * kvw..(s + 1) * rows * kvw],
@@ -1411,7 +1548,7 @@ mod tests {
                     causal,
                 );
                 assert_close(
-                    &format!("attn block {rows} causal {causal} seq {s} P {}", ps[s]),
+                    &format!("attn {q_heads}/{kv_heads} block {rows} causal {causal} seq {s} P {}", ps[s]),
                     &unbf(&got[s * rows * qw..(s + 1) * rows * qw]),
                     &want,
                     0.99999,
@@ -1467,6 +1604,137 @@ mod tests {
             let Some(st) = dev() else { return };
             for (i, &p) in [1usize, 63, 64, 65, 2040, 2055, 2560, 2561, 4607].iter().enumerate() {
                 run_attn_case(&st, &[p], &[i % 4], 100 + i as u64, 0);
+            }
+        }
+
+        /// The golden hashes of the draft attention `scripts/gpu_gate.sh` compares: the output bits of fixed cases at 32 query over 8
+        /// key/value heads (the 8-row block causal and bidirectional, the 16-row block) and at 16 over 2 (the 8-row block).
+        ///
+        ///     REXL3_GOLDEN_OUT=golden_dflash2_attn.txt cargo test --release -p gb-cuda --lib golden_dflash2_attn_hashes -- --ignored
+        #[test]
+        #[ignore]
+        fn golden_dflash2_attn_hashes() {
+            use std::io::Write;
+            let Some(st) = dev() else { return };
+            let path = std::env::var("REXL3_GOLDEN_OUT").expect("REXL3_GOLDEN_OUT");
+            let fnv = |v: &[u16]| {
+                v.iter()
+                    .flat_map(|x| x.to_le_bytes())
+                    .fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3))
+            };
+            let cases: [(&str, [usize; 4], [usize; 4]); 3] = [
+                ("block only to window", [0, 7, 100, 2047], [0, 1, 2, 3]),
+                ("past the window and the ring", [2048, 2049, 2600, 5000], [3, 2, 1, 0]),
+                ("edges", [1, 63, 2561, 4607], [2, 0, 3, 1]),
+            ];
+            let mut out = String::new();
+            for (i, (name, ps, slots)) in cases.iter().enumerate() {
+                let seed = 900 + i as u64;
+                for (rows, causal) in [(8usize, true), (8, false), (16, true)] {
+                    let (_, bits) = run_attn_case_vis(&st, ps, slots, seed, 0, rows, causal);
+                    out += &format!("32 over 8, block {rows}, causal {causal}, {name} {:016x}\n", fnv(&bits));
+                }
+                for causal in [true, false] {
+                    let (_, bits) = run_attn_case_heads(&st, ps, slots, seed, 0, 8, causal, 16, 2);
+                    out += &format!("16 over 2, block 8, causal {causal}, {name} {:016x}\n", fnv(&bits));
+                }
+            }
+            std::fs::File::create(path).unwrap().write_all(out.as_bytes()).unwrap();
+        }
+
+        /// The group-8 build (16 query over 2 key/value heads: the Qwen4 draft) against the f64 reference at the edge positions and in a
+        /// batch, causal and bidirectional; the launcher refuses what it is not built for.
+        #[test]
+        fn attn_group8_matches_the_reference() {
+            let Some(st) = dev() else { return };
+            for causal in [true, false] {
+                for (i, &p) in [1usize, 63, 64, 65, 2040, 2047, 2048, 2055, 2560, 2561, 4607].iter().enumerate() {
+                    run_attn_case_heads(&st, &[p], &[i % 4], 400 + i as u64, 0, 8, causal, 16, 2);
+                }
+                run_attn_case_heads(&st, &[0, 7, 100, 2047], &[0, 1, 2, 3], 421, 0, 8, causal, 16, 2);
+                run_attn_case_heads(&st, &[2048, 2049, 2600, 5000], &[3, 2, 1, 0], 422, 0, 8, causal, 16, 2);
+            }
+            let z = |n: usize| DevBuf::zeroed(n).unwrap();
+            let layout = DraftCtxLayout::with_kv_heads(1, 2);
+            let (q, kv, ring, one) = (z(16 * 16 * 128 * 2), z(16 * 2 * 128 * 2), z(layout.bytes_per_layer_buffer()), z(4));
+            let mut ws = z(attn_workspace_bytes(1, 2048, 16, 16).max(attn_workspace_bytes(1, 2048, 16, 8)));
+            let mut out = z(16 * 16 * 128 * 2);
+            // a 16-row block at group 8, and a group the kernel has no build for
+            assert!(attn_vis(
+                &q, &kv, &kv, &ring, &ring, &one, &one, 1, 16, 2, layout.cap, 2048, 16, true, &mut ws, &mut out, &st
+            )
+            .is_err());
+            assert!(attn_vis(
+                &q, &kv, &kv, &ring, &ring, &one, &one, 1, 12, 2, layout.cap, 2048, 8, true, &mut ws, &mut out, &st
+            )
+            .is_err());
+        }
+
+        /// A query's arithmetic does not depend on the group it is built in: 16 query heads over 2 key/value heads (group 8) are, bit for
+        /// bit, the same 16 query heads over 4 key/value heads (group 4) whose heads 0,1 are copies of the first and 2,3 of the second.
+        /// So the group-8 build inherits what the group-4 build's tests prove, and neither moved the other.
+        #[test]
+        fn attn_group8_is_the_group4_build_on_doubled_kv_heads() {
+            let Some(st) = dev() else { return };
+            let (rows, qh) = (8usize, 16usize);
+            for (case, (causal, ps)) in
+                [(true, [0usize, 63, 2048, 4607]), (false, [2047, 2561, 7, 100]), (true, [1, 64, 2055, 5000])]
+                    .into_iter()
+                    .enumerate()
+            {
+                let n_seq = ps.len();
+                let mut outs: Vec<Vec<u16>> = Vec::new();
+                for kvh in [2usize, 4] {
+                    // the same random stream for both builds: every value is drawn per original kv head, then laid out `kvh / 2` times
+                    let mut rng = Rng(500 + case as u64);
+                    let layout = DraftCtxLayout::with_kv_heads(n_seq, kvh);
+                    let spread = |src: &[u16], n: usize| -> Vec<u16> {
+                        let mut v = Vec::with_capacity(n * kvh * 128);
+                        for r in 0..n {
+                            for h in 0..2 {
+                                for _ in 0..kvh / 2 {
+                                    v.extend_from_slice(&src[(r * 2 + h) * 128..(r * 2 + h + 1) * 128]);
+                                }
+                            }
+                        }
+                        v
+                    };
+                    let draw =
+                        |rng: &mut Rng, n: usize| -> Vec<u16> { rng.vec(n, -2.0, 2.0).iter().map(|&x| f32_to_bf16(x)).collect() };
+                    let cells = layout.bytes_per_layer_buffer() / 2;
+                    let (mut kc, mut vc) = (vec![0u16; cells], vec![0u16; cells]);
+                    for (s, &p) in ps.iter().enumerate() {
+                        let (k, v) = (spread(&draw(&mut rng, p * 2 * 128), p), spread(&draw(&mut rng, p * 2 * 128), p));
+                        for pos in layout.ctx_window_start(p)..p {
+                            let (o, w) = (layout.elem_offset(s, pos), kvh * 128);
+                            kc[o..o + w].copy_from_slice(&k[pos * w..(pos + 1) * w]);
+                            vc[o..o + w].copy_from_slice(&v[pos * w..(pos + 1) * w]);
+                        }
+                    }
+                    let q = draw(&mut rng, n_seq * rows * qh * 128);
+                    let bk = spread(&draw(&mut rng, n_seq * rows * 2 * 128), n_seq * rows);
+                    let bv = spread(&draw(&mut rng, n_seq * rows * 2 * 128), n_seq * rows);
+                    let dev_of = |v: &[u16]| DevBuf::from_slice(v).unwrap();
+                    let slots: Vec<i32> = (0..n_seq as i32).collect();
+                    let pv: Vec<i32> = ps.iter().map(|&p| p as i32).collect();
+                    let (dslots, dp) = (DevBuf::from_slice(&slots).unwrap(), DevBuf::from_slice(&pv).unwrap());
+                    let mut ws = DevBuf::alloc(attn_workspace_bytes(n_seq, 2048, qh, rows)).unwrap();
+                    ws.memset_async(0xFF, &st).unwrap();
+                    let mut out = DevBuf::zeroed(n_seq * rows * qh * 128 * 2).unwrap();
+                    let (dq, dbk, dbv, dkc, dvc) = (dev_of(&q), dev_of(&bk), dev_of(&bv), dev_of(&kc), dev_of(&vc));
+                    attn_vis(
+                        &dq, &dbk, &dbv, &dkc, &dvc, &dslots, &dp, n_seq, qh, kvh, layout.cap, 2048, rows, causal, &mut ws,
+                        &mut out, &st,
+                    )
+                    .unwrap();
+                    st.sync().unwrap();
+                    outs.push(out.to_vec().unwrap());
+                }
+                assert!(outs[0].iter().any(|&x| x != 0));
+                assert_eq!(
+                    outs[0], outs[1],
+                    "causal {causal} P {ps:?}: the group-8 build differs from the group-4 build on doubled kv heads"
+                );
             }
         }
 

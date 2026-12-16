@@ -15,6 +15,31 @@ pub struct KvTables {
     gens: Vec<u32>,
 }
 
+/// The pool-page prefix cache's view of a KV page table (`gb_engine::Backend::prefix_pool_room`): the pool's pages, the free ones, the pages
+/// each slot's table holds (its own and those it shares by reference), and the write-ahead. A pure function of the table, so the host suite
+/// can pin it. Shared by every family that keeps `--prefix-cache pool` entries in this table.
+pub fn pool_room_of(kv: &KvTables, write_ahead_tokens: usize) -> gb_engine::PoolRoom {
+    gb_engine::PoolRoom {
+        page_tokens: BLOCK_TOKENS,
+        pool_pages: kv.total_blocks(),
+        free_pages: kv.free_blocks(),
+        slot_pages: kv.slot_blocks(),
+        write_ahead_tokens,
+    }
+}
+
+/// The check a pool-page prefix cache runs before anything is allocated: a budget holds no pages of its own. A budget that did would have
+/// the pool hold pages nobody may use.
+pub fn refuse_own_pages(budget: &gb_engine::prefix::CacheBudget) -> Result<(), crate::error::ModelError> {
+    if budget.page_blocks != 0 {
+        return Err(crate::error::ModelError::Config(format!(
+            "a pool-page prefix cache has no pages of its own, not {} (plan it with plan_memory_pool_cached)",
+            budget.page_blocks
+        )));
+    }
+    Ok(())
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum KvError {
     /// The pool has no free pages for this growth (callers pre-reserve via admission; this is the backstop).

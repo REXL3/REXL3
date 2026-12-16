@@ -1,4 +1,4 @@
-//! CPU-only MiniCPM-V-4.7 weight binding and upload recipe (E2 of `docs/MINICPMV4_7_INTEGRATION_PLAN.md`).
+//! CPU-only MiniCPM-V-4.7 weight binding and upload recipe.
 //!
 //! [`WeightMap::bind`] claims every tensor of a pack inventory once (the recipe of [`super::inventory`], which names every missing,
 //! misshapen, misplaced or unknown tensor first), says for each what the device holds (a 16-bit copy, an fp32 widening with or without
@@ -18,7 +18,7 @@
 //!   `norm` is a gated RMSNorm whose weight is used as is ([`Transform::Bf16ToF32`]), as are `A_log` and `dt_bias`;
 //! * `in_proj_a`, `in_proj_b`, the router and the shared expert's gate are plain fp16 matrices the small-linear kernel reads;
 //! * the tower and the projector (459 tensors, 1.106 GB, bf16) are claimed by the recipe so a pack that lacks one is refused, and
-//!   [`Kind::Recorded`] here: present and counted, not uploaded (the vision slice, E5, owns them);
+//!   [`Kind::Recorded`] here: present and counted, not uploaded (the vision slice owns them);
 //! * the head is one EXL3 group whose output width is the padded 248,192; [`WeightMap::lm_head_valid`] is the 248,144 real ids.
 
 use super::config::MiniCpmConfig;
@@ -303,8 +303,13 @@ impl WeightMap {
                     g.in_scales, g.out_scales
                 ));
             }
-            if g.bias && !prefix.starts_with("model.visual.") && !prefix.starts_with("mtp.") {
-                errors.push(format!("{prefix}: carries a bias (no linear of this model has one)"));
+            if g.bias
+                && !prefix.starts_with("model.visual.")
+                && !prefix.starts_with(VISION_PREFIX)
+                && !prefix.starts_with(MERGER_PREFIX)
+                && !prefix.starts_with("mtp.")
+            {
+                errors.push(format!("{prefix}: carries a bias (no text linear of this model has one)"));
             }
         }
         let mut tensors = Tensors::new();
@@ -316,7 +321,7 @@ impl WeightMap {
         }
         for (prefix, g) in &ck.groups {
             let mut parts = vec!["trellis", g.in_scales, g.out_scales, g.codebook.name()];
-            if g.bias && !prefix.starts_with("model.visual.") && !prefix.starts_with("mtp.") {
+            if g.bias {
                 parts.push("bias");
             }
             for suffix in parts {

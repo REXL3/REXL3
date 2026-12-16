@@ -248,3 +248,103 @@ fn a_read_ahead_returns_at_once_touches_only_pages_and_drops_a_second_call_or_a_
     assert!(serial.iter().any(|&w| w != 0));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// The value of element `i` of stored row `r` in [`write_rows_file`]'s table.
+fn stored_word(r: usize, i: usize) -> u16 {
+    (r * 131 + i * 7 + 1) as u16
+}
+
+/// Writes the stored-rows form of a `rows`-row table (`ngram_rows.safetensors`: one BF16 shard `[rows, ROW]`, the hash parameters
+/// and the bias of [`write_ngram_file`]) into `dir`, with `row_dim` as its metadata's row width.
+fn write_rows_file(dir: &Path, cfg: &FlashNextConfig, rows: usize, row_dim: usize) {
+    use std::io::Write;
+    let layer = cfg.ple_layer_ids.first().copied().unwrap() - 1;
+    let p = format!("model.language_model.layers.{layer}.ple.ple_embedding.ngram_embedding");
+    let heads = (cfg.ngram_size - 1) * cfg.heads_per_ngram;
+    let mut at = 0usize;
+    let mut root = serde_json::Map::new();
+    let mut add = |name: &str, dtype: &str, shape: Vec<usize>, unit: usize| {
+        let len = shape.iter().product::<usize>() * unit;
+        root.insert(format!("{p}.{name}"), serde_json::json!({"dtype": dtype, "shape": shape, "data_offsets": [at, at + len]}));
+        at += len;
+    };
+    add("shard_0.weight", "BF16", vec![rows, ROW], 2);
+    add("head_offsets", "I64", vec![heads], 8);
+    add("head_vocab_sizes", "I64", vec![heads], 8);
+    add("layer_multipliers", "I64", vec![3], 8);
+    add("head_bias", "F16", vec![heads, ROW], 2);
+    root.insert(
+        "__metadata__".into(),
+        serde_json::json!({"format": "ngram_rows_bf16", "rows": rows.to_string(), "shard_rows": rows.to_string(),
+                           "row_dim": row_dim.to_string()}),
+    );
+    let header = serde_json::Value::Object(root).to_string();
+    let mut file = std::fs::File::create(dir.join(inventory::NGRAM_ROWS_FILE)).unwrap();
+    file.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
+    file.write_all(header.as_bytes()).unwrap();
+    for r in 0..rows {
+        for i in 0..ROW {
+            file.write_all(&stored_word(r, i).to_le_bytes()).unwrap();
+        }
+    }
+    for v in std::iter::repeat_n(0i64, heads).chain(std::iter::repeat_n(rows as i64, heads)).chain([101, 1009, 10007]) {
+        file.write_all(&v.to_le_bytes()).unwrap();
+    }
+    file.write_all(&vec![0u8; heads * ROW * 2]).unwrap();
+}
+
+#[test]
+fn stored_rows_are_read_when_the_pack_has_them_and_gathered_as_they_are() {
+    let (dir, cfg, _) = write_ngram_file(SMALL_ROWS, "stored");
+    // the coded table alone: served from it, as before
+    assert_eq!(inventory::ngram_file(&dir), inventory::NGRAM_FILE);
+    assert_eq!(NgramTable::open(&dir, &cfg).unwrap().k, K);
+    // with the stored rows beside it: those are the table
+    write_rows_file(&dir, &cfg, SMALL_ROWS, ROW);
+    assert_eq!(inventory::ngram_file(&dir), inventory::NGRAM_ROWS_FILE);
+    let t = NgramTable::open(&dir, &cfg).unwrap();
+    assert_eq!((t.k, t.words, t.rows), (inventory::NGRAM_STORED_BITS, ROW, SMALL_ROWS));
+    // two positions after two context tokens: every head's row arrives word for word
+    let hist = [t.eos, 5, 7, 11];
+    let mut out = vec![0u16; 2 * t.heads * t.words];
+    t.gather(&hist, 2, &mut out).unwrap();
+    let mut ids = vec![0i64; t.heads];
+    for (p, q) in [(0usize, 2usize), (1, 3)] {
+        t.row_ids(hist[q], hist[q - 1], hist[q - 2], &mut ids).unwrap();
+        for (j, &id) in ids.iter().enumerate() {
+            let got = &out[(p * t.heads + j) * ROW..(p * t.heads + j + 1) * ROW];
+            assert!(got.iter().enumerate().all(|(i, &w)| w == stored_word(id as usize, i)), "position {p} head {j} row {id}");
+        }
+    }
+    // the warm worker reads the stored file, whole
+    let t = Arc::new(t);
+    let h = t.warm();
+    h.wait().unwrap();
+    assert_eq!(h.bytes_read(), dir.join(inventory::NGRAM_ROWS_FILE).metadata().unwrap().len());
+    // a stored table of another row width is refused by naming the geometry
+    write_rows_file(&dir, &cfg, SMALL_ROWS, ROW - 32);
+    assert!(NgramTable::open(&dir, &cfg).is_err_and(|e| e.contains("geometry")));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn background_warm_returns_before_the_read_and_still_reads_the_whole_file() {
+    let (dir, table, len) = open_small("bg");
+    assert!(warm_background(false, Some(&table)).is_none(), "off starts no worker");
+    assert!(warm_background(true, None).is_none(), "no table, no worker");
+    let h = warm_background(true, Some(&table)).expect("a worker");
+    assert!(Arc::ptr_eq(&h, &table.warm()), "the same worker a preflight would wait on");
+    h.wait().unwrap();
+    assert_eq!(h.bytes_read(), len);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn background_warm_failure_is_recorded_and_not_returned_to_the_loader() {
+    let (dir, table, _len) = open_small("bgfail");
+    std::fs::remove_file(dir.join(inventory::NGRAM_FILE)).unwrap();
+    let h = warm_background(true, Some(&table)).expect("a worker");
+    let err = h.wait().unwrap_err();
+    assert!(err.contains(inventory::NGRAM_FILE), "{err}");
+    let _ = std::fs::remove_dir_all(dir);
+}

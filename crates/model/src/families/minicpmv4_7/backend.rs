@@ -5,7 +5,7 @@
 //! step), and image and video prompts (E5b: the spans' feature rows are spliced over the pad tokens of each prefill chunk, positions
 //! are the canvas of the whole prompt, `splice.rs`). `has_mtp` is false and no native drafter exists (`propose*` keep the trait's
 //! `None`: the copy drafter of the engine core is the only speculation until E4). The prefix cache (E6b, `prefix.rs`) is offered
-//! when the engine hands the backend its snapshot arena ([`MiniCpmBackend::with_prefix_arena`]): `prefix_caps`, `prefix_path`,
+//! when the engine hands the backend its snapshot arena ([`MiniCpmBackend::with_prefix_arena`]): `prefix_store`, `prefix_path`,
 //! `prefix_free_snapshots`, `prefix_restore`, `prefix_release` and `prefill_slice_cuts`, with the same slicing routine for cached and
 //! uncached prefill, and the guard that a restored slot only continues into a prompt of the arithmetic its snapshot was made under.
 //! Image and video prompts are cached too (E5b: the engine's index keys carry each image's content key, the namespace the
@@ -30,7 +30,7 @@ use crate::error::ModelError;
 use crate::forward::{Candidates, PrefillPath, SpliceOp};
 use crate::rows::RowBatch;
 use crate::serve::feature_ref;
-use gb_engine::prefix::{PrefixCaps, PrefixHandle};
+use gb_engine::prefix::PrefixHandle;
 use gb_engine::score::RowRecords;
 use gb_engine::{Backend, BackendError, CutStep, ImageSpan, PrefillStep, Proposal, ProposeRequest, RowOutput, RowRequest};
 use std::collections::{BTreeMap, BTreeSet};
@@ -47,6 +47,10 @@ pub struct ChunkSplice<'a> {
 /// What the backend needs of a model, so that its host scheduling contract (slicing, path choice, isolation, error latching) can be
 /// run against a fake without a GPU or a pack.
 pub trait MiniCpmRuntime {
+    /// What the window graph cache has done (`Backend::graph_counters`); a runtime without one reports zeros.
+    fn graph_counters(&self) -> gb_engine::GraphCounters {
+        gb_engine::GraphCounters::default()
+    }
     fn vocab_size(&self) -> usize;
     fn begin_slot(&mut self, slot: usize) -> Result<(), ModelError>;
     fn end_slot(&mut self, slot: usize);
@@ -54,6 +58,18 @@ pub trait MiniCpmRuntime {
     fn reserve(&mut self, slot: usize, first: usize, n: usize) -> Result<(), ModelError>;
     fn prefill_chunk(&mut self, b: &RowBatch, path: PrefillPath, want: Option<usize>) -> Result<Option<Candidates>, ModelError>;
     fn window_candidates(&mut self, b: &RowBatch, count: usize) -> Result<Candidates, ModelError>;
+    /// Row `row` of the last window's logits, widened to f32 over the vocabulary (`Backend::full_row`); a runtime without the
+    /// buffer refuses by name.
+    fn window_row(&mut self, _row: usize) -> Result<Vec<f32>, ModelError> {
+        Err(ModelError::NotBuilt("this MiniCPM-V-4.7 runtime keeps no logits rows".into()))
+    }
+    /// The host rows the runtime keeps for slots whose request reads full rows (`None`: it keeps none).
+    fn host_rows(&self) -> Option<&crate::full_row::HostRows> {
+        None
+    }
+    fn host_rows_mut(&mut self) -> Option<&mut crate::full_row::HostRows> {
+        None
+    }
     fn commit(&mut self, slot: usize, keep: usize);
     fn flush(&mut self) -> Result<(), ModelError>;
     fn quiesce(&mut self) -> Result<(), ModelError> {
@@ -65,6 +81,11 @@ pub trait MiniCpmRuntime {
     }
     /// The attached draft's identity (the prefix cache's namespace and a snapshot's draft context are keyed by it); `None` without one.
     fn draft_identity(&self) -> Option<String> {
+        None
+    }
+    /// The KV pool's physical state for a pool-page prefix cache (`--prefix-cache pool`, `Backend::prefix_pool_room`); `None` for a model
+    /// whose pages are not a shared pool (and for every region cache).
+    fn kv_pool_room(&self) -> Option<gb_engine::PoolRoom> {
         None
     }
     /// Drafts for the streams of a round (E4b); `None` for a stream that cannot draft now. Only a fatal error is an `Err`.
@@ -145,8 +166,14 @@ pub trait MiniCpmRuntime {
 }
 
 impl MiniCpmRuntime for MiniCpmModel {
+    fn graph_counters(&self) -> gb_engine::GraphCounters {
+        MiniCpmModel::graph_counters(self)
+    }
     fn vocab_size(&self) -> usize {
         self.vocab_size()
+    }
+    fn kv_pool_room(&self) -> Option<gb_engine::PoolRoom> {
+        Some(crate::kvtables::pool_room_of(&self.kv_tab, crate::plan::POOL_WRITE_AHEAD_MAX_TOKENS))
     }
     fn begin_slot(&mut self, slot: usize) -> Result<(), ModelError> {
         self.begin_slot(slot)
@@ -162,6 +189,15 @@ impl MiniCpmRuntime for MiniCpmModel {
     }
     fn window_candidates(&mut self, b: &RowBatch, count: usize) -> Result<Candidates, ModelError> {
         self.window_candidates(b, count)
+    }
+    fn window_row(&mut self, row: usize) -> Result<Vec<f32>, ModelError> {
+        MiniCpmModel::window_row(self, row)
+    }
+    fn host_rows(&self) -> Option<&crate::full_row::HostRows> {
+        Some(&self.prompt_rows)
+    }
+    fn host_rows_mut(&mut self) -> Option<&mut crate::full_row::HostRows> {
+        Some(&mut self.prompt_rows)
     }
     fn commit(&mut self, slot: usize, keep: usize) {
         self.commit(slot, keep)
@@ -267,8 +303,13 @@ pub struct MiniCpmBackend<M: MiniCpmRuntime = MiniCpmModel> {
     error: Option<BackendError>,
     fatal: Option<BackendError>,
     prefix: Option<PrefixState>,
+    /// `--prefix-cache pool` (`with_pool_prefix_arena`): the entries keep the KV pool's idle pages, and the arena holds none of its own.
+    pool: bool,
     /// The `prompt_logprobs` readouts in flight, by slot (`Backend::score_begin`): the records of the rows scored so far.
     records: BTreeMap<usize, RowRecords>,
+    /// The slot and logits rows of each request in the last `step`, by request (`None`: the request was dropped before the window);
+    /// recorded only while some slot is watched (`Backend::watch_full_rows`).
+    last_rows: Vec<Option<(usize, Vec<usize>)>>,
 }
 
 fn nan_row(n: usize) -> RowOutput {
@@ -342,7 +383,17 @@ impl MiniCpmBackend<MiniCpmModel> {
 impl<M: MiniCpmRuntime> MiniCpmBackend<M> {
     pub fn with_runtime(m: M, chunk: usize) -> Self {
         assert!(chunk > 0, "prefill chunk is nonzero");
-        Self { m, chunk, deadline_rows: None, error: None, fatal: None, prefix: None, records: BTreeMap::new() }
+        Self {
+            m,
+            chunk,
+            deadline_rows: None,
+            error: None,
+            fatal: None,
+            prefix: None,
+            pool: false,
+            records: BTreeMap::new(),
+            last_rows: Vec::new(),
+        }
     }
 
     /// The rows of the grid the engine-driven slices are cut on: the chunk, or the engine's row limit when it is smaller. Only the
@@ -358,6 +409,16 @@ impl<M: MiniCpmRuntime> MiniCpmBackend<M> {
         prefix::check_fingerprint(&fingerprint)?;
         self.prefix = Some(PrefixState { arena, fingerprint, restored: BTreeMap::new(), images: prefix::NO_IMAGES.to_string() });
         Ok(self)
+    }
+
+    /// [`MiniCpmBackend::with_prefix_arena`] for a pool-page cache (`--prefix-cache pool`): the arena holds no pages of its own
+    /// (`budget.page_blocks == 0`, `plan::plan_memory_pool_cached`), its entries keep idle pages of the KV pool, and the engine's room step
+    /// evicts them for a live sequence (`Backend::prefix_pool_room`). Refused before the arena is adopted.
+    pub fn with_pool_prefix_arena(self, arena: SnapshotArena, fingerprint: String) -> Result<Self, ModelError> {
+        crate::kvtables::refuse_own_pages(&arena.budget())?;
+        let mut this = self.with_prefix_arena(arena, fingerprint)?;
+        this.pool = true;
+        Ok(this)
     }
 
     /// Serve images with this preprocessing identity (E5b: `MiniCpmPreprocessing::id()` of the images and of the video frames): it
@@ -641,7 +702,55 @@ impl<M: MiniCpmRuntime> MiniCpmBackend<M> {
     }
 }
 
+impl<M: MiniCpmRuntime> MiniCpmBackend<M> {
+    /// Host copies of prompt rows made since the backend was built (zero while no slot is watched).
+    pub fn full_row_copies(&self) -> u64 {
+        self.m.host_rows().map_or(0, |h| h.copies())
+    }
+}
+
 impl<M: MiniCpmRuntime> Backend for MiniCpmBackend<M> {
+    fn full_rows(&self) -> gb_engine::FullRows {
+        if self.m.host_rows().is_some() {
+            gb_engine::FullRows::Readable
+        } else {
+            gb_engine::FullRows::Unsupported("minicpmv4_7: this runtime keeps no logits rows")
+        }
+    }
+    fn watch_full_rows(&mut self, slot: usize, on: bool) {
+        if let Some(h) = self.m.host_rows_mut() {
+            h.watch(slot, on);
+        }
+    }
+    fn full_row(&mut self, at: gb_engine::RowAt) -> gb_engine::FullRow {
+        let watched = |m: &M, slot: usize| m.host_rows().is_some_and(|h| h.watched(slot));
+        let got = match at {
+            gb_engine::RowAt::Step { req, row } => match self.last_rows.get(req).and_then(|r| r.as_ref()) {
+                Some((slot, _)) if !watched(&self.m, *slot) => {
+                    Err(format!("slot {slot}'s request did not ask for full rows (Backend::watch_full_rows)"))
+                }
+                Some((_, rows)) => match rows.get(row) {
+                    Some(&r) => self.m.window_row(r).map_err(|e| e.to_string()),
+                    None => Err(format!("no row {row} of request {req} in the last step")),
+                },
+                None => Err(format!("no request {req} in the last step")),
+            },
+            gb_engine::RowAt::Prefill { slot } => match self.m.host_rows() {
+                Some(h) => h.get(slot, 0),
+                None => Err("this runtime keeps no logits rows".into()),
+            },
+        };
+        crate::full_row::answer("minicpmv4_7", "minicpmv4_7: this row is not held", at, got)
+    }
+    fn step_budget(&self) -> gb_engine::StepBudgetSource {
+        gb_engine::StepBudgetSource::BORROWED_GB10_QWEN
+    }
+    fn graph_counters(&self) -> gb_engine::GraphTelemetry {
+        gb_engine::GraphTelemetry::Counted(self.m.graph_counters())
+    }
+    fn prefix_free_pages(&self) -> gb_engine::FreePages {
+        gb_engine::FreePages::NotReported("no page count yet; PR-B1a turns it on")
+    }
     /// Row-invariant slicing (the forward's bits do not depend on the chunk grid, `a_tiled_prefill_leaves_the_same_bits_in_any_chunk_grid`):
     /// the engine's slices go on the absolute grid of the limit. A visual group that fits the model's chunk is still carried whole, so
     /// a slice over an image can be longer than the limit (the geometry rule; the bits do not depend on it either way).
@@ -682,23 +791,26 @@ impl<M: MiniCpmRuntime> Backend for MiniCpmBackend<M> {
             self.fatal.clone().unwrap_or_else(|| BackendError::retryable(format!("prompt readout of slot {slot}: {e}")))
         })
     }
-    fn set_prefill_row_limit(&mut self, rows: Option<usize>) -> bool {
+    fn set_prefill_row_limit(&mut self, rows: Option<usize>) -> gb_engine::RowLimit {
         self.deadline_rows = rows.map(|r| r.max(1));
-        true
+        gb_engine::RowLimit::Applied
     }
-    fn prefix_caps(&self) -> Option<PrefixCaps> {
-        self.prefix.as_ref().map(|p| {
-            // the draft's identity is part of the namespace: a snapshot made with one draft is invisible to an engine with another
-            let draft = self.m.draft_identity();
-            prefix::caps_with_draft(
-                &p.arena,
-                &p.fingerprint,
-                &gb_cuda::exl3_linear::prefill_pin_name(),
-                self.m.prefill_moe_grouped(),
-                &p.images,
-                draft.as_deref().unwrap_or(prefix::NO_DRAFT),
-            )
-        })
+    fn prefix_store(&self) -> gb_engine::PrefixStore {
+        gb_engine::PrefixStore::from_caps(
+            self.prefix.as_ref().map(|p| {
+                // the draft's identity is part of the namespace: a snapshot made with one draft is invisible to an engine with another
+                let draft = self.m.draft_identity();
+                prefix::caps_with_draft(
+                    &p.arena,
+                    &p.fingerprint,
+                    &gb_cuda::exl3_linear::prefill_pin_name(),
+                    self.m.prefill_moe_grouped(),
+                    &p.images,
+                    draft.as_deref().unwrap_or(prefix::NO_DRAFT),
+                )
+            }),
+            "no prefix cache at this boot",
+        )
     }
 
     fn prefix_path(&self, total: usize) -> Option<u32> {
@@ -707,6 +819,11 @@ impl<M: MiniCpmRuntime> Backend for MiniCpmBackend<M> {
 
     fn prefix_free_snapshots(&self) -> usize {
         self.prefix.as_ref().map_or(0, |p| p.arena.free_count())
+    }
+    /// The room a pool-page cache needs from the KV pool (`Backend::prefix_pool_room`). No `prefix_free_pages` override: a capture shares
+    /// its slot's pages and a pool-page cache holds none of its own, so the page-aware eviction stays off (as for GLM and Flash-Next).
+    fn prefix_pool_room(&self) -> Option<gb_engine::PoolRoom> {
+        (self.pool && self.prefix.is_some()).then(|| self.m.kv_pool_room()).flatten()
     }
 
     /// Restore `slot` from `handle`. Only that slot is touched: on an error it is ended (`restore` has begun it already, and the
@@ -891,6 +1008,7 @@ impl<M: MiniCpmRuntime> Backend for MiniCpmBackend<M> {
         let nans = |reqs: &[RowRequest]| -> Vec<Vec<RowOutput>> {
             reqs.iter().map(|r| r.tokens.iter().map(|_| nan_row(candidates)).collect()).collect()
         };
+        self.last_rows.clear();
         if self.dead() {
             return nans(reqs);
         }
@@ -915,6 +1033,12 @@ impl<M: MiniCpmRuntime> Backend for MiniCpmBackend<M> {
             return out;
         }
         let batch = RowBatch::from_requests(&run.iter().map(|&i| reqs[i].clone()).collect::<Vec<_>>());
+        if self.m.host_rows().is_some_and(|h| h.any()) {
+            self.last_rows = vec![None; reqs.len()];
+            for (k, &i) in run.iter().enumerate() {
+                self.last_rows[i] = Some((reqs[i].slot, batch.seq_rows(k).collect()));
+            }
+        }
         match self.m.window_candidates(&batch, candidates) {
             Ok(c) => {
                 for (k, &i) in run.iter().enumerate() {
@@ -923,6 +1047,7 @@ impl<M: MiniCpmRuntime> Backend for MiniCpmBackend<M> {
                 out
             }
             Err(e) => {
+                self.last_rows.clear();
                 self.record("window step", &e);
                 nans(reqs)
             }
@@ -959,6 +1084,10 @@ impl<M: MiniCpmRuntime> Backend for MiniCpmBackend<M> {
 
     fn release(&mut self, slot: usize) {
         self.records.remove(&slot); // a readout that was cancelled or failed leaves its records behind
+                                    // the slot's next request says for itself whether it reads full rows
+        if let Some(h) = self.m.host_rows_mut() {
+            h.watch(slot, false);
+        }
         if let Some(p) = self.prefix.as_mut() {
             p.restored.remove(&slot);
         }

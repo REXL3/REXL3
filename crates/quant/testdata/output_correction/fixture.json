@@ -1,0 +1,46 @@
+{
+ "what": "synthetic output-correction case (h=64, i=32), made with the reference implementation",
+ "hidden": 64,
+ "inter": 32,
+ "tokens": 486,
+ "train_rows": 434,
+ "val_rows": 52,
+ "val_docs": [
+  107,
+  115,
+  123,
+  131,
+  139
+ ],
+ "limit": 10.0,
+ "grid": [
+  0.001,
+  0.01,
+  0.03,
+  0.1,
+  0.3,
+  1.0
+ ],
+ "mean_diag_g": 22782.756644868805,
+ "chosen": 0.3,
+ "val_err_chosen": 0.4573291121448577,
+ "val_err_source": 0.5223915525862659,
+ "val_err_per_strength": [
+  0.4717705378290941,
+  0.4705160962379765,
+  0.4680986579997149,
+  0.4624572166669629,
+  0.4573291121448577,
+  0.4635822228316247
+ ],
+ "gate_base": 0.5785908574932951,
+ "gate_cand": 0.5082171085552584,
+ "gate_keeps_candidate": true,
+ "blend": {
+  "width": 64,
+  "pool_rows": 486,
+  "own_rows": 434,
+  "share": 0.25,
+  "count": 450.0
+ }
+}

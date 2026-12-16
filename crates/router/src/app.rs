@@ -8,9 +8,76 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+/// The API key of the backends (`rexl3-serve --api-key-file`), which the router holds to read their `/metrics`. `Debug` hides it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct BackendKey(std::sync::Arc<str>);
+
+impl std::fmt::Debug for BackendKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BackendKey(..)")
+    }
+}
+
+impl BackendKey {
+    /// A key from its text, under the server's rules: 16 to 512 visible ASCII characters, one trailing line end dropped.
+    pub fn new(text: &str) -> Result<Self, String> {
+        let key = text.strip_suffix('\n').unwrap_or(text);
+        let key = key.strip_suffix('\r').unwrap_or(key);
+        if key.len() < 16 || key.len() > 512 {
+            return Err(format!("the API key must be 16 to 512 characters, not {}", key.len()));
+        }
+        if !key.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err("the API key must be visible ASCII characters with no spaces (one line)".into());
+        }
+        Ok(Self(key.into()))
+    }
+
+    /// The key of `--backend-api-key-file PATH`: a regular file (not a link) that only its owner can read or write.
+    pub fn from_file(path: &std::path::Path) -> Result<Self, String> {
+        use std::os::unix::fs::MetadataExt;
+        let shown = path.display();
+        let meta = std::fs::symlink_metadata(path).map_err(|e| format!("--backend-api-key-file {shown}: {e}"))?;
+        if !meta.file_type().is_file() {
+            return Err(format!("--backend-api-key-file {shown} must be a regular file, not a link or a directory"));
+        }
+        if meta.mode() & 0o077 != 0 {
+            return Err(format!(
+                "--backend-api-key-file {shown} is readable or writable by other accounts (mode {:03o}): chmod 600 it",
+                meta.mode() & 0o777
+            ));
+        }
+        if meta.len() > 514 {
+            return Err(format!("--backend-api-key-file {shown} is too large to be a key ({} bytes)", meta.len()));
+        }
+        let text = std::fs::read_to_string(path).map_err(|e| format!("--backend-api-key-file {shown}: {e}"))?;
+        Self::new(&text).map_err(|e| format!("--backend-api-key-file {shown}: {e}"))
+    }
+
+    /// The `Authorization` value that carries the key to a backend.
+    pub fn bearer(&self) -> String {
+        format!("Bearer {}", self.0)
+    }
+
+    /// Whether these `Authorization` header values carry the key: exactly one, `Bearer <key>`, compared in constant time.
+    pub fn admits<'a>(&self, mut authorization: impl Iterator<Item = &'a [u8]>) -> bool {
+        let (Some(value), None) = (authorization.next(), authorization.next()) else { return false };
+        let Some(i) = value.iter().position(|b| *b == b' ') else { return false };
+        let (scheme, token, key) = (&value[..i], &value[i + 1..], self.0.as_bytes());
+        let mut diff = key.len() ^ token.len();
+        for j in 0..key.len().max(token.len()) {
+            diff |= usize::from(key.get(j).copied().unwrap_or(0) ^ token.get(j).copied().unwrap_or(0));
+        }
+        scheme.eq_ignore_ascii_case(b"bearer") && diff == 0
+    }
+}
+
 /// Everything tunable; `Default` is the production default of each flag in `main.rs`.
 #[derive(Clone, Debug)]
 pub struct Config {
+    /// `--backend-api-key-file`: the backends' API key. With it the router sends the key when it reads a backend's `/metrics`, and
+    /// asks for the same key on its own `/metrics`, which republishes those series. Client requests are forwarded with the
+    /// `Authorization` header the client sent, with or without this.
+    pub backend_api_key: Option<BackendKey>,
     /// Time between health probe rounds.
     pub probe_interval: Duration,
     /// Deadline of one probe (connect + headers + body).
@@ -45,6 +112,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            backend_api_key: None,
             probe_interval: Duration::from_millis(2000),
             probe_timeout: Duration::from_millis(2000),
             fail_threshold: 3,

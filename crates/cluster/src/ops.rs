@@ -267,6 +267,10 @@ pub fn up(env: &dyn Env, c: &Cluster, g: &Group, o: UpOptions, out: &mut dyn Wri
     // `--tp-connect-timeout` clock used to run from the moment node 1's lock was granted while the launcher queued on node 4's.
     let two_phase = g.ranks.len() > 1;
     let mut locked_at: BTreeMap<usize, u64> = BTreeMap::new();
+    // a group's per-launch key (`gb_model::tp_auth`): drawn here, sent to each rank's node on the launch session's standard input
+    // after the script (never in its text, so never in `--dry-run`, a command line or a log), and proven by every rank at the
+    // rendezvous
+    let group_key = if two_phase { Some(script::fresh_group_key().map_err(UpFailure::from)?) } else { None };
     let result = (|| -> Result<(), UpFailure> {
         for (rank, node) in &order {
             let _ = writeln!(
@@ -278,6 +282,10 @@ pub fn up(env: &dyn Env, c: &Cluster, g: &Group, o: UpOptions, out: &mut dyn Wri
                 if two_phase { ", then waiting for the other ranks' locks" } else { " then starting the server" }
             );
             let launch = script::launch_script(c, g, *rank, o.budget_s);
+            let launch = match &group_key {
+                Some(k) => script::with_group_key(c, &launch, k),
+                None => launch,
+            };
             let e = match env.transport().run(node, &launch, SSH_TIMEOUT) {
                 Ok(e) => e,
                 Err(m) => {
@@ -1111,6 +1119,38 @@ mod tests {
         let launches: Vec<&str> = sent.iter().filter(|(_, s)| s.contains("REXL3_RUN")).map(|(n, _)| n.as_str()).collect();
         assert_eq!(launches, ["N1", "N4"]);
         assert!(text.contains("taking /tmp/rexl3-gpu.lock"), "{text}");
+    }
+
+    #[test]
+    fn up_sends_every_rank_one_fresh_group_key_after_the_script_and_never_in_it() {
+        let (c, g) = setup();
+        let key_of = |sc: &str| -> String {
+            // the plain (uncleaned) launch: the key is the line after the first
+            let lines: Vec<&str> = sc.lines().collect();
+            assert!(lines[0].starts_with("IFS= read -r k"), "{}", lines[0]);
+            lines[1].to_string()
+        };
+        let mut keys = Vec::new();
+        for _ in 0..2 {
+            let env = FakeEnv::new(&c, &g);
+            up(&env, &c, &g, opts(), &mut Vec::new()).expect("up");
+            let sent = env.sent.lock().unwrap();
+            let launch: Vec<String> = sent.iter().filter(|(_, s)| s.contains("REXL3_RUN")).map(|(_, s)| key_of(s)).collect();
+            assert_eq!(launch.len(), 2);
+            assert_eq!(launch[0], launch[1], "both ranks of one launch hold the same key");
+            assert!(launch[0].len() == 64 && launch[0].bytes().all(|b| b.is_ascii_hexdigit()), "{}", launch[0]);
+            // the key travels only in the launch sessions: no other script of the launch carries it
+            for (_, s) in sent.iter().filter(|(_, s)| !s.contains("REXL3_RUN")) {
+                assert!(!s.contains(&launch[0]));
+            }
+            // and the script text itself (what --dry-run shows) never has it
+            for rank in 0..2 {
+                assert!(!script::launch_script(&c, &g, rank, None).contains(&launch[0]));
+            }
+            assert!(!up_dry_run(&c, &g, None, false).contains(&launch[0]));
+            keys.push(launch[0].clone());
+        }
+        assert_ne!(keys[0], keys[1], "every launch draws a new key");
     }
 
     #[test]

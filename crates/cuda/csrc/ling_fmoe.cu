@@ -1125,7 +1125,7 @@ GB_EXPORT size_t gb_ling_fmoe_workspace_bytes(int max_tokens, int top_k, int H, 
 // otherwise — Ling-3.1's router_dtype = fp32) and the shared expert gated by
 // sigmoid(shared_gate [T] bf16). Pointer tables hold NE + 1 entries (the shared expert last); ktab [NE + 1][3] holds
 // the EXL3 K2 (twice the bits, 2..16) of gate, up, down. T <= max_tokens of the workspace, T <= 64, NE <= 512,
-// top_k <= 16, H % 128 == 0, I % 128 == 0, (H/128) % KC == 0.
+// top_k <= 16, T * (top_k + 1) <= 768 (ROUTE_EMAX, with the shared expert), H % 128 == 0, I % 128 == 0, (H/128) % KC == 0.
 // Routing: expert_bias == nullptr (or n_group < 2) selects the legacy top-k softmax (no bias, weight = softmax of the
 // logits, no scale); otherwise the group-limited noaux_tc router runs (register-cached ling_route_group_kernel:
 // sigmoid scores + expert_bias, top-2 per group, topk_group groups of NE / n_group = 64 experts, weights = normalized
@@ -1144,6 +1144,9 @@ GB_EXPORT int gb_ling_fmoe_forward(const void* x, const void* logits, int logits
     if (T < 1 || T > 64 || T > max_tokens || NE > 512 || top_k > 16 || H % 128 || I % 128 || KC < 1 ||
         (H / 128) % KC)
         return (int)cudaErrorInvalidValue;
+    // the route kernels hold one entry a (token, pick) in ROUTE_EMAX-entry shared arrays: 64 rows fit up to top-11 with the
+    // shared expert, and a larger product would index past them
+    if (T * (top_k + (shared_gate ? 1 : 0)) > ROUTE_EMAX) return (int)cudaErrorInvalidValue;
     const bool group = expert_bias != nullptr && n_group >= 2 && topk_group >= 1;
     if (group ? (NE % n_group != 0 || NE / n_group != 64 || topk_group > n_group)
               : (expert_bias != nullptr || n_group != 0 || topk_group != 0))
@@ -2353,7 +2356,7 @@ GB_EXPORT size_t gb_ling_fmoep_workspace_bytes(int max_tokens, int top_k, int NE
 
 // Prefill MoE: out [T][H] bf16 from x [T][H] bf16, router logits [T][NE] (bf16 or fp32, `logits_f32`) and the
 // shared expert gated by sigmoid(shared_gate [T] bf16). Same tables as gb_fmoe_forward (ktab holds K2, 2..16).
-// T <= max_tokens, NE + 1 <= 1024, top_k <= 16, H % 256 == 0, I % 128 == 0. Routing and SwiGLU clamps as
+// T <= max_tokens, NE <= 512, top_k <= 16, H % 256 == 0, I % 128 == 0. Routing and SwiGLU clamps as
 // gb_fmoe_forward. Bit-identical to gb_fmoep_forward + glue::add_rmsnorm with the same arguments (the combine launch
 // fuses the scan+scatter and the combine+add_rmsnorm kernels: -2 launches per call). When `norm_w` is null the
 // combine launch runs alone (the plain gb_fmoep_forward equivalent, still with the scan+scatter fusion).
@@ -2366,7 +2369,8 @@ GB_EXPORT int gb_ling_fmoep_forward_with_epilogue(
     float routed_limit, float shared_limit, float routed_scaling,
     const void* hidden, const float* norm_w, void* norm_out, float eps,
     const void* next_suh, void* next_xh) {
-    if (T < 1 || T > max_tokens || NE < 1 || NE + 1 > 1024 || top_k < 1 || top_k > 16 || H % 256 || I % 128 || !shared_gate)
+    // NE <= 512: both route kernels score 16 experts a lane (512 a warp), the grouped one 8 groups of 64
+    if (T < 1 || T > max_tokens || NE < 1 || NE > 512 || top_k < 1 || top_k > 16 || H % 256 || I % 128 || !shared_gate)
         return (int)cudaErrorInvalidValue;
     const bool group = expert_bias != nullptr && n_group >= 2 && topk_group >= 1;
     if (group ? (NE % n_group != 0 || NE / n_group != 64 || topk_group > n_group)

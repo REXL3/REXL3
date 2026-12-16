@@ -71,6 +71,7 @@ impl Host {
     }
     fn inputs(&self) -> PlanInputs<'_> {
         PlanInputs {
+            integrated: true,
             cuda_free: self.host.free,
             host: Some(&self.host),
             weight_bytes: self.weights,
@@ -192,17 +193,30 @@ fn the_plan_hands_the_loader_the_model_options_it_priced() {
 }
 
 #[test]
-fn the_context_is_clamped_to_the_models_and_the_pool_to_the_context() {
+fn the_context_is_clamped_to_the_models_and_the_pool_holds_up_to_the_slots_then_refuses() {
+    // --max-model-len past the model's 1,048,576 tokens is clamped to the model's context
     let b = Host::new(100, 60);
     let mut o = options();
     o.max_model_len = 4 << 20;
-    o.kv_tokens = Some(8 << 20);
+    // --kv-tokens is the pool for all sequences: up to slots x context (2 x 1M) is planned as asked
+    o.kv_tokens = Some(2 << 20);
     let sp = plan_serving(&family_plan(), &o, &b.inputs()).unwrap();
     assert_eq!(sp.max_context, 1 << 20, "the model's 1,048,576 tokens");
-    assert_eq!(sp.plan.kv_tokens, 1 << 20, "a pool past one context is not planned");
-    assert_eq!(sp.model.kv_pages, 4096 + 2);
-    // the 1M-token pool is 8 GiB of KV on top of the weights
-    assert_eq!(sp.plan.kv_blocks as u64 * sp.plan.block_bytes, (4096 + 2) * (2 << 20));
+    assert_eq!(sp.plan.kv_tokens, 2 << 20, "the pool the two slots together ask for");
+    assert_eq!(sp.model.kv_pages, 2 * 4096 + 2);
+    // the 2M-token pool is 16 GiB of KV on top of the weights
+    assert_eq!(sp.plan.kv_blocks as u64 * sp.plan.block_bytes, (2 * 4096 + 2) * (2 << 20));
+    // past slots x context it is refused by name at boot, not cut down to one context, and the refusal prints `--max-model-len` as it
+    // was given (4M) next to the pack's 1,048,576-token context it was clamped to, not the clamped value as though it were the flag
+    o.kv_tokens = Some(8 << 20);
+    let e = plan_serving(&family_plan(), &o, &b.inputs()).unwrap_err().to_string();
+    assert!(
+        e.contains(
+            "--kv-tokens 8388608 is more than --slots 2 x --max-model-len 4194304, clamped to this pack's 1048576-token context"
+        ),
+        "{e}"
+    );
+    assert!(e.contains("= 2097152"), "{e}");
 }
 
 #[test]

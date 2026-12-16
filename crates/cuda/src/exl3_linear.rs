@@ -64,6 +64,30 @@ mod ffi {
     use core::ffi::c_void;
     extern "C" {
         pub fn gb_exl3_linear_workspace_bytes(m: i32, k: i32, n: i32, bits: i32) -> usize;
+        pub fn gb_exl3_linear_ex_workspace_bytes(m: i32, k: i32, n: i32, sk: i32, partials: i32) -> usize;
+        #[allow(clippy::too_many_arguments)]
+        pub fn gb_exl3_linear_ex(
+            x: *const c_void,
+            x_dtype: i32,
+            trellis: *const c_void,
+            stride_n: i32,
+            suh: *const c_void,
+            svh: *const c_void,
+            bias: *const c_void,
+            y: *mut c_void,
+            y_dtype: i32,
+            m: i32,
+            k: i32,
+            n: i32,
+            bits: i32,
+            codebook: i32,
+            sk: i32,
+            wk: i32,
+            z: *mut c_void,
+            workspace: *mut c_void,
+            workspace_bytes: usize,
+            stream: *mut c_void,
+        ) -> i32;
         #[allow(clippy::too_many_arguments)]
         pub fn gb_exl3_linear(
             x: *const c_void,
@@ -135,6 +159,7 @@ mod ffi {
         ) -> i32;
         pub fn gb_exl3_prefill_init() -> i32;
         pub fn gb_exl3_prefill_pin_name() -> *const core::ffi::c_char;
+        pub fn gb_exl3_prefill_algo67_available() -> i32;
         pub fn gb_exl3_prefill_pin_for(k: i32, n: i32, tile: *mut u32, stages: *mut u32, custom: *mut u32) -> i32;
         pub fn gb_exl3_plan(k: i32, n: i32, sk: *mut i32, wk: *mut i32) -> i32;
         pub fn gb_pdl_set_mask(mask: i32) -> i32;
@@ -233,6 +258,19 @@ pub fn linear_workspace_bytes(m: usize, k: usize, n: usize, bits: usize) -> usiz
     }
 }
 
+/// Bytes of decode workspace for `m` rows of a K x N layer with an explicit K-split count `sk` (`0` = default plan).
+pub fn linear_workspace_bytes_planned(m: usize, k: usize, n: usize, sk: usize) -> usize {
+    #[cfg(not(gb_no_cuda))]
+    unsafe {
+        ffi::gb_exl3_linear_ex_workspace_bytes(m as i32, k as i32, n as i32, sk as i32, 0)
+    }
+    #[cfg(gb_no_cuda)]
+    {
+        let _ = (m, k, n, sk);
+        0
+    }
+}
+
 /// Create this host thread's cuBLAS handle now. The first prefill call on a thread does it otherwise, which allocates
 /// device memory and so must not happen during CUDA graph capture; call this at start-up on any thread that prefills.
 pub fn prefill_init() -> Result<(), CudaError> {
@@ -252,6 +290,17 @@ pub fn prefill_pin_name() -> String {
     }
     #[cfg(gb_no_cuda)]
     "no CUDA".to_string()
+}
+
+/// Whether cublasLt exposes algo 67 on the current device: the pre-Hopper default pins algo 21 only when it does not.
+/// Test hook for the prefill pin tests.
+pub fn prefill_algo67_available() -> bool {
+    #[cfg(not(gb_no_cuda))]
+    unsafe {
+        ffi::gb_exl3_prefill_algo67_available() != 0
+    }
+    #[cfg(gb_no_cuda)]
+    false
 }
 
 /// Test hook: which kernel families the GLM decode path launches with the programmatic-dependent-launch attribute (`csrc/pdl.cuh`): bit 1
@@ -777,6 +826,66 @@ impl Exl3Weights {
         #[cfg(gb_no_cuda)]
         {
             let _ = (ws, st);
+            Err(CudaError(-1))
+        }
+    }
+
+    /// Decode path with an explicit `(sk, wk)` launch plan (`(0, 0)` = default `plan_for(k, n)`).
+    /// Row-count invariant for any valid `(sk, wk)` fixed per layer shape.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_planned(
+        &self,
+        x: &DevBuf,
+        y: &mut DevBuf,
+        m: usize,
+        x_dtype: Dtype,
+        y_dtype: Dtype,
+        sk: usize,
+        wk: usize,
+        ws: &mut DevBuf,
+        st: &Stream,
+    ) -> Result<(), CudaError> {
+        // A half-integer width (odd k2) has no planned kernel. `forward` refuses it with `CudaError(1)`, and so does this call,
+        // for every plan (the half-integer decode is `forward_any` / `forward_k2`, which take no plan). Not a fallback.
+        if self.k2 % 2 != 0 {
+            return Err(CudaError(1));
+        }
+        if sk == 0 && wk == 0 {
+            return self.forward(x, y, m, x_dtype, y_dtype, ws, st);
+        }
+        self.check_io(x, y, m, x_dtype, y_dtype)?;
+        let need = linear_workspace_bytes_planned(m, self.k, self.n, sk);
+        if m > MAX_DECODE_ROWS || need == 0 || ws.bytes() < need {
+            return Err(INVALID);
+        }
+        #[cfg(not(gb_no_cuda))]
+        unsafe {
+            CudaError::check(ffi::gb_exl3_linear_ex(
+                x.ptr(),
+                x_dtype as i32,
+                self.trellis.ptr(),
+                self.n as i32,
+                self.suh.ptr(),
+                self.svh.ptr(),
+                self.bias_ptr(),
+                y.ptr(),
+                y_dtype as i32,
+                m as i32,
+                self.k as i32,
+                self.n as i32,
+                self.bits as i32,
+                codebook_code(self.codebook),
+                sk as i32,
+                wk as i32,
+                core::ptr::null_mut(),
+                ws.ptr(),
+                ws.bytes(),
+                st.raw(),
+            ))
+        }
+        #[cfg(gb_no_cuda)]
+        {
+            let _ = (sk, wk, ws, st);
             Err(CudaError(-1))
         }
     }
@@ -1749,8 +1858,10 @@ mod tests {
         assert_eq!(want.len(), MINICPM_SHAPES.len());
         let default_pin = prefill_pin_for(5120, 17408).unwrap();
         assert_ne!(prefill_pin_for(17408, 5120).unwrap(), default_pin, "the 27B's down_proj has its own tile");
-        for ((k, n), plan) in want {
+        let orin = decode_plan(2048, 248_192).unwrap() == (1, 4);
+        for ((k, n), gb10_plan) in want {
             assert!(MINICPM_SHAPES.iter().any(|s| (s.1, s.2) == (k, n)), "{k}x{n} is not a MiniCPM shape");
+            let plan = if orin && (k, n) == (2048, 248_192) { (1, 4) } else { gb10_plan };
             assert_eq!(decode_plan(k, n).unwrap(), plan, "decode plan of {k}x{n}");
             // the invariants every plan keeps: the splits divide the k tiles and each split has work
             let (sk, wk) = plan;

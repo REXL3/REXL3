@@ -134,6 +134,17 @@ impl ModelFamily for MiniCpmFamily {
         })
     }
 
+    /// The layout `inventory::check` reads, for a config whose shapes the kernels implement (the probe's own shape check).
+    fn pack_layout(&self, config: &Value) -> Option<Result<crate::pack_layout::PackLayout, String>> {
+        Some(MiniCpmConfig::from_json(config).and_then(|mut cfg| {
+            // a source checkpoint names no quantization: the layout is the one of the EXL3 pack this config becomes, so every shape
+            // rule of the probe applies and the format rule is the pack writer's to meet (`quant_method: exl3`)
+            cfg.quant_method = "exl3".into();
+            cfg.check_shapes()?;
+            Ok(inventory::layout(&cfg))
+        }))
+    }
+
     /// The image preprocessing of the server (E5b): the checkpoint's slicing, normalisation and `downsample_mode`, with the
     /// environment options of `vision` (resize backend, slice count, 16x or 4x). The encoder re-derives its crop plan from the same
     /// function, so the placeholders the server counts are the rows the tower makes.
@@ -154,6 +165,12 @@ impl ModelFamily for MiniCpmFamily {
     /// of the plan), and of image and video prompts too (E5b, `crates/server/tests/minicpmv4_7_mm.rs`, section 12): the serve starter
     /// keeps the operator's `--prefix-cache` request, and `build` plans the cache's bytes with the pool.
     fn prefix_cache(&self) -> bool {
+        true
+    }
+
+    /// `--prefix-cache pool` (`boot::plan_memory_pool_cached`, `engine::build_engine`): the cache keeps its entries in the KV pool's idle
+    /// pages and plans no pages of its own, at any slot count.
+    fn prefix_cache_in_pool(&self) -> bool {
         true
     }
 
@@ -244,6 +261,7 @@ mod tests {
         assert_eq!(plan.unbuilt_vision(), None);
         // snapshot and restore are proven cached == uncached on the real pack (E6b, E5b): the family offers the cache
         assert!(fam.prefix_cache() && !fam.window_rows_adjustable() && fam.max_tp_ranks() == 1);
+        assert!(fam.prefix_cache_in_pool());
         // the text engine's components are all built (E3); the tower is refused by name through the plan, the draft through --draft
         assert!(plan.missing_components().is_empty(), "{:?}", plan.missing_components());
         assert!(REQUIRED.iter().all(|c| crate::family::BUILT_COMPONENTS.contains(c)));

@@ -90,11 +90,80 @@ mod ffi {
             workspace_bytes: usize,
             stream: *mut c_void,
         ) -> i32;
+        /// `gb_exl3_linear_ex` on an input rotated already into `workspace`'s first bytes (see [`forward_batch`]).
+        #[allow(clippy::too_many_arguments)]
+        pub fn gb_exl3_linear_ex_pre(
+            trellis: *const c_void,
+            stride_n: i32,
+            svh: *const c_void,
+            bias: *const c_void,
+            y: *mut c_void,
+            y_dtype: i32,
+            m: i32,
+            k: i32,
+            n: i32,
+            bits: i32,
+            codebook: i32,
+            sk: i32,
+            wk: i32,
+            z: *mut c_void,
+            workspace: *mut c_void,
+            workspace_bytes: usize,
+            stream: *mut c_void,
+        ) -> i32;
+        pub fn gb_exl3_rotate_in_n(
+            x: *const *const c_void,
+            x_dtype: i32,
+            suh: *const *const c_void,
+            xh: *const *mut c_void,
+            n: i32,
+            m: i32,
+            k: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        #[allow(clippy::too_many_arguments)]
+        pub fn gb_exl3_rotate_out_sk_n(
+            c: *const *const c_void,
+            svh: *const *const c_void,
+            bias: *const *const c_void,
+            y: *const *mut c_void,
+            ns: *const i32,
+            sks: *const i32,
+            n: i32,
+            m: i32,
+            y_dtype: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        /// n layers of one K, plan and width in one launch of the decode kernel's blocks (see [`forward_batch`]).
+        #[allow(clippy::too_many_arguments)]
+        pub fn gb_exl3_linear_grouped_pre(
+            xh: *const *mut c_void,
+            trellis: *const *const c_void,
+            ns: *const i32,
+            svh: *const *const c_void,
+            bias: *const *const c_void,
+            y: *const *mut c_void,
+            z: *const *mut c_void,
+            n: i32,
+            m: i32,
+            k: i32,
+            bits: i32,
+            codebook: i32,
+            sk: i32,
+            wk: i32,
+            y_dtype: i32,
+            stream: *mut c_void,
+        ) -> i32;
     }
 }
 
 const INVALID: CudaError = CudaError(1);
 const MAX_DECODE_ROWS: usize = 128;
+/// The most layers one [`forward_batch`] takes (the kernel's parameter space).
+pub const BATCH_MAX_LAYERS: usize = 8;
+/// The most rows one [`forward_batch`] takes: the plain rotation form's domain (above 16 rows the decode kernel reads
+/// `rot_in_frag`'s layout, which the batch does not write).
+pub const BATCH_MAX_ROWS: usize = 16;
 
 #[cfg(not(gb_no_cuda))]
 fn codebook_code(cb: gb_exl3::Codebook) -> i32 {
@@ -116,6 +185,157 @@ pub fn ex_workspace_bytes(m: usize, k: usize, n: usize, sk: usize, partials: boo
     {
         let _ = (m, k, n, sk, partials);
         0
+    }
+}
+
+/// The workspace [`forward_batch`] needs for `m` rows: every layer's decode workspace side by side, each 256-byte aligned.
+pub fn batch_workspace_bytes(layers: &[&Exl3Weights], m: usize) -> usize {
+    layers.iter().map(|w| w.workspace_bytes(m).div_ceil(256) * 256).sum()
+}
+
+/// The decode path on `n` independent layers of one K at once, 1 <= m <= [`BATCH_MAX_ROWS`], row invariant: one launch rotates
+/// every layer's input (`xs[i]` `[m, K]` by its own `suh`, into its own workspace region), then each layer's decode kernel runs on
+/// its pre-rotated input with its own plan and writes its partials — as one launch of all their blocks when `grouped` and the
+/// layers share a plan and a width (`gb_exl3_linear_grouped_pre`), else one launch a layer — then one launch finishes every layer
+/// (`ys[i]` `[m, N_i]`). A layer's bits are its own [`Exl3Weights::forward`]'s: every block does the single launch's arithmetic for
+/// its layer, row and block. `xs` may repeat a buffer. Integer widths only. Asynchronous on `st`; `ws` needs
+/// [`batch_workspace_bytes`] bytes.
+#[allow(clippy::too_many_arguments)]
+pub fn forward_batch(
+    layers: &[&Exl3Weights],
+    xs: &[&DevBuf],
+    ys: &mut [&mut DevBuf],
+    m: usize,
+    x_dtype: Dtype,
+    y_dtype: Dtype,
+    grouped: bool,
+    ws: &DevBuf,
+    st: &Stream,
+) -> Result<(), CudaError> {
+    let n = layers.len();
+    let k = layers.first().map_or(0, |w| w.k);
+    if n == 0
+        || n > BATCH_MAX_LAYERS
+        || xs.len() != n
+        || ys.len() != n
+        || m == 0
+        || m > BATCH_MAX_ROWS
+        || ws.bytes() < batch_workspace_bytes(layers, m)
+    {
+        return Err(INVALID);
+    }
+    let xf_bytes = |w: &Exl3Weights| ((m + 15) / 16 * 16 * w.k * 2).div_ceil(256) * 256; // the C xf_bytes
+    let mut off = 0usize;
+    let mut xp: Vec<*const core::ffi::c_void> = Vec::with_capacity(n);
+    let mut suhp: Vec<*const core::ffi::c_void> = Vec::with_capacity(n);
+    let mut xhp: Vec<*mut core::ffi::c_void> = Vec::with_capacity(n);
+    let mut zp: Vec<*mut core::ffi::c_void> = Vec::with_capacity(n);
+    let mut svhp: Vec<*const core::ffi::c_void> = Vec::with_capacity(n);
+    let mut biasp: Vec<*const core::ffi::c_void> = Vec::with_capacity(n);
+    let mut yp: Vec<*mut core::ffi::c_void> = Vec::with_capacity(n);
+    let mut ns: Vec<i32> = Vec::with_capacity(n);
+    let mut sks: Vec<i32> = Vec::with_capacity(n);
+    let mut wks: Vec<i32> = Vec::with_capacity(n);
+    let mut regions: Vec<(usize, usize)> = Vec::with_capacity(n); // (offset, bytes) of a layer's workspace region
+    for (i, w) in layers.iter().enumerate() {
+        if w.k != k || w.k2 % 2 != 0 || xs[i].bytes() < m * k * x_dtype.size() || ys[i].bytes() < m * w.n * y_dtype.size() {
+            return Err(INVALID);
+        }
+        let (sk, wk) = w.plan()?;
+        let bytes = w.workspace_bytes(m);
+        xp.push(xs[i].ptr() as *const _);
+        suhp.push(w.suh.ptr() as *const _);
+        xhp.push(ws.ptr_at(off));
+        zp.push(ws.ptr_at(off + xf_bytes(w)));
+        svhp.push(w.svh.ptr() as *const _);
+        biasp.push(w.bias.as_ref().map_or(core::ptr::null(), |b| b.ptr() as *const _));
+        yp.push(ys[i].ptr());
+        ns.push(w.n as i32);
+        sks.push(sk as i32);
+        wks.push(wk as i32);
+        regions.push((off, bytes));
+        off += bytes.div_ceil(256) * 256;
+    }
+    #[cfg(not(gb_no_cuda))]
+    unsafe {
+        CudaError::check(ffi::gb_exl3_rotate_in_n(
+            xp.as_ptr(),
+            x_dtype as i32,
+            suhp.as_ptr(),
+            xhp.as_ptr(),
+            n as i32,
+            m as i32,
+            k as i32,
+            st.raw(),
+        ))?;
+        // the decode kernels as one launch when the layers share a plan and a width (Inkling-2-Mini's projections do:
+        // 6-bit mul1, plan (4, 4)): their blocks run together on the card; else one launch a layer, the same blocks
+        let uniform = grouped
+            && layers.iter().all(|w| w.plan().ok() == layers[0].plan().ok())
+            && layers.iter().all(|w| w.bits == layers[0].bits && w.codebook == layers[0].codebook);
+        if uniform {
+            let tp: Vec<*const core::ffi::c_void> = layers.iter().map(|w| w.trellis.ptr() as *const _).collect();
+            let (sk, wk) = layers[0].plan()?;
+            CudaError::check(ffi::gb_exl3_linear_grouped_pre(
+                xhp.as_ptr(),
+                tp.as_ptr(),
+                ns.as_ptr(),
+                svhp.as_ptr(),
+                biasp.as_ptr(),
+                yp.as_ptr(),
+                zp.as_ptr(),
+                n as i32,
+                m as i32,
+                k as i32,
+                layers[0].bits as i32,
+                codebook_code(layers[0].codebook),
+                sk as i32,
+                wk as i32,
+                y_dtype as i32,
+                st.raw(),
+            ))?;
+        } else {
+            for (i, w) in layers.iter().enumerate() {
+                let (off, bytes) = regions[i];
+                CudaError::check(ffi::gb_exl3_linear_ex_pre(
+                    w.trellis.ptr(),
+                    w.n as i32,
+                    w.svh.ptr(),
+                    biasp[i],
+                    yp[i],
+                    y_dtype as i32,
+                    m as i32,
+                    k as i32,
+                    w.n as i32,
+                    w.bits as i32,
+                    codebook_code(w.codebook),
+                    sks[i],
+                    wks[i],
+                    zp[i],
+                    ws.ptr_at(off),
+                    bytes,
+                    st.raw(),
+                ))?;
+            }
+        }
+        let cp: Vec<*const core::ffi::c_void> = zp.iter().map(|p| *p as *const _).collect();
+        CudaError::check(ffi::gb_exl3_rotate_out_sk_n(
+            cp.as_ptr(),
+            svhp.as_ptr(),
+            biasp.as_ptr(),
+            yp.as_ptr(),
+            ns.as_ptr(),
+            sks.as_ptr(),
+            n as i32,
+            m as i32,
+            y_dtype as i32,
+            st.raw(),
+        ))
+    }
+    #[cfg(gb_no_cuda)]
+    {
+        let _ = (xf_bytes, off, xp, suhp, xhp, zp, svhp, biasp, yp, ns, sks, wks, regions, st);
+        Err(CudaError(-1))
     }
 }
 

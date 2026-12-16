@@ -100,6 +100,15 @@ struct Split {
 }
 
 impl Backend for Split {
+    gb_engine::plain_hooks!(
+        set_prefill_row_limit,
+        step_budget,
+        graph_counters,
+        take_error,
+        prefix_store,
+        prefix_free_pages,
+        full_row
+    );
     fn vocab_size(&self) -> usize {
         self.inner.vocab_size()
     }
@@ -409,6 +418,15 @@ fn an_accept_vector_shorter_than_the_picks_is_ignored_and_one_above_one_is_clamp
     // a malformed score never panics and never changes the text
     struct Odd(MockBackend, usize);
     impl Backend for Odd {
+        gb_engine::plain_hooks!(
+            set_prefill_row_limit,
+            step_budget,
+            graph_counters,
+            take_error,
+            prefix_store,
+            prefix_free_pages,
+            full_row
+        );
         fn vocab_size(&self) -> usize {
             self.0.vocab_size()
         }

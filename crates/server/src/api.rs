@@ -3,21 +3,326 @@
 //! Requests are read as JSON and checked field by field. Unknown/output-changing unsupported fields are refused explicitly rather than
 //! silently changing the request; the documented bookkeeping fields remain accepted-and-ignored.
 
+use gb_sampling::penalty::{self, Penalties};
 use gb_sampling::Sampling;
 use serde_json::{json, Map, Value};
 
-/// Sampling defaults when a request leaves a field out: the model's `generation_config.json`.
+/// Sampling defaults when a request leaves a field out, in layers: the profile's per-mode defaults (`--sampling-defaults`,
+/// [`ModeDefaults`]) for a chat reply, then the model's `generation_config.json` (temperature, top_p, top_k), then the built-in values.
+/// Penalties are never read from `generation_config.json`: a pack's `repetition_penalty` there would silently change shipped replies.
 #[derive(Debug, Clone)]
 pub struct GenDefaults {
     pub temperature: f64,
     pub top_p: f64,
     pub top_k: usize,
+    /// The profile's per-mode defaults (`--sampling-defaults FILE`); `None` without the flag.
+    pub mode: Option<ModeDefaults>,
 }
 
 impl Default for GenDefaults {
     fn default() -> Self {
-        Self { temperature: 1.0, top_p: 0.95, top_k: 20 }
+        Self { temperature: 1.0, top_p: 0.95, top_k: 20, mode: None }
     }
+}
+
+/// The penalty values a reply gets for the penalty fields its request leaves out. Neutral by default (0, 0, 1).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PenaltyDefault {
+    pub presence: f64,
+    pub frequency: f64,
+    pub repetition: f64,
+}
+
+impl Default for PenaltyDefault {
+    fn default() -> Self {
+        Self { presence: 0.0, frequency: 0.0, repetition: 1.0 }
+    }
+}
+
+/// One reply mode's defaults from a profile's sampling defaults file: every field optional (`None`: the next layer decides).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ModeDefault {
+    pub temperature: Option<f64>,
+    pub top_p: Option<f64>,
+    /// As the card states it; served like a request's `top_k` (at most [`TOP_K_CAP`]).
+    pub top_k: Option<u64>,
+    pub min_p: Option<f64>,
+    pub presence: Option<f64>,
+    pub frequency: Option<f64>,
+    pub repetition: Option<f64>,
+}
+
+impl ModeDefault {
+    /// Whether this mode sets a penalty that changes logits (it needs a runtime that applies penalties).
+    pub fn has_penalty(&self) -> bool {
+        self.presence.is_some_and(|v| v != 0.0)
+            || self.frequency.is_some_and(|v| v != 0.0)
+            || self.repetition.is_some_and(|v| v != 1.0)
+    }
+}
+
+/// A profile's per-mode sampling defaults (`runtimes/<family>/<model>/config/sampling_defaults.json`, served with
+/// `--sampling-defaults`): what a model card recommends with thinking on and off. A chat reply that starts inside a reasoning block takes
+/// `thinking`, any other `non_thinking`; plain completions take neither. Schema `rexl3.sampling-defaults.v1`
+/// (runtimes/SCHEMA.md "Sampling defaults").
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModeDefaults {
+    pub thinking: ModeDefault,
+    pub non_thinking: ModeDefault,
+    /// Where the values come from: `{repo, revision, quote}` of the model card.
+    pub source: Value,
+}
+
+/// The schema id of a sampling defaults file.
+pub const SAMPLING_DEFAULTS_SCHEMA: &str = "rexl3.sampling-defaults.v1";
+const MODE_KEYS: [&str; 7] =
+    ["temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty", "repetition_penalty"];
+
+impl ModeDefaults {
+    /// Parse a sampling defaults file. Strict: an unknown key anywhere, a missing `schema`/`source`/mode object, a value of the wrong
+    /// type or out of the range a request may send is an error naming it.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let v: Value = serde_json::from_str(text).map_err(|e| format!("not JSON: {e}"))?;
+        let o = v.as_object().ok_or("must be a JSON object")?;
+        for k in o.keys() {
+            if !["schema", "source", "thinking", "non_thinking"].contains(&k.as_str()) {
+                return Err(format!("unknown key `{k}`"));
+            }
+        }
+        if o.get("schema").and_then(Value::as_str) != Some(SAMPLING_DEFAULTS_SCHEMA) {
+            return Err(format!("`schema` must be \"{SAMPLING_DEFAULTS_SCHEMA}\""));
+        }
+        let source = o.get("source").ok_or("`source` is required")?;
+        let so = source.as_object().ok_or("`source` must be an object")?;
+        for k in so.keys() {
+            if !["repo", "revision", "quote"].contains(&k.as_str()) {
+                return Err(format!("unknown key `source.{k}`"));
+            }
+        }
+        for k in ["repo", "revision", "quote"] {
+            if !so.get(k).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()) {
+                return Err(format!("`source.{k}` must be a non-empty string"));
+            }
+        }
+        let rev = so["revision"].as_str().unwrap_or("");
+        if rev.len() != 40 || !rev.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+            return Err("`source.revision` must be a full 40-character lowercase commit id".into());
+        }
+        let mode = |name: &str| -> Result<ModeDefault, String> {
+            let m =
+                o.get(name).ok_or_else(|| format!("`{name}` is required (an empty object leaves every field to the pack)"))?;
+            let m = m.as_object().ok_or_else(|| format!("`{name}` must be an object"))?;
+            let mut d = ModeDefault::default();
+            for (k, val) in m {
+                if !MODE_KEYS.contains(&k.as_str()) {
+                    return Err(format!("unknown key `{name}.{k}`"));
+                }
+                let x = val.as_f64().ok_or_else(|| format!("`{name}.{k}` must be a number"))?;
+                let at = |e: String| format!("`{name}.{k}`: {e}");
+                match k.as_str() {
+                    "temperature" if !(x.is_finite() && x >= 0.0) => return Err(at("must be finite and >= 0".into())),
+                    "top_p" | "min_p" if !(x.is_finite() && (0.0..=1.0).contains(&x)) => {
+                        return Err(at("must be in [0, 1]".into()))
+                    }
+                    "top_k" if !(x.fract() == 0.0 && x >= 1.0 && x <= u32::MAX as f64) => {
+                        return Err(at("must be a positive integer".into()))
+                    }
+                    "presence_penalty" | "frequency_penalty" => {
+                        penalty::check_additive(if k == "presence_penalty" { "presence_penalty" } else { "frequency_penalty" }, x)
+                            .map_err(|e| at(e.message))?
+                    }
+                    "repetition_penalty" => penalty::check_repetition(x).map_err(|e| at(e.message))?,
+                    _ => {}
+                }
+                match k.as_str() {
+                    "temperature" => d.temperature = Some(x),
+                    "top_p" => d.top_p = Some(x),
+                    "top_k" => d.top_k = Some(x as u64),
+                    "min_p" => d.min_p = Some(x),
+                    "presence_penalty" => d.presence = Some(x),
+                    "frequency_penalty" => d.frequency = Some(x),
+                    _ => d.repetition = Some(x),
+                }
+            }
+            Ok(d)
+        };
+        Ok(Self { thinking: mode("thinking")?, non_thinking: mode("non_thinking")?, source: source.clone() })
+    }
+
+    /// Read and parse `path` ([`ModeDefaults::parse`]); the error names the file.
+    pub fn from_file(path: &std::path::Path) -> Result<Self, String> {
+        let t = std::fs::read_to_string(path).map_err(|e| format!("--sampling-defaults {}: {e}", path.display()))?;
+        Self::parse(&t).map_err(|e| format!("--sampling-defaults {}: {e}", path.display()))
+    }
+
+    /// The defaults of a reply that starts in reasoning (`thinking`) or not.
+    pub fn for_reply(&self, thinking: bool) -> &ModeDefault {
+        if thinking {
+            &self.thinking
+        } else {
+            &self.non_thinking
+        }
+    }
+
+    /// Whether either mode sets a penalty that changes logits.
+    pub fn has_penalty(&self) -> bool {
+        self.thinking.has_penalty() || self.non_thinking.has_penalty()
+    }
+}
+
+/// The temperature, top_p, top_k and min_p a request sent (`None`: left out, so a default fills it). `top_k` is already in the served
+/// form (0 or -1 mean [`TOP_K_CAP`], larger values are capped at it).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SamplingFields {
+    pub temperature: Option<f64>,
+    pub top_p: Option<f64>,
+    pub top_k: Option<usize>,
+    pub min_p: Option<f64>,
+}
+
+/// `top_k` as served: 0 (or below) means no cutoff, which is [`TOP_K_CAP`] candidates; larger values are capped at it.
+fn served_top_k(k: i64) -> usize {
+    if k <= 0 {
+        TOP_K_CAP
+    } else {
+        (k as usize).min(TOP_K_CAP)
+    }
+}
+
+impl GenDefaults {
+    /// These defaults with a profile's per-mode defaults.
+    pub fn with_mode(mut self, mode: Option<ModeDefaults>) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    fn mode_for(&self, reply: Option<bool>) -> Option<&ModeDefault> {
+        Some(self.mode.as_ref()?.for_reply(reply?))
+    }
+
+    /// The sampling a reply runs with: the request's fields, then (for a chat reply, `reply = Some(starts_in_reasoning)`) the profile's
+    /// defaults for that mode, then `generation_config.json`, then the built-in values. Plain completions pass `None`.
+    pub fn sampling(&self, f: &SamplingFields, seed: u64, reply: Option<bool>) -> Result<Sampling, ApiError> {
+        let m = self.mode_for(reply).copied().unwrap_or_default();
+        let s = Sampling {
+            seed,
+            temperature: f.temperature.or(m.temperature).unwrap_or(self.temperature),
+            top_p: f.top_p.or(m.top_p).unwrap_or(self.top_p),
+            top_k: f.top_k.or(m.top_k.map(|k| served_top_k(k.min(i64::MAX as u64) as i64))).unwrap_or(self.top_k),
+            min_p: f.min_p.or(m.min_p).unwrap_or(0.0),
+        };
+        s.validate().map_err(|e| ApiError::bad(e.to_string()))?;
+        Ok(s)
+    }
+
+    /// The penalty values for the penalty fields a reply's request leaves out: the profile's for a chat reply's mode, else neutral.
+    pub fn penalty_default(&self, reply: Option<bool>) -> PenaltyDefault {
+        let n = PenaltyDefault::default();
+        match self.mode_for(reply) {
+            Some(m) => PenaltyDefault {
+                presence: m.presence.unwrap_or(n.presence),
+                frequency: m.frequency.unwrap_or(n.frequency),
+                repetition: m.repetition.unwrap_or(n.repetition),
+            },
+            None => n,
+        }
+    }
+
+    /// What a request that sends no sampling field gets, per reply kind (`/v1/models` `sampling_defaults`): `thinking` and
+    /// `non_thinking` chat replies, and plain `completions`; with the profile file's `source` (null without one).
+    pub fn effective(&self) -> Value {
+        let one = |reply: Option<bool>| {
+            let s = self.sampling(&SamplingFields::default(), 0, reply).ok();
+            let p = self.penalty_default(reply);
+            json!({
+                "temperature": s.as_ref().map(|s| s.temperature), "top_p": s.as_ref().map(|s| s.top_p),
+                "top_k": s.as_ref().map(|s| s.top_k), "min_p": s.as_ref().map(|s| s.min_p),
+                "presence_penalty": p.presence, "frequency_penalty": p.frequency, "repetition_penalty": p.repetition,
+            })
+        };
+        json!({
+            "thinking": one(Some(true)),
+            "non_thinking": one(Some(false)),
+            "completions": one(None),
+            "source": self.mode.as_ref().map_or(Value::Null, |m| m.source.clone()),
+        })
+    }
+}
+
+/// The penalty fields of a request as sent (`None`: left out, so a default fills it), already range-checked (sampling penalties,
+/// `gb_sampling::penalty`; docs/REQUEST_CONTRACT.md "Sampling penalties").
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PenaltyFields {
+    pub presence: Option<f64>,
+    pub frequency: Option<f64>,
+    pub repetition: Option<f64>,
+    /// `(token id, bias)`, every bias in [-100, 100].
+    pub logit_bias: Vec<(u32, f32)>,
+}
+
+impl PenaltyFields {
+    /// The penalties a reply runs with: the request's fields, `d` for those it left out. `None` when they are neutral (0, 0, 1, no
+    /// bias): the reply then takes exactly the path of a request without them.
+    pub fn resolve(&self, d: PenaltyDefault) -> Result<Option<Penalties>, ApiError> {
+        let presence = self.presence.unwrap_or(d.presence);
+        let frequency = self.frequency.unwrap_or(d.frequency);
+        let repetition = self.repetition.unwrap_or(d.repetition);
+        // a profile default is checked like a request value (a bad one refuses the request rather than being applied)
+        penalty::check_additive("presence_penalty", presence).map_err(penalty_error)?;
+        penalty::check_additive("frequency_penalty", frequency).map_err(penalty_error)?;
+        penalty::check_repetition(repetition).map_err(penalty_error)?;
+        let p = Penalties::new(presence as f32, frequency as f32, repetition as f32, self.logit_bias.clone())
+            .map_err(penalty_error)?;
+        Ok((!p.is_neutral()).then_some(p))
+    }
+}
+
+fn penalty_error(e: penalty::PenaltyError) -> ApiError {
+    crate::field_policy::bad(e.field, e.message)
+}
+
+/// Parse the penalty fields: numbers in range (presence and frequency -2 to 2, repetition above 0 up to 2; refused by name otherwise),
+/// and `logit_bias` as an object of token id strings to numbers in [-100, 100].
+fn parse_penalties(body: &Value) -> Result<PenaltyFields, ApiError> {
+    let field =
+        |k: &'static str| -> Result<Option<f64>, ApiError> { num(body, k).map_err(|e| crate::field_policy::bad(k, e.message)) };
+    let presence = field("presence_penalty")?;
+    let frequency = field("frequency_penalty")?;
+    let repetition = field("repetition_penalty")?;
+    if let Some(v) = presence {
+        penalty::check_additive("presence_penalty", v).map_err(penalty_error)?;
+    }
+    if let Some(v) = frequency {
+        penalty::check_additive("frequency_penalty", v).map_err(penalty_error)?;
+    }
+    if let Some(v) = repetition {
+        penalty::check_repetition(v).map_err(penalty_error)?;
+    }
+    let mut logit_bias = Vec::new();
+    match body.get("logit_bias") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(m)) => {
+            if m.len() > penalty::MAX_LOGIT_BIAS {
+                return Err(crate::field_policy::bad(
+                    "logit_bias",
+                    format!("logit_bias takes at most {} tokens, got {}", penalty::MAX_LOGIT_BIAS, m.len()),
+                ));
+            }
+            for (k, v) in m {
+                let id: u32 =
+                    k.parse().ok().filter(|_| k.bytes().all(|b| b.is_ascii_digit())).ok_or_else(|| {
+                        crate::field_policy::bad("logit_bias", format!("logit_bias key `{k}` is not a token id"))
+                    })?;
+                let b = v.as_f64().ok_or_else(|| {
+                    crate::field_policy::bad("logit_bias", format!("logit_bias for token {id} must be a number"))
+                })?;
+                penalty::check_bias(id, b).map_err(penalty_error)?;
+                logit_bias.push((id, b as f32));
+            }
+        }
+        Some(_) => return Err(crate::field_policy::bad("logit_bias", "logit_bias must be an object of token ids to numbers")),
+    }
+    Ok(PenaltyFields { presence, frequency, repetition, logit_bias })
 }
 
 impl GenDefaults {
@@ -40,13 +345,18 @@ impl GenDefaults {
 pub const MAX_STOP_STRINGS: usize = 16;
 pub const MAX_STOP_BYTES: usize = 1024;
 
-/// `top_k` of 0 or -1 means "no cutoff" in the OpenAI-style APIs. The engine's candidate window is bounded, so such a
-/// request gets this many candidates (top_p and min_p still apply inside it).
+/// The most candidates a row samples from. `top_k` of 0 or -1 means "no cutoff" in the OpenAI-style APIs and any larger value
+/// is served as this cap: the engine's candidate window is bounded, so an exact larger `top_k` would need the full row on every
+/// step (top_p and min_p still apply inside it). Other negative values are refused. Documented in docs/REQUEST_CONTRACT.md.
 pub const TOP_K_CAP: usize = 56;
 
 #[derive(Debug, Clone)]
 pub struct Params {
+    /// The sampling the reply runs with. [`parse_params`] fills what the request left out from `generation_config.json` and the
+    /// built-in values; a chat reply re-resolves it once its mode is known ([`Params::for_reply`]).
     pub sampling: Sampling,
+    /// temperature, top_p, top_k and min_p as sent ([`GenDefaults::sampling`] adds the defaults).
+    pub fields: SamplingFields,
     pub max_tokens: Option<usize>,
     pub stop: Vec<String>,
     pub stream: bool,
@@ -64,6 +374,9 @@ pub struct Params {
     /// tokens `0..i`), and samples nothing. The correctness oracle's readout: it is the model's own head, not the sampler's
     /// candidates.
     pub prompt_logprobs: usize,
+    /// `presence_penalty`, `frequency_penalty`, `repetition_penalty`, `logit_bias` as sent ([`PenaltyFields::resolve`] adds the
+    /// defaults).
+    pub penalties: PenaltyFields,
 }
 
 /// OpenAI's ceiling for `logprobs`/`prompt_logprobs`/`top_logprobs`, and this server's.
@@ -167,14 +480,6 @@ fn num(body: &Value, key: &str) -> Result<Option<f64>, ApiError> {
     }
 }
 
-fn zero_or_absent(body: &Value, key: &str) -> Result<(), ApiError> {
-    match num(body, key)? {
-        None => Ok(()),
-        Some(0.0) => Ok(()),
-        Some(_) => Err(ApiError::bad(format!("{key} is not supported by this server"))),
-    }
-}
-
 /// Read the sampling and delivery options common to chat and plain completions.
 pub fn parse_params(body: &Value, d: &GenDefaults) -> Result<Params, ApiError> {
     let names: Vec<String> = crate::reasoning_controls::TOP_LEVEL_FIELDS.iter().map(|s| s.to_string()).collect();
@@ -193,32 +498,37 @@ pub fn parse_params_with(body: &Value, d: &GenDefaults, reasoning: &[String]) ->
         Some(v) if v.as_u64().is_some_and(|n| n > 1) => return Err(ApiError::bad("n > 1 is not supported by this server")),
         Some(_) => return Err(ApiError::bad("n must be 1 (this server answers one choice per request)")),
     }
-    if matches!(body.get("logit_bias"), Some(Value::Object(m)) if !m.is_empty()) {
-        return Err(ApiError::bad("logit_bias is not supported by this server"));
-    }
-    for k in ["presence_penalty", "frequency_penalty"] {
-        zero_or_absent(body, k)?;
-    }
-    if let Some(r) = num(body, "repetition_penalty")? {
-        if r != 1.0 {
-            return Err(ApiError::bad("repetition_penalty is not supported by this server"));
-        }
-    }
-    let temperature = num(body, "temperature")?.unwrap_or(d.temperature);
-    let top_p = num(body, "top_p")?.unwrap_or(d.top_p);
-    let min_p = num(body, "min_p")?.unwrap_or(0.0);
+    let penalties = parse_penalties(body)?;
     let top_k = match num(body, "top_k")? {
-        None => d.top_k,
+        None => None,
         Some(k) if k.fract() != 0.0 => return Err(crate::field_policy::bad("top_k", "top_k must be an integer")),
-        Some(k) if k <= 0.0 => TOP_K_CAP,
-        Some(k) => (k as usize).min(TOP_K_CAP),
+        // 0 and -1 are the two "no cutoff" spellings (OpenAI-style and vLLM); any other negative is a client error (D200)
+        Some(k) if k == 0.0 || k == -1.0 => Some(TOP_K_CAP),
+        Some(k) if k < 0.0 => {
+            return Err(crate::field_policy::bad(
+                "top_k",
+                format!("top_k must be -1, 0 or a positive integer (served up to {TOP_K_CAP})"),
+            ))
+        }
+        Some(k) => Some((k as usize).min(TOP_K_CAP)),
     };
+    let fields =
+        SamplingFields { temperature: num(body, "temperature")?, top_p: num(body, "top_p")?, top_k, min_p: num(body, "min_p")? };
     let seed = match body.get("seed") {
         None | Some(Value::Null) => None,
         Some(v) => Some(v.as_u64().ok_or_else(|| ApiError::bad("seed must be a non-negative integer"))? & ((1u64 << 63) - 1)),
     };
-    let sampling = Sampling { seed: seed.unwrap_or(0), temperature, top_k, top_p, min_p };
-    sampling.validate().map_err(|e| ApiError::bad(e.to_string()))?;
+    // the request's own values are checked here, whatever defaults later fill the rest
+    Sampling {
+        seed: 0,
+        temperature: fields.temperature.unwrap_or(0.0),
+        top_k: 1,
+        top_p: fields.top_p.unwrap_or(1.0),
+        min_p: fields.min_p.unwrap_or(0.0),
+    }
+    .validate()
+    .map_err(|e| ApiError::bad(e.to_string()))?;
+    let sampling = d.sampling(&fields, seed.unwrap_or(0), None)?;
     // Validate both aliases even if one wins. Huge integral counts are clipped later to the actual context room.
     let count = |k: &'static str| -> Result<Option<usize>, ApiError> {
         match num(body, k)? {
@@ -252,18 +562,36 @@ pub fn parse_params_with(body: &Value, d: &GenDefaults, reasoning: &[String]) ->
     let return_token_ids = crate::field_policy::boolean(body, "return_token_ids", false)?;
     let draft = crate::field_policy::boolean(body, "draft", true)?;
     let prefix_cache = crate::field_policy::boolean(body, "prefix_cache", true)?;
-    // `prompt_logprobs` is the oracle readout; `top_logprobs` and `logprobs` name the same k for OpenAI clients that set them
-    // together (`logprobs: true` alone means k = 1). The sampler-side logprobs of GENERATED tokens are not served.
+    // `prompt_logprobs` is the oracle readout (a teacher-forced pass over the prompt). `logprobs` and `top_logprobs` are the OpenAI
+    // names for the log-probabilities of GENERATED tokens, which are not served: alone, a non-neutral value is refused by name (it
+    // must not turn a completion into a readout that generates nothing); beside an explicit `prompt_logprobs` they are tolerated.
     let k_of = |v: &Value| -> Option<usize> {
         match v {
             Value::Bool(true) => Some(1),
-            Value::Bool(false) | Value::Null => None,
+            Value::Bool(false) | Value::Null => Some(0),
             Value::Number(n) => n.as_u64().filter(|&k| (k as usize) <= MAX_PROMPT_LOGPROBS).map(|k| k as usize),
             _ => None,
         }
     };
+    let mut generated = None;
+    for field in ["logprobs", "top_logprobs"] {
+        if let Some(v) = crate::field_policy::non_null(body, field) {
+            match k_of(v) {
+                Some(0) => {}
+                Some(_) => generated = generated.or(Some(field)),
+                None => {
+                    return Err(crate::field_policy::bad(
+                        field,
+                        format!("{field} must be a boolean or an integer from 0 to {MAX_PROMPT_LOGPROBS}"),
+                    ))
+                }
+            }
+        }
+    }
     let prompt_logprobs = match crate::field_policy::non_null(body, "prompt_logprobs") {
-        Some(v) => match k_of(v) {
+        // `false` is neutral for `logprobs` / `top_logprobs` above, but `prompt_logprobs` takes a count (`true` = 1) and keeps
+        // refusing `false`, as it did before and as docs/user/api/chat-completions.md says
+        Some(v) => match k_of(v).filter(|_| !matches!(v, Value::Bool(false))) {
             Some(k) => k,
             None => {
                 return Err(crate::field_policy::bad(
@@ -272,21 +600,22 @@ pub fn parse_params_with(body: &Value, d: &GenDefaults, reasoning: &[String]) ->
                 ))
             }
         },
-        None => match crate::field_policy::non_null(body, "top_logprobs") {
-            Some(v) => match k_of(v) {
-                Some(k) => k,
-                None => {
-                    return Err(crate::field_policy::bad(
-                        "top_logprobs",
-                        format!("top_logprobs must be an integer from 0 to {MAX_PROMPT_LOGPROBS}"),
-                    ))
-                }
-            },
-            None => crate::field_policy::non_null(body, "logprobs").and_then(k_of).unwrap_or(0),
-        },
+        None => {
+            if let Some(field) = generated {
+                return Err(crate::field_policy::bad(
+                    field,
+                    format!(
+                        "{field}: log-probabilities of generated tokens are not supported by this server; /v1/completions serves \
+                         a teacher-forced readout of the prompt as prompt_logprobs (an integer from 0 to {MAX_PROMPT_LOGPROBS})"
+                    ),
+                ));
+            }
+            0
+        }
     };
     Ok(Params {
         sampling,
+        fields,
         max_tokens,
         stop,
         stream,
@@ -297,7 +626,17 @@ pub fn parse_params_with(body: &Value, d: &GenDefaults, reasoning: &[String]) ->
         draft,
         prefix_cache,
         prompt_logprobs,
+        penalties,
     })
+}
+
+impl Params {
+    /// Re-resolve the sampling for a chat reply whose mode is now known (`thinking`: it starts inside a reasoning block): the profile's
+    /// defaults for that mode fill what the request left out ([`GenDefaults::sampling`]). The seed is kept.
+    pub fn for_reply(&mut self, d: &GenDefaults, thinking: bool) -> Result<(), ApiError> {
+        self.sampling = d.sampling(&self.fields, self.sampling.seed, Some(thinking))?;
+        Ok(())
+    }
 }
 
 /// The kwargs of a chat request under the server's original policy (`reasoning_caps::ReasoningCapabilities::legacy` with the default
@@ -500,32 +839,207 @@ mod tool_choice_tests {
 }
 
 /// Draft trees (docs/TREE_DRAFTING.md, "Sampler state that depends on the path"): every row of a verify window is sampled with the keyed
-/// sampler at its own absolute position, from its own logits, so siblings share the draw of their depth and nothing the sampler reads
-/// differs between a chain and a tree. Any sampling feature whose result depends on the tokens generated so far (penalties over the
-/// history, logit bias by history, a grammar state) would make a node's sample depend on its OWN path, which the engine does not carry
-/// per node: those requests are refused here, so none can reach a tree. Whoever supports one must give each tree node its path's history
-/// (or send such a request down a chain with no tree) and replace this test.
+/// sampler at its own absolute position, from its own logits, so siblings share the draw of their depth. Sampling penalties read the
+/// tokens generated so far, so a node's penalised sample depends on its OWN root path: the engine gives each node exactly that path's
+/// history (`constraint::walk_with`; proven by `gb_engine`'s `penalised_tree_rounds_equal_serial_decoding` in `tests/tree_rounds.rs` and by
+/// `penalised_drafted_replies_equal_serial_replies` in `tests/penalties.rs`). Penalties that can raise a token are accepted: such a row
+/// is always recomputed from the backend's full logits row, so a node is sampled exactly whatever lies outside the candidate cut. What
+/// stays refused is anything out of range.
 #[cfg(test)]
 mod tree_safety_tests {
     use super::*;
 
     #[test]
-    fn requests_whose_sampling_depends_on_the_generated_history_are_refused() {
+    fn penalties_out_of_range_are_refused_by_name() {
         let d = GenDefaults::default();
         for (field, value) in [
-            ("logit_bias", json!({"1234": 5})),
-            ("presence_penalty", json!(0.5)),
-            ("frequency_penalty", json!(0.5)),
-            ("repetition_penalty", json!(1.1)),
+            ("logit_bias", json!({"1234": 100.5})),
+            ("logit_bias", json!({"1234": -100.5})),
+            ("logit_bias", json!({"x": -1})),
+            ("logit_bias", json!({"-3": -1})),
+            ("logit_bias", json!({"7": "low"})),
+            ("logit_bias", json!([1, 2])),
+            ("presence_penalty", json!(-2.5)),
+            ("presence_penalty", json!(2.5)),
+            ("frequency_penalty", json!(-2.01)),
+            ("frequency_penalty", json!("high")),
+            ("repetition_penalty", json!(0)),
+            ("repetition_penalty", json!(-1)),
+            ("repetition_penalty", json!(1e-60)),
+            ("repetition_penalty", json!(2.01)),
         ] {
             let e = parse_params(&json!({ field: value }), &d).unwrap_err();
+            assert_eq!(e.param.as_deref(), Some(field), "{field} {value}: {}", e.message);
             assert!(e.message.contains(field), "{field}: {}", e.message);
         }
-        // neutral values are accepted (they change nothing)
-        assert!(parse_params(
-            &json!({"presence_penalty": 0, "frequency_penalty": 0.0, "repetition_penalty": 1.0, "logit_bias": {}}),
-            &d
+        let many: Map<String, Value> = (0..=penalty::MAX_LOGIT_BIAS).map(|i| (i.to_string(), json!(-1))).collect();
+        assert!(parse_params(&json!({ "logit_bias": many }), &d).is_err());
+        // values that raise a token are accepted (the engine reads the full row for them)
+        let raising = parse_params(
+            &json!({"presence_penalty": -1.5, "frequency_penalty": -2, "repetition_penalty": 0.5, "logit_bias": {"7": 100}}),
+            &d,
         )
-        .is_ok());
+        .unwrap();
+        let got = raising.penalties.resolve(PenaltyDefault::default()).unwrap().unwrap();
+        assert!(!got.lowers_only(), "{got:?}");
+    }
+
+    #[test]
+    fn neutral_values_resolve_to_no_penalties_and_the_rest_to_vllm_values() {
+        let d = GenDefaults::default();
+        let neutral = parse_params(
+            &json!({"presence_penalty": 0, "frequency_penalty": 0.0, "repetition_penalty": 1.0, "logit_bias": {"5": 0}}),
+            &d,
+        )
+        .unwrap();
+        assert_eq!(neutral.penalties.resolve(PenaltyDefault::default()).unwrap(), None);
+        assert_eq!(parse_params(&json!({}), &d).unwrap().penalties.resolve(PenaltyDefault::default()).unwrap(), None);
+        let p = parse_params(
+            &json!({"presence_penalty": 1.5, "frequency_penalty": 0.25, "repetition_penalty": 1.05, "logit_bias": {"9": -100, "3": -1.5}}),
+            &d,
+        )
+        .unwrap();
+        let got = p.penalties.resolve(PenaltyDefault::default()).unwrap().unwrap();
+        assert_eq!(got, Penalties { presence: 1.5, frequency: 0.25, repetition: 1.05, logit_bias: vec![(3, -1.5), (9, -100.0)] });
+    }
+
+    fn file(thinking: Value, non_thinking: Value) -> String {
+        json!({
+            "schema": SAMPLING_DEFAULTS_SCHEMA,
+            "source": {"repo": "Qwen/Qwen4-35B-A3B", "revision": "c06f0c19d9411aba77f8d5948f69ae825c7161cb", "quote": "card line"},
+            "thinking": thinking, "non_thinking": non_thinking,
+        })
+        .to_string()
+    }
+
+    fn card() -> GenDefaults {
+        let m = ModeDefaults::parse(&file(
+            json!({"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 0.0, "repetition_penalty": 1.05}),
+            json!({"temperature": 0.7, "top_p": 0.8, "top_k": 100, "min_p": 0.0, "presence_penalty": 1.5}),
+        ))
+        .unwrap();
+        // the pack: temperature 0.9, top_p 0.9, top_k 30
+        GenDefaults { temperature: 0.9, top_p: 0.9, top_k: 30, mode: Some(m) }
+    }
+
+    /// Each layer decides exactly where the layer above it is silent: request, then the profile's mode, then the pack, then built-in.
+    #[test]
+    fn a_profile_default_fills_only_the_fields_a_request_leaves_out() {
+        // mutation: give the profile precedence over the request, or skip the profile layer, in `GenDefaults::sampling`
+        let d = card();
+        let mut p = parse_params(&json!({}), &d).unwrap();
+        // before the mode is known (and for plain completions): the pack and built-in values
+        assert_eq!((p.sampling.temperature, p.sampling.top_p, p.sampling.top_k, p.sampling.min_p), (0.9, 0.9, 30, 0.0));
+        p.for_reply(&d, false).unwrap();
+        // the card's top_k 100 is served like a request's 100: capped at TOP_K_CAP
+        assert_eq!((p.sampling.temperature, p.sampling.top_p, p.sampling.top_k), (0.7, 0.8, TOP_K_CAP));
+        p.for_reply(&d, true).unwrap();
+        assert_eq!((p.sampling.temperature, p.sampling.top_p, p.sampling.top_k), (1.0, 0.95, 20));
+        // the request's own values win, an explicit 0 included
+        let mut p = parse_params(&json!({"temperature": 0, "top_p": 1.0, "top_k": 5, "min_p": 0.1, "seed": 3}), &d).unwrap();
+        p.for_reply(&d, false).unwrap();
+        assert_eq!(
+            (p.sampling.temperature, p.sampling.top_p, p.sampling.top_k, p.sampling.min_p, p.sampling.seed),
+            (0.0, 1.0, 5, 0.1, 3)
+        );
+        // penalties: the mode's default where the request is silent, an explicit neutral value beats it, completions take none
+        let silent = parse_params(&json!({}), &d).unwrap().penalties;
+        assert_eq!(silent.resolve(d.penalty_default(Some(false))).unwrap().map(|p| p.presence), Some(1.5));
+        assert_eq!(silent.resolve(d.penalty_default(Some(true))).unwrap().map(|p| p.repetition), Some(1.05));
+        assert_eq!(silent.resolve(d.penalty_default(None)).unwrap(), None, "plain completions take no profile default");
+        let explicit = parse_params(&json!({"presence_penalty": 0}), &d).unwrap().penalties;
+        assert_eq!(explicit.resolve(d.penalty_default(Some(false))).unwrap(), None, "an explicit 0 beats the default");
+        // without a profile file: the pack, then built-in, whatever the mode
+        let pack = GenDefaults { mode: None, ..card() };
+        let mut p = parse_params(&json!({}), &pack).unwrap();
+        p.for_reply(&pack, false).unwrap();
+        assert_eq!((p.sampling.temperature, p.sampling.top_p, p.sampling.top_k), (0.9, 0.9, 30));
+        assert_eq!(pack.penalty_default(Some(false)), PenaltyDefault::default());
+        // a request value out of range is refused whatever the defaults
+        assert!(parse_params(&json!({"top_p": 1.5}), &d).is_err());
+        // a default out of range is refused like a request value, never applied
+        assert!(silent.resolve(PenaltyDefault { presence: -2.5, ..Default::default() }).is_err());
+    }
+
+    /// Every sampling defaults file a runtime entry ships parses under the rules `--sampling-defaults` applies.
+    #[test]
+    fn every_shipped_sampling_defaults_file_parses() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtimes");
+        let mut n = 0;
+        for family in std::fs::read_dir(&root).unwrap().flatten() {
+            let Ok(models) = std::fs::read_dir(family.path()) else { continue };
+            for model in models.flatten() {
+                let f = model.path().join("config/sampling_defaults.json");
+                if f.is_file() {
+                    n += 1;
+                    let m = ModeDefaults::from_file(&f).unwrap_or_else(|e| panic!("{e}"));
+                    assert!(m.source["repo"].as_str().is_some_and(|r| r.contains('/')), "{}", f.display());
+                }
+            }
+        }
+        assert!(n >= 1, "no sampling defaults file found under {}", root.display());
+    }
+
+    /// The file is strict: unknown keys, missing parts, wrong types and out-of-range values are refused by name.
+    #[test]
+    fn a_sampling_defaults_file_is_parsed_strictly() {
+        // mutation: drop the unknown-key check, the revision check or a range check in `ModeDefaults::parse`
+        assert!(ModeDefaults::parse(&file(json!({}), json!({}))).is_ok());
+        let m = ModeDefaults::parse(&file(json!({}), json!({"presence_penalty": 1.5}))).unwrap();
+        assert!(m.has_penalty() && m.non_thinking.has_penalty() && !m.thinking.has_penalty());
+        assert!(!ModeDefaults::parse(&file(json!({"presence_penalty": 0, "repetition_penalty": 1}), json!({})))
+            .unwrap()
+            .has_penalty());
+        let refused = |thinking: Value, non: Value, needle: &str| {
+            let e = ModeDefaults::parse(&file(thinking, non)).unwrap_err();
+            assert!(e.contains(needle), "{needle}: {e}");
+        };
+        refused(json!({"temprature": 1.0}), json!({}), "unknown key `thinking.temprature`");
+        refused(json!({}), json!({"top_p": 1.2}), "non_thinking.top_p");
+        refused(json!({}), json!({"min_p": -0.1}), "non_thinking.min_p");
+        refused(json!({}), json!({"temperature": -1}), "non_thinking.temperature");
+        refused(json!({}), json!({"top_k": 2.5}), "non_thinking.top_k");
+        refused(json!({}), json!({"top_k": 0}), "non_thinking.top_k");
+        refused(json!({}), json!({"presence_penalty": 2.5}), "non_thinking.presence_penalty");
+        refused(json!({"repetition_penalty": 0}), json!({}), "thinking.repetition_penalty");
+        refused(json!({}), json!({"temperature": "0.7"}), "must be a number");
+        let mut v: Value = serde_json::from_str(&file(json!({}), json!({}))).unwrap();
+        v["extra"] = json!(1);
+        assert!(ModeDefaults::parse(&v.to_string()).unwrap_err().contains("unknown key `extra`"));
+        for (k, bad) in [("schema", json!("v2")), ("source", json!("Qwen")), ("thinking", json!(null))] {
+            let mut v: Value = serde_json::from_str(&file(json!({}), json!({}))).unwrap();
+            v[k] = bad;
+            assert!(ModeDefaults::parse(&v.to_string()).is_err(), "{k}");
+        }
+        let mut v: Value = serde_json::from_str(&file(json!({}), json!({}))).unwrap();
+        v["source"]["revision"] = json!("main");
+        assert!(ModeDefaults::parse(&v.to_string()).unwrap_err().contains("source.revision"));
+        let mut v: Value = serde_json::from_str(&file(json!({}), json!({}))).unwrap();
+        v.as_object_mut().unwrap().remove("non_thinking");
+        assert!(ModeDefaults::parse(&v.to_string()).unwrap_err().contains("`non_thinking` is required"));
+    }
+}
+
+#[cfg(test)]
+mod top_k_tests {
+    use super::*;
+
+    /// D200: `top_k` keeps an explicit cap of [`TOP_K_CAP`]; `0` and `-1` mean no cutoff (served as the cap), larger values are
+    /// served as the cap, and any other negative value is refused by name.
+    #[test]
+    fn top_k_is_capped_and_only_minus_one_and_zero_mean_no_cutoff() {
+        let d = GenDefaults::default();
+        let k = |v: Value| parse_params(&json!({ "top_k": v }), &d).map(|p| p.sampling.top_k);
+        assert_eq!(k(json!(0)).unwrap(), TOP_K_CAP);
+        assert_eq!(k(json!(-1)).unwrap(), TOP_K_CAP);
+        assert_eq!(k(json!(-1.0)).unwrap(), TOP_K_CAP);
+        assert_eq!(k(json!(1)).unwrap(), 1);
+        assert_eq!(k(json!(TOP_K_CAP)).unwrap(), TOP_K_CAP);
+        assert_eq!(k(json!(100)).unwrap(), TOP_K_CAP);
+        for bad in [json!(-2), json!(-100), json!(-1.5), json!(2.5)] {
+            let e = k(bad.clone()).unwrap_err();
+            assert_eq!(e.param.as_deref(), Some("top_k"), "{bad}: {}", e.message);
+        }
+        assert_eq!(k(Value::Null).unwrap(), d.top_k, "null is the default");
     }
 }

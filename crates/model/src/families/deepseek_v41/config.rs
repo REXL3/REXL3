@@ -158,6 +158,9 @@ pub struct MoeConfig {
     pub swiglu_limit: f64,
 }
 
+/// The `compress_ratios` values the engine implements: 0 (no compressed entries), and the two rates the KV layout prices.
+pub const SUPPORTED_COMPRESS_RATIOS: [u32; 3] = [0, 1, 2];
+
 /// The compressed KV a layer with a non-zero `compress_ratio` caches.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CompressConfig {
@@ -467,6 +470,13 @@ impl DeepseekV41Config {
             return Err(format!(
                 "config.json: `{tp}compress_ratios` has {} entries but `num_hidden_layers` + `num_nextn_predict_layers` is {mtp_total}",
                 compress.ratios.len()
+            ));
+        }
+        // The KV layout prices a compressed class for ratios 1 and 2 only (`memory.rs`), and 0 means no compressed entries.
+        // Any other ratio would be left out of the memory plan, so it is refused here.
+        if let Some((l, &r)) = compress.ratios.iter().enumerate().find(|(_, &r)| !SUPPORTED_COMPRESS_RATIOS.contains(&r)) {
+            return Err(format!(
+                "config.json: `{tp}compress_ratios[{l}]` is {r}, this engine implements ratios {SUPPORTED_COMPRESS_RATIOS:?} (0: the layer caches no compressed entries)"
             ));
         }
         for &l in &compress.source_layer_ids {
@@ -790,6 +800,15 @@ mod tests {
     }
 
     #[test]
+    fn the_pack_config_uses_only_the_supported_compress_ratios() {
+        let c = real();
+        assert!(c.compress.ratios.iter().all(|r| SUPPORTED_COMPRESS_RATIOS.contains(r)), "{:?}", c.compress.ratios);
+        // every ratio the layout prices is one the parser accepts, and the other way round
+        let priced: Vec<u32> = SUPPORTED_COMPRESS_RATIOS.iter().copied().filter(|&r| r > 0).collect();
+        assert_eq!(priced, vec![1, 2]);
+    }
+
+    #[test]
     fn a_config_that_contradicts_itself_is_refused_by_name() {
         let bad = |edit: &dyn Fn(&mut Value), needle: &str| {
             let mut j = json();
@@ -804,6 +823,14 @@ mod tests {
             },
             "compress_ratios",
         );
+        // a ratio the KV layout does not price (REXL3/REXL3#157): refused with the entry and the supported values, on a
+        // trunk layer and on a NextN layer alike
+        bad(
+            &|t| t["compress_ratios"][2] = serde_json::json!(4),
+            "compress_ratios[2]` is 4, this engine implements ratios [0, 1, 2]",
+        );
+        bad(&|t| t["compress_ratios"][20] = serde_json::json!(3), "compress_ratios[20]` is 3");
+        bad(&|t| t["compress_ratios"][42] = serde_json::json!(8), "compress_ratios[42]` is 8");
         bad(&|t| t["kv_source_layer_ids"] = serde_json::json!([2, 8, 14, 40]), "kv_source_layer_ids");
         bad(&|t| t["index_source_layer_ids"] = serde_json::json!([2, 40]), "index_source_layer_ids");
         bad(&|t| t["candidate_source_layer_id"] = serde_json::json!(40), "candidate_source_layer_id");

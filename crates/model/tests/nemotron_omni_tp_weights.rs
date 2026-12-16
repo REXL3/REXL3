@@ -858,8 +858,13 @@ fn a_tp_rank_is_charged_only_its_weights_and_the_plan_admits_more_slots() {
     let rank1 = resident_weight_bytes_tp(&plan, cfg.experts, &ShardPlan::for_config(rank(1), &cfg), &fam, &o);
     assert!(rank0 < single && rank1 < single);
     let slots = |weights: u64| {
-        let inp =
-            PlanInputs { cuda_free: host.free, host: Some(&host), weight_bytes: weights, model_max_context: cfg.max_context };
+        let inp = PlanInputs {
+            integrated: true,
+            cuda_free: host.free,
+            host: Some(&host),
+            weight_bytes: weights,
+            model_max_context: cfg.max_context,
+        };
         plan_serving_with(&fam, &o, &inp, 0).unwrap().slots
     };
     let (s1, s0, s1r) = (slots(single), slots(rank0), slots(rank1));
@@ -928,7 +933,13 @@ fn group_row(cfg: &OmniConfig, plan: &LayerPlan, ranks: usize, avail: u64) -> Gr
     o.drafting = true;
     let weights = resident_weight_bytes_group(plan, cfg.experts, &shards, &fam, &o);
     let host = MemInfo { total: 121 << 30, free: avail, available: avail, cached: 0 };
-    let inp = PlanInputs { cuda_free: host.free, host: Some(&host), weight_bytes: weights, model_max_context: cfg.max_context };
+    let inp = PlanInputs {
+        integrated: true,
+        cuda_free: host.free,
+        host: Some(&host),
+        weight_bytes: weights,
+        model_max_context: cfg.max_context,
+    };
     let sp = plan_serving_with(&fam, &o, &inp, sub_head_bytes(49_152)).unwrap_or_else(|e| panic!("{ranks} ranks: {e}"));
     GroupRow { ranks, weights, slots: sp.slots, kv_tokens: sp.plan.kv_tokens, max_context: sp.max_context }
 }

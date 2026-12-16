@@ -81,8 +81,8 @@ pub const VALIDATED_GLM53_DRAFT_SHARDS: &[(&str, &[PinnedShard])] = &[(
     &[("model.safetensors", "b038e1d9d1e7833fa3880c2c0135ba9b673013f03da1b29fb831931584759dac", 0x8efaaff4)],
 )];
 
-/// Qwen3.8-Flash-Next with its DFlash2 draft, as (name, target fingerprint, draft fingerprint): the 3.05 bpw target of [`VALIDATED_TEXT`]
-/// ([`QFN305_FP`]) with REXL3's 4.00 bpw EXL3 quantization of `incoai/Qwen3.8-Flash-Next-DFlash2` (revision a22a1744, Apache-2.0, so the
+/// Qwen3.8-Flash-Next with its DFlash2 draft, as (name, target fingerprint, draft fingerprint): the 3.05 bpw and 3.67 bpw targets of
+/// [`VALIDATED_TEXT`] ([`QFN305_FP`], [`QFN367_FP`]; CYBER-FROST, a Flash-Next derivative, too) with REXL3's 4.00 bpw EXL3 quantization of `incoai/Qwen3.8-Flash-Next-DFlash2` (revision a22a1744, Apache-2.0, so the
 /// quantization may be shipped). Every one of the draft's 36 linears is 4.0 bpw (mul1 codebook), the norms bf16, the conv kernels and the
 /// selector f16; quantized twice with byte-identical files. A `--draft` that is not listed is still served: a draft cannot change an
 /// output under exact verification, so it is accepted on its structure (`draft::check_draft` at `DraftGeom::FLASH_NEXT`), and this entry
@@ -90,16 +90,36 @@ pub const VALIDATED_GLM53_DRAFT_SHARDS: &[(&str, &[PinnedShard])] = &[(
 pub const VALIDATED_FLASH_NEXT_DRAFT: &[ValidatedPair] = &[
     ("Qwen3.8-Flash-Next-EXL3-3.05bpw + Qwen3.8-Flash-Next-DFlash2 REXL3 4.00bpw", QFN305_FP, FLASH_NEXT_DFLASH2_Q4_FP),
     ("CYBER-FROST-3.8-SAGE-REXL3-3.35bpw + Qwen3.8-Flash-Next-DFlash2 REXL3 4.00bpw", CF335_FP, FLASH_NEXT_DFLASH2_Q4_FP),
+    (
+        "Qwen3.8-Flash-Next-EXL3-3.67bpw-SAGE-REXL3 + Qwen3.8-Flash-Next-DFlash2 REXL3 4.00bpw",
+        QFN367_FP,
+        FLASH_NEXT_DFLASH2_Q4_FP,
+    ),
+    // Qwen4-35B-A3B (the `qwen4_moe` member of the Flash-Next engine) with REXL3's 4.00 bpw EXL3 quantization of its DFlash2 draft
+    ("Qwen4-35B-A3B-EXL3-5.89bpw-SAGE-REXL3 + Qwen4-35B-A3B-DFlash2 REXL3 4.00bpw", QWEN4_35B_A3B_FP, QWEN4_DFLASH2_Q4_FP),
 ];
 
 /// The fingerprint of REXL3's 4.00 bpw EXL3 Qwen3.8-Flash-Next DFlash2 draft (see [`VALIDATED_FLASH_NEXT_DRAFT`]).
 pub const FLASH_NEXT_DFLASH2_Q4_FP: &str = "sha256:515c6507e33235b4b3eb65852194ad87f325faa87b8312a06f03868209411af7";
 
-/// The shard of the 4.00 bpw Flash-Next DFlash2 draft: SHA-256 and CRC-32 (zlib.crc32) of its `model.safetensors` (518,565,200 bytes).
-pub const VALIDATED_FLASH_NEXT_DRAFT_SHARDS: &[(&str, &[PinnedShard])] = &[(
-    FLASH_NEXT_DFLASH2_Q4_FP,
-    &[("model.safetensors", "98e2d11e949d93c1436cf1206a46bcbe447ed257c4e68ccf8bd976d5960d018c", 0x0cd19ef3)],
-)];
+/// The shard of each 4.00 bpw draft of [`VALIDATED_FLASH_NEXT_DRAFT`]: SHA-256 and CRC-32 (zlib.crc32) of its `model.safetensors`
+/// (518,565,200 bytes for the Qwen3.8-Flash-Next draft, 405,383,368 for the Qwen4-35B-A3B one, [`QWEN4_DFLASH2_Q4_FP`]).
+pub const VALIDATED_FLASH_NEXT_DRAFT_SHARDS: &[(&str, &[PinnedShard])] = &[
+    (
+        FLASH_NEXT_DFLASH2_Q4_FP,
+        &[("model.safetensors", "98e2d11e949d93c1436cf1206a46bcbe447ed257c4e68ccf8bd976d5960d018c", 0x0cd19ef3)],
+    ),
+    (
+        QWEN4_DFLASH2_Q4_FP,
+        &[("model.safetensors", "8fff0aca677dc2cb09d6a1f66406a812f90ea7ae3379dcfc7976930d44b41072", 0x8402a004)],
+    ),
+];
+
+/// The fingerprint of REXL3's 4.00 bpw EXL3 quantization of the Qwen4-35B-A3B DFlash2 draft (`RadixArk/Qwen4-35B-A3B-Dflash2` at
+/// revision cb9d9b21; 5 layers, 36 linears at 4.0 bpw), published as `r0b0tlab/Qwen4-35B-A3B-DFlash2-EXL3-4.00bpw` at revision
+/// 880b196f (private until the source's licence is resolved). Computed by this code (`rexl3-serve --print-fingerprints`) on the local
+/// copy whose files match that revision.
+pub const QWEN4_DFLASH2_Q4_FP: &str = "sha256:0df013cc8fadea27b818259747ca834ada6d6d7a1e721cea8673214c2c1d0a6f";
 
 /// Our Nemotron 3.5 Super VL pack with the 4-bit MTP head (v0.1.1's qualified pack): Hugging Face weights revision e3857098, index sha256
 /// eb0f1ada... (32 shards).
@@ -150,6 +170,30 @@ pub const QFN305_FP: &str = "sha256:9e31f4ee36ba86dbe5eb5b263492216e6231e1808a22
 /// computed on the GB10 copy; every LFS file matched its published SHA-256 first.
 pub const CF335: &str = "CYBER-FROST-3.8-SAGE-REXL3-3.35bpw";
 pub const CF335_FP: &str = "sha256:656af44a88db8434ab2ca36798097cde1416931da7ed7d3c73485937395ee450";
+/// Inkling-2-Mini EXL3 4.23 bpw SAGE (2026-11-23): the published `REXL3/Inkling-2-Mini-EXL3-4.23bpw-SAGE-REXL3` at revision
+/// 852fd50d1a8449fa89554f1dde4c2d0583234493, the head-sidecar layout (`PACK_FORMAT.json`), its DSpark sidecar in the pack.
+/// What "validated" rests on for THIS pack: (1) the `inkling2_loop` family's real-pack tests on one SM86 RTX 3090: drafted ==
+/// serial greedy and sampled with the sidecar, a verify window giving every row the serial bits, and the three prefill
+/// invariance rows (whole == 64- and 1-row slices, every chunk size, a partial prefix hit == cold); (2) a coherent whole-model
+/// boot and generation through the stock `rexl3-serve` on that host with the runtime profile's argv; (3) every one of the 43
+/// files equal to the published revision (SHA-256 in the runtime's model.lock.json). The same weights measured against the
+/// archived BF16 oracle on the SM86 research engine: mean cosine 0.9964, mean KL 0.0163 nats, top-1 0.942 over 191 positions.
+/// No ExLlamaV3 oracle comparison and no GB10 receipt yet.
+pub const INKLING2_MINI_SAGE_4_23: &str = "REXL3/Inkling-2-Mini-EXL3-4.23bpw-SAGE-REXL3 (text)";
+pub const INKLING2_MINI_SAGE_4_23_FP: &str = "sha256:5edbf7b50399a31cd1699905d948db972ca588980a87e921edfa16757e6aaaa9";
+
+/// Qwen3.8-Flash-Next at 3.67 bits/parameter average, quantized by REXL3 from Qwen/Qwen3.8-Flash-Next at revision 812d96e1: eight weight
+/// shards, the 8-bit n-gram table and the MTP mixer sidecar, text only (no vision tensors). The fingerprint, SHA-256 and CRC-32 values
+/// were computed on the GB10 copy written by `rexl3-quant pack` (its `rexl3-pack.json` holds the same SHA-256 values).
+pub const QFN367: &str = "Qwen3.8-Flash-Next-EXL3-3.67bpw-SAGE-REXL3";
+pub const QFN367_FP: &str = "sha256:62ecf4e03140257f7bfde6b691710a12dfdf6d45ffaa01c6a4f490d3304339cc";
+
+/// Qwen4-35B-A3B at 5.89 bits/parameter average, quantized by REXL3 from Qwen/Qwen4-35B-A3B at revision c06f0c19 and published as
+/// `r0b0tlab/Qwen4-35B-A3B-EXL3-5.89bpw-SAGE-REXL3` at revision 45369cec: four weight shards, the exact n-gram rows and the K=8 coded
+/// n-gram table. This is the canonical fingerprint, the same for a folder with either table; the `served` line of
+/// `--print-fingerprints` names the table a folder is read from.
+pub const QWEN4_35B_A3B: &str = "Qwen4-35B-A3B-EXL3-5.89bpw-SAGE-REXL3";
+pub const QWEN4_35B_A3B_FP: &str = "sha256:fed297a81456a060ce038076bba32a931678c1e05a87bb7eccafb5ebe4d9bf49";
 
 /// Packs validated without a draft: (name, target fingerprint). GLM-5.3-Flash's serial text forward is validated against the ExLlamaV3
 /// oracle (`docs/GLM53.md`, "Whole-model oracle and tolerances") and against itself (a window equals the serial steps, bit for bit). The
@@ -191,6 +235,9 @@ pub const VALIDATED_TEXT: &[ValidatedText] = &[
     (QFN305, QFN305_FP),
     (GLM53_FLASH_SAGE_2_48, GLM53_FLASH_SAGE_2_48_FP),
     (CF335, CF335_FP),
+    (INKLING2_MINI_SAGE_4_23, INKLING2_MINI_SAGE_4_23_FP),
+    (QFN367, QFN367_FP),
+    (QWEN4_35B_A3B, QWEN4_35B_A3B_FP),
 ];
 
 /// The name of the text-only pack with this fingerprint, if this release was validated on it.
@@ -490,6 +537,33 @@ pub const VALIDATED_SHARDS: &[(&str, &[PinnedShard])] = &[
             ("model-00009-of-00009.safetensors", "a659ed2baf73b5df538b73a035bff17c9df1cee0aa0ecec4831589a7e2cd141a", 0x2c39ed9f),
         ],
     ),
+    // Qwen3.8-Flash-Next 3.67bpw SAGE-REXL3: the eight weight shards of the pack written by rexl3-quant on 2026-11-29 (tied gate/up; sha256sum and
+    // `rexl3-serve --print-crc32` of the GB10 copy).
+    (
+        QFN367_FP,
+        &[
+            ("model-00001-of-00008.safetensors", "93cdc512ab7188432527005d9cff21ac3191c19ae74f97d8747a5f8de427109c", 0x39b3f5d3),
+            ("model-00002-of-00008.safetensors", "4c2cd69b1a60065ea155e92acb9b3b32ea9088a1bb4806d5f71678d43da06e32", 0x66a81f03),
+            ("model-00003-of-00008.safetensors", "e5b0b8646f911d7b20dab7d94ab9873d6d1fd88a25800c7e4c5473869073f6eb", 0x8e5dfc36),
+            ("model-00004-of-00008.safetensors", "8d9c7db18068bc10a58949a1a7ae85bbcd8623920ec15789c96ec908da175e7e", 0xe72cca87),
+            ("model-00005-of-00008.safetensors", "bd143b2fa02a3a63ec1355942f0d567b9967acdea2d44c79e8ae208e8a398313", 0xc08af48c),
+            ("model-00006-of-00008.safetensors", "62e6f43a8774c301427dc56951345cc7b0f360dd10be390ef95b110bc52c43a0", 0x417c920c),
+            ("model-00007-of-00008.safetensors", "cfe2e38276be651a48f80ee89904afa66149d7ec1230b6fe0469efc81d009a3e", 0x532e1bd5),
+            ("model-00008-of-00008.safetensors", "84a17104a33cc0da8a40636cacad07b74542ba31e2cfa3818524e1b8be361ae8", 0x7504b07b),
+        ],
+    ),
+    // Qwen4-35B-A3B 5.89bpw SAGE-REXL3: the four weight shards at revision 45369ceca7638c7ebb7e40c6642cb63e6ad2ad7d. SHA-256 column = the
+    // Hugging Face LFS object ids of the published files, which the local copy matched (sha256sum) before the CRC-32 was taken from its
+    // bytes (zlib.crc32).
+    (
+        QWEN4_35B_A3B_FP,
+        &[
+            ("model-00001-of-00004.safetensors", "36a803ca7188b20296b3ea03c6c97dd4034ccecd098f4a03ae91e5d260fbff4f", 0xbd65d3b2),
+            ("model-00002-of-00004.safetensors", "584c82e1207a683ffb6bdcb6f9966eecb4ae321d130fbc6b7a6104a14f879e89", 0x1b2d25a0),
+            ("model-00003-of-00004.safetensors", "87697e6da6288558ce9cdd1e3fcffd2e26dbf1f1bc8b93902b1b8f1c466ab514", 0x949c8a78),
+            ("model-00004-of-00004.safetensors", "0cc4211df4f219da560f717710f555b88d40f3049082cf89c748568259f24a6e", 0xa41a0bdc),
+        ],
+    ),
     // RED-SNOW-5.3-FLASH 4.91bpw: the 36 shards of vcruz305's pack at revision f6b8963784254095a54944f2963b2925fcf4b199. SHA-256 column = the
     // Hugging Face LFS object ids of the published files, matched by sha256sum of the bytes of two node copies on 2026-11-08 before the
     // CRC-32 was taken from those bytes (all 43 locked files matched).
@@ -642,6 +716,12 @@ pub fn validation_line(target: &str, draft: Option<&str>) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_published_inkling2_mini_sage_pack_is_a_validated_text_pack() {
+        assert_eq!(validated_text(INKLING2_MINI_SAGE_4_23_FP), Some(INKLING2_MINI_SAGE_4_23));
+        assert_eq!(validated_text("sha256:0000000000000000000000000000000000000000000000000000000000000000"), None);
+    }
 
     #[test]
     fn the_sage_pack_is_validated_with_pinned_shards() {
@@ -1010,5 +1090,98 @@ mod tests {
         let c = crate::draft::DraftCheck { fingerprint: d.into(), geometry: "qwen38-flash-next" };
         assert_eq!(c.how(t), format!("listed ({name})"));
         assert_eq!(c.how(VALIDATED_GLM53_DRAFT[0].1), "structural (qwen38-flash-next)");
+    }
+
+    #[test]
+    fn the_flash_next_367_pack_is_validated_and_all_eight_shards_are_pinned() {
+        assert!(is_fingerprint(QFN367_FP));
+        assert_eq!(validated_text(QFN367_FP), Some(QFN367));
+        assert_eq!(validated_pack(QFN367_FP, None), Some(QFN367));
+        assert_eq!(validation_line(QFN367_FP, None), format!("validated {QFN367}"));
+        assert_eq!(validated_pack(QFN367_FP, Some("sha256:draft")), None);
+        assert_eq!(validated_pack("sha256:other", None), None);
+
+        let pins = pinned_shards(QFN367_FP);
+        assert_eq!(pins.len(), 8);
+        for (index, (name, sha, _)) in pins.iter().enumerate() {
+            assert_eq!(*name, format!("model-{:05}-of-00008.safetensors", index + 1));
+            assert_eq!(sha.len(), 64);
+            assert!(sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        }
+        assert_eq!(
+            pins[0],
+            ("model-00001-of-00008.safetensors", "93cdc512ab7188432527005d9cff21ac3191c19ae74f97d8747a5f8de427109c", 0x39b3f5d3)
+        );
+        assert_eq!(
+            pins[7],
+            ("model-00008-of-00008.safetensors", "84a17104a33cc0da8a40636cacad07b74542ba31e2cfa3818524e1b8be361ae8", 0x7504b07b)
+        );
+        assert_eq!(VALIDATED_TEXT.iter().filter(|(_, fp)| *fp == QFN367_FP).count(), 1);
+        assert!(VALIDATED.iter().all(|(_, target, draft)| *target != QFN367_FP && *draft != QFN367_FP));
+        assert_ne!(QFN367_FP, QFN305_FP);
+    }
+
+    #[test]
+    fn the_flash_next_367_target_with_our_4bpw_dflash2_draft_is_a_named_pair() {
+        let (name, t, d) = *VALIDATED_FLASH_NEXT_DRAFT.iter().find(|(_, t, _)| *t == QFN367_FP).expect("the 3.67 pair is listed");
+        assert_eq!(name, "Qwen3.8-Flash-Next-EXL3-3.67bpw-SAGE-REXL3 + Qwen3.8-Flash-Next-DFlash2 REXL3 4.00bpw");
+        assert_eq!(d, FLASH_NEXT_DFLASH2_Q4_FP);
+        assert_eq!(validated_pack(t, Some(d)), Some(name));
+        assert_eq!(validation_line(t, Some(d)), format!("validated {name}"));
+        // the target alone stays its text entry; the draft beside another family's target is no pair
+        assert_eq!(validated_pack(t, None), Some(QFN367));
+        assert_eq!(validated_pack(VALIDATED_GLM53_DRAFT[0].1, Some(d)), None);
+        assert_eq!(VALIDATED_FLASH_NEXT_DRAFT.iter().filter(|(_, x, _)| *x == QFN367_FP).count(), 1);
+        let c = crate::draft::DraftCheck { fingerprint: d.into(), geometry: "qwen38-flash-next" };
+        assert_eq!(c.how(t), format!("listed ({name})"));
+    }
+
+    #[test]
+    fn the_qwen4_35b_a3b_pack_is_validated_and_all_four_shards_are_pinned() {
+        assert!(is_fingerprint(QWEN4_35B_A3B_FP));
+        assert_eq!(validated_text(QWEN4_35B_A3B_FP), Some(QWEN4_35B_A3B));
+        assert_eq!(validated_pack(QWEN4_35B_A3B_FP, None), Some(QWEN4_35B_A3B));
+        assert_eq!(validation_line(QWEN4_35B_A3B_FP, None), format!("validated {QWEN4_35B_A3B}"));
+        assert_eq!(validated_pack(QWEN4_35B_A3B_FP, Some("sha256:draft")), None);
+
+        let pins = pinned_shards(QWEN4_35B_A3B_FP);
+        assert_eq!(pins.len(), 4);
+        for (index, (name, sha, _)) in pins.iter().enumerate() {
+            assert_eq!(*name, format!("model-{:05}-of-00004.safetensors", index + 1));
+            assert_eq!(sha.len(), 64);
+            assert!(sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        }
+        assert_eq!(
+            pins[0],
+            ("model-00001-of-00004.safetensors", "36a803ca7188b20296b3ea03c6c97dd4034ccecd098f4a03ae91e5d260fbff4f", 0xbd65d3b2)
+        );
+        assert_eq!(
+            pins[3],
+            ("model-00004-of-00004.safetensors", "0cc4211df4f219da560f717710f555b88d40f3049082cf89c748568259f24a6e", 0xa41a0bdc)
+        );
+        assert_eq!(VALIDATED_TEXT.iter().filter(|(_, fp)| *fp == QWEN4_35B_A3B_FP).count(), 1);
+        assert!(VALIDATED.iter().all(|(_, target, draft)| *target != QWEN4_35B_A3B_FP && *draft != QWEN4_35B_A3B_FP));
+    }
+
+    #[test]
+    fn the_qwen4_35b_a3b_target_with_our_4bpw_dflash2_draft_is_a_named_pair() {
+        let (name, t, d) =
+            *VALIDATED_FLASH_NEXT_DRAFT.iter().find(|(_, t, _)| *t == QWEN4_35B_A3B_FP).expect("the Qwen4 pair is listed");
+        assert_eq!(name, "Qwen4-35B-A3B-EXL3-5.89bpw-SAGE-REXL3 + Qwen4-35B-A3B-DFlash2 REXL3 4.00bpw");
+        assert_eq!(d, QWEN4_DFLASH2_Q4_FP);
+        assert!(is_fingerprint(d));
+        assert_ne!(d, FLASH_NEXT_DFLASH2_Q4_FP);
+        assert_eq!(validated_pack(t, Some(d)), Some(name));
+        assert_eq!(validation_line(t, Some(d)), format!("validated {name}"));
+        // the target alone stays its text entry; the Qwen4 draft beside the Flash-Next target (and the reverse) is no pair
+        assert_eq!(validated_pack(t, None), Some(QWEN4_35B_A3B));
+        assert_eq!(validated_pack(QFN367_FP, Some(d)), None);
+        assert_eq!(validated_pack(t, Some(FLASH_NEXT_DFLASH2_Q4_FP)), None);
+        assert_eq!(
+            pinned_shards(d),
+            &[("model.safetensors", "8fff0aca677dc2cb09d6a1f66406a812f90ea7ae3379dcfc7976930d44b41072", 0x8402a004)]
+        );
+        let c = crate::draft::DraftCheck { fingerprint: d.into(), geometry: "qwen4-moe" };
+        assert_eq!(c.how(t), format!("listed ({name})"));
     }
 }

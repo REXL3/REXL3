@@ -56,6 +56,21 @@ macro_rules! foreign {
 }
 pub(crate) use foreign;
 
+/// The CUDA runtime calls the C ABI (`crate::ffi`) makes on memory its caller owns, which `gb_cuda::rt` (built around its
+/// own buffers) does not offer: copies to and from caller pointers, and the device choice.
+pub(crate) mod rt {
+    use core::ffi::c_void;
+
+    /// `cudaMemcpyKind`
+    pub const HOST_TO_DEVICE: i32 = 1;
+    pub const DEVICE_TO_DEVICE: i32 = 3;
+
+    crate::gpu::foreign! { 100;
+        pub fn cudaMemcpyAsync(dst: *mut c_void, src: *const c_void, bytes: usize, kind: i32, stream: *mut c_void) -> i32;
+        pub fn cudaSetDevice(device: i32) -> i32;
+    }
+}
+
 /// The status every stub returns (no CUDA): CUBLAS_STATUS_NOT_INITIALIZED / CUSOLVER_STATUS_NOT_INITIALIZED.
 #[cfg(gb_quant_no_cuda)]
 pub(crate) const STUB_STATUS: i32 = 1;

@@ -557,7 +557,7 @@ mod tests {
         let be = be.with_vision(vision());
         let mm = ModelMemory { weights_bytes: 0, kv_bytes_per_token: 1, state_bytes_per_slot: 1, activation_reserve: 0 };
         let adm = Admission::new(1 << 30, 0, mm, 4).unwrap();
-        let mut e = engine_over_budget(be, adm, true, true);
+        let mut e = engine_over_budget(be, gb_sched::Pools::for_tests(adm), true, true);
         let f = host(6, 3);
         let prompt = vec![1, 2, 7, 7, 7, 7, 7, 7, 3, 4];
         let images = vec![ImageSpan { start: 2, tokens: 6, merged: (1, 6), features: f.clone(), key: 0 }];

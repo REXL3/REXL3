@@ -148,6 +148,14 @@ pub const BUILT_COMPONENTS: &[&str] = &[
     "attention_q8kv2_draft",
     "dspark_drafter",
     "dspark_selector_walk",
+    // Qwen4-35B-A3B on the Flash-Next engine (`families::qwen4_moe`): the 16-over-2 sparse attention, the n-gram stage with rows of
+    // 128 codes, the hyper-connection pre-mix at 2,048 / 256 on the generic kernels (88% of its byte roof a decode step) and the
+    // forward at this geometry, gated against the transformers reference on the release pack (32 held-out rows of 2,048 tokens: the
+    // engine at the level of the pack evaluated in bf16 arithmetic), tiled prefill and windows equal to serial bit for bit
+    "qsa_indexer_q16",
+    "ngram_embedding_row128",
+    "hc_lowrank_h2048_r256",
+    "forward_qwen4_moe",
     "dspark_confidence_head",
     // MiniCPM-V-4.7 images and video (E5b; gated by the prompt ids and canvas positions equal to the Hugging Face processor's and
     // `get_rope_index` on procedural image, multi-image and video prompts, and the engine against the HF bf16 reference on them):
@@ -171,6 +179,15 @@ pub const BUILT_COMPONENTS: &[&str] = &[
     // DEAD mask over image spans; the preprocessing is `gb_vision::dsv4`. The kernels are `csrc/dsv4_vision.cu`
     // (host twins in `gb_cuda::dsv4_vision`), and the numerics gates are `crates/cuda/tests/dsv4_vision.rs`.
     "vision_deepseek",
+    // Inkling-2-Mini (`families::inkling2_loop`): 48-pass looped forward, sliding+full attention, static/dynamic sconv,
+    // block/message attn_res, top-8 EXL3 MoE, DSpark MTP drafter, and 23-layer ViT vision tower.
+    "inkling2_loop_forward",
+    "inkling2_sliding_attention",
+    "inkling2_sconv",
+    "inkling2_attn_res",
+    "inkling2_routed_moe",
+    "inkling2_dspark_drafter",
+    "vision_inkling2",
 ];
 
 /// Components of `required` that are not built, in the order given.
@@ -296,6 +313,20 @@ pub trait ModelFamily: Sync {
     }
     /// Parse and validate the pack at `dir`.
     fn probe(&self, dir: &Path) -> Result<FamilyPlan, FamilyError>;
+    /// The layout of a pack of the model whose `config.json` is `config` (`crate::pack_layout`): the declaration this family's
+    /// closed-world check reads, exported for the quantizer by `rexl3-serve --pack-layout`. The config may be a source
+    /// checkpoint's (no `quantization_config`). `None`: the family declares no layout yet; `Some(Err)`: the config is not one this
+    /// family's loader takes, by name.
+    fn pack_layout(&self, _config: &Value) -> Option<Result<crate::pack_layout::PackLayout, String>> {
+        None
+    }
+    /// Refuse this family's own environment knobs that would serve numbers it has not proved exact. The serve start and
+    /// its preflight call this after the pack was probed and before any weight is read, so the operator gets the refusal
+    /// by name and the process exits 1 — no panic, and no boot spent on a run the family will not serve. `Ok(())` for
+    /// every family whose knobs are all exact; DeepSeek-V4.1 refuses `REXL3_DSV41_SPEC_TREE` here.
+    fn refuse_knobs(&self) -> Result<(), ModelError> {
+        Ok(())
+    }
     /// Start this family's engine from a plan it produced. Runs on the engine thread (the CUDA context lives where it is used).
     fn build(&self, plan: FamilyPlan, ctx: &BuildCtx<'_>) -> Result<Box<dyn ServeEngine>, ModelError>;
     /// The family's image preprocessing for a server limited to `o.max_image_tokens` tokens an image: decode, canvas and token count, patch
@@ -807,6 +838,8 @@ mod tests {
                 "minicpmv4_7",
                 "deepseek_v41",
                 "bailing_moe_v3",
+                "inkling2_loop",
+                "qwen4_moe",
                 "toy"
             ]
         );
@@ -971,7 +1004,9 @@ mod tests {
                 ("nemotron_h_omni", true),
                 ("minicpmv4_7", true),
                 ("deepseek_v41", true),
-                ("bailing_moe_v3", true)
+                ("bailing_moe_v3", true),
+                ("inkling2_loop", true),
+                ("qwen4_moe", true)
             ],
             "a family says true only when its snapshot and restore are proven cached == uncached (a new family starts at false; Flash-Next's bitwise GPU gate remains separate)"
         );
@@ -1148,7 +1183,9 @@ mod tests {
                 "nemotron_h_omni",
                 "minicpmv4_7",
                 "deepseek_v41",
-                "bailing_moe_v3"
+                "bailing_moe_v3",
+                "inkling2_loop",
+                "qwen4_moe"
             ]
         );
     }

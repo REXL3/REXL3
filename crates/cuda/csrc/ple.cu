@@ -6,7 +6,8 @@
 //
 //   gb_ple_rows       decode gathered n-gram table rows into the per-token embedding emb [rows][heads * 160] f16. A packed
 //                     row is (1 + 10 K) u16 words: word 0 the f16 row scale, then a 160 K-bit tail-biting ring whose element
-//                     i is the 16-bit state ending at ring bit (i + 1) K - 1; value = mul1(state) * scale + bias[head][i]
+//                     i is the 16-bit state ending at ring bit (i + 1) K - 1; value = mul1(state) * scale + bias[head][i].
+//                     K = 16 names STORED rows instead (the source table's bf16 values, 160 or 128 words): value = row[i] + bias
 //   gb_ple_proj       y [rows][n] f16 = x [rows][k] f16 . w [n][k]^T f16, fp32 accumulation. A warp per output column
 //                     (window-sized batches, graph-safe); gb_ple_gemm is the tiled form for prefill chunks, each output
 //                     summed over k in ascending order whatever the row count (chunk-invariant, unlike a vendor GEMM)
@@ -23,7 +24,6 @@
 
 namespace {
 
-constexpr int ROW = 160;     // elements of one n-gram table row
 constexpr int TAPS = 4;      // conv kernel
 constexpr int DIL = 3;       // conv dilation (= ngram size)
 
@@ -48,6 +48,9 @@ __device__ __forceinline__ int seq_of(const int* seq_start, int n_seq, int r) {
     return s;
 }
 
+// ROW: elements of one n-gram table row (160: Flash-Next's 2560 / 16 heads; 128: Qwen4-35B-A3B's 2048 / 16). A row's decode is its
+// own tail-biting walk, so the build only sets the walk's length.
+template <int ROW>
 __global__ void __launch_bounds__(ROW) rows_k(const uint16_t* __restrict__ packed, const __half* __restrict__ bias,
                                               __half* __restrict__ emb, int heads, int k, int words) {
     extern __shared__ uint16_t wsm[];
@@ -71,6 +74,17 @@ __global__ void __launch_bounds__(ROW) rows_k(const uint16_t* __restrict__ packe
     const float scale = __half2float(__ushort_as_half(wsm[0]));
     const float b = h2f(bias[head * ROW + i]);
     emb[(size_t)e * ROW + i] = __float2half_rn(__fadd_rn(__fmul_rn(cb, scale), b));
+}
+
+// A STORED row (the source table's own bf16 values, no code): value = row[i] + bias[head][i], the sum in fp32, rounded to f16 once.
+template <int ROW>
+__global__ void __launch_bounds__(ROW) rows_stored_k(const uint16_t* __restrict__ rows, const __half* __restrict__ bias,
+                                                     __half* __restrict__ emb, int heads) {
+    const int e = blockIdx.x;  // entry = token row * heads + head
+    const int i = threadIdx.x;
+    // a bf16 is the high half of the fp32 of the same value
+    const float v = __uint_as_float((uint32_t)rows[(size_t)e * ROW + i] << 16);
+    emb[(size_t)e * ROW + i] = __float2half_rn(__fadd_rn(v, h2f(bias[(e % heads) * ROW + i])));
 }
 
 // One warp per output column; the batch rows are walked in tiles of 8 so each warp streams its weight row once per tile.
@@ -254,10 +268,26 @@ __global__ void __launch_bounds__(256) gemm_k(const __half* __restrict__ x, cons
 
 GB_EXPORT int gb_ple_rows(const void* packed, const void* bias, void* emb, int entries, int heads, int k, int words,
                           void* stream) {
-    if (entries < 0 || heads <= 0 || k < 1 || k > 8 || words != 1 + ROW * k / 16) return (int)cudaErrorInvalidValue;
+    if (k == 16) {  // stored bf16 rows: a row is its ROW values
+        if (entries < 0 || heads <= 0 || (words != 160 && words != 128)) return (int)cudaErrorInvalidValue;
+        if (entries == 0) return 0;
+        if (words == 160)
+            rows_stored_k<160><<<entries, 160, 0, gb_stream(stream)>>>((const uint16_t*)packed, (const __half*)bias, (__half*)emb, heads);
+        else
+            rows_stored_k<128><<<entries, 128, 0, gb_stream(stream)>>>((const uint16_t*)packed, (const __half*)bias, (__half*)emb, heads);
+        return GB_CHECK_LAUNCH();
+    }
+    if (entries < 0 || heads <= 0 || k < 1 || k > 8) return (int)cudaErrorInvalidValue;
+    // the row width is the packed width's: 1 + ROW * k / 16 words
+    const bool r160 = words == 1 + 160 * k / 16, r128 = words == 1 + 128 * k / 16;
+    if (!r160 && !r128) return (int)cudaErrorInvalidValue;
     if (entries == 0) return 0;
-    rows_k<<<entries, ROW, words * sizeof(uint16_t), gb_stream(stream)>>>((const uint16_t*)packed, (const __half*)bias,
-                                                                          (__half*)emb, heads, k, words);
+    if (r160)
+        rows_k<160><<<entries, 160, words * sizeof(uint16_t), gb_stream(stream)>>>((const uint16_t*)packed, (const __half*)bias,
+                                                                                   (__half*)emb, heads, k, words);
+    else
+        rows_k<128><<<entries, 128, words * sizeof(uint16_t), gb_stream(stream)>>>((const uint16_t*)packed, (const __half*)bias,
+                                                                                   (__half*)emb, heads, k, words);
     return GB_CHECK_LAUNCH();
 }
 

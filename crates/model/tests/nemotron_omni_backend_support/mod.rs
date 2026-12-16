@@ -529,7 +529,7 @@ impl FakeRuntime {
     /// The candidates after `ctx` with recurrent state `state`. The cache's fake lets the state decide a quarter of the positions (a plain
     /// fake one in thirty-two), so that a restore that gets the state wrong is seen within a few rows.
     fn candidates_after(ctx: &[u32], state: u64, count: usize, cache: bool) -> (Vec<u32>, Vec<f32>) {
-        let mut l = mock_logits(ctx, VOCAB);
+        let mut l = mock_logits(copyable(ctx), VOCAB);
         let every = if cache { 4 } else { 32 };
         if h(state, 99) % every == 0 {
             l[(h(state, 7) % VOCAB as u64) as usize] = 7.0;
@@ -927,11 +927,13 @@ impl NemotronRuntime for FakeRuntime {
                     .into(),
             ));
         }
-        // what the model computes over at an image row: a token no text id can be, a function of the image's content (its buffer's identity
-        // here) and of the feature row. The engine committed the placeholder; the pages, the state and the head's entry take this one.
+        // what the model computes over at an image row: a token no text id can be, a function of the image's content (the id
+        // `fake_features` wrote at the head of its buffer) and of the feature row. The engine committed the placeholder; the pages, the
+        // state and the head's entry take this one. The id is read from the buffer, not taken from its address: an address changes from
+        // run to run, and with it every token after the image, so a test that held on one run could fail on the next.
         let mut seen = Vec::new();
         for op in splice {
-            let id = op.feats.buf.ptr() as u64;
+            let id = feature_id(&op.feats.buf);
             for k in 0..op.n {
                 seen.push((op.dst_row + k, 0x4000_0000 | (h(id, (op.src_row + k) as u64) as u32 & 0x3FFF_FFFF)));
             }
@@ -1160,8 +1162,45 @@ impl std::ops::DerefMut for SnapFake {
 /// An image's features for the fake: a host-backed buffer whose address is the image's identity (two images are two buffers, one image is one
 /// `Arc`), `tokens` rows in a `merged` grid.
 pub fn fake_features(tokens: usize, merged: (usize, usize)) -> Arc<NemotronImageFeatures> {
+    thread_local! {
+        /// Images made on this thread so far. A test runs on its own thread, so its images get the same ids on every run, whatever
+        /// the other tests of the binary do meanwhile.
+        static MADE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
     let block = Arc::new(Block::alloc_pageable_host(4096).expect("pageable host memory needs no device"));
-    Arc::new(NemotronImageFeatures { buf: DevBuf::view(&block, 0, 4096), tokens, merged, permit: None })
+    let buf = DevBuf::view(&block, 0, 4096);
+    let id = MADE.with(|m| m.replace(m.get() + 1)) + 1;
+    // SAFETY: the buffer is 4,096 bytes of host memory this function has just allocated, aligned far beyond a u64
+    unsafe { (buf.ptr() as *mut u64).write(FEATURE_ID_TAG ^ id) };
+    Arc::new(NemotronImageFeatures { buf, tokens, merged, permit: None })
+}
+
+/// The context `mock_logits` may see. Its copy rule continues the latest earlier occurrence of the last two tokens with the token that
+/// followed it, and uses that token as an index into the logits. An image row's token is no text id (it is far past the vocabulary), so
+/// when the token to copy is one, the rule is left out: the last two tokens alone decide, as they do when nothing earlier matches.
+/// Without this, a reply that reached the two tokens before an image indexed the logits out of bounds.
+pub fn copyable(ctx: &[u32]) -> &[u32] {
+    let n = ctx.len();
+    if n < 3 {
+        return ctx;
+    }
+    let (b, a) = (ctx[n - 2], ctx[n - 1]);
+    match (0..n - 2).rev().find(|&i| ctx[i] == b && ctx[i + 1] == a) {
+        Some(i) if ctx[i + 2] as usize >= VOCAB => &ctx[n - 2..],
+        _ => ctx,
+    }
+}
+
+/// What marks the first word of a [`fake_features`] buffer as an image id (and keeps an id from being a small number).
+const FEATURE_ID_TAG: u64 = 0x1A6E_FEA7_0000_0000;
+
+/// The content id of an image made by [`fake_features`]: the stand-in for the image's content in the fake's arithmetic. Distinct
+/// images of a test have distinct ids, the same image has the same id wherever it is used, and the ids do not depend on addresses.
+pub fn feature_id(feats: &DevBuf) -> u64 {
+    // SAFETY: the fake's features are host memory (`fake_features`), at least 8 bytes, whose first word that function wrote
+    let word = unsafe { (feats.ptr() as *const u64).read() };
+    assert_eq!(word >> 32, FEATURE_ID_TAG >> 32, "the fake runtime splices only the images `fake_features` makes");
+    word
 }
 
 impl NemotronRuntime for SnapFake {

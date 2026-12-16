@@ -15,6 +15,7 @@ mod ffi {
 
     pub const TOKS_TIER_AUTO: u32 = 0;
     pub const TOKS_ADDED_ALL: u32 = 0;
+    pub const TOKS_ADDED_NONE: u32 = 2;
     pub const TOKS_NO_POSTPROCESS: u32 = 4;
     pub const TOKS_NO_TRUNCATE: u32 = 16;
     pub const TOKS_NO_PAD: u32 = 32;
@@ -228,13 +229,22 @@ impl ToksEngine {
     }
 
     pub fn encode(&self, text: &str) -> Result<Vec<u32>, String> {
+        self.encode_with(text, ffi::TOKS_ADDED_ALL)
+    }
+
+    /// Token ids of `text` as data: no added token is recognized, so a control token's spelling typed in the text is ordinary text.
+    pub fn encode_data(&self, text: &str) -> Result<Vec<u32>, String> {
+        self.encode_with(text, ffi::TOKS_ADDED_NONE)
+    }
+
+    fn encode_with(&self, text: &str, added: u32) -> Result<Vec<u32>, String> {
         if text.is_empty() {
             return Ok(Vec::new());
         }
         let len = text.len();
         let bound = unsafe { ffi::toks_encode_bound(self.ctx, len as u64) } as usize;
         let mut out = vec![0u32; bound.max(1)];
-        let flags = ffi::TOKS_ADDED_ALL | ffi::TOKS_NO_POSTPROCESS | ffi::TOKS_NO_TRUNCATE | ffi::TOKS_NO_PAD;
+        let flags = added | ffi::TOKS_NO_POSTPROCESS | ffi::TOKS_NO_TRUNCATE | ffi::TOKS_NO_PAD;
 
         if len >= 32 * 1024 {
             if let Ok(par_guard) = self.par.try_lock() {
@@ -345,6 +355,10 @@ impl ToksEngine {
 pub struct Tok {
     inner: Tokenizer,
     toks: Option<ToksEngine>,
+    /// `tokenizer.json`, kept for [`Tok::encode_data_bounded`]'s fallback.
+    tok_file: std::path::PathBuf,
+    /// The `tokenizers` build of the same file with no added token, built on the first data encode the native tokenizer does not serve.
+    plain: OnceLock<Result<Tokenizer, String>>,
     /// Ids that end a reply (`generation_config.json` eos list).
     pub eos: Vec<u32>,
     pub think_close: Option<u32>,
@@ -352,6 +366,15 @@ pub struct Tok {
     /// The processing reserve every encode is charged against (`budget::TokenizerGate`); set once by `http::router`. Without it (a `Tok`
     /// used outside a server) an encode is not charged.
     gate: OnceLock<Arc<TokenizerGate>>,
+    /// The grammar engine's view of this tokenizer (`structured::GrammarEnv`), built on the first structured request.
+    grammar: OnceLock<Result<Arc<crate::structured::GrammarEnv>, String>>,
+}
+
+/// The log line of a native tokenizer that did not load: one line, the reason quoted with anything that could break the line or
+/// the quoting replaced.
+pub fn toks_unavailable_line(why: &str) -> String {
+    let why: String = why.chars().map(|c| if c.is_control() || c == '"' { ' ' } else { c }).take(400).collect();
+    format!("rexl3 level=warn event=toks_unavailable serving=tokenizers reason=\"{}\"", why.trim())
 }
 
 impl Tok {
@@ -362,7 +385,15 @@ impl Tok {
     pub fn from_dir(dir: &Path) -> Result<Self, String> {
         let tok_file = dir.join("tokenizer.json");
         let inner = Tokenizer::from_file(&tok_file).map_err(|e| format!("tokenizer.json: {e}"))?;
-        let toks = ToksEngine::from_file(&tok_file).ok();
+        // the native tokenizer serves when it loads; when it does not, the `tokenizers` crate serves instead, and the log says so
+        // and why (it used to be silent: a slower path, and one that runs the pack's own split pattern on request text)
+        let toks = match ToksEngine::from_file(&tok_file) {
+            Ok(t) => Some(t),
+            Err(why) => {
+                eprintln!("{}", toks_unavailable_line(&why));
+                None
+            }
+        };
         let mut eos = Vec::new();
         let ids = |v: Option<&serde_json::Value>, eos: &mut Vec<u32>| match v {
             Some(serde_json::Value::Number(n)) => eos.extend(n.as_u64().map(|x| x as u32)),
@@ -386,7 +417,30 @@ impl Tok {
         }
         let think_close = inner.token_to_id("</think>");
         let vocab = inner.get_vocab_size(true);
-        Ok(Self { inner, toks, eos, think_close, vocab, gate: OnceLock::new() })
+        Ok(Self {
+            inner,
+            toks,
+            tok_file,
+            plain: OnceLock::new(),
+            eos,
+            think_close,
+            vocab,
+            gate: OnceLock::new(),
+            grammar: OnceLock::new(),
+        })
+    }
+
+    /// The grammar engine's view of this tokenizer, built once from `tokenizer.json` on the first structured request rather than at boot
+    /// (measured 0.4 to 0.8 s for the 155K to 248K-token vocabularies of the shipped packs, release build on a GB10's CPU; the caller runs
+    /// it on a blocking thread). The reply's end-of-turn id is the first eos.
+    pub fn grammar_env(&self) -> Result<Arc<crate::structured::GrammarEnv>, String> {
+        self.grammar
+            .get_or_init(|| {
+                let json = self.inner.to_string(false).map_err(|e| format!("tokenizer.json: {e}"))?;
+                let eos = self.eos.first().copied().ok_or_else(|| "the tokenizer has no end-of-turn id".to_string())?;
+                crate::structured::GrammarEnv::from_tokenizer_json(&json, eos).map(Arc::new)
+            })
+            .clone()
     }
 
     /// Charge every encode of this tokenizer against `gate` from now on. The first gate set stays: a tokenizer serves one server.
@@ -431,6 +485,42 @@ impl Tok {
             return Err(ApiError::bad("tokenizer token budget exceeded"));
         }
         Ok(encoding.get_ids().to_vec())
+    }
+
+    /// Token ids of `text` as data: the spelling of a special token written in the text (`<|im_start|>`, `<think>`) stays ordinary
+    /// text. For a chat format whose reference tokenizes message content with control tokens not recognized
+    /// (`ChatFormat::encode_chat`). Bounded as [`Tok::encode_bounded`] is.
+    pub fn encode_data_bounded(&self, text: &str, max_bytes: usize) -> Result<Vec<u32>, ApiError> {
+        if text.len() > max_bytes {
+            return Err(ApiError::bad("tokenizer input exceeds rendered prompt byte limit"));
+        }
+        let _charge = self.charged(text.len())?;
+        let max_ids = max_bytes.checked_add(1024).ok_or_else(|| ApiError::bad("tokenizer token arithmetic overflow"))?;
+        let ids = match self.toks.as_ref().and_then(|t| t.encode_data(text).ok()) {
+            Some(ids) => ids,
+            None => self.plain_encode(text).map_err(ApiError::bad)?,
+        };
+        if ids.len() > max_ids {
+            return Err(ApiError::bad("tokenizer token budget exceeded"));
+        }
+        Ok(ids)
+    }
+
+    /// The fallback of a data encode: the same `tokenizer.json` loaded with its added tokens removed.
+    fn plain_encode(&self, text: &str) -> Result<Vec<u32>, String> {
+        let plain = self.plain.get_or_init(|| {
+            let src = std::fs::read_to_string(&self.tok_file).map_err(|e| format!("tokenizer.json: {e}"))?;
+            let mut v: serde_json::Value = serde_json::from_str(&src).map_err(|e| format!("tokenizer.json: {e}"))?;
+            v["added_tokens"] = serde_json::Value::Array(Vec::new());
+            v.to_string().parse::<Tokenizer>().map_err(|e| format!("tokenizer.json without added tokens: {e}"))
+        });
+        let plain = plain.as_ref().map_err(|e| e.clone())?;
+        plain.encode(text, false).map(|e| e.get_ids().to_vec()).map_err(|e| e.to_string())
+    }
+
+    /// [`Tok::encode_data_bounded`] through the `tokenizers` fallback alone (the two implementations are tested against each other).
+    pub fn encode_data_fallback(&self, text: &str) -> Result<Vec<u32>, String> {
+        self.plain_encode(text)
     }
 
     pub fn decode(&self, ids: &[u32], skip_special: bool) -> String {
@@ -570,6 +660,17 @@ impl StreamDecoder {
 #[cfg(test)]
 mod gate_tests {
     use super::*;
+
+    #[test]
+    fn the_unavailable_line_is_one_line_with_a_quoted_reason() {
+        let line = toks_unavailable_line("toks_load(/m/tokenizer.json): code -7 (bad \"split\"\npattern)");
+        assert_eq!(
+            line,
+            "rexl3 level=warn event=toks_unavailable serving=tokenizers reason=\"toks_load(/m/tokenizer.json): code -7 (bad  split  pattern)\""
+        );
+        assert!(!toks_unavailable_line(&"x\n".repeat(1000)).contains('\n'));
+        assert!(toks_unavailable_line(&"y".repeat(5000)).len() < 500);
+    }
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
     use std::sync::Arc;
     use std::time::Duration;

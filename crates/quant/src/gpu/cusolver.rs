@@ -1,4 +1,5 @@
-//! cuSOLVER dense: a handle bound to a stream, and the fp32 Cholesky factorization (64-bit `Xpotrf`).
+//! cuSOLVER dense: a handle bound to a stream, the fp32 Cholesky factorization (64-bit `Xpotrf`) and the fp64
+//! Cholesky factorization and solve (`Xpotrf` / `Xpotrs`).
 
 use super::{foreign, GpuError};
 use core::ffi::c_void;
@@ -25,10 +26,15 @@ mod ffi {
             compute_type: i32, device_buf: *mut c_void, device_bytes: usize, host_buf: *mut c_void, host_bytes: usize,
             info: *mut i32,
         ) -> i32;
+        pub fn cusolverDnXpotrs(
+            handle: *mut c_void, params: *mut c_void, uplo: i32, n: i64, nrhs: i64, data_type_a: i32, a: *const c_void,
+            lda: i64, data_type_b: i32, b: *mut c_void, ldb: i64, info: *mut i32,
+        ) -> i32;
     }
 }
 
 const CUDA_R_32F: i32 = 0;
+const CUDA_R_64F: i32 = 1;
 
 fn check(s: i32) -> Result<(), GpuError> {
     if s == 0 {
@@ -151,6 +157,97 @@ impl Handle {
         info: *mut i32,
     ) -> Result<(), GpuError> {
         check(unsafe { ffi::cusolverDnSgetrf(self.h, m, n, a, lda, work, ipiv, info) })
+    }
+}
+
+impl Handle {
+    /// Device and host workspace bytes for [`Handle::potrf_f64`] of an n x n fp64 matrix.
+    pub fn potrf_f64_workspace(&self, fill: Fill, n: i64, lda: i64) -> Result<(usize, usize), GpuError> {
+        let (mut d, mut h) = (0usize, 0usize);
+        check(unsafe {
+            ffi::cusolverDnXpotrf_bufferSize(
+                self.h,
+                self.params,
+                fill as i32,
+                n,
+                CUDA_R_64F,
+                core::ptr::null(),
+                lda,
+                CUDA_R_64F,
+                &mut d,
+                &mut h,
+            )
+        })?;
+        Ok((d, h))
+    }
+
+    /// In-place fp64 Cholesky of the column-major n x n matrix `a`; `info` (a device int) receives the status.
+    ///
+    /// # Safety
+    /// As [`Handle::potrf`], with `a` holding doubles and the workspace from [`Handle::potrf_f64_workspace`].
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn potrf_f64(
+        &self,
+        fill: Fill,
+        n: i64,
+        a: *mut f64,
+        lda: i64,
+        work: *mut c_void,
+        work_bytes: usize,
+        host_work: &mut [u8],
+        info: *mut i32,
+    ) -> Result<(), GpuError> {
+        check(unsafe {
+            ffi::cusolverDnXpotrf(
+                self.h,
+                self.params,
+                fill as i32,
+                n,
+                CUDA_R_64F,
+                a as *mut c_void,
+                lda,
+                CUDA_R_64F,
+                work,
+                work_bytes,
+                if host_work.is_empty() { core::ptr::null_mut() } else { host_work.as_mut_ptr() as *mut c_void },
+                host_work.len(),
+                info,
+            )
+        })
+    }
+
+    /// Solves `A X = B` in place in `b` (column-major n x nrhs, fp64) with the factor [`Handle::potrf_f64`] left in `a`.
+    ///
+    /// # Safety
+    /// Device pointers: `a` the n x n factor with `lda`, `b` n x nrhs doubles with `ldb`, `info` one device int.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn potrs_f64(
+        &self,
+        fill: Fill,
+        n: i64,
+        nrhs: i64,
+        a: *const f64,
+        lda: i64,
+        b: *mut f64,
+        ldb: i64,
+        info: *mut i32,
+    ) -> Result<(), GpuError> {
+        check(unsafe {
+            ffi::cusolverDnXpotrs(
+                self.h,
+                self.params,
+                fill as i32,
+                n,
+                nrhs,
+                CUDA_R_64F,
+                a as *const c_void,
+                lda,
+                CUDA_R_64F,
+                b as *mut c_void,
+                ldb,
+                info,
+            )
+        })
     }
 }
 

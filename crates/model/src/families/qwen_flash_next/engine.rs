@@ -1,7 +1,7 @@
 //! Build a text-only Flash-Next engine. Weight regions and the warm n-gram table are
 //! budgeted before loading, because the model contract allocates KV and weights together.
 use super::backend::FlashNextBackend;
-use super::config::FlashNextConfig;
+use super::config::{FlashNextConfig, Member};
 use super::model::{FlashNextModel, ModelOptions};
 use super::ngram::NgramTable;
 use super::prefix;
@@ -10,17 +10,46 @@ use crate::error::ModelError;
 use crate::hostmem::{self, MemInfo};
 use crate::memory::MemoryOptions;
 use crate::pack::Pack;
-use crate::plan::{choose_slots, plan_memory_cached_windowed, MIN_TOKENS_PER_SLOT};
+use crate::plan::{
+    choose_slots, plan_memory_cached_windowed, plan_memory_pool_cached_reserved, CacheRequest, MemoryPlan, PlanError,
+    MIN_TOKENS_PER_SLOT, POOL_UNPROVEN_SPARE_BYTES,
+};
 use crate::serve::{gib, PrefixCacheOption, ServeOptions};
 use gb_engine::{boot, Drafter, Engine, EngineConfig, NoDrafts};
 use gb_exl3::checkpoint::{read_header_checked, scan, Checkpoint};
-use gb_sched::{CostModel, ModelMemory};
+use gb_sched::{CostModel, MemoryProfile, ModelMemory};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
 const WINDOW_ROWS: usize = super::memory::WINDOW_ROWS;
+/// Flash-Next's step times (ms) by window rows: the verify cost its cost model prices a round with.
 pub const STEP_MS: &[(usize, f64)] =
     &[(1, 29.0), (2, 34.1), (3, 38.7), (4, 43.6), (5, 47.9), (6, 52.0), (8, 59.2), (16, 85.0), (32, 130.0), (64, 220.0)];
+/// Qwen4-35B-A3B's measured step times (ms) by window rows on one GB10 (from the family scorecard). A single row costs 17.1 ms where Flash-Next's
+/// table has 29.0. The unified-memory cost model does not read this table ([`step_table`]): it fails the Stage-4 burst proof (12/13).
+pub const QWEN4_STEP_MS: &[(usize, f64)] =
+    &[(1, 17.1), (2, 20.2), (3, 22.6), (4, 25.0), (5, 27.3), (6, 29.5), (8, 34.0), (16, 52.0), (32, 84.0), (64, 145.0)];
+
+/// Qwen4-35B-A3B's measured step times (ms) by window rows on a discrete Ada GPU (RTX 4090, 1,008 GB/s): flatter verify-row slope
+/// (~1.65x at 8 rows vs 2.0x on LPDDR5x GB10) so the DFlash2 arbiter picks the deeper verify windows the card can sustain.
+pub const QWEN4_DISCRETE_STEP_MS: &[(usize, f64)] =
+    &[(1, 6.8), (2, 7.6), (3, 8.2), (4, 8.8), (5, 9.4), (6, 10.0), (8, 11.2), (16, 16.5), (32, 27.0), (64, 48.0)];
+
+/// The step table a member's cost model reads on a unified-memory device: [`STEP_MS`] for both members ([`QWEN4_STEP_MS`] is not read here).
+pub fn step_table(member: Member) -> &'static [(usize, f64)] {
+    match member {
+        Member::FlashNext => STEP_MS,
+        Member::Qwen4Moe => STEP_MS,
+    }
+}
+
+/// The step table a member's cost model reads for a device class (`integrated` = unified memory GB10, `!integrated` = discrete GPU).
+pub fn step_table_for(member: Member, integrated: bool) -> &'static [(usize, f64)] {
+    match (member, integrated) {
+        (Member::Qwen4Moe, false) => QWEN4_DISCRETE_STEP_MS,
+        _ => step_table(member),
+    }
+}
 
 /// Budget from reclaimable MemAvailable, not the smaller CUDA MemFree. The model
 /// has not been loaded yet, so its weight regions must be deducted before the KV plan
@@ -62,9 +91,11 @@ fn dflash_sub_head_plan_bytes(
 }
 
 /// Device memory left for the KV plan after the loaded weights are deducted from the
-/// planning figure (used by the 262K plan before the pool is sized).
-fn free_after_load(cuda_free: u64, host: Option<&MemInfo>, weights: u64) -> u64 {
-    hostmem::planning_free(cuda_free, host).saturating_sub(weights)
+/// planning figure (used by the 262K plan before the pool is sized), for the probed device class
+/// (`hostmem::device_integrated`): a discrete GPU plans from the smaller of its free bytes and the host's
+/// `MemAvailable`; at `integrated` == true this is the unified-memory rule to the byte.
+fn free_after_load_on(cuda_free: u64, host: Option<&MemInfo>, integrated: bool, weights: u64) -> u64 {
+    hostmem::planning_free_on(cuda_free, host, integrated).saturating_sub(weights)
 }
 
 /// The per-sequence drafter factory. Any drafting run installs a copy drafter per stream, so a round the backend
@@ -110,6 +141,16 @@ pub fn wants_warm(mode: WarmMode, host: Option<&MemInfo>, weights: u64, table: u
     }
 }
 
+/// The weight bytes [`wants_warm`] measures the warm headroom after. A unified-memory device's weights come out of the `MemAvailable` the warm
+/// decision reads; a discrete GPU holds them in its own VRAM, so none of them leave host memory.
+fn warm_headroom_weights(integrated: bool, weights: u64) -> u64 {
+    if integrated {
+        weights
+    } else {
+        0
+    }
+}
+
 fn warm_word(want: bool, mode: WarmMode) -> &'static str {
     if want {
         "on"
@@ -119,6 +160,50 @@ fn warm_word(want: bool, mode: WarmMode) -> &'static str {
         "off"
     }
 }
+
+/// The plan of `slots` slots. The window-sized cache beside the KV pool ([`plan_memory_cached_windowed`]); with `pool` (`--prefix-cache pool`)
+/// the pool-page cache ([`plan_memory_pool_cached_reserved`]): the minimum two snapshot slots come out of the free bytes before the pool is
+/// sized, and the cache has no pages of its own, so the pool is the plan without a cache. Any slot count (the planner's write-ahead reserve,
+/// `plan::pool_write_ahead_pages`). In pool mode `cache` is not read: the serve layer admits `--prefix-cache pool` only with the cache on
+/// (`serve::refuse_unbuilt_pool_cache`).
+///
+/// In pool mode the purchase is on: snapshot slots beyond the minimum come from the spare the KV pool left, less
+/// [`POOL_UNPROVEN_SPARE_BYTES`] (the activation reserve does not prove that free) and the cache margin, up to the window rule's wanted count
+/// (`max(8, 4 x slots)`). A tight box (a spare under that reserve) keeps the minimum two; a generous one holds the entries the streams need.
+/// The reach is the pool either way.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_for_slots(
+    profile: &MemoryProfile,
+    free: u64,
+    floor: u64,
+    slots: usize,
+    kv_tokens_cap: u64,
+    cache: CacheRequest,
+    snapshot_bytes: u64,
+    window_tokens: u64,
+    pool: bool,
+) -> Result<MemoryPlan, PlanError> {
+    if pool {
+        return plan_memory_pool_cached_reserved(
+            profile,
+            free,
+            floor,
+            slots,
+            kv_tokens_cap,
+            0,
+            snapshot_bytes,
+            0,
+            window_tokens,
+            true,
+            POOL_UNPROVEN_SPARE_BYTES,
+        );
+    }
+    plan_memory_cached_windowed(profile, free, floor, slots, kv_tokens_cap, 0, cache, snapshot_bytes, 0, window_tokens)
+}
+
+/// The reach a prefix cache reports at boot: a region cache's own pages, or for a pool-page cache the whole pool (`kv_tokens`), since its
+/// entries keep any of the pool's idle pages and the cache has none of its own.
+pub use crate::plan::{prefix_reach_tokens, prefix_reach_warning};
 
 fn check_flash_options(o: &ServeOptions) -> Result<(), ModelError> {
     crate::serve::check_options(o)?;
@@ -150,8 +235,26 @@ fn pack_header_fingerprint_of(dir: &Path, ck: &Checkpoint) -> Result<String, Mod
     let mut h = Sha256::new();
     h.update(b"rexl3-flash-next-pack-headers-v1\0");
     h.update(crate::fingerprint::fingerprint(ck).as_bytes());
-    for file in [super::inventory::NGRAM_FILE, super::inventory::MTP_MIXER_FILE] {
+    // the table file the pack is served from: a pack without stored rows names and hashes its coded table as it always did
+    for file in [super::inventory::ngram_file(dir), super::inventory::MTP_MIXER_FILE] {
         let path = dir.join(file);
+        // A pack may carry what a sidecar holds elsewhere, or not at all, exactly where the weight loader allows it: the MTP head's
+        // input mixer in the indexed shards (the scan then names it), and no n-gram stage tensors at all (a pack the loader runs
+        // only with the stage skipped). Such a pack's fingerprint folds the file's name as absent; every other missing sidecar is
+        // refused here, as before, and a pack that has both files hashes as it always did.
+        if !path.exists() {
+            let names = || ck.plain.keys().chain(ck.groups.keys());
+            let elsewhere = if file == super::inventory::MTP_MIXER_FILE {
+                names().any(|k| k.starts_with("mtp.hyper_connection_mixer.")) || !names().any(|k| k.starts_with("mtp."))
+            } else {
+                !names().any(|k| k.contains(".ple."))
+            };
+            if elsewhere {
+                h.update(file.as_bytes());
+                h.update(b"\0absent\0");
+                continue;
+            }
+        }
         let (_, _, entries) = read_header_checked(&path).map_err(|e| ModelError::Config(format!("pack fingerprint: {e}")))?;
         let size = path.metadata().map_err(|e| ModelError::Config(format!("{}: {e}", path.display())))?.len();
         h.update(file.as_bytes());
@@ -188,12 +291,23 @@ fn pack_header_fingerprint_of(dir: &Path, ck: &Checkpoint) -> Result<String, Mod
     Ok(format!("sha256:{:x}", h.finalize()))
 }
 
+/// What a Qwen4-MoE pack is served from, as one value: the pack's canonical fingerprint with the sidecars the engine loads folded
+/// in ([`pack_header_fingerprint_of`]: the n-gram table file it reads, by name, size and header, and the MTP mixer file or its
+/// absence). The canonical fingerprint covers the indexed shards only, so a folder with the stored rows and the same folder
+/// without them (served from the coded table: different logits) share it; this value tells them apart, and a profile lock pins
+/// it beside the files' hashes. `None` for a pack that is not this member (`ck` is `scan(dir, true)`). It is also the prefix
+/// cache's namespace input, so two folders that differ here never share a saved prefix.
+pub fn served_fingerprint(dir: &Path, ck: &Checkpoint) -> Option<Result<String, ModelError>> {
+    (super::config::Member::of(&ck.config) == super::config::Member::Qwen4Moe).then(|| pack_header_fingerprint_of(dir, ck))
+}
+
 /// The pack gate before anything is loaded: the target against the validated list and, with `--draft`, the draft beside it (the shared
 /// `serve::check_packs`, which records `target_fingerprint`, `draft_fingerprint`, `pack_validated` (the pair's name for a listed pair)
 /// and `draft_validated` as boot facts, the identity `/metrics` and `/v1/models` report). `target` is the target's scan (`scan(dir, true)`),
 /// refused here as `Pack::open` refuses it. Returns `load`'s value, the target's fingerprint, and the target and draft packs it opened,
 /// which the load then reads instead of scanning them again.
 fn validate_scanned_pack_before_load<T>(
+    target_dir: &Path,
     target: Checkpoint,
     draft_dir: Option<&Path>,
     allow_unvalidated: bool,
@@ -201,15 +315,26 @@ fn validate_scanned_pack_before_load<T>(
 ) -> Result<(T, String, Pack, Option<Pack>), ModelError> {
     let pack = Pack::from_checkpoint(target)?;
     let draft = draft_dir.map(Pack::open).transpose()?;
-    let target = crate::serve::check_packs(&pack, draft.as_ref(), allow_unvalidated)?;
+    let target = crate::serve::check_packs(target_dir, &pack, draft.as_ref(), allow_unvalidated)?;
     boot::mark("packs_checked", None);
     Ok((load()?, target, pack, draft))
 }
 
+/// Whether this boot loads the pack's MTP head. It does only when a drafter proposes from the head: a DFlash2 draft given with `--draft` takes
+/// its place, and `--no-drafts`, `--spec none` and `--spec copy` (which drafts from the context alone) never read it, so its weights, its KV
+/// planes and the exact prefix head are neither planned nor loaded. `mtp_k` in [`build_engine`] reads the same options, so a head loaded here
+/// is one the boot drafts with.
+pub fn loads_mtp_head(mtp_layers: usize, draft_dir: Option<&Path>, o: &ServeOptions) -> bool {
+    mtp_layers > 0 && draft_dir.is_none() && o.drafting && o.spec.uses_mtp()
+}
+
 pub fn build_engine(o: &ServeOptions) -> Result<Engine<FlashNextBackend>, ModelError> {
     check_flash_options(o)?;
-    let cfg = FlashNextConfig::from_dir(&o.model_dir).map_err(ModelError::Config)?;
+    let mut cfg = FlashNextConfig::from_dir(&o.model_dir).map_err(ModelError::Config)?;
     cfg.check_shapes().map_err(ModelError::Config)?;
+    if cfg.bringup_skip_ngram() {
+        boot::fact("bringup", "n-gram stage skipped (REXL3_BRINGUP_QWEN4_NO_NGRAM=1): not the model's function");
+    }
     // The declared prefill contract: the compensated-fp16 tensor-core hyper-connection pre-mix (hcg) is the
     // always-on default for tiled prefill on every qualifying shape (H % 4 == 0, hc >= 1, rank >= 1 — true of
     // this family); decode and GEMV prefill keep the fp32 `hcx::pre` reference. There is no switch (the env
@@ -222,7 +347,7 @@ pub fn build_engine(o: &ServeOptions) -> Result<Engine<FlashNextBackend>, ModelE
     let max_context = o.max_model_len.min(cfg.max_position_embeddings);
     // a DFlash2 draft given with `--draft` drafts instead of the MTP head, which is then left on disk (its KV planes are not planned)
     let draft_dir = draft_dir_of(o)?;
-    let with_mtp = cfg.mtp_layers > 0 && draft_dir.is_none();
+    let with_mtp = loads_mtp_head(cfg.mtp_layers, draft_dir, o);
     let profile = super::memory::memory_profile(
         &cfg,
         &MemoryOptions {
@@ -245,7 +370,7 @@ pub fn build_engine(o: &ServeOptions) -> Result<Engine<FlashNextBackend>, ModelE
     boot::mark("packs_scanned", None);
     let mode = warm_mode_from_env(std::env::var("REXL3_NGRAM_WARM").ok().as_deref());
     let (loaded, target_fp, pack, draft_pack) =
-        validate_scanned_pack_before_load(ck, draft_dir, o.allow_unvalidated_pack, || {
+        validate_scanned_pack_before_load(&o.model_dir, ck, draft_dir, o.allow_unvalidated_pack, || {
             let table_bytes = if mode != WarmMode::Off && !cfg.ple_layer_ids.is_empty() {
                 let table = NgramTable::open(&o.model_dir, &cfg).map_err(ModelError::Config)?;
                 (table.rows as u64)
@@ -260,6 +385,10 @@ pub fn build_engine(o: &ServeOptions) -> Result<Engine<FlashNextBackend>, ModelE
         })?;
     let (table_bytes, cuda_free) = loaded;
     boot::mark("cuda_ready", None);
+    // The device class decides the floor (a discrete GPU keeps its own small floor unless REXL3_MEMORY_FLOOR_GIB is set) and whether the
+    // weights come out of the host's MemAvailable. Resolved once, before the draft and the plan read it.
+    let integrated = hostmem::device_integrated();
+    let floor_bytes = crate::serve::floor_bytes_for_device(o.floor_bytes, integrated);
     let mut weight_bytes = weights
         .regions
         .iter()
@@ -279,7 +408,7 @@ pub fn build_engine(o: &ServeOptions) -> Result<Engine<FlashNextBackend>, ModelE
     // the model allocates later, is planned with the weights.
     let draft = match (draft_dir, draft_pack) {
         (Some(dir), Some(draft_pack)) => {
-            let d = load_draft_from(dir, &draft_pack, &cfg, &weights, o.slots, o.prefill_chunk, o.floor_bytes)?;
+            let d = load_draft_from(dir, &draft_pack, &cfg, &weights, o.slots, o.prefill_chunk, floor_bytes)?;
             let tap = super::model::tap_buffer_bytes(o.prefill_chunk.max(WINDOW_ROWS), cfg.hidden);
             weight_bytes = weight_bytes
                 .checked_add(tap)
@@ -302,9 +431,9 @@ pub fn build_engine(o: &ServeOptions) -> Result<Engine<FlashNextBackend>, ModelE
     let host = MemInfo::read();
     let want_warm = mode != WarmMode::Off
         && !cfg.ple_layer_ids.is_empty()
-        && wants_warm(mode, host.as_ref(), weight_bytes, table_bytes, o.floor_bytes);
-    let free = free_after_load(cuda_free, host.as_ref(), weight_bytes);
-    eprintln!("{}", hostmem::memory_view_line(cuda_free, host.as_ref(), o.floor_bytes));
+        && wants_warm(mode, host.as_ref(), warm_headroom_weights(integrated, weight_bytes), table_bytes, floor_bytes);
+    let free = free_after_load_on(cuda_free, host.as_ref(), integrated, weight_bytes);
+    eprintln!("{}", hostmem::memory_view_line_on(cuda_free, host.as_ref(), floor_bytes, integrated));
     eprintln!(
         "rexl3 event=flash_next_plan_weights weights_gib={:.2} warm_table_gib={:.2} ngram_warm={} free_after_gib={:.2} prefill_contract={}",
         gib(weight_bytes),
@@ -316,21 +445,22 @@ pub fn build_engine(o: &ServeOptions) -> Result<Engine<FlashNextBackend>, ModelE
     boot::fact("plan_free_gib", format!("{:.1}", gib(free)));
     boot::fact("ngram_warm", warm_word(want_warm, mode));
     boot::fact("prefill_contract", prefill_contract);
-    let kv_tokens_cap = o.kv_tokens.unwrap_or(max_context).min(max_context) as u64;
+    let kv_tokens_cap = crate::plan::requested_kv_tokens_for_window(o.kv_tokens, o.slots, max_context, o.max_model_len)
+        .map_err(ModelError::Config)?;
     let snapshot_bytes = prefix::snapshot_bytes_with(&cfg, with_mtp, draft.is_some());
-    // the cache is sized from the window, for `auto` and an explicit `--prefix-cache-mib` alike (`docs/PREFIX_CACHE_SIZING.md` section 5)
+    // the cache is sized from the window, for `auto` and an explicit `--prefix-cache-mib` alike (`docs/PREFIX_CACHE_SIZING.md` section 5); a
+    // pool-page cache (`--prefix-cache pool`) plans its snapshot slots and no pages (`plan_for_slots`)
     let plan_at = |slots: usize| {
-        plan_memory_cached_windowed(
+        plan_for_slots(
             &profile,
             free,
-            o.floor_bytes,
+            floor_bytes,
             slots,
             kv_tokens_cap,
-            0,
             o.prefix_cache.request(),
             snapshot_bytes,
-            0,
             max_context as u64,
+            o.prefix_pool,
         )
     };
     let choice = choose_slots(o.slots, o.slots_auto, kv_tokens_cap, plan_at).map_err(|e| {
@@ -352,19 +482,21 @@ pub fn build_engine(o: &ServeOptions) -> Result<Engine<FlashNextBackend>, ModelE
         gib(free)
     );
     if plan.cache.enabled() {
+        // a pool-page cache reaches the pool (`prefix_reach_tokens`): its line names the mode, and no reach warning is due for it
+        let reach = prefix_reach_tokens(&plan, o.prefix_pool);
         eprintln!(
-            "rexl3 event=flash_next_prefix_plan entries={} pages={} gib={:.2} reach_tokens={} window={max_context}",
+            "rexl3 event=flash_next_prefix_plan entries={} pages={} gib={:.2} reach_tokens={reach} window={max_context} mode={}",
             plan.cache.snapshot_slots,
             plan.cache.page_blocks,
             gib(plan.cache.bytes()),
-            plan.cache.reach_tokens()
+            if o.prefix_pool { "pool" } else { "region" }
         );
-        boot::fact("prefix_cache_reach_tokens", plan.cache.reach_tokens().to_string());
-        if plan.cache.reach_tokens() < max_context as u64 {
-            eprintln!(
-                "rexl3 level=warn event=prefix_cache_reach reach_tokens={} window={max_context} note=\"a prompt longer than the reach is never served from the cache; raise --prefix-cache-mib\"",
-                plan.cache.reach_tokens()
-            );
+        boot::fact("prefix_cache_reach_tokens", reach.to_string());
+        if o.prefix_pool {
+            boot::fact("prefix_cache_mode", "pool");
+        }
+        if let Some(note) = prefix_reach_warning(reach, o.prefix_pool, max_context as u64) {
+            eprintln!("rexl3 level=warn event=prefix_cache_reach reach_tokens={reach} window={max_context} note=\"{note}\"");
         }
     } else {
         let reason = if o.prefix_cache == PrefixCacheOption::Off { "off" } else { "insufficient spare memory for two entries" };
@@ -399,13 +531,14 @@ pub fn build_engine(o: &ServeOptions) -> Result<Engine<FlashNextBackend>, ModelE
             "Flash-Next weights and engine buffers",
             e,
             weight_bytes.saturating_add(plan.planned_bytes(slots)),
-            o.floor_bytes,
+            floor_bytes,
             host.as_ref(),
         )
     })?;
     // the scan has served the load: its host memory is released before the prefix arena is allocated
     drop(pack);
     // the draft joins the model before its snapshot arena (whose slots then keep the draft's window) and before any forward (the taps)
+    let has_dflash = draft.is_some();
     if let Some(d) = draft {
         model.enable_dflash(d.draft, d.weight_bytes, d.sub_head_bytes)?;
     }
@@ -416,28 +549,55 @@ pub fn build_engine(o: &ServeOptions) -> Result<Engine<FlashNextBackend>, ModelE
     };
     let mut backend = FlashNextBackend::new(model, o.prefill_chunk, mtp_k);
     if let Some(fingerprint) = fingerprint {
-        backend = backend.with_prefix_cache(plan.cache, fingerprint).map_err(|e| {
+        // a pool-page cache keeps its entries in the pool's idle pages: its budget has no pages of its own (`with_pool_prefix_cache`)
+        let arena = if o.prefix_pool {
+            backend.with_pool_prefix_cache(plan.cache, fingerprint)
+        } else {
+            backend.with_prefix_cache(plan.cache, fingerprint)
+        };
+        backend = arena.map_err(|e| {
             crate::serve::allocation_error(
                 "Flash-Next prefix snapshot arena",
                 e,
                 weight_bytes.saturating_add(plan.planned_bytes(slots)),
-                o.floor_bytes,
+                floor_bytes,
                 host.as_ref(),
             )
         })?;
     }
     let mm = ModelMemory::from_profile(&profile, 0, 0);
-    let admission = plan.admission(mm, slots, max_context).map_err(|e| ModelError::Config(e.to_string()))?;
+    let pools = plan.pools(mm, slots, max_context).map_err(|e| ModelError::Config(e.to_string()))?;
     let drafting = o.drafting && o.spec.drafts();
     let make = make_drafter(drafting);
     boot::mark("kv_planned", Some(gib(plan.kv_tokens * profile.kv_bytes_per_token())));
-    let engine = Engine::new(
+    let engine = gb_engine::EngineBuilder::new(
         backend,
-        admission,
-        EngineConfig { max_rows: WINDOW_ROWS, max_drafts: 7, cost: CostModel::from_table(STEP_MS.to_vec()), drafting },
+        pools,
+        EngineConfig {
+            max_rows: WINDOW_ROWS,
+            max_drafts: 7,
+            cost: CostModel::from_table(step_table_for(cfg.member, integrated).to_vec()),
+            drafting,
+        },
         make,
-    );
-    Ok(engine.with_prefix_cache(flash_next_prefix_config(&|name| std::env::var(name).ok())?))
+    )
+    .build();
+    let engine = engine.with_prefix_cache(flash_next_prefix_config(&|name| std::env::var(name).ok())?);
+    // the MTP head drafts one stream at a time, so a round's head cost grows with the streams it drafts for: a model with a measured
+    // round cost decides before the head runs which streams draft (`mtp_budget`); a DFlash2 draft keeps its own arbiter
+    if mtp_k == 0 || has_dflash {
+        return Ok(engine);
+    }
+    match super::mtp_budget::budget(super::mtp_budget::table_for(&cfg))? {
+        Some((policy, cost)) => {
+            eprintln!(
+                "rexl3 event=spec_budget policy={} drafter=mtp family=qwen_flash_next",
+                format!("{policy:?}").to_lowercase()
+            );
+            Ok(engine.with_budget(policy, cost))
+        }
+        None => Ok(engine),
+    }
 }
 
 /// The DFlash2 draft directory this boot drafts with: `--draft` when drafting is on. `--spec mtp` names the pack's MTP head, so it is
@@ -513,13 +673,14 @@ fn load_checked_draft(
     let form = if pack.has_group("fc") { "exl3" } else { "bf16" };
     let before = MemInfo::read().map(|m| m.available);
     // one arena block sized to the pack, not the default 1 GiB blocks (their unused tail would be most of a 0.5 GiB draft's footprint)
-    let mut ctx = crate::loadctx::LoadCtx::from_env_with_block(crate::draft::arena_block_bytes(pack));
+    let fp8 = crate::draft::use_fp8_draft(*cfg.member.draft_geom());
+    let mut ctx = crate::loadctx::LoadCtx::from_env_with_block(crate::draft::arena_block_bytes(pack, fp8));
     // the absorbs come in pieces of at most one window (`model_dflash.rs`), so the draft's context scratch is sized for one piece
     let ctx_rows = chunk.min(super::dflash::WINDOW);
     let (draft, bytes) = crate::draft::Draft::declare_geom(
         &mut ctx,
         pack,
-        crate::draft::DraftGeom::FLASH_NEXT,
+        *cfg.member.draft_geom(),
         head_bits,
         cfg.vocab,
         slots,
@@ -527,7 +688,7 @@ fn load_checked_draft(
         crate::draft::BLOCK,
     )?;
     ctx.finish()?;
-    let ring = gb_cuda::dflash2::DraftCtxLayout::qwen38(slots).total_bytes() as u64;
+    let ring = gb_cuda::dflash2::DraftCtxLayout::with_kv_heads(slots, cfg.member.draft_geom().kv_heads).total_bytes() as u64;
     let after = MemInfo::read().map(|m| m.available);
     let total_bytes = match (before, after) {
         (Some(b), Some(a)) => b.saturating_sub(a).max(bytes as u64),
@@ -556,3 +717,76 @@ fn flash_next_prefix_config(var: &dyn Fn(&str) -> Option<String>) -> Result<gb_e
 #[cfg(test)]
 #[path = "engine_tests.rs"]
 mod tests;
+
+/// The Qwen4 boot's decisions, checked where they are made: the step table the cost model reads, the rule that loads the MTP head, the
+/// warm headroom of a discrete device, and the floor a boot keeps. The floor reads the process environment through the function the boot
+/// calls, so its defaults are asserted only when `REXL3_MEMORY_FLOOR_GIB` is unset, and the override is asserted when it is set.
+#[cfg(test)]
+mod qwen4_boot_tests {
+    use super::*;
+    use crate::serve::{floor_bytes_for_device, SpecMode, DISCRETE_MEMORY_FLOOR};
+
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn the_qwen4_cost_table_is_the_gb10_measurement_and_the_unified_cost_model_reads_the_flash_next_table() {
+        let ms: Vec<f64> = QWEN4_STEP_MS.iter().map(|&(_, ms)| ms).collect();
+        assert_eq!(ms, vec![17.1, 20.2, 22.6, 25.0, 27.3, 29.5, 34.0, 52.0, 84.0, 145.0]);
+        // both members price a unified-memory round from STEP_MS: the Qwen4 table fails the Stage-4 burst proof
+        assert_eq!(step_table(Member::Qwen4Moe), STEP_MS, "by value: the Qwen4 member reads the Flash-Next table here");
+        assert_eq!(step_table(Member::FlashNext), STEP_MS);
+        // a one-row round is priced at the table the member reads
+        assert!((CostModel::from_table(step_table(Member::Qwen4Moe).to_vec()).ms(1) - 29.0).abs() < 1e-9);
+        assert!((CostModel::from_table(step_table(Member::FlashNext).to_vec()).ms(1) - 29.0).abs() < 1e-9);
+        // the table meets the cost model's contract: rows strictly increase and the cost never decreases
+        assert!(QWEN4_STEP_MS.windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 <= w[1].1));
+    }
+
+    #[test]
+    fn the_mtp_head_loads_only_where_a_drafter_proposes_from_it() {
+        let opts = |drafting: bool, spec: SpecMode| {
+            let mut o = ServeOptions::new(std::path::PathBuf::from("/nonexistent"));
+            o.drafting = drafting;
+            o.spec = spec;
+            o
+        };
+        // the default serve and an explicit MTP serve load the head
+        assert!(loads_mtp_head(1, None, &opts(true, SpecMode::Auto)));
+        assert!(loads_mtp_head(1, None, &opts(true, SpecMode::Mtp)));
+        // `--spec none` and `--spec copy` never propose from the head, so it is neither loaded nor planned
+        assert!(!loads_mtp_head(1, None, &opts(true, SpecMode::None)));
+        assert!(!loads_mtp_head(1, None, &opts(true, SpecMode::Copy)));
+        // without drafting nothing proposes, whatever the spec
+        assert!(!loads_mtp_head(1, None, &opts(false, SpecMode::Auto)));
+        assert!(!loads_mtp_head(1, None, &opts(false, SpecMode::Mtp)));
+        // a DFlash2 draft takes the head's place, and a pack without MTP layers has no head
+        assert!(!loads_mtp_head(1, Some(std::path::Path::new("/draft")), &opts(true, SpecMode::Auto)));
+        assert!(!loads_mtp_head(0, None, &opts(true, SpecMode::Mtp)));
+    }
+
+    /// A discrete GPU's weights live in its own VRAM, so they do not come out of the host's available memory: with 40 GiB available, a
+    /// 36 GiB table warms on a discrete device whose 40 GiB of weights are not measured against the host, and not on a unified one.
+    #[test]
+    fn a_discrete_devices_weights_do_not_come_out_of_the_host_headroom() {
+        let host = MemInfo { available: 40 * GIB, ..MemInfo::default() };
+        let (weights, table, floor) = (40 * GIB, 36 * GIB, DISCRETE_MEMORY_FLOOR);
+        assert!(wants_warm(WarmMode::Auto, Some(&host), warm_headroom_weights(false, weights), table, floor));
+        assert!(!wants_warm(WarmMode::Auto, Some(&host), warm_headroom_weights(true, weights), table, floor));
+        assert_eq!((warm_headroom_weights(true, weights), warm_headroom_weights(false, weights)), (weights, 0));
+    }
+
+    /// A discrete GPU keeps 0.5 GiB and a unified-memory device keeps the options' 8 GiB, unless `REXL3_MEMORY_FLOOR_GIB` is set: an
+    /// explicit floor wins on both classes.
+    #[test]
+    fn the_boot_floor_is_the_discrete_default_unless_the_environment_sets_one() {
+        let unified_default = 8 * GIB;
+        if std::env::var_os("REXL3_MEMORY_FLOOR_GIB").is_some() {
+            eprintln!("REXL3_MEMORY_FLOOR_GIB is set in this environment: the default floors are not asserted");
+            assert_eq!(floor_bytes_for_device(3 * GIB, false), 3 * GIB, "an explicit floor wins on a discrete device");
+            assert_eq!(floor_bytes_for_device(3 * GIB, true), 3 * GIB, "an explicit floor wins on a unified device");
+            return;
+        }
+        assert_eq!(floor_bytes_for_device(unified_default, false), DISCRETE_MEMORY_FLOOR);
+        assert_eq!(floor_bytes_for_device(unified_default, true), unified_default);
+    }
+}

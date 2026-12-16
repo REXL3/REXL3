@@ -7,6 +7,7 @@
 //! The costs are this family's measured step table (`engine::STEP_MS`) and a draft call MEASURED on a GB10 (a steady round under nsys:
 //! 4.4 ms for one sequence; `tests/flash_next_dflash2.rs`), each rescaled by what the server observes, as GLM's are.
 
+use super::config::Member;
 use gb_sched::CostModel;
 use gb_spec::arbiter::{Arbiter, ArbiterConfig, ArbiterCost, Ask, Choice};
 use gb_spec::CopyDrafter;
@@ -21,7 +22,20 @@ pub const DRAFT_PER_STREAM_MS: f64 = 0.6;
 pub const MAX_DEPTH: usize = crate::draft::DRAFTS;
 
 const SCALE_DECAY: f64 = 0.9;
-const SCALE_RANGE: (f64, f64) = (0.7, 1.6);
+const SCALE_HIGH: f64 = 1.6;
+/// Flash-Next keeps its GB10 low bound (0.7x its prior).
+const FLASH_NEXT_SCALE_LOW: f64 = 0.7;
+/// Qwen4-35B-A3B only: wide on the low side (0.15) so fast discrete GPUs (RTX 4090/5090/PRO 6000) converge to their actual observed
+/// verify/draft milliseconds instead of clamping at 0.7x a GB10 prior.
+const QWEN4_SCALE_LOW: f64 = 0.15;
+
+/// The clamp range of a member's scales.
+fn scale_range(member: Member) -> (f64, f64) {
+    match member {
+        Member::FlashNext => (FLASH_NEXT_SCALE_LOW, SCALE_HIGH),
+        Member::Qwen4Moe => (QWEN4_SCALE_LOW, SCALE_HIGH),
+    }
+}
 
 /// What a Flash-Next round costs: the verify window by its rows (the family's step table) and the draft call, each times a scale that
 /// tracks what was observed.
@@ -29,28 +43,29 @@ pub struct FnCost {
     verify: CostModel,
     pub verify_scale: f64,
     pub draft_scale: f64,
+    range: (f64, f64),
 }
 
 impl FnCost {
-    pub fn new(step_ms: &[(usize, f64)]) -> Self {
-        Self { verify: CostModel::from_table(step_ms.to_vec()), verify_scale: 1.0, draft_scale: 1.0 }
+    pub fn new(member: Member, step_ms: &[(usize, f64)]) -> Self {
+        Self { verify: CostModel::from_table(step_ms.to_vec()), verify_scale: 1.0, draft_scale: 1.0, range: scale_range(member) }
     }
-    fn blend(scale: f64, ratio: f64) -> f64 {
+    fn blend(range: (f64, f64), scale: f64, ratio: f64) -> f64 {
         if !ratio.is_finite() || ratio <= 0.0 {
             return scale;
         }
-        (scale * SCALE_DECAY + ratio * (1.0 - SCALE_DECAY)).clamp(SCALE_RANGE.0, SCALE_RANGE.1)
+        (scale * SCALE_DECAY + ratio * (1.0 - SCALE_DECAY)).clamp(range.0, range.1)
     }
     fn draft_unscaled(streams: usize) -> f64 {
         DRAFT_MS + DRAFT_PER_STREAM_MS * streams.saturating_sub(1) as f64
     }
     /// A window of `rows` rows took `ms`.
     pub fn observe_window(&mut self, rows: usize, ms: f64) {
-        self.verify_scale = Self::blend(self.verify_scale, ms / self.verify.ms(rows));
+        self.verify_scale = Self::blend(self.range, self.verify_scale, ms / self.verify.ms(rows));
     }
     /// A draft call for `streams` sequences took `ms`.
     pub fn observe_draft(&mut self, streams: usize, ms: f64) {
-        self.draft_scale = Self::blend(self.draft_scale, ms / Self::draft_unscaled(streams));
+        self.draft_scale = Self::blend(self.range, self.draft_scale, ms / Self::draft_unscaled(streams));
     }
 }
 
@@ -111,8 +126,13 @@ pub enum Pick {
 }
 
 impl DraftSpec {
-    pub fn new(step_ms: &[(usize, f64)]) -> Self {
-        Self { arbiter: Arbiter::new(config()), cost: FnCost::new(step_ms), copy: BTreeMap::new(), rounds: BTreeMap::new() }
+    pub fn new(member: Member, step_ms: &[(usize, f64)]) -> Self {
+        Self {
+            arbiter: Arbiter::new(config()),
+            cost: FnCost::new(member, step_ms),
+            copy: BTreeMap::new(),
+            rounds: BTreeMap::new(),
+        }
     }
 
     /// A new sequence in `slot`: its estimates start from the priors, its copy drafter from nothing.
@@ -187,7 +207,7 @@ mod tests {
     fn a_stream_whose_drafts_land_is_drafted_deep_and_one_whose_drafts_miss_is_not() {
         let toks: Vec<u32> = (0..50).collect();
         // a stream that accepts every draft: the arbiter goes deep
-        let mut s = DraftSpec::new(STEP);
+        let mut s = DraftSpec::new(Member::FlashNext, STEP);
         s.begin(0);
         let mut last = 0;
         for _ in 0..30 {
@@ -200,7 +220,7 @@ mod tests {
         }
         assert_eq!(last, MAX_DEPTH, "every draft accepted: the whole block");
         // a stream whose first draft always misses: the arbiter stops drafting it (probes aside)
-        let mut s = DraftSpec::new(STEP);
+        let mut s = DraftSpec::new(Member::FlashNext, STEP);
         s.begin(1);
         let mut drafted = Vec::new();
         for _ in 0..40 {
@@ -216,7 +236,7 @@ mod tests {
 
     #[test]
     fn a_stream_without_a_ready_context_is_never_asked_for_drafts() {
-        let mut s = DraftSpec::new(STEP);
+        let mut s = DraftSpec::new(Member::FlashNext, STEP);
         let toks: Vec<u32> = (0..10).collect();
         for p in s.choose(&[(0, &toks, 7, false), (1, &toks, 7, false)]) {
             assert!(!matches!(p, Pick::Draft(_)), "{p:?}");
@@ -225,14 +245,16 @@ mod tests {
 
     #[test]
     fn the_costs_follow_what_is_observed_within_bounds() {
-        let mut c = FnCost::new(STEP);
-        assert!((c.verify_ms(8) - 59.2).abs() < 1e-9 && (c.mtp_ms(1, 0, 7) - DRAFT_MS).abs() < 1e-9);
-        assert_eq!(c.mtp_ms(2, 0, 1), c.mtp_ms(2, 0, 7), "the block costs the same whatever the depth");
-        assert_eq!(c.mtp_ms(1, 0, 0), 0.0);
-        for _ in 0..100 {
-            c.observe_window(8, 2.0 * 59.2);
-            c.observe_draft(1, 0.1);
+        for (member, low) in [(Member::FlashNext, FLASH_NEXT_SCALE_LOW), (Member::Qwen4Moe, QWEN4_SCALE_LOW)] {
+            let mut c = FnCost::new(member, STEP);
+            assert!((c.verify_ms(8) - 59.2).abs() < 1e-9 && (c.mtp_ms(1, 0, 7) - DRAFT_MS).abs() < 1e-9);
+            assert_eq!(c.mtp_ms(2, 0, 1), c.mtp_ms(2, 0, 7), "the block costs the same whatever the depth");
+            assert_eq!(c.mtp_ms(1, 0, 0), 0.0);
+            for _ in 0..100 {
+                c.observe_window(8, 2.0 * 59.2);
+                c.observe_draft(1, 0.1);
+            }
+            assert!((c.verify_scale - SCALE_HIGH).abs() < 1e-9 && (c.draft_scale - low).abs() < 1e-9, "{member:?}");
         }
-        assert!((c.verify_scale - SCALE_RANGE.1).abs() < 1e-9 && (c.draft_scale - SCALE_RANGE.0).abs() < 1e-9);
     }
 }

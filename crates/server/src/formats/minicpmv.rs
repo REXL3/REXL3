@@ -534,6 +534,7 @@ impl VideoIngress for MiniCpmFormat {
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ingest_frames(
         &self,
         tok: &Tok,
@@ -542,6 +543,7 @@ impl VideoIngress for MiniCpmFormat {
         limits: &Limits,
         render_limit: usize,
         service: &gb_model::serve::VisionService,
+        cache: &crate::vision_cache::VisionFeatureCache,
         work: Option<&RequestWork>,
         fetch: &mut dyn FnMut(&ImageRef) -> Result<Vec<u8>, ApiError>,
     ) -> Result<Ingested, ApiError> {
@@ -637,11 +639,10 @@ impl VideoIngress for MiniCpmFormat {
                     }
                 }
                 check()?;
-                let enc = service
-                    .encode_checked(&pre, || {
-                        check().map_err(|_| gb_model::error::ModelError::Request("image work cancelled".into()))
-                    })
-                    .map_err(|e| check().err().unwrap_or_else(|| encode_error(r, e)))?;
+                let enc = crate::vision_cache::encode_relieving(cache, service, &pre, &|| {
+                    check().map_err(|_| gb_model::error::ModelError::Request("image work cancelled".into()))
+                })
+                .map_err(|e| check().err().unwrap_or_else(|| encode_error(r, e)))?;
                 let layout = layout_of(&*enc.features)
                     .ok_or_else(|| ApiError::bad("the image encoder returned features this chat format does not know"))?;
                 let key = gb_sched::image_content_hash(pre.pixel_hash, pre.size.0 as u32, pre.size.1 as u32, key_id);

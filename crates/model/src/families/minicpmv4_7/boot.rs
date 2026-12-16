@@ -33,7 +33,10 @@ use crate::error::ModelError;
 use crate::hostmem::{self, MemInfo};
 use crate::memory::MemoryOptions;
 use crate::pack::Pack;
-use crate::plan::{choose_slots, plan_memory_cached, MemoryPlan, MIN_TOKENS_PER_SLOT};
+use crate::plan::{
+    choose_slots, plan_memory_cached, plan_memory_pool_cached_reserved, MemoryPlan, MIN_TOKENS_PER_SLOT,
+    POOL_UNPROVEN_SPARE_BYTES,
+};
 use crate::serve::{gib, ServeOptions};
 use gb_cuda::fn_moe::COOPMK_SHAPES;
 use gb_engine::{boot, ServeEngine};
@@ -221,8 +224,22 @@ pub fn plan_boot(
     cuda_free: u64,
     host: Option<&MemInfo>,
 ) -> Result<BootPlan, ModelError> {
+    plan_boot_on(cfg, o, weight_bytes, cuda_free, host, true)
+}
+
+/// [`plan_boot`] for an explicit device class (`hostmem::device_integrated`): a discrete GPU's admission is sized from the smaller of
+/// its free bytes and the host's `MemAvailable` (`hostmem::planning_free_on`). The boot calls this; at `integrated` == true it is
+/// [`plan_boot`] to the byte.
+pub fn plan_boot_on(
+    cfg: &MiniCpmConfig,
+    o: &ServeOptions,
+    weight_bytes: u64,
+    cuda_free: u64,
+    host: Option<&MemInfo>,
+    integrated: bool,
+) -> Result<BootPlan, ModelError> {
     let draft = draft_for(o, cfg)?;
-    plan_boot_with(cfg, o, draft, weight_bytes, cuda_free, host)
+    plan_boot_with_on(cfg, o, draft, weight_bytes, cuda_free, host, integrated)
 }
 
 /// [`plan_boot`] with the draft already read by [`draft_for`]: what the host tests of the plan with the draft, the tower and the cache
@@ -235,11 +252,24 @@ pub fn plan_boot_with(
     cuda_free: u64,
     host: Option<&MemInfo>,
 ) -> Result<BootPlan, ModelError> {
+    plan_boot_with_on(cfg, o, draft, weight_bytes, cuda_free, host, true)
+}
+
+/// [`plan_boot_with`] for an explicit device class (see [`plan_boot_on`]).
+pub fn plan_boot_with_on(
+    cfg: &MiniCpmConfig,
+    o: &ServeOptions,
+    draft: Option<DraftPlan>,
+    weight_bytes: u64,
+    cuda_free: u64,
+    host: Option<&MemInfo>,
+    integrated: bool,
+) -> Result<BootPlan, ModelError> {
     let (profile, max_context) = boot_profile_with(cfg, o, draft.as_ref())?;
     // the draft's weights are paid for like the target's; its pages are inside the plan's page size and its overflow pages in the
     // slot's state (the profile above was built with its config)
     let draft_bytes = draft.as_ref().map_or(0, |d| d.weight_bytes);
-    let planning_free = hostmem::planning_free(cuda_free, host);
+    let planning_free = hostmem::planning_free_on(cuda_free, host, integrated);
     // the tower (E5b) is loaded after the plan is made: its weights come out of what the planner is given, and its workspace and the
     // feature buffers of the images in flight are the plan's vision reserve (they move with the slot count); the draft's weights are
     // paid for like the target's
@@ -262,7 +292,8 @@ pub fn plan_boot_with(
         )));
     }
     let free = planning_free - resident;
-    let cap = o.kv_tokens.unwrap_or(max_context).min(max_context) as u64;
+    let cap = crate::plan::requested_kv_tokens_for_window(o.kv_tokens, o.slots, max_context, o.max_model_len)
+        .map_err(ModelError::Config)?;
     // the tower's reserve (E5b): one workspace and the features of the images a slot may hold, which move with the slot count
     let images = crate::serve::memory_options(o, false).vision;
     // the prefix cache (E6b): an explicit size is carved out before the KV pool is sized, `auto` takes at most half of what the pool
@@ -275,7 +306,25 @@ pub fn plan_boot_with(
                 .map_err(|_| crate::plan::PlanError::Overflow("vision reserve"))?,
             None => 0,
         };
-        plan_memory_cached(&profile, free, o.floor_bytes, slots, cap, reserve, o.prefix_cache.request(), snapshot_bytes, 0)
+        if o.prefix_pool {
+            // `--prefix-cache pool`: the cache's entries keep the pool's idle pages (snapshot slots and no pages of its own, any slot count);
+            // snapshot slots beyond the minimum come from the spare as Flash-Next's do
+            plan_memory_pool_cached_reserved(
+                &profile,
+                free,
+                o.floor_bytes,
+                slots,
+                cap,
+                reserve,
+                snapshot_bytes,
+                0,
+                max_context as u64,
+                true,
+                POOL_UNPROVEN_SPARE_BYTES,
+            )
+        } else {
+            plan_memory_cached(&profile, free, o.floor_bytes, slots, cap, reserve, o.prefix_cache.request(), snapshot_bytes, 0)
+        }
     };
     let choice = choose_slots(o.slots, o.slots_auto, cap, plan_at).map_err(|e| {
         ModelError::Config(format!(
@@ -568,7 +617,7 @@ pub fn boot_with(o: &ServeOptions, extras: BootExtras) -> Result<LoadedModel, Mo
         None => None,
     };
     let draft_fingerprint = draft_pack.as_ref().map(|p| crate::fingerprint::fingerprint(&p.ck));
-    crate::serve::check_packs(&pack, draft_pack.as_ref(), o.allow_unvalidated_pack)?;
+    crate::serve::check_packs(&o.model_dir, &pack, draft_pack.as_ref(), o.allow_unvalidated_pack)?;
     let validated = crate::fingerprint::validated_pack(&fingerprint, draft_fingerprint.as_deref());
     sec.validate = t.elapsed().as_secs_f64();
     boot::mark("packs_checked", None);
@@ -591,8 +640,9 @@ pub fn boot_with(o: &ServeOptions, extras: BootExtras) -> Result<LoadedModel, Mo
     let t = Instant::now();
     let cuda_free = gb_cuda::rt::mem_info()?.0 as u64;
     let host_before = MemInfo::read();
-    eprintln!("{}", hostmem::memory_view_line(cuda_free, host_before.as_ref(), o.floor_bytes));
-    let plan = plan_boot(&cfg, o, map.upload_bytes(), cuda_free, host_before.as_ref())?;
+    let integrated = hostmem::device_integrated();
+    eprintln!("{}", hostmem::memory_view_line_on(cuda_free, host_before.as_ref(), o.floor_bytes, integrated));
+    let plan = plan_boot_on(&cfg, o, map.upload_bytes(), cuda_free, host_before.as_ref(), integrated)?;
     sec.plan = t.elapsed().as_secs_f64();
     eprintln!(
         "rexl3 event=minicpm_plan weights_gib={:.2} free_after_gib={:.2} slots={} kv_pages={} kv_tokens={} reserve_gib={:.2}",
@@ -845,6 +895,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn kv_tokens_past_one_context_is_the_pool_planned_and_past_slots_times_the_window_refused() {
+        // `--slots 8 --max-model-len 8192 --kv-tokens 65536`: eight 8K sequences share a 65,536-token pool, not one 8K context
+        let cfg = real();
+        let w = weights();
+        let mut o = opts(8);
+        o.max_model_len = 8192;
+        o.kv_tokens = Some(65_536);
+        let p = plan_boot(&cfg, &o, w, 90 * GIB, Some(&host(113))).unwrap();
+        assert_eq!((p.slots, p.max_context), (8, 8192));
+        assert_eq!(p.memory.kv_tokens, 65_536);
+        // one token past slots x window is refused by name instead
+        o.kv_tokens = Some(65_537);
+        let refused = plan_boot(&cfg, &o, w, 90 * GIB, Some(&host(113))).unwrap_err().to_string();
+        assert!(refused.contains("--kv-tokens 65537"), "{refused}");
+    }
+
     /// E6b: the prefix cache's bytes are planned and allocated with the pool. An explicit size is carved out first (the pool keeps
     /// the plan it had without a cache, shrunk only by what the size takes), `auto` only spends what the pool left, a size too small
     /// for two entries is refused by name, and at every slot count the plan stays inside what it was given and prices the arena.
@@ -892,6 +959,22 @@ mod tests {
         let o = ServeOptions { prefix_cache: Mib(2 * unit / (1 << 20)), ..opts(4) };
         let e = plan_boot(&cfg, &o, w, 90 * GIB, Some(&host(113))).unwrap_err().to_string();
         assert!(e.contains("--prefix-cache-mib") && e.contains("cannot hold two entries"), "{e}");
+    }
+
+    #[test]
+    fn a_discrete_card_is_admitted_against_its_own_free_bytes() {
+        let cfg = real();
+        let w = weights();
+        // 113 GiB of MemAvailable, but the card has 4.7 GiB: the device-aware admission refuses against the card's figure
+        let free = (4.7 * GIB as f64) as u64;
+        let e = plan_boot_on(&cfg, &opts(4), w, free, Some(&host(113)), false).unwrap_err().to_string();
+        assert!(e.contains("MiniCPM-V-4.7 weights do not fit") && e.contains("4.7 GiB available"), "{e}");
+        // the GB10: plan_boot_on at integrated == true is plan_boot to the byte
+        for slots in [1, 4, 8] {
+            let a = plan_boot(&cfg, &opts(slots), w, 90 * GIB, Some(&host(113))).unwrap();
+            let b = plan_boot_on(&cfg, &opts(slots), w, 90 * GIB, Some(&host(113)), true).unwrap();
+            assert_eq!(format!("{a:?}"), format!("{b:?}"), "{slots} slots");
+        }
     }
 
     #[test]

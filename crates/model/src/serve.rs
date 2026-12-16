@@ -12,7 +12,10 @@ use crate::loadctx::{LoadCtx, LoadMode};
 use crate::loadstats::{self, Component};
 use crate::memory::{MemoryOptions, VisionOptions};
 use crate::pack::Pack;
-use crate::plan::{plan_memory_cached_windowed, CacheRequest, AUTO_CACHE_CAP_BYTES};
+use crate::plan::{
+    plan_memory_cached_windowed, plan_memory_pool_cached_reserved, prefix_reach_tokens, prefix_reach_warning, CacheRequest,
+    AUTO_CACHE_CAP_BYTES, POOL_UNPROVEN_SPARE_BYTES,
+};
 use crate::snapshot::SnapPool;
 use crate::weights::Weights;
 use gb_engine::{boot, Drafter, Engine, EngineConfig, NoDrafts, PrefixConfig, ServeEngine};
@@ -194,7 +197,8 @@ pub struct ServeOptions {
     pub slots_auto: bool,
     /// Longest context accepted (prompt + generation).
     pub max_model_len: usize,
-    /// KV tokens to provide across all sequences (defaults to one full-length context).
+    /// KV tokens to provide across all sequences. Defaults to one full-length context; up to `slots` full contexts is honored, and
+    /// more is refused by name at boot. DeepSeek-V4.1 and Inkling-2 fix their pool from `slots` and `max_model_len` and refuse it.
     pub kv_tokens: Option<usize>,
     /// Co-tenancy headroom (`--kv-headroom-tokens`, default 0): KV tokens planned ON TOP of the pool `kv_tokens` gives (one context by default),
     /// so that while one request holds a whole context the others still find pages. One request is still limited to the context; the planner
@@ -235,8 +239,8 @@ pub struct ServeOptions {
     /// The prefix cache. A family that has none (`ModelFamily::prefix_cache`) is started with this forced to `Off`.
     pub prefix_cache: PrefixCacheOption,
     /// `--prefix-cache pool`: the cache keeps its entries in the KV pool's idle pages (no pages of its own; the planner's
-    /// `plan_memory_pool_cached`, the engine's room step) instead of a region of its own. With `prefix_cache` `On`; one slot; refused by name
-    /// for a family that has not built it (`ModelFamily::prefix_cache_in_pool`). `false`: the cache of `prefix_cache`, as always.
+    /// `plan_memory_pool_cached`, the engine's room step) instead of a region of its own, at any slot count. With `prefix_cache` `On`;
+    /// refused by name for a family that has not built it (`ModelFamily::prefix_cache_in_pool`). `false`: the cache of `prefix_cache`.
     pub prefix_pool: bool,
     /// Tensor parallelism across processes (`--tp-ranks`, `--tp-rank`, `--tp-peer`; `docs/NEMOTRON_TP.md`). `None`, and a group of one
     /// rank, are the single-process engine.
@@ -507,7 +511,7 @@ pub fn check_pack_dirs(o: &ServeOptions) -> Result<(), ModelError> {
         None => None,
     };
     // Only the operator's flag widens the gate: no family, and nothing a pack's config says, serves an unlisted pack without it.
-    check_packs(&target, draft.as_ref(), o.allow_unvalidated_pack).map_err(|e| match e {
+    check_packs(&o.model_dir, &target, draft.as_ref(), o.allow_unvalidated_pack).map_err(|e| match e {
         ModelError::Config(m) => ModelError::Config(format!("{}: {m}", o.model_dir.display())),
         e => e,
     })?;
@@ -555,9 +559,15 @@ pub fn pack_verdict(
     }
 }
 
-/// Check the target against the validated list and the draft by structure ([`pack_verdict`]). Records the fingerprints and the verdict as
-/// boot facts (`pack_validated`, `draft_validated`); returns the target's fingerprint.
-pub fn check_packs(target: &Pack, draft: Option<&Pack>, allow_unvalidated: bool) -> Result<String, ModelError> {
+/// Check the target against the validated list and the draft by structure ([`pack_verdict`]); a pack the list does not take is then
+/// checked against the local validation receipt in `target_dir` ([`crate::local_validation`]). Records the fingerprints and the verdict
+/// as boot facts (`pack_validated`, `draft_validated`); returns the target's fingerprint.
+pub fn check_packs(
+    target_dir: &Path,
+    target: &Pack,
+    draft: Option<&Pack>,
+    allow_unvalidated: bool,
+) -> Result<String, ModelError> {
     let t = crate::fingerprint::fingerprint(&target.ck);
     let d = draft.map(|p| crate::fingerprint::fingerprint(&p.ck));
     boot::fact("target_fingerprint", t.clone());
@@ -574,7 +584,36 @@ pub fn check_packs(target: &Pack, draft: Option<&Pack>, allow_unvalidated: bool)
             }
             Ok(t)
         }
-        Err(why) if allow_unvalidated => {
+        // not on the list: a local validation receipt that covers the pack serves it as `local`; one that does not is a refusal that names
+        // every difference (or, with the operator's flag, an unvalidated pack whose warning line says why the receipt did not count)
+        Err(listed) => {
+            let local = crate::local_validation::check(target_dir, &t, d.as_deref());
+            if let Ok(Some(r)) = &local {
+                let verdict = r.verdict();
+                eprintln!(
+                    "rexl3 event=pack_validated_local target={t} draft={} receipt={}",
+                    d.as_deref().unwrap_or("none"),
+                    r.file_sha256
+                );
+                boot::fact("pack_validated", verdict.clone());
+                if d.is_some() {
+                    boot::fact("draft_validated", verdict);
+                }
+                return Ok(t);
+            }
+            let why = match local {
+                Err(receipt) => format!("{listed}; {receipt}"),
+                _ => listed,
+            };
+            unlisted(t, d, why, allow_unvalidated)
+        }
+    }
+}
+
+/// A pack neither the list nor a local receipt takes: served as unvalidated with the operator's flag, refused by name without it.
+fn unlisted(t: String, d: Option<String>, why: String, allow_unvalidated: bool) -> Result<String, ModelError> {
+    match why {
+        why if allow_unvalidated => {
             boot::fact("pack_validated", "no (--allow-unvalidated-pack)");
             boot::fact("pack_warning", UNVALIDATED_PACK_WARNING);
             if d.is_some() {
@@ -586,7 +625,7 @@ pub fn check_packs(target: &Pack, draft: Option<&Pack>, allow_unvalidated: bool)
             );
             Ok(t)
         }
-        Err(why) => Err(ModelError::Config(why)),
+        why => Err(ModelError::Config(why)),
     }
 }
 
@@ -697,6 +736,7 @@ pub fn preflight(o: &ServeOptions) -> Result<&'static str, ModelError> {
 pub fn preflight_in(registry: &Registry, o: &ServeOptions) -> Result<&'static str, ModelError> {
     let (family, plan) = registry.probe(&o.model_dir)?;
     refuse_unsupported_window(family, o)?;
+    family.refuse_knobs()?;
     if plan.missing_components().is_empty() || ungated_override(plan.family, &plan.missing_components()) {
         refuse_unbuilt_vision(&plan, o)?;
         refuse_unoffered_drafter(&plan, o)?;
@@ -799,6 +839,7 @@ pub fn start_in(registry: &Registry, o: &ServeOptions) -> Result<Box<dyn ServeEn
     let id = plan.family;
     let missing = plan.missing_components();
     refuse_unsupported_window(family, o)?;
+    family.refuse_knobs()?;
     refuse_unbuilt_pool_cache(family, o)?;
     refuse_unbuilt_vision(&plan, o)?;
     refuse_unoffered_drafter(&plan, o)?;
@@ -895,6 +936,7 @@ pub fn start_follower_in(registry: &Registry, o: &ServeOptions) -> Result<(), Mo
     check_options(o)?;
     let (family, plan) = registry.probe(&o.model_dir)?;
     refuse_tensor_parallel(family, o, 1)?;
+    family.refuse_knobs()?;
     refuse_unbuilt_pool_cache(family, o)?;
     refuse_unbuilt_vision(&plan, o)?;
     // every rank checks its own pack against the list, as rank 0 does (the group's flags are one list: `rexl3-cluster` serve.flags)
@@ -970,7 +1012,7 @@ pub fn build_engine(o: &ServeOptions) -> Result<QwenEngine, ModelError> {
         _ => None,
     };
     boot::mark("packs_scanned", None);
-    check_packs(&pack, dpack.as_ref(), o.allow_unvalidated_pack)?;
+    check_packs(&o.model_dir, &pack, dpack.as_ref(), o.allow_unvalidated_pack)?;
     boot::mark("packs_checked", None);
     if o.verify_pack {
         verify_packs(o, &pack, dpack.as_ref())?;
@@ -1124,10 +1166,13 @@ pub fn build_engine(o: &ServeOptions) -> Result<QwenEngine, ModelError> {
     // 100 GiB allocated against 30 GiB of MemFree with 82 GiB of cache, `docs/EVAL_RESULTS.md` "Memory: capacity that does not depend on the boot
     // history"), so the plan is sized from what the host says is available. The smaller of the two, which this line used to be, made the KV pool
     // and the prefix cache depend on what the node had done before the boot: 262,144 tokens after a cold boot, a refusal after 80 GiB of reads.
+    // That is the unified-memory rule; a discrete GPU plans from the smaller of its own free bytes and MemAvailable
+    // (`hostmem::planning_free_on`), and on the GB10 the device-aware call is the old one to the byte.
     let (cuda_free, _) = gb_cuda::rt::mem_info()?;
     let host = hostmem::MemInfo::read();
-    let free = hostmem::planning_free(cuda_free as u64, host.as_ref());
-    eprintln!("{}", hostmem::memory_view_line(cuda_free as u64, host.as_ref(), o.floor_bytes));
+    let integrated = hostmem::device_integrated();
+    let free = hostmem::planning_free_on(cuda_free as u64, host.as_ref(), integrated);
+    eprintln!("{}", hostmem::memory_view_line_on(cuda_free as u64, host.as_ref(), o.floor_bytes, integrated));
     boot::fact("plan_free_gib", format!("{:.1}", gib(free)));
     // scratch, records and workspaces are allocated by Model::new after the plan: the planner holds the family's engine reserve
     // back (5 GiB for Qwen), along with the floor and the slot state
@@ -1163,19 +1208,39 @@ pub fn build_engine(o: &ServeOptions) -> Result<QwenEngine, ModelError> {
     }
     // the cache is sized from the window, for `auto` and an explicit `--prefix-cache-mib` alike: the pages of one full window before anything else
     // (`docs/PREFIX_CACHE_SIZING.md` section 5)
-    let plan = plan_memory_cached_windowed(
-        &profile,
-        free,
-        o.floor_bytes,
-        o.slots,
-        kv_tokens_cap,
-        vision_reserve,
-        o.prefix_cache.request(),
-        snapshot_bytes,
-        wq_budget.unwrap_or(0),
-        o.max_model_len as u64,
-    )
-    .map_err(|e| ModelError::Config(e.to_string()))?;
+    // `--prefix-cache pool` keeps its entries in the pool's idle pages instead: its snapshot slots come out of the free bytes and it
+    // plans no pages of its own, at any slot count. Beyond the minimum two, the purchase is Flash-Next's: the spare less
+    // `POOL_UNPROVEN_SPARE_BYTES` and the cache margin (`plan::plan_memory_pool_cached_reserved`)
+    let pool = o.prefix_pool;
+    let planned = if pool {
+        plan_memory_pool_cached_reserved(
+            &profile,
+            free,
+            o.floor_bytes,
+            o.slots,
+            kv_tokens_cap,
+            vision_reserve,
+            snapshot_bytes,
+            wq_budget.unwrap_or(0),
+            o.max_model_len as u64,
+            true,
+            POOL_UNPROVEN_SPARE_BYTES,
+        )
+    } else {
+        plan_memory_cached_windowed(
+            &profile,
+            free,
+            o.floor_bytes,
+            o.slots,
+            kv_tokens_cap,
+            vision_reserve,
+            o.prefix_cache.request(),
+            snapshot_bytes,
+            wq_budget.unwrap_or(0),
+            o.max_model_len as u64,
+        )
+    };
+    let plan = planned.map_err(|e| ModelError::Config(e.to_string()))?;
     eprintln!(
         "rexl3 event=kv_plan free_gib={:.1} kv_pages={} kv_tokens={} slots={}",
         gib(free),
@@ -1186,21 +1251,26 @@ pub fn build_engine(o: &ServeOptions) -> Result<QwenEngine, ModelError> {
     boot::fact("kv_pages", plan.kv_blocks.to_string());
     boot::fact("kv_tokens", plan.kv_tokens.to_string());
     if plan.cache.enabled() {
+        // a pool-page cache reaches the whole pool (`prefix_reach_tokens`), and no reach warning is due for it
+        let reach = prefix_reach_tokens(&plan, pool);
         eprintln!(
-            "rexl3 event=prefix_cache_plan entries={} pages={} gib={:.2} spare_gib={:.1} reach_tokens={} window={}",
+            "rexl3 event=prefix_cache_plan entries={} pages={} gib={:.2} spare_gib={:.1} reach_tokens={} window={} mode={}",
             plan.cache.snapshot_slots,
             plan.cache.page_blocks,
             gib(plan.cache.bytes()),
             gib(plan.spare_bytes),
-            plan.cache.reach_tokens(),
-            o.max_model_len
+            reach,
+            o.max_model_len,
+            if pool { "pool" } else { "region" }
         );
         boot::fact("prefix_cache", format!("{} entries, {:.2} GiB", plan.cache.snapshot_slots, gib(plan.cache.bytes())));
-        boot::fact("prefix_cache_reach_tokens", plan.cache.reach_tokens().to_string());
-        if plan.cache.reach_tokens() < o.max_model_len as u64 {
+        boot::fact("prefix_cache_reach_tokens", reach.to_string());
+        if pool {
+            boot::fact("prefix_cache_mode", "pool");
+        }
+        if let Some(note) = prefix_reach_warning(reach, pool, o.max_model_len as u64) {
             eprintln!(
-                "rexl3 level=warn event=prefix_cache_reach reach_tokens={} window={} note=\"a prompt longer than the reach is never served from the cache; raise --prefix-cache-mib\"",
-                plan.cache.reach_tokens(),
+                "rexl3 level=warn event=prefix_cache_reach reach_tokens={reach} window={} note=\"{note}\"",
                 o.max_model_len
             );
         }
@@ -1252,12 +1322,14 @@ pub fn build_engine(o: &ServeOptions) -> Result<QwenEngine, ModelError> {
     let mut backend = QwenBackend::new(model, o.prefill_chunk);
     if plan.cache.enabled() {
         let ns = prefix_namespace(&pack, dpack.as_ref());
-        backend = backend.with_prefix_cache(ns, plan.cache).map_err(|e| refuse("the prefix cache", e))?;
+        let cached =
+            if pool { backend.with_pool_prefix_cache(ns, plan.cache) } else { backend.with_prefix_cache(ns, plan.cache) };
+        backend = cached.map_err(|e| refuse("the prefix cache", e))?;
     }
     // the planner already took the weights, the reserves and the floor out of what admission is given
     // (the plan states the pool in tokens as well as bytes: a request past it is refused at once, not prefilled until the pool runs out)
     let mm = ModelMemory::from_profile(&profile, 0, 0);
-    let admission = plan.admission(mm, o.slots, o.max_model_len).map_err(|e| ModelError::Config(e.to_string()))?;
+    let pools = plan.pools(mm, o.slots, o.max_model_len).map_err(|e| ModelError::Config(e.to_string()))?;
     // measured on the GB10 by `tests/bench.rs` at the served 262,144-token context (ms per window step, 2026-10-02, after the GDN
     // commit fold and the 4-pass decode kernel; 1, 8, 16, 32, 48 and 64 rows are 1x1, 1x8, 2x8, 4x8, 6x8 and 8x8 sequences x rows):
     // flat to 8 rows of one sequence, then rising with the number of sequences and rows. The table before them was 66.0 / 69.1 /
@@ -1301,8 +1373,13 @@ pub fn build_engine(o: &ServeOptions) -> Result<QwenEngine, ModelError> {
     eprintln!("rexl3 event=prefill_policy policy={} batching={batching}", format!("{prefill:?}").to_lowercase());
     // the verify rows of a round are bounded by the window the model was built with: the one number, so that they cannot drift apart
     // (a tree round obeys it too: `plan_trees` is handed `max_rows`, and the tree buffers are sized by the model's window)
-    let mut engine =
-        Engine::new(backend, admission, EngineConfig { max_rows: o.window_rows, max_drafts: 7, cost, drafting }, make);
+    let mut engine = gb_engine::EngineBuilder::new(
+        backend,
+        pools,
+        EngineConfig { max_rows: o.window_rows, max_drafts: 7, cost, drafting },
+        make,
+    )
+    .build();
     if trees {
         let tree = crate::costs::tree_config_from_env()?;
         boot::fact("spec_tree_nodes", tree.max_nodes.to_string());
@@ -1369,7 +1446,19 @@ pub fn interactive_prefix_config_from_env() -> Result<PrefixConfig, ModelError> 
 
 /// [`interactive_prefix_config_from_env`] over any source of variables.
 pub fn interactive_prefix_config_from(var: &dyn Fn(&str) -> Option<String>) -> Result<PrefixConfig, ModelError> {
-    prefix_config_over(PrefixConfig { policy: gb_sched::prefix::CutPolicy::interactive(), ..PrefixConfig::default() }, var)
+    prefix_config_from_with(gb_sched::prefix::CutPolicy::interactive(), var)
+}
+/// [`PrefixConfig::default`] with a family's own cut policy, then the environment's overrides as in [`prefix_config_from_env`]: for a family
+/// whose tokenizer packs an interactive loop into fewer tokens than the figures of [`gb_sched::prefix::CutPolicy::interactive`] were sized on.
+pub fn prefix_config_from_env_with(policy: gb_sched::prefix::CutPolicy) -> Result<PrefixConfig, ModelError> {
+    prefix_config_from_with(policy, &|name| std::env::var(name).ok())
+}
+/// [`prefix_config_from_env_with`] over any source of variables.
+pub fn prefix_config_from_with(
+    policy: gb_sched::prefix::CutPolicy,
+    var: &dyn Fn(&str) -> Option<String>,
+) -> Result<PrefixConfig, ModelError> {
+    prefix_config_over(PrefixConfig { policy, ..PrefixConfig::default() }, var)
 }
 
 /// `base` with the environment's overrides applied.
@@ -1436,6 +1525,21 @@ mod tests {
     /// The Qwen engine cuts with the interactive policy (the default one serves neither a second question about a document nor a short tool
     /// loop); the environment still overrides each value, and every other family's config is the default one.
     #[test]
+    fn a_family_s_cut_policy_is_the_base_and_the_environment_still_decides() {
+        use gb_sched::prefix::CutPolicy;
+        let short = CutPolicy { min_cut: 64, tail: 32, ghost_min_gain: 256, min_gap: 64 };
+        let of = |policy, vars: &[(&str, &str)]| {
+            let vars: Vec<(String, String)> = vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            super::prefix_config_from_with(policy, &move |n| vars.iter().find(|(k, _)| k == n).map(|(_, v)| v.clone()))
+        };
+        assert_eq!(of(short, &[]).unwrap().policy, short, "the family's figures, as given");
+        assert_eq!(of(CutPolicy::interactive(), &[]).unwrap().policy, CutPolicy::interactive());
+        let c = of(short, &[("REXL3_PREFIX_MIN_CUT", "128")]).unwrap();
+        assert_eq!((c.policy.min_cut, c.policy.tail), (128, 32), "what is not overridden stays the family's");
+        assert!(of(short, &[("REXL3_PREFIX_MIN_CUT", "many")]).is_err());
+    }
+
+    #[test]
     fn the_qwen_engine_cuts_for_interactive_use_and_the_environment_still_decides() {
         use gb_sched::prefix::CutPolicy;
         let qwen = |vars: &[(&str, &str)]| {
@@ -1451,31 +1555,46 @@ mod tests {
         assert_eq!(super::prefix_config_from(&|_| None).unwrap(), gb_engine::PrefixConfig::default());
     }
 
-    /// `--prefix-cache pool` starts only a family that built it (GLM), and only with the cache on and no MiB size; off, it is never in the way.
+    /// `--prefix-cache pool` starts only a family that built it (GLM, Qwen3.8-Flash-Next, Qwen4-MoE, dense Qwen3.8, Nemotron and MiniCPM), and
+    /// only with the cache on and no MiB size; off, it is never in the way.
     #[test]
     fn the_pool_page_cache_is_refused_by_name_where_it_is_not_built() {
         use crate::family::ModelFamily;
         use PrefixCacheOption::*;
-        let glm = crate::families::glm::GlmFamily;
-        let qwen = crate::families::qwen::QwenFamily;
+        let built: [&dyn ModelFamily; 6] = [
+            &crate::families::glm::GlmFamily,
+            &crate::families::qwen_flash_next::FlashNextFamily,
+            &crate::families::qwen4_moe::Qwen4MoeFamily,
+            &crate::families::qwen::QwenFamily,
+            &crate::families::nemotron_h_omni::NemotronOmniFamily,
+            &crate::families::minicpmv4_7::MiniCpmFamily,
+        ];
+        let unbuilt = crate::families::deepseek_v41::DeepseekV41Family;
         let mut o = ServeOptions::new("/m".into());
         o.prefix_cache = On;
         o.prefix_pool = true;
-        assert!(refuse_unbuilt_pool_cache(&glm, &o).is_ok());
-        let e = refuse_unbuilt_pool_cache(&qwen, &o).unwrap_err().to_string();
-        assert!(e.contains("--prefix-cache pool") && e.contains(qwen.id()), "{e}");
+        for f in built {
+            assert!(f.prefix_cache_in_pool() && refuse_unbuilt_pool_cache(f, &o).is_ok(), "{}", f.id());
+        }
+        assert!(!unbuilt.prefix_cache_in_pool());
+        let e = refuse_unbuilt_pool_cache(&unbuilt, &o).unwrap_err().to_string();
+        assert!(e.contains("--prefix-cache pool") && e.contains(unbuilt.id()), "{e}");
         for asked in [Mib(1024), Off, Auto] {
             o.prefix_cache = asked;
-            let e = refuse_unbuilt_pool_cache(&glm, &o).unwrap_err().to_string();
-            assert!(e.contains("--prefix-cache pool"), "{asked:?}: {e}");
+            for f in built {
+                let e = refuse_unbuilt_pool_cache(f, &o).unwrap_err().to_string();
+                assert!(e.contains("--prefix-cache pool"), "{asked:?} {}: {e}", f.id());
+            }
         }
         // not asked for: nothing is refused, whatever the family
         o.prefix_pool = false;
         for asked in [Mib(1024), Off, Auto, On] {
             o.prefix_cache = asked;
-            assert!(refuse_unbuilt_pool_cache(&qwen, &o).is_ok() && refuse_unbuilt_pool_cache(&glm, &o).is_ok());
+            assert!(refuse_unbuilt_pool_cache(&unbuilt, &o).is_ok());
+            for f in built {
+                assert!(refuse_unbuilt_pool_cache(f, &o).is_ok(), "{}", f.id());
+            }
         }
-        assert!(glm.prefix_cache_in_pool() && !qwen.prefix_cache_in_pool());
     }
 
     #[test]
@@ -1800,11 +1919,65 @@ mod tests {
         assert_eq!(pack_verdict(glm, None).unwrap().draft, None);
     }
 
+    /// A one-shard pack with a real family's config (Qwen3.8), so the capability menu of its family can be read.
+    fn qwen_tiny_pack(tag: &str) -> PathBuf {
+        let dir = pack_dir(tag, include_str!("../../../testdata/qwen38/config.json"));
+        let header = br#"{"x.weight":{"dtype":"BF16","shape":[2],"data_offsets":[0,4]}}"#;
+        let mut f = (header.len() as u64).to_le_bytes().to_vec();
+        f.extend_from_slice(header);
+        f.extend_from_slice(&[0, 0x3f, 0, 0x40]);
+        std::fs::write(dir.join("model.safetensors"), f).unwrap();
+        dir
+    }
+
+    /// A pack off the list with a local validation receipt that covers it is served as `local (receipt ...)` without the flag; a receipt
+    /// that does not cover it is refused with every difference (and with the flag, served as unvalidated); a listed pack's verdict is its
+    /// name whatever receipt lies beside it.
+    #[test]
+    fn a_local_receipt_serves_its_own_pack_and_refuses_any_other_by_name() {
+        use crate::local_validation::{tests::receipt_text, Receipt, LOCAL_PREFIX, RECEIPT_FILE};
+        let _facts = crate::local_validation::tests::facts_lock();
+        let dir = qwen_tiny_pack("local-receipt");
+        let pack = Pack::open(&dir).unwrap();
+        let fp = crate::fingerprint::fingerprint(&pack.ck);
+        let cap = crate::capabilities::family("qwen3_5").unwrap().sha256();
+        // no receipt: refused, the words of an unlisted pack
+        let e = check_packs(&dir, &pack, None, false).unwrap_err().to_string();
+        assert!(e.contains("is not one this release was validated on") && !e.contains(RECEIPT_FILE), "{e}");
+        // a receipt that covers it: served, reported local by the receipt's own hash
+        let text = receipt_text(&fp, None, "qwen3_5", &cap, true);
+        std::fs::write(dir.join(RECEIPT_FILE), &text).unwrap();
+        assert_eq!(check_packs(&dir, &pack, None, false).unwrap(), fp);
+        let verdict = Receipt::parse(&text).unwrap().verdict();
+        assert!(verdict.starts_with(LOCAL_PREFIX) && verdict.contains("receipt sha256:"), "{verdict}");
+        // the same receipt for another target, or against another capability of the family: refused, each difference named
+        std::fs::write(dir.join(RECEIPT_FILE), receipt_text("sha256:other", None, "qwen3_5", "sha256:old", true)).unwrap();
+        let e = check_packs(&dir, &pack, None, false).unwrap_err().to_string();
+        assert!(e.contains("validated target sha256:other") && e.contains("this engine exports") && e.contains(&cap), "{e}");
+        assert!(e.contains("pass --allow-unvalidated-pack to serve it anyway"), "{e}");
+        // with the flag the pack is served as any unlisted pack is
+        assert_eq!(check_packs(&dir, &pack, None, true).unwrap(), fp);
+        // a failed smoke run validates nothing
+        std::fs::write(dir.join(RECEIPT_FILE), receipt_text(&fp, None, "qwen3_5", &cap, false)).unwrap();
+        assert!(check_packs(&dir, &pack, None, false).unwrap_err().to_string().contains("smoke run that did not pass"));
+        std::fs::remove_dir_all(dir).unwrap();
+        // the listed path is first and unchanged: every validated target keeps its name with or without a receipt beside it
+        for (name, t, d) in crate::fingerprint::VALIDATED.iter().chain(crate::fingerprint::VALIDATED_MINICPMV4_7) {
+            assert_eq!(pack_verdict(t, None).unwrap().pack, crate::fingerprint::validated_pack(t, None).unwrap());
+            let ok: Result<&'static crate::draft::DraftGeom, String> = Ok(&crate::draft::DraftGeom::QWEN38);
+            assert_eq!(pack_verdict(t, Some((d, &ok))).unwrap().pack, *name);
+        }
+        for (name, t) in crate::fingerprint::VALIDATED_TEXT {
+            assert_eq!(pack_verdict(t, None).unwrap().pack, *name);
+        }
+    }
+
     /// A pack that is not on the validated list (the toy pack here): without `--allow-unvalidated-pack` it is refused by its directory and fingerprint
     /// (and how to serve it anyway), before a family builds; with it the pack passes and is reported unvalidated (the facts that the
     /// boot log and `/v1/models` read). Both start paths run the check before the build (rank 0 and every follower).
     #[test]
     fn an_unvalidated_pack_is_refused_by_name_unless_allowed_and_then_reported_with_the_warning() {
+        let _facts = crate::local_validation::tests::facts_lock();
         let dir = tiny_pack("unvalidated");
         let fp = crate::fingerprint::fingerprint(&Pack::open(&dir).unwrap().ck);
         let mut o = ServeOptions::new(dir.clone());
@@ -1927,18 +2100,30 @@ mod tests {
 
     #[test]
     fn both_engines_size_their_plans_from_the_host_and_never_from_the_smaller_of_two_figures() {
-        // the GPU boots cannot run here: pin the lines that decide what a plan is sized from. Each goes through `hostmem::planning_free`, and nothing takes
-        // the device's `cudaMemGetInfo` free into a `min` with MemAvailable again, or clamps the floor to it (the GLM `effective_floor` that refused a boot
-        // with 17.6 GiB available and 0.9 GiB of MemFree). Only the code is read, not these tests
+        // the GPU boots cannot run here: pin the lines that decide what a plan is sized from. Each goes through the device-aware
+        // `hostmem::planning_free_on` with the probed device class (the GB10: MemAvailable alone, byte-identical to `planning_free`; a discrete GPU:
+        // the smaller of its free bytes and MemAvailable, decided inside `hostmem` only), never the integrated-only `hostmem::planning_free`, and
+        // nothing in a family takes the device's `cudaMemGetInfo` free into a `min` with MemAvailable itself, or clamps the floor to it (the GLM
+        // `effective_floor` that refused a boot with 17.6 GiB available and 0.9 GiB of MemFree). Only the code is read, not these tests
         for (name, src) in [
             ("serve.rs", include_str!("serve.rs")),
             ("families/glm/engine.rs", include_str!("families/glm/engine.rs")),
+            ("families/glm/tp_boot.rs", include_str!("families/glm/tp_boot.rs")),
             ("families/nemotron_h_omni/engine.rs", include_str!("families/nemotron_h_omni/engine.rs")),
+            ("families/minicpmv4_7/boot.rs", include_str!("families/minicpmv4_7/boot.rs")),
+            ("families/qwen_flash_next/engine.rs", include_str!("families/qwen_flash_next/engine.rs")),
+            ("families/inkling2_loop/engine.rs", include_str!("families/inkling2_loop/engine.rs")),
         ] {
             let code = src.split("#[cfg(test)]").next().unwrap();
             assert!(
-                code.contains("hostmem::planning_free(cuda_free"),
-                "{name} no longer sizes its plan with hostmem::planning_free"
+                code.contains("hostmem::planning_free_on(cuda_free"),
+                "{name} no longer sizes its plan with the device-aware hostmem::planning_free_on"
+            );
+            assert!(
+                !code.contains("hostmem::planning_free(")
+                    && !code.contains("hostmem::memory_view_line(")
+                    && !code.contains("hostmem::memory_view_exact_line("),
+                "{name} calls an integrated-only planner or memory line again (a discrete GPU would plan from MemAvailable)"
             );
             for l in code.lines().filter(|l| !l.trim_start().starts_with("//")) {
                 assert!(!(l.contains("cuda_free") && l.contains(".min(")), "{name}: the device's free is in a min again: {l}");
@@ -1999,7 +2184,7 @@ mod tests {
             ("families/nemotron_h_omni/engine.rs", include_str!("families/nemotron_h_omni/engine.rs")),
         ] {
             let code = src.split("#[cfg(test)]").next().unwrap();
-            assert!(code.contains("plan.admission("), "{name} no longer builds its admission with MemoryPlan::admission");
+            assert!(code.contains("plan.pools("), "{name} no longer builds its admission and pool with MemoryPlan::pools");
             for l in code.lines().filter(|l| !l.trim_start().starts_with("//")) {
                 assert!(!l.contains("Admission::new("), "{name}: builds an Admission by hand, without the pool: {l}");
             }

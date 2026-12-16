@@ -32,7 +32,8 @@ constexpr int PAGE = 256;      // tokens per KV page
 constexpr int PB = PAGE / CR;  // blocks per page
 constexpr int TOPK = 512;      // blocks kept per query
 constexpr int RD = 64;         // rotary dims (pairs d, d + 32)
-constexpr int D = 256, NQ = 24, NKV = 2, GRP = 12;  // main attention
+constexpr int D = 256, NKV = 2;  // main attention: 2 kv heads of 256; the query heads are a build of attend_k and merge_k
+                                  // (NQ 24 in groups of 12: Flash-Next; NQ 16 in groups of 8: Qwen4-35B-A3B)
 constexpr float LOG2E = 1.4426950408889634f;
 
 __device__ __forceinline__ float bf(uint16_t v) { return __uint_as_float((uint32_t)v << 16); }
@@ -354,13 +355,16 @@ __global__ void __launch_bounds__(1024) topk_k(const float* __restrict__ scores,
 
 constexpr int TB = 8;  // tokens a warp works on at once
 
-// grid (rows, NKV, parts), block 32 * GRP: warp w is q head kvh * GRP + w
+// grid (rows, NKV, parts), block 32 * GRP: warp w is q head kvh * GRP + w. A warp's work is its own head's: the build (GRP) only
+// says how many warps share a block's key and value tiles.
+template <int GRP>
 __global__ void __launch_bounds__(32 * GRP) attend_k(const __nv_bfloat16* __restrict__ qm, const __nv_bfloat16* __restrict__ kc,
                                                      const __nv_bfloat16* __restrict__ vc, const int* __restrict__ table,
                                                      int max_blocks, const int* __restrict__ row_slot,
                                                      const int* __restrict__ positions, const int* __restrict__ sel,
                                                      const int* __restrict__ sel_n, float* __restrict__ part_o,
                                                      float* __restrict__ part_m, float* __restrict__ part_l, int parts) {
+    static_assert(GRP >= TB, "the first TB warps of a block stage its key and value rows");
     const int r = blockIdx.x, kvh = blockIdx.y, part = blockIdx.z;
     const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int head = kvh * GRP + w;
@@ -373,7 +377,7 @@ __global__ void __launch_bounds__(32 * GRP) attend_k(const __nv_bfloat16* __rest
     // q scaled by 1/16 * log2(e), 8 dims a lane
     float qv[8];
     {
-        const uint4 u = reinterpret_cast<const uint4*>(qm + ((size_t)r * NQ + head) * D)[lane];
+        const uint4 u = reinterpret_cast<const uint4*>(qm + ((size_t)r * (NKV * GRP) + head) * D)[lane];
         const __nv_bfloat162* h2 = reinterpret_cast<const __nv_bfloat162*>(&u);
 #pragma unroll
         for (int e = 0; e < 4; ++e) {
@@ -436,7 +440,7 @@ __global__ void __launch_bounds__(32 * GRP) attend_k(const __nv_bfloat16* __rest
         m = mx;
         __syncthreads();
     }
-    const size_t pi = ((size_t)r * NQ + head) * parts + part;
+    const size_t pi = ((size_t)r * (NKV * GRP) + head) * parts + part;
     float* po = part_o + pi * D + lane * 8;
 #pragma unroll
     for (int e = 0; e < 8; ++e) po[e] = o[e];
@@ -447,6 +451,7 @@ __global__ void __launch_bounds__(32 * GRP) attend_k(const __nv_bfloat16* __rest
 }
 
 // grid (rows, NQ), block D
+template <int NQ>
 __global__ void __launch_bounds__(D) merge_k(const float* __restrict__ part_o, const float* __restrict__ part_m,
                                              const float* __restrict__ part_l, __nv_bfloat16* __restrict__ out, int parts) {
     const int r = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
@@ -515,24 +520,53 @@ GB_EXPORT int gb_qsa_topk(const void* scores, const int* positions, int rows, in
     return GB_CHECK_LAUNCH();
 }
 
-GB_EXPORT int gb_qsa_attend(const void* q, const void* k_cache, const void* v_cache, const int* table, int max_blocks,
-                            const int* row_slot, const int* positions, const int* sel, const int* sel_n, void* part_o,
-                            void* part_m, void* part_l, int rows, int parts, void* stream) {
+namespace qsa {
+template <int GRP>
+static int attend_launch(const void* q, const void* k_cache, const void* v_cache, const int* table, int max_blocks,
+                         const int* row_slot, const int* positions, const int* sel, const int* sel_n, void* part_o, void* part_m,
+                         void* part_l, int rows, int parts, void* stream) {
     if (rows < 0 || parts <= 0) return (int)cudaErrorInvalidValue;
     if (rows == 0) return 0;
-    const dim3 grid(rows, qsa::NKV, parts);
-    qsa::attend_k<<<grid, 32 * qsa::GRP, 0, gb_stream(stream)>>>(
+    const dim3 grid(rows, NKV, parts);
+    attend_k<GRP><<<grid, 32 * GRP, 0, gb_stream(stream)>>>(
         (const __nv_bfloat16*)q, (const __nv_bfloat16*)k_cache, (const __nv_bfloat16*)v_cache, table, max_blocks, row_slot,
         positions, sel, sel_n, (float*)part_o, (float*)part_m, (float*)part_l, parts);
     return GB_CHECK_LAUNCH();
 }
 
-GB_EXPORT int gb_qsa_merge(const void* part_o, const void* part_m, const void* part_l, void* out, int rows, int parts,
-                           void* stream) {
+template <int NQ>
+static int merge_launch(const void* part_o, const void* part_m, const void* part_l, void* out, int rows, int parts, void* stream) {
     if (rows < 0 || parts <= 0) return (int)cudaErrorInvalidValue;
     if (rows == 0) return 0;
-    const dim3 grid(rows, qsa::NQ);
-    qsa::merge_k<<<grid, qsa::D, 0, gb_stream(stream)>>>((const float*)part_o, (const float*)part_m, (const float*)part_l,
-                                                         (__nv_bfloat16*)out, parts);
+    const dim3 grid(rows, NQ);
+    merge_k<NQ><<<grid, D, 0, gb_stream(stream)>>>((const float*)part_o, (const float*)part_m, (const float*)part_l,
+                                                   (__nv_bfloat16*)out, parts);
     return GB_CHECK_LAUNCH();
+}
+}  // namespace qsa
+
+// 24 query heads over 2 kv heads (Flash-Next)
+GB_EXPORT int gb_qsa_attend(const void* q, const void* k_cache, const void* v_cache, const int* table, int max_blocks,
+                            const int* row_slot, const int* positions, const int* sel, const int* sel_n, void* part_o,
+                            void* part_m, void* part_l, int rows, int parts, void* stream) {
+    return qsa::attend_launch<12>(q, k_cache, v_cache, table, max_blocks, row_slot, positions, sel, sel_n, part_o, part_m, part_l,
+                                  rows, parts, stream);
+}
+
+GB_EXPORT int gb_qsa_merge(const void* part_o, const void* part_m, const void* part_l, void* out, int rows, int parts,
+                           void* stream) {
+    return qsa::merge_launch<24>(part_o, part_m, part_l, out, rows, parts, stream);
+}
+
+// 16 query heads over 2 kv heads (Qwen4-35B-A3B)
+GB_EXPORT int gb_qsa_attend_q16(const void* q, const void* k_cache, const void* v_cache, const int* table, int max_blocks,
+                                const int* row_slot, const int* positions, const int* sel, const int* sel_n, void* part_o,
+                                void* part_m, void* part_l, int rows, int parts, void* stream) {
+    return qsa::attend_launch<8>(q, k_cache, v_cache, table, max_blocks, row_slot, positions, sel, sel_n, part_o, part_m, part_l,
+                                 rows, parts, stream);
+}
+
+GB_EXPORT int gb_qsa_merge_q16(const void* part_o, const void* part_m, const void* part_l, void* out, int rows, int parts,
+                               void* stream) {
+    return qsa::merge_launch<16>(part_o, part_m, part_l, out, rows, parts, stream);
 }

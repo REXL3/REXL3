@@ -546,11 +546,32 @@ pub trait Dsv41Runtime: super::tree::TreeRoundHost {
     ) -> Result<Option<DraftRound>, ModelError> {
         self.propose_mtp(slot, tokens, max)
     }
+    /// Row `row` of the last head output, widened to f32 (the sampling penalties' full-row read). Refused by default.
+    fn head_row(&mut self, _row: usize) -> Result<Vec<f32>, ModelError> {
+        Err(ModelError::NotBuilt("this DeepSeek-V4.1 runtime keeps no logits rows".into()))
+    }
+    /// The rows the runtime keeps on the host for the slots whose request reads full rows (`None`: it keeps none, and full rows
+    /// cannot be read: `Backend::full_rows`).
+    fn host_rows(&self) -> Option<&crate::full_row::HostRows> {
+        None
+    }
+    fn host_rows_mut(&mut self) -> Option<&mut crate::full_row::HostRows> {
+        None
+    }
 }
 
 impl Dsv41Runtime for Dsv41Model {
     fn vocab_size(&self) -> usize {
         self.cfg.vocab
+    }
+    fn head_row(&mut self, row: usize) -> Result<Vec<f32>, ModelError> {
+        Dsv41Model::head_row(self, row)
+    }
+    fn host_rows(&self) -> Option<&crate::full_row::HostRows> {
+        Some(&self.prompt_rows)
+    }
+    fn host_rows_mut(&mut self) -> Option<&mut crate::full_row::HostRows> {
+        Some(&mut self.prompt_rows)
     }
     fn has_mtp(&self) -> bool {
         Dsv41Model::has_mtp(self)
@@ -929,6 +950,17 @@ impl<R: Dsv41Runtime> super::tree::TreeRoundHost for TpLeader<R> {
 impl<R: Dsv41Runtime> Dsv41Runtime for TpLeader<R> {
     fn vocab_size(&self) -> usize {
         self.inner().model().vocab_size()
+    }
+    /// The leader reads its own rows: the `lm_head` is replicated, so every rank's head output holds the whole row and no call is
+    /// forwarded (the follower is never watched and keeps nothing).
+    fn head_row(&mut self, row: usize) -> Result<Vec<f32>, ModelError> {
+        self.inner_mut().model_mut().head_row(row)
+    }
+    fn host_rows(&self) -> Option<&crate::full_row::HostRows> {
+        self.inner().model().host_rows()
+    }
+    fn host_rows_mut(&mut self) -> Option<&mut crate::full_row::HostRows> {
+        self.inner_mut().model_mut().host_rows_mut()
     }
     fn has_mtp(&self) -> bool {
         self.inner().model().has_mtp()

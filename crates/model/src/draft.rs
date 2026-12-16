@@ -19,9 +19,12 @@ use crate::pack::Pack;
 use core::ffi::c_void;
 use gb_cuda::dflash2::{self, DraftCache, DraftCtxLayout, GateDtype, WalkSampling};
 use gb_cuda::exl3_linear::{linear_workspace_bytes, prefill_scratch_bytes, Dtype, Exl3Weights};
+use gb_cuda::fp8_linear::{Fp8Weights, TILE as FP8_TILE};
+use gb_cuda::graph::{CaptureError, Graph};
 use gb_cuda::mla_gated;
-use gb_cuda::rt::HostStage;
+use gb_cuda::rt::{Block, HostStage};
 use gb_cuda::{glue, DevBuf, Stream};
+use std::collections::HashMap;
 
 pub const BLOCK: usize = 8;
 /// Most sequences one batched draft round carries (its rows go through the decode kernels, which take at most 128).
@@ -75,8 +78,9 @@ pub use gb_spec::tree::Lattice;
 /// Target layers a draft taps (`dflash_config.target_layer_ids` has five entries for every draft this module loads).
 pub const TAPS: usize = 5;
 
-/// What differs between the DFlash2 drafts this module loads. The rest is shared and fixed: 5 layers, 32 query over 8 key/value heads of
-/// 128, a block of 8, conv group 16 with 2 taps, the selector's top-16 over rank 256, the 2,048-position window, [`TAPS`] tap layers.
+/// What differs between the DFlash2 drafts this module loads. The rest is shared and fixed: 5 layers, heads of 128, a block of 8, conv
+/// group 16 with 2 taps, the selector's top-16 over rank 256, the 2,048-position window, [`TAPS`] tap layers. The attention is 32 query
+/// over 8 key/value heads (groups of 4) or 16 over 2 (groups of 8): the two builds of the draft attention kernel.
 /// A family that drafts with DFlash2 adds its geometry to [`DraftGeom::KNOWN`]: the structural check of a `--draft` pack
 /// ([`structural_check`]) and the loader both read it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -92,11 +96,26 @@ pub struct DraftGeom {
     pub config_causal: bool,
     pub hidden: usize,
     pub intermediate: usize,
+    /// Query heads and key/value heads of [`HEAD_DIM`] (`num_attention_heads`, `num_key_value_heads`).
+    pub q_heads: usize,
+    pub kv_heads: usize,
     pub mask_token: i32,
     pub eps: f32,
     pub rope_theta: f64,
     /// Rows of the block see block rows `0..=t` (`true`) or every block row (`false`, a draft trained with `is_causal: false`).
     pub block_causal: bool,
+    /// How many of `tap_layers` the draft reads ([`TAPS`] for every draft but Inkling-2-Mini's, which reads 4; entries past it are 0 and
+    /// unused). The fc reads `n_taps * hidden` per row.
+    pub n_taps: usize,
+    /// Columns of the target head the draft's block rows are projected over (0: `vocab`, the head is exactly the vocabulary wide). A
+    /// head stored wider than its vocabulary (Inkling-2-Mini: 201,088 columns for 201,024 rows) says its width here.
+    pub head_cols: usize,
+    /// The candidates' top-k reads only the first `head_valid` columns of each head row (0: every column): the target's sampler
+    /// vocabulary when it is smaller than the head (Inkling-2-Mini: 200,058 sampled ids, the reference's `valid_vocab_size`).
+    pub head_valid: usize,
+    /// The selector's score softcap after the correction (`selector_softcap_mode: after_correction`): each candidate's score is
+    /// `cap * tanh((unary + edge) / cap)` before the pick. 0: no cap (every draft but Inkling-2-Mini's).
+    pub select_softcap: f32,
 }
 
 impl DraftGeom {
@@ -108,10 +127,16 @@ impl DraftGeom {
         config_causal: false,
         hidden: 5120,
         intermediate: 17408,
+        q_heads: Q_HEADS,
+        kv_heads: KV_HEADS,
         mask_token: 248070,
         eps: 1e-6,
         rope_theta: 1e7,
         block_causal: true,
+        n_taps: TAPS,
+        head_cols: 0,
+        head_valid: 0,
+        select_softcap: 0.0,
     };
     /// `incoai/GLM-5.3-Flash-DFlash2`: its `config.json` (`hidden_size` 4096, `intermediate_size` 12288, `mask_token_id` 154856,
     /// `rms_norm_eps` 1e-5, `rope_theta` 1e4, `is_causal: false`, so the block is bidirectional, as in the reference).
@@ -122,10 +147,16 @@ impl DraftGeom {
         config_causal: false,
         hidden: 4096,
         intermediate: 12288,
+        q_heads: Q_HEADS,
+        kv_heads: KV_HEADS,
         mask_token: 154856,
         eps: 1e-5,
         rope_theta: 1e4,
         block_causal: false,
+        n_taps: TAPS,
+        head_cols: 0,
+        head_valid: 0,
+        select_softcap: 0.0,
     };
     /// `incoai/Qwen3.8-Flash-Next-DFlash2`: its `config.json` (`hidden_size` 2560, `intermediate_size` 7680, `mask_token_id` 248077,
     /// `rms_norm_eps` 1e-6, `rope_theta` 1e4, `is_causal: false`: a bidirectional block, as GLM's), tapping the completed zero-based
@@ -137,28 +168,114 @@ impl DraftGeom {
         config_causal: false,
         hidden: 2560,
         intermediate: 7680,
+        q_heads: Q_HEADS,
+        kv_heads: KV_HEADS,
         mask_token: 248077,
         eps: 1e-6,
         rope_theta: 1e4,
         block_causal: false,
+        n_taps: TAPS,
+        head_cols: 0,
+        head_valid: 0,
+        select_softcap: 0.0,
     };
 
+    /// `incoai/Inkling-2-Mini-DFlash2` (rev 4f9088ea): its `config.json` (`hidden_size` 2304, `intermediate_size` 6912, `mask_token_id`
+    /// 200056, `rms_norm_eps` 1e-6, `rope_theta` 1e4, `is_causal: false`, five sliding layers of window 2048), reading 4 taps of the
+    /// Inkling-2-Mini target: the inputs of layer visits 5, 23 and 41 and the post-final-norm state (visit 48 of 48), the DSpark head's
+    /// taps. Its head is the target's 201,088-column unembed over the 200,058 sampled ids, its selector softcaps at 30 after the correction
+    /// (`selector_softcap_mode: after_correction`, `final_logit_softcapping` 30). Its taps count the target's layer visits
+    /// (48, a looped target: [`DraftExpect::from_target_config`]), the last being the final-norm sentinel.
+    pub const INKLING2_MINI: Self = Self {
+        name: "inkling2-mini",
+        vocab: 201024,
+        tap_layers: [5, 23, 41, 48, 0],
+        config_causal: false,
+        hidden: 2304,
+        intermediate: 6912,
+        q_heads: Q_HEADS,
+        kv_heads: KV_HEADS,
+        mask_token: 200056,
+        eps: 1e-6,
+        rope_theta: 1e4,
+        block_causal: false,
+        n_taps: 4,
+        head_cols: 201088,
+        head_valid: 200058,
+        select_softcap: 30.0,
+    };
+
+    /// `RadixArk/Qwen4-35B-A3B-Dflash2`: its `config.json` (`hidden_size` 2048, `intermediate_size` 6144, 16 query over 2 key/value
+    /// heads, `mask_token_id` 248077, `rms_norm_eps` 1e-6, `rope_theta` 1e7, `is_causal: true`: a causal block), tapping the
+    /// completed zero-based layers 19, 23, 27, 31 and 35 of the 40-layer target.
+    pub const QWEN4_MOE: Self = Self {
+        name: "qwen4-moe",
+        vocab: 248320,
+        tap_layers: [19, 23, 27, 31, 35],
+        config_causal: true,
+        hidden: 2048,
+        intermediate: 6144,
+        q_heads: 16,
+        kv_heads: 2,
+        mask_token: 248077,
+        eps: 1e-6,
+        rope_theta: 1e7,
+        block_causal: true,
+        n_taps: TAPS,
+        head_cols: 0,
+        head_valid: 0,
+        select_softcap: 0.0,
+    };
+
+    /// The tap layers the draft reads, in fc order.
+    pub fn taps(&self) -> &[usize] {
+        &self.tap_layers[..self.n_taps]
+    }
+
+    /// Columns of the head's logits rows ([`DraftGeom::head_cols`], or `vocab`).
+    pub const fn head_width(&self) -> usize {
+        if self.head_cols > 0 {
+            self.head_cols
+        } else {
+            self.vocab
+        }
+    }
+
     /// Every geometry this engine runs, for [`structural_check`].
-    pub const KNOWN: &'static [DraftGeom] = &[Self::QWEN38, Self::GLM53_FLASH, Self::FLASH_NEXT];
+    pub const KNOWN: &'static [DraftGeom] =
+        &[Self::QWEN38, Self::GLM53_FLASH, Self::FLASH_NEXT, Self::INKLING2_MINI, Self::QWEN4_MOE];
 
     /// Width of one fc input row: the [`TAPS`] tapped hidden rows side by side.
     pub const fn fc_in(&self) -> usize {
-        TAPS * self.hidden
+        self.n_taps * self.hidden
     }
 
     /// The draft's query/key prep: the shared head layout with this draft's norm epsilon and rope theta.
     fn attn_prep(&self) -> glue::AttnPrepCfg {
-        glue::AttnPrepCfg { eps: self.eps, theta: self.rope_theta as f32, ..glue::AttnPrepCfg::DFLASH2_DRAFT }
+        glue::AttnPrepCfg {
+            heads: self.q_heads,
+            kv_heads: self.kv_heads,
+            eps: self.eps,
+            theta: self.rope_theta as f32,
+            ..glue::AttnPrepCfg::DFLASH2_DRAFT
+        }
+    }
+
+    /// Bytes of one ring row (one position's K or V, all kv heads) of one draft layer.
+    pub const fn ring_row_bytes(&self) -> usize {
+        self.kv_heads * HEAD_DIM * 2
+    }
+
+    /// Bytes of the context window a prefix-cache snapshot keeps: K and V of every draft layer for the last [`DraftCtxLayout::WINDOW`]
+    /// positions.
+    pub const fn window_snapshot_bytes(&self) -> u64 {
+        (LAYERS * 2 * DraftCtxLayout::WINDOW * self.ring_row_bytes()) as u64
     }
 }
 
 pub const HIDDEN: usize = 5120;
 pub const LAYERS: usize = 5;
+/// The head counts of the 32-over-8 drafts (every geometry but [`DraftGeom::QWEN4_MOE`], which says its own).
 pub const Q_HEADS: usize = 32;
 pub const KV_HEADS: usize = 8;
 pub const HEAD_DIM: usize = 128;
@@ -181,9 +298,11 @@ struct ConvPair {
     proj: DevBuf,
 }
 
-/// One projection of the draft as its pack stores it: an EXL3 group, or the dense bf16 weight `[n, k]` of a draft used as published.
+/// One projection of the draft: an EXL3 group, an in-memory FP8 E4M3 weight quantised from a published bf16 draft,
+/// or a dense bf16 fallback for non-32-aligned shapes.
 enum DraftLinear {
     Exl3(Exl3Weights),
+    Fp8(Fp8Weights),
     Bf16 { w: DevBuf, k: usize, n: usize },
 }
 
@@ -191,12 +310,11 @@ impl DraftLinear {
     fn exl3(&self) -> Option<&Exl3Weights> {
         match self {
             DraftLinear::Exl3(w) => Some(w),
-            DraftLinear::Bf16 { .. } => None,
+            DraftLinear::Fp8(_) | DraftLinear::Bf16 { .. } => None,
         }
     }
 
-    /// `y = x @ W^T` over `rows` bf16 rows: an EXL3 group through the decode kernels (`rows <= 128`) or the prefill path, a bf16 weight
-    /// through the bf16 tensor-op linear.
+    /// `y = x @ W^T` over `rows` bf16 rows.
     #[allow(clippy::too_many_arguments)] // the two scratch buffers of the two EXL3 paths
     fn forward(
         &self,
@@ -210,14 +328,43 @@ impl DraftLinear {
         match self {
             DraftLinear::Exl3(w) if rows > 128 => w.forward_prefill(x, y, rows, Dtype::BF16, pws, stream)?,
             DraftLinear::Exl3(w) => w.forward(x, y, rows, Dtype::BF16, Dtype::BF16, ws, stream)?,
+            DraftLinear::Fp8(w) => {
+                w.forward_bf16(x, y, rows, stream).map_err(|e| ModelError::Config(format!("draft fp8: {e}")))?
+            }
             DraftLinear::Bf16 { w, k, n } => mla_gated::bf16_linear(x, w, y, rows, *k, *n, stream)?,
         }
         Ok(())
     }
 
+    /// Fused `y1 = w1(x)` and `y2 = w2(x)` when both projections are FP8; falls back to two separate calls otherwise.
+    #[allow(clippy::too_many_arguments)]
+    fn forward_pair(
+        w1: &Self,
+        y1: &mut DevBuf,
+        w2: &Self,
+        y2: &mut DevBuf,
+        x: &DevBuf,
+        rows: usize,
+        ws: &mut DevBuf,
+        pws: &mut DevBuf,
+        stream: &Stream,
+    ) -> Result<(), ModelError> {
+        if let (DraftLinear::Fp8(a), DraftLinear::Fp8(b)) = (w1, w2) {
+            return Fp8Weights::forward_pair_bf16(a, y1, b, y2, x, rows, stream)
+                .map_err(|e| ModelError::Config(format!("draft fp8 pair: {e}")));
+        }
+        w1.forward(x, y1, rows, ws, pws, stream)?;
+        w2.forward(x, y2, rows, ws, pws, stream)
+    }
+
     fn push<'a>(&'a self, v: &mut Vec<(String, &'a DevBuf)>, name: String) {
         match self {
             DraftLinear::Exl3(w) => push_linear(v, name, w),
+            DraftLinear::Fp8(w) => {
+                for (part, b) in w.buffers() {
+                    v.push((format!("{name}.{part}"), b));
+                }
+            }
             DraftLinear::Bf16 { w, .. } => v.push((format!("{name}.weight"), w)),
         }
     }
@@ -247,6 +394,14 @@ pub struct Absorb {
     pub n: usize,
     pub slot: usize,
     pub pos0: usize,
+}
+
+/// Where a draft round's block rows come from: the target's embedding table looked up by the round's ids (every draft but
+/// Inkling-2-Mini's), or rows the caller embedded itself ([`Draft::propose_batch_scored_rows`]).
+#[derive(Clone, Copy)]
+enum BlockInput<'a> {
+    Embed(&'a DevBuf),
+    Rows(&'a DevBuf),
 }
 
 /// Remember a stage's stream and catch accidental cross-stream reuse in debug builds.
@@ -424,9 +579,40 @@ pub struct Draft {
     pub capture_lattice: bool,
     /// f32 `[max_seqs * DRAFTS, k, k]`: the lattice's edge terms, allocated on first capture.
     edge: Option<DevBuf>,
+    /// Captured CUDA graphs for `propose_batch_scored`, keyed by static launch geometry and external buffer addresses.
+    propose_graphs: HashMap<DraftGraphKey, Graph>,
+    /// Set once a capture refusal occurs so subsequent rounds skip capture attempts and run eagerly.
+    propose_graph_disabled: bool,
+    /// Captured CUDA graphs for single-sequence `absorb_batch` (`n <= 8`), keyed by `(n, row0, taps_ptr, stream_raw)`.
+    absorb_graphs: HashMap<(usize, usize, usize, usize), Graph>,
+    /// Pinned host staging block for coalesced async D2H readback of `[out_tokens | conf | margin]` in one sync.
+    readback: Option<Block>,
+}
+
+/// Static launch geometry + external buffer identity for one captured `propose_batch_scored` CUDA graph.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct DraftGraphKey {
+    wants: Vec<usize>,
+    use_sub: bool,
+    capture: bool,
+    input_ptr: usize,
+    head_ptr: usize,
+    sub_ptr: usize,
+    stream_raw: usize,
+}
+
+const MAX_DRAFT_GRAPHS: usize = 32;
+
+/// Whether a draft of geometry `geom` stores its BF16 linears as FP8 E4M3 in memory: the Qwen4-35B-A3B draft only (the GLM,
+/// Qwen3.8 and Flash-Next drafts stay BF16). The one predicate for the draft load ([`Draft::declare_geom`]) and the arena
+/// sizing (`engine.rs` via [`arena_block_bytes`]), so the two cannot drift.
+pub(crate) fn use_fp8_draft(geom: DraftGeom) -> bool {
+    geom == DraftGeom::QWEN4_MOE
 }
 
 /// A projection `k -> n`: the pack's EXL3 group `name` when it has one, otherwise its bf16 tensor `name.weight` (`[n, k]`).
+/// A bf16 projection is quantised in memory to FP8 E4M3 (per-32x32 E8M0 scale) when tile-aligned and `fp8` (Qwen4-35B-A3B's draft
+/// only: the other DFlash drafts stay BF16). Target verification stays lossless either way.
 fn load_linear<'p>(
     ctx: &mut LoadCtx<'p>,
     pack: &'p Pack,
@@ -434,8 +620,14 @@ fn load_linear<'p>(
     k: usize,
     n: usize,
     bytes: &mut usize,
+    fp8: bool,
 ) -> Result<DraftLinear, ModelError> {
     if !pack.has_group(name) {
+        if fp8 && n % FP8_TILE == 0 && k % FP8_TILE == 0 {
+            let w = ctx.fp8_from_bf16(pack, &format!("{name}.weight"), n, k)?;
+            *bytes += w.total_bytes();
+            return Ok(DraftLinear::Fp8(w));
+        }
         let w = ctx.raw16(pack, &format!("{name}.weight"), "BF16", &[n, k])?;
         *bytes += w.bytes();
         return Ok(DraftLinear::Bf16 { w, k, n });
@@ -576,13 +768,16 @@ impl Draft {
         block: usize,
     ) -> Result<(Self, usize), ModelError> {
         let (hidden, intermediate, fc_in) = (geom.hidden, geom.intermediate, geom.fc_in());
+        let (q_heads, kv_heads) = (geom.q_heads, geom.kv_heads);
+        // FP8 in-memory draft linears: the Qwen4-35B-A3B draft only (`am423` finding 4); GLM and Flash-Next DFlash stay BF16
+        let fp8 = use_fp8_draft(geom);
         if !(MIN_DRAFT_BLOCK..=MAX_DRAFT_BLOCK).contains(&block) {
             return Err(ModelError::Config(format!(
                 "the draft block is {block} rows, the kernels are built for {MIN_DRAFT_BLOCK} to {MAX_DRAFT_BLOCK}"
             )));
         }
         let mut bytes = 0usize;
-        let fc = load_linear(ctx, pack, "fc", fc_in, hidden, &mut bytes)?;
+        let fc = load_linear(ctx, pack, "fc", fc_in, hidden, &mut bytes, fp8)?;
         let hidden_norm = f32_dev(ctx, pack, "hidden_norm.weight", &[hidden])?;
         let norm = f32_dev(ctx, pack, "norm.weight", &[hidden])?;
         let mut layers = Vec::new();
@@ -591,15 +786,15 @@ impl Draft {
             layers.push(DraftLayer {
                 input_norm: f32_dev(ctx, pack, &format!("{p}input_layernorm.weight"), &[hidden])?,
                 post_norm: f32_dev(ctx, pack, &format!("{p}post_attention_layernorm.weight"), &[hidden])?,
-                q: load_linear(ctx, pack, &format!("{p}self_attn.q_proj"), hidden, Q_HEADS * HEAD_DIM, &mut bytes)?,
-                k: load_linear(ctx, pack, &format!("{p}self_attn.k_proj"), hidden, KV_HEADS * HEAD_DIM, &mut bytes)?,
-                v: load_linear(ctx, pack, &format!("{p}self_attn.v_proj"), hidden, KV_HEADS * HEAD_DIM, &mut bytes)?,
-                o: load_linear(ctx, pack, &format!("{p}self_attn.o_proj"), Q_HEADS * HEAD_DIM, hidden, &mut bytes)?,
+                q: load_linear(ctx, pack, &format!("{p}self_attn.q_proj"), hidden, q_heads * HEAD_DIM, &mut bytes, fp8)?,
+                k: load_linear(ctx, pack, &format!("{p}self_attn.k_proj"), hidden, kv_heads * HEAD_DIM, &mut bytes, fp8)?,
+                v: load_linear(ctx, pack, &format!("{p}self_attn.v_proj"), hidden, kv_heads * HEAD_DIM, &mut bytes, fp8)?,
+                o: load_linear(ctx, pack, &format!("{p}self_attn.o_proj"), q_heads * HEAD_DIM, hidden, &mut bytes, fp8)?,
                 q_norm: f32_dev(ctx, pack, &format!("{p}self_attn.q_norm.weight"), &[HEAD_DIM])?,
                 k_norm: f32_dev(ctx, pack, &format!("{p}self_attn.k_norm.weight"), &[HEAD_DIM])?,
-                gate: load_linear(ctx, pack, &format!("{p}mlp.gate_proj"), hidden, intermediate, &mut bytes)?,
-                up: load_linear(ctx, pack, &format!("{p}mlp.up_proj"), hidden, intermediate, &mut bytes)?,
-                down: load_linear(ctx, pack, &format!("{p}mlp.down_proj"), intermediate, hidden, &mut bytes)?,
+                gate: load_linear(ctx, pack, &format!("{p}mlp.gate_proj"), hidden, intermediate, &mut bytes, fp8)?,
+                up: load_linear(ctx, pack, &format!("{p}mlp.up_proj"), hidden, intermediate, &mut bytes, fp8)?,
+                down: load_linear(ctx, pack, &format!("{p}mlp.down_proj"), intermediate, hidden, &mut bytes, fp8)?,
                 attn_conv: conv_pair(ctx, pack, &p, "attention_conv", hidden, &mut bytes)?,
                 mlp_conv: conv_pair(ctx, pack, &p, "mlp_conv", hidden, &mut bytes)?,
             });
@@ -607,7 +802,7 @@ impl Draft {
         let sel_proj = f16_dev(ctx, pack, "candidate_selector.hidden_projection.weight", &[SELECTOR_RANK, hidden], &mut bytes)?;
         let pred = codebook(ctx, pack, "candidate_selector.predecessor_codebook", &[vocab, SELECTOR_RANK], &mut bytes)?;
         let succ = codebook(ctx, pack, "candidate_selector.successor_codebook", &[vocab, SELECTOR_RANK], &mut bytes)?;
-        let layout = DraftCtxLayout::qwen38(slots);
+        let layout = DraftCtxLayout::with_kv_heads(slots, kv_heads);
         let cache = DraftCache::new(layout)?;
         bytes += layout.total_bytes();
         // decode workspace for every draft shape at up to 128 rows; prefill scratch for the fc over a whole chunk
@@ -615,9 +810,9 @@ impl Draft {
         let exl3 = fc.exl3().is_some() || layers.iter().any(|l| l.q.exl3().is_some());
         let shapes: Vec<(usize, usize)> = if exl3 {
             vec![
-                (hidden, Q_HEADS * HEAD_DIM),
-                (hidden, KV_HEADS * HEAD_DIM),
-                (Q_HEADS * HEAD_DIM, hidden),
+                (hidden, q_heads * HEAD_DIM),
+                (hidden, kv_heads * HEAD_DIM),
+                (q_heads * HEAD_DIM, hidden),
                 (hidden, intermediate),
                 (intermediate, hidden),
                 (fc_in, hidden),
@@ -627,12 +822,14 @@ impl Draft {
         };
         let max_seqs = slots.clamp(1, MAX_DRAFT_SEQS.min(128 / block));
         let (nb, nd) = (max_seqs * block, max_seqs * (block - 1));
+        // the head's logits rows: `vocab` wide, or the head's own width when the geometry says it is stored wider
+        let head_w = if geom.head_cols > 0 { geom.head_cols } else { vocab };
         let ws_bytes = shapes
             .iter()
             .map(|&(k, n)| linear_workspace_bytes(max_ctx_rows.min(128).max(nb), k, n, 4))
             .max()
             .unwrap_or(0)
-            .max(linear_workspace_bytes(nd, hidden, vocab, head_bits));
+            .max(linear_workspace_bytes(nd, hidden, head_w, head_bits));
         let pws_bytes = shapes.iter().map(|&(k, n)| prefill_scratch_bytes(max_ctx_rows, k, n)).max().unwrap_or(0);
         let z = |n: usize| DevBuf::zeroed(n);
         let d = Self {
@@ -651,35 +848,39 @@ impl Draft {
             max_ctx_rows,
             fc_in: z(max_ctx_rows * fc_in * 2)?,
             ctx: z(max_ctx_rows * hidden * 2)?,
-            kproj: z(max_ctx_rows * KV_HEADS * HEAD_DIM * 2)?,
-            vproj: z(max_ctx_rows * KV_HEADS * HEAD_DIM * 2)?,
+            kproj: z(max_ctx_rows * kv_heads * HEAD_DIM * 2)?,
+            vproj: z(max_ctx_rows * kv_heads * HEAD_DIM * 2)?,
             ctx_pos: z(max_ctx_rows * 4)?,
             ctx_slot: z(max_ctx_rows * 4)?,
             absorb_stage: HostStage::new(),
             absorb_stage_stream: None,
             ws: z(ws_bytes)?,
             pws: z(pws_bytes)?,
-            attn_ws: z(dflash2::attn_workspace_bytes(max_seqs, DraftCtxLayout::WINDOW, Q_HEADS, block))?,
+            attn_ws: z(dflash2::attn_workspace_bytes(max_seqs, DraftCtxLayout::WINDOW, q_heads, block))?,
             x: z(nb * hidden * 2)?,
             x2: z(nb * hidden * 2)?,
             h: z(nb * hidden * 2)?,
             y: z(nb * hidden * 2)?,
             o: z(nb * hidden * 2)?,
             dynv: z(nb * 4 * (hidden / CONV_GROUP) * 2)?,
-            qb: z(nb * Q_HEADS * HEAD_DIM * 2)?,
-            kb: z(nb * KV_HEADS * HEAD_DIM * 2)?,
-            vb: z(nb * KV_HEADS * HEAD_DIM * 2)?,
-            q2: z(nb * Q_HEADS * HEAD_DIM * 2)?,
-            k2: z(nb * KV_HEADS * HEAD_DIM * 2)?,
-            att: z(nb * Q_HEADS * HEAD_DIM * 2)?,
+            qb: z(nb * q_heads * HEAD_DIM * 2)?,
+            kb: z(nb * kv_heads * HEAD_DIM * 2)?,
+            vb: z(nb * kv_heads * HEAD_DIM * 2)?,
+            q2: z(nb * q_heads * HEAD_DIM * 2)?,
+            k2: z(nb * kv_heads * HEAD_DIM * 2)?,
+            att: z(nb * q_heads * HEAD_DIM * 2)?,
             g: z(nb * intermediate * 2)?,
             u: z(nb * intermediate * 2)?,
             sw: z(nb * intermediate * 2)?,
             sel: z(nd * hidden * 2)?,
-            logits: z(nd * vocab * 2)?,
+            logits: z(nd * head_w * 2)?,
             top_ids: z(nd * SELECTOR_TOP_K * 4)?,
             top_vals: z(nd * SELECTOR_TOP_K * 4)?,
-            top_ws: z(glue::topk_workspace_bytes(nd, vocab, SELECTOR_TOP_K))?,
+            top_ws: z(if geom.head_valid > 0 {
+                glue::topk_valid_workspace_bytes(nd, geom.head_valid, SELECTOR_TOP_K)
+            } else {
+                glue::topk_workspace_bytes(nd, vocab, SELECTOR_TOP_K)
+            })?,
             gate: z(nd * SELECTOR_RANK * 2)?,
             ids: z(nb * 4)?,
             pos: z(nb * 4)?,
@@ -699,6 +900,10 @@ impl Draft {
             head_rounds: [0; 2],
             capture_lattice: false,
             edge: None,
+            propose_graphs: HashMap::new(),
+            propose_graph_disabled: false,
+            absorb_graphs: HashMap::new(),
+            readback: Block::alloc_mapped_host(3 * nd * 4).ok(),
         };
         Ok((d, bytes))
     }
@@ -708,10 +913,11 @@ impl Draft {
         self.max_ctx_rows
     }
 
-    /// Bytes of one ring row (one position's K or V, all kv heads) of one draft layer.
+    /// Bytes of one ring row (one position's K or V, all kv heads) of one draft layer, for the 8-kv-head drafts
+    /// ([`DraftGeom::ring_row_bytes`] is a geometry's own).
     pub const RING_ROW_BYTES: usize = KV_HEADS * HEAD_DIM * 2;
 
-    /// Bytes of the context window a prefix-cache snapshot keeps: K and V of every draft layer for the last [`DraftCtxLayout::WINDOW`] positions.
+    /// [`DraftGeom::window_snapshot_bytes`] of the 8-kv-head drafts.
     pub const fn window_snapshot_bytes() -> u64 {
         (LAYERS * 2 * DraftCtxLayout::WINDOW * Self::RING_ROW_BYTES) as u64
     }
@@ -720,10 +926,11 @@ impl Draft {
     /// positions wrap the ring.
     fn ring_segments(&self, slot: usize, lo: usize, n: usize) -> Vec<(usize, usize, usize)> {
         let l = &self.cache.layout;
+        let row = self.geom.ring_row_bytes();
         let first = n.min(l.cap - lo % l.cap);
-        let mut v = vec![((slot * l.cap + lo % l.cap) * Self::RING_ROW_BYTES, first * Self::RING_ROW_BYTES, 0)];
+        let mut v = vec![((slot * l.cap + lo % l.cap) * row, first * row, 0)];
         if first < n {
-            v.push((slot * l.cap * Self::RING_ROW_BYTES, (n - first) * Self::RING_ROW_BYTES, first * Self::RING_ROW_BYTES));
+            v.push((slot * l.cap * row, (n - first) * row, first * row));
         }
         v
     }
@@ -764,7 +971,7 @@ impl Draft {
         assert!(n <= DraftCtxLayout::WINDOW && dk.len() == LAYERS && dv.len() == LAYERS);
         for (layer, (k, v)) in dk.iter_mut().zip(dv.iter_mut()).enumerate() {
             for (off, bytes, at) in self.ring_segments(slot, lo, n) {
-                let dst = snap * DraftCtxLayout::WINDOW * Self::RING_ROW_BYTES + at;
+                let dst = snap * DraftCtxLayout::WINDOW * self.geom.ring_row_bytes() + at;
                 k.copy_range_from(dst, self.cache.k(layer), off, bytes, stream)?;
                 v.copy_range_from(dst, self.cache.v(layer), off, bytes, stream)?;
             }
@@ -789,7 +996,7 @@ impl Draft {
         for (layer, (k, v)) in dk.iter().zip(dv.iter()).enumerate() {
             let (rk, rv) = self.cache.kv_mut(layer);
             for &(off, bytes, at) in &segs {
-                let src = snap * DraftCtxLayout::WINDOW * Self::RING_ROW_BYTES + at;
+                let src = snap * DraftCtxLayout::WINDOW * self.geom.ring_row_bytes() + at;
                 rk.copy_range_from(off, k, src, bytes, stream)?;
                 rv.copy_range_from(off, v, src, bytes, stream)?;
             }
@@ -846,32 +1053,154 @@ impl Draft {
             &slots,
             stream,
         )?;
-        let Draft { geom, fc, hidden_norm, layers, cache, fc_in, ctx, kproj, vproj, ctx_pos, ctx_slot, ws, pws, .. } = self;
-        let (hidden, fcw) = (geom.hidden, geom.fc_in());
-        let mut at = 0usize;
-        for a in items.iter().filter(|a| a.n > 0) {
-            unsafe {
-                // fc input rows are the tap rows themselves: 5 consecutive hidden-wide taps
-                glue::copy_rows(
-                    (taps.ptr() as *const u16).add(a.row0 * fcw) as *const c_void,
-                    fcw,
-                    (fc_in.ptr() as *mut u16).add(at * fcw) as *mut c_void,
-                    fcw,
-                    a.n,
-                    fcw,
-                    stream,
-                )?;
+        // the absorb and propose CUDA graphs are the Qwen4-35B-A3B draft's only; every other DFlash draft keeps its eager launches
+        let can_graph = self.geom == DraftGeom::QWEN4_MOE
+            && !self.propose_graph_disabled
+            && items.len() == 1
+            && n <= 8
+            && std::env::var("REXL3_GRAPHS").map(|v| v != "0").unwrap_or(true);
+        let absorb_key = if can_graph { Some((n, items[0].row0, taps.ptr() as usize, stream.raw() as usize)) } else { None };
+        if let Some(key) = absorb_key {
+            if let Some(g) = self.absorb_graphs.get(&key) {
+                g.launch(stream)?;
+                return Ok(());
             }
-            at += a.n;
         }
-        fc.forward(fc_in, ctx, n, ws, pws, stream)?;
+        let Draft {
+            geom,
+            fc,
+            hidden_norm,
+            layers,
+            cache,
+            fc_in,
+            ctx,
+            kproj,
+            vproj,
+            ctx_pos,
+            ctx_slot,
+            ws,
+            pws,
+            absorb_graphs,
+            propose_graph_disabled,
+            ..
+        } = self;
+        let (hidden, fcw) = (geom.hidden, geom.fc_in());
+        let mut run_absorb = || -> Result<(), ModelError> {
+            let mut at = 0usize;
+            for a in items.iter().filter(|a| a.n > 0) {
+                unsafe {
+                    // fc input rows are the tap rows themselves: 5 consecutive hidden-wide taps
+                    glue::copy_rows(
+                        (taps.ptr() as *const u16).add(a.row0 * fcw) as *const c_void,
+                        fcw,
+                        (fc_in.ptr() as *mut u16).add(at * fcw) as *mut c_void,
+                        fcw,
+                        a.n,
+                        fcw,
+                        stream,
+                    )?;
+                }
+                at += a.n;
+            }
+            fc.forward(fc_in, ctx, n, ws, pws, stream)?;
+            unsafe {
+                glue::rmsnorm(cp(ctx), cp(hidden_norm), mp(ctx), n, hidden, geom.eps, stream)?;
+            }
+            for (l, layer) in layers.iter().enumerate() {
+                DraftLinear::forward_pair(&layer.k, kproj, &layer.v, vproj, ctx, n, ws, pws, stream)?;
+                cache.write_ctx(l, kproj, vproj, &layer.k_norm, ctx_pos, ctx_slot, n, geom.eps, geom.rope_theta, stream)?;
+            }
+            Ok(())
+        };
+        if let Some(key) = absorb_key.filter(|_| absorb_graphs.len() < MAX_DRAFT_GRAPHS) {
+            match Graph::capture(stream, &mut run_absorb) {
+                Ok(g) => {
+                    g.launch(stream)?;
+                    absorb_graphs.insert(key, g);
+                }
+                Err(CaptureError::Closure(e)) => return Err(e),
+                Err(CaptureError::Refused(e)) => {
+                    if let Some(fatal) = CaptureError::<ModelError>::Refused(e).fatal() {
+                        return Err(gb_cuda::CudaError(fatal.0).into());
+                    }
+                    *propose_graph_disabled = true;
+                    run_absorb()?;
+                }
+            }
+        } else {
+            run_absorb()?;
+        }
+        Ok(())
+    }
+
+    /// Absorb `n` context rows whose positions and slots are already on the device: `taps` is bf16 `[n, fc_in]` (the rows' taps side
+    /// by side, the fc's input as it is), `positions` and `slots` i32 `[n]`. The same arithmetic as [`Draft::absorb_batch`] (fc,
+    /// `hidden_norm`, each layer's K and V into its ring), with no host staging and no sync, so a target's decode graph can capture it.
+    /// The rows of one slot must span fewer positions than the ring holds (one call writes each ring entry once at most), and `n` is at
+    /// most [`Draft::max_ctx_rows`].
+    pub fn absorb_device(
+        &mut self,
+        taps: &DevBuf,
+        positions: &DevBuf,
+        slots: &DevBuf,
+        n: usize,
+        stream: &Stream,
+    ) -> Result<(), ModelError> {
+        if n == 0 {
+            return Ok(());
+        }
+        if n > self.max_ctx_rows || n >= self.cache.layout.cap {
+            return Err(ModelError::Request(format!(
+                "absorbing {n} context rows at once; the draft takes {} (ring {})",
+                self.max_ctx_rows, self.cache.layout.cap
+            )));
+        }
+        let Draft { geom, fc, hidden_norm, layers, cache, ctx, kproj, vproj, ws, pws, .. } = self;
+        if taps.bytes() < n * geom.fc_in() * 2 || positions.bytes() < n * 4 || slots.bytes() < n * 4 {
+            return Err(ModelError::Request(format!("absorb_device: buffers shorter than {n} rows")));
+        }
+        fc.forward(taps, ctx, n, ws, pws, stream)?;
         unsafe {
-            glue::rmsnorm(cp(ctx), cp(hidden_norm), mp(ctx), n, hidden, geom.eps, stream)?;
+            glue::rmsnorm(cp(ctx), cp(hidden_norm), mp(ctx), n, geom.hidden, geom.eps, stream)?;
         }
         for (l, layer) in layers.iter().enumerate() {
             layer.k.forward(ctx, kproj, n, ws, pws, stream)?;
             layer.v.forward(ctx, vproj, n, ws, pws, stream)?;
-            cache.write_ctx(l, kproj, vproj, &layer.k_norm, ctx_pos, ctx_slot, n, geom.eps, geom.rope_theta, stream)?;
+            cache.write_ctx(l, kproj, vproj, &layer.k_norm, positions, slots, n, geom.eps, geom.rope_theta, stream)?;
+        }
+        Ok(())
+    }
+
+    /// Bytes of one slot's whole context ring (every layer's K and V, all `cap` positions): what [`Draft::move_slot_ring`] moves.
+    pub fn slot_ring_bytes(&self) -> usize {
+        LAYERS * 2 * self.cache.layout.cap * Self::RING_ROW_BYTES
+    }
+
+    /// Copy `slot`'s whole ring to `arena` at `off` (`to_arena`) or back from it, every layer K then V: a prefix snapshot of a family whose
+    /// rings are position-indexed keeps the slot's ring as it stands (the positions `len - cap .. len` of a slot of `len` tokens).
+    pub fn move_slot_ring(
+        &mut self,
+        slot: usize,
+        arena: &mut DevBuf,
+        off: usize,
+        to_arena: bool,
+        stream: &Stream,
+    ) -> Result<(), ModelError> {
+        let per = self.cache.layout.cap * Self::RING_ROW_BYTES;
+        if slot >= self.slots || arena.bytes() < off + self.slot_ring_bytes() {
+            return Err(ModelError::Request(format!("ring move of slot {slot} at {off}: out of range")));
+        }
+        let mut at = off;
+        for layer in 0..LAYERS {
+            let (k, v) = self.cache.kv_mut(layer);
+            for buf in [k, v] {
+                if to_arena {
+                    arena.copy_range_from(at, buf, slot * per, per, stream)?;
+                } else {
+                    buf.copy_range_from(slot * per, arena, at, per, stream)?;
+                }
+                at += per;
+            }
         }
         Ok(())
     }
@@ -950,6 +1279,7 @@ impl Draft {
                 "the restricted draft sub-head plan and allocation disagree: planned {planned} bytes, allocated {bytes}"
             )));
         }
+        self.propose_graphs.clear();
         self.sub = Some(SubHead { w, ranges, logits, ws });
         self.restrict_times =
             Some(RestrictTimes { strips: strip_times, buffers: t1.elapsed().as_secs_f64(), total: t0.elapsed().as_secs_f64() });
@@ -973,6 +1303,7 @@ impl Draft {
 
     /// Back to the full vocabulary.
     pub fn use_full_vocab(&mut self) {
+        self.propose_graphs.clear();
         self.sub = None;
         self.adaptive_min = None;
     }
@@ -999,6 +1330,38 @@ impl Draft {
     pub fn propose_batch_scored(
         &mut self,
         embed: &DevBuf,
+        head: &Exl3Weights,
+        vocab: usize,
+        reqs: &[DraftReq],
+        stream: &Stream,
+    ) -> Result<Vec<Picked>, ModelError> {
+        self.propose_batch_scored_from(BlockInput::Embed(embed), head, vocab, reqs, stream)
+    }
+
+    /// [`Draft::propose_batch_scored`] whose block rows the caller has already embedded: `rows` is bf16 `[reqs.len() * block, hidden]`,
+    /// each sequence's anchor row then its `block - 1` mask rows, as the target embeds its inputs (Inkling-2-Mini's draft reads
+    /// `embed_norm(embed(ids))`, the target's own input embedding). The rows must be on `stream` before this call.
+    pub fn propose_batch_scored_rows(
+        &mut self,
+        rows: &DevBuf,
+        head: &Exl3Weights,
+        vocab: usize,
+        reqs: &[DraftReq],
+        stream: &Stream,
+    ) -> Result<Vec<Picked>, ModelError> {
+        if rows.bytes() < reqs.len() * self.block * self.geom.hidden * 2 {
+            return Err(ModelError::Request(format!(
+                "{} block rows for {} sequences",
+                rows.bytes() / (self.geom.hidden * 2),
+                reqs.len()
+            )));
+        }
+        self.propose_batch_scored_from(BlockInput::Rows(rows), head, vocab, reqs, stream)
+    }
+
+    fn propose_batch_scored_from(
+        &mut self,
+        input: BlockInput<'_>,
         head: &Exl3Weights,
         vocab: usize,
         reqs: &[DraftReq],
@@ -1060,248 +1423,333 @@ impl Draft {
         let capture = self.capture_lattice;
         if capture && self.edge.is_none() {
             self.edge = Some(DevBuf::zeroed(self.max_seqs * (self.block - 1) * SELECTOR_TOP_K * SELECTOR_TOP_K * 4)?);
-        }
-        let Draft {
-            geom,
-            layers,
-            norm,
-            sel_proj,
-            pred,
-            succ,
-            cache,
-            ws,
-            pws,
-            attn_ws,
-            x,
-            x2,
-            h,
-            y,
-            o,
-            dynv,
-            qb,
-            kb,
-            vb,
-            q2,
-            k2,
-            att,
-            g,
-            u,
-            sw,
-            sel,
-            logits,
-            top_ids,
-            top_vals,
-            top_ws,
-            gate,
-            ids: ids_d,
-            pos: pos_d,
-            anchor: anchor_d,
-            slot_a,
-            p_a,
-            out_tokens,
-            conf,
-            margin,
-            walk,
-            row_off: row_off_d,
-            sub,
-            head_rounds,
-            edge,
-            ..
-        } = self;
-        let rows = n * block;
-        let (hidden, eps) = (geom.hidden, geom.eps);
-        let prep = geom.attn_prep();
-        // a block's rows are at most 128 (`max_seqs`), so an EXL3 projection takes the decode kernels and never reads the prefill scratch
-        let mut ff = |w: &DraftLinear, a: &DevBuf, b: &mut DevBuf, m: usize, ws: &mut DevBuf| w.forward(a, b, m, ws, pws, stream);
-        unsafe {
-            glue::embed(cp(embed), cp(ids_d), mp(x), rows, hidden, vocab, stream)?;
-        }
-        for (l, layer) in layers.iter().enumerate() {
-            unsafe {
-                glue::rmsnorm(cp(x), cp(&layer.input_norm), mp(h), rows, hidden, eps, stream)?;
-                glue::small_linear_f16w(
-                    cp(h),
-                    cp(&layer.attn_conv.proj),
-                    mp(dynv),
-                    rows,
-                    hidden,
-                    4 * (hidden / CONV_GROUP),
-                    stream,
-                )?;
-            }
-            dflash2::dynconv(h, dynv, &layer.attn_conv.base, 0, n, block, hidden, CONV_GROUP, None, y, stream)?;
-            ff(&layer.q, y, qb, rows, ws)?;
-            ff(&layer.k, y, kb, rows, ws)?;
-            ff(&layer.v, y, vb, rows, ws)?;
-            unsafe {
-                glue::attn_prep(
-                    &prep,
-                    cp(qb),
-                    cp(kb),
-                    cp(pos_d),
-                    cp(&layer.q_norm),
-                    cp(&layer.k_norm),
-                    mp(q2),
-                    std::ptr::null_mut(),
-                    mp(k2),
-                    rows,
-                    stream,
-                )?;
-            }
-            dflash2::attn_vis(
-                q2,
-                k2,
-                vb,
-                cache.k(l),
-                cache.v(l),
-                slot_a,
-                p_a,
-                n,
-                Q_HEADS,
-                KV_HEADS,
-                DraftCtxLayout::DEFAULT_CAP,
-                DraftCtxLayout::WINDOW,
-                block,
-                geom.block_causal,
-                attn_ws,
-                att,
-                stream,
-            )?;
-            ff(&layer.o, att, o, rows, ws)?;
-            // x' = x + conv_finish(o), written to the other buffer, then swapped in
-            dflash2::dynconv(o, dynv, &layer.attn_conv.base, 1, n, block, hidden, CONV_GROUP, Some(x), x2, stream)?;
-            std::mem::swap(x, x2);
-            unsafe {
-                glue::rmsnorm(cp(x), cp(&layer.post_norm), mp(h), rows, hidden, eps, stream)?;
-                glue::small_linear_f16w(
-                    cp(h),
-                    cp(&layer.mlp_conv.proj),
-                    mp(dynv),
-                    rows,
-                    hidden,
-                    4 * (hidden / CONV_GROUP),
-                    stream,
-                )?;
-            }
-            dflash2::dynconv(h, dynv, &layer.mlp_conv.base, 0, n, block, hidden, CONV_GROUP, None, y, stream)?;
-            ff(&layer.gate, y, g, rows, ws)?;
-            ff(&layer.up, y, u, rows, ws)?;
-            unsafe {
-                glue::swiglu(cp(g), cp(u), mp(sw), rows * geom.intermediate, stream)?;
-            }
-            ff(&layer.down, sw, o, rows, ws)?;
-            dflash2::dynconv(o, dynv, &layer.mlp_conv.base, 1, n, block, hidden, CONV_GROUP, Some(x), x2, stream)?;
-            std::mem::swap(x, x2);
-        }
-        unsafe {
-            glue::rmsnorm(cp(x), cp(norm), mp(h), rows, hidden, eps, stream)?;
-            // rows 1..=want of each sequence's block feed the target's head and the selector, packed
-            let mut at = 0usize;
-            for (s, &want) in wants.iter().enumerate() {
-                glue::copy_rows(
-                    (h.ptr() as *const u16).add((s * block + 1) * hidden) as *const c_void,
-                    hidden,
-                    (sel.ptr() as *mut u16).add(at * hidden) as *mut c_void,
-                    hidden,
-                    want,
-                    hidden,
-                    stream,
-                )?;
-                at += want;
-            }
+            self.propose_graphs.clear();
         }
         let nd = row_off[n] as usize;
-        // the head over every column, or over the restricted set (whose top-k ids are then mapped back to token ids)
-        head_rounds[use_sub as usize] += 1;
-        match sub.as_mut().filter(|_| use_sub) {
-            None => {
-                head.forward(sel, logits, nd, Dtype::BF16, Dtype::BF16, ws, stream)?;
-                unsafe {
-                    glue::topk(
-                        cp(logits),
-                        nd,
-                        vocab,
-                        SELECTOR_TOP_K,
-                        mp(top_ids),
-                        mp(top_vals),
-                        mp(top_ws),
-                        top_ws.bytes(),
-                        stream,
-                    )?;
-                }
+        self.head_rounds[use_sub as usize] += 1;
+
+        let graph_key = DraftGraphKey {
+            wants: wants.clone(),
+            use_sub,
+            capture,
+            input_ptr: match input {
+                BlockInput::Embed(e) => e.ptr() as usize,
+                BlockInput::Rows(r) => r.ptr() as usize,
+            },
+            head_ptr: head.buffers()[0].1.ptr() as usize,
+            sub_ptr: self.sub.as_ref().map_or(0, |s| s.logits.ptr() as usize),
+            stream_raw: stream.raw() as usize,
+        };
+        let can_graph = self.geom == DraftGeom::QWEN4_MOE
+            && !self.propose_graph_disabled
+            && std::env::var("REXL3_GRAPHS").map(|v| v != "0").unwrap_or(true);
+        let replayed = if can_graph {
+            if let Some(g) = self.propose_graphs.get(&graph_key) {
+                g.launch(stream)?;
+                true
+            } else {
+                false
             }
-            Some(sub) => {
-                sub.w.forward(sel, &mut sub.logits, nd, Dtype::BF16, Dtype::BF16, &mut sub.ws, stream)?;
-                unsafe {
-                    glue::topk(
-                        cp(&sub.logits),
-                        nd,
-                        sub.w.n,
-                        SELECTOR_TOP_K,
-                        mp(top_ids),
-                        mp(top_vals),
-                        mp(top_ws),
-                        top_ws.bytes(),
-                        stream,
-                    )?;
-                }
-                dflash2::remap_ids(top_ids, nd * SELECTOR_TOP_K, &sub.ranges, stream)?;
-            }
-        }
-        unsafe {
-            glue::small_linear_f16w(cp(sel), cp(sel_proj), mp(gate), nd, hidden, SELECTOR_RANK, stream)?;
-        }
-        dflash2::selector_walk_ragged(
-            anchor_d,
-            top_ids,
-            top_vals,
-            gate,
-            GateDtype::Bf16,
-            pred,
-            succ,
-            n,
-            nd,
-            SELECTOR_TOP_K,
-            SELECTOR_RANK,
-            out_tokens,
-            Some(walk),
-            row_off_d,
-            Some(conf),
-            Some(margin),
-            stream,
-        )?;
-        if capture {
-            let edge = edge.as_mut().expect("allocated above");
-            dflash2::selector_edges(
-                anchor_d,
-                top_ids,
-                gate,
-                GateDtype::Bf16,
+        } else {
+            false
+        };
+
+        if !replayed {
+            let Draft {
+                geom,
+                layers,
+                norm,
+                sel_proj,
                 pred,
                 succ,
-                n,
-                nd,
-                SELECTOR_TOP_K,
-                SELECTOR_RANK,
-                row_off_d,
+                cache,
+                ws,
+                pws,
+                attn_ws,
+                x,
+                x2,
+                h,
+                y,
+                o,
+                dynv,
+                qb,
+                kb,
+                vb,
+                q2,
+                k2,
+                att,
+                g,
+                u,
+                sw,
+                sel,
+                logits,
+                top_ids,
+                top_vals,
+                top_ws,
+                gate,
+                ids: ids_d,
+                pos: pos_d,
+                anchor: anchor_d,
+                slot_a,
+                p_a,
+                out_tokens,
+                conf,
+                margin,
+                walk,
+                row_off: row_off_d,
+                sub,
                 edge,
-                stream,
-            )?;
+                propose_graphs,
+                propose_graph_disabled,
+                ..
+            } = self;
+            let rows = n * block;
+            let (hidden, eps) = (geom.hidden, geom.eps);
+            let prep = geom.attn_prep();
+            // a block's rows are at most 128 (`max_seqs`), so an EXL3 projection takes the decode kernels and never reads the prefill scratch
+            let mut ff =
+                |w: &DraftLinear, a: &DevBuf, b: &mut DevBuf, m: usize, ws: &mut DevBuf| w.forward(a, b, m, ws, pws, stream);
+            let mut run_body = || -> Result<(), ModelError> {
+                match input {
+                    BlockInput::Embed(embed) => unsafe {
+                        glue::embed(cp(embed), cp(ids_d), mp(x), rows, hidden, vocab, stream)?;
+                    },
+                    BlockInput::Rows(r) => x.copy_from(r, rows * hidden * 2, stream)?,
+                }
+                for (l, layer) in layers.iter().enumerate() {
+                    // Step 0: read `x`, write `x2`.
+                    unsafe {
+                        glue::rmsnorm(cp(x), cp(&layer.input_norm), mp(h), rows, hidden, eps, stream)?;
+                        glue::small_linear_f16w(
+                            cp(h),
+                            cp(&layer.attn_conv.proj),
+                            mp(dynv),
+                            rows,
+                            hidden,
+                            4 * (hidden / CONV_GROUP),
+                            stream,
+                        )?;
+                    }
+                    dflash2::dynconv(h, dynv, &layer.attn_conv.base, 0, n, block, hidden, CONV_GROUP, None, y, stream)?;
+                    layer.q.forward(y, qb, rows, ws, pws, stream)?;
+                    DraftLinear::forward_pair(&layer.k, kb, &layer.v, vb, y, rows, ws, pws, stream)?;
+                    unsafe {
+                        glue::attn_prep(
+                            &prep,
+                            cp(qb),
+                            cp(kb),
+                            cp(pos_d),
+                            cp(&layer.q_norm),
+                            cp(&layer.k_norm),
+                            mp(q2),
+                            std::ptr::null_mut(),
+                            mp(k2),
+                            rows,
+                            stream,
+                        )?;
+                    }
+                    dflash2::attn_vis(
+                        q2,
+                        k2,
+                        vb,
+                        cache.k(l),
+                        cache.v(l),
+                        slot_a,
+                        p_a,
+                        n,
+                        geom.q_heads,
+                        geom.kv_heads,
+                        DraftCtxLayout::DEFAULT_CAP,
+                        DraftCtxLayout::WINDOW,
+                        block,
+                        geom.block_causal,
+                        attn_ws,
+                        att,
+                        stream,
+                    )?;
+                    layer.o.forward(att, o, rows, ws, pws, stream)?;
+                    dflash2::dynconv(o, dynv, &layer.attn_conv.base, 1, n, block, hidden, CONV_GROUP, Some(x), x2, stream)?;
+                    // Step 1: read `x2`, write `x`. Every layer returns to `x` with zero pointer swaps.
+                    unsafe {
+                        glue::rmsnorm(cp(x2), cp(&layer.post_norm), mp(h), rows, hidden, eps, stream)?;
+                        glue::small_linear_f16w(
+                            cp(h),
+                            cp(&layer.mlp_conv.proj),
+                            mp(dynv),
+                            rows,
+                            hidden,
+                            4 * (hidden / CONV_GROUP),
+                            stream,
+                        )?;
+                    }
+                    dflash2::dynconv(h, dynv, &layer.mlp_conv.base, 0, n, block, hidden, CONV_GROUP, None, y, stream)?;
+                    DraftLinear::forward_pair(&layer.gate, g, &layer.up, u, y, rows, ws, pws, stream)?;
+                    unsafe {
+                        glue::swiglu(cp(g), cp(u), mp(sw), rows * geom.intermediate, stream)?;
+                    }
+                    layer.down.forward(sw, o, rows, ws, pws, stream)?;
+                    dflash2::dynconv(o, dynv, &layer.mlp_conv.base, 1, n, block, hidden, CONV_GROUP, Some(x2), x, stream)?;
+                }
+                unsafe {
+                    glue::rmsnorm(cp(x), cp(norm), mp(h), rows, hidden, eps, stream)?;
+                    let mut at = 0usize;
+                    for (s, &want) in wants.iter().enumerate() {
+                        glue::copy_rows(
+                            (h.ptr() as *const u16).add((s * block + 1) * hidden) as *const c_void,
+                            hidden,
+                            (sel.ptr() as *mut u16).add(at * hidden) as *mut c_void,
+                            hidden,
+                            want,
+                            hidden,
+                            stream,
+                        )?;
+                        at += want;
+                    }
+                }
+                match sub.as_mut().filter(|_| use_sub) {
+                    None if geom.head_valid > 0 => {
+                        // a head stored wider than the sampled vocabulary: the top-k reads its first `head_valid` columns only
+                        head.forward(sel, logits, nd, Dtype::BF16, Dtype::BF16, ws, stream)?;
+                        unsafe {
+                            glue::topk_valid(
+                                cp(logits),
+                                nd,
+                                head.n,
+                                geom.head_valid,
+                                SELECTOR_TOP_K,
+                                mp(top_ids),
+                                mp(top_vals),
+                                mp(top_ws),
+                                top_ws.bytes(),
+                                stream,
+                            )?;
+                        }
+                    }
+                    None => {
+                        head.forward(sel, logits, nd, Dtype::BF16, Dtype::BF16, ws, stream)?;
+                        unsafe {
+                            glue::topk(
+                                cp(logits),
+                                nd,
+                                vocab,
+                                SELECTOR_TOP_K,
+                                mp(top_ids),
+                                mp(top_vals),
+                                mp(top_ws),
+                                top_ws.bytes(),
+                                stream,
+                            )?;
+                        }
+                    }
+                    Some(sub) => {
+                        sub.w.forward(sel, &mut sub.logits, nd, Dtype::BF16, Dtype::BF16, &mut sub.ws, stream)?;
+                        unsafe {
+                            glue::topk(
+                                cp(&sub.logits),
+                                nd,
+                                sub.w.n,
+                                SELECTOR_TOP_K,
+                                mp(top_ids),
+                                mp(top_vals),
+                                mp(top_ws),
+                                top_ws.bytes(),
+                                stream,
+                            )?;
+                        }
+                        dflash2::remap_ids(top_ids, nd * SELECTOR_TOP_K, &sub.ranges, stream)?;
+                    }
+                }
+                unsafe {
+                    glue::small_linear_f16w(cp(sel), cp(sel_proj), mp(gate), nd, hidden, SELECTOR_RANK, stream)?;
+                }
+                dflash2::selector_walk_ragged_cap(
+                    anchor_d,
+                    top_ids,
+                    top_vals,
+                    gate,
+                    GateDtype::Bf16,
+                    pred,
+                    succ,
+                    n,
+                    nd,
+                    SELECTOR_TOP_K,
+                    SELECTOR_RANK,
+                    out_tokens,
+                    Some(walk),
+                    row_off_d,
+                    geom.select_softcap,
+                    Some(conf),
+                    Some(margin),
+                    stream,
+                )?;
+                if capture {
+                    let edge = edge.as_mut().expect("allocated above");
+                    dflash2::selector_edges(
+                        anchor_d,
+                        top_ids,
+                        gate,
+                        GateDtype::Bf16,
+                        pred,
+                        succ,
+                        n,
+                        nd,
+                        SELECTOR_TOP_K,
+                        SELECTOR_RANK,
+                        row_off_d,
+                        edge,
+                        stream,
+                    )?;
+                }
+                Ok(())
+            };
+            if can_graph && propose_graphs.len() < MAX_DRAFT_GRAPHS {
+                match Graph::capture(stream, &mut run_body) {
+                    Ok(g) => {
+                        g.launch(stream)?;
+                        propose_graphs.insert(graph_key, g);
+                    }
+                    Err(CaptureError::Closure(e)) => return Err(e),
+                    Err(CaptureError::Refused(e)) => {
+                        if let Some(fatal) = CaptureError::<ModelError>::Refused(e).fatal() {
+                            return Err(gb_cuda::CudaError(fatal.0).into());
+                        }
+                        *propose_graph_disabled = true;
+                        run_body()?;
+                    }
+                }
+            } else {
+                run_body()?;
+            }
         }
-        self.propose_stage.sync(stream)?;
         let mut t = vec![0i32; nd];
-        out_tokens.download(&mut t)?;
         let mut c = vec![0f32; nd];
-        conf.download(&mut c)?;
         let mut m = vec![0f32; nd];
-        margin.download(&mut m)?;
+        if let Some(ref rb) = self.readback {
+            let b = nd * 4;
+            unsafe {
+                stream.memcpy_d2h_async(rb.host_ptr_at(0), self.out_tokens.ptr().cast_const(), b)?;
+                stream.memcpy_d2h_async(rb.host_ptr_at(b), self.conf.ptr().cast_const(), b)?;
+                stream.memcpy_d2h_async(rb.host_ptr_at(2 * b), self.margin.ptr().cast_const(), b)?;
+            }
+            self.propose_stage.sync(stream)?;
+            unsafe {
+                std::ptr::copy_nonoverlapping(rb.host_ptr_at(0) as *const i32, t.as_mut_ptr(), nd);
+                std::ptr::copy_nonoverlapping(rb.host_ptr_at(b) as *const f32, c.as_mut_ptr(), nd);
+                std::ptr::copy_nonoverlapping(rb.host_ptr_at(2 * b) as *const f32, m.as_mut_ptr(), nd);
+            }
+        } else {
+            self.propose_stage.sync(stream)?;
+            self.out_tokens.download(&mut t)?;
+            self.conf.download(&mut c)?;
+            self.margin.download(&mut m)?;
+        }
         let lat = if capture {
             let mut ids = vec![0i32; nd * SELECTOR_TOP_K];
-            top_ids.download(&mut ids)?;
+            self.top_ids.download(&mut ids)?;
             let mut vals = vec![0f32; nd * SELECTOR_TOP_K];
-            top_vals.download(&mut vals)?;
+            self.top_vals.download(&mut vals)?;
             let mut ed = vec![0f32; nd * SELECTOR_TOP_K * SELECTOR_TOP_K];
-            edge.as_ref().expect("allocated above").download(&mut ed)?;
+            self.edge.as_ref().expect("allocated above").download(&mut ed)?;
             Some((ids, vals, ed))
         } else {
             None
@@ -1352,8 +1800,8 @@ pub fn config_mismatches(cfg: &serde_json::Value, g: &DraftGeom) -> Vec<String> 
     want("hidden_size", &[&["hidden_size"]], g.hidden as f64);
     want("intermediate_size", &[&["intermediate_size"]], g.intermediate as f64);
     want("num_hidden_layers", &[&["num_hidden_layers"]], LAYERS as f64);
-    want("num_attention_heads", &[&["num_attention_heads"]], Q_HEADS as f64);
-    want("num_key_value_heads", &[&["num_key_value_heads"]], KV_HEADS as f64);
+    want("num_attention_heads", &[&["num_attention_heads"]], g.q_heads as f64);
+    want("num_key_value_heads", &[&["num_key_value_heads"]], g.kv_heads as f64);
     want("head_dim", &[&["head_dim"]], HEAD_DIM as f64);
     want("rms_norm_eps", &[&["rms_norm_eps"]], g.eps as f64);
     want("rope_theta", &[&["rope_parameters", "rope_theta"], &["rope_theta"]], g.rope_theta);
@@ -1377,8 +1825,8 @@ pub fn config_mismatches(cfg: &serde_json::Value, g: &DraftGeom) -> Vec<String> 
         .and_then(|d| d.get("target_layer_ids"))
         .and_then(serde_json::Value::as_array)
         .map(|a| a.iter().filter_map(serde_json::Value::as_u64).map(|x| x as usize).collect());
-    if taps.as_deref() != Some(&g.tap_layers[..]) {
-        bad.push(format!("target_layer_ids {taps:?} (expected {:?})", g.tap_layers));
+    if taps.as_deref() != Some(g.taps()) {
+        bad.push(format!("target_layer_ids {taps:?} (expected {:?})", g.taps()));
     }
     let rope = cfg.get("rope_parameters").and_then(|r| r.get("rope_type")).and_then(serde_json::Value::as_str);
     if rope.is_some_and(|t| t != "default") {
@@ -1419,10 +1867,10 @@ pub fn tensor_mismatches(pack: &Pack, g: &DraftGeom) -> Vec<String> {
         plain(&format!("{p}post_attention_layernorm.weight"), &["BF16"], &[h], &mut bad);
         plain(&format!("{p}self_attn.q_norm.weight"), &["BF16"], &[HEAD_DIM], &mut bad);
         plain(&format!("{p}self_attn.k_norm.weight"), &["BF16"], &[HEAD_DIM], &mut bad);
-        linear(&format!("{p}self_attn.q_proj"), h, Q_HEADS * HEAD_DIM, &mut bad);
-        linear(&format!("{p}self_attn.k_proj"), h, KV_HEADS * HEAD_DIM, &mut bad);
-        linear(&format!("{p}self_attn.v_proj"), h, KV_HEADS * HEAD_DIM, &mut bad);
-        linear(&format!("{p}self_attn.o_proj"), Q_HEADS * HEAD_DIM, h, &mut bad);
+        linear(&format!("{p}self_attn.q_proj"), h, g.q_heads * HEAD_DIM, &mut bad);
+        linear(&format!("{p}self_attn.k_proj"), h, g.kv_heads * HEAD_DIM, &mut bad);
+        linear(&format!("{p}self_attn.v_proj"), h, g.kv_heads * HEAD_DIM, &mut bad);
+        linear(&format!("{p}self_attn.o_proj"), g.q_heads * HEAD_DIM, h, &mut bad);
         linear(&format!("{p}mlp.gate_proj"), h, g.intermediate, &mut bad);
         linear(&format!("{p}mlp.up_proj"), h, g.intermediate, &mut bad);
         linear(&format!("{p}mlp.down_proj"), g.intermediate, h, &mut bad);
@@ -1440,10 +1888,31 @@ pub fn tensor_mismatches(pack: &Pack, g: &DraftGeom) -> Vec<String> {
     bad
 }
 
-/// The device arena block one draft pack's load needs (its tensors, the norms widened to fp32, alignment and a margin): a draft loads into
+/// The device arena block one draft pack's load needs (its tensors, the norms widened to fp32, alignment and a margin; `fp8` as
+/// [`load_linear`]: the BF16 linears count at FP8 width only for Qwen4-35B-A3B's draft): a draft loads into
 /// one block of this size instead of the default 1 GiB blocks, whose unused tail would otherwise hold most of a small pack's footprint.
-pub fn arena_block_bytes(pack: &Pack) -> usize {
-    let bytes: u64 = pack.ck.plain.values().map(|e| e.nbytes()).sum::<u64>()
+pub fn arena_block_bytes(pack: &Pack, fp8: bool) -> usize {
+    let plain_bytes: u64 = pack
+        .ck
+        .plain
+        .iter()
+        .map(|(name, e)| {
+            // BF16 linear projections (fc + layer attn/mlp *_proj) are quantised in memory to FP8 E4M3 + E8M0 scales.
+            let is_fp8_linear = fp8
+                && e.dtype == "BF16"
+                && e.shape.len() == 2
+                && e.shape[0] % FP8_TILE == 0
+                && e.shape[1] % FP8_TILE == 0
+                && (name == "fc.weight" || (name.starts_with("layers.") && name.ends_with("_proj.weight")));
+            if is_fp8_linear {
+                let (n, k) = (e.shape[0] as u64, e.shape[1] as u64);
+                n * k + (n / FP8_TILE as u64) * (k / FP8_TILE as u64)
+            } else {
+                e.nbytes()
+            }
+        })
+        .sum();
+    let bytes: u64 = plain_bytes
         + pack.ck.plain.values().filter(|e| e.dtype == "BF16" && e.shape.len() == 1).map(|e| e.nbytes()).sum::<u64>()
         + pack.ck.groups.values().map(|g| g.bytes).sum::<u64>()
         + (pack.ck.plain.len() + 4 * pack.ck.groups.len()) as u64 * 4096
@@ -1470,10 +1939,26 @@ impl DraftExpect {
                 hidden: v.get("hidden_size")?.as_u64()? as usize,
                 vocab: v.get("vocab_size")?.as_u64()? as usize,
                 tap_layers: g.tap_layers,
-                target_layers: v.get("num_hidden_layers").and_then(serde_json::Value::as_u64).map_or(usize::MAX, |x| x as usize),
+                target_layers: tap_space(v),
             })
         };
         get(cfg).or_else(|| cfg.get("text_config").and_then(get))
+    }
+}
+
+/// The tap ids a target can serve, from its config: `num_hidden_layers` for a plain target (taps are completed layers `0..layers`). A
+/// looped target (Inkling-2-Mini's `loop_config`: layers `core_start..core_end` run `num_passes` times) taps layer VISITS, and its
+/// final-norm state is the extra visit `visits` (the DSpark convention its DFlash2 draft was trained with), so it serves `0..=visits`.
+/// `usize::MAX` without a layer count (not checked).
+fn tap_space(v: &serde_json::Value) -> usize {
+    let Some(layers) = v.get("num_hidden_layers").and_then(serde_json::Value::as_u64).map(|x| x as usize) else {
+        return usize::MAX;
+    };
+    let lc = v.get("loop_config");
+    let num = |k: &str| lc.and_then(|l| l.get(k)).and_then(serde_json::Value::as_u64).map(|x| x as usize);
+    match (num("core_start"), num("core_end"), num("num_passes")) {
+        (Some(a), Some(b), Some(n)) if a <= b && b <= layers => a + (b - a) * n + (layers - b) + 1,
+        _ => layers,
     }
 }
 
@@ -1532,8 +2017,12 @@ pub fn check_draft(pack: &Pack, geom: &DraftGeom, expect: &DraftExpect) -> Resul
     if expect.tap_layers != geom.tap_layers {
         bad.push(format!("the target taps layers {:?}, the draft reads {:?}", expect.tap_layers, geom.tap_layers));
     }
-    if geom.tap_layers.iter().any(|&l| l >= expect.target_layers) {
-        bad.push(format!("the target has {} layers; the draft taps {:?}", expect.target_layers, geom.tap_layers));
+    if geom.taps().iter().any(|&l| l >= expect.target_layers) {
+        bad.push(format!(
+            "the target has {} layers (tap ids; a looped target counts its visits); the draft taps {:?}",
+            expect.target_layers,
+            geom.taps()
+        ));
     }
     if bad.is_empty() {
         Ok(())
@@ -1621,7 +2110,7 @@ mod tests {
     fn draft_cfg(g: &DraftGeom) -> serde_json::Value {
         json!({
             "architectures": ["DFlash2DraftModel"], "hidden_size": g.hidden, "intermediate_size": g.intermediate,
-            "num_hidden_layers": 5, "num_attention_heads": 32, "num_key_value_heads": 8, "head_dim": 128, "rms_norm_eps": g.eps,
+            "num_hidden_layers": 5, "num_attention_heads": g.q_heads, "num_key_value_heads": g.kv_heads, "head_dim": 128, "rms_norm_eps": g.eps,
             "sliding_window": 2048, "vocab_size": g.vocab, "is_causal": g.config_causal,
             "rope_parameters": {"rope_theta": g.rope_theta, "rope_type": "default"},
             "dflash_config": {"block_size": 8, "conv_group_size": 16, "conv_kernel_size": 2, "mask_token_id": g.mask_token,
@@ -1650,10 +2139,10 @@ mod tests {
             put(format!("{p}post_attention_layernorm.weight"), &[h]);
             put(format!("{p}self_attn.q_norm.weight"), &[HEAD_DIM]);
             put(format!("{p}self_attn.k_norm.weight"), &[HEAD_DIM]);
-            put(format!("{p}self_attn.q_proj.weight"), &[Q_HEADS * HEAD_DIM, h]);
-            put(format!("{p}self_attn.k_proj.weight"), &[KV_HEADS * HEAD_DIM, h]);
-            put(format!("{p}self_attn.v_proj.weight"), &[KV_HEADS * HEAD_DIM, h]);
-            put(format!("{p}self_attn.o_proj.weight"), &[h, Q_HEADS * HEAD_DIM]);
+            put(format!("{p}self_attn.q_proj.weight"), &[g.q_heads * HEAD_DIM, h]);
+            put(format!("{p}self_attn.k_proj.weight"), &[g.kv_heads * HEAD_DIM, h]);
+            put(format!("{p}self_attn.v_proj.weight"), &[g.kv_heads * HEAD_DIM, h]);
+            put(format!("{p}self_attn.o_proj.weight"), &[h, g.q_heads * HEAD_DIM]);
             put(format!("{p}mlp.gate_proj.weight"), &[g.intermediate, h]);
             put(format!("{p}mlp.up_proj.weight"), &[g.intermediate, h]);
             put(format!("{p}mlp.down_proj.weight"), &[h, g.intermediate]);
@@ -1752,6 +2241,42 @@ mod tests {
             .contains("not the qwen38 DFlash2 geometry: hidden_size 2560 (expected 5120)"));
     }
 
+    /// The Qwen4-35B-A3B draft: 16 query over 2 key/value heads (every other geometry is 32 over 8), a causal block, 2,048 wide.
+    #[test]
+    fn the_qwen4_draft_passes_for_its_target_and_its_head_counts_are_checked() {
+        let g = DraftGeom::QWEN4_MOE;
+        assert_eq!((g.q_heads, g.kv_heads, g.ring_row_bytes(), g.window_snapshot_bytes()), (16, 2, 512, 10_485_760));
+        assert_eq!((DraftGeom::QWEN38.ring_row_bytes(), DraftGeom::QWEN38.window_snapshot_bytes()), (2048, 41_943_040));
+        assert_eq!(Draft::RING_ROW_BYTES, DraftGeom::FLASH_NEXT.ring_row_bytes());
+        assert!(g.config_causal && g.block_causal);
+        let q4_target = json!({"text_config": {"hidden_size": 2048, "vocab_size": 248320, "num_hidden_layers": 40}});
+        assert_eq!(structural_check(&bf16_pack(&g), &q4_target).unwrap().name, "qwen4-moe");
+        assert_eq!(structural_check(&exl3_pack(&g), &q4_target).unwrap().name, "qwen4-moe");
+        assert!(config_mismatches(&draft_cfg(&g), &g).is_empty());
+        // a 32-over-8 draft of the same width is not this geometry: the head counts and the projection shapes are named
+        let wide = DraftGeom { q_heads: 32, kv_heads: 8, ..g };
+        let e = structural_check(&exl3_pack(&wide), &q4_target).unwrap_err();
+        assert!(e.contains("num_attention_heads 32 (expected 16)") && e.contains("num_key_value_heads 8 (expected 2)"), "{e}");
+        assert!(e.contains("layers.0.self_attn.k_proj"), "{e}");
+        // its taps reach layer 35: a 32-layer target is refused
+        let short = json!({"text_config": {"hidden_size": 2048, "vocab_size": 248320, "num_hidden_layers": 32}});
+        assert!(structural_check(&bf16_pack(&g), &short).unwrap_err().contains("the target has 32 layers"));
+        // the published pack, when it is at hand
+        match std::env::var_os("REXL3_QWEN4_DRAFT_DIR") {
+            None => eprintln!("not run: REXL3_QWEN4_DRAFT_DIR is not set (the Qwen4 DFlash2 draft pack)"),
+            Some(dir) => {
+                let expect = DraftExpect::from_target_config(&q4_target, &g).unwrap();
+                let c = check_draft_pack(std::path::Path::new(&dir), &g, &expect).unwrap_or_else(|e| panic!("{e}"));
+                eprintln!(
+                    "ran: {} is a {} draft, fingerprint {}",
+                    std::path::Path::new(&dir).display(),
+                    c.geometry,
+                    c.fingerprint
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_draft_of_another_geometry_or_with_a_wrong_tensor_is_refused_by_name() {
         let (glm, q) = (DraftGeom::GLM53_FLASH, DraftGeom::QWEN38);
@@ -1840,7 +2365,7 @@ mod tests {
             let pack = Pack { ck };
             let mut ctx = LoadCtx::new(crate::loadctx::LoadMode::Serial);
             let mut bytes = 0usize;
-            let r = load_linear(&mut ctx, &pack, name, k, n, &mut bytes);
+            let r = load_linear(&mut ctx, &pack, name, k, n, &mut bytes, false);
             if k2 % 2 == 0 {
                 if let Err(e) = r {
                     assert!(!e.to_string().contains("half-integer"), "k2 = {k2} must pass the check: {e}");
@@ -1854,5 +2379,36 @@ mod tests {
             assert!(msg.contains(&format!("({} or {} bits)", k2 / 2, k2 / 2 + 1)), "{msg}");
             assert_eq!(bytes, 0);
         }
+    }
+
+    /// The arena follows the FP8 gate: the Qwen4 draft's BF16 linears are sized at FP8 width (`fp8 = true`), and the same pack
+    /// sized at its BF16 width (`fp8 = false`, the base path every other draft takes) is wider by exactly the saving: one byte
+    /// per element of each FP8 linear, less its E8M0 scale table. The fixture tensors carry real offsets here (each is its
+    /// element count times 2 bytes for BF16), so the BF16 width is measurable.
+    #[test]
+    fn arena_block_bytes_counts_fp8_for_bf16_linear_projections() {
+        let mut pack = bf16_pack(&DraftGeom::QWEN4_MOE);
+        for e in pack.ck.plain.values_mut() {
+            e.offsets = (0, e.shape.iter().product::<usize>() as u64 * 2);
+        }
+        let arena = arena_block_bytes(&pack, true) as u64;
+        let bf16_arena = arena_block_bytes(&pack, false) as u64;
+        let fp8_linears: Vec<(u64, u64)> = pack
+            .ck
+            .plain
+            .iter()
+            .filter(|(name, e)| {
+                e.dtype == "BF16"
+                    && e.shape.len() == 2
+                    && e.shape[0] % FP8_TILE == 0
+                    && e.shape[1] % FP8_TILE == 0
+                    && (name.as_str() == "fc.weight" || (name.starts_with("layers.") && name.ends_with("_proj.weight")))
+            })
+            .map(|(_, e)| (e.shape[0] as u64, e.shape[1] as u64))
+            .collect();
+        assert!(!fp8_linears.is_empty(), "the Qwen4 draft has FP8-eligible linears");
+        let saved: u64 = fp8_linears.iter().map(|&(n, k)| n * k - (n / FP8_TILE as u64) * (k / FP8_TILE as u64)).sum();
+        assert!(arena < bf16_arena, "the FP8 draft is sized narrower than the same pack at BF16 width");
+        assert_eq!(bf16_arena - arena, saved, "the arena saves one byte per FP8 element less its scale table");
     }
 }

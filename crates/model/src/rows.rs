@@ -68,6 +68,20 @@ impl RowBatch {
     pub fn seq_rows(&self, i: usize) -> std::ops::Range<usize> {
         self.seq_start[i] as usize..self.seq_start[i + 1] as usize
     }
+
+    /// Each slot of the batch (in order of first appearance) with the highest position of ITS OWN rows: what that slot's KV must
+    /// hold after the forward. The batch-wide maximum is not: it would give a short sequence the pages of the longest one beside it.
+    pub fn slot_max_positions(&self) -> Vec<(usize, usize)> {
+        let mut out: Vec<(usize, usize)> = Vec::new();
+        for (&sl, &pos) in self.row_slot.iter().zip(&self.positions) {
+            let (sl, pos) = (sl as usize, pos.max(0) as usize);
+            match out.iter_mut().find(|e| e.0 == sl) {
+                Some(e) => e.1 = e.1.max(pos),
+                None => out.push((sl, pos)),
+            }
+        }
+        out
+    }
 }
 
 #[cfg(test)]
@@ -109,5 +123,15 @@ mod tests {
         assert_eq!(b.row_slot, vec![3, 3, 3, 3, 0, 0]);
         assert!(!reqs[0].is_chain() && reqs[1].is_chain());
         assert_eq!(reqs[0].depths(), vec![0, 1, 1, 2]);
+    }
+
+    #[test]
+    fn each_slot_gets_the_highest_position_of_its_own_rows() {
+        let b = RowBatch::from_requests(&[
+            RowRequest { slot: 2, tokens: vec![1, 2], first_position: 15_000 },
+            RowRequest { slot: 0, tokens: vec![3, 4, 5, 6], first_position: 40 },
+            RowRequest { slot: 1, tokens: vec![7], first_position: 0 },
+        ]);
+        assert_eq!(b.slot_max_positions(), vec![(2, 15_001), (0, 43), (1, 0)]);
     }
 }

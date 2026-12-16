@@ -387,13 +387,14 @@ fn split_matches_the_f64_oracle_across_chunk_boundaries() {
 #[cfg(not(gb_no_cuda))]
 #[test]
 fn split_arithmetic_is_pinned() {
-    const PINNED: u64 = 0x6b36_444b_ef77_cb0a;
+    // One row per GPU architecture (`common::golden`): an arch with no row fails by name.
+    const PINNED: &[(&str, u64)] = &[("sm_121", 0x6b36_444b_ef77_cb0a)];
     let mut f = Fixture::new(2026);
     let all: Vec<usize> = (0..BANK.len()).collect();
     let got = f.run(&all, PAGES);
     let h = gb_exl3::fnv1a(got.iter().flat_map(|r| r.iter().flat_map(|x| x.to_le_bytes())));
     println!("split arithmetic hash {h:016x} ({})", tc::ARITH_ATTN);
-    assert_eq!(h, PINNED, "the split attention's bits moved: if intended, bump ARITH_ATTN and re-pin ({h:016x})");
+    common::golden::check_pin(PINNED, "the split attention's bits (if intended, bump ARITH_ATTN and re-pin)", h);
 }
 
 /// Per-call time of the walk kernel and the split path at decode shapes (1, 2, 4 rows) over 1K..30K keys of a 120-page cache, 64 heads.

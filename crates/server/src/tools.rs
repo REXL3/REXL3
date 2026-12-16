@@ -434,10 +434,14 @@ impl ToolSplitter {
 }
 
 /// Make assistant tool-call history renderable by the chat template, which iterates `tool_call.arguments|items`: OpenAI clients send
-/// `arguments` as a JSON string. Also turns a null assistant `content` into an empty string.
+/// `arguments` as a JSON string. Also turns a null assistant `content` into an empty string, and a `developer` role into `system`.
 pub fn normalize_messages(messages: &mut Value) -> Result<(), String> {
     let Some(list) = messages.as_array_mut() else { return Ok(()) };
     for (i, m) in list.iter_mut().enumerate() {
+        // a `developer` message is a system message under its newer OpenAI name; no shipped chat template knows the role
+        if m.get("role").and_then(|r| r.as_str()) == Some("developer") {
+            m["role"] = json!("system");
+        }
         if m.get("role").and_then(|r| r.as_str()) != Some("assistant") {
             continue;
         }

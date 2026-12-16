@@ -66,6 +66,15 @@ const SLOTS: usize = 4;
 const CONTEXT: usize = 100;
 
 impl MiniCpmRuntime for Fake {
+    fn kv_pool_room(&self) -> Option<gb_engine::PoolRoom> {
+        Some(gb_engine::PoolRoom {
+            page_tokens: 256,
+            pool_pages: 40,
+            free_pages: 40,
+            slot_pages: vec![0; SLOTS],
+            write_ahead_tokens: 16,
+        })
+    }
     fn vocab_size(&self) -> usize {
         VOCAB
     }
@@ -751,10 +760,10 @@ fn a_bad_image_prompt_fails_that_prefill_alone_and_the_next_prompt_runs() {
 #[test]
 fn the_prefix_hooks_exist_only_with_an_arena_and_a_real_fingerprint() {
     let plain = MiniCpmBackend::with_runtime(Fake::default(), 64);
-    assert!(plain.prefix_caps().is_none() && plain.prefix_path(5000).is_none());
+    assert!(plain.prefix_store().caps().is_none() && plain.prefix_path(5000).is_none());
     assert_eq!(plain.prefix_free_snapshots(), 0);
     let b = cached(64, 3);
-    let caps = b.prefix_caps().unwrap();
+    let caps = b.prefix_store().caps().unwrap();
     assert_eq!((caps.budget.snapshot_slots, caps.budget.snapshot_bytes), (3, 64_389_120));
     assert_eq!(b.prefix_free_snapshots(), 3);
     // the arithmetic of the prompt's total: the decode-GEMV arm is never cached, the pinned arm has one path id
@@ -770,7 +779,27 @@ fn the_prefix_hooks_exist_only_with_an_arena_and_a_real_fingerprint() {
         let fp = FINGERPRINT.replace("d03f", "d03e");
         MiniCpmBackend::with_runtime(Fake::default(), 64).with_prefix_arena(arena, fp).unwrap()
     };
-    assert_ne!(b.prefix_caps().unwrap().namespace, other.prefix_caps().unwrap().namespace);
+    assert_ne!(b.prefix_store().caps().unwrap().namespace, other.prefix_store().caps().unwrap().namespace);
+}
+
+#[test]
+fn a_pool_page_cache_reports_the_pool_room_and_holds_no_pages_of_its_own() {
+    let c = real();
+    let region = prefix::budget_for_bytes(&c, 3 << 30);
+    assert!(region.page_blocks > 0, "the region budget holds pages of its own");
+    let pool = gb_sched::prefix::CacheBudget { page_blocks: 0, ..region };
+    let arena = |budget| SnapshotArena::bookkeeping_only(&c, budget).unwrap();
+    let fp = FINGERPRINT.to_string();
+    // a region budget is refused for a pool-page cache by name
+    let e = MiniCpmBackend::with_runtime(Fake::default(), 64).with_pool_prefix_arena(arena(region), fp.clone()).err().unwrap();
+    assert!(e.to_string().contains("no pages of its own"), "{e}");
+    // the pool-page cache reports the runtime's pool and no page count of its own (the page-aware eviction stays off)
+    let b = MiniCpmBackend::with_runtime(Fake::default(), 64).with_pool_prefix_arena(arena(pool), fp.clone()).unwrap();
+    assert_eq!(b.prefix_pool_room(), Fake::default().kv_pool_room());
+    assert!(b.prefix_pool_room().is_some() && b.prefix_free_pages().reported().is_none());
+    // a region arena reports no pool room
+    let r = MiniCpmBackend::with_runtime(Fake::default(), 64).with_prefix_arena(arena(region), fp).unwrap();
+    assert!(r.prefix_pool_room().is_none());
 }
 
 #[test]
@@ -781,7 +810,7 @@ fn the_drafts_identity_is_part_of_the_caches_namespace() {
         let f = Fake { identity: identity.map(String::from), ..Fake::default() };
         MiniCpmBackend::with_runtime(f, 64).with_prefix_arena(arena, FINGERPRINT.into()).unwrap()
     };
-    let ns = |b: &MiniCpmBackend<Fake>| b.prefix_caps().unwrap().namespace;
+    let ns = |b: &MiniCpmBackend<Fake>| b.prefix_store().caps().unwrap().namespace;
     let none = ns(&make(None));
     let a = ns(&make(Some("dspark|pack=sha256:aaaa|taps=[3, 11, 19, 27, 35]|kv=bf16|page=2621440")));
     let b = ns(&make(Some("dspark|pack=sha256:bbbb|taps=[3, 11, 19, 27, 35]|kv=bf16|page=2621440")));
@@ -945,11 +974,11 @@ fn a_snapshot_of_one_prefill_moe_arm_is_not_found_and_not_continued_under_the_ot
     };
     let arena_meta = |b: &MiniCpmBackend<Fake>| b.prefix_arena().unwrap().meta(cap.handle.snap).unwrap();
     assert_eq!(arena_meta(&b).path, prefix::PATH_ID, "the default arm's snapshot carries the grouped path");
-    let (path_before, namespace_before) = (b.prefix_path(300), b.prefix_caps().unwrap().namespace);
+    let (path_before, namespace_before) = (b.prefix_path(300), b.prefix_store().caps().unwrap().namespace);
     // the same pack under E3's CoopMK prefill MoE: another path id (the index never looks the entry up) and another namespace
     b.m.coopmk = true;
     assert_eq!((path_before, b.prefix_path(300)), (Some(prefix::PATH_ID), Some(prefix::PATH_ID_COOPMK)));
-    assert_ne!(namespace_before, b.prefix_caps().unwrap().namespace);
+    assert_ne!(namespace_before, b.prefix_store().caps().unwrap().namespace);
     // and if a caller restores it anyway, the first slice refuses to continue it, by name
     b.prefix_restore(1, &cap.handle, 100).unwrap();
     let step = b.prefill_slice(1, &long, &[], 100, 4);
@@ -1109,7 +1138,7 @@ fn the_namespace_carries_the_image_preprocessing_and_never_matches_a_text_engine
     let a2 = cached(64, 3).with_image_preprocessing("minicpmv4.7-vision-v1:torch:s448p14m9:slice:16x".into());
     let slices = cached(64, 3).with_image_preprocessing("minicpmv4.7-vision-v1:torch:s448p14m36:slice:16x".into());
     let mode = cached(64, 3).with_image_preprocessing("minicpmv4.7-vision-v1:torch:s448p14m9:slice:4x".into());
-    let ns = |b: &MiniCpmBackend<Fake>| b.prefix_caps().unwrap().namespace;
+    let ns = |b: &MiniCpmBackend<Fake>| b.prefix_store().caps().unwrap().namespace;
     assert_eq!(ns(&a), ns(&a2), "the same preprocessing is one namespace");
     for (name, other) in [("a text engine", &text), ("another slice limit", &slices), ("another downsample mode", &mode)] {
         assert_ne!(ns(&a), ns(other), "an engine with images shares its entries with {name}");
@@ -1130,7 +1159,7 @@ fn drive_limited(
     let mut ends = Vec::new();
     let mut done = 0;
     loop {
-        assert!(b.set_prefill_row_limit(limit_at(done)), "MiniCPM-V-4.7 supports the row limit");
+        assert!(b.set_prefill_row_limit(limit_at(done)).applied(), "MiniCPM-V-4.7 supports the row limit");
         let step = b.prefill_slice(slot, prompt, spans, done, 4);
         b.set_prefill_row_limit(None);
         assert!(step.done > done, "no progress at {done}");
@@ -1184,7 +1213,7 @@ fn the_row_limit_reaches_the_prefix_cache_slices() {
     assert_eq!(ends, vec![128, 256, 300]);
     assert!(last.row.is_some());
     let mut b = cached(4096, 2);
-    assert!(b.set_prefill_row_limit(Some(128)));
+    assert!(b.set_prefill_row_limit(Some(128)).applied());
     let s1 = b.prefill_slice_cuts(1, &prompt, &[], 0, 4, &[100, 200]);
     assert_eq!((s1.step.done, s1.captured.len()), (100, 1), "a cut inside the limited slice ends it");
     let s2 = b.prefill_slice_cuts(1, &prompt, &[], 100, 4, &[100, 200]);
@@ -1406,7 +1435,7 @@ fn a_readout_asks_each_row_about_the_next_prompt_token_on_the_prefill_grid() {
     // the engine's row limit near a deadline moves the readout's grid as it moves a plain prefill's (the same bits: row invariance)
     b.score_begin(2, true);
     b.m.calls.clear();
-    assert!(b.set_prefill_row_limit(Some(32)));
+    assert!(b.set_prefill_row_limit(Some(32)).applied());
     assert_eq!(b.score_slice(2, &prompt, 0, &[]).unwrap().done, 32);
     assert_eq!(b.score_slice(2, &prompt, 32, &[]).unwrap().done, 64);
     b.set_prefill_row_limit(None);

@@ -369,3 +369,54 @@ fn the_binary_closes_a_half_sent_request_line_and_keeps_serving() {
     let _ = child.wait();
     result.unwrap();
 }
+
+/// hyper 1.13.0 (hyperium/hyper#4282): the HTTP/1.1 chunked-body decoder behind `gb_server::listen::serve` refuses a trailer section
+/// that uses a bare LF as a line break. Before 1.13.0 it read past one: a request that ended `0\r\n\nGET /smuggled ...` was served with
+/// the second request swallowed as trailers, and one that ended `0\r\nX: value\r\n\n` left the connection waiting for more trailer
+/// bytes. Each is now an unreadable body (400) answered at once, the same chunked request with CRLF trailers is still served, and the
+/// server keeps serving. (Negative control: with hyper 1.12.0 in the lock, the first two cases are answered 200 and the other three get
+/// no answer within the limit.)
+#[test]
+fn a_chunked_request_whose_trailers_use_a_bare_lf_is_refused_and_the_server_keeps_serving() {
+    use std::io::Write;
+    let s = start(Opts::default());
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let app = gb_server::http::router(s.state.clone());
+    rt.spawn(gb_server::listen::serve(listener, app, Duration::from_secs(5), std::future::pending()));
+
+    // a chunked POST /tokenize whose body is one chunk followed by the last chunk and then `trailers`
+    let send = |trailers: &[u8]| -> String {
+        let body = br#"{"text":"hello"}"#;
+        let mut req = Vec::new();
+        req.extend_from_slice(
+            b"POST /tokenize HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+        );
+        req.extend_from_slice(format!("{:x}\r\n", body.len()).as_bytes());
+        req.extend_from_slice(body);
+        req.extend_from_slice(b"\r\n0\r\n");
+        req.extend_from_slice(trailers);
+        let mut sock = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        sock.write_all(&req).unwrap();
+        let (bytes, _) = wait_for_close(&mut sock, Duration::from_secs(4))
+            .unwrap_or_else(|| panic!("no answer to trailers {:?}", String::from_utf8_lossy(trailers)));
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+
+    let crlf = send(b"X-A: 1\r\nX-B: 2\r\n\r\n");
+    assert!(crlf.starts_with("HTTP/1.1 200"), "a chunked body with CRLF trailers is served: {crlf}");
+    for trailers in [
+        &b"\nGET /smuggled HTTP/1.1\r\nHost: a\r\n\r\n"[..],
+        b"X: value\n\nGET /smuggled HTTP/1.1\r\nHost: a\r\n\r\n",
+        b"\n",
+        b"X: value\r\n\n",
+        b"X: value\r\nY: value\n\r\n",
+    ] {
+        let r = send(trailers);
+        let shown = String::from_utf8_lossy(trailers);
+        assert!(r.starts_with("HTTP/1.1 400"), "trailers {shown:?} are refused: {r}");
+        assert!(r.contains("the request body could not be read"), "trailers {shown:?}: {r}");
+    }
+    assert_eq!(http(port, "GET", "/health/live", None).0, 200);
+}

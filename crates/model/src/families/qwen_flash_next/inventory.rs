@@ -15,12 +15,33 @@ pub type Tensors = BTreeMap<String, (String, Vec<usize>)>;
 
 pub const NGRAM_FILE: &str = "ngram_embedding.safetensors";
 pub const MTP_MIXER_FILE: &str = "mtp_hyper_connection_mixer_patch.safetensors";
+/// The n-gram table as STORED rows: the source table's own bf16 values (shards `<prefix>.shard_<i>.weight`, `[rows, row]` BF16,
+/// contiguous, with the same hash parameters and bias beside them). A pack may carry this file, [`NGRAM_FILE`], or both; the
+/// stored rows are read when present ([`ngram_file`]): they are the table itself, at 2 bytes an element of host page cache.
+pub const NGRAM_ROWS_FILE: &str = "ngram_rows.safetensors";
+/// The "code bits" that name stored rows wherever a table's width is carried (`gb_cuda::ple::STORED_K`).
+pub const NGRAM_STORED_BITS: usize = 16;
+
+/// The table file a pack in `dir` is served from: the stored rows when the pack has them, else the coded table.
+pub fn ngram_file(dir: &std::path::Path) -> &'static str {
+    if dir.join(NGRAM_ROWS_FILE).is_file() {
+        NGRAM_ROWS_FILE
+    } else {
+        NGRAM_FILE
+    }
+}
+
 /// Name of n-gram table shard `i` under the PLE layer's prefix.
 pub const NGRAM_SHARD: &str = "ple.ple_embedding.ngram_embedding.shard_";
 
-/// Width of one packed n-gram table row: an fp16 scale and 160 codes of `bits` bits, in u16 words.
+/// Width of one packed n-gram table row at Flash-Next's 160 elements: an fp16 scale and 160 codes of `bits` bits, in u16 words.
 pub fn ngram_row_words(bits: usize) -> usize {
-    1 + 160 * bits / 16
+    ngram_row_words_of(160, bits)
+}
+
+/// [`ngram_row_words`] for rows of `row` elements (`ple_embed_dim / heads`).
+pub fn ngram_row_words_of(row: usize, bits: usize) -> usize {
+    1 + row * bits / 16
 }
 
 /// Expand the compact table (`experts N`, then rows of name pattern, dtype, shape, layers; `{L}` takes each listed layer, `{E}`
@@ -185,22 +206,50 @@ impl Check<'_> {
         for n in ["norm_key", "norm_query", "norm_conv"] {
             self.plain(&format!("{p}.ple.{n}.weight"), &[wide]);
         }
+        let row = c.ple_embed_dim / heads.max(1);
         let t = format!("{p}.ple.ple_embedding.ngram_embedding");
-        self.plain(&format!("{t}.head_bias"), &[heads, c.ple_embed_dim / heads]);
-        self.plain(&format!("{t}.head_offsets"), &[heads]);
-        self.plain(&format!("{t}.head_vocab_sizes"), &[heads]);
-        self.plain(&format!("{t}.layer_multipliers"), &[c.ngram_size]);
-        // the shards: one width for all, a whole number of bits per code
+        // the shards: one width for all, a whole number of bits per code (coded `trellis`), or the table's own bf16 rows (stored `weight`,
+        // `[rows, row]`, no code). The spelling is decided first, because it says which hash parameters and bias the table may carry.
         let shards: Vec<&Vec<usize>> =
             (0..).map_while(|i| self.t.get(&format!("{p}.{NGRAM_SHARD}{i}.trellis")).map(|(_, s)| s)).collect();
+        let stored: Vec<&Vec<usize>> =
+            (0..).map_while(|i| self.t.get(&format!("{p}.{NGRAM_SHARD}{i}.weight")).map(|(_, s)| s)).collect();
+        let stored_table = shards.is_empty() && !stored.is_empty();
+        // A stored table may spell its hash parameters as the source checkpoint does (beside the stage, under `ple_embedding`) and may
+        // leave out its bias: a stored row is the table's own value, so the bias is an implicit zero. A coded table keeps the renamed
+        // parameters and its bias, as it always did.
+        if stored_table && !self.t.contains_key(&format!("{t}.head_offsets")) {
+            let source = format!("{p}.ple.ple_embedding");
+            self.plain(&format!("{source}.ngram_heads_offsets"), &[heads]);
+            self.plain(&format!("{source}.ngram_heads_vocab_sizes"), &[heads]);
+            self.plain(&format!("{source}.layer_multipliers"), &[c.ngram_size]);
+        } else {
+            self.plain(&format!("{t}.head_offsets"), &[heads]);
+            self.plain(&format!("{t}.head_vocab_sizes"), &[heads]);
+            self.plain(&format!("{t}.layer_multipliers"), &[c.ngram_size]);
+        }
+        if !stored_table || self.t.contains_key(&format!("{t}.head_bias")) {
+            self.plain(&format!("{t}.head_bias"), &[heads, row]);
+        }
+        if stored_table {
+            for i in 0..stored.len() {
+                self.claimed.insert(format!("{p}.{NGRAM_SHARD}{i}.weight"));
+            }
+            if stored.iter().any(|s| s.len() != 2 || s[1] != row) {
+                self.errors.push(format!("{p}.{NGRAM_SHARD}*.weight: stored rows are not [rows, {row}]"));
+            }
+            return Some((stored.len(), NGRAM_STORED_BITS));
+        }
         for i in 0..shards.len() {
             self.claimed.insert(format!("{p}.{NGRAM_SHARD}{i}.trellis"));
         }
         let words = shards.first().map(|s| s.get(1).copied().unwrap_or(0));
-        let bits = words.and_then(|w| (1..=8).find(|&b| ngram_row_words(b) == w));
+        let bits = words.and_then(|w| (1..=8).find(|&b| ngram_row_words_of(row, b) == w));
         match (shards.len(), bits) {
             (0, _) => self.errors.push(format!("{p}.{NGRAM_SHARD}0.trellis: missing (the n-gram table, {NGRAM_FILE})")),
-            (_, None) => self.errors.push(format!("{p}.{NGRAM_SHARD}0.trellis: rows of {words:?} words are not 1 + 160 K / 16")),
+            (_, None) => {
+                self.errors.push(format!("{p}.{NGRAM_SHARD}0.trellis: rows of {words:?} words are not 1 + {row} K / 16"))
+            }
             (n, Some(_)) if shards.iter().any(|s| s.len() != 2 || Some(s[1]) != words) => {
                 self.errors.push(format!("{p}.{NGRAM_SHARD}*: the {n} shards differ in row width"))
             }
@@ -259,7 +308,7 @@ pub fn check_with_claims(cfg: &FlashNextConfig, tensors: &Tensors) -> (Vec<Strin
     (ck.errors, ck.claimed)
 }
 
-/// The n-gram table of a pack that passed [`check`]: (shards, code bits).
+/// The n-gram table of a pack that passed [`check`]: (shards, code bits; [`NGRAM_STORED_BITS`] for stored rows).
 pub fn ngram_table(cfg: &FlashNextConfig, tensors: &Tensors) -> Option<(usize, usize)> {
     let p = format!("model.language_model.layers.{}", cfg.ple_layer_ids.first()? - 1);
     Check { t: tensors, errors: Vec::new(), claimed: Default::default() }.ple(&p, cfg)
@@ -286,6 +335,17 @@ mod tests {
         assert_eq!(ngram_table(&cfg(), &t), Some((128, 5)));
         let rows: usize = (0..128).map(|i| t[&format!("model.language_model.layers.1.{NGRAM_SHARD}{i}.trellis")].1[0]).sum();
         assert_eq!(rows, 320_001_536);
+        // the same pack with the table as stored rows (`.weight`, `[rows, 160]` BF16) binds too, and names the stored width
+        let mut stored = t.clone();
+        for i in 0..128 {
+            let (_, shape) = stored.remove(&format!("model.language_model.layers.1.{NGRAM_SHARD}{i}.trellis")).unwrap();
+            stored.insert(format!("model.language_model.layers.1.{NGRAM_SHARD}{i}.weight"), ("BF16".into(), vec![shape[0], 160]));
+        }
+        assert!(check(&cfg(), &stored).is_empty());
+        assert_eq!(ngram_table(&cfg(), &stored), Some((128, NGRAM_STORED_BITS)));
+        assert!(crate::families::qwen_flash_next::weights::WeightMap::bind(&cfg(), &stored).is_ok());
+        stored.get_mut(&format!("model.language_model.layers.1.{NGRAM_SHARD}7.weight")).unwrap().1[1] = 128;
+        assert!(check(&cfg(), &stored).iter().any(|e| e.contains("stored rows are not [rows, 160]")));
         // and GLM's reader accepts the same table: every EXL3 linear parses, the only refusals are the table's shards
         let inv = crate::families::glm::PackInventory::from_table(TABLE).unwrap();
         assert_eq!(inv.refused.len(), 128);
@@ -325,5 +385,34 @@ mod tests {
         let e =
             edit(&|l| if l.contains("self_attn.k_proj.trellis") { l.replace("160,32,80", "160,64,80") } else { l.to_string() });
         assert!(has(&e, "layers.3.self_attn.k_proj.trellis: shape [160, 64, 80]"), "{e:?}");
+    }
+
+    /// A stored table in the source spelling (BF16 shards, the source checkpoint's parameter names beside the stage, no bias) is what the
+    /// recipe claims; a coded table keeps its renamed parameters, so source names on coded shards are refused by the missing name.
+    #[test]
+    fn a_stored_table_in_the_source_spelling_is_claimed_and_a_coded_one_is_not() {
+        let stage = "model.language_model.layers.1.ple.ple_embedding";
+        let mut t = expand_table(TABLE).unwrap();
+        // the coded shards' shapes first, then the table-wide parameter prefix goes (that prefix covers the shards too), then the stored
+        // shards and the source-named parameters are written
+        let shapes: Vec<Vec<usize>> =
+            (0..128).map(|i| t.remove(&format!("{stage}.ngram_embedding.shard_{i}.trellis")).unwrap().1).collect();
+        t.retain(|k, _| !k.contains(".ple.ple_embedding.ngram_embedding."));
+        for (name, dtype, shape) in [
+            ("ngram_heads_offsets", "I64", vec![16]),
+            ("ngram_heads_vocab_sizes", "I64", vec![16]),
+            ("layer_multipliers", "I64", vec![3]),
+        ] {
+            t.insert(format!("{stage}.{name}"), (dtype.into(), shape));
+        }
+        for (i, shape) in shapes.iter().enumerate() {
+            t.insert(format!("{stage}.ngram_embedding.shard_{i}.weight"), ("BF16".into(), vec![shape[0], 160]));
+        }
+        assert!(check(&cfg(), &t).is_empty(), "{:?}", check(&cfg(), &t));
+        assert_eq!(ngram_table(&cfg(), &t), Some((128, NGRAM_STORED_BITS)));
+        let mut coded = expand_table(TABLE).unwrap();
+        coded.remove(&format!("{stage}.ngram_embedding.head_offsets"));
+        coded.insert(format!("{stage}.ngram_heads_offsets"), ("I64".into(), vec![16]));
+        assert!(check(&cfg(), &coded).iter().any(|e| e.contains("head_offsets: missing")), "{:?}", check(&cfg(), &coded));
     }
 }

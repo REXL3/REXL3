@@ -39,6 +39,17 @@ mod ffi {
             expert_bias: *const f32, n_group: i32, topk_group: i32,
             routed_limit: f32, shared_limit: f32, routed_scaling: f32,
         ) -> i32;
+        pub fn gb_fmoe_forward_row_staged_qwen4(
+            x: *const c_void, logits: *const c_void, logits_f32: i32, shared_gate: *const c_void,
+            g_t: *const u64, g_su: *const u64, g_sv: *const u64,
+            u_t: *const u64, u_su: *const u64, u_sv: *const u64,
+            d_t: *const u64, d_su: *const u64, d_sv: *const u64,
+            ktab: *const i32, out: *mut c_void,
+            t: i32, ne: i32, top_k: i32, h: i32, i: i32, kc: i32, max_tokens: i32,
+            ws: *mut c_void, stream: *mut c_void,
+            expert_bias: *const f32, n_group: i32, topk_group: i32,
+            routed_limit: f32, shared_limit: f32, routed_scaling: f32,
+        ) -> i32;
         pub fn gb_fmoe_forward_pairs(
             x: *const c_void, logits: *const c_void, logits_f32: i32, shared_gate: *const c_void,
             g_t: *const u64, g_su: *const u64, g_sv: *const u64,
@@ -143,7 +154,8 @@ pub const fn kc_valid(h: usize, kc: usize) -> bool {
     h % 128 == 0 && kc >= 1 && (h / 128) % kc == 0 && h / 128 / kc <= MAX_BLOCKS_PER_CHUNK
 }
 
-/// Workspace bytes for up to `max_tokens` rows a call (0 for an unsupported shape).
+/// Workspace bytes for up to `max_tokens` rows a call (0 for an unsupported shape). The bytes include the route spill region
+/// (`6 * max_tokens * (top_k + 1)` words, used only by a route past [`ROUTE_SMEM_ENTRIES`]).
 pub fn workspace_bytes(max_tokens: usize, top_k: usize, h: usize, i: usize, kc: usize) -> usize {
     unsafe { ffi::gb_fmoe_workspace_bytes(max_tokens as i32, top_k as i32, h as i32, i as i32, kc as i32) }
 }
@@ -155,6 +167,38 @@ pub fn workspace(max_tokens: usize, top_k: usize, h: usize, i: usize, kc: usize)
         return Err(CudaError(1));
     }
     DevBuf::zeroed(bytes)
+}
+
+/// Route entries the shared-memory route kernels hold (`ROUTE_EMAX` in `csrc/fmoe.cu`): 64 rows x (top-k 11 and the shared
+/// expert). A route past this many entries runs over the workspace's spill region (`route_spill_kernel`).
+pub const ROUTE_SMEM_ENTRIES: usize = 64 * 11 + 64;
+
+/// The most route entries one call may hold: 64 rows x (top-k 16 and the shared expert). The spill region holds
+/// `max_tokens * (top_k + 1)` entries, so a call past this bound is refused before any launch ([`check_route_entries`]).
+pub const MAX_ROUTE_ENTRIES: usize = 64 * 17;
+
+/// Route entries of a `t`-row call with `top_k` routed experts: every forward path routes the shared expert too.
+pub const fn route_entries(t: usize, top_k: usize) -> usize {
+    t * (top_k + 1)
+}
+
+/// Whether a call routes over the spill region: more entries than the shared-memory kernels hold.
+pub const fn routes_in_spill(t: usize, top_k: usize) -> bool {
+    route_entries(t, top_k) > ROUTE_SMEM_ENTRIES
+}
+
+/// The launch contract of a routed call: at most 64 rows, top-k at most 16, and at most [`MAX_ROUTE_ENTRIES`] entries.
+/// Returns the entry count. A call past the contract fails here, before any launch, and says which bound it crossed.
+pub fn check_route_entries(t: usize, top_k: usize) -> Result<usize, CudaError> {
+    let entries = route_entries(t, top_k);
+    if t > 64 || top_k > 16 || entries > MAX_ROUTE_ENTRIES {
+        eprintln!(
+            "rexl3 level=error launch contract: fmoe route of {t} rows x top-{top_k} is {entries} entries; \
+             the bound is 64 rows, top-k up to 16, {MAX_ROUTE_ENTRIES} entries"
+        );
+        return Err(CudaError(1));
+    }
+    Ok(entries)
 }
 
 /// The shape of a FrostMoE layer call.
@@ -209,13 +253,16 @@ pub fn forward(
     ws: &mut DevBuf,
     st: &Stream,
 ) -> Result<(), CudaError> {
-    forward_with(x, logits, ld, shared_gate, tb, out, shape, gr, limits, ws, st, false)
+    forward_with(x, logits, ld, shared_gate, tb, out, shape, gr, limits, ws, st, false, false)
 }
 
 /// [`forward`] with the gate/up of a one- to four-row call at `kc` 10 staging only the call's token rows
 /// (`gb_fmoe_forward_row_staged`): two CTAs an SM where [`forward`]'s kernel fits one. The same bits as [`forward`] at every
 /// row count (the extra MMA columns feed only token columns that are never stored). Its own entry point: the families that
 /// call [`forward`] keep their launches.
+///
+/// `qwen4` selects the Qwen4-35B-A3B fast paths (`gb_fmoe_forward_row_staged_qwen4`); pass `true` only when the member is Qwen4Moe.
+/// Every other caller passes `false` and keeps the base launches (MiniCPM-V 4.7 and the Flash-Next member included).
 pub fn forward_row_staged(
     x: &DevBuf,
     logits: &DevBuf,
@@ -228,8 +275,9 @@ pub fn forward_row_staged(
     limits: SwigluLimit,
     ws: &mut DevBuf,
     st: &Stream,
+    qwen4: bool,
 ) -> Result<(), CudaError> {
-    forward_with(x, logits, ld, shared_gate, tb, out, shape, gr, limits, ws, st, true)
+    forward_with(x, logits, ld, shared_gate, tb, out, shape, gr, limits, ws, st, true, qwen4)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -246,12 +294,14 @@ fn forward_with(
     ws: &mut DevBuf,
     st: &Stream,
     row_staged: bool,
+    qwen4: bool,
 ) -> Result<(), CudaError> {
     let Shape { t, ne, top_k, h, i, kc, max_tokens } = shape;
     if t == 0 || t > max_tokens {
         eprintln!("rexl3 level=error launch contract: fmoe rows {t} outside 1..={max_tokens}");
         return Err(CudaError(1));
     }
+    check_route_entries(t, top_k)?;
     need(x, t * h * 2, "fmoe x")?;
     need(logits, t * ne * ld.size(), "fmoe logits")?;
     need(shared_gate, t * 2, "fmoe shared gate")?;
@@ -265,7 +315,14 @@ fn forward_with(
         Some(g) => (g.expert_bias.map_or(core::ptr::null(), |b| b.ptr() as *const f32), g.n_group as i32, g.topk_group as i32),
         None => (core::ptr::null(), 0, 0),
     };
-    let launch = if row_staged { ffi::gb_fmoe_forward_row_staged } else { ffi::gb_fmoe_forward };
+    // `qwen4` only applies to the row-staged entry (the Qwen4 caller always takes that path)
+    let launch = if !row_staged {
+        ffi::gb_fmoe_forward
+    } else if qwen4 {
+        ffi::gb_fmoe_forward_row_staged_qwen4
+    } else {
+        ffi::gb_fmoe_forward_row_staged
+    };
     let rc = unsafe {
         launch(
             x.ptr(),
@@ -325,6 +382,7 @@ pub fn forward_pairs(
         eprintln!("rexl3 level=error launch contract: fmoe pairs rows {t} outside 1..={max_tokens}");
         return Err(CudaError(1));
     }
+    check_route_entries(t, top_k)?;
     need(x, t * h * 2, "fmoe x")?;
     need(logits, t * ne * ld.size(), "fmoe logits")?;
     need(shared_gate, t * 2, "fmoe shared gate")?;
@@ -387,6 +445,7 @@ pub fn forward_pairs_unfilled(
         eprintln!("rexl3 level=error launch contract: fmoe pairs rows {t} outside 1..={max_tokens}");
         return Err(CudaError(1));
     }
+    check_route_entries(t, top_k)?;
     need(x, t * h * 2, "fmoe x")?;
     need(logits, t * ne * logits_dtype.size(), "fmoe logits")?;
     need(shared_gate, t * 2, "fmoe shared gate")?;
@@ -497,7 +556,14 @@ pub fn cast_f32_to_bf16(src_f32: &DevBuf, dst_bf16: &mut DevBuf, elems: usize, s
 /// Test/debug hook: when true, [`forward`] uses the legacy global-partial kernels (the wave-6b shared-memory
 /// K-reduction path is skipped). Returns the previous setting. Used by the A/B bit-exactness tests.
 pub fn set_legacy(legacy: bool) -> bool {
-    unsafe { ffi::gb_fmoe_set_legacy(legacy as i32) != 0 }
+    unsafe { ffi::gb_fmoe_set_legacy(legacy as i32) > 0 }
+}
+
+/// Test/debug hook: `0` = auto (default), `> 0` = the legacy global-partial kernels, `< 0` = the fused shared-memory gate/up
+/// on the Qwen4 path ([`forward_row_staged`] with `qwen4 = true`: it bypasses the split-K routing). Every other caller
+/// (`qwen4 = false`) reads any nonzero mode as legacy, as before the Qwen4 path. Returns the previous mode.
+pub fn set_legacy_mode(mode: i32) -> i32 {
+    unsafe { ffi::gb_fmoe_set_legacy(mode) }
 }
 
 /// W `[k][n]` fp16 through FrostMoE's own tile decoder (test oracle check against `gb_exl3_reconstruct`).
@@ -651,6 +717,25 @@ pub fn prefill(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_route_spills_exactly_past_the_shared_memory_entries() {
+        // the shared-memory kernels hold 768 entries: 64 rows at top-11 (+ shared) is exactly full
+        assert_eq!(ROUTE_SMEM_ENTRIES, 768);
+        assert_eq!(route_entries(64, 11), 768);
+        assert!(!routes_in_spill(64, 11) && !routes_in_spill(45, 16), "765 and 768 stay in shared memory");
+        // the shapes that overran the old arrays: 60 rows at top-12 (780), 46 at top-16 (782), 64 at top-16 (1088)
+        assert!(routes_in_spill(60, 12) && routes_in_spill(46, 16) && routes_in_spill(64, 16));
+    }
+
+    #[test]
+    fn a_route_past_the_spill_bound_is_refused_before_launch() {
+        assert_eq!(MAX_ROUTE_ENTRIES, 64 * 17);
+        assert_eq!(check_route_entries(64, 16).unwrap(), 1088);
+        assert_eq!(check_route_entries(1, 16).unwrap(), 17);
+        assert!(check_route_entries(65, 1).is_err(), "more rows than the workspace kernels take");
+        assert!(check_route_entries(1, 17).is_err(), "top-k above 16");
+    }
 
     #[test]
     fn k_chunk_counts_must_divide_the_128_wide_blocks_of_the_hidden_width() {

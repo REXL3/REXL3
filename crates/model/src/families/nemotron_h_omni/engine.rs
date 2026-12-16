@@ -31,7 +31,10 @@ use crate::error::ModelError;
 use crate::family::{BuildCtx, FamilyPlan};
 use crate::hostmem::{self, MemInfo};
 use crate::memory::{MemoryOptions, VisionOptions};
-use crate::plan::{choose_slots, plan_memory, CacheRequest, MemoryPlan, PlanError, MIN_TOKENS_PER_SLOT};
+use crate::plan::{
+    choose_slots, plan_memory, plan_memory_pool_cached_reserved, CacheRequest, MemoryPlan, PlanError, MIN_TOKENS_PER_SLOT,
+    POOL_UNPROVEN_SPARE_BYTES,
+};
 use crate::serve::{allocation_error, gib, ServeOptions};
 use gb_engine::{boot, Drafter, Engine, EngineConfig, NoDrafts, PrefillPolicy, ServeEngine};
 use gb_sched::{CostModel, MemoryProfile, ModelMemory};
@@ -39,6 +42,8 @@ use gb_spec::SpecMode;
 
 /// The drafts one stream may offer per round (the copy drafter's block).
 const MAX_DRAFTS: usize = 7;
+// the most positions a round writes past the admitted tokens (the drafts) is within the planner's pool write-ahead reserve
+const _: () = assert!(MAX_DRAFTS <= crate::plan::POOL_WRITE_AHEAD_MAX_TOKENS);
 
 /// Milliseconds a step takes by rows, for the engine's draft budgeting (`CostModel`) under `--spec copy`, and the arbiter's verify
 /// table under `auto`: [`super::spec::VERIFY_MS`], where the numbers and their derivation live. It shapes how many drafts are verified
@@ -291,6 +296,9 @@ pub struct PlanInputs<'a> {
     pub cuda_free: u64,
     /// `/proc/meminfo`, when it has `MemAvailable` (`MemInfo::read`).
     pub host: Option<&'a MemInfo>,
+    /// Whether the device shares the host's memory (`hostmem::device_integrated`: the GB10). A discrete GPU's plan is sized from the
+    /// smaller of `cuda_free` and the host's `MemAvailable` (`hostmem::planning_free_on`); the GB10's from `MemAvailable` alone.
+    pub integrated: bool,
     /// The resident weights: `LayerPlan::bytes(&inventory)`, taken out of the free memory before anything is priced.
     pub weight_bytes: u64,
     /// The model's own context limit (`OmniConfig::max_context`), which `--max-model-len` is clamped to.
@@ -480,10 +488,14 @@ pub fn plan_serving_with_cache(
         .map_err(|e| ModelError::Config(e.to_string()))?;
     // sized from the host's MemAvailable and never the smaller of it and the device's free (see `hostmem`); the weights come out once
     let cuda_free = inp.cuda_free;
-    let free = hostmem::planning_free(cuda_free, inp.host).saturating_sub(inp.weight_bytes).saturating_sub(sub_head_bytes);
-    // the pool: one context (or less, `--kv-tokens`), plus the co-tenancy headroom asked for (`--kv-headroom-tokens`, 0 by default). A single
-    // request stays limited to the context (`Admission::request_limit` is the smaller of the two), so the headroom only ever seats OTHER requests
-    let base_cap = o.kv_tokens.unwrap_or(max_context).min(max_context) as u64;
+    let free = hostmem::planning_free_on(cuda_free, inp.host, inp.integrated)
+        .saturating_sub(inp.weight_bytes)
+        .saturating_sub(sub_head_bytes);
+    // the pool: `--kv-tokens` (up to `--slots` full contexts, one context by default; past that refused by name), plus the co-tenancy
+    // headroom asked for (`--kv-headroom-tokens`, 0 by default). A single request stays limited to the context
+    // (`Admission::request_limit` is the smaller of the two), so the headroom only ever seats OTHER requests
+    let base_cap = crate::plan::requested_kv_tokens_for_window(o.kv_tokens, o.slots, max_context, o.max_model_len)
+        .map_err(ModelError::Config)?;
     let headroom = o.kv_headroom_tokens as u64;
     let kv_tokens_cap = base_cap
         .checked_add(headroom)
@@ -491,6 +503,21 @@ pub fn plan_serving_with_cache(
     // the prefix cache: a snapshot slot is the recurrent state of a slot (and the head's carry), a page is the profile's; an entry is assumed to hold
     // an eighth of the context in pages (`prefix::entry_pages`), not the shared planner's 8, so that a long prompt's end cut can be stored
     let request = if snapshots { o.prefix_cache.request() } else { CacheRequest::Off };
+    // `--prefix-cache pool`: the cache's entries keep the pool's idle pages (`plan_memory_pool_cached_reserved`, no pages of its own, any slot
+    // count; snapshot slots beyond the minimum are bought from the spare as Flash-Next's are)
+    let pool = o.prefix_pool;
+    // the group's leader does not report the KV pool's room (`Backend::prefix_pool_room` is the runtime's default: none), so a pool-page
+    // cache there would not make room for its live slots: refused by name until the leader reports it
+    if pool && o.tp.as_ref().is_some_and(|t| t.is_group()) {
+        return Err(ModelError::Config(
+            "--prefix-cache pool is not built for a tensor-parallel group of this family yet (the group's leader reports no KV pool room); use --prefix-cache on".into(),
+        ));
+    }
+    if pool && !snapshots {
+        return Err(ModelError::Config(
+            "--prefix-cache pool: this runtime cannot snapshot a slot, so it has no prefix cache to keep in the KV pool".into(),
+        ));
+    }
     let snapshot_bytes = prefix::snapshot_bytes(profile.state_bytes_per_seq(), mtp);
     let entry_pages = prefix::entry_pages(max_context);
     if let CacheRequest::Fixed(bytes) = request {
@@ -510,7 +537,23 @@ pub fn plan_serving_with_cache(
             Some(v) => profile.vision_reserve_bytes(0, v.concurrent_images(slots)).map_err(PlanError::Memory)?,
             None => 0,
         };
-        plan_with_cache(&profile, free, o.floor_bytes, slots, cap, features, request, snapshot_bytes, entry_pages)
+        if pool {
+            plan_memory_pool_cached_reserved(
+                &profile,
+                free,
+                o.floor_bytes,
+                slots,
+                cap,
+                features,
+                snapshot_bytes,
+                0,
+                cap,
+                true,
+                POOL_UNPROVEN_SPARE_BYTES,
+            )
+        } else {
+            plan_with_cache(&profile, free, o.floor_bytes, slots, cap, features, request, snapshot_bytes, entry_pages)
+        }
     };
     let plan_at = |slots: usize| plan_with_cap(kv_tokens_cap, slots);
     let choice = choose_slots(o.slots, o.slots_auto, kv_tokens_cap, plan_at).map_err(|e| {
@@ -523,7 +566,8 @@ pub fn plan_serving_with_cache(
         )));
     }
     if headroom > 0 {
-        let max_entry_pages = (max_context as u64).div_ceil(256);
+        // a pool-page cache holds no entry pages of its own: nothing for the headroom to hold back (`holds_one` is then true)
+        let max_entry_pages = if pool { 0 } else { (max_context as u64).div_ceil(256) };
         check_headroom(&choice.plan, base_cap, headroom, || plan_with_cap(base_cap, choice.slots), max_entry_pages)?;
     }
     // the pool holds the pages the cache may keep on top of the pages admission hands out (admission is never told about them)
@@ -831,7 +875,8 @@ pub fn assemble_with<M: NemotronRuntime>(
             )
         })?;
         let ns = prefix::namespace_of(identity, backend.m.has_mtp());
-        backend = backend.with_prefix_cache(ns, cache)?;
+        backend =
+            if o.prefix_pool { backend.with_pool_prefix_cache(ns, cache)? } else { backend.with_prefix_cache(ns, cache)? };
     }
     let drafting = o.drafting && o.spec.drafts();
     if drafting {
@@ -839,7 +884,7 @@ pub fn assemble_with<M: NemotronRuntime>(
     }
     let mm = ModelMemory::from_profile(&sp.profile, 0, 0);
     let plan = &sp.plan;
-    let admission = plan.admission(mm, sp.slots, sp.max_context).map_err(|e| ModelError::Config(e.to_string()))?;
+    let pools = plan.pools(mm, sp.slots, sp.max_context).map_err(|e| ModelError::Config(e.to_string()))?;
     // the engine's own per-sequence drafter is the fallback for a round the backend declines to answer (a failed backend call)
     let make: Box<dyn Fn() -> Box<dyn Drafter>> = if drafting && o.spec.uses_copy() {
         Box::new(|| Box::new(gb_spec::CopyDrafter::new(8, MAX_DRAFTS)))
@@ -848,7 +893,13 @@ pub fn assemble_with<M: NemotronRuntime>(
     };
     let cost = row_budget_for(o.spec, drafting, &costs.verify, window);
     boot::mark("kv_planned", Some(gib(plan.kv_tokens * sp.profile.kv_bytes_per_token())));
-    let engine = Engine::new(backend, admission, EngineConfig { max_rows: window, max_drafts: MAX_DRAFTS, cost, drafting }, make);
+    let engine = gb_engine::EngineBuilder::new(
+        backend,
+        pools,
+        EngineConfig { max_rows: window, max_drafts: MAX_DRAFTS, cost, drafting },
+        make,
+    )
+    .build();
     // a wide boot serves a crowd: the prompts that arrive together are prefilled together (the backend puts their slices through shared
     // forwards, `NemotronBackend::prefill_slices`), instead of one slice a decode round, which would take minutes to seat 128 prompts
     let engine = match prefill_burst(window)? {
@@ -964,7 +1015,7 @@ where
     if sp.slots < sp.requested_slots {
         eprintln!("rexl3 event=slots_shrunk requested={} granted={}", sp.requested_slots, sp.slots);
     }
-    eprintln!("{}", hostmem::memory_view_line(inp.cuda_free, inp.host, o.floor_bytes));
+    eprintln!("{}", hostmem::memory_view_line_on(inp.cuda_free, inp.host, o.floor_bytes, inp.integrated));
     eprintln!(
         "rexl3 event=nemotron_plan weights_gib={:.2} free_after_gib={:.2} slots={} kv_pages={} kv_tokens={} max_context={} spec={} mtp_head_priced={} sub_head_mib={:.0} window_rows={} fused_decode={} lag={} kv_dtype={}",
         gib(inp.weight_bytes),

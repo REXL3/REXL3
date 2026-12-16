@@ -214,6 +214,15 @@ fn prefill_rows_do_not_depend_on_the_chunk_grid() {
 struct Shared(Rc<RefCell<QwenBackend>>);
 
 impl Backend for Shared {
+    gb_engine::plain_hooks!(
+        set_prefill_row_limit,
+        step_budget,
+        graph_counters,
+        take_error,
+        prefix_store,
+        prefix_free_pages,
+        full_row
+    );
     fn vocab_size(&self) -> usize {
         self.0.borrow().vocab_size()
     }

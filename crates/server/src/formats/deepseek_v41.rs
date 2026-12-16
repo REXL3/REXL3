@@ -2,11 +2,12 @@
 //! `<think>` / `</think>`, `Reasoning Effort: N`, and `<｜DSML｜ calls>` tool calling.
 
 use crate::api::{self, ApiError};
-use crate::chat_format::{ChatFormat, FormatEntry, RenderedChat};
+use crate::chat_format::{ChatFormat, EncodedRef, FormatEntry, Placed, RenderedChat};
 use crate::reasoning_caps::{AliasTable, EffortLevel, Markers, ReasoningCapabilities, TemplateVar, ThinkingSwitch};
 use crate::template::TemplateError;
 use crate::tokenizer::Tok;
 use crate::tools::{ToolSyntax, DSML_TOOL_SYNTAX};
+use gb_model::families::deepseek_v41::vision::num_image_tokens;
 use serde_json::{Map, Value};
 use std::path::Path;
 
@@ -432,7 +433,8 @@ impl ChatFormat for DeepseekV41Format {
     ) -> Result<RenderedChat, TemplateError> {
         let res = render_deepseek_v41(messages, kwargs)?;
         if res.text.len() > max_bytes {
-            return Err(TemplateError::Render(format!("rendered prompt exceeds {max_bytes} bytes")));
+            // the limit, not a template failure: the server answers 413 as it does for every other format
+            return Err(TemplateError::Limit);
         }
         Ok(res)
     }
@@ -460,6 +462,31 @@ impl ChatFormat for DeepseekV41Format {
     fn image_placeholder(&self, tok: &Tok) -> Result<(u32, &'static str), String> {
         let id = tok.token_to_id(IMAGE_PLACEHOLDER).ok_or("the tokenizer has no <｜deepseek_image｜> image placeholder")?;
         Ok((id, IMAGE_PLACEHOLDER))
+    }
+
+    /// The span is the family's own, `num_image_tokens` = `n_llm_h * (n_llm_w + 1) + 2` positions: IMAGE_START, then each row's `n_llm_w`
+    /// image slots and a row separator, then IMAGE_END, every one of them the placeholder id. The splice writes all of them over the prompt,
+    /// so the prompt must hold all of them. The encoder's row count (`n_llm_h * n_llm_w`) is short by `n_llm_h + 2`, and a span of that
+    /// length would overwrite the chat tokens after the placeholder.
+    fn place_images(&self, tok: &Tok, ids: &[u32], encoded: &[EncodedRef<'_>]) -> Result<(Vec<u32>, Vec<Placed>), ApiError> {
+        let mut counts = Vec::with_capacity(encoded.len());
+        for e in encoded {
+            if e.tokens != e.merged.0 * e.merged.1 {
+                return Err(ApiError::status(
+                    500,
+                    "server_error",
+                    format!(
+                        "the image encoder returned {} rows for a {}x{} grid (one row per cell)",
+                        e.tokens, e.merged.0, e.merged.1
+                    ),
+                ));
+            }
+            counts.push(num_image_tokens(e.merged.0, e.merged.1));
+        }
+        let (ids, spans) = self.expand_images(tok, ids, &counts)?;
+        let placed =
+            spans.iter().zip(encoded).map(|(sp, e)| Placed { start: sp.start, tokens: sp.tokens, merged: e.merged }).collect();
+        Ok((ids, placed))
     }
 
     /// The span's token count comes with the pixel preprocessing (the aligner grid), not the size alone.

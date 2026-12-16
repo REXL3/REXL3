@@ -55,6 +55,13 @@ fn health_models_and_metrics() {
     assert!(m["data"][0]["prefix_cache_reach_tokens"].is_null(), "/v1/models: {b}");
     let (_, met) = http(s.port, "GET", "/metrics", None);
     assert!(met.contains("# HELP") && met.contains("kv_cache_size_tokens=\"4096\""));
+    // the help text describes the label; it names no client that reads it
+    assert!(
+        met.contains(
+            "# HELP rexl3_cache_config_info The per-request limit as a kv_cache_size_tokens label and the configured window; always 1.\n"
+        ),
+        "/metrics: rexl3_cache_config_info help text changed"
+    );
     // the boot timeline and the weight loader's phase timers are exported beside each other
     for family in ["rexl3_boot_phase_seconds", "rexl3_load_stage_seconds", "rexl3_load_stage_bytes", "rexl3_load_stage_calls"] {
         assert!(met.contains(&format!("# TYPE {family} gauge")), "/metrics lacks {family}");
@@ -140,7 +147,7 @@ fn bad_requests_get_clear_errors() {
         ("min_p", chat(json!({"min_p": 1.5})), "min_p"),
         ("max_tokens 0", chat(json!({"max_tokens": 0})), "positive integer"),
         ("no messages", json!({"model": "mock"}), "messages is required"),
-        ("empty messages", json!({"messages": []}), "chat template failed"),
+        ("empty messages", json!({"messages": []}), "messages must contain at least one message"),
         (
             "bad role",
             json!({"messages": [{"role": "user", "content": "hi"}, {"role": "robot", "content": "x"}]}),
@@ -291,7 +298,7 @@ fn glm_refuses_what_its_template_would_drop_or_cannot_back() {
     let user = |parts: Value| json!({"model": "mock", "messages": [{"role": "user", "content": parts}], "max_tokens": 2});
     let img = json!([{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]);
     for (name, body, needle) in [
-        ("empty messages", json!({"messages": []}), "empty conversation"),
+        ("empty messages", json!({"messages": []}), "messages must contain at least one message"),
         ("input_image", user(json!([{"type": "input_image", "image_url": "data:image/png;base64,AAAA"}])), "dropped silently"),
         ("keyed image", user(json!([{"image": "data:image/png;base64,AAAA"}])), "dropped silently"),
         ("video", user(json!([{"type": "video", "video": "x"}])), "not supported"),

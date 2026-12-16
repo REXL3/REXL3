@@ -11,6 +11,8 @@ build = "build.rs"
 [lib]
 name = "gb_quant"
 path = "src/lib.rs"
+# the C ABI (src/ffi.rs, include/rexl3_quant.h) as libgb_quant.so, beside the Rust library
+crate-type = ["rlib", "cdylib"]
 
 [[bin]]
 name = "rexl3-quant"
@@ -19,6 +21,7 @@ path = "src/main.rs"
 [dependencies]
 gb-cuda = { path = "../cuda" }
 gb-exl3 = { path = "../exl3" }
+libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

@@ -432,6 +432,19 @@ pub trait LockstepRuntime {
     fn window_candidates(&mut self, b: &RowBatch, count: usize) -> Result<Candidates, ModelError>;
     fn commit(&mut self, slot: usize, keep: usize);
     fn flush(&mut self) -> Result<(), ModelError>;
+    /// Row `row` of this rank's last window's logits, widened to f32 over the vocabulary: the sampling penalties' full-row read, on
+    /// the leader alone (no call is forwarded; the leader's head output holds the whole vocabulary).
+    fn local_window_row(&mut self, _row: usize) -> Result<Vec<f32>, ModelError> {
+        Err(ModelError::NotBuilt("this rank runtime keeps no logits rows".into()))
+    }
+    /// The prompt rows this rank keeps on the host for the slots whose request reads full rows (`None`: it keeps none, and full rows
+    /// cannot be read). Only the leader's are ever watched.
+    fn local_host_rows(&self) -> Option<&crate::full_row::HostRows> {
+        None
+    }
+    fn local_host_rows_mut(&mut self) -> Option<&mut crate::full_row::HostRows> {
+        None
+    }
 
     /// Applies a family command on a FOLLOWER. `seq` is the leader's sequence number of the command (a family may key its own handles
     /// by it). An error is the call's result class: it must equal the leader's, or the group is lost.
@@ -1122,6 +1135,9 @@ pub struct Link<C: FamilyCall = NoCall> {
     pub(crate) rx_ready: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     /// Who is on the other end, for messages.
     pub peer: String,
+    /// A follower's rendezvous authentication that is still to be finished before its first boot message
+    /// ([`Link::finish_auth`]; `None` once done, and on every other link).
+    pub(crate) auth: Option<crate::tp_auth::FollowerAuth>,
     _call: PhantomData<fn() -> C>,
 }
 
@@ -1234,6 +1250,7 @@ impl<C: FamilyCall> Link<C> {
             }),
             rx_ready,
             peer,
+            auth: None,
             _call: PhantomData,
         })
     }
@@ -1253,11 +1270,18 @@ impl<C: FamilyCall> Link<C> {
 
     /// Sends one frame (boot phase: before the link is handed to a leader or follower).
     pub fn send(&mut self, seq: u64, m: &Msg<C>) -> Result<(), WireError> {
+        self.auth_before_frames()?;
         write_frame(&mut *self.tx, seq, m)
+    }
+
+    /// No frame goes either way before the rendezvous authentication of a follower link is finished.
+    fn auth_before_frames(&mut self) -> Result<(), WireError> {
+        self.finish_auth().map_err(|e| WireError::Invalid(e.to_string()))
     }
 
     /// Receives one frame, waiting at most `timeout` (`None`: forever). A timeout is `WireError::Io` of kind `WouldBlock`/`TimedOut`.
     pub fn recv(&mut self, timeout: Option<Duration>) -> Result<(u64, Msg<C>), WireError> {
+        self.auth_before_frames()?;
         (self.set_rx_timeout)(timeout);
         let r = read_frame(&mut *self.rx);
         (self.set_rx_timeout)(None);
@@ -1268,6 +1292,7 @@ impl<C: FamilyCall> Link<C> {
     /// gives up at `timeout` with a `TimedOut` error. Once the first byte of a frame has arrived the rest is read under what is left of the
     /// deadline, so a frame is never torn by a poll.
     pub fn recv_polled(&mut self, timeout: Duration, mut poll: impl FnMut()) -> Result<(u64, Msg<C>), WireError> {
+        self.auth_before_frames()?;
         let deadline = Instant::now() + timeout;
         let mut first = [0u8; 1];
         loop {
@@ -1299,9 +1324,23 @@ impl<C: FamilyCall> Link<C> {
         r
     }
 
+    /// Finishes this follower link's rendezvous authentication when it is still open ([`crate::tp_auth::follower_finish`]): before
+    /// the first boot message, so that the follower planned while rank 0 did.
+    pub fn finish_auth(&mut self) -> Result<(), ModelError> {
+        match self.auth.take() {
+            Some(a) => crate::tp_auth::follower_finish(self, a),
+            None => Ok(()),
+        }
+    }
+
     /// Refuses the run: sends an Abort with `why`, ends this side's stream and reads (and drops) what the peer still sends until it
-    /// closes or a couple of seconds pass, so the peer reads the reason instead of a reset that races it.
+    /// closes or a couple of seconds pass, so the peer reads the reason instead of a reset that races it. A follower whose
+    /// rendezvous is not finished finishes it first (rank 0 reads nothing from it before); if that fails the Abort is not sent.
     pub fn refuse(&mut self, why: &str) {
+        if self.finish_auth().is_err() {
+            (self.close)();
+            return;
+        }
         let _ = self.send(0, &Msg::Abort(why.to_string()));
         (self.close_write)();
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -3004,6 +3043,8 @@ pub fn run_follower<R: LockstepRuntime>(
     link: Link<R::Call>,
     mut cfg: FollowerConfig,
 ) -> Result<FollowerExit, ModelError> {
+    let mut link = link;
+    link.finish_auth()?;
     let Link { rx, tx, close, set_rx_timeout, rx_ready, .. } = link;
     set_rx_timeout(None);
     crate::hosttrace::start_from_env("F");
@@ -3355,17 +3396,21 @@ pub enum Role {
     Follower,
 }
 
-/// Two ranks' Hellos, exchanged: both send first, then read, and both apply the same check to the same two facts, so both reach the
-/// same verdict (a refusal is also sent as an Abort so the other side prints the reason). Returns the peer's gate. This is the
-/// handshake of ONE link; a leader with more than one follower admits them through [`accept_group`] / [`admit_links`], which run the
-/// same check per follower and also map each connection to its rank.
+/// Two ranks' Hellos, exchanged: the follower says its Hello first and rank 0 answers with its own only once the follower's has passed
+/// the gate (rank 0 says nothing to a connection that has not identified itself); both apply the same check to the same two facts, so
+/// both reach the same verdict (a refusal is sent as an Abort so the other side prints the reason). Returns the peer's gate. This is
+/// the handshake of ONE link; a leader with more than one follower admits them through [`accept_group`] / [`admit_links`], which run
+/// the same check per follower and also map each connection to its rank.
 pub fn handshake<C: FamilyCall>(
     link: &mut Link<C>,
     role: Role,
     local: &BootGate<C>,
     timeout: Duration,
 ) -> Result<BootGate<C>, ModelError> {
-    link.send(0, &Msg::Hello(local.clone())).map_err(|e| ModelError::Config(format!("tensor-parallel hello: {e}")))?;
+    if role == Role::Follower {
+        link.finish_auth()?;
+        link.send(0, &Msg::Hello(local.clone())).map_err(|e| ModelError::Config(format!("tensor-parallel hello: {e}")))?;
+    }
     let remote = match link.recv_polled(timeout, gb_engine::boot::checkpoint) {
         Ok((_, Msg::Hello(g))) => g,
         Ok((_, Msg::Abort(why))) => {
@@ -3391,6 +3436,9 @@ pub fn handshake<C: FamilyCall>(
     if let Err(why) = BootGate::check(leader, follower) {
         link.refuse(&why);
         return Err(ModelError::Config(why));
+    }
+    if role == Role::Leader {
+        link.send(0, &Msg::Hello(local.clone())).map_err(|e| ModelError::Config(format!("tensor-parallel hello: {e}")))?;
     }
     Ok(remote)
 }
@@ -3444,25 +3492,41 @@ fn rank_list(ranks: &[usize]) -> String {
     }
 }
 
-/// Rank 0's side of admitting a group: the connections made so far, each identified by the rank in its Hello and gated against the
-/// leader's own facts. Connections arrive in any order and at different times; the roster is complete when ranks `1..ranks` have each
-/// said Hello once and passed the gate.
+/// Rank 0's side of admitting a group: the connections made so far, each identified (and, with a group key, authenticated) by its
+/// rendezvous prelude ([`crate::tp_auth`]), then by the rank in its Hello, and gated against the leader's own facts. Connections
+/// arrive in any order and at different times; the roster is complete when ranks `1..ranks` have each said Hello once and passed the
+/// gate. Rank 0 sends nothing to a connection before its prelude, and its Hello only to a rank whose Hello passed the gate; a
+/// connection that does not identify itself is dropped on its own, without ending the group's boot.
 struct Roster<'a, C: FamilyCall> {
     local: &'a BootGate<C>,
     ranks: usize,
     t: &'a TpTimeouts,
+    /// The group key the preludes must prove (`None`: the group runs without one).
+    key: Option<&'a crate::tp_auth::GroupKey>,
     /// Rank `r` is `slots[r - 1]`.
     slots: Vec<Option<Link<C>>>,
-    /// Connections that have been sent the leader's Hello and have not said theirs, with when they connected.
-    pending: Vec<(Link<C>, Instant)>,
-    /// Connections accepted so far.
+    /// Connections that have not identified themselves yet (their prelude is incomplete or, with a key, unproven).
+    unidentified: Vec<(Link<C>, crate::tp_auth::Admission)>,
+    /// Identified connections that have not said their Hello, with when they were identified and the rank their prelude claimed
+    /// (`None`: a link admitted by [`admit_links`], identified by its caller).
+    pending: Vec<(Link<C>, Instant, Option<u32>)>,
+    /// Connections identified so far.
     accepted: usize,
 }
 
 impl<'a, C: FamilyCall> Roster<'a, C> {
-    fn new(local: &'a BootGate<C>, t: &'a TpTimeouts) -> Roster<'a, C> {
+    fn new(local: &'a BootGate<C>, t: &'a TpTimeouts, key: Option<&'a crate::tp_auth::GroupKey>) -> Roster<'a, C> {
         let ranks = (local.ranks as usize).max(2);
-        Roster { local, ranks, t, slots: (1..ranks).map(|_| None).collect(), pending: Vec::new(), accepted: 0 }
+        Roster {
+            local,
+            ranks,
+            t,
+            key,
+            slots: (1..ranks).map(|_| None).collect(),
+            unidentified: Vec::new(),
+            pending: Vec::new(),
+            accepted: 0,
+        }
     }
 
     fn followers(&self) -> usize {
@@ -3477,12 +3541,60 @@ impl<'a, C: FamilyCall> Roster<'a, C> {
         self.slots.iter().enumerate().filter(|(_, s)| s.is_none()).map(|(i, _)| i + 1).collect()
     }
 
-    /// A new connection: it is sent the leader's Hello at once (the follower says its own once it has planned).
-    fn begin(&mut self, mut link: Link<C>) -> Result<(), ModelError> {
-        link.send(0, &Msg::Hello(self.local.clone())).map_err(|e| ModelError::Config(format!("tensor-parallel hello: {e}")))?;
+    /// A new connection from the listener: nothing is sent to it until it has identified itself ([`Roster::identify`]). Past
+    /// [`crate::tp_auth::MAX_UNIDENTIFIED`] connections waiting to do so, the oldest that has not even sent its prelude makes room
+    /// (a follower sends its prelude as soon as it connects), or the newcomer is dropped.
+    fn begin(&mut self, link: Link<C>) {
+        if self.unidentified.len() >= crate::tp_auth::MAX_UNIDENTIFIED {
+            match self.unidentified.iter().position(|(_, a)| !a.has_prelude()) {
+                Some(i) => {
+                    let (old, _) = self.unidentified.remove(i);
+                    crate::tp_auth::log_dropped(&old.peer, "too many connections that have not identified themselves");
+                    old.close();
+                }
+                None => {
+                    crate::tp_auth::log_dropped(&link.peer, "too many connections that have not identified themselves");
+                    link.close();
+                    return;
+                }
+            }
+        }
+        self.unidentified.push((link, crate::tp_auth::Admission::new()));
+    }
+
+    /// A link its caller has already identified ([`admit_links`]): it waits for its Hello.
+    fn begin_identified(&mut self, link: Link<C>) {
         self.accepted += 1;
-        self.pending.push((link, Instant::now()));
-        Ok(())
+        self.pending.push((link, Instant::now(), None));
+    }
+
+    /// Reads what has arrived of each unidentified connection's prelude and proof (waiting at most `slice` for each): a connection
+    /// that has identified itself moves on to its Hello; one that fails, sends no prelude within [`crate::tp_auth::AUTH_WINDOW`] or,
+    /// with a key, no proof within `t.ready`, is dropped without a word and without touching the rest of the group.
+    fn identify(&mut self, slice: Duration) {
+        use crate::tp_auth::Step;
+        let mut i = 0;
+        while i < self.unidentified.len() {
+            let (link, adm) = &mut self.unidentified[i];
+            match adm.step(link, self.key, slice, self.t.ready) {
+                Step::Waiting => i += 1,
+                Step::Identified(rank) => {
+                    let (link, _) = self.unidentified.remove(i);
+                    eprintln!(
+                        "rexl3 event=tp_peer_identified from={} rank={rank} auth={}",
+                        link.peer,
+                        if self.key.is_some() { "hmac" } else { "none" }
+                    );
+                    self.accepted += 1;
+                    self.pending.push((link, Instant::now(), Some(rank)));
+                }
+                Step::Drop(why) => {
+                    let (link, _) = self.unidentified.remove(i);
+                    crate::tp_auth::log_dropped(&link.peer, why);
+                    link.close();
+                }
+            }
+        }
     }
 
     /// Ends the boot of everything in the roster except `culprit` (refused with `why`, which every other rank is told too).
@@ -3495,8 +3607,12 @@ impl<'a, C: FamilyCall> Roster<'a, C> {
         for l in self.slots.iter_mut().filter_map(Option::take) {
             items.push((l, others.clone()));
         }
-        for (l, _) in self.pending.drain(..) {
+        for (l, _, _) in self.pending.drain(..) {
             items.push((l, others.clone()));
+        }
+        // connections that never identified themselves are told nothing
+        for (l, _) in self.unidentified.drain(..) {
+            l.close();
         }
         refuse_links(items);
     }
@@ -3504,10 +3620,11 @@ impl<'a, C: FamilyCall> Roster<'a, C> {
     /// Reads whatever Hellos have arrived (waiting at most `slice` for each pending connection), identifies and gates them. An error is
     /// a refusal that has already been sent to every connection.
     fn poll(&mut self, slice: Duration) -> Result<(), ModelError> {
+        self.identify(slice);
         let mut i = 0;
         while i < self.pending.len() {
             let got = {
-                let (link, since) = &mut self.pending[i];
+                let (link, since, _) = &mut self.pending[i];
                 let left = (*since + self.t.ready).saturating_duration_since(Instant::now());
                 if left.is_zero() {
                     Err(WireError::Io(io::Error::new(io::ErrorKind::TimedOut, "no hello")))
@@ -3517,11 +3634,11 @@ impl<'a, C: FamilyCall> Roster<'a, C> {
             };
             match got {
                 Ok((_, Msg::Hello(remote))) => {
-                    let (link, _) = self.pending.remove(i);
-                    self.admit(link, remote)?;
+                    let (link, _, claimed) = self.pending.remove(i);
+                    self.admit(link, remote, claimed)?;
                 }
                 Ok((_, Msg::Abort(why))) => {
-                    let (link, _) = self.pending.remove(i);
+                    let (link, _, _) = self.pending.remove(i);
                     let peer = link.peer.clone();
                     let msg = if self.ranks > 2 {
                         format!("the peer at {peer} refused the boot: {why}")
@@ -3533,30 +3650,30 @@ impl<'a, C: FamilyCall> Roster<'a, C> {
                     return Err(ModelError::Config(msg));
                 }
                 Ok((_, other)) => {
-                    let (link, _) = self.pending.remove(i);
+                    let (link, _, _) = self.pending.remove(i);
                     let msg = format!("tensor-parallel hello: the peer sent a {} message first", other.name());
                     self.fail_boot(Some(link), &msg);
                     return Err(ModelError::Config(msg));
                 }
                 Err(WireError::Version { got, want }) => {
-                    let (link, _) = self.pending.remove(i);
+                    let (link, _, _) = self.pending.remove(i);
                     let why = format!("the peer at {} speaks protocol version {got}, this build speaks {want}", link.peer);
                     self.fail_boot(Some(link), &why);
                     return Err(ModelError::Config(format!("tensor-parallel hello: {why} (all ranks must run the same build)")));
                 }
                 Err(e) if timed_out(&e) => {
-                    let (link, since) = &self.pending[i];
+                    let (link, since, _) = &self.pending[i];
                     if since.elapsed() >= self.t.ready {
                         let msg =
                             format!("tensor-parallel hello: no answer from the peer at {} within {:?}", link.peer, self.t.ready);
-                        let (link, _) = self.pending.remove(i);
+                        let (link, _, _) = self.pending.remove(i);
                         self.fail_boot(Some(link), &msg);
                         return Err(ModelError::Config(msg));
                     }
                     i += 1;
                 }
                 Err(e) => {
-                    let (link, _) = self.pending.remove(i);
+                    let (link, _, _) = self.pending.remove(i);
                     let msg = format!("tensor-parallel hello: {e}");
                     drop(link);
                     self.fail_boot(None, &msg);
@@ -3567,10 +3684,16 @@ impl<'a, C: FamilyCall> Roster<'a, C> {
         Ok(())
     }
 
-    /// Identifies a connection by the rank in its Hello and gates it.
-    fn admit(&mut self, link: Link<C>, remote: BootGate<C>) -> Result<(), ModelError> {
+    /// Identifies a connection by the rank in its Hello and gates it; a rank that passes is sent the leader's Hello.
+    fn admit(&mut self, mut link: Link<C>, remote: BootGate<C>, claimed: Option<u32>) -> Result<(), ModelError> {
         let r = remote.rank as usize;
-        let refusal = if remote.ranks != self.local.ranks {
+        let refusal = if claimed.is_some_and(|c| c != remote.rank) {
+            Some(format!(
+                "the peer at {} identified itself as rank {} and said its Hello as rank {r}",
+                link.peer,
+                claimed.unwrap_or_default()
+            ))
+        } else if remote.ranks != self.local.ranks {
             Some(format!(
                 "rank {r} was started with --tp-ranks {} and rank 0 with --tp-ranks {}: every rank must be given the same group size",
                 remote.ranks, self.local.ranks
@@ -3597,6 +3720,11 @@ impl<'a, C: FamilyCall> Roster<'a, C> {
                 Err(ModelError::Config(why))
             }
             None => {
+                if let Err(e) = link.send(0, &Msg::Hello(self.local.clone())) {
+                    let msg = format!("tensor-parallel hello: sending rank 0's hello to rank {r}: {e}");
+                    self.fail_boot(Some(link), &msg);
+                    return Err(ModelError::Config(msg));
+                }
                 self.slots[r - 1] = Some(link);
                 Ok(())
             }
@@ -3609,12 +3737,13 @@ impl<'a, C: FamilyCall> Roster<'a, C> {
     }
 }
 
-/// Rank 0: admits the `ranks - 1` followers of a group that are ALREADY connected (`links`, in any order): each is sent the leader's
-/// Hello, identified by its own and gated, and the links come back in rank order (`links[r - 1]` is rank `r`). A duplicate or an
-/// out-of-range rank, a group size that differs, a protocol version or any fact the gate compares that differs refuses the whole
-/// boot by name, on every link. [`accept_group`] is this over a listening socket.
+/// Rank 0: admits the `ranks - 1` followers of a group that are ALREADY connected and identified by the caller (`links`, in any
+/// order; in-process links, which skip the rendezvous prelude): each is identified by its Hello and gated, is then sent the leader's
+/// Hello, and the links come back in rank order (`links[r - 1]` is rank `r`). A duplicate or an out-of-range rank, a group size that
+/// differs, a protocol version or any fact the gate compares that differs refuses the whole boot by name, on every link.
+/// [`accept_group`] is this over a listening socket, with the prelude.
 pub fn admit_links<C: FamilyCall>(links: Vec<Link<C>>, local: &BootGate<C>, t: &TpTimeouts) -> Result<Vec<Link<C>>, ModelError> {
-    let mut roster = Roster::new(local, t);
+    let mut roster = Roster::new(local, t, None);
     let need = roster.followers();
     if links.len() != need {
         return Err(ModelError::Config(format!(
@@ -3624,7 +3753,7 @@ pub fn admit_links<C: FamilyCall>(links: Vec<Link<C>>, local: &BootGate<C>, t: &
         )));
     }
     for l in links {
-        roster.begin(l)?;
+        roster.begin_identified(l);
     }
     while !roster.complete() {
         roster.poll(Duration::from_millis(20))?;
@@ -3632,18 +3761,30 @@ pub fn admit_links<C: FamilyCall>(links: Vec<Link<C>>, local: &BootGate<C>, t: &
     Ok(roster.into_links())
 }
 
-/// Rank 0: accepts the `ranks - 1` followers of the group under ONE deadline (`t.connect`, from this call), identifying each by the
-/// rank in its Hello (they connect in any order, at different times) and gating it. Returns the links in rank order. A rank that never
-/// connected is named in the error; a Hello that never comes within `t.ready` of its connection is refused by name.
+/// Rank 0: accepts the `ranks - 1` followers of the group under ONE deadline (`t.connect`, from this call), identifying each by its
+/// rendezvous prelude (proving this process's group key, [`crate::tp_auth::group_key`], when it has one) and then by the rank in its
+/// Hello (they connect in any order, at different times), and gating it. Returns the links in rank order. A rank that never connected
+/// is named in the error; a Hello that never comes within `t.ready` of its identification is refused by name; a connection that never
+/// identifies itself is dropped on its own.
 pub fn accept_group<C: FamilyCall>(
     l: &std::net::TcpListener,
     local: &BootGate<C>,
     t: &TpTimeouts,
 ) -> Result<Vec<Link<C>>, ModelError> {
+    accept_group_keyed(l, local, t, crate::tp_auth::group_key())
+}
+
+/// [`accept_group`] with the group key given (`None`: the group runs without one).
+pub fn accept_group_keyed<C: FamilyCall>(
+    l: &std::net::TcpListener,
+    local: &BootGate<C>,
+    t: &TpTimeouts,
+    key: Option<&crate::tp_auth::GroupKey>,
+) -> Result<Vec<Link<C>>, ModelError> {
     l.set_nonblocking(true).map_err(|e| ModelError::Config(format!("tensor-parallel listener: {e}")))?;
     let deadline = Instant::now() + t.connect;
     let mut next_note = Instant::now() + Duration::from_secs(15);
-    let mut roster = Roster::new(local, t);
+    let mut roster = Roster::new(local, t, key);
     let need = roster.followers();
     loop {
         gb_engine::boot::checkpoint();
@@ -3653,18 +3794,18 @@ pub fn accept_group<C: FamilyCall>(
                 s.set_nonblocking(false).map_err(|e| ModelError::Config(format!("tensor-parallel connection: {e}")))?;
                 eprintln!("rexl3 event=tp_follower_connected from={from}");
                 let link = Link::tcp(s, t.write).map_err(|e| ModelError::Config(format!("tensor-parallel connection: {e}")))?;
-                // every connection is identified by its Hello, not by its order: a rank started twice is found there (by name), and a
-                // stray connection that never says hello is dropped when the roster is complete
-                roster.begin(link)?;
+                // every connection is identified by its prelude and its Hello, not by its order: a rank started twice is found there
+                // (by name), and a stray connection that never identifies itself is dropped on its own, having been sent nothing
+                roster.begin(link);
                 idle = false;
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
             Err(e) => return Err(ModelError::Config(format!("tensor-parallel accept: {e}"))),
         }
-        if !roster.pending.is_empty() {
-            let before = roster.pending.len();
+        if !roster.pending.is_empty() || !roster.unidentified.is_empty() {
+            let before = (roster.pending.len(), roster.unidentified.len());
             roster.poll(Duration::from_millis(10))?;
-            idle &= roster.pending.len() == before;
+            idle &= (roster.pending.len(), roster.unidentified.len()) == before;
         }
         if roster.complete() {
             return Ok(roster.into_links());
@@ -4049,7 +4190,14 @@ pub fn accept_follower<C: FamilyCall>(
             Ok((s, from)) => {
                 s.set_nonblocking(false).map_err(|e| ModelError::Config(format!("tensor-parallel connection: {e}")))?;
                 eprintln!("rexl3 event=tp_follower_connected from={from}");
-                return Link::tcp(s, write_timeout).map_err(|e| ModelError::Config(format!("tensor-parallel connection: {e}")));
+                let mut link =
+                    Link::tcp(s, write_timeout).map_err(|e| ModelError::Config(format!("tensor-parallel connection: {e}")))?;
+                // nothing is sent to the connection before it has identified itself; one that does not is dropped and the wait goes on
+                match crate::tp_auth::leader_prelude(&mut link, crate::tp_auth::group_key(), timeout) {
+                    crate::tp_auth::Step::Identified(_) => return Ok(link),
+                    crate::tp_auth::Step::Drop(why) => crate::tp_auth::log_dropped(&link.peer, why),
+                    crate::tp_auth::Step::Waiting => {}
+                }
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 if Instant::now() >= deadline {
@@ -4083,6 +4231,20 @@ pub fn connect_leader_as<C: FamilyCall>(
     timeout: Duration,
     write_timeout: Duration,
 ) -> Result<Link<C>, ModelError> {
+    connect_leader_keyed(rank, addr, timeout, write_timeout, crate::tp_auth::group_key())
+}
+
+/// [`connect_leader_as`] with the group key given (`None`: the group runs without one). Once connected, the follower sends its
+/// rendezvous prelude; the rest of the exchange (rank 0's answer and, with a key, both proofs, [`crate::tp_auth`]) runs before its
+/// first boot message ([`Link::finish_auth`]), waiting for rank 0 until what is left of `timeout` (at least
+/// [`crate::tp_auth::AUTH_WINDOW`]).
+pub fn connect_leader_keyed<C: FamilyCall>(
+    rank: usize,
+    addr: &str,
+    timeout: Duration,
+    write_timeout: Duration,
+    key: Option<&crate::tp_auth::GroupKey>,
+) -> Result<Link<C>, ModelError> {
     use std::net::ToSocketAddrs;
     let deadline = Instant::now() + timeout;
     let mut next_note = Instant::now() + Duration::from_secs(15);
@@ -4093,9 +4255,17 @@ pub fn connect_leader_as<C: FamilyCall>(
         for sa in resolved {
             match std::net::TcpStream::connect_timeout(&sa, Duration::from_secs(5)) {
                 Ok(s) => {
-                    eprintln!("rexl3 event=tp_connected_to_leader addr={sa}");
-                    return Link::tcp(s, write_timeout)
-                        .map_err(|e| ModelError::Config(format!("tensor-parallel connection: {e}")));
+                    eprintln!(
+                        "rexl3 event=tp_connected_to_leader addr={sa} auth={}",
+                        if key.is_some() { "hmac" } else { "none" }
+                    );
+                    let mut link: Link<C> = Link::tcp(s, write_timeout)
+                        .map_err(|e| ModelError::Config(format!("tensor-parallel connection: {e}")))?;
+                    // the prelude goes out now; the rest of the exchange waits for this rank's first boot message
+                    // (`Link::finish_auth`), so the follower plans while rank 0 does
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    link.auth = Some(crate::tp_auth::follower_start(&mut link, key, rank as u32, left)?);
+                    return Ok(link);
                 }
                 Err(e) => last = e.to_string(),
             }
@@ -4828,6 +4998,111 @@ mod tests {
         assert!(matches!(lost_peer_error(cuda(2), Some(why), Some(1), "x"), ModelError::Cuda(c) if c.0 == 2));
         assert!(matches!(lost_peer_error(cuda(ERR_BAD_ARGUMENT), Some(why), Some(1), "x"), ModelError::Cuda(_)));
         assert!(matches!(lost_peer_error(ModelError::Request("r".into()), Some(why), Some(1), "x"), ModelError::Request(_)));
+    }
+
+    /// A client that connects to rank 0's rendezvous address, sends `junk` (nothing when empty) and returns every byte it is sent
+    /// until the connection ends.
+    fn stray(addr: String, junk: &'static [u8]) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut s = std::net::TcpStream::connect(&addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            if !junk.is_empty() {
+                s.write_all(junk).unwrap();
+            }
+            let mut got = Vec::new();
+            let _ = s.read_to_end(&mut got);
+            got
+        })
+    }
+
+    #[test]
+    fn a_stray_rendezvous_connection_is_sent_nothing_and_dropped_while_the_keyed_group_boots() {
+        let key = crate::tp_auth::GroupKey::from_bytes([5; 32]);
+        let wrong = crate::tp_auth::GroupKey::from_bytes([6; 32]);
+        let t = quick();
+        let l = listen("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        // an HTTP client, an old build's Hello frame and a connection that says nothing all connect before the real rank 1
+        let strays = vec![
+            stray(addr.clone(), b"GET /health HTTP/1.0\r\n\r\n"),
+            stray(addr.clone(), &Msg::<ToyCall>::Hello(gate(1, 2)).encode(0).leak()[..]),
+            stray(addr.clone(), b""),
+        ];
+        // a process with another key: it gets rank 0's nonce and nothing else, and is refused
+        let (a2, w2) = (addr.clone(), wrong.clone());
+        let impostor = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            connect_leader_keyed::<ToyCall>(1, &a2, Duration::from_secs(4), Duration::from_secs(2), Some(&w2))?.finish_auth()
+        });
+        let (a1, k1, tf) = (addr.clone(), key.clone(), t.clone());
+        let follower = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            let mut link = connect_leader_keyed::<ToyCall>(1, &a1, Duration::from_secs(4), Duration::from_secs(2), Some(&k1))?;
+            handshake(&mut link, Role::Follower, &gate(1, 2), tf.ready).map(|g| g.rank)
+        });
+        let links = accept_group_keyed(&l, &gate(0, 2), &t, Some(&key)).unwrap();
+        assert_eq!(links.len(), 1);
+        assert_eq!(follower.join().unwrap().unwrap(), 0, "the follower read rank 0's hello");
+        let e = impostor.join().unwrap().unwrap_err().to_string();
+        assert!(e.contains("do not hold the same group key"), "{e}");
+        drop(links);
+        drop(l);
+        for (i, s) in strays.into_iter().enumerate() {
+            assert!(s.join().unwrap().is_empty(), "stray {i} was sent bytes");
+        }
+    }
+
+    #[test]
+    fn a_keyed_follower_plans_while_rank_zero_does_and_proves_the_key_with_its_hello() {
+        // rank 0 reaches its accept only after it has planned: the follower's connect must not wait for that
+        let key = crate::tp_auth::GroupKey::from_bytes([9; 32]);
+        let t = quick();
+        let l = listen("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let (k1, tf) = (key.clone(), t.clone());
+        let follower = std::thread::spawn(move || {
+            let t0 = Instant::now();
+            let mut link = connect_leader_keyed::<ToyCall>(1, &addr, Duration::from_secs(5), Duration::from_secs(2), Some(&k1))?;
+            let connected = t0.elapsed();
+            handshake(&mut link, Role::Follower, &gate(1, 2), tf.ready).map(|_| connected)
+        });
+        std::thread::sleep(Duration::from_millis(800));
+        let links = accept_group_keyed(&l, &gate(0, 2), &t, Some(&key)).unwrap();
+        assert_eq!(links.len(), 1);
+        let connected = follower.join().unwrap().unwrap();
+        assert!(connected < Duration::from_millis(500), "the follower's connect waited for rank 0's accept: {connected:?}");
+    }
+
+    #[test]
+    fn only_identified_ranks_count_toward_the_connect_deadline() {
+        // a stray that connects is not a follower: rank 0 still says rank 1 did not connect, and tells the stray nothing
+        for key in [None, Some(crate::tp_auth::GroupKey::from_bytes([5; 32]))] {
+            let t = TpTimeouts { connect: Duration::from_millis(700), ..quick() };
+            let l = listen("127.0.0.1:0").unwrap();
+            let addr = l.local_addr().unwrap().to_string();
+            let s = stray(addr.clone(), b"\x00\x00\x00\x00");
+            let e = accept_group_keyed::<ToyCall>(&l, &gate(0, 2), &t, key.as_ref()).unwrap_err().to_string();
+            assert!(e.contains("rank 1 did not connect"), "{e}");
+            drop(l);
+            assert!(s.join().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn rank_zero_says_its_hello_only_after_the_followers_hello_passed_the_gate() {
+        let (mut a, mut b) = Link::<ToyCall>::pair(Duration::from_secs(2)).unwrap();
+        let leader = std::thread::spawn(move || handshake(&mut a, Role::Leader, &gate(0, 2), Duration::from_secs(5)).map(|_| ()));
+        // nothing arrives from rank 0 while the follower is silent
+        assert!(b.recv(Some(Duration::from_millis(300))).is_err_and(|e| timed_out(&e)));
+        // a follower that fails the gate is told why, and never sees rank 0's hello
+        let mut other = gate(1, 2);
+        other.pack = "another-pack".into();
+        b.send(0, &Msg::Hello(other)).unwrap();
+        match b.recv(Some(Duration::from_secs(5))) {
+            Ok((_, Msg::Abort(why))) => assert!(why.contains("another-pack"), "{why}"),
+            other => panic!("expected an Abort, got {other:?}"),
+        }
+        assert!(leader.join().unwrap().is_err());
     }
 
     #[test]

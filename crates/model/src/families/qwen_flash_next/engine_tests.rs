@@ -21,8 +21,13 @@ fn validate_pack_before_load<T>(
     load: impl FnOnce() -> Result<T, ModelError>,
 ) -> Result<(T, String), ModelError> {
     let ck = scan(dir, true).map_err(|e| crate::pack::PackError::Io(e.to_string()))?;
-    let (loaded, target, ..) = validate_scanned_pack_before_load(ck, draft_dir, allow_unvalidated, load)?;
+    let (loaded, target, ..) = validate_scanned_pack_before_load(dir, ck, draft_dir, allow_unvalidated, load)?;
     Ok((loaded, target))
+}
+
+/// The unified-memory form of `free_after_load_on`: what the GB10's plan pins below were written against.
+fn free_after_load(cuda_free: u64, host: Option<&MemInfo>, weights: u64) -> u64 {
+    free_after_load_on(cuda_free, host, true, weights)
 }
 
 #[test]
@@ -34,6 +39,20 @@ fn planning_holds_back_weights_without_reserving_the_reclaimable_warm_table() {
     assert_eq!(free_after_load(G, Some(&host), 40 * G), 50 * G);
     assert_eq!(free_after_load(80 * G, Some(&host), 40 * G), 50 * G);
     assert_eq!(free_after_load(5 * G, None, 40 * G), 0);
+}
+
+#[test]
+fn a_discrete_card_plans_from_its_own_free_bytes() {
+    const G: u64 = 1 << 30;
+    let host = MemInfo { total: 30 * G, free: 20 * G, available: 30 * G, cached: 9 * G };
+    let free = (4.7 * G as f64) as u64;
+    // the 24 GiB card with 4.7 GiB free after the weights: the plan is the card's figure, not the host's 30 GiB
+    assert_eq!(free_after_load_on(free, Some(&host), false, 0), free);
+    assert_eq!(free_after_load_on(free, Some(&host), false, G), free - G);
+    // the GB10: byte-identical to the unified-memory rule
+    for (cuda_free, w) in [(G, 40 * G), (80 * G, 40 * G), (free, 0)] {
+        assert_eq!(free_after_load_on(cuda_free, Some(&host), true, w), free_after_load(cuda_free, Some(&host), w));
+    }
 }
 
 #[test]
@@ -200,6 +219,9 @@ fn namespace_fingerprint_changes_with_config_and_both_sidecar_headers_and_sizes(
     write_test_sidecar(&dir, ng, "ngram", b"abcd");
     write_test_sidecar(&dir, mtp, "mixer", b"efgh");
     let first = pack_header_fingerprint(&dir).unwrap();
+    // pinned: the value the code before absent sidecars were folded gives for this fixture (a pack with both files hashes as it
+    // always did; the fingerprint is the prefix cache's namespace, so a drift would orphan every saved prefix)
+    assert_eq!(first, "sha256:ac5354a93c92c5e58bb74f38faca4e66cfb14bcdffcf6b2bdd7ac8f4b7b50270");
     std::fs::write(dir.join("config.json"), r#"{"changed":1}"#).unwrap();
     assert_ne!(first, pack_header_fingerprint(&dir).unwrap());
     std::fs::write(dir.join("config.json"), "{}").unwrap();
@@ -219,6 +241,52 @@ fn namespace_fingerprint_changes_with_config_and_both_sidecar_headers_and_sizes(
     grown.push(0);
     std::fs::write(dir.join(mtp), grown).unwrap();
     assert_ne!(first, pack_header_fingerprint(&dir).unwrap());
+    // a pack whose scan holds no MTP head and no n-gram stage tensors may lack the sidecars (the loader decides whether it runs):
+    // each absence is folded, so it is a different pack from one that has the file
+    let both = pack_header_fingerprint(&dir).unwrap();
+    std::fs::remove_file(dir.join(mtp)).unwrap();
+    let no_mixer = pack_header_fingerprint(&dir).unwrap();
+    std::fs::remove_file(dir.join(ng)).unwrap();
+    let neither = pack_header_fingerprint(&dir).unwrap();
+    assert!(both != no_mixer && no_mixer != neither && both != neither);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn the_served_fingerprint_of_a_qwen4_folder_names_the_table_it_reads() {
+    let dir = std::env::temp_dir().join(format!("rexl3-q4-served-fingerprint-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("model.safetensors.index.json"), r#"{"weight_map":{}}"#).unwrap();
+    let (ng, rows) = (super::super::inventory::NGRAM_FILE, super::super::inventory::NGRAM_ROWS_FILE);
+    write_test_sidecar(&dir, ng, "ngram", b"abcd");
+    write_test_sidecar(&dir, super::super::inventory::MTP_MIXER_FILE, "mixer", b"efgh");
+    let served = |d: &Path| {
+        let ck = scan(d, true).unwrap();
+        (crate::fingerprint::fingerprint(&ck), served_fingerprint(d, &ck).map(|r| r.unwrap()))
+    };
+    // another member of the recipe: no served line
+    std::fs::write(dir.join("config.json"), "{}").unwrap();
+    assert_eq!(served(&dir).1, None);
+    std::fs::write(dir.join("config.json"), r#"{"model_type":"qwen4_moe"}"#).unwrap();
+    let (canon_coded, coded) = served(&dir);
+    // the same folder with the stored rows beside the coded table: the canonical fingerprint cannot tell, the served one does
+    write_test_sidecar(&dir, rows, "rows", b"ijkl");
+    let (canon_rows, with_rows) = served(&dir);
+    assert_eq!(canon_coded, canon_rows);
+    assert!(coded.is_some() && with_rows.is_some() && coded != with_rows);
+    // the rows file is the one read: its header and size move the value, the unread coded table's no longer do
+    write_test_sidecar(&dir, rows, "rows_changed", b"ijkl");
+    assert_ne!(served(&dir).1, with_rows);
+    write_test_sidecar(&dir, rows, "rows", b"ijklm");
+    assert_ne!(served(&dir).1, with_rows);
+    write_test_sidecar(&dir, rows, "rows", b"ijkl");
+    write_test_sidecar(&dir, ng, "ngram_changed", b"abcd");
+    assert_eq!(served(&dir).1, with_rows);
+    // without the rows file the folder is the coded pack again
+    write_test_sidecar(&dir, ng, "ngram", b"abcd");
+    std::fs::remove_file(dir.join(rows)).unwrap();
+    assert_eq!(served(&dir).1, coded);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -345,10 +413,10 @@ fn repetitive_requests(n: usize) -> Vec<gb_engine::Request> {
         .collect()
 }
 
-/// The native MTP head still proposes for one sequence only: a 2-request batch gets no
-/// native drafts. This is the precondition the engine fallback must cover.
+/// The native MTP head drafts for every stream of a multi-request batch, each from its own trunk rows: a 2-request batch gets one
+/// native draft per request, and the head runs once for each stream.
 #[test]
-fn native_mtp_still_skips_multi_request_batches() {
+fn native_mtp_drafts_for_every_stream_of_a_multi_request_batch() {
     use gb_engine::Backend;
     let mut b = FlashNextBackend::with_runtime(CpuRuntime::default(), 64, 6, true);
     let sampling = Sampling::default();
@@ -356,8 +424,9 @@ fn native_mtp_still_skips_multi_request_batches() {
         ProposeRequest { slot: 1, tokens: &[3], sampling: &sampling, max: 6 },
         ProposeRequest { slot: 2, tokens: &[3], sampling: &sampling, max: 6 },
     ];
-    assert_eq!(b.propose_batch_scored(&multi), vec![None, None]);
-    assert_eq!(b.m.mtp_asks, 0, "native MTP must not run for a multi-request batch");
+    let drafts: Vec<Option<Vec<u32>>> = b.propose_batch_scored(&multi).into_iter().map(|p| p.map(|p| p.tokens)).collect();
+    assert_eq!(drafts, vec![Some(vec![7; 4]), Some(vec![7; 4])], "each stream drafts at the default depth");
+    assert_eq!(b.m.mtp_asks, 2, "native MTP runs once for each stream of the batch");
 }
 
 /// With 2 and 4 concurrent requests, drafts are proposed, verified and accepted per
@@ -701,7 +770,7 @@ fn the_flash_next_kv_plan_line_pins_the_serving_contract() {
     use crate::family::ModelFamily;
     use crate::plan::{plan_memory_cached, CacheRequest};
     const MAX_MODEL_LEN: usize = 262_144;
-    const SLOTS: usize = 2;
+    const SLOTS: usize = 16;
     let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/qwen_flash_next");
     let plan = super::super::FlashNextFamily.probe(&dir).unwrap();
     assert!(plan.missing_components().is_empty());
@@ -727,7 +796,7 @@ fn the_flash_next_kv_plan_line_pins_the_serving_contract() {
     assert_eq!(p.kv_tokens, MAX_MODEL_LEN as u64, "a big-enough pool serves the whole window");
     assert!(p.kv_blocks > 0);
     // The gate recipe's expect_log pattern must match this line verbatim.
-    let recipe = "rexl3 event=flash_next_kv_plan kv_tokens=262144 slots=2 kv_pages=";
+    let recipe = "rexl3 event=flash_next_kv_plan kv_tokens=262144 slots=16 kv_pages=";
     assert!(line.starts_with(recipe), "recipe pattern must match the boot line: {line}");
 }
 
@@ -741,6 +810,7 @@ fn mtp_snapshot_layout_offsets_cover_exactly_the_mtp_row_and_pool() {
     use super::prefix::Layout;
     use crate::families::qwen_flash_next::config::FlashNextConfig;
     let cfg = FlashNextConfig {
+        member: Default::default(),
         hidden: 2560,
         layers: 48,
         layer_types: vec!["full_attn".into(); 48],

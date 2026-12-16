@@ -72,6 +72,12 @@ pub const MAX_CANDIDATES: usize = 64;
 /// pieces of it ([`Dsv41Model::prefill_logits_rows`] refuses more). A decode or verify window is at most [`WINDOW_ROWS`].
 pub const HEAD_ROWS: usize = 64;
 
+/// How the head's rows sit in `head_out`: f16, `vocab` wide, every column the vocabulary (`candidates_of` cuts its top-k from
+/// `vocab` of `vocab`). A `Head::LastRow` forward writes its one row at row 0, an `AllRows` window row `r` at row `r`.
+pub fn head_layout(vocab: usize) -> crate::full_row::RowLayout {
+    crate::full_row::RowLayout { dtype: crate::full_row::RowDtype::F16, stride: vocab, valid: vocab }
+}
+
 /// `REXL3_DSV41_WINDOW_ROWS` (T2.5c): the verify window's row budget — this family's analog of the Qwen engine's
 /// `--window-rows` (`docs/SERVING.md`, "Window rows"). That flag is a Qwen option: a family that sizes its own
 /// window refuses a non-default `--window-rows` by name (`serve.rs::refuse_unsupported_window`), so this family's
@@ -425,6 +431,9 @@ pub struct Dsv41Model {
     kv_tab: KvTables,
     table: BlockTable,
     s: Scratch,
+    /// The finished prompt's last head row of each slot whose request reads full rows, on the host (`prefill_chunk_ex`): a burst's
+    /// prompts are sampled after the call that ran all their heads, and each head wrote `head_out` from row 0.
+    pub prompt_rows: crate::full_row::HostRows,
     /// `commit(slot, keep)` calls waiting to be applied together (applied before the next forward).
     pending: std::collections::BTreeMap<usize, usize>,
     /// The last window's layout, until its commit is applied.
@@ -702,7 +711,11 @@ impl Dsv41Model {
         let mtp_last_tap: Vec<DevBuf> =
             (0..o.slots).map(|i| mtp_last_tap_arena.subview(i * tap_row_bytes, tap_row_bytes)).collect();
         Ok(Self {
-            stream: Stream::new()?,
+            // Non-blocking: draft-round CUDA graph capture runs on this stream, so it must not
+            // implicitly order with the legacy default stream (which another thread's synchronous
+            // copy would drag into capture). Cross-stream sync with `shared_stream` is explicit via
+            // `ev_hidden_ready` and `ev_shared_done`.
+            stream: Stream::new_nonblocking()?,
             shared_stream: Stream::new_nonblocking()?,
             ev_hidden_ready: gb_cuda::rt::Event::new()?,
             ev_shared_done: gb_cuda::rt::Event::new()?,
@@ -713,6 +726,7 @@ impl Dsv41Model {
             kv_tab,
             table,
             s,
+            prompt_rows: crate::full_row::HostRows::new(o.slots, head_layout(cfg.vocab)),
             pending: std::collections::BTreeMap::new(),
             last_window: None,
             pre_index,
@@ -830,6 +844,7 @@ impl Dsv41Model {
     /// Start a sequence in `slot`: drop any pages it held. The planes need no reset: nothing reads a position the sequence has not written.
     pub fn begin_slot(&mut self, slot: usize) -> Result<(), ModelError> {
         self.flush()?;
+        self.prompt_rows.forget(slot);
         self.slices.begin_prompt(slot);
         self.kv_tab.release(slot);
         if let Some(w) = self.window_valid_at.get_mut(slot) {
@@ -859,6 +874,7 @@ impl Dsv41Model {
     }
 
     pub fn end_slot(&mut self, slot: usize) {
+        self.prompt_rows.forget(slot);
         self.pending.remove(&slot);
         if slot == 0 {
             // a tree round's saves belong to the dropped sequence: forget them (the buffers stay cached)
@@ -2447,7 +2463,12 @@ impl Dsv41Model {
             self.seed_mtp_for_slot(slot, 0, end_pos - keep, keep)?;
         }
         match want {
-            Some(n) => Ok(Some(self.candidates_of(1, n).map_err(|e| at("the candidates", e))?)),
+            Some(n) => {
+                let c = self.candidates_of(1, n).map_err(|e| at("the candidates", e))?;
+                // the prompt's head row (row 0 of a `LastRow` head) for a watched slot, before the burst's next prompt writes it
+                self.prompt_rows.keep(slot, 0, &self.s.head_out, 0, &self.stream)?;
+                Ok(Some(c))
+            }
             None => Ok(None),
         }
     }
@@ -2735,6 +2756,18 @@ impl Dsv41Model {
             self.seed_mtp_for_slot(slot, 0, start + skip, keep)?;
         }
         Ok(())
+    }
+
+    /// Row `row` of the last head output (`head_out`), widened to f32 exactly: the values `candidates_of` cut its top-k from. A read of
+    /// the buffer, never a second head run; valid until the next forward that runs the head (the DSpark draft round does not).
+    pub fn head_row(&mut self, row: usize) -> Result<Vec<f32>, ModelError> {
+        let layout = head_layout(self.cfg.vocab);
+        let held = self.s.head_out.bytes() / layout.row_bytes();
+        if row >= held {
+            return Err(ModelError::Request(format!("head row {row} of a head output of {held} rows")));
+        }
+        self.stream.sync()?;
+        Ok(crate::full_row::read_row(&self.s.head_out, row, layout)?)
     }
 
     /// The first `rows` rows of the head's f16 output as f32 (the head writes them; see [`Head`]).

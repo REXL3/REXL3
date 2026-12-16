@@ -73,6 +73,8 @@ fn gen_request(first: u32, max_new: usize) -> GenRequest {
         images: vec![],
         cache: true,
         reasoning_budget: None,
+        constraint: Default::default(),
+        penalties: None,
     }
 }
 

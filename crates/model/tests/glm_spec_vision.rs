@@ -194,7 +194,7 @@ fn an_image_prompt_is_drafted_for_and_equals_serial() {
     let Some(model) = load_model_mtp(SLOTS, KV_BLOCKS, MAX_CONTEXT) else { return };
     let mut be = GlmBackend::with_spec(model, SpecConfig::new(SpecMode::Mtp));
     the_predicate_gates_the_drafter(&mut be, &small);
-    let mut e = engine_over(be, admission(), true);
+    let mut e = engine_over(be, gb_sched::Pools::for_tests(admission()), true);
     let samp = [
         greedy(),
         Sampling { temperature: 0.7, top_k: 40, top_p: 0.95, min_p: 0.0, seed: 1 },
@@ -285,7 +285,8 @@ fn image_acceptance_by_depth() {
     let small = Img::load(&oracle, "img_small");
     let Some(model) = load_model_mtp(SLOTS, KV_BLOCKS, MAX_CONTEXT) else { return };
     let eos = model.cfg.eos.clone();
-    let mut e = engine_over(GlmBackend::with_spec(model, SpecConfig::new(SpecMode::Mtp)), admission(), true);
+    let mut e =
+        engine_over(GlmBackend::with_spec(model, SpecConfig::new(SpecMode::Mtp)), gb_sched::Pools::for_tests(admission()), true);
     let req = |draft: bool| Request { stop: eos.clone(), ..small.request(greedy(), 384, draft) };
     set_mode(&mut e, SpecMode::None, 2);
     let serial = run(&mut e, vec![req(false)]);
@@ -370,7 +371,8 @@ fn an_image_prompt_past_the_dense_window_drafts_and_equals_serial() {
     let cap = Img::load(&oracle, "img_cap");
     assert!(cap.ids.len() > 7000, "img_cap is the large prompt");
     let Some(model) = load_model_mtp(SLOTS, KV_BLOCKS, MAX_CONTEXT) else { return };
-    let mut e = engine_over(GlmBackend::with_spec(model, SpecConfig::new(SpecMode::Mtp)), admission(), true);
+    let mut e =
+        engine_over(GlmBackend::with_spec(model, SpecConfig::new(SpecMode::Mtp)), gb_sched::Pools::for_tests(admission()), true);
     set_mode(&mut e, SpecMode::None, 2);
     let serial = run(&mut e, vec![cap.request(greedy(), 40, false)]);
     for (label, mode, depth) in [("MTP K=3", SpecMode::Mtp, 3usize), ("auto", SpecMode::Auto, 2)] {

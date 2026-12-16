@@ -18,9 +18,10 @@
 //!   pack that does not fit, by name), loads it, and starts the single-rank or lockstep TP=2 engine.
 //!
 //! All capabilities are bound and verified (**COMPLETE** serve profile): text generation, vision splicing (`vision::VisionTower`),
-//! NextN (`DSpark`) speculative drafting (`model.rs::propose_mtp` behind `SpecMode::Auto|Mtp`, with draft trees under
-//! `REXL3_DSV41_SPEC_TREE` — see [`tree`]), prefix caching (`Dsv41SnapPool` behind `prefix_caps`), 1M YaRN long-context (`CED`
-//! bounded replay + `P1/P2/P3` candidate kernels), and 100% (`15,360 / 15,360`) resident routed experts on both TP=2 and Single-Rank.
+//! NextN (`DSpark`) speculative drafting (`model.rs::propose_mtp` behind `SpecMode::Auto|Mtp`), prefix caching (`Dsv41SnapPool`
+//! behind `prefix_store`), 1M YaRN long-context (`CED` bounded replay + `P1/P2/P3` candidate kernels), and 100% (`15,360 / 15,360`)
+//! resident routed experts on both TP=2 and Single-Rank. Tree drafting ([`tree`]) is implemented but **refused at boot**: the
+//! `REXL3_DSV41_SPEC_TREE` knob is not exact (see [`engine::refuse_spec_tree`]), so no boot may run it.
 
 pub mod alloc;
 pub mod backend;
@@ -134,6 +135,13 @@ impl ModelFamily for DeepseekV41Family {
 
     fn prefix_cache(&self) -> bool {
         true
+    }
+
+    /// `REXL3_DSV41_SPEC_TREE=1` is refused by name before the pack is scanned: tree drafting on DeepSeek-V4.1 is
+    /// inexact at one sequence and silently divergent across two, so the knob no longer turns anything on
+    /// ([`engine::refuse_spec_tree`] carries the evidence). `0`, empty and unset boot as before.
+    fn refuse_knobs(&self) -> Result<(), ModelError> {
+        engine::refuse_spec_tree()
     }
 
     /// Start the engine: map the pack, plan and admit it, load it through the pipelined loader and wire the backend in

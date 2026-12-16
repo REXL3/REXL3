@@ -49,12 +49,17 @@ fn flash_next_dims(experts: usize) -> MoeDims {
 }
 
 fn synth_layer(dims: MoeDims, bits: usize, seed: u64) -> MoeExperts {
-    let mk = |k, n, tag: u64| -> Vec<LoadedGroup> {
+    synth_layer_widths(dims, bits, bits, seed)
+}
+
+/// A layer whose gate and up are at one width and whose down is at another.
+fn synth_layer_widths(dims: MoeDims, bits_gu: usize, bits_d: usize, seed: u64) -> MoeExperts {
+    let mk = |k, n, bits, tag: u64| -> Vec<LoadedGroup> {
         (0..dims.experts).map(|x| synth_group(k, n, bits, Codebook::Mul1, seed * 1000 + tag * 100_000 + x as u64)).collect()
     };
-    let gate = mk(dims.hidden, dims.inter, 1);
-    let up = mk(dims.hidden, dims.inter, 2);
-    let down = mk(dims.inter, dims.hidden, 3);
+    let gate = mk(dims.hidden, dims.inter, bits_gu, 1);
+    let up = mk(dims.hidden, dims.inter, bits_gu, 2);
+    let down = mk(dims.inter, dims.hidden, bits_d, 3);
     MoeExperts::from_groups(&gate, &up, &down, dims).unwrap()
 }
 
@@ -285,7 +290,7 @@ fn golden_fn_moe_prefill_hashes() {
     eprintln!("wrote {} golden lines to {path}", lines.len());
 }
 
-/// Every width the ring-fed kernels are built for (2, 3 and 4 bits) on two smaller shapes whose chains end at a ring stage's end and
+/// Every width the ring-fed kernels are built for (2 to 8 bits) on two smaller shapes whose chains end at a ring stage's end and
 /// inside one, a tight SwiGLU clamp included.
 #[test]
 fn ring_fed_gemms_equal_per_item_launches_at_every_width_and_chain_length() {
@@ -294,7 +299,7 @@ fn ring_fed_gemms_equal_per_item_launches_at_every_width_and_chain_length() {
     let mut r = Rng(22);
     // (hidden, inter): chains of 8 and 4 k tiles, and of 10 and 6 (a chain that ends inside a ring stage)
     for (hidden, inter, experts, topk) in [(512usize, 256usize, 48usize, 6usize), (640, 384, 40, 5)] {
-        for (bits, limit) in [(2usize, 0.0f32), (3, 0.75), (4, 0.0)] {
+        for (bits, limit) in [(2usize, 0.0f32), (3, 0.75), (4, 0.0), (5, 0.75), (6, 0.0), (7, 0.0), (8, 0.75)] {
             let d = MoeDims { hidden, inter, experts, topk, scale: 1.0, limit };
             let ex = synth_layer(d, bits, 30 + bits as u64);
             assert_eq!((ex.plan_gu, ex.plan_d), ((1, 4), (1, 4)));
@@ -313,8 +318,66 @@ fn ring_fed_gemms_equal_per_item_launches_at_every_width_and_chain_length() {
     }
 }
 
+/// Decode plans that split K: the gate/up sums are then the splits' sums added in split order, each split four chains added in
+/// order. Qwen4-35B-A3B's expert shape (2,048 into 512: four splits for gate/up, one for down) at 4 to 8 bits, the same shape with
+/// gate/up and down at different widths, and smaller shapes with two and eight gate/up splits and a four-split down: bit for bit
+/// against the per-item launches at row counts on both sides of a tile, a group and a slice, for every routing style, clamp included.
+#[test]
+fn ring_fed_gemms_equal_per_item_launches_when_the_decode_plan_splits_k() {
+    gpu!();
+    let st = Stream::new().unwrap();
+    let mut r = Rng(24);
+    let mut compared = 0usize;
+    // (hidden, inter, experts, topk, bits, limit, rows a chunk, the plans' K splits)
+    let shapes: [(usize, usize, usize, usize, &[usize], f32, usize, (usize, usize)); 4] = [
+        (2048, 512, 256, 8, &[4, 5, 6, 7, 8], 0.0, 1100, (4, 1)),
+        (1024, 256, 16, 4, &[3, 8], 0.75, 600, (2, 1)),
+        (4096, 128, 12, 4, &[2, 4], 0.0, 300, (8, 1)),
+        (128, 2048, 12, 4, &[3, 5], 0.75, 300, (1, 4)),
+    ];
+    for (hidden, inter, experts, topk, widths, limit, max_rows, splits) in shapes {
+        for &bits in widths {
+            let d = MoeDims { hidden, inter, experts, topk, scale: 1.0, limit };
+            let ex = synth_layer(d, bits, 50 + bits as u64);
+            assert_eq!((ex.plan_gu.0, ex.plan_d.0), splits, "{hidden}x{inter}");
+            let mut s = PrefillScratch::new(&d, max_rows).unwrap();
+            s.use_parallel_plan(true);
+            assert!(ex.ring_prefill(&s), "{hidden}x{inter} at {bits} bits");
+            for rows in [1usize, 16, 33, 257, max_rows] {
+                for style in STYLES {
+                    let c = case(&mut r, style, rows, &d);
+                    let want = run(&ex, &st, &mut s, &c, false, 0x33);
+                    let got = run(&ex, &st, &mut s, &c, true, 0xcc);
+                    assert_same(&format!("{hidden}x{inter} {bits}-bit {style:?} rows {rows}"), &got, &want, &d, &c.pick);
+                    assert!(got.out.iter().any(|v| *v != 0.0) && got.out.iter().all(|v| v.is_finite()), "degenerate");
+                    compared += got.out.len() + got.y.len();
+                }
+            }
+        }
+    }
+    // gate/up at one width and down at another, on Qwen4-35B-A3B's expert shape
+    let d = MoeDims { hidden: 2048, inter: 512, experts: 256, topk: 8, scale: 1.0, limit: 0.0 };
+    for (bits_gu, bits_d) in [(8usize, 7usize), (6, 5), (5, 4)] {
+        let ex = synth_layer_widths(d, bits_gu, bits_d, 70 + bits_gu as u64);
+        let mut s = PrefillScratch::new(&d, 600).unwrap();
+        s.use_parallel_plan(true);
+        assert!(ex.ring_prefill(&s), "gate/up {bits_gu} bits, down {bits_d} bits");
+        for rows in [33usize, 600] {
+            for style in STYLES {
+                let c = case(&mut r, style, rows, &d);
+                let want = run(&ex, &st, &mut s, &c, false, 0x33);
+                let got = run(&ex, &st, &mut s, &c, true, 0xcc);
+                assert_same(&format!("gate/up {bits_gu}-bit down {bits_d}-bit {style:?} rows {rows}"), &got, &want, &d, &c.pick);
+                compared += got.out.len() + got.y.len();
+            }
+        }
+    }
+    println!("FNPF-BITS split plans: {compared} fp32 values compared, 0 differ");
+}
+
 /// A bank or scratch the ring-fed GEMMs do not take is refused, never launched: the single-block plan (no per-expert offsets in
-/// the scratch), a width outside 2 to 4 bits, a decode plan that splits K.
+/// the scratch) and a codebook other than Mul1. Widths of 5 to 8 bits and decode plans that split K were refused here before the
+/// kernels reproduced them; they are now compared bit for bit above.
 #[test]
 fn unsupported_banks_are_refused() {
     gpu!();
@@ -330,16 +393,14 @@ fn unsupported_banks_are_refused() {
     assert!(ex.run_prefill_ring_f32_wts(&c.x, Dtype::BF16, 40, None, &mut out, &mut s, &st).is_err());
     s.use_parallel_plan(true);
     assert!(ex.ring_prefill(&s));
-    let wide = synth_layer(d, 5, 42);
-    assert!(!wide.ring_prefill(&s), "5 bits keeps the per-item launches");
-    assert!(wide.run_prefill_ring_f32_wts(&c.x, Dtype::BF16, 40, None, &mut out, &mut s, &st).is_err());
-    // a shape whose decode plan splits K (two splits of four warps): another sum order than these kernels reproduce
-    let d2 = MoeDims { hidden: 1024, inter: 256, experts: 16, topk: 4, scale: 1.0, limit: 0.0 };
-    let split = synth_layer(d2, 3, 43);
-    assert_eq!(split.plan_gu.0, 2);
-    let mut s2 = PrefillScratch::new(&d2, 64).unwrap();
-    s2.use_parallel_plan(true);
-    assert!(!split.ring_prefill(&s2), "a split K keeps the per-item launches");
+    // another codebook keeps the per-item launches
+    let mk = |k, n, tag: u64| -> Vec<LoadedGroup> {
+        (0..d.experts).map(|x| synth_group(k, n, 3, Codebook::Inst3, 44_000 + tag * 1000 + x as u64)).collect()
+    };
+    let other =
+        MoeExperts::from_groups(&mk(d.hidden, d.inter, 1), &mk(d.hidden, d.inter, 2), &mk(d.inter, d.hidden, 3), d).unwrap();
+    assert!(!other.ring_prefill(&s), "a codebook other than Mul1 keeps the per-item launches");
+    assert!(other.run_prefill_ring_f32_wts(&c.x, Dtype::BF16, 40, None, &mut out, &mut s, &st).is_err());
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------

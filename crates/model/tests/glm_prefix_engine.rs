@@ -52,7 +52,7 @@ fn engine(model: gb_model::families::glm::model::GlmModel, chunk: usize) -> Eng 
         .with_chunk(chunk)
         .with_prefix_cache(prefix::namespace_of("glm-prefix-engine-test", true), budget)
         .unwrap();
-    engine_over(backend, admission, true).with_prefix_cache(PrefixConfig {
+    engine_over(backend, gb_sched::Pools::for_tests(admission), true).with_prefix_cache(PrefixConfig {
         policy: CutPolicy { min_cut: MIN_CUT, tail: TAIL, ghost_min_gain: 512, min_gap: 64 },
         ghost_blocks: 1 << 12,
         ..Default::default()

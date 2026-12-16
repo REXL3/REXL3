@@ -36,13 +36,15 @@ fn a_listed_pair_passes_the_check_without_the_flag_and_an_unlisted_one_is_refuse
     ck.config = serde_json::json!({"architectures": ["MiniCPMV4_7ForConditionalGeneration"], "synthetic": "e7"});
     let synthetic = Pack { ck };
     let sfp = fingerprint(&synthetic.ck);
+    // a folder with no local validation receipt beside it
+    let nodir = std::env::temp_dir().join(format!("rexl3-no-receipt-{}", std::process::id()));
     assert_eq!(validated_pack(&sfp, None), None);
-    let e = check_packs(&synthetic, None, false).unwrap_err().to_string();
+    let e = check_packs(&nodir, &synthetic, None, false).unwrap_err().to_string();
     assert!(
         e.contains("not one this release was validated on") && e.contains(&sfp) && e.contains("--allow-unvalidated-pack"),
         "{e}"
     );
-    check_packs(&synthetic, None, true).expect("the operator's flag lets an unlisted pack through");
+    check_packs(&nodir, &synthetic, None, true).expect("the operator's flag lets an unlisted pack through");
 
     let Some(target) = env_dir(&["REXL3_MINICPM_DIR"]) else {
         return eprintln!("not run (real packs): REXL3_MINICPM_DIR is not set to a pack");
@@ -59,7 +61,7 @@ fn a_listed_pair_passes_the_check_without_the_flag_and_an_unlisted_one_is_refuse
         )
     });
     let tpack = Pack::open(&target).unwrap();
-    check_packs(&tpack, None, false).unwrap_or_else(|e| panic!("{name}: listed and refused without the flag: {e}"));
+    check_packs(&target, &tpack, None, false).unwrap_or_else(|e| panic!("{name}: listed and refused without the flag: {e}"));
     assert_eq!(validation_line(&tfp, None), format!("validated {name}"));
     eprintln!("target {tfp} is {name}");
 
@@ -67,13 +69,13 @@ fn a_listed_pair_passes_the_check_without_the_flag_and_an_unlisted_one_is_refuse
         let dfp = fp(draft);
         let dpack = Pack::open(draft).unwrap();
         assert_eq!(validated_pack(&tfp, Some(&dfp)), Some(name), "the draft {dfp} is not the listed draft of {name}");
-        check_packs(&tpack, Some(&dpack), false)
+        check_packs(&target, &tpack, Some(&dpack), false)
             .unwrap_or_else(|e| panic!("{name} + draft: listed and refused without the flag: {e}"));
         assert_eq!(validation_line(&tfp, Some(&dfp)), format!("validated {name}"));
         // the pair is the pair: the target with the draft in the target's place, and the draft alone, are not entries
         assert_eq!(validated_pack(&dfp, Some(&tfp)), None);
         assert_eq!(validated_pack(&dfp, None), None);
-        let e = check_packs(&dpack, None, false).unwrap_err().to_string();
+        let e = check_packs(draft, &dpack, None, false).unwrap_err().to_string();
         assert!(e.contains(&dfp), "a draft as the target is refused by its fingerprint: {e}");
         eprintln!("draft  {dfp} completes it");
     } else {
@@ -86,16 +88,16 @@ fn a_listed_pair_passes_the_check_without_the_flag_and_an_unlisted_one_is_refuse
         assert_ne!(ofp, tfp, "REXL3_MINICPM_UNLISTED_DIR is the listed pack itself");
         assert_eq!(validated_pack(&ofp, None), None, "{} is listed after all", other.display());
         let opack = Pack::open(&other).unwrap();
-        let e = check_packs(&opack, None, false).unwrap_err().to_string();
+        let e = check_packs(&other, &opack, None, false).unwrap_err().to_string();
         assert!(e.contains(&ofp) && e.contains("--allow-unvalidated-pack"), "{e}");
-        check_packs(&opack, None, true).unwrap();
+        check_packs(&other, &opack, None, true).unwrap();
         assert_eq!(validation_line(&ofp, None), "validated no (serving needs --allow-unvalidated-pack)");
     }
     if let Some(other) = env_dir(&["REXL3_MINICPM_UNLISTED_DRAFT_DIR"]) {
         let ofp = fp(&other);
         if validated_pack(&tfp, Some(&ofp)).is_none() {
             let opack = Pack::open(&other).unwrap();
-            let e = check_packs(&tpack, Some(&opack), false).unwrap_err().to_string();
+            let e = check_packs(&target, &tpack, Some(&opack), false).unwrap_err().to_string();
             assert!(e.contains(&tfp) && e.contains(&ofp), "the refusal names both fingerprints: {e}");
         }
     }

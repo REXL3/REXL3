@@ -21,18 +21,23 @@ gb-vision = { path = "../vision" }
 # the accept loop (`listen.rs`): the versions axum already brings, with the timer axum::serve does not install
 hyper = { version = "1.11.1", features = ["http1", "server"] }
 hyper-util = { version = "0.1.21", features = ["tokio", "server", "service"] }
-minijinja = { version = "3", features = ["builtins", "json", "serde", "multi_template", "macros", "preserve_order", "loop_controls"] }
+minijinja = { version = "3", features = ["builtins", "json", "serde", "multi_template", "macros", "preserve_order", "loop_controls", "fuel"] }
 minijinja-contrib = { version = "3", features = ["pycompat"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+llguidance = { version = "=1.9.1", default-features = false, features = ["lark"] }
 tokenizers = { version = "0.23.2", default-features = false, features = ["onig"] }
 tokio = { version = "1.53.1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "net"] }
 tokio-stream = "0.1.19"
+# the feature cache's content key (`vision_cache::digest`): the version the workspace already locks
+sha2 = "0.10"
 
 [dev-dependencies]
+# `Engine::new` for the tests; the server itself builds engines with `EngineBuilder`
+gb-engine = { path = "../engine", features = ["testing"] }
 socket2 = "0.6.5"
 base64 = "=0.23.1"
-crc32fast = "=1.5.3"
+crc32fast = "=1.5.6"
 png = "=0.18.1"
 rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 

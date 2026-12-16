@@ -67,6 +67,19 @@ pub trait ChatFormat: Send + Sync {
     /// Whether a reply to this rendered prompt begins inside a reasoning block.
     fn starts_in_reasoning(&self, prompt: &str) -> bool;
 
+    /// The token ids of the chat prompt and what the reply starts in, for a family whose reference encodes a conversation in segments:
+    /// protocol text with control tokens recognized, message data with none, each tokenized on its own (so typed control-token text
+    /// is data, and no merge crosses a segment boundary). `None` (the default): the rendered text is tokenized in one pass.
+    fn encode_chat(
+        &self,
+        _tok: &Tok,
+        _messages: &Value,
+        _kwargs: &Map<String, Value>,
+        _max_bytes: usize,
+    ) -> Option<Result<(Vec<u32>, bool), ApiError>> {
+        None
+    }
+
     /// The text that ends the reasoning block in the reply, when the family declares no [`ReasoningCapabilities`] (the markers of a
     /// declared descriptor win; an inferred descriptor uses this one when the template writes it).
     ///
@@ -95,6 +108,22 @@ pub trait ChatFormat: Send + Sync {
     /// The chat template, for the load-time check of the reasoning capabilities (the variables it reads, its source). `None`: the
     /// format does not expose it, and nothing is checked.
     fn chat_template(&self) -> Option<&ChatTemplate> {
+        None
+    }
+
+    /// Whether the rendered prompt asks the model to reason, for the load-time check of the reasoning capabilities (the probe renders of
+    /// `reasoning_caps::derive`). The default is the prompt ending inside an open reasoning block (`starts_in_reasoning`). A family whose
+    /// model opens its own reasoning block, so no prompt ends inside one, says it from what the prompt asks for.
+    fn prompt_asks_reasoning(&self, rendered: &RenderedChat) -> bool {
+        rendered.starts_in_reasoning
+    }
+
+    /// The reader of this family's reply, for a family whose reply structure (reasoning blocks, answer blocks, tool calls) is carried by
+    /// special tokens, which `skip_special_tokens` removes before any text splitter could see them. When it returns one, the server feeds
+    /// a chat reply's generated token ids to it instead of decoding them and splitting the text at the reasoning markers; its `content`
+    /// still goes through the tool splitter and the stop strings. `/v1/completions` never uses it (a completion is the decoded text).
+    /// `None` (the default): the decoded text is split at the reasoning markers.
+    fn reply_reader(&self, _tok: &Tok, _start: ReplyStart) -> Option<Box<dyn ReplyReader>> {
         None
     }
 
@@ -172,16 +201,37 @@ pub trait ChatFormat: Send + Sync {
     }
 }
 
+/// What a reply starts in and how it is shown, for [`ChatFormat::reply_reader`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReplyStart {
+    /// The prompt ended inside an open reasoning block.
+    pub starts_in_reasoning: bool,
+    /// The request's `skip_special_tokens`.
+    pub skip_special: bool,
+    /// The request offers tools (a tool splitter reads the reader's `content`).
+    pub tools: bool,
+}
+
+/// Reads one reply from its token ids (see [`ChatFormat::reply_reader`]).
+pub trait ReplyReader: Send {
+    /// The next committed tokens of the reply, in order: the reasoning and the content that can be shown now.
+    fn push(&mut self, tok: &Tok, ids: &[u32]) -> crate::reasoning::Split;
+    /// End of the reply: whatever is still held back.
+    fn finish(&mut self, tok: &Tok) -> crate::reasoning::Split;
+    /// The reply's tokens spent reasoning so far, markers included (`usage.completion_tokens_details.reasoning_tokens`).
+    fn reasoning_tokens(&self) -> usize;
+}
+
 /// One encoded image as [`ChatFormat::place_images`] sees it: what the encoder returned.
 pub struct EncodedRef<'a> {
-    /// Placeholder tokens (rows of encoder output).
+    /// Rows of encoder output: one per cell of `merged`.
     pub tokens: usize,
     pub merged: (usize, usize),
     pub features: &'a (dyn std::any::Any + Send + Sync),
 }
 
-/// Where an image sits in the expanded prompt, as the engine's `ImageSpan` wants it: its first token, its length in tokens and the
-/// `merged` grid (`tokens == merged.0 * merged.1`).
+/// Where an image sits in the expanded prompt, as the engine's `ImageSpan` wants it: its first token, its length in tokens (the span the
+/// backend lays out for that grid, `Backend::image_span_tokens`) and the `merged` grid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Placed {
     pub start: usize,

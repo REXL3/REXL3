@@ -16,6 +16,8 @@ struct Fake {
     /// When true, `window_candidates_dv` packs column 0 of `next_cands` (the kernel's gather): the
     /// runtime supports the device gather, so it is always engaged (there is no switch).
     dv: bool,
+    /// How many times the device gather was asked for (every `window_candidates_dv` call, supported or not).
+    dv_calls: usize,
 }
 impl FlashNextRuntime for Fake {
     fn vocab_size(&self) -> usize {
@@ -58,6 +60,7 @@ impl FlashNextRuntime for Fake {
         }))
     }
     fn window_candidates_dv(&mut self, b: &RowBatch, count: usize) -> Result<Option<Candidates>, ModelError> {
+        self.dv_calls += 1;
         if !self.dv {
             return Ok(None);
         }
@@ -132,8 +135,9 @@ fn mtp_depth_grows_with_acceptance_and_is_bounded_by_request() {
         ProposeRequest { slot: 1, tokens: &[3], sampling: &sampling, max: 6 },
         ProposeRequest { slot: 2, tokens: &[3], sampling: &sampling, max: 6 },
     ];
-    assert_eq!(b.propose_batch(&multi), vec![None, None]);
-    assert_eq!(b.m.drafts.len(), 4);
+    // every stream of a round drafts at its own depth: a multi-stream round is no longer refused
+    assert_eq!(b.propose_batch(&multi), vec![Some(vec![7; 4]), Some(vec![7; 4])]);
+    assert_eq!(b.m.drafts, vec![4, 3, 4, 4, 4, 4]);
 }
 
 #[test]
@@ -171,7 +175,7 @@ fn drive_limited<M: FlashNextRuntime>(
 ) -> (Vec<usize>, Option<gb_engine::RowOutput>) {
     let (mut ends, mut done) = (Vec::new(), 0);
     loop {
-        assert!(b.set_prefill_row_limit(limit_at(done)), "Flash-Next supports the row limit");
+        assert!(b.set_prefill_row_limit(limit_at(done)).applied(), "Flash-Next supports the row limit");
         let step = b.prefill_slice(1, prompt, &[], done, 4);
         b.set_prefill_row_limit(None);
         assert!(step.done > done, "no progress at {done}");
@@ -396,6 +400,60 @@ fn device_verify_errors_are_recorded_and_answer_nan_rows() {
     assert!(!e.fatal && e.message.contains("gather failed"));
 }
 
+/// `rows` rows of `count` candidates sorted by (value DESC, id ASC), with strictly decreasing values: column 0 is every row's greedy
+/// winner, and the ids within a row are distinct (7 is coprime with 97).
+fn sorted_table(rows: usize, count: usize) -> Candidates {
+    let mut ids = Vec::with_capacity(rows * count);
+    let mut vals = Vec::with_capacity(rows * count);
+    for r in 0..rows {
+        for j in 0..count {
+            ids.push(((j * 7 + r * 3) % 97) as i32);
+            vals.push(1.0 - j as f32 * 0.01);
+        }
+    }
+    Candidates { rows, count, ids, vals }
+}
+
+/// A constrained greedy request (the engine clears its greedy flag: its rule may refuse the argmax, so the sample is the best ALLOWED
+/// candidate and needs the full table) is served exactly as `step` serves it: every candidate of every row, and the device gather is
+/// never asked for. Without this the window returned the argmax alone and the rule fell back to the lowest-id allowed token.
+#[test]
+fn constrained_greedy_window_is_the_full_table_and_never_asks_the_device_gather() {
+    let c = sorted_table(2, 64);
+    let reqs = [RowRequest { slot: 0, first_position: 10, tokens: vec![1, 2] }];
+    let mut fake = Fake::default();
+    fake.dv = true;
+    fake.next_cands = Some(c.clone());
+    let mut b = FlashNextBackend::with_runtime(fake, 64, 0, true);
+    let outs = b.step_verified(&reqs, 64, &[false]);
+    let mut plain_fake = Fake::default();
+    plain_fake.next_cands = Some(c);
+    let mut plain = FlashNextBackend::with_runtime(plain_fake, 64, 0, true);
+    assert_eq!(outs, plain.step(&reqs, 64), "a window with a clear greedy flag must be exactly step");
+    assert!(outs[0].iter().all(|row| row.ids.len() == 64), "every candidate of every row must come back");
+    assert_eq!(b.m.dv_calls, 0, "the device gather must not be asked for a window that is not all unconstrained greedy");
+}
+
+/// An unconstrained greedy request samples its argmax whatever candidate count its sampler asks for (the default `top_k` 20 asks 28),
+/// so its window stays on the device gather at every count: one candidate per row, the column-0 winner.
+#[test]
+fn unconstrained_greedy_window_keeps_the_device_gather_at_any_candidate_count() {
+    for count in [1usize, 28, 64] {
+        let c = sorted_table(2, count);
+        let reqs = [RowRequest { slot: 0, first_position: 10, tokens: vec![1, 2] }];
+        let mut fake = Fake::default();
+        fake.dv = true;
+        fake.next_cands = Some(c.clone());
+        let mut b = FlashNextBackend::with_runtime(fake, 64, 0, true);
+        let outs = b.step_verified(&reqs, count, &[true]);
+        for (r, row) in outs[0].iter().enumerate() {
+            assert_eq!(row.ids, vec![c.ids[r * count] as u32], "count {count}: the gathered id is the column-0 winner");
+            assert_eq!(row.values, vec![c.vals[r * count]], "count {count}: the gathered value is the column-0 value");
+        }
+        assert_eq!(b.m.dv_calls, 1, "count {count}: the gather is asked once for the window");
+    }
+}
+
 /// A runtime with a DFlash2 draft: slots in `ready` may draft; every ask is recorded with its depth and whether it carried a sampler.
 #[derive(Default)]
 struct FakeDraft {
@@ -617,4 +675,24 @@ fn a_runtime_without_the_readout_does_not_serve_it() {
     b.score_begin(0, true);
     assert!(b.score_slice(0, &[1, 2, 3], 0, &[]).is_err());
     assert!(b.m.calls.is_empty() && b.take_score_records(0).is_none() && b.take_error().is_none());
+}
+
+#[test]
+fn a_pool_budget_holds_no_pages_of_its_own() {
+    use gb_engine::prefix::CacheBudget;
+    let pool = CacheBudget { snapshot_slots: 2, page_blocks: 0, snapshot_bytes: 1 << 20, page_bytes: 1 << 16 };
+    assert!(refuse_own_pages(&pool).is_ok());
+    let region = CacheBudget { page_blocks: 4, ..pool };
+    let e = refuse_own_pages(&region).unwrap_err().to_string();
+    assert!(e.contains("no pages of its own") && e.contains("plan_memory_pool_cached"), "{e}");
+}
+
+#[test]
+fn a_backend_without_a_pool_cache_reports_no_pool_room_and_no_page_count() {
+    // the engine's room step and its page-aware eviction are for a pool-page cache: without one the backend reports neither
+    let b = FlashNextBackend::with_runtime(Fake::default(), 64, 0, true);
+    assert!(b.prefix_store().caps().is_none());
+    assert!(b.prefix_pool_room().is_none());
+    assert!(b.prefix_free_pages().reported().is_none(), "a pool-page cache has no page count of its own (as for GLM)");
+    assert!(Fake::default().kv_pool_room().is_none(), "a runtime without a shared pool reports no room");
 }

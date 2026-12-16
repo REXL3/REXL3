@@ -848,3 +848,85 @@ async fn enable_probes_a_disabled_backend_first() {
     app.probe_round(false).await;
     assert!(ba.routable());
 }
+
+/// A backend as `rexl3-serve --api-key-file` is: the readiness route open, `/metrics` and the API behind a bearer key.
+async fn spawn_keyed_backend(key: &'static str) -> String {
+    fn authorized(headers: &HeaderMap, key: &str) -> bool {
+        headers.get("authorization").and_then(|v| v.to_str().ok()) == Some(format!("Bearer {key}").as_str())
+    }
+    let app = Router::new()
+        .route("/health/ready", get(|| async { axum::Json(serde_json::json!({"status": "ready"})) }))
+        .route(
+            "/metrics",
+            get(move |headers: HeaderMap| async move {
+                if authorized(&headers, key) {
+                    (axum::http::StatusCode::OK, "rexl3_ready 1\n")
+                } else {
+                    (axum::http::StatusCode::UNAUTHORIZED, "")
+                }
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(move |headers: HeaderMap| async move {
+                if authorized(&headers, key) {
+                    (axum::http::StatusCode::OK, "{\"ok\":true}")
+                } else {
+                    (axum::http::StatusCode::UNAUTHORIZED, "{\"error\":{\"code\":\"invalid_api_key\"}}")
+                }
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}")
+}
+
+/// 12. Backends that ask for an API key. Client requests carry the client's own `Authorization` through the router either way.
+/// Without `--backend-api-key-file` the router cannot read a backend's `/metrics` (the backend series are simply absent); with it
+/// the router reads them with the key and asks for the same key on its own `/metrics`.
+#[tokio::test]
+async fn keyed_backends_are_scraped_with_the_key_and_the_routers_metrics_ask_for_it() {
+    const KEY: &str = "test-key-0123456";
+    let backend = spawn_keyed_backend(KEY).await;
+    let c = client();
+    let chat = |router: String, auth: Option<&'static str>| {
+        let mut r = c.post(format!("{router}/v1/chat/completions")).json(&serde_json::json!({"messages": []}));
+        if let Some(a) = auth {
+            r = r.header("authorization", a);
+        }
+        async move { r.send().await.unwrap().status().as_u16() }
+    };
+
+    // a router that does not hold the key: the client's header reaches the backend, the backend's series do not reach the scrape
+    let (plain, _a) = spawn_router(vec![Backend::new(backend.clone())], Config::default()).await;
+    assert_eq!(chat(plain.clone(), Some("Bearer test-key-0123456")).await, 200);
+    assert_eq!(chat(plain.clone(), None).await, 401, "the backend's refusal is passed through");
+    let scrape = c.get(format!("{plain}/metrics")).send().await.unwrap();
+    assert_eq!(scrape.status(), 200);
+    let text = scrape.text().await.unwrap();
+    assert!(text.contains("rexl3_router_") && !text.contains("rexl3_router_rexl3_ready"), "{text}");
+
+    // a router that holds it
+    let cfg = Config { backend_api_key: Some(crate::app::BackendKey::new(KEY).unwrap()), ..Config::default() };
+    let (keyed, _b) = spawn_router(vec![Backend::new(backend.clone())], cfg).await;
+    assert_eq!(chat(keyed.clone(), Some("Bearer test-key-0123456")).await, 200);
+    assert_eq!(chat(keyed.clone(), None).await, 401, "the router does not add the key to a client's request");
+    for (auth, scope) in [(None, ""), (None, "?scope=router"), (Some("Bearer test-key-012345X"), ""), (Some("Basic x"), "")] {
+        let mut r = c.get(format!("{keyed}/metrics{scope}"));
+        if let Some(a) = auth {
+            r = r.header("authorization", a);
+        }
+        let resp = r.send().await.unwrap();
+        assert_eq!(resp.status(), 401, "{auth:?} {scope}");
+        assert_eq!(resp.headers().get("www-authenticate").unwrap(), "Bearer");
+        assert!(!resp.text().await.unwrap().contains(KEY));
+    }
+    let resp = c.get(format!("{keyed}/metrics")).header("authorization", format!("Bearer {KEY}")).send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+    let text = resp.text().await.unwrap();
+    assert!(text.contains("rexl3_router_rexl3_ready") && !text.contains(KEY), "the backend's series, read with the key: {text}");
+    // the health routes of the router stay open
+    assert_eq!(c.get(format!("{keyed}/health/live")).send().await.unwrap().status(), 200);
+    assert_eq!(format!("{:?}", crate::app::BackendKey::new(KEY).unwrap()), "BackendKey(..)");
+}

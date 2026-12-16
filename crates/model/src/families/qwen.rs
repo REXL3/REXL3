@@ -106,6 +106,12 @@ impl ModelFamily for QwenFamily {
         true
     }
 
+    /// `--prefix-cache pool` for the dense member (`serve::build_engine`), and for the Qwen3.5-MoE pack this family hands to the minicpm
+    /// engine: the cache keeps its entries in the KV pool's idle pages and plans no pages of its own, at any slot count.
+    fn prefix_cache_in_pool(&self) -> bool {
+        true
+    }
+
     fn build(&self, plan: FamilyPlan, ctx: &BuildCtx<'_>) -> Result<Box<dyn ServeEngine>, ModelError> {
         if !plan.missing_components().is_empty() {
             return Err(plan.not_built("Qwen3.5 engine"));

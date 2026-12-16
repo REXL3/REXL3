@@ -9,6 +9,15 @@ use gb_engine::{Backend, RowOutput, RowRequest, TreeRequest};
 struct Plain(MockBackend);
 
 impl Backend for Plain {
+    gb_engine::plain_hooks!(
+        set_prefill_row_limit,
+        step_budget,
+        graph_counters,
+        take_error,
+        prefix_store,
+        prefix_free_pages,
+        full_row
+    );
     fn vocab_size(&self) -> usize {
         self.0.vocab_size()
     }

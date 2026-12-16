@@ -202,6 +202,37 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## SAGE-EXL3 (`crates/sage`, `crates/quant/src/advanced/eval.rs`)
+
+MIT License, Copyright (c) 2026 Victor Angel Cruz. `crates/quant/src/advanced/eval.rs` and `crates/sage/src/sage_recipe.rs` carry
+this notice in their headers. The rest of `crates/sage` re-expresses the toolkit's formulas and file layouts in Rust.
+
+### SAGE-EXL3 license text
+
+```
+MIT License
+
+Copyright (c) 2026 Victor Angel Cruz
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
 ## Image preprocessing (`crates/vision`)
 
 - The preprocessing pipeline (convert to RGB over white, `qwen2_smart_resize`, float32 normalization and the block-major patch
@@ -361,6 +392,8 @@ POSSIBILITY OF SUCH DAMAGE.
 
 The binaries link crates from crates.io, each under its own licence (the licence ids named by the manifests of the linked crates: MIT, Apache-2.0, Unicode-3.0, ISC, Zlib, Unlicense, BSD-3-Clause, 0BSD, BSD-2-Clause, BSL-1.0, CDLA-Permissive-2.0). Their licence and notice files, verbatim from the checksum-verified package archive of every package in `Cargo.lock`, are in `sbom/DEPENDENCY_NOTICES.md`; the inventory (version, SPDX expression, archive sha256) is `sbom/cargo.cdx.json`. A distributed binary or image carries `sbom/DEPENDENCY_NOTICES.md` with it. `tools/dependency_notices.py` regenerates both from `Cargo.lock`, and CI checks that the committed copies match.
 
+Structured output (`response_format`, `crates/server/src/structured.rs`) uses the `llguidance` and `toktrie` crates (Microsoft, MIT, https://github.com/guidance-ai/llguidance) as unmodified dependencies, with the `lark` feature only; their licence text is in `sbom/DEPENDENCY_NOTICES.md` with the other crates.
+
 ## Not code sources
 
 Atlas (AGPL-3.0) and TabbyAPI (AGPL-3.0) are used only as design references and numeric comparisons. No code
@@ -368,9 +401,46 @@ from either is included, and none may be copied here: the porting rule in `docs/
 
 ## Model weights
 
-Not included. Their licenses are separate from this repository's:
+Not included. Model packs keep their own licences, separate from this repository's. Each runtime's `model.lock.json`
+(`runtimes/<family>/<model>/model.lock.json`) records its packs, their pinned revisions and the licence each pack's
+repository states.
 
-- `r0b0tlab/Qwen3.8-27B-EXL3-4.00bpw` and the Qwen3.8 quantized drafts: Apache-2.0 per their model cards.
+Other packs that tests and development records name, which no release serves:
+
 - `r0b0tlab/GLM-5.3-Flash-EXL3-2.25bpw-sm121`: MIT per its model card.
 - MiMo-V2.6-Flash-RL EXL3: MIT per its model card, marked work in progress.
+
+## Code ported from a model repository
+
 - Blackfrost MiMo derisk overlay (`exllamav3/blackfrost_derisk.py` and `derisk/` of `vcruz305/MiMo-V2.6-Flash-MOPD-DERISKED-EXL3-2.20bpw`): MIT. The intervention semantics (orthonormalize-once, the rank-one down-projection operator, the load-time switch) are ported from it; see `docs/INTERVENTIONS.md`.
+
+## Model-derived test data
+
+Some test fixtures are excerpts of, or lists derived from, the configuration files and tensor headers of a model repository. They contain no
+weights. They keep the licence of the model they come from, not this repository's.
+
+- `crates/quant/testdata/hy_v4_flash/` (`config_excerpt.json`, `source_inventory.tsv`, `authors_kept_modules.tsv`): derived from
+  `tencent/Hy4-flash` at revision `d88c9dfd96ba4f2e6b92adba0b8e8f1c8696f959` and `tencent/Hy4-flash-FP8` at revision
+  `003107fa248f5892064ab1c43af0a7003dd68c9b`, both under the Tencent Hy License, Version 1.0
+  (<https://huggingface.co/tencent/Hy4-flash/blob/main/LICENSE>), which adds commercial terms for large model-as-a-service businesses. The
+  licence text is reproduced verbatim in `crates/quant/testdata/hy_v4_flash/LICENSE.tencent-hy-1.0.txt`, and
+  `crates/quant/testdata/hy_v4_flash/NOTICE.md` states for each file where it comes from and what was changed.
+
+## Dev evals: datasets and graders (not included)
+
+`evals/dev/` (docs/DEV_EVALS.md) commits only item ids, parts, content sha256 and, per dataset, the source, revision, file sha256 and
+licence (`evals/dev/rexl3_dev_evals/data/pool_v1.json`). No third-party item text is included: `evals/dev/dev_evals.py fetch` downloads
+it from the pinned sources and verifies it. The graders are used as shipped, never copied or ported, and are not included.
+
+| Dataset | Pinned source | Licence |
+|---|---|---|
+| MATH-500, levels 4-5 | `HuggingFaceH4/MATH-500@6e4ed1a2a79af7d8630a6b768ec859cb5af4d3be` | MIT upstream (openai/prm800k `math_splits`; problems from hendrycks/math, MIT). The HF dataset card states no licence. |
+| IFEval | `google/IFEval@966cd89545d6b6acfd7638bc708b98261ca58e84` | Apache-2.0 |
+| HumanEval+ | `evalplus/humanevalplus_release@v0.1.10` | Apache-2.0; derived from openai/human-eval (MIT) |
+| MBPP+ | `evalplus/mbppplus_release@v0.2.0` | Apache-2.0; derived from MBPP (Austin et al. 2021, "Program Synthesis with Large Language Models"), dataset card CC-BY-4.0 |
+| BFCL v4 multiple / parallel / parallel_multiple, a fixed hash sample of 20 each | `bfcl-eval==2025.12.17` package data | Apache-2.0 (ShishirPatil/gorilla) |
+
+Graders run as shipped in their own environments: `math-verify==0.9.0` (Hugging Face, Apache-2.0), the IFEval rules of
+`lm-eval==0.4.13` (EleutherAI lm-evaluation-harness, Apache-2.0; the rules are Google's IFEval code, Apache-2.0), `evalplus==0.3.1`
+(Apache-2.0, run inside a network-less container) and `bfcl-eval==2025.12.17` (Apache-2.0). The 29 tool-call cases, the dev-same prompts
+and the long-context filler are the project owner's own text (not third-party).

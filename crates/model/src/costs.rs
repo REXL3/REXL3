@@ -200,10 +200,17 @@ pub fn prefill_policy_from_env(default: PrefillPolicy) -> Result<PrefillPolicy, 
     parse_prefill_policy(std::env::var("REXL3_PREFILL_BURST").ok().as_deref(), default)
 }
 
-/// The prefill policy the Qwen engine runs with: its own default (the measured burst policy, which its backend's batched short-prompt prefill
-/// is built for) unless `REXL3_PREFILL_BURST` says otherwise. Another family's engine does not call this and keeps one slice a step.
-pub fn qwen_prefill_policy() -> Result<PrefillPolicy, ModelError> {
+/// The burst prefill policy for an engine that asks for it: `PrefillPolicy::BATCHED_SHORT`, unless `REXL3_PREFILL_BURST` says otherwise.
+/// Family-agnostic: a family's engine builder opts in by passing this to `Engine::with_prefill_policy`. Nothing else changes. `Engine::new`
+/// keeps `Serial` (one slice a step), so an engine that does not ask keeps its schedule, and a family with its own burst setting (Nemotron)
+/// keeps that. Today only the Qwen serve path (`serve::build_engine`) asks.
+pub fn family_prefill_policy() -> Result<PrefillPolicy, ModelError> {
     prefill_policy_from_env(PrefillPolicy::BATCHED_SHORT)
+}
+
+/// [`family_prefill_policy`] under the name the Qwen serve path has always called it by (`serve::build_engine`).
+pub fn qwen_prefill_policy() -> Result<PrefillPolicy, ModelError> {
+    family_prefill_policy()
 }
 
 fn parse_prefill_policy(value: Option<&str>, default: PrefillPolicy) -> Result<PrefillPolicy, ModelError> {
@@ -368,6 +375,15 @@ mod tests {
             assert_eq!(qwen_prefill_policy().unwrap(), PrefillPolicy::Burst { div: 2, cap: 16 });
         }
         assert_ne!(PrefillPolicy::default(), PrefillPolicy::BATCHED_SHORT);
+    }
+
+    #[test]
+    fn family_prefill_policy_is_the_burst_policy_unless_the_switch_says_otherwise() {
+        // the switch is read from the environment, so the default is only checked when it is unset (as in CI)
+        if std::env::var_os("REXL3_PREFILL_BURST").is_none() {
+            assert_eq!(family_prefill_policy().unwrap(), PrefillPolicy::BATCHED_SHORT);
+            assert_eq!(qwen_prefill_policy().unwrap(), family_prefill_policy().unwrap());
+        }
     }
 
     #[test]

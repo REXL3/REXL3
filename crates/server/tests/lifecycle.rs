@@ -367,6 +367,14 @@ fn engine_metrics_gauges_return_to_zero() {
     for _ in 0..3 {
         assert_eq!(http(s.port, "POST", "/v1/chat/completions", Some(&chat_body(json!({})))).0, 200);
     }
+    // a reply can reach the client before its sequence is retired: wait for the gauges to settle, then read them once
+    let settled = |s: &common::Server| {
+        let met = http(s.port, "GET", "/metrics", None).1;
+        ["rexl3_queue_depth 0", "rexl3_prefilling_sequences 0", "rexl3_active_sequences 0"]
+            .iter()
+            .all(|want| met.lines().any(|l| l == *want))
+    };
+    s.wait(5 * SEC, "the sequence gauges to return to zero", settled);
     let (_, met) = http(s.port, "GET", "/metrics", None);
     for want in [
         "rexl3_queue_depth 0",

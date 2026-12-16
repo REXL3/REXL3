@@ -24,6 +24,15 @@ pub const MAX_CANDIDATES: u64 = 64;
 /// attention decode partials (774 MiB at a 64-row window and 262,144 tokens), the QSA score slab and attention partials, the GDN
 /// prefill workspace and the MoE workspaces. The tests check the modelled part stays inside it.
 pub const ACTIVATION_RESERVE: u64 = 5 << 30;
+/// Rows of the HCX pre-mix pass that sizes its scratch (`QFN_MAXW` in `crates/cuda/csrc/hcx.cu`). The engine allocates this
+/// 16-row scratch on every part; only the pass width the device runs differs (8 rows on parts with 100 or more SMs).
+pub const HCX_PASS_ROWS: u64 = 16;
+
+/// HCX pre-mix scratch bytes for `rows` rows: fp32 `P` of `[rows][rank + ninj][hc]` and `ss` of `[rows][hc]`, the sizing
+/// `gb_hcx_scratch_bytes` gives (`crates/cuda/src/hcx.rs`; `crates/cuda/tests/hcx_perf.rs` pins the CUDA side).
+pub fn hcx_scratch_bytes(rows: u64, hc: u64, rank: u64, ninj: u64) -> u64 {
+    (rows * (rank + ninj) * hc + rows * hc) * 4
+}
 
 pub struct FlashNextMemory<'a> {
     pub cfg: &'a FlashNextConfig,
@@ -58,7 +67,7 @@ impl FlashNextMemory<'_> {
             + 2 * k1 * 4 // picks and weights (routed + shared)
             + k1 * inter * 2 // expert activations
             + 3 * inter * 2 + h * 2 + 2; // shared expert gate, up, product, output and its gate scalar
-        let ple = (c.ngram_size as u64 - 1) * c.heads_per_ngram as u64 * ple_words_per_row() * 2 // gathered table rows
+        let ple = (c.ngram_size as u64 - 1) * c.heads_per_ngram as u64 * ple_words_per_row(c) * 2 // gathered table rows
             + c.ple_embed_dim as u64 * 2 // n-gram embedding
             + hc * h * 2 // key projection
             + h * 2 // value projection
@@ -78,18 +87,24 @@ impl FlashNextMemory<'_> {
     }
 
     /// Buffers that do not scale with the step's rows: the window's logits (bf16) and top-k candidates, the per-slot sequence
-    /// arrays, and the QSA score slab (the widest of a window and a prefill slab, over the whole context).
+    /// arrays, the QSA score slab (the widest of a window and a prefill slab, over the whole context), and the HCX pre-mix
+    /// scratch of the decode state, sized for its 16-row pass.
     pub fn fixed_bytes(&self) -> u64 {
         let w = WINDOW_ROWS as u64;
         let slots_arrays = 3 * 4 * 64; // sequence starts, slots and keep counts for up to 64 sequences
         let nb = (self.opts.max_context as u64).div_ceil(self.cfg.indexer_compress_ratio as u64);
-        w * self.cfg.vocab as u64 * 2 + 2 * w * MAX_CANDIDATES * 4 + slots_arrays + QSA_SLAB.max(w) * nb * 4
+        let hc = self.cfg.hc_streams as u64;
+        // the pre-mix's inject columns equal its streams (`hcx::scratch_bytes(hc, rank)` passes `ninj = hc`)
+        let hcx = hcx_scratch_bytes(HCX_PASS_ROWS, hc, self.cfg.hc_lowrank as u64, hc);
+        w * self.cfg.vocab as u64 * 2 + 2 * w * MAX_CANDIDATES * 4 + slots_arrays + QSA_SLAB.max(w) * nb * 4 + hcx
     }
 }
 
-/// u16 words of one packed n-gram table row (an fp16 scale and 160 K-bit codes; the shipped table is K = 5).
-fn ple_words_per_row() -> u64 {
-    1 + 160 * 5 / 16
+/// u16 words of one packed n-gram table row (an fp16 scale and one K-bit code per element, 160 on Flash-Next; the shipped table is
+/// K = 5).
+fn ple_words_per_row(c: &FlashNextConfig) -> u64 {
+    let heads = (c.ngram_size.saturating_sub(1) * c.heads_per_ngram).max(1);
+    (1 + (c.ple_embed_dim / heads) * 5 / 16) as u64
 }
 
 fn topk_blocks(c: &FlashNextConfig) -> u64 {
@@ -209,10 +224,24 @@ mod tests {
             + (40_960 + 20_480 + 5_120 + 20_480 + 5_120);
         assert_eq!(m.scratch_bytes_per_row(), per_row);
         // a 4,096-row prefill chunk at 262,144 tokens: rows x per row + 64-row logits and candidates + sequence arrays + the score
-        // slab (256 rows x 65,536 blocks x 4 B = 64 MiB)
+        // slab (256 rows x 65,536 blocks x 4 B = 64 MiB) + the HCX pre-mix scratch at 16 rows (83,200 B)
         let o = MemoryOptions { prefill_rows: 4096, max_context: 262_144, ..opts() };
         let p = memory_profile(&c, &o).unwrap();
-        assert_eq!(p.scratch_bytes(), 4096 * per_row + 64 * 248_320 * 2 + 2 * 64 * 64 * 4 + 768 + 256 * 65_536 * 4);
+        assert_eq!(p.scratch_bytes(), 4096 * per_row + 64 * 248_320 * 2 + 2 * 64 * 64 * 4 + 768 + 256 * 65_536 * 4 + 83_200);
+    }
+
+    #[test]
+    fn the_hcx_pre_mix_scratch_is_priced_at_sixteen_rows_once_per_decode_state() {
+        let c = real();
+        let m = FlashNextMemory { cfg: &c, opts: opts() };
+        // 16 rows x (rank 320 + 4 inject columns) x 4 streams x 4 B for P, plus 16 x 4 x 4 B for ss: 83,200 B
+        assert_eq!(hcx_scratch_bytes(HCX_PASS_ROWS, 4, 320, 4), 83_200);
+        // the 8-row sizing it replaced came to 41,600 B: the growth the plan now itemizes
+        assert_eq!(hcx_scratch_bytes(16, 4, 320, 4) - hcx_scratch_bytes(8, 4, 320, 4), 41_600);
+        // one per decode state, in the fixed part: the logits, candidates, sequence arrays and QSA slab are the rest
+        let nb = (opts().max_context as u64).div_ceil(c.indexer_compress_ratio as u64);
+        let rest = 64 * c.vocab as u64 * 2 + 2 * 64 * MAX_CANDIDATES * 4 + 3 * 4 * 64 + QSA_SLAB.max(64) * nb * 4;
+        assert_eq!(m.fixed_bytes(), rest + 83_200);
     }
 
     #[test]

@@ -150,6 +150,15 @@ struct TotalLog {
 }
 
 impl Backend for TotalLog {
+    gb_engine::plain_hooks!(
+        set_prefill_row_limit,
+        step_budget,
+        graph_counters,
+        take_error,
+        prefix_store,
+        prefix_free_pages,
+        full_row
+    );
     fn vocab_size(&self) -> usize {
         self.inner.vocab_size()
     }
@@ -324,6 +333,15 @@ impl Broken {
 }
 
 impl Backend for Broken {
+    gb_engine::plain_hooks!(
+        set_prefill_row_limit,
+        step_budget,
+        graph_counters,
+        take_error,
+        prefix_store,
+        prefix_free_pages,
+        full_row
+    );
     fn vocab_size(&self) -> usize {
         self.inner.vocab_size()
     }
@@ -496,6 +514,15 @@ struct Native {
 }
 
 impl Backend for Native {
+    gb_engine::plain_hooks!(
+        set_prefill_row_limit,
+        step_budget,
+        graph_counters,
+        take_error,
+        prefix_store,
+        prefix_free_pages,
+        full_row
+    );
     fn vocab_size(&self) -> usize {
         self.inner.vocab_size()
     }

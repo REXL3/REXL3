@@ -57,8 +57,12 @@ A fix ships as a new release that carries a new version of each affected runtime
 - **One trust domain.** Everyone who can use a server shares its prefix cache and its capacity. A client can learn that a prompt
   prefix was served before (`cached_tokens`, or the timing) and can occupy every slot. Do not share one server between people who
   must not learn that about each other.
-- **Two-node groups.** The link between the two nodes carries every prompt as token ids, unencrypted and without authentication
-  of the peer. Keep it on a dedicated or firewalled network ([operator security notes](docs/SECURITY_NOTES.md)).
+- **Two-node groups.** The link between the two nodes carries every prompt as token ids, unencrypted. From v0.1.4 the leader
+  sends nothing to a connection on the group port until it has identified itself as a rank, and a group started by the launcher
+  also proves a per-launch group key at that rendezvous (HMAC-SHA256 over fresh nonces from both sides), so a process without
+  the key cannot join. Ranks started by hand run without a key, and the frames after the rendezvous are neither encrypted nor
+  authenticated. Releases before v0.1.4 do not authenticate the peer. Keep the link on a dedicated or firewalled network
+  ([operator security notes](docs/SECURITY_NOTES.md)).
 - **Request handling.** The request parser, tokenizer, chat-template renderer, image decoders and scheduler handle input from any
   client that reaches the port. Most of that code is safe Rust under `#![forbid(unsafe_code)]`. Three parts are not: the
   tokenizer's fast path, a vendored C and assembly library (`crates/server/csrc/toks`, called from

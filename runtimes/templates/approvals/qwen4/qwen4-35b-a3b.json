@@ -1,0 +1,25 @@
+{
+  "approvals": {
+    "qwen4/qwen4-35b-a3b/v1": {
+      "approval_sha256": "071e0454ce06ce2dcc53894ae2ad78eceaf402f470047c045eaf184e2c79b4c9",
+      "approve_tag": "engine-v0.1.4-5dc1d10c",
+      "binary_sha256": "bdb996b35d452cac1fe5e51f90163bd67c67526389467e30e4b5c8a7a4033de2",
+      "profiles": {
+        "qwen4-35b-a3b-single-262k": {
+          "receipt": {
+            "sha256": "c68518c2883affc82047dec9dc036e29758e4e4f9781a33300faefc9ecb8a9d7"
+          }
+        },
+        "qwen4-35b-a3b-single-262k-mtp": {
+          "receipt": {
+            "sha256": "3f9899e91a2a3905475f161baddedfd46d56ded53f880340b56e1d5160898adb"
+          }
+        }
+      },
+      "runtime_id": "qwen4-35b-a3b-sage-rexl3-5.89",
+      "source_commit": "5dc1d10c4cee1364e7a5d69066777a7d1f6afd0e",
+      "source_tree": "1e8616d08295c114fd486927b720095d88406482"
+    }
+  },
+  "schema": "rexl3.approval-registry.v1"
+}

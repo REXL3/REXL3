@@ -1,0 +1,17 @@
+{
+  "schema": "rexl3.sampling-defaults.v1",
+  "source": {
+    "repo": "openbmb/MiniCPM-V-4.7-35B-A3B",
+    "revision": "98e79ba972b586ac6146d3505771ce1467e199ba",
+    "quote": "We recommend using the following set of sampling parameters for generation in instruct mode: `temperature=0.7`, `top_p=0.95`, `top_k=100`, `min_p=0.0`, `presence_penalty=0`, `repetition_penalty=1.03`. (The card states no thinking-mode set.)"
+  },
+  "thinking": {},
+  "non_thinking": {
+    "temperature": 0.7,
+    "top_p": 0.95,
+    "top_k": 100,
+    "min_p": 0.0,
+    "presence_penalty": 0.0,
+    "repetition_penalty": 1.03
+  }
+}

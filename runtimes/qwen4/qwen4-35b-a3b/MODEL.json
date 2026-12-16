@@ -1,0 +1,17 @@
+{
+  "architectures": [
+    "Qwen4MoeForConditionalGeneration"
+  ],
+  "display_name": "Qwen4-35B-A3B",
+  "engine_family": "qwen4_moe",
+  "family": "qwen4",
+  "model": "qwen4-35b-a3b",
+  "pack": {
+    "bits": "5.89",
+    "format": "exl3",
+    "target_repo": "r0b0tlab/Qwen4-35B-A3B-EXL3-5.89bpw-SAGE-REXL3",
+    "target_revision": "45369ceca7638c7ebb7e40c6642cb63e6ad2ad7d"
+  },
+  "runtime_id": "qwen4-35b-a3b-sage-rexl3-5.89",
+  "schema": "rexl3.prod-model.v1"
+}

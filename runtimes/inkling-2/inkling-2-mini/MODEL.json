@@ -1,0 +1,17 @@
+{
+  "architectures": [
+    "Inkling2LoopForConditionalGeneration"
+  ],
+  "display_name": "Inkling-2-Mini",
+  "engine_family": "inkling2_loop",
+  "family": "inkling-2",
+  "model": "inkling-2-mini",
+  "pack": {
+    "bits": "4.23",
+    "format": "exl3",
+    "target_repo": "REXL3/Inkling-2-Mini-EXL3-4.23bpw-SAGE-REXL3",
+    "target_revision": "852fd50d1a8449fa89554f1dde4c2d0583234493"
+  },
+  "runtime_id": "inkling2-mini-sage-4.23",
+  "schema": "rexl3.prod-model.v1"
+}

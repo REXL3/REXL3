@@ -7,11 +7,11 @@
   "family": "qwen3.8",
   "model": "qwen3.8-flash-next",
   "pack": {
-    "bits": "3.05",
+    "bits": "3.67",
     "format": "exl3",
-    "target_repo": "turboderp/Qwen3.8-Flash-Next-exl3",
-    "target_revision": "69e33439ae950f17bcbe95c98f117d80f759ab6d"
+    "target_repo": "r0b0tlab/Qwen3.8-Flash-Next-EXL3-3.67bpw-SAGE-REXL3",
+    "target_revision": "8bb1b4d966de862ef52c783e42b35a97c74b51eb"
   },
-  "runtime_id": "qwen38-flash-next-exl3-3.05",
+  "runtime_id": "qwen38-flash-next-sage-rexl3-3.67",
   "schema": "rexl3.prod-model.v1"
 }

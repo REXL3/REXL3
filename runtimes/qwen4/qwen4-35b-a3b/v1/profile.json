@@ -1,0 +1,144 @@
+{
+  "configuration_state": "frozen",
+  "default_profile": "qwen4-35b-a3b-single-262k-mtp",
+  "profiles": {
+    "qwen4-35b-a3b-single-262k": {
+      "argv": [
+        "--model",
+        "@MODEL_DIR@",
+        "--draft",
+        "@DRAFT_DIR@",
+        "--max-model-len",
+        "262144",
+        "--spec",
+        "auto",
+        "--prefix-cache",
+        "on",
+        "--no-vision",
+        "--default-reasoning-effort",
+        "high",
+        "--served-model-name",
+        "default",
+        "--slots",
+        "16",
+        "--queue-timeout",
+        "1500",
+        "--host",
+        "@HTTP_HOST@",
+        "--port",
+        "@HTTP_PORT@",
+        "--sampling-defaults",
+        "@BUNDLE_DIR@/config/sampling_defaults.json"
+      ],
+      "capabilities": {
+        "audio": false,
+        "images": false,
+        "json_schema": true,
+        "prefix_cache": true,
+        "reasoning": true,
+        "sse": true,
+        "text": true,
+        "tools": true,
+        "video": false
+      },
+      "env": {},
+      "files": {
+        "config/sampling_defaults.json": "38802f7f568600aab31fd216bdec4b1ab607b68d7ac2be329783be1e96367a2e"
+      },
+      "http_host": "127.0.0.1",
+      "http_port": 8965,
+      "kind": "single",
+      "readiness_timeout_s": 600,
+      "site_fields": [
+        "http_host",
+        "http_port"
+      ],
+      "smoke_request": {
+        "max_tokens": 2048,
+        "messages": [
+          {
+            "content": "Reply with the single word: ready",
+            "role": "user"
+          }
+        ],
+        "model": "default"
+      }
+    },
+    "qwen4-35b-a3b-single-262k-mtp": {
+      "argv": [
+        "--model",
+        "@MODEL_DIR@",
+        "--max-model-len",
+        "262144",
+        "--spec",
+        "mtp",
+        "--prefix-cache",
+        "on",
+        "--no-vision",
+        "--default-reasoning-effort",
+        "high",
+        "--served-model-name",
+        "default",
+        "--slots",
+        "16",
+        "--queue-timeout",
+        "1500",
+        "--host",
+        "@HTTP_HOST@",
+        "--port",
+        "@HTTP_PORT@",
+        "--sampling-defaults",
+        "@BUNDLE_DIR@/config/sampling_defaults.json"
+      ],
+      "capabilities": {
+        "audio": false,
+        "images": false,
+        "json_schema": true,
+        "prefix_cache": true,
+        "reasoning": true,
+        "sse": true,
+        "text": true,
+        "tools": true,
+        "video": false
+      },
+      "env": {},
+      "files": {
+        "config/sampling_defaults.json": "38802f7f568600aab31fd216bdec4b1ab607b68d7ac2be329783be1e96367a2e"
+      },
+      "http_host": "127.0.0.1",
+      "http_port": 8965,
+      "kind": "single",
+      "readiness_timeout_s": 600,
+      "runtime_id": "qwen4-35b-a3b-mtp-sage-rexl3-5.89",
+      "site_fields": [
+        "http_host",
+        "http_port",
+        "model_dir"
+      ],
+      "smoke_request": {
+        "max_tokens": 2048,
+        "messages": [
+          {
+            "content": "Reply with the single word: ready",
+            "role": "user"
+          }
+        ],
+        "model": "default"
+      }
+    }
+  },
+  "qualification": {
+    "evidence": [],
+    "state": "unverified"
+  },
+  "runtime_id": "qwen4-35b-a3b-sage-rexl3-5.89",
+  "schema": "rexl3.runtime-profile.v1",
+  "source": {
+    "commit": "d8e63c30508c8adbfd830b45d01c7e577963aa7a",
+    "path": "docs/QWEN4_35B_A3B.md",
+    "repository": "REXL3/REXL3-dev",
+    "sha256": "35fcb76f22897d39bc9e10f75e9e78cc1a773dbb49e2076fa308405adbba3561"
+  },
+  "state": "final",
+  "target_repo": "r0b0tlab/Qwen4-35B-A3B-EXL3-5.89bpw-SAGE-REXL3"
+}

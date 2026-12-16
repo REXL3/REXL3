@@ -4,14 +4,27 @@
 
 prints the optional `engine.source_archives` block for the models the manifest lists: one shared
 engine corresponding-source archive per distinct sealed digest (docs/RELEASING.md). Read-only.
+
+    python3 tools/release_manifest.py --repo-root PATH --version vX.Y.Z --runtime-assets-dir DIR
+
+packs every regular file in DIR (the release's per-model approval, bundle and wrapper-source assets)
+into the deterministic unified `rexl3-runtimes-<version>.tar.gz` in DIR and prints the matching
+`runtime_assets` block. The archive bytes depend only on the member names and their contents, so the
+same assets always give the same sha256 (docs/RELEASING.md).
 """
 from __future__ import annotations
 
 import argparse
+import gzip
+import hashlib
+import io
 import json
+import os
 from pathlib import Path
 import re
 import sys
+import tarfile
+import zlib
 
 try:
     from . import release_evidence as e
@@ -46,9 +59,23 @@ SOURCE_ARCHIVE_NAME = re.compile(r'rexl3-engine-source-[0-9]+\.[0-9]+\.[0-9]+-[0
 # download. A manifest without the key publishes one evidence archive per model (v0.1.0 to v0.1.2).
 EVIDENCE_ASSETS = 'evidence_assets'
 EVIDENCE_ON_DEV_RELEASE = 'dev-release'
+# Optional top-level `runtime_assets`: one deterministic archive carrying every model's sealed
+# approval, runtime bundle and wrapper corresponding source ({"archive", "sha256", "bytes"}). A
+# manifest that carries it publishes that one asset in place of the 3 per-model files, so the release
+# keeps a fixed asset count however many models it lists. A manifest without the key publishes the
+# per-model assets (v0.1.0 to v0.1.4) and is unchanged.
+RUNTIME_ASSETS = 'runtime_assets'
+RUNTIME_ASSET_KEYS = frozenset(('archive', 'sha256', 'bytes'))
+# Hard ceiling on the unified runtime archive size (aligned with tools/rexl3-install.sh).
+MAX_RUNTIMES_ARCHIVE_BYTES = 256 * 1024 * 1024
+# The archive name is bound to the manifest version: rexl3-runtimes-v<X.Y.Z>.tar.gz.
+RUNTIME_ASSETS_NAME = re.compile(r'rexl3-runtimes-v[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz')
+# A unified archive member is a flat release asset basename: no directory, no dotfile, no traversal,
+# matching rexl3-install.sh's ASSET alphabet exactly.
+MEMBER_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,254}\Z')
 # Every top-level key a manifest may carry. The set is closed so that a misspelt `evidence_assets` is
 # refused instead of ignored: an ignored switch would publish the archives, and a release is immutable.
-TOP_LEVEL_KEYS = frozenset(('schema', 'version', 'engine', 'models', 'notes', EVIDENCE_ASSETS))
+TOP_LEVEL_KEYS = frozenset(('schema', 'version', 'engine', 'models', 'notes', EVIDENCE_ASSETS, RUNTIME_ASSETS))
 
 
 def evidence_published(manifest):
@@ -64,6 +91,159 @@ def evidence_published(manifest):
     return False
 
 
+def runtimes_unified(manifest):
+    """The validated optional `runtime_assets` record, or None for a manifest that publishes per model.
+
+    Validated here as well as in validate_manifest, so a caller holding an unvalidated manifest cannot
+    read a malformed block as either mode. The archive name is bound to the manifest version and may not
+    collide with an engine artifact or a shared engine-source archive: one asset name, one file.
+    """
+    if RUNTIME_ASSETS not in manifest:
+        return None
+    record = manifest[RUNTIME_ASSETS]
+    e.require(isinstance(record, dict) and set(record) == RUNTIME_ASSET_KEYS,
+              f'invalid {RUNTIME_ASSETS}: archive, sha256 and bytes are required')
+    version = manifest.get('version')
+    m.product_version(version)
+    name = record['archive']
+    e.require(isinstance(name, str) and name == f'rexl3-runtimes-{version}.tar.gz'
+              and RUNTIME_ASSETS_NAME.fullmatch(name),
+              f'{RUNTIME_ASSETS} archive must be rexl3-runtimes-<manifest version>.tar.gz')
+    e.relative_path(name)
+    engine = manifest.get('engine')
+    if isinstance(engine, dict):
+        e.require(name not in (engine.get('artifacts') or {}) and name not in (engine.get(SOURCE_ARCHIVES) or {}),
+                  f'{RUNTIME_ASSETS} archive collides with an engine asset: ' + name)
+    e.full_hash(record['sha256'])
+    e.require(type(record['bytes']) is int and 0 < record['bytes'] <= MAX_RUNTIMES_ARCHIVE_BYTES,
+              'invalid runtime assets size')
+    return record
+
+
+def member_name(name):
+    """One unified-archive member name: a flat release asset basename, never a path."""
+    e.require(isinstance(name, str) and MEMBER_NAME.fullmatch(name) and '\x00' not in name
+              and '..' not in name and not name.startswith('.'), 'unsafe unified runtime archive member: ' + repr(name))
+    return name
+
+
+def build_unified_runtimes_archive(entries, dest):
+    """Write the deterministic unified runtime archive of ``entries`` ({member name: bytes}) to ``dest``.
+
+    Two builds of the same members are byte-identical whatever order they were collected in: members are
+    sorted, every header field is fixed (mtime 0, root ownership, mode 0644, empty names) and the gzip
+    stream carries no name and no timestamp. Returns the manifest's `runtime_assets` record.
+    """
+    dest = Path(dest)
+    e.relative_path(dest.name)
+    e.require(isinstance(entries, dict) and entries, 'unified runtime archive needs at least one member')
+    names = sorted(entries)
+    for name in names:
+        member_name(name)
+        e.require(isinstance(entries[name], bytes), 'unified runtime archive member bytes required: ' + name)
+    e.require(len(names) <= e.MAX_FILES and sum(len(entries[n]) for n in names) <= e.MAX_BYTES,
+              'unified runtime archive size limit')
+    with dest.open('xb') as raw:
+        with gzip.GzipFile(filename='', mode='wb', fileobj=raw, mtime=0, compresslevel=9) as compressed:
+            with tarfile.open(fileobj=compressed, mode='w', format=tarfile.GNU_FORMAT) as tar:
+                for name in names:
+                    data = entries[name]
+                    member = tarfile.TarInfo(name)
+                    member.mode, member.size, member.mtime = 0o644, len(data), 0
+                    member.uid = member.gid = 0
+                    member.uname = member.gname = ''
+                    member.type = tarfile.REGTYPE
+                    tar.addfile(member, io.BytesIO(data))
+    return {'archive': dest.name, 'sha256': e.sha256_file(dest), 'bytes': dest.stat().st_size}
+
+
+def verify_unified_runtimes_archive(archive, expected_members):
+    """Verify a unified runtime archive (bytes or a path) against exact members ({name: (sha256, bytes)}).
+
+    Hardened: a non-tar or corrupt gzip stream, a symlink, hardlink, directory, device, FIFO or sparse
+    member, a name with a directory, ``..``, a leading dot or a NUL, a duplicate name, an extra or missing
+    member, and any member whose exact size or SHA-256 differs are all refused.
+    """
+    e.require(isinstance(expected_members, dict) and expected_members, 'unified runtime archive expectations required')
+    expected = {}
+    for name, record in expected_members.items():
+        member_name(name)
+        e.require(isinstance(record, tuple) and len(record) == 2, 'invalid unified runtime archive expectation: ' + name)
+        digest, size = record
+        e.full_hash(digest)
+        e.require(type(size) is int and size >= 0, 'invalid unified runtime archive member size: ' + name)
+        expected[name] = (digest, size)
+    if isinstance(archive, (bytes, bytearray, memoryview)):
+        e.require(len(archive) <= MAX_RUNTIMES_ARCHIVE_BYTES, 'unified runtime archive exceeds size limit')
+        data = bytes(archive)
+    else:
+        ap = Path(archive)
+        e.require(ap.is_file() and not ap.is_symlink(), 'unified runtime archive missing')
+        e.require(ap.stat().st_size <= MAX_RUNTIMES_ARCHIVE_BYTES, 'unified runtime archive exceeds size limit')
+        data = ap.read_bytes()
+    max_total = sum(size for _, size in expected.values())
+    seen, total_read = set(), 0
+    try:
+        with tarfile.open(fileobj=io.BytesIO(data), mode='r:gz') as tar:
+            e.require(not tar.pax_headers, 'unsafe unified runtime archive global pax headers')
+            for member in tar:
+                name = member_name(member.name)
+                e.require(member.isfile() and not member.issym() and not member.islnk() and not member.isdir()
+                          and not member.isdev() and not member.isfifo() and not member.issparse()
+                          and not member.pax_headers and member.mode == 0o644,
+                          'unsafe unified runtime archive member: ' + name)
+                e.require(name not in seen, 'duplicate unified runtime archive member: ' + name)
+                e.require(len(seen) < len(expected) and name in expected,
+                          'unexpected unified runtime archive member: ' + name)
+                e.require(member.size == expected[name][1], 'unified runtime archive member size differs: ' + name)
+                digest, count = hashlib.sha256(), 0
+                stream = tar.extractfile(member)
+                if stream is None:
+                    raise ValueError('unreadable unified runtime archive member: ' + name)
+                with stream:
+                    for chunk in iter(lambda: stream.read(1 << 20), b''):
+                        digest.update(chunk)
+                        count += len(chunk)
+                        total_read += len(chunk)
+                        e.require(count <= expected[name][1] and total_read <= max_total,
+                                  'unified runtime archive member exceeds declared size: ' + name)
+                e.require(count == member.size, 'short unified runtime archive member: ' + name)
+                e.require(digest.hexdigest() == expected[name][0], 'unified runtime archive member digest differs: ' + name)
+                seen.add(name)
+    except (tarfile.TarError, EOFError, OSError, KeyError, zlib.error) as error:
+        raise ValueError('invalid unified runtime archive') from error
+    missing = sorted(set(expected) - seen)
+    e.require(not missing, 'missing unified runtime archive member: ' + ', '.join(missing))
+    e.require(seen == set(expected), 'unified runtime archive member set differs')
+
+
+def runtime_asset_members(manifest, repo_root):
+    """{member name: (sha256, bytes)} of the unified archive: every model's approval, bundle and wrapper source.
+
+    Read from the release commit's sealed approvals, each pinned to the manifest's `approval_sha256`, so the
+    expectations never come from the archive under test. The member names mirror cut_release.asset_prefix
+    (`<runtime_id>-<version>-<kind>`).
+    """
+    root = Path(repo_root)
+    members = {}
+    for item in manifest['models']:
+        prefix = f"{item['runtime_id']}-{item['version']}"
+        path = root / 'runtimes' / item['family'] / item['model'] / item['version'] / 'approval.json'
+        e.full_hash(item['approval_sha256'])
+        e.require(e.sha256_file(path) == item['approval_sha256'],
+                  f"local approval bytes differ from the manifest: {item['family']}/{item['model']} {item['version']}")
+        approval = e.load_json(path)
+        e.approval_assets(approval)
+        ap_name = prefix + '-approval.json'
+        e.require(ap_name not in members, 'duplicate runtime asset prefix in manifest: ' + prefix)
+        members[ap_name] = (item['approval_sha256'], path.stat().st_size)
+        for kind, field in (('bundle', 'bundle'), ('source', 'source_asset')):
+            m_name = f'{prefix}-{kind}.tar.gz'
+            e.require(m_name not in members, 'duplicate runtime asset member in manifest: ' + m_name)
+            members[m_name] = (approval[field]['sha256'], approval[field]['bytes'])
+    return members
+
+
 def validate_manifest(doc, version):
     e.require(isinstance(doc, dict), 'release manifest object required')
     e.require(doc.get('schema') == MANIFEST_SCHEMA, 'release manifest schema mismatch')
@@ -77,6 +257,7 @@ def validate_manifest(doc, version):
     engine = doc.get('engine')
     e.require(isinstance(engine, dict), 'manifest engine required')
     e.require(EVIDENCE_ASSETS not in engine, f'{EVIDENCE_ASSETS} is a top-level manifest key, not an engine key')
+    e.require(RUNTIME_ASSETS not in engine, f'{RUNTIME_ASSETS} is a top-level manifest key, not an engine key')
     e.require(all(key in engine for key in ENGINE_KEYS), 'incomplete manifest engine')
     e.full_hash(engine['dev_commit'], e.HEX40)
     e.full_hash(engine['dev_tree'], e.HEX40)
@@ -104,11 +285,13 @@ def validate_manifest(doc, version):
     # commit than the manifest's engine source.
     e.require(engine['dev_commit'].startswith(engine['engine_release_tag'][-8:]),
               'engine dev_commit prefix must match the engine release tag commit')
+    runtimes_unified(doc)
     models = doc.get('models')
     e.require(isinstance(models, list) and models, 'manifest models required')
     for item in models:
         e.require(isinstance(item, dict) and all(key in item for key in MODEL_KEYS), 'incomplete model entry')
         e.require(EVIDENCE_ASSETS not in item, f'{EVIDENCE_ASSETS} is a top-level manifest key, not a model key')
+        e.require(RUNTIME_ASSETS not in item, f'{RUNTIME_ASSETS} is a top-level manifest key, not a model key')
         m.model_name(item['family'], 'family')
         m.model_name(item['model'])
         e.require(isinstance(item['version'], str) and m.VERSION_RE.fullmatch(item['version']), 'invalid model version')
@@ -207,17 +390,73 @@ def derive_source_archives(manifest, repo_root):
     return sources
 
 
+def derive_runtime_assets(version, directory, *, manifest=None, repo_root=None):
+    """The `runtime_assets` block for a directory of the release's per-model assets.
+
+    When ``manifest`` and ``repo_root`` are supplied (the default in the CLI when ``releases/<version>/manifest.json``
+    exists), only the exact per-model approval, bundle and wrapper-source members expected by the sealed approvals
+    are packed and every member's size and sha256 is verified against those sealed approvals (so stray binaries,
+    evidence archives or tampered files can never silently enter the unified archive). Without a manifest, every
+    regular single-link file in ``directory`` becomes a member (skipping dotfiles and a prior build of the archive).
+    """
+    m.product_version(version)
+    directory = Path(directory)
+    e.require(directory.is_dir(), 'runtime assets directory missing: ' + str(directory))
+    name = f'rexl3-runtimes-{version}.tar.gz'
+    entries = {}
+    if manifest is not None:
+        e.require(repo_root is not None, 'repo_root is required when verifying against a manifest')
+        expected = runtime_asset_members(manifest, repo_root)
+        for member, (want_sha, want_bytes) in sorted(expected.items()):
+            path = directory / member
+            e.require(path.is_file() and not path.is_symlink() and path.stat().st_nlink == 1,
+                      'expected unified runtime archive member missing or unsafe: ' + member)
+            data = path.read_bytes()
+            e.require(len(data) == want_bytes and hashlib.sha256(data).hexdigest() == want_sha,
+                      'unified runtime archive member differs from sealed approval: ' + member)
+            entries[member] = data
+    else:
+        for path in sorted(directory.iterdir()):
+            if path.name.startswith('.') or path.name == name:
+                continue
+            e.require(path.is_file() and not path.is_symlink() and path.stat().st_nlink == 1,
+                      'unified runtime archive member must be a regular single-link file: ' + path.name)
+            entries[path.name] = path.read_bytes()
+    # Build beside the target and replace it, so re-running over the same assets is idempotent.
+    staging = directory / f'.{name}.tmp'
+    e.require(not staging.exists(), 'stale unified runtime archive staging file: ' + staging.name)
+    record = build_unified_runtimes_archive(entries, staging)
+    e.require(record['bytes'] <= MAX_RUNTIMES_ARCHIVE_BYTES, 'unified runtime archive exceeds size limit')
+    os.replace(staging, directory / name)
+    return {'archive': name, 'sha256': record['sha256'], 'bytes': record['bytes']}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--repo-root', default='.')
     parser.add_argument('--version', required=True)
-    parser.add_argument('--source-archives', action='store_true', required=True,
+    parser.add_argument('--source-archives', action='store_true',
                         help='print the engine.source_archives block derived from the sealed approvals')
+    parser.add_argument('--runtime-assets-dir', metavar='DIR',
+                        help='build rexl3-runtimes-<version>.tar.gz from DIR and print its runtime_assets block')
     args = parser.parse_args(argv)
+    if args.source_archives == bool(args.runtime_assets_dir):
+        print('exactly one of --source-archives and --runtime-assets-dir is required', file=sys.stderr)
+        return 2
     try:
-        path = Path(args.repo_root) / 'releases' / args.version / 'manifest.json'
-        manifest = validate_manifest(e.load_json(path), args.version)
-        print(json.dumps({SOURCE_ARCHIVES: derive_source_archives(manifest, args.repo_root)}, indent=2, sort_keys=True))
+        if args.runtime_assets_dir:
+            mpath = Path(args.repo_root) / 'releases' / args.version / 'manifest.json'
+            if mpath.is_file():
+                manifest = validate_manifest(e.load_json(mpath), args.version)
+                block = {RUNTIME_ASSETS: derive_runtime_assets(args.version, args.runtime_assets_dir,
+                                                               manifest=manifest, repo_root=args.repo_root)}
+            else:
+                block = {RUNTIME_ASSETS: derive_runtime_assets(args.version, args.runtime_assets_dir)}
+        else:
+            path = Path(args.repo_root) / 'releases' / args.version / 'manifest.json'
+            manifest = validate_manifest(e.load_json(path), args.version)
+            block = {SOURCE_ARCHIVES: derive_source_archives(manifest, args.repo_root)}
+        print(json.dumps(block, indent=2, sort_keys=True))
         return 0
     except (ValueError, OSError, KeyError, TypeError) as error:
         print('MANIFEST_REFUSED: ' + str(error), file=sys.stderr)

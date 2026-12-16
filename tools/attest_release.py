@@ -37,12 +37,14 @@ try:
     from . import cut_release as c
     from . import model_layout as m
     from . import release_evidence as e
-    from .release_manifest import SOURCE_ARCHIVES, evidence_published, shared_source_name
+    from .release_manifest import (SOURCE_ARCHIVES, evidence_published, shared_source_name, runtimes_unified,
+                                   runtime_asset_members, verify_unified_runtimes_archive)
 except ImportError:
     import cut_release as c
     import model_layout as m
     import release_evidence as e
-    from release_manifest import SOURCE_ARCHIVES, evidence_published, shared_source_name
+    from release_manifest import (SOURCE_ARCHIVES, evidence_published, shared_source_name, runtimes_unified,
+                                  runtime_asset_members, verify_unified_runtimes_archive)
 
 # A subjects-file line is `<hex>  <name>`; a name outside this set could not be written safely.
 ASSET_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._+-]*\Z')
@@ -67,6 +69,7 @@ def expected_digests(manifest, repo_root):
     for name, record in (sources or {}).items():
         add(name, record['sha256'], 'manifest engine source archive')
     publish_evidence = evidence_published(manifest)
+    unified = runtimes_unified(manifest)
     for item in manifest['models']:
         path = root / 'runtimes' / item['family'] / item['model'] / item['version'] / 'approval.json'
         e.full_hash(item['approval_sha256'])
@@ -75,10 +78,14 @@ def expected_digests(manifest, repo_root):
         doc = e.load_json(path)
         e.approval_assets(doc)
         prefix = c.asset_prefix(item)
-        add(prefix + '-approval.json', item['approval_sha256'], 'manifest approval hash')
+        if unified is None:
+            add(prefix + '-approval.json', item['approval_sha256'], 'manifest approval hash')
         shared = e.shared_engine_source_name(doc.get('approve_tag'))
         for kind, field in ARCHIVE_KINDS:
             if kind == 'evidence' and not publish_evidence:
+                continue
+            if unified is not None and kind in ('bundle', 'source'):
+                # The approval, the bundle and the wrapper source travel inside the unified archive.
                 continue
             record = doc[field]
             name = f'{prefix}-{kind}.tar.gz'
@@ -95,6 +102,8 @@ def expected_digests(manifest, repo_root):
                 # the manifest's engine artifacts, which must then carry the same digest.
                 if item.get('carried_forward') is True or record['asset'] in artifacts:
                     add(record['asset'], record['sha256'], 'sealed approval engine binary')
+    if unified is not None:
+        add(unified['archive'], unified['sha256'], 'manifest runtime assets')
     names = c.model_assets(manifest, str(root))
     e.require(set(expected) == names, 'expected digests do not cover the release asset set: '
               + ', '.join(sorted(set(expected) ^ names)))
@@ -132,6 +141,8 @@ def release_subjects(api, repo, version, repo_root, release_commit, main_commit)
               'main does not contain the release commit')
     manifest = c.check_local_main(repo_root, version)
     expected = expected_digests(manifest, repo_root)
+    unified = runtimes_unified(manifest)
+    members = runtime_asset_members(manifest, repo_root) if unified is not None else None
     assets = release.get('assets')
     e.require(isinstance(assets, list), 'release has no asset list')
     published = {asset.get('name'): asset for asset in assets if isinstance(asset, dict)}
@@ -147,6 +158,10 @@ def release_subjects(api, repo, version, repo_root, release_commit, main_commit)
         digest = hashlib.sha256(data).hexdigest()
         e.require(digest == expected[name], 'asset bytes differ from the release commit: ' + name)
         e.require(asset.get('digest') in (None, 'sha256:' + digest), 'GitHub asset digest differs: ' + name)
+        if members is not None and name == unified['archive']:
+            # The outer bytes are the manifest's; every member must still be a sealed file.
+            e.require(len(data) == unified['bytes'], 'runtime archive size differs from the manifest: ' + name)
+            verify_unified_runtimes_archive(data, members)
         subjects.append((name, digest))
     return subjects
 

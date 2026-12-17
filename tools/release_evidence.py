@@ -134,8 +134,19 @@ CARRIED_SOURCE_KEYS = frozenset({'source_engine_commit', 'source_engine_tree', '
                                  'source_receipt_sha256', 'rerun_gates'})
 CARRIED_SOURCE_OPTIONAL = frozenset({'source_model_lock', 'source_profile', 'source_runtime_id',
                                      'source_identity_receipt', 'source_bundle', 'source_bit_identity',
-                                     'source_effective_profile'})
+                                     'source_effective_profile', 'topology_carried_from'})
 CROSS_CHOICE_KEYS = frozenset({'source_profile', 'source_runtime_id', 'source_identity_receipt'})
+# X235 tiered-canary (PR-V1, topology dedup): a non-canonical T2 choice may carry the harness gates
+# from its topology's canonical host record instead of re-running them on its own host. Only these
+# gates may do so; the gate set is closed and anything else is refused (fail-closed).
+TOPOLOGY_CARRY_GATES = frozenset({'capability', 'doctor', 'lifecycle'})
+# X235 tiered-canary (PR-V2/PR-V3): the optional validation policy and the provenance fields it
+# writes. ``strict`` is the default and must never be written: a document that names a policy other
+# than ``tiered-canary`` is refused. Provenance is optional (legacy seals have none and verify
+# identically), but when present every field is checked strictly and fail-closed.
+TIERED_CANARY_POLICY = 'tiered-canary'
+CANARY_COVERED_KEYS = frozenset({'tier', 'new', 'reasons', 'closure_equal', 'covered_by_choice',
+                                 'covered_by_archetype', 'covered_by_receipt'})
 # Unsealed source bundle (D88): a complete, all_pass qualification bundle of an earlier build may be a carry
 # source without a seal, only together with a bit-identity record proving that the target build answers that
 # bundle binary's requests (a full-window one included) with token-identical outputs.
@@ -894,6 +905,13 @@ def validate_carried_gate_source(source):
     if cross:
         for key in ('source_profile', 'source_runtime_id'):
             require(isinstance(source[key], str) and ID.fullmatch(source[key]), 'invalid %s in carried-gate provenance' % key)
+    # X235 topology dedup: the harness gates a non-canonical T2 choice carries from its topology's
+    # canonical host record. Shape-checked here (the choice-id grammar); which gates may do so and
+    # which profile it may name are validate_carried_gates's rules.
+    if 'topology_carried_from' in source:
+        require(isinstance(source['topology_carried_from'], str)
+                and ID.fullmatch(source['topology_carried_from']),
+                'invalid topology_carried_from in carried-gate provenance')
 
 
 def carried_source_files(carried, root=None):
@@ -1122,6 +1140,112 @@ def superseded_files(receipt):
     return paths
 
 
+def validate_canary_provenance(doc, *, path, evidence_root):
+    """Validate the optional X235 ``tiered-canary`` provenance of one qualification receipt.
+
+    Everything here is optional: a receipt with none of these fields verifies exactly as before
+    (every v0.1.0-v0.1.4 seal). When a field is present it is checked strictly and fail-closed:
+
+      - ``choice_closure_sha256``: a strict 64-character lowercase hex digest of the choice's
+        release closure (release_scope.py CLOSURE_SCHEME), never truncated or symbolic;
+      - ``validation_policy``: must be exactly ``tiered-canary`` (the default ``strict`` policy
+        writes no provenance and must never be named);
+      - ``release_canary``: must be a boolean; ``true`` marks one of the cut's archetype canaries;
+      - ``canary_covered``: a non-canary T1 choice's proof that a scheduled archetype canary
+        covered it. Requires the policy, a closure digest, ``tier == "T1"``, ``new`` false, an
+        empty ``reasons`` list and ``closure_equal`` strictly ``True``; ``covered_by_choice`` must
+        name a real canary receipt — ``covered_by_receipt`` hash-pins a qualification receipt under
+        the evidence root that declares ``release_canary: true``, is not itself canary-covered and
+        shows an all-PASS gate set. A canary is never canary-covered; provenance is never a way to
+        drop a check.
+    """
+    if 'choice_closure_sha256' in doc:
+        full_hash(doc['choice_closure_sha256'], HEX64)
+    policy = doc.get('validation_policy')
+    if policy is not None:
+        require(policy == TIERED_CANARY_POLICY,
+                'unknown validation_policy %r (only %r is written)' % (policy, TIERED_CANARY_POLICY))
+    canary = doc.get('release_canary')
+    if canary is not None:
+        require(canary is True or canary is False, 'release_canary must be a boolean')
+        if canary is True:
+            require(policy == TIERED_CANARY_POLICY,
+                    'release_canary requires validation_policy %r' % TIERED_CANARY_POLICY)
+            require('choice_closure_sha256' in doc, 'release_canary requires choice_closure_sha256')
+    covered = doc.get('canary_covered')
+    if covered is None:
+        return
+    require(policy == TIERED_CANARY_POLICY,
+            'canary_covered requires validation_policy %r' % TIERED_CANARY_POLICY)
+    require(canary is not True, 'a release canary is never canary_covered')
+    require('choice_closure_sha256' in doc, 'canary_covered requires choice_closure_sha256')
+    require(isinstance(covered, dict) and set(covered) == CANARY_COVERED_KEYS, 'invalid canary_covered provenance')
+    require(covered['tier'] == 'T1', 'canary_covered requires tier T1, not %r' % (covered['tier'],))
+    require(covered['new'] is False, 'canary_covered is not valid for a new choice')
+    reasons = covered['reasons']
+    require(isinstance(reasons, list) and not reasons, 'canary_covered requires an empty reasons list')
+    require(covered['closure_equal'] is True, 'canary_covered requires a proven equal closure')
+    for key in ('covered_by_choice', 'covered_by_archetype'):
+        require(isinstance(covered[key], str) and ID.fullmatch(covered[key]),
+                'invalid %s in canary_covered' % key)
+    root = checked_path(evidence_root)
+    own = checked_path(path)
+    require(covered['covered_by_choice'] not in (doc.get('profile'), doc.get('runtime_id')),
+            'canary_covered cannot name the receipt itself')
+    ref = covered['covered_by_receipt']
+    require(isinstance(ref, dict) and set(ref) == {'path', 'sha256'}, 'canary receipt reference required')
+    canary_path = safe_file(root, relative_path(ref['path']))
+    require(canary_path != own, 'canary_covered cannot point at its own receipt')
+    require(sha256_file(canary_path) == full_hash(ref['sha256']), 'canary receipt hash drift')
+    receipt = load_json(canary_path)
+    require(receipt.get('schema') == RECEIPT_SCHEMA, 'canary receipt must be a qualification receipt')
+    validate_identity(receipt)
+    require(receipt['engine_commit'] == doc.get('engine_commit')
+            and receipt['engine_tree'] == doc.get('engine_tree'),
+            'canary receipt must match the covered receipt engine commit and tree')
+    require(covered['covered_by_choice'] in (receipt.get('runtime_id'), receipt.get('profile')),
+            'covered_by_choice does not name the canary receipt')
+    require(receipt.get('release_canary') is True, 'canary receipt does not declare release_canary')
+    require('canary_covered' not in receipt, 'a canary receipt cannot itself be canary_covered')
+    require(receipt.get('validation_policy') == TIERED_CANARY_POLICY,
+            'canary receipt lacks the tiered-canary policy')
+    gates = receipt.get('gates')
+    require(isinstance(gates, dict) and set(GATES) <= set(gates)
+            and all(isinstance(gate, dict) and gate.get('status') == 'PASS' for gate in gates.values()),
+            'canary receipt is not an all-PASS qualification')
+
+
+def validate_approval_canary_provenance(approval, receipts):
+    """Validate the optional X235 provenance a sealed approval mirrors from its receipts.
+
+    ``receipts`` maps each approved profile name to its validated qualification receipt. Absent
+    provenance verifies exactly as before. When present, the approval must declare
+    ``validation_policy: "tiered-canary"`` and any per-profile ``canary_covered`` record must be
+    byte-identical to the one its receipt carries; a record on only one side is refused.
+    """
+    policy = approval.get('validation_policy')
+    if policy is not None:
+        require(policy == TIERED_CANARY_POLICY,
+                'unknown validation_policy %r (only %r is written)' % (policy, TIERED_CANARY_POLICY))
+    declared = {name: selected.get('canary_covered')
+                for name, selected in (approval.get('profiles') or {}).items()}
+    claims = any(value is not None for value in declared.values())
+    claims = claims or any('canary_covered' in receipt or receipt.get('release_canary') is True
+                           for receipt in receipts.values())
+    if claims:
+        require(policy == TIERED_CANARY_POLICY,
+                'tiered-canary provenance requires validation_policy %r' % TIERED_CANARY_POLICY)
+    for name, receipt in receipts.items():
+        mine = receipt.get('canary_covered')
+        if declared.get(name) is None:
+            require(mine is None, 'approval omits canary_covered that the receipt declares: ' + name)
+        else:
+            require(declared[name] == mine, 'approval canary_covered record does not match the receipt: ' + name)
+        if receipt.get('validation_policy') is not None:
+            require(receipt['validation_policy'] == policy,
+                    'receipt validation_policy differs from the approval: ' + name)
+
+
 def validate_receipt(path, *, evidence_root, expected, runtime_files=None):
     """Validate typed PASS counts, every referenced byte, identity and raw case summaries.
 
@@ -1151,6 +1275,9 @@ def validate_receipt(path, *, evidence_root, expected, runtime_files=None):
     require(path.is_relative_to(root), 'receipt escapes evidence root')
     doc = load_json(path)
     require(doc.get('schema') == RECEIPT_SCHEMA, 'qualification schema required')
+    # X235: optional tiered-canary provenance (choice closure digest, archetype canary coverage).
+    # Absent in every v0.1.0-v0.1.4 receipt, so legacy seals verify identically.
+    validate_canary_provenance(doc, path=path, evidence_root=root)
     validate_identity(doc)
     validate_identity(expected)
     require(all(doc[k] == expected[k] for k in IDENTITY_KEYS), 'receipt identity drift')
@@ -1175,7 +1302,7 @@ def validate_receipt(path, *, evidence_root, expected, runtime_files=None):
     require(isinstance(gates, dict) and set(GATES) <= set(gates), 'missing required gates')
     carried = doc.get('carried_gates')
     if carried is not None:
-        validate_carried_gates(carried, gates, rerun=doc.get('rerun_gates'))
+        validate_carried_gates(carried, gates, rerun=doc.get('rerun_gates'), profile=doc.get('profile'))
     exactness_cases, capability_cases = [], []
     for gate, result in gates.items():
         source = carried.get(gate) if carried is not None else None
@@ -1289,7 +1416,7 @@ def validate_source_bundle(root, gate, source, carried_result, expected, seen):
     validate_bit_identity(load_json(bit_path), source=source, expected=expected)
 
 
-def validate_carried_gates(carried, gates, *, rerun=None):
+def validate_carried_gates(carried, gates, *, rerun=None, profile=None):
     """Validate a receipt's explicit ``carried_gates`` provenance block.
 
     Rules (owner decision D40, review N1/N2):
@@ -1304,6 +1431,11 @@ def validate_carried_gates(carried, gates, *, rerun=None):
       - at least one gate must be fresh on the target build (``len(carried) <
         len(GATES)``), so a receipt can never be entirely borrowed from another
         build.
+
+    X235 topology dedup: an entry may add ``topology_carried_from`` naming the
+    canonical host choice it carried the gate from. That is refused outside the
+    three harness gates (``TOPOLOGY_CARRY_GATES``) and refused when it names the
+    receipt's own ``profile`` (a self-carry proves nothing).
     """
     require(isinstance(carried, dict) and carried, 'carried_gates must be a non-empty object')
     require(set(carried) <= set(GATES), 'carried_gates names unknown gates: ' +
@@ -1315,6 +1447,13 @@ def validate_carried_gates(carried, gates, *, rerun=None):
     require(len(carried) < len(GATES), 'a receipt must run at least one gate fresh on the target build')
     for name, source in carried.items():
         validate_carried_gate_source(source)
+        if 'topology_carried_from' in source:
+            require(name in TOPOLOGY_CARRY_GATES,
+                    'topology_carried_from is only valid for harness gates (%s), not %s'
+                    % (', '.join(sorted(TOPOLOGY_CARRY_GATES)), name))
+            if profile is not None:
+                require(source['topology_carried_from'] != profile,
+                        'topology_carried_from cannot name the receipt profile itself: ' + str(profile))
         require(source['rerun_gates'], 'rerun_gates must name at least one real gate re-run on the target build')
         require(not set(source['rerun_gates']) & {name}, 'gate both fresh and carried-forward: ' + name)
     all_rerun = set().union(*(source['rerun_gates'] for source in carried.values())) if carried else set()
@@ -1480,6 +1619,10 @@ def receipt_files(approval, root):
         paths.add(rel)
         paths.add(relative_path(receipt['identity_receipt']['path']))
         paths.update(relative_path(ref['path']) for gate in receipt['gates'].values() for ref in gate['evidence'])
+        # X235: a canary-covered choice ships the covering canary's receipt in the evidence archive.
+        covered = receipt.get('canary_covered')
+        if isinstance(covered, dict) and isinstance(covered.get('covered_by_receipt'), dict):
+            paths.add(relative_path(covered['covered_by_receipt']['path']))
         paths.update(carried_source_files(receipt.get('carried_gates'), root))
         validate_superseded(receipt, evidence_root=root)
         paths.update(superseded_files(receipt))
@@ -1920,8 +2063,10 @@ def verify_assets(approval_path, *, registry, approved_templates, engine_dir=Non
     # are not approved: the approved set must be a non-empty subset of the packaged set that contains the default.
     require(isinstance(profiles, dict) and profiles and set(profiles) <= set(profile['profiles']), 'receipt profile set mismatch')
     require(profile.get('default_profile') in profiles, 'default profile is not approved')
+    approved_receipts = {}
     for name, selected in profiles.items():
-        require(isinstance(selected, dict) and set(selected) <= {'receipt', 'identity', 'carried_gates', 'rerun_gates'}
+        require(isinstance(selected, dict)
+                and set(selected) <= {'receipt', 'identity', 'carried_gates', 'rerun_gates', 'canary_covered'}
                 and {'receipt', 'identity'} <= set(selected)
                 and ('carried_gates' in selected) == ('rerun_gates' in selected),
                 'invalid profile approval')
@@ -1940,6 +2085,7 @@ def verify_assets(approval_path, *, registry, approved_templates, engine_dir=Non
         require(sha256_file(receipt) == full_hash(ref['sha256']), 'receipt bytes drift')
         qualified = validate_receipt(receipt, evidence_root=root, expected=expected,
                                      runtime_files=archive_runtime_files(archive))
+        approved_receipts[name] = qualified
         carried = qualified.get('carried_gates') or {}
         rerun = qualified.get('rerun_gates')
         declared = selected.get('carried_gates')
@@ -1985,6 +2131,9 @@ def verify_assets(approval_path, *, registry, approved_templates, engine_dir=Non
                         'carried gate source receipt identity mismatch: ' + gate)
         observation = load_json(safe_file(root, qualified['identity_receipt']['path']))
         validate_observed_profile(observation, profile['profiles'][name])
+    # X235: optional tiered-canary provenance the approval mirrors from its receipts. Absent in every
+    # v0.1.0-v0.1.4 approval, so legacy seals verify identically; present means strictly checked.
+    validate_approval_canary_provenance(doc, approved_receipts)
     return doc, archive
 
 

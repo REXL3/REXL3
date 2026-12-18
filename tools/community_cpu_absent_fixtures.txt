@@ -1,0 +1,11 @@
+# Binary test fixtures the public tree leaves out (tensor payloads are not published) that engine source reads with
+# include_bytes! at compile time, so the test targets holding them would not build without them. The community-cpu
+# check reads this file from the protected base; tools/community_cpu_overlay.py writes an empty file at each path the
+# candidate lacks, only so that the code compiles. The tests that parse these fixtures are skipped by name in
+# tools/community_cpu_skips.txt; the rest run as usual. tools/test_community_cpu_overlay.py checks that each path is
+# absent from the tree and is named by an include_bytes!/include_str! under crates/.
+
+# Torch's layer-1 MoE fixtures of the Nemotron omni pack: crates/model/tests/nemotron_omni_moe.rs and the cfg(test)
+# module of crates/model/src/families/nemotron_h_omni/bridge.rs (whose tests that read them need a GPU and the pack).
+testdata/nemotron_omni/moe/layer1_fixture.safetensors
+testdata/nemotron_omni/moe/layer1_fixture_repaired.safetensors

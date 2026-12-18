@@ -1,0 +1,111 @@
+name: community-cpu
+# CONTRIBUTING.md section 10.3, layer 2: build and CPU-test the engine source of a pull request. This workflow DOES run
+# the pull request's code (build scripts, procedural macros and tests execute at compile and test time), so it runs on
+# `pull_request` on a GitHub-hosted runner: the token is read-only, no secret is referenced, and for a fork the runner
+# gets neither. Nothing is cached, so a pull request cannot seed a cache another run reads.
+# Trust: a `pull_request` run uses the workflow file of the pull request itself. Its integrity rests on the intake check
+# (community-intake, from the protected base), which fails any outside pull request that touches `.github/`. The
+# toolchain, build settings and every existing test and fixture are taken from the protected base by
+# base/tools/community_cpu_overlay.py before anything builds; it also writes empty stand-ins for the few binary
+# fixtures the public tree leaves out but the source includes at compile time. The pull request's own Cargo manifests
+# still decide which crates and test targets are built (a manifest change is flagged by the intake check for a
+# maintainer to read), and unit tests inside source files are its own: a pass here is evidence, not proof that no test
+# was weakened.
+# Cost: GitHub-hosted standard runners are free for public repositories. It runs only when engine source changes and
+# only on opened, synchronize and reopened: description or label edits never re-run it. It is not a required check
+# (engine pull requests from outside are imported, not merged here), so the path filter cannot leave a required
+# context pending.
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+    paths:
+      - 'crates/**'
+      - 'testdata/**'
+      - 'third_party/**'
+      - '.cargo/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'rustfmt.toml'
+permissions:
+  contents: read
+concurrency:
+  group: community-cpu-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+defaults:
+  run:
+    shell: bash
+# The build and test settings match the development repository's full CPU run on the same hosted runner image.
+env:
+  REXL3_NO_CUDA: "1"
+  CUDA_VISIBLE_DEVICES: ""
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_PROFILE_TEST_OPT_LEVEL: "1"
+  CARGO_PROFILE_TEST_DEBUG_ASSERTIONS: "true"
+  CARGO_PROFILE_TEST_OVERFLOW_CHECKS: "true"
+  RUST_TEST_THREADS: "2"
+jobs:
+  community-cpu:
+    name: community-cpu
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Check out the pull request merged into its base
+        # github.sha is the test merge commit of this pull request, so the code is tested as it would land; its first
+        # parent is the base the harness comes from (an older head with newer base tests would fail for no reason).
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: candidate
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Find the base of the merge commit
+        id: parent
+        run: echo "sha=$(git -C candidate rev-parse --verify HEAD^1)" >> "$GITHUB_OUTPUT"
+      - name: Check out the protected base (harness, fixtures, toolchain)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.parent.outputs.sha }}
+          path: base
+          persist-credentials: false
+      - name: Take toolchain, settings, tests and fixtures from the base
+        id: overlay
+        run: |
+          set -euo pipefail
+          umask 022
+          python3 -B -E -s base/tools/community_cpu_overlay.py --base base --candidate candidate
+      - name: Pinned toolchain (from the base)
+        id: toolchain
+        working-directory: candidate
+        run: |
+          set -euo pipefail
+          rustup show active-toolchain
+          rustup component add rustfmt clippy
+      - name: Format
+        working-directory: candidate
+        run: cargo fmt --all --check
+      - name: Lint
+        # Lint and tests run even when an earlier of the three fails, so one run reports all three, but never without the
+        # base harness and toolchain in place. Clippy has never gated this source, so its findings are reported as
+        # warnings in this log (`--cap-lints warn` also caps lints a crate denies itself): the step fails only when the
+        # code does not compile, every target included.
+        if: ${{ !cancelled() && steps.overlay.outcome == 'success' && steps.toolchain.outcome == 'success' }}
+        working-directory: candidate
+        run: cargo clippy --locked --workspace --all-targets -- --cap-lints warn
+      - name: CPU workspace tests
+        if: ${{ !cancelled() && steps.overlay.outcome == 'success' && steps.toolchain.outcome == 'success' }}
+        # Tests bound by wall-clock time or reading a fixture the public tree leaves out are skipped here (the list comes
+        # from the base); see that file.
+        working-directory: candidate
+        env:
+          REXL3_COMMIT: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          skips=()
+          while read -r name; do skips+=(--skip "$name"); done < <(grep -v -E '^[[:space:]]*(#|$)' ../base/tools/community_cpu_skips.txt)
+          cargo test --locked --workspace --no-fail-fast -- "${skips[@]}"

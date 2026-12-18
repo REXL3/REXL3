@@ -3,9 +3,11 @@
 This repository (`REXL3/REXL3`) is the **production** side of REXL3, published under AGPL-3.0-only.
 Its content is sealed, data-only runtime trees under `runtimes/`, the policy that decides which trees
 are accepted, the small stdlib-Python tools that verify and promote them, and the AGPL-3.0 corresponding
-source of the engine release (`crates/`, `third_party/`, `testdata/`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/`, `SOURCE_BUILD.md` and `SOURCE_IDENTITY.json`), a snapshot of the dev repository at the release's
-engine commit that changes only by a maintainer-requested sync from dev. The engine, the runtime template, model profiles and every qualification gate live in the dev
-repository, `REXL3/REXL3-dev`; follow that repository's `CONTRIBUTING.md` for engine and profile work.
+source of the engine release (`crates/`, `third_party/`, `testdata/`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/`, `SOURCE_BUILD.md` and `SOURCE_IDENTITY.json`), a snapshot of one commit of the dev repository
+that changes only by a maintainer sync from dev, at every release and after each batch of engine merges in between. The engine,
+the runtime template, model profiles and every qualification gate live in the dev repository, `REXL3/REXL3-dev`, which is
+private. **Outside contributors open pull requests here, including for engine code;** section 10 says how each kind of change
+is checked and where it lands.
 
 This file is the single source of truth for humans and agents. Agents must also read `AGENTS.md`;
 where they differ, this file wins, except that nothing here relaxes the agent "Never" list in
@@ -514,7 +516,93 @@ branch, review and check rules above.
 
 - A pack that misbehaves: open an issue with the **Bug report** form (`.github/ISSUE_TEMPLATE/bug-report.yml`),
   open to everyone, and include the output of `./launch.sh diagnostics` (an allow-list; read it before
-  sharing). Testers and agents use the tester templates (`AGENTS.md` section 4).
+  sharing). Testers and agents use the tester templates (`AGENTS.md` section 4). Code never goes in an issue:
+  open a pull request (section 10) and link it from the issue.
 - A question, help with a setup, or an idea without a tested patch: GitHub Discussions
   (`https://github.com/REXL3/REXL3/discussions`), not an issue.
 - A security problem: follow `SECURITY.md` and report it privately; never a public issue or discussion.
+
+## 10. Outside contributions
+
+Everyone who is not a maintainer follows this section. Agents working for an outside contributor follow it too.
+
+### 10.1 Where each kind of change goes
+
+| Change | Open | What happens after review |
+|---|---|---|
+| Engine source: `crates/`, `testdata/`, `third_party/`, `.cargo/`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `rustfmt.toml` | A pull request here, branch `engine/<topic>` | A maintainer imports it into the development repository with your credit (`Co-authored-by:` with your GitHub noreply address). It runs the qualification gates there and ships in the next release. This pull request is then closed as "imported", with a link; its `community-import-only` check fails by design, because engine source is never merged here. Your change appears on `main` here with the next engine source update, which follows each batch of engine merges |
+| Docs, tools, issue and PR templates, `changes/unreleased/` fragments | A pull request here, branch `engine/<topic>` | Reviewed and merged here like any other pull request |
+| A bug, a finding, measurements with no code | An issue, with the tester templates (`AGENTS.md` section 4) | Triaged; a fix may follow as a pull request |
+| A question or an idea without a tested patch | [Discussions](https://github.com/REXL3/REXL3/discussions) | |
+| A security problem | `SECURITY.md`, privately | Fixed in a private advisory fork, published at disclosure |
+
+Keep engine source and other changes in separate pull requests: an engine pull request that also changes docs or tools
+cannot be imported as it is. Changes under `.github/`, `runtimes/templates/`, sealed trees (`runtimes/*/*/v*/`),
+`releases/`, `SOURCE_IDENTITY.json` and `.rexl3_commit` are made by the maintainers only; a pull request from outside
+that touches them fails the intake check.
+
+Merged is not qualified. Engine changes go through the full qualification of the release they ship in; a model or
+family that has not been qualified does not become a supported profile by being merged.
+
+### 10.2 Before your first pull request
+
+- **Contributor licence agreement.** REXL3 is AGPL-3.0-only. Before any outside code is merged or imported, its author
+  signs the REXL3 contributor licence agreement once, through the bot comment on their first pull request (individuals
+  the individual form; contributions on behalf of an employer also the corporate form). It keeps your copyright and
+  grants the project a licence that includes the right to license your contribution under other terms. The CLA check
+  (`license/cla`) reports the status on every pull request and updates as soon as you sign; a pull request merges only once it passes.
+- **No ported code.** Write your own code. Code copied, ported or translated from another project is accepted only
+  from MIT, Apache-2.0 or BSD-3-Clause sources, with the file listed and attributed in `THIRD_PARTY_NOTICES.md` in the
+  same pull request. The template's `No ported code` line is your attestation; CI checks licence headers and notices,
+  not where code came from.
+- **AI tools** may be used; you are responsible for reviewing everything you submit, as the contributor licence
+  agreement says, and you do not need to say whether a tool was used.
+- **Large changes start with an issue.** A pull request of more than 400 changed lines or 20 files links the issue
+  where the approach was discussed (`Issue: #N`), unless you hold the contributor role (section 10.4).
+- **Name and title.** Branch `engine/<topic>` (lowercase words joined by `-`), title `TYPE: Past-tense summary`
+  (section 5), one purpose per pull request, the template filled in.
+
+### 10.3 What CI checks on an outside pull request
+
+| Layer | Runs | Runs your code? | Checks |
+|---|---|---|---|
+| 0. Intake (`community-intake`) | from the protected base | no | title, template sections, linked issue for large diffs, maintainer-only paths, size and scope labels; flags any change to a build script (`build.rs`), a procedural-macro crate or a dependency (`Cargo.toml`, `Cargo.lock`) for a maintainer to read before anything builds it on our hardware |
+| 1. Static (`community-intake`) | from the protected base | no | change class, foreign licence headers, `THIRD_PARTY_NOTICES.md` for third-party files, the `No ported code` attestation, no edit to an existing test or fixture (a test change is its own `TEST:` pull request that changes only tests, which a maintainer reviews) |
+| 2. CPU build and tests (`community-cpu`) | a GitHub-hosted runner, no secrets, read-only token | yes | `cargo fmt --check`, `clippy`, the CPU workspace tests on your change merged into the base, with the toolchain, formatting rules and every existing test and fixture taken from the base (your `Cargo.toml` files and in-source unit tests stay yours; manifest changes are read by a maintainer) |
+| 3. Receipt (`community-intake`) | from the protected base | no | a GPU receipt, when you include one, is well formed and names this pull request's head commit; in this first stage a receipt is optional evidence and never a pass |
+| 4. Maintainer GPU run | our hardware | yes | only after a maintainer has read the change and chosen to run it; until the isolated per-run container is in place, only for pull requests from holders of the contributor role (section 10.4) |
+
+Layers 0 to 3 run on standard GitHub-hosted runners, which are free for public repositories. They do not re-run when only the
+pull request's description or labels change, except the intake check, which reads the description. First-time
+contributors' workflow runs wait for a maintainer's approval (a repository setting).
+
+A layer 2 result is evidence that your change builds and passes the CPU tests, not that it is correct on a GPU. The
+maintainer GPU time a change needs:
+
+| Change | GPU time on a GB10 |
+|---|---|
+| Docs, tools, no behaviour change | none |
+| One model family's own code | one family gate: about 30 to 70 minutes |
+| Shared engine code | one gate per affected family: several hours |
+| Contract or kernel interface | the shared cost, plus release qualification |
+
+Shared engine changes are their own pull request, separate from family work.
+
+### 10.4 Response times, limits and stale pull requests
+
+- Target: a maintainer reviews an outside pull request within 5 working days after layers 0 to 3 pass.
+- At most 3 open pull requests per outside author at a time; the intake check fails a fourth, and more are closed with
+  a note to reopen later.
+- **Contributor role.** The maintainers invite trusted testers as outside collaborators on this repository with the
+  Triage role. GitHub then reports their pull requests as from a `COLLABORATOR`, a value the pull request cannot set.
+  The role works within the repository rules. It removes only the two submission limits, the open pull request limit
+  above and the linked issue for changes above 400 lines or 20 files (section 10.2). Every other rule still applies:
+  the title format, the branch name, scope, tests beside code, `pr-rules`, the receipt where one is required, the
+  contributor licence agreement, the intake and static checks, import-only for engine source (section 10.1) and
+  maintainer review and approval. The role gives no write access: contributors still open pull requests from a fork.
+  Until the isolated per-run container is in place, only their pull requests are run on our GPUs (layer 4 in
+  section 10.3). A maintainer grants or removes the role.
+- **Stale rule:** a pull request or issue waiting on its author for 21 days without a reply is closed with a note that
+  it can be reopened at any time. Waiting on a maintainer never makes it stale.
+- Triage automation labels, de-duplicates and summarises. It never runs submitted code, never approves or merges, and
+  never closes anything on its own judgement; only the stale rule above closes automatically.

@@ -170,8 +170,33 @@ class IntakeTests(unittest.TestCase):
         vendored = file('third_party/lib/a.c', patch='+int a;\n')
         self.assertEqual(status(run(files=[vendored])[0], 'third-party-notices'), 'FAIL')
 
-    def test_unreadable_patch_fails_closed(self):
-        self.assertEqual(status(run(files=[file('crates/a/big.rs', patch=None)])[0], 'licence-headers'), 'FAIL')
+    def test_too_large_patch_is_flagged_for_a_maintainer_not_failed(self):
+        # The files API omits `patch` for a diff too large to return; additions still count its lines.
+        big = file('crates/a/big.rs', additions=2935, patch=None)
+        by_name, _ = run(pr(body=BODY + '\nIssue: #1\n'), [big])
+        self.assertEqual([s for s, _ in by_name['licence-headers']], ['FLAG'])
+        self.assertIn('crates/a/big.rs', by_name['licence-headers'][0][1])
+        self.assertFalse(any(s == 'FAIL' for v in by_name.values() for s, _ in v), by_name)
+        binary = file('crates/a/blob.bin', additions=0, patch=None)
+        self.assertEqual(status(run(files=[binary])[0], 'licence-headers'), 'PASS')
+
+    def test_a_readable_foreign_header_still_fails_beside_a_too_large_file(self):
+        big = file('crates/a/big.rs', additions=2935, patch=None)
+        gpl = file('crates/a/y.rs', patch='+// SPDX-License-Identifier: GPL-3.0-only\n')
+        notices = file('THIRD_PARTY_NOTICES.md', status='modified')
+        by_name, _ = run(files=[big, gpl, notices])
+        self.assertEqual([s for s, _ in by_name['licence-headers']], ['FAIL', 'FLAG'])
+        self.assertIn('crates/a/y.rs', by_name['licence-headers'][0][1])
+        self.assertNotIn('crates/a/big.rs', by_name['licence-headers'][0][1])
+        missing = file('crates/a/x.rs', patch='+// SPDX-License-Identifier: MIT\n+fn x() {}\n')
+        self.assertEqual(status(run(files=[big, missing])[0], 'third-party-notices'), 'FAIL')
+
+    def test_unexpected_patch_or_line_count_fails_closed(self):
+        for bad in (file('crates/a/x.rs', patch=['+fn a() {}']), file('crates/a/x.rs', additions='3'),
+                    file('crates/a/x.rs', additions=-1)):
+            by_name, _ = run(files=[bad])
+            self.assertEqual(status(by_name, 'licence-headers'), 'FAIL', bad)
+            self.assertIn('unexpected patch or line count', by_name['licence-headers'][0][1])
 
     def test_attestation_lines(self):
         unticked = BODY.replace('- [x] No ported code', '- [ ] No ported code')

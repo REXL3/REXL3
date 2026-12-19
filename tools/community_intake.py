@@ -9,7 +9,8 @@ Layer 0 (intake): title, branch, template sections, linked issue for large diffs
 engine and non-engine changes mixed, size and scope labels, and a FLAG for build scripts, procedural-macro crates and
 dependency changes (read before anything builds them on maintainer hardware).
 Layer 1 (static): change class, foreign licence headers and third-party notices, the no-ported-code attestation, no
-edit to an existing test or fixture.
+edit to an existing test or fixture. A file whose diff is too large for the API to return gets a FLAG for a maintainer
+to read, not a FAIL.
 Layer 3 (receipt, stage 1 stub): a `REXL3-GATE v2` block, when present, is well formed and names the head commit.
 The contributor licence agreement is not checked here: the CLA bot reports it as its own status context (`license/cla`),
 which updates when the contributor signs; it binds once the main-guard ruleset requires that context.
@@ -236,14 +237,21 @@ def evaluate(pr, files, maintainers):
         out('FAIL' if tests_changed else 'PASS', 1, 'existing-tests',
             'changes existing tests or fixtures; put that in its own TEST pull request that changes only tests: '
             + ', '.join(tests_changed) if tests_changed else '')
-    unreadable, foreign, disallowed = [], set(), []
+    # The files API omits `patch` for a file whose diff is too large to return (and for binary files, which report
+    # no added lines); there is no other marker. A text file with added lines and no patch is that case: its licence
+    # headers are a maintainer's read (FLAG). Any other shape of patch or line count is unexpected and FAILs.
+    too_large, malformed, foreign, disallowed = [], [], set(), []
     for f in files:
         if f.get('status') == 'removed':
             continue
-        if f.get('patch') is None and int(f.get('additions', 0)) > 0:
-            unreadable.append(f['filename'])
+        patch, additions = f.get('patch'), f.get('additions')
+        if type(additions) is not int or additions < 0 or not (patch is None or isinstance(patch, str)):
+            malformed.append(f['filename'])
             continue
-        text = '\n'.join(added_lines(f.get('patch')))
+        if patch is None and additions > 0:
+            too_large.append(f['filename'])
+            continue
+        text = '\n'.join(added_lines(patch))
         for name, rx in FOREIGN_LICENCE:
             if rx.search(text):
                 foreign.add(f['filename'])
@@ -251,14 +259,19 @@ def evaluate(pr, files, maintainers):
                     disallowed.append(f'{f["filename"]} ({name})')
     third_party = sorted(p for p in paths if p.startswith('third_party/'))
     notices = 'THIRD_PARTY_NOTICES.md' in paths
-    if unreadable:
-        out('FAIL', 1, 'licence-headers', 'cannot read the change of (binary or too large; a maintainer reads it): '
-            + ', '.join(sorted(unreadable)))
-    elif disallowed:
-        out('FAIL', 1, 'licence-headers', 'licence not accepted for ported code (MIT, Apache-2.0, BSD-3-Clause only): '
-            + ', '.join(sorted(disallowed)))
-    else:
+    licence_fail = []
+    if malformed:
+        licence_fail.append('unexpected patch or line count from the API: ' + ', '.join(sorted(malformed)))
+    if disallowed:
+        licence_fail.append('licence not accepted for ported code (MIT, Apache-2.0, BSD-3-Clause only): '
+                            + ', '.join(sorted(disallowed)))
+    if licence_fail:
+        out('FAIL', 1, 'licence-headers', '; '.join(licence_fail))
+    elif not too_large:
         out('PASS', 1, 'licence-headers', '')
+    if too_large:
+        out('FLAG', 1, 'licence-headers', 'the API returns no patch for these files (diff too large), so they were not '
+            'scanned for licence headers or third-party material; a maintainer reads them: ' + ', '.join(sorted(too_large)))
     need_notice = sorted(foreign | set(third_party))
     out('FAIL' if need_notice and not notices else 'PASS', 1, 'third-party-notices',
         'third-party material without a THIRD_PARTY_NOTICES.md change: ' + ', '.join(need_notice)

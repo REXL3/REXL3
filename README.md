@@ -130,8 +130,9 @@ per runtime. Versioning is SemVer 0.x; the first release is **v0.1.0**.
   build with carried gate receipts; the freeze exists only so the whole group is validated on one
   engine build, and is never a release per model.
 - A release is a `v<X.Y.Z>` tag on the prod repository. Per-runtime releases are retired; a release
-  contains the bundle archives for every recipe in it, their `approval.json` records, and the engine
-  corresponding source.
+  contains the bundle archives and `approval.json` records for every recipe in it (published either per
+  model, as in v0.1.0–v0.1.4, or packed into one `rexl3-runtimes-v<X.Y.Z>.tar.gz` archive when the
+  manifest carries `runtime_assets`), the engine binaries, and the engine corresponding source.
 - Releases are immutable: a bad release is superseded by a patch release, never edited.
 - Cutting a release is a maintainer ceremony following [docs/RELEASING.md](docs/RELEASING.md); agents
   never create or publish releases.
@@ -439,6 +440,7 @@ and that repository's own licence governs the weights. Third-party notices are i
 `THIRD_PARTY_NOTICES.md` and `sbom/`.
 
 Binaries in a release archive are built from the source commit recorded in the recipe's approval
-record (`approval.json` in the sealed tree, `<runtime-id>-v<N>-approval.json` on the release). The same Corresponding Source is in this repository (`SOURCE_BUILD.md`,
+record (`approval.json` in the sealed tree, published as `<runtime-id>-v<N>-approval.json` on the
+release or inside `rexl3-runtimes-v<X.Y.Z>.tar.gz` when the manifest carries `runtime_assets`). The same Corresponding Source is in this repository (`SOURCE_BUILD.md`,
 `SOURCE_IDENTITY.json`) and is attached to each release as an asset; anyone who receives a binary and
 needs its Corresponding Source can also ask the maintainers.

@@ -112,7 +112,10 @@ def runtimes_unified(manifest):
     e.relative_path(name)
     engine = manifest.get('engine')
     if isinstance(engine, dict):
-        e.require(name not in (engine.get('artifacts') or {}) and name not in (engine.get(SOURCE_ARCHIVES) or {}),
+        artifacts = engine.get('artifacts') or {}
+        e.require('rexl3-install.sh' in artifacts,
+                  f'{RUNTIME_ASSETS} requires rexl3-install.sh in engine.artifacts')
+        e.require(name not in artifacts and name not in (engine.get(SOURCE_ARCHIVES) or {}),
                   f'{RUNTIME_ASSETS} archive collides with an engine asset: ' + name)
     e.full_hash(record['sha256'])
     e.require(type(record['bytes']) is int and 0 < record['bytes'] <= MAX_RUNTIMES_ARCHIVE_BYTES,
@@ -182,15 +185,27 @@ def verify_unified_runtimes_archive(archive, expected_members):
         e.require(ap.stat().st_size <= MAX_RUNTIMES_ARCHIVE_BYTES, 'unified runtime archive exceeds size limit')
         data = ap.read_bytes()
     max_total = sum(size for _, size in expected.values())
-    seen, total_read = set(), 0
+    # Allow a bounded tar overhead above the expected member payload bytes (512-byte header + padding per file + EOF).
+    max_tar_bytes = max_total + (len(expected) + 4) * 2048
+    seen, seen_order, total_read = set(), [], 0
     try:
-        with tarfile.open(fileobj=io.BytesIO(data), mode='r:gz') as tar:
+        dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        raw_tar = dec.decompress(data, max_tar_bytes + 1)
+        e.require(len(raw_tar) <= max_tar_bytes, 'unified runtime archive uncompressed size exceeds bound')
+        raw_tar += dec.flush()
+        e.require(len(raw_tar) <= max_tar_bytes, 'unified runtime archive uncompressed size exceeds bound')
+        e.require(dec.eof, 'invalid unified runtime archive')
+        e.require(not dec.unused_data, 'trailing bytes or concatenated gzip stream in unified runtime archive')
+        with tarfile.open(fileobj=io.BytesIO(raw_tar), mode='r:') as tar:
             e.require(not tar.pax_headers, 'unsafe unified runtime archive global pax headers')
             for member in tar:
                 name = member_name(member.name)
-                e.require(member.isfile() and not member.issym() and not member.islnk() and not member.isdir()
-                          and not member.isdev() and not member.isfifo() and not member.issparse()
-                          and not member.pax_headers and member.mode == 0o644,
+                e.require(member.type == tarfile.REGTYPE and not member.issym() and not member.islnk()
+                          and not member.isdir() and not member.isdev() and not member.isfifo()
+                          and not member.issparse() and not member.pax_headers
+                          and member.mode == 0o644 and member.mtime == 0
+                          and member.uid == 0 and member.gid == 0
+                          and member.uname == '' and member.gname == '',
                           'unsafe unified runtime archive member: ' + name)
                 e.require(name not in seen, 'duplicate unified runtime archive member: ' + name)
                 e.require(len(seen) < len(expected) and name in expected,
@@ -210,8 +225,10 @@ def verify_unified_runtimes_archive(archive, expected_members):
                 e.require(count == member.size, 'short unified runtime archive member: ' + name)
                 e.require(digest.hexdigest() == expected[name][0], 'unified runtime archive member digest differs: ' + name)
                 seen.add(name)
+                seen_order.append(name)
     except (tarfile.TarError, EOFError, OSError, KeyError, zlib.error) as error:
         raise ValueError('invalid unified runtime archive') from error
+    e.require(seen_order == sorted(seen_order), 'unified runtime archive members are not sorted canonically')
     missing = sorted(set(expected) - seen)
     e.require(not missing, 'missing unified runtime archive member: ' + ', '.join(missing))
     e.require(seen == set(expected), 'unified runtime archive member set differs')
@@ -438,20 +455,26 @@ def main(argv=None):
     parser.add_argument('--source-archives', action='store_true',
                         help='print the engine.source_archives block derived from the sealed approvals')
     parser.add_argument('--runtime-assets-dir', metavar='DIR',
-                        help='build rexl3-runtimes-<version>.tar.gz from DIR and print its runtime_assets block')
+                        help='build rexl3-runtimes-<version>.tar.gz from DIR verified against the release manifest')
+    parser.add_argument('--unverified-dir', action='store_true',
+                        help='with --runtime-assets-dir, pack regular files in DIR without checking a release manifest')
     args = parser.parse_args(argv)
     if args.source_archives == bool(args.runtime_assets_dir):
         print('exactly one of --source-archives and --runtime-assets-dir is required', file=sys.stderr)
         return 2
+    if args.unverified_dir and not args.runtime_assets_dir:
+        print('--unverified-dir requires --runtime-assets-dir', file=sys.stderr)
+        return 2
     try:
         if args.runtime_assets_dir:
-            mpath = Path(args.repo_root) / 'releases' / args.version / 'manifest.json'
-            if mpath.is_file():
+            if args.unverified_dir:
+                block = {RUNTIME_ASSETS: derive_runtime_assets(args.version, args.runtime_assets_dir)}
+            else:
+                mpath = Path(args.repo_root) / 'releases' / args.version / 'manifest.json'
+                e.require(mpath.is_file(), 'release manifest not found (pass --unverified-dir to pack without one): ' + str(mpath))
                 manifest = validate_manifest(e.load_json(mpath), args.version)
                 block = {RUNTIME_ASSETS: derive_runtime_assets(args.version, args.runtime_assets_dir,
                                                                manifest=manifest, repo_root=args.repo_root)}
-            else:
-                block = {RUNTIME_ASSETS: derive_runtime_assets(args.version, args.runtime_assets_dir)}
         else:
             path = Path(args.repo_root) / 'releases' / args.version / 'manifest.json'
             manifest = validate_manifest(e.load_json(path), args.version)

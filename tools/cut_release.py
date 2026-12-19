@@ -15,6 +15,7 @@ import argparse
 from datetime import datetime, timezone
 import json
 import os
+import shutil
 from pathlib import Path
 import re
 import sys
@@ -370,7 +371,7 @@ def stage_engine_binaries(api, approval, dest, engine_tag):
     return dest
 
 
-def download_dev_assets(api, manifest, repo_root):
+def download_dev_assets(api, manifest, repo_root, *, stage_unified=False):
     """Download and verify each model, caching unified release metadata and shared bytes.
 
     Legacy approve-* releases retain their exact inventory checks. A unified release
@@ -395,6 +396,8 @@ def download_dev_assets(api, manifest, repo_root):
     source_archives = manifest['engine'].get(SOURCE_ARCHIVES)
     publish_evidence = evidence_published(manifest)
     unified = runtimes_unified(manifest)
+    pack_unified = unified is not None or stage_unified
+    unified_archive_name = unified['archive'] if unified is not None else f"rexl3-runtimes-{manifest['version']}.tar.gz"
     unified_entries = {}
     original_api = api
 
@@ -496,7 +499,7 @@ def download_dev_assets(api, manifest, repo_root):
                     target.write_bytes(path.read_bytes())
                     target.chmod(0o755)
         prefix = asset_prefix(item)
-        if unified is None:
+        if not pack_unified:
             (work / (prefix + '-approval.json')).write_bytes(approval.read_bytes())
         else:
             ap_name = prefix + '-approval.json'
@@ -521,7 +524,7 @@ def download_dev_assets(api, manifest, repo_root):
                 record = source_archives[target.name]
                 e.require(len(data) == record['bytes'] and hashlib_hex(data) == record['sha256'],
                           'engine source bytes differ from the manifest: ' + target.name)
-            if unified is not None and kind in ('bundle', 'source'):
+            if pack_unified and kind in ('bundle', 'source'):
                 name = f'{prefix}-{kind}.tar.gz'
                 e.require(unified_entries.get(name, data) == data,
                           'unified runtime archive member collision: ' + name)
@@ -532,10 +535,12 @@ def download_dev_assets(api, manifest, repo_root):
                           'release asset collision: ' + target.name)
             else:
                 target.write_bytes(data)
-    if unified is not None:
-        built = build_unified_runtimes_archive(unified_entries, work / unified['archive'])
-        e.require(built['sha256'] == unified['sha256'] and built['bytes'] == unified['bytes'],
-                  'unified runtime archive differs from the manifest: ' + unified['archive'])
+    built_unified = None
+    if pack_unified:
+        built_unified = build_unified_runtimes_archive(unified_entries, work / unified_archive_name)
+        if unified is not None:
+            e.require(built_unified['sha256'] == unified['sha256'] and built_unified['bytes'] == unified['bytes'],
+                      'unified runtime archive differs from the manifest: ' + unified['archive'])
     for name in source_archives or {}:
         e.require((work / name).is_file(), 'manifest names an engine source archive no model was sealed from: ' + name)
     # Engine artifacts named by the manifest come from the dev engine release.
@@ -661,6 +666,16 @@ def cut(api, repo, version, mode, repo_root='.'):
                   f"and wrapper sources into {unified['archive']} ({unified['bytes']} bytes, sha256 {unified['sha256']})")
         print(f'DRY_RUN_OK would tag {version} at {merge_commit} and publish the release with the verified dev assets')
         return 0
+    if mode == 'stage-runtime-assets':
+        work = download_dev_assets(api, manifest, repo_root, stage_unified=True)
+        try:
+            archive_name = f'rexl3-runtimes-{version}.tar.gz'
+            archive_path = work / archive_name
+            record = {'archive': archive_name, 'sha256': e.sha256_file(archive_path), 'bytes': archive_path.stat().st_size}
+            print(json.dumps({'runtime_assets': record}, indent=2, sort_keys=True))
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+        return 0
     # --publish: create the tag (ruleset must currently allow exactly this tag), draft release, upload, verify, publish.
     work = download_dev_assets(api, manifest, repo_root)
     created = api.post(f'/repos/{repo}/git/refs',
@@ -687,16 +702,20 @@ def main(argv=None):
     parser.add_argument('--repo-root', default='.')
     parser.add_argument('--publish', action='store_true')
     parser.add_argument('--verify', action='store_true')
+    parser.add_argument('--stage-runtime-assets', action='store_true',
+                        help='download and verify dev assets, build rexl3-runtimes-<version>.tar.gz and print its manifest block')
     parser.add_argument('--token')
     args = parser.parse_args(argv)
     token = args.token or os.environ.get('GH_TOKEN')
     if not token:
         print('cut_release.py requires GH_TOKEN in the environment', file=sys.stderr)
         return 2
-    if args.publish and args.verify:
-        print('--publish and --verify are mutually exclusive', file=sys.stderr)
+    modes = sum(bool(x) for x in (args.publish, args.verify, args.stage_runtime_assets))
+    if modes > 1:
+        print('--publish, --verify and --stage-runtime-assets are mutually exclusive', file=sys.stderr)
         return 2
-    mode = 'verify' if args.verify else 'publish' if args.publish else 'dry'
+    mode = ('verify' if args.verify else 'publish' if args.publish
+            else 'stage-runtime-assets' if args.stage_runtime_assets else 'dry')
     try:
         api = Api(token, args.repo)
         return cut(api, args.repo, args.version, mode, repo_root=args.repo_root)

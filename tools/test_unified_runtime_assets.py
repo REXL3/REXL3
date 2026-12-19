@@ -1,5 +1,5 @@
 """One unified runtime archive for every model: manifest block, deterministic builder, hardened verifier,
-and the cut/attest/notes paths that publish it instead of three assets per model (Q292).
+and the cut/attest/notes paths that publish it instead of three assets per model.
 
 Every asset the old layout published per model (the sealed approval, the runtime bundle and the wrapper
 corresponding source) still travels with the release and is still checked against its sealed approval: it
@@ -51,6 +51,7 @@ def manifest_with(version=VERSION, **block):
     doc['version'] = version
     doc['engine']['engine_release_tag'] = 'engine-v0.1.1-11111111'
     doc['engine']['dev_commit'] = '11111111' * 5
+    doc['engine']['artifacts']['rexl3-install.sh'] = HEX64
     doc['runtime_assets'] = runtime_block(version, **block)
     return doc
 
@@ -139,7 +140,7 @@ class RuntimeAssetsKeyTest(unittest.TestCase):
         doc = base_manifest()
         doc['version'] = VERSION
         doc['runtime_assets'] = runtime_block()
-        doc['engine']['artifacts'] = {name: HEX64}
+        doc['engine']['artifacts'] = {'rexl3-install.sh': HEX64, name: HEX64}
         with self.assertRaisesRegex(ValueError, 'collides'):
             rm.validate_manifest(doc, VERSION)
         with self.assertRaisesRegex(ValueError, 'collides'):
@@ -148,12 +149,21 @@ class RuntimeAssetsKeyTest(unittest.TestCase):
         # the block's own check still refuses one placed there on an unvalidated manifest.
         doc = base_manifest()
         doc['version'] = VERSION
+        doc['engine']['artifacts']['rexl3-install.sh'] = HEX64
         doc['runtime_assets'] = runtime_block()
         doc['engine'][rm.SOURCE_ARCHIVES] = {name: {'sha256': HEX64, 'bytes': 8}}
         with self.assertRaisesRegex(ValueError, 'collides'):
             rm.runtimes_unified(doc)
         with self.assertRaises(ValueError):
             rm.validate_manifest(doc, VERSION)
+
+    def test_missing_installer_in_engine_artifacts_is_refused(self):
+        doc = manifest_with()
+        del doc['engine']['artifacts']['rexl3-install.sh']
+        with self.assertRaisesRegex(ValueError, 'rexl3-install.sh'):
+            rm.validate_manifest(doc, VERSION)
+        with self.assertRaisesRegex(ValueError, 'rexl3-install.sh'):
+            rm.runtimes_unified(doc)
 
     def test_the_key_inside_engine_or_a_model_entry_is_refused(self):
         doc = manifest_with()
@@ -672,8 +682,14 @@ class DeriveCommandTest(unittest.TestCase):
             code = rm.main(list(args))
         return code, out.getvalue()
 
+    def test_missing_manifest_is_refused_unless_unverified_dir_is_passed(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(rm.main(['--repo-root', self.tmp.name, '--version', VERSION,
+                                      '--runtime-assets-dir', str(self.dir)]), 2)
+        self.assertFalse((self.dir / f'rexl3-runtimes-{VERSION}.tar.gz').exists())
+
     def test_the_block_names_the_directorys_files(self):
-        code, out = self.run_cli('--version', VERSION, '--runtime-assets-dir', str(self.dir))
+        code, out = self.run_cli('--version', VERSION, '--runtime-assets-dir', str(self.dir), '--unverified-dir')
         self.assertEqual(code, 0)
         block = json.loads(out)['runtime_assets']
         self.assertEqual(block['archive'], f'rexl3-runtimes-{VERSION}.tar.gz')
@@ -685,7 +701,7 @@ class DeriveCommandTest(unittest.TestCase):
     def test_a_rerun_over_the_same_assets_gives_the_same_block(self):
         first, second = [], []
         for out in (first, second):
-            code, text = self.run_cli('--version', VERSION, '--runtime-assets-dir', str(self.dir))
+            code, text = self.run_cli('--version', VERSION, '--runtime-assets-dir', str(self.dir), '--unverified-dir')
             self.assertEqual(code, 0)
             out.append(json.loads(text)['runtime_assets'])
         self.assertEqual(first, second)
@@ -755,11 +771,68 @@ class AdversarialHardeningTest(UnifiedFixture):
                 tar.addfile(ti, io.BytesIO(b'data'))
         with self.assertRaisesRegex(ValueError, 'global pax headers'):
             rm.verify_unified_runtimes_archive(buf2.getvalue(), {'a-v1-approval.json': (sha(b'data'), 4)})
+        # per-member pax headers rejected (not only global pax headers)
+        buf3 = io.BytesIO()
+        with gzip.GzipFile(filename='', mode='wb', fileobj=buf3, mtime=0) as gz:
+            with tarfile.open(fileobj=gz, mode='w', format=tarfile.PAX_FORMAT) as tar:
+                ti = tarfile.TarInfo('a-v1-approval.json')
+                ti.size, ti.mode, ti.mtime, ti.uid, ti.gid, ti.uname, ti.gname = 4, 0o644, 0, 0, 0, '', ''
+                ti.pax_headers = {'comment': 'member-evil'}
+                tar.addfile(ti, io.BytesIO(b'data'))
+        with self.assertRaisesRegex(ValueError, 'unsafe unified runtime archive member'):
+            rm.verify_unified_runtimes_archive(buf3.getvalue(), {'a-v1-approval.json': (sha(b'data'), 4)})
+        # CONTTYPE member rejected
+        ti_cont = tarfile.TarInfo('a-v1-approval.json')
+        ti_cont.size, ti_cont.mode, ti_cont.mtime, ti_cont.uid, ti_cont.gid = 4, 0o644, 0, 0, 0
+        ti_cont.uname, ti_cont.gname, ti_cont.type = '', '', tarfile.CONTTYPE
+        with self.assertRaisesRegex(ValueError, 'unsafe unified runtime archive member'):
+            rm.verify_unified_runtimes_archive(handcrafted([(ti_cont, b'data')]),
+                                               {'a-v1-approval.json': (sha(b'data'), 4)})
+        # non-zero uid/gid/mtime rejected
+        for kwargs in ({'uid': 1000}, {'mtime': 12345}):
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaisesRegex(ValueError, 'unsafe unified runtime archive member'):
+                    rm.verify_unified_runtimes_archive(
+                        handcrafted([regular('a-v1-approval.json', b'data', **kwargs)]),
+                        {'a-v1-approval.json': (sha(b'data'), 4)})
+        # trailing concatenated gzip member rejected
+        good = handcrafted([regular('a-v1-approval.json', b'data')])
+        extra_gz = gzip.compress(b'extra')
+        with self.assertRaisesRegex(ValueError, 'trailing bytes or concatenated gzip'):
+            rm.verify_unified_runtimes_archive(good + extra_gz, {'a-v1-approval.json': (sha(b'data'), 4)})
+        # unsorted member order rejected
+        unsorted = handcrafted([regular('b-v1-approval.json', b'2'), regular('a-v1-approval.json', b'1')])
+        with self.assertRaisesRegex(ValueError, 'not sorted canonically'):
+            rm.verify_unified_runtimes_archive(unsorted, {'a-v1-approval.json': (sha(b'1'), 1),
+                                                          'b-v1-approval.json': (sha(b'2'), 1)})
         # >256 MiB manifest bytes rejected
         bad = dict(self.manifest)
         bad['runtime_assets'] = dict(self.archive, bytes=rm.MAX_RUNTIMES_ARCHIVE_BYTES + 1)
         with self.assertRaisesRegex(ValueError, 'invalid runtime assets size'):
             rm.runtimes_unified(bad)
+
+    def test_stage_runtime_assets_computes_block_from_dev_release_and_checks_manifest(self):
+        # Stage directly from sealed dev release without runtime_assets in manifest yet
+        no_ra = dict(self.manifest)
+        del no_ra[rm.RUNTIME_ASSETS]
+        self.write_manifest(no_ra)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = c.cut(self.api(), REPO, VERSION, 'stage-runtime-assets', repo_root=self.root)
+        self.assertEqual(rc, 0)
+        computed = json.loads(out.getvalue())['runtime_assets']
+        self.assertEqual(computed, self.archive)
+        # If manifest already carries a wrong runtime_assets hash, staging refuses it before --publish
+        wrong = dict(self.manifest)
+        wrong[rm.RUNTIME_ASSETS] = dict(self.archive, sha256='0' * 64)
+        self.write_manifest(wrong)
+        with self.assertRaisesRegex(ValueError, 'differs from the manifest'):
+            c.cut(self.api(), REPO, VERSION, 'stage-runtime-assets', repo_root=self.root)
+
+    def test_own_changelog_fragment_parses_under_assemble_release_notes(self):
+        frag = Path(__file__).resolve().parent.parent / 'changes/unreleased/unified-runtime-assets.md'
+        parsed = n.parse_fragments(frag.parent)
+        self.assertTrue(any('#224' in item for item in parsed['NEW_FEATURES']))
 
 
 class NotesTest(UnifiedFixture):

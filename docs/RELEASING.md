@@ -227,11 +227,24 @@ models makes a long, repetitive asset list. A manifest may carry the optional to
   is fixed (mtime 0, root ownership, mode 0644) and the gzip stream carries no name and no time. The
   same files always give the same sha256, so the block can be computed before the cut and re-checked
   after it.
-- Print the block for a directory of the released assets (the archive is written there):
+- Compute and print the `runtime_assets` block directly from the sealed dev release (the same download
+  and verification path `--publish` runs, before tagging):
+
+  ```bash
+  python3 tools/cut_release.py --version vX.Y.Z --stage-runtime-assets
+  ```
+
+  Or pack a local directory of already-staged assets verified against `releases/vX.Y.Z/manifest.json`
+  (pass `--unverified-dir` only when intentionally packing without a manifest):
 
   ```bash
   python3 tools/release_manifest.py --version vX.Y.Z --runtime-assets-dir DIR
   ```
+
+- `validate_manifest` requires `rexl3-install.sh` in `engine.artifacts` whenever `runtime_assets` is
+  present, so a unified release always ships an install script alongside the archive. Confirm before
+  cutting that the `rexl3-install.sh` asset on `engine.engine_release_tag` includes `runtime_assets`
+  support.
 
 - `tools/cut_release.py --publish` runs every verification it runs today for every model: each
   dev-release approval is downloaded and checked against its pinned registry anchor, every bundle,
@@ -430,9 +443,11 @@ At the release PR:
 - [ ] If the release keeps its evidence archives on the development release, the manifest carries
       `"evidence_assets": "dev-release"`, the dry run prints `EVIDENCE_ON_DEV_RELEASE`, and no pack
       sheet or note points to an evidence release asset.
-- [ ] If the release publishes unified runtime assets, the manifest's `runtime_assets` block equals
-      the output of `tools/release_manifest.py --version vX.Y.Z --runtime-assets-dir DIR` for the
-      release's approval, bundle and wrapper-source assets, and the release notes list that archive.
+- [ ] If the release publishes unified runtime assets, `engine.artifacts` includes `rexl3-install.sh`
+      from an engine release whose installer supports `runtime_assets`, the manifest's `runtime_assets`
+      block matches `tools/cut_release.py --version vX.Y.Z --stage-runtime-assets`, the release notes
+      list that archive, and `docs/USER_GUIDE.md`, `README.md` and `docs/SECURITY_NOTES.md` match the
+      layout.
 - [ ] `releases/v<X.Y.Z>/NOTES.md` assembled from fragments via
       `tools/assemble_release_notes.py`; `CHANGELOG.md` entry added; consumed
       `changes/unreleased/*.md` fragments deleted.

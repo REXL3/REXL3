@@ -114,6 +114,20 @@ have=$(sha256sum rexl3-install.sh | cut -d' ' -f1)
 Read the script before you run it if you like; it does not use `sudo` and refuses to run as root. Releases before v0.1.4 have no install script: use the
 three steps below.
 
+**0. Unified runtime archive (when `runtime_assets` is in the manifest).** Releases whose manifest
+carries `runtime_assets` ship every model's approval, bundle and wrapper source inside one
+`rexl3-runtimes-$TAG.tar.gz` asset instead of per-model release files. Check the outer archive's
+SHA-256 and byte length against `manifest.json` at the tag before extracting only your model's
+`<runtime-id>-v<N>-approval.json` and `<runtime-id>-v<N>-bundle.tar.gz` members (as in section 4.4
+of the user guide), then run steps 1–3 below:
+
+```bash
+curl -fsSL "https://raw.githubusercontent.com/REXL3/REXL3/$TAG/releases/$TAG/manifest.json" -o manifest.json
+read -r RA_ARCHIVE RA_SHA RA_BYTES < <(python3 -I -c 'import json,sys
+ra=json.load(open(sys.argv[1]))["runtime_assets"]; print(ra["archive"], ra["sha256"], ra["bytes"])' manifest.json)
+echo "$RA_SHA  $RA_ARCHIVE" | sha256sum -c - && test "$(stat -c %s "$RA_ARCHIVE")" = "$RA_BYTES" && echo ARCHIVE_OK
+```
+
 **1. Check the approval against this repository's git tree.** Each release's manifest, committed at the release tag, records the
 SHA-256 of every approval it ships. Tags in this repository cannot be moved or deleted, so this anchor does not travel with the
 release assets. With `$TAG`, `$RUNTIME_ID` and the downloaded approval `$APPROVAL` as in the user guide (section 4.2):
@@ -146,7 +160,8 @@ gh attestation verify "$BUNDLE" -R REXL3/REXL3 \
   --source-ref refs/heads/main --deny-self-hosted-runners
 ```
 
-Repeat it for the approval and each engine binary. Keep `--signer-workflow` and `--source-ref`: without them an attestation made
+Repeat it for the approval and each engine binary (or, for a release carrying `runtime_assets`,
+verify the attestation on `rexl3-runtimes-$TAG.tar.gz` and each engine binary). Keep `--signer-workflow` and `--source-ref`: without them an attestation made
 by any other workflow or branch of this repository would also pass.
 
 What a passing check proves: that workflow, run from `main` on a GitHub-hosted runner, found these exact bytes on the published,

@@ -241,6 +241,9 @@ no-op, never workflow-level path or branch filters):
   present for `model/*` and for `engine/*` PRs that change behavior (tools/workflows), not for DOCS-only.
 - `model-completeness`: runs `tools/check_model_branch.py` for `model/<model>` PRs; no-op success otherwise.
 - `local-validation`: section 4; no-op success for non-model PRs and `model/*-approval` PRs.
+- `community-import-only`: section 10.1; fails, by design, an outside PR that changes engine source (imported into the
+  development repository, never merged here); passes maintainers' PRs and outside PRs without engine paths.
+- `license/cla`: the CLA bot's status (section 10); updates when the contributor signs.
 
 Security model for every workflow: `pull_request_target` (and `pull_request_review` only where needed),
 code and policy read from the protected base checkout only, never execute PR-head code, `permissions`

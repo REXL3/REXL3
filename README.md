@@ -382,7 +382,7 @@ Every released model must deliver, and prove at its real context and slot count:
 
 ## Checks and CI
 
-Every PR to `main` must pass four required checks, each of which always reports (job-level conditions
+Every PR to `main` must pass six required checks, each of which always reports (job-level conditions
 that succeed as a no-op; never workflow-level path or branch filters):
 
 - `verify` — the production gate: from the protected base revision, it downloads the authenticated seal
@@ -397,6 +397,9 @@ that succeed as a no-op; never workflow-level path or branch filters):
 - `local-validation` — for `release/v<X.Y.Z>` and `model/<model>` PRs that touch model trees, an APPROVED review
   at the exact PR head `commit_id` by a maintainer other than the author carrying a `LOCAL-VALIDATION v1` block
   covering every changed model; no-op success when no model trees changed.
+- `community-import-only` — fails, by design, an outside PR that changes engine source, which is imported into
+  the development repository and never merged here (CONTRIBUTING.md section 10.1); success otherwise.
+- `license/cla` — the CLA bot's status for the PR author (CONTRIBUTING.md section 10).
 
 `governance-audit` is a scheduled daily plus manual, read-only audit (not required): it fails when live
 releases, merged-PR reviews or live rulesets deviate from the committed policy on `main`.

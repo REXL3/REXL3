@@ -415,7 +415,7 @@ impl Tok {
                 eos.push(1);
             }
         }
-        let think_close = inner.token_to_id("</think>");
+        let think_close = inner.token_to_id("</think>").or_else(|| inner.token_to_id("[/THINK]"));
         let vocab = inner.get_vocab_size(true);
         Ok(Self {
             inner,

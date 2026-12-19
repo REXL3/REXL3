@@ -92,6 +92,7 @@ pub mod loader;
 pub mod logprob;
 pub mod mcv_vision;
 pub mod mhc;
+pub mod mistral5;
 pub mod mla;
 pub mod mla_gated;
 pub mod mla_prefill;

@@ -10,7 +10,9 @@
 
 pub mod backend;
 pub mod config;
+mod forward;
 pub mod model;
+mod mtp;
 pub mod weights;
 
 use crate::error::ModelError;

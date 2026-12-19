@@ -209,16 +209,31 @@ pub struct Fp8Weights {
     s: DevBuf,
     n: usize,
     k: usize,
-    exl3: Option<(crate::exl3_linear::Exl3Weights, std::sync::Mutex<DevBuf>)>,
+    exl3: Option<(crate::exl3_linear::Exl3Weights, std::sync::Arc<std::sync::Mutex<DevBuf>>)>,
 }
 
 impl Fp8Weights {
     /// Wrap an uploaded [`crate::exl3_linear::Exl3Weights`] (`k` inputs, `n` outputs) behind the `Fp8Weights` interface.
     pub fn from_exl3(exl: crate::exl3_linear::Exl3Weights) -> Result<Self, Fp8Error> {
-        let (k, n) = (exl.k, exl.n);
         let ws_b = exl.workspace_bytes(crate::exl3_linear::MAX_DECODE_ROWS).max(256);
-        let ws = DevBuf::alloc(ws_b)?;
-        Ok(Self { w: DevBuf::alloc(16)?, s: DevBuf::alloc(16)?, n, k, exl3: Some((exl, std::sync::Mutex::new(ws))) })
+        let ws = std::sync::Arc::new(std::sync::Mutex::new(DevBuf::alloc(ws_b)?));
+        Self::from_exl3_shared(exl, ws)
+    }
+
+    /// Wrap an uploaded [`crate::exl3_linear::Exl3Weights`] sharing a single caller-owned workspace across layers.
+    pub fn from_exl3_shared(
+        exl: crate::exl3_linear::Exl3Weights,
+        ws: std::sync::Arc<std::sync::Mutex<DevBuf>>,
+    ) -> Result<Self, Fp8Error> {
+        let (k, n) = (exl.k, exl.n);
+        let need = exl.workspace_bytes(crate::exl3_linear::MAX_DECODE_ROWS).max(256);
+        {
+            let mut guard = ws.lock().unwrap();
+            if guard.bytes() < need {
+                *guard = DevBuf::alloc(need)?;
+            }
+        }
+        Ok(Self { w: DevBuf::alloc(16)?, s: DevBuf::alloc(16)?, n, k, exl3: Some((exl, ws)) })
     }
 
     /// Upload `w` (`[n, k]`, one byte per element) and `s` (`[n/32, k/32]` E8M0 bytes), validating both.

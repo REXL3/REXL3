@@ -139,6 +139,9 @@ pub const BUILT_COMPONENTS: &[&str] = &[
     "exl3_pins_minicpmv",
     "topk_pad_mask",
     "forward_minicpmv4_7",
+    "mistral5_gdp",
+    "mistral5_sparse_mqa",
+    "mistral5_shortcut_moe",
     // MiniCPM-V-4.7 DSpark draft in the serving engine (E4b, gated on the real pack: the target's bits with a draft attached, the taps
     // against the residual, drafted == serial greedy and sampled for one and several streams, the draft's context after partly
     // accepted windows against the serial path, plan == allocations; section 15 of docs/MINICPMV4_7_INTEGRATION_PLAN.md): the
@@ -840,6 +843,7 @@ mod tests {
                 "bailing_moe_v3",
                 "inkling2_loop",
                 "qwen4_moe",
+                "mistral5_flash",
                 "toy"
             ]
         );
@@ -1006,7 +1010,8 @@ mod tests {
                 ("deepseek_v41", true),
                 ("bailing_moe_v3", true),
                 ("inkling2_loop", true),
-                ("qwen4_moe", true)
+                ("qwen4_moe", true),
+                ("mistral5_flash", false)
             ],
             "a family says true only when its snapshot and restore are proven cached == uncached (a new family starts at false; Flash-Next's bitwise GPU gate remains separate)"
         );
@@ -1185,7 +1190,8 @@ mod tests {
                 "deepseek_v41",
                 "bailing_moe_v3",
                 "inkling2_loop",
-                "qwen4_moe"
+                "qwen4_moe",
+                "mistral5_flash"
             ]
         );
     }

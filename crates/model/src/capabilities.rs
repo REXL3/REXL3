@@ -293,6 +293,21 @@ pub fn family(id: &str) -> Option<Capabilities> {
             ],
             no_capture(),
         ),
+        // EXL3 mul1 whole widths on routed experts (`gb_nm2_gemmk`), BF16 trunk (attention, GDP, dense FFN, shared experts, lm_head)
+        "mistral5_flash" => base(
+            "mistral5_flash",
+            vec![
+                ("attention", RoleMenu::stored()),
+                ("mlp", RoleMenu::stored()),
+                ("expert", RoleMenu::quantized(w())),
+                ("shared_expert", RoleMenu::stored()),
+                ("head", RoleMenu::stored()),
+                ("router", RoleMenu::stored()),
+                ("embed", RoleMenu::stored()),
+                ("norm", RoleMenu::stored()),
+            ],
+            no_capture(),
+        ),
         // the inventory check exists (whole widths, per-expert depths may differ); the engine does not
         "mimo_v2" => {
             let none = "not servable yet: this build has no engine for the family (its probe reports the components it needs)";

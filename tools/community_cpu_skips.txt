@@ -1,0 +1,70 @@
+# Tests the community-cpu check (CONTRIBUTING.md section 10.3, layer 2) skips. Each either asserts a wall-clock bound,
+# so its result depends on the runner's CPU speed and load, not on the change under test, or reads a binary fixture
+# the public tree leaves out (tensor payloads are not published). The workflow reads this file from the protected base
+# and passes each name to the test harness as `--skip <name>`. One test function name per line;
+# tools/test_community_cpu_overlay.py checks that each names exactly one test function under crates/ and is not part
+# of another test's name. They still run on maintainer hardware with every other engine test.
+
+# Image decoding at the pixel limit must finish within 30 s (crates/vision/tests/alloc_bounds.rs).
+decode_bombs_are_refused_before_they_are_allocated_and_the_rest_is_bounded
+
+# A looping chat template must use up its step budget within 60 s (crates/server/tests/template.rs).
+a_template_that_loops_without_end_is_stopped_and_real_templates_stay_inside_the_budget
+
+# Server request deadlines and cancellation timed against the clock (crates/server/tests/).
+deadline_covers_body_wait_and_running_and_queued_work
+nonstream_deadline_is_a_structured_504
+deadline_504_reclaims_and_no_partial_answers
+tcp_disconnect_during_prefill_cancels_before_deadline
+a_prompt_that_cannot_prefill_before_its_deadline_is_refused_at_once
+deadline_does_not_release_blocking_worker_credits_or_encode_next_image
+real_tcp_disconnect_notifies_render_and_decode_workers_before_deadline
+deadline_and_cancel_are_cooperative
+
+# Read a fixture the public tree leaves out. Nemotron omni layer-0 SSM fixture
+# (testdata/nemotron_omni/ssm/layer0_fixture.safetensors):
+the_ssm_fixture_header_reads_and_agrees_with_the_mamba_plan
+the_fixture_is_committed_at_its_size_and_its_inputs_regenerate
+the_layer0_ssm_matches_torch_fp32_within_1e4
+prefill_scan_equals_the_step_loop_within_1e6
+
+# Nemotron omni layer-1 MoE fixtures (empty stand-ins, tools/community_cpu_absent_fixtures.txt):
+route_picks_the_torch_indices_on_every_token
+the_fixture_has_the_measured_shapes
+
+# MiMo intervention direction files (testdata/mimo/intervention/directions/*.pt), crates/model/src/intervention.rs:
+a_direction_of_another_width_is_refused_naming_both_widths
+a_truncated_direction_file_with_a_matching_pin_is_an_error
+the_real_blackfrost_manifest_loads_and_expands
+a_corrupt_direction_file_is_refused_by_hash
+an_out_of_range_layer_is_refused_naming_both_sides
+a_weight_mutation_manifest_is_refused
+a_mock_forward_proves_the_apply_and_the_off_case
+the_test_zip_writer_round_trips_the_real_direction
+every_truncation_of_a_direction_zip_is_an_error
+zip_offsets_and_sizes_outside_the_file_are_errors
+every_truncation_of_the_pickle_is_handled_without_a_panic
+pickle_operands_that_run_past_the_end_are_errors
+a_payload_that_is_not_whole_elements_is_an_error
+
+# The same direction files, crates/model/tests/intervention_overlays.rs:
+a_direction_is_checked_against_the_width_the_pack_config_declares
+a_direction_file_cut_short_is_a_load_error_at_every_cut_of_its_tail
+
+# Output-correction reference fixture (crates/quant/testdata/output_correction/fixture.safetensors):
+held_documents_are_the_reference_split
+host_train_sums_equal_the_reference
+host_solve_matches_the_reference
+host_gate_decides_as_the_reference
+
+# EXL3 checkpoint shards (testdata/exl3_ckpt/*.safetensors), crates/exl3/tests/xcheck.rs:
+checkpoint_scan_matches_tensorfold
+
+# The shared attribution tool (tools/quant_attribution), not part of the public tree:
+scan_matches_the_shared_tool_on_its_synthetic_family
+
+# Read runtime entries at paths the public tree does not have (its runtimes/ entries are versioned folders, vN/):
+# runtimes/<family>/<model>/config/sampling_defaults.json (crates/server/src/api.rs) and
+# runtimes/ling-3.1/ling-3.1-flash-1019/profile.json (crates/server/tests/ling_reasoning_default.rs).
+every_shipped_sampling_defaults_file_parses
+the_shipped_profile_and_recipe_carry_the_default

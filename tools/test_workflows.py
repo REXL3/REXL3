@@ -237,5 +237,40 @@ class WorkflowStructureTest(unittest.TestCase):
         self.assertEqual(model['bypass_actors'], [])
 
 
+    def test_community_cpu_runs_head_code_without_secrets_and_with_the_base_harness(self):
+        body = text('community-cpu.yml')
+        on = body.split('\non:\n', 1)[1].split('\npermissions:', 1)[0]
+        # pull_request, never pull_request_target: head code must not run with a write token or secrets.
+        self.assertRegex(on, r'^  pull_request:\n')
+        self.assertNotIn('pull_request_target', body)
+        self.assertIn('types: [opened, synchronize, reopened]', on)
+        self.assertRegex(body, r'(?m)^permissions:\n  contents: read\n(?! )')
+        self.assertNotRegex(body, r'(?m)^\s+permissions:')
+        for unwanted in ('secrets.', 'github.token', ': write', 'actions/cache', 'id-token'):
+            self.assertNotIn(unwanted, body)
+        self.assertIn('ref: ${{ github.sha }}\n          path: candidate', body)
+        self.assertIn('ref: ${{ steps.parent.outputs.sha }}\n          path: base', body)
+        steps = body.split('\n    steps:\n', 1)[1]
+        self.assertLess(steps.index('path: candidate'), steps.index('id: parent'))
+        self.assertLess(steps.index('id: parent'), steps.index('path: base'))
+        overlay = steps.index('python3 -B -E -s base/tools/community_cpu_overlay.py --base base --candidate candidate')
+        self.assertLess(overlay, steps.index('cargo '))
+        self.assertLess(overlay, steps.index('rustup '))
+        for name in ('cargo fmt --all --check', 'cargo clippy --locked --workspace --all-targets -- --cap-lints warn',
+                     'cargo test --locked --workspace --no-fail-fast'):
+            self.assertIn(name, steps)
+        # Lint and tests report even after an earlier failure, but only with the base harness and toolchain in place.
+        self.assertEqual(steps.count("if: ${{ !cancelled() && steps.overlay.outcome == 'success' && steps.toolchain.outcome == 'success' }}"), 2)
+        # Wall-clock-bound and absent-fixture tests are skipped from the base's list, never from the candidate's.
+        self.assertIn("< <(grep -v -E '^[[:space:]]*(#|$)' ../base/tools/community_cpu_skips.txt)", steps)
+        self.assertIn('cargo test --locked --workspace --no-fail-fast -- "${skips[@]}"', steps)
+        self.assertNotIn('candidate/tools/community_cpu_skips', body)
+        # Only base tools run as Python; the candidate is only built and tested by cargo.
+        for call in re.findall(r'python3[^\n]*', body):
+            self.assertIn('base/tools/', call)
+        for line in body.splitlines():
+            if '${{ github.event.pull_request' in line:
+                self.assertRegex(line.strip(), r'^(REXL3_COMMIT: |group: )', line)
+
 if __name__ == '__main__':
     unittest.main()

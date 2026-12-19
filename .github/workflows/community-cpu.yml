@@ -70,7 +70,7 @@ jobs:
       - name: Check out the protected base (harness, fixtures, toolchain)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ steps.parent.outputs.sha }}
+          ref: ${{ github.sha }}
           path: base
           persist-credentials: false
       - name: Take toolchain, settings, tests and fixtures from the base

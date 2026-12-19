@@ -1,0 +1,111 @@
+name: community-intake
+# CONTRIBUTING.md section 10.3, layers 0, 1 and 3, for outside pull requests (a maintainer's pull request gets its
+# labels and a PASS). Runs from the protected base revision (pull_request_target): the checker is read from the base
+# checkout, and the pull request's head is never checked out or executed; its title, files and patches are read from
+# the API as data. PR values arrive via env, never inline expressions.
+# The contributor licence agreement is not checked here: the CLA bot reports it as its own status context
+# (license/cla), which updates when the contributor signs; it binds once the main-guard ruleset requires that context.
+# It re-runs on `edited` because it reads the description (template, attestations, linked issue, receipt); no other
+# event (labels, reviews, comments) triggers it.
+# The label job holds the one narrow write (pull-requests: write), checks nothing out and runs no repository code: it
+# applies only labels that match the fixed allow-list below, from the check job's output.
+# The import-only job is its own status context (community-import-only): it FAILs, by design, any outside pull request
+# that touches engine source, which is imported into the development repository and never merged here
+# (CONTRIBUTING.md section 10.1). It enforces that rule once the main-guard ruleset requires the context.
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited]
+permissions:
+  contents: read
+concurrency:
+  group: community-intake-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+defaults:
+  run:
+    shell: bash
+jobs:
+  community-intake:
+    name: community-intake
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      labels: ${{ steps.check.outputs.labels }}
+    steps:
+      - name: Check out the protected base (tools and policy)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: base
+          persist-credentials: false
+      - name: Intake, static and receipt checks
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REXL3_REPO: ${{ github.repository }}
+          REXL3_PR_NUMBER: ${{ github.event.pull_request.number }}
+          REXL3_CODEOWNERS: base/.github/CODEOWNERS
+        run: |
+          set -uo pipefail
+          umask 022
+          labels="$(mktemp)"
+          python3 -B -E -s base/tools/community_intake.py --labels-out "$labels"
+          status=$?
+          echo "labels=$(tr '\n' ' ' < "$labels")" >> "$GITHUB_OUTPUT"
+          exit $status
+  labels:
+    name: community-intake-labels
+    needs: community-intake
+    if: ${{ always() && needs.community-intake.outputs.labels != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Apply allow-listed labels
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REXL3_REPO: ${{ github.repository }}
+          REXL3_PR_NUMBER: ${{ github.event.pull_request.number }}
+          REXL3_LABELS: ${{ needs.community-intake.outputs.labels }}
+        run: |
+          set -euo pipefail
+          # A size label from an earlier push is removed when the size changes.
+          current="$(gh pr view "$REXL3_PR_NUMBER" -R "$REXL3_REPO" --json labels --jq '.labels[].name')"
+          for old in $current; do
+            if [[ "$old" =~ ^size/ && " $REXL3_LABELS " != *" $old "* ]]; then
+              gh pr edit "$REXL3_PR_NUMBER" -R "$REXL3_REPO" --remove-label "$old"
+            fi
+          done
+          for label in $REXL3_LABELS; do
+            if [[ "$label" =~ ^(size/(xs|s|m|l|xl)|scope/(engine|docs|tools|experimental|other)|build-inputs-changed)$ ]]; then
+              gh pr edit "$REXL3_PR_NUMBER" -R "$REXL3_REPO" --add-label "$label"
+            else
+              echo "refused label: $label" >&2
+              exit 1
+            fi
+          done
+  import-only:
+    name: community-import-only
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Check out the protected base (tools and policy)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: base
+          persist-credentials: false
+      - name: Engine source from outside is imported, never merged here
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REXL3_REPO: ${{ github.repository }}
+          REXL3_PR_NUMBER: ${{ github.event.pull_request.number }}
+          REXL3_CODEOWNERS: base/.github/CODEOWNERS
+        run: python3 -B -E -s base/tools/community_intake.py --import-only

@@ -9,6 +9,9 @@ repository whose manifest lists it (--base-repo, --head-repo, --head-ref).
 Layout is family/model: runtimes/<family>/<model>/v<N> with MODEL.json
 (schema rexl3.prod-model.v1). The old flat runtimes/<runtime-id>/v<N> layout is
 rejected; the registry key is <family>/<model>/v<N> and carries runtime_id.
+Experimental recipes (top-level experimental/, CONTRIBUTING.md section 10) are unsealed: by explicit rule the
+verifier never discovers or authenticates anything there, the folder must be a real directory (not a link), and the
+rule never reaches runtimes/, where a family folder named experimental is refused.
 """
 import argparse
 import os
@@ -25,6 +28,9 @@ except ImportError:
     import release_anchor
 
 SCHEMA = e.SCHEMA
+# Explicit skip rule for unsealed experimental recipes; see the module docstring. Its own TEST change carries the
+# tests that prove sealed-tree violations are still caught beside it (tools/test_verify_experimental.py).
+EXPERIMENTAL_DIR = 'experimental'
 sha256_file = e.sha256_file
 
 
@@ -129,14 +135,29 @@ def verify_tree(tree, approved_templates, *, trusted_approvals=None, assets_dir=
         return [str(tree) + ': ' + str(error)]
 
 
+def experimental_skipped(root):
+    """The explicit skip: True when the top-level experimental/ folder exists. It is never discovered or verified;
+    a link in its place is refused, so the skip cannot alias a sealed tree."""
+    path = Path(root) / EXPERIMENTAL_DIR
+    if not (path.exists() or path.is_symlink()):
+        return False
+    e.checked_path(path)
+    e.require(path.is_dir(), 'experimental/ must be a directory')
+    return True
+
+
 def discover(root):
-    """Return [(family, model, version_dir)] for the family/model layout; refuse the flat layout."""
+    """Return [(family, model, version_dir)] for the family/model layout; refuse the flat layout.
+
+    Only runtimes/ is walked. The top-level experimental/ folder is skipped by rule (experimental_skipped)."""
     runtimes = e.checked_path(Path(root) / 'runtimes')
     if not runtimes.exists():
         return []
     trees = []
     for base in sorted(runtimes.iterdir()):
         e.checked_path(base)
+        e.require(base.name != EXPERIMENTAL_DIR,
+                  'runtimes/experimental is reserved: experimental recipes live in the top-level experimental/ folder')
         if base.name in ('templates', 'template-v1', 'models') or not base.is_dir():
             continue
         direct = [entry for entry in base.iterdir()
@@ -170,6 +191,7 @@ def main(argv=None):
         registry = e.load_registry(args.trusted_approvals, args.trusted_approvals_sha256)
         candidate_registry = None
         new_keys = set()
+        skipped_experimental = experimental_skipped(args.root)
         trees = discover(args.root)
         discovered_keys = {tree_key(family, model, tree) for family, model, tree in trees}
         if args.base is not None:
@@ -210,6 +232,8 @@ def main(argv=None):
                                            trusted_source_registry=registry if args.base is not None else None))
         for problem in problems:
             print(problem)
+        if skipped_experimental:
+            print('experimental/: unsealed recipes, skipped by rule (never verified, never released)')
         print(f'{len(trees)} tree(s), {len(problems)} problem(s); {skipped} unchanged/skipped')
         return 1 if problems else 0
     except (ValueError, OSError, KeyError, TypeError) as error:

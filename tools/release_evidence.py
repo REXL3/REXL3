@@ -134,8 +134,12 @@ CARRIED_SOURCE_KEYS = frozenset({'source_engine_commit', 'source_engine_tree', '
                                  'source_receipt_sha256', 'rerun_gates'})
 CARRIED_SOURCE_OPTIONAL = frozenset({'source_model_lock', 'source_profile', 'source_runtime_id',
                                      'source_identity_receipt', 'source_bundle', 'source_bit_identity',
-                                     'source_effective_profile'})
+                                     'source_effective_profile', 'topology_carried_from'})
 CROSS_CHOICE_KEYS = frozenset({'source_profile', 'source_runtime_id', 'source_identity_receipt'})
+# Same-build topology harness deduplication: a non-canonical choice may carry the three host-harness
+# gates from its topology's canonical choice on the same engine build instead of re-running them.
+# The gate set is closed and any other gate is refused (fail-closed).
+TOPOLOGY_CARRY_GATES = frozenset({'capability', 'doctor', 'lifecycle'})
 # Unsealed source bundle (D88): a complete, all_pass qualification bundle of an earlier build may be a carry
 # source without a seal, only together with a bit-identity record proving that the target build answers that
 # bundle binary's requests (a full-window one included) with token-identical outputs.
@@ -382,6 +386,34 @@ def _validate_carried_raw(gate, raw, *, root, expected, source, runtime_files, t
                                                     lock_digest(unalias_pack_repos(target_lock), roles),
                                                     lock_digest(unalias_pack_revisions(target_lock), roles)),
                 'effective model lock differs: a pack record this choice fetches (%s) changed' % ', '.join(roles))
+        return
+    if 'topology_carried_from' in source:
+        # Rule B2: a host-harness gate (capability, doctor, lifecycle) carried from the canonical
+        # choice of the same topology on the exact same engine build and binary.
+        require(gate in TOPOLOGY_CARRY_GATES,
+                'topology_carried_from is only valid for harness gates (%s), not %s'
+                % (', '.join(sorted(TOPOLOGY_CARRY_GATES)), gate))
+        require(source['source_engine_commit'] == expected['engine_commit']
+                and source['source_engine_tree'] == expected['engine_tree']
+                and source['source_binary_sha256'] == expected['binary_sha256'],
+                'topology carry must come from the same engine build and binary')
+        require(raw.get('release_lock_sha256') == expected['release_lock_sha256'],
+                'topology carry: release_lock_sha256 differs between source and target choice')
+        require(raw['profile'] == source['topology_carried_from'] == source['source_profile']
+                and raw['runtime_id'] == source['source_runtime_id'],
+                'topology carry: raw evidence names a different source choice than the provenance')
+        require((raw['profile'], raw['runtime_id']) != (expected['profile'], expected['runtime_id']),
+                'topology carry: provenance names the target choice itself')
+        require(raw['topology'] == expected['topology'],
+                'topology carry: topology differs between source and target choice')
+        ref = source['source_identity_receipt']
+        observation_path = safe_file(root, relative_path(ref['path']))
+        require(sha256_file(observation_path) == ref['sha256'],
+                'topology carry: source identity observation hash drift')
+        observation = load_json(observation_path)
+        require(isinstance(observation, dict) and all(observation.get(k) == raw[k] for k in IDENTITY_KEYS),
+                'topology carry: the source identity observation does not describe the raw evidence')
+        _validate_observation(observation, {k: raw[k] for k in IDENTITY_KEYS})
         return
     # Rule B1: a quality/context gate carried from another choice of the same entry.
     require(gate in CROSS_CHOICE_GATES, 'cross-choice carry allows only quality and context, not ' + gate)
@@ -894,6 +926,13 @@ def validate_carried_gate_source(source):
     if cross:
         for key in ('source_profile', 'source_runtime_id'):
             require(isinstance(source[key], str) and ID.fullmatch(source[key]), 'invalid %s in carried-gate provenance' % key)
+    if 'topology_carried_from' in source:
+        require(isinstance(source['topology_carried_from'], str)
+                and ID.fullmatch(source['topology_carried_from']),
+                'invalid topology_carried_from in carried-gate provenance')
+        require(cross, 'topology_carried_from requires source_profile, source_runtime_id and source_identity_receipt')
+        require(source['source_profile'] == source['topology_carried_from'],
+                'topology_carried_from must equal source_profile')
 
 
 def carried_source_files(carried, root=None):
@@ -1151,6 +1190,8 @@ def validate_receipt(path, *, evidence_root, expected, runtime_files=None):
     require(path.is_relative_to(root), 'receipt escapes evidence root')
     doc = load_json(path)
     require(doc.get('schema') == RECEIPT_SCHEMA, 'qualification schema required')
+    if 'choice_closure_sha256' in doc:
+        full_hash(doc['choice_closure_sha256'], HEX64)
     validate_identity(doc)
     validate_identity(expected)
     require(all(doc[k] == expected[k] for k in IDENTITY_KEYS), 'receipt identity drift')
@@ -1175,7 +1216,7 @@ def validate_receipt(path, *, evidence_root, expected, runtime_files=None):
     require(isinstance(gates, dict) and set(GATES) <= set(gates), 'missing required gates')
     carried = doc.get('carried_gates')
     if carried is not None:
-        validate_carried_gates(carried, gates, rerun=doc.get('rerun_gates'))
+        validate_carried_gates(carried, gates, rerun=doc.get('rerun_gates'), profile=doc.get('profile'))
     exactness_cases, capability_cases = [], []
     for gate, result in gates.items():
         source = carried.get(gate) if carried is not None else None
@@ -1203,7 +1244,7 @@ def require_cross_choice_exactness(carried, gates, exactness_cases, expected):
     that fills the window up to the reply budget plus ``FULL_WINDOW_MARGIN``.
     ``exactness_cases`` are that gate's validated raw cases.
     """
-    if not carried or not any(isinstance(s, dict) and 'source_profile' in s for s in carried.values()):
+    if not carried or not any(isinstance(s, dict) and 'source_profile' in s and 'topology_carried_from' not in s for s in carried.values()):
         return
     exactness = gates.get('exactness')
     require('exactness' not in carried and isinstance(exactness, dict) and exactness.get('status') == 'PASS',
@@ -1289,7 +1330,7 @@ def validate_source_bundle(root, gate, source, carried_result, expected, seen):
     validate_bit_identity(load_json(bit_path), source=source, expected=expected)
 
 
-def validate_carried_gates(carried, gates, *, rerun=None):
+def validate_carried_gates(carried, gates, *, rerun=None, profile=None):
     """Validate a receipt's explicit ``carried_gates`` provenance block.
 
     Rules (owner decision D40, review N1/N2):
@@ -1315,6 +1356,13 @@ def validate_carried_gates(carried, gates, *, rerun=None):
     require(len(carried) < len(GATES), 'a receipt must run at least one gate fresh on the target build')
     for name, source in carried.items():
         validate_carried_gate_source(source)
+        if 'topology_carried_from' in source:
+            require(name in TOPOLOGY_CARRY_GATES,
+                    'topology_carried_from is only valid for harness gates (%s), not %s'
+                    % (', '.join(sorted(TOPOLOGY_CARRY_GATES)), name))
+            if profile is not None:
+                require(source['topology_carried_from'] != profile,
+                        'topology_carried_from cannot name the receipt profile itself: ' + str(profile))
         require(source['rerun_gates'], 'rerun_gates must name at least one real gate re-run on the target build')
         require(not set(source['rerun_gates']) & {name}, 'gate both fresh and carried-forward: ' + name)
     all_rerun = set().union(*(source['rerun_gates'] for source in carried.values())) if carried else set()
@@ -1963,16 +2011,29 @@ def verify_assets(approval_path, *, registry, approved_templates, engine_dir=Non
             # needs no registry entry.
             entries = source_registry.get('approvals', {})
             for gate, spec in carried.items():
-                require(spec['source_engine_commit'] != expected['engine_commit'],
-                        'carried gate source must name an earlier engine build than the target: ' + gate)
-                if 'source_bundle' in spec:
-                    # An unsealed source bundle (D88) is pinned by its receipt digest and the whole bundle
-                    # shipped in the evidence, under a bit-identity record; validate_receipt re-proved both.
-                    continue
-                candidates = source_candidates(entries, doc['runtime_id'], expected['profile'], spec)
-                require(candidates,
-                        'carried gate source approval not pinned in the trusted registry: ' + gate)
-                source_profile = spec.get('source_profile', expected['profile'])
+                if 'topology_carried_from' in spec:
+                    require(gate in TOPOLOGY_CARRY_GATES,
+                            'topology_carried_from is only valid for harness gates: ' + gate)
+                    require(spec['source_engine_commit'] == expected['engine_commit']
+                            and spec['source_engine_tree'] == expected['engine_tree']
+                            and spec['source_binary_sha256'] == expected['binary_sha256'],
+                            'topology carry source must match the target engine build and binary: ' + gate)
+                    source_runtime_id = spec['source_runtime_id']
+                    source_profile = spec['source_profile']
+                    candidates = source_candidates(entries, source_runtime_id, source_profile, spec)
+                    require(candidates,
+                            'topology carry source approval not pinned in the trusted registry: ' + gate)
+                else:
+                    require(spec['source_engine_commit'] != expected['engine_commit'],
+                            'carried gate source must name an earlier engine build than the target: ' + gate)
+                    if 'source_bundle' in spec:
+                        # An unsealed source bundle (D88) is pinned by its receipt digest and the whole bundle
+                        # shipped in the evidence, under a bit-identity record; validate_receipt re-proved both.
+                        continue
+                    candidates = source_candidates(entries, doc['runtime_id'], expected['profile'], spec)
+                    require(candidates,
+                            'carried gate source approval not pinned in the trusted registry: ' + gate)
+                    source_profile = spec.get('source_profile', expected['profile'])
                 pinned = {(entry.get('binary_sha256'),
                            (entry.get('profiles') or {}).get(source_profile, {}).get('receipt', {}).get('sha256'))
                           for entry in candidates}

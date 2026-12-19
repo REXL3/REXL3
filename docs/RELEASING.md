@@ -92,8 +92,9 @@ A `release/v<X.Y.Z>` branch is opened by a maintainer only (CONTRIBUTING.md sect
   {`dev_commit`, `dev_tree`, `engine_release_tag`, artifact digests}, `models` [{`family`, `model`,
   `version` (v<N>), `runtime_id`, `approval_sha256`, and for a carried-forward model
   `carried_forward`, `qualified_engine_release_tag`, `qualification_tier`, `scope_diff_base`}],
-  `notes`. Two keys are optional: `engine.source_archives` ("Shared engine source archive" below) and
-  the top-level `evidence_assets` ("Evidence archives kept on the development release" below). The
+  `notes`. Three keys are optional: `engine.source_archives` ("Shared engine source archive" below),
+  the top-level `evidence_assets` ("Evidence archives kept on the development release" below) and the
+  top-level `runtime_assets` ("Unified runtime assets" below). The
   release PR attaches the release-scope classification (`tools/release_scope.py
   classify` output) for each model, naming its tier and its scope base (the exact commit the tier
   was assessed against).
@@ -187,7 +188,8 @@ A manifest may carry the optional key `engine.source_archives` to publish each d
 - The expected asset set is then four assets per model (approval, bundle, wrapper source, evidence),
   one shared engine-source asset per distinct digest, and the engine artifacts. It is three assets
   per model (approval, bundle, wrapper source) when the manifest also keeps the evidence archives on
-  the development release (next section).
+  the development release (next section), and only the engine-source asset per model when it also
+  publishes unified runtime assets ("Unified runtime assets" below).
 - Without the key nothing changes: `v0.1.0` and `v0.1.1` keep their per-model
   `<runtime-id>-v<N>-engine-source.tar.gz` assets and verify as published. To verify an older
   release, run `--verify` with `--repo-root` at an export of that release's tag when main has since
@@ -200,6 +202,74 @@ lists the same models, versions and approval hashes, and the same `engine` block
 `engine.source_archives`. Its models are not `carried_forward` (that names an earlier engine release
 than the manifest's). Its release PR changes only `releases/v<X.Y.Z>/`, `CHANGELOG.md` and the
 consumed fragments: no tree and no registry anchor changes, so nothing is resealed or requalified.
+
+## Unified runtime assets
+
+A model's published runtime is its sealed approval, its runtime bundle and its wrapper corresponding
+source. A release that lists them per model publishes three assets for every model, so a group of
+models makes a long, repetitive asset list. A manifest may carry the optional top-level key
+`runtime_assets` to publish exactly one deterministic archive of those files instead:
+
+```json
+"runtime_assets": {
+  "archive": "rexl3-runtimes-v<X.Y.Z>.tar.gz",
+  "sha256": "<64 hex>",
+  "bytes": <size>
+}
+```
+
+- `archive` is bound to the manifest's `version` (`rexl3-runtimes-v<X.Y.Z>.tar.gz`) and must not
+  collide with an engine artifact or a shared engine-source archive. `sha256` is 64 lowercase hex and
+  `bytes` a positive integer. Any other shape is refused, and the key inside `engine` or a model entry
+  is refused: it is a top-level key like `evidence_assets`.
+- The archive is deterministic. Members are flat release asset basenames
+  (`<runtime-id>-v<N>-approval.json`, `-bundle.tar.gz`, `-source.tar.gz`), sorted; every tar header
+  is fixed (mtime 0, root ownership, mode 0644) and the gzip stream carries no name and no time. The
+  same files always give the same sha256, so the block can be computed before the cut and re-checked
+  after it.
+- Compute and print the `runtime_assets` block directly from the sealed dev release (the same download
+  and verification path `--publish` runs, before tagging):
+
+  ```bash
+  python3 tools/cut_release.py --version vX.Y.Z --stage-runtime-assets
+  ```
+
+  Or pack a local directory of already-staged assets verified against `releases/vX.Y.Z/manifest.json`
+  (pass `--unverified-dir` only when intentionally packing without a manifest):
+
+  ```bash
+  python3 tools/release_manifest.py --version vX.Y.Z --runtime-assets-dir DIR
+  ```
+
+- `validate_manifest` requires `rexl3-install.sh` in `engine.artifacts` whenever `runtime_assets` is
+  present, so a unified release always ships an install script alongside the archive. Confirm before
+  cutting that the `rexl3-install.sh` asset on `engine.engine_release_tag` includes `runtime_assets`
+  support.
+
+- `tools/cut_release.py --publish` runs every verification it runs today for every model: each
+  dev-release approval is downloaded and checked against its pinned registry anchor, every bundle,
+  source, engine source and evidence archive is verified against that sealed approval, and the
+  evidence receipts and raw files are re-validated. What changes is only where the verified approval,
+  bundle and wrapper source go: the tool packs them into the unified archive and refuses the cut
+  unless that archive's sha256 and size equal the manifest's block. Evidence archives are still
+  downloaded and verified; `evidence_assets: "dev-release"` still keeps them off the release.
+- The expected asset set is then the engine artifacts, the engine source (shared with
+  `engine.source_archives` or per model), the evidence archives when the manifest publishes them, and
+  this one archive. With `engine.source_archives` and `evidence_assets: "dev-release"` a release of
+  any number of models has exactly five assets: `rexl3-serve`, `rexl3-cluster`,
+  `rexl3-install.sh`, the shared `rexl3-engine-source-*.tar.gz` and `rexl3-runtimes-v<X.Y.Z>.tar.gz`.
+- `--verify` downloads the published archive and re-checks its outer size and sha256 against the
+  manifest, then every member against the sealed approvals on the checkout: a member that is missing,
+  extra, duplicated, not a regular file (symlink, hardlink, directory, device, FIFO), named with a
+  path or `..`, or differs in size or sha256 is refused.
+- `tools/attest_release.py` adds one subject for the archive instead of the per-model files, and
+  performs the same member verification on the bytes it downloaded, so a release whose archive holds
+  a member the sealed approvals do not name gets no attestation.
+- `tools/assemble_release_notes.py` lists the archive with its sha256 and size, and still prints each
+  model's sealed `approval_sha256` (naming the archive that carries it); it does not claim per-model
+  downloads that the release page does not have.
+- Without the key nothing changes: `v0.1.0` to `v0.1.4` keep their per-model assets and verify as
+  published.
 
 ## Evidence archives kept on the development release
 
@@ -292,7 +362,8 @@ command, tag or checkout needs a new packet.
 ## Release attestations
 
 Every asset of a published release (approvals, bundles, wrapper and engine source archives, evidence
-archives when published, engine binaries) gets a GitHub artifact attestation: a SLSA build-provenance
+archives when published, engine binaries, the unified runtime archive when the manifest carries one)
+gets a GitHub artifact attestation: a SLSA build-provenance
 statement signed through Sigstore and stored with this repository. The `attest-release` workflow
 (`.github/workflows/attest-release.yml`) makes it. A maintainer runs the workflow from `main` after
 the ceremony (step 6); it refuses any other branch.
@@ -372,6 +443,11 @@ At the release PR:
 - [ ] If the release keeps its evidence archives on the development release, the manifest carries
       `"evidence_assets": "dev-release"`, the dry run prints `EVIDENCE_ON_DEV_RELEASE`, and no pack
       sheet or note points to an evidence release asset.
+- [ ] If the release publishes unified runtime assets, `engine.artifacts` includes `rexl3-install.sh`
+      from an engine release whose installer supports `runtime_assets`, the manifest's `runtime_assets`
+      block matches `tools/cut_release.py --version vX.Y.Z --stage-runtime-assets`, the release notes
+      list that archive, and `docs/USER_GUIDE.md`, `README.md` and `docs/SECURITY_NOTES.md` match the
+      layout.
 - [ ] `releases/v<X.Y.Z>/NOTES.md` assembled from fragments via
       `tools/assemble_release_notes.py`; `CHANGELOG.md` entry added; consumed
       `changes/unreleased/*.md` fragments deleted.

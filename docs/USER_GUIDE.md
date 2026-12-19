@@ -137,7 +137,10 @@ recipe): they are assets of the same release, named in the approval's `engine_bi
 needed to run a model. A release may publish the engine source once for all its models, as
 `rexl3-engine-source-<X.Y.Z>-<8hex>.tar.gz`, in place of one `-engine-source.tar.gz` per model; the
 release notes list it under "Assets and checksums". A release may also keep its `-evidence.tar.gz`
-archives off the release page; its notes then say so and give each archive's sha256.
+archives off the release page; its notes then say so and give each archive's sha256. A release whose
+manifest carries `runtime_assets` packs every model's approval, bundle and wrapper source into one
+`rexl3-runtimes-<tag>.tar.gz` asset instead of publishing three files per model; `rexl3-install.sh`
+and the manual route below handle both layouts automatically.
 
 `<runtime-id>` is the prefix of your model's asset names on the release page (the
 [README](../README.md) lists the runtime ids). `v<N>` is that model's version in the release. The
@@ -154,9 +157,10 @@ never use it to find a file.
 
 Each file is checked against a SHA-256 before it is used, in this order:
 
-1. the approval against `approval_sha256` in the manifest at the tag;
-2. the bundle against `bundle.sha256` in the approval (its size is `bundle.bytes`);
-3. each engine binary against its `sha256` in the approval's `engine_binaries` (and `bytes`).
+1. when the manifest carries `runtime_assets`, the unified `rexl3-runtimes-<tag>.tar.gz` archive against `runtime_assets.sha256` and `runtime_assets.bytes` in the manifest at the tag, before extracting only your model's `<runtime-id>-v<N>-approval.json` and `<runtime-id>-v<N>-bundle.tar.gz` members;
+2. the approval against `approval_sha256` in the manifest at the tag;
+3. the bundle against `bundle.sha256` in the approval (its size is `bundle.bytes`);
+4. each engine binary against its `sha256` in the approval's `engine_binaries` (and `bytes`).
 
 The manual route (section 4.4) runs `sha256sum -c` for each, inside a `set -euo pipefail` subshell,
 so a mismatch stops it before anything is extracted or made executable. To look at the values yourself
@@ -200,13 +204,33 @@ DL=$(mktemp -d "$HOME/rexl3-dl.XXXXXX"); cd "$DL"; echo "downloads kept in $DL"
 # 1. The release manifest at the tag names your model's version and its approval's SHA-256
 get "https://raw.githubusercontent.com/REXL3/REXL3/$TAG/releases/$TAG/manifest.json" manifest.json
 PICK=$(python3 -I -c 'import json,sys
-[m] = [m for m in json.load(open(sys.argv[1]))["models"] if m["runtime_id"] == sys.argv[2]]
-print(m["version"], m["approval_sha256"])' manifest.json "$RUNTIME_ID")
-read -r N SHA <<<"$PICK"
-get "$BASE/$RUNTIME_ID-$N-approval.json" approval.json
+doc = json.load(open(sys.argv[1]))
+[m] = [m for m in doc["models"] if m["runtime_id"] == sys.argv[2]]
+ra = doc.get("runtime_assets") or {}
+print(m["version"], m["approval_sha256"], ra.get("archive", "-"), ra.get("sha256", "-"), ra.get("bytes", 0))' manifest.json "$RUNTIME_ID")
+read -r N SHA RA_ARCHIVE RA_SHA RA_BYTES <<<"$PICK"
+if [ "$RA_ARCHIVE" != "-" ]; then
+  # Unified layout: verify the outer archive against manifest.runtime_assets, then extract only the two named members
+  get "$BASE/$RA_ARCHIVE" "$RA_ARCHIVE"
+  echo "$RA_SHA  $RA_ARCHIVE" | sha256sum -c -
+  test "$(stat -c %s "$RA_ARCHIVE")" = "$RA_BYTES"
+  python3 -I -c 'import pathlib,sys,tarfile
+arch, ap, bun = sys.argv[1], sys.argv[2], sys.argv[3]
+want = {ap: "approval.json", bun: "bundle.tar.gz"}
+got = set()
+with tarfile.open(arch, "r:gz") as tar:
+    for m in tar:
+        if m.name in want:
+            assert m.type == tarfile.REGTYPE and m.mode == 0o644 and not m.pax_headers and m.name not in got
+            pathlib.Path(want[m.name]).write_bytes(tar.extractfile(m).read())
+            got.add(m.name)
+assert got == set(want)' "$RA_ARCHIVE" "$RUNTIME_ID-$N-approval.json" "$RUNTIME_ID-$N-bundle.tar.gz"
+else
+  get "$BASE/$RUNTIME_ID-$N-approval.json" approval.json
+  get "$BASE/$RUNTIME_ID-$N-bundle.tar.gz" bundle.tar.gz
+fi
 echo "$SHA  approval.json" | sha256sum -c -
 # 2. The bundle's SHA-256 must equal bundle.sha256 in the approval, before anything is extracted
-get "$BASE/$RUNTIME_ID-$N-bundle.tar.gz" bundle.tar.gz
 python3 -I -c 'import json,sys;print(json.load(open(sys.argv[1]))["bundle"]["sha256"]+"  bundle.tar.gz")' approval.json | sha256sum -c -
 # 3. Each engine binary the approval names (the bundle ships without bin/), checked the same way
 python3 -I -c 'import json,sys

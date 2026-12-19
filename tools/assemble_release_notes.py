@@ -20,11 +20,11 @@ import sys
 try:
     from . import release_evidence as e
     from . import model_layout as m
-    from .release_manifest import validate_manifest, evidence_published, manifest_approvals
+    from .release_manifest import validate_manifest, evidence_published, manifest_approvals, runtimes_unified
 except ImportError:
     import release_evidence as e
     import model_layout as m
-    from release_manifest import validate_manifest, evidence_published, manifest_approvals
+    from release_manifest import validate_manifest, evidence_published, manifest_approvals, runtimes_unified
 
 FRAGMENT_HEADINGS = {
     'Highlights': 'HIGHLIGHTS',
@@ -117,14 +117,21 @@ def supported_models_table(manifest, repo_root=None):
 
 def assets_section(manifest, repo_root=None):
     held = held_evidence(manifest, repo_root)
+    unified = runtimes_unified(manifest)
     lines = []
     for name, digest in manifest['engine']['artifacts'].items():
         lines.append(f'- `{name}` sha256 `{digest}`')
     for name, record in sorted((manifest['engine'].get('source_archives') or {}).items()):
         lines.append(f"- `{name}` sha256 `{record['sha256']}` ({record['bytes']} bytes): engine corresponding source, "
                      'published once for every model whose sealed approval names this digest')
+    if unified is not None:
+        lines.append(f"- `{unified['archive']}` sha256 `{unified['sha256']}` ({unified['bytes']} bytes): every "
+                     "model's sealed approval, runtime bundle and wrapper corresponding source, published as "
+                     'one release asset')
     for item in manifest['models']:
         line = f"- {item['family']}/{item['model']} {item['version']}: approval sha256 `{item['approval_sha256']}`"
+        if unified is not None:
+            line += f", inside `{unified['archive']}`"
         if held is not None:
             archive, digest, size, tag = held[(item['family'], item['model'], item['version'])]
             line += (f'; qualification evidence `{archive}` sha256 `{digest}` ({size} bytes), bound by the sealed '

@@ -15,6 +15,7 @@ import argparse
 from datetime import datetime, timezone
 import json
 import os
+import shutil
 from pathlib import Path
 import re
 import sys
@@ -27,12 +28,14 @@ try:
     from . import release_evidence as e
     from . import model_layout as m
     from .release_manifest import (validate_manifest, shared_engine_sources, shared_source_name, SOURCE_ARCHIVES,
-                                   evidence_published)
+                                   evidence_published, runtimes_unified, runtime_asset_members,
+                                   build_unified_runtimes_archive, verify_unified_runtimes_archive)
 except ImportError:
     import release_evidence as e
     import model_layout as m
     from release_manifest import (validate_manifest, shared_engine_sources, shared_source_name, SOURCE_ARCHIVES,
-                                  evidence_published)
+                                  evidence_published, runtimes_unified, runtime_asset_members,
+                                  build_unified_runtimes_archive, verify_unified_runtimes_archive)
 
 DEV_REPO = 'REXL3/REXL3-dev'
 API = 'https://api.github.com'
@@ -265,10 +268,19 @@ def model_assets(manifest, repo_root=None):
     A manifest with ``evidence_assets: "dev-release"`` publishes no per-model evidence archive: the
     archives stay on the development release, where download_dev_assets still verifies each one
     against its sealed approval. A manifest without the key is unchanged.
+
+    A manifest with ``runtime_assets`` publishes one unified ``rexl3-runtimes-<version>.tar.gz`` instead
+    of the per-model approval, bundle and wrapper-source assets (its engine source per model, shared or
+    per-model, and its evidence archives when published are unchanged). The set is then fixed whatever
+    the model count. A manifest without the key is unchanged.
     """
     kinds = ('bundle', 'source', 'engine-source', 'evidence')
     if not evidence_published(manifest):
         kinds = kinds[:-1]
+    unified = runtimes_unified(manifest)
+    if unified is not None:
+        # The approval, the bundle and the wrapper source travel inside the one archive.
+        kinds = tuple(kind for kind in kinds if kind not in ('bundle', 'source'))
     names = set(manifest['engine']['artifacts'])
     shared_sources = dict(shared_engine_sources(manifest, repo_root))
     names.update(shared_sources.values())
@@ -290,11 +302,14 @@ def model_assets(manifest, repo_root=None):
                 names.update(record['asset'] for record in engine.values())
     for item in manifest['models']:
         prefix = asset_prefix(item)
-        names.add(f'{prefix}-approval.json')
+        if unified is None:
+            names.add(f'{prefix}-approval.json')
         for kind in kinds:
             if kind == 'engine-source' and (item['family'], item['model'], item['version']) in shared_sources:
                 continue
             names.add(f'{prefix}-{kind}.tar.gz')
+    if unified is not None:
+        names.add(unified['archive'])
     return names
 
 
@@ -356,7 +371,7 @@ def stage_engine_binaries(api, approval, dest, engine_tag):
     return dest
 
 
-def download_dev_assets(api, manifest, repo_root):
+def download_dev_assets(api, manifest, repo_root, *, stage_unified=False):
     """Download and verify each model, caching unified release metadata and shared bytes.
 
     Legacy approve-* releases retain their exact inventory checks. A unified release
@@ -366,6 +381,11 @@ def download_dev_assets(api, manifest, repo_root):
     With ``evidence_assets: "dev-release"`` in the manifest nothing above changes: every evidence
     archive is still downloaded, extracted and verified against its sealed approval. Only the last
     step differs: the verified archive is not copied into the upload directory.
+
+    With ``runtime_assets`` in the manifest the same per-model downloads and verifications run, but the
+    verified approval, bundle and wrapper source of each model are collected into one unified archive
+    instead of separate files. The archive's sha256 and size must equal the manifest's block, so a
+    member that differs from its sealed approval in any byte refuses the cut.
     """
     root = Path(repo_root)
     registry = e.load_registry(root / 'runtimes/templates/APPROVALS.json')
@@ -375,6 +395,10 @@ def download_dev_assets(api, manifest, repo_root):
     byte_cache = {}
     source_archives = manifest['engine'].get(SOURCE_ARCHIVES)
     publish_evidence = evidence_published(manifest)
+    unified = runtimes_unified(manifest)
+    pack_unified = unified is not None or stage_unified
+    unified_archive_name = unified['archive'] if unified is not None else f"rexl3-runtimes-{manifest['version']}.tar.gz"
+    unified_entries = {}
     original_api = api
 
     class DownloadCache:
@@ -475,7 +499,14 @@ def download_dev_assets(api, manifest, repo_root):
                     target.write_bytes(path.read_bytes())
                     target.chmod(0o755)
         prefix = asset_prefix(item)
-        (work / (prefix + '-approval.json')).write_bytes(approval.read_bytes())
+        if not pack_unified:
+            (work / (prefix + '-approval.json')).write_bytes(approval.read_bytes())
+        else:
+            ap_name = prefix + '-approval.json'
+            ap_bytes = approval.read_bytes()
+            e.require(ap_name not in unified_entries,
+                      'unified runtime archive member collision: ' + ap_name)
+            unified_entries[ap_name] = ap_bytes
         for kind, field in (('bundle', 'bundle'), ('source', 'source_asset'), ('engine-source', 'engine_source_asset'),
                             ('evidence', 'evidence_asset')):
             if kind == 'evidence' and not publish_evidence:
@@ -493,11 +524,23 @@ def download_dev_assets(api, manifest, repo_root):
                 record = source_archives[target.name]
                 e.require(len(data) == record['bytes'] and hashlib_hex(data) == record['sha256'],
                           'engine source bytes differ from the manifest: ' + target.name)
+            if pack_unified and kind in ('bundle', 'source'):
+                name = f'{prefix}-{kind}.tar.gz'
+                e.require(unified_entries.get(name, data) == data,
+                          'unified runtime archive member collision: ' + name)
+                unified_entries[name] = data
+                continue
             if target.exists():
                 e.require(shared and e.sha256_file(target) == e.sha256_file(dest / archive),
                           'release asset collision: ' + target.name)
             else:
                 target.write_bytes(data)
+    built_unified = None
+    if pack_unified:
+        built_unified = build_unified_runtimes_archive(unified_entries, work / unified_archive_name)
+        if unified is not None:
+            e.require(built_unified['sha256'] == unified['sha256'] and built_unified['bytes'] == unified['bytes'],
+                      'unified runtime archive differs from the manifest: ' + unified['archive'])
     for name in source_archives or {}:
         e.require((work / name).is_file(), 'manifest names an engine source archive no model was sealed from: ' + name)
     # Engine artifacts named by the manifest come from the dev engine release.
@@ -580,6 +623,17 @@ def verify_published(api, repo, version, merge_commit, manifest, *, draft_ok=Fal
         asset = assets[name]
         if asset.get('size') != record['bytes'] or asset.get('digest') not in (None, 'sha256:' + record['sha256']):
             raise ValueError('published engine source differs from the manifest: ' + name)
+    unified = runtimes_unified(manifest)
+    if unified is not None:
+        e.require(repo_root is not None, 'unified runtime assets need the production tree')
+        asset = assets[unified['archive']]
+        if asset.get('size') != unified['bytes'] or asset.get('digest') not in (None, 'sha256:' + unified['sha256']):
+            raise ValueError('published runtime archive differs from the manifest: ' + unified['archive'])
+        data = api.download(f'/repos/{repo}/releases/assets/{asset["id"]}')
+        e.require(isinstance(data, bytes) and len(data) == unified['bytes'] and hashlib_hex(data) == unified['sha256'],
+                  'published runtime archive bytes differ from the manifest: ' + unified['archive'])
+        # Every member must still be the sealed approval, bundle or wrapper source it was cut from.
+        verify_unified_runtimes_archive(data, runtime_asset_members(manifest, repo_root))
     return release
 
 
@@ -606,7 +660,21 @@ def cut(api, repo, version, mode, repo_root='.'):
         if not evidence_published(manifest):
             print('EVIDENCE_ON_DEV_RELEASE the manifest keeps the per-model evidence archives on the development '
                   'release: --publish verifies each one against its sealed approval and does not upload it')
+        unified = runtimes_unified(manifest)
+        if unified is not None:
+            print(f"UNIFIED_RUNTIME_ASSETS the manifest packs {len(manifest['models'])} models' approvals, bundles "
+                  f"and wrapper sources into {unified['archive']} ({unified['bytes']} bytes, sha256 {unified['sha256']})")
         print(f'DRY_RUN_OK would tag {version} at {merge_commit} and publish the release with the verified dev assets')
+        return 0
+    if mode == 'stage-runtime-assets':
+        work = download_dev_assets(api, manifest, repo_root, stage_unified=True)
+        try:
+            archive_name = f'rexl3-runtimes-{version}.tar.gz'
+            archive_path = work / archive_name
+            record = {'archive': archive_name, 'sha256': e.sha256_file(archive_path), 'bytes': archive_path.stat().st_size}
+            print(json.dumps({'runtime_assets': record}, indent=2, sort_keys=True))
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
         return 0
     # --publish: create the tag (ruleset must currently allow exactly this tag), draft release, upload, verify, publish.
     work = download_dev_assets(api, manifest, repo_root)
@@ -634,16 +702,20 @@ def main(argv=None):
     parser.add_argument('--repo-root', default='.')
     parser.add_argument('--publish', action='store_true')
     parser.add_argument('--verify', action='store_true')
+    parser.add_argument('--stage-runtime-assets', action='store_true',
+                        help='download and verify dev assets, build rexl3-runtimes-<version>.tar.gz and print its manifest block')
     parser.add_argument('--token')
     args = parser.parse_args(argv)
     token = args.token or os.environ.get('GH_TOKEN')
     if not token:
         print('cut_release.py requires GH_TOKEN in the environment', file=sys.stderr)
         return 2
-    if args.publish and args.verify:
-        print('--publish and --verify are mutually exclusive', file=sys.stderr)
+    modes = sum(bool(x) for x in (args.publish, args.verify, args.stage_runtime_assets))
+    if modes > 1:
+        print('--publish, --verify and --stage-runtime-assets are mutually exclusive', file=sys.stderr)
         return 2
-    mode = 'verify' if args.verify else 'publish' if args.publish else 'dry'
+    mode = ('verify' if args.verify else 'publish' if args.publish
+            else 'stage-runtime-assets' if args.stage_runtime_assets else 'dry')
     try:
         api = Api(token, args.repo)
         return cut(api, args.repo, args.version, mode, repo_root=args.repo_root)

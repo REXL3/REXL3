@@ -225,7 +225,8 @@ class WorkflowStructureTest(unittest.TestCase):
         self.assertTrue(pr['required_review_thread_resolution'])
         self.assertEqual(pr['allowed_merge_methods'], ['squash', 'rebase'])
         checks = next(rule for rule in main['rules'] if rule['type'] == 'required_status_checks')['parameters']['required_status_checks']
-        self.assertEqual({c['context'] for c in checks}, {'verify', 'pr-rules', 'model-completeness', 'local-validation'})
+        self.assertEqual([c['context'] for c in checks], ['verify', 'pr-rules', 'model-completeness', 'local-validation',
+                                                         'community-import-only', 'license/cla'])
         self.assertEqual(main['bypass_actors'], [])
         tags = json.loads((ROOT / '.github/rulesets/protected-tags.json').read_text())
         self.assertEqual(tags['conditions']['ref_name']['include'], ['~ALL'])

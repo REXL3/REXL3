@@ -28,7 +28,9 @@
           {"context": "verify", "integration_id": 15368},
           {"context": "pr-rules"},
           {"context": "model-completeness"},
-          {"context": "local-validation"}
+          {"context": "local-validation"},
+          {"context": "community-import-only"},
+          {"context": "license/cla"}
         ]
       }
     }

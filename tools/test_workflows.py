@@ -182,6 +182,38 @@ class WorkflowStructureTest(unittest.TestCase):
             if 'inputs.tag' in line:
                 self.assertRegex(line.strip(), r'^(TAG: |ref: refs/tags/|group: attest-release-)', line)
 
+    def test_community_intake_reads_the_head_as_data_only(self):
+        body = text('community-intake.yml')
+        on = body.split('\non:\n', 1)[1].split('\npermissions:', 1)[0]
+        self.assertRegex(on, r'^  pull_request_target:\n')
+        self.assertIn('types: [opened, synchronize, reopened, edited]', on)
+        self.assertNotRegex(on, r'(?m)^  (pull_request|push|pull_request_review|issue_comment|workflow_run):')
+        self.assertRegex(body, r'(?m)^permissions:\n  contents: read\n')
+        # Checkouts are of the protected base only (the check job and the import-only job); the head is never checked out.
+        self.assertEqual(body.count('actions/checkout@'), 2)
+        self.assertEqual(body.count('ref: ${{ github.sha }}'), 2)
+        self.assertIn('ref: ${{ github.sha }}', body)
+        self.assertNotIn('head.sha', body)
+        self.assertNotIn('head.ref', body)
+        self.assertIn('python3 -B -E -s base/tools/community_intake.py', body)
+        check, labels = body.split('\n  labels:\n', 1)
+        labels, import_only = labels.split('\n  import-only:\n', 1)
+        # The import-only job: its own context, read-only, runs only the base tool in --import-only mode.
+        self.assertIn('name: community-import-only\n', import_only)
+        self.assertNotIn(': write', import_only)
+        self.assertIn('run: python3 -B -E -s base/tools/community_intake.py --import-only', import_only)
+        self.assertNotIn('needs:', import_only)
+        self.assertNotIn(': write', check.split('\njobs:\n', 1)[1])
+        # The label job: one narrow write, no checkout, no repository code, a fixed label allow-list.
+        perms = labels.split('permissions:\n', 1)[1].split('\n    steps:', 1)[0]
+        self.assertEqual([line.strip() for line in perms.splitlines()], ['pull-requests: write'])
+        self.assertNotIn('actions/checkout', labels)
+        self.assertNotIn('python', labels)
+        self.assertIn('=~ ^(size/(xs|s|m|l|xl)|scope/(engine|docs|tools|experimental|other)|build-inputs-changed)$', labels)
+        for line in body.splitlines():
+            if '${{ github.event.pull_request' in line:
+                self.assertRegex(line.strip(), r'^(REXL3_PR_NUMBER: |group: )', line)
+
     def test_ruleset_copies_match_section_8(self):
         import json
         main = json.loads((ROOT / '.github/rulesets/main-guard.json').read_text())
@@ -204,6 +236,41 @@ class WorkflowStructureTest(unittest.TestCase):
         self.assertEqual({r['type'] for r in model['rules']}, {'deletion', 'non_fast_forward'})
         self.assertEqual(model['bypass_actors'], [])
 
+
+    def test_community_cpu_runs_head_code_without_secrets_and_with_the_base_harness(self):
+        body = text('community-cpu.yml')
+        on = body.split('\non:\n', 1)[1].split('\npermissions:', 1)[0]
+        # pull_request, never pull_request_target: head code must not run with a write token or secrets.
+        self.assertRegex(on, r'^  pull_request:\n')
+        self.assertNotIn('pull_request_target', body)
+        self.assertIn('types: [opened, synchronize, reopened]', on)
+        self.assertRegex(body, r'(?m)^permissions:\n  contents: read\n(?! )')
+        self.assertNotRegex(body, r'(?m)^\s+permissions:')
+        for unwanted in ('secrets.', 'github.token', ': write', 'actions/cache', 'id-token'):
+            self.assertNotIn(unwanted, body)
+        self.assertIn('ref: ${{ github.sha }}\n          path: candidate', body)
+        self.assertIn('ref: ${{ steps.parent.outputs.sha }}\n          path: base', body)
+        steps = body.split('\n    steps:\n', 1)[1]
+        self.assertLess(steps.index('path: candidate'), steps.index('id: parent'))
+        self.assertLess(steps.index('id: parent'), steps.index('path: base'))
+        overlay = steps.index('python3 -B -E -s base/tools/community_cpu_overlay.py --base base --candidate candidate')
+        self.assertLess(overlay, steps.index('cargo '))
+        self.assertLess(overlay, steps.index('rustup '))
+        for name in ('cargo fmt --all --check', 'cargo clippy --locked --workspace --all-targets -- --cap-lints warn',
+                     'cargo test --locked --workspace --no-fail-fast'):
+            self.assertIn(name, steps)
+        # Lint and tests report even after an earlier failure, but only with the base harness and toolchain in place.
+        self.assertEqual(steps.count("if: ${{ !cancelled() && steps.overlay.outcome == 'success' && steps.toolchain.outcome == 'success' }}"), 2)
+        # Wall-clock-bound and absent-fixture tests are skipped from the base's list, never from the candidate's.
+        self.assertIn("< <(grep -v -E '^[[:space:]]*(#|$)' ../base/tools/community_cpu_skips.txt)", steps)
+        self.assertIn('cargo test --locked --workspace --no-fail-fast -- "${skips[@]}"', steps)
+        self.assertNotIn('candidate/tools/community_cpu_skips', body)
+        # Only base tools run as Python; the candidate is only built and tested by cargo.
+        for call in re.findall(r'python3[^\n]*', body):
+            self.assertIn('base/tools/', call)
+        for line in body.splitlines():
+            if '${{ github.event.pull_request' in line:
+                self.assertRegex(line.strip(), r'^(REXL3_COMMIT: |group: )', line)
 
 if __name__ == '__main__':
     unittest.main()

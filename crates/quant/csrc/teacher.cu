@@ -8,6 +8,7 @@
 // rounds to fp32 once where the forward keeps fp32.
 
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
 #include <cstdint>
 
 #define TQ_EXPORT extern "C" __attribute__((visibility("default")))
@@ -67,6 +68,11 @@ __global__ void bf16_to_f32_kernel(float* out, const uint16_t* in, long long n) 
         out[i] = __uint_as_float(((uint32_t)in[i]) << 16);
 }
 
+__global__ void f16_to_f32_kernel(float* out, const uint16_t* in, long long n) {
+    for (long long i = blockIdx.x * (long long)blockDim.x + threadIdx.x; i < n; i += (long long)gridDim.x * blockDim.x)
+        out[i] = __half2float(__ushort_as_half(in[i]));
+}
+
 __global__ void embed_kernel(float* out, const uint16_t* table, const int32_t* ids, long long n, long long H) {
     const long long total = n * H;
     for (long long t = blockIdx.x * (long long)blockDim.x + threadIdx.x; t < total; t += (long long)gridDim.x * blockDim.x) {
@@ -96,6 +102,8 @@ __global__ void rmsnorm_kernel(float* out, long long ldo, const float* x, long l
         const float xn = xr[i] * inv;
         if (mode == 0) {
             o[i] = xn * (1.0f + w[i]);
+        } else if (mode == 2) {
+            o[i] = xn * w[i];
         } else {
             const float t = w[i] * xn;
             o[i] = t * silu_f(gate[r * ldg + i]);
@@ -347,6 +355,32 @@ __global__ void rope_kernel(float* x, long long rows, int T, int H, int hd, int 
     }
 }
 
+// Rotate-half RoPE from precomputed cos/sin rows over (rows = B * T * H) heads of hd values. Token row r / H has
+// position positions[r / H] when positions are given, or (r / H) % T otherwise; gains, when given, are one per token row.
+__global__ void rope_table_kernel(float* x, long long rows, int T, int H, int hd, const int32_t* positions,
+                                  const float* cost, const float* sint, const float* gains) {
+    const int half = hd / 2;
+    const long long total = rows * half;
+    for (long long id = blockIdx.x * (long long)blockDim.x + threadIdx.x; id < total; id += (long long)gridDim.x * blockDim.x) {
+        const long long r = id / half;
+        const int i = (int)(id % half);
+        const long long token = r / H;
+        const int t = positions ? positions[token] : (int)(token % T);
+        const float c = cost[(long long)t * half + i], s = sint[(long long)t * half + i];
+        float* p = x + r * hd;
+        const float a = p[i], b = p[i + half];
+        float o0 = a * c - b * s;
+        float o1 = b * c + a * s;
+        if (gains) {
+            const float gain = gains[token];
+            o0 *= gain;
+            o1 *= gain;
+        }
+        p[i] = o0;
+        p[i + half] = o1;
+    }
+}
+
 // Causal attention in fp64 for one (b, query head, t) per block; q (B, T, Hq, d), k, v (B, T, Hkv, d) fp32;
 // o (B, T, Hq, d) fp32. Scores and weights in shared memory (T_max doubles each).
 __global__ void attn_f64_kernel(float* o, const float* q, const float* k, const float* v, int T, int Hq, int Hkv, int d,
@@ -396,6 +430,126 @@ __global__ void attn_f64_kernel(float* o, const float* q, const float* k, const 
         for (int j = 0; j < p; ++j) {
             const int jj = j < n ? j : n - 1;
             const double vv = (double)v[(((long long)b * T + jj) * Hkv + hk) * d + u];
+            ts.push(sc[j] * vv);
+        }
+        o[(((long long)b * T + t) * Hq + h) * d + u] = (float)ts.total();
+    }
+}
+
+// Bidirectional attention in fp64 for one (b, query head, t) per block; q (B, T, Hq, d), k, v (B, T, Hkv, d) fp32;
+// o (B, T, Hq, d) fp32. This is the causal kernel above with every key of the sequence in range.
+__global__ void full_attn_f64_kernel(float* o, const float* q, const float* k, const float* v, int T, int Hq, int Hkv, int d,
+                                     double scale) {
+    extern __shared__ double sh[];
+    const int t = blockIdx.x % T;
+    const int h = (blockIdx.x / T) % Hq;
+    const int b = blockIdx.x / (T * Hq);
+    const int hk = h / (Hq / Hkv);
+    const int n = T;
+    int p = 1;
+    while (p < T) p <<= 1;
+    double* sc = sh;
+    double* tr = sh + p;
+    const float* qr = q + (((long long)b * T + t) * Hq + h) * d;
+    int dp = 1;
+    while (dp < d) dp <<= 1;
+    for (int j = threadIdx.x; j < p; j += blockDim.x) {
+        if (j < n) {
+            const float* kr = k + (((long long)b * T + j) * Hkv + hk) * d;
+            TreeSeq ts;
+            for (int u = 0; u < dp; ++u) ts.push(u < d ? (double)qr[u] * (double)kr[u] : 0.0);
+            sc[j] = ts.total() * scale;
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        double m = -INFINITY;
+        for (int j = 0; j < n; ++j) m = fmax(m, sc[j]);
+        tr[0] = m;
+    }
+    __syncthreads();
+    const double m = tr[0];
+    __syncthreads();
+    for (int j = threadIdx.x; j < p; j += blockDim.x) {
+        const double e = j < n ? exp(sc[j] - m) : 0.0;
+        sc[j] = e;
+        tr[j] = e;
+    }
+    __syncthreads();
+    tree_block(tr, p);
+    const double den = tr[0];
+    __syncthreads();
+    for (int j = threadIdx.x; j < p; j += blockDim.x) sc[j] = sc[j] / den;
+    __syncthreads();
+    for (int u = threadIdx.x; u < d; u += blockDim.x) {
+        TreeSeq ts;
+        for (int j = 0; j < p; ++j) {
+            const int jj = j < n ? j : n - 1;
+            const double vv = (double)v[(((long long)b * T + jj) * Hkv + hk) * d + u];
+            ts.push(sc[j] * vv);
+        }
+        o[(((long long)b * T + t) * Hq + h) * d + u] = (float)ts.total();
+    }
+}
+
+// Nemotron Decision's two-range bidirectional attention in fp64. Sequence b has shared keys 0..shared[b]; query row
+// t additionally has its own tail tail_start[b*T+t]..tail_end[b*T+t]. Keys are visited in serving's order: the shared
+// range first, then the tail. Accurate rows pass shared = T with empty tails; packed fast rows pass empty tails for the
+// state and one disjoint tail per question, so question tails never attend one another.
+__global__ void decision_attn_f64_kernel(float* o, const float* q, const float* k, const float* v,
+                                         const int32_t* shared_rows, const int32_t* tail_start, const int32_t* tail_end,
+                                         int T, int Hq, int Hkv, int d, double scale) {
+    extern __shared__ double sh[];
+    const int t = blockIdx.x % T;
+    const int h = (blockIdx.x / T) % Hq;
+    const int b = blockIdx.x / (T * Hq);
+    const int hk = h / (Hq / Hkv);
+    const int row = b * T + t;
+    const int shared = shared_rows[b];
+    const int t0 = tail_start[row];
+    const int n = shared + (tail_end[row] - t0);
+    int p = 1;
+    while (p < n) p <<= 1;
+    double* sc = sh;
+    double* tr = sh + p;
+    const float* qr = q + (((long long)b * T + t) * Hq + h) * d;
+    int dp = 1;
+    while (dp < d) dp <<= 1;
+    for (int j = threadIdx.x; j < p; j += blockDim.x) {
+        if (j < n) {
+            const int key = j < shared ? j : t0 + (j - shared);
+            const float* kr = k + (((long long)b * T + key) * Hkv + hk) * d;
+            TreeSeq ts;
+            for (int u = 0; u < dp; ++u) ts.push(u < d ? (double)qr[u] * (double)kr[u] : 0.0);
+            sc[j] = ts.total() * scale;
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        double m = -INFINITY;
+        for (int j = 0; j < n; ++j) m = fmax(m, sc[j]);
+        tr[0] = m;
+    }
+    __syncthreads();
+    const double m = tr[0];
+    __syncthreads();
+    for (int j = threadIdx.x; j < p; j += blockDim.x) {
+        const double e = j < n ? exp(sc[j] - m) : 0.0;
+        sc[j] = e;
+        tr[j] = e;
+    }
+    __syncthreads();
+    tree_block(tr, p);
+    const double den = tr[0];
+    __syncthreads();
+    for (int j = threadIdx.x; j < p; j += blockDim.x) sc[j] = sc[j] / den;
+    __syncthreads();
+    for (int u = threadIdx.x; u < d; u += blockDim.x) {
+        TreeSeq ts;
+        for (int j = 0; j < p; ++j) {
+            const int jj = j < n ? j : n - 1;
+            const int key = jj < shared ? jj : t0 + (jj - shared);
+            const double vv = (double)v[(((long long)b * T + key) * Hkv + hk) * d + u];
             ts.push(sc[j] * vv);
         }
         o[(((long long)b * T + t) * Hq + h) * d + u] = (float)ts.total();
@@ -536,6 +690,50 @@ TQ_EXPORT int tq_attn_f64(float* o, const float* q, const float* k, const float*
     if (smem > 200 * 1024 || Hq % Hkv) return (int)cudaErrorInvalidValue;
     if (smem > 48 * 1024) cudaFuncSetAttribute(attn_f64_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
     attn_f64_kernel<<<(unsigned)((long long)B * Hq * T), 256, smem, s>>>(o, q, k, v, T, Hq, Hkv, d, scale);
+    TQ_LAUNCHED();
+}
+
+TQ_EXPORT int tq_f16_to_f32(float* out, const uint16_t* x, long long n, cudaStream_t s) {
+    f16_to_f32_kernel<<<grid_for(n), EW, 0, s>>>(out, x, n);
+    TQ_LAUNCHED();
+}
+
+TQ_EXPORT int tq_rmsnorm_plain(float* out, long long ldo, const float* x, long long ldx, const float* w,
+                               long long rows, int n, float eps, cudaStream_t s) {
+    if (rows == 0) return 0;
+    const int p = pow2_at_least(n);
+    if (rows > 0x7fffffffLL || p > 16384) return (int)cudaErrorInvalidValue;
+    const size_t smem = (size_t)p * sizeof(double);
+    if (smem > 48 * 1024) cudaFuncSetAttribute(rmsnorm_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
+    rmsnorm_kernel<<<(unsigned)rows, 256, smem, s>>>(out, ldo, x, ldx, w, nullptr, 0, n, p, eps, 2);
+    TQ_LAUNCHED();
+}
+
+TQ_EXPORT int tq_rope_table(float* x, long long rows, int T, int H, int hd, const int32_t* positions,
+                            const float* cost, const float* sint, const float* gains, cudaStream_t s) {
+    rope_table_kernel<<<grid_for(rows * (hd / 2)), EW, 0, s>>>(x, rows, T, H, hd, positions, cost, sint, gains);
+    TQ_LAUNCHED();
+}
+
+TQ_EXPORT int tq_full_attn_f64(float* o, const float* q, const float* k, const float* v, int B, int T, int Hq, int Hkv,
+                               int d, double scale, cudaStream_t s) {
+    const int p = pow2_at_least(T);
+    const size_t smem = (size_t)2 * p * sizeof(double);
+    if (smem > 200 * 1024 || Hq % Hkv) return (int)cudaErrorInvalidValue;
+    if (smem > 48 * 1024) cudaFuncSetAttribute(full_attn_f64_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
+    full_attn_f64_kernel<<<(unsigned)((long long)B * Hq * T), 256, smem, s>>>(o, q, k, v, T, Hq, Hkv, d, scale);
+    TQ_LAUNCHED();
+}
+
+TQ_EXPORT int tq_decision_attn_f64(float* o, const float* q, const float* k, const float* v,
+                                   const int32_t* shared_rows, const int32_t* tail_start, const int32_t* tail_end,
+                                   int B, int T, int Hq, int Hkv, int d, double scale, cudaStream_t s) {
+    const int p = pow2_at_least(T);
+    const size_t smem = (size_t)2 * p * sizeof(double);
+    if (smem > 200 * 1024 || Hq % Hkv) return (int)cudaErrorInvalidValue;
+    if (smem > 48 * 1024) cudaFuncSetAttribute(decision_attn_f64_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
+    decision_attn_f64_kernel<<<(unsigned)((long long)B * Hq * T), 256, smem, s>>>(o, q, k, v, shared_rows, tail_start,
+                                                                                 tail_end, T, Hq, Hkv, d, scale);
     TQ_LAUNCHED();
 }
 

@@ -52,6 +52,8 @@ pub struct AppState {
     /// The model's reasoning capabilities, checked against its template and tokenizer at load (`ReasoningSupport::for_format`): every
     /// reasoning decision of a request reads this, and `/v1/models` advertises it.
     pub reasoning_caps: Arc<crate::reasoning_caps::ReasoningSupport>,
+    /// The checkpoint-owned Nemotron Decision protocol, when the served pack carries `decision.json`.
+    pub nemotron_decision: Option<Arc<crate::nemotron_decisions::NemotronDecisionProtocol>>,
 }
 
 impl AppState {
@@ -284,6 +286,16 @@ async fn decisions(
     if let Err(e) = crate::field_policy::validate_model(&request.0, &s.model_name, &s.model_aliases) {
         return err(e);
     }
+    // the System One body (`state` and a question map) is the Nemotron Decision checkpoint's; the list-shaped body (`input`) is the
+    // generic decisions route below. A decision checkpoint serves only the first, and says so for the second.
+    if request.0.get("state").is_some() && request.0.get("input").is_none() {
+        return nemotron_decisions(s, request, request_deadline).await;
+    }
+    if s.nemotron_decision.is_some() {
+        return err(ApiError::bad(
+            "this model takes the System One body: {\"state\": ..., \"questions\": {name: {\"type\": ..., \"instructions\": ...}}}",
+        ));
+    }
     match s.handle.metrics.state() {
         crate::runtime::State::Loading => return err(refusal_error(Refusal::NotReady, s.max_model_len)),
         crate::runtime::State::Draining => return err(refusal_error(Refusal::ShuttingDown, s.max_model_len)),
@@ -364,6 +376,102 @@ async fn decisions(
         }
     }
     match crate::decisions::build_response(&body, &prepared.questions, &rows) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => err(e),
+    }
+}
+
+/// Native Nemotron Decision/System-One reads. A fast request is normally one packed prefill; an accurate request is one
+/// independent complete prefill per question. No causal prefix cache is used: the bidirectional mask is part of the read.
+async fn nemotron_decisions(s: Arc<AppState>, request: ApiJson, request_deadline: Instant) -> Response {
+    let Some(protocol) = s.nemotron_decision.clone() else {
+        return err(ApiError::bad("this model is not a Nemotron Decision checkpoint with decision.json"));
+    };
+    match s.handle.metrics.state() {
+        crate::runtime::State::Loading => return err(refusal_error(Refusal::NotReady, s.max_model_len)),
+        crate::runtime::State::Draining => return err(refusal_error(Refusal::ShuttingDown, s.max_model_len)),
+        crate::runtime::State::Failed => {
+            return err(refusal_error(Refusal::EngineDown("the engine has stopped".into()), s.max_model_len))
+        }
+        _ => {}
+    }
+    if !s.handle.metrics.ready_complete() {
+        return err(refusal_error(Refusal::NotReady, s.max_model_len));
+    }
+    if !s.handle.decision_score_supported() {
+        return err(refusal_error(Refusal::Rejected(gb_engine::score::unsupported()), s.max_model_len));
+    }
+    let decision_owner = match s.request_budget.decision_admitted() {
+        Ok(permit) => Arc::new(permit),
+        Err(e) => return err(e),
+    };
+    let deadline: tokio::time::Instant = request_deadline.min(Instant::now() + s.handle.decision_timeout()).into();
+    let limit = s.handle.metrics.effective_limit(s.max_model_len).min(protocol.metadata.max_input_tokens);
+    let work = crate::preparation::RequestWork::new(deadline.saturating_duration_since(tokio::time::Instant::now()));
+    let _cancel = crate::preparation::CancelOnDrop(work.clone());
+    let state = s.clone();
+    let inputs = (request.0.clone(), request.1.clone(), decision_owner, protocol.clone());
+    let prepared = match tokio::task::spawn_blocking(move || {
+        let _owner = &inputs;
+        work.check()?;
+        let prepared = crate::tokenizer::off_workers(|| {
+            crate::nemotron_decisions::prepare_nemotron(
+                &inputs.0,
+                &inputs.3,
+                &*state.tok,
+                limit,
+                state.request_budget.limits.rendered_bytes,
+            )
+        })?;
+        work.check()?;
+        let jobs = prepared.jobs(limit, inputs.3.metadata.max_candidates_per_read)?;
+        Ok::<_, ApiError>((prepared, jobs, inputs.2.clone()))
+    })
+    .await
+    {
+        Ok(Ok(x)) => x,
+        Ok(Err(e)) => return err(e),
+        Err(_) => return err(ApiError::status(500, "server_error", "decision preparation failed")),
+    };
+    let (prepared, jobs, _decision_credit) = prepared;
+    let mut rows = Vec::with_capacity(jobs.len());
+    let mut prompt_tokens = 0usize;
+    for job in &jobs {
+        prompt_tokens = prompt_tokens.saturating_add(job.prompt.len());
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let result = tokio::time::timeout_at(deadline, async {
+            let (guard, rx) = s
+                .handle
+                .decision_score_with_timeout(
+                    gb_engine::score::ScoreRequest { prompt: job.prompt.clone(), cache: false, all_rows: false },
+                    job.decision.clone(),
+                    remaining,
+                )
+                .await
+                .map_err(|e| refusal_error(e, limit))?;
+            let row = rx
+                .await
+                .map_err(|_| ApiError::status(503, "server_error", "the score engine stopped"))?
+                .map_err(|e| seq_error(&e))?;
+            drop(guard);
+            if row.decision_rows.len() != job.question_indices.len() {
+                return Err(ApiError::status(500, "server_error", "a decision prefill did not return its mask readout rows"));
+            }
+            Ok::<_, ApiError>(row.decision_rows)
+        })
+        .await;
+        match result {
+            Ok(Ok(r)) => rows.push(r),
+            Ok(Err(e)) => return err(e),
+            Err(_) => {
+                return err(ApiError {
+                    code: Some("request_timeout"),
+                    ..ApiError::status(504, "request_timeout", "decision request deadline exceeded")
+                })
+            }
+        }
+    }
+    match crate::nemotron_decisions::build_response(&s.model_name, &protocol, &prepared, &jobs, &rows, prompt_tokens) {
         Ok(v) => Json(v).into_response(),
         Err(e) => err(e),
     }

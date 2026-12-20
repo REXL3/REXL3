@@ -77,11 +77,12 @@ pub struct Rows {
     pub ids: Vec<Vec<i32>>,
 }
 
-/// One batch: `rows` rows of `len` tokens (row-major ids).
+/// One batch: `rows` rows of `len` tokens (row-major ids), with their indices in the rows file.
 pub struct Batch {
     pub rows: usize,
     pub len: usize,
     pub ids: Vec<i32>,
+    pub row_indices: Vec<usize>,
 }
 
 impl Rows {
@@ -133,6 +134,7 @@ impl Rows {
                     rows: chunk.len(),
                     len,
                     ids: chunk.iter().flat_map(|i| self.ids[*i].iter().copied()).collect(),
+                    row_indices: chunk.to_vec(),
                 });
             }
         }

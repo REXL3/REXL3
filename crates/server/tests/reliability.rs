@@ -236,6 +236,7 @@ fn preparation_clock_is_not_reset_and_the_blocking_worker_owns_its_lifetime() {
         default_thinking: Default::default(),
         // the wrapped format's (the barrier format's render blocks, so it is not probed again)
         reasoning_caps: s.state.reasoning_caps.clone(),
+        nemotron_decision: None,
     });
     let rt = tokio::runtime::Runtime::new().unwrap();
     let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();

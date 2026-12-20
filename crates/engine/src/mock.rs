@@ -404,6 +404,9 @@ pub struct MockBackend {
     /// in (`Backend::score_begin`), with the records of the ones that finished.
     compact_rows: bool,
     records: std::collections::BTreeMap<usize, Option<crate::score::RowRecords>>,
+    /// The decision geometry/readouts admitted per slot, and the selected rows of the one that finished.
+    decisions: std::collections::BTreeMap<usize, crate::score::DecisionScore>,
+    decision_rows: std::collections::BTreeMap<usize, Vec<Vec<f32>>>,
     /// Serve the readout but not last-row scoring.
     readout_only: bool,
     /// Keep every row's full logits for `Backend::full_row` (`with_full_rows`): the last step's, by request and row, and each slot's
@@ -461,6 +464,8 @@ impl MockBackend {
             last_row_only: false,
             compact_rows: false,
             records: Default::default(),
+            decisions: Default::default(),
+            decision_rows: Default::default(),
             readout_only: false,
             full_rows: false,
             last_step_full: Vec::new(),
@@ -945,11 +950,22 @@ impl Backend for MockBackend {
         self.glm.is_none() && !self.last_row_only
     }
     fn score_begin(&mut self, slot: usize, all_rows: bool) {
+        self.decisions.remove(&slot);
+        self.decision_rows.remove(&slot);
         if self.compact_rows && all_rows {
             self.records.insert(slot, None);
         } else {
             self.records.remove(&slot);
         }
+    }
+    fn decision_score_supported(&self) -> bool {
+        self.glm.is_none() && !self.readout_only && !self.last_row_only
+    }
+    fn decision_begin(&mut self, slot: usize, decision: &crate::score::DecisionScore) {
+        self.decisions.insert(slot, decision.clone());
+    }
+    fn take_decision_rows(&mut self, slot: usize) -> Vec<Vec<f32>> {
+        self.decision_rows.remove(&slot).unwrap_or_default()
     }
     fn take_score_records(&mut self, slot: usize) -> Option<crate::score::RowRecords> {
         self.records.remove(&slot).flatten()
@@ -986,15 +1002,21 @@ impl Backend for MockBackend {
             if self.deep && h(self.state[slot], 99) % 4 == 0 {
                 logits[(h(self.state[slot], 7) % self.vocab as u64) as usize] = 7.0;
             }
-            if let Some(rec) = self.records.get_mut(&slot) {
-                // the compact form of the same rows, for this slot alone
+            let wants_rows = self.records.contains_key(&slot) || self.score_rows_on || self.decisions.contains_key(&slot);
+            if wants_rows {
+                // every row of the scored context: row i follows tokens 0..=i (it predicts token i + 1); the last is the returned row
                 let mut rows: Vec<Vec<f32>> = (1..ctx.len()).map(|n| mock_logits(&ctx[..n], self.vocab)).collect();
                 rows.push(logits.clone());
-                *rec = Some(crate::score::RowRecords::from_rows(&rows, &ctx));
-            } else if self.score_rows_on {
-                // every row of the scored context: row i follows tokens 0..=i (it predicts token i + 1); the last is the returned row
-                self.score_rows = (1..ctx.len()).map(|n| mock_logits(&ctx[..n], self.vocab)).collect();
-                self.score_rows.push(logits.clone());
+                if let Some(rec) = self.records.get_mut(&slot) {
+                    // the compact form of the same rows, for this slot alone: it REPLACES the full rows
+                    *rec = Some(crate::score::RowRecords::from_rows(&rows, &ctx));
+                } else if self.score_rows_on {
+                    self.score_rows = rows.clone();
+                }
+                if let Some(decision) = self.decisions.get(&slot) {
+                    self.decision_rows
+                        .insert(slot, decision.readout_positions.iter().filter_map(|&p| rows.get(p).cloned()).collect());
+                }
             }
             Some(logits)
         } else {

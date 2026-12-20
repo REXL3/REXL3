@@ -130,6 +130,9 @@ pub struct Opts {
     pub sampling_defaults: Option<gb_server::api::ModeDefaults>,
     /// Return without waiting for the engine to turn ready (a test of a refused boot reads `Server::fatal` instead).
     pub boot_may_fail: bool,
+    /// The Nemotron Decision protocol of the served checkpoint (`decision.json` resolved against the tokenizer), as `rexl3-serve`
+    /// resolves it at boot; `None` for every other model.
+    pub nemotron_decision: Option<Arc<gb_server::nemotron_decisions::NemotronDecisionProtocol>>,
 }
 
 impl Default for Opts {
@@ -166,6 +169,7 @@ impl Default for Opts {
             api_key: None,
             engine: None,
             sampling_defaults: None,
+            nemotron_decision: None,
             boot_may_fail: false,
         }
     }
@@ -287,6 +291,7 @@ pub fn start(o: Opts) -> Server {
         default_max_tokens: o.default_max_tokens,
         default_thinking: o.default_thinking,
         reasoning_caps,
+        nemotron_decision: o.nemotron_decision.clone(),
         vision: o.vision.or_else(|| {
             o.vision_slot.clone().map(|slot| gb_server::http::VisionHandle {
                 slot,

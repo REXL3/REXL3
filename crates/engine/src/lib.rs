@@ -331,6 +331,19 @@ pub trait Backend {
     /// A score request was admitted into `slot`; `all_rows` says whether it is the `prompt_logprobs` readout. A backend whose
     /// readout is per slot ([`Backend::take_score_records`]) starts or drops the slot's records here; the default ignores it.
     fn score_begin(&mut self, _slot: usize, _all_rows: bool) {}
+    /// Whether [`Engine::decision_score_submit`] is served: a bidirectional decision prefill with readouts at
+    /// explicit positions. The default refuses before any state is touched.
+    fn decision_score_supported(&self) -> bool {
+        false
+    }
+    /// A decision score was admitted into `slot`. The backend keeps the attention geometry and readout positions for
+    /// every later score slice of that slot; the default ignores it (and `decision_score_supported` stays false).
+    fn decision_begin(&mut self, _slot: usize, _decision: &score::DecisionScore) {}
+    /// The full-vocabulary rows of the decision readout `slot` just finished, in its position order. Read once at
+    /// completion, before the slot is released; the default has none.
+    fn take_decision_rows(&mut self, _slot: usize) -> Vec<Vec<f32>> {
+        Vec::new()
+    }
     /// The compact form of the readout `slot` just finished ([`score::RowRecords`], one row per prompt token), from a backend
     /// that reduces each row on the device instead of returning it ([`Backend::take_score_rows`] is then empty). Read once at
     /// completion, before the slot is released; the default has none.
@@ -1169,6 +1182,8 @@ struct Prefilling {
     hit: usize,
     /// Steps that served other prompts while this one waited (`PrefillPolicy::Burst`'s guard against starving a long prompt).
     passed: u32,
+    /// Set for a prefill-only bidirectional decision read (`score::DecisionScore`); ordinary generation has none.
+    decision: Option<score::DecisionScore>,
 }
 
 impl Prefilling {
@@ -1556,6 +1571,7 @@ impl<B: Backend> Engine<B> {
             budget,
             constraint,
             penalties,
+            decision: None,
         });
         Ok(id)
     }
@@ -1976,9 +1992,13 @@ impl<B: Backend> Engine<B> {
                 self.prefix_commit(c);
             }
             let records = self.backend.take_score_records(p.slot);
+            let decision_rows = if p.decision.is_some() { self.backend.take_decision_rows(p.slot) } else { Vec::new() };
             self.free_slot(p.slot);
             let logits_rows = self.backend.take_score_rows();
-            self.scores.push((p.id, score::Scored { logits_row: row.values, logits_rows, records, cached_tokens: p.hit }));
+            self.scores.push((
+                p.id,
+                score::Scored { logits_row: row.values, logits_rows, records, decision_rows, cached_tokens: p.hit },
+            ));
             return;
         }
         let vocab = self.backend.vocab_size();
@@ -3155,6 +3175,16 @@ pub trait ServeEngine {
     fn score_submit(&mut self, _req: score::ScoreRequest) -> Result<u64, SubmitError> {
         Err(score::unsupported())
     }
+    /// Whether a bidirectional decision prefill with readouts at explicit rows is served.
+    fn decision_score_supported(&self) -> bool {
+        false
+    }
+    fn decision_score_validate(&self, _req: &score::ScoreRequest, _decision: &score::DecisionScore) -> Result<(), SubmitError> {
+        Err(score::unsupported())
+    }
+    fn decision_score_submit(&mut self, _req: score::ScoreRequest, _decision: score::DecisionScore) -> Result<u64, SubmitError> {
+        Err(score::unsupported())
+    }
     fn take_scores(&mut self) -> Vec<(u64, score::Scored)> {
         Vec::new()
     }
@@ -3281,6 +3311,15 @@ impl<B: Backend> ServeEngine for Engine<B> {
     }
     fn score_submit(&mut self, req: score::ScoreRequest) -> Result<u64, SubmitError> {
         Engine::score_submit(self, req)
+    }
+    fn decision_score_supported(&self) -> bool {
+        self.backend.decision_score_supported()
+    }
+    fn decision_score_validate(&self, req: &score::ScoreRequest, decision: &score::DecisionScore) -> Result<(), SubmitError> {
+        Engine::decision_score_validate(self, req, decision)
+    }
+    fn decision_score_submit(&mut self, req: score::ScoreRequest, decision: score::DecisionScore) -> Result<u64, SubmitError> {
+        Engine::decision_score_submit(self, req, decision)
     }
     fn take_scores(&mut self) -> Vec<(u64, score::Scored)> {
         Engine::take_scores(self)

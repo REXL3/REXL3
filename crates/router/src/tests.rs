@@ -31,6 +31,7 @@ impl Mock {
 async fn spawn_backend(tag: &'static str, body: &'static str, delay_ms: u64) -> Mock {
     let hits: Arc<Mutex<HashMap<String, usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let h = hits.clone();
+    let h2 = hits.clone();
     let app = Router::new()
         .route("/health", get(|| async { axum::Json(serde_json::json!({"status": "ok"})) }))
         .route("/metrics", get(|| async { "rexl3_tokens{kind=\"drafted\"} 5\n" }))
@@ -44,6 +45,16 @@ async fn spawn_backend(tag: &'static str, body: &'static str, delay_ms: u64) -> 
                         tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
                     }
                     axum::response::Response::builder().header("content-type", "application/json").body(Body::from(body)).unwrap()
+                }
+            }),
+        )
+        .route(
+            "/v1/decisions",
+            post(move || {
+                let hits = h2.clone();
+                async move {
+                    *hits.lock().unwrap().entry("/v1/decisions".to_string()).or_insert(0) += 1;
+                    axum::Json(serde_json::json!({"model":"m","answers":{},"usage":{"input_tokens":1,"output_tokens":0}}))
                 }
             }),
         )
@@ -258,4 +269,24 @@ async fn forwarded_equals_direct() {
     assert_eq!(direct_status, forwarded_status);
     assert_eq!(direct_ct, forwarded_ct);
     assert_eq!(direct_bytes, forwarded_bytes, "forwarded response bytes must equal direct bytes");
+}
+
+/// `/v1/decisions` uses the same generic reverse-proxy dataplane as chat: body bytes, status, content type, in-flight
+/// accounting and backend header all belong to the backend's answer.
+#[tokio::test]
+async fn decisions_posts_are_forwarded_to_backends() {
+    let backend = spawn_backend("decision", "{}", 0).await;
+    let router = spawn_router(vec![Backend::new(backend.url.clone())]).await;
+    let payload = serde_json::json!({
+        "model": "nemotron",
+        "state": {"service":"api"},
+        "mode": "fast",
+        "questions": {"route":{"type":"noul","instructions":"Is it safe?"}}
+    });
+    let resp = client().post(format!("{router}/v1/decisions")).json(&payload).send().await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(resp.headers().get("x-rexl3-backend").is_some());
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["usage"]["output_tokens"], serde_json::json!(0));
+    assert_eq!(backend.count("/v1/decisions"), 1);
 }

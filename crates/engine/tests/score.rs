@@ -398,3 +398,65 @@ fn a_readout_only_backend_serves_the_readout_and_refuses_a_last_row_score() {
     let scores = e.take_scores();
     assert_eq!(scores.iter().find(|(i, _)| *i == id).unwrap().1.records.as_ref().map(|r| r.rows()), Some(16));
 }
+
+/// A decision read is prompt-only like a score, but carries its explicit attention geometry and returns exactly the
+/// requested readout rows in readout-position order. The mock's row oracle makes the positions unambiguous: row `i` is
+/// the logits after prompt tokens `0..=i`.
+#[test]
+fn a_packed_decision_score_returns_the_mask_rows_in_order() {
+    use gb_engine::score::{DecisionAttention, DecisionScore};
+    let p: Vec<u32> = (0..7u32).map(|i| (i * 19 + 3) % 256).collect();
+    let decision =
+        DecisionScore { attention: DecisionAttention::Packed { layout: vec![3, 2, 2] }, readout_positions: vec![4, 6] };
+    decision.validate(p.len()).unwrap();
+    let mut e = engine(2);
+    let id = e.decision_score_submit(ScoreRequest { prompt: p.clone(), cache: false, all_rows: false }, decision).unwrap();
+    let before = e.spec_stats().clone();
+    while e.busy() {
+        e.step().unwrap();
+    }
+    let rows = e.take_scores();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, id);
+    let s = &rows[0].1;
+    assert_eq!(s.decision_rows.len(), 2);
+    assert_eq!(s.decision_rows[0], mock_logits(&p[..=4], 256));
+    assert_eq!(s.decision_rows[1], mock_logits(&p[..=6], 256));
+    assert!(s.logits_rows.is_empty(), "a decision read is compact, not the teacher-forced all_rows readout");
+    assert_eq!(&before, e.spec_stats(), "a decision read must not alter speculation counters");
+    assert!(e.take_events().is_empty() && e.take_outputs().is_empty());
+}
+
+/// Decision geometry is validated before admission or backend state: the packed layout must cover the whole prompt,
+/// every question tail must end in exactly one readout row, and `all_rows` cannot be combined with the compact readout.
+#[test]
+fn malformed_decision_scores_are_refused_before_reservation() {
+    use gb_engine::score::{DecisionAttention, DecisionScore};
+    let mut e = engine(3);
+    let before = e.admission().available();
+    let req = || ScoreRequest { prompt: vec![1; 7], cache: false, all_rows: false };
+    let bad_layout =
+        DecisionScore { attention: DecisionAttention::Packed { layout: vec![3, 2, 1] }, readout_positions: vec![4, 6] };
+    assert!(e.decision_score_submit(req(), bad_layout).is_err());
+    let bad_positions =
+        DecisionScore { attention: DecisionAttention::Packed { layout: vec![3, 2, 2] }, readout_positions: vec![3, 6] };
+    assert!(e.decision_score_submit(req(), bad_positions).is_err());
+    let valid = DecisionScore { attention: DecisionAttention::FullBidirectional, readout_positions: vec![6] };
+    let mut all_rows = req();
+    all_rows.all_rows = true;
+    assert!(e.decision_score_submit(all_rows, valid).is_err());
+    assert_eq!(e.admission().available(), before, "every malformed decision refusal reserves nothing");
+}
+
+/// A backend that serves only the causal last-row score does not silently approximate a bidirectional decision read.
+#[test]
+fn decision_scoring_is_a_separate_backend_capability() {
+    use gb_engine::score::{DecisionAttention, DecisionScore};
+    let mut e = engine(4);
+    e.backend = e.backend.with_last_row_scores_only();
+    let before = e.admission().available();
+    let decision = DecisionScore { attention: DecisionAttention::FullBidirectional, readout_positions: vec![15] };
+    let err = e.decision_score_submit(ScoreRequest { prompt: vec![1; 16], cache: false, all_rows: false }, decision).unwrap_err();
+    assert!(format!("{err:?}").contains("decisions scoring"), "{err:?}");
+    assert_eq!(e.admission().available(), before, "the refusal reserves nothing");
+}

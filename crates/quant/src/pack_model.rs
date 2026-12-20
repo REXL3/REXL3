@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 pub const LAYOUT_SCHEMA: &str = "rexl3.pack-layout.v1";
 pub const REPORT_SCHEMA: &str = "rexl3.pack.v1";
 /// The files a pack carries from the source when the source has them, as they are.
-pub const SIDE_FILES: [&str; 8] = [
+pub const SIDE_FILES: [&str; 10] = [
     "chat_template.jinja",
     "generation_config.json",
     "tokenizer.json",
@@ -35,6 +35,8 @@ pub const SIDE_FILES: [&str; 8] = [
     "preprocessor_config.json",
     "processor_config.json",
     "video_preprocessor_config.json",
+    "decision.json",
+    "decision_template.jinja",
 ];
 /// The shard size a pack is split at, unless told otherwise.
 pub const SHARD_BYTES: u64 = 8 << 30;
@@ -379,6 +381,54 @@ fn quantization_config(linears: &[Linear], parts: &Path, layout: &Layout) -> Val
     q
 }
 
+/// Nemotron Decision's activation quantizers, carried forward from the ModelOpt source after the source's scale
+/// tensors themselves are dropped. The EXL3 weight no longer says whether the checkpoint trained that projection for
+/// FP8 or NVFP4 activation quantization, so the pack records the mode and static input scale of every linear by name.
+fn decision_activation(job: &Job) -> Result<Option<Value>, String> {
+    if job.layout.family != "nemotron_decision" {
+        return Ok(None);
+    }
+    let scalar = |name: &str| -> Result<f32, String> {
+        let v = job.source.f32(name).map_err(|e| format!("{name}: {e}"))?;
+        match v.as_slice() {
+            [x] if x.is_finite() && *x > 0.0 => Ok(*x),
+            _ => Err(format!("{name}: not one positive finite scalar")),
+        }
+    };
+    let mut projections = Map::new();
+    for e in &job.layout.entries {
+        let Entry::Exl3 { name, role, .. } = e else { continue };
+        if !matches!(role.as_str(), "attention" | "mlp" | "head") {
+            continue;
+        }
+        let mut one = Map::new();
+        if role == "head" {
+            one.insert("mode".into(), json!("plain"));
+        } else {
+            let weight = format!("{name}.weight");
+            match job.source.dtype(&weight).ok_or_else(|| format!("{weight}: missing"))? {
+                "F8_E4M3" => {
+                    one.insert("mode".into(), json!("fp8"));
+                    one.insert("input_scale".into(), json!(scalar(&format!("{name}.input_scale"))?));
+                }
+                "U8" => {
+                    one.insert("mode".into(), json!("nvfp4"));
+                    one.insert("input_scale".into(), json!(scalar(&format!("{name}.input_scale"))?));
+                }
+                "BF16" | "F16" | "F32" => {
+                    one.insert("mode".into(), json!("plain"));
+                }
+                d => return Err(format!("{weight}: dtype {d} is not a decision source projection")),
+            }
+        }
+        projections.insert(name.clone(), Value::Object(one));
+    }
+    if projections.is_empty() {
+        return Err("nemotron_decision layout: no linear projections for decision_activation".into());
+    }
+    Ok(Some(json!({"version": 1, "projections": projections})))
+}
+
 /// Writes the pack. Returns its folder.
 pub fn write(job: &Job) -> Result<PathBuf, String> {
     let manifest = read_json(&job.parts.join("encode.json"))?;
@@ -455,7 +505,11 @@ pub fn write(job: &Job) -> Result<PathBuf, String> {
     // config.json: the source's, with the quantization the pack holds
     let mut config = read_json(&job.source_dir.join("config.json"))?;
     let obj = config.as_object_mut().ok_or("config.json is not an object")?;
-    obj.insert("quantization_config".into(), quantization_config(&linears, job.parts, job.layout));
+    let mut qc = quantization_config(&linears, job.parts, job.layout);
+    if let Some(da) = decision_activation(job)? {
+        qc["decision_activation"] = da;
+    }
+    obj.insert("quantization_config".into(), qc);
     std::fs::write(tmp.join("config.json"), serde_json::to_string_pretty(&config).expect("json") + "\n")
         .map_err(|e| e.to_string())?;
     let mut side = Vec::new();

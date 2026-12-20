@@ -1202,6 +1202,26 @@ async fn serve_main() {
     let (handle, engine_thread) = start_engine(&a, tok.vocab, vision_slot.clone()).unwrap_or_else(|e| fail(&e));
     handle.metrics.observability.slots.store(a.slots as u64, std::sync::atomic::Ordering::Relaxed);
     let reply_stop = gb_server::http::reply_stop_set(&tok, &*format);
+    // A Nemotron Decision pack carries its checkpoint-owned decision protocol sidecar. Resolve its label ids and control
+    // token spellings once, before readiness, so a malformed pack fails by name rather than serving a mismatched prompt.
+    let nemotron_decision = if a.model.join("decision.json").is_file() {
+        let cfg = gb_model::families::nemotron_decision::config::NemotronDecisionConfig::from_dir(&a.model)
+            .unwrap_or_else(|e| fail(&format!("Nemotron Decision config: {e}")));
+        cfg.check_shapes().unwrap_or_else(|e| fail(&format!("Nemotron Decision config: {e}")));
+        let meta = gb_model::families::nemotron_decision::config::DecisionMetadata::from_dir(&a.model)
+            .unwrap_or_else(|e| fail(&format!("Nemotron Decision decision.json: {e}")));
+        let protocol = gb_server::nemotron_decisions::NemotronDecisionProtocol::new(meta, &*tok)
+            .unwrap_or_else(|e| fail(&format!("Nemotron Decision protocol: {e}")));
+        eprintln!(
+            "rexl3 event=nemotron_decision_protocol labels_choice={} labels_score={} default_layout={}",
+            protocol.label_ids_choice.len(),
+            protocol.label_ids_score.len(),
+            protocol.metadata.default_layout.name()
+        );
+        Some(std::sync::Arc::new(protocol))
+    } else {
+        None
+    };
     // the sampling defaults: the profile's per mode (`--sampling-defaults`), then the pack's generation_config.json, then built-in
     let defaults = GenDefaults::from_dir(&a.model).with_mode(a.sampling_defaults.as_ref().map(|(_, d)| d.clone()));
     if let Some((path, _)) = &a.sampling_defaults {
@@ -1221,6 +1241,7 @@ async fn serve_main() {
         default_max_tokens: a.default_max_tokens,
         default_thinking: a.default_thinking,
         reasoning_caps,
+        nemotron_decision,
         vision: vision_slot.zip(image_pp).map(|(slot, pp)| gb_server::http::VisionHandle {
             slot,
             limits: gb_server::vision::Limits { max_tokens_per_image: a.max_image_tokens.unwrap_or(4096), ..Default::default() },

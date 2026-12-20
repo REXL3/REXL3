@@ -1034,6 +1034,39 @@ impl Exl3Weights {
         }
     }
 
+    /// [`Exl3Weights::forward_prefill_pinned_any`] with separate input and output dtypes. Even widths use the same
+    /// decomposed unpack + pinned-GEMM path as the half widths here, so one caller does not have to care which width a
+    /// pack chose; `prefill_pinned_parts` documents why the decomposed trellis bits are exactly the reconstruct path's.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_prefill_pinned_any_io(
+        &self,
+        x: &DevBuf,
+        y: &mut DevBuf,
+        m: usize,
+        x_dtype: Dtype,
+        y_dtype: Dtype,
+        scratch: &mut DevBuf,
+        st: &Stream,
+    ) -> Result<(), CudaError> {
+        Self::prefill_pinned_parts(
+            x,
+            y,
+            m,
+            x_dtype,
+            y_dtype,
+            self.k,
+            self.n,
+            self.k2,
+            self.codebook,
+            &self.trellis,
+            &self.suh,
+            &self.svh,
+            self.bias.as_ref(),
+            scratch,
+            st,
+        )
+    }
+
     /// The raw `gb_exl3_linear_k2` launch over caller-owned buffers: `x` `[m, k]`, `y` `[m, n]`, `k2 = 2 * bits`
     /// (2..16), `codebook`, `trellis`/`suh`/`svh` (optional `bias`) as stored, `ws` at least [`linear_workspace_bytes`].
     #[allow(clippy::too_many_arguments)]
@@ -1243,7 +1276,7 @@ impl Exl3Weights {
         k: usize,
         n: usize,
         k2: usize,
-        _codebook: Codebook,
+        codebook: Codebook,
         trellis: &DevBuf,
         suh: &DevBuf,
         svh: &DevBuf,
@@ -1251,7 +1284,7 @@ impl Exl3Weights {
         scratch: &mut DevBuf,
         st: &Stream,
     ) -> Result<(), CudaError> {
-        if m < 1 || k2 < 2 || k2 > 16 || k == 0 || n == 0 {
+        if m < 1 || k2 < 2 || k2 > 16 || k == 0 || n == 0 || codebook != Codebook::Mul1 {
             return Err(INVALID);
         }
         if x.bytes() < m * k * x_dtype.size() || y.bytes() < m * n * y_dtype.size() {

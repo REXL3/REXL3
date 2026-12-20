@@ -123,6 +123,36 @@ fn logical_shape(shape: &[usize], format: &str) -> Vec<usize> {
     }
 }
 
+fn scalar_f32(src: &Source, name: &str) -> bool {
+    src.dtype(name) == Some("F32") && src.shape(name).is_some_and(|s| s.is_empty())
+}
+
+/// The logical `[out, in]` shape of a dense ModelOpt projection `<base>.weight` (Nemotron Decision's FP8/NVFP4 layout):
+/// FP8 E4M3 with scalar F32 weight/input scales, or packed NVFP4 U8 with F8_E4M3 per-16 scales and scalar F32 tensor and
+/// input scales. `None` when the companions do not name exactly one of those forms.
+fn dense_modelopt_shape(src: &Source, name: &str, shape: &[usize]) -> Option<Vec<usize>> {
+    let base = name.strip_suffix(".weight")?;
+    if shape.len() != 2 || !scalar_f32(src, &format!("{base}.input_scale")) {
+        return None;
+    }
+    match src.dtype(name)? {
+        "F8_E4M3" if scalar_f32(src, &format!("{base}.weight_scale")) => Some(shape.to_vec()),
+        "U8" => {
+            let input = shape[1] * 2;
+            let scale = format!("{base}.weight_scale");
+            if input % 16 != 0
+                || src.dtype(&scale) != Some("F8_E4M3")
+                || src.shape(&scale) != Some(&[shape[0], input / 16][..])
+                || !scalar_f32(src, &format!("{base}.weight_scale_2"))
+            {
+                return None;
+            }
+            Some(vec![shape[0], input])
+        }
+        _ => None,
+    }
+}
+
 /// A linear's stored rows and the rows it is padded to.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Padding {
@@ -316,9 +346,17 @@ pub fn inventory(dir: &Path) -> Result<Inventory, String> {
     let mut quantized_params = 0u64;
     let mut padded = BTreeMap::new();
     for name in &names {
-        let shape = src.shape(name).unwrap_or(&[]).to_vec();
+        let stored_shape = src.shape(name).unwrap_or(&[]).to_vec();
+        let segs0: Vec<&str> = name.split('.').collect();
+        let dense_lowp = if segs0.last() == Some(&"weight") && stored_shape.len() == 2 {
+            dense_modelopt_shape(&src, name, &stored_shape)
+        } else {
+            None
+        };
+        let is_dense_lowp = dense_lowp.is_some();
+        let shape = dense_lowp.unwrap_or(stored_shape);
         let dtype = src.dtype(name).unwrap_or("").to_string();
-        let segs: Vec<&str> = name.split('.').collect();
+        let segs = segs0;
         let leaf = *segs.last().unwrap_or(&"");
         // stacked experts: `<p>.experts.gate_up_proj` [E, 2I, H] and `<p>.experts.down_proj` [E, H, I]
         if segs.len() >= 2
@@ -346,6 +384,7 @@ pub fn inventory(dir: &Path) -> Result<Inventory, String> {
         }
         if shape.len() >= 2
             && !matches!(dtype.as_str(), "BF16" | "F16" | "F32")
+            && !is_dense_lowp
             && !name.contains("scale")
             && !name.ends_with("_amax")
         {
@@ -681,6 +720,63 @@ mod tests {
         );
         assert!(inv.stored.iter().any(|k| k.name.ends_with("patch_embedding.weight")));
         assert!(inv.unassigned.is_empty(), "{:?}", inv.unassigned);
+    }
+
+    /// A dense Nemotron Decision projection set in the checkpoint's ModelOpt FP8/NVFP4 layout. The inventory reads the
+    /// logical shapes, so the dense attention and MLP rules group it exactly as they group a floating-point checkpoint.
+    #[test]
+    fn dense_modelopt_fp8_and_nvfp4_projections_inventory_by_their_logical_shapes() {
+        let mut ts = vec![t("model.embed_tokens.weight", "BF16", &[256, 256]), t("lm_head.weight", "BF16", &[256, 256])];
+        let scalar = |ts: &mut Vec<(String, &'static str, Vec<usize>)>, name: String| ts.push(t(&name, "F32", &[]));
+        for layer in 0..2 {
+            let p = format!("model.layers.{layer}");
+            ts.push(t(&format!("{p}.input_layernorm.weight"), "BF16", &[256]));
+            ts.push(t(&format!("{p}.post_attention_layernorm.weight"), "BF16", &[256]));
+            for (proj, out, input, fp8) in [
+                ("self_attn.q_proj", 256, 256, true),
+                ("self_attn.k_proj", 128, 256, false),
+                ("self_attn.v_proj", 128, 256, false),
+                ("self_attn.o_proj", 256, 256, true),
+                ("mlp.gate_proj", 512, 256, false),
+                ("mlp.up_proj", 512, 256, false),
+                ("mlp.down_proj", 256, 512, true),
+            ] {
+                let base = format!("{p}.{proj}");
+                if fp8 {
+                    ts.push(t(&format!("{base}.weight"), "F8_E4M3", &[out, input]));
+                    scalar(&mut ts, format!("{base}.weight_scale"));
+                } else {
+                    ts.push(t(&format!("{base}.weight"), "U8", &[out, input / 2]));
+                    ts.push(t(&format!("{base}.weight_scale"), "F8_E4M3", &[out, input / 16]));
+                    scalar(&mut ts, format!("{base}.weight_scale_2"));
+                }
+                scalar(&mut ts, format!("{base}.input_scale"));
+            }
+        }
+        let dir = checkpoint("nemotron-decision", r#"{"model_type":"ministral3","architectures":["NemotronForDecision"]}"#, &ts);
+        let inv = inventory(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(inv.unassigned.is_empty(), "{:?}", inv.unassigned);
+        assert_eq!(inv.units.len(), 1 + 2 * 3, "the head and each layer's input group, o projection and MLP");
+        for layer in 0..2 {
+            let group = inv
+                .units
+                .iter()
+                .find(|u| matches!(u, Unit::LinearGroup { name, .. } if name == &format!("model.layers.{layer}.self_attn.input")))
+                .unwrap_or_else(|| panic!("layer {layer} input group"));
+            assert_eq!(group.linears().len(), 3);
+            assert!(group.linears().iter().all(|l| l.inputs == 256));
+            let mlp = inv
+                .units
+                .iter()
+                .find(|u| matches!(u, Unit::Gated { name, .. } if name == &format!("model.layers.{layer}.mlp")))
+                .unwrap_or_else(|| panic!("layer {layer} mlp"));
+            let Unit::Gated { gate, down, .. } = mlp else { unreachable!() };
+            assert_eq!((gate.inputs, gate.outputs, down.inputs, down.outputs), (256, 512, 512, 256));
+        }
+        // scales are small tensors kept out of the quantization units; they are not unassigned weights
+        assert!(inv.stored.iter().any(|k| k.name.ends_with("weight_scale_2")));
+        assert!(inv.quantized_params > 0);
     }
 
     #[test]

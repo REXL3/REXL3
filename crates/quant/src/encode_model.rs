@@ -49,6 +49,8 @@ pub struct Weight {
     pub k: usize,
     pub n: usize,
     pub w: Vec<f32>,
+    /// One value per padded output channel; `None` weighs every output channel alike.
+    pub out_sensitivity: Option<Vec<f32>>,
 }
 
 /// An input statistic: the sum of `x^T x` over `rows` rows (`[k, k]`). A linear without one is given the identity over one
@@ -69,6 +71,12 @@ pub struct Encoded {
     /// `[k / 16, n / 16, 16 x bits]`
     pub trellis: Vec<i16>,
     pub proxy_err: Option<f64>,
+    /// Whether output-channel scales were used, when the encoder reports it.
+    pub apply_out_scales: Option<bool>,
+    /// The sensitivity/output-energy correlation ratio that auto output scaling tested, when present.
+    pub out_scales_ratio: Option<f64>,
+    /// Whether the refit result was kept, when the encoder reports it.
+    pub refit_kept: Option<bool>,
 }
 
 /// What turns weights and their input statistic into stored parts. [`CoreEncoder`] is the device core; tests use a host
@@ -87,6 +95,21 @@ pub trait Encoder {
 pub struct CoreEncoder {
     pub gpu: crate::core::dev::Gpu,
     pub seed: u64,
+    pub sigma_reg: Option<f64>,
+    pub refit_guard: Option<bool>,
+}
+
+impl CoreEncoder {
+    fn options(&self, bits: f64) -> crate::core::Options {
+        let mut o = crate::core::Options::new(bits);
+        if let Some(v) = self.sigma_reg {
+            o.sigma_reg = v;
+        }
+        if let Some(v) = self.refit_guard {
+            o.refit_guard = v;
+        }
+        o
+    }
 }
 
 impl Encoder for CoreEncoder {
@@ -94,26 +117,35 @@ impl Encoder for CoreEncoder {
 
     fn prepare(&mut self, label: &str, stat: &Stat, bits: f64) -> Result<Self::Prepared, String> {
         let su = crate::core::signs_named(self.seed, &format!("su:{label}"), stat.k);
-        let opts = crate::core::Options::new(bits);
+        let opts = self.options(bits);
         crate::core::prepare(&self.gpu, stat.h_sum.as_deref(), stat.k, stat.rows, &su, &opts).map_err(|e| e.to_string())
     }
 
     fn encode_batch(&mut self, prep: &Self::Prepared, items: &[(&str, &Weight)], bits: f64) -> Result<Vec<Encoded>, String> {
-        let opts = crate::core::Options::new(bits);
+        let opts = self.options(bits);
         let b = opts.bits().map_err(|e| e.to_string())?;
         let mut out = Vec::with_capacity(items.len());
         // one at a time: `core::quantize_batch` (same outputs, one batched rounding pass per shape) replaces this loop
         for (key, w) in items {
             let sv = crate::core::signs_named(self.seed, &format!("sv:{key}"), w.n);
-            let t = crate::core::Tensor { weight: &w.w, k: w.k, n: w.n, out_sensitivity: None };
+            let t = crate::core::Tensor { weight: &w.w, k: w.k, n: w.n, out_sensitivity: w.out_sensitivity.as_deref() };
             let r = crate::core::quantize(&mut self.gpu, prep, &t, &sv, &opts).map_err(|e| e.to_string())?;
-            out.push(Encoded { bits: b, suh: r.suh, svh: r.svh, trellis: r.trellis, proxy_err: Some(r.proxy_err) });
+            out.push(Encoded {
+                bits: b,
+                suh: r.suh,
+                svh: r.svh,
+                trellis: r.trellis,
+                proxy_err: Some(r.proxy_err),
+                apply_out_scales: Some(r.apply_out_scales),
+                out_scales_ratio: r.out_scales_ratio,
+                refit_kept: Some(r.refit_kept),
+            });
         }
         Ok(out)
     }
 
     fn describe(&self) -> Value {
-        let o = crate::core::Options::new(4.0);
+        let o = self.options(4.0);
         json!({"encoder": "core", "seed": self.seed, "energy_order": o.energy_order, "refit": o.refit, "refit_guard": o.refit_guard,
                "sigma_reg": o.sigma_reg})
     }
@@ -144,15 +176,26 @@ pub struct Settings {
     pub missing: Missing,
     /// stop after this many newly encoded linears (the rest stay for a rerun)
     pub limit: Option<usize>,
+    /// override the encoder's Hessian damping (None: the core default)
+    pub sigma_reg: Option<f64>,
+    /// override the encoder's refit guard (None: the core default, off)
+    pub refit_guard: Option<bool>,
 }
 
 impl Settings {
     fn json(&self) -> Value {
-        json!({
+        let mut v = json!({
             "floor": self.floor.map(|f| json!(f)).unwrap_or(json!("input width")),
             "cold": match self.cold { Cold::Refuse => "refuse", Cold::Pooled => "pooled" },
             "missing_statistic": match self.missing { Missing::Refuse => "refuse", Missing::Identity => "identity" },
-        })
+        });
+        if let Some(x) = self.sigma_reg {
+            v.as_object_mut().expect("settings object").insert("sigma_reg".into(), json!(x));
+        }
+        if let Some(x) = self.refit_guard {
+            v.as_object_mut().expect("settings object").insert("refit_guard".into(), json!(x));
+        }
+        v
     }
 }
 
@@ -205,6 +248,8 @@ pub struct Task {
     pub bits: f64,
     pub weight: WeightRef,
     pub stat: StatRef,
+    /// Output rows singled out by the capture's output-sensitivity annotation, in source row numbering.
+    pub output_sensitivity: Option<Vec<u32>>,
 }
 
 /// Where a linear's weight is in the source.
@@ -303,6 +348,35 @@ fn qmap_rows(m: &Module, q: &str) -> Option<u64> {
     m.info["qmaps"][q]["count"].as_u64()
 }
 
+/// Token/output-row ids singled out by a capture module's `output_sensitivity` annotation. The accepted capture
+/// form is either `{"kind": ..., "token_ids": [...]}` or a bare array; any other annotation is an error rather than
+/// silently ignored.
+fn output_sensitivity_ids(m: &Module, key: &str, outputs: usize) -> Result<Option<Vec<u32>>, String> {
+    let Some(v) = m.info.get("output_sensitivity").and_then(|x| x.get(key)) else { return Ok(None) };
+    let ids = if v.is_array() {
+        v.as_array().expect("array")
+    } else {
+        match v.get("kind").and_then(Value::as_str) {
+            Some("answer_token_ids") | None => {}
+            Some(kind) => return Err(format!("{key}: unsupported output_sensitivity kind {kind:?}")),
+        }
+        v.get("token_ids").and_then(Value::as_array).ok_or_else(|| format!("{key}: output_sensitivity has no token_ids array"))?
+    };
+    let mut out = Vec::with_capacity(ids.len());
+    for x in ids {
+        let id = x.as_u64().ok_or_else(|| format!("{key}: output_sensitivity token id {x} is not an integer"))?;
+        if id >= outputs as u64 {
+            return Err(format!("{key}: output_sensitivity token id {id} outside its {outputs} output rows"));
+        }
+        out.push(u32::try_from(id).map_err(|_| format!("{key}: output_sensitivity token id {id}"))?);
+    }
+    out.sort_unstable();
+    if out.is_empty() || out.windows(2).any(|w| w[0] == w[1]) {
+        return Err(format!("{key}: output_sensitivity token ids must be nonempty and distinct"));
+    }
+    Ok(Some(out))
+}
+
 /// Plans a run: every linear of the inventory with a width in the allocation, its weight and its statistic.
 pub fn plan(
     src: &Source,
@@ -363,13 +437,15 @@ pub fn plan(
                 }
                 None => {
                     let t = format!("{}.weight", l.key);
-                    match src.shape(&t) {
-                        Some(sh) if sh == [n0, l.inputs] => WeightRef::Tensor(t),
-                        Some(sh) => {
+                    let dense_lowp = crate::source::modelopt_dense_dims(src, &l.key);
+                    match (src.shape(&t), dense_lowp) {
+                        (_, Some((out, inp))) if (out, inp) == (n0, l.inputs) => WeightRef::Tensor(t),
+                        (Some(sh), _) if sh == [n0, l.inputs] => WeightRef::Tensor(t),
+                        (Some(sh), _) => {
                             problems.push(format!("{t}: shape {sh:?}, the inventory says [{n0}, {}]", l.inputs));
                             continue;
                         }
-                        None => {
+                        (None, _) => {
                             problems.push(format!("{t}: not in the source"));
                             continue;
                         }
@@ -415,7 +491,21 @@ pub fn plan(
                     continue;
                 }
             };
-            tasks.push(Task { key: l.key.clone(), k: pad(l.inputs), n: pad(l.outputs), k0: l.inputs, n0, bits, weight, stat });
+            let output_sensitivity = match stat.module() {
+                Some(m) => output_sensitivity_ids(&modules[&m], &l.key, l.outputs)?,
+                None => None,
+            };
+            tasks.push(Task {
+                key: l.key.clone(),
+                k: pad(l.inputs),
+                n: pad(l.outputs),
+                k0: l.inputs,
+                n0,
+                bits,
+                weight,
+                stat,
+                output_sensitivity,
+            });
         }
     }
     if !problems.is_empty() {
@@ -439,7 +529,7 @@ impl Plan {
     /// What a part made for `t` must agree with to be reused: its width, shapes, weight, statistic, and the encoder's settings.
     pub fn fingerprint(t: &Task, encoder: &Value) -> String {
         let v = json!({"key": t.key, "bits": t.bits, "k": t.k, "n": t.n, "weight": format!("{:?}", t.weight), "stat": t.stat.json(),
-                       "encoder": encoder});
+                       "output_sensitivity": t.output_sensitivity.clone(), "encoder": encoder});
         sha256_bytes(serde_json::to_string(&v).expect("json").as_bytes())
     }
 }
@@ -448,7 +538,14 @@ impl Plan {
 pub fn read_weight(src: &Source, t: &Task) -> Result<Weight, String> {
     let io = |e: std::io::Error| format!("{}: {e}", t.key);
     let rows: Vec<f32> = match &t.weight {
-        WeightRef::Tensor(name) => src.f32(name).map_err(io)?,
+        WeightRef::Tensor(name) => match src.dtype(name) {
+            Some("BF16") | Some("F16") | Some("F32") => src.f32(name).map_err(io)?,
+            Some("F8_E4M3") | Some("U8") => {
+                let base = name.strip_suffix(".weight").unwrap_or(&t.key);
+                crate::source::modelopt_dense(src, base, t.n0, t.k0).map_err(io)?.data
+            }
+            other => return Err(format!("{}: source dtype {other:?} is not BF16, F16, F32 or dense ModelOpt FP8/NVFP4", t.key)),
+        },
         WeightRef::Slice(sl) => {
             let raw = src.raw_rows(&sl.tensor, sl.index, 1).map_err(io)?;
             let (r, c) = (raw.shape[1], raw.shape.get(2).copied().unwrap_or(1));
@@ -471,7 +568,14 @@ pub fn read_weight(src: &Source, t: &Task) -> Result<Weight, String> {
             w[i * t.n + o] = rows[o * t.k0 + i];
         }
     }
-    Ok(Weight { k: t.k, n: t.n, w })
+    let out_sensitivity = t.output_sensitivity.as_ref().map(|ids| {
+        let mut v = vec![0f32; t.n];
+        for &id in ids {
+            v[id as usize] = 1.0;
+        }
+        v
+    });
+    Ok(Weight { k: t.k, n: t.n, w, out_sensitivity })
 }
 
 /// The statistic of `stat` for a linear of `k0` inputs, padded to `k`.
@@ -562,7 +666,8 @@ fn write_part(out: &Path, t: &Task, enc: &Encoded, fingerprint: &str, seconds: f
         "schema": PART_SCHEMA, "key": t.key, "bits": t.bits, "k": t.k, "n": t.n, "source_shape": [t.n0, t.k0],
         "weight": match &t.weight { WeightRef::Tensor(n) => json!({"tensor": n}),
                                     WeightRef::Slice(s) => json!({"tensor": s.tensor, "index": s.index, "rows": [s.rows.0, s.rows.1]}) },
-        "statistic": t.stat.json(), "proxy_err": enc.proxy_err, "seconds": seconds, "encoder": encoder,
+        "statistic": t.stat.json(), "proxy_err": enc.proxy_err, "apply_out_scales": enc.apply_out_scales,
+        "out_scales_ratio": enc.out_scales_ratio, "refit_kept": enc.refit_kept, "seconds": seconds, "encoder": encoder,
         "fingerprint": fingerprint, "file_sha256": sha256_file(&file)?,
     });
     write_atomic(&rec, (serde_json::to_string_pretty(&record).expect("json") + "\n").as_bytes())
@@ -715,6 +820,9 @@ mod tests {
                     svh: vec![0x3c00; w.n],
                     trellis: (0..(w.k / 16) * (w.n / 16) * b.tile_words()).map(|i| (w.w[i % w.w.len()] * 100.0) as i16).collect(),
                     proxy_err: Some(0.0),
+                    apply_out_scales: None,
+                    out_scales_ratio: None,
+                    refit_kept: None,
                 })
                 .collect())
         }
@@ -809,7 +917,7 @@ mod tests {
     }
 
     fn settings() -> Settings {
-        Settings { floor: None, cold: Cold::Refuse, missing: Missing::Identity, limit: None }
+        Settings { floor: None, cold: Cold::Refuse, missing: Missing::Identity, limit: None, sigma_reg: None, refit_guard: None }
     }
 
     fn setup(tag: &str, rows: u64) -> (Source, Inventory, Allocation, PathBuf, PathBuf) {
@@ -853,6 +961,36 @@ mod tests {
         let m = read_json(&out.join("encode.json")).unwrap();
         assert_eq!(m["summary"]["complete"], true);
         assert_eq!(m["summary"]["per_shape"]["128x128@3"]["linears"], 6);
+        std::fs::remove_dir_all(out.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn capture_output_sensitivity_reaches_the_weight_encoder_as_sparse_output_rows() {
+        let (src, inv, alloc, cap, out) = setup("sensitivity", 200);
+        let m1 = cap.join("m1");
+        let mut hs = capture_folder::hessians(&m1).unwrap();
+        hs.insert("lm_head.input".into(), (0..128 * 128).map(|i| if i / 128 == i % 128 { 5.0 } else { 0.01 }).collect());
+        let hp: Vec<Part> = hs.iter().map(|(q, h)| Part::f32(q.clone(), vec![128, 128], h)).collect();
+        write_safetensors(&m1.join("hessians.safetensors"), &hp, None).unwrap();
+        let cj = m1.join("capture.json");
+        let mut info: Value = serde_json::from_str(&std::fs::read_to_string(&cj).unwrap()).unwrap();
+        info["qmaps"]["lm_head.input"] = json!({"count": 500, "dropped": 0, "k": 128});
+        info["readers"]["lm_head.input"] = json!(["lm_head"]);
+        info["output_sensitivity"] = json!({"lm_head": {"kind": "answer_token_ids", "token_ids": [5, 17]}});
+        std::fs::write(&cj, info.to_string()).unwrap();
+
+        let p = plan(&src, &inv, "sha256:inv", &alloc, Some(&cap), &settings()).unwrap();
+        let head = p.tasks.iter().find(|t| t.key == "lm_head").unwrap();
+        assert!(matches!(head.stat, StatRef::Own { module: 1, .. }));
+        assert_eq!(head.output_sensitivity, Some(vec![5, 17]));
+        let w = read_weight(&src, head).unwrap();
+        let sensitivity = w.out_sensitivity.as_ref().unwrap();
+        assert_eq!(sensitivity.len(), 256);
+        assert_eq!(sensitivity.iter().filter(|&&x| x == 1.0).count(), 2);
+        assert_eq!((sensitivity[5], sensitivity[17], sensitivity[6], sensitivity[255]), (1.0, 1.0, 0.0, 0.0));
+        let mut changed = head.clone();
+        changed.output_sensitivity = Some(vec![6, 17]);
+        assert_ne!(Plan::fingerprint(head, &json!({"encoder": "x"})), Plan::fingerprint(&changed, &json!({"encoder": "x"})));
         std::fs::remove_dir_all(out.parent().unwrap()).unwrap();
     }
 

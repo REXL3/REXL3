@@ -1616,13 +1616,12 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     const CHUNK: usize = 64 << 20;
-    /// The ORIGINAL pack's layer-1 fixture (index sha256 4bd072f9...).
-    const LAYER1_FIXTURE: &[u8] = include_bytes!("../../../../../testdata/nemotron_omni/moe/layer1_fixture.safetensors");
-    /// The repaired pack's own (the repair re-encoded layer 1's shared up projection, so the block differs from the original fixture
-    /// by 3.7e-2 by construction): the fixture of every pack that holds the repaired tensors, chosen by the pack's index as
-    /// gb-cuda's tests/nemotron_moe.rs (0d18d29b) and gb-model's tests/nemotron_omni_moe.rs choose theirs.
-    const LAYER1_FIXTURE_REPAIRED: &[u8] =
-        include_bytes!("../../../../../testdata/nemotron_omni/moe/layer1_fixture_repaired.safetensors");
+    /// The ORIGINAL pack's layer-1 fixture (index sha256 4bd072f9...) and the repaired pack's own are large generated
+    /// references. This source snapshot documents them in `testdata/nemotron_omni/moe/README.md` but does not carry the
+    /// bytes, so the pack-backed GPU gate reads them at runtime and says explicitly when they are absent rather than
+    /// keeping every unrelated `gb-model --lib` unit test from compiling.
+    const LAYER1_FIXTURE_FILE: &str = "testdata/nemotron_omni/moe/layer1_fixture.safetensors";
+    const LAYER1_FIXTURE_REPAIRED_FILE: &str = "testdata/nemotron_omni/moe/layer1_fixture_repaired.safetensors";
     /// FNV-1a 64 of `model.safetensors.index.json` of the packs that hold the repaired tensors: the repaired pack (5c4938c5...) and
     /// the published Hub pack (d2c82b14..., the repaired tensors re-sharded), and the H4 pack (eb0f1ada...: the repaired trunk, layer 1
     /// byte-identical, with a 4-bit head). Any other index: the original fixture.
@@ -1718,21 +1717,33 @@ mod tests {
     /// The layer-1 fixture's tensors by name (safetensors header, then bytes).
     struct Fixture {
         tensors: BTreeMap<String, (String, Range<usize>)>,
-        data: &'static [u8],
+        data: Vec<u8>,
     }
 
     impl Fixture {
         /// The fixture that goes with the pack in `dir`, chosen by its index (see [`REPAIRED_INDEX_FNV1A`]).
-        fn for_pack(dir: &Path) -> Self {
+        fn for_pack(dir: &Path) -> Option<Self> {
             let index = dir.join("model.safetensors.index.json");
             let bytes = std::fs::read(&index).unwrap_or_else(|e| panic!("{}: {e}", index.display()));
             let h = gb_exl3::fnv1a(bytes.iter().copied());
             let repaired = REPAIRED_INDEX_FNV1A.contains(&h);
             eprintln!("pack index fnv1a {h:016x}: layer-1 fixture {}", if repaired { "repaired" } else { "original" });
-            Self::parse(if repaired { LAYER1_FIXTURE_REPAIRED } else { LAYER1_FIXTURE })
+            let rel = if repaired { LAYER1_FIXTURE_REPAIRED_FILE } else { LAYER1_FIXTURE_FILE };
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(rel);
+            let bytes = match std::fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    eprintln!(
+                        "not run: {} ({e}); the generated nemotron_h_omni MoE fixture is not in this source snapshot",
+                        path.display()
+                    );
+                    return None;
+                }
+            };
+            Some(Self::parse(bytes))
         }
 
-        fn parse(b: &'static [u8]) -> Self {
+        fn parse(b: Vec<u8>) -> Self {
             let n = u64::from_le_bytes(b[..8].try_into().unwrap()) as usize;
             let header: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&b[8..8 + n]).unwrap();
             let mut tensors = BTreeMap::new();
@@ -1748,7 +1759,7 @@ mod tests {
             Self { tensors, data: b }
         }
 
-        fn bytes(&self, name: &str, dtype: &str) -> &'static [u8] {
+        fn bytes(&self, name: &str, dtype: &str) -> &[u8] {
             let (d, r) = self.tensors.get(name).unwrap_or_else(|| panic!("fixture has no tensor {name}"));
             assert_eq!(d, dtype, "{name} is {d}, not {dtype}");
             &self.data[r.clone()]
@@ -1964,7 +1975,7 @@ mod tests {
         assert_bytes_equal_file(&dir, &inv, "language_model.lm_head.weight", nw.lm_head.bf16().expect("a bf16 lm_head"));
 
         // The layer-1 MoE block, through the bridge's tables and a shared scratch, on the fixture's rows.
-        let fx = Fixture::for_pack(&dir);
+        let Some(fx) = Fixture::for_pack(&dir) else { return };
         let h = fx.f32("h");
         let rows = h.len() / cfg.hidden;
         assert_eq!(rows, 4);
@@ -2059,7 +2070,7 @@ mod tests {
         assert_bytes_equal_file(&dir, &inv, &n.bias, &mw.router_bias);
 
         // The bf16 expert alone against torch's spot output (layer 1's latents through layer 26's expert 111).
-        let fx = Fixture::for_pack(&dir);
+        let Some(fx) = Fixture::for_pack(&dir) else { return };
         let mut moe = NemotronMoe::new(mw, 16).unwrap();
         let x = DevBuf::from_slice(&fx.f32("spot_bf16_input")).unwrap();
         let mut y = DevBuf::zeroed(4 * cfg.latent * 4).unwrap();

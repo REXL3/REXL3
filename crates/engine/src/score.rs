@@ -19,6 +19,8 @@ pub struct Scored {
     /// The compact form of the same readout, from a backend that reduces each row on the device
     /// (`Backend::take_score_records`); `logits_rows` is then empty.
     pub records: Option<RowRecords>,
+    /// The full rows at a decision request's readout positions, in position order; empty for an ordinary score.
+    pub decision_rows: Vec<Vec<f32>>,
     pub cached_tokens: usize,
 }
 /// Most top entries a [`RowRecords`] row carries: the ceiling of the server's `prompt_logprobs`.
@@ -68,6 +70,63 @@ pub struct ScoreStep {
     pub row: Option<Vec<f32>>,
     pub captured: Vec<Captured>,
 }
+
+/// The attention geometry of a bidirectional decision prefill.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DecisionAttention {
+    /// Every token of one complete question prompt attends to every token of that prompt
+    /// (`state_sees_own_question`, the accurate layout).
+    FullBidirectional,
+    /// One packed sequence `[shared, *question tails]` (`state_sees_no_questions`): the shared
+    /// state's rows attend only to the shared state; every question tail attends to the shared
+    /// state and its own tail, never to another question. The layout is token counts and sums to
+    /// the prompt length.
+    Packed { layout: Vec<usize> },
+}
+
+/// What a decision readout needs beyond the ordinary last-row score: the non-causal attention
+/// geometry and the prompt rows at which full-vocabulary logits are kept. Positions are absolute
+/// prompt rows (`position p` is the logits row after `prompt[..=p]`), strictly ascending.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecisionScore {
+    pub attention: DecisionAttention,
+    pub readout_positions: Vec<usize>,
+}
+
+impl DecisionScore {
+    /// The one readout of a complete accurate prompt.
+    pub fn full(prompt_len: usize) -> Self {
+        Self { attention: DecisionAttention::FullBidirectional, readout_positions: vec![prompt_len.saturating_sub(1)] }
+    }
+
+    pub fn validate(&self, prompt_len: usize) -> Result<(), String> {
+        if self.readout_positions.is_empty() {
+            return Err("a decision score needs at least one readout position".into());
+        }
+        if self.readout_positions.iter().any(|&p| p >= prompt_len) {
+            return Err("a decision readout position is outside the prompt".into());
+        }
+        if self.readout_positions.windows(2).any(|w| w[0] >= w[1]) {
+            return Err("decision readout positions must be distinct and ascending".into());
+        }
+        if let DecisionAttention::Packed { layout } = &self.attention {
+            if layout.len() < 2 || layout.iter().any(|&n| n == 0) || layout.iter().sum::<usize>() != prompt_len {
+                return Err("a packed decision layout needs positive lengths covering the prompt".into());
+            }
+            let mut at = layout[0];
+            let mut ends = Vec::new();
+            for len in &layout[1..] {
+                at += len;
+                ends.push(at - 1);
+            }
+            if ends != self.readout_positions {
+                return Err("packed decision readouts must be the end row of every question tail".into());
+            }
+        }
+        Ok(())
+    }
+}
+
 pub fn unsupported() -> SubmitError {
     SubmitError::Invalid("this model family does not support decisions scoring".into())
 }
@@ -98,6 +157,11 @@ impl<B: Backend> Engine<B> {
         } else if !self.score_supported() {
             return Err(unsupported());
         }
+        self.score_shape_validate(req)
+    }
+
+    /// The size/token/admission checks common to causal scoring and a decision prefill.
+    fn score_shape_validate(&self, req: &ScoreRequest) -> Result<(), SubmitError> {
         if req.prompt.is_empty() {
             return Err(SubmitError::Invalid("empty score prompt".into()));
         }
@@ -108,6 +172,18 @@ impl<B: Backend> Engine<B> {
         self.admission.check(req.prompt.len() as u64)?;
         Ok(())
     }
+
+    /// Validate a bidirectional decision prefill without requiring the causal last-row scoring capability.
+    pub fn decision_score_validate(&self, req: &ScoreRequest, decision: &DecisionScore) -> Result<(), SubmitError> {
+        if req.all_rows {
+            return Err(SubmitError::Invalid("a decision score uses its own compact readout, not all_rows".into()));
+        }
+        if !self.backend.decision_score_supported() {
+            return Err(unsupported());
+        }
+        decision.validate(req.prompt.len()).map_err(|m| SubmitError::Invalid(format!("invalid decision score request: {m}")))?;
+        self.score_shape_validate(req)
+    }
     pub fn score_would_admit(&self, req: &ScoreRequest) -> Result<(), AdmitError> {
         if self.active.len() + self.prefilling.len() >= self.cfg.max_rows {
             return Err(AdmitError::NoSlot);
@@ -115,13 +191,31 @@ impl<B: Backend> Engine<B> {
         self.admission.can_admit(req.prompt.len() as u64).map(|_| ())
     }
     pub fn score_submit(&mut self, req: ScoreRequest) -> Result<u64, SubmitError> {
+        self.score_submit_inner(req, None)
+    }
+
+    /// A prefill-only bidirectional decision read. No token is generated and no decode KV cache is used;
+    /// the backend returns the rows at `decision.readout_positions` instead of only the prompt's last row.
+    pub fn decision_score_submit(&mut self, req: ScoreRequest, decision: DecisionScore) -> Result<u64, SubmitError> {
+        self.decision_score_validate(&req, &decision)?;
+        self.score_submit_inner_validated(req, Some(decision))
+    }
+
+    fn score_submit_inner(&mut self, req: ScoreRequest, decision: Option<DecisionScore>) -> Result<u64, SubmitError> {
         self.score_validate(&req)?;
+        self.score_submit_inner_validated(req, decision)
+    }
+
+    fn score_submit_inner_validated(&mut self, req: ScoreRequest, decision: Option<DecisionScore>) -> Result<u64, SubmitError> {
         self.score_would_admit(&req)?;
         let slot = self.admission.admit(req.prompt.len() as u64)?;
         let id = self.next_id;
         self.next_id += 1;
         self.backend.score_all_rows(req.all_rows);
         self.backend.score_begin(slot, req.all_rows);
+        if let Some(d) = &decision {
+            self.backend.decision_begin(slot, d);
+        }
         // Request is only the existing prefix-cache bookkeeping container here. max_new=0 is
         // internal, never submitted to or sampled by the generate path.
         let req = Request {
@@ -146,6 +240,7 @@ impl<B: Backend> Engine<B> {
             budget: None,
             constraint: None,
             penalties: None,
+            decision,
         });
         Ok(id)
     }

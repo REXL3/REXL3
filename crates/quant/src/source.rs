@@ -226,6 +226,94 @@ impl Source {
 /// `[rows, cols]`. NVFP4 when `<weight>_amax` exists (U8 codes, F8_E4M3 `<weight>_scale`, F32 `<weight>_amax` and
 /// `<weight>_outer_scale_denominator`); MXFP8 when `weight` is F8_E4M3 with a U8 (E8M0) `<weight>_scale`.
 /// Anything else is refused by name.
+/// The logical `(output, input)` of a dense ModelOpt projection `base` from shapes and dtypes alone (FP8 E4M3 with
+/// scalar scales, or packed NVFP4 U8 with per-16 scales); `None` when the companions do not form one of those layouts.
+pub fn modelopt_dense_dims(src: &Source, base: &str) -> Option<(usize, usize)> {
+    let scalar = |suffix: &str| {
+        src.dtype(&format!("{base}.{suffix}")) == Some("F32") && src.shape(&format!("{base}.{suffix}")) == Some(&[][..])
+    };
+    if !scalar("input_scale") {
+        return None;
+    }
+    let weight = format!("{base}.weight");
+    let [output, stored] = src.shape(&weight)? else { return None };
+    let (output, stored) = (*output, *stored);
+    match src.dtype(&weight)? {
+        "F8_E4M3" if scalar("weight_scale") => Some((output, stored)),
+        "U8" => {
+            let input = stored * 2;
+            let scale = format!("{base}.weight_scale");
+            if input % 16 != 0
+                || src.dtype(&scale) != Some("F8_E4M3")
+                || src.shape(&scale) != Some(&[output, input / 16][..])
+                || !scalar("weight_scale_2")
+            {
+                return None;
+            }
+            Some((output, input))
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn scalar_f32(src: &Source, name: &str) -> io::Result<f32> {
+    if src.shape(name) != Some(&[][..]) {
+        return Err(bad(format!("{name}: not one scalar")));
+    }
+    src.f32(name).and_then(|v| match v.as_slice() {
+        [x] if x.is_finite() => Ok(*x),
+        [_] => Err(bad(format!("{name}: not finite"))),
+        _ => Err(bad(format!("{name}: not one scalar"))),
+    })
+}
+
+/// A dense ModelOpt projection `base` (Nemotron Decision's layout), decoded to fp32 `[output, input]`:
+/// FP8 E4M3 `[output, input]` with scalar F32 weight/input scales, or packed NVFP4 U8 `[output, input / 2]` with
+/// F8_E4M3 scales per 16 inputs and scalar F32 tensor/input scales. The activation's `input_scale` is validated as part
+/// of the format but is not a weight factor. Anything else is refused by name.
+pub fn modelopt_dense(src: &Source, base: &str, output: usize, input: usize) -> io::Result<Loaded> {
+    use crate::lowp;
+    let weight = format!("{base}.weight");
+    let input_scale = format!("{base}.input_scale");
+    if scalar_f32(src, &input_scale)? <= 0.0 {
+        return Err(bad(format!("{input_scale}: not positive")));
+    }
+    let w = src.raw(&weight)?;
+    let data = match w.dtype.as_str() {
+        "F8_E4M3" => {
+            if w.shape != [output, input] {
+                return Err(bad(format!("{weight}: shape {:?}, expected [{output}, {input}]", w.shape)));
+            }
+            let scale = scalar_f32(src, &format!("{base}.weight_scale"))?;
+            if scale <= 0.0 {
+                return Err(bad(format!("{base}.weight_scale: not positive")));
+            }
+            w.bytes.iter().map(|&b| lowp::e4m3fn(b) * scale).collect()
+        }
+        "U8" => {
+            if input % 2 != 0 || w.shape != [output, input / 2] {
+                return Err(bad(format!("{weight}: shape {:?}, expected [{output}, {}]", w.shape, input / 2)));
+            }
+            let scales = src.raw(&format!("{base}.weight_scale"))?;
+            if scales.dtype != "F8_E4M3" || scales.shape != [output, input / 16] {
+                return Err(bad(format!(
+                    "{base}.weight_scale: {} {:?}, expected F8_E4M3 [{output}, {}]",
+                    scales.dtype,
+                    scales.shape,
+                    input / 16
+                )));
+            }
+            let scale2 = scalar_f32(src, &format!("{base}.weight_scale_2"))?;
+            if scale2 <= 0.0 {
+                return Err(bad(format!("{base}.weight_scale_2: not positive")));
+            }
+            lowp::nvfp4(&w.bytes, &scales.bytes, scale2, output, input).map_err(|e| bad(format!("{weight}: {e:?}")))?
+        }
+        d => return Err(bad(format!("{weight}: dtype {d} is not a dense ModelOpt FP8 or NVFP4 projection"))),
+    };
+    Ok(Loaded { shape: vec![output, input], data })
+}
+
 pub fn modelopt_expert(src: &Source, weight: &str, expert: usize) -> io::Result<Loaded> {
     use crate::lowp;
     let w = src.raw_rows(weight, expert, 1)?;

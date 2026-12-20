@@ -11,7 +11,7 @@
 //! deliver the errors, exit non-zero), and every request in flight or queued is answered with an error, never with a normal finish.
 
 use crate::flow::Sender as StreamSender;
-use gb_engine::score::{ScoreRequest, Scored};
+use gb_engine::score::{DecisionScore, ScoreRequest, Scored};
 use gb_engine::{Backend, Engine, FinishReason, Request, ServeEngine, SubmitError};
 pub use gb_model::exit::FatalExit;
 use gb_sampling::Sampling;
@@ -167,6 +167,7 @@ enum Cmd {
     Score {
         ticket: Ticket,
         req: ScoreRequest,
+        decision: Option<DecisionScore>,
         out: oneshot::Sender<Result<Scored, SeqError>>,
         ack: oneshot::Sender<Result<(), Refusal>>,
         deadline: Instant,
@@ -221,6 +222,7 @@ pub struct Metrics {
     pub decisions_cached_tokens: AtomicU64,
     score_supported: std::sync::atomic::AtomicBool,
     score_rows_supported: std::sync::atomic::AtomicBool,
+    decision_score_supported: std::sync::atomic::AtomicBool,
     /// Whether the engine applies non-neutral sampling penalties (its backend reads full logits rows back): set once at boot.
     penalties_applied: std::sync::atomic::AtomicBool,
     pub observability: crate::observability::Observability,
@@ -382,6 +384,30 @@ impl EngineHandle {
         req: ScoreRequest,
         timeout: Duration,
     ) -> Result<(CancelGuard, oneshot::Receiver<Result<Scored, SeqError>>), Refusal> {
+        self.score_job(req, None, timeout).await
+    }
+
+    pub fn decision_score_supported(&self) -> bool {
+        self.metrics.decision_score_supported.load(Ordering::Acquire)
+    }
+
+    /// Queue a prefill-only bidirectional decision read. The response is the same `Scored` container; its
+    /// `decision_rows` are in the request's readout-position order.
+    pub async fn decision_score_with_timeout(
+        &self,
+        req: ScoreRequest,
+        decision: DecisionScore,
+        timeout: Duration,
+    ) -> Result<(CancelGuard, oneshot::Receiver<Result<Scored, SeqError>>), Refusal> {
+        self.score_job(req, Some(decision), timeout).await
+    }
+
+    async fn score_job(
+        &self,
+        req: ScoreRequest,
+        decision: Option<DecisionScore>,
+        timeout: Duration,
+    ) -> Result<(CancelGuard, oneshot::Receiver<Result<Scored, SeqError>>), Refusal> {
         match self.metrics.state() {
             State::Loading => return Err(Refusal::NotReady),
             State::Draining => return Err(Refusal::ShuttingDown),
@@ -391,12 +417,18 @@ impl EngineHandle {
         if !self.metrics.ready_complete() {
             return Err(Refusal::NotReady);
         }
-        // two capabilities: the teacher-forced readout (`all_rows`) and last-row scoring
-        if req.all_rows && !self.metrics.score_rows_supported.load(Ordering::Acquire) {
-            return Err(Refusal::Rejected(gb_engine::score::rows_unsupported()));
-        }
-        if !req.all_rows && !self.score_supported() {
-            return Err(Refusal::Rejected(gb_engine::score::unsupported()));
+        if decision.is_some() {
+            if !self.decision_score_supported() {
+                return Err(Refusal::Rejected(gb_engine::score::unsupported()));
+            }
+        } else {
+            // two capabilities: the teacher-forced readout (`all_rows`) and last-row scoring
+            if req.all_rows && !self.metrics.score_rows_supported.load(Ordering::Acquire) {
+                return Err(Refusal::Rejected(gb_engine::score::rows_unsupported()));
+            }
+            if !req.all_rows && !self.score_supported() {
+                return Err(Refusal::Rejected(gb_engine::score::unsupported()));
+            }
         }
         if self.metrics.inbox.fetch_add(1, Ordering::AcqRel) >= self.inbox_cap() {
             self.metrics.inbox.fetch_sub(1, Ordering::AcqRel);
@@ -409,7 +441,7 @@ impl EngineHandle {
         let (ack, verdict) = oneshot::channel();
         let (out, row) = oneshot::channel();
         let deadline = Instant::now().checked_add(timeout).unwrap_or_else(Instant::now);
-        if self.tx.send(Cmd::Score { ticket, req, out, ack, deadline }).is_err() {
+        if self.tx.send(Cmd::Score { ticket, req, decision, out, ack, deadline }).is_err() {
             self.metrics.inbox.fetch_sub(1, Ordering::AcqRel);
             return Err(Refusal::EngineDown("the engine has stopped".into()));
         }
@@ -690,6 +722,7 @@ pub fn spawn_with(make: Box<dyn FnOnce() -> Box<dyn ServeEngine> + Send>, cfg: R
                 m.set_ready_complete(true);
                 m.score_supported.store(engine.score_supported(), Ordering::Release);
                 m.score_rows_supported.store(engine.score_rows_supported(), Ordering::Release);
+                m.decision_score_supported.store(engine.decision_score_supported(), Ordering::Release);
                 m.penalties_applied.store(penalties.is_ok(), Ordering::Release);
                 snapshot(engine.as_ref(), &m);
                 m.set_request_limit(engine.request_limit()); // before the server turns ready: no accepted request sees the window alone
@@ -1009,7 +1042,7 @@ fn panic_message(p: &(dyn std::any::Any + Send)) -> String {
     format!("the engine thread panicked: {}", msg.unwrap_or_else(|| "(no message)".into()))
 }
 
-type QueuedScore = (ScoreRequest, oneshot::Sender<Result<Scored, SeqError>>, Instant);
+type QueuedScore = (ScoreRequest, Option<DecisionScore>, oneshot::Sender<Result<Scored, SeqError>>, Instant);
 struct Queued {
     score: Option<QueuedScore>,
     ticket: Ticket,
@@ -1027,10 +1060,10 @@ struct Queued {
 
 impl Queued {
     fn closed(&self) -> bool {
-        self.score.as_ref().map_or_else(|| self.events.is_closed(), |s| s.1.is_closed())
+        self.score.as_ref().map_or_else(|| self.events.is_closed(), |s| s.2.is_closed())
     }
     fn fail(self, e: SeqError) {
-        if let Some((_, out, _)) = self.score {
+        if let Some((_, _, out, _)) = self.score {
             let _ = out.send(Err(e));
         } else {
             let _ = self.events.send(SeqMsg::Done(DoneInfo::failed(e)));
@@ -1107,8 +1140,8 @@ fn run(engine: &mut dyn ServeEngine, rx: &Receiver<Cmd>, lp: &mut Loop, m: &Metr
                 Cmd::Submit { ticket, deadline, req, events, ack } => {
                     enqueue(engine, lp, m, cfg, ticket, deadline, req, events, ack)
                 }
-                Cmd::Score { ticket, req, out, ack, deadline } => {
-                    enqueue_score(engine, lp, m, cfg, ticket, req, out, ack, deadline)
+                Cmd::Score { ticket, req, decision, out, ack, deadline } => {
+                    enqueue_score(engine, lp, m, cfg, ticket, req, decision, out, ack, deadline)
                 }
             }
         }
@@ -1236,6 +1269,7 @@ fn enqueue_score(
     cfg: &RuntimeConfig,
     ticket: Ticket,
     req: ScoreRequest,
+    decision: Option<DecisionScore>,
     out: oneshot::Sender<Result<Scored, SeqError>>,
     ack: oneshot::Sender<Result<(), Refusal>>,
     deadline: Instant,
@@ -1243,7 +1277,10 @@ fn enqueue_score(
     m.inbox.fetch_sub(1, Ordering::AcqRel);
     let refusal = if lp.draining.is_some() {
         Some(Refusal::ShuttingDown)
-    } else if let Err(e) = engine.score_validate(&req) {
+    } else if let Err(e) = match &decision {
+        Some(d) => engine.decision_score_validate(&req, d),
+        None => engine.score_validate(&req),
+    } {
         Some(Refusal::Rejected(e))
     } else if lp.queue.len() >= cfg.queue_depth {
         m.queue_full.fetch_add(1, Ordering::Relaxed);
@@ -1280,7 +1317,7 @@ fn enqueue_score(
         events,
         since: Instant::now(),
         deadline,
-        score: Some((req, out, deadline)),
+        score: Some((req, decision, out, deadline)),
     });
     let _ = ack.send(Ok(()));
 }
@@ -1288,7 +1325,7 @@ fn expire_scores(engine: &mut dyn ServeEngine, lp: &mut Loop, m: &Metrics) {
     let now = Instant::now();
     let mut keep = VecDeque::new();
     for q in lp.queue.drain(..) {
-        if q.score.as_ref().is_some_and(|s| now >= s.2) {
+        if q.score.as_ref().is_some_and(|s| now >= s.3) {
             m.decisions_cancelled.fetch_add(1, Ordering::Relaxed);
             q.fail(SeqError::new(FailKind::RequestTimeout, "decision request deadline exceeded"));
         } else {
@@ -1393,7 +1430,7 @@ fn fits(engine: &dyn ServeEngine, q: &Queued) -> Result<(), AdmitError> {
 /// What a queued request reserves from the KV pool, in tokens: a score its prompt, a generation its whole budget.
 fn needs(q: &Queued) -> u64 {
     match &q.score {
-        Some((req, _, _)) => req.prompt.len() as u64,
+        Some((req, _, _, _)) => req.prompt.len() as u64,
         None => (q.req.prompt.len() + q.req.max_new) as u64,
     }
 }
@@ -1442,9 +1479,13 @@ fn admit(engine: &mut dyn ServeEngine, lp: &mut Loop, m: &Metrics, policy: Backf
         };
         let q = lp.queue.remove(at).expect("pick returns a queued position");
         let charged_now = if at > 0 { needs(&q) } else { 0 };
-        if let Some((req, out, deadline)) = q.score {
+        if let Some((req, decision, out, deadline)) = q.score {
             let plen = req.prompt.len() as u64;
-            match engine.score_submit(req) {
+            let submitted = match decision {
+                Some(d) => engine.decision_score_submit(req, d),
+                None => engine.score_submit(req),
+            };
+            match submitted {
                 Ok(id) => {
                     m.decisions_admitted.fetch_add(1, Ordering::Relaxed);
                     m.decision_prompt_tokens.fetch_add(plen, Ordering::Relaxed);

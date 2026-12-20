@@ -188,6 +188,20 @@ pub const BUILT_COMPONENTS: &[&str] = &[
     "inkling2_routed_moe",
     "inkling2_dspark_drafter",
     "vision_inkling2",
+    // Nemotron 3.5 Decision 8B (`families::nemotron_decision`): the decision protocol (the sidecars, the trained prompt, the
+    // attention layouts and the label readout, against the published checkpoint's own files and the reference preparation's
+    // rules), the ModelOpt mixed FP8 / NVFP4 loader (the closed-world layout check against the published safetensors header,
+    // and decoders that are exact by construction), and the three device components gated on the GB10 by
+    // `crates/cuda/tests/decision_kernels.rs` and `tools/swarm_decision/scripts/verify_parity.py`:
+    // `bidirectional_attention_q32kv8_h128` (the two-range bidirectional attention kernel), `yarn_rope_llama4_scaling`
+    // (rotate-half RoPE with YaRN tables and the Llama-4 gain) and `decision_prefill_engine` (the tensor-core prefill at
+    // this model's shapes). All five `REQUIRED` names are listed; a default boot no longer needs
+    // `REXL3_ALLOW_UNGATED_COMPONENTS=1`.
+    "nemotron_decision_protocol",
+    "modelopt_fp8_nvfp4_loader",
+    "bidirectional_attention_q32kv8_h128",
+    "yarn_rope_llama4_scaling",
+    "decision_prefill_engine",
 ];
 
 /// Components of `required` that are not built, in the order given.
@@ -834,6 +848,7 @@ mod tests {
                 "glm5_next",
                 "qwen_flash_next",
                 "mimo_v2",
+                "nemotron_decision",
                 "nemotron_h_omni",
                 "minicpmv4_7",
                 "deepseek_v41",
@@ -1001,6 +1016,7 @@ mod tests {
                 ("glm5_next", true),
                 ("qwen_flash_next", true),
                 ("mimo_v2", false),
+                ("nemotron_decision", false),
                 ("nemotron_h_omni", true),
                 ("minicpmv4_7", true),
                 ("deepseek_v41", true),
@@ -1180,6 +1196,7 @@ mod tests {
                 "glm5_next",
                 "qwen_flash_next",
                 "mimo_v2",
+                "nemotron_decision",
                 "nemotron_h_omni",
                 "minicpmv4_7",
                 "deepseek_v41",

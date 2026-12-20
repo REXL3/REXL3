@@ -50,6 +50,23 @@ mod ffi {
             s: *mut c_void,
         ) -> i32;
         pub fn tq_nonfinite_rows(bad: *mut u32, x: *const f32, rows: i64, cols: i32, s: *mut c_void) -> i32;
+        pub fn tq_f16_to_f32(out: *mut f32, x: *const u16, n: i64, s: *mut c_void) -> i32;
+        pub fn tq_rmsnorm_plain(
+            out: *mut f32, ldo: i64, x: *const f32, ldx: i64, w: *const f32, rows: i64, n: i32, eps: f32,
+            s: *mut c_void,
+        ) -> i32;
+        pub fn tq_rope_table(
+            x: *mut f32, rows: i64, t: i32, h: i32, hd: i32, positions: *const i32, cost: *const f32,
+            sint: *const f32, gains: *const f32, s: *mut c_void,
+        ) -> i32;
+        pub fn tq_full_attn_f64(
+            o: *mut f32, q: *const f32, k: *const f32, v: *const f32, b: i32, t: i32, hq: i32, hkv: i32, d: i32,
+            scale: f64, s: *mut c_void,
+        ) -> i32;
+        pub fn tq_decision_attn_f64(
+            o: *mut f32, q: *const f32, k: *const f32, v: *const f32, shared: *const i32, tail_start: *const i32,
+            tail_end: *const i32, b: i32, t: i32, hq: i32, hkv: i32, d: i32, scale: f64, s: *mut c_void,
+        ) -> i32;
     }
 }
 
@@ -324,4 +341,102 @@ pub(crate) fn attn_f64(
 }
 pub(crate) fn nonfinite_rows(g: &Gpu, bad: *mut u32, x: *const f32, rows: usize, cols: usize) -> Result<()> {
     launch!(ffi::tq_nonfinite_rows(bad, x, rows as i64, int(cols, "cols")?, s(g)))
+}
+
+pub(crate) fn f16_to_f32(g: &Gpu, out: *mut f32, x: *const u16, n: usize) -> Result<()> {
+    launch!(ffi::tq_f16_to_f32(out, x, n as i64, s(g)))
+}
+
+/// Nemotron Decision's RMSNorm: `(x rsqrt(mean x^2 + eps)) * w`, with no `1 +` fold.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rmsnorm_plain(
+    g: &Gpu,
+    out: *mut f32,
+    ldo: usize,
+    x: *const f32,
+    ldx: usize,
+    w: *const f32,
+    rows: usize,
+    n: usize,
+    eps: f32,
+) -> Result<()> {
+    launch!(ffi::tq_rmsnorm_plain(out, ldo as i64, x, ldx as i64, w, rows as i64, int(n, "n")?, eps, s(g)))
+}
+
+/// Rotate-half RoPE from precomputed tables; `gains` may be null (K) or one gain per token row (Q).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rope_table(
+    g: &Gpu,
+    x: *mut f32,
+    rows: usize,
+    t: usize,
+    h: usize,
+    hd: usize,
+    positions: *const i32,
+    cost: *const f32,
+    sint: *const f32,
+    gains: *const f32,
+) -> Result<()> {
+    launch!(ffi::tq_rope_table(x, rows as i64, int(t, "T")?, int(h, "H")?, int(hd, "hd")?, positions, cost, sint, gains, s(g)))
+}
+
+/// Bidirectional fp64 attention of independent equal-length rows, batched as (B, T, heads, d).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn full_attn_f64(
+    g: &Gpu,
+    o: *mut f32,
+    q: *const f32,
+    k: *const f32,
+    v: *const f32,
+    dims: [usize; 5],
+    scale: f64,
+) -> Result<()> {
+    let [b, t, hq, hkv, d] = dims;
+    launch!(ffi::tq_full_attn_f64(
+        o,
+        q,
+        k,
+        v,
+        int(b, "B")?,
+        int(t, "T")?,
+        int(hq, "Hq")?,
+        int(hkv, "Hkv")?,
+        int(d, "d")?,
+        scale,
+        s(g)
+    ))
+}
+
+/// Nemotron Decision's two-range bidirectional fp64 attention. `shared` is one entry per batch row-sequence;
+/// `tail_start` and `tail_end` are one per token row, flattened as (B, T).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decision_attn_f64(
+    g: &Gpu,
+    o: *mut f32,
+    q: *const f32,
+    k: *const f32,
+    v: *const f32,
+    shared: *const i32,
+    tail_start: *const i32,
+    tail_end: *const i32,
+    dims: [usize; 5],
+    scale: f64,
+) -> Result<()> {
+    let [b, t, hq, hkv, d] = dims;
+    launch!(ffi::tq_decision_attn_f64(
+        o,
+        q,
+        k,
+        v,
+        shared,
+        tail_start,
+        tail_end,
+        int(b, "B")?,
+        int(t, "T")?,
+        int(hq, "Hq")?,
+        int(hkv, "Hkv")?,
+        int(d, "d")?,
+        scale,
+        s(g)
+    ))
 }

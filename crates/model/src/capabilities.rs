@@ -314,6 +314,36 @@ pub fn family(id: &str) -> Option<Capabilities> {
                 )
             }
         }
+        // Nemotron 3.5 Decision 8B is served in the precision its checkpoint stores (ModelOpt FP8 / NVFP4 projections, or BF16): no role
+        // takes an EXL3 width, so a recipe for it has nothing to choose. Its device components are written and not gated on a GB10 yet
+        // (`families::nemotron_decision`), which is what `servable` says until they are.
+        "nemotron_decision" => {
+            let roles = vec![
+                ("attention", RoleMenu::stored()),
+                ("mlp", RoleMenu::stored()),
+                ("head", RoleMenu::stored()),
+                ("embed", RoleMenu::stored()),
+                ("norm", RoleMenu::stored()),
+            ];
+            let gated = crate::family::missing_components(crate::families::nemotron_decision::REQUIRED);
+            if gated.is_empty() {
+                base("nemotron_decision", roles, no_capture())
+            } else {
+                let none = format!(
+                    "not servable yet: {} are written and have not passed their GB10 gate (REXL3_ALLOW_UNGATED_COMPONENTS=1 runs them for bring-up)",
+                    gated.join(", ")
+                );
+                Capabilities {
+                    servable: false,
+                    reason: Some(none.clone()),
+                    ..base(
+                        "nemotron_decision",
+                        roles.into_iter().map(|(role, menu)| (role, menu.none(&none))).collect(),
+                        no_capture(),
+                    )
+                }
+            }
+        }
         // every group whole widths (`glm::bind` `unsupported`); a tower is BF16 or EXL3 at one whole width (`vision_bits`)
         "glm5_next" => base(
             "glm5_next",
@@ -721,11 +751,19 @@ mod tests {
 
     #[test]
     fn a_family_without_an_engine_and_an_unknown_architecture_are_not_servable_yet() {
+        // every family is servable but the one without an engine and the one whose device components are not gated yet
+        let decision_gated = !crate::family::missing_components(crate::families::nemotron_decision::REQUIRED).is_empty();
         for c in all() {
-            assert_eq!(c.servable, c.family != "mimo_v2", "{}", c.family);
+            let unservable = c.family == "mimo_v2" || (c.family == "nemotron_decision" && decision_gated);
+            assert_eq!(c.servable, !unservable, "{}", c.family);
             assert_eq!(c.reason.is_none(), c.servable, "{}", c.family);
         }
         assert!(family("mimo_v2").unwrap().reason.unwrap().starts_with(NOT_SERVABLE));
+        if decision_gated {
+            let d = family("nemotron_decision").unwrap();
+            assert!(d.reason.unwrap().starts_with(NOT_SERVABLE));
+            assert!(d.roles.iter().all(|(_, menu)| menu.keep_precision && menu.widths.is_empty() && menu.tier == Tier::None));
+        }
         // an EXL3 pack of an architecture no family accepts: described, not refused, and marked
         let dir = std::env::temp_dir().join(format!("rexl3-capabilities-unknown-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

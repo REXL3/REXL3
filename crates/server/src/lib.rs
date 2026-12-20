@@ -16,6 +16,7 @@ pub mod http;
 pub mod kv_dtype;
 pub mod latency;
 pub mod listen;
+pub mod nemotron_decisions;
 pub mod observability;
 pub mod prefix_metrics;
 pub mod preparation;

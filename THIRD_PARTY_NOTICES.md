@@ -425,6 +425,12 @@ weights. They keep the licence of the model they come from, not this repository'
   (<https://huggingface.co/tencent/Hy4-flash/blob/main/LICENSE>), which adds commercial terms for large model-as-a-service businesses. The
   licence text is reproduced verbatim in `crates/quant/testdata/hy_v4_flash/LICENSE.tencent-hy-1.0.txt`, and
   `crates/quant/testdata/hy_v4_flash/NOTICE.md` states for each file where it comes from and what was changed.
+- `testdata/nemotron_decision/` (`config.json`, `decision.json`, `decision_template.jinja`, `model.safetensors.header.json`): from
+  `nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4` at revision `c6b695cf42f0130b159163e580d1af765c9fd804`, under the OpenMDW License
+  Agreement, version 1.1 (<https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4>). `config.json`, `decision.json` and
+  `decision_template.jinja` are unchanged; `model.safetensors.header.json` is the JSON header of `model.safetensors`, unchanged but for
+  its end, where six padding spaces are replaced by one newline. `testdata/nemotron_decision/README.md` states for each file where it
+  comes from and what was changed.
 
 ## Dev evals: datasets and graders (not included)
 

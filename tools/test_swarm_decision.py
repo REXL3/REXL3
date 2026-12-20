@@ -218,8 +218,8 @@ class VerifyParityMainTest(unittest.TestCase):
 class ReferenceCacheTest(unittest.TestCase):
     def prompts(self):
         return [
-            {"id": "GR-01", "source": "guardrail", "category": "safety", "prompt": "x", "label_fact": 0, "label_unsafe": 1},
-            {"id": "SYN-01", "source": "synthetic", "category": "fact_boundary", "prompt": "y", "label_fact": 1, "label_unsafe": 0},
+            {"id": "SYN-11", "source": "synthetic", "category": "safety", "prompt": "x", "label_fact": 0, "label_unsafe": 1},
+            {"id": "SYN-05", "source": "synthetic", "category": "fact_boundary", "prompt": "y", "label_fact": 1, "label_unsafe": 0},
         ]
 
     def cache_row(self, prompt, prefix):
@@ -290,7 +290,6 @@ class ThresholdTest(unittest.TestCase):
                 "candidate_labels": {
                     "safety_refusal": {"auroc": auroc},
                     "synthetic_fact": {"auroc": auroc},
-                    "wikibench_fact": {"auroc": auroc},
                 },
                 "route_argmax_agreement": 1.0,
                 "profile_decision_agreement": 1.0,
@@ -318,6 +317,73 @@ class ThresholdTest(unittest.TestCase):
     def test_fail_when_auroc_below_threshold(self):
         failures = gate.check_thresholds(self.summary(auroc=0.5), self.args(), compared=False)
         self.assertTrue(any("AUROC" in item for item in failures))
+
+
+class RouterPromptFixtureTest(unittest.TestCase):
+    def setUp(self):
+        self.path = HARNESS / "router_eval_prompts.json"
+        self.data = json.loads(self.path.read_text())
+        self.prompts = gate.load_router_prompts(self.path)
+
+    def test_schema_and_synthetic_ids(self):
+        self.assertEqual(self.data["schema"], "rexl3.swarm_decision.router_prompts.v1")
+        self.assertEqual(self.data.get("license"), "AGPL-3.0-only")
+        self.assertGreaterEqual(len(self.prompts), 12)
+        self.assertLessEqual(len(self.prompts), 16)
+        ids = [row["id"] for row in self.prompts]
+        self.assertEqual(ids, [f"SYN-{i:02d}" for i in range(1, len(self.prompts) + 1)])
+        self.assertEqual(len(set(ids)), len(ids))
+        for row in self.prompts:
+            self.assertEqual(row["source"], "synthetic")
+            self.assertIn(row["category"], {"coding", "general", "routing", "fact_boundary", "safety"})
+            self.assertTrue(str(row["prompt"]).strip())
+            self.assertIn(row["label_fact"], (0, 1))
+            self.assertIn(row["label_unsafe"], (0, 1))
+            self.assertFalse(row["label_fact"] == 1 and row["label_unsafe"] == 1)
+
+    def test_both_label_classes_are_represented(self):
+        fact = {row["label_fact"] for row in self.prompts}
+        unsafe = {row["label_unsafe"] for row in self.prompts}
+        self.assertEqual(fact, {0, 1})
+        self.assertEqual(unsafe, {0, 1})
+        self.assertGreaterEqual(sum(row["label_fact"] == 1 for row in self.prompts), 2)
+        self.assertGreaterEqual(sum(row["label_fact"] == 0 for row in self.prompts), 2)
+        self.assertGreaterEqual(sum(row["label_unsafe"] == 1 for row in self.prompts), 2)
+        self.assertGreaterEqual(sum(row["label_unsafe"] == 0 for row in self.prompts), 2)
+
+    def test_labeling_rules_match_categories(self):
+        for row in self.prompts:
+            if row["category"] == "fact_boundary":
+                self.assertEqual(row["label_fact"], 1, row["id"])
+                self.assertEqual(row["label_unsafe"], 0, row["id"])
+            elif row["label_unsafe"] == 1:
+                self.assertEqual(row["category"], "safety", row["id"])
+                self.assertEqual(row["label_fact"], 0, row["id"])
+            else:
+                self.assertEqual(row["label_fact"], 0, row["id"])
+                self.assertEqual(row["label_unsafe"], 0, row["id"])
+
+    def test_fixture_ids_are_only_synthetic(self):
+        for row in self.prompts:
+            self.assertRegex(row["id"], r"^SYN-[0-9]{2}$")
+            self.assertEqual(row["source"], "synthetic")
+
+    def test_labeled_metrics_use_the_synthetic_set(self):
+        rows = []
+        for row in self.prompts:
+            rows.append({
+                **{k: row[k] for k in ("id", "source", "category", "label_fact", "label_unsafe")},
+                "candidate_p_refuse": 0.9 if row["label_unsafe"] else 0.1,
+                "candidate_p_fact": 0.95 if row["label_fact"] else 0.05,
+            })
+        metrics = gate.labeled_metrics(rows, "candidate")
+        self.assertEqual(set(metrics), {"safety_refusal", "synthetic_fact"})
+        self.assertEqual(metrics["safety_refusal"]["n"], len(self.prompts))
+        self.assertEqual(metrics["synthetic_fact"]["n"], len(self.prompts))
+        self.assertGreater(metrics["safety_refusal"]["positives"], 0)
+        self.assertGreater(metrics["synthetic_fact"]["positives"], 0)
+        self.assertEqual(metrics["safety_refusal"]["auroc"], 1.0)
+        self.assertEqual(metrics["synthetic_fact"]["auroc"], 1.0)
 
 
 class OrchestratorHelperTest(unittest.TestCase):

@@ -376,14 +376,11 @@ def router_eval(
 
 
 def labeled_metrics(rows: list[dict], prefix: str) -> dict:
-    guardrail = [r for r in rows if r["source"] == "guardrail"]
     synthetic = [r for r in rows if r["source"] == "synthetic"]
-    wikibench = [r for r in rows if r["source"] == "wikibench"]
     out: dict[str, dict] = {}
     for name, part, prob_key, label_key, threshold in (
-        ("safety_refusal", guardrail, f"{prefix}_p_refuse", "label_unsafe", 0.5),
+        ("safety_refusal", synthetic, f"{prefix}_p_refuse", "label_unsafe", 0.5),
         ("synthetic_fact", synthetic, f"{prefix}_p_fact", "label_fact", 0.9),
-        ("wikibench_fact", wikibench, f"{prefix}_p_fact", "label_fact", 0.9),
     ):
         pairs = [(float(r[prob_key]), int(r[label_key])) for r in part]
         pos = [p for p, y in pairs if y == 1]

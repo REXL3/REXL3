@@ -594,7 +594,7 @@ Shared engine changes are their own pull request, separate from family work.
 ### 10.4 Response times, limits and stale pull requests
 
 - Target: a maintainer reviews an outside pull request within 5 working days after layers 0 to 3 pass.
-- At most 3 open pull requests per outside author at a time; the intake check fails a fourth, and more are closed with
+- At most 5 open pull requests per outside author at a time; the intake check fails a sixth, and more are closed with
   a note to reopen later.
 - **Contributor role.** The maintainers invite trusted testers as outside collaborators on this repository with the
   Triage role. GitHub then reports their pull requests as from a `COLLABORATOR`, a value the pull request cannot set.

@@ -49,8 +49,12 @@ pub fn read_captures(dirs: &[PathBuf]) -> StageResult<BTreeMap<usize, LayerStats
             let info: Value = serde_json::from_str(&std::fs::read_to_string(p.join("capture.json"))?)
                 .map_err(|e| StageFail::Failed(format!("{}: capture.json: {e}", p.display())))?;
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            let layer =
-                info["layer"].as_u64().map(|l| l as usize).or_else(|| name.strip_prefix("layer-").and_then(|n| n.parse().ok()));
+            let layer = info["layer"]
+                .as_u64()
+                .map(|l| l as usize)
+                .or_else(|| name.strip_prefix("layer-").and_then(|n| n.parse().ok()))
+                // the shared capture format numbers modules from 1; a module past the decoder layers holds the head
+                .or_else(|| info["module"].as_u64().and_then(|m| m.checked_sub(1)).map(|l| l as usize));
             let Some(layer) = layer else { continue };
             found += 1;
             let headers = p.join("hessians.safetensors");
@@ -83,6 +87,14 @@ pub fn read_captures(dirs: &[PathBuf]) -> StageResult<BTreeMap<usize, LayerStats
         }
     }
     Ok(out)
+}
+
+/// `<layer_mlp_prefix>.experts.<E>.input` / `.mid` of a MiniCPM5 routed expert statistic.
+fn minicpm5_expert_statistic(statistic: &str) -> Option<(&str, usize, &str)> {
+    let (base, rest) = statistic.rsplit_once(".experts.")?;
+    let (expert, kind) = rest.split_once('.')?;
+    let expert = expert.parse().ok()?;
+    matches!(kind, "input" | "mid").then_some((base, expert, kind))
 }
 
 /// One missing statistic.
@@ -128,6 +140,53 @@ pub fn inventory(
             continue;
         };
         let look = |s: &str| ls.stats.get(s).copied();
+        if let Some((base, e, kind)) = minicpm5_expert_statistic(&n.statistic) {
+            if let Some((rows, _)) = look(&n.statistic) {
+                // each statistic's rank floor is its own width (2048 at the expert input, 512 at its activation); a
+                // lower explicit --floor still relaxes it
+                let need_rows = floor.min(n.k as u64);
+                if rows < need_rows {
+                    match cold {
+                        ColdPolicy::Pooled => {
+                            let prior = match kind {
+                                "input" => look(&format!("{base}.input"))
+                                    .is_some_and(|(r, width)| r > 0 && width.is_none_or(|width| width == n.k)),
+                                _ => {
+                                    let prefix = format!("{base}.experts.");
+                                    ls.stats
+                                        .iter()
+                                        .filter(|(q, _)| q.starts_with(&prefix) && q.ends_with(".mid"))
+                                        .map(|(_, (r, _))| *r)
+                                        .sum::<u64>()
+                                        > 0
+                                }
+                            };
+                            if prior {
+                                let xs = pooled.entry(layer.unwrap_or(0)).or_default();
+                                if !xs.contains(&e) {
+                                    xs.push(e);
+                                }
+                            } else {
+                                missing.push(miss(
+                                    n,
+                                    format!(
+                                        "{rows} rows < floor {need_rows} and the layer has no {} prior statistic",
+                                        if kind == "input" { "pre-router input" } else { "pooled expert activation" }
+                                    ),
+                                ));
+                            }
+                        }
+                        ColdPolicy::Refuse => missing.push(miss(
+                            n,
+                            format!(
+                                "{rows} rows < floor {need_rows} (cold expert; --cold pooled shrinks it toward the layer prior)"
+                            ),
+                        )),
+                    }
+                    continue;
+                }
+            }
+        }
         if let Some(e) = n.statistic.strip_prefix("expert_act.").and_then(|e| e.parse::<usize>().ok()) {
             let rows = look(&n.statistic).map(|x| x.0).or_else(|| ls.routing.get(e).copied()).unwrap_or(0);
             if rows < floor {
@@ -352,8 +411,13 @@ fn run(a: &Args) -> StageResult<ExitCode> {
     if let Some(r) = unknown_groups(f.as_ref(), &needs) {
         return Err(r.into());
     }
-    let k =
-        f.stat_needs(&RecipeNeeds::default()).iter().find(|n| n.statistic.starts_with("expert_act.")).map(|n| n.k).unwrap_or(1);
+    let k = f
+        .stat_needs(&RecipeNeeds::default())
+        .iter()
+        .filter(|n| n.statistic.starts_with("expert_act.") || minicpm5_expert_statistic(&n.statistic).is_some())
+        .map(|n| n.k)
+        .max()
+        .unwrap_or(1);
     let floor: u64 = a.num("floor", crate::hy_v4_flash::coverage::rank_floor(k)).map_err(StageFail::Failed)?;
     let cold = match a.get("cold").unwrap_or("refuse") {
         "refuse" => ColdPolicy::Refuse,

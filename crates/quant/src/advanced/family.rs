@@ -337,6 +337,168 @@ impl FamilyAdapter for HyV4Flash {
     }
 }
 
+/// MiniCPM5-MoE (`minicpm5_moe`): one dense layer, then routed MoE layers whose capture records each expert's own
+/// pre-router input (`.input`) and post-activation (`.mid`) statistic.
+pub struct MiniCpm5Moe {
+    pub layers: usize,
+    pub first_k_dense: usize,
+    pub experts: usize,
+    pub experts_per_token: usize,
+    pub hidden: usize,
+    pub dense_intermediate: usize,
+    pub moe_intermediate: usize,
+    pub shared_intermediate: usize,
+    pub attention_out: usize,
+}
+
+impl MiniCpm5Moe {
+    pub fn from_config(config: &Value) -> Result<MiniCpm5Moe, String> {
+        let u = |k: &str| -> Result<usize, String> {
+            config
+                .get(k)
+                .and_then(Value::as_u64)
+                .map(|v| v as usize)
+                .ok_or_else(|| format!("config.json: `{k}` is missing or not a number"))
+        };
+        let (layers, hidden, heads) = (u("num_hidden_layers")?, u("hidden_size")?, u("num_attention_heads")?);
+        let head_dim = config.get("head_dim").and_then(Value::as_u64).map(|v| v as usize).unwrap_or(hidden / heads.max(1));
+        let moe_intermediate = u("moe_intermediate_size")?;
+        let n_shared = config.get("n_shared_experts").and_then(Value::as_u64).unwrap_or(1) as usize;
+        Ok(MiniCpm5Moe {
+            layers,
+            first_k_dense: u("first_k_dense_replace")?,
+            experts: u("n_routed_experts")?,
+            experts_per_token: u("num_experts_per_tok")?,
+            hidden,
+            dense_intermediate: u("intermediate_size")?,
+            moe_intermediate,
+            shared_intermediate: n_shared * moe_intermediate,
+            attention_out: heads * head_dim,
+        })
+    }
+
+    fn moe(&self, l: usize) -> bool {
+        l >= self.first_k_dense
+    }
+}
+
+const MINICPM5_CAPTURE: &str = "`capture.py` (the MiniCPM5 layerwise MoE capture)";
+
+impl FamilyAdapter for MiniCpm5Moe {
+    fn family(&self) -> &str {
+        "minicpm5_moe"
+    }
+
+    fn recipe_groups(&self) -> &[&str] {
+        &["routed_experts", "shared_expert", "mlp", "attention", "head"]
+    }
+
+    fn scan_groups(&self) -> Vec<ScanGroup> {
+        let mut out = Vec::new();
+        for l in 0..self.layers {
+            if self.moe(l) {
+                out.push(ScanGroup { name: format!("L{l}.routed_experts"), kind: "routed_experts".into(), layer: Some(l) });
+            }
+            out.push(ScanGroup { name: format!("L{l}.linears"), kind: "linears".into(), layer: Some(l) });
+        }
+        out.push(ScanGroup { name: "head".into(), kind: "head".into(), layer: None });
+        out
+    }
+
+    fn stat_needs(&self, n: &RecipeNeeds) -> Vec<StatNeed> {
+        let q = |grp: &str| n.quantized.contains(grp);
+        let mut out = Vec::new();
+        let mut need = |group: &str, layer: Option<usize>, readers: &str, statistic: String, k: usize| {
+            out.push(StatNeed {
+                group: group.into(),
+                layer,
+                readers: readers.into(),
+                statistic,
+                k,
+                provider: Provider::Step(MINICPM5_CAPTURE.into()),
+            })
+        };
+        for l in 0..self.layers {
+            let at = Some(l);
+            let p = format!("model.layers.{l}");
+            if self.moe(l) {
+                // the routed experts are always quantized; each has its own input and activation statistic
+                for e in 0..self.experts {
+                    need(
+                        "routed_experts",
+                        at,
+                        &format!("expert {e} gate_proj, up_proj"),
+                        format!("{p}.mlp.experts.{e}.input"),
+                        self.hidden,
+                    );
+                    need(
+                        "routed_experts",
+                        at,
+                        &format!("expert {e} down_proj"),
+                        format!("{p}.mlp.experts.{e}.mid"),
+                        self.moe_intermediate,
+                    );
+                }
+                if q("shared_expert") {
+                    need("shared_expert", at, "shared gate_proj, up_proj", format!("{p}.mlp.input"), self.hidden);
+                    need("shared_expert", at, "shared down_proj", format!("{p}.mlp.shared_mid"), self.shared_intermediate);
+                }
+            } else if q("mlp") {
+                need("mlp", at, "gate_proj, up_proj", format!("{p}.mlp.mlp_in"), self.hidden);
+                need("mlp", at, "down_proj", format!("{p}.mlp.mlp_mid"), self.dense_intermediate);
+            }
+            if q("attention") {
+                need("attention", at, "q_proj, k_proj, v_proj", format!("{p}.self_attn.attn_in"), self.hidden);
+                need("attention", at, "o_proj", format!("{p}.self_attn.attn_o"), self.attention_out);
+            }
+        }
+        if q("head") {
+            need("head", None, "lm_head", "head.hidden".into(), self.hidden);
+        }
+        out
+    }
+
+    fn schedule(&self) -> Schedule {
+        Schedule {
+            layers: self.layers,
+            moe_layers: (0..self.layers).filter(|l| self.moe(*l)).count(),
+            experts: self.experts,
+            experts_per_token: self.experts_per_token,
+        }
+    }
+
+    fn key_class(&self, key: &str) -> KeyClass {
+        if let Some(c) = common_class(key) {
+            return c;
+        }
+        let leaf = key.rsplit('.').next().unwrap_or(key);
+        const NUM: &[&str] = &[
+            "hidden_act",
+            "rms_norm_eps",
+            "rope_theta",
+            "rope_scaling",
+            "routed_scaling_factor",
+            "use_gated_attention",
+            "tie_word_embeddings",
+            "torch_dtype",
+            "dtype",
+        ];
+        if NUM.contains(&leaf)
+            || leaf.starts_with("num_")
+            || leaf.starts_with("n_")
+            || leaf.ends_with("_size")
+            || leaf.ends_with("_dim")
+            || leaf.ends_with("_heads")
+            || leaf.ends_with("_experts")
+            || leaf.starts_with("first_k_dense")
+        {
+            KeyClass::Numerics
+        } else {
+            KeyClass::Unclassified
+        }
+    }
+}
+
 /// A synthetic family for tests: `layers` MoE layers of `experts` experts, top-`top` routing, `k`-wide inputs.
 pub struct Tiny {
     pub layers: usize,
@@ -399,8 +561,11 @@ pub fn adapter_for(config: &Value) -> Result<Box<dyn FamilyAdapter>, String> {
     if mt == "hy_v4_flash" || arch == "HYV4FlashForConditionalGeneration" {
         return Ok(Box::new(HyV4Flash::from_config(config)?));
     }
+    if mt == "minicpm5_moe" || matches!(arch, "MiniCPM5MoEForCausalLM" | "MiniCPM5MoeForCausalLM") {
+        return Ok(Box::new(MiniCpm5Moe::from_config(config)?));
+    }
     Err(format!(
-        "model_type `{mt}` (architecture `{arch}`): the advanced stages have no adapter for this family yet; families with one: hy_v4_flash"
+        "model_type `{mt}` (architecture `{arch}`): the advanced stages have no adapter for this family yet; families with one: hy_v4_flash, minicpm5_moe"
     ))
 }
 

@@ -1,0 +1,182 @@
+//! The MiniCPM5 chat format: `<|im_start|>` framing, `<think>` blocks (thinking on by default; `enable_thinking=false`
+//! closes the block empty) and the template's attribute-style tool call
+//! (`<function name="NAME"><param name="KEY">VALUE</param></function>`, a value holding `<`, `&` or a newline wrapped in
+//! `<![CDATA[...]]>`). The template ships in the pack (`chat_template.jinja`).
+//!
+//! Text only: MiniCPM5-15B-A2.5B is a text model and a request carrying media is refused.
+
+use crate::api::{self, ApiError};
+use crate::chat_format::{render_normalized, ChatFormat, FormatEntry, RenderedChat};
+use crate::reasoning_caps::{AliasTable, EffortLevel, Markers, ReasoningCapabilities, TemplateVar, ThinkingSwitch};
+use crate::template::{ChatTemplate, TemplateError};
+use crate::tokenizer::Tok;
+use crate::tools::{ToolSyntax, MINICPM5_TOOL_SYNTAX};
+use serde_json::{Map, Value};
+use std::path::Path;
+
+pub const ENTRY: FormatEntry =
+    FormatEntry { id: "minicpm5", names: &["MiniCPM5MoEForCausalLM", "MiniCPM5MoeForCausalLM", "minicpm5_moe"], open };
+
+fn open(dir: &Path) -> Result<Box<dyn ChatFormat>, String> {
+    let src = std::fs::read_to_string(dir.join("chat_template.jinja")).map_err(|e| format!("chat_template.jinja: {e}"))?;
+    Ok(Box::new(MiniCpm5Format::new(&src).map_err(|e| e.to_string())?))
+}
+
+pub struct MiniCpm5Format {
+    template: ChatTemplate,
+}
+
+impl MiniCpm5Format {
+    pub fn new(template_source: &str) -> Result<Self, TemplateError> {
+        Ok(Self { template: ChatTemplate::new(template_source)? })
+    }
+}
+
+/// MiniCPM5's template reads `reasoning_content`; OpenAI replies and clients often carry the same text as `reasoning`.
+/// Copy it on a cloned message so a reasoning assistant turn survives the next round trip.
+fn preserve_reasoning(messages: &Value) -> Value {
+    let mut messages = messages.clone();
+    if let Some(list) = messages.as_array_mut() {
+        for message in list.iter_mut().filter(|m| m.get("role").and_then(Value::as_str) == Some("assistant")) {
+            if message.get("reasoning_content").is_none() {
+                if let Some(reasoning) = message.get("reasoning").cloned() {
+                    message["reasoning_content"] = reasoning;
+                }
+            }
+        }
+    }
+    messages
+}
+
+pub fn reasoning_capabilities() -> ReasoningCapabilities {
+    ReasoningCapabilities {
+        reasons: true,
+        markers: Some(Markers::new("<think>", "</think>")),
+        switch: Some(ThinkingSwitch { var: "enable_thinking".into(), closes_block: true }),
+        template_thinks_by_default: true,
+        variables: vec![
+            TemplateVar::boolean("enable_thinking").choice(),
+            TemplateVar::boolean("preserve_thinking")
+                .inert_with_note("MiniCPM5's template always preserves historical thinking; preserve_thinking has no effect"),
+        ],
+        levels: vec![
+            EffortLevel::new("off", false).sets("enable_thinking", false),
+            EffortLevel::new("on", true).sets("enable_thinking", true),
+        ],
+        budget: true,
+        aliases: vec![AliasTable::openai()],
+    }
+}
+
+impl ChatFormat for MiniCpm5Format {
+    fn id(&self) -> &'static str {
+        ENTRY.id
+    }
+
+    fn render(&self, messages: &Value, kwargs: &Map<String, Value>) -> Result<RenderedChat, TemplateError> {
+        let messages = preserve_reasoning(messages);
+        let text = render_normalized(&self.template, &messages, kwargs)?;
+        let starts_in_reasoning = self.starts_in_reasoning(&text);
+        Ok(RenderedChat { text, starts_in_reasoning })
+    }
+
+    /// A thinking prompt ends with `<think>` and not the closed empty block.
+    fn render_bounded(
+        &self,
+        messages: &Value,
+        kwargs: &Map<String, Value>,
+        max_bytes: usize,
+    ) -> Result<RenderedChat, TemplateError> {
+        crate::template::with_render_limit(max_bytes, || self.render(messages, kwargs))
+    }
+
+    fn starts_in_reasoning(&self, prompt: &str) -> bool {
+        prompt.trim_end_matches('\n').ends_with("<think>") && !prompt.ends_with("</think>\n\n")
+    }
+
+    fn reply_role_stops(&self, tok: &Tok) -> Vec<u32> {
+        ["<|im_start|>"].iter().filter_map(|t| tok.token_to_id(t)).collect()
+    }
+
+    fn preserved_special_tokens(&self, has_tools: bool) -> &'static [&'static str] {
+        if has_tools {
+            &["<function", "</function>", "<param", "</param>"]
+        } else {
+            &[]
+        }
+    }
+
+    fn reasoning_capabilities(&self) -> Option<ReasoningCapabilities> {
+        Some(reasoning_capabilities())
+    }
+
+    fn chat_template(&self) -> Option<&ChatTemplate> {
+        Some(&self.template)
+    }
+
+    fn tool_syntax(&self) -> ToolSyntax {
+        MINICPM5_TOOL_SYNTAX
+    }
+
+    fn check_media(&self, messages: &Value, allow_images: bool) -> Result<(), ApiError> {
+        api::refuse_media(messages, allow_images)
+    }
+
+    fn is_image_part(&self, part: &Value) -> bool {
+        let ty = part.get("type").and_then(|t| t.as_str()).unwrap_or("");
+        ["image_url", "image", "input_image"].contains(&ty) || part.get("image_url").is_some() || part.get("image").is_some()
+    }
+
+    fn image_placeholder(&self, _tok: &Tok) -> Result<(u32, &'static str), String> {
+        Err("MiniCPM5-15B-A2.5B is a text model: image requests are refused".to_string())
+    }
+
+    fn serves_images(&self) -> bool {
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TEMPLATE: &str = include_str!("../../../../testdata/minicpm5_moe/chat_template.jinja");
+
+    #[test]
+    fn a_thinking_prompt_ends_open_and_a_non_thinking_prompt_closes_empty() {
+        let f = MiniCpm5Format::new(TEMPLATE).unwrap();
+        let msgs = serde_json::json!([{"role": "user", "content": "hi"}]);
+        let mut kw = Map::new();
+        kw.insert("add_generation_prompt".into(), Value::Bool(true));
+        let r = f.render(&msgs, &kw).unwrap();
+        assert!(r.text.starts_with("<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>"), "{}", r.text);
+        assert!(r.starts_in_reasoning);
+        kw.insert("enable_thinking".into(), Value::Bool(false));
+        let r = f.render(&msgs, &kw).unwrap();
+        assert!(r.text.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"), "{}", r.text);
+        assert!(!r.starts_in_reasoning);
+    }
+
+    #[test]
+    fn a_tool_call_parses_with_typed_and_cdata_arguments() {
+        let schemas = crate::tools::ToolSchemas::from_request(&serde_json::json!({
+            "tools": [{"type": "function", "function": {"name": "read_file", "parameters": {"type": "object", "properties": {
+                "path": {"type": "string"}, "limit": {"type": "integer"}
+            }}}}]
+        }))
+        .unwrap();
+        // the template writes a bare call in the assistant turn (no <tool_call> wrapper)
+        let raw = r#"<function name="read_file"><param name="path"><![CDATA[a<b.txt]]></param><param name="limit">5</param></function>"#;
+        let mut splitter = crate::tools::ToolSplitter::with_syntax(schemas.clone(), MINICPM5_TOOL_SYNTAX);
+        let (text, calls) = splitter.push(raw);
+        let (rest, more) = splitter.finish();
+        assert!(text.is_empty() && rest.is_empty());
+        assert_eq!(calls.len(), 1);
+        assert!(more.is_empty());
+        let call = &calls[0];
+        assert_eq!(call.name, "read_file");
+        let args: Value = serde_json::from_str(&call.arguments).unwrap();
+        assert_eq!(args["path"], "a<b.txt");
+        assert_eq!(args["limit"], 5);
+    }
+}

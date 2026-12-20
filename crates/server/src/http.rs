@@ -1038,6 +1038,84 @@ impl ReplyText {
     }
 }
 
+/// A reply reader for a family whose tool markup is tokenized as special added tokens. It is the same text path as
+/// [`ReplyText`]'s decoder and reasoning splitter, except that the declared preserved specials and the reasoning close are
+/// put back when `skip_special_tokens` makes the decoder drop them. eos and role tokens are not declared preserved, so they
+/// remain invisible (and still end generation in the engine's stop set).
+struct PreservedTokenReader {
+    dec: StreamDecoder,
+    split: ReasoningSplitter,
+    thinking: ReasoningCount,
+    reasoning_close: Option<(u32, String)>,
+    preserved: Vec<(u32, String)>,
+}
+
+impl PreservedTokenReader {
+    /// The reader of a format that declares preserved specials; `None` when it declares none, so the ordinary decoder path
+    /// (and its whole-marker restoration) is unchanged.
+    fn new(
+        tok: &Tok,
+        format: &dyn ChatFormat,
+        start: crate::chat_format::ReplyStart,
+        caps: &crate::reasoning_caps::ReasoningSupport,
+    ) -> Option<Box<dyn crate::chat_format::ReplyReader>> {
+        let preserved: Vec<(u32, String)> = format
+            .preserved_special_tokens(start.tools)
+            .iter()
+            .filter_map(|text| tok.token_to_id(text).map(|id| (id, (*text).to_string())))
+            .collect();
+        if preserved.is_empty() {
+            return None;
+        }
+        Some(Box::new(Self {
+            dec: StreamDecoder::new(start.skip_special),
+            split: ReasoningSplitter::with_close(start.starts_in_reasoning, caps.close()),
+            thinking: ReasoningCount::new(start.starts_in_reasoning, caps.close_id),
+            reasoning_close: caps.close_id.map(|id| (id, caps.close().to_string())),
+            preserved,
+        }))
+    }
+}
+
+impl crate::chat_format::ReplyReader for PreservedTokenReader {
+    fn push(&mut self, tok: &Tok, ids: &[u32]) -> crate::reasoning::Split {
+        let mut out = crate::reasoning::Split::default();
+        for one in ids.chunks(1) {
+            self.thinking.push(one);
+            let mut text = self.dec.push(tok, one);
+            if text.is_empty() {
+                let id = one[0];
+                if self.split.in_reasoning() {
+                    if let Some((_, close)) = self.reasoning_close.as_ref().filter(|(cid, _)| *cid == id) {
+                        text.push_str(close);
+                    }
+                }
+                if text.is_empty() {
+                    if let Some((_, marker)) = self.preserved.iter().find(|(tid, _)| *tid == id) {
+                        text.push_str(marker);
+                    }
+                }
+            }
+            let split = self.split.push(&text);
+            out.reasoning.push_str(&split.reasoning);
+            out.content.push_str(&split.content);
+        }
+        out
+    }
+
+    fn finish(&mut self, tok: &Tok) -> crate::reasoning::Split {
+        let mut split = self.split.push(&self.dec.finish(tok));
+        let rest = self.split.finish();
+        split.reasoning.push_str(&rest.reasoning);
+        split.content.push_str(&rest.content);
+        split
+    }
+
+    fn reasoning_tokens(&self) -> usize {
+        self.thinking.tokens()
+    }
+}
+
 fn gib(bytes: u64) -> String {
     if bytes >= 1 << 30 {
         format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64)
@@ -1946,15 +2024,17 @@ async fn chat(
     };
     // already type-checked with the other fields (`field_policy::validate_fields_with`); absent or null means true
     let one_tool_call = !crate::field_policy::boolean(body, "parallel_tool_calls", true).unwrap_or(true);
-    // a family whose reply structure is in special tokens reads the chat reply from its ids (`ChatFormat::reply_reader`)
-    let reader = s.format.reply_reader(
-        &s.tok,
-        crate::chat_format::ReplyStart {
-            starts_in_reasoning: in_reasoning,
-            skip_special: p.skip_special,
-            tools: tool_schemas.is_some(),
-        },
-    );
+    // a family whose reply structure is in special tokens reads the chat reply from its ids (`ChatFormat::reply_reader`);
+    // one that only needs selected special tokens preserved uses the generic reader for those
+    let reply_start = crate::chat_format::ReplyStart {
+        starts_in_reasoning: in_reasoning,
+        skip_special: p.skip_special,
+        tools: tool_schemas.is_some(),
+    };
+    let reader = s
+        .format
+        .reply_reader(&s.tok, reply_start)
+        .or_else(|| PreservedTokenReader::new(&s.tok, s.format.as_ref(), reply_start, &s.reasoning_caps));
     drop(request);
     drop(lease);
     let Started { mut rx, plen, guard, failure_hook } = match start(

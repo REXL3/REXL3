@@ -174,6 +174,48 @@ pub const DSML_CLOSE: &str = "</｜DSML｜ invoke>";
 /// DeepSeek-V4.1 DSML tool syntax (`<｜DSML｜ calls><｜DSML｜ invoke name="..."><｜DSML｜ parameter name="..." string="true|false">...`).
 pub const DSML_TOOL_SYNTAX: ToolSyntax = ToolSyntax { open: DSML_OPEN, close: DSML_CLOSE, parse: parse_dsml_call };
 
+/// MiniCPM5-MoE's tool syntax: a bare `<function name="NAME">...<param name="KEY">VALUE</param>...</function>` call
+/// (values needing it are CDATA-wrapped). The splitter leaves the opening tag's attributes with the param list for the parser.
+pub const MINICPM5_OPEN: &str = "<function name=\"";
+pub const MINICPM5_CLOSE: &str = "</function>";
+pub const MINICPM5_TOOL_SYNTAX: ToolSyntax =
+    ToolSyntax { open: MINICPM5_OPEN, close: MINICPM5_CLOSE, parse: parse_minicpm5_call };
+
+pub fn parse_minicpm5_call(block: &str, schemas: &ToolSchemas) -> Option<ToolCall> {
+    // The splitter consumes only `<function`, so the opening tag's remainder is still here (` name = "f">`). Older
+    // callers pass what the exact `<function name="` marker left (`f">`); accept both spellings.
+    let gt = unquoted_gt(block)?;
+    let header = &block[..gt];
+    let raw_name = name_attribute(header).map(str::trim).filter(|n| !n.is_empty()).or_else(|| {
+        let legacy = header.trim().trim_matches(|c| c == '"' || c == '\'');
+        (!legacy.is_empty() && !legacy.contains(char::is_whitespace)).then_some(legacy)
+    })?;
+    let name = schemas.resolve_name(raw_name)?;
+    let body = &block[gt + 1..];
+    let mut args = Map::new();
+    let mut cur = body;
+    while let Some(p) = minicpm5_param_at(cur) {
+        let after = &cur[p + "<param".len()..];
+        let Some(gt) = unquoted_gt(after) else { break };
+        let Some(raw_key) = name_attribute(&after[..gt]) else { break };
+        let key = raw_key.trim().to_string();
+        if key.is_empty() {
+            break;
+        }
+        let val_start = &after[gt + 1..];
+        let (val, next) = match find_outside_cdata(val_start, "</param>") {
+            Some(e) => (&val_start[..e], &val_start[e + "</param>".len()..]),
+            None => (val_start, ""), // an unterminated value runs to the end of the block
+        };
+        let raw = minicpm5_param_text(val);
+        if !args.contains_key(&key) {
+            args.insert(key.clone(), schemas.typed(&name, &key, &raw));
+        }
+        cur = next;
+    }
+    Some(ToolCall { name, arguments: Value::Object(args).to_string() })
+}
+
 pub fn parse_dsml_call(raw_block: &str, schemas: &ToolSchemas) -> Option<ToolCall> {
     let norm_block = raw_block
         .replace("<parameter ", "<｜DSML｜ parameter ")
@@ -234,6 +276,155 @@ pub fn parse_dsml_call(raw_block: &str, schemas: &ToolSchemas) -> Option<ToolCal
         cur = next_cur;
     }
     Some(ToolCall { name, arguments: Value::Object(args).to_string() })
+}
+
+/// The first `>` outside a single- or double-quoted attribute value.
+fn unquoted_gt(s: &str) -> Option<usize> {
+    let mut quote = None;
+    for (i, c) in s.char_indices() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '>') => return Some(i),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The first occurrence of `needle` that is not inside a `<![CDATA[...]]>` section. An unterminated CDATA section hides
+/// every later occurrence: its end marker has not arrived yet.
+fn find_outside_cdata(s: &str, needle: &str) -> Option<usize> {
+    let mut at = 0;
+    while at < s.len() {
+        let rest = &s[at..];
+        if rest.starts_with("<![CDATA[") {
+            let end = rest["<![CDATA[".len()..].find("]]>").map(|e| e + "<![CDATA[".len() + "]]>".len())?;
+            at += end;
+            continue;
+        }
+        if rest.starts_with(needle) {
+            return Some(at);
+        }
+        at += rest.chars().next().map_or(1, char::len_utf8);
+    }
+    None
+}
+
+/// The `name` attribute of an XML-ish opening tag's inside text, tolerant of whitespace and either quote.
+fn name_attribute(header: &str) -> Option<&str> {
+    let s = header.trim_start();
+    let s = s.strip_prefix("name")?;
+    let s = s.trim_start().strip_prefix('=')?.trim_start();
+    let quote = s.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+    let rest = &s[quote.len_utf8()..];
+    let end = rest.find(quote)?;
+    Some(&rest[..end])
+}
+
+/// The literal text of a MiniCPM5 parameter value: whitespace around one CDATA wrapper is not part of the value, while
+/// the CDATA contents are byte-for-byte literal. Entity references in an ordinary value are XML-unescaped.
+fn minicpm5_param_text(raw: &str) -> String {
+    let surrounded = raw.trim();
+    if let Some(inner) = surrounded.strip_prefix("<![CDATA[").and_then(|v| v.strip_suffix("]]>")) {
+        return inner.to_string();
+    }
+    // the template puts exactly one newline on each side of an ordinary value
+    let raw = raw.strip_prefix('\n').unwrap_or(raw);
+    let raw = raw.strip_suffix('\n').unwrap_or(raw);
+    xml_unescape(raw)
+}
+
+/// XML's five named entities plus decimal and hexadecimal numeric character references. Unknown or malformed references
+/// are data, exactly as written.
+fn xml_unescape(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        let Some(semi) = after.find(';') else {
+            out.push_str(&rest[amp..]);
+            return out;
+        };
+        let entity = &after[..semi];
+        let decoded = match entity {
+            "lt" => Some("<".to_string()),
+            "gt" => Some(">".to_string()),
+            "amp" => Some("&".to_string()),
+            "quot" => Some("\"".to_string()),
+            "apos" => Some("'".to_string()),
+            _ => entity
+                .strip_prefix("#x")
+                .or_else(|| entity.strip_prefix("#X"))
+                .and_then(|h| u32::from_str_radix(h, 16).ok())
+                .or_else(|| entity.strip_prefix('#').and_then(|d| d.parse::<u32>().ok()))
+                .and_then(char::from_u32)
+                .map(|c| c.to_string()),
+        };
+        if let Some(decoded) = decoded {
+            out.push_str(&decoded);
+            rest = &after[semi + 1..];
+        } else {
+            out.push('&');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Where a MiniCPM5 `<function ...>` opening tag starts, tolerant of whitespace and either quote. The splitter consumes
+/// only `<function`; the parser then sees the rest of the opening tag, which also keeps malformed calls reproducible.
+fn minicpm5_open_at(s: &str) -> Option<usize> {
+    let mut at = 0;
+    while let Some(rel) = s[at..].find("<function") {
+        let pos = at + rel;
+        let tail = &s[pos + "<function".len()..];
+        let valid = tail.chars().next().is_some_and(char::is_whitespace)
+            && tail
+                .trim_start()
+                .strip_prefix("name")
+                .and_then(|v| v.trim_start().strip_prefix('='))
+                .map(|v| v.trim_start())
+                .is_some_and(|v| v.starts_with('"') || v.starts_with('\''));
+        if valid {
+            return Some(pos);
+        }
+        at = pos + 1;
+    }
+    None
+}
+
+/// Where the next MiniCPM5 `<param ...>` opening tag starts. The whitespace keeps a longer tag name from masquerading as
+/// a parameter.
+fn minicpm5_param_at(s: &str) -> Option<usize> {
+    let mut at = 0;
+    while let Some(rel) = s[at..].find("<param") {
+        let pos = at + rel;
+        let tail = &s[pos + "<param".len()..];
+        if tail.chars().next().is_some_and(char::is_whitespace) {
+            return Some(pos);
+        }
+        at = pos + 1;
+    }
+    None
+}
+
+/// How much of a buffer suffix could still become a MiniCPM5 opening tag. A `<function` without its closing `>` is held:
+/// attributes decide whether it is a call, and streaming may split them anywhere.
+fn minicpm5_open_holdback(s: &str) -> usize {
+    let mut hold = partial_marker(s, "<function");
+    if let Some(pos) = s.rfind("<function") {
+        let tail = &s[pos..];
+        if unquoted_gt(tail).is_none() {
+            hold = hold.max(tail.len());
+        }
+    }
+    hold
 }
 
 /// Length of the longest suffix of `s` that is a proper prefix of `marker`.
@@ -344,7 +535,8 @@ impl ToolSplitter {
         let (mut out, mut calls) = (String::new(), Vec::new());
         loop {
             if self.in_call {
-                let Some(e) = self.buf.find(close) else {
+                let close_at = if close == MINICPM5_CLOSE { find_outside_cdata(&self.buf, close) } else { self.buf.find(close) };
+                let Some(e) = close_at else {
                     if self.closed && self.syntax.open == DSML_OPEN {
                         let call = (self.syntax.parse)(&self.buf, &self.schemas);
                         self.buf.clear();
@@ -369,16 +561,24 @@ impl ToolSplitter {
                             break;
                         }
                     }
-                    None => out.push_str(&format!("{open}{block}{close}")), // not a call we understand: keep it visible
+                    None => {
+                        let shown_open = if open == MINICPM5_OPEN { "<function" } else { open };
+                        out.push_str(&format!("{shown_open}{block}{close}")); // not a call we understand: keep it visible
+                    }
                 }
-            } else if let Some(o) = self.buf.find(open) {
+            } else if let Some((o, open_len)) = if open == MINICPM5_OPEN {
+                minicpm5_open_at(&self.buf).map(|o| (o, "<function".len()))
+            } else {
+                self.buf.find(open).map(|o| (o, open.len()))
+            } {
                 // trailing whitespace before a call is separator, not content
                 out.push_str(self.buf[..o].trim_end());
-                self.buf = self.buf[o + open.len()..].to_string();
+                self.buf = self.buf[o + open_len..].to_string();
                 self.in_call = true;
             } else {
                 // hold back a possible marker prefix and any trailing whitespace (it may precede a marker)
-                let mut partial = partial_marker(&self.buf, open);
+                let mut partial =
+                    if open == MINICPM5_OPEN { minicpm5_open_holdback(&self.buf) } else { partial_marker(&self.buf, open) };
                 if open == DSML_OPEN {
                     for w in [
                         "<｜DSML｜ calls>",
@@ -427,7 +627,8 @@ impl ToolSplitter {
                     return (String::new(), vec![c]);
                 }
             }
-            return (format!("{}{rest}", self.syntax.open), Vec::new());
+            let shown_open = if self.syntax.open == MINICPM5_OPEN { "<function" } else { self.syntax.open };
+            return (format!("{shown_open}{rest}"), Vec::new());
         }
         (rest, Vec::new())
     }

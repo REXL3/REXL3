@@ -401,6 +401,16 @@ pub fn for_model(dir: &std::path::Path) -> Result<PackLayout, String> {
     let family = if path.exists() || !dir.join(crate::family::PARAMS_FILE).exists() {
         let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let root: Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        // The MiniCPM5 DSpark draft is a stand-alone `Qwen3DSparkModel` checkpoint, not a target-family pack. Recognize its
+        // flat config before family detection (no target family claims the draft architecture) and export its own layout.
+        let is_minicpm5_dspark = root["architectures"][0].as_str() == Some("Qwen3DSparkModel")
+            && root["num_target_layers"].as_u64() == Some(28)
+            && root["projector_type"].as_str() == Some("dspark");
+        if is_minicpm5_dspark {
+            return crate::families::minicpm5_moe::dspark::DSparkConfig::from_json(&root)
+                .map(|dc| crate::families::minicpm5_moe::inventory::draft_layout(&dc))
+                .map_err(|e| format!("{}: {e}", dir.display()));
+        }
         registry.detect(&root)
     } else {
         registry.detect_params(dir)

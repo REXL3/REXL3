@@ -340,6 +340,69 @@ __global__ void __launch_bounds__(SL_NT) small_linear_k(const u16* x, const __ha
     }
 }
 
+// The same arithmetic as small_linear_k, bit for bit, for more than SL_RT rows: a block is SL_RT rows by SLT_J columns, so each
+// thread's load of an x 8-vector is shared across SLT_J columns instead of x being re-read once per column (L2 traffic cut by
+// SLT_J for x; the weights are still re-read once a row tile). Every output keeps small_linear_k's fmaf chain (v ascending, i
+// ascending), its warp_sum butterfly and the warp-ordered sm reduction.
+constexpr int SLT_J = 8;
+template <bool F32OUT>
+__global__ void __launch_bounds__(SL_NT) small_linear_tile_k(const u16* x, const __half* w, void* y, int rows, int k, int n) {
+    __shared__ float sm[SL_RT][SL_NT / 32][SLT_J];
+    const int j0 = blockIdx.x * SLT_J;
+    const int r0 = blockIdx.y * SL_RT;
+    const int nvec = k / 8;
+    float acc[SL_RT][SLT_J];
+#pragma unroll
+    for (int r = 0; r < SL_RT; ++r)
+#pragma unroll
+        for (int j = 0; j < SLT_J; ++j) acc[r][j] = 0.f;
+    for (int v = threadIdx.x; v < nvec; v += SL_NT) {
+        uint4 wu[SLT_J];
+#pragma unroll
+        for (int j = 0; j < SLT_J; ++j)
+            wu[j] = (j0 + j < n) ? __ldg((const uint4*)(w + (size_t)(j0 + j) * k) + v) : make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+        for (int r = 0; r < SL_RT; ++r) {
+            if (r0 + r < rows) {
+                float xf[8];
+                unpack8(__ldg((const uint4*)(x + (size_t)(r0 + r) * k) + v), xf);
+#pragma unroll
+                for (int j = 0; j < SLT_J; ++j) {
+                    float wf[8];
+                    const __half2* h2 = (const __half2*)&wu[j];
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const float2 f = __half22float2(h2[i]);
+                        wf[2 * i] = f.x; wf[2 * i + 1] = f.y;
+                    }
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) acc[r][j] = fmaf(xf[i], wf[i], acc[r][j]);
+                }
+            }
+        }
+    }
+    const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+#pragma unroll
+    for (int r = 0; r < SL_RT; ++r) {
+#pragma unroll
+        for (int j = 0; j < SLT_J; ++j) {
+            const float s = warp_sum(acc[r][j]);
+            if (lane == 0) sm[r][wid][j] = s;
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x < SL_RT * SLT_J) {
+        const int r = threadIdx.x / SLT_J, j = threadIdx.x % SLT_J;
+        if (r0 + r < rows && j0 + j < n) {
+            float s = sm[r][0][j];
+            for (int wv = 1; wv < SL_NT / 32; ++wv) s = s + sm[r][wv][j];
+            const size_t o = (size_t)(r0 + r) * n + j0 + j;
+            if (F32OUT) ((float*)y)[o] = s;
+            else ((u16*)y)[o] = f2bf(s);
+        }
+    }
+}
+
 // The same arithmetic as small_linear_k, bit for bit, for MANY rows (a prefill chunk): a block is R rows by J columns, SLR_R x SLR_J
 // outputs a thread-slice instead of 1. Thread t still owns the 8-vectors t, t+256, ... of k and runs one fmaf chain per output over
 // them in element order; the chains are then added in the same tree (xor butterfly 16, 8, 4, 2, 1 inside a warp, then the 8 warps in
@@ -868,6 +931,14 @@ static int small_linear(const void* x, const void* w, void* y, int rows, int k, 
     if (rows < 0 || k <= 0 || n < 0 || k % 8 != 0) return ERR_INVALID;
     if (!aligned16(x) || !aligned16(w)) return ERR_INVALID;
     if (rows == 0 || n == 0) return 0;
+    if (rows > SL_RT && n >= SLT_J) {
+        const dim3 grid((n + SLT_J - 1) / SLT_J, (rows + SL_RT - 1) / SL_RT);
+        if (f32out)
+            small_linear_tile_k<true><<<grid, SL_NT, 0, gb_stream(stream)>>>((const u16*)x, (const __half*)w, y, rows, k, n);
+        else
+            small_linear_tile_k<false><<<grid, SL_NT, 0, gb_stream(stream)>>>((const u16*)x, (const __half*)w, y, rows, k, n);
+        return GB_CHECK_LAUNCH();
+    }
     const dim3 grid(n, (rows + SL_RT - 1) / SL_RT);
     if (f32out)
         small_linear_k<true><<<grid, SL_NT, 0, gb_stream(stream)>>>((const u16*)x, (const __half*)w, y, rows, k, n);

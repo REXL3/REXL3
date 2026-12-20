@@ -951,11 +951,8 @@ fn server_image_preprocessor(a: &Args) -> Result<Option<std::sync::Arc<dyn gb_vi
 /// the prefix cache namespace and the TP plan flags all read it from there). A value the family does not implement is an
 /// error that names the values it accepts.
 fn apply_kv_dtype(family_id: &str, value: &str) -> Result<(), String> {
-    match gb_server::kv_dtype::resolve(family_id, value)? {
-        gb_server::kv_dtype::Selected::DeepseekV41(f) => std::env::set_var(gb_cuda::dsv4_kvq4::KV_FMT_ENV, f.name()),
-        gb_server::kv_dtype::Selected::Nemotron(d) => std::env::set_var(gb_cuda::nemotron_attn::KV_DTYPE_ENV, d.name()),
-        // the family's one format, stated: nothing to select
-        gb_server::kv_dtype::Selected::Fixed(_) => {}
+    if let Some((var, val)) = gb_server::kv_dtype::resolve(family_id, value)?.export() {
+        std::env::set_var(var, val);
     }
     Ok(())
 }

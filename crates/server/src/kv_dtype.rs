@@ -14,10 +14,13 @@ use gb_cuda::nemotron_attn::KvDtype;
 pub const DEEPSEEK_V41: &str = "deepseek_v41";
 /// The registry id of Nemotron 3.5 (`gb_model::families::nemotron_h_omni`).
 pub const NEMOTRON: &str = "nemotron_h_omni";
+/// The registry id of Muse-Glimmer-1.5 (`gb_model::families::muse_glimmer`).
+pub const MUSE_GLIMMER: &str = "muse_glimmer";
 
 /// The formats each family with a choice accepts, as the usage text and the refusals state them.
 pub const DEEPSEEK_V41_FORMATS: &str = "q4 (the default) or fp16";
 pub const NEMOTRON_FORMATS: &str = "fp16 (the default) or int8";
+pub const MUSE_GLIMMER_FORMATS: &str = "bf16 (the default) or q4";
 
 /// The element type of a family's one KV cache format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,7 +68,7 @@ pub const FIXED_FORMATS: [(&str, &str, Fixed); 7] = [
 ];
 
 /// The part of the usage text that states the formats per family.
-pub const USAGE: &str = "--kv-dtype FORMAT (the KV cache's format; a value is accepted when the pack's model family implements it and refused at start otherwise: DeepSeek-V4.1 q4 (the default and the qualified one; a 4-bit compressed plane and indexer keys) or fp16; Nemotron 3.5 fp16 (the default and the qualified one) or int8 (experimental: not qualified, the 1M NIAH, task-level recall and two-node exactness-at-depth checks are pending); one format, which the flag may state and cannot change: GLM-5.3 fp16; Qwen3.8, Qwen3.8-Flash-Next, Qwen4-MoE, MiniCPM-V 4.7, Ling-3.1 and Inkling-2-Mini bf16)";
+pub const USAGE: &str = "--kv-dtype FORMAT (the KV cache's format; a value is accepted when the pack's model family implements it and refused at start otherwise: DeepSeek-V4.1 q4 (the default and the qualified one; a 4-bit compressed plane and indexer keys) or fp16; Nemotron 3.5 fp16 (the default and the qualified one) or int8 (experimental: not qualified, the 1M NIAH, task-level recall and two-node exactness-at-depth checks are pending); Muse-Glimmer-1.5 bf16 (the default) or q4; one format, which the flag may state and cannot change: GLM-5.3 fp16; Qwen3.8, Qwen3.8-Flash-Next, Qwen4-MoE, MiniCPM-V 4.7, Ling-3.1 and Inkling-2-Mini bf16)";
 
 /// What a resolved flag selects: the family's own setting, which the caller exports before anything is built.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,13 +77,30 @@ pub enum Selected {
     DeepseekV41(KvFmt),
     /// Nemotron's KV element type (`gb_cuda::nemotron_attn::KV_DTYPE_ENV`).
     Nemotron(KvDtype),
+    /// Muse-Glimmer-1.5's KV element type (`gb_model::families::muse_glimmer::engine::KV_DTYPE_ENV`): `"bf16"` or `"q4"`.
+    MuseGlimmer(&'static str),
     /// The one format of a family without a choice: nothing to export, and no fingerprint field.
     Fixed(Fixed),
 }
 
+impl Selected {
+    /// The variable this selection is written to and the value it takes; `None` for a family with one format.
+    pub fn export(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Selected::DeepseekV41(f) => Some((gb_cuda::dsv4_kvq4::KV_FMT_ENV, f.name())),
+            Selected::Nemotron(d) => Some((gb_cuda::nemotron_attn::KV_DTYPE_ENV, d.name())),
+            Selected::MuseGlimmer(name) => Some((gb_model::families::muse_glimmer::engine::KV_DTYPE_ENV, name)),
+            Selected::Fixed(_) => None,
+        }
+    }
+}
+
 fn every_family() -> String {
     let fixed: Vec<String> = FIXED_FORMATS.iter().map(|(_, name, f)| format!("{name} takes {}", f.name())).collect();
-    format!("DeepSeek-V4.1 takes {DEEPSEEK_V41_FORMATS}, Nemotron 3.5 takes {NEMOTRON_FORMATS}, {}", fixed.join(", "))
+    format!(
+        "DeepSeek-V4.1 takes {DEEPSEEK_V41_FORMATS}, Nemotron 3.5 takes {NEMOTRON_FORMATS}, Muse-Glimmer-1.5 takes {MUSE_GLIMMER_FORMATS}, {}",
+        fixed.join(", ")
+    )
 }
 
 /// The check the argument parser can make before the pack is read: the value is a format of at least one family. `fp8` keeps
@@ -109,6 +129,16 @@ pub fn resolve(family_id: &str, value: &str) -> Result<Selected, String> {
                 format!("--kv-dtype {value}: Nemotron 3.5 does not implement it; this model takes --kv-dtype {NEMOTRON_FORMATS}")
             }
         }),
+        MUSE_GLIMMER => match value.trim().to_ascii_lowercase().as_str() {
+            "bf16" => Ok(Selected::MuseGlimmer("bf16")),
+            "q4" | "int4" => Ok(Selected::MuseGlimmer("q4")),
+            "fp8" | "e4m3" | "fp8_e4m3" | "fp8e4m3" => {
+                Err(format!("--kv-dtype {value}: muse_glimmer does not implement fp8 KV cache; choose bf16 (the default) or q4"))
+            }
+            _ => Err(format!(
+                "--kv-dtype {value}: Muse-Glimmer-1.5 does not implement it; this model takes --kv-dtype {MUSE_GLIMMER_FORMATS}"
+            )),
+        },
         other => match FIXED_FORMATS.iter().find(|(id, _, _)| *id == other) {
             Some(&(_, _, format)) if Fixed::parse(value) == Some(format) => Ok(Selected::Fixed(format)),
             Some(&(_, name, format)) => Err(fixed_refusal(value, name, format)),
@@ -160,6 +190,37 @@ mod tests {
         assert!(resolve(NEMOTRON, "fp8").unwrap_err().contains("evaluated and rejected"));
         assert!(check_spelling("fp8").unwrap_err().contains("evaluated and rejected"));
         assert!(check_spelling("e4m3").unwrap_err().contains("evaluated and rejected"));
+    }
+
+    #[test]
+    fn muse_glimmer_takes_bf16_or_q4_through_the_flag() {
+        assert_eq!(resolve(MUSE_GLIMMER, "bf16"), Ok(Selected::MuseGlimmer("bf16")));
+        assert_eq!(
+            resolve(MUSE_GLIMMER, "bf16").unwrap().export(),
+            Some((gb_model::families::muse_glimmer::engine::KV_DTYPE_ENV, "bf16"))
+        );
+        for v in ["q4", "int4"] {
+            assert_eq!(resolve(MUSE_GLIMMER, v), Ok(Selected::MuseGlimmer("q4")));
+            assert_eq!(
+                resolve(MUSE_GLIMMER, v).unwrap().export(),
+                Some((gb_model::families::muse_glimmer::engine::KV_DTYPE_ENV, "q4"))
+            );
+        }
+        for bad in ["fp16", "int8"] {
+            assert_eq!(
+                resolve(MUSE_GLIMMER, bad).unwrap_err(),
+                format!(
+                    "--kv-dtype {bad}: Muse-Glimmer-1.5 does not implement it; this model takes --kv-dtype {MUSE_GLIMMER_FORMATS}"
+                )
+            );
+        }
+        let e = resolve(MUSE_GLIMMER, "fp8").unwrap_err();
+        assert_eq!(e, "--kv-dtype fp8: muse_glimmer does not implement fp8 KV cache; choose bf16 (the default) or q4");
+        assert!(!e.contains("evaluated and rejected"), "{e}");
+        for spelling in ["e4m3", "fp8_e4m3", "fp8e4m3"] {
+            let e = resolve(MUSE_GLIMMER, spelling).unwrap_err();
+            assert!(e.contains("bf16") && e.contains("q4") && !e.contains("evaluated and rejected"), "{e}");
+        }
     }
 
     #[test]

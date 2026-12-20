@@ -100,6 +100,7 @@ pub mod moe_owned;
 pub mod moe_prefill;
 pub mod moe_subbanks;
 pub mod mtpk;
+pub mod muse_glimmer;
 pub mod nccl;
 pub mod nemotron_attn;
 pub mod nemotron_attn_prefill;

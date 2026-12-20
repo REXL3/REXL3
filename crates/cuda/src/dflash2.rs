@@ -111,6 +111,7 @@ pub use gpu::*;
 
 mod gpu {
     use super::DraftCtxLayout;
+    use crate::exl3_linear::{Dtype, Exl3Weights};
     use crate::{CudaError, DevBuf, Stream};
 
     pub mod ffi {
@@ -273,6 +274,46 @@ mod gpu {
                 n_ranges: i32,
                 cum: *const i32,
                 base: *const i32,
+                stream: *mut c_void,
+            ) -> i32;
+            pub fn gb_dflash_qhead_pack(
+                wq: *const c_void,
+                w_packed: *mut c_void,
+                scales: *mut c_void,
+                k: i32,
+                n: i32,
+                col0: i32,
+                bits: i32,
+                stream: *mut c_void,
+            ) -> i32;
+            pub fn gb_dflash_qhead_gemm(
+                xh: *const c_void,
+                w_packed: *const c_void,
+                scales: *const c_void,
+                c_fp32: *mut c_void,
+                m: i32,
+                k: i32,
+                n: i32,
+                bits: i32,
+                stream: *mut c_void,
+            ) -> i32;
+            pub fn gb_exl3_rotate_in(
+                x: *const c_void,
+                x_dtype: i32,
+                suh: *const c_void,
+                xh: *mut c_void,
+                m: i32,
+                k: i32,
+                stream: *mut c_void,
+            ) -> i32;
+            pub fn gb_exl3_rotate_out(
+                c: *const c_void,
+                svh: *const c_void,
+                bias: *const c_void,
+                y: *mut c_void,
+                y_dtype: i32,
+                m: i32,
+                n: i32,
                 stream: *mut c_void,
             ) -> i32;
         }
@@ -854,6 +895,146 @@ mod gpu {
             conf,
             stream,
         )
+    }
+    /// Packed-word count per 128-K group of one column for the draft-only Hadamard-space head at `bits` (3 or 4): Q4
+    /// packs 8 signed nibbles a word (16 words = 128 values), Q3 packs 32 three-bit values into 3 words (12 words).
+    pub fn qhead_words(bits: u8) -> Option<usize> {
+        match bits {
+            3 => Some(12),
+            4 => Some(16),
+            _ => None,
+        }
+    }
+
+    /// Bytes of the packed weights of a `k x n` draft head at `bits`: `[n/32, k/128, words, 32]` uint32 (lane innermost).
+    pub fn qhead_packed_bytes(k: usize, n: usize, bits: u8) -> Option<usize> {
+        Some((n / 32) * (k / 128) * qhead_words(bits)? * 32 * 4)
+    }
+
+    /// Bytes of the per-column per-group scales: `[n/32, k/128, 32]` f16 (lane innermost).
+    pub fn qhead_scales_bytes(k: usize, n: usize) -> usize {
+        (n / 32) * (k / 128) * 32 * 2
+    }
+
+    /// Scratch bytes for `max_rows` head rows: `xh` f16 `[max_rows, k]` + `c_fp32` f32 `[max_rows, n]`.
+    pub fn qhead_scratch_bytes(k: usize, n: usize, max_rows: usize) -> usize {
+        max_rows * k * 2 + max_rows * n * 4
+    }
+
+    /// Quantize a reconstructed fp16 `W_q` chunk `wq` (`[k, n]` row-major, from [`Exl3Weights::reconstruct`]) into the
+    /// coalesced per-128-group symmetric signed layout at column offset `col0` (multiple of 128): `bits = 4` (`[-7, 7]`,
+    /// scale `amax / 7`) or `bits = 3` (`[-3, 3]`, scale `amax / 3`). Writes only the columns starting at `col0`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qhead_pack(
+        wq: &DevBuf,
+        w_packed: &mut DevBuf,
+        scales: &mut DevBuf,
+        k: usize,
+        n: usize,
+        col0: usize,
+        bits: u8,
+        stream: &Stream,
+    ) -> Result<(), CudaError> {
+        let words = qhead_words(bits).ok_or(CudaError(1))?;
+        if k == 0 || n == 0 || k % 128 != 0 || n % 128 != 0 || col0 % 128 != 0 {
+            return Err(CudaError(1));
+        }
+        let total = col0 + n;
+        need(wq, k * n * 2, "qhead_pack wq");
+        need(w_packed, (total / 32) * (k / 128) * words * 32 * 4, "qhead_pack w_packed");
+        need(scales, (total / 32) * (k / 128) * 32 * 2, "qhead_pack scales");
+        let rc = unsafe {
+            ffi::gb_dflash_qhead_pack(
+                wq.ptr(),
+                w_packed.ptr(),
+                scales.ptr(),
+                k as i32,
+                n as i32,
+                col0 as i32,
+                bits as i32,
+                stream.raw(),
+            )
+        };
+        CudaError::check(rc)
+    }
+
+    /// The draft head's GEMM in Hadamard space: `c_fp32 [m, n] = xh [m, k] (f16) @ W_packed`, fp32 accumulate. Any
+    /// `m >= 1` (rows tiled 16 at a time); row invariant: a row's bits do not depend on `m`, its index or its tile.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qhead_gemm(
+        xh: &DevBuf,
+        w_packed: &DevBuf,
+        scales: &DevBuf,
+        c_fp32: &mut DevBuf,
+        m: usize,
+        k: usize,
+        n: usize,
+        bits: u8,
+        stream: &Stream,
+    ) -> Result<(), CudaError> {
+        let words = qhead_words(bits).ok_or(CudaError(1))?;
+        if m == 0 || k == 0 || n == 0 || k % 128 != 0 || n % 128 != 0 {
+            return Err(CudaError(1));
+        }
+        need(xh, m * k * 2, "qhead_gemm xh");
+        need(w_packed, (n / 32) * (k / 128) * words * 32 * 4, "qhead_gemm w_packed");
+        need(scales, (n / 32) * (k / 128) * 32 * 2, "qhead_gemm scales");
+        need(c_fp32, m * n * 4, "qhead_gemm c_fp32");
+        let rc = unsafe {
+            ffi::gb_dflash_qhead_gemm(
+                xh.ptr(),
+                w_packed.ptr(),
+                scales.ptr(),
+                c_fp32.ptr(),
+                m as i32,
+                k as i32,
+                n as i32,
+                bits as i32,
+                stream.raw(),
+            )
+        };
+        CudaError::check(rc)
+    }
+
+    /// The draft head's input Hadamard rotation: `xh [m, head.k]` f16 = `(x * suh) H / sqrt(128)` (`gb_exl3_rotate_in`).
+    pub fn qhead_rotate_in(
+        x: &DevBuf,
+        x_dtype: Dtype,
+        head: &Exl3Weights,
+        xh: &mut DevBuf,
+        m: usize,
+        stream: &Stream,
+    ) -> Result<(), CudaError> {
+        if m == 0 || head.k == 0 {
+            return Err(CudaError(1));
+        }
+        need(x, m * head.k * x_dtype.size(), "qhead_rotate_in x");
+        need(xh, m * head.k * 2, "qhead_rotate_in xh");
+        let rc = unsafe {
+            ffi::gb_exl3_rotate_in(x.ptr(), x_dtype as i32, head.suh.ptr(), xh.ptr(), m as i32, head.k as i32, stream.raw())
+        };
+        CudaError::check(rc)
+    }
+
+    /// The draft head's output Hadamard rotation: `y [m, head.n] = (c H / sqrt(128)) * svh + bias` (`gb_exl3_rotate_out`).
+    pub fn qhead_rotate_out(
+        c: &DevBuf,
+        head: &Exl3Weights,
+        y: &mut DevBuf,
+        y_dtype: Dtype,
+        m: usize,
+        stream: &Stream,
+    ) -> Result<(), CudaError> {
+        if m == 0 || head.n == 0 {
+            return Err(CudaError(1));
+        }
+        need(c, m * head.n * 4, "qhead_rotate_out c");
+        need(y, m * head.n * y_dtype.size(), "qhead_rotate_out y");
+        let bias = head.bias.as_ref().map_or(core::ptr::null(), |b| b.ptr() as *const _);
+        let rc = unsafe {
+            ffi::gb_exl3_rotate_out(c.ptr(), head.svh.ptr(), bias, y.ptr(), y_dtype as i32, m as i32, head.n as i32, stream.raw())
+        };
+        CudaError::check(rc)
     }
 }
 

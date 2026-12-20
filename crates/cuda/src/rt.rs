@@ -1235,6 +1235,36 @@ pub fn pageable_memory_access() -> bool {
     })
 }
 
+/// The multiprocessor count of the active device (`cudaDevAttrMultiProcessorCount`): what a split-K decode plan sizes
+/// its CTA count against. Probed once; 0 when there is no device or the probe fails (the no-CUDA stub), which every
+/// caller reads as "no scaling" and keeps the default plan.
+pub fn sm_count() -> usize {
+    static PROBE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PROBE.get_or_init(|| {
+        #[cfg(not(gb_no_cuda))]
+        unsafe {
+            let mut n = 0i32;
+            if ffi::cudaGetDeviceCount(&mut n) != 0 || n < 1 {
+                return 0;
+            }
+            let mut dev = 0i32;
+            if ffi::cudaGetDevice(&mut dev) != 0 || !(0..64).contains(&dev) {
+                return 0;
+            }
+            let mut v = 0i32;
+            const MULTIPROCESSOR_COUNT: i32 = 16; // cudaDevAttrMultiProcessorCount
+            if ffi::cudaDeviceGetAttribute(&mut v, MULTIPROCESSOR_COUNT, dev) != 0 || v <= 0 {
+                return 0;
+            }
+            v as usize
+        }
+        #[cfg(gb_no_cuda)]
+        {
+            0
+        }
+    })
+}
+
 /// Whether the device shares the host's memory (`cudaDevAttrIntegrated`): true on the GB10, where `cudaMalloc`
 /// draws on the host pool and reclaims its page cache, so a memory plan is sized from `MemAvailable` alone. False
 /// on a discrete GPU (its own VRAM), where a plan must not ask it for more than `cudaMemGetInfo` reports free.

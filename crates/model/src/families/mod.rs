@@ -12,6 +12,7 @@ pub mod glm;
 pub mod inkling2_loop;
 pub mod mimo;
 pub mod minicpmv4_7;
+pub mod muse_glimmer;
 pub mod nemotron_h_omni;
 pub mod qwen;
 pub mod qwen4_moe;
@@ -29,4 +30,5 @@ pub static FAMILIES: &[&'static dyn ModelFamily] = &[
     &bailing_moe_v3::BailingFamily,
     &inkling2_loop::Inkling2LoopFamily,
     &qwen4_moe::Qwen4MoeFamily,
+    &muse_glimmer::MuseGlimmerFamily,
 ];

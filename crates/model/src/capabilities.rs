@@ -410,6 +410,19 @@ pub fn family(id: &str) -> Option<Capabilities> {
             ],
             no_capture(),
         ),
+        // Muse-Glimmer-1.5 (`families::muse_glimmer`): every dense projection (attention, MLP, head) dispatches through
+        // `Exl3Weights::{forward_any, forward_prefill_pinned_any}` on all 11 widths (whole and half widths with `mul1`).
+        "muse_glimmer" => base(
+            "muse_glimmer",
+            vec![
+                ("attention", RoleMenu::quantized(all_widths())),
+                ("mlp", RoleMenu::quantized(all_widths())),
+                ("head", RoleMenu::quantized(all_widths())),
+                ("embed", RoleMenu::stored()),
+                ("norm", RoleMenu::stored()),
+            ],
+            no_capture(),
+        ),
         _ => return None,
     };
     Some(c)
@@ -677,13 +690,17 @@ mod tests {
                 family("qwen3_5").unwrap().roles.iter().all(|(_, m)| m.widths.is_empty() || m.widths.contains(&bits.as_f64()));
             assert_eq!(accepted, listed, "{} bits", bits.as_f64());
         }
-        // whole widths everywhere but Ling, which decodes the half widths in every quantized role but the head
+        // whole widths everywhere but Ling (every quantized role but the head) and Muse-Glimmer (all quantized roles)
         for c in all() {
             for (role, m) in &c.roles {
                 if m.widths.is_empty() {
                     continue;
                 }
-                let want = if c.family == "bailing_moe_v3" && *role != "head" { all_widths() } else { whole_widths() };
+                let want = if c.family == "muse_glimmer" || (c.family == "bailing_moe_v3" && *role != "head") {
+                    all_widths()
+                } else {
+                    whole_widths()
+                };
                 assert_eq!(m.widths, want, "{} {role}", c.family);
             }
         }

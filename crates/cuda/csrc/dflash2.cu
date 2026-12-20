@@ -505,6 +505,246 @@ __global__ void __launch_bounds__(WT)
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// 6. Draft-only Hadamard-space Q4/Q3 lm_head. The target's EXL3 lm_head is already Hadamard-rotated (`W_q` is near
+//    IID Gaussian, no outliers), while the draft only uses it to pick top-16 candidates (the target verifies every
+//    token with its untouched 6-bit head). Packing a reconstructed chunk into per-column, per-128-K-group symmetric
+//    signed INT4/INT3 with 32 columns as the innermost stride makes every warp read 128 contiguous bytes of words and
+//    64 contiguous bytes of scales - 100% coalesced - while the draft rotates x in (`gb_exl3_rotate_in`), runs this
+//    GEMM into fp32 and rotates the result out (`gb_exl3_rotate_out`). No weight Hadamard transform is needed.
+//    Layout (`K % 128 == 0`, `N % 128 == 0`):
+//      scales  : [N/32, K/128, 32] __half, scale = amax / (7 or 3) rounded to fp16
+//      w_packed: [N/32, K/128, W, 32] uint32, W = 16 (Q4: 8 nibbles `(q + 8) & 15`) or 12 (Q3: 32 three-bit values
+//                `(q + 4) & 7` hold exactly 96 bits across 3 words), lane innermost.
+// ---------------------------------------------------------------------------------------------------------------
+constexpr int QH_THREADS = 128;
+constexpr int QH_ROWS = 16;
+
+// One thread per column: 32 adjacent lanes read adjacent columns of the reconstructed fp16 W_q chunk (coalesced),
+// find each 128-row group's amax and write that group's scale and packed words.
+template <int BITS>
+__global__ void __launch_bounds__(QH_THREADS)
+    qhead_pack_kernel(const __half* __restrict__ wq, uint32_t* __restrict__ w_packed, __half* __restrict__ scales, int k, int n,
+                      int col0) {
+    constexpr int W = BITS == 4 ? 16 : 12;
+    constexpr int MAXQ = BITS == 4 ? 7 : 3;
+    constexpr int BIAS = BITS == 4 ? 8 : 4;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int col = (blockIdx.x * 4 + warp) * 32 + lane;
+    if (col >= n) return;
+    const int blk = (col0 + col) >> 5;
+    const int groups = k / 128;
+    for (int g = 0; g < groups; ++g) {
+        const int k0 = g * 128;
+        float amax = 0.f;
+        for (int j = 0; j < 128; ++j) {
+            const float v = __half2float(wq[(size_t)(k0 + j) * n + col]);
+            amax = fmaxf(amax, fabsf(v));
+        }
+        const __half sc_h = __float2half_rn(amax / (float)MAXQ);
+        scales[((size_t)blk * groups + g) * 32 + lane] = sc_h;
+        const float sc = __half2float(sc_h);
+        const float inv = sc > 0.f ? 1.0f / sc : 0.f;
+        uint32_t words[W];
+#pragma unroll
+        for (int w = 0; w < W; ++w) words[w] = 0u;
+        if constexpr (BITS == 4) {
+            for (int j = 0; j < 128; ++j) {
+                const float v = __half2float(wq[(size_t)(k0 + j) * n + col]);
+                int q = __float2int_rn(v * inv);
+                q = q > MAXQ ? MAXQ : (q < -MAXQ ? -MAXQ : q);
+                words[j >> 3] |= ((uint32_t)(q + BIAS) & 0xFu) << ((j & 7) * 4);
+            }
+        } else {
+            // 3-bit stream: value j sits at bit 3j of the group's 384 bits (12 words); every 32 values fit 3 words
+            // exactly with the layout 0..9 in w0, 10 straddling w0/w1, 11..20 in w1, 21 straddling w1/w2, 22..31 in w2.
+            for (int j = 0; j < 128; ++j) {
+                const float v = __half2float(wq[(size_t)(k0 + j) * n + col]);
+                int q = __float2int_rn(v * inv);
+                q = q > MAXQ ? MAXQ : (q < -MAXQ ? -MAXQ : q);
+                const uint32_t code = (uint32_t)(q + BIAS) & 0x7u;
+                const int bit = j * 3, w = bit >> 5, off = bit & 31;
+                words[w] |= code << off;
+                if (off > 29 && w + 1 < W) words[w + 1] |= code >> (32 - off);
+            }
+        }
+        const size_t base = ((size_t)blk * groups + g) * W * 32 + lane;
+#pragma unroll
+        for (int w = 0; w < W; ++w) w_packed[base + (size_t)w * 32] = words[w];
+    }
+}
+
+// mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32: d += a @ b, fp32 accumulate. Fragment layout (lane l = 4 g + t,
+// g in 0..7, t in 0..3): a = {row g k 2t,2t+1; row g+8 k 2t,2t+1; row g k 2t+8,2t+9; row g+8 k 2t+8,2t+9} (half2 each);
+// b = {col g k 2t,2t+1; col g k 2t+8,2t+9}; d = {row g col 2t; row g col 2t+1; row g+8 col 2t; row g+8 col 2t+1}.
+__device__ __forceinline__ void qh_mma16816(float (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2]) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+                 "{%0,%1,%2,%3};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+
+// Two small ints (each exactly representable in fp16) as a packed half2 word.
+__device__ __forceinline__ uint32_t qh_half2(int x, int y) {
+    const __half2 h = __halves2half2(__int2half_rn(x), __int2half_rn(y));
+    return *reinterpret_cast<const uint32_t*>(&h);
+}
+
+// The 3-bit value starting at bit `bit` of the 96-bit stream u2:u1:u0 (the Q3 layout of one 32-K block), q = code - 4.
+__device__ __forceinline__ int q3_at(uint32_t u0, uint32_t u1, uint32_t u2, int bit) {
+    uint32_t v;
+    if (bit < 32)
+        v = __funnelshift_r(u0, u1, (unsigned)bit);
+    else if (bit < 64)
+        v = __funnelshift_r(u1, u2, (unsigned)(bit - 32));
+    else
+        v = u2 >> (bit - 64);
+    return (int)(v & 7u) - 4;
+}
+
+// One warp owns 32 columns (the packed layout's `blk`), the 4 warps own 128 columns; blockIdx.y selects a 16-row tile
+// of xh. Tensor-core GEMM: M <= 16 is one m16 tile, each warp sweeps its 32 columns as 4 n8 tiles `nt` over the K
+// groups in fixed order, M=16 rows shared across the block's 4 warps in a padded [16, 136] fp16 tile (272 B stride:
+// bank-conflict-free for the A fragment loads).
+//
+// The B fragments come straight out of the unchanged packed layout (one column a lane, lane innermost, coalesced) by
+// warp shuffle: lane l = 4 g + t of n8 tile `nt` needs column `nt * 8 + g` (packed by lane `nt * 8 + g`) at k values
+// 2t, 2t+1 (b[0]) and 2t+8, 2t+9 (b[1]) of each 16-K step `ks`. Q4: nibble pairs 2t, 2t+1 of the source column's
+// words 2*ks (k 0..7 of the step) and 2*ks+1 (k 8..15). Q3: the source column's three words of the 32-K block
+// kb = ks / 2 (shuffled once, reused for both ks of the block), the 3-bit values picked out by q3_at.
+//
+// The C fragment's columns are nt * 8 + 2t (d0, d2) and nt * 8 + 2t + 1 (d1, d3), so the per-128-K group scale is
+// pulled from the lane that packed that column (even and odd shuffled separately) and the group's unscaled MMA sum is
+// folded into the running acc in group order. Every row's arithmetic is its own (m16 rows are independent), so a row's
+// bits do not depend on m or its row index.
+template <int BITS>
+__global__ void __launch_bounds__(QH_THREADS)
+    qhead_gemm_kernel(const __half* __restrict__ xh, const uint32_t* __restrict__ w_packed, const __half* __restrict__ scales,
+                      float* __restrict__ c, int m, int k, int n) {
+    constexpr int W = BITS == 4 ? 16 : 12;
+    constexpr int SSTRIDE = 136;  // halfs per sx row: 68 words, so lane (g, t) reads bank (4 g + t) - conflict free
+    __shared__ __align__(16) __half sx[QH_ROWS][SSTRIDE];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int g8 = lane >> 2, t4 = lane & 3;
+    const int blk = blockIdx.x * 4 + warp;
+    const int colw = blockIdx.x * 128 + warp * 32;
+    const int r0 = blockIdx.y * QH_ROWS;
+    const int rows = min(QH_ROWS, m - r0);
+    const int groups = k / 128;
+
+    float acc[4][4];  // [nt][d0..d3], scaled by each group's column scale and added in group order
+#pragma unroll
+    for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) acc[nt][i] = 0.f;
+
+    for (int g = 0; g < groups; ++g) {
+        // this 128-K group's xh tile [16, 128] into shared (rows past `rows` zero), 8 halfs a store
+#pragma unroll
+        for (int it = 0; it < QH_ROWS * 16 / QH_THREADS; ++it) {
+            const int i = tid + it * QH_THREADS;
+            const int r = i >> 4, c8 = (i & 15) * 8;
+            uint4 v = make_uint4(0, 0, 0, 0);
+            if (r < rows) v = *reinterpret_cast<const uint4*>(xh + (size_t)(r0 + r) * k + (size_t)g * 128 + c8);
+            *reinterpret_cast<uint4*>(&sx[r][c8]) = v;
+        }
+        const size_t wbase = ((size_t)blk * groups + g) * W * 32 + lane;
+        uint32_t w[W];
+#pragma unroll
+        for (int wi = 0; wi < W; ++wi) w[wi] = __ldg(w_packed + wbase + (size_t)wi * 32);
+        const float sc_own = __half2float(__ldg(scales + ((size_t)blk * groups + g) * 32 + lane));
+        __syncthreads();
+
+        float grp[4][4];  // unscaled MMA sums of this 128-K group
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) grp[nt][i] = 0.f;
+
+        if constexpr (BITS == 4) {
+            const int sh = 8 * t4;
+#pragma unroll
+            for (int ks = 0; ks < 8; ++ks) {
+                const int kk = ks * 16 + 2 * t4;
+                uint32_t a[4];
+                a[0] = *reinterpret_cast<const uint32_t*>(&sx[g8][kk]);
+                a[1] = *reinterpret_cast<const uint32_t*>(&sx[g8 + 8][kk]);
+                a[2] = *reinterpret_cast<const uint32_t*>(&sx[g8][kk + 8]);
+                a[3] = *reinterpret_cast<const uint32_t*>(&sx[g8 + 8][kk + 8]);
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    const int src = nt * 8 + g8;
+                    const uint32_t w0 = __shfl_sync(0xffffffffu, w[2 * ks], src);
+                    const uint32_t w1 = __shfl_sync(0xffffffffu, w[2 * ks + 1], src);
+                    uint32_t b[2];
+                    b[0] = qh_half2((int)((w0 >> sh) & 0xFu) - 8, (int)((w0 >> (sh + 4)) & 0xFu) - 8);
+                    b[1] = qh_half2((int)((w1 >> sh) & 0xFu) - 8, (int)((w1 >> (sh + 4)) & 0xFu) - 8);
+                    qh_mma16816(grp[nt], a, b);
+                }
+            }
+        } else {
+#pragma unroll
+            for (int kb = 0; kb < 4; ++kb) {
+                uint32_t alo[4], ahi[4];
+                {
+                    const int kk = kb * 32 + 2 * t4;
+                    alo[0] = *reinterpret_cast<const uint32_t*>(&sx[g8][kk]);
+                    alo[1] = *reinterpret_cast<const uint32_t*>(&sx[g8 + 8][kk]);
+                    alo[2] = *reinterpret_cast<const uint32_t*>(&sx[g8][kk + 8]);
+                    alo[3] = *reinterpret_cast<const uint32_t*>(&sx[g8 + 8][kk + 8]);
+                }
+                {
+                    const int kk = kb * 32 + 16 + 2 * t4;
+                    ahi[0] = *reinterpret_cast<const uint32_t*>(&sx[g8][kk]);
+                    ahi[1] = *reinterpret_cast<const uint32_t*>(&sx[g8 + 8][kk]);
+                    ahi[2] = *reinterpret_cast<const uint32_t*>(&sx[g8][kk + 8]);
+                    ahi[3] = *reinterpret_cast<const uint32_t*>(&sx[g8 + 8][kk + 8]);
+                }
+                const int j0 = 2 * t4, j1 = 16 + 2 * t4;
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    const int src = nt * 8 + g8;
+                    const uint32_t u0 = __shfl_sync(0xffffffffu, w[3 * kb], src);
+                    const uint32_t u1 = __shfl_sync(0xffffffffu, w[3 * kb + 1], src);
+                    const uint32_t u2 = __shfl_sync(0xffffffffu, w[3 * kb + 2], src);
+                    uint32_t b[2];
+                    b[0] = qh_half2(q3_at(u0, u1, u2, 3 * j0), q3_at(u0, u1, u2, 3 * (j0 + 1)));
+                    b[1] = qh_half2(q3_at(u0, u1, u2, 3 * (j0 + 8)), q3_at(u0, u1, u2, 3 * (j0 + 9)));
+                    qh_mma16816(grp[nt], alo, b);
+                    b[0] = qh_half2(q3_at(u0, u1, u2, 3 * j1), q3_at(u0, u1, u2, 3 * (j1 + 1)));
+                    b[1] = qh_half2(q3_at(u0, u1, u2, 3 * (j1 + 8)), q3_at(u0, u1, u2, 3 * (j1 + 9)));
+                    qh_mma16816(grp[nt], ahi, b);
+                }
+            }
+        }
+        // fold the group's sums: columns nt*8 + 2t take `se`, nt*8 + 2t + 1 take `so`
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            const float se = __shfl_sync(0xffffffffu, sc_own, nt * 8 + 2 * t4);
+            const float so = __shfl_sync(0xffffffffu, sc_own, nt * 8 + 2 * t4 + 1);
+            acc[nt][0] = __fmaf_rn(grp[nt][0], se, acc[nt][0]);
+            acc[nt][1] = __fmaf_rn(grp[nt][1], so, acc[nt][1]);
+            acc[nt][2] = __fmaf_rn(grp[nt][2], se, acc[nt][2]);
+            acc[nt][3] = __fmaf_rn(grp[nt][3], so, acc[nt][3]);
+        }
+        __syncthreads();
+    }
+    // C fragment: lane (g, t) holds rows g and g+8, columns nt*8 + 2t and nt*8 + 2t + 1 of the warp's block
+    const int cc = colw + 2 * t4;
+#pragma unroll
+    for (int nt = 0; nt < 4; ++nt) {
+        const int cn = cc + nt * 8;
+        if (g8 < rows) {
+            c[(size_t)(r0 + g8) * n + cn] = acc[nt][0];
+            c[(size_t)(r0 + g8) * n + cn + 1] = acc[nt][1];
+        }
+        if (g8 + 8 < rows) {
+            c[(size_t)(r0 + g8 + 8) * n + cn] = acc[nt][2];
+            c[(size_t)(r0 + g8 + 8) * n + cn + 1] = acc[nt][3];
+        }
+    }
+}
+
 }  // namespace
 
 // =================================================================================================================
@@ -742,5 +982,43 @@ GB_EXPORT int gb_dflash_selector_edges(const void* anchor, const void* topk_ids,
     edge_kernel<<<dim3(total_rows, k), WT, smem, gb_stream(stream)>>>((const int*)anchor, (const int*)topk_ids, gate, gate_is_f32,
                                                                     (const __half*)pred_codebook, (const __half*)succ_codebook, n_seq, k, rank,
                                                                     (const int*)row_off, (float*)edge);
+    return GB_CHECK_LAUNCH();
+}
+
+// =================================================================================================================
+// 6. Draft-only Hadamard-space Q4/Q3 lm_head launchers (kernels in section 6 above).
+// =================================================================================================================
+
+// Reconstructed fp16 W_q chunk `wq` [k, n] row-major -> packed/scale buffers at column offset `col0` (multiple of 128).
+// `bits` is 3 (INT3 symmetric, scale amax/3) or 4 (INT4 symmetric, scale amax/7). Writes only the blocks starting at
+// `col0`: `scales[(col0/32).., k/128, 32]` f16 and `w_packed[(col0/32).., k/128, words, 32]` u32 (lane innermost).
+GB_EXPORT int gb_dflash_qhead_pack(const void* wq, void* w_packed, void* scales, int k, int n, int col0, int bits, void* stream) {
+    if (k <= 0 || n <= 0 || k % 128 != 0 || n % 128 != 0 || col0 < 0 || col0 % 128 != 0 || (bits != 3 && bits != 4) || !wq ||
+        !w_packed || !scales)
+        return (int)cudaErrorInvalidValue;
+    const dim3 grid(n / 128);
+    if (bits == 4)
+        qhead_pack_kernel<4><<<grid, QH_THREADS, 0, gb_stream(stream)>>>((const __half*)wq, (uint32_t*)w_packed, (__half*)scales, k, n,
+                                                                         col0);
+    else
+        qhead_pack_kernel<3><<<grid, QH_THREADS, 0, gb_stream(stream)>>>((const __half*)wq, (uint32_t*)w_packed, (__half*)scales, k, n,
+                                                                         col0);
+    return GB_CHECK_LAUNCH();
+}
+
+// xh fp16 [m, k] (Hadamard-rotated by gb_exl3_rotate_in) times the packed k x n head -> c_fp32 [m, n], fp32 accumulate.
+// Any m >= 1 (rows tiled 16 at a time); a row's bits are independent of m, row index and tile.
+GB_EXPORT int gb_dflash_qhead_gemm(const void* xh, const void* w_packed, const void* scales, void* c_fp32, int m, int k, int n, int bits,
+                                   void* stream) {
+    if (m <= 0 || k <= 0 || n <= 0 || k % 128 != 0 || n % 128 != 0 || (bits != 3 && bits != 4) || !xh || !w_packed || !scales ||
+        !c_fp32)
+        return (int)cudaErrorInvalidValue;
+    const dim3 grid(n / 128, (m + QH_ROWS - 1) / QH_ROWS);
+    if (bits == 4)
+        qhead_gemm_kernel<4><<<grid, QH_THREADS, 0, gb_stream(stream)>>>((const __half*)xh, (const uint32_t*)w_packed,
+                                                                        (const __half*)scales, (float*)c_fp32, m, k, n);
+    else
+        qhead_gemm_kernel<3><<<grid, QH_THREADS, 0, gb_stream(stream)>>>((const __half*)xh, (const uint32_t*)w_packed,
+                                                                        (const __half*)scales, (float*)c_fp32, m, k, n);
     return GB_CHECK_LAUNCH();
 }

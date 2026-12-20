@@ -31,11 +31,15 @@ use gb_spec::{CopyDrafter, SpecMode};
 /// cache), `q4` (`int4`; the 68-byte Q4 records), `auto` (the default: BF16 when it fits the room left at the requested context,
 /// Q4 when it does not). Anything else is refused by name.
 pub const KV_DTYPE_ENV: &str = "REXL3_KV_DTYPE";
-/// Verify-step ms by rows: measured on GB10 with TC attention + CUDA graphs + raw embed on Stock 4.38bpw + DFlash-2 (the
-/// trunk is strictly weight-bandwidth bound across M = 1..16, so rows 1..16 differ by only ~1.5 ms total). With the flat
-/// weight-bound curve, `BudgetPolicy::Legacy` keeps full `k = 15` verification at C1 (trimming C1 on a bandwidth-bound GB10
-/// hurts acceptance without saving latency) while still backing off under high multi-slot concurrency.
-pub const STEP_MS: &[(usize, f64)] = &[(1, 71.0), (2, 71.1), (4, 71.3), (8, 71.7), (12, 72.1), (16, 72.5)];
+/// Verify-step ms by rows: measured on GB10 with TC attention + CUDA graphs + raw embed on Stock 4.38bpw + DFlash-2.
+/// Rows `1..16` are weight-bandwidth bound (~71.0-72.5 ms, the trunk differs by only ~1.5 ms total); the concurrent
+/// `C=2`/`C=4` verify shapes (`32`, `64`, `128` rows) were anchored from the live GB10 trace (~76, ~82, ~96 ms) so the
+/// budget policy no longer extrapolates the flat `~0.1 ms/row` slope past 16 rows and backs off sensibly at high
+/// concurrency instead of assuming wide rounds are nearly free. With the flat curve under 16 rows,
+/// `BudgetPolicy::Legacy` keeps full `k = 15` verification at C1 (trimming C1 on a bandwidth-bound GB10 hurts acceptance
+/// without saving latency) and at C2, while keeping a sensible high `k` at C4.
+pub const STEP_MS: &[(usize, f64)] =
+    &[(1, 71.0), (2, 71.1), (4, 71.3), (8, 71.7), (12, 72.1), (16, 72.5), (32, 76.0), (64, 82.0), (128, 96.0)];
 /// Extra verify ms per context token (see [`STEP_MS`]).
 pub const VERIFY_MS_PER_KV_TOKEN: f64 = 1.62e-4;
 /// Extra ms per draft row and context token (see [`STEP_MS`]).
@@ -54,13 +58,26 @@ pub const MAX_DRAFTS: usize = dflash2::GEOM.block_size - 1;
 /// KV, where the Q4 head is ~755 MiB and the rest keeps CUDA graphs and the driver comfortable).
 pub const QHEAD_MIN_POST_KV_FREE_BYTES: u64 = 1536 << 20;
 
-/// The draft-only Hadamard-space head's bit width to enable on its own: Q4 (`4`) when `REXL3_DRAFT_VOCAB` is unset or
-/// empty, the target head is at least 5 bits wide (reconstruction is worthwhile), and `free_bytes` leaves at least
-/// [`QHEAD_MIN_POST_KV_FREE_BYTES`] of headroom after the KV cache, scratch and prefix arena are allocated; `None`
+/// Default bits of the automatic draft-only Hadamard-space `lm_head` ([`qhead_auto_bits`]): Q4 (`4`) for bit-exact
+/// safety. A Q3 head stays an explicit `Draft::quantize_head(head, 3, ..)` call, never an environment variable.
+pub const QHEAD_AUTO_BITS: u8 = 4;
+
+/// The draft-only Hadamard-space head's bit width to enable on its own: Q4 ([`QHEAD_AUTO_BITS`]) when `REXL3_DRAFT_VOCAB`
+/// is unset or empty, the target head is at least 5 bits wide (reconstruction is worthwhile), and `free_bytes` leaves at
+/// least [`QHEAD_MIN_POST_KV_FREE_BYTES`] of headroom after the KV cache, scratch and prefix arena are allocated; `None`
 /// otherwise.
 pub fn qhead_auto_bits(vocab_env: Option<&str>, head_bits: usize, free_bytes: u64) -> Option<u8> {
     let unset = vocab_env.is_none_or(|v| v.trim().is_empty());
-    (unset && head_bits >= 5 && free_bytes >= QHEAD_MIN_POST_KV_FREE_BYTES).then_some(4)
+    (unset && head_bits >= 5 && free_bytes >= QHEAD_MIN_POST_KV_FREE_BYTES).then_some(QHEAD_AUTO_BITS)
+}
+
+/// The programmatic-dependent-launch (PDL) mask a boot sets: `REXL3_GLM_PDL` (the registered `0..=7` override) when it
+/// parses, else `gb_cuda::exl3_linear::pdl_bits::ALL` on `sm_120+` (`compute_capability() >= (12, 0)`, the Blackwell
+/// GB10 `sm_121` / `sm_120` devices) and `0` on older GPUs (also the no-CUDA stub). Always masked to the three PDL bits.
+pub fn pdl_mask_for_env(env: Option<&str>, cc: Option<(i32, i32)>) -> i32 {
+    let blackwell = cc.is_some_and(|(major, minor)| (major, minor) >= (12, 0));
+    let default = if blackwell { gb_cuda::exl3_linear::pdl_bits::ALL } else { 0 };
+    env.and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(default) & gb_cuda::exl3_linear::pdl_bits::ALL
 }
 
 /// The post-KV headroom a boot must leave for the automatic Q4 draft head: [`QHEAD_MIN_POST_KV_FREE_BYTES`] only when
@@ -445,6 +462,16 @@ pub fn build_engine(o: &ServeOptions) -> Result<Engine<MuseGlimmerBackend>, Mode
     // The widest pass the model can run for the draft load: the requested prefill chunk or a verify window (`MAX_ROWS`).
     let requested_pass_rows = requested_chunk.max(o.window_rows).clamp(1, PREFILL_CHUNK_CAP);
 
+    // Programmatic dependent launch on Blackwell (`sm_120+`, the GB10 `sm_121`): full mask on those devices, off
+    // elsewhere, with the registered `REXL3_GLM_PDL` (`0..=7`) override. Timing only, never a bit.
+    // `pdl.cuh` also honors `REXL3_GLM_PDL=0` as an explicit override; no new environment variable is introduced.
+    let pdl = pdl_mask_for_env(std::env::var("REXL3_GLM_PDL").ok().as_deref(), gb_cuda::rt::compute_capability());
+    if let Err(e) = gb_cuda::exl3_linear::set_pdl_mask(pdl) {
+        eprintln!("muse_glimmer: pdl mask {pdl} not set ({e:?}); launches stay serial");
+    } else if pdl != 0 {
+        eprintln!("rexl3 event=pdl family=muse_glimmer mask={pdl}");
+    }
+
     // `--draft DIR`: the DFlash-2 draft (`--spec copy` and `none` load neither: `serve::draft_dir_for`).
     let draft_dir = crate::serve::draft_dir_for(o.spec, o.draft_dir.clone()).filter(|_| o.drafting && o.spec.uses_mtp());
     let draft_pack = draft_dir.as_deref().map(|d| dflash2::check(d, &cfg)).transpose()?;
@@ -774,6 +801,7 @@ mod tests {
         assert_eq!(gib, 1536 << 20, "1.5 GiB after KV + scratch + prefix arena");
         assert_eq!(qhead_auto_bits(None, 6, gib), Some(4));
         assert_eq!(qhead_auto_bits(Some("  "), 6, gib), Some(4));
+        assert_eq!(QHEAD_AUTO_BITS, 4);
         assert_eq!(qhead_auto_bits(Some("tf"), 6, 64 << 30), None, "an explicit restricted vocab keeps the stock head");
         assert_eq!(qhead_auto_bits(None, 4, 64 << 30), None, "below 5-bit head needs no reconstruction");
         assert_eq!(qhead_auto_bits(None, 6, gib - 1), None, "under 1.5 GiB post-KV free stays stock");
@@ -829,6 +857,65 @@ mod tests {
         let q4 = kv_mode_from_ask_with_prefill(&c, slots, max_ctx, MAX_ROWS, 1024, KvAsk::Q4, need_1024).unwrap();
         assert_eq!(q4.0, KvMode::Q4);
         assert!(kv_mode_from_ask_with_prefill(&c, slots, max_ctx, MAX_ROWS, 1024, KvAsk::Q4, need_1024 - 1).is_err());
+    }
+
+    #[test]
+    fn pdl_defaults_to_all_on_blackwell_respects_the_registered_override_and_stays_off_elsewhere() {
+        let all = gb_cuda::exl3_linear::pdl_bits::ALL;
+        assert_eq!(all, 7);
+        assert_eq!(pdl_mask_for_env(None, Some((12, 0))), all, "sm_120 GB10 gets the full PDL mask");
+        assert_eq!(pdl_mask_for_env(None, Some((12, 1))), all, "sm_121 GB10 gets the full PDL mask");
+        assert_eq!(pdl_mask_for_env(None, Some((9, 0))), 0, "Hopper stays serial");
+        assert_eq!(pdl_mask_for_env(None, Some((8, 9))), 0, "Ada stays serial");
+        assert_eq!(pdl_mask_for_env(None, None), 0, "no device: serial");
+        assert_eq!(pdl_mask_for_env(Some("0"), Some((12, 1))), 0, "REXL3_GLM_PDL=0 turns PDL off on Blackwell");
+        assert_eq!(pdl_mask_for_env(Some(" 3 "), Some((12, 1))), 3, "REXL3_GLM_PDL sets the mask");
+        assert_eq!(pdl_mask_for_env(Some("7"), Some((8, 9))), 7, "REXL3_GLM_PDL can force it on an older device");
+        assert_eq!(pdl_mask_for_env(Some(""), Some((12, 1))), all, "empty uses the default");
+        assert_eq!(pdl_mask_for_env(Some("nope"), Some((12, 1))), all, "unparseable uses the default");
+        assert_eq!(pdl_mask_for_env(Some("-1"), Some((12, 1))), all, "masked to 3 bits");
+    }
+
+    #[test]
+    fn the_round_cost_grid_is_monotone_and_anchors_the_measured_verify_windows() {
+        let c = round_cost();
+        for &(rows, ms) in &[(1usize, 71.0), (16, 72.5), (32, 76.0), (64, 82.0), (128, 96.0)] {
+            assert!((c.verify.ms(rows, 1) - ms).abs() < 1e-9, "verify ms at {rows} rows: {}", c.verify.ms(rows, 1));
+        }
+        let mut prev = 0.0;
+        for rows in 1..=128usize {
+            let ms = c.verify.ms(rows, 1);
+            assert!(ms > prev, "verify ms must rise with rows: {rows} -> {ms} vs {prev}");
+            prev = ms;
+        }
+        // The concurrent shapes cost more than a flat extrapolation of the 1..16 slope.
+        let slope_1_16 = (72.5 - 71.0) / 15.0;
+        assert!(c.verify.ms(64, 1) > 71.0 + slope_1_16 * 63.0);
+        let draft = c.draft.as_ref().expect("draft cost");
+        assert!((draft.ms(1, 15) - (DRAFT_BASE_MS + DRAFT_MS_PER_PICK * 15.0)).abs() < 1e-9);
+        assert_eq!(draft.ms(0, 0), 0.0);
+    }
+
+    #[test]
+    fn the_budget_keeps_full_drafts_at_c1_and_c2_and_a_sensible_depth_at_c4() {
+        let c = round_cost();
+        let plan = |streams: usize, accept: f64| -> Vec<usize> {
+            let demands: Vec<gb_sched::Demand> = (0..streams).map(|_| gb_sched::Demand::geometric(accept, MAX_DRAFTS)).collect();
+            gb_sched::plan_round(&c, &demands, MAX_ROWS, false).alloc
+        };
+        let legacy = |streams: usize, accept: f64| -> Vec<usize> {
+            let demands: Vec<gb_sched::Demand> = (0..streams).map(|_| gb_sched::Demand::geometric(accept, MAX_DRAFTS)).collect();
+            gb_sched::choose_budget(&CostModel::from_table(STEP_MS.to_vec()), &demands, MAX_ROWS).1
+        };
+        for accept in [0.8, 0.85, 0.9] {
+            assert_eq!(plan(1, accept), vec![MAX_DRAFTS], "plan C=1 at accept {accept}");
+            assert_eq!(plan(2, accept), vec![MAX_DRAFTS; 2], "plan C=2 at accept {accept}");
+            assert_eq!(legacy(1, accept), vec![MAX_DRAFTS], "legacy C=1 at accept {accept}");
+            assert_eq!(legacy(2, accept), vec![MAX_DRAFTS; 2], "legacy C=2 at accept {accept}");
+            for (label, c4) in [("plan", plan(4, accept)), ("legacy", legacy(4, accept))] {
+                assert!(c4.iter().all(|&k| (12..=MAX_DRAFTS).contains(&k)), "{label} C=4 at accept {accept}: {c4:?}");
+            }
+        }
     }
 
     #[test]

@@ -53,6 +53,10 @@ pub const DOWN_DECODE_PLAN_5B: (usize, usize) = (2, 4);
 pub const DOWN_DECODE_PLAN_4B: (usize, usize) = (4, 4);
 /// SM count at which the decode plans switch from the 48-SM GB10 set to the wide-GPU (`sm_89` RTX 4090 `128` SMs and up) set.
 pub const WIDE_SM_COUNT: usize = 96;
+/// The 48-SM GB10 `mlp.gate_proj` + `mlp.up_proj` decode plan: `sk == 1` dispatches `exl3_split::forward_batch_plan`'s
+/// single grouped `gb_exl3_linear_grouped_plan_pre(..., sk = 1, wk = 8, ZM = 0)` launch, finishing every layer's output
+/// in-kernel (zero `Z` partials and zero `rotate_out_sk_n` launch; `-1.1 to -1.4 ms/round`, 100% bit-exact).
+pub const GATE_UP_DECODE_PLAN_GB10: (usize, usize) = (1, 8);
 /// Wide-GPU (`sm_89`, `128`-SM RTX 4090; also RTX 5090 `170` and RTX PRO 6000 `188`) decode plans, every number measured
 /// live through `sm89_mg_sweep`: `gate+up` `(1, 4)` — `sk == 1` dispatches `exl3_split::forward_batch_plan`'s single
 /// grouped `gb_exl3_linear_grouped_plan_pre(..., sk = 1, wk = 4, ZM = 0)` launch (one `312`-CTA grouped kernel on 128 SMs,
@@ -107,11 +111,12 @@ impl DecodePlans {
 }
 
 /// The decode plans for a GPU with `sm_count` multiprocessors: below [`WIDE_SM_COUNT`] (GB10 `48`, CPU stub `0`) the
-/// GB10 Wave-6b plans unchanged, and from [`WIDE_SM_COUNT`] up the wide-GPU plans.
+/// GB10 plans (now with `gate_up_plan = Some((1, 8))` for the in-kernel `ZM = 0` finish), and from [`WIDE_SM_COUNT`] up the
+/// wide-GPU plans.
 pub fn decode_plans_for_sm(sm_count: usize) -> DecodePlans {
     if sm_count < WIDE_SM_COUNT {
         DecodePlans {
-            gate_up_plan: None,
+            gate_up_plan: Some(GATE_UP_DECODE_PLAN_GB10),
             down_4b: DOWN_DECODE_PLAN_4B,
             down_5b: DOWN_DECODE_PLAN_5B,
             q_gate_plan: Some(Q_DECODE_PLAN),
@@ -830,7 +835,7 @@ mod tests {
         let gb10 = decode_plans_for_sm(48);
         let stub = decode_plans_for_sm(0);
         assert_eq!(gb10, stub, "the CPU stub keeps the GB10 plans");
-        assert_eq!(gb10.gate_up_plan, None);
+        assert_eq!(gb10.gate_up_plan, Some((1, 8)));
         assert_eq!(gb10.down_4b, (4, 4));
         assert_eq!(gb10.down_5b, (2, 4));
         assert_eq!(gb10.q_gate_plan, Some((4, 4)));
@@ -863,7 +868,14 @@ mod tests {
         }
         // every nonzero plan divides its layer's K tile count: 6,656 / 16 = 416 for the attention/MLP-in
         // projections and 19,968 / 16 = 1,248 for down_proj
-        for (sk, wk) in [wide.gate_up_plan.unwrap(), wide.o_proj_4b, wide.kv_plan, gb10.q_gate_plan.unwrap(), gb10.kv_plan] {
+        for (sk, wk) in [
+            wide.gate_up_plan.unwrap(),
+            wide.o_proj_4b,
+            wide.kv_plan,
+            gb10.gate_up_plan.unwrap(),
+            gb10.q_gate_plan.unwrap(),
+            gb10.kv_plan,
+        ] {
             assert_eq!((6656 / 16) % (sk * wk), 0, "plan ({sk}, {wk}) on 416 tiles");
         }
         for (sk, wk) in [wide.down_4b, wide.down_5b, gb10.down_4b, gb10.down_5b] {

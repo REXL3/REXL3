@@ -1,6 +1,7 @@
 //! Muse-Glimmer-1.5-30B (`muse_glimmer`) custom ops (kernels in `csrc/muse_glimmer.cu`).
 //!
-//! Wrappers: [`kv_write`], [`attn_decode`], [`attn_prefill`], [`scale_softcap`]. Each launches on the given stream and returns
+//! Wrappers: [`kv_write`], [`attn_decode`], [`attn_prefill`], [`attn_decode_rot_in`], [`attn_prefill_rot_in`],
+//! [`attn_reduce_rot_in`], [`postnorm_add_prenorm`], [`swiglu_rot_in`], [`scale_softcap`]. Each launches on the given stream and returns
 //! without synchronising; buffers are checked for size and a bad shape is `CudaError(1)`.
 //!
 //! Host mirrors (`*_host`, pure Rust, no device): the same arithmetic in the same order as the kernels (fp32, one bf16 rounding
@@ -88,6 +89,20 @@ mod ffi {
             pos: *const c_void,
             part: *const c_void,
             out: *mut c_void,
+            rows: i32,
+            heads: i32,
+            window: i32,
+            n_slots: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        pub fn gb_mg_attn_reduce_rot_in(
+            gate: *const c_void,
+            slots: *const c_void,
+            slot0: i32,
+            pos: *const c_void,
+            part: *const c_void,
+            suh: *const c_void,
+            xh: *mut c_void,
             rows: i32,
             heads: i32,
             window: i32,
@@ -629,6 +644,270 @@ pub fn attn_prefill_bounded(
         n_slots,
         scale,
         max_pos,
+        st,
+    )
+}
+
+/// Fused attention reduce + EXL3 rotate-in (one launch instead of the reduce pass plus `gb_exl3_rotate_in`). Same
+/// reduction as the reduce half of [`attn_decode`], written directly as fp16 `xh` = `(attn_bf16 * suh) H / sqrt(128)`,
+/// where `attn_bf16` is the bf16 value the unfused reduce pass would write (gated when `gate` is given). `part` is the
+/// split scratch of [`attn_split_scratch_bytes`]; `suh` fp16 `[heads * 128]`; `xh` fp16 `[rows, heads * 128]` (out).
+/// `xh` is bit-identical to running the reduce pass and then rotate-in on its bf16 output. Row invariant.
+pub fn attn_reduce_rot_in(
+    gate: Option<&DevBuf>,
+    slots: Option<&DevBuf>,
+    slot0: usize,
+    pos: &DevBuf,
+    part: &DevBuf,
+    suh: &DevBuf,
+    xh: &mut DevBuf,
+    rows: usize,
+    heads: usize,
+    window: usize,
+    n_slots: usize,
+    st: &Stream,
+) -> Result<(), CudaError> {
+    if heads == 0 || window > i32::MAX as usize || n_slots > i32::MAX as usize {
+        return Err(CudaError(1));
+    }
+    let slot0 = i(slot0)?;
+    need(pos, rows * 4, "attn_reduce_rot_in pos")?;
+    need(part, attn_split_scratch_bytes(rows, heads), "attn_reduce_rot_in part")?;
+    need(suh, heads * HEAD_DIM * 2, "attn_reduce_rot_in suh")?;
+    need(xh, rows * heads * HEAD_DIM * 2, "attn_reduce_rot_in xh")?;
+    if let Some(g) = gate {
+        need(g, rows * heads * HEAD_DIM * 2, "attn_reduce_rot_in gate")?;
+    }
+    if let Some(s) = slots {
+        need(s, rows * 4, "attn_reduce_rot_in slots")?;
+    }
+    if rows == 0 {
+        return Ok(());
+    }
+    CudaError::check(unsafe {
+        ffi::gb_mg_attn_reduce_rot_in(
+            opt_ptr(gate),
+            opt_ptr(slots),
+            slot0,
+            pos.ptr(),
+            part.ptr(),
+            suh.ptr(),
+            xh.ptr(),
+            i(rows)?,
+            i(heads)?,
+            i(window)?,
+            i(n_slots)?,
+            st.raw(),
+        )
+    })
+}
+
+fn attn_run_rot_in(
+    q: &DevBuf,
+    gate: Option<&DevBuf>,
+    suh: &DevBuf,
+    slots: Option<&DevBuf>,
+    slot0: i32,
+    pos: &DevBuf,
+    block_table: &DevBuf,
+    k_cache: &DevBuf,
+    v_cache: &DevBuf,
+    part: &mut DevBuf,
+    xh: &mut DevBuf,
+    rows: usize,
+    heads: usize,
+    kv_heads: usize,
+    window: usize,
+    ring_pages: usize,
+    kv_fmt: KvFmt,
+    max_pages: usize,
+    n_slots: usize,
+    scale: f32,
+    max_pos_hint: usize,
+    st: &Stream,
+) -> Result<(), CudaError> {
+    if rows == 0 {
+        return Ok(());
+    }
+    let slots_ptr = opt_ptr(slots);
+    CudaError::check(unsafe {
+        ffi::gb_mg_attn_split(
+            q.ptr(),
+            slots_ptr,
+            slot0,
+            pos.ptr(),
+            block_table.ptr(),
+            k_cache.ptr(),
+            v_cache.ptr(),
+            part.ptr(),
+            i(rows)?,
+            i(heads)?,
+            i(kv_heads)?,
+            i(window)?,
+            i(ring_pages)?,
+            kv_fmt.code(),
+            i(max_pages)?,
+            i(n_slots)?,
+            scale,
+            i(max_pos_hint)?,
+            st.raw(),
+        )
+    })?;
+    CudaError::check(unsafe {
+        ffi::gb_mg_attn_reduce_rot_in(
+            opt_ptr(gate),
+            slots_ptr,
+            slot0,
+            pos.ptr(),
+            part.ptr(),
+            suh.ptr(),
+            xh.ptr(),
+            i(rows)?,
+            i(heads)?,
+            i(window)?,
+            i(n_slots)?,
+            st.raw(),
+        )
+    })
+}
+
+/// [`attn_decode`] whose output is the EXL3 rotate-in of the gated attention output (fp16 `xh` `[rows, heads * 128]`)
+/// instead of the bf16 attention output: the split pass followed by the fused [`attn_reduce_rot_in`] kernel, saving the
+/// bf16 intermediate and the separate rotate-in launch. `suh` is fp16 `[heads * 128]` (the `o_proj` input scale).
+/// Bit-identical to `attn_decode` followed by `gb_exl3_rotate_in(out, BF16, suh, xh, rows, heads * 128)`.
+pub fn attn_decode_rot_in(
+    q: &DevBuf,
+    gate: Option<&DevBuf>,
+    suh: &DevBuf,
+    slots: &DevBuf,
+    pos: &DevBuf,
+    block_table: &DevBuf,
+    k_cache: &DevBuf,
+    v_cache: &DevBuf,
+    part: &mut DevBuf,
+    xh: &mut DevBuf,
+    rows: usize,
+    heads: usize,
+    kv_heads: usize,
+    window: usize,
+    ring_pages: usize,
+    kv_fmt: KvFmt,
+    max_pages: usize,
+    scale: f32,
+    st: &Stream,
+) -> Result<(), CudaError> {
+    let n_slots = attn_check(
+        q,
+        gate,
+        Some(slots),
+        pos,
+        block_table,
+        k_cache,
+        v_cache,
+        part,
+        xh,
+        rows,
+        heads,
+        kv_heads,
+        window,
+        ring_pages,
+        kv_fmt,
+        max_pages,
+        scale,
+    )?;
+    need(suh, heads * HEAD_DIM * 2, "attn_decode_rot_in suh")?;
+    attn_run_rot_in(
+        q,
+        gate,
+        suh,
+        Some(slots),
+        0,
+        pos,
+        block_table,
+        k_cache,
+        v_cache,
+        part,
+        xh,
+        rows,
+        heads,
+        kv_heads,
+        window,
+        ring_pages,
+        kv_fmt,
+        max_pages,
+        n_slots,
+        scale,
+        0,
+        st,
+    )
+}
+
+/// [`attn_prefill`] whose output is the EXL3 rotate-in of the gated attention output (fp16 `xh`), the prefill twin of
+/// [`attn_decode_rot_in`]: same kernels (null slots pointer and `slot0 = slot`), so a row's bits equal decode bits.
+pub fn attn_prefill_rot_in(
+    q: &DevBuf,
+    gate: Option<&DevBuf>,
+    suh: &DevBuf,
+    pos: &DevBuf,
+    block_table: &DevBuf,
+    k_cache: &DevBuf,
+    v_cache: &DevBuf,
+    part: &mut DevBuf,
+    xh: &mut DevBuf,
+    slot: usize,
+    rows: usize,
+    heads: usize,
+    kv_heads: usize,
+    window: usize,
+    ring_pages: usize,
+    kv_fmt: KvFmt,
+    max_pages: usize,
+    scale: f32,
+    st: &Stream,
+) -> Result<(), CudaError> {
+    let slot0 = i(slot)?;
+    let n_slots = attn_check(
+        q,
+        gate,
+        None,
+        pos,
+        block_table,
+        k_cache,
+        v_cache,
+        part,
+        xh,
+        rows,
+        heads,
+        kv_heads,
+        window,
+        ring_pages,
+        kv_fmt,
+        max_pages,
+        scale,
+    )?;
+    need(suh, heads * HEAD_DIM * 2, "attn_prefill_rot_in suh")?;
+    attn_run_rot_in(
+        q,
+        gate,
+        suh,
+        None,
+        slot0,
+        pos,
+        block_table,
+        k_cache,
+        v_cache,
+        part,
+        xh,
+        rows,
+        heads,
+        kv_heads,
+        window,
+        ring_pages,
+        kv_fmt,
+        max_pages,
+        n_slots,
+        scale,
+        0,
         st,
     )
 }

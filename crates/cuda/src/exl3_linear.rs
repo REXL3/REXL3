@@ -46,9 +46,12 @@ impl Dtype {
 /// Most rows the decode path takes in one call.
 pub const MAX_DECODE_ROWS: usize = 128;
 
-/// Largest `k` the E4M3 prefill arm takes: it stages one rotated row in shared memory (`kQuantMaxK` in
-/// `csrc/exl3_linear.cu`), so a wider layer keeps the fp16 pinned path.
-pub const MAX_FP8_K: usize = 23000;
+/// Largest `k` the E4M3 prefill arm takes: mirrors `kQuantMaxK` in `csrc/exl3_linear.cu` (`36,864`, covering the Muse
+/// DFlash-2 draft `fc` at `K = 33,280`). The fused row-staged input kernels only run while `K <= 24,320` (one fp16 row
+/// inside the default 48 KiB shared memory, with the top of the range opting in if needed); wider `k` up to this cap (or
+/// a refused shared-memory opt-in) automatically falls back to the unfused `rotate_in` + `quant_rows_e4m3` pair, and a
+/// wider layer still keeps the fp16 pinned path.
+pub const MAX_FP8_K: usize = 36864;
 
 /// The geometry of one EXL3 group, without the group: `k`, `n`, the integer bit width and the codebook. What a caller that fills a group's
 /// bytes itself (the expert page cache) keeps per projection instead of the pack's `Group`.
@@ -295,6 +298,27 @@ mod ffi {
             stream: *mut c_void,
         ) -> i32;
         pub fn gb_exl3_prefill_fp8_ok() -> i32;
+        /// The E4M3 prefill with SwiGLU folded into its input stage: gate/up bf16 `[m, k]` -> bf16(silu(gate) * up) ->
+        /// rotate_in + E4M3 row quant -> FP8 GEMM -> epilogue, one launch for the whole activation path.
+        #[allow(clippy::too_many_arguments)]
+        pub fn gb_exl3_prefill_pinned_fp8_swiglu(
+            gate: *const c_void,
+            up: *const c_void,
+            trellis: *const c_void,
+            suh: *const c_void,
+            svh: *const c_void,
+            bias: *const c_void,
+            y: *mut c_void,
+            y_dtype: i32,
+            m: i32,
+            k: i32,
+            n: i32,
+            k2: i32,
+            codebook: i32,
+            scratch: *mut c_void,
+            scratch_bytes: usize,
+            stream: *mut c_void,
+        ) -> i32;
         pub fn gb_exl3_prefill_fp8_min_rows() -> i32;
         pub fn gb_exl3_prefill_fp8_scratch_bytes(m: i32, k: i32, n: i32) -> usize;
         pub fn gb_exl3_prefill_fp8_c_bf16() -> i32;
@@ -507,11 +531,17 @@ pub fn prefill_scratch_bytes(m: usize, k: usize, n: usize) -> usize {
 /// Bytes of scratch for the E4M3 prefill path with `m` rows of a K x N layer: the same four steps with W_q and the
 /// rotated input quantized to E4M3, the GEMM result stored as bf16 rather than fp32 ([`prefill_fp8_c_bf16`]), and the
 /// GEMM problem padded to a fixed minimum row width for row invariance (`xq` and `c` are sized for the padded rows).
+/// Prices `xh` + `w_q8` + `xq` + `c` + `rs` with overflow-checked arithmetic in `csrc/exl3_linear.cu` (returns
+/// `usize::MAX` on overflow, so a scratch-size comparison refuses the call instead of under-allocating); the cuBLASLt
+/// algorithm workspace is a separate per-shape allocation and is not part of this scratch.
 /// This is not always smaller than [`prefill_scratch_bytes`] (at large `m` the extra `xq`, padded `c` and row scales
 /// can outweigh the halved weight buffer), so a caller taking the FP8 arm sizes its scratch with this function.
 pub fn prefill_fp8_scratch_bytes(m: usize, k: usize, n: usize) -> usize {
     #[cfg(not(gb_no_cuda))]
     unsafe {
+        if m > i32::MAX as usize || k > i32::MAX as usize || n > i32::MAX as usize {
+            return usize::MAX;
+        }
         ffi::gb_exl3_prefill_fp8_scratch_bytes(m as i32, k as i32, n as i32)
     }
     #[cfg(gb_no_cuda)]
@@ -1319,6 +1349,59 @@ impl Exl3Weights {
         #[cfg(gb_no_cuda)]
         {
             let _ = (scratch, st);
+            Err(CudaError(-1))
+        }
+    }
+
+    /// The E4M3 prefill arm for a SwiGLU output without materializing it: `y [m, n]` = the layer applied to
+    /// `bf16(silu(gate) * up)` where `gate` and `up` are bf16 `[m, k]`. Folds `glue::swiglu`, the input rotation and the
+    /// E4M3 row quantization into one smem-staged kernel (no `[m, k]` bf16 activation buffer and no `[m, k]` fp16 rotated
+    /// input buffer in DRAM), then the same W_q unpack, FP8 GEMM and epilogue as
+    /// [`Exl3Weights::forward_prefill_pinned_fp8`]. Bit-identical to `glue::swiglu` followed by
+    /// `forward_prefill_pinned_fp8` on the activation buffer; same `scratch` sizing
+    /// ([`prefill_fp8_scratch_bytes`]) and row invariance.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_prefill_pinned_fp8_swiglu(
+        &self,
+        gate: &DevBuf,
+        up: &DevBuf,
+        y: &mut DevBuf,
+        m: usize,
+        dtype: Dtype,
+        scratch: &mut DevBuf,
+        st: &Stream,
+    ) -> Result<(), CudaError> {
+        if m == 0 || gate.bytes() < m * self.k * 2 || up.bytes() < m * self.k * 2 {
+            return Err(INVALID);
+        }
+        self.check_io(gate, y, m, dtype, dtype)?;
+        if scratch.bytes() < prefill_fp8_scratch_bytes(m, self.k, self.n) {
+            return Err(INVALID);
+        }
+        #[cfg(not(gb_no_cuda))]
+        unsafe {
+            CudaError::check(ffi::gb_exl3_prefill_pinned_fp8_swiglu(
+                gate.ptr(),
+                up.ptr(),
+                self.trellis.ptr(),
+                self.suh.ptr(),
+                self.svh.ptr(),
+                self.bias_ptr(),
+                y.ptr(),
+                dtype as i32,
+                m as i32,
+                self.k as i32,
+                self.n as i32,
+                self.k2 as i32,
+                codebook_code(self.codebook),
+                scratch.ptr(),
+                scratch.bytes(),
+                st.raw(),
+            ))
+        }
+        #[cfg(gb_no_cuda)]
+        {
+            let _ = (gate, up, scratch, st);
             Err(CudaError(-1))
         }
     }

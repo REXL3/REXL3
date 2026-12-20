@@ -202,7 +202,10 @@ impl DraftPlans {
             return Self::default();
         }
         let at = |i: usize| shapes.get(i).and_then(|&(k, n)| draft_plan(k, n, sm_count));
-        Self { q: at(0), kv: at(1), o: at(2), gate_up: at(3), down: at(4), fc: at(5) }
+        // Muse-Glimmer's `mlp.gate_proj` + `mlp.up_proj` pair runs the in-kernel `ZM = 0` finish (`sk == 1`) on both
+        // device classes: `(1, 8)` on the 48-SM GB10 (Blackwell `wk = 8` grouped kernel), `(1, 4)` on the wide GPU.
+        let gate_up = shapes.get(3).map(|_| DraftPlan { sk: 1, wk: if sm_count < OCCUPANCY_MIN_SM { 8 } else { 4 } });
+        Self { q: at(0), kv: at(1), o: at(2), gate_up, down: at(4), fc: at(5) }
     }
 
     /// The workspace bytes the plans need for `m` rows (0 when no plan is taken), under the same shape order.
@@ -542,6 +545,13 @@ impl ConvPair {
             ConvProj::F16(b) => v.push((format!("{name}.proj"), b)),
         }
     }
+}
+
+/// Whether the E4M3 prefill arm ([`Exl3Weights::forward_prefill_pinned_fp8`]) accepts a `k x n` layer at `rows` rows on a
+/// device where `fp8_ok` says the arm exists (`prefill_fp8_ok`): the row count reaches the arm's threshold (`512`), the
+/// shape is 128-aligned, and `k` fits the kernel's shared-memory row cap (`MAX_FP8_K`).
+fn fp8_prefill_shape_ok(rows: usize, k: usize, n: usize, fp8_ok: bool, fp8_min: usize) -> bool {
+    fp8_ok && rows >= fp8_min && k % 128 == 0 && n % 128 == 0 && k <= gb_cuda::exl3_linear::MAX_FP8_K
 }
 
 /// One projection of the draft: an EXL3 group, an in-memory FP8 E4M3 weight quantised from a published bf16 draft,
@@ -1270,6 +1280,10 @@ impl Draft {
         } else {
             Vec::new()
         };
+        let fp8_prefill = (
+            geom == DraftGeom::MUSE_GLIMMER && gb_cuda::exl3_linear::prefill_fp8_ok(),
+            gb_cuda::exl3_linear::prefill_fp8_min_rows(),
+        );
         let max_seqs = slots.clamp(1, MAX_DRAFT_SEQS.min(128 / block));
         let (nb, nd) = (max_seqs * block, max_seqs * (block - 1));
         // the head's logits rows: `vocab` wide, or the head's own width when the geometry says it is stored wider
@@ -1302,7 +1316,19 @@ impl Draft {
             .max(plans.workspace_bytes(nb, &shapes))
             .max(linear_workspace_bytes(nd, hidden, head_w, head_bits))
             .max(batch_pair_ws);
-        let pws_bytes = shapes.iter().map(|&(k, n)| prefill_scratch_bytes(max_ctx_rows, k, n)).max().unwrap_or(0);
+        // prefill scratch: the FP16 pinned arm for every shape, plus the E4M3 arm's scratch for Muse-Glimmer's `fc` when
+        // that arm accepts its shape (the FP8 arm never uses the FP16 scratch, but other projections still do).
+        let pws_bytes = shapes
+            .iter()
+            .map(|&(k, n)| {
+                let mut b = prefill_scratch_bytes(max_ctx_rows, k, n);
+                if geom == DraftGeom::MUSE_GLIMMER && fp8_prefill_shape_ok(max_ctx_rows, k, n, fp8_prefill.0, fp8_prefill.1) {
+                    b = b.max(gb_cuda::exl3_linear::prefill_fp8_scratch_bytes(max_ctx_rows, k, n));
+                }
+                b
+            })
+            .max()
+            .unwrap_or(0);
         let z = |n: usize| DevBuf::zeroed(n);
         let d = Self {
             geom,
@@ -1635,7 +1661,30 @@ impl Draft {
         if taps.bytes() < n * geom.fc_in() * 2 || positions.bytes() < n * 4 || slots.bytes() < n * 4 {
             return Err(ModelError::Request(format!("absorb_device: buffers shorter than {n} rows")));
         }
-        fc.forward(taps, ctx, n, ws, pws, plans.fc, stream)?;
+        // Muse-Glimmer's `fc` prefill takes the E4M3 tensor-core arm when the device, row count and shape accept it
+        // (the same eligibility as the trunk's `linear_bf16_planned`); every other draft and the narrower `n` calls keep
+        // the FP16 pinned/decode arm it has always run.
+        let fc_fp8 = match fc {
+            DraftLinear::Exl3(w) => {
+                *geom == DraftGeom::MUSE_GLIMMER
+                    && fp8_prefill_shape_ok(
+                        n,
+                        w.k,
+                        w.n,
+                        gb_cuda::exl3_linear::prefill_fp8_ok(),
+                        gb_cuda::exl3_linear::prefill_fp8_min_rows(),
+                    )
+                    && pws.bytes() >= gb_cuda::exl3_linear::prefill_fp8_scratch_bytes(n, w.k, w.n)
+            }
+            _ => false,
+        };
+        if fc_fp8 {
+            if let DraftLinear::Exl3(w) = fc {
+                w.forward_prefill_pinned_fp8(taps, ctx, n, Dtype::BF16, pws, stream)?;
+            }
+        } else {
+            fc.forward(taps, ctx, n, ws, pws, plans.fc, stream)?;
+        }
         unsafe {
             glue::rmsnorm(cp(ctx), cp(hidden_norm), mp(ctx), n, geom.hidden, geom.eps, stream)?;
         }
@@ -3135,6 +3184,34 @@ mod tests {
         let muse_shapes = [(muse.hidden, muse.q_heads * HEAD_DIM), (muse.hidden, muse.kv_heads * HEAD_DIM)];
         let plans = DraftPlans::for_shapes(&muse_shapes, 128, muse);
         assert_eq!(plans.kv, Some(DraftPlan { sk: 26, wk: 4 }));
+        // gate+up (index 3) takes the in-kernel ZM=0 finish (`sk == 1`) on both device classes: (1, 8) on the 48-SM GB10
+        // and (1, 4) on the wide GPU
+        let full_shapes = [
+            (muse.hidden, muse.q_heads * HEAD_DIM),
+            (muse.hidden, muse.kv_heads * HEAD_DIM),
+            (muse.q_heads * HEAD_DIM, muse.hidden),
+            (muse.hidden, muse.intermediate),
+            (muse.intermediate, muse.hidden),
+            (muse.fc_in(), muse.hidden),
+        ];
+        assert_eq!(
+            DraftPlans::for_shapes(&full_shapes, 48, muse).gate_up,
+            Some(DraftPlan { sk: 1, wk: 8 }),
+            "GB10 gate+up runs the wk=8 in-kernel finish"
+        );
+        assert_eq!(
+            DraftPlans::for_shapes(&full_shapes, 128, muse).gate_up,
+            Some(DraftPlan { sk: 1, wk: 4 }),
+            "wide GPU gate+up runs the wk=4 in-kernel finish"
+        );
+        // the FC prefill E4M3 arm's eligibility: rows >= 512, 128-aligned, k within MAX_FP8_K, and the device arm on
+        assert!(fp8_prefill_shape_ok(512, 6656, 6656, true, 512));
+        assert!(!fp8_prefill_shape_ok(511, 6656, 6656, true, 512));
+        assert!(!fp8_prefill_shape_ok(512, 6656, 6656, false, 512));
+        assert!(!fp8_prefill_shape_ok(512, 6656, 6656, true, 513));
+        assert!(!fp8_prefill_shape_ok(512, 6656 + 1, 6656, true, 512));
+        assert!(!fp8_prefill_shape_ok(512, 6656, 6656 + 1, true, 512));
+        assert!(!fp8_prefill_shape_ok(512, gb_cuda::exl3_linear::MAX_FP8_K + 128, 6656, true, 512));
         // its arena prices the 10 conv projection weights (5 layers x 2) at FP8 E4M3 width + E8M0 scale tables
         let mut p = bf16_pack(&muse);
         for e in p.ck.plain.values_mut() {

@@ -46,6 +46,7 @@ use super::alloc::{
 use super::config::{self, MuseGlimmerConfig, DFLASH2_TAP_LAYERS, SLIDING_WINDOW};
 use super::dflash2::{self, MuseGlimmerDflash};
 use super::weights::MuseGlimmerWeights;
+use crate::draft::Picked;
 use crate::error::ModelError;
 use crate::full_row::{HostRows, RowDtype, RowLayout};
 use gb_cuda::exl3_linear::{Dtype, Exl3Weights};
@@ -56,17 +57,30 @@ use gb_cuda::rt::{Block, CudaError, DevBuf, HostStage, Stream};
 use gb_engine::RowOutput;
 use std::collections::HashMap;
 
+// A pass absorbs at most the last `ABSORB_ROWS` rows of a chunk; a chunk cap wider than one absorb would silently leave
+// the draft's context ring short of the rows `chunk_needs_draft_absorb` assumes were absorbed.
+const _: () = assert!(PREFILL_CHUNK_CAP <= dflash2::ABSORB_ROWS);
+
 /// DFlash-2 taps captured per row (`DFLASH2_TAP_LAYERS.len()`).
 pub const TAPS: usize = DFLASH2_TAP_LAYERS.len();
 /// Slots one row batch may carry (`MAX_ROWS`): a verify or combined decode pass reads at most the scratch's rows.
 pub const BATCH_MAX_SLOTS: usize = MAX_ROWS;
+// `forward_pre` runs one-pass NT=1 over 16-row slices (re-reading the weights above 16 rows), so the pre-rotated arms
+// stay at <= 16 rows; rows > 16 take `linear_bf16`'s NT=2..4 single-weight-read path.
+const PRE_ROT_MAX_ROWS: usize = 16;
 /// Most captured decode/verify graphs kept resident before the least recently used is evicted (after the stream drains).
-const MG_GRAPH_LIMIT: usize = 32;
+/// The live `nsys` trace of concurrent `C=2`/`C=4` rounds showed a `32`-entry cache thrashing (`33.3%` eager decode at
+/// `C=2`, `46.8%` at `C=4`) as the active streams' total verify rows ranged across shapes; `128` entries hold every
+/// `C=1..4` row shape x candidate-count variant (and the prefill chunk shapes) without LRU eviction.
+const MG_GRAPH_LIMIT: usize = 128;
 
 /// Everything host-side that a captured trunk pass bakes into its launch arguments: the row count, whether every row
 /// emits, the sampler's candidate count, whether a DFlash-2 draft absorbs inside the region and how many rows it takes.
-/// `token_ids`, `positions`, `slot_ids` and the block tables are device buffers written before the replay, so the same
-/// graph serves every slot, position and token id of its shape.
+/// For decode/verify shapes (`rows <= MAX_ROWS`) with a draft attached, an absorbed pass always takes every row, so
+/// `absorb_n == rows` there (it adds no shape beyond `rows`); keeping `absorb_n` in the key distinguishes a prefill chunk
+/// that absorbs its last `min(rows, ABSORB_ROWS)` rows from one that skips the absorb, and a decode/verify pass from a
+/// same-row prefill pass that skips it. `token_ids`, `positions`, `slot_ids` and the block tables are device buffers
+/// written before the replay, so the same graph serves every slot, position and token id of its shape.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct MgGraphKey {
     rows: usize,
@@ -175,6 +189,16 @@ pub fn row_record(row: &[f32], chosen: i32, k: usize) -> (f32, f32, Vec<u32>, Ve
 /// The `(stride, valid)` of `scratch.logits`: f32 rows `lm_head_width` wide, the first `vocab` columns the vocabulary.
 pub fn logits_row_stride(cfg: &MuseGlimmerConfig) -> (usize, usize) {
     (cfg.lm_head_width(), cfg.vocab)
+}
+
+/// One stream asking [`MuseGlimmerModel::propose_dflash_batch`] for DFlash-2 drafts: its slot, the anchor token (the last
+/// committed token, not yet fed) and the drafts wanted, with the sequence's sampler. The draft position is the slot's
+/// committed `state.seq_lens[slot]`.
+pub struct DflashAsk<'a> {
+    pub slot: usize,
+    pub anchor: u32,
+    pub want: usize,
+    pub sampling: &'a gb_sampling::Sampling,
 }
 
 /// GPU-resident Muse-Glimmer-1.5-30B text model owning the weights, per-slot state, activation scratch and CUDA stream.
@@ -324,6 +348,19 @@ impl MuseGlimmerModel {
         candidates: usize,
         all_rows: bool,
     ) -> Result<Vec<RowOutput>, CudaError> {
+        self.forward_rows_absorb(rows, candidates, all_rows, true)
+    }
+
+    /// [`Self::forward_rows`] with an explicit `absorb_draft` flag: a DFlash-2 prefill chunk that cannot affect the
+    /// draft's context window (`absorb_draft == false`) skips the draft absorb entirely (same trunk bits; the caller
+    /// guarantees no snapshot or tail row depends on this chunk's tokens).
+    pub fn forward_rows_absorb(
+        &mut self,
+        rows: &[(usize, usize, u32)],
+        candidates: usize,
+        all_rows: bool,
+        absorb_draft: bool,
+    ) -> Result<Vec<RowOutput>, CudaError> {
         let n = rows.len();
         if n == 0 || n > self.piece_cap() {
             return Err(CudaError(1));
@@ -344,19 +381,19 @@ impl MuseGlimmerModel {
             stage.upload(&mut scratch.slot_ids, &slot_i32, stream)?;
         }
         let all_rows = all_rows && n > 1;
-        let pending = self.run_pass(n, all_rows, k_cand);
+        let pending = self.run_pass(n, all_rows, k_cand, absorb_draft);
         // One stream wait covers both the pass and the staged host bytes: `run_pass` only queues the top-k readback (into the
         // pinned block, or nothing when there is none), so `stage.sync` draining the stream makes the bytes readable and frees
         // the stage in the same synchronisation (also on error, so the next call starts clean).
         let synced = self.stage.sync(&self.stream);
         let outputs = pending.and_then(|p| self.finish_pass(p))?;
         synced?;
-        // the pass's rows wrote the draft's context: record how far each slot's context ring is valid
-        if self.dflash.is_some() {
+        // the pass's rows wrote the draft's context: record how far each slot's context ring is valid (only when the absorb
+        // actually ran; a skipped early chunk leaves the ring as it was, and a later absorbed chunk jumps the ring forward)
+        if self.dflash.is_some() && absorb_draft {
             for &(slot, pos, _) in rows {
-                if pos <= self.state.dflash_absorbed[slot] && pos + 1 > self.state.dflash_absorbed[slot] {
-                    self.state.dflash_absorbed[slot] = pos + 1;
-                }
+                let abs = &mut self.state.dflash_absorbed[slot];
+                *abs = (*abs).max(pos + 1);
             }
         }
         // how many rows each slot of this batch ran (for the commit bookkeeping of a restarted sequence)
@@ -374,9 +411,9 @@ impl MuseGlimmerModel {
     /// chunks run eagerly.
     /// Queues the top-k host readback (into the pinned block when there is one) but does not wait for the stream: the caller
     /// synchronises once and calls [`Self::finish_pass`] for the output rows.
-    fn run_pass(&mut self, rows: usize, all_rows: bool, k_cand: usize) -> Result<PendingPass, CudaError> {
+    fn run_pass(&mut self, rows: usize, all_rows: bool, k_cand: usize, absorb_draft: bool) -> Result<PendingPass, CudaError> {
         let has_dflash = self.dflash.is_some();
-        let absorb_n = if has_dflash { rows.min(dflash2::ABSORB_ROWS) } else { 0 };
+        let absorb_n = if has_dflash && absorb_draft { rows.min(dflash2::ABSORB_ROWS) } else { 0 };
         let key = MgGraphKey { rows, all_rows, k_cand, has_dflash, absorb_n };
         // Prefill graph slots for every power-of-two FP8 chunk (`512`, `1024`, `2048`) up to `piece_cap()`, plus the full
         // fixed-size prefill chunk (`rows == piece_cap()`, e.g. 2048), in addition to decode/verify shapes: on WSL2/WDDM
@@ -386,7 +423,7 @@ impl MuseGlimmerModel {
         let eligible = self.graphs_on && (rows <= MAX_ROWS || graphed_prefill) && self.graph_cap.is_some();
         let ran = if !eligible {
             self.graph_counters.eager_windows += 1;
-            self.run_region(rows, all_rows, k_cand)
+            self.run_region(rows, all_rows, k_cand, absorb_draft)
         } else {
             let action = match self.graphs.get(&key) {
                 Some(MgGraphSlot::Ready(_)) => MgAction::Replay,
@@ -398,11 +435,11 @@ impl MuseGlimmerModel {
                 MgAction::Warmup => {
                     self.graphs.insert(key, MgGraphSlot::Seen);
                     self.graph_counters.eager_windows += 1;
-                    self.run_region(rows, all_rows, k_cand)
+                    self.run_region(rows, all_rows, k_cand, absorb_draft)
                 }
                 MgAction::Eager => {
                     self.graph_counters.eager_windows += 1;
-                    self.run_region(rows, all_rows, k_cand)
+                    self.run_region(rows, all_rows, k_cand, absorb_draft)
                 }
                 MgAction::Replay => {
                     self.graph_counters.replays += 1;
@@ -416,7 +453,7 @@ impl MuseGlimmerModel {
                         _ => Err(CudaError(1)),
                     }
                 }
-                MgAction::Capture => self.capture_one(key, rows, all_rows, k_cand),
+                MgAction::Capture => self.capture_one(key, rows, all_rows, k_cand, absorb_draft),
             }
         };
         ran?;
@@ -477,10 +514,17 @@ impl MuseGlimmerModel {
     /// Capture a shape's launches on the capture stream, then launch the graph on the model's stream. A sticky device
     /// fault (or a fatal launch while capturing) is returned; any other refusal marks the shape eager, logs it and runs the
     /// same region eagerly on the model's stream.
-    fn capture_one(&mut self, key: MgGraphKey, rows: usize, all_rows: bool, k_cand: usize) -> Result<(), CudaError> {
+    fn capture_one(
+        &mut self,
+        key: MgGraphKey,
+        rows: usize,
+        all_rows: bool,
+        k_cand: usize,
+        absorb_draft: bool,
+    ) -> Result<(), CudaError> {
         self.make_graph_room()?;
         let t = std::time::Instant::now();
-        match self.capture_region(rows, all_rows, k_cand) {
+        match self.capture_region(rows, all_rows, k_cand, absorb_draft) {
             Ok(g) => {
                 self.graph_counters.captures += 1;
                 self.graph_counters.capture_ms += t.elapsed().as_secs_f64() * 1e3;
@@ -510,21 +554,27 @@ impl MuseGlimmerModel {
                 self.graph_counters.capture_failures += 1;
                 self.graphs.insert(key, MgGraphSlot::Eager);
                 self.graph_counters.eager_windows += 1;
-                self.run_region(rows, all_rows, k_cand)
+                self.run_region(rows, all_rows, k_cand, absorb_draft)
             }
         }
     }
 
     /// Record the region on the capture stream (the executor's `stream` and the capture stream trade places, as in the Qwen
     /// window graphs); on `Err` nothing was captured and the streams are restored.
-    fn capture_region(&mut self, rows: usize, all_rows: bool, k_cand: usize) -> Result<Graph, CaptureError<CudaError>> {
+    fn capture_region(
+        &mut self,
+        rows: usize,
+        all_rows: bool,
+        k_cand: usize,
+        absorb_draft: bool,
+    ) -> Result<Graph, CaptureError<CudaError>> {
         let Some(mut cap) = self.graph_cap.take() else {
             return Err(CaptureError::Refused(CudaError(-1)));
         };
         std::mem::swap(&mut self.stream, &mut cap);
         let out = match Graph::begin(&self.stream) {
             Ok(c) => {
-                let ran = self.run_region(rows, all_rows, k_cand);
+                let ran = self.run_region(rows, all_rows, k_cand, absorb_draft);
                 c.finish(ran)
             }
             Err(e) => Err(CaptureError::Refused(e)),
@@ -555,7 +605,7 @@ impl MuseGlimmerModel {
 
     /// Steps 1-5 of one device pass: every launch only (no host sync, no allocation), so the same body runs eagerly or is
     /// recorded into a CUDA graph. The readback happens in [`Self::run_pass`].
-    fn run_region(&mut self, rows: usize, all_rows: bool, k_cand: usize) -> Result<(), CudaError> {
+    fn run_region(&mut self, rows: usize, all_rows: bool, k_cand: usize, absorb_draft: bool) -> Result<(), CudaError> {
         let Self { cfg, plans, weights, state, scratch: s, dflash, stream: st, .. } = self;
         let h = cfg.hidden;
         let eps = cfg.rms_norm_eps as f32;
@@ -652,6 +702,28 @@ impl MuseGlimmerModel {
             // and never overwrites a ring key inside a row's sliding window. A global layer writes every row once (no ring)
             // and attends in one call when the split scratch holds all rows, else in `attn_part_rows` slices, with `max_pos`
             // bounded by the slot's `max_ctx - 1` (constant, so graph-safe) to trim idle slices off the split grid.
+            // Decode/verify o_proj on a pre-rotated input: attention writes the fp16 rotate-in of its gated output
+            // straight into the EXL3 workspace's first bytes (`attn_decode_rot_in` = the split pass + the fused
+            // `attn_reduce_rot_in` kernel), and `forward_pre` runs `o_proj` on that workspace with the plan
+            // `linear_bf16_planned` would use, so no bf16 attention output and no separate rotate-in launch.
+            let o_proj = &lw.attn.o_proj;
+            let o_plan = plans.o_proj_plan(o_proj.bits);
+            let o_pre = if rows <= PRE_ROT_MAX_ROWS
+                && o_proj.k2() % 2 == 0
+                && o_proj.k == q_dim
+                && o_proj.suh().bytes() >= cfg.heads * cfg.head_dim * 2
+            {
+                let sk = if (o_plan.0, o_plan.1) == (0, 0) { o_proj.plan().map_or(0, |p| p.0) } else { o_plan.0 };
+                let need =
+                    if sk > 0 { gb_cuda::exl3_split::forward_pre_workspace_bytes(rows, o_proj.k, o_proj.n, sk) } else { 0 };
+                if need > 0 && need <= s.exl3_ws.bytes() {
+                    Some(o_plan)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let idx = if is_swa {
                 let x = si;
                 si += 1;
@@ -670,7 +742,6 @@ impl MuseGlimmerModel {
                     let pos_s = s.positions.subview(r0 * 4, n * 4);
                     let q_in_s = s.attn_out.subview(r0 * q_dim * 2, n * q_dim * 2);
                     let gate_s = s.gate.subview(r0 * q_dim * 2, n * q_dim * 2);
-                    let mut q_out_s = s.q.subview(r0 * q_dim * 2, n * q_dim * 2);
                     mg::kv_write(
                         &k_s,
                         &v_s,
@@ -686,26 +757,52 @@ impl MuseGlimmerModel {
                         ring,
                         st,
                     )?;
-                    mg::attn_decode(
-                        &q_in_s,
-                        Some(&gate_s),
-                        &slots_s,
-                        &pos_s,
-                        &state.swa_block_table,
-                        &state.swa_k[idx],
-                        &state.swa_v[idx],
-                        &mut s.attn_part,
-                        &mut q_out_s,
-                        n,
-                        cfg.heads,
-                        cfg.kv_heads,
-                        win,
-                        ring,
-                        fmt,
-                        state.max_pages,
-                        cfg.attn_scale(),
-                        st,
-                    )?;
+                    if o_pre.is_some() {
+                        let mut xh_s = s.exl3_ws.subview(r0 * q_dim * 2, n * q_dim * 2);
+                        mg::attn_decode_rot_in(
+                            &q_in_s,
+                            Some(&gate_s),
+                            o_proj.suh(),
+                            &slots_s,
+                            &pos_s,
+                            &state.swa_block_table,
+                            &state.swa_k[idx],
+                            &state.swa_v[idx],
+                            &mut s.attn_part,
+                            &mut xh_s,
+                            n,
+                            cfg.heads,
+                            cfg.kv_heads,
+                            win,
+                            ring,
+                            fmt,
+                            state.max_pages,
+                            cfg.attn_scale(),
+                            st,
+                        )?;
+                    } else {
+                        let mut q_out_s = s.q.subview(r0 * q_dim * 2, n * q_dim * 2);
+                        mg::attn_decode(
+                            &q_in_s,
+                            Some(&gate_s),
+                            &slots_s,
+                            &pos_s,
+                            &state.swa_block_table,
+                            &state.swa_k[idx],
+                            &state.swa_v[idx],
+                            &mut s.attn_part,
+                            &mut q_out_s,
+                            n,
+                            cfg.heads,
+                            cfg.kv_heads,
+                            win,
+                            ring,
+                            fmt,
+                            state.max_pages,
+                            cfg.attn_scale(),
+                            st,
+                        )?;
+                    }
                 }
             } else {
                 {
@@ -734,34 +831,63 @@ impl MuseGlimmerModel {
                     let pos_s = s.positions.subview(r0 * 4, n * 4);
                     let q_in_s = s.attn_out.subview(r0 * q_dim * 2, n * q_dim * 2);
                     let gate_s = s.gate.subview(r0 * q_dim * 2, n * q_dim * 2);
-                    let mut q_out_s = s.q.subview(r0 * q_dim * 2, n * q_dim * 2);
-                    mg::attn_decode_bounded(
-                        &q_in_s,
-                        Some(&gate_s),
-                        &slots_s,
-                        &pos_s,
-                        &state.global_block_table,
-                        &state.global_k[idx],
-                        &state.global_v[idx],
-                        &mut s.attn_part,
-                        &mut q_out_s,
-                        n,
-                        cfg.heads,
-                        cfg.kv_heads,
-                        win,
-                        ring,
-                        fmt,
-                        state.max_pages,
-                        cfg.attn_scale(),
-                        global_max_pos,
-                        st,
-                    )?;
+                    if o_pre.is_some() {
+                        let mut xh_s = s.exl3_ws.subview(r0 * q_dim * 2, n * q_dim * 2);
+                        mg::attn_decode_rot_in(
+                            &q_in_s,
+                            Some(&gate_s),
+                            o_proj.suh(),
+                            &slots_s,
+                            &pos_s,
+                            &state.global_block_table,
+                            &state.global_k[idx],
+                            &state.global_v[idx],
+                            &mut s.attn_part,
+                            &mut xh_s,
+                            n,
+                            cfg.heads,
+                            cfg.kv_heads,
+                            win,
+                            ring,
+                            fmt,
+                            state.max_pages,
+                            cfg.attn_scale(),
+                            st,
+                        )?;
+                    } else {
+                        let mut q_out_s = s.q.subview(r0 * q_dim * 2, n * q_dim * 2);
+                        mg::attn_decode_bounded(
+                            &q_in_s,
+                            Some(&gate_s),
+                            &slots_s,
+                            &pos_s,
+                            &state.global_block_table,
+                            &state.global_k[idx],
+                            &state.global_v[idx],
+                            &mut s.attn_part,
+                            &mut q_out_s,
+                            n,
+                            cfg.heads,
+                            cfg.kv_heads,
+                            win,
+                            ring,
+                            fmt,
+                            state.max_pages,
+                            cfg.attn_scale(),
+                            global_max_pos,
+                            st,
+                        )?;
+                    }
                 }
             }
 
-            // 2d. o_proj -> fused post_attention_layernorm + residual add + pre_feedforward_layernorm.
-            let o_plan = plans.o_proj_plan(lw.attn.o_proj.bits);
-            linear_bf16_planned(&lw.attn.o_proj, &s.q, &mut s.o_out, rows, Some(o_plan), &mut s.exl3_ws, st)?;
+            // 2d. o_proj -> fused post_attention_layernorm + residual add + pre_feedforward_layernorm. The decode/verify
+            // path consumes the pre-rotated fp16 `xh` attention wrote into the workspace (`forward_pre`, same plan).
+            if let Some((osk, owk)) = o_pre {
+                gb_cuda::exl3_split::forward_pre(&lw.attn.o_proj, &mut s.o_out, rows, Dtype::BF16, osk, owk, &s.exl3_ws, st)?;
+            } else {
+                linear_bf16_planned(&lw.attn.o_proj, &s.q, &mut s.o_out, rows, Some(o_plan), &mut s.exl3_ws, st)?;
+            }
             unsafe {
                 mg::postnorm_add_prenorm(
                     &s.o_out,
@@ -792,11 +918,7 @@ impl MuseGlimmerModel {
                 st,
             )?;
             let down = &lw.mlp.down_proj;
-            let pre_plan = if rows <= gb_cuda::exl3_split::BATCH_MAX_ROWS
-                && down.k2() % 2 == 0
-                && down.k % 128 == 0
-                && cfg.intermediate == down.k
-            {
+            let pre_plan = if rows <= PRE_ROT_MAX_ROWS && down.k2() % 2 == 0 && down.k % 128 == 0 && cfg.intermediate == down.k {
                 match plans.down_plan(down.bits) {
                     (0, 0) => down.plan().ok(),
                     p => Some(p),
@@ -812,6 +934,25 @@ impl MuseGlimmerModel {
                     mg::swiglu_rot_in(&s.mlp_gate, &s.mlp_up, down.suh(), &mut s.exl3_ws, rows, cfg.intermediate, st)?;
                 }
                 gb_cuda::exl3_split::forward_pre(down, &mut s.mlp_down, rows, Dtype::BF16, dsk, dwk, &s.exl3_ws, st)?;
+            } else if gb_cuda::exl3_linear::prefill_fp8_ok()
+                && rows >= gb_cuda::exl3_linear::prefill_fp8_min_rows()
+                && down.k2() % 2 == 0
+                && down.k % 128 == 0
+                && down.n % 128 == 0
+                && down.k <= gb_cuda::exl3_linear::MAX_FP8_K
+                && cfg.intermediate == down.k
+            {
+                // E4M3 prefill: the SwiGLU, the EXL3 input rotation and the E4M3 row quantization fold into one kernel,
+                // so neither the `[rows, intermediate]` bf16 activation nor the rotated fp16 input hits DRAM.
+                down.forward_prefill_pinned_fp8_swiglu(
+                    &s.mlp_gate,
+                    &s.mlp_up,
+                    &mut s.mlp_down,
+                    rows,
+                    Dtype::BF16,
+                    &mut s.exl3_ws,
+                    st,
+                )?;
             } else {
                 unsafe {
                     glue::swiglu(s.mlp_gate.ptr(), s.mlp_up.ptr(), s.mlp_act.ptr(), rows * cfg.intermediate, st)?;
@@ -903,18 +1044,22 @@ impl MuseGlimmerModel {
             st,
         )?;
 
-        // The draft's context K/V of this pass's last rows (their taps are all in `tap_hiddens` now).
-        if let Some(d) = dflash.as_mut() {
-            let n = rows.min(dflash2::ABSORB_ROWS);
-            let r0 = rows - n;
-            let tap_row = TAPS * h * 2;
-            let taps = s.tap_hiddens.subview(r0 * tap_row, n * tap_row);
-            let pos = s.positions.subview(r0 * 4, n * 4);
-            let slots = s.slot_ids.subview(r0 * 4, n * 4);
-            d.draft.absorb_device(&taps, &pos, &slots, n, st).map_err(|e| {
-                eprintln!("muse_glimmer: DFlash2 absorb of {n} rows: {e}");
-                CudaError(1)
-            })?;
+        // The draft's context K/V of this pass's last rows (their taps are all in `tap_hiddens` now). A prefill chunk that
+        // cannot lie in the draft's 2,048-token window (and ends at no snapshot point) skips the absorb: `absorb_draft ==
+        // false`, so the same trunk bits with none of the draft's fc/k/v cost.
+        if absorb_draft {
+            if let Some(d) = dflash.as_mut() {
+                let n = rows.min(dflash2::ABSORB_ROWS);
+                let r0 = rows - n;
+                let tap_row = TAPS * h * 2;
+                let taps = s.tap_hiddens.subview(r0 * tap_row, n * tap_row);
+                let pos = s.positions.subview(r0 * 4, n * 4);
+                let slots = s.slot_ids.subview(r0 * 4, n * 4);
+                d.draft.absorb_device(&taps, &pos, &slots, n, st).map_err(|e| {
+                    eprintln!("muse_glimmer: DFlash2 absorb of {n} rows: {e}");
+                    CudaError(1)
+                })?;
+            }
         }
         Ok(())
     }
@@ -965,6 +1110,22 @@ impl MuseGlimmerModel {
         self.host_rows.forget(slot);
     }
 
+    /// Whether `slot` may draft for a stream whose context ends at `slot`'s committed length (`seq_lens[slot]`): the draft
+    /// is attached, the slot is valid, and the draft ring has absorbed at least that much context (`dflash_absorbed >=
+    /// seq_lens`). A stream whose ring lags its committed context is left to its own drafter.
+    pub fn dflash_ready(&self, slot: usize) -> bool {
+        if self.dflash.is_none() || slot >= self.state.slots {
+            return false;
+        }
+        self.state.dflash_absorbed[slot] >= self.state.seq_lens[slot]
+    }
+
+    /// The most streams one batched DFlash-2 round drafts (`Draft::max_seqs`: `8` for the 16-row block, fewer when fewer
+    /// slots are allocated). Batched callers chunk asks by this.
+    pub fn dflash_max_seqs(&self) -> usize {
+        self.dflash.as_ref().map_or(1, |d| d.draft.max_seqs.max(1))
+    }
+
     /// Draft up to `max_drafts` tokens for `slot` with the DFlash-2 draft, after `last_token` at position `seq_len` (the slot's
     /// committed length). Refused (`None`) without a draft or when the draft's ring does not hold the slot's committed context.
     pub fn propose_dflash(
@@ -977,23 +1138,51 @@ impl MuseGlimmerModel {
         if slot >= self.state.slots || max_drafts == 0 {
             return Ok(None);
         }
-        let ctx_len = self.state.seq_lens[slot];
-        let Some(d) = self.dflash.as_mut() else { return Ok(None) };
-        if self.state.dflash_absorbed[slot] < ctx_len {
-            return Ok(None);
+        let ask = DflashAsk { slot, anchor: last_token, want: max_drafts, sampling };
+        let mut out = self.propose_dflash_batch(&[ask])?;
+        Ok(out.pop().flatten().map(|p| p.tokens))
+    }
+
+    /// Draft for every eligible stream of `asks` in one batched DFlash-2 round per `Draft::max_seqs` slice (one
+    /// `Draft::propose_batch_scored` call for all streams in the slice, sharing every read of the draft's layers, head and
+    /// selector). Returns one entry per ask in request order: `None` for an invalid slot, zero `want`, or a stream whose
+    /// draft ring does not cover its committed context (`dflash_absorbed < seq_lens`); eligible streams are batched
+    /// together. Each eligible stream keeps its exact `slot`, `anchor`, `p = seq_lens[slot]`, `want`, sampler and adaptive
+    /// vocabulary coverage, so its picks are bit-identical to drafting it alone; a draft only decides how many rows a
+    /// verify window carries.
+    pub fn propose_dflash_batch(&mut self, asks: &[DflashAsk<'_>]) -> Result<Vec<Option<Picked>>, ModelError> {
+        let n = asks.len();
+        let mut out: Vec<Option<Picked>> = vec![None; n];
+        if self.dflash.is_none() {
+            return Ok(out);
         }
-        let toks = d.propose(
-            &self.cfg,
-            &self.weights.embed,
-            &self.weights.lm_head,
-            slot,
-            ctx_len,
-            last_token,
-            max_drafts,
-            sampling,
-            &self.stream,
-        )?;
-        Ok(Some(toks))
+        let eligible: Vec<usize> = (0..n).filter(|&i| asks[i].want > 0 && self.dflash_ready(asks[i].slot)).collect();
+        if eligible.is_empty() {
+            return Ok(out);
+        }
+        let max_seqs = self.dflash_max_seqs();
+        for chunk in eligible.chunks(max_seqs) {
+            let reqs: Vec<dflash2::DraftAsk<'_>> = chunk
+                .iter()
+                .map(|&i| {
+                    let a = &asks[i];
+                    dflash2::DraftAsk {
+                        slot: a.slot,
+                        p: self.state.seq_lens[a.slot],
+                        anchor: a.anchor,
+                        want: a.want,
+                        sampling: a.sampling,
+                    }
+                })
+                .collect();
+            let Self { cfg, weights, dflash, stream, .. } = self;
+            let d = dflash.as_mut().expect("checked above");
+            let picked = d.propose_batch(cfg, &weights.embed, &weights.lm_head, &reqs, stream)?;
+            for (&i, p) in chunk.iter().zip(picked) {
+                out[i] = Some(p);
+            }
+        }
+        Ok(out)
     }
 
     pub fn quiesce(&mut self) -> Result<(), CudaError> {
@@ -1180,6 +1369,21 @@ mod tests {
         // k larger than the row is clamped
         let (_, _, ids, _) = row_record(&row[..2], 1, 8);
         assert_eq!(ids.len(), 2);
+    }
+
+    #[test]
+    fn the_graph_cache_holds_every_concurrent_decode_shape_without_eviction() {
+        assert_eq!(MG_GRAPH_LIMIT, 128);
+        // A decode/verify pass over at most MAX_ROWS rows with a draft absorbs every row (absorb_n == rows is redundant
+        // with rows), while a prefill chunk that skips the absorb keeps absorb_n == 0 and a different key.
+        let decode = MgGraphKey { rows: 48, all_rows: true, k_cand: 16, has_dflash: true, absorb_n: 48 };
+        let prefill_skipped = MgGraphKey { rows: 48, all_rows: false, k_cand: 1, has_dflash: true, absorb_n: 0 };
+        assert_ne!(decode, prefill_skipped);
+        // Every total-row shape a C=1..4 round can produce (1..=64 rows at k <= 15) fits alongside the graph cache's
+        // other shapes well inside the limit.
+        let rows: std::collections::BTreeSet<usize> = (1..=4usize).flat_map(|c| c..=c * (1 + 15)).collect();
+        assert_eq!(rows.len(), 64);
+        assert!(rows.len() < MG_GRAPH_LIMIT, "{} decode row shapes fit in {MG_GRAPH_LIMIT}", rows.len());
     }
 
     #[test]

@@ -289,17 +289,18 @@ record layout, the ring and the arithmetic order are Muse's own.
 
 ## Verification and measurements (`sm_121`, GB10)
 
-Verified on an `sm_121` GB10 host (`nvcc 13.0`, `rustc 1.89.0`, `REXL3_CUDA_ARCH=sm_121`) with the public packs
-`vcruz305/Muse-Glimmer-1.5-30B-SAGE-REXL3-4.38bpw` (`4.38 bpw` EXL3 target, `16.28 GiB`) and
+Verified on an `sm_121` GB10 host (`nvcc 13.0`, `rustc 1.89.0`, `REXL3_CUDA_ARCH=sm_121`, `pdl_mask=7`) with the public
+packs `vcruz305/Muse-Glimmer-1.5-30B-SAGE-REXL3-4.38bpw` (`4.38 bpw` EXL3 target, `16.28 GiB`) and
 `vcruz305/Muse-Glimmer-1.5-30B-DFlash2-SAGE-REXL3-4.00bpw` (`4.00 bpw` EXL3 `DFlash2DraftModel`, `1.62 GiB`,
 `block_size = 16`, taps `[1, 13, 25, 37, 49]`), with the measured `233.37 GB/s` cold-DRAM floor:
 
-- **Kernel exactness:** `cargo test --release --locked -p gb-cuda --test muse_glimmer_exact` — **12/12 exact GPU
-  differential tests passed**, covering BF16 and Q4 KV writes, SWA-2048 ring wraparound, global multi-chunk merge, fused
-  sigmoid gate, tensor-core 32Q/2KV row invariance across multiple slots/ring/pages, `scale_softcap` tail masking and NaN
-  propagation, decode == prefill parity, and the fused `postnorm_add_prenorm` and `swiglu_rot_in` bit-identity tests.
-- **Draft `dflash2` GPU tests:** `cargo test --release --locked -p gb-cuda --test dflash2` — **3/3 passed** with
-  `cos = 1.000000` against the fp32 reference, including the Hadamard-space packed Q4/Q3 `lm_head` GEMM and row invariance.
+- **GPU verification (Wave-3):** `sm_121` (`nvcc 13.0.88`): `muse_glimmer_exact` **15/15**, `exl3_split` **17/17**,
+  `dflash2` **5/5**, and **0 register spills** across `muse_glimmer.cu` and `dflash2.cu`; `sm_89` (`nvcc 12.8.93`): clean
+  release compile of `rexl3-serve` and all three CUDA test binaries. `muse_glimmer_exact` covers BF16 and Q4 KV writes,
+  SWA-2048 ring wraparound, global multi-chunk
+  merge, fused sigmoid gate, tensor-core 32Q/2KV row invariance across multiple slots/ring/pages, `scale_softcap` tail
+  masking and NaN propagation, decode == prefill parity, and the fused `postnorm_add_prenorm` and `swiglu_rot_in`
+  bit-identity tests.
 - **Tensor-Core `mg_attn_split_k` (`mma.sync.m16n8k16` BF16+Q4, 32Q/2KV, 4-row row-invariant, 0 register spills):**
   measured legacy -> tensor-core latency:
   - 200-token context: **`59.4 -> 16.2 us`**
@@ -323,9 +324,9 @@ Verified on an `sm_121` GB10 host (`nvcc 13.0`, `rustc 1.89.0`, `REXL3_CUDA_ARCH
     (`forward_prefill_pinned_fp8`); upstream raw `embed_tokens` + `unary_scale = 1.0` DFlash-2 parity fix.
 - **Final Wave-6b measured GB10 speculative decode (`4.38 bpw` EXL3 target + `4.00 bpw` DFlash-2, `temp = 0`, bit-exact
   greedy parity verified):**
-  - **Steady-state 15-row round: `85.21 ms/round`** (`73.89 ms` trunk + `11.32 ms` draft, 100% graphed) = **`85.7%`** of the
-    **`73.06 ms`** cold-DRAM weight-read floor; down **`-16.9 ms/r`** from `102.10 ms` at Wave 0 while verifying **`2.1x`**
-    more rows.
+  - **Steady-state 15-row round: `85.21 ms/round`** (`73.89 ms` trunk + `11.32 ms` draft, 100% graphed) = **`85.0%`** of the
+    **`72.44 ms`** true cold-DRAM weight floor (`63.38 ms` trunk + `9.06 ms` draft, excluding the non-scanned
+    `embed_tokens` table); down **`-16.9 ms/r`** from `102.10 ms` at Wave 0 while verifying **`2.1x`** more rows.
   - **Prose (`B+tree`):** `43.67 tok/s` e2e (`45.72 tok/s` node-traced `nsys`, `~51.8 tok/s` pure decode, `3.98-4.41 tok/r`).
   - **CodeEdit (`320 tok`):** `69.29 tok/s` e2e (`6.51 tok/r`).
   - **Math (`180 tok`):** `90.53 tok/s` e2e (`8.95 tok/r`, `~99 tok/s` pure decode).
@@ -333,9 +334,30 @@ Verified on an `sm_121` GB10 host (`nvcc 13.0`, `rustc 1.89.0`, `REXL3_CUDA_ARCH
   - **JSON (`320 tok`):** `62.55 tok/s` e2e (`5.60 tok/r`).
   - **ToolCall (`tools` schema, `260 tok`):** `88.65 tok/s` e2e including a `774`-tok prefill (**`11.26 tok/r`, `132.1 tok/s`
     pure decode**).
-- **`262K` `q4` global KV** (`18.90 GiB` resident, fits a 24 GB GPU): Math **`72.93 tok/s`** (`7.72 tok/r`); Python code
-  **`35.77 tok/s`** (`3.31 tok/r`); B+tree **`32.47 tok/s`** (`3.06 tok/r`); a `2,310`-token prompt (past the `2,048`-token
-  window, so the SWA ring wraps) ran **`4.39-5.64 tok/r`**.
+- **Wave-3 measured GB10 speculative decode (`METAMUSIL-1.5` `4.38 bpw` + `DFlash-2` `4.00 bpw`, `q4` KV, `262K` context,
+  `pdl_mask=7`):**
+  - **Single-stream short decode (`t=0`, bit-exact greedy parity):** **`82.28-83.52 ms/round`** (down **`-0.93%` to
+    `-1.31%`** vs `83.05-84.51 ms/r`): B+tree **`41.51 tok/s`**, Math **`66.64 tok/s`**, Python **`35.57 tok/s`**,
+    ToolCall **`104.33 tok/s`**; sampled (`t=1.0`, `top_p=0.95`, `top_k=64`, `seed=1`): Math **`55.52 tok/s`**,
+    Python **`47.63 tok/s`**.
+  - **Long-context `q4` KV decode:** `32K` **`89.03 ms/r`** (`-3.05%` vs `91.84 ms/r`), `64K` **`93.94 ms/r`**.
+  - **Cold prefill (`q4` KV, fused `rotate_in_quant_e4m3` + `swiglu_rot_in_quant_e4m3` + adaptive 4/8/16-row shared-KV
+    TC attention + tail-2048 draft absorb skip):** `2K` **`1,081 tok/s`** (`+7.2%`), `8K` **`1,366 tok/s`**
+    (`+10.5%`, `6.63s -> 6.00s`), `32K` **`1,227 tok/s`** (`+13.5%`, `30.29s -> 26.69s`), `64K` **`1,073 tok/s`**
+    (`+17.1%`, `71.56s -> 61.09s`), `128K` **`894 tok/s`**.
+- **Wave-3 + Multi-Stream Concurrency V3 (`--slots 4 --max-model-len 262144 --kv-dtype q4`, batched `draft_batch` +
+  `qhead_gemm_kernel<BITS, RT=1/2/4>` + `BATCH_MAX_ROWS=64` grouped `NT=2..4` + `PRE_ROT_MAX_ROWS=16` +
+  `MG_GRAPH_LIMIT=128`):**
+  - **Greedy (`t=0`, 4 prompts, 4/4 bit-exact parity vs `C=1`, `0` trunk evictions, `0` step errors):**
+    - `C = 2`: **`69.06 -> 73.48 tok/s`** aggregate (`+6.4%`, `43.54 tok/s`/stream mean, `90.50 ms/r` = `10.94` draft /
+      `79.56` verify vs `103.32 ms/r` before).
+    - `C = 4`: **`94.32 -> 129.12 tok/s`** aggregate (**`+36.9%`**, `35.74 tok/s`/stream mean, `110.28 ms/r` = `14.41`
+      draft / `95.87` verify vs `126.10 ms/r` before).
+  - **Sampled (`t=1.0`, `top_p=0.95`, `top_k=64`, `seed=1`):**
+    - `C = 2`: **`71.02 -> 81.45 tok/s`** aggregate (**`+14.7%`**, `51.00 tok/s`/stream mean, `89.98 ms/r` = `11.26`
+      draft / `78.72` verify vs `104.47 ms/r` before).
+    - `C = 4`: **`90.90 -> 105.62 tok/s`** aggregate (**`+16.2%`**, `32.26 tok/s`/stream mean, `104.20 ms/r` = `14.30`
+      draft / `89.90` verify vs `133.63 ms/r` before).
 - **Prefix cache:** snapshots copy the global KV pages, the whole 87.75 MiB SWA rings and, with a draft, its context ring;
   cold == warm restore produces bit-exact greedy outputs.
 

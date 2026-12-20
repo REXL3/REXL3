@@ -17,14 +17,14 @@ use super::alloc::{KvMode, State, MAX_ROWS, PREFILL_CHUNK_CAP, SWA_RING_PAGES};
 use super::config::MuseGlimmerConfig;
 use super::dflash2::MuseGlimmerDflash;
 use super::memory::DRAFTER_STATE_BYTES_PER_SLOT;
-use super::model::MuseGlimmerModel;
+use super::model::{DflashAsk, MuseGlimmerModel};
 use gb_cuda::muse_glimmer::{KvFmt, PAGE_TOKENS};
 use gb_cuda::rt::{CudaError, DevBuf, Stream};
 use gb_engine::prefix::{CacheBudget, Captured, PrefixCaps, PrefixHandle};
 use gb_engine::score::{RowRecords, ScoreStep};
 use gb_engine::{
-    Backend, BackendError, CutStep, FullRow, FullRows, GraphTelemetry, ImageSpan, PrefillStep, RowAt, RowLimit, RowOutput,
-    RowRequest, StepBudgetSource,
+    Backend, BackendError, CutStep, FullRow, FullRows, GraphTelemetry, ImageSpan, PrefillStep, Proposal, ProposeRequest, RowAt,
+    RowLimit, RowOutput, RowRequest, StepBudgetSource,
 };
 use gb_sampling::Sampling;
 
@@ -49,6 +49,28 @@ pub fn rollback_plan(rows: usize, keep: usize) -> Result<Rollback, String> {
         return Err(format!("commit keeps {keep} of a {rows}-row round (it must keep 1..={rows})"));
     }
     Ok(if keep == rows { Rollback::Keep } else { Rollback::Truncate(keep) })
+}
+
+/// Check that every request of one `step` batch owns a distinct slot: the backend keeps per-slot round state and commits
+/// each slot at most once a round, so a duplicate slot would silently overwrite `rounds[slot]` and double-commit the
+/// slot's state. Returns the repeated slot on failure without touching any state.
+fn step_slots_distinct(reqs: &[RowRequest]) -> Result<(), usize> {
+    let mut seen = std::collections::BTreeSet::new();
+    for r in reqs {
+        if !seen.insert(r.slot) {
+            return Err(r.slot);
+        }
+    }
+    Ok(())
+}
+
+/// Map the requests of one `draft_batch` call to its device batches: `eligibility[i]` says whether request `i` can draft
+/// this round. Eligible request indices keep request order and are sliced into batches of at most `max_seqs` streams (the
+/// draft's `Draft::max_seqs`); ineligible requests stay `None` in the answer.
+fn draft_batch_chunks(eligibility: &[bool], max_seqs: usize) -> Vec<Vec<usize>> {
+    let max_seqs = max_seqs.max(1);
+    let eligible: Vec<usize> = eligibility.iter().enumerate().filter_map(|(i, &ok)| ok.then_some(i)).collect();
+    eligible.chunks(max_seqs).map(|c| c.to_vec()).collect()
 }
 
 /// Bytes of the KV part of one prefix-cache snapshot slot for prefixes of up to `cap_tokens`: `ceil(cap / 256)` pages of K and
@@ -499,11 +521,13 @@ impl Backend for MuseGlimmerBackend {
         self.rounds[slot] = None;
         let mut pos = start as usize;
         let end_all = start as usize + tokens.len();
+        let has_draft = self.model.has_dflash();
         let mut last = Self::nan_row(candidates);
         for chunk in tokens.chunks(self.prefill_chunk) {
             let is_last = pos + chunk.len() == end_all;
             let rows: Vec<(usize, usize, u32)> = chunk.iter().enumerate().map(|(i, &t)| (slot, pos + i, t)).collect();
-            match self.model.forward_rows(&rows, candidates, false) {
+            let absorb = chunk_needs_draft_absorb(pos, pos + chunk.len(), end_all, has_draft, &[]);
+            match self.model.forward_rows_absorb(&rows, candidates, false, absorb) {
                 Ok(mut rows_out) => {
                     self.model.commit(slot, chunk.len());
                     if is_last {
@@ -545,7 +569,8 @@ impl Backend for MuseGlimmerBackend {
         let chunk = &prompt[done..end];
         let rows: Vec<(usize, usize, u32)> = chunk.iter().enumerate().map(|(i, &t)| (slot, done + i, t)).collect();
         let _ = images;
-        match self.model.forward_rows(&rows, candidates, false) {
+        let absorb = chunk_needs_draft_absorb(done, end, prompt.len(), self.model.has_dflash(), &[]);
+        match self.model.forward_rows_absorb(&rows, candidates, false, absorb) {
             Ok(mut rows_out) => {
                 self.model.commit(slot, chunk.len());
                 let row = if end == prompt.len() { rows_out.pop() } else { None };
@@ -567,6 +592,10 @@ impl Backend for MuseGlimmerBackend {
     /// side by side (each row with its own `slot` and `pos`), else each request runs as its own pass. Every row's bits are
     /// the same either way.
     fn step(&mut self, reqs: &[RowRequest], candidates: usize) -> Vec<Vec<RowOutput>> {
+        if let Err(slot) = step_slots_distinct(reqs) {
+            self.latch(format!("muse_glimmer batched step: slot {slot} appears twice in one batch"), true);
+            return reqs.iter().map(|r| vec![Self::nan_row(candidates); r.tokens.len()]).collect();
+        }
         self.last_slots.clear();
         self.last_slots.extend(reqs.iter().map(|r| r.slot));
         let total: usize = reqs.iter().map(|r| r.tokens.len()).sum();
@@ -661,6 +690,50 @@ impl Backend for MuseGlimmerBackend {
         }
     }
 
+    /// Drafts for every stream of a speculative round in one batched DFlash-2 pass (or one pass per slice of at most
+    /// `Draft::max_seqs` <= 8 eligible streams when a wider round asks). Eligibility is checked per stream: an ask with
+    /// no tokens, `max == 0`, an invalid slot, or a draft ring that does not cover its committed context
+    /// (`dflash_absorbed < seq_lens[slot]`) gets `None` (leaving it to its own drafter) without disturbing the others.
+    /// Every eligible stream passes its exact slot, anchor, `p = seq_lens[slot]`, sampler and adaptive-vocabulary coverage
+    /// inside the batch, so its proposal is bit-identical to the serial `propose` path; the answer is in request order.
+    fn draft_batch(&mut self, reqs: &[ProposeRequest]) -> Vec<Option<Proposal>> {
+        let mut out: Vec<Option<Proposal>> = vec![None; reqs.len()];
+        if !self.model.has_dflash() {
+            return out;
+        }
+        let eligibility: Vec<bool> =
+            reqs.iter().map(|r| !r.tokens.is_empty() && r.max > 0 && self.model.dflash_ready(r.slot)).collect();
+        let max_seqs = self.model.dflash_max_seqs();
+        for chunk in draft_batch_chunks(&eligibility, max_seqs) {
+            let asks: Vec<DflashAsk<'_>> = chunk
+                .iter()
+                .map(|&i| {
+                    let r = &reqs[i];
+                    DflashAsk {
+                        slot: r.slot,
+                        anchor: *r.tokens.last().expect("eligible requests have tokens"),
+                        want: r.max,
+                        sampling: r.sampling,
+                    }
+                })
+                .collect();
+            match self.model.propose_dflash_batch(&asks) {
+                Ok(picked) => {
+                    for (&i, got) in chunk.iter().zip(picked) {
+                        if let Some(p) = got {
+                            out[i] = Some(Proposal { tokens: p.tokens, ..Default::default() });
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.latch(format!("muse_glimmer DFlash2 draft batch of {} stream(s): {e}", chunk.len()), true);
+                    break;
+                }
+            }
+        }
+        out
+    }
+
     // ---- the prefix cache (a region cache; see the module documentation)
 
     fn prefix_store(&self) -> gb_engine::PrefixStore {
@@ -721,6 +794,8 @@ impl Backend for MuseGlimmerBackend {
         self.rounds[slot] = None;
         let end = (done + self.slice_rows()).min(prompt.len());
         let cap = self.prefix.as_ref().map_or(0, |p| p.cap_tokens);
+        let has_draft = self.model.has_dflash();
+        let snap_cuts: Vec<usize> = cuts.iter().copied().filter(|&c| c <= cap).collect();
         let mut stops: Vec<usize> = cuts.iter().copied().filter(|&c| c > done && c <= end).collect();
         stops.sort_unstable();
         stops.dedup();
@@ -733,7 +808,8 @@ impl Backend for MuseGlimmerBackend {
         for stop in stops {
             let seg = &prompt[pos..stop];
             let rows: Vec<(usize, usize, u32)> = seg.iter().enumerate().map(|(i, &t)| (slot, pos + i, t)).collect();
-            match self.model.forward_rows(&rows, candidates, false) {
+            let absorb = chunk_needs_draft_absorb(pos, stop, prompt.len(), has_draft, &snap_cuts);
+            match self.model.forward_rows_absorb(&rows, candidates, false, absorb) {
                 Ok(mut rows_out) => {
                     self.model.commit(slot, seg.len());
                     if stop == prompt.len() {
@@ -790,6 +866,30 @@ mod tests {
         assert!(rollback_plan(8, 9).unwrap_err().contains("keeps 9 of a 8-row round"));
         assert!(rollback_plan(0, 0).is_err());
         assert!(rollback_plan(0, 1).is_err());
+    }
+
+    #[test]
+    fn a_step_batch_refuses_duplicate_slots_before_touching_round_state() {
+        let req = |slot: usize, n: usize| RowRequest { slot, tokens: vec![7; n], first_position: 0 };
+        assert_eq!(step_slots_distinct(&[req(0, 1), req(1, 2), req(2, 1)]), Ok(()));
+        assert_eq!(step_slots_distinct(&[req(0, 1), req(1, 1), req(0, 2)]), Err(0));
+        assert_eq!(step_slots_distinct(&[req(3, 1), req(3, 1)]), Err(3));
+        assert_eq!(step_slots_distinct(&[]), Ok(()));
+    }
+
+    #[test]
+    fn draft_batch_chunks_map_mixed_eligibility_to_ordered_device_batches() {
+        // Eligible indices 0, 2, 3, 6, 7, 8, 9, 10, 11: nine streams chunk as 8 + 1 at max_seqs 8.
+        let eligibility = [true, false, true, true, false, false, true, true, true, true, true, true];
+        assert_eq!(
+            draft_batch_chunks(&eligibility, 8),
+            vec![vec![0, 2, 3, 6, 7, 8, 9, 10], vec![11]],
+            "ineligible indices stay None while eligible streams keep request order and chunk at max_seqs"
+        );
+        assert_eq!(draft_batch_chunks(&eligibility, 3), vec![vec![0, 2, 3], vec![6, 7, 8], vec![9, 10, 11]]);
+        assert!(draft_batch_chunks(&[false, false, false], 8).is_empty());
+        assert_eq!(draft_batch_chunks(&[true], 0), vec![vec![0]], "max_seqs is clamped to at least one");
+        assert!(draft_batch_chunks(&[], 8).is_empty());
     }
 
     #[test]
@@ -869,6 +969,78 @@ mod tests {
         }
         assert_eq!(takes, vec![2048, 1939]);
     }
+
+    #[test]
+    fn draft_absorb_is_skipped_on_overwritten_early_chunks_and_kept_on_tail_and_snapshot_chunks() {
+        let window = gb_cuda::dflash2::DraftCtxLayout::WINDOW;
+        assert_eq!(window, 2048);
+        // 8,192-token prompt in 2,048-row chunks, no snapshot cuts: only the last chunk (6,144..8,192) absorbs
+        let prompt = 8192usize;
+        for (start, end) in [(0, 2048), (2048, 4096), (4096, 6144)] {
+            assert!(
+                !chunk_needs_draft_absorb(start, end, prompt, true, &[]),
+                "early chunk {start}..{end} lies outside the draft window and must skip"
+            );
+        }
+        assert!(chunk_needs_draft_absorb(6144, 8192, prompt, true, &[]), "the tail chunk always absorbs");
+        // any chunk overlapping the last 2,048 tokens (even a short tail) absorbs
+        assert!(chunk_needs_draft_absorb(0, 128, 128, true, &[]), "a prompt shorter than the window absorbs it all");
+        assert!(chunk_needs_draft_absorb(6000, 7000, prompt, true, &[]));
+        assert!(chunk_needs_draft_absorb(7168, 8192, prompt, true, &[]));
+        // snapshot point: a cut at 4,096 needs the window [2,048, 4,096) absorbed, earlier chunks still skip
+        let prompt = 16384usize;
+        let cuts = [4096usize];
+        assert!(!chunk_needs_draft_absorb(0, 2048, prompt, true, &cuts), "before the snapshot window");
+        assert!(chunk_needs_draft_absorb(2048, 4096, prompt, true, &cuts), "ends at the snapshot point");
+        // a small chunk ending inside the snapshot's window still absorbs
+        assert!(chunk_needs_draft_absorb(2048, 3072, prompt, true, &[4096]), "inside the snapshot window");
+        assert!(chunk_needs_draft_absorb(3072, 4096, prompt, true, &[4096]));
+        assert!(!chunk_needs_draft_absorb(7168, 12288, prompt, true, &[]), "still before the 16,384 prompt's tail");
+        assert!(chunk_needs_draft_absorb(14336, 16384, prompt, true, &[]), "0-based tail of a 16,384 prompt");
+        // no draft or an empty chunk never absorbs
+        assert!(!chunk_needs_draft_absorb(6144, 8192, 8192, false, &[]));
+        assert!(!chunk_needs_draft_absorb(6144, 6144, 8192, true, &[]));
+    }
+
+    #[test]
+    fn mid_prompt_snapshot_on_a_10000_token_prompt_absorbs_its_window_and_the_tail_only() {
+        let window = gb_cuda::dflash2::DraftCtxLayout::WINDOW;
+        assert_eq!(window, 2048);
+        let prompt = 10_000usize;
+        let cuts = [4096usize];
+        let chunk = 1024usize;
+        let absorb_at = |start: usize| chunk_needs_draft_absorb(start, (start + chunk).min(prompt), prompt, true, &cuts);
+        // chunks [0..2048) lie before the snapshot's [2048..4096) window and skip
+        for start in [0usize, 1024] {
+            assert!(!absorb_at(start), "chunk {start}..{} precedes the snapshot window", start + chunk);
+        }
+        // chunks [2048..3072) and [3072..4096) fill the snapshot's window and both absorb
+        for start in [2048usize, 3072] {
+            assert!(absorb_at(start), "chunk {start}..{} fills the snapshot window", start + chunk);
+        }
+        // chunks [4096..7168) are past the snapshot window and before the tail window [7952..10000) and skip
+        for start in [4096usize, 5120, 6144] {
+            assert!(!absorb_at(start), "chunk {start}..{} lies between snapshot and tail", start + chunk);
+        }
+        // chunks overlapping the tail window [7952..10000) absorb
+        for start in [7168usize, 8192, 9216] {
+            assert!(absorb_at(start), "chunk {start}..{} overlaps the tail window", (start + chunk).min(prompt));
+        }
+    }
+}
+
+/// Whether a prefill chunk spanning absolute positions `start..end` must run the DFlash-2 draft absorb. The draft's
+/// context ring only reads its last [`DraftCtxLayout::WINDOW`](gb_cuda::dflash2::DraftCtxLayout::WINDOW) (`2,048`)
+/// positions, so a chunk must absorb when it lies in the window ending at the prompt's end (`prompt_len`) or at any
+/// prefix-cache snapshot point (`snapshot_points`); every earlier chunk skips the absorb, bit-exactly (the ring entries
+/// it would write lie outside every window any draft round or snapshot ever reads). `has_draft == false` never absorbs.
+pub fn chunk_needs_draft_absorb(start: usize, end: usize, prompt_len: usize, has_draft: bool, snapshot_points: &[usize]) -> bool {
+    if !has_draft || end <= start {
+        return false;
+    }
+    let window = gb_cuda::dflash2::DraftCtxLayout::WINDOW;
+    let need = |c: usize| start < c && end > c.saturating_sub(window);
+    snapshot_points.iter().copied().any(need) || need(prompt_len)
 }
 
 /// Pick one prefill slice's row count from `rem` remaining prompt tokens and `cap`:

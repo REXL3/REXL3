@@ -109,6 +109,7 @@ mod ffi {
             z: *mut c_void,
             workspace: *mut c_void,
             workspace_bytes: usize,
+            frag: i32,
             stream: *mut c_void,
         ) -> i32;
         pub fn gb_exl3_rotate_in_n(
@@ -181,9 +182,17 @@ const INVALID: CudaError = CudaError(1);
 const MAX_DECODE_ROWS: usize = 128;
 /// The most layers one [`forward_batch`] takes (the kernel's parameter space).
 pub const BATCH_MAX_LAYERS: usize = 8;
-/// The most rows one [`forward_batch`] takes: the plain rotation form's domain (above 16 rows the decode kernel reads
-/// `rot_in_frag`'s layout, which the batch does not write).
-pub const BATCH_MAX_ROWS: usize = 16;
+/// The most rows one [`forward_batch`] / [`forward_batch_plan`] / [`forward_pre`] takes: up to 16 rows the decode kernel is
+/// the one-pass (plain rotation) form, 17..=64 rows the two-to-four-pass form (the batch rotates in fragment order; a
+/// pre-rotated plain input runs the one-pass kernel over its 16-row passes).
+pub const BATCH_MAX_ROWS: usize = 64;
+
+/// Whether the grouped multi-pass kernel (`NT = 2..4`) exists for this layer's width: the Mul1 4/5/6-bit instantiations
+/// (the Muse-Glimmer and Inkling-2-Mini decode widths). Other widths above 16 rows run one launch a layer through
+/// `gb_exl3_linear_ex_pre`, which has the full single-layer dispatch.
+fn multi_row_grouped_width(w: &Exl3Weights) -> bool {
+    w.codebook == gb_exl3::Codebook::Mul1 && matches!(w.k2, 8 | 10 | 12)
+}
 
 #[cfg(not(gb_no_cuda))]
 fn codebook_code(cb: gb_exl3::Codebook) -> i32 {
@@ -235,10 +244,11 @@ pub fn batch_workspace_bytes_planned(layers: &[&Exl3Weights], m: usize, sk: usiz
 /// [`forward_batch`] with an explicit decode plan `(sk, wk)` instead of each layer's [`Exl3Weights::plan`]: the same rotation
 /// and finish launches, but the decode kernel runs one launch a layer through `gb_exl3_linear_ex_pre`; when the layers share
 /// one K, width and codebook the decode kernels instead run as ONE grouped launch (`gb_exl3_linear_grouped_plan_pre`) for any
-/// plan: at `sk == 1` it finishes every layer's output in-kernel (no `z` partials and no `rotate_out_sk_n` launch), and at
-/// `sk > 1` it writes every layer's partials for the single `rotate_out_sk_n` finish. A layer's bits are
-/// [`Exl3Weights::forward_planned`]'s at `(sk, wk)`. 1 <= m <= [`BATCH_MAX_ROWS`], integer widths only, one `(sk, wk)` for
-/// every layer. `ws` needs [`batch_workspace_bytes_planned`] bytes. Asynchronous on `st`.
+/// plan (above 16 rows only for the Mul1 4/5/6-bit widths, else one launch a layer): at `sk == 1` it finishes every layer's
+/// output in-kernel (no `z` partials and no `rotate_out_sk_n` launch), and at `sk > 1` it writes every layer's partials for
+/// the single `rotate_out_sk_n` finish. A layer's bits are [`Exl3Weights::forward_planned`]'s at `(sk, wk)`. 1 <= m <=
+/// [`BATCH_MAX_ROWS`], integer widths only, one `(sk, wk)` for every layer. `ws` needs [`batch_workspace_bytes_planned`]
+/// bytes. Asynchronous on `st`.
 #[allow(clippy::too_many_arguments)]
 pub fn forward_batch_plan(
     layers: &[&Exl3Weights],
@@ -271,8 +281,9 @@ pub fn forward_batch_plan(
         return Err(INVALID);
     }
     let xf_bytes = |w: &Exl3Weights| ((m + 15) / 16 * 16 * w.k * 2).div_ceil(256) * 256;
-    // Layers that share one K, width and codebook (m <= BATCH_MAX_ROWS = 16 is already validated, the grouped kernel's
-    // domain): the grouped kernel runs every layer in one launch for any plan. At `sk == 1` it finishes every layer's output
+    // Layers that share one K, width and codebook (m <= BATCH_MAX_ROWS is already validated; above 16 rows the grouped
+    // multi-pass kernels exist for the Mul1 4/5/6-bit widths, else one launch a layer): the grouped kernel runs every
+    // layer in one launch for any plan. At `sk == 1` it finishes every layer's output
     // in-kernel (ZM = 0: no Z partials are written, and no `gb_exl3_rotate_out_sk_n` launch follows the GEMM); at `sk > 1` it
     // writes every layer's partials and the batch finishes them in the one `gb_exl3_rotate_out_sk_n` launch. Otherwise one
     // launch a layer writes its partials and the batch finishes them in one launch.
@@ -283,7 +294,7 @@ pub fn forward_batch_plan(
             && w.k % 128 == 0
             && w.n % 128 == 0
             && (1..=8).contains(&w.bits)
-    });
+    }) && (m <= 16 || multi_row_grouped_width(layers[0]));
     let mut off = 0usize;
     let mut xp: Vec<*const core::ffi::c_void> = Vec::with_capacity(n);
     let mut suhp: Vec<*const core::ffi::c_void> = Vec::with_capacity(n);
@@ -368,6 +379,7 @@ pub fn forward_batch_plan(
                     zp[i],
                     ws.ptr_at(off),
                     bytes,
+                    (m > 16) as i32,
                     st.raw(),
                 ))?;
             }
@@ -399,11 +411,11 @@ pub fn forward_pre_workspace_bytes(m: usize, k: usize, n: usize, sk: usize) -> u
     ex_workspace_bytes(m, k, n, sk, false)
 }
 
-/// Decode path on an input already rotated into `ws`'s first bytes (the plain 1..16-row form that
-/// `muse_glimmer::swiglu_rot_in` or [`forward_batch`]'s rotation writes): `y [m, N]` = the layer on that input with plan
+/// Decode path on an input already rotated into `ws`'s first bytes (the plain 1..=16-row form, or plain row-major above 16
+/// rows where the one-pass kernel loops over its 16-row passes): `y [m, N]` = the layer on that input with plan
 /// `(sk, wk)` (`(0, 0)` = [`Exl3Weights::plan`]), finishing into `y` (`z = null`, so the kernel adds the splits itself).
-/// 1..=16 rows, integer widths only. A layer's bits are [`Exl3Weights::forward_planned`]'s at the same plan. Asynchronous on
-/// `st`; `ws` needs [`forward_pre_workspace_bytes`] bytes.
+/// 1..=[`BATCH_MAX_ROWS`] rows, integer widths only. A layer's bits are [`Exl3Weights::forward_planned`]'s at the same plan.
+/// Asynchronous on `st`; `ws` needs [`forward_pre_workspace_bytes`] bytes.
 #[allow(clippy::too_many_arguments)]
 pub fn forward_pre(
     w: &Exl3Weights,
@@ -445,6 +457,7 @@ pub fn forward_pre(
             core::ptr::null_mut(),
             ws.ptr(),
             ws.bytes(),
+            0,
             st.raw(),
         ))
     }
@@ -533,6 +546,7 @@ pub fn forward_batch(
         // the decode kernels as one launch when the layers share a plan and a width (Inkling-2-Mini's projections do:
         // 6-bit mul1, plan (4, 4)): their blocks run together on the card; else one launch a layer, the same blocks
         let uniform = grouped
+            && (m <= 16 || layers.iter().all(|w| multi_row_grouped_width(w)))
             && layers.iter().all(|w| w.plan().ok() == layers[0].plan().ok())
             && layers.iter().all(|w| w.bits == layers[0].bits && w.codebook == layers[0].codebook);
         if uniform {
@@ -576,6 +590,7 @@ pub fn forward_batch(
                     zp[i],
                     ws.ptr_at(off),
                     bytes,
+                    (m > 16) as i32,
                     st.raw(),
                 ))?;
             }
@@ -609,7 +624,7 @@ mod tests {
     /// grouped decode write `z[0]` over the next layer's `xh`).
     #[test]
     fn sk1_batch_layer_reserves_z_beside_xf() {
-        for &m in &[1usize, 8, 16] {
+        for &m in &[1usize, 8, 16, 64] {
             for &(k, n) in &[(128usize, 19968usize), (6656, 19968), (2304, 3072)] {
                 let xf = ((m + 15) / 16 * 16 * k * 2).div_ceil(256) * 256;
                 let z = m * n * 4;

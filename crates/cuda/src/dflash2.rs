@@ -959,7 +959,9 @@ mod gpu {
     }
 
     /// The draft head's GEMM in Hadamard space: `c_fp32 [m, n] = xh [m, k] (f16) @ W_packed`, fp32 accumulate. Any
-    /// `m >= 1` (rows tiled 16 at a time); row invariant: a row's bits do not depend on `m`, its index or its tile.
+    /// `m >= 1`: rows are tiled 16 at a time, and a CTA stages 32 rows at `17..=32` and 64 rows above (so the packed
+    /// head is read once per 32/64-row tile instead of once per 16 rows). Row invariant: a row's bits do not depend
+    /// on `m`, its index or its tile.
     #[allow(clippy::too_many_arguments)]
     pub fn qhead_gemm(
         xh: &DevBuf,

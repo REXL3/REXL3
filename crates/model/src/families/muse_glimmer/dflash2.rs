@@ -19,11 +19,12 @@
 //! proposes, and its context is written from the target's taps only, so it changes no target state.
 
 use super::config::MuseGlimmerConfig;
-use crate::draft::{Draft, DraftGeom, DraftReq};
+use crate::draft::{Draft, DraftGeom, DraftReq, Picked};
 use crate::error::ModelError;
 use crate::pack::Pack;
 use gb_cuda::dflash2::DraftCtxLayout;
 use gb_cuda::rt::{DevBuf, Stream};
+use gb_sampling::Sampling;
 use std::path::Path;
 
 /// The geometry the Muse-Glimmer family drafts with.
@@ -149,6 +150,10 @@ pub struct MuseGlimmerDflash {
     pub draft: Draft,
     /// Rolling 64-token in-vocabulary hit history per slot (for adaptive restricted-head fallback on rare-script text).
     vocab_ranges: Vec<(usize, usize)>,
+    /// The adaptive restricted-head threshold (`restrict_vocab`'s `adaptive_min`): `None` always uses the restricted head
+    /// when one is configured, `Some(min)` uses it only when every stream of the round has coverage >= `min`. Kept here so
+    /// batched rounds can group streams by the head they would take alone (bit-exact per-stream picks).
+    vocab_adaptive_min: Option<f32>,
     vocab_hits: Vec<u64>,
     vocab_seen: Vec<u8>,
     /// Rounds drafted and rows absorbed (telemetry).
@@ -161,7 +166,15 @@ impl MuseGlimmerDflash {
     /// draft's own captured round graph, so nothing is built here.
     pub fn new(draft: Draft) -> Self {
         let slots = draft.max_seqs.max(1);
-        Self { draft, vocab_ranges: Vec::new(), vocab_hits: vec![0; slots], vocab_seen: vec![0; slots], rounds: 0, absorbed: 0 }
+        Self {
+            draft,
+            vocab_ranges: Vec::new(),
+            vocab_adaptive_min: None,
+            vocab_hits: vec![0; slots],
+            vocab_seen: vec![0; slots],
+            rounds: 0,
+            absorbed: 0,
+        }
     }
 
     /// Restrict the draft's `lm_head` to `ranges` (with optional adaptive fallback threshold `adaptive_min`).
@@ -174,6 +187,7 @@ impl MuseGlimmerDflash {
         let bytes = self.draft.restrict_vocab(head, ranges)?;
         self.draft.set_adaptive(adaptive_min);
         self.vocab_ranges = ranges.to_vec();
+        self.vocab_adaptive_min = adaptive_min;
         Ok(bytes)
     }
 
@@ -220,13 +234,83 @@ impl MuseGlimmerDflash {
         sampling: &gb_sampling::Sampling,
         st: &Stream,
     ) -> Result<Vec<u32>, ModelError> {
-        let coverage = self.record_coverage(slot, anchor);
-        let max_drafts = self.draft.block.saturating_sub(1).max(1);
-        let req = DraftReq { anchor, slot, p, sampling, want: want.clamp(1, max_drafts), coverage };
-        let picked = self.draft.propose_batch_scored(embed, unembed, cfg.vocab, &[req], st)?;
-        self.rounds += 1;
+        let ask = DraftAsk { slot, p, anchor, want, sampling };
+        let picked = self.propose_batch(cfg, embed, unembed, &[ask], st)?;
         Ok(picked.into_iter().next().map(|p| p.tokens).unwrap_or_default())
     }
+
+    /// Draft for all streams of one batched DFlash-2 round: every stream's block runs together through the draft's shared
+    /// layers, vocabulary head and selector walk (one read of the draft weights for all of them, one host sync), in
+    /// slices of at most `Draft::max_seqs` streams. Each stream keeps its own `slot`, `p`, anchor, `want`, sampler and
+    /// adaptive-vocabulary coverage (`record_coverage`, recorded once per ask in order). Streams whose adaptive restricted
+    /// head decision differs are never mixed in one batch (all member asks then take the same head they would alone), so
+    /// the picks are bit-identical to drafting that stream alone. Returns one `Picked` per ask, in ask order.
+    pub fn propose_batch(
+        &mut self,
+        cfg: &MuseGlimmerConfig,
+        embed: &DevBuf,
+        unembed: &gb_cuda::exl3_linear::Exl3Weights,
+        asks: &[DraftAsk<'_>],
+        st: &Stream,
+    ) -> Result<Vec<Picked>, ModelError> {
+        if asks.is_empty() {
+            return Ok(Vec::new());
+        }
+        // One ask per slot: a repeated slot would record its coverage twice in one round and advance `vocab_hits` twice.
+        for (i, a) in asks.iter().enumerate() {
+            if asks[..i].iter().any(|b| b.slot == a.slot) {
+                return Err(ModelError::Request(format!("duplicate slot {} in one DFlash-2 round", a.slot)));
+            }
+        }
+        let max_drafts = self.draft.block.saturating_sub(1).max(1);
+        let restricted = self.draft.vocab_ranges().is_some();
+        let adaptive = self.vocab_adaptive_min;
+        let reqs: Vec<(DraftReq<'_>, bool)> = asks
+            .iter()
+            .map(|a| {
+                let coverage = self.record_coverage(a.slot, a.anchor);
+                let use_sub = restricted && adaptive.is_none_or(|min| coverage >= min);
+                let req = DraftReq {
+                    anchor: a.anchor,
+                    slot: a.slot,
+                    p: a.p,
+                    sampling: a.sampling,
+                    want: a.want.clamp(1, max_drafts),
+                    coverage,
+                };
+                (req, use_sub)
+            })
+            .collect();
+        let max_seqs = self.draft.max_seqs.max(1);
+        let mut out = Vec::with_capacity(reqs.len());
+        let mut start = 0usize;
+        while start < reqs.len() {
+            let head = reqs[start].1;
+            let mut end = start + 1;
+            while end < reqs.len() && reqs[end].1 == head {
+                end += 1;
+            }
+            for chunk in reqs[start..end].chunks(max_seqs) {
+                let batch: Vec<DraftReq<'_>> = chunk.iter().map(|&(r, _)| r).collect();
+                let picked = self.draft.propose_batch_scored(embed, unembed, cfg.vocab, &batch, st)?;
+                self.rounds += 1;
+                out.extend(picked);
+            }
+            start = end;
+        }
+        Ok(out)
+    }
+}
+
+/// One stream of a batched DFlash-2 round: its slot, the anchor token at position `p` of that slot, the drafts wanted
+/// and the sequence's sampler.
+#[derive(Clone, Copy)]
+pub struct DraftAsk<'a> {
+    pub slot: usize,
+    pub p: usize,
+    pub anchor: u32,
+    pub want: usize,
+    pub sampling: &'a Sampling,
 }
 
 #[cfg(test)]

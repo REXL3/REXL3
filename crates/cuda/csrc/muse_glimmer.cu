@@ -10,17 +10,20 @@
 //
 // ROW INVARIANCE: a row's output bits depend on that row's (q, gate, pos, slot) and its slot's K/V pages alone. One warp
 // owns each (row, kv head) of the write and each (row, head, slice) / (row, head) of the attention in the legacy path;
-// for heads / kv_heads == 16 (Muse-Glimmer 32Q/2KV) the split pass uses BF16 tensor cores (m16n8k16): a 4-warp CTA
-// serves a 4-row block of one (kv head, slice), each warp owns one row and all 16 query heads of the kv group as the
-// 16 rows of the mma tile, and the warps share each absolute 32-key K/V tile staged once into shared memory (bf16 via
-// cp.async, q4 decoded once to exact bf16). Every reduction runs in a fixed order (xor butterfly inside a warp, keys
-// walked in ascending absolute position in 32-key blocks); a tile staged for another row that holds no key of this
-// row is masked to -inf and is an exact no-op. The visible key range [lo, p] is cut into slices by a rule of the row's
-// own length (and of the layer's window, never of the batch): nsplit = min(ceil(len / SPLIT_CHUNK), SPLIT_MAX) where
-// SPLIT_CHUNK is 512 for a global layer (window == 0) and 128 for a sliding-window layer (window > 0, so a 1024/2048-key
-// window splits into 8/16 slices and the 128-SM decode fills the card instead of launching 2/4 slices per row block),
-// for both paths (so the reduce pass is shared). Decode calls and prefill calls run the exact same two kernels (the
-// prefill entry passes slots == nullptr and slot0), so a row's bits are identical across calls, batch sizes and chunkings.
+// for heads / kv_heads == 16 (Muse-Glimmer 32Q/2KV) the split pass uses BF16 tensor cores (m16n8k16): a B-warp CTA
+// (B in {4, 8, 16}, chosen from the row count and slice grid to fill the SMs; 16 rows for prefill and long-context decode)
+// serves B rows of one (kv head, slice), each warp owns one row and all 16 query heads of the kv group as the 16 rows of
+// the mma tile, and the warps share each absolute 32-key K/V tile staged once into shared memory (bf16 via cp.async, q4
+// decoded once to exact bf16). B only changes how many rows share a staged tile, never a row's bits. Every reduction
+// runs in a fixed order (xor butterfly inside a warp, keys walked in ascending absolute position in 32-key blocks); a
+// tile staged for another row that holds no key of this row is masked to -inf and is an exact no-op. The visible key
+// range [lo, p] is cut into slices by a rule of the row's own length (and of the layer's window, never of the batch):
+// nsplit = min(ceil(len / SPLIT_CHUNK), SPLIT_MAX) where SPLIT_CHUNK is 512 for a global layer (window == 0) and 128 for
+// a sliding-window layer (window > 0, so a 1024/2048-key window splits into 8/16 slices and the 128-SM decode fills the
+// card instead of launching 2/4 slices per row block), for both paths (so the reduce pass is shared). Decode calls and
+// prefill calls run the exact same two kernels (the prefill entry passes slots == nullptr and slot0), so a row's bits
+// are identical across calls, batch sizes and chunkings. mg_attn_reduce_rot_in_k fuses the reduce pass with the EXL3
+// rotate-in of the gated attention output; every kernel is PDL-instrumented (pdl.cuh).
 //
 // Q4 KV record (kv_fmt = 1): one (token, kv head) row of 128 dims is 68 bytes. Bytes 0..63 are nibbles, dim i in byte i/2
 // (low nibble for even i), each nibble = sign bit 3 | E2M1 magnitude code. Bytes 64..67 are E8M0 group scales (one per 32
@@ -33,11 +36,20 @@
 // A token's row is [kv_heads] records: bf16 [page][256][kv_heads][128] for kv_fmt 0, bytes [page][256][kv_heads][68] for
 // kv_fmt 1. A page that is past max_pages or has block_table < 0 is skipped.
 #include "common.cuh"
+#include "pdl.cuh"
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
 
 namespace {
+
+using gbp_pdl::pdl_trigger;
+using gbp_pdl::pdl_wait;
+
+// Programmatic dependent launch (pdl.cuh): every kernel here waits at entry before reading its predecessor's buffers and
+// triggers after its own outputs are written, so a launch with the programmatic-stream-serialization attribute is a
+// no-op on pre-Hopper and overlaps kernel boundaries inside a CUDA graph on sm_121. Masked with the EXL3 family.
+inline bool mg_pdl() { return gbp_pdl::on(gbp_pdl::kExl3); }
 
 typedef uint16_t u16;
 typedef uint32_t u32;
@@ -222,6 +234,7 @@ __global__ void __launch_bounds__(WARP_NT) mg_kv_write_k(const u16* __restrict__
                                                          const int* __restrict__ block_table, u8* __restrict__ k_cache,
                                                          u8* __restrict__ v_cache, int rows, int kv_heads, int max_pages,
                                                          int n_slots, int kv_fmt, int ring_pages) {
+    pdl_wait();
     const int wid = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     if (wid >= rows * kv_heads) return;  // warp-uniform
     const int row = wid / kv_heads, g = wid - row * kv_heads;
@@ -238,6 +251,7 @@ __global__ void __launch_bounds__(WARP_NT) mg_kv_write_k(const u16* __restrict__
     const size_t src = ((size_t)row * kv_heads + g) * HEAD_DIM;
     store_rec4(k + src, k_cache, tok, kv_fmt, lane);
     store_rec4(v + src, v_cache, tok, kv_fmt, lane);
+    pdl_trigger();
 }
 
 // ----------------------------------------------------------------------------------------------------- attention
@@ -490,8 +504,10 @@ struct Soft {
 // slice range); a tile with no visible key leaves the state exactly unchanged (alpha = 1, p = 0, o untouched), so tiles
 // staged only because another row of the CTA needs them never change this row's bits. `kb` = this thread's first column
 // in the tile (tile start + 2 * qd); sc2 = scale * log2(e).
-__device__ __forceinline__ void fold_tile32(float (&sc)[4][4], int kb, int j0, int j1, float sc2, Soft& st,
-                                            float (&o)[MG_NB][4], uint32_t (&pa)[2][4]) {
+__device__ __forceinline__ void fold_tile32(float (&sc)[4][4], int kb, int j0, int j1, float sc2, float* st_sh,
+                                            int nt, float (&o)[MG_NB][4], uint32_t* __restrict__ pa_sh) {
+    const int tid = threadIdx.x;
+    const float sm0 = st_sh[tid], sm1 = st_sh[nt + tid];
     float tm0 = -INFINITY, tm1 = -INFINITY;
 #pragma unroll
     for (int n = 0; n < 4; ++n) {
@@ -510,9 +526,9 @@ __device__ __forceinline__ void fold_tile32(float (&sc)[4][4], int kb, int j0, i
         tm1 = fmaxf(tm1, __shfl_xor_sync(0xffffffffu, tm1, x));
     }
     const bool act0 = tm0 != -INFINITY, act1 = tm1 != -INFINITY;
-    const float n0 = act0 ? fmaxf(st.m0, tm0) : st.m0, n1 = act1 ? fmaxf(st.m1, tm1) : st.m1;
-    const float a0 = act0 ? (st.m0 == -INFINITY ? 0.0f : ex2(__fsub_rn(st.m0, n0))) : 1.0f;
-    const float a1 = act1 ? (st.m1 == -INFINITY ? 0.0f : ex2(__fsub_rn(st.m1, n1))) : 1.0f;
+    const float n0 = act0 ? fmaxf(sm0, tm0) : sm0, n1 = act1 ? fmaxf(sm1, tm1) : sm1;
+    const float a0 = act0 ? (sm0 == -INFINITY ? 0.0f : ex2(__fsub_rn(sm0, n0))) : 1.0f;
+    const float a1 = act1 ? (sm1 == -INFINITY ? 0.0f : ex2(__fsub_rn(sm1, n1))) : 1.0f;
 #pragma unroll
     for (int n = 0; n < 4; ++n) {
         const int c = kb + 8 * n;
@@ -523,24 +539,22 @@ __device__ __forceinline__ void fold_tile32(float (&sc)[4][4], int kb, int j0, i
         sc[n][3] = act1 && in1 ? ex2(__fsub_rn(sc[n][3], n1)) : 0.0f;
     }
 #pragma unroll
-    for (int j = 0; j < 2; ++j) {
-        pa[j][0] = pack_bf16(sc[2 * j][0], sc[2 * j][1]);
-        pa[j][1] = pack_bf16(sc[2 * j][2], sc[2 * j][3]);
-        pa[j][2] = pack_bf16(sc[2 * j + 1][0], sc[2 * j + 1][1]);
-        pa[j][3] = pack_bf16(sc[2 * j + 1][2], sc[2 * j + 1][3]);
+    for (int n = 0; n < 4; ++n) {
+        pa_sh[(2 * n) * nt + tid] = pack_bf16(sc[n][0], sc[n][1]);
+        pa_sh[(2 * n + 1) * nt + tid] = pack_bf16(sc[n][2], sc[n][3]);
     }
     // l sums the bf16-rounded probabilities the PV mma consumes, so the weights o is built from sum to l exactly
     float s0 = 0.0f, s1 = 0.0f;
 #pragma unroll
     for (int n = 0; n < 4; ++n) {
-        const uint32_t w0 = pa[n >> 1][(n & 1) * 2], w1 = pa[n >> 1][(n & 1) * 2 + 1];
+        const uint32_t w0 = pa_sh[(2 * n) * nt + tid], w1 = pa_sh[(2 * n + 1) * nt + tid];
         s0 = __fadd_rn(s0, __fadd_rn(__uint_as_float(w0 << 16), __uint_as_float(w0 & 0xffff0000u)));
         s1 = __fadd_rn(s1, __fadd_rn(__uint_as_float(w1 << 16), __uint_as_float(w1 & 0xffff0000u)));
     }
-    st.l0 = __fmaf_rn(st.l0, a0, s0);
-    st.l1 = __fmaf_rn(st.l1, a1, s1);
-    st.m0 = n0;
-    st.m1 = n1;
+    st_sh[tid] = n0;
+    st_sh[nt + tid] = n1;
+    st_sh[2 * nt + tid] = __fmaf_rn(st_sh[2 * nt + tid], a0, s0);
+    st_sh[3 * nt + tid] = __fmaf_rn(st_sh[3 * nt + tid], a1, s1);
 #pragma unroll
     for (int i = 0; i < MG_NB; ++i) {
         o[i][0] = __fmul_rn(o[i][0], a0);
@@ -556,48 +570,33 @@ __device__ __forceinline__ float quad_sum(float x) {
     return __fadd_rn(x, __shfl_xor_sync(0xffffffffu, x, 2));
 }
 
-// Split pair, pass 1. Two layouts over the same part planes [rows, heads, SPLIT_MAX] (m, l, acc[128]):
-//
-// * heads / kv_heads == 16 (Muse-Glimmer 32Q/2KV; 128 threads, grid (ceil(rows/4), kv_heads, nsplit_grid)): BF16 tensor
-//   cores (mma.sync.aligned.m16n8k16 bf16). Each warp owns one row of a 4-row block (row = blockIdx.x * 4 + warp) and
-//   all 16 query heads of the kv group as the 16 rows of the mma tile. The four warps share every 32-key K/V tile,
-//   which all 128 threads stage cooperatively: bf16 via cp.async.cg 16-byte copies, q4 decoded ONCE per record into
-//   bf16 (exact: E2M1 x E8M0 is representable in bf16). Tiles are ABSOLUTE 32-key aligned, so each tile lies inside
-//   one KV page (one block-table lookup per tile, one cp.async per piece). A row's slice s is the row-relative slice
-//   [lo + s * chunk, lo + (s + 1) * chunk) of the same split_count / split_chunk rule the legacy path and
-//   mg_attn_reduce_k use, so the reduce pass is unchanged; keys of a shared tile outside a row's own [j0, j1) are
-//   masked to -inf (p = 0) and a tile with no visible key is an exact no-op, so a row's partials depend only on its
-//   own (q, pos, slot, window) and its slot's pages: decode == prefill bit-for-bit at any batch size. Rows of a
-//   CTA are grouped by slot (as in attention.cu's decode kernel); rows of different slots never share a tile. Scores
-//   are kept in the log2 domain (ex2); m is multiplied by ln 2 once on writeout so mg_attn_reduce_k's natural-log
-//   merge and the legacy path are untouched. p is rounded to bf16 for the PV mma, like the shared attention kernels.
-//
-// * legacy (any other heads / kv_heads; 128 threads, grid (nsplit_grid, ceil(heads/4), rows)): one warp per (row,
-//   slice s, head), the exact scalar attn_scan arithmetic (bit-identical to the host mirror in muse_glimmer.rs).
-//
-// Writes each active slice's online-softmax state (m, l, acc[128]) into `part`; slices past the row's count do
-// nothing; a row with p < 0, an invalid slot or a slot past n_slots does nothing (the reduce pass writes its zeros).
-__global__ void __launch_bounds__(128) mg_attn_split_k(const u16* __restrict__ q, const int* __restrict__ slots, int slot0,
-                                                       const int* __restrict__ pos, const int* __restrict__ block_table,
-                                                       const u8* __restrict__ k_cache, const u8* __restrict__ v_cache,
-                                                       float* __restrict__ part, int rows, int heads, int kv_heads,
-                                                       int window, int ring_pages, int kv_fmt, int max_pages, int n_slots,
-                                                       float scale) {
-    // Static shared memory: 24 KiB buffer shared by both paths, plus 64 B of per-row metadata.
-    //   tensor-core path: qs = 4 warps x 16 heads x 16 uint4 (16,384 B) + kvt = 32 keys x 16 uint4 (8,192 B) = 24 KiB.
-    //   legacy path:      kvsh/tsh/qsh scratch (3,584 B) overlaid at the start of the buffer.
-    __shared__ __align__(16) uint4 smem_buf[1536];
-    __shared__ int msh_ok[4], msh_slot[4], msh_j0[4], msh_j1[4];
-    const size_t plane = (size_t)rows * heads * SPLIT_MAX;
-
-    if (heads / kv_heads == 16) {
-        // ---------------- tensor-core path (heads / kv_heads == 16, 128 threads) ----------------
-        uint4* qs = smem_buf;
-        uint4* kvt = smem_buf + 1024;
-        const int tid = threadIdx.x;
-        const int warp = tid >> 5, lane = tid & 31;
-        const int rb = blockIdx.x, g = blockIdx.y, s = blockIdx.z;
-        const int row = rb * 4 + warp;
+// Shared-KV tensor-core split pass for heads / kv_heads == 16 (Muse-Glimmer 32Q/2KV): B rows per CTA (B in {4, 8, 16}),
+// 32 * B threads. Each warp owns one row (row = blockIdx.x * B + warp) and all 16 query heads of the kv group as the 16
+// rows of the m16n8k16 tile; the B warps share each 32-key absolute K/V tile staged once into dynamic shared memory
+// (B * 4 KiB of XOR-swizzled Q, the 8 KiB 32-key K/V tile and B * 512 B of softmax state: 30 / 52 / 96 KiB for B =
+// 4 / 8 / 16; B = 8 and 16 opt into >48 KiB dynamic shared memory). Picking B changes
+// only how many rows share a staged tile, never a row's bits: every warp runs the identical inner loop over the same
+// absolute 32-key tiles and masks keys outside its own [j0, j1) to -inf, and rows of different slots never share a tile
+// (per-slot grouping inside the CTA). So B = 4, 8 and 16 produce bit-identical outputs for every row, and decode bits
+// equal prefill bits.
+template <int B>
+__global__ void __launch_bounds__(32 * B, B >= 16 ? 1 : 2) mg_attn_split_tc_k(
+    const u16* __restrict__ q, const int* __restrict__ slots, int slot0, const int* __restrict__ pos,
+    const int* __restrict__ block_table, const u8* __restrict__ k_cache, const u8* __restrict__ v_cache,
+    float* __restrict__ part, int rows, int heads, int kv_heads, int window, int ring_pages, int kv_fmt, int max_pages,
+    int n_slots, float scale) {
+    pdl_wait();
+    extern __shared__ __align__(16) uint4 smem_dyn[];
+    __shared__ int msh_ok[16], msh_slot[16], msh_j0[16], msh_j1[16];
+    uint4* qs = smem_dyn;
+    uint4* kvt = smem_dyn + B * 256;
+    float* st_sh = reinterpret_cast<float*>(smem_dyn + B * 256 + 512);  // [4][32 * B] softmax state
+    uint32_t* pa_sh = reinterpret_cast<uint32_t*>(st_sh + 4 * 32 * B);  // [8][32 * B] packed PV probabilities
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int rb = blockIdx.x, g = blockIdx.y, s = blockIdx.z;
+    {
+        const int row = rb * B + warp;
         bool ok = false;
         int slot_w = 0, j0_w = 0, j1_w = 0;
         if (row < rows && g < kv_heads && s < SPLIT_MAX) {
@@ -623,137 +622,169 @@ __global__ void __launch_bounds__(128) mg_attn_split_k(const u16* __restrict__ q
             msh_j0[warp] = j0_w;
             msh_j1[warp] = j1_w;
         }
-        __syncthreads();
-        const unsigned full = (msh_ok[0] ? 1u : 0u) | (msh_ok[1] ? 2u : 0u) | (msh_ok[2] ? 4u : 0u) | (msh_ok[3] ? 8u : 0u);
-        if (full == 0u) return;  // CTA-uniform
-        // Stage the 16 query rows of kv group g for each warp's row, XOR-swizzled, zeros past `rows`.
-        {
-            const uint4* qu = reinterpret_cast<const uint4*>(q);
+    }
+    __syncthreads();
+    unsigned full = 0u;
+#pragma unroll 1
+    for (int i = 0; i < B; ++i) full |= (msh_ok[i] ? 1u : 0u) << i;
+    if (full == 0u) return;  // CTA-uniform
+    // Stage the 16 query rows of kv group g for each warp's row, XOR-swizzled, zeros past `rows`.
+    {
+        const uint4* qu = reinterpret_cast<const uint4*>(q);
 #pragma unroll
-            for (int it = 0; it < 8; ++it) {
-                const int flat = it * 128 + tid;
-                const int rtot = flat >> 4, piece = flat & 15;
-                const int wq = rtot >> 4, ri = rtot & 15;
-                const int r = rb * 4 + wq;
-                const bool in = r < rows;
-                const size_t srcrow = (size_t)(in ? r : 0) * heads + (size_t)g * 16 + ri;
-                cp16z(qs + wq * 256 + sw(ri, piece), qu + srcrow * 16 + piece, in);
+        for (int it = 0; it < 8; ++it) {
+            const int flat = it * (32 * B) + tid;
+            const int rtot = flat >> 4, piece = flat & 15;
+            const int wq = rtot >> 4, ri = rtot & 15;
+            const int r = rb * B + wq;
+            const bool in = r < rows;
+            const size_t srcrow = (size_t)(in ? r : 0) * heads + (size_t)g * 16 + ri;
+            cp16z(qs + wq * 256 + sw(ri, piece), qu + srcrow * 16 + piece, in);
+        }
+        commit();
+        wait_group<0>();
+    }
+    __syncthreads();
+    const uint4* qw = qs + warp * 256;
+    const int gq = lane >> 2, qd = lane & 3;
+    const float sc2 = __fmul_rn(scale, LOG2E);
+    float o[MG_NB][4];
+#pragma unroll
+    for (int i = 0; i < MG_NB; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.0f;
+    float sc[4][4];
+    st_sh[tid] = -INFINITY;
+    st_sh[32 * B + tid] = -INFINITY;
+    st_sh[2 * 32 * B + tid] = 0.0f;
+    st_sh[3 * 32 * B + tid] = 0.0f;
+    // Stage one 32-key K or V tile (absolute keys [t, t+32), all inside page `blk`, kv head g) into kvt.
+    // Keys outside the group's union range [gmin, gmax) are written as zeros without reading the cache.
+    auto stage_tile = [&](const u8* cache, int t, int blk, int gmin, int gmax) {
+        if (kv_fmt == 0) {
+            const uint4* cu = reinterpret_cast<const uint4*>(cache);
+#pragma unroll
+            for (int it = 0; it < 16 / B; ++it) {
+                const int r = it * (2 * B) + (tid >> 4);
+                const int piece = tid & 15;
+                const int key = t + r;
+                const bool in = key >= gmin && key < gmax;
+                const size_t tok = ((size_t)blk * PAGE + (size_t)(key % PAGE)) * kv_heads + g;
+                cp16z(kvt + sw(r, piece), cu + tok * 16 + piece, in);
             }
             commit();
-            wait_group<0>();
-        }
-        __syncthreads();
-        const uint4* qw = qs + warp * 256;
-        const int gq = lane >> 2, qd = lane & 3;
-        const float sc2 = __fmul_rn(scale, LOG2E);
-        float o[MG_NB][4];
+        } else {
 #pragma unroll
-        for (int i = 0; i < MG_NB; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.0f;
-        float sc[4][4];
-        uint32_t pa[2][4];
-        Soft st = {-INFINITY, -INFINITY, 0.0f, 0.0f};
-        // Stage one 32-key K or V tile (absolute keys [t, t+32), all inside page `blk`, kv head g) into kvt.
-        // Keys outside the group's union range [gmin, gmax) are written as zeros without reading the cache.
-        auto stage_tile = [&](const u8* cache, int t, int blk, int gmin, int gmax) {
-            if (kv_fmt == 0) {
-                const uint4* cu = reinterpret_cast<const uint4*>(cache);
-#pragma unroll
-                for (int it = 0; it < 4; ++it) {
-                    const int r = it * 8 + (tid >> 4);
-                    const int piece = tid & 15;
-                    const int key = t + r;
-                    const bool in = key >= gmin && key < gmax;
+            for (int it = 0; it < 16 / B; ++it) {
+                const int r = it * (2 * B) + (tid >> 4);
+                const int piece = tid & 15;
+                const int key = t + r;
+                uint4 v = make_uint4(0u, 0u, 0u, 0u);
+                if (key >= gmin && key < gmax) {
                     const size_t tok = ((size_t)blk * PAGE + (size_t)(key % PAGE)) * kv_heads + g;
-                    cp16z(kvt + sw(r, piece), cu + tok * 16 + piece, in);
-                }
-                commit();
-            } else {
+                    const u8* rec = cache + tok * Q4_REC;
+                    const u32 w32 = *reinterpret_cast<const u32*>(rec + 4 * piece);
+                    const float scl = e8m0_scale(rec[64 + (piece >> 2)]);
+                    u16 h[8];
 #pragma unroll
-                for (int it = 0; it < 4; ++it) {
-                    const int r = it * 8 + (tid >> 4);
-                    const int piece = tid & 15;
-                    const int key = t + r;
-                    uint4 v = make_uint4(0u, 0u, 0u, 0u);
-                    if (key >= gmin && key < gmax) {
-                        const size_t tok = ((size_t)blk * PAGE + (size_t)(key % PAGE)) * kv_heads + g;
-                        const u8* rec = cache + tok * Q4_REC;
-                        const u32 w32 = *reinterpret_cast<const u32*>(rec + 4 * piece);
-                        const float scl = e8m0_scale(rec[64 + (piece >> 2)]);
-                        u16 h[8];
-#pragma unroll
-                        for (int i = 0; i < 8; ++i) {
-                            const int n = (int)((w32 >> (4 * i)) & 15u);
-                            const float mag = e2m1_mag(n & 7) * scl;
-                            h[i] = f2bf((n & 8) ? -mag : mag);
-                        }
-                        v.x = (u32)h[0] | ((u32)h[1] << 16);
-                        v.y = (u32)h[2] | ((u32)h[3] << 16);
-                        v.z = (u32)h[4] | ((u32)h[5] << 16);
-                        v.w = (u32)h[6] | ((u32)h[7] << 16);
+                    for (int i = 0; i < 8; ++i) {
+                        const int n = (int)((w32 >> (4 * i)) & 15u);
+                        const float mag = e2m1_mag(n & 7) * scl;
+                        h[i] = f2bf((n & 8) ? -mag : mag);
                     }
-                    kvt[sw(r, piece)] = v;
+                    v.x = (u32)h[0] | ((u32)h[1] << 16);
+                    v.y = (u32)h[2] | ((u32)h[3] << 16);
+                    v.z = (u32)h[4] | ((u32)h[5] << 16);
+                    v.w = (u32)h[6] | ((u32)h[7] << 16);
                 }
-            }
-        };
-        unsigned handled = 0u;
-        while (handled != full) {
-            // ---- the next slot group: the first unhandled row and every later row of its slot
-            const int leader = __ffs((int)(~handled & full)) - 1;
-            const int gslot = msh_slot[leader];
-            unsigned gmask = 0u;
-            for (int i = 0; i < 4; ++i)
-                if (((full >> i) & 1u) && msh_slot[i] == gslot && !((handled >> i) & 1u)) gmask |= 1u << i;
-            handled |= gmask;
-            int gmin = 0x7fffffff, gmax = -1;
-            for (int i = 0; i < 4; ++i)
-                if ((gmask >> i) & 1u) {
-                    gmin = min(gmin, msh_j0[i]);
-                    gmax = max(gmax, msh_j1[i]);
-                }
-            const bool in_group = ((gmask >> warp) & 1u) != 0u;  // warp-uniform
-            // Absolute 32-key tiles covering the group's union range; a tile is inside one page (256 % 32 == 0).
-            for (int t = gmin & ~31; t < gmax; t += 32) {
-                int pi = t / PAGE;
-                if (ring_pages > 0) pi %= ring_pages;
-                if (pi < 0 || pi >= max_pages) continue;  // CTA-uniform
-                const int blk = block_table[(size_t)gslot * max_pages + pi];
-                if (blk < 0) continue;  // CTA-uniform: the whole tile's page is unallocated
-                stage_tile(k_cache, t, blk, gmin, gmax);
-                if (kv_fmt == 0) wait_group<0>();
-                __syncthreads();
-                if (in_group) scores_slot(&sc[0], qw, kvt, lane);
-                __syncthreads();  // all warps done with the K tile; kvt is free for V
-                stage_tile(v_cache, t, blk, gmin, gmax);
-                if (in_group) fold_tile32(sc, t + 2 * qd, j0_w, j1_w, sc2, st, o, pa);
-                if (kv_fmt == 0) wait_group<0>();
-                __syncthreads();
-                if (in_group) values_slot(o, pa[0], pa[1], kvt, lane);
-                __syncthreads();  // next tile overwrites kvt
+                kvt[sw(r, piece)] = v;
             }
         }
-        if (ok) {  // warp-uniform
-            const float l0 = quad_sum(st.l0), l1 = quad_sum(st.l1);
-            const float m0 = __fmul_rn(st.m0, LN2), m1 = __fmul_rn(st.m1, LN2);
-            const int head0 = g * 16 + gq, head1 = head0 + 8;
-            const size_t idx0 = ((size_t)row * heads + head0) * SPLIT_MAX + s;
-            const size_t idx1 = ((size_t)row * heads + head1) * SPLIT_MAX + s;
-            if (qd == 0) {
-                part[idx0] = m0;
-                part[plane + idx0] = l0;
-                part[idx1] = m1;
-                part[plane + idx1] = l1;
+    };
+    unsigned handled = 0u;
+    while (handled != full) {
+        // ---- the next slot group: the first unhandled row and every later row of its slot
+        const int leader = __ffs((int)(~handled & full)) - 1;
+        const int gslot = msh_slot[leader];
+        unsigned gmask = 0u;
+#pragma unroll 1
+        for (int i = 0; i < B; ++i)
+            if (((full >> i) & 1u) && msh_slot[i] == gslot && !((handled >> i) & 1u)) gmask |= 1u << i;
+        handled |= gmask;
+        int gmin = 0x7fffffff, gmax = -1;
+#pragma unroll 1
+        for (int i = 0; i < B; ++i)
+            if ((gmask >> i) & 1u) {
+                gmin = min(gmin, msh_j0[i]);
+                gmax = max(gmax, msh_j1[i]);
             }
+        const bool in_group = ((gmask >> warp) & 1u) != 0u;  // warp-uniform
+        // Absolute 32-key tiles covering the group's union range; a tile is inside one page (256 % 32 == 0).
+        for (int t = gmin & ~31; t < gmax; t += 32) {
+            int pi = t / PAGE;
+            if (ring_pages > 0) pi %= ring_pages;
+            if (pi < 0 || pi >= max_pages) continue;  // CTA-uniform
+            const int blk = block_table[(size_t)gslot * max_pages + pi];
+            if (blk < 0) continue;  // CTA-uniform: the whole tile's page is unallocated
+            stage_tile(k_cache, t, blk, gmin, gmax);
+            if (kv_fmt == 0) wait_group<0>();
+            __syncthreads();
+            if (in_group) scores_slot(&sc[0], qw, kvt, lane);
+            if (in_group) fold_tile32(sc, t + 2 * qd, msh_j0[warp], msh_j1[warp], sc2, st_sh, 32 * B, o, pa_sh);
+            __syncthreads();  // all warps done with the K tile; kvt is free for V
+            stage_tile(v_cache, t, blk, gmin, gmax);
+            if (kv_fmt == 0) wait_group<0>();
+            __syncthreads();
+            if (in_group) {
+                uint32_t pa[2][4];
 #pragma unroll
-            for (int i = 0; i < MG_NB; ++i) {
-                const int d = 8 * i + 2 * qd;
-                *reinterpret_cast<float2*>(part + 2 * plane + idx0 * HEAD_DIM + d) = make_float2(o[i][0], o[i][1]);
-                *reinterpret_cast<float2*>(part + 2 * plane + idx1 * HEAD_DIM + d) = make_float2(o[i][2], o[i][3]);
+                for (int j = 0; j < 2; ++j)
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) pa[j][k] = pa_sh[(4 * j + k) * (32 * B) + tid];
+                values_slot(o, pa[0], pa[1], kvt, lane);
             }
+            __syncthreads();  // next tile overwrites kvt
         }
-        return;
     }
+    if (msh_ok[warp]) {  // warp-uniform
+        const int row = rb * B + warp;
+        const size_t plane = (size_t)rows * heads * SPLIT_MAX;
+        const float l0 = quad_sum(st_sh[2 * 32 * B + tid]), l1 = quad_sum(st_sh[3 * 32 * B + tid]);
+        const float m0 = __fmul_rn(st_sh[tid], LN2), m1 = __fmul_rn(st_sh[32 * B + tid], LN2);
+        const int head0 = g * 16 + gq, head1 = head0 + 8;
+        const size_t idx0 = ((size_t)row * heads + head0) * SPLIT_MAX + s;
+        const size_t idx1 = ((size_t)row * heads + head1) * SPLIT_MAX + s;
+        if (qd == 0) {
+            part[idx0] = m0;
+            part[plane + idx0] = l0;
+            part[idx1] = m1;
+            part[plane + idx1] = l1;
+        }
+#pragma unroll
+        for (int i = 0; i < MG_NB; ++i) {
+            const int d = 8 * i + 2 * qd;
+            *reinterpret_cast<float2*>(part + 2 * plane + idx0 * HEAD_DIM + d) = make_float2(o[i][0], o[i][1]);
+            *reinterpret_cast<float2*>(part + 2 * plane + idx1 * HEAD_DIM + d) = make_float2(o[i][2], o[i][3]);
+        }
+    }
+    pdl_trigger();
+}
 
-    // ---------------- legacy path (any heads / kv_heads, 128 threads) ----------------
+// Split pair, pass 1 (legacy path: any heads / kv_heads except the 16x KV-group tensor-core case above; 128 threads,
+// grid (nsplit_grid, ceil(heads/4), rows)): one warp per (row, slice s, head), the exact scalar attn_scan arithmetic
+// (bit-identical to the host mirror in muse_glimmer.rs). Writes each active slice's online-softmax state (m, l, acc[128])
+// into `part`; slices past the row's count do nothing; a row with p < 0, an invalid slot or a slot past n_slots does
+// nothing (the reduce pass writes its zeros).
+__global__ void __launch_bounds__(WARP_NT) mg_attn_split_k(const u16* __restrict__ q, const int* __restrict__ slots,
+                                                           int slot0, const int* __restrict__ pos,
+                                                           const int* __restrict__ block_table,
+                                                           const u8* __restrict__ k_cache, const u8* __restrict__ v_cache,
+                                                           float* __restrict__ part, int rows, int heads, int kv_heads,
+                                                           int window, int ring_pages, int kv_fmt, int max_pages,
+                                                           int n_slots, float scale) {
+    pdl_wait();
+    // Static shared memory: kvsh/tsh/qsh scratch (3,584 B) of the scalar scan.
+    __shared__ __align__(16) uint4 smem_buf[224];
+    const size_t plane = (size_t)rows * heads * SPLIT_MAX;
+
     float* kvsh = reinterpret_cast<float*>(smem_buf);
     float* bsh = kvsh;                                                            // [4][32]
     unsigned long long* tsh = reinterpret_cast<unsigned long long*>(kvsh + 128);  // [4][32]
@@ -790,6 +821,7 @@ __global__ void __launch_bounds__(128) mg_attn_split_k(const u16* __restrict__ q
     }
 #pragma unroll
     for (int i = 0; i < 4; ++i) part[2 * plane + idx * HEAD_DIM + 4 * lane + i] = acc[i];
+    pdl_trigger();
 }
 
 // Split pair, pass 2: one warp per (row, head) combines the row's slices by the exact log-sum-exp:
@@ -800,6 +832,7 @@ __global__ void __launch_bounds__(WARP_NT) mg_attn_reduce_k(const u16* __restric
                                                             const int* __restrict__ pos, const float* __restrict__ part,
                                                             u16* __restrict__ out, int rows, int heads, int window,
                                                             int n_slots) {
+    pdl_wait();
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int h = blockIdx.x * HEADS_PER_CTA + warp;
     const int row = blockIdx.y;
@@ -842,6 +875,72 @@ __global__ void __launch_bounds__(WARP_NT) mg_attn_reduce_k(const u16* __restric
         if (gate != nullptr) a = a * sigmoid_f(bf2f(gate[o]));
         out[o] = f2bf(a);
     }
+    pdl_trigger();
+}
+
+// Fused reduce + EXL3 rotate-in: the exact arithmetic of mg_attn_reduce_k followed by exl3_linear.cu's rot_in_kernel
+// (xh fp16 = (attn_bf16 * suh) H / sqrt(128)), one warp per (row, head) of 128 dims (the head is the 128-wide rotation
+// block). `suh` is fp16 [heads * 128] and `xh` fp16 [rows, heads * 128] (out). Bit-identical to the unfused pair.
+__global__ void __launch_bounds__(WARP_NT) mg_attn_reduce_rot_in_k(const u16* __restrict__ gate,
+                                                                   const int* __restrict__ slots, int slot0,
+                                                                   const int* __restrict__ pos, const float* __restrict__ part,
+                                                                   const half* __restrict__ suh, half* __restrict__ xh,
+                                                                   int rows, int heads, int window, int n_slots) {
+    pdl_wait();
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int h = blockIdx.x * HEADS_PER_CTA + warp;
+    const int row = blockIdx.y;
+    if (row >= rows || h >= heads) return;  // warp-uniform
+    const size_t hrow = (size_t)row * heads + h;
+    const int p = pos[row];
+    const int slot = slots != nullptr ? slots[row] : slot0;
+    if (p < 0 || slot < 0 || slot >= n_slots) {
+        *reinterpret_cast<uint2*>(xh + hrow * HEAD_DIM + 4 * lane) = make_uint2(0u, 0u);
+        return;
+    }
+    const int lo = row_lo(p, window);
+    const int len = p - lo + 1;
+    const int nsplit = split_count(len, window);
+    const size_t plane = (size_t)rows * heads * SPLIT_MAX;
+    const float* pm = part;
+    const float* pl = part + plane;
+    const float* pa = part + 2 * plane;
+    float mx = -INFINITY;
+    for (int s = 0; s < nsplit; ++s) mx = nan_max(mx, pm[hrow * SPLIT_MAX + s]);
+    if (mx == -INFINITY) {  // no visible allocated key: zeros
+        *reinterpret_cast<uint2*>(xh + hrow * HEAD_DIM + 4 * lane) = make_uint2(0u, 0u);
+        return;
+    }
+    float L = 0.f;
+    float A[4] = {0.f, 0.f, 0.f, 0.f};
+    for (int s = 0; s < nsplit; ++s) {
+        const size_t idx = hrow * SPLIT_MAX + s;
+        const float w = expf(pm[idx] - mx);  // 0 for an empty slice
+        L = L + pl[idx] * w;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) A[i] = A[i] + pa[idx * HEAD_DIM + 4 * lane + i] * w;
+    }
+    const size_t col = hrow * HEAD_DIM + 4 * lane;
+    float v[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const size_t o = col + i;
+        float a = rbf(A[i] / L);
+        if (gate != nullptr) a = a * sigmoid_f(bf2f(gate[o]));
+        // exact bf16 boundary of mg_attn_reduce_k's output, then rot_in_kernel's v[j] *= suh[block * 128 + j] (suh is
+        // [heads * 128], indexed by the column within a row, not by the output element offset)
+        v[i] = bf2f(f2bf(a)) * __half2float(suh[(size_t)h * HEAD_DIM + 4 * lane + i]);
+    }
+    fwht128(v, lane);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] *= HAD_SCALE;
+    const half2 p0 = __floats2half2_rn(v[0], v[1]);
+    const half2 p1 = __floats2half2_rn(v[2], v[3]);
+    uint2 pk;
+    pk.x = *reinterpret_cast<const u32*>(&p0);
+    pk.y = *reinterpret_cast<const u32*>(&p1);
+    *reinterpret_cast<uint2*>(xh + col) = pk;
+    pdl_trigger();
 }
 
 // ---------------------------------------------------------------------------------------------------- logit softcap
@@ -850,11 +949,13 @@ __global__ void __launch_bounds__(WARP_NT) mg_attn_reduce_k(const u16* __restric
 // [valid, stride) is masked to -inf (never a sampling candidate). NaN input propagates through tanh honestly.
 __global__ void __launch_bounds__(SC_NT) mg_scale_softcap_k(float* __restrict__ logits, long long total, int stride, int valid,
                                                             float scale, float cap) {
+    pdl_wait();
     for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (long long)gridDim.x * blockDim.x) {
         const int col = (int)(i % stride);
         const float x = logits[i];
         logits[i] = col < valid ? tanhf((x * scale) / cap) * cap : -INFINITY;
     }
+    pdl_trigger();
 }
 
 // ------------------------------------------------------------------------------------------ fused postnorm + prenorm
@@ -877,6 +978,7 @@ __global__ void __launch_bounds__(FUSED_NT) mg_postnorm_add_prenorm_k(const u16*
                                                                      const float* __restrict__ next_w,
                                                                      u16* __restrict__ normed, int hidden, float post_eps,
                                                                      float eps) {
+    pdl_wait();
     __shared__ __align__(16) u16 sh_r[MG_SH_RNEW_MAX];
     __shared__ float sm[FUSED_NT / 32];
     const size_t base = (size_t)blockIdx.x * hidden;
@@ -932,6 +1034,7 @@ __global__ void __launch_bounds__(FUSED_NT) mg_postnorm_add_prenorm_k(const u16*
         for (int i = 0; i < 8; ++i) o[i] = (f[i] * inv_r) * wv[i];
         *(uint4*)(normed + base + (size_t)v * 8) = pack8(o);
     }
+    pdl_trigger();
 }
 
 // ------------------------------------------------------------------------------------------ fused swiglu + rotate_in
@@ -945,6 +1048,7 @@ __global__ void __launch_bounds__(FUSED_NT) mg_postnorm_add_prenorm_k(const u16*
 // stored as fp16, so xh is bit-identical to gb_exl3_rotate_in. Blocks are (row, column-block) independent: row invariant.
 __global__ void __launch_bounds__(32) mg_swiglu_rot_in_k(const u16* __restrict__ gate, const u16* __restrict__ up,
                                                          const half* __restrict__ suh, half* __restrict__ xh, int k) {
+    pdl_wait();
     const int blk = blockIdx.x, row = blockIdx.y, lane = threadIdx.x;
     const int col = blk * 128 + 4 * lane;  // k % 128 == 0 -> col + 3 < k
     const size_t at = (size_t)row * k + col;
@@ -965,6 +1069,7 @@ __global__ void __launch_bounds__(32) mg_swiglu_rot_in_k(const u16* __restrict__
     out.x = *reinterpret_cast<const u32*>(&p0);
     out.y = *reinterpret_cast<const u32*>(&p1);
     *reinterpret_cast<uint2*>(xh + at) = out;
+    pdl_trigger();
 }
 
 // ------------------------------------------------------------------------------------------------------- launch helpers
@@ -975,6 +1080,125 @@ inline unsigned blocks_for(long long n, int nt) {
     long long b = (n + nt - 1) / nt;
     if (b > (1LL << 30)) b = 1LL << 30;
     return (unsigned)(b < 1 ? 1 : b);
+}
+
+// SM count, and the device's opt-in dynamic shared-memory limit (cached; 0 when unavailable).
+inline int mg_sm_count() {
+    static int cached[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return 0;
+    int n = cached[dev];
+    if (n == 0) {
+        if (cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || n <= 0) return 0;
+        cached[dev] = n;
+    }
+    return n;
+}
+inline int mg_optin_smem() {
+    static int cached[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return 0;
+    int n = cached[dev];
+    if (n == 0) {
+        if (cudaDeviceGetAttribute(&n, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess || n <= 0) return 0;
+        cached[dev] = n;
+    }
+    return n;
+}
+
+// Launch the shared-KV tensor-core split pass with B rows per CTA; B = 8 uses 52 KiB and B = 16 uses 96 KiB dynamic shared
+// memory (both opt-in, plus 256 B of static `msh_*[16]` state).
+template <int B>
+inline int mg_launch_tc(const void* q, const void* slots, int slot0, const void* pos, const void* block_table,
+                        const void* k_cache, const void* v_cache, void* part, int rows, int heads, int kv_heads,
+                        int window, int ring_pages, int kv_fmt, int max_pages, int n_slots, float scale,
+                        long long nsplit_grid, cudaStream_t st) {
+    const size_t smem = (size_t)(B * 256 + 512) * sizeof(uint4) + (size_t)(4 + 8) * 32 * B * sizeof(float);
+    if (smem > 48 * 1024) {
+        static int set_dev = 0;
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 32 || !((set_dev >> dev) & 1)) {
+            const cudaError_t e = cudaFuncSetAttribute(mg_attn_split_tc_k<B>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                       (int)smem);
+            if (e != cudaSuccess) return (int)e;
+            if (dev >= 0 && dev < 32) set_dev |= 1 << dev;
+        }
+    }
+    const dim3 grid((unsigned)((rows + B - 1) / B), (unsigned)kv_heads, (unsigned)nsplit_grid);
+    return gbp_pdl::launch_pdl(mg_pdl(), mg_attn_split_tc_k<B>, grid, dim3(32 * B), smem, st,
+                               (const u16*)q, (const int*)slots, slot0, (const int*)pos, (const int*)block_table,
+                               (const u8*)k_cache, (const u8*)v_cache, (float*)part, rows, heads, kv_heads, window,
+                               ring_pages, kv_fmt, max_pages, n_slots, scale);
+}
+
+inline int mg_attn_split_launch(const void* q, const void* slots, int slot0, const void* pos, const void* block_table,
+                                const void* k_cache, const void* v_cache, void* part, int rows, int heads, int kv_heads,
+                                int window, int ring_pages, int kv_fmt, int max_pages, int n_slots, float scale,
+                                int max_pos_hint, int force_b, void* stream) {
+    if (rows < 0 || rows > 65535 || heads <= 0 || kv_heads <= 0 || heads % kv_heads != 0 || window < 0 || ring_pages < 0 ||
+        (kv_fmt != 0 && kv_fmt != 1) || max_pages <= 0 || n_slots < 0 || !(scale > 0.0f) || !isfinite(scale))
+        return ERR_INVALID;
+    if (force_b != 0 && force_b != 4 && force_b != 8 && force_b != 16) return ERR_INVALID;
+    if (rows == 0) return 0;
+    if (q == nullptr || pos == nullptr || block_table == nullptr || k_cache == nullptr || v_cache == nullptr || part == nullptr)
+        return ERR_INVALID;
+    // grid.z is the slice bound: the largest len a row of this call can hold is min(window (if any), max_pages * PAGE,
+    // max_pos_hint + 1 (if given)), cut by the layer's own chunk (128 keys for a sliding-window layer, 512 for global) and
+    // SPLIT_MAX. That launches exactly the slices any row can own: 8/16 slices on a 1024/2048 SWA layer, and as many
+    // global slices as the call's context can reach. The part stride stays SPLIT_MAX, and a slice past a row's own count
+    // is never launched and never read by the reduce pass.
+    const int chunk = split_chunk_size(window);
+    long long len_cap = (long long)max_pages * (long long)PAGE;
+    if (window > 0 && (long long)window < len_cap) len_cap = window;
+    if (max_pos_hint > 0 && (long long)max_pos_hint + 1 < len_cap) len_cap = (long long)max_pos_hint + 1;
+    long long nsplit_grid = (len_cap + chunk - 1) / chunk;
+    if (nsplit_grid > SPLIT_MAX) nsplit_grid = SPLIT_MAX;
+    if (nsplit_grid < 1) nsplit_grid = 1;
+    const cudaStream_t st = gb_stream(stream);
+    if (heads / kv_heads == 16) {
+        // 16x KV-group tensor-core path: B rows per CTA (B in {4, 8, 16}; adaptive when force_b == 0), one warp per row,
+        // grid (ceil(rows / B), kv_heads, nsplit_grid). Pick the largest B whose row-block grid still fills the device's
+        // SMs (at least 96 when the SM count is unknown) and whose B <= rows (so idle warps are never launched): long
+        // contexts (nsplit 32..64) and prefill (rows >= 32) select B = 16 for 4x fewer KV reads, short sliding-window
+        // decode falls back to B = 8 or 4 to keep the card full. B never changes a row's bits.
+        int b = force_b;
+        if (b == 0) {
+            const int sm = mg_sm_count();
+            const long long target = sm > 0 ? sm : 96;
+            const long long work = (long long)kv_heads * nsplit_grid;
+            const int lim = mg_optin_smem();
+            const size_t msh_smem = 4 * 16 * sizeof(int);  // static msh_ok/slot/j0/j1[16], counts against the SM budget
+            const size_t smem16 = (size_t)(16 * 256 + 512) * sizeof(uint4) + (size_t)(4 + 8) * 32 * 16 * sizeof(float);
+            const size_t smem8 = (size_t)(8 * 256 + 512) * sizeof(uint4) + (size_t)(4 + 8) * 32 * 8 * sizeof(float);
+            b = 4;
+            if (rows >= 16 && (long long)((rows + 15) / 16) * work >= target &&
+                (lim == 0 || lim >= (int)(smem16 + msh_smem)))
+                b = 16;
+            else if (rows >= 8 && (long long)((rows + 7) / 8) * work >= target && (lim == 0 || lim >= (int)(smem8 + msh_smem)))
+                b = 8;
+        }
+        if (b == 16) {
+            const int lim = mg_optin_smem();
+            const size_t smem16 = (size_t)(16 * 256 + 512) * sizeof(uint4) + (size_t)(4 + 8) * 32 * 16 * sizeof(float);
+            if (lim > 0 && lim < (int)(smem16 + 4 * 16 * sizeof(int))) return ERR_INVALID;
+            return mg_launch_tc<16>(q, slots, slot0, pos, block_table, k_cache, v_cache, part, rows, heads, kv_heads,
+                                    window, ring_pages, kv_fmt, max_pages, n_slots, scale, nsplit_grid, st);
+        }
+        if (b == 8) {
+            const int lim = mg_optin_smem();
+            const size_t smem8 = (size_t)(8 * 256 + 512) * sizeof(uint4) + (size_t)(4 + 8) * 32 * 8 * sizeof(float);
+            if (lim > 0 && lim < (int)(smem8 + 4 * 16 * sizeof(int))) return ERR_INVALID;
+            return mg_launch_tc<8>(q, slots, slot0, pos, block_table, k_cache, v_cache, part, rows, heads, kv_heads,
+                                   window, ring_pages, kv_fmt, max_pages, n_slots, scale, nsplit_grid, st);
+        }
+        return mg_launch_tc<4>(q, slots, slot0, pos, block_table, k_cache, v_cache, part, rows, heads, kv_heads, window,
+                               ring_pages, kv_fmt, max_pages, n_slots, scale, nsplit_grid, st);
+    }
+    const dim3 grid((unsigned)nsplit_grid, (unsigned)((heads + HEADS_PER_CTA - 1) / HEADS_PER_CTA), (unsigned)rows);
+    return gbp_pdl::launch_pdl(mg_pdl(), mg_attn_split_k, grid, dim3(WARP_NT), 0, st, (const u16*)q,
+                               (const int*)slots, slot0, (const int*)pos, (const int*)block_table, (const u8*)k_cache,
+                               (const u8*)v_cache, (float*)part, rows, heads, kv_heads, window, ring_pages, kv_fmt,
+                               max_pages, n_slots, scale);
 }
 
 }  // namespace
@@ -992,10 +1216,10 @@ GB_EXPORT int gb_mg_kv_write(const void* k, const void* v, const void* slots, co
         k_cache == nullptr || v_cache == nullptr)
         return ERR_INVALID;
     const long long warps = (long long)rows * kv_heads;
-    mg_kv_write_k<<<blocks_for(warps, WARP_NT / 32), WARP_NT, 0, gb_stream(stream)>>>(
-        (const u16*)k, (const u16*)v, (const int*)slots, (const int*)pos, (const int*)block_table, (u8*)k_cache,
-        (u8*)v_cache, rows, kv_heads, max_pages, n_slots, kv_fmt, ring_pages);
-    return GB_CHECK_LAUNCH();
+    return gbp_pdl::launch_pdl(mg_pdl(), mg_kv_write_k, blocks_for(warps, WARP_NT / 32), dim3(WARP_NT), 0,
+                               gb_stream(stream), (const u16*)k, (const u16*)v, (const int*)slots, (const int*)pos,
+                               (const int*)block_table, (u8*)k_cache, (u8*)v_cache, rows, kv_heads, max_pages, n_slots,
+                               kv_fmt, ring_pages);
 }
 
 // Attention split pass (see mg_attn_split_k). q bf16 [rows, heads, 128]; slots i32 [rows] (or nullptr: slot0 for every row);
@@ -1009,43 +1233,18 @@ GB_EXPORT int gb_mg_attn_split(const void* q, const void* slots, int slot0, cons
                                const void* k_cache, const void* v_cache, void* part, int rows, int heads, int kv_heads,
                                int window, int ring_pages, int kv_fmt, int max_pages, int n_slots, float scale,
                                int max_pos_hint, void* stream) {
-    if (rows < 0 || rows > 65535 || heads <= 0 || kv_heads <= 0 || heads % kv_heads != 0 || window < 0 || ring_pages < 0 ||
-        (kv_fmt != 0 && kv_fmt != 1) || max_pages <= 0 || n_slots < 0 || !(scale > 0.0f) || !isfinite(scale))
-        return ERR_INVALID;
-    if (rows == 0) return 0;
-    if (q == nullptr || pos == nullptr || block_table == nullptr || k_cache == nullptr || v_cache == nullptr || part == nullptr)
-        return ERR_INVALID;
-    // 16x KV-group tensor-core path: 4-warp CTA per (4-row block, kv head, slice) when heads / kv_heads == 16
-    // (Muse-Glimmer 32Q/2KV). Legacy path: one 4-warp CTA per (row, 4 heads, slice).
-    // grid.z is the slice bound: the largest len a row of this call can hold is min(window (if any), max_pages * PAGE,
-    // max_pos_hint + 1 (if given)), cut by the layer's own chunk (128 keys for a sliding-window layer, 512 for global) and
-    // SPLIT_MAX. That launches exactly the slices any row can own: 8/16 slices on a 1024/2048 SWA layer (all 128 CTAs on
-    // an RTX 4090 at a 16-row verify instead of 32), and as many global slices as the call's context can reach. The part
-    // stride stays SPLIT_MAX, and a slice past a row's own count is never launched and never read by the reduce pass.
-    const int chunk = split_chunk_size(window);
-    long long len_cap = (long long)max_pages * (long long)PAGE;
-    if (window > 0 && (long long)window < len_cap) len_cap = window;
-    if (max_pos_hint > 0 && (long long)max_pos_hint + 1 < len_cap) len_cap = (long long)max_pos_hint + 1;
-    long long nsplit_grid = (len_cap + chunk - 1) / chunk;
-    if (nsplit_grid > SPLIT_MAX) nsplit_grid = SPLIT_MAX;
-    if (nsplit_grid < 1) nsplit_grid = 1;
-    if (heads / kv_heads == 16) {
-        // 16x KV-group tensor-core path: 128 threads (4 warps), one warp per row of a 4-row block, grid
-        // (ceil(rows/4), kv_heads, nsplit_grid). Row blocks are the fastest grid dimension so the CTAs of one slice
-        // that share pages run together (L2).
-        const dim3 grid((unsigned)((rows + 3) / 4), (unsigned)kv_heads, (unsigned)nsplit_grid);
-        mg_attn_split_k<<<grid, WARP_NT, 0, gb_stream(stream)>>>(
-            (const u16*)q, (const int*)slots, slot0, (const int*)pos, (const int*)block_table, (const u8*)k_cache,
-            (const u8*)v_cache, (float*)part, rows, heads, kv_heads, window, ring_pages, kv_fmt, max_pages, n_slots,
-            scale);
-    } else {
-        const dim3 grid((unsigned)nsplit_grid, (unsigned)((heads + HEADS_PER_CTA - 1) / HEADS_PER_CTA), (unsigned)rows);
-        mg_attn_split_k<<<grid, WARP_NT, 0, gb_stream(stream)>>>(
-            (const u16*)q, (const int*)slots, slot0, (const int*)pos, (const int*)block_table, (const u8*)k_cache,
-            (const u8*)v_cache, (float*)part, rows, heads, kv_heads, window, ring_pages, kv_fmt, max_pages, n_slots,
-            scale);
-    }
-    return GB_CHECK_LAUNCH();
+    return mg_attn_split_launch(q, slots, slot0, pos, block_table, k_cache, v_cache, part, rows, heads, kv_heads, window,
+                                ring_pages, kv_fmt, max_pages, n_slots, scale, max_pos_hint, 0, stream);
+}
+
+// gb_mg_attn_split with an explicit rows-per-CTA for the 16x KV-group tensor-core path (0 = adaptive): 4, 8 or 16. B
+// never changes a row's bits (mg_attn_split_tc_k), so this is a test hook for B = 4 / 8 / 16 bit-identity.
+GB_EXPORT int gb_mg_attn_split_b(const void* q, const void* slots, int slot0, const void* pos, const void* block_table,
+                                 const void* k_cache, const void* v_cache, void* part, int rows, int heads, int kv_heads,
+                                 int window, int ring_pages, int kv_fmt, int max_pages, int n_slots, float scale,
+                                 int max_pos_hint, int rows_per_cta, void* stream) {
+    return mg_attn_split_launch(q, slots, slot0, pos, block_table, k_cache, v_cache, part, rows, heads, kv_heads, window,
+                                ring_pages, kv_fmt, max_pages, n_slots, scale, max_pos_hint, rows_per_cta, stream);
 }
 
 // Attention reduce pass (see mg_attn_reduce_k). gate bf16 [rows, heads, 128] or nullptr (no sigmoid gate); out bf16
@@ -1056,10 +1255,24 @@ GB_EXPORT int gb_mg_attn_reduce(const void* gate, const void* slots, int slot0, 
     if (rows == 0) return 0;
     if (pos == nullptr || part == nullptr || out == nullptr) return ERR_INVALID;
     const dim3 grid((unsigned)((heads + HEADS_PER_CTA - 1) / HEADS_PER_CTA), (unsigned)rows);
-    mg_attn_reduce_k<<<grid, WARP_NT, 0, gb_stream(stream)>>>(
-        (const u16*)gate, (const int*)slots, slot0, (const int*)pos, (const float*)part, (u16*)out, rows, heads, window,
-        n_slots);
-    return GB_CHECK_LAUNCH();
+    return gbp_pdl::launch_pdl(mg_pdl(), mg_attn_reduce_k, grid, dim3(WARP_NT), 0, gb_stream(stream), (const u16*)gate,
+                               (const int*)slots, slot0, (const int*)pos, (const float*)part, (u16*)out, rows, heads,
+                               window, n_slots);
+}
+
+// Fused attention reduce + EXL3 rotate-in (see mg_attn_reduce_rot_in_k): the same inputs as gb_mg_attn_reduce plus
+// `suh` fp16 [heads * 128], writing fp16 xh [rows, heads * 128] directly. Bit-identical to running gb_mg_attn_reduce
+// and then gb_exl3_rotate_in(out, BF16, suh, xh, rows, heads * 128).
+GB_EXPORT int gb_mg_attn_reduce_rot_in(const void* gate, const void* slots, int slot0, const void* pos, const void* part,
+                                       const void* suh, void* xh, int rows, int heads, int window, int n_slots,
+                                       void* stream) {
+    if (rows < 0 || rows > 65535 || heads <= 0 || window < 0 || n_slots < 0) return ERR_INVALID;
+    if (rows == 0) return 0;
+    if (pos == nullptr || part == nullptr || suh == nullptr || xh == nullptr) return ERR_INVALID;
+    const dim3 grid((unsigned)((heads + HEADS_PER_CTA - 1) / HEADS_PER_CTA), (unsigned)rows);
+    return gbp_pdl::launch_pdl(mg_pdl(), mg_attn_reduce_rot_in_k, grid, dim3(WARP_NT), 0, gb_stream(stream),
+                               (const u16*)gate, (const int*)slots, slot0, (const int*)pos, (const float*)part,
+                               (const half*)suh, (half*)xh, rows, heads, window, n_slots);
 }
 
 // Scaled logit softcap in place: logits f32 [rows, stride]; columns [0, valid) -> cap * tanh((x * scale) / cap); columns
@@ -1070,9 +1283,8 @@ GB_EXPORT int gb_mg_scale_softcap(void* logits, long long rows, int stride, int 
     const long long total = rows * (long long)stride;
     if (total == 0) return 0;
     if (logits == nullptr) return ERR_INVALID;
-    mg_scale_softcap_k<<<blocks_for(total, SC_NT), SC_NT, 0, gb_stream(stream)>>>((float*)logits, total, stride, valid, scale,
-                                                                                  cap);
-    return GB_CHECK_LAUNCH();
+    return gbp_pdl::launch_pdl(mg_pdl(), mg_scale_softcap_k, blocks_for(total, SC_NT), dim3(SC_NT), 0, gb_stream(stream),
+                               (float*)logits, total, stride, valid, scale, cap);
 }
 
 // Fused post-attention RMSNorm + residual add + pre-feedforward RMSNorm (see mg_postnorm_add_prenorm_k). x bf16
@@ -1086,9 +1298,9 @@ GB_EXPORT int gb_mg_postnorm_add_prenorm(const void* x, const void* post_w, void
     if (x == nullptr || post_w == nullptr || res == nullptr || next_w == nullptr || normed == nullptr) return ERR_INVALID;
     if (!aligned16(x) || !aligned16(post_w) || !aligned16(res) || !aligned16(next_w) || !aligned16(normed))
         return ERR_INVALID;
-    mg_postnorm_add_prenorm_k<<<rows, FUSED_NT, 0, gb_stream(stream)>>>(
-        (const u16*)x, (const float*)post_w, (u16*)res, (const float*)next_w, (u16*)normed, hidden, post_eps, eps);
-    return GB_CHECK_LAUNCH();
+    return gbp_pdl::launch_pdl(mg_pdl(), mg_postnorm_add_prenorm_k, dim3((unsigned)rows), dim3(FUSED_NT), 0,
+                               gb_stream(stream), (const u16*)x, (const float*)post_w, (u16*)res, (const float*)next_w,
+                               (u16*)normed, hidden, post_eps, eps);
 }
 
 // Fused SwiGLU + EXL3 rotate-in (see mg_swiglu_rot_in_k). gate, up bf16 [rows, k]; suh fp16 [k]; xh fp16 [rows, k] (out).
@@ -1100,7 +1312,6 @@ GB_EXPORT int gb_mg_swiglu_rot_in(const void* gate, const void* up, const void* 
     if (rows == 0) return 0;
     if (gate == nullptr || up == nullptr || suh == nullptr || xh == nullptr) return ERR_INVALID;
     const dim3 grid((unsigned)(k / 128), (unsigned)rows);
-    mg_swiglu_rot_in_k<<<grid, 32, 0, gb_stream(stream)>>>((const u16*)gate, (const u16*)up, (const half*)suh,
-                                                           (half*)xh, k);
-    return GB_CHECK_LAUNCH();
+    return gbp_pdl::launch_pdl(mg_pdl(), mg_swiglu_rot_in_k, grid, dim3(32), 0, gb_stream(stream), (const u16*)gate,
+                               (const u16*)up, (const half*)suh, (half*)xh, k);
 }

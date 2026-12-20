@@ -3,7 +3,9 @@
 //! * the GEMM matches an fp64 matmul of the dequantized weights (`cos > 0.995` for Q4, `> 0.98` for Q3);
 //! * packing columns in 128-aligned chunks at a column offset gives the same bytes as one-shot packing;
 //! * the GEMM is row invariant across `m` and across 16-row tiles (a row's bits are the same alone, in a batch, or
-//!   in a later tile).
+//!   in a later tile);
+//! * the widened row-tile kernels (32 rows per CTA at `m = 17..=32`, 64 above) are bit-for-bit equal to calling the
+//!   GEMM on each 16-row slice individually.
 
 use gb_cuda::dflash2::{qhead_gemm, qhead_pack, qhead_packed_bytes, qhead_scales_bytes, qhead_words};
 use gb_cuda::{device_available, DevBuf, Stream};
@@ -258,6 +260,72 @@ fn q4_pack_and_gemm_match_the_reference_and_are_row_invariant() {
 #[test]
 fn q3_pack_and_gemm_match_the_reference_and_are_row_invariant() {
     run(3, 512, 512, 20, 0.98, 0x51f1_0003);
+}
+
+/// The widened row-tile kernels (`RT = 1` for `m <= 16`, `RT = 2` for `17..=32`, `RT = 4` above) run each row's
+/// arithmetic exactly as the 16-row kernel does, so `qhead_gemm` at any `m` is bit-for-bit the concatenation of its
+/// 16-row slices called individually (each of those takes the `RT = 1` path). Checked at the tile boundaries and at
+/// the batched sizes (`C = 2` -> `m = 30` rows, `C = 4` -> `m = 60` rows) for both widths.
+fn run_row_tiles(bits: u8, k: usize, n: usize, ms: &[usize]) {
+    if !device_available() {
+        eprintln!("no CUDA device: not run");
+        return;
+    }
+    let st = Stream::new().unwrap();
+    let m_max = *ms.iter().max().unwrap();
+    let mut rng = Lcg(0x51f1_7000 ^ bits as u64);
+    let w: Vec<f32> = (0..k * n).map(|_| draw(&mut rng)).collect();
+    let w_h: Vec<u16> = w.iter().map(|&v| f16_bits(v)).collect();
+    let x: Vec<f32> = (0..m_max * k).map(|_| draw(&mut rng)).collect();
+    let x_h: Vec<u16> = x.iter().map(|&v| f16_bits(v)).collect();
+    let dw: DevBuf = DevBuf::from_slice(&w_h).unwrap();
+    let mut packed = DevBuf::zeroed(qhead_packed_bytes(k, n, bits).unwrap()).unwrap();
+    let mut scales = DevBuf::zeroed(qhead_scales_bytes(k, n)).unwrap();
+    qhead_pack(&dw, &mut packed, &mut scales, k, n, 0, bits, &st).unwrap();
+    st.sync().unwrap();
+
+    for &m in ms {
+        let dx: DevBuf = DevBuf::from_slice(&x_h[..m * k]).unwrap();
+        let mut c = DevBuf::zeroed(m * n * 4).unwrap();
+        qhead_gemm(&dx, &packed, &scales, &mut c, m, k, n, bits, &st).unwrap();
+        st.sync().unwrap();
+        let got = c.to_vec::<u32>().unwrap();
+
+        // every 16-row slice through its own m <= 16 call (the RT = 1 kernel)
+        let mut want: Vec<u32> = Vec::with_capacity(m * n);
+        let mut r = 0usize;
+        while r < m {
+            let len = (m - r).min(16);
+            let ds: DevBuf = DevBuf::from_slice(&x_h[r * k..(r + len) * k]).unwrap();
+            let mut cs = DevBuf::zeroed(len * n * 4).unwrap();
+            qhead_gemm(&ds, &packed, &scales, &mut cs, len, k, n, bits, &st).unwrap();
+            st.sync().unwrap();
+            want.extend_from_slice(&cs.to_vec::<u32>().unwrap());
+            r += len;
+        }
+        let bad = got.iter().zip(&want).filter(|(a, b)| a != b).count();
+        assert_eq!(bad, 0, "Q{bits} m={m}: {bad} of {} fp32 words differ from the 16-row-slice calls", m * n);
+
+        // the last row on its own (m = 1): row invariance across the widest tile
+        let dlast: DevBuf = DevBuf::from_slice(&x_h[(m - 1) * k..m * k]).unwrap();
+        let mut clast = DevBuf::zeroed(n * 4).unwrap();
+        qhead_gemm(&dlast, &packed, &scales, &mut clast, 1, k, n, bits, &st).unwrap();
+        st.sync().unwrap();
+        let yl = clast.to_vec::<u32>().unwrap();
+        assert_eq!(&got[(m - 1) * n..m * n], &yl[..], "Q{bits} m={m}: last row differs when run alone");
+    }
+    eprintln!("Q{bits} {k}x{n}: bit-identical across m = {ms:?}");
+}
+
+#[test]
+fn q4_row_tiles_are_bit_identical_to_sixteen_row_slices() {
+    // tile boundaries around 16 / 32 / 64, plus the batched draft sizes C=2 (30 rows) and C=4 (60 rows)
+    run_row_tiles(4, 384, 384, &[1, 15, 16, 17, 30, 32, 33, 45, 60, 64, 75]);
+}
+
+#[test]
+fn q3_row_tiles_are_bit_identical_to_sixteen_row_slices() {
+    run_row_tiles(3, 384, 384, &[1, 15, 16, 17, 30, 32, 33, 45, 60, 64, 75]);
 }
 
 #[test]

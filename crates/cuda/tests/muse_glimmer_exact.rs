@@ -1433,3 +1433,717 @@ fn gpu_swiglu_rot_in_matches_unfused_swiglu_and_rotate_in() {
         }
     }
 }
+
+// ------------------------------------------------------------------ shared-KV tensor-core rows-per-CTA tests
+
+/// `gb_mg_attn_split_b` + `gb_mg_attn_reduce` with an explicit rows-per-CTA `b` (4 / 8 / 16) for the 16x KV-group
+/// tensor-core split pass; `slots = None` is the prefill layout (`slot0` for every row). Returns the bf16 output.
+#[cfg(not(gb_no_cuda))]
+unsafe fn dev_attn_forced_b(
+    st: &Stream,
+    q: &[u16],
+    gate: Option<&[u16]>,
+    positions: &[i32],
+    slots: Option<&[i32]>,
+    slot0: i32,
+    table: &[i32],
+    kc: &[u8],
+    vc: &[u8],
+    rows: usize,
+    heads: usize,
+    kv_heads: usize,
+    window: usize,
+    ring_pages: usize,
+    fmt: KvFmt,
+    max_pages: usize,
+    b: i32,
+    scale: f32,
+) -> Vec<u16> {
+    extern "C" {
+        fn gb_mg_attn_split_b(
+            q: *const core::ffi::c_void,
+            slots: *const core::ffi::c_void,
+            slot0: i32,
+            pos: *const core::ffi::c_void,
+            block_table: *const core::ffi::c_void,
+            k_cache: *const core::ffi::c_void,
+            v_cache: *const core::ffi::c_void,
+            part: *mut core::ffi::c_void,
+            rows: i32,
+            heads: i32,
+            kv_heads: i32,
+            window: i32,
+            ring_pages: i32,
+            kv_fmt: i32,
+            max_pages: i32,
+            n_slots: i32,
+            scale: f32,
+            max_pos_hint: i32,
+            rows_per_cta: i32,
+            stream: *mut core::ffi::c_void,
+        ) -> i32;
+        fn gb_mg_attn_reduce(
+            gate: *const core::ffi::c_void,
+            slots: *const core::ffi::c_void,
+            slot0: i32,
+            pos: *const core::ffi::c_void,
+            part: *const core::ffi::c_void,
+            out: *mut core::ffi::c_void,
+            rows: i32,
+            heads: i32,
+            window: i32,
+            n_slots: i32,
+            stream: *mut core::ffi::c_void,
+        ) -> i32;
+    }
+    let n_slots = table.len() / max_pages;
+    let qd = DevBuf::from_slice(q).unwrap();
+    let gd = gate.map(|g| DevBuf::from_slice(g).unwrap());
+    let sd = slots.map(|s| DevBuf::from_slice(s).unwrap());
+    let pd = DevBuf::from_slice(positions).unwrap();
+    let td = DevBuf::from_slice(table).unwrap();
+    let kd = DevBuf::from_slice(kc).unwrap();
+    let vd = DevBuf::from_slice(vc).unwrap();
+    let part = DevBuf::zeroed(mg::attn_split_scratch_bytes(rows, heads)).unwrap();
+    let out = DevBuf::zeroed(rows * heads * HD * 2).unwrap();
+    let slots_ptr = sd.as_ref().map_or(core::ptr::null(), |d| d.ptr());
+    let rc = gb_mg_attn_split_b(
+        qd.ptr(),
+        slots_ptr,
+        slot0,
+        pd.ptr(),
+        td.ptr(),
+        kd.ptr(),
+        vd.ptr(),
+        part.ptr(),
+        rows as i32,
+        heads as i32,
+        kv_heads as i32,
+        window as i32,
+        ring_pages as i32,
+        fmt.code(),
+        max_pages as i32,
+        n_slots as i32,
+        scale,
+        0,
+        b,
+        st.raw(),
+    );
+    assert_eq!(rc, 0, "gb_mg_attn_split_b(b={b}) failed with {rc}");
+    let gate_ptr = gd.as_ref().map_or(core::ptr::null(), |d| d.ptr());
+    let rc = gb_mg_attn_reduce(
+        gate_ptr,
+        slots_ptr,
+        slot0,
+        pd.ptr(),
+        part.ptr(),
+        out.ptr(),
+        rows as i32,
+        heads as i32,
+        window as i32,
+        n_slots as i32,
+        st.raw(),
+    );
+    assert_eq!(rc, 0, "gb_mg_attn_reduce failed with {rc}");
+    st.sync().unwrap();
+    let mut got = vec![0u16; rows * heads * HD];
+    out.download(&mut got).unwrap();
+    got
+}
+
+#[cfg(gb_no_cuda)]
+unsafe fn dev_attn_forced_b(
+    _st: &Stream,
+    _q: &[u16],
+    _gate: Option<&[u16]>,
+    _positions: &[i32],
+    _slots: Option<&[i32]>,
+    _slot0: i32,
+    _table: &[i32],
+    _kc: &[u8],
+    _vc: &[u8],
+    _rows: usize,
+    _heads: usize,
+    _kv_heads: usize,
+    _window: usize,
+    _ring_pages: usize,
+    _fmt: KvFmt,
+    _max_pages: usize,
+    _b: i32,
+    _scale: f32,
+) -> Vec<u16> {
+    unreachable!("no CUDA device in the stub build")
+}
+
+/// The 16x KV-group tensor-core split pass with B = 4, 8 and 16 rows per CTA produces bit-identical outputs for every
+/// row, across BF16 and Q4 KV, sliding-window ring wrap and global multi-chunk paging, odd row counts (1, 3, 7, 15,
+/// 16, 17, 33), decode (slots) and prefill (slot0) calls; the adaptive dispatch agrees with the forced-B launches,
+/// including the sparse-table case whose 64-slice grid makes it select B = 16 for 16 rows and B = 8 for 8 rows.
+#[test]
+fn gpu_tc_rows_per_cta_4_8_16_are_bit_identical_bf16_q4_swa_global_odd_rows_decode_prefill() {
+    let Some(st) = gpu_stream() else { return };
+    let (heads, kv_heads) = (32usize, 2usize);
+    let mut rng = Lcg(0x007c_0b1d);
+    let max_rows = 33usize;
+    let base_q = rng.bf16s(max_rows * heads * HD, 1.0);
+    let base_gate = rng.bf16s(max_rows * heads * HD, 4.0);
+    let swa_pos = [2304i32, 2305, 2310, 2330, 2352, 2400, 2450, 2500, 2530, 2559, 2560, 2561, 2570, 2580, 2590, 2599];
+    let global_pos = [0i32, 37, 511, 512, 900, 1024, 1025, 1100, 1199];
+    let row_counts = [1usize, 3, 7, 15, 16, 17, 33];
+    let cases: [(usize, usize, usize, usize, &[i32]); 2] = [(2048, 9, 9, 2600, &swa_pos), (0, 0, 5, 1200, &global_pos)];
+    for (window, ring_pages, max_pages, ctx, positions_base) in cases {
+        let table: Vec<i32> = (0..max_pages as i32).collect();
+        let k = rng.bf16s(ctx * kv_heads * HD, 1.0);
+        let v = rng.bf16s(ctx * kv_heads * HD, 1.0);
+        let pos_all: Vec<i32> = (0..ctx as i32).collect();
+        let slots_all = vec![0i32; ctx];
+        for fmt in [KvFmt::Bf16, KvFmt::Q4] {
+            let (kc, vc, _) = write_cache_host(&k, &v, &slots_all, &pos_all, &table, kv_heads, max_pages, 1, fmt, ring_pages);
+            for &rows in &row_counts {
+                let q = &base_q[..rows * heads * HD];
+                let gate = &base_gate[..rows * heads * HD];
+                let positions: Vec<i32> = (0..rows).map(|i| positions_base[i % positions_base.len()]).collect();
+                let rslots = vec![0i32; rows];
+                let mut ref_b4: Option<Vec<u16>> = None;
+                for &b in &[4i32, 8, 16] {
+                    let dec = unsafe {
+                        dev_attn_forced_b(
+                            &st,
+                            q,
+                            Some(gate),
+                            &positions,
+                            Some(&rslots),
+                            0,
+                            &table,
+                            &kc,
+                            &vc,
+                            rows,
+                            heads,
+                            kv_heads,
+                            window,
+                            ring_pages,
+                            fmt,
+                            max_pages,
+                            b,
+                            SCALE,
+                        )
+                    };
+                    if let Some(r) = &ref_b4 {
+                        assert_eq!(&dec, r, "B={b} differs from B=4 (fmt={fmt:?} window={window} rows={rows})");
+                    } else {
+                        ref_b4 = Some(dec.clone());
+                    }
+                    let pref = unsafe {
+                        dev_attn_forced_b(
+                            &st,
+                            q,
+                            Some(gate),
+                            &positions,
+                            None,
+                            0,
+                            &table,
+                            &kc,
+                            &vc,
+                            rows,
+                            heads,
+                            kv_heads,
+                            window,
+                            ring_pages,
+                            fmt,
+                            max_pages,
+                            b,
+                            SCALE,
+                        )
+                    };
+                    assert_eq!(pref, dec, "prefill != decode (B={b} fmt={fmt:?} window={window} rows={rows})");
+                }
+                if rows == 16 || rows == 33 {
+                    let auto = dev_attn_decode(
+                        &st,
+                        q,
+                        Some(gate),
+                        &positions,
+                        &rslots,
+                        &table,
+                        &kc,
+                        &vc,
+                        heads,
+                        kv_heads,
+                        window,
+                        ring_pages,
+                        fmt,
+                        max_pages,
+                        SCALE,
+                    );
+                    assert_eq!(
+                        &auto,
+                        ref_b4.as_ref().unwrap(),
+                        "adaptive dispatch differs from B=4 (fmt={fmt:?} window={window} rows={rows})"
+                    );
+                }
+            }
+        }
+    }
+    // Adaptive dispatch picks B = 8 / 16 when the slice grid fills the card: a sparse 256-page table gives
+    // nsplit_grid = SPLIT_MAX = 64, so rows = 8 selects B = 8 and rows = 16 selects B = 16 on both 48-SM and 128-SM
+    // devices; their bits must equal the forced B = 4 / 8 / 16 launches.
+    {
+        let max_pages = 256usize;
+        let ctx = 1200usize;
+        let mut table = vec![-1i32; max_pages];
+        for (i, t) in table.iter_mut().take(5).enumerate() {
+            *t = i as i32;
+        }
+        let k = rng.bf16s(ctx * kv_heads * HD, 1.0);
+        let v = rng.bf16s(ctx * kv_heads * HD, 1.0);
+        let pos_all: Vec<i32> = (0..ctx as i32).collect();
+        let slots_all = vec![0i32; ctx];
+        for fmt in [KvFmt::Bf16, KvFmt::Q4] {
+            let (kc, vc, _) = write_cache_host(&k, &v, &slots_all, &pos_all, &table, kv_heads, max_pages, 1, fmt, 0);
+            for &rows in &[8usize, 16] {
+                let q = &base_q[..rows * heads * HD];
+                let gate = &base_gate[..rows * heads * HD];
+                let positions: Vec<i32> = (0..rows).map(|i| global_pos[i % global_pos.len()]).collect();
+                let rslots = vec![0i32; rows];
+                let auto = dev_attn_decode(
+                    &st,
+                    q,
+                    Some(gate),
+                    &positions,
+                    &rslots,
+                    &table,
+                    &kc,
+                    &vc,
+                    heads,
+                    kv_heads,
+                    0,
+                    0,
+                    fmt,
+                    max_pages,
+                    SCALE,
+                );
+                for &b in &[4i32, 8, 16] {
+                    let forced = unsafe {
+                        dev_attn_forced_b(
+                            &st,
+                            q,
+                            Some(gate),
+                            &positions,
+                            Some(&rslots),
+                            0,
+                            &table,
+                            &kc,
+                            &vc,
+                            rows,
+                            heads,
+                            kv_heads,
+                            0,
+                            0,
+                            fmt,
+                            max_pages,
+                            b,
+                            SCALE,
+                        )
+                    };
+                    assert_eq!(auto, forced, "adaptive differs from forced B={b} (fmt={fmt:?} rows={rows} sparse table)");
+                }
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ fused attn reduce + rotate-in tests
+
+/// Run the public split pass and return the split scratch.
+#[cfg(not(gb_no_cuda))]
+unsafe fn dev_attn_split_part(
+    st: &Stream,
+    q: &[u16],
+    positions: &[i32],
+    slots: Option<&[i32]>,
+    slot0: i32,
+    table: &[i32],
+    kc: &[u8],
+    vc: &[u8],
+    rows: usize,
+    heads: usize,
+    kv_heads: usize,
+    window: usize,
+    ring_pages: usize,
+    fmt: KvFmt,
+    max_pages: usize,
+    scale: f32,
+) -> DevBuf {
+    extern "C" {
+        fn gb_mg_attn_split(
+            q: *const core::ffi::c_void,
+            slots: *const core::ffi::c_void,
+            slot0: i32,
+            pos: *const core::ffi::c_void,
+            block_table: *const core::ffi::c_void,
+            k_cache: *const core::ffi::c_void,
+            v_cache: *const core::ffi::c_void,
+            part: *mut core::ffi::c_void,
+            rows: i32,
+            heads: i32,
+            kv_heads: i32,
+            window: i32,
+            ring_pages: i32,
+            kv_fmt: i32,
+            max_pages: i32,
+            n_slots: i32,
+            scale: f32,
+            max_pos_hint: i32,
+            stream: *mut core::ffi::c_void,
+        ) -> i32;
+    }
+    let n_slots = table.len() / max_pages;
+    let qd = DevBuf::from_slice(q).unwrap();
+    let sd = slots.map(|s| DevBuf::from_slice(s).unwrap());
+    let pd = DevBuf::from_slice(positions).unwrap();
+    let td = DevBuf::from_slice(table).unwrap();
+    let kd = DevBuf::from_slice(kc).unwrap();
+    let vd = DevBuf::from_slice(vc).unwrap();
+    let part = DevBuf::zeroed(mg::attn_split_scratch_bytes(rows, heads)).unwrap();
+    let slots_ptr = sd.as_ref().map_or(core::ptr::null(), |d| d.ptr());
+    let rc = gb_mg_attn_split(
+        qd.ptr(),
+        slots_ptr,
+        slot0,
+        pd.ptr(),
+        td.ptr(),
+        kd.ptr(),
+        vd.ptr(),
+        part.ptr(),
+        rows as i32,
+        heads as i32,
+        kv_heads as i32,
+        window as i32,
+        ring_pages as i32,
+        fmt.code(),
+        max_pages as i32,
+        n_slots as i32,
+        scale,
+        0,
+        st.raw(),
+    );
+    assert_eq!(rc, 0, "gb_mg_attn_split failed with {rc}");
+    st.sync().unwrap();
+    part
+}
+
+/// Run the unfused reduce pass into a fresh bf16 output buffer.
+#[cfg(not(gb_no_cuda))]
+unsafe fn dev_attn_reduce_out(
+    st: &Stream,
+    gate: Option<&[u16]>,
+    slots: Option<&[i32]>,
+    slot0: i32,
+    positions: &[i32],
+    part: &DevBuf,
+    rows: usize,
+    heads: usize,
+    window: usize,
+    n_slots: usize,
+) -> DevBuf {
+    extern "C" {
+        fn gb_mg_attn_reduce(
+            gate: *const core::ffi::c_void,
+            slots: *const core::ffi::c_void,
+            slot0: i32,
+            pos: *const core::ffi::c_void,
+            part: *const core::ffi::c_void,
+            out: *mut core::ffi::c_void,
+            rows: i32,
+            heads: i32,
+            window: i32,
+            n_slots: i32,
+            stream: *mut core::ffi::c_void,
+        ) -> i32;
+    }
+    let gd = gate.map(|g| DevBuf::from_slice(g).unwrap());
+    let sd = slots.map(|s| DevBuf::from_slice(s).unwrap());
+    let pd = DevBuf::from_slice(positions).unwrap();
+    let out = DevBuf::zeroed(rows * heads * HD * 2).unwrap();
+    let gate_ptr = gd.as_ref().map_or(core::ptr::null(), |d| d.ptr());
+    let slots_ptr = sd.as_ref().map_or(core::ptr::null(), |d| d.ptr());
+    let rc = gb_mg_attn_reduce(
+        gate_ptr,
+        slots_ptr,
+        slot0,
+        pd.ptr(),
+        part.ptr(),
+        out.ptr(),
+        rows as i32,
+        heads as i32,
+        window as i32,
+        n_slots as i32,
+        st.raw(),
+    );
+    assert_eq!(rc, 0, "gb_mg_attn_reduce failed with {rc}");
+    st.sync().unwrap();
+    out
+}
+
+#[cfg(gb_no_cuda)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn dev_attn_split_part(
+    _st: &Stream,
+    _q: &[u16],
+    _positions: &[i32],
+    _slots: Option<&[i32]>,
+    _slot0: i32,
+    _table: &[i32],
+    _kc: &[u8],
+    _vc: &[u8],
+    _rows: usize,
+    _heads: usize,
+    _kv_heads: usize,
+    _window: usize,
+    _ring_pages: usize,
+    _fmt: KvFmt,
+    _max_pages: usize,
+    _scale: f32,
+) -> DevBuf {
+    unreachable!("no CUDA device in the stub build")
+}
+
+#[cfg(gb_no_cuda)]
+unsafe fn dev_attn_reduce_out(
+    _st: &Stream,
+    _gate: Option<&[u16]>,
+    _slots: Option<&[i32]>,
+    _slot0: i32,
+    _positions: &[i32],
+    _part: &DevBuf,
+    _rows: usize,
+    _heads: usize,
+    _window: usize,
+    _n_slots: usize,
+) -> DevBuf {
+    unreachable!("no CUDA device in the stub build")
+}
+
+/// `mg::attn_reduce_rot_in` is bit-identical to the unfused reduce pass followed by `gb_exl3_rotate_in` (BF16 input),
+/// with and without the sigmoid gate, for bf16 and q4 KV over sliding-window ring and global multi-chunk paging, with
+/// invalid rows (negative pos, invalid slot) writing zero fp16. `attn_decode_rot_in` / `attn_prefill_rot_in` are
+/// bit-identical to `attn_decode` / `attn_prefill` followed by rotate-in, and prefill equals decode.
+#[test]
+fn gpu_attn_reduce_rot_in_is_bit_identical_to_unfused_reduce_and_rotate_in() {
+    let Some(st) = gpu_stream() else { return };
+    let (heads, kv_heads) = (32usize, 2usize);
+    let mut rng = Lcg(0x009f_0b71);
+    const SV: [u16; 16] = [
+        0x3C00, 0xBC00, 0x3800, 0xB800, 0x3400, 0x3E00, 0x4200, 0x4000, 0xC200, 0x2000, 0x2C00, 0x3000, 0x3600, 0x3A00, 0x3C80,
+        0xBC80,
+    ];
+    let suh: Vec<u16> = (0..heads * HD).map(|i| SV[((i * 7) ^ (i >> 3)) % SV.len()]).collect();
+    let suh_d = DevBuf::from_slice(&suh).unwrap();
+    // Row 1 has a negative position and row 2 an invalid slot; the other rows alternate between slots 0 and 1.
+    let swa_positions = [1024i32, -1, 1300, 1280, 1025, 1279, 1399, 0, 1023, 1100, 1200, 1279, 400, 1301, 1350, 1399];
+    let global_positions = [-1i32, 1024, 1199, 500, 1025, 900, 1100, 0, 37, 1023, 700, 512, 511, 800, 950, 1198];
+    let cases: [(usize, usize, usize, usize, &[i32]); 2] =
+        [(1024, 5, 5, 1400, &swa_positions), (0, 0, 5, 1200, &global_positions)];
+    for (window, ring_pages, max_pages, ctx, positions) in cases {
+        let n_slots = 2usize;
+        let rows = positions.len();
+        let table: Vec<i32> = (0..(n_slots * max_pages) as i32).collect();
+        let k = rng.bf16s(n_slots * ctx * kv_heads * HD, 1.0);
+        let v = rng.bf16s(n_slots * ctx * kv_heads * HD, 1.0);
+        let mut pos_all: Vec<i32> = (0..ctx as i32).collect();
+        pos_all.extend(0..ctx as i32);
+        let mut slots_all = vec![0i32; ctx];
+        slots_all.extend(vec![1i32; ctx]);
+        let mut rslots: Vec<i32> = (0..rows).map(|r| (r % 2) as i32).collect();
+        rslots[2] = -1; // invalid slot: zero output
+        let q = rng.bf16s(rows * heads * HD, 1.0);
+        let gate = rng.bf16s(rows * heads * HD, 4.0);
+        let qd = DevBuf::from_slice(&q).unwrap();
+        let sd = DevBuf::from_slice(&rslots).unwrap();
+        let pd = DevBuf::from_slice(positions).unwrap();
+        let td = DevBuf::from_slice(&table).unwrap();
+        for fmt in [KvFmt::Bf16, KvFmt::Q4] {
+            let (kc, vc, _) =
+                write_cache_host(&k, &v, &slots_all, &pos_all, &table, kv_heads, max_pages, n_slots, fmt, ring_pages);
+            let kd = DevBuf::from_slice(&kc).unwrap();
+            let vd = DevBuf::from_slice(&vc).unwrap();
+            let part = unsafe {
+                dev_attn_split_part(
+                    &st,
+                    &q,
+                    positions,
+                    Some(&rslots),
+                    0,
+                    &table,
+                    &kc,
+                    &vc,
+                    rows,
+                    heads,
+                    kv_heads,
+                    window,
+                    ring_pages,
+                    fmt,
+                    max_pages,
+                    SCALE,
+                )
+            };
+            for gate_on in [true, false] {
+                let gate_opt = if gate_on { Some(gate.as_slice()) } else { None };
+                // Unfused reference: reduce -> bf16 out -> gb_exl3_rotate_in.
+                let out_bf = unsafe {
+                    dev_attn_reduce_out(&st, gate_opt, Some(&rslots), 0, positions, &part, rows, heads, window, n_slots)
+                };
+                let xh_ref_buf = DevBuf::zeroed(rows * heads * HD * 2).unwrap();
+                unsafe {
+                    rotate_in_bf16(out_bf.ptr(), suh_d.ptr(), xh_ref_buf.ptr(), rows, heads * HD, &st);
+                }
+                st.sync().unwrap();
+                let mut xh_ref = vec![0u16; rows * heads * HD];
+                xh_ref_buf.download(&mut xh_ref).unwrap();
+
+                // Fused reduce + rotate-in kernel (public wrapper over the split scratch).
+                let mut xh_f_buf = DevBuf::zeroed(rows * heads * HD * 2).unwrap();
+                let gate_buf = if gate_on { Some(DevBuf::from_slice(&gate).unwrap()) } else { None };
+                mg::attn_reduce_rot_in(
+                    gate_buf.as_ref(),
+                    Some(&sd),
+                    0,
+                    &pd,
+                    &part,
+                    &suh_d,
+                    &mut xh_f_buf,
+                    rows,
+                    heads,
+                    window,
+                    n_slots,
+                    &st,
+                )
+                .unwrap();
+                st.sync().unwrap();
+                let mut xh_f = vec![0u16; rows * heads * HD];
+                xh_f_buf.download(&mut xh_f).unwrap();
+                assert_eq!(
+                    xh_f, xh_ref,
+                    "attn_reduce_rot_in differs from reduce + rotate_in (fmt={fmt:?} window={window} gate={gate_on})"
+                );
+                // Invalid rows (negative pos or invalid slot) write exact zero fp16.
+                for r in 0..rows {
+                    if positions[r] < 0 || rslots[r] < 0 {
+                        assert!(
+                            xh_f[r * heads * HD..(r + 1) * heads * HD].iter().all(|&x| x == 0),
+                            "invalid row {r} of attn_reduce_rot_in is not zero (fmt={fmt:?} window={window})"
+                        );
+                    }
+                }
+
+                // Combined decode wrapper: attn_decode_rot_in == attn_decode then rotate_in.
+                let mut part2 = DevBuf::zeroed(mg::attn_split_scratch_bytes(rows, heads)).unwrap();
+                let mut out_bf2 = DevBuf::zeroed(rows * heads * HD * 2).unwrap();
+                mg::attn_decode(
+                    &qd,
+                    gate_buf.as_ref(),
+                    &sd,
+                    &pd,
+                    &td,
+                    &kd,
+                    &vd,
+                    &mut part2,
+                    &mut out_bf2,
+                    rows,
+                    heads,
+                    kv_heads,
+                    window,
+                    ring_pages,
+                    fmt,
+                    max_pages,
+                    SCALE,
+                    &st,
+                )
+                .unwrap();
+                let xh_ref2_buf = DevBuf::zeroed(rows * heads * HD * 2).unwrap();
+                unsafe {
+                    rotate_in_bf16(out_bf2.ptr(), suh_d.ptr(), xh_ref2_buf.ptr(), rows, heads * HD, &st);
+                }
+                let mut xh_c_buf = DevBuf::zeroed(rows * heads * HD * 2).unwrap();
+                mg::attn_decode_rot_in(
+                    &qd,
+                    gate_buf.as_ref(),
+                    &suh_d,
+                    &sd,
+                    &pd,
+                    &td,
+                    &kd,
+                    &vd,
+                    &mut part2,
+                    &mut xh_c_buf,
+                    rows,
+                    heads,
+                    kv_heads,
+                    window,
+                    ring_pages,
+                    fmt,
+                    max_pages,
+                    SCALE,
+                    &st,
+                )
+                .unwrap();
+                st.sync().unwrap();
+                let (mut xh_ref2, mut xh_c) = (vec![0u16; rows * heads * HD], vec![0u16; rows * heads * HD]);
+                xh_ref2_buf.download(&mut xh_ref2).unwrap();
+                xh_c_buf.download(&mut xh_c).unwrap();
+                assert_eq!(
+                    xh_c, xh_ref2,
+                    "attn_decode_rot_in differs from attn_decode + rotate_in (fmt={fmt:?} window={window} gate={gate_on})"
+                );
+                assert_eq!(
+                    xh_c, xh_ref,
+                    "attn_decode_rot_in differs from split + attn_reduce_rot_in (fmt={fmt:?} window={window} gate={gate_on})"
+                );
+
+                // Prefill wrapper per row equals the decode call bit-for-bit.
+                for &r in &[0usize, rows - 1] {
+                    if rslots[r] < 0 {
+                        continue;
+                    }
+                    let rq = &q[r * heads * HD..(r + 1) * heads * HD];
+                    let rq_d = DevBuf::from_slice(rq).unwrap();
+                    let rg_buf =
+                        gate_buf.as_ref().map(|_| DevBuf::from_slice(&gate[r * heads * HD..(r + 1) * heads * HD]).unwrap());
+                    let rpos_d = DevBuf::from_slice(&positions[r..r + 1]).unwrap();
+                    let mut rpart = DevBuf::zeroed(mg::attn_split_scratch_bytes(1, heads)).unwrap();
+                    let mut rxh_buf = DevBuf::zeroed(heads * HD * 2).unwrap();
+                    mg::attn_prefill_rot_in(
+                        &rq_d,
+                        rg_buf.as_ref(),
+                        &suh_d,
+                        &rpos_d,
+                        &td,
+                        &kd,
+                        &vd,
+                        &mut rpart,
+                        &mut rxh_buf,
+                        rslots[r] as usize,
+                        1,
+                        heads,
+                        kv_heads,
+                        window,
+                        ring_pages,
+                        fmt,
+                        max_pages,
+                        SCALE,
+                        &st,
+                    )
+                    .unwrap();
+                    st.sync().unwrap();
+                    let mut rxh = vec![0u16; heads * HD];
+                    rxh_buf.download(&mut rxh).unwrap();
+                    assert_eq!(
+                        rxh,
+                        xh_c[r * heads * HD..(r + 1) * heads * HD],
+                        "attn_prefill_rot_in row {r} differs from decode (fmt={fmt:?} window={window} gate={gate_on})"
+                    );
+                }
+            }
+        }
+    }
+}

@@ -13,6 +13,8 @@ What is compared, per question type (the fields every reference server returns):
 
 The exit status is 0 only for PARITY PASS: the golden matches the current suite, every type and input-token count is
 equal, the argmax rate is at least --min-argmax-match, and no probability is further than --max-prob-delta.
+A real mismatch prints PARITY FAIL and exits 2. A runner, environment, network, file, or JSON error prints
+PARITY ERROR and exits 1. An all-error comparison still writes the JSON report and exits PARITY FAIL.
 
 The strict defaults (`--max-prob-delta 0.02`, `--min-argmax-match 1.0`) are the starting-point contract for this
 harness, not a bound fitted to a passing run. Argmax 1.0 means every question keeps the same selected answer.
@@ -271,7 +273,25 @@ def _compare_record(record: dict, live: dict) -> dict:
     return out
 
 
+def _rate(matches: int, questions: int) -> float:
+    return matches / questions if questions else math.nan
+
+
+def _fmt(value: float, spec: str) -> str:
+    return format(value, spec) if isinstance(value, (int, float)) and math.isfinite(value) else "nan"
+
+
 def main() -> int:
+    try:
+        return _run_parity()
+    except SystemExit:
+        raise
+    except (RuntimeError, urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError, KeyError, TypeError, ValueError) as e:
+        print(f"PARITY ERROR: {e}")
+        return 1
+
+
+def _run_parity() -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--golden", default="tools/swarm_decision/golden_parity.json")
     p.add_argument("--endpoint", required=True, help="REXL3 base URL, for example http://127.0.0.1:9200")
@@ -285,7 +305,7 @@ def main() -> int:
 
     golden = json.loads(Path(args.golden).read_text())
     if golden.get("schema") != "rexl3.swarm_decision.golden.v1":
-        raise SystemExit("golden file schema is not rexl3.swarm_decision.golden.v1")
+        raise RuntimeError("golden file schema is not rexl3.swarm_decision.golden.v1")
     validate_golden(golden)
     api_key = Path(args.api_key_file).read_text().strip() if args.api_key_file else None
     endpoint = args.endpoint.rstrip("/")
@@ -308,8 +328,8 @@ def main() -> int:
     max_delta = max((r["probability_delta"] for r in results), default=math.nan)
     max_score_delta = max((r["score_delta"] for r in results), default=math.nan)
     total_q = sum(r["questions"] for r in results)
-    argmax_match = sum(r["argmax_matches"] for r in results) / total_q if total_q else math.nan
-    type_match = sum(r["type_matches"] for r in results) / total_q if total_q else math.nan
+    argmax_match = _rate(sum(r["argmax_matches"] for r in results), total_q)
+    type_match = _rate(sum(r["type_matches"] for r in results), total_q)
     # the same prompt on both servers has the same token count: a difference is a prompt difference, found before any number is
     token_mismatches = [r["case_id"] + "/" + r["mode"] for r in results if r["input_tokens"] != r["golden_input_tokens"]]
     p50 = percentile(latencies, 0.50)
@@ -322,7 +342,7 @@ def main() -> int:
         by_mode[mode] = {
             "reads": len(rows),
             "max_probability_delta": max(r["probability_delta"] for r in rows),
-            "argmax_match_rate": sum(r["argmax_matches"] for r in rows) / qs,
+            "argmax_match_rate": _rate(sum(r["argmax_matches"] for r in rows), qs),
             "p50_ms": percentile([r["latency_ms"] for r in rows], 0.50),
             "p95_ms": percentile([r["latency_ms"] for r in rows], 0.95),
         }
@@ -347,33 +367,32 @@ def main() -> int:
         Path(args.report).parent.mkdir(parents=True, exist_ok=True)
         Path(args.report).write_text(text + "\n")
     print(f"reads={len(results)} questions={total_q}")
-    print(f"max_probability_delta={max_delta:.6f} max_score_delta={max_score_delta:.6f}")
-    print(f"argmax_match_rate={argmax_match:.4f} type_match_rate={type_match:.4f}")
+    print(f"max_probability_delta={_fmt(max_delta, '.6f')} max_score_delta={_fmt(max_score_delta, '.6f')}")
+    print(f"argmax_match_rate={_fmt(argmax_match, '.4f')} type_match_rate={_fmt(type_match, '.4f')}")
     print(f"input_token_mismatches={len(token_mismatches)}" + (f" (first: {token_mismatches[0]}; the two servers built different prompts)" if token_mismatches else ""))
-    print(f"latency_ms mean={mean:.1f} p50={p50:.1f} p95={p95:.1f}")
+    print(f"latency_ms mean={_fmt(mean, '.1f')} p50={_fmt(p50, '.1f')} p95={_fmt(p95, '.1f')}")
     for mode, row in by_mode.items():
         print(
-            f"mode={mode} reads={row['reads']} max_delta={row['max_probability_delta']:.6f} "
-            f"argmax={row['argmax_match_rate']:.4f} p50={row['p50_ms']:.1f}ms p95={row['p95_ms']:.1f}ms"
+            f"mode={mode} reads={row['reads']} max_delta={_fmt(row['max_probability_delta'], '.6f')} "
+            f"argmax={_fmt(row['argmax_match_rate'], '.4f')} p50={_fmt(row['p50_ms'], '.1f')}ms p95={_fmt(row['p95_ms'], '.1f')}ms"
         )
 
     compare_errors = [r["error"] for r in results if r.get("error")]
     if compare_errors:
         print(f"compare_errors={len(compare_errors)} (first: {compare_errors[0]})")
     ok = (
-        max_delta <= args.max_prob_delta
+        math.isfinite(max_delta)
+        and max_delta <= args.max_prob_delta
+        and math.isfinite(argmax_match)
         and argmax_match >= args.min_argmax_match
         and type_match == 1.0
         and not token_mismatches
         and not compare_errors
+        and total_q > 0
     )
     print("PARITY PASS" if ok else "PARITY FAIL")
     return 0 if ok else 2
 
 
 if __name__ == "__main__":
-    try:
-        raise SystemExit(main())
-    except (RuntimeError, urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError, KeyError, TypeError, ValueError) as e:
-        print(f"PARITY FAIL: {e}")
-        raise SystemExit(2)
+    raise SystemExit(main())

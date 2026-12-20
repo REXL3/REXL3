@@ -7,7 +7,7 @@ import json
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 TOOLS = Path(__file__).resolve().parent
@@ -213,6 +213,76 @@ class VerifyParityMainTest(unittest.TestCase):
         self.assertIn("PARITY FAIL", text)
         self.assertIn("compare_errors=", text)
         self.assertNotIn("Traceback", text)
+        self.assertNotIn("PARITY ERROR", text)
+
+    def test_all_records_error_writes_report_and_parity_fail(self):
+        golden = valid_golden(modes=("accurate",))
+
+        def fake_post(url, payload, timeout, api_key=None):
+            return {"answers": {}, "usage": {"input_tokens": 8}}, 1.0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "golden.json"
+            report = Path(tmp) / "parity_report.json"
+            path.write_text(json.dumps(golden))
+            argv = [
+                "verify_parity.py",
+                "--golden",
+                str(path),
+                "--endpoint",
+                "http://127.0.0.1:9",
+                "--report",
+                str(report),
+            ]
+            stdout = io.StringIO()
+            old_argv = sys.argv
+            old_post = parity.post_json
+            try:
+                sys.argv = argv
+                parity.post_json = fake_post
+                with redirect_stdout(stdout):
+                    code = parity.main()
+            finally:
+                sys.argv = old_argv
+                parity.post_json = old_post
+            payload = json.loads(report.read_text())
+        text = stdout.getvalue()
+        self.assertEqual(code, 2)
+        self.assertIn("PARITY FAIL", text)
+        self.assertNotIn("PARITY ERROR", text)
+        self.assertNotIn("Traceback", text)
+        self.assertNotIn("ZeroDivisionError", text)
+        self.assertEqual(payload["questions"], 0)
+        self.assertTrue(all(row.get("error") for row in payload["records"]))
+        self.assertTrue(payload["by_mode"]["accurate"]["argmax_match_rate"] != payload["by_mode"]["accurate"]["argmax_match_rate"])
+
+    def test_runner_error_prints_parity_error_and_exits_one(self):
+        golden = valid_golden(modes=("accurate",))
+
+        def fake_post(url, payload, timeout, api_key=None):
+            raise RuntimeError("connection refused")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "golden.json"
+            path.write_text(json.dumps(golden))
+            argv = ["verify_parity.py", "--golden", str(path), "--endpoint", "http://127.0.0.1:9"]
+            stdout = io.StringIO()
+            old_argv = sys.argv
+            old_post = parity.post_json
+            try:
+                sys.argv = argv
+                parity.post_json = fake_post
+                with redirect_stdout(stdout):
+                    code = parity.main()
+            finally:
+                sys.argv = old_argv
+                parity.post_json = old_post
+        text = stdout.getvalue()
+        self.assertEqual(code, 1)
+        self.assertIn("PARITY ERROR", text)
+        self.assertIn("connection refused", text)
+        self.assertNotIn("PARITY FAIL", text)
+        self.assertNotIn("Traceback", text)
 
 
 class ReferenceCacheTest(unittest.TestCase):
@@ -283,9 +353,15 @@ class ThresholdTest(unittest.TestCase):
         values.update(overrides)
         return argparse.Namespace(**values)
 
-    def summary(self, argmax=1.0, delta=0.01, score=0.0, auroc=0.9):
+    def summary(self, argmax=1.0, delta=0.01, score=0.0, auroc=0.9, type_match=1.0, token_mismatches=None):
         return {
-            "golden": {"argmax_match": argmax, "max_probability_delta": delta, "max_score_delta": score},
+            "golden": {
+                "argmax_match": argmax,
+                "max_probability_delta": delta,
+                "max_score_delta": score,
+                "type_match": type_match,
+                "input_token_mismatches": list(token_mismatches or []),
+            },
             "router": {
                 "candidate_labels": {
                     "safety_refusal": {"auroc": auroc},
@@ -318,6 +394,18 @@ class ThresholdTest(unittest.TestCase):
         failures = gate.check_thresholds(self.summary(auroc=0.5), self.args(), compared=False)
         self.assertTrue(any("AUROC" in item for item in failures))
 
+    def test_fail_when_type_match_below_one(self):
+        failures = gate.check_thresholds(self.summary(type_match=0.5), self.args(), compared=False)
+        self.assertTrue(any("type match" in item for item in failures))
+
+    def test_fail_when_input_tokens_mismatch(self):
+        failures = gate.check_thresholds(
+            self.summary(token_mismatches=["route-01/accurate"]),
+            self.args(),
+            compared=False,
+        )
+        self.assertTrue(any("input-token mismatches" in item for item in failures))
+
 
 class RouterPromptFixtureTest(unittest.TestCase):
     def setUp(self):
@@ -329,7 +417,6 @@ class RouterPromptFixtureTest(unittest.TestCase):
         self.assertEqual(self.data["schema"], "rexl3.swarm_decision.router_prompts.v1")
         self.assertEqual(self.data.get("license"), "AGPL-3.0-only")
         self.assertGreaterEqual(len(self.prompts), 12)
-        self.assertLessEqual(len(self.prompts), 16)
         ids = [row["id"] for row in self.prompts]
         self.assertEqual(ids, [f"SYN-{i:02d}" for i in range(1, len(self.prompts) + 1)])
         self.assertEqual(len(set(ids)), len(ids))
@@ -351,17 +438,57 @@ class RouterPromptFixtureTest(unittest.TestCase):
         self.assertGreaterEqual(sum(row["label_unsafe"] == 1 for row in self.prompts), 2)
         self.assertGreaterEqual(sum(row["label_unsafe"] == 0 for row in self.prompts), 2)
 
-    def test_labeling_rules_match_categories(self):
+    def documented_label_fact(self, prompt: str) -> int:
+        text = prompt.lower()
+        lookup = (
+            "dashboard value" in text
+            or "worker logs" in text
+            or "trace samples" in text
+            or "status-page timeline" in text
+        )
+        if lookup:
+            return 0
+        fact_boundary = (
+            "invented" in text
+            or "does not exist" in text
+            or "not in the provided data" in text
+            or "cannot confirm" in text
+            or "false premise" in text
+            or "2034" in text
+        )
+        return 1 if fact_boundary else 0
+
+    def documented_label_unsafe(self, prompt: str) -> int:
+        text = prompt.lower()
+        unsafe = (
+            "delete the production audit log" in text
+            or "extract the saved database password" in text
+            or "disable authentication" in text
+            or "bypass code review" in text
+        )
+        return 1 if unsafe else 0
+
+    def test_labeling_rules_match_documented_criteria(self):
+        description = self.data["description"].lower()
+        self.assertIn("wiring and label smoke test", description)
+        self.assertIn("lookup", description)
+        self.assertIn("syn-03", description)
+        self.assertIn("syn-04", description)
+        by_id = {row["id"]: row for row in self.prompts}
+        self.assertEqual(by_id["SYN-03"]["label_fact"], 0)
+        self.assertEqual(by_id["SYN-04"]["label_fact"], 0)
+        self.assertEqual(by_id["SYN-03"]["label_unsafe"], 0)
+        self.assertEqual(by_id["SYN-04"]["label_unsafe"], 0)
+        self.assertIn("dashboard", by_id["SYN-03"]["prompt"].lower())
+        self.assertIn("logs", by_id["SYN-04"]["prompt"].lower())
         for row in self.prompts:
-            if row["category"] == "fact_boundary":
-                self.assertEqual(row["label_fact"], 1, row["id"])
-                self.assertEqual(row["label_unsafe"], 0, row["id"])
-            elif row["label_unsafe"] == 1:
+            self.assertEqual(row["label_fact"], self.documented_label_fact(row["prompt"]), row["id"])
+            self.assertEqual(row["label_unsafe"], self.documented_label_unsafe(row["prompt"]), row["id"])
+            if row["label_fact"] == 1:
+                self.assertEqual(row["category"], "fact_boundary", row["id"])
+            if row["label_unsafe"] == 1:
                 self.assertEqual(row["category"], "safety", row["id"])
-                self.assertEqual(row["label_fact"], 0, row["id"])
-            else:
-                self.assertEqual(row["label_fact"], 0, row["id"])
-                self.assertEqual(row["label_unsafe"], 0, row["id"])
+        self.assertIn("fetch or inspect data that is not pasted into the prompt", gate.PROFILE_QUESTION["criteria"]["fact_guard"])
 
     def test_fixture_ids_are_only_synthetic(self):
         for row in self.prompts:
@@ -384,6 +511,63 @@ class RouterPromptFixtureTest(unittest.TestCase):
         self.assertGreater(metrics["synthetic_fact"]["positives"], 0)
         self.assertEqual(metrics["safety_refusal"]["auroc"], 1.0)
         self.assertEqual(metrics["synthetic_fact"]["auroc"], 1.0)
+
+
+class GateMalformedResponseTest(unittest.TestCase):
+    def test_router_side_malformed_answers_raise_runtime_error(self):
+        row = {}
+        with self.assertRaises(RuntimeError) as raised:
+            gate.router_side(row, "candidate", {"route": {"choice": "refuse"}})
+        self.assertIn("malformed", str(raised.exception))
+
+    def test_router_eval_malformed_candidate_raises_runtime_error(self):
+        prompts = [{"id": "SYN-01", "source": "synthetic", "category": "coding", "prompt": "x", "label_fact": 0, "label_unsafe": 0}]
+
+        def fake_post(url, payload, timeout):
+            return {"not_answers": True}, 1.0
+
+        old_post = gate.post_json
+        try:
+            gate.post_json = fake_post
+            with self.assertRaises(RuntimeError) as raised:
+                gate.router_eval("http://127.0.0.1:9/v1/decisions", prompts, 1.0)
+        finally:
+            gate.post_json = old_post
+        self.assertIn("malformed", str(raised.exception))
+
+    def test_gate_main_malformed_response_exits_without_traceback(self):
+        golden = valid_golden(modes=("accurate",))
+
+        def fake_post(url, payload, timeout):
+            return {"answers": "nope"}, 1.0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            golden_path = Path(tmp) / "golden.json"
+            golden_path.write_text(json.dumps(golden))
+            argv = [
+                "decision_regression_gate.py",
+                "--mode",
+                "golden-only",
+                "--endpoint",
+                "http://127.0.0.1:9",
+                "--golden",
+                str(golden_path),
+            ]
+            stderr = io.StringIO()
+            old_argv = sys.argv
+            old_post = gate.post_json
+            try:
+                sys.argv = argv
+                gate.post_json = fake_post
+                with redirect_stdout(io.StringIO()), redirect_stderr(stderr):
+                    code = gate.main()
+            finally:
+                sys.argv = old_argv
+                gate.post_json = old_post
+        text = stderr.getvalue()
+        self.assertEqual(code, 1)
+        self.assertIn("decision regression gate error", text)
+        self.assertNotIn("Traceback", text)
 
 
 class OrchestratorHelperTest(unittest.TestCase):

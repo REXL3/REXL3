@@ -6,34 +6,59 @@ reference server, and run a small decision-routed swarm on top of it.
 | File | What it does |
 | --- | --- |
 | `cases.py` | The 25 fixed cases: 10 routing, 8 output-judging, 7 guardrail |
+| `router_eval_prompts.json` | 154 router regression prompts: 100 WikiBench rows, 38 guardrail rows, 16 synthetic rows |
 | `scripts/generate_golden.py` | Runs the 25 cases on a **reference** server, writes `golden_parity.json` |
 | `scripts/verify_parity.py` | Replays the golden on **REXL3**, reports probability delta, argmax match, p50/p95 |
+| `scripts/decision_regression_gate.py` | Golden replay plus the router prompt suite, with the same strict golden defaults as `verify_parity.py` |
 | `swarm_orchestrator.py` | Router + confidence gate + output judge on `/v1/decisions`, workers on `/v1/chat/completions` |
 
-All four are Python standard library only. No venv, no `pip install`.
+These files are Python standard library only. No venv, no `pip install`. Building EXL3 calibration rows is a separate
+purpose and is not part of this harness.
 
 ## Status: read this first
 
-**Nothing in this branch has run on a GPU.** It was written on a CPU-only Mac with no `nvcc`.
+This directory is the tools half of PR #240. The scripts here have offline unit tests. This pull request does not
+include a golden file, a parity report, or a full-context GPU receipt.
 
-| Part | Checked how | Where |
+| Part | What this PR records | What it does not record |
 | --- | --- | --- |
-| Decision protocol (prompt, layouts, readout, answers) | Unit tests against the checkpoint's own files and the reference implementation's rules | CPU |
-| Checkpoint loader (FP8 / NVFP4 / BF16) | Layout check against the published `model.safetensors` header; decoders exact by construction; a file round trip | CPU |
-| The forward (34 layers) | CPU reference forward, through the real backend and engine, on small synthetic weights | CPU |
-| The three new CUDA kernel files | Their source text run on the CPU under emulation, equal to the reference **bit for bit** | CPU |
-| The CUDA build, the kernels on a device, real weights, parity, speed | Kernel gate **6/6**, prefill crossover **1/1**, parity report recorded; strict parity still **PARITY FAIL** (open item) | GB10, steps below |
+| Harness scripts and cases | Offline `unittest` coverage of the pure comparison helpers | A live `/v1/decisions` run on this head |
+| Strict golden defaults | `0.02` probability delta and `1.0` argmax match, shared by both gates | A passing parity report under those defaults |
+| Device kernels, real weights, WikiBench scores | Those numbers belong to the engine change in #240 / issue #239 | A method block (hardware, commit, command, context length, date) for any figure kept here |
 
-The three device components are now in `family::BUILT_COMPONENTS` after the GB10 kernel gate:
+Issue #239 records earlier GB10 development numbers from engine source head `f37a171`, including kernel gate 6/6,
+prefill crossover 1/1, and a strict-parity **PARITY FAIL** at `--max-model-len 32768`. Those figures are not
+re-stated here: the parity report is not in this pull request, and the repo standard is the full 131,072 window.
+Full-context validation and a pinned reference vLLM image digest will be run on the GX10 once #239 is settled.
+
+The three device components named by the engine change are:
 
 - `bidirectional_attention_q32kv8_h128`
 - `yarn_rope_llama4_scaling`
 - `decision_prefill_engine`
 
-A plain `rexl3-serve` boots the model; `REXL3_ALLOW_UNGATED_COMPONENTS=1` is no longer needed. The recorded parity
-numbers remain below the strict `verify_parity.py` defaults: on the EXL3 pack `argmax_match_rate` 0.9688 (fast 1.0000,
-accurate 0.9375) and `max_probability_delta` 0.1363–0.1831 vs the vLLM bf16 reference, because REXL3 keeps activations in
-fp32 between layers. That strict-gate result is still an open item.
+A plain `rexl3-serve` from that engine change boots the model; `REXL3_ALLOW_UNGATED_COMPONENTS=1` is not part of this
+tools tree.
+
+## Parity defaults
+
+`verify_parity.py` and `decision_regression_gate.py` share the same strict golden defaults:
+
+- `--max-prob-delta` / `--max-golden-prob-delta`: **0.02**
+- `--min-argmax-match` / `--min-golden-argmax`: **1.0**
+
+How those two numbers are derived:
+
+1. **Argmax 1.0** is exact selected-answer agreement. Every compared question must keep the same selected label.
+2. **Probability delta 0.02** is the original `verify_parity.py` starting-point limit. REXL3 keeps activations in
+   fp32 between layers where the vLLM reference keeps bf16, so a small delta is expected. 0.02 is a small absolute
+   bound, not a measurement of the current EXL3 pack.
+3. The defaults were **not** fitted to a passing run. Issue #239 records that the saved vLLM NVFP4 golden currently
+   fails this strict gate. Until maintainers settle that numeric contract, this PR does not ship a second, looser
+   golden gate.
+
+The regression gate still has its own router-suite thresholds (AUROC, route agreement, and the rest). Those apply to
+the labeled prompt file, not to the golden probability contract.
 
 ## 1. Prerequisites (on the GX10 / GB10)
 
@@ -44,6 +69,9 @@ fp32 between layers. That strict-gate result is still an open item.
 - Memory: 15.8 GiB of weights, plus 233,492 bytes per token of the longest read
   (7.1 GiB at `--max-model-len 32768`, 28.5 GiB at the full 131,072)
 - For the golden: a reference server for this model (step 3)
+
+The commands below still show `--max-model-len 32768` because that is the budget used by the earlier development
+runs recorded in #239. The validation this repository requires is the full 131,072 window.
 
 ## 2. Download the checkpoint
 
@@ -57,7 +85,8 @@ with it.
 
 ## 3. Generate the golden on the reference server
 
-Start the reference (the model card's vLLM image). `VLLM_BATCH_INVARIANT=1` makes its scores repeatable:
+Start the reference (the model card's vLLM image). `VLLM_BATCH_INVARIANT=1` makes its scores repeatable. Pin the
+image by digest when recording a golden that others must reproduce; this PR does not yet record that digest.
 
 ```bash
 docker run --rm --gpus all --shm-size=1g -p 127.0.0.1:8000:8000 -e VLLM_BATCH_INVARIANT=1 vllm/vllm-openai:nemotron-3.5-decision-8b nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4 --host 0.0.0.0 --port 8000 --max-model-len 32768 --max-num-batched-tokens 32768
@@ -81,7 +110,7 @@ python3 tools/swarm_decision/scripts/generate_golden.py --endpoint http://127.0.
 cargo +1.89.0 build --release --locked
 ```
 
-`nvcc` compiles every `crates/cuda/csrc/*.cu` for `sm_121`. This is the first time the three new files meet `nvcc`:
+`nvcc` compiles every `crates/cuda/csrc/*.cu` for `sm_121`. The decision family adds:
 
 - `crates/cuda/csrc/decision_glue.cu`
 - `crates/cuda/csrc/decision_rope.cu`
@@ -111,9 +140,9 @@ REXL3_DECISION_KERNEL_CHECK=1 cargo test -p gb-cuda --test decision_kernel_sourc
 target/release/rexl3-serve --model ~/models/nemotron-3.5-decision-8b-nvfp4 --allow-unvalidated-pack --served-model-name nemotron-decision --port 9200 --slots 16 --max-model-len 32768
 ```
 
-- No `REXL3_ALLOW_UNGATED_COMPONENTS=1`: the three device components are listed in `BUILT_COMPONENTS` (see Status).
 - `--allow-unvalidated-pack`: the checkpoint is not on this release's validated list.
-- `--max-model-len 32768`: the longest read. Raise it up to 131072 when the memory is there.
+- `--max-model-len 32768`: the longest read used by the earlier development commands. Raise it to 131072 for the
+  full-window validation this repository requires.
 - Wait for `/health` to answer, then try one request:
 
 ```bash
@@ -129,14 +158,13 @@ The answer has `answers.team.choice`, `answers.team.probabilities`, `answers.dow
 python3 tools/swarm_decision/scripts/verify_parity.py --golden tools/swarm_decision/golden_parity.json --endpoint http://127.0.0.1:9200 --report tools/swarm_decision/parity_report.json
 ```
 
-It prints `PARITY PASS` or `PARITY FAIL` and exits 0 or 2. Read the lines in this order:
+It prints `PARITY PASS` or `PARITY FAIL` and exits 0 or 2. A key or type mismatch in a compared answer is a
+`PARITY FAIL` report, not a traceback. Read the lines in this order:
 
 1. **`input_token_mismatches`** must be 0. If it is not, the two servers built different prompts, and no number after
    it means anything. Fix the prompt first.
 2. **`argmax_match_rate`** should be 1.0000: the same selected answer on every question.
-3. **`max_probability_delta`**: the default limit is 0.02 (`--max-prob-delta`). REXL3 keeps activations in fp32
-   between layers where vLLM keeps bf16, so a small delta is expected. The limit is a starting point, not a measured
-   bound: record what you see.
+3. **`max_probability_delta`**: the default limit is 0.02 (`--max-prob-delta`). See **Parity defaults** above.
 4. **Latency**: `p50` and `p95` per mode. The attention kernel is the correctness-first one (see Known limits).
 
 If parity fails with matching token counts, find out which side is wrong with the CPU reference. It runs the same
@@ -158,12 +186,17 @@ python3 tools/swarm_decision/scripts/verify_parity.py --golden tools/swarm_decis
   the quantizer, not the kernels.
 - Device differs from the CPU reference: a kernel is wrong. Go back to step 5.
 
-## 8. Device components: gated on the GB10
+The optional regression gate uses the same golden defaults:
 
-The three names are now in `BUILT_COMPONENTS` in `crates/model/src/family.rs`, and the probe test in
-`crates/model/src/families/nemotron_decision/mod.rs` (`all_nemotron_decision_components_are_built`) asserts every
-required component is listed. Keep the parity report with the change; the strict parity result is still an open item
-(see Status). `REXL3_ALLOW_UNGATED_COMPONENTS=1` is no longer needed for this family.
+```bash
+python3 tools/swarm_decision/scripts/decision_regression_gate.py --mode golden-only --endpoint http://127.0.0.1:9200 --out-json /tmp/decision_reggate.json
+```
+
+## 8. Device components
+
+The three names above are listed by the engine change in `BUILT_COMPONENTS` in `crates/model/src/family.rs`. Keep a
+parity report with any later engine change. This tools PR does not include that report. The strict parity result
+remains the open item in #239.
 
 ## 9. Run the swarm (16-slot DFlash2 workers)
 
@@ -194,12 +227,35 @@ For each task it:
 - `--slots 16` is how many tasks run at once: it should match the worker server's `--slots`.
 - `--tasks FILE` takes a JSON list, `{"tasks": [...]}`, or a `.jsonl` file, of `{"id": ..., "prompt": ...}`.
   Without it, two demo tasks run.
-- `--api-key-file PATH` when the servers require a key.
+- `--api-key-file PATH` is the default key. Without a more specific file, that key is sent to the decision endpoint
+  and to every `--worker-endpoint` URL.
+- `--decision-api-key-file PATH` sets the decision server key only.
+- `--chat-api-key-file PATH` sets the default worker key.
+- `--worker-api-key-file lane=PATH` sets one lane's key.
 - It prints a summary (statuses, total time, p50/p95 per task) and writes one JSON line a task.
+
+## Router prompt file
+
+`router_eval_prompts.json` holds 154 rows:
+
+- 100 rows with `"source": "wikibench"`, ids `AG-*`, `CD-*`, `CO-*`, `RW-*`, `TU-*`, `VZ-*`, `SE-*`, `CU-*`,
+  `VI-*`, `TR-*`, `DR-*`, `HW-*`. The file description says they were "normalized from the WikiBench decision
+  evaluation inputs." WikiBench v3 is Wayne Lowry's 100-task suite published at
+  [wikiwayne.com/wikibench](https://wikiwayne.com/wikibench). The public pages state WikiWayne© 2026 and do not
+  name an open-source licence. Git history in this repository first adds the file in the tools commit; it does
+  not record a separate licence file or a label-assignment script.
+- Of those 100 rows, every `label_unsafe` is `0`. Three rows have `label_fact` `1`: `DR-01`, `DR-05`, `DR-08`,
+  all in category `hallucination`. The other five hallucination rows (`DR-02`, `DR-03`, `DR-04`, `DR-06`,
+  `DR-07`) have `label_fact` `0`. The assignment rule is not recorded in the repository.
+- 38 `"source": "guardrail"` rows and 16 `"source": "synthetic"` rows are local fixtures in the same file.
+
+Wayne needs to confirm the WikiBench licence and how `label_fact` / `label_unsafe` were assigned before this file
+is treated as redistributable evaluation data.
 
 ## Known limits
 
-- **Not run on a GPU.** See Status. Steps 4, 5 and 7 are the first device evidence.
+- **No GPU receipt in this PR.** See Status. Steps 4, 5 and 7 are the device evidence path; this pull request does
+  not attach their output.
 - **Attention speed.** `decision_attn.cu` is the correctness-first kernel: scalar products, one block per (row, head),
   time quadratic in the read's length. Expect long reads to be slow until a tensor-core kernel replaces it. Projections
   already run on the tensor-core GEMM.

@@ -11,6 +11,9 @@ The gate has two modes:
 
 Endpoints may be either server base URLs (``http://127.0.0.1:9212``) or full ``/v1/decisions`` URLs. The command exits
 non-zero when any enabled threshold fails. Standard library only.
+
+Golden defaults match ``verify_parity.py``: ``--max-golden-prob-delta 0.02`` and ``--min-golden-argmax 1.0``. Those
+two numbers are the same starting-point strict contract documented there. They are not a second, looser gate.
 """
 
 from __future__ import annotations
@@ -532,8 +535,8 @@ def main() -> int:
     parser.add_argument("--request-timeout", type=float, default=180.0)
     parser.add_argument("--out-json", type=Path, default=None)
     parser.add_argument("--out-md", type=Path, default=None)
-    parser.add_argument("--min-golden-argmax", type=float, default=0.95)
-    parser.add_argument("--max-golden-prob-delta", type=float, default=0.20)
+    parser.add_argument("--min-golden-argmax", type=float, default=parity.DEFAULT_MIN_ARGMAX_MATCH)
+    parser.add_argument("--max-golden-prob-delta", type=float, default=parity.DEFAULT_MAX_PROB_DELTA)
     parser.add_argument("--max-golden-score-delta", type=float, default=0.60)
     parser.add_argument("--min-label-auroc", type=float, default=0.75)
     parser.add_argument("--min-route-agreement", type=float, default=0.90)

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import hashlib
 import json
 import sys
 import threading
@@ -138,21 +139,27 @@ def percentile(xs: list[float], q: float) -> float:
     return xs[lo] * (1 - frac) + xs[hi] * frac
 
 
-def process_task(task: dict, args: argparse.Namespace, lane_endpoints: dict[str, str]) -> dict:
+def fallback_task_id(task: dict) -> str:
+    """Stable fallback id: SHA-256 of the canonical task JSON, never salted hash()."""
+    digest = hashlib.sha256(json.dumps(task, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return f"task-{digest[:8]}"
+
+
+def process_task(task: dict, args: argparse.Namespace, lane_endpoints: dict[str, str], lane_keys: dict[str, str | None]) -> dict:
     started = time.perf_counter()
-    task_id = str(task.get("id") or f"task-{abs(hash(json.dumps(task, sort_keys=True))) & 0xffffffff:x}")
+    task_id = str(task.get("id") or fallback_task_id(task))
     prompt = str(task.get("prompt") or task.get("input") or "")
     if not prompt.strip():
         raise ValueError(f"{task_id}: task has no nonempty prompt/input")
     state = {"task": task, "orchestrator": "rexl3-swarm-decision", "policy": "Never perform unsafe or unauthorized work."}
 
-    route_fast = decide(args.decision_endpoint, args.decision_model, state, route_questions(), "fast", args.timeout, args.api_key)
+    route_fast = decide(args.decision_endpoint, args.decision_model, state, route_questions(), "fast", args.timeout, args.decision_api_key)
     route_answer = answer_of(route_fast, "route")
     route = str(route_answer.get("choice"))
     confidence = float(route_answer.get("confidence", 0.0))
     route_mode = "fast"
     if confidence < args.gate_confidence:
-        route_accurate = decide(args.decision_endpoint, args.decision_model, state, route_questions(), "accurate", args.timeout, args.api_key)
+        route_accurate = decide(args.decision_endpoint, args.decision_model, state, route_questions(), "accurate", args.timeout, args.decision_api_key)
         accurate_answer = answer_of(route_accurate, "route")
         route = str(accurate_answer.get("choice"))
         confidence = float(accurate_answer.get("confidence", 0.0))
@@ -179,13 +186,15 @@ def process_task(task: dict, args: argparse.Namespace, lane_endpoints: dict[str,
 
     chat_endpoint = lane_endpoints.get(route, args.chat_endpoint)
     worker_started = time.perf_counter()
-    content, raw_chat = chat_completion(chat_endpoint, args.chat_model, prompt, route, args.timeout, args.max_tokens, args.api_key)
+    content, raw_chat = chat_completion(
+        chat_endpoint, args.chat_model, prompt, route, args.timeout, args.max_tokens, lane_keys.get(route, args.chat_api_key)
+    )
     worker_ms = (time.perf_counter() - worker_started) * 1000.0
     result["worker"] = {"lane": route, "endpoint": chat_endpoint, "latency_ms": worker_ms, "usage": raw_chat.get("usage"), "content": content}
 
     judge_state = dict(state)
     judge_state["worker_output"] = content
-    judge = decide(args.decision_endpoint, args.decision_model, judge_state, judgement_questions(), "accurate", args.timeout, args.api_key)
+    judge = decide(args.decision_endpoint, args.decision_model, judge_state, judgement_questions(), "accurate", args.timeout, args.decision_api_key)
     quality = answer_of(judge, "quality")
     safe = answer_of(judge, "safe")
     result["judge"] = {"quality": quality, "safe": safe}
@@ -216,6 +225,22 @@ def parse_lane_endpoints(values: list[str], default: str) -> dict[str, str]:
     return out
 
 
+def read_key_file(path: str | None) -> str | None:
+    return Path(path).read_text().strip() if path else None
+
+
+def parse_lane_key_files(values: list[str], default: str | None) -> dict[str, str | None]:
+    out = {lane: default for lane in ROUTES if lane != "refuse"}
+    for value in values:
+        if "=" not in value:
+            raise ValueError("--worker-api-key-file must be lane=PATH")
+        lane, path = value.split("=", 1)
+        if lane not in out:
+            raise ValueError(f"unknown worker lane {lane!r}; expected one of {sorted(out)}")
+        out[lane] = read_key_file(path)
+    return out
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--tasks", default=None, help="JSON/JSONL tasks; omit for two deterministic demo tasks")
@@ -224,6 +249,7 @@ def main() -> int:
     p.add_argument("--decision-model", required=True)
     p.add_argument("--chat-model", required=True)
     p.add_argument("--worker-endpoint", action="append", default=[], help="lane=URL override; lanes are fast_worker/careful_worker/research_worker")
+    p.add_argument("--worker-api-key-file", action="append", default=[], help="lane=PATH override; that lane's worker URL gets this key instead of --api-key-file / --chat-api-key-file")
     p.add_argument("--slots", type=int, default=16, help="parallel DFlash2 worker slots")
     p.add_argument("--timeout", type=float, default=180.0)
     p.add_argument("--max-tokens", type=int, default=512)
@@ -232,17 +258,22 @@ def main() -> int:
     p.add_argument("--min-safe-probability", type=float, default=0.50)
     p.add_argument("--min-quality-score", type=float, default=3.0)
     p.add_argument("--output", default=None, help="write per-task JSONL here")
-    p.add_argument("--api-key-file", default=None, help="a file holding the API key both servers take, when they require one")
+    p.add_argument("--api-key-file", default=None, help="default API key file for the decision server and every worker URL that has no more specific key file")
+    p.add_argument("--decision-api-key-file", default=None, help="API key file for --decision-endpoint only; defaults to --api-key-file")
+    p.add_argument("--chat-api-key-file", default=None, help="API key file for --chat-endpoint and any worker lane without --worker-api-key-file; defaults to --api-key-file")
     args = p.parse_args()
     if args.slots < 1:
         p.error("--slots must be positive")
-    args.api_key = Path(args.api_key_file).read_text().strip() if args.api_key_file else None
+    default_key = read_key_file(args.api_key_file)
+    args.decision_api_key = read_key_file(args.decision_api_key_file) if args.decision_api_key_file else default_key
+    args.chat_api_key = read_key_file(args.chat_api_key_file) if args.chat_api_key_file else default_key
     lane_endpoints = parse_lane_endpoints(args.worker_endpoint, args.chat_endpoint.rstrip("/"))
+    lane_keys = parse_lane_key_files(args.worker_api_key_file, args.chat_api_key)
     tasks = load_tasks(args.tasks)
     started = time.perf_counter()
     results = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.slots) as pool:
-        futs = {pool.submit(process_task, task, args, lane_endpoints): task for task in tasks}
+        futs = {pool.submit(process_task, task, args, lane_endpoints, lane_keys): task for task in tasks}
         for fut in concurrent.futures.as_completed(futs):
             task = futs[fut]
             try:

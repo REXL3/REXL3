@@ -13,6 +13,12 @@ What is compared, per question type (the fields every reference server returns):
 
 The exit status is 0 only for PARITY PASS: the golden matches the current suite, every type and input-token count is
 equal, the argmax rate is at least --min-argmax-match, and no probability is further than --max-prob-delta.
+
+The strict defaults (`--max-prob-delta 0.02`, `--min-argmax-match 1.0`) are the starting-point contract for this
+harness, not a bound fitted to a passing run. Argmax 1.0 means every question keeps the same selected answer.
+The 0.02 figure is a small absolute probability limit chosen because REXL3 stores inter-layer activations in fp32
+while the vLLM reference stores bf16, so a tiny delta is expected and a large one is not. Issue #239 is still open
+on whether a wider numeric contract is acceptable; until that is settled these defaults stay strict.
 """
 
 from __future__ import annotations
@@ -29,6 +35,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from cases import LAYOUTS, cases, request_for  # noqa: E402
+
+# Shared with decision_regression_gate.py. Keep these two numbers identical until #239 is settled.
+DEFAULT_MAX_PROB_DELTA = 0.02
+DEFAULT_MIN_ARGMAX_MATCH = 1.0
 
 
 def post_json(url: str, payload: dict, timeout: float, api_key: str | None = None) -> tuple[dict, float]:
@@ -173,16 +183,54 @@ def checked_probabilities(answer: dict, where: str) -> dict[str, float]:
 
 
 def compare_record(record: dict, live: dict) -> dict:
+    """Compare one golden record with a live response.
+
+    Key, type and value mismatches are returned as a row with ``error`` set, so the caller can print
+    ``PARITY FAIL`` instead of ending the run with a traceback.
+    """
+    try:
+        return _compare_record(record, live)
+    except (RuntimeError, KeyError, TypeError, ValueError, AttributeError) as e:
+        case_id = record.get("case_id") if isinstance(record, dict) else None
+        mode = record.get("mode") if isinstance(record, dict) else None
+        return {
+            "case_id": case_id,
+            "mode": mode,
+            "probability_delta": 1.0,
+            "score_delta": 0.0,
+            "type_matches": 0,
+            "argmax_matches": 0,
+            "questions": 0,
+            "error": str(e),
+        }
+
+
+def _compare_record(record: dict, live: dict) -> dict:
+    if not isinstance(record, dict):
+        raise RuntimeError("golden record is not an object")
+    if not isinstance(live, dict):
+        raise RuntimeError("live response is not an object")
     golden = record["response"]
+    if not isinstance(golden, dict):
+        raise RuntimeError("golden response is not an object")
     where = f"{record['case_id']}/{record['mode']}"
     out = {"case_id": record["case_id"], "mode": record["mode"], "probability_delta": 0.0, "score_delta": 0.0, "type_matches": 0, "argmax_matches": 0, "questions": 0}
     request_questions = record.get("request", {}).get("questions", {})
+    if not isinstance(request_questions, dict):
+        raise RuntimeError(f"{where}: request questions are not an object")
     golden_answers = golden.get("answers", {})
+    if not isinstance(golden_answers, dict):
+        raise RuntimeError(f"{where}: golden answers are not an object")
     if list(golden_answers) != list(request_questions):
         raise RuntimeError(f"{where}: golden answers do not match the request's questions")
+    live_answers = live.get("answers", {})
+    if not isinstance(live_answers, dict):
+        raise RuntimeError(f"{where}: live answers are not an object")
     for qid in request_questions:
         gold_answer = golden_answers[qid]
-        live_answer = live.get("answers", {}).get(qid)
+        live_answer = live_answers.get(qid)
+        if not isinstance(gold_answer, dict):
+            raise RuntimeError(f"{where}/{qid}: golden answer is not an object")
         if not isinstance(live_answer, dict):
             raise RuntimeError(f"{where}/{qid}: missing live answer")
         out["questions"] += 1
@@ -230,8 +278,8 @@ def main() -> int:
     p.add_argument("--model", default=None, help="send this model name (default: none, the server's own)")
     p.add_argument("--api-key-file", default=None, help="a file holding the server's API key, when it requires one")
     p.add_argument("--request-timeout", type=float, default=180.0)
-    p.add_argument("--max-prob-delta", type=float, default=0.02)
-    p.add_argument("--min-argmax-match", type=float, default=1.0)
+    p.add_argument("--max-prob-delta", type=float, default=DEFAULT_MAX_PROB_DELTA)
+    p.add_argument("--min-argmax-match", type=float, default=DEFAULT_MIN_ARGMAX_MATCH)
     p.add_argument("--report", default=None, help="optional JSON report output path")
     args = p.parse_args()
 
@@ -250,8 +298,10 @@ def main() -> int:
         live, latency = post_json(endpoint + "/v1/decisions", request, args.request_timeout, api_key)
         row = compare_record(record, live)
         row["latency_ms"] = latency
-        row["input_tokens"] = live.get("usage", {}).get("input_tokens")
-        row["golden_input_tokens"] = record["response"].get("usage", {}).get("input_tokens")
+        live_usage = live.get("usage") if isinstance(live, dict) else None
+        golden_usage = record.get("response", {}).get("usage") if isinstance(record.get("response"), dict) else None
+        row["input_tokens"] = live_usage.get("input_tokens") if isinstance(live_usage, dict) else None
+        row["golden_input_tokens"] = golden_usage.get("input_tokens") if isinstance(golden_usage, dict) else None
         results.append(row)
         latencies.append(latency)
 
@@ -307,15 +357,23 @@ def main() -> int:
             f"argmax={row['argmax_match_rate']:.4f} p50={row['p50_ms']:.1f}ms p95={row['p95_ms']:.1f}ms"
         )
 
+    compare_errors = [r["error"] for r in results if r.get("error")]
+    if compare_errors:
+        print(f"compare_errors={len(compare_errors)} (first: {compare_errors[0]})")
     ok = (
         max_delta <= args.max_prob_delta
         and argmax_match >= args.min_argmax_match
         and type_match == 1.0
         and not token_mismatches
+        and not compare_errors
     )
     print("PARITY PASS" if ok else "PARITY FAIL")
     return 0 if ok else 2
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except (RuntimeError, urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError, KeyError, TypeError, ValueError) as e:
+        print(f"PARITY FAIL: {e}")
+        raise SystemExit(2)

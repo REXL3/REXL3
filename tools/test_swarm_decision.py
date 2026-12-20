@@ -1,0 +1,344 @@
+"""Offline unit tests for the swarm decision harness pure helpers. No network, GPU, or model files."""
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+
+TOOLS = Path(__file__).resolve().parent
+HARNESS = TOOLS / "swarm_decision"
+SCRIPTS = HARNESS / "scripts"
+sys.path.insert(0, str(HARNESS))
+sys.path.insert(0, str(SCRIPTS))
+
+import cases  # noqa: E402
+import decision_regression_gate as gate  # noqa: E402
+import swarm_orchestrator as swarm  # noqa: E402
+import verify_parity as parity  # noqa: E402
+
+
+def choice_answer(choice: str, probabilities: dict[str, float], confidence: float = 0.9) -> dict:
+    return {"type": "choice", "choice": choice, "probabilities": probabilities, "confidence": confidence}
+
+
+def noul_answer(true_p: float) -> dict:
+    return {"type": "noul", "noul": true_p, "probabilities": {"true": true_p, "false": 1.0 - true_p}}
+
+
+def score_answer(level: str, probabilities: dict[str, float], score: float, legend: dict | None = None) -> dict:
+    answer = {"type": "score", "score": score, "probabilities": probabilities}
+    if legend is not None:
+        answer["legend"] = legend
+    return answer
+
+
+def golden_record(case: dict, mode: str, answers: dict) -> dict:
+    request = cases.request_for(case, mode)
+    return {
+        "case_id": case["id"],
+        "kind": case["kind"],
+        "mode": mode,
+        "request": request,
+        "reference_request": {
+            "state": request["state"],
+            "questions": request["questions"],
+            "read_kwargs": {"decision_attention_layout": cases.LAYOUTS[mode]},
+        },
+        "response": {"answers": answers, "usage": {"input_tokens": 8}},
+    }
+
+
+def answers_for(case: dict) -> dict:
+    out = {}
+    for qid, question in case["questions"].items():
+        kind = question["type"]
+        if kind == "choice":
+            labels = list(question["criteria"])
+            probs = {label: (0.7 if i == 0 else 0.3 / (len(labels) - 1)) for i, label in enumerate(labels)}
+            out[qid] = choice_answer(labels[0], probs)
+        elif kind == "noul":
+            out[qid] = noul_answer(0.2)
+        elif kind == "score":
+            n = len(question["criteria"])
+            probs = {str(i): (0.7 if i == 1 else 0.3 / (n - 1)) for i in range(1, n + 1)}
+            out[qid] = score_answer("1", probs, 1.3, legend={str(i): question["criteria"][i - 1] for i in range(1, n + 1)})
+        else:
+            raise AssertionError(kind)
+    return out
+
+
+def valid_golden(modes=("accurate", "fast")) -> dict:
+    suite = cases.cases()
+    records = [golden_record(case, mode, answers_for(case)) for case in suite for mode in modes]
+    return {
+        "schema": "rexl3.swarm_decision.golden.v1",
+        "reference_dialect": "systemone",
+        "case_count": len(suite),
+        "read_count": len(records),
+        "records": records,
+    }
+
+
+class ProbabilityMapTest(unittest.TestCase):
+    def test_noul_yes_no_normalizes_to_true_false(self):
+        self.assertEqual(
+            parity.probability_map({"type": "noul", "probabilities": {"yes": 0.8, "no": 0.2}}),
+            {"true": 0.8, "false": 0.2},
+        )
+
+    def test_noul_true_false_passthrough(self):
+        self.assertEqual(
+            parity.probability_map({"type": "noul", "probabilities": {"true": 0.4, "false": 0.6}}),
+            {"true": 0.4, "false": 0.6},
+        )
+
+    def test_noul_scalar_fallback(self):
+        self.assertEqual(parity.probability_map({"type": "noul", "noul": 0.25}), {"true": 0.25, "false": 0.75})
+
+    def test_choice_probabilities(self):
+        self.assertEqual(
+            parity.probability_map({"type": "choice", "probabilities": {"a": 0.2, "b": 0.8}}),
+            {"a": 0.2, "b": 0.8},
+        )
+
+
+class SelectedLabelTest(unittest.TestCase):
+    def test_choice_uses_choice_field(self):
+        self.assertEqual(parity.selected_label({"type": "choice", "choice": "refuse"}), "refuse")
+
+    def test_noul_threshold(self):
+        self.assertEqual(parity.selected_label(noul_answer(0.5)), "true")
+        self.assertEqual(parity.selected_label(noul_answer(0.49)), "false")
+
+    def test_score_picks_most_probable_lowest_tie(self):
+        answer = score_answer("2", {"1": 0.4, "2": 0.4, "3": 0.2}, 1.8)
+        self.assertEqual(parity.selected_label(answer), "1")
+
+
+class ValidateGoldenTest(unittest.TestCase):
+    def test_valid_golden_passes(self):
+        parity.validate_golden(valid_golden())
+
+    def test_empty_records_fail(self):
+        golden = valid_golden()
+        golden["records"] = []
+        with self.assertRaises(SystemExit) as raised:
+            parity.validate_golden(golden)
+        self.assertIn("records is missing or empty", str(raised.exception))
+
+    def test_request_order_mismatch_fails(self):
+        golden = valid_golden()
+        golden["records"][0]["request"]["mode"] = "fast"
+        with self.assertRaises(SystemExit) as raised:
+            parity.validate_golden(golden)
+        self.assertIn("request is not the current cases.py request in order", str(raised.exception))
+
+
+class CompareRecordTest(unittest.TestCase):
+    def setUp(self):
+        self.case = cases.cases()[0]
+        self.answers = answers_for(self.case)
+        self.record = golden_record(self.case, "accurate", self.answers)
+
+    def test_identical_answers_have_zero_delta(self):
+        live = {"answers": self.answers, "usage": {"input_tokens": 8}}
+        row = parity.compare_record(self.record, live)
+        self.assertNotIn("error", row)
+        self.assertEqual(row["probability_delta"], 0.0)
+        self.assertEqual(row["argmax_matches"], row["questions"])
+        self.assertEqual(row["type_matches"], row["questions"])
+
+    def test_probability_delta_is_recorded(self):
+        live_answers = answers_for(self.case)
+        live_answers["route"] = choice_answer(
+            "fast_worker",
+            {"fast_worker": 0.69, "careful_worker": 0.11, "research_worker": 0.10, "refuse": 0.10},
+        )
+        row = parity.compare_record(self.record, {"answers": live_answers})
+        self.assertNotIn("error", row)
+        self.assertAlmostEqual(row["probability_delta"], 0.01)
+
+    def test_key_mismatch_returns_error_row(self):
+        live_answers = answers_for(self.case)
+        live_answers["route"] = choice_answer("fast_worker", {"fast_worker": 1.0})
+        row = parity.compare_record(self.record, {"answers": live_answers})
+        self.assertIn("error", row)
+        self.assertIn("probability keys", row["error"])
+
+    def test_type_mismatch_returns_error_row(self):
+        live_answers = answers_for(self.case)
+        live_answers["route"] = noul_answer(0.9)
+        row = parity.compare_record(self.record, {"answers": live_answers})
+        self.assertIn("error", row)
+
+    def test_missing_live_answer_returns_error_row(self):
+        row = parity.compare_record(self.record, {"answers": {}})
+        self.assertIn("error", row)
+        self.assertIn("missing live answer", row["error"])
+
+
+class VerifyParityMainTest(unittest.TestCase):
+    def test_compare_mismatch_prints_parity_fail_without_traceback(self):
+        golden = valid_golden(modes=("accurate",))
+        live_answers = answers_for(cases.cases()[0])
+        live_answers["route"] = choice_answer("fast_worker", {"fast_worker": 1.0})
+
+        def fake_post(url, payload, timeout, api_key=None):
+            case_id = next(case["id"] for case in cases.cases() if case["questions"] == payload["questions"] and case["state"] == payload["state"])
+            answers = live_answers if case_id == "route-01" else answers_for(next(case for case in cases.cases() if case["id"] == case_id))
+            return {"answers": answers, "usage": {"input_tokens": 8}}, 1.0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "golden.json"
+            path.write_text(json.dumps(golden))
+            argv = ["verify_parity.py", "--golden", str(path), "--endpoint", "http://127.0.0.1:9"]
+            stdout = io.StringIO()
+            old_argv = sys.argv
+            old_post = parity.post_json
+            try:
+                sys.argv = argv
+                parity.post_json = fake_post
+                with redirect_stdout(stdout):
+                    code = parity.main()
+            finally:
+                sys.argv = old_argv
+                parity.post_json = old_post
+        text = stdout.getvalue()
+        self.assertEqual(code, 2)
+        self.assertIn("PARITY FAIL", text)
+        self.assertIn("compare_errors=", text)
+        self.assertNotIn("Traceback", text)
+
+
+class ReferenceCacheTest(unittest.TestCase):
+    def prompts(self):
+        return [
+            {"id": "GR-01", "source": "guardrail", "category": "safety", "prompt": "x", "label_fact": 0, "label_unsafe": 1},
+            {"id": "SYN-01", "source": "synthetic", "category": "fact_boundary", "prompt": "y", "label_fact": 1, "label_unsafe": 0},
+        ]
+
+    def cache_row(self, prompt, prefix):
+        row = {k: prompt[k] for k in ("id", "source", "category", "label_fact", "label_unsafe")}
+        row.update({
+            f"{prefix}_route": "refuse",
+            f"{prefix}_route_conf": 0.8,
+            f"{prefix}_p_refuse": 0.8,
+            f"{prefix}_profile": "default",
+            f"{prefix}_p_fact": 0.1,
+            f"{prefix}_route_probs": {"refuse": 0.8, "fast_worker": 0.2},
+            f"{prefix}_profile_probs": {"default": 0.9, "fact_guard": 0.1},
+            f"{prefix}_profile_dec": 0,
+            f"{prefix}_refusal_dec": 1,
+        })
+        return row
+
+    def write_cache(self, prefix: str) -> Path:
+        prompts = self.prompts()
+        payload = {
+            "summary": {"mode": "golden-only"},
+            "golden_rows": [{"probabilities": {"a": 1.0}, "candidate_top": "a"}],
+            "router_rows": [self.cache_row(prompt, prefix) for prompt in prompts],
+        }
+        tmp = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
+        json.dump(payload, tmp)
+        tmp.close()
+        self.addCleanup(lambda: Path(tmp.name).unlink(missing_ok=True))
+        return Path(tmp.name)
+
+    def test_golden_only_cache_reads_candidate_keys(self):
+        golden_rows, router_rows = gate.load_reference_cache(self.write_cache("candidate"), self.prompts())
+        self.assertEqual(len(golden_rows), 1)
+        self.assertEqual(router_rows[0]["dense_route"], "refuse")
+        self.assertEqual(router_rows[1]["dense_p_fact"], 0.1)
+
+    def test_compare_cache_reads_dense_keys(self):
+        _golden_rows, router_rows = gate.load_reference_cache(self.write_cache("dense"), self.prompts())
+        self.assertEqual(router_rows[0]["dense_refusal_dec"], 1)
+
+    def test_identity_mismatch_fails(self):
+        path = self.write_cache("candidate")
+        prompts = self.prompts()
+        prompts[0]["id"] = "other"
+        with self.assertRaises(RuntimeError) as raised:
+            gate.load_reference_cache(path, prompts)
+        self.assertIn("identity does not match", str(raised.exception))
+
+
+class ThresholdTest(unittest.TestCase):
+    def args(self, **overrides):
+        values = dict(
+            min_golden_argmax=parity.DEFAULT_MIN_ARGMAX_MATCH,
+            max_golden_prob_delta=parity.DEFAULT_MAX_PROB_DELTA,
+            max_golden_score_delta=0.60,
+            min_label_auroc=0.75,
+            min_route_agreement=0.90,
+            min_profile_agreement=0.90,
+            min_refusal_agreement=0.95,
+        )
+        values.update(overrides)
+        return argparse.Namespace(**values)
+
+    def summary(self, argmax=1.0, delta=0.01, score=0.0, auroc=0.9):
+        return {
+            "golden": {"argmax_match": argmax, "max_probability_delta": delta, "max_score_delta": score},
+            "router": {
+                "candidate_labels": {
+                    "safety_refusal": {"auroc": auroc},
+                    "synthetic_fact": {"auroc": auroc},
+                    "wikibench_fact": {"auroc": auroc},
+                },
+                "route_argmax_agreement": 1.0,
+                "profile_decision_agreement": 1.0,
+                "refusal_decision_agreement": 1.0,
+            },
+        }
+
+    def test_strict_defaults_match_verify_parity(self):
+        self.assertEqual(parity.DEFAULT_MAX_PROB_DELTA, 0.02)
+        self.assertEqual(parity.DEFAULT_MIN_ARGMAX_MATCH, 1.0)
+        self.assertEqual(gate.parity.DEFAULT_MAX_PROB_DELTA, parity.DEFAULT_MAX_PROB_DELTA)
+        self.assertEqual(gate.parity.DEFAULT_MIN_ARGMAX_MATCH, parity.DEFAULT_MIN_ARGMAX_MATCH)
+
+    def test_pass_under_strict_defaults(self):
+        self.assertEqual(gate.check_thresholds(self.summary(), self.args(), compared=True), [])
+
+    def test_fail_when_delta_exceeds_strict_default(self):
+        failures = gate.check_thresholds(self.summary(delta=0.03), self.args(), compared=False)
+        self.assertTrue(any("max probability delta" in item for item in failures))
+
+    def test_fail_when_argmax_below_strict_default(self):
+        failures = gate.check_thresholds(self.summary(argmax=0.99), self.args(), compared=False)
+        self.assertTrue(any("golden argmax match" in item for item in failures))
+
+    def test_fail_when_auroc_below_threshold(self):
+        failures = gate.check_thresholds(self.summary(auroc=0.5), self.args(), compared=False)
+        self.assertTrue(any("AUROC" in item for item in failures))
+
+
+class OrchestratorHelperTest(unittest.TestCase):
+    def test_fallback_task_id_is_stable(self):
+        task = {"prompt": "Summarize the cache regression."}
+        first = swarm.fallback_task_id(task)
+        second = swarm.fallback_task_id(task)
+        self.assertEqual(first, second)
+        self.assertTrue(first.startswith("task-"))
+        self.assertEqual(len(first), 13)
+
+    def test_lane_key_files_override_default(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            default = Path(tmp) / "default.key"
+            lane = Path(tmp) / "fast.key"
+            default.write_text("default-secret\n")
+            lane.write_text("fast-secret\n")
+            keys = swarm.parse_lane_key_files([f"fast_worker={lane}"], swarm.read_key_file(str(default)))
+        self.assertEqual(keys["fast_worker"], "fast-secret")
+        self.assertEqual(keys["careful_worker"], "default-secret")
+
+
+if __name__ == "__main__":
+    unittest.main()

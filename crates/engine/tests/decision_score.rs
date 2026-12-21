@@ -41,7 +41,8 @@ fn a_packed_decision_score_returns_the_mask_rows_in_order() {
     let decision =
         DecisionScore { attention: DecisionAttention::Packed { layout: vec![3, 2, 2] }, readout_positions: vec![4, 6] };
     decision.validate(p.len()).unwrap();
-    let mut e = engine(2);
+    // The prompt fits in one prefill slice: a decision read is admitted only within `decision_max_rows`.
+    let mut e = engine(p.len());
     let id = e.decision_score_submit(ScoreRequest { prompt: p.clone(), cache: false, all_rows: false }, decision).unwrap();
     let before = e.spec_stats().clone();
     while e.busy() {
@@ -105,16 +106,35 @@ fn decision_scoring_is_a_separate_backend_capability() {
     assert_eq!(e.admission().available(), before, "the refusal reserves nothing");
 }
 
+/// A chunked backend names its single-call cap through `decision_max_rows`. A longer decision read is refused
+/// before any slot or KV is reserved, instead of being admitted and then cut.
+#[test]
+fn an_oversized_decision_read_is_refused_before_reservation() {
+    let mut e = engine(64);
+    let before = e.admission().available();
+    let prompt = vec![1u32; 65];
+    let decision = DecisionScore { attention: DecisionAttention::FullBidirectional, readout_positions: vec![64] };
+    let err = e.decision_score_submit(ScoreRequest { prompt, cache: false, all_rows: false }, decision).unwrap_err();
+    assert!(format!("{err}").contains("exceeds this backend's single-call prefill of 64 rows"), "{err}");
+    assert_eq!(e.admission().available(), before, "an oversized decision read reserves nothing");
+    assert!(!e.busy(), "the refusal queues nothing");
+}
+
 /// A decision read beside an active generation is served as one uncapped slice: both requests complete, and each
-/// matches its solo run. The mock refuses a sliced decision read, so a row-capped step would fail this test.
+/// matches its solo run. The generation prompt is longer than the mock's prefill slice, so that prefill is chunked;
+/// the decision prompt fits in one call, which is what `decision_max_rows` admits. The mock refuses a sliced decision
+/// read, so a row-capped step would fail this test.
 #[test]
 fn a_decision_read_beside_an_active_generation_succeeds() {
-    let prompt: Vec<u32> = (0..200u32).map(|i| (i * 37 + 11) % 256).collect();
-    let decision = DecisionScore { attention: DecisionAttention::FullBidirectional, readout_positions: vec![199] };
+    let chunk = 200;
+    let prompt: Vec<u32> = (0..chunk as u32).map(|i| (i * 37 + 11) % 256).collect();
+    let decision = DecisionScore { attention: DecisionAttention::FullBidirectional, readout_positions: vec![chunk - 1] };
     let score = || ScoreRequest { prompt: prompt.clone(), cache: false, all_rows: false };
+    // Longer than `chunk`, and with `max_new` still inside the engine's context limit, so the generation is sliced.
+    let generation = || Request { prompt: vec![2; chunk + 20], ..chat() };
 
     let solo_rows = {
-        let mut e = engine(64);
+        let mut e = engine(chunk);
         e.decision_score_submit(score(), decision.clone()).unwrap();
         while e.busy() {
             e.step().unwrap();
@@ -122,8 +142,8 @@ fn a_decision_read_beside_an_active_generation_succeeds() {
         e.take_scores().remove(0).1.decision_rows
     };
     let solo_reply = {
-        let mut e = engine(64);
-        let id = e.submit_deferred(chat()).unwrap();
+        let mut e = engine(chunk);
+        let id = e.submit_deferred(generation()).unwrap();
         while e.busy() {
             e.step().unwrap();
         }
@@ -132,10 +152,17 @@ fn a_decision_read_beside_an_active_generation_succeeds() {
         outs.remove(0)
     };
 
-    let mut e = engine(64);
-    let gen = e.submit_deferred(chat()).unwrap();
-    e.step().unwrap();
-    assert!(e.take_events().iter().any(|ev| ev.id == gen && !ev.tokens.is_empty()), "the generation is decoding");
+    let mut e = engine(chunk);
+    let gen = e.submit_deferred(generation()).unwrap();
+    let mut decoding = false;
+    let mut steps = 0;
+    while !decoding {
+        e.step().unwrap();
+        steps += 1;
+        assert!(steps < 8, "the sliced generation never started decoding");
+        decoding = e.take_events().iter().any(|ev| ev.id == gen && !ev.tokens.is_empty());
+    }
+    assert!(steps >= 2, "the generation prefill was not sliced across calls");
     let readout = e.decision_score_submit(score(), decision).unwrap();
     while e.busy() {
         e.step().unwrap();
@@ -163,7 +190,7 @@ fn a_cancelled_decision_read_does_not_leak_geometry_into_the_reused_slot() {
     let decision = DecisionScore { attention: DecisionAttention::FullBidirectional, readout_positions: vec![6] };
 
     let solo_reply = {
-        let mut e = engine(2);
+        let mut e = engine(prompt.len());
         e.submit_deferred(chat()).unwrap();
         while e.busy() {
             e.step().unwrap();
@@ -171,7 +198,7 @@ fn a_cancelled_decision_read_does_not_leak_geometry_into_the_reused_slot() {
         e.take_outputs().remove(0)
     };
     let solo_score = {
-        let mut e = engine(2);
+        let mut e = engine(prompt.len());
         e.score_submit(ScoreRequest { prompt: prompt.clone(), cache: false, all_rows: false }).unwrap();
         while e.busy() {
             e.step().unwrap();
@@ -179,7 +206,7 @@ fn a_cancelled_decision_read_does_not_leak_geometry_into_the_reused_slot() {
         e.take_scores().remove(0).1.logits_row
     };
 
-    let mut e = engine(2);
+    let mut e = engine(prompt.len());
     let id = e.decision_score_submit(ScoreRequest { prompt: prompt.clone(), cache: false, all_rows: false }, decision).unwrap();
     assert!(e.cancel(id), "the decision read is still prefilling");
     assert!(!e.busy());

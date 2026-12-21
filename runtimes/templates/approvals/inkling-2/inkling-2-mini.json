@@ -14,6 +14,21 @@
       "runtime_id": "inkling2-mini-sage-4.23",
       "source_commit": "5dc1d10c4cee1364e7a5d69066777a7d1f6afd0e",
       "source_tree": "1e8616d08295c114fd486927b720095d88406482"
+    },
+    "inkling-2/inkling-2-mini/v2": {
+      "approval_sha256": "185d75df717554175fab1dc12f7633dfdc625a3dba06dd6da7e00bc6da91bc28",
+      "approve_tag": "engine-v0.1.5-5b710c61",
+      "binary_sha256": "438ecd8692cec6884531afb6dcad00d0eb8a37810b3434ee687cad945bad2b5d",
+      "profiles": {
+        "inkling2-mini-single-262k": {
+          "receipt": {
+            "sha256": "d9f62ae155fee9f75055ff3f61808d1e4d16dc58b3b65d42317e941a3727cb31"
+          }
+        }
+      },
+      "runtime_id": "inkling2-mini-sage-4.23",
+      "source_commit": "5b710c61554ea4a65ba798a32e3405a12ce3a9c1",
+      "source_tree": "cccd4ba24b6092b664f4a546b70c036dac1c2dd1"
     }
   },
   "schema": "rexl3.approval-registry.v1"

@@ -254,10 +254,24 @@ class VerifyAssetsTopologyCarryTest(unittest.TestCase):
             e.verify_assets(ap3, registry=reg3, approved_templates=app3)
 
 
+# The changelog fragment this change shipped with, as it stood in changes/unreleased/ before the v0.1.5 cut
+# consumed it. Pinned here so the parser check does not depend on the folder still holding it after a release.
+OWN_FRAGMENT_NAME = 'tiered-canary-provenance-verifier.md'
+OWN_FRAGMENT = (
+    '## New features and improvements\n'
+    '\n'
+    '- Accepted optional `choice_closure_sha256` and bound same-build `topology_carried_from` harness-gate'
+    ' provenance (`capability`, `doctor`, `lifecycle`) in `tools/release_evidence.py`, pinned end-to-end against'
+    ' the trusted approval registry while keeping `v0.1.0`\u2013`v0.1.4` verification unchanged (#225).\n'
+)
+
+
 class FragmentTest(unittest.TestCase):
     def test_own_changelog_fragment_parses_cleanly(self):
-        frag_dir = Path(__file__).resolve().parent.parent / 'changes/unreleased'
-        parsed = notes.parse_fragments(frag_dir)
+        with tempfile.TemporaryDirectory() as tmp:
+            frag_dir = Path(tmp)
+            (frag_dir / OWN_FRAGMENT_NAME).write_text(OWN_FRAGMENT, encoding='utf-8')
+            parsed = notes.parse_fragments(frag_dir)
         self.assertTrue(any('#225' in item for item in parsed['NEW_FEATURES']))
 
 

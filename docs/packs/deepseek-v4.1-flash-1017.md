@@ -1,15 +1,15 @@
 # Pack sheet: `dsv41-flash-1017-sage-1.55`
 
-Checked against model version `v3` in release `v0.1.4` (source commit `5dc1d10c4cee`, engine release `engine-v0.1.4-5dc1d10c`, bundle asset `dsv41-flash-1017-sage-1.55-v3-bundle.tar.gz`, sealed approval sha256 `a4174feed8d55f38b0a7683bb0225228d72df28e2c54cf1e1d79d831f4cacbee`). Version 3 serves the same pack (revision `c40cf25c`) and profile as version 2. It declares structured output (`json_schema`), and its recipe declares vision off with a reason instead of carrying a dated exception (section 3). The approval covers the single-node profile `dsv41-single-262k`; the two-node profile of this pack is its own runtime entry, `deepseek-v4.1-flash-1017-tp2`, with its own sheet ([deepseek-v4.1-flash-1017-tp2](deepseek-v4.1-flash-1017-tp2.md)).
+Checked against model version `v4` in release `v0.1.5` (source commit `5b710c61554e`, engine release `engine-v0.1.5-5b710c61`, bundle `dsv41-flash-1017-sage-1.55-v4-bundle.tar.gz` inside the release archive `rexl3-runtimes-v0.1.5.tar.gz`, sealed approval sha256 `c3a21d48a8cc713b56d1307f9e0c38ce3ff0707039f6527ab2719e34e8d62145`). Version 4 serves the same pack (revision `c40cf25c`), model lock and server arguments as version 3. Its profile no longer sets `REXL3_DSV41_FAST_MOE`, because the v0.1.5 engine runs the grouped MoE path by default (section 2). Replies differ from version 3 for the same request and seed (v0.1.5 release notes, "Breaking changes"). The approval covers the single-node profile `dsv41-single-262k`; the two-node profile of this pack is its own runtime entry, `deepseek-v4.1-flash-1017-tp2`, with its own sheet ([deepseek-v4.1-flash-1017-tp2](deepseek-v4.1-flash-1017-tp2.md)).
 
 ## 1. Identity
 
 | Field | Value | Source |
 | --- | --- | --- |
 | Runtime id | `dsv41-flash-1017-sage-1.55` | `profile.json` |
-| Versions | `v1` (v0.1.0), `v2` (v0.1.3), `v3` (latest, v0.1.4) | `runtimes/deepseek-v4.1/deepseek-v4.1-flash-1017/LATEST` |
-| Release tag | version 3 ships in `v0.1.4` (there is no per-runtime tag) | `releases/v0.1.4/manifest.json` |
-| Release assets (version 3) | `dsv41-flash-1017-sage-1.55-v3-approval.json`, `dsv41-flash-1017-sage-1.55-v3-bundle.tar.gz`. The qualification evidence archive `dsv41-flash-1017-sage-1.55-v3-evidence.tar.gz` is not a release asset: it is held on the development release, and the sealed approval pins its sha256 (`c13382cb…`) and every file in it | the release page; `approval.json` (`evidence_asset`) |
+| Versions | `v1` (v0.1.0), `v2` (v0.1.3), `v3` (v0.1.4), `v4` (latest, v0.1.5) | `runtimes/deepseek-v4.1/deepseek-v4.1-flash-1017/LATEST` |
+| Release tag | version 4 ships in `v0.1.5` (there is no per-runtime tag) | `releases/v0.1.5/manifest.json` |
+| Release assets (version 4) | One archive for every runtime of the release, `rexl3-runtimes-v0.1.5.tar.gz`; version 4's sealed approval and its bundle `dsv41-flash-1017-sage-1.55-v4-bundle.tar.gz` are members of it. The qualification evidence archive `dsv41-flash-1017-sage-1.55-v4-evidence.tar.gz` is not a release asset: it is held on the development release, and the sealed approval pins its sha256 (`dc2091d3…`) and every file in it | the release page; `releases/v0.1.5/manifest.json` (`runtime_assets`); `approval.json` (`bundle`, `evidence_asset`) |
 | What it serves | DeepSeek-V4.1-Flash-1017 (`DeepseekV41ForCausalLM`, engine family `deepseek_v41`), EXL3 1.55 bits per weight | `MODEL.json`, `model.lock.json` |
 | Model repository and revision | `vcruz305/DSV4.1-Flash-1017-SAGE-REXL3-1.55bpw` at `c40cf25cc3148bae95ac27483505c883840bf8a7` | `model.lock.json` |
 | Draft or second model | none (speculative decoding uses the pack's own MTP layer) | `model.lock.json` |
@@ -18,7 +18,7 @@ Checked against model version `v3` in release `v0.1.4` (source commit `5dc1d10c4
 
 ### Model download
 
-Versions 2 and 3 pin revision `c40cf25c` directly, so the managed download (`./launch.sh --yes setup --accept-model-download`) works. The steps below are needed only for **version 1**, whose lock pins `cba79c67582950ea44a4a449b3bb85b800748a35`. That revision is no longer on Hugging Face (the repository's history was rewritten). The current revision, `c40cf25cc3148bae95ac27483505c883840bf8a7`, holds byte-identical files: every one of the 24 locked files has the same size and SHA-256. Download that revision and point the runtime at it; the runtime verifies every file against the sealed lock before it serves, as it does for a managed download. Reported by @Blackwellboy in #128.
+Versions 2 to 4 pin revision `c40cf25c` directly, so the managed download (`./launch.sh --yes setup --accept-model-download`) works. The steps below are needed only for **version 1**, whose lock pins `cba79c67582950ea44a4a449b3bb85b800748a35`. That revision is no longer on Hugging Face (the repository's history was rewritten). The current revision, `c40cf25cc3148bae95ac27483505c883840bf8a7`, holds byte-identical files: every one of the 24 locked files has the same size and SHA-256. Download that revision and point the runtime at it; the runtime verifies every file against the sealed lock before it serves, as it does for a managed download. Reported by @Blackwellboy in #128.
 
 **Version 1, single node (`dsv41-single-262k`)**, from the extracted bundle directory, after `./launch.sh --yes install-deps`:
 
@@ -37,7 +37,7 @@ python3 -c 'import json,os,sys;f=os.open(sys.argv[1],os.O_WRONLY|os.O_CREAT|os.O
 ./launch.sh --yes start --site "$SITE"
 ```
 
-Keep the same `--site` for `status`, `logs` and `stop`. If `$XDG_DATA_HOME` is set, the environment file is under `$XDG_DATA_HOME/rexl3/` instead. The same site file also works for version 3, if you already hold a verified copy.
+Keep the same `--site` for `status`, `logs` and `stop`. If `$XDG_DATA_HOME` is set, the environment file is under `$XDG_DATA_HOME/rexl3/` instead. The same site file also works for versions 3 and 4, if you already hold a verified copy.
 
 ## 2. Profiles
 
@@ -45,7 +45,9 @@ Keep the same `--site` for `status`, `logs` and `stop`. If `$XDG_DATA_HOME` is s
 | --- | --- | --- | --- | --- | --- | --- |
 | `dsv41-single-262k` (default, the only choice) | single node | 262,144 tokens | 1 | 8940 | `127.0.0.1` | at most 900 s (`readiness_timeout_s`, a ceiling) after model verification |
 
-Source: `profile.json`. Served model name `DSV4.1-Flash-1017-SAGE-REXL3-1.55bpw`. Arguments of the profile: `--slots 1`, `--max-model-len 262144`, `--kv-dtype q4`, `--spec auto`, `--prefix-cache on`, `--no-vision`, `--no-video`. Environment: `REXL3_DSV41_KV=q4`, `REXL3_DSV41_FAST_MOE=1`, `REXL3_DSV41_SPEC_LEARN=1`, `REXL3_DSV41_MOE_TOPP=1.0`. Site file: optional; `site_fields` lists `http_host`, `http_port`, `model_dir` and `binary_dir`.
+Source: `profile.json`. Served model name `DSV4.1-Flash-1017-SAGE-REXL3-1.55bpw`. Arguments of the profile: `--slots 1`, `--max-model-len 262144`, `--kv-dtype q4`, `--spec auto`, `--prefix-cache on`, `--no-vision`, `--no-video`. Environment: `REXL3_DSV41_KV=q4`, `REXL3_DSV41_SPEC_LEARN=1`, `REXL3_DSV41_MOE_TOPP=1.0`. Site file: optional; `site_fields` lists `http_host`, `http_port`, `model_dir` and `binary_dir`.
+
+The profile does not set `REXL3_DSV41_FAST_MOE`. The engine runs the grouped MoE path by default for every layer whose experts are all resident; an unset or empty value means on. Only `0`, `off`, `false` or `no` turns it off, and with it the single-node decode graphs, which run only on this path (v0.1.5 release notes, "New features"). Earlier versions set `REXL3_DSV41_FAST_MOE=1`. The sealed version 4 `KNOWN_ISSUES.md` still mentions "the approved FAST_MOE/SPEC_LEARN switches"; that text predates the change.
 
 ## 3. What the server accepts
 
@@ -55,13 +57,13 @@ Source: `profile.json`. Served model name `DSV4.1-Flash-1017-SAGE-REXL3-1.55bpw`
 | Thinking (reasoning) | yes | Default when a request names no setting: **off** (`GET /v1/models` reports `thinks: false`). Effort names, as a top-level `reasoning_effort` or in `chat_template_kwargs.reasoning_effort`: `none` and `off` turn thinking off; `minimal`, `low`, `medium`, `high`, `max` and `xhigh` turn it on; any other name, an integer included, is refused with HTTP 400. With thinking on and no effort given, the effort is `high` (75) (`KNOWN_ISSUES.md`, "Reasoning-effort names and sampling defaults") |
 | Tools | yes | `tool_choice` `auto` and `none` only; at most 64 tools |
 | Images | **no** | Refused. The recipe declares vision off with its reason: the tower is implemented and its image features match the upstream reference, but this quantized pack answers solid-colour images wrongly (3 of 10 correct on the single-node probe; 0 of 6 on the two-node probe). The profile carries `--no-vision`, `capabilities.images` is false, and the gate's vision stage checks that the refusal is clean. Vision returns when the pack passes the colour probe (`KNOWN_ISSUES.md`) |
-| Constrained JSON (`response_format`) | yes | `json_object` and `json_schema` (`GET /v1/models` lists `text`, `json_object`, `json_schema`; capability `json_schema: true`). The qualification evidence holds one `json_schema` request, answered with HTTP 200 and the schema's object (`{"x": "ready"}`) |
+| Constrained JSON (`response_format`) | yes | `json_object` and `json_schema` (`GET /v1/models` lists `text`, `json_object`, `json_schema`; capability `json_schema: true`). Version 3's qualification evidence holds one `json_schema` request, answered with HTTP 200 and the schema's object (`{"x": "ready"}`) |
 | Sampling penalties and `logit_bias` | yes | `GET /v1/models` lists `presence_penalty`, `frequency_penalty`, `repetition_penalty` and `logit_bias` under `sampling`, so the server applies them |
 | Prefix cache | yes | Automatic (the profile pins no size) |
 | Speculative decoding | yes | Automatic (`--spec auto`) |
 | Video, audio | no | Refused by the server |
 
-Source: `profile.json` `capabilities`, `KNOWN_ISSUES.md`, the receipt `qualification/summary.json`, and the `GET /v1/models` and boundary records in the qualification evidence. Everything not listed as supported is refused (user guide section 5.10).
+Source: `profile.json` `capabilities`, `KNOWN_ISSUES.md`, and version 3's receipt `qualification/summary.json` with the `GET /v1/models` and boundary records in its evidence. Version 4's receipt is `qualification_allpass/summary.json` (section 6). Everything not listed as supported is refused (user guide section 5.10).
 
 ## 4. Sampling and output defaults
 
@@ -69,15 +71,18 @@ A request that leaves out `temperature`, `top_p` or `top_k` gets temperature 1.0
 
 ## 5. Behaviour to expect
 
-- **Greedy decoding can loop.** At temperature 0 the model sometimes repeats a short phrase until `max_tokens` (`KNOWN_ISSUES.md`). In this version's quality run (greedy, thinking off, 8,192-token budget) 7 of 180 text prompts ran to the budget and were counted incorrect: two gsm8k, one ifeval and four hard_reasoning (section 6).
+- **Greedy decoding can loop.** At temperature 0 the model sometimes repeats a short phrase until `max_tokens` (`KNOWN_ISSUES.md`). In version 3's quality run (greedy, thinking off, 8,192-token budget) 7 of 180 text prompts ran to the budget and were counted incorrect: two gsm8k, one ifeval and four hard_reasoning (section 6).
 - Image input is refused by design in this version (section 3).
-- **Free memory is tight at this window.** The lowest `MemAvailable` the baseline gate sampled was 1.32 to 1.40 GiB per run (section 6). Keep other work off the host.
+- **Free memory is tight at this window.** On version 3, the lowest `MemAvailable` the baseline gate sampled was 1.32 to 1.40 GiB per run (section 6). Keep other work off the host.
+- **Version 4 (v0.1.5): free memory can fall below 1 GiB at a full-window request.** On a stock GB10 with this profile, a multi-needle request that fills the 262,144-token window can take `MemAvailable` below 1 GiB. The version 4 qualification run recorded a minimum of 830.5 MiB over the run, during the full-window context requests. An independent run with the v0.1.5 release binary and the shipped arguments was stopped by its own 1 GiB guard while `MemAvailable` was below 0.97 GiB and still falling, so its lowest point was not observed. Every gate passed; this is about the margin, not a failed gate. The sealed `runtimes/deepseek-v4.1/deepseek-v4.1-flash-1017/v4/KNOWN_ISSUES.md` gives 2.605 GiB as the minimum over the whole run: that figure is out of date, and the sealed file cannot be edited. Expect less than 1 GiB of headroom near the full window (v0.1.5 release notes, "Known issues").
 - Model files are verified in full on every start and the model tree is read-only (`KNOWN_ISSUES.md`, "Existing model copies").
-- The sealed `profile.json` still records `qualification.state: unverified`, and the sealed `KNOWN_ISSUES.md` still calls this entry a frozen configuration whose GB10 receipt is pending, with reference figures from an earlier head. The sealed files cannot be edited. The qualification of this version is the evidence archive (section 6); where the two differ, the evidence is the record of what was measured.
+- The sealed `profile.json` still records `qualification.state: unverified`, and the sealed `KNOWN_ISSUES.md` still calls this entry a frozen configuration whose GB10 receipt is pending, with reference figures from an earlier head. The sealed files cannot be edited. The qualification of this version is its evidence archive (section 6); where the two differ, the evidence is the record of what was measured.
 
 ## 6. Measured behaviour
 
-All figures are from this version's evidence archive `dsv41-flash-1017-sage-1.55-v3-evidence.tar.gz` (named in the sealed approval): one GB10, profile `dsv41-single-262k` (1 slot, window 262,144, KV cache q4, speculative decoding on, vision off). Every gate ran fresh on the release binary (engine `0.1.4`, commit `5dc1d10c4cee`, `rexl3-serve` `bdb996b3…`) in one full chain; none was carried from an earlier build.
+Version 4's qualification is its evidence archive `dsv41-flash-1017-sage-1.55-v4-evidence.tar.gz`, with the receipt `qualification_allpass/summary.json`. Both are pinned by the sealed version 4 approval, whose receipt identity names the v0.1.5 release binary (engine `0.1.5`, commit `5b710c61554e`, `rexl3-serve` `438ecd86…`). This sheet does not yet restate version 4's figures. The figures below are **version 3's**, on the v0.1.4 binary. Version 4 changes the engine and its replies (v0.1.5 release notes, "Breaking changes"), so they describe the previous version, not this one. For version 4's free memory at the full window, see section 5.
+
+Version 3's figures are from its evidence archive `dsv41-flash-1017-sage-1.55-v3-evidence.tar.gz` (named in the version 3 approval): one GB10, profile `dsv41-single-262k` (1 slot, window 262,144, KV cache q4, speculative decoding on, vision off). Every gate ran fresh on the release binary (engine `0.1.4`, commit `5dc1d10c4cee`, `rexl3-serve` `bdb996b3…`) in one full chain; none was carried from an earlier build.
 
 Realistic workload first. During the Q200 text run (180 requests, one at a time, thinking off, greedy, `max_tokens` 8,192; client on the same host as the server), the 173 requests that finished with `stop` generated a median of 43.1 tok/s each, measured as completion tokens over the client's wall time for that request including its prompt (40,906 completion tokens in 1,077 s of request time). The 7 requests that ran to the budget are left out of this figure because their repeated text would inflate it (`q200/summary.json`, `text180.e2e_throughput.stopped_rows_only`). These are different prompts and replies from the 256-token gate replies below, so the two speeds are not comparable.
 
@@ -116,21 +121,21 @@ Quality: the Q200 suite, reasoning effort off (`chat_template_kwargs: {"reasonin
 | hard_reasoning | 16 of 20 (graded by an independent manual review, blind to the run; the four misses ran to the budget) | 80.0% | 80% |
 | BFCL tool calling (20 hard cases) | 13 of 20 | 65.0% | 55% |
 
-hard_reasoning is exactly at its floor. No figure from an earlier version, build or pack is carried here.
+hard_reasoning is exactly at its floor. Every figure in this section is version 3's; none is carried from another version, build or pack.
 
 ## 7. Limits of this release
 
 - One GB10 only; one slot; window 262,144 tokens. For the 1,048,576-token window on two GB10s, use the separate two-node entry (`deepseek-v4.1-flash-1017-tp2`).
 - Image input, video and audio are refused (section 3).
-- Q200 was run with reasoning effort off only; quality with thinking on is not measured.
-- The gates in section 6 are the qualification of this version; no 24-hour soak is part of them.
+- Version 3's Q200 was run with reasoning effort off only; quality with thinking on is not measured.
+- The gates in section 6 are version 3's qualification; no 24-hour soak is part of them. Version 4's qualification is its own evidence archive (section 6).
 - The quality figures are one run on one GB10; a later version is held to them with a stated noise allowance, not to a fixed target.
 - The engine was qualified for this exact commit and binary; a different engine build is not covered by this sheet.
-- NVIDIA driver: version 3 accepts any 580-branch build from 580.142. A build after 580.178.04 (the highest this release was qualified on) prints the warning `DRIVER_NOT_YET_QUALIFIED` and continues, and is not covered by the qualification evidence. Both driver packages (`libnvidia-compute-580` and `nvidia-utils-580`) must be the same build (`dependencies.lock.json`). See section 4.5 of the [user guide](../USER_GUIDE.md). Version 1 pins one exact build; see "Known issues" in the [v0.1.1 release notes](../../releases/v0.1.1/NOTES.md).
+- NVIDIA driver: versions 3 and 4 accept any 580-branch build from 580.142. A build after 580.178.04 (the highest this release was qualified on) prints the warning `DRIVER_NOT_YET_QUALIFIED` and continues, and is not covered by the qualification evidence. Both driver packages (`libnvidia-compute-580` and `nvidia-utils-580`) must be the same build (`dependencies.lock.json`). See section 4.5 of the [user guide](../USER_GUIDE.md). Version 1 pins one exact build; see "Known issues" in the [v0.1.1 release notes](../../releases/v0.1.1/NOTES.md).
 
 ## 8. Where to look next
 
-- This version's `KNOWN_ISSUES.md`: `runtimes/deepseek-v4.1/deepseek-v4.1-flash-1017/v3/KNOWN_ISSUES.md`
-- The v0.1.4 release notes, "Known issues"
+- This version's `KNOWN_ISSUES.md`: `runtimes/deepseek-v4.1/deepseek-v4.1-flash-1017/v4/KNOWN_ISSUES.md`. Its free-memory figure is out of date (section 5).
+- The [v0.1.5 release notes](../../releases/v0.1.5/NOTES.md), "Known issues" and "Breaking changes"
 - The user guide: [USER_GUIDE](../USER_GUIDE.md)
 - Reporting a problem: user guide section 11

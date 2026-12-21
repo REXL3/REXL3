@@ -10,6 +10,8 @@
 - **Unified 5-asset public release:** All 13 GB10 model runtimes ship inside one deterministic `rexl3-runtimes-v0.1.5.tar.gz` archive alongside `rexl3-serve`, `rexl3-cluster`, `rexl3-engine-source`, and `rexl3-install.sh`, collapsing the public release asset list from 40+ files to 5 shared assets (#224).
 - **DeepSeek-V4.1 quality and kernel fixes (`1.55bpw` single-node 262K and two-node 1M):** Fixed MLA prefill chunk-invariance, Engram hash handling, and CUDA graph decode paths — verified at 100% GSM8K (80/80), 100% HumanEval (40/40), 100% Hard Reasoning (20/20), 92.5% IFEval (37/40), and 55% BFCL hard20 on both single-node 262K and two-node 1M topologies.
 - **Full 13-runtime single-engine `0.1.5` (`5b710c61`) freeze:** All 13 GB10 runtimes (Qwen3.8, Qwen4, GLM-5.3, RedSnow-5.3, DeepSeek-V4.1, Ling-3.1, Nemotron-3.5, MiniCPM-V-4.7, CyberFrost-3.8, Inkling-2-Mini) verified on one canonical engine build.
+- **Two changes need attention before you upgrade** (Breaking changes): replies change on both DeepSeek-V4.1 runtimes, and on the Qwen, Ling-3.1 and MiniCPM-V chat formats a tool result sent as a `<tool_response>`-wrapped user message is now plain text, so send tool results as `tool` messages.
+- **Thanks** to the people whose public reports and findings informed engine work in this release and the last: @fattchris (#172), @justincasey (#141, #189, #196, #199, #200, #216), @Blackwellboy (#177, #179) and @Weschera (#112). The v0.1.4 notes cited some of these by issue number only. One example is the GLM-5.3 attention-shape refusal, which came from @fattchris's analysis in #172.
 
 ## Supported models
 
@@ -19,10 +21,10 @@
 | glm-5.3/glm-5.3-flash-tp2 | Glm5NextForConditionalGeneration | EXL3 2.25 bpw | 1,048,576 (two-node) | MTP (auto) | on | on (image) | not a release asset; see Assets and checksums |
 | nemotron-3.5/nemotron-3.5-super-vl | NemotronH_Omni_Reasoning_V3 | EXL3 3.85 bpw | 1,048,576 (single-node) | MTP (auto) | on | on (image) | not a release asset; see Assets and checksums |
 | ling-3.1/ling-3.1-flash-1019 | BailingMoeV3ForCausalLM | EXL3 1.51 bpw | 262,144 (single-node) | MTP (mtp) | on (disk-backed) | off (declared: text-only model) | not a release asset; see Assets and checksums |
-| qwen3.8/cyber-frost-3.8 | Qwen4ExpForConditionalGeneration | EXL3 3.35 bpw (+ DFlash2 4.00 bpw draft, opt-in profile) | 262,144 (single-node) | MTP (mtp); DFlash2 draft in cyberfrost-3.8-dflash-single-262k | on | off (declared: vision tower not built) | not a release asset; see Assets and checksums |
+| qwen3.8/cyber-frost-3.8 | Qwen4ExpForConditionalGeneration | EXL3 3.35 bpw (+ DFlash2 4.00 bpw draft, opt-in profile) | 262,144 (single-node) | MTP (mtp); DFlash2 draft in cyberfrost-3.8-dflash-single-262k | on | off in this profile (not qualified) | not a release asset; see Assets and checksums |
 | inkling-2/inkling-2-mini | Inkling2LoopForConditionalGeneration | EXL3 4.23 bpw | 262,144 (single-node) | in-pack draft (auto) | on | on (image) | not a release asset; see Assets and checksums |
-| qwen4/qwen4-35b-a3b | Qwen4MoeForConditionalGeneration | EXL3 5.89 bpw (+ DFlash2 4.00 bpw draft, qwen4-35b-a3b-single-262k) | 262,144 (single-node) | MTP (mtp, default); DFlash2 draft in qwen4-35b-a3b-single-262k | on | off (declared: vision tower not built) | not a release asset; see Assets and checksums |
-| qwen3.8/qwen3.8-flash-next | Qwen4ExpForConditionalGeneration | EXL3 3.67 bpw (+ DFlash2 4.00 bpw draft, default) | 262,144 (single-node) | DFlash2 draft (auto, default); MTP in qwen38-flash-next-single-262k-mtp | on | off (declared: vision tower not built) | not a release asset; see Assets and checksums |
+| qwen4/qwen4-35b-a3b | Qwen4MoeForConditionalGeneration | EXL3 5.89 bpw (+ DFlash2 4.00 bpw draft, qwen4-35b-a3b-single-262k) | 262,144 (single-node) | MTP (mtp, default); DFlash2 draft in qwen4-35b-a3b-single-262k | on | off in this profile (not qualified) | not a release asset; see Assets and checksums |
+| qwen3.8/qwen3.8-flash-next | Qwen4ExpForConditionalGeneration | EXL3 3.67 bpw (+ DFlash2 4.00 bpw draft, default) | 262,144 (single-node) | DFlash2 draft (auto, default); MTP in qwen38-flash-next-single-262k-mtp | on | off in this profile (not qualified) | not a release asset; see Assets and checksums |
 | minicpm-v-4.7/minicpm-v-4.7-35b-a3b | MiniCPMV4_7ForConditionalGeneration | EXL3 6.08 bpw + DSpark 6.00 bpw | 262,144 (single-node) | DSpark draft (auto) | on | on (image) | not a release asset; see Assets and checksums |
 | qwen3.8/qwen3.8-27b | Qwen3_5ForConditionalGeneration | EXL3 4.00 bpw + DFlash2 4.00 bpw | 262,144 (single-node) | DFlash2 draft (auto) | on | on (image) | not a release asset; see Assets and checksums |
 | deepseek-v4.1/deepseek-v4.1-flash-1017 | DeepseekV41ForCausalLM | EXL3 1.55 bpw | 262,144 (single-node, dsv41-single-262k) | MTP (auto) | on | off (declared in the recipe; see Known issues) | not a release asset; see Assets and checksums |
@@ -30,6 +32,35 @@
 | glm-5.3/red-snow-5.3-flash-tp2 | Glm5NextForConditionalGeneration | EXL3 4.91 bpw | 524,288 (two-node) | MTP (auto) | on (pool-page) | on (image) | not a release asset; see Assets and checksums |
 
 ## New features and improvements
+
+- **DeepSeek-V4.1 picks its prefill chunk at start.** A single-node server left at the default `--prefill-chunk` (4,096, as the shipped `dsv41-single-262k` profile is) now takes the largest of 4,096, 2,048, 1,024 and 512 rows that keeps every routed expert in memory and leaves at least 5.75 GiB free after the memory plan, and 512 when none does. The start-up line `event=dsv41_fp8_prefill rows=...` reports the choice. Any other `--prefill-chunk` value, and every rank of a two-node group, keeps the chunk as given.
+- **DeepSeek-V4.1 single-node decode runs as CUDA graphs.** Decode and MTP verify steps are captured as three graphs, split at the two engram lookups that run on the host, and replayed with no per-step host work beyond the launch. This is on by default on a single node when every routed expert is resident. The start-up line `event=dsv41_graph` says whether it is on and, if not, why. `REXL3_DSV41_GRAPH=0` turns it off.
+- **DeepSeek-V4.1 runs its grouped MoE path by default** when every expert of a layer is resident: one launch per layer instead of one per expert, with no stream synchronization per layer. `REXL3_DSV41_FAST_MOE=0` turns it off, and with it the single-node decode graphs, which run only on this path. The DeepSeek-V4.1 profiles no longer set the variable.
+- **`prompt_logprobs` on GLM-5.3-Flash and DeepSeek-V4.1.** `/v1/completions` with `prompt_logprobs: k` returns each prompt token's log-probability and the `k` most likely tokens at its position, as on the families that already served it.
+  - GLM-5.3-Flash on one node serves it for the first time, over the tokenizer's real vocabulary (padding columns never enter the result).
+  - Single-node DeepSeek-V4.1 now reduces each row on the GPU and keeps the results per slot, so concurrent readouts do not share state.
+  - The two-node DeepSeek-V4.1 group still returns full rows to the leader, which computes the result.
+  - Where it is not served, the request is refused by name (HTTP 400) with the reason:
+    - a DeepSeek-V4.1 server with `--prefill-chunk` below 64 (the readout works in 64-row tiles);
+    - RED-SNOW-5.3-Flash, and any GLM-family pack with mixed-width routed experts or an fp16 indexer projection;
+    - a two-node GLM-5.3-Flash or RED-SNOW-5.3-Flash group, whose rows are reduced on one node.
+
+  Generation is unchanged on every family.
+- **Sampling with no `top_k` cutoff: `"uncapped_top_k": true`** on `/v1/chat/completions` and `/v1/completions`. Each token is sampled as if the whole vocabulary were the candidates, instead of the 56 candidates that `top_k` 0 and -1 are served as.
+  - Send it with `top_k` left out, 0 or -1. A positive `top_k` beside it gets HTTP 400 naming the field.
+  - With `min_p`, a row is answered from the device's top candidates when the `min_p` floor proves they hold every kept token, and from the whole row otherwise. Without `min_p` or `top_p`, every token reads the whole row, which is slower. `top_p` without `min_p`, temperature 0 and `response_format` ignore the field.
+  - Without the field nothing changes, and no profile sets it. A runtime that cannot read whole rows refuses it. `GET /v1/models` lists it under `sampling` where it is served, and `/metrics` counts its use (`rexl3_uncapped_rows_total`, `rexl3_uncapped_widened_rows_total`, `rexl3_uncapped_full_row_reads_total`).
+- **New flag `--max-images-per-request N`** (default 4, the limit before this release). A request may carry up to `N` images. One more gets HTTP 400 ("at most N images per request") before any image is read.
+  - The flag also raises the byte budgets: the per-request encoded total becomes `N` x 10 MiB, and the image preparation reserve becomes the worst case of one request with `N` full-size images, unless `--image-retained-bytes` is given. With an explicit `--image-retained-bytes`, a single request that needs more gets HTTP 413 rather than a retryable 503.
+  - Each vision family reserves GPU feature memory for `slots` x `N` images at start, so a count that does not fit is refused at boot, not while serving.
+  - A count too large to reserve is refused at start with a message that names the flag.
+  - Shipped profiles keep the default. To send many large inline images, also raise `--max-body-mib` and `--max-total-request-mib`.
+- **The engine can now build the vision towers of Qwen3.8-Flash-Next and Qwen4-35B-A3B,** including Qwen4 towers stored unquantized (BF16 or F16). The runtimes in this release still start with `--no-vision`, so they refuse images, and image input on these models is not qualified (Known issues).
+- **DFlash2 drafting wastes less work.** Committed tokens do not change, because the target model verifies every draft.
+  - A round verified on the device now waits for the GPU once instead of twice.
+  - The draft's projections split their work across more of the GPU when a layer is too narrow to fill it.
+  - When drafting runs draft trees, a stream that accepts few drafts can now drop to a 4-row draft block, down from 8.
+  - On a GB10 with a DFlash2 draft, the Qwen3.8-Flash-Next engine (also used by Qwen4-35B-A3B and CYBER-FROST-3.8) now keeps the draft-aware budget (`event=spec_budget policy=plan drafter=dflash`) instead of applying a second, draft-unaware trim.
 
 - Pull requests that change the engine source are built and CPU-tested on a GitHub-hosted runner (`community-cpu`):
   `cargo fmt`, `clippy` and the CPU workspace tests, with no secrets and a read-only token. The toolchain, build
@@ -73,6 +104,21 @@
 
 ## Bug fixes
 
+- **Control-token spellings inside message text stay text.** Chat formats rendered the prompt to one string and tokenized it with every added token recognized, so a control token spelled inside user, system or tool text, a tool definition or tool-call arguments became that control token. Message data is now encoded as text, and only the control tokens the chat format writes become control-token ids. Some model-written structure that a client sends back in an assistant turn stays structure, for example `<think>` and `<tool_call>` on the Qwen formats. A request with no control-token spelling in its data gets the same token ids as before. `/v1/completions` raw prompts are unchanged.
+- **DeepSeek-V4.1 engram layers read the rows the model was trained with.** The n-gram hash multipliers of engram layers 1 and 14 are drawn below a bound computed from a vocabulary size. The reference uses the compressed vocabulary (99,092 ids). The engine used the tokenizer's 129,280 entries, so every multiplier was wrong and each n-gram read unrelated rows of the engram tables. The multipliers now match the reference. Replies change (Breaking changes).
+- **Three DeepSeek-V4.1 fixes for output that depended on how the work was cut.** Each could make a reply depend on the prefill chunk size, on where a prefix-cache hit ended, or on whether it was drafted or decoded serially:
+  - Attention now packs the selected keys together before it reads them. Earlier builds could leave gaps at the end of a prefill chunk, which moved keys between attention tiles and changed the result with the chunk size.
+  - The split-KV decode attention now cuts the key list into fixed 256-key buckets. The cut used to depend on the number of rows in the step, so from about position 256 a speculative verify step (2 to 8 rows) could split the keys differently from serial decode (1 row).
+  - Where the GPU supports the FP8 (E4M3) prefill path, the EXL3 projections now take it at every chunk size, including 256- and 512-row chunks and a one-row tail. Before, they could fall back to FP16 for some chunk sizes. The start-up line `event=dsv41_fp8_prefill` shows which projections use it. Its scratch reuses idle parts of the MoE scratch instead of growing a buffer.
+- **MiniCPM-V-4.7: a cold server no longer exits under concurrent image and text load.** This fixes the v0.1.4 known issue.
+  - With the drafter on, image encoding on another thread could invalidate the drafter's first CUDA graph capture. The engine treated the refusal as fatal and exited (exit 70, `cudaErrorStreamCaptureInvalidated`).
+  - A refused capture now runs that step without the graph and logs `event=graph_capture_refused`. The next step of the same shape tries to capture again, and four refusals in a row turn graphs off, as before. Device faults that persist stay fatal.
+  - A step run with or without its graph gives the same output, so replies do not change. The workaround of warming the server with single requests is no longer needed.
+- **The quantizer no longer lets a near-dead channel take most of a tensor's error budget.** This matters only if you make packs with `rexl3-quant`.
+  - A channel whose RMS is near 1e-10 of the tensor's mean, and whose random sign is negative, could get a scale near zero, because the 1e-10 floor was added after the sign and could cancel it. The channel then grew until it held most of the tensor's energy. The tensor's squared relative output error rose to about 0.5, or about 10 times normal when the cancellation was partial.
+  - Weights with many such channels were affected, for example MXFP4 routed experts with very small block scales, and the result varied from seed to seed.
+  - The floor now moves the scale away from zero on its own side. Channel scales above about 2e-3 are unchanged, so tensors without near-dead channels encode exactly as before.
+
 - The `community-intake` licence-header check no longer fails a pull request because one of its files is too large
   for GitHub to return as a diff. Such a file now gets a FLAG for a maintainer to read for licence headers and
   third-party material. A readable file with a licence that is not accepted still fails, and so does a file list
@@ -82,11 +128,17 @@
 
 ## Breaking changes and upgrade notes
 
-None.
+- **Replies change on both DeepSeek-V4.1 runtimes** (`dsv41-single-262k` and `dsv41-tp2-1m`), for the same request and seed: the engram fix and the attention key packing (Bug fixes) change the model's output. A v0.1.4 reply is not expected to match its v0.1.5 reply. Nothing changes for other models.
+- **Tool results sent as `<tool_response>`-wrapped user messages** are now data in the Qwen, Ling-3.1 and MiniCPM-V templates, so such a prompt renders differently. Send tool results as `tool` messages.
 
 ## Known issues
 
-None.
+Each runtime's `KNOWN_ISSUES.md` gives that runtime's full list. Where a sealed file is out of date, the note below says so.
+
+- **DeepSeek-V4.1 single-node: free memory can fall below 1 GiB at a full-window request.** On a stock GB10 with the `dsv41-single-262k` profile, a multi-needle request that fills the 262,144-token window can take `MemAvailable` below 1 GiB. The qualification run recorded a minimum of 830.5 MiB over the run, during the full-window context requests. An independent run with the release binary and the shipped arguments was stopped by its own 1 GiB guard while `MemAvailable` was below 0.97 GiB and still falling, so its lowest point was not observed. Every gate passed; this note is about the margin, not a failed gate. The sealed version 4 `KNOWN_ISSUES.md` gives 2.605 GiB as the minimum over the whole run: that figure is out of date, and the sealed file cannot be edited. What to do: keep other work off the host, and expect less than 1 GiB of headroom near the full window.
+- **Images are still refused on Qwen3.8-Flash-Next, Qwen4-35B-A3B and CYBER-FROST-3.8.** Their profiles start the server with `--no-vision`, and image input on them is not part of this release. The engine now builds a vision tower for the Qwen3.8-Flash-Next and Qwen4-35B-A3B families. The runtime files saying the tower is not built predate that change.
+- **Images are also refused on Ling-3.1-Flash-1019**, a text-only model, **and on both DeepSeek-V4.1-Flash-1017 runtimes**, whose recipes declare vision off because the quantized pack answers image probes wrongly (#112 is open).
+- **Two-node DeepSeek-V4.1: one `prompt_logprobs` readout at a time.** Each reply is read out completely before the next readout starts, so replies are never mixed. Running two readouts at the same time is not supported.
 
 ## Assets and checksums
 

@@ -1,5 +1,61 @@
 # Changelog
 
+## [v0.1.5] - 2026-12-20
+
+- **Unified 5-asset public release:** All 13 GB10 model runtimes ship inside one deterministic `rexl3-runtimes-v0.1.5.tar.gz` archive alongside `rexl3-serve`, `rexl3-cluster`, `rexl3-engine-source`, and `rexl3-install.sh`, collapsing the public release asset list from 40+ files to 5 shared assets (#224).
+- **DeepSeek-V4.1 quality and kernel fixes (`1.55bpw` single-node 262K and two-node 1M):** Fixed MLA prefill chunk-invariance, Engram hash handling, and CUDA graph decode paths — verified at 100% GSM8K (80/80), 100% HumanEval (40/40), 100% Hard Reasoning (20/20), 92.5% IFEval (37/40), and 55% BFCL hard20 on both single-node 262K and two-node 1M topologies.
+- **Full 13-runtime single-engine `0.1.5` (`5b710c61`) freeze:** All 13 GB10 runtimes (Qwen3.8, Qwen4, GLM-5.3, RedSnow-5.3, DeepSeek-V4.1, Ling-3.1, Nemotron-3.5, MiniCPM-V-4.7, CyberFrost-3.8, Inkling-2-Mini) verified on one canonical engine build.
+
+
+- Pull requests that change the engine source are built and CPU-tested on a GitHub-hosted runner (`community-cpu`):
+  `cargo fmt`, `clippy` and the CPU workspace tests, with no secrets and a read-only token. The toolchain, build
+  settings and every existing test and fixture come from the protected base, so a pull request cannot replace the
+  tests and fixtures it is judged by. Its code is tested merged into the current base.
+- Tests that assert a wall-clock bound, or read a binary fixture the public tree leaves out, are skipped in that check
+  (`tools/community_cpu_skips.txt`); they still run with every other engine test on maintainer hardware. The two
+  absent fixtures the source includes at compile time get empty stand-ins so the code builds
+  (`tools/community_cpu_absent_fixtures.txt`). Clippy findings are reported as warnings; the lint step fails only when
+  the code does not compile.
+
+- Pull requests from outside contributors get an intake check (`community-intake`): title, branch, template, a linked
+  issue for large changes, maintainer-only paths, the no-ported-code attestation, licence headers and third-party
+  notices, no edits to existing tests or fixtures, and an optional GPU receipt bound to the head commit. Size and
+  scope labels are applied, and changes to build scripts, procedural macros or dependencies are flagged for a
+  maintainer to read first. It runs from the protected base and never runs the pull request's code. The contributor
+  licence agreement is not part of it: the CLA bot reports it as its own check (`license/cla`), which updates when
+  the contributor signs.
+- A separate check, `community-import-only`, fails by design on any outside pull request that changes engine source:
+  engine source from outside is imported into the development repository and closed here as imported, never merged
+  here. Maintainers' engine source updates and outside docs or tools changes pass it.
+- The intake check enforces the limit of 3 open pull requests per outside author. Trusted testers hold the contributor
+  role: they are outside collaborators on this repository with the Triage role (GitHub reports them as `COLLABORATOR`).
+  They are exempt from that limit and from the linked issue rule for large changes. Every other repository rule still
+  applies to them, including the CLA (`license/cla`), the intake and static checks, import-only for engine source
+  and maintainer review.
+
+- The runtime tree verifier has an explicit rule for the new top-level `experimental/` folder, where unsealed community
+  recipes will live: it is never verified or released, it must be a real folder, and `runtimes/experimental` is
+  refused so experimental recipes cannot sit among sealed trees. New tests prove that a sealed-tree violation beside an
+  `experimental/` folder is still caught.
+
+- Pull requests to `main` now also need `community-import-only` and `license/cla` to pass. The committed copy of the
+  `main-guard` ruleset lists them beside `verify`, `pr-rules`, `model-completeness` and `local-validation`. Outside
+  engine source changes are therefore imported into the development repository rather than merged here, and no
+  pull request merges before its author has signed the contributor licence agreement.
+
+- Accepted optional `choice_closure_sha256` and bound same-build `topology_carried_from` harness-gate provenance (`capability`, `doctor`, `lifecycle`) in `tools/release_evidence.py`, pinned end-to-end against the trusted approval registry while keeping `v0.1.0`–`v0.1.4` verification unchanged (#225).
+
+- Added optional `runtime_assets` manifest support (`rexl3-runtimes-v<X.Y.Z>.tar.gz`) to collapse public GitHub Releases to 5 shared assets regardless of model count, verifying outer and every inner sealed member on publish and attestation while keeping `v0.1.0`–`v0.1.4` verification unchanged (#224).
+
+- The `community-intake` licence-header check no longer fails a pull request because one of its files is too large
+  for GitHub to return as a diff. Such a file now gets a FLAG for a maintainer to read for licence headers and
+  third-party material. A readable file with a licence that is not accepted still fails, and so does a file list
+  entry the API returns in an unexpected shape.
+
+- Supported optional `additional_identity_receipts` on same-build multi-epoch qualification receipts in `tools/release_evidence.py`, requiring strict non-path identity equality and identical `path_normalised_profile_digest` against the primary launcher observation (#246).
+
+- Models: glm-5.3/glm-5.3-flash v5, glm-5.3/glm-5.3-flash-tp2 v4, nemotron-3.5/nemotron-3.5-super-vl v5, ling-3.1/ling-3.1-flash-1019 v4, qwen3.8/cyber-frost-3.8 v3, inkling-2/inkling-2-mini v2, qwen4/qwen4-35b-a3b v2, qwen3.8/qwen3.8-flash-next v6, minicpm-v-4.7/minicpm-v-4.7-35b-a3b v4, qwen3.8/qwen3.8-27b v7, deepseek-v4.1/deepseek-v4.1-flash-1017 v4, deepseek-v4.1/deepseek-v4.1-flash-1017-tp2 v4, glm-5.3/red-snow-5.3-flash-tp2 v4.
+
 ## [v0.1.4] - 2026-12-15
 
 - v0.1.4 runs every runtime on one engine build: engine 0.1.4, engine commit `5dc1d10c`, release binary `rexl3-serve` sha256 `bdb996b3…` (two-node profiles also `rexl3-cluster` `ea7502f7…`). Every runtime version in this release was sealed on that build.

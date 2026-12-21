@@ -202,6 +202,15 @@ impl<B: Backend> Engine<B> {
             ));
         }
         decision.validate(req.prompt.len()).map_err(|m| SubmitError::Invalid(format!("invalid decision score request: {m}")))?;
+        if let Some(max_rows) = self.backend.decision_max_rows() {
+            if req.prompt.len() > max_rows {
+                return Err(SubmitError::Invalid(format!(
+                    "a decision read of {} tokens exceeds this backend's single-call prefill of {max_rows} rows \
+                     (decision_max_rows); it must be prefilled in one score_slice call",
+                    req.prompt.len()
+                )));
+            }
+        }
         self.score_shape_validate(req)
     }
     pub fn score_would_admit(&self, req: &ScoreRequest) -> Result<(), AdmitError> {

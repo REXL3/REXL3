@@ -361,9 +361,17 @@ pub trait Backend {
     fn decision_score_supported(&self) -> bool {
         false
     }
+    /// The most prompt rows one decision read may prefill in a single [`Backend::score_slice`] call (`done == 0`).
+    /// A decision read is not resumed: any backend that caps single-call prefill rows (such as a chunked backend)
+    /// reports that cap here, and the engine rejects a longer decision read before reservation. `None` means no
+    /// separate per-call row cap beyond normal admission.
+    fn decision_max_rows(&self) -> Option<usize> {
+        None
+    }
     /// A decision score was admitted into `slot`. A decision read is one complete slice: the backend keeps the
     /// attention geometry and readout positions for that single prefill of the whole prompt, and must refuse a
-    /// sliced read (`done != 0` or a prefill row limit). Decision geometry ends at [`Backend::release`] of `slot`.
+    /// sliced read (`done != 0` or a prefill row limit). The engine refuses a prompt longer than
+    /// [`Backend::decision_max_rows`] before reservation. Decision geometry ends at [`Backend::release`] of `slot`.
     /// The default ignores it (and `decision_score_supported` stays false).
     fn decision_begin(&mut self, _slot: usize, _decision: &score::DecisionScore) {}
     /// The full-vocabulary rows of the decision readout `slot` just finished, in its position order. Read once at
@@ -2294,10 +2302,13 @@ impl<B: Backend> Engine<B> {
         // A single score slice can still monopolize a decode turn if it contains
         // thousands of rows. Reuse the backend-supported, row-invariant slicing
         // limit when score prefill competes with generation. Unsupported backends
-        // retain the one-slice fairness guard; urgent teardown stays fail-closed.
+        // retain the one-slice fairness guard; urgent teardown stays fail-closed
+        // for decision reads as well.
         let mixed_score = self.prefilling.iter().any(|p| p.full_row)
             && (!self.active.is_empty() || self.prefilling.iter().any(|p| !p.full_row));
         // A decision read is one complete slice: keep it out of the row-capped step even when another request is active.
+        // An uncapped decision prefill beside decoding streams adds its length to one step. That stall is bounded by
+        // [`Backend::decision_max_rows`] and the per-request token cap in part (b).
         let next_decision = self.choose_prefill().is_some_and(|at| self.prefilling.get(at).is_some_and(|p| p.decision.is_some()));
         // While streams decode, the prefill a step adds is capped by their load ([`decode_row_cap`], read before this step's decode round):
         // the backend cuts its slices to the cap when it can, and the step's row budget is the cap either way.
@@ -2313,9 +2324,9 @@ impl<B: Backend> Engine<B> {
         };
         let answer = slice_cap.map(|rows| self.backend.set_prefill_row_limit(Some(rows)));
         let limited = answer.is_some_and(RowLimit::applied);
-        if urgent && !limited && !next_decision {
+        if urgent && !limited {
             // Nothing is stepped, decode rounds included, until the deadline passes: the refusal is unchanged, and is now counted and
-            // said once (it was silent). A decision read is uncapped on purpose, so it is not this refusal.
+            // said once (it was silent). A decision read stays on this path too, so it is not run uncapped past the deadline.
             let why = match answer {
                 Some(RowLimit::Unsupported(why)) => why,
                 _ => "no cap was asked",

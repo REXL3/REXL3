@@ -1025,6 +1025,14 @@ impl Backend for MockBackend {
     fn decision_score_supported(&self) -> bool {
         self.glm.is_none() && !self.readout_only && !self.last_row_only
     }
+    fn decision_max_rows(&self) -> Option<usize> {
+        // `with_prefill_slice` is this mock's single-call cap. `None` prefills a whole prompt in one call.
+        if self.decision_score_supported() {
+            self.slice
+        } else {
+            None
+        }
+    }
     fn decision_begin(&mut self, slot: usize, decision: &crate::score::DecisionScore) {
         self.decisions.insert(slot, decision.clone());
     }
@@ -1068,13 +1076,7 @@ impl Backend for MockBackend {
         if decision && (done != 0 || self.deadline_rows.is_some()) {
             return Err(BackendError::refused("a decision read is one complete slice"));
         }
-        // A decision read ignores the mock's slice size so the engine can complete it as one uncapped slice.
-        let saved_slice = self.slice;
-        if decision {
-            self.slice = None;
-        }
         let c = self.prefill_slice_cuts(slot, prompt, &[], done, 1, cuts);
-        self.slice = saved_slice;
         if let Some(e) = self.take_error() {
             for h in c.captured {
                 self.prefix_release(h.handle);

@@ -41,6 +41,30 @@ class WorkflowStructureTest(unittest.TestCase):
             body = path.read_text()
             self.assertEqual(body.count('persist-credentials: false'), body.count('actions/checkout@'), path.name)
 
+    def test_fork_checkout_opt_in_only_on_the_data_only_candidate_step(self):
+        # actions/checkout refuses a fork head under pull_request_target unless allow-unsafe-pr-checkout is set. It is
+        # set only on the candidate step of the two jobs that read the candidate as data, never anywhere else.
+        for path in WORKFLOWS.glob('*.y*ml'):
+            body = path.read_text()
+            steps = re.split(r'(?m)^      - name: ', body)[1:]
+            holders = [step.splitlines()[0] for step in steps if 'allow-unsafe-pr-checkout' in step]
+            if path.name in ('verify.yml', 'model-completeness.yml'):
+                self.assertEqual(holders, ['Check out the candidate (data only)'], path.name)
+                step = next(step for step in steps if step.startswith('Check out the candidate'))
+                self.assertIn('allow-unsafe-pr-checkout: true', step)
+                self.assertIn('path: candidate', step)
+                self.assertIn('persist-credentials: false', step)
+            else:
+                self.assertEqual(holders, [], path.name)
+
+    def test_status_capture_survives_the_errexit_step_shell(self):
+        # The default step shell is bash -e: a bare `status=$?` after a failing command is never reached.
+        for path in WORKFLOWS.glob('*.y*ml'):
+            for line in path.read_text().splitlines():
+                self.assertNotRegex(line.strip(), r'^status=\$\?$', path.name)
+        self.assertIn('community_intake.py --labels-out "$labels" || status=$?', text('community-intake.yml'))
+        self.assertIn('--head-ref="$REXL3_HEAD_REF" || status=$?', text('verify.yml'))
+
     def test_candidate_code_is_never_executed(self):
         for name in ('verify.yml', 'pr-rules.yml', 'model-completeness.yml', 'local-validation.yml'):
             body = text(name)

@@ -52,6 +52,10 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           path: candidate
           persist-credentials: false
+          # actions/checkout refuses a fork head under pull_request_target unless this is set. It is safe here only
+          # because the candidate is data: every later step runs base tools that read it, and nothing installs,
+          # imports or executes a candidate file (tools/test_workflows.py checks this).
+          allow-unsafe-pr-checkout: true
       # A v2 tree is checked against its authenticated dev release (<assets>/<runtime-id>/v<N>/approval.json and the
       # four archives). Those live in the private REXL3-dev repository, so one step downloads them with
       # DEV_ASSETS_TOKEN, a fine-grained token that can read that one repository's contents and nothing else. The step
@@ -98,14 +102,15 @@ jobs:
           mkdir -p "$ASSETS_DIR"
           FULL=()
           if [ "$GITHUB_EVENT_NAME" = "push" ]; then FULL=(--full); fi
+          # The step shell runs with -e, so the status is captured with || to reach the error line below.
+          status=0
           python3 -B -E -s base/tools/verify_runtime_tree.py \
             --root candidate \
             --base base \
             --approved base/runtimes/templates/APPROVED.json \
             --trusted-approvals base/runtimes/templates/APPROVALS.json \
             --assets-dir "$ASSETS_DIR" "${FULL[@]}" \
-            --base-repo="$REXL3_BASE_REPO" --head-repo="$REXL3_HEAD_REPO" --head-ref="$REXL3_HEAD_REF"
-          status=$?
+            --base-repo="$REXL3_BASE_REPO" --head-repo="$REXL3_HEAD_REPO" --head-ref="$REXL3_HEAD_REF" || status=$?
           if [ "$status" -ne 0 ]; then
             echo "::error::Verification failed (exit $status). A changed tree needs a valid candidate registry anchor and matching dev assets; an unchanged tree must equal its protected base bytes. See docs/PROMOTION.md."
           fi

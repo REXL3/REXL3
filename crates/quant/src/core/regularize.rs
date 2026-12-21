@@ -3,8 +3,16 @@
 //! 1. Output channel RMS c_j of W, normalized to mean 1 (an all-zero tensor is flagged `zeros`).
 //! 2. Output scales on, except with a per-channel output sensitivity in auto mode: on iff E[s e] / (E[s] E[e]) <= the
 //!    max ratio (e = c^2).
-//! 3. If on: zero channels get c = 0.1, sv <- sv c + 1e-10. W <- W / sv; zero channels then get sv = 0. W <- W P_n.
-//! 4. Input channel RMS r_i of that W (zeros -> 0.1); su <- su r / (-divisor) + 1e-10; W <- P_k (W / su).
+//! 3. If on: zero channels get c = 0.1, sv <- sv c, 1e-10 further from zero. W <- W / sv; zero channels then get
+//!    sv = 0. W <- W P_n.
+//! 4. Input channel RMS r_i of that W (zeros -> 0.1); su <- su r / (-divisor), 1e-10 further from zero;
+//!    W <- P_k (W / su).
+//!
+//! The 1e-10 keeps a scale off zero. It goes on the magnitude, on the scale's own side of zero ([`off_zero`]): added
+//! after the sign, a channel of RMS near 1e-10 with a negative sign would get a scale near 0 and its column or row would
+//! be divided into a huge one (measured: MXFP4 experts with near-dead output channels, where it took 45 % of the
+//! energy into one 128-block and the error of the tensor to about 0.5). Every scale of magnitude above about 2e-3 is
+//! the same fp32 value either way.
 //!
 //! RMS and means accumulate in fp64 and round once to fp32.
 
@@ -91,7 +99,7 @@ pub fn regularize(
             if zero[j] {
                 c[j] = 0.1;
             }
-            sv[j] = sv[j] * c[j] + 1e-10f32;
+            sv[j] = off_zero(sv[j] * c[j]);
         }
     }
     scale_mat(g, w, &sv, Scale::DivCols)?;
@@ -113,13 +121,18 @@ pub fn regularize(
             if r.abs() < 1e-30 {
                 r = 0.1;
             }
-            sign * r * inv_div + 1e-10f32
+            off_zero(sign * r * inv_div)
         })
         .collect();
     scale_mat(g, w, &su, Scale::DivRows)?;
     rotate_rows_blockwise(g, w, &tmp)?;
     g.sync()?;
     Ok(Regularized { su, sv, apply_out_scales: apply, zeros, ratio })
+}
+
+/// `v` moved 1e-10 further from zero, on its own side (a zero goes to +1e-10): the floor of a signed channel scale.
+pub fn off_zero(v: f32) -> f32 {
+    v + 1e-10f32.copysign(v)
 }
 
 /// W <- g W, su <- su / g.
@@ -135,6 +148,22 @@ pub fn apply_global_scale(g: &Gpu, w: &mut Mat, su: &mut [f32], gs: f64) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_signed_scale_stays_off_zero_on_its_own_side() {
+        // the old floor (+1e-10 after the sign) took a negative scale of magnitude 1e-10 to zero
+        let tiny = 1e-10f32;
+        assert_eq!(-tiny + 1e-10f32, 0.0);
+        assert_eq!(off_zero(-tiny), -2.0 * tiny);
+        assert_eq!(off_zero(tiny), 2.0 * tiny);
+        assert_eq!(off_zero(0.0), 1e-10);
+        assert!(off_zero(-1e-14) <= -1e-10 && off_zero(1e-14) >= 1e-10);
+        // channels of ordinary size keep the exact fp32 value the old floor gave
+        for v in [1.0f32, -1.0, 0.003, -0.003, 7.25, -0.5, 1e3, -1e3] {
+            assert_eq!(off_zero(v), v + 1e-10f32, "{v}");
+            assert_eq!(off_zero(v).to_bits(), v.to_bits(), "{v}");
+        }
+    }
 
     #[test]
     fn ratio_is_one_for_flat_sensitivity_and_pads_with_zeros() {

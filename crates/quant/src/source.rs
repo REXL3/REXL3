@@ -100,7 +100,7 @@ pub fn dtype_bytes(d: &str) -> Option<usize> {
         "F64" | "I64" | "U64" => 8,
         "F32" | "I32" | "U32" => 4,
         "F16" | "BF16" | "I16" | "U16" => 2,
-        "F8_E4M3" | "F8_E5M2" | "I8" | "U8" | "BOOL" => 1,
+        "F8_E4M3" | "F8_E5M2" | "F8_E8M0" | "I8" | "U8" | "BOOL" => 1,
         _ => return None,
     })
 }
@@ -256,6 +256,30 @@ pub fn modelopt_expert(src: &Source, weight: &str, expert: usize) -> io::Result<
     Ok(Loaded { shape: vec![rows, cols], data })
 }
 
+/// A block-scaled linear `<prefix>.weight` with its UE8M0 `<prefix>.scale` (`F8_E8M0`), decoded to fp32 `[rows, cols]`:
+/// FP4 (E2M1) codes two a byte (`I8` or `U8`, low nibble first) or FP8 (E4M3FN), the block shape derived from the two
+/// stored shapes (`fp4::Blocks::from_shapes`). The DeepSeek-V4.1 layout: routed experts FP4 in `1 x 32` blocks, dense
+/// projections FP8 in `32 x 32` blocks. Anything else is refused by name.
+pub fn block_scaled(src: &Source, prefix: &str) -> io::Result<Loaded> {
+    use crate::fp4::{self, Blocks, Format};
+    let (wn, sn) = (format!("{prefix}.weight"), format!("{prefix}.scale"));
+    let (Some(wd), Some(sd)) = (src.dtype(&wn), src.dtype(&sn)) else {
+        return Err(bad(format!("{prefix}: needs both {wn} and {sn}")));
+    };
+    let format = Format::of(wd, sd).ok_or_else(|| {
+        bad(format!("{prefix}: {wd} weight with {sd} scales is not FP4 (I8/U8) or FP8 (F8_E4M3) with F8_E8M0 scales"))
+    })?;
+    let b = Blocks::from_shapes(format, src.shape(&wn).unwrap_or(&[]), src.shape(&sn).unwrap_or(&[]))
+        .map_err(|e| bad(format!("{prefix}: {e}")))?;
+    let (w, s) = (src.raw(&wn)?, src.raw(&sn)?);
+    let data = match format {
+        Format::Fp4E2m1 => fp4::decode_e2m1(&w.bytes, &s.bytes, b),
+        Format::Fp8E4m3 => crate::fp8::decode_e4m3_ue8m0_host(&w.bytes, &s.bytes, b),
+    }
+    .map_err(|e| bad(format!("{prefix}: {e}")))?;
+    Ok(Loaded { shape: vec![b.rows, b.cols], data })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -292,6 +316,39 @@ mod tests {
         assert_eq!(s.f32("b.norm").unwrap(), vec![1.0, 2.0, -2.0, 0.0]);
         assert_eq!(s.shape("b.norm"), Some(&[4usize][..]));
         assert!(s.raw("nope").is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn block_scaled_reads_fp4_experts_and_fp8_projections_from_their_headers() {
+        use crate::pack::{write_safetensors, Part};
+        let d = tmp("blocks");
+        // an FP4 expert [2, 64] (I8 [2, 32], scales [2, 2]) and an FP8 projection [64, 32] (scales [2, 1])
+        let mut codes = vec![0u8; 64];
+        codes[0] = 0x72; // 1.0, 6.0
+        codes[63] = 0xa0; // row 1, values 62, 63: 0.0, -1.0
+        let mut fp8 = vec![0u8; 64 * 32];
+        fp8[0] = 0x38; // 1.0
+        fp8[40 * 32 + 5] = 0xc0; // -2.0 in the second row of blocks
+        let parts = [
+            Part { name: "l.e.w1.weight".into(), dtype: "I8", shape: vec![2, 32], bytes: codes },
+            Part { name: "l.e.w1.scale".into(), dtype: "F8_E8M0", shape: vec![2, 2], bytes: vec![127, 127, 127, 130] },
+            Part { name: "l.a.wq.weight".into(), dtype: "F8_E4M3", shape: vec![64, 32], bytes: fp8 },
+            Part { name: "l.a.wq.scale".into(), dtype: "F8_E8M0", shape: vec![2, 1], bytes: vec![126, 129] },
+            Part { name: "l.bad.weight".into(), dtype: "I8", shape: vec![2, 32], bytes: vec![0; 64] },
+            Part { name: "l.bad.scale".into(), dtype: "U8", shape: vec![2, 2], bytes: vec![127; 4] },
+        ];
+        write_safetensors(&d.join("m.safetensors"), &parts, None).unwrap();
+        let s = Source::open(&d).unwrap();
+        assert_eq!(s.dtype("l.e.w1.scale"), Some("F8_E8M0"));
+        let e = block_scaled(&s, "l.e.w1").unwrap();
+        assert_eq!(e.shape, vec![2, 64]);
+        assert_eq!((e.data[0], e.data[1], e.data[126], e.data[127]), (1.0, 6.0, 0.0, -8.0));
+        let p = block_scaled(&s, "l.a.wq").unwrap();
+        assert_eq!(p.shape, vec![64, 32]);
+        assert_eq!((p.data[0], p.data[40 * 32 + 5]), (0.5, -8.0));
+        assert!(block_scaled(&s, "l.bad").err().unwrap().to_string().contains("not FP4"));
+        assert!(block_scaled(&s, "l.none").is_err());
         let _ = std::fs::remove_dir_all(&d);
     }
 }

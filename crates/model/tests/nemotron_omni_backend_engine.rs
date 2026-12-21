@@ -329,6 +329,27 @@ fn images_are_priced_exactly_when_the_tower_is_loaded() {
     assert!(!vision_wanted(&vision_family_plan(), &text_o));
 }
 
+#[test]
+fn a_larger_image_count_reserves_proportionally_more_vision_memory() {
+    // the server's `--max-images-per-request` reaches the memory model: the reserve is per slot per request image
+    let per_image = 3328 * 4096 * 2;
+    let mut o = options();
+    o.vision = Some(Arc::new(OnceLock::new()));
+    let fam = vision_family_plan();
+    assert_eq!(
+        gb_model::families::nemotron_h_omni::engine::vision_options(&fam, &o),
+        Some(VisionOptions { max_image_tokens: 3328, max_images_per_request: 4 })
+    );
+    let default = plan_serving(&fam, &o, &Host::new(100, 60).inputs()).unwrap();
+    assert_eq!(default.plan.vision_reserve_bytes, 2 * 4 * per_image);
+    // sixteen images per request is four times the features, and the plan follows
+    o.max_images_per_request = 16;
+    assert_eq!(gb_model::families::nemotron_h_omni::engine::vision_options(&fam, &o).map(|v| v.max_images_per_request), Some(16));
+    let wide = plan_serving(&fam, &o, &Host::new(100, 60).inputs()).unwrap();
+    assert_eq!(wide.plan.vision_reserve_bytes, 2 * 16 * per_image, "4x the default reserve");
+    assert_eq!(wide.plan.vision_reserve_bytes, 4 * default.plan.vision_reserve_bytes);
+}
+
 // ---- admission comes from the plan
 
 fn engine_for(o: &ServeOptions, sp: &ServePlan) -> gb_engine::Engine<NemotronBackend<FakeRuntime>> {

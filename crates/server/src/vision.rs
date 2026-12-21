@@ -25,6 +25,24 @@ impl Default for Limits {
     }
 }
 
+impl Limits {
+    /// Return a copy of `self` with `max_images` set and `max_total_bytes` scaled to `max_images * max_bytes`
+    /// (clamped via saturating multiplication so aggregate byte budgets scale with the image count).
+    pub fn with_max_images(mut self, max_images: usize) -> Self {
+        self.max_images = max_images;
+        self.max_total_bytes = max_images.saturating_mul(self.max_bytes);
+        self
+    }
+}
+
+/// The most bytes `image_input_reserve` charges for `max_images` images of `max_bytes` each, checked arithmetic throughout: one full-size
+/// data URI (its base64 form plus the prefix and padding) and one decoded copy per image. `None` when the total overflows.
+pub fn max_retained_bytes_for_images(max_images: usize, max_bytes: usize) -> Option<usize> {
+    let max_url = max_bytes.checked_add(2)?.checked_div(3)?.checked_mul(4)?.checked_add(64)?;
+    let per_image = max_url.checked_add(max_bytes)?.checked_add(64)?;
+    per_image.checked_mul(max_images)
+}
+
 /// Where an image sits in the request, for error messages.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageRef {
@@ -417,6 +435,52 @@ pub fn family_image_preprocessor(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn with_max_images_scales_the_aggregate_budget_and_leaves_the_rest_alone() {
+        let d = Limits::default();
+        assert_eq!((d.max_images, d.max_total_bytes), (4, 40 << 20));
+        let eight = d.with_max_images(8);
+        assert_eq!((eight.max_images, eight.max_total_bytes), (8, 8 * d.max_bytes), "the aggregate budget follows the count");
+        assert_eq!((eight.max_bytes, eight.max_tokens_per_image), (d.max_bytes, d.max_tokens_per_image));
+        assert_eq!((d.max_images, d.max_total_bytes), (4, 40 << 20), "the receiver is taken by value");
+        // a count whose product overflows saturates instead of wrapping to a smaller budget
+        assert_eq!(d.with_max_images(usize::MAX).max_total_bytes, usize::MAX);
+        assert_eq!(d.with_max_images(0).max_total_bytes, 0);
+    }
+
+    #[test]
+    fn max_retained_bytes_prices_every_image_at_the_worst_case_data_uri() {
+        // the same arithmetic as `image_input_reserve`: the longest data URI that carries `max_bytes` decoded bytes, plus the decoded copy
+        let per = |max_bytes: usize| ((max_bytes + 2) / 3) * 4 + 64 + max_bytes + 64;
+        for max_bytes in [1usize, 4096, 10 << 20] {
+            assert_eq!(max_retained_bytes_for_images(1, max_bytes), Some(per(max_bytes)), "{max_bytes}");
+            assert_eq!(max_retained_bytes_for_images(4, max_bytes), Some(4 * per(max_bytes)), "{max_bytes}");
+        }
+        assert_eq!(max_retained_bytes_for_images(0, 4096), Some(0));
+        assert_eq!(max_retained_bytes_for_images(usize::MAX, 10 << 20), None, "overflow is reported, never wrapped");
+    }
+
+    #[test]
+    fn n_full_size_images_reserve_no_more_than_the_scaled_budget_and_n_plus_one_is_refused() {
+        // small images keep the worst-case URIs cheap to build; the relation is the claim, not the byte counts
+        let base = Limits { max_bytes: 4096, ..Limits::default() };
+        let max_url = (base.max_bytes + 2) / 3 * 4 + 64;
+        let uri = format!("data:image/png;base64,{}", "A".repeat(max_url - "data:image/png;base64,".len()));
+        assert_eq!(uri.len(), max_url);
+        for n in [1usize, 4, 8] {
+            let m = json!([{"role": "user", "content": (0..n)
+                .map(|_| json!({"type": "image_url", "image_url": {"url": uri}}))
+                .collect::<Vec<_>>()}]);
+            let limits = base.with_max_images(n);
+            let reserve = image_input_reserve(&m, &limits, is_image_part).unwrap().unwrap();
+            let cap = max_retained_bytes_for_images(n, base.max_bytes).unwrap();
+            assert_eq!(reserve, cap, "{n} images at {max_url} bytes a URI are priced at the worst case");
+            assert_eq!(extract_images(&m, &limits).unwrap().len(), n);
+            let e = image_input_reserve(&m, &limits.with_max_images(n - 1), is_image_part).unwrap_err();
+            assert!(e.message.contains(&format!("at most {} images per request", n - 1)), "{}", e.message);
+        }
+    }
 
     #[test]
     fn finds_images_in_template_order_across_url_shapes() {

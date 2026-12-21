@@ -4,7 +4,9 @@
 
 use super::vision::{GlmVisionTower, MERGE, OUT_HIDDEN, PATCHES_PER_TOKEN, PATCH_K};
 use crate::error::ModelError;
+use crate::vision_worker::{check_device_f32, settle, DrainOnDrop, PinnedVisionWorker};
 use gb_cuda::{DevBuf, Stream};
+use std::sync::Arc;
 
 /// An image's encoder output on the device: f32 `[tokens, 4096]` (the fork splices the merger's fp32 output as it is), one row per merged block of 2x2
 /// patches in row-major order of the merged grid. Written once by the encoder and only read afterwards (by the engine thread's prefill), so sharing it
@@ -55,63 +57,27 @@ pub fn image_key(pixel_hash: u64, canvas: (usize, usize), preprocessing_key: u64
     gb_sched::image_content_hash(pixel_hash, canvas.0 as u32, canvas.1 as u32, preprocessing_key)
 }
 
-/// One encode handed to the worker thread: the image's still patches and grid, and where the features go.
-struct Job {
-    still: Vec<u16>,
-    grid: (usize, usize),
-    bytes: usize,
-    reply: std::sync::mpsc::Sender<Result<DevBuf, ModelError>>,
-}
-
-/// The tower as the server's image encoder (`serve::ImageEncoder`): the tower lives on ONE thread of its own, with its stream and its cuBLAS handle
-/// (a cuBLAS handle is per host thread and is never destroyed, so an encode on whichever thread of the server's blocking pool happens to be free would
-/// create a handle, with its workspace, for every new pool thread: a slow leak of device memory for a server that runs for days). The caller takes a permit
-/// for the features' bytes before any work is done, hands the patches over and waits; the features come back in a fresh f32 buffer.
+/// The tower as the server's image encoder (`serve::ImageEncoder`). The tower lives on a pinned worker thread with its stream
+/// (`crate::vision_worker`): its encodes run on one host thread (one cuBLAS handle, never one per pool thread), are drained on every path and
+/// are refused when non-finite. The caller takes a permit for the features' bytes before any work is done; the job allocates its output on
+/// the worker's stream, drains it before the buffer can drop, and hands it back.
 pub struct GlmEncoder {
-    jobs: Option<std::sync::mpsc::Sender<Job>>,
-    worker: Option<std::thread::JoinHandle<()>>,
-    budget: std::sync::Arc<FeatureBudget>,
+    worker: PinnedVisionWorker<GlmVisionTower, Stream, DevBuf>,
+    budget: Arc<FeatureBudget>,
     max_patches: usize,
     /// Hash of the preprocessing's `id()`: part of every image's cache key.
     preprocessing_key: u64,
 }
 
 impl GlmEncoder {
-    pub fn new(tower: GlmVisionTower, budget: std::sync::Arc<FeatureBudget>, preprocessing_id: &str) -> Result<Self, ModelError> {
+    pub fn new(tower: GlmVisionTower, budget: Arc<FeatureBudget>, preprocessing_id: &str) -> Result<Self, ModelError> {
         let max_patches = tower.max_patches;
-        let st = Stream::new()?;
-        let (tx, rx) = std::sync::mpsc::channel::<Job>();
-        let worker = std::thread::Builder::new()
-            .name("rexl3-glm-vision".into())
-            .spawn(move || {
-                let mut tower = tower;
-                for job in rx {
-                    let r = (|| -> Result<DevBuf, ModelError> {
-                        let mut buf = DevBuf::alloc(job.bytes)?;
-                        tower.encode(&job.still, job.grid, &mut buf, &st)?;
-                        st.sync()?;
-                        Ok(buf)
-                    })();
-                    let _ = job.reply.send(r);
-                }
-            })
-            .map_err(|e| ModelError::Config(format!("cannot start the vision worker thread: {e}")))?;
-        Ok(Self {
-            jobs: Some(tx),
-            worker: Some(worker),
-            budget,
-            max_patches,
-            preprocessing_key: preprocessing_key(preprocessing_id),
-        })
-    }
-}
-
-impl Drop for GlmEncoder {
-    fn drop(&mut self) {
-        self.jobs.take(); // the worker's loop ends and the tower is freed on its own thread
-        if let Some(w) = self.worker.take() {
-            let _ = w.join();
-        }
+        let worker = PinnedVisionWorker::spawn(
+            "rexl3-glm-vision",
+            move || Ok((tower, Stream::new()?)),
+            |buf: &DevBuf| check_device_f32(buf),
+        )?;
+        Ok(Self { worker, budget, max_patches, preprocessing_key: preprocessing_key(preprocessing_id) })
     }
 }
 
@@ -138,16 +104,22 @@ impl crate::serve::ImageEncoder for GlmEncoder {
         })?;
         // both temporal slots of a still image hold the same pixels: the tower folds the conv over them and reads one
         let still = gb_vision::glm::still_patches(pre, 2);
-        let (reply, rx) = std::sync::mpsc::channel();
-        let gone = || ModelError::Request("the vision worker thread has stopped".into());
-        self.jobs.as_ref().ok_or_else(gone)?.send(Job { still, grid: (gh, gw), bytes, reply }).map_err(|_| gone())?;
-        let buf = rx.recv().map_err(|_| gone())??;
+        let buf = self.worker.submit(move |tower, st| {
+            // declare the buffer BEFORE the guard: locals drop in reverse, so on a panic the guard drains the stream and only then
+            // does `buf` free (`cudaFree`), never while writes are still queued
+            let mut buf = DevBuf::alloc(bytes)?;
+            let drain = DrainOnDrop::new(st);
+            let queued = tower.encode(&still, (gh, gw), &mut buf, st);
+            settle(st, queued)?;
+            drain.defuse();
+            Ok(buf)
+        })?;
         let key = image_key(pre.pixel_hash, pre.size, self.preprocessing_key);
         let merged = (gh / MERGE, gw / MERGE);
         Ok(crate::serve::EncodedImage {
             tokens,
             merged,
-            features: std::sync::Arc::new(GlmImageFeatures { buf, tokens, merged, key, permit: Some(permit) }),
+            features: Arc::new(GlmImageFeatures { buf, tokens, merged, key, permit: Some(permit) }),
         })
     }
 }

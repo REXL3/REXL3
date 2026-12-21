@@ -5,7 +5,7 @@
 use gb_engine::mock::{ChainDrafter, Fault, Faults, MockBackend};
 use gb_engine::{
     Backend, BackendError, Drafter, Engine, EngineConfig, FinishReason, PrefillStep, ProposeRequest, Request, RowOutput,
-    RowRequest, ServeEngine, StepError,
+    RowRequest, ServeEngine, StepError, SubmitError,
 };
 use gb_sampling::Sampling;
 use gb_sched::{Admission, CostModel, ModelMemory};
@@ -244,6 +244,18 @@ fn a_recoverable_prefill_error_fails_only_that_prompt() {
     assert_eq!(outs.len(), 1);
     assert_eq!((outs[0].id, outs[0].tokens.clone()), (ib, solo(&b)));
     assert_eq!(e.admission().available(), free);
+}
+
+#[test]
+fn a_refusal_by_configuration_rejects_the_request_and_a_retryable_error_is_a_backend_failure() {
+    // `BackendError::refused` is recoverable but not retryable: the request is rejected as invalid (a 400), as a constraint failure is
+    // (`SubmitError::Invalid`); the same error as `retryable` is a backend failure (`SubmitError::Backend`).
+    let mut refused = engine_on(Flaky::new("prefill", 1, BackendError::refused("readout refused by configuration")), false);
+    let err = refused.submit(request(0, 21, 30)).unwrap_err();
+    assert!(matches!(&err, SubmitError::Invalid(m) if m == "readout refused by configuration"), "{err:?}");
+    let mut retryable = engine_on(Flaky::new("prefill", 1, BackendError::retryable("readout failed")), false);
+    let err = retryable.submit(request(0, 21, 30)).unwrap_err();
+    assert!(matches!(&err, SubmitError::Backend(m) if m == "readout failed"), "{err:?}");
 }
 
 #[test]

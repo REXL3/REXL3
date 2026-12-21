@@ -880,8 +880,21 @@ fn ling_fmoe_forward_matches_fmoe_forward() {
                 out.to_vec().unwrap()
             };
             let run_ling = |ws: &mut DevBuf, out: &mut DevBuf| -> Vec<u16> {
-                ling_fmoe::forward(&x_d, &lg_d, gb_cuda::fmoe::LogitsDtype::F32, &sg_d, &tb, out, shape, gr, limits, ws, &st)
-                    .unwrap();
+                ling_fmoe::forward(
+                    &x_d,
+                    &lg_d,
+                    gb_cuda::fmoe::LogitsDtype::F32,
+                    &sg_d,
+                    &tb,
+                    out,
+                    shape,
+                    gr,
+                    limits,
+                    false,
+                    ws,
+                    &st,
+                )
+                .unwrap();
                 st.sync().unwrap();
                 out.to_vec().unwrap()
             };
@@ -939,6 +952,7 @@ fn ling_fmoe_forward_matches_fmoe_forward() {
                 shape,
                 gr,
                 limits,
+                false,
                 &mut ws_c,
                 &st,
                 None,
@@ -1056,6 +1070,7 @@ fn ling_fmoe_down_epilogue_matches_separate() {
                 shape,
                 gr,
                 limits,
+                false,
                 &mut ws_a,
                 &st,
                 None,
@@ -1129,6 +1144,7 @@ fn ling_fmoe_down_epilogue_matches_separate() {
                 shape,
                 gr,
                 limits,
+                false,
                 &mut ws_b,
                 &st,
                 Some(epilogue),
@@ -1160,6 +1176,7 @@ fn ling_fmoe_down_epilogue_matches_separate() {
                 shape,
                 gr,
                 limits,
+                false,
                 &mut ws_c,
                 &st,
                 None,
@@ -1202,6 +1219,7 @@ fn ling_fmoe_down_epilogue_matches_separate() {
                 shape,
                 gr,
                 limits,
+                false,
                 &mut ws_d,
                 &st,
                 Some(epilogue_s),
@@ -1464,6 +1482,8 @@ fn fused_mla_prep_absorb_rope_matches_separate() {
             let uvt_d = DevBuf::from_slice(&uvt).unwrap();
             let g_d = DevBuf::from_slice(&g).unwrap();
             let w = gb_cuda::mla_gated::MlaGatedWeights {
+                heads: 64,
+                hidden: 4096,
                 uk: uk_d.subview(0, uk_d.bytes()),
                 uvt: uvt_d.subview(0, uvt_d.bytes()),
                 g: g_d.subview(0, g_d.bytes()),
@@ -1478,7 +1498,7 @@ fn fused_mla_prep_absorb_rope_matches_separate() {
             let mut q_rot_a = DevBuf::zeroed(rows * 64 * 64 * 2).unwrap();
             mla_gated::kv_prep(&kv_d, &nw_d, &cos_d, &sin_d, &ri, &table, &mut cache_a, rows, &st).unwrap();
             tc::absorb(&q_d, &w, &mut q_lat_a, rows, &st).unwrap();
-            mla_gated::q_rope_only(&q_d, &cos_d, &sin_d, &ri, &mut q_rot_a, rows, &st).unwrap();
+            mla_gated::q_rope_only(&q_d, &cos_d, &sin_d, &ri, &mut q_rot_a, rows, 64, &st).unwrap();
 
             // Route B: the fused launch.
             let mut cache_b = MlaGatedCache::new(8, Dtype::BF16).unwrap();
@@ -2706,6 +2726,8 @@ fn dense_rot_in_fused_expand_gate_matches_separate() {
             let g_d = DevBuf::from_slice(&g).unwrap();
             let suh_d = DevBuf::from_slice(&suh).unwrap();
             let w = gb_cuda::mla_gated::MlaGatedWeights {
+                heads: 64,
+                hidden: 4096,
                 uk: uvt_d.subview(0, 64 * 128 * 512 * 2),
                 uvt: uvt_d.subview(0, uvt_d.bytes()),
                 g: g_d.subview(0, g_d.bytes()),
@@ -3393,9 +3415,9 @@ fn attend_split_fused_combine_matches_separate_for(seed: u64) {
     // reusable across calls, so the reference run after a fused run also checks the reset)
     let mut o_a = DevBuf::alloc(n * mla_gated::N_HEADS * mla_gated::LATENT_DIM * 2).unwrap();
     let mut o_b = DevBuf::alloc(n * mla_gated::N_HEADS * mla_gated::LATENT_DIM * 2).unwrap();
-    tc::attend_split(&q_lat, &q_rot, &cache, &table, &ri, &mut o_a, &mut ws, n, &st).unwrap();
-    tc::attend_split_ref(&q_lat, &q_rot, &cache, &table, &ri, &mut o_b, &mut ws, n, &st).unwrap();
-    tc::attend_split(&q_lat, &q_rot, &cache, &table, &ri, &mut o_a, &mut ws, n, &st).unwrap();
+    tc::attend_split(&q_lat, &q_rot, &cache, &table, &ri, &mut o_a, &mut ws, n, 64, &st).unwrap();
+    tc::attend_split_ref(&q_lat, &q_rot, &cache, &table, &ri, &mut o_b, &mut ws, n, 64, &st).unwrap();
+    tc::attend_split(&q_lat, &q_rot, &cache, &table, &ri, &mut o_a, &mut ws, n, 64, &st).unwrap();
     st.sync().unwrap();
     let a = o_a.to_vec().unwrap();
     let b = o_b.to_vec().unwrap();

@@ -30,31 +30,109 @@ pub const BLOCK: usize = 8;
 /// Most sequences one batched draft round carries (its rows go through the decode kernels, which take at most 128).
 pub const MAX_DRAFT_SEQS: usize = 16;
 pub const DRAFTS: usize = BLOCK - 1;
-/// The least and most rows a draft block may run (`REXL3_DRAFT_BLOCK`, for the depth study; the pack was trained with 8,
-/// which stays the default and what `BLOCK`/`DRAFTS` say). A 16-row block halves the batched round to 8 sequences
-/// (`MAX_DRAFT_SEQS` blocks of rows still fit the decode kernels' 128), so it is opt-in.
-pub const MIN_DRAFT_BLOCK: usize = 8;
+/// The least and most rows a draft block may run (`REXL3_DRAFT_BLOCK`; the pack was trained with 8, which stays the
+/// default and what `BLOCK`/`DRAFTS` say). A 16-row block halves the batched round to 8 sequences
+/// (`MAX_DRAFT_SEQS` blocks of rows still fit the decode kernels' 128), so it is opt-in; a 4-row block is the
+/// low-acceptance (prose) block, where paying for 8 rows to verify 3 of them is a loss.
+pub const MIN_DRAFT_BLOCK: usize = 4;
 pub const MAX_DRAFT_BLOCK: usize = 16;
 
-/// `REXL3_DRAFT_BLOCK`: the draft block's rows, 8..=16 (the trained value when unset). Only the depth study sets it;
+/// The block sizes the draft attention kernels are built for (`attn_rows_ok` in `dflash2.cu`). Anything else is refused
+/// before a launch: the launcher rejects it with `cudaErrorInvalidValue`, which is opaque at the engine boundary.
+pub const DRAFT_BLOCKS: [usize; 3] = [4, 8, 16];
+
+/// `REXL3_DRAFT_BLOCK`: the draft block's rows, 4, 8 or 16 (the trained value when unset). Only the depth study sets it;
 /// the engine's chains stay at `DRAFTS` deep whatever it says (`arbiter::MAX_DEPTH` does not move).
 pub fn draft_block_from_env() -> Result<usize, ModelError> {
+    const EXPECTED: &str = "expected 4, 8 or 16";
     match std::env::var("REXL3_DRAFT_BLOCK").ok().as_deref() {
         None | Some("") => Ok(BLOCK),
         Some(v) => {
-            let b = v.trim().parse::<usize>().map_err(|_| {
-                ModelError::Config(format!(
-                    "REXL3_DRAFT_BLOCK={v:?}: expected a number from {MIN_DRAFT_BLOCK} to {MAX_DRAFT_BLOCK}"
-                ))
-            })?;
-            if (MIN_DRAFT_BLOCK..=MAX_DRAFT_BLOCK).contains(&b) {
+            let b = v.trim().parse::<usize>().map_err(|_| ModelError::Config(format!("REXL3_DRAFT_BLOCK={v:?}: {EXPECTED}")))?;
+            if DRAFT_BLOCKS.contains(&b) {
                 Ok(b)
             } else {
-                Err(ModelError::Config(format!(
-                    "REXL3_DRAFT_BLOCK={v:?}: expected a number from {MIN_DRAFT_BLOCK} to {MAX_DRAFT_BLOCK}"
-                )))
+                Err(ModelError::Config(format!("REXL3_DRAFT_BLOCK={v:?}: {EXPECTED}")))
             }
         }
+    }
+}
+
+/// A decode launch plan `(sk, wk)` of one draft projection: `sk` K splits x `wk` warps a block, so a `k x n` layer runs
+/// `(n / 128) * sk` CTAs and a decode batch fills `sm_count` SMs instead of leaving them idle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DraftPlan {
+    pub sk: usize,
+    pub wk: usize,
+}
+
+/// The split-K decode plan a draft `k x n` projection uses on a device of `sm_count` SMs: `None` when the layer keeps the
+/// default plan (`plan_for(k, n)`: one CTA per 128-column N tile).
+///
+/// A decode's only parallelism is its N tiles and its K splits (the 8 rows of a block give one warp's worth of work), so a
+/// part with fewer SMs than tiles wants a deeper K split to keep the lanes busy. The plan is the one the Ergo-DSpark
+/// drafter calibrated (`REXL3-dev` #739, `Plan::for_device`), in general form: `wk` 8 first (a wider block, fewer splits),
+/// then 4, and the deepest `sk` that still divides the k-tile count. Only `sk > 1` is a plan worth taking; the shapes
+/// must be tile aligned (`k % 128 == 0`, `n % 128 == 0`), and every plan it accepts is row-count invariant, so a plan only
+/// moves bits between numerically equivalent reduction orders — the target verifies every draft either way.
+///
+/// `sm_count == 0` (no device: the no-CUDA stub) keeps the default plan.
+pub fn draft_plan(k: usize, n: usize, sm_count: usize) -> Option<DraftPlan> {
+    if sm_count == 0 || n == 0 || n % 128 != 0 || k % 128 != 0 {
+        return None;
+    }
+    let base = n / 128; // CTAs the default plan issues
+    let kt = k / 16;
+    for &wk in &[8usize, 4] {
+        if kt % wk != 0 {
+            continue;
+        }
+        let unit = kt / wk; // the most K splits this wk can take
+        if unit < 2 {
+            continue;
+        }
+        let want = (sm_count / base).max(1);
+        let mut sk = want.clamp(1, unit.min(64));
+        while sk > 1 && unit % sk != 0 {
+            sk -= 1;
+        }
+        // past the tiles the SM count asks for, nothing is gained by this wk: keep the default plan here, but let the
+        // loop try a narrower wk (4) before giving up
+        if sk > 1 {
+            return Some(DraftPlan { sk, wk });
+        }
+    }
+    None
+}
+
+/// The plans of a draft's projections, resolved once from the loaded shapes for the device's SM count (every layer of a
+/// geometry shares one shape per role, so one plan a role serves them all).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DraftPlans {
+    pub fc: Option<DraftPlan>,
+    pub q: Option<DraftPlan>,
+    pub kv: Option<DraftPlan>,
+    pub o: Option<DraftPlan>,
+    pub gate_up: Option<DraftPlan>,
+    pub down: Option<DraftPlan>,
+}
+
+impl DraftPlans {
+    /// The plans of the draft's `shapes`, in [`declare_geom`](Draft::declare_geom)'s order: `q, kv, o, gate_up, down, fc`.
+    fn for_shapes(shapes: &[(usize, usize)], sm_count: usize) -> Self {
+        let at = |i: usize| shapes.get(i).and_then(|&(k, n)| draft_plan(k, n, sm_count));
+        Self { q: at(0), kv: at(1), o: at(2), gate_up: at(3), down: at(4), fc: at(5) }
+    }
+
+    /// The workspace bytes the plans need for `m` rows (0 when no plan is taken), under the same shape order.
+    fn workspace_bytes(&self, m: usize, shapes: &[(usize, usize)]) -> usize {
+        let all = [(self.q, 0usize), (self.kv, 1), (self.o, 2), (self.gate_up, 3), (self.down, 4), (self.fc, 5)];
+        all.iter()
+            .filter_map(|&(p, i)| {
+                p.zip(shapes.get(i)).map(|(p, &(k, n))| gb_cuda::exl3_linear::linear_workspace_bytes_planned(m, k, n, p.sk))
+            })
+            .max()
+            .unwrap_or(0)
     }
 }
 /// One sequence's drafts with the draft's own confidence in each: `score` is the winning selector score (on the target head's
@@ -314,8 +392,9 @@ impl DraftLinear {
         }
     }
 
-    /// `y = x @ W^T` over `rows` bf16 rows.
-    #[allow(clippy::too_many_arguments)] // the two scratch buffers of the two EXL3 paths
+    /// `y = x @ W^T` over `rows` bf16 rows, under `plan` when the layer is EXL3, the plan splits K, and the scratch has
+    /// room for the split's workspace (`None` runs the default plan).
+    #[allow(clippy::too_many_arguments)] // the two scratch buffers of the two EXL3 paths, and the plan
     fn forward(
         &self,
         x: &DevBuf,
@@ -323,11 +402,22 @@ impl DraftLinear {
         rows: usize,
         ws: &mut DevBuf,
         pws: &mut DevBuf,
+        plan: Option<DraftPlan>,
         stream: &Stream,
     ) -> Result<(), ModelError> {
         match self {
             DraftLinear::Exl3(w) if rows > 128 => w.forward_prefill(x, y, rows, Dtype::BF16, pws, stream)?,
-            DraftLinear::Exl3(w) => w.forward(x, y, rows, Dtype::BF16, Dtype::BF16, ws, stream)?,
+            DraftLinear::Exl3(w) => {
+                if let Some(p) = plan.filter(|_| w.k2() % 2 == 0) {
+                    let need = gb_cuda::exl3_linear::linear_workspace_bytes_planned(rows, w.k, w.n, p.sk);
+                    if need != 0 && ws.bytes() >= need {
+                        w.forward_planned(x, y, rows, Dtype::BF16, Dtype::BF16, p.sk, p.wk, ws, stream)
+                            .map_err(ModelError::Cuda)?;
+                        return Ok(());
+                    }
+                }
+                w.forward(x, y, rows, Dtype::BF16, Dtype::BF16, ws, stream)?
+            }
             DraftLinear::Fp8(w) => {
                 w.forward_bf16(x, y, rows, stream).map_err(|e| ModelError::Config(format!("draft fp8: {e}")))?
             }
@@ -347,14 +437,15 @@ impl DraftLinear {
         rows: usize,
         ws: &mut DevBuf,
         pws: &mut DevBuf,
+        plans: (Option<DraftPlan>, Option<DraftPlan>),
         stream: &Stream,
     ) -> Result<(), ModelError> {
         if let (DraftLinear::Fp8(a), DraftLinear::Fp8(b)) = (w1, w2) {
             return Fp8Weights::forward_pair_bf16(a, y1, b, y2, x, rows, stream)
                 .map_err(|e| ModelError::Config(format!("draft fp8 pair: {e}")));
         }
-        w1.forward(x, y1, rows, ws, pws, stream)?;
-        w2.forward(x, y2, rows, ws, pws, stream)
+        w1.forward(x, y1, rows, ws, pws, plans.0, stream)?;
+        w2.forward(x, y2, rows, ws, pws, plans.1, stream)
     }
 
     fn push<'a>(&'a self, v: &mut Vec<(String, &'a DevBuf)>, name: String) {
@@ -515,6 +606,9 @@ pub struct Draft {
     /// Rows of the draft's block (`REXL3_DRAFT_BLOCK`, the trained 8 when unset). The layers run this many rows per
     /// sequence; `DRAFTS`-deep chains and the engine's `MAX_DEPTH` stay at 7/8 whatever it says.
     pub block: usize,
+    /// The split-K decode plans of the draft's EXL3 projections for this device's SM count (all `None` for a BF16/FP8
+    /// draft, and for a device whose tiles already fill it).
+    plans: DraftPlans,
     max_ctx_rows: usize,
     // scratch (block rows = 8; context rows up to max_ctx_rows)
     fc_in: DevBuf,
@@ -589,15 +683,22 @@ pub struct Draft {
     readback: Option<Block>,
 }
 
-/// Static launch geometry + external buffer identity for one captured `propose_batch_scored` CUDA graph.
+/// Static launch geometry + buffer identity for one captured `propose_batch_scored` CUDA graph.
+///
+/// The graph bakes the device addresses it was captured with, so the key must name every buffer the body touches: the
+/// block input (`input`), the head's EXL3 buffers (`head`) and, when the restricted head is on, the strips it reads
+/// (`use_sub`; `restrict_vocab` clears the map, so the strips' own addresses are covered by that reset rather than by
+/// the key). All of these are fixed allocations of one `Draft` for its whole life, so the pointer identity is stable and
+/// costs no recap; what DOES vary round to round is `wants`, which sets the launch geometry.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct DraftGraphKey {
     wants: Vec<usize>,
     use_sub: bool,
     capture: bool,
+    /// The block input buffer (`embed` or the caller's rows): the graph reads it at the captured address.
     input_ptr: usize,
+    /// The head's first EXL3 buffer: every top-k row is read from it at the captured address.
     head_ptr: usize,
-    sub_ptr: usize,
     stream_raw: usize,
 }
 
@@ -698,7 +799,7 @@ impl Draft {
         Self::load_block(pack, vocab, slots, max_ctx_rows, BLOCK)
     }
 
-    /// [`Draft::load`] with an explicit draft block (8..=16, `draft_block_from_env`): a 16-row block halves the batched
+    /// [`Draft::load`] with an explicit draft block (4, 8 or 16, `draft_block_from_env`): a 16-row block halves the batched
     /// round to 8 sequences, so it is opt-in.
     pub fn load_block(
         pack: &Pack,
@@ -771,9 +872,16 @@ impl Draft {
         let (q_heads, kv_heads) = (geom.q_heads, geom.kv_heads);
         // FP8 in-memory draft linears: the Qwen4-35B-A3B draft only (`am423` finding 4); GLM and Flash-Next DFlash stay BF16
         let fp8 = use_fp8_draft(geom);
-        if !(MIN_DRAFT_BLOCK..=MAX_DRAFT_BLOCK).contains(&block) {
+        let allowed: &[usize] = if q_heads == 8 * kv_heads {
+            &[4, 8]
+        } else if q_heads == 4 * kv_heads {
+            &[4, 8, 16]
+        } else {
+            &[]
+        };
+        if !allowed.contains(&block) {
             return Err(ModelError::Config(format!(
-                "the draft block is {block} rows, the kernels are built for {MIN_DRAFT_BLOCK} to {MAX_DRAFT_BLOCK}"
+                "the draft block is {block} rows: the attention kernel builds {q_heads} query over {kv_heads} key/value heads for rows {allowed:?}"
             )));
         }
         let mut bytes = 0usize;
@@ -824,11 +932,14 @@ impl Draft {
         let (nb, nd) = (max_seqs * block, max_seqs * (block - 1));
         // the head's logits rows: `vocab` wide, or the head's own width when the geometry says it is stored wider
         let head_w = if geom.head_cols > 0 { geom.head_cols } else { vocab };
+        // the split-K decode plans of the device's SM count, and the workspace their splits need at the decode row counts
+        let plans = DraftPlans::for_shapes(&shapes, gb_cuda::rt::sm_count());
         let ws_bytes = shapes
             .iter()
             .map(|&(k, n)| linear_workspace_bytes(max_ctx_rows.min(128).max(nb), k, n, 4))
             .max()
             .unwrap_or(0)
+            .max(plans.workspace_bytes(nb, &shapes))
             .max(linear_workspace_bytes(nd, hidden, head_w, head_bits));
         let pws_bytes = shapes.iter().map(|&(k, n)| prefill_scratch_bytes(max_ctx_rows, k, n)).max().unwrap_or(0);
         let z = |n: usize| DevBuf::zeroed(n);
@@ -846,6 +957,7 @@ impl Draft {
             max_seqs,
             block,
             max_ctx_rows,
+            plans,
             fc_in: z(max_ctx_rows * fc_in * 2)?,
             ctx: z(max_ctx_rows * hidden * 2)?,
             kproj: z(max_ctx_rows * kv_heads * HEAD_DIM * 2)?,
@@ -1080,6 +1192,7 @@ impl Draft {
             ctx_slot,
             ws,
             pws,
+            plans,
             absorb_graphs,
             propose_graph_disabled,
             ..
@@ -1102,12 +1215,12 @@ impl Draft {
                 }
                 at += a.n;
             }
-            fc.forward(fc_in, ctx, n, ws, pws, stream)?;
+            fc.forward(fc_in, ctx, n, ws, pws, plans.fc, stream)?;
             unsafe {
                 glue::rmsnorm(cp(ctx), cp(hidden_norm), mp(ctx), n, hidden, geom.eps, stream)?;
             }
             for (l, layer) in layers.iter().enumerate() {
-                DraftLinear::forward_pair(&layer.k, kproj, &layer.v, vproj, ctx, n, ws, pws, stream)?;
+                DraftLinear::forward_pair(&layer.k, kproj, &layer.v, vproj, ctx, n, ws, pws, (plans.kv, plans.kv), stream)?;
                 cache.write_ctx(l, kproj, vproj, &layer.k_norm, ctx_pos, ctx_slot, n, geom.eps, geom.rope_theta, stream)?;
             }
             Ok(())
@@ -1155,17 +1268,17 @@ impl Draft {
                 self.max_ctx_rows, self.cache.layout.cap
             )));
         }
-        let Draft { geom, fc, hidden_norm, layers, cache, ctx, kproj, vproj, ws, pws, .. } = self;
+        let Draft { geom, fc, hidden_norm, layers, cache, ctx, kproj, vproj, ws, pws, plans, .. } = self;
         if taps.bytes() < n * geom.fc_in() * 2 || positions.bytes() < n * 4 || slots.bytes() < n * 4 {
             return Err(ModelError::Request(format!("absorb_device: buffers shorter than {n} rows")));
         }
-        fc.forward(taps, ctx, n, ws, pws, stream)?;
+        fc.forward(taps, ctx, n, ws, pws, plans.fc, stream)?;
         unsafe {
             glue::rmsnorm(cp(ctx), cp(hidden_norm), mp(ctx), n, geom.hidden, geom.eps, stream)?;
         }
         for (l, layer) in layers.iter().enumerate() {
-            layer.k.forward(ctx, kproj, n, ws, pws, stream)?;
-            layer.v.forward(ctx, vproj, n, ws, pws, stream)?;
+            layer.k.forward(ctx, kproj, n, ws, pws, plans.kv, stream)?;
+            layer.v.forward(ctx, vproj, n, ws, pws, plans.kv, stream)?;
             cache.write_ctx(l, kproj, vproj, &layer.k_norm, positions, slots, n, geom.eps, geom.rope_theta, stream)?;
         }
         Ok(())
@@ -1437,7 +1550,6 @@ impl Draft {
                 BlockInput::Rows(r) => r.ptr() as usize,
             },
             head_ptr: head.buffers()[0].1.ptr() as usize,
-            sub_ptr: self.sub.as_ref().map_or(0, |s| s.logits.ptr() as usize),
             stream_raw: stream.raw() as usize,
         };
         let can_graph = self.geom == DraftGeom::QWEN4_MOE
@@ -1465,6 +1577,7 @@ impl Draft {
                 cache,
                 ws,
                 pws,
+                plans,
                 attn_ws,
                 x,
                 x2,
@@ -1507,8 +1620,6 @@ impl Draft {
             let (hidden, eps) = (geom.hidden, geom.eps);
             let prep = geom.attn_prep();
             // a block's rows are at most 128 (`max_seqs`), so an EXL3 projection takes the decode kernels and never reads the prefill scratch
-            let mut ff =
-                |w: &DraftLinear, a: &DevBuf, b: &mut DevBuf, m: usize, ws: &mut DevBuf| w.forward(a, b, m, ws, pws, stream);
             let mut run_body = || -> Result<(), ModelError> {
                 match input {
                     BlockInput::Embed(embed) => unsafe {
@@ -1531,8 +1642,8 @@ impl Draft {
                         )?;
                     }
                     dflash2::dynconv(h, dynv, &layer.attn_conv.base, 0, n, block, hidden, CONV_GROUP, None, y, stream)?;
-                    layer.q.forward(y, qb, rows, ws, pws, stream)?;
-                    DraftLinear::forward_pair(&layer.k, kb, &layer.v, vb, y, rows, ws, pws, stream)?;
+                    layer.q.forward(y, qb, rows, ws, pws, plans.q, stream)?;
+                    DraftLinear::forward_pair(&layer.k, kb, &layer.v, vb, y, rows, ws, pws, (plans.kv, plans.kv), stream)?;
                     unsafe {
                         glue::attn_prep(
                             &prep,
@@ -1567,7 +1678,7 @@ impl Draft {
                         att,
                         stream,
                     )?;
-                    layer.o.forward(att, o, rows, ws, pws, stream)?;
+                    layer.o.forward(att, o, rows, ws, pws, plans.o, stream)?;
                     dflash2::dynconv(o, dynv, &layer.attn_conv.base, 1, n, block, hidden, CONV_GROUP, Some(x), x2, stream)?;
                     // Step 1: read `x2`, write `x`. Every layer returns to `x` with zero pointer swaps.
                     unsafe {
@@ -1583,11 +1694,22 @@ impl Draft {
                         )?;
                     }
                     dflash2::dynconv(h, dynv, &layer.mlp_conv.base, 0, n, block, hidden, CONV_GROUP, None, y, stream)?;
-                    DraftLinear::forward_pair(&layer.gate, g, &layer.up, u, y, rows, ws, pws, stream)?;
+                    DraftLinear::forward_pair(
+                        &layer.gate,
+                        g,
+                        &layer.up,
+                        u,
+                        y,
+                        rows,
+                        ws,
+                        pws,
+                        (plans.gate_up, plans.gate_up),
+                        stream,
+                    )?;
                     unsafe {
                         glue::swiglu(cp(g), cp(u), mp(sw), rows * geom.intermediate, stream)?;
                     }
-                    layer.down.forward(sw, o, rows, ws, pws, stream)?;
+                    layer.down.forward(sw, o, rows, ws, pws, plans.down, stream)?;
                     dflash2::dynconv(o, dynv, &layer.mlp_conv.base, 1, n, block, hidden, CONV_GROUP, Some(x2), x, stream)?;
                 }
                 unsafe {
@@ -2312,6 +2434,34 @@ mod tests {
         p.ck.config["dflash_config"]["target_layer_ids"] = json!([5, 19, 33, 47, 61]);
         let e = structural_check(&p, &glm_target).unwrap_err();
         assert!(e.contains("architecture") && e.contains("target_layer_ids"), "{e}");
+    }
+
+    #[test]
+    fn the_draft_plan_scales_with_the_devices_sm_count() {
+        // the Qwen3.8 draft's qkv (2560 -> 2048: 16 N tiles) and its down (8192 -> 2560: 20 tiles)
+        let (k, n) = (2560usize, 2048);
+        // no device (the no-CUDA stub) or a shape the kernel cannot plan: the default
+        assert_eq!(draft_plan(k, n, 0), None);
+        assert_eq!(draft_plan(2560, 2000, 48), None, "n is not a whole number of 128-wide tiles");
+        assert_eq!(draft_plan(2544, 2048, 48), None, "k is not a whole number of 128-wide tiles");
+        // a part whose tiles already cover it keeps the default; a narrower one splits K
+        assert_eq!(draft_plan(2560, 4096, 16).map(|p| p.sk), None, "16 tiles over 16 SMs need no split");
+        let p = draft_plan(k, n, 48).expect("a GB10 wants the split");
+        assert!(p.sk > 1 && (p.wk == 4 || p.wk == 8), "{p:?}");
+        // the kernel's own contract: (k / 16) must be a whole multiple of sk * wk
+        assert_eq!((k / 16) % (p.sk * p.wk), 0, "{p:?} does not divide {} k-tiles", k / 16);
+        // more SMs never ask for a shallower split, and every SM count that returns a plan stays inside the contract
+        let mut last = 1;
+        for sms in [1usize, 8, 16, 32, 48, 64, 96, 132, 188] {
+            match draft_plan(k, n, sms) {
+                Some(q) => {
+                    assert_eq!((k / 16) % (q.sk * q.wk), 0, "{q:?} at {sms} SMs");
+                    assert!(q.sk >= last, "{q:?} at {sms} SMs is shallower than {last}");
+                    last = q.sk;
+                }
+                None => assert!(sms / (n / 128) <= 1, "{sms} SMs: no plan but {} tiles and a split wants {sms} CTAs", n / 128),
+            }
+        }
     }
 
     #[test]

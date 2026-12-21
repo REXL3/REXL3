@@ -577,9 +577,10 @@ pub struct AdmissionRequest {
     pub context: usize,
     /// Sequences served concurrently: the KV is priced for `context * slots` tokens.
     pub slots: usize,
-    /// The dtype of the *paged* latent. This pack allocates no paged latent — its KV is the DSA planes, which are fp16 by
-    /// construction ([`attn_planes_bytes`]) — so this does not move the price today; it is carried so the q4 latent work has
-    /// the field it will price itself in.
+    /// The cache's format: the one admission priced and the one the model must allocate ([`KvQuant`], from `--kv-dtype` /
+    /// `REXL3_DSV41_KV`, `q4` on a serve boot and `fp16` the opt-in). The DSA planes are priced at it
+    /// ([`attn_planes_bytes`]), so it moves the KV term by 2.8x; it is carried on the [`Admission`] so the build cannot
+    /// allocate a different format from the one priced.
     pub kv: KvQuant,
     /// How many bytes of routed experts the caller wants resident (whole experts).
     pub expert_slab_bytes: u64,
@@ -590,6 +591,8 @@ pub struct AdmissionRequest {
     pub prefill_rows: usize,
     /// Reserved on top of everything else ([`DEFAULT_HEADROOM_BYTES`]: zero — the floor already is the margin).
     pub headroom_bytes: u64,
+    /// Host/unified bytes reserved for the encoder's concurrent image-feature budget (`0` when `--no-vision` or no vision tower).
+    pub vision_feature_bytes: u64,
     /// `None`: the measured model, [`runtime_reserve_for`] — 0.25 GiB plus 0.4% of the device bytes the boot allocates.
     /// `Some`: a flat reserve (`REXL3_DSV41_RUNTIME_RESERVE_GIB`).
     pub runtime_reserve_bytes: Option<u64>,
@@ -607,11 +610,14 @@ impl AdmissionRequest {
             device_bytes: 121 << 30,
             context,
             slots: 1,
+            // fp16: the largest the cache can be, so a plan admitted here fits a q4 boot with room (a serve boot sets
+            // `--kv-dtype q4` and the request carries that instead)
             kv: KvQuant::F16,
             expert_slab_bytes,
             window_bytes: 0,
             prefill_rows: 512,
             headroom_bytes: headroom_from_env(),
+            vision_feature_bytes: 0,
             runtime_reserve_bytes: runtime_reserve_from_env(),
             shrink_context: false,
             shrink_slab: false,
@@ -633,7 +639,7 @@ pub struct Admission {
     pub requested_context: usize,
     pub slots: usize,
     /// The cache's format: the one admission priced and the one the model must allocate ([`KvQuant`], from `--kv-dtype` /
-    /// `REXL3_DSV41_KV`, fp16 by default). Carried here so the build cannot allocate a different format from the one priced.
+    /// `REXL3_DSV41_KV`, `q4` by default). Carried here so the build cannot allocate a different format from the one priced.
     pub kv: KvQuant,
     pub resident_bytes: u64,
     /// The NextN (MTP) routed experts: resident by construction, outside the slab. 3.180 GiB in the re-upload, 6.724 GiB in the
@@ -651,11 +657,16 @@ pub struct Admission {
     /// The model's own [`super::model::Scratch`] ([`super::model::Scratch::bytes_for`]): the activations and workspaces
     /// `Dsv41Model::new` allocates. The old nominal [`alloc::scratch_bytes`] is not charged — nothing ever allocated it.
     pub scratch_bytes: u64,
+    /// Rows of the widest prefill chunk this admission was priced at (`req.prefill_rows`, the chunk the rank's model
+    /// is built at). Carried so the boot gate and the build read the one resolved number ([`AdmissionRequest::prefill_rows`]).
+    pub prefill_rows: usize,
     /// The shared RoPE tables: one `cos`/`sin` pair a distinct rotation, not one a layer.
     pub rope_bytes: u64,
     /// The CUDA context, kernel images, host heap and page tables ([`runtime_reserve_for`]).
     pub runtime_reserve_bytes: u64,
     pub headroom_bytes: u64,
+    /// Bytes reserved for the vision encoder's concurrent feature budget (`0` when `--no-vision`).
+    pub vision_feature_bytes: u64,
     /// Device bytes the boot allocates: `resident + slab + window + kv`. The runtime reserve is a percentage of this.
     pub allocated_bytes: u64,
     /// `resident + slab + window + kv + scratch + rope + runtime reserve + headroom`.
@@ -797,25 +808,44 @@ fn kernel_cfg(cfg: &DeepseekV41Config) -> gb_cuda::dsv4_attn::Dsv4Config {
     super::device::dsv4_config(cfg).unwrap_or_else(|_| gb_cuda::dsv4_attn::Dsv4Config::v41())
 }
 
+/// The context a layer's planes are allocated at: the full context on the four KV source layers, a one-position stub on every
+/// other layer — exactly `super::model::Dsv41Model::new`'s rule (`model.rs:682`). A layer that is not a KV source reads its
+/// source's arena through [`gb_cuda::dsv4_attn::Dsv4Planes`] and owns no compressed history of its own.
+fn plane_context(cfg: &gb_cuda::dsv4_attn::Dsv4Config, layer: usize, context: usize) -> usize {
+    if cfg.is_kv_source(layer) {
+        context
+    } else {
+        1
+    }
+}
+
 /// The DSA planes of every layer over every slot: the window ring, the compressed plane, the indexer's keys, the level-1 candidate mask
 /// and the published selection, from [`gb_cuda::dsv4_attn::Dsv4Planes::bytes`]. **This is the pack's KV**, and the only term
-/// admission charges for it: the full five planes, per layer (a ratio-1 layer's compressed plane, index keys, mask and score
-/// rows hold twice what a ratio-2 layer's does), at the cache's format.
+/// admission charges for it.
+///
+/// The context is allocated **only on the KV source layers** (`[2, 8, 14, 20]` on the V4.1 pack): every other layer gets a
+/// one-position stub plane and reads its source's arena, so pricing 40 full planes at `1M` over-charged the device by
+/// **12.48 GiB** — enough to force a 15.25 GiB expert tail onto NVMe. This is the same rule the constructor runs
+/// ([`plane_context`] against `model.rs:682`), so the price and the allocation cannot drift again.
 pub fn attn_planes_bytes(cfg: &DeepseekV41Config, context: usize, slots: usize, kv: KvQuant) -> u64 {
     let dcfg = kernel_cfg(cfg);
     let fmt = kv.fmt();
-    let per_slot: u64 = (0..cfg.layers).map(|l| gb_cuda::dsv4_attn::Dsv4Planes::bytes(&dcfg, context, l, fmt) as u64).sum();
+    let per_slot: u64 = (0..cfg.layers)
+        .map(|l| gb_cuda::dsv4_attn::Dsv4Planes::bytes(&dcfg, plane_context(&dcfg, l, context), l, fmt) as u64)
+        .sum();
     per_slot * slots as u64
 }
 
-/// Bytes a token of context adds to the device, from the same planes formula as [`attn_planes_bytes`]: on every layer one
-/// compressed entry (`head_dim` at the cache's format) and one index key, plus one candidate-mask column (`MAX_ROWS` bytes),
-/// each `ratio` tokens. The window ring and the published selection are constant in the context. The scheduler prices its KV
-/// with this, so `gb_sched`'s admission and ours cannot disagree.
+/// Bytes a token of context adds to the device, from the same planes formula as [`attn_planes_bytes`]: on every **KV source**
+/// layer one compressed entry (`head_dim` at the cache's format) and one index key, plus one candidate-mask column
+/// (`PLANE_ROWS` bytes), each `ratio` tokens. Non-source layers hold a one-position stub and add nothing. The window ring and
+/// the published selection are constant in the context. The scheduler prices its KV with this, so `gb_sched`'s admission and
+/// ours cannot disagree.
 pub fn kv_bytes_per_token(cfg: &DeepseekV41Config, slots: usize, kv: KvQuant) -> u64 {
     let k = kernel_cfg(cfg);
     let fmt = kv.fmt();
     let per_slot: u64 = (0..cfg.layers)
+        .filter(|&l| k.is_kv_source(l))
         .map(|l| {
             let per_pos = gb_cuda::dsv4_attn::Dsv4Planes::bytes_per_position_for_layer(&k, l, fmt) as u64;
             per_pos.div_ceil(k.ratio(l).max(1) as u64)
@@ -827,6 +857,36 @@ pub fn kv_bytes_per_token(cfg: &DeepseekV41Config, slots: usize, kv: KvQuant) ->
 /// The shared RoPE tables: one `cos`/`sin` pair a distinct rotation ([`gb_cuda::dsv4_attn::SharedRope`]).
 pub fn rope_bytes(cfg: &DeepseekV41Config, context: usize) -> u64 {
     gb_cuda::dsv4_attn::shared_rope_bytes(&kernel_cfg(cfg), context)
+}
+
+/// Prefix length a prefix-cache snapshot's per-slot reservation is priced at: the 4 KiB reference the host pool has always
+/// been estimated at (the reservation is a *rate*, not a bound — a snapshot's bytes grow with the prefix it holds).
+pub const SNAPSHOT_REF_TOKENS: usize = 4_096;
+
+/// Host bytes one prefix-cache snapshot holds at `tokens` prefix length, at the cache's format: the source layers'
+/// compressed entries and indexer keys — the two planes `super::model::Dsv41Model::prefix_snapshot` copies — from the
+/// device's own row sizes ([`gb_cuda::dsv4_kvq4::KvFmt::row_bytes`]), one entry per that layer's own ratio.
+///
+/// This is the figure the prefix cache's slot budget is sized from ([`super::backend::Dsv41Backend::with_default_prefix_cache`]),
+/// so a q4 pool is not reserved at fp16's price: 368 + 80 B an entry against 1,024 + 256 B.
+pub fn snapshot_bytes(cfg: &DeepseekV41Config, tokens: usize, kv: KvQuant) -> u64 {
+    let fmt = kv.fmt();
+    let cmp_row = fmt.row_bytes(cfg.head_dim, gb_cuda::dsv4_kvq4::ROPE_DIMS) as u64;
+    let ik_row = fmt.row_bytes(cfg.indexer.head_dim, 0) as u64;
+    cfg.compress
+        .source_layer_ids
+        .iter()
+        .map(|&l| {
+            let ratio = (cfg.compress.ratio(l) as u64).max(1);
+            (tokens as u64 / ratio) * (cmp_row + ik_row)
+        })
+        .sum()
+}
+
+/// The per-slot prefix-cache reservation at [`SNAPSHOT_REF_TOKENS`] and `kv`'s format: what a serve boot hands the cache
+/// budget before a prompt exists to measure.
+pub fn estimated_snapshot_bytes(cfg: &DeepseekV41Config, kv: KvQuant) -> u64 {
+    snapshot_bytes(cfg, SNAPSHOT_REF_TOKENS, kv)
 }
 
 /// Every term that moves with the context, in one place: the DSA planes (the KV) and the model's own [`super::model::Scratch`],
@@ -869,7 +929,11 @@ fn expert_terms(plan: &LoadPlan, slab: u64, window_bytes: u64) -> (u64, u64) {
 
 /// Everything a boot spends that is not the slab and not the window.
 fn baseline(plan: &LoadPlan, req: &AdmissionRequest, m: &Moved) -> u64 {
-    plan.resident_bytes.saturating_add(plan.mtp_expert_bytes).saturating_add(m.fixed()).saturating_add(req.headroom_bytes)
+    plan.resident_bytes
+        .saturating_add(plan.mtp_expert_bytes)
+        .saturating_add(m.fixed())
+        .saturating_add(req.headroom_bytes)
+        .saturating_add(req.vision_feature_bytes)
 }
 
 /// The longest context that fits at `req`'s settings with `req.expert_slab_bytes` resident, in whole pages, capped at the model's
@@ -969,11 +1033,22 @@ pub fn admit(plan: &LoadPlan, cfg: &DeepseekV41Config, req: &AdmissionRequest) -
     if req.context > cfg.max_positions {
         return Err(AdmissionError::ContextBeyondModel { context: req.context, max_positions: cfg.max_positions });
     }
-    if plan.resident_bytes.saturating_add(plan.mtp_expert_bytes).saturating_add(req.headroom_bytes) > req.device_bytes {
+    if plan
+        .resident_bytes
+        .saturating_add(plan.mtp_expert_bytes)
+        .saturating_add(req.headroom_bytes)
+        .saturating_add(req.vision_feature_bytes)
+        > req.device_bytes
+    {
         return Err(AdmissionError::ResidentOverflow {
             resident_bytes: plan.resident_bytes + plan.mtp_expert_bytes,
             device_bytes: req.device_bytes,
-            over_by: plan.resident_bytes + plan.mtp_expert_bytes + req.headroom_bytes - req.device_bytes,
+            over_by: plan
+                .resident_bytes
+                .saturating_add(plan.mtp_expert_bytes)
+                .saturating_add(req.headroom_bytes)
+                .saturating_add(req.vision_feature_bytes)
+                - req.device_bytes,
         });
     }
     let (slab, window) = expert_terms(plan, req.expert_slab_bytes, req.window_bytes);
@@ -987,8 +1062,12 @@ pub fn admit(plan: &LoadPlan, cfg: &DeepseekV41Config, req: &AdmissionRequest) -
             .saturating_add(window)
             .saturating_add(t.kv);
         let runtime = reserve(req, allocated);
-        let total =
-            allocated.saturating_add(t.scratch).saturating_add(t.rope).saturating_add(runtime).saturating_add(req.headroom_bytes);
+        let total = allocated
+            .saturating_add(t.scratch)
+            .saturating_add(t.rope)
+            .saturating_add(runtime)
+            .saturating_add(req.headroom_bytes)
+            .saturating_add(req.vision_feature_bytes);
         Admission {
             device_bytes: req.device_bytes,
             context,
@@ -1002,9 +1081,11 @@ pub fn admit(plan: &LoadPlan, cfg: &DeepseekV41Config, req: &AdmissionRequest) -
             streamed_expert_bytes: plan.expert_bytes - slab,
             kv_bytes: t.kv,
             scratch_bytes: t.scratch,
+            prefill_rows: req.prefill_rows,
             rope_bytes: t.rope,
             runtime_reserve_bytes: runtime,
             headroom_bytes: req.headroom_bytes,
+            vision_feature_bytes: req.vision_feature_bytes,
             allocated_bytes: allocated,
             total_bytes: total,
             free_bytes: req.device_bytes.saturating_sub(total),
@@ -1267,19 +1348,29 @@ mod tests {
         assert_eq!(a.resident_bytes, 11_530_714_440);
         assert_eq!(a.mtp_expert_bytes, 7_219_445_760);
         assert_eq!(a.expert_slab_bytes, 0);
-        // the KV *is* the planes: the five buffers of all 40 layers, charged once, at the cache's format
+        // the KV *is* the planes: the five buffers of all 40 layers, charged once, at the cache's format — and the
+        // context only on the four KV source layers, a one-position stub on the other 36 (`model.rs:682`)
         let f16 = attn_planes_bytes(&c, 32_768, 1, KvQuant::F16);
         let q4 = attn_planes_bytes(&c, 32_768, 1, KvQuant::Q4);
-        assert_eq!(a.kv_bytes, f16, "fp16 is the default");
-        // by hand: 40 x (the 128-row ring + the published selection) + 1,015,848 compressed positions x (entry + key + mask byte);
-        // a selection row holds the window's slots and then the compressed top-k (`window + index_topk` entries, i32)
+        assert_eq!(a.kv_bytes, f16, "the request's format: fp16 here, where a serve boot defaults to q4");
+        // by hand: 40 x (the 128-row ring + the published selection) + 1,015,848 compressed positions x (entry + key + mask
+        // byte) on each source layer, and the stub's own few hundred bytes on the other 36; a selection row holds the
+        // window's slots and then the compressed top-k (`window + index_topk` entries, i32)
+        let dcfg = kernel_cfg(&c);
         let ring_and_selection =
             (c.sliding_window * c.head_dim) as u64 * 2 + 128 * (c.sliding_window + c.indexer.topk) as u64 * 4;
-        assert_eq!(f16, (c.layers as u64) * ring_and_selection + 1_015_848 * (1_024 + 256 + 128));
-        assert_eq!(q4, (c.layers as u64) * ring_and_selection + 1_015_848 * (368 + 80 + 128));
-        // the format is the only thing that moves: 2.41x over the whole plane, 2.86x over the compressed entries and keys
-        // alone (the ring is fp16 and the selection i32 in both layouts)
-        assert!(f16 > 2 * q4, "{f16} vs {q4}");
+        let by_hand: u64 = (0..c.layers)
+            .map(|l| {
+                let ctx = if dcfg.is_kv_source(l) { 32_768 } else { 1 };
+                gb_cuda::dsv4_attn::Dsv4Planes::bytes(&dcfg, ctx, l, KvQuant::F16.fmt()) as u64
+            })
+            .sum();
+        assert_eq!(f16, by_hand);
+        // the four planes are the whole context term: 40 rings are a constant, and the entries are 1,015,848 on each of
+        // the three ratio-2 sources and 1,015,848 on layer 20 (ratio 1 puts twice the positions in the same entries)
+        let entries = f16 - (c.layers as u64) * ring_and_selection;
+        assert!(entries < 2_000_000_000, "{entries} B of entries");
+        assert!(q4 < f16, "{q4} vs {f16}");
         // the scratch is the model's own Scratch at the model's row depth, not the nominal 270,295,040 B workspace nothing allocates
         assert_eq!(
             a.scratch_bytes,
@@ -1334,8 +1425,10 @@ mod tests {
                 let b = attn_planes_bytes(&c, 65_536, slots, kv);
                 let measured = (a - b) / alloc::PAGE_TOKENS as u64;
                 assert_eq!(per_token, measured, "{slots} slot(s), {kv:?}");
-                // per layer: one compressed entry + one index key (+ one mask column on candidate_source_layer), over that layer's own ratio
+                // per layer: one compressed entry + one index key (+ one mask column on candidate_source_layer), over that layer's
+                // own ratio — and only on the four KV source layers, which are the only ones that own a plane
                 let by_hand: u64 = (0..c.layers)
+                    .filter(|&l| dcfg.is_kv_source(l))
                     .map(|l| {
                         (gb_cuda::dsv4_attn::Dsv4Planes::bytes_per_position_for_layer(&dcfg, l, kv.fmt()) as u64)
                             / dcfg.ratio(l).max(1) as u64
@@ -1344,10 +1437,178 @@ mod tests {
                 assert_eq!(per_token, by_hand * slots as u64);
             }
         }
-        // fp16: 18 ratio-2 layers at 640 B, 21 ratio-1 layers at 1,280 B, and candidate_source_layer (20) at 1,408 B;
-        // q4: 18 at 224 B, 21 at 448 B, and layer 20 at 576 B (2.84x less a token)
-        assert_eq!(kv_bytes_per_token(&c, 1, KvQuant::F16), 18 * 640 + 21 * 1_280 + 1_408);
-        assert_eq!(kv_bytes_per_token(&c, 1, KvQuant::Q4), 18 * 224 + 21 * 448 + 576);
+        // fp16: the three ratio-2 KV sources (2, 8, 14) at 640 B and candidate_source_layer (20) at 1,408 B;
+        // q4: 224 B and 576 B. 41,216 B a token at fp16 was the price of *forty* planes — 12.48 GiB at 1M of memory
+        // no boot ever allocates.
+        assert_eq!(kv_bytes_per_token(&c, 1, KvQuant::F16), 3 * 640 + 1_408);
+        assert_eq!(kv_bytes_per_token(&c, 1, KvQuant::Q4), 3 * 224 + 576);
+        // and the non-sources are exactly the layers that add nothing
+        assert_eq!(c.compress.source_layer_ids, vec![2, 8, 14, 20]);
+    }
+
+    /// **F1: the KV price is the KV allocation — four planes, not forty.** `attn_planes_bytes` priced a full context on all
+    /// 40 layers while `Dsv41Model::new` allocates one only on the four KV source layers (`[2, 8, 14, 20]`) and a
+    /// one-position stub on the other 36 (`model.rs:682`). At `1M` that over-charged a serve boot by **12.48 GiB** of memory
+    /// nothing allocates: `largest_slab` left room for it, so ~2,300 experts that fit went to NVMe instead. No pack needed.
+    #[test]
+    fn the_kv_price_is_the_four_planes_the_model_allocates() {
+        let c = real();
+        let dcfg = kernel_cfg(&c);
+        // 1M, q4 (the serve default), one slot
+        let priced = attn_planes_bytes(&c, 1_048_576, 1, KvQuant::Q4);
+        let old: u64 =
+            (0..c.layers).map(|l| gb_cuda::dsv4_attn::Dsv4Planes::bytes(&dcfg, 1_048_576, l, KvQuant::Q4.fmt()) as u64).sum();
+        assert_eq!(priced, 1_315_877_760, "four q4 planes at 1M");
+        assert_eq!(old, 14_715_214_336, "what forty planes were charged");
+        assert_eq!(old - priced, 13_399_336_576, "12.48 GiB of phantom KV");
+        // the price is the constructor, layer for layer, at the context each layer is allocated at
+        let allocated: u64 = (0..c.layers)
+            .map(|l| {
+                let ctx = if dcfg.is_kv_source(l) { 1_048_576 } else { 1 };
+                gb_cuda::dsv4_attn::Dsv4Planes::bytes(&dcfg, ctx, l, KvQuant::Q4.fmt()) as u64
+            })
+            .sum();
+        assert_eq!(priced, allocated, "the price and the allocation cannot drift");
+        // and the four real arenas are the four the model holds
+        assert_eq!(c.compress.source_layer_ids, vec![2, 8, 14, 20]);
+        assert_eq!(dcfg.is_kv_source(20), true);
+        assert_eq!(dcfg.is_kv_source(19), false);
+
+        // --- the boot this buys: 1M + vision, the pack's own resident/MTP/expert figures, q4 KV, one slot
+        let bank: u64 = 111_005_061_120;
+        let p = LoadPlan {
+            items: Vec::new(),
+            resident_bytes: 11_530_714_440,
+            mtp_expert_bytes: 7_219_445_760,
+            expert_bytes: bank,
+            sidecar_bytes: 202_758_032_400,
+            expert_budget_bytes: bank,
+            resident_experts: 40 * 384,
+            streamed_expert_bytes: 0,
+        };
+        let vision = 163_840_000; // 1,000 tokens x 5,120 x f32 x 8 in flight (engine.rs:767)
+        let per_expert = bank / 15_360;
+        let at = |device: u64| AdmissionRequest {
+            device_bytes: device,
+            kv: KvQuant::Q4,
+            expert_slab_bytes: bank,
+            window_bytes: 0,
+            vision_feature_bytes: vision,
+            ..AdmissionRequest::at_121_gib(1_048_576, bank)
+        };
+        // a 121 GiB Spark: 14,888 of 15,360 experts resident, 3.17 GiB streamed — where F1's 12.48 GiB used to put a
+        // 15.25 GiB tail on NVMe at 580-700 ms a token
+        let slab = largest_slab(&p, &c, &at(121 * GIB));
+        let a = admit(&p, &c, &AdmissionRequest { expert_slab_bytes: slab, ..at(121 * GIB) }).unwrap();
+        assert_eq!(a.context, 1_048_576);
+        assert_eq!(a.kv_bytes, 1_315_877_760);
+        // the aliased scratch pricing (own Dsv4 block + MoE arena views) moved the slab up ~75 MB (10 more experts);
+        // in a CUDA build `exl3_linear::linear_workspace_bytes` adds its real decode workspace inside `MoeScratch`
+        // (vs 0 in a stub build)
+        // +1.25 MiB out-of-place `compact_idxs` (512 * 640 * 4 B) from #411
+        // +256 B `chosen_dev` (`HEAD_ROWS * 4`) for compact prompt_logprobs readout
+        let (expected_streamed, expected_experts, expected_old_experts) = if gb_cuda::rt::kernels_built()
+            && gb_cuda::exl3_linear::prefill_fp8_ok()
+            && gb_cuda::exl3_linear::prefill_fp8_c_bf16()
+        {
+            // +34.23 MiB floored MoE arena at rows=512 so MLA's aliased EXL3 E4M3 prefill stays chunk-grid invariant
+            (3_371_127_456u64, 14_893u64, 13_039u64)
+        } else if gb_cuda::rt::kernels_built() {
+            (3_335_239_268u64, 14_898u64, 13_044u64)
+        } else {
+            (3_330_873_372u64, 14_899u64, 13_045u64)
+        };
+        assert_eq!(a.streamed_expert_bytes, expected_streamed);
+        assert_eq!(a.expert_slab_bytes / per_expert, expected_experts, "experts resident");
+        let old_slab = a.expert_slab_bytes - 13_399_336_576;
+        assert_eq!(old_slab / per_expert, expected_old_experts, "what the 12.48 GiB charged instead");
+        // ... and a device that holds the whole bank does so with the KV term at its true size
+        let full = admit(&p, &c, &at(133_400_000_000)).unwrap();
+        assert_eq!(full.streamed_expert_bytes, 0, "every expert resident");
+        assert!(full.all_experts_resident());
+        assert_eq!(full.expert_slab_bytes, bank);
+        assert!(full.free_bytes > 0, "{} B spare", full.free_bytes);
+        assert_eq!(full.expert_window_bytes, 0, "no tail, no window");
+    }
+
+    /// **The format a serve runs is `q4`, and it prices the KV 2.6x under `fp16` at the two contexts the profile publishes.**
+    /// Config-only arithmetic (no pack, no device): the DSA planes at 262,144 and 1,048,576 tokens, one slot and eight.
+    #[test]
+    fn a_q4_cache_prices_the_planes_two_point_six_times_under_fp16_at_262k_and_1m() {
+        let c = real();
+        for ctx in [262_144usize, 1_048_576] {
+            for slots in [1usize, 8] {
+                let f16 = attn_planes_bytes(&c, ctx, slots, KvQuant::F16);
+                let q4 = attn_planes_bytes(&c, ctx, slots, KvQuant::Q4);
+                let ratio = f16 as f64 / q4 as f64;
+                // the ring (fp16 in both layouts) is a constant, and only four planes now carry a context, so the
+                // whole-plane ratio tracks the compressed entries' 2.86x: 2.63x at 262K and at 1M
+                assert!((2.4..2.9).contains(&ratio), "ctx {ctx}, {slots} slot(s): {ratio}");
+                // and the per-token price moves with it, because it is the same formula's derivative
+                let (pf, pq) = (kv_bytes_per_token(&c, slots, KvQuant::F16), kv_bytes_per_token(&c, slots, KvQuant::Q4));
+                assert_eq!((pf, pq), (slots as u64 * 3_328, slots as u64 * 1_248));
+                assert!((pf as f64 / pq as f64 - 2.667).abs() < 0.01, "{}", pf as f64 / pq as f64);
+                // the planes are linear in the context and in the slots, in both formats
+                assert!(attn_planes_bytes(&c, 2 * ctx, slots, KvQuant::Q4) > q4);
+                assert_eq!(
+                    attn_planes_bytes(&c, ctx, slots, KvQuant::Q4),
+                    attn_planes_bytes(&c, ctx, 1, KvQuant::Q4) * slots as u64
+                );
+            }
+        }
+    }
+
+    /// **A prefix-cache snapshot is priced at the cache's format.** `snapshot_bytes` is the host copy's own bytes — the
+    /// source layers' compressed entries and index keys — so a q4 pool reserves 2.8x less a slot than an fp16 one, and the
+    /// estimate a boot hands the budget is that figure at [`SNAPSHOT_REF_TOKENS`].
+    #[test]
+    fn a_snapshot_is_priced_at_the_caches_format() {
+        let c = real();
+        let q4 = snapshot_bytes(&c, SNAPSHOT_REF_TOKENS, KvQuant::Q4);
+        let f16 = snapshot_bytes(&c, SNAPSHOT_REF_TOKENS, KvQuant::F16);
+        // 4 source layers (one entry an index key per `ratio` tokens each) at 368 + 80 B against 1,024 + 256 B an entry
+        let rows: u64 = c.compress.source_layer_ids.iter().map(|&l| 4_096 / (c.compress.ratio(l) as u64).max(1)).sum();
+        assert_eq!(q4, rows * (368 + 80));
+        assert_eq!(f16, rows * (1_024 + 256));
+        assert!((f16 as f64 / q4 as f64 - 2.857).abs() < 0.01, "{}", f16 as f64 / q4 as f64);
+        assert_eq!(estimated_snapshot_bytes(&c, KvQuant::Q4), q4);
+        // and a longer prefix holds proportionally more, in both formats
+        assert_eq!(snapshot_bytes(&c, 8_192, KvQuant::Q4), 2 * q4);
+        assert_eq!(snapshot_bytes(&c, 0, KvQuant::Q4), 0);
+    }
+
+    /// **q4 buys 2.66x on the KV, and at a million tokens x four slots both formats are now admitted.** Before F1 this
+    /// test's premise was that fp16 *refuses* four 1M slots: at forty planes that was 57.3 GB of phantom KV. Four planes
+    /// make it 13.99 GB, so the format is a cost decision again rather than an admission cliff. Pack-gated.
+    #[test]
+    fn four_slots_at_a_million_tokens_are_admitted_in_both_formats_and_q4_prices_them_two_point_six_six_times_under_fp16() {
+        let Some(p) = plan() else {
+            eprintln!("not run: {PACK} is not on this machine");
+            return;
+        };
+        let c = real();
+        let at = |kv| AdmissionRequest { kv, slots: 4, ..AdmissionRequest::at_121_gib(1_048_576, 0) };
+        let a = admit(&p, &c, &at(KvQuant::Q4)).unwrap();
+        assert_eq!((a.kv, a.slots, a.context), (KvQuant::Q4, 4, 1_048_576));
+        assert!(a.context_honoured());
+        assert_eq!(a.kv_bytes, attn_planes_bytes(&c, 1_048_576, 4, KvQuant::Q4));
+        assert_eq!(a.kv_bytes, 5_263_511_040, "four q4 planes at 1M");
+        assert!(a.free_bytes > 0);
+        let f = admit(&p, &c, &at(KvQuant::F16)).unwrap();
+        assert_eq!(f.kv_bytes, 13_987_916_288, "four fp16 planes at 1M");
+        assert!((f.kv_bytes as f64 / a.kv_bytes as f64 - 2.6576).abs() < 0.01);
+        // 32 slots x 1M at fp16 is where the device runs out, by name, with the planes charged
+        let wide = AdmissionRequest { kv: KvQuant::F16, slots: 32, ..AdmissionRequest::at_121_gib(1_048_576, 0) };
+        match admit(&p, &c, &wide) {
+            Err(AdmissionError::ContextOverflow { kv_bytes, kv_per_token, largest_context, .. }) => {
+                assert_eq!(kv_bytes, attn_planes_bytes(&c, 1_048_576, 32, KvQuant::F16));
+                assert_eq!(kv_per_token, 32 * 3_328, "3,328 B a token at fp16");
+                assert_eq!(largest_context, 1_021_952);
+            }
+            other => panic!("expected ContextOverflow at 32 fp16 slots, got {other:?}"),
+        }
+        // and the longest context that fits is the whole window at q4
+        assert_eq!(largest_context(&p, &c, &at(KvQuant::Q4)), 1_048_576);
     }
 
     /// **Every expert resident: no tail, and therefore no window.** A device that holds the whole bank pays for the bank and
@@ -1476,14 +1737,16 @@ mod tests {
         // the full 1,048,576-token model context also fits with no expert cache
         let a = admit(&p, &c, &AdmissionRequest::at_121_gib(1_048_576, 0)).unwrap();
         assert!(a.context_honoured());
-        // the planes are 42.6 GiB at a 1M context, which is why a 1M-token boot is 61.7 GB before an expert is resident
+        // the planes are 3.26 GiB at a 1M context (four of them, not forty), so a 1M-token boot is 22.6 GB of
+        // non-expert terms before an expert is resident
         assert_eq!(a.kv_bytes, attn_planes_bytes(&c, 1_048_576, 1, KvQuant::F16));
-        assert!(a.kv_bytes > 45_000_000_000, "{} B of planes", a.kv_bytes);
-        assert!(a.free_bytes > 60_000_000_000, "{} B free", a.free_bytes);
+        assert_eq!(a.kv_bytes, 3_496_979_072);
+        assert!(a.free_bytes > 25_000_000_000, "{} B free", a.free_bytes);
         assert!(a.scratch_bytes < 1_000_000_000, "{} B of scratch", a.scratch_bytes);
     }
 
-    /// 1M tokens over the server's 8 slots does not fit: a named context overflow, and the largest context that does.
+    /// 1M tokens over 32 slots does not fit: a named context overflow, and the largest context that does. (Eight slots
+    /// fit at 1M in both formats now — forty phantom planes were most of what made this refusal; four planes are 3.5 GB.)
     #[test]
     fn a_million_token_context_overflows_by_name_and_is_not_silently_shrunk() {
         let Some(p) = plan() else {
@@ -1491,7 +1754,7 @@ mod tests {
             return;
         };
         let c = real();
-        let req = AdmissionRequest { slots: 8, ..AdmissionRequest::at_121_gib(1_048_576, 0) };
+        let req = AdmissionRequest { slots: 32, ..AdmissionRequest::at_121_gib(1_048_576, 0) };
         let e = admit(&p, &c, &req).unwrap_err();
         match e {
             AdmissionError::ContextOverflow {
@@ -1504,15 +1767,15 @@ mod tests {
                 scratch_bytes,
                 ..
             } => {
-                assert_eq!((context, slots), (1_048_576, 8));
-                assert_eq!(kv_per_token, 8 * 43_648, "43,648 B a token at fp16");
-                assert_eq!(kv_bytes, attn_planes_bytes(&c, 1_048_576, 8, KvQuant::F16));
+                assert_eq!((context, slots), (1_048_576, 32));
+                assert_eq!(kv_per_token, 32 * 3_328, "3,328 B a token at fp16");
+                assert_eq!(kv_bytes, attn_planes_bytes(&c, 1_048_576, 32, KvQuant::F16));
                 assert_eq!(scratch_bytes, super::super::model::Scratch::bytes_for(&c, super::model_rows(&req), 1_048_576));
                 // every term that is not the slab, plus the reserve over it
                 let b = 18_750_160_200 + kv_bytes + scratch_bytes + rope_bytes(&c, 1_048_576);
                 assert_eq!(over_by, b + runtime_reserve_for(b) - (121 * GIB));
-                // the planes are priced per slot — 42.6 GiB x 8 at a 1M context — so the 8 slots share well under the full context
-                assert!((250_000..400_000).contains(&largest_context), "{largest_context}");
+                // the planes are priced per slot — 3.5 GB x 32 at a 1M context — so 32 slots share a little under the window
+                assert_eq!(largest_context, 1_021_952);
                 assert_eq!(largest_context % alloc::PAGE_TOKENS, 0);
                 // the message names the term and the two numbers
                 let text = AdmissionError::ContextOverflow {
@@ -1535,9 +1798,10 @@ mod tests {
             other => panic!("expected ContextOverflow, got {other}"),
         }
         // asked to shrink, it admits the longest context that fits and says which one it admitted
-        let a = admit(&p, &c, &AdmissionRequest { shrink_context: true, slots: 8, ..AdmissionRequest::at_121_gib(1_048_576, 0) })
-            .unwrap();
-        assert!(a.context < 1_048_576 && a.context > 100_000, "{}", a.context);
+        let a =
+            admit(&p, &c, &AdmissionRequest { shrink_context: true, slots: 32, ..AdmissionRequest::at_121_gib(1_048_576, 0) })
+                .unwrap();
+        assert_eq!(a.context, 1_021_952);
         assert_eq!((a.requested_context, a.context_honoured()), (1_048_576, false));
         // on ONE slot, 1M fits with no expert cache; with the slab admitted at 32K it is the slab term that overflows, by name
         let slab = largest_slab(&p, &c, &AdmissionRequest::at_121_gib(32_768, 0));

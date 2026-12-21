@@ -1,0 +1,16 @@
+window case 0 lens [1] q 2a20de73f9075ee8 k 29dde47cc58b1b4d v c0b3b0f40a2be2c9 g a515cb30071c7cc0 beta b6abd073fbdc943e o 2d735131d92e7506
+commit case 0 keep [1] s 7d953594cee2a058 conv a3b48e2748cfdcd4
+window case 1 lens [4] q af05993dbb811708 k b4ea39e9f43e63cd v 0985a4e5c8837348 g 0648cd483489caf4 beta a0a529d099ebeeb7 o 69bbe6dc0f847add
+commit case 1 keep [3] s 9dca9346683e2457 conv 57d1c48b3b4e745b
+window case 2 lens [8] q 04a7e483e4d3d0f5 k 90eecb22c101d7e6 v 06bb8a8d1ad52eee g dd356906a8a470c2 beta 90c4b765fef9c7c9 o f5cca90cb1183361
+commit case 2 keep [8] s e816a1fe8c4e72d3 conv 61594e1105832175
+window case 3 lens [16] q 386baa65bdecfabd k f60f1a415c49063c v a339a33574ee689b g 09da886e4cafba0f beta 8121b31707e51ee2 o 50b921beb837986a
+commit case 3 keep [5] s 6e94387ba56af3b8 conv 338d2a55e1375080
+window case 4 lens [8, 3, 1] q 776be128fb432fc5 k 73730fa02207224e v 3a5a3c43d8fcbfcb g 6b2009653fc50d53 beta 0a5bea95fbbfe385 o 0a3de5468f1f7af8
+commit case 4 keep [2, 3, 0] s d0f56d8e787a2646 conv ebd55916e5adb129
+window case 5 lens [5, 16, 2, 7] q e6b8eee92db70f86 k f8e66e9889350725 v 2c74f43dc6b393e8 g e790301ece56243c beta de8f862816ed7f42 o f79d485078b1b0e3
+commit case 5 keep [5, 1, 2, 7] s 5ff0fd70caf11d24 conv 4c137b7e0503f489
+prefill whole o a5cca898ce3d67f5 s bba5d616110063fd conv 76fbd9e29609f92b
+prefill parts o a5cca898ce3d67f5
+prefill two o 57c01cf25d7c72ad s c4fdf03ea30a56e4 conv c2c6f77499858966
+out norm y 3788cab3372e5f01

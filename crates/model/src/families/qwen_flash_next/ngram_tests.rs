@@ -348,3 +348,37 @@ fn background_warm_failure_is_recorded_and_not_returned_to_the_loader() {
     assert!(err.contains(inventory::NGRAM_FILE), "{err}");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// M2 (reviewer's n-gram/image question): the PLE stage hashes the raw token ids, so an `<|image_pad|>` placeholder takes part in
+/// n-grams exactly like a text token. Nothing masks it: `TokContext` keeps the id verbatim, a triple containing it hashes to a real
+/// row id, and a gather over a prompt whose rows are placeholders returns those rows (not the zero/sentinel a mask would give). This
+/// pins the shipped behaviour against the reference, which was not available to confirm. Pairs with `model.rs`'s `prepare_ple` doc.
+#[test]
+fn image_placeholders_participate_in_the_ngram_stage_like_any_token() {
+    // the Flash-Next pack's `image_token_id` (`testdata/qwen_flash_next/config.json`)
+    let img = 248_056u32;
+    let (dir, table, _) = open_small("imgpad");
+    let per = table.heads * table.words;
+
+    // `history` (what `prepare_ple` gathers over) carries the placeholder id unchanged: no substitution, no eos stand-in
+    let ids = [7i32, img as i32, 9];
+    let h = TokContext::new(1).history(0, 0, &ids, table.eos);
+    assert_eq!(h, vec![table.eos, table.eos, 7, img, 9], "image_pad is kept verbatim in the n-gram history");
+
+    // a triple that contains the placeholder hashes to a real row id, distinct from the same triple with a text token in its place:
+    // the placeholder is hashed, not skipped
+    let mut out = vec![0i64; 2 * table.heads_per_ngram];
+    table.row_ids(7, img, 9, &mut out).unwrap();
+    let with_pad = out.clone();
+    table.row_ids(7, 8, 9, &mut out).unwrap();
+    assert_ne!(with_pad, out, "swapping image_pad for a text token changes the n-gram rows: the pad is hashed");
+
+    // a gather over a prompt of placeholders returns rows at the image positions: unmasked, the stage has something to add there
+    let history = [table.eos, table.eos, img, img, img];
+    let mut rows = vec![0u16; (history.len() - 2) * per];
+    table.gather(&history, 2, &mut rows).unwrap();
+    // and it equals the gather of the same history with distinct text tokens only when they hash alike (they do not): the pad rows
+    // are the table's real rows for that id, so the gather is not vacuous
+    assert_eq!(rows.len(), 3 * per);
+    let _ = std::fs::remove_dir_all(dir);
+}

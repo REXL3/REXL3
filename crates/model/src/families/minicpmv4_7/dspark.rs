@@ -34,6 +34,7 @@
 
 use super::config::DSparkConfig;
 use super::memory::{AllocItem, AllocKind, PAGE_TOKENS};
+use super::model::{begin_refusal_is_fatal, closure_refusal_falls_back, CaptureRefusals};
 use crate::error::ModelError;
 use crate::loadctx::LoadCtx;
 use crate::pack::Pack;
@@ -42,7 +43,7 @@ use gb_cuda::attention::{self, AttnShape, BlockTable, PagedKv, RowIndex};
 use gb_cuda::dflash2::{self, GateDtype, WalkSampling};
 use gb_cuda::exl3_linear::{linear_workspace_bytes, prefill_scratch_bytes, Dtype, Exl3Weights};
 use gb_cuda::glue::{self, AttnPrepCfg};
-use gb_cuda::graph::{is_sticky, CaptureError, Graph};
+use gb_cuda::graph::{CaptureError, Graph};
 use gb_cuda::{dspark as kern, glm_vision, DevBuf, Stream};
 use std::collections::HashMap;
 use std::path::Path;
@@ -938,6 +939,7 @@ impl DraftModel {
             poison_pad: false,
             graphs: HashMap::new(),
             use_graphs,
+            refusals: CaptureRefusals::default(),
         };
         let bytes = model.weight_bytes() + model.kv.bytes() as usize + model.scratch_bytes();
         Ok((model, bytes))
@@ -1427,7 +1429,7 @@ impl DraftModel {
         let max_ctx = reqs.iter().map(|r| r.p).max().unwrap_or(0) + BLOCK;
 
         let ctx_cap = self.opts.max_context + BLOCK;
-        let Self { cfg, w, kv, sc, bk, poison_pad, graphs, use_graphs, .. } = self;
+        let Self { cfg, w, kv, sc, bk, poison_pad, graphs, use_graphs, refusals, .. } = self;
         bk.ids.upload(&ids)?;
         bk.pos.upload(&pos)?;
         bk.anchors.upload(&anchors)?;
@@ -1444,30 +1446,47 @@ impl DraftModel {
         let key = BlockKey { streams: n, attn_ctx, k_top, embed: embed.ptr() as usize, head: head_ptr(head) };
         let mut launched = false;
         if dump.is_none() && !*poison_pad && *use_graphs {
+            // A refusal runs this block eagerly below and leaves `graphs` untouched, so the next round of this shape tries again. The
+            // captured launches change no host state (every input was uploaded above, the walk's randomness is keyed on the device),
+            // so the eager run starts from what the round found.
             if !graphs.contains_key(&key) {
-                match Graph::begin(st) {
+                let refused: Option<(&str, String)> = match Graph::begin(st) {
                     Ok(cap) => {
                         let ran = block_forward(cfg, w, kv, sc, bk, embed, head, rows, n, attn_ctx, k_top, false, None, st);
                         match cap.finish(ran) {
                             Ok(g) => {
+                                refusals.captured();
                                 graphs.insert(key, g);
+                                None
                             }
-                            Err(CaptureError::Closure(e)) => return Err(e),
+                            Err(CaptureError::Closure(e)) => {
+                                if !closure_refusal_falls_back(&e) {
+                                    return Err(e);
+                                }
+                                Some(("closure", e.to_string()))
+                            }
                             Err(e) => {
                                 if let Some(f) = e.fatal() {
                                     return Err(ModelError::Cuda(gb_cuda::CudaError(f.0)));
                                 }
-                                eprintln!("rexl3 level=warn {e}: running the DSpark block eagerly");
-                                *use_graphs = false;
+                                Some(("finish", e.to_string()))
                             }
                         }
                     }
                     // a refused begin is recoverable like the finish path's refusals: only a sticky device fault is fatal
-                    Err(e) if is_sticky(e.0) => return Err(ModelError::Cuda(e)),
-                    Err(e) => {
-                        eprintln!("rexl3 level=warn graph capture refused ({e}): running the DSpark block eagerly");
+                    Err(e) if begin_refusal_is_fatal(&e) => return Err(ModelError::Cuda(e)),
+                    Err(e) => Some(("begin", format!("graph capture refused ({e})"))),
+                };
+                if let Some((arm, why)) = refused {
+                    let off = refusals.refused();
+                    if off {
                         *use_graphs = false;
                     }
+                    eprintln!(
+                        "rexl3 level=warn event=graph_capture_refused site=minicpmv47_dspark_block arm={arm} refusals={}/{} graphs_off={off} {why}: running the DSpark block eagerly",
+                        refusals.run(),
+                        CaptureRefusals::DISABLE_AT
+                    );
                 }
             }
             if let Some(g) = graphs.get(&key) {
@@ -1516,6 +1535,8 @@ pub struct DraftModel {
     /// CUDA graphs of the block forward, keyed by [`BlockKey`]; `REXL3_DSPARK_GRAPH=0` runs the block eagerly.
     graphs: HashMap<BlockKey, Graph>,
     use_graphs: bool,
+    /// Block captures the runtime refused in a row (see [`CaptureRefusals`]).
+    refusals: CaptureRefusals,
 }
 
 #[cfg(test)]

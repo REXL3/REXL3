@@ -148,6 +148,10 @@ impl Inkling2Format {
     }
 }
 
+/// What stays a control token inside message data: nothing. Every marker of this format is a special token that the model generates
+/// and a client receives as structure (the reply is read from its ids), so no marker comes back as text in an assistant message.
+pub const DATA_POLICY: crate::chat_data::DataPolicy = crate::chat_data::DataPolicy { assistant: &[], everywhere: &[] };
+
 impl ChatFormat for Inkling2Format {
     fn id(&self) -> &'static str {
         ENTRY.id
@@ -173,6 +177,19 @@ impl ChatFormat for Inkling2Format {
     /// a prefilled reply can).
     fn starts_in_reasoning(&self, prompt: &str) -> bool {
         prompt.ends_with(CONTENT_THINKING)
+    }
+
+    /// Message data is encoded as text (`chat_data`): a request with no control-token spelling in it encodes as before.
+    fn encode_chat(
+        &self,
+        tok: &Tok,
+        messages: &Value,
+        kwargs: &Map<String, Value>,
+        max_bytes: usize,
+    ) -> Option<Result<(Vec<u32>, bool), ApiError>> {
+        Some(crate::chat_data::encode_template_chat(tok, &self.template, &DATA_POLICY, messages, kwargs, max_bytes, |t| {
+            self.starts_in_reasoning(t)
+        }))
     }
 
     /// Reasoning closes with `<|end_message|>`, which ends every block in this format.

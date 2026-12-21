@@ -154,8 +154,9 @@ impl Fp8Linear {
     }
 }
 
-/// An EXL3 routed expert projection: an `I16` trellis `[k / 16, n / 16, 16 x bits]`, a scalar `I32` `mul1` codebook marker,
-/// and the `F16` scales `suh` `[k]` and `svh` `[n]`.
+/// An EXL3 projection (a routed expert's `w1`/`w2`/`w3`, the `head`, or an attention matrix quantized in place): an
+/// `I16` trellis `[k / 16, n / 16, 8 x k2]` — a 16x16 tile is `8 * k2` int16 words — a scalar `I32` `mul1` codebook
+/// marker, and the `F16` scales `suh` `[k]` and `svh` `[n]`.
 ///
 /// `k` and `n` are carried per projection rather than derived from a layer: the pack stores them per expert, and a future pack
 /// whose experts differ in width is described here without a change to the type.
@@ -165,8 +166,9 @@ pub struct Exl3Linear {
     pub prefix: String,
     pub k: usize,
     pub n: usize,
-    /// `trellis.shape[2] / 16`, in `1..=8`.
-    pub bits: u8,
+    /// Twice the bits per weight: `trellis.shape[2] / 8`, one of [`gb_exl3::Bits::ALL_TWICE`] (`2`..=`16`, the odd
+    /// ones being the half-integer widths 1.5/2.5/3.5 bpw). Kept doubled rather than halved so no width truncates.
+    pub k2: u8,
     pub trellis: Tensor,
     pub mul1: Tensor,
     pub suh: Tensor,
@@ -233,20 +235,20 @@ impl ExpertBank {
         self.experts.is_empty()
     }
 
-    /// How many experts each bit width has, over all three projections, ascending by width.
+    /// How many experts each stored width has, over all three projections, ascending by width (twice the bits).
     pub fn widths(&self) -> Vec<(u8, usize)> {
         let mut h = std::collections::BTreeMap::new();
         for e in &self.experts {
             for g in e.projections() {
-                *h.entry(g.bits).or_insert(0usize) += 1;
+                *h.entry(g.k2).or_insert(0usize) += 1;
             }
         }
         h.into_iter().collect()
     }
 
-    /// The bit widths of one projection (`1` for `w1`, `2` for `w2`, `3` for `w3`), ascending.
+    /// The stored widths of one projection (`1` for `w1`, `2` for `w2`, `3` for `w3`), in expert order (twice the bits).
     pub fn widths_of(&self, projection: usize) -> Vec<u8> {
-        self.experts.iter().map(|e| e.projections()[projection].bits).collect()
+        self.experts.iter().map(|e| e.projections()[projection].k2).collect()
     }
 
     pub fn bytes(&self) -> u64 {

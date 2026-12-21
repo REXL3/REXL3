@@ -26,9 +26,7 @@ struct Fixture {
 
 fn fixture() -> Option<Fixture> {
     let get = |k: &str| std::env::var_os(k).map(PathBuf::from);
-    let (Some(dir), Some(draft), Some(refdir)) =
-        (get(ENV[0]), get(ENV[1]), get(ENV[2]))
-    else {
+    let (Some(dir), Some(draft), Some(refdir)) = (get(ENV[0]), get(ENV[1]), get(ENV[2])) else {
         eprintln!("not run: needs {}, {} and {}", ENV[0], ENV[1], ENV[2]);
         return None;
     };
@@ -40,8 +38,15 @@ fn fixture() -> Option<Fixture> {
 
 /// The target without its MTP head, with the draft enabled, as `--draft` boots it.
 fn model(f: &Fixture) -> FlashNextModel {
-    let opts = ModelOptions { slots: SLOTS, kv_pages: PAGES, max_context: MAX_CONTEXT, prefill_rows: CHUNK, warm: false };
-    let mut m = FlashNextModel::load_with(&f.dir, opts, false).unwrap();
+    let opts = ModelOptions {
+        slots: SLOTS,
+        kv_pages: PAGES,
+        max_context: MAX_CONTEXT,
+        prefill_rows: CHUNK,
+        warm: false,
+        kv_fmt: gb_cuda::qfn_kv::QfnKvFmt::Bf16,
+    };
+    let mut m = FlashNextModel::load_with(&f.dir, opts, false, None).unwrap();
     assert!(!m.has_mtp(), "a --draft boot leaves the MTP head on disk");
     let weights = WeightMap::from_dir(&f.dir, &m.cfg).unwrap();
     let d = load_draft(&f.draft, &m.cfg, &weights, SLOTS, CHUNK, 0).unwrap();
@@ -232,7 +237,10 @@ fn dflash2_in_the_loop_equals_serial() {
                 "{name} prompt, depth {depth}: the slot's state differs"
             );
             assert!(run.drafted > 0, "{name} prompt, depth {depth}: nothing was drafted");
-            assert!(run.tokens_per_round() > min_tokens_per_round(), "{name} prompt, depth {depth}: the draft is not useful ({run:?})");
+            assert!(
+                run.tokens_per_round() > min_tokens_per_round(),
+                "{name} prompt, depth {depth}: the draft is not useful ({run:?})"
+            );
         }
     }
 }

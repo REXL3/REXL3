@@ -34,6 +34,7 @@
 
 #include "common.cuh"
 #include "exl3_grouped.cuh"
+#include "nmc_act.cuh"
 
 using namespace gbx;
 using namespace gbp;
@@ -440,6 +441,57 @@ __global__ void __launch_bounds__(kWK * 32, 1) down_kernel(const uint32_t* __res
     }
 }
 
+// Block (128 columns n block, item): the first linear of an expert whose activation is a clamped squared ReLU rounded to FP8 (NemoChonk's
+// routed experts: w1, then the activation, then w2 through down_kernel). down_kernel's sums; then per row (one warp a row) H and * svh, the
+// activation, the FP8 rounding in blocks of 32 columns (8 neighbouring lanes hold one block: nmc_act.cuh), * suh of the second linear, H
+// again, fp16 into A-fragment order at the row's sorted position (gateup_kernel's output form).
+template <int K2, int CB, int NT, int H, int PD, int AP>
+__global__ void __launch_bounds__(kWK * 32, 1) up_act_kernel(const uint32_t* __restrict__ XS, const uint64_t* __restrict__ TP,
+                                                             const int4* __restrict__ items, const int* __restrict__ nitems,
+                                                             const half* __restrict__ svh_u, const half* __restrict__ suh_d,
+                                                             uint32_t* __restrict__ xd, int K, int N, int SK, float clamp, float inv_clamp) {
+    constexpr int TW = tile_words<K2>();
+    constexpr int RC = (8 / H) * 16;
+    constexpr int RED = kWK * 8 * RC;
+    static_assert(H == 1 || H == 2, "a block row is swept whole or in halves");
+    const int it = blockIdx.y;
+    if (it >= nitems[0]) return;
+    extern __shared__ __align__(16) float smem[];              // [red][stage]
+
+    const int4 item = items[it];
+    const int e = item.x, tile0 = item.y, nt = item.z, vrows = item.w;
+    const int nb = blockIdx.x;
+    const uint32_t* T = reinterpret_cast<const uint32_t*>(TP[e]);
+    const int lane = threadIdx.x & 31;
+    const int KT = K >> 4;
+    const uint32_t* xp[NT];
+#pragma unroll
+    for (int p = 0; p < NT; ++p) xp[p] = XS + (size_t)(tile0 + (p < nt ? p : 0)) * KT * 128 + lane * 4;
+
+    const float* stage = smem + RED;
+    group_sums<kWK, K2, CB, NT, H, PD, AP>(T + (size_t)nb * 8 * TW, (long long)(N >> 4) * TW, xp, KT / SK / kWK, SK, nt, smem, smem + RED,
+                                           threadIdx.x);
+
+    const int n = nb * 128 + 4 * lane;
+    float sv[4], sd[4];
+    load4h(svh_u + (size_t)e * N + n, sv);
+    load4h(suh_d + (size_t)e * N + n, sd);
+    for (int r = threadIdx.x >> 5; r < vrows; r += kWK) {      // a whole warp takes a row: the block maximum is a warp shuffle
+        const float4 u = *reinterpret_cast<const float4*>(stage + r * 128 + 4 * lane);
+        float v[4] = {u.x, u.y, u.z, u.w};
+        fwht128(v, lane);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) v[j] = nmc::relu2c(v[j] * HAD_SCALE * sv[j], clamp, inv_clamp);
+        nmc::fp8_block<4>(v);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) v[j] *= sd[j];
+        fwht128(v, lane);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) v[j] *= HAD_SCALE;
+        store_frag4(xd, tile0 * 16 + r, n, N, v);
+    }
+}
+
 // One warp a (row, 128 columns): out = the slots' y in slot order, acc = fmaf(w_k, y_k, acc) from 0, and the shared expert's output last.
 __global__ void __launch_bounds__(32) combine_kernel(const float* __restrict__ y, const int* __restrict__ pick, const half* __restrict__ wts,
                                                      const float* __restrict__ shared, float* __restrict__ out, int D, int E, int topk) {
@@ -645,6 +697,29 @@ int launch_down(const DnArgs& a, cudaStream_t st) {
     return launch_down_pa<K2, CB, NT, 1, kAp<K2, CB>>(a, st);
 }
 
+struct UaArgs {
+    const uint32_t* xs;
+    const uint64_t* tp;
+    const int4* items;
+    const int* nitems;
+    const half *svh_u, *suh_d;
+    uint32_t* xd;
+    int K, N, SK, cap;
+    float clamp, inv_clamp;
+};
+
+template <int K2, int CB, int NT>
+int launch_up_act(const UaArgs& a, cudaStream_t st) {
+    constexpr int H = sweeps_of<K2, CB>(NT);
+    constexpr int RC = (8 / H) * 16;
+    const size_t smem = ((size_t)kWK * 8 * RC + (size_t)NT * 16 * 128) * sizeof(float);
+    auto kernel = up_act_kernel<K2, CB, NT, H, 1, kAp<K2, CB>>;
+    set_smem(kernel, smem);
+    const dim3 grid((unsigned)(a.N / 128), (unsigned)a.cap);
+    kernel<<<grid, kWK * 32, smem, st>>>(a.xs, a.tp, a.items, a.nitems, a.svh_u, a.suh_d, a.xd, a.K, a.N, a.SK, a.clamp, a.inv_clamp);
+    return GB_CHECK_LAUNCH();
+}
+
 #define GB_PF_FOR_CB(X, K2) X(K2, 0) X(K2, 1) X(K2, 2)
 #define GB_PF_FOR_ALL(X)                                                                                                \
     GB_PF_FOR_CB(X, 2) GB_PF_FOR_CB(X, 4) GB_PF_FOR_CB(X, 6) GB_PF_FOR_CB(X, 8) GB_PF_FOR_CB(X, 10) GB_PF_FOR_CB(X, 12)  \
@@ -767,6 +842,36 @@ GB_EXPORT int gb_moe_pf_gateup(const void* xs0, const void* xs1, const void* tp0
         c.items = a.items;                                                                                              \
         c.nitems = a.nitems;                                                                                            \
         if (!rc) rc = launch_gateup<K2_, CB_, 1>(c, st);                                                                \
+        return rc;                                                                                                      \
+    }
+    GB_PF_FOR_ALL(GB_G)
+#undef GB_G
+    return (int)cudaErrorInvalidValue;
+}
+
+// One first linear with the clamped squared ReLU and FP8 epilogue (up_act_kernel; K = the input width, N = the expert width): xd = the second
+// linear's A fragments, as gb_moe_pf_gateup writes them. The split `sk` is gb_moe_default_plan's for mats = 1. clamp > 0.
+GB_EXPORT int gb_moe_pf_up_act(const void* xs, const void* tp, const void* items, const void* nitems, const void* svh_u, const void* suh_d,
+                               void* xd, int K, int N, int bits, int codebook, int sk, int wk, int cap, float clamp, void* stream) {
+    if (!gemm_args_ok(K, N, bits, codebook, sk, wk, cap) || !xs || !tp || !items || !nitems || !svh_u || !suh_d || !xd || !(clamp > 0.0f))
+        return (int)cudaErrorInvalidValue;
+    const UaArgs a{static_cast<const uint32_t*>(xs), static_cast<const uint64_t*>(tp), static_cast<const int4*>(items),
+                   static_cast<const int*>(nitems), static_cast<const half*>(svh_u), static_cast<const half*>(suh_d),
+                   static_cast<uint32_t*>(xd), K, N, sk, cap, clamp, 1.0f / clamp};
+    cudaStream_t st = gb_stream(stream);
+    int rc = 0;
+#define GB_G(K2_, CB_)                                                                                                  \
+    if (2 * bits == K2_ && codebook == CB_) {                                                                           \
+        UaArgs c = a;                                                                                                   \
+        c.items = a.items + 2 * cap;                                                                                    \
+        c.nitems = a.nitems + 2;                                                                                        \
+        rc = launch_up_act<K2_, CB_, 4>(c, st);                                                                         \
+        c.items = a.items + cap;                                                                                        \
+        c.nitems = a.nitems + 1;                                                                                        \
+        if (!rc) rc = launch_up_act<K2_, CB_, 2>(c, st);                                                                \
+        c.items = a.items;                                                                                              \
+        c.nitems = a.nitems;                                                                                            \
+        if (!rc) rc = launch_up_act<K2_, CB_, 1>(c, st);                                                                \
         return rc;                                                                                                      \
     }
     GB_PF_FOR_ALL(GB_G)

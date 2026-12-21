@@ -22,7 +22,7 @@ use gb_cuda::dsv4_mtp::{
 };
 use gb_cuda::dsv4_mtp_gpu::{
     hc_mixes_dev, hc_post_dev, hc_pre_dev, schedule_verify_len_dev, set_round_graphs_enabled, DsparkGpu, MtpStage, MtpStagePack,
-    MtpWalkSampling, RoutedExperts,
+    MtpWalkSampling, Mxfp4Experts, RoutedExperts,
 };
 use gb_cuda::exl3_linear::{Dtype, Exl3Dims, Exl3Weights};
 use gb_cuda::fp4_linear::{dequant_host, pack_f32, Mxfp4Weights};
@@ -450,6 +450,94 @@ fn the_mxfp4_gemm_matches_the_dequantised_weight() {
         let scale = want.iter().fold(0f32, |a, v| a.max(v.abs())) as f64;
         let e = got.iter().zip(&want).fold(0f64, |a, (x, y)| a.max((*x as f64 - *y as f64).abs())) / scale.max(1e-6);
         assert!(e < 1e-3, "m = {m}: max err / max|y| = {e:.3e}");
+    }
+}
+
+/// The grouped MXFP4 expert pair over slots with different owners: the E8M0 column scale a thread applies to a tile
+/// must be that tile's, and the same call must produce the same bits every time.
+///
+/// `fp4_gateup_k` / `fp4_down_k` keep the per-column scale in shared memory that warp 0 refills at the top of the next
+/// `kb` with no barrier before it, so a scale read left after the loop's trailing barrier can see the next tile's
+/// value. The device rows here are compared against an f64 matmul over the dequantised weights, and then 16 more runs
+/// are compared bit for bit against the first: a lost hoist shows up in both.
+#[test]
+fn the_fp4_expert_pair_uses_each_tiles_own_scale() {
+    let Some(st) = dev() else { return };
+    let mut r = Rng(17);
+    let (experts, dim, inter, slots) = (3usize, 256usize, 128usize, 6usize);
+    let w1 = fp4_w(experts * inter, dim, &mut r, -1.0, 1.0);
+    let w3 = fp4_w(experts * inter, dim, &mut r, -1.0, 1.0);
+    let w2 = fp4_w(experts * dim, inter, &mut r, -1.0, 1.0);
+    let mx = Mxfp4Experts::new(experts, dim, inter, (&w1.bytes, &w1.s), (&w3.bytes, &w3.s), (&w2.bytes, &w2.s)).expect("experts");
+    let off_host: Vec<i32> = vec![0, 2, 5, 6];
+    let offsets = DevBuf::from_slice(&off_host).expect("offsets");
+    let x: Vec<f32> = r.vec(slots * dim, -0.8, 0.8);
+    let xb: Vec<u16> = x.iter().map(|&v| f64_to_f16(v as f64)).collect();
+    let xv = DevBuf::from_slice(&xb).expect("x");
+    let wph: Vec<u16> = (0..slots).map(|_| f64_to_f16(0.7)).collect();
+    let wpack = DevBuf::from_slice(&wph).expect("wpack");
+    let mut act = DevBuf::zeroed(slots * inter * 2).expect("act");
+    let mut y = DevBuf::zeroed(slots * dim * 2).expect("y");
+    let mut ws = DevBuf::zeroed(1).expect("ws");
+    let limit = 6.0f32;
+
+    let run = |act: &mut DevBuf, y: &mut DevBuf, ws: &mut DevBuf| {
+        settle();
+        mx.gate_up(&xv, act, &offsets, &wpack, slots, limit, ws, &st).expect("gate_up");
+        mx.down(act, y, &offsets, slots, ws, &st).expect("down");
+        st.sync().expect("sync");
+        (act.to_vec::<u16>().expect("act d2h"), y.to_vec::<u16>().expect("y d2h"))
+    };
+    let (act_bits, y_bits) = run(&mut act, &mut y, &mut ws);
+
+    // swiglu(x . w1^T, x . w3^T) * wpack, in f64 over the dequantised weights.
+    let xf: Vec<f32> = xb.iter().map(|&h| f16_to_f64(h) as f32).collect();
+    let lim = limit as f64;
+    let mut act_want = vec![0f32; slots * inter];
+    for e in 0..experts {
+        for p in off_host[e] as usize..off_host[e + 1] as usize {
+            for c in 0..inter {
+                let (mut g, mut u) = (0f64, 0f64);
+                for i in 0..dim {
+                    let v = xf[p * dim + i] as f64;
+                    g += v * w1.deq[(e * inter + c) * dim + i] as f64;
+                    u += v * w3.deq[(e * inter + c) * dim + i] as f64;
+                }
+                let gc = g.min(lim);
+                let uc = u.max(-lim).min(lim);
+                let silu = gc / (1.0 + (-gc).exp());
+                act_want[p * inter + c] = (silu * uc * 0.7) as f32;
+            }
+        }
+    }
+    let act_got: Vec<f32> = act_bits.iter().map(|&h| f16_to_f64(h) as f32).collect();
+    let e = scaled_err(&act_got, &act_want);
+    println!("fp4 gateup err/scale {e:.3e}");
+    assert!(e < 2e-3, "fp4 gateup: err/scale {e:.3e}");
+
+    // The down projection over the same slots, from the f16 act the device produced.
+    let mut y_want = vec![0f32; slots * dim];
+    for e in 0..experts {
+        for p in off_host[e] as usize..off_host[e + 1] as usize {
+            for d in 0..dim {
+                let mut acc = 0f64;
+                for j in 0..inter {
+                    acc += act_got[p * inter + j] as f64 * w2.deq[(e * dim + d) * inter + j] as f64;
+                }
+                y_want[p * dim + d] = acc as f32;
+            }
+        }
+    }
+    let y_got: Vec<f32> = y_bits.iter().map(|&h| f16_to_f64(h) as f32).collect();
+    let e = scaled_err(&y_got, &y_want);
+    println!("fp4 down err/scale {e:.3e}");
+    assert!(e < 2e-3, "fp4 down: err/scale {e:.3e}");
+
+    // No tile's scale may come from its neighbour, and no run may differ from the first.
+    for rep in 0..16 {
+        let (a, yb) = run(&mut act, &mut y, &mut ws);
+        assert_eq!(a, act_bits, "gate_up repeat {rep} moved bits");
+        assert_eq!(yb, y_bits, "down repeat {rep} moved bits");
     }
 }
 

@@ -44,6 +44,7 @@ pub mod verify;
 pub mod vision;
 pub mod vision_math;
 pub mod vision_weights;
+pub mod vision_worker;
 pub mod weights;
 pub mod window_graph;
 pub mod wq;

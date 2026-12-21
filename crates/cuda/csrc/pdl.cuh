@@ -12,7 +12,9 @@
 //     launch only when the kernel does.
 //
 // The mask (env REXL3_GLM_PDL, read once; the test hook gb_pdl_set_mask): which kernel families are launched with the attribute.
-// Default 0 (every launch as before); qwen_flash_next/model.rs sets 7 for Qwen4-35B-A3B and leaves Flash-Next at 0.
+// Default 0 (every launch as before); qwen_flash_next/model.rs sets 7 for Qwen4-35B-A3B and leaves Flash-Next at 0. Bit 8 is the
+// DeepSeek-V4.1 chain (the routed-expert block, the fp8 small-M GEMMs, the woa decode projection), so the whole mask is 0..15 and
+// 15 is every family.
 #pragma once
 #include <cuda_runtime.h>
 #include <stdint.h>
@@ -22,7 +24,7 @@
 
 namespace gbp_pdl {
 
-enum : int { kExl3 = 1, kMhc = 2, kMoe = 4, kAll = 7 };
+enum : int { kExl3 = 1, kMhc = 2, kMoe = 4, kDsv4 = 8, kAll = 15 };
 
 inline int g_mask = -1;
 inline int mask() {

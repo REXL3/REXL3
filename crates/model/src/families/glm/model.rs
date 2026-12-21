@@ -15,7 +15,7 @@
 use super::alloc::{self, AllocPlan, MAX_CANDIDATES, PF_DENSE_ROWS, RING_LEN, TOKENIZER_VOCAB};
 use super::config::GlmConfig;
 use super::contract::PrefillContract;
-use super::device::{FfnDevice, GlmDevice, LayerDevice, MixerDevice};
+use super::device::{FfnDevice, GlmDevice, LayerDevice, MixerDevice, WqBDevice};
 use super::ops::{self, MixerKind, Mutant, Op, Site, SiteKind};
 use super::vision_serve::SpliceOp;
 use crate::error::ModelError;
@@ -29,7 +29,8 @@ use gb_cuda::mhc::{self, MhcCfg, MhcWork, Tune, Ty};
 use gb_cuda::mla::{self, LatentCache, MlaScratch, SparseSel};
 use gb_cuda::moe::{self, MoeScratch, OwnScratch, SharedScratch, SigmoidTable};
 use gb_cuda::moe_prefill::{PrefillScratch, SharedScratchBig};
-use gb_cuda::{dsa, glm_glue, glue, kda, DevBuf, Stream};
+use gb_cuda::rt::HostStage;
+use gb_cuda::{dsa, glm_glue, glue, kda, logprob, DevBuf, Stream};
 use std::collections::BTreeMap;
 
 pub mod dflash;
@@ -68,6 +69,8 @@ pub enum Head {
     AllRows,
     /// The logits of the last row only (the end of a prefill).
     LastRow,
+    /// Collapse and normalise every prefill row, but leave the LM head to the compact readout's 64-row tiles.
+    Readout,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -360,6 +363,23 @@ fn cu(b: &DevBuf) -> *const c_void {
 
 fn zeroed(bytes: usize) -> Result<DevBuf, ModelError> {
     Ok(DevBuf::zeroed(bytes)?)
+}
+
+/// The named reason a GLM build does not reduce prompt rows on its own device (`None`: it does); see
+/// [`GlmModel::row_records_refusal`]. Free of the model so a CPU test can cover every shape a build can have.
+pub fn row_records_refusal_for(tp: bool, lm_strips: bool) -> Option<String> {
+    if tp {
+        return Some(
+            "the GLM prompt_logprobs readout is not served on a tensor-parallel group: its rows are reduced on one node \
+             (a single-node build of the same pack serves it)"
+                .to_string(),
+        );
+    }
+    lm_strips.then(|| {
+        "the GLM prompt_logprobs readout is not served on a tokenizer-rendered (lm_strips) head: it reads the pack's own fp16 LM \
+         head"
+            .to_string()
+    })
 }
 
 impl GlmModel {
@@ -2302,6 +2322,9 @@ impl GlmModel {
                     *dump_head = true;
                 }
                 Op::LmHead => {
+                    if head == Head::Readout {
+                        continue;
+                    }
                     *dump_head = false;
                     let n = match head {
                         Head::AllRows => rows,
@@ -2322,6 +2345,7 @@ impl GlmModel {
                             }
                             1
                         }
+                        Head::Readout => unreachable!("a readout skips the executor's LM head"),
                         Head::None => return Err(ModelError::Config("the schedule has a head the call did not ask for".into())),
                     };
                     match tp.as_mut().filter(|t| t.split_bits() & tp::SPLIT_LM != 0) {
@@ -2394,6 +2418,104 @@ impl GlmModel {
         };
         let v = self.cfg.vocab;
         Ok(all[from * v..(from + n) * v].to_vec())
+    }
+
+    /// The first trait of this build that no real-pack readout has been recorded for (`None`: none). A routed-expert bank of mixed
+    /// widths (`FfnDevice::MoeSubbanks`) and an indexer `wq_b` stored as plain fp16 (`WqBDevice::F16`) are the two traits RED-SNOW-5.3-Flash
+    /// has and GLM-5.3-Flash does not. The readout's refusal is keyed on these, not on the pack name.
+    pub fn readout_untested_trait(&self) -> Option<&'static str> {
+        if self.dev.layers.iter().any(|l| matches!(l.ffn, FfnDevice::MoeSubbanks { .. })) {
+            return Some("mixed-width routed experts");
+        }
+        let fp16_wq_b = self.dev.layers.iter().any(|l| match &l.mixer {
+            MixerDevice::Mla(m) => matches!(m.indexer.wq_b, WqBDevice::F16 { .. }),
+            MixerDevice::Kda(_) => false,
+        });
+        fp16_wq_b.then_some("an fp16 indexer wq_b")
+    }
+
+    /// Whether this model can reduce prompt rows on its own device. A tensor-parallel vocabulary is gathered only by
+    /// the generation head, not by this readout, so the capability is refused before a score slot is reserved.
+    pub fn row_records_supported(&self) -> bool {
+        self.row_records_refusal().is_none()
+    }
+
+    /// Why this model cannot reduce prompt rows on its own device (`None`: it can), named so a refused build says which
+    /// shape refuses it instead of the family's generic "not supported by this model family". A tensor-parallel group
+    /// gathers its vocabulary only in the generation head, and a tokenizer-rendered (`lm_strips`) head is not the head
+    /// this readout reads, so both are refused by name.
+    pub fn row_records_refusal(&self) -> Option<String> {
+        row_records_refusal_for(self.tp.is_some(), self.cfg.lm_strips.is_some())
+    }
+
+    /// Prefill one chunk and append its compact prompt-log-probability records. The trunk runs once; its collapsed,
+    /// normalised rows stay in `s.hidden` while the ordinary fp16 LM head reads them in 64-row tiles. Row `i` predicts
+    /// `chosen[i]` (the next prompt token, or -1 on the prompt's last row). No draft head runs. Only when
+    /// `need_last_logits` is set does the final tile download and widen its last full-vocabulary row; intermediate
+    /// tiles return just their compact records.
+    pub fn prefill_readout(
+        &mut self,
+        slot: usize,
+        start: usize,
+        tokens: &[u32],
+        chosen: &[i32],
+        need_last_logits: bool,
+        out: &mut gb_engine::score::RowRecords,
+    ) -> Result<Vec<f32>, ModelError> {
+        const TILE: usize = 64;
+        const { assert!(logprob::MAX_TOP + 2 <= MAX_CANDIDATES) };
+        let (h, stride, valid, k) = (self.cfg.hidden, self.cfg.vocab, TOKENIZER_VOCAB, out.k);
+        if !self.row_records_supported() {
+            return Err(ModelError::Request("GLM prompt_logprobs is not built on a tensor-parallel group".into()));
+        }
+        if tokens.is_empty() || tokens.len() != chosen.len() || k == 0 || k > logprob::MAX_TOP || k > valid {
+            return Err(ModelError::Request(format!("a GLM readout of {} rows and top {k} of {valid}", tokens.len())));
+        }
+        let b = RowBatch::from_requests(&[gb_engine::RowRequest { slot, tokens: tokens.to_vec(), first_position: start as u64 }]);
+        self.forward(&b, Mode::Prefill, Head::Readout)?;
+        let (ids_at, norm_at) = (TILE * 4, TILE * logprob::MAX_TOP * 4);
+        let mut stage = HostStage::new();
+        let mut last_logits = Vec::new();
+        let mut at = 0;
+        while at < tokens.len() {
+            let n = (tokens.len() - at).min(TILE);
+            stage.upload(&mut self.s.topk_ids, &chosen[at..at + n], &self.stream)?;
+            let x = self.s.hidden.subview(at * h * 2, n * h * 2);
+            self.dev.lm_head.forward(&x, &mut self.s.logits, n, Dtype::F16, Dtype::F16, &mut self.s.ws, &self.stream)?;
+            // SAFETY: fp16 logits `[n, stride]`; chosen i32 `[n]` precedes top ids, norm f32 `[n, 2]` follows top values.
+            unsafe {
+                logprob::rows_f16(
+                    self.s.logits.ptr().cast_const(),
+                    n,
+                    stride,
+                    valid,
+                    k,
+                    self.s.topk_ids.ptr().cast_const(),
+                    self.s.topk_vals.ptr_at(norm_at),
+                    self.s.topk_ids.ptr_at(ids_at),
+                    self.s.topk_vals.ptr(),
+                    self.s.topk_ws.ptr(),
+                    self.s.topk_ws.bytes(),
+                    &self.stream,
+                )
+            }?;
+            stage.sync(&self.stream)?;
+            let (mut norm, mut ids, mut vals) = (vec![0f32; n * 2], vec![0i32; n * k], vec![0f32; n * k]);
+            self.s.topk_vals.download_range(norm_at, &mut norm)?;
+            self.s.topk_ids.download_range(ids_at, &mut ids)?;
+            self.s.topk_vals.download_range(0, &mut vals)?;
+            out.lse.extend(norm.chunks_exact(2).map(|p| p[0]));
+            out.chosen.extend(norm.chunks_exact(2).map(|p| p[1]));
+            out.top_ids.extend(ids.into_iter().map(|t| t as u32));
+            out.top_logits.extend(vals);
+            if need_last_logits && at + n == tokens.len() {
+                let mut raw = vec![0u16; stride];
+                self.s.logits.download_range((n - 1) * stride * 2, &mut raw)?;
+                last_logits = raw.into_iter().take(valid).map(|x| gb_exl3::f16::f16_to_f64(x) as f32).collect();
+            }
+            at += n;
+        }
+        Ok(last_logits)
     }
 
     /// Row `row` of the last window's logits (`window_candidates`), widened to f32 over the tokenizer's vocabulary: the values its top-k

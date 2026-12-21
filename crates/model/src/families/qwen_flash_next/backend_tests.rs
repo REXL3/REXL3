@@ -238,7 +238,14 @@ fn real_pack_off_grid_piece_equals_whole_bits() {
     assert_eq!(tokens.len(), 1024);
     let m = super::super::model::FlashNextModel::load(
         std::path::Path::new(&dir),
-        super::super::model::ModelOptions { slots: 1, kv_pages: 12, max_context: 2048, prefill_rows: 256, warm: false },
+        super::super::model::ModelOptions {
+            slots: 1,
+            kv_pages: 12,
+            max_context: 2048,
+            prefill_rows: 256,
+            warm: false,
+            kv_fmt: gb_cuda::qfn_kv::QfnKvFmt::Bf16,
+        },
     )
     .unwrap();
     let mut b = FlashNextBackend::new(m, 256, 0);
@@ -461,6 +468,8 @@ struct FakeDraft {
     asks: Vec<(usize, usize, bool)>,
     from: Vec<(usize, usize)>,
     rounds: usize,
+    /// Multimodal prefill chunks: `(first, rows, rope3 is Some, splices)`.
+    mm: Vec<(usize, usize, bool, usize)>,
 }
 impl FlashNextRuntime for FakeDraft {
     fn vocab_size(&self) -> usize {
@@ -474,6 +483,17 @@ impl FlashNextRuntime for FakeDraft {
     }
     fn end_slot(&mut self, _: usize) {}
     fn prefill_chunk(&mut self, _: &RowBatch, _: PrefillPath, want: Option<usize>) -> Result<Option<Candidates>, ModelError> {
+        Ok(want.map(|count| Candidates { rows: 1, count, ids: vec![7; count], vals: vec![1.0; count] }))
+    }
+    fn prefill_chunk_mm(
+        &mut self,
+        b: &RowBatch,
+        _: PrefillPath,
+        want: Option<usize>,
+        rope3: Option<&[i32]>,
+        splices: &[ImageSplice<'_>],
+    ) -> Result<Option<Candidates>, ModelError> {
+        self.mm.push((b.positions[0] as usize, b.rows, rope3.is_some(), splices.len()));
         Ok(want.map(|count| Candidates { rows: 1, count, ids: vec![7; count], vals: vec![1.0; count] }))
     }
     fn mtp_after_prefill(&mut self, _: usize, _: usize, _: &[u32], _: Option<u32>, _: PrefillPath) -> Result<(), ModelError> {
@@ -564,6 +584,35 @@ fn every_prefill_slice_tells_the_draft_where_its_context_starts() {
     assert_eq!(b.m.from, vec![(1, 5000 - 2048); 5]);
     b.prefill_piece(0, 0, &vec![3u32; 100], 100, 1);
     assert_eq!(*b.m.from.last().unwrap(), (0, 0));
+}
+
+/// L1 (reviewer's DFlash2-with-images question): an image prompt is a multimodal prefill, and the draft is left enabled — every
+/// slice still tells it where its context starts and the chunk that carries the image reaches the runtime with its `rope3` and
+/// splice. That is intentional rather than refused: the DFlash2 draft is a separate small model with its own cache-index rope
+/// (it never sees `rope_pos`), so its block is drafted in a frame that can differ from the trunk's M-RoPE after an image. Every
+/// proposal is verified by the trunk (the same greedy/lossless acceptance a text round uses), so a frame mismatch can only lower
+/// acceptance, never change an emitted token. Refusing the draft on image prompts would only cost speed.
+#[test]
+fn image_prompts_keep_the_dflash2_draft_and_pass_it_the_multimodal_chunks() {
+    use gb_engine::ImageSpan;
+    use std::sync::Arc;
+    let mut b = FlashNextBackend::with_runtime(FakeDraft::default(), 4, 0, true);
+    let mut prompt = vec![1u32, 2];
+    prompt.extend(std::iter::repeat_n(9u32, 4));
+    prompt.extend([3u32, 4, 5, 6]);
+    let spans = [ImageSpan { start: 2, tokens: 4, merged: (2, 2), features: Arc::new(1u32), key: 1 }];
+    let mut done = 0;
+    while done < prompt.len() {
+        done = b.prefill_slice(0, &prompt, &spans, done, 1).done;
+    }
+    assert!(b.take_error().is_none());
+    // the draft's context was placed before each slice (never disabled), and the image chunk reached the multimodal path
+    assert_eq!(b.m.from.first(), Some(&(0, 0)), "the draft's context starts with the prompt");
+    assert!(
+        b.m.mm.iter().any(|&(_, _, rope3, splices)| rope3 && splices == 1),
+        "the image chunk ran with rope3 and its splice: {:?}",
+        b.m.mm
+    );
 }
 
 /// A runtime that reads the records of a chunk out: each row's record carries the chosen id it was handed, so the test sees

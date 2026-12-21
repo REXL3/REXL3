@@ -133,6 +133,19 @@ pub fn planning_free_exact(cuda_free: u64, host: Option<&MemInfo>) -> u64 {
     }
 }
 
+/// The device-aware form of [`planning_free_exact`]: the exact bytes, no [`PLAN_QUANTUM`] rounding. Integrated (the GB10): the
+/// host's MemAvailable to the byte, byte-identical to [`planning_free_exact`]. Discrete (a card with its own VRAM, e.g. the RTX
+/// PRO 6000): the smaller of the device's free bytes and MemAvailable, exact, because `cudaMalloc` is bounded by the VRAM and
+/// cannot reclaim the host's page cache (see [`planning_free_on`]). A family on a discrete device must plan with this, not
+/// with [`planning_free_exact`], which ignores the device's own free bytes.
+pub fn planning_free_exact_on(cuda_free: u64, host: Option<&MemInfo>, integrated: bool) -> u64 {
+    match (host, integrated) {
+        (Some(h), true) => h.available,
+        (Some(h), false) => h.available.min(cuda_free),
+        (None, _) => cuda_free,
+    }
+}
+
 fn gib(b: u64) -> f64 {
     b as f64 / (1u64 << 30) as f64
 }
@@ -313,6 +326,22 @@ mod tests {
 
     /// anonymized host-c after 83 GiB of buffered reads (2026-10-03): the device sees 30 GiB free, the kernel 113.6 GiB available.
     const DIRTY: &str = "MemTotal:       127600812 kB\nMemFree:        31498240 kB\nMemAvailable:  119132160 kB\nBuffers:          580808 kB\nCached:         86212608 kB\nSwapCached:            0 kB\n";
+
+    #[test]
+    fn planning_free_exact_on_binds_the_discrete_device_to_its_vram() {
+        let host = MemInfo { available: 90 * GIB + 123, ..Default::default() };
+        let vram = 40 * GIB + 7;
+        // integrated: the host's MemAvailable to the byte, whatever the device says (byte-identical to planning_free_exact)
+        assert_eq!(planning_free_exact_on(vram, Some(&host), true), host.available);
+        assert_eq!(planning_free_exact_on(vram, Some(&host), true), planning_free_exact(vram, Some(&host)));
+        // discrete: the smaller of VRAM and MemAvailable, exact (no quantum rounding)
+        assert_eq!(planning_free_exact_on(vram, Some(&host), false), vram);
+        let small_host = MemInfo { available: 3 * GIB + 999, ..Default::default() };
+        assert_eq!(planning_free_exact_on(vram, Some(&small_host), false), small_host.available);
+        // no host reading: the device's own figure
+        assert_eq!(planning_free_exact_on(vram, None, false), vram);
+        assert_eq!(planning_free_exact_on(vram, None, true), vram);
+    }
 
     #[test]
     fn meminfo_is_read_in_bytes_by_exact_key() {

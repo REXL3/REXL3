@@ -32,16 +32,26 @@
 //! speed, never in bytes.
 use crate::RowOutput;
 use gb_sampling::penalty::{cut_is_exact, needed, penalised, Penalties};
+use gb_sampling::uncapped::{certify, choose_full, Certificate};
 use gb_sampling::{try_choose, try_top_candidates, Sampling, SamplingError};
 use std::collections::{HashMap, HashSet};
 
-/// How often the penalties ran, and how often the candidates were not enough ([`crate::Engine::penalty_stats`]).
+/// How often the penalties and the uncapped sampler ran, and how often the candidates were not enough
+/// ([`crate::Engine::penalty_stats`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PenaltyStats {
     /// Penalised rows sampled.
     pub rows: u64,
     /// Of those, the rows the cut certificate could not prove exact: recomputed from the full logits row.
     pub fallbacks: u64,
+    /// Rows of uncapped requests (no `top_k` cutoff, [`crate::Engine::submit_deferred_with_rules`]) sampled.
+    pub uncapped_rows: u64,
+    /// Of those, the rows the candidates answered exactly with more tokens kept than the capped `top_k` keeps (the reply differs
+    /// from the capped one there).
+    pub uncapped_widened: u64,
+    /// Of those, the rows read back in full (`gb_sampling::uncapped::Certificate::ReadFull`): every row of a request with neither min_p
+    /// nor top_p, and the rows whose min_p floor reaches past the candidates.
+    pub uncapped_full_reads: u64,
 }
 
 /// Why a penalised row could not be sampled.
@@ -54,9 +64,13 @@ pub enum PenaltyFailure {
     Constraint(crate::constraint::ConstraintError),
 }
 
-/// One request's penalties and the history they read.
+/// One request's penalties and the history they read, and whether it samples with no `top_k` cutoff (`uncapped`).
 pub struct PenaltyRule {
     p: Penalties,
+    /// `p` changes nothing: only the uncapped sampler runs.
+    neutral: bool,
+    /// Sample with no `top_k` cutoff, exactly (`gb_sampling::uncapped`).
+    uncapped: bool,
     /// The prompt's distinct ids (the repetition scope's prompt half); empty without a repetition penalty.
     prompt: HashSet<u32>,
     /// How often each id was generated (committed).
@@ -66,8 +80,15 @@ pub struct PenaltyRule {
 impl PenaltyRule {
     /// The rule at the start of a reply to `prompt`. `p` is not neutral and passed `Penalties::validate`.
     pub fn new(p: Penalties, prompt: &[u32]) -> Self {
+        Self::with_uncapped(Some(p), false, prompt)
+    }
+
+    /// The rule of a request with penalties `p` (`None`: neutral) that samples with no `top_k` cutoff when `uncapped`. At least one of
+    /// the two is set; `uncapped` only when `gb_sampling::uncapped::applies` to the request's sampling and it has no token constraint.
+    pub fn with_uncapped(p: Option<Penalties>, uncapped: bool, prompt: &[u32]) -> Self {
+        let p = p.unwrap_or_default();
         let prompt = if p.repetition != 1.0 { prompt.iter().copied().collect() } else { HashSet::new() };
-        Self { p, prompt, counts: HashMap::new() }
+        Self { neutral: p.is_neutral(), p, uncapped, prompt, counts: HashMap::new() }
     }
 
     /// `token` was committed to the reply.
@@ -99,9 +120,67 @@ impl PenaltyRule {
         full: impl FnOnce() -> crate::FullRow,
         stats: &mut PenaltyStats,
     ) -> Result<u32, PenaltyFailure> {
+        if self.uncapped && sampling.temperature > 0.0 {
+            return self.choose_uncapped(path, row, own, vocab, position, sampling, full, stats);
+        }
         let n = own.min(row.ids.len()).min(row.values.len());
+        stats.rows += 1;
         let (ids, values) = self.ranked(path, row, n, vocab, Some(needed(sampling, n)), full, stats)?;
         try_choose(&values, &ids, position, sampling).map_err(PenaltyFailure::Sampling)
+    }
+
+    /// [`PenaltyRule::choose`] with no `top_k` cutoff: the token `gb_sampling::uncapped::reference` gives on the whole (penalised) row.
+    /// The candidates answer when `gb_sampling::uncapped::certify` proves they hold every kept token (min_p's floor is above everything
+    /// outside them); otherwise the full row is read back and sampled. With `top_p` on and the floor inside the candidates the row keeps
+    /// the capped behaviour ([`Certificate::Capped`]).
+    #[allow(clippy::too_many_arguments)]
+    fn choose_uncapped(
+        &self,
+        path: &[u32],
+        row: &RowOutput,
+        own: usize,
+        vocab: usize,
+        position: u64,
+        sampling: &Sampling,
+        full: impl FnOnce() -> crate::FullRow,
+        stats: &mut PenaltyStats,
+    ) -> Result<u32, PenaltyFailure> {
+        let n = own.min(row.ids.len()).min(row.values.len());
+        let (ids, raw) = (&row.ids[..n], &row.values[..n]);
+        if raw.iter().any(|v| v.is_nan()) {
+            return Err(PenaltyFailure::Sampling(SamplingError::NanLogit));
+        }
+        stats.uncapped_rows += 1;
+        if !self.neutral {
+            stats.rows += 1;
+        }
+        let adjusted: Vec<f32> =
+            if self.neutral { raw.to_vec() } else { ids.iter().zip(raw).map(|(&id, &v)| self.adjust(path, id, v)).collect() };
+        // every token outside the cut has a raw value at most the cut's smallest; penalties that only lower keep it there, and the cut's
+        // best adjusted token is the row's best when `cut_is_exact` proves its top 1
+        let outside_max = raw.iter().copied().fold(f32::INFINITY, f32::min);
+        let max_certified = self.neutral || (self.p.lowers_only() && cut_is_exact(raw, &adjusted, ids, 1, vocab));
+        match certify(&adjusted, ids, outside_max, max_certified, sampling, vocab).map_err(PenaltyFailure::Sampling)? {
+            Certificate::Exact { widened } => {
+                if widened {
+                    stats.uncapped_widened += 1;
+                }
+                try_choose(&adjusted, ids, position, &Sampling { top_k: 0, ..*sampling }).map_err(PenaltyFailure::Sampling)
+            }
+            Certificate::Capped if self.neutral => try_choose(raw, ids, position, sampling).map_err(PenaltyFailure::Sampling),
+            Certificate::Capped => {
+                let (ids, values) = self.ranked(path, row, n, vocab, Some(needed(sampling, n)), full, stats)?;
+                try_choose(&values, &ids, position, sampling).map_err(PenaltyFailure::Sampling)
+            }
+            Certificate::ReadFull => {
+                stats.uncapped_full_reads += 1;
+                if !self.neutral {
+                    stats.fallbacks += 1;
+                }
+                let logits = self.full_logits(path, ids, raw, vocab, full)?;
+                choose_full(&logits, position, sampling).map_err(PenaltyFailure::Sampling)
+            }
+        }
     }
 
     /// [`PenaltyRule::choose`] for a request that also carries a token constraint: the constraint judges the `own` most likely tokens of
@@ -122,6 +201,7 @@ impl PenaltyRule {
         stats: &mut PenaltyStats,
     ) -> Result<u32, PenaltyFailure> {
         let n = own.min(row.ids.len()).min(row.values.len());
+        stats.rows += 1;
         let (ids, values) = self.ranked(path, row, n, vocab, None, full, stats)?;
         let ranked = RowOutput { ids, values };
         crate::constraint::choose(rule, path, &ranked, n, position, sampling).map_err(PenaltyFailure::Constraint)
@@ -144,7 +224,6 @@ impl PenaltyRule {
         if raw.iter().any(|v| v.is_nan()) {
             return Err(PenaltyFailure::Sampling(SamplingError::NanLogit));
         }
-        stats.rows += 1;
         let adjusted: Vec<f32> = ids.iter().zip(raw).map(|(&id, &v)| self.adjust(path, id, v)).collect();
         if let Some(k) = certify {
             if self.p.lowers_only() && cut_is_exact(raw, &adjusted, ids, k, vocab) {
@@ -152,6 +231,20 @@ impl PenaltyRule {
             }
         }
         stats.fallbacks += 1;
+        let logits = self.full_logits(path, ids, raw, vocab, full)?;
+        try_top_candidates(&logits, n).map_err(PenaltyFailure::Sampling)
+    }
+
+    /// The row's full logits (read with `full`) after the penalties, checked against the candidates `ids`/`raw` it must have been cut
+    /// from.
+    fn full_logits(
+        &self,
+        path: &[u32],
+        ids: &[u32],
+        raw: &[f32],
+        vocab: usize,
+        full: impl FnOnce() -> crate::FullRow,
+    ) -> Result<Vec<f32>, PenaltyFailure> {
         let mut logits = match full() {
             crate::FullRow::Row(v) => v,
             crate::FullRow::Unsupported(why) => {
@@ -170,6 +263,9 @@ impl PenaltyRule {
         {
             return Err(PenaltyFailure::Fallback(format!("the full logits row disagrees with the candidates at token {id}")));
         }
+        if self.neutral {
+            return Ok(logits);
+        }
         // only listed, prompt and generated ids can change: adjust those (ids outside the vocabulary, such as image placeholders, never
         // are candidates)
         let mut touched: HashSet<u32> = self.p.logit_bias.iter().map(|&(id, _)| id).collect();
@@ -181,7 +277,7 @@ impl PenaltyRule {
                 *v = self.adjust(path, id, *v);
             }
         }
-        try_top_candidates(&logits, n).map_err(PenaltyFailure::Sampling)
+        Ok(logits)
     }
 }
 
@@ -242,7 +338,7 @@ mod tests {
             assert_eq!(got, try_choose(&oval, &oid, pos, &s).unwrap(), "position {pos}");
             assert!(!row.ids.contains(&got), "the answer comes from outside the cut");
         }
-        assert_eq!(stats, PenaltyStats { rows: 32, fallbacks: 32 });
+        assert_eq!(stats, PenaltyStats { rows: 32, fallbacks: 32, ..Default::default() });
         // no full row: the sequence fails, it never re-ranks the cut
         let e = r.choose(&[], &row, 64, vocab, 0, &s, || crate::FullRow::Unsupported("test"), &mut stats).unwrap_err();
         assert!(matches!(e, PenaltyFailure::Fallback(_)));
@@ -264,7 +360,7 @@ mod tests {
         let s = Sampling { seed: 1, temperature: 0.7, top_k: 4, top_p: 1.0, min_p: 0.0 };
         let mut stats = PenaltyStats::default();
         r.choose(&[3], &row, 64, vocab, 9, &s, || panic!("read the full row"), &mut stats).unwrap();
-        assert_eq!(stats, PenaltyStats { rows: 1, fallbacks: 0 });
+        assert_eq!(stats, PenaltyStats { rows: 1, fallbacks: 0, ..Default::default() });
     }
 
     /// The row is cut to the request's own count before anything else: a wider batch never changes the answer.

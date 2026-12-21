@@ -25,6 +25,8 @@ minijinja = { version = "3", features = ["builtins", "json", "serde", "multi_tem
 minijinja-contrib = { version = "3", features = ["pycompat"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+# the Unicode class tables of the tekken split pattern (`tekken.rs`): the version `regex` already brings
+regex-syntax = "0.8.11"
 llguidance = { version = "=1.9.1", default-features = false, features = ["lark"] }
 tokenizers = { version = "0.23.2", default-features = false, features = ["onig"] }
 tokio = { version = "1.53.1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "net"] }

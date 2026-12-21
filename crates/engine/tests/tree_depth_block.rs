@@ -263,7 +263,7 @@ fn the_adaptive_block_grows_the_ask_to_fifteen_on_a_stream_that_keeps_levels() {
     assert!(seen.max_ask <= 15, "the ask passed the kernels' 15 levels: {}", seen.max_ask);
 }
 
-/// Past `DEEP_BLOCK_STREAMS` streams the block drops back to the trained 8: the ask never grows past 7 levels.
+/// Past `DEEP_BLOCK_STREAMS` streams the block drops back to `MIN_DRAFT_BLOCK` (4): the ask never grows past 7 levels.
 #[test]
 fn the_adaptive_block_stays_at_the_trained_eight_past_four_streams() {
     for streams in [5usize, 8] {
@@ -276,7 +276,7 @@ fn the_adaptive_block_stays_at_the_trained_eight_past_four_streams() {
         assert!(seen.windows > 0);
         assert!(
             seen.max_ask_wide <= 7,
-            "{streams} streams: the ask reached {} levels while the round drafted more than four streams; the block is then the trained 8",
+            "{streams} streams: the ask reached {} levels while the round drafted more than four streams; the block is then the 4-row floor",
             seen.max_ask_wide
         );
     }
@@ -339,13 +339,15 @@ fn limit_depth_with_at_fifteen_keeps_the_three_vectors_in_step() {
 }
 
 /// `gb_sched::adaptive_block` is the re-expressed rule: next block = deepest kept + 2, or + 5 when the last level was kept;
-/// floor the trained 8, cap 16, and back at 8 past four streams (the group limit of a 16-row block).
+/// floor `MIN_DRAFT_BLOCK` (4, the low-acceptance block), cap 16, and back at the floor past four streams (the group limit
+/// of a 16-row block).
 #[test]
 fn adaptive_block_is_kept_plus_two_or_five_with_floors_caps_and_the_group_limit() {
     use gb_sched::{adaptive_block, MAX_DRAFT_BLOCK, MIN_DRAFT_BLOCK};
-    // a stream that kept nothing (or has no history) starts at the trained block
+    // a stream that kept nothing (or has no history) starts at the floor
     assert_eq!(adaptive_block(0, false, 1), MIN_DRAFT_BLOCK);
-    assert_eq!(adaptive_block(3, false, 1), MIN_DRAFT_BLOCK);
+    // kept + 2 is already past the floor at a 3-deep round: the block follows the stream, not the trained default
+    assert_eq!(adaptive_block(3, false, 1), 5);
     // kept + 2
     assert_eq!(adaptive_block(6, false, 1), 8);
     assert_eq!(adaptive_block(9, false, 2), 11);
@@ -356,7 +358,7 @@ fn adaptive_block_is_kept_plus_two_or_five_with_floors_caps_and_the_group_limit(
     // the kernels' cap
     assert_eq!(adaptive_block(14, false, 1), MAX_DRAFT_BLOCK);
     assert_eq!(adaptive_block(15, true, 1), MAX_DRAFT_BLOCK);
-    // past four streams the block is the trained 8 whatever the stream kept
+    // past four streams the block is the floor whatever the stream kept
     for kept in [0usize, 7, 12, 15] {
         assert_eq!(adaptive_block(kept, true, 5), MIN_DRAFT_BLOCK, "kept {kept} at 5 streams");
         assert_eq!(adaptive_block(kept, false, 8), MIN_DRAFT_BLOCK, "kept {kept} at 8 streams");

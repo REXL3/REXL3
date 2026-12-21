@@ -1,5 +1,6 @@
 // FP8 E4M3 block-scaled linear: y[m, n] = sum_k x[m, k] * W[n, k] * scale[n / 32][k / 32], fp32 accumulate, fp16 out.
 #include "common.cuh"
+#include "pdl.cuh"
 #include <cuda_fp8.h>
 #include <stdlib.h>
 
@@ -275,6 +276,12 @@ __device__ __forceinline__ void cp_async_wait_fp8() {
     asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
 }
 
+// Programmatic dependent launch: the trunk fires these small-M GEMMs back to back (q_a, kv_a, wkv, w1+w3, w2 ...),
+// so letting each grid's CTAs be scheduled while the previous one drains is a straight launch-latency cut. The
+// wait is before the first load (correctness: predecessor's stores visible) and the trigger after this kernel's
+// own last store, so no reader can observe a partial output.
+inline bool pdl_fp8() { return gbp_pdl::on(gbp_pdl::kDsv4) || gbp_pdl::on(gbp_pdl::kMoe); }
+
 template <int ROWS, int WARPS, int CPW, int X_DTYPE, int Y_DTYPE = 0>
 __device__ __forceinline__ void fp8_gemm_sk_cta(const void* __restrict__ x,
                                                 const uint8_t* __restrict__ w,
@@ -284,6 +291,7 @@ __device__ __forceinline__ void fp8_gemm_sk_cta(const void* __restrict__ x,
                                                 int k,
                                                 int n,
                                                 int bx) {
+    gbp_pdl::pdl_wait();
     constexpr int BLOCK_COLS = WARPS * CPW;
     constexpr int THREADS = WARPS * 32;
     constexpr bool PIPE = (ROWS <= 4); // rows>=5 double-buffer the x chunk in registers, no spill
@@ -398,6 +406,7 @@ __device__ __forceinline__ void fp8_gemm_sk_cta(const void* __restrict__ x,
             }
         }
     }
+    gbp_pdl::pdl_trigger();  // every output stored: the next grid's CTAs may be scheduled now
 }
 
 template <int ROWS, int WARPS, int CPW, int X_DTYPE, int Y_DTYPE = 0>
@@ -696,9 +705,11 @@ inline void launch_fp8_rows(const void* x, const uint8_t* w, const uint8_t* s, v
         // fp8_gemm_sk_cta). 4 columns per CTA: the grid is >= 256 CTAs on every live decode shape — the
         // smallest live n (512, wkv) only appears inside the pair launch, where nb1+nb2 >= 448. Rows<=4
         // double-buffer the K chunks in registers; rows>=5 keep the classic in-loop loads (no spill).
+        // PDL: back-to-back launches in the trunk overlap with the predecessor's drain.
         constexpr int WARPS = 2, CPW = 2;
         const int bcols = WARPS * CPW;
-        fp8_gemm_sk_kernel<ROWS, WARPS, CPW, X_DTYPE, Y_DTYPE><<<dim3((n + bcols - 1) / bcols, rtiles), WARPS * 32, 0, st>>>(x, w, s, out, m, k, n);
+        gbp_pdl::launch_pdl(pdl_fp8(), fp8_gemm_sk_kernel<ROWS, WARPS, CPW, X_DTYPE, Y_DTYPE>,
+                            dim3((n + bcols - 1) / bcols, rtiles), dim3(WARPS * 32), 0, st, x, w, s, out, m, k, n);
         return;
     }
     if (n <= 1280) {
@@ -931,12 +942,14 @@ inline void launch_fp8_pair_rows(const void* x,
     if (ROWS <= 8) {
         // Production decode path (pair): same pipelined small-M kernel, one grid over both matrices. 4
         // columns per CTA; nb1+nb2 >= 256 on every live pair (wq_a+wkv: 448, w1+w3: 1152).
+        // PDL: back-to-back launches in the trunk overlap with the predecessor's drain.
         constexpr int WARPS = 2, CPW = 2;
         const int bcols = WARPS * CPW;
         const int nb1 = (n1 + bcols - 1) / bcols;
         const int nb2 = (n2 + bcols - 1) / bcols;
-        fp8_gemm_pair_sk_kernel<ROWS, WARPS, CPW, X_DTYPE, Y_DTYPE><<<dim3(nb1 + nb2, rtiles), WARPS * 32, 0, st>>>(
-            x, w1, s1, y1, n1, w2, s2, y2, n2, m, k, nb1);
+        gbp_pdl::launch_pdl(pdl_fp8(), fp8_gemm_pair_sk_kernel<ROWS, WARPS, CPW, X_DTYPE, Y_DTYPE>,
+                            dim3(nb1 + nb2, rtiles), dim3(WARPS * 32), 0, st, x, w1, s1, y1, n1, w2, s2, y2, n2, m, k,
+                            nb1);
         return;
     }
     const int max_n = (n1 > n2) ? n1 : n2;

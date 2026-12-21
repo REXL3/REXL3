@@ -96,6 +96,7 @@ mod ffi {
             w_uk: *const c_void,
             q_lat: *mut c_void,
             rows: i32,
+            heads: i32,
             stream: *mut c_void,
         ) -> i32;
         #[allow(clippy::too_many_arguments)]
@@ -112,11 +113,15 @@ mod ffi {
             max_blocks: i32,
             row_slot: *const i32,
             row_pos: *const i32,
+            row_cos: *const f32,
+            row_sin: *const f32,
+            row_stride: i32,
             w_uk: *const c_void,
             q_lat: *mut c_void,
             cache: *mut c_void,
             q_rot: *mut c_void,
             rows: i32,
+            heads: i32,
             stream: *mut c_void,
         ) -> i32;
         #[allow(clippy::too_many_arguments)]
@@ -131,6 +136,7 @@ mod ffi {
             out: *mut c_void,
             rows: i32,
             pair: i32,
+            heads: i32,
             stream: *mut c_void,
         ) -> i32;
         #[allow(clippy::too_many_arguments)]
@@ -146,6 +152,7 @@ mod ffi {
             rows: i32,
             ws: *mut c_void,
             ws_bytes: usize,
+            heads: i32,
             stream: *mut c_void,
         ) -> i32;
         /// Test-only: the pre-fusion two-launch split+combine sequence (the A/B bit test pins the fused
@@ -162,6 +169,7 @@ mod ffi {
             rows: i32,
             ws: *mut c_void,
             ws_bytes: usize,
+            heads: i32,
             stream: *mut c_void,
         ) -> i32;
         pub fn gb_ling_mla_expand_tc(
@@ -169,6 +177,7 @@ mod ffi {
             w_uvt: *const c_void,
             out: *mut c_void,
             rows: i32,
+            heads: i32,
             stream: *mut c_void,
         ) -> i32;
         pub fn gb_ling_mla_expand_gate_tc(
@@ -180,6 +189,8 @@ mod ffi {
             rows: i32,
             dense_suh: *const c_void,
             dense_xh: *mut c_void,
+            heads: i32,
+            hidden: i32,
             stream: *mut c_void,
         ) -> i32;
     }
@@ -198,10 +209,12 @@ fn check_bf16(w: &MlaGatedWeights) {
 /// heads, same layouts as [`crate::mla_gated::q_prep`]'s absorb half. bf16 only.
 pub fn absorb(q: &DevBuf, w: &MlaGatedWeights, q_lat: &mut DevBuf, n_rows: usize, stream: &Stream) -> Result<(), CudaError> {
     check_bf16(w);
-    let qs = mla_gated::N_HEADS * mla_gated::QK_HEAD_DIM;
+    let qs = w.heads * mla_gated::QK_HEAD_DIM;
     assert!(q.bytes() >= n_rows * qs * 2, "q rows must hold 64 x 192 bf16");
-    assert!(q_lat.bytes() >= n_rows * mla_gated::N_HEADS * mla_gated::LATENT_DIM * 2);
-    let rc = unsafe { ffi::gb_ling_mla_absorb_tc(q.ptr(), qs as i64, w.uk.ptr(), q_lat.ptr(), n_rows as i32, stream.raw()) };
+    assert!(q_lat.bytes() >= n_rows * w.heads * mla_gated::LATENT_DIM * 2);
+    let rc = unsafe {
+        ffi::gb_ling_mla_absorb_tc(q.ptr(), qs as i64, w.uk.ptr(), q_lat.ptr(), n_rows as i32, w.heads as i32, stream.raw())
+    };
     CudaError::check(rc)
 }
 
@@ -209,6 +222,7 @@ pub fn absorb(q: &DevBuf, w: &MlaGatedWeights, q_lat: &mut DevBuf, n_rows: usize
 /// (RMSNorm + rope of the latent into the cache), [`absorb`] (q_nope @ W_UK on tensor cores) and
 /// [`crate::mla_gated::q_rope_only`] (the rope half of q_prep). Bit-identical per output to the three
 /// separate launches (`gb_ling_mla_prep_absorb_rope_tc` runs the exact unfused kernel bodies on one grid).
+/// [`mla_prep_absorb_rope_rope`] with the 1-D table at each row's position.
 #[allow(clippy::too_many_arguments)]
 pub fn mla_prep_absorb_rope(
     q: &DevBuf,
@@ -225,16 +239,39 @@ pub fn mla_prep_absorb_rope(
     n_rows: usize,
     stream: &Stream,
 ) -> Result<(), CudaError> {
+    mla_prep_absorb_rope_rope(q, kv, norm_w, cos, sin, None, rows, table, cache, w, q_lat, q_rot, n_rows, stream)
+}
+
+/// [`mla_prep_absorb_rope`] with the rope angles from `rope` (3-D M-RoPE: each row's own row of the tables) or, when `None`, from the
+/// 1-D table at each row's position.
+#[allow(clippy::too_many_arguments)]
+pub fn mla_prep_absorb_rope_rope(
+    q: &DevBuf,
+    kv: &DevBuf,
+    norm_w: &DevBuf,
+    cos: &DevBuf,
+    sin: &DevBuf,
+    rope: Option<mla_gated::RowRope<'_>>,
+    rows: &RowIndex,
+    table: &BlockTable,
+    cache: &mut MlaGatedCache,
+    w: &MlaGatedWeights,
+    q_lat: &mut DevBuf,
+    q_rot: &mut DevBuf,
+    n_rows: usize,
+    stream: &Stream,
+) -> Result<(), CudaError> {
     check_bf16(w);
     assert_eq!(cache.dtype, Dtype::BF16, "the fused prep/absorb/rope is bf16 only");
     assert!(n_rows <= rows.rows);
-    let qs = mla_gated::N_HEADS * mla_gated::QK_HEAD_DIM;
+    let qs = w.heads * mla_gated::QK_HEAD_DIM;
     assert!(q.bytes() >= n_rows * qs * 2, "q rows must hold 64 x 192 bf16");
     assert!(kv.bytes() >= n_rows * mla_gated::KV_A_STRIDE * 2, "kv rows must hold the padded 640 stride");
     assert!(norm_w.bytes() >= mla_gated::LATENT_DIM * 2);
     assert!(cos.bytes() >= 32 * 4 && sin.bytes() >= 32 * 4);
-    assert!(q_lat.bytes() >= n_rows * mla_gated::N_HEADS * mla_gated::LATENT_DIM * 2);
-    assert!(q_rot.bytes() >= n_rows * mla_gated::N_HEADS * mla_gated::ROPE_DIM * 2);
+    assert!(q_lat.bytes() >= n_rows * w.heads * mla_gated::LATENT_DIM * 2);
+    assert!(q_rot.bytes() >= n_rows * w.heads * mla_gated::ROPE_DIM * 2);
+    let (row_cos, row_sin, row_stride) = mla_gated::row_tables(rope, n_rows);
     let rc = unsafe {
         ffi::gb_ling_mla_prep_absorb_rope_tc(
             q.ptr(),
@@ -249,11 +286,15 @@ pub fn mla_prep_absorb_rope(
             table.max_blocks as i32,
             rows.slot.ptr() as *const i32,
             rows.pos.ptr() as *const i32,
+            row_cos,
+            row_sin,
+            row_stride,
             w.uk.ptr(),
             q_lat.ptr(),
             cache.buf.ptr(),
             q_rot.ptr(),
             n_rows as i32,
+            w.heads as i32,
             stream.raw(),
         )
     };
@@ -275,9 +316,10 @@ pub fn attend(
     o_lat: &mut DevBuf,
     n_rows: usize,
     pair: bool,
+    heads: usize,
     stream: &Stream,
 ) -> Result<(), CudaError> {
-    attend_from(q_lat, q_rot, cache, table, 0, rows, o_lat, n_rows, pair, stream)
+    attend_from(q_lat, q_rot, cache, table, 0, rows, o_lat, n_rows, pair, heads, stream)
 }
 
 /// [`attend`] over a window of each slot's pages (see [`mla_gated::attend_from`]): logical page `j` is the slot's page
@@ -293,14 +335,15 @@ pub fn attend_from(
     o_lat: &mut DevBuf,
     n_rows: usize,
     pair: bool,
+    heads: usize,
     stream: &Stream,
 ) -> Result<(), CudaError> {
     assert!(first_block < table.max_blocks.max(1), "window starts at block {first_block} of {}", table.max_blocks);
     assert_eq!(cache.dtype, Dtype::BF16, "the LP2 attention is bf16 only");
     assert!(n_rows <= rows.rows);
-    let row_bytes = mla_gated::N_HEADS * mla_gated::LATENT_DIM * 2;
+    let row_bytes = heads * mla_gated::LATENT_DIM * 2;
     assert!(q_lat.bytes() >= n_rows * row_bytes && o_lat.bytes() >= n_rows * row_bytes);
-    assert!(q_rot.bytes() >= n_rows * mla_gated::N_HEADS * mla_gated::ROPE_DIM * 2);
+    assert!(q_rot.bytes() >= n_rows * heads * mla_gated::ROPE_DIM * 2);
     let rc = unsafe {
         ffi::gb_ling_mla_attend_tc(
             q_lat.ptr(),
@@ -313,6 +356,7 @@ pub fn attend_from(
             o_lat.ptr(),
             n_rows as i32,
             pair as i32,
+            heads as i32,
             stream.raw(),
         )
     };
@@ -334,9 +378,10 @@ pub fn attend_split(
     o_lat: &mut DevBuf,
     ws: &mut DevBuf,
     n_rows: usize,
+    heads: usize,
     stream: &Stream,
 ) -> Result<(), CudaError> {
-    attend_split_from(q_lat, q_rot, cache, table, 0, rows, o_lat, ws, n_rows, stream)
+    attend_split_from(q_lat, q_rot, cache, table, 0, rows, o_lat, ws, n_rows, heads, stream)
 }
 
 /// [`attend_split`] over a window of each slot's pages: logical page `j` is the slot's page `first_block + j` and a row's key range
@@ -353,14 +398,15 @@ pub fn attend_split_from(
     o_lat: &mut DevBuf,
     ws: &mut DevBuf,
     n_rows: usize,
+    heads: usize,
     stream: &Stream,
 ) -> Result<(), CudaError> {
     assert!(first_block < table.max_blocks.max(1), "window starts at block {first_block} of {}", table.max_blocks);
     assert_eq!(cache.dtype, Dtype::BF16, "the LP2 attention is bf16 only");
     assert!(n_rows <= rows.rows);
-    let row_bytes = mla_gated::N_HEADS * mla_gated::LATENT_DIM * 2;
+    let row_bytes = heads * mla_gated::LATENT_DIM * 2;
     assert!(q_lat.bytes() >= n_rows * row_bytes && o_lat.bytes() >= n_rows * row_bytes);
-    assert!(q_rot.bytes() >= n_rows * mla_gated::N_HEADS * mla_gated::ROPE_DIM * 2);
+    assert!(q_rot.bytes() >= n_rows * heads * mla_gated::ROPE_DIM * 2);
     assert!(ws.bytes() >= SPLIT_WS_BYTES, "the split attention workspace is {} bytes, needs {SPLIT_WS_BYTES}", ws.bytes());
     assert!(
         table.max_blocks.div_ceil(SPLIT_KEYS / mla_gated::BLOCK_TOKENS) <= SPLIT_WS_SLOTS,
@@ -380,6 +426,7 @@ pub fn attend_split_from(
             n_rows as i32,
             ws.ptr(),
             ws.bytes(),
+            heads as i32,
             stream.raw(),
         )
     };
@@ -400,14 +447,15 @@ pub fn attend_split_ref_from(
     o_lat: &mut DevBuf,
     ws: &mut DevBuf,
     n_rows: usize,
+    heads: usize,
     stream: &Stream,
 ) -> Result<(), CudaError> {
     assert!(first_block < table.max_blocks.max(1), "window starts at block {first_block} of {}", table.max_blocks);
     assert_eq!(cache.dtype, Dtype::BF16, "the LP2 attention is bf16 only");
     assert!(n_rows <= rows.rows);
-    let row_bytes = mla_gated::N_HEADS * mla_gated::LATENT_DIM * 2;
+    let row_bytes = heads * mla_gated::LATENT_DIM * 2;
     assert!(q_lat.bytes() >= n_rows * row_bytes && o_lat.bytes() >= n_rows * row_bytes);
-    assert!(q_rot.bytes() >= n_rows * mla_gated::N_HEADS * mla_gated::ROPE_DIM * 2);
+    assert!(q_rot.bytes() >= n_rows * heads * mla_gated::ROPE_DIM * 2);
     assert!(ws.bytes() >= SPLIT_WS_BYTES, "the split attention workspace is {} bytes, needs {SPLIT_WS_BYTES}", ws.bytes());
     assert!(
         table.max_blocks.div_ceil(SPLIT_KEYS / mla_gated::BLOCK_TOKENS) <= SPLIT_WS_SLOTS,
@@ -427,6 +475,7 @@ pub fn attend_split_ref_from(
             n_rows as i32,
             ws.ptr(),
             ws.bytes(),
+            heads as i32,
             stream.raw(),
         )
     };
@@ -444,17 +493,19 @@ pub fn attend_split_ref(
     o_lat: &mut DevBuf,
     ws: &mut DevBuf,
     n_rows: usize,
+    heads: usize,
     stream: &Stream,
 ) -> Result<(), CudaError> {
-    attend_split_ref_from(q_lat, q_rot, cache, table, 0, rows, o_lat, ws, n_rows, stream)
+    attend_split_ref_from(q_lat, q_rot, cache, table, 0, rows, o_lat, ws, n_rows, heads, stream)
 }
 
 /// Tensor-core expand: `out[r][h*128 + n] = sum_c o_lat[r][h][c] * W_UV[h][c][n]`. bf16 only.
 pub fn expand(o_lat: &DevBuf, w: &MlaGatedWeights, out: &mut DevBuf, n_rows: usize, stream: &Stream) -> Result<(), CudaError> {
     check_bf16(w);
-    assert!(o_lat.bytes() >= n_rows * mla_gated::N_HEADS * mla_gated::LATENT_DIM * 2);
-    assert!(out.bytes() >= n_rows * mla_gated::N_HEADS * mla_gated::NOPE_DIM * 2);
-    let rc = unsafe { ffi::gb_ling_mla_expand_tc(o_lat.ptr(), w.uvt.ptr(), out.ptr(), n_rows as i32, stream.raw()) };
+    assert!(o_lat.bytes() >= n_rows * w.heads * mla_gated::LATENT_DIM * 2);
+    assert!(out.bytes() >= n_rows * w.heads * mla_gated::NOPE_DIM * 2);
+    let rc =
+        unsafe { ffi::gb_ling_mla_expand_tc(o_lat.ptr(), w.uvt.ptr(), out.ptr(), n_rows as i32, w.heads as i32, stream.raw()) };
     CudaError::check(rc)
 }
 
@@ -477,9 +528,9 @@ pub fn expand_gated(
     stream: &Stream,
 ) -> Result<(), CudaError> {
     check_bf16(w);
-    assert!(x.bytes() >= n_rows * mla_gated::HIDDEN * 2, "x must be bf16 [rows][4096]");
-    assert!(o_lat.bytes() >= n_rows * mla_gated::N_HEADS * mla_gated::LATENT_DIM * 2);
-    assert!(gated.bytes() >= n_rows * mla_gated::N_HEADS * mla_gated::NOPE_DIM * 2);
+    assert!(x.bytes() >= n_rows * w.hidden * 2, "x must be bf16 [rows][4096]");
+    assert!(o_lat.bytes() >= n_rows * w.heads * mla_gated::LATENT_DIM * 2);
+    assert!(gated.bytes() >= n_rows * w.heads * mla_gated::NOPE_DIM * 2);
     let rc = unsafe {
         ffi::gb_ling_mla_expand_gate_tc(
             o_lat.ptr(),
@@ -490,6 +541,8 @@ pub fn expand_gated(
             n_rows as i32,
             dense_suh.map_or(core::ptr::null(), |d| d.ptr()),
             dense_xh.as_ref().map_or(core::ptr::null_mut(), |d| d.ptr()),
+            w.heads as i32,
+            w.hidden as i32,
             stream.raw(),
         )
     };
@@ -527,7 +580,7 @@ pub fn mla_gated_rows_tc(
     // RMSNorm + rope of the key into the cache, the tensor-core absorb and the rope half of q_prep in one
     // launch (the three steps are data-independent; the fused kernel runs each exact unfused body).
     mla_prep_absorb_rope(q, kv, norm_w, cos, sin, rows, table, cache, w, q_lat, q_rot, n_rows, stream)?;
-    attend(q_lat, q_rot, cache, table, rows, o_lat, n_rows, pair, stream)?;
+    attend(q_lat, q_rot, cache, table, rows, o_lat, n_rows, pair, w.heads, stream)?;
     expand_gated(o_lat, x, w, gated, n_rows, None, None, stream)
 }
 
@@ -556,10 +609,41 @@ pub fn mla_gated_rows_tc_prerot(
     dense_xh: Option<&mut DevBuf>,
     stream: &Stream,
 ) -> Result<(), CudaError> {
+    mla_gated_rows_tc_prerot_rope(
+        x, q, kv, norm_w, cos, sin, None, w, cache, table, rows, n_rows, q_lat, q_rot, o_lat, gated, pair, dense_suh, dense_xh,
+        stream,
+    )
+}
+
+/// [`mla_gated_rows_tc_prerot`] with the rope angles from `rope` (3-D M-RoPE: each row's own row of the tables) or, when `None`, from the
+/// 1-D table at each row's position.
+#[allow(clippy::too_many_arguments)]
+pub fn mla_gated_rows_tc_prerot_rope(
+    x: &DevBuf,
+    q: &DevBuf,
+    kv: &DevBuf,
+    norm_w: &DevBuf,
+    cos: &DevBuf,
+    sin: &DevBuf,
+    rope: Option<mla_gated::RowRope<'_>>,
+    w: &MlaGatedWeights,
+    cache: &mut MlaGatedCache,
+    table: &BlockTable,
+    rows: &RowIndex,
+    n_rows: usize,
+    q_lat: &mut DevBuf,
+    q_rot: &mut DevBuf,
+    o_lat: &mut DevBuf,
+    gated: &mut DevBuf,
+    pair: bool,
+    dense_suh: Option<&DevBuf>,
+    dense_xh: Option<&mut DevBuf>,
+    stream: &Stream,
+) -> Result<(), CudaError> {
     assert_eq!(w.dtype, cache.dtype, "weights and cache must share one dtype");
     check_bf16(w);
-    mla_prep_absorb_rope(q, kv, norm_w, cos, sin, rows, table, cache, w, q_lat, q_rot, n_rows, stream)?;
-    attend(q_lat, q_rot, cache, table, rows, o_lat, n_rows, pair, stream)?;
+    mla_prep_absorb_rope_rope(q, kv, norm_w, cos, sin, rope, rows, table, cache, w, q_lat, q_rot, n_rows, stream)?;
+    attend(q_lat, q_rot, cache, table, rows, o_lat, n_rows, pair, w.heads, stream)?;
     expand_gated(o_lat, x, w, gated, n_rows, dense_suh, dense_xh, stream)
 }
 
@@ -587,10 +671,41 @@ pub fn mla_gated_rows_tc_split(
     dense_xh: Option<&mut DevBuf>,
     stream: &Stream,
 ) -> Result<(), CudaError> {
+    mla_gated_rows_tc_split_rope(
+        x, q, kv, norm_w, cos, sin, None, w, cache, table, rows, n_rows, q_lat, q_rot, o_lat, gated, ws, dense_suh, dense_xh,
+        stream,
+    )
+}
+
+/// [`mla_gated_rows_tc_split`] with the rope angles from `rope` (3-D M-RoPE: each row's own row of the tables) or, when `None`, from the
+/// 1-D table at each row's position.
+#[allow(clippy::too_many_arguments)]
+pub fn mla_gated_rows_tc_split_rope(
+    x: &DevBuf,
+    q: &DevBuf,
+    kv: &DevBuf,
+    norm_w: &DevBuf,
+    cos: &DevBuf,
+    sin: &DevBuf,
+    rope: Option<mla_gated::RowRope<'_>>,
+    w: &MlaGatedWeights,
+    cache: &mut MlaGatedCache,
+    table: &BlockTable,
+    rows: &RowIndex,
+    n_rows: usize,
+    q_lat: &mut DevBuf,
+    q_rot: &mut DevBuf,
+    o_lat: &mut DevBuf,
+    gated: &mut DevBuf,
+    ws: &mut DevBuf,
+    dense_suh: Option<&DevBuf>,
+    dense_xh: Option<&mut DevBuf>,
+    stream: &Stream,
+) -> Result<(), CudaError> {
     assert_eq!(w.dtype, cache.dtype, "weights and cache must share one dtype");
     check_bf16(w);
-    mla_prep_absorb_rope(q, kv, norm_w, cos, sin, rows, table, cache, w, q_lat, q_rot, n_rows, stream)?;
-    attend_split(q_lat, q_rot, cache, table, rows, o_lat, ws, n_rows, stream)?;
+    mla_prep_absorb_rope_rope(q, kv, norm_w, cos, sin, rope, rows, table, cache, w, q_lat, q_rot, n_rows, stream)?;
+    attend_split(q_lat, q_rot, cache, table, rows, o_lat, ws, n_rows, w.heads, stream)?;
     expand_gated(o_lat, x, w, gated, n_rows, dense_suh, dense_xh, stream)
 }
 

@@ -732,3 +732,57 @@ fn penalised_tree_rounds_equal_serial_decoding() {
     }
     assert!(accepted > 0, "no penalised tree window landed a draft");
 }
+
+fn run_uncapped<B: Backend>(e: &mut Engine<B>, reqs: &[Request], pen: Option<&gb_engine::Penalties>) -> Vec<gb_engine::Output> {
+    let ids: Vec<u64> =
+        reqs.iter().map(|r| e.submit_deferred_with_rules(r.clone(), None, None, pen.cloned(), true).unwrap()).collect();
+    e.run().unwrap();
+    assert!(e.take_failed().is_empty(), "an uncapped sequence failed");
+    let mut outs = e.take_outputs();
+    outs.sort_by_key(|o| ids.iter().position(|&i| i == o.id).unwrap());
+    outs
+}
+
+/// Sampling with no top_k cutoff (`uncapped`) in tree windows: every node's row is answered from its candidates or its own full row, at
+/// its own position, so tree rounds equal serial decoding; the full-row reads and the certified rows both occur.
+#[test]
+fn uncapped_tree_rounds_equal_serial_decoding() {
+    let base: Vec<Request> = repetitive_requests(3).into_iter().chain(requests(6)).collect();
+    let mut accepted = 0;
+    for (top_p, min_p, pen) in [
+        (1.0, 0.0, None),
+        (1.0, 0.0114, None),
+        (0.9, 0.0114, None),
+        (1.0, 0.0114, Some(gb_engine::Penalties::new(1.5, 0.0, 1.0, vec![]).unwrap())),
+    ] {
+        let reqs: Vec<Request> =
+            base.iter().map(|r| Request { sampling: Sampling { top_k: 56, top_p, min_p, ..r.sampling }, ..r.clone() }).collect();
+        let backend = || Lat::new(mock(true, Faults::default()).with_full_rows(), false);
+        let serial: Vec<_> = reqs
+            .iter()
+            .map(|r| {
+                let (b, seen) = backend();
+                run_uncapped(
+                    &mut tree_engine_on(b, seen, false, 64, TreeConfig::default()).0,
+                    std::slice::from_ref(r),
+                    pen.as_ref(),
+                )
+                .remove(0)
+            })
+            .collect();
+        let (b, seen) = backend();
+        let (mut e, seen) = tree_engine_on(b, seen, true, 64, TreeConfig::default());
+        let drafted = run_uncapped(&mut e, &reqs, pen.as_ref());
+        for (i, (s, d)) in serial.iter().zip(&drafted).enumerate() {
+            assert_eq!(s.tokens, d.tokens, "top_p {top_p} min_p {min_p} {pen:?}, request {i}: drafted (trees) != serial");
+            accepted += d.accepted;
+        }
+        assert!(seen.borrow().branched > 0, "no branching tree was verified");
+        let st = e.penalty_stats();
+        assert!(st.uncapped_rows > 0 && st.uncapped_full_reads > 0, "{st:?}");
+        if min_p > 0.0 {
+            assert!(st.uncapped_full_reads < st.uncapped_rows, "no row was certified from its candidates: {st:?}");
+        }
+    }
+    assert!(accepted > 0, "no uncapped tree window landed a draft");
+}

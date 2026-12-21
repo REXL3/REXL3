@@ -7,6 +7,7 @@
 //! (`gb_cuda::logprob::rows_f16`: the head writes fp16); last-row scoring (`/v1/decisions`) is not served.
 
 use super::model::BailingModel;
+use super::vision::{self, PlaceholderRun, ProjectedImage};
 use crate::forward::Candidates;
 use crate::rows::RowBatch;
 use gb_engine::score::{RowRecords, ScoreStep};
@@ -394,6 +395,109 @@ impl BailingBackend {
             }
         }
     }
+
+    /// Prefill `prompt` from `done` to its end when it carries images (`images`: the spans of its placeholder runs, in prompt order).
+    /// Each run's rows take the run's encoder rows (`ProjectedImage`), every row takes its 3-D position (`vision::prompt_rope3`), the
+    /// slot's rope delta is the prompt's, and the prefill runs in pieces of `prefill_rows` rows. No snapshot is taken for such a prompt
+    /// (a snapshot would need its rope delta too), so its cuts are not taken and a prompt is never restored whole.
+    fn prefill_mm_at(
+        &mut self,
+        slot: usize,
+        prompt: &[u32],
+        images: &[ImageSpan],
+        done: usize,
+        candidates: usize,
+    ) -> PrefillStep {
+        let n = prompt.len();
+        if self.dead() {
+            return PrefillStep { done: n, row: Some(nan_row(candidates)) };
+        }
+        let result = (|| -> Result<PrefillStep, crate::error::ModelError> {
+            if done == 0 {
+                self.model.begin_slot(slot)?;
+            }
+            if done >= n {
+                return Err(crate::error::ModelError::Request(
+                    "an image prompt is never restored whole: no snapshot takes one".into(),
+                ));
+            }
+            let (tokens, merge, hidden) = match (self.model.cfg.tokens.clone(), self.model.cfg.vision.as_ref()) {
+                (Some(t), Some(v)) => (t, v.spatial_merge_size, self.model.cfg.hidden),
+                _ => {
+                    return Err(crate::error::ModelError::Request(
+                        "this checkpoint has no vision tower: images cannot be prefilled".into(),
+                    ))
+                }
+            };
+            let (runs, grids, feats) = image_plan(images, merge, hidden)?;
+            for r in &runs {
+                let aligned = r.start >= 1
+                    && r.start + r.tokens <= n
+                    && prompt[r.start - 1] == tokens.vision_start
+                    && prompt[r.start..r.start + r.tokens].iter().all(|&t| t == tokens.image);
+                if !aligned {
+                    return Err(crate::error::ModelError::Request(format!(
+                        "the image run at row {} ({} placeholders) is not after a vision start in the prompt",
+                        r.start, r.tokens
+                    )));
+                }
+            }
+            let (rope3, delta) =
+                vision::prompt_rope3(prompt, &grids, &tokens, merge).map_err(crate::error::ModelError::Request)?;
+            self.model.set_rope_delta(slot, delta)?;
+            // the drafter's absorbed rows read the prompt's own (T, H, W) rows from here (`model::mtp_absorb`)
+            self.model.set_mm_rope3(slot, &rope3)?;
+            let piece = self.model.prefill_rows;
+            let mut cur = done;
+            let mut last = None;
+            while cur < n {
+                let end = (cur + piece).min(n);
+                let placed: Vec<(usize, &[u16])> = vision::scatter_runs(&runs, cur..end)
+                    .iter()
+                    .map(|s| (s.row, &feats[s.image].bf16[s.first * hidden..(s.first + s.rows) * hidden]))
+                    .collect();
+                let want = (end == n).then_some(candidates);
+                last = self.model.prefill_piece_mm(slot, cur, &prompt[cur..end], &placed, &rope3[3 * cur..3 * end], want)?;
+                cur = end;
+            }
+            Ok(PrefillStep { done: n, row: last.map(|c| row_of(&c, 0, candidates)) })
+        })();
+        match result {
+            Ok(step) => step,
+            Err(e) => {
+                self.record(&format!("prefill of slot {slot}"), &e, false);
+                self.drop_slot(slot);
+                PrefillStep { done: n, row: Some(nan_row(candidates)) }
+            }
+        }
+    }
+}
+
+/// The image spans of an image prompt as the prefill's placeholder runs, each image's `(1, h, w)` patch grid (one frame: the encoder's
+/// merged grid times the merge) and its features, checked against the model's width and the span's own token count.
+fn image_plan(
+    images: &[ImageSpan],
+    merge: usize,
+    hidden: usize,
+) -> Result<(Vec<PlaceholderRun>, Vec<[usize; 3]>, Vec<&ProjectedImage>), crate::error::ModelError> {
+    let mut runs = Vec::with_capacity(images.len());
+    let mut grids = Vec::with_capacity(images.len());
+    let mut feats = Vec::with_capacity(images.len());
+    for im in images {
+        let f = crate::serve::feature_ref::<ProjectedImage>(&*im.features)
+            .ok_or_else(|| crate::error::ModelError::Request("an image span carries no bailing_moe_v3 features".into()))?;
+        let (rows, cols) = im.merged;
+        if rows * cols != im.tokens || f.tokens != im.tokens || f.hidden != hidden {
+            return Err(crate::error::ModelError::Request(format!(
+                "an image span of {} tokens ({rows}x{cols}) carries {} rows of {} values; the model takes {hidden}-wide rows",
+                im.tokens, f.tokens, f.hidden
+            )));
+        }
+        runs.push(PlaceholderRun { start: im.start, tokens: im.tokens });
+        grids.push([1, rows * merge, cols * merge]);
+        feats.push(f);
+    }
+    Ok((runs, grids, feats))
 }
 
 impl BailingBackend {
@@ -573,8 +677,10 @@ impl Backend for BailingBackend {
         done: usize,
         candidates: usize,
     ) -> PrefillStep {
-        debug_assert!(images.is_empty(), "bailing_moe_v3 has no vision");
-        self.prefill_mode_at(slot, prompt, done, candidates, &[], false).step
+        if images.is_empty() {
+            return self.prefill_mode_at(slot, prompt, done, candidates, &[], false).step;
+        }
+        self.prefill_mm_at(slot, prompt, images, done, candidates)
     }
 
     fn prefill_slice_cuts(
@@ -586,8 +692,19 @@ impl Backend for BailingBackend {
         candidates: usize,
         cuts: &[usize],
     ) -> CutStep {
-        let cuts = if self.prefix.is_some() && images.is_empty() { cuts } else { &[] };
+        if !images.is_empty() {
+            // an image prompt takes no snapshot (see `prefill_mm_at`): its cuts are not taken
+            return CutStep { step: self.prefill_mm_at(slot, prompt, images, done, candidates), captured: Vec::new() };
+        }
+        let cuts = if self.prefix.is_some() { cuts } else { &[] };
         self.prefill_mode_at(slot, prompt, done, candidates, cuts, true)
+    }
+
+    fn prefill_mm(&mut self, slot: usize, start: u64, tokens: &[u32], images: &[ImageSpan], candidates: usize) -> RowOutput {
+        if images.is_empty() {
+            return self.prefill(slot, start, tokens, candidates);
+        }
+        self.prefill_mm_at(slot, tokens, images, start as usize, candidates).row.unwrap_or_else(|| nan_row(candidates))
     }
 
     fn step(&mut self, reqs: &[RowRequest], candidates: usize) -> Vec<Vec<RowOutput>> {
@@ -891,5 +1008,28 @@ mod tests {
         assert_eq!(readout_slice_end(50, 130, 48), 96);
         assert_eq!(readout_slice_end(0, 130, 4096), 130);
         assert_eq!(next_tokens(&[5], 0, 1), vec![-1], "a one-token prompt's only row has no next token");
+    }
+
+    /// The image spans of an image prompt become its placeholder runs and `(1, h, w)` grids, and a span whose rows are not the
+    /// model's width, whose grid is not its token count or that carries no bailing features is refused by name.
+    #[test]
+    fn image_spans_become_runs_and_grids_and_a_bad_span_is_refused_by_name() {
+        use super::super::vision::{PlaceholderRun, ProjectedImage};
+        let span = |start: usize, merged: (usize, usize), tokens: usize, hidden: usize| ImageSpan {
+            start,
+            tokens,
+            merged,
+            features: std::sync::Arc::new(ProjectedImage { tokens, hidden, bf16: vec![0; tokens * hidden], permit: None }),
+            key: 1,
+        };
+        let spans = [span(3, (2, 2), 4, 8), span(10, (2, 3), 6, 8)];
+        let (runs, grids, feats) = image_plan(&spans, 2, 8).unwrap();
+        assert_eq!(runs, vec![PlaceholderRun { start: 3, tokens: 4 }, PlaceholderRun { start: 10, tokens: 6 }]);
+        assert_eq!(grids, vec![[1, 4, 4], [1, 4, 6]], "the merged grid times the merge, one frame");
+        assert_eq!(feats.len(), 2);
+        assert!(image_plan(&[span(3, (2, 2), 4, 6)], 2, 8).err().unwrap().to_string().contains("8-wide"));
+        assert!(image_plan(&[span(3, (2, 3), 4, 8)], 2, 8).is_err(), "a 2x3 grid is not four tokens");
+        let text = ImageSpan { start: 0, tokens: 1, merged: (1, 1), features: std::sync::Arc::new(5u8), key: 1 };
+        assert!(image_plan(&[text], 2, 8).err().unwrap().to_string().contains("no bailing_moe_v3 features"));
     }
 }

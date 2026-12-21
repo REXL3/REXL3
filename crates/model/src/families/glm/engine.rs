@@ -529,12 +529,15 @@ pub fn build_engine(o: &ServeOptions) -> Result<GlmEngine, ModelError> {
     }
     // speculation: the backend owns the drafters (the NextN layer and the copy drafter) and offers drafts from `propose_batch`; with drafting off
     // (`--no-drafts`, `--spec none`) it offers none and the engine never asks
+    // the readout's refusal is keyed on the build's own traits (read before the model moves into the backend)
+    let readout_refusal = readout_refusal_for(model.readout_untested_trait());
     let mut backend = if o.drafting && o.spec.drafts() {
         GlmBackend::with_spec(model, SpecConfig { drafter, ..SpecConfig::from_env(o.spec)? })
     } else {
         GlmBackend::new(model)
     }
-    .with_chunk(chunk);
+    .with_chunk(chunk)
+    .with_score_refusal(readout_refusal);
     if plan.cache.enabled() {
         let ns = prefix::namespace_of_draft(&target_fingerprint, backend.m.has_mtp(), draft_fingerprint.as_deref());
         backend = if o.prefix_pool {
@@ -682,6 +685,18 @@ pub(super) fn draft_check_of(
     Ok(Some(crate::draft::check_draft_pack(dir, &crate::draft::DraftGeom::GLM53_FLASH, &expect)))
 }
 
+/// The `prompt_logprobs` refusal of a GLM build by its traits (`None`: served). `untested` names a trait of the build that no real-pack
+/// readout has been recorded for (`GlmModel::readout_untested_trait`: mixed-width routed experts, or an fp16 indexer `wq_b`). The key is
+/// the build's traits, not its pack name: RED-SNOW-5.3-Flash has both traits, so it is refused, and an unvalidated pack with the same
+/// traits is refused too. GLM-5.3-Flash has neither and is served.
+pub(super) fn readout_refusal_for(untested: Option<&'static str>) -> Option<String> {
+    untested.map(|trait_| {
+        format!(
+            "the readout has no recorded real-pack measurement for a build with {trait_} (RED-SNOW-5.3-Flash has them), so it is refused until one is recorded (GLM-5.3-Flash is served)"
+        )
+    })
+}
+
 /// The `pack_validated` name of a validated target of fingerprint `t` (its own entry `alone`) and the draft that passed its structural
 /// check: the listed (target, draft) pair, else the target's own entry. Never another target's pair: a draft listed with one target is
 /// structural beside any other ([`crate::draft::DraftCheck::pair`]).
@@ -753,6 +768,34 @@ pub(super) fn check_pack(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_readout_is_refused_by_the_build_traits_and_the_glm_readout_is_served() {
+        // RED-SNOW-5.3-Flash's traits: refused, whatever the pack is called
+        for trait_ in ["mixed-width routed experts", "an fp16 indexer wq_b"] {
+            let why = readout_refusal_for(Some(trait_)).unwrap_or_else(|| panic!("{trait_} must be refused"));
+            assert!(why.contains(trait_) && why.contains("refused") && why.contains("RED-SNOW-5.3-Flash"), "{why}");
+        }
+        // GLM-5.3-Flash: no untested trait, so it keeps its readout
+        assert!(readout_refusal_for(None).is_none(), "GLM-5.3-Flash keeps its readout");
+    }
+
+    /// A build whose shape cannot reduce rows answers with its own reason, not the family's generic refusal: a
+    /// tensor-parallel group names the group, a tokenizer-rendered head names the head, and a single-node build of either
+    /// pack is served.
+    #[test]
+    fn a_group_or_a_rendered_head_is_refused_by_name_and_a_single_node_is_served() {
+        let group = super::super::model::row_records_refusal_for(true, false)
+            .unwrap_or_else(|| panic!("a tensor-parallel group must be refused"));
+        assert!(group.contains("tensor-parallel group") && group.contains("single-node"), "{group}");
+        let rendered = super::super::model::row_records_refusal_for(false, true)
+            .unwrap_or_else(|| panic!("a rendered head must be refused"));
+        assert!(rendered.contains("lm_strips") && rendered.contains("fp16"), "{rendered}");
+        // both shapes at once: the group is the reason stated (it refuses before the head is read)
+        assert_eq!(super::super::model::row_records_refusal_for(true, true), Some(group));
+        // GLM-5.3-Flash and RED-SNOW-5.3-Flash on one node have neither shape
+        assert!(super::super::model::row_records_refusal_for(false, false).is_none());
+    }
 
     /// The draft head's plan is its parts at the default vocabulary (555 strips: the 512 prefix strips, the numeric block, the last strip): the
     /// strip copy's own size function (`Exl3Weights::select_strips_bytes`, tested against the copy on a GPU in `gb-cuda`'s `exl3_split.rs`), the

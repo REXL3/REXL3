@@ -38,8 +38,18 @@ fn require_gpu() -> bool {
     std::env::var("REXL3_REQUIRE_GPU").is_ok_and(|v| v == "1")
 }
 fn model(dir: &Path) -> FlashNextModel {
-    FlashNextModel::load(dir, ModelOptions { slots: 2, kv_pages: 64, max_context: 4096, prefill_rows: 1024, warm: false })
-        .unwrap()
+    FlashNextModel::load(
+        dir,
+        ModelOptions {
+            slots: 2,
+            kv_pages: 64,
+            max_context: 4096,
+            prefill_rows: 1024,
+            warm: false,
+            kv_fmt: gb_cuda::qfn_kv::QfnKvFmt::Bf16,
+        },
+    )
+    .unwrap()
 }
 fn arena(m: &FlashNextModel) -> SnapshotArena {
     let snap = prefix::snapshot_bytes(&m.cfg, m.mtp_kv.is_some());

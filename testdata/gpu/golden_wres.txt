@@ -1,0 +1,13 @@
+case 0 rows 1 reads a 3270ff1882b70cf9 b ee9fc3c4d3b8951f
+case 0 rows 1 write s 9277e6675d0c0e72 read c 44c0a38deb144ae9
+case 0 rows 1 write2 s cc52fb00a4b53e94 reads aedfc7a1dabcee28 d700493f0c260200
+case 1 rows 4 reads a d6cf733c7ee1b4bf b 12d90426888ff0a5
+case 1 rows 4 write s 5e4033a95a9bff28 read c 064079f720149070
+case 1 rows 4 write2 s 48f16284381fb822 reads 932e45fe793d2100 fa4e16e410baf200
+case 2 rows 16 reads a c23f7e844f38bce7 b 243d174f22de060b
+case 2 rows 16 write s 4badb61f68efa29c read c 65bdaa0b4b41d76b
+case 2 rows 16 write2 s 19652426afc9a849 reads e1cd242060786d60 561b62502c010295
+case 3 rows 33 reads a 8f82e3183658a8a8 b c07d832373aa82f5
+case 3 rows 33 write s f096e13220cad2c8 read c fc1b6fb12a92d466
+case 3 rows 33 write2 s 499a25e277415008 reads d2b2cfee54fb7d12 8d3877cb5af3ede7
+act quant 7 x 768 fb4b0b08888af8ef

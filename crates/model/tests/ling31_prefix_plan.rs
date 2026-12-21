@@ -151,7 +151,19 @@ fn plan(free_after_weights: u64, in_place: bool) -> Result<(MemoryPlan, u64), gb
     let c = cfg();
     let reserve = post_alloc_reserve_bytes(&c, 1, true, in_place, 32_768);
     let snapshot = snapshot_fixed_bytes(&c, true);
-    plan_after_weights(&ling_profile(), free_after_weights, reserve, family_floor_bytes(3 * GIB), 1, 32_768, ON, snapshot, 32_768)
+    // 0: the Ling-3.1 text pack serves no images, so the plan holds nothing back for a tower
+    plan_after_weights(
+        &ling_profile(),
+        free_after_weights,
+        reserve,
+        family_floor_bytes(3 * GIB),
+        1,
+        32_768,
+        0,
+        ON,
+        snapshot,
+        32_768,
+    )
 }
 
 fn gib(b: u64) -> f64 {

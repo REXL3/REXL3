@@ -57,7 +57,14 @@ fn dir_with(name: &str, cfg: &str) -> PathBuf {
 }
 
 fn opts() -> ModelOptions {
-    ModelOptions { slots: 2, kv_pages: 8, max_context: 2048, prefill_rows: 256, warm: false }
+    ModelOptions {
+        slots: 2,
+        kv_pages: 8,
+        max_context: 2048,
+        prefill_rows: 256,
+        warm: false,
+        kv_fmt: gb_cuda::qfn_kv::QfnKvFmt::Bf16,
+    }
 }
 
 /// Every chunk of one prompt takes the arithmetic of the prompt's TOTAL length, whatever grid it was cut into: that is
@@ -234,6 +241,7 @@ fn real_opts() -> ModelOptions {
         max_context: env_usize("REXL3_FN_CTX", 16_384),
         prefill_rows: env_usize("REXL3_FN_PREFILL_ROWS", 1024),
         warm: false,
+        kv_fmt: gb_cuda::qfn_kv::QfnKvFmt::Bf16,
     }
 }
 

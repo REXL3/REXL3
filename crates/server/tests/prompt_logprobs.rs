@@ -146,6 +146,29 @@ fn a_family_without_the_full_readout_refuses_prompt_logprobs_with_a_400() {
     assert_eq!(r.status, 200, "{}", r.body);
 }
 
+/// A build whose prefill chunk is below one readout tile refuses `prompt_logprobs` (and what requests it) by name: the 400 names
+/// `--prefill-chunk`, not a generic family refusal. Its plain completions are unaffected.
+#[test]
+fn a_build_below_one_readout_tile_refuses_prompt_logprobs_by_name() {
+    let mut o = Opts::default();
+    o.mock.small_chunk_readout = true;
+    let s = start(o);
+    for ask in [
+        json!({"prompt_logprobs": 1}),
+        // beside an explicit `prompt_logprobs`, the OpenAI names are accepted and change nothing (main's contract)
+        json!({"prompt_logprobs": 2, "logprobs": true}),
+        json!({"prompt_logprobs": 2, "top_logprobs": 2}),
+    ] {
+        let mut body = json!({"model": "mock", "prompt": [5, 6, 7, 8], "max_tokens": 1});
+        body.as_object_mut().unwrap().extend(ask.as_object().unwrap().clone());
+        let r = post(&s, body);
+        assert_eq!(r.status, 400, "{ask}: {}", r.body);
+        assert!(r.body.contains("--prefill-chunk 64") && r.body.contains("refused"), "{ask}: {}", r.body);
+    }
+    let r = post(&s, json!({"model": "mock", "prompt": [5, 6, 7, 8], "max_tokens": 2}));
+    assert_eq!(r.status, 200, "{}", r.body);
+}
+
 /// A backend that answers the readout in the compact form (each row reduced to its normaliser, its next token's logit and its
 /// top logits) gives the same response: the same shape, tokens, ids and order as the full-row form, the values to f32 rounding.
 /// One that serves the readout only still answers it, and its plain completions are unaffected.

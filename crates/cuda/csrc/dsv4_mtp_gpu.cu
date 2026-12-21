@@ -22,6 +22,7 @@
 #include "common.cuh"
 #include "keyed.cuh"
 #include "dsv4_round_params.cuh"
+#include "pdl.cuh"
 #include <cuda_fp8.h>
 #include <math.h>
 
@@ -29,6 +30,13 @@ namespace {
 
 typedef uint16_t u16;
 typedef uint32_t u32;
+
+// The draft chain runs 30+ tiny kernels a round, each paying a full launch -> schedule -> prologue after
+// its predecessor's last CTA retires. `gbp_pdl::launch_pdl` carries the hook so the chain can take the
+// programmatic-stream-serialization attribute later, but it stays OFF here: a kernel launched with that
+// attribute must call `pdl_wait` before it reads a predecessor's output, and these kernels do not yet, so
+// the launch is byte-for-byte the plain `<<<>>>` it replaces (stream order unchanged).
+inline bool pdl_mtp() { return false; }
 
 constexpr int ERR_INVALID = 1;  // cudaErrorInvalidValue
 constexpr int NS = 4;           // hc streams
@@ -801,6 +809,9 @@ __global__ void __launch_bounds__(THREADS) fp4_gateup_k(const __half* __restrict
             ssc[1][tid] = e8m0_scale(s3c[kb]);
         }
         __syncthreads();
+        // This thread's column scale is read while this tile's `ssc` is live: warp 0 rewrites `ssc` at the top of
+        // the next `kb` with no barrier in between, so a read after the trailing barrier races that write.
+        const float sg = ssc[0][tx], su = ssc[1][tx];
         const uint4 r1 = *reinterpret_cast<const uint4*>(w1c + (size_t)kb * 16);
         const uint4 r3 = *reinterpret_cast<const uint4*>(w3c + (size_t)kb * 16);
         const u32 v1[4] = {r1.x, r1.y, r1.z, r1.w};
@@ -818,8 +829,8 @@ __global__ void __launch_bounds__(THREADS) fp4_gateup_k(const __half* __restrict
             }
         }
         __syncthreads();
-        g = fmaf(dg, ssc[0][tx], g);
-        u = fmaf(du, ssc[1][tx], u);
+        g = fmaf(dg, sg, g);
+        u = fmaf(du, su, u);
     }
     if (ty < cnt && nc < inter) {
         const float gc = fminf(g, limit);
@@ -857,6 +868,9 @@ __global__ void __launch_bounds__(THREADS) fp4_down_k(const __half* __restrict__
         }
         if (tid < TILE) ssc[tid] = e8m0_scale(sc[kb]);
         __syncthreads();
+        // Same hoist as `fp4_gateup_k`: read this thread's column scale before the trailing barrier, so warp 0's
+        // next-tile write to `ssc` cannot race this tile's read.
+        const float sv = ssc[tx];
         const uint4 raw = *reinterpret_cast<const uint4*>(wc + (size_t)kb * 16);
         const u32 v[4] = {raw.x, raw.y, raw.z, raw.w};
 #pragma unroll
@@ -869,7 +883,7 @@ __global__ void __launch_bounds__(THREADS) fp4_down_k(const __half* __restrict__
             }
         }
         __syncthreads();
-        acc = fmaf(dot, ssc[tx], acc);
+        acc = fmaf(dot, sv, acc);
     }
     if (ty < cnt && nc < dim) y[(size_t)(a + ty) * dim + nc] = __float2half(acc);
 }
@@ -916,11 +930,11 @@ GB_EXPORT int gb_dsv4_mtp_embed(void* h, const int* ids, const void* table, int 
                                 int dtype, void* stream) {
     if (!h || !ids || !table || rows <= 0 || nc <= 0 || dim <= 0 || vocab <= 0) return ERR_INVALID;
     if (dtype == T_F32) {
-        embed_k<T_F32><<<rows * nc, 256, 0, gb_stream(stream)>>>((float*)h, ids, table, nc, dim, vocab);
+        gbp_pdl::launch_pdl(pdl_mtp(), embed_k<T_F32>, rows * nc, 256, 0, gb_stream(stream), (float*)h, ids, table, nc, dim, vocab);
     } else if (dtype == T_F16) {
-        embed_k<T_F16><<<rows * nc, 256, 0, gb_stream(stream)>>>((float*)h, ids, table, nc, dim, vocab);
+        gbp_pdl::launch_pdl(pdl_mtp(), embed_k<T_F16>, rows * nc, 256, 0, gb_stream(stream), (float*)h, ids, table, nc, dim, vocab);
     } else if (dtype == T_BF16) {
-        embed_k<T_BF16><<<rows * nc, 256, 0, gb_stream(stream)>>>((float*)h, ids, table, nc, dim, vocab);
+        gbp_pdl::launch_pdl(pdl_mtp(), embed_k<T_BF16>, rows * nc, 256, 0, gb_stream(stream), (float*)h, ids, table, nc, dim, vocab);
     } else {
         return ERR_INVALID;
     }
@@ -937,14 +951,14 @@ GB_EXPORT int gb_dsv4_mtp_hc_mixes(const float* x, const float* fnw, const float
 
 GB_EXPORT int gb_dsv4_mtp_hc_pre(const float* x, const float* pre, void* y, int rows, int dim, void* stream) {
     if (!x || !pre || !y || rows <= 0 || dim <= 0) return ERR_INVALID;
-    hc_pre_k<<<dim3((dim + 255) / 256, rows), 256, 0, gb_stream(stream)>>>(x, pre, (__half*)y, dim);
+    gbp_pdl::launch_pdl(pdl_mtp(), hc_pre_k, dim3((dim + 255) / 256, rows), 256, 0, gb_stream(stream), x, pre, (__half*)y, dim);
     return GB_CHECK_LAUNCH();
 }
 
 GB_EXPORT int gb_dsv4_mtp_hc_post(float* x, const void* y, int y_dtype, const float* post, const float* comb, int rows,
                                   int dim, void* stream) {
     if (!x || !y || !post || !comb || rows <= 0 || dim <= 0 || y_dtype != T_F16) return ERR_INVALID;
-    hc_post_k<<<dim3((dim + 255) / 256, rows), 256, 0, gb_stream(stream)>>>(x, y, y_dtype, post, comb, dim);
+    gbp_pdl::launch_pdl(pdl_mtp(), hc_post_k, dim3((dim + 255) / 256, rows), 256, 0, gb_stream(stream), x, y, y_dtype, post, comb, dim);
     return GB_CHECK_LAUNCH();
 }
 
@@ -953,11 +967,11 @@ GB_EXPORT int gb_dsv4_mtp_attn(const void* q, const void* kv, const float* sink,
     if (!q || !kv || !sink || !idxs || !o || block <= 0 || n_heads <= 0 || hd <= 0) return ERR_INVALID;
     if (n_kv <= 0 || n_kv > MAX_KV || (n_heads % WARPS_A) != 0 || (hd % 32) != 0) return ERR_INVALID;
     if (hd == 512) {
-        mtp_attn_512_k<<<dim3(n_heads, block), 128, 0, gb_stream(stream)>>>(
+        gbp_pdl::launch_pdl(pdl_mtp(), mtp_attn_512_k, dim3(n_heads, block), 128, 0, gb_stream(stream),
             (const __half*)q, (const __half*)kv, sink, idxs, (__half*)o, n_heads, n_kv, scale);
         return GB_CHECK_LAUNCH();
     }
-    mtp_attn_k<<<dim3(n_heads / WARPS_A, block), 32 * WARPS_A, 0, gb_stream(stream)>>>(
+    gbp_pdl::launch_pdl(pdl_mtp(), mtp_attn_k, dim3(n_heads / WARPS_A, block), 32 * WARPS_A, 0, gb_stream(stream),
         (const __half*)q, (const __half*)kv, sink, idxs, (__half*)o, n_heads, hd, n_kv, scale);
     return GB_CHECK_LAUNCH();
 }
@@ -969,11 +983,11 @@ GB_EXPORT int gb_dsv4_mtp_attn_params(const void* q, const void* kv, const float
     const Dsv4MtpRoundParams* p = (const Dsv4MtpRoundParams*)params;
     if ((n_heads % WARPS_A) != 0 || (hd % 32) != 0) return ERR_INVALID;
     if (hd == 512) {
-        mtp_attn_512_params_k<<<dim3(n_heads, block), 128, 0, gb_stream(stream)>>>(
+        gbp_pdl::launch_pdl(pdl_mtp(), mtp_attn_512_params_k, dim3(n_heads, block), 128, 0, gb_stream(stream),
             (const __half*)q, (const __half*)kv, sink, idxs, (__half*)o, n_heads, scale, p);
         return GB_CHECK_LAUNCH();
     }
-    mtp_attn_params_k<<<dim3(n_heads / WARPS_A, block), 32 * WARPS_A, 0, gb_stream(stream)>>>(
+    gbp_pdl::launch_pdl(pdl_mtp(), mtp_attn_params_k, dim3(n_heads / WARPS_A, block), 32 * WARPS_A, 0, gb_stream(stream),
         (const __half*)q, (const __half*)kv, sink, idxs, (__half*)o, n_heads, hd, scale, p);
     return GB_CHECK_LAUNCH();
 }
@@ -990,11 +1004,11 @@ GB_EXPORT int gb_dsv4_mtp_logits_typed(const void* x, int x_dtype, const uint8_t
     if ((k % TILE) != 0 || (n % TILE) != 0) return ERR_INVALID;
     const int ntiles = n / TILE;
     if (m == 1) {
-        fp8_logits_k<1><<<dim3(ntiles, 1), THREADS, 0, gb_stream(stream)>>>(x, x_dtype, w, s, y, m, k, n);
+        gbp_pdl::launch_pdl(pdl_mtp(), fp8_logits_k<1>, dim3(ntiles, 1), THREADS, 0, gb_stream(stream), x, x_dtype, w, s, y, m, k, n);
     } else if (m <= 4) {
-        fp8_logits_k<4><<<dim3(ntiles, 1), THREADS, 0, gb_stream(stream)>>>(x, x_dtype, w, s, y, m, k, n);
+        gbp_pdl::launch_pdl(pdl_mtp(), fp8_logits_k<4>, dim3(ntiles, 1), THREADS, 0, gb_stream(stream), x, x_dtype, w, s, y, m, k, n);
     } else {
-        fp8_logits_k<8><<<dim3(ntiles, (m + 7) / 8), THREADS, 0, gb_stream(stream)>>>(x, x_dtype, w, s, y, m, k, n);
+        gbp_pdl::launch_pdl(pdl_mtp(), fp8_logits_k<8>, dim3(ntiles, (m + 7) / 8), THREADS, 0, gb_stream(stream), x, x_dtype, w, s, y, m, k, n);
     }
     return GB_CHECK_LAUNCH();
 }
@@ -1026,11 +1040,11 @@ GB_EXPORT int gb_dsv4_mtp_select(const float* scores, const float* bias, int* pi
     if (!scores || !bias || !picks || !wts || rows <= 0 || experts <= 0 || topk <= 0 || topk > 16) return ERR_INVALID;
     cudaStream_t st = gb_stream(stream);
     if (experts <= 256) {
-        select_fast_k<<<(unsigned)rows, 128, 0, st>>>(scores, bias, picks, (__half*)wts, rows, experts, topk, scale);
+        gbp_pdl::launch_pdl(pdl_mtp(), select_fast_k, (unsigned)rows, 128, 0, st, scores, bias, picks, (__half*)wts, rows, experts, topk, scale);
         return GB_CHECK_LAUNCH();
     }
     const int nt = 128;
-    select_k<<<(rows + nt - 1) / nt, nt, 0, st>>>(scores, bias, picks, (__half*)wts, rows, experts, topk, scale);
+    gbp_pdl::launch_pdl(pdl_mtp(), select_k, (rows + nt - 1) / nt, nt, 0, st, scores, bias, picks, (__half*)wts, rows, experts, topk, scale);
     return GB_CHECK_LAUNCH();
 }
 
@@ -1039,7 +1053,7 @@ GB_EXPORT int gb_dsv4_mtp_fp4_gateup(const void* x, const uint8_t* w1, const uin
                                      int dim, int inter, float limit, void* stream) {
     if (!x || !w1 || !s1 || !w3 || !s3 || !offsets || !wpack || !act) return ERR_INVALID;
     if (dim <= 0 || inter <= 0 || (dim % TILE) != 0 || (inter % TILE) != 0) return ERR_INVALID;
-    fp4_gateup_k<<<dim3(inter / TILE, experts), dim3(TILE, 8), 0, gb_stream(stream)>>>(
+    gbp_pdl::launch_pdl(pdl_mtp(), fp4_gateup_k, dim3(inter / TILE, experts), dim3(TILE, 8), 0, gb_stream(stream),
         (const __half*)x, w1, s1, w3, s3, offsets, (const __half*)wpack, (__half*)act, dim, inter, limit);
     return GB_CHECK_LAUNCH();
 }
@@ -1048,27 +1062,27 @@ GB_EXPORT int gb_dsv4_mtp_fp4_down(const void* act, const uint8_t* w2, const uin
                                    int experts, int dim, int inter, void* stream) {
     if (!act || !w2 || !s2 || !offsets || !y) return ERR_INVALID;
     if (dim <= 0 || inter <= 0 || (dim % TILE) != 0 || (inter % TILE) != 0) return ERR_INVALID;
-    fp4_down_k<<<dim3(dim / TILE, experts), dim3(TILE, 8), 0, gb_stream(stream)>>>((const __half*)act, w2, s2, offsets,
+    gbp_pdl::launch_pdl(pdl_mtp(), fp4_down_k, dim3(dim / TILE, experts), dim3(TILE, 8), 0, gb_stream(stream), (const __half*)act, w2, s2, offsets,
                                                                                    (__half*)y, dim, inter);
     return GB_CHECK_LAUNCH();
 }
 
 GB_EXPORT int gb_dsv4_mtp_widen(const void* src, float* dst, int n, void* stream) {
     if (!src || !dst || n <= 0) return ERR_INVALID;
-    widen_k<<<(n + 255) / 256, 256, 0, gb_stream(stream)>>>((const __half*)src, dst, n);
+    gbp_pdl::launch_pdl(pdl_mtp(), widen_k, (n + 255) / 256, 256, 0, gb_stream(stream), (const __half*)src, dst, n);
     return GB_CHECK_LAUNCH();
 }
 
 GB_EXPORT int gb_dsv4_mtp_gather_rows(float* dst, const int* ids, const float* table, int rows, int width, int vocab,
                                       void* stream) {
     if (!dst || !ids || !table || rows <= 0 || width <= 0 || vocab <= 0) return ERR_INVALID;
-    gather_rows_k<<<rows, 128, 0, gb_stream(stream)>>>(dst, ids, table, rows, width, vocab);
+    gbp_pdl::launch_pdl(pdl_mtp(), gather_rows_k, rows, 128, 0, gb_stream(stream), dst, ids, table, rows, width, vocab);
     return GB_CHECK_LAUNCH();
 }
 
 GB_EXPORT int gb_dsv4_mtp_fill_ids(int* ids, float* pre_mix, int anchor, int noise, int block, void* stream) {
     if (!ids || block <= 0 || block > 256) return ERR_INVALID;
-    fill_ids_k<<<1, 1024, 0, gb_stream(stream)>>>(ids, pre_mix, anchor, noise, block);
+    gbp_pdl::launch_pdl(pdl_mtp(), fill_ids_k, 1, 1024, 0, gb_stream(stream), ids, pre_mix, anchor, noise, block);
     return GB_CHECK_LAUNCH();
 }
 
@@ -1581,12 +1595,12 @@ GB_EXPORT int gb_dsv4_mtp_markov_bias_bf16(void* logits, const void* tokens, con
         // Use pointer alignment / step parity from tokens pointer ((uintptr_t)tokens >> 2) & 1 for boustrophedon L2 reuse!
         const int dir = (int)(((uintptr_t)tokens >> 2) & 1u);
         const dim3 grid((vocab + 31) / 32, rows);
-        markov_bias_bf16_4_k<<<grid, 256, 0, gb_stream(stream)>>>((float*)logits, (const int*)tokens, (const u16*)embed,
+        gbp_pdl::launch_pdl(pdl_mtp(), markov_bias_bf16_4_k, grid, 256, 0, gb_stream(stream), (float*)logits, (const int*)tokens, (const u16*)embed,
                                                                   (const u16*)head, vocab, dir);
         return GB_CHECK_LAUNCH();
     }
     const dim3 grid((vocab + 7) / 8, rows);
-    markov_bias_bf16_k<<<grid, 256, 0, gb_stream(stream)>>>((float*)logits, (const int*)tokens, (const u16*)embed,
+    gbp_pdl::launch_pdl(pdl_mtp(), markov_bias_bf16_k, grid, 256, 0, gb_stream(stream), (float*)logits, (const int*)tokens, (const u16*)embed,
                                                             (const u16*)head, vocab, rank);
     return GB_CHECK_LAUNCH();
 }
@@ -1601,7 +1615,7 @@ GB_EXPORT int gb_dsv4_mtp_gather_rows_bf16(float* dst, const int* ids, const voi
 GB_EXPORT int gb_dsv4_mtp_confidence_bf16(const void* h, const void* m, const void* w, const void* b, void* out,
                                           int rows, int dim, int rank, void* stream) {
     if (!h || !m || !w || !b || !out || rows <= 0 || dim <= 0 || rank <= 0) return ERR_INVALID;
-    confidence_bf16_k<<<rows, 256, 0, gb_stream(stream)>>>((const float*)h, (const float*)m, (const u16*)w,
+    gbp_pdl::launch_pdl(pdl_mtp(), confidence_bf16_k, rows, 256, 0, gb_stream(stream), (const float*)h, (const float*)m, (const u16*)w,
                                                            (const float*)b, (float*)out, dim, rank, 0);
     return GB_CHECK_LAUNCH();
 }
@@ -1609,7 +1623,7 @@ GB_EXPORT int gb_dsv4_mtp_confidence_bf16(const void* h, const void* m, const vo
 GB_EXPORT int gb_dsv4_mtp_confidence_keyed_bf16(const void* h, const void* m, const void* w, const void* b, void* out,
                                                 int rows, int dim, int rank, int walk_rows, void* stream) {
     if (!h || !m || !w || !b || !out || rows <= 0 || dim <= 0 || rank <= 0) return ERR_INVALID;
-    confidence_bf16_k<<<rows, 256, 0, gb_stream(stream)>>>((const float*)h, (const float*)m, (const u16*)w,
+    gbp_pdl::launch_pdl(pdl_mtp(), confidence_bf16_k, rows, 256, 0, gb_stream(stream), (const float*)h, (const float*)m, (const u16*)w,
                                                            (const float*)b, (float*)out, dim, rank, walk_rows);
     return GB_CHECK_LAUNCH();
 }
@@ -1618,7 +1632,7 @@ GB_EXPORT int gb_dsv4_mtp_tap_mean_bf16(const float* streams, void* taps_bf16, i
                                         int n_taps, void* stream) {
     if (!streams || !taps_bf16 || rows <= 0 || dim <= 0 || tap_idx < 0 || tap_idx >= n_taps) return ERR_INVALID;
     const dim3 grid((dim + 255) / 256, rows);
-    tap_mean_bf16_k<<<grid, 256, 0, gb_stream(stream)>>>(streams, (u16*)taps_bf16, rows, dim, tap_idx, n_taps);
+    gbp_pdl::launch_pdl(pdl_mtp(), tap_mean_bf16_k, grid, 256, 0, gb_stream(stream), streams, (u16*)taps_bf16, rows, dim, tap_idx, n_taps);
     return GB_CHECK_LAUNCH();
 }
 

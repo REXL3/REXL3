@@ -39,6 +39,26 @@
       "runtime_id": "qwen38-flash-next-sage-rexl3-3.67",
       "source_commit": "5dc1d10c4cee1364e7a5d69066777a7d1f6afd0e",
       "source_tree": "1e8616d08295c114fd486927b720095d88406482"
+    },
+    "qwen3.8/qwen3.8-flash-next/v6": {
+      "approval_sha256": "bbe8b0f236457ec86a494437144dc26a901178634f242c9909bd335b1388fb64",
+      "approve_tag": "engine-v0.1.5-5b710c61",
+      "binary_sha256": "438ecd8692cec6884531afb6dcad00d0eb8a37810b3434ee687cad945bad2b5d",
+      "profiles": {
+        "qwen38-flash-next-single-262k": {
+          "receipt": {
+            "sha256": "f48e105303ae828ffb60295841d16978623c0b5eea89b728b8eaf8dd5c63b44a"
+          }
+        },
+        "qwen38-flash-next-single-262k-mtp": {
+          "receipt": {
+            "sha256": "e14d3838d0d406253e8d11126b9b85cb71481c31816eb8632194596833c6f780"
+          }
+        }
+      },
+      "runtime_id": "qwen38-flash-next-sage-rexl3-3.67",
+      "source_commit": "5b710c61554ea4a65ba798a32e3405a12ce3a9c1",
+      "source_tree": "cccd4ba24b6092b664f4a546b70c036dac1c2dd1"
     }
   },
   "schema": "rexl3.approval-registry.v1"

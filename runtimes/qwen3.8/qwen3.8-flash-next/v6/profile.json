@@ -1,0 +1,144 @@
+{
+  "configuration_state": "frozen",
+  "default_profile": "qwen38-flash-next-single-262k",
+  "profiles": {
+    "qwen38-flash-next-single-262k": {
+      "argv": [
+        "--model",
+        "@MODEL_DIR@",
+        "--draft",
+        "@DRAFT_DIR@",
+        "--max-model-len",
+        "262144",
+        "--spec",
+        "auto",
+        "--prefix-cache",
+        "on",
+        "--no-vision",
+        "--served-model-name",
+        "default",
+        "--slots",
+        "16",
+        "--queue-timeout",
+        "1500",
+        "--host",
+        "@HTTP_HOST@",
+        "--port",
+        "@HTTP_PORT@",
+        "--sampling-defaults",
+        "@BUNDLE_DIR@/config/sampling_defaults.json"
+      ],
+      "capabilities": {
+        "audio": false,
+        "images": false,
+        "json_schema": true,
+        "prefix_cache": true,
+        "reasoning": true,
+        "sse": true,
+        "text": true,
+        "tools": true,
+        "video": false
+      },
+      "env": {
+        "REXL3_NGRAM_WARM": "0"
+      },
+      "files": {
+        "config/sampling_defaults.json": "a8fc3f7b71d12e59a369ed990cba63107fa3f9761b917fcbb6e65dbe224d1871"
+      },
+      "http_host": "127.0.0.1",
+      "http_port": 8899,
+      "kind": "single",
+      "readiness_timeout_s": 600,
+      "site_fields": [
+        "http_host",
+        "http_port"
+      ],
+      "smoke_request": {
+        "max_tokens": 2048,
+        "messages": [
+          {
+            "content": "Reply with the single word: ready",
+            "role": "user"
+          }
+        ],
+        "model": "default"
+      }
+    },
+    "qwen38-flash-next-single-262k-mtp": {
+      "argv": [
+        "--model",
+        "@MODEL_DIR@",
+        "--max-model-len",
+        "262144",
+        "--spec",
+        "mtp",
+        "--prefix-cache",
+        "on",
+        "--no-vision",
+        "--served-model-name",
+        "default",
+        "--slots",
+        "2",
+        "--queue-timeout",
+        "1500",
+        "--host",
+        "@HTTP_HOST@",
+        "--port",
+        "@HTTP_PORT@",
+        "--sampling-defaults",
+        "@BUNDLE_DIR@/config/sampling_defaults.json"
+      ],
+      "capabilities": {
+        "audio": false,
+        "images": false,
+        "json_schema": true,
+        "prefix_cache": true,
+        "reasoning": true,
+        "sse": true,
+        "text": true,
+        "tools": true,
+        "video": false
+      },
+      "env": {
+        "REXL3_NGRAM_WARM": "0"
+      },
+      "files": {
+        "config/sampling_defaults.json": "a8fc3f7b71d12e59a369ed990cba63107fa3f9761b917fcbb6e65dbe224d1871"
+      },
+      "http_host": "127.0.0.1",
+      "http_port": 8899,
+      "kind": "single",
+      "readiness_timeout_s": 600,
+      "runtime_id": "qwen38-flash-next-mtp-sage-rexl3-3.67",
+      "site_fields": [
+        "http_host",
+        "http_port",
+        "model_dir"
+      ],
+      "smoke_request": {
+        "max_tokens": 2048,
+        "messages": [
+          {
+            "content": "Reply with the single word: ready",
+            "role": "user"
+          }
+        ],
+        "model": "default"
+      }
+    }
+  },
+  "qualification": {
+    "evidence": [],
+    "state": "unverified"
+  },
+  "runtime_id": "qwen38-flash-next-sage-rexl3-3.67",
+  "schema": "rexl3.runtime-profile.v1",
+  "source": {
+    "commit": "b80f9fcb379c24907efb22e021a0ab80705a9e4b",
+    "path": "docs/examples/cluster.qwen38-flash-next-exl3-3.05-single.json",
+    "repository": "REXL3/REXL3-dev",
+    "sha256": "af6dc416551d8e8c1955edd1dcb4c93702064b71a80bff81ff634421c518c50b"
+  },
+  "state": "final",
+  "target_repo": "r0b0tlab/Qwen3.8-Flash-Next-EXL3-3.67bpw-SAGE-REXL3"
+}

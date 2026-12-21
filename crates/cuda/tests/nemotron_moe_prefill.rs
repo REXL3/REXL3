@@ -1089,6 +1089,7 @@ fn bench_layer(label: &str, layer: &PrefillMoe, other: &PrefillMoe, bytes: &Byte
             .map(|i| DevBuf::from_slice(&Rng(8000 + 31 * i as u64 + rows as u64).vec(rows * HIDDEN, -1.0, 1.0)).unwrap())
             .collect();
         let mut out = DevBuf::zeroed(rows * HIDDEN * 4).unwrap();
+        gb_cuda::rt::device_sync().unwrap(); // legacy-stream uploads and clears land before st reads them
         let (mut t_p, mut t_d, mut t_c) = (Vec::new(), Vec::new(), Vec::new());
         // warm-up
         layer.forward_prefill_in(&mut ps, &hs[0], rows, &mut out, &st).unwrap();

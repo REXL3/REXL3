@@ -748,6 +748,85 @@ pub fn bf16_linear_f32(
     CudaError::check(rc)
 }
 #[allow(clippy::too_many_arguments)]
+/// Whether `dispatch_pair` instantiates `(k2, codebook)`: the codebook-2 (mul1) widths 5, 6, 7, 8, 10 and 12 (`ling_kda_proj_fused.cu`).
+pub fn pair_supported(k2: usize, codebook: i32) -> bool {
+    codebook == 2 && matches!(k2, 5 | 6 | 7 | 8 | 10 | 12)
+}
+
+/// Whether `dispatch_triple` instantiates `(qkv, f, g)`: the qkv and f/g widths of the Ling-3.1 pack (7,6), (6,6), (7,7) and of
+/// the Ling-3.2 pack at 5 and 6 bits (10,10), (12,10), (12,12). `f` and `g` must share their width. Anything else falls back to
+/// the separate EXL3 launches at the call site.
+pub fn triple_supported(k2_qkv: usize, k2_f: usize, k2_g: usize, codebook: i32) -> bool {
+    codebook == 2 && k2_f == k2_g && matches!((k2_qkv, k2_f), (7, 6) | (6, 6) | (7, 7) | (10, 10) | (12, 10) | (12, 12))
+}
+
+/// The split-K and warp-K plan `plan_for` in `ling_kda_proj_fused.cu` picks for one `[k -> n]` projection: `(sk, wk)`. The same
+/// arithmetic as the CUDA planner (pinned in `dispatch_table_tests`).
+pub fn plan_for(k: usize, n: usize) -> (usize, usize) {
+    const BLOCKS: usize = 192;
+    const MIN_TILES: usize = 8;
+    let (kt, nb) = (k / 16, n / 128);
+    let (mut sk, mut wk) = (1usize, if nb >= 64 { 8 } else { 4 });
+    if nb < 64 {
+        // a narrow layer needs K splits to fill the SMs at all
+        while nb * sk < BLOCKS && sk < 64 {
+            sk *= 2;
+        }
+    }
+    while (wk > 4 || sk > 1) && (kt % (sk * wk) != 0 || kt / (sk * wk) < MIN_TILES) {
+        if wk > 4 {
+            wk = 4;
+        } else if sk > 1 {
+            sk /= 2;
+        } else {
+            break;
+        }
+    }
+    (sk, wk)
+}
+
+/// Whether the gate/up pair may carry the SwiGLU down-rotation epilogue (`fused_decode_pair_ext` with `down_suh`). The C launcher
+/// takes that epilogue only on two unsplit (SK = 1), equal-width projections: Ling-3.1's 10240-wide dense gate/up pass, Ling-3.2-Air's
+/// 6144-wide ones (SK = 4) do not, and take the separate swiglu rotation instead.
+pub fn pair_down_fusion_ok(k: usize, n0: usize, n1: usize) -> bool {
+    n0 == n1 && plan_for(k, n0).0 == 1 && plan_for(k, n1).0 == 1
+}
+
+/// Whether the fused KDA triple (`norm_rot_in_triple_ext`, `fused_decode_triple`) can launch on `k -> n0, n1, n2` (qkv, f, g).
+/// `gb_ling_norm_rot_in_triple` and `gb_ling_kda_proj_fused_triple` run all three projections unsplit (SK = 1) at one warp-K width
+/// and refuse any other plan with cudaErrorInvalidValue. Ling-3.1's KDA (8192 channels: every plan SK = 1) passes. Ling-3.2-Air's
+/// f/g (4096 channels, 32 column blocks) plan SK = 4, so the triple is refused and the call site takes the separate launches.
+pub fn triple_plan_ok(k: usize, n0: usize, n1: usize, n2: usize) -> bool {
+    let (s0, w0) = plan_for(k, n0);
+    let (s1, w1) = plan_for(k, n1);
+    let (s2, w2) = plan_for(k, n2);
+    s0 == 1 && s1 == 1 && s2 == 1 && w0 == w1 && w1 == w2
+}
+
+/// Whether `dispatch_single` instantiates `(k2, codebook)`: 3.5, 5, 6 and 8 bits (`k2` 7, 10, 12, 16).
+pub fn single_supported(k2: usize, codebook: i32) -> bool {
+    codebook == 2 && matches!(k2, 7 | 10 | 12 | 16)
+}
+
+/// The `(k2, codebook)` pairs `dispatch_pair` instantiated **before** the Ling-3.2-Air widths were added: the tables the flat
+/// Ling-3.1-flash pack has always dispatched from. A flat pack reads these predicates, never [`pair_supported`], so adding or
+/// removing a Ling-3.2 entry can never move a Ling-3.1 launch onto a kernel main did not run.
+pub fn pair_supported_flat(k2: usize, codebook: i32) -> bool {
+    codebook == 2 && matches!(k2, 5 | 6 | 7 | 8 | 10)
+}
+
+/// The `(k2, codebook)` pairs `dispatch_single` instantiated before the Ling-3.2 head width (`16`): `12`, `10`, `7`.
+pub fn single_supported_flat(k2: usize, codebook: i32) -> bool {
+    codebook == 2 && matches!(k2, 7 | 10 | 12)
+}
+
+/// The `(qkv, f)` widths `dispatch_triple` instantiated before the Ling-3.2 KDA widths: `(7,6)`, `(6,6)`, `(7,7)`. The CU
+/// dispatcher looks the pair up on `(k2_0, k2_12)` and runs **both** `f` and `g` at that width, so the flat pack's fused triple is
+/// one of exactly these (`ling_kda_proj_fused.cu`, the pre-#513 `GB_TRIPLE` list).
+pub fn triple_supported_flat(k2_qkv: usize, k2_f: usize, codebook: i32) -> bool {
+    codebook == 2 && matches!((k2_qkv, k2_f), (7, 6) | (6, 6) | (7, 7))
+}
+
 pub fn fused_decode_triple(
     x: &DevBuf,
     p0: Proj<'_>,
@@ -764,6 +843,10 @@ pub fn fused_decode_triple(
     st: &Stream,
 ) -> Result<(), CudaError> {
     debug_assert!(p0.k == p1.k && p1.k == p2.k && p1.k2 == p2.k2 && p0.codebook == p1.codebook && p1.codebook == p2.codebook);
+    // an unlisted width is refused before anything launches (the caller takes the separate EXL3 launches)
+    if !triple_supported(p0.k2, p1.k2, p2.k2, p0.codebook) {
+        return Err(INVALID);
+    }
     if m == 0
         || x.bytes() < m * p0.k * x_dtype.size()
         || p0.y.bytes() < m * p0.n * y_dtype0.size()
@@ -1453,4 +1536,104 @@ pub fn topk_f16(
         )
     };
     CudaError::check(rc)
+}
+
+#[cfg(test)]
+mod dispatch_table_tests {
+    use super::{pair_supported, single_supported, triple_supported};
+    use std::collections::BTreeSet;
+
+    /// The `GB_<KIND>(a, b)` instantiations listed in the dispatch functions of `ling_kda_proj_fused.cu` (the `#define` line is
+    /// skipped), as the integers of each call.
+    fn listed(src: &str, kind: &str) -> BTreeSet<Vec<usize>> {
+        src.lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with(kind) && l.contains('(') && !l.starts_with("#"))
+            .map(|l| {
+                let inner = &l[l.find('(').unwrap() + 1..l.find(')').unwrap()];
+                inner.split(',').map(|x| x.trim().parse::<usize>().unwrap()).collect()
+            })
+            .collect()
+    }
+
+    /// Every width the CUDA tables list is accepted by the Rust predicate, and nothing else at codebook 2 is.
+    #[test]
+    fn the_predicates_accept_exactly_the_cu_instantiations() {
+        let src = include_str!("../csrc/ling_kda_proj_fused.cu");
+        let pairs = listed(src, "GB_PAIR(");
+        let triples = listed(src, "GB_TRIPLE(");
+        let singles = listed(src, "GB_SINGLE(");
+        assert!(!pairs.is_empty() && !triples.is_empty() && !singles.is_empty(), "the tables are parsed");
+
+        let accepted_pairs: BTreeSet<Vec<usize>> = (1..=16).filter(|&k| pair_supported(k, 2)).map(|k| vec![k]).collect();
+        assert_eq!(accepted_pairs, pairs.iter().map(|p| vec![p[0]]).collect());
+        let accepted_singles: BTreeSet<Vec<usize>> = (1..=16).filter(|&k| single_supported(k, 2)).map(|k| vec![k]).collect();
+        assert_eq!(accepted_singles, singles.iter().map(|p| vec![p[0]]).collect());
+
+        // the triple is (qkv, f=g): every (a, b) in 1..=16 squared
+        let accepted_triples: BTreeSet<Vec<usize>> = (1..=16)
+            .flat_map(|a| (1..=16).map(move |b| (a, b)))
+            .filter(|&(a, b)| triple_supported(a, b, b, 2))
+            .map(|(a, b)| vec![a, b])
+            .collect();
+        assert_eq!(accepted_triples, triples.iter().map(|t| vec![t[0], t[1]]).collect());
+
+        // the codebook gate, and f/g must match
+        assert!(!pair_supported(8, 0) && !single_supported(7, 1) && !triple_supported(7, 6, 7, 2));
+        // the Ling-3.2 widths are in the tables
+        assert!(triple_supported(10, 10, 10, 2) && triple_supported(12, 10, 10, 2) && triple_supported(12, 12, 12, 2));
+        assert!(pair_supported(12, 2) && single_supported(16, 2));
+    }
+
+    /// The flat (Ling-3.1) predicates are the pre-#513 CU tables exactly, and they are a subset of the general ones: a flat pack
+    /// can never be routed onto a width main did not instantiate, so adding the Ling-3.2 entries cannot move its numerics.
+    #[test]
+    fn the_flat_predicates_are_the_pre_513_tables() {
+        use super::{
+            pair_supported, pair_supported_flat, single_supported, single_supported_flat, triple_supported, triple_supported_flat,
+        };
+        // `dispatch_pair` before #513: 10, 8, 7, 6, 5 at codebook 2
+        let flat_pairs: Vec<usize> = (1..=32).filter(|&k| pair_supported_flat(k, 2)).collect();
+        assert_eq!(flat_pairs, vec![5, 6, 7, 8, 10]);
+        // `dispatch_single` before #513: 12, 10, 7
+        let flat_singles: Vec<usize> = (1..=32).filter(|&k| single_supported_flat(k, 2)).collect();
+        assert_eq!(flat_singles, vec![7, 10, 12]);
+        // `dispatch_triple` before #513: (7, 6), (6, 6), (7, 7) on (qkv, f)
+        let mut flat_triples = Vec::new();
+        for q in 1..=32 {
+            for f in 1..=32 {
+                if triple_supported_flat(q, f, 2) {
+                    flat_triples.push((q, f));
+                }
+            }
+        }
+        assert_eq!(flat_triples, vec![(6, 6), (7, 6), (7, 7)]);
+        // every flat width is also a general width (the Ling-3.2 entries are additions, never replacements)
+        assert!(flat_pairs.iter().all(|&k| pair_supported(k, 2)));
+        assert!(flat_singles.iter().all(|&k| single_supported(k, 2)));
+        assert!(flat_triples.iter().all(|&(q, f)| triple_supported(q, f, f, 2)));
+        // the Ling-3.2-only entries are refused for a flat pack (the invariance the family relies on)
+        assert!(!pair_supported_flat(12, 2) && !single_supported_flat(16, 2) && !triple_supported_flat(10, 10, 2));
+        assert!(!triple_supported_flat(12, 10, 2) && !triple_supported_flat(12, 12, 2));
+        // and the codebook gate holds on both sides
+        assert!(!pair_supported_flat(8, 0) && !single_supported_flat(10, 1) && !triple_supported_flat(7, 6, 0));
+    }
+
+    /// The host planner (`plan_for`, `triple_plan_ok`) mirrors the CUDA planner, pinned at both packs' KDA widths. Ling-3.2-Air's
+    /// f/g (4096 channels, 32 column blocks) plan SK = 4, and `gb_ling_norm_rot_in_triple` refuses that with cudaErrorInvalidValue
+    /// (the Bug 2 `CUDA error 1` in the window step). Ling-3.1's 8192-channel plans stay SK = 1, so its triple is unchanged.
+    #[test]
+    fn the_triple_gate_refuses_the_split_k_plans_and_keeps_ling31() {
+        use super::{plan_for, triple_plan_ok};
+        // Ling-3.1 (hidden 4096, 8192 channels): qkv 3 * 8192, f and g 8192; every plan unsplit at 8 warps
+        assert_eq!(plan_for(4096, 24576), (1, 8));
+        assert_eq!(plan_for(4096, 8192), (1, 8));
+        assert!(triple_plan_ok(4096, 24576, 8192, 8192));
+        // Ling-3.2-Air (hidden 2560, 4096 channels): qkv 3 * 4096 unsplit, f and g split K 4 ways at 4 warps
+        assert_eq!(plan_for(2560, 12288), (1, 8));
+        assert_eq!(plan_for(2560, 4096), (4, 4));
+        assert!(!triple_plan_ok(2560, 12288, 4096, 4096));
+        // the MLA direct q (2560 -> 6144, 48 column blocks) is narrow too: it splits K 4 ways at 4 warps
+        assert_eq!(plan_for(2560, 6144), (4, 4));
+    }
 }

@@ -96,6 +96,8 @@ struct Args {
     vision: bool,
     /// `--max-image-tokens N`; without it the family's own default.
     max_image_tokens: Option<usize>,
+    /// `--max-images-per-request N`: how many images one request may carry; without it the model's own default (`ServeOptions`' 4).
+    max_images_per_request: Option<usize>,
     /// Video input, for a family whose tower encodes it: `--max-video-frames`, `--max-video-tokens`, `--video-pruning-rate`,
     /// `--video-evs-strict`; `--no-video` leaves it off.
     video: bool,
@@ -227,6 +229,7 @@ fn parse_from(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         reasoning_unverified: false,
         vision: true,
         max_image_tokens: None,
+        max_images_per_request: None,
         video: true,
         video_options: Default::default(),
         image_preparation: Default::default(),
@@ -267,6 +270,8 @@ fn parse_from(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut tp_flags = TpFlags::default();
     // the rendered-prompt cap and the processing reserve follow the context window unless a flag names them (in either order)
     let (mut rendered_flag, mut reserve_flag) = (false, false);
+    // the retained image credits follow `--max-images-per-request` unless this flag names them
+    let mut image_retained_flag = false;
     while let Some(k) = it.next() {
         let mut val = |name: &str| it.next().ok_or_else(|| format!("{name} needs a value"));
         match k.as_str() {
@@ -366,7 +371,8 @@ fn parse_from(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             }
             "--image-retained-bytes" => {
                 a.image_preparation.retained_bytes =
-                    val("--image-retained-bytes")?.parse().map_err(|_| "invalid image retained byte limit")?
+                    val("--image-retained-bytes")?.parse().map_err(|_| "invalid image retained byte limit")?;
+                image_retained_flag = true;
             }
             "--image-preparation-workers" => {
                 a.image_preparation.workers =
@@ -387,6 +393,15 @@ fn parse_from(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             }
             "--max-image-tokens" => {
                 a.max_image_tokens = Some(val("--max-image-tokens")?.parse().map_err(|_| "--max-image-tokens must be a number")?)
+            }
+            "--max-images-per-request" => {
+                let n = val("--max-images-per-request")?
+                    .parse::<usize>()
+                    .map_err(|_| "--max-images-per-request must be a positive integer")?;
+                if n == 0 {
+                    return Err("--max-images-per-request must be at least 1".into());
+                }
+                a.max_images_per_request = Some(n);
             }
             "--vision-cache-mib" => {
                 a.vision_cache_bytes = val("--vision-cache-mib")?
@@ -606,6 +621,21 @@ fn parse_from(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
     if !reserve_flag {
         a.request_limits.processing_reserve_bytes = a.request_limits.derived_reserve();
     }
+    // the retained image credits follow the image count: the worst case of `n` full-size images, checked before the gate is built so a
+    // count past the 4 GiB semaphore limit fails by name instead of as an opaque preparation error
+    if !a.vision && a.max_images_per_request.is_some() {
+        eprintln!("rexl3 level=warn event=flag_ignored flag=--max-images-per-request reason=\"--no-vision is set\"");
+    }
+    if !image_retained_flag {
+        if let Some(n) = a.max_images_per_request {
+            let need = gb_server::vision::max_retained_bytes_for_images(n, gb_server::vision::Limits::default().max_bytes)
+                .filter(|&b| b <= u32::MAX as usize)
+                .ok_or_else(|| {
+                    format!("--max-images-per-request {n}: auto-scaled image retained reserve exceeds the 4 GiB preparation semaphore limit; lower --max-images-per-request or set --image-retained-bytes explicitly")
+                })?;
+            a.image_preparation.retained_bytes = a.image_preparation.retained_bytes.max(need);
+        }
+    }
     a.request_limits.validate()?;
     gb_server::access::HostPolicy::new(None, &a.allowed_hosts)?;
     // a server other machines can reach is not started open by accident: it has a key, or the operator said it should have none
@@ -692,6 +722,16 @@ fn runtime_config(a: &Args) -> RuntimeConfig {
     }
 }
 
+/// The request-side image policy the server enforces (`gb_server::vision::Limits`): the token budget, and the image count when a flag names
+/// one. `with_max_images` also scales the aggregate byte budget, so the count and the bytes move together.
+fn vision_limits(a: &Args) -> gb_server::vision::Limits {
+    let limits = gb_server::vision::Limits { max_tokens_per_image: a.max_image_tokens.unwrap_or(4096), ..Default::default() };
+    match a.max_images_per_request {
+        Some(n) => limits.with_max_images(n),
+        None => limits,
+    }
+}
+
 fn serve_options(a: &Args, vision_slot: Option<gb_model::serve::VisionSlot>) -> gb_model::serve::ServeOptions {
     let mut o = gb_model::serve::ServeOptions::new(a.model.clone());
     o.slots = a.slots;
@@ -706,6 +746,9 @@ fn serve_options(a: &Args, vision_slot: Option<gb_model::serve::VisionSlot>) -> 
     o.kv_headroom_tokens = a.kv_headroom_tokens;
     o.vision = vision_slot;
     o.max_image_tokens = a.max_image_tokens.unwrap_or(4096);
+    if let Some(n) = a.max_images_per_request {
+        o.max_images_per_request = n;
+    }
     o.allow_unvalidated_pack = a.allow_unvalidated_pack;
     o.verify_pack = a.verify_pack;
     o.spec_tree = a.spec_tree;
@@ -951,11 +994,9 @@ fn server_image_preprocessor(a: &Args) -> Result<Option<std::sync::Arc<dyn gb_vi
 /// the prefix cache namespace and the TP plan flags all read it from there). A value the family does not implement is an
 /// error that names the values it accepts.
 fn apply_kv_dtype(family_id: &str, value: &str) -> Result<(), String> {
-    match gb_server::kv_dtype::resolve(family_id, value)? {
-        gb_server::kv_dtype::Selected::DeepseekV41(f) => std::env::set_var(gb_cuda::dsv4_kvq4::KV_FMT_ENV, f.name()),
-        gb_server::kv_dtype::Selected::Nemotron(d) => std::env::set_var(gb_cuda::nemotron_attn::KV_DTYPE_ENV, d.name()),
-        // the family's one format, stated: nothing to select
-        gb_server::kv_dtype::Selected::Fixed(_) => {}
+    // a family with one format has no variable to write: the flag only stated it
+    if let Some((var, format)) = gb_server::kv_dtype::resolve(family_id, value)?.export() {
+        std::env::set_var(var, format);
     }
     Ok(())
 }
@@ -1058,9 +1099,9 @@ async fn serve_main() {
             if !e.is_empty() {
                 eprintln!("error: {e}");
             }
-            eprintln!("usage: rexl3-serve --model DIR [--draft DIR] [--port 8889] [--host 127.0.0.1] [--allowed-host NAME ...] [--body-read-timeout 30] [--api-key-file PATH] [--allow-keyless-network-bind] [--max-model-len N] [--served-model-name NAME] [--backend mock|cuda] [--slots N (default 8; fewer when the box holds fewer, unless the flag is given)] [--spec auto|mtp|copy|none] [--no-drafts] [--default-max-tokens N (0 = whole window)] [--default-thinking off|template (default off: a request that names neither enable_thinking nor reasoning_effort does not think; template: the chat template's own default)] [--default-reasoning-effort LEVEL (a request that names no effort and does not turn thinking off gets this level; a request that names an effort or sets enable_thinking false keeps its own)] [--reasoning-unverified (offer declared reasoning controls the template check refuses)] [--sampling-defaults FILE (the profile's per-mode sampling defaults, runtimes/SCHEMA.md)] [--kv-tokens N] [--kv-headroom-tokens N (0)] [--prefill-chunk N] [--window-rows N (up to 128)] [--no-vision] [{kv}] [--max-image-tokens N] [--no-video] [--max-video-frames N (32)] [--max-video-tokens N (4096)] [--video-pruning-rate Q (0 = off)] [--video-evs-strict] [--chat-format ID] [--allow-unvalidated-pack] [--intervention DIR (refused: not applied in this build)] [--verify-pack] [--no-spec-tree] [--prefix-cache on|off|pool] [--prefix-cache-mib N] [--tp-ranks N (2 or more) --tp-rank 0..N-1 --tp-peer HOST:PORT (rank 0's rendezvous address, the same on every rank; REXL3_TP_RANKS, REXL3_TP_RANK, REXL3_TP_PEER) [--tp-connect-timeout SECS (default 900)] [--tp-ready-timeout SECS (default 1800)] [--tp-peer-timeout SECS (default 15)]] [--queue-depth N] [--queue-timeout SECS] [--admission-backfill-rounds N (strict FIFO when omitted)] [--request-timeout SECS (default 1800)] [--write-stall SECS (default 30)] [--heartbeat-stale-secs SECS (default 60)] [--loading-budget SECS (default 1800)] [--prefill-budget SECS (default 1800)] [--header-read-timeout SECS (default 30)] [--shutdown-grace SECS] [--unready-after N] [--exit-after N] [--mock SPEC (test only)]", kv = gb_server::kv_dtype::USAGE);
+            eprintln!("usage: rexl3-serve --model DIR [--draft DIR] [--port 8889] [--host 127.0.0.1] [--allowed-host NAME ...] [--body-read-timeout 30] [--api-key-file PATH] [--allow-keyless-network-bind] [--max-model-len N] [--served-model-name NAME] [--backend mock|cuda] [--slots N (default 8; fewer when the box holds fewer, unless the flag is given)] [--spec auto|mtp|copy|none] [--no-drafts] [--default-max-tokens N (0 = whole window)] [--default-thinking off|template (default off: a request that names neither enable_thinking nor reasoning_effort does not think; template: the chat template's own default)] [--default-reasoning-effort LEVEL (a request that names no effort and does not turn thinking off gets this level; a request that names an effort or sets enable_thinking false keeps its own)] [--reasoning-unverified (offer declared reasoning controls the template check refuses)] [--sampling-defaults FILE (the profile's per-mode sampling defaults, runtimes/SCHEMA.md)] [--kv-tokens N] [--kv-headroom-tokens N (0)] [--prefill-chunk N] [--window-rows N (up to 128)] [--no-vision] [{kv}] [--max-image-tokens N] [--max-images-per-request N (default 4)] [--no-video] [--max-video-frames N (32)] [--max-video-tokens N (4096)] [--video-pruning-rate Q (0 = off)] [--video-evs-strict] [--chat-format ID] [--allow-unvalidated-pack] [--intervention DIR (refused: not applied in this build)] [--verify-pack] [--no-spec-tree] [--prefix-cache on|off|pool] [--prefix-cache-mib N] [--tp-ranks N (2 or more) --tp-rank 0..N-1 --tp-peer HOST:PORT (rank 0's rendezvous address, the same on every rank; REXL3_TP_RANKS, REXL3_TP_RANK, REXL3_TP_PEER) [--tp-connect-timeout SECS (default 900)] [--tp-ready-timeout SECS (default 1800)] [--tp-peer-timeout SECS (default 15)]] [--queue-depth N] [--queue-timeout SECS] [--admission-backfill-rounds N (strict FIFO when omitted)] [--request-timeout SECS (default 1800)] [--write-stall SECS (default 30)] [--heartbeat-stale-secs SECS (default 60)] [--loading-budget SECS (default 1800)] [--prefill-budget SECS (default 1800)] [--header-read-timeout SECS (default 30)] [--shutdown-grace SECS] [--unready-after N] [--exit-after N] [--mock SPEC (test only)]", kv = gb_server::kv_dtype::USAGE);
             eprintln!("       Resource defaults: --max-body-mib 64 --max-total-request-mib 128 --max-json-nodes 300000 --max-json-depth 128 --max-rendered-prompt-mib (16 bytes per --max-model-len token, at least 1; 4 for 262144) --preparation-concurrency 2 --preparation-queue 64 --processing-reserve-mib (2048, or the price of one prompt at the rendered cap, 448 bytes a byte, when that is more); --model-alias NAME (repeatable). TLS/auth belongs at the loopback proxy, not a secret argv flag.");
-            eprintln!("image flags: --image-urls off|on (default off; security review required); --image-url-max-bytes N (10485760 max); --image-url-connect-timeout SEC (10); --image-url-total-timeout SEC (30); --image-preparation-bytes N (2147483648); --image-retained-bytes N (134217728); --image-preparation-workers N (2); --image-preparation-backlog N (64); --image-preparation-wait SEC (300); --image-preparation-deadline SEC (1800); --vision-cache-mib N (256; 0 turns the image feature cache off)");
+            eprintln!("image flags: --image-urls off|on (default off; security review required); --image-url-max-bytes N (10485760 max); --image-url-connect-timeout SEC (10); --image-url-total-timeout SEC (30); --image-preparation-bytes N (2147483648); --image-retained-bytes N (134217728); --image-preparation-workers N (2); --image-preparation-backlog N (64); --image-preparation-wait SEC (300); --image-preparation-deadline SEC (1800); --max-images-per-request N (4; scales the retained credits when --image-retained-bytes is omitted); --vision-cache-mib N (256; 0 turns the image feature cache off)");
             eprintln!("       rexl3-serve --version");
             eprintln!("       rexl3-serve --print-fingerprints --model DIR [--draft DIR]");
             eprintln!("       rexl3-serve --print-crc32 --model DIR");
@@ -1133,13 +1174,15 @@ async fn serve_main() {
         None
     };
     // Complete fallible CPU setup and binding BEFORE starting the CUDA owner. A tokenizer/template/bind error must never exit concurrent with CUDA initialization.
-    let tok = Arc::new(Tok::from_dir(&a.model).unwrap_or_else(|e| fail(&e)));
+    let mut format =
+        FormatRegistry::builtin().open(&a.model, a.chat_format.as_deref().or(family_format)).unwrap_or_else(|e| fail(&e));
+    // the format says which tokenizer file it is laid out for: a `tekken.json` in a pack is read only for a format that uses it
+    let tok = if format.uses_tekken() { Tok::from_dir_tekken(&a.model) } else { Tok::from_dir(&a.model) };
+    let tok = Arc::new(tok.unwrap_or_else(|e| fail(&e)));
     if tok.eos.is_empty() {
         // without an end-of-turn id a reply could only end at max_tokens
         fail("generation_config.json names no eos_token_id: a reply could never stop on its own");
     }
-    let mut format =
-        FormatRegistry::builtin().open(&a.model, a.chat_format.as_deref().or(family_format)).unwrap_or_else(|e| fail(&e));
     // video input: on when vision is on and the family's tower encodes video (the format refuses a video part by name otherwise)
     if a.video && vision_slot.is_some() && a.backend == "cuda" && gb_model::serve::family_encodes_video(&a.model).unwrap_or(false)
     {
@@ -1223,7 +1266,7 @@ async fn serve_main() {
         reasoning_caps,
         vision: vision_slot.zip(image_pp).map(|(slot, pp)| gb_server::http::VisionHandle {
             slot,
-            limits: gb_server::vision::Limits { max_tokens_per_image: a.max_image_tokens.unwrap_or(4096), ..Default::default() },
+            limits: vision_limits(&a),
             pp,
             gate: gb_server::preparation::PreparationGate::new(a.image_preparation).unwrap_or_else(|e| fail(&e)),
             ingress: gb_server::vision_ingress::HttpsIngress::new(a.image_ingress).unwrap_or_else(|e| fail(&e)),
@@ -1608,6 +1651,57 @@ mod tests {
     }
 
     #[test]
+    fn max_images_per_request_is_off_by_default_and_reaches_the_serve_options_and_the_vision_limits() {
+        let mib = 1usize << 20;
+        let a = parsed(&["--model", "/m"]).unwrap();
+        assert_eq!(a.max_images_per_request, None);
+        assert_eq!(serve_options(&a, None).max_images_per_request, 4, "the model's own default");
+        assert_eq!(a.image_preparation.retained_bytes, 128 * mib, "the shipped retained credits, untouched");
+        assert_eq!(vision_limits(&a), gb_server::vision::Limits::default());
+
+        let a = parsed(&["--model", "/m", "--max-images-per-request", "16"]).unwrap();
+        assert_eq!(a.max_images_per_request, Some(16));
+        assert_eq!(serve_options(&a, None).max_images_per_request, 16);
+        // the aggregate byte budget follows the count, and the retained credits scale to the worst case of 16 full-size images
+        let l = vision_limits(&a);
+        assert_eq!((l.max_images, l.max_total_bytes), (16, 16 * l.max_bytes));
+        assert_eq!((l.max_bytes, l.max_tokens_per_image), (10 * mib, 4096), "the other limits are the defaults");
+        let need = gb_server::vision::max_retained_bytes_for_images(16, l.max_bytes).unwrap();
+        assert_eq!(a.image_preparation.retained_bytes, need);
+        assert!(need > 128 * mib, "sixteen images need more than the four-image default: {need}");
+        assert!(a.image_preparation.retained_bytes <= u32::MAX as usize);
+        // --max-image-tokens still moves the token budget, with the count's own scaling
+        let both = parsed(&["--model", "/m", "--max-images-per-request", "8", "--max-image-tokens", "1024"]).unwrap();
+        assert_eq!((vision_limits(&both).max_images, vision_limits(&both).max_tokens_per_image), (8, 1024));
+
+        // a retained byte limit named by hand is kept, whatever the count asks for
+        let a = parsed(&["--model", "/m", "--max-images-per-request", "16", "--image-retained-bytes", "536870912"]).unwrap();
+        assert_eq!(a.image_preparation.retained_bytes, 512 * mib);
+        let a = parsed(&["--model", "/m", "--image-retained-bytes", "536870912", "--max-images-per-request", "16"]).unwrap();
+        assert_eq!(a.image_preparation.retained_bytes, 512 * mib, "either order");
+
+        for (value, want) in [
+            ("0", "--max-images-per-request must be at least 1"),
+            ("abc", "--max-images-per-request must be a positive integer"),
+            ("-2", "--max-images-per-request must be a positive integer"),
+            ("1.5", "--max-images-per-request must be a positive integer"),
+        ] {
+            let e = parsed(&["--model", "/m", "--max-images-per-request", value]).err().unwrap();
+            assert!(e.contains(want), "{value}: {e}");
+        }
+        assert!(parsed(&["--model", "/m", "--max-images-per-request"]).err().unwrap().contains("needs a value"));
+
+        // a count whose worst case passes the 4 GiB semaphore limit is refused by name, not as an opaque gate error
+        let e = parsed(&["--model", "/m", "--max-images-per-request", "1000"]).err().unwrap();
+        assert!(e.starts_with("--max-images-per-request 1000:"), "{e}");
+        assert!(e.contains("4 GiB preparation semaphore limit") && e.contains("--image-retained-bytes"), "{e}");
+        // ... and the explicit flag is what an operator who wants that count sets
+        let a = parsed(&["--model", "/m", "--max-images-per-request", "1000", "--image-retained-bytes", "1073741824"]).unwrap();
+        assert_eq!((a.max_images_per_request, a.image_preparation.retained_bytes), (Some(1000), 1 << 30));
+        assert_eq!(serve_options(&a, None).max_images_per_request, 1000);
+    }
+
+    #[test]
     fn body_read_timeout_defaults_to_thirty_seconds_and_takes_whole_seconds_in_range() {
         let parse = |extra: &[&str]| parse_from(["--model", "/m"].iter().chain(extra).map(|s| s.to_string()));
         assert_eq!(parse(&[]).unwrap().request_limits.body_read_timeout, Duration::from_secs(30));
@@ -1796,6 +1890,7 @@ mod tests {
     fn clear_kv_env() {
         std::env::remove_var(gb_cuda::dsv4_kvq4::KV_FMT_ENV);
         std::env::remove_var(gb_cuda::nemotron_attn::KV_DTYPE_ENV);
+        std::env::remove_var(gb_cuda::qfn_kv::KV_FMT_ENV);
     }
 
     fn family_dir(name: &str) -> String {
@@ -1875,8 +1970,11 @@ mod tests {
             assert_eq!(
                 gb_server::build_info::kv_field(
                     Some("deepseek_v41"),
-                    gb_cuda::nemotron_attn::configured_kv_dtype().unwrap(),
-                    true
+                    gb_server::build_info::KvFormats {
+                        nemotron: gb_cuda::nemotron_attn::configured_kv_dtype().unwrap(),
+                        dsv41_q4: true,
+                        ..Default::default()
+                    }
                 )
                 .as_deref(),
                 Some("kvq4")
@@ -1925,12 +2023,11 @@ mod tests {
         let nothing_selected = |what: &str| {
             assert!(std::env::var_os(gb_cuda::dsv4_kvq4::KV_FMT_ENV).is_none(), "{what}");
             assert!(std::env::var_os(gb_cuda::nemotron_attn::KV_DTYPE_ENV).is_none(), "{what}");
+            assert!(std::env::var_os(gb_cuda::qfn_kv::KV_FMT_ENV).is_none(), "{what}");
         };
-        for (fixture, id, name, own) in [
-            ("glm53", "glm5_next", "GLM-5.3", "fp16"),
-            ("ling31-flash-1019", "bailing_moe_v3", "Ling-3.1", "bf16"),
-            ("qwen_flash_next", "qwen_flash_next", "Qwen3.8-Flash-Next", "bf16"),
-        ] {
+        for (fixture, id, name, own) in
+            [("glm53", "glm5_next", "GLM-5.3", "fp16"), ("ling31-flash-1019", "bailing_moe_v3", "Ling-3.1", "bf16")]
+        {
             let dir = family_dir(fixture);
             // without the flag, and with the value that names the family's format: the same boot, nothing exported, and no KV
             // field in the fingerprint either way
@@ -1938,7 +2035,7 @@ mod tests {
                 clear_kv_env();
                 boot_args(&dir, kv).unwrap_or_else(|e| panic!("{fixture} with {kv:?}: {e}"));
                 nothing_selected(fixture);
-                assert_eq!(gb_server::build_info::kv_field(Some(id), gb_cuda::nemotron_attn::KvDtype::F16, false), None);
+                assert_eq!(gb_server::build_info::kv_field(Some(id), Default::default()), None);
             }
             for value in ["fp16", "bf16", "q4", "int8"].into_iter().filter(|v| *v != own) {
                 let e = boot_args(&dir, Some(value)).err().unwrap();
@@ -1949,6 +2046,67 @@ mod tests {
                 nothing_selected(fixture);
             }
         }
+        clear_kv_env();
+    }
+
+    #[test]
+    fn qwen_flash_next_takes_bf16_only_and_keeps_int8_and_q4_env_only() {
+        let _g = KV_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = family_dir("qwen_flash_next");
+        let served = || gb_cuda::qfn_kv::QfnKvFmt::configured().unwrap();
+        // the flag's surface is exact: bf16, the release format, stated and not exported (owner decision on the lossy caches)
+        clear_kv_env();
+        boot_args(&dir, Some("bf16")).unwrap();
+        assert_eq!(served(), gb_cuda::qfn_kv::QfnKvFmt::Bf16);
+        assert!(std::env::var_os(gb_cuda::qfn_kv::KV_FMT_ENV).is_none(), "a family with one flag format exports nothing");
+        assert!(std::env::var_os(gb_cuda::dsv4_kvq4::KV_FMT_ENV).is_none(), "DeepSeek-V4.1's setting is not touched");
+        assert!(std::env::var_os(gb_cuda::nemotron_attn::KV_DTYPE_ENV).is_none(), "Nemotron's setting is not touched");
+        // without the flag the cache is bf16, and the environment's own experimental setting is what the model reads
+        clear_kv_env();
+        boot_args(&dir, None).unwrap();
+        assert_eq!(served(), gb_cuda::qfn_kv::QfnKvFmt::Bf16);
+        for (env_value, want) in [("int8", gb_cuda::qfn_kv::QfnKvFmt::Int8), ("q4", gb_cuda::qfn_kv::QfnKvFmt::Q4)] {
+            clear_kv_env();
+            boot_args(&dir, None).unwrap();
+            std::env::set_var(gb_cuda::qfn_kv::KV_FMT_ENV, env_value);
+            assert_eq!(served(), want, "REXL3_QFN_KV={env_value} stays the experimental opt-in");
+        }
+        clear_kv_env();
+        // the lossy formats are not on the flag surface: refused by name, and a refused value selects nothing
+        for value in ["int8", "q4", "fp16"] {
+            let e = boot_args(&dir, Some(value)).err().unwrap();
+            assert_eq!(
+                e,
+                format!(
+                    "--kv-dtype {value}: Qwen3.8-Flash-Next does not implement it; this model's KV cache is bf16 and it takes --kv-dtype bf16 only"
+                )
+            );
+            assert!(std::env::var_os(gb_cuda::qfn_kv::KV_FMT_ENV).is_none(), "a refused value selects nothing");
+        }
+        // fp8 is refused before the pack is read, with the family-neutral wording
+        let e = parse_from(["--model", "/m", "--kv-dtype", "fp8"].into_iter().map(String::from)).err().unwrap();
+        assert!(e.contains("evaluated and rejected") && !e.contains("NEMOTRON_KV_INT8.md"), "{e}");
+        clear_kv_env();
+    }
+
+    #[test]
+    fn inkling2_takes_bf16_through_the_flag_and_keeps_q4_env_only() {
+        let _g = KV_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        clear_kv_env();
+        let var = gb_model::families::inkling2_loop::engine::KV_DTYPE_ENV;
+        // the flag states the family's one flag format and writes nothing
+        apply_kv_dtype(gb_server::kv_dtype::INKLING2, "bf16").unwrap();
+        assert!(std::env::var_os(var).is_none(), "a family with one flag format exports nothing");
+        assert!(std::env::var_os(gb_cuda::dsv4_kvq4::KV_FMT_ENV).is_none(), "DeepSeek-V4.1's setting is not touched");
+        assert!(std::env::var_os(gb_cuda::qfn_kv::KV_FMT_ENV).is_none(), "Qwen's setting is not touched");
+        // q4 is the family's own experimental opt-in, not a flag value
+        for value in ["q4", "int8"] {
+            let e = apply_kv_dtype(gb_server::kv_dtype::INKLING2, value).unwrap_err();
+            assert!(e.starts_with(&format!("--kv-dtype {value}: Inkling-2-Mini does not implement it")), "{e}");
+            assert!(std::env::var_os(var).is_none(), "a refused value selects nothing");
+        }
+        std::env::set_var(var, "q4");
+        assert_eq!(std::env::var(var).unwrap(), "q4", "REXL3_KV_DTYPE=q4 stays the experimental opt-in");
         clear_kv_env();
     }
 

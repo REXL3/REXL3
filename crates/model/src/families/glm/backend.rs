@@ -63,6 +63,10 @@ pub struct GlmBackend {
     prefix_pool: bool,
     /// `REXL3_GLM_DIGEST_LOG`: the candidates handed to the engine, per row (host only; off unless set).
     digests: DigestLog,
+    /// Compact prompt readouts in flight, isolated by engine slot.
+    records: std::collections::BTreeMap<usize, gb_engine::score::RowRecords>,
+    /// Why this build refuses the readout by name (`None`: it serves it). Set by the engine for a pack with no recorded readout measurement.
+    score_refusal: Option<String>,
     /// The logits rows of each request of the last `step`, in its order (`RowBatch::seq_rows`).
     last_rows: crate::full_row::StepRows,
 }
@@ -85,6 +89,12 @@ fn row_of(c: &Candidates, r: usize, n: usize) -> RowOutput {
 }
 
 impl GlmBackend {
+    /// This backend refuses the readout by `why` (named for the operator) instead of serving it.
+    pub fn with_score_refusal(mut self, why: Option<String>) -> Self {
+        self.score_refusal = why;
+        self
+    }
+
     /// A backend that offers no drafts (the engine's own per-sequence drafter, if any, is used).
     pub fn new(m: GlmModel) -> Self {
         let slot_images = vec![Vec::new(); m.slots];
@@ -101,6 +111,8 @@ impl GlmBackend {
             prefix: None,
             prefix_pool: false,
             digests,
+            records: Default::default(),
+            score_refusal: None,
             last_rows: Vec::new(),
         }
     }
@@ -122,6 +134,8 @@ impl GlmBackend {
             prefix: None,
             prefix_pool: false,
             digests,
+            records: Default::default(),
+            score_refusal: None,
             last_rows: Vec::new(),
         }
     }
@@ -402,6 +416,75 @@ impl Backend for GlmBackend {
     fn quiesce(&mut self) -> Result<(), String> {
         gb_cuda::rt::device_sync().map_err(|e| e.to_string())
     }
+    /// Only the teacher-forced readout is served; last-row decisions scoring remains unsupported on GLM.
+    fn score_rows_supported(&self) -> bool {
+        self.score_refusal.is_none() && self.m.row_records_supported()
+    }
+    fn score_rows_refusal(&self) -> Option<String> {
+        // The build's own reason first (an unmeasured pack trait, set at boot), then the shape that refuses it by name: a
+        // tensor-parallel group or a tokenizer-rendered head would otherwise answer with the family's generic refusal.
+        self.score_refusal.clone().or_else(|| self.m.row_records_refusal())
+    }
+    fn score_begin(&mut self, slot: usize, all_rows: bool) {
+        self.records.remove(&slot);
+        if all_rows && self.m.row_records_supported() {
+            self.records.insert(slot, gb_engine::score::RowRecords::new(gb_engine::score::RECORD_TOP.min(TOKENIZER_VOCAB)));
+        }
+    }
+    fn take_score_records(&mut self, slot: usize) -> Option<gb_engine::score::RowRecords> {
+        self.records.remove(&slot)
+    }
+    fn score_slice(
+        &mut self,
+        slot: usize,
+        prompt: &[u32],
+        done: usize,
+        _cuts: &[usize],
+    ) -> Result<gb_engine::score::ScoreStep, BackendError> {
+        if let Some(e) = self.fatal.clone() {
+            return Err(e);
+        }
+        if let Some(why) = self.score_refusal.clone() {
+            // Defence in depth: the engine refuses such a request at validation, before any slot is reserved.
+            self.records.remove(&slot);
+            return Err(BackendError::refused(why));
+        }
+        if !self.records.contains_key(&slot) {
+            return Err(gb_engine::score::unsupported_backend());
+        }
+        let run = (|| -> Result<gb_engine::score::ScoreStep, ModelError> {
+            let n = prompt.len();
+            if done >= n {
+                return Err(ModelError::Request("empty or completed GLM score slice".into()));
+            }
+            if done == 0 {
+                self.m.begin_slot(slot)?;
+                if let Some(s) = self.spec.as_mut() {
+                    s.begin(slot);
+                }
+                self.digests.begin(slot);
+            }
+            self.slot_images[slot].clear();
+            self.m.set_dflash_from(slot, super::dflash::ctx_from(n, &[], done));
+            let chunk =
+                prefix::slice_rows_for(super::contract::current(), self.chunk.min(self.deadline_rows.unwrap_or(usize::MAX)));
+            let end = (done + chunk).min(n);
+            let chosen: Vec<i32> = (done..end).map(|i| prompt.get(i + 1).map_or(-1, |&t| t as i32)).collect();
+            let rec = self.records.get_mut(&slot).expect("checked above");
+            let last = self.m.prefill_readout(slot, done, &prompt[done..end], &chosen, end == n, rec)?;
+            let row = (end == n).then_some(last);
+            Ok(gb_engine::score::ScoreStep { done: end, row, captured: Vec::new() })
+        })();
+        run.map_err(|e| {
+            self.records.remove(&slot);
+            if e.is_fatal() {
+                self.record(&format!("prompt readout of slot {slot}"), &e, false);
+            } else {
+                self.drop_slot(slot);
+            }
+            self.fatal.clone().unwrap_or_else(|| BackendError::retryable(format!("prompt readout of slot {slot}: {e}")))
+        })
+    }
     /// The tokenizer's vocabulary: the model's logits are 154,880 wide but the last 24 ids are padding that is never offered.
     fn vocab_size(&self) -> usize {
         TOKENIZER_VOCAB
@@ -600,6 +683,7 @@ impl Backend for GlmBackend {
     }
 
     fn release(&mut self, slot: usize) {
+        self.records.remove(&slot);
         self.drop_slot(slot);
         // the slot's next request says for itself whether it reads full rows
         self.m.prompt_rows.watch(slot, false);

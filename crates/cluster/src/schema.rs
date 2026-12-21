@@ -29,6 +29,7 @@ pub const PLAN_FLAGS: &[&str] = &[
     "--no-vision",
     "--no-video",
     "--max-image-tokens",
+    "--max-images-per-request",
     "--max-video-frames",
     "--max-video-tokens",
     "--kv-dtype",
@@ -1402,6 +1403,28 @@ mod tests {
         assert!(has(&errs(&t), "NCCL_MAX_NCHANNELS is required"));
         let t = TWO_NODE.replace(r#""tp_port": 29600"#, r#""tp_port": 70000"#);
         assert!(has(&errs(&t), "70000 is not a port"));
+    }
+
+    #[test]
+    fn the_images_per_request_limit_is_a_plan_flag() {
+        // pinned once in serve.flags, every rank accepts it: the vision feature reserve is sized from it on every rank
+        let pinned = TWO_NODE.replace(r#""--slots", "2""#, r#""--slots", "2", "--max-images-per-request", "16""#);
+        assert_ne!(pinned, TWO_NODE, "the fixture must pin the flag");
+        let c = Cluster::parse(&pinned).unwrap_or_else(|e| panic!("{e:?}"));
+        assert!(c.serve.flags.iter().any(|f| f == "--max-images-per-request"), "{:?}", c.serve.flags);
+        // a node that moves it would plan a different reserve in lockstep: refused by name
+        let moved = pinned.replace(
+            r#""address": "192.0.2.4", "fabric_address": "198.51.100.4""#,
+            r#""address": "192.0.2.4", "fabric_address": "198.51.100.4", "flags": ["--max-images-per-request", "32"]"#,
+        );
+        let e = errs(&moved);
+        assert!(has(&e, "flag `--max-images-per-request` is 32 here but 16 in serve.flags"), "{e:?}");
+        // and a node that sets it where serve.flags does not pin it is refused too
+        let unpinned = TWO_NODE.replace(
+            r#""address": "192.0.2.4", "fabric_address": "198.51.100.4""#,
+            r#""address": "192.0.2.4", "fabric_address": "198.51.100.4", "flags": ["--max-images-per-request", "16"]"#,
+        );
+        assert!(has(&errs(&unpinned), "plan-affecting flag `--max-images-per-request` that serve.flags does not pin"));
     }
 
     #[test]

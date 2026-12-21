@@ -26,6 +26,7 @@
 //! `qsa::attend` with 32 parts, `ple::proj_window`) belong to windows alone and are not reachable from a prefill.
 #![allow(dead_code)]
 
+use super::backend::{ImageRows, ImageSplice};
 use super::config::{FlashNextConfig, Geom};
 use super::device::{FlashNextLayer, FlashNextWeights, MixerWeights, PleWeights};
 use super::graph_cache::{logs_evictions, GraphLru, GraphStats, CHAIN_GRAPH_CAP, WINDOW_GRAPH_CAP};
@@ -36,25 +37,29 @@ use crate::forward::{Candidates, Mode, PrefillPath};
 use crate::kvtables::{KvTables, BLOCK_TOKENS};
 use crate::pack::Pack;
 use crate::rows::RowBatch;
-use gb_cuda::attention::{self, BlockTable, PagedKv, RowIndex};
+use gb_cuda::attention::{self, AttnShape, BlockTable, RowIndex};
 use gb_cuda::exl3_linear::{Dtype, Exl3Weights, MAX_DECODE_ROWS};
 use gb_cuda::fn_mhc::{self, Mixer, PreScratch};
 use gb_cuda::gdn::{self, Batch, PreInputs, PreWeights, Record};
 use gb_cuda::glue::AttnPrepCfg;
 use gb_cuda::graph::{self, is_sticky, CaptureError, Graph};
-use gb_cuda::moe::{MoeDims, MoeExperts, SharedExpert};
+use gb_cuda::moe::{ExpertOwnership, MoeDims, MoeExperts, SharedExpert};
 use gb_cuda::moe_prefill::{finish_shared, PrefillScratch, SharedScratchBig};
+use gb_cuda::qfn_kv::{self, QfnKvFmt, QfnPagedKv};
 use gb_cuda::rt::{Event, HostStage};
 use gb_cuda::{fmoe, fn_glue, fn_moe, glue, hcx, logprob, mtpk, ple, qfn_verify, qsa, CudaError, DevBuf, Stream};
 use gb_engine::RowRequest;
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
 #[path = "model_dflash.rs"]
 mod dflash;
 pub use dflash::{tap_buffer_bytes, DflashAsk, DflashState};
+#[path = "model_tp.rs"]
+mod tp;
+pub use tp::{rank_extra_bytes as tp_rank_extra_bytes, rank_graphs, FlashNextTp};
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Positions of the PLE conv ring and of the QSA raw-key rings, per slot (both indexed by absolute position mod this).
@@ -185,6 +190,15 @@ fn put_table(stage: &mut HostStage, table: &mut BlockTable, tables: &[Vec<u32>],
     }
 }
 
+/// The RoPE position of each row: its cache index plus its slot's delta. A text-only slot keeps delta 0, so this is the cache index
+/// bit for bit. An image prompt sets a negative delta (the reference's M-RoPE T section advances slower than the token count, so text
+/// after an image sits past fewer positions than it has tokens); the rows then rotate at that compressed M-RoPE position, which is what
+/// attention uses (`rope_pos`), while the cache index keeps the true addressing. The sparse indexer's query rope takes these positions
+/// too ([`FlashNextModel::prepare_batch`] uploads them as `rope_pos`), so the two rotate in the same frame wherever a delta applies.
+fn rope_positions(positions: &[i32], row_slot: &[i32], delta: &[i32]) -> Vec<i32> {
+    positions.iter().zip(row_slot).map(|(&p, &sl)| p + delta.get(sl as usize).copied().unwrap_or(0)).collect()
+}
+
 /// Per GDN (linear-attention) layer, in layer order: the delta-rule state `S` (f32 `[slots][48][128][128]`) and the conv
 /// history (bf16 `[slots][3][10240]`).
 pub struct FlashNextGdnPools {
@@ -236,6 +250,9 @@ pub struct ModelOptions {
     pub prefill_rows: usize,
     /// Whether the n-gram table warm must complete before load returns (readiness gate).
     pub warm: bool,
+    /// The KV cache's format (`REXL3_QFN_KV`; `--kv-dtype` names bf16 only): bf16 pages, or the experimental int8 / q4
+    /// pages of `gb_cuda::qfn_kv`.
+    pub kv_fmt: QfnKvFmt,
 }
 
 /// The attention grid a captured graph was sized for: a power-of-two bucket of 512-token chunks covering the live
@@ -295,6 +312,9 @@ struct WindowKey {
     sparse: u64,
     /// Whether the window kernel folds the previous window's accepted rows in (`gdn::window_owed`).
     owed: bool,
+    /// Whether the window's graph ends with the device-side argmax pack (`qfn_verify::greedy_gather`): the device-verified
+    /// window captures the gather with the head, so a round pays one sync and one D2H.
+    dv: bool,
     /// Which record set the window fills: the two alternating sets (`recs_pool[0]` / `recs_pool[1]`), and a
     /// captured graph bakes the record pointers, so the parity is part of the key.
     rec_par: bool,
@@ -304,8 +324,9 @@ struct WindowKey {
 
 impl WindowKey {
     fn for_batch(b: &RowBatch, candidates: usize, grid: AttnGrid, features: GraphFeatures) -> Self {
-        Self::for_batch_owed(b, candidates, grid, features, false, false)
+        Self::for_batch_owed(b, candidates, grid, features, false, false, false)
     }
+    #[allow(clippy::too_many_arguments)] // the key's five facets, each its own field
     fn for_batch_owed(
         b: &RowBatch,
         candidates: usize,
@@ -313,6 +334,7 @@ impl WindowKey {
         features: GraphFeatures,
         owed: bool,
         rec_par: bool,
+        dv: bool,
     ) -> Self {
         let seq_ends = b.seq_start.iter().skip(1).fold(0, |bits, &end| bits | (1u64 << (end as usize - 1)));
         Self {
@@ -322,6 +344,7 @@ impl WindowKey {
             candidates,
             sparse: sparse_rows(&b.positions, features.qsa_trunk),
             owed,
+            dv,
             rec_par,
             features,
             grid,
@@ -419,9 +442,9 @@ pub struct FlashNextModel {
     pub opts: ModelOptions,
     pub stream: Stream,
     /// Paged KV of the 12 trunk attention layers, in layer order (`PagedKv::with_shape(pages, geom.attn)`).
-    pub kv: Vec<PagedKv>,
+    pub kv: Vec<QfnPagedKv>,
     /// The MTP layer's paged KV (same page table); `None` without an MTP head.
-    pub mtp_kv: Option<PagedKv>,
+    pub mtp_kv: Option<QfnPagedKv>,
     /// QSA pooled-key planes, one per trunk attention layer then one for the MTP layer, paged by the same table.
     pub qsa_pool: Vec<DevBuf>,
     /// QSA raw-key rings `[slots][QSA_RING][128]` f16, same order as `qsa_pool`.
@@ -446,6 +469,8 @@ pub struct FlashNextModel {
     draft_lm_head: Option<Exl3Weights>,
     /// The DFlash2 draft (`--draft`), when one drafts instead of the MTP head ([`FlashNextModel::enable_dflash`]).
     dflash: Option<DflashState>,
+    /// This model as one rank of a tensor-parallel group ([`FlashNextModel::enable_tp`]); `None` on one node.
+    tp: Option<FlashNextTp>,
     /// The trunk layer about to run, for the draft tap a layer takes of its own attention input (`dflash_tap_mixed`); `None` in the MTP
     /// layer and once taken.
     tap_at: Option<usize>,
@@ -457,6 +482,17 @@ pub struct FlashNextModel {
     /// Per-row and per-sequence index arrays of the batch being run.
     ids: DevBuf,
     positions: DevBuf,
+    /// Per-row RoPE positions of the batch: the cache index plus the row's slot delta (`prepare_batch`). Equal to `positions` for
+    /// text-only sequences, whose delta is zero.
+    rope_pos: DevBuf,
+    /// Per-row (T, H, W) RoPE positions of an image chunk (`prefill_chunk_mm`, `[rows * 3]`), read only while `use_mrope` is set.
+    pos3: DevBuf,
+    /// The RoPE positions of the draft chain's steps `1..k` (`mtp_propose`); `mtp_chain` copies one at a time into `rope_pos`.
+    chain_rope_pos: DevBuf,
+    /// The M-RoPE delta of each slot: a text row at cache index `i` is rotated at `i + delta` (zero until an image prompt sets it).
+    rope_delta: Vec<i32>,
+    /// Set only for the duration of an image chunk's forward (`with_mrope`): attention then rotates by `pos3`, not `rope_pos`.
+    use_mrope: bool,
     seq_start: DevBuf,
     seq_slot: DevBuf,
     keep: DevBuf,
@@ -635,6 +671,54 @@ fn hcg_for_mode(hcg: bool, mode: Mode) -> bool {
     hcg && matches!(mode, Mode::Prefill(PrefillPath::Tiled))
 }
 
+/// PLE before layer zero sees the freshly expanded streams; later PLE stages need the preceding layer's SP slices gathered.
+fn sp_prefill_ple_allgather(before_layer: usize) -> bool {
+    before_layer > 0
+}
+
+/// This rank's `(row0, rows)` slice when every condition for sequence-parallel prefill holds. The 64-row alignment keeps
+/// the HCG GEMM on its validated tile shape; an unaligned tail simply retains the replicated path.
+#[allow(clippy::too_many_arguments)]
+fn sp_prefill_partition(
+    mode: Mode,
+    fast: bool,
+    hcg: bool,
+    hcg_scratch: bool,
+    partial: bool,
+    rank: usize,
+    ranks: usize,
+    rows: usize,
+) -> Option<(usize, usize)> {
+    let tile_rows = 64usize.checked_mul(ranks)?;
+    if !matches!(mode, Mode::Prefill(PrefillPath::Tiled))
+        || !fast
+        || !hcg
+        || !hcg_scratch
+        || !partial
+        || ranks < 2
+        || rank >= ranks
+        || rows < tile_rows
+        || rows % tile_rows != 0
+    {
+        return None;
+    }
+    let nr = rows / ranks;
+    Some((rank * nr, nr))
+}
+
+/// The effective setting of every environment switch that shapes this family's call stream or arithmetic, by name: what the ranks of
+/// a group must agree on (the Hello facts of `tp.rs`). Read as the model reads them.
+pub fn arithmetic_switches() -> Vec<(&'static str, bool)> {
+    vec![
+        ("REXL3_GRAPHS", graphs_enabled()),
+        ("REXL3_QSA", env_on("REXL3_QSA")),
+        ("REXL3_FAST", env_on("REXL3_FAST")),
+        ("REXL3_PLE", env_on("REXL3_PLE")),
+        ("REXL3_MTP", env_on("REXL3_MTP")),
+        ("REXL3_FLASH_NEXT_GROUPED_MOE_PREFILL", grouped_moe_switch()),
+    ]
+}
+
 /// The exact Flash-Next MoE dims the grouped prefill path is built for: hidden 2560, inter 640, 512 routed
 /// experts, top-k 10. `scale`/`limit` are unused by the grouped kernels because routing stays on the Qwen
 /// `moe_topk_softmax` path (`limit <= 0` disables the SwiGLU clamps). `None` when the shape is outside what
@@ -649,6 +733,18 @@ fn flash_next_moe_dims(hidden: usize, interm: usize, experts: usize, topk: usize
 /// Enabled by default. `0` forces eager windows and MTP chains; capture refusal also falls back to eager.
 fn graphs_enabled() -> bool {
     env_on("REXL3_GRAPHS")
+}
+
+/// The KV cache formats the kernels take at this attention shape: bf16 at any shape, int8 and q4 at the 2-kv-head, 256-dim
+/// pages `gb_cuda::qfn_kv` is built for (24 or 16 query heads: Flash-Next and Qwen4-MoE). Checked before a weight is read.
+fn check_kv_fmt(kv_fmt: QfnKvFmt, attn: AttnShape) -> Result<(), ModelError> {
+    if kv_fmt != QfnKvFmt::Bf16 && !matches!(attn, AttnShape::Q24Kv2 | AttnShape::Q16Kv2) {
+        return Err(ModelError::Config(format!(
+            "the {} KV cache is built for 2 KV heads of 256 at 24 or 16 query heads, not {attn:?}",
+            kv_fmt.name()
+        )));
+    }
+    Ok(())
 }
 
 /// Sizes the model can be built for, checked before a weight is read.
@@ -669,8 +765,27 @@ fn check_opts(opts: &ModelOptions) -> Result<(), ModelError> {
     Ok(())
 }
 
+/// Whether the Qwen4-MoE member takes the E4M3 prefill arm ([`Exl3Weights::forward_prefill_pinned_fp8`]) on this
+/// device: the member gate, the opt-out switch (`REXL3_QWEN4_FP8_PREFILL=0`), and the device probe
+/// ([`prefill_fp8_ok`]). It is a property of the process, never of a chunk, so a prompt's Tiled chunks and its prefix
+/// cache namespace do not depend on how the prompt is split.
+pub(crate) fn qwen4_prefill_fp8_enabled(member: super::config::Member) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on =
+        *ON.get_or_init(|| !matches!(std::env::var("REXL3_QWEN4_FP8_PREFILL").as_deref(), Ok("0") | Ok("off") | Ok("false")));
+    member == super::config::Member::Qwen4Moe && on && gb_cuda::exl3_linear::prefill_fp8_ok()
+}
+
+/// Whether one EXL3 linear of a Qwen4-MoE Tiled prefill slice takes the E4M3 arm. Every other family keeps the fp16
+/// pinned GEMM's exact bits, and a layer wider than [`MAX_FP8_K`] keeps it too; the row count does not enter (the FP8
+/// GEMM is row invariant from 1 row up, so chunking a prompt never changes a row's bits).
+fn qwen4_prefill_fp8(member: super::config::Member, wt: &Exl3Weights) -> bool {
+    qwen4_prefill_fp8_enabled(member) && wt.k <= gb_cuda::exl3_linear::MAX_FP8_K
+}
+
 /// One EXL3 linear of a trunk batch: the decode GEMV for a window and for the prefill of a short prompt, the pinned
-/// fixed-algorithm GEMM for every chunk of a longer one. The choice is the mode's, never `m`'s (see [`PrefillPath`]).
+/// fixed-algorithm GEMM for every chunk of a longer one (E4M3 for the Qwen4-MoE member from [`qwen4_prefill_fp8`]).
+/// The choice is the mode's and the member's, never `m`'s (see [`PrefillPath`]).
 /// Measured EXL3 decode `(sk, wk)` overrides for Qwen4-35B-A3B (`(0, 0)` = default `plan_for`).
 /// Keeps Flash-Next and all other families on their exact default plans; row-count invariant per shape.
 fn qwen4_linear_plan(member: super::config::Member, k: usize, n: usize) -> (usize, usize) {
@@ -711,7 +826,13 @@ fn lin(
     st: &Stream,
 ) -> Result<(), ModelError> {
     match mode {
-        Mode::Prefill(PrefillPath::Tiled) => wt.forward_prefill_pinned(x, y, m, Dtype::BF16, pws, st)?,
+        Mode::Prefill(PrefillPath::Tiled) => {
+            if qwen4_prefill_fp8(member, wt) {
+                wt.forward_prefill_pinned_fp8(x, y, m, Dtype::BF16, pws, st)?
+            } else {
+                wt.forward_prefill_pinned(x, y, m, Dtype::BF16, pws, st)?
+            }
+        }
         Mode::Window | Mode::Prefill(PrefillPath::Gemv) => {
             let (sk, wk) = qwen4_linear_plan(member, wt.k, wt.n);
             wt.forward_planned(x, y, m, Dtype::BF16, Dtype::BF16, sk, wk, ws, st)?
@@ -828,12 +949,18 @@ fn init_pinned_prefill(w: &FlashNextWeights, hc: usize, rows: usize) -> Result<(
     .map_err(|e| ModelError::Config(e.to_string()))
 }
 
-/// The pinned-prefill scratch a chunk of `rows` rows needs: the widest of every linear it runs (the MTP head's hidden
-/// projection takes `rows * hc` stack rows).
-fn prefill_scratch_need(w: &FlashNextWeights, hc: usize, rows: usize) -> usize {
+/// The prefill scratch a chunk of `rows` rows needs: the widest of every linear it runs (the MTP head's hidden
+/// projection takes `rows * hc` stack rows). The Qwen4-MoE member's Tiled chunks also take the E4M3 arm, whose layout
+/// (`prefill_fp8_scratch_bytes`) is not always smaller than the fp16 pinned one — at large `m` the extra `xq`, padded
+/// `c` and row scales can outweigh the halved weight buffer — so each eligible linear is priced at the max of both.
+fn prefill_scratch_need(member: super::config::Member, w: &FlashNextWeights, hc: usize, rows: usize) -> usize {
     let mut need = 1 << 20;
+    let fp8 = qwen4_prefill_fp8_enabled(member);
     for x in forward_linears(w) {
         need = need.max(x.prefill_scratch_bytes(rows));
+        if fp8 && x.k <= gb_cuda::exl3_linear::MAX_FP8_K {
+            need = need.max(gb_cuda::exl3_linear::prefill_fp8_scratch_bytes(rows, x.k, x.n));
+        }
     }
     if let Some(m) = &w.mtp {
         need = need.max(m.fc_hidden.prefill_scratch_bytes(rows * hc));
@@ -963,21 +1090,55 @@ fn g_attn_prep(
     Ok(())
 }
 
+/// [`g_attn_prep`] with the (T, H, W) interleaved M-RoPE of an image chunk: `pos3` holds three positions a row (`[rows * 3]`).
+#[allow(clippy::too_many_arguments)]
+fn g_attn_prep_mrope(
+    cfg: &AttnPrepCfg,
+    q_in: &DevBuf,
+    k_in: &DevBuf,
+    pos3: &DevBuf,
+    q_w: &DevBuf,
+    k_w: &DevBuf,
+    q_out: &DevBuf,
+    gate_out: &DevBuf,
+    k_out: &DevBuf,
+    rows: usize,
+    st: &Stream,
+) -> Result<(), ModelError> {
+    // SAFETY: the shapes `AttnPrepCfg` documents, and `pos3` holds three positions for each of the `rows` rows.
+    unsafe {
+        glue::attn_prep_mrope(
+            cfg,
+            q_in.ptr().cast_const(),
+            k_in.ptr().cast_const(),
+            pos3.ptr().cast_const(),
+            q_w.ptr().cast_const(),
+            k_w.ptr().cast_const(),
+            q_out.ptr(),
+            gate_out.ptr(),
+            k_out.ptr(),
+            rows,
+            st,
+        )
+    }?;
+    Ok(())
+}
+
 impl FlashNextModel {
     /// Load the pack in `dir` (weights through `WeightMap`, the n-gram table, its warm read) and allocate every buffer.
     pub fn load(dir: &Path, opts: ModelOptions) -> Result<Self, ModelError> {
-        Self::load_with(dir, opts, true)
+        Self::load_with(dir, opts, true, None)
     }
 
-    /// [`FlashNextModel::load`], with the MTP head loaded only when `mtp` (a boot that drafts with a DFlash2 draft leaves it on disk).
-    pub fn load_with(dir: &Path, opts: ModelOptions, mtp: bool) -> Result<Self, ModelError> {
+    /// [`FlashNextModel::load`], with the MTP head loaded only when `mtp` and only `own`'s trunk routed experts resident.
+    pub fn load_with(dir: &Path, opts: ModelOptions, mtp: bool, own: Option<ExpertOwnership>) -> Result<Self, ModelError> {
         let cfg = Self::load_config(dir, &opts)?;
-        let w = FlashNextWeights::load_with(dir, &cfg, opts.warm, mtp, |_, _| {})?;
+        let w = FlashNextWeights::load_with(dir, &cfg, opts.warm, mtp, own, |_, _| {})?;
         Self::new(cfg, w, opts)
     }
 
     /// [`FlashNextModel::load_with`] from the pack in `dir` as the boot has already opened (`pack`) and bound (`map`) it: the weights are
-    /// staged from those, not from a new scan of the same headers.
+    /// staged from those, not from a new scan of the same headers; the rank-owned map carries its `own`.
     pub fn load_from(dir: &Path, pack: &Pack, map: &WeightMap, opts: ModelOptions, mtp: bool) -> Result<Self, ModelError> {
         let cfg = Self::load_config(dir, &opts)?;
         let w = FlashNextWeights::load_from(dir, &cfg, pack, map, opts.warm, mtp, |_, _| {})?;
@@ -996,11 +1157,19 @@ impl FlashNextModel {
                 cfg.rms_norm_eps
             )));
         }
+        let geom = cfg.geom().map_err(ModelError::Config)?;
+        check_kv_fmt(opts.kv_fmt, geom.attn)?;
         Ok(cfg)
     }
 
     /// The model on already loaded weights (the path the device tests take).
     pub fn new(cfg: FlashNextConfig, w: FlashNextWeights, opts: ModelOptions) -> Result<Self, ModelError> {
+        Self::new_shared(cfg, Arc::new(w), opts)
+    }
+
+    /// [`FlashNextModel::new`] over weights another model may share: the device tests run the ranks of a group and the single-node
+    /// reference on ONE copy of the pack (every buffer that is not a weight is the model's own).
+    pub fn new_shared(cfg: FlashNextConfig, w: Arc<FlashNextWeights>, opts: ModelOptions) -> Result<Self, ModelError> {
         check_opts(&opts)?;
         let ModelOptions { slots, kv_pages, max_context, prefill_rows, .. } = opts;
         let (h, hc, rank) = (cfg.hidden, cfg.hc_streams, cfg.hc_lowrank);
@@ -1008,6 +1177,8 @@ impl FlashNextModel {
         let (top_k, num_experts, interm) = (cfg.experts_per_tok, cfg.experts, cfg.moe_intermediate);
         let (q_dim, kv_dim) = (cfg.heads * cfg.head_dim, cfg.kv_heads * cfg.head_dim);
         let geom = cfg.geom().map_err(ModelError::Config)?;
+        check_kv_fmt(opts.kv_fmt, geom.attn)?;
+        let kv_fmt = opts.kv_fmt;
         let (gshape, vh, v_dim) = (geom.gdn, geom.gdn.value_heads(), geom.gdn.v_dim());
         let rows = WINDOW_ROWS.max(prefill_rows);
         init_pinned_prefill(&w, hc, prefill_rows)?;
@@ -1042,13 +1213,15 @@ impl FlashNextModel {
         let has_qsa = w.has_qsa() && env_on("REXL3_QSA");
 
         let mut bytes_kv = 0u64;
-        let kv = (0..full_layers).map(|_| PagedKv::with_shape(kv_pages, geom.attn)).collect::<Result<Vec<_>, _>>()?;
+        let kv = (0..full_layers)
+            .map(|_| QfnPagedKv::with_shape_and_fmt(kv_pages, geom.attn, kv_fmt))
+            .collect::<Result<Vec<_>, _>>()?;
         for c in &kv {
             bytes_kv += (c.k.bytes() + c.v.bytes()) as u64;
         }
         let mtp_kv = match has_mtp {
             true => {
-                let c = PagedKv::with_shape(kv_pages, geom.attn)?;
+                let c = QfnPagedKv::with_shape_and_fmt(kv_pages, geom.attn, kv_fmt)?;
                 bytes_kv += (c.k.bytes() + c.v.bytes()) as u64;
                 Some(c)
             }
@@ -1065,7 +1238,7 @@ impl FlashNextModel {
         let ple_ring = DevBuf::zeroed(if w.ple.is_some() { slots * PLE_RING * ch * 2 } else { 1 })?;
         let bytes_state = pools.bytes() + qsa_ring.iter().map(|b| b.bytes() as u64).sum::<u64>() + ple_ring.bytes() as u64;
 
-        let pws_bytes = prefill_scratch_need(&w, hc, rows);
+        let pws_bytes = prefill_scratch_need(cfg.member, &w, hc, rows);
         let ws_bytes = decode_scratch_need(cfg.member, &w, WINDOW_ROWS);
         let nb_cap = max_context.div_ceil(qsa::CR);
         let fast = std::env::var("REXL3_FAST").map(|v| v != "0").unwrap_or(true);
@@ -1075,8 +1248,6 @@ impl FlashNextModel {
         let bytes_weights = w.bytes as u64 + draft_lm_head.as_ref().map_or(0, |h| h.weight_bytes() as u64);
         // the weights hold device buffers, which are Send but not Sync: this Arc never crosses a thread, it only lets a
         // layer be borrowed while `run_layer` takes the model mutably
-        #[allow(clippy::arc_with_non_send_sync)]
-        let w = Arc::new(w);
 
         let mut moe_pf = if grouped_moe_switch() {
             flash_next_moe_dims(cfg.hidden, cfg.moe_intermediate, cfg.experts, cfg.experts_per_tok)
@@ -1099,13 +1270,17 @@ impl FlashNextModel {
             }
             let mut exs = Vec::with_capacity(w.layers.len());
             for l in &w.layers {
-                let g: Vec<&Exl3Weights> = l.moe.experts.iter().map(|e| &e.gate).collect();
-                let u: Vec<&Exl3Weights> = l.moe.experts.iter().map(|e| &e.up).collect();
-                let dn: Vec<&Exl3Weights> = l.moe.experts.iter().map(|e| &e.down).collect();
+                let g: Vec<&Exl3Weights> = l.moe.experts.iter().flatten().map(|e| &e.gate).collect();
+                let u: Vec<&Exl3Weights> = l.moe.experts.iter().flatten().map(|e| &e.up).collect();
+                let dn: Vec<&Exl3Weights> = l.moe.experts.iter().flatten().map(|e| &e.down).collect();
                 // A layer whose width layout the grouped path cannot represent (e.g. split gate/up widths, a per-expert
                 // shape mismatch) refuses the layer with `CudaError(1)` (INVALID): it keeps the CoopMK decode instead of
                 // failing the boot. Any other error (allocation, fatal) still propagates.
-                match MoeExperts::from_exl3(&g, &u, &dn, dims) {
+                let built = match &w.own {
+                    Some(own) => MoeExperts::from_exl3_owned(&g, &u, &dn, dims, own.clone()),
+                    None => MoeExperts::from_exl3(&g, &u, &dn, dims),
+                };
+                match built {
                     Ok(ex) => exs.push(Some(ex)),
                     Err(e) if e.0 == 1 => {
                         eprintln!(
@@ -1120,7 +1295,8 @@ impl FlashNextModel {
             let ss = SharedScratchBig::new_dims(h, shared_inter, rows).map_err(ModelError::Cuda)?;
             (exs, Some(ss), DevBuf::zeroed(rows * h * 4)?, DevBuf::zeroed(rows * h * 4)?)
         } else {
-            (Vec::new(), None, DevBuf::zeroed(1)?, DevBuf::zeroed(1)?)
+            // TP's capturable decode window also uses this compact f32 collective buffer.
+            (Vec::new(), None, DevBuf::zeroed_view(rows * h * 4)?, DevBuf::zeroed(1)?)
         };
 
         // The hcg pre-mix scratch: a ~260 MB per-chunk buffer for the max row count on every qualifying shape
@@ -1164,6 +1340,11 @@ impl FlashNextModel {
             rowidx: RowIndex { slot: DevBuf::zeroed_view(rows * 4)?, pos: DevBuf::zeroed_view(rows * 4)?, rows },
             ids: DevBuf::zeroed(rows * 4)?,
             positions: DevBuf::zeroed(rows * 4)?,
+            rope_pos: DevBuf::zeroed(rows * 4)?,
+            pos3: DevBuf::zeroed(rows * 3 * 4)?,
+            chain_rope_pos: DevBuf::zeroed(WINDOW_ROWS * 4)?,
+            rope_delta: vec![0; slots],
+            use_mrope: false,
             seq_start: DevBuf::zeroed((slots + 1) * 4)?,
             seq_slot: DevBuf::zeroed(slots * 4)?,
             keep: DevBuf::zeroed((slots + 1) * 4)?,
@@ -1175,7 +1356,7 @@ impl FlashNextModel {
             inj_mlp: DevBuf::zeroed(rows * hc * 4)?,
             block_out: DevBuf::zeroed(rows * h * 2)?,
             mixer_out: DevBuf::zeroed_view(rows * q_dim.max(v_dim) * 2)?,
-            router_logits: DevBuf::zeroed(rows * num_experts * 2)?,
+            router_logits: DevBuf::zeroed_view(rows * num_experts * 2)?,
             topk_indices: DevBuf::zeroed(rows * (top_k + 1) * 4)?,
             topk_weights: DevBuf::zeroed(rows * (top_k + 1) * 4)?,
             act_workspace: DevBuf::zeroed(fn_moe::coopmk_workspace_bytes(rows, top_k + 1, interm))?,
@@ -1257,6 +1438,7 @@ impl FlashNextModel {
             last_window: None,
             pending: BTreeMap::new(),
             dflash: None,
+            tp: None,
             tap_at: None,
             state_probe: None,
             graphs: GraphLru::new(WINDOW_GRAPH_CAP),
@@ -1299,6 +1481,11 @@ impl FlashNextModel {
         self.cfg.vocab
     }
 
+    /// The KV cache's format (`REXL3_QFN_KV`) this model was built with.
+    pub fn kv_fmt(&self) -> QfnKvFmt {
+        self.opts.kv_fmt
+    }
+
     /// The KV pool's physical state for a pool-page prefix cache (`gb_engine::Backend::prefix_pool_room`): [`pool_room_of`] over this
     /// model's page table, with the write-ahead [`POOL_WRITE_AHEAD_TOKENS`].
     pub fn kv_pool_room(&self) -> gb_engine::PoolRoom {
@@ -1318,6 +1505,7 @@ impl FlashNextModel {
         self.prompt_rows.forget(slot);
         self.mtp_done.remove(&slot);
         self.pending.remove(&slot);
+        self.rope_delta[slot] = 0;
         self.dflash_begin(slot);
         self.stack.clear();
         self.mixed_rows = 0;
@@ -1344,9 +1532,23 @@ impl FlashNextModel {
         self.mtp_done.remove(&slot);
         self.stack.retain(|s| s.slot != slot);
         if slot < self.opts.slots {
+            self.rope_delta[slot] = 0;
             self.kv_tab.release(slot);
             self.table_dirty = true;
         }
+    }
+
+    /// Set the M-RoPE delta of `slot`: a text row of that sequence at cache index `i` is rotated at `i + delta`. An image prompt sets
+    /// it chunk by chunk and once more at its end (to the layout's next position); a text-only sequence keeps zero.
+    pub fn set_rope_delta(&mut self, slot: usize, delta: i32) {
+        if let Some(d) = self.rope_delta.get_mut(slot) {
+            *d = delta;
+        }
+    }
+
+    /// The M-RoPE delta of `slot` (zero outside the slots).
+    fn delta_of(&self, slot: usize) -> i32 {
+        self.rope_delta.get(slot).copied().unwrap_or(0)
     }
 
     /// One prefill chunk of ONE sequence (`b`: rows of one slot at consecutive positions). `path` is
@@ -1358,6 +1560,53 @@ impl FlashNextModel {
         path: PrefillPath,
         want: Option<usize>,
     ) -> Result<Option<Candidates>, ModelError> {
+        self.check_prefill_chunk(b, path)?;
+        if b.parents.is_some() || b.rope3.is_some() {
+            return Err(ModelError::Request("a Flash-Next prefill chunk is a plain text chain".into()));
+        }
+        self.forward(b, Mode::Prefill(path))?;
+        self.note_stack(b);
+        self.mixed_rows = b.rows;
+        self.dflash_prefill_chunk(b.seq_slot[0] as usize, b.positions[0] as usize, b.rows)?;
+        let Some(count) = want else { return Ok(None) };
+        let c = self.candidates_of_last_row(b.rows, count)?;
+        // the prompt's head row (buffer row 0) for a watched slot, before the caller's `mtp_after_prefill` can write row 0 again
+        self.prompt_rows.keep(b.seq_slot[0] as usize, 0, &self.logits, 0, &self.stream)?;
+        Ok(c)
+    }
+
+    /// [`FlashNextModel::prefill_chunk`] for a chunk with image rows: `rope3` holds the (T, H, W) rope position of every row of the
+    /// chunk (`[rows * 3]`; `None` for a chunk of text, whose rows take their slot's delta), and `splices` overwrite the image's
+    /// placeholder rows with encoder output (`apply_splices`). The chunk's arithmetic is the text chunk's, row for row.
+    pub fn prefill_chunk_mm(
+        &mut self,
+        b: &RowBatch,
+        path: PrefillPath,
+        want: Option<usize>,
+        rope3: Option<&[i32]>,
+        splices: &[ImageSplice<'_>],
+    ) -> Result<Option<Candidates>, ModelError> {
+        self.check_prefill_chunk(b, path)?;
+        if b.parents.is_some() || b.rope3.is_some() {
+            return Err(ModelError::Request("pass an image chunk's positions as rope3, not in the batch".into()));
+        }
+        if let Some(p3) = rope3 {
+            if p3.len() != b.rows * 3 {
+                return Err(ModelError::Request(format!("rope3 holds {} values for {} rows (three each)", p3.len(), b.rows)));
+            }
+        }
+        self.forward_mm(b, Mode::Prefill(path), rope3, splices)?;
+        self.note_stack(b);
+        self.mixed_rows = b.rows;
+        self.dflash_prefill_chunk(b.seq_slot[0] as usize, b.positions[0] as usize, b.rows)?;
+        let Some(count) = want else { return Ok(None) };
+        let c = self.candidates_of_last_row(b.rows, count)?;
+        self.prompt_rows.keep(b.seq_slot[0] as usize, 0, &self.logits, 0, &self.stream)?;
+        Ok(c)
+    }
+
+    /// The checks every prefill chunk passes: one sequence, one to `prefill_rows` rows, and the decode GEMV only for short prompts.
+    fn check_prefill_chunk(&self, b: &RowBatch, path: PrefillPath) -> Result<(), ModelError> {
         if b.n_seq() != 1 {
             return Err(ModelError::Request(format!("a prefill chunk is one sequence, got {}", b.n_seq())));
         }
@@ -1374,18 +1623,7 @@ impl FlashNextModel {
                 b.rows
             )));
         }
-        if b.parents.is_some() || b.rope3.is_some() {
-            return Err(ModelError::Request("a Flash-Next prefill chunk is a plain text chain".into()));
-        }
-        self.forward(b, Mode::Prefill(path))?;
-        self.note_stack(b);
-        self.mixed_rows = b.rows;
-        self.dflash_prefill_chunk(b.seq_slot[0] as usize, b.positions[0] as usize, b.rows)?;
-        let Some(count) = want else { return Ok(None) };
-        let c = self.candidates_of_last_row(b.rows, count)?;
-        // the prompt's head row (buffer row 0) for a watched slot, before the caller's `mtp_after_prefill` can write row 0 again
-        self.prompt_rows.keep(b.seq_slot[0] as usize, 0, &self.logits, 0, &self.stream)?;
-        Ok(c)
+        Ok(())
     }
 
     /// A decode / verify window over one or more sequences: candidates for every row. The window's recurrent state is
@@ -1417,8 +1655,9 @@ impl FlashNextModel {
             self.graph_features(),
             owed,
             self.window_par,
+            false,
         );
-        self.run_graph(Self::window_graphs, key, live, |m| m.window_body(b, count, owed))?;
+        self.run_graph(Self::window_graphs, key, live, |m| m.window_body(b, count, owed, false))?;
         if owed {
             self.owed_pending = false;
         }
@@ -1441,9 +1680,10 @@ impl FlashNextModel {
     /// lowest id, exactly the `glue::topk` order `try_choose` resolves). A row with a NaN candidate comes
     /// back with a NaN value, exactly like the full download would show it.
     ///
-    /// The gather is always on: there is no switch, and the genuine readback syncs of the window stay
-    /// (this only swaps a full candidate-table download for the packed argmax column). Device errors are
-    /// surfaced the same way (the backend turns them into NaN rows).
+    /// The gather is captured INTO the window's graph (`window_body(.., dv = true)`), after the head and the top-k,
+    /// so a round issues one launch of the graph and pays exactly one sync and one D2H for it: the head's readback is
+    /// the gather's output, never an intermediate table. Device errors are surfaced the same way (the backend turns
+    /// them into NaN rows).
     pub fn window_candidates_dv(&mut self, b: &RowBatch, count: usize) -> Result<Option<Candidates>, ModelError> {
         if count == 0 || count > MAX_CANDIDATES {
             return Err(ModelError::Request(format!("candidate count must be 1..={MAX_CANDIDATES}, got {count}")));
@@ -1471,8 +1711,9 @@ impl FlashNextModel {
             self.graph_features(),
             owed,
             self.window_par,
+            true,
         );
-        self.run_graph(Self::window_graphs, key, live, |m| m.window_body(b, count, owed))?;
+        self.run_graph(Self::window_graphs, key, live, |m| m.window_body(b, count, owed, true))?;
         if owed {
             self.owed_pending = false;
         }
@@ -1480,23 +1721,8 @@ impl FlashNextModel {
         // sets are fixed allocations and the graph key carries the parity, so replayed graphs keep consistent pointers)
         self.window_par = !self.window_par;
         self.mixed_rows = rows;
-        self.sync()?;
-        // the window's top-k table is on the device: pack its argmax column and read back only that
-        unsafe {
-            qfn_verify::greedy_gather(
-                &self.topk_ids,
-                &self.topk_vals,
-                count,
-                rows,
-                &mut self.dv_ids,
-                &mut self.dv_vals,
-                &self.stream,
-            )
-        }
-        .map_err(ModelError::Cuda)?;
-        // the gather is asynchronous on the stream: sync before the readback, exactly like the full-table
-        // path syncs before its downloads (`window_candidates`). Without it the synchronous memcpys below
-        // race the launch and read stale dv buffers.
+        // the graph's tail IS the gather now: one sync covers the head, the top-k and the argmax pack, and the two
+        // downloads below are the only D2H of the round
         self.sync()?;
         let mut ids = vec![0i32; rows];
         let mut vals = vec![0.0f32; rows];
@@ -1507,6 +1733,26 @@ impl FlashNextModel {
             eprintln!("[qfn-dv] device-side greedy gather engaged: rows={rows}, candidates_per_row={count}");
         }
         Ok(Some(Candidates { rows, count: 1, ids, vals }))
+    }
+
+    /// The raw bf16 collapsed trunk hidden states `[n, hidden]` of rows `first..first + n` of the last prefill chunk or window. This is
+    /// a read-only parity-test seam, with the same lifetime rules as [`FlashNextModel::last_rows_logits`].
+    #[doc(hidden)]
+    pub fn last_rows_hidden(&mut self, first: usize, n: usize, out: &mut [u16]) -> Result<(), ModelError> {
+        let h = self.cfg.hidden;
+        if n == 0 || first + n > self.mixed_rows {
+            return Err(ModelError::Request(format!(
+                "hidden rows {first}..{} of the last chunk: it left {} rows",
+                first + n,
+                self.mixed_rows
+            )));
+        }
+        if out.len() < n * h {
+            return Err(ModelError::Request(format!("{} hidden values for {n} rows of width {h}", out.len())));
+        }
+        self.sync()?;
+        self.x_mixed.download_range(first * h * 2, &mut out[..n * h])?;
+        Ok(())
     }
 
     /// The raw bf16 LM-head logits `[n, vocab]` of rows `first..first + n` of the last prefill chunk or window, whose
@@ -1792,6 +2038,35 @@ impl FlashNextModel {
         next: Option<u32>,
         path: PrefillPath,
     ) -> Result<(), ModelError> {
+        self.mtp_after_prefill_inner(slot, first, chunk, next, path, ImageRows::default())
+    }
+
+    /// [`FlashNextModel::mtp_after_prefill`] for the MTP rows of an image chunk: `rows` holds each MTP row's (T, H, W) rope position
+    /// (`None` when no MTP row is an image row) and the encoder rows of the image rows among them (the MTP head reads the same
+    /// embeddings the trunk does).
+    pub fn mtp_after_prefill_mm(
+        &mut self,
+        slot: usize,
+        first: usize,
+        chunk: &[u32],
+        next: Option<u32>,
+        path: PrefillPath,
+        rows: ImageRows<'_>,
+    ) -> Result<(), ModelError> {
+        self.mtp_after_prefill_inner(slot, first, chunk, next, path, rows)
+    }
+
+    /// The MTP head's prefill rows, with the image rows' positions and splices (`mm` empty for text).
+    fn mtp_after_prefill_inner(
+        &mut self,
+        slot: usize,
+        first: usize,
+        chunk: &[u32],
+        next: Option<u32>,
+        path: PrefillPath,
+        mm: ImageRows<'_>,
+    ) -> Result<(), ModelError> {
+        let ImageRows { rope3, splices } = mm;
         if !self.has_mtp() || chunk.is_empty() {
             return Ok(());
         }
@@ -1807,6 +2082,11 @@ impl FlashNextModel {
         if rows == 0 || st.pos0 != first || st.rows < rows {
             return Ok(());
         }
+        if let Some(p3) = rope3 {
+            if p3.len() != rows * 3 {
+                return Err(ModelError::Request(format!("rope3 holds {} values for {rows} MTP rows (three each)", p3.len())));
+            }
+        }
         if !self.mtp_done.contains_key(&slot) {
             self.zero_mtp_row0(slot)?;
         }
@@ -1816,7 +2096,12 @@ impl FlashNextModel {
         // The stateless prefill body is the only path for supported prefill calls: it writes the persistent MTP KV
         // and QSA indexer state, skipping the head's attention output / MoE / collapse / LM head, which the draft
         // chain re-derives from trunk rows (and falls back to the full `mtp_body` for unsupported mixer/mode).
-        self.mtp_prefill_body(&b, StackSrc::Trunk(st.row0), mode)?;
+        self.with_mrope(rope3.is_some(), |m| {
+            if let Some(p3) = rope3 {
+                put(&mut m.stage, &mut m.pos3, p3, &m.stream)?;
+            }
+            m.mtp_prefill_body(&b, StackSrc::Trunk(st.row0), mode, splices)
+        })?;
         self.sync()?;
         self.mtp_done.insert(slot, first + rows);
         Ok(())
@@ -1889,6 +2174,10 @@ impl FlashNextModel {
         self.ensure_pages(&tail)?;
         let pos: Vec<i32> = (0..k).map(|j| (end + j) as i32).collect();
         put(&mut self.stage, &mut self.chain_pos, &pos, &self.stream)?;
+        // the same steps' RoPE positions: the cache index plus the slot's delta (`mtp_chain` copies one per step into `rope_pos`)
+        let delta = self.delta_of(slot);
+        let rope: Vec<i32> = pos.iter().map(|&p| p + delta).collect();
+        put(&mut self.stage, &mut self.chain_rope_pos, &rope, &self.stream)?;
         let live = end + k;
         let src_row = st.row0 + (start - st.pos0);
         let key = ChainKey::for_chain(&b, src_row, k, AttnGrid::cover(live, self.opts.max_context), self.graph_features());
@@ -1957,6 +2246,9 @@ impl FlashNextModel {
             &self.rowidx.pos,
             &self.ids,
             &self.positions,
+            &self.rope_pos,
+            &self.pos3,
+            &self.chain_rope_pos,
             &self.seq_start,
             &self.seq_slot,
             &self.keep,
@@ -2085,10 +2377,13 @@ impl FlashNextModel {
         if b.rows == 0 || b.rows > self.rows {
             return Err(ModelError::Request(format!("a step takes 1..={} rows, got {}", self.rows, b.rows)));
         }
+        // the RoPE position of each row: its cache index plus its slot's delta (zero for text-only sequences, so the same bits)
+        let rope = rope_positions(&b.positions, &b.row_slot, &self.rope_delta);
         // in the stream's order (`put`): the first kernel that reads an array sees this step's bytes
         let (stage, st) = (&mut self.stage, &self.stream);
         put(stage, &mut self.ids, &b.ids, st)?;
         put(stage, &mut self.positions, &b.positions, st)?;
+        put(stage, &mut self.rope_pos, &rope, st)?;
         put(stage, &mut self.seq_start, &b.seq_start, st)?;
         put(stage, &mut self.seq_slot, &b.seq_slot, st)?;
         put(stage, &mut self.rowidx.slot, &b.row_slot, st)?;
@@ -2104,6 +2399,13 @@ impl FlashNextModel {
 
     /// The PLE stage's host work for a trunk batch: hash every row's n-grams, gather their packed table rows and upload
     /// them, and record the rows' tokens as context for later batches.
+    ///
+    /// Image rows are not masked. The n-gram table is hashed over the raw token ids, so an `<|image_pad|>` placeholder is a
+    /// token like any other: n-grams made wholly of placeholders, and n-grams that straddle text and an image, are looked up
+    /// and their rows are added at the image rows (after `apply_splices`, on top of the tower features). Dense Qwen3.8 has no
+    /// n-gram stage, so there is no precedent to copy; the reference's processor was not available to confirm whether it masks
+    /// the embedding at image positions. That is the shipped behaviour, pinned by
+    /// `ngram::tests::image_placeholders_participate_in_the_ngram_stage_like_any_token`.
     fn prepare_ple(&mut self, b: &RowBatch) -> Result<(), ModelError> {
         let w = Arc::clone(&self.w);
         let Some(p) = &w.ple else { return Ok(()) };
@@ -2195,25 +2497,103 @@ impl FlashNextModel {
         Ok(())
     }
 
+    /// [`FlashNextModel::forward`] for a prefill chunk with image rows: `rope3` (when `Some`) holds the rows' (T, H, W) positions, which
+    /// attention reads in place of the cache-index rope while the chunk runs (`with_mrope`); `splices` put the encoder rows in.
+    fn forward_mm(
+        &mut self,
+        b: &RowBatch,
+        mode: Mode,
+        rope3: Option<&[i32]>,
+        splices: &[ImageSplice<'_>],
+    ) -> Result<(), ModelError> {
+        self.flush()?;
+        self.prepare_batch(b)?;
+        self.prepare_ple(b)?;
+        if let Some(p3) = rope3 {
+            put(&mut self.stage, &mut self.pos3, p3, &self.stream)?;
+        }
+        self.with_mrope(rope3.is_some(), |m| m.compute_layers_mm(b, mode, false, splices))?;
+        self.sync()?;
+        Ok(())
+    }
+
+    /// Run `f` with `use_mrope` set to `on`, and put the previous value back whether `f` succeeded or failed, so an error never leaves the
+    /// explicit rope set for the next step.
+    fn with_mrope<T>(&mut self, on: bool, f: impl FnOnce(&mut Self) -> Result<T, ModelError>) -> Result<T, ModelError> {
+        let prev = std::mem::replace(&mut self.use_mrope, on);
+        let r = f(self);
+        self.use_mrope = prev;
+        r
+    }
+
+    /// Write each splice's encoder rows over the rows of the batch that follow the token embedding (`block_out`). The features are the
+    /// tower's bf16 `[tokens, out_hidden]` (`serve::feature_ref`), so a splice of the wrong type or past the features is refused here.
+    fn apply_splices(&mut self, rows: usize, splices: &[ImageSplice<'_>]) -> Result<(), ModelError> {
+        let h = self.cfg.hidden;
+        for op in splices {
+            let f = crate::serve::feature_ref::<crate::vision::ImageFeatures>(op.features)
+                .ok_or_else(|| ModelError::Request("image features were not produced by this backend".into()))?;
+            let fits_rows = op.n > 0 && op.dst_row + op.n <= rows && op.src_row + op.n <= f.tokens;
+            if !fits_rows || f.buf.bytes() < f.tokens * h * 2 {
+                return Err(ModelError::Request(format!(
+                    "image splice of {} rows at chunk row {} from feature row {}: the chunk has {rows} rows and the features {} rows",
+                    op.n, op.dst_row, op.src_row, f.tokens
+                )));
+            }
+            self.block_out.copy_range_from(op.dst_row * h * 2, &f.buf, op.src_row * h * 2, op.n * h * 2, &self.stream)?;
+        }
+        Ok(())
+    }
+
+    fn sp_prefill_range(&self, mode: Mode, rows: usize) -> Option<(usize, usize)> {
+        let tp = self.tp.as_ref()?;
+        let topo = tp.rank_of();
+        sp_prefill_partition(
+            mode,
+            self.fast,
+            self.hcg,
+            self.hcg_scratch.is_some(),
+            tp.uses_partial_prefill(),
+            topo.0,
+            topo.1,
+            rows,
+        )
+    }
+
     /// The hyper-connection pre-mix of one stage. Both arms are per row (`REXL3_FAST=0` takes the reference kernels the
     /// fused one is checked against), so neither can make a chunk's bits depend on its row count; the arm is fixed for
     /// the whole process, never chosen per call. For tiled prefill with the hcg switch on (`hcx::pre_gemm`), the two
     /// low-rank products run as tensor-core GEMMs on fp16 operands; everything else keeps the fp32 `hcx::pre`.
+    /// The single-operand `hcx::pre_gemm_fast` path is enabled only for `Member::Qwen4Moe`; `FlashNext`
+    /// (`H = 2560`, `norm_kernel_2560_4`) stays bit-identical to `origin/main` through `hcx::pre_gemm`.
     fn pre_mix(&mut self, mix: &Mixer<'_>, attn: bool, mode: Mode, rows: usize) -> Result<(), ModelError> {
         let (h, hc, rank) = (self.cfg.hidden, self.cfg.hc_streams, self.cfg.hc_lowrank);
+        let sp = self.sp_prefill_range(mode, rows);
+        let (r0, nr) = sp.unwrap_or((0, rows));
+        let xs = self.x_streams.slice(r0 * hc * h * 4, nr * hc * h * 4);
+        let mut mixed = self.x_mixed.slice(r0 * h * 2, nr * h * 2);
         if self.fast {
-            let inj = if attn { &mut self.inj_attn } else { &mut self.inj_mlp };
+            let inj_buf = if attn { &mut self.inj_attn } else { &mut self.inj_mlp };
+            let mut inj = inj_buf.slice(r0 * hc * 4, nr * hc * 4);
             if hcg_for_mode(self.hcg && self.hcg_scratch.is_some(), mode) {
                 let s = self.hcg_scratch.as_mut().expect("hcg on: scratch allocated");
-                hcx::pre_gemm(&self.x_streams, mix, &mut self.x_mixed, Some(inj), s, h, hc, rank, EPS, rows, &self.stream)?;
+                if self.cfg.member == super::config::Member::Qwen4Moe && hcx::hcg_fast_mode() != 0 {
+                    hcx::pre_gemm_fast(&xs, mix, &mut mixed, Some(&mut inj), s, h, hc, rank, EPS, nr, &self.stream)?;
+                } else {
+                    hcx::pre_gemm(&xs, mix, &mut mixed, Some(&mut inj), s, h, hc, rank, EPS, nr, &self.stream)?;
+                }
             } else {
                 let s = &mut self.hcx_scratch;
-                hcx::pre(&self.x_streams, mix, &mut self.x_mixed, Some(inj), s, h, hc, rank, EPS, rows, &self.stream)?;
+                hcx::pre(&xs, mix, &mut mixed, Some(&mut inj), s, h, hc, rank, EPS, nr, &self.stream)?;
             }
         } else {
             let scratch = PreScratch { normed: &mut self.x_normed, low: &mut self.low_buf };
-            let inj = if attn { &mut self.inj_attn } else { &mut self.inj_mlp };
-            fn_mhc::hc_pre(&self.x_streams, mix, scratch, &mut self.x_mixed, inj, h, hc, rank, EPS, rows, &self.stream)?;
+            let inj_buf = if attn { &mut self.inj_attn } else { &mut self.inj_mlp };
+            let mut inj = inj_buf.slice(r0 * hc * 4, nr * hc * 4);
+            fn_mhc::hc_pre(&xs, mix, scratch, &mut mixed, &mut inj, h, hc, rank, EPS, nr, &self.stream)?;
+        }
+        if sp.is_some() && attn {
+            self.tp.as_mut().expect("sp implies tp").allgather_bytes(&mut self.x_mixed, 0, nr * h * 2, &self.stream)?;
         }
         Ok(())
     }
@@ -2221,17 +2601,28 @@ impl FlashNextModel {
     /// Collapse the stream stack into `x_mixed` through `mix` (no inject rows).
     fn collapse(&mut self, mix: &Mixer<'_>, mode: Mode, rows: usize) -> Result<(), ModelError> {
         let (h, hc, rank) = (self.cfg.hidden, self.cfg.hc_streams, self.cfg.hc_lowrank);
+        let sp = self.sp_prefill_range(mode, rows);
+        let (r0, nr) = sp.unwrap_or((0, rows));
+        let xs = self.x_streams.slice(r0 * hc * h * 4, nr * hc * h * 4);
+        let mut mixed = self.x_mixed.slice(r0 * h * 2, nr * h * 2);
         if self.fast {
             if hcg_for_mode(self.hcg && self.hcg_scratch.is_some(), mode) {
                 let s = self.hcg_scratch.as_mut().expect("hcg on: scratch allocated");
-                hcx::pre_gemm(&self.x_streams, mix, &mut self.x_mixed, None, s, h, hc, rank, EPS, rows, &self.stream)?;
+                if self.cfg.member == super::config::Member::Qwen4Moe && hcx::hcg_fast_mode() != 0 {
+                    hcx::pre_gemm_fast(&xs, mix, &mut mixed, None, s, h, hc, rank, EPS, nr, &self.stream)?;
+                } else {
+                    hcx::pre_gemm(&xs, mix, &mut mixed, None, s, h, hc, rank, EPS, nr, &self.stream)?;
+                }
             } else {
                 let s = &mut self.hcx_scratch;
-                hcx::pre(&self.x_streams, mix, &mut self.x_mixed, None, s, h, hc, rank, EPS, rows, &self.stream)?;
+                hcx::pre(&xs, mix, &mut mixed, None, s, h, hc, rank, EPS, nr, &self.stream)?;
             }
         } else {
             let scratch = PreScratch { normed: &mut self.x_normed, low: &mut self.low_buf };
-            fn_mhc::hc_head(&self.x_streams, mix, scratch, &mut self.x_mixed, h, hc, rank, EPS, rows, &self.stream)?;
+            fn_mhc::hc_head(&xs, mix, scratch, &mut mixed, h, hc, rank, EPS, nr, &self.stream)?;
+        }
+        if sp.is_some() {
+            self.tp.as_mut().expect("sp implies tp").allgather_bytes(&mut self.x_mixed, 0, nr * h * 2, &self.stream)?;
         }
         Ok(())
     }
@@ -2255,6 +2646,8 @@ impl FlashNextModel {
         let num_experts = self.cfg.experts;
         let interm = self.cfg.moe_intermediate;
         let window = mode == Mode::Window;
+        let sp = self.sp_prefill_range(mode, rows);
+        let (r0, nr) = sp.unwrap_or((0, rows));
 
         // 1. attention hyper-connection pre-mix
         self.pre_mix(&layer.attn_hc.mixer(), true, mode, rows)?;
@@ -2479,10 +2872,13 @@ impl FlashNextModel {
                             &mut self.prefill_ws,
                             side,
                         )?;
+                        // The indexer's query rope turns at `rope_pos` (the M-RoPE position attention uses), so the two agree on
+                        // relative distance; the pool/ring/scores/topk/attend below stay on `positions`, the cache index that
+                        // addresses the paged pool plane. For text-only rows delta is 0, so `rope_pos == positions` bit for bit.
                         qsa::stage(
                             &self.qsa_qk,
                             &ix.q_norm,
-                            &self.positions,
+                            &self.rope_pos,
                             &mut self.qsa_q,
                             &mut self.qsa_kraw,
                             rows,
@@ -2515,20 +2911,36 @@ impl FlashNextModel {
                     }
                     sd.ev_join.record(side)?;
                     graph::wait(st, &sd.ev_mid)?;
-                    g_attn_prep(
-                        &pcfg,
-                        &self.qkv,
-                        &self.fk,
-                        &self.positions,
-                        &m.q_norm,
-                        &m.k_norm,
-                        &self.fq,
-                        &self.fgate,
-                        &self.fk2,
-                        rows,
-                        st,
-                    )?;
-                    attention::kv_write(&self.fk2, &self.fv, &self.rowidx, &self.table, kv, rows, st)?;
+                    if self.use_mrope {
+                        g_attn_prep_mrope(
+                            &pcfg,
+                            &self.qkv,
+                            &self.fk,
+                            &self.pos3,
+                            &m.q_norm,
+                            &m.k_norm,
+                            &self.fq,
+                            &self.fgate,
+                            &self.fk2,
+                            rows,
+                            st,
+                        )?;
+                    } else {
+                        g_attn_prep(
+                            &pcfg,
+                            &self.qkv,
+                            &self.fk,
+                            &self.rope_pos,
+                            &m.q_norm,
+                            &m.k_norm,
+                            &self.fq,
+                            &self.fgate,
+                            &self.fk2,
+                            rows,
+                            st,
+                        )?;
+                    }
+                    qfn_kv::kv_write(&self.fk2, &self.fv, &self.rowidx, &self.table, kv, rows, st)?;
                     graph::wait(st, &sd.ev_join)?;
                 } else {
                     lin(
@@ -2564,20 +2976,36 @@ impl FlashNextModel {
                         &mut self.prefill_ws,
                         st,
                     )?;
-                    g_attn_prep(
-                        &pcfg,
-                        &self.qkv,
-                        &self.fk,
-                        &self.positions,
-                        &m.q_norm,
-                        &m.k_norm,
-                        &self.fq,
-                        &self.fgate,
-                        &self.fk2,
-                        rows,
-                        st,
-                    )?;
-                    attention::kv_write(&self.fk2, &self.fv, &self.rowidx, &self.table, kv, rows, st)?;
+                    if self.use_mrope {
+                        g_attn_prep_mrope(
+                            &pcfg,
+                            &self.qkv,
+                            &self.fk,
+                            &self.pos3,
+                            &m.q_norm,
+                            &m.k_norm,
+                            &self.fq,
+                            &self.fgate,
+                            &self.fk2,
+                            rows,
+                            st,
+                        )?;
+                    } else {
+                        g_attn_prep(
+                            &pcfg,
+                            &self.qkv,
+                            &self.fk,
+                            &self.rope_pos,
+                            &m.q_norm,
+                            &m.k_norm,
+                            &self.fq,
+                            &self.fgate,
+                            &self.fk2,
+                            rows,
+                            st,
+                        )?;
+                    }
+                    qfn_kv::kv_write(&self.fk2, &self.fv, &self.rowidx, &self.table, kv, rows, st)?;
                     // QSA: the indexer planes are kept current on every forward, and selection takes over for a row once
                     // its own position is past the dense range (below it every block would be selected, so it is the same
                     // function). The threshold is the ROW's position, never the batch's size or last position, so no chunk
@@ -2597,7 +3025,7 @@ impl FlashNextModel {
                         qsa::stage(
                             &self.qsa_qk,
                             &ix.q_norm,
-                            &self.positions,
+                            &self.rope_pos,
                             &mut self.qsa_q,
                             &mut self.qsa_kraw,
                             rows,
@@ -2670,14 +3098,26 @@ impl FlashNextModel {
                             }
                             let sl = self.rowidx.slot.subview(r0 * 4, n * 4);
                             let ps = self.rowidx.pos.subview(r0 * 4, n * 4);
-                            let rr = qsa::Rows { slot: &sl, pos: &ps, rows: n };
                             // a prefill chunk always attends in one part, a window in the fixed 32
                             let parts = if window { qsa::WINDOW_PARTS } else { 1 };
                             let q = self.fq.subview(r0 * qrow, n * qrow);
                             let sel = self.qsa_sel.subview(r0 * qsa::TOPK * 4, n * qsa::TOPK * 4);
                             let sel_n = self.qsa_sel_n.subview(r0 * 4, n * 4);
                             let mut out = self.mixer_out.subview(r0 * qrow, n * qrow);
-                            qsa::attend(&q, kv, &self.table, &rr, &sel, &sel_n, parts, &mut self.qsa_ws, &mut out, st)?;
+                            qfn_kv::qsa_attend(
+                                &q,
+                                kv,
+                                &self.table,
+                                &sl,
+                                &ps,
+                                &sel,
+                                &sel_n,
+                                &mut self.qsa_ws,
+                                &mut out,
+                                n,
+                                parts,
+                                st,
+                            )?;
                         }
                         _ if window => {
                             let sl = self.rowidx.slot.subview(r0 * 4, n * 4);
@@ -2685,20 +3125,24 @@ impl FlashNextModel {
                             let ri = RowIndex { slot: sl, pos: ps, rows: n };
                             let q = self.fq.subview(r0 * qrow, n * qrow);
                             let mut out = self.mixer_out.subview(r0 * qrow, n * qrow);
-                            attention::attn_decode(&q, kv, &self.table, &ri, n, &mut out, live, &mut self.attn_ws, st)?;
+                            qfn_kv::attn_decode(&q, kv, &self.table, &ri, n, live, &mut self.attn_ws, &mut out, st)?;
                         }
-                        _ => attention::attn_prefill_rows(
-                            &self.fq,
-                            kv,
-                            &self.table,
-                            b.seq_slot[0] as usize,
-                            b.positions[r0] as usize,
-                            r0,
-                            n,
-                            &mut self.mixer_out,
-                            0,
-                            st,
-                        )?,
+                        _ => {
+                            // the chunk's `n` rows from `r0`, as views of the query and output rows (the same addresses the row
+                            // offset named: the kernel sees the chunk as its own buffer)
+                            let q = self.fq.subview(r0 * qrow, n * qrow);
+                            let mut out = self.mixer_out.subview(r0 * qrow, n * qrow);
+                            qfn_kv::attn_prefill(
+                                &q,
+                                kv,
+                                &self.table,
+                                b.seq_slot[0] as usize,
+                                b.positions[r0] as usize,
+                                n,
+                                &mut out,
+                                st,
+                            )?;
+                        }
                     }
                     r0 = r1;
                 }
@@ -2718,31 +3162,56 @@ impl FlashNextModel {
         }
 
         // 3. attention hyper-connection post-inject (the streams are updated in place)
-        fn_mhc::hc_post(&self.block_out, None, &self.inj_attn, &mut self.x_streams, h, hc, rows, &self.stream)?;
+        let block = self.block_out.slice(r0 * h * 2, nr * h * 2);
+        let inj_attn = self.inj_attn.slice(r0 * hc * 4, nr * hc * 4);
+        let mut streams = self.x_streams.slice(r0 * hc * h * 4, nr * hc * h * 4);
+        fn_mhc::hc_post(&block, None, &inj_attn, &mut streams, h, hc, nr, &self.stream)?;
 
         // 4. MLP hyper-connection pre-mix
         self.pre_mix(&layer.mlp_hc.mixer(), false, mode, rows)?;
 
         // 5. router and shared-expert gate: per row on every path, so a chunk's routing never depends on its row count
         let st = &self.stream;
+        let mixed = self.x_mixed.slice(r0 * h * 2, nr * h * 2);
+        let router_logits = self.router_logits.slice(r0 * num_experts * 2, nr * num_experts * 2);
+        let sh_gate_scalar = self.sh_gate_scalar.slice(r0 * 2, nr * 2);
         g_small_linear_pair(
-            &self.x_mixed,
+            &mixed,
             &layer.moe.router,
-            &self.router_logits,
+            &router_logits,
             &layer.moe.shared_gate,
-            &self.sh_gate_scalar,
-            rows,
+            &sh_gate_scalar,
+            nr,
             h,
             num_experts,
             1,
             st,
         )?;
+        if sp.is_some() {
+            self.tp.as_mut().expect("sp implies tp").allgather_bytes(&mut self.x_mixed, 0, nr * h * 2, st)?;
+        }
 
         // 6. the experts. A window groups them across its rows (FrostMoE, its gate/up staging only the window's rows at one to
         // four rows: the same bits); a prefill chunk always routes on the device and runs the CoopMK decode, the shared expert
         // riding along as slot `num_experts`.
         let tables = layer.moe.tables();
-        if window {
+        if window && self.tp.is_some() {
+            // a rank of a group: owned-expert pairs and either the compact NCCL collective or loopback's bit-identical full combine
+            let shape =
+                fmoe::Shape { t: rows, ne: num_experts, top_k, h, i: interm, kc: self.geom.moe_kc, max_tokens: WINDOW_ROWS };
+            let tp = self.tp.as_mut().expect("checked");
+            tp.window_experts(
+                &self.x_mixed,
+                &self.router_logits,
+                &self.sh_gate_scalar,
+                &tables,
+                shape,
+                &mut self.fmoe_ws,
+                &mut self.moe_out_f32,
+                &mut self.moe_out,
+                st,
+            )?;
+        } else if window {
             let shape =
                 fmoe::Shape { t: rows, ne: num_experts, top_k, h, i: interm, kc: self.geom.moe_kc, max_tokens: WINDOW_ROWS };
             fmoe::forward_row_staged(
@@ -2767,11 +3236,33 @@ impl FlashNextModel {
             let st = &self.stream;
             // route: picks straight into the scratch (the router's u32 ids are the i32 picks' bits), weights f32, kept
             // f32 end-to-end (the f32 combine reads them as the router wrote them; no f32 -> fp16 rounding)
-            fn_moe::moe_topk_softmax(&self.router_logits, None, &mut pf.pick, &mut pf.wts_f32, num_experts, top_k, rows, st)?;
+            let partial = self.tp.as_ref().is_some_and(|t| t.uses_partial_prefill());
+            if sp.is_some() {
+                let logits = self.router_logits.slice(r0 * num_experts * 2, nr * num_experts * 2);
+                let mut pick = pf.pick.slice(r0 * top_k * 4, nr * top_k * 4);
+                let mut wts = pf.wts_f32.slice(r0 * top_k * 4, nr * top_k * 4);
+                fn_moe::moe_topk_softmax(&logits, None, &mut pick, &mut wts, num_experts, top_k, nr, st)?;
+                let tp = self.tp.as_mut().expect("sp implies tp");
+                tp.allgather_bytes(&mut pf.pick, 0, nr * top_k * 4, st)?;
+                tp.allgather_bytes(&mut pf.wts_f32, 0, nr * top_k * 4, st)?;
+            } else {
+                fn_moe::moe_topk_softmax(&self.router_logits, None, &mut pf.pick, &mut pf.wts_f32, num_experts, top_k, rows, st)?;
+            }
+            if partial {
+                let dims = flash_next_moe_dims(h, interm, num_experts, top_k).expect("the grouped prefill is on");
+                let tp = self.tp.as_mut().expect("checked");
+                if sp.is_some() {
+                    tp.begin_prefill_partial_sp(ex, &self.x_mixed, rows, &dims, pf, &mut self.moe_out_f32, st)?;
+                } else {
+                    tp.begin_prefill_partial(ex, &self.x_mixed, rows, &dims, pf, &mut self.moe_out_f32, st)?;
+                }
+            }
             // the shared expert: the MLP (gate/up/down, unclamped SwiGLU as CoopMK runs it), then the sigmoid of the
             // shared-gate scalar in fp32 (CoopMK rides the shared expert as the last slot with exactly that weight)
             let se = &layer.moe.shared_expert;
             let ss = self.moe_shared_scratch.as_mut().expect("grouped prefill on: shared scratch allocated");
+            let shared_x = self.x_mixed.slice(r0 * h * 2, nr * h * 2);
+            let mut shared_out = self.shared_out_f32.slice(r0 * h * 4, nr * h * 4);
             SharedExpert::forward_big_refs(
                 &se.gate,
                 &se.up,
@@ -2779,22 +3270,33 @@ impl FlashNextModel {
                 se.gate.k,
                 se.gate.n,
                 0.0,
-                &self.x_mixed,
+                &shared_x,
                 Dtype::BF16,
-                rows,
-                &mut self.shared_out_f32,
+                nr,
+                &mut shared_out,
                 ss,
                 st,
             )?;
-            // One node: the two expert GEMMs as ring-fed launches over slices of one expert (`gb_cuda::fn_moe_prefill`), the same
-            // bits as the per-item launches, which a layer they do not take keeps (fp32 out, f32 weights; no shared slot here).
-            if ex.ring_prefill(pf) {
-                ex.run_prefill_ring_f32_wts(&self.x_mixed, Dtype::BF16, rows, None, &mut self.moe_out_f32, pf, st)?;
-            } else {
-                ex.run_prefill_f32_wts(&self.x_mixed, Dtype::BF16, rows, None, &mut self.moe_out_f32, pf, st)?;
+            // TP ranks keep their owned-expert/per-item path; only one node uses the ring-fed prefill.
+            match self.tp.as_mut() {
+                Some(tp) if partial => tp.finish_prefill_partial(st)?,
+                Some(tp) => {
+                    let dims = flash_next_moe_dims(h, interm, num_experts, top_k).expect("the grouped prefill is on");
+                    tp.prefill_experts(ex, &self.x_mixed, rows, &dims, pf, &mut self.moe_out_f32, st)?
+                }
+                None if ex.ring_prefill(pf) => {
+                    ex.run_prefill_ring_f32_wts(&self.x_mixed, Dtype::BF16, rows, None, &mut self.moe_out_f32, pf, st)?
+                }
+                None => ex.run_prefill_f32_wts(&self.x_mixed, Dtype::BF16, rows, None, &mut self.moe_out_f32, pf, st)?,
             }
             // finish: bf16 out = bf16(routed + sigmoid(gate) * shared), the one cast
-            finish_shared(&self.moe_out_f32, &self.shared_out_f32, &self.sh_gate_scalar, &mut self.moe_out, rows, h, st)?;
+            let routed = self.moe_out_f32.slice(r0 * h * 4, nr * h * 4);
+            let shared = self.shared_out_f32.slice(r0 * h * 4, nr * h * 4);
+            let gate = self.sh_gate_scalar.slice(r0 * 2, nr * 2);
+            let mut out = self.moe_out.slice(r0 * h * 2, nr * h * 2);
+            finish_shared(&routed, &shared, &gate, &mut out, nr, h, st)?;
+        } else if self.tp.is_some() {
+            return Err(ModelError::Config("a rank of a group has no CoopMK prefill (its experts have no pairs stage)".into()));
         } else {
             fn_moe::moe_topk_softmax(
                 &self.router_logits,
@@ -2822,21 +3324,41 @@ impl FlashNextModel {
         }
 
         // 7. MLP hyper-connection post-inject
-        fn_mhc::hc_post(&self.moe_out, None, &self.inj_mlp, &mut self.x_streams, h, hc, rows, &self.stream)?;
+        let moe = self.moe_out.slice(r0 * h * 2, nr * h * 2);
+        let inj_mlp = self.inj_mlp.slice(r0 * hc * 4, nr * hc * 4);
+        let mut streams = self.x_streams.slice(r0 * hc * h * 4, nr * hc * h * 4);
+        fn_mhc::hc_post(&moe, None, &inj_mlp, &mut streams, h, hc, nr, &self.stream)?;
         Ok(())
     }
 
     fn compute_layers(&mut self, b: &RowBatch, mode: Mode, owed: bool) -> Result<(), ModelError> {
+        self.compute_layers_mm(b, mode, owed, &[])
+    }
+
+    /// [`FlashNextModel::compute_layers`] with image splices: after the token embedding, each splice overwrites its rows with encoder
+    /// output (`apply_splices`). Without splices it is the text pass, bit for bit.
+    fn compute_layers_mm(&mut self, b: &RowBatch, mode: Mode, owed: bool, splices: &[ImageSplice<'_>]) -> Result<(), ModelError> {
         let rows = b.rows;
         let (h, hc) = (self.cfg.hidden, self.cfg.hc_streams);
         let w = Arc::clone(&self.w);
 
         g_embed(&w.embed, &self.ids, &self.block_out, rows, h, self.cfg.vocab, &self.stream)?;
+        self.apply_splices(rows, splices)?;
         fn_mhc::hc_expand(&self.block_out, &mut self.x_streams, h, hc, rows, &self.stream)?;
 
         let (mut li, mut fi) = (0usize, 0usize);
         for (i, layer) in w.layers.iter().enumerate() {
             if let Some(p) = w.ple.as_ref().filter(|p| p.before_layer == i) {
+                if sp_prefill_ple_allgather(i) {
+                    if let Some((_, nr)) = self.sp_prefill_range(mode, rows) {
+                        self.tp.as_mut().expect("sp implies tp").allgather_bytes(
+                            &mut self.x_streams,
+                            0,
+                            nr * hc * h * 4,
+                            &self.stream,
+                        )?;
+                    }
+                }
                 self.run_ple(p, b, mode)?;
             }
             let moe_layer = self.moe_pf.as_ref().map(|_| i);
@@ -2853,7 +3375,8 @@ impl FlashNextModel {
                 }
             }
             // the DFlash2 draft's tap of this layer's output (nothing without a draft)
-            self.dflash_tap(i, rows)?;
+            let sp = self.sp_prefill_range(mode, rows);
+            self.dflash_tap(i, rows, sp)?;
             if matches!(mode, Mode::Prefill(_)) && self.state_probe.as_ref().is_some_and(|p| p.layers.contains(&i)) {
                 self.probe_state(i, rows)?;
             }
@@ -2872,14 +3395,32 @@ impl FlashNextModel {
         Ok(())
     }
 
-    /// The device work of one window: every layer, the full LM head, top-`count` per row. No host sync, no upload.
+    /// The device work of one window: every layer, the full LM head, top-`count` per row, and (`dv`) the packed argmax
+    /// column of that table. No host sync, no upload.
     /// `owed` folds the previous window's accepted rows into the window kernel (`gdn::window_owed`) instead of a
     /// separate eager commit pass.
-    fn window_body(&mut self, b: &RowBatch, count: usize, owed: bool) -> Result<(), ModelError> {
+    fn window_body(&mut self, b: &RowBatch, count: usize, owed: bool, dv: bool) -> Result<(), ModelError> {
         let rows = b.rows;
         self.compute_layers(b, Mode::Window, owed)?;
         self.w.lm_head.forward(&self.x_mixed, &mut self.logits, rows, Dtype::BF16, Dtype::BF16, &mut self.ws, &self.stream)?;
-        g_topk(&self.logits, rows, self.cfg.vocab, count, &self.topk_ids, &self.topk_vals, &self.topk_ws, &self.stream)
+        g_topk(&self.logits, rows, self.cfg.vocab, count, &self.topk_ids, &self.topk_vals, &self.topk_ws, &self.stream)?;
+        if dv {
+            // the device-verified window packs the argmax column as the graph's last node: the launch below is the only
+            // thing between the head and the readback, so the round syncs once (`window_candidates_dv`)
+            unsafe {
+                qfn_verify::greedy_gather(
+                    &self.topk_ids,
+                    &self.topk_vals,
+                    count,
+                    rows,
+                    &mut self.dv_ids,
+                    &mut self.dv_vals,
+                    &self.stream,
+                )
+            }
+            .map_err(ModelError::Cuda)?;
+        }
+        Ok(())
     }
 
     /// The LM head and top-`count` of the last row of the chunk now in `x_mixed`, always on exactly one row.
@@ -2909,7 +3450,7 @@ impl FlashNextModel {
         put(&mut self.stage, &mut self.one_row.slot, &[slot as i32], &self.stream)?;
         put(&mut self.stage, &mut self.one_row.pos, &[0i32], &self.stream)?;
         let kv = self.mtp_kv.as_mut().expect("checked just above");
-        attention::kv_write(&self.zero_kv, &self.zero_kv, &self.one_row, &self.table, kv, 1, &self.stream)?;
+        qfn_kv::kv_write(&self.zero_kv, &self.zero_kv, &self.one_row, &self.table, kv, 1, &self.stream)?;
         Ok(())
     }
 
@@ -2931,7 +3472,14 @@ impl FlashNextModel {
     /// (`[rows][hc][h]` f32). Leaves the head's output stack in `mtp_streams` and the last row's draft (argmax over the
     /// first [`MTP_HEAD_N`] ids of the shared LM head) and its probability in slot `j` of the draft arrays. Device work
     /// only.
-    fn mtp_body(&mut self, b: &RowBatch, src: StackSrc, mode: Mode, j: usize) -> Result<(), ModelError> {
+    fn mtp_body(
+        &mut self,
+        b: &RowBatch,
+        src: StackSrc,
+        mode: Mode,
+        j: usize,
+        splices: &[ImageSplice<'_>],
+    ) -> Result<(), ModelError> {
         let rows = b.rows;
         let (h, hc) = (self.cfg.hidden, self.cfg.hc_streams);
         let w = Arc::clone(&self.w);
@@ -2941,6 +3489,7 @@ impl FlashNextModel {
         // the head's collapse below overwrites the trunk rows in x_mixed
         self.mixed_rows = 0;
         g_embed(&w.embed, &self.ids, &self.block_out, rows, h, self.cfg.vocab, &self.stream)?;
+        self.apply_splices(rows, splices)?;
         {
             let row = hc * h * 4;
             let stack = match src {
@@ -2996,9 +3545,15 @@ impl FlashNextModel {
     /// `mtp_propose` does not read (its chain re-derives the head's row states from the trunk rows still on the
     /// stack). Falls back to the full `mtp_body` when the head's mixer is not the full attention one the skip is
     /// written for.
-    fn mtp_prefill_body(&mut self, b: &RowBatch, src: StackSrc, mode: Mode) -> Result<(), ModelError> {
+    fn mtp_prefill_body(
+        &mut self,
+        b: &RowBatch,
+        src: StackSrc,
+        mode: Mode,
+        splices: &[ImageSplice<'_>],
+    ) -> Result<(), ModelError> {
         if !matches!(self.w.mtp.as_ref().map(|m| &m.layer.mixer), Some(MixerWeights::Full(_))) {
-            return self.mtp_body(b, src, mode, 0);
+            return self.mtp_body(b, src, mode, 0, splices);
         }
         let rows = b.rows;
         let (h, hc) = (self.cfg.hidden, self.cfg.hc_streams);
@@ -3008,6 +3563,7 @@ impl FlashNextModel {
         };
         self.mixed_rows = 0;
         g_embed(&w.embed, &self.ids, &self.block_out, rows, h, self.cfg.vocab, &self.stream)?;
+        self.apply_splices(rows, splices)?;
         {
             let row = hc * h * 4;
             let stack = match src {
@@ -3056,22 +3612,38 @@ impl FlashNextModel {
                 eps: EPS,
                 theta: self.cfg.rope_theta as f32,
             };
-            g_attn_prep(
-                &pcfg,
-                &self.qkv,
-                &self.fk,
-                &self.positions,
-                &m.q_norm,
-                &m.k_norm,
-                &self.fq,
-                &self.fgate,
-                &self.fk2,
-                rows,
-                st,
-            )?;
+            if self.use_mrope {
+                g_attn_prep_mrope(
+                    &pcfg,
+                    &self.qkv,
+                    &self.fk,
+                    &self.pos3,
+                    &m.q_norm,
+                    &m.k_norm,
+                    &self.fq,
+                    &self.fgate,
+                    &self.fk2,
+                    rows,
+                    st,
+                )?;
+            } else {
+                g_attn_prep(
+                    &pcfg,
+                    &self.qkv,
+                    &self.fk,
+                    &self.rope_pos,
+                    &m.q_norm,
+                    &m.k_norm,
+                    &self.fq,
+                    &self.fgate,
+                    &self.fk2,
+                    rows,
+                    st,
+                )?;
+            }
             let kv = self.mtp_kv.as_mut().ok_or_else(|| ModelError::Request("this pack has no MTP head".into()))?;
             let pages = kv.n_blocks;
-            attention::kv_write(&self.fk2, &self.fv, &self.rowidx, &self.table, kv, rows, st)?;
+            qfn_kv::kv_write(&self.fk2, &self.fv, &self.rowidx, &self.table, kv, rows, st)?;
             let n_planes = if self.qsa { self.qsa_pool.len() } else { 0 };
             let slots = self.pools.slots;
             let plane = m.indexer.as_ref().filter(|_| n_planes > 0).map(|_| n_planes - 1);
@@ -3090,7 +3662,7 @@ impl FlashNextModel {
                 qsa::stage(
                     &self.qsa_qk,
                     &ix.q_norm,
-                    &self.positions,
+                    &self.rope_pos,
                     &mut self.qsa_q,
                     &mut self.qsa_kraw,
                     rows,
@@ -3130,7 +3702,7 @@ impl FlashNextModel {
     /// Device work of a draft chain: the catch-up rows (draft 0 from the last of them), then `k - 1` one-row steps whose
     /// token and position are staged on the device from the previous step.
     fn mtp_chain(&mut self, b: &RowBatch, src_row: usize, k: usize) -> Result<(), ModelError> {
-        self.mtp_body(b, StackSrc::Trunk(src_row), Mode::Window, 0)?;
+        self.mtp_body(b, StackSrc::Trunk(src_row), Mode::Window, 0, &[])?;
         let mut prev_rows = b.rows;
         let slot = b.seq_slot[0] as usize;
         let p0 = b.positions[b.rows - 1] as usize;
@@ -3142,9 +3714,12 @@ impl FlashNextModel {
                 seq_start: &mut self.seq_start,
             };
             mtpk::stage(io, &self.drafts_dev, &self.chain_pos, j, &self.stream)?;
+            // this step's RoPE position (the cache index plus the slot's delta), copied on the device from the one `mtp_propose` staged:
+            // the step's attention reads `rope_pos[0]`, and a captured chain replays the copy with the rest
+            self.rope_pos.copy_range_from(0, &self.chain_rope_pos, j * 4, 4, &self.stream)?;
             // the host-side view of the step: only its shape and position are read on the host
             let b1 = RowBatch::from_requests(&[RowRequest { slot, first_position: (p0 + j) as u64, tokens: vec![0] }]);
-            self.mtp_body(&b1, StackSrc::Head(prev_rows - 1), Mode::Window, j)?;
+            self.mtp_body(&b1, StackSrc::Head(prev_rows - 1), Mode::Window, j, &[])?;
             prev_rows = 1;
         }
         Ok(())
@@ -3202,7 +3777,9 @@ impl FlashNextModel {
             )));
         }
         self.attn_ctx = Some(grid.ctx());
-        let r = if self.use_graphs {
+        // A rank captures only after its first eager exchange, with a capturable collective.
+        let graphs_now = self.use_graphs && self.tp.as_ref().is_none_or(FlashNextTp::graphs_ready);
+        let r = if graphs_now {
             let mut map = graphs(self).take();
             let r = self.capture_and_launch(&mut map, key, body);
             *graphs(self) = map;
@@ -3232,6 +3809,10 @@ impl FlashNextModel {
             let cap = match Graph::begin(&self.stream) {
                 Ok(c) => c,
                 Err(e) if begin_refusal_is_fatal(&e) => return Err(ModelError::Cuda(e)),
+                Err(e) if self.tp.is_some() => {
+                    // the ranks of a group never issue one window's collectives by different paths
+                    return Err(ModelError::Config(format!("a rank of a group could not capture a window ({e})")));
+                }
                 Err(e) => {
                     eprintln!("rexl3 level=warn graph capture refused ({e}): running Flash-Next windows eagerly");
                     self.use_graphs = false;
@@ -3262,6 +3843,9 @@ impl FlashNextModel {
                 Err(e) => {
                     if let Some(f) = e.fatal() {
                         return Err(ModelError::Cuda(gb_cuda::CudaError(f.0)));
+                    }
+                    if self.tp.is_some() {
+                        return Err(ModelError::Config(format!("a rank of a group could not capture a window ({e})")));
                     }
                     eprintln!("rexl3 level=warn {e}: running Flash-Next windows eagerly");
                     self.use_graphs = false;
@@ -3465,6 +4049,9 @@ mod tests {
             ("PLE stage", WindowKey::for_batch(&b(2046, &[2, 2]), 2, g, GraphFeatures { ple: false, ..f })),
             ("MTP presence", WindowKey::for_batch(&b(2046, &[2, 2]), 2, g, GraphFeatures { mtp: false, ..f })),
             ("fast HC dispatch", WindowKey::for_batch(&b(2046, &[2, 2]), 2, g, GraphFeatures { fast: false, ..f })),
+            ("dv tail", WindowKey::for_batch_owed(&b(2046, &[2, 2]), 2, g, f, false, false, true)),
+            ("record parity", WindowKey::for_batch_owed(&b(2046, &[2, 2]), 2, g, f, false, true, false)),
+            ("owed fold", WindowKey::for_batch_owed(&b(2046, &[2, 2]), 2, g, f, true, false, false)),
         ];
         for (branch, key) in cases {
             assert_ne!(base, key, "{branch}");
@@ -3543,7 +4130,8 @@ mod tests {
         assert!(dir.join("config.json").exists(), "missing real-pack config.json");
         assert_ne!(std::env::var("REXL3_QSA").ok().as_deref(), Some("0"), "graph threshold parity requires QSA");
         assert!(gb_cuda::device_available(), "real-pack graph parity needs an idle CUDA device");
-        let opts = ModelOptions { slots: 1, kv_pages: 64, max_context: 8192, prefill_rows: 1024, warm: false };
+        let opts =
+            ModelOptions { slots: 1, kv_pages: 64, max_context: 8192, prefill_rows: 1024, warm: false, kv_fmt: QfnKvFmt::Bf16 };
         let mut m = FlashNextModel::load(&dir, opts).unwrap();
         assert!(m.graph_features().qsa_trunk && m.graph_features().qsa_mtp, "pack needs both QSA indexers");
         assert!(m.has_mtp(), "pack needs the MTP head");
@@ -3577,7 +4165,8 @@ mod tests {
         let dir = PathBuf::from(std::env::var("REXL3_FLASH_NEXT_DIR").expect("set the real-pack directory"));
         assert_ne!(std::env::var("REXL3_QSA").ok().as_deref(), Some("0"), "the script's shapes differ by their QSA split");
         assert!(gb_cuda::device_available(), "graph eviction parity needs an idle CUDA device");
-        let opts = ModelOptions { slots: 1, kv_pages: 64, max_context: 8192, prefill_rows: 1024, warm: false };
+        let opts =
+            ModelOptions { slots: 1, kv_pages: 64, max_context: 8192, prefill_rows: 1024, warm: false, kv_fmt: QfnKvFmt::Bf16 };
         let mut m = FlashNextModel::load(&dir, opts).unwrap();
         assert!(m.has_mtp(), "pack needs the MTP head");
         const SCRIPT: [usize; 4] = [2046, 2047, 2051, 2046];
@@ -3631,7 +4220,8 @@ mod tests {
         assert!(dir.join("config.json").exists(), "missing real-pack config.json");
         assert_ne!(std::env::var("REXL3_QSA").ok().as_deref(), Some("0"), "graph threshold parity requires QSA");
         assert!(gb_cuda::device_available(), "real-pack graph parity needs an idle CUDA device");
-        let opts = ModelOptions { slots: 1, kv_pages: 64, max_context: 8192, prefill_rows: 1024, warm: false };
+        let opts =
+            ModelOptions { slots: 1, kv_pages: 64, max_context: 8192, prefill_rows: 1024, warm: false, kv_fmt: QfnKvFmt::Bf16 };
 
         // One round = verify window (device-side greedy gather) + commit + MTP propose.
         // `eager_flush`: run `flush()` between rounds so each window's commit runs eagerly
@@ -3701,7 +4291,8 @@ mod tests {
         let dir = PathBuf::from(std::env::var("REXL3_FLASH_NEXT_DIR").expect("set the real-pack directory"));
         assert!(dir.join("config.json").exists(), "missing real-pack config.json");
         assert!(gb_cuda::device_available(), "real-pack draft parity needs an idle CUDA device");
-        let opts = ModelOptions { slots: 2, kv_pages: 128, max_context: 8192, prefill_rows: 1024, warm: false };
+        let opts =
+            ModelOptions { slots: 2, kv_pages: 128, max_context: 8192, prefill_rows: 1024, warm: false, kv_fmt: QfnKvFmt::Bf16 };
         const N: usize = 128;
         const ROWS: usize = 3;
         const KEEP: usize = 2;
@@ -3771,6 +4362,32 @@ mod tests {
         }
         // a 1-row tail of a long prompt is Tiled, like every other chunk of it
         assert_eq!(PrefillPath::for_prompt(4096), PrefillPath::for_prompt(129));
+    }
+
+    #[test]
+    fn sequence_parallel_prefill_requires_aligned_tiled_hcg_partial_rows() {
+        let tiled = Mode::Prefill(PrefillPath::Tiled);
+        let p = |mode, rank, ranks, rows| sp_prefill_partition(mode, true, true, true, true, rank, ranks, rows);
+        assert_eq!(p(tiled, 0, 2, 4096), Some((0, 2048)));
+        assert_eq!(p(tiled, 1, 2, 4096), Some((2048, 2048)));
+        assert_eq!(p(tiled, 3, 4, 4096), Some((3072, 1024)));
+        assert_eq!(p(tiled, 1, 2, 128), Some((64, 64)));
+        for rows in [0, 64, 127, 4095] {
+            assert_eq!(p(tiled, 0, 2, rows), None, "rows {rows}");
+        }
+        assert_eq!(p(Mode::Window, 0, 2, 4096), None);
+        assert_eq!(p(Mode::Prefill(PrefillPath::Gemv), 0, 2, 4096), None);
+        assert_eq!(p(tiled, 2, 2, 4096), None);
+        assert_eq!(sp_prefill_partition(tiled, false, true, true, true, 0, 2, 4096), None);
+        assert_eq!(sp_prefill_partition(tiled, true, false, true, true, 0, 2, 4096), None);
+        assert_eq!(sp_prefill_partition(tiled, true, true, false, true, 0, 2, 4096), None);
+        assert_eq!(sp_prefill_partition(tiled, true, true, true, false, 0, 2, 4096), None);
+        assert_eq!(sp_prefill_partition(tiled, true, true, true, true, 0, 1, 4096), None);
+    }
+
+    #[test]
+    fn sequence_parallel_prefill_gathers_ple_streams_only_after_layer_zero() {
+        assert_eq!([0, 1, 2].map(sp_prefill_ple_allgather), [false, true, true]);
     }
 
     // ---- grouped MoE prefill switch (REXL3_FLASH_NEXT_GROUPED_MOE_PREFILL) ----
@@ -3844,7 +4461,7 @@ mod tests {
         let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/families/qwen_flash_next/model.rs")).unwrap();
         assert!(!src.contains(stateless_switch));
         assert!(!src.contains(planner_switch));
-        assert!(src.contains("self.mtp_prefill_body(&b, StackSrc::Trunk(0), mode)?;"));
+        assert!(src.contains("m.mtp_prefill_body(&b, StackSrc::Trunk(0), mode, splices)"));
         assert!(src.contains("p.use_parallel_plan(true);"));
         let registry = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/switch_registry.json")).unwrap();
         assert!(!registry.contains(stateless_switch));
@@ -3886,7 +4503,8 @@ mod tests {
         }
         let dir = std::path::PathBuf::from(std::env::var("REXL3_FLASH_NEXT_DIR").expect("set the real-pack directory"));
         assert!(gb_cuda::device_available(), "needs an idle CUDA device");
-        let opts = ModelOptions { slots: 1, kv_pages: 64, max_context: 8192, prefill_rows: 4096, warm: false };
+        let opts =
+            ModelOptions { slots: 1, kv_pages: 64, max_context: 8192, prefill_rows: 4096, warm: false, kv_fmt: QfnKvFmt::Bf16 };
         let mut m = FlashNextModel::load(&dir, opts).unwrap();
         let layers = m.moe_experts.len();
         assert!(layers > 0 && m.moe_experts.iter().all(Option::is_some), "every layer takes the grouped prefill");
@@ -4034,6 +4652,24 @@ mod tests {
         let (a, b, one_round, separate) = differs.unwrap();
         assert_ne!(one_round, separate, "the single cast and a pre-rounded shared differ at ({a}, {b})");
         assert_eq!(bf16_bits(a + b * sig), one_round, "the kernel's expression is the one cast");
+    }
+
+    /// M1 (reviewer's indexer-rope question): the number the sparse indexer's query rope turns at, and the one attention's
+    /// attention prep uses, is `positions + delta_of(slot)`. A text-only sequence keeps delta 0 for its whole life, so its
+    /// indexer rope and attention rope are the cache index bit for bit (the shipped text path does not move). An image prompt
+    /// sets a negative delta (the reference's M-RoPE T section advances slower than the token count), so a row after the image
+    /// rotates at the compressed M-RoPE position while the cache index keeps the addressing — the same position attention uses.
+    #[test]
+    fn rope_positions_match_the_cache_index_for_text_and_carry_the_mrope_delta_for_images() {
+        let pos = [0i32, 1, 2, 3];
+        // text-only: every slot's delta is zero, so attention and the indexer rotate at the cache index, bit for bit
+        assert_eq!(rope_positions(&pos, &[0, 0, 0, 0], &[0]), pos, "text-only delta 0 passes identical positions");
+        assert_eq!(rope_positions(&pos, &[0, 0, 0, 0], &[]), pos, "a slot past the delta array is text (delta 0)");
+        // an image prompt: the text after the image takes the compressed M-RoPE position (`cache + delta`), never the index
+        assert_eq!(rope_positions(&pos, &[0, 0, 0, 0], &[-3]), vec![-3, -2, -1, 0]);
+        // two slots keep their own deltas; a slot index past the array is text
+        assert_eq!(rope_positions(&pos, &[0, 1, 0, 1], &[0, 2]), vec![0, 3, 2, 5]);
+        assert_eq!(rope_positions(&pos, &[0, 9], &[0]), vec![0, 1]);
     }
 }
 

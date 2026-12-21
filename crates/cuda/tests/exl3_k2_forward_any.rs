@@ -136,7 +136,7 @@ fn f16s(v: &DevBuf) -> Vec<f32> {
 #[test]
 fn device_integration_matches_cuda_attribute() {
     #[cfg(gb_no_cuda)]
-    assert!(!gb_cuda::rt::device_is_integrated());
+    assert_eq!(gb_cuda::rt::device_is_integrated(), gb_cuda::rt::integrated_memory());
 
     #[cfg(not(gb_no_cuda))]
     {

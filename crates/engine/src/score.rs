@@ -78,6 +78,16 @@ pub fn rows_unsupported() -> SubmitError {
         "prompt_logprobs (and logprobs/top_logprobs, which request it) is not supported by this model family".into(),
     )
 }
+/// The refusal of a `prompt_logprobs` readout with the backend's own reason, named when the build refuses it by configuration; the
+/// generic [`rows_unsupported`] when it gave none.
+pub fn rows_refused(reason: Option<String>) -> SubmitError {
+    match reason {
+        Some(why) => {
+            SubmitError::Invalid(format!("prompt_logprobs (and logprobs/top_logprobs, which request it) is refused: {why}"))
+        }
+        None => rows_unsupported(),
+    }
+}
 pub fn unsupported_backend() -> BackendError {
     BackendError::retryable("this backend does not support full-row scoring")
 }
@@ -88,12 +98,15 @@ impl<B: Backend> Engine<B> {
     pub fn score_rows_supported(&self) -> bool {
         self.backend.score_rows_supported()
     }
+    pub fn score_rows_refusal(&self) -> Option<String> {
+        self.backend.score_rows_refusal()
+    }
     pub fn score_validate(&self, req: &ScoreRequest) -> Result<(), SubmitError> {
         // Capability comes first: unsupported families must never reserve or touch backend state. The two readouts are
         // separate capabilities: a backend may serve the teacher-forced readout without serving last-row scoring.
         if req.all_rows {
             if !self.backend.score_rows_supported() {
-                return Err(rows_unsupported());
+                return Err(rows_refused(self.backend.score_rows_refusal()));
             }
         } else if !self.score_supported() {
             return Err(unsupported());
@@ -146,6 +159,7 @@ impl<B: Backend> Engine<B> {
             budget: None,
             constraint: None,
             penalties: None,
+            uncapped: false,
         });
         Ok(id)
     }

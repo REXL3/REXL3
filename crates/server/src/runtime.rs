@@ -45,6 +45,8 @@ pub struct GenRequest {
     pub constraint: SharedConstraint,
     /// The reply's sampling penalties (`gb_engine::penalty`): `None` for every request whose penalties are neutral.
     pub penalties: Option<gb_engine::Penalties>,
+    /// Sample with no `top_k` cutoff, exactly (`"uncapped_top_k": true`, `gb_sampling::uncapped`): `false` for every other request.
+    pub uncapped: bool,
 }
 
 /// A request's token rule on its way to the engine thread ([`gb_engine::TokenConstraint`]). A rule is stateful and belongs to one
@@ -221,6 +223,8 @@ pub struct Metrics {
     pub decisions_cached_tokens: AtomicU64,
     score_supported: std::sync::atomic::AtomicBool,
     score_rows_supported: std::sync::atomic::AtomicBool,
+    /// The build's named reason for refusing the readout (`Backend::score_rows_refusal`), set once at boot.
+    score_rows_refusal: std::sync::Mutex<Option<String>>,
     /// Whether the engine applies non-neutral sampling penalties (its backend reads full logits rows back): set once at boot.
     penalties_applied: std::sync::atomic::AtomicBool,
     pub observability: crate::observability::Observability,
@@ -393,7 +397,8 @@ impl EngineHandle {
         }
         // two capabilities: the teacher-forced readout (`all_rows`) and last-row scoring
         if req.all_rows && !self.metrics.score_rows_supported.load(Ordering::Acquire) {
-            return Err(Refusal::Rejected(gb_engine::score::rows_unsupported()));
+            let reason = self.metrics.score_rows_refusal.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            return Err(Refusal::Rejected(gb_engine::score::rows_refused(reason)));
         }
         if !req.all_rows && !self.score_supported() {
             return Err(Refusal::Rejected(gb_engine::score::unsupported()));
@@ -690,6 +695,7 @@ pub fn spawn_with(make: Box<dyn FnOnce() -> Box<dyn ServeEngine> + Send>, cfg: R
                 m.set_ready_complete(true);
                 m.score_supported.store(engine.score_supported(), Ordering::Release);
                 m.score_rows_supported.store(engine.score_rows_supported(), Ordering::Release);
+                *m.score_rows_refusal.lock().unwrap_or_else(|e| e.into_inner()) = engine.score_rows_refusal();
                 m.penalties_applied.store(penalties.is_ok(), Ordering::Release);
                 snapshot(engine.as_ref(), &m);
                 m.set_request_limit(engine.request_limit()); // before the server turns ready: no accepted request sees the window alone
@@ -896,6 +902,7 @@ mod admission_tests {
             budget: None,
             constraint: None,
             penalties: None,
+            uncapped: false,
             events,
             since: Instant::now(),
             deadline: Instant::now() + Duration::from_secs(3600),
@@ -1020,6 +1027,8 @@ struct Queued {
     constraint: Option<Box<dyn gb_engine::TokenConstraint>>,
     /// The request's sampling penalties, handed to the engine with it.
     penalties: Option<gb_engine::Penalties>,
+    /// The request samples with no `top_k` cutoff ([`GenRequest::uncapped`]), handed to the engine with it.
+    uncapped: bool,
     events: StreamSender<SeqMsg>,
     since: Instant,
     deadline: Instant,
@@ -1277,6 +1286,7 @@ fn enqueue_score(
         budget: None,
         constraint: None,
         penalties: None,
+        uncapped: false,
         events,
         since: Instant::now(),
         deadline,
@@ -1341,6 +1351,7 @@ fn enqueue(
     let req_budget = req.reasoning_budget;
     let constraint = req.constraint.take();
     let penalties = req.penalties;
+    let uncapped = req.uncapped;
     let req = Request {
         prompt: req.prompt,
         sampling: req.sampling,
@@ -1357,6 +1368,12 @@ fn enqueue(
     // penalties this engine cannot apply exactly are refused now, by field name, not after the request waited for a slot
     if let Some(e) = penalties.as_ref().and_then(|p| engine.validate_penalties(p).err()) {
         return refuse(ack, Refusal::Rejected(e));
+    }
+    // and so is a request for no top_k cutoff on an engine that cannot serve it exactly (where the cutoff could change a token)
+    if uncapped && constraint.is_none() && gb_sampling::uncapped::applies(&req.sampling) {
+        if let Err(e) = engine.validate_uncapped() {
+            return refuse(ack, Refusal::Rejected(e));
+        }
     }
     // a request whose prefill cannot finish before its deadline, even at the backend's optimistic rate and from the longest cached prefix, is
     // refused now instead of holding a slot and the pool for the whole deadline and failing at its end (an engine that states no bound: never)
@@ -1377,6 +1394,7 @@ fn enqueue(
         budget,
         constraint,
         penalties,
+        uncapped,
         events,
         since: Instant::now(),
         deadline,
@@ -1459,7 +1477,7 @@ fn admit(engine: &mut dyn ServeEngine, lp: &mut Loop, m: &Metrics, policy: Backf
             continue;
         }
         let plen = q.req.prompt.len() as u64;
-        match engine.submit_deferred_with_penalties(q.req, q.budget, q.constraint, q.penalties) {
+        match engine.submit_deferred_with_rules(q.req, q.budget, q.constraint, q.penalties, q.uncapped) {
             Ok(id) => {
                 m.observability.queue.record(q.since.elapsed());
                 m.requests.fetch_add(1, Ordering::Relaxed);

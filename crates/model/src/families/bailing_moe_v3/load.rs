@@ -206,7 +206,13 @@ pub fn convert(x: Xform, src: &[u8]) -> Result<Vec<u8>, String> {
             // rows are the fp16 u16 bits (the pack stores fp16)
             let rows: Vec<u16> = src.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
             // checkpoint kv_b_proj.weight is fp16; the MLA kernels run in bf16 (MlaGatedWeights.dtype = BF16)
-            let (uk, uvt) = pack_kv_b(&rows, gb_cuda::exl3_linear::Dtype::F16, gb_cuda::exl3_linear::Dtype::BF16);
+            // the head count is the kv_b row count over (qk_nope + v) rows per head x the latent width: 32 for Ling-3.2-air, 64 for Ling-3.1
+            let per_head = gb_cuda::mla_gated::KV_B_ROWS_PER_HEAD * gb_cuda::mla_gated::LATENT_DIM;
+            if rows.len() % per_head != 0 {
+                return Err(format!("a kv_b_proj of {} rows is not whole heads", rows.len()));
+            }
+            let heads = rows.len() / per_head;
+            let (uk, uvt) = pack_kv_b(&rows, heads, gb_cuda::exl3_linear::Dtype::F16, gb_cuda::exl3_linear::Dtype::BF16);
             Ok([&uk, &uvt].into_iter().flat_map(|v| v.iter().flat_map(|x| x.to_le_bytes())).collect())
         }
         // the fused `dst` receives the three parts item by item; the plan never holds this arm as a whole item
@@ -215,7 +221,7 @@ pub fn convert(x: Xform, src: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 /// `len` bytes of `path` from byte `off`.
-fn read_range(path: &Path, off: u64, len: usize) -> std::io::Result<Vec<u8>> {
+pub(super) fn read_range(path: &Path, off: u64, len: usize) -> std::io::Result<Vec<u8>> {
     use std::os::unix::fs::FileExt;
     let _t = loadstats::timer(Stage::Read, len as u64);
     let f = std::fs::File::open(path)?;

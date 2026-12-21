@@ -342,6 +342,31 @@ fn an_all_rows_score_is_refused_by_a_backend_that_reads_out_only_the_last_row() 
     let (_, s) = scores.iter().find(|(i, _)| *i == id).unwrap();
     assert_eq!(s.logits_rows.len(), 16, "one row per prompt token");
 }
+/// A two-node-style readout (`Backend::take_score_rows` from one backend-wide vector that `release` drops) keeps its rows:
+/// `Engine::complete_prefill` takes the slot's records, then releases the slot, then takes the rows, and only the take
+/// before the release keeps them. Take the rows first, or stop the take from removing the entry, and this loses them.
+#[test]
+fn a_two_node_readout_keeps_its_rows_through_the_completion_release() {
+    let p: Vec<u32> = (0..23u32).map(|i| (i * 29 + 7) % 256).collect();
+    let run = |chunk: usize| {
+        let mut e = engine(chunk);
+        e.backend = e.backend.with_tp_score_rows();
+        e.score_submit(ScoreRequest { prompt: p.clone(), cache: false, all_rows: true }).unwrap();
+        while e.busy() {
+            e.step().unwrap();
+        }
+        e.take_scores().remove(0).1
+    };
+    let whole = run(64);
+    assert!(whole.records.is_none(), "a two-node readout answers with full rows, not compact records");
+    assert_eq!(whole.logits_rows.len(), p.len(), "one row per prompt token, kept across the release");
+    for (i, row) in whole.logits_rows.iter().enumerate() {
+        assert_eq!(row, &mock_logits(&p[..=i], 256), "row {i} follows tokens 0..={i}");
+    }
+    assert_eq!(whole.logits_rows.last(), Some(&whole.logits_row));
+    assert_eq!(run(5).logits_rows, whole.logits_rows, "slicing the prefill does not change the rows");
+}
+
 /// The compact form of the readout: a backend that reduces each row itself answers with `RowRecords` instead of full rows.
 /// They are the host reduction of the same rows, do not depend on how the prefill was sliced, and belong to the slot: a
 /// last-row score submitted while the readout is in flight neither loses nor receives them.
@@ -397,4 +422,70 @@ fn a_readout_only_backend_serves_the_readout_and_refuses_a_last_row_score() {
     }
     let scores = e.take_scores();
     assert_eq!(scores.iter().find(|(i, _)| *i == id).unwrap().1.records.as_ref().map(|r| r.rows()), Some(16));
+}
+
+/// A generation in another slot runs beside an all-rows readout that is sliced over several steps. The readout's rows and the
+/// generation's reply equal their solo runs, and the generation emits tokens while the readout is still in flight, so the two
+/// really interleave (a readout that ran entirely before or after the generation proves neither).
+#[test]
+fn a_generation_beside_an_all_rows_readout_equals_its_solo_run() {
+    let prompt: Vec<u32> = (0..200u32).map(|i| (i * 37 + 11) % 256).collect();
+    let score = || ScoreRequest { prompt: prompt.clone(), cache: false, all_rows: true };
+    let chat = || Request {
+        prompt: vec![2, 3, 5, 7],
+        sampling: Sampling::default(),
+        max_new: 8,
+        stop: vec![],
+        draft: false,
+        images: vec![],
+        cache: false,
+    };
+
+    let solo_rows = {
+        let mut e = engine(64);
+        e.score_submit(score()).unwrap();
+        while e.busy() {
+            e.step().unwrap();
+        }
+        e.take_scores().remove(0).1
+    };
+    let solo_reply = {
+        let mut e = engine(64);
+        let id = e.submit_deferred(chat()).unwrap();
+        while e.busy() {
+            e.step().unwrap();
+        }
+        let mut outs = e.take_outputs();
+        assert_eq!((outs.len(), outs[0].id), (1, id));
+        outs.remove(0)
+    };
+
+    let mut e = engine(64);
+    let readout = e.score_submit(score()).unwrap();
+    let id = e.submit_deferred(chat()).unwrap();
+    let (mut beside, mut reply, mut rows) = (false, Vec::new(), None);
+    while e.busy() {
+        e.step().unwrap();
+        let events = e.take_events();
+        let scored = e.take_scores();
+        if scored.is_empty() && events.iter().any(|ev| ev.id == id && !ev.tokens.is_empty()) {
+            beside = true;
+        }
+        for (rid, r) in scored {
+            assert_eq!(rid, readout);
+            rows = Some(r);
+        }
+        reply.extend(e.take_outputs());
+    }
+    assert!(beside, "the generation must emit while the readout is still in flight");
+    let rows = rows.expect("the readout completed");
+    assert_eq!(rows.logits_rows, solo_rows.logits_rows, "the readout beside a generation equals its solo rows");
+    assert_eq!(rows.logits_row, solo_rows.logits_row);
+    assert_eq!(reply.len(), 1, "one generation reply");
+    assert_eq!(reply[0].id, id);
+    assert_eq!(
+        (&reply[0].tokens, reply[0].finish),
+        (&solo_reply.tokens, solo_reply.finish),
+        "the generation equals its solo reply"
+    );
 }

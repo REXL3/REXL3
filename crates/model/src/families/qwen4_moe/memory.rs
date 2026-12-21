@@ -9,6 +9,7 @@
 use super::config::Qwen4MoeConfig;
 use crate::families::qwen_flash_next::memory::{FlashNextMemory, PAGE_TOKENS, WINDOW_ROWS};
 use crate::memory::MemoryOptions;
+use gb_cuda::qfn_kv::QfnKvFmt;
 use gb_sched::{KvLayout, MemoryError, MemoryModel, MemoryProfile, StepShape, VisionMemory};
 
 pub struct Qwen4MoeMemory<'a> {
@@ -51,20 +52,66 @@ impl MemoryModel for Qwen4MoeMemory<'_> {
     fn drafter_state_bytes_per_slot(&self) -> u64 {
         self.twin().drafter_state_bytes_per_slot()
     }
-    /// The tower is not built for this family yet: nothing is reserved, and the server refuses images by naming it.
     fn vision(&self) -> Option<VisionMemory> {
-        None
+        self.twin().vision()
     }
 }
 
-/// The validated profile of `cfg` at `opts`.
-pub fn memory_profile(cfg: &Qwen4MoeConfig, opts: &MemoryOptions) -> Result<MemoryProfile, MemoryError> {
+/// [`Qwen4MoeMemory`] with its paged KV in `kv_fmt`: every term is the same, and the format's cache layout
+/// ([`FlashNextMemory::kv_layout_with`]) replaces the bf16 one. No workspace depends on the format, so only the layout differs.
+struct Qwen4MoeKvMemory<'a> {
+    mem: Qwen4MoeMemory<'a>,
+    kv_fmt: QfnKvFmt,
+}
+
+impl MemoryModel for Qwen4MoeKvMemory<'_> {
+    fn family(&self) -> &str {
+        self.mem.family()
+    }
+    fn kv_layout(&self) -> KvLayout {
+        self.mem.twin().kv_layout_with(self.kv_fmt)
+    }
+    fn recurrent_layers(&self) -> u64 {
+        self.mem.recurrent_layers()
+    }
+    fn state_bytes_per_seq(&self) -> u64 {
+        self.mem.state_bytes_per_seq()
+    }
+    fn window_record_bytes_per_row(&self) -> u64 {
+        self.mem.window_record_bytes_per_row()
+    }
+    fn scratch_bytes(&self, rows: u64) -> u64 {
+        self.mem.scratch_bytes(rows)
+    }
+    fn activation_reserve(&self) -> u64 {
+        self.mem.activation_reserve()
+    }
+    fn drafter_state_bytes_per_slot(&self) -> u64 {
+        self.mem.drafter_state_bytes_per_slot()
+    }
+    fn vision(&self) -> Option<VisionMemory> {
+        self.mem.vision()
+    }
+}
+
+/// The validated profile of `cfg` at `opts` with the paged KV in `kv_fmt` (the engine passes `QfnKvFmt::configured()`).
+pub fn memory_profile_with_kv(
+    cfg: &Qwen4MoeConfig,
+    opts: &MemoryOptions,
+    kv_fmt: QfnKvFmt,
+) -> Result<MemoryProfile, MemoryError> {
     let shape = StepShape {
         page_tokens: PAGE_TOKENS,
         window_rows: opts.window_rows as u64,
         scratch_rows: (opts.prefill_rows as u64).max(WINDOW_ROWS as u64),
     };
-    MemoryProfile::new(&Qwen4MoeMemory { cfg, opts: *opts }, shape)
+    MemoryProfile::new(&Qwen4MoeKvMemory { mem: Qwen4MoeMemory { cfg, opts: *opts }, kv_fmt }, shape)
+}
+
+/// The validated profile of `cfg` at `opts` with the bf16 cache, the format `--kv-dtype` states: [`memory_profile_with_kv`] at
+/// `Bf16`.
+pub fn memory_profile(cfg: &Qwen4MoeConfig, opts: &MemoryOptions) -> Result<MemoryProfile, MemoryError> {
+    memory_profile_with_kv(cfg, opts, QfnKvFmt::Bf16)
 }
 
 #[cfg(test)]

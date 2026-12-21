@@ -1198,6 +1198,7 @@ fn bench_block(label: &str, moe: &PrefillMoe, hsrc: &dyn Fn(usize, usize) -> Vec
     for &rows in &rows_list {
         let hs: Vec<DevBuf> = (0..2).map(|i| DevBuf::from_slice(&hsrc(rows, i)).unwrap()).collect();
         let mut out = DevBuf::zeroed(rows * HIDDEN * 4).unwrap();
+        gb_cuda::rt::device_sync().unwrap(); // legacy-stream uploads and clears land before st reads them
         let mut time = |f: &mut dyn FnMut(&DevBuf, &mut DevBuf)| -> f64 {
             f(&hs[0], &mut out);
             st.sync().unwrap();

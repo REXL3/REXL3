@@ -44,6 +44,19 @@ const I8: &str = "I8";
 const FP8: &str = "F8_E4M3";
 const E8M0: &str = "F8_E8M0";
 
+/// Every trellis last dimension the format writes: `8 * K2` int16 words a 16x16 tile, for each `K2` in
+/// [`gb_exl3::Bits::ALL_TWICE`] — 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128 (1.0..=8.0 bpw, half-integer widths
+/// included). A cell count outside the list (72 words = 4.5 bits) has no codebook and no stride.
+pub const TRELLIS_WIDTHS: [usize; gb_exl3::Bits::ALL_TWICE.len()] = {
+    let mut w = [0usize; gb_exl3::Bits::ALL_TWICE.len()];
+    let mut i = 0;
+    while i < w.len() {
+        w[i] = 8 * gb_exl3::Bits::ALL_TWICE[i] as usize;
+        i += 1;
+    }
+    w
+};
+
 /// Which format the NextN (MTP) routed experts are stored in.
 ///
 /// Two uploads of this pack exist and they differ in exactly this: the first stores each NextN expert as an int8 4-bit
@@ -315,7 +328,8 @@ impl EngramWkvFormat {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Shape {
     Exact(Vec<usize>),
-    /// `[k / 16, n / 16, bits * 16]`, 1 <= bits <= 8.
+    /// `[k / 16, n / 16, 8 * K2]` for one `K2` in [`gb_exl3::Bits::ALL_TWICE`]: a tile is `8 * K2` int16 words, and
+    /// only the eleven widths the format writes are cell counts (1.0..=8.0 bpw, the half-integer widths included).
     Trellis {
         k: usize,
         n: usize,
@@ -333,14 +347,14 @@ impl Shape {
     fn describe(&self) -> String {
         match self {
             Shape::Exact(dims) => format!("{dims:?}"),
-            Shape::Trellis { k, n } => format!("[{}, {}, 16..=128]", k / 16, n / 16),
+            Shape::Trellis { k, n } => format!("[{}, {}, {:?}]", k / 16, n / 16, TRELLIS_WIDTHS),
         }
     }
     fn matches(&self, got: &[usize]) -> bool {
         match self {
             Shape::Exact(dims) => got == dims.as_slice(),
             Shape::Trellis { k, n } => {
-                got.len() == 3 && got[0] == k / 16 && got[1] == n / 16 && got[2] % 16 == 0 && (16..=128).contains(&got[2])
+                got.len() == 3 && got[0] == k / 16 && got[1] == n / 16 && gb_exl3::Bits::from_trellis_last(got[2]).is_some()
             }
         }
     }
@@ -1040,24 +1054,27 @@ mod tests {
         let e = PackInventory::from_rows(&cfg, rows).unwrap_err();
         assert!(e.to_string().contains("expected F8_E4M3"), "{e}");
 
-        // an expert trellis whose last dimension is not a whole number of 16-bit steps
+        // an expert trellis at a width the format has no codebook for: 72 words a tile is 4.5 bits (40 is 2.5 and valid,
+        // which is why the check is the width list and not `% 8 == 0`)
         let mut rows = toy_rows(&cfg);
-        rows.iter_mut().find(|r| r.name == "layers.0.ffn.experts.0.w1.trellis").unwrap().shape = vec![32, 8, 40];
+        rows.iter_mut().find(|r| r.name == "layers.0.ffn.experts.0.w1.trellis").unwrap().shape = vec![32, 8, 72];
         assert!(PackInventory::from_rows(&cfg, rows).is_err());
     }
 
     #[test]
     fn the_expert_trellis_accepts_every_bit_width_the_pack_uses() {
         let cfg = toy();
-        for last in [16usize, 32, 48, 64, 80, 96] {
+        // every width `gb_exl3::Bits` writes: 1.0, 1.5, 2.0, ... 8.0 bits, i.e. `8 * K2` int16 words a 16x16 tile
+        for last in TRELLIS_WIDTHS {
             let mut rows = toy_rows(&cfg);
             for r in rows.iter_mut().filter(|r| r.name.ends_with(".w1.trellis")) {
                 r.shape = vec![512 / 16, 128 / 16, last];
             }
             assert!(PackInventory::from_rows(&cfg, rows).is_ok(), "trellis last dim {last}");
         }
-        // 0 bits or more than 8 are not widths the format has
-        for last in [0usize, 144, 160] {
+        assert_eq!(TRELLIS_WIDTHS, [16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128]);
+        // 0 bits, 4.5 bits (72) and more than 8 bits are not widths the format has
+        for last in [0usize, 8, 72, 88, 144, 160] {
             let mut rows = toy_rows(&cfg);
             for r in rows.iter_mut().filter(|r| r.name.ends_with(".w1.trellis")) {
                 r.shape = vec![512 / 16, 128 / 16, last];

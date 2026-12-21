@@ -38,7 +38,7 @@ pub fn tap_of_in(geom: &DraftGeom, layer: usize) -> Option<usize> {
 }
 
 /// The structural check of the draft in `dir` for a Flash-Next target of `cfg` ([`crate::draft::check_draft_pack`]): its fingerprint and
-/// geometry, or every mismatch by name.
+/// the validated pair that lists it, or every mismatch by name.
 pub fn check_dir(dir: &Path, cfg: &FlashNextConfig) -> Result<DraftCheck, ModelError> {
     let geom = cfg.member.draft_geom();
     let expect = DraftExpect { hidden: cfg.hidden, vocab: cfg.vocab, tap_layers: geom.tap_layers, target_layers: cfg.layers };

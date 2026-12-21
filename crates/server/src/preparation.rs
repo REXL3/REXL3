@@ -179,7 +179,17 @@ impl PreparationGate {
     pub async fn acquire(&self, bytes: usize, retained: usize, work: &RequestWork) -> Result<PreparationPermit, ApiError> {
         work.check()?;
         let attempt = async {
-            if bytes > self.limits.bytes || retained > self.limits.retained_bytes {
+            if retained > self.limits.retained_bytes {
+                return Err(ApiError::status(
+                    413,
+                    "payload_too_large",
+                    format!(
+                        "request requires {retained} bytes of retained image preparation memory, which exceeds --image-retained-bytes ({})",
+                        self.limits.retained_bytes
+                    ),
+                ));
+            }
+            if bytes > self.limits.bytes {
                 return Err(overload());
             }
             let backlog = self.backlog.clone().try_acquire_owned().map_err(|_| overload())?;

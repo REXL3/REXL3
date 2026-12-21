@@ -2,6 +2,7 @@
 //! `<think>` / `</think>`, `Reasoning Effort: N`, and `<｜DSML｜ calls>` tool calling.
 
 use crate::api::{self, ApiError};
+use crate::chat_data::ControlText;
 use crate::chat_format::{ChatFormat, EncodedRef, FormatEntry, Placed, RenderedChat};
 use crate::reasoning_caps::{AliasTable, EffortLevel, Markers, ReasoningCapabilities, TemplateVar, ThinkingSwitch};
 use crate::template::TemplateError;
@@ -35,6 +36,10 @@ const SYSTEM: &str = "<｜System｜>";
 const USER: &str = "<｜User｜>";
 const ASSISTANT: &str = "<｜Assistant｜>";
 const REMINDER: &str = "<｜latest_reminder｜>";
+/// The grounding markers: control tokens in assistant content, reasoning and tool-call arguments (the model writes them and a client
+/// sends them back), data everywhere else (the 1214 reference's `_assistant_content`).
+const GROUNDING: [&str; 8] =
+    ["<｜ref｜>", "<｜/ref｜>", "<｜box｜>", "<｜/box｜>", "<｜point｜>", "<｜/point｜>", "<｜polygon｜>", "<｜/polygon｜>"];
 
 fn open(_dir: &Path) -> Result<Box<dyn ChatFormat>, String> {
     Ok(Box::new(DeepseekV41Format))
@@ -92,15 +97,28 @@ fn part_is_image(obj: &Map<String, Value>) -> bool {
     matches!(ty, "image_url" | "image" | "input_image") || obj.get("image_url").is_some() || obj.get("image").is_some()
 }
 
-fn extract_text(content: Option<&Value>) -> Result<String, TemplateError> {
+/// Message text as data: grounding markers are control tokens when `assistant` (content and reasoning of an assistant message).
+fn message_text(text: &str, assistant: bool) -> ControlText {
+    let mut out = ControlText::new();
+    if assistant {
+        out.data_with_controls(text, &GROUNDING);
+    } else {
+        out.data(text);
+    }
+    out
+}
+
+/// The text of a message's content: its text parts as data (see [`message_text`]), an image part as the image placeholder (a
+/// control token), parts joined by a blank line.
+fn extract_text(content: Option<&Value>, assistant: bool) -> Result<ControlText, TemplateError> {
     match content {
-        None | Some(Value::Null) => Ok(String::new()),
-        Some(Value::String(s)) => Ok(s.clone()),
+        None | Some(Value::Null) => Ok(ControlText::new()),
+        Some(Value::String(s)) => Ok(message_text(s, assistant)),
         Some(Value::Array(parts)) => {
             let mut out = Vec::new();
             for p in parts {
                 if let Some(s) = p.as_str() {
-                    out.push(s.to_string());
+                    out.push(message_text(s, assistant));
                 } else if let Some(obj) = p.as_object() {
                     let ty = obj.get("type").and_then(Value::as_str).unwrap_or("");
                     if matches!(ty, "text" | "input_text" | "output_text") {
@@ -111,17 +129,21 @@ fn extract_text(content: Option<&Value>) -> Result<String, TemplateError> {
                                 "text part contains the image placeholder '{IMAGE_PLACEHOLDER}': images are separate content parts"
                             )));
                         }
-                        out.push(text.to_string());
+                        out.push(message_text(text, assistant));
                     } else if part_is_image(obj) {
-                        out.push(IMAGE_PLACEHOLDER.to_string());
+                        let mut image = ControlText::new();
+                        image.control(IMAGE_PLACEHOLDER);
+                        out.push(image);
                     } else {
                         return Err(TemplateError::Raised(format!("unsupported content part type: {ty}")));
                     }
                 }
             }
-            Ok(out.join("\n\n"))
+            let mut joined = ControlText::new();
+            joined.join(&out, "\n\n");
+            Ok(joined)
         }
-        Some(other) => Ok(other.to_string()),
+        Some(other) => Ok(message_text(&other.to_string(), assistant)),
     }
 }
 
@@ -142,7 +164,9 @@ fn tool_name(tool: &Map<String, Value>) -> String {
     }
 }
 
-fn render_tools(tools: &[Value]) -> String {
+/// The tool block of the system prompt: the instructions (their DSML and reasoning markers are control tokens) and the tool schemas
+/// (data).
+fn render_tools(tools: &[Value]) -> ControlText {
     let mut schemas = Vec::with_capacity(tools.len());
     for t in tools {
         let mut fn_obj =
@@ -162,9 +186,13 @@ fn render_tools(tools: &[Value]) -> String {
         schemas.push(serde_json::to_string(&Value::Object(fn_obj)).unwrap_or_default());
     }
     let schemas_str = schemas.join("\n");
-    format!(
-        "## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<{DSML} calls>\" block like the following:\n\n<{DSML} calls>\n<{DSML} invoke name=\"$TOOL_NAME\">\n<{DSML} parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</{DSML} parameter>\n...\n</{DSML} invoke>\n<{DSML} invoke name=\"$TOOL_NAME2\">\n...\n</{DSML} invoke>\n</{DSML} calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by {THINK_OPEN}), you MUST output your complete reasoning inside {THINK_OPEN}...{THINK_END} BEFORE any tool calls or final response.\n\nOtherwise, output directly after {THINK_END} with tool calls or final response.\n\n### Available Tool Schemas\n\n{schemas_str}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n"
-    )
+    let mut out = ControlText::new();
+    out.data_with_controls(&format!(
+        "## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<{DSML} calls>\" block like the following:\n\n<{DSML} calls>\n<{DSML} invoke name=\"$TOOL_NAME\">\n<{DSML} parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</{DSML} parameter>\n...\n</{DSML} invoke>\n<{DSML} invoke name=\"$TOOL_NAME2\">\n...\n</{DSML} invoke>\n</{DSML} calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by {THINK_OPEN}), you MUST output your complete reasoning inside {THINK_OPEN}...{THINK_END} BEFORE any tool calls or final response.\n\nOtherwise, output directly after {THINK_END} with tool calls or final response.\n\n### Available Tool Schemas\n\n"
+    ), &[DSML, THINK_OPEN, THINK_END]);
+    out.data(&schemas_str);
+    out.data("\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n");
+    out
 }
 
 fn parse_args_map(args: Option<&Value>) -> Map<String, Value> {
@@ -191,7 +219,9 @@ fn parse_args_map(args: Option<&Value>) -> Map<String, Value> {
     }
 }
 
-fn render_calls(calls: &[Value]) -> String {
+/// An assistant turn's tool calls: the DSML markup is control tokens, the tool name data, argument keys and values data with the
+/// grounding markers as control tokens.
+fn render_calls(calls: &[Value]) -> ControlText {
     let mut invokes = Vec::with_capacity(calls.len());
     for c in calls {
         let f = c.get("function").and_then(Value::as_object).or_else(|| c.as_object());
@@ -204,32 +234,59 @@ fn render_calls(calls: &[Value]) -> String {
                 Value::String(s) => ("true", s.clone()),
                 other => ("false", serde_json::to_string(other).unwrap_or_default()),
             };
-            params.push(format!("<{DSML} parameter name=\"{k}\" string=\"{is_str}\">{val_str}</{DSML} parameter>"));
+            let mut p = ControlText::new();
+            p.data("<");
+            p.control(DSML);
+            p.data(" parameter name=\"");
+            p.data_with_controls(k, &GROUNDING);
+            p.data(&format!("\" string=\"{is_str}\">"));
+            p.data_with_controls(&val_str, &GROUNDING);
+            p.data("</");
+            p.control(DSML);
+            p.data(" parameter>");
+            params.push(p);
         }
-        invokes.push(format!("<{DSML} invoke name=\"{name}\">\n{}\n</{DSML} invoke>", params.join("\n")));
+        let mut invoke = ControlText::new();
+        invoke.data("<");
+        invoke.control(DSML);
+        invoke.data(&format!(" invoke name=\"{name}\">\n"));
+        invoke.join(&params, "\n");
+        invoke.data("\n</");
+        invoke.control(DSML);
+        invoke.data(" invoke>");
+        invokes.push(invoke);
     }
-    format!("\n\n<{DSML} calls>\n{}\n</{DSML} calls>", invokes.join("\n"))
+    let mut out = ControlText::new();
+    out.data("\n\n<");
+    out.control(DSML);
+    out.data(" calls>\n");
+    out.join(&invokes, "\n");
+    out.data("\n</");
+    out.control(DSML);
+    out.data(" calls>");
+    out
 }
 
 #[derive(Clone)]
 struct UserBlock {
     is_tool: bool,
-    text: String,
+    text: ControlText,
     rank: usize,
 }
 
 #[derive(Clone)]
 struct NormMsg {
     role: String,
-    content: String,
-    reasoning_content: Option<String>,
+    content: ControlText,
+    reasoning_content: Option<ControlText>,
+    tool_call_id: String,
     tool_calls: Vec<Value>,
     tools: Vec<Value>,
     blocks: Vec<UserBlock>,
     has_order: bool,
 }
 
-fn render_deepseek_v41(messages: &Value, kwargs: &Map<String, Value>) -> Result<RenderedChat, TemplateError> {
+fn render_deepseek_v41(messages: &Value, kwargs: &Map<String, Value>) -> Result<(ControlText, bool), TemplateError> {
     let raw_msgs = messages.as_array().ok_or_else(|| TemplateError::Raised("messages must be an array".into()))?;
     let thinking = kwargs
         .get("enable_thinking")
@@ -245,11 +302,12 @@ fn render_deepseek_v41(messages: &Value, kwargs: &Map<String, Value>) -> Result<
         if role == "developer" {
             role = "system".into();
         }
-        let content = extract_text(obj.get("content"))?;
+        let assistant = role == "assistant";
+        let content = extract_text(obj.get("content"), assistant)?;
         let rc = obj
             .get("reasoning_content")
             .or_else(|| obj.get("reasoning"))
-            .and_then(|v| if v.is_null() { None } else { Some(extract_text(Some(v))) })
+            .and_then(|v| if v.is_null() { None } else { Some(extract_text(Some(v), assistant)) })
             .transpose()?;
         let tcs = obj.get("tool_calls").and_then(Value::as_array).cloned().unwrap_or_default();
         let tc_id = obj.get("tool_call_id").and_then(Value::as_str).unwrap_or("").to_string();
@@ -258,8 +316,9 @@ fn render_deepseek_v41(messages: &Value, kwargs: &Map<String, Value>) -> Result<
             content,
             reasoning_content: rc,
             tool_calls: tcs,
+            tool_call_id: tc_id,
             tools: Vec::new(),
-            blocks: vec![UserBlock { is_tool: false, text: tc_id, rank: 0 }],
+            blocks: Vec::new(),
             has_order: false,
         });
     }
@@ -270,9 +329,10 @@ fn render_deepseek_v41(messages: &Value, kwargs: &Map<String, Value>) -> Result<
                 0,
                 NormMsg {
                     role: "system".into(),
-                    content: String::new(),
+                    content: ControlText::new(),
                     reasoning_content: None,
                     tool_calls: Vec::new(),
+                    tool_call_id: String::new(),
                     tools: req_tools.clone(),
                     blocks: Vec::new(),
                     has_order: false,
@@ -299,17 +359,17 @@ fn render_deepseek_v41(messages: &Value, kwargs: &Map<String, Value>) -> Result<
         }
         if m.role == "tool" || m.role == "user" {
             let is_tool = m.role == "tool";
-            let tc_id = m.blocks.first().map(|b| b.text.as_str()).unwrap_or("");
-            let rank = if is_tool { order.get(tc_id).copied().unwrap_or(0) } else { 0 };
+            let rank = if is_tool { order.get(m.tool_call_id.as_str()).copied().unwrap_or(0) } else { 0 };
             let blk = UserBlock { is_tool, text: m.content.clone(), rank };
             if let Some(last) = merged.last_mut().filter(|l| l.role == "user") {
                 last.blocks.push(blk);
             } else {
                 merged.push(NormMsg {
                     role: "user".into(),
-                    content: String::new(),
+                    content: ControlText::new(),
                     reasoning_content: None,
                     tool_calls: Vec::new(),
+                    tool_call_id: String::new(),
                     tools: Vec::new(),
                     blocks: vec![blk],
                     has_order: !order.is_empty(),
@@ -347,7 +407,8 @@ fn render_deepseek_v41(messages: &Value, kwargs: &Map<String, Value>) -> Result<
         .map(|(idx, _)| idx as isize)
         .unwrap_or(-1);
 
-    let mut out = String::from(BOS);
+    let mut out = ControlText::new();
+    out.control(BOS);
     for (idx, m) in merged.iter().enumerate() {
         let idx_isize = idx as isize;
         let effort_text = if idx == 0 && thinking {
@@ -356,44 +417,55 @@ fn render_deepseek_v41(messages: &Value, kwargs: &Map<String, Value>) -> Result<
             String::new()
         };
         if idx == 0 && (!effort_text.is_empty() || m.role == "system") {
-            out.push_str(SYSTEM);
+            out.control(SYSTEM);
         }
-        out.push_str(&effort_text);
+        out.data(&effort_text);
         match m.role.as_str() {
             "system" => {
                 if idx > 0 {
-                    out.push_str(SYSTEM);
+                    out.control(SYSTEM);
                 }
-                out.push_str(&m.content);
+                out.append(&m.content);
                 if !m.tools.is_empty() {
-                    out.push_str("\n\n");
-                    out.push_str(&render_tools(&m.tools));
+                    out.data("\n\n");
+                    out.append(&render_tools(&m.tools));
                 }
             }
             "user" => {
-                out.push_str(USER);
-                let parts: Vec<String> = m
+                out.control(USER);
+                let parts: Vec<ControlText> = m
                     .blocks
                     .iter()
-                    .map(|b| if b.is_tool { format!("<tool_result>{}</tool_result>", b.text) } else { b.text.clone() })
+                    .map(|b| {
+                        if b.is_tool {
+                            let mut t = ControlText::new();
+                            t.data("<tool_result>");
+                            t.append(&b.text);
+                            t.data("</tool_result>");
+                            t
+                        } else {
+                            b.text.clone()
+                        }
+                    })
                     .collect();
-                out.push_str(&parts.join("\n\n"));
+                out.join(&parts, "\n\n");
             }
             "latest_reminder" => {
-                out.push_str(REMINDER);
-                out.push_str(&m.content);
+                out.control(REMINDER);
+                out.append(&m.content);
             }
             "assistant" => {
                 if thinking && (!drop_thinking || idx_isize > last_user) {
-                    let rc = m.reasoning_content.as_deref().unwrap_or("");
-                    out.push_str(rc);
-                    out.push_str(THINK_END);
+                    if let Some(rc) = &m.reasoning_content {
+                        out.append(rc);
+                    }
+                    out.control(THINK_END);
                 }
-                out.push_str(&m.content);
+                out.append(&m.content);
                 if !m.tool_calls.is_empty() {
-                    out.push_str(&render_calls(&m.tool_calls));
+                    out.append(&render_calls(&m.tool_calls));
                 }
-                out.push_str(EOS);
+                out.control(EOS);
             }
             _ => {}
         }
@@ -404,16 +476,21 @@ fn render_deepseek_v41(messages: &Value, kwargs: &Map<String, Value>) -> Result<
             }
         }
         if m.role == "user" || (m.role == "system" && idx > 0) {
-            out.push_str(ASSISTANT);
+            out.control(ASSISTANT);
             if thinking && (!drop_thinking || idx_isize >= last_user) {
-                out.push_str(THINK_OPEN);
+                out.control(THINK_OPEN);
             } else {
-                out.push_str(THINK_END);
+                out.control(THINK_END);
             }
         }
     }
-    let starts_in_reasoning = out.ends_with(THINK_OPEN);
-    Ok(RenderedChat { text: out, starts_in_reasoning })
+    let starts_in_reasoning = out.text().ends_with(THINK_OPEN);
+    Ok((out, starts_in_reasoning))
+}
+
+/// The prompt with its control tokens marked: what [`ChatFormat::encode_chat`] encodes and `render` returns as text.
+pub fn control_text(messages: &Value, kwargs: &Map<String, Value>) -> Result<(ControlText, bool), TemplateError> {
+    render_deepseek_v41(messages, kwargs)
 }
 
 impl ChatFormat for DeepseekV41Format {
@@ -422,7 +499,8 @@ impl ChatFormat for DeepseekV41Format {
     }
 
     fn render(&self, messages: &Value, kwargs: &Map<String, Value>) -> Result<RenderedChat, TemplateError> {
-        render_deepseek_v41(messages, kwargs)
+        let (text, starts_in_reasoning) = render_deepseek_v41(messages, kwargs)?;
+        Ok(RenderedChat { text: text.into_text(), starts_in_reasoning })
     }
 
     fn render_bounded(
@@ -431,7 +509,7 @@ impl ChatFormat for DeepseekV41Format {
         kwargs: &Map<String, Value>,
         max_bytes: usize,
     ) -> Result<RenderedChat, TemplateError> {
-        let res = render_deepseek_v41(messages, kwargs)?;
+        let res = self.render(messages, kwargs)?;
         if res.text.len() > max_bytes {
             // the limit, not a template failure: the server answers 413 as it does for every other format
             return Err(TemplateError::Limit);
@@ -441,6 +519,25 @@ impl ChatFormat for DeepseekV41Format {
 
     fn starts_in_reasoning(&self, prompt: &str) -> bool {
         prompt.ends_with(THINK_OPEN)
+    }
+
+    /// The 1214 reference's `tokenize_prompt`: the control tokens the format writes become their ids, and the text between two of them
+    /// (message data included) is encoded with no added token recognized.
+    fn encode_chat(
+        &self,
+        tok: &Tok,
+        messages: &Value,
+        kwargs: &Map<String, Value>,
+        max_bytes: usize,
+    ) -> Option<Result<(Vec<u32>, bool), ApiError>> {
+        let encode = || {
+            let (text, starts_in_reasoning) = render_deepseek_v41(messages, kwargs).map_err(crate::chat_data::template_error)?;
+            if text.text().len() > max_bytes {
+                return Err(crate::chat_data::template_error(TemplateError::Limit));
+            }
+            Ok((crate::chat_data::encode(tok, &text, max_bytes)?, starts_in_reasoning))
+        };
+        Some(encode())
     }
 
     fn reasoning_capabilities(&self) -> Option<ReasoningCapabilities> {

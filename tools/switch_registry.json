@@ -270,9 +270,9 @@
   {
    "name": "REXL3_DSV41_FAST_MOE",
    "kind": "env",
-   "default": null,
-   "accepted": "1 enables",
-   "reader": "crates/model/src/families/deepseek_v41/device.rs:1000",
+   "default": "1",
+   "accepted": "0=off (debug opt-out); unset, empty or any other value=on (the shipped default)",
+   "reader": "crates/model/src/families/deepseek_v41/device.rs:1031",
    "controls": "dsv41_fast_moe",
    "deprecated": false
   },
@@ -292,6 +292,24 @@
    "accepted": "1/0",
    "reader": "crates/cuda/src/dsv4_attn.rs:3017",
    "controls": "dsv41_force_indexer",
+   "deprecated": false
+  },
+  {
+   "name": "REXL3_DSV41_GRAPH",
+   "kind": "env",
+   "default": null,
+   "accepted": "unset (default) enables the segmented decode-step CUDA graphs for a single rank; 0 disables them; a tensor-parallel group still has to opt in with REXL3_DSV41_GRAPH_TP=1",
+   "reader": "crates/model/src/families/deepseek_v41/graph.rs:98",
+   "controls": "dsv41_decode_graphs",
+   "deprecated": false
+  },
+  {
+   "name": "REXL3_DSV41_GRAPH_TP",
+   "kind": "env",
+   "default": null,
+   "accepted": "1 allows the graphs to capture the tensor-parallel collectives (an unset or 0 REXL3_DSV41_GRAPH_TP refuses TP even with the graphs on)",
+   "reader": "crates/model/src/families/deepseek_v41/graph.rs:100",
+   "controls": "dsv41_decode_graphs_tp",
    "deprecated": false
   },
   {
@@ -494,6 +512,15 @@
    "accepted": null,
    "reader": "crates/model/src/families/deepseek_v41/load.rs:880",
    "controls": "REXL3_DSV41_TRACE_ALLOC",
+   "deprecated": false
+  },
+  {
+   "name": "REXL3_DSV41_VISION_SCRATCH",
+   "kind": "env",
+   "default": null,
+   "accepted": "lazy|resident",
+   "reader": "crates/model/src/families/deepseek_v41/vision.rs:343",
+   "controls": "dsv41_vision_scratch",
    "deprecated": false
   },
   {
@@ -763,7 +790,7 @@
    "name": "REXL3_GLM_PDL",
    "kind": "env",
    "default": null,
-   "accepted": null,
+   "accepted": "0..15 bitmask: 1 the EXL3 decode chain, 2 mHC, 4 the routed MoE chain, 8 the DeepSeek-V4.1 chain (default 0: every launch as before)",
    "reader": "crates/model/src/families/qwen_flash_next/model.rs:998",
    "controls": "REXL3_GLM_PDL",
    "deprecated": false
@@ -1148,6 +1175,33 @@
    "accepted": null,
    "reader": "crates/cuda/src/loader.rs:96",
    "controls": "REXL3_LOAD_WORKERS",
+   "deprecated": false
+  },
+  {
+   "name": "REXL3_LING32_FIXTURE_DIR",
+   "kind": "env",
+   "default": null,
+   "accepted": null,
+   "reader": "crates/model/src/families/bailing_moe_v3/ling32_harness.rs:225",
+   "controls": "REXL3_LING32_FIXTURE_DIR",
+   "deprecated": false
+  },
+  {
+   "name": "REXL3_LING32_PILOT_DIR",
+   "kind": "env",
+   "default": null,
+   "accepted": null,
+   "reader": "crates/model/src/families/bailing_moe_v3/ling32_harness.rs:212",
+   "controls": "REXL3_LING32_PILOT_DIR",
+   "deprecated": false
+  },
+  {
+   "name": "REXL3_LING32_HOST_VISION",
+   "kind": "env",
+   "default": null,
+   "accepted": null,
+   "reader": "crates/model/src/families/bailing_moe_v3/vision_serve.rs:67",
+   "controls": "REXL3_LING32_HOST_VISION",
    "deprecated": false
   },
   {
@@ -1873,6 +1927,15 @@
    "capability": "prefix_cache"
   },
   {
+   "name": "REXL3_QFN_KV",
+   "kind": "env",
+   "default": "bf16",
+   "accepted": "bf16|int8|q4 (Qwen3.8-Flash-Next and Qwen4-35B-A3B; int8 and q4 experimental and unqualified); set by --kv-dtype",
+   "reader": "crates/cuda/src/qfn_kv.rs:61",
+   "controls": "kv_dtype",
+   "deprecated": false
+  },
+  {
    "name": "REXL3_QSA",
    "kind": "env",
    "default": null,
@@ -1888,6 +1951,15 @@
    "accepted": null,
    "reader": "crates/model/src/draft.rs:1825",
    "controls": "REXL3_QWEN4_DRAFT_DIR",
+   "deprecated": false
+  },
+  {
+   "name": "REXL3_QWEN4_FP8_PREFILL",
+   "kind": "env",
+   "default": "1",
+   "accepted": "0|off|false=off (force fp16 pinned prefill), unset/any other value=on",
+   "reader": "crates/model/src/families/qwen_flash_next/model.rs:769",
+   "controls": "REXL3_QWEN4_FP8_PREFILL",
    "deprecated": false
   },
   {
@@ -2880,6 +2952,19 @@
    "default": null,
    "accepted": "int",
    "reader": "crates/server/src/main.rs:340",
+   "controls": "vision",
+   "boolean": false,
+   "repeatable": false,
+   "required": false,
+   "gate_bypass": false,
+   "deprecated": false
+  },
+  {
+   "name": "--max-images-per-request",
+   "kind": "flag",
+   "default": "4",
+   "accepted": "int",
+   "reader": "crates/server/src/main.rs:397",
    "controls": "vision",
    "boolean": false,
    "repeatable": false,

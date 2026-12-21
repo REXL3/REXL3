@@ -75,6 +75,7 @@ fn gen_request(first: u32, max_new: usize) -> GenRequest {
         reasoning_budget: None,
         constraint: Default::default(),
         penalties: None,
+        uncapped: false,
     }
 }
 

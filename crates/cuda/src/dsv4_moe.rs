@@ -1451,7 +1451,20 @@ impl Layout {
 impl MoeScratch {
     /// The bytes [`Self::new`] allocates, from the same layout: what admission charges for the routed block.
     pub fn bytes_for(rows: usize, topk: usize, hidden: usize, inter: usize, experts: usize) -> u64 {
-        Layout::of(rows, topk, hidden, inter, experts).total as u64
+        Self::bytes_for_min_arena(rows, topk, hidden, inter, experts, 0)
+    }
+
+    /// [`Self::bytes_for`] with a minimum arena byte floor (`min_arena_bytes`), used by [`Self::new_with_min_arena`]
+    /// so an aliased tail scratch (such as MLA's EXL3 FP8 prefill arena) stays wide enough at small chunk widths too.
+    pub fn bytes_for_min_arena(
+        rows: usize,
+        topk: usize,
+        hidden: usize,
+        inter: usize,
+        experts: usize,
+        min_arena_bytes: usize,
+    ) -> u64 {
+        Layout::of(rows, topk, hidden, inter, experts).total.max(min_arena_bytes) as u64
     }
 
     /// The bytes this scratch holds — what [`Self::bytes_for`] predicts. `new` checks they are equal.
@@ -1461,11 +1474,25 @@ impl MoeScratch {
 
     /// Allocate the arena once, for `rows` rows of one chunk.
     pub fn new(rows: usize, topk: usize, hidden: usize, inter: usize, experts: usize) -> Result<Self, CudaError> {
+        Self::new_with_min_arena(rows, topk, hidden, inter, experts, 0)
+    }
+
+    /// Allocate the arena for `rows` rows of one chunk with at least `min_arena_bytes` backing bytes so any aliased
+    /// consumer (MLA's EXL3 FP8 prefill arena) keeps a chunk-grid-invariant tail even when `rows` is small (`256`/`512`).
+    pub fn new_with_min_arena(
+        rows: usize,
+        topk: usize,
+        hidden: usize,
+        inter: usize,
+        experts: usize,
+        min_arena_bytes: usize,
+    ) -> Result<Self, CudaError> {
         if rows == 0 || topk == 0 || hidden == 0 || inter == 0 || experts == 0 || experts > 1024 {
             return Err(CudaError(1));
         }
         let l = Layout::of(rows, topk, hidden, inter, experts);
-        let arena = Arc::new(Block::alloc(l.total)?);
+        let arena_bytes = l.total.max(min_arena_bytes);
+        let arena = Arc::new(Block::alloc(arena_bytes)?);
         let v = |off: usize, bytes: usize| DevBuf::view(&arena, off, bytes);
         let slots = rows * topk;
         let offsets = Block::alloc_mapped_host((experts + 1) * 4)
@@ -1493,7 +1520,7 @@ impl MoeScratch {
         };
         debug_assert_eq!(
             s.bytes(),
-            Self::bytes_for(rows, topk, hidden, inter, experts),
+            Self::bytes_for_min_arena(rows, topk, hidden, inter, experts, min_arena_bytes),
             "the MoE scratch is not the bytes admission prices for it"
         );
 
@@ -1654,18 +1681,52 @@ fn f16_extent(v: &DevBuf) -> (f32, usize) {
     }
 }
 
+/// Twice the bits per weight, as the grouped expert kernels take it: `K2` in `2..=8` (1.0, 1.5, 2.0, 2.5, 3.0, 3.5,
+/// 4.0 bpw). A distinct type so no caller can pass an integer `bits` where a `k2` is expected (two bits is `K2` 4, not 2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct K2(i32);
+
+impl K2 {
+    /// The widest `K2` the grouped kernels have a template for (4.0 bpw).
+    pub const MAX: i32 = 8;
+
+    /// Whether the grouped kernels have a template for this stored width (`K2` 2..=8, every one of them a width
+    /// `gb_exl3::Bits` names). A width outside the set is not an error: it takes the per-expert `forward_any` loop.
+    pub fn supported(k2: usize) -> bool {
+        k2 >= 2 && k2 <= Self::MAX as usize && gb_exl3::Bits::from_twice(k2 as u8).is_some()
+    }
+
+    /// The exact stored width of `w`, refused when its trellis is not the size that width implies — a slot whose
+    /// descriptor disagrees with its bytes, which no fast kernel may read.
+    pub fn of(w: &Exl3Weights) -> Result<K2, CudaError> {
+        let k2 = w.k2;
+        let tiles = (w.k / 16) * (w.n / 16);
+        if !Self::supported(k2) || w.trellis.bytes() != tiles * 16 * k2 {
+            return Err(CudaError(1));
+        }
+        Ok(K2(k2 as i32))
+    }
+
+    pub fn get(self) -> i32 {
+        self.0
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Dsv4ExpertDesc {
     pub w1_trellis: u64,
     pub w1_suh: u64,
     pub w1_svh: u64,
-    pub w1_bits: i32,
-    pub w3_bits: i32,
+    /// `w1`'s stored width, twice the bits (`K2` 2..=8; odd for the half-integer widths 1.5/2.5/3.5 bpw).
+    pub w1_k2: i32,
+    /// `w3`'s stored width, twice the bits.
+    pub w3_k2: i32,
     pub w3_trellis: u64,
     pub w3_suh: u64,
     pub w3_svh: u64,
-    pub w2_bits: i32,
+    /// `w2`'s stored width, twice the bits.
+    pub w2_k2: i32,
     pub pad: i32,
     pub w2_trellis: u64,
     pub w2_suh: u64,
@@ -1673,14 +1734,15 @@ pub struct Dsv4ExpertDesc {
 }
 
 /// Build a device descriptor table `[experts]` for `moe_experts_resident` when all experts in a layer are resident,
-/// un-biased, `Codebook::Mul1`, and `bits in 1..=4`, and `hidden` / `inter` satisfy the fast kernel's alignment.
+/// un-biased, `Codebook::Mul1`, and `k2` (twice the bits) in `2..=8` — the half-integer widths 1.5/2.5/3.5 bpw
+/// included — and `hidden` / `inter` satisfy the fast kernel's alignment.
 pub fn build_expert_descs(experts: &[&[Exl3Weights]], hidden: usize, inter: usize) -> Result<Option<DevBuf>, CudaError> {
     let opts: Vec<Option<&[Exl3Weights]>> = experts.iter().map(|&g| Some(g)).collect();
     build_expert_descs_sparse(&opts, hidden, inter)
 }
 
 /// Build a device descriptor table `[experts]` where non-owned experts (on a TP rank) are `None` (zeroed descriptors)
-/// and every owned expert is resident (`Some`), un-biased, `Codebook::Mul1`, and `bits in 1..=4`.
+/// and every owned expert is resident (`Some`), un-biased, `Codebook::Mul1`, and `k2` in `2..=8`.
 pub fn build_expert_descs_sparse(
     experts: &[Option<&[Exl3Weights]>],
     hidden: usize,
@@ -1705,21 +1767,29 @@ pub fn build_expert_descs_sparse(
             return Ok(None);
         }
         let (w1, w2, w3) = (&g[0], &g[1], &g[2]);
-        for w in [w1, w2, w3] {
-            if !(1..=4).contains(&w.bits) || w.codebook != gb_exl3::Codebook::Mul1 || w.bias.is_some() {
+        let mut k2 = [0i32; 3];
+        for (slot, w) in k2.iter_mut().zip([w1, w2, w3]) {
+            if w.codebook != gb_exl3::Codebook::Mul1 || w.bias.is_some() {
                 return Ok(None);
             }
+            // A width the grouped kernels have no template for is no fast path at all (the per-expert `forward_any`
+            // loop runs and is exact at any `K2`); a width they do run whose trellis is not that wide is a corrupt
+            // slot, and `K2::of` says so instead of letting a kernel read past it.
+            if !K2::supported(w.k2) {
+                return Ok(None);
+            }
+            *slot = K2::of(w)?.get();
         }
         descs.push(Dsv4ExpertDesc {
             w1_trellis: w1.trellis.ptr() as u64,
             w1_suh: w1.suh.ptr() as u64,
             w1_svh: w1.svh.ptr() as u64,
-            w1_bits: w1.bits as i32,
-            w3_bits: w3.bits as i32,
+            w1_k2: k2[0],
+            w3_k2: k2[2],
             w3_trellis: w3.trellis.ptr() as u64,
             w3_suh: w3.suh.ptr() as u64,
             w3_svh: w3.svh.ptr() as u64,
-            w2_bits: w2.bits as i32,
+            w2_k2: k2[1],
             pad: 0,
             w2_trellis: w2.trellis.ptr() as u64,
             w2_suh: w2.suh.ptr() as u64,
@@ -2259,10 +2329,12 @@ where
             let mut uv = u.subview((a + at) * inter * 2, n * inter * 2);
             let mut av = act.subview((a + at) * inter * 2, n * inter * 2);
             let mut yv = y.subview((a + at) * h * 2, n * h * 2);
-            groups[0].forward(&xv, &mut gv, n, Dtype::F16, Dtype::F16, &mut *ws, st)?;
-            groups[2].forward(&xv, &mut uv, n, Dtype::F16, Dtype::F16, &mut *ws, st)?;
+            // `forward_any`: the integer kernel at an even `k2`, the half-integer k2 kernel at an odd one (1.5/2.5/3.5
+            // bpw). Both are row-invariant, so a window of the row cap is the segment's bits either way.
+            groups[0].forward_any(&xv, &mut gv, n, Dtype::F16, Dtype::F16, &mut *ws, st)?;
+            groups[2].forward_any(&xv, &mut uv, n, Dtype::F16, Dtype::F16, &mut *ws, st)?;
             swiglu_f16(&gv, &uv, None, &mut av, n, inter, limit, st)?;
-            groups[1].forward(&av, &mut yv, n, Dtype::F16, Dtype::F16, &mut *ws, st)?;
+            groups[1].forward_any(&av, &mut yv, n, Dtype::F16, Dtype::F16, &mut *ws, st)?;
             if dump {
                 st.sync()?;
                 let (xs, xb) = f16_extent(&xv);
@@ -2302,11 +2374,11 @@ where
                     tre.get(3).copied().unwrap_or(0)
                 );
                 eprintln!(
-                    "rexl3 event=dsv41_moe_expert layer={} expert={e} cnt={cnt} n={n} bits=({},{},{}) k=({},{},{}) cb=({:?},{:?},{:?}) x={xs:e}/{xb} g={gs:e}/{gb} u={us:e}/{ub} act={as_:e}/{ab} y={ys:e}/{yb}",
+                    "rexl3 event=dsv41_moe_expert layer={} expert={e} cnt={cnt} n={n} k2=({},{},{}) k=({},{},{}) cb=({:?},{:?},{:?}) x={xs:e}/{xb} g={gs:e}/{gb} u={us:e}/{ub} act={as_:e}/{ab} y={ys:e}/{yb}",
                     layer_no,
-                    groups[0].bits,
-                    groups[1].bits,
-                    groups[2].bits,
+                    groups[0].k2,
+                    groups[1].k2,
+                    groups[2].k2,
                     groups[0].k,
                     groups[1].k,
                     groups[2].k,

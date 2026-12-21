@@ -17,6 +17,7 @@ use crate::plan::{
     AUTO_CACHE_CAP_BYTES, POOL_UNPROVEN_SPARE_BYTES,
 };
 use crate::snapshot::SnapPool;
+use crate::vision_worker::{check_device_bf16, settle, DrainOnDrop, PinnedVisionWorker};
 use crate::weights::Weights;
 use gb_engine::{boot, Drafter, Engine, EngineConfig, NoDrafts, PrefixConfig, ServeEngine};
 use gb_sched::{CostModel, ModelMemory};
@@ -76,7 +77,8 @@ pub struct VideoInput<'a> {
 /// row, before any is dropped; returns one flag a row. Runs on the host, so which rows are kept never depends on the device.
 pub type KeepRows<'a> = &'a dyn Fn(&[u16]) -> Result<Vec<bool>, String>;
 
-/// A family's image encoder: preprocessed pixels in, the rows that replace the image's placeholder tokens out. Runs on the caller's thread.
+/// A family's image encoder: preprocessed pixels in, the rows that replace the image's placeholder tokens out. Called under the service's
+/// lock, one image at a time. Towers that need one host thread (Qwen, GLM) run it on a pinned worker (`crate::vision_worker`).
 pub trait ImageEncoder: Send {
     fn encode(&mut self, pre: &gb_vision::Preprocessed) -> Result<EncodedImage, ModelError>;
 
@@ -87,8 +89,10 @@ pub trait ImageEncoder: Send {
     }
 }
 
-/// The vision tower behind a lock: images are encoded one at a time, on the caller's thread and a private stream, so an encode
-/// overlaps the engine thread's decoding instead of stalling it.
+/// The vision tower behind a lock: images are encoded one at a time, and the encode of a tower that needs one host thread (Qwen, GLM) runs
+/// on that tower's pinned worker (`crate::vision_worker`), so the work is drained on every path and the tower's cuBLAS handle stays on one
+/// thread. A tower that does not use the worker (MiniCPM) encodes on the caller's thread with a private stream, so an encode overlaps the
+/// engine thread's decoding instead of stalling it.
 pub struct VisionService {
     inner: Mutex<Box<dyn ImageEncoder>>,
     /// Most LM tokens one image may occupy (the tower's scratch is sized for it).
@@ -158,31 +162,67 @@ pub fn feature_ref<T: std::any::Any + Send + Sync>(features: &dyn std::any::Any)
     features.downcast_ref::<T>().or_else(|| features.downcast_ref::<LeasedFeatures<T>>().map(|f| &f.value))
 }
 
-/// The Qwen3.8 tower (`crate::vision`) as an [`ImageEncoder`]: bf16 features `[tokens, 5120]`.
+/// The Qwen3.8 tower (`crate::vision`) as an [`ImageEncoder`]: bf16 features `[tokens, 5120]`. The tower lives on a pinned worker thread
+/// (`crate::vision_worker`), so its encodes run on one host thread (one cuBLAS handle), are drained on every path, and are refused when
+/// non-finite. The worker owns the stream; the job allocates its output on that stream, drains it before the buffer can drop, and only then
+/// hands it to the caller.
 struct QwenEncoder {
-    tower: crate::vision::VisionTower,
-    st: gb_cuda::Stream,
+    worker: PinnedVisionWorker<crate::vision::VisionTower, gb_cuda::Stream, crate::vision::ImageFeatures>,
     budget: Arc<FeatureBudget>,
+    /// The tower's feature width (`VisionTower::out_hidden`): 5120 for the Qwen3.8 dense tower, 2560 for Flash-Next.
+    out_hidden: usize,
+}
+
+impl QwenEncoder {
+    fn new(tower: crate::vision::VisionTower, budget: Arc<FeatureBudget>) -> Result<Self, ModelError> {
+        let out_hidden = tower.out_hidden();
+        let worker = PinnedVisionWorker::spawn(
+            "rexl3-qwen-vision",
+            move || Ok((tower, gb_cuda::Stream::new()?)),
+            |f: &crate::vision::ImageFeatures| check_device_bf16(&f.buf),
+        )?;
+        Ok(Self { worker, budget, out_hidden })
+    }
 }
 
 impl ImageEncoder for QwenEncoder {
     fn encode(&mut self, pre: &gb_vision::Preprocessed) -> Result<EncodedImage, ModelError> {
         let tokens = pre.n_patches() / 4;
+        // the rows are the tower's own width: 5120 for Qwen3.8, 2560 for Flash-Next (`VisionTower::out_hidden`)
         let bytes = tokens
-            .checked_mul(crate::vision::OUT_HIDDEN)
+            .checked_mul(self.out_hidden)
             .and_then(|n| n.checked_mul(2))
             .ok_or_else(|| ModelError::Request("image feature size overflow".into()))?;
         let permit =
             self.budget.acquire(bytes as u64).ok_or_else(|| ModelError::Busy("image feature budget is exhausted".into()))?;
-        let mut out = gb_cuda::DevBuf::zeroed(bytes)?;
-        self.tower.encode(pre, &mut out, &self.st)?;
-        self.st.sync()?;
+        let owned = pre.clone();
+        let features = self.worker.submit(move |tower, st| {
+            // declare the buffer BEFORE the guard: locals drop in reverse, so on a panic the guard drains the stream and only then
+            // does `out` free (`cudaFree`), never while writes are still queued
+            let mut out = gb_cuda::DevBuf::zeroed(bytes)?;
+            let drain = DrainOnDrop::new(st);
+            let queued = tower.encode(&owned, &mut out, st);
+            settle(st, queued)?;
+            drain.defuse();
+            Ok(crate::vision::ImageFeatures { buf: out, tokens })
+        })?;
         Ok(EncodedImage {
             tokens,
             merged: (pre.grid.1 / 2, pre.grid.2 / 2),
-            features: Arc::new(LeasedFeatures::new(crate::vision::ImageFeatures { buf: out, tokens }, permit)),
+            features: Arc::new(LeasedFeatures::new(features, permit)),
         })
     }
+}
+
+/// The Qwen tower as the server's vision service, shared by `build_engine` (Qwen3.5/3.8 dense) and the Flash-Next engine: the same
+/// `QwenEncoder`, the same feature budget of `reserve` bytes (the features of the images in flight, `counted_vision_reserve`), and
+/// the same per-image cap `max_tokens`. The tower carries its own output width (`VisionTower::out_hidden`).
+pub(crate) fn qwen_vision_service(
+    tower: crate::vision::VisionTower,
+    max_tokens: usize,
+    reserve: u64,
+) -> Result<VisionService, ModelError> {
+    Ok(VisionService::new(Box::new(QwenEncoder::new(tower, FeatureBudget::new(reserve))?), max_tokens))
 }
 
 #[derive(Clone, Debug)]
@@ -223,6 +263,9 @@ pub struct ServeOptions {
     pub vision: Option<VisionSlot>,
     /// Most LM tokens one image may occupy (patches = 4x); sizes the encoder's scratch.
     pub max_image_tokens: usize,
+    /// Most images one request may carry (`--max-images-per-request`, default 4). Every vision family scales its GPU feature
+    /// reserve by `slots x this`, so raising it reserves (and admits) that many in-flight image features.
+    pub max_images_per_request: usize,
     /// Serve a target or draft whose fingerprint is not on the validated list ([`crate::fingerprint::validated_pack`]; logged and reported as
     /// unvalidated).
     pub allow_unvalidated_pack: bool,
@@ -404,6 +447,7 @@ impl ServeOptions {
             floor_bytes: floor_bytes_from_env(),
             vision: None,
             max_image_tokens: 4096,
+            max_images_per_request: crate::memory::VisionOptions::SERVER_DEFAULT.max_images_per_request,
             allow_unvalidated_pack: false,
             intervention_dir: None,
             verify_pack: false,
@@ -698,10 +742,10 @@ pub fn memory_options(o: &ServeOptions, mtp: bool) -> MemoryOptions {
         max_context: o.max_model_len,
         mtp,
         trees: trees_wanted(o),
-        vision: o.vision.as_ref().map(|_| VisionOptions {
-            max_image_tokens: o.max_image_tokens,
-            max_images_per_request: VisionOptions::SERVER_DEFAULT.max_images_per_request,
-        }),
+        vision: o
+            .vision
+            .as_ref()
+            .map(|_| VisionOptions { max_image_tokens: o.max_image_tokens, max_images_per_request: o.max_images_per_request }),
     }
 }
 
@@ -1100,10 +1144,7 @@ pub fn build_engine(o: &ServeOptions) -> Result<QwenEngine, ModelError> {
         boot::fact("vision_scratch_gib", format!("{:.2}", gib(tower.scratch_bytes() as u64)));
         let reserve = qwen::counted_vision_reserve(&profile, memory_options(o, false).vision, has_tower, o.slots)
             .map_err(|e| ModelError::Config(e.to_string()))?;
-        let svc = VisionService::new(
-            Box::new(QwenEncoder { tower, st: gb_cuda::Stream::new()?, budget: FeatureBudget::new(reserve) }),
-            o.max_image_tokens,
-        );
+        let svc = qwen_vision_service(tower, o.max_image_tokens, reserve)?;
         let _ = slot.set(Arc::new(svc));
     }
     // The draft's vocabulary: every column of the target's head, or a candidate set of it (REXL3_DRAFT_VOCAB; the verify path
@@ -2068,6 +2109,23 @@ mod tests {
         o.vision = Some(Default::default());
         let v = memory_options(&o, false).vision.unwrap();
         assert_eq!((v.max_image_tokens, v.max_images_per_request), (1024, 4));
+    }
+
+    #[test]
+    fn the_images_per_request_limit_defaults_to_four_and_propagates_an_override() {
+        let mut o = ServeOptions::new(PathBuf::from("/nonexistent"));
+        assert_eq!(o.max_images_per_request, 4, "the shipped default is four images per request");
+        o.vision = Some(Default::default());
+        assert_eq!(
+            memory_options(&o, false).vision.unwrap().max_images_per_request,
+            4,
+            "a caller that never sets it plans at the default"
+        );
+        for images in [16usize, 32] {
+            o.max_images_per_request = images;
+            let v = memory_options(&o, false).vision.unwrap();
+            assert_eq!((v.max_image_tokens, v.max_images_per_request), (4096, images), "images={images}");
+        }
     }
 
     #[test]

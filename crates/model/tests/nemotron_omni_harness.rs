@@ -138,7 +138,7 @@ impl Shared {
         let mut b = self.inner.borrow_mut();
         let flushed = b.quiesce().err();
         let latched =
-            b.take_error().map(|BackendError { fatal, message }| format!("{}{message}", if fatal { "FATAL: " } else { "" }));
+            b.take_error().map(|BackendError { fatal, message, .. }| format!("{}{message}", if fatal { "FATAL: " } else { "" }));
         match (latched, flushed) {
             (None, None) => None,
             (a, b) => Some([a, b].into_iter().flatten().collect::<Vec<_>>().join("; ")),

@@ -123,6 +123,14 @@ impl ModelFamily for Qwen4MoeFamily {
         }
         Ok(Box::new(crate::families::qwen_flash_next::engine::build_engine(ctx.options)?))
     }
+
+    fn image_preprocessor(
+        &self,
+        _dir: &Path,
+        _o: &crate::serve::ServeOptions,
+    ) -> Result<Option<std::sync::Arc<dyn gb_vision::preprocessor::ImagePreprocessor>>, ModelError> {
+        Ok(Some(std::sync::Arc::new(gb_vision::Preprocessing::qwen38())))
+    }
 }
 
 fn read_config(dir: &Path) -> Result<Value, FamilyError> {
@@ -131,7 +139,8 @@ fn read_config(dir: &Path) -> Result<Value, FamilyError> {
     serde_json::from_str(&text).map_err(|e| FamilyError::Config(format!("config.json: {e}")))
 }
 
-/// The vision component, when the config has a tower (it is not built: a server asked for images refuses by naming it).
+/// The vision component, when the config has a tower: the Flash-Next-width tower is built for this family
+/// (`vision_qwen4_moe` is in `BUILT_COMPONENTS`), and its features are priced at this model's own hidden rows (2,048).
 fn vision_spec(cfg: &Qwen4MoeConfig) -> Option<VisionSpec> {
     let v = cfg.vision.as_ref()?;
     Some(VisionSpec {
@@ -146,11 +155,17 @@ fn vision_spec(cfg: &Qwen4MoeConfig) -> Option<VisionSpec> {
 }
 
 /// The memory model of a Qwen4-MoE pack, ready to be evaluated at any serving settings.
+///
+/// The profile is priced in the format the process serves, exactly as the boot prices it: `--kv-dtype` is the flag's surface and
+/// takes only `bf16`, so a flagged or default boot is the bf16 plan, and the experimental `REXL3_QFN_KV=int8|q4` override prices
+/// its own pages so the capabilities output matches the cache the process allocates. A value the format reader refuses is
+/// refused here rather than silently planned as bf16.
 pub struct Qwen4MoeMemorySource(pub Qwen4MoeConfig);
 
 impl MemorySource for Qwen4MoeMemorySource {
     fn profile(&self, opts: &MemoryOptions) -> Result<MemoryProfile, MemoryError> {
-        memory::memory_profile(&self.0, opts)
+        let kv_fmt = gb_cuda::qfn_kv::QfnKvFmt::configured().map_err(MemoryError::Inconsistent)?;
+        memory::memory_profile_with_kv(&self.0, opts, kv_fmt)
     }
 }
 
@@ -173,6 +188,16 @@ mod tests {
     }
 
     #[test]
+    fn the_memory_source_prices_the_format_the_process_serves() {
+        // the flag's surface is exact (bf16), so a flagged or default boot is the bf16 plan byte for byte, whoever asks
+        let cfg = Qwen4MoeConfig::from_json(&pack_config()).unwrap();
+        let opts =
+            MemoryOptions { window_rows: 16, prefill_rows: 512, max_context: 131_072, mtp: false, vision: None, trees: false };
+        let served = Qwen4MoeMemorySource(cfg.clone()).profile(&opts).unwrap();
+        assert_eq!(served, super::memory::memory_profile(&cfg, &opts).unwrap());
+    }
+
+    #[test]
     fn the_registry_sends_a_qwen4_pack_here_and_the_plan_is_built() {
         let dir = dir_with("probe", &pack_config());
         let (fam, plan) = Registry::global().probe(&dir).unwrap();
@@ -185,9 +210,9 @@ mod tests {
             .chain(&plan.mtp_layers)
             .all(|l| l.ffn == Ffn::Moe && l.residual == Residual::Mhc { streams: 4 }));
         assert_eq!((plan.chat_format, plan.drafters.clone()), ("qwen4", vec!["mtp", "copy"]));
-        // every component the text model runs on is built; the tower is not
+        // every component the text model and vision tower run on is built
         assert!(plan.missing_components().is_empty(), "{:?}", plan.missing_components());
-        assert_eq!(plan.unbuilt_vision(), Some("vision_qwen4_moe"));
+        assert_eq!(plan.unbuilt_vision(), None);
         assert!(fam.prefix_cache(), "the cache is offered on this family");
         let p = plan.memory_profile(&MemoryOptions { mtp: true, vision: None, ..MemoryOptions::serving_defaults() }).unwrap();
         assert_eq!(p.family(), "qwen4_moe");
@@ -202,6 +227,30 @@ mod tests {
             };
             assert!(e.contains("forward_qwen4_moe_unbuilt_probe") && e.contains("not built"), "{e}");
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The tower is built for this family: the plan names it, the family's preprocessing is Qwen3.8's smart resize, and its
+    /// feature rows are priced at this model's own hidden width. A pack whose vision config is another width is refused by name.
+    #[test]
+    fn the_vision_tower_is_built_and_priced_at_this_familys_width() {
+        let dir = dir_with("vision", &pack_config());
+        let (fam, plan) = Registry::global().probe(&dir).unwrap();
+        let spec = plan.vision.clone().expect("the config carries a tower");
+        assert_eq!((spec.tower, spec.out_hidden), ("vision_qwen4_moe", 2048), "this model's hidden width, not Flash-Next's 2560");
+        assert_eq!((spec.patch_size, spec.merge_size, spec.temporal_patch_size), (16, 2, 2));
+        assert!(plan.unbuilt_vision().is_none(), "the tower is a built component");
+        let o = crate::serve::ServeOptions::new(dir.clone());
+        assert!(fam.image_preprocessor(&dir, &o).unwrap().is_some(), "the Qwen3.8 smart resize is this family's preprocessing");
+        let opts =
+            MemoryOptions { vision: Some(crate::memory::VisionOptions::SERVER_DEFAULT), ..MemoryOptions::serving_defaults() };
+        let p = plan.memory_profile(&opts).unwrap();
+        let v = p.vision().expect("a request with a tower in flight is priced");
+        // 4,096 tokens x 2,048 x 2 B = 16 MiB of feature rows per image, and the encoder's scratch beside them
+        assert_eq!(v.feature_bytes_per_image, 4096 * 2048 * 2);
+        assert!(v.encoder_scratch_bytes > 0 && v.weight_bytes.is_none(), "the loader measures the weights");
+        let none = plan.memory_profile(&MemoryOptions { vision: None, ..MemoryOptions::serving_defaults() }).unwrap();
+        assert!(none.vision().is_none(), "nothing is priced without vision");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

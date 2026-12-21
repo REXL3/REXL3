@@ -43,14 +43,13 @@
 
 namespace {
 
-constexpr int NH = 64;            // heads
+// heads and the gate's hidden width are runtime parameters: Ling-3.1 has 64 heads and hidden 4096, Ling-3.2-air 32 and 2560.
 constexpr int DC = 512;           // latent width
 constexpr int DN = 128;           // qk_nope_head_dim == v_head_dim
 constexpr int DR = 64;            // qk_rope_head_dim
 constexpr int QK = DN + DR;       // 192
 constexpr int CACHE_W = DC + DR;  // 576 elements per cache token
 constexpr int PAGE = 256;         // tokens per cache block
-constexpr int HIDDEN = 4096;
 constexpr float SM_SCALE = 0.07216878364870322f;  // 192^-0.5
 constexpr float LOG2E = 1.4426950408889634f;
 constexpr float SM_SCALE2 = SM_SCALE * LOG2E;     // log2-domain softmax scale
@@ -135,7 +134,7 @@ __global__ void __launch_bounds__(ATHR) mma_kernel(const bf16* __restrict__ x, i
                                                    int rows, const bf16* __restrict__ xgate,
                                                    const bf16* __restrict__ gproj,
                                                    const half* __restrict__ dense_suh,
-                                                   half* __restrict__ dense_xh) {
+                                                   half* __restrict__ dense_xh, int nh, int hidden) {
     static_assert(K % FOLD_K == 0 && FOLD_K % BK == 0 && N % BN == 0, "tiling");
     __shared__ __align__(16) bf16 sa[STAGES][BM * APAD];
     __shared__ __align__(16) bf16 sb[STAGES][BK * BPAD];
@@ -162,10 +161,10 @@ __global__ void __launch_bounds__(ATHR) mma_kernel(const bf16* __restrict__ x, i
         const int rr = m0 + r_local;
         float acc = 0.0f;
         {
-            const bf16* xr = xgate + (int64_t)(rr < rows ? rr : 0) * HIDDEN;
-            const bf16* gr2 = gproj + (int64_t)h * HIDDEN;
+            const bf16* xr = xgate + (int64_t)(rr < rows ? rr : 0) * hidden;
+            const bf16* gr2 = gproj + (int64_t)h * hidden;
 #pragma unroll 4
-            for (int c8 = sub * 8; c8 < HIDDEN; c8 += 64) {
+            for (int c8 = sub * 8; c8 < hidden; c8 += 64) {
                 const uint4 vx = __ldg(reinterpret_cast<const uint4*>(xr + c8));
                 const uint4 vg = __ldg(reinterpret_cast<const uint4*>(gr2 + c8));
                 const __nv_bfloat162 x01 = *reinterpret_cast<const __nv_bfloat162*>(&vx.x);
@@ -288,8 +287,8 @@ __global__ void __launch_bounds__(ATHR) mma_kernel(const bf16* __restrict__ x, i
             v2 = __fmul_rn(v2, gate_hi);
             v3 = __fmul_rn(v3, gate_hi);
         }
-        if (r0 < rows) *reinterpret_cast<uint32_t*>(y + (int64_t)r0 * (NH * N) + col) = pack2(v0, v1);
-        if (r0 + 8 < rows) *reinterpret_cast<uint32_t*>(y + (int64_t)(r0 + 8) * (NH * N) + col) = pack2(v2, v3);
+        if (r0 < rows) *reinterpret_cast<uint32_t*>(y + (int64_t)r0 * (nh * N) + col) = pack2(v0, v1);
+        if (r0 + 8 < rows) *reinterpret_cast<uint32_t*>(y + (int64_t)(r0 + 8) * (nh * N) + col) = pack2(v2, v3);
         if constexpr (GATED) {
             if (dense_suh && dense_xh) {
                 // stage the same rounded bytes for the fused dense rot_in below (only rows the rotation reads);
@@ -305,7 +304,7 @@ __global__ void __launch_bounds__(ATHR) mma_kernel(const bf16* __restrict__ x, i
         // The dense projection's input rotation fused into the expand epilogue: warp w rotates the tile's rows
         // rr = w, w+4, ... (row r = m0 + rr) with the exact ling_rot_in_kernel math (suh fp16 scaling, the
         // 128-point Walsh-Hadamard butterfly in the same fixed order, HAD_SCALE, fp16 stores) into dense_xh
-        // [(r * NH + h) * 128 + ...], reading the staged bf16 (the same values `y` got). Works at any chunk
+        // [(r * nh + h) * 128 + ...], reading the staged bf16 (the same values `y` got). Works at any chunk
         // width: the four warps cover the BM = 16 tile rows (stride 4) and rows past the call are skipped.
         if (dense_suh && dense_xh) {
             __syncthreads();
@@ -323,7 +322,7 @@ __global__ void __launch_bounds__(ATHR) mma_kernel(const bf16* __restrict__ x, i
                 gbx::fwht128(v, lane);
 #pragma unroll
                 for (int j = 0; j < 4; ++j) v[j] *= gbx::HAD_SCALE;
-                half* dst = dense_xh + ((size_t)r * NH + h) * 128 + c0;
+                half* dst = dense_xh + ((size_t)r * nh + h) * 128 + c0;
                 half2 p0 = __floats2half2_rn(v[0], v[1]), p1 = __floats2half2_rn(v[2], v[3]);
                 *reinterpret_cast<uint2*>(dst) = make_uint2(*reinterpret_cast<const uint32_t*>(&p0),
                                                             *reinterpret_cast<const uint32_t*>(&p1));
@@ -351,7 +350,8 @@ prep_absorb_rope_kernel(const bf16* __restrict__ q, int64_t qs, int head_stride,
                         const float* __restrict__ cos, const float* __restrict__ sin, int table_stride,
                         const int* __restrict__ table, int max_blocks,
                         const int* __restrict__ row_slot, const int* __restrict__ row_pos,
-                        bf16* __restrict__ cache, bf16* __restrict__ q_rot) {
+                        const float* __restrict__ row_cos, const float* __restrict__ row_sin, int row_stride,
+                        bf16* __restrict__ cache, bf16* __restrict__ q_rot, int nh) {
     __shared__ __align__(16) bf16 sa[STAGES][BM * APAD];
     __shared__ __align__(16) bf16 sb[STAGES][BK * BPAD];
     __shared__ float red[256];
@@ -359,7 +359,7 @@ prep_absorb_rope_kernel(const bf16* __restrict__ q, int64_t qs, int head_stride,
     const int m0 = blockIdx.x * BM;
     const int h = blockIdx.z;
 
-    if (h < NH) {
+    if (h < nh) {
         // ---------------- tensor-core absorb: the exact mma_kernel<DN, DC, false> body ----------------
         const int wn = warp;
         const int n0 = blockIdx.y * BN;
@@ -442,8 +442,8 @@ prep_absorb_rope_kernel(const bf16* __restrict__ q, int64_t qs, int head_stride,
         for (int nj = 0; nj < 4; ++nj) {
             const int col = h * DC + n0 + wn * 32 + nj * 8 + 2 * t;
             const float v0 = tot[nj][0], v1 = tot[nj][1], v2 = tot[nj][2], v3 = tot[nj][3];
-            if (r0 < rows) *reinterpret_cast<uint32_t*>(q_lat + (int64_t)r0 * (NH * DC) + col) = pack2(v0, v1);
-            if (r0 + 8 < rows) *reinterpret_cast<uint32_t*>(q_lat + (int64_t)(r0 + 8) * (NH * DC) + col) = pack2(v2, v3);
+            if (r0 < rows) *reinterpret_cast<uint32_t*>(q_lat + (int64_t)r0 * (nh * DC) + col) = pack2(v0, v1);
+            if (r0 + 8 < rows) *reinterpret_cast<uint32_t*>(q_lat + (int64_t)(r0 + 8) * (nh * DC) + col) = pack2(v2, v3);
         }
 
         // ---------------- q_rope: mla_gated.cu's q_rope_kernel<bf16>, for this tile's rows ----------------
@@ -453,15 +453,15 @@ prep_absorb_rope_kernel(const bf16* __restrict__ q, int64_t qs, int head_stride,
                 const int r = m0 + rr;
                 if (r >= rows) continue;
                 const bf16* qh = q + (int64_t)r * qs + (int64_t)h * head_stride + DN;
-                bf16* dst = q_rot + ((int64_t)r * NH + h) * DR;
+                bf16* dst = q_rot + ((int64_t)r * nh + h) * DR;
                 const int pos = row_pos[r];
                 if (pos < 0) {
                     dst[lane] = f2bf(0.0f);
                     dst[DR / 2 + lane] = f2bf(0.0f);
                     continue;
                 }
-                const float* cs = cos + (size_t)pos * table_stride;
-                const float* sn = sin + (size_t)pos * table_stride;
+                const float* cs = row_cos ? row_cos + (size_t)r * row_stride : cos + (size_t)pos * table_stride;
+                const float* sn = row_sin ? row_sin + (size_t)r * row_stride : sin + (size_t)pos * table_stride;
                 const float a = bf2f(qh[2 * lane]);
                 const float b = bf2f(qh[2 * lane + 1]);
                 const float ci = cs[lane], si = sn[lane];
@@ -520,8 +520,8 @@ prep_absorb_rope_kernel(const bf16* __restrict__ q, int64_t qs, int head_stride,
             for (int c = tid + 128; c < DC; c += 256) {
                 dst[c] = f2bf(__fmul_rn(__fmul_rn(bf2f(src[c]), inv), bf2f(norm_w[c])));
             }
-            const float* cs = cos + (size_t)pos * table_stride;
-            const float* sn = sin + (size_t)pos * table_stride;
+            const float* cs = row_cos ? row_cos + (size_t)r * row_stride : cos + (size_t)pos * table_stride;
+            const float* sn = row_sin ? row_sin + (size_t)r * row_stride : sin + (size_t)pos * table_stride;
             for (int i = tid; i < DR / 2; i += 256) {
                 const float a = bf2f(src[DC + 2 * i]);
                 const float b = bf2f(src[DC + 2 * i + 1]);
@@ -570,7 +570,7 @@ constexpr int SX_F4 = (KT / 8) * 32;
 __global__ void __launch_bounds__(TNTHR, 1) attn_kernel(
     const bf16* __restrict__ q_lat, const bf16* __restrict__ q_rot, const bf16* __restrict__ cache,
     const int* __restrict__ table, int max_blocks, const int* __restrict__ row_slot,
-    const int* __restrict__ row_pos, bf16* __restrict__ out) {
+    const int* __restrict__ row_pos, bf16* __restrict__ out, int nh) {
     extern __shared__ __align__(16) bf16 smem[];
     bf16* sk = smem;                                        // SWAPS * KT * KPAD halves
     float4* sx = reinterpret_cast<float4*>(sk + SWAPS * KT * KPAD);  // MT * NWQ * SX_F4 float4 (latent)
@@ -584,8 +584,8 @@ __global__ void __launch_bounds__(TNTHR, 1) attn_kernel(
     const int g = lane >> 2, qd = lane & 3, mt = lane >> 3; // mma row group, column pair, 8-key half
     const int pos = row_pos[row];
     // this warp's two mma rows of heads (g and g+8) x its 128 latent columns
-    bf16* dst0 = out + ((int64_t)row * NH + h0 + g) * DC + dq * DQ + 2 * qd;
-    bf16* dst1 = out + ((int64_t)row * NH + h0 + g + 8) * DC + dq * DQ + 2 * qd;
+    bf16* dst0 = out + ((int64_t)row * nh + h0 + g) * DC + dq * DQ + 2 * qd;
+    bf16* dst1 = out + ((int64_t)row * nh + h0 + g + 8) * DC + dq * DQ + 2 * qd;
     if (pos < 0) {
 #pragma unroll
         for (int i = 0; i < DQ / 8; ++i) {
@@ -622,7 +622,7 @@ __global__ void __launch_bounds__(TNTHR, 1) attn_kernel(
     // this warp's quarter of its 16 heads' q_lat as A fragments (8 k16 steps of the 128-wide quarter)
     uint32_t qa[DQ / 16][4];
     {
-        const bf16* qrow = q_lat + ((int64_t)row * NH + h0) * DC + dq * DQ + 2 * qd;
+        const bf16* qrow = q_lat + ((int64_t)row * nh + h0) * DC + dq * DQ + 2 * qd;
 #pragma unroll
         for (int k = 0; k < DQ / 16; ++k) {
             qa[k][0] = *reinterpret_cast<const uint32_t*>(qrow + (int64_t)g * DC + 16 * k);
@@ -634,7 +634,7 @@ __global__ void __launch_bounds__(TNTHR, 1) attn_kernel(
     // rope fragments (all of the 64-wide rope, 4 k16 steps), only quarter 0 uses them
     uint32_t qr[DR / 16][4];
     if (dq == 0) {
-        const bf16* qrow = q_rot + ((int64_t)row * NH + h0) * DR + 2 * qd;
+        const bf16* qrow = q_rot + ((int64_t)row * nh + h0) * DR + 2 * qd;
 #pragma unroll
         for (int k = 0; k < DR / 16; ++k) {
             qr[k][0] = *reinterpret_cast<const uint32_t*>(qrow + (int64_t)g * DR + 16 * k);
@@ -835,7 +835,7 @@ __global__ void __launch_bounds__(TNTHR, 1) attn_kernel(
 __global__ void __launch_bounds__(TNTHR, 1) attn_pair_kernel(
     const bf16* __restrict__ q_lat, const bf16* __restrict__ q_rot, const bf16* __restrict__ cache,
     const int* __restrict__ table, int max_blocks, const int* __restrict__ row_slot,
-    const int* __restrict__ row_pos, bf16* __restrict__ out, int rows) {
+    const int* __restrict__ row_pos, bf16* __restrict__ out, int rows, int nh) {
     extern __shared__ __align__(16) bf16 smem[];
     bf16* sk = smem;                                        // SWAPS * KT * KPAD halves
     float4* sx = reinterpret_cast<float4*>(sk + SWAPS * KT * KPAD);
@@ -857,8 +857,8 @@ __global__ void __launch_bounds__(TNTHR, 1) attn_pair_kernel(
     const int limit = pos + 1;
     const int total = limit > 0 ? (limit + KT - 1) / KT : 0;
     // this warp's two mma rows of heads (g and g+8) x its 128 latent columns
-    bf16* dst0 = out + ((int64_t)row * NH + h0 + g) * DC + dq * DQ + 2 * qd;
-    bf16* dst1 = out + ((int64_t)row * NH + h0 + g + 8) * DC + dq * DQ + 2 * qd;
+    bf16* dst0 = out + ((int64_t)row * nh + h0 + g) * DC + dq * DQ + 2 * qd;
+    bf16* dst1 = out + ((int64_t)row * nh + h0 + g + 8) * DC + dq * DQ + 2 * qd;
     const int* tbl = table + (int64_t)row_slot[r0] * max_blocks;
 
     auto stage = [&](int t, int st) {
@@ -881,7 +881,7 @@ __global__ void __launch_bounds__(TNTHR, 1) attn_pair_kernel(
 
     uint32_t qa[DQ / 16][4];
     {
-        const bf16* qrow = q_lat + ((int64_t)r_safe * NH + h0) * DC + dq * DQ + 2 * qd;
+        const bf16* qrow = q_lat + ((int64_t)r_safe * nh + h0) * DC + dq * DQ + 2 * qd;
 #pragma unroll
         for (int k = 0; k < DQ / 16; ++k) {
             qa[k][0] = *reinterpret_cast<const uint32_t*>(qrow + (int64_t)g * DC + 16 * k);
@@ -892,7 +892,7 @@ __global__ void __launch_bounds__(TNTHR, 1) attn_pair_kernel(
     }
     uint32_t qr[DR / 16][4];
     if (dq == 0) {
-        const bf16* qrow = q_rot + ((int64_t)r_safe * NH + h0) * DR + 2 * qd;
+        const bf16* qrow = q_rot + ((int64_t)r_safe * nh + h0) * DR + 2 * qd;
 #pragma unroll
         for (int k = 0; k < DR / 16; ++k) {
             qr[k][0] = *reinterpret_cast<const uint32_t*>(qrow + (int64_t)g * DR + 16 * k);
@@ -1099,14 +1099,15 @@ constexpr int kAttnSmemBytes = SWAPS * KT * KPAD * 2 + MT * NWQ * SX_F4 * 16 + M
 constexpr int SPLIT_KEYS = 1024;                       // keys a chunk (the arithmetic id names it)
 constexpr int SPLIT_TILES = SPLIT_KEYS / KT;           // 32-key tiles a chunk
 static_assert(SPLIT_KEYS % KT == 0 && SPLIT_KEYS % PAGE == 0, "chunks are whole tiles and whole pages");
-constexpr int64_t SPLIT_SLOT_O = (int64_t)NH * DC;     // floats of o a (row, chunk) slot
-constexpr int64_t SPLIT_SLOT_BYTES = SPLIT_SLOT_O * 4 + (int64_t)NH * 8;  // o, then (m, l) per head
+constexpr int kMaxHeads = 64;                           // the workspace is sized for the widest head count (Ling-3.1)
+constexpr int64_t SPLIT_SLOT_O = (int64_t)kMaxHeads * DC;  // floats of o a (row, chunk) slot (sizing)
+constexpr int64_t SPLIT_SLOT_BYTES = SPLIT_SLOT_O * 4 + (int64_t)kMaxHeads * 8;  // o, then (m, l) per head
 
 __global__ void __launch_bounds__(TNTHR, 1) attn_split_kernel(
     const bf16* __restrict__ q_lat, const bf16* __restrict__ q_rot, const bf16* __restrict__ cache,
     const int* __restrict__ table, int max_blocks, const int* __restrict__ row_slot,
     const int* __restrict__ row_pos, float* __restrict__ part_o, float2* __restrict__ part_ml, int max_chunks,
-    bf16* __restrict__ out, int* __restrict__ split_cnt) {
+    bf16* __restrict__ out, int* __restrict__ split_cnt, int nh) {
     extern __shared__ __align__(16) bf16 smem[];
     bf16* sk = smem;                                        // SWAPS * KT * KPAD halves
     float4* sx = reinterpret_cast<float4*>(sk + SWAPS * KT * KPAD);
@@ -1120,7 +1121,7 @@ __global__ void __launch_bounds__(TNTHR, 1) attn_split_kernel(
             const int h0 = blockIdx.y * (MT * HT);
             for (int idx = threadIdx.x; idx < (MT * HT) * DC; idx += TNTHR) {
                 const int h = idx >> 9, c = idx & 511;
-                out[(int64_t)row * NH * DC + (h0 + h) * DC + c] = 0;
+                out[(int64_t)row * nh * DC + (h0 + h) * DC + c] = 0;
             }
         }
         return;
@@ -1157,7 +1158,7 @@ __global__ void __launch_bounds__(TNTHR, 1) attn_split_kernel(
 
     uint32_t qa[DQ / 16][4];
     {
-        const bf16* qrow = q_lat + ((int64_t)row * NH + h0) * DC + dq * DQ + 2 * qd;
+        const bf16* qrow = q_lat + ((int64_t)row * nh + h0) * DC + dq * DQ + 2 * qd;
 #pragma unroll
         for (int k = 0; k < DQ / 16; ++k) {
             qa[k][0] = *reinterpret_cast<const uint32_t*>(qrow + (int64_t)g * DC + 16 * k);
@@ -1168,7 +1169,7 @@ __global__ void __launch_bounds__(TNTHR, 1) attn_split_kernel(
     }
     uint32_t qr[DR / 16][4];
     if (dq == 0) {
-        const bf16* qrow = q_rot + ((int64_t)row * NH + h0) * DR + 2 * qd;
+        const bf16* qrow = q_rot + ((int64_t)row * nh + h0) * DR + 2 * qd;
 #pragma unroll
         for (int k = 0; k < DR / 16; ++k) {
             qr[k][0] = *reinterpret_cast<const uint32_t*>(qrow + (int64_t)g * DR + 16 * k);
@@ -1345,8 +1346,8 @@ __global__ void __launch_bounds__(TNTHR, 1) attn_split_kernel(
     }
     // the unnormalised o of this warp's 16 heads x 128 latent columns, to the (row, chunk) slot; (m, l) once per head (every d-quarter holds
     // the same pair: the scores they fold are the same four-quarter sums)
-    float* po = part_o + (int64_t)(row * max_chunks + chunk) * SPLIT_SLOT_O;
-    float2* pm = part_ml + (int64_t)(row * max_chunks + chunk) * NH;
+    float* po = part_o + (int64_t)(row * max_chunks + chunk) * ((int64_t)nh * DC);
+    float2* pm = part_ml + (int64_t)(row * max_chunks + chunk) * nh;
 #pragma unroll
     for (int i = 0; i < DQ / 8; ++i) {
         const int col = dq * DQ + 8 * i + 2 * qd;
@@ -1373,9 +1374,9 @@ __global__ void __launch_bounds__(TNTHR, 1) attn_split_kernel(
             const int col = dq * DQ + 8 * i + 2 * qd;
             // col is only 4-byte aligned (2 * qd), so store each half pair as a uint32 (the exact bytes
             // `attn_combine_kernel` wrote for the row's heads and columns)
-            *reinterpret_cast<uint32_t*>(out + ((int64_t)row * NH + h0 + g) * DC + col) =
+            *reinterpret_cast<uint32_t*>(out + ((int64_t)row * nh + h0 + g) * DC + col) =
                 pack2(__fmul_rn(o[i][0], il0), __fmul_rn(o[i][1], il0));
-            *reinterpret_cast<uint32_t*>(out + ((int64_t)row * NH + h0 + g + 8) * DC + col) =
+            *reinterpret_cast<uint32_t*>(out + ((int64_t)row * nh + h0 + g + 8) * DC + col) =
                 pack2(__fmul_rn(o[i][2], il1), __fmul_rn(o[i][3], il1));
         }
         return;
@@ -1402,17 +1403,17 @@ __global__ void __launch_bounds__(TNTHR, 1) attn_split_kernel(
         const int half_id = tid >> 7, t128 = tid & 127;
         for (int hh = 0; hh < MT * HT; hh += 2) {
             const int head = blockIdx.y * (MT * HT) + hh + half_id;
-            bf16* dst = out + ((int64_t)row * NH + head) * DC + t128 * 4;
-            const float2* pm = part_ml + (int64_t)row * max_chunks * NH + head;
-            const float* po = part_o + (int64_t)row * max_chunks * SPLIT_SLOT_O + (int64_t)head * DC + t128 * 4;
+            bf16* dst = out + ((int64_t)row * nh + head) * DC + t128 * 4;
+            const float2* pm = part_ml + (int64_t)row * max_chunks * nh + head;
+            const float* po = part_o + (int64_t)row * max_chunks * ((int64_t)nh * DC) + (int64_t)head * DC + t128 * 4;
             float mx = -INFINITY;
-            for (int c = 0; c < nch; ++c) mx = fmaxf(mx, pm[(int64_t)c * NH].x);
+            for (int c = 0; c < nch; ++c) mx = fmaxf(mx, pm[(int64_t)c * nh].x);
             float L = 0.0f;
             float4 O = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             for (int c = 0; c < nch; ++c) {
-                const float2 ml = pm[(int64_t)c * NH];
+                const float2 ml = pm[(int64_t)c * nh];
                 const float w = ex2(__fsub_rn(ml.x, mx));
-                const float4 v = *reinterpret_cast<const float4*>(po + (int64_t)c * SPLIT_SLOT_O);
+                const float4 v = *reinterpret_cast<const float4*>(po + (int64_t)c * ((int64_t)nh * DC));
                 if (c == 0) {
                     L = __fmul_rn(ml.y, w);
                     O = make_float4(__fmul_rn(v.x, w), __fmul_rn(v.y, w), __fmul_rn(v.z, w), __fmul_rn(v.w, w));
@@ -1434,25 +1435,25 @@ __global__ void __launch_bounds__(TNTHR, 1) attn_split_kernel(
 // One block per (row, head), 128 threads x 4 latent columns. Folds the row's chunk partials in ascending chunk order (see the header above).
 __global__ void __launch_bounds__(128) attn_combine_kernel(
     const float* __restrict__ part_o, const float2* __restrict__ part_ml, const int* __restrict__ row_pos,
-    bf16* __restrict__ out, int max_chunks) {
+    bf16* __restrict__ out, int max_chunks, int nh) {
     const int row = blockIdx.x, head = blockIdx.y, tid = threadIdx.x;
     const int pos = row_pos[row];
-    bf16* dst = out + ((int64_t)row * NH + head) * DC + tid * 4;
+    bf16* dst = out + ((int64_t)row * nh + head) * DC + tid * 4;
     if (pos < 0) {
         *reinterpret_cast<uint2*>(dst) = make_uint2(0u, 0u);
         return;
     }
     const int nch = pos / SPLIT_KEYS + 1;
-    const float2* pm = part_ml + (int64_t)row * max_chunks * NH + head;
-    const float* po = part_o + (int64_t)row * max_chunks * SPLIT_SLOT_O + (int64_t)head * DC + tid * 4;
+    const float2* pm = part_ml + (int64_t)row * max_chunks * nh + head;
+    const float* po = part_o + (int64_t)row * max_chunks * ((int64_t)nh * DC) + (int64_t)head * DC + tid * 4;
     float mx = -INFINITY;
-    for (int c = 0; c < nch; ++c) mx = fmaxf(mx, pm[(int64_t)c * NH].x);
+    for (int c = 0; c < nch; ++c) mx = fmaxf(mx, pm[(int64_t)c * nh].x);
     float L = 0.0f;
     float4 O = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     for (int c = 0; c < nch; ++c) {
-        const float2 ml = pm[(int64_t)c * NH];
+        const float2 ml = pm[(int64_t)c * nh];
         const float w = ex2(__fsub_rn(ml.x, mx));
-        const float4 v = *reinterpret_cast<const float4*>(po + (int64_t)c * SPLIT_SLOT_O);
+        const float4 v = *reinterpret_cast<const float4*>(po + (int64_t)c * ((int64_t)nh * DC));
         if (c == 0) {
             L = __fmul_rn(ml.y, w);
             O = make_float4(__fmul_rn(v.x, w), __fmul_rn(v.y, w), __fmul_rn(v.z, w), __fmul_rn(v.w, w));
@@ -1471,16 +1472,20 @@ __global__ void __launch_bounds__(128) attn_combine_kernel(
 
 // ---------------------------------------------------------------- launchers
 
-int absorb_launch(const void* q, int64_t q_row_stride, const void* w_uk, void* q_lat, int rows, cudaStream_t s) {
-    const dim3 grid((rows + BM - 1) / BM, DC / BN, NH);
+int absorb_launch(const void* q, int64_t q_row_stride, const void* w_uk, void* q_lat, int rows, int nh,
+                  cudaStream_t s) {
+    const dim3 grid((rows + BM - 1) / BM, DC / BN, nh);
     // head h's nope operands start at h*QK (192) of the q row: [0,128) nope, [128,192) rope (only nope feeds W_UK).
     mma_kernel<DN, DC, false><<<grid, ATHR, 0, s>>>((const bf16*)q, q_row_stride, QK, (const bf16*)w_uk,
-                                                     (bf16*)q_lat, rows, nullptr, nullptr, nullptr, nullptr);
+                                                     (bf16*)q_lat, rows, nullptr, nullptr, nullptr, nullptr, nh, 0);
     return GB_CHECK_LAUNCH();
 }
 
 int attend_launch(const void* q_lat, const void* q_rot, const void* cache, const int* table, int max_blocks,
-                  const int* row_slot, const int* row_pos, void* out, int rows, bool pair, cudaStream_t s) {
+                  const int* row_slot, const int* row_pos, void* out, int rows, bool pair, int nh, cudaStream_t s) {
+    // the CTA grid runs MT * HT = 32 heads a CTA (`nh / (MT * HT)`), and 16 heads a CTA on the paired path: a head count
+    // that is not a multiple of the tile would silently skip its trailing heads, so it is refused (64 and 32 are built)
+    if (nh <= 0 || nh > kMaxHeads || nh % (MT * HT) != 0) return (int)cudaErrorInvalidValue;
     // 105 KB of dynamic shared memory (two 36 KB key-tile stages + the 32 KB score exchange) exceeds the
     // 48 KB default; opt in to the device maximum. Idempotent, so do it on every launch (a failed set is
     // returned, not silently launched past).
@@ -1492,14 +1497,14 @@ int attend_launch(const void* q_lat, const void* q_rot, const void* cache, const
         // unpaired path.
         const cudaError_t cfgp = cudaFuncSetAttribute(attn_pair_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kAttnSmemBytes);
         if (cfgp != cudaSuccess) return (int)cfgp;
-        const dim3 grid((rows + 1) / 2, NH / HT);
+        const dim3 grid((rows + 1) / 2, nh / HT);
         attn_pair_kernel<<<grid, TNTHR, kAttnSmemBytes, s>>>((const bf16*)q_lat, (const bf16*)q_rot, (const bf16*)cache,
-                                                              table, max_blocks, row_slot, row_pos, (bf16*)out, rows);
+                                                              table, max_blocks, row_slot, row_pos, (bf16*)out, rows, nh);
         return GB_CHECK_LAUNCH();
     }
-    const dim3 grid(rows, NH / (MT * HT));
+    const dim3 grid(rows, nh / (MT * HT));
     attn_kernel<<<grid, TNTHR, kAttnSmemBytes, s>>>((const bf16*)q_lat, (const bf16*)q_rot, (const bf16*)cache,
-                                                    table, max_blocks, row_slot, row_pos, (bf16*)out);
+                                                    table, max_blocks, row_slot, row_pos, (bf16*)out, nh);
     return GB_CHECK_LAUNCH();
 }
 
@@ -1513,7 +1518,8 @@ constexpr int64_t SPLIT_CNT_BYTES = 2 * SPLIT_WS_SLOTS * sizeof(int);
 constexpr int64_t SPLIT_WS_TOTAL_BYTES = SPLIT_WS_BYTES + SPLIT_CNT_BYTES;
 int attend_split_launch(const void* q_lat, const void* q_rot, const void* cache, const int* table, int max_blocks,
                         const int* row_slot, const int* row_pos, void* out, int rows, void* ws, size_t ws_bytes,
-                        cudaStream_t s) {
+                        int nh, cudaStream_t s) {
+    if (nh <= 0 || nh > kMaxHeads || nh % (MT * HT) != 0) return (int)cudaErrorInvalidValue;
     // the chunk grid spans every page of the table (the launch is graph-captured once and replayed as positions grow; a chunk past a row's
     // last key exits at once)
     const int max_chunks = (max_blocks * PAGE + SPLIT_KEYS - 1) / SPLIT_KEYS;
@@ -1529,11 +1535,11 @@ int attend_split_launch(const void* q_lat, const void* q_rot, const void* cache,
     const int per_pass = SPLIT_WS_SLOTS / max_chunks;  // >= 1
     for (int base = 0; base < rows; base += per_pass) {
         const int n = rows - base < per_pass ? rows - base : per_pass;
-        const dim3 grid(n, NH / (MT * HT), max_chunks);
+        const dim3 grid(n, nh / (MT * HT), max_chunks);
         attn_split_kernel<<<grid, TNTHR, kAttnSmemBytes, s>>>(
-            (const bf16*)q_lat + (int64_t)base * NH * DC, (const bf16*)q_rot + (int64_t)base * NH * DR, (const bf16*)cache, table,
+            (const bf16*)q_lat + (int64_t)base * nh * DC, (const bf16*)q_rot + (int64_t)base * nh * DR, (const bf16*)cache, table,
             max_blocks, row_slot + base, row_pos + base, part_o, part_ml, max_chunks,
-            (bf16*)out + (int64_t)base * NH * DC, split_cnt);
+            (bf16*)out + (int64_t)base * nh * DC, split_cnt, nh);
         const int rc = GB_CHECK_LAUNCH();
         if (rc) return rc;
     }
@@ -1544,7 +1550,8 @@ int attend_split_launch(const void* q_lat, const void* q_rot, const void* cache,
 // so the A/B bit test pins the fused kernel against it. Same operands and semantics as `attend_split_launch`.
 int attend_split_ref_launch(const void* q_lat, const void* q_rot, const void* cache, const int* table, int max_blocks,
                             const int* row_slot, const int* row_pos, void* out, int rows, void* ws, size_t ws_bytes,
-                            cudaStream_t s) {
+                            int nh, cudaStream_t s) {
+    if (nh <= 0 || nh > kMaxHeads || nh % (MT * HT) != 0) return (int)cudaErrorInvalidValue;
     const int max_chunks = (max_blocks * PAGE + SPLIT_KEYS - 1) / SPLIT_KEYS;
     if (max_chunks > SPLIT_WS_SLOTS || ws == nullptr || ws_bytes < (size_t)SPLIT_WS_TOTAL_BYTES) return (int)cudaErrorInvalidValue;
     const cudaError_t cfg = cudaFuncSetAttribute(attn_split_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kAttnSmemBytes);
@@ -1554,33 +1561,33 @@ int attend_split_ref_launch(const void* q_lat, const void* q_rot, const void* ca
     const int per_pass = SPLIT_WS_SLOTS / max_chunks;  // >= 1
     for (int base = 0; base < rows; base += per_pass) {
         const int n = rows - base < per_pass ? rows - base : per_pass;
-        const dim3 grid(n, NH / (MT * HT), max_chunks);
+        const dim3 grid(n, nh / (MT * HT), max_chunks);
         attn_split_kernel<<<grid, TNTHR, kAttnSmemBytes, s>>>(
-            (const bf16*)q_lat + (int64_t)base * NH * DC, (const bf16*)q_rot + (int64_t)base * NH * DR, (const bf16*)cache, table,
-            max_blocks, row_slot + base, row_pos + base, part_o, part_ml, max_chunks, nullptr, nullptr);
+            (const bf16*)q_lat + (int64_t)base * nh * DC, (const bf16*)q_rot + (int64_t)base * nh * DR, (const bf16*)cache, table,
+            max_blocks, row_slot + base, row_pos + base, part_o, part_ml, max_chunks, nullptr, nullptr, nh);
         const int rc = GB_CHECK_LAUNCH();
         if (rc) return rc;
-        attn_combine_kernel<<<dim3(n, NH), 128, 0, s>>>(part_o, part_ml, row_pos + base, (bf16*)out + (int64_t)base * NH * DC,
-                                                       max_chunks);
+        attn_combine_kernel<<<dim3(n, nh), 128, 0, s>>>(part_o, part_ml, row_pos + base, (bf16*)out + (int64_t)base * nh * DC,
+                                                       max_chunks, nh);
         const int rc2 = GB_CHECK_LAUNCH();
         if (rc2) return rc2;
     }
     return 0;
 }
 
-int expand_launch(const void* o_lat, const void* w_uvt, void* out, int rows, cudaStream_t s) {
-    const dim3 grid((rows + BM - 1) / BM, DN / BN, NH);
-    mma_kernel<DC, DN, false><<<grid, ATHR, 0, s>>>((const bf16*)o_lat, (int64_t)NH * DC, DC, (const bf16*)w_uvt,
-                                                     (bf16*)out, rows, nullptr, nullptr, nullptr, nullptr);
+int expand_launch(const void* o_lat, const void* w_uvt, void* out, int rows, int nh, cudaStream_t s) {
+    const dim3 grid((rows + BM - 1) / BM, DN / BN, nh);
+    mma_kernel<DC, DN, false><<<grid, ATHR, 0, s>>>((const bf16*)o_lat, (int64_t)nh * DC, DC, (const bf16*)w_uvt,
+                                                     (bf16*)out, rows, nullptr, nullptr, nullptr, nullptr, nh, 0);
     return GB_CHECK_LAUNCH();
 }
 
 int expand_gate_launch(const void* o_lat, const void* w_uvt, const void* x, const void* gproj, void* out,
-                       int rows, const void* dense_suh, void* dense_xh, cudaStream_t s) {
-    const dim3 grid((rows + BM - 1) / BM, DN / BN, NH);
-    mma_kernel<DC, DN, true><<<grid, ATHR, 0, s>>>((const bf16*)o_lat, (int64_t)NH * DC, DC, (const bf16*)w_uvt,
+                       int rows, const void* dense_suh, void* dense_xh, int nh, int hidden, cudaStream_t s) {
+    const dim3 grid((rows + BM - 1) / BM, DN / BN, nh);
+    mma_kernel<DC, DN, true><<<grid, ATHR, 0, s>>>((const bf16*)o_lat, (int64_t)nh * DC, DC, (const bf16*)w_uvt,
                                                    (bf16*)out, rows, (const bf16*)x, (const bf16*)gproj,
-                                                   (const half*)dense_suh, (half*)dense_xh);
+                                                   (const half*)dense_suh, (half*)dense_xh, nh, hidden);
     return GB_CHECK_LAUNCH();
 }
 
@@ -1594,10 +1601,11 @@ int expand_gate_launch(const void* o_lat, const void* w_uvt, const void* x, cons
 // q: bf16 [rows][q_row_stride >= 64*192] (head h at h*192, nope 0..127); w_uk: bf16 [64][128][512];
 // q_lat: bf16 [rows][64][512].
 GB_EXPORT int gb_ling_mla_absorb_tc(const void* q, int64_t q_row_stride, const void* w_uk, void* q_lat, int rows,
-                                    void* stream) {
-    if (rows < 0 || q_row_stride < (int64_t)NH * QK || (q_row_stride & 7)) return (int)cudaErrorInvalidValue;
+                                    int heads, void* stream) {
+    if (rows < 0 || heads <= 0 || heads > kMaxHeads || q_row_stride < (int64_t)heads * QK || (q_row_stride & 7))
+        return (int)cudaErrorInvalidValue;
     if (rows == 0) return 0;
-    return absorb_launch(q, q_row_stride, w_uk, q_lat, rows, gb_stream(stream));
+    return absorb_launch(q, q_row_stride, w_uk, q_lat, rows, heads, gb_stream(stream));
 }
 
 // The three pre-attention steps of a Gated-MLA layer in ONE launch (bf16 only): `kv_prep` (kv: bf16
@@ -1608,6 +1616,8 @@ GB_EXPORT int gb_ling_mla_absorb_tc(const void* q, int64_t q_row_stride, const v
 // operands: the absorb runs the exact mma_kernel<128, 512, false> body on grid (gm, 4, 64), the rope the
 // exact q_rope_kernel<bf16> body (y == 0 CTAs), kv_prep the exact kv_prep_kernel<bf16> body (z == 64 CTAs,
 // 128 threads each reproducing the 256-thread reduction).
+// The row tables (3-D M-RoPE, `row_cos` / `row_sin` f32 [rows][row_stride >= 32]) or both null for the 1-D table at each
+// row's position, as gb_mlag_kv_prep. A half-supplied pair is refused.
 GB_EXPORT int gb_ling_mla_prep_absorb_rope_tc(
     const void* q, int64_t q_row_stride,
     const void* kv, int kv_stride,
@@ -1615,21 +1625,24 @@ GB_EXPORT int gb_ling_mla_prep_absorb_rope_tc(
     const void* cos, const void* sin, int table_stride,
     const int* block_table, int max_blocks,
     const int* row_slot, const int* row_pos,
+    const void* row_cos, const void* row_sin, int row_stride,
     const void* w_uk,
     void* q_lat, void* cache, void* q_rot,
-    int rows, void* stream) {
-    if (rows < 0 || q_row_stride < (int64_t)NH * QK || (q_row_stride & 7) || kv_stride < 640 ||
+    int rows, int heads, void* stream) {
+    if (rows < 0 || heads <= 0 || heads > kMaxHeads || q_row_stride < (int64_t)heads * QK || (q_row_stride & 7) || kv_stride < 640 ||
         table_stride < 32 || max_blocks <= 0 || !q || !kv || !norm_w || !cos || !sin || !w_uk ||
         !block_table || !row_slot || !row_pos || !q_lat || !cache || !q_rot)
         return (int)cudaErrorInvalidValue;
+    if ((row_cos == nullptr) != (row_sin == nullptr) || (row_cos && row_stride < 32)) return (int)cudaErrorInvalidValue;
     if (rows == 0) return 0;
-    const dim3 grid((rows + BM - 1) / BM, DC / BN, NH + 1);
+    const dim3 grid((rows + BM - 1) / BM, DC / BN, heads + 1);
     prep_absorb_rope_kernel<<<grid, ATHR, 0, gb_stream(stream)>>>(
         (const bf16*)q, q_row_stride, QK, (const bf16*)w_uk, (bf16*)q_lat, rows,
         (const bf16*)kv, kv_stride, (const bf16*)norm_w,
         (const float*)cos, (const float*)sin, table_stride,
         block_table, max_blocks, row_slot, row_pos,
-        (bf16*)cache, (bf16*)q_rot);
+        (const float*)row_cos, (const float*)row_sin, row_stride,
+        (bf16*)cache, (bf16*)q_rot, heads);
     return GB_CHECK_LAUNCH();
 }
 
@@ -1639,10 +1652,11 @@ GB_EXPORT int gb_ling_mla_prep_absorb_rope_tc(
 // path: all rows share one sequence slot); 0 keeps one row x 32 heads per CTA.
 GB_EXPORT int gb_ling_mla_attend_tc(const void* q_lat, const void* q_rot, const void* cache,
                                     const int* block_table, int max_blocks, const int* row_slot,
-                                    const int* row_pos, void* out, int rows, int pair, void* stream) {
-    if (rows < 1 || max_blocks <= 0) return (int)cudaErrorInvalidValue;
+                                    const int* row_pos, void* out, int rows, int pair, int heads, void* stream) {
+    if (rows < 1 || max_blocks <= 0 || heads <= 0 || heads > kMaxHeads || heads % (MT * HT) != 0)
+        return (int)cudaErrorInvalidValue;
     return attend_launch(q_lat, q_rot, cache, block_table, max_blocks, row_slot, row_pos, out, rows, pair != 0,
-                         gb_stream(stream));
+                         heads, gb_stream(stream));
 }
 
 // The split-key decode attention (ids: ling-mla-attn-tc32-split1024-bf16-v1). Same operands and layouts as gb_ling_mla_attend_tc and the same
@@ -1653,10 +1667,11 @@ GB_EXPORT int gb_ling_mla_attend_tc(const void* q_lat, const void* q_rot, const 
 GB_EXPORT int gb_ling_mla_attend_split_tc(const void* q_lat, const void* q_rot, const void* cache,
                                           const int* block_table, int max_blocks, const int* row_slot,
                                           const int* row_pos, void* out, int rows, void* ws, size_t ws_bytes,
-                                          void* stream) {
-    if (rows < 1 || max_blocks <= 0) return (int)cudaErrorInvalidValue;
+                                          int heads, void* stream) {
+    if (rows < 1 || max_blocks <= 0 || heads <= 0 || heads > kMaxHeads || heads % (MT * HT) != 0)
+        return (int)cudaErrorInvalidValue;
     return attend_split_launch(q_lat, q_rot, cache, block_table, max_blocks, row_slot, row_pos, out, rows, ws, ws_bytes,
-                               gb_stream(stream));
+                               heads, gb_stream(stream));
 }
 
 // Test-only reference: the pre-fusion two-launch split+combine sequence (the A/B bit test pins the fused
@@ -1664,36 +1679,41 @@ GB_EXPORT int gb_ling_mla_attend_split_tc(const void* q_lat, const void* q_rot, 
 GB_EXPORT int gb_ling_mla_attend_split_ref_tc(const void* q_lat, const void* q_rot, const void* cache,
                                               const int* block_table, int max_blocks, const int* row_slot,
                                               const int* row_pos, void* out, int rows, void* ws, size_t ws_bytes,
-                                              void* stream) {
-    if (rows < 1 || max_blocks <= 0) return (int)cudaErrorInvalidValue;
+                                              int heads, void* stream) {
+    if (rows < 1 || max_blocks <= 0 || heads <= 0 || heads > kMaxHeads || heads % (MT * HT) != 0)
+        return (int)cudaErrorInvalidValue;
     return attend_split_ref_launch(q_lat, q_rot, cache, block_table, max_blocks, row_slot, row_pos, out, rows, ws, ws_bytes,
-                                   gb_stream(stream));
+                                   heads, gb_stream(stream));
 }
 GB_EXPORT size_t gb_ling_mla_split_ws_bytes() { return (size_t)SPLIT_WS_TOTAL_BYTES; }
 GB_EXPORT int gb_ling_mla_split_keys() { return SPLIT_KEYS; }
 GB_EXPORT int gb_ling_mla_split_ws_slots() { return SPLIT_WS_SLOTS; }
 
 // o_lat: bf16 [rows][64][512]; w_uvt: bf16 [64][512][128]; out: bf16 [rows][64*128].
-GB_EXPORT int gb_ling_mla_expand_tc(const void* o_lat, const void* w_uvt, void* out, int rows, void* stream) {
-    if (rows < 0) return (int)cudaErrorInvalidValue;
+GB_EXPORT int gb_ling_mla_expand_tc(const void* o_lat, const void* w_uvt, void* out, int rows, int heads, void* stream) {
+    if (rows < 0 || heads <= 0 || heads > kMaxHeads) return (int)cudaErrorInvalidValue;
     if (rows == 0) return 0;
-    return expand_launch(o_lat, w_uvt, out, rows, gb_stream(stream));
+    return expand_launch(o_lat, w_uvt, out, rows, heads, gb_stream(stream));
 }
 
 // The expand fused with the head-wise sigmoid output gate: out[r][h*128+n] =
-// (sum_c o_lat[r][h][c] * W_UV[h][c][n]) * sigmoid(x[r] . g_proj[h]). x: bf16 [rows][4096] (the layer input);
-// g_proj: bf16 [64][4096]. Replaces expand + gate_apply of the scalar path in one launch. `dense_suh` (fp16
-// [8192]) and `dense_xh` (fp16 [rows][8192]), when both given (decode rows <= 8 and the P2 prefill chunks),
-// additionally fuse the dense projection's input rotation into the epilogue: each CTA rotates its own head's rows
-// with the exact `ling_rot_in_kernel` math into `dense_xh[(r * 64 + h) * 128 + ...]`, so the dense linear can skip
-// its `rot_in` launch (bit-identical per element to the separate `gb_exl3_rotate_in` on the gated output).
+// (sum_c o_lat[r][h][c] * W_UV[h][c][n]) * sigmoid(x[r] . g_proj[h]). x: bf16 [rows][hidden] (the layer input,
+// 4096 for Ling-3.1 and 2560 for Ling-3.2-Air); g_proj: bf16 [heads][hidden]. Replaces expand + gate_apply of the
+// scalar path in one launch. `dense_suh` (fp16 [2 * hidden]) and `dense_xh` (fp16 [rows][2 * hidden]), when both
+// given (decode rows <= 8 and the P2 prefill chunks), additionally fuse the dense projection's input rotation into
+// the epilogue: each CTA rotates its own head's rows with the exact `ling_rot_in_kernel` math into
+// `dense_xh[(r * heads + h) * 128 + ...]`, so the dense linear can skip its `rot_in` launch (bit-identical per
+// element to the separate `gb_exl3_rotate_in` on the gated output).
 GB_EXPORT int gb_ling_mla_expand_gate_tc(const void* o_lat, const void* w_uvt, const void* x, const void* gproj,
-                                         void* out, int rows, const void* dense_suh, void* dense_xh,
-                                         void* stream) {
-    if (rows < 0) return (int)cudaErrorInvalidValue;
+                                         void* out, int rows, const void* dense_suh, void* dense_xh, int heads,
+                                         int hidden, void* stream) {
+    // `hidden` must be a multiple of 64: the gate loop walks the row in 64-column steps of 4-wide (`float4`) loads, so a
+    // narrower tail would read past the row. It is refused here as well as at config parse (`config.rs`).
+    if (rows < 0 || heads <= 0 || heads > kMaxHeads || hidden <= 0 || (hidden & 63) != 0)
+        return (int)cudaErrorInvalidValue;
     if (rows == 0) return 0;
     if ((dense_suh == nullptr) != (dense_xh == nullptr)) return (int)cudaErrorInvalidValue;
-    return expand_gate_launch(o_lat, w_uvt, x, gproj, out, rows, dense_suh, dense_xh, gb_stream(stream));
+    return expand_gate_launch(o_lat, w_uvt, x, gproj, out, rows, dense_suh, dense_xh, heads, hidden, gb_stream(stream));
 }
 
 // ================================================================ MTP draft projection (eh_proj) over many rows

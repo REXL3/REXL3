@@ -753,6 +753,7 @@ struct GateUpArgs {
     int ne;           // routed expert count (the shared expert is entry ne)
     float routed_limit, shared_limit;  // SwiGLU clamps (<= 0: no clamp)
 };
+template <bool POST_SILU>
 __global__ void __launch_bounds__(WARPS * 32, 4) ling_gate_up_kernel(GateUpArgs a) {
     extern __shared__ __align__(16) half smem_x[];
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -854,11 +855,21 @@ __global__ void __launch_bounds__(WARPS * 32, 4) ling_gate_up_kernel(GateUpArgs 
         for (int i = 0; i < 4; ++i) {
             float gv = vg[i] * RS128 * sg[i];
             float uv = vu[i] * RS128 * sv[i];
-            if (limit > 0.0f) {
-                gv = fminf(gv, limit);
-                uv = fmaxf(-limit, fminf(uv, limit));
+            if constexpr (!POST_SILU) {
+                if (limit > 0.0f) {
+                    gv = fminf(gv, limit);
+                    uv = fmaxf(-limit, fminf(uv, limit));
+                }
+                act[i] = gv / (1.f + __expf(-gv)) * uv * sd[i];
+            } else {
+                // Ling-3.2 (BailingMoeV3MLP): gate = min(silu(gate), L), up = clamp(up, -L, L), out = gate * up
+                float sl = gv / (1.f + __expf(-gv));
+                if (limit > 0.0f) {
+                    sl = fminf(sl, limit);
+                    uv = fmaxf(-limit, fminf(uv, limit));
+                }
+                act[i] = sl * uv * sd[i];
             }
-            act[i] = gv / (1.f + __expf(-gv)) * uv * sd[i];
         }
         had128(act, lane);
 #pragma unroll
@@ -1140,7 +1151,7 @@ GB_EXPORT int gb_ling_fmoe_forward(const void* x, const void* logits, int logits
                                    const uint64_t* uSv, const uint64_t* dT, const uint64_t* dSu, const uint64_t* dSv,
                                    const int* ktab, void* out, int T, int NE, int top_k, int H, int I, int KC,
                                    int max_tokens, void* ws, void* stream, const float* expert_bias, int n_group,
-                                   int topk_group, float routed_limit, float shared_limit, float routed_scaling) {
+                                   int topk_group, float routed_limit, float shared_limit, float routed_scaling, int post_silu) {
     if (T < 1 || T > 64 || T > max_tokens || NE > 512 || top_k > 16 || H % 128 || I % 128 || KC < 1 ||
         (H / 128) % KC)
         return (int)cudaErrorInvalidValue;
@@ -1181,7 +1192,10 @@ GB_EXPORT int gb_ling_fmoe_forward(const void* x, const void* logits, int logits
     // (w.cnt) are self-resetting: the warp that finishes the last (group, block) job rewrites its slot to 0, so no
     // zero fills are needed between calls — the workspace contract stays "zeroed once at allocation" (bailing_moe_v3
     // does via DevBuf::zeroed).
-    ling_gate_up_kernel<<<(jobs_a + WARPS - 1) / WARPS, WARPS * 32, smem_a, st>>>(ga);
+    if (post_silu)
+        ling_gate_up_kernel<true><<<(jobs_a + WARPS - 1) / WARPS, WARPS * 32, smem_a, st>>>(ga);
+    else
+        ling_gate_up_kernel<false><<<(jobs_a + WARPS - 1) / WARPS, WARPS * 32, smem_a, st>>>(ga);
     rc = GB_CHECK_LAUNCH();
     if (rc) return rc;
 
@@ -1209,7 +1223,7 @@ GB_EXPORT int gb_ling_fmoe_forward_with_router(const void* x, const void* router
                                                void* out, int T, int NE, int top_k, int H, int I, int KC,
                                                int max_tokens, void* ws, void* stream, const float* expert_bias,
                                                int n_group, int topk_group, float routed_limit, float shared_limit,
-                                               float routed_scaling,
+                                               float routed_scaling, int post_silu,
                                                const void* hidden, const float* norm_w, void* norm_out, float eps,
                                                const void* suh_p0, void* xh_p0, const void* suh_p1, void* xh_p1,
                                                const void* suh_p2, void* xh_p2) {
@@ -1246,7 +1260,10 @@ GB_EXPORT int gb_ling_fmoe_forward_with_router(const void* x, const void* router
     const int jobs_a = E * 2 * (I / 128) * KC;
     const size_t smem_a = (size_t)WARPS * GT * ((H / 128 / KC) * 128 + 8) * sizeof(half);
     if (smem_a > 48 * 1024) return (int)cudaErrorInvalidValue;
-    ling_gate_up_kernel<<<(jobs_a + WARPS - 1) / WARPS, WARPS * 32, smem_a, st>>>(ga);
+    if (post_silu)
+        ling_gate_up_kernel<true><<<(jobs_a + WARPS - 1) / WARPS, WARPS * 32, smem_a, st>>>(ga);
+    else
+        ling_gate_up_kernel<false><<<(jobs_a + WARPS - 1) / WARPS, WARPS * 32, smem_a, st>>>(ga);
     rc = GB_CHECK_LAUNCH();
     if (rc) return rc;
 
@@ -1607,6 +1624,7 @@ struct PGateUp {
 
 // Block = (tile, 128-column block). Warps 0-3: gate, 4-7: up, 32 columns each. The tile's pre-rotated rows are staged in
 // 64-wide k chunks, double buffered with async copies, while every warp runs its columns over the previous chunk.
+template <bool POST_SILU>
 __global__ void __launch_bounds__(PW * 32, 2) ling_p_gate_up_kernel(PGateUp a) {
     extern __shared__ __align__(16) unsigned char p_smem[];
     const int cb = blockIdx.x, tile = blockIdx.y;
@@ -1701,11 +1719,21 @@ __global__ void __launch_bounds__(PW * 32, 2) ling_p_gate_up_kernel(PGateUp a) {
             for (int i = 0; i < 4; ++i) {
                 float gv = vg[i] * RS128 * sg[i];
                 float uv = vu[i] * RS128 * sv[i];
-                if (limit > 0.0f) {
-                    gv = fminf(gv, limit);
-                    uv = fmaxf(-limit, fminf(uv, limit));
+                if constexpr (!POST_SILU) {
+                    if (limit > 0.0f) {
+                        gv = fminf(gv, limit);
+                        uv = fmaxf(-limit, fminf(uv, limit));
+                    }
+                    act[i] = gv / (1.f + __expf(-gv)) * uv * sd[i];
+                } else {
+                    // Ling-3.2 (BailingMoeV3MLP): gate = min(silu(gate), L), up = clamp(up, -L, L), out = gate * up
+                    float sl = gv / (1.f + __expf(-gv));
+                    if (limit > 0.0f) {
+                        sl = fminf(sl, limit);
+                        uv = fmaxf(-limit, fminf(uv, limit));
+                    }
+                    act[i] = sl * uv * sd[i];
                 }
-                act[i] = gv / (1.f + __expf(-gv)) * uv * sd[i];
             }
             had128(act, lane);
 #pragma unroll
@@ -2366,7 +2394,7 @@ GB_EXPORT int gb_ling_fmoep_forward_with_epilogue(
     const uint64_t* uSv, const uint64_t* dT, const uint64_t* dSu, const uint64_t* dSv,
     const int* ktab, void* out, int T, int NE, int top_k, int H, int I, int max_tokens,
     void* ws, void* stream, const float* expert_bias, int n_group, int topk_group,
-    float routed_limit, float shared_limit, float routed_scaling,
+    float routed_limit, float shared_limit, float routed_scaling, int post_silu,
     const void* hidden, const float* norm_w, void* norm_out, float eps,
     const void* next_suh, void* next_xh) {
     // NE <= 512: both route kernels score 16 experts a lane (512 a warp), the grouped one 8 groups of 64
@@ -2389,8 +2417,10 @@ GB_EXPORT int gb_ling_fmoep_forward_with_epilogue(
     const size_t smem_gu = smem_gu_s > smem_gu_e ? smem_gu_s : smem_gu_e;  // double-buffered staging, epilogue half
     const size_t smem_d = (size_t)2 * PT * PKS * 2, smem_d2 = (size_t)(PT / 2) * DOS * 4;  // staging, epilogue half
     const size_t smem_dn = smem_d > smem_d2 ? smem_d : smem_d2;
-    static const cudaError_t c1 = cudaFuncSetAttribute(ling_p_gate_up_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem_gu);
-    if (c1 != cudaSuccess) return (int)c1;
+    static const cudaError_t c1a = cudaFuncSetAttribute(ling_p_gate_up_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem_gu);
+    if (c1a != cudaSuccess) return (int)c1a;
+    static const cudaError_t c1b = cudaFuncSetAttribute(ling_p_gate_up_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem_gu);
+    if (c1b != cudaSuccess) return (int)c1b;
     static const cudaError_t c2 = cudaFuncSetAttribute(ling_p_down_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem_dn);
     if (c2 != cudaSuccess) return (int)c2;
 
@@ -2425,7 +2455,10 @@ GB_EXPORT int gb_ling_fmoep_forward_with_epilogue(
     ling_p_rotate_kernel<<<(unsigned)E, 256, 0, st>>>((const __nv_bfloat16*)x, w.s_tok, w.s_exp, gSu, uSu, w.xr, E, H);
     if ((rc = GB_CHECK_LAUNCH())) return rc;
     PGateUp ga{w.xr, w.hdr, w.t_exp, w.t_p0, w.t_n, gT, gSv, uT, uSv, dSu, ktab, w.xd, H, I, NE, routed_limit, shared_limit};
-    ling_p_gate_up_kernel<<<dim3((unsigned)(I / 128), (unsigned)mt), PW * 32, smem_gu, st>>>(ga);
+    if (post_silu)
+        ling_p_gate_up_kernel<true><<<dim3((unsigned)(I / 128), (unsigned)mt), PW * 32, smem_gu, st>>>(ga);
+    else
+        ling_p_gate_up_kernel<false><<<dim3((unsigned)(I / 128), (unsigned)mt), PW * 32, smem_gu, st>>>(ga);
     if ((rc = GB_CHECK_LAUNCH())) return rc;
     PDown da{w.xd, w.hdr, w.t_exp, w.t_p0, w.t_n, dT, dSv, ktab, w.y, H, I};
     ling_p_down_kernel<<<dim3((unsigned)(H / 256), (unsigned)mt), PW * 32, smem_dn, st>>>(da);

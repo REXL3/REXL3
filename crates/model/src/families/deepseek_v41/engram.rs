@@ -21,8 +21,9 @@
 //! * [`OFFSETS`] — where each of those 24 ranges starts, i.e. the running cumulative sum of the primes. Not a second
 //!   thing to keep in sync: `the_primes_and_offsets_tile_both_tables_exactly` proves it.
 //! * [`MULTIPLIERS`] — four odd per-(layer, look-back) constants, `2 * rng.integers(0, bound) + 1` from
-//!   `numpy.random.default_rng(10007 * layer_id)`, with `bound = (i64::MAX / 129_280) / 2 = 35_672_076_256_399`. Odd and
-//!   bounded so that `compressed_id * multiplier` cannot overflow `i64`.
+//!   `numpy.random.default_rng(10007 * layer_id)`, with `bound = (i64::MAX / 99_092) / 2 = 46_539_438_283_891`. The
+//!   divisor is the *compressed* vocabulary, not the tokenizer's 129,280. Odd and bounded so that
+//!   `compressed_id * multiplier` cannot overflow `i64`.
 //!
 //! The hash itself ([`NgramHash`]) is a rolling XOR of the multiplied compressed ids over look-backs `0..=i`, reduced
 //! modulo the `(order, head)` prime and shifted by its offset:
@@ -85,8 +86,11 @@ pub const TOKEN_MAP_LEN: usize = 129_280;
 /// Size of the compressed vocabulary — the codomain of [`TokenMap`], and the number every multiplier derives from.
 pub const COMPRESSED_VOCAB: usize = 99_092;
 
-/// `(i64::MAX / 129_280) / 2`, the exclusive bound the multipliers are drawn below before being doubled and made odd.
-pub const MULTIPLIER_BOUND: i64 = 35_672_076_256_399;
+/// `(i64::MAX / 99_092) / 2`, the exclusive bound the multipliers are drawn below before being doubled and made odd.
+///
+/// The divisor is [`COMPRESSED_VOCAB`], the size of the id space the n-grams are hashed over, and not [`TOKEN_MAP_LEN`]:
+/// the reference passes the compressed vocabulary size to its multiplier draw.
+pub const MULTIPLIER_BOUND: i64 = 46_539_438_283_891;
 
 /// The row count of each engram table, parallel to `engram_layer_ids = [1, 14]`.
 pub const TABLE_ROWS: [usize; 2] = [384_006_168, 384_016_682];
@@ -112,9 +116,17 @@ pub const SHARDS_ENV: &str = "REXL3_DSV41_ENGRAM_SHARDS";
 ///
 /// `numpy.random.default_rng(10007 * layer_id).integers(0, MULTIPLIER_BOUND, 4, int64) * 2 + 1`. Layer 1 is the first
 /// row, layer 14 the second — indexed by position in `engram_layer_ids`, not by layer id.
+///
+/// Regenerated with numpy 1.26:
+///
+/// ```text
+/// import numpy as np
+/// bound = (np.iinfo(np.int64).max // 99_092) // 2          # 46_539_438_283_891 == MULTIPLIER_BOUND
+/// [np.random.default_rng(10007 * l).integers(0, bound, size=(4,), dtype=np.int64) * 2 + 1 for l in (1, 14)]
+/// ```
 pub const MULTIPLIERS: [[i64; MAX_NGRAM]; 2] = [
-    [58_737_837_727_525, 3_709_723_095_905, 27_562_777_300_965, 56_710_653_182_447],
-    [51_904_348_776_103, 39_482_587_155_911, 23_700_944_747_927, 63_326_921_340_579],
+    [76_632_096_046_245, 4_839_876_093_313, 35_959_672_319_349, 73_987_337_458_391],
+    [67_716_810_739_261, 51_510_806_800_915, 30_921_347_202_721, 82_619_226_485_591],
 ];
 
 /// Bucket modulus per `(layer, order, head)`, `[layer][order - 2][head]`: 48 distinct primes above 15_999_999, drawn in
@@ -368,6 +380,10 @@ pub struct MmapTable {
     scale: Mapping,
     rows: usize,
     cols: usize,
+    /// Where the two shards live, kept so the asynchronous reader ([`ShardReader`]) can open them itself: an
+    /// `O_DIRECT` read needs the *file* and the tensor's absolute offset in it, not the mapping.
+    embed_src: (PathBuf, u64),
+    scale_src: (PathBuf, u64),
 }
 
 impl MmapTable {
@@ -409,7 +425,14 @@ impl MmapTable {
         let want_scale = desc.rows.checked_mul(cols / FP8_TILE).ok_or("table size overflow")?;
         let embed_map = Mapping::open(&embed.path, embed.offset, want_embed)?;
         let scale_map = Mapping::open(&scale.path, scale.offset, want_scale)?;
-        Ok(Self { embed: embed_map, scale: scale_map, rows: desc.rows, cols })
+        Ok(Self {
+            embed: embed_map,
+            scale: scale_map,
+            rows: desc.rows,
+            cols,
+            embed_src: (embed.path.clone(), embed.offset),
+            scale_src: (scale.path.clone(), scale.offset),
+        })
     }
 
     pub fn rows(&self) -> usize {
@@ -503,6 +526,308 @@ impl std::fmt::Debug for MmapTable {
         // the mappings themselves are addresses; what a reader wants to see is the geometry
         f.debug_struct("MmapTable").field("rows", &self.rows).field("cols", &self.cols).finish_non_exhaustive()
     }
+}
+
+// --------------------------------------------------------------------------------------- page-cache-free row reads
+
+/// The device block size an unaligned read is rounded up to, and the unit an `O_DIRECT` buffer must be aligned to.
+pub const IO_BLOCK: usize = 4096;
+
+/// Worker threads one prefetch's row set is split across: the queue depth of the read pool. A synchronous
+/// `mmap` page fault is queue depth 1 per thread; 24 workers put 24 reads in flight per table on NVMe that does
+/// 1 M+ IOPS at QD64, so the pool is fed wider than the faulting gather ever was.
+pub const PREFETCH_WORKERS: usize = 24;
+
+/// A stack page-aligned bounce buffer. `O_DIRECT` rejects any read whose address or length is not a multiple of
+/// the block size, and a 264-byte row sits at an arbitrary offset inside a shard, so every read goes through one
+/// of these: the aligned window around the row is read into it and the row itself copied out.
+#[repr(C, align(4096))]
+pub(crate) struct Bounce<const N: usize>([u8; N]);
+
+impl<const N: usize> Bounce<N> {
+    const fn zeroed() -> Self {
+        Self([0u8; N])
+    }
+}
+
+/// The longest aligned window one row can touch: the row starts at up to `block - 1` bytes into a page, so a
+/// `block`-byte read needs two blocks at worst. A 256-byte row never straddles under this rounding.
+const BOUNCE_BYTES: usize = 2 * IO_BLOCK;
+
+/// Read `len` bytes at absolute file offset `abs` into `dst`, through the page-aligned window `buf`, with
+/// `read_exact_at` — partial reads retried, a short file an error.
+///
+/// `O_DIRECT` wants both the address and the length aligned, so the read covers the pages the row sits in and the row
+/// is copied out of the middle. A row near the end of a shard cannot be reached that way: the last page of a file is
+/// not a whole block, so those bytes (and only those) come from the plain handle, unaligned and buffered.
+fn aligned_read_exact(
+    direct: &std::fs::File,
+    plain: &std::fs::File,
+    abs: u64,
+    len: usize,
+    file_len: u64,
+    buf: &mut [u8],
+    dst: &mut [u8],
+) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    debug_assert_eq!(buf.as_ptr() as usize % IO_BLOCK, 0, "a bounce buffer must be page aligned");
+    let start = abs & !(IO_BLOCK as u64 - 1);
+    let delta = (abs - start) as usize;
+    let n = (delta + len).div_ceil(IO_BLOCK) * IO_BLOCK;
+    // the tail of a shard is not a whole block: an aligned read there would run past EOF
+    if start + n as u64 > file_len {
+        return plain.read_exact_at(dst, abs);
+    }
+    assert!(n <= buf.len(), "an aligned read of {len} bytes at delta {delta} needs {n}, the buffer holds {}", buf.len());
+    direct.read_exact_at(&mut buf[..n], start)?;
+    dst.copy_from_slice(&buf[delta..delta + len]);
+    Ok(())
+}
+
+/// One tensor inside a shard, opened twice: the cache-bypassing handle every read normally takes, and a plain one for
+/// the block the end of the file cuts short.
+struct Half {
+    direct: std::fs::File,
+    plain: std::fs::File,
+    /// The tensor's absolute offset in the shard, and its row width in bytes.
+    base: u64,
+    width: usize,
+    /// The shard's size, so a read that would run past it takes the plain handle.
+    file_len: u64,
+}
+
+impl Half {
+    /// Read the `width` bytes of a row that start `abs_off` bytes into the tensor.
+    fn read(&self, abs_off: u64, buf: &mut [u8], dst: &mut [u8]) -> std::io::Result<()> {
+        aligned_read_exact(&self.direct, &self.plain, self.base + abs_off, self.width, self.file_len, buf, dst)
+    }
+}
+
+/// The two shard files of a table, opened so that reads **never enter the OS page cache**.
+///
+/// The gather is 264 random bytes out of 91.5 GiB, so through the `mmap` every read drags a whole 4 KiB page into
+/// the page cache, where it stays until the kernel reclaims it. On a unified-memory box that is memory the
+/// weights wanted: it is the mechanism that killed the earlier `MADV_WILLNEED` prefetch under low free RAM. A
+/// bounce buffer is the same 4 KiB of traffic with a footprint of a few kilobytes per worker, which is why this
+/// path is used for prefill regardless of how much host memory is free.
+///
+/// `O_DIRECT` on Linux and `F_NOCACHE` on macOS; where neither applies (or the open refuses the flag, e.g. an
+/// overlay or tmpfs shard) it degrades to a plain `pread` — same bytes, page cache back in play.
+pub struct ShardReader {
+    embed: Half,
+    scale: Half,
+    cols: usize,
+    /// The table's row count, so a one-shot read can refuse an index past the tensor.
+    rows: usize,
+    /// Whether the cache-bypass flag actually took on both files.
+    uncached: bool,
+}
+
+impl ShardReader {
+    /// Open both shards of `table` for direct reads. The geometry (row width, absolute tensor offsets) comes from
+    /// the mapping the table already validated, so a reader can never read outside the tensor.
+    pub fn open(table: &MmapTable) -> Result<Self, String> {
+        let (mut embed, e_uncached) = open_half(&table.embed_src)?;
+        let (mut scale, s_uncached) = open_half(&table.scale_src)?;
+        embed.width = table.cols;
+        scale.width = table.cols / FP8_TILE;
+        Ok(Self { embed, scale, cols: table.cols, rows: table.rows, uncached: e_uncached && s_uncached })
+    }
+
+    /// Whether the reads bypass the page cache (`O_DIRECT` / `F_NOCACHE` took).
+    pub fn uncached(&self) -> bool {
+        self.uncached
+    }
+
+    /// Read the raw bytes of one row — `cols` fp8 weights then `cols / 32` scales — into `dst`.
+    ///
+    /// `dst` is `[fp8; cols] ++ [scale; cols / 32]`, i.e. the [`MmapTable::ROW_BYTES`] record in the same order as
+    /// [`MmapTable::row`]. Both halves take their own aligned window: they are separate tensors, at unrelated
+    /// offsets in the shard.
+    pub(crate) fn read_row(
+        &self,
+        idx: usize,
+        ebuf: &mut Bounce<BOUNCE_BYTES>,
+        sbuf: &mut Bounce<IO_BLOCK>,
+        dst: &mut [u8],
+    ) -> std::io::Result<()> {
+        let s = self.cols / FP8_TILE;
+        let (e_dst, k_dst) = dst.split_at_mut(self.cols);
+        self.embed.read((idx * self.cols) as u64, &mut ebuf.0[..BOUNCE_BYTES], e_dst)?;
+        self.scale.read((idx * s) as u64, &mut sbuf.0[..IO_BLOCK], k_dst)
+    }
+
+    /// Read one row's [`MmapTable::ROW_BYTES`] record — `cols` fp8 weights then `cols / 32` scales — into `dst`,
+    /// allocating this call's bounce buffers.
+    ///
+    /// The same bytes [`MmapTable::row`] returns through the mapping, read through the cache-bypassing handles: one
+    /// row at a time, so this is for a diagnostic or a test rather than a gather (the chunk prefetch stages a whole
+    /// chunk through [`read_rows_into`], which reuses one pair of buffers per worker).
+    pub fn read_row_bytes(&self, idx: usize, dst: &mut [u8]) -> std::io::Result<()> {
+        let per = MmapTable::ROW_BYTES;
+        if idx >= self.rows || dst.len() != per {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("row {idx} of {} needs a {per}-byte record, the buffer holds {}", self.rows, dst.len()),
+            ));
+        }
+        let mut ebuf = Bounce::<BOUNCE_BYTES>::zeroed();
+        let mut sbuf = Bounce::<IO_BLOCK>::zeroed();
+        self.read_row(idx, &mut ebuf, &mut sbuf, dst)
+    }
+}
+
+/// Open one tensor's shard for cache-bypassing reads, plus the plain handle the shard's last partial block needs.
+fn open_half(src: &(PathBuf, u64)) -> Result<(Half, bool), String> {
+    let (path, base) = src;
+    let plain = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let file_len = plain.metadata().map_err(|e| format!("{}: {e}", path.display()))?.len();
+    // an unopenable shard is a hard error; the flag refusing is not
+    let (direct, took) = open_uncached(path)?;
+    let half = Half { direct, plain, base: *base, width: 0, file_len };
+    Ok((half, took))
+}
+
+/// A file opened with the no-page-cache flag, and whether the flag took.
+fn open_uncached(path: &Path) -> Result<(std::fs::File, bool), String> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::FromRawFd;
+        let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
+        // SAFETY: a NUL-terminated path and a const flag word; the fd is checked before it becomes a File.
+        let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECT | libc::O_CLOEXEC) };
+        if fd >= 0 {
+            // SAFETY: fd is a fresh, owned descriptor open for reading.
+            return Ok((unsafe { std::fs::File::from_raw_fd(fd) }, true));
+        }
+        let f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        return Ok((f, false));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        let f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        // SAFETY: fcntl on a live descriptor we own; F_NOCACHE takes an int argument.
+        let took = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_NOCACHE, 1) } == 0;
+        return Ok((f, took));
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok((f, false))
+    }
+}
+
+/// A chunk's read plan, filled: the **distinct** row indices of a whole chunk's gathers, sorted, each with its
+/// 264-byte record at the same offset in `bytes`.
+///
+/// Deduplicating here is what makes the prefetch affordable: a 4-gram that repeats across a 2048-row chunk is one
+/// read instead of fifty, and the sliding window means a chunk touches far fewer distinct rows than
+/// `rows * 24`. The bytes are owned host memory, never the page cache, so an abandoned prefetch costs only its
+/// own allocation.
+pub struct Staged {
+    distinct: Vec<usize>,
+    bytes: Vec<u8>,
+    /// Rows whose read failed (`ENOENT` on a shard replaced under us, a short file): the gather reads those
+    /// through the mapping instead, so a failed prefetch costs latency and never a bit.
+    failed: Vec<usize>,
+}
+
+impl Staged {
+    /// The distinct indices, ascending.
+    pub fn distinct(&self) -> &[usize] {
+        &self.distinct
+    }
+
+    /// The row record of `distinct[q]` (`cols` fp8 then `cols / 32` scales).
+    fn row(&self, q: usize) -> &[u8] {
+        let per = MmapTable::ROW_BYTES;
+        &self.bytes[q * per..(q + 1) * per]
+    }
+
+    /// The staged record for row `idx`, if this chunk read it and the read succeeded.
+    fn get(&self, idx: usize) -> Option<&[u8]> {
+        let q = self.distinct.binary_search(&idx).ok()?;
+        if self.failed.binary_search(&idx).is_ok() {
+            return None;
+        }
+        Some(self.row(q))
+    }
+
+    /// Whether any row of this chunk failed to read (the gather then mixes staged bytes with mapped ones).
+    pub fn failed_reads(&self) -> usize {
+        self.failed.len()
+    }
+}
+
+/// One chunk's in-flight prefetch: the plan plus the thread filling it.
+///
+/// The join is deferred to the layer's `Op::Engram`, by which time the GPU has run L0 + L1-attn (for layer 1) or
+/// L2..L13 (for layer 14) — the gather's wall time is spent behind kernels rather than in front of them.
+pub struct Prefetch {
+    distinct: Vec<usize>,
+    filled: Option<std::thread::JoinHandle<(Vec<u8>, Vec<usize>)>>,
+}
+
+impl Prefetch {
+    /// Block until the pool is done and take the bytes. Idempotent.
+    fn finish(&mut self) -> Option<Staged> {
+        let h = self.filled.take()?;
+        let (bytes, failed) = h.join().ok()?;
+        Some(Staged { distinct: std::mem::take(&mut self.distinct), bytes, failed })
+    }
+}
+
+impl Drop for Prefetch {
+    fn drop(&mut self) {
+        // An abandoned prefetch (a chunk that errored, or a slot reset) is still finishing its reads: joining here
+        // would put that latency on whatever path dropped it, and the thread frees its own buffers when it ends.
+        let _ = self.filled.take();
+    }
+}
+
+/// Read `distinct.len()` row records of `cols` bytes into one contiguous buffer across [`PREFETCH_WORKERS`]
+/// threads, each with its own aligned bounce buffers. A failed read zeroes its record and marks the index in
+/// `failed`, which the gather then re-reads through the mapping: a prefetch can lose time, never a byte.
+fn read_rows_into(reader: &ShardReader, distinct: &[usize], out: &mut [u8], cols: usize, failed: &mut [usize]) {
+    let per = MmapTable::ROW_BYTES;
+    debug_assert_eq!(cols, reader.cols);
+    let workers = PREFETCH_WORKERS.min(distinct.len()).max(1);
+    let chunk = distinct.len().div_ceil(workers).max(1);
+    let (idx_chunks, out_chunks, failed_chunks): (Vec<_>, Vec<_>, Vec<_>) =
+        (distinct.chunks(chunk).collect(), out.chunks_mut(chunk * per).collect(), failed.chunks_mut(chunk).collect());
+    std::thread::scope(|s| {
+        for ((idxs, outs), fails) in idx_chunks.into_iter().zip(out_chunks).zip(failed_chunks) {
+            s.spawn(move || {
+                let mut ebuf = Bounce::<BOUNCE_BYTES>::zeroed();
+                let mut sbuf = Bounce::<IO_BLOCK>::zeroed();
+                for ((&idx, dst), slot) in idxs.iter().zip(outs.chunks_mut(per)).zip(fails.iter_mut()) {
+                    if reader.read_row(idx, &mut ebuf, &mut sbuf, dst).is_err() {
+                        dst.fill(0);
+                        // a zeroed record is indistinguishable from a real one, so remember the row and let the
+                        // gather read it through the mapping instead
+                        *slot = idx;
+                    }
+                }
+            });
+        }
+    });
+}
+
+/// Fill `distinct`'s rows into `out` on a worker thread, returning the buffer and the rows that failed through the
+/// join handle.
+fn spawn_row_read(
+    reader: std::sync::Arc<ShardReader>,
+    distinct: Vec<usize>,
+    cols: usize,
+) -> std::thread::JoinHandle<(Vec<u8>, Vec<usize>)> {
+    std::thread::spawn(move || {
+        let mut out = vec![0u8; distinct.len() * MmapTable::ROW_BYTES];
+        let mut failed = vec![usize::MAX; distinct.len()];
+        read_rows_into(&reader, &distinct, &mut out, cols, &mut failed);
+        failed.retain(|&i| i != usize::MAX);
+        (out, failed)
+    })
 }
 
 // ---------------------------------------------------------------------------------------------------- the token map
@@ -1109,6 +1434,131 @@ fn cache_put(cache: &mut [(usize, [u16; 256])], idx: usize, val: [u16; 256]) {
     cache[base & mask] = (idx, val);
 }
 
+/// The row ids a chunk's gather will ask for, without touching a ring: `segments` replayed over a **copy** of `slots`,
+/// so the planning sees exactly the n-gram windows the gather will, in the same order, and leaves the real rings alone.
+///
+/// Sorted and deduplicated: this is the list the read pool is given, and it is what "intra-chunk dedup" means — one
+/// read per distinct row, regardless of how many positions name it.
+fn plan_chunk_rows(
+    hash: &NgramHash,
+    map: &TokenMap,
+    layer_slot: usize,
+    slots: &[Slot],
+    segments: &[(usize, &[i32])],
+    max_rows: usize,
+) -> Vec<usize> {
+    let mut sim_slots = slots.to_vec();
+    let mut rows_out: Vec<usize> = Vec::new();
+    for &(slot, toks) in segments {
+        let Some(mut sim) = sim_slots.get(slot).cloned() else { continue };
+        for &t in toks {
+            // a token the map refuses is the gather's own error to report, later, unchanged
+            let Ok(cid) = map.get(t as u32) else { continue };
+            sim.push(i64::from(cid));
+            let Ok(rows) = hash.rows_for(layer_slot, &sim.window(MAX_NGRAM)) else { continue };
+            rows_out.extend(rows.iter().copied().filter(|&idx| idx < max_rows));
+        }
+        if let Some(s) = sim_slots.get_mut(slot) {
+            *s = sim;
+        }
+    }
+    rows_out.sort_unstable();
+    rows_out.dedup();
+    rows_out
+}
+
+/// The gather's I/O and scatter, in one place: dedupe the misses, materialise each distinct row **once** (from the
+/// chunk's staged `O_DIRECT` records when they are there, else straight out of the mapping), then scatter every
+/// dequantised row to all the positions that name it.
+///
+/// This is bit-for-bit the original gather: `dequant_row_256_to_bf16` on the same 264 bytes, rounded once to bf16,
+/// `[pos * 256]` in gather order. Only *how many times* a row is read changes, and reading a byte twice never
+/// changed its value.
+fn assemble_gather_bf16(
+    table: &MmapTable,
+    cache: &mut [(usize, [u16; 256])],
+    staged: Option<&Staged>,
+    all_rows: &[usize],
+    out: &mut [u16],
+) -> Result<(), String> {
+    if out.len() != all_rows.len() * 256 {
+        return Err(format!(
+            "a gather of {} rows writes {}, the buffer holds {}",
+            all_rows.len(),
+            all_rows.len() * 256,
+            out.len()
+        ));
+    }
+    let use_cache = !cache.is_empty();
+    let mut misses: Vec<(usize, usize)> = Vec::new();
+    for (pos, &idx) in all_rows.iter().enumerate() {
+        if use_cache {
+            if let Some(hit) = cache_get(cache, idx) {
+                out[pos * 256..(pos + 1) * 256].copy_from_slice(hit);
+                continue;
+            }
+        }
+        misses.push((pos, idx));
+    }
+    if misses.is_empty() {
+        return Ok(());
+    }
+    // the intra-chunk dedup: one read and one dequant per distinct row, however many positions name it
+    let mut distinct: Vec<usize> = misses.iter().map(|&(_, idx)| idx).collect();
+    distinct.sort_unstable();
+    distinct.dedup();
+    let mut decoded = vec![[0u16; 256]; distinct.len()];
+    // the faulting path's read-ahead, for a batch that came out of the mapping (no prefetch, or a failed read)
+    #[cfg(target_os = "linux")]
+    if staged.is_none() {
+        let e_base = table.base_ptr().0 as usize;
+        let k_base = table.base_ptr().1 as usize;
+        for &idx in &distinct {
+            madvise_row(e_base, k_base, idx, libc::MADV_WILLNEED);
+        }
+    }
+    if distinct.len() >= 8 {
+        let n_workers = PREFETCH_WORKERS.min(distinct.len()).max(1);
+        let chunk = distinct.len().div_ceil(n_workers).max(1);
+        std::thread::scope(|s| {
+            for (d_chunk, dec_chunk) in distinct.chunks(chunk).zip(decoded.chunks_mut(chunk)) {
+                s.spawn(move || {
+                    for (&idx, dst) in d_chunk.iter().zip(dec_chunk.iter_mut()) {
+                        if let Some(rec) = staged.and_then(|st| st.get(idx)) {
+                            // the staged record is `[fp8; 256] ++ [scale; 8]`, exactly what `row` splits into
+                            let (e, k) = rec.split_at(256);
+                            dequant_row_256_to_bf16(e, k, dst);
+                        } else {
+                            let (e, k) = table.row(idx);
+                            dequant_row_256_to_bf16(e, k, dst);
+                        }
+                    }
+                });
+            }
+        });
+    } else {
+        for (&idx, dst) in distinct.iter().zip(decoded.iter_mut()) {
+            if let Some(rec) = staged.and_then(|st| st.get(idx)) {
+                let (e, k) = rec.split_at(256);
+                dequant_row_256_to_bf16(e, k, dst);
+            } else {
+                let (e, k) = table.row(idx);
+                dequant_row_256_to_bf16(e, k, dst);
+            }
+        }
+    }
+    if use_cache {
+        for (&idx, buf) in distinct.iter().zip(decoded.iter()) {
+            cache_put(cache, idx, *buf);
+        }
+    }
+    for &(pos, idx) in &misses {
+        let q = distinct.binary_search(&idx).map_err(|_| format!("row {idx} vanished from its own gather"))?;
+        out[pos * 256..(pos + 1) * 256].copy_from_slice(&decoded[q]);
+    }
+    Ok(())
+}
+
 /// The Engram branch of one layer: the table, the hash, the three projections, and the per-slot token rings.
 ///
 /// Holds no `Vec` sized by the table: the table is two mappings, `q_weight`/`k_weight` are 4x5120 bf16 = 40 KiB each, and
@@ -1122,23 +1572,11 @@ pub struct EngramState {
     k_weight: Vec<f32>,
     slots: Vec<Slot>,
     cache: std::sync::Mutex<Vec<(usize, [u16; 256])>>,
+    /// The chunk's in-flight direct-IO prefetch, or `None` between chunks. Taken by the layer's `Op::Engram`.
+    pending: std::sync::Mutex<Option<Prefetch>>,
     hidden: usize,
     head_dim: usize,
     layer_slot: usize,
-}
-
-#[cfg(target_os = "linux")]
-fn should_evict_engram_pages() -> bool {
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    static CALLS: AtomicU64 = AtomicU64::new(0);
-    static LOW_MEM: AtomicBool = AtomicBool::new(false);
-    let c = CALLS.fetch_add(1, Ordering::Relaxed);
-    if c.is_multiple_of(8) {
-        let low = crate::hostmem::MemInfo::read().is_none_or(|m| m.available < (8u64 << 30));
-        LOW_MEM.store(low, Ordering::Relaxed);
-        return low;
-    }
-    LOW_MEM.load(Ordering::Relaxed)
 }
 
 #[cfg(target_os = "linux")]
@@ -1157,19 +1595,26 @@ fn madvise_row(e_base: usize, k_base: usize, idx: usize, advice: libc::c_int) {
     }
 }
 
-#[cfg(target_os = "linux")]
+/// Dequant cache slot count: 65,536 slots (~34 MiB/layer) when host memory has headroom, shrinking to 16,384 slots
+/// (~8.5 MiB/layer) on tight-fit unified-memory boots (`MemAvailable < 4 GiB`, e.g. 121 GiB single-node DeepSeek-V4.1)
+/// to preserve ~51 MiB of `MemAvailable` across the two Engram layers without touching the `O_DIRECT` path.
 #[inline]
 fn target_cache_slots() -> usize {
-    if should_evict_engram_pages() {
-        1 << 14
-    } else {
-        CACHE_SLOTS
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
+            if let Some(kib) = meminfo
+                .lines()
+                .find(|l| l.starts_with("MemAvailable:"))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|v| v.parse::<u64>().ok())
+            {
+                if kib < 4 * 1024 * 1024 {
+                    return 16_384;
+                }
+            }
+        }
     }
-}
-
-#[cfg(not(target_os = "linux"))]
-#[inline]
-fn target_cache_slots() -> usize {
     CACHE_SLOTS
 }
 
@@ -1235,6 +1680,7 @@ impl EngramState {
             k_weight,
             slots: (0..slots).map(|_| Slot::new(pad)).collect(),
             cache: std::sync::Mutex::new(init_cache),
+            pending: std::sync::Mutex::new(None),
             hidden,
             head_dim: d,
             layer_slot,
@@ -1306,7 +1752,7 @@ impl EngramState {
     pub fn prefetch_batch(&self, slot: usize, tokens: &[i32]) {
         #[cfg(target_os = "linux")]
         {
-            if tokens.len() > 16 || should_evict_engram_pages() {
+            if tokens.len() > 16 {
                 return;
             }
             let Some(mut sim) = self.slots.get(slot).cloned() else { return };
@@ -1387,14 +1833,6 @@ impl EngramState {
             let (e, k) = table.row(idx);
             dequant_row_256_to_bf16(e, k, dst);
         }
-        #[cfg(target_os = "linux")]
-        if should_evict_engram_pages() {
-            let e_base = table.base_ptr().0 as usize;
-            let k_base = table.base_ptr().1 as usize;
-            for &idx in &misses {
-                madvise_row(e_base, k_base, idx, libc::MADV_DONTNEED);
-            }
-        }
         if let Ok(mut cache) = self.cache.lock() {
             if !cache.is_empty() {
                 for (idx, buf) in misses.into_iter().zip(decoded.into_iter()) {
@@ -1411,8 +1849,6 @@ impl EngramState {
         let max_rows = self.table.rows();
         let cols = self.table.cols();
         if cols == 256 {
-            #[cfg(target_os = "linux")]
-            let evict_pages = should_evict_engram_pages();
             let mut cache = self.cache.lock().unwrap();
             if cache.is_empty() && max_rows >= CACHE_SLOTS {
                 *cache = vec![(usize::MAX, [0u16; 256]); target_cache_slots()];
@@ -1430,10 +1866,6 @@ impl EngramState {
                     let (e, k) = self.table.row(idx);
                     let mut buf = [0u16; 256];
                     dequant_row_256_to_bf16(e, k, &mut buf);
-                    #[cfg(target_os = "linux")]
-                    if evict_pages {
-                        madvise_row(self.table.base_ptr().0 as usize, self.table.base_ptr().1 as usize, idx, libc::MADV_DONTNEED);
-                    }
                     cache_put(&mut cache, idx, buf);
                     out.extend_from_slice(&buf);
                 } else {
@@ -1458,6 +1890,15 @@ impl EngramState {
     }
 
     /// Batch gather + dequantise for `tokens.len()` consecutive tokens.
+    ///
+    /// The gather is `tokens.len() * 24` row ids, but far fewer *distinct* rows: the sliding n-gram window repeats
+    /// an id at many positions of a chunk. Those misses are deduplicated (`sort_unstable` + `dedup`, the same rule
+    /// `warm_batch` already follows) and each distinct row is read and dequantised **once**, then scattered to every
+    /// position that names it.
+    ///
+    /// When the chunk's direct-IO prefetch ran (see [`Self::begin_prefetch`]) the bytes come from its staged
+    /// records instead of the mapping: the dequant is the same function on the same bytes, so the output is
+    /// bit-identical either way, and the reads that produced them never touched the page cache.
     pub fn gather_batch_bf16(&mut self, slot: usize, tokens: &[i32], out: &mut Vec<u16>) -> Result<(), String> {
         let n_tok = tokens.len();
         let cols = self.table.cols();
@@ -1481,103 +1922,68 @@ impl EngramState {
                 all_rows.push(idx);
             }
         }
-        let total_rows = all_rows.len();
         let base_off = out.len();
-        out.resize(base_off + total_rows * 256, 0u16);
-        let mut misses = Vec::new();
-        let use_cache;
-        {
-            let mut cache = self.cache.lock().unwrap();
-            if cache.is_empty() && cols == 256 && max_rows >= CACHE_SLOTS {
-                *cache = vec![(usize::MAX, [0u16; 256]); target_cache_slots()];
-            }
-            use_cache = !cache.is_empty();
-            for (pos, &idx) in all_rows.iter().enumerate() {
-                if use_cache {
-                    if let Some(hit) = cache_get(&cache, idx) {
-                        out[base_off + pos * 256..base_off + (pos + 1) * 256].copy_from_slice(hit);
-                        continue;
-                    }
-                }
-                misses.push((pos, idx));
+        out.resize(base_off + all_rows.len() * 256, 0u16);
+        let staged = self.take_staged();
+        let mut cache = self.cache.lock().unwrap();
+        if cache.is_empty() && max_rows >= CACHE_SLOTS {
+            *cache = vec![(usize::MAX, [0u16; 256]); target_cache_slots()];
+        }
+        assemble_gather_bf16(&self.table, &mut cache, staged.as_ref(), &all_rows, &mut out[base_off..])
+    }
+
+    /// Plan the whole chunk's gathers and start reading their `O_DIRECT` rows now, so the layer's `Op::Engram` finds
+    /// the bytes already in hand.
+    ///
+    /// `segments` is the chunk's `(slot, token ids)` pairs in execution order, exactly as the plan will hand them to
+    /// [`Self::gather_batch_bf16`]: each segment's ring simulation starts where the previous one left its slot, so the
+    /// planned row set is the one the gather will ask for. Nothing here mutates the real rings — the planning runs on
+    /// a copy — so a prefetch that is never consumed (a chunk that errors before its Engram op) leaves no trace.
+    ///
+    /// Returns the number of distinct rows the pool was given: `rows * 24` gathers shrink to this, and it is what the
+    /// read cost is proportional to.
+    pub fn begin_prefetch(&mut self, segments: &[(usize, &[i32])]) -> usize {
+        // an unclaimed prefetch from a previous chunk (a decode step in between, an errored chunk) is dropped here
+        *self.pending.lock().unwrap() = None;
+        let cols = self.table.cols();
+        if cols != 256 || segments.is_empty() {
+            return 0;
+        }
+        let max_rows = self.table.rows();
+        let mut misses = plan_chunk_rows(&self.hash, &self.map, self.layer_slot, &self.slots, segments, max_rows);
+        if misses.is_empty() {
+            return 0;
+        }
+        // rows the dequant cache already holds need no I/O at all
+        if let Ok(cache) = self.cache.lock() {
+            if !cache.is_empty() {
+                misses.retain(|&idx| cache_get(&cache, idx).is_none());
             }
         }
         if misses.is_empty() {
-            return Ok(());
+            return 0;
         }
-        let table = &self.table;
-        if misses.len() >= 8 {
-            let mut decoded = vec![[0u16; 256]; misses.len()];
-            let n_workers = 8usize;
-            let chunk = misses.len().div_ceil(n_workers).max(1);
-            std::thread::scope(|s| {
-                for (m_chunk, d_chunk) in misses.chunks(chunk).zip(decoded.chunks_mut(chunk)) {
-                    s.spawn(move || {
-                        for (sub_m, sub_d) in m_chunk.chunks(64).zip(d_chunk.chunks_mut(64)) {
-                            #[cfg(target_os = "linux")]
-                            {
-                                let e_base = table.base_ptr().0 as usize;
-                                let k_base = table.base_ptr().1 as usize;
-                                for &(_, idx) in sub_m {
-                                    madvise_row(e_base, k_base, idx, libc::MADV_WILLNEED);
-                                }
-                            }
-                            for (&(_, idx), dst) in sub_m.iter().zip(sub_d.iter_mut()) {
-                                let (e, k) = table.row(idx);
-                                dequant_row_256_to_bf16(e, k, dst);
-                            }
-                            #[cfg(target_os = "linux")]
-                            if should_evict_engram_pages() {
-                                let e_base = table.base_ptr().0 as usize;
-                                let k_base = table.base_ptr().1 as usize;
-                                for &(_, idx) in sub_m {
-                                    madvise_row(e_base, k_base, idx, libc::MADV_DONTNEED);
-                                }
-                            }
-                        }
-                    });
-                }
-            });
-            let mut cache = self.cache.lock().unwrap();
-            for (&(pos, idx), buf) in misses.iter().zip(decoded.iter()) {
-                out[base_off + pos * 256..base_off + (pos + 1) * 256].copy_from_slice(buf);
-                if use_cache {
-                    cache_put(&mut cache, idx, *buf);
-                }
-            }
-            return Ok(());
+        // a tail chunk of a few rows is cheaper to fault than to hand to a pool (and the mapped path is bit-identical)
+        if misses.len() < 32 {
+            return 0;
         }
-        let mut cache = self.cache.lock().unwrap();
-        #[cfg(target_os = "linux")]
-        let evict_pages = should_evict_engram_pages();
-        #[cfg(target_os = "linux")]
-        {
-            let e_base = table.base_ptr().0 as usize;
-            let k_base = table.base_ptr().1 as usize;
-            for &(_, idx) in &misses {
-                madvise_row(e_base, k_base, idx, libc::MADV_WILLNEED);
-            }
-        }
-        for &(pos, idx) in &misses {
-            if use_cache {
-                if let Some(hit) = cache_get(&cache, idx) {
-                    out[base_off + pos * 256..base_off + (pos + 1) * 256].copy_from_slice(hit);
-                    continue;
-                }
-            }
-            let (e, k) = table.row(idx);
-            let mut buf = [0u16; 256];
-            dequant_row_256_to_bf16(e, k, &mut buf);
-            #[cfg(target_os = "linux")]
-            if evict_pages {
-                madvise_row(table.base_ptr().0 as usize, table.base_ptr().1 as usize, idx, libc::MADV_DONTNEED);
-            }
-            out[base_off + pos * 256..base_off + (pos + 1) * 256].copy_from_slice(&buf);
-            if use_cache {
-                cache_put(&mut cache, idx, buf);
-            }
-        }
-        Ok(())
+        let distinct = misses;
+        let Ok(reader) = ShardReader::open(&self.table) else { return 0 };
+        let reader = std::sync::Arc::new(reader);
+        let filled = spawn_row_read(std::sync::Arc::clone(&reader), distinct.clone(), cols);
+        *self.pending.lock().unwrap() = Some(Prefetch { distinct: distinct.clone(), filled: Some(filled) });
+        distinct.len()
+    }
+
+    /// Whether a prefetch is in flight (the chunk read its rows ahead of its Engram op).
+    pub fn prefetch_pending(&self) -> bool {
+        self.pending.lock().map(|p| p.is_some()).unwrap_or(false)
+    }
+
+    /// Join the chunk's prefetch and take its staged rows. `None` when nothing is in flight.
+    fn take_staged(&self) -> Option<Staged> {
+        let mut pending = self.pending.lock().ok()?;
+        pending.as_mut()?.finish()
     }
 
     /// The same, with a `[tokens.len()]` mask: `false` stores [`DEAD`] (an image span), which blocks every n-gram it is
@@ -1737,16 +2143,17 @@ mod tests {
 
     #[test]
     fn the_multipliers_are_pinned() {
-        assert_eq!(MULTIPLIERS[0], [58_737_837_727_525, 3_709_723_095_905, 27_562_777_300_965, 56_710_653_182_447]);
-        assert_eq!(MULTIPLIERS[1], [51_904_348_776_103, 39_482_587_155_911, 23_700_944_747_927, 63_326_921_340_579]);
+        assert_eq!(MULTIPLIERS[0], [76_632_096_046_245, 4_839_876_093_313, 35_959_672_319_349, 73_987_337_458_391]);
+        assert_eq!(MULTIPLIERS[1], [67_716_810_739_261, 51_510_806_800_915, 30_921_347_202_721, 82_619_226_485_591]);
         // odd, and small enough that compressed_id * multiplier cannot overflow i64
         for m in MULTIPLIERS.iter().flatten() {
             assert_eq!(m & 1, 1, "{m} must be odd");
             assert!(*m <= 2 * MULTIPLIER_BOUND + 1, "{m} exceeds the drawn bound");
             assert!((COMPRESSED_VOCAB as i64).checked_mul(*m).is_some(), "{m} overflows with {COMPRESSED_VOCAB} ids");
         }
-        // the bound itself: (i64::MAX / 129_280) / 2
-        assert_eq!(MULTIPLIER_BOUND, (i64::MAX / TOKEN_MAP_LEN as i64) / 2);
+        // the bound itself: (i64::MAX / 99_092) / 2, from the compressed vocabulary the n-grams are hashed over
+        assert_eq!(MULTIPLIER_BOUND, (i64::MAX / COMPRESSED_VOCAB as i64) / 2);
+        assert_ne!(MULTIPLIER_BOUND, (i64::MAX / TOKEN_MAP_LEN as i64) / 2, "not from the tokenizer's vocabulary");
     }
 
     // ---- the dtypes ----------------------------------------------------------------------------------------------
@@ -1864,6 +2271,12 @@ mod tests {
 
     // ---- the hash ------------------------------------------------------------------------------------------------
 
+    // Every row id pinned below was computed outside this crate, from DeepSeek's reference formula rather than from this
+    // file: numpy/torch int64, `bound = (i64::MAX // 99_092) // 2`, `M[l] = default_rng(10007 * l).integers(0, bound,
+    // 4) * 2 + 1` for l in (1, 14), the 48 primes drawn upward from 15_999_999 with no reuse, `offset` their running sum,
+    // the synthetic map `token -> token % 99_092` (pad id 2), `tokens[s]` the id s back or the pad once blocked, then
+    // `rolling = XOR_{s<=i} tokens[s] * M[l][s]` and `row = offset + rolling % prime` (Python's floored `%`).
+
     #[test]
     fn hash_ids_are_pinned_for_a_five_token_sequence_at_both_layers() {
         let cfg = small_cfg();
@@ -1880,65 +2293,65 @@ mod tests {
             ^ 300i64.wrapping_mul(MULTIPLIERS[0][2])
             ^ 200i64.wrapping_mul(MULTIPLIERS[0][3]);
         assert_eq!(h.rolling(0, &[200, 300, 400, 500]).unwrap(), want);
-        assert_eq!(want, 24_832_027_600_204_080, "the fold for (200, 300, 400, 500) at layer 1");
+        assert_eq!(want, 43_911_468_350_576_944, "the fold for (200, 300, 400, 500) at layer 1");
 
         // position 4 of the sequence, both layers, all 24 columns
         assert_eq!(
             h.rows_for(0, &seq[1..]).unwrap(),
             [
-                5_110_997,
-                29_982_261,
-                32_249_043,
-                50_417_843,
-                77_786_219,
-                86_939_723,
-                107_522_364,
-                117_127_165,
-                136_417_549,
-                145_186_027,
-                168_479_071,
-                189_292_017,
-                201_380_993,
-                223_479_182,
-                232_692_812,
-                250_581_238,
-                266_769_576,
-                285_630_745,
-                302_511_362,
-                318_962_349,
-                335_267_024,
-                351_729_661,
-                354_819_289,
-                372_204_440,
+                1_611_640,
+                17_050_140,
+                34_461_255,
+                61_794_840,
+                78_945_792,
+                84_702_960,
+                103_589_209,
+                124_089_376,
+                134_743_800,
+                147_421_357,
+                173_366_318,
+                182_143_061,
+                194_309_186,
+                208_472_463,
+                237_817_639,
+                241_168_782,
+                268_056_342,
+                285_639_197,
+                297_631_332,
+                311_646_124,
+                326_329_649,
+                340_365_031,
+                360_207_502,
+                371_236_821,
             ]
         );
         assert_eq!(
             h.rows_for(1, &seq[1..]).unwrap(),
             [
-                7_325_096,
-                20_060_760,
-                44_972_937,
-                61_598_687,
-                69_916_850,
-                95_295_733,
-                106_807_374,
-                120_670_545,
-                139_709_995,
-                159_438_000,
-                172_250_758,
-                179_735_226,
-                205_965_626,
-                223_769_167,
-                232_306_000,
-                251_207_530,
-                257_208_580,
-                281_848_490,
-                302_830_939,
-                316_405_848,
-                328_900_534,
-                346_624_448,
-                356_505_304,
-                373_918_596,
+                6_182_201,
+                22_999_056,
+                43_193_658,
+                56_665_438,
+                79_404_451,
+                88_070_808,
+                101_037_015,
+                115_573_307,
+                136_460_466,
+                158_952_072,
+                172_852_712,
+                185_838_778,
+                199_293_487,
+                209_746_075,
+                227_194_865,
+                243_686_031,
+                261_926_109,
+                272_413_733,
+                300_148_614,
+                314_326_534,
+                323_672_672,
+                344_884_092,
+                360_289_120,
+                373_316_454,
             ]
         );
 
@@ -1981,30 +2394,30 @@ mod tests {
         assert_eq!(
             h.rows_for(1, &[100]).unwrap(),
             [
-                9_301_312,
-                20_767_889,
-                47_333_475,
-                59_713_582,
-                73_904_853,
-                93_945_192,
-                109_781_402,
-                117_718_983,
-                128_438_946,
-                147_273_693,
-                165_294_416,
-                186_967_581,
-                206_826_259,
-                216_369_618,
-                226_970_320,
-                241_179_030,
-                268_097_076,
-                287_109_912,
-                291_239_560,
-                313_584_319,
-                331_524_344,
-                337_649_134,
-                361_103_320,
-                382_371_426,
+                12_021_899,
+                20_784_535,
+                37_706_961,
+                54_326_366,
+                70_637_610,
+                83_563_719,
+                102_518_839,
+                112_022_409,
+                129_899_157,
+                150_805_120,
+                161_683_417,
+                187_500_518,
+                205_864_025,
+                218_060_649,
+                227_759_873,
+                252_338_043,
+                258_127_387,
+                282_088_587,
+                288_292_330,
+                306_955_190,
+                332_733_788,
+                348_791_174,
+                365_686_218,
+                370_160_343,
             ]
         );
         // the clamp is not the same as hashing a short window: (100) and (200, 100) differ
@@ -2033,60 +2446,60 @@ mod tests {
         assert_eq!(
             h.rows_for(1, &[100, DEAD, 300]).unwrap(),
             [
-                14_842_979,
-                20_720_781,
-                40_590_529,
-                48_513_224,
-                76_478_244,
-                94_170_706,
-                106_205_887,
-                120_282_660,
-                141_509_674,
-                149_902_194,
-                170_647_009,
-                187_445_197,
-                198_252_080,
-                209_895_820,
-                224_055_957,
-                250_134_658,
-                258_705_505,
-                283_722_957,
-                296_096_767,
-                315_122_113,
-                320_915_905,
-                339_251_359,
-                361_609_122,
-                377_399_973,
+                7_483_887,
+                31_629_553,
+                35_024_609,
+                63_968_230,
+                70_443_615,
+                83_135_206,
+                109_883_027,
+                115_334_069,
+                139_364_478,
+                156_148_980,
+                165_604_584,
+                183_190_115,
+                204_757_779,
+                211_961_082,
+                224_081_037,
+                244_153_581,
+                262_103_953,
+                276_256_954,
+                297_967_953,
+                318_711_443,
+                325_483_392,
+                338_186_677,
+                366_455_573,
+                379_802_651,
             ]
         );
         // pinned, layer 0, the same position
         assert_eq!(
             h.rows_for(0, &[100, DEAD, 300]).unwrap(),
             [
-                1_335_116,
-                25_612_190,
-                46_731_689,
-                55_706_711,
-                69_235_340,
-                89_762_636,
-                100_029_592,
-                116_551_511,
-                128_471_958,
-                152_723_934,
-                174_119_541,
-                182_903_748,
-                199_461_223,
-                215_769_883,
-                224_269_808,
-                243_356_428,
-                267_223_736,
-                278_441_890,
-                288_549_119,
-                317_610_787,
-                331_654_534,
-                344_724_099,
-                358_278_349,
-                382_571_899,
+                12_107_079,
+                30_784_303,
+                38_304_753,
+                50_493_966,
+                76_864_042,
+                91_010_433,
+                106_088_005,
+                118_798_592,
+                132_941_077,
+                152_495_463,
+                165_737_814,
+                184_954_923,
+                200_650_285,
+                208_536_870,
+                228_415_528,
+                251_028_316,
+                262_703_894,
+                272_851_955,
+                291_809_778,
+                309_298_558,
+                326_294_795,
+                343_794_325,
+                353_438_402,
+                373_576_841,
             ]
         );
 
@@ -2583,5 +2996,275 @@ mod wkv_group_tests {
             Ok(_) => panic!("a mismatched shape must be refused"),
         };
         assert!(err.contains("256") && err.contains("128"), "names the numbers: {err}");
+    }
+}
+
+// ----------------------------------------------------------------------------------- direct-IO gather bit-identity
+//
+// The claim these tests pin is the only one that matters for the direct-IO path: **the bytes are the same bytes**.
+// `assemble_gather_bf16` is fed the same 264-byte rows the old per-position gather read out of the mapping, dequantises
+// them with the same `dequant_row_256_to_bf16`, and writes them at the same `pos * 256` offset — so the output must be
+// equal to a per-position reference gather, element for element, on:
+//
+// * a gather with repeated rows (the sliding n-gram window's normal shape) — exercises the dedup + scatter,
+// * bytes read through `O_DIRECT`/`F_NOCACHE` out of an unaligned tensor inside a shard — exercises the alignment
+//   rounding, including a row that straddles a page boundary,
+// * a warm 8-way dequant cache — exercises hit/skip + insert,
+// * a multi-chunk token stream — exercises a sequence cut into chunks, each prefetched separately.
+#[cfg(test)]
+mod direct_io_tests {
+    use super::*;
+
+    const ROWS: usize = 4096;
+    const COLS: usize = 256;
+    /// The embed tensor's offset inside the shard: deliberately not a page boundary, like a real safetensors shard.
+    const EMBED_OFF: u64 = 100;
+    const SCALE_OFF: u64 = EMBED_OFF + (ROWS * COLS) as u64 + 24;
+
+    /// A deterministic xorshift so a failure is reproducible without a seed file.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn byte(&mut self) -> u8 {
+            (self.next() >> 33) as u8
+        }
+    }
+
+    /// One shard file holding both tensors at unaligned offsets, and the table mapped over it.
+    struct Fixture {
+        dir: PathBuf,
+        table: MmapTable,
+    }
+
+    impl Fixture {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("rexl3-engram-odirect-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("shard.bin");
+            let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+            let mut body = vec![0u8; SCALE_OFF as usize + ROWS * (COLS / FP8_TILE)];
+            for (i, b) in body.iter_mut().enumerate() {
+                // fp8 payload is arbitrary; the scale bytes must be legal e8m0 (0xFF is a NaN), so clamp those
+                *b = if (i as u64) >= SCALE_OFF { (rng.byte() % 0xF0).max(1) } else { rng.byte() };
+            }
+            std::fs::write(&path, &body).unwrap();
+            let desc = super::super::weights::MmapTable {
+                layer: 1,
+                rows: ROWS,
+                embed: super::super::weights::Tensor::new(
+                    "layers.1.engram.embed.weight".to_string(),
+                    super::super::weights::Dtype::Fp8,
+                    vec![ROWS, COLS],
+                ),
+                scale: super::super::weights::Tensor::new(
+                    "layers.1.engram.embed.scale".to_string(),
+                    super::super::weights::Dtype::E8m0,
+                    vec![ROWS, COLS / FP8_TILE],
+                ),
+            };
+            let embed = Loc { path: path.clone(), offset: EMBED_OFF };
+            let scale = Loc { path, offset: SCALE_OFF };
+            let table = MmapTable::open(&embed, &scale, &desc).unwrap();
+            Self { dir, table }
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// The reference: 24 rows per position, each dequantised on its own, in gather order — the code as it was before
+    /// the dedup and the read pool.
+    fn reference_gather(table: &MmapTable, all_rows: &[usize]) -> Vec<u16> {
+        let mut out = vec![0u16; all_rows.len() * 256];
+        for (pos, &idx) in all_rows.iter().enumerate() {
+            let (e, k) = table.row(idx);
+            let mut buf = [0u16; 256];
+            dequant_row_256_to_bf16(e, k, &mut buf);
+            out[pos * 256..(pos + 1) * 256].copy_from_slice(&buf);
+        }
+        out
+    }
+
+    /// The chunk prefetch's read: distinct indices sorted and deduped, then every record read through the shard
+    /// reader (the `O_DIRECT` path) exactly as `Prefetch` does it.
+    fn stage(table: &MmapTable, all_rows: &[usize]) -> Staged {
+        let reader = ShardReader::open(table).unwrap();
+        let mut distinct = all_rows.to_vec();
+        distinct.sort_unstable();
+        distinct.dedup();
+        let mut bytes = vec![0u8; distinct.len() * MmapTable::ROW_BYTES];
+        let mut failed = vec![usize::MAX; distinct.len()];
+        read_rows_into(&reader, &distinct, &mut bytes, table.cols(), &mut failed);
+        failed.retain(|&i| i != usize::MAX);
+        Staged { distinct, bytes, failed }
+    }
+
+    /// The pack's engram geometry, as the hash validates it.
+    fn test_cfg() -> EngramConfig {
+        EngramConfig {
+            layer_ids: vec![1, 14],
+            num_embeddings: vec![384_006_168, 384_016_682],
+            max_ngram_size: 4,
+            vocab_size: 16_000_000,
+            n_heads: 8,
+            head_dim: 256,
+            pad_token_id: 2,
+            compressed_vocab_size: COMPRESSED_VOCAB,
+        }
+    }
+
+    /// The bundle's real compressed token map (129,280 entries over 99,092 ids), so the hash below is the model's.
+    fn test_map() -> TokenMap {
+        TokenMap::from_env_or_dir(std::path::Path::new(".")).unwrap()
+    }
+
+    /// A real gather: the layer's hash over a token stream, reduced into a test-sized table. Repeated tokens (and the
+    /// n-grams they share) produce the same row at many positions, which is the case the dedup exists for.
+    fn gather_rows(tokens: &[u32]) -> Vec<usize> {
+        let cfg = test_cfg();
+        let map = test_map();
+        let h = NgramHash::new(&cfg, &map).unwrap();
+        let mut slot = Slot::new(h.pad());
+        let mut rows = Vec::new();
+        for &t in tokens {
+            let cid = map.get(t).unwrap();
+            slot.push(i64::from(cid));
+            for idx in h.rows_for(0, &slot.window(MAX_NGRAM)).unwrap() {
+                rows.push(idx % ROWS);
+            }
+        }
+        rows
+    }
+
+    #[test]
+    fn a_chunk_gather_is_bit_identical_with_and_without_the_prefetch() {
+        let fx = Fixture::new("chunk");
+        // a 256-token chunk with a period-5 token pattern: the 2/3/4-grams repeat heavily, so the row set collapses
+        let tokens: Vec<u32> = (0..256u32).map(|i| 100 + (i % 5)).collect();
+        let all_rows = gather_rows(&tokens);
+        assert_eq!(all_rows.len(), tokens.len() * HASH_COLS);
+
+        let reference = reference_gather(&fx.table, &all_rows);
+        // the dedup is real: far fewer distinct rows than positions
+        let mut distinct = all_rows.clone();
+        distinct.sort_unstable();
+        distinct.dedup();
+        assert!(distinct.len() * 2 < all_rows.len(), "{} distinct of {}", distinct.len(), all_rows.len());
+
+        // (a) the faulting path, no cache, no prefetch
+        let mut plain = vec![0u16; all_rows.len() * 256];
+        assemble_gather_bf16(&fx.table, &mut [], None, &all_rows, &mut plain).unwrap();
+        assert!(plain == reference, "the mmap gather differs from the per-position reference");
+
+        // (b) the direct-IO prefetch's staged bytes
+        let staged = stage(&fx.table, &all_rows);
+        assert_eq!(staged.distinct().len(), distinct.len());
+        assert_eq!(staged.failed_reads(), 0, "every row must come out of the O_DIRECT reader");
+        let mut prefetched = vec![0u16; all_rows.len() * 256];
+        assemble_gather_bf16(&fx.table, &mut [], Some(&staged), &all_rows, &mut prefetched).unwrap();
+        assert!(prefetched == reference, "the O_DIRECT gather differs from the per-position reference");
+        assert!(prefetched == plain, "the two gather paths disagree");
+    }
+
+    #[test]
+    fn a_row_that_straddles_a_page_boundary_reads_back_identically() {
+        // the fixture's embed tensor starts at byte 100, so row 0 spans [100, 356) inside page 0 while a row whose
+        // 264-byte window crosses 4096 is the alignment case the rounding exists for: find one and read it both ways
+        let fx = Fixture::new("straddle");
+        let first = (IO_BLOCK as u64 - EMBED_OFF).div_ceil(COLS as u64) as usize;
+        let rows = [0usize, first, first + 1, ROWS / 2, ROWS - 1];
+        let staged = stage(&fx.table, &rows);
+        for &idx in &rows {
+            let (e, k) = fx.table.row(idx);
+            let mut want = vec![0u8; MmapTable::ROW_BYTES];
+            want[..COLS].copy_from_slice(e);
+            want[COLS..].copy_from_slice(k);
+            assert!(staged.get(idx).unwrap() == want.as_slice(), "row {idx} differs across the two readers");
+        }
+    }
+
+    #[test]
+    fn a_warm_cache_gather_is_bit_identical_across_chunks() {
+        let fx = Fixture::new("cache");
+        let mut cache = vec![(usize::MAX, [0u16; 256]); 1024];
+        // five chunks of a repeating token stream: after the first the cache holds most of the row set, so later
+        // chunks take the hit path while their misses still come from the staged direct-IO bytes
+        let mut want_all: Vec<u16> = Vec::new();
+        let mut got_all: Vec<u16> = Vec::new();
+        for chunk in 0..5u32 {
+            let tokens: Vec<u32> = (0..64u32).map(|i| 100 + ((i + chunk) % 7)).collect();
+            let all_rows = gather_rows(&tokens);
+            want_all.extend(reference_gather(&fx.table, &all_rows));
+            let staged = stage(&fx.table, &all_rows);
+            let mut got = vec![0u16; all_rows.len() * 256];
+            assemble_gather_bf16(&fx.table, &mut cache, Some(&staged), &all_rows, &mut got).unwrap();
+            got_all.extend(got);
+        }
+        assert_eq!(want_all.len(), got_all.len());
+        assert!(want_all == got_all, "a chunked, cached gather differs from the reference");
+    }
+
+    #[test]
+    fn a_failed_read_falls_back_to_the_mapping_without_changing_a_byte() {
+        let fx = Fixture::new("failed");
+        let tokens: Vec<u32> = (0..32u32).map(|i| 100 + (i % 3)).collect();
+        let all_rows = gather_rows(&tokens);
+        let mut staged = stage(&fx.table, &all_rows);
+        // pretend the pool's read of the first half failed: the gather must read those rows through the mapping
+        staged.failed = staged.distinct[..staged.distinct.len() / 2].to_vec();
+        assert!(staged.failed_reads() > 0);
+        let mut got = vec![0u16; all_rows.len() * 256];
+        assemble_gather_bf16(&fx.table, &mut [], Some(&staged), &all_rows, &mut got).unwrap();
+        assert!(got == reference_gather(&fx.table, &all_rows), "a partially failed prefetch changed the output");
+    }
+
+    #[test]
+    fn the_chunk_plan_names_exactly_the_rows_the_gather_will_ask_for() {
+        // two slots, a chunk of two segments: the planner replays the segments over copies of the rings and must
+        // arrive at the same row ids the real gather produces, including the second slot's dependence on the first
+        // segment's pushes (they are different slots, so the second segment's windows are its own)
+        let cfg = test_cfg();
+        let map = test_map();
+        let h = NgramHash::new(&cfg, &map).unwrap();
+        let mut slots = vec![Slot::new(h.pad()); 2];
+        // a little history, so the windows are not all start-of-sequence
+        for slot in slots.iter_mut() {
+            for t in [101u32, 102, 103, 104] {
+                slot.push(i64::from(map.get(t).unwrap()));
+            }
+        }
+        let a: Vec<i32> = (0..48u32).map(|i| 100 + ((i % 6) as i32)).collect();
+        let bb: Vec<i32> = (0..40u32).map(|i| 100 + ((i % 4) as i32)).collect();
+        let segments: Vec<(usize, &[i32])> = vec![(0, &a), (1, &bb)];
+
+        let planned = plan_chunk_rows(&h, &map, 0, &slots, &segments, ROWS);
+
+        // the rows the gather actually asks for, from the same rings, through the code path `gather_batch_bf16` uses
+        let mut real_slots = slots.clone();
+        let mut actual: Vec<usize> = Vec::new();
+        for &(slot, toks) in &segments {
+            for &t in toks {
+                let s = &mut real_slots[slot];
+                s.push(i64::from(map.get(t as u32).unwrap()));
+                for idx in h.rows_for(0, &s.window(MAX_NGRAM)).unwrap() {
+                    if idx < ROWS {
+                        actual.push(idx);
+                    }
+                }
+            }
+        }
+        actual.sort_unstable();
+        actual.dedup();
+        assert_eq!(planned, actual, "the prefetch plan and the gather disagree about the row set");
+        assert!(planned.len() < 24 * (a.len() + bb.len()), "the plan must be deduplicated");
     }
 }

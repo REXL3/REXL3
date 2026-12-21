@@ -285,7 +285,7 @@ pub fn vision_wanted(fam: &FamilyPlan, o: &ServeOptions) -> bool {
 pub fn vision_options(fam: &FamilyPlan, o: &ServeOptions) -> Option<VisionOptions> {
     vision_wanted(fam, o).then(|| VisionOptions {
         max_image_tokens: super::vision::image_token_cap(o.max_image_tokens),
-        max_images_per_request: VisionOptions::SERVER_DEFAULT.max_images_per_request,
+        max_images_per_request: o.max_images_per_request,
     })
 }
 

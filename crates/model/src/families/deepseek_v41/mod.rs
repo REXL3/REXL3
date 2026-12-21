@@ -30,6 +30,7 @@ pub mod config;
 pub mod device;
 pub mod engine;
 pub mod engram;
+pub mod graph;
 pub mod inventory;
 pub mod load;
 pub mod memory;
@@ -125,7 +126,9 @@ impl ModelFamily for DeepseekV41Family {
             dir: dir.to_path_buf(),
             layers: cfg.layer_specs(),
             mtp_layers: cfg.mtp_specs(),
-            memory: Box::new(DeepseekV41MemorySource(cfg)),
+            // the profile is priced at the family's default cache format (`q4`): a default serve allocates that, and the
+            // `gb_sched` profile is only ever consulted for that serve (`plan::admit` prices the boot's own `--kv-dtype`)
+            memory: Box::new(DeepseekV41MemorySource::new(cfg)),
             vision,
             chat_format: CHAT_FORMAT,
             drafters,
@@ -227,9 +230,14 @@ mod tests {
         let missing = plan.missing_components();
         assert!(missing.is_empty(), "{missing:?}");
         assert_eq!(plan.unbuilt_vision(), None, "the tower is built: images are served, not refused");
-        // the memory model prices a token from the config alone
-        let profile = plan.memory_profile(&crate::memory::MemoryOptions::serving_defaults()).unwrap();
-        assert_eq!(profile.kv_bytes_per_token(), 71_680);
+        // the memory model prices a token from the config alone, at the family's default cache format (q4)
+        let opts = crate::memory::MemoryOptions::serving_defaults();
+        let profile = plan.memory_profile(&opts).unwrap();
+        assert_eq!(
+            profile.kv_bytes_per_token(),
+            25_712,
+            "q4: 40 latents of 368 B, 20 compressed entries of 368 B, 18 of 184 B, 4 index keys of 80 B"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 

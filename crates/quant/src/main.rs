@@ -25,6 +25,11 @@
 //!   Hy4 flash checkpoint (`gb_quant::hy_v4_flash`). DIR holds `config.json` and the shards; the capture folder holds
 //!   the layer's input statistics. Writes the layer's pack files and `layers-NN-experts.json`. `--check-only` compares
 //!   the shards' tensor names, dtypes and shapes with what the config implies and stops (no capture, no GPU).
+//! - `hy4-dfly2-b6 --model DIR --out DIR [--experts-bits K] [--backbone-bits K] [--seed S] [--experts-per-file N]
+//!   [--revision REV] [--check-only] [--default-math]`: the Hy4-flash-DFly2-B6 drafter (`gb_quant::hy_v4_flash::dfly2_b6`).
+//!   Encodes its routed-expert and backbone linears under the identity statistic, keeps the rest as stored, and writes the
+//!   pack with its summary. `--check-only` compares the headers with the config (no GPU). `--verify DIR` reads a written
+//!   pack back and decodes every group (no GPU).
 //! - `allocation --inventory FILE --widths ROLE=BITS,... --out FILE`: an allocation (`alloc`) giving every linear of a role
 //!   the role's width and keeping the rest, in the recipe format the allocation stage writes.
 //! - `encode --model DIR --inventory FILE --allocation FILE --out DIR [--capture DIR] [--seed S] [--floor ROWS]
@@ -57,7 +62,7 @@
 
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: rexl3-quant COMMAND [OPTIONS]\n\ncommands:\n  info    print the device and library versions\n  parity  --dump DIR [--energy-order] [--refit-guard] [--stages] [--limit N] [--workers N] [--default-math] [--out FILE]\n  bench   --dump DIR [same options]\n  tensor  --model PATH --key NAME --hessian FILE --count N --out FILE [--bits K] [--seed S] [--parity] [--refit-guard] [--default-math]\n  capture --model DIR --rows FILE --out DIR [--layers N] [--cal-rows N] [--cal-cols N] [--batch-rows N] [--bits K] [--capture-gemm wide|batched] [--oracle DIR] [--default-math]\n  hy4-experts --model DIR --capture DIR --layer N --out DIR [--bits K] [--seed S] [--floor ROWS] [--cold refuse|pooled] [--experts-per-file N] [--revision REV] [--check-only] [--default-math]\n  inventory --model DIR [--out FILE]\n  allocation --inventory FILE --widths ROLE=BITS,... --out FILE\n  encode  --model DIR --inventory FILE --allocation FILE --out DIR [--capture DIR] [--seed S] [--floor ROWS] [--cold refuse|pooled] [--missing-statistic refuse|identity] [--limit N] [--default-math]\n  pack    --model DIR --layout FILE --parts DIR --out DIR --name NAME [--shard-gib N] [--check-only]\n  decode  --pack DIR --out DIR [--inventory FILE] [--file-gib N]\n  validate --pack DIR --serve BIN --out DIR [--draft DIR] (--model SRC --inventory FILE --rows FILE --reference FILE [--kl-check PATH] [--python PY] [--kl-device cuda|cpu] | --no-kl REASON) [--port N] [--boot-budget SECS] [--node NAME]\n  auto    (--model DIR | --hf ID [--revision REV]) --work DIR --serve BIN (--calib-text FILE --heldout-text FILE | --rows FILE --heldout FILE) [--name NAME] [--widths ROLE=BITS,...] [--capture-route auto|rust|generic] [--missing-statistic identity|refuse] [--python PY] [--tools DIR] [--kl-device cpu|cuda | --no-kl REASON] [--launcher BUNDLE] [--calib-rows N] [--heldout-rows N] [--cols N] [--port N] [--hf-bin PATH] [--yes] [--dry-run]\n  capture-merge --out DIR SHARD...\n  capture-compare A B [--max-rel R]\n\nadvanced tier (each with --help):\n  check   --model DIR (--head-config FILE | --hub REPO) [--capture DIR] [--accept-drift]\n  stats   --model DIR --capture DIR... [--recipe GROUP=BITS,...] [--cold refuse|pooled]\n  floor   --rows FILE --reference DIR --second DIR --repeat DIR --family NAME --out DIR [--table FILE]\n  scan    --rows FILE --configs FILE --out DIR --backend files|python|served|host|tiny ...\n  eval    --rows FILE --reference DIR --pack-logits DIR --out DIR [--floor-table FILE] | --role drafter ...\n  allocate, plan, recipe, presets, refine   (the advanced module, rexl3-sage)\n";
+const USAGE: &str = "usage: rexl3-quant COMMAND [OPTIONS]\n\ncommands:\n  info    print the device and library versions\n  parity  --dump DIR [--energy-order] [--refit-guard] [--stages] [--limit N] [--workers N] [--default-math] [--out FILE]\n  bench   --dump DIR [same options]\n  tensor  --model PATH --key NAME --hessian FILE --count N --out FILE [--bits K] [--seed S] [--parity] [--refit-guard] [--default-math]\n  capture --model DIR --rows FILE --out DIR [--layers N] [--cal-rows N] [--cal-cols N] [--batch-rows N] [--bits K] [--capture-gemm wide|batched] [--oracle DIR] [--default-math]\n  hy4-experts --model DIR --capture DIR --layer N --out DIR [--bits K] [--seed S] [--floor ROWS] [--cold refuse|pooled] [--experts-per-file N] [--revision REV] [--check-only] [--default-math]\n  hy4-dfly2-b6 --model DIR --out DIR [--experts-bits K] [--backbone-bits K] [--seed S] [--experts-per-file N] [--revision REV] [--check-only] [--default-math]\n  hy4-dfly2-b6 --verify DIR\n  inventory --model DIR [--out FILE]\n  allocation --inventory FILE --widths ROLE=BITS,... --out FILE\n  encode  --model DIR --inventory FILE --allocation FILE --out DIR [--capture DIR] [--seed S] [--floor ROWS] [--cold refuse|pooled] [--missing-statistic refuse|identity] [--limit N] [--default-math]\n  pack    --model DIR --layout FILE --parts DIR --out DIR --name NAME [--shard-gib N] [--check-only]\n  decode  --pack DIR --out DIR [--inventory FILE] [--file-gib N]\n  validate --pack DIR --serve BIN --out DIR [--draft DIR] (--model SRC --inventory FILE --rows FILE --reference FILE [--kl-check PATH] [--python PY] [--kl-device cuda|cpu] | --no-kl REASON) [--port N] [--boot-budget SECS] [--node NAME]\n  auto    (--model DIR | --hf ID [--revision REV]) --work DIR --serve BIN (--calib-text FILE --heldout-text FILE | --rows FILE --heldout FILE) [--name NAME] [--widths ROLE=BITS,...] [--capture-route auto|rust|generic] [--missing-statistic identity|refuse] [--python PY] [--tools DIR] [--kl-device cpu|cuda | --no-kl REASON] [--launcher BUNDLE] [--calib-rows N] [--heldout-rows N] [--cols N] [--port N] [--hf-bin PATH] [--yes] [--dry-run]\n  capture-merge --out DIR SHARD...\n  capture-compare A B [--max-rel R]\n\nadvanced tier (each with --help):\n  check   --model DIR (--head-config FILE | --hub REPO) [--capture DIR] [--accept-drift]\n  stats   --model DIR --capture DIR... [--recipe GROUP=BITS,...] [--cold refuse|pooled]\n  floor   --rows FILE --reference DIR --second DIR --repeat DIR --family NAME --out DIR [--table FILE]\n  scan    --rows FILE --configs FILE --out DIR --backend files|python|served|host|tiny ...\n  eval    --rows FILE --reference DIR --pack-logits DIR --out DIR [--floor-table FILE] | --role drafter ...\n  allocate, plan, recipe, presets, refine   (the advanced module, rexl3-sage)\n";
 
 fn usage(msg: &str) -> ExitCode {
     eprintln!("error: {msg}\n{USAGE}");
@@ -883,6 +888,114 @@ fn hy4_experts(args: &mut dyn Iterator<Item = String>) -> ExitCode {
     }
 }
 
+fn hy4_dfly2_b6(args: &mut dyn Iterator<Item = String>) -> ExitCode {
+    use gb_quant::hy_v4_flash::{dfly2_b6, layer};
+    let (mut model, mut out, mut verify) = (None, None, None);
+    let defaults = dfly2_b6::Recipe::default();
+    let (mut experts_bits, mut backbone_bits) = (defaults.experts_bits, defaults.backbone_bits);
+    let (mut seed, mut per_file, mut revision, mut check_only) = (0u64, 32usize, String::from("unrecorded"), false);
+    let mut mode = gb_quant::gpu::cublas::MathMode::Pedantic;
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--model" => model = args.next(),
+            "--out" => out = args.next(),
+            "--verify" => verify = args.next(),
+            "--experts-bits" => {
+                match args.next().and_then(|v| v.parse::<f64>().ok()).filter(|v| gb_quant::core::bits_of(*v).is_some()) {
+                    Some(v) => experts_bits = v,
+                    None => return usage("--experts-bits needs a width the format stores (1-8, 1.5, 2.5, 3.5)"),
+                }
+            }
+            "--backbone-bits" => {
+                match args.next().and_then(|v| v.parse::<f64>().ok()).filter(|v| gb_quant::core::bits_of(*v).is_some()) {
+                    Some(v) => backbone_bits = v,
+                    None => return usage("--backbone-bits needs a width the format stores (1-8, 1.5, 2.5, 3.5)"),
+                }
+            }
+            "--seed" => match args.next().and_then(|v| v.parse::<u64>().ok()) {
+                Some(v) => seed = v,
+                None => return usage("--seed needs a number"),
+            },
+            "--experts-per-file" => match args.next().and_then(|v| v.parse::<usize>().ok()).filter(|v| *v >= 1) {
+                Some(v) => per_file = v,
+                None => return usage("--experts-per-file needs a positive number"),
+            },
+            "--revision" => match args.next() {
+                Some(v) => revision = v,
+                None => return usage("--revision needs a value"),
+            },
+            "--check-only" => check_only = true,
+            "--default-math" => mode = gb_quant::gpu::cublas::MathMode::Default,
+            _ => return usage(&format!("unknown option {a}")),
+        }
+    }
+    if let Some(dir) = verify {
+        return match dfly2_b6::verify_pack(std::path::Path::new(&dir)) {
+            Ok(v) => {
+                println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+                if v["ok"].as_bool() == Some(true) {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    let Some(model) = model else { return usage("hy4-dfly2-b6 needs --model (or --verify DIR)") };
+    let run = || -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+        let dir = std::path::Path::new(&model);
+        let config: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("config.json"))?)?;
+        let g = dfly2_b6::Geometry::from_config(&config)?;
+        let src = gb_quant::source::Source::open(dir)?;
+        if check_only {
+            let have: Vec<(String, String, Vec<usize>)> =
+                src.names().filter_map(|n| Some((n.clone(), src.dtype(n)?.to_string(), src.shape(n)?.to_vec()))).collect();
+            let problems = dfly2_b6::check_source(&g, have.iter().map(|(n, d, s)| (n.as_str(), d.as_str(), s.as_slice())));
+            return Ok(serde_json::json!({
+                "tensors": have.len(), "differences": problems.len(), "first": &problems[..problems.len().min(20)]
+            }));
+        }
+        let Some(out) = &out else { return Err("hy4-dfly2-b6 needs --out (or --check-only, or --verify DIR)".into()) };
+        let job = dfly2_b6::Job {
+            source: &src,
+            config: &config,
+            geometry: &g,
+            recipe: dfly2_b6::Recipe { experts_bits, backbone_bits },
+            out_dir: std::path::Path::new(out),
+            experts_per_file: per_file,
+            source_revision: &revision,
+        };
+        let mut enc = layer::CoreEncoder {
+            gpu: gb_quant::core::dev::Gpu::new(mode)?,
+            opts: gb_quant::core::Options::new(experts_bits),
+            seed,
+        };
+        let mut summary = dfly2_b6::convert(&job, &mut enc)?;
+        if let Some(m) = summary.as_object_mut() {
+            m.remove("groups");
+        }
+        Ok(summary)
+    };
+    match run() {
+        Ok(v) => {
+            println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+            if v["differences"].as_u64().is_some_and(|d| d > 0) {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 /// `auto ...`: see the module docs and `gb_quant::auto`.
 fn auto(args: &mut dyn Iterator<Item = String>) -> ExitCode {
     use gb_quant::auto::{self as a, Route, Rows, Settings};
@@ -1099,6 +1212,7 @@ fn main() -> ExitCode {
         Some("tensor") => tensor(&mut args),
         Some("capture") => capture(&mut args),
         Some("hy4-experts") => hy4_experts(&mut args),
+        Some("hy4-dfly2-b6") => hy4_dfly2_b6(&mut args),
         Some("inventory") => inventory(&mut args),
         Some("allocation") => allocation(&mut args),
         Some("encode") => encode(&mut args),

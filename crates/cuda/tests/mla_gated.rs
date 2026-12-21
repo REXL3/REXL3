@@ -198,7 +198,7 @@ impl Harness {
     fn weights(&self) -> MlaGatedWeights {
         let kv_b = self.kv_b_full();
         // `g_proj` is always bf16 bits; the gate kernel reads it as bf16 regardless of the activation dtype.
-        MlaGatedWeights::from_checkpoint(&kv_b, Dtype::F16, &self.g, self.dtype).unwrap()
+        MlaGatedWeights::from_checkpoint(&kv_b, Dtype::F16, &self.g, 64, 4096, self.dtype).unwrap()
     }
 }
 
@@ -248,7 +248,29 @@ impl Runner {
         let norm_b = DevBuf::from_slice(&self.h.norm_w).unwrap();
         kv_prep(&kv_b, &norm_b, &self.cos_b, &self.sin_b, &ri, &self.table, &mut self.cache, n, &self.st).unwrap();
         q_prep(&q_b, &self.w, &self.cos_b, &self.sin_b, &ri, &mut self.qlat, &mut self.qrot, n, &self.st).unwrap();
-        attend(&self.qlat, &self.qrot, &self.cache, &self.table, &ri, &mut self.olat, n, &self.st).unwrap();
+        attend(&self.qlat, &self.qrot, &self.cache, &self.table, &ri, &mut self.olat, n, 64, &self.st).unwrap();
+        expand(&self.olat, &self.w, &mut self.out, n, &self.st).unwrap();
+        gate_apply(&x_b, &self.w, &self.out, &mut self.gated, n, &self.st).unwrap();
+        let mut got = vec![0u16; n * 8192];
+        self.gated.download(&mut got).unwrap();
+        got
+    }
+
+    /// [`Runner::run`] through the row-table entry points: `rope` holds each row's own angles (`[rows][32]` f32 each), or `None` for the
+    /// 1-D table at each row's position. The cache slot and the causal length still come from the positions.
+    fn run_rope(&mut self, first: usize, count: usize, rope: Option<(&DevBuf, &DevBuf)>) -> Vec<u16> {
+        let n = count;
+        let slots: Vec<i32> = vec![0; n];
+        let pos: Vec<i32> = self.h.pos[first..first + n].to_vec();
+        let ri = RowIndex::from_host(&slots, &pos).unwrap();
+        let x_b = DevBuf::from_slice(&self.h.x[first * 4096..first * 4096 + n * 4096]).unwrap();
+        let q_b = DevBuf::from_slice(&self.h.q[first * 12288..first * 12288 + n * 12288]).unwrap();
+        let kv_b = DevBuf::from_slice(&self.h.kv[first * 640..first * 640 + n * 640]).unwrap();
+        let norm_b = DevBuf::from_slice(&self.h.norm_w).unwrap();
+        let row = rope.map(|(c, s)| RowRope { cos: c, sin: s, stride: 32 });
+        kv_prep_rope(&kv_b, &norm_b, &self.cos_b, &self.sin_b, row, &ri, &self.table, &mut self.cache, n, &self.st).unwrap();
+        q_prep_rope(&q_b, &self.w, &self.cos_b, &self.sin_b, row, &ri, &mut self.qlat, &mut self.qrot, n, &self.st).unwrap();
+        attend(&self.qlat, &self.qrot, &self.cache, &self.table, &ri, &mut self.olat, n, 64, &self.st).unwrap();
         expand(&self.olat, &self.w, &mut self.out, n, &self.st).unwrap();
         gate_apply(&x_b, &self.w, &self.out, &mut self.gated, n, &self.st).unwrap();
         let mut got = vec![0u16; n * 8192];
@@ -293,6 +315,34 @@ fn mla_gated_matches_cpu_reference() {
             assert!(cos >= 0.9999, "dtype {dtype:?} rows {rows}: cos {cos} < 0.9999 (relErr {rel})");
         }
     }
+}
+
+/// The row tables of a 3-D M-RoPE call hold, row by row, the angles of that row's own position. Handed the 1-D angles of each row's
+/// position (the table gathered per row), the row-table path rotates exactly as the 1-D path does: the same bits through kv_prep,
+/// q_prep and the whole gated attention, with the cache still written at the positions. Other angles change the output, so the
+/// rotation really reads the row tables.
+#[cfg(not(gb_no_cuda))]
+#[test]
+fn row_tables_of_the_position_gather_are_bit_identical_to_the_one_d_path() {
+    let rows = 8;
+    let (cos, sin) = rope_tables(1024, ROPE_THETA);
+    // the row tables of the rows at positions `shift + r`: the 1-D angles of those positions, gathered per row
+    let gather = |shift: usize| -> (DevBuf, DevBuf) {
+        let (mut rc, mut rs) = (Vec::new(), Vec::new());
+        for r in 0..rows {
+            let p = shift + r;
+            rc.extend_from_slice(&cos[p * 32..p * 32 + 32]);
+            rs.extend_from_slice(&sin[p * 32..p * 32 + 32]);
+        }
+        (DevBuf::from_slice(&rc).unwrap(), DevBuf::from_slice(&rs).unwrap())
+    };
+    let want = Runner::new(make(rows, Dtype::BF16, 0.5, 7)).run(0, rows);
+    let (rc, rs) = gather(0);
+    let same = Runner::new(make(rows, Dtype::BF16, 0.5, 7)).run_rope(0, rows, Some((&rc, &rs)));
+    assert_eq!(same, want, "the row tables of each row's own position are the 1-D path, bit for bit");
+    let (rc, rs) = gather(5);
+    let other = Runner::new(make(rows, Dtype::BF16, 0.5, 7)).run_rope(0, rows, Some((&rc, &rs)));
+    assert_ne!(other, want, "a row table of other angles changes the rotation");
 }
 
 #[cfg(not(gb_no_cuda))]

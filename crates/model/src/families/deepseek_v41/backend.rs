@@ -23,7 +23,10 @@ use std::collections::BTreeMap;
 /// The prefix cache path id for DeepSeek-V4.1-Flash.
 pub const PATH_ID: u32 = 1;
 
-/// Estimated bytes per host-RAM snapshot slot (~8 MiB at 4K tokens).
+/// The flat per-slot reservation a runtime that cannot price its own cache keeps (`8 MiB`, the figure this replaced). A
+/// DeepSeek-V4.1 runtime prices its snapshots instead ([`super::plan::estimated_snapshot_bytes`], through
+/// [`Dsv41Runtime::snapshot_bytes_per_slot`]): the same slot costs 4.4 MiB at a 4K prefix in the q4 format a boot runs and
+/// 12.5 MiB at fp16, so a flat number is 1.8x high for one and 0.6x of the other.
 pub const ESTIMATED_SNAPSHOT_BYTES: u64 = 8 << 20;
 
 /// Compute the prefix cache namespace hash for this pack, KV format, and MTP configuration.
@@ -46,6 +49,11 @@ pub fn prefix_snapshot_slots() -> usize {
 /// The backend over the model surface a single rank or a group leader shares ([`Dsv41Runtime`]): the plain
 /// [`Dsv41Model`] on one node, the lockstep leader on rank 0 of a tensor-parallel group (every state-changing call
 /// below is forwarded to the followers and applied on both ranks — the backend is the same code either way).
+struct ScoreSlot {
+    all_rows: bool,
+    records: Option<gb_engine::score::RowRecords>,
+}
+
 pub struct Dsv41Backend<R: Dsv41Runtime = Dsv41Model> {
     pub m: R,
     /// The first recoverable error since `take_error` last ran.
@@ -54,10 +62,10 @@ pub struct Dsv41Backend<R: Dsv41Runtime = Dsv41Model> {
     fatal: Option<BackendError>,
     /// Rows of one prefill slice.
     chunk: usize,
-    /// The full-vocabulary logits of every row of the prompt being scored, when the score request asked for all rows.
+    /// Score requests in flight by slot. Single-node all-rows requests carry compact records; TP keeps full rows below.
+    scores: std::collections::BTreeMap<usize, ScoreSlot>,
+    /// Original TP full-row readout, retained separately because the trait's legacy getter has no slot argument.
     score_rows: Vec<Vec<f32>>,
-    /// Whether the score request in flight wants [`Self::score_rows`] (see `Backend::score_all_rows`).
-    all_rows: bool,
     spec: SpecMode,
     drafting: bool,
     /// The tree round `step_tree` planned and verified, until its `commit_path` (or the next round, or the
@@ -105,6 +113,20 @@ fn row_of(c: &Candidates, r: usize, n: usize) -> RowOutput {
     let ids = c.ids[r * c.count..r * c.count + n].iter().map(|&x| x as u32).collect();
     let values = c.vals[r * c.count..r * c.count + n].to_vec();
     RowOutput { ids, values }
+}
+
+/// Why a DeepSeek-V4.1 build refuses the `prompt_logprobs` readout by name: its prefill chunk (`model_chunk_rows`, the model's scratch
+/// rows: `--prefill-chunk` at least 32) is below one head tile. The readout is computed in whole [`HEAD_ROWS`]-row tiles that do not
+/// depend on the chunk, so the tile is never capped to the chunk (that would change the readout's bits); a build too small to hold one
+/// is refused by name instead. The two-node group is refused too: its full-row readout cuts its tiles to the chunk, so below one tile it
+/// would not sit on the 64-row grid the contract describes. Generation is unaffected. `None` at [`HEAD_ROWS`] and above.
+pub fn readout_refusal(model_chunk_rows: usize) -> Option<String> {
+    (model_chunk_rows < super::model::HEAD_ROWS).then(|| {
+        format!(
+            "--prefill-chunk is below {h}: the DeepSeek-V4.1 readout runs whole {h}-row tiles, and this build's prefill chunk cannot hold one; restart with --prefill-chunk {h} or more (generation is unaffected)",
+            h = super::model::HEAD_ROWS
+        )
+    })
 }
 
 /// The whole splice of every image in `images` (in prompt order), checked against the prompt they sit in. Each span must be the family's
@@ -165,8 +187,8 @@ impl<R: Dsv41Runtime> Dsv41Backend<R> {
             error: None,
             fatal: None,
             chunk,
+            scores: Default::default(),
             score_rows: Vec::new(),
-            all_rows: false,
             spec: SpecMode::Auto,
             drafting: false,
             tree: None,
@@ -202,11 +224,14 @@ impl<R: Dsv41Runtime> Dsv41Backend<R> {
 
     pub fn with_default_prefix_cache(self, namespace: u64) -> Self {
         let snaps = prefix_snapshot_slots();
-        eprintln!("rexl3 event=dsv41_prefix_snapshots slots={snaps} (field patch P2)");
+        // the slot's own host bytes at the cache's format ([`super::plan::estimated_snapshot_bytes`]), not a flat fp16-era
+        // 8 MiB: the pool is sized in snapshot slots, and a q4 snapshot is 2.8x smaller than an fp16 one
+        let snapshot_bytes = self.m.snapshot_bytes_per_slot();
+        eprintln!("rexl3 event=dsv41_prefix_snapshots slots={snaps} snapshot_bytes={snapshot_bytes} (field patch P2)");
         let budget = CacheBudget {
             snapshot_slots: snaps,
             page_blocks: self.m.max_context().div_ceil(crate::kvtables::BLOCK_TOKENS) * snaps,
-            snapshot_bytes: ESTIMATED_SNAPSHOT_BYTES,
+            snapshot_bytes,
             page_bytes: 0,
         };
         self.with_prefix_cache(namespace, budget)
@@ -219,6 +244,11 @@ impl<R: Dsv41Runtime> Dsv41Backend<R> {
 
     pub fn chunk(&self) -> usize {
         self.chunk
+    }
+
+    /// Change the prefill grid between idle real-pack checks. Serving keeps the build-time value.
+    pub fn set_chunk(&mut self, rows: usize) {
+        self.chunk = rows.clamp(1, self.m.chunk_rows());
     }
 
     fn dead(&self) -> bool {
@@ -491,7 +521,8 @@ impl<R: Dsv41Runtime> Backend for Dsv41Backend<R> {
         gb_engine::StepBudgetSource::BORROWED_GB10_QWEN
     }
     fn graph_counters(&self) -> gb_engine::GraphTelemetry {
-        gb_engine::GraphTelemetry::NoGraphs
+        // the decode step's segmented graphs (`REXL3_DSV41_GRAPH`): real capture/replay/eager counts, or `NoGraphs`
+        self.m.graph_telemetry()
     }
     fn prefix_free_pages(&self) -> gb_engine::FreePages {
         gb_engine::FreePages::NotReported("no page count yet; PR-B1a turns it on")
@@ -514,20 +545,34 @@ impl<R: Dsv41Runtime> Backend for Dsv41Backend<R> {
     }
 
     fn score_rows_supported(&self) -> bool {
-        true
+        // Single-node requests return compact records; a TP group keeps the original full-row readout. Both read out in 64-row
+        // tiles, so a build whose chunk cannot hold one refuses the readout (`readout_refusal`); generation is unchanged.
+        self.score_rows_refusal().is_none()
     }
 
-    fn score_all_rows(&mut self, on: bool) {
-        self.all_rows = on;
-        self.score_rows = Vec::new();
+    fn score_rows_refusal(&self) -> Option<String> {
+        readout_refusal(self.m.chunk_rows())
+    }
+
+    fn score_begin(&mut self, slot: usize, all_rows: bool) {
+        if all_rows {
+            self.score_rows.clear();
+        }
+        let records = (all_rows && self.m.row_records_supported())
+            .then(|| gb_engine::score::RowRecords::new(gb_engine::score::RECORD_TOP.min(self.m.vocab_size())));
+        self.scores.insert(slot, ScoreSlot { all_rows, records });
     }
 
     fn take_score_rows(&mut self) -> Vec<Vec<f32>> {
         std::mem::take(&mut self.score_rows)
     }
 
-    /// One score slice. `all_rows` keeps every row's full-vocabulary logits (the oracle's teacher-forced readout);
-    /// otherwise only the prompt's last row is read out, which is what decisions scoring asks for.
+    fn take_score_records(&mut self, slot: usize) -> Option<gb_engine::score::RowRecords> {
+        self.scores.remove(&slot).and_then(|s| s.records)
+    }
+
+    /// One score slice. A per-slot all-rows request appends compact device records; a last-row request reads only the
+    /// prompt's final full row for decisions scoring.
     fn score_slice(
         &mut self,
         slot: usize,
@@ -541,8 +586,28 @@ impl<R: Dsv41Runtime> Backend for Dsv41Backend<R> {
         self.settle();
         let n = prompt.len();
         let cuts = if self.prefix.is_some() { cuts } else { &[] };
-        let slice_end = self.compute_slice_end(done, n, cuts);
-        let all_rows = self.all_rows;
+        let Some(score) = self.scores.get(&slot) else {
+            return Err(gb_engine::score::unsupported_backend());
+        };
+        let all_rows = score.all_rows;
+        if all_rows {
+            // Defence in depth: the engine refuses such a request at validation, before any slot is reserved.
+            if let Some(why) = self.score_rows_refusal() {
+                self.scores.remove(&slot);
+                return Err(BackendError::refused(why));
+            }
+        }
+        // DeepSeek readout has its own fixed 64-row trunk below. Do not let the generation prefill grid change its
+        // row-count-dependent MoE/MLA arithmetic; the scheduler's chunk applies to generation, not this readout.
+        // Keep one readout slice on a whole number of 64-row tiles (the chunk rounded down to a multiple of
+        // HEAD_ROWS) so the engine can run other slots and request timeouts between slices while preserving tile
+        // alignment and state across slices.
+        let slice_end = if all_rows && self.m.row_records_supported() {
+            let tiles_per_slice = (self.chunk / super::model::HEAD_ROWS).max(1);
+            (done + tiles_per_slice * super::model::HEAD_ROWS).min(n)
+        } else {
+            self.compute_slice_end(done, n, cuts)
+        };
         let has_prefix = self.prefix.is_some();
         let mut taken: Vec<u32> = Vec::new();
         let mut captured: Vec<Captured> = Vec::new();
@@ -565,10 +630,22 @@ impl<R: Dsv41Runtime> Backend for Dsv41Backend<R> {
             let mut rows_out = Vec::new();
             for &seg_end in &waypoints {
                 let is_cut = active_cuts.contains(&seg_end);
-                if all_rows {
-                    // the head holds `HEAD_ROWS` full rows, and a segment is up to the chunk (512 on one node, more on
-                    // a group): read it out in pieces of the head, which the row-invariant prefill makes the same
-                    // arithmetic as one forward over the segment
+                if all_rows && self.m.row_records_supported() {
+                    // A segment may exceed the 64-row head. Each tile runs the same row-invariant prefill and is reduced
+                    // on the device before the next tile reuses the head buffers. Only the prompt's final tile downloads
+                    // a full row; intermediate tiles return just their compact records.
+                    let mut at = cur;
+                    while at < seg_end {
+                        let end = (at + super::model::HEAD_ROWS).min(seg_end);
+                        let chosen: Vec<i32> = (at..end).map(|i| prompt.get(i + 1).map_or(-1, |&t| t as i32)).collect();
+                        let need_last_logits = seg_end == n && end == seg_end;
+                        let rec = self.scores.get_mut(&slot).and_then(|s| s.records.as_mut()).expect("single-node records");
+                        let last = self.m.prefill_record_rows(slot, at, &prompt[at..end], &chosen, need_last_logits, rec)?;
+                        rows_out.push(last);
+                        at = end;
+                    }
+                } else if all_rows {
+                    // Preserve the TP group's original served path: every row comes back in full for host f64 reduction.
                     let mut at = cur;
                     while at < seg_end {
                         let end = (at + super::model::HEAD_ROWS).min(seg_end);
@@ -604,10 +681,10 @@ impl<R: Dsv41Runtime> Backend for Dsv41Backend<R> {
         };
         match run(&mut taken, &mut captured) {
             Ok(rows) => {
-                let last = rows.last().cloned().unwrap_or_default();
-                if all_rows {
-                    self.score_rows.extend(rows);
+                if all_rows && !self.m.row_records_supported() {
+                    self.score_rows.extend(rows.iter().cloned());
                 }
+                let last = rows.last().cloned().unwrap_or_default();
                 Ok(gb_engine::score::ScoreStep { done: slice_end, row: (slice_end == n).then_some(last), captured })
             }
             Err(e) => {
@@ -617,6 +694,7 @@ impl<R: Dsv41Runtime> Backend for Dsv41Backend<R> {
                 for c in captured {
                     self.m.release_prefix(c.handle.snap);
                 }
+                self.scores.remove(&slot);
                 self.record(&format!("score of slot {slot}"), &e);
                 self.drop_slot(slot);
                 Err(self.fatal.clone().unwrap_or_else(|| BackendError::retryable(e.to_string())))
@@ -923,6 +1001,12 @@ impl<R: Dsv41Runtime> Backend for Dsv41Backend<R> {
     }
 
     fn release(&mut self, slot: usize) {
+        // A cancelled or failed TP readout leaves its rows in the shared vector: drop them once no other TP readout is in flight
+        // (concurrent TP readouts still share the vector; a per-slot map is the follow-up).
+        let tp_readout = self.scores.remove(&slot).is_some_and(|s| s.all_rows && s.records.is_none());
+        if tp_readout && !self.scores.values().any(|s| s.all_rows && s.records.is_none()) {
+            self.score_rows.clear();
+        }
         if slot == 0 {
             self.tree = None;
         }
@@ -940,6 +1024,18 @@ impl<R: Dsv41Runtime> Backend for Dsv41Backend<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_readout_is_refused_by_name_below_one_head_tile_and_served_at_it() {
+        for rows in [1usize, 32, 40, 63] {
+            let why = readout_refusal(rows).unwrap_or_else(|| panic!("a {rows}-row build must refuse the readout"));
+            assert!(why.contains("--prefill-chunk 64") && why.contains("generation is unaffected"), "{why}");
+        }
+        assert_eq!(readout_refusal(super::super::model::HEAD_ROWS), None, "one head tile serves the readout");
+        for rows in [128usize, 512, 2048] {
+            assert_eq!(readout_refusal(rows), None, "{rows} rows serve the readout");
+        }
+    }
 
     #[test]
     fn prefix_namespace_separates_packs_formats_and_mtp() {
@@ -1039,6 +1135,9 @@ mod degraded_tree_tests {
 
     const VOCAB: usize = 512;
 
+    /// A priced snapshot slot, so a test can tell the runtime's own figure from the flat estimate.
+    const MOCK_SNAPSHOT_BYTES: u64 = 3 << 20;
+
     /// The candidates after `prefix`: a pure function of the tokens before a row (the serial-exact contract), so the expected
     /// bits are computed here without the backend.
     fn row_after(prefix: &[u32], candidates: usize) -> RowOutput {
@@ -1092,6 +1191,10 @@ mod degraded_tree_tests {
         }
         fn chunk_rows(&self) -> usize {
             8
+        }
+        /// A priced runtime: the prefix pool must be sized from this, not from the flat estimate.
+        fn snapshot_bytes_per_slot(&self) -> u64 {
+            MOCK_SNAPSHOT_BYTES
         }
         fn trees_capable(&self) -> bool {
             true
@@ -1159,6 +1262,23 @@ mod degraded_tree_tests {
 
     fn backend(committed: Vec<Vec<u32>>) -> Dsv41Backend<MockRt> {
         Dsv41Backend::new(MockRt { committed, pending: BTreeMap::new(), last: None })
+    }
+
+    /// **The prefix cache's slot budget is the runtime's own figure.** `with_default_prefix_cache` sizes the pool from
+    /// [`Dsv41Runtime::snapshot_bytes_per_slot`] — the cache's format at the reference prefix — and never from the flat
+    /// [`ESTIMATED_SNAPSHOT_BYTES`] a runtime that cannot price itself falls back to.
+    #[test]
+    fn the_prefix_cache_budget_takes_its_snapshot_bytes_from_the_runtime() {
+        let be = backend(vec![vec![1, 2, 3]]).with_default_prefix_cache(7);
+        let caps = be.prefix.as_ref().expect("the cache is on");
+        assert_eq!(caps.namespace, 7);
+        assert_eq!(caps.budget.snapshot_bytes, MOCK_SNAPSHOT_BYTES);
+        assert_ne!(caps.budget.snapshot_bytes, ESTIMATED_SNAPSHOT_BYTES, "priced, not the flat estimate");
+        // the pages are one whole context a slot, in the family's own fixed pool
+        assert_eq!(
+            caps.budget.page_blocks,
+            be.m.max_context().div_ceil(crate::kvtables::BLOCK_TOKENS) * caps.budget.snapshot_slots
+        );
     }
 
     /// A tree on `slot`: row 0 the root, rows 1-2 one branch, rows 3-4 a second branch off the root (two leaves).

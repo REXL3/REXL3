@@ -419,18 +419,19 @@ mod gpu {
         CudaError::check(rc)
     }
 
-    /// Workspace bytes `attn` needs for `n_seq` sequences at a block of `rows` rows (8 or 16).
+    /// Workspace bytes `attn` needs for `n_seq` sequences at a block of `rows` rows (4, 8 or 16).
     pub fn attn_workspace_bytes(n_seq: usize, window: usize, n_q_heads: usize, rows: usize) -> usize {
         unsafe { ffi::gb_dflash_attn_workspace_bytes(n_seq as i32, window as i32, n_q_heads as i32, rows as i32) }
     }
 
-    /// Draft attention for `n_seq` blocks of `rows` rows (the draft block: 8 the trained value, 16 the depth study's
-    /// `REXL3_DRAFT_BLOCK`). `q` bf16 `[n_seq*rows, n_q_heads, 128]` and `block_k`, `block_v` bf16
+    /// Draft attention for `n_seq` blocks of `rows` rows (the draft block: 8 the trained value, 4 a low-acceptance block,
+    /// 16 the depth study's `REXL3_DRAFT_BLOCK`). `q` bf16 `[n_seq*rows, n_q_heads, 128]` and `block_k`, `block_v` bf16
     /// `[n_seq*rows, n_kv_heads, 128]` are already normed and roped; `kc`/`vc` are this layer's ring buffers; `slots` and
     /// `p` are i32 `[n_seq]` (cache slot, and the position of block row 0 = committed context length). Row `t` sees the
     /// ring positions `kpos >= p + t - window`, `kpos < p`, and block rows `0..=t`. `out` bf16 `[n_seq*rows, n_q_heads*128]`.
     /// `ws` is caller scratch of `attn_workspace_bytes` (contents irrelevant on entry; reusable across layers).
-    /// In-block attention is causal, so rows 0..7 of a 16-row block are the 8-row block's bits exactly.
+    /// In-block attention is causal, so rows 0..7 of a 16-row block and rows 0..3 of a 4-row block are the 8-row block's
+    /// bits exactly (a bidirectional block attends only keys `0..rows-1`; use [`attn_vis`]).
     #[allow(clippy::too_many_arguments)]
     pub fn attn(
         q: &DevBuf,
@@ -1738,6 +1739,136 @@ mod tests {
             }
         }
 
+        /// A 4-row block against the f64 reference (the low-acceptance block: `MIN_DRAFT_BLOCK`). The reference is block
+        /// agnostic, so it pins the new ROWS=4 instantiation's arithmetic at the same edge positions as the 8- and 16-row
+        /// blocks, in a batch too.
+        #[test]
+        fn attn_block4_matches_the_reference() {
+            let Some(st) = dev() else { return };
+            for (i, &p) in [1usize, 63, 64, 65, 2040, 2055, 2560, 2561, 4607].iter().enumerate() {
+                run_attn_case_block(&st, &[p], &[i % 4], 300 + i as u64, 0, 4);
+            }
+            run_attn_case_block(&st, &[0, 7, 100, 2047], &[0, 1, 2, 3], 321, 0, 4);
+            run_attn_case_block(&st, &[2048, 2049, 2600, 5000], &[3, 2, 1, 0], 322, 0, 4);
+        }
+
+        /// Bit-exact rows 0..3 of the 4-row block against rows 0..3 of the 8-row block for a CAUSAL block, at `qh` query
+        /// over `kvh` key/value heads (16 over 4 is group 4, 16 over 2 is group 8): a row's context keys do not change with
+        /// the block and in-block attention is causal, so a shorter block may only PROPOSE fewer levels, never move the ones
+        /// the trained block already had. A bidirectional block attends only keys `0..rows-1`, so it is not covered here.
+        fn assert_block4_causal_rows_equal_block8_rows(st: &Stream, qh: usize, kvh: usize, seed: u64) {
+            let n_seq = 4usize;
+            let layout = DraftCtxLayout::with_kv_heads(n_seq, kvh);
+            let mut rng = Rng(seed);
+            for &p in &[1usize, 63, 2047, 2048, 4607] {
+                let (cells, w) = (layout.bytes_per_layer_buffer() / 2, kvh * 128);
+                let (mut kc, mut vc) = (vec![0u16; cells], vec![0u16; cells]);
+                let k = rng.vec(p * w, -2.0, 2.0).iter().map(|&x| f32_to_bf16(x)).collect::<Vec<_>>();
+                let v = rng.vec(p * w, -2.0, 2.0).iter().map(|&x| f32_to_bf16(x)).collect::<Vec<_>>();
+                for s in 0..n_seq {
+                    for pos in layout.ctx_window_start(p)..p {
+                        let o = layout.elem_offset(s, pos);
+                        kc[o..o + w].copy_from_slice(&k[pos * w..(pos + 1) * w]);
+                        vc[o..o + w].copy_from_slice(&v[pos * w..(pos + 1) * w]);
+                    }
+                }
+                // one draw at the 8-row shape; the 4-row block runs the same rows 0..3 of every sequence
+                let q8 = rng.vec(n_seq * 8 * qh * 128, -2.0, 2.0).iter().map(|&x| f32_to_bf16(x)).collect::<Vec<_>>();
+                let bk8 = rng.vec(n_seq * 8 * kvh * 128, -2.0, 2.0).iter().map(|&x| f32_to_bf16(x)).collect::<Vec<_>>();
+                let bv8 = rng.vec(n_seq * 8 * kvh * 128, -2.0, 2.0).iter().map(|&x| f32_to_bf16(x)).collect::<Vec<_>>();
+                let head4 = |v: &[u16], w: usize| -> Vec<u16> {
+                    let mut out = Vec::with_capacity(n_seq * 4 * w);
+                    for s in 0..n_seq {
+                        let o = s * 8 * w;
+                        out.extend_from_slice(&v[o..o + 4 * w]);
+                    }
+                    out
+                };
+                let mut outs: Vec<Vec<u16>> = Vec::new();
+                for rows in [8usize, 4] {
+                    let (q, bk, bv) = if rows == 8 {
+                        (q8.clone(), bk8.clone(), bv8.clone())
+                    } else {
+                        (head4(&q8, qh * 128), head4(&bk8, kvh * 128), head4(&bv8, kvh * 128))
+                    };
+                    let (dq, dbk, dbv) =
+                        (DevBuf::from_slice(&q).unwrap(), DevBuf::from_slice(&bk).unwrap(), DevBuf::from_slice(&bv).unwrap());
+                    let (dkc, dvc) = (DevBuf::from_slice(&kc).unwrap(), DevBuf::from_slice(&vc).unwrap());
+                    let slots: Vec<i32> = (0..n_seq as i32).collect();
+                    let pv: Vec<i32> = vec![p as i32; n_seq];
+                    let (dslots, dp) = (DevBuf::from_slice(&slots).unwrap(), DevBuf::from_slice(&pv).unwrap());
+                    let mut ws = DevBuf::alloc(attn_workspace_bytes(n_seq, 2048, qh, rows)).unwrap();
+                    let mut out = DevBuf::zeroed(n_seq * rows * qh * 128 * 2).unwrap();
+                    attn_vis(
+                        &dq, &dbk, &dbv, &dkc, &dvc, &dslots, &dp, n_seq, qh, kvh, layout.cap, 2048, rows, true, &mut ws,
+                        &mut out, st,
+                    )
+                    .unwrap();
+                    st.sync().unwrap();
+                    outs.push(out.to_vec().unwrap());
+                }
+                // the 8-row block's rows 0..3 of every sequence, side by side, are the 4-row block's output
+                let (b8, b4) = (&outs[0], &outs[1]);
+                assert!(b4.iter().any(|&x| x != 0));
+                for s in 0..n_seq {
+                    for t in 0..4 {
+                        let a = (s * 8 + t) * qh * 128;
+                        let b = (s * 4 + t) * qh * 128;
+                        assert_eq!(
+                            &b8[a..a + qh * 128],
+                            &b4[b..b + qh * 128],
+                            "qh {qh} kvh {kvh} P {p} seq {s} row {t}: the 4-row block moved a trained level"
+                        );
+                    }
+                }
+            }
+        }
+
+        /// A row's context keys do not change with the block and in-block attention is causal, so rows 0..3 of the 4-row
+        /// block must be the 8-row block's rows 0..3 bit for bit for a causal draft (the group-4 build here: 16 query over
+        /// 4 key/value heads).
+        #[test]
+        fn attn_block4_rows_equal_block8_rows() {
+            let Some(st) = dev() else { return };
+            assert_block4_causal_rows_equal_block8_rows(&st, 16, 4, 77);
+        }
+
+        /// The group-8 build (16 query over 2 key/value heads: the Qwen4-35B-A3B draft) at the 4-row block, causal: parity
+        /// with the f64 reference at the edge positions and in a batch, and rows 0..3 bit-exact against the group-8 8-row
+        /// block (a causal shorter block may only propose fewer levels).
+        #[test]
+        fn attn_group8_block4_causal_matches_reference_and_block8_rows() {
+            let Some(st) = dev() else { return };
+            for (i, &p) in [1usize, 63, 64, 65, 2040, 2047, 2048, 2055, 2560, 2561, 4607].iter().enumerate() {
+                run_attn_case_heads(&st, &[p], &[i % 4], 600 + i as u64, 0, 4, true, 16, 2);
+            }
+            run_attn_case_heads(&st, &[0, 7, 100, 2047], &[0, 1, 2, 3], 620, 0, 4, true, 16, 2);
+            run_attn_case_heads(&st, &[2048, 2049, 2600, 5000], &[3, 2, 1, 0], 621, 0, 4, true, 16, 2);
+            assert_block4_causal_rows_equal_block8_rows(&st, 16, 2, 78);
+        }
+
+        /// The bidirectional 4-row block on the group-4 build (a draft trained with `is_causal: false`): parity with the
+        /// f64 reference at the edge positions and in a batch, and the visibility flag is read at block 4 (bidirectional
+        /// rows attend only block keys `0..3`, so they are not the 8-row block's rows 0..3; the CPU reference is the oracle).
+        #[test]
+        fn attn_group4_block4_bidirectional_matches_the_reference() {
+            let Some(st) = dev() else { return };
+            for (i, &p) in [1usize, 63, 64, 65, 2040, 2047, 2048, 2055, 2560, 2561, 4607].iter().enumerate() {
+                run_attn_case_vis(&st, &[p], &[i % 4], 700 + i as u64, 0, 4, false);
+            }
+            run_attn_case_vis(&st, &[0, 7, 100, 2047], &[0, 1, 2, 3], 721, 0, 4, false);
+            run_attn_case_vis(&st, &[2048, 2049, 2600, 5000], &[3, 2, 1, 0], 722, 0, 4, false);
+            let (_, bidir) = run_attn_case_vis(&st, &[100], &[1], 730, 0, 4, false);
+            let (_, causal) = run_attn_case_vis(&st, &[100], &[1], 730, 0, 4, true);
+            assert_ne!(bidir, causal, "the visibility flag changed nothing at block 4");
+            let qw = 32 * 128;
+            assert_eq!(
+                bidir[3 * qw..],
+                causal[3 * qw..],
+                "the last row of a 4-row block sees the same keys under both visibilities"
+            );
+        }
+
         /// A 16-row block against the f64 reference at the same edge positions (the depth study's block: rows 8..15 are new,
         /// rows 0..7 are the trained ones).
         #[test]
@@ -2464,12 +2595,17 @@ mod tests {
                 println!("ctx_kv n {n}: {us:.1} us/launch");
             }
             drop(cache);
-            // attention
-            for (ps, sl) in
-                [(vec![2048usize], vec![0usize]), (vec![512], vec![0]), (vec![2048, 2048, 2048, 2048], vec![0, 1, 2, 3])]
-            {
-                let us = run_attn_case(&st, &ps, &sl, 9, 100);
-                println!("attn n_seq {} P {}: {us:.1} us/layer", ps.len(), ps[0]);
+            // attention (the 4-row low-acceptance block against the trained 8-row one: the same context, a quarter of the
+            // block rows), on the group-4 build (32 query over 8 key/value heads) and the group-8 Qwen4 build (16 over 2)
+            for (qh, kvh) in [(32usize, 8usize), (16, 2)] {
+                for (ps, sl) in
+                    [(vec![2048usize], vec![0usize]), (vec![512], vec![0]), (vec![2048, 2048, 2048, 2048], vec![0, 1, 2, 3])]
+                {
+                    for rows in [8usize, 4] {
+                        let (us, _) = run_attn_case_heads(&st, &ps, &sl, 9, 100, rows, true, qh, kvh);
+                        println!("attn {qh}/{kvh} n_seq {} P {} rows {rows}: {us:.1} us/layer", ps.len(), ps[0]);
+                    }
+                }
             }
             // walk with a full-size codebook
             let (v, rank, rows, k) = (248320usize, 256usize, 7usize, 16usize);

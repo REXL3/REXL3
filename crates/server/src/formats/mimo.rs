@@ -29,6 +29,11 @@ impl MiMoFormat {
     }
 }
 
+/// What stays a control token inside message data: the reasoning block and tool-call markers of an assistant message a client sends
+/// back as generated.
+pub const DATA_POLICY: crate::chat_data::DataPolicy =
+    crate::chat_data::DataPolicy { assistant: &["<think>", "</think>", "<tool_call>", "</tool_call>"], everywhere: &[] };
+
 impl ChatFormat for MiMoFormat {
     fn id(&self) -> &'static str {
         ENTRY.id
@@ -52,6 +57,19 @@ impl ChatFormat for MiMoFormat {
 
     fn starts_in_reasoning(&self, prompt: &str) -> bool {
         prompt.trim_end_matches('\n').ends_with("<think>") && !prompt.ends_with("</think>\n\n")
+    }
+
+    /// Message data is encoded as text (`chat_data`): a request with no control-token spelling in it encodes as before.
+    fn encode_chat(
+        &self,
+        tok: &Tok,
+        messages: &Value,
+        kwargs: &Map<String, Value>,
+        max_bytes: usize,
+    ) -> Option<Result<(Vec<u32>, bool), ApiError>> {
+        Some(crate::chat_data::encode_template_chat(tok, &self.template, &DATA_POLICY, messages, kwargs, max_bytes, |t| {
+            self.starts_in_reasoning(t)
+        }))
     }
 
     fn tool_syntax(&self) -> ToolSyntax {

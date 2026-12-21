@@ -71,6 +71,7 @@ fn real_opts() -> ModelOptions {
         max_context: env_usize("REXL3_QWEN4_CTX", 16_384),
         prefill_rows: env_usize("REXL3_QWEN4_PREFILL_ROWS", 1024),
         warm: false,
+        kv_fmt: gb_cuda::qfn_kv::QfnKvFmt::Bf16,
     }
 }
 

@@ -27,11 +27,12 @@ use super::weights::{DeepseekV41Weights, MtpExpert, Tensor};
 use crate::error::ModelError;
 use gb_cuda::dsv4_attn::{CompressorPack, Dsv4Config, IndexerPack, MlaDsv4, MlaDsv4Pack, SharedRope};
 use gb_cuda::dsv4_moe::{Dsv4Dims, Dsv4Router, HcSite};
-use gb_cuda::exl3_linear::{Exl3Dims, Exl3Weights};
+use gb_cuda::exl3_linear::Exl3Weights;
 use gb_cuda::expert_cache::{ExpertCache, Lease};
 use gb_cuda::fp8_linear::Fp8Weights;
 use gb_cuda::DevBuf;
 use gb_exl3::checkpoint::{Checkpoint, Group};
+use gb_exl3::Codebook;
 use std::sync::Arc;
 
 /// The shared expert's three FP8 matrices: `down(act(gate(x)) * up(x))`.
@@ -53,29 +54,40 @@ impl Dsv4Mlp {
 /// twice and no per-expert allocation exists.
 #[derive(Clone, Copy, Debug)]
 pub struct Exl3Slot {
-    pub dims: Exl3Dims,
+    pub k: usize,
+    pub n: usize,
+    /// Twice the bits per weight, exactly as the pack stores it (`trellis.shape[2] / 8`): odd for the half-integer
+    /// widths 1.5/2.5/3.5 bpw, which is why this is not a `bits` (that would round 3 to 1 and slice the trellis short).
+    pub k2: usize,
+    pub codebook: Codebook,
     pub trellis: u64,
     pub suh: u64,
     pub svh: u64,
 }
 
 impl Exl3Slot {
-    /// Where projection `g` of one expert lands in that expert's cache record: its own dims and bit width (the pack is mixed-K, so
-    /// two experts of one layer differ), and the `trellis`/`suh`/`svh` offsets of [`super::weights::Expert::record_layout`] for
-    /// this projection (`offs` is that projection's row: trellis, mul1, suh, svh).
-    fn of(g: &Group, offs: [u64; 4]) -> Result<Self, ModelError> {
-        let dims = Exl3Dims {
-            k: g.k,
-            n: g.n,
-            bits: Exl3Weights::bits_of(g).map_err(|e| ModelError::Config(e.to_string()))?,
-            codebook: g.codebook,
-        };
+    /// Where projection `g` of one expert lands in that expert's cache record: its own geometry and stored width (the pack
+    /// is mixed-K, so two experts of one layer differ), and the `trellis`/`suh`/`svh` offsets of
+    /// [`super::weights::Expert::record_layout`] for this projection (`offs` is that projection's row: trellis, mul1, suh, svh).
+    pub fn of(g: &Group, offs: [u64; 4]) -> Result<Self, ModelError> {
+        let k2 = Exl3Weights::k2_of(g).map_err(|e| ModelError::Config(e.to_string()))?;
         if g.bias {
             // a bias would sit after `svh`; the pack's experts have none, and a slot that silently skipped it would decode wrong
             return Err(ModelError::Config(format!("{}: a streamed expert with a bias is not supported", g.prefix)));
         }
-        Ok(Self { dims, trellis: offs[0], suh: offs[2], svh: offs[3] })
+        Ok(Self { k: g.k, n: g.n, k2, codebook: g.codebook, trellis: offs[0], suh: offs[2], svh: offs[3] })
     }
+
+    /// Bytes of this projection's trellis view: `8 * k2` int16 words a 16x16 tile, so `(k / 16) * (n / 16) * (8 * k2) * 2`
+    /// — the exact figure for an odd `k2` as much as an even one.
+    pub fn trellis_bytes(&self) -> usize {
+        slot_trellis_bytes(self.k, self.n, self.k2)
+    }
+}
+
+/// The bytes one projection's trellis occupies at width `k2` (twice the bits): a 16x16 tile is `8 * k2` int16 words.
+pub fn slot_trellis_bytes(k: usize, n: usize, k2: usize) -> usize {
+    (k / 16) * (n / 16) * (8 * k2) * 2
 }
 
 /// The three groups of one streamed expert, and the lease that keeps their slot from being evicted while a GEMM reads it.
@@ -152,14 +164,18 @@ impl ExpertsDevice {
         })?;
         let mut groups = Vec::with_capacity(3);
         for s in geometry {
-            let d = s.dims;
             let view = |off: u64, bytes: usize| {
                 cache.slot_view(slot, off as usize, bytes).map_err(|e| ModelError::Config(e.to_string()))
             };
-            let trellis = view(s.trellis, (d.k / 16) * (d.n / 16) * 16 * d.bits * 2)?;
-            let suh = view(s.suh, d.k * 2)?;
-            let svh = view(s.svh, d.n * 2)?;
-            groups.push(Exl3Weights::from_dims(d, trellis, suh, svh, None).map_err(|e| ModelError::Config(e.to_string()))?);
+            let trellis = view(s.trellis, s.trellis_bytes())?;
+            let suh = view(s.suh, s.k * 2)?;
+            let svh = view(s.svh, s.n * 2)?;
+            // `from_dims_k2`: this slot's own `k2`, kept exact, so an odd width (1.5/2.5/3.5 bpw) is the width the
+            // record actually holds and every later kernel runs it rather than a halved one.
+            groups.push(
+                Exl3Weights::from_dims_k2(s.k, s.n, s.k2, s.codebook, trellis, suh, svh, None)
+                    .map_err(|e| ModelError::Config(e.to_string()))?,
+            );
         }
         Ok(ExpertGroups::Streamed(StreamedGroups { lease, groups }))
     }
@@ -948,6 +964,19 @@ pub fn bind(
     Ok(Dsv41Device { embed, final_norm, head, layers, mtp, mtp_gpu, engram, uploaded_bytes: layout.upload_bytes, rope_bytes })
 }
 
+/// The DeepSeek-V4.1 grouped resident fast MoE switch (`REXL3_DSV41_FAST_MOE`): **on unless explicitly disabled**.
+///
+/// This is the shipped default — the grouped path is what removes the per-layer stream synchronizations of decode — so an
+/// unset, empty or unreadable value means on. Only an explicit `0`, `off`, `false` or `no` (any case) turns it off, a
+/// sampling/debugging opt-out rather than a tuning knob (CONTRIBUTING section 6: the switch ships at its default, so no
+/// profile pins it).
+pub fn fast_moe_enabled(val: Option<&str>) -> bool {
+    match val {
+        None => true,
+        Some(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"),
+    }
+}
+
 /// **Phase two of the boot's expert binding**: for every layer, the experts the (measured) slab holds become
 /// [`Exl3Weights::from_parts`] views of that layer's region, and the rest are reached through `cache` — built over the layout's own
 /// streaming-window region, so nothing is allocated here.
@@ -999,7 +1028,7 @@ pub fn bind_experts(
             });
         }
         let layer_all_resident = !layer_has_streamed && resident.iter().any(|r| r.is_some());
-        let fast_moe = std::env::var_os("REXL3_DSV41_FAST_MOE").is_some_and(|v| v == "1");
+        let fast_moe = fast_moe_enabled(std::env::var("REXL3_DSV41_FAST_MOE").ok().as_deref());
         let fast_desc = if fast_moe && layer_all_resident {
             let opts: Vec<Option<&[Exl3Weights]>> = resident.iter().map(|r| r.as_deref()).collect();
             gb_cuda::dsv4_moe::build_expert_descs_sparse(&opts, cfg.hidden, inter)

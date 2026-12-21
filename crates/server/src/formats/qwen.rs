@@ -2,6 +2,7 @@
 //! `<|vision_start|><|image_pad|><|vision_end|>` images. This is what the server did before formats existed, unchanged.
 
 use crate::api::{self, ApiError};
+use crate::chat_data::DataPolicy;
 use crate::chat_format::{render_normalized, ChatFormat, FormatEntry, RenderedChat};
 use crate::template::{ChatTemplate, TemplateError};
 use crate::tokenizer::Tok;
@@ -29,6 +30,12 @@ fn open(dir: &Path) -> Result<Box<dyn ChatFormat>, String> {
     let src = std::fs::read_to_string(dir.join("chat_template.jinja")).map_err(|e| format!("chat_template.jinja: {e}"))?;
     Ok(Box::new(QwenFormat::new(&src).map_err(|e| e.to_string())?))
 }
+
+/// What stays a control token inside message data: the reasoning block and tool-call markers of an assistant message a client sends
+/// back as it was generated. A user message wrapped in `<tool_response>` tags (which the template reads to find the last query) is
+/// data like any other text.
+pub const DATA_POLICY: DataPolicy =
+    DataPolicy { assistant: &["<think>", "</think>", "<tool_call>", "</tool_call>"], everywhere: &[] };
 
 pub struct QwenFormat {
     template: ChatTemplate,
@@ -73,6 +80,19 @@ impl ChatFormat for QwenFormat {
 
     fn starts_in_reasoning(&self, prompt: &str) -> bool {
         prompt.trim_end_matches('\n').ends_with("<think>") && !prompt.ends_with("</think>\n\n")
+    }
+
+    /// Message data is encoded as text (`chat_data`): a request with no control-token spelling in it encodes as before.
+    fn encode_chat(
+        &self,
+        tok: &Tok,
+        messages: &Value,
+        kwargs: &Map<String, Value>,
+        max_bytes: usize,
+    ) -> Option<Result<(Vec<u32>, bool), ApiError>> {
+        Some(crate::chat_data::encode_template_chat(tok, &self.template, &DATA_POLICY, messages, kwargs, max_bytes, |t| {
+            self.starts_in_reasoning(t)
+        }))
     }
 
     fn tool_syntax(&self) -> ToolSyntax {

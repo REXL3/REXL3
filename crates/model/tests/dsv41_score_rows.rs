@@ -3,7 +3,7 @@
 use gb_engine::{Backend, RowOutput};
 use gb_model::error::ModelError;
 use gb_model::families::deepseek_v41::backend::Dsv41Backend;
-use gb_model::families::deepseek_v41::model::{DraftRound, HEAD_ROWS};
+use gb_model::families::deepseek_v41::model::{scratch_rows, DraftRound, HEAD_ROWS};
 use gb_model::families::deepseek_v41::tp_runtime::Dsv41Runtime;
 use gb_model::forward::Candidates;
 use gb_model::rows::RowBatch;
@@ -12,7 +12,9 @@ use gb_model::rows::RowBatch;
 /// readout with `[position, token]`, so a stitched readout shows where every row came from.
 struct HeadRt {
     chunk: usize,
+    compact: bool,
     reads: Vec<(usize, usize)>,
+    last_row_reads: Vec<usize>,
 }
 
 impl gb_model::families::deepseek_v41::tree::TreeRoundHost for HeadRt {
@@ -35,7 +37,8 @@ impl Dsv41Runtime for HeadRt {
         false
     }
     fn chunk_rows(&self) -> usize {
-        self.chunk
+        // the model's scratch depth, as `Dsv41Model::chunk_rows` reports it: a `--prefill-chunk` below 32 builds 32 rows
+        scratch_rows(self.chunk)
     }
     fn begin_slot(&mut self, _slot: usize) -> Result<(), ModelError> {
         Ok(())
@@ -67,6 +70,50 @@ impl Dsv41Runtime for HeadRt {
         self.reads.push((start, tokens.len()));
         Ok(tokens.iter().enumerate().map(|(i, &t)| vec![(start + i) as f32, t as f32]).collect())
     }
+    fn row_records_supported(&self) -> bool {
+        self.compact
+    }
+    fn prefill_record_rows(
+        &mut self,
+        _slot: usize,
+        start: usize,
+        tokens: &[u32],
+        chosen: &[i32],
+        need_last_logits: bool,
+        out: &mut gb_engine::score::RowRecords,
+    ) -> Result<Vec<f32>, ModelError> {
+        assert_eq!(tokens.len(), chosen.len());
+        assert!(tokens.len() <= HEAD_ROWS);
+        // a readout piece must fit the model's scratch, as `Dsv41Model::forward` requires; a build below one tile must never get here
+        assert!(
+            tokens.len() <= scratch_rows(self.chunk),
+            "{} rows through a scratch of {}",
+            tokens.len(),
+            scratch_rows(self.chunk)
+        );
+        self.reads.push((start, tokens.len()));
+        if need_last_logits {
+            self.last_row_reads.push(start);
+        }
+        let prompt: Vec<u32> =
+            std::iter::once(tokens[0]).chain(chosen.iter().filter_map(|&t| (t >= 0).then_some(t as u32))).collect();
+        let rows: Vec<Vec<f32>> = tokens
+            .iter()
+            .enumerate()
+            .map(|(i, &t)| {
+                let mut row = vec![0.0f32; 32];
+                row[0] = (start + i) as f32;
+                row[1] = t as f32;
+                row
+            })
+            .collect();
+        let rec = gb_engine::score::RowRecords::from_rows(&rows, &prompt);
+        out.lse.extend(rec.lse);
+        out.chosen.extend(rec.chosen);
+        out.top_ids.extend(rec.top_ids);
+        out.top_logits.extend(rec.top_logits);
+        Ok(need_last_logits.then(|| rows.last().cloned().unwrap()).unwrap_or_default())
+    }
     fn propose_mtp(&mut self, _slot: usize, _tokens: &[u32], _max: usize) -> Result<Option<DraftRound>, ModelError> {
         Ok(None)
     }
@@ -78,9 +125,9 @@ impl Dsv41Runtime for HeadRt {
 #[test]
 fn an_all_rows_score_reads_a_long_prompt_out_in_pieces_of_the_head() {
     for (chunk, n) in [(512usize, 1_100usize), (2048, 2_050), (512, HEAD_ROWS), (512, HEAD_ROWS + 1), (512, 3)] {
-        let mut b = Dsv41Backend::new(HeadRt { chunk, reads: Vec::new() });
+        let mut b = Dsv41Backend::new(HeadRt { chunk, compact: true, reads: Vec::new(), last_row_reads: Vec::new() });
         let prompt: Vec<u32> = (0..n as u32).map(|i| i * 7 + 1).collect();
-        b.score_all_rows(true);
+        b.score_begin(0, true);
         let mut done = 0;
         while done < n {
             let step = b.score_slice(0, &prompt, done, &[]).unwrap_or_else(|e| panic!("chunk {chunk} n {n}: {e:?}"));
@@ -88,9 +135,19 @@ fn an_all_rows_score_reads_a_long_prompt_out_in_pieces_of_the_head() {
             assert_eq!(step.row.is_some(), step.done == n, "chunk {chunk} n {n}: the last row ends the prompt");
             done = step.done;
         }
-        let rows = b.take_score_rows();
-        let want: Vec<Vec<f32>> = prompt.iter().enumerate().map(|(i, &t)| vec![i as f32, t as f32]).collect();
-        assert_eq!(rows, want, "chunk {chunk} n {n}: one row per prompt token, in order");
+        let records = b.take_score_records(0).expect("compact records");
+        let want_rows: Vec<Vec<f32>> = prompt
+            .iter()
+            .enumerate()
+            .map(|(i, &t)| {
+                let mut row = vec![0.0f32; 32];
+                row[0] = i as f32;
+                row[1] = t as f32;
+                row
+            })
+            .collect();
+        let want = gb_engine::score::RowRecords::from_rows(&want_rows, &prompt);
+        assert_eq!(records, want, "chunk {chunk} n {n}: one compact record per prompt token, in order");
         let reads = &b.m.reads;
         assert!(reads.iter().all(|&(_, len)| (1..=HEAD_ROWS).contains(&len)), "chunk {chunk} n {n}: {reads:?}");
         let mut at = 0;
@@ -100,5 +157,183 @@ fn an_all_rows_score_reads_a_long_prompt_out_in_pieces_of_the_head() {
         }
         assert_eq!(at, n, "chunk {chunk} n {n}");
         assert_eq!(reads.len(), n.div_ceil(HEAD_ROWS), "chunk {chunk} n {n}: no more pieces than needed");
+        assert_eq!(
+            b.m.last_row_reads,
+            vec![(n - 1) / HEAD_ROWS * HEAD_ROWS],
+            "chunk {chunk} n {n}: only the final tile asks for full-vocabulary logits"
+        );
     }
+}
+
+#[test]
+fn concurrent_slots_keep_their_own_compact_records() {
+    let mut b = Dsv41Backend::new(HeadRt { chunk: 128, compact: true, reads: Vec::new(), last_row_reads: Vec::new() });
+    let prompts: Vec<Vec<u32>> = (0..2).map(|slot| (0..150u32).map(|i| slot * 100_000 + i * 11 + 3).collect()).collect();
+    b.score_begin(0, true);
+    b.score_begin(1, true);
+    let (mut d0, mut d1) = (0, 0);
+    while d0 < prompts[0].len() || d1 < prompts[1].len() {
+        if d0 < prompts[0].len() {
+            d0 = b.score_slice(0, &prompts[0], d0, &[]).unwrap().done;
+        }
+        if d1 < prompts[1].len() {
+            d1 = b.score_slice(1, &prompts[1], d1, &[]).unwrap().done;
+        }
+    }
+    for slot in 0..2usize {
+        let got = b.take_score_records(slot).expect("slot records");
+        let rows: Vec<Vec<f32>> = prompts[slot]
+            .iter()
+            .enumerate()
+            .map(|(i, &t)| {
+                let mut row = vec![0.0f32; 32];
+                row[0] = i as f32;
+                row[1] = t as f32;
+                row
+            })
+            .collect();
+        assert_eq!(got, gb_engine::score::RowRecords::from_rows(&rows, &prompts[slot]), "slot {slot} was contaminated");
+        b.release(slot);
+        assert!(b.take_score_records(slot).is_none());
+    }
+}
+
+#[test]
+fn a_runtime_without_compact_records_keeps_the_full_row_readout() {
+    let mut b = Dsv41Backend::new(HeadRt { chunk: 128, compact: false, reads: Vec::new(), last_row_reads: Vec::new() });
+    assert!(b.score_rows_supported());
+    let prompt: Vec<u32> = (0..150u32).map(|i| i * 7 + 1).collect();
+    b.score_begin(0, true);
+    let mut done = 0;
+    while done < prompt.len() {
+        done = b.score_slice(0, &prompt, done, &[]).unwrap().done;
+    }
+    let want: Vec<Vec<f32>> = prompt.iter().enumerate().map(|(i, &t)| vec![i as f32, t as f32]).collect();
+    assert_eq!(b.take_score_rows(), want, "TP full rows must retain their original contents and order");
+    assert!(b.take_score_records(0).is_none(), "TP does not fabricate compact records");
+    assert_eq!(b.m.reads, vec![(0, 64), (64, 64), (128, 22)]);
+}
+
+/// A long readout must not be taken in one slice: the first slice leaves rows for later slices so the
+/// scheduler can run other slots (and a request timeout can act) between them, while the per-slot
+/// records still stitch to the exact full-prompt result.
+#[test]
+fn readout_slices_advance_by_chunk_and_keep_per_slot_state() {
+    let chunk = 128usize;
+    let n = 1_000usize;
+    let mut b = Dsv41Backend::new(HeadRt { chunk, compact: true, reads: Vec::new(), last_row_reads: Vec::new() });
+    let prompt: Vec<u32> = (0..n as u32).map(|i| i * 7 + 1).collect();
+    b.score_begin(0, true);
+    b.score_begin(1, true);
+    let p1: Vec<u32> = (0..n as u32).map(|i| i * 11 + 3).collect();
+    let mut d0 = 0usize;
+    let mut d1 = 0usize;
+    let mut slices = 0usize;
+    while d0 < n || d1 < n {
+        if d0 < n {
+            let before = d0;
+            d0 = b.score_slice(0, &prompt, d0, &[]).unwrap().done;
+            assert!(d0 > before && d0 <= n, "slot 0 must make progress");
+            // A long prompt is never consumed by its first slice.
+            if slices == 0 {
+                assert!(d0 < n, "slot 0 first slice must not consume the whole prompt");
+            }
+        }
+        if d1 < n {
+            let before = d1;
+            d1 = b.score_slice(1, &p1, d1, &[]).unwrap().done;
+            assert!(d1 > before && d1 <= p1.len(), "slot 1 must make progress");
+        }
+        slices += 1;
+    }
+    assert!(slices > 1, "a long readout needs more than one slice");
+    for (slot, prm) in [(0usize, &prompt), (1usize, &p1)] {
+        let got = b.take_score_records(slot).expect("slot records");
+        let rows: Vec<Vec<f32>> = prm
+            .iter()
+            .enumerate()
+            .map(|(i, &t)| {
+                let mut row = vec![0.0f32; 32];
+                row[0] = i as f32;
+                row[1] = t as f32;
+                row
+            })
+            .collect();
+        assert_eq!(got, gb_engine::score::RowRecords::from_rows(&rows, prm), "slot {slot} records");
+        b.release(slot);
+    }
+}
+
+/// A build whose prefill chunk cannot hold one 64-row head tile (`--prefill-chunk` below 64) refuses the readout by name at
+/// validation, on both the single-node and the TP path, and reserves nothing: no slot records, no piece is read. A build at one
+/// tile or more serves it, and its pieces are the 64-row tiles of the prompt.
+#[test]
+fn a_build_below_one_head_tile_refuses_the_readout_by_name_and_reserves_nothing() {
+    let prompt: Vec<u32> = (0..100u32).map(|i| i * 7 + 1).collect();
+    for compact in [true, false] {
+        for chunk in [1usize, 32, 40, 63] {
+            let mut b = Dsv41Backend::new(HeadRt { chunk, compact, reads: Vec::new(), last_row_reads: Vec::new() });
+            assert!(!b.score_rows_supported(), "chunk {chunk} compact {compact}: the readout is not served");
+            let why = b.score_rows_refusal().unwrap_or_else(|| panic!("chunk {chunk}: a named refusal"));
+            assert!(why.contains("--prefill-chunk 64"), "chunk {chunk}: {why}");
+            // a request the engine let through anyway is refused in the backend too, and reserves nothing
+            b.score_begin(0, true);
+            let Err(err) = b.score_slice(0, &prompt, 0, &[]) else { panic!("chunk {chunk}: a refused build must not read out") };
+            assert!(err.message.contains("--prefill-chunk"), "chunk {chunk}: {}", err.message);
+            assert!(b.m.reads.is_empty(), "chunk {chunk}: no piece was read");
+            assert!(b.take_score_records(0).is_none(), "chunk {chunk}: no slot records were reserved");
+        }
+        for chunk in [HEAD_ROWS, 512, 2048] {
+            let mut b = Dsv41Backend::new(HeadRt { chunk, compact, reads: Vec::new(), last_row_reads: Vec::new() });
+            assert!(b.score_rows_supported() && b.score_rows_refusal().is_none(), "chunk {chunk} serves the readout");
+            b.score_begin(0, true);
+            let mut done = 0;
+            while done < prompt.len() {
+                done = b.score_slice(0, &prompt, done, &[]).unwrap().done;
+            }
+            assert_eq!(b.m.reads, vec![(0, 64), (64, 36)], "chunk {chunk}: the readout is cut in 64-row tiles");
+        }
+    }
+}
+
+/// A prompt whose last tile is one row (65 and 129 tokens) at the served chunk reads out as 64-row tiles and then one
+/// one-row tile, and every prompt row comes back once, in order: the one-row tile is the prompt's last token.
+#[test]
+fn a_one_row_final_tile_is_its_own_piece_at_the_served_chunk() {
+    for (n, want_reads) in [(65usize, vec![(0, 64), (64, 1)]), (129, vec![(0, 64), (64, 64), (128, 1)])] {
+        let mut b = Dsv41Backend::new(HeadRt { chunk: 512, compact: true, reads: Vec::new(), last_row_reads: Vec::new() });
+        let prompt: Vec<u32> = (0..n as u32).map(|i| i * 7 + 1).collect();
+        b.score_begin(0, true);
+        let mut done = 0;
+        while done < n {
+            done = b.score_slice(0, &prompt, done, &[]).unwrap().done;
+        }
+        assert_eq!(b.m.reads, want_reads, "n {n}: the final tile is one row");
+        assert_eq!(b.m.last_row_reads, vec![(n - 1) / HEAD_ROWS * HEAD_ROWS], "n {n}: only the final tile asks for full logits");
+        let rows: Vec<Vec<f32>> = prompt
+            .iter()
+            .enumerate()
+            .map(|(i, &t)| {
+                let mut row = vec![0.0f32; 32];
+                row[0] = i as f32;
+                row[1] = t as f32;
+                row
+            })
+            .collect();
+        let got = b.take_score_records(0).expect("compact records");
+        assert_eq!(got, gb_engine::score::RowRecords::from_rows(&rows, &prompt), "n {n}: one record per row, in order");
+    }
+}
+
+/// A cancelled TP readout (full rows, no compact records) leaves no rows in the backend's shared vector once it is
+/// released with no other TP readout in flight: the next readout must not inherit them.
+#[test]
+fn a_cancelled_tp_readout_leaves_no_rows_behind() {
+    let mut b = Dsv41Backend::new(HeadRt { chunk: 64, compact: false, reads: Vec::new(), last_row_reads: Vec::new() });
+    let prompt: Vec<u32> = (0..200u32).map(|i| i * 7 + 1).collect();
+    b.score_begin(0, true);
+    let step = b.score_slice(0, &prompt, 0, &[]).unwrap();
+    assert!(step.done < prompt.len(), "one slice leaves the readout in flight");
+    b.release(0);
+    assert!(b.take_score_rows().is_empty(), "a cancelled TP readout must not leave rows in the shared vector");
 }

@@ -1,6 +1,7 @@
 //! Checks shared by the real-pack tests of the teacher-forced readout (`prompt_logprobs`).
 #![allow(dead_code)]
-use gb_engine::score::RowRecords;
+use gb_engine::score::{RowRecords, ScoreRequest, Scored};
+use gb_engine::{Backend, Engine, Output, Request};
 
 /// Everything in the records, as bits (so a NaN or a -0 cannot hide a difference).
 pub fn bits(r: &RowRecords) -> (usize, Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>) {
@@ -82,4 +83,58 @@ pub fn check_against_row(rec: &RowRecords, i: usize, row: &[f32], next: Option<u
     let rank = order.iter().position(|&t| t == tok).unwrap();
     assert_eq!(rec.top_ids[i * k..(i + 1) * k].contains(&tok), rank < k, "row {i}: token {tok} has rank {rank}");
     (((rec.chosen[i] as f64 - rec.lse[i] as f64) - (row[tok as usize] as f64 - lse)).abs(), d_lse)
+}
+
+/// One engine-driven compact readout.
+pub fn readout<B: Backend>(e: &mut Engine<B>, prompt: &[u32]) -> Scored {
+    let id = e.score_submit(ScoreRequest { prompt: prompt.to_vec(), cache: false, all_rows: true }).unwrap();
+    e.run().unwrap();
+    let mut rows = e.take_scores();
+    assert_eq!((rows.len(), rows[0].0), (1, id));
+    assert!(e.take_events().is_empty() && e.take_outputs().is_empty(), "a readout generates nothing");
+    rows.remove(0).1
+}
+
+/// Six serial generation requests. Comparing the complete outputs before and after readouts catches any readout state,
+/// buffer or stream ordering that perturbs ordinary generation.
+pub fn six_generations<B: Backend>(e: &mut Engine<B>, vocab: usize) -> Vec<Output> {
+    let mut out = Vec::new();
+    for request in 0..6u32 {
+        let prompt: Vec<u32> = (0..24u32).map(|i| 8 + (request * 977 + i * 131) % (vocab as u32 - 16)).collect();
+        let id = e
+            .submit(Request {
+                prompt,
+                sampling: Default::default(),
+                max_new: 4,
+                stop: Vec::new(),
+                draft: false,
+                images: Vec::new(),
+                cache: false,
+            })
+            .unwrap();
+        e.run().unwrap();
+        let mut done = e.take_outputs();
+        assert_eq!((done.len(), done[0].id), (1, id));
+        assert_eq!(done[0].tokens.len(), 4);
+        done[0].id = request as u64;
+        out.push(done.remove(0));
+        e.take_events();
+    }
+    out
+}
+
+/// Common real-pack options. The tests use no prefix cache and no drafting, so only the target readout is under test.
+pub fn pack_options() -> Option<gb_model::serve::ServeOptions> {
+    let dir = std::env::var("REXL3_TEST_TARGET_PACK").ok()?;
+    let mut o = gb_model::serve::ServeOptions::new(dir.into());
+    // The operator explicitly selects the qualification pack through the environment.
+    o.allow_unvalidated_pack = true;
+    o.slots = 2;
+    o.max_model_len = 4096;
+    o.kv_tokens = Some(16384);
+    o.prefill_chunk = 512;
+    o.drafting = false;
+    o.vision = None;
+    o.prefix_cache = gb_model::serve::PrefixCacheOption::Off;
+    Some(o)
 }

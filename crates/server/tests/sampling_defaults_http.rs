@@ -122,6 +122,53 @@ fn plain_completions_take_no_mode_defaults() {
     assert!(!metrics.contains("rexl3_penalty_rows_total"), "completions sampled a penalised row: {metrics}");
 }
 
+/// The Qwen fixture as a pack whose `generation_config.json` carries a card's single set of values: temperature 1.0, top_p 1.0, no
+/// top-k cutoff (written 0) and min_p 0.005.
+fn min_p_dir() -> PathBuf {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let src = common::qwen_fixture_dir();
+        let dir = std::env::temp_dir().join(format!("rexl3-mock-qwen-pack-min-p-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["tokenizer.json", "chat_template.jinja", "config.json"] {
+            std::fs::copy(src.join(f), dir.join(f)).unwrap();
+        }
+        std::fs::write(
+            dir.join("generation_config.json"),
+            r#"{"eos_token_id": [100000], "temperature": 1.0, "top_p": 1.0, "top_k": 0, "min_p": 0.005}"#,
+        )
+        .unwrap();
+        dir
+    })
+    .clone()
+}
+
+/// A pack's `generation_config.json` gives the default `min_p`, and its `top_k` of 0 is served as a request's 0 is: `/v1/models`
+/// reports both for every reply kind, and a request that names no sampling field gets the reply of one that spells the same values out.
+#[test]
+fn a_packs_generation_config_sets_min_p_and_a_served_top_k() {
+    // mutation: leave `min_p` at 0.0 in `GenDefaults::sampling`, or take the file's `top_k` unserved in `from_generation_config`
+    let s = start(Opts {
+        dir: Some(min_p_dir()),
+        mock: MockOptions { vocab: 4096, full_rows: true, ..Default::default() },
+        ..Default::default()
+    });
+    let (st, b) = http(s.port, "GET", "/v1/models", None);
+    assert_eq!(st, 200, "{b}");
+    let d = serde_json::from_str::<Value>(&b).unwrap()["data"][0]["sampling_defaults"].clone();
+    for kind in ["thinking", "non_thinking", "completions"] {
+        assert_eq!(d[kind]["min_p"], json!(0.005), "{kind}: {d}");
+        assert_eq!(d[kind]["top_k"], json!(gb_server::api::TOP_K_CAP), "{kind}: {d}");
+        assert_eq!((d[kind]["temperature"].clone(), d[kind]["top_p"].clone()), (json!(1.0), json!(1.0)), "{kind}: {d}");
+    }
+    for thinking in [false, true] {
+        let silent = ids(&s, body(thinking, json!({})));
+        let spelled = ids(&s, body(thinking, json!({"temperature": 1.0, "top_p": 1.0, "top_k": 0, "min_p": 0.005})));
+        assert_eq!(silent, spelled, "thinking {thinking}: the pack's values are the defaults");
+        assert_eq!(silent.len(), 64);
+    }
+}
+
 #[test]
 fn the_models_list_reports_the_defaults_that_apply_and_their_source() {
     let with = server(true, Some(card()));

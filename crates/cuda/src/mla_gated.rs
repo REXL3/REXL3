@@ -91,9 +91,13 @@ impl MlaGatedCache {
 /// transposed to `[c][n]`), and `g` `bf16 [64][4096]`.
 #[derive(Debug)]
 pub struct MlaGatedWeights {
+    /// The query heads of the layer (Ling-3.1: 64; Ling-3.2-air: 32). Sizes every per-head buffer and grid of the kernels.
+    pub heads: usize,
+    /// The model's hidden width: the g_proj gate's reduction length and row stride (Ling-3.1: 4096; Ling-3.2-air: 2560).
+    pub hidden: usize,
     pub uk: DevBuf,
     pub uvt: DevBuf,
-    /// `g_proj.weight` (`[64, 4096]`, bf16).
+    /// `g_proj.weight` (`[heads, hidden]`, bf16).
     pub g: DevBuf,
     pub dtype: Dtype,
 }
@@ -114,14 +118,14 @@ fn convert(v: u16, src: Dtype, dst: Dtype) -> u16 {
     }
 }
 
-/// Splits and packs the checkpoint's `kv_b_proj.weight` (`[64 * 256][512]`, 16-bit bits, row `h*256 + j`:
+/// Splits and packs the checkpoint's `kv_b_proj.weight` (`[heads * 256][512]`, 16-bit bits, row `h*256 + j`:
 /// `j < 128` is `W_UK`, `128 <= j < 256` is `W_UV`) into `(uk, uvt)` host vectors in the kernels' layouts,
 /// converting `src` -> `dst` through f32 (identity when equal).
-pub fn pack_kv_b(rows: &[u16], src: Dtype, dst: Dtype) -> (Vec<u16>, Vec<u16>) {
-    assert_eq!(rows.len(), N_HEADS * KV_B_ROWS_PER_HEAD * LATENT_DIM, "kv_b_proj must be [64*256][512]");
-    let mut uk = vec![0u16; N_HEADS * NOPE_DIM * LATENT_DIM];
-    let mut uvt = vec![0u16; N_HEADS * LATENT_DIM * NOPE_DIM];
-    for h in 0..N_HEADS {
+pub fn pack_kv_b(rows: &[u16], heads: usize, src: Dtype, dst: Dtype) -> (Vec<u16>, Vec<u16>) {
+    assert_eq!(rows.len(), heads * KV_B_ROWS_PER_HEAD * LATENT_DIM, "kv_b_proj must be [heads*256][512]");
+    let mut uk = vec![0u16; heads * NOPE_DIM * LATENT_DIM];
+    let mut uvt = vec![0u16; heads * LATENT_DIM * NOPE_DIM];
+    for h in 0..heads {
         for d in 0..NOPE_DIM {
             let k_row = &rows[(h * KV_B_ROWS_PER_HEAD + d) * LATENT_DIM..][..LATENT_DIM];
             for (c, &v) in k_row.iter().enumerate() {
@@ -137,12 +141,26 @@ pub fn pack_kv_b(rows: &[u16], src: Dtype, dst: Dtype) -> (Vec<u16>, Vec<u16>) {
 }
 
 impl MlaGatedWeights {
-    /// Uploads `kv_b_proj.weight` (see [`pack_kv_b`]) and `g_proj.weight` (`[64, 4096]`, bf16 bits).
-    pub fn from_checkpoint(kv_b: &[u16], kv_b_src: Dtype, g_proj: &[u16], dst: Dtype) -> Result<Self, CudaError> {
+    /// Uploads `kv_b_proj.weight` (see [`pack_kv_b`]) and `g_proj.weight` (`[heads, hidden]`, bf16 bits).
+    pub fn from_checkpoint(
+        kv_b: &[u16],
+        kv_b_src: Dtype,
+        g_proj: &[u16],
+        heads: usize,
+        hidden: usize,
+        dst: Dtype,
+    ) -> Result<Self, CudaError> {
         check_dtype(dst);
-        assert_eq!(g_proj.len(), N_HEADS * HIDDEN, "g_proj must be [64][4096]");
-        let (uk, uvt) = pack_kv_b(kv_b, kv_b_src, dst);
-        Ok(Self { uk: DevBuf::from_slice(&uk)?, uvt: DevBuf::from_slice(&uvt)?, g: DevBuf::from_slice(g_proj)?, dtype: dst })
+        assert_eq!(g_proj.len(), heads * hidden, "g_proj must be [heads][hidden]");
+        let (uk, uvt) = pack_kv_b(kv_b, heads, kv_b_src, dst);
+        Ok(Self {
+            heads,
+            hidden,
+            uk: DevBuf::from_slice(&uk)?,
+            uvt: DevBuf::from_slice(&uvt)?,
+            g: DevBuf::from_slice(g_proj)?,
+            dtype: dst,
+        })
     }
     /// Device bytes of all three halves.
     pub fn bytes(&self) -> usize {
@@ -168,138 +186,175 @@ pub fn rope_tables(max_pos: usize, theta: f32) -> (Vec<f32>, Vec<f32>) {
     (cos, sin)
 }
 
-mod ffi {
-    use core::ffi::c_void;
-    crate::launchers! {
-        #[allow(clippy::too_many_arguments)]
-        pub fn gb_mlag_kv_prep(
-            kv: *const c_void,
-            kv_stride: i32,
-            norm_w: *const c_void,
-            cos: *const f32,
-            sin: *const f32,
-            table_stride: i32,
-            block_table: *const i32,
-            max_blocks: i32,
-            row_slot: *const i32,
-            row_pos: *const i32,
-            cache: *mut c_void,
-            rows: i32,
-            dtype: i32,
-            stream: *mut c_void,
-        ) -> i32;
-        #[allow(clippy::too_many_arguments)]
-        pub fn gb_mlag_q_prep(
-            q: *const c_void,
-            q_row_stride: i64,
-            w_uk: *const c_void,
-            cos: *const f32,
-            sin: *const f32,
-            table_stride: i32,
-            row_pos: *const i32,
-            q_lat: *mut c_void,
-            q_rot: *mut c_void,
-            rows: i32,
-            dtype: i32,
-            stream: *mut c_void,
-        ) -> i32;
-        #[allow(clippy::too_many_arguments)]
-        pub fn gb_mlag_q_rope(
-            q: *const c_void,
-            q_row_stride: i64,
-            cos: *const f32,
-            sin: *const f32,
-            table_stride: i32,
-            row_pos: *const i32,
-            q_rot: *mut c_void,
-            rows: i32,
-            dtype: i32,
-            stream: *mut c_void,
-        ) -> i32;
-        #[allow(clippy::too_many_arguments)]
-        pub fn gb_mlag_attend(
-            q_lat: *const c_void,
-            q_rot: *const c_void,
-            cache: *const c_void,
-            block_table: *const i32,
-            max_blocks: i32,
-            row_slot: *const i32,
-            row_pos: *const i32,
-            out: *mut c_void,
-            rows: i32,
-            dtype: i32,
-            stream: *mut c_void,
-        ) -> i32;
-        pub fn gb_mlag_expand(
-            o_lat: *const c_void,
-            w_uvt: *const c_void,
-            out: *mut c_void,
-            rows: i32,
-            dtype: i32,
-            stream: *mut c_void,
-        ) -> i32;
-        #[allow(clippy::too_many_arguments)]
-        pub fn gb_mlag_gate_apply(
-            x: *const c_void,
-            x_stride: i64,
-            g: *const c_void,
-            out: *const c_void,
-            out_gated: *mut c_void,
-            rows: i32,
-            dtype: i32,
-            stream: *mut c_void,
-        ) -> i32;
-        pub fn gb_mlag_bf16_linear(
-            x: *const c_void,
-            w: *const c_void,
-            y: *mut c_void,
-            rows: i32,
-            k: i32,
-            n: i32,
-            stream: *mut c_void,
-        ) -> i32;
-        pub fn gb_mlag_bf16_linear_f32(
-            x: *const c_void,
-            w: *const c_void,
-            y: *mut c_void,
-            rows: i32,
-            k: i32,
-            n: i32,
-            stream: *mut c_void,
-        ) -> i32;
-        pub fn gb_mlag_router_mma_f32(
-            x: *const c_void,
-            w: *const c_void,
-            y: *mut c_void,
-            rows: i32,
-            k: i32,
-            n: i32,
-            stream: *mut c_void,
-        ) -> i32;
-        pub fn gb_mlag_bf16_router_f32(
-            x: *const c_void,
-            w: *const c_void,
-            y: *mut c_void,
-            rows: i32,
-            k: i32,
-            n: i32,
-            stream: *mut c_void,
-        ) -> i32;
-        pub fn gb_mlag_eh_proj_cat_bf16(
-            e_norm: *const c_void,
-            h_norm: *const c_void,
-            w: *const c_void,
-            y: *mut c_void,
-            rows: i32,
-            h: i32,
-            stream: *mut c_void,
-        ) -> i32;
+/// Per-row RoPE angles of one call (3-D M-RoPE): `cos` / `sin` are f32 `[rows][stride]` with `stride >= 32`, the 32 pair angles
+/// of each row in the layout of [`rope_tables`]. Row `r` of the call rotates with its own row of the tables; the cache slot and
+/// the causal length still come from `row_pos`, the sequence position. A call without a `RowRope` reads the 1-D table at each
+/// row's position instead, exactly as before.
+#[derive(Clone, Copy)]
+pub struct RowRope<'a> {
+    pub cos: &'a DevBuf,
+    pub sin: &'a DevBuf,
+    pub stride: usize,
+}
+
+/// The FFI row-table arguments of an optional [`RowRope`] for `n_rows` rows: null pointers and stride 0 for the 1-D path.
+pub(crate) fn row_tables(rope: Option<RowRope<'_>>, n_rows: usize) -> (*const f32, *const f32, i32) {
+    match rope {
+        None => (std::ptr::null(), std::ptr::null(), 0),
+        Some(r) => {
+            assert!(r.stride >= ROPE_DIM / 2, "a row table holds the 32 pair angles of each row");
+            let need = n_rows * r.stride * 4;
+            assert!(r.cos.bytes() >= need && r.sin.bytes() >= need, "the row tables must cover {n_rows} rows");
+            (r.cos.ptr() as *const f32, r.sin.ptr() as *const f32, r.stride as i32)
+        }
     }
 }
 
-/// [`kv_prep`] for `n_rows` rows: RMSNorm of the latent (`kv_a_layernorm`, eps `1e-6`) and rope rotation of the
-/// key, written into the cache at `(row_slot[r], row_pos[r])` (cols `512..576` of `kv`; cols `576..640` are EXL3
-/// padding and are never read). A negative position skips the row.
+mod ffi {
+    use core::ffi::c_void;
+    crate::launchers! {
+            #[allow(clippy::too_many_arguments)]
+            pub fn gb_mlag_kv_prep(
+                kv: *const c_void,
+                kv_stride: i32,
+                norm_w: *const c_void,
+                cos: *const f32,
+                sin: *const f32,
+                table_stride: i32,
+                block_table: *const i32,
+                max_blocks: i32,
+                row_slot: *const i32,
+                row_pos: *const i32,
+                row_cos: *const f32,
+                row_sin: *const f32,
+                row_stride: i32,
+                cache: *mut c_void,
+                rows: i32,
+                dtype: i32,
+                stream: *mut c_void,
+            ) -> i32;
+            #[allow(clippy::too_many_arguments)]
+            pub fn gb_mlag_q_prep(
+                q: *const c_void,
+                q_row_stride: i64,
+                w_uk: *const c_void,
+                cos: *const f32,
+                sin: *const f32,
+                table_stride: i32,
+                row_pos: *const i32,
+                row_cos: *const f32,
+                row_sin: *const f32,
+                row_stride: i32,
+                q_lat: *mut c_void,
+                q_rot: *mut c_void,
+                rows: i32,
+                dtype: i32,
+                            heads: i32,
+    stream: *mut c_void,
+            ) -> i32;
+            #[allow(clippy::too_many_arguments)]
+            pub fn gb_mlag_q_rope(
+                q: *const c_void,
+                q_row_stride: i64,
+                cos: *const f32,
+                sin: *const f32,
+                table_stride: i32,
+                row_pos: *const i32,
+                row_cos: *const f32,
+                row_sin: *const f32,
+                row_stride: i32,
+                q_rot: *mut c_void,
+                rows: i32,
+                dtype: i32,
+                            heads: i32,
+    stream: *mut c_void,
+            ) -> i32;
+            #[allow(clippy::too_many_arguments)]
+            pub fn gb_mlag_attend(
+                q_lat: *const c_void,
+                q_rot: *const c_void,
+                cache: *const c_void,
+                block_table: *const i32,
+                max_blocks: i32,
+                row_slot: *const i32,
+                row_pos: *const i32,
+                out: *mut c_void,
+                rows: i32,
+                dtype: i32,
+                            heads: i32,
+    stream: *mut c_void,
+            ) -> i32;
+            pub fn gb_mlag_expand(
+                o_lat: *const c_void,
+                w_uvt: *const c_void,
+                out: *mut c_void,
+                rows: i32,
+                dtype: i32,
+                            heads: i32,
+    stream: *mut c_void,
+            ) -> i32;
+            #[allow(clippy::too_many_arguments)]
+            pub fn gb_mlag_gate_apply(
+                x: *const c_void,
+                x_stride: i64,
+                g: *const c_void,
+                out: *const c_void,
+                out_gated: *mut c_void,
+                rows: i32,
+                dtype: i32,
+                            heads: i32,
+                hidden: i32,
+    stream: *mut c_void,
+            ) -> i32;
+            pub fn gb_mlag_bf16_linear(
+                x: *const c_void,
+                w: *const c_void,
+                y: *mut c_void,
+                rows: i32,
+                k: i32,
+                n: i32,
+                stream: *mut c_void,
+            ) -> i32;
+            pub fn gb_mlag_bf16_linear_f32(
+                x: *const c_void,
+                w: *const c_void,
+                y: *mut c_void,
+                rows: i32,
+                k: i32,
+                n: i32,
+                stream: *mut c_void,
+            ) -> i32;
+            pub fn gb_mlag_router_mma_f32(
+                x: *const c_void,
+                w: *const c_void,
+                y: *mut c_void,
+                rows: i32,
+                k: i32,
+                n: i32,
+                stream: *mut c_void,
+            ) -> i32;
+            pub fn gb_mlag_bf16_router_f32(
+                x: *const c_void,
+                w: *const c_void,
+                y: *mut c_void,
+                rows: i32,
+                k: i32,
+                n: i32,
+                stream: *mut c_void,
+            ) -> i32;
+            pub fn gb_mlag_eh_proj_cat_bf16(
+                e_norm: *const c_void,
+                h_norm: *const c_void,
+                w: *const c_void,
+                y: *mut c_void,
+                rows: i32,
+                h: i32,
+                stream: *mut c_void,
+            ) -> i32;
+        }
+}
+
+/// [`kv_prep_rope`] with the 1-D table at each row's position (the Ling-3.1 path; the bits are unchanged).
 #[allow(clippy::too_many_arguments)]
 pub fn kv_prep(
     kv: &DevBuf,
@@ -312,11 +367,32 @@ pub fn kv_prep(
     n_rows: usize,
     stream: &Stream,
 ) -> Result<(), CudaError> {
+    kv_prep_rope(kv, norm_w, cos, sin, None, rows, table, cache, n_rows, stream)
+}
+
+/// [`kv_prep`] for `n_rows` rows: RMSNorm of the latent (`kv_a_layernorm`, eps `1e-6`) and the rotation of the key, written into the
+/// cache at `(row_slot[r], row_pos[r])` (cols `512..576` of `kv`; cols `576..640` are EXL3 padding and are never read). A negative
+/// position skips the row. The angles come from `rope` (3-D M-RoPE: row `r` rotates with its own row of the tables) or, when `None`,
+/// from the 1-D table at each row's position. The cache slot and the row's pages always come from `row_pos`.
+#[allow(clippy::too_many_arguments)]
+pub fn kv_prep_rope(
+    kv: &DevBuf,
+    norm_w: &DevBuf,
+    cos: &DevBuf,
+    sin: &DevBuf,
+    rope: Option<RowRope<'_>>,
+    rows: &RowIndex,
+    table: &BlockTable,
+    cache: &mut MlaGatedCache,
+    n_rows: usize,
+    stream: &Stream,
+) -> Result<(), CudaError> {
     let dt = check_dtype(cache.dtype);
     assert!(n_rows <= rows.rows);
     assert!(kv.bytes() >= n_rows * KV_A_STRIDE * cache.dtype.size(), "kv rows must hold the padded 640 stride");
     assert!(norm_w.bytes() >= LATENT_DIM * cache.dtype.size());
     assert!(cos.bytes() >= 32 * 4 && sin.bytes() >= 32 * 4);
+    let (row_cos, row_sin, row_stride) = row_tables(rope, n_rows);
     let rc = unsafe {
         ffi::gb_mlag_kv_prep(
             kv.ptr(),
@@ -329,6 +405,9 @@ pub fn kv_prep(
             table.max_blocks as i32,
             rows.slot.ptr() as *const i32,
             rows.pos.ptr() as *const i32,
+            row_cos,
+            row_sin,
+            row_stride,
             cache.buf.ptr(),
             n_rows as i32,
             dt,
@@ -341,6 +420,7 @@ pub fn kv_prep(
 /// [`q_prep`] for `n_rows` rows: absorb `q_lat[r][h][c] = sum_d q[r][h][d] * W_UK[h][d][c]` (`d < 128`, one
 /// fixed-order fp32 chain per element, rounded once) and rotate `q_rot` (rope cols `128..192` of each head).
 /// `q`: `T [rows][64*192]` (head `h` at `h*192`); `q_lat`: `T [rows][64][512]`; `q_rot`: `T [rows][64][64]`.
+/// [`q_prep_rope`] with the 1-D table at each row's position (the Ling-3.1 path; the bits are unchanged).
 #[allow(clippy::too_many_arguments)]
 pub fn q_prep(
     q: &DevBuf,
@@ -353,11 +433,30 @@ pub fn q_prep(
     n_rows: usize,
     stream: &Stream,
 ) -> Result<(), CudaError> {
+    q_prep_rope(q, w, cos, sin, None, rows, q_lat, q_rot, n_rows, stream)
+}
+
+/// [`q_prep`] with the rotation angles from `rope` (3-D M-RoPE: row `r` rotates with its own row) or, when `None`, from the 1-D
+/// table at each row's position.
+#[allow(clippy::too_many_arguments)]
+pub fn q_prep_rope(
+    q: &DevBuf,
+    w: &MlaGatedWeights,
+    cos: &DevBuf,
+    sin: &DevBuf,
+    rope: Option<RowRope<'_>>,
+    rows: &RowIndex,
+    q_lat: &mut DevBuf,
+    q_rot: &mut DevBuf,
+    n_rows: usize,
+    stream: &Stream,
+) -> Result<(), CudaError> {
     let dt = check_dtype(w.dtype);
-    let qs = N_HEADS * QK_HEAD_DIM;
+    let qs = w.heads * QK_HEAD_DIM;
     assert!(q.bytes() >= n_rows * qs * w.dtype.size(), "q rows must hold 64 x 192");
-    assert!(q_lat.bytes() >= n_rows * N_HEADS * LATENT_DIM * w.dtype.size());
-    assert!(q_rot.bytes() >= n_rows * N_HEADS * ROPE_DIM * w.dtype.size());
+    assert!(q_lat.bytes() >= n_rows * w.heads * LATENT_DIM * w.dtype.size());
+    assert!(q_rot.bytes() >= n_rows * w.heads * ROPE_DIM * w.dtype.size());
+    let (row_cos, row_sin, row_stride) = row_tables(rope, n_rows);
     let rc = unsafe {
         ffi::gb_mlag_q_prep(
             q.ptr(),
@@ -367,10 +466,14 @@ pub fn q_prep(
             sin.ptr() as *const f32,
             32,
             rows.pos.ptr() as *const i32,
+            row_cos,
+            row_sin,
+            row_stride,
             q_lat.ptr(),
             q_rot.ptr(),
             n_rows as i32,
             dt,
+            w.heads as i32,
             stream.raw(),
         )
     };
@@ -381,6 +484,7 @@ pub fn q_prep(
 /// `q_rot` `T [rows][64][64]`, without running the absorb. Used by the LP2 tensor-core path
 /// ([`crate::ling_mla_attn`]), whose absorb is a separate MMA kernel; the rope bits are identical to
 /// [`q_prep`]'s second launch under both contracts.
+/// [`q_rope_only_rope`] with the 1-D table at each row's position.
 #[allow(clippy::too_many_arguments)]
 pub fn q_rope_only(
     q: &DevBuf,
@@ -389,14 +493,32 @@ pub fn q_rope_only(
     rows: &RowIndex,
     q_rot: &mut DevBuf,
     n_rows: usize,
+    heads: usize,
+    stream: &Stream,
+) -> Result<(), CudaError> {
+    q_rope_only_rope(q, cos, sin, None, rows, q_rot, n_rows, heads, stream)
+}
+
+/// [`q_rope_only`] with the rotation angles from `rope` (3-D M-RoPE) or, when `None`, from the 1-D table at each row's position.
+#[allow(clippy::too_many_arguments)]
+pub fn q_rope_only_rope(
+    q: &DevBuf,
+    cos: &DevBuf,
+    sin: &DevBuf,
+    rope: Option<RowRope<'_>>,
+    rows: &RowIndex,
+    q_rot: &mut DevBuf,
+    n_rows: usize,
+    heads: usize,
     stream: &Stream,
 ) -> Result<(), CudaError> {
     // The rope kernel is dtype-templated but only reads the activations; bf16 is Ling-3.1's dtype. Use the
     // cache-independent bf16 instantiation of the shared scalar kernel.
-    let qs = N_HEADS * QK_HEAD_DIM;
+    let qs = heads * QK_HEAD_DIM;
     assert!(q.bytes() >= n_rows * qs * 2, "q rows must hold 64 x 192 bf16");
-    assert!(q_rot.bytes() >= n_rows * N_HEADS * ROPE_DIM * 2);
+    assert!(q_rot.bytes() >= n_rows * heads * ROPE_DIM * 2);
     assert!(cos.bytes() >= 32 * 4 && sin.bytes() >= 32 * 4);
+    let (row_cos, row_sin, row_stride) = row_tables(rope, n_rows);
     let rc = unsafe {
         ffi::gb_mlag_q_rope(
             q.ptr(),
@@ -405,9 +527,13 @@ pub fn q_rope_only(
             sin.ptr() as *const f32,
             32,
             rows.pos.ptr() as *const i32,
+            row_cos,
+            row_sin,
+            row_stride,
             q_rot.ptr(),
             n_rows as i32,
             Dtype::BF16 as i32,
+            heads as i32,
             stream.raw(),
         )
     };
@@ -427,9 +553,10 @@ pub fn attend(
     rows: &RowIndex,
     o_lat: &mut DevBuf,
     n_rows: usize,
+    heads: usize,
     stream: &Stream,
 ) -> Result<(), CudaError> {
-    attend_from(q_lat, q_rot, cache, table, 0, rows, o_lat, n_rows, stream)
+    attend_from(q_lat, q_rot, cache, table, 0, rows, o_lat, n_rows, heads, stream)
 }
 
 /// [`attend`] over a window of each slot's pages: logical page `j` is the slot's page `first_block + j` and a row's key range
@@ -446,14 +573,15 @@ pub fn attend_from(
     rows: &RowIndex,
     o_lat: &mut DevBuf,
     n_rows: usize,
+    heads: usize,
     stream: &Stream,
 ) -> Result<(), CudaError> {
     assert!(first_block < table.max_blocks.max(1), "window starts at block {first_block} of {}", table.max_blocks);
     let dt = check_dtype(cache.dtype);
     assert!(n_rows <= rows.rows);
-    let row_bytes = N_HEADS * LATENT_DIM * cache.dtype.size();
+    let row_bytes = heads * LATENT_DIM * cache.dtype.size();
     assert!(q_lat.bytes() >= n_rows * row_bytes && o_lat.bytes() >= n_rows * row_bytes);
-    assert!(q_rot.bytes() >= n_rows * N_HEADS * ROPE_DIM * cache.dtype.size());
+    assert!(q_rot.bytes() >= n_rows * heads * ROPE_DIM * cache.dtype.size());
     let rc = unsafe {
         ffi::gb_mlag_attend(
             q_lat.ptr(),
@@ -466,6 +594,7 @@ pub fn attend_from(
             o_lat.ptr(),
             n_rows as i32,
             dt,
+            heads as i32,
             stream.raw(),
         )
     };
@@ -476,9 +605,9 @@ pub fn attend_from(
 /// `T [rows][64*128]`.
 pub fn expand(o_lat: &DevBuf, w: &MlaGatedWeights, out: &mut DevBuf, n_rows: usize, stream: &Stream) -> Result<(), CudaError> {
     let dt = check_dtype(w.dtype);
-    assert!(o_lat.bytes() >= n_rows * N_HEADS * LATENT_DIM * w.dtype.size());
-    assert!(out.bytes() >= n_rows * N_HEADS * NOPE_DIM * w.dtype.size());
-    let rc = unsafe { ffi::gb_mlag_expand(o_lat.ptr(), w.uvt.ptr(), out.ptr(), n_rows as i32, dt, stream.raw()) };
+    assert!(o_lat.bytes() >= n_rows * w.heads * LATENT_DIM * w.dtype.size());
+    assert!(out.bytes() >= n_rows * w.heads * NOPE_DIM * w.dtype.size());
+    let rc = unsafe { ffi::gb_mlag_expand(o_lat.ptr(), w.uvt.ptr(), out.ptr(), n_rows as i32, dt, w.heads as i32, stream.raw()) };
     CudaError::check(rc)
 }
 
@@ -495,11 +624,22 @@ pub fn gate_apply(
     stream: &Stream,
 ) -> Result<(), CudaError> {
     let dt = check_dtype(w.dtype);
-    assert!(x.bytes() >= n_rows * HIDDEN * w.dtype.size());
-    assert!(out.bytes() >= n_rows * N_HEADS * NOPE_DIM * w.dtype.size());
-    assert!(gated.bytes() >= n_rows * N_HEADS * NOPE_DIM * w.dtype.size());
+    assert!(x.bytes() >= n_rows * w.hidden * w.dtype.size());
+    assert!(out.bytes() >= n_rows * w.heads * NOPE_DIM * w.dtype.size());
+    assert!(gated.bytes() >= n_rows * w.heads * NOPE_DIM * w.dtype.size());
     let rc = unsafe {
-        ffi::gb_mlag_gate_apply(x.ptr(), HIDDEN as i64, w.g.ptr(), out.ptr(), gated.ptr(), n_rows as i32, dt, stream.raw())
+        ffi::gb_mlag_gate_apply(
+            x.ptr(),
+            w.hidden as i64,
+            w.g.ptr(),
+            out.ptr(),
+            gated.ptr(),
+            n_rows as i32,
+            dt,
+            w.heads as i32,
+            w.hidden as i32,
+            stream.raw(),
+        )
     };
     CudaError::check(rc)
 }
@@ -634,10 +774,36 @@ pub fn mla_gated_rows(
     gated: &mut DevBuf,
     stream: &Stream,
 ) -> Result<(), CudaError> {
+    mla_gated_rows_rope(x, q, kv, norm_w, cos, sin, None, w, cache, table, rows, n_rows, q_lat, q_rot, o_lat, out, gated, stream)
+}
+
+/// [`mla_gated_rows`] with the rotation angles from `rope` (3-D M-RoPE: each row rotates once, in the prep, with its own row of the
+/// tables) or, when `None`, from the 1-D table at each row's position. Attention reads the keys at the cache positions either way.
+#[allow(clippy::too_many_arguments)]
+pub fn mla_gated_rows_rope(
+    x: &DevBuf,
+    q: &DevBuf,
+    kv: &DevBuf,
+    norm_w: &DevBuf,
+    cos: &DevBuf,
+    sin: &DevBuf,
+    rope: Option<RowRope<'_>>,
+    w: &MlaGatedWeights,
+    cache: &mut MlaGatedCache,
+    table: &BlockTable,
+    rows: &RowIndex,
+    n_rows: usize,
+    q_lat: &mut DevBuf,
+    q_rot: &mut DevBuf,
+    o_lat: &mut DevBuf,
+    out: &mut DevBuf,
+    gated: &mut DevBuf,
+    stream: &Stream,
+) -> Result<(), CudaError> {
     assert_eq!(w.dtype, cache.dtype, "weights and cache must share one dtype");
-    kv_prep(kv, norm_w, cos, sin, rows, table, cache, n_rows, stream)?;
-    q_prep(q, w, cos, sin, rows, q_lat, q_rot, n_rows, stream)?;
-    attend(q_lat, q_rot, cache, table, rows, o_lat, n_rows, stream)?;
+    kv_prep_rope(kv, norm_w, cos, sin, rope, rows, table, cache, n_rows, stream)?;
+    q_prep_rope(q, w, cos, sin, rope, rows, q_lat, q_rot, n_rows, stream)?;
+    attend(q_lat, q_rot, cache, table, rows, o_lat, n_rows, w.heads, stream)?;
     expand(o_lat, w, out, n_rows, stream)?;
     gate_apply(x, w, out, gated, n_rows, stream)
 }
@@ -683,7 +849,7 @@ mod tests {
         let rows: Vec<u16> = (0..N_HEADS * KV_B_ROWS_PER_HEAD * LATENT_DIM)
             .map(|i| (((i / LATENT_DIM) * 7 + (i % LATENT_DIM) * 13) & 0x7fff) as u16)
             .collect();
-        let (uk, uvt) = pack_kv_b(&rows, Dtype::BF16, Dtype::BF16);
+        let (uk, uvt) = pack_kv_b(&rows, N_HEADS, Dtype::BF16, Dtype::BF16);
         let at = |r: usize, c: usize| rows[r * LATENT_DIM + c];
         for (h, d, c) in [(0usize, 0usize, 0usize), (0, 127, 511), (1, 0, 3), (63, 127, 7), (17, 100, 400)] {
             assert_eq!(uk[(h * NOPE_DIM + d) * LATENT_DIM + c], at(h * 256 + d, c), "uk h{h} d{d} c{c}");

@@ -521,6 +521,23 @@ impl ChatFormat for Qwen4Format {
     fn tool_syntax(&self) -> ToolSyntax {
         FUNCTION_BLOCK_TOOL_SYNTAX
     }
+
+    fn check_media(&self, messages: &Value, allow_images: bool) -> Result<(), ApiError> {
+        crate::api::refuse_media(messages, allow_images)
+    }
+
+    fn is_image_part(&self, part: &Value) -> bool {
+        crate::vision::is_image_part(part)
+    }
+
+    fn image_placeholder(&self, tok: &Tok) -> Result<(u32, &'static str), String> {
+        let id = tok.token_to_id("<|image_pad|>").ok_or("tokenizer has no image placeholder")?;
+        Ok((id, "<|image_pad|>"))
+    }
+
+    fn serves_images(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]
@@ -785,13 +802,62 @@ mod tests {
         crate::reasoning_controls::check_default_renders(&Qwen4Format, &caps, off).unwrap();
     }
 
-    /// Images are refused by name while the vision tower is not built (the trait's default check), before any placeholder is encoded.
+    /// A tokenizer folder with the Qwen4 image placeholder (id 7) and a whitespace word-level vocabulary.
+    fn mini_tok(tag: &str) -> Tok {
+        let tj = json!({
+            "version": "1.0", "truncation": null, "padding": null,
+            "added_tokens": [{"id": 7, "content": "<|image_pad|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}],
+            "normalizer": null, "pre_tokenizer": null, "post_processor": null, "decoder": null,
+            "model": {"type": "WordLevel", "vocab": {"a": 0, "[UNK]": 1}, "unk_token": "[UNK]"}
+        });
+        let dir = std::env::temp_dir().join(format!("rexl3-qwen4-mini-tok-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("tokenizer.json"), tj.to_string()).unwrap();
+        Tok::from_dir(&dir).unwrap()
+    }
+
+    /// [`mini_tok`] with no image placeholder at all (a pack whose tokenizer predates the tower).
+    fn mini_tok_without_placeholder(tag: &str) -> Tok {
+        let tj = json!({
+            "version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+            "normalizer": null, "pre_tokenizer": null, "post_processor": null, "decoder": null,
+            "model": {"type": "WordLevel", "vocab": {"a": 0, "[UNK]": 1}, "unk_token": "[UNK]"}
+        });
+        let dir = std::env::temp_dir().join(format!("rexl3-qwen4-mini-tok-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("tokenizer.json"), tj.to_string()).unwrap();
+        Tok::from_dir(&dir).unwrap()
+    }
+
+    /// The tower and the pixel preprocessing are built, so the format serves images: an image part is accepted when the server
+    /// was started with vision, refused by name when it was not, and its `<|image_pad|>` placeholder expands to the encoder's
+    /// count per image.
     #[test]
-    fn media_is_refused_until_the_tower_is_built() {
-        let m = json!([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]}]);
-        assert!(Qwen4Format.check_media(&m, false).is_err());
-        assert!(Qwen4Format.check_media(&m, true).is_err());
-        assert!(Qwen4Format.check_media(&json!([{"role": "user", "content": [{"type": "text", "text": "x"}]}]), false).is_ok());
+    fn media_is_served_through_the_packs_image_placeholder() {
+        let img =
+            json!([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]}]);
+        let text_only = json!([{"role": "user", "content": [{"type": "text", "text": "x"}]}]);
+        assert!(Qwen4Format.serves_images());
+        assert!(Qwen4Format.check_media(&img, true).is_ok());
+        assert!(Qwen4Format.check_media(&text_only, false).is_ok());
+        let err = Qwen4Format.check_media(&img, false).unwrap_err().message;
+        assert!(err.contains("started without image support"), "{err}");
+        // the predicate the extraction and the flat-text path share
+        assert!(Qwen4Format.is_image_part(&img[0]["content"][0]));
+        assert!(!Qwen4Format.is_image_part(&json!({"type": "text", "text": "x"})));
+        // the pack's placeholder token and its literal; a tokenizer without it is refused by name
+        let tok = mini_tok("serves");
+        let (id, literal) = Qwen4Format.image_placeholder(&tok).unwrap();
+        assert_eq!((literal, Some(id)), ("<|image_pad|>", tok.token_to_id("<|image_pad|>")), "the id is the tokenizer's own");
+        let o = id.wrapping_add(9); // any token that is not the placeholder
+        let (ids, spans) = Qwen4Format.expand_images(&tok, &[o, id, o], &[4]).unwrap();
+        assert_eq!(ids, vec![o, id, id, id, id, o], "one placeholder becomes the encoder's four rows");
+        assert_eq!(spans.iter().map(|s| (s.start, s.tokens)).collect::<Vec<_>>(), vec![(1, 4)]);
+        // a tokenizer without the placeholder cannot place an image: refused by name, before anything is encoded
+        let bare = mini_tok_without_placeholder("bare");
+        let err = Qwen4Format.image_placeholder(&bare).unwrap_err();
+        assert!(err.contains("image placeholder"), "{err}");
+        assert!(Qwen4Format.expand_images(&bare, &[1, 2], &[4]).is_err());
     }
 
     #[test]

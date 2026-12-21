@@ -1076,10 +1076,13 @@ mod gpu {
         rec.finish()
     }
 
-    /// Stream-ordered host-to-device copy of `v` into the start of `dst` (pageable memory is staged before the call returns).
+    /// Stream-ordered host-to-device copy of `v` into the start of `dst` (pageable memory is staged before the call returns). A copy longer
+    /// than `dst` is refused as `cudaErrorInvalidValue`, not a panic: a caller's sizing mistake is a named error, not a crash.
     pub fn h2d<T: Copy>(dst: &mut DevBuf, v: &[T], st: &Stream) -> Result<(), CudaError> {
         let n = std::mem::size_of_val(v);
-        assert!(n <= dst.bytes(), "h2d of {n} bytes into a {}-byte buffer", dst.bytes());
+        if n > dst.bytes() {
+            return Err(CudaError::invalid());
+        }
         if n == 0 {
             return Ok(());
         }

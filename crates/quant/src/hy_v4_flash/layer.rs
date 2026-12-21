@@ -190,6 +190,10 @@ pub trait Encoder {
     fn encode(&mut self, prep: &Self::Prepared, key: &str, w: &Linear) -> Result<Encoded, String>;
     /// The settings that decide the output (width, seed, options), for the report.
     fn describe(&self) -> Value;
+    /// Sets the width the following encodes use. An encoder with a fixed width refuses.
+    fn set_bits(&mut self, bits: f64) -> Result<(), String> {
+        Err(format!("this encoder has a fixed width (asked for {bits})"))
+    }
 }
 
 /// The quantizer's device core at one width. Needs a GPU: a stub build returns an error from `prepare`.
@@ -219,6 +223,14 @@ impl Encoder for CoreEncoder {
         json!({"encoder": "core", "bits": self.opts.k, "seed": self.seed, "energy_order": self.opts.energy_order,
                "refit": self.opts.refit, "refit_guard": self.opts.refit_guard})
     }
+
+    fn set_bits(&mut self, bits: f64) -> Result<(), String> {
+        if crate::core::bits_of(bits).is_none() {
+            return Err(format!("unsupported width {bits}"));
+        }
+        self.opts.k = bits;
+        Ok(())
+    }
 }
 
 /// One layer's job.
@@ -246,7 +258,7 @@ pub fn file_name(layer: usize, e0: usize, e1: usize) -> String {
     format!("layers-{layer:02}-experts-{e0:03}-{:03}.safetensors", e1 - 1)
 }
 
-fn parts_of(key: &str, w: &Linear, enc: &Encoded) -> Result<[Part; 4], LayerError> {
+pub(super) fn parts_of(key: &str, w: &Linear, enc: &Encoded) -> Result<[Part; 4], LayerError> {
     let words = (w.k / 16) * (w.n / 16) * enc.bits.tile_words();
     if enc.suh.len() != w.k || enc.svh.len() != w.n || enc.trellis.len() != words {
         return Err(LayerError::Encode {
@@ -269,7 +281,7 @@ fn parts_of(key: &str, w: &Linear, enc: &Encoded) -> Result<[Part; 4], LayerErro
     ])
 }
 
-fn sha256_file(path: &Path) -> io::Result<String> {
+pub(super) fn sha256_file(path: &Path) -> io::Result<String> {
     let mut f = std::fs::File::open(path)?;
     let mut h = Sha256::new();
     io::copy(&mut f, &mut h)?;

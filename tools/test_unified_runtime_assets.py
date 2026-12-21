@@ -36,6 +36,16 @@ MODELS = ((FAMILY, FIRST_MODEL, 'v1'), (SECOND[0], SECOND[1], 'v2'))
 HEX64 = 'd' * 64
 ENGINE_ARTIFACTS = {'rexl3-serve': b'SYNTHETIC SERVE\n', 'rexl3-cluster': b'SYNTHETIC CLUSTER\n',
                     'rexl3-install.sh': b'#!/bin/sh\n# SYNTHETIC TEST ONLY\n'}
+# The changelog fragment this change shipped with, as it stood in changes/unreleased/ before the v0.1.5 cut
+# consumed it. Pinned here so the parser check does not depend on the folder still holding it after a release.
+OWN_FRAGMENT_NAME = 'unified-runtime-assets.md'
+OWN_FRAGMENT = (
+    '## New features and improvements\n'
+    '\n'
+    '- Added optional `runtime_assets` manifest support (`rexl3-runtimes-v<X.Y.Z>.tar.gz`) to collapse public'
+    ' GitHub Releases to 5 shared assets regardless of model count, verifying outer and every inner sealed member'
+    ' on publish and attestation while keeping `v0.1.0`\u2013`v0.1.4` verification unchanged (#224).\n'
+)
 
 
 # --- pure helpers -------------------------------------------------------------------------------
@@ -830,8 +840,10 @@ class AdversarialHardeningTest(UnifiedFixture):
             c.cut(self.api(), REPO, VERSION, 'stage-runtime-assets', repo_root=self.root)
 
     def test_own_changelog_fragment_parses_under_assemble_release_notes(self):
-        frag = Path(__file__).resolve().parent.parent / 'changes/unreleased/unified-runtime-assets.md'
-        parsed = n.parse_fragments(frag.parent)
+        with tempfile.TemporaryDirectory() as tmp:
+            frag = Path(tmp) / OWN_FRAGMENT_NAME
+            frag.write_text(OWN_FRAGMENT, encoding='utf-8')
+            parsed = n.parse_fragments(frag.parent)
         self.assertTrue(any('#224' in item for item in parsed['NEW_FEATURES']))
 
 

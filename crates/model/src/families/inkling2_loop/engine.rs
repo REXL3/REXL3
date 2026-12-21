@@ -478,6 +478,29 @@ pub fn check_kv_tokens(o: &ServeOptions) -> Result<(), ModelError> {
     .map_err(ModelError::Config)
 }
 
+/// The images this boot serves, as the memory model prices them: the per-image token limit (clamped to the tower's 256-token
+/// minimum so the profile and the encoder's feature budget agree) and the server's own count of images in one request
+/// (`None`: text only, nothing reserved).
+pub(crate) fn vision_memory_options(o: &ServeOptions, want_vision: bool) -> Option<VisionOptions> {
+    want_vision.then(|| VisionOptions {
+        max_image_tokens: o.max_image_tokens.max(256),
+        max_images_per_request: o.max_images_per_request,
+    })
+}
+
+/// The encoder's feature budget: every slot may hold a request of `max_images_per_request` images, so the budget is
+/// `feature_bytes(one image) x images x slots`, matching the profile's feature reservation.
+pub(crate) fn vision_feature_budget_bytes(cfg: &Inkling2Config, o: &ServeOptions, slots: usize) -> u64 {
+    super::memory::vision_feature_bytes(cfg, o.max_image_tokens.max(256))
+        .saturating_mul(o.max_images_per_request.max(1) as u64)
+        .saturating_mul(slots.max(1) as u64)
+}
+
+/// The device room left for slot state after reserving the encoder's feature budget (`0` if the budget alone exceeds the room).
+pub(crate) fn slot_room_with_vision(room: u64, vision_feature_bytes: u64) -> u64 {
+    room.saturating_sub(vision_feature_bytes)
+}
+
 /// Probe, bind, upload and assemble the live CUDA serving engine for an Inkling-2-Mini pack.
 pub fn build_engine(o: &ServeOptions) -> Result<Engine<Inkling2Backend>, ModelError> {
     check_kv_tokens(o)?;
@@ -513,10 +536,11 @@ pub fn build_engine(o: &ServeOptions) -> Result<Engine<Inkling2Backend>, ModelEr
     let prefill_chunk = o.prefill_chunk.clamp(1, MAX_ROWS);
     let max_rows = prefill_chunk.max(o.window_rows).min(MAX_ROWS);
 
+    let mut vision_feat_bytes = 0u64;
     if let (Some(slot), Some(vis_w)) = (&o.vision, dev_weights.vision.take()) {
         let tower = Inkling2VisionTower::new(cfg.clone(), vis_w)?;
-        let feat_bytes = (o.max_image_tokens.max(256) * cfg.hidden * 2 * 4) as u64;
-        let encoder = Inkling2ImageEncoder::new(tower, FeatureBudget::new(feat_bytes));
+        vision_feat_bytes = vision_feature_budget_bytes(&cfg, o, slots);
+        let encoder = Inkling2ImageEncoder::new(tower, FeatureBudget::new(vision_feat_bytes));
         let _ = slot.set(Arc::new(VisionService::new(Box::new(encoder), o.max_image_tokens)));
     }
 
@@ -564,15 +588,19 @@ pub fn build_engine(o: &ServeOptions) -> Result<Engine<Inkling2Backend>, ModelEr
     let floor_before = crate::serve::floor_bytes_for_device(o.floor_bytes, integrated);
     let margin_before = prefix_margin_from(|k| std::env::var(k).ok()).map_err(ModelError::Config)?;
     let planning_free_before = crate::hostmem::planning_free_on(cuda_free_before as u64, host_before.as_ref(), integrated);
-    let room = slot_room_on(cuda_free_before as u64, host_before.as_ref(), integrated, floor_before, margin_before);
+    let room = slot_room_with_vision(
+        slot_room_on(cuda_free_before as u64, host_before.as_ref(), integrated, floor_before, margin_before),
+        vision_feat_bytes,
+    );
     let plan = slot_plan(&cfg, slots, max_ctx, kv_mode, has_dspark, drafting, max_rows, draft_scratch_bytes);
     if plan.total() > room {
         let (fit_slots, fit_ctx) =
             slot_fit(&cfg, slots, max_ctx, kv_mode, has_dspark, drafting, max_rows, draft_scratch_bytes, room);
         return Err(ModelError::Config(format!(
             "inkling2_loop: {slots} slot(s) of {max_ctx} tokens need {} bytes (state {}, pieces {}, rounds {}) but this boot has {room} \
-             bytes left ({planning_free_before} planning free on the device{} less the {floor_before} floor and the {margin_before} margin; \
-             host MemAvailable {}): at {max_ctx} tokens {fit_slots} slot(s) fit; at {slots} slot(s) a window of {fit_ctx} tokens fits",
+             bytes left ({planning_free_before} planning free on the device{} less the {floor_before} floor, the {margin_before} margin \
+             and the {vision_feat_bytes} vision feature reserve; host MemAvailable {}): at {max_ctx} tokens {fit_slots} slot(s) fit; \
+             at {slots} slot(s) a window of {fit_ctx} tokens fits",
             plan.total(),
             plan.state,
             plan.pieces,
@@ -665,23 +693,16 @@ pub fn build_engine(o: &ServeOptions) -> Result<Engine<Inkling2Backend>, ModelEr
         eprintln!("{}", prefix_plan_off_line("off"));
     }
 
-    let mem_opts = MemoryOptions {
-        vision: if want_vision {
-            Some(VisionOptions { max_image_tokens: o.max_image_tokens, max_images_per_request: 4 })
-        } else {
-            None
-        },
-        mtp: has_dspark,
-        ..MemoryOptions::serving_defaults()
-    };
+    let mem_opts =
+        MemoryOptions { vision: vision_memory_options(o, want_vision), mtp: has_dspark, ..MemoryOptions::serving_defaults() };
     let kv_dtype = match kv_mode {
         KvMode::Bf16 => KvDtype::Bf16,
         KvMode::Q4 => KvDtype::Q4,
     };
     let profile = memory_profile(&cfg, kv_dtype, &mem_opts).map_err(|e| ModelError::Config(e.to_string()))?;
     let mm = ModelMemory::from_profile(&profile, weight_bytes, scratch_bytes);
-    // the prefix arena and the rollback copies are device memory the engine allocated beside the state: admission must see them
-    let extra = arena_bytes as u64 + plan.rounds;
+    // the prefix arena, rollback copies, and reserved vision feature budget are device memory the engine accounts for beside state
+    let extra = (arena_bytes as u64).saturating_add(plan.rounds).saturating_add(vision_feat_bytes);
     let allocatable =
         weight_bytes.saturating_add(state_bytes).saturating_add(scratch_bytes).saturating_add(extra).saturating_add(floor_bytes);
     let admission = Admission::new(allocatable, floor_bytes, mm, slots)
@@ -818,6 +839,24 @@ mod tests {
 
     fn real_cfg() -> Inkling2Config {
         super::super::config::tests::real()
+    }
+
+    #[test]
+    fn the_vision_feature_budget_follows_the_images_per_request_and_the_slots() {
+        let cfg = real_cfg();
+        let mut o = ServeOptions::new(std::path::PathBuf::from("/nonexistent"));
+        o.max_image_tokens = 256;
+        assert_eq!(vision_memory_options(&o, false), None, "text only reserves nothing");
+        assert_eq!(vision_memory_options(&o, true), Some(VisionOptions { max_image_tokens: 256, max_images_per_request: 4 }));
+        let per_image = super::super::memory::vision_feature_bytes(&cfg, 256);
+        assert_eq!(vision_feature_budget_bytes(&cfg, &o, 1), per_image * 4);
+        assert_eq!(vision_feature_budget_bytes(&cfg, &o, 2), per_image * 8);
+        // four times the images per request is four times the budget at either slot count
+        o.max_images_per_request = 16;
+        assert_eq!(vision_memory_options(&o, true).map(|v| v.max_images_per_request), Some(16));
+        assert_eq!(vision_feature_budget_bytes(&cfg, &o, 1), per_image * 16);
+        assert_eq!(vision_feature_budget_bytes(&cfg, &o, 2), per_image * 32);
+        assert_eq!(vision_feature_budget_bytes(&cfg, &o, 0), per_image * 16, "zero slots plan as one");
     }
 
     #[test]
@@ -1001,5 +1040,33 @@ mod tests {
         let does_not_fit = prefix_plan_off_line("two snapshots of 512 tokens do not fit the memory left");
         assert_eq!(gate_entries(&does_not_fit), 0);
         assert!(does_not_fit.contains("reason=\"two snapshots"), "{does_not_fit}");
+    }
+
+    #[test]
+    fn vision_memory_options_and_slot_room_reserve_the_feature_budget() {
+        let cfg = Inkling2Config::from_json(&serde_json::from_str(include_str!("testdata/config.json")).unwrap()).unwrap();
+        let mut o = ServeOptions::new(std::path::PathBuf::from("/nonexistent"));
+        // Even below the 256-token tower minimum, memory_options and the encoder budget agree.
+        o.max_image_tokens = 64;
+        o.max_images_per_request = 16;
+        let vo = vision_memory_options(&o, true).unwrap();
+        assert_eq!(vo.max_image_tokens, 256);
+        assert_eq!(vo.max_images_per_request, 16);
+        assert!(vision_memory_options(&o, false).is_none());
+
+        let prof = memory_profile(&cfg, KvDtype::Bf16, &MemoryOptions { vision: Some(vo), ..MemoryOptions::serving_defaults() })
+            .unwrap();
+        let expected = prof.vision().unwrap().feature_bytes_per_image * 16 * 4;
+        assert_eq!(vision_feature_budget_bytes(&cfg, &o, 4), expected);
+
+        // Deducting the vision feature budget from slot room refuses an oversized image count at boot.
+        o.max_image_tokens = 4096;
+        o.max_images_per_request = 64;
+        let feat_64 = vision_feature_budget_bytes(&cfg, &o, 4);
+        assert!(feat_64 > 4 << 30, "64 images x 4 slots should reserve >4 GiB, got {feat_64}");
+        let plan = slot_plan(&cfg, 4, 8192, KvMode::Bf16, false, false, 512, 0);
+        let tight_room = plan.total() + (1 << 30); // fits without vision, does not fit with 4.7 GiB vision features
+        assert!(plan.total() <= slot_room_with_vision(tight_room, 0));
+        assert!(plan.total() > slot_room_with_vision(tight_room, feat_64));
     }
 }

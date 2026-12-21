@@ -15,9 +15,10 @@ use crate::plan::{
     MIN_TOKENS_PER_SLOT, POOL_UNPROVEN_SPARE_BYTES,
 };
 use crate::serve::{gib, PrefixCacheOption, ServeOptions};
-use gb_engine::{boot, Drafter, Engine, EngineConfig, NoDrafts};
+use gb_cuda::qfn_kv::QfnKvFmt;
+use gb_engine::{boot, BudgetPolicy, Drafter, Engine, EngineConfig, NoDrafts};
 use gb_exl3::checkpoint::{read_header_checked, scan, Checkpoint};
-use gb_sched::{CostModel, MemoryProfile, ModelMemory};
+use gb_sched::{CostModel, MemoryProfile, ModelMemory, RoundCost, StepCost};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
@@ -43,12 +44,51 @@ pub fn step_table(member: Member) -> &'static [(usize, f64)] {
     }
 }
 
-/// The step table a member's cost model reads for a device class (`integrated` = unified memory GB10, `!integrated` = discrete GPU).
-pub fn step_table_for(member: Member, integrated: bool) -> &'static [(usize, f64)] {
+/// L40S verify timings for the DFlash2 block's one through eight rows at one or two ranks. Larger batch rows retain the existing
+/// extrapolation.
+pub const DISCRETE_STEP_TABLE_LOW_RANK: &[(usize, f64)] = &[
+    (1, super::spec::DISCRETE_STEP_MS_LOW_RANK[0] as f64),
+    (2, super::spec::DISCRETE_STEP_MS_LOW_RANK[1] as f64),
+    (3, super::spec::DISCRETE_STEP_MS_LOW_RANK[2] as f64),
+    (4, super::spec::DISCRETE_STEP_MS_LOW_RANK[3] as f64),
+    (5, super::spec::DISCRETE_STEP_MS_LOW_RANK[4] as f64),
+    (6, super::spec::DISCRETE_STEP_MS_LOW_RANK[5] as f64),
+    (7, super::spec::DISCRETE_STEP_MS_LOW_RANK[6] as f64),
+    (8, super::spec::DISCRETE_STEP_MS_LOW_RANK[7] as f64),
+    (16, 85.0),
+    (32, 130.0),
+    (64, 220.0),
+];
+
+/// The measured TP=4 curve, also used for every larger discrete TP group.
+pub const DISCRETE_STEP_TABLE_HIGH_RANK: &[(usize, f64)] = &[
+    (1, super::spec::DISCRETE_STEP_MS_HIGH_RANK[0] as f64),
+    (2, super::spec::DISCRETE_STEP_MS_HIGH_RANK[1] as f64),
+    (3, super::spec::DISCRETE_STEP_MS_HIGH_RANK[2] as f64),
+    (4, super::spec::DISCRETE_STEP_MS_HIGH_RANK[3] as f64),
+    (5, super::spec::DISCRETE_STEP_MS_HIGH_RANK[4] as f64),
+    (6, super::spec::DISCRETE_STEP_MS_HIGH_RANK[5] as f64),
+    (7, super::spec::DISCRETE_STEP_MS_HIGH_RANK[6] as f64),
+    (8, super::spec::DISCRETE_STEP_MS_HIGH_RANK[7] as f64),
+    (16, 85.0),
+    (32, 130.0),
+    (64, 220.0),
+];
+
+/// The step table a member's cost model reads for a device class and tensor-parallel group size: the Flash-Next discrete tables are
+/// fitted per rank count (one or two ranks; three or more), Qwen4-MoE keeps its measured discrete table at any rank count.
+pub fn step_ms_for_ranks(member: Member, integrated: bool, ranks: usize) -> &'static [(usize, f64)] {
     match (member, integrated) {
         (Member::Qwen4Moe, false) => QWEN4_DISCRETE_STEP_MS,
+        (Member::FlashNext, false) if ranks >= 3 => DISCRETE_STEP_TABLE_HIGH_RANK,
+        (Member::FlashNext, false) => DISCRETE_STEP_TABLE_LOW_RANK,
         _ => step_table(member),
     }
+}
+
+/// The step table a member's cost model reads for a device class (`integrated` = unified memory GB10, `!integrated` = discrete GPU).
+pub fn step_table_for(member: Member, integrated: bool) -> &'static [(usize, f64)] {
+    step_ms_for_ranks(member, integrated, 1)
 }
 
 /// Budget from reclaimable MemAvailable, not the smaller CUDA MemFree. The model
@@ -96,6 +136,44 @@ fn dflash_sub_head_plan_bytes(
 /// `MemAvailable`; at `integrated` == true this is the unified-memory rule to the byte.
 fn free_after_load_on(cuda_free: u64, host: Option<&MemInfo>, integrated: bool, weights: u64) -> u64 {
     hostmem::planning_free_on(cuda_free, host, integrated).saturating_sub(weights)
+}
+
+/// [`free_after_load_on`] with the device class named last (the tests' seam).
+fn free_after_load_for(cuda_free: u64, host: Option<&MemInfo>, weights: u64, integrated: bool) -> u64 {
+    free_after_load_on(cuda_free, host, integrated, weights)
+}
+
+/// The bytes of the weight regions a rank holds (`with_mtp` false: the MTP head is left out, a group or a `--draft` boot never
+/// loads it).
+fn region_weight_bytes(weights: &WeightMap, with_mtp: bool) -> Result<u64, ModelError> {
+    weights
+        .regions
+        .iter()
+        .filter(|r| with_mtp || !r.name.starts_with("mtp"))
+        .try_fold(0u64, |sum, r| sum.checked_add(r.bytes))
+        .ok_or_else(|| ModelError::Config("weight region sizes overflow".into()))
+}
+
+/// Rank 0 must plan for the heaviest rank whenever expert ownership is uneven. A resident DFlash2 draft is an additional leader
+/// allocation, not a substitute for another rank's target experts. The draft therefore must not suppress the target-weight skew delta:
+/// the follower still owns its own target experts even though it does not load a draft.
+fn leader_needs_weight_skew(group: Option<usize>, experts: usize, ranks: usize) -> bool {
+    group == Some(0) && ranks > 1 && experts % ranks != 0
+}
+
+/// The heaviest rank's resident weight bytes, using the already-scanned tensor inventory.
+fn max_rank_weight_bytes(weights: &WeightMap, cfg: &FlashNextConfig, ranks: usize, with_mtp: bool) -> Result<u64, ModelError> {
+    let tensors: super::inventory::Tensors =
+        weights.slots.iter().map(|(name, slot)| (name.clone(), (slot.dtype.clone(), slot.shape.clone()))).collect();
+    let mut max = 0;
+    for rank in 0..ranks {
+        let own = gb_cuda::moe::ExpertOwnership::range(cfg.experts, rank, ranks)
+            .map_err(|e| ModelError::Config(format!("expert ownership for rank {rank} of {ranks}: {e}")))?;
+        let map = WeightMap::bind_owned(cfg, &tensors, Some(own))
+            .map_err(|errors| ModelError::Config(format!("Flash-Next pack: {}", errors.join("; "))))?;
+        max = max.max(region_weight_bytes(&map, with_mtp)?);
+    }
+    Ok(max)
 }
 
 /// The per-sequence drafter factory. Any drafting run installs a copy drafter per stream, so a round the backend
@@ -183,6 +261,22 @@ pub fn plan_for_slots(
     window_tokens: u64,
     pool: bool,
 ) -> Result<MemoryPlan, PlanError> {
+    plan_for_slots_with_vision(profile, free, floor, slots, kv_tokens_cap, 0, cache, snapshot_bytes, window_tokens, pool)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_for_slots_with_vision(
+    profile: &MemoryProfile,
+    free: u64,
+    floor: u64,
+    slots: usize,
+    kv_tokens_cap: u64,
+    vision_reserve: u64,
+    cache: CacheRequest,
+    snapshot_bytes: u64,
+    window_tokens: u64,
+    pool: bool,
+) -> Result<MemoryPlan, PlanError> {
     if pool {
         return plan_memory_pool_cached_reserved(
             profile,
@@ -190,7 +284,7 @@ pub fn plan_for_slots(
             floor,
             slots,
             kv_tokens_cap,
-            0,
+            vision_reserve,
             snapshot_bytes,
             0,
             window_tokens,
@@ -198,7 +292,18 @@ pub fn plan_for_slots(
             POOL_UNPROVEN_SPARE_BYTES,
         );
     }
-    plan_memory_cached_windowed(profile, free, floor, slots, kv_tokens_cap, 0, cache, snapshot_bytes, 0, window_tokens)
+    plan_memory_cached_windowed(
+        profile,
+        free,
+        floor,
+        slots,
+        kv_tokens_cap,
+        vision_reserve,
+        cache,
+        snapshot_bytes,
+        0,
+        window_tokens,
+    )
 }
 
 /// The reach a prefix cache reports at boot: a region cache's own pages, or for a pool-page cache the whole pool (`kv_tokens`), since its
@@ -213,9 +318,6 @@ fn check_flash_options(o: &ServeOptions) -> Result<(), ModelError> {
     if o.max_model_len == 0 {
         return Err(ModelError::Config("--max-model-len must be at least 1".into()));
     }
-    if o.vision.is_some() {
-        return Err(ModelError::NotBuilt("Flash-Next images need vision_flash_next; start with --no-vision".into()));
-    }
     Ok(())
 }
 
@@ -224,7 +326,7 @@ fn check_flash_options(o: &ServeOptions) -> Result<(), ModelError> {
 /// (including payload offsets) and file lengths without reading their payloads.
 /// As with upstream's fingerprint, a payload edit with unchanged metadata is not detected.
 /// `ck` is the scan of the pack in `dir` (`scan(dir, true)`); the sidecar headers are read from `dir`.
-fn pack_header_fingerprint_of(dir: &Path, ck: &Checkpoint) -> Result<String, ModelError> {
+pub(crate) fn pack_header_fingerprint_of(dir: &Path, ck: &Checkpoint) -> Result<String, ModelError> {
     let issues: Vec<_> = ck.issues.iter().filter(|issue| !issue.contains(" as the index says")).collect();
     if !issues.is_empty() {
         return Err(ModelError::Config(format!(
@@ -328,7 +430,92 @@ pub fn loads_mtp_head(mtp_layers: usize, draft_dir: Option<&Path>, o: &ServeOpti
     mtp_layers > 0 && draft_dir.is_none() && o.drafting && o.spec.uses_mtp()
 }
 
+/// What a boot decides before its model is loaded: the shapes, the memory plan (slots, KV pages, the prefix cache), the DFlash2 draft
+/// (loaded already: the plan is made from what is free with it resident), and the facts the model and the engine are built with.
+pub struct Planned {
+    pub cfg: FlashNextConfig,
+    /// The already scanned pack and rank-owned map, consumed by the weight load.
+    pub pack: Option<Pack>,
+    pub weights: Option<WeightMap>,
+    /// The resident routed experts of this process (`None` on one GPU).
+    pub own: Option<gb_cuda::moe::ExpertOwnership>,
+    pub max_context: usize,
+    pub profile: gb_sched::MemoryProfile,
+    pub slots: usize,
+    pub plan: MemoryPlan,
+    /// KV pages the model allocates: the admitted pool and the prefix cache's pages.
+    pub pool_pages: usize,
+    pub want_warm: bool,
+    /// The cache's format: the plan priced it, the model allocates it, and the boot facts and the prefix namespace name it.
+    pub kv_fmt: QfnKvFmt,
+    pub with_mtp: bool,
+    /// The prefix cache's namespace fingerprint (the pack's headers and the draft's), when the cache is on.
+    pub fingerprint: Option<String>,
+    pub draft: Option<LoadedDraft>,
+    pub weight_bytes: u64,
+    pub host: Option<MemInfo>,
+    /// The device class and the boot floor its plan is sized with.
+    pub integrated: bool,
+    pub floor_bytes: u64,
+    /// The vision tower, loaded during the plan so the free figure already holds its weights and scratch (`serve::build_engine`
+    /// does the same); `None` when the server asked for no vision or the pack carries no visual tensors.
+    pub tower: Option<crate::vision::VisionTower>,
+    /// The image-feature reserve the plan counted for `slots` in-flight images, which the vision service partitions its pool by.
+    pub vision_reserve_bytes: u64,
+}
+
+impl Planned {
+    /// The options the model is loaded with.
+    pub fn model_options(&self, prefill_rows: usize) -> ModelOptions {
+        ModelOptions {
+            slots: self.slots,
+            kv_pages: self.pool_pages,
+            max_context: self.max_context,
+            prefill_rows,
+            warm: self.want_warm,
+            kv_fmt: self.kv_fmt,
+        }
+    }
+}
+
 pub fn build_engine(o: &ServeOptions) -> Result<Engine<FlashNextBackend>, ModelError> {
+    let p = plan_boot(o, None)?;
+    finish_engine(o, p, |p, draft| {
+        let mut model = FlashNextModel::load_from(
+            &o.model_dir,
+            p.pack.as_ref().expect("planned pack"),
+            p.weights.as_ref().expect("planned weight map"),
+            p.model_options(o.prefill_chunk),
+            p.with_mtp,
+        )
+        .map_err(|e| {
+            crate::serve::allocation_error(
+                "Flash-Next weights and engine buffers",
+                e,
+                p.weight_bytes.saturating_add(p.plan.planned_bytes(p.slots)),
+                p.floor_bytes,
+                p.host.as_ref(),
+            )
+        })?;
+        // the scan has served the load: its host memory is released before the prefix arena is allocated
+        p.pack = None;
+        p.weights = None;
+        // the draft joins the model before its snapshot arena (whose slots then keep the draft's window) and before any forward (the taps)
+        if let Some(d) = draft {
+            model.enable_dflash(d.draft, d.weight_bytes, d.sub_head_bytes)?;
+        }
+        let mtp_k = if p.with_mtp && o.drafting && o.spec.uses_mtp() {
+            std::env::var("REXL3_MTP_K").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(6).min(WINDOW_ROWS - 1)
+        } else {
+            0
+        };
+        Ok(FlashNextBackend::new(model, o.prefill_chunk, mtp_k))
+    })
+}
+
+/// The boot's plan ([`Planned`]). `group` is this process's rank in a tensor-parallel group (`None`: one node): a rank never loads the
+/// MTP head (it is not built for a group), and only rank 0 loads the DFlash2 draft.
+pub fn plan_boot(o: &ServeOptions, group: Option<usize>) -> Result<Planned, ModelError> {
     check_flash_options(o)?;
     let mut cfg = FlashNextConfig::from_dir(&o.model_dir).map_err(ModelError::Config)?;
     cfg.check_shapes().map_err(ModelError::Config)?;
@@ -345,31 +532,37 @@ pub fn build_engine(o: &ServeOptions) -> Result<Engine<FlashNextBackend>, ModelE
         "hcx-fp32-reference"
     };
     let max_context = o.max_model_len.min(cfg.max_position_embeddings);
-    // a DFlash2 draft given with `--draft` drafts instead of the MTP head, which is then left on disk (its KV planes are not planned)
-    let draft_dir = draft_dir_of(o)?;
-    let with_mtp = loads_mtp_head(cfg.mtp_layers, draft_dir, o);
-    let profile = super::memory::memory_profile(
-        &cfg,
-        &MemoryOptions {
-            window_rows: WINDOW_ROWS,
-            prefill_rows: o.prefill_chunk,
-            max_context,
-            mtp: with_mtp,
-            vision: None,
-            trees: false,
-        },
-    )
-    .map_err(|e| ModelError::Config(e.to_string()))?;
+    // a DFlash2 draft given with `--draft` drafts instead of the MTP head, which is then left on disk (its KV planes are not planned);
+    // only rank 0 of a group loads it
+    let draft_dir = if group.is_some_and(|r| r > 0) { None } else { draft_dir_of(o)? };
+    let with_mtp = loads_mtp_head(cfg.mtp_layers, draft_dir, o) && group.is_none();
+    // the cache's format (`REXL3_QFN_KV`; `--kv-dtype` names bf16 only), read once: the plan prices it, the model allocates it, and the boot,
+    // the prefix namespace and the snapshot sizes below all name it
+    let kv_fmt = QfnKvFmt::configured().map_err(ModelError::Config)?;
+    // The family's memory model at the serving settings (`memory_options`: the window, the prefill chunk, the MTP head and the vision
+    // component when the server asks for vision), with the context clamped to what the model accepts, as the planner always had it.
+    let mem_opts = MemoryOptions { max_context, ..crate::serve::memory_options(o, with_mtp) };
+    let profile =
+        super::memory::memory_profile_with_kv(&cfg, &mem_opts, kv_fmt).map_err(|e| ModelError::Config(e.to_string()))?;
 
+    let (own, ranks) = match group {
+        Some(rank) => {
+            let ranks = o.tp.as_ref().map(|t| t.ranks).ok_or_else(|| ModelError::Config("a TP rank needs --tp-ranks".into()))?;
+            let own = gb_cuda::moe::ExpertOwnership::range(cfg.experts, rank, ranks)
+                .map_err(|e| ModelError::Config(format!("expert ownership for rank {rank} of {ranks}: {e}")))?;
+            (Some(own), ranks)
+        }
+        None => (None, 1),
+    };
     // The pack is scanned once (its headers and EXL3 codebook markers, not the tensor payloads; a scan of the 3.05 bpw pack
     // takes seconds): the weight map, the pack gate, the prefix cache's header fingerprint and the weight load below all read
-    // this scan. The weight map validates the entire text pack's headers, including both sidecars, as `WeightMap::from_dir` does.
+    // this scan. A rank binds only its owned routed experts; the same scan feeds the pack gate, fingerprint and weight load.
     let ck = scan(&o.model_dir, true).map_err(|e| ModelError::Config(format!("Flash-Next pack: {e}")))?;
-    let weights = WeightMap::from_checkpoint(&o.model_dir, &ck, &cfg)
+    let weights = WeightMap::from_checkpoint_owned(&o.model_dir, &ck, &cfg, own.clone())
         .map_err(|errors| ModelError::Config(format!("Flash-Next pack: {}", errors.join("; "))))?;
     boot::mark("packs_scanned", None);
     let mode = warm_mode_from_env(std::env::var("REXL3_NGRAM_WARM").ok().as_deref());
-    let (loaded, target_fp, pack, draft_pack) =
+    let (table_bytes, target_fp, pack, draft_pack) =
         validate_scanned_pack_before_load(&o.model_dir, ck, draft_dir, o.allow_unvalidated_pack, || {
             let table_bytes = if mode != WarmMode::Off && !cfg.ple_layer_ids.is_empty() {
                 let table = NgramTable::open(&o.model_dir, &cfg).map_err(ModelError::Config)?;
@@ -381,19 +574,20 @@ pub fn build_engine(o: &ServeOptions) -> Result<Engine<FlashNextBackend>, ModelE
                 0
             };
             gb_cuda::rt::init_context()?;
-            Ok((table_bytes, gb_cuda::rt::mem_info()?.0 as u64))
+            Ok(table_bytes)
         })?;
-    let (table_bytes, cuda_free) = loaded;
     boot::mark("cuda_ready", None);
     // The device class decides the floor (a discrete GPU keeps its own small floor unless REXL3_MEMORY_FLOOR_GIB is set) and whether the
     // weights come out of the host's MemAvailable. Resolved once, before the draft and the plan read it.
     let integrated = hostmem::device_integrated();
     let floor_bytes = crate::serve::floor_bytes_for_device(o.floor_bytes, integrated);
-    let mut weight_bytes = weights
-        .regions
-        .iter()
-        .try_fold(0u64, |sum, r| sum.checked_add(r.bytes))
-        .ok_or_else(|| ModelError::Config("weight region sizes overflow".into()))?;
+    // The vision tower is loaded before the device's free memory is read, so that figure already holds its weights and scratch (as
+    // `serve::build_engine` does). The language model's weights are deducted from it below; the tower is not one of them.
+    let tower = load_vision_tower(o, &pack, cfg.hidden)?;
+    let has_tower = tower.is_some();
+    // A rank counts only the regions it holds (and the MTP head only when this boot loads it); the ledger below adds the
+    // per-rank collective staging, the DFlash2 tap and the exact MTP draft-head prefix on top of this figure.
+    let mut weight_bytes = region_weight_bytes(&weights, with_mtp)?;
     // The exact MTP draft-head prefix: the model owns a device copy of the first MTP_HEAD_N columns of the LM head
     // (the drafter's whole candidate domain), so the plan accounts for its bytes before `free_after_load` sizes the KV
     // plan. Same domain and bytes as the model's `FlashNextModel::new` (both derive from `cfg.vocab` and validate the
@@ -428,40 +622,70 @@ pub fn build_engine(o: &ServeOptions) -> Result<Engine<FlashNextBackend>, ModelE
         }
         _ => None,
     };
+    // NCCL reserves the collective policy's per-peer one-shot staging slots (`model_tp.rs`); partial prefill adds no scratch.
+    if group.is_some() {
+        let dims = gb_cuda::moe::MoeDims {
+            hidden: cfg.hidden,
+            inter: cfg.moe_intermediate,
+            experts: cfg.experts,
+            topk: cfg.experts_per_tok,
+            scale: 1.0,
+            limit: 0.0,
+        };
+        let extra = super::model::tp_rank_extra_bytes(&dims, o.prefill_chunk, ranks)?;
+        weight_bytes =
+            weight_bytes.checked_add(extra).ok_or_else(|| ModelError::Config("rank buffer accounting overflow".into()))?;
+    }
+    let mut plan_weights = weight_bytes;
+    if leader_needs_weight_skew(group, cfg.experts, ranks) {
+        let max_rank_weights = max_rank_weight_bytes(&weights, &cfg, ranks, with_mtp)?;
+        plan_weights = plan_weights
+            .checked_add(max_rank_weights.saturating_sub(weight_bytes))
+            .ok_or_else(|| ModelError::Config("rank weight-skew accounting overflow".into()))?;
+    }
+    // `load_draft` has resident device allocations, while the target weights, tap and future sub-head do not. Refresh
+    // device free after that load: discrete planning then deducts only the not-yet-allocated bytes in `plan_weights`.
+    // Integrated planning still selects the post-load host `MemAvailable` below, so the draft is never deducted twice.
+    let cuda_free = gb_cuda::rt::mem_info()?.0 as u64;
     let host = MemInfo::read();
     let want_warm = mode != WarmMode::Off
         && !cfg.ple_layer_ids.is_empty()
         && wants_warm(mode, host.as_ref(), warm_headroom_weights(integrated, weight_bytes), table_bytes, floor_bytes);
-    let free = free_after_load_on(cuda_free, host.as_ref(), integrated, weight_bytes);
+    let free = free_after_load_on(cuda_free, host.as_ref(), integrated, plan_weights);
     eprintln!("{}", hostmem::memory_view_line_on(cuda_free, host.as_ref(), floor_bytes, integrated));
     eprintln!(
-        "rexl3 event=flash_next_plan_weights weights_gib={:.2} warm_table_gib={:.2} ngram_warm={} free_after_gib={:.2} prefill_contract={}",
+        "rexl3 event=flash_next_plan_weights weights_gib={:.2} warm_table_gib={:.2} ngram_warm={} free_after_gib={:.2} prefill_contract={} kv_dtype={}",
         gib(weight_bytes),
         gib(table_bytes),
         warm_word(want_warm, mode),
         gib(free),
-        prefill_contract
+        prefill_contract,
+        kv_fmt.name()
     );
     boot::fact("plan_free_gib", format!("{:.1}", gib(free)));
     boot::fact("ngram_warm", warm_word(want_warm, mode));
     boot::fact("prefill_contract", prefill_contract);
+    boot::fact("kv_dtype", kv_fmt.name().to_string());
     let kv_tokens_cap = crate::plan::requested_kv_tokens_for_window(o.kv_tokens, o.slots, max_context, o.max_model_len)
         .map_err(ModelError::Config)?;
     let snapshot_bytes = prefix::snapshot_bytes_with(&cfg, with_mtp, draft.is_some());
     // the cache is sized from the window, for `auto` and an explicit `--prefix-cache-mib` alike (`docs/PREFIX_CACHE_SIZING.md` section 5); a
-    // pool-page cache (`--prefix-cache pool`) plans its snapshot slots and no pages (`plan_for_slots`)
-    let plan_at = |slots: usize| {
-        plan_for_slots(
+    // pool-page cache (`--prefix-cache pool`) plans its snapshot slots and no pages (`plan_for_slots_with_vision`).
+    // The features of the images in flight come out of the pool (slots x images), priced per candidate slot count as the Qwen plan does.
+    let plan_at = |slots: usize| match super::memory::counted_vision_reserve(&profile, mem_opts.vision, has_tower, slots) {
+        Ok(vision_reserve) => plan_for_slots_with_vision(
             &profile,
             free,
             floor_bytes,
             slots,
             kv_tokens_cap,
+            vision_reserve,
             o.prefix_cache.request(),
             snapshot_bytes,
             max_context as u64,
             o.prefix_pool,
-        )
+        ),
+        Err(e) => Err(PlanError::Memory(e)),
     };
     let choice = choose_slots(o.slots, o.slots_auto, kv_tokens_cap, plan_at).map_err(|e| {
         ModelError::Config(format!("Flash-Next memory plan: {e}; MemAvailable after weights and warm table {:.1} GiB", gib(free)))
@@ -474,6 +698,9 @@ pub fn build_engine(o: &ServeOptions) -> Result<Engine<FlashNextBackend>, ModelE
         eprintln!("rexl3 event=slots_shrunk requested={} granted={slots}", choice.requested);
     }
     let plan = choice.plan;
+    // The reserve the plan counted for this slot count, kept for the vision service it partitions its feature pool by.
+    let vision_reserve_bytes = super::memory::counted_vision_reserve(&profile, mem_opts.vision, has_tower, slots)
+        .map_err(|e| ModelError::Config(e.to_string()))?;
     eprintln!(
         "rexl3 event=flash_next_kv_plan kv_tokens={} slots={} kv_pages={} free_after_gib={:.2}",
         plan.kv_tokens,
@@ -503,11 +730,17 @@ pub fn build_engine(o: &ServeOptions) -> Result<Engine<FlashNextBackend>, ModelE
         eprintln!("rexl3 event=flash_next_prefix_plan entries=0 reason={reason}");
     }
     // the cache namespace covers the draft too: a snapshot keeps the draft's window
+    // A cache of a format other than bf16 names it in the namespace as well, so a snapshot of one format is never restored
+    // into another (bf16 keeps its fingerprint).
     let fingerprint = if plan.cache.enabled() {
         let target = pack_header_fingerprint_of(&o.model_dir, &pack.ck)?;
-        Some(match &draft {
+        let target = match &draft {
             Some(d) => format!("{target}|dflash2={}", d.check.fingerprint),
             None => target,
+        };
+        Some(match kv_fmt {
+            QfnKvFmt::Bf16 => target,
+            f => format!("{target}|kv={}", f.name()),
         })
     } else {
         None
@@ -519,76 +752,112 @@ pub fn build_engine(o: &ServeOptions) -> Result<Engine<FlashNextBackend>, ModelE
     boot::fact("slots", slots.to_string());
     boot::fact("kv_pages", plan.kv_blocks.to_string());
     boot::fact("kv_tokens", plan.kv_tokens.to_string());
-    let mut model = FlashNextModel::load_from(
-        &o.model_dir,
-        &pack,
-        &weights,
-        ModelOptions { slots, kv_pages: pool_pages, max_context, prefill_rows: o.prefill_chunk, warm: want_warm },
+    Ok(Planned {
+        cfg,
+        pack: Some(pack),
+        weights: Some(weights),
+        own,
+        max_context,
+        profile,
+        slots,
+        plan,
+        pool_pages,
+        want_warm,
+        kv_fmt,
         with_mtp,
-    )
-    .map_err(|e| {
-        crate::serve::allocation_error(
-            "Flash-Next weights and engine buffers",
-            e,
-            weight_bytes.saturating_add(plan.planned_bytes(slots)),
-            floor_bytes,
-            host.as_ref(),
-        )
-    })?;
-    // the scan has served the load: its host memory is released before the prefix arena is allocated
-    drop(pack);
-    // the draft joins the model before its snapshot arena (whose slots then keep the draft's window) and before any forward (the taps)
-    let has_dflash = draft.is_some();
-    if let Some(d) = draft {
-        model.enable_dflash(d.draft, d.weight_bytes, d.sub_head_bytes)?;
-    }
-    let mtp_k = if o.drafting && o.spec.uses_mtp() && model.has_mtp() {
+        fingerprint,
+        draft,
+        weight_bytes,
+        host,
+        integrated,
+        floor_bytes,
+        tower,
+        vision_reserve_bytes,
+    })
+}
+
+/// The engine over the backend `make` builds from the loaded model (given the plan and the draft, which it joins to its model): the prefix
+/// cache's arena (on every rank of a group: the leader's runtime forwards it), the admission and the drafters.
+pub fn finish_engine<M: super::backend::FlashNextRuntime>(
+    o: &ServeOptions,
+    mut p: Planned,
+    make: impl FnOnce(&mut Planned, Option<LoadedDraft>) -> Result<FlashNextBackend<M>, ModelError>,
+) -> Result<Engine<FlashNextBackend<M>>, ModelError> {
+    let ranks = o.tp.as_ref().map_or(1, |tp| tp.ranks);
+    let has_dflash = p.draft.is_some();
+    let mtp_k = if p.with_mtp && o.drafting && o.spec.uses_mtp() {
         std::env::var("REXL3_MTP_K").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(6).min(WINDOW_ROWS - 1)
     } else {
         0
     };
-    let mut backend = FlashNextBackend::new(model, o.prefill_chunk, mtp_k);
-    if let Some(fingerprint) = fingerprint {
+    let draft = p.draft.take();
+    let mut backend = make(&mut p, draft)?.with_tp_ranks(ranks);
+    if let Some(fingerprint) = p.fingerprint.clone() {
         // a pool-page cache keeps its entries in the pool's idle pages: its budget has no pages of its own (`with_pool_prefix_cache`)
         let arena = if o.prefix_pool {
-            backend.with_pool_prefix_cache(plan.cache, fingerprint)
+            backend.with_pool_prefix_cache(p.plan.cache, fingerprint)
         } else {
-            backend.with_prefix_cache(plan.cache, fingerprint)
+            backend.with_prefix_cache(p.plan.cache, fingerprint)
         };
         backend = arena.map_err(|e| {
             crate::serve::allocation_error(
                 "Flash-Next prefix snapshot arena",
                 e,
-                weight_bytes.saturating_add(plan.planned_bytes(slots)),
-                floor_bytes,
-                host.as_ref(),
+                p.weight_bytes.saturating_add(p.plan.planned_bytes(p.slots)),
+                p.floor_bytes,
+                p.host.as_ref(),
             )
         })?;
     }
-    let mm = ModelMemory::from_profile(&profile, 0, 0);
-    let pools = plan.pools(mm, slots, max_context).map_err(|e| ModelError::Config(e.to_string()))?;
+    let mm = ModelMemory::from_profile(&p.profile, 0, 0);
+    let pools = p.plan.pools(mm, p.slots, p.max_context).map_err(|e| ModelError::Config(e.to_string()))?;
     let drafting = o.drafting && o.spec.drafts();
-    let make = make_drafter(drafting);
-    boot::mark("kv_planned", Some(gib(plan.kv_tokens * profile.kv_bytes_per_token())));
+    let drafter = make_drafter(drafting);
+    boot::mark("kv_planned", Some(gib(p.plan.kv_tokens * p.profile.kv_bytes_per_token())));
+    let cost = CostModel::from_table(step_ms_for_ranks(p.cfg.member, p.integrated, ranks).to_vec());
     let engine = gb_engine::EngineBuilder::new(
         backend,
         pools,
-        EngineConfig {
-            max_rows: WINDOW_ROWS,
-            max_drafts: 7,
-            cost: CostModel::from_table(step_table_for(cfg.member, integrated).to_vec()),
-            drafting,
-        },
-        make,
+        EngineConfig { max_rows: WINDOW_ROWS, max_drafts: 7, cost: cost.clone(), drafting },
+        drafter,
     )
     .build();
+    // Every device with a DFlash2 draft prices verify rows only and lets `DraftSpec`'s arbiter own the depth: the
+    // integrated-memory (GB10) path used to keep `BudgetPolicy::Legacy`, whose second trim is decided by the verify
+    // step alone and so priced the draft at nothing on the very device the draft was tuned for.
+    let engine = if has_dflash {
+        eprintln!(
+            "rexl3 event=spec_budget policy=plan drafter=dflash family=qwen_flash_next device={}",
+            if p.integrated { "integrated" } else { "discrete" }
+        );
+        engine.with_budget(
+            BudgetPolicy::Plan,
+            RoundCost {
+                verify: StepCost::rows_only(cost),
+                tree_verify: None,
+                draft: None,
+                kv_ms_per_token: 0.0,
+                kv_pass_ms_per_token: 0.0,
+                fixed_ms: 0.0,
+            },
+        )
+    } else {
+        engine
+    };
+    // the vision service goes up once the engine is built: its feature reserve is the one this plan counted (`slots` x images)
+    if let (Some(slot), Some(tower)) = (&o.vision, p.tower.take()) {
+        let vision_reserve = p.vision_reserve_bytes;
+        boot::fact("vision_features_reserve_gib", format!("{:.2}", gib(vision_reserve)));
+        let svc = crate::serve::qwen_vision_service(tower, o.max_image_tokens, vision_reserve)?;
+        let _ = slot.set(std::sync::Arc::new(svc));
+    }
     let engine = engine.with_prefix_cache(flash_next_prefix_config(&|name| std::env::var(name).ok())?);
     // the MTP head drafts one stream at a time, so a round's head cost grows with the streams it drafts for: a model with a measured
     // round cost decides before the head runs which streams draft (`mtp_budget`); a DFlash2 draft keeps its own arbiter
     if mtp_k == 0 || has_dflash {
         return Ok(engine);
     }
-    match super::mtp_budget::budget(super::mtp_budget::table_for(&cfg))? {
+    match super::mtp_budget::budget(super::mtp_budget::table_for(&p.cfg))? {
         Some((policy, cost)) => {
             eprintln!(
                 "rexl3 event=spec_budget policy={} drafter=mtp family=qwen_flash_next",
@@ -598,6 +867,32 @@ pub fn build_engine(o: &ServeOptions) -> Result<Engine<FlashNextBackend>, ModelE
         }
         None => Ok(engine),
     }
+}
+
+/// The Qwen3.8-Flash-Next vision tower, when the server asks for vision (`o.vision`) and the pack's `vision_config` is the tower this
+/// encoder runs at the language model's width (`hidden`, 2560): loaded from the pack in a pipeline of its own, its scratch sized for
+/// `o.max_image_tokens` patches' worth of tokens. A config the encoder does not run — or a text-only pack that kept upstream
+/// `vision_config` in `config.json` without shipping the `model.visual.*` tensors — is logged and the engine serves text, refusing
+/// images by name (`event=no_vision_tower`), as the Qwen and GLM engines do; a tower that is present and fails to load is an error.
+fn load_vision_tower(o: &ServeOptions, pack: &Pack, hidden: usize) -> Result<Option<crate::vision::VisionTower>, ModelError> {
+    if o.vision.is_none() {
+        return Ok(None);
+    }
+    let cfg_json = std::fs::read_to_string(o.model_dir.join("config.json")).unwrap_or_default();
+    if let Err(e) = crate::vision::check_config_with_out_hidden(&cfg_json, hidden) {
+        eprintln!("rexl3 level=warn event=no_vision_tower reason=\"{e}\" (image requests will be refused)");
+        return Ok(None);
+    }
+    if !pack.has_plain("model.visual.patch_embed.proj.weight") {
+        eprintln!(
+            "rexl3 level=warn event=no_vision_tower reason=\"the pack has no vision tower\" (image requests will be refused)"
+        );
+        return Ok(None);
+    }
+    let tower = crate::vision::VisionTower::load_with_out_hidden(pack, o.max_image_tokens * 4, hidden)?;
+    boot::mark("vision_loaded", Some(gib(tower.weight_bytes as u64 + tower.scratch_bytes() as u64)));
+    boot::fact("vision_scratch_gib", format!("{:.2}", gib(tower.scratch_bytes() as u64)));
+    Ok(Some(tower))
 }
 
 /// The DFlash2 draft directory this boot drafts with: `--draft` when drafting is on. `--spec mtp` names the pack's MTP head, so it is
@@ -637,7 +932,8 @@ pub fn load_draft(
     floor: u64,
 ) -> Result<LoadedDraft, ModelError> {
     let check = super::dflash::check_dir(dir, cfg)?;
-    let sub_head_bytes = dflash_sub_head_plan_bytes(&weights.groups, cfg, slots, crate::draft::BLOCK)?;
+    let block = crate::draft::draft_block_from_env()?;
+    let sub_head_bytes = dflash_sub_head_plan_bytes(&weights.groups, cfg, slots, block)?;
     let pack = Pack::open(dir).map_err(|e| ModelError::Config(format!("{}: {e}", dir.display())))?;
     load_checked_draft(&pack, check, sub_head_bytes, cfg, weights, slots, chunk, floor)
 }
@@ -653,7 +949,8 @@ pub fn load_draft_from(
     floor: u64,
 ) -> Result<LoadedDraft, ModelError> {
     let check = super::dflash::check_dir(dir, cfg)?;
-    let sub_head_bytes = dflash_sub_head_plan_bytes(&weights.groups, cfg, slots, crate::draft::BLOCK)?;
+    let block = crate::draft::draft_block_from_env()?;
+    let sub_head_bytes = dflash_sub_head_plan_bytes(&weights.groups, cfg, slots, block)?;
     load_checked_draft(pack, check, sub_head_bytes, cfg, weights, slots, chunk, floor)
 }
 
@@ -677,6 +974,7 @@ fn load_checked_draft(
     let mut ctx = crate::loadctx::LoadCtx::from_env_with_block(crate::draft::arena_block_bytes(pack, fp8));
     // the absorbs come in pieces of at most one window (`model_dflash.rs`), so the draft's context scratch is sized for one piece
     let ctx_rows = chunk.min(super::dflash::WINDOW);
+    let block = crate::draft::draft_block_from_env()?;
     let (draft, bytes) = crate::draft::Draft::declare_geom(
         &mut ctx,
         pack,
@@ -685,7 +983,7 @@ fn load_checked_draft(
         cfg.vocab,
         slots,
         ctx_rows,
-        crate::draft::BLOCK,
+        block,
     )?;
     ctx.finish()?;
     let ring = gb_cuda::dflash2::DraftCtxLayout::with_kv_heads(slots, cfg.member.draft_geom().kv_heads).total_bytes() as u64;

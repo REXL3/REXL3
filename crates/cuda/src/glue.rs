@@ -240,6 +240,14 @@ mod ffi {
             width: i32,
             s: *mut c_void,
         ) -> i32;
+        pub fn gb_scatter_rows(
+            src: *const c_void,
+            row_idx: *const c_void,
+            dst: *mut c_void,
+            n: i32,
+            width: i32,
+            s: *mut c_void,
+        ) -> i32;
     }
 }
 
@@ -583,6 +591,19 @@ pub unsafe fn gather_rows(
     stream: &Stream,
 ) -> Result<(), CudaError> {
     CudaError::check(ffi::gb_gather_rows(src, row_idx, dst, i(n)?, i(width)?, stream.raw()))
+}
+
+/// `dst[row_idx[i], :] = src[i, :]` for `i < n` (rows of `width` 16-bit elements, contiguous: a byte copy, so fp32 rows are `2 * hidden`
+/// wide); a negative index skips the row. The inverse of [`gather_rows`].
+pub unsafe fn scatter_rows(
+    src: *const c_void,
+    row_idx: *const c_void,
+    dst: *mut c_void,
+    n: usize,
+    width: usize,
+    stream: &Stream,
+) -> Result<(), CudaError> {
+    CudaError::check(ffi::gb_scatter_rows(src, row_idx, dst, i(n)?, i(width)?, stream.raw()))
 }
 
 #[cfg(test)]

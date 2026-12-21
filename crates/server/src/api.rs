@@ -8,20 +8,23 @@ use gb_sampling::Sampling;
 use serde_json::{json, Map, Value};
 
 /// Sampling defaults when a request leaves a field out, in layers: the profile's per-mode defaults (`--sampling-defaults`,
-/// [`ModeDefaults`]) for a chat reply, then the model's `generation_config.json` (temperature, top_p, top_k), then the built-in values.
-/// Penalties are never read from `generation_config.json`: a pack's `repetition_penalty` there would silently change shipped replies.
+/// [`ModeDefaults`]) for a chat reply, then the model's `generation_config.json` (temperature, top_p, top_k, min_p), then the built-in
+/// values. Penalties are never read from `generation_config.json`: a pack's `repetition_penalty` there would silently change shipped
+/// replies.
 #[derive(Debug, Clone)]
 pub struct GenDefaults {
     pub temperature: f64,
     pub top_p: f64,
+    /// In the served form, like a request's: at most [`TOP_K_CAP`].
     pub top_k: usize,
+    pub min_p: f64,
     /// The profile's per-mode defaults (`--sampling-defaults FILE`); `None` without the flag.
     pub mode: Option<ModeDefaults>,
 }
 
 impl Default for GenDefaults {
     fn default() -> Self {
-        Self { temperature: 1.0, top_p: 0.95, top_k: 20, mode: None }
+        Self { temperature: 1.0, top_p: 0.95, top_k: 20, min_p: 0.0, mode: None }
     }
 }
 
@@ -209,7 +212,7 @@ impl GenDefaults {
             temperature: f.temperature.or(m.temperature).unwrap_or(self.temperature),
             top_p: f.top_p.or(m.top_p).unwrap_or(self.top_p),
             top_k: f.top_k.or(m.top_k.map(|k| served_top_k(k.min(i64::MAX as u64) as i64))).unwrap_or(self.top_k),
-            min_p: f.min_p.or(m.min_p).unwrap_or(0.0),
+            min_p: f.min_p.or(m.min_p).unwrap_or(self.min_p),
         };
         s.validate().map_err(|e| ApiError::bad(e.to_string()))?;
         Ok(s)
@@ -326,15 +329,26 @@ fn parse_penalties(body: &Value) -> Result<PenaltyFields, ApiError> {
 }
 
 impl GenDefaults {
+    /// The defaults of the pack in `dir`: its `generation_config.json` where it names a value, the built-in value elsewhere.
     pub fn from_dir(dir: &std::path::Path) -> Self {
-        let mut d = Self::default();
-        if let Ok(t) = std::fs::read_to_string(dir.join("generation_config.json")) {
-            if let Ok(v) = serde_json::from_str::<Value>(&t) {
-                d.temperature = v.get("temperature").and_then(|x| x.as_f64()).unwrap_or(d.temperature);
-                d.top_p = v.get("top_p").and_then(|x| x.as_f64()).unwrap_or(d.top_p);
-                d.top_k = v.get("top_k").and_then(|x| x.as_u64()).map(|x| x as usize).unwrap_or(d.top_k);
-            }
+        match std::fs::read_to_string(dir.join("generation_config.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        {
+            Some(v) => Self::from_generation_config(&v),
+            None => Self::default(),
         }
+    }
+
+    /// The defaults a `generation_config.json` gives. `top_k` is served like a request's: 0 (the file's way to say "no cutoff", as a
+    /// model card that names no top_k means) and -1 are [`TOP_K_CAP`], larger values are capped at it. `min_p` is taken when it is a
+    /// probability; a value a request could not send is left at the built-in one rather than refusing every request.
+    pub fn from_generation_config(v: &Value) -> Self {
+        let mut d = Self::default();
+        d.temperature = v.get("temperature").and_then(|x| x.as_f64()).unwrap_or(d.temperature);
+        d.top_p = v.get("top_p").and_then(|x| x.as_f64()).unwrap_or(d.top_p);
+        d.top_k = v.get("top_k").and_then(|x| x.as_i64()).map(served_top_k).unwrap_or(d.top_k);
+        d.min_p = v.get("min_p").and_then(|x| x.as_f64()).filter(|p| (0.0..=1.0).contains(p)).unwrap_or(d.min_p);
         d
     }
 }
@@ -377,6 +391,9 @@ pub struct Params {
     /// `presence_penalty`, `frequency_penalty`, `repetition_penalty`, `logit_bias` as sent ([`PenaltyFields::resolve`] adds the
     /// defaults).
     pub penalties: PenaltyFields,
+    /// `"uncapped_top_k": true`: sample with no `top_k` cutoff, exactly (`gb_sampling::uncapped`); `sampling.top_k` is then
+    /// [`TOP_K_CAP`], the capped form the device and the drafters use.
+    pub uncapped_top_k: bool,
 }
 
 /// OpenAI's ceiling for `logprobs`/`prompt_logprobs`/`top_logprobs`, and this server's.
@@ -512,6 +529,21 @@ pub fn parse_params_with(body: &Value, d: &GenDefaults, reasoning: &[String]) ->
         }
         Some(k) => Some((k as usize).min(TOP_K_CAP)),
     };
+    // `uncapped_top_k: true` asks for no top_k cutoff, exactly (docs/REQUEST_CONTRACT.md "No top_k cutoff"): a row is sampled as the
+    // whole vocabulary samples it. It goes with `top_k` left out, 0 or -1; the capped form those take (TOP_K_CAP) is what the device and
+    // the drafters use, and what a row keeps where the exact answer is not served (top_p on without min_p, a response_format)
+    let uncapped_top_k = crate::field_policy::boolean(body, "uncapped_top_k", false)?;
+    let top_k = if uncapped_top_k {
+        if num(body, "top_k")?.is_some_and(|k| k > 0.0) {
+            return Err(crate::field_policy::bad(
+                "uncapped_top_k",
+                "uncapped_top_k asks for no top_k cutoff: leave top_k out or send 0 or -1",
+            ));
+        }
+        Some(TOP_K_CAP)
+    } else {
+        top_k
+    };
     let fields =
         SamplingFields { temperature: num(body, "temperature")?, top_p: num(body, "top_p")?, top_k, min_p: num(body, "min_p")? };
     let seed = match body.get("seed") {
@@ -627,6 +659,7 @@ pub fn parse_params_with(body: &Value, d: &GenDefaults, reasoning: &[String]) ->
         prefix_cache,
         prompt_logprobs,
         penalties,
+        uncapped_top_k,
     })
 }
 
@@ -884,6 +917,32 @@ mod tree_safety_tests {
         assert!(!got.lowers_only(), "{got:?}");
     }
 
+    /// `uncapped_top_k`: off unless sent; with it, `top_k` is the capped form (56) and a positive `top_k` is refused by name; `top_k`
+    /// 0 or -1 alone keeps meaning 56 candidates.
+    #[test]
+    fn uncapped_top_k_is_opt_in_and_refuses_a_positive_top_k() {
+        let d = GenDefaults::default();
+        for body in
+            [json!({}), json!({"top_k": -1}), json!({"top_k": 0}), json!({"top_k": 100}), json!({"uncapped_top_k": false})]
+        {
+            assert!(!parse_params(&body, &d).unwrap().uncapped_top_k, "{body}");
+        }
+        assert_eq!(parse_params(&json!({"top_k": -1}), &d).unwrap().sampling.top_k, TOP_K_CAP);
+        for body in [
+            json!({"uncapped_top_k": true}),
+            json!({"uncapped_top_k": true, "top_k": 0}),
+            json!({"uncapped_top_k": true, "top_k": -1}),
+        ] {
+            let p = parse_params(&body, &d).unwrap();
+            assert!(p.uncapped_top_k, "{body}");
+            assert_eq!(p.sampling.top_k, TOP_K_CAP, "{body}: the capped form, never the default 20");
+        }
+        let e = parse_params(&json!({"uncapped_top_k": true, "top_k": 20}), &d).unwrap_err();
+        assert_eq!((e.status, e.param.as_deref()), (400, Some("uncapped_top_k")));
+        let e = parse_params(&json!({"uncapped_top_k": 1}), &d).unwrap_err();
+        assert_eq!((e.status, e.param.as_deref()), (400, Some("uncapped_top_k")));
+    }
+
     #[test]
     fn neutral_values_resolve_to_no_penalties_and_the_rest_to_vllm_values() {
         let d = GenDefaults::default();
@@ -919,7 +978,47 @@ mod tree_safety_tests {
         ))
         .unwrap();
         // the pack: temperature 0.9, top_p 0.9, top_k 30
-        GenDefaults { temperature: 0.9, top_p: 0.9, top_k: 30, mode: Some(m) }
+        GenDefaults { temperature: 0.9, top_p: 0.9, top_k: 30, min_p: 0.0, mode: Some(m) }
+    }
+
+    /// A pack's `generation_config.json` gives the defaults a request leaves out, `min_p` included, and its `top_k` is served like a
+    /// request's.
+    #[test]
+    fn a_packs_generation_config_gives_min_p_and_a_served_top_k() {
+        // mutation: leave `min_p` at 0.0 in `GenDefaults::sampling`, or pass the file's `top_k` through unserved
+        let d = GenDefaults::from_generation_config(
+            &json!({"temperature": 1.0, "top_p": 1.0, "top_k": 0, "min_p": 0.005, "eos_token_id": 2}),
+        );
+        assert_eq!((d.temperature, d.top_p, d.top_k, d.min_p), (1.0, 1.0, TOP_K_CAP, 0.005));
+        for reply in [None, Some(false), Some(true)] {
+            let s = d.sampling(&SamplingFields::default(), 7, reply).unwrap();
+            assert_eq!((s.temperature, s.top_p, s.top_k, s.min_p, s.seed), (1.0, 1.0, TOP_K_CAP, 0.005, 7));
+        }
+        let mut p = parse_params(&json!({}), &d).unwrap();
+        assert_eq!(p.sampling.min_p, 0.005);
+        p.for_reply(&d, true).unwrap();
+        assert_eq!(p.sampling.min_p, 0.005);
+        // a request's value wins, an explicit 0 included
+        assert_eq!(parse_params(&json!({"min_p": 0}), &d).unwrap().sampling.min_p, 0.0);
+        assert_eq!(parse_params(&json!({"min_p": 0.2, "top_k": 3}), &d).unwrap().sampling.top_k, 3);
+        // `/v1/models` reports it
+        assert_eq!(d.effective()["completions"]["min_p"], json!(0.005));
+        assert_eq!(d.effective()["thinking"]["top_k"], json!(TOP_K_CAP));
+        // a profile's mode value is the layer above the pack's
+        let m = ModeDefaults::parse(&file(json!({"min_p": 0.1}), json!({}))).unwrap();
+        let with_mode = d.clone().with_mode(Some(m));
+        assert_eq!(with_mode.sampling(&SamplingFields::default(), 0, Some(true)).unwrap().min_p, 0.1);
+        assert_eq!(with_mode.sampling(&SamplingFields::default(), 0, Some(false)).unwrap().min_p, 0.005);
+        // top_k: -1 and values above the cap are served as the cap, a value inside it as it is; a file without the keys keeps the built-in
+        assert_eq!(GenDefaults::from_generation_config(&json!({"top_k": -1})).top_k, TOP_K_CAP);
+        assert_eq!(GenDefaults::from_generation_config(&json!({"top_k": 100})).top_k, TOP_K_CAP);
+        assert_eq!(GenDefaults::from_generation_config(&json!({"top_k": 40})).top_k, 40);
+        let none = GenDefaults::from_generation_config(&json!({"eos_token_id": [2]}));
+        assert_eq!((none.temperature, none.top_p, none.top_k, none.min_p), (1.0, 0.95, 20, 0.0));
+        // a min_p no request could send is not taken
+        for bad in [json!(1.5), json!(-0.1), json!("0.1"), Value::Null] {
+            assert_eq!(GenDefaults::from_generation_config(&json!({"min_p": bad})).min_p, 0.0);
+        }
     }
 
     /// Each layer decides exactly where the layer above it is silent: request, then the profile's mode, then the pack, then built-in.

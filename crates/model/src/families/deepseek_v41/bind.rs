@@ -23,7 +23,7 @@
 //! exactly the 188,245 tensors the config describes, each with the right dtype and shape, and nothing else.
 
 use super::config::DeepseekV41Config;
-use super::inventory::{HeadFormat, MtpExpertFormat, PackInventory};
+use super::inventory::{HeadFormat, MtpExpertFormat, PackInventory, TRELLIS_WIDTHS};
 use super::weights::*;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -31,8 +31,6 @@ use std::collections::{BTreeMap, BTreeSet};
 const FP8_TILE: usize = 32;
 /// An int8 expert packs two values per byte.
 const INT4_PACK: usize = 2;
-/// The largest trellis width in bits (`trellis.shape[2] / 16`).
-const MAX_BITS: u8 = 8;
 
 /// Why a pack does not bind onto this family's weights. Every variant names the tensor (or the layer) it is about.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,7 +41,8 @@ pub enum BindError {
     Dtype { path: String, want: Dtype, got: String },
     /// A tensor is present with the wrong shape.
     Shape { path: String, want: Vec<usize>, got: Vec<usize> },
-    /// An EXL3 trellis is not `[k / 16, n / 16, 16 x bits]` for the implied `(k, n)` and a width in `1..=8`.
+    /// An EXL3 trellis is not `[k / 16, n / 16, 16 x bits]` for the implied `(k, n)` and one of the widths the format
+    /// writes (`bits` 1.0..=8.0, half-integer 1.5/2.5/3.5 included).
     Trellis { path: String, want: (usize, usize), got: Vec<usize> },
     /// The pack has a different number of trunk layers than the config states.
     LayerCount { want: usize, got: usize },
@@ -73,7 +72,7 @@ impl std::fmt::Display for BindError {
             }
             BindError::Trellis { path, want, got } => write!(
                 f,
-                "deepseek_v41: `{path}`: expected an EXL3 trellis [{}, {}, 16..=128], found {got:?}",
+                "deepseek_v41: `{path}`: expected an EXL3 trellis [{}, {}, 8 x K2 for K2 in {TRELLIS_WIDTHS:?}], found {got:?}",
                 want.0 / 16,
                 want.1 / 16
             ),
@@ -188,6 +187,21 @@ impl<'a> Binder<'a> {
         }
         if self.inv.tensors.contains_key(&format!("{prefix}.trellis")) {
             let g = self.exl3(prefix, k, n)?;
+            // A non-routed projection (the attention matrices `wq_a`/`wq_b`/`wkv`/`wo_a`/`wo_b`, the shared expert, an
+            // indexer's `wq_b`, the trunk-tap projection) runs the *integer* decode only: `Fp8Linear` forwards an EXL3
+            // group through `Exl3Weights::forward_chunked`, which refuses an odd `k2` with a bare
+            // `cudaErrorInvalidValue` at the first forward. Refuse it here, by name, while the pack is still being read.
+            // The half-integer widths stay legal on the slots that do run them: routed experts, NextN experts and the
+            // `head` all go through `exl3()` directly and are decoded with `forward_any`.
+            if g.k2 % 2 != 0 {
+                return Err(BindError::Config(format!(
+                    "`{prefix}.trellis` is {}.5 bits (K2 = {}): a non-routed EXL3 projection (attention, the shared \
+                     expert, the trunk taps) runs the integer decode, which has no half-integer kernel. Only routed \
+                     experts, NextN experts and `head` may be an odd K2.",
+                    g.k2 / 2,
+                    g.k2
+                )));
+            }
             return Ok(Fp8Linear {
                 weight: Tensor::new(format!("{prefix}.weight"), Dtype::Fp8, [n, k]),
                 scale: Tensor::new(format!("{prefix}.scale"), Dtype::E8m0, [n / FP8_TILE, k / FP8_TILE]),
@@ -216,21 +230,21 @@ impl<'a> Binder<'a> {
         if t.dtype != Dtype::I16.name() {
             return Err(BindError::Dtype { path, want: Dtype::I16, got: t.dtype.clone() });
         }
-        let ok = t.shape.len() == 3
-            && t.shape[0] == k / 16
-            && t.shape[1] == n / 16
-            && t.shape[2] % 16 == 0
-            && (16..=16 * MAX_BITS as usize).contains(&t.shape[2]);
+        // The last dimension is `8 * K2` int16 words a 16x16 tile, and only the widths the format writes are cell
+        // counts: 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128. That refuses a half width the format has no codebook
+        // for (72 words is 4.5 bits) as surely as a non-multiple of 8, instead of accepting any multiple of 16.
+        let k2 = gb_exl3::Bits::from_trellis_last(t.shape[2]);
+        let ok = t.shape.len() == 3 && t.shape[0] == k / 16 && t.shape[1] == n / 16 && k2.is_some();
         if !ok {
             return Err(BindError::Trellis { path, want: (k, n), got: t.shape.clone() });
         }
-        let bits = (t.shape[2] / 16) as u8;
+        let k2 = k2.expect("checked above").twice();
         let trellis = Tensor::new(&path, Dtype::I16, t.shape.clone());
         Ok(Exl3Linear {
             prefix: prefix.to_string(),
             k,
             n,
-            bits,
+            k2,
             trellis,
             mul1: self.tensor(&format!("{prefix}.mul1"), Dtype::I32, &[], "the EXL3 codebook marker")?,
             suh: self.tensor(&format!("{prefix}.suh"), Dtype::F16, &[k], "an EXL3 input scale")?,
@@ -785,16 +799,53 @@ mod tests {
         inv.tensors.get_mut(path).unwrap().shape = vec![144, 319, 32];
         let e = bind(&inv, &cfg).unwrap_err();
         assert_eq!(e, BindError::Trellis { path: path.into(), want: (2_304, 5_120), got: vec![144, 319, 32] });
-        assert!(e.to_string().contains("[144, 320, 16..=128]"), "{e}");
+        assert!(e.to_string().contains("8 x K2 for K2 in [16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128]"), "{e}");
 
-        // a width that is not a whole number of 16-bit steps is the same variant
-        let (_, mut inv) = pack().unwrap();
-        inv.tensors.get_mut(path).unwrap().shape = vec![144, 320, 40];
-        assert!(matches!(bind(&inv, &cfg), Err(BindError::Trellis { .. })));
-        // and so is a width past the 8 bits the format has
-        let (_, mut inv) = pack().unwrap();
-        inv.tensors.get_mut(path).unwrap().shape = vec![144, 320, 160];
-        assert!(matches!(bind(&inv, &cfg), Err(BindError::Trellis { .. })));
+        // a width the format does not write is the same variant: 72 words a tile is 4.5 bits, a cell count no codebook
+        // is defined for, and 160 is past the widest (8 bits)
+        for last in [72usize, 160] {
+            let (_, mut inv) = pack().unwrap();
+            inv.tensors.get_mut(path).unwrap().shape = vec![144, 320, last];
+            assert!(matches!(bind(&inv, &cfg), Err(BindError::Trellis { .. })), "width {last}");
+        }
+        // and the half-integer widths the re-upload can carry bind: 40 words is 2.5 bits, 24 is 1.5, 56 is 3.5
+        for last in [24usize, 40, 56] {
+            let (_, mut inv) = pack().unwrap();
+            inv.tensors.get_mut(path).unwrap().shape = vec![144, 320, last];
+            let w = bind(&inv, &cfg).unwrap_or_else(|e| panic!("width {last}: {e}"));
+            assert_eq!(w.layers[0].experts.experts[7].w2.k2, (last / 8) as u8, "width {last}");
+        }
+    }
+
+    /// A half-integer width is the routed experts', the NextN experts' and the head's; a **non-routed** EXL3 projection
+    /// (attention, the shared expert, the engram's `wkv`) runs `forward_chunked`'s integer decode only. Binding one at an
+    /// odd `k2` must fail with a message that names the tensor and says why — not with a bare `cudaErrorInvalidValue` at
+    /// the first forward of the first request.
+    #[test]
+    fn a_half_integer_width_on_a_non_routed_projection_is_refused_by_name() {
+        let (cfg, mut inv) = pack_or_skip!();
+        // whichever projections this pack quantized in place: an attention matrix or the shared expert
+        let Some(path) = inv
+            .tensors
+            .keys()
+            .find(|k| k.ends_with(".trellis") && (k.contains(".attn.") || k.contains(".shared_experts.")))
+            .cloned()
+        else {
+            eprintln!("not run: this pack quantizes no attention or shared-expert projection");
+            return;
+        };
+        let (kt, nt) = {
+            let s = inv.tensors[&path].shape.clone();
+            (s[0], s[1])
+        };
+        // 24 words a tile is 1.5 bits (K2 3), a width the trellis shape accepts and the integer decode does not
+        inv.tensors.get_mut(&path).unwrap().shape = vec![kt, nt, 24];
+        let e = bind(&inv, &cfg).unwrap_err();
+        let msg = e.to_string();
+        assert!(msg.contains(&path), "the refusal names the tensor: {e}");
+        assert!(msg.contains("1.5 bits (K2 = 3)"), "and the width it found: {e}");
+        assert!(msg.contains("non-routed EXL3 projection"), "and why it is refused: {e}");
+        assert!(msg.contains("routed experts, NextN experts and `head`"), "and where it *is* legal: {e}");
     }
 
     #[test]

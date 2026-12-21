@@ -42,7 +42,14 @@ fn the_readout_is_chunk_invariant_repeatable_and_the_log_softmax_of_the_full_row
         return;
     };
     assert!(gb_cuda::device_available(), "a stub run is not a qualification");
-    let opts = ModelOptions { slots: 2, kv_pages: 64, max_context: 4096, prefill_rows: 1024, warm: false };
+    let opts = ModelOptions {
+        slots: 2,
+        kv_pages: 64,
+        max_context: 4096,
+        prefill_rows: 1024,
+        warm: false,
+        kv_fmt: gb_cuda::qfn_kv::QfnKvFmt::Bf16,
+    };
     let m = FlashNextModel::load(std::path::Path::new(&dir), opts).unwrap();
     let v = m.vocab_size();
     let mut b = FlashNextBackend::new(m, 1024, 0);

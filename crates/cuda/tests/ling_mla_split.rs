@@ -125,10 +125,10 @@ impl Fixture {
         // poison the output: a row the kernel forgets to write must not pass by accident
         o.upload(&vec![0x7fc1u16; n * ROW_LAT]).unwrap();
         if split {
-            tc::attend_split_from(&q_lat, &q_rot, &self.cache, &table, first_block, &ri, &mut o, &mut self.ws, n, &self.st)
+            tc::attend_split_from(&q_lat, &q_rot, &self.cache, &table, first_block, &ri, &mut o, &mut self.ws, n, 64, &self.st)
                 .unwrap();
         } else {
-            tc::attend(&q_lat, &q_rot, &self.cache, &table, &ri, &mut o, n, false, &self.st).unwrap();
+            tc::attend(&q_lat, &q_rot, &self.cache, &table, &ri, &mut o, n, false, 64, &self.st).unwrap();
         }
         self.st.sync().unwrap();
         let mut got = vec![0u16; n * ROW_LAT];
@@ -302,7 +302,7 @@ fn the_chunk_grid_width_does_not_change_a_bit() {
 #[cfg(not(gb_no_cuda))]
 #[test]
 fn a_page_window_equals_a_table_of_its_own() {
-    // attend_split_from(first_block = 2): chunks and positions count from the window's first page (the draft layer's clamp)
+    // attend_split_from(64, first_block = 2): chunks and positions count from the window's first page (the draft layer's clamp)
     let mut f = Fixture::new(5);
     let idx = [8usize, 10, 12]; // slot 0, positions 2049, 3072, 5000: all past page 2
     let windowed = f.run_with(&idx, PAGES, 2, true);
@@ -316,7 +316,7 @@ fn a_page_window_equals_a_table_of_its_own() {
     let qr: Vec<u16> = idx.iter().flat_map(|&i| f.q_rot[i].iter().copied()).collect();
     let (q_lat, q_rot) = (DevBuf::from_slice(&ql).unwrap(), DevBuf::from_slice(&qr).unwrap());
     let mut o = DevBuf::alloc(idx.len() * ROW_LAT * 2).unwrap();
-    tc::attend_split(&q_lat, &q_rot, &f.cache, &table, &ri, &mut o, &mut f.ws, idx.len(), &f.st).unwrap();
+    tc::attend_split(&q_lat, &q_rot, &f.cache, &table, &ri, &mut o, &mut f.ws, idx.len(), 64, &f.st).unwrap();
     f.st.sync().unwrap();
     let mut got = vec![0u16; idx.len() * ROW_LAT];
     o.download(&mut got).unwrap();
@@ -337,7 +337,7 @@ fn a_padding_row_writes_zeros_and_disturbs_no_neighbour() {
     let (q_lat, q_rot) = (DevBuf::from_slice(&ql).unwrap(), DevBuf::from_slice(&qr).unwrap());
     let mut o = DevBuf::alloc(3 * ROW_LAT * 2).unwrap();
     o.upload(&vec![0x7fc1u16; 3 * ROW_LAT]).unwrap();
-    tc::attend_split(&q_lat, &q_rot, &f.cache, &table, &ri, &mut o, &mut f.ws, 3, &f.st).unwrap();
+    tc::attend_split(&q_lat, &q_rot, &f.cache, &table, &ri, &mut o, &mut f.ws, 3, 64, &f.st).unwrap();
     f.st.sync().unwrap();
     let mut got = vec![0u16; 3 * ROW_LAT];
     o.download(&mut got).unwrap();
@@ -429,9 +429,9 @@ fn bench_split_vs_walk() {
             for (k, split) in [false, true].into_iter().enumerate() {
                 let run = |o: &mut DevBuf, ws: &mut DevBuf| {
                     if split {
-                        tc::attend_split(&q_lat, &q_rot, &cache, &table, &ri, o, ws, rows, &st).unwrap();
+                        tc::attend_split(&q_lat, &q_rot, &cache, &table, &ri, o, ws, rows, 64, &st).unwrap();
                     } else {
-                        tc::attend(&q_lat, &q_rot, &cache, &table, &ri, o, rows, false, &st).unwrap();
+                        tc::attend(&q_lat, &q_rot, &cache, &table, &ri, o, rows, false, 64, &st).unwrap();
                     }
                 };
                 for _ in 0..5 {

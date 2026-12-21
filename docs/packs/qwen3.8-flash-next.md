@@ -36,7 +36,7 @@ Site file: optional. The default choice's site fields are `http_host` and `http_
 | Text and streaming | yes | |
 | Thinking (reasoning) | yes | Default when a request names no setting: **off** (the server's default; `GET /v1/models` reports `thinks: false`), although the pack's chat template would think. A request names `chat_template_kwargs.enable_thinking`, `chat_template_kwargs.reasoning_effort` (`low`, `medium`, `high`, `xhigh`) and/or `chat_template_kwargs.preserve_thinking`. No thinking-token budget is offered for this model (`budget.supported: false`) |
 | Tools | yes | `tool_choice` `auto` and `none` only; at most 64 tools (65 tools are refused with HTTP 413 in the baseline runs) |
-| Images | **no** | Refused with HTTP 400. The engine does not build this model's vision tower and this pack carries no vision tensors, so both choices run `--no-vision` and declare vision off for that reason (`KNOWN_ISSUES.md`, "Vision"; receipt `vision_exception`) |
+| Images | **no** | Refused with HTTP 400. Both choices run `--no-vision` and declare vision off, so images are off in this profile, and image input on this model is not qualified. The v0.1.5 engine builds this model's vision tower, but this pack carries no vision tensors, so there is no tower for it to load. Vision is declared off (receipt `vision_exception`). The sealed `KNOWN_ISSUES.md` ("Vision") says the tower is not built; that text predates the v0.1.5 engine |
 | Constrained JSON (`response_format`) | yes | `json_object` and `json_schema` (`GET /v1/models` lists `text`, `json_object`, `json_schema`; capability `json_schema: true`). The qualification evidence of each choice holds one `json_schema` request |
 | Sampling penalties and `logit_bias` | yes | `GET /v1/models` lists `presence_penalty`, `frequency_penalty`, `repetition_penalty` and `logit_bias` under `sampling`, so the server applies them |
 | Prefix cache | yes | Automatic; sized by the engine. `GET /v1/models` reports a shared KV pool of 262,144 tokens and a prefix-cache reach of 786,432 tokens on the default choice and 327,680 tokens on the MTP choice |
@@ -112,7 +112,7 @@ Recorded in `plain/q200/summary.json`, `mtp/q200/summary.json` and `<choice>/qua
 ## 7. Limits of this release
 
 - One GB10 node only; 16 slots (default) or 2 slots (MTP) sharing one 262,144-token window.
-- No image input: the engine does not build this model's vision tower and the pack carries no vision tensors. Vision comes back when the tower is built and the gate's vision stage passes (`KNOWN_ISSUES.md`, "Vision").
+- No image input: both choices run with vision off, and image input is not qualified. The v0.1.5 engine builds this model's vision tower, but this pack carries no vision tensors. Serving images needs a pack that carries them and a qualification whose vision stage passes; neither is part of this release. The sealed `KNOWN_ISSUES.md` ("Vision") that says the tower is not built predates the v0.1.5 engine.
 - Audio and video are refused (section 3).
 - No thinking-token budget parameter for this model.
 - Chunked prefill was compared with whole prefill up to 60,024 tokens; the full window (261,808 tokens) was checked for drafted equal to serial and cached equal to cold, not for chunked equal to whole.

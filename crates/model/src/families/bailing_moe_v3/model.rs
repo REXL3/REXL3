@@ -18,9 +18,9 @@
 //! ([`l72_window`], `MtpSlot::valid_from`) instead of reading what the pages held before.
 
 use super::alloc::{self, WINDOW_ROWS};
-use super::config::BailingConfig;
+use super::config::{BailingConfig, Variant};
 use super::contract::{self, PrefillContract};
-use super::device::{BailingDevice, FfnDevice, MixerDevice};
+use super::device::{BailingDevice, FfnDevice, MixerDevice, MlaQ};
 use super::load::EmbeddingSidecar;
 use super::spill::{SpillMeta, SpillStore};
 use crate::error::ModelError;
@@ -41,6 +41,9 @@ use std::path::PathBuf;
 
 /// Rows of the widest decode/verify window.
 pub const ROWS: usize = WINDOW_ROWS;
+/// The pair angles of one row of a rope table (32: the 64-wide rope's frequency pairs) and its bytes (f32).
+const ROPE_STRIDE: usize = mla_gated::ROPE_DIM / 2;
+const ROPE_ROW_BYTES: usize = ROPE_STRIDE * 4;
 
 /// How the head's logits rows sit in `Scratch::logits`: fp16, `vocab` wide, every column the vocabulary (the top-k reads
 /// `cfg.vocab` columns of a `cfg.vocab` stride).
@@ -58,8 +61,6 @@ pub const DEFAULT_PREFILL_ROWS: usize = alloc::DEFAULT_PREFILL_CHUNK;
 /// Compatibility name for the family's default chunk; a built model may use a smaller aligned `prefill_rows` value.
 pub const PREFILL_ROWS: usize = DEFAULT_PREFILL_ROWS;
 const _: () = assert!(PREFILL_ROWS == alloc::MAX_PREFILL_CHUNK && PREFILL_ROWS % alloc::PREFILL_ALIGN == 0);
-/// The MTP layer's ordinal among the MLA layers (9 trunk MLA layers, then L72).
-pub const MTP_MLA_ORD: usize = 9;
 /// Committed trunk hidden rows kept per slot for MTP drafting (ring).
 pub use super::alloc::CAP_TAPS;
 
@@ -78,7 +79,6 @@ const KDA_LOWER: f32 = -5.0;
 /// bf16 bits of 30.0: `sigmoid(30) == 1.0` exactly in fp32, the shared expert's unweighted add.
 const SHARED_GATE_ONE: u16 = 0x41F0;
 /// FrostMoE K chunks at hidden 4096 (32 x 128 blocks; 8 and 16 are the valid counts, 8 stages 4 blocks/chunk).
-const BAILING_KC: usize = alloc::MOE_KC;
 
 /// Which rows of an `L72` absorb go on past the cache write. An absorbed row's KV entry depends only on its own input
 /// (`eh_proj`, `input_layernorm`, `kv_a`, the latent norm and RoPE); its Q side, attention, `o_proj`, gate, router and
@@ -243,6 +243,21 @@ pub struct SnapPool {
 
 /// Everything a forward scratches, sized for `prefill_rows` rows (a prefill chunk, the widest call; the head, the top-k and
 /// the EXL3 decode workspace stay window-sized because only decode/verify windows and single rows run them).
+/// The LoRA query rank of the Ling-3.1 forward. Only the LoRA query path calls this: a Direct query is refused at build.
+fn lora_rank(cfg: &BailingConfig) -> usize {
+    cfg.mla.q_lora_rank.expect("the LoRA query path runs only for a LoRA pack (a Direct query is refused at build)")
+}
+
+/// The trunk layer whose SwiGLU limits the MTP layer reads. Ling-3.1 keeps its last trunk layer (71). Ling-3.2's MTP layer is
+/// layer `num_trunk_layers` (42), which has no limit-list entry and so runs unclamped (Track Q `forward_mtp_layer`).
+fn mtp_swiglu_layer(cfg: &BailingConfig) -> usize {
+    if cfg.post_silu_swiglu_clamp {
+        cfg.layers.len()
+    } else {
+        cfg.layers.len().saturating_sub(1)
+    }
+}
+
 pub struct Scratch {
     /// Rows the buffer set was sized for (a prefill chunk).
     pub rows: usize,
@@ -339,7 +354,7 @@ impl Scratch {
             qkv: zeroed((r * 3 * ch * 2).max(r * 3 * ch * 4))?,
             f_out: zeroed(r * ch * 2)?,
             g_out: zeroed(r * ch * 2)?,
-            q_a: zeroed(r * m.q_lora_rank * 2)?,
+            q_a: zeroed(r * m.q_lora_rank.unwrap_or(0) * 2)?,
             q: zeroed(r * m.heads * m.qk_head_dim() * 2)?,
             kv: zeroed(r * m.kv_a_group_n() * 2)?,
             q_lat: zeroed(r * m.heads * m.kv_lora_rank * 2)?,
@@ -354,7 +369,7 @@ impl Scratch {
             // the shared gate is a per-row constant; fill it once
             moe_shared_gate: DevBuf::from_slice(&vec![SHARED_GATE_ONE; r])
                 .map_err(|e| ModelError::Config(format!("shared gate: {e}")))?,
-            moe_ws: zeroed(fmoe::workspace_bytes(rw, topk, h, ffn.moe_intermediate, BAILING_KC))?,
+            moe_ws: zeroed(fmoe::workspace_bytes(rw, topk, h, ffn.moe_intermediate, alloc::moe_kc(cfg.hidden)))?,
             moe_pws: fmoe::prefill_workspace(r, topk, e, h, ffn.moe_intermediate)
                 .map_err(|e| ModelError::Config(format!("moe prefill workspace: {e}")))?,
             moe_out: zeroed(r * h * 2)?,
@@ -438,7 +453,7 @@ pub fn prefill_ws_bytes(cfg: &BailingConfig, rows: usize) -> usize {
     let ch = cfg.kda.channels();
     let m = &cfg.mla;
     let ffn = &cfg.ffn;
-    let ks: Vec<usize> = vec![h, ch, m.q_lora_rank, m.heads * m.v_head_dim, ffn.dense_intermediate];
+    let ks: Vec<usize> = vec![h, ch, m.q_lora_rank.unwrap_or(h), m.heads * m.v_head_dim, ffn.dense_intermediate];
     ks.into_iter().map(|k| gb_cuda::glm_p2::workspace_bytes(rows, k)).max().unwrap_or(0)
 }
 
@@ -462,6 +477,45 @@ fn topk_pools(ws: &DevBuf) -> core::mem::ManuallyDrop<DevBuf> {
 
 fn put<T: Copy>(stage: &mut HostStage, dst: &mut DevBuf, v: &[T], st: &Stream, what: &str) -> Result<(), ModelError> {
     stage.upload(dst, v, st).map_err(|e: CudaError| ModelError::Config(format!("{what} upload: {e}")))
+}
+
+/// The two per-call rope row tables of a VL pack, `cos` and `sin` (`prefill_rows` rows of [`ROPE_ROW_BYTES`] each, written by
+/// `stage_rope_rows` before every call). Each is a view of a block of its own, as every scratch buffer is: a call cuts its rows
+/// out of them with `DevBuf::subview` (see [`rope_row_views`]), and `subview` only accepts a block-backed buffer.
+fn rope_row_tables(prefill_rows: usize) -> Result<(DevBuf, DevBuf), ModelError> {
+    let table = || DevBuf::zeroed_view(prefill_rows * ROPE_ROW_BYTES).map_err(|e| ModelError::Config(format!("rope rows: {e}")));
+    Ok((table()?, table()?))
+}
+
+/// Rows `skip..skip + t` of the staged `cos` and `sin` tables, as owned views (so a caller can borrow them beside `&mut self.s`).
+fn rope_row_views(cos: &DevBuf, sin: &DevBuf, skip: usize, t: usize) -> (DevBuf, DevBuf) {
+    let (off, len) = (skip * ROPE_ROW_BYTES, t * ROPE_ROW_BYTES);
+    (cos.subview(off, len), sin.subview(off, len))
+}
+
+/// Queue the image rows of one prefill call over the residual stream `hidden` (`images`: each run's call row and its bf16 rows, `h`
+/// values a row). Queued on `st` after the embedding gather, so the features overwrite the rows the gather wrote for the placeholders.
+fn stage_image_rows(
+    stage: &mut HostStage,
+    hidden: &DevBuf,
+    st: &Stream,
+    h: usize,
+    call_rows: usize,
+    images: &[(usize, &[u16])],
+) -> Result<(), ModelError> {
+    for &(row, feats) in images {
+        let n = feats.len() / h.max(1);
+        if h == 0 || n == 0 || feats.len() % h != 0 || row + n > call_rows {
+            return Err(ModelError::Request(format!(
+                "image rows {row}..{} of a {call_rows}-row call ({} values, {h} wide)",
+                row + n,
+                feats.len()
+            )));
+        }
+        let mut dst = hidden.subview(row * h * 2, n * h * 2);
+        stage.upload(&mut dst, feats, st).map_err(|e: CudaError| ModelError::Config(format!("image rows upload: {e}")))?;
+    }
+    Ok(())
 }
 
 /// Rows `ids` of the embedding table into the start of `dst` (bf16 `[ids.len(), hidden]`), in the order of `st`, for a table the GPU
@@ -556,8 +610,25 @@ pub struct BailingModel {
     /// MLA layer `l` (trunk only) -> ordinal among MLA layers.
     pub mla_ord: Vec<usize>,
     pub mla_caches: Vec<MlaGatedCache>,
+    /// The MTP layer's cache ordinal (`mla_caches[mtp_mla_ord]`): the trunk MLA count of the pack (`BailingConfig::mtp_mla_ord`).
+    pub mtp_mla_ord: usize,
+    /// The flat pack's position-indexed RoPE tables (`[max_context][32]` f32, cos and sin). A VL pack's `cos` / `sin` are its per-call
+    /// row tables (`[prefill_rows][32]`, see `rope_per_row`), written by `stage_rope_rows` before every call that reads them.
     pub cos: DevBuf,
     pub sin: DevBuf,
+    /// `true` for a VL pack: its MLA calls read the row tables (each row its own (T, H, W) rotation); a flat pack reads the position tables.
+    rope_per_row: bool,
+    /// The RoPE inverse frequencies and attention factor of the pack (`rope::inv_freq`), from which the VL rows are built.
+    rope_inv: Vec<f64>,
+    rope_attention: f64,
+    /// Per slot: the rope position minus the cache index of every later token (3-D M-RoPE after an image). Zero for text; the
+    /// backend sets it with `set_rope_delta` after `vision::get_rope_index`, and an image prompt also records its per-row (T, H, W)
+    /// triples in `mm_rope3`.
+    rope_delta: Vec<i32>,
+    /// Per slot, the (T, H, W) triple of every row of the last expanded image prompt (`prefill_piece_mm`'s `rope3`), flattened
+    /// `[rows, 3]`. Empty for a text prompt. The MTP drafter's absorbed rows read it (`mtp_absorb`), so an image's rows keep their H
+    /// and W and the text rows before or between images keep their own T, instead of every row taking `cache index + delta`.
+    mm_rope3: Vec<Vec<i32>>,
     pub table: BlockTable,
     pub slot_pages: Vec<Vec<u32>>,
     pub free_blocks: Vec<u32>,
@@ -604,6 +675,17 @@ impl BailingModel {
         with_mtp: bool,
         prefill_rows: usize,
     ) -> Result<Self, ModelError> {
+        // A VL pack (`mrope_section`) runs the 3-axis M-RoPE: each of its MLA calls reads one row table per row, built from the
+        // row's own (T, H, W) and staged before the call (`stage_rope_rows`). The YaRN tables are the same tables with the
+        // attention factor folded in, built below.
+        // YaRN with `mscale_all_dim` scales the MLA softmax by m^2; the attend kernels take a fixed 192^-1/2 scale, so refuse it by name.
+        if let super::config::RopeScaling::Yarn(y) = cfg.mla.rope_scaling {
+            if y.mscale_all_dim.is_some_and(|d| d != 0.0) {
+                return Err(ModelError::NotBuilt(
+                    "bailing_moe_v3: YaRN with mscale_all_dim scales the MLA softmax (m^2); the attend kernels take a fixed 192^-1/2 scale".into(),
+                ));
+            }
+        }
         let prefill_rows = alloc::prefill_chunk_for(prefill_rows);
         let max_context = kv_tokens.max(256);
         let n_pages = max_context.div_ceil(256).max(1);
@@ -621,6 +703,7 @@ impl BailingModel {
         let mla_layers: Vec<usize> =
             (0..cfg.layers.len()).filter(|&l| cfg.layers[l].mixer != crate::family::Mixer::Kda).collect();
         let n_mla = mla_layers.len() + usize::from(with_mtp);
+        let mtp_mla_ord = cfg.mtp_mla_ord();
         let dims = kda::Dims { heads: cfg.kda.heads, hidden: cfg.hidden };
         let params = Params { lower: KDA_LOWER, eps: RMS_EPS, round: kda::Round::NearestEven, r_step: 8 };
         let mut pools = Vec::with_capacity(kda_layers.len());
@@ -654,9 +737,25 @@ impl BailingModel {
         for _ in 0..n_mla {
             mla_caches.push(MlaGatedCache::new(n_pages, Dtype::BF16).map_err(|e| ModelError::Config(format!("mla cache: {e}")))?);
         }
-        let (cos, sin) = mla_gated::rope_tables(max_context, mla_gated::ROPE_THETA);
-        let cos = DevBuf::from_slice(&cos).map_err(|e| ModelError::Config(format!("rope cos: {e}")))?;
-        let sin = DevBuf::from_slice(&sin).map_err(|e| ModelError::Config(format!("rope sin: {e}")))?;
+        // The RoPE tables. A flat pack reads the position-indexed tables: the Ling-3.1 default through `mla_gated::rope_tables`
+        // (unchanged bits), or YaRN with its attention factor folded in (`rope::position_tables`). A VL pack reads per call: its
+        // `cos` / `sin` are the `[prefill_rows][32]` row tables that `stage_rope_rows` writes before each call, and it builds no
+        // position table (no row reads one of its entries).
+        let rope_per_row = cfg.mrope_section.is_some();
+        let (rope_inv, rope_attention) =
+            super::rope::inv_freq(cfg.mla.qk_rope_head_dim, cfg.mla.rope_theta, cfg.mla.rope_scaling);
+        let (cos, sin) = if rope_per_row {
+            rope_row_tables(prefill_rows)?
+        } else {
+            let (cos, sin) = match cfg.mla.rope_scaling {
+                super::config::RopeScaling::Default => mla_gated::rope_tables(max_context, cfg.mla.rope_theta as f32),
+                _ => super::rope::position_tables(max_context, &rope_inv, rope_attention),
+            };
+            (
+                DevBuf::from_slice(&cos).map_err(|e| ModelError::Config(format!("rope cos: {e}")))?,
+                DevBuf::from_slice(&sin).map_err(|e| ModelError::Config(format!("rope sin: {e}")))?,
+            )
+        };
         let table = BlockTable::from_host(&vec![Vec::new(); slots], n_pages)
             .map_err(|e| ModelError::Config(format!("block table: {e}")))?;
         let free_blocks: Vec<u32> = (0..n_pages as u32).rev().collect();
@@ -752,8 +851,14 @@ impl BailingModel {
             kda_params: params,
             mla_ord,
             mla_caches,
+            mtp_mla_ord,
             cos,
             sin,
+            rope_per_row,
+            rope_inv,
+            rope_attention,
+            rope_delta: vec![0; slots],
+            mm_rope3: vec![Vec::new(); slots],
             table,
             slot_pages: vec![Vec::new(); slots],
             free_blocks,
@@ -813,7 +918,8 @@ impl BailingModel {
             ("mla_split_workspace", b(&s.attn_ws)),
             ("mtp_acts", sum(&[&s.e_next, &s.head_in, &s.chain_in])),
             ("embedding_table", if self.embed_in_place { 0 } else { b(&self.embed_dev) }),
-            ("rope_tables", sum(&[&self.cos, &self.sin])),
+            ("rope_tables", if self.rope_per_row { 0 } else { sum(&[&self.cos, &self.sin]) }),
+            ("rope_rows", if self.rope_per_row { sum(&[&self.cos, &self.sin]) } else { 0 }),
             ("block_table", b(&self.table.buf)),
             ("kda_dummies", sum(&[&d.f_a, &d.g_a, &d.f_b, &d.g_b])),
             (
@@ -1375,6 +1481,7 @@ impl BailingModel {
         start[n_seq] = b.rows as i32;
         put(stage, &mut self.s.seq_start, &start, st, "seq_start")?;
         put(stage, &mut self.s.seq_slot, &b.seq_slot, st, "seq_slot")?;
+        self.stage_rope_rows(&b.positions, &b.row_slot, b.rope3.as_deref())?;
         Ok(())
     }
 
@@ -1394,6 +1501,35 @@ impl BailingModel {
         RowIndex { slot: self.s.row_slot.subview(skip * 4, t * 4), pos: self.s.row_pos.subview(skip * 4, t * 4), rows: t }
     }
 
+    /// The per-call rope rows of a VL pack (`stage_rope_rows`): row `r` of the staged tables belongs to row `r` of the call, so a call
+    /// over rows `skip..skip + t` of the staged batch reads the views of those rows. Owned views, so a caller can borrow them beside
+    /// `&mut self.s`. `None` for a flat pack, whose calls read the position tables.
+    fn rope_rows_view(&self, skip: usize, t: usize) -> Option<(DevBuf, DevBuf)> {
+        self.rope_per_row.then(|| rope_row_views(&self.cos, &self.sin, skip, t))
+    }
+
+    /// Stage the rope rows of a call whose rows sit at `positions` of `slots` (a VL pack; a flat pack stages nothing). Row `r` rotates
+    /// with its own (T, H, W): the batch's triple when it carries one (`rope3`), else its cache position plus its slot's rope delta on
+    /// every axis (`rope::row_positions`). `rope::rows` computes the angles in the same f64 and f32 steps as the position tables.
+    fn stage_rope_rows(&mut self, positions: &[i32], slots: &[i32], rope3: Option<&[i32]>) -> Result<(), ModelError> {
+        if !self.rope_per_row {
+            return Ok(());
+        }
+        let triples = super::rope::row_positions(positions, slots, &self.rope_delta, rope3).map_err(ModelError::Request)?;
+        if triples.len() > self.prefill_rows {
+            return Err(ModelError::Request(format!(
+                "a call of {} rows exceeds the prefill chunk of {} rows",
+                triples.len(),
+                self.prefill_rows
+            )));
+        }
+        let section = self.cfg.mrope_section.expect("a VL pack has its three-axis section");
+        let (cos, sin) = super::rope::rows(&triples, Some(section), &self.rope_inv, self.rope_attention);
+        let (stage, st) = (&mut self.stage, &self.stream);
+        put(stage, &mut self.cos, &cos, st, "rope cos")?;
+        put(stage, &mut self.sin, &sin, st, "rope sin")
+    }
+
     /// One Gated-MLA layer's attention math over `rows` rows under this model's contract: the scalar
     /// `mla_gated::mla_gated_rows` under P1, the tensor-core `ling_mla_attn::mla_gated_rows_tc` under P2.
     /// Both consume the same `q`, `kv`, cache, packed weights and scratch; the selection is by contract,
@@ -1411,6 +1547,7 @@ impl BailingModel {
         norm_w: &DevBuf,
         cos: &DevBuf,
         sin: &DevBuf,
+        rope: Option<mla_gated::RowRope<'_>>,
         w: &mla_gated::MlaGatedWeights,
         cache: &mut MlaGatedCache,
         table: &BlockTable,
@@ -1428,18 +1565,18 @@ impl BailingModel {
         st: &Stream,
     ) -> Result<(), ModelError> {
         match contract {
-            PrefillContract::P1 => mla_gated::mla_gated_rows(
-                x, q, kv, norm_w, cos, sin, w, cache, table, ri, rows, q_lat, q_rot, o_lat, out, gated, st,
+            PrefillContract::P1 => mla_gated::mla_gated_rows_rope(
+                x, q, kv, norm_w, cos, sin, rope, w, cache, table, ri, rows, q_lat, q_rot, o_lat, out, gated, st,
             ),
             // a decode / verify call (`split_ws` is its partials buffer) runs the split-key attention; prefill keeps the walk kernels
             PrefillContract::P2 => match split_ws {
-                Some(ws) => ling_mla_attn::mla_gated_rows_tc_split(
-                    x, q, kv, norm_w, cos, sin, w, cache, table, ri, rows, q_lat, q_rot, o_lat, gated, ws, dense_suh, dense_xh,
-                    st,
+                Some(ws) => ling_mla_attn::mla_gated_rows_tc_split_rope(
+                    x, q, kv, norm_w, cos, sin, rope, w, cache, table, ri, rows, q_lat, q_rot, o_lat, gated, ws, dense_suh,
+                    dense_xh, st,
                 ),
-                None => ling_mla_attn::mla_gated_rows_tc_prerot(
-                    x, q, kv, norm_w, cos, sin, w, cache, table, ri, rows, q_lat, q_rot, o_lat, gated, pair, dense_suh, dense_xh,
-                    st,
+                None => ling_mla_attn::mla_gated_rows_tc_prerot_rope(
+                    x, q, kv, norm_w, cos, sin, rope, w, cache, table, ri, rows, q_lat, q_rot, o_lat, gated, pair, dense_suh,
+                    dense_xh, st,
                 ),
             },
         }
@@ -1449,7 +1586,14 @@ impl BailingModel {
     /// Run the trunk kernels over `rows` rows whose batch arrays already sit in `self.s` (see [`Self::upload_batch`]).
     /// `prefill` commits each KDA layer's piece all-rows; a window leaves the records. Every kernel reads only fixed device
     /// buffers plus the scalar `(rows, n_seq)` — a window's entire launch graph is determined by [`WindowGraphKey`].
-    fn trunk_kernels(&mut self, rows: usize, n_seq: usize, first_seq_slot: i32, prefill: bool) -> Result<(), ModelError> {
+    fn trunk_kernels(
+        &mut self,
+        rows: usize,
+        n_seq: usize,
+        first_seq_slot: i32,
+        prefill: bool,
+        images: &[(usize, &[u16])],
+    ) -> Result<(), ModelError> {
         let st = &self.stream;
         let cfg = self.cfg.clone();
         let h = cfg.hidden;
@@ -1493,6 +1637,11 @@ impl BailingModel {
             }
         }
 
+        if prefill && !images.is_empty() {
+            // the placeholder rows take the encoder's features: queued after the gather on `st`, so they overwrite the rows it wrote
+            stage_image_rows(&mut self.stage, &self.s.hidden, st, h, rows, images)?;
+        }
+
         // layer 0's input norm; every later layer's input norm is fused into its predecessor's FFN residual.
         // Decode/verify windows defer it into layer 0's first fused projection launch (ling_kda_proj_fused)
         // and run the exact same rmsnorm math inside it (one fewer launch, same bits). P2 prefill instead
@@ -1506,7 +1655,7 @@ impl BailingModel {
         } else if prefill && !p1_dense {
             let first_suh = match &self.dev.layers[0].mixer {
                 MixerDevice::Kda(k) => Some(&k.qkv.suh),
-                MixerDevice::Mla(m) => Some(&m.q_a.suh),
+                MixerDevice::Mla(m) => Some(&m.first_proj().suh),
             };
             let ok = if let Some(suh) = first_suh {
                 gb_cuda::ling_kda_proj_fused::norm_rot_in_single(
@@ -1625,13 +1774,23 @@ impl BailingModel {
                         // qkv/f/g take the same x = norm: one fused triple launch with one rot_in per suh (bit-identical per
                         // element, ling_kda_proj_fused), when the three match (same k, codebook, 128-column n, K2 7/6);
                         // otherwise the separate launches (qkv, then the f/g pair or the two singles)
+                        // the widths must be instantiated: an unlisted triple takes the separate launches below. A flat (Ling-3.1)
+                        // pack reads the pre-#513 tables, so the Ling-3.2 widths and the extra SK = 1 guard are invisible to it.
+                        let vl = cfg.variant == Variant::Vl;
                         let triple = k.qkv.k == k.f.k
                             && k.f.k == k.g.k
                             && k.qkv.codebook == k.f.codebook
                             && k.f.codebook == k.g.codebook
                             && k.qkv.n % 128 == 0
                             && k.f.n % 128 == 0
-                            && k.g.n % 128 == 0;
+                            && k.g.n % 128 == 0
+                            && if vl {
+                                gb_cuda::ling_kda_proj_fused::triple_supported(k.qkv.k2, k.f.k2, k.g.k2, k.qkv.codebook as i32)
+                                    // the triple's launch needs every projection unsplit (SK = 1): Ling-3.2-Air's 4096-channel f/g plan SK = 4
+                                    && gb_cuda::ling_kda_proj_fused::triple_plan_ok(k.qkv.k, k.qkv.n, k.f.n, k.g.n)
+                            } else {
+                                gb_cuda::ling_kda_proj_fused::triple_supported_flat(k.qkv.k2, k.f.k2, k.qkv.codebook as i32)
+                            };
                         if triple {
                             if let Some(has_res) = norm_fused {
                                 // the deferred input norm (layer 0 or the previous MoE layer) runs inside the
@@ -1836,7 +1995,15 @@ impl BailingModel {
                             k.qkv.forward(&self.s.norm, &mut self.s.qkv, rows, Dtype::BF16, Dtype::F32, &mut self.s.ws, st)?;
                             // f/g take the same x = norm: one fused launch with one paired rot_in, a buffer per suh (bit-identical per
                             // element, ling_kda_proj_fused), when the pair matches; otherwise the two separate launches
-                            let pair = k.f.k == k.g.k && k.f.n == k.g.n && k.f.k2 == k.g.k2 && k.f.codebook == k.g.codebook;
+                            let pair = k.f.k == k.g.k
+                                && k.f.n == k.g.n
+                                && k.f.k2 == k.g.k2
+                                && k.f.codebook == k.g.codebook
+                                && if vl {
+                                    gb_cuda::ling_kda_proj_fused::pair_supported(k.f.k2, k.f.codebook as i32)
+                                } else {
+                                    gb_cuda::ling_kda_proj_fused::pair_supported_flat(k.f.k2, k.f.codebook as i32)
+                                };
                             if pair {
                                 gb_cuda::ling_kda_proj_fused::fused_decode_pair(
                                     &self.s.norm,
@@ -2198,437 +2365,42 @@ impl BailingModel {
                     // The fused MLA epilogue (q_a/kv_a split finishes + q_a norm + q_b rotation) rides the pair
                     // kernel's last CTA when this self-resetting grid counter is supplied (prerot_ws, the same slot
                     // the dense epilogues use for `lin_cnt`; zeroed at allocation, self-resetting).
-                    let pair_cnt = self.s.prerot_ws.subview(3 * ROWS * h * 2 + 512, 132);
-                    let mla_qkv_pair = ml.q_a.k2 == ml.kv_a.k2
-                        && ml.q_a.codebook == ml.kv_a.codebook
-                        && ml.q_a.n % 128 == 0
-                        && ml.kv_a.n % 128 == 0;
-                    // q_a and kv_a take the same x = norm: one fused pair launch (bit-identical per element,
-                    // ling_kda_proj_fused) with kv_a running on the SMs q_a's narrow grid leaves idle. The fused
-                    // launch is the decode/P1 path (a window's ws), never the P2 prefill GEMMs.
-                    let mla_qkv_fused = mla_qkv_pair && (!prefill || p1_dense);
-                    // The full MLA qkv + q_b fusion (decode/verify windows): one call replaces the pair's two
-                    // rot_out finishes + the q_b rmsnorm/rot_in launches. When it runs, the q_b block below is
-                    // skipped.
-                    let mut mla_qkv_qb_ok = false;
-                    if mla_qkv_fused {
-                        if !prefill && rows <= 8 {
-                            let qb_bytes = rows * ml.q_b.k * 2;
-                            let mut qb_xh = self.s.prerot_ws.subview(0, qb_bytes);
-                            let res = if let Some(has_res) = norm_fused {
-                                let xh = self.s.hidden.subview(0, rows * h * 2);
-                                let mut nh = self.s.norm.subview(0, rows * h * 2);
-                                let (res_h, mut ho) = if has_res {
-                                    (Some(self.s.moe_out.subview(0, rows * h * 2)), Some(self.s.hidden.subview(0, rows * h * 2)))
-                                } else {
-                                    (None, None)
-                                };
-                                gb_cuda::ling_kda_proj_fused::mla_qkv_qb_fused(
-                                    &xh,
-                                    Dtype::BF16,
-                                    res_h.as_ref(),
-                                    Some(&layer.input_norm),
-                                    ho.as_mut(),
-                                    Some(&mut nh),
-                                    gb_cuda::ling_kda_proj_fused::Proj {
-                                        trellis: &ml.q_a.trellis,
-                                        suh: &ml.q_a.suh,
-                                        svh: &ml.q_a.svh,
-                                        y: &mut self.s.q_a,
-                                        k: ml.q_a.k,
-                                        n: ml.q_a.n,
-                                        k2: ml.q_a.k2,
-                                        codebook: ml.q_a.codebook as i32,
-                                    },
-                                    gb_cuda::ling_kda_proj_fused::Proj {
-                                        trellis: &ml.kv_a.trellis,
-                                        suh: &ml.kv_a.suh,
-                                        svh: &ml.kv_a.svh,
-                                        y: &mut self.s.kv,
-                                        k: ml.kv_a.k,
-                                        n: ml.kv_a.n,
-                                        k2: ml.kv_a.k2,
-                                        codebook: ml.kv_a.codebook as i32,
-                                    },
-                                    &ml.q_a_norm,
-                                    gb_cuda::ling_kda_proj_fused::Proj {
-                                        trellis: &ml.q_b.trellis,
-                                        suh: &ml.q_b.suh,
-                                        svh: &ml.q_b.svh,
-                                        y: &mut self.s.q,
-                                        k: ml.q_b.k,
-                                        n: ml.q_b.n,
-                                        k2: ml.q_b.k2,
-                                        codebook: ml.q_b.codebook as i32,
-                                    },
-                                    rows,
-                                    eps,
-                                    &mut self.s.ws,
-                                    None,
-                                    None,
-                                    &mut qb_xh,
-                                    Some(&pair_cnt),
-                                    st,
-                                )
-                            } else if prerot_next {
-                                let rh = rows * h * 2;
-                                let xh0 = self.s.prerot_ws.subview(0, rh);
-                                let xh1 = self.s.prerot_ws.subview(rh, rh);
-                                gb_cuda::ling_kda_proj_fused::mla_qkv_qb_fused(
-                                    &self.s.norm,
-                                    Dtype::BF16,
-                                    None,
-                                    None,
-                                    None,
-                                    None,
-                                    gb_cuda::ling_kda_proj_fused::Proj {
-                                        trellis: &ml.q_a.trellis,
-                                        suh: &ml.q_a.suh,
-                                        svh: &ml.q_a.svh,
-                                        y: &mut self.s.q_a,
-                                        k: ml.q_a.k,
-                                        n: ml.q_a.n,
-                                        k2: ml.q_a.k2,
-                                        codebook: ml.q_a.codebook as i32,
-                                    },
-                                    gb_cuda::ling_kda_proj_fused::Proj {
-                                        trellis: &ml.kv_a.trellis,
-                                        suh: &ml.kv_a.suh,
-                                        svh: &ml.kv_a.svh,
-                                        y: &mut self.s.kv,
-                                        k: ml.kv_a.k,
-                                        n: ml.kv_a.n,
-                                        k2: ml.kv_a.k2,
-                                        codebook: ml.kv_a.codebook as i32,
-                                    },
-                                    &ml.q_a_norm,
-                                    gb_cuda::ling_kda_proj_fused::Proj {
-                                        trellis: &ml.q_b.trellis,
-                                        suh: &ml.q_b.suh,
-                                        svh: &ml.q_b.svh,
-                                        y: &mut self.s.q,
-                                        k: ml.q_b.k,
-                                        n: ml.q_b.n,
-                                        k2: ml.q_b.k2,
-                                        codebook: ml.q_b.codebook as i32,
-                                    },
-                                    rows,
-                                    eps,
-                                    &mut self.s.ws,
-                                    Some(&xh0),
-                                    Some(&xh1),
-                                    &mut qb_xh,
-                                    Some(&pair_cnt),
-                                    st,
-                                )
-                            } else {
-                                gb_cuda::ling_kda_proj_fused::mla_qkv_qb_fused(
-                                    &self.s.norm,
-                                    Dtype::BF16,
-                                    None,
-                                    None,
-                                    None,
-                                    None,
-                                    gb_cuda::ling_kda_proj_fused::Proj {
-                                        trellis: &ml.q_a.trellis,
-                                        suh: &ml.q_a.suh,
-                                        svh: &ml.q_a.svh,
-                                        y: &mut self.s.q_a,
-                                        k: ml.q_a.k,
-                                        n: ml.q_a.n,
-                                        k2: ml.q_a.k2,
-                                        codebook: ml.q_a.codebook as i32,
-                                    },
-                                    gb_cuda::ling_kda_proj_fused::Proj {
-                                        trellis: &ml.kv_a.trellis,
-                                        suh: &ml.kv_a.suh,
-                                        svh: &ml.kv_a.svh,
-                                        y: &mut self.s.kv,
-                                        k: ml.kv_a.k,
-                                        n: ml.kv_a.n,
-                                        k2: ml.kv_a.k2,
-                                        codebook: ml.kv_a.codebook as i32,
-                                    },
-                                    &ml.q_a_norm,
-                                    gb_cuda::ling_kda_proj_fused::Proj {
-                                        trellis: &ml.q_b.trellis,
-                                        suh: &ml.q_b.suh,
-                                        svh: &ml.q_b.svh,
-                                        y: &mut self.s.q,
-                                        k: ml.q_b.k,
-                                        n: ml.q_b.n,
-                                        k2: ml.q_b.k2,
-                                        codebook: ml.q_b.codebook as i32,
-                                    },
-                                    rows,
-                                    eps,
-                                    &mut self.s.ws,
-                                    None,
-                                    None,
-                                    &mut qb_xh,
-                                    Some(&pair_cnt),
-                                    st,
-                                )
-                            };
-                            mla_qkv_qb_ok = res.is_ok();
-                        }
-                        if !mla_qkv_qb_ok {
-                            if let Some(has_res) = norm_fused {
-                                let xh = self.s.hidden.subview(0, rows * h * 2);
-                                let mut nh = self.s.norm.subview(0, rows * h * 2);
-                                let (res_h, mut ho) = if has_res {
-                                    (Some(self.s.moe_out.subview(0, rows * h * 2)), Some(self.s.hidden.subview(0, rows * h * 2)))
-                                } else {
-                                    (None, None)
-                                };
-                                gb_cuda::ling_kda_proj_fused::norm_rot_in_pair(
-                                    &xh,
-                                    res_h.as_ref(),
-                                    &layer.input_norm,
-                                    ho.as_mut(),
-                                    &mut nh,
-                                    gb_cuda::ling_kda_proj_fused::Proj {
-                                        trellis: &ml.q_a.trellis,
-                                        suh: &ml.q_a.suh,
-                                        svh: &ml.q_a.svh,
-                                        y: &mut self.s.q_a,
-                                        k: ml.q_a.k,
-                                        n: ml.q_a.n,
-                                        k2: ml.q_a.k2,
-                                        codebook: ml.q_a.codebook as i32,
-                                    },
-                                    gb_cuda::ling_kda_proj_fused::Proj {
-                                        trellis: &ml.kv_a.trellis,
-                                        suh: &ml.kv_a.suh,
-                                        svh: &ml.kv_a.svh,
-                                        y: &mut self.s.kv,
-                                        k: ml.kv_a.k,
-                                        n: ml.kv_a.n,
-                                        k2: ml.kv_a.k2,
-                                        codebook: ml.kv_a.codebook as i32,
-                                    },
-                                    rows,
-                                    h,
-                                    Dtype::BF16,
-                                    ml.q_a.k2,
-                                    ml.q_a.codebook as i32,
-                                    eps,
-                                    &mut self.s.ws,
-                                    st,
-                                )
-                                .map_err(|e| ModelError::Cuda(e))?;
-                            } else if prerot_next && !prefill && rows <= 8 {
-                                // the previous dense FFN's fused down epilogue already rotated this norm into
-                                // prerot_ws: feed those directly (no rot_in_pair launch)
-                                let rh = rows * h * 2;
-                                let xh0 = self.s.prerot_ws.subview(0, rh);
-                                let xh1 = self.s.prerot_ws.subview(rh, rh);
-                                gb_cuda::ling_kda_proj_fused::fused_decode_pair(
-                                    &self.s.norm,
-                                    gb_cuda::ling_kda_proj_fused::Proj {
-                                        trellis: &ml.q_a.trellis,
-                                        suh: &ml.q_a.suh,
-                                        svh: &ml.q_a.svh,
-                                        y: &mut self.s.q_a,
-                                        k: ml.q_a.k,
-                                        n: ml.q_a.n,
-                                        k2: ml.q_a.k2,
-                                        codebook: ml.q_a.codebook as i32,
-                                    },
-                                    gb_cuda::ling_kda_proj_fused::Proj {
-                                        trellis: &ml.kv_a.trellis,
-                                        suh: &ml.kv_a.suh,
-                                        svh: &ml.kv_a.svh,
-                                        y: &mut self.s.kv,
-                                        k: ml.kv_a.k,
-                                        n: ml.kv_a.n,
-                                        k2: ml.kv_a.k2,
-                                        codebook: ml.kv_a.codebook as i32,
-                                    },
-                                    rows,
-                                    Dtype::BF16,
-                                    Dtype::BF16,
-                                    &mut self.s.ws,
-                                    Some(&xh0),
-                                    Some(&xh1),
-                                    st,
-                                )
-                                .map_err(|e| ModelError::Cuda(e))?;
-                            } else {
-                                gb_cuda::ling_kda_proj_fused::fused_decode_pair(
-                                    &self.s.norm,
-                                    gb_cuda::ling_kda_proj_fused::Proj {
-                                        trellis: &ml.q_a.trellis,
-                                        suh: &ml.q_a.suh,
-                                        svh: &ml.q_a.svh,
-                                        y: &mut self.s.q_a,
-                                        k: ml.q_a.k,
-                                        n: ml.q_a.n,
-                                        k2: ml.q_a.k2,
-                                        codebook: ml.q_a.codebook as i32,
-                                    },
-                                    gb_cuda::ling_kda_proj_fused::Proj {
-                                        trellis: &ml.kv_a.trellis,
-                                        suh: &ml.kv_a.suh,
-                                        svh: &ml.kv_a.svh,
-                                        y: &mut self.s.kv,
-                                        k: ml.kv_a.k,
-                                        n: ml.kv_a.n,
-                                        k2: ml.kv_a.k2,
-                                        codebook: ml.kv_a.codebook as i32,
-                                    },
-                                    rows,
-                                    Dtype::BF16,
-                                    Dtype::BF16,
-                                    &mut self.s.ws,
-                                    None,
-                                    None,
-                                    st,
-                                )
-                                .map_err(|e| ModelError::Cuda(e))?;
-                            }
-                        }
-                    } else if prefill && !p1_dense {
+                    let direct = ml.is_direct();
+                    if direct {
+                        // The Direct query (Ling-3.2-air `attention.q_proj`): q = q_proj(norm) and kv = kv_a(norm), two
+                        // projections of the same normed input. The deferred input norm is materialized first, exactly as
+                        // the LoRA path does it; no q_a/q_b pair, so no LoRA norm.
                         if let Some(has_res) = norm_fused {
-                            if has_res {
-                                unsafe {
-                                    glue::add_rmsnorm(
-                                        self.s.hidden.ptr().cast_const(),
-                                        self.s.moe_out.ptr().cast_const(),
-                                        layer.input_norm.ptr().cast_const(),
-                                        self.s.hidden.ptr(),
-                                        self.s.norm.ptr(),
-                                        rows,
-                                        h,
-                                        eps,
-                                        st,
-                                    )?;
-                                }
-                            } else {
-                                unsafe {
-                                    glue::rmsnorm(
-                                        self.s.hidden.ptr(),
-                                        layer.input_norm.ptr(),
-                                        self.s.norm.ptr(),
-                                        rows,
-                                        h,
-                                        eps,
-                                        st,
-                                    )?;
-                                }
-                            }
-                        }
-                        if first_proj_prerot {
-                            gb_cuda::ling_kda_proj_fused::ling_p2_gemm_prerot(
-                                &self.s.prefill_ws.subview(0, rows * ml.q_a.k * 2),
-                                &mut self.s.q_a,
-                                rows,
-                                Dtype::BF16,
-                                ml.q_a.k,
-                                ml.q_a.n,
-                                ml.q_a.k2,
-                                ml.q_a.codebook,
-                                &ml.q_a.trellis,
-                                &ml.q_a.svh,
-                                st,
-                            )
-                            .map_err(|e| ModelError::Config(format!("mla q_a prefill L{l} m={rows}: {e}")))?;
-                        } else {
-                            ml.q_a
-                                .forward_prefill_auto(
-                                    &self.s.norm,
-                                    &mut self.s.q_a,
-                                    rows,
-                                    Dtype::BF16,
-                                    Dtype::BF16,
-                                    &mut self.s.prefill_ws,
-                                    st,
-                                )
-                                .map_err(|e| ModelError::Config(format!("mla q_a prefill L{l} m={rows}: {e}")))?;
-                        }
-                    } else {
-                        if let Some(has_res) = norm_fused {
-                            if has_res {
-                                unsafe {
-                                    glue::add_rmsnorm(
-                                        self.s.hidden.ptr().cast_const(),
-                                        self.s.moe_out.ptr().cast_const(),
-                                        layer.input_norm.ptr().cast_const(),
-                                        self.s.hidden.ptr(),
-                                        self.s.norm.ptr(),
-                                        rows,
-                                        h,
-                                        eps,
-                                        st,
-                                    )?;
-                                }
-                            } else {
-                                unsafe {
-                                    glue::rmsnorm(
-                                        self.s.hidden.ptr(),
-                                        layer.input_norm.ptr(),
-                                        self.s.norm.ptr(),
-                                        rows,
-                                        h,
-                                        eps,
-                                        st,
-                                    )?;
-                                }
-                            }
-                        }
-                        ml.q_a.forward(&self.s.norm, &mut self.s.q_a, rows, Dtype::BF16, Dtype::BF16, &mut self.s.ws, st)?;
-                    }
-                    if mla_qkv_qb_ok {
-                        // q_b already ran inside the fused MLA call (with the pair's finishes and the norm)
-                    } else if prefill && !p1_dense {
-                        // P2: rmsnorm(q_a in place) + rotate by q_b.suh into prefill_ws in ONE launch
-                        // (rmsnorm_rot_in runs the exact glue::rmsnorm and gb_glm_p2_rotate math), then the P2
-                        // GEMM on the rotated input (bit-identical per element to the separate launches)
-                        let qa_in = self.s.q_a.subview(0, rows * cfg.mla.q_lora_rank * 2);
-                        let mut qa_out = self.s.q_a.subview(0, rows * cfg.mla.q_lora_rank * 2);
-                        let mut qb_xh = self.s.prefill_ws.subview(0, rows * ml.q_b.k * 2);
-                        if gb_cuda::ling_kda_proj_fused::rmsnorm_rot_in(
-                            &qa_in,
-                            &ml.q_a_norm,
-                            &mut qa_out,
-                            &ml.q_b.suh,
-                            &mut qb_xh,
-                            rows,
-                            ml.q_b.k,
-                            eps,
-                            st,
-                        )
-                        .is_ok()
-                        {
-                            gb_cuda::ling_kda_proj_fused::ling_p2_gemm_prerot(
-                                &qb_xh,
-                                &mut self.s.q,
-                                rows,
-                                Dtype::BF16,
-                                ml.q_b.k,
-                                ml.q_b.n,
-                                ml.q_b.k2,
-                                ml.q_b.codebook,
-                                &ml.q_b.trellis,
-                                &ml.q_b.svh,
-                                st,
-                            )
-                            .map_err(|e| ModelError::Config(format!("mla q_b prefill L{l} m={rows}: {e}")))?;
-                        } else {
                             unsafe {
-                                glue::rmsnorm(
-                                    self.s.q_a.ptr(),
-                                    ml.q_a_norm.ptr(),
-                                    self.s.q_a.ptr(),
-                                    rows,
-                                    cfg.mla.q_lora_rank,
-                                    eps,
-                                    st,
-                                )?
-                            };
-                            ml.q_b
+                                if has_res {
+                                    glue::add_rmsnorm(
+                                        self.s.hidden.ptr().cast_const(),
+                                        self.s.moe_out.ptr().cast_const(),
+                                        layer.input_norm.ptr().cast_const(),
+                                        self.s.hidden.ptr(),
+                                        self.s.norm.ptr(),
+                                        rows,
+                                        h,
+                                        eps,
+                                        st,
+                                    )?;
+                                } else {
+                                    glue::rmsnorm(
+                                        self.s.hidden.ptr(),
+                                        layer.input_norm.ptr(),
+                                        self.s.norm.ptr(),
+                                        rows,
+                                        h,
+                                        eps,
+                                        st,
+                                    )?;
+                                }
+                            }
+                        }
+                        if prefill && !p1_dense {
+                            ml.q_proj()
                                 .forward_prefill_auto(
-                                    &self.s.q_a,
+                                    &self.s.norm,
                                     &mut self.s.q,
                                     rows,
                                     Dtype::BF16,
@@ -2636,59 +2408,551 @@ impl BailingModel {
                                     &mut self.s.prefill_ws,
                                     st,
                                 )
-                                .map_err(|e| ModelError::Config(format!("mla q_b prefill L{l} m={rows}: {e}")))?;
-                        }
-                    } else if gb_cuda::ling_kda_proj_fused::rmsnorm_linear_bf16(
-                        &mut self.s.q_a,
-                        &ml.q_a_norm,
-                        &ml.q_b.trellis,
-                        &ml.q_b.suh,
-                        &ml.q_b.svh,
-                        &mut self.s.q,
-                        rows,
-                        ml.q_b.k,
-                        ml.q_b.n,
-                        ml.q_b.k2,
-                        ml.q_b.codebook as i32,
-                        eps,
-                        &mut self.s.ws,
-                        st,
-                    )
-                    .is_err()
-                    {
-                        // the fused rmsnorm + q_b projection does not cover this shape: separate launches
-                        unsafe {
-                            glue::rmsnorm(
-                                self.s.q_a.ptr(),
-                                ml.q_a_norm.ptr(),
-                                self.s.q_a.ptr(),
+                                .map_err(|e| ModelError::Config(format!("mla q_proj prefill L{l} m={rows}: {e}")))?;
+                            ml.kv_a
+                                .forward_prefill_auto(
+                                    &self.s.norm,
+                                    &mut self.s.kv,
+                                    rows,
+                                    Dtype::BF16,
+                                    Dtype::BF16,
+                                    &mut self.s.prefill_ws,
+                                    st,
+                                )
+                                .map_err(|e| ModelError::Config(format!("mla kv_a prefill L{l} m={rows}: {e}")))?;
+                        } else {
+                            ml.q_proj().forward(
+                                &self.s.norm,
+                                &mut self.s.q,
                                 rows,
-                                cfg.mla.q_lora_rank,
+                                Dtype::BF16,
+                                Dtype::BF16,
+                                &mut self.s.ws,
+                                st,
+                            )?;
+                            ml.kv_a.forward(&self.s.norm, &mut self.s.kv, rows, Dtype::BF16, Dtype::BF16, &mut self.s.ws, st)?;
+                        }
+                    } else {
+                        let pair_cnt = self.s.prerot_ws.subview(3 * ROWS * h * 2 + 512, 132);
+                        let mla_qkv_pair = ml.lora().0.k2 == ml.kv_a.k2
+                            && ml.lora().0.codebook == ml.kv_a.codebook
+                            && ml.lora().0.n % 128 == 0
+                            && ml.kv_a.n % 128 == 0;
+                        // q_a and kv_a take the same x = norm: one fused pair launch (bit-identical per element,
+                        // ling_kda_proj_fused) with kv_a running on the SMs q_a's narrow grid leaves idle. The fused
+                        // launch is the decode/P1 path (a window's ws), never the P2 prefill GEMMs.
+                        let mla_qkv_fused = mla_qkv_pair && (!prefill || p1_dense);
+                        // The full MLA qkv + q_b fusion (decode/verify windows): one call replaces the pair's two
+                        // rot_out finishes + the q_b rmsnorm/rot_in launches. When it runs, the q_b block below is
+                        // skipped.
+                        let mut mla_qkv_qb_ok = false;
+                        if mla_qkv_fused {
+                            if !prefill && rows <= 8 {
+                                let qb_bytes = rows * ml.lora().2.k * 2;
+                                let mut qb_xh = self.s.prerot_ws.subview(0, qb_bytes);
+                                let res = if let Some(has_res) = norm_fused {
+                                    let xh = self.s.hidden.subview(0, rows * h * 2);
+                                    let mut nh = self.s.norm.subview(0, rows * h * 2);
+                                    let (res_h, mut ho) = if has_res {
+                                        (
+                                            Some(self.s.moe_out.subview(0, rows * h * 2)),
+                                            Some(self.s.hidden.subview(0, rows * h * 2)),
+                                        )
+                                    } else {
+                                        (None, None)
+                                    };
+                                    gb_cuda::ling_kda_proj_fused::mla_qkv_qb_fused(
+                                        &xh,
+                                        Dtype::BF16,
+                                        res_h.as_ref(),
+                                        Some(&layer.input_norm),
+                                        ho.as_mut(),
+                                        Some(&mut nh),
+                                        gb_cuda::ling_kda_proj_fused::Proj {
+                                            trellis: &ml.lora().0.trellis,
+                                            suh: &ml.first_proj().suh,
+                                            svh: &ml.lora().0.svh,
+                                            y: &mut self.s.q_a,
+                                            k: ml.lora().0.k,
+                                            n: ml.lora().0.n,
+                                            k2: ml.lora().0.k2,
+                                            codebook: ml.lora().0.codebook as i32,
+                                        },
+                                        gb_cuda::ling_kda_proj_fused::Proj {
+                                            trellis: &ml.kv_a.trellis,
+                                            suh: &ml.kv_a.suh,
+                                            svh: &ml.kv_a.svh,
+                                            y: &mut self.s.kv,
+                                            k: ml.kv_a.k,
+                                            n: ml.kv_a.n,
+                                            k2: ml.kv_a.k2,
+                                            codebook: ml.kv_a.codebook as i32,
+                                        },
+                                        ml.lora().1,
+                                        gb_cuda::ling_kda_proj_fused::Proj {
+                                            trellis: &ml.lora().2.trellis,
+                                            suh: &ml.lora().2.suh,
+                                            svh: &ml.lora().2.svh,
+                                            y: &mut self.s.q,
+                                            k: ml.lora().2.k,
+                                            n: ml.lora().2.n,
+                                            k2: ml.lora().2.k2,
+                                            codebook: ml.lora().2.codebook as i32,
+                                        },
+                                        rows,
+                                        eps,
+                                        &mut self.s.ws,
+                                        None,
+                                        None,
+                                        &mut qb_xh,
+                                        Some(&pair_cnt),
+                                        st,
+                                    )
+                                } else if prerot_next {
+                                    let rh = rows * h * 2;
+                                    let xh0 = self.s.prerot_ws.subview(0, rh);
+                                    let xh1 = self.s.prerot_ws.subview(rh, rh);
+                                    gb_cuda::ling_kda_proj_fused::mla_qkv_qb_fused(
+                                        &self.s.norm,
+                                        Dtype::BF16,
+                                        None,
+                                        None,
+                                        None,
+                                        None,
+                                        gb_cuda::ling_kda_proj_fused::Proj {
+                                            trellis: &ml.lora().0.trellis,
+                                            suh: &ml.first_proj().suh,
+                                            svh: &ml.lora().0.svh,
+                                            y: &mut self.s.q_a,
+                                            k: ml.lora().0.k,
+                                            n: ml.lora().0.n,
+                                            k2: ml.lora().0.k2,
+                                            codebook: ml.lora().0.codebook as i32,
+                                        },
+                                        gb_cuda::ling_kda_proj_fused::Proj {
+                                            trellis: &ml.kv_a.trellis,
+                                            suh: &ml.kv_a.suh,
+                                            svh: &ml.kv_a.svh,
+                                            y: &mut self.s.kv,
+                                            k: ml.kv_a.k,
+                                            n: ml.kv_a.n,
+                                            k2: ml.kv_a.k2,
+                                            codebook: ml.kv_a.codebook as i32,
+                                        },
+                                        ml.lora().1,
+                                        gb_cuda::ling_kda_proj_fused::Proj {
+                                            trellis: &ml.lora().2.trellis,
+                                            suh: &ml.lora().2.suh,
+                                            svh: &ml.lora().2.svh,
+                                            y: &mut self.s.q,
+                                            k: ml.lora().2.k,
+                                            n: ml.lora().2.n,
+                                            k2: ml.lora().2.k2,
+                                            codebook: ml.lora().2.codebook as i32,
+                                        },
+                                        rows,
+                                        eps,
+                                        &mut self.s.ws,
+                                        Some(&xh0),
+                                        Some(&xh1),
+                                        &mut qb_xh,
+                                        Some(&pair_cnt),
+                                        st,
+                                    )
+                                } else {
+                                    gb_cuda::ling_kda_proj_fused::mla_qkv_qb_fused(
+                                        &self.s.norm,
+                                        Dtype::BF16,
+                                        None,
+                                        None,
+                                        None,
+                                        None,
+                                        gb_cuda::ling_kda_proj_fused::Proj {
+                                            trellis: &ml.lora().0.trellis,
+                                            suh: &ml.first_proj().suh,
+                                            svh: &ml.lora().0.svh,
+                                            y: &mut self.s.q_a,
+                                            k: ml.lora().0.k,
+                                            n: ml.lora().0.n,
+                                            k2: ml.lora().0.k2,
+                                            codebook: ml.lora().0.codebook as i32,
+                                        },
+                                        gb_cuda::ling_kda_proj_fused::Proj {
+                                            trellis: &ml.kv_a.trellis,
+                                            suh: &ml.kv_a.suh,
+                                            svh: &ml.kv_a.svh,
+                                            y: &mut self.s.kv,
+                                            k: ml.kv_a.k,
+                                            n: ml.kv_a.n,
+                                            k2: ml.kv_a.k2,
+                                            codebook: ml.kv_a.codebook as i32,
+                                        },
+                                        ml.lora().1,
+                                        gb_cuda::ling_kda_proj_fused::Proj {
+                                            trellis: &ml.lora().2.trellis,
+                                            suh: &ml.lora().2.suh,
+                                            svh: &ml.lora().2.svh,
+                                            y: &mut self.s.q,
+                                            k: ml.lora().2.k,
+                                            n: ml.lora().2.n,
+                                            k2: ml.lora().2.k2,
+                                            codebook: ml.lora().2.codebook as i32,
+                                        },
+                                        rows,
+                                        eps,
+                                        &mut self.s.ws,
+                                        None,
+                                        None,
+                                        &mut qb_xh,
+                                        Some(&pair_cnt),
+                                        st,
+                                    )
+                                };
+                                mla_qkv_qb_ok = res.is_ok();
+                            }
+                            if !mla_qkv_qb_ok {
+                                if let Some(has_res) = norm_fused {
+                                    let xh = self.s.hidden.subview(0, rows * h * 2);
+                                    let mut nh = self.s.norm.subview(0, rows * h * 2);
+                                    let (res_h, mut ho) = if has_res {
+                                        (
+                                            Some(self.s.moe_out.subview(0, rows * h * 2)),
+                                            Some(self.s.hidden.subview(0, rows * h * 2)),
+                                        )
+                                    } else {
+                                        (None, None)
+                                    };
+                                    gb_cuda::ling_kda_proj_fused::norm_rot_in_pair(
+                                        &xh,
+                                        res_h.as_ref(),
+                                        &layer.input_norm,
+                                        ho.as_mut(),
+                                        &mut nh,
+                                        gb_cuda::ling_kda_proj_fused::Proj {
+                                            trellis: &ml.lora().0.trellis,
+                                            suh: &ml.first_proj().suh,
+                                            svh: &ml.lora().0.svh,
+                                            y: &mut self.s.q_a,
+                                            k: ml.lora().0.k,
+                                            n: ml.lora().0.n,
+                                            k2: ml.lora().0.k2,
+                                            codebook: ml.lora().0.codebook as i32,
+                                        },
+                                        gb_cuda::ling_kda_proj_fused::Proj {
+                                            trellis: &ml.kv_a.trellis,
+                                            suh: &ml.kv_a.suh,
+                                            svh: &ml.kv_a.svh,
+                                            y: &mut self.s.kv,
+                                            k: ml.kv_a.k,
+                                            n: ml.kv_a.n,
+                                            k2: ml.kv_a.k2,
+                                            codebook: ml.kv_a.codebook as i32,
+                                        },
+                                        rows,
+                                        h,
+                                        Dtype::BF16,
+                                        ml.lora().0.k2,
+                                        ml.lora().0.codebook as i32,
+                                        eps,
+                                        &mut self.s.ws,
+                                        st,
+                                    )
+                                    .map_err(|e| ModelError::Cuda(e))?;
+                                } else if prerot_next && !prefill && rows <= 8 {
+                                    // the previous dense FFN's fused down epilogue already rotated this norm into
+                                    // prerot_ws: feed those directly (no rot_in_pair launch)
+                                    let rh = rows * h * 2;
+                                    let xh0 = self.s.prerot_ws.subview(0, rh);
+                                    let xh1 = self.s.prerot_ws.subview(rh, rh);
+                                    gb_cuda::ling_kda_proj_fused::fused_decode_pair(
+                                        &self.s.norm,
+                                        gb_cuda::ling_kda_proj_fused::Proj {
+                                            trellis: &ml.lora().0.trellis,
+                                            suh: &ml.first_proj().suh,
+                                            svh: &ml.lora().0.svh,
+                                            y: &mut self.s.q_a,
+                                            k: ml.lora().0.k,
+                                            n: ml.lora().0.n,
+                                            k2: ml.lora().0.k2,
+                                            codebook: ml.lora().0.codebook as i32,
+                                        },
+                                        gb_cuda::ling_kda_proj_fused::Proj {
+                                            trellis: &ml.kv_a.trellis,
+                                            suh: &ml.kv_a.suh,
+                                            svh: &ml.kv_a.svh,
+                                            y: &mut self.s.kv,
+                                            k: ml.kv_a.k,
+                                            n: ml.kv_a.n,
+                                            k2: ml.kv_a.k2,
+                                            codebook: ml.kv_a.codebook as i32,
+                                        },
+                                        rows,
+                                        Dtype::BF16,
+                                        Dtype::BF16,
+                                        &mut self.s.ws,
+                                        Some(&xh0),
+                                        Some(&xh1),
+                                        st,
+                                    )
+                                    .map_err(|e| ModelError::Cuda(e))?;
+                                } else {
+                                    gb_cuda::ling_kda_proj_fused::fused_decode_pair(
+                                        &self.s.norm,
+                                        gb_cuda::ling_kda_proj_fused::Proj {
+                                            trellis: &ml.lora().0.trellis,
+                                            suh: &ml.first_proj().suh,
+                                            svh: &ml.lora().0.svh,
+                                            y: &mut self.s.q_a,
+                                            k: ml.lora().0.k,
+                                            n: ml.lora().0.n,
+                                            k2: ml.lora().0.k2,
+                                            codebook: ml.lora().0.codebook as i32,
+                                        },
+                                        gb_cuda::ling_kda_proj_fused::Proj {
+                                            trellis: &ml.kv_a.trellis,
+                                            suh: &ml.kv_a.suh,
+                                            svh: &ml.kv_a.svh,
+                                            y: &mut self.s.kv,
+                                            k: ml.kv_a.k,
+                                            n: ml.kv_a.n,
+                                            k2: ml.kv_a.k2,
+                                            codebook: ml.kv_a.codebook as i32,
+                                        },
+                                        rows,
+                                        Dtype::BF16,
+                                        Dtype::BF16,
+                                        &mut self.s.ws,
+                                        None,
+                                        None,
+                                        st,
+                                    )
+                                    .map_err(|e| ModelError::Cuda(e))?;
+                                }
+                            }
+                        } else if prefill && !p1_dense {
+                            if let Some(has_res) = norm_fused {
+                                if has_res {
+                                    unsafe {
+                                        glue::add_rmsnorm(
+                                            self.s.hidden.ptr().cast_const(),
+                                            self.s.moe_out.ptr().cast_const(),
+                                            layer.input_norm.ptr().cast_const(),
+                                            self.s.hidden.ptr(),
+                                            self.s.norm.ptr(),
+                                            rows,
+                                            h,
+                                            eps,
+                                            st,
+                                        )?;
+                                    }
+                                } else {
+                                    unsafe {
+                                        glue::rmsnorm(
+                                            self.s.hidden.ptr(),
+                                            layer.input_norm.ptr(),
+                                            self.s.norm.ptr(),
+                                            rows,
+                                            h,
+                                            eps,
+                                            st,
+                                        )?;
+                                    }
+                                }
+                            }
+                            if first_proj_prerot {
+                                gb_cuda::ling_kda_proj_fused::ling_p2_gemm_prerot(
+                                    &self.s.prefill_ws.subview(0, rows * ml.lora().0.k * 2),
+                                    &mut self.s.q_a,
+                                    rows,
+                                    Dtype::BF16,
+                                    ml.lora().0.k,
+                                    ml.lora().0.n,
+                                    ml.lora().0.k2,
+                                    ml.lora().0.codebook,
+                                    &ml.lora().0.trellis,
+                                    &ml.lora().0.svh,
+                                    st,
+                                )
+                                .map_err(|e| ModelError::Config(format!("mla q_a prefill L{l} m={rows}: {e}")))?;
+                            } else {
+                                ml.lora()
+                                    .0
+                                    .forward_prefill_auto(
+                                        &self.s.norm,
+                                        &mut self.s.q_a,
+                                        rows,
+                                        Dtype::BF16,
+                                        Dtype::BF16,
+                                        &mut self.s.prefill_ws,
+                                        st,
+                                    )
+                                    .map_err(|e| ModelError::Config(format!("mla q_a prefill L{l} m={rows}: {e}")))?;
+                            }
+                        } else {
+                            if let Some(has_res) = norm_fused {
+                                if has_res {
+                                    unsafe {
+                                        glue::add_rmsnorm(
+                                            self.s.hidden.ptr().cast_const(),
+                                            self.s.moe_out.ptr().cast_const(),
+                                            layer.input_norm.ptr().cast_const(),
+                                            self.s.hidden.ptr(),
+                                            self.s.norm.ptr(),
+                                            rows,
+                                            h,
+                                            eps,
+                                            st,
+                                        )?;
+                                    }
+                                } else {
+                                    unsafe {
+                                        glue::rmsnorm(
+                                            self.s.hidden.ptr(),
+                                            layer.input_norm.ptr(),
+                                            self.s.norm.ptr(),
+                                            rows,
+                                            h,
+                                            eps,
+                                            st,
+                                        )?;
+                                    }
+                                }
+                            }
+                            ml.lora().0.forward(
+                                &self.s.norm,
+                                &mut self.s.q_a,
+                                rows,
+                                Dtype::BF16,
+                                Dtype::BF16,
+                                &mut self.s.ws,
+                                st,
+                            )?;
+                        }
+                        if mla_qkv_qb_ok {
+                            // q_b already ran inside the fused MLA call (with the pair's finishes and the norm)
+                        } else if prefill && !p1_dense {
+                            // P2: rmsnorm(q_a in place) + rotate by q_b.suh into prefill_ws in ONE launch
+                            // (rmsnorm_rot_in runs the exact glue::rmsnorm and gb_glm_p2_rotate math), then the P2
+                            // GEMM on the rotated input (bit-identical per element to the separate launches)
+                            let qa_in = self.s.q_a.subview(0, rows * lora_rank(&cfg) * 2);
+                            let mut qa_out = self.s.q_a.subview(0, rows * lora_rank(&cfg) * 2);
+                            let mut qb_xh = self.s.prefill_ws.subview(0, rows * ml.lora().2.k * 2);
+                            if gb_cuda::ling_kda_proj_fused::rmsnorm_rot_in(
+                                &qa_in,
+                                ml.lora().1,
+                                &mut qa_out,
+                                &ml.lora().2.suh,
+                                &mut qb_xh,
+                                rows,
+                                ml.lora().2.k,
                                 eps,
                                 st,
-                            )?
-                        };
-                        ml.q_b.forward(&self.s.q_a, &mut self.s.q, rows, Dtype::BF16, Dtype::BF16, &mut self.s.ws, st)?;
-                    }
-                    if mla_qkv_fused {
-                        // kv_a already ran inside the fused launch
-                    } else if prefill && !p1_dense {
-                        ml.kv_a
-                            .forward_prefill_auto(
-                                &self.s.norm,
-                                &mut self.s.kv,
+                            )
+                            .is_ok()
+                            {
+                                gb_cuda::ling_kda_proj_fused::ling_p2_gemm_prerot(
+                                    &qb_xh,
+                                    &mut self.s.q,
+                                    rows,
+                                    Dtype::BF16,
+                                    ml.lora().2.k,
+                                    ml.lora().2.n,
+                                    ml.lora().2.k2,
+                                    ml.lora().2.codebook,
+                                    &ml.lora().2.trellis,
+                                    &ml.lora().2.svh,
+                                    st,
+                                )
+                                .map_err(|e| ModelError::Config(format!("mla q_b prefill L{l} m={rows}: {e}")))?;
+                            } else {
+                                unsafe {
+                                    glue::rmsnorm(
+                                        self.s.q_a.ptr(),
+                                        ml.lora().1.ptr(),
+                                        self.s.q_a.ptr(),
+                                        rows,
+                                        lora_rank(&cfg),
+                                        eps,
+                                        st,
+                                    )?
+                                };
+                                ml.lora()
+                                    .2
+                                    .forward_prefill_auto(
+                                        &self.s.q_a,
+                                        &mut self.s.q,
+                                        rows,
+                                        Dtype::BF16,
+                                        Dtype::BF16,
+                                        &mut self.s.prefill_ws,
+                                        st,
+                                    )
+                                    .map_err(|e| ModelError::Config(format!("mla q_b prefill L{l} m={rows}: {e}")))?;
+                            }
+                        } else if (cfg.variant == Variant::Vl || matches!(ml.lora().2.k2, 7 | 10))
+                            && gb_cuda::ling_kda_proj_fused::rmsnorm_linear_bf16(
+                                &mut self.s.q_a,
+                                ml.lora().1,
+                                &ml.lora().2.trellis,
+                                &ml.lora().2.suh,
+                                &ml.lora().2.svh,
+                                &mut self.s.q,
+                                rows,
+                                ml.lora().2.k,
+                                ml.lora().2.n,
+                                ml.lora().2.k2,
+                                ml.lora().2.codebook as i32,
+                                eps,
+                                &mut self.s.ws,
+                                st,
+                            )
+                            .is_err()
+                        {
+                            // the fused rmsnorm + q_b projection does not cover this shape: separate launches
+                            unsafe {
+                                glue::rmsnorm(
+                                    self.s.q_a.ptr(),
+                                    ml.lora().1.ptr(),
+                                    self.s.q_a.ptr(),
+                                    rows,
+                                    lora_rank(&cfg),
+                                    eps,
+                                    st,
+                                )?
+                            };
+                            ml.lora().2.forward(
+                                &self.s.q_a,
+                                &mut self.s.q,
                                 rows,
                                 Dtype::BF16,
                                 Dtype::BF16,
-                                &mut self.s.prefill_ws,
+                                &mut self.s.ws,
                                 st,
-                            )
-                            .map_err(|e| ModelError::Config(format!("mla kv_a prefill L{l} m={rows}: {e}")))?;
-                    } else {
-                        ml.kv_a.forward(&self.s.norm, &mut self.s.kv, rows, Dtype::BF16, Dtype::BF16, &mut self.s.ws, st)?;
+                            )?;
+                        }
+                        if mla_qkv_fused {
+                            // kv_a already ran inside the fused launch
+                        } else if prefill && !p1_dense {
+                            ml.kv_a
+                                .forward_prefill_auto(
+                                    &self.s.norm,
+                                    &mut self.s.kv,
+                                    rows,
+                                    Dtype::BF16,
+                                    Dtype::BF16,
+                                    &mut self.s.prefill_ws,
+                                    st,
+                                )
+                                .map_err(|e| ModelError::Config(format!("mla kv_a prefill L{l} m={rows}: {e}")))?;
+                        } else {
+                            ml.kv_a.forward(&self.s.norm, &mut self.s.kv, rows, Dtype::BF16, Dtype::BF16, &mut self.s.ws, st)?;
+                        }
                     }
                     let ri = self.row_index(rows);
                     let mla_c = self.mla_contract;
+                    // the rope rows of this call (a VL pack's staged tables; flat packs read the position tables)
+                    let rope_views = self.rope_rows_view(0, rows);
+                    let rope = rope_views.as_ref().map(|(c, s)| mla_gated::RowRope { cos: c, sin: s, stride: ROPE_STRIDE });
                     // pair the two query rows of a CTA (sharing staged key tiles) only when the whole call is
                     // one sequence: prefill chunks are; verify windows may span slots (each row then needs its
                     // own page table, so the paired kernel is not applicable).
@@ -2713,6 +2977,7 @@ impl BailingModel {
                         &ml.kv_a_norm,
                         &self.cos,
                         &self.sin,
+                        rope,
                         &ml.w,
                         &mut self.mla_caches[ord],
                         &self.table,
@@ -2855,7 +3120,11 @@ impl BailingModel {
                         && d.gate.k2 == d.up.k2
                         && d.gate.codebook == d.up.codebook
                         && d.gate.n % 128 == 0
-                        && d.up.n % 128 == 0;
+                        && d.up.n % 128 == 0
+                        // the pair's down epilogue runs on unsplit plans only (Ling-3.2-Air's 6144-wide gate/up split K); a flat
+                        // pack keeps the pre-#513 behaviour of fusing it whenever the pair matches
+                        && (cfg.variant != Variant::Vl
+                            || gb_cuda::ling_kda_proj_fused::pair_down_fusion_ok(d.gate.k, d.gate.n, d.up.n));
                     if prefill && !p1_dense {
                         // P2: when the mixer's post-projection norm fused the gate rotation into prefill_ws
                         // (gate_prerot), run the gate P2 GEMM directly on it; otherwise the auto path (rotates)
@@ -3024,7 +3293,7 @@ impl BailingModel {
                         if l + 1 < cfg.layers.len() {
                             if let Some(nuh) = match &self.dev.layers[l + 1].mixer {
                                 MixerDevice::Kda(k) => Some(&k.qkv.suh),
-                                MixerDevice::Mla(m) => Some(&m.q_a.suh),
+                                MixerDevice::Mla(m) => Some(&m.first_proj().suh),
                             } {
                                 let hid_in = self.s.hidden.subview(0, rows * h * 2);
                                 let res_g = self.s.g.subview(0, rows * h * 2);
@@ -3125,7 +3394,7 @@ impl BailingModel {
                                 }
                                 MixerDevice::Mla(ml) => {
                                     let pr = gb_cuda::ling_kda_proj_fused::Prerot::pair(
-                                        &ml.q_a.suh,
+                                        &ml.first_proj().suh,
                                         &ml.kv_a.suh,
                                         &mut pr_xh0,
                                         &mut pr_xh1,
@@ -3174,7 +3443,7 @@ impl BailingModel {
                         top_k: cfg.ffn.experts_per_token,
                         h,
                         i: cfg.ffn.moe_intermediate,
-                        kc: BAILING_KC,
+                        kc: alloc::moe_kc(cfg.hidden),
                         max_tokens: if prefill { self.prefill_rows } else { ROWS },
                     };
                     let gr = Some(fmoe::GroupRoute {
@@ -3214,7 +3483,7 @@ impl BailingModel {
                         let next_suh = if l + 1 < cfg.layers.len() {
                             match &self.dev.layers[l + 1].mixer {
                                 MixerDevice::Kda(k) => Some(&k.qkv.suh),
-                                MixerDevice::Mla(m) => Some(&m.q_a.suh),
+                                MixerDevice::Mla(m) => Some(&m.first_proj().suh),
                             }
                         } else {
                             None
@@ -3231,6 +3500,7 @@ impl BailingModel {
                             shape,
                             gr,
                             limits,
+                            cfg.post_silu_swiglu_clamp,
                             &mut self.s.moe_pws,
                             st,
                             Some(ling_fmoe::PrefillEpilogue {
@@ -3247,6 +3517,9 @@ impl BailingModel {
                                 if has_next {
                                     next_proj_prerot = true;
                                 }
+                            }
+                            Err(e) if cfg.post_silu_swiglu_clamp => {
+                                return Err(ModelError::Config(format!("ling prefill MoE (post-SiLU): {e:?}")));
                             }
                             Err(_) => {
                                 fmoe::prefill(
@@ -3302,7 +3575,7 @@ impl BailingModel {
                                     }
                                     MixerDevice::Mla(m2) => {
                                         let pr = gb_cuda::ling_kda_proj_fused::Prerot::pair(
-                                            &m2.q_a.suh,
+                                            &m2.first_proj().suh,
                                             &m2.kv_a.suh,
                                             &mut pr_xh0,
                                             &mut pr_xh1,
@@ -3341,6 +3614,7 @@ impl BailingModel {
                             shape,
                             gr,
                             limits,
+                            cfg.post_silu_swiglu_clamp,
                             &mut self.s.moe_ws,
                             st,
                             epilogue,
@@ -3470,19 +3744,26 @@ impl BailingModel {
 
     /// The decode/verify kernel body: the trunk plus the LM head and the top-k queue (the part [`WindowGraphKey`] captures).
     fn trunk_decode_kernels(&mut self, rows: usize, n_seq: usize, count: usize) -> Result<(), ModelError> {
-        self.trunk_kernels(rows, n_seq, 0, false)?;
+        self.trunk_kernels(rows, n_seq, 0, false, &[])?;
         self.queue_topk(rows, count)
     }
 
-    /// Upload the batch and run the trunk. `count` is the top-k depth the decode/verify path queues (unused when `prefill`).
-    fn forward_trunk(&mut self, b: &crate::rows::RowBatch, prefill: bool, count: usize) -> Result<(), ModelError> {
+    /// Upload the batch and run the trunk. `count` is the top-k depth the decode/verify path queues (unused when `prefill`). `images`
+    /// are the image rows of a prefill call (see [`Self::prefill_piece_mm`]); a decode window has none.
+    fn forward_trunk(
+        &mut self,
+        b: &crate::rows::RowBatch,
+        prefill: bool,
+        count: usize,
+        images: &[(usize, &[u16])],
+    ) -> Result<(), ModelError> {
         let rows = b.rows;
         if !prefill && rows > ROWS {
             return Err(ModelError::Request(format!("a decode/verify window takes 1..={ROWS} rows, got {rows}")));
         }
         self.upload_batch(b)?;
         if prefill {
-            self.trunk_kernels(rows, b.n_seq(), b.seq_slot[0], true)?;
+            self.trunk_kernels(rows, b.n_seq(), b.seq_slot[0], true, images)?;
             if self.mtp.is_some() {
                 // prefill keeps the tap ring synchronously (the sync is amortized over a chunk); decode/verify
                 // defer the device copies to `window_candidates`, which shares the top-k's sync
@@ -3608,6 +3889,8 @@ impl BailingModel {
         self.flush()?;
         self.head_rows.forget(slot);
         self.invalidate_batch();
+        self.rope_delta[slot] = 0;
+        self.mm_rope3[slot].clear();
         let st = &self.stream;
         for p in &mut self.pools {
             p.reset_slot(slot, st).map_err(|e| ModelError::Config(format!("kda reset: {e}")))?;
@@ -3625,6 +3908,8 @@ impl BailingModel {
 
     pub fn end_slot(&mut self, slot: usize) {
         self.pending.remove(&slot);
+        self.rope_delta[slot] = 0;
+        self.mm_rope3[slot].clear();
         self.head_rows.forget(slot);
         self.release_pages(slot);
         if let Some(m) = self.mtp.as_mut() {
@@ -3783,7 +4068,7 @@ impl BailingModel {
         for (sl, max_pos) in b.slot_max_positions() {
             self.ensure_pages(sl, max_pos)?;
         }
-        self.forward_trunk(b, false, count)?;
+        self.forward_trunk(b, false, count, &[])?;
         let mut seq_len = Vec::with_capacity(b.n_seq());
         for i in 0..b.n_seq() {
             let next = if i + 1 < b.n_seq() { b.seq_start[i + 1] } else { b.rows as i32 };
@@ -3821,7 +4106,7 @@ impl BailingModel {
                 tokens: tokens[at..end].to_vec(),
                 first_position: (start + at) as u64,
             }]);
-            self.forward_trunk(&b, true, 0)?;
+            self.forward_trunk(&b, true, 0, &[])?;
             // Recycle the six staged uploads (including the multi-MiB gathered embedding rows) before the
             // next chunk instead of retaining one set for every chunk in a long prompt.
             self.sync()?;
@@ -3841,6 +4126,90 @@ impl BailingModel {
                 Ok(Some(self.candidates_of(1, count)?))
             }
         }
+    }
+
+    /// One prefill call over a prompt that carries images: `tokens` at positions `start..` (at most `prefill_rows` of them), with the
+    /// image rows `images` (each run's call row and its bf16 `[rows, hidden]` features) written over the placeholder rows, and `rope3`
+    /// the `[tokens, 3]` (T, H, W) positions every row rotates by (`vision::prompt_rope3`, sliced to the call). With `want`, the
+    /// candidates of the call's last row. The slot's rope delta is the caller's to set (`set_rope_delta`).
+    pub fn prefill_piece_mm(
+        &mut self,
+        slot: usize,
+        start: usize,
+        tokens: &[u32],
+        images: &[(usize, &[u16])],
+        rope3: &[i32],
+        want: Option<usize>,
+    ) -> Result<Option<Candidates>, ModelError> {
+        self.flush()?;
+        let n = tokens.len();
+        if n == 0 || n > self.prefill_rows {
+            return Err(ModelError::Request(format!("an image prefill call takes 1..={} rows, got {n}", self.prefill_rows)));
+        }
+        if rope3.len() != 3 * n {
+            return Err(ModelError::Request(format!("{} rope positions for {n} rows, expected three per row", rope3.len())));
+        }
+        self.ensure_pages(slot, start + n - 1)?;
+        let mut b = crate::rows::RowBatch::from_requests(&[gb_engine::RowRequest {
+            slot,
+            tokens: tokens.to_vec(),
+            first_position: start as u64,
+        }]);
+        b.rope3 = Some(rope3.to_vec());
+        self.forward_trunk(&b, true, 0, images)?;
+        self.sync()?;
+        self.last_window = None;
+        match want {
+            None => Ok(None),
+            Some(count) => {
+                let h = self.cfg.hidden;
+                let last = self.s.final_normed.subview((n - 1) * h * 2, h * 2);
+                self.dev.lm_head.forward(&last, &mut self.s.logits, 1, Dtype::BF16, Dtype::F16, &mut self.s.ws, &self.stream)?;
+                Ok(Some(self.candidates_of(1, count)?))
+            }
+        }
+    }
+
+    /// The rope delta of `slot`: a generated token's rope position is its cache index plus this, which for a prompt with images is the
+    /// `delta` of `rope::get_rope_index` (0 for text). `begin_slot` clears it, so a prompt sets it after the slot begins.
+    pub fn set_rope_delta(&mut self, slot: usize, delta: i64) -> Result<(), ModelError> {
+        let d = i32::try_from(delta).map_err(|_| ModelError::Request(format!("rope delta {delta} does not fit an i32")))?;
+        *self.rope_delta.get_mut(slot).ok_or_else(|| ModelError::Request(format!("slot {slot} has no rope delta")))? = d;
+        Ok(())
+    }
+
+    /// The (T, H, W) triple of every row of the image prompt `slot` is prefilling (`vision::prompt_rope3`, flattened
+    /// `[rows, 3]`), the companion of [`BailingModel::set_rope_delta`]. The MTP drafter's absorbed rows read these, so an image's
+    /// rows keep their H and W and the text rows before or between images keep their own T (the delta alone shifts them).
+    /// `begin_slot` and `end_slot` clear it, so a text prompt drafts on the plain delta again.
+    pub fn set_mm_rope3(&mut self, slot: usize, rope3: &[i32]) -> Result<(), ModelError> {
+        let v = self.mm_rope3.get_mut(slot).ok_or_else(|| ModelError::Request(format!("slot {slot} has no rope rows")))?;
+        v.clear();
+        v.extend_from_slice(rope3);
+        Ok(())
+    }
+
+    /// The M-RoPE triples of `pos` (per row, its slot in `slots`) as `stage_rope_rows` takes them: the stored prompt rows of a
+    /// multimodal slot where they cover the position, else that row's `cache position + slot delta` on all three axes. `None` when
+    /// no slot carries an image prompt, which is every text call (the tables are then built from the deltas, as before).
+    fn rope3_for(&self, pos: &[i32], slots: &[i32]) -> Option<Vec<i32>> {
+        if self.mm_rope3.iter().all(Vec::is_empty) {
+            return None;
+        }
+        let mut out = Vec::with_capacity(3 * pos.len());
+        for (&p, &s) in pos.iter().zip(slots) {
+            let rows = self.mm_rope3.get(s as usize).map(Vec::as_slice).unwrap_or(&[]);
+            let at = 3 * p as usize;
+            match rows.get(at..at + 3) {
+                Some(t) => out.extend_from_slice(t),
+                None => {
+                    let d = *self.rope_delta.get(s as usize).unwrap_or(&0);
+                    let q = p + d;
+                    out.extend_from_slice(&[q, q, q]);
+                }
+            }
+        }
+        Some(out)
     }
 
     /// The candidates of the committed row at `pos` of `slot` from its normed trunk hidden in the MTP tap ring: the trunk head
@@ -4251,6 +4620,10 @@ impl BailingModel {
             .upload(&mut self.s.row_slot, slots, &self.stream)
             .map_err(|e| ModelError::Config(format!("slots upload: {e}")))?;
         self.stage.upload(&mut self.s.row_pos, pos, &self.stream).map_err(|e| ModelError::Config(format!("pos upload: {e}")))?;
+        // the rows are the prompt's: a multimodal slot's rows take their own (T, H, W) (`set_mm_rope3`), so an image's rows keep
+        // their H and W and the text rows before or between images are not shifted by the prompt's whole delta
+        let rope3 = self.rope3_for(pos, slots);
+        self.stage_rope_rows(pos, slots, rope3.as_deref())?;
         let window = self.l72_window_of(slots[0] as usize, pos[rows - 1] as usize);
         self.mtp_layer_forward(rows, Tail::Last, window)?;
         let last = self.s.hidden.subview((rows - 1) * h * 2, h * 2);
@@ -4335,6 +4708,11 @@ impl BailingModel {
         self.stage
             .upload(&mut self.s.row_pos, &[pos as i32], &self.stream)
             .map_err(|e| ModelError::Config(format!("pos upload: {e}")))?;
+        // one generated row, always past the prompt's last image: its triple is the slot's delta on all three axes (an image row
+        // is never generated), written out so the drafter is not silently reading the 1-D fallback
+        let d = *self.rope_delta.get(slot).unwrap_or(&0);
+        let at = pos as i32 + d;
+        self.stage_rope_rows(&[pos as i32], &[slot as i32], Some(&[at, at, at]))?;
         let window = self.l72_window_of(slot, pos);
         self.mtp_layer_forward(1, Tail::All, window)?;
         let out = self.s.hidden.subview(0, h * 2);
@@ -4414,7 +4792,7 @@ impl BailingModel {
         }
         match &layer.mixer {
             MixerDevice::Mla(ml) => {
-                let ord = MTP_MLA_ORD;
+                let ord = self.mtp_mla_ord;
                 // the KV half: every absorbed row writes its cache entry, and that is all a prompt prefix row needs.
                 // `Tail::Last` runs the pinned prefill GEMM at the chunk's width (the row's bits do not depend on the
                 // call width, so this is the same value the full block computed).
@@ -4434,11 +4812,14 @@ impl BailingModel {
                     ml.kv_a.forward(&self.s.norm, &mut self.s.kv, rows, Dtype::BF16, Dtype::BF16, &mut self.s.ws, st)?;
                 }
                 let ri = self.row_index(rows);
-                mla_gated::kv_prep(
+                let rope_views = self.rope_rows_view(0, rows);
+                let rope = rope_views.as_ref().map(|(c, s)| mla_gated::RowRope { cos: c, sin: s, stride: ROPE_STRIDE });
+                mla_gated::kv_prep_rope(
                     &self.s.kv,
                     &ml.kv_a_norm,
                     &self.cos,
                     &self.sin,
+                    rope,
                     &ri,
                     &self.table,
                     &mut self.mla_caches[ord],
@@ -4454,70 +4835,13 @@ impl BailingModel {
                 // by sub-views of the row-strided buffers at the last `t` rows — the row-invariant kernels give these
                 // rows the same bits as a whole-block call would
                 let off = |row_elems: usize| (rows - t) * row_elems;
-                if prefill && !p1_dense {
-                    ml.q_a
-                        .forward_prefill_auto(
-                            &self.s.norm.subview(off(h * 2), t * h * 2),
-                            &mut self.s.q_a.subview(off(cfg.mla.q_lora_rank * 2), t * cfg.mla.q_lora_rank * 2),
-                            t,
-                            Dtype::BF16,
-                            Dtype::BF16,
-                            &mut self.s.prefill_ws,
-                            st,
-                        )
-                        .map_err(|e| ModelError::Config(format!("L72 q_a prefill m={t}: {e}")))?;
-                } else {
-                    ml.q_a.forward(
-                        &self.s.norm.subview(off(h * 2), t * h * 2),
-                        &mut self.s.q_a.subview(off(cfg.mla.q_lora_rank * 2), t * cfg.mla.q_lora_rank * 2),
-                        t,
-                        Dtype::BF16,
-                        Dtype::BF16,
-                        &mut self.s.ws,
-                        st,
-                    )?;
-                }
-                let mut qa = self.s.q_a.subview(off(cfg.mla.q_lora_rank * 2), t * cfg.mla.q_lora_rank * 2);
                 let q_elems = cfg.mla.heads * cfg.mla.qk_head_dim();
-                if prefill && !p1_dense {
-                    // P2: rmsnorm(q_a in place) + rotate by q_b.suh into prefill_ws in ONE launch
-                    // (rmsnorm_rot_in runs the exact glue::rmsnorm and gb_glm_p2_rotate math), then the P2
-                    // GEMM on the rotated input (bit-identical per element to the separate launches)
-                    let qa_in = qa.subview(0, t * cfg.mla.q_lora_rank * 2);
-                    let mut qa_out = qa.subview(0, t * cfg.mla.q_lora_rank * 2);
-                    let mut qb_xh = self.s.prefill_ws.subview(0, t * ml.q_b.k * 2);
-                    if gb_cuda::ling_kda_proj_fused::rmsnorm_rot_in(
-                        &qa_in,
-                        &ml.q_a_norm,
-                        &mut qa_out,
-                        &ml.q_b.suh,
-                        &mut qb_xh,
-                        t,
-                        ml.q_b.k,
-                        eps,
-                        st,
-                    )
-                    .is_ok()
-                    {
-                        gb_cuda::ling_kda_proj_fused::ling_p2_gemm_prerot(
-                            &qb_xh,
-                            &mut self.s.q.subview(off(q_elems * 2), t * q_elems * 2),
-                            t,
-                            Dtype::BF16,
-                            ml.q_b.k,
-                            ml.q_b.n,
-                            ml.q_b.k2,
-                            ml.q_b.codebook,
-                            &ml.q_b.trellis,
-                            &ml.q_b.svh,
-                            st,
-                        )
-                        .map_err(|e| ModelError::Config(format!("L72 q_b prefill m={t}: {e}")))?;
-                    } else {
-                        unsafe { glue::rmsnorm(qa.ptr(), ml.q_a_norm.ptr(), qa.ptr(), t, cfg.mla.q_lora_rank, eps, st)? };
-                        ml.q_b
+                if let MlaQ::Direct { q_proj } = &ml.q {
+                    // the Direct query over the last `t` rows: q = q_proj(norm), written at the same offset the LoRA q_b writes
+                    if prefill && !p1_dense {
+                        q_proj
                             .forward_prefill_auto(
-                                &qa,
+                                &self.s.norm.subview(off(h * 2), t * h * 2),
                                 &mut self.s.q.subview(off(q_elems * 2), t * q_elems * 2),
                                 t,
                                 Dtype::BF16,
@@ -4525,41 +4849,132 @@ impl BailingModel {
                                 &mut self.s.prefill_ws,
                                 st,
                             )
-                            .map_err(|e| ModelError::Config(format!("L72 q_b prefill m={t}: {e}")))?;
+                            .map_err(|e| ModelError::Config(format!("L72 q_proj prefill m={t}: {e}")))?;
+                    } else {
+                        q_proj.forward(
+                            &self.s.norm.subview(off(h * 2), t * h * 2),
+                            &mut self.s.q.subview(off(q_elems * 2), t * q_elems * 2),
+                            t,
+                            Dtype::BF16,
+                            Dtype::BF16,
+                            &mut self.s.ws,
+                            st,
+                        )?;
                     }
-                } else if gb_cuda::ling_kda_proj_fused::rmsnorm_linear_bf16(
-                    &mut qa,
-                    &ml.q_a_norm,
-                    &ml.q_b.trellis,
-                    &ml.q_b.suh,
-                    &ml.q_b.svh,
-                    &mut self.s.q.subview(off(q_elems * 2), t * q_elems * 2),
-                    t,
-                    ml.q_b.k,
-                    ml.q_b.n,
-                    ml.q_b.k2,
-                    ml.q_b.codebook as i32,
-                    eps,
-                    &mut self.s.ws,
-                    st,
-                )
-                .is_err()
-                {
-                    // the fused rmsnorm + q_b projection does not cover this shape: separate launches
-                    unsafe { glue::rmsnorm(qa.ptr(), ml.q_a_norm.ptr(), qa.ptr(), t, cfg.mla.q_lora_rank, eps, st)? };
-                    ml.q_b.forward(
-                        &qa,
-                        &mut self.s.q.subview(off(q_elems * 2), t * q_elems * 2),
-                        t,
-                        Dtype::BF16,
-                        Dtype::BF16,
-                        &mut self.s.ws,
-                        st,
-                    )?;
+                } else {
+                    if prefill && !p1_dense {
+                        ml.lora()
+                            .0
+                            .forward_prefill_auto(
+                                &self.s.norm.subview(off(h * 2), t * h * 2),
+                                &mut self.s.q_a.subview(off(lora_rank(&cfg) * 2), t * lora_rank(&cfg) * 2),
+                                t,
+                                Dtype::BF16,
+                                Dtype::BF16,
+                                &mut self.s.prefill_ws,
+                                st,
+                            )
+                            .map_err(|e| ModelError::Config(format!("L72 q_a prefill m={t}: {e}")))?;
+                    } else {
+                        ml.lora().0.forward(
+                            &self.s.norm.subview(off(h * 2), t * h * 2),
+                            &mut self.s.q_a.subview(off(lora_rank(&cfg) * 2), t * lora_rank(&cfg) * 2),
+                            t,
+                            Dtype::BF16,
+                            Dtype::BF16,
+                            &mut self.s.ws,
+                            st,
+                        )?;
+                    }
+                    let mut qa = self.s.q_a.subview(off(lora_rank(&cfg) * 2), t * lora_rank(&cfg) * 2);
+                    let q_elems = cfg.mla.heads * cfg.mla.qk_head_dim();
+                    if prefill && !p1_dense {
+                        // P2: rmsnorm(q_a in place) + rotate by q_b.suh into prefill_ws in ONE launch
+                        // (rmsnorm_rot_in runs the exact glue::rmsnorm and gb_glm_p2_rotate math), then the P2
+                        // GEMM on the rotated input (bit-identical per element to the separate launches)
+                        let qa_in = qa.subview(0, t * lora_rank(&cfg) * 2);
+                        let mut qa_out = qa.subview(0, t * lora_rank(&cfg) * 2);
+                        let mut qb_xh = self.s.prefill_ws.subview(0, t * ml.lora().2.k * 2);
+                        if gb_cuda::ling_kda_proj_fused::rmsnorm_rot_in(
+                            &qa_in,
+                            ml.lora().1,
+                            &mut qa_out,
+                            &ml.lora().2.suh,
+                            &mut qb_xh,
+                            t,
+                            ml.lora().2.k,
+                            eps,
+                            st,
+                        )
+                        .is_ok()
+                        {
+                            gb_cuda::ling_kda_proj_fused::ling_p2_gemm_prerot(
+                                &qb_xh,
+                                &mut self.s.q.subview(off(q_elems * 2), t * q_elems * 2),
+                                t,
+                                Dtype::BF16,
+                                ml.lora().2.k,
+                                ml.lora().2.n,
+                                ml.lora().2.k2,
+                                ml.lora().2.codebook,
+                                &ml.lora().2.trellis,
+                                &ml.lora().2.svh,
+                                st,
+                            )
+                            .map_err(|e| ModelError::Config(format!("L72 q_b prefill m={t}: {e}")))?;
+                        } else {
+                            unsafe { glue::rmsnorm(qa.ptr(), ml.lora().1.ptr(), qa.ptr(), t, lora_rank(&cfg), eps, st)? };
+                            ml.lora()
+                                .2
+                                .forward_prefill_auto(
+                                    &qa,
+                                    &mut self.s.q.subview(off(q_elems * 2), t * q_elems * 2),
+                                    t,
+                                    Dtype::BF16,
+                                    Dtype::BF16,
+                                    &mut self.s.prefill_ws,
+                                    st,
+                                )
+                                .map_err(|e| ModelError::Config(format!("L72 q_b prefill m={t}: {e}")))?;
+                        }
+                    } else if (cfg.variant == Variant::Vl || matches!(ml.lora().2.k2, 7 | 10))
+                        && gb_cuda::ling_kda_proj_fused::rmsnorm_linear_bf16(
+                            &mut qa,
+                            ml.lora().1,
+                            &ml.lora().2.trellis,
+                            &ml.lora().2.suh,
+                            &ml.lora().2.svh,
+                            &mut self.s.q.subview(off(q_elems * 2), t * q_elems * 2),
+                            t,
+                            ml.lora().2.k,
+                            ml.lora().2.n,
+                            ml.lora().2.k2,
+                            ml.lora().2.codebook as i32,
+                            eps,
+                            &mut self.s.ws,
+                            st,
+                        )
+                        .is_err()
+                    {
+                        // the fused rmsnorm + q_b projection does not cover this shape: separate launches
+                        unsafe { glue::rmsnorm(qa.ptr(), ml.lora().1.ptr(), qa.ptr(), t, lora_rank(&cfg), eps, st)? };
+                        ml.lora().2.forward(
+                            &qa,
+                            &mut self.s.q.subview(off(q_elems * 2), t * q_elems * 2),
+                            t,
+                            Dtype::BF16,
+                            Dtype::BF16,
+                            &mut self.s.ws,
+                            st,
+                        )?;
+                    }
                 }
                 let q = self.s.q.subview(off(q_elems * 2), t * q_elems * 2);
                 let x = self.s.norm.subview(off(h * 2), t * h * 2);
                 let ri = self.tail_row_index(rows, t);
+                // the rope rows of the tail: the last `t` rows of the staged batch (a VL pack's row tables; see `rope_rows_view`)
+                let tail_views = self.rope_rows_view(rows - t, t);
+                let tail_rope = tail_views.as_ref().map(|(c, s)| mla_gated::RowRope { cos: c, sin: s, stride: ROPE_STRIDE });
                 // The attention's key range. The query's rope was applied with its absolute position (`ri`); the keys carry theirs from
                 // their write, so a window that starts at page `first_block` is the same attention over fewer keys: logical page 0 is
                 // that page, and the row's position counts from there (kept in the first word of `seq_start`, which the next trunk batch
@@ -4576,8 +4991,19 @@ impl BailingModel {
                 let attn_ri = win_ri.as_ref().unwrap_or(&ri);
                 match self.mla_contract {
                     PrefillContract::P1 => {
-                        mla_gated::q_prep(&q, &ml.w, &self.cos, &self.sin, &ri, &mut self.s.q_lat, &mut self.s.q_rot, t, st)
-                            .map_err(|e| ModelError::Config(format!("L72 q_prep m={t}: {e}")))?;
+                        mla_gated::q_prep_rope(
+                            &q,
+                            &ml.w,
+                            &self.cos,
+                            &self.sin,
+                            tail_rope,
+                            &ri,
+                            &mut self.s.q_lat,
+                            &mut self.s.q_rot,
+                            t,
+                            st,
+                        )
+                        .map_err(|e| ModelError::Config(format!("L72 q_prep m={t}: {e}")))?;
                         mla_gated::attend_from(
                             &self.s.q_lat,
                             &self.s.q_rot,
@@ -4587,6 +5013,7 @@ impl BailingModel {
                             attn_ri,
                             &mut self.s.o_lat,
                             t,
+                            self.cfg.mla.heads,
                             st,
                         )
                         .map_err(|e| ModelError::Config(format!("L72 attend m={t}: {e}")))?;
@@ -4601,8 +5028,18 @@ impl BailingModel {
                         // expand + output gate — the same P2 kernels the trunk uses under `mla_attention_rows`
                         ling_mla_attn::absorb(&q, &ml.w, &mut self.s.q_lat, t, st)
                             .map_err(|e| ModelError::Config(format!("L72 absorb tc m={t}: {e}")))?;
-                        mla_gated::q_rope_only(&q, &self.cos, &self.sin, &ri, &mut self.s.q_rot, t, st)
-                            .map_err(|e| ModelError::Config(format!("L72 q_rope_only m={t}: {e}")))?;
+                        mla_gated::q_rope_only_rope(
+                            &q,
+                            &self.cos,
+                            &self.sin,
+                            tail_rope,
+                            &ri,
+                            &mut self.s.q_rot,
+                            t,
+                            self.cfg.mla.heads,
+                            st,
+                        )
+                        .map_err(|e| ModelError::Config(format!("L72 q_rope_only m={t}: {e}")))?;
                         if prefill && t >= 2 {
                             // a prompt-row call: never windowed (an L72 window is for a single query row), so `first_block` is 0 here
                             ling_mla_attn::attend_from(
@@ -4615,6 +5052,7 @@ impl BailingModel {
                                 &mut self.s.o_lat,
                                 t,
                                 true,
+                                self.cfg.mla.heads,
                                 st,
                             )
                         } else {
@@ -4629,6 +5067,7 @@ impl BailingModel {
                                 &mut self.s.o_lat,
                                 &mut self.s.attn_ws,
                                 t,
+                                self.cfg.mla.heads,
                                 st,
                             )
                         }
@@ -4733,7 +5172,7 @@ impl BailingModel {
                     top_k: cfg.ffn.experts_per_token,
                     h,
                     i: cfg.ffn.moe_intermediate,
-                    kc: BAILING_KC,
+                    kc: alloc::moe_kc(cfg.hidden),
                     max_tokens: if prefill { self.prefill_rows } else { ROWS },
                 };
                 let gr = Some(fmoe::GroupRoute {
@@ -4742,7 +5181,9 @@ impl BailingModel {
                     topk_group: cfg.ffn.topk_group,
                     scale: cfg.ffn.routed_scaling_factor as f32,
                 });
-                let limits = fmoe::SwigluLimit { routed: cfg.routed_swiglu_limit(71), shared: cfg.shared_swiglu_limit(71) };
+                let mtp_lid = mtp_swiglu_layer(&cfg);
+                let limits =
+                    fmoe::SwigluLimit { routed: cfg.routed_swiglu_limit(mtp_lid), shared: cfg.shared_swiglu_limit(mtp_lid) };
                 if prefill {
                     // the MTP layer keeps the scalar router at every row count, so its logits do not depend on how many rows share the call
                     gb_cuda::ling_kda_proj_fused::bf16_linear_f32(&x, router, &mut y, t, h, cfg.ffn.routed_experts, &self.stream)
@@ -4760,11 +5201,15 @@ impl BailingModel {
                         shape,
                         gr,
                         limits,
+                        cfg.post_silu_swiglu_clamp,
                         &mut self.s.moe_pws,
                         st,
                         None,
                     ) {
                         Ok(()) => {}
+                        Err(e) if cfg.post_silu_swiglu_clamp => {
+                            return Err(ModelError::Config(format!("ling prefill MoE (post-SiLU): {e:?}")));
+                        }
                         Err(_) => {
                             fmoe::prefill(
                                 &x,
@@ -4793,6 +5238,7 @@ impl BailingModel {
                         shape,
                         gr,
                         limits,
+                        cfg.post_silu_swiglu_clamp,
                         &mut self.s.moe_ws,
                         st,
                         None,
@@ -4819,6 +5265,36 @@ pub fn begin_refusal_is_fatal(e: &gb_cuda::CudaError) -> bool {
 #[cfg(test)]
 mod l72_window_tests {
     use super::*;
+
+    /// The flat Ling-3.1 pack keeps the pre-#513 KDA dispatch: its fused qkv/f/g triple, f/g pair and single kernels are the
+    /// widths main instantiated, so no Ling-3.2 entry or guard can move its numerics. (The `contract=p2` prefill runs the LP3 GEMM
+    /// and never touches these tables; the decode/verify windows and a `p1` prefill do.)
+    #[test]
+    fn the_flat_pack_keeps_the_pre_513_kda_dispatch() {
+        let flat =
+            BailingConfig::from_json(&serde_json::from_str(include_str!("../../../../../testdata/ling31/config.json")).unwrap())
+                .unwrap();
+        let vl = BailingConfig::from_json(
+            &serde_json::from_str(include_str!("../../../../../testdata/ling32_air/config.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(flat.variant, Variant::Flat);
+        assert_eq!(vl.variant, Variant::Vl);
+        // the shipped flat pack's widths: the pre-#513 triple entries, refused for nothing main ran
+        for (q, f) in [(7, 6), (6, 6), (7, 7)] {
+            assert!(gb_cuda::ling_kda_proj_fused::triple_supported_flat(q, f, 2), "({q},{f}) is a main entry");
+            assert!(gb_cuda::ling_kda_proj_fused::triple_supported(q, f, f, 2));
+        }
+        // the Ling-3.2 widths are additions the flat pack never reads
+        for (q, f) in [(10, 10), (12, 10), (12, 12)] {
+            assert!(gb_cuda::ling_kda_proj_fused::triple_supported(q, f, f, 2), "({q},{f}) is a Ling-3.2 entry");
+            assert!(!gb_cuda::ling_kda_proj_fused::triple_supported_flat(q, f, 2), "and not a flat one");
+        }
+        assert!(!gb_cuda::ling_kda_proj_fused::pair_supported_flat(12, 2));
+        assert!(!gb_cuda::ling_kda_proj_fused::single_supported_flat(16, 2));
+        // the two clamp forms, which is also the pack split the guards use
+        assert!(!flat.post_silu_swiglu_clamp && vl.post_silu_swiglu_clamp);
+    }
 
     #[test]
     fn an_absorb_that_skips_no_row_leaves_the_window_alone() {
@@ -4871,5 +5347,50 @@ mod l72_window_tests {
         // (never past the query; the drafter's queries are CAP_TAPS - 1 rows past valid_from, so this is a bound, not a case)
         assert_eq!(l72_window(1_000, 1_100), Some((4, 1_100 - 1_024)));
         assert_eq!(l72_window(1_200, 1_250), Some((4, 1_250 - 1_024)));
+    }
+}
+
+#[cfg(test)]
+mod rope_row_tests {
+    use super::*;
+
+    // A stub build has no device memory, so the view tests run on host-backed blocks (`DevBuf::zeroed_pageable_view`): a
+    // block-backed buffer of the table's exact extent, which is what `subview` needs. The device tables themselves are
+    // covered by the CUDA-gated test, which skips where there is no device.
+
+    #[test]
+    fn a_calls_rope_rows_are_cut_from_a_block_backed_table_at_their_own_offset() {
+        let cos = DevBuf::zeroed_pageable_view(8 * ROPE_ROW_BYTES).unwrap();
+        let sin = DevBuf::zeroed_pageable_view(8 * ROPE_ROW_BYTES).unwrap();
+        let (c, s) = rope_row_views(&cos, &sin, 2, 3);
+        assert_eq!((c.bytes(), s.bytes()), (3 * ROPE_ROW_BYTES, 3 * ROPE_ROW_BYTES));
+        assert_eq!(c.ptr() as usize, cos.ptr() as usize + 2 * ROPE_ROW_BYTES);
+        assert_eq!(s.ptr() as usize, sin.ptr() as usize + 2 * ROPE_ROW_BYTES);
+        assert!(c.block().is_some() && s.block().is_some(), "a view keeps its table's block alive");
+    }
+
+    #[test]
+    #[should_panic(expected = "subview of a buffer that is not a view into a block")]
+    fn a_rope_table_that_is_not_a_block_view_panics_on_subview() {
+        // The allocation the VL tables used to be (no block behind it). `slice` of a view has none either, so the live
+        // panic (`DevBuf::subview`) is reproduced here without a device.
+        let backed = DevBuf::zeroed_pageable_view(8 * ROPE_ROW_BYTES).unwrap();
+        let unbacked = backed.slice(0, 8 * ROPE_ROW_BYTES);
+        let _ = rope_row_views(&unbacked, &unbacked, 0, 1);
+    }
+
+    #[test]
+    fn the_vl_rope_row_tables_are_block_views_that_a_call_cuts_its_rows_from() {
+        if !gb_cuda::rt::device_available() {
+            eprintln!("no CUDA device: skipping");
+            return;
+        }
+        let rows = 512;
+        let (cos, sin) = rope_row_tables(rows).unwrap();
+        assert!(cos.block().is_some() && sin.block().is_some(), "subview needs block-backed tables");
+        assert_eq!((cos.bytes(), sin.bytes()), (rows * ROPE_ROW_BYTES, rows * ROPE_ROW_BYTES));
+        let (c, s) = rope_row_views(&cos, &sin, 64, 64);
+        assert_eq!((c.bytes(), s.bytes()), (64 * ROPE_ROW_BYTES, 64 * ROPE_ROW_BYTES));
+        assert_eq!(c.ptr() as usize, cos.ptr() as usize + 64 * ROPE_ROW_BYTES);
     }
 }

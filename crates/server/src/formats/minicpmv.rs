@@ -281,6 +281,27 @@ fn fnv_str(s: &str) -> u64 {
 
 // ---------------------------------------------------------------------------------------------------------------- format
 
+/// What stays a control token inside message data: the reasoning block, the tool-call markers and the grounding markers of an
+/// assistant message a client sends back as generated. A user message wrapped in `<tool_response>` tags (which the template reads to
+/// find the last query) is data like any other text.
+pub const DATA_POLICY: crate::chat_data::DataPolicy = crate::chat_data::DataPolicy {
+    assistant: &[
+        "<think>",
+        "</think>",
+        "<tool_call>",
+        "</tool_call>",
+        "<ref>",
+        "</ref>",
+        "<box>",
+        "</box>",
+        "<quad>",
+        "</quad>",
+        "<point>",
+        "</point>",
+    ],
+    everywhere: &[],
+};
+
 impl ChatFormat for MiniCpmFormat {
     fn id(&self) -> &'static str {
         ENTRY.id
@@ -304,6 +325,19 @@ impl ChatFormat for MiniCpmFormat {
     /// A thinking prompt ends with `<think>` and not the closed empty block; the same rule as Qwen's.
     fn starts_in_reasoning(&self, prompt: &str) -> bool {
         prompt.trim_end_matches('\n').ends_with("<think>") && !prompt.ends_with("</think>\n\n")
+    }
+
+    /// Message data is encoded as text (`chat_data`): a request with no control-token spelling in it encodes as before.
+    fn encode_chat(
+        &self,
+        tok: &Tok,
+        messages: &Value,
+        kwargs: &Map<String, Value>,
+        max_bytes: usize,
+    ) -> Option<Result<(Vec<u32>, bool), ApiError>> {
+        Some(crate::chat_data::encode_template_chat(tok, &self.template, &DATA_POLICY, messages, kwargs, max_bytes, |t| {
+            self.starts_in_reasoning(t)
+        }))
     }
 
     fn tool_syntax(&self) -> ToolSyntax {
@@ -586,12 +620,10 @@ impl VideoIngress for MiniCpmFormat {
         }
         // the prompt: the template over the messages with each video part spelled the way it renders as `<|video_pad|>`
         let view = render_view(messages);
-        let rendered = self.render_bounded(&view, kwargs, render_limit).map_err(|e| match e {
-            TemplateError::Limit => crate::budget::too_large("rendered prompt byte limit exceeded"),
-            TemplateError::Raised(m) => ApiError::bad(m),
-            TemplateError::Render(m) => ApiError::bad(format!("chat template failed: {m}")),
-        })?;
-        let ids = tok.encode_bounded(&rendered.text, render_limit)?;
+        let (ids, starts_in_reasoning) =
+            crate::chat_data::encode_template_chat(tok, &self.template, &DATA_POLICY, &view, kwargs, render_limit, |t| {
+                self.starts_in_reasoning(t)
+            })?;
         // prepare and encode every picture, in template order
         struct Done {
             layout: FrameLayout,
@@ -701,7 +733,7 @@ impl VideoIngress for MiniCpmFormat {
                 gb_engine::ImageSpan { start, tokens, merged: (1, tokens), features, key: key.max(1) }
             })
             .collect();
-        Ok(Ingested { ids: out, starts_in_reasoning: rendered.starts_in_reasoning, images, prepared: Vec::new(), video: None })
+        Ok(Ingested { ids: out, starts_in_reasoning, images, prepared: Vec::new(), video: None })
     }
 }
 

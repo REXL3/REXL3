@@ -4,6 +4,19 @@
 //!
 //! The pool plane is f16 `[n_pages][64][128]`, paged with the KV cache's block table (page `table[slot][4 j / 256]`
 //! holds block `j` at `j % 64`). The raw-key ring is f16 `[slots][ring][128]`, indexed by position mod `ring`.
+//!
+//! Two position arrays reach the indexer and they are not the same number:
+//! - **cache index** (`positions`, the slot-relative token index): addresses the paged pool plane, the raw-key ring and the
+//!   per-row block count (`(position + 1) / 4`). `pool`, `ring_store`, `scores`, `topk` and `attend` read it, and they must,
+//!   because those launches index the KV cache itself.
+//! - **RoPE position** (`rope_pos`, the M-RoPE position attention rotates at): what `stage` turns the query heads by, so the
+//!   indexer's query and the main attention agree on relative distance. For a text-only sequence it equals the cache index
+//!   (delta 0, bit for bit); after an image the reference's M-RoPE T section lags the token count, so it is smaller.
+//!
+//! Pooled block keys are roped at their own block start's cache index (`pool_k`), so a query after an image agrees with the
+//! attention for blocks that lie before the image (their rope position is their cache index) and differs from it by the image's
+//! position compression for blocks that lie after it. Selection is a coarse top-512 proxy anyway and is exact (dense) up to
+//! [`SPARSE_FROM`]; the residual only matters past the dense range with an image in the context.
 #![allow(clippy::too_many_arguments)]
 
 use crate::attention::{AttnShape, BlockTable, PagedKv, BLOCK_TOKENS, HEAD_DIM, N_Q_HEADS};
@@ -32,7 +45,7 @@ fn need(b: &DevBuf, bytes: usize, what: &str) -> Result<(), CudaError> {
     Ok(())
 }
 
-mod ffi {
+pub(crate) mod ffi {
     use core::ffi::c_void;
     crate::launchers! {
         pub fn gb_qsa_stage(qk: *const c_void, qw: *const c_void, positions: *const c_void, q: *mut c_void,

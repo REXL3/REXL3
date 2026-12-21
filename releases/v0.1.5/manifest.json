@@ -1,0 +1,211 @@
+{
+  "engine": {
+    "artifacts": {
+      "rexl3-cluster-0.1.5-5b710c61-linux-aarch64-sm121": "a550a07e388cdd395e0a0d9e5eb63719b90d18cf510d23c5adae3a874bec1e5e",
+      "rexl3-install.sh": "4e507ea3aa637aad03a25cc889b868a6c9a80da14aad18fc108cdb5aab696747",
+      "rexl3-serve-0.1.5-5b710c61-linux-aarch64-sm121": "438ecd8692cec6884531afb6dcad00d0eb8a37810b3434ee687cad945bad2b5d"
+    },
+    "dev_commit": "5b710c61554ea4a65ba798a32e3405a12ce3a9c1",
+    "dev_tree": "cccd4ba24b6092b664f4a546b70c036dac1c2dd1",
+    "engine_release_tag": "engine-v0.1.5-5b710c61",
+    "source_archives": {
+      "rexl3-engine-source-0.1.5-5b710c61.tar.gz": {
+        "bytes": 14460183,
+        "sha256": "78e81b2165ef59b038e0505b099d177b422b8a57f7232ea6b4d9c2ab50f1d56f"
+      }
+    }
+  },
+  "evidence_assets": "dev-release",
+  "models": [
+    {
+      "approval_sha256": "98c771333c43faa16584617be1fe6a8eb14fb9bd3d8369224d40ade492fd710c",
+      "architectures": "Glm5NextForConditionalGeneration",
+      "context": "262,144 (single-node)",
+      "evidence": "glm53-flash-sage-2.25-v5-evidence.tar.gz",
+      "family": "glm-5.3",
+      "model": "glm-5.3-flash",
+      "pack_format": "EXL3 2.25 bpw; opt-in glm53-flash-2.48-dflash-single: EXL3 2.48 bpw + DFlash2 draft",
+      "prefix_cache": "on",
+      "runtime_id": "glm53-flash-sage-2.25",
+      "speculative_decoding": "MTP (auto); DFlash2 draft in glm53-flash-2.48-dflash-single",
+      "version": "v5",
+      "vision": "on (image)"
+    },
+    {
+      "approval_sha256": "b6f2d934d55f2babd76ad674d9b8508e5dd4e01a0144074fa035860bd63ad449",
+      "architectures": "Glm5NextForConditionalGeneration",
+      "context": "1,048,576 (two-node)",
+      "evidence": "glm53-flash-tp2-sage-2.25-v4-evidence.tar.gz",
+      "family": "glm-5.3",
+      "model": "glm-5.3-flash-tp2",
+      "pack_format": "EXL3 2.25 bpw",
+      "prefix_cache": "on",
+      "runtime_id": "glm53-flash-tp2-sage-2.25",
+      "speculative_decoding": "MTP (auto)",
+      "version": "v4",
+      "vision": "on (image)"
+    },
+    {
+      "approval_sha256": "b013f55682db3d4219eb54462714c0bcd7336d0025b7dca3fc6acaeac4d57790",
+      "architectures": "NemotronH_Omni_Reasoning_V3",
+      "context": "1,048,576 (single-node)",
+      "evidence": "nemotron35-super-vl-sage-3.85-v5-evidence.tar.gz",
+      "family": "nemotron-3.5",
+      "model": "nemotron-3.5-super-vl",
+      "pack_format": "EXL3 3.85 bpw",
+      "prefix_cache": "on",
+      "runtime_id": "nemotron35-super-vl-sage-3.85",
+      "speculative_decoding": "MTP (auto)",
+      "version": "v5",
+      "vision": "on (image)"
+    },
+    {
+      "approval_sha256": "08781ab4f67ae2952e4424ec52add30433de446f4c5a0b514578d4a695186624",
+      "architectures": "BailingMoeV3ForCausalLM",
+      "context": "262,144 (single-node)",
+      "evidence": "ling31-flash-1019-sage-1.51-v4-evidence.tar.gz",
+      "family": "ling-3.1",
+      "model": "ling-3.1-flash-1019",
+      "pack_format": "EXL3 1.51 bpw",
+      "prefix_cache": "on (disk-backed)",
+      "runtime_id": "ling31-flash-1019-sage-1.51",
+      "speculative_decoding": "MTP (mtp)",
+      "version": "v4",
+      "vision": "off (declared: text-only model)"
+    },
+    {
+      "approval_sha256": "7c0e148c4d5c2cb97afa0257a2698d10e12e2715b215d573a94d2cc62c28a222",
+      "architectures": "Qwen4ExpForConditionalGeneration",
+      "context": "262,144 (single-node)",
+      "evidence": "cyberfrost-3.8-sage-rexl3-3.35-v3-evidence.tar.gz",
+      "family": "qwen3.8",
+      "model": "cyber-frost-3.8",
+      "pack_format": "EXL3 3.35 bpw (+ DFlash2 4.00 bpw draft, opt-in profile)",
+      "prefix_cache": "on",
+      "runtime_id": "cyberfrost-3.8-sage-rexl3-3.35",
+      "speculative_decoding": "MTP (mtp); DFlash2 draft in cyberfrost-3.8-dflash-single-262k",
+      "version": "v3",
+      "vision": "off (declared: vision tower not built)"
+    },
+    {
+      "approval_sha256": "185d75df717554175fab1dc12f7633dfdc625a3dba06dd6da7e00bc6da91bc28",
+      "architectures": "Inkling2LoopForConditionalGeneration",
+      "context": "262,144 (single-node)",
+      "evidence": "inkling2-mini-sage-4.23-v2-evidence.tar.gz",
+      "family": "inkling-2",
+      "model": "inkling-2-mini",
+      "pack_format": "EXL3 4.23 bpw",
+      "prefix_cache": "on",
+      "runtime_id": "inkling2-mini-sage-4.23",
+      "speculative_decoding": "in-pack draft (auto)",
+      "version": "v2",
+      "vision": "on (image)"
+    },
+    {
+      "approval_sha256": "855e9f0fa210ab04deca1851c4c0dcf8184290a311194396570dd40c2c408a59",
+      "architectures": "Qwen4MoeForConditionalGeneration",
+      "context": "262,144 (single-node)",
+      "evidence": "qwen4-35b-a3b-sage-rexl3-5.89-v2-evidence.tar.gz",
+      "family": "qwen4",
+      "model": "qwen4-35b-a3b",
+      "pack_format": "EXL3 5.89 bpw (+ DFlash2 4.00 bpw draft, qwen4-35b-a3b-single-262k)",
+      "prefix_cache": "on",
+      "runtime_id": "qwen4-35b-a3b-sage-rexl3-5.89",
+      "speculative_decoding": "MTP (mtp, default); DFlash2 draft in qwen4-35b-a3b-single-262k",
+      "version": "v2",
+      "vision": "off (declared: vision tower not built)"
+    },
+    {
+      "approval_sha256": "bbe8b0f236457ec86a494437144dc26a901178634f242c9909bd335b1388fb64",
+      "architectures": "Qwen4ExpForConditionalGeneration",
+      "context": "262,144 (single-node)",
+      "evidence": "qwen38-flash-next-sage-rexl3-3.67-v6-evidence.tar.gz",
+      "family": "qwen3.8",
+      "model": "qwen3.8-flash-next",
+      "pack_format": "EXL3 3.67 bpw (+ DFlash2 4.00 bpw draft, default)",
+      "prefix_cache": "on",
+      "runtime_id": "qwen38-flash-next-sage-rexl3-3.67",
+      "speculative_decoding": "DFlash2 draft (auto, default); MTP in qwen38-flash-next-single-262k-mtp",
+      "version": "v6",
+      "vision": "off (declared: vision tower not built)"
+    },
+    {
+      "approval_sha256": "e19f62482a3d4d3dbe37e90bb6ae455685f18cb5b92d0cb6907b6166ce95cf2c",
+      "architectures": "MiniCPMV4_7ForConditionalGeneration",
+      "context": "262,144 (single-node)",
+      "evidence": "minicpmv47-35b-a3b-rexl3-sage-6.08-v4-evidence.tar.gz",
+      "family": "minicpm-v-4.7",
+      "model": "minicpm-v-4.7-35b-a3b",
+      "pack_format": "EXL3 6.08 bpw + DSpark 6.00 bpw",
+      "prefix_cache": "on",
+      "runtime_id": "minicpmv47-35b-a3b-rexl3-sage-6.08",
+      "speculative_decoding": "DSpark draft (auto)",
+      "version": "v4",
+      "vision": "on (image)"
+    },
+    {
+      "approval_sha256": "ba6708db9bec522590079b6504acb15a6aa04d4e8af46779307c51238c0d77e1",
+      "architectures": "Qwen3_5ForConditionalGeneration",
+      "context": "262,144 (single-node)",
+      "evidence": "qwen38-27b-dflash2-exl3-4.00-v7-evidence.tar.gz",
+      "family": "qwen3.8",
+      "model": "qwen3.8-27b",
+      "pack_format": "EXL3 4.00 bpw + DFlash2 4.00 bpw",
+      "prefix_cache": "on",
+      "runtime_id": "qwen38-27b-dflash2-exl3-4.00",
+      "speculative_decoding": "DFlash2 draft (auto)",
+      "version": "v7",
+      "vision": "on (image)"
+    },
+    {
+      "approval_sha256": "c3a21d48a8cc713b56d1307f9e0c38ce3ff0707039f6527ab2719e34e8d62145",
+      "architectures": "DeepseekV41ForCausalLM",
+      "context": "262,144 (single-node, dsv41-single-262k)",
+      "evidence": "dsv41-flash-1017-sage-1.55-v4-evidence.tar.gz",
+      "family": "deepseek-v4.1",
+      "model": "deepseek-v4.1-flash-1017",
+      "pack_format": "EXL3 1.55 bpw",
+      "prefix_cache": "on",
+      "runtime_id": "dsv41-flash-1017-sage-1.55",
+      "speculative_decoding": "MTP (auto)",
+      "version": "v4",
+      "vision": "off (declared in the recipe; see Known issues)"
+    },
+    {
+      "approval_sha256": "e381f76f05a85a1f9200ee5fc4df58049eca2089ea8faefcf6100acd41c9210c",
+      "architectures": "DeepseekV41ForCausalLM",
+      "context": "1,048,576 (two-node, dsv41-tp2-1m)",
+      "evidence": "dsv41-flash-1017-sage-rexl3-1.55-v4-evidence.tar.gz",
+      "family": "deepseek-v4.1",
+      "model": "deepseek-v4.1-flash-1017-tp2",
+      "pack_format": "EXL3 1.55 bpw",
+      "prefix_cache": "on",
+      "runtime_id": "dsv41-flash-1017-sage-rexl3-1.55",
+      "speculative_decoding": "MTP (auto)",
+      "version": "v4",
+      "vision": "off (declared in the recipe; see Known issues)"
+    },
+    {
+      "approval_sha256": "c82922b4330ab90bed904fb0b0802497d73dae4b39e5411e31fbf10d729a0f8e",
+      "architectures": "Glm5NextForConditionalGeneration",
+      "context": "524,288 (two-node)",
+      "evidence": "redsnow-5.3-flash-tp2-sage-4.91-v4-evidence.tar.gz",
+      "family": "glm-5.3",
+      "model": "red-snow-5.3-flash-tp2",
+      "pack_format": "EXL3 4.91 bpw",
+      "prefix_cache": "on (pool-page)",
+      "runtime_id": "redsnow-5.3-flash-tp2-sage-4.91",
+      "speculative_decoding": "MTP (auto)",
+      "version": "v4",
+      "vision": "on (image)"
+    }
+  ],
+  "notes": "releases/v0.1.5/NOTES.md",
+  "runtime_assets": {
+    "archive": "rexl3-runtimes-v0.1.5.tar.gz",
+    "bytes": 8160100,
+    "sha256": "ccc9ec4903f8a605b19aaebe5c47ddcdd1d54c6069f59335a7da824f0dd35916"
+  },
+  "schema": "rexl3.release-manifest.v1",
+  "version": "v0.1.5"
+}

@@ -1,0 +1,4 @@
+{
+  "architectures": ["NemoChonkForCausalLM"],
+  "model_type": "nemochonk"
+}

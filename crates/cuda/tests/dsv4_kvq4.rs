@@ -557,6 +557,247 @@ fn gpu_attn_matches_the_host() {
     assert!(cos > 0.98, "q4 output is not the fp16 output: cosine {cos}");
 }
 
+/// The split-KV decode arm: a row's bits must not depend on how many rows share the launch.
+///
+/// The arm cuts the key list across `blockIdx.z` with a count that is a pure function of `(key-list length, SM count)`,
+/// so `rows = 1`, `4` and `8` reduce through the same tree and the same request returns the same bits at any step
+/// width — which is what a speculative verify step (draft on) and a plain decode step (draft off) have to satisfy.
+/// A short key list (`n_split = 1`) must not move at all: the arm defers to the unsplit launch there.
+#[test]
+fn gpu_split_kv_attn_is_row_count_invariant_and_matches_the_unsplit_arm() {
+    if !device_available() {
+        eprintln!("not run: no device");
+        return;
+    }
+    let st = Stream::new().unwrap();
+    let hd = 512;
+    let heads = 64;
+    let window = 16usize;
+    // >= 1024 keys engages the multi-block ladder; 128 keys is below its first rung (one split).
+    for n_cmp in [4080usize, 1088, 112] {
+        let mut r = Rng(0xcccc_0000_0000_0042 ^ n_cmp as u64);
+        let cmp_rows = down(&latents(&mut r, n_cmp, hd, true));
+        let win_rows = down(&latents(&mut r, window, hd, true));
+        let q1 = down(&latents(&mut r, heads, hd, false));
+        let sink: Vec<f32> = (0..heads).map(|h| -0.5 - 0.01 * h as f32).collect();
+        let mut idx: Vec<i32> = (0..window as i32).collect();
+        idx.extend((0..n_cmp as i32).map(|j| window as i32 + j));
+        let len = idx.len();
+        let scale = 1.0 / (hd as f32).sqrt();
+        // the planes, rotated and q4-encoded exactly as `gpu_attn_matches_the_host` does
+        let cmp_q4 = DevBuf::zeroed(n_cmp * kvq4_row_bytes(hd)).unwrap();
+        let win_q4 = DevBuf::zeroed(window * kvq4_row_bytes(hd)).unwrap();
+        let cmp_src = up(&cmp_rows);
+        rot_dev(&cmp_src, n_cmp, hd, hd - ROPE_DIMS, hd, 1, &st).unwrap();
+        store_dev(&cmp_src, 0, &cmp_q4, n_cmp, 0, hd, ROPE_DIMS, 0, &st).unwrap();
+        let win_src = up(&win_rows);
+        rot_dev(&win_src, window, hd, hd - ROPE_DIMS, hd, 1, &st).unwrap();
+        store_dev(&win_src, 0, &win_q4, window, 0, hd, ROPE_DIMS, 0, &st).unwrap();
+        let sinkb = DevBuf::from_slice(&sink).unwrap();
+        // `rows` copies of one query and one index list: row i of a wider launch is the same request as row 0.
+        let idx_rows: Vec<i32> = {
+            let mut all = Vec::with_capacity(8 * len);
+            for _ in 0..8 {
+                all.extend_from_slice(&idx);
+            }
+            all
+        };
+        let run = |rows: usize, step: bool, iters: usize| -> (Vec<f32>, f64) {
+            let mut q = Vec::with_capacity(rows * heads * hd);
+            for _ in 0..rows {
+                q.extend_from_slice(&q1);
+            }
+            let qrot = up(&q);
+            rot_dev(&qrot, 1, rows * heads, hd - ROPE_DIMS, hd, 1, &st).unwrap();
+            // the index list is one row per sequence: `idx_stride` is `len`, so `rows` rows of it are mandatory
+            let idxb = DevBuf::from_slice(&idx_rows[..rows * len]).unwrap();
+            let out = DevBuf::zeroed(rows * heads * hd * 2).unwrap();
+            set_step_attn(step);
+            let call = || {
+                attn_dev(
+                    &qrot,
+                    &win_q4,
+                    &cmp_q4,
+                    window,
+                    &sinkb,
+                    &idxb,
+                    len,
+                    len,
+                    &out,
+                    rows,
+                    heads,
+                    hd,
+                    KvFmt::Q4,
+                    KvFmt::Q4,
+                    scale,
+                    &st,
+                )
+                .unwrap();
+            };
+            let mut us = 0.0;
+            if iters > 1 {
+                for _ in 0..20 {
+                    call();
+                }
+                st.sync().unwrap();
+                let t0 = std::time::Instant::now();
+                for _ in 0..iters {
+                    call();
+                }
+                st.sync().unwrap();
+                us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            } else {
+                call();
+                st.sync().unwrap();
+            }
+            let got = read16(&out);
+            set_step_attn(false);
+            (got, us)
+        };
+        let unsplit1 = run(1, false, 1).0;
+        let split1 = run(1, true, 1).0;
+        let split4 = run(4, true, 1).0;
+        let split8 = run(8, true, 1).0;
+        let unsplit8 = run(8, false, 1).0;
+        // (1) row-count invariance: every split row is the byte-for-byte image of the 1-row split row
+        for (name, got) in [("rows=4", &split4), ("rows=8", &split8)] {
+            assert_eq!(&got[..unsplit1.len()], &split1[..], "{name} split differs from the 1-row split");
+        }
+        if n_cmp < 256 {
+            // (3) one split is a no-op: the arm defers to the unsplit launch, so arming it cannot move a bit
+            assert_eq!(split1, unsplit1, "arming the arm at one split changed the output");
+            assert_eq!(split8, unsplit8, "rows=8 at one split differs from the unsplit launch");
+            continue;
+        }
+        // (2) multi-block: the merge equals the unsplit kernel up to the cross-split fp32 re-association
+        let mx = split8.iter().zip(&unsplit8).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        let top = unsplit8.iter().fold(0f32, |a, &v| a.max(v.abs()));
+        let same = split8.iter().zip(&unsplit8).filter(|(a, b)| a == b).count();
+        println!(
+            "[split-kv] len={len} max|d| {mx:e} of {top:e} ({:.2}% bit-identical)",
+            100.0 * same as f32 / split8.len() as f32
+        );
+        assert!(mx.is_finite(), "the split merge produced a non-finite value");
+        // f16 keeps 11 significand bits: four ulps of the largest magnitude in the plane
+        assert!(mx <= 4.0 * top / 2048.0, "split merge diverges by {mx:e} of {top:e}");
+        assert!(same * 2 >= split8.len(), "only {same} cells match the unsplit kernel bit for bit");
+        // the arm's reason to exist: the unsplit geometry leaves 2 CTAs on the device at rows=1
+        for rows in [1usize, 8] {
+            let (_, base) = run(rows, false, 100);
+            let (_, split) = run(rows, true, 100);
+            println!("[split-kv] len={len} rows={rows}: {base:.1} us -> {split:.1} us ({:.2}x)", base / split);
+        }
+    }
+}
+
+/// Speculative-verify causal row invariance: in serving, `idx_len = start_pos + rows` grows with the verify width
+/// while row `r` holds valid keys `0..=start_pos+r` and `-1` sentinels in `start_pos+r+1..start_pos+rows`. Row `0`
+/// of an 8-row verify step must match a 1-row serial decode step bit-for-bit at every position — including across
+/// the 256-key bucket boundaries (`256`, `512`, `768`, `1024`, `2048`) and mid-bucket steps (`319`, `568`, `640`)
+/// where a variable-width `ceil(nblk / n_split)` partition previously shifted split boundaries with `rows`.
+#[test]
+fn gpu_attn_split_kv_is_invariant_across_growing_causal_idx_len() {
+    if !device_available() {
+        eprintln!("not run: no device");
+        return;
+    }
+    let st = Stream::new().unwrap();
+    let hd = 512;
+    let heads = 64;
+    let max_keys = 2064usize;
+    let mut r = Rng(0xdddd_0000_0000_0754);
+    let win_rows = down(&latents(&mut r, max_keys, hd, true));
+    let q1 = down(&latents(&mut r, heads, hd, false));
+    let sink: Vec<f32> = (0..heads).map(|h| -0.5 - 0.01 * h as f32).collect();
+    let scale = 1.0 / (hd as f32).sqrt();
+
+    let win_q4 = DevBuf::zeroed(max_keys * kvq4_row_bytes(hd)).unwrap();
+    let win_src = up(&win_rows);
+    rot_dev(&win_src, max_keys, hd, hd - ROPE_DIMS, hd, 1, &st).unwrap();
+    store_dev(&win_src, 0, &win_q4, max_keys, 0, hd, ROPE_DIMS, 0, &st).unwrap();
+    let cmp_dummy = DevBuf::zeroed(kvq4_row_bytes(hd)).unwrap();
+    let sinkb = DevBuf::from_slice(&sink).unwrap();
+
+    let mut q8 = Vec::with_capacity(8 * heads * hd);
+    for _ in 0..8 {
+        q8.extend_from_slice(&q1);
+    }
+    let q1_dev = up(&q1);
+    rot_dev(&q1_dev, 1, heads, hd - ROPE_DIMS, hd, 1, &st).unwrap();
+    let q8_dev = up(&q8);
+    rot_dev(&q8_dev, 1, 8 * heads, hd - ROPE_DIMS, hd, 1, &st).unwrap();
+
+    for start_pos in [250usize, 255, 256, 319, 508, 511, 568, 636, 1020, 1023, 2044] {
+        // Serial decode (rows=1): idx_len = start_pos + 1
+        let len1 = start_pos + 1;
+        let idx1: Vec<i32> = (0..len1 as i32).collect();
+        let idxb1 = DevBuf::from_slice(&idx1).unwrap();
+        let out1 = DevBuf::zeroed(heads * hd * 2).unwrap();
+        set_step_attn(true);
+        attn_dev(
+            &q1_dev,
+            &win_q4,
+            &cmp_dummy,
+            max_keys,
+            &sinkb,
+            &idxb1,
+            len1,
+            len1,
+            &out1,
+            1,
+            heads,
+            hd,
+            KvFmt::Q4,
+            KvFmt::Q4,
+            scale,
+            &st,
+        )
+        .unwrap();
+        set_step_attn(false);
+        st.sync().unwrap();
+        let serial_bits: Vec<u16> = out1.to_vec().unwrap();
+
+        // Drafted verify (rows=8): idx_len = start_pos + 8, row r has valid keys 0..=start_pos+r and -1 in tail
+        let len8 = start_pos + 8;
+        let mut idx8 = vec![-1i32; 8 * len8];
+        for row in 0..8 {
+            for j in 0..=(start_pos + row) {
+                idx8[row * len8 + j] = j as i32;
+            }
+        }
+        let idxb8 = DevBuf::from_slice(&idx8).unwrap();
+        let out8 = DevBuf::zeroed(8 * heads * hd * 2).unwrap();
+        set_step_attn(true);
+        attn_dev(
+            &q8_dev,
+            &win_q4,
+            &cmp_dummy,
+            max_keys,
+            &sinkb,
+            &idxb8,
+            len8,
+            len8,
+            &out8,
+            8,
+            heads,
+            hd,
+            KvFmt::Q4,
+            KvFmt::Q4,
+            scale,
+            &st,
+        )
+        .unwrap();
+        set_step_attn(false);
+        st.sync().unwrap();
+        let verify_bits: Vec<u16> = out8.to_vec().unwrap();
+        assert_eq!(
+            &verify_bits[..heads * hd],
+            &serial_bits[..],
+            "start_pos={start_pos}: row 0 of rows=8 (idx_len={len8}) differs from rows=1 (idx_len={len1})"
+        );
+    }
+}
+
 /// The indexer's score kernel against its host twin.
 #[test]
 fn gpu_index_score_matches_the_host() {

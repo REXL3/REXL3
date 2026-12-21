@@ -20,12 +20,16 @@ pub const MIN_PREFILL_CHUNK: usize = 128;
 /// `kda::window_chunked`'s chunk grid (16-row parallel recurrence): prefill chunks snap to it so a prefix cut never splits
 /// a chunk, which is also the prefix cache's `cut_align`.
 pub const PREFILL_ALIGN: usize = 16;
-/// FrostMoE K chunks of the decode MoE at hidden 4096 (32 x 128 blocks; 8 and 16 are the valid counts, 8 stages 4 blocks/chunk).
-pub const MOE_KC: usize = 8;
+/// FrostMoE K chunks of the decode MoE for a hidden width: the first of `8, 5, 4` that divides the `hidden / 128` blocks
+/// (`(H / 128) % KC == 0` is the kernel's requirement), else 1. H = 4096 (32 blocks) takes 8, bit-identical to Ling-3.1.
+/// H = 2560 (20 blocks, the Ling-3.2 width) takes 5. KC 4 also fits the 48 KiB staged-token check in `ling_fmoe.cu` (33,280 B at
+/// KC 5, 41,472 B at KC 4), so the choice is the order here, not the budget.
+pub fn moe_kc(hidden: usize) -> usize {
+    let blocks = hidden / 128;
+    [8, 5, 4].into_iter().find(|&kc| blocks > 0 && blocks % kc == 0).unwrap_or(1)
+}
 /// Top-k depth of the decode/verify head's candidates (the most a request may ask for).
 pub const MAX_CANDIDATES: usize = 64;
-/// The trunk `lm_head`'s EXL3 width (`mod.rs` groups it at 6.0 bits).
-pub const LM_HEAD_BITS: usize = 6;
 /// Committed trunk hidden rows kept per slot for MTP drafting (a device ring per slot).
 pub const CAP_TAPS: usize = 8192;
 /// Rows of one `kda::Record` kept per KDA layer for decode/verify windows. A window runs at most `MAX_ROWS` rows (the
@@ -64,27 +68,33 @@ pub fn exl3_workspace_bytes(cfg: &BailingConfig, rows: usize) -> usize {
     let ch = cfg.kda.channels();
     let m = &cfg.mla;
     let ffn = &cfg.ffn;
-    let shapes: [(usize, usize, usize); 10] = [
+    // the MLA query: a LoRA pair (`q_a` [h -> rank], `q_b` [rank -> heads x qk]) or one direct `q_proj` [h -> heads x qk]
+    let q_shapes: Vec<(usize, usize, usize)> = match m.q_lora_rank {
+        Some(r) => vec![(h, r, 5), (r, m.q_out(), 4)],
+        None => vec![(h, m.q_out(), 5)],
+    };
+    let mut shapes: Vec<(usize, usize, usize)> = vec![
         (h, 3 * ch, 4),
         (h, ch, 4),
         (ch, h, 5),
-        (h, m.q_lora_rank, 5),
-        (m.q_lora_rank, m.heads * m.qk_head_dim(), 4),
         (h, m.kv_a_group_n(), 5),
         (m.heads * m.v_head_dim, h, 5),
         (h, ffn.dense_intermediate, 4),
         (ffn.dense_intermediate, h, 4),
-        (h, cfg.vocab, LM_HEAD_BITS),
+        // the pack's own head width (`lm_head.bits`), never a constant
+        (h, cfg.vocab, cfg.lm_head_bits),
     ];
+    shapes.extend(q_shapes);
     let lin = shapes.into_iter().map(|(k, n, bits)| linear_workspace_bytes(rows, k, n, bits)).max().unwrap_or(0);
     // the fused KDA f/g pair and qkv+f+g triple rotate the input once per projection into their own buffers (three xf
-    // at most), and the fused MLA q_a/kv_a pair adds the two split-partial buffers of its split-K plan
-    let fused = gb_cuda::ling_kda_proj_fused::workspace_bytes(rows, h).max(gb_cuda::ling_kda_proj_fused::pair_workspace_bytes(
-        rows,
-        h,
-        m.q_lora_rank,
-        m.kv_a_group_n(),
-    ));
+    // at most); the fused MLA q_a/kv_a pair (LoRA only) adds the two split-partial buffers of its split-K plan
+    let mut fused = gb_cuda::ling_kda_proj_fused::workspace_bytes(rows, h);
+    // the KDA f/g pair (`fused_decode_pair`) splits K on a narrow channel width too (Ling-3.2-Air: 4096 channels plan SK = 4);
+    // its split partials are the pair's workspace, and a decode window must fit them
+    fused = fused.max(gb_cuda::ling_kda_proj_fused::pair_workspace_bytes(rows, h, ch, ch));
+    if let Some(r) = m.q_lora_rank {
+        fused = fused.max(gb_cuda::ling_kda_proj_fused::pair_workspace_bytes(rows, h, r, m.kv_a_group_n()));
+    }
     lin.max(fused)
 }
 
@@ -96,7 +106,8 @@ pub fn exl3_prefill_workspace_bytes(cfg: &BailingConfig, rows: usize) -> usize {
     let ch = cfg.kda.channels();
     let m = &cfg.mla;
     let ffn = &cfg.ffn;
-    let ks = [h, ch, m.q_lora_rank, m.heads * m.v_head_dim, ffn.dense_intermediate];
+    // the widest input of a trunk linear: hidden (KDA, direct q_proj, kv_a, dense), the LoRA rank, or the MLA value width
+    let ks = [h, ch, m.q_lora_rank.unwrap_or(h), m.heads * m.v_head_dim, ffn.dense_intermediate];
     ks.into_iter().map(|k| gb_cuda::glm_p2::workspace_bytes(rows, k)).max().unwrap_or(0)
 }
 
@@ -224,7 +235,7 @@ impl AllocPlan {
             sc(
                 "mla_acts",
                 r * 2
-                    * (m.q_lora_rank as u64
+                    * (m.q_lora_rank.unwrap_or(0) as u64
                         + heads * m.qk_head_dim() as u64
                         + m.kv_a_group_n() as u64
                         + 2 * heads * m.kv_lora_rank as u64
@@ -236,7 +247,10 @@ impl AllocPlan {
             sc("dense_mlp", 3 * r * (ffn.dense_intermediate as u64).max(h) * 2),
             // Ling's router is fp32; the shared gate and MoE output are bf16.
             sc("moe_acts", r * e as u64 * 4 + r * 2 + r * h * 2),
-            sc("moe_window_workspace", fmoe::workspace_bytes(WINDOW_ROWS, topk, cfg.hidden, ffn.moe_intermediate, MOE_KC) as u64),
+            sc(
+                "moe_window_workspace",
+                fmoe::workspace_bytes(WINDOW_ROWS, topk, cfg.hidden, ffn.moe_intermediate, moe_kc(cfg.hidden)) as u64,
+            ),
             sc("moe_prefill_workspace", fmoe::prefill_workspace_bytes(chunk, topk, e, cfg.hidden, ffn.moe_intermediate) as u64),
             sc("logits", rw * cfg.vocab as u64 * 2),
             sc(
@@ -254,10 +268,14 @@ impl AllocPlan {
             sc("mla_split_workspace", gb_cuda::ling_mla_attn::SPLIT_WS_BYTES as u64),
             // e_next and the two single-row registers.
             sc("mtp_acts", r * h * 2 + 2 * h * 2),
+            // the VL variant's per-call rope rows: a cos and a sin row of 32 pairs per chunk row, f32 (`rope.rs`; the rows
+            // are rebuilt for every call, so they scale with the chunk and never with the pool)
+            sc("rope_rows", if cfg.mrope_section.is_some() { r * (mla_gated::ROPE_DIM / 2) as u64 * 4 * 2 } else { 0 }),
         ]
     }
 
-    /// What the backend allocates after the plan that the memory profile does not count.
+    /// What the backend allocates after the plan that the memory profile does not count. A flat pack's position tables scale with
+    /// the pool (`[max_context][32]`, cos and sin); a VL pack has none (its rows are per call, see [`scratch_items`]).
     pub fn post_alloc_items(cfg: &BailingConfig, slots: usize, kv_blocks: usize, mtp: bool, embed_in_place: bool) -> Vec<Item> {
         let h = cfg.hidden as u64;
         let ch = cfg.kda.channels() as u64;
@@ -267,7 +285,7 @@ impl AllocPlan {
         let moe_layers = cfg.moe_layers().len() as u64 + u64::from(cfg.has_mtp());
         let mut v = vec![
             sc("embedding_table", if embed_in_place { 0 } else { cfg.vocab as u64 * h * 2 }),
-            sc("rope_tables", tokens * (mla_gated::ROPE_DIM / 2) as u64 * 4 * 2),
+            sc("rope_tables", if cfg.mrope_section.is_some() { 0 } else { tokens * (mla_gated::ROPE_DIM / 2) as u64 * 4 * 2 }),
             sc("block_table", ((slots.max(1) * kv_blocks.max(1)) as u64 * 4).max(4)),
             sc("kda_dummies", 2 * 128 * h * 2 + 2 * ch * 128 * 2),
             sc("expert_tables", moe_layers * (9 * nex * 8 + nex * 3 * 4)),
@@ -275,8 +293,9 @@ impl AllocPlan {
         if mtp {
             let strips: u64 = draft_head_strips(cfg).iter().map(|&(lo, hi)| (hi - lo) as u64).sum();
             let cols = strips * 128;
-            let head = (h / 16) * strips * 64 * LM_HEAD_BITS as u64 * 4 + h * 2 + cols * 2;
-            let ws = linear_workspace_bytes(1, cfg.hidden, cols as usize, LM_HEAD_BITS) as u64;
+            let bits = cfg.lm_head_bits;
+            let head = (h / 16) * strips * 64 * bits as u64 * 4 + h * 2 + cols * 2;
+            let ws = linear_workspace_bytes(1, cfg.hidden, cols as usize, bits) as u64;
             v.extend([sc("mtp_tap_rings", slots as u64 * CAP_TAPS as u64 * h * 2), sc("mtp_draft_head", head + cols * 2 + ws)]);
         }
         v
@@ -371,6 +390,65 @@ mod tests {
         assert_eq!(AllocPlan::prefill_ws_bytes(&cfg, 2048), crate::families::bailing_moe_v3::model::prefill_ws_bytes(&cfg, 2048));
     }
 
+    /// Bug 2 (the decode window's `CUDA error 1`): Ling-3.2-Air's KDA f/g pair splits K (4096 channels, SK = 4), so its split
+    /// partials are part of the decode workspace. The Ling-3.1 workspace is unchanged (its pair needs no more than the triple).
+    #[test]
+    fn the_decode_workspace_holds_the_kda_pair_split_partials() {
+        let vl = BailingConfig::from_json(
+            &serde_json::from_str(include_str!("../../../../../testdata/ling32_air/config.json")).unwrap(),
+        )
+        .unwrap();
+        let ch = vl.kda.channels();
+        let pair = gb_cuda::ling_kda_proj_fused::pair_workspace_bytes(WINDOW_ROWS, vl.hidden, ch, ch);
+        // the sizes come from the CUDA kernels' planners; the no-CUDA stub reports 0 everywhere, so the comparison runs on CUDA builds
+        if pair > 0 {
+            assert!(
+                pair > gb_cuda::ling_kda_proj_fused::workspace_bytes(WINDOW_ROWS, vl.hidden),
+                "the split partials add to the pair"
+            );
+        }
+        assert!(AllocPlan::exl3_ws_bytes(&vl, WINDOW_ROWS) >= pair);
+        // `origin/main`'s Ling-3.1 figure, exactly: main sized the decode workspace as
+        // `lin.max(fused)` with `lin` the widest trunk linear (the `lm_head`, 9,699,328 B) and `fused` only the KDA f/g triple's
+        // rotation buffers plus the *LoRA* MLA q_a/kv_a pair's split partials -- there was no distinct KDA f/g pair term. The
+        // head adds one, so the assertion computes main's number here and requires equality: the new term must add 0 bytes to
+        // Ling-3.1 (its pair partials fit inside the triple's workspace). Comparing against the triple alone (1,572,864 B) would
+        // be wrong: `lin` is the max, not `fused`.
+        let flat = real();
+        let fch = flat.kda.channels();
+        let h = flat.hidden;
+        let m = &flat.mla;
+        let ffn = &flat.ffn;
+        let rank = m.q_lora_rank.expect("a LoRA MLA pack");
+        let main_shapes: [(usize, usize, usize); 10] = [
+            (h, 3 * fch, 4),
+            (h, fch, 4),
+            (fch, h, 5),
+            (h, rank, 5),
+            (rank, m.q_out(), 4),
+            (h, m.kv_a_group_n(), 5),
+            (m.heads * m.v_head_dim, h, 5),
+            (h, ffn.dense_intermediate, 4),
+            (ffn.dense_intermediate, h, 4),
+            (h, flat.vocab, 6),
+        ];
+        let main_lin =
+            main_shapes.into_iter().map(|(k, n, bits)| linear_workspace_bytes(WINDOW_ROWS, k, n, bits)).max().unwrap_or(0);
+        let main_fused = gb_cuda::ling_kda_proj_fused::workspace_bytes(WINDOW_ROWS, h)
+            .max(gb_cuda::ling_kda_proj_fused::pair_workspace_bytes(WINDOW_ROWS, h, rank, m.kv_a_group_n()));
+        let main_ws = main_lin.max(main_fused);
+        assert_eq!(
+            AllocPlan::exl3_ws_bytes(&flat, WINDOW_ROWS),
+            main_ws,
+            "the Ling-3.1 decode workspace is main's (the KDA f/g pair term adds 0 bytes)"
+        );
+        assert!(
+            AllocPlan::exl3_ws_bytes(&flat, WINDOW_ROWS)
+                >= gb_cuda::ling_kda_proj_fused::pair_workspace_bytes(WINDOW_ROWS, h, fch, fch),
+            "the pair's split partials fit the shipped workspace"
+        );
+    }
+
     #[test]
     fn the_after_plan_items_by_hand() {
         let cfg = real();
@@ -386,6 +464,24 @@ mod tests {
         let head = get(&v, "mtp_draft_head").unwrap();
         assert!(head >= 256 * 555 * 64 * 6 * 4, "{head}");
         assert!(get(&AllocPlan::post_alloc_items(&cfg, 1, 129, false, true), "mtp_draft_head").is_none());
+    }
+
+    #[test]
+    fn the_vl_rope_rows_are_chunk_sized_and_the_vl_pack_builds_no_position_table() {
+        let vl = BailingConfig::from_json(
+            &serde_json::from_str(include_str!("../../../../../testdata/ling32_air/config.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(vl.mrope_section.is_some(), "the Ling-3.2 testdata is a VL pack");
+        let get = |v: &[Item], n: &str| v.iter().find(|i| i.name == n).unwrap().bytes;
+        // the row tables scale with the chunk (2 tables of 32 f32 per row) and are not priced per pool token
+        assert_eq!(get(&AllocPlan::scratch_items(&vl, 2048), "rope_rows"), 2048 * 32 * 4 * 2);
+        assert_eq!(get(&AllocPlan::post_alloc_items(&vl, 1, 129, false, true), "rope_tables"), 0);
+        assert_eq!(get(&AllocPlan::post_alloc_items(&vl, 1, 4096, false, true), "rope_tables"), 0, "no page scaling either");
+        // the flat pack keeps its position tables (per pool token) and has no row tables
+        let flat = real();
+        assert_eq!(get(&AllocPlan::scratch_items(&flat, 2048), "rope_rows"), 0);
+        assert_eq!(get(&AllocPlan::post_alloc_items(&flat, 1, 129, false, true), "rope_tables"), 129 * 256 * 32 * 4 * 2);
     }
 
     #[test]

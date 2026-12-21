@@ -27,6 +27,9 @@
 //! - a linear whose dimensions are not multiples of [`BLOCK`] is stored, with that reason; a source dtype other than
 //!   BF16, F16 or F32 is unassigned with its dtype named.
 //!
+//! A `model_type` with a family rule set is inventoried by that set instead (`deepseek_v41`: [`crate::deepseek_v41::inventory`]),
+//! which also records each block-scaled source linear in `block_scaled`.
+//!
 //! Grouping by name is a claim, not a proof: the capture hooks every linear's actual input and refuses a group whose members
 //! did not read the same activation.
 
@@ -123,6 +126,19 @@ fn logical_shape(shape: &[usize], format: &str) -> Vec<usize> {
     }
 }
 
+/// A linear whose source weight is block-scaled with UE8M0 scales (`<weight>` codes beside `<scale>`), decoded by
+/// `source::block_scaled`: `format` is `fp4_e2m1_ue8m0` or `fp8_e4m3_ue8m0`, `rows x cols` the logical weight and
+/// `block` the rows and columns each scale covers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockSource {
+    pub weight: String,
+    pub scale: String,
+    pub format: String,
+    pub rows: usize,
+    pub cols: usize,
+    pub block: (usize, usize),
+}
+
 /// A linear's stored rows and the rows it is padded to.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Padding {
@@ -151,6 +167,9 @@ pub struct Inventory {
     /// the unit lists the padded rows.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub padded: BTreeMap<String, Padding>,
+    /// Linears whose weight is a block-scaled source (`fp4_e2m1_ue8m0`, `fp8_e4m3_ue8m0`), by linear key.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub block_scaled: BTreeMap<String, BlockSource>,
     pub stored: Vec<Kept>,
     pub unassigned: Vec<Kept>,
     pub tensors: usize,
@@ -165,7 +184,7 @@ impl Inventory {
 }
 
 /// The path segments of `name`, compared numerically where both are numbers: `layers.10` after `layers.9`.
-fn natural(a: &str, b: &str) -> std::cmp::Ordering {
+pub(crate) fn natural(a: &str, b: &str) -> std::cmp::Ordering {
     let (mut x, mut y) = (a.split('.'), b.split('.'));
     loop {
         match (x.next(), y.next()) {
@@ -186,7 +205,7 @@ fn natural(a: &str, b: &str) -> std::cmp::Ordering {
 }
 
 /// The first of `keys` a config section holds as a number (top level, then `text_config`, `llm_config`, `language_config`).
-fn config_count(config: &Value, keys: &[&str]) -> Option<u64> {
+pub(crate) fn config_count(config: &Value, keys: &[&str]) -> Option<u64> {
     let sections = [Some(config), config.get("text_config"), config.get("llm_config"), config.get("language_config")];
     keys.iter().find_map(|k| sections.iter().flatten().find_map(|s| s.get(*k).and_then(Value::as_u64)))
 }
@@ -296,6 +315,14 @@ pub fn inventory(dir: &Path) -> Result<Inventory, String> {
         .unwrap_or("unknown")
         .to_string();
     let architecture = config.get("architectures").and_then(|a| a.get(0)).and_then(Value::as_str).map(str::to_string);
+    if model_type == crate::deepseek_v41::MODEL_TYPE {
+        let rows: Vec<crate::deepseek_v41::inventory::Row> = src
+            .names()
+            .map(|n| (n.clone(), src.dtype(n).unwrap_or("").to_string(), src.shape(n).unwrap_or(&[]).to_vec()))
+            .collect();
+        let source_bytes = src.names().filter_map(|n| src.bytes(n)).sum();
+        return crate::deepseek_v41::inventory::inventory(&config, architecture, &rows, source_bytes);
+    }
     let mut names: Vec<String> = src.names().cloned().collect();
     names.sort_by(|a, b| natural(a, b));
     let mut b = Builder {
@@ -509,6 +536,7 @@ pub fn inventory(dir: &Path) -> Result<Inventory, String> {
         units: b.units.into_iter().map(|(_, u)| u).collect(),
         sources: b.sources,
         padded,
+        block_scaled: BTreeMap::new(),
         stored: b.stored,
         unassigned: b.unassigned,
         tensors: names.len(),

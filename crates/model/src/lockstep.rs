@@ -309,6 +309,7 @@ fn error_kind(e: &ModelError) -> u8 {
         ModelError::NotBuilt(_) => 5,
         ModelError::Busy(_) => 6,
         ModelError::StateLost(_) => 7,
+        ModelError::Numeric(_) => 8,
     }
 }
 
@@ -321,6 +322,7 @@ fn kind_name(k: u8) -> &'static str {
         5 => "not-built",
         6 => "busy",
         7 => "state-lost",
+        8 => "numeric",
         _ => "unknown",
     }
 }

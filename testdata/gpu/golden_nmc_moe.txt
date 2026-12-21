@@ -1,0 +1,9 @@
+shape 0 bits 4 4 rows 1 y 516422a18c17cec2
+shape 0 bits 4 4 rows 4 y 450faaff3818a473
+shape 0 bits 4 4 rows 33 y 5069fd098b064ed0
+shape 1 bits 5 4 rows 1 y eaf1fe1442faaac6
+shape 1 bits 5 4 rows 4 y d1b7335bd2b0bf3a
+shape 1 bits 5 4 rows 33 y ac8cd9aa5012eb94
+shape 2 bits 4 5 rows 1 y 5eb2c7fbf9064323
+shape 2 bits 4 5 rows 4 y 3f855068bde3839f
+shape 2 bits 4 5 rows 33 y 2f468d08a41d11a7

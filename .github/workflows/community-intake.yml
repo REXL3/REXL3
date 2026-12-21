@@ -52,8 +52,9 @@ jobs:
           set -uo pipefail
           umask 022
           labels="$(mktemp)"
-          python3 -B -E -s base/tools/community_intake.py --labels-out "$labels"
-          status=$?
+          # The step shell runs with -e, so the status is captured with || and the labels output is written either way.
+          status=0
+          python3 -B -E -s base/tools/community_intake.py --labels-out "$labels" || status=$?
           echo "labels=$(tr '\n' ' ' < "$labels")" >> "$GITHUB_OUTPUT"
           exit $status
   labels:

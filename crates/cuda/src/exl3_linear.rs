@@ -8,6 +8,12 @@
 //!   cublasLt GEMM on one pinned algorithm (no split-K, no workspace). ROW INVARIANT for every m >= 1: a row's output bits
 //!   do not depend on m, on the row's index in the call or on the other rows. Its bits differ from the decode path's.
 //!   The target model's prefill uses it for prompts above [`MAX_DECODE_ROWS`] tokens.
+//! * [`Exl3Weights::forward_prefill_pinned_fp8`], the same four steps with W_q and the rotated input quantized to E4M3 and
+//!   the GEMM on `cublasLt`'s FP8 tensor cores: 1.5x to 2.3x on the GEMM and about half the weight-buffer traffic on the
+//!   unpack, at E4M3's own rounding (cosine 0.9993, relative L2 3.6% against the fp16 path). Row invariant for every
+//!   m >= 1 (the GEMM problem is padded to a fixed minimum row width so every call takes one cuBLASLt kernel family), on
+//!   a device [`prefill_fp8_ok`] accepts. It is opt-in: callers choose it explicitly, and
+//!   [`Exl3Weights::forward_prefill_pinned_any`] always keeps the fp16 path's bits.
 //! * [`Exl3Weights::forward_prefill`], the same steps on `cublasGemmEx`, whose kernel pick depends on m (below 17 rows
 //!   it switches to split-K and CUDA-core kernels). Not row invariant. Kept for the draft and the vision encoder.
 //!
@@ -39,6 +45,10 @@ impl Dtype {
 
 /// Most rows the decode path takes in one call.
 pub const MAX_DECODE_ROWS: usize = 128;
+
+/// Largest `k` the E4M3 prefill arm takes: it stages one rotated row in shared memory (`kQuantMaxK` in
+/// `csrc/exl3_linear.cu`), so a wider layer keeps the fp16 pinned path.
+pub const MAX_FP8_K: usize = 23000;
 
 /// The geometry of one EXL3 group, without the group: `k`, `n`, the integer bit width and the codebook. What a caller that fills a group's
 /// bytes itself (the expert page cache) keeps per projection instead of the pack's `Group`.
@@ -163,6 +173,7 @@ mod ffi {
         pub fn gb_exl3_prefill_pin_for(k: i32, n: i32, tile: *mut u32, stages: *mut u32, custom: *mut u32) -> i32;
         pub fn gb_exl3_plan(k: i32, n: i32, sk: *mut i32, wk: *mut i32) -> i32;
         pub fn gb_pdl_set_mask(mask: i32) -> i32;
+        pub fn gb_exl3_set_fused_rot_in(mode: i32) -> i32;
         pub fn gb_exl3_prefill_pin_check(m: i32, k: i32, n: i32) -> i32;
         pub fn gb_exl3_prefill_scratch_bytes(m: i32, k: i32, n: i32) -> usize;
         pub fn gb_exl3_prefill_gemm(
@@ -182,6 +193,49 @@ mod ffi {
             y_dtype: i32,
             m: i32,
             n: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        #[allow(clippy::too_many_arguments)]
+        pub fn gb_exl3_rotate_out_q(
+            c: *const c_void,
+            svh: *const c_void,
+            bias: *const c_void,
+            q: *mut c_void,
+            m: i32,
+            n: i32,
+            sk: i32,
+            cos: *const f32,
+            sin: *const f32,
+            table_stride: i32,
+            pos0: i32,
+            pos_step: i32,
+            do_rot: i32,
+            row_pos: *const i32,
+            stream: *mut c_void,
+        ) -> i32;
+        #[allow(clippy::too_many_arguments)]
+        pub fn gb_exl3_prefill_pinned_fp8_qrope(
+            x: *const c_void,
+            x_dtype: i32,
+            trellis: *const c_void,
+            suh: *const c_void,
+            svh: *const c_void,
+            bias: *const c_void,
+            y: *mut c_void,
+            m: i32,
+            k: i32,
+            n: i32,
+            k2: i32,
+            codebook: i32,
+            scratch: *mut c_void,
+            scratch_bytes: usize,
+            cos: *const f32,
+            sin: *const f32,
+            table_stride: i32,
+            pos0: i32,
+            pos_step: i32,
+            do_rot: i32,
+            row_pos: *const i32,
             stream: *mut c_void,
         ) -> i32;
         #[allow(clippy::too_many_arguments)]
@@ -220,6 +274,30 @@ mod ffi {
             scratch_bytes: usize,
             stream: *mut c_void,
         ) -> i32;
+        /// The same four steps with W_q and the rotated input in E4M3 and the GEMM on cublasLt's FP8 tensor cores.
+        #[allow(clippy::too_many_arguments)]
+        pub fn gb_exl3_prefill_pinned_fp8(
+            x: *const c_void,
+            x_dtype: i32,
+            trellis: *const c_void,
+            suh: *const c_void,
+            svh: *const c_void,
+            bias: *const c_void,
+            y: *mut c_void,
+            y_dtype: i32,
+            m: i32,
+            k: i32,
+            n: i32,
+            k2: i32,
+            codebook: i32,
+            scratch: *mut c_void,
+            scratch_bytes: usize,
+            stream: *mut c_void,
+        ) -> i32;
+        pub fn gb_exl3_prefill_fp8_ok() -> i32;
+        pub fn gb_exl3_prefill_fp8_min_rows() -> i32;
+        pub fn gb_exl3_prefill_fp8_scratch_bytes(m: i32, k: i32, n: i32) -> usize;
+        pub fn gb_exl3_prefill_fp8_c_bf16() -> i32;
         #[allow(clippy::too_many_arguments)]
         pub fn gb_exl3_prefill(
             x: *const c_void,
@@ -303,9 +381,10 @@ pub fn prefill_algo67_available() -> bool {
     false
 }
 
-/// Test hook: which kernel families the GLM decode path launches with the programmatic-dependent-launch attribute (`csrc/pdl.cuh`): bit 1
-/// the EXL3 chain (`rot_in`, the linear kernel, `rot_out`), bit 2 mHC, bit 4 the routed MoE chain; 7 all, 0 none (the default; the
-/// environment variable `REXL3_GLM_PDL` sets it at start). The bits do not depend on it; only the speed.
+/// Test hook: which kernel families the decode path launches with the programmatic-dependent-launch attribute (`csrc/pdl.cuh`): bit 1
+/// the EXL3 chain (`rot_in`, the linear kernel, `rot_out`), bit 2 mHC, bit 4 the routed MoE chain, bit 8 the DeepSeek-V4.1 chain
+/// (`dsv4_moe_group.cu`, `fp8_linear.cu`); 15 all, 0 none (the default; the environment variable `REXL3_GLM_PDL` sets it at start).
+/// The bits do not depend on it; only the speed.
 #[doc(hidden)]
 pub fn set_pdl_mask(mask: i32) -> Result<(), CudaError> {
     #[cfg(not(gb_no_cuda))]
@@ -319,10 +398,36 @@ pub fn set_pdl_mask(mask: i32) -> Result<(), CudaError> {
     }
 }
 
+/// The bit of [`set_pdl_mask`] for each kernel family. `PDL_ALL` is every family, and the mask is `0..=PDL_ALL`.
+#[doc(hidden)]
+pub mod pdl_bits {
+    pub const EXL3: i32 = 1;
+    pub const MHC: i32 = 2;
+    pub const MOE: i32 = 4;
+    pub const DSV4: i32 = 8;
+    pub const ALL: i32 = 15;
+}
+
 /// [`set_pdl_mask`] with every family (`true`) or none.
 #[doc(hidden)]
 pub fn set_pdl(on: bool) -> Result<(), CudaError> {
-    set_pdl_mask(if on { 7 } else { 0 })
+    set_pdl_mask(if on { pdl_bits::ALL } else { 0 })
+}
+
+/// Test/debug hook for inline `rot_in` fusion inside the one-pass decode `linear_kernel`:
+/// `0` = auto (default), `< 0` = force unfused (separate `rot_in_kernel`), `> 0` = force fused
+/// for any mathematically legal 1..=16-row launch. Returns the previous mode.
+#[doc(hidden)]
+pub fn set_fused_rot_in_mode(mode: i32) -> i32 {
+    #[cfg(not(gb_no_cuda))]
+    unsafe {
+        ffi::gb_exl3_set_fused_rot_in(mode)
+    }
+    #[cfg(gb_no_cuda)]
+    {
+        let _ = mode;
+        0
+    }
 }
 
 /// The decode path's plan of a `k` x `n` layer: `(K splits, warps a block)`. It is the shape's alone, so a layer keeps one reduction
@@ -371,6 +476,23 @@ pub fn prefill_pin_check(m: usize, k: usize, n: usize) -> Result<(), CudaError> 
     }
 }
 
+/// Whether one pinned prefill call moves fewer bytes than the decode kernel tiled over `m` rows of a `k` x `n` layer at
+/// `k2` bits: the rule [`Exl3Weights::pinned_prefill_is_cheaper`] applies, since either path is exact.
+///
+/// The decode path reads the whole trellis once per [`MAX_DECODE_ROWS`]-row tile, so it moves `ceil(m / 128)` times the
+/// packed weights; the pinned path reads them once but writes `W_q` as fp16, stages the rotated input and writes and
+/// re-reads the fp32 GEMM result. Below the crossover the tile-per-128 loop is genuinely cheaper — a skinny `k`, a very
+/// wide `n` and a short slice make the fp32 `c` plane dominate — which is why this is priced rather than assumed. On a
+/// GB10 at 4 bits the measured crossover is ~512 rows for the shared expert's `(5120, 2304)` and for `(8192, 5120)`, and
+/// ~4096 for the `(1280, 32768)` `wq_b`; this model picks the faster measured arm in each case.
+pub fn pinned_prefill_is_cheaper(m: usize, k: usize, n: usize, k2: usize) -> bool {
+    let (k, n, r) = (k as u64, n as u64, m as u64);
+    let trellis = k * n * k2 as u64 / 8;
+    let decode = r.div_ceil(MAX_DECODE_ROWS as u64) * trellis + r * n * 2;
+    let pinned = trellis + k * n * 2 + 2 * r * n * 4 + 2 * r * k * 2;
+    pinned * 100 < decode * 85
+}
+
 /// Bytes of scratch for the prefill path with `m` rows of a K x N layer.
 pub fn prefill_scratch_bytes(m: usize, k: usize, n: usize) -> usize {
     #[cfg(not(gb_no_cuda))]
@@ -381,6 +503,129 @@ pub fn prefill_scratch_bytes(m: usize, k: usize, n: usize) -> usize {
     {
         let _ = (m, k, n);
         0
+    }
+}
+
+/// Bytes of scratch for the E4M3 prefill path with `m` rows of a K x N layer: the same four steps with W_q and the
+/// rotated input quantized to E4M3, the GEMM result stored as bf16 rather than fp32 ([`prefill_fp8_c_bf16`]), and the
+/// GEMM problem padded to a fixed minimum row width for row invariance (`xq` and `c` are sized for the padded rows).
+/// This is not always smaller than [`prefill_scratch_bytes`] (at large `m` the extra `xq`, padded `c` and row scales
+/// can outweigh the halved weight buffer), so a caller taking the FP8 arm sizes its scratch with this function.
+pub fn prefill_fp8_scratch_bytes(m: usize, k: usize, n: usize) -> usize {
+    #[cfg(not(gb_no_cuda))]
+    unsafe {
+        ffi::gb_exl3_prefill_fp8_scratch_bytes(m as i32, k as i32, n as i32)
+    }
+    #[cfg(gb_no_cuda)]
+    {
+        let _ = (m, k, n);
+        0
+    }
+}
+
+/// Whether the E4M3 prefill arm stores its GEMM result as bf16 on this device (2 bytes an element instead of 4).
+/// `cublasLt` still accumulates in fp32 (`CUBLAS_COMPUTE_32F`) and rounds only the stored element, and bf16 has fp32's
+/// exponent range, so the epilogue reads the same values out of half the bytes. Probed once per device; a device whose
+/// `cublasLt` refuses the bf16 form keeps the fp32 intermediate (and [`prefill_fp8_scratch_bytes`] prices it).
+pub fn prefill_fp8_c_bf16() -> bool {
+    #[cfg(not(gb_no_cuda))]
+    {
+        static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *OK.get_or_init(|| unsafe { ffi::gb_exl3_prefill_fp8_c_bf16() != 0 })
+    }
+    #[cfg(gb_no_cuda)]
+    {
+        false
+    }
+}
+
+/// Whether this GPU's `cublasLt` takes an `E4M3 x E4M3 -> fp32` GEMM with a workspace-free algorithm (`sm_120` /
+/// `sm_121` and later). Probed once per device: a device that refuses keeps the fp16 pinned prefill.
+pub fn prefill_fp8_ok() -> bool {
+    #[cfg(not(gb_no_cuda))]
+    {
+        static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *OK.get_or_init(|| unsafe { ffi::gb_exl3_prefill_fp8_ok() != 0 })
+    }
+    #[cfg(gb_no_cuda)]
+    {
+        false
+    }
+}
+
+/// The rope tables and position map of the fused Q epilogue
+/// ([`Exl3Weights::forward_prefill_pinned_fp8_qrope`], `csrc/exl3_linear.cu`'s `rot_out_q_rope_f16_kernel`): the same
+/// arguments the query RoPE rotation takes, so the folded epilogue reproduces it bit for bit.
+pub struct QRopeEpilogue<'a> {
+    /// `cos` table, `[*, table_stride]` fp32 (the caller's RoPE tables).
+    pub cos: &'a DevBuf,
+    /// `sin` table, same layout.
+    pub sin: &'a DevBuf,
+    /// The tables' lane count: the 64-wide rope's pair count, 32.
+    pub table_stride: usize,
+    /// The position of row 0 (`MlaSeq::start_pos`).
+    pub pos0: usize,
+    /// What a row adds to the position (1 for a prefill chunk's rows).
+    pub pos_step: i32,
+    /// The `q4_cache` flag: whether the query carries the 64-point Hadamard blocks (`q_rope_rot_f16`'s `do_rot`).
+    pub do_rot: bool,
+    /// One position a row (when a batch's rows are not one stride of positions); the 32-bit ints of `m` rows.
+    pub row_pos: Option<&'a DevBuf>,
+}
+
+/// [`Exl3Weights::forward_prefill_pinned_fp8_qrope`]'s epilogue over a caller-owned fp32 GEMM output: `q [m, n]` fp16 is
+/// `rot_out(c)` followed by the query RoPE rotation, in one launch and one pass over `q`.
+pub fn rotate_out_q(
+    c: &DevBuf,
+    svh: &DevBuf,
+    bias: Option<&DevBuf>,
+    q: &mut DevBuf,
+    m: usize,
+    n: usize,
+    rope: &QRopeEpilogue<'_>,
+    st: &Stream,
+) -> Result<(), CudaError> {
+    if m == 0 || n == 0 || n % 512 != 0 || c.bytes() < m * n * 4 || q.bytes() < m * n * 2 {
+        return Err(INVALID);
+    }
+    #[cfg(not(gb_no_cuda))]
+    unsafe {
+        CudaError::check(ffi::gb_exl3_rotate_out_q(
+            c.ptr(),
+            svh.ptr(),
+            bias.map_or(core::ptr::null(), |b| b.ptr()),
+            q.ptr(),
+            m as i32,
+            n as i32,
+            1,
+            rope.cos.ptr() as *const f32,
+            rope.sin.ptr() as *const f32,
+            rope.table_stride as i32,
+            rope.pos0 as i32,
+            rope.pos_step,
+            i32::from(rope.do_rot),
+            rope.row_pos.map_or(core::ptr::null(), |b| b.ptr() as *const i32),
+            st.raw(),
+        ))
+    }
+    #[cfg(gb_no_cuda)]
+    {
+        let _ = (c, svh, bias, q, rope, st, m, n);
+        Err(CudaError(-1))
+    }
+}
+
+/// Rows from which the E4M3 prefill arm was first measured cheaper than the fp16 pinned GEMM. Kept as a test/tuning
+/// threshold; the FP8 arm itself is row invariant at every m >= 1 and a caller (the model's Tiled prefill) may take it
+/// at any row count.
+pub fn prefill_fp8_min_rows() -> usize {
+    #[cfg(not(gb_no_cuda))]
+    unsafe {
+        ffi::gb_exl3_prefill_fp8_min_rows() as usize
+    }
+    #[cfg(gb_no_cuda)]
+    {
+        512
     }
 }
 
@@ -621,7 +866,8 @@ impl Exl3Weights {
     }
 
     /// [`Self::from_parts`] from a group's *numbers* rather than the group: what an expert page cache needs, because a slot is filled from
-    /// the pack's bytes and no `Group` travels with it. The shape checks are the same.
+    /// the pack's bytes and no `Group` travels with it. The shape checks are the same. Whole-bit widths only — a
+    /// half-integer width has no `bits` to state it, so a slot spells its `k2` out through [`Self::from_dims_k2`].
     pub fn from_dims(d: Exl3Dims, trellis: DevBuf, suh: DevBuf, svh: DevBuf, bias: Option<DevBuf>) -> Result<Self, CudaError> {
         let (k, n, bits) = (d.k, d.n, d.bits);
         let k2 = 2 * bits;
@@ -634,6 +880,37 @@ impl Exl3Weights {
             }
         }
         Ok(Self { trellis, suh, svh, bias, k, n, bits, k2, codebook: d.codebook })
+    }
+
+    /// [`Self::from_dims`] for a stored width that may be odd: `k2` is twice the bits (`3` = 1.5, `5` = 2.5, `7` = 3.5)
+    /// and is kept exact rather than halved, so a slot's views are the size the pack's trellis actually is. `from_dims`
+    /// cannot express those widths (its `bits` is a whole number), which is why this entry point exists.
+    pub fn from_dims_k2(
+        k: usize,
+        n: usize,
+        k2: usize,
+        codebook: Codebook,
+        trellis: DevBuf,
+        suh: DevBuf,
+        svh: DevBuf,
+        bias: Option<DevBuf>,
+    ) -> Result<Self, CudaError> {
+        if k == 0
+            || n == 0
+            || k2 < 2
+            || k2 > 16
+            || trellis.bytes() != (k / 16) * (n / 16) * 16 * k2
+            || suh.bytes() != k * 2
+            || svh.bytes() != n * 2
+        {
+            return Err(INVALID);
+        }
+        if let Some(b) = &bias {
+            if b.bytes() != n * 2 {
+                return Err(INVALID);
+            }
+        }
+        Ok(Self { trellis, suh, svh, bias, k, n, bits: k2 / 2, k2, codebook })
     }
 
     /// The buffers in a fixed order (trellis, suh, svh, bias), named, for comparing two loads of the same pack.
@@ -999,6 +1276,127 @@ impl Exl3Weights {
         }
     }
 
+    /// The E4M3 prefill arm with separate input and output dtypes: the same four steps and bits as
+    /// [`Exl3Weights::forward_prefill_pinned_fp8`], for a caller whose input and output dtypes differ (the Engram `wkv`
+    /// feeds BF16 rows and reads the fp16 output its gate kernel consumes), and the implementation `forward_prefill_pinned_fp8`
+    /// delegates to.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_prefill_pinned_fp8_io(
+        &self,
+        x: &DevBuf,
+        y: &mut DevBuf,
+        m: usize,
+        x_dtype: Dtype,
+        y_dtype: Dtype,
+        scratch: &mut DevBuf,
+        st: &Stream,
+    ) -> Result<(), CudaError> {
+        self.check_io(x, y, m, x_dtype, y_dtype)?;
+        if scratch.bytes() < prefill_fp8_scratch_bytes(m, self.k, self.n) {
+            return Err(INVALID);
+        }
+        #[cfg(not(gb_no_cuda))]
+        unsafe {
+            CudaError::check(ffi::gb_exl3_prefill_pinned_fp8(
+                x.ptr(),
+                x_dtype as i32,
+                self.trellis.ptr(),
+                self.suh.ptr(),
+                self.svh.ptr(),
+                self.bias_ptr(),
+                y.ptr(),
+                y_dtype as i32,
+                m as i32,
+                self.k as i32,
+                self.n as i32,
+                self.k2 as i32,
+                codebook_code(self.codebook),
+                scratch.ptr(),
+                scratch.bytes(),
+                st.raw(),
+            ))
+        }
+        #[cfg(gb_no_cuda)]
+        {
+            let _ = (scratch, st);
+            Err(CudaError(-1))
+        }
+    }
+
+    /// The E4M3 prefill arm: `y [m, n] = layer(x [m, k])` with W_q and the rotated input quantized to E4M3 and the GEMM on
+    /// `cublasLt`'s FP8 tensor cores (see `csrc/exl3_linear.cu`). Row invariant for every `m >= 1`; same rotations and
+    /// `x`/`y` contract as [`Exl3Weights::forward_prefill_pinned`], except that its numerics are the FP8 ones (measured
+    /// against the fp16 pinned path, cosine `0.9994` and relative L2 `3.6%` on every DSV4.1 prefill shape at 1,024 to
+    /// 4,096 rows, which is E4M3's own rounding floor) and its `scratch` is sized by [`prefill_fp8_scratch_bytes`], not
+    /// [`Exl3Weights::prefill_scratch_bytes`]. It is opt-in on a device [`prefill_fp8_ok`] reports (`sm_120` / `sm_121`);
+    /// [`Exl3Weights::forward_prefill_pinned_any`] never takes it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_prefill_pinned_fp8(
+        &self,
+        x: &DevBuf,
+        y: &mut DevBuf,
+        m: usize,
+        dtype: Dtype,
+        scratch: &mut DevBuf,
+        st: &Stream,
+    ) -> Result<(), CudaError> {
+        self.forward_prefill_pinned_fp8_io(x, y, m, dtype, dtype, scratch, st)
+    }
+
+    /// The Q projection's prefill arm with the query's second transform folded into the epilogue: `q [m, n]` is the fp16
+    /// query after `rot_out` **and** the query RoPE rotation (`csrc/exl3_linear.cu`'s `rot_out_q_rope_f16_kernel`), so the
+    /// `[m, n]` intermediate the unfused pair wrote and read back (268 MB each way at 4,096 rows of a 32,768-wide query,
+    /// 40 layers) never hits DRAM. Same four steps as [`Exl3Weights::forward_prefill_pinned_fp8`] and the same bits as
+    /// `forward_prefill_pinned_fp8` followed by query RoPE rotation; `n` must be a multiple of 512 (a query head)
+    /// and [`QRopeEpilogue::table_stride`] 32.
+    pub fn forward_prefill_pinned_fp8_qrope(
+        &self,
+        x: &DevBuf,
+        q: &mut DevBuf,
+        m: usize,
+        dtype: Dtype,
+        scratch: &mut DevBuf,
+        rope: &QRopeEpilogue<'_>,
+        st: &Stream,
+    ) -> Result<(), CudaError> {
+        self.check_io(x, q, m, dtype, dtype)?;
+        if q.bytes() < m * self.n * 2 || scratch.bytes() < prefill_fp8_scratch_bytes(m, self.k, self.n) {
+            return Err(INVALID);
+        }
+        #[cfg(not(gb_no_cuda))]
+        unsafe {
+            CudaError::check(ffi::gb_exl3_prefill_pinned_fp8_qrope(
+                x.ptr(),
+                dtype as i32,
+                self.trellis.ptr(),
+                self.suh.ptr(),
+                self.svh.ptr(),
+                self.bias_ptr(),
+                q.ptr(),
+                m as i32,
+                self.k as i32,
+                self.n as i32,
+                self.k2 as i32,
+                codebook_code(self.codebook),
+                scratch.ptr(),
+                scratch.bytes(),
+                rope.cos.ptr() as *const f32,
+                rope.sin.ptr() as *const f32,
+                rope.table_stride as i32,
+                rope.pos0 as i32,
+                rope.pos_step,
+                i32::from(rope.do_rot),
+                rope.row_pos.map_or(core::ptr::null(), |b| b.ptr() as *const i32),
+                st.raw(),
+            ))
+        }
+        #[cfg(gb_no_cuda)]
+        {
+            let _ = (rope, scratch, st);
+            Err(CudaError(-1))
+        }
+    }
+
     /// Pinned prefill for any stored width: the integer pinned prefill when `k2` is even, the half-integer parts
     /// path (unpack + `gb_exl3_prefill_pinned_with_w`) when odd. Same contract as
     /// [`Exl3Weights::forward_prefill_pinned`]; `scratch` needs [`Exl3Weights::prefill_scratch_bytes`] either way.
@@ -1178,6 +1576,12 @@ impl Exl3Weights {
             let _ = (scratch, st);
             Err(CudaError(-1))
         }
+    }
+
+    /// Whether one pinned prefill call moves fewer bytes than the decode kernel tiled over `m` rows: the rule the dense
+    /// path uses to pick between them, since either is exact. See [`pinned_prefill_is_cheaper`].
+    pub fn pinned_prefill_is_cheaper(&self, m: usize) -> bool {
+        pinned_prefill_is_cheaper(m, self.k, self.n, self.k2)
     }
 
     /// Prefill path for any m >= 1 on the pinned cublasLt algorithm: reconstruct W_q, rotate x, GEMM (fp16 inputs, fp32
@@ -1545,6 +1949,25 @@ mod tests {
     use gb_exl3::f16::f16_to_f64;
     use gb_exl3::{codebook, forward, unpack, Bits};
     use std::path::PathBuf;
+
+    /// The prefill dispatch model against the crossovers a GB10 measured at 4 bits (`m6_exl3_prefill_bench`): the shipped
+    /// 16K prompt's chunk at 4,096 rows must take the pinned path on all four DeepSeek-V4.1 projections, a verify window
+    /// must stay on the decode kernel, and the two shapes whose crossover sits mid-range must be split as measured.
+    #[test]
+    fn the_prefill_dispatch_matches_the_measured_crossovers() {
+        let shapes = [(5120usize, 2304usize), (2304, 5120), (1280, 32768), (8192, 5120)];
+        for (k, n) in shapes {
+            assert!(pinned_prefill_is_cheaper(4096, k, n, 8), "({k}, {n}) at 4096 rows must take the pinned prefill");
+            assert!(!pinned_prefill_is_cheaper(256, k, n, 8), "({k}, {n}) at 256 rows must keep the decode kernel");
+        }
+        // measured 1.51x / 1.20x / 1.68x at 1,024 rows, and 0.84x on `wq_b`: the model splits them the same way
+        for (k, n) in [(5120usize, 2304usize), (2304, 5120), (8192, 5120)] {
+            assert!(pinned_prefill_is_cheaper(1024, k, n, 8), "({k}, {n}) at 1024 rows is pinned");
+        }
+        assert!(!pinned_prefill_is_cheaper(1024, 1280, 32768, 8), "wq_b at 1024 rows stays on the decode kernel");
+        // and the decode path never gets an arm it cannot run: a half-integer width is `forward_chunked`'s alone
+        assert!(pinned_prefill_is_cheaper(4096, 5120, 2304, 7));
+    }
 
     // ---------------------------------------------------------------- helpers
 

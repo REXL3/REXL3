@@ -9,7 +9,7 @@
 //! The same walk places every leaf: it opens the regions (see `plan::RegionKind`) and gives each tensor its offset, 256-byte
 //! aligned, in the order of the walk; the routed experts of a layer are laid out as a bank (`ExpertBank`).
 
-use super::config::{BailingConfig, KdaConfig};
+use super::config::{BailingConfig, KdaConfig, VisionConfig};
 use super::inventory::{GroupInfo, PackInventory, TensorInfo};
 use super::plan::{Region, RegionKind};
 use super::weights::*;
@@ -267,14 +267,21 @@ impl<'a> Binder<'a> {
 
     fn mla(&mut self, l: &str, region: RegionId, cat: Category) -> MlaWeights {
         let (h, m) = (self.cfg.hidden, &self.cfg.mla);
-        let (heads, q_rank, kv_rank) = (m.heads, m.q_lora_rank, m.kv_lora_rank);
+        let (heads, kv_rank) = (m.heads, m.kv_lora_rank);
         let (qk, nope, v) = (m.qk_head_dim(), m.qk_nope_head_dim, m.v_head_dim);
         let a = format!("{l}attention.");
         use PlainDtype::*;
+        // the query: a LoRA pair when `q_lora_rank` is set, else one direct `q_proj` `[hidden -> heads x qk_head_dim]`
+        let q = match m.q_lora_rank {
+            Some(q_rank) => MlaQProj::Lora {
+                q_a_proj: self.group(&format!("{a}q_a_proj"), h, q_rank, Some(region), cat),
+                q_a_layernorm: self.plain_x(&format!("{a}q_a_layernorm.weight"), Bf16, &[q_rank], Xform::Bf16ToF32, region, cat),
+                q_b_proj: self.group(&format!("{a}q_b_proj"), q_rank, heads * qk, Some(region), cat),
+            },
+            None => MlaQProj::Direct { q_proj: self.group(&format!("{a}q_proj"), h, heads * qk, Some(region), cat) },
+        };
         MlaWeights {
-            q_a_proj: self.group(&format!("{a}q_a_proj"), h, q_rank, Some(region), cat),
-            q_a_layernorm: self.plain_x(&format!("{a}q_a_layernorm.weight"), Bf16, &[q_rank], Xform::Bf16ToF32, region, cat),
-            q_b_proj: self.group(&format!("{a}q_b_proj"), q_rank, heads * qk, Some(region), cat),
+            q,
             kv_a_proj_with_mqa: self.group(&format!("{a}kv_a_proj_with_mqa"), h, m.kv_a_group_n(), Some(region), cat),
             // kv_a_layernorm.weight stays BF16 on the GPU: kv_prep_kernel<T> reads norm_w as T (bf16), not f32.
             kv_a_layernorm: self.plain(&format!("{a}kv_a_layernorm.weight"), Bf16, &[kv_rank], region, cat),
@@ -288,6 +295,63 @@ impl<'a> Binder<'a> {
             ),
             g_proj: self.plain(&format!("{a}g_proj.weight"), Bf16, &[heads, h], region, cat),
             dense: self.group(&format!("{a}dense"), heads * v, h, Some(region), cat),
+        }
+    }
+
+    /// The vision tower and the projector (VL checkpoints): 329 `model.visual.*` tensors and the 4 `linear_proj.*` tensors, all
+    /// plain bf16 as stored. Names and shapes are the checkpoint's (depth x 12 block tensors, the patch Conv3d, the learned grid,
+    /// the merger norm, and the two projector Linears).
+    ///
+    /// They get NO device destination (`Dst::NONE`, like the embedding sidecar): the device tower is built from a second read of
+    /// the pack's shards (`vision_serve::load_tower` -> `vision_device::DeviceTower`), so placing them in a region would upload
+    /// about 828 MiB of bf16 into a device region nothing ever reads, for the life of the process and under `--no-vision` too.
+    fn vision_tower(&mut self, v: &VisionConfig) -> VisionWeights {
+        let cat = Category::Vision;
+        let (d, mlp, text) = (v.hidden, v.intermediate, self.cfg.hidden);
+        let p = "model.visual.";
+        let t = |s: &mut Self, name: &str, shape: &[usize]| s.claim_plain(name, PlainDtype::Bf16, shape, cat);
+        let patch_weight = t(
+            self,
+            &format!("{p}patch_embed.proj.weight"),
+            &[d, v.in_channels, v.temporal_patch_size, v.patch_size, v.patch_size],
+        );
+        let patch_bias = t(self, &format!("{p}patch_embed.proj.bias"), &[d]);
+        let pos_embed = t(self, &format!("{p}pos_embed.weight"), &[v.num_position_embeddings, d]);
+        let mut blocks = Vec::with_capacity(v.depth);
+        for i in 0..v.depth {
+            let b = format!("{p}blocks.{i}.");
+            blocks.push(VisionBlock {
+                norm1_weight: t(self, &format!("{b}norm1.weight"), &[d]),
+                norm1_bias: t(self, &format!("{b}norm1.bias"), &[d]),
+                norm2_weight: t(self, &format!("{b}norm2.weight"), &[d]),
+                norm2_bias: t(self, &format!("{b}norm2.bias"), &[d]),
+                qkv_weight: t(self, &format!("{b}attn.qkv.weight"), &[3 * d, d]),
+                qkv_bias: t(self, &format!("{b}attn.qkv.bias"), &[3 * d]),
+                proj_weight: t(self, &format!("{b}attn.proj.weight"), &[d, d]),
+                proj_bias: t(self, &format!("{b}attn.proj.bias"), &[d]),
+                fc1_weight: t(self, &format!("{b}mlp.linear_fc1.weight"), &[mlp, d]),
+                fc1_bias: t(self, &format!("{b}mlp.linear_fc1.bias"), &[mlp]),
+                fc2_weight: t(self, &format!("{b}mlp.linear_fc2.weight"), &[d, mlp]),
+                fc2_bias: t(self, &format!("{b}mlp.linear_fc2.bias"), &[d]),
+            });
+        }
+        let merger_norm_weight = t(self, &format!("{p}merger.norm.weight"), &[d]);
+        let merger_norm_bias = t(self, &format!("{p}merger.norm.bias"), &[d]);
+        let proj0_weight = t(self, "linear_proj.0.weight", &[text, v.merged_width()]);
+        let proj0_bias = t(self, "linear_proj.0.bias", &[text]);
+        let proj2_weight = t(self, "linear_proj.2.weight", &[text, text]);
+        let proj2_bias = t(self, "linear_proj.2.bias", &[text]);
+        VisionWeights {
+            patch_weight,
+            patch_bias,
+            pos_embed,
+            blocks,
+            merger_norm_weight,
+            merger_norm_bias,
+            proj0_weight,
+            proj0_bias,
+            proj2_weight,
+            proj2_bias,
         }
     }
 
@@ -503,6 +567,13 @@ impl BailingWeights {
         let final_norm =
             b.plain_x("model.norm.weight", PlainDtype::Bf16, &[cfg.hidden], Xform::Bf16ToF32, global, Category::Other);
         let lm_head = b.group("lm_head", cfg.hidden, cfg.vocab, Some(global), Category::Head);
+        // the head's width is the pack's own (6 for Ling-3.1, 8 for Ling-3.2): any whole width the EXL3 kernels take
+        if lm_head.bits.twice() % 2 != 0 || !(2..=16).contains(&lm_head.bits.twice()) {
+            b.problems.push(Problem::Unsupported {
+                prefix: "lm_head".into(),
+                why: format!("the head is {} bits; only whole widths from 1 to 8 are loadable", lm_head.bits.as_f64()),
+            });
+        }
 
         let mut layers = Vec::with_capacity(cfg.layers.len());
         for (i, spec) in cfg.layers.iter().enumerate() {
@@ -526,6 +597,15 @@ impl BailingWeights {
         }
 
         // fail closed: whatever no slot claimed is an error
+        let vision = match &cfg.vision {
+            Some(v) => {
+                // The tower's tensors get no device region (see `vision_tower`): the region is declared at zero bytes, so a pack
+                // with a tower allocates nothing for it and `--no-vision` pays nothing at all.
+                let _ = b.region(RegionKind::Vision);
+                Some(b.vision_tower(v))
+            }
+            None => None,
+        };
         for name in inv.plain.keys().filter(|n| !b.used_plain.contains(n.as_str())) {
             b.problems.push(Problem::Unexpected { name: name.clone(), group: false });
         }
@@ -543,6 +623,6 @@ impl BailingWeights {
                 r.bytes = align_up(r.bytes);
             }
         }
-        Ok(BailingWeights { files: inv.files.clone(), regions, embed_tokens, final_norm, lm_head, layers, mtp })
+        Ok(BailingWeights { files: inv.files.clone(), regions, embed_tokens, final_norm, lm_head, layers, mtp, vision })
     }
 }

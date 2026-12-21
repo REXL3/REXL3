@@ -24,6 +24,8 @@ pub enum RegionKind {
     Trunk(usize),
     /// A MoE layer's routed experts.
     Experts(usize),
+    /// The vision tower and the projector (plain bf16, VL checkpoints only).
+    Vision,
 }
 
 impl std::fmt::Display for RegionKind {
@@ -33,6 +35,7 @@ impl std::fmt::Display for RegionKind {
             RegionKind::Global => write!(f, "global"),
             RegionKind::Trunk(l) => write!(f, "layer{l}"),
             RegionKind::Experts(l) => write!(f, "experts{l}"),
+            RegionKind::Vision => write!(f, "vision"),
         }
     }
 }

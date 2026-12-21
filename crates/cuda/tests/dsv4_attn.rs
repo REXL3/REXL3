@@ -815,6 +815,56 @@ fn reworked_woa_matches_classic_bit_for_bit_on_real_shapes() {
     }
 }
 
+/// The prefill path (`rows >= 256`, the `woa_cp_mma_bk32_kernel` grid) must stay bit-identical to the classic scalar
+/// reference **and** independent of the launch's row count: the N-fastest grid only reorders CTAs, so a row's output
+/// cannot depend on which row tile it landed in or on how many rows the chunk carried.
+#[test]
+fn prefill_woa_grid_is_bit_identical_to_classic_and_row_count_invariant() {
+    if !device_available() {
+        eprintln!("not run: no device");
+        return;
+    }
+    let st = Stream::new().unwrap();
+    let cfg = Dsv4Config::v41();
+    let (ol, oin, groups) = (cfg.o_lora, cfg.o_in_per_group(), cfg.o_groups);
+    let hd = groups * oin;
+    let mut rng = Rng(0x00C0_FFEE_1234_5678);
+    let (w, s) = pack_fp8(groups * ol, oin, &rng.vec(groups * ol * oin, -0.5, 0.5));
+    let wd = DevBuf::from_slice(&w).unwrap();
+    let sd = DevBuf::from_slice(&s).unwrap();
+    const MAX_ROWS: usize = 1024;
+    // One fixed activation block, sliced per shape, so the only thing that varies between shapes is the row count.
+    let x16_all: Vec<u16> = rng.vec(MAX_ROWS * hd, -1.0, 1.0).iter().map(|&v| gb_exl3::f16::f64_to_f16(v as f64)).collect();
+    let per_row = groups * ol;
+    let mut small: Option<Vec<u16>> = None;
+    // 256 is the `rows >= 256` gate; 384 leaves a partial trailing row tile; 512 and 1024 are the shapes the grid
+    // change targets.
+    for rows in [256usize, 384, 512, 1024] {
+        let od = DevBuf::from_slice(&x16_all[..rows * hd]).unwrap();
+        let mut classic = DevBuf::zeroed(rows * groups * ol * 2).unwrap();
+        let mut fast = DevBuf::zeroed(rows * groups * ol * 2).unwrap();
+        MlaDsv4::woa_grouped_ab(&od, &wd, &sd, &mut classic, rows, groups, ol, oin, Dtype::F16, true, &st).unwrap();
+        MlaDsv4::woa_grouped_ab(&od, &wd, &sd, &mut fast, rows, groups, ol, oin, Dtype::F16, false, &st).unwrap();
+        st.sync().unwrap();
+        let a: Vec<u16> = classic.to_vec().unwrap();
+        let b: Vec<u16> = fast.to_vec().unwrap();
+        assert_eq!(a, b, "prefill woa grid differs from the classic reference on rows={rows}");
+        // The first rows of a wider launch are the same rows with the same inputs: the N-fastest grid's wave
+        // composition cannot move a bit.
+        if let Some(prev) = &small {
+            assert_eq!(
+                &b[..prev.len()],
+                &prev[..],
+                "rows 0..{} changed when the chunk grew to rows={rows}",
+                prev.len() / per_row
+            );
+        }
+        if rows == 256 {
+            small = Some(b);
+        }
+    }
+}
+
 // ------------------------------------------------------------------------------------------------ 3. top-k
 
 #[test]
@@ -2390,5 +2440,927 @@ fn gpu_prefill_selection_is_a_property_of_the_row_not_the_chunk() {
                 );
             }
         }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// GPU: the Q projection's fused epilogue (`rot_out` + `q_rope_rot_f16`, `csrc/exl3_linear.cu`'s
+// `rot_out_q_rope_f16_kernel`) against the two-launch chain it replaces, **bit for bit**, plus the `ms` each chain takes.
+//
+// The unfused chain is what a prefill ran: `forward_prefill_pinned_fp8` (rotate_in, quantize the rotated input to E4M3,
+// unpack the trellis to E4M3, the `cublasLt` FP8 GEMM, `rot_out` into the fp16 query) and then `gb_dsv4_q_rope_rot_f16`
+// over that query in place. The fused one is the same four steps with the rotation folded into the epilogue, so the
+// `[rows, heads * 512]` query is written once instead of written, read back and rewritten.
+//
+// Gates: `max|Delta| == 0` over every element at every row count and both `do_rot` values, a fused `m = 1` run per sampled
+// row equal to that row of the fused `m` run (row invariance: no bit depends on how many rows are in the call), and the
+// `ms` of both chains. Without a device each test prints `not run: no device` and returns.
+mod gpu_qrope_fused_epilogue {
+    use super::Rng;
+    use gb_cuda::dsv4_attn::q_rope_rot_f16_routed;
+    use gb_cuda::exl3_linear::{self, Dtype, Exl3Weights, QRopeEpilogue};
+    use gb_cuda::rt::DevBuf;
+    use gb_cuda::{device_available, Stream};
+    use gb_exl3::checkpoint::Group;
+    use gb_exl3::f16::{f16_to_f64, f64_to_f16};
+    use gb_exl3::{Bits, Codebook};
+
+    fn setup_landed() {
+        gb_cuda::rt::device_sync().expect("device sync");
+    }
+
+    /// A synthetic group at `k2` bits: random trellis words (`mul1` codebook), fp16 in/out scales and a bias.
+    fn synth(k: usize, n: usize, k2: usize, seed: u64, st: &Stream) -> Exl3Weights {
+        let _ = st;
+        let mut r = Rng(seed);
+        let words = k * n * k2 / 32;
+        let trellis: Vec<i16> = (0..words).map(|_| r.next_u64() as i16).collect();
+        let suh: Vec<u16> = (0..k).map(|_| f64_to_f16(r.uniform(0.2, 0.3) as f64)).collect();
+        let svh: Vec<u16> = (0..n).map(|_| f64_to_f16(r.uniform(0.2, 0.3) as f64)).collect();
+        let bias: Vec<u16> = (0..n).map(|_| f64_to_f16(r.uniform(0.1, 0.2) as f64)).collect();
+        let g = Group {
+            prefix: String::new(),
+            bits: Bits::from_twice(k2 as u8).expect("bits"),
+            codebook: Codebook::Mul1,
+            k,
+            n,
+            in_scales: "suh",
+            out_scales: "svh",
+            bias: true,
+            files: vec![],
+            bytes: 0,
+        };
+        let w = Exl3Weights::from_parts(
+            &g,
+            DevBuf::from_slice(&trellis).expect("trellis"),
+            DevBuf::from_slice(&suh).expect("suh"),
+            DevBuf::from_slice(&svh).expect("svh"),
+            Some(DevBuf::from_slice(&bias).expect("bias")),
+        )
+        .expect("from_parts");
+        setup_landed();
+        w
+    }
+
+    /// The rope pair tables `q_rope_rot_f16` reads: `[positions, 32]` fp32, angles a fraction of a turn about the position.
+    fn rope_tables(positions: usize) -> (Vec<f32>, Vec<f32>) {
+        let mut cos = vec![0f32; positions * 32];
+        let mut sin = vec![0f32; positions * 32];
+        for p in 0..positions {
+            for i in 0..32 {
+                let th = (p as f32 + 1.0) * (1.0 + i as f32) * 1.0e-3;
+                cos[p * 32 + i] = th.cos();
+                sin[p * 32 + i] = th.sin();
+            }
+        }
+        (cos, sin)
+    }
+
+    fn f16bits(v: &DevBuf) -> Vec<u16> {
+        v.to_vec::<u16>().expect("d2h")
+    }
+
+    #[test]
+    fn the_fused_query_epilogue_is_the_two_launch_chain_bit_for_bit() {
+        if !device_available() {
+            println!("not run: no device");
+            return;
+        }
+        let st = Stream::new_nonblocking().expect("stream");
+        let (k, n, k2) = (1536usize, 32768usize, 3usize); // DSV4.1-Flash's wq_b at 1.55 bpw
+        assert_eq!(n % 512, 0, "a query head is 512 halfs");
+        let heads = n / 512;
+        let w = synth(k, n, k2, 0x517a_u64, &st);
+        let (cos, sin) = rope_tables(4096);
+        let dcos = DevBuf::from_slice(&cos).expect("cos");
+        let dsin = DevBuf::from_slice(&sin).expect("sin");
+        setup_landed();
+
+        for &m in &[1024usize, 2048, 4096] {
+            let mut r = Rng(0x1024 + m as u64);
+            let x: Vec<f32> = (0..m * k).map(|_| r.uniform(-1.0, 1.0)).collect();
+            let xb: Vec<u16> = x.iter().map(|&v| f64_to_f16(v as f64)).collect();
+            let xv = DevBuf::from_slice(&xb).expect("x");
+            let mut scratch = DevBuf::zeroed_view(w.prefill_scratch_bytes(m)).expect("scratch");
+            setup_landed();
+
+            for &do_rot in &[true, false] {
+                // the two-launch chain the prefill runs
+                let mut qa = DevBuf::zeroed(m * n * 2).expect("q (unfused)");
+                setup_landed();
+                w.forward_prefill_pinned_fp8(&xv, &mut qa, m, Dtype::F16, &mut scratch, &st).expect("prefill_fp8");
+                let rc = q_rope_rot_f16_routed(
+                    qa.ptr(),
+                    m as i32,
+                    n as i32,
+                    heads as i32,
+                    dcos.ptr() as *const f32,
+                    dsin.ptr() as *const f32,
+                    32,
+                    0,
+                    1,
+                    i32::from(do_rot),
+                    st.raw(),
+                );
+                assert_eq!(rc, 0, "q_rope_rot_f16");
+
+                // the fused epilogue
+                let mut qb = DevBuf::zeroed(m * n * 2).expect("q (fused)");
+                setup_landed();
+                let rope =
+                    QRopeEpilogue { cos: &dcos, sin: &dsin, table_stride: 32, pos0: 0, pos_step: 1, do_rot, row_pos: None };
+                w.forward_prefill_pinned_fp8_qrope(&xv, &mut qb, m, Dtype::F16, &mut scratch, &rope, &st)
+                    .expect("prefill_fp8_qrope");
+                st.sync().expect("sync");
+
+                let a = f16bits(&qa);
+                let b = f16bits(&qb);
+                let diffs = a.iter().zip(&b).filter(|(x, y)| x != y).count();
+                let maxd = a.iter().zip(&b).map(|(x, y)| (f16_to_f64(*x) - f16_to_f64(*y)).abs()).fold(0f64, f64::max);
+                println!("m={m} do_rot={do_rot}: {diffs} bit diffs, max|err| {maxd:e}");
+                assert_eq!(diffs, 0, "m={m} do_rot={do_rot}: {diffs} of {} bits differ (max|err| {maxd:e})", a.len());
+                assert!(maxd < 1e-4, "m={m} do_rot={do_rot}: max|err| {maxd:e}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_row_of_a_wide_fused_call_equals_that_row_alone() {
+        if !device_available() {
+            println!("not run: no device");
+            return;
+        }
+        let st = Stream::new_nonblocking().expect("stream");
+        let (k, n, k2, m) = (1536usize, 32768usize, 3usize, 512usize);
+        let heads = n / 512;
+        let w = synth(k, n, k2, 0x9921, &st);
+        let (cos, sin) = rope_tables(4096);
+        let dcos = DevBuf::from_slice(&cos).expect("cos");
+        let dsin = DevBuf::from_slice(&sin).expect("sin");
+        let mut r = Rng(0x77);
+        let x: Vec<f32> = (0..m * k).map(|_| r.uniform(-1.0, 1.0)).collect();
+        let xb: Vec<u16> = x.iter().map(|&v| f64_to_f16(v as f64)).collect();
+        let xv = DevBuf::from_slice(&xb).expect("x");
+        let mut scratch = DevBuf::zeroed_view(w.prefill_scratch_bytes(m)).expect("scratch");
+        setup_landed();
+        let rope = QRopeEpilogue { cos: &dcos, sin: &dsin, table_stride: 32, pos0: 17, pos_step: 1, do_rot: true, row_pos: None };
+        let mut q = DevBuf::zeroed(m * n * 2).expect("q");
+        setup_landed();
+        w.forward_prefill_pinned_fp8_qrope(&xv, &mut q, m, Dtype::F16, &mut scratch, &rope, &st).expect("wide");
+        st.sync().expect("sync");
+        let wide = f16bits(&q);
+
+        let mut scratch1 = DevBuf::zeroed_view(w.prefill_scratch_bytes(1)).expect("scratch1");
+        let mut q1 = DevBuf::zeroed(n * 2).expect("q1");
+        let mut checked = 0usize;
+        for &row in &[0usize, 1, 2, 255, 256, 257, m - 2, m - 1] {
+            let row_x: Vec<u16> = xb[row * k..(row + 1) * k].to_vec();
+            let xr = DevBuf::from_slice(&row_x).expect("xr");
+            setup_landed();
+            let one = QRopeEpilogue { pos0: 17 + row, ..rope };
+            w.forward_prefill_pinned_fp8_qrope(&xr, &mut q1, 1, Dtype::F16, &mut scratch1, &one, &st).expect("single row");
+            st.sync().expect("sync");
+            let got = f16bits(&q1);
+            let diffs = got.iter().zip(&wide[row * n..(row + 1) * n]).filter(|(a, b)| a != b).count();
+            assert_eq!(diffs, 0, "row {row} of the {m}-row call: {diffs} of {n} bits differ");
+            checked += 1;
+            let _ = heads;
+        }
+        assert_eq!(checked, 8);
+        println!("row invariance: 8 sampled rows of m={m}, 0 bit diffs");
+    }
+
+    #[test]
+    fn both_chains_timed() {
+        if !device_available() {
+            println!("not run: no device");
+            return;
+        }
+        let st = Stream::new_nonblocking().expect("stream");
+        let (k, n, k2) = (1536usize, 32768usize, 3usize);
+        let heads = n / 512;
+        let w = synth(k, n, k2, 0x4321, &st);
+        let (cos, sin) = rope_tables(4096);
+        let dcos = DevBuf::from_slice(&cos).expect("cos");
+        let dsin = DevBuf::from_slice(&sin).expect("sin");
+        for &m in &[1024usize, 2048, 4096] {
+            let mut r = Rng(0x55 + m as u64);
+            let x: Vec<f32> = (0..m * k).map(|_| r.uniform(-1.0, 1.0)).collect();
+            let xb: Vec<u16> = x.iter().map(|&v| f64_to_f16(v as f64)).collect();
+            let xv = DevBuf::from_slice(&xb).expect("x");
+            let mut scratch = DevBuf::zeroed_view(w.prefill_scratch_bytes(m)).expect("scratch");
+            let mut q = DevBuf::zeroed(m * n * 2).expect("q");
+            let rope =
+                QRopeEpilogue { cos: &dcos, sin: &dsin, table_stride: 32, pos0: 0, pos_step: 1, do_rot: true, row_pos: None };
+            setup_landed();
+            let (mut unfused, mut fused) = (f64::MAX, f64::MAX);
+            for _ in 0..6 {
+                let t0 = std::time::Instant::now();
+                w.forward_prefill_pinned_fp8(&xv, &mut q, m, Dtype::F16, &mut scratch, &st).expect("unfused gemm");
+                let rc = q_rope_rot_f16_routed(
+                    q.ptr(),
+                    m as i32,
+                    n as i32,
+                    heads as i32,
+                    dcos.ptr() as *const f32,
+                    dsin.ptr() as *const f32,
+                    32,
+                    0,
+                    1,
+                    1,
+                    st.raw(),
+                );
+                assert_eq!(rc, 0);
+                st.sync().expect("sync");
+                unfused = unfused.min(t0.elapsed().as_secs_f64() * 1e3);
+
+                let t0 = std::time::Instant::now();
+                w.forward_prefill_pinned_fp8_qrope(&xv, &mut q, m, Dtype::F16, &mut scratch, &rope, &st).expect("fused");
+                st.sync().expect("sync");
+                fused = fused.min(t0.elapsed().as_secs_f64() * 1e3);
+            }
+            println!("m={m}: unfused {unfused:.3} ms, fused {fused:.3} ms, saved {:.3} ms", unfused - fused);
+        }
+        let _ = exl3_linear::prefill_fp8_min_rows();
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ flash MLA prefill
+//
+// `gb_dsv4_attn` sends any call of 32 rows or more to the single-pass flash kernel (`attn_flash_kernel<1|2>`,
+// `csrc/dsv4_attn.cu`): one block per (row, head), one warp per attended position, an online softmax and `uint4` K/V
+// loads. Decode (`rows < 32`) keeps the two-pass kernel unchanged. The two differ in summation order only, so a prefill
+// call is held to the two-pass kernel's scores within fp16 rounding, its rows stay bit-invariant in the row count, and
+// the decode width stays bit-identical to the per-row call it always produced.
+#[cfg(not(gb_no_cuda))]
+mod gpu_flash_mla_prefill {
+    use super::*;
+    use std::ffi::c_void;
+
+    unsafe extern "C" {
+        #[allow(clippy::too_many_arguments)]
+        fn gb_dsv4_attn(
+            q: *const c_void,
+            kv_win: *const c_void,
+            kv_cmp: *const c_void,
+            split: i32,
+            sink: *const f32,
+            idx: *const i32,
+            idx_stride: i32,
+            idx_len: i32,
+            out: *mut c_void,
+            rows: i32,
+            n_heads: i32,
+            head_dim: i32,
+            scale: f32,
+            dtype: i32,
+            stream: *mut c_void,
+        ) -> i32;
+    }
+
+    /// One attention call: `q` is `[rows, n_heads, head_dim]` f16, `kv_win`/`kv_cmp` are `[split, head_dim]` and
+    /// `[n_cmp, head_dim]` f16, `idx` is `[rows, idx_stride]` of position ids (-1 skips), `out` is the f16 result.
+    #[allow(clippy::too_many_arguments)]
+    fn launch(
+        q: &DevBuf,
+        kv_win: &DevBuf,
+        kv_cmp: &DevBuf,
+        split: i32,
+        sink: &DevBuf,
+        idx: &DevBuf,
+        idx_stride: i32,
+        idx_len: i32,
+        out: &DevBuf,
+        rows: usize,
+        n_heads: usize,
+        head_dim: usize,
+        scale: f32,
+        st: &Stream,
+    ) {
+        let rc = unsafe {
+            gb_dsv4_attn(
+                q.ptr(),
+                kv_win.ptr(),
+                kv_cmp.ptr(),
+                split,
+                sink.ptr() as *const f32,
+                idx.ptr() as *const i32,
+                idx_stride,
+                idx_len,
+                out.ptr(),
+                rows as i32,
+                n_heads as i32,
+                head_dim as i32,
+                scale,
+                0,
+                st.raw(),
+            )
+        };
+        assert_eq!(rc, 0, "gb_dsv4_attn rejected the call");
+        st.sync().unwrap();
+    }
+
+    fn f16s(v: &[f32]) -> Vec<u16> {
+        v.iter().map(|&x| gb_exl3::f16::f64_to_f16(x as f64)).collect()
+    }
+
+    fn bits(v: &DevBuf) -> Vec<u16> {
+        v.to_vec::<u16>().expect("d2h")
+    }
+
+    #[test]
+    fn a_prefill_call_matches_the_two_pass_kernel_row_by_row() {
+        if !device_available() {
+            println!("not run: no device");
+            return;
+        }
+        let st = Stream::new().unwrap();
+        let (n_heads, head_dim, rows, len) = (2usize, 512usize, 64usize, 48usize);
+        let split = 20usize; // `len - split` positions come from the compressed plane, the rest from the window
+        let n_cmp = len - split;
+        let mut rng = Rng(0x5eed_0f_5a);
+        let q_host = f16s(&rng.vec(rows * n_heads * head_dim, -1.0, 1.0));
+        let kw_host = f16s(&rng.vec(split * head_dim, -1.0, 1.0));
+        let kc_host = f16s(&rng.vec(n_cmp * head_dim, -1.0, 1.0));
+        let sink_host: Vec<f32> = (0..n_heads).map(|h| 0.25 * (h as f32 + 1.0)).collect();
+        // One row's selection: window ids first, then compressed ids offset by `split`, every 9th slot skipped.
+        let mut idx_host = vec![-1i32; rows * len];
+        for r in 0..rows {
+            for j in 0..len {
+                if (r + j) % 9 != 8 {
+                    idx_host[r * len + j] = j as i32;
+                }
+            }
+        }
+        let q = DevBuf::from_slice(&q_host).unwrap();
+        let kw = DevBuf::from_slice(&kw_host).unwrap();
+        let kc = DevBuf::from_slice(&kc_host).unwrap();
+        let sink = DevBuf::from_slice(&sink_host).unwrap();
+        let idx = DevBuf::from_slice(&idx_host).unwrap();
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+
+        // the wide call: flash, `rows >= 32`
+        let wide = DevBuf::zeroed(rows * n_heads * head_dim * 2).unwrap();
+        launch(&q, &kw, &kc, split as i32, &sink, &idx, len as i32, len as i32, &wide, rows, n_heads, head_dim, scale, &st);
+        let got = bits(&wide);
+
+        // the same rows one at a time: `rows = 1` keeps the two-pass kernel
+        let one = DevBuf::zeroed(n_heads * head_dim * 2).unwrap();
+        let mut worst = 0f32;
+        let mut mag = 0f32;
+        let mut reference = Vec::with_capacity(rows * n_heads * head_dim);
+        for r in 0..rows {
+            let qr = q.subview(r * n_heads * head_dim * 2, n_heads * head_dim * 2);
+            let ir = idx.subview(r * len * 4, len * 4);
+            launch(&qr, &kw, &kc, split as i32, &sink, &ir, len as i32, len as i32, &one, 1, n_heads, head_dim, scale, &st);
+            let row = bits(&one);
+            for (a, b) in row.iter().zip(&got[r * n_heads * head_dim..(r + 1) * n_heads * head_dim]) {
+                let (fa, fb) = (gb_exl3::f16::f16_to_f64(*a), gb_exl3::f16::f16_to_f64(*b));
+                worst = worst.max((fa - fb).abs() as f32);
+                mag = mag.max(fa.abs() as f32);
+            }
+            reference.extend_from_slice(&row);
+        }
+        assert_eq!(reference.len(), got.len());
+        // Both kernels normalise by the same denominator; only the order of the accumulation differs, so the scores
+        // agree far inside one part in a thousand of the result's own magnitude.
+        assert!(worst <= 2.0e-3 * mag.max(1.0), "flash vs two-pass: max|diff| {worst:e} of magnitude {mag:e}");
+
+        // Row invariance inside the flash path: `gridDim.x` is the row, so a narrower launch must not move a bit.
+        let short_rows = rows - 1;
+        let short_idx = idx.subview(0, short_rows * len * 4);
+        let short = DevBuf::zeroed(short_rows * n_heads * head_dim * 2).unwrap();
+        launch(
+            &q,
+            &kw,
+            &kc,
+            split as i32,
+            &sink,
+            &short_idx,
+            len as i32,
+            len as i32,
+            &short,
+            short_rows,
+            n_heads,
+            head_dim,
+            scale,
+            &st,
+        );
+        let shorter = bits(&short);
+        assert_eq!(&shorter[..], &got[..short_rows * n_heads * head_dim], "flash prefill is not row-invariant in the row count");
+    }
+
+    #[test]
+    fn a_decode_call_keeps_the_two_pass_kernel_bit_for_bit() {
+        if !device_available() {
+            println!("not run: no device");
+            return;
+        }
+        let st = Stream::new().unwrap();
+        let (n_heads, head_dim, rows, len) = (2usize, 512usize, 4usize, 24usize);
+        let split = 8usize;
+        let n_cmp = len - split;
+        let mut rng = Rng(0xdec0_de);
+        let q_host = f16s(&rng.vec(rows * n_heads * head_dim, -1.0, 1.0));
+        let kw_host = f16s(&rng.vec(split * head_dim, -1.0, 1.0));
+        let kc_host = f16s(&rng.vec(n_cmp * head_dim, -1.0, 1.0));
+        let sink_host: Vec<f32> = (0..n_heads).map(|h| -0.5 * (h as f32 + 1.0)).collect();
+        let mut idx_host = vec![-1i32; rows * len];
+        for r in 0..rows {
+            for j in 0..len {
+                idx_host[r * len + j] = ((j + r) % len) as i32;
+            }
+        }
+        let q = DevBuf::from_slice(&q_host).unwrap();
+        let kw = DevBuf::from_slice(&kw_host).unwrap();
+        let kc = DevBuf::from_slice(&kc_host).unwrap();
+        let sink = DevBuf::from_slice(&sink_host).unwrap();
+        let idx = DevBuf::from_slice(&idx_host).unwrap();
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+        let wide = DevBuf::zeroed(rows * n_heads * head_dim * 2).unwrap();
+        launch(&q, &kw, &kc, split as i32, &sink, &idx, len as i32, len as i32, &wide, rows, n_heads, head_dim, scale, &st);
+        let got = bits(&wide);
+        let one = DevBuf::zeroed(n_heads * head_dim * 2).unwrap();
+        for r in 0..rows {
+            let qr = q.subview(r * n_heads * head_dim * 2, n_heads * head_dim * 2);
+            let ir = idx.subview(r * len * 4, len * 4);
+            launch(&qr, &kw, &kc, split as i32, &sink, &ir, len as i32, len as i32, &one, 1, n_heads, head_dim, scale, &st);
+            let row = bits(&one);
+            assert_eq!(
+                &row[..],
+                &got[r * n_heads * head_dim..(r + 1) * n_heads * head_dim],
+                "decode row {r} differs from its own row in the wide call"
+            );
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// GPU: the aliased zero-extra-RAM EXL3 prefill arenas.
+//
+// `Dsv4Scratch` keeps one Dsv4-owned block (`oq_olora` + `out` + `compact_idxs`) and exposes the free tail of the MoE
+// arena as `mla_exl3_arena`; both are 100% disjoint from every live MLA buffer and from each other. `Fp8Weights::
+// forward_prefill_with_arena` / `forward_exl3_qrope_with_arena` run the E4M3 pinned prefill arm for EVERY `m >= 1`
+// (no row threshold), so a prompt is bit-identical across chunk cuts and a poisoned neighbour is never written.
+#[cfg(not(gb_no_cuda))]
+mod gpu_exl3_prefill_arena {
+    use super::Rng;
+    use gb_cuda::dsv4_attn::{q_rope_rot_f16_routed, Dsv4Config, Dsv4Scratch, MAX_ROWS};
+    use gb_cuda::dsv4_moe::MoeScratch;
+    use gb_cuda::exl3_linear::{self, Dtype, Exl3Weights, QRopeEpilogue};
+    use gb_cuda::fp8_linear::Fp8Weights;
+    use gb_cuda::rt::{Block, DevBuf};
+    use gb_cuda::{device_available, Stream};
+    use gb_exl3::checkpoint::Group;
+    use gb_exl3::f16::{f16_to_f64, f64_to_f16};
+    use gb_exl3::{Bits, Codebook};
+
+    fn synth(k: usize, n: usize, k2: usize, seed: u64) -> Exl3Weights {
+        let mut r = Rng(seed);
+        let words = k * n * k2 / 32;
+        let trellis: Vec<i16> = (0..words).map(|_| r.next_u64() as i16).collect();
+        let suh: Vec<u16> = (0..k).map(|_| f64_to_f16(r.uniform(0.2, 0.3) as f64)).collect();
+        let svh: Vec<u16> = (0..n).map(|_| f64_to_f16(r.uniform(0.2, 0.3) as f64)).collect();
+        let bias: Vec<u16> = (0..n).map(|_| f64_to_f16(r.uniform(0.1, 0.2) as f64)).collect();
+        let g = Group {
+            prefix: String::new(),
+            bits: Bits::from_twice(k2 as u8).expect("bits"),
+            codebook: Codebook::Mul1,
+            k,
+            n,
+            in_scales: "suh",
+            out_scales: "svh",
+            bias: true,
+            files: vec![],
+            bytes: 0,
+        };
+        let w = Exl3Weights::from_parts(
+            &g,
+            DevBuf::from_slice(&trellis).expect("trellis"),
+            DevBuf::from_slice(&suh).expect("suh"),
+            DevBuf::from_slice(&svh).expect("svh"),
+            Some(DevBuf::from_slice(&bias).expect("bias")),
+        )
+        .expect("from_parts");
+        gb_cuda::rt::device_sync().expect("sync");
+        w
+    }
+
+    fn range(b: &DevBuf) -> (usize, usize) {
+        let s = b.ptr() as usize;
+        (s, s + b.bytes())
+    }
+
+    fn disjoint(a: (usize, usize), b: (usize, usize)) -> bool {
+        a.1 <= b.0 || b.1 <= a.0
+    }
+
+    /// The two arenas are disjoint byte ranges from every live buffer and from each other, the shared-expert arena
+    /// starts strictly past `[0, cand_off)` (`win_stage + topk_stage`) inside the Dsv4-owned block, and it fits the
+    /// widest shared-expert EXL3 projection at 512, 1,024, 2,048 and 4,096 rows. The 32- and 128-row layouts exercise
+    /// the fallback branches where the MoE arena cannot hold the shared views. A canary at 512 rows proves no write
+    /// escapes an arena.
+    #[test]
+    fn exl3_arenas_are_disjoint_and_fit_the_fp8_prefill_needs() {
+        if !device_available() {
+            println!("not run: no device");
+            return;
+        }
+        let cfg = Dsv4Config::v41();
+        let align4k = |n: usize| (n + 4095) & !4095;
+        let hd = |n: usize| n * 2;
+        let nc = gb_cuda::dsv4_attn::compress_slots_max(&cfg, 262_144);
+        for rows in [32usize, 128, 256, 512, 1024, 2048, 4096] {
+            let moe = MoeScratch::new(rows, 6, 5120, 2304, 384).expect("moe scratch");
+            let mut sc = Dsv4Scratch::new_with_shared_block(&cfg, rows, 262_144, Some(moe.arena_block())).expect("dsv4 scratch");
+            let moe_blk = moe.arena_block();
+            let moe_r = (moe_blk.ptr_at(0) as usize, moe_blk.ptr_at(0) as usize + moe_blk.bytes());
+            let own_blk = sc.oq.block().expect("oq is a view of the Dsv4-owned block").clone();
+            let own_r = (own_blk.ptr_at(0) as usize, own_blk.ptr_at(0) as usize + own_blk.bytes());
+            let ffn_r = range(&sc.ffn_exl3_arena);
+            let score_rows = Dsv4Scratch::score_rows(&cfg, rows, 262_144);
+            let win_stage = align4k((cfg.window + rows) * cfg.head_dim * 2);
+            let topk_stage = align4k(rows * (cfg.window + cfg.index_topk) * 4);
+            let cand_off = win_stage + topk_stage;
+            let qo_b = hd(rows * cfg.n_heads * cfg.head_dim).max(
+                align4k(hd(rows * cfg.head_dim)) * 3
+                    + align4k(hd(rows * cfg.index_dim))
+                    + align4k(hd(rows * cfg.index_heads * cfg.index_dim))
+                    + align4k(rows * cfg.index_heads * 4)
+                    + align4k(score_rows * nc * 4),
+            );
+            let total_shared = align4k(qo_b) + align4k(hd(rows * cfg.q_lora)) + align4k(hd(rows * cfg.head_dim));
+            let shared_aliased = moe_blk.bytes() > total_shared;
+            let qo_in_arena = moe_blk.bytes() >= qo_b;
+            assert!(disjoint(own_r, moe_r), "rows {rows}: the Dsv4-owned block must not overlap the MoE arena");
+            assert!(disjoint(ffn_r, moe_r), "rows {rows}: the ffn arena must not overlap the MoE arena");
+            // The ffn arena is the tail of the own block, strictly past `win_stage + topk_stage`: the protected
+            // `[0, cand_off)` region (window staging + published topk_stage) can never be its scratch.
+            assert_eq!(ffn_r.0, own_r.0 + cand_off, "rows {rows}: the ffn arena must start strictly at cand_off");
+            assert_eq!(ffn_r.1, own_r.1, "rows {rows}: the ffn arena must run to the end of the own block");
+            assert!(
+                disjoint(ffn_r, (own_r.0, own_r.0 + cand_off)),
+                "rows {rows}: the ffn arena overlaps the protected [0, cand_off) staging"
+            );
+            // The Dsv4-owned views sit inside the own block, and the candidate-bearing ones start past `cand_off`.
+            for (name, b) in [("oq", &sc.oq), ("olora", &sc.olora), ("out", &sc.out), ("compact_idxs", &sc.compact_idxs)] {
+                let r = range(b);
+                assert!(r.0 >= own_r.0 && r.1 <= own_r.1, "rows {rows}: {name} is not a view of the own block");
+                assert!(
+                    disjoint(r, (own_r.0, own_r.0 + cand_off)) || name == "oq",
+                    "rows {rows}: {name} overlaps the protected [0, cand_off) staging"
+                );
+            }
+            assert_eq!(range(&sc.olora).0, own_r.0 + cand_off, "rows {rows}: `olora` must start at cand_off");
+            // The MoE arena holds the shared layout (q/o, qr/kv, aux) only when it is large enough; at 32 and 128
+            // rows it is smaller than `qo_b` and those buffers fall back to separate allocations.
+            for (name, b) in [
+                ("q", &sc.q),
+                ("o", &sc.o),
+                ("ckv", &sc.ckv),
+                ("gate", &sc.gate),
+                ("score", &sc.score),
+                ("index_q", &sc.index_q),
+                ("index_kt", &sc.index_kt),
+                ("index_w", &sc.index_w),
+                ("latent", &sc.latent),
+            ] {
+                let r = range(b);
+                if qo_in_arena {
+                    assert!(r.0 >= moe_r.0 && r.1 <= moe_r.1, "rows {rows}: {name} should be a view of the MoE arena");
+                } else {
+                    assert!(disjoint(r, moe_r), "rows {rows}: {name} overlaps the MoE arena");
+                }
+            }
+            for (name, b) in [("qr", &sc.qr), ("kv", &sc.kv)] {
+                let r = range(b);
+                if shared_aliased {
+                    assert!(r.0 >= moe_r.0 && r.1 <= moe_r.1, "rows {rows}: {name} should be a view of the MoE arena");
+                } else {
+                    assert!(disjoint(r, moe_r), "rows {rows}: {name} overlaps the MoE arena");
+                }
+            }
+            let mla_r = match sc.mla_exl3_arena.as_ref() {
+                Some(mla) => {
+                    let mla_r = range(mla);
+                    assert!(shared_aliased, "rows {rows}: MLA arena present without the aliased shared layout");
+                    assert!(
+                        mla_r.0 == moe_r.0 + total_shared && mla_r.1 == moe_r.1,
+                        "rows {rows}: the MLA arena must be the MoE arena's tail past the shared layout"
+                    );
+                    for (name, b) in [
+                        ("q", &sc.q),
+                        ("o", &sc.o),
+                        ("qr", &sc.qr),
+                        ("kv", &sc.kv),
+                        ("oq", &sc.oq),
+                        ("olora", &sc.olora),
+                        ("out", &sc.out),
+                        ("compact_idxs", &sc.compact_idxs),
+                        ("ckv", &sc.ckv),
+                        ("gate", &sc.gate),
+                        ("score", &sc.score),
+                        ("index_q", &sc.index_q),
+                        ("index_kt", &sc.index_kt),
+                        ("index_w", &sc.index_w),
+                        ("latent", &sc.latent),
+                    ] {
+                        assert!(disjoint(mla_r, range(b)), "rows {rows}: {name} overlaps the MLA EXL3 arena");
+                    }
+                    Some(mla_r)
+                }
+                None => {
+                    assert!(!shared_aliased, "rows {rows}: the MLA arena is missing in the aliased branch");
+                    None
+                }
+            };
+            if let Some(mla_r) = mla_r {
+                assert!(disjoint(ffn_r, mla_r), "rows {rows}: the ffn and MLA arenas must be disjoint");
+            }
+            let extra = if shared_aliased {
+                0
+            } else if qo_in_arena {
+                hd(rows * cfg.q_lora) + hd(rows * cfg.head_dim)
+            } else {
+                qo_b + hd(rows * cfg.q_lora) + hd(rows * cfg.head_dim)
+            };
+            assert_eq!(
+                own_blk.bytes() + extra,
+                Dsv4Scratch::own_bytes(&cfg, rows, 262_144, moe.bytes() as usize),
+                "rows {rows}: own_bytes must match the Dsv4-owned bytes to the byte"
+            );
+            if rows >= 512 {
+                let shared = exl3_linear::prefill_fp8_scratch_bytes(rows, 5120, 2304)
+                    .max(exl3_linear::prefill_fp8_scratch_bytes(rows, 2304, 5120));
+                if rows != 1024 || exl3_linear::prefill_fp8_c_bf16() {
+                    assert!(
+                        sc.ffn_exl3_arena.bytes() >= shared,
+                        "rows {rows}: ffn arena {} < shared need {shared}",
+                        sc.ffn_exl3_arena.bytes()
+                    );
+                }
+            }
+            if gb_cuda::exl3_linear::prefill_fp8_ok() && rows >= 256 {
+                let wq_b = exl3_linear::prefill_fp8_scratch_bytes(rows, 1280, 32768);
+                let floor = (Dsv4Scratch::shared_prefix_bytes(&cfg, rows, 262_144) + wq_b + 4095) & !4095;
+                let moe_floored = MoeScratch::new_with_min_arena(rows, 6, 5120, 2304, 384, floor).expect("floored moe scratch");
+                let sc_floored = Dsv4Scratch::new_with_shared_block(&cfg, rows, 262_144, Some(moe_floored.arena_block()))
+                    .expect("floored dsv4");
+                let mla_b = sc_floored.mla_exl3_arena.as_ref().expect("floored mla arena").bytes();
+                assert!(mla_b >= wq_b, "rows {rows}: floored mla arena {mla_b} < wq_b need {wq_b}");
+                if rows >= 1024 {
+                    assert_eq!(
+                        moe_floored.bytes(),
+                        moe.bytes(),
+                        "rows {rows}: flooring MLA arena must add 0 bytes at wide chunks"
+                    );
+                }
+            }
+            // the decoded scratch never re-exposes the same bytes as two distinct live buffers
+            if rows == 512 {
+                let (n_q, n_qr, n_kv, n_mla, n_ffn) = (
+                    sc.q.bytes(),
+                    sc.qr.bytes(),
+                    sc.kv.bytes(),
+                    sc.mla_exl3_arena.as_ref().unwrap().bytes(),
+                    sc.ffn_exl3_arena.bytes(),
+                );
+                let (pq, pqr, pkv, pmla, pffn) = (0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8);
+                sc.q.upload(&vec![pq; n_q]).unwrap();
+                sc.qr.upload(&vec![pqr; n_qr]).unwrap();
+                sc.kv.upload(&vec![pkv; n_kv]).unwrap();
+                sc.mla_exl3_arena.as_mut().unwrap().upload(&vec![pmla; n_mla]).unwrap();
+                sc.ffn_exl3_arena.upload(&vec![pffn; n_ffn]).unwrap();
+                gb_cuda::rt::device_sync().unwrap();
+                assert!(sc.q.to_vec::<u8>().unwrap().iter().all(|&b| b == pq), "q canary clobbered");
+                assert!(sc.qr.to_vec::<u8>().unwrap().iter().all(|&b| b == pqr), "qr canary clobbered");
+                assert!(sc.kv.to_vec::<u8>().unwrap().iter().all(|&b| b == pkv), "kv canary clobbered");
+                assert!(
+                    sc.mla_exl3_arena.as_ref().unwrap().to_vec::<u8>().unwrap().iter().all(|&b| b == pmla),
+                    "mla arena canary clobbered"
+                );
+                assert!(sc.ffn_exl3_arena.to_vec::<u8>().unwrap().iter().all(|&b| b == pffn), "ffn arena canary clobbered");
+            }
+            drop(sc);
+            drop(moe);
+        }
+        let _ = MAX_ROWS;
+    }
+
+    /// `forward_prefill_with_arena` and `forward_exl3_qrope_with_arena` take the E4M3 arm for every `m >= 1` (no
+    /// threshold), are bit-identical across chunk cuts `m = 1, 7, 48, 512, 1024`, match `forward_chunked` within
+    /// E4M3 tolerance, leave poisoned guard bytes untouched, and the non-EXL3 path equals `forward_force` bit-for-bit.
+    #[test]
+    fn arena_prefill_is_chunk_invariant_and_matches_the_reference() {
+        if !device_available() {
+            println!("not run: no device");
+            return;
+        }
+        if !exl3_linear::prefill_fp8_ok() {
+            println!("not run: device has no E4M3 cublasLt arm");
+            return;
+        }
+        let st = Stream::new_nonblocking().expect("stream");
+        let (k, n, k2, m) = (1280usize, 2048usize, 4usize, 1024usize);
+        let w = Fp8Weights::from_exl3(synth(k, n, k2, 0xabcdef)).expect("fp8 exl3 weights");
+        let w_ref = synth(k, n, k2, 0xabcdef);
+        let mut r = Rng(0x1024);
+        let xb: Vec<u16> = (0..m * k).map(|_| f64_to_f16(r.uniform(-1.0, 1.0) as f64)).collect();
+        let xv = DevBuf::from_slice(&xb).expect("x");
+
+        // scratch sized for the full 1,024 rows, with poisoned 4 KiB guard pages either side
+        let need = exl3_linear::prefill_fp8_scratch_bytes(m, k, n);
+        assert_eq!(w.prefill_fp8_scratch_bytes_if_exl3(m), need);
+        let guard = 4096usize;
+        let block = std::sync::Arc::new(Block::alloc(need + 2 * guard).expect("arena block"));
+        let mut arena = DevBuf::view(&block, guard, need);
+        let mut pre = DevBuf::view(&block, 0, guard);
+        let mut post = DevBuf::view(&block, guard + need, guard);
+        let poison = vec![0xA5u8; guard];
+        pre.upload(&poison).unwrap();
+        post.upload(&poison).unwrap();
+        gb_cuda::rt::device_sync().unwrap();
+
+        let mut y_full = DevBuf::zeroed(m * n * 2).expect("y");
+        w.forward_prefill_with_arena(&xv, &mut y_full, m, Dtype::F16, Some(&mut arena), &st).expect("full arena prefill");
+        st.sync().expect("sync");
+        assert!(pre.to_vec::<u8>().unwrap().iter().all(|&b| b == 0xA5), "the guard page before the arena was written");
+        assert!(post.to_vec::<u8>().unwrap().iter().all(|&b| b == 0xA5), "the guard page after the arena was written");
+        let full = y_full.to_vec::<u16>().unwrap();
+
+        // bit-for-bit identity across chunk cuts, including every m the no-threshold arm must take
+        for &cut in &[1usize, 7, 48, 512] {
+            let xcut = DevBuf::from_slice(&xb[..cut * k]).expect("xcut");
+            let mut ycut = DevBuf::zeroed(cut * n * 2).expect("ycut");
+            w.forward_prefill_with_arena(&xcut, &mut ycut, cut, Dtype::F16, Some(&mut arena), &st).expect("cut prefill");
+            st.sync().expect("sync");
+            let got = ycut.to_vec::<u16>().unwrap();
+            let diffs = got.iter().zip(&full[..cut * n]).filter(|(a, b)| a != b).count();
+            assert_eq!(diffs, 0, "m={cut}: {diffs} bits differ from the m={m} call");
+        }
+
+        // E4M3 tolerance against the decode-chunked reference
+        let mut ws = DevBuf::alloc(w_ref.workspace_bytes(exl3_linear::MAX_DECODE_ROWS).max(256)).expect("ws");
+        let mut y_ref = DevBuf::zeroed(m * n * 2).expect("y_ref");
+        w_ref.forward_chunked(&xv, &mut y_ref, m, Dtype::F16, Dtype::F16, &mut ws, &st).expect("chunked ref");
+        st.sync().expect("sync");
+        let reference = y_ref.to_vec::<u16>().unwrap();
+        let (mut dot, mut na, mut nb, mut se) = (0f64, 0f64, 0f64, 0f64);
+        for (a, b) in full.iter().zip(&reference) {
+            let (x, y) = (f16_to_f64(*a), f16_to_f64(*b));
+            dot += x * y;
+            na += x * x;
+            nb += y * y;
+            se += (x - y) * (x - y);
+        }
+        let cos = dot / (na.sqrt() * nb.sqrt());
+        let rel = (se / nb).sqrt();
+        println!("exl3 arena fp8 vs chunked m={m}: cosine {cos:.5}, rel_l2 {rel:.4}");
+        assert!(cos > 0.995, "cosine {cos}");
+        assert!(rel < 0.08, "relative L2 {rel}");
+
+        // the fused Q epilogue over the arena: Ok(true) for every m (no threshold), bit-identical to the unfused
+        // chain and across chunk cuts at m = 1, 7, 48, 512
+        let heads = n / 512;
+        let (cos_t, sin_t): (Vec<f32>, Vec<f32>) =
+            ((0..m * 32).map(|i| ((i as f32) * 1e-3).cos()).collect(), (0..m * 32).map(|i| ((i as f32) * 1e-3).sin()).collect());
+        let dcos = DevBuf::from_slice(&cos_t).expect("cos");
+        let dsin = DevBuf::from_slice(&sin_t).expect("sin");
+        let qm = 512usize;
+        // The qrope arm's scratch is sized at its own row count; using the m=1,024 `need` above would let an
+        // undersized test arena still be large enough for qm=512.
+        let need_q = exl3_linear::prefill_fp8_scratch_bytes(qm, k, n);
+        assert!(need_q > 0 && need_q <= need);
+        let xq_dev = DevBuf::from_slice(&xb[..qm * k]).expect("xq");
+        let mut q_full = DevBuf::zeroed(qm * n * 2).expect("q_full");
+        for &do_rot in &[false, true] {
+            let rope = QRopeEpilogue { cos: &dcos, sin: &dsin, table_stride: 32, pos0: 0, pos_step: 1, do_rot, row_pos: None };
+            let fused = w
+                .forward_exl3_qrope_with_arena(&xq_dev, &mut q_full, qm, Dtype::F16, &rope, Some(&mut arena), &st)
+                .expect("qrope arena");
+            assert!(fused, "the arena fits the qrope scratch at m={qm}, so the fused arm must run");
+            st.sync().expect("sync");
+            let fused_bits = q_full.to_vec::<u16>().unwrap();
+            // unfused chain: forward_prefill_with_arena then q_rope_rot_f16_routed
+            let mut q_chain = DevBuf::zeroed(qm * n * 2).expect("q_chain");
+            w.forward_prefill_with_arena(&xq_dev, &mut q_chain, qm, Dtype::F16, Some(&mut arena), &st).expect("unfused");
+            let rc = q_rope_rot_f16_routed(
+                q_chain.ptr(),
+                qm as i32,
+                n as i32,
+                heads as i32,
+                dcos.ptr() as *const f32,
+                dsin.ptr() as *const f32,
+                32,
+                0,
+                1,
+                i32::from(do_rot),
+                st.raw(),
+            );
+            assert_eq!(rc, 0, "q_rope_rot_f16");
+            st.sync().expect("sync");
+            let chain_bits = q_chain.to_vec::<u16>().unwrap();
+            let diffs = fused_bits.iter().zip(&chain_bits).filter(|(a, b)| a != b).count();
+            assert_eq!(diffs, 0, "do_rot={do_rot}: fused qrope differs from the unfused chain on {diffs} bits");
+            // chunk cuts at m = 1, 7, 48 (all start at pos0 = 0, so row r uses position r either way)
+            for &cut in &[1usize, 7, 48] {
+                let xc = DevBuf::from_slice(&xb[..cut * k]).expect("xc");
+                let mut qc = DevBuf::zeroed(cut * n * 2).expect("qc");
+                let rc = w
+                    .forward_exl3_qrope_with_arena(&xc, &mut qc, cut, Dtype::F16, &rope, Some(&mut arena), &st)
+                    .expect("cut qrope");
+                assert!(rc, "m={cut} must take the fused arm (no threshold)");
+                st.sync().expect("sync");
+                let bits = qc.to_vec::<u16>().unwrap();
+                let diffs = bits.iter().zip(&fused_bits[..cut * n]).filter(|(a, b)| a != b).count();
+                assert_eq!(diffs, 0, "qrope m={cut} do_rot={do_rot}: {diffs} bits differ from the m={qm} call");
+            }
+        }
+        // no arena (or one byte short) returns Ok(false) so the caller runs its unfused chain
+        let mut tiny = DevBuf::zeroed_view(need_q - 1).expect("tiny");
+        let rope = QRopeEpilogue { cos: &dcos, sin: &dsin, table_stride: 32, pos0: 0, pos_step: 1, do_rot: true, row_pos: None };
+        assert!(
+            !w.forward_exl3_qrope_with_arena(&xq_dev, &mut q_full, qm, Dtype::F16, &rope, Some(&mut tiny), &st).unwrap(),
+            "an undersized arena must decline the fused arm"
+        );
+        assert!(
+            !w.forward_exl3_qrope_with_arena(&xq_dev, &mut q_full, qm, Dtype::F16, &rope, None, &st).unwrap(),
+            "no arena must decline the fused arm"
+        );
+
+        // non-EXL3 delegation: a plain FP8 projection runs `forward_force` bit-for-bit and needs no arena bytes
+        let (pn, pk) = (128usize, 256usize);
+        let wb = vec![0x38u8; pn * pk];
+        let sb = vec![127u8; (pn / 32) * (pk / 32)];
+        let plain = Fp8Weights::new(pn, pk, &wb, &sb).expect("plain fp8");
+        assert_eq!(plain.prefill_fp8_scratch_bytes_if_exl3(m), 0);
+        let px: Vec<u16> = (0..16 * pk).map(|i| f64_to_f16(((i as f32) * 0.03).sin() as f64)).collect();
+        let pxd = DevBuf::from_slice(&px).expect("px");
+        let mut a1 = DevBuf::zeroed(16 * pn * 2).expect("a1");
+        let mut a2 = DevBuf::zeroed(16 * pn * 2).expect("a2");
+        plain.forward_prefill_with_arena(&pxd, &mut a1, 16, Dtype::F16, None, &st).expect("arena path");
+        plain.forward_force(&pxd, &mut a2, 16, Dtype::F16, &st).expect("force path");
+        st.sync().expect("sync");
+        assert_eq!(a1.to_vec::<u16>().unwrap(), a2.to_vec::<u16>().unwrap(), "non-EXL3 arena path must equal forward_force");
+
+        // Real kernel write through the Dsv4-owned block's `ffn_exl3_arena`: a shared-expert-shaped w1/w3/w2 chain
+        // must write scratch into the tail past `cand_off` and leave a poisoned canary over every byte of
+        // `[0, cand_off)` (`win_stage + topk_stage`) 100% intact.
+        let rows = 512usize;
+        let dcfg = Dsv4Config::v41();
+        let mut sc = Dsv4Scratch::new(&dcfg, rows, 262_144).expect("dsv4 scratch");
+        let align4k = |n: usize| (n + 4095) & !4095;
+        let win_stage = align4k((dcfg.window + rows) * dcfg.head_dim * 2);
+        let topk_stage = align4k(rows * (dcfg.window + dcfg.index_topk) * 4);
+        let cand_off = win_stage + topk_stage;
+        let own_base = sc.oq.block().expect("own block").ptr_at(0) as usize;
+        assert_eq!(
+            sc.ffn_exl3_arena.ptr() as usize - own_base,
+            cand_off,
+            "the ffn arena must start strictly past win_stage + topk_stage"
+        );
+        let mut protected = sc.oq.slice(0, cand_off);
+        protected.upload(&vec![0xEEu8; cand_off]).expect("poison protected staging");
+        let n_ffn = sc.ffn_exl3_arena.bytes();
+        let mut arena_poison = sc.ffn_exl3_arena.slice(0, n_ffn);
+        arena_poison.upload(&vec![0x5Au8; n_ffn]).expect("poison ffn arena");
+        gb_cuda::rt::device_sync().expect("sync");
+        let (dim, inter) = (5120usize, 2304usize);
+        let w1 = Fp8Weights::from_exl3(synth(dim, inter, 4, 0x51a3e)).expect("shared w1");
+        let w3 = Fp8Weights::from_exl3(synth(dim, inter, 4, 0x51a3f)).expect("shared w3");
+        let w2 = Fp8Weights::from_exl3(synth(inter, dim, 4, 0x51a40)).expect("shared w2");
+        let mut r2 = Rng(0x5a1e);
+        let xb2: Vec<u16> = (0..rows * dim).map(|_| f64_to_f16(r2.uniform(-1.0, 1.0) as f64)).collect();
+        let x2 = DevBuf::from_slice(&xb2).expect("x2");
+        let mut gate = DevBuf::zeroed(rows * inter * 2).expect("gate");
+        let mut up = DevBuf::zeroed(rows * inter * 2).expect("up");
+        let mut out2 = DevBuf::zeroed(rows * dim * 2).expect("out2");
+        Fp8Weights::forward_pair_prefill_with_arena(
+            &w1,
+            &mut gate,
+            &w3,
+            &mut up,
+            &x2,
+            rows,
+            Dtype::F16,
+            Some(&mut sc.ffn_exl3_arena),
+            &st,
+        )
+        .expect("shared w1/w3 through the ffn arena");
+        w2.forward_prefill_with_arena(&gate, &mut out2, rows, Dtype::F16, Some(&mut sc.ffn_exl3_arena), &st)
+            .expect("shared w2 through the ffn arena");
+        st.sync().expect("sync");
+        let got_protected = protected.to_vec::<u8>().expect("protected canary read");
+        let clobbered = got_protected.iter().filter(|&&b| b != 0xEE).count();
+        assert_eq!(
+            clobbered, 0,
+            "the shared-expert EXL3 prefill wrote {clobbered} bytes into the protected [0, cand_off) staging"
+        );
+        let _ = arena_poison;
+        let arena_after = sc.ffn_exl3_arena.to_vec::<u8>().expect("ffn arena read");
+        assert!(
+            arena_after.iter().any(|&b| b != 0x5A),
+            "the shared-expert EXL3 projection must have written scratch through sc.ffn_exl3_arena"
+        );
     }
 }

@@ -167,6 +167,7 @@ mod tests {
             ],
             sources: Default::default(),
             padded: Default::default(),
+            block_scaled: Default::default(),
             stored: vec![],
             unassigned: vec![],
             tensors: 6,

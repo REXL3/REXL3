@@ -1,0 +1,203 @@
+{
+  "schema": "rexl3.runtime-profile.v1",
+  "state": "final",
+  "runtime_id": "inkling2-mini-sage-4.23",
+  "source": {
+    "repository": "REXL3/REXL3-dev",
+    "commit": "88d92d872e3bb578de5cd8abdc35d5cac41a290c",
+    "path": "docs/examples/cluster.inkling2-mini-sage-single.json",
+    "sha256": "c9048e62c4a11b8cda0f9605c6ae2c52a0d409e6e01e1b01ef52bac0d00377ef"
+  },
+  "target_repo": "REXL3/Inkling-2-Mini-EXL3-4.23bpw-SAGE-REXL3",
+  "default_profile": "inkling2-mini-single-262k",
+  "profiles": {
+    "inkling2-mini-single-262k": {
+      "kind": "single",
+      "site_fields": [
+        "http_host",
+        "http_port",
+        "model_dir",
+        "binary_dir"
+      ],
+      "argv": [
+        "--model",
+        "@MODEL_DIR@",
+        "--host",
+        "@HTTP_HOST@",
+        "--port",
+        "@HTTP_PORT@",
+        "--max-model-len",
+        "262144",
+        "--slots",
+        "1",
+        "--spec",
+        "auto",
+        "--prefix-cache",
+        "on",
+        "--served-model-name",
+        "Inkling-2-Mini-EXL3-4.23bpw"
+      ],
+      "env": {},
+      "files": {},
+      "capabilities": {
+        "text": true,
+        "sse": true,
+        "reasoning": true,
+        "tools": true,
+        "images": true,
+        "video": false,
+        "audio": false,
+        "json_schema": true,
+        "prefix_cache": true
+      },
+      "readiness_timeout_s": 900,
+      "http_port": 8961,
+      "http_host": "127.0.0.1",
+      "smoke_request": {
+        "model": "Inkling-2-Mini-EXL3-4.23bpw",
+        "messages": [
+          {
+            "role": "user",
+            "content": "Reply with the single word: ready"
+          }
+        ],
+        "max_tokens": 2048,
+        "chat_template_kwargs": {
+          "reasoning_effort": "low"
+        }
+      },
+      "description": "The GB10 default: one GB10, the 262,144-token window, one slot, the pack's own DSpark drafter (--spec auto) and the prefix cache. Images are partial: the vision tower serves them, but the image ingress resizes to a cell budget where the reference processor pads without resizing, and drops alpha where the reference composites it; the tower's output has not been compared with the reference (functional probes only; KNOWN_ISSUES.md, \"Images are partial\")."
+    },
+    "inkling2-mini-sm86-single-64k": {
+      "kind": "single",
+      "site_fields": [
+        "http_host",
+        "http_port",
+        "model_dir",
+        "binary_dir"
+      ],
+      "argv": [
+        "--model",
+        "@MODEL_DIR@",
+        "--host",
+        "@HTTP_HOST@",
+        "--port",
+        "@HTTP_PORT@",
+        "--max-model-len",
+        "65536",
+        "--slots",
+        "1",
+        "--spec",
+        "auto",
+        "--prefix-cache",
+        "on",
+        "--served-model-name",
+        "Inkling-2-Mini-EXL3-4.23bpw"
+      ],
+      "env": {
+        "REXL3_INKLING2_PREFIX_MARGIN_GIB": "1",
+        "REXL3_INKLING2_VERIFY_GROUPED": "1"
+      },
+      "files": {},
+      "capabilities": {
+        "text": true,
+        "sse": true,
+        "reasoning": true,
+        "tools": true,
+        "images": true,
+        "video": false,
+        "audio": false,
+        "json_schema": true,
+        "prefix_cache": true
+      },
+      "readiness_timeout_s": 900,
+      "http_port": 8962,
+      "http_host": "127.0.0.1",
+      "smoke_request": {
+        "model": "Inkling-2-Mini-EXL3-4.23bpw",
+        "messages": [
+          {
+            "role": "user",
+            "content": "Reply with the single word: ready"
+          }
+        ],
+        "max_tokens": 2048,
+        "chat_template_kwargs": {
+          "reasoning_effort": "low"
+        }
+      },
+      "runtime_id": "inkling2-mini-sm86-sage-4.23",
+      "description": "The SM86 lane: the same pack, engine and serve line as the default choice, on a 24 GiB discrete card. The 65,536 window is the largest power of two the card holds beside the 14.0 GiB of weights; the prefix cache takes two snapshots of what is left (4,096 tokens each on a bare card on the engine as it now stands (two 16,384-token ones on the lane's engine before the DFlash2 commits: a snapshot copies the sliding-window ring whole, and the ring grew from 6 to 20 pages)) under a measured 1 GiB margin, the proportional share of the 8 GiB blanket a 128 GiB node keeps. Verify windows take the grouped expert schedule (each distinct expert read once: a measured +18-20 % on this card, bit-identical). The floor is the discrete default. Not a GB10 receipt: its speed floors come from the SM86 bench. Images are partial: the vision tower serves them, but the image ingress resizes to a cell budget where the reference processor pads without resizing, and drops alpha where the reference composites it; the tower's output has not been compared with the reference (functional probes only; KNOWN_ISSUES.md, \"Images are partial\")."
+    },
+    "inkling2-mini-sm86-dflash-single-64k": {
+      "kind": "single",
+      "site_fields": [
+        "http_host",
+        "http_port",
+        "model_dir",
+        "binary_dir"
+      ],
+      "argv": [
+        "--model",
+        "@MODEL_DIR@",
+        "--draft",
+        "@DRAFT_DIR@",
+        "--host",
+        "@HTTP_HOST@",
+        "--port",
+        "@HTTP_PORT@",
+        "--max-model-len",
+        "65536",
+        "--slots",
+        "1",
+        "--spec",
+        "auto",
+        "--prefill-chunk",
+        "512",
+        "--prefix-cache",
+        "on",
+        "--served-model-name",
+        "Inkling-2-Mini-EXL3-4.23bpw"
+      ],
+      "env": {
+        "REXL3_INKLING2_PREFIX_MARGIN_GIB": "1",
+        "REXL3_INKLING2_VERIFY_GROUPED": "1"
+      },
+      "files": {},
+      "capabilities": {
+        "text": true,
+        "sse": true,
+        "reasoning": true,
+        "tools": true,
+        "images": true,
+        "video": false,
+        "audio": false,
+        "json_schema": true,
+        "prefix_cache": true
+      },
+      "readiness_timeout_s": 900,
+      "http_port": 8963,
+      "http_host": "127.0.0.1",
+      "smoke_request": {
+        "model": "Inkling-2-Mini-EXL3-4.23bpw",
+        "messages": [
+          {
+            "role": "user",
+            "content": "Reply with the single word: ready"
+          }
+        ],
+        "max_tokens": 2048,
+        "chat_template_kwargs": {
+          "reasoning_effort": "low"
+        }
+      },
+      "runtime_id": "inkling2-mini-sm86-dflash2-sage-4.23",
+      "description": "The SM86 lane with the published DFlash2 draft in place of the pack's DSpark sidecar: the same card, window, switches and serve line as inkling2-mini-sm86-single-64k, with --draft (the lock's draft role, r0b0tlab/Inkling-2-Mini-DFlash2-EXL3-4.00bpw-SAGE-REXL3 at its pinned revision; served as a structural draft, its fingerprint sha256:79d3e882…) and prompt passes of 512 rows. The draft costs about 1.7 ms a round on this card, flat in the number of picks and in depth, and the engine prices the round from a calibration at boot, so speculation pays at every depth (about 1.3x on a 64K document, 1.7x to 2.4x on short prompts). The 512-row passes are the largest the card holds beside the weights, the draft and the prefix cache: the engine's 4,096-row default sizes the prompt scratch for a GB10 and fails to allocate here, and 1,024 rows leave no prefix cache. Images are partial: the vision tower serves them, but the image ingress resizes to a cell budget where the reference processor pads without resizing, and drops alpha where the reference composites it; the tower's output has not been compared with the reference (functional probes only; KNOWN_ISSUES.md, \"Images are partial\")."
+    }
+  },
+  "qualification": {
+    "state": "unverified",
+    "evidence": []
+  },
+  "configuration_state": "frozen"
+}

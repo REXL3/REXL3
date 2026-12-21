@@ -46,7 +46,7 @@
 
 namespace {
 
-constexpr int NH = 64;          // heads
+// Heads and the gate's hidden width are runtime parameters: Ling-3.1 has 64 heads and hidden 4096, Ling-3.2-air 32 and 2560.
 constexpr int DC = 512;         // latent width (kv_lora_rank)
 constexpr int DN = 128;         // qk_nope_head_dim == v_head_dim
 constexpr int DR = 64;          // qk_rope_head_dim
@@ -54,8 +54,6 @@ constexpr int DV = 128;         // v_head_dim
 constexpr int QK = DN + DR;     // qk_head_dim = 192
 constexpr int CACHE_W = DC + DR;  // 576 elements per token per layer
 constexpr int PAGE = 256;       // tokens per block
-constexpr int HIDDEN = 4096;
-constexpr int V_ROWS = NH * DV; // 8192
 constexpr float SM_SCALE = 0.07216878364870322f;  // 192^-0.5
 
 typedef __nv_bfloat16 bf16;
@@ -78,7 +76,8 @@ __global__ void __launch_bounds__(256)
 kv_prep_kernel(const T* __restrict__ kv, int kv_stride, const T* __restrict__ norm_w,
                const float* __restrict__ cos, const float* __restrict__ sin, int table_stride,
                const int* __restrict__ table, int max_blocks, const int* __restrict__ row_slot,
-               const int* __restrict__ row_pos, T* __restrict__ cache) {
+               const int* __restrict__ row_pos, const float* __restrict__ row_cos,
+               const float* __restrict__ row_sin, int row_stride, T* __restrict__ cache) {
     const int r = blockIdx.x;
     const int pos = row_pos[r];
     if (pos < 0) return;
@@ -113,9 +112,11 @@ kv_prep_kernel(const T* __restrict__ kv, int kv_stride, const T* __restrict__ no
     for (int c = threadIdx.x; c < DC; c += 256) {
         dst[c] = from_f32<T>(__fmul_rn(to_f32<T>(src[c]) * inv, to_f32<T>(norm_w[c])));
     }
-    // rope: pair (2i, 2i+1) rotated with frequency i, stored half-split
-    const float* cs = cos + (size_t)pos * table_stride;
-    const float* sn = sin + (size_t)pos * table_stride;
+    // rope: pair (2i, 2i+1) rotated with frequency i, stored half-split, ONCE, here (the cache holds the rotated key).
+    // A null row table reads the 1-D table at the row's sequence position; a row table (3-D M-RoPE) reads the row's own
+    // angles, `row_cos[r * row_stride + i]`, so the rotation follows the token's (T, H, W) rather than its cache index.
+    const float* cs = row_cos ? row_cos + (size_t)r * row_stride : cos + (size_t)pos * table_stride;
+    const float* sn = row_sin ? row_sin + (size_t)r * row_stride : sin + (size_t)pos * table_stride;
     for (int i = threadIdx.x; i < DR / 2; i += 256) {
         const float a = to_f32<T>(src[DC + 2 * i]);
         const float b = to_f32<T>(src[DC + 2 * i + 1]);
@@ -244,17 +245,19 @@ template <typename T>
 __global__ void __launch_bounds__(64)
 q_rope_kernel(const T* __restrict__ q, int64_t q_stride, const float* __restrict__ cos,
               const float* __restrict__ sin, int table_stride, const int* __restrict__ row_pos,
-              T* __restrict__ q_rot, int rows) {
+              const float* __restrict__ row_cos, const float* __restrict__ row_sin, int row_stride,
+              T* __restrict__ q_rot, int rows, int nh) {
     const int r = blockIdx.x, h = blockIdx.y;
     const T* qh = q + (int64_t)r * q_stride + (int64_t)h * QK + DN;
-    T* dst = q_rot + ((int64_t)r * NH + h) * DR;
+    T* dst = q_rot + ((int64_t)r * nh + h) * DR;
     const int pos = row_pos[r];
     if (pos < 0) {
         for (int i = threadIdx.x; i < DR; i += blockDim.x) dst[i] = from_f32<T>(0.0f);
         return;
     }
-    const float* cs = cos + (size_t)pos * table_stride;
-    const float* sn = sin + (size_t)pos * table_stride;
+    // the row table (3-D M-RoPE) or the 1-D table at the row's position: see kv_prep_kernel
+    const float* cs = row_cos ? row_cos + (size_t)r * row_stride : cos + (size_t)pos * table_stride;
+    const float* sn = row_sin ? row_sin + (size_t)r * row_stride : sin + (size_t)pos * table_stride;
     for (int i = threadIdx.x; i < DR / 2; i += blockDim.x) {
         const float a = to_f32<T>(qh[2 * i]);
         const float b = to_f32<T>(qh[2 * i + 1]);
@@ -274,17 +277,17 @@ __global__ void __launch_bounds__(256)
 attend_kernel(const T* __restrict__ q_lat, const T* __restrict__ q_rot,
               const T* __restrict__ cache, const int* __restrict__ table, int max_blocks,
               const int* __restrict__ row_slot, const int* __restrict__ row_pos,
-              T* __restrict__ out, int rows) {
+              T* __restrict__ out, int rows, int nh) {
     const int r = blockIdx.x, h = blockIdx.y;
     const int tid = threadIdx.x;
     __shared__ float red[256];
-    const T* qlr = q_lat + ((int64_t)r * NH + h) * DC;
-    const T* qrr = q_rot + ((int64_t)r * NH + h) * DR;
+    const T* qlr = q_lat + ((int64_t)r * nh + h) * DC;
+    const T* qrr = q_rot + ((int64_t)r * nh + h) * DR;
     // Each thread reads only its own latent/rope columns; keep them in registers.
     const float ql0 = to_f32<T>(qlr[tid]);
     const float ql1 = to_f32<T>(qlr[tid + 256]);
     const float qr0 = tid < DR ? to_f32<T>(qrr[tid]) : 0.0f;
-    T* o = out + ((int64_t)r * NH + h) * DC;
+    T* o = out + ((int64_t)r * nh + h) * DC;
     const int pos = row_pos[r];
     if (pos < 0) {
         o[tid] = from_f32<T>(0.0f);
@@ -342,14 +345,14 @@ attend_kernel(const T* __restrict__ q_lat, const T* __restrict__ q_rot,
 template <typename T>
 __global__ void __launch_bounds__(256)
 gate_apply_kernel(const T* __restrict__ x, int64_t x_stride, const bf16* __restrict__ g,
-                  const T* __restrict__ out, T* __restrict__ out_gated, int rows) {
+                  const T* __restrict__ out, T* __restrict__ out_gated, int rows, int nh, int hidden) {
     const int r = blockIdx.x, h = blockIdx.y;
     const int tid = threadIdx.x;
     __shared__ float red[256];
     const T* xr = x + (int64_t)r * x_stride;
-    const bf16* gr = g + (int64_t)h * HIDDEN;
+    const bf16* gr = g + (int64_t)h * hidden;
     float acc = 0.0f;
-    for (int c = tid; c < HIDDEN; c += 256) {
+    for (int c = tid; c < hidden; c += 256) {
         acc = __fmaf_rn(to_f32<T>(xr[c]), __bfloat162float(gr[c]), acc);
     }
     red[tid] = acc;
@@ -370,8 +373,9 @@ gate_apply_kernel(const T* __restrict__ x, int64_t x_stride, const bf16* __restr
     }
     __syncthreads();
     const float gate = 1.0f / (1.0f + expf(-red[0]));
-    const T* oin = out + (int64_t)r * V_ROWS + h * DV;
-    T* od = out_gated + (int64_t)r * V_ROWS + h * DV;
+    const int64_t v_rows = (int64_t)nh * DV;
+    const T* oin = out + (int64_t)r * v_rows + h * DV;
+    T* od = out_gated + (int64_t)r * v_rows + h * DV;
     if (tid < DV) od[tid] = from_f32<T>(__fmul_rn(to_f32<T>(oin[tid]), gate));
 }
 
@@ -483,26 +487,29 @@ gb_mlag_eh_proj_cat_bf16_kernel(const bf16* __restrict__ e_norm, const bf16* __r
 template <typename T> int kv_prep_t(const void* kv, int kv_stride, const void* norm_w,
                                     const float* cos, const float* sin, int table_stride,
                                     const int* table, int max_blocks, const int* row_slot,
-                                    const int* row_pos, void* cache, int rows, cudaStream_t s) {
+                                    const int* row_pos, const float* row_cos, const float* row_sin, int row_stride,
+                                    void* cache, int rows, cudaStream_t s) {
     kv_prep_kernel<T><<<rows, 256, 0, s>>>((const T*)kv, kv_stride, (const T*)norm_w, cos, sin, table_stride,
-                                            table, max_blocks, row_slot, row_pos, (T*)cache);
+                                            table, max_blocks, row_slot, row_pos, row_cos, row_sin, row_stride,
+                                            (T*)cache);
     return GB_CHECK_LAUNCH();
 }
 
 template <typename T> int q_prep_t(const void* q, int64_t qs, const void* w_uk,
                                    const float* cos, const float* sin, int table_stride,
-                                   const int* row_pos, void* q_lat, void* q_rot, int rows,
-                                   cudaStream_t s) {
+                                   const int* row_pos, const float* row_cos, const float* row_sin, int row_stride,
+                                   void* q_lat, void* q_rot, int rows, int nh, cudaStream_t s) {
     const T* qp = (const T*)q;
     T* ql = (T*)q_lat;
     T* qr = (T*)q_rot;
-    const int64_t ys = (int64_t)NH * DC;
-    if (rows <= 1) skinny_kernel<T, DN, DC, 8, 1, 8><<<dim3(DC / (32 * 8), NH), 32, 0, s>>>(qp, qs, QK, (const T*)w_uk, ql, ys, rows);
-    else if (rows <= 4) skinny_kernel<T, DN, DC, 8, 4, 8><<<dim3(DC / (32 * 8), NH), 32, 0, s>>>(qp, qs, QK, (const T*)w_uk, ql, ys, rows);
-    else skinny_kernel<T, DN, DC, 8, 16, 8><<<dim3(DC / (32 * 8), NH), 32, 0, s>>>(qp, qs, QK, (const T*)w_uk, ql, ys, rows);
+    const int64_t ys = (int64_t)nh * DC;
+    if (rows <= 1) skinny_kernel<T, DN, DC, 8, 1, 8><<<dim3(DC / (32 * 8), nh), 32, 0, s>>>(qp, qs, QK, (const T*)w_uk, ql, ys, rows);
+    else if (rows <= 4) skinny_kernel<T, DN, DC, 8, 4, 8><<<dim3(DC / (32 * 8), nh), 32, 0, s>>>(qp, qs, QK, (const T*)w_uk, ql, ys, rows);
+    else skinny_kernel<T, DN, DC, 8, 16, 8><<<dim3(DC / (32 * 8), nh), 32, 0, s>>>(qp, qs, QK, (const T*)w_uk, ql, ys, rows);
     int rc = GB_CHECK_LAUNCH();
     if (rc) return rc;
-    q_rope_kernel<T><<<dim3(rows, NH), 64, 0, s>>>(qp, qs, cos, sin, table_stride, row_pos, qr, rows);
+    q_rope_kernel<T><<<dim3(rows, nh), 64, 0, s>>>(qp, qs, cos, sin, table_stride, row_pos, row_cos, row_sin, row_stride,
+                                                   qr, rows, nh);
     return GB_CHECK_LAUNCH();
 }
 
@@ -510,35 +517,36 @@ template <typename T> int q_prep_t(const void* q, int64_t qs, const void* w_uk,
 // under the LP2 contract; the rope rotation is not a contraction, so both contracts share this kernel and its
 // bits). Launches are identical to the second launch of `q_prep_t`.
 template <typename T> int q_rope_t(const void* q, int64_t qs, const float* cos, const float* sin,
-                                   int table_stride, const int* row_pos, void* q_rot, int rows,
-                                   cudaStream_t s) {
-    q_rope_kernel<T><<<dim3(rows, NH), 64, 0, s>>>((const T*)q, qs, cos, sin, table_stride, row_pos, (T*)q_rot, rows);
+                                   int table_stride, const int* row_pos, const float* row_cos, const float* row_sin,
+                                   int row_stride, void* q_rot, int rows, int nh, cudaStream_t s) {
+    q_rope_kernel<T><<<dim3(rows, nh), 64, 0, s>>>((const T*)q, qs, cos, sin, table_stride, row_pos, row_cos, row_sin,
+                                                   row_stride, (T*)q_rot, rows, nh);
     return GB_CHECK_LAUNCH();
 }
 
 template <typename T> int attend_t(const void* q_lat, const void* q_rot, const void* cache,
                                    const int* table, int max_blocks, const int* row_slot,
-                                   const int* row_pos, void* out, int rows, cudaStream_t s) {
-    attend_kernel<T><<<dim3(rows, NH), 256, 0, s>>>((const T*)q_lat, (const T*)q_rot, (const T*)cache, table,
-                                                     max_blocks, row_slot, row_pos, (T*)out, rows);
+                                   const int* row_pos, void* out, int rows, int nh, cudaStream_t s) {
+    attend_kernel<T><<<dim3(rows, nh), 256, 0, s>>>((const T*)q_lat, (const T*)q_rot, (const T*)cache, table,
+                                                     max_blocks, row_slot, row_pos, (T*)out, rows, nh);
     return GB_CHECK_LAUNCH();
 }
 
-template <typename T> int expand_t(const void* o_lat, const void* w_uvt, void* out, int rows,
+template <typename T> int expand_t(const void* o_lat, const void* w_uvt, void* out, int rows, int nh,
                                    cudaStream_t s) {
     const T* x = (const T*)o_lat;
     T* y = (T*)out;
-    const int64_t xs = (int64_t)NH * DC, ys = (int64_t)NH * DV;
-    if (rows <= 1) skinny_kernel<T, DC, DV, 4, 1, 16><<<dim3(DV / (32 * 4), NH), 32, 0, s>>>(x, xs, DC, (const T*)w_uvt, y, ys, rows);
-    else if (rows <= 4) skinny_kernel<T, DC, DV, 4, 4, 16><<<dim3(DV / (32 * 4), NH), 32, 0, s>>>(x, xs, DC, (const T*)w_uvt, y, ys, rows);
-    else skinny_kernel<T, DC, DV, 4, 16, 8><<<dim3(DV / (32 * 4), NH), 32, 0, s>>>(x, xs, DC, (const T*)w_uvt, y, ys, rows);
+    const int64_t xs = (int64_t)nh * DC, ys = (int64_t)nh * DV;
+    if (rows <= 1) skinny_kernel<T, DC, DV, 4, 1, 16><<<dim3(DV / (32 * 4), nh), 32, 0, s>>>(x, xs, DC, (const T*)w_uvt, y, ys, rows);
+    else if (rows <= 4) skinny_kernel<T, DC, DV, 4, 4, 16><<<dim3(DV / (32 * 4), nh), 32, 0, s>>>(x, xs, DC, (const T*)w_uvt, y, ys, rows);
+    else skinny_kernel<T, DC, DV, 4, 16, 8><<<dim3(DV / (32 * 4), nh), 32, 0, s>>>(x, xs, DC, (const T*)w_uvt, y, ys, rows);
     return GB_CHECK_LAUNCH();
 }
 
 template <typename T> int gate_apply_t(const void* x, int64_t xs, const void* g, const void* out,
-                                       void* out_gated, int rows, cudaStream_t s) {
-    gate_apply_kernel<T><<<dim3(rows, NH), 256, 0, s>>>((const T*)x, xs, (const bf16*)g, (const T*)out,
-                                                         (T*)out_gated, rows);
+                                       void* out_gated, int rows, int nh, int hidden, cudaStream_t s) {
+    gate_apply_kernel<T><<<dim3(rows, nh), 256, 0, s>>>((const T*)x, xs, (const bf16*)g, (const T*)out,
+                                                         (T*)out_gated, rows, nh, hidden);
     return GB_CHECK_LAUNCH();
 }
 
@@ -546,48 +554,60 @@ template <typename T> int gate_apply_t(const void* x, int64_t xs, const void* g,
 
 // ---------------------------------------------------------------- exported launchers (dtype: 0 = fp16, 1 = bf16)
 
+// The row tables of a call: `row_cos` / `row_sin` are f32 [rows][row_stride >= 32] (3-D M-RoPE: row r rotates with its own
+// angles), or both null (the 1-D table at each row's sequence position). A half-supplied pair is refused.
+static bool row_tables_ok(const float* row_cos, const float* row_sin, int row_stride) {
+    return row_cos == nullptr ? row_sin == nullptr : (row_sin != nullptr && row_stride >= 32);
+}
+
 // kv: T [rows][kv_stride >= 640], cols [0,512) latent, [512,576) rope, [576,640) padding ignored; norm_w: T [512];
 // cos/sin: f32 [max_pos][table_stride >= 32]; cache: T [n_blocks][256][576]. Negative positions skip the row.
 GB_EXPORT int gb_mlag_kv_prep(const void* kv, int kv_stride, const void* norm_w, const float* cos,
                               const float* sin, int table_stride, const int* block_table, int max_blocks,
-                              const int* row_slot, const int* row_pos, void* cache, int rows, int dtype,
-                              void* stream) {
-    if (rows < 0 || kv_stride < 640 || table_stride < 32 || max_blocks <= 0 || dtype < 0 || dtype > 1)
+                              const int* row_slot, const int* row_pos, const float* row_cos, const float* row_sin,
+                              int row_stride, void* cache, int rows, int dtype, void* stream) {
+    if (rows < 0 || kv_stride < 640 || table_stride < 32 || max_blocks <= 0 || dtype < 0 || dtype > 1 ||
+        !row_tables_ok(row_cos, row_sin, row_stride))
         return (int)cudaErrorInvalidValue;
     if (rows == 0) return 0;
     cudaStream_t s = gb_stream(stream);
     return dtype == 1 ? kv_prep_t<bf16>(kv, kv_stride, norm_w, cos, sin, table_stride, block_table, max_blocks,
-                                        row_slot, row_pos, cache, rows, s)
+                                        row_slot, row_pos, row_cos, row_sin, row_stride, cache, rows, s)
                       : kv_prep_t<f16>(kv, kv_stride, norm_w, cos, sin, table_stride, block_table, max_blocks,
-                                       row_slot, row_pos, cache, rows, s);
+                                       row_slot, row_pos, row_cos, row_sin, row_stride, cache, rows, s);
 }
 
 // q: T [rows][q_row_stride] with head h at h*192 (nope 0..127, rope 128..191); w_uk: T [64][128][512]; q_lat:
-// T [rows][64][512]; q_rot: T [rows][64][64].
+// T [rows][64][512], q_rot: T [rows][64][64]. Row tables as in gb_mlag_kv_prep.
 GB_EXPORT int gb_mlag_q_prep(const void* q, int64_t q_row_stride, const void* w_uk, const float* cos,
-                             const float* sin, int table_stride, const int* row_pos, void* q_lat,
-                             void* q_rot, int rows, int dtype, void* stream) {
-    if (rows < 0 || q_row_stride < (int64_t)NH * QK || table_stride < 32 || dtype < 0 || dtype > 1)
+                             const float* sin, int table_stride, const int* row_pos, const float* row_cos,
+                             const float* row_sin, int row_stride, void* q_lat, void* q_rot, int rows, int dtype,
+                             int heads, void* stream) {
+    if (rows < 0 || heads <= 0 || q_row_stride < (int64_t)heads * QK || table_stride < 32 || dtype < 0 || dtype > 1 ||
+        !row_tables_ok(row_cos, row_sin, row_stride))
         return (int)cudaErrorInvalidValue;
     if (rows == 0) return 0;
     cudaStream_t s = gb_stream(stream);
-    return dtype == 1 ? q_prep_t<bf16>(q, q_row_stride, w_uk, cos, sin, table_stride, row_pos, q_lat, q_rot,
-                                       rows, s)
-                      : q_prep_t<f16>(q, q_row_stride, w_uk, cos, sin, table_stride, row_pos, q_lat, q_rot,
-                                      rows, s);
+    return dtype == 1 ? q_prep_t<bf16>(q, q_row_stride, w_uk, cos, sin, table_stride, row_pos, row_cos, row_sin,
+                                       row_stride, q_lat, q_rot, rows, heads, s)
+                      : q_prep_t<f16>(q, q_row_stride, w_uk, cos, sin, table_stride, row_pos, row_cos, row_sin,
+                                      row_stride, q_lat, q_rot, rows, heads, s);
 }
 
 // Only the rope half of gb_mlag_q_prep (the tensor-core absorb of ling_mla_attn.cu replaces the absorb under
-// the LP2 contract). q: T [rows][q_row_stride] (head h at h*192); q_rot: T [rows][64][64].
+// the LP2 contract). q: T [rows][q_row_stride] (head h at h*192); q_rot: T [rows][64][64]. Row tables as above.
 GB_EXPORT int gb_mlag_q_rope(const void* q, int64_t q_row_stride, const float* cos, const float* sin,
-                             int table_stride, const int* row_pos, void* q_rot, int rows, int dtype,
-                             void* stream) {
-    if (rows < 0 || q_row_stride < (int64_t)NH * QK || table_stride < 32 || dtype < 0 || dtype > 1)
+                             int table_stride, const int* row_pos, const float* row_cos, const float* row_sin,
+                             int row_stride, void* q_rot, int rows, int dtype, int heads, void* stream) {
+    if (rows < 0 || heads <= 0 || q_row_stride < (int64_t)heads * QK || table_stride < 32 || dtype < 0 || dtype > 1 ||
+        !row_tables_ok(row_cos, row_sin, row_stride))
         return (int)cudaErrorInvalidValue;
     if (rows == 0) return 0;
     cudaStream_t s = gb_stream(stream);
-    return dtype == 1 ? q_rope_t<bf16>(q, q_row_stride, cos, sin, table_stride, row_pos, q_rot, rows, s)
-                      : q_rope_t<f16>(q, q_row_stride, cos, sin, table_stride, row_pos, q_rot, rows, s);
+    return dtype == 1 ? q_rope_t<bf16>(q, q_row_stride, cos, sin, table_stride, row_pos, row_cos, row_sin, row_stride,
+                                       q_rot, rows, heads, s)
+                      : q_rope_t<f16>(q, q_row_stride, cos, sin, table_stride, row_pos, row_cos, row_sin, row_stride,
+                                      q_rot, rows, heads, s);
 }
 
 // Dense causal latent attention: row r attends to keys 0..=row_pos[r] of slot row_slot[r] (already written by
@@ -595,33 +615,35 @@ GB_EXPORT int gb_mlag_q_rope(const void* q, int64_t q_row_stride, const float* c
 // T [n_blocks][256][576]; out: T [rows][64][512].
 GB_EXPORT int gb_mlag_attend(const void* q_lat, const void* q_rot, const void* cache, const int* block_table,
                              int max_blocks, const int* row_slot, const int* row_pos, void* out, int rows,
-                             int dtype, void* stream) {
-    if (rows < 1 || max_blocks <= 0 || dtype < 0 || dtype > 1) return (int)cudaErrorInvalidValue;
+                             int dtype, int heads, void* stream) {
+    if (rows < 1 || max_blocks <= 0 || heads <= 0 || dtype < 0 || dtype > 1) return (int)cudaErrorInvalidValue;
     cudaStream_t s = gb_stream(stream);
     return dtype == 1 ? attend_t<bf16>(q_lat, q_rot, cache, block_table, max_blocks, row_slot, row_pos, out,
-                                       rows, s)
+                                       rows, heads, s)
                       : attend_t<f16>(q_lat, q_rot, cache, block_table, max_blocks, row_slot, row_pos, out,
-                                      rows, s);
+                                      rows, heads, s);
 }
 
 // o_lat: T [rows][64][512]; w_uvt: T [64][512][128]; out: T [rows][64 * 128].
-GB_EXPORT int gb_mlag_expand(const void* o_lat, const void* w_uvt, void* out, int rows, int dtype, void* stream) {
-    if (rows < 0 || dtype < 0 || dtype > 1) return (int)cudaErrorInvalidValue;
+GB_EXPORT int gb_mlag_expand(const void* o_lat, const void* w_uvt, void* out, int rows, int dtype, int heads,
+                             void* stream) {
+    if (rows < 0 || heads <= 0 || dtype < 0 || dtype > 1) return (int)cudaErrorInvalidValue;
     if (rows == 0) return 0;
     cudaStream_t s = gb_stream(stream);
-    return dtype == 1 ? expand_t<bf16>(o_lat, w_uvt, out, rows, s)
-                      : expand_t<f16>(o_lat, w_uvt, out, rows, s);
+    return dtype == 1 ? expand_t<bf16>(o_lat, w_uvt, out, rows, heads, s)
+                      : expand_t<f16>(o_lat, w_uvt, out, rows, heads, s);
 }
 
 // gate: sigmoid(x[r] . g_proj[h]) * out[r][h*128 .. h*128+128). g: bf16 [64][4096]; x: T [rows][x_stride];
 // out, out_gated: T [rows][64 * 128].
 GB_EXPORT int gb_mlag_gate_apply(const void* x, int64_t x_stride, const void* g, const void* out,
-                                 void* out_gated, int rows, int dtype, void* stream) {
-    if (rows < 0 || x_stride < HIDDEN || dtype < 0 || dtype > 1) return (int)cudaErrorInvalidValue;
+                                 void* out_gated, int rows, int dtype, int heads, int hidden, void* stream) {
+    if (rows < 0 || heads <= 0 || hidden <= 0 || x_stride < hidden || dtype < 0 || dtype > 1)
+        return (int)cudaErrorInvalidValue;
     if (rows == 0) return 0;
     cudaStream_t s = gb_stream(stream);
-    return dtype == 1 ? gate_apply_t<bf16>(x, x_stride, g, out, out_gated, rows, s)
-                      : gate_apply_t<f16>(x, x_stride, g, out, out_gated, rows, s);
+    return dtype == 1 ? gate_apply_t<bf16>(x, x_stride, g, out, out_gated, rows, heads, hidden, s)
+                      : gate_apply_t<f16>(x, x_stride, g, out, out_gated, rows, heads, hidden, s);
 }
 
 // cuBLAS BF16 tensor-op GEMM for the row-major bf16 linear y = x @ w^T (x bf16 [rows, k], w bf16

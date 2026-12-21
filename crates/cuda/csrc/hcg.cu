@@ -11,6 +11,7 @@
 // read by the separate inject GEMMs, never trailing columns of down/up. The low-row scratch (L, low hi+lo) is stride
 // `rank` too. Nothing reads past the end of a tensor: a caller that wants spare columns must size its buffers for them.
 #include "common.cuh"
+#include <atomic>
 #include <cublas_v2.h>
 #include <cublasLt.h>
 
@@ -32,6 +33,9 @@ __device__ __forceinline__ float block_sum(float v, float* red) {
 // Dekker pairing of the fp32 value: hi carries the top 11 mantissa bits, lo the next 11, so hi+lo reconstructs the fp32
 // value to ~22 bits. The tensor-core GEMMs (fp16 operands, fp32 accumulate) are then exact in the products; the only
 // remaining error is the ~2^-22 residual of the split, not the ~2^-11 of a single fp16 rounding.
+// SPLIT=true is the Dekker hi+lo path (`normed_lo` written); SPLIT=false is the single-operand path (normed only,
+// `normed_lo` is nullptr and never touched).
+template <bool SPLIT>
 __global__ void __launch_bounds__(256) norm_kernel(const float* __restrict__ x, const half* __restrict__ nw,
                                                    half* __restrict__ normed_hi, half* __restrict__ normed_lo,
                                                    float* __restrict__ rms, int H, int hc, float eps) {
@@ -47,7 +51,7 @@ __global__ void __launch_bounds__(256) norm_kernel(const float* __restrict__ x, 
         const float r = rsqrtf(block_sum(a, red) / (float)H + eps);
         if (threadIdx.x == 0) rms[t * hc + s] = r;
         half* hi = normed_hi + ((size_t)t * hc + s) * H;
-        half* lo = normed_lo + ((size_t)t * hc + s) * H;
+        half* lo = SPLIT ? normed_lo + ((size_t)t * hc + s) * H : nullptr;
         const half* w = nw + (size_t)s * H;
         for (int d = threadIdx.x * 4; d < H; d += blockDim.x * 4) {
             const float4 v = *reinterpret_cast<const float4*>(xr + d);
@@ -59,8 +63,10 @@ __global__ void __launch_bounds__(256) norm_kernel(const float* __restrict__ x, 
             const float h2 = __half2float(__float2half_rn(n2)), h3 = __half2float(__float2half_rn(n3));
             *reinterpret_cast<half2*>(hi + d) = __floats2half2_rn(h0, h1);
             *reinterpret_cast<half2*>(hi + d + 2) = __floats2half2_rn(h2, h3);
-            *reinterpret_cast<half2*>(lo + d) = __floats2half2_rn(n0 - h0, n1 - h1);
-            *reinterpret_cast<half2*>(lo + d + 2) = __floats2half2_rn(n2 - h2, n3 - h3);
+            if constexpr (SPLIT) {
+                *reinterpret_cast<half2*>(lo + d) = __floats2half2_rn(n0 - h0, n1 - h1);
+                *reinterpret_cast<half2*>(lo + d + 2) = __floats2half2_rn(n2 - h2, n3 - h3);
+            }
         }
     }
 }
@@ -115,6 +121,10 @@ __global__ void __launch_bounds__(256) norm_kernel_2560_4(const float* __restric
 
 // low (fp16 hi+lo split) = silu(L / hc); inj = 2 sigmoid(Ij / hc). `rank` is both the L/low row stride and the width
 // of the low columns (the inject columns are the separate Ij block, not trailing low columns).
+// SPLIT=true is the Dekker hi+lo path (`low_lo` written); SPLIT=false stores only the single fp16 plane (`low_lo`
+// is nullptr). The single fp16 `low` assumes the `down` projections keep silu(L / hc) within fp16 finite range
+// (normal weights are O(1)).
+template <bool SPLIT>
 __global__ void low_kernel(const float* __restrict__ L, const float* __restrict__ Ij, half* __restrict__ low_hi,
                            half* __restrict__ low_lo, float* __restrict__ inj, int T, int rank, int hc) {
     const float inv = 1.f / (float)hc;
@@ -123,9 +133,11 @@ __global__ void low_kernel(const float* __restrict__ L, const float* __restrict_
         if (i < nl) {
             const float v = L[i] * inv;
             const float sv = v / (1.f + __expf(-v));
-            const float h = __half2float(__float2half_rn(sv));
             low_hi[i] = __float2half_rn(sv);
-            low_lo[i] = __float2half_rn(sv - h);
+            if constexpr (SPLIT) {
+                const float h = __half2float(__float2half_rn(sv));
+                low_lo[i] = __float2half_rn(sv - h);
+            }
         } else {
             const size_t j = i - nl;
             inj[j] = 2.f / (1.f + __expf(-Ij[j] * inv));
@@ -325,7 +337,7 @@ GB_EXPORT int gb_hcg_pre(const void* streams, const void* norm_w, const void* do
         if (H == 2560 && hc == 4)
             norm_kernel_2560_4<<<rows, 256, 0, st>>>(strip_streams, (const half*)norm_w, normed_hi, normed_lo, rms, eps);
         else
-            norm_kernel<<<rows, 256, 0, st>>>(strip_streams, (const half*)norm_w, normed_hi, normed_lo, rms, H, hc, eps);
+            norm_kernel<true><<<rows, 256, 0, st>>>(strip_streams, (const half*)norm_w, normed_hi, normed_lo, rms, H, hc, eps);
         if ((rc = GB_CHECK_LAUNCH())) return rc;
         const int tiles = strip_padded / 64;
         if ((rc = gemm_abt_tiles(h, normed_hi, (const half*)down_w, L, rank, K, 0.f, tiles))) return rc;
@@ -335,7 +347,7 @@ GB_EXPORT int gb_hcg_pre(const void* streams, const void* norm_w, const void* do
             if ((rc = gemm_abt_tiles(h, normed_lo, (const half*)inject_w, Ij, hc, K, 1.f, tiles))) return rc;
         }
         const size_t n = (size_t)strip_padded * rank + (inject_w ? (size_t)strip_padded * hc : 0);
-        low_kernel<<<(unsigned)((n + 255) / 256 < 4096 ? (n + 255) / 256 : 4096), 256, 0, st>>>(
+        low_kernel<true><<<(unsigned)((n + 255) / 256 < 4096 ? (n + 255) / 256 : 4096), 256, 0, st>>>(
             L, inject_w ? Ij : nullptr, low_hi, low_lo, inject_w ? inj_pad : nullptr, strip_padded, rank, hc);
         if ((rc = GB_CHECK_LAUNCH())) return rc;
         if (inject_w &&
@@ -344,6 +356,81 @@ GB_EXPORT int gb_hcg_pre(const void* streams, const void* norm_w, const void* do
             return (int)cudaErrorUnknown;
         if ((rc = gemm_abt_tiles(h, low_hi, (const half*)up_w, G, K, rank, 0.f, tiles))) return rc;
         if ((rc = gemm_abt_tiles(h, low_lo, (const half*)up_w, G, K, rank, 1.f, tiles))) return rc;
+        mix_kernel<<<rows, 256, 0, st>>>(strip_streams, G, rms, (const half*)norm_w, strip_y, H, hc);
+        if ((rc = GB_CHECK_LAUNCH())) return rc;
+    }
+    return 0;
+}
+
+// ------------------------------------------------------------------------------ single-operand (non-Dekker) pre-mix
+// The Dekker path above splits every normalized row into an fp16 hi+lo pair so the two tensor-core GEMMs are exact in
+// the products (~22 bits of the fp32 value). That costs two extra GEMM launches per strip, a second 16.8 MB normed
+// plane and a read-modify-write of the fp32 G plane. The single-operand path below drops the split: one fp16 normed
+// plane (the value is O(1) after the RMS norm, so fp16 holds it with a 2^-11 relative round), one down GEMM, one
+// inject GEMM, one low buffer and one up GEMM. `low` (silu output, O(1)) is likewise a single fp16 plane. The final
+// mix still runs in fp32 from the f32 streams, so the pre-norm stream sums keep full fp32 range (the mHC never sees an
+// fp16 intermediate at the ~1e3-1e4 magnitudes of the deep layers).
+// Binary hook: 0 forces the Dekker (hi+lo) path, 1 (default) runs the single-operand path. Both compute the same
+// math; the test in tests/hcg_fast_prefill.rs measures their fidelity and interleaved timing at the Qwen4 prefill shapes.
+// Atomic because tests toggle it while other test threads run the pre-mix.
+static std::atomic<int> g_hcg_fast_mode{1};
+
+GB_EXPORT int gb_hcg_set_fast_mode(int mode) {
+    return g_hcg_fast_mode.exchange(mode ? 1 : 0, std::memory_order_relaxed);
+}
+GB_EXPORT int gb_hcg_get_fast_mode(void) { return g_hcg_fast_mode.load(std::memory_order_relaxed); }
+
+// y [T][H] bf16 (+ inj [T][hc] f32) from streams [T][hc][H] f32, single-operand path. Same contract and scratch size
+// as gb_hcg_pre (it uses a subset of the same arena: normed, L, Ij, low, G, rms, inj_pad).
+GB_EXPORT int gb_hcg_pre_fast(const void* streams, const void* norm_w, const void* down_w, const void* up_w,
+                              const void* inject_w, void* y_out, float* inj_out, void* scratch, int H, int hc,
+                              int rank, float eps, int T, void* stream) {
+    if (T < 1 || H % 4 || hc < 1 || rank < 1 || !scratch || (inject_w != nullptr) != (inj_out != nullptr))
+        return (int)cudaErrorInvalidValue;
+    cublasHandle_t h = handle();
+    if (!h) return (int)cudaErrorUnknown;
+    cudaStream_t st = gb_stream(stream);
+    if (cublasSetStream(h, st) != CUBLAS_STATUS_SUCCESS) return (int)cudaErrorUnknown;
+    auto al = [](size_t v) { return (v + 255) & ~(size_t)255; };
+    const int K = hc * H;
+    const int padded = ((T + 63) / 64) * 64;
+    char* p = static_cast<char*>(scratch);
+    half* normed = (half*)p;        p += al((size_t)padded * K * 2);
+    float* L = (float*)p;           p += al((size_t)padded * rank * 4);
+    float* Ij = (float*)p;          p += al((size_t)padded * hc * 4);
+    half* low = (half*)p;           p += al((size_t)padded * rank * 2);
+    float* G = (float*)p;           p += al((size_t)padded * K * 4);
+    float* rms = (float*)p;         p += al((size_t)padded * hc * 4);
+    float* inj_pad = (float*)p;     p += al((size_t)padded * hc * 4);
+
+    constexpr int strip_rows = 512;
+    int rc = 0;
+    for (int r0 = 0; r0 < T; r0 += strip_rows) {
+        const int rows = T - r0 < strip_rows ? T - r0 : strip_rows;
+        const int strip_padded = ((rows + 63) / 64) * 64;
+        const float* strip_streams = (const float*)streams + (size_t)r0 * K;
+        __nv_bfloat16* strip_y = (__nv_bfloat16*)y_out + (size_t)r0 * H;
+        if (strip_padded != rows) {
+            if (cudaMemsetAsync(normed + (size_t)rows * K, 0, (size_t)(strip_padded - rows) * K * sizeof(half), st) !=
+                cudaSuccess)
+                return (int)cudaErrorUnknown;
+        }
+        norm_kernel<false><<<rows, 256, 0, st>>>(strip_streams, (const half*)norm_w, normed, nullptr, rms, H, hc, eps);
+        if ((rc = GB_CHECK_LAUNCH())) return rc;
+        const int tiles = strip_padded / 64;
+        if ((rc = gemm_abt_tiles(h, normed, (const half*)down_w, L, rank, K, 0.f, tiles))) return rc;
+        if (inject_w) {
+            if ((rc = gemm_abt_tiles(h, normed, (const half*)inject_w, Ij, hc, K, 0.f, tiles))) return rc;
+        }
+        const size_t n = (size_t)strip_padded * rank + (inject_w ? (size_t)strip_padded * hc : 0);
+        low_kernel<false><<<(unsigned)((n + 255) / 256 < 4096 ? (n + 255) / 256 : 4096), 256, 0, st>>>(
+            L, inject_w ? Ij : nullptr, low, nullptr, inject_w ? inj_pad : nullptr, strip_padded, rank, hc);
+        if ((rc = GB_CHECK_LAUNCH())) return rc;
+        if (inject_w &&
+            cudaMemcpyAsync(inj_out + (size_t)r0 * hc, inj_pad, (size_t)rows * hc * sizeof(float),
+                            cudaMemcpyDeviceToDevice, st) != cudaSuccess)
+            return (int)cudaErrorUnknown;
+        if ((rc = gemm_abt_tiles(h, low, (const half*)up_w, G, K, rank, 0.f, tiles))) return rc;
         mix_kernel<<<rows, 256, 0, st>>>(strip_streams, G, rms, (const half*)norm_w, strip_y, H, hc);
         if ((rc = GB_CHECK_LAUNCH())) return rc;
     }

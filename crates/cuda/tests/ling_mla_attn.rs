@@ -175,7 +175,7 @@ impl Harness {
     fn weights(&self) -> MlaGatedWeights {
         let kv_b = self.kv_b_full();
         // bf16 dst: the tensor-core path is bf16 only (Ling-3.1 binds kv_b as bf16).
-        MlaGatedWeights::from_checkpoint(&kv_b, Dtype::F16, &self.g, Dtype::BF16).unwrap()
+        MlaGatedWeights::from_checkpoint(&kv_b, Dtype::F16, &self.g, 64, 4096, Dtype::BF16).unwrap()
     }
 }
 
@@ -438,7 +438,7 @@ mod window {
     fn q_rot_at(e: &Env, pos: usize) -> DevBuf {
         let ri = RowIndex::from_host(&[0], &[pos as i32]).unwrap();
         let mut q_rot = DevBuf::alloc(64 * 64 * 2).unwrap();
-        sc::q_rope_only(&e.q, &e.cos, &e.sin, &ri, &mut q_rot, 1, &e.st).unwrap();
+        sc::q_rope_only(&e.q, &e.cos, &e.sin, &ri, &mut q_rot, 1, 64, &e.st).unwrap();
         q_rot
     }
 
@@ -461,10 +461,12 @@ mod window {
         let ri = RowIndex::from_host(&[0], &[pos as i32]).unwrap();
         let mut o = DevBuf::alloc(64 * 512 * 2).unwrap();
         match (k, first_block) {
-            (Kernel::Scalar, None) => sc::attend(&e.q_lat, q_rot, cache, table, &ri, &mut o, 1, &e.st).unwrap(),
-            (Kernel::Scalar, Some(b)) => sc::attend_from(&e.q_lat, q_rot, cache, table, b, &ri, &mut o, 1, &e.st).unwrap(),
-            (Kernel::Tensor, None) => tc::attend(&e.q_lat, q_rot, cache, table, &ri, &mut o, 1, false, &e.st).unwrap(),
-            (Kernel::Tensor, Some(b)) => tc::attend_from(&e.q_lat, q_rot, cache, table, b, &ri, &mut o, 1, false, &e.st).unwrap(),
+            (Kernel::Scalar, None) => sc::attend(&e.q_lat, q_rot, cache, table, &ri, &mut o, 1, 64, &e.st).unwrap(),
+            (Kernel::Scalar, Some(b)) => sc::attend_from(&e.q_lat, q_rot, cache, table, b, &ri, &mut o, 1, 64, &e.st).unwrap(),
+            (Kernel::Tensor, None) => tc::attend(&e.q_lat, q_rot, cache, table, &ri, &mut o, 1, false, 64, &e.st).unwrap(),
+            (Kernel::Tensor, Some(b)) => {
+                tc::attend_from(&e.q_lat, q_rot, cache, table, b, &ri, &mut o, 1, false, 64, &e.st).unwrap()
+            }
         }
         let mut out = vec![0u16; 64 * 512];
         o.download(&mut out).unwrap();
@@ -524,6 +526,35 @@ mod window {
             let cs = cos_sim(&win, &alone);
             assert!(cs >= 0.999, "{k:?}: the window differs from the attention over its keys alone (cosine {cs})");
             eprintln!("{k:?}: window vs keys-alone cosine {cs:.6}");
+        }
+    }
+
+    /// The MLA attention kernel tiles 32 heads a CTA (`MT * HT`, `ling_mla_attn.cu`): the launchers refuse a head count that
+    /// is not a multiple of 32 (a grid of `nh / 32` CTAs would silently skip the trailing heads) and accept the two built
+    /// shapes, 64 (Ling-3.1) and 32 (Ling-3.2-Air).
+    #[test]
+    fn a_head_count_that_is_not_a_multiple_of_the_32_head_tile_is_refused() {
+        let e = env();
+        let (cache, table) = fresh(&e, &e.kv, 0);
+        let q_rot = q_rot_at(&e, ROWS - 1);
+        let ri = RowIndex::from_host(&[0], &[ROWS as i32 - 1]).unwrap();
+        let mut o = DevBuf::alloc(64 * 512 * 2).unwrap();
+        for heads in [48usize, 24, 16, 40, 8] {
+            for pair in [false, true] {
+                let err = tc::attend(&e.q_lat, &q_rot, &cache, &table, &ri, &mut o, 1, pair, heads, &e.st).unwrap_err();
+                assert_eq!(err.0, 1, "attend pair={pair} heads={heads}: must be refused as cudaErrorInvalidValue");
+            }
+            let ws_bytes = tc::SPLIT_WS_BYTES;
+            let mut ws = DevBuf::zeroed(ws_bytes).unwrap();
+            let err = tc::attend_split(&e.q_lat, &q_rot, &cache, &table, &ri, &mut o, &mut ws, 1, heads, &e.st).unwrap_err();
+            assert_eq!(err.0, 1, "attend_split heads={heads}: must be refused as cudaErrorInvalidValue");
+        }
+        // the built shapes launch
+        for heads in [64usize, 32] {
+            for pair in [false, true] {
+                tc::attend(&e.q_lat, &q_rot, &cache, &table, &ri, &mut o, 1, pair, heads, &e.st)
+                    .unwrap_or_else(|err| panic!("attend pair={pair} heads={heads}: built shape must launch: {err:?}"));
+            }
         }
     }
 }

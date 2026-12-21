@@ -117,14 +117,21 @@ impl std::error::Error for StepError {}
 pub struct BackendError {
     pub fatal: bool,
     pub message: String,
+    /// A recoverable refusal by configuration (see [`BackendError::refused`]): the request is refused, not retried.
+    pub refused: bool,
 }
 
 impl BackendError {
     pub fn fatal(message: impl Into<String>) -> Self {
-        Self { fatal: true, message: message.into() }
+        Self { fatal: true, message: message.into(), refused: false }
     }
     pub fn retryable(message: impl Into<String>) -> Self {
-        Self { fatal: false, message: message.into() }
+        Self { fatal: false, message: message.into(), refused: false }
+    }
+    /// A recoverable refusal by configuration, reported by a call after admission. The same request is refused again on this
+    /// build, so it is not retryable: the engine reports it as a rejected request (`SubmitError::Invalid`), not a backend failure.
+    pub fn refused(message: impl Into<String>) -> Self {
+        Self { fatal: false, message: message.into(), refused: true }
     }
 }
 
@@ -143,6 +150,8 @@ enum Failure {
     Sampling(SamplingError),
     /// The backend reported a recoverable error in a call that served it.
     Backend(String),
+    /// The backend refused the request by configuration in a call that served it: not retryable ([`BackendError::refused`]).
+    Refused(String),
     /// Its token constraint ([`TokenConstraint`]) failed it: no allowed token and no fallback, or the rule's own error.
     Constraint(String),
     /// Its penalties' exact fallback had no usable full logits row ([`penalty`]).
@@ -168,11 +177,21 @@ impl From<constraint::ConstraintError> for Failure {
     }
 }
 
+impl From<BackendError> for Failure {
+    fn from(e: BackendError) -> Self {
+        if e.refused {
+            Failure::Refused(e.message)
+        } else {
+            Failure::Backend(e.message)
+        }
+    }
+}
+
 impl Failure {
     fn message(&self) -> String {
         match self {
             Failure::Sampling(e) => e.to_string(),
-            Failure::Backend(m) => m.clone(),
+            Failure::Backend(m) | Failure::Refused(m) => m.clone(),
             Failure::Constraint(m) => format!("constraint: {m}"),
             Failure::Penalty(m) => format!("sampling penalties: {m}"),
         }
@@ -181,6 +200,7 @@ impl Failure {
         match self {
             Failure::Sampling(e) => SubmitError::Sampling(e),
             Failure::Backend(m) => SubmitError::Backend(m),
+            Failure::Refused(m) => SubmitError::Invalid(m),
             Failure::Constraint(m) => SubmitError::Invalid(format!("constraint: {m}")),
             Failure::Penalty(m) => SubmitError::Backend(format!("sampling penalties: {m}")),
         }
@@ -327,6 +347,11 @@ pub trait Backend {
     /// than score the whole prompt and answer it with no rows.
     fn score_rows_supported(&self) -> bool {
         false
+    }
+    /// Why the `prompt_logprobs` readout is refused by this build's own configuration (for example a prefill chunk too small for
+    /// the readout's tiles), named for the operator. `None`: no such reason; [`Backend::score_rows_supported`] decides alone.
+    fn score_rows_refusal(&self) -> Option<String> {
+        None
     }
     /// A score request was admitted into `slot`; `all_rows` says whether it is the `prompt_logprobs` readout. A backend whose
     /// readout is per slot ([`Backend::take_score_records`]) starts or drops the slot's records here; the default ignores it.
@@ -1157,6 +1182,8 @@ struct Prefilling {
     constraint: Option<Box<dyn TokenConstraint>>,
     /// The request's sampling penalties, never neutral ([`Engine::submit_deferred_with_penalties`]).
     penalties: Option<Penalties>,
+    /// The request samples with no `top_k` cutoff, exactly ([`Engine::submit_deferred_with_rules`]); only where that can matter.
+    uncapped: bool,
     id: u64,
     slot: usize,
     req: Request,
@@ -1174,7 +1201,11 @@ struct Prefilling {
 impl Prefilling {
     /// The candidates the prompt's last row is sampled from ([`constraint::candidates_for`]).
     fn candidates(&self, vocab: usize) -> usize {
-        constraint::candidates_for(&self.req.sampling, self.constraint.is_some() || self.penalties.is_some(), vocab)
+        constraint::candidates_for(
+            &self.req.sampling,
+            self.constraint.is_some() || self.penalties.is_some() || self.uncapped,
+            vocab,
+        )
     }
     /// The prompt uses the prefix cache: it was restored from a hit, or it has snapshots to take or hold. Its slices run one prompt at a time
     /// (a restore resumes ONE slot; a snapshot is taken inside ONE prompt's chunk, `Backend::prefill_slice_cuts`); only a prompt that does not
@@ -1189,7 +1220,7 @@ enum SliceResult {
     /// The backend ran the slice: its progress, and the snapshots it took at the cuts it passed.
     Done { step: PrefillStep, captured: Vec<Captured> },
     /// The backend reported a recoverable error that belongs to this prompt.
-    Failed { why: String, captured: Vec<Captured> },
+    Failed { why: Failure, captured: Vec<Captured> },
 }
 
 /// What one verify round decides for one sequence, before anything is applied or committed (`Engine::decode_round`). Not the
@@ -1528,15 +1559,51 @@ impl<B: Backend> Engine<B> {
         constraint: Option<Box<dyn TokenConstraint>>,
         penalties: Option<Penalties>,
     ) -> Result<u64, SubmitError> {
+        self.submit_deferred_with_rules(req, budget, constraint, penalties, false)
+    }
+
+    /// Whether this engine samples with no `top_k` cutoff exactly (`gb_sampling::uncapped`): only on a backend that reads a full logits
+    /// row back ([`Backend::full_rows`]), since rows the candidates cannot answer are read in full. Pure.
+    pub fn validate_uncapped(&self) -> Result<(), SubmitError> {
+        match self.backend.full_rows() {
+            FullRows::Readable => Ok(()),
+            FullRows::Unsupported(why) => Err(SubmitError::Invalid(format!(
+                "uncapped_top_k is not supported by this runtime yet: sampling with no top_k cutoff needs the backend's full logits \
+                 row ({why})"
+            ))),
+        }
+    }
+
+    /// [`Engine::submit_deferred_with_penalties`] that also samples with no `top_k` cutoff when `uncapped` (`gb_sampling::uncapped`):
+    /// every row is answered as the keyed sampler answers the WHOLE logits row with `top_k` 0, from the 64 candidates when min_p's
+    /// floor proves they hold every kept token, else from the full row read back ([`penalty::PenaltyRule`]). `req.sampling.top_k` stays
+    /// the capped value the device and the drafters use.
+    ///
+    /// `uncapped` is dropped, so the request takes exactly the path of one without it, where it cannot change a token: at temperature
+    /// 0 (the argmax is candidate 0), with `top_p` on and `min_p` off (the cumulative cut is not certifiable and nothing reads the row),
+    /// and with a token constraint (not served uncapped yet: the constraint judges the 64 candidates). Refused on a backend without
+    /// full rows ([`Engine::validate_uncapped`]).
+    pub fn submit_deferred_with_rules(
+        &mut self,
+        req: Request,
+        budget: Option<ReasoningBudget>,
+        constraint: Option<Box<dyn TokenConstraint>>,
+        penalties: Option<Penalties>,
+        uncapped: bool,
+    ) -> Result<u64, SubmitError> {
         let penalties = penalties.filter(|p| !p.is_neutral());
         if let Some(p) = &penalties {
             self.validate_penalties(p)?;
+        }
+        let uncapped = uncapped && constraint.is_none() && gb_sampling::uncapped::applies(&req.sampling);
+        if uncapped {
+            self.validate_uncapped()?;
         }
         self.validate(&req)?;
         self.would_admit(&req)?;
         let tokens = Self::tokens_of(&req)?;
         let slot = self.admission.admit(tokens)?;
-        if penalties.is_some() {
+        if penalties.is_some() || uncapped {
             // before the slot's first prefill, prefix restore or full hit: the backend keeps this slot's rows from now on
             self.backend.watch_full_rows(slot, true);
             self.full_row_slots.insert(slot);
@@ -1556,6 +1623,7 @@ impl<B: Backend> Engine<B> {
             budget,
             constraint,
             penalties,
+            uncapped,
         });
         Ok(id)
     }
@@ -1587,11 +1655,12 @@ impl<B: Backend> Engine<B> {
 
     /// Ask the backend what went wrong in the call that just returned. A fatal error is returned as one; a recoverable one is
     /// handed back for the caller to apply to whatever the call served.
-    fn backend_fault(&mut self) -> Result<Option<String>, StepError> {
+    fn backend_fault(&mut self) -> Result<Option<Failure>, StepError> {
         match self.backend.take_error() {
             None => Ok(None),
             Some(e) if e.fatal => Err(StepError::Fatal(e.message)),
-            Some(e) => Ok(Some(e.message)),
+            // a recoverable error keeps what it was: `refused` becomes a rejected request, `retryable` a backend failure
+            Some(e) => Ok(Some(e.into())),
         }
     }
 
@@ -1658,7 +1727,7 @@ impl<B: Backend> Engine<B> {
                     eprintln!(
                         "rexl3 level=warn event=prefix_restore_failed len={} error=\"{}\"",
                         hit.len,
-                        f.or(r.err()).unwrap_or_default()
+                        f.map(|x| x.message()).or(r.err()).unwrap_or_default()
                     );
                     st.stats.restore_failures += 1;
                     if let Some(h) = st.index.remove(hit.key) {
@@ -1891,7 +1960,10 @@ impl<B: Backend> Engine<B> {
                         );
                     }
                     if !valid {
-                        Ok(SliceResult::Failed { why: "invalid full-vocabulary score slice".into(), captured: s.captured })
+                        Ok(SliceResult::Failed {
+                            why: Failure::Backend("invalid full-vocabulary score slice".into()),
+                            captured: s.captured,
+                        })
                     } else {
                         Ok(SliceResult::Done {
                             step: PrefillStep { done: s.done, row: s.row.map(|values| RowOutput { ids: Vec::new(), values }) },
@@ -1900,7 +1972,7 @@ impl<B: Backend> Engine<B> {
                     }
                 }
                 Err(e) if e.fatal => Err(StepError::Fatal(e.message)),
-                Err(e) => Ok(SliceResult::Failed { why: e.message, captured: Vec::new() }),
+                Err(e) => Ok(SliceResult::Failed { why: e.into(), captured: Vec::new() }),
             };
         }
         let cand = p.candidates(self.backend.vocab_size());
@@ -1931,7 +2003,7 @@ impl<B: Backend> Engine<B> {
             SliceResult::Failed { why, captured } => {
                 // a recoverable backend error spoils this prompt only
                 self.prefix_discard(p.cache.take(), captured);
-                self.fail_seq(p.slot, p.id, Failure::Backend(why));
+                self.fail_seq(p.slot, p.id, why);
                 return;
             }
             SliceResult::Done { step, captured } => (step, captured),
@@ -1985,7 +2057,8 @@ impl<B: Backend> Engine<B> {
         let own = p.candidates(vocab);
         let position = p.req.prompt.len() as u64;
         // the penalties' history at the first token is the prompt alone
-        let penalty = p.penalties.take().map(|pen| PenaltyRule::new(pen, &p.req.prompt));
+        let penalty = (p.penalties.is_some() || p.uncapped)
+            .then(|| PenaltyRule::with_uncapped(p.penalties.take(), p.uncapped, &p.req.prompt));
         let first: Result<u32, Failure> = match (p.constraint.as_mut(), &penalty) {
             (Some(c), None) => constraint::choose(c.as_mut(), &[], &row, own, position, &p.req.sampling).map_err(Failure::from),
             (Some(c), Some(r)) => {
@@ -2591,7 +2664,7 @@ impl<B: Backend> Engine<B> {
         let verify_ns = t_verify.elapsed().as_nanos() as u64;
         // the backend's own account of the step comes first: a step that reported an error has no usable rows
         if let Some(m) = self.backend_fault()? {
-            return Err(StepError::Backend(m));
+            return Err(StepError::Backend(m.message()));
         }
         if outs.len() != reqs.len() {
             return Err(StepError::BackendShape(format!("{} outputs for {} requests", outs.len(), reqs.len())));
@@ -2687,7 +2760,7 @@ impl<B: Backend> Engine<B> {
         // an error the backend recorded for the batch and did not pin on one commit belongs to every commit that came back clean
         if let Some(m) = self.backend_fault()? {
             for a in answers.iter_mut().filter(|a| a.is_none()) {
-                *a = Some(BackendError::retryable(m.clone()));
+                *a = Some(BackendError::retryable(m.message()));
             }
         }
         for (i, ((((mut s, req), verdict), prop), preds)) in
@@ -2787,8 +2860,8 @@ impl<B: Backend> Engine<B> {
         let n = self.active.len();
         // the depth-adaptive block (`gb_sched::adaptive_block`, the idea of TensorFold's `_deepest` re-expressed: no code of
         // theirs): each stream's last tree round kept `kept` levels, so next round's draft runs `kept + 2` rows of levels (or
-        // `kept + 5` when the block's last level was itself kept), floored at the trained 8 the checkpoint and the calibration
-        // cover, capped at the kernels' 16, and back at the trained 8 past 4 streams (a 16-row block halves the sequences a
+        // `kept + 5` when the block's last level was itself kept), floored at `MIN_DRAFT_BLOCK` (4, the low-acceptance block),
+        // capped at the kernels' 16, and back at 4 past 4 streams (a 16-row block halves the sequences a
         // draft round carries). The block only changes how deep the draft PROPOSES: nothing a draft does can move a committed
         // token, and a smaller ask is a truncation the existing exactness covers.
         let blocks: Vec<usize> =
@@ -2932,7 +3005,7 @@ impl<B: Backend> Engine<B> {
         let outs = self.backend.step_tree(&reqs, cand_count);
         let verify_ns = t_verify.elapsed().as_nanos() as u64;
         if let Some(m) = self.backend_fault()? {
-            return Err(StepError::Backend(m));
+            return Err(StepError::Backend(m.message()));
         }
         if outs.len() != reqs.len() {
             return Err(StepError::BackendShape(format!("{} outputs for {} requests", outs.len(), reqs.len())));
@@ -3072,7 +3145,7 @@ impl<B: Backend> Engine<B> {
                         still.push(s);
                     }
                     // its state may be half-committed: this sequence ends here, the others are unaffected
-                    Ok(Some(m)) => self.fail_seq(s.slot, s.out.id, Failure::Backend(m)),
+                    Ok(Some(f)) => self.fail_seq(s.slot, s.out.id, f),
                     Err(e) => {
                         fatal = Some(e);
                         still.push(s);
@@ -3146,6 +3219,10 @@ pub trait ServeEngine {
     fn score_rows_supported(&self) -> bool {
         false
     }
+    /// The named reason a `prompt_logprobs` readout is refused, when the build refuses it by configuration ([`Backend::score_rows_refusal`]).
+    fn score_rows_refusal(&self) -> Option<String> {
+        None
+    }
     fn score_validate(&self, _req: &score::ScoreRequest) -> Result<(), SubmitError> {
         Err(score::unsupported())
     }
@@ -3218,7 +3295,27 @@ pub trait ServeEngine {
             Some(f) => Err(SubmitError::Invalid(format!("{f} is not supported by this engine"))),
         }
     }
-    /// The sampling penalties' counters ([`PenaltyStats`]); `None` until a penalised row was sampled (and for an engine without them).
+    /// Whether this engine samples with no `top_k` cutoff exactly. The default does not.
+    fn validate_uncapped(&self) -> Result<(), SubmitError> {
+        Err(SubmitError::Invalid("uncapped_top_k is not supported by this engine".into()))
+    }
+    /// `submit_deferred_with_penalties` that samples with no `top_k` cutoff when `uncapped` ([`Engine::submit_deferred_with_rules`]).
+    /// The default fails closed: it refuses `uncapped` wherever it could change a token, and passes the request on otherwise.
+    fn submit_deferred_with_rules(
+        &mut self,
+        req: Request,
+        budget: Option<ReasoningBudget>,
+        constraint: Option<Box<dyn TokenConstraint>>,
+        penalties: Option<Penalties>,
+        uncapped: bool,
+    ) -> Result<u64, SubmitError> {
+        if uncapped && constraint.is_none() && gb_sampling::uncapped::applies(&req.sampling) {
+            self.validate_uncapped()?;
+        }
+        self.submit_deferred_with_penalties(req, budget, constraint, penalties)
+    }
+    /// The sampling penalties' and the uncapped sampler's counters ([`PenaltyStats`]); `None` until a penalised or uncapped row was
+    /// sampled (and for an engine without them).
     fn penalty_stats(&self) -> Option<PenaltyStats> {
         None
     }
@@ -3272,6 +3369,9 @@ impl<B: Backend> ServeEngine for Engine<B> {
     }
     fn score_rows_supported(&self) -> bool {
         Engine::score_rows_supported(self)
+    }
+    fn score_rows_refusal(&self) -> Option<String> {
+        Engine::score_rows_refusal(self)
     }
     fn score_validate(&self, req: &score::ScoreRequest) -> Result<(), SubmitError> {
         Engine::score_validate(self, req)
@@ -3333,9 +3433,22 @@ impl<B: Backend> ServeEngine for Engine<B> {
     ) -> Result<u64, SubmitError> {
         Engine::submit_deferred_with_penalties(self, req, budget, constraint, penalties)
     }
+    fn validate_uncapped(&self) -> Result<(), SubmitError> {
+        Engine::validate_uncapped(self)
+    }
+    fn submit_deferred_with_rules(
+        &mut self,
+        req: Request,
+        budget: Option<ReasoningBudget>,
+        constraint: Option<Box<dyn TokenConstraint>>,
+        penalties: Option<Penalties>,
+        uncapped: bool,
+    ) -> Result<u64, SubmitError> {
+        Engine::submit_deferred_with_rules(self, req, budget, constraint, penalties, uncapped)
+    }
     fn penalty_stats(&self) -> Option<PenaltyStats> {
         let s = Engine::penalty_stats(self);
-        (s.rows > 0).then_some(s)
+        (s.rows > 0 || s.uncapped_rows > 0).then_some(s)
     }
     fn busy(&self) -> bool {
         Engine::busy(self)

@@ -7,7 +7,7 @@
 
 use super::config::BailingConfig;
 use super::load::Regions;
-use super::weights::{BailingWeights, Exl3Linear, Exl3Part, FfnWeights, MixerWeights, PlainTensor};
+use super::weights::{BailingWeights, Exl3Linear, Exl3Part, FfnWeights, MixerWeights, MlaQProj, PlainTensor};
 use gb_cuda::exl3_linear::{Dtype, Exl3Weights};
 use gb_cuda::fn_moe::ExpertTables;
 use gb_cuda::mla_gated::MlaGatedWeights;
@@ -202,14 +202,47 @@ impl KdaDevice {
     }
 }
 
+/// The MLA query on the device: the LoRA pair (`q_a` -> RMSNorm -> `q_b`) or one direct `q_proj` (`norm(x) -> q`).
+pub enum MlaQ {
+    Lora { q_a: Lin, q_a_norm: DevBuf, q_b: Lin },
+    Direct { q_proj: Lin },
+}
+
 pub struct MlaDevice {
-    pub q_a: Lin,
-    pub q_a_norm: DevBuf,
-    pub q_b: Lin,
+    pub q: MlaQ,
     pub kv_a: Lin,
     pub kv_a_norm: DevBuf,
     pub w: MlaGatedWeights,
     pub dense: Lin,
+}
+
+impl MlaDevice {
+    /// The LoRA query pair `(q_a, q_a_norm, q_b)`. Only the LoRA forward calls this (guarded by [`MlaDevice::is_direct`]).
+    pub fn lora(&self) -> (&Lin, &DevBuf, &Lin) {
+        match &self.q {
+            MlaQ::Lora { q_a, q_a_norm, q_b } => (q_a, q_a_norm, q_b),
+            MlaQ::Direct { .. } => unreachable!("lora() on a Direct MLA query: the forward branches on is_direct()"),
+        }
+    }
+    /// True for the Direct query (`attention.q_proj`, Ling-3.2-air): `q = q_proj(norm)` with no q_a/q_b pair.
+    pub fn is_direct(&self) -> bool {
+        matches!(self.q, MlaQ::Direct { .. })
+    }
+    /// The Direct query's projection `q_proj`. Only the Direct forward calls this (guarded by [`MlaDevice::is_direct`]).
+    pub fn q_proj(&self) -> &Lin {
+        match &self.q {
+            MlaQ::Direct { q_proj } => q_proj,
+            MlaQ::Lora { .. } => unreachable!("q_proj() on a LoRA MLA query: the forward branches on is_direct()"),
+        }
+    }
+    /// The first projection of the query half, `q_a` (LoRA) or `q_proj` (Direct). Its `suh` is the input rotation the
+    /// prerot epilogues write for the query; the Direct forward reads the normed input and ignores that rotation.
+    pub fn first_proj(&self) -> &Lin {
+        match &self.q {
+            MlaQ::Lora { q_a, .. } => q_a,
+            MlaQ::Direct { q_proj } => q_proj,
+        }
+    }
 }
 
 pub enum MixerDevice {
@@ -341,11 +374,24 @@ fn mixer_device(cfg: &BailingConfig, r: &Regions, m: &MixerWeights) -> Result<Mi
             let uk = kv_b.subview(0, half);
             let uvt = kv_b.subview(half, half);
             let g = plain_view(r, &ml.g_proj)?;
-            let wmla = MlaGatedWeights { uk, uvt, g, dtype: gb_cuda::exl3_linear::Dtype::BF16 };
+            let wmla = MlaGatedWeights {
+                heads: cfg.mla.heads,
+                hidden: cfg.hidden,
+                uk,
+                uvt,
+                g,
+                dtype: gb_cuda::exl3_linear::Dtype::BF16,
+            };
+            let q = match &ml.q {
+                MlaQProj::Lora { q_a_proj, q_a_layernorm, q_b_proj } => MlaQ::Lora {
+                    q_a: Lin::new(r, q_a_proj)?,
+                    q_a_norm: plain_view(r, q_a_layernorm)?,
+                    q_b: Lin::new(r, q_b_proj)?,
+                },
+                MlaQProj::Direct { q_proj } => MlaQ::Direct { q_proj: Lin::new(r, q_proj)? },
+            };
             Ok(MixerDevice::Mla(MlaDevice {
-                q_a: Lin::new(r, &ml.q_a_proj)?,
-                q_a_norm: plain_view(r, &ml.q_a_layernorm)?,
-                q_b: Lin::new(r, &ml.q_b_proj)?,
+                q,
                 kv_a: Lin::new(r, &ml.kv_a_proj_with_mqa)?,
                 kv_a_norm: plain_view(r, &ml.kv_a_layernorm)?,
                 w: wmla,

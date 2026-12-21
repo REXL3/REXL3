@@ -105,6 +105,12 @@ pub trait ChatFormat: Send + Sync {
         None
     }
 
+    /// Whether this format lays out its prompt for the pack's `tekken.json`. The server then loads the tekken tokenizer
+    /// ([`Tok::from_dir_tekken`]); for every other format it loads `tokenizer.json`, whether or not a `tekken.json` lies beside it.
+    fn uses_tekken(&self) -> bool {
+        false
+    }
+
     /// The chat template, for the load-time check of the reasoning capabilities (the variables it reads, its source). `None`: the
     /// format does not expose it, and nothing is checked.
     fn chat_template(&self) -> Option<&ChatTemplate> {

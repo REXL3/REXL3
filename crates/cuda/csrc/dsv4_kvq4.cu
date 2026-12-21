@@ -14,6 +14,7 @@
 // `2^ceil(log2(max(amax, 1e-4) / 6))`, rounding is nearest over the eight E2M1 magnitudes with ties to the lower code,
 // and every dot product accumulates in f32 in index order.
 #include "common.cuh"
+#include "dsv4_round_params.cuh"
 
 namespace {
 
@@ -102,11 +103,16 @@ __device__ __host__ __forceinline__ int q4_row_bytes(int dims, int rope_dims) {
 ///
 /// `ring_slots > 0` writes row `r` at `(row0 + r) % ring_slots` (the sliding-window ring); 0 writes `row0 + r` (the
 /// compressed plane). `rope_dims == dims` is the indexer's key (all-quantised, no fp16 tail).
-__global__ void q4_store_kernel(const void* src, int src_stride, uint8_t* dst, int row0, int dims, int rope_dims,
-                                int ring_slots, int dtype) {
+///
+/// `dp` non-null takes the store row from the step's position instead: the ring slot `(pos + r) % ring_slots` when
+/// `ring_slots > 0`, else the compressed group row `pos / pos_div` when `pos_div > 0`, else the scalar `row0`.
+__global__ void q4_store_kernel(const void* src, int src_stride, uint8_t* dst, int row0_arg, int dims, int rope_dims,
+                                int ring_slots, int dtype, const Dsv4StepPos* dp, int pos_div) {
     extern __shared__ float scale[];  // one per group of the quantised part
     const int r = blockIdx.x;
     const int tid = threadIdx.x;
+    const int row0 = dp ? ((ring_slots > 0) ? (dp->pos % ring_slots) : ((pos_div > 0) ? dp->pos / pos_div : row0_arg))
+                        : row0_arg;
     const int nope = dims - rope_dims;
     const int ng = (nope + 31) / 32;
     const int row_bytes = q4_row_bytes(dims, rope_dims);
@@ -751,19 +757,26 @@ __device__ __forceinline__ void unpack_q4_lane16_to_u4(uint2 w, float s, float t
     dst4[1] = make_uint4(h_words[4], h_words[5], h_words[6], h_words[7]);
 }
 
-template <int FMT_WIN, int FMT_CMP, int H_GROUPS = 2>
-__global__ void __launch_bounds__(H_GROUPS * 128, (H_GROUPS == 2) ? 2 : 1)
+template <int FMT_WIN, int FMT_CMP, int H_GROUPS = 2, int SPLIT = 0>
+// The split form always launches at least `rows * n_heads / 32 * n_split` CTAs, so it asks for one block per SM
+// and spends the freed registers on the accumulators instead of spilling.
+__global__ void __launch_bounds__(H_GROUPS * 128, (SPLIT == 1) ? 1 : ((H_GROUPS == 2) ? 2 : 1))
     attn_q4_tc_kernel(const void* __restrict__ q, const void* __restrict__ kv_win,
                       const void* __restrict__ kv_cmp, int split, const float* __restrict__ sink,
                       const int* __restrict__ idx, int idx_stride, int idx_len, void* __restrict__ out,
-                      int n_heads, int head_dim, int nope, int win_row, int cmp_row, float scale, int dtype) {
+                      int n_heads, int head_dim, int nope, int win_row, int cmp_row, float scale, int dtype,
+                      int n_split = 1, float* __restrict__ pm = nullptr, float* __restrict__ pl = nullptr,
+                      float* __restrict__ po = nullptr) {
     (void)head_dim;
     (void)nope;
     (void)dtype;
     constexpr int WARPS = H_GROUPS * 4;
     constexpr int THREADS = WARPS * 32;
     __shared__ __align__(16) __half sm_kv[16][520];
-    __shared__ __align__(16) float sm_s[H_GROUPS][4][8][32];
+    // [hgroup][d_slice][half][lane][4]: a lane's four scores of one MMA half are contiguous, so the publish is one
+    // `STS.128` and the four-warp reduction reads the same 16 bytes back — 16 B a lane, which is the shared-memory
+    // bank-conflict-free stride for a 128-bit access.
+    __shared__ __align__(16) float sm_s[H_GROUPS][4][2][32][4];
     __shared__ __align__(16) uint4 sm_qa7[THREADS];
 
     const int r = blockIdx.x;
@@ -771,6 +784,8 @@ __global__ void __launch_bounds__(H_GROUPS * 128, (H_GROUPS == 2) ? 2 : 1)
     if (h_cta >= n_heads) {
         return;
     }
+    // Split-KV index (always 0 in the unsplit geometry, whose grid has one z slice).
+    const int z = (SPLIT == 1) ? (int)blockIdx.z : 0;
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int hg = warp >> 2;
@@ -811,10 +826,12 @@ __global__ void __launch_bounds__(H_GROUPS * 128, (H_GROUPS == 2) ? 2 : 1)
             __ldg(reinterpret_cast<const uint32_t*>(q_hi + col2)));
     }
 
-    float m_lo = sink[h_base + g];
-    float l_lo = 1.0f;
-    float m_hi = sink[h_base + g + 8];
-    float l_hi = 1.0f;
+    // The sink is a single extra "key" with weight 1: split 0 owns it, every other split starts empty.
+    const bool has_sink = (SPLIT == 0) || (z == 0);
+    float m_lo = has_sink ? sink[h_base + g] : -1e38f;
+    float l_lo = has_sink ? 1.0f : 0.0f;
+    float m_hi = has_sink ? sink[h_base + g + 8] : -1e38f;
+    float l_hi = has_sink ? 1.0f : 0.0f;
 
     float o_acc[16][4];
 #pragma unroll
@@ -829,8 +846,18 @@ __global__ void __launch_bounds__(H_GROUPS * 128, (H_GROUPS == 2) ? 2 : 1)
     const int len = min(idx_len, idx_stride);
     const uint32_t group_mask = 0xFu << (g * 4);
     const uint32_t sm_kv_lane = static_cast<uint32_t>(__cvta_generic_to_shared(&sm_kv[lane & 15][d_base + ((lane >> 4) << 3)]));
+    // Split-KV: fixed 256-key buckets `[z * 256, (z + 1) * 256)` (the last bucket absorbs any tail above `n_split * 256`).
+    // Because bucket boundaries depend only on the key index `j` and never on the batch-wide `len = start_pos + rows`,
+    // every valid key of row `r` lands in the exact same bucket regardless of verify width `rows`; trailing all-(-1)
+    // buckets emit `pl == 0` and are skipped by `attn_q4_combine_kernel`, making a row bit-identical across `rows = 1..8`
+    // even when a multi-row verify step crosses a 256-key boundary (or moves from `n_split == 1` to `n_split >= 2`).
+    int j_lo = 0, j_hi = len;
+    if constexpr (SPLIT == 1) {
+        j_lo = min(len, z << 8);
+        j_hi = (z + 1 == n_split) ? len : min(len, (z + 1) << 8);
+    }
 
-    for (int j_base = 0; j_base < len; j_base += 16) {
+    for (int j_base = j_lo; j_base < j_hi; j_base += 16) {
         const int j_lane = j_base + (lane & 15);
         const int t_lane = (j_lane < len) ? __ldg(row + j_lane) : -1;
         const uint32_t valid_mask = __ballot_sync(0xFFFFFFFFu, t_lane >= 0) & 0xFFFFu;
@@ -907,14 +934,12 @@ __global__ void __launch_bounds__(H_GROUPS * 128, (H_GROUPS == 2) ? 2 : 1)
             mma16816_attn(s0, qa7, b0);
             mma16816_attn(s1, qa7, b1);
         }
-        sm_s[hg][d_slice][0][lane] = s0[0];
-        sm_s[hg][d_slice][1][lane] = s0[1];
-        sm_s[hg][d_slice][2][lane] = s0[2];
-        sm_s[hg][d_slice][3][lane] = s0[3];
-        sm_s[hg][d_slice][4][lane] = s1[0];
-        sm_s[hg][d_slice][5][lane] = s1[1];
-        sm_s[hg][d_slice][6][lane] = s1[2];
-        sm_s[hg][d_slice][7][lane] = s1[3];
+        {
+            // One `STS.128` a half of the score fragment (16 B a lane, conflict-free), and the four-warp reduction
+            // below reads the same three 16-byte records back as `LDS.128` instead of 32 scalar loads.
+            *reinterpret_cast<float4*>(&sm_s[hg][d_slice][0][lane][0]) = make_float4(s0[0], s0[1], s0[2], s0[3]);
+            *reinterpret_cast<float4*>(&sm_s[hg][d_slice][1][lane][0]) = make_float4(s1[0], s1[1], s1[2], s1[3]);
+        }
         __syncthreads();
 
         float sc_lo[4], sc_hi[4];
@@ -926,15 +951,33 @@ __global__ void __launch_bounds__(H_GROUPS * 128, (H_GROUPS == 2) ? 2 : 1)
         const bool v1 = (valid_mask & (1u << k1)) != 0u;
         const bool v2 = (valid_mask & (1u << k2)) != 0u;
         const bool v3 = (valid_mask & (1u << k3)) != 0u;
-        sc_lo[0] = v0 ? ((sm_s[hg][0][0][lane] + sm_s[hg][1][0][lane] + sm_s[hg][2][0][lane] + sm_s[hg][3][0][lane]) * scale) : -INFINITY;
-        sc_lo[1] = v1 ? ((sm_s[hg][0][1][lane] + sm_s[hg][1][1][lane] + sm_s[hg][2][1][lane] + sm_s[hg][3][1][lane]) * scale) : -INFINITY;
-        sc_lo[2] = v2 ? ((sm_s[hg][0][4][lane] + sm_s[hg][1][4][lane] + sm_s[hg][2][4][lane] + sm_s[hg][3][4][lane]) * scale) : -INFINITY;
-        sc_lo[3] = v3 ? ((sm_s[hg][0][5][lane] + sm_s[hg][1][5][lane] + sm_s[hg][2][5][lane] + sm_s[hg][3][5][lane]) * scale) : -INFINITY;
-
-        sc_hi[0] = v0 ? ((sm_s[hg][0][2][lane] + sm_s[hg][1][2][lane] + sm_s[hg][2][2][lane] + sm_s[hg][3][2][lane]) * scale) : -INFINITY;
-        sc_hi[1] = v1 ? ((sm_s[hg][0][3][lane] + sm_s[hg][1][3][lane] + sm_s[hg][2][3][lane] + sm_s[hg][3][3][lane]) * scale) : -INFINITY;
-        sc_hi[2] = v2 ? ((sm_s[hg][0][6][lane] + sm_s[hg][1][6][lane] + sm_s[hg][2][6][lane] + sm_s[hg][3][6][lane]) * scale) : -INFINITY;
-        sc_hi[3] = v3 ? ((sm_s[hg][0][7][lane] + sm_s[hg][1][7][lane] + sm_s[hg][2][7][lane] + sm_s[hg][3][7][lane]) * scale) : -INFINITY;
+        {
+            // `d_slice` 0,1,2,3 summed left to right, exactly as the scalar form did — the association of the four
+            // partial scores is what makes this a drop-in for the scalar reduction.
+            float4 f0 = *reinterpret_cast<const float4*>(&sm_s[hg][0][0][lane][0]);
+            float4 f1 = *reinterpret_cast<const float4*>(&sm_s[hg][0][1][lane][0]);
+#pragma unroll
+            for (int w = 1; w < 4; ++w) {
+                const float4 g0 = *reinterpret_cast<const float4*>(&sm_s[hg][w][0][lane][0]);
+                const float4 g1 = *reinterpret_cast<const float4*>(&sm_s[hg][w][1][lane][0]);
+                f0.x += g0.x;
+                f0.y += g0.y;
+                f0.z += g0.z;
+                f0.w += g0.w;
+                f1.x += g1.x;
+                f1.y += g1.y;
+                f1.z += g1.z;
+                f1.w += g1.w;
+            }
+            sc_lo[0] = v0 ? (f0.x * scale) : -INFINITY;
+            sc_lo[1] = v1 ? (f0.y * scale) : -INFINITY;
+            sc_lo[2] = v2 ? (f1.x * scale) : -INFINITY;
+            sc_lo[3] = v3 ? (f1.y * scale) : -INFINITY;
+            sc_hi[0] = v0 ? (f0.z * scale) : -INFINITY;
+            sc_hi[1] = v1 ? (f0.w * scale) : -INFINITY;
+            sc_hi[2] = v2 ? (f1.z * scale) : -INFINITY;
+            sc_hi[3] = v3 ? (f1.w * scale) : -INFINITY;
+        }
 
         // Step 3: Online softmax across the 16 keys (4 threads t=0..3 per head g)
         float bmax_lo = fmaxf(fmaxf(sc_lo[0], sc_lo[1]), fmaxf(sc_lo[2], sc_lo[3]));
@@ -967,12 +1010,22 @@ __global__ void __launch_bounds__(H_GROUPS * 128, (H_GROUPS == 2) ? 2 : 1)
         l_lo = l_lo * c_lo + psum_lo;
         l_hi = l_hi * c_hi + psum_hi;
 
+        // The rescale is the largest single arithmetic block in the loop (64 `FMUL`) and it is a multiply by exactly
+        // 1.0 whenever the running max did not move — which is most tiles once the sink has been beaten. `__any_sync`
+        // keeps the skip warp-uniform, and it is bit-exact: `c == 1.0f` is a no-op multiply.
+        if (__any_sync(0xFFFFFFFFu, c_lo != 1.0f) != 0) {
 #pragma unroll
-        for (int nt = 0; nt < 16; ++nt) {
-            o_acc[nt][0] *= c_lo;
-            o_acc[nt][1] *= c_lo;
-            o_acc[nt][2] *= c_hi;
-            o_acc[nt][3] *= c_hi;
+            for (int nt = 0; nt < 16; ++nt) {
+                o_acc[nt][0] *= c_lo;
+                o_acc[nt][1] *= c_lo;
+            }
+        }
+        if (__any_sync(0xFFFFFFFFu, c_hi != 1.0f) != 0) {
+#pragma unroll
+            for (int nt = 0; nt < 16; ++nt) {
+                o_acc[nt][2] *= c_hi;
+                o_acc[nt][3] *= c_hi;
+            }
         }
 
         const __half2 pa0 = __floats2half2_rn(p_lo[0], p_lo[1]);
@@ -999,6 +1052,27 @@ __global__ void __launch_bounds__(H_GROUPS * 128, (H_GROUPS == 2) ? 2 : 1)
         __syncthreads();
     }
 
+    if constexpr (SPLIT == 1) {
+        // Split-KV epilogue: hand the unnormalized `(m, l, o)` triple to the merge kernel. `gridDim.x` is `rows`, so
+        // the partial index needs no extra argument.
+        const int rows = (int)gridDim.x;
+        float* po_lo = po + (((size_t)z * (size_t)rows + (size_t)r) * (size_t)n_heads + (size_t)(h_base + g)) * 512;
+        float* po_hi = po + (((size_t)z * (size_t)rows + (size_t)r) * (size_t)n_heads + (size_t)(h_base + g + 8)) * 512;
+#pragma unroll
+        for (int nt = 0; nt < 16; ++nt) {
+            const int col = d_base + nt * 8 + 2 * t;
+            *reinterpret_cast<float2*>(po_lo + col) = make_float2(o_acc[nt][0], o_acc[nt][1]);
+            *reinterpret_cast<float2*>(po_hi + col) = make_float2(o_acc[nt][2], o_acc[nt][3]);
+        }
+        if (t == 0) {
+            const size_t pz = (size_t)z * (size_t)rows * (size_t)n_heads + (size_t)r * (size_t)n_heads;
+            pm[pz + (size_t)(h_base + g)] = m_lo;
+            pl[pz + (size_t)(h_base + g)] = l_lo;
+            pm[pz + (size_t)(h_base + g + 8)] = m_hi;
+            pl[pz + (size_t)(h_base + g + 8)] = l_hi;
+        }
+        return;
+    }
     // Step 5: Normalize and write output
     const float inv_lo = (l_lo > 0.0f) ? (1.0f / l_lo) : 0.0f;
     const float inv_hi = (l_hi > 0.0f) ? (1.0f / l_hi) : 0.0f;
@@ -1012,6 +1086,59 @@ __global__ void __launch_bounds__(H_GROUPS * 128, (H_GROUPS == 2) ? 2 : 1)
     }
 }
 
+/// Merge the split-KV partials written by `attn_q4_tc_kernel<..., SPLIT=1>`: one block per `(head, row)`, 128 threads
+/// over the head dims. Splits are always merged in ascending index order, so the result is deterministic for a given
+/// key list — and since `n_split` never depends on `rows`, a row reduces through the same tree at any step width.
+__global__ void attn_q4_combine_kernel(const float* __restrict__ pm, const float* __restrict__ pl,
+                                       const float* __restrict__ po, void* __restrict__ out, int n_heads,
+                                       int head_dim, int n_split) {
+    const int r = blockIdx.y;
+    const int h = blockIdx.x;
+    const int rows = (int)gridDim.y;
+    const size_t sz = (size_t)rows * (size_t)n_heads;
+    const size_t base = (size_t)r * (size_t)n_heads + (size_t)h;
+    float m = -1e38f;
+    for (int z = 0; z < n_split; ++z) {
+        m = fmaxf(m, pm[(size_t)z * sz + base]);
+    }
+    float l = 0.0f;
+    bool l_first = true;
+    for (int z = 0; z < n_split; ++z) {
+        const float lz = pl[(size_t)z * sz + base];
+        if (lz > 0.0f) {
+            const float term = lz * __expf(pm[(size_t)z * sz + base] - m);
+            l = l_first ? term : (l + term);
+            l_first = false;
+        }
+    }
+    const float inv = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    __half* o = static_cast<__half*>(out) + base * (size_t)head_dim;
+    for (int c = (int)threadIdx.x * 4; c < head_dim; c += (int)blockDim.x * 4) {
+        float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        bool first = true;
+        for (int z = 0; z < n_split; ++z) {
+            const float lz = pl[(size_t)z * sz + base];
+            if (lz <= 0.0f) {
+                continue;
+            }
+            const float w = __expf(pm[(size_t)z * sz + base] - m);
+            const float4 v = *reinterpret_cast<const float4*>(po + ((size_t)z * sz + base) * (size_t)head_dim + c);
+            if (first) {
+                acc = make_float4(v.x * w, v.y * w, v.z * w, v.w * w);
+                first = false;
+            } else {
+                acc.x += v.x * w;
+                acc.y += v.y * w;
+                acc.z += v.z * w;
+                acc.w += v.w * w;
+            }
+        }
+        __half2* dst = reinterpret_cast<__half2*>(o + c);
+        dst[0] = __floats2half2_rn(acc.x * inv, acc.y * inv);
+        dst[1] = __floats2half2_rn(acc.z * inv, acc.w * inv);
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------- indexer
 
 /// `score[r][p] = sum_h relu(q[r][h] . k[p]) * w[r][h]` over q4 or fp16 index keys: the q4 form of
@@ -1019,14 +1146,19 @@ __global__ void __launch_bounds__(H_GROUPS * 128, (H_GROUPS == 2) ? 2 : 1)
 template <int FMT>
 __global__ void index_score_q4_kernel(const void* __restrict__ q, const void* __restrict__ index_k,
                                       const float* __restrict__ w, const uint8_t* __restrict__ mask,
-                                      int mask_stride, float* __restrict__ score, int rows, int n_pos, int n_heads,
-                                      int dim, float scale, int start_pos, int ratio, int key_row, int dtype) {
+                                      int mask_stride, float* __restrict__ score, int rows, int n_pos_arg,
+                                      int n_heads, int dim, float scale, int start_pos_arg, int ratio, int key_row,
+                                      int dtype, const Dsv4StepPos* dp, int pos_delta) {
+    // With a step block the length and the position come from the device; `n_pos` is the score row's stride too, so it
+    // is the same `(pos + rows) / ratio` the host sized the buffer with.
+    const int n_pos = dsv4_step_npos(dp, n_pos_arg, ratio);
+    const int start_pos = dsv4_step_pos(dp, start_pos_arg) + pos_delta;
     if constexpr (FMT == 1) {
         if (dim == 128) {
-            const int r = blockIdx.x;
+            const int r = blockIdx.y;
             const int lane = threadIdx.x & 31;
             const int sub = lane & 3;
-            const int p = blockIdx.y * (blockDim.x >> 2) + (threadIdx.x >> 2);
+            const int p = blockIdx.x * (blockDim.x >> 2) + (threadIdx.x >> 2);
             if (p >= n_pos) {
                 return;
             }
@@ -1097,8 +1229,8 @@ __global__ void index_score_q4_kernel(const void* __restrict__ q, const void* __
         }
     }
 
-    const int r = blockIdx.x;
-    const int p = blockIdx.y * blockDim.x + threadIdx.x;
+    const int r = blockIdx.y;
+    const int p = blockIdx.x * blockDim.x + threadIdx.x;
     if (p >= n_pos) {
         return;
     }
@@ -1147,8 +1279,25 @@ GB_EXPORT int gb_dsv4_kvq4_store(const void* src, int src_row0, int src_stride, 
     const int row_bytes = q4_row_bytes(dims, rope_dims);
     const uint8_t* s = static_cast<const uint8_t*>(src) + (size_t)src_row0 * src_stride;
     q4_store_kernel<<<rows, THREADS, (size_t)ng * sizeof(float), gb_stream(stream)>>>(
-        s, src_stride, static_cast<uint8_t*>(dst), row0, dims, rope_dims, ring_slots, dtype);
+        s, src_stride, static_cast<uint8_t*>(dst), row0, dims, rope_dims, ring_slots, dtype, nullptr, 0);
     (void)row_bytes;
+    return GB_CHECK_LAUNCH();
+}
+
+/// [`gb_dsv4_kvq4_store`] with the store row read on the device: ring slot `pos % ring_slots` when `ring_slots > 0`,
+/// else the compressed group row `pos / pos_div` when `pos_div > 0`, else `row0`. `step` is a DEVICE `Dsv4StepPos*`.
+GB_EXPORT int gb_dsv4_kvq4_store_step(const void* src, int src_row0, int src_stride, void* dst, int rows, int row0,
+                                      int dims, int rope_dims, int ring_slots, int dtype, const void* step,
+                                      int pos_div, void* stream) {
+    if (rows <= 0 || dims <= 0 || rope_dims < 0 || rope_dims >= dims || (dims - rope_dims) % 32 != 0 ||
+        rope_dims % 2 != 0 || !step) {
+        return (int)cudaErrorInvalidValue;
+    }
+    const int ng = (dims - rope_dims + 31) / 32;
+    const uint8_t* s = static_cast<const uint8_t*>(src) + (size_t)src_row0 * src_stride;
+    q4_store_kernel<<<rows, THREADS, (size_t)ng * sizeof(float), gb_stream(stream)>>>(
+        s, src_stride, static_cast<uint8_t*>(dst), row0, dims, rope_dims, ring_slots, dtype,
+        (const Dsv4StepPos*)step, pos_div);
     return GB_CHECK_LAUNCH();
 }
 
@@ -1160,6 +1309,84 @@ GB_EXPORT int gb_dsv4_kvq4_rot(void* x, int dtype, int rows, int stride, int dim
     const int gx = (sub + warps - 1) / warps;
     walsh_kernel<<<dim3(gx, rows), warps * 32, 0, gb_stream(stream)>>>(x, dtype, stride, dim, block, sub);
     return GB_CHECK_LAUNCH();
+}
+
+// Split-KV scratch pool. The buffers are content-free temporaries, so one per-process pool that only ever grows is
+// enough; it is never shrunk, and the retired block is kept until the next grow so no `cudaFree` (an implicit device
+// sync) lands on a hot path or inside a graph capture.
+static float* g_attn_part = nullptr;
+static size_t g_attn_part_cap = 0;
+static float* g_attn_part_retired [[maybe_unused]] = nullptr;
+
+static bool attn_part_reserve(size_t n_float) {
+    if (n_float <= g_attn_part_cap) {
+        return true;
+    }
+    size_t cap = n_float;
+    float* p = nullptr;
+    if (cudaMalloc(&p, cap * sizeof(float)) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;  // capture in progress or out of memory: the caller keeps the unsplit launch
+    }
+    g_attn_part_retired = g_attn_part;
+    g_attn_part = p;
+    g_attn_part_cap = cap;
+    return true;
+}
+
+/// Pre-allocate the split-KV partial buffer once at model init for the maximum decode/verify width (`max_rows`),
+/// so no later decode step or CUDA graph capture ever invokes `cudaMalloc` or silently falls back to unsplit.
+GB_EXPORT int gb_dsv4_kvq4_prewarm_split(int max_rows, int n_heads, int head_dim) {
+    if (max_rows <= 0 || n_heads <= 0 || head_dim <= 0) {
+        return (int)cudaErrorInvalidValue;
+    }
+    const size_t sz = (size_t)max_rows * (size_t)n_heads;
+    const size_t pm_n = (size_t)16 * sz;
+    return attn_part_reserve(2 * pm_n + pm_n * (size_t)head_dim) ? 0 : (int)cudaErrorMemoryAllocation;
+}
+
+static int attn_sm_count() {
+    static int n = 0;
+    if (n == 0) {
+        int dev = 0;
+        cudaDeviceProp p{};
+        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess) {
+            n = p.multiProcessorCount;
+        }
+        if (n <= 0) {
+            n = 48;
+        }
+    }
+    return n;
+}
+
+/// Whether the caller is in a decode/verify **step** rather than in a prefill chunk ([`gb_dsv4_kvq4_set_step`]).
+static int g_step_attn = 0;
+
+/// The split count for the decode split-KV arm: `ceil(len / 256)` fixed 256-key buckets, capped at `min(16, sm / 2)`.
+///
+/// In a speculative verify step (`rows` 2..=8), `dsv4_attn` sets `idx_len = win_slots + n_cmp`, which grows with
+/// `rows` whenever the window is not yet saturated (`start_pos + rows <= 2048`): row `r` carries valid keys in
+/// `0..=start_pos+r` and `-1` sentinels in the tail. Slicing by `ceil(len / n_split)` moved every bucket boundary
+/// whenever `idx_len` grew with `rows`, making drafted verify diverge from serial decode (`rows = 1`) from `pos ~ 256`
+/// onward. Fixed 256-key buckets keep every valid key in the same bucket regardless of `rows`; trailing all-`(-1)`
+/// buckets emit `pl = 0` and are skipped by `attn_q4_combine_kernel`, so `rows = 1..=8` compare bit-for-bit at every
+/// position (including across `256` where `n_split` moves from `1` to `2`). At `len = 4096` this still runs 16 splits.
+static int attn_split_count(int len, int sm) {
+    int n = (len + 255) >> 8;
+    int cap = sm / 2;
+    if (cap > 16) {
+        cap = 16;
+    }
+    if (n > cap) {
+        n = cap;
+    }
+    return (n < 1) ? 1 : n;
+}
+
+GB_EXPORT int gb_dsv4_kvq4_set_step(int on) {
+    g_step_attn = on;
+    return 0;
 }
 
 GB_EXPORT int gb_dsv4_kvq4_attn(const void* q, const void* kv_win, const void* kv_cmp, int split, const float* sink,
@@ -1174,6 +1401,59 @@ GB_EXPORT int gb_dsv4_kvq4_attn(const void* q, const void* kv_win, const void* k
         return (int)cudaErrorInvalidValue;  // 16 dims a lane, 32 lanes: 448 nope dims and a 64-dim tail
     }
     const int threads = 256;
+    // Split-KV arm, **decode/verify steps only**. It divides the key list across `blockIdx.z`, so a row's result
+    // depends on the *cut*, not on the launch width: `attn_split_count` is a pure function of `(key list length, SM
+    // count)`, which makes a row reduce through the same tree at `rows = 1`, `4` and `8`. A prefill row must also be
+    // bit-identical whatever chunk it was cut into (the q4 planes feed the prefix cache and `dsv4_attn`'s chunk-grid
+    // invariance test pins it), and a prefill chunk's key list is only known after the chunk is assembled, so prefill
+    // never takes this arm at all — the `g_step_attn` flag is what keeps the two apart.
+    //
+    // Why it is needed: the `n_heads % 32` geometry below launches `rows * n_heads / 32` CTAs, i.e. 2 on the shipped
+    // 64-head pack at `rows = 1`, and each CTA walks the whole key list serially, so the call costs the same at
+    // `rows = 1` and `rows = 8` (measured 137 us at 1024 keys, 527 us at 4096). Cutting the key list across
+    // `blockIdx.z` raises resident CTAs to the SM count without touching the per-CTA math.
+    if ((n_heads % 32) == 0 && head_dim == 512 && nope == 448 && dtype == 0 && rows <= 8 && g_step_attn != 0 &&
+        idx_len >= 64 && idx_stride >= 64) {
+        const int cpr = n_heads / 32;  // CTAs per row in the H_GROUPS == 2 geometry
+        const int klen = (idx_len < idx_stride) ? idx_len : idx_stride;
+        const int n_split = attn_split_count(klen, attn_sm_count());
+        if (n_split > 1) {
+            // Reserve for the largest split count any shape can ask for, so a captured graph never has to grow the
+            // pool mid-capture.
+            const size_t sz = (size_t)rows * (size_t)n_heads;
+            const size_t pm_n = (size_t)16 * sz;
+            if (attn_part_reserve(2 * pm_n + pm_n * (size_t)head_dim)) {
+                float* pm = g_attn_part;
+                float* pl = pm + pm_n;
+                float* po = pm + 2 * pm_n;
+                const dim3 grid((unsigned)rows, (unsigned)cpr, (unsigned)n_split);
+                cudaStream_t st = gb_stream(stream);
+                if (fmt_win == 0 && fmt_cmp == 0) {
+                    attn_q4_tc_kernel<0, 0, 2, 1><<<grid, threads, 0, st>>>(
+                        q, kv_win, kv_cmp, split, sink, idx, idx_stride, idx_len, out, n_heads, head_dim, nope,
+                        win_row, cmp_row, scale, dtype, n_split, pm, pl, po);
+                } else if (fmt_win == 0 && fmt_cmp == 1) {
+                    attn_q4_tc_kernel<0, 1, 2, 1><<<grid, threads, 0, st>>>(
+                        q, kv_win, kv_cmp, split, sink, idx, idx_stride, idx_len, out, n_heads, head_dim, nope,
+                        win_row, cmp_row, scale, dtype, n_split, pm, pl, po);
+                } else if (fmt_win == 1 && fmt_cmp == 1) {
+                    attn_q4_tc_kernel<1, 1, 2, 1><<<grid, threads, 0, st>>>(
+                        q, kv_win, kv_cmp, split, sink, idx, idx_stride, idx_len, out, n_heads, head_dim, nope,
+                        win_row, cmp_row, scale, dtype, n_split, pm, pl, po);
+                } else {
+                    attn_q4_tc_kernel<1, 0, 2, 1><<<grid, threads, 0, st>>>(
+                        q, kv_win, kv_cmp, split, sink, idx, idx_stride, idx_len, out, n_heads, head_dim, nope,
+                        win_row, cmp_row, scale, dtype, n_split, pm, pl, po);
+                }
+                if (cudaGetLastError() != cudaSuccess) {
+                    return (int)cudaErrorLaunchFailure;
+                }
+                const dim3 cgrid((unsigned)n_heads, (unsigned)rows);
+                attn_q4_combine_kernel<<<cgrid, 128, 0, st>>>(pm, pl, po, out, n_heads, head_dim, n_split);
+                return GB_CHECK_LAUNCH();
+            }
+        }
+    }
     if ((n_heads % 64) == 0 && head_dim == 512 && nope == 448 && dtype == 0 && rows >= 16) {
         dim3 grid(rows, n_heads / 64);
         if (fmt_win == 0 && fmt_cmp == 0) {
@@ -1237,6 +1517,14 @@ GB_EXPORT int gb_dsv4_kvq4_attn(const void* q, const void* kv_win, const void* k
     return GB_CHECK_LAUNCH();
 }
 
+/// `(position blocks, rows)`. The POSITION axis must be `grid.x`: `n_pos` is a power-of-two bucket of the compressed
+/// length, so at 1 M tokens it reaches 2^21 -> 65,536 blocks, and `gridDim.y` is capped at 65,535 — a
+/// `cudaErrorInvalidConfiguration` one token past the window. `gridDim.x` allows 2^31 - 1.
+inline dim3 index_score_grid(int rows, int n_pos, int fmt, int dim) {
+    const int blocks = (fmt == 1 && dim == 128) ? ((n_pos + 31) / 32) : ((n_pos + 127) / 128);
+    return dim3((unsigned)blocks, (unsigned)rows);
+}
+
 GB_EXPORT int gb_dsv4_kvq4_index_score(const void* q, const void* index_k, const float* w, const uint8_t* mask,
                                        int mask_stride, float* score, int rows, int n_pos, int n_heads, int dim,
                                        float scale, int start_pos, int ratio, int fmt, int key_row, int dtype,
@@ -1244,13 +1532,45 @@ GB_EXPORT int gb_dsv4_kvq4_index_score(const void* q, const void* index_k, const
     if (rows <= 0 || n_pos <= 0 || n_heads <= 0 || dim <= 0 || dim % 32 != 0 || ratio <= 0) {
         return (int)cudaErrorInvalidValue;
     }
-    const dim3 grid(rows, (fmt == 1 && dim == 128) ? ((n_pos + 31) / 32) : ((n_pos + 127) / 128));
+    if (rows > 65535) {
+        return (int)cudaErrorInvalidValue;
+    }
+    const dim3 grid = index_score_grid(rows, n_pos, fmt, dim);
     if (fmt == 1) {
         index_score_q4_kernel<1><<<grid, 128, 0, gb_stream(stream)>>>(
-            q, index_k, w, mask, mask_stride, score, rows, n_pos, n_heads, dim, scale, start_pos, ratio, key_row, dtype);
+            q, index_k, w, mask, mask_stride, score, rows, n_pos, n_heads, dim, scale, start_pos, ratio, key_row, dtype,
+            nullptr, 0);
     } else {
         index_score_q4_kernel<0><<<grid, 128, 0, gb_stream(stream)>>>(
-            q, index_k, w, mask, mask_stride, score, rows, n_pos, n_heads, dim, scale, start_pos, ratio, key_row, dtype);
+            q, index_k, w, mask, mask_stride, score, rows, n_pos, n_heads, dim, scale, start_pos, ratio, key_row, dtype,
+            nullptr, 0);
+    }
+    return GB_CHECK_LAUNCH();
+}
+
+/// [`gb_dsv4_kvq4_index_score`] with the compressed length and the position read on the device. `n_pos` is the
+/// **capacity** the grid is sized for (a bucket); the kernel derives the exact `(pos + rows) / ratio`, which is also the
+/// score row's stride, so the buffer layout is the host's. `step` is a DEVICE `Dsv4StepPos*`.
+GB_EXPORT int gb_dsv4_kvq4_index_score_step(const void* q, const void* index_k, const float* w, const uint8_t* mask,
+                                            int mask_stride, float* score, int rows, int n_pos, int n_heads, int dim,
+                                            float scale, int start_pos, int ratio, int fmt, int key_row, int dtype,
+                                            const void* step, int pos_delta, void* stream) {
+    if (rows <= 0 || n_pos <= 0 || n_heads <= 0 || dim <= 0 || dim % 32 != 0 || ratio <= 0 || !step) {
+        return (int)cudaErrorInvalidValue;
+    }
+    const Dsv4StepPos* sp = (const Dsv4StepPos*)step;
+    if (rows > 65535) {
+        return (int)cudaErrorInvalidValue;
+    }
+    const dim3 grid = index_score_grid(rows, n_pos, fmt, dim);
+    if (fmt == 1) {
+        index_score_q4_kernel<1><<<grid, 128, 0, gb_stream(stream)>>>(
+            q, index_k, w, mask, mask_stride, score, rows, n_pos, n_heads, dim, scale, start_pos, ratio, key_row, dtype,
+            sp, pos_delta);
+    } else {
+        index_score_q4_kernel<0><<<grid, 128, 0, gb_stream(stream)>>>(
+            q, index_k, w, mask, mask_stride, score, rows, n_pos, n_heads, dim, scale, start_pos, ratio, key_row, dtype,
+            sp, pos_delta);
     }
     return GB_CHECK_LAUNCH();
 }

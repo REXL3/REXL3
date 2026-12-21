@@ -1,7 +1,9 @@
-//! Qwen3.8-Flash-Next (`Qwen4ExpForConditionalGeneration`): text forward, MTP and prefix cache.
+//! Qwen3.8-Flash-Next (`Qwen4ExpForConditionalGeneration`): text forward, MTP, prefix cache, and the vision tower with its
+//! multimodal prefill.
 //!
-//! The text components are built; the vision tower is not. `unbuilt_vision` refuses images
-//! at preflight, while the text engine can start. GPU correctness is gated separately.
+//! The text components and the vision tower are built. `unbuilt_vision` is `None`, so images are served; a pack whose
+//! `vision_config` the loader refuses still serves text, and refuses images by name at request time (`engine::build_engine`).
+//! GPU correctness is gated separately.
 
 pub mod backend;
 pub mod config;
@@ -16,12 +18,15 @@ pub mod mtp_budget;
 pub mod ngram;
 pub mod prefix;
 pub mod spec;
+pub mod tp;
+pub mod tp_boot;
 pub mod weights;
 
 use crate::error::ModelError;
 use crate::family::{BuildCtx, FamilyError, FamilyPlan, MemorySource, ModelFamily, VisionSpec};
 use crate::memory::MemoryOptions;
 use config::FlashNextConfig;
+use gb_cuda::qfn_kv::QfnKvFmt;
 use gb_engine::ServeEngine;
 use gb_sched::{MemoryError, MemoryProfile};
 use serde_json::Value;
@@ -85,7 +90,36 @@ impl ModelFamily for FlashNextFamily {
         if !plan.missing_components().is_empty() {
             return Err(plan.not_built("Qwen3.8-Flash-Next engine"));
         }
-        Ok(Box::new(engine::build_engine(ctx.options)?))
+        let o = ctx.options;
+        // a tensor-parallel group (`tp_boot.rs`): what it cannot run is refused by name, then rank 0's rendezvous socket is bound before
+        // anything is read, so rank 1 can connect while this rank plans and loads. Without a group nothing changes.
+        if let Some(tp) = o.tp.as_ref().filter(|t| t.is_group()) {
+            tp_boot::check_tp_options(o)?;
+            let listener = crate::lockstep::listen(&tp.peer)?;
+            return tp_boot::build_leader(o, &listener, tp);
+        }
+        Ok(Box::new(engine::build_engine(o)?))
+    }
+
+    /// Up to eight ranks: the trunk on each and disjoint owned routed experts, with local slot combines and a canonical
+    /// rank-ordered f32 sum (`tp.rs`, `model_tp.rs`). Deterministic per topology and chunked == whole, not TP=1
+    /// bit identity. `tests/flash_next_tp.rs` covers TP=2 and TP=4 determinism and SP/tail chunk equivalence on GPU.
+    fn max_tp_ranks(&self) -> usize {
+        tp_boot::MAX_TP_RANKS
+    }
+
+    fn run_follower(&self, _plan: FamilyPlan, ctx: &BuildCtx<'_>) -> Result<(), ModelError> {
+        tp_boot::follow(ctx)
+    }
+
+    /// The Qwen3.8 smart-resize preprocessing (`gb_vision::Preprocessing`), the one the Qwen3.5/3.8 family uses: a Flash-Next image
+    /// is preprocessed the same way. `--max-image-tokens` is enforced by the server's limits (the image is refused, not shrunk).
+    fn image_preprocessor(
+        &self,
+        _dir: &Path,
+        _o: &crate::serve::ServeOptions,
+    ) -> Result<Option<std::sync::Arc<dyn gb_vision::preprocessor::ImagePreprocessor>>, ModelError> {
+        Ok(Some(std::sync::Arc::new(gb_vision::Preprocessing::qwen38())))
     }
 }
 
@@ -95,8 +129,8 @@ fn read_config(dir: &Path) -> Result<Value, FamilyError> {
     serde_json::from_str(&text).map_err(|e| FamilyError::Config(format!("config.json: {e}")))
 }
 
-/// The vision component from `vision_config`, when the pack has a complete one (the tower is not built: a server asked for
-/// images refuses by naming it).
+/// The vision component from `vision_config`, when the pack has a complete one (the tower is built: a pack without one serves text,
+/// and a request with images is refused by naming it).
 fn vision_spec(root: &Value) -> Option<VisionSpec> {
     let v = root.get("vision_config")?;
     let get = |k: &str| v.get(k).and_then(|x| x.as_u64()).map(|x| x as usize);
@@ -113,11 +147,17 @@ fn vision_spec(root: &Value) -> Option<VisionSpec> {
 }
 
 /// The memory model of a Flash-Next pack, ready to be evaluated at any serving settings.
+///
+/// The profile is priced in the format the process serves, exactly as the boot prices it: `--kv-dtype` is the flag's surface and
+/// takes only `bf16`, so a flagged or default boot is the bf16 plan, and the experimental `REXL3_QFN_KV=int8|q4` override prices
+/// its own pages so the capabilities output matches the cache the process allocates. A value the format reader refuses is
+/// refused here rather than silently planned as bf16.
 pub struct FlashNextMemorySource(pub FlashNextConfig);
 
 impl MemorySource for FlashNextMemorySource {
     fn profile(&self, opts: &MemoryOptions) -> Result<MemoryProfile, MemoryError> {
-        memory::memory_profile(&self.0, opts)
+        let kv_fmt = QfnKvFmt::configured().map_err(MemoryError::Inconsistent)?;
+        memory::memory_profile_with_kv(&self.0, opts, kv_fmt)
     }
 }
 
@@ -136,6 +176,23 @@ mod tests {
     }
 
     #[test]
+    fn the_memory_source_prices_the_format_the_process_serves() {
+        // the flag's surface is exact (bf16), so a flagged or default boot is the bf16 plan byte for byte, whoever asks
+        let dir = dir_with("memory-source", FLASH_NEXT_CONFIG);
+        let cfg = FlashNextConfig::from_dir(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let opts =
+            MemoryOptions { window_rows: 16, prefill_rows: 512, max_context: 131_072, mtp: false, vision: None, trees: false };
+        let served = FlashNextMemorySource(cfg.clone()).profile(&opts).unwrap();
+        assert_eq!(served, super::memory::memory_profile(&cfg, &opts).unwrap());
+        assert_eq!(
+            served,
+            super::memory::memory_profile_with_kv(&cfg, &opts, gb_cuda::qfn_kv::QfnKvFmt::Bf16).unwrap(),
+            "the capabilities output and the boot plan agree on the default format"
+        );
+    }
+
+    #[test]
     fn the_registry_sends_a_flash_next_pack_here_and_the_plan_names_what_is_missing() {
         let dir = dir_with("probe", FLASH_NEXT_CONFIG);
         let (fam, plan) = Registry::global().probe(&dir).unwrap();
@@ -149,8 +206,13 @@ mod tests {
             .all(|l| l.ffn == Ffn::Moe && l.residual == Residual::Mhc { streams: 4 }));
         assert_eq!((plan.chat_format, plan.drafters.clone()), ("qwen", vec!["mtp", "copy"]));
         assert!(plan.missing_components().is_empty(), "text components are built");
-        assert_eq!(plan.unbuilt_vision(), Some("vision_flash_next"));
+        assert_eq!(plan.unbuilt_vision(), None, "vision_flash_next is built: images are served, not refused");
         assert!(fam.prefix_cache());
+        // the family prepares images the way Qwen3.5/3.8 does (Qwen3.8's smart resize)
+        let o = crate::serve::ServeOptions::new(dir.clone());
+        let pre = fam.image_preprocessor(&dir, &o).unwrap().expect("a preprocessor for a built tower");
+        use gb_vision::preprocessor::ImagePreprocessor;
+        assert_eq!(pre.family(), gb_vision::Preprocessing::qwen38().family());
         // the plan's memory model evaluates at serving settings
         let p = plan.memory_profile(&MemoryOptions { mtp: true, vision: None, ..MemoryOptions::serving_defaults() }).unwrap();
         assert_eq!(p.family(), "qwen_flash_next");

@@ -14,9 +14,10 @@ use crate::error::ModelError;
 use crate::hostmem;
 use crate::pack::PackError;
 use crate::plan::{CacheRequest, MemoryPlan};
-use crate::serve::{gib, memory_options, ServeOptions};
+use crate::serve::{gib, memory_options, ServeOptions, VisionService};
 use gb_engine::{boot, Drafter, Engine, EngineConfig, NoDrafts};
 use gb_sched::{CostModel, MemoryProfile, ModelMemory};
+use std::sync::Arc;
 
 /// The Bailing engine, before its type is erased.
 pub type BailingEngine = Engine<BailingBackend>;
@@ -30,16 +31,8 @@ fn cost_model(with_mtp: bool) -> CostModel {
     }
 }
 
-pub fn check_options(o: &ServeOptions) -> Result<(), ModelError> {
-    if o.vision.is_some() {
-        return Err(ModelError::Config("bailing_moe_v3 has no vision tower".into()));
-    }
-    Ok(())
-}
-
 pub fn build_engine(o: &ServeOptions) -> Result<BailingEngine, ModelError> {
     gb_engine::boot::checkpoint();
-    check_options(o)?;
     let c = super::contract::check_selected().map_err(ModelError::Config)?;
     super::contract::check_built(c).map_err(ModelError::Config)?;
     boot::fact("ling_contract", c.id().to_string());
@@ -49,6 +42,10 @@ pub fn build_engine(o: &ServeOptions) -> Result<BailingEngine, ModelError> {
     let ck = gb_exl3::checkpoint::scan(&o.model_dir, false).map_err(|e| ModelError::Pack(PackError::Io(e.to_string())))?;
     let inv = PackInventory::from_checkpoint(&ck).map_err(|e| ModelError::Config(format!("pack inventory: {e}")))?;
     let pack = BailingPack::from_inventory(&inv, cfg.clone()).map_err(|e| ModelError::Config(e.to_string()))?;
+    // The directory config alone does not know the head's width (`lm_head_bits` is its default 6 until the pack is mapped); the
+    // mapped pack reads it from the trellis (8 for Ling-3.2-Air). Everything planned from here on (the MTP draft head's price
+    // included) must use the pack's own width, not the default.
+    let cfg = pack.config.clone();
     boot::fact("target_layers", cfg.layers.len().to_string());
     let target_fp = crate::fingerprint::fingerprint(&ck);
     boot::fact("target_fingerprint", target_fp.clone());
@@ -73,6 +70,9 @@ pub fn build_engine(o: &ServeOptions) -> Result<BailingEngine, ModelError> {
         h.available = h.available.saturating_sub(weights_bytes);
     }
     let cuda_free = (cuda_free as u64).saturating_sub(weights_bytes);
+    // main's helper, unchanged (`hostmem::planning_free_exact`): this family plans from the host's MemAvailable to the byte. The
+    // device-aware form (`planning_free_exact_on`) is identical on an integrated GB10 and changes the plan on a discrete card,
+    // which is outside this change and untested on such a device.
     let free = hostmem::planning_free_exact(cuda_free, host.as_ref()).saturating_sub(BOOT_OVERHEAD_BYTES);
     let requested_slots = o.slots.max(1);
     let in_place = super::load::embed_in_place();
@@ -134,13 +134,22 @@ pub fn build_engine(o: &ServeOptions) -> Result<BailingEngine, ModelError> {
     boot::fact("plan_kv_pool_tokens", plan.kv_tokens.to_string());
     boot::fact("embedding_table", embed.to_string());
     let reach_planned = if plan.cache.enabled() { reach_tokens(&plan.cache, window_tokens) } else { 0 };
+    let vision_reserve = match base.vision {
+        Some(v) => {
+            profile.vision_reserve_bytes(crate::memory::ENCODERS_IN_FLIGHT, v.concurrent_images(requested_slots)).unwrap_or(0)
+        }
+        None => 0,
+    };
+    boot::fact("plan_vision_reserve_gib", format!("{:.2}", gib(vision_reserve)));
     eprintln!(
-        "rexl3 level=info event=ling31_plan weights_gib={:.1} free_gib={:.1} floor_gib={:.1} post_alloc_reserve_gib={:.1} embed={embed} \
-         chunk={chunk} requested_chunk={} window={window_tokens} kv_pool_tokens={} scratch_gib={:.2} engine_reserve_gib={:.2} entries={} reach_tokens={reach_planned}",
+        "rexl3 level=info event=ling31_plan weights_gib={:.1} free_gib={:.1} floor_gib={:.1} post_alloc_reserve_gib={:.1} \
+         vision_reserve_gib={:.2} embed={embed} chunk={chunk} requested_chunk={} window={window_tokens} kv_pool_tokens={} \
+         scratch_gib={:.2} engine_reserve_gib={:.2} entries={} reach_tokens={reach_planned}",
         gib(weights_bytes),
         gib(free),
         gib(floor_bytes),
         gib(reserve),
+        gib(vision_reserve),
         planned.requested_chunk,
         plan.kv_tokens,
         gib(profile.scratch_bytes()),
@@ -255,6 +264,32 @@ pub fn build_engine(o: &ServeOptions) -> Result<BailingEngine, ModelError> {
         make,
     )
     .build();
+    // The Ling-3.2-Air tower becomes the server's image encoder once the engine is allocated: the plan held back the tower's fp16
+    // weights, its encoder workspace at the token cap and a feature buffer per image in flight (`vision_reserve_gib` on the
+    // `ling31_plan` line, from `MemoryProfile::vision_reserve_bytes`). The 333 tensors are read from the pack's shards now, so the
+    // host copy of the tower is held only here.
+    if let (Some(slot), Some(_)) = (o.vision.as_ref(), cfg.vision.as_ref()) {
+        let vision =
+            pack.weights.vision.as_ref().ok_or_else(|| ModelError::Config("the pack's weight map has no vision tower".into()))?;
+        let host =
+            super::vision_serve::load_tower(&cfg, &o.model_dir, &pack.weights.files, vision).map_err(ModelError::Config)?;
+        // the image-feature budget: one largest-image feature buffer per image that can be in flight (every slot x the
+        // server's images per request), as the other vision families lease it
+        let opts = crate::memory::VisionOptions {
+            max_image_tokens: o.max_image_tokens,
+            max_images_per_request: crate::memory::VisionOptions::SERVER_DEFAULT.max_images_per_request,
+        };
+        let per_image = super::vision::feature_bytes(o.max_image_tokens.min(super::vision::MAX_IMAGE_TOKENS), cfg.hidden);
+        let concurrent = opts.concurrent_images(slots);
+        let budget = crate::serve::FeatureBudget::new(per_image.saturating_mul(concurrent));
+        eprintln!(
+            "rexl3 event=ling32_vision_budget feature_mib_per_image={:.1} concurrent_images={concurrent} total_mib={:.1}",
+            per_image as f64 / 1048576.0,
+            (per_image.saturating_mul(concurrent)) as f64 / 1048576.0
+        );
+        let enc = super::vision_serve::BailingEncoder::new(host, o.max_image_tokens, budget)?;
+        let _ = slot.set(Arc::new(VisionService::new(Box::new(enc), o.max_image_tokens)));
+    }
     // what the load and the build freed goes back to the box (`release_freed_heap`), on its own thread: readiness does not wait for it
     drop(pack);
     let _ = std::thread::Builder::new().name("ling-heap-trim".into()).spawn(|| release_freed_heap("ready"));
@@ -355,8 +390,10 @@ pub fn family_floor_bytes(floor_bytes: u64) -> u64 {
 }
 
 /// The plan `build_engine` boots with, and the free bytes it was made from. `free_after_weights`: what is free once the weights are
-/// resident (`MemAvailable` less the plan's device regions); `reserve`: [`post_alloc_reserve_bytes`], taken out before planning. The
-/// prefix cache is sized from the window as Qwen3.8, GLM and Flash-Next size theirs (`plan_memory_cached_windowed`,
+/// resident (`MemAvailable` less the plan's device regions); `reserve`: [`post_alloc_reserve_bytes`], taken out before planning;
+/// `vision_reserve`: what the vision tower holds on the device (its fp16 weights, its encoder workspace at the token cap and the
+/// feature buffers of the images in flight, [`gb_sched::MemoryProfile::vision_reserve_bytes`]), zero when images are not served.
+/// The prefix cache is sized from the window as Qwen3.8, GLM and Flash-Next size theirs (`plan_memory_cached_windowed`,
 /// `docs/PREFIX_CACHE_SIZING.md` section 5): its pages first, enough for one `window_tokens` prefix, then its snapshot slots
 /// (`snapshot_bytes`: [`super::backend::snapshot_fixed_bytes`]). Both live in host RAM for this family (see `build_engine`).
 #[allow(clippy::too_many_arguments)]
@@ -367,6 +404,7 @@ pub fn plan_after_weights(
     floor_bytes: u64,
     slots: usize,
     kv_tokens_cap: u64,
+    vision_reserve: u64,
     cache: crate::plan::CacheRequest,
     snapshot_bytes: u64,
     window_tokens: u64,
@@ -378,7 +416,7 @@ pub fn plan_after_weights(
         floor_bytes,
         slots,
         kv_tokens_cap,
-        0,
+        vision_reserve,
         cache,
         snapshot_bytes,
         0,
@@ -609,6 +647,16 @@ fn judge(inp: &PlanInputs, chunk: usize) -> Result<Result<Chosen, Rejected>, Mod
     let (mem_opts, profile) = (inp.profile_at)(chunk)?;
     let reserve = post_alloc_reserve_bytes(inp.cfg, inp.slots, inp.with_mtp, inp.in_place, inp.kv_tokens_cap);
     let scratch_bytes = profile.scratch_bytes();
+    // The tower's device bytes are not an item of `AllocPlan`: the plan must hold them back itself, as GLM and the Nemotron
+    // omni family do (`profile.vision_reserve_bytes`: the fp16 tower weights, its encoder workspace at the token cap, and one
+    // feature buffer per image in flight). Zero for a text pack and under `--no-vision`.
+    // `ENCODERS_IN_FLIGHT` (one): encodes are serialised under the encoder's lock, so one scratch set is alive at a time.
+    let vision_reserve = match inp.base.vision {
+        Some(v) => profile
+            .vision_reserve_bytes(crate::memory::ENCODERS_IN_FLIGHT, v.concurrent_images(inp.slots))
+            .map_err(|e| ModelError::Config(e.to_string()))?,
+        None => 0,
+    };
     let refuse = |reason: String, kv_pool_tokens: u64, entries: usize| Rejected {
         chunk,
         reason,
@@ -624,6 +672,7 @@ fn judge(inp: &PlanInputs, chunk: usize) -> Result<Result<Chosen, Rejected>, Mod
         inp.floor_bytes,
         inp.slots,
         inp.kv_tokens_cap,
+        vision_reserve,
         inp.cache,
         inp.snapshot_bytes,
         inp.window_tokens,
@@ -1052,11 +1101,12 @@ mod tests {
         // the GPU boot cannot run here: pin the lines that decide what the plan is sized from (the guard of `serve::tests` for the families
         // that are not in its list). The free bytes go through `hostmem::planning_free_exact` (the host's MemAvailable to the byte: this
         // family's plan is too narrow for the whole-GiB rounding the others use), never the smaller of two figures; the admission comes from
-        // `MemoryPlan::admission` so it declares the pool; the boot plans through `plan_boot`, which refuses a pool short of the window and a
+        // `MemoryPlan::pools` so it declares the pool; the boot plans through `plan_boot_to_fit`, which refuses a pool short of the window and a
         // cache of fewer than two entries.
         let code = include_str!("engine.rs").split("#[cfg(test)]").next().unwrap();
         assert!(!code.contains("hostmem::planning_free("), "build_engine rounds MemAvailable down to a whole GiB again");
         for needle in [
+            // main's helper, unchanged: this family plans from MemAvailable to the byte, integrated device or not
             "hostmem::planning_free_exact(cuda_free",
             "plan.pools(mm, slots, window_tokens as usize)",
             "plan_boot_to_fit(&inputs, FIT_MIN_WINDOW_TOKENS)",

@@ -6,6 +6,7 @@ pub mod tools;
 pub mod vision;
 
 use crate::api::ApiError;
+use crate::chat_data::DataPolicy;
 use crate::chat_format::{render_normalized, ChatFormat, FormatEntry, RenderedChat};
 use crate::template::{ChatTemplate, TemplateError};
 use crate::tokenizer::Tok;
@@ -28,6 +29,25 @@ fn open(dir: &Path) -> Result<Box<dyn ChatFormat>, String> {
     }
     Ok(Box::new(f))
 }
+
+/// What stays a control token inside message data. In an assistant message a client sends back as generated: the reasoning block,
+/// the tool-call markup and the grounding box. Everywhere: `/nothink`, an added token that is ordinary instruction text, not turn or
+/// call structure.
+pub const DATA_POLICY: DataPolicy = DataPolicy {
+    assistant: &[
+        "<think>",
+        "</think>",
+        "<tool_call>",
+        "</tool_call>",
+        "<arg_key>",
+        "</arg_key>",
+        "<arg_value>",
+        "</arg_value>",
+        "<|begin_of_box|>",
+        "<|end_of_box|>",
+    ],
+    everywhere: &["/nothink"],
+};
 
 pub struct GlmFormat {
     template: ChatTemplate,
@@ -70,6 +90,22 @@ impl ChatFormat for GlmFormat {
 
     fn starts_in_reasoning(&self, prompt: &str) -> bool {
         prompt.ends_with("<think>")
+    }
+
+    /// Message data is encoded as text (`chat_data`): a request with no control-token spelling in it encodes as before.
+    fn encode_chat(
+        &self,
+        tok: &Tok,
+        messages: &Value,
+        kwargs: &Map<String, Value>,
+        max_bytes: usize,
+    ) -> Option<Result<(Vec<u32>, bool), ApiError>> {
+        if messages.as_array().is_some_and(|m| m.is_empty()) {
+            return Some(self.render(messages, kwargs).map(|_| (Vec::new(), false)).map_err(crate::chat_data::template_error));
+        }
+        Some(crate::chat_data::encode_template_chat(tok, &self.template, &DATA_POLICY, messages, kwargs, max_bytes, |t| {
+            self.starts_in_reasoning(t)
+        }))
     }
 
     fn tool_syntax(&self) -> ToolSyntax {

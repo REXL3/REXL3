@@ -58,22 +58,91 @@ pub type Dsv41GroupEngine = Engine<Dsv41Backend<super::tp_runtime::TpLeader<Dsv4
 /// replaced by the first measurement on a device (`tests/dsv41_bench.rs`, which does not exist yet).
 pub(super) const STEP_MS: &[(usize, f64)] = &[(1, 1.0), (super::model::WINDOW_ROWS, 1.0)];
 
-/// Rows of one prefill chunk on a single node at the default `--prefill-chunk` (4096): see [`chunk_rows_for`].
+/// Rows of one prefill chunk on a single node at the shipping `--prefill-chunk` default (4,096) when no larger
+/// candidate fits: see [`chunk_rows_for`] and [`pick_auto_chunk_rows`]. The tight-fit floor — 512-row scratch
+/// (`0.293 GiB`) keeps `MemAvailable` cleanly above `1.0 GiB` through 262K NIAH-100% while still running above the
+/// 512-row FP8/flash prefill crossover. Tensor-parallel ranks (half the experts per node) and explicit
+/// `--prefill-chunk` overrides keep full chunks up to `MAX_ROWS` (4,096).
 pub const ADMISSION_CHUNK_ROWS: usize = 512;
 
-/// Rows of one prefill chunk this rank's model is built at, and so the rows admission prices its scratch at: the one source
-/// of the number for the price ([`request_for`]), the group's boot gate ([`gate_for_rank`]) and the build ([`load_rank`]'s
-/// `chunk_rows`).
-///
-/// A single node at the default `--prefill-chunk` (4096) runs [`ADMISSION_CHUNK_ROWS`] (512) rows a chunk. Any other
-/// single-node chunk, and every rank of a tensor-parallel group, runs `--prefill-chunk` rows capped at the kernels'
-/// `MAX_ROWS` (2048).
+/// Candidate chunk rows the single-node auto-sizer tries, largest first: the CLI default (4,096) down to the
+/// tight-fit floor ([`ADMISSION_CHUNK_ROWS`]).
+pub const AUTO_CHUNK_ROWS: [usize; 4] = [4096, 2048, 1024, 512];
+
+/// Free bytes admission must still report after pricing a candidate chunk for the single-node auto-sizer to take it:
+/// `5.75 GiB`. Measured on 121 GiB GB10 hosts across 4× `gb10_baseline` + 8× consecutive `262K` NIAH qualification
+/// probes, booting `1.55bpw` at `chunk_rows = 4096` with `5.45–5.65 GiB` admission free dipped to `0.42–0.76 GiB`
+/// `MemAvailable` under sustained 262K context sweeps; `5.75 GiB` keeps `1214` at 262K (`5.88 GiB` free) on the full
+/// `4,096` while stepping `1.55bpw` (`5.45–5.65 GiB` at 4,096; `6.50 GiB` at 2,048) cleanly to `2,048` (`+730 MiB`
+/// headroom) with bit-identical E4M3 MLA+shared numerics across every chunk width.
+pub const SINGLE_NODE_AUTO_CHUNK_MIN_FREE: u64 = 23 << 28; // 5.75 GiB
+
+/// Rows of one prefill chunk this rank's model is built at on the explicit paths, and the rows a caller that has no
+/// admission to consult ([`request_for`] with no pack) prices: an explicit `--prefill-chunk` override and every rank of
+/// a tensor-parallel group keep `--prefill-chunk` clamped to `MAX_ROWS` (4,096); a single node at the CLI's default
+/// `--prefill-chunk` (4,096) falls back to [`ADMISSION_CHUNK_ROWS`] here and is resolved from admission by
+/// [`pick_auto_chunk_rows`] in [`admit_pack`] (the one source of the number for the price, the group's boot gate and
+/// the build).
 pub(super) fn chunk_rows_for(o: &ServeOptions) -> usize {
     let is_tp = o.tp.as_ref().is_some_and(|t| t.is_group());
     if !is_tp && o.prefill_chunk == 4096 {
         ADMISSION_CHUNK_ROWS
     } else {
         o.prefill_chunk.clamp(1, gb_cuda::dsv4_attn::MAX_ROWS)
+    }
+}
+
+/// Whether this boot uses the single-node admission-driven chunk auto-sizer: one rank at the CLI's default
+/// `--prefill-chunk` (4,096). Explicit overrides and every rank of a TP group keep their chunk verbatim.
+fn auto_chunk_rows(o: &ServeOptions) -> bool {
+    !o.tp.as_ref().is_some_and(|t| t.is_group()) && o.prefill_chunk == 4096
+}
+
+/// Pick the largest candidate in [`AUTO_CHUNK_ROWS`] whose admission keeps every routed expert resident
+/// (`streamed_expert_bytes == 0` — NEVER trade expert residency for chunk size) and leaves at least
+/// [`SINGLE_NODE_AUTO_CHUNK_MIN_FREE`] free bytes; [`ADMISSION_CHUNK_ROWS`] when none does.
+fn pick_auto_chunk_rows(
+    cfg: &DeepseekV41Config,
+    probe: &LoadPlan,
+    o: &ServeOptions,
+    device: u64,
+    window_bytes: u64,
+    slab_limit: Option<u64>,
+    kv: super::alloc::KvQuant,
+) -> Result<usize, ModelError> {
+    for rows in AUTO_CHUNK_ROWS {
+        let mut req = request_for_kv(window_bytes, o, device, rows, kv)?;
+        req.vision_feature_bytes = planned_vision_feature_bytes(cfg, o, req.slots);
+        let slab = match slab_limit {
+            Some(b) => b.min(probe.expert_bytes),
+            None => plan::largest_slab(probe, cfg, &req),
+        };
+        req.expert_slab_bytes = slab;
+        let Ok(admission) = plan::admit(probe, cfg, &req) else { continue };
+        if admission.streamed_expert_bytes == 0 && admission.free_bytes >= SINGLE_NODE_AUTO_CHUNK_MIN_FREE {
+            return Ok(rows);
+        }
+    }
+    Ok(ADMISSION_CHUNK_ROWS)
+}
+
+/// The one resolved chunk-rows decision: the static explicit/TP value, or the admission-driven pick on a single node
+/// at the CLI default. `probe` is the zero-slab plan the pick prices (`None` is legal only on the explicit path).
+#[allow(clippy::too_many_arguments)]
+fn resolve_chunk_rows(
+    cfg: &DeepseekV41Config,
+    probe: Option<&LoadPlan>,
+    o: &ServeOptions,
+    device: u64,
+    window_bytes: u64,
+    slab_limit: Option<u64>,
+    kv: super::alloc::KvQuant,
+) -> Result<usize, ModelError> {
+    if auto_chunk_rows(o) {
+        let probe = probe.ok_or_else(|| ModelError::Config("the chunk auto-sizer needs a load plan".into()))?;
+        pick_auto_chunk_rows(cfg, probe, o, device, window_bytes, slab_limit, kv)
+    } else {
+        Ok(chunk_rows_for(o))
     }
 }
 
@@ -248,9 +317,17 @@ pub fn admit_pack(
 ) -> Result<(LoadPlan, Admission), ModelError> {
     let floor = floor_for(o);
     let device = limits.device_bytes.unwrap_or_else(|| usable_bytes(floor));
-    let req0 = request_for(load::window_bytes_for(w, plan::DEFAULT_STREAM_WINDOW_BYTES), o, device)?;
+    let window_bytes = load::window_bytes_for(w, plan::DEFAULT_STREAM_WINDOW_BYTES);
     // the slab is whatever the caller asked for, or the largest that fits at these settings — of the RANK's OWN experts
     let probe = LoadPlan::build_maybe(w, 0, shard).map_err(|e| ModelError::Config(e.to_string()))?;
+    // the chunk rows admission prices: on a single node at the CLI default, the largest candidate whose admission keeps
+    // all routed experts resident with headroom; explicit overrides and TP ranks keep their flag verbatim
+    let kv = super::alloc::KvQuant::from_fmt(
+        gb_cuda::dsv4_kvq4::configured_fmt(gb_cuda::dsv4_kvq4::KvFmt::F16).map_err(ModelError::Config)?,
+    );
+    let prefill_rows = resolve_chunk_rows(cfg, Some(&probe), o, device, window_bytes, limits.expert_slab_bytes, kv)?;
+    let mut req0 = request_for_kv(window_bytes, o, device, prefill_rows, kv)?;
+    req0.vision_feature_bytes = planned_vision_feature_bytes(cfg, o, req0.slots);
     let slab = match limits.expert_slab_bytes {
         Some(b) => b.min(probe.expert_bytes),
         None => plan::largest_slab(&probe, cfg, &req0),
@@ -263,10 +340,29 @@ pub fn admit_pack(
     Ok((plan, admission))
 }
 
-/// Admission's question, less the slab: the context, the slots, the cache format, the chunk it prices, the streaming window, and the
-/// device the answer is judged against. Everything admission reads that is not the expert budget. `window_bytes` is the
-/// streaming window as the layout will allocate it ([`load::window_bytes_for`]).
-fn request_for(window_bytes: u64, o: &ServeOptions, device: u64) -> Result<AdmissionRequest, ModelError> {
+/// Admission's question, less the slab: the context, the slots, the cache format, the chunk it prices (the static
+/// fallback — [`request_for_rows`] is the seam [`admit_pack`] uses once the chunk is resolved), the streaming window,
+/// and the device the answer is judged against. Everything admission reads that is not the expert budget.
+/// `window_bytes` is the streaming window as the layout will allocate it ([`load::window_bytes_for`]).
+fn request_for_rows(
+    window_bytes: u64,
+    o: &ServeOptions,
+    device: u64,
+    prefill_rows: usize,
+) -> Result<AdmissionRequest, ModelError> {
+    let kv = super::alloc::KvQuant::from_fmt(
+        gb_cuda::dsv4_kvq4::configured_fmt(gb_cuda::dsv4_kvq4::KvFmt::F16).map_err(ModelError::Config)?,
+    );
+    request_for_kv(window_bytes, o, device, prefill_rows, kv)
+}
+
+fn request_for_kv(
+    window_bytes: u64,
+    o: &ServeOptions,
+    device: u64,
+    prefill_rows: usize,
+    kv: super::alloc::KvQuant,
+) -> Result<AdmissionRequest, ModelError> {
     // the pool is one whole window per slot (`finish_engine` admits `context x slots`): `--kv-tokens` is refused here, not ignored
     crate::plan::refuse_kv_tokens_fixed(
         o.kv_tokens,
@@ -287,17 +383,20 @@ fn request_for(window_bytes: u64, o: &ServeOptions, device: u64) -> Result<Admis
     // runs q4 ([`build_engine`] and [`build_engine_group`] set the variable first); fp16 is the fallback only for a direct
     // `build_limited` call. The price and the planes the model allocates are the same format because both read it from this
     // request.
-    req.kv = super::alloc::KvQuant::from_fmt(
-        gb_cuda::dsv4_kvq4::configured_fmt(gb_cuda::dsv4_kvq4::KvFmt::F16).map_err(ModelError::Config)?,
-    );
-    // The chunk admission prices: the rows this rank's model is built at ([`chunk_rows_for`]), so the scratch admission
-    // charges is the scratch the build allocates (512 rows on a single node at the default chunk, 2048 on a group's rank).
-    req.prefill_rows = chunk_rows_for(o);
+    req.kv = kv;
+    // The chunk admission prices: the rows this rank's model is built at, so the scratch admission charges is the
+    // scratch the build allocates. [`admit_pack`] resolves it from admission on a single node at the default chunk;
+    // this function's own callers (no pack to price) take the static fallback ([`chunk_rows_for`]).
+    req.prefill_rows = prefill_rows;
     // The streaming window is device memory and is charged before the slab is sized: a plan that spent the last 4 GiB on experts would
     // leave the tail nowhere to land. It is zero when the whole bank fits, which `expert_terms` decides.
     // priced as the layout will allocate it: whole layer quotas of the largest record, not the raw budget
     req.window_bytes = window_bytes;
     Ok(req)
+}
+
+fn request_for(window_bytes: u64, o: &ServeOptions, device: u64) -> Result<AdmissionRequest, ModelError> {
+    request_for_rows(window_bytes, o, device, chunk_rows_for(o))
 }
 
 pub fn build_engine(o: &ServeOptions) -> Result<Dsv41Engine, ModelError> {
@@ -398,7 +497,7 @@ fn gate_for_rank(o: &ServeOptions, sr: &ScannedRank) -> Result<super::tp_runtime
         sr.admission.slots,
         sr.admission.context.div_ceil(crate::kvtables::BLOCK_TOKENS),
         sr.admission.context,
-        chunk_rows_for(o),
+        sr.admission.prefill_rows,
         super::tp_runtime::Dsv41Facts::of(o, sr.admission.kv.fmt()),
     );
     Ok(match o.tp.as_ref() {
@@ -732,7 +831,7 @@ pub fn build_group_limited(
 fn admission_line(admission: &plan::Admission) -> String {
     format!(
         "rexl3 event=dsv41_admission resident_gib={:.3} mtp_experts_gib={:.3} slab_gib={:.3} streamed_gib={:.3} kv_gib={:.3} scratch_gib={:.3} \
-         planes_gib={:.3} rope_gib={:.3} reserve_gib={:.3} headroom_gib={:.3} context={} total_gib={:.3} free_gib={:.3}",
+         planes_gib={:.3} rope_gib={:.3} reserve_gib={:.3} headroom_gib={:.3} context={} total_gib={:.3} free_gib={:.3} chunk_rows={}",
         gib(admission.resident_bytes),
         gib(admission.mtp_expert_bytes),
         gib(admission.expert_slab_bytes),
@@ -747,7 +846,8 @@ fn admission_line(admission: &plan::Admission) -> String {
         gib(admission.headroom_bytes),
         admission.context,
         gib(admission.total_bytes),
-        gib(admission.free_bytes)
+        gib(admission.free_bytes),
+        admission.prefill_rows
     )
 }
 
@@ -757,6 +857,40 @@ pub(crate) struct LoadedRank {
     pub model: Dsv41Model,
     pub final_admission: plan::Admission,
     pub per_token: u64,
+}
+
+/// The vision features the encoder's budget holds, in host rows: `cap x OUT_HIDDEN x 4` bytes a row image, for every image that can be
+/// in flight — `slots x max_images_per_request`, padded up to the floor [`vision_feature_floor`] picks.
+pub(crate) fn vision_feature_budget_bytes(cap: usize, slots: usize, max_images_per_request: usize) -> u64 {
+    let in_flight = (slots.max(1) as u64).saturating_mul(max_images_per_request.max(1) as u64).max(vision_feature_floor(slots));
+    (cap as u64).saturating_mul(vision::OUT_HIDDEN as u64).saturating_mul(4).saturating_mul(in_flight)
+}
+
+/// The in-flight image floor, on top of `slots x max_images_per_request`: **eight** on a multi-slot boot (the encoder's
+/// own floor, which the default 2-slot boot reaches anyway), **two** on a one-slot boot. One slot can only ever have
+/// one request's images in flight, so the eight-image floor was pure padding there: at the 1,000-token cap a row image
+/// is `1,000 x 5,120 x 4` = 19.53 MiB, and the floor held six of them — **117.2 MiB** — on a 1M-context boot whose
+/// post-boot `MemAvailable` is 1.50 GiB (`chunk=4096`). The budget still holds every image the one in-flight request
+/// may carry (`max_images_per_request`), so nothing is refused that was served before.
+pub(crate) const fn vision_feature_floor(slots: usize) -> u64 {
+    if slots <= 1 {
+        2
+    } else {
+        8
+    }
+}
+
+/// What the boot plan reserves for the vision encoder's concurrent feature budget: `0` when `--no-vision` (`o.vision.is_none()`)
+/// or when the pack has no vision tower; otherwise [`vision_feature_budget_bytes`] at the resolved per-image token cap and slots.
+pub(crate) fn planned_vision_feature_bytes(cfg: &DeepseekV41Config, o: &ServeOptions, slots: usize) -> u64 {
+    if o.vision.is_none() {
+        return 0;
+    }
+    let Some(v) = cfg.vision.as_ref() else {
+        return 0;
+    };
+    let cap = o.max_image_tokens.min(v.max_image_tokens).min(vision::MAX_IMAGE_TOKENS);
+    vision_feature_budget_bytes(cap, slots, o.max_images_per_request)
 }
 
 /// One rank's weight load — phases one and two of the boot, the whole device path from the plan to a bound model.
@@ -851,7 +985,7 @@ fn load_rank(
     // the model's own state: the DSA planes (~0.56 GiB q4) and the scratch (~0.13 GiB). Before the slab, so the measurement sees them.
     let chunk_rows = match pinned {
         Some(p) => p.chunk_rows,
-        None => chunk_rows_for(o),
+        None => admission.prefill_rows,
     };
     let mut model = Dsv41Model::new(
         cfg.clone(),
@@ -886,17 +1020,21 @@ fn load_rank(
         }
     }
     let mut vision_pub: Option<(&crate::serve::VisionSlot, super::vision_serve::Dsv41Encoder)> = None;
+    let mut vision_features = 0u64;
     if let (Some(slot), Some(v)) = (&o.vision, cfg.vision.as_ref()) {
         let cap = o.max_image_tokens.min(v.max_image_tokens).min(vision::MAX_IMAGE_TOKENS);
         let tower =
             vision::Dsv4VisionTower::bind(v, &vision::TowerOptions::new(cap), &|name, _want| regions.tensor(&layout0, name))?;
-        let (weights_gib, scratch_gib) = (gib(tower.weight_bytes()), gib(tower.scratch_bytes()));
+        let (weights_gib, scratch_gib) = (gib(tower.weight_bytes()), gib(tower.scratch_bytes_built()));
+        let scratch_held_gib = gib(tower.scratch_bytes());
         let pp = super::image_preprocessor(&o.model_dir, o)?.map(|p| p.id()).unwrap_or_default();
-        let features = (cap as u64) * vision::OUT_HIDDEN as u64 * 4 * 8; // eight images in flight, host rows
-        let enc = super::vision_serve::Dsv41Encoder::new(tower, crate::serve::FeatureBudget::new(features), &pp, cap)?;
+        let planned_slots = if o.slots_auto { 1 } else { o.slots };
+        vision_features = vision_feature_budget_bytes(cap, planned_slots, o.max_images_per_request);
+        let enc = super::vision_serve::Dsv41Encoder::new(tower, crate::serve::FeatureBudget::new(vision_features), &pp, cap)?;
         eprintln!(
-            "rexl3 event=dsv41_vision tokens={cap} weights_gib={weights_gib:.3} scratch_gib={scratch_gib:.3} features_mib={:.0}",
-            features as f64 / 1048576.0
+            "rexl3 event=dsv41_vision tokens={cap} weights_gib={weights_gib:.3} scratch_gib={scratch_gib:.3} \
+             scratch_held_gib={scratch_held_gib:.3} features_mib={:.0}",
+            vision_features as f64 / 1048576.0
         );
         vision_pub = Some((slot, enc));
     }
@@ -911,7 +1049,7 @@ fn load_rank(
     // the boot, for the first request as well as the prefix snapshots and the memory monitor, is the floor and the post-ready reserve.
     let post_margin = if std::env::var_os("REXL3_DSV41_POST_READY_MARGIN_GIB").is_some() { post_ready_margin_bytes() } else { 0 };
     let fwd_reserve = if std::env::var_os("REXL3_DSV41_FORWARD_RESERVE_GIB").is_some() { forward_reserve_bytes() } else { 0 };
-    let margin = post_margin.saturating_add(fwd_reserve);
+    let margin = post_margin.saturating_add(fwd_reserve).saturating_add(vision_features);
     // the post-ready reserve: what must still be free after the boot for the prefix-snapshot pool and the memory monitor
     let reserve = post_ready_reserve_bytes();
     let measured = settle_and_measure(&o.model_dir).ok_or_else(|| {
@@ -1033,7 +1171,8 @@ fn load_rank(
     // already contains it (the CUDA context, the page tables and the host heap were all allocated before it was taken), so charging it
     // twice would hold ~0.7 GiB of experts out of the slab for nothing. The device figure is the one admission was given, so the terms
     // stay comparable with the prediction; the *real* headroom at ready is the `stage=ready` mark, which is what `dsv41_slab` reports.
-    let mut req = request_for(win_bytes, o, admission.device_bytes)?;
+    let mut req = request_for_rows(win_bytes, o, admission.device_bytes, admission.prefill_rows)?;
+    req.vision_feature_bytes = vision_features;
     req.expert_slab_bytes = layout.slab_bytes;
     req.runtime_reserve_bytes = Some(0);
     let needed_dev = plan2.resident_bytes
@@ -1043,7 +1182,8 @@ fn load_rank(
         + plan::attn_planes_bytes(cfg, req.context, req.slots, req.kv)
         + super::model::Scratch::bytes_for(cfg, super::model::scratch_rows(req.prefill_rows), req.context)
         + plan::rope_bytes(cfg, req.context)
-        + req.headroom_bytes;
+        + req.headroom_bytes
+        + req.vision_feature_bytes;
     req.device_bytes = req.device_bytes.max(needed_dev);
     let final_admission = plan::admit(&plan2, cfg, &req).map_err(|e| ModelError::Config(e.to_string()))?;
     let _ = mem_mark("ready");
@@ -1366,6 +1506,31 @@ mod tests {
     }
 
     #[test]
+    fn the_vision_feature_budget_scales_with_images_in_flight_and_floors_per_slot_count() {
+        let per_row = vision::OUT_HIDDEN as u64 * 4;
+        // a one-slot boot floors at two images: one request's own images, never the encoder's eight
+        assert_eq!(vision_feature_floor(1), 2);
+        assert_eq!(vision_feature_floor(0), 2, "degenerate settings are a one-slot boot");
+        assert_eq!(vision_feature_floor(2), 8);
+        assert_eq!(vision_feature_floor(8), 8);
+        assert_eq!(vision_feature_budget_bytes(1, 1, 4), 4 * per_row, "the one slot's own four images");
+        assert_eq!(vision_feature_budget_bytes(1, 1, 1), 2 * per_row, "the two-image floor");
+        // a multi-slot boot keeps the encoder's eight-image floor, to the byte
+        assert_eq!(vision_feature_budget_bytes(1, 2, 4), 8 * per_row);
+        // past it the budget follows the images in flight
+        assert_eq!(vision_feature_budget_bytes(1, 2, 16), 32 * per_row);
+        assert_eq!(vision_feature_budget_bytes(1, 1, 32), 32 * per_row);
+        assert_eq!(vision_feature_budget_bytes(1, 0, 0), 2 * per_row, "degenerate settings plan at the floor");
+        // the per-image cap multiplies it
+        assert_eq!(vision_feature_budget_bytes(3, 2, 16), 3 * 32 * per_row);
+        // what the one-slot floor change buys at the 1,000-token cap the 1M boot runs: six row images
+        let cap = vision::MAX_IMAGE_TOKENS;
+        let before = (cap * vision::OUT_HIDDEN * 4 * 8) as u64;
+        let after = vision_feature_budget_bytes(cap, 1, 1);
+        assert_eq!(before - after, 122_880_000, "six row images of 1,000 x 5,120 f32 = 117.2 MiB");
+    }
+
+    #[test]
     fn kv_tokens_is_refused_by_name_because_the_pool_is_one_window_per_slot() {
         let mut o = options();
         o.kv_tokens = Some(65_536);
@@ -1376,7 +1541,8 @@ mod tests {
     /// Admission prices the model's scratch at the rows the rank builds it at, on a single node and on each rank of a
     /// tensor-parallel group: the rows [`request_for`] prices ([`plan::model_rows`]) are the rows the build's `chunk_rows`
     /// ([`chunk_rows_for`], also the group gate's, which a follower is built at) gives [`super::super::model::scratch_rows`].
-    /// A group rank used to be priced at 512 rows and built at 2048.
+    /// A group rank used to be priced at 512 rows and built at 2048; a single node used to be built at 512 whatever the
+    /// flag said.
     #[test]
     fn the_scratch_is_priced_at_the_rows_the_rank_builds() {
         let cfg = real();
@@ -1390,12 +1556,12 @@ mod tests {
         };
         // (case, options, the rows the rank's scratch is built at)
         let cases = [
-            ("tp1, default chunk", with(4096, None), 512),
+            ("tp1, default chunk", with(4096, None), ADMISSION_CHUNK_ROWS),
             ("tp1, --prefill-chunk 1024", with(1024, None), 1024),
             ("tp1, --prefill-chunk 2048", with(2048, None), 2048),
             ("tp1, --prefill-chunk 16", with(16, None), super::super::model::WINDOW_ROWS),
-            ("tp2 rank 0, default chunk", with(4096, group(0)), 2048),
-            ("tp2 rank 1, default chunk", with(4096, group(1)), 2048),
+            ("tp2 rank 0, default chunk", with(4096, group(0)), 4096),
+            ("tp2 rank 1, default chunk", with(4096, group(1)), 4096),
             ("tp2 rank 0, --prefill-chunk 1024", with(1024, group(0)), 1024),
             ("tp2 rank 1, --prefill-chunk 1024", with(1024, group(1)), 1024),
         ];
@@ -1411,6 +1577,106 @@ mod tests {
                     "{case} at {ctx}"
                 );
             }
+        }
+    }
+
+    /// A synthetic probed plan matching the 1214 pack's measured terms (boot log: resident 8.700 GiB, MTP 2.389 GiB,
+    /// experts 98.318 GiB), so the chunk auto-sizer can be exercised without the pack on disk.
+    fn synthetic_probe() -> LoadPlan {
+        let gib_f = |g: f64| (g * (1u64 << 30) as f64) as u64;
+        LoadPlan {
+            items: Vec::new(),
+            resident_bytes: gib_f(8.700),
+            mtp_expert_bytes: gib_f(2.389),
+            expert_bytes: gib_f(98.318),
+            sidecar_bytes: 0,
+            expert_budget_bytes: 0,
+            resident_experts: 0,
+            streamed_expert_bytes: 0,
+        }
+    }
+
+    /// The single-node chunk auto-sizer: the 1214 pack at 121 GiB picks 4,096 rows (all experts resident) at both 262K
+    /// and 1M; tightening the device steps 4,096 → 2,048 → 1,024 → 512; it never streams an expert to keep a larger
+    /// chunk; explicit non-4,096 overrides and every TP rank keep their flag verbatim.
+    #[test]
+    fn admission_driven_chunk_selection_picks_the_largest_resident_candidate_and_steps_down() {
+        let cfg = real();
+        let probe = synthetic_probe();
+        let kv = KvQuant::Q4;
+        let mk = |ctx: usize, chunk: usize| {
+            let mut o = options();
+            o.slots = 1;
+            o.slots_auto = false;
+            o.max_model_len = ctx;
+            o.vision = None;
+            o.kv_tokens = None;
+            o.prefill_chunk = chunk;
+            o
+        };
+        // 121 GiB, both contract contexts: full 4,096-row chunk with every routed expert resident and >= 5.75 GiB free
+        assert_eq!(SINGLE_NODE_AUTO_CHUNK_MIN_FREE, 23 << 28, "the single-node auto chunk floor is 5.75 GiB");
+        for ctx in [262_144usize, 1_048_576] {
+            let o = mk(ctx, 4096);
+            assert!(auto_chunk_rows(&o), "single node at the CLI default chunk is auto-sized");
+            let rows = resolve_chunk_rows(&cfg, Some(&probe), &o, 121 << 30, 0, None, kv).unwrap();
+            assert_eq!(rows, 4096, "121 GiB at {ctx}: the full 4,096-row chunk fits with all experts resident");
+            let mut req = request_for_kv(0, &o, 121 << 30, rows, kv).unwrap();
+            req.vision_feature_bytes = planned_vision_feature_bytes(&cfg, &o, req.slots);
+            req.expert_slab_bytes = probe.expert_bytes;
+            let a = plan::admit(&probe, &cfg, &req).unwrap();
+            assert_eq!(a.streamed_expert_bytes, 0, "the picked chunk never streams an expert");
+            assert!(a.free_bytes >= SINGLE_NODE_AUTO_CHUNK_MIN_FREE, "{} B free", a.free_bytes);
+        }
+        // step-down: free(device, rows) = device - total(rows), so the first device that keeps a candidate is
+        // total(rows) + SINGLE_NODE_AUTO_CHUNK_MIN_FREE; one byte lower drops to the next smaller chunk
+        let o = mk(262_144, 4096);
+        let total = |rows: usize| {
+            let mut req = request_for_kv(0, &o, 1 << 40, rows, kv).unwrap();
+            req.vision_feature_bytes = planned_vision_feature_bytes(&cfg, &o, req.slots);
+            req.expert_slab_bytes = probe.expert_bytes;
+            let a = plan::admit(&probe, &cfg, &req).unwrap();
+            assert_eq!(a.streamed_expert_bytes, 0);
+            a.total_bytes
+        };
+        let (t4096, t2048, t1024, t512) = (total(4096), total(2048), total(1024), total(512));
+        assert!(t4096 > t2048 && t2048 > t1024 && t1024 > t512, "smaller chunks must price smaller scratch");
+        let floor = SINGLE_NODE_AUTO_CHUNK_MIN_FREE;
+        for (rows, device) in
+            [(4096usize, t4096 + floor), (2048, t4096 + floor - 1), (1024, t2048 + floor - 1), (512, t1024 + floor - 1)]
+        {
+            assert_eq!(
+                resolve_chunk_rows(&cfg, Some(&probe), &o, device, 0, None, kv).unwrap(),
+                rows,
+                "device {device} should step to {rows} rows"
+            );
+        }
+        // below the floor's threshold at 512 nothing qualifies and the tight-fit floor stands
+        assert_eq!(resolve_chunk_rows(&cfg, Some(&probe), &o, t512 + floor - 1, 0, None, kv).unwrap(), ADMISSION_CHUNK_ROWS);
+        // NEVER trade expert residency for chunk size: a slab below the full expert set streams at every candidate, so
+        // even an enormous device falls back to the tight-fit floor instead of picking 4,096
+        assert_eq!(resolve_chunk_rows(&cfg, Some(&probe), &o, 1 << 40, 0, None, kv).unwrap(), 4096);
+        assert_eq!(
+            resolve_chunk_rows(&cfg, Some(&probe), &o, 1 << 40, 0, Some(probe.expert_bytes - (1 << 20)), kv).unwrap(),
+            ADMISSION_CHUNK_ROWS,
+            "a streaming plan must not win a larger chunk"
+        );
+        // explicit non-4,096 overrides and every rank of a TP group keep their flag verbatim (auto never runs)
+        let group = |rank| Some(crate::serve::TpOptions::new(2, rank, "127.0.0.1:1"));
+        for (chunk, tp, want) in [
+            (1024usize, None, 1024usize),
+            (2048, None, 2048),
+            (16, None, 16),
+            (4096, group(0), 4096),
+            (4096, group(1), 4096),
+            (1024, group(0), 1024),
+            (1024, group(1), 1024),
+        ] {
+            let mut o = mk(262_144, chunk);
+            o.tp = tp;
+            assert!(!auto_chunk_rows(&o), "chunk {chunk} must not be auto-sized");
+            assert_eq!(chunk_rows_for(&o), want.clamp(1, gb_cuda::dsv4_attn::MAX_ROWS));
+            assert_eq!(resolve_chunk_rows(&cfg, None, &o, 121 << 30, 0, None, kv).unwrap(), want);
         }
     }
 
@@ -1773,5 +2039,51 @@ mod engram_loc_tests {
         assert!(!prefix_cache_enabled(P::Auto, 0), "the default may decline when little is free");
         assert!(!prefix_cache_enabled(P::Auto, (2 << 30) - 1));
         assert!(prefix_cache_enabled(P::Auto, 2 << 30));
+    }
+
+    #[test]
+    fn vision_feature_reserve_scales_in_admission_and_refuses_oversized_counts() {
+        let cfg = DeepseekV41Config::from_json(
+            &serde_json::from_str(include_str!("../../../../../testdata/deepseek_v41/config.json")).unwrap(),
+        )
+        .unwrap();
+        let mut o = ServeOptions::new(std::path::PathBuf::from("/nonexistent"));
+        o.slots = 4;
+        o.slots_auto = false;
+        o.max_image_tokens = 1024;
+        o.max_images_per_request = 32;
+        // --no-vision reserves nothing.
+        o.vision = None;
+        assert_eq!(planned_vision_feature_bytes(&cfg, &o, 4), 0);
+        // Vision enabled reserves exact `cap x OUT_HIDDEN x 4 x (slots x max_images_per_request).max(8)`.
+        o.vision = Some(std::sync::Arc::new(std::sync::OnceLock::new()));
+        let reserved = planned_vision_feature_bytes(&cfg, &o, 4);
+        let cap = 1024usize.min(cfg.vision.as_ref().unwrap().max_image_tokens).min(vision::MAX_IMAGE_TOKENS);
+        assert_eq!(reserved, cap as u64 * vision::OUT_HIDDEN as u64 * 4 * 128);
+        assert!(reserved > 2 << 30, "32 images x 4 slots must reserve >2 GiB, got {reserved}");
+
+        // Admission charges vision_feature_bytes directly against the device and refuses when it overflows.
+        let plan = LoadPlan {
+            items: Vec::new(),
+            resident_bytes: 18 << 30,
+            mtp_expert_bytes: 3 << 30,
+            expert_bytes: 10 << 30,
+            sidecar_bytes: 0,
+            expert_budget_bytes: 10 << 30,
+            resident_experts: 0,
+            streamed_expert_bytes: 0,
+        };
+        let mut req_text = AdmissionRequest::at_121_gib(4096, 0);
+        req_text.device_bytes = 30 << 30;
+        let a_text = plan::admit(&plan, &cfg, &req_text).unwrap();
+        let mut req_vis = req_text;
+        req_vis.vision_feature_bytes = reserved;
+        let a_vis = plan::admit(&plan, &cfg, &req_vis).unwrap();
+        assert_eq!(a_vis.vision_feature_bytes, reserved);
+        assert_eq!(a_vis.total_bytes - a_text.total_bytes, reserved);
+
+        // Oversized vision reserve refuses at boot rather than OOMing while serving.
+        req_vis.vision_feature_bytes = 12 << 30;
+        assert!(matches!(plan::admit(&plan, &cfg, &req_vis), Err(plan::AdmissionError::ResidentOverflow { .. })));
     }
 }

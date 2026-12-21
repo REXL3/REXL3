@@ -36,7 +36,7 @@ Site file: optional. The MTP choice's site fields are `http_host`, `http_port` a
 | Text and streaming | yes | |
 | Thinking (reasoning) | yes | Default when a request names no setting: **on**, at effort `high` (`--default-reasoning-effort high`; `GET /v1/models` reports `thinks: true`, `effort: high`, source `--default-reasoning-effort`). A request names `chat_template_kwargs.reasoning_effort` (`xhigh`, `high`, `low`, `off`), `chat_template_kwargs.enable_thinking` and/or `chat_template_kwargs.preserve_thinking`. `GET /v1/models` also lists a top-level `reasoning_effort` and a top-level `max_reasoning_tokens` (a thinking-token budget, `budget.supported: true`); no request in the qualification evidence sends `max_reasoning_tokens` |
 | Tools | yes | `tool_choice` `auto` and `none` only; at most 64 tools (65 tools are refused with HTTP 413 in the baseline runs) |
-| Images | **no** | Refused with HTTP 400. The engine builds no vision tower for this family, so both choices run `--no-vision`; the pack carries the source model's vision tensors but they are not used (`KNOWN_ISSUES.md`, "Vision"; receipt `vision_exception`) |
+| Images | **no** | Refused with HTTP 400. Both choices run `--no-vision`, so images are off in this profile, and image input on this model is not qualified. The v0.1.5 engine builds this family's vision tower, and the pack carries the source model's vision tensors, but neither choice uses them. Vision is declared off (receipt `vision_exception`). The sealed `KNOWN_ISSUES.md` ("Vision") says the tower is not built; that text predates the v0.1.5 engine |
 | Constrained JSON (`response_format`) | yes | `json_object` and `json_schema` (`GET /v1/models` lists `text`, `json_object`, `json_schema`; capability `json_schema: true`). The qualification evidence of each choice holds one `json_schema` request, answered with HTTP 200 |
 | Sampling penalties and `logit_bias` | yes | `GET /v1/models` lists `presence_penalty`, `frequency_penalty`, `repetition_penalty` and `logit_bias` under `sampling`, so the server applies them. No request in the qualification evidence sends a penalty or `logit_bias` |
 | Prefix cache | yes | Automatic; sized by the engine. `GET /v1/models` reports a reach of 786,432 tokens and a shared KV pool of 262,144 tokens |
@@ -115,7 +115,7 @@ Recorded in `mtp/q200/summary.json`, `plain/q200/summary.json` and `<choice>/qua
 ## 7. Limits of this release
 
 - One GB10 node only; 16 slots sharing one 262,144-token window.
-- No image input: the engine builds no vision tower for this family. When the exception that allows shipping without it ends: not stated.
+- No image input: both choices run with vision off, and image input is not qualified. The v0.1.5 engine builds this family's vision tower; the sealed files that say it is not built predate it. When the exception that allows shipping without images ends: not stated.
 - Audio and video are refused (section 3).
 - The thinking-token budget (`max_reasoning_tokens`), the sampling penalties and `logit_bias` are listed by `GET /v1/models` but no request in the qualification evidence exercises them.
 - Chunked prefill was compared with whole prefill up to 60,022 tokens; the full window (261,819 tokens) was checked for drafted equal to serial and cached equal to cold, not for chunked equal to whole.

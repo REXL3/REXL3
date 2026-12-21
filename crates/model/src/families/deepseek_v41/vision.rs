@@ -286,6 +286,26 @@ impl TowerOptions {
     }
 }
 
+/// Exact device bytes [`Scratch::alloc`] allocates for a tower serving up to `max_image_tokens` tokens.
+pub fn scratch_bytes_for(max_image_tokens: usize) -> u64 {
+    scratch_bytes_for_patches(TowerOptions::new(max_image_tokens).max_patches)
+}
+
+/// Exact device bytes [`Scratch::alloc`] allocates at a patch cap — the same formula the allocator runs, so a caller
+/// holding no scratch can still price one encode.
+pub fn scratch_bytes_for_patches(max_patches: usize) -> u64 {
+    let p = max_patches as u64;
+    let per_patch = PATCH_K as u64 * 2
+        + HIDDEN as u64 * 4
+        + HIDDEN as u64 * 2
+        + 3 * HIDDEN as u64 * 2
+        + HIDDEN as u64 * 2
+        + MLP as u64 * 2
+        + ROPE_DIM as u64 * 4
+        + MERGE as u64 * MERGE as u64 * HIDDEN as u64 * 2;
+    p.saturating_mul(per_patch).saturating_add(dv::GEMM_WORKSPACE as u64)
+}
+
 struct Scratch {
     /// `[P, PATCH_K]` fp16, the patches as the patch GEMM reads them (the pack's bf16 narrowed by the upload).
     pat: DevBuf,
@@ -306,17 +326,54 @@ struct Scratch {
     ws: DevBuf,
 }
 
+/// Whether a tower keeps its scratch between images. `Lazy` is the default: the block is allocated on the way into
+/// `encode` and released on the way out, so a serve that is not *currently encoding an image* holds none of the
+/// 447 MiB — which is the whole of a text prefill or decode. `Resident` keeps it after the first image (the pre-F1c
+/// behaviour) for an A/B against the alloc cost.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScratchPolicy {
+    Lazy,
+    Resident,
+}
+
+impl ScratchPolicy {
+    /// `REXL3_DSV41_VISION_SCRATCH` (`lazy` | `resident`; unset is `lazy`). A present-but-invalid value is refused at
+    /// the boot by [`parse_scratch_policy`] rather than silently taking the default.
+    pub fn from_env() -> Result<Self, String> {
+        parse_scratch_policy(gb_cuda::dsv4_moe::runtime_env("REXL3_DSV41_VISION_SCRATCH").as_deref())
+    }
+}
+
+/// Parse the policy knob, refusing a value the boot cannot honour by name (the family's other `REXL3_DSV41_*` knobs
+/// do the same: an unset or empty variable takes the default, a present-but-invalid one is an error, not a guess).
+pub fn parse_scratch_policy(value: Option<&str>) -> Result<ScratchPolicy, String> {
+    match value.map(str::trim).filter(|v| !v.is_empty()) {
+        None | Some("lazy") => Ok(ScratchPolicy::Lazy),
+        Some("resident") => Ok(ScratchPolicy::Resident),
+        Some(v) => Err(format!(
+            "REXL3_DSV41_VISION_SCRATCH={v:?}: the vision tower's scratch is `lazy` (allocate per image, release after) \
+             or `resident` (keep it after the first image); leave it unset for `lazy`"
+        )),
+    }
+}
+
 /// The DeepSeek-V4.1 vision tower: owns its weights, its scratch and nothing else. One image per call.
+///
+/// `s` is `Some` only while an encode is in flight under [`ScratchPolicy::Lazy`], or from the first encode on under
+/// [`ScratchPolicy::Resident`]. Nothing in the tower's hot path reads it between images, so its absence is invisible
+/// to every caller (the splice reads the features, not the scratch).
 pub struct Dsv4VisionTower {
     w: Weights,
-    s: Scratch,
+    s: Option<Scratch>,
+    policy: ScratchPolicy,
     pub image_token_id: u32,
     pub max_patches: usize,
 }
 
 impl Dsv4VisionTower {
-    /// Bind the tower to buffers a `resolve` callback hands back by pack name (`inventory`'s names), and allocate the
-    /// scratch for `o.max_patches`. Every buffer must be bf16 and at least its inventory size.
+    /// Bind the tower to buffers a `resolve` callback hands back by pack name (`inventory`'s names). Every buffer must
+    /// be bf16 and at least its inventory size. No scratch is allocated here: the tower binds weights only, and
+    /// [`Self::encode`] takes (and, at the default policy, releases) its scratch per image — see [`ScratchPolicy`].
     ///
     /// A callback rather than a region type because this family's load plan has no vision region yet: whichever commit
     /// adds one resolves names into it and calls this unchanged.
@@ -376,8 +433,8 @@ impl Dsv4VisionTower {
             let _ = std::fs::write(std::path::Path::new(&dir).join("bind-norm2.f32"), bs);
         }
         Self::prepare(&mut w)?;
-        let s = Scratch::alloc(o.max_patches)?;
-        Ok(Self { w, s, image_token_id: IMAGE_TOKEN_ID, max_patches: o.max_patches })
+        let policy = ScratchPolicy::from_env().map_err(ModelError::Config)?;
+        Ok(Self { w, s: None, policy, image_token_id: IMAGE_TOKEN_ID, max_patches: o.max_patches })
     }
 
     /// bf16 -> fp16 in place for every GEMM operand and bias the fork loads through `Linear`. The reference holds the
@@ -437,17 +494,63 @@ impl Dsv4VisionTower {
         n as u64
     }
 
-    /// Bytes of scratch, sized for `max_patches`.
+    /// Bytes of scratch the tower is holding **right now**: `0` between images under [`ScratchPolicy::Lazy`], which
+    /// is what a text prefill or a decode sees.
     pub fn scratch_bytes(&self) -> u64 {
-        let s = &self.s;
-        [&s.pat, &s.x, &s.h, &s.qkv, &s.att, &s.gu, &s.ang, &s.align, &s.ws].iter().map(|b| b.bytes() as u64).sum()
+        self.s.as_ref().map_or(0, |s| {
+            [&s.pat, &s.x, &s.h, &s.qkv, &s.att, &s.gu, &s.ang, &s.align, &s.ws].iter().map(|b| b.bytes() as u64).sum()
+        })
+    }
+
+    /// Bytes of scratch one encode allocates — what the tower would hold permanently under
+    /// [`ScratchPolicy::Resident`], and what a lazy tower transiently maps. This is the boot log's number.
+    pub fn scratch_bytes_built(&self) -> u64 {
+        scratch_bytes_for_patches(self.max_patches)
+    }
+
+    /// The policy the tower was bound with (`REXL3_DSV41_VISION_SCRATCH`).
+    pub fn scratch_policy(&self) -> ScratchPolicy {
+        self.policy
     }
 
     /// Encode one image: `patches` are its `[P, 588]` values in [`crate::dsv4_vision::patchify`]'s order (bf16 bits, the
     /// pack's own dtype), `grid` its patch grid. `out` receives f32 `[ceil(n_h/3) * ceil(n_w/3), OUT_HIDDEN]`.
     ///
-    /// Runs on `st` without synchronising unless a check fails; the host upload reads `patches` before it returns.
+    /// The scratch is taken on the way in and released on the way out ([`ScratchPolicy::Lazy`]): between images the
+    /// tower holds weights only, so a 1M + vision serve keeps the tower's 447 MiB of scratch out of `MemAvailable`
+    /// for every text prefill and every decode. Releasing it needs the stream idle — the kernels queued on `st` read
+    /// and write it — so this function **does** drain `st` before it returns (the caller drains again; a drained
+    /// stream is free). A policy of [`ScratchPolicy::Resident`] keeps the block after the first image instead.
     pub fn encode(&mut self, patches: &[u16], grid: (usize, usize), out: &mut DevBuf, st: &Stream) -> Result<(), ModelError> {
+        // The scratch comes first, even for a request the pass will refuse: the refusal is a host-side check inside
+        // `encode_with`, and the block goes back on the same path the success case takes.
+        let mut s = match self.s.take() {
+            Some(s) => s,
+            None => Scratch::alloc(self.max_patches)?,
+        };
+        let r = self.encode_with(&mut s, patches, grid, out, st);
+        let release = r.is_err() || self.policy == ScratchPolicy::Lazy;
+        if release {
+            // Whatever the pass did, it queued launches on `st`, and `s` is what they read and wrote: the block must
+            // not go back to the allocator until they finished. A failed pass reports its own error; a drain error on
+            // a pass that already failed cannot be the one worth reporting.
+            let _ = st.sync();
+            drop(s);
+        } else {
+            self.s = Some(s);
+        }
+        r
+    }
+
+    /// One image's pass over an already acquired scratch — the tower's arithmetic, without the lifetime policy.
+    fn encode_with(
+        &mut self,
+        s: &mut Scratch,
+        patches: &[u16],
+        grid: (usize, usize),
+        out: &mut DevBuf,
+        st: &Stream,
+    ) -> Result<(), ModelError> {
         let (gh, gw) = grid;
         let p = gh.checked_mul(gw).unwrap_or(0);
         if p == 0 || p > self.max_patches {
@@ -463,7 +566,7 @@ impl Dsv4VisionTower {
         if out.bytes() < tokens * OUT_HIDDEN * 4 {
             return Err(ModelError::Request("output buffer too small for the image's features".into()));
         }
-        let Self { w, s, .. } = self;
+        let w = &self.w;
         // the dump probe's tower half: the residual after block 0 and the final norm's output, for a host reference
         let tap = std::env::var_os("REXL3_DSV41_DUMP_FEATS").map(std::path::PathBuf::from);
         let mut tap_n = 0;
@@ -791,5 +894,40 @@ mod tests {
             &SpanFeatures { rows: &vec![0f32; d + 1], image_start: &e, image_end: &e, image_newline: &e }
         )
         .is_err());
+    }
+
+    /// The knob that decides whether a 1M + vision serve holds 447 MiB it is not using: unset is `lazy`, `resident`
+    /// is the pre-F1c behaviour, and a typo is refused by name rather than silently becoming a default.
+    #[test]
+    fn the_scratch_policy_is_lazy_unless_asked_otherwise() {
+        assert_eq!(parse_scratch_policy(None), Ok(ScratchPolicy::Lazy));
+        assert_eq!(parse_scratch_policy(Some("")), Ok(ScratchPolicy::Lazy));
+        assert_eq!(parse_scratch_policy(Some(" lazy ")), Ok(ScratchPolicy::Lazy));
+        assert_eq!(parse_scratch_policy(Some("resident")), Ok(ScratchPolicy::Resident));
+        for bad in ["Lazy", "lazzy", "0", "keep"] {
+            let e = parse_scratch_policy(Some(bad)).unwrap_err();
+            assert!(e.contains("REXL3_DSV41_VISION_SCRATCH") && e.contains(bad), "{e}");
+            assert!(e.contains("lazy") && e.contains("resident"), "the refusal names both policies: {e}");
+        }
+    }
+
+    /// A tower holding no scratch still prices one encode: the boot logs `scratch_bytes_built` (what a `resident`
+    /// policy would hold) while `scratch_bytes` reports what is mapped right now, which is 0 before the first image.
+    /// The two entry points must agree — the free function is the one `TowerOptions` sizing goes through.
+    #[test]
+    fn an_encode_is_priced_without_the_scratch_being_held() {
+        for tokens in [1usize, 256, 1000, MAX_IMAGE_TOKENS] {
+            let o = TowerOptions::new(tokens);
+            assert_eq!(scratch_bytes_for(tokens), scratch_bytes_for_patches(o.max_patches), "{tokens} tokens");
+            // the price is patch-linear plus one GEMM workspace: every buffer is `[P, k]`, so twice the patches is twice
+            let ws = dv::GEMM_WORKSPACE as u64;
+            let full_linear = scratch_bytes_for(tokens) - ws;
+            assert_eq!(scratch_bytes_for_patches(o.max_patches * 2), full_linear * 2 + ws, "{tokens} tokens");
+            assert!(scratch_bytes_for(tokens) > o.max_patches as u64 * HIDDEN as u64 * 2, "{tokens} tokens");
+        }
+        // the shipping cap: 1000 tokens is the 98 x 98 = 9,604-patch grid the audit counted 447 MiB against
+        assert_eq!(TowerOptions::new(1000).max_patches, 9604);
+        assert_eq!(scratch_bytes_for(1000), 468_961_376);
+        assert_eq!(scratch_bytes_for_patches(9604), 468_961_376);
     }
 }

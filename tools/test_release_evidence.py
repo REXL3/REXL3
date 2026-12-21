@@ -1204,6 +1204,76 @@ for _name in [n for n in vars(CarryRulesAtTheVerifier) if n.startswith('test_')]
     setattr(PathNormalisedCarry, _name, None)   # the base contract runs once, in its own class
 
 
+class PathNormalisedSameBuildEpochs(CarryRulesAtTheVerifier):
+    """Non-carried same-build multi-epoch receipts whose staging folders differ: accepted ONLY when
+    ``additional_identity_receipts`` pins the extra launcher observation, every non-digest identity key
+    matches strictly, and ``path_normalised_profile_digest`` equals the primary observation."""
+
+    def setUp(self):
+        super().setUp()
+        self.model = dict(self.mtp, argv=['--model', '@MODEL_DIR@'] + self.mtp['argv'])
+        self.prof_bytes = self.profile(single=self.model)
+        self.runtime = {'profile.json': self.prof_bytes, 'model.lock.json': self.new_lock}
+
+    def _split_epochs(self, *, second_choice=None, second_build=None):
+        primary, ident = self.receipt('ep1', choice_name='single', choice=self.model,
+                                      profile_bytes=self.prof_bytes, lock_bytes=self.new_lock,
+                                      build=self.NEW_BUILD, gates=GATES, folder='/home/a/epoch-1')
+        secondary, _ = self.receipt('ep2', choice_name='single', choice=second_choice or self.model,
+                                    profile_bytes=self.prof_bytes if second_choice is None else self.profile(single=second_choice),
+                                    lock_bytes=self.new_lock, build=second_build or self.NEW_BUILD,
+                                    gates=('context',), folder='/home/a/epoch-2')
+        self.assertNotEqual(primary['effective_profile_digest'], secondary['effective_profile_digest'])
+        merged = dict(primary, gates=dict(primary['gates'], context=secondary['gates']['context']))
+        return merged, secondary, ident
+
+    def _write_json(self, rel, doc):
+        path = self.root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(doc, sort_keys=True))
+        return path
+
+    def test_same_build_moved_staging_folder_passes_with_additional_identity_receipt(self):
+        merged, secondary, ident = self._split_epochs()
+        merged['additional_identity_receipts'] = [secondary['identity_receipt']]
+        path = self._write_json('merged/summary.json', merged)
+        doc = self.validate(path, ident)
+        self.assertEqual(doc['additional_identity_receipts'], [secondary['identity_receipt']])
+
+    def test_without_additional_identity_receipt_or_runtime_files_it_is_refused(self):
+        merged, secondary, ident = self._split_epochs()
+        with self.assertRaisesRegex(ValueError, 'raw evidence identity drift'):
+            self.validate(self._write_json('merged-bare/summary.json', merged), ident)
+        merged['additional_identity_receipts'] = [secondary['identity_receipt']]
+        path = self._write_json('merged-norf/summary.json', merged)
+        with self.assertRaisesRegex(ValueError, 'requires runtime_files'):
+            self.validate(path, ident, runtime_files=None)
+
+    def test_additional_observation_with_different_build_or_flag_is_refused(self):
+        merged_build, sec_build, ident = self._split_epochs(second_build=self.OLD_BUILD)
+        merged_build['additional_identity_receipts'] = [sec_build['identity_receipt']]
+        with self.assertRaisesRegex(ValueError, 'additional identity observation drift'):
+            self.validate(self._write_json('merged-build/summary.json', merged_build), ident)
+
+        changed = dict(self.model, argv=['--model', '@MODEL_DIR@', '--max-model-len', str(self.WINDOW), '--spec', 'auto'])
+        merged_flag, sec_flag, ident2 = self._split_epochs(second_choice=changed)
+        merged_flag['additional_identity_receipts'] = [sec_flag['identity_receipt']]
+        with self.assertRaises(ValueError):
+            self.validate(self._write_json('merged-flag/summary.json', merged_flag), ident2)
+
+    def test_receipt_files_packs_additional_identity_receipts(self):
+        merged, secondary, _ = self._split_epochs()
+        merged['additional_identity_receipts'] = [secondary['identity_receipt']]
+        self._write_json('merged-pack/summary.json', merged)
+        approval = {'runtime_id': 'test-rt', 'version': 1, 'profiles': {'single': {'receipt': {'path': 'merged-pack/summary.json'}}}}
+        members = e.receipt_files(approval, self.root)
+        self.assertIn(secondary['identity_receipt']['path'], members)
+
+
+for _name in [n for n in vars(CarryRulesAtTheVerifier) if n.startswith('test_')]:
+    setattr(PathNormalisedSameBuildEpochs, _name, None)
+
+
 class BitIdentityAlias(unittest.TestCase):
     def test_validate_bit_identity_uses_the_reviewed_runtime_id_alias(self):
         target = dict(runtime_id='glm53-flash-sage-2.25', profile='glm53-flash-single')

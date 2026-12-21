@@ -91,7 +91,16 @@ pub fn validate_fields_with(body: &Value, reasoning: &[String]) -> Result<(), Ap
         })?;
     }
     // `parallel_tool_calls`: true (the default) returns every call the reply makes; false ends the reply at its first call
-    for k in ["stream", "skip_special_tokens", "return_token_ids", "draft", "prefix_cache", "store", "parallel_tool_calls"] {
+    for k in [
+        "stream",
+        "skip_special_tokens",
+        "return_token_ids",
+        "draft",
+        "prefix_cache",
+        "store",
+        "parallel_tool_calls",
+        "uncapped_top_k",
+    ] {
         boolean(body, k, false)?;
     }
     for k in ["user", "service_tier"] {
@@ -110,6 +119,7 @@ pub fn validate_fields_with(body: &Value, reasoning: &[String]) -> Result<(), Ap
         "temperature",
         "top_p",
         "top_k",
+        "uncapped_top_k",
         "min_p",
         "seed",
         "max_tokens",

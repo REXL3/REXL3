@@ -19,6 +19,26 @@
       "runtime_id": "qwen4-35b-a3b-sage-rexl3-5.89",
       "source_commit": "5dc1d10c4cee1364e7a5d69066777a7d1f6afd0e",
       "source_tree": "1e8616d08295c114fd486927b720095d88406482"
+    },
+    "qwen4/qwen4-35b-a3b/v2": {
+      "approval_sha256": "855e9f0fa210ab04deca1851c4c0dcf8184290a311194396570dd40c2c408a59",
+      "approve_tag": "engine-v0.1.5-5b710c61",
+      "binary_sha256": "438ecd8692cec6884531afb6dcad00d0eb8a37810b3434ee687cad945bad2b5d",
+      "profiles": {
+        "qwen4-35b-a3b-single-262k": {
+          "receipt": {
+            "sha256": "32ab3d87d189a21dd52adbc053916316a66d07503a14bfbb05a4e3fb470018f5"
+          }
+        },
+        "qwen4-35b-a3b-single-262k-mtp": {
+          "receipt": {
+            "sha256": "46c21dbc48ee73f0c1e04d6c381d66af5d3b5e0c3a7b29d60baaa9be183dd372"
+          }
+        }
+      },
+      "runtime_id": "qwen4-35b-a3b-sage-rexl3-5.89",
+      "source_commit": "5b710c61554ea4a65ba798a32e3405a12ce3a9c1",
+      "source_tree": "cccd4ba24b6092b664f4a546b70c036dac1c2dd1"
     }
   },
   "schema": "rexl3.approval-registry.v1"

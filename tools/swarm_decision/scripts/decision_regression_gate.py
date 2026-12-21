@@ -14,8 +14,9 @@ non-zero when any enabled threshold fails. Standard library only.
 
 Golden defaults match ``verify_parity.py``: ``--max-golden-prob-delta 0.02``, ``--min-golden-argmax 1.0``, and
 ``--near-tie-margin 0.02``. Those numbers are the same starting-point strict contract documented there. They are
-not a second, looser gate. A near-tie argmax flip (reference top-two margin at most ``--near-tie-margin``) is
-reported separately and is not counted against the argmax gate.
+not a second, looser gate. A near-tie argmax flip (the live selected label's reference probability within
+``--near-tie-margin`` of the reference top label) is reported separately and is not counted against the argmax
+gate. A negative ``--near-tie-margin`` turns the exemption off; ``1.0`` makes argmax match reported-only.
 ``check_thresholds`` also requires ``type_match == 1.0`` and zero input-token mismatches, matching that golden
 contract. ``--max-golden-score-delta 0.60`` and the router-suite defaults ``0.75`` / ``0.90`` / ``0.90`` / ``0.95``
 are initial smoke-test starting thresholds, not empirically fitted values.
@@ -136,7 +137,7 @@ def answer_metrics(golden_answer: dict, live_answer: dict, near_tie_margin: floa
     gold_top = parity.selected_label(golden_answer)
     live_top = parity.selected_label(live_answer)
     labels_match = gold_top == live_top
-    margin = parity.top_two_margin(gp) if gp else 1.0
+    margin = parity.live_label_gap(gp, gold_top, live_top)
     near_tie = (not labels_match) and margin <= near_tie_margin
     row = {
         "golden_top": gold_top,
@@ -144,7 +145,8 @@ def answer_metrics(golden_answer: dict, live_answer: dict, near_tie_margin: floa
         "argmax_match": labels_match,
         "near_tie_argmax_flip": near_tie,
         "gated_argmax_match": labels_match or near_tie,
-        "reference_top_two_margin": margin,
+        "reference_live_label_gap": margin,
+        "reference_top_two_margin": parity.top_two_margin(gp) if gp else 1.0,
         "type_match": golden_answer.get("type") == live_answer.get("type"),
         "probability_delta": max_delta(gp, lp),
         "js": js_div(gp, lp),
@@ -211,8 +213,8 @@ def golden_eval(
 def summarize_golden(rows: list[dict], latencies: list[float], token_mismatches: list[str] | None = None) -> dict:
     out = {
         "questions": len(rows),
-        "argmax_match": sum(r.get("gated_argmax_match", r["argmax_match"]) for r in rows) / len(rows),
-        "raw_argmax_match": sum(r["argmax_match"] for r in rows) / len(rows),
+        "argmax_match_rate": sum(r["argmax_match"] for r in rows) / len(rows),
+        "gated_argmax_match_rate": sum(r.get("gated_argmax_match", r["argmax_match"]) for r in rows) / len(rows),
         "near_tie_argmax_flips": sum(bool(r.get("near_tie_argmax_flip")) for r in rows),
         "type_match": sum(r["type_match"] for r in rows) / len(rows),
         "input_token_mismatches": list(token_mismatches or []),
@@ -229,7 +231,8 @@ def summarize_golden(rows: list[dict], latencies: list[float], token_mismatches:
         part = [r for r in rows if r["mode"] == mode]
         out["by_mode"][mode] = {
             "n": len(part),
-            "argmax_match": sum(r.get("gated_argmax_match", r["argmax_match"]) for r in part) / len(part),
+            "argmax_match_rate": sum(r["argmax_match"] for r in part) / len(part),
+            "gated_argmax_match_rate": sum(r.get("gated_argmax_match", r["argmax_match"]) for r in part) / len(part),
             "near_tie_argmax_flips": sum(bool(r.get("near_tie_argmax_flip")) for r in part),
             "max_probability_delta": max(r["probability_delta"] for r in part),
             "mean_js": mean([r["js"] for r in part]),
@@ -490,10 +493,11 @@ def markdown_report(summary: dict, mode: str) -> str:
         lines.append(f"Dense/reference endpoint: `{summary['dense_endpoint']}`")
     lines.extend(["", "## Golden parity", ""])
     lines.append(f"- questions: {g['questions']}")
-    lines.append(f"- candidate vs golden argmax match: **{g['argmax_match']:.4f}**")
+    lines.append(f"- candidate vs golden gated argmax match: **{g['gated_argmax_match_rate']:.4f}**")
     if "near_tie_argmax_flips" in g:
-        raw = g.get("raw_argmax_match", g["argmax_match"])
-        lines.append(f"- raw argmax match: {raw:.4f}; near-tie argmax flips: {g['near_tie_argmax_flips']}")
+        lines.append(
+            f"- raw argmax match: {g['argmax_match_rate']:.4f}; near-tie argmax flips: {g['near_tie_argmax_flips']}"
+        )
     lines.append(f"- probability delta: mean {g['mean_probability_delta']:.4f}, p95 {g['p95_probability_delta']:.4f}, max **{g['max_probability_delta']:.4f}**")
     lines.append(f"- JS divergence: mean {g['mean_js']:.5f}, p95 {g['p95_js']:.5f}")
     lines.append(f"- max score delta: {g['max_score_delta']:.4f}")
@@ -502,10 +506,13 @@ def markdown_report(summary: dict, mode: str) -> str:
         lines.append(f"- candidate vs dense argmax agreement: **{c['argmax_agreement']:.4f}**")
         lines.append(f"- candidate vs dense probability delta: mean {c['mean_probability_delta']:.4f}, p95 {c['p95_probability_delta']:.4f}, max **{c['max_probability_delta']:.4f}**; mean JS {c['mean_js']:.5f}")
     lines.append("")
-    lines.append("| mode | n | argmax | max prob Δ | mean JS |")
-    lines.append("|---|---:|---:|---:|---:|")
+    lines.append("| mode | n | argmax | gated argmax | max prob Δ | mean JS |")
+    lines.append("|---|---:|---:|---:|---:|---:|")
     for mode_name, part in g["by_mode"].items():
-        lines.append(f"| {mode_name} | {part['n']} | {part['argmax_match']:.4f} | {part['max_probability_delta']:.4f} | {part['mean_js']:.5f} |")
+        lines.append(
+            f"| {mode_name} | {part['n']} | {part['argmax_match_rate']:.4f} | "
+            f"{part['gated_argmax_match_rate']:.4f} | {part['max_probability_delta']:.4f} | {part['mean_js']:.5f} |"
+        )
     lines.extend(["", "## Router suite", "", f"- prompts: {r['prompts']}"])
     if "route_argmax_agreement" in r:
         lines.append(f"- route agreement: **{r['route_argmax_agreement']:.4f}**; profile-decision agreement: **{r['profile_decision_agreement']:.4f}**; refusal-decision agreement: **{r['refusal_decision_agreement']:.4f}**")
@@ -528,8 +535,9 @@ def markdown_report(summary: dict, mode: str) -> str:
 def check_thresholds(summary: dict, args: argparse.Namespace, compared: bool) -> list[str]:
     failures: list[str] = []
     g = summary["golden"]
-    if g["argmax_match"] < args.min_golden_argmax:
-        failures.append(f"golden argmax match {g['argmax_match']:.4f} < {args.min_golden_argmax:.4f}")
+    gated = g["gated_argmax_match_rate"]
+    if gated < args.min_golden_argmax:
+        failures.append(f"golden gated argmax match {gated:.4f} < {args.min_golden_argmax:.4f}")
     if g["max_probability_delta"] > args.max_golden_prob_delta:
         failures.append(f"golden max probability delta {g['max_probability_delta']:.4f} > {args.max_golden_prob_delta:.4f}")
     if g["max_score_delta"] > args.max_golden_score_delta:
@@ -602,7 +610,16 @@ def _run_gate() -> int:
     parser.add_argument("--out-md", type=Path, default=None)
     parser.add_argument("--min-golden-argmax", type=float, default=parity.DEFAULT_MIN_ARGMAX_MATCH)
     parser.add_argument("--max-golden-prob-delta", type=float, default=parity.DEFAULT_MAX_PROB_DELTA)
-    parser.add_argument("--near-tie-margin", type=float, default=parity.DEFAULT_NEAR_TIE_MARGIN)
+    parser.add_argument(
+        "--near-tie-margin",
+        type=float,
+        default=parity.DEFAULT_NEAR_TIE_MARGIN,
+        help=(
+            "reference probability gap from the top label to the live selected label at or below which an "
+            "argmax flip is reported separately and not gated (default: 0.02). A negative value turns the "
+            "exemption off; 1.0 makes argmax match reported-only"
+        ),
+    )
     parser.add_argument("--max-golden-score-delta", type=float, default=0.60)
     parser.add_argument("--min-label-auroc", type=float, default=0.75)
     parser.add_argument("--min-route-agreement", type=float, default=0.90)

@@ -54,13 +54,18 @@ requires `REXL3_ALLOW_UNGATED_COMPONENTS=1`.
 How those numbers are derived:
 
 1. **Argmax 1.0** is selected-answer agreement after near-ties are set aside. An argmax flip counts against the
-   gate only when the reference distribution's top-two probability margin is above `--near-tie-margin`. A flip at
-   or below that margin is reported separately as a near-tie and does not fail the run.
+   gate only when the live selected label's reference probability is more than `--near-tie-margin` below the
+   reference top label. A flip whose live label sits at or inside that gap is reported separately as a near-tie
+   and does not fail the run. A flip to a third label farther below the reference top still fails, even when the
+   reference top two labels themselves sit inside `--near-tie-margin`.
 2. **Probability delta 0.02** is a parity bar between implementations at the same precision, not a bound for
    comparing a quantized model. It is the original `verify_parity.py` starting-point limit, not a measurement of
-   the current EXL3 pack.
-3. The defaults were **not** fitted to a passing run. Issue #239 records that the saved vLLM NVFP4 golden currently
-   fails this strict gate. Until maintainers settle that numeric contract, this PR does not ship a second, looser
+   the current EXL3 pack. The walkthrough below records and replays the same checkpoint on both sides so this
+   bar applies. With `--max-prob-delta 0.02` and `--near-tie-margin 0.02`, an argmax flip whose reference gap
+   from the top label to the live label is between `0.02` and `0.04` can still keep every per-label probability
+   within `0.02`, so it passes the probability-delta gate and fails the argmax gate.
+3. The defaults were **not** fitted to a passing run. Issue #239 records that a saved same-precision golden can
+   fail this strict gate. Until maintainers settle that numeric contract, this PR does not ship a second, looser
    golden gate.
 
 The regression gate still has its own router-suite thresholds. `--max-golden-score-delta 0.60` and the
@@ -84,6 +89,11 @@ runs recorded in #239. The validation this repository requires is the full 131,0
 
 ## 2. Download the checkpoint
 
+This walkthrough uses one checkpoint on both sides so the strict `0.02` gate is a same-precision comparison.
+The commands below download, record, and serve the NVFP4 checkpoint. A BF16 pairing is the same procedure with
+`nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16` on the reference, in `--model`, and on REXL3. Serving NVFP4 against
+a BF16 golden is a quantized comparison; `0.02` does not apply to that pairing.
+
 ```bash
 hf download nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4 --local-dir ~/models/nemotron-3.5-decision-8b-nvfp4
 ```
@@ -94,29 +104,30 @@ with it.
 
 ## 3. Generate the golden on the reference server
 
-Start the reference (the model card's vLLM image). `VLLM_BATCH_INVARIANT=1` makes its scores repeatable. Pin the
-image by digest when recording a golden that others must reproduce; this PR does not yet record that digest.
+Start the reference (the model card's vLLM image) on the same NVFP4 checkpoint step 2 downloaded and step 6
+serves. `VLLM_BATCH_INVARIANT=1` makes its scores repeatable. Pin the image by digest when recording a golden
+that others must reproduce; this PR does not yet record that digest.
 
-The default golden is recorded from the BF16 checkpoint `nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16`, which is
-the checkpoint the README parity claim compares. `generate_golden.py --model` defaults to that name. To record a
-golden from another checkpoint, serve that checkpoint and pass the matching `--model`, for example
-`--model nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4`.
+`generate_golden.py --model` defaults to `nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16`. This NVFP4 walkthrough
+must pass `--model nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4`. Recording a BF16 golden and then serving NVFP4
+in step 6 would compare a quantized model with a BF16 reference, and the `0.02` same-precision bar would not
+apply.
 
 ```bash
-docker run --rm --gpus all --shm-size=1g -p 127.0.0.1:8000:8000 -e VLLM_BATCH_INVARIANT=1 vllm/vllm-openai:nemotron-3.5-decision-8b nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16 --host 0.0.0.0 --port 8000 --max-model-len 32768 --max-num-batched-tokens 32768
+docker run --rm --gpus all --shm-size=1g -p 127.0.0.1:8000:8000 -e VLLM_BATCH_INVARIANT=1 vllm/vllm-openai:nemotron-3.5-decision-8b nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4 --host 0.0.0.0 --port 8000 --max-model-len 32768 --max-num-batched-tokens 32768
 ```
 
 Then, from the repository root:
 
 ```bash
-python3 tools/swarm_decision/scripts/generate_golden.py --endpoint http://127.0.0.1:8000 --output tools/swarm_decision/golden_parity.json
+python3 tools/swarm_decision/scripts/generate_golden.py --endpoint http://127.0.0.1:8000 --model nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4 --output tools/swarm_decision/golden_parity.json
 ```
 
 - 50 reads: 25 cases, each in accurate and fast mode.
 - It posts the System One body to `/v1/systemone` with `read_kwargs.decision_attention_layout`, which is what vLLM and
   SGLang take. It stores the REXL3 form of each request for the replay.
 - `--model` defaults to `nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16`. Pass `--model` when the reference serves a
-  different checkpoint.
+  different checkpoint. This walkthrough serves NVFP4, so it passes the NVFP4 name.
 - If that image has no ARM64 build, generate the golden on another Blackwell machine and copy the JSON over.
 - **Stop the reference server** before starting REXL3, so the two do not share the GPU.
 - Goldens recorded from the vLLM image are only comparable on cases whose state or question text does not contain
@@ -188,9 +199,10 @@ answer is a `PARITY FAIL` report, not a traceback. An all-error run still writes
 1. **`input_token_mismatches`** must be 0. If it is not, the two servers built different prompts, and no number after
    it means anything. Fix the prompt first.
 2. **`argmax_match_rate`** is the raw selected-answer agreement. **`near_tie_argmax_flips`** lists flips whose
-   reference top-two margin is at most `--near-tie-margin` (default 0.02). **`gated_argmax_match_rate`** is the
-   figure compared with `--min-argmax-match` and should be 1.0000.
+   live selected label sits within `--near-tie-margin` (default 0.02) of the reference top label.
+   **`gated_argmax_match_rate`** is the figure compared with `--min-argmax-match` and should be 1.0000.
 3. **`max_probability_delta`**: the default limit is 0.02 (`--max-prob-delta`). See **Parity defaults** above.
+   This step assumes the golden and the served checkpoint are the same precision, as in steps 2, 3 and 6.
 4. **Latency**: `p50` and `p95` per mode. The attention kernel is the correctness-first one (see Known limits).
 
 If parity fails with matching token counts, find out which side is wrong with the CPU reference. It runs the same

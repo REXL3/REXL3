@@ -18,11 +18,13 @@ PARITY ERROR and exits 1. An all-error comparison still writes the JSON report a
 
 The strict defaults (`--max-prob-delta 0.02`, `--min-argmax-match 1.0`) are the starting-point contract for this
 harness, not a bound fitted to a passing run. Argmax 1.0 means every question keeps the same selected answer,
-except a near-tie flip: when the selected labels differ and the reference distribution's top-two probability
-margin is at most --near-tie-margin (default 0.02), the flip is reported separately and is not counted against
-the gate. A flip whose reference margin is above that threshold still fails. The 0.02 figure is a parity bar
-between implementations at the same precision, not a bound for comparing a quantized model. Issue #239 is still
-open on whether a wider numeric contract is acceptable; until that is settled these defaults stay strict.
+except a near-tie flip: when the selected labels differ and the reference probability of the live selected
+label is within --near-tie-margin (default 0.02) of the reference top label, the flip is reported separately
+and is not counted against the gate. A flip to a label farther below the reference top still fails, even when
+the reference top two labels themselves sit inside that margin. A negative --near-tie-margin turns the
+exemption off; 1.0 makes argmax match reported-only. The 0.02 figure is a parity bar between implementations
+at the same precision, not a bound for comparing a quantized model. Issue #239 is still open on whether a
+wider numeric contract is acceptable; until that is settled these defaults stay strict.
 """
 
 from __future__ import annotations
@@ -165,6 +167,18 @@ def top_two_margin(probs: dict[str, float]) -> float:
     return ordered[0] - ordered[1]
 
 
+def live_label_gap(reference_probs: dict[str, float], ref_top: str | None, live_label: str | None) -> float:
+    """Gap from the reference top label to the live selected label.
+
+    A missing label, or a live label that is absent from the reference map, is never a near-tie.
+    """
+    if not reference_probs or ref_top is None or live_label is None:
+        return 1.0
+    if ref_top not in reference_probs or live_label not in reference_probs:
+        return 1.0
+    return reference_probs[ref_top] - reference_probs[live_label]
+
+
 def selected_label(answer: dict) -> str | None:
     kind = answer.get("type")
     if kind == "choice":
@@ -271,7 +285,7 @@ def _compare_record(record: dict, live: dict, near_tie_margin: float) -> dict:
                 out["argmax_matches"] += 1
                 out["gated_argmax_matches"] += 1
             else:
-                margin = top_two_margin(gp)
+                margin = live_label_gap(gp, gold_label, live_label)
                 if margin <= near_tie_margin:
                     out["near_tie_argmax_flips"] += 1
                     out["gated_argmax_matches"] += 1
@@ -345,7 +359,11 @@ def _run_parity() -> int:
         "--near-tie-margin",
         type=float,
         default=DEFAULT_NEAR_TIE_MARGIN,
-        help="reference top-two probability margin at or below which an argmax flip is reported separately and not gated (default: 0.02)",
+        help=(
+            "reference probability gap from the top label to the live selected label at or below which an "
+            "argmax flip is reported separately and not gated (default: 0.02). A negative value turns the "
+            "exemption off; 1.0 makes argmax match reported-only"
+        ),
     )
     p.add_argument("--report", default=None, help="optional JSON report output path")
     args = p.parse_args()

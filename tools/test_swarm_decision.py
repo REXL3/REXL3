@@ -359,7 +359,8 @@ class ThresholdTest(unittest.TestCase):
     def summary(self, argmax=1.0, delta=0.01, score=0.0, auroc=0.9, type_match=1.0, token_mismatches=None):
         return {
             "golden": {
-                "argmax_match": argmax,
+                "argmax_match_rate": argmax,
+                "gated_argmax_match_rate": argmax,
                 "max_probability_delta": delta,
                 "max_score_delta": score,
                 "type_match": type_match,
@@ -393,7 +394,7 @@ class ThresholdTest(unittest.TestCase):
 
     def test_fail_when_argmax_below_strict_default(self):
         failures = gate.check_thresholds(self.summary(argmax=0.99), self.args(), compared=False)
-        self.assertTrue(any("golden argmax match" in item for item in failures))
+        self.assertTrue(any("golden gated argmax match" in item for item in failures))
 
     def test_fail_when_auroc_below_threshold(self):
         failures = gate.check_thresholds(self.summary(auroc=0.5), self.args(), compared=False)
@@ -686,8 +687,10 @@ class NearTieArgmaxTest(unittest.TestCase):
         }
 
     def test_top_two_margin(self):
-        self.assertAlmostEqual(parity.top_two_margin({"1": 0.51, "2": 0.49}), 0.02)
-        self.assertAlmostEqual(parity.top_two_margin({"only": 1.0}), 1.0)
+        # 0.75 and 0.25 are binary-exact, so the gap is exact and the boundary is unambiguous.
+        self.assertEqual(parity.top_two_margin({"1": 0.75, "2": 0.25}), 0.5)
+        self.assertEqual(parity.top_two_margin({"only": 1.0}), 1.0)
+        self.assertEqual(parity.live_label_gap({"1": 0.75, "2": 0.25}, "1", "2"), 0.5)
 
     def test_near_tie_flip_is_gated_as_match(self):
         record = self.record_with({"1": 0.50, "2": 0.49, "3": 0.01, "4": 0.00, "5": 0.00}, 1.51)
@@ -783,6 +786,139 @@ class NearTieArgmaxTest(unittest.TestCase):
         self.assertIn("near_tie_argmax_flips=0", text)
         self.assertIn("gated_argmax_match_rate=", text)
         self.assertNotIn("PARITY PASS", text)
+
+    def test_flip_to_third_label_outside_margin_is_not_exempted(self):
+        # Top two reference labels are inside 0.02, but the live label is a third option 0.19 below the top.
+        golden_probs = {"1": 0.40, "2": 0.39, "3": 0.21, "4": 0.00, "5": 0.00}
+        live_probs = {"1": 0.20, "2": 0.20, "3": 0.60, "4": 0.00, "5": 0.00}
+        record = self.record_with(golden_probs, 1.81)
+        live = self.live_with(live_probs, 2.40)
+        row = parity.compare_record(record, live)
+        self.assertNotIn("error", row)
+        self.assertEqual(row["argmax_matches"], 0)
+        self.assertEqual(row["near_tie_argmax_flips"], 0)
+        self.assertEqual(row["gated_argmax_matches"], 0)
+        code, text = self.run_parity(golden_probs, live_probs, extra_argv=["--max-prob-delta", "1.0"])
+        self.assertEqual(code, 2)
+        self.assertIn("PARITY FAIL", text)
+        self.assertIn("near_tie_argmax_flips=0", text)
+        self.assertNotIn("PARITY PASS", text)
+
+    def test_margin_between_delta_and_twice_delta_fails_argmax_only(self):
+        # Reference gap 0.03125 sits between --near-tie-margin 0.02 and 0.04. Each label moves by 0.01953125,
+        # so the probability-delta gate passes and the argmax gate fails. These values are binary-exact.
+        golden_probs = {"1": 0.515625, "2": 0.484375, "3": 0.00, "4": 0.00, "5": 0.00}
+        live_probs = {"1": 0.49609375, "2": 0.50390625, "3": 0.00, "4": 0.00, "5": 0.00}
+        record = self.record_with(golden_probs, 1.485)
+        live = self.live_with(live_probs, 1.505)
+        row = parity.compare_record(record, live)
+        self.assertNotIn("error", row)
+        self.assertLessEqual(row["probability_delta"], parity.DEFAULT_MAX_PROB_DELTA)
+        self.assertEqual(row["argmax_matches"], 0)
+        self.assertEqual(row["near_tie_argmax_flips"], 0)
+        self.assertEqual(row["gated_argmax_matches"], 0)
+        code, text = self.run_parity(golden_probs, live_probs)
+        self.assertEqual(code, 2)
+        self.assertIn("PARITY FAIL", text)
+        self.assertIn("near_tie_argmax_flips=0", text)
+        self.assertNotIn("PARITY PASS", text)
+
+    def test_near_tie_margin_help_documents_negative_and_one(self):
+        stdout = io.StringIO()
+        old_argv = sys.argv
+        try:
+            sys.argv = ["verify_parity.py", "--help"]
+            with redirect_stdout(stdout), self.assertRaises(SystemExit) as raised:
+                parity.main()
+        finally:
+            sys.argv = old_argv
+        self.assertEqual(raised.exception.code, 0)
+        help_text = " ".join(stdout.getvalue().split())
+        self.assertIn("negative value turns the exemption off", help_text)
+        self.assertIn("1.0 makes argmax match reported-only", help_text)
+
+
+class GateNearTieSummaryTest(unittest.TestCase):
+    def setUp(self):
+        self.case = next(case for case in cases.cases() if case["id"] == "judge-01")
+        self.legend = {str(i): self.case["questions"]["quality"]["criteria"][i - 1] for i in range(1, 6)}
+
+    def golden_row(self, mode: str, metrics: dict) -> dict:
+        row = {
+            "case_id": "judge-01",
+            "kind": "judge",
+            "mode": mode,
+            "question": "quality",
+            "qtype": "score",
+            "latency_ms": 1.0,
+        }
+        row.update(metrics)
+        return row
+
+    def test_answer_metrics_near_tie_flip(self):
+        golden = score_answer("1", {"1": 0.50, "2": 0.49, "3": 0.01, "4": 0.00, "5": 0.00}, 1.51, legend=self.legend)
+        live = score_answer("2", {"1": 0.49, "2": 0.50, "3": 0.01, "4": 0.00, "5": 0.00}, 1.52, legend=self.legend)
+        row = gate.answer_metrics(golden, live)
+        self.assertFalse(row["argmax_match"])
+        self.assertTrue(row["near_tie_argmax_flip"])
+        self.assertTrue(row["gated_argmax_match"])
+        self.assertAlmostEqual(row["reference_live_label_gap"], 0.01)
+
+    def test_answer_metrics_third_label_flip_is_not_a_near_tie(self):
+        golden = score_answer("1", {"1": 0.40, "2": 0.39, "3": 0.21, "4": 0.00, "5": 0.00}, 1.81, legend=self.legend)
+        live = score_answer("3", {"1": 0.20, "2": 0.20, "3": 0.60, "4": 0.00, "5": 0.00}, 2.40, legend=self.legend)
+        row = gate.answer_metrics(golden, live)
+        self.assertFalse(row["argmax_match"])
+        self.assertFalse(row["near_tie_argmax_flip"])
+        self.assertFalse(row["gated_argmax_match"])
+
+    def test_summarize_golden_keeps_raw_and_gated_rates_including_per_mode(self):
+        match = gate.answer_metrics(
+            score_answer("1", {"1": 0.70, "2": 0.10, "3": 0.10, "4": 0.05, "5": 0.05}, 1.55, legend=self.legend),
+            score_answer("1", {"1": 0.70, "2": 0.10, "3": 0.10, "4": 0.05, "5": 0.05}, 1.55, legend=self.legend),
+        )
+        near_tie = gate.answer_metrics(
+            score_answer("1", {"1": 0.50, "2": 0.49, "3": 0.01, "4": 0.00, "5": 0.00}, 1.51, legend=self.legend),
+            score_answer("2", {"1": 0.49, "2": 0.50, "3": 0.01, "4": 0.00, "5": 0.00}, 1.52, legend=self.legend),
+        )
+        rows = [self.golden_row("accurate", match), self.golden_row("fast", near_tie)]
+        summary = gate.summarize_golden(rows, [1.0, 1.0])
+        self.assertEqual(summary["argmax_match_rate"], 0.5)
+        self.assertEqual(summary["gated_argmax_match_rate"], 1.0)
+        self.assertEqual(summary["near_tie_argmax_flips"], 1)
+        self.assertEqual(summary["by_mode"]["accurate"]["argmax_match_rate"], 1.0)
+        self.assertEqual(summary["by_mode"]["accurate"]["gated_argmax_match_rate"], 1.0)
+        self.assertEqual(summary["by_mode"]["fast"]["argmax_match_rate"], 0.0)
+        self.assertEqual(summary["by_mode"]["fast"]["gated_argmax_match_rate"], 1.0)
+        self.assertEqual(summary["by_mode"]["fast"]["near_tie_argmax_flips"], 1)
+        report = gate.markdown_report(
+            {
+                "golden": summary,
+                "router": {
+                    "prompts": 0,
+                    "agreement": "not computed: no dense/reference endpoint was supplied",
+                    "candidate_labels": {},
+                },
+                "failures": [],
+            },
+            "golden-only",
+        )
+        self.assertIn("gated argmax match: **1.0000**", report)
+        self.assertIn("raw argmax match: 0.5000", report)
+
+    def test_near_tie_margin_help_documents_negative_and_one(self):
+        stdout = io.StringIO()
+        old_argv = sys.argv
+        try:
+            sys.argv = ["decision_regression_gate.py", "--help"]
+            with redirect_stdout(stdout), self.assertRaises(SystemExit) as raised:
+                gate.main()
+        finally:
+            sys.argv = old_argv
+        self.assertEqual(raised.exception.code, 0)
+        help_text = " ".join(stdout.getvalue().split())
+        self.assertIn("negative value turns the exemption off", help_text)
+        self.assertIn("1.0 makes argmax match reported-only", help_text)
 
 
 if __name__ == "__main__":

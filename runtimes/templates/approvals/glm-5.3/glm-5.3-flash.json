@@ -34,6 +34,26 @@
       "runtime_id": "glm53-flash-sage-2.25",
       "source_commit": "5dc1d10c4cee1364e7a5d69066777a7d1f6afd0e",
       "source_tree": "1e8616d08295c114fd486927b720095d88406482"
+    },
+    "glm-5.3/glm-5.3-flash/v5": {
+      "approval_sha256": "98c771333c43faa16584617be1fe6a8eb14fb9bd3d8369224d40ade492fd710c",
+      "approve_tag": "engine-v0.1.5-5b710c61",
+      "binary_sha256": "438ecd8692cec6884531afb6dcad00d0eb8a37810b3434ee687cad945bad2b5d",
+      "profiles": {
+        "glm53-flash-2.48-dflash-single": {
+          "receipt": {
+            "sha256": "fa47a372ff202b7c827585a5e5a983d60c2536e1d21ac1910d71e0a111d1a187"
+          }
+        },
+        "glm53-flash-single": {
+          "receipt": {
+            "sha256": "623da8bb89f4cda7c3dd1165785c7f7e6dcfc327ee8fed1b5086b8f7c1d916d1"
+          }
+        }
+      },
+      "runtime_id": "glm53-flash-sage-2.25",
+      "source_commit": "5b710c61554ea4a65ba798a32e3405a12ce3a9c1",
+      "source_tree": "cccd4ba24b6092b664f4a546b70c036dac1c2dd1"
     }
   },
   "schema": "rexl3.approval-registry.v1"

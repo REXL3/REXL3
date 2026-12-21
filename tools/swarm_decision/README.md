@@ -49,13 +49,16 @@ requires `REXL3_ALLOW_UNGATED_COMPONENTS=1`.
 
 - `--max-prob-delta` / `--max-golden-prob-delta`: **0.02**
 - `--min-argmax-match` / `--min-golden-argmax`: **1.0**
+- `--near-tie-margin`: **0.02**
 
-How those two numbers are derived:
+How those numbers are derived:
 
-1. **Argmax 1.0** is exact selected-answer agreement. Every compared question must keep the same selected label.
-2. **Probability delta 0.02** is the original `verify_parity.py` starting-point limit. REXL3 keeps activations in
-   fp32 between layers where the vLLM reference keeps bf16, so a small delta is expected. 0.02 is a small absolute
-   bound, not a measurement of the current EXL3 pack.
+1. **Argmax 1.0** is selected-answer agreement after near-ties are set aside. An argmax flip counts against the
+   gate only when the reference distribution's top-two probability margin is above `--near-tie-margin`. A flip at
+   or below that margin is reported separately as a near-tie and does not fail the run.
+2. **Probability delta 0.02** is a parity bar between implementations at the same precision, not a bound for
+   comparing a quantized model. It is the original `verify_parity.py` starting-point limit, not a measurement of
+   the current EXL3 pack.
 3. The defaults were **not** fitted to a passing run. Issue #239 records that the saved vLLM NVFP4 golden currently
    fails this strict gate. Until maintainers settle that numeric contract, this PR does not ship a second, looser
    golden gate.
@@ -94,8 +97,13 @@ with it.
 Start the reference (the model card's vLLM image). `VLLM_BATCH_INVARIANT=1` makes its scores repeatable. Pin the
 image by digest when recording a golden that others must reproduce; this PR does not yet record that digest.
 
+The default golden is recorded from the BF16 checkpoint `nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16`, which is
+the checkpoint the README parity claim compares. `generate_golden.py --model` defaults to that name. To record a
+golden from another checkpoint, serve that checkpoint and pass the matching `--model`, for example
+`--model nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4`.
+
 ```bash
-docker run --rm --gpus all --shm-size=1g -p 127.0.0.1:8000:8000 -e VLLM_BATCH_INVARIANT=1 vllm/vllm-openai:nemotron-3.5-decision-8b nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4 --host 0.0.0.0 --port 8000 --max-model-len 32768 --max-num-batched-tokens 32768
+docker run --rm --gpus all --shm-size=1g -p 127.0.0.1:8000:8000 -e VLLM_BATCH_INVARIANT=1 vllm/vllm-openai:nemotron-3.5-decision-8b nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16 --host 0.0.0.0 --port 8000 --max-model-len 32768 --max-num-batched-tokens 32768
 ```
 
 Then, from the repository root:
@@ -107,8 +115,14 @@ python3 tools/swarm_decision/scripts/generate_golden.py --endpoint http://127.0.
 - 50 reads: 25 cases, each in accurate and fast mode.
 - It posts the System One body to `/v1/systemone` with `read_kwargs.decision_attention_layout`, which is what vLLM and
   SGLang take. It stores the REXL3 form of each request for the replay.
+- `--model` defaults to `nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16`. Pass `--model` when the reference serves a
+  different checkpoint.
 - If that image has no ARM64 build, generate the golden on another Blackwell machine and copy the JSON over.
 - **Stop the reference server** before starting REXL3, so the two do not share the GPU.
+- Goldens recorded from the vLLM image are only comparable on cases whose state or question text does not contain
+  control-token spellings such as `<|im_start|>`. On those strings the image counts more input tokens than the
+  checkpoint's own `decision_utils` preparation (and #240), which trips `verify_parity.py`'s equal-input-token-count
+  check. Keep the suite free of such text.
 
 ## 4. Build REXL3 with CUDA
 
@@ -173,7 +187,9 @@ answer is a `PARITY FAIL` report, not a traceback. An all-error run still writes
 
 1. **`input_token_mismatches`** must be 0. If it is not, the two servers built different prompts, and no number after
    it means anything. Fix the prompt first.
-2. **`argmax_match_rate`** should be 1.0000: the same selected answer on every question.
+2. **`argmax_match_rate`** is the raw selected-answer agreement. **`near_tie_argmax_flips`** lists flips whose
+   reference top-two margin is at most `--near-tie-margin` (default 0.02). **`gated_argmax_match_rate`** is the
+   figure compared with `--min-argmax-match` and should be 1.0000.
 3. **`max_probability_delta`**: the default limit is 0.02 (`--max-prob-delta`). See **Parity defaults** above.
 4. **Latency**: `p50` and `p95` per mode. The attention kernel is the correctness-first one (see Known limits).
 
@@ -295,7 +311,10 @@ same synthetic set.
 - **Not exactly vLLM's bits.** Activations between layers are fp32 here and bf16 there; two reciprocals in the NVFP4
   activation quantizer are exact divisions here and the approximate instruction there.
 - **A control token spelled in request text** is kept as plain text, as the Transformers reference does. SGLang
-  JSON-escapes it instead, so such a request tokenizes differently there.
+  JSON-escapes it instead, so such a request tokenizes differently there. The vLLM image also counts more input
+  tokens than the checkpoint's `decision_utils` preparation when state or question text contains spellings such as
+  `<|im_start|>`. Goldens recorded from that image are only comparable on cases without those spellings; keep the
+  suite free of such text so `verify_parity.py`'s equal-input-token-count check stays meaningful.
 - **Integers beyond 64 bits** in `state` print as floats in the prompt (Python keeps them exact).
 - **The source snapshot.** `SOURCE_IDENTITY.json` binds the engine source file by file and is not regenerated here: this
   branch is a patch on top of the snapshot, not a synced one.

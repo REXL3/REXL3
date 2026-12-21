@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Generate `golden_parity.json` for the Nemotron Decision swarm harness on a GX10.
 
-Run this on the GB10/GX10 against a REFERENCE server for `nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4`. It sends the
-deterministic 25-case suite in both attention layouts (accurate and fast/packed) and records the complete response
-bodies plus per-request latency. Standard library only. It never prints or requires API keys; use a local endpoint.
+Run this on the GB10/GX10 against a REFERENCE server for `nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16` (the default
+`--model`). Pass `--model` when the reference serves another checkpoint, for example
+`nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4`. It sends the deterministic 25-case suite in both attention layouts
+(accurate and fast/packed) and records the complete response bodies plus per-request latency. Standard library only.
+It never prints or requires API keys; use a local endpoint.
 
 Two dialects, because the reference servers and REXL3 name the same read differently:
 
@@ -39,6 +41,7 @@ from cases import cases, request_for, systemone_request_for  # noqa: E402
 from verify_parity import checked_probabilities  # noqa: E402
 
 ROUTES = {"systemone": "/v1/systemone", "rexl3": "/v1/decisions"}
+DEFAULT_REFERENCE_MODEL = "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16"
 
 
 def post_json(url: str, payload: dict, timeout: float) -> tuple[dict, float]:
@@ -55,9 +58,13 @@ def post_json(url: str, payload: dict, timeout: float) -> tuple[dict, float]:
         raise RuntimeError(f"POST {url} failed with HTTP {e.code}: {detail}") from e
 
 
-def get_json(url: str, timeout: float) -> dict:
-    with urllib.request.urlopen(url, timeout=timeout) as r:
-        return json.loads(r.read().decode())
+def probe_ready(url: str, timeout: float) -> None:
+    """Treat any 2xx from a health path as ready. The body is ignored: some servers return HTTP 200 with no JSON."""
+    with urllib.request.urlopen(url, timeout=timeout) as response:
+        status = int(getattr(response, "status", None) or response.getcode() or 0)
+        response.read()
+    if status < 200 or status >= 300:
+        raise RuntimeError(f"GET {url} returned HTTP {status}")
 
 
 def wait_ready(endpoint: str, timeout_s: float) -> None:
@@ -66,7 +73,7 @@ def wait_ready(endpoint: str, timeout_s: float) -> None:
     while time.time() < deadline:
         for path in ("/health", "/health/ready"):
             try:
-                get_json(endpoint + path, 3.0)
+                probe_ready(endpoint + path, 3.0)
                 return
             except Exception as e:  # the server may expose only one of these while loading
                 last = f"{path}: {e}"
@@ -98,7 +105,11 @@ def validate_response(case: dict, mode: str, response: dict) -> None:
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--endpoint", default=None, help="reference server base URL (default http://127.0.0.1:PORT)")
-    p.add_argument("--model", default="nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4", help="the model name the reference serves")
+    p.add_argument(
+        "--model",
+        default=DEFAULT_REFERENCE_MODEL,
+        help="the model name the reference serves (default: nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16)",
+    )
     p.add_argument("--dialect", choices=sorted(ROUTES), default="systemone")
     p.add_argument("--route", default=None, help="request path (default: the dialect's)")
     p.add_argument("--output", default="tools/swarm_decision/golden_parity.json")

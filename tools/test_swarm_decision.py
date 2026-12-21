@@ -7,8 +7,10 @@ import json
 import sys
 import tempfile
 import unittest
+import urllib.error
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 TOOLS = Path(__file__).resolve().parent
 HARNESS = TOOLS / "swarm_decision"
@@ -18,6 +20,7 @@ sys.path.insert(0, str(SCRIPTS))
 
 import cases  # noqa: E402
 import decision_regression_gate as gate  # noqa: E402
+import generate_golden as golden  # noqa: E402
 import swarm_orchestrator as swarm  # noqa: E402
 import verify_parity as parity  # noqa: E402
 
@@ -376,8 +379,10 @@ class ThresholdTest(unittest.TestCase):
     def test_strict_defaults_match_verify_parity(self):
         self.assertEqual(parity.DEFAULT_MAX_PROB_DELTA, 0.02)
         self.assertEqual(parity.DEFAULT_MIN_ARGMAX_MATCH, 1.0)
+        self.assertEqual(parity.DEFAULT_NEAR_TIE_MARGIN, 0.02)
         self.assertEqual(gate.parity.DEFAULT_MAX_PROB_DELTA, parity.DEFAULT_MAX_PROB_DELTA)
         self.assertEqual(gate.parity.DEFAULT_MIN_ARGMAX_MATCH, parity.DEFAULT_MIN_ARGMAX_MATCH)
+        self.assertEqual(gate.parity.DEFAULT_NEAR_TIE_MARGIN, parity.DEFAULT_NEAR_TIE_MARGIN)
 
     def test_pass_under_strict_defaults(self):
         self.assertEqual(gate.check_thresholds(self.summary(), self.args(), compared=True), [])
@@ -588,6 +593,196 @@ class OrchestratorHelperTest(unittest.TestCase):
             keys = swarm.parse_lane_key_files([f"fast_worker={lane}"], swarm.read_key_file(str(default)))
         self.assertEqual(keys["fast_worker"], "fast-secret")
         self.assertEqual(keys["careful_worker"], "default-secret")
+
+
+class FakeHTTPResponse:
+    def __init__(self, status: int, body: bytes = b""):
+        self.status = status
+        self._body = body
+
+    def read(self):
+        return self._body
+
+    def getcode(self):
+        return self.status
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class GenerateGoldenReadyTest(unittest.TestCase):
+    def urlopen_for(self, routes: dict[str, tuple[int, bytes]]):
+        def fake_urlopen(url, timeout=None):
+            for suffix, (status, body) in routes.items():
+                if str(url).endswith(suffix):
+                    if status >= 400:
+                        raise urllib.error.HTTPError(str(url), status, "error", {}, io.BytesIO(body))
+                    return FakeHTTPResponse(status, body)
+            raise AssertionError(f"unexpected probe {url}")
+
+        return fake_urlopen
+
+    def test_health_200_empty_body_is_ready_immediately(self):
+        probes = []
+
+        def fake_urlopen(url, timeout=None):
+            probes.append(str(url))
+            return FakeHTTPResponse(200, b"")
+
+        with patch.object(golden.urllib.request, "urlopen", fake_urlopen), patch.object(golden.time, "sleep") as slept:
+            golden.wait_ready("http://127.0.0.1:8000", 5.0)
+        self.assertEqual(probes, ["http://127.0.0.1:8000/health"])
+        slept.assert_not_called()
+
+    def test_health_404_falls_back_to_health_ready(self):
+        probes = []
+        fake = self.urlopen_for({"/health": (404, b""), "/health/ready": (200, b"")})
+
+        def tracking(url, timeout=None):
+            probes.append(str(url))
+            return fake(url, timeout)
+
+        with patch.object(golden.urllib.request, "urlopen", tracking), patch.object(golden.time, "sleep") as slept:
+            golden.wait_ready("http://127.0.0.1:8000", 5.0)
+        self.assertEqual(probes, ["http://127.0.0.1:8000/health", "http://127.0.0.1:8000/health/ready"])
+        slept.assert_not_called()
+
+    def test_default_model_is_bf16_checkpoint(self):
+        self.assertEqual(golden.DEFAULT_REFERENCE_MODEL, "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16")
+        stdout = io.StringIO()
+        old_argv = sys.argv
+        try:
+            sys.argv = ["generate_golden.py", "--help"]
+            with redirect_stdout(stdout), self.assertRaises(SystemExit) as raised:
+                golden.main()
+        finally:
+            sys.argv = old_argv
+        self.assertEqual(raised.exception.code, 0)
+        help_text = stdout.getvalue()
+        self.assertIn("nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16", help_text)
+        self.assertIn("--model", help_text)
+
+
+class NearTieArgmaxTest(unittest.TestCase):
+    def setUp(self):
+        self.case = next(case for case in cases.cases() if case["id"] == "judge-01")
+        self.legend = {str(i): self.case["questions"]["quality"]["criteria"][i - 1] for i in range(1, 6)}
+
+    def record_with(self, probabilities: dict[str, float], score: float) -> dict:
+        answers = {
+            "quality": score_answer(max(probabilities, key=probabilities.get), probabilities, score, legend=self.legend)
+        }
+        return golden_record(self.case, "accurate", answers)
+
+    def live_with(self, probabilities: dict[str, float], score: float) -> dict:
+        return {
+            "answers": {
+                "quality": score_answer(max(probabilities, key=probabilities.get), probabilities, score, legend=self.legend)
+            },
+            "usage": {"input_tokens": 8},
+        }
+
+    def test_top_two_margin(self):
+        self.assertAlmostEqual(parity.top_two_margin({"1": 0.51, "2": 0.49}), 0.02)
+        self.assertAlmostEqual(parity.top_two_margin({"only": 1.0}), 1.0)
+
+    def test_near_tie_flip_is_gated_as_match(self):
+        record = self.record_with({"1": 0.50, "2": 0.49, "3": 0.01, "4": 0.00, "5": 0.00}, 1.51)
+        live = self.live_with({"1": 0.49, "2": 0.50, "3": 0.01, "4": 0.00, "5": 0.00}, 1.52)
+        row = parity.compare_record(record, live)
+        self.assertNotIn("error", row)
+        self.assertEqual(row["argmax_matches"], 0)
+        self.assertEqual(row["near_tie_argmax_flips"], 1)
+        self.assertEqual(row["gated_argmax_matches"], 1)
+        self.assertEqual(row["near_tie_flips"][0]["question"], "quality")
+
+    def test_clear_argmax_flip_is_not_a_near_tie(self):
+        record = self.record_with({"1": 0.80, "2": 0.05, "3": 0.05, "4": 0.05, "5": 0.05}, 1.50)
+        live = self.live_with({"1": 0.05, "2": 0.80, "3": 0.05, "4": 0.05, "5": 0.05}, 2.10)
+        row = parity.compare_record(record, live)
+        self.assertNotIn("error", row)
+        self.assertEqual(row["argmax_matches"], 0)
+        self.assertEqual(row["near_tie_argmax_flips"], 0)
+        self.assertEqual(row["gated_argmax_matches"], 0)
+
+    def run_parity(self, golden_probs, live_probs, extra_argv=None):
+        suite = cases.cases()
+        records = []
+        live_by_id = {}
+        for case in suite:
+            answers = answers_for(case)
+            live_answers = answers_for(case)
+            if case["id"] == "judge-01":
+                answers = {
+                    "quality": score_answer(
+                        max(golden_probs, key=golden_probs.get), golden_probs, 1.5, legend=self.legend
+                    )
+                }
+                live_answers = {
+                    "quality": score_answer(max(live_probs, key=live_probs.get), live_probs, 1.6, legend=self.legend)
+                }
+            records.append(golden_record(case, "accurate", answers))
+            live_by_id[case["id"]] = live_answers
+        golden_doc = {
+            "schema": "rexl3.swarm_decision.golden.v1",
+            "reference_dialect": "systemone",
+            "case_count": len(suite),
+            "read_count": len(records),
+            "records": records,
+        }
+
+        def fake_post(url, payload, timeout, api_key=None):
+            case_id = next(
+                case["id"]
+                for case in suite
+                if case["questions"] == payload["questions"] and case["state"] == payload["state"]
+            )
+            return {"answers": live_by_id[case_id], "usage": {"input_tokens": 8}}, 1.0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "golden.json"
+            path.write_text(json.dumps(golden_doc))
+            argv = ["verify_parity.py", "--golden", str(path), "--endpoint", "http://127.0.0.1:9"]
+            if extra_argv:
+                argv.extend(extra_argv)
+            stdout = io.StringIO()
+            old_argv = sys.argv
+            old_post = parity.post_json
+            try:
+                sys.argv = argv
+                parity.post_json = fake_post
+                with redirect_stdout(stdout):
+                    code = parity.main()
+            finally:
+                sys.argv = old_argv
+                parity.post_json = old_post
+        return code, stdout.getvalue()
+
+    def test_near_tie_argmax_flip_passes_and_is_reported(self):
+        code, text = self.run_parity(
+            {"1": 0.50, "2": 0.49, "3": 0.01, "4": 0.00, "5": 0.00},
+            {"1": 0.49, "2": 0.50, "3": 0.01, "4": 0.00, "5": 0.00},
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("PARITY PASS", text)
+        self.assertIn("near_tie_argmax_flips=1", text)
+        self.assertIn("gated_argmax_match_rate=1.0000", text)
+        self.assertNotIn("PARITY FAIL", text)
+
+    def test_clear_argmax_flip_fails_the_gate(self):
+        code, text = self.run_parity(
+            {"1": 0.80, "2": 0.05, "3": 0.05, "4": 0.05, "5": 0.05},
+            {"1": 0.05, "2": 0.80, "3": 0.05, "4": 0.05, "5": 0.05},
+            extra_argv=["--max-prob-delta", "1.0"],
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("PARITY FAIL", text)
+        self.assertIn("near_tie_argmax_flips=0", text)
+        self.assertIn("gated_argmax_match_rate=", text)
+        self.assertNotIn("PARITY PASS", text)
 
 
 if __name__ == "__main__":

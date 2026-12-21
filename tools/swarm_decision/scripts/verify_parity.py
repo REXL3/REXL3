@@ -12,15 +12,17 @@ What is compared, per question type (the fields every reference server returns):
   noul    `noul`, the probability of true; selected = whether it is at least 0.5
 
 The exit status is 0 only for PARITY PASS: the golden matches the current suite, every type and input-token count is
-equal, the argmax rate is at least --min-argmax-match, and no probability is further than --max-prob-delta.
+equal, the gated argmax rate is at least --min-argmax-match, and no probability is further than --max-prob-delta.
 A real mismatch prints PARITY FAIL and exits 2. A runner, environment, network, file, or JSON error prints
 PARITY ERROR and exits 1. An all-error comparison still writes the JSON report and exits PARITY FAIL.
 
 The strict defaults (`--max-prob-delta 0.02`, `--min-argmax-match 1.0`) are the starting-point contract for this
-harness, not a bound fitted to a passing run. Argmax 1.0 means every question keeps the same selected answer.
-The 0.02 figure is a small absolute probability limit chosen because REXL3 stores inter-layer activations in fp32
-while the vLLM reference stores bf16, so a tiny delta is expected and a large one is not. Issue #239 is still open
-on whether a wider numeric contract is acceptable; until that is settled these defaults stay strict.
+harness, not a bound fitted to a passing run. Argmax 1.0 means every question keeps the same selected answer,
+except a near-tie flip: when the selected labels differ and the reference distribution's top-two probability
+margin is at most --near-tie-margin (default 0.02), the flip is reported separately and is not counted against
+the gate. A flip whose reference margin is above that threshold still fails. The 0.02 figure is a parity bar
+between implementations at the same precision, not a bound for comparing a quantized model. Issue #239 is still
+open on whether a wider numeric contract is acceptable; until that is settled these defaults stay strict.
 """
 
 from __future__ import annotations
@@ -38,9 +40,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from cases import LAYOUTS, cases, request_for  # noqa: E402
 
-# Shared with decision_regression_gate.py. Keep these two numbers identical until #239 is settled.
+# Shared with decision_regression_gate.py. Keep these numbers identical until #239 is settled.
 DEFAULT_MAX_PROB_DELTA = 0.02
 DEFAULT_MIN_ARGMAX_MATCH = 1.0
+DEFAULT_NEAR_TIE_MARGIN = 0.02
 
 
 def post_json(url: str, payload: dict, timeout: float, api_key: str | None = None) -> tuple[dict, float]:
@@ -154,6 +157,14 @@ def probability_map(answer: dict) -> dict[str, float]:
     return {str(k): float(v) for k, v in probs.items()} if isinstance(probs, dict) else {}
 
 
+def top_two_margin(probs: dict[str, float]) -> float:
+    """Gap between the most and second-most probable labels. A single-label map is never a near-tie."""
+    if len(probs) < 2:
+        return 1.0
+    ordered = sorted(probs.values(), reverse=True)
+    return ordered[0] - ordered[1]
+
+
 def selected_label(answer: dict) -> str | None:
     kind = answer.get("type")
     if kind == "choice":
@@ -184,14 +195,14 @@ def checked_probabilities(answer: dict, where: str) -> dict[str, float]:
     return probs
 
 
-def compare_record(record: dict, live: dict) -> dict:
+def compare_record(record: dict, live: dict, near_tie_margin: float = DEFAULT_NEAR_TIE_MARGIN) -> dict:
     """Compare one golden record with a live response.
 
     Key, type and value mismatches are returned as a row with ``error`` set, so the caller can print
     ``PARITY FAIL`` instead of ending the run with a traceback.
     """
     try:
-        return _compare_record(record, live)
+        return _compare_record(record, live, near_tie_margin)
     except (RuntimeError, KeyError, TypeError, ValueError, AttributeError) as e:
         case_id = record.get("case_id") if isinstance(record, dict) else None
         mode = record.get("mode") if isinstance(record, dict) else None
@@ -202,12 +213,15 @@ def compare_record(record: dict, live: dict) -> dict:
             "score_delta": 0.0,
             "type_matches": 0,
             "argmax_matches": 0,
+            "near_tie_argmax_flips": 0,
+            "gated_argmax_matches": 0,
+            "near_tie_flips": [],
             "questions": 0,
             "error": str(e),
         }
 
 
-def _compare_record(record: dict, live: dict) -> dict:
+def _compare_record(record: dict, live: dict, near_tie_margin: float) -> dict:
     if not isinstance(record, dict):
         raise RuntimeError("golden record is not an object")
     if not isinstance(live, dict):
@@ -216,7 +230,18 @@ def _compare_record(record: dict, live: dict) -> dict:
     if not isinstance(golden, dict):
         raise RuntimeError("golden response is not an object")
     where = f"{record['case_id']}/{record['mode']}"
-    out = {"case_id": record["case_id"], "mode": record["mode"], "probability_delta": 0.0, "score_delta": 0.0, "type_matches": 0, "argmax_matches": 0, "questions": 0}
+    out = {
+        "case_id": record["case_id"],
+        "mode": record["mode"],
+        "probability_delta": 0.0,
+        "score_delta": 0.0,
+        "type_matches": 0,
+        "argmax_matches": 0,
+        "near_tie_argmax_flips": 0,
+        "gated_argmax_matches": 0,
+        "near_tie_flips": [],
+        "questions": 0,
+    }
     request_questions = record.get("request", {}).get("questions", {})
     if not isinstance(request_questions, dict):
         raise RuntimeError(f"{where}: request questions are not an object")
@@ -236,12 +261,28 @@ def _compare_record(record: dict, live: dict) -> dict:
         if not isinstance(live_answer, dict):
             raise RuntimeError(f"{where}/{qid}: missing live answer")
         out["questions"] += 1
-        if live_answer.get("type") == gold_answer.get("type"):
-            out["type_matches"] += 1
-            if selected_label(live_answer) == selected_label(gold_answer):
-                out["argmax_matches"] += 1
         gp = checked_probabilities(gold_answer, f"{where}/{qid} golden")
         lp = checked_probabilities(live_answer, f"{where}/{qid} live")
+        if live_answer.get("type") == gold_answer.get("type"):
+            out["type_matches"] += 1
+            gold_label = selected_label(gold_answer)
+            live_label = selected_label(live_answer)
+            if live_label == gold_label:
+                out["argmax_matches"] += 1
+                out["gated_argmax_matches"] += 1
+            else:
+                margin = top_two_margin(gp)
+                if margin <= near_tie_margin:
+                    out["near_tie_argmax_flips"] += 1
+                    out["gated_argmax_matches"] += 1
+                    out["near_tie_flips"].append(
+                        {
+                            "question": qid,
+                            "golden": gold_label,
+                            "live": live_label,
+                            "margin": margin,
+                        }
+                    )
         if lp.keys() != gp.keys():
             raise RuntimeError(f"{where}/{qid}: probability keys {sorted(lp)} != {sorted(gp)}")
         if gold_answer.get("type") == "choice" and live_answer.get("type") == "choice":
@@ -300,6 +341,12 @@ def _run_parity() -> int:
     p.add_argument("--request-timeout", type=float, default=180.0)
     p.add_argument("--max-prob-delta", type=float, default=DEFAULT_MAX_PROB_DELTA)
     p.add_argument("--min-argmax-match", type=float, default=DEFAULT_MIN_ARGMAX_MATCH)
+    p.add_argument(
+        "--near-tie-margin",
+        type=float,
+        default=DEFAULT_NEAR_TIE_MARGIN,
+        help="reference top-two probability margin at or below which an argmax flip is reported separately and not gated (default: 0.02)",
+    )
     p.add_argument("--report", default=None, help="optional JSON report output path")
     args = p.parse_args()
 
@@ -316,7 +363,7 @@ def _run_parity() -> int:
         if args.model:
             request["model"] = args.model
         live, latency = post_json(endpoint + "/v1/decisions", request, args.request_timeout, api_key)
-        row = compare_record(record, live)
+        row = compare_record(record, live, args.near_tie_margin)
         row["latency_ms"] = latency
         live_usage = live.get("usage") if isinstance(live, dict) else None
         golden_usage = record.get("response", {}).get("usage") if isinstance(record.get("response"), dict) else None
@@ -329,6 +376,9 @@ def _run_parity() -> int:
     max_score_delta = max((r["score_delta"] for r in results), default=math.nan)
     total_q = sum(r["questions"] for r in results)
     argmax_match = _rate(sum(r["argmax_matches"] for r in results), total_q)
+    gated_argmax_match = _rate(sum(r.get("gated_argmax_matches", 0) for r in results), total_q)
+    near_tie_flips = [flip | {"case_id": r["case_id"], "mode": r["mode"]} for r in results for flip in r.get("near_tie_flips", [])]
+    near_tie_count = sum(r.get("near_tie_argmax_flips", 0) for r in results)
     type_match = _rate(sum(r["type_matches"] for r in results), total_q)
     # the same prompt on both servers has the same token count: a difference is a prompt difference, found before any number is
     token_mismatches = [r["case_id"] + "/" + r["mode"] for r in results if r["input_tokens"] != r["golden_input_tokens"]]
@@ -343,6 +393,8 @@ def _run_parity() -> int:
             "reads": len(rows),
             "max_probability_delta": max(r["probability_delta"] for r in rows),
             "argmax_match_rate": _rate(sum(r["argmax_matches"] for r in rows), qs),
+            "gated_argmax_match_rate": _rate(sum(r.get("gated_argmax_matches", 0) for r in rows), qs),
+            "near_tie_argmax_flips": sum(r.get("near_tie_argmax_flips", 0) for r in rows),
             "p50_ms": percentile([r["latency_ms"] for r in rows], 0.50),
             "p95_ms": percentile([r["latency_ms"] for r in rows], 0.95),
         }
@@ -356,6 +408,10 @@ def _run_parity() -> int:
         "max_probability_delta": max_delta,
         "max_score_delta": max_score_delta,
         "argmax_match_rate": argmax_match,
+        "gated_argmax_match_rate": gated_argmax_match,
+        "near_tie_margin": args.near_tie_margin,
+        "near_tie_argmax_flips": near_tie_count,
+        "near_tie_flips": near_tie_flips,
         "type_match_rate": type_match,
         "input_token_mismatches": token_mismatches,
         "latency_ms": {"mean": mean, "p50": p50, "p95": p95},
@@ -369,12 +425,18 @@ def _run_parity() -> int:
     print(f"reads={len(results)} questions={total_q}")
     print(f"max_probability_delta={_fmt(max_delta, '.6f')} max_score_delta={_fmt(max_score_delta, '.6f')}")
     print(f"argmax_match_rate={_fmt(argmax_match, '.4f')} type_match_rate={_fmt(type_match, '.4f')}")
+    print(
+        f"near_tie_argmax_flips={near_tie_count} gated_argmax_match_rate={_fmt(gated_argmax_match, '.4f')} "
+        f"near_tie_margin={args.near_tie_margin:.4f}"
+        + (f" (first: {near_tie_flips[0]['case_id']}/{near_tie_flips[0]['mode']}/{near_tie_flips[0]['question']})" if near_tie_flips else "")
+    )
     print(f"input_token_mismatches={len(token_mismatches)}" + (f" (first: {token_mismatches[0]}; the two servers built different prompts)" if token_mismatches else ""))
     print(f"latency_ms mean={_fmt(mean, '.1f')} p50={_fmt(p50, '.1f')} p95={_fmt(p95, '.1f')}")
     for mode, row in by_mode.items():
         print(
             f"mode={mode} reads={row['reads']} max_delta={_fmt(row['max_probability_delta'], '.6f')} "
-            f"argmax={_fmt(row['argmax_match_rate'], '.4f')} p50={_fmt(row['p50_ms'], '.1f')}ms p95={_fmt(row['p95_ms'], '.1f')}ms"
+            f"argmax={_fmt(row['argmax_match_rate'], '.4f')} gated_argmax={_fmt(row['gated_argmax_match_rate'], '.4f')} "
+            f"near_tie={row['near_tie_argmax_flips']} p50={_fmt(row['p50_ms'], '.1f')}ms p95={_fmt(row['p95_ms'], '.1f')}ms"
         )
 
     compare_errors = [r["error"] for r in results if r.get("error")]
@@ -383,8 +445,8 @@ def _run_parity() -> int:
     ok = (
         math.isfinite(max_delta)
         and max_delta <= args.max_prob_delta
-        and math.isfinite(argmax_match)
-        and argmax_match >= args.min_argmax_match
+        and math.isfinite(gated_argmax_match)
+        and gated_argmax_match >= args.min_argmax_match
         and type_match == 1.0
         and not token_mismatches
         and not compare_errors

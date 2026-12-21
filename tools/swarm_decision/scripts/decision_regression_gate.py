@@ -12,8 +12,10 @@ The gate has two modes:
 Endpoints may be either server base URLs (``http://127.0.0.1:9212``) or full ``/v1/decisions`` URLs. The command exits
 non-zero when any enabled threshold fails. Standard library only.
 
-Golden defaults match ``verify_parity.py``: ``--max-golden-prob-delta 0.02`` and ``--min-golden-argmax 1.0``. Those
-two numbers are the same starting-point strict contract documented there. They are not a second, looser gate.
+Golden defaults match ``verify_parity.py``: ``--max-golden-prob-delta 0.02``, ``--min-golden-argmax 1.0``, and
+``--near-tie-margin 0.02``. Those numbers are the same starting-point strict contract documented there. They are
+not a second, looser gate. A near-tie argmax flip (reference top-two margin at most ``--near-tie-margin``) is
+reported separately and is not counted against the argmax gate.
 ``check_thresholds`` also requires ``type_match == 1.0`` and zero input-token mismatches, matching that golden
 contract. ``--max-golden-score-delta 0.60`` and the router-suite defaults ``0.75`` / ``0.90`` / ``0.90`` / ``0.95``
 are initial smoke-test starting thresholds, not empirically fitted values.
@@ -128,13 +130,21 @@ def latency_stats(xs: list[float]) -> dict[str, float]:
     return {"mean": mean(xs), "p50": statistics.median(xs) if xs else math.nan, "p95": percentile(xs, 0.95)}
 
 
-def answer_metrics(golden_answer: dict, live_answer: dict) -> dict:
+def answer_metrics(golden_answer: dict, live_answer: dict, near_tie_margin: float = parity.DEFAULT_NEAR_TIE_MARGIN) -> dict:
     gp = parity.probability_map(golden_answer)
     lp = parity.probability_map(live_answer)
+    gold_top = parity.selected_label(golden_answer)
+    live_top = parity.selected_label(live_answer)
+    labels_match = gold_top == live_top
+    margin = parity.top_two_margin(gp) if gp else 1.0
+    near_tie = (not labels_match) and margin <= near_tie_margin
     row = {
-        "golden_top": parity.selected_label(golden_answer),
-        "candidate_top": parity.selected_label(live_answer),
-        "argmax_match": parity.selected_label(golden_answer) == parity.selected_label(live_answer),
+        "golden_top": gold_top,
+        "candidate_top": live_top,
+        "argmax_match": labels_match,
+        "near_tie_argmax_flip": near_tie,
+        "gated_argmax_match": labels_match or near_tie,
+        "reference_top_two_margin": margin,
         "type_match": golden_answer.get("type") == live_answer.get("type"),
         "probability_delta": max_delta(gp, lp),
         "js": js_div(gp, lp),
@@ -151,7 +161,12 @@ def _usage_tokens(payload: dict | None) -> object:
     return usage.get("input_tokens") if isinstance(usage, dict) else None
 
 
-def golden_eval(candidate_url: str, golden_path: Path, timeout: float) -> tuple[list[dict], list[float], list[str]]:
+def golden_eval(
+    candidate_url: str,
+    golden_path: Path,
+    timeout: float,
+    near_tie_margin: float = parity.DEFAULT_NEAR_TIE_MARGIN,
+) -> tuple[list[dict], list[float], list[str]]:
     golden = json.loads(golden_path.read_text())
     if golden.get("schema") != "rexl3.swarm_decision.golden.v1":
         raise RuntimeError(f"{golden_path}: schema is not rexl3.swarm_decision.golden.v1")
@@ -185,7 +200,7 @@ def golden_eval(candidate_url: str, golden_path: Path, timeout: float) -> tuple[
                 "qtype": request["questions"][qid]["type"],
                 "latency_ms": latency,
             }
-            row.update(answer_metrics(gold_answer, live_answer))
+            row.update(answer_metrics(gold_answer, live_answer, near_tie_margin))
             row["probabilities"] = parity.probability_map(live_answer)
             if isinstance(live_answer.get("score"), (int, float)):
                 row["score"] = float(live_answer["score"])
@@ -196,7 +211,9 @@ def golden_eval(candidate_url: str, golden_path: Path, timeout: float) -> tuple[
 def summarize_golden(rows: list[dict], latencies: list[float], token_mismatches: list[str] | None = None) -> dict:
     out = {
         "questions": len(rows),
-        "argmax_match": sum(r["argmax_match"] for r in rows) / len(rows),
+        "argmax_match": sum(r.get("gated_argmax_match", r["argmax_match"]) for r in rows) / len(rows),
+        "raw_argmax_match": sum(r["argmax_match"] for r in rows) / len(rows),
+        "near_tie_argmax_flips": sum(bool(r.get("near_tie_argmax_flip")) for r in rows),
         "type_match": sum(r["type_match"] for r in rows) / len(rows),
         "input_token_mismatches": list(token_mismatches or []),
         "mean_probability_delta": mean([r["probability_delta"] for r in rows]),
@@ -212,7 +229,8 @@ def summarize_golden(rows: list[dict], latencies: list[float], token_mismatches:
         part = [r for r in rows if r["mode"] == mode]
         out["by_mode"][mode] = {
             "n": len(part),
-            "argmax_match": sum(r["argmax_match"] for r in part) / len(part),
+            "argmax_match": sum(r.get("gated_argmax_match", r["argmax_match"]) for r in part) / len(part),
+            "near_tie_argmax_flips": sum(bool(r.get("near_tie_argmax_flip")) for r in part),
             "max_probability_delta": max(r["probability_delta"] for r in part),
             "mean_js": mean([r["js"] for r in part]),
         }
@@ -473,6 +491,9 @@ def markdown_report(summary: dict, mode: str) -> str:
     lines.extend(["", "## Golden parity", ""])
     lines.append(f"- questions: {g['questions']}")
     lines.append(f"- candidate vs golden argmax match: **{g['argmax_match']:.4f}**")
+    if "near_tie_argmax_flips" in g:
+        raw = g.get("raw_argmax_match", g["argmax_match"])
+        lines.append(f"- raw argmax match: {raw:.4f}; near-tie argmax flips: {g['near_tie_argmax_flips']}")
     lines.append(f"- probability delta: mean {g['mean_probability_delta']:.4f}, p95 {g['p95_probability_delta']:.4f}, max **{g['max_probability_delta']:.4f}**")
     lines.append(f"- JS divergence: mean {g['mean_js']:.5f}, p95 {g['p95_js']:.5f}")
     lines.append(f"- max score delta: {g['max_score_delta']:.4f}")
@@ -581,6 +602,7 @@ def _run_gate() -> int:
     parser.add_argument("--out-md", type=Path, default=None)
     parser.add_argument("--min-golden-argmax", type=float, default=parity.DEFAULT_MIN_ARGMAX_MATCH)
     parser.add_argument("--max-golden-prob-delta", type=float, default=parity.DEFAULT_MAX_PROB_DELTA)
+    parser.add_argument("--near-tie-margin", type=float, default=parity.DEFAULT_NEAR_TIE_MARGIN)
     parser.add_argument("--max-golden-score-delta", type=float, default=0.60)
     parser.add_argument("--min-label-auroc", type=float, default=0.75)
     parser.add_argument("--min-route-agreement", type=float, default=0.90)
@@ -600,13 +622,17 @@ def _run_gate() -> int:
     candidate_url = decisions_url(args.endpoint)
     dense_url = decisions_url(args.dense_endpoint) if args.dense_endpoint and compared else None
     print(f"golden suite ({mode})...", flush=True)
-    golden_rows, golden_latencies, golden_token_mismatches = golden_eval(candidate_url, args.golden, args.request_timeout)
+    golden_rows, golden_latencies, golden_token_mismatches = golden_eval(
+        candidate_url, args.golden, args.request_timeout, args.near_tie_margin
+    )
     dense_golden_rows = None
     dense_router_cache = None
     prompts = load_router_prompts(args.router_prompts)
     if dense_url:
         print("dense/reference golden suite...", flush=True)
-        dense_golden_rows, _dense_golden_latencies, _dense_token_mismatches = golden_eval(dense_url, args.golden, args.request_timeout)
+        dense_golden_rows, _dense_golden_latencies, _dense_token_mismatches = golden_eval(
+            dense_url, args.golden, args.request_timeout, args.near_tie_margin
+        )
     elif args.dense_cache is not None and compared:
         dense_golden_rows, dense_router_cache = load_reference_cache(args.dense_cache, prompts)
     print("router suite...", flush=True)

@@ -776,8 +776,54 @@ def _validate_observed_profile(observation, choice):
             or shared['@HTTP_PORT@'] != shared['@TP_PORT@'], 'HTTP/TP port collision')
 
 
+def _validate_additional_identity_receipts(doc, *, root, receipt_path, expected, observed, runtime_files):
+    """Validate optional same-build launcher observations for multi-epoch receipts.
+
+    When a non-carried receipt merges fresh gates captured across launches of the
+    EXACT same build, bundle, lock and profile choice from different staging
+    directories, ``additional_identity_receipts`` pins each extra observation
+    file by hash. Every identity key EXCEPT ``effective_profile_digest`` must
+    match ``expected`` exactly, the observation must pass full launcher
+    validation, and its ``path_normalised_profile_digest`` against the target
+    profile choice must equal the primary observation's digest.
+    """
+    extra = doc.get('additional_identity_receipts')
+    if extra is None:
+        return frozenset()
+    require(isinstance(extra, list) and bool(extra), 'additional_identity_receipts must be a non-empty list')
+    require(runtime_files is not None,
+            'additional_identity_receipts requires runtime_files for path-normalised comparison')
+    _, _, choice = runtime_documents(runtime_files, expected)
+    primary_norm = path_normalised_profile_digest(observed, choice)
+    digests, seen = set(), set()
+    for ref in extra:
+        require(isinstance(ref, dict) and set(ref) == {'path', 'sha256'},
+                'invalid additional_identity_receipts entry')
+        rel = relative_path(ref['path'])
+        require(rel not in seen, 'duplicate additional_identity_receipts entry')
+        seen.add(rel)
+        obs_path = safe_file(root, rel)
+        require(obs_path != receipt_path and sha256_file(obs_path) == full_hash(ref['sha256']),
+                'additional identity receipt hash drift')
+        obs = load_json(obs_path)
+        require(isinstance(obs, dict), 'invalid additional identity observation')
+        validate_identity(obs)
+        for key in IDENTITY_KEYS:
+            if key == 'effective_profile_digest':
+                continue
+            require(obs.get(key) == expected[key],
+                    'additional identity observation drift: ' + key)
+        obs_expected = dict(expected, effective_profile_digest=obs['effective_profile_digest'])
+        _validate_observation(obs, obs_expected)
+        require(path_normalised_profile_digest(obs, choice) == primary_norm,
+                'additional identity observation differs after path normalisation')
+        digests.add(obs['effective_profile_digest'])
+    return frozenset(digests)
+
+
 def validate_gate_evidence(gate, result, *, evidence_root, expected, allow_incomplete=False,
-                           carried_source=None, runtime_files=None, cases_out=None, target_observation=None):
+                           carried_source=None, runtime_files=None, cases_out=None, target_observation=None,
+                           allowed_effective_digests=()):
     """One measured-case contract for both imports and final sealing.
 
     Incomplete imports may retain failed executed cases and unexecuted skips;
@@ -845,7 +891,10 @@ def validate_gate_evidence(gate, result, *, evidence_root, expected, allow_incom
                     _validate_carried_raw(gate, raw, root=root, expected=expected, source=carried_source,
                                           runtime_files=runtime_files, target_observation=target_observation)
                 else:
-                    require(raw.get('gate') == gate and all(raw.get(k) == expected[k] for k in IDENTITY_KEYS),
+                    require(raw.get('gate') == gate
+                            and all(raw.get(k) == expected[k] for k in IDENTITY_KEYS if k != 'effective_profile_digest')
+                            and (raw.get('effective_profile_digest') == expected['effective_profile_digest']
+                                 or raw.get('effective_profile_digest') in allowed_effective_digests),
                             'raw evidence identity drift')
                 require(isinstance(raw.get('cases'), list), 'raw cases required')
                 cases.extend(raw['cases'])
@@ -1212,6 +1261,8 @@ def validate_receipt(path, *, evidence_root, expected, runtime_files=None):
     observed = validate_observation(observation, expected)
     require(all(observed[k] == doc[k] for k in ENGINE_BUILD_KEYS),
             'receipt engine identity drift vs identity observation')
+    allowed_effective_digests = _validate_additional_identity_receipts(
+        doc, root=root, receipt_path=path, expected=expected, observed=observed, runtime_files=runtime_files)
     gates = doc.get('gates')
     require(isinstance(gates, dict) and set(GATES) <= set(gates), 'missing required gates')
     carried = doc.get('carried_gates')
@@ -1222,6 +1273,7 @@ def validate_receipt(path, *, evidence_root, expected, runtime_files=None):
         source = carried.get(gate) if carried is not None else None
         validate_gate_evidence(gate, result, evidence_root=root, expected=expected,
                                carried_source=source, runtime_files=runtime_files, target_observation=observed,
+                               allowed_effective_digests=allowed_effective_digests,
                                cases_out=exactness_cases if gate == 'exactness' else
                                capability_cases if gate == 'capability' else None)
         require(all(root / relative_path(ref['path']) != path for ref in result['evidence']), 'duplicate/self evidence')
@@ -1527,6 +1579,8 @@ def receipt_files(approval, root):
         receipt = load_json(safe_file(root, rel))
         paths.add(rel)
         paths.add(relative_path(receipt['identity_receipt']['path']))
+        for extra_ref in receipt.get('additional_identity_receipts') or ():
+            paths.add(relative_path(extra_ref['path']))
         paths.update(relative_path(ref['path']) for gate in receipt['gates'].values() for ref in gate['evidence'])
         paths.update(carried_source_files(receipt.get('carried_gates'), root))
         validate_superseded(receipt, evidence_root=root)

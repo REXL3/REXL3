@@ -353,7 +353,7 @@ impl ToksEngine {
 }
 
 pub struct Tok {
-    inner: Tokenizer,
+    inner: Model,
     toks: Option<ToksEngine>,
     /// `tokenizer.json`, kept for [`Tok::encode_data_bounded`]'s fallback.
     tok_file: std::path::PathBuf,
@@ -368,6 +368,8 @@ pub struct Tok {
     gate: OnceLock<Arc<TokenizerGate>>,
     /// The grammar engine's view of this tokenizer (`structured::GrammarEnv`), built on the first structured request.
     grammar: OnceLock<Result<Arc<crate::structured::GrammarEnv>, String>>,
+    /// The added tokens' spellings, for keeping message data out of control tokens (`chat_data`), built on first use.
+    spellings: OnceLock<crate::chat_data::Spellings>,
 }
 
 /// The log line of a native tokenizer that did not load: one line, the reason quoted with anything that could break the line or
@@ -377,7 +379,68 @@ pub fn toks_unavailable_line(why: &str) -> String {
     format!("rexl3 level=warn event=toks_unavailable serving=tokenizers reason=\"{}\"", why.trim())
 }
 
+/// The tokenizer file a pack carries: Hugging Face's `tokenizer.json`, or Mistral's `tekken.json` ([`crate::tekken`]).
+enum Model {
+    Hf(Box<Tokenizer>),
+    Tekken(Box<crate::tekken::Tekken>),
+}
+
 impl Tok {
+    /// The tekken tokenizer of the pack in `dir`, from its `tekken.json`: for a chat format that lays out its prompt for that file
+    /// ([`crate::chat_format::ChatFormat::uses_tekken`]; the reference tokenizes with it even when a `tokenizer.json` lies beside it).
+    /// Every other format gets [`Tok::from_dir`], whatever else the folder holds. The eos ids come from `generation_config.json`, then
+    /// `config.json`, as for any pack; a pack that names none stops on the file's `</s>`. Reasoning closes with `[/THINK]`.
+    pub fn from_dir_tekken(dir: &Path) -> Result<Self, String> {
+        Self::from_tekken(dir, &dir.join("tekken.json"))
+    }
+
+    fn from_tekken(dir: &Path, file: &Path) -> Result<Self, String> {
+        let tekken = crate::tekken::Tekken::from_file(file)?;
+        let mut eos = Vec::new();
+        let ids = |v: Option<&serde_json::Value>, eos: &mut Vec<u32>| match v {
+            Some(serde_json::Value::Number(n)) => eos.extend(n.as_u64().map(|x| x as u32)),
+            Some(serde_json::Value::Array(a)) => eos.extend(a.iter().filter_map(|x| x.as_u64().map(|x| x as u32))),
+            _ => {}
+        };
+        for file in ["generation_config.json", "config.json"] {
+            if !eos.is_empty() {
+                break;
+            }
+            if let Ok(text) = std::fs::read_to_string(dir.join(file)) {
+                let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{file}: {e}"))?;
+                ids(v.get("eos_token_id"), &mut eos);
+            }
+        }
+        if eos.is_empty() {
+            eos.push(tekken.special_id("</s>").ok_or("tekken.json: no </s> token")?);
+        }
+        if let Some(bad) = eos.iter().find(|&&id| id as usize >= tekken.vocab_size()) {
+            return Err(format!("eos_token_id {bad} is outside the tekken vocabulary"));
+        }
+        let think_close = tekken.special_id("[/THINK]");
+        let vocab = tekken.vocab_size();
+        Ok(Self {
+            inner: Model::Tekken(Box::new(tekken)),
+            toks: None,
+            tok_file: file.to_path_buf(),
+            plain: OnceLock::new(),
+            eos,
+            think_close,
+            vocab,
+            gate: OnceLock::new(),
+            grammar: OnceLock::new(),
+            spellings: OnceLock::new(),
+        })
+    }
+
+    /// The tekken tokenizer of a pack that carries one (its image and model-settings declarations are read by the chat format).
+    pub fn tekken(&self) -> Option<&crate::tekken::Tekken> {
+        match &self.inner {
+            Model::Tekken(t) => Some(t),
+            Model::Hf(_) => None,
+        }
+    }
+
     /// Load `tokenizer.json` and the eos ids from `generation_config.json` in `dir`. A pack that ships no
     /// `generation_config.json` takes them from `config.json` (top level, then `text_config`) — what Hugging Face's
     /// `GenerationConfig.from_model_config` does for such a pack. A `generation_config.json` that exists but names no
@@ -418,7 +481,7 @@ impl Tok {
         let think_close = inner.token_to_id("</think>");
         let vocab = inner.get_vocab_size(true);
         Ok(Self {
-            inner,
+            inner: Model::Hf(Box::new(inner)),
             toks,
             tok_file,
             plain: OnceLock::new(),
@@ -427,6 +490,7 @@ impl Tok {
             vocab,
             gate: OnceLock::new(),
             grammar: OnceLock::new(),
+            spellings: OnceLock::new(),
         })
     }
 
@@ -436,8 +500,12 @@ impl Tok {
     pub fn grammar_env(&self) -> Result<Arc<crate::structured::GrammarEnv>, String> {
         self.grammar
             .get_or_init(|| {
-                let json = self.inner.to_string(false).map_err(|e| format!("tokenizer.json: {e}"))?;
                 let eos = self.eos.first().copied().ok_or_else(|| "the tokenizer has no end-of-turn id".to_string())?;
+                let inner = match &self.inner {
+                    Model::Hf(t) => t,
+                    Model::Tekken(t) => return crate::structured::GrammarEnv::from_words(t.grammar_words(), eos).map(Arc::new),
+                };
+                let json = inner.to_string(false).map_err(|e| format!("tokenizer.json: {e}"))?;
                 crate::structured::GrammarEnv::from_tokenizer_json(&json, eos).map(Arc::new)
             })
             .clone()
@@ -454,7 +522,9 @@ impl Tok {
         self.gate.get().map(|g| g.charge(text_bytes)).transpose()
     }
 
-    /// Token ids of `text`; special tokens written in the text (`<|im_start|>`) become their ids.
+    /// Token ids of `text`. With a `tokenizer.json`, special tokens written in the text (`<|im_start|>`) become their ids. A tekken
+    /// tokenizer recognizes no control token in text: every spelling encodes as the characters it is, and a format that uses it puts
+    /// control tokens in by id ([`Tok::token_to_id`]).
     pub fn encode(&self, text: &str) -> Result<Vec<u32>, ApiError> {
         let _charge = self.charged(text.len())?;
         if let Some(t) = &self.toks {
@@ -462,7 +532,11 @@ impl Tok {
                 return Ok(ids);
             }
         }
-        self.inner.encode(text, false).map(|e| e.get_ids().to_vec()).map_err(|e| ApiError::bad(e.to_string()))
+        match &self.inner {
+            Model::Hf(t) => t.encode(text, false).map(|e| e.get_ids().to_vec()).map_err(|e| ApiError::bad(e.to_string())),
+            // tekken recognizes no control token in text: protocol text and data encode alike
+            Model::Tekken(t) => Ok(t.encode(text)),
+        }
     }
 
     /// Input and output token buffers are bounded independently. No chunking/truncation: BPE boundaries remain exact.
@@ -480,11 +554,14 @@ impl Tok {
                 return Ok(ids);
             }
         }
-        let encoding = self.inner.encode(text, false).map_err(|e| ApiError::bad(e.to_string()))?;
-        if encoding.len() > max_ids {
+        let ids = match &self.inner {
+            Model::Hf(t) => t.encode(text, false).map_err(|e| ApiError::bad(e.to_string()))?.get_ids().to_vec(),
+            Model::Tekken(t) => t.encode(text),
+        };
+        if ids.len() > max_ids {
             return Err(ApiError::bad("tokenizer token budget exceeded"));
         }
-        Ok(encoding.get_ids().to_vec())
+        Ok(ids)
     }
 
     /// Token ids of `text` as data: the spelling of a special token written in the text (`<|im_start|>`, `<think>`) stays ordinary
@@ -508,6 +585,9 @@ impl Tok {
 
     /// The fallback of a data encode: the same `tokenizer.json` loaded with its added tokens removed.
     fn plain_encode(&self, text: &str) -> Result<Vec<u32>, String> {
+        if let Model::Tekken(t) = &self.inner {
+            return Ok(t.encode(text));
+        }
         let plain = self.plain.get_or_init(|| {
             let src = std::fs::read_to_string(&self.tok_file).map_err(|e| format!("tokenizer.json: {e}"))?;
             let mut v: serde_json::Value = serde_json::from_str(&src).map_err(|e| format!("tokenizer.json: {e}"))?;
@@ -529,11 +609,29 @@ impl Tok {
                 return s;
             }
         }
-        self.inner.decode(ids, skip_special).unwrap_or_default()
+        match &self.inner {
+            Model::Hf(t) => t.decode(ids, skip_special).unwrap_or_default(),
+            Model::Tekken(t) => t.decode(ids, skip_special),
+        }
     }
 
+    /// The id of a token by its spelling. For a tekken pack: a control token's spelling (`[INST]`), else the byte piece that is
+    /// exactly this text.
     pub fn token_to_id(&self, t: &str) -> Option<u32> {
-        self.inner.token_to_id(t)
+        match &self.inner {
+            Model::Hf(tok) => tok.token_to_id(t),
+            Model::Tekken(tok) => tok.special_id(t).or_else(|| tok.piece_id(t.as_bytes())),
+        }
+    }
+
+    /// The spellings of the added tokens: what a one-pass encode recognizes as a token wherever it appears.
+    pub fn control_spellings(&self) -> &crate::chat_data::Spellings {
+        self.spellings.get_or_init(|| match &self.inner {
+            Model::Hf(t) => {
+                crate::chat_data::Spellings::with_ids(t.get_added_tokens_decoder().into_iter().map(|(id, a)| (a.content, id)))
+            }
+            Model::Tekken(t) => crate::chat_data::Spellings::with_ids(t.specials().map(|(s, id)| (s.to_string(), id))),
+        })
     }
 
     pub fn has_toks(&self) -> bool {
@@ -708,5 +806,63 @@ mod gate_tests {
         drop(g.enter());
         drop(g.enter());
         let _a = g.enter();
+    }
+
+    /// A `tekken.json` in a pack changes nothing for a format that does not use it: `from_dir` reads `tokenizer.json`, as it did before
+    /// there was a tekken tokenizer, and spelled special tokens still become their ids.
+    #[test]
+    fn a_tekken_json_beside_tokenizer_json_is_not_read_unless_asked_for() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mock_model");
+        let dir = std::env::temp_dir().join(format!("rexl3-tok-both-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["tokenizer.json", "generation_config.json"] {
+            std::fs::copy(fixture.join(f), dir.join(f)).unwrap();
+        }
+        let alone = Tok::from_dir(&dir).unwrap();
+        std::fs::write(dir.join("tekken.json"), crate::tekken::toy_file()).unwrap();
+        let both = Tok::from_dir(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(both.tekken().is_none());
+        assert_eq!((both.vocab, &both.eos, both.think_close), (alone.vocab, &alone.eos, alone.think_close));
+        let text = "abc <s> hello";
+        assert_eq!(both.encode(text).unwrap(), alone.encode(text).unwrap());
+        // a folder with neither file: each loader names the file it wanted
+        let empty = std::env::temp_dir().join(format!("rexl3-tok-none-{}", std::process::id()));
+        std::fs::create_dir_all(&empty).unwrap();
+        let (hf, tekken) = (Tok::from_dir(&empty).err().unwrap(), Tok::from_dir_tekken(&empty).err().unwrap());
+        std::fs::remove_dir_all(&empty).unwrap();
+        assert!(hf.contains("tokenizer.json") && tekken.contains("tekken.json"), "{hf} / {tekken}");
+    }
+
+    /// A pack's `tekken.json` is served by the tekken tokenizer through the same `Tok` every other pack gets.
+    #[test]
+    fn a_pack_with_tekken_json_loads_as_a_tok() {
+        let dir = std::env::temp_dir().join(format!("rexl3-tok-tekken-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("tekken.json"), crate::tekken::toy_file()).unwrap();
+        // no end token anywhere: the file has no `</s>` to fall back to
+        assert!(Tok::from_dir_tekken(&dir).err().unwrap().contains("</s>"));
+        std::fs::write(dir.join("generation_config.json"), "{\"eos_token_id\": 99999}").unwrap();
+        assert!(Tok::from_dir_tekken(&dir).err().unwrap().contains("99999"));
+        std::fs::write(dir.join("generation_config.json"), "{\"eos_token_id\": [2, 3]}").unwrap();
+        let tok = Tok::from_dir_tekken(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(tok.tekken().is_some());
+        assert_eq!((tok.vocab, tok.eos.clone(), tok.think_close), (262, vec![2, 3], None));
+        // ids are the file's rank plus its four control tokens; text never becomes a control token
+        let ids = tok.encode("abc ab<s>").unwrap();
+        assert_eq!(ids, [4 + 257, 4 + b' ' as u32, 4 + 256, 4 + b'<' as u32, 4 + b's' as u32, 4 + b'>' as u32]);
+        assert_eq!(tok.plain_encode("abc").unwrap(), [4 + 257]);
+        assert_eq!(tok.decode(&[1, 4 + 257, 3, 4 + 256], false), "<s>abc<SPECIAL_3>ab");
+        assert_eq!(tok.decode(&[1, 4 + 257, 3, 4 + 256], true), "abcab");
+        assert_eq!((tok.token_to_id("<s>"), tok.token_to_id("ab"), tok.token_to_id("zz")), (Some(1), Some(4 + 256), None));
+        // a character split over three tokens is printed once it is whole
+        let mut d = StreamDecoder::new(true);
+        let parts: Vec<String> = "日".bytes().map(|b| d.push(&tok, &[4 + b as u32])).collect();
+        assert_eq!((parts.concat() + &d.finish(&tok)).as_str(), "日");
+        // the grammar engine sees the same bytes
+        let env = tok.grammar_env().unwrap();
+        assert_eq!(env.token_bytes(4 + 257), b"abc");
+        assert_eq!(env.token_bytes(1).first(), Some(&0xFF));
     }
 }

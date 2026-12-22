@@ -19,6 +19,7 @@
 #![forbid(unsafe_code)]
 
 pub mod penalty;
+pub mod uncapped;
 
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;

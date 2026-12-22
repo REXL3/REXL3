@@ -29,6 +29,21 @@
       "runtime_id": "dsv41-flash-1017-sage-1.55",
       "source_commit": "5dc1d10c4cee1364e7a5d69066777a7d1f6afd0e",
       "source_tree": "1e8616d08295c114fd486927b720095d88406482"
+    },
+    "deepseek-v4.1/deepseek-v4.1-flash-1017/v4": {
+      "approval_sha256": "c3a21d48a8cc713b56d1307f9e0c38ce3ff0707039f6527ab2719e34e8d62145",
+      "approve_tag": "engine-v0.1.5-5b710c61",
+      "binary_sha256": "438ecd8692cec6884531afb6dcad00d0eb8a37810b3434ee687cad945bad2b5d",
+      "profiles": {
+        "dsv41-single-262k": {
+          "receipt": {
+            "sha256": "3a57f73963899a47c89070327ecb8aab467f8134c30bec8545c5078ce88c77e8"
+          }
+        }
+      },
+      "runtime_id": "dsv41-flash-1017-sage-1.55",
+      "source_commit": "5b710c61554ea4a65ba798a32e3405a12ce3a9c1",
+      "source_tree": "cccd4ba24b6092b664f4a546b70c036dac1c2dd1"
     }
   },
   "schema": "rexl3.approval-registry.v1"

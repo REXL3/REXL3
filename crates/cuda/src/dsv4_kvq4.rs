@@ -66,7 +66,7 @@
 //! 640 rows a head the read is 0.2-0.7 MB, which is L2-resident either way, so the kernel is instruction- and
 //! latency-bound (64 warps, 1.3 a scheduler) and a 4-bit unpack is 16 extra ALU ops a value where f16 has a conversion.
 //! What q4 buys is admission: 1.22 GB -> 431 MB of cache at 32K and 4.87 GB -> 1.71 GB at 128K, which is what lets
-//! the slot count or the context grow. fp16 stays the default; this is the opt-in.
+//! the slot count or the context grow. q4 is the serve default (`--kv-dtype q4`); fp16 is the opt-in.
 //!
 //! ## Indexer keys: q4, group 32, E8M0 — and *exact*
 //!
@@ -530,6 +530,10 @@ mod ffi {
             sub: i32,
             stream: *mut c_void,
         ) -> i32;
+        /// Decode/verify-step flag for `gb_dsv4_kvq4_attn`'s split-KV arm (see the CUDA side); always 0.
+        pub fn gb_dsv4_kvq4_set_step(on: i32) -> i32;
+        /// Pre-allocate the split-KV partial buffer up front so CUDA graph capture never calls `cudaMalloc`.
+        pub fn gb_dsv4_kvq4_prewarm_split(max_rows: i32, n_heads: i32, head_dim: i32) -> i32;
         /// Sink attention over the gathered rows, dequantising a q4 plane on read; `fmt_*` 0 = fp16, 1 = q4.
         #[allow(clippy::too_many_arguments)]
         pub fn gb_dsv4_kvq4_attn(
@@ -574,6 +578,48 @@ mod ffi {
             dtype: i32,
             stream: *mut c_void,
         ) -> i32;
+        /// [`gb_dsv4_kvq4_store`] with the store row read on the device (ring slot `pos % ring_slots` when `ring_slots >
+        /// 0`, else `pos / pos_div` when `pos_div > 0`, else `row0`). `step` is a DEVICE `dsv4_attn::Dsv4StepPos*`.
+        #[allow(clippy::too_many_arguments)]
+        pub fn gb_dsv4_kvq4_store_step(
+            src: *const c_void,
+            src_row0: i32,
+            src_stride: i32,
+            dst: *mut c_void,
+            rows: i32,
+            row0: i32,
+            dims: i32,
+            rope_dims: i32,
+            ring_slots: i32,
+            dtype: i32,
+            step: *const c_void,
+            pos_div: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        /// [`gb_dsv4_kvq4_index_score`] with the compressed length and the position read on the device; `n_pos` is the
+        /// capacity the grid is sized for.
+        #[allow(clippy::too_many_arguments)]
+        pub fn gb_dsv4_kvq4_index_score_step(
+            q: *const c_void,
+            index_k: *const c_void,
+            w: *const f32,
+            mask: *const u8,
+            mask_stride: i32,
+            score: *mut f32,
+            rows: i32,
+            n_pos: i32,
+            n_heads: i32,
+            dim: i32,
+            scale: f32,
+            start_pos: i32,
+            ratio: i32,
+            fmt: i32,
+            key_row: i32,
+            dtype: i32,
+            step: *const c_void,
+            pos_delta: i32,
+            stream: *mut c_void,
+        ) -> i32;
     }
 }
 
@@ -595,6 +641,28 @@ pub fn store_dev(
     assert!(src.bytes() >= (src_row0 + rows) * dims * 2, "store source too small");
     let need = if ring_slots > 0 { ring_slots } else { row0 + rows };
     assert!(dst.bytes() >= need * rb, "store destination too small");
+    let step = crate::dsv4_attn::step_pos();
+    if !step.is_null() && ring_slots > 0 {
+        // the ring slot is `(pos + r) % ring_slots` on the device (see `gb_dsv4_kvq4_store_step`)
+        let rc = unsafe {
+            ffi::gb_dsv4_kvq4_store_step(
+                src.ptr_at(src_row0 * dims * 2),
+                0,
+                (dims * 2) as i32,
+                dst.ptr(),
+                rows as i32,
+                row0 as i32,
+                dims as i32,
+                rope_dims as i32,
+                ring_slots as i32,
+                0,
+                step,
+                0,
+                st.raw(),
+            )
+        };
+        return CudaError::check(rc);
+    }
     let rc = unsafe {
         ffi::gb_dsv4_kvq4_store(
             src.ptr_at(src_row0 * dims * 2),
@@ -607,6 +675,48 @@ pub fn store_dev(
             rope_dims as i32,
             ring_slots as i32,
             0,
+            st.raw(),
+        )
+    };
+    CudaError::check(rc)
+}
+
+/// [`store_dev`] into the **compressor's** plane: the destination row is the completed group, `pos / ratio`, read on the
+/// device when a step block is installed (otherwise `row0` is used as today).
+#[allow(clippy::too_many_arguments)]
+pub fn store_group_dev(
+    src: &DevBuf,
+    src_row0: usize,
+    dst: &DevBuf,
+    rows: usize,
+    row0: usize,
+    dims: usize,
+    rope_dims: usize,
+    ratio: usize,
+    st: &Stream,
+) -> Result<(), CudaError> {
+    let step = crate::dsv4_attn::step_pos();
+    if step.is_null() {
+        return store_dev(src, src_row0, dst, rows, row0, dims, rope_dims, 0, st);
+    }
+    assert!(ratio > 0, "a group row needs its ratio");
+    let rb = KvFmt::Q4.row_bytes(dims, rope_dims);
+    assert!(src.bytes() >= (src_row0 + rows) * dims * 2, "store source too small");
+    assert!(dst.bytes() >= (row0 + rows) * rb, "store destination too small");
+    let rc = unsafe {
+        ffi::gb_dsv4_kvq4_store_step(
+            src.ptr_at(src_row0 * dims * 2),
+            0,
+            (dims * 2) as i32,
+            dst.ptr(),
+            rows as i32,
+            row0 as i32,
+            dims as i32,
+            rope_dims as i32,
+            0,
+            0,
+            step,
+            ratio as i32,
             st.raw(),
         )
     };
@@ -629,6 +739,33 @@ pub fn rot_dev(
     let rc =
         unsafe { ffi::gb_dsv4_kvq4_rot(x.ptr(), 0, rows as i32, stride as i32, dim as i32, block as i32, sub as i32, st.raw()) };
     CudaError::check(rc)
+}
+
+/// Mark the attention calls that follow as decode/verify **steps** (`rows` 1..=8) rather than prefill chunks.
+///
+/// Only the split-KV arm of [`attn_dev`] reads it. A split divides the key list across `blockIdx.z` with a count that
+/// is a pure function of the key-list length and the SM count, so a row reduces through the same tree at any step
+/// width (draft-on and draft-off compare bit-for-bit). A prefill row has the stricter contract — bit-identical
+/// whatever chunk it was cut into, because the q4 planes feed the prefix cache — and a prefill chunk's key list is
+/// only known once the chunk is assembled, so prefill never takes the arm.
+pub fn set_step_attn(on: bool) {
+    unsafe {
+        ffi::gb_dsv4_kvq4_set_step(i32::from(on));
+    }
+}
+
+/// Pre-allocate the split-KV partial buffer once at model init for the maximum decode/verify width (`max_rows`),
+/// so no later decode step or CUDA graph capture ever triggers `cudaMalloc` or silently falls back to unsplit.
+pub fn prewarm_split(max_rows: usize, n_heads: usize, head_dim: usize) -> Result<(), CudaError> {
+    #[cfg(not(gb_no_cuda))]
+    {
+        CudaError::check(unsafe { ffi::gb_dsv4_kvq4_prewarm_split(max_rows as i32, n_heads as i32, head_dim as i32) })
+    }
+    #[cfg(gb_no_cuda)]
+    {
+        let _ = (max_rows, n_heads, head_dim);
+        Ok(())
+    }
 }
 
 /// Sink attention over the gathered rows with a q4 (or fp16) compressed plane and window ring.
@@ -777,6 +914,36 @@ pub fn index_score_raw_dev(
     fmt: KvFmt,
     st: &Stream,
 ) -> Result<(), CudaError> {
+    let step = crate::dsv4_attn::step_pos();
+    if !step.is_null() {
+        // the grid is sized for the width bucket; the kernel reads the exact `(pos + rows) / ratio` on the device
+        let cap = crate::dsv4_attn::step_wb_cap();
+        let pos_delta = crate::dsv4_attn::step_values().map_or(0, |(p, _, _)| start_pos as i32 - p as i32);
+        let rc = unsafe {
+            ffi::gb_dsv4_kvq4_index_score_step(
+                q.ptr(),
+                index_k.ptr(),
+                w.ptr() as *const f32,
+                mask_ptr,
+                mask_stride as i32,
+                score.ptr() as *mut f32,
+                rows as i32,
+                cap as i32,
+                n_heads as i32,
+                dim as i32,
+                scale,
+                start_pos as i32,
+                ratio as i32,
+                fmt_code(fmt),
+                fmt.row_bytes(dim, 0) as i32,
+                0,
+                step,
+                pos_delta,
+                st.raw(),
+            )
+        };
+        return CudaError::check(rc);
+    }
     let rc = unsafe {
         ffi::gb_dsv4_kvq4_index_score(
             q.ptr(),

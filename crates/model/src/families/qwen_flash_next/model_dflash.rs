@@ -75,10 +75,14 @@ const GREEDY_MIN_MARGIN: f32 = 2.0;
 /// GPUs showed `0.0` (no greedy truncation; rely on the arbiter's depth choice) gives the highest overall and code throughput.
 const QWEN4_GREEDY_MIN_MARGIN: f32 = 0.0;
 
+/// The greedy cutoff Flash-Next uses on a discrete GPU (L40S): a margin below three quarters ends the greedy walk.
+const DISCRETE_MIN_GREEDY_MARGIN: f32 = 0.75;
+
 /// The greedy cutoff a serving boot of `member` uses: [`GREEDY_MIN_MARGIN`] (`2.0`) for Flash-Next,
-/// [`QWEN4_GREEDY_MIN_MARGIN`] (`0.0`) for Qwen4-MoE.
-pub fn default_min_margin(member: Member) -> f32 {
+/// [`DISCRETE_MIN_GREEDY_MARGIN`] (`0.75`) for Flash-Next on a discrete GPU, [`QWEN4_GREEDY_MIN_MARGIN`] (`0.0`) for Qwen4-MoE.
+pub fn default_min_margin(member: Member, discrete: bool) -> f32 {
     match member {
+        Member::FlashNext if discrete => DISCRETE_MIN_GREEDY_MARGIN,
         Member::FlashNext => GREEDY_MIN_MARGIN,
         Member::Qwen4Moe => QWEN4_GREEDY_MIN_MARGIN,
     }
@@ -172,7 +176,7 @@ impl FlashNextModel {
             from: vec![0; self.opts.slots],
             absorbed_window: BTreeSet::new(),
             weight_bytes: weight_bytes + added as u64,
-            min_margin: default_min_margin(self.cfg.member),
+            min_margin: default_min_margin(self.cfg.member, super::super::spec::discrete_gpu()),
             absorbed: 0,
             rounds: 0,
         });
@@ -215,14 +219,28 @@ impl FlashNextModel {
     }
 
     /// The forward's tap after trunk layer `layer` (a device launch on the model's stream; inside a window graph when one is captured):
-    /// the mean of the streams, for a member whose draft reads that ([`TapRead::StreamMean`]).
-    pub(super) fn dflash_tap(&mut self, layer: usize, rows: usize) -> Result<(), ModelError> {
+    /// the mean of the streams, for a member whose draft reads that ([`TapRead::StreamMean`]). Under sequence parallelism every rank
+    /// computes and gathers its slice even though only rank 0 owns the draft: `tap_of_in` depends solely on the layer index, so the
+    /// collective sequence stays symmetric.
+    pub(super) fn dflash_tap(&mut self, layer: usize, rows: usize, sp: Option<(usize, usize)>) -> Result<(), ModelError> {
         if self.cfg.member.tap_read() != TapRead::StreamMean {
+            return Ok(());
+        }
+        let (h, hc) = (self.cfg.hidden, self.cfg.hc_streams);
+        if let Some((r0, nr)) = sp {
+            let xs = self.x_streams.slice(r0 * hc * h * 4, nr * hc * h * 4);
+            let mut mixed = self.x_mixed.slice(r0 * h * 2, nr * h * 2);
+            fn_mhc::hc_tap(&xs, &mut mixed, h, hc, h, 0, nr, &self.stream)?;
+            self.tp.as_mut().expect("sp implies tp").allgather_bytes(&mut self.x_mixed, 0, nr * h * 2, &self.stream)?;
+            if let Some(d) = self.dflash.as_mut() {
+                if let Some(t) = tap_of_in(&d.draft.geom, layer) {
+                    d.taps.copy_2d_from(t * h * 2, TAPS * h * 2, &self.x_mixed, 0, h * 2, h * 2, rows, &self.stream)?;
+                }
+            }
             return Ok(());
         }
         let Some(d) = self.dflash.as_mut() else { return Ok(()) };
         let Some(t) = tap_of_in(&d.draft.geom, layer) else { return Ok(()) };
-        let (h, hc) = (self.cfg.hidden, self.cfg.hc_streams);
         fn_mhc::hc_tap(&self.x_streams, &mut d.taps, h, hc, TAPS * h, t * h, rows, &self.stream)?;
         Ok(())
     }
@@ -285,6 +303,13 @@ impl FlashNextModel {
             at += n;
         }
         Ok(())
+    }
+
+    /// The deepest chain the draft block can produce (`min(DRAFTS, block - 1)`): a 4-row block gives 3 picks where the
+    /// trained 8-row block gives 7. The arbiter's ask is clamped to this, so a short block is never priced for picks it
+    /// cannot return.
+    pub fn dflash_draft_depth(&self) -> usize {
+        self.dflash.as_ref().map_or(crate::draft::DRAFTS, |d| crate::draft::DRAFTS.min(d.draft.block.saturating_sub(1)))
     }
 
     /// The kept rows of the last window join their slots' draft contexts, for every slot with a pending keep count not absorbed yet.
@@ -456,7 +481,18 @@ mod margin_tests {
 
     #[test]
     fn default_min_margin_selects_each_members_cutoff() {
-        assert_eq!(default_min_margin(Member::Qwen4Moe), 0.0);
-        assert_eq!(default_min_margin(Member::FlashNext), GREEDY_MIN_MARGIN);
+        assert_eq!(default_min_margin(Member::Qwen4Moe, false), 0.0);
+        assert_eq!(default_min_margin(Member::FlashNext, false), GREEDY_MIN_MARGIN);
+        assert_eq!(default_min_margin(Member::FlashNext, true), DISCRETE_MIN_GREEDY_MARGIN);
+        assert_eq!(DISCRETE_MIN_GREEDY_MARGIN, 0.75);
+        // the discrete cutoff ends the greedy walk at the first margin below 0.75
+        let p = Picked {
+            tokens: vec![10, 11, 12, 13, 14, 15, 16],
+            score: vec![0.0; 7],
+            margin: vec![8.0, 1.0, 0.5, 0.0, 7.0, 0.25, 0.1],
+            lattice: None,
+        };
+        let greedy = Sampling { temperature: 0.0, ..Sampling::default() };
+        assert_eq!(truncate_low_margin(p, greedy, default_min_margin(Member::FlashNext, true)).tokens, vec![10, 11, 12]);
     }
 }

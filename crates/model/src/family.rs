@@ -110,13 +110,16 @@ pub const BUILT_COMPONENTS: &[&str] = &[
     "mla_gated",
     "mhc",
     "moe",
-    // Flash-Next text forward, indexer, PLE, residual and MTP head; vision remains unbuilt.
+    // Flash-Next text forward, indexer, PLE, residual and MTP head; the vision tower (`families::qwen_flash_next::engine`, the same
+    // encoder and feature budget as Qwen3.5/3.8, 2560-wide rows) and its multimodal prefill are built too.
     "gqa_attention_kv2",
     "qsa_indexer",
     "ngram_embedding",
     "hc_lowrank",
     "moe_softmax_topk",
     "mtp_flash_next",
+    "vision_flash_next",
+    "vision_qwen4_moe",
     // Nemotron 3.5 Super VL text forward: Mamba2, GQA without RoPE, latent MoE
     "nemotron_mamba2",
     "nemotron_gqa_nope",
@@ -179,6 +182,10 @@ pub const BUILT_COMPONENTS: &[&str] = &[
     // DEAD mask over image spans; the preprocessing is `gb_vision::dsv4`. The kernels are `csrc/dsv4_vision.cu`
     // (host twins in `gb_cuda::dsv4_vision`), and the numerics gates are `crates/cuda/tests/dsv4_vision.rs`.
     "vision_deepseek",
+    // Ling-3.2-Air's tower (`families::bailing_moe_v3::vision_serve`): the 27-block qwen3_moe_vit and the two-layer projector on the
+    // device (`vision_device`, one stream, the non-finite guard, the device bound per call), with the f32 host reference as the
+    // fallback and oracle.
+    "vision_bailing_vl",
     // Inkling-2-Mini (`families::inkling2_loop`): 48-pass looped forward, sliding+full attention, static/dynamic sconv,
     // block/message attn_res, top-8 EXL3 MoE, DSpark MTP drafter, and 23-layer ViT vision tower.
     "inkling2_loop_forward",
@@ -317,6 +324,14 @@ pub trait ModelFamily: Sync {
     fn model_types(&self) -> &'static [&'static str] {
         &[]
     }
+    /// Whether a checkpoint with no `config.json` is this family's, judged from its `params.json` (the Mistral layout: the
+    /// file names no architecture, so a family recognises it by the blocks it carries). **`false` unless a family reads that
+    /// layout.** [`Registry::probe`] asks only when a directory has `params.json` and no `config.json`, refuses the directory
+    /// unless exactly one family claims it, and requires that family to prove the format from the tensors
+    /// ([`ModelFamily::quantization_from_tensors`]). A claim is not a validation: the family's `probe` still decides.
+    fn claims_params(&self, _params: &Value) -> bool {
+        false
+    }
     /// Parse and validate the pack at `dir`.
     fn probe(&self, dir: &Path) -> Result<FamilyPlan, FamilyError>;
     /// The layout of a pack of the model whose `config.json` is `config` (`crate::pack_layout`): the declaration this family's
@@ -325,6 +340,19 @@ pub trait ModelFamily: Sync {
     /// family's loader takes, by name.
     fn pack_layout(&self, _config: &Value) -> Option<Result<crate::pack_layout::PackLayout, String>> {
         None
+    }
+    /// The layout of the pack or checkpoint in `dir` ([`crate::pack_layout::for_model`]). By default
+    /// [`ModelFamily::pack_layout`] of its `config.json`; a family whose geometry is in another file (the Mistral layout's
+    /// `params.json`) reads the directory itself.
+    fn pack_layout_of_dir(&self, dir: &Path) -> Option<Result<crate::pack_layout::PackLayout, String>> {
+        let path = dir.join("config.json");
+        let root = std::fs::read_to_string(&path)
+            .map_err(|e| format!("{}: {e}", path.display()))
+            .and_then(|t| serde_json::from_str::<Value>(&t).map_err(|e| format!("{}: {e}", path.display())));
+        match root {
+            Ok(r) => self.pack_layout(&r),
+            Err(e) => Some(Err(e)),
+        }
     }
     /// Refuse this family's own environment knobs that would serve numbers it has not proved exact. The serve start and
     /// its preflight call this after the pack was probed and before any weight is read, so the operator gets the refusal
@@ -488,6 +516,9 @@ pub fn require_exl3(root: &Value) -> Result<(), FamilyError> {
     Err(FamilyError::Config(format!("this engine serves EXL3 packs only; {what}")))
 }
 
+/// The configuration file of a checkpoint in the Mistral layout, which has no `config.json` ([`ModelFamily::claims_params`]).
+pub const PARAMS_FILE: &str = "params.json";
+
 /// The registered families. Built once from a list; a list in which two families claim one name is refused whole, and a registry
 /// built that way refuses every pack (fail closed) instead of picking one.
 pub struct Registry {
@@ -584,6 +615,35 @@ impl Registry {
         }
     }
 
+    /// Which family a checkpoint with `params.json` and no `config.json` belongs to: the one family that claims the file
+    /// ([`ModelFamily::claims_params`]). None, or more than one, is a refusal that names them; so is a claiming family that
+    /// does not prove the format from the tensors, because such a checkpoint has no `quantization_config` to check instead.
+    pub fn detect_params(&self, dir: &Path) -> Result<&'static dyn ModelFamily, FamilyError> {
+        if let Some(why) = &self.broken {
+            return Err(FamilyError::Registry(format!("the family registry is malformed and refuses every pack: {why}")));
+        }
+        let path = dir.join(PARAMS_FILE);
+        let text = std::fs::read_to_string(&path).map_err(|e| FamilyError::Config(format!("{}: {e}", path.display())))?;
+        let root: Value = serde_json::from_str(&text).map_err(|e| FamilyError::Config(format!("{PARAMS_FILE}: {e}")))?;
+        let claimed: Vec<&'static dyn ModelFamily> = self.families.iter().copied().filter(|f| f.claims_params(&root)).collect();
+        match claimed[..] {
+            [f] if f.quantization_from_tensors() => Ok(f),
+            [f] => Err(FamilyError::Config(format!(
+                "{PARAMS_FILE}: family `{}` claims this checkpoint but does not prove its format from the tensors",
+                f.id()
+            ))),
+            [] => Err(FamilyError::Config(format!(
+                "{}: no config.json, and no family reads this {PARAMS_FILE} (families: {})",
+                dir.display(),
+                self.families.iter().map(|f| f.id()).collect::<Vec<_>>().join(", ")
+            ))),
+            _ => Err(FamilyError::Registry(format!(
+                "{PARAMS_FILE} is claimed by more than one family: {}",
+                claimed.iter().map(|f| f.id()).collect::<Vec<_>>().join(", ")
+            ))),
+        }
+    }
+
     /// The capability report for a config no family accepts.
     pub fn report(&self, root: &Value, architecture: Option<&str>, model_type: Option<&str>) -> CapabilityReport {
         let inferred = infer_components(root);
@@ -613,6 +673,11 @@ impl Registry {
     /// the pack must be EXL3 ([`require_exl3`]), and a family must accept its architecture ([`Registry::detect`]).
     pub fn probe(&self, dir: &Path) -> Result<(&'static dyn ModelFamily, FamilyPlan), FamilyError> {
         let path = dir.join("config.json");
+        if !path.exists() && dir.join(PARAMS_FILE).is_file() {
+            let family = self.detect_params(dir)?;
+            let plan = family.probe(dir)?;
+            return Ok((family, plan));
+        }
         let text = std::fs::read_to_string(&path).map_err(|e| FamilyError::Config(format!("{}: {e}", path.display())))?;
         let root: Value = serde_json::from_str(&text).map_err(|e| FamilyError::Config(format!("config.json: {e}")))?;
         // The config must name EXL3, unless the family that claims this architecture proves it from the tensors.

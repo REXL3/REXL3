@@ -922,10 +922,11 @@ impl TreeDemand {
     }
 }
 
-/// The least and most rows a depth-adaptive draft block may run: the trained 8 and the depth block's 16
-/// (`REXL3_DRAFT_BLOCK`, `docs/TREE_DRAFTING.md` section 13).
-pub const MIN_DRAFT_BLOCK: usize = 8;
-/// [`MIN_DRAFT_BLOCK`]'s upper end: the kernels are built for exactly 8 and 16.
+/// The least and most rows a depth-adaptive draft block may run: the 4-row block a low-acceptance (prose) turn drafts
+/// with, and the depth block's 16 (`REXL3_DRAFT_BLOCK`, `docs/TREE_DRAFTING.md` section 13). The kernels are built for
+/// exactly 4, 8 and 16 rows.
+pub const MIN_DRAFT_BLOCK: usize = 4;
+/// [`MIN_DRAFT_BLOCK`]'s upper end: the kernels are built for exactly 4, 8 and 16.
 pub const MAX_DRAFT_BLOCK: usize = 16;
 /// The most streams that still run one 16-row draft group (a decode round holds 128 rows: 8 sequences x 16 rows).
 pub const DEEP_BLOCK_STREAMS: usize = 4;
@@ -933,10 +934,10 @@ pub const DEEP_BLOCK_STREAMS: usize = 4;
 /// Rows the draft's block should run next round: the depth the round just KEPT, plus a margin. A stream whose round accepted
 /// `kept` of its drafts (the deepest level verified and kept on the accepted path) is telling the draft its block was deep
 /// enough to hold `kept` levels and no deeper: next round's block is `kept + 2`, or `kept + 5` when the block's LAST level was
-/// itself kept (the block may be too short to show how deep the stream wants to go). The floor is the trained block the
-/// checkpoint was trained with (the calibration and the head's candidates are the trained 8's), the cap the kernels' 16; past
-/// [`DEEP_BLOCK_STREAMS`] streams the block drops back to the trained 8 whatever the streams want (a 16-row block halves the
-/// sequences a draft round carries, and a second draft group costs another full pass over the draft's weights).
+/// itself kept (the block may be too short to show how deep the stream wants to go). The floor is `MIN_DRAFT_BLOCK` (4, the
+/// low-acceptance block), the cap the kernels' 16; past [`DEEP_BLOCK_STREAMS`] streams the block drops back to
+/// `MIN_DRAFT_BLOCK` (4) whatever the streams want (a 16-row block halves the sequences a draft round carries, and a second
+/// draft group costs another full pass over the draft's weights).
 ///
 /// A block change only changes which levels the draft PROPOSES (a draft never changes what is committed: `docs/QWEN38_SPEC.md`),
 /// and the floors and caps keep every block inside what the kernels and the calibration cover.

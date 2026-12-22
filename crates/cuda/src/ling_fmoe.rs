@@ -32,7 +32,7 @@ mod ffi {
             t: i32, ne: i32, top_k: i32, h: i32, i: i32, kc: i32, max_tokens: i32,
             ws: *mut c_void, stream: *mut c_void,
             expert_bias: *const f32, n_group: i32, topk_group: i32,
-            routed_limit: f32, shared_limit: f32, routed_scaling: f32,
+            routed_limit: f32, shared_limit: f32, routed_scaling: f32, post_silu: i32,
         ) -> i32;
         pub fn gb_ling_fmoe_forward_with_router(
             x: *const c_void, router_w: *const c_void, logits: *mut c_void, shared_gate: *const c_void,
@@ -43,7 +43,7 @@ mod ffi {
             t: i32, ne: i32, top_k: i32, h: i32, i: i32, kc: i32, max_tokens: i32,
             ws: *mut c_void, stream: *mut c_void,
             expert_bias: *const f32, n_group: i32, topk_group: i32,
-            routed_limit: f32, shared_limit: f32, routed_scaling: f32,
+            routed_limit: f32, shared_limit: f32, routed_scaling: f32, post_silu: i32,
             hidden: *const c_void, norm_w: *const f32, norm_out: *mut c_void, eps: f32,
             suh_p0: *const c_void, xh_p0: *mut c_void,
             suh_p1: *const c_void, xh_p1: *mut c_void,
@@ -59,7 +59,7 @@ mod ffi {
             t: i32, ne: i32, top_k: i32, h: i32, i: i32, max_tokens: i32,
             ws: *mut c_void, stream: *mut c_void,
             expert_bias: *const f32, n_group: i32, topk_group: i32,
-            routed_limit: f32, shared_limit: f32, routed_scaling: f32,
+            routed_limit: f32, shared_limit: f32, routed_scaling: f32, post_silu: i32,
             hidden: *const c_void, norm_w: *const f32, norm_out: *mut c_void, eps: f32,
             next_suh: *const c_void, next_xh: *mut c_void,
         ) -> i32;
@@ -94,6 +94,7 @@ pub fn forward(
     shape: Shape,
     gr: Option<GroupRoute<'_>>,
     limits: SwigluLimit,
+    post_silu: bool,
     ws: &mut DevBuf,
     st: &Stream,
 ) -> Result<(), CudaError> {
@@ -147,6 +148,7 @@ pub fn forward(
             limits.routed,
             limits.shared,
             gr.map_or(0.0, |g| g.scale),
+            post_silu as i32,
         )
     };
     CudaError::check(rc)
@@ -183,6 +185,7 @@ pub fn forward_with_router(
     shape: Shape,
     gr: Option<GroupRoute<'_>>,
     limits: SwigluLimit,
+    post_silu: bool,
     ws: &mut DevBuf,
     st: &Stream,
     epilogue: Option<FmoeEpilogue<'_>>,
@@ -291,6 +294,7 @@ pub fn forward_with_router(
                 limits.routed,
                 limits.shared,
                 scale,
+                post_silu as i32,
                 hid,
                 nw,
                 no,
@@ -336,6 +340,7 @@ pub fn forward_with_router(
                 limits.routed,
                 limits.shared,
                 scale,
+                post_silu as i32,
             )
         }
     };
@@ -377,6 +382,7 @@ pub fn prefill_with_epilogue(
     shape: Shape,
     gr: Option<GroupRoute<'_>>,
     limits: SwigluLimit,
+    post_silu: bool,
     ws: &mut DevBuf,
     st: &Stream,
     epilogue: Option<PrefillEpilogue<'_>>,
@@ -451,6 +457,7 @@ pub fn prefill_with_epilogue(
             limits.routed,
             limits.shared,
             gr.map_or(0.0, |g| g.scale),
+            post_silu as i32,
             hid,
             nw,
             no,

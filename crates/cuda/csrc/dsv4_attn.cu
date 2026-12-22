@@ -65,12 +65,16 @@ __device__ __forceinline__ float round_e4m3(float q) {
 // ---------------------------------------------------------------------------------------------------- RoPE
 
 /// `x[r][stride - dim .. stride]` rotated at position `pos0 + r`, adjacent pairs as complex numbers.
+/// `dp` non-null reads the step's position from the device instead of `pos0`; `pos_align > 0` rounds it down to that
+/// multiple first (the compressor's group-aligned RoPE origin, `pos - pos % ratio`).
 __global__ void rope_kernel(void* x, int dtype, int stride, int dim, int block, int sub, const float* cos,
-                            const float* sin, int table_stride, int pos0, int pos_step, int inverse) {
+                            const float* sin, int table_stride, int pos0, int pos_step, int inverse,
+                            const Dsv4StepPos* dp, int pos_align) {
     const int r = blockIdx.x;
     const int blk = blockIdx.y;
     if (blk >= sub) return;
-    const int pos = pos0 + r * pos_step;
+    const int pos_base = dp ? dsv4_step_pos_aligned(dp, pos0, pos_align) : pos0;
+    const int pos = pos_base + r * pos_step;
     const float* c = cos + (size_t)pos * table_stride;
     const float* sn = sin + (size_t)pos * table_stride;
     const float sign = inverse ? -1.0f : 1.0f;
@@ -324,13 +328,14 @@ __global__ void quant_kernel(void* x, int dtype, int width, int block, int bits,
 
 
 __global__ void q_rope_rot_f16_kernel(void* x, int stride, int sub, const float* cos, const float* sin,
-                                      int table_stride, int pos0, int pos_step, int do_rot) {
+                                      int table_stride, int pos0, int pos_step, int do_rot,
+                                      const Dsv4StepPos* dp) {
     const int r = blockIdx.y;
     const int lane = threadIdx.x & 31;
     const int blk = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     if (blk >= sub) return;
     __half2* x2 = reinterpret_cast<__half2*>(static_cast<__half*>(x) + (size_t)r * stride + (size_t)blk * 512);
-    const int pos = pos0 + r * pos_step;
+    const int pos = dsv4_step_pos(dp, pos0) + r * pos_step;
     const float ci = __ldg(cos + (size_t)pos * table_stride + lane);
     const float si = __ldg(sin + (size_t)pos * table_stride + lane);
     if (do_rot) {
@@ -376,13 +381,14 @@ __global__ void q_rope_rot_f16_kernel(void* x, int stride, int sub, const float*
 }
 
 __global__ void o_rot_rope_quant_f16_kernel(void* x, int stride, int sub, const float* cos, const float* sin,
-                                            int table_stride, int pos0, int pos_step, int do_rot) {
+                                            int table_stride, int pos0, int pos_step, int do_rot,
+                                            const Dsv4StepPos* dp) {
     const int r = blockIdx.y;
     const int lane = threadIdx.x & 31;
     const int blk = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     if (blk >= sub) return;
     __half2* x2 = reinterpret_cast<__half2*>(static_cast<__half*>(x) + (size_t)r * stride + (size_t)blk * 512);
-    const int pos = pos0 + r * pos_step;
+    const int pos = dsv4_step_pos(dp, pos0) + r * pos_step;
     const float ci = __ldg(cos + (size_t)pos * table_stride + lane);
     const float si = -__ldg(sin + (size_t)pos * table_stride + lane);
     __half2 h_in[8];
@@ -449,7 +455,7 @@ __global__ void o_rot_rope_quant_f16_kernel(void* x, int stride, int sub, const 
 
 __global__ void kv_prepare_kernel(void* x, const float* w, int width, float eps, const float* cos,
                                   const float* sin, int table_stride, int pos0, int pos_step, int rope_dim,
-                                  int rope_block, int do_rot) {
+                                  int rope_block, int do_rot, const Dsv4StepPos* dp) {
     __shared__ float red[THREADS];
     const int r = blockIdx.x;
     const size_t base = (size_t)r * width;
@@ -477,7 +483,7 @@ __global__ void kv_prepare_kernel(void* x, const float* w, int width, float eps,
 
     // phase 2: rope_kernel (last rope_dim of each rope_block)
     {
-        const int pos = pos0 + r * pos_step;
+        const int pos = dsv4_step_pos(dp, pos0) + r * pos_step;
         const float* c = cos + (size_t)pos * table_stride;
         const float* sn = sin + (size_t)pos * table_stride;
         const int half = rope_dim / 2;
@@ -684,6 +690,146 @@ __global__ void attn_kernel(const void* q, const void* kv_win, const void* kv_cm
         const int c = tid + i * blockDim.x;
         if (c < head_dim) {
             st(out, dtype, qbase + c, acc_v[i] * inv);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------- flash MLA prefill
+
+/// 8 consecutive half/bf16 elements of `u` as f32.
+__device__ __forceinline__ void attn_u4_f32(const uint4& u, int dtype, float (&o)[8]) {
+    const uint32_t w[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        if (dtype == 0) {
+            const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&w[j]));
+            o[2 * j] = f.x;
+            o[2 * j + 1] = f.y;
+        } else {
+            const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w[j]));
+            o[2 * j] = f.x;
+            o[2 * j + 1] = f.y;
+        }
+    }
+}
+
+/// Single-pass online-softmax (flash) MLA prefill: one block per `(row, head)`, one **warp per position**, so the whole
+/// per-position reduction is five `__shfl_xor_sync` footsteps and there is no `__syncthreads()` in the position loop.
+///
+/// Lane `l` owns `8 * STEPS` head dims of `q` (`[s*32+l]*8 .. +7`), the block reads each K/V vector exactly **once**
+/// (K and V are the same latent slice) through 16-byte `uint4` loads, and each warp keeps its own running max `m`, running
+/// denominator `l` and rescaled register accumulator. Warps are merged once at the end through shared memory
+/// (`exp(m_w - M)` rescale), and `attn_sink` still enters only the denominator, exactly as the two-pass kernel did.
+template <int STEPS>
+__global__ void __launch_bounds__(256) attn_flash_kernel(const void* q, const void* kv_win, const void* kv_cmp, int split,
+                                                         const float* sink, const int* idx, int idx_stride, int idx_len,
+                                                         void* out, int n_heads, int head_dim, float scale, int dtype) {
+    constexpr int FL_WARPS = 8;
+    const int r = blockIdx.x;
+    const int h = blockIdx.y;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    extern __shared__ float smem[];
+    float* sacc = smem;                            // [FL_WARPS][head_dim]
+    float* swm = sacc + (size_t)FL_WARPS * head_dim;  // [FL_WARPS]
+    float* swl = swm + FL_WARPS;                   // [FL_WARPS]
+
+    const size_t qbase = ((size_t)r * n_heads + h) * head_dim;
+    const char* qb = static_cast<const char*>(q) + qbase * 2;
+    float qf[STEPS][8];
+#pragma unroll
+    for (int s = 0; s < STEPS; ++s) {
+        const int c0 = (s * 32 + lane) * 8;
+        if (c0 + 7 < head_dim) {
+            attn_u4_f32(*reinterpret_cast<const uint4*>(qb + (size_t)c0 * 2), dtype, qf[s]);
+        } else {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) qf[s][i] = 0.0f;
+        }
+    }
+
+    const int* row = idx + (size_t)r * idx_stride;
+    const int len = min(idx_len, idx_stride);
+
+    float m = -1e30f;
+    float l = 0.0f;
+    float av[STEPS][8];
+#pragma unroll
+    for (int s = 0; s < STEPS; ++s)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) av[s][i] = 0.0f;
+
+    for (int j = warp; j < len; j += FL_WARPS) {
+        const int t = row[j];
+        if (t < 0) {
+            continue;
+        }
+        const char* kp = static_cast<const char*>((t < split) ? kv_win : kv_cmp) +
+                         (size_t)(t < split ? t : t - split) * (size_t)head_dim * 2;
+        float kvf[STEPS][8];
+#pragma unroll
+        for (int s = 0; s < STEPS; ++s) {
+            const int c0 = (s * 32 + lane) * 8;
+            if (c0 + 7 < head_dim) {
+                attn_u4_f32(*reinterpret_cast<const uint4*>(kp + (size_t)c0 * 2), dtype, kvf[s]);
+            } else {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) kvf[s][i] = 0.0f;
+            }
+        }
+        float d = 0.0f;
+#pragma unroll
+        for (int s = 0; s < STEPS; ++s)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) d = fmaf(qf[s][i], kvf[s][i], d);
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) d += __shfl_xor_sync(0xFFFFFFFFu, d, off);
+        const float logit = d * scale;
+        const float mn = fmaxf(m, logit);
+        const float corr = __expf(m - mn);
+        const float e = __expf(logit - mn);
+        l = l * corr + e;
+#pragma unroll
+        for (int s = 0; s < STEPS; ++s)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) av[s][i] = fmaf(e, kvf[s][i], av[s][i] * corr);
+        m = mn;
+    }
+
+    swm[warp] = m;
+    swl[warp] = l;
+#pragma unroll
+    for (int s = 0; s < STEPS; ++s) {
+        const int c0 = (s * 32 + lane) * 8;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            if (c0 + i < head_dim) sacc[(size_t)warp * head_dim + c0 + i] = av[s][i];
+        }
+    }
+    __syncthreads();
+
+    float M = -1e30f;
+#pragma unroll
+    for (int w = 0; w < FL_WARPS; ++w) M = fmaxf(M, swm[w]);
+    float wgt[FL_WARPS];
+    float L = __expf(sink[h] - M);
+#pragma unroll
+    for (int w = 0; w < FL_WARPS; ++w) {
+        wgt[w] = __expf(swm[w] - M);
+        L += swl[w] * wgt[w];
+    }
+    const float inv = L > 0.0f ? 1.0f / L : 0.0f;
+#pragma unroll
+    for (int s = 0; s < STEPS; ++s) {
+        const int c0 = (s * 32 + lane) * 8;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            if (c0 + i < head_dim) {
+                float a = 0.0f;
+#pragma unroll
+                for (int w = 0; w < FL_WARPS; ++w) a = fmaf(sacc[(size_t)w * head_dim + c0 + i], wgt[w], a);
+                st(out, dtype, qbase + c0 + i, a * inv);
+            }
         }
     }
 }
@@ -1484,8 +1630,12 @@ __global__ void __launch_bounds__(256, 2)
     const int g_lane = lane >> 2;
     const int t = lane & 3;
 
-    const int m0 = (int)blockIdx.x * BM;
-    const int n0 = (int)blockIdx.y * BN;
+    // N-fastest grid (`x` = weight-column tile, `y` = row tile): the column tiles of one row tile are adjacent in
+    // launch order, so a wave's CTAs share their staged activation slice through L2 instead of each re-reading the
+    // whole `BM x o_in` slice of `o` once per column tile. Bit-identical either way (each output element still
+    // belongs to exactly one CTA), measured 1.16x at rows 2048 and 1.58x at rows 4096 on a 48-SM device.
+    const int m0 = (int)blockIdx.y * BM;
+    const int n0 = (int)blockIdx.x * BN;
     const int g = (int)blockIdx.z;
 
     const int ktiles = o_in / 32;
@@ -1815,9 +1965,14 @@ __global__ void state_kernel(const void* kv, const void* score, float* kv_state,
 /// `score[r][p] = sum_h relu(q[r][h] . k[p]) * w[r][h]`, `-inf` past the row's reachable positions and outside the
 /// level-1 candidate blocks when `mask` is given (one byte per position).
 __global__ void index_score_kernel(const void* q, const void* index_k, const float* w, const uint8_t* mask,
-                                   int mask_stride, float* score, int rows, int n_pos, int n_heads, int dim,
-                                   float scale, int start_pos, int ratio, int dtype) {
+                                   int mask_stride, float* score, int rows, int n_pos_arg, int n_heads, int dim,
+                                   float scale, int start_pos_arg, int ratio, int dtype, const Dsv4StepPos* dp,
+                                   int pos_delta) {
     const int r = blockIdx.x;
+    // With a step block the length and the position come from the device: `n_pos` is the score row's stride as well, so
+    // it must be the same value the host sized `score` with ((pos + rows) / ratio), and it is derived identically.
+    const int n_pos = dsv4_step_npos(dp, n_pos_arg, ratio);
+    const int start_pos = dsv4_step_pos(dp, start_pos_arg) + pos_delta;
     const int p = blockIdx.y * blockDim.x + threadIdx.x;
     if (p >= n_pos) {
         return;
@@ -1846,9 +2001,12 @@ __global__ void index_score_kernel(const void* q, const void* index_k, const flo
 /// floating-point operation order is the same as index_score_kernel, while all 32 heads execute in parallel.
 __global__ void index_score_f16_32x128_kernel(const __half* q, const __half* index_k, const float* w,
                                               const uint8_t* mask, int mask_stride, float* score, int rows,
-                                              int n_pos, float scale, int start_pos, int ratio) {
+                                              int n_pos_arg, float scale, int start_pos_arg, int ratio,
+                                              const Dsv4StepPos* dp, int pos_delta) {
     __shared__ __align__(16) __half q_row[32 * 128];
     const int r = blockIdx.y;
+    const int n_pos = dsv4_step_npos(dp, n_pos_arg, ratio);
+    const int start_pos = dsv4_step_pos(dp, start_pos_arg) + pos_delta;
     const int tid = threadIdx.x;
     for (int i = tid; i < 32 * 128 / 8; i += 128) {
         reinterpret_cast<uint4*>(q_row)[i] = reinterpret_cast<const uint4*>(q + (size_t)r * 32 * 128)[i];
@@ -1921,8 +2079,8 @@ __device__ __forceinline__ int block_scan(int* sh, int v, int tid) {
 /// length from `DSA_TOPK`/`DSA_SEL_POOLS` and cannot be asked for 512.
 ///
 /// One block per row, 256 threads, each owning a contiguous chunk of the row so the emitted order is the index order.
-__global__ void topk_kernel(const float* score, int* out, int n_pos, int topk, int col_offset, int val_offset,
-                            int row_stride) {
+__global__ void topk_kernel(const float* score, int* out, int n_pos_arg, int topk, int col_offset, int val_offset,
+                            int row_stride, int ratio, const Dsv4StepPos* dp) {
     __shared__ int hist[256];
     __shared__ int scan[256];
     __shared__ uint32_t thr;
@@ -1931,6 +2089,7 @@ __global__ void topk_kernel(const float* score, int* out, int n_pos, int topk, i
     __shared__ int rneed;
     const int r = blockIdx.x;
     const int tid = threadIdx.x;
+    const int n_pos = dsv4_step_npos(dp, n_pos_arg, ratio);
     const float* row = score + (size_t)r * n_pos;
     int* dst = out + (size_t)r * row_stride + col_offset;
     const int k = min(topk, n_pos);
@@ -2020,10 +2179,39 @@ __global__ void topk_kernel(const float* score, int* out, int n_pos, int topk, i
     }
 }
 
+/// Remove internal holes into a separate attention-only row while preserving the published selection. Chunk-end
+/// padding must not move valid keys between the tensor-core attention's 16-key online-softmax tiles, and reader
+/// layers must still see the source's original `[window | compressed]` selection.
+__global__ void compact_idxs_kernel(const int* src, int* dst, int idx_len, int src_stride, int dst_stride) {
+    const int r = blockIdx.x;
+    const int lane = threadIdx.x;
+    const int* src_row = src + (size_t)r * src_stride;
+    int* dst_row = dst + (size_t)r * dst_stride;
+    const int len = min(idx_len, min(src_stride, dst_stride));
+    const unsigned lane_mask = (1u << lane) - 1u;
+    int w = 0;
+    // All 32 lanes scan one warp-width at a time. Ballot marks valid slots and the low-lane popcount gives each
+    // valid slot its stable output prefix; the uniform population count then advances the next warp's write base.
+    for (int base = 0; base < len; base += 32) {
+        const int j = base + lane;
+        const int t = (j < len) ? src_row[j] : -1;
+        const unsigned valid = __ballot_sync(0xffffffffu, t >= 0);
+        if (t >= 0) {
+            dst_row[w + __popc(valid & lane_mask)] = t;
+        }
+        w += __popc(valid);
+    }
+    for (int j = w + lane; j < len; j += 32) {
+        dst_row[j] = -1;
+    }
+}
+
 /// `get_window_topk_idxs` (model.py:410) into the first `win_slots` slots of every row: the sliding-window cache slots each
 /// query may attend to, `-1` where the ring holds nothing yet. The compressed selection follows in the same row.
-__global__ void window_idxs_kernel(int* out, int split, int row_stride, int win, int start_pos, int cmp_topk, int ratio) {
+__global__ void window_idxs_kernel(int* out, int split, int row_stride, int win, int start_pos_arg, int cmp_topk,
+                                   int ratio, const Dsv4StepPos* dp) {
     const int r = blockIdx.x;
+    const int start_pos = dsv4_step_pos(dp, start_pos_arg);
     int* row = out + (size_t)r * row_stride;
     const bool chunk_only = (start_pos == 0) || (split <= (int)gridDim.x && (gridDim.x > 1 || split < win));
     const int win_slots = chunk_only ? min(split, win) : win;
@@ -2063,12 +2251,13 @@ __global__ void window_idxs_kernel(int* out, int split, int row_stride, int win,
 
 // ---------------------------------------------------------------------------------------------------- level 1 blocks
 
-__global__ void candidate_score_kernel(const float* logits, float* bscore, int width, int start_pos,
-                                       int ratio, int block_size) {
+__global__ void candidate_score_kernel(const float* logits, float* bscore, int width_arg, int start_pos_arg,
+                                       int ratio, int block_size, const Dsv4StepPos* dp) {
     // one CTA row of block-max scores into gmem: the per-row block score array scales with the
     // context (n_blocks = width / block_size) and no longer fits shared memory past ~12K blocks
     // (48 KB default; 512K-1M contexts need 256-512 KB), so selection reads it back from gmem.
     const int r = blockIdx.y;
+    const int width = dsv4_step_npos(dp, width_arg, ratio);
     const int n_blocks = (width + block_size - 1) / block_size;
     const float* row = logits + (size_t)r * width;
     float* brow = bscore + (size_t)r * n_blocks;
@@ -2082,8 +2271,9 @@ __global__ void candidate_score_kernel(const float* logits, float* bscore, int w
     }
 }
 
-__global__ void candidate_select_kernel(const float* bscore, uint8_t* mask, int mask_stride, int width,
-                                        int start_pos, int ratio, int topk_blocks, int block_size) {
+__global__ void candidate_select_kernel(const float* bscore, uint8_t* mask, int mask_stride, int width_arg,
+                                        int start_pos_arg, int ratio, int topk_blocks, int block_size,
+                                        const Dsv4StepPos* dp) {
     __shared__ int hist[256];
     __shared__ uint32_t thr;
     __shared__ int above;
@@ -2092,6 +2282,8 @@ __global__ void candidate_select_kernel(const float* bscore, uint8_t* mask, int 
     __shared__ int nkept;
     const int r = blockIdx.x;
     const int tid = threadIdx.x;
+    const int width = dsv4_step_npos(dp, width_arg, ratio);
+    const int start_pos = dsv4_step_pos(dp, start_pos_arg);
     uint8_t* mrow = mask + (size_t)r * mask_stride;
     const int n_blocks = (width + block_size - 1) / block_size;
     float* brow = const_cast<float*>(bscore) + (size_t)r * n_blocks;
@@ -2196,29 +2388,37 @@ __global__ void candidate_select_kernel(const float* bscore, uint8_t* mask, int 
 
 // ---------------------------------------------------------------------------------------------------- plane writes
 
-__global__ void plane_write_kernel(const void* src, void* plane, int width, int dst_start, int dtype) {
+/// `dp` non-null and `pos_div > 0` puts the destination row at `pos / pos_div` (the compressor's completed group row,
+/// `dst_group0`); `pos_div == 0` keeps the scalar `dst_start` (a fixed scratch row or a moved plane pointer).
+__global__ void plane_write_kernel(const void* src, void* plane, int width, int dst_start_arg, int dtype,
+                                   const Dsv4StepPos* dp, int pos_div) {
     // Raw 16-bit copies (f16 or the halves of an f32 row): the f16 convert round-trip
     // (`__half2float` -> `__float2half_rn`) canonicalizes the ~1.56% of random 16-bit lanes
     // that decode as NaN halves, silently mutating f32 buffers (streams, hc pre/post/comb,
     // moe_out) copied through this kernel.
     (void)dtype;
     const int r = blockIdx.y;
+    const int dst_start = (dp && pos_div > 0) ? dp->pos / pos_div : dst_start_arg;
     const uint16_t* sp = (const uint16_t*)src;
-    uint16_t* dp = (uint16_t*)plane;
+    uint16_t* dp16 = (uint16_t*)plane;
     for (int c = blockIdx.x * blockDim.x + threadIdx.x; c < width; c += blockDim.x * gridDim.x) {
-        dp[((size_t)dst_start + r) * width + c] = sp[(size_t)r * width + c];
+        dp16[((size_t)dst_start + r) * width + c] = sp[(size_t)r * width + c];
     }
 }
 
-__global__ void ring_write_kernel(const void* src, void* ring, int width, int slot0, int n_slots, int dtype) {
+/// `dp` non-null puts row `r` at ring slot `(pos + r) % n_slots` (the sliding window); otherwise at `(slot0 + r) %
+/// n_slots` with the launcher's scalar `slot0` (`pos % win`).
+__global__ void ring_write_kernel(const void* src, void* ring, int width, int slot0_arg, int n_slots, int dtype,
+                                  const Dsv4StepPos* dp) {
     // Raw 16-bit copies; see plane_write_kernel.
     (void)dtype;
     const int r = blockIdx.y;
+    const int slot0 = dp ? (dp->pos % n_slots) : slot0_arg;
     const int slot = (slot0 + r) % n_slots;
     const uint16_t* sp = (const uint16_t*)src;
-    uint16_t* dp = (uint16_t*)ring;
+    uint16_t* dst_p = (uint16_t*)ring;
     for (int c = blockIdx.x * blockDim.x + threadIdx.x; c < width; c += blockDim.x * gridDim.x) {
-        dp[(size_t)slot * width + c] = sp[(size_t)r * width + c];
+        dst_p[(size_t)slot * width + c] = sp[(size_t)r * width + c];
     }
 }
 
@@ -2254,7 +2454,23 @@ GB_EXPORT int gb_dsv4_rope(void* x, int dtype, int rows, int stride, int dim, in
     }
     const int threads = min(max(dim / 2, 32), 128);
     rope_kernel<<<dim3(rows, sub), threads, 0, gb_stream(stream)>>>(x, dtype, stride, dim, block, sub, cos, sin,
-                                                                   table_stride, pos0, pos_step, inverse);
+                                                                   table_stride, pos0, pos_step, inverse, nullptr, 0);
+    return GB_CHECK_LAUNCH();
+}
+
+/// [`gb_dsv4_rope`] with the position read on the device: `step` is a DEVICE `Dsv4StepPos*`, and `pos_align > 0`
+/// rounds the block's position down to that multiple (`pos - pos % ratio`, the compressor's group-aligned origin).
+GB_EXPORT int gb_dsv4_rope_step(void* x, int dtype, int rows, int stride, int dim, int block, int sub, const float* cos,
+                                const float* sin, int table_stride, int pos0, int pos_step, int inverse, int pos_align,
+                                const void* step, void* stream) {
+    if (rows <= 0 || dim <= 0 || dim % 2 != 0 || sub <= 0 || block < dim || stride < sub * block || pos_step < 1 ||
+        !step) {
+        return (int)cudaErrorInvalidValue;
+    }
+    const int threads = min(max(dim / 2, 32), 128);
+    rope_kernel<<<dim3(rows, sub), threads, 0, gb_stream(stream)>>>(x, dtype, stride, dim, block, sub, cos, sin,
+                                                                   table_stride, pos0, pos_step, inverse,
+                                                                   (const Dsv4StepPos*)step, pos_align);
     return GB_CHECK_LAUNCH();
 }
 
@@ -2321,6 +2537,19 @@ GB_EXPORT int gb_dsv4_attn(const void* q, const void* kv_win, const void* kv_cmp
         return (int)cudaErrorInvalidValue;
     }
     const int threads = 128;
+    // Prefill slices go single-pass: one warp per attended position, online softmax, `uint4` K/V loads and no
+    // per-position `__syncthreads()`. Decode (`rows < 32`) keeps the two-pass kernel bit-for-bit.
+    if (rows >= 32 && (head_dim % 8) == 0 && head_dim <= 512) {
+        const size_t sh = (size_t)(8 * head_dim + 16) * sizeof(float);
+        if (head_dim <= 256) {
+            attn_flash_kernel<1><<<dim3(rows, n_heads), 256, sh, gb_stream(stream)>>>(
+                q, kv_win, kv_cmp, split, sink, idx, idx_stride, idx_len, out, n_heads, head_dim, scale, dtype);
+        } else {
+            attn_flash_kernel<2><<<dim3(rows, n_heads), 256, sh, gb_stream(stream)>>>(
+                q, kv_win, kv_cmp, split, sink, idx, idx_stride, idx_len, out, n_heads, head_dim, scale, dtype);
+        }
+        return GB_CHECK_LAUNCH();
+    }
     attn_kernel<<<dim3(rows, n_heads), threads, 0, gb_stream(stream)>>>(q, kv_win, kv_cmp, split, sink, idx,
                                                                        idx_stride, idx_len, out, n_heads, head_dim,
                                                                        scale, dtype);
@@ -2394,9 +2623,11 @@ GB_EXPORT int gb_dsv4_woa_grouped(const void* o, const uint8_t* w, const uint8_t
     if (dtype == 0 && o_in >= 512 && (o_in % WOA_MMA_BK) == 0 && (o_lora % WOA_MMA_BN) == 0) {
         const int ctas_128 = ((rows + 127) / 128) * (o_lora / 128) * groups;
         if (rows >= 256 && ctas_128 >= 48) {
-            const unsigned gx_cp = (unsigned)((rows + 127) / 128);
-            const unsigned gy_cp = (unsigned)(o_lora / 128);
-            woa_cp_mma_bk32_kernel<128, 3><<<dim3(gx_cp, gy_cp, gy), WOA_MMA_THREADS, 0, st>>>(o, w, s, out, rows, groups, o_lora, o_in);
+            // Column tiles fastest (see the kernel's `m0`/`n0` comment) so a wave reuses its activation tile.
+            const unsigned gx_cp = (unsigned)(o_lora / 128);
+            const unsigned gy_cp = (unsigned)((rows + 127) / 128);
+            // `STAGES=4` keeps the same 128 registers and drops the 4 B store / 4 B load spill `STAGES=3` carried.
+            woa_cp_mma_bk32_kernel<128, 4><<<dim3(gx_cp, gy_cp, gy), WOA_MMA_THREADS, 0, st>>>(o, w, s, out, rows, groups, o_lora, o_in);
         } else {
             const unsigned gx_cp = (unsigned)((rows + WOA_MMA_BM - 1) / WOA_MMA_BM);
             const unsigned gy_cp = (unsigned)(o_lora / WOA_MMA_BN);
@@ -2466,10 +2697,35 @@ GB_EXPORT int gb_dsv4_index_score(const void* q, const void* index_k, const floa
     if (!force_scalar && dtype == 0 && n_heads == 32 && dim == 128) {
         index_score_f16_32x128_kernel<<<dim3((n_pos + 3) / 4, rows), 128, 0, gb_stream(stream)>>>(
             static_cast<const __half*>(q), static_cast<const __half*>(index_k), w, mask, mask_stride, score,
-            rows, n_pos, scale, start_pos, ratio);
+            rows, n_pos, scale, start_pos, ratio, nullptr, 0);
     } else {
         index_score_kernel<<<dim3(rows, (n_pos + 127) / 128), 128, 0, gb_stream(stream)>>>(
-            q, index_k, w, mask, mask_stride, score, rows, n_pos, n_heads, dim, scale, start_pos, ratio, dtype);
+            q, index_k, w, mask, mask_stride, score, rows, n_pos, n_heads, dim, scale, start_pos, ratio, dtype,
+            nullptr, 0);
+    }
+    return GB_CHECK_LAUNCH();
+}
+
+/// [`gb_dsv4_index_score`] with the compressed length and the position read on the device. `n_pos` is the **capacity**
+/// the grid is sized for (see `dsv4_attn::index_score_raw_dev_step`: it is rounded up to a bucket, so a graph key covers
+/// a range of steps); the kernel derives the exact `(pos + rows) / ratio` it scores and uses that as the row stride, so
+/// the score buffer's layout is the host's. `pos_delta` is the row offset inside one chunk (`start_pos + r0`).
+GB_EXPORT int gb_dsv4_index_score_step(const void* q, const void* index_k, const float* w, const uint8_t* mask,
+                                       int mask_stride, float* score, int rows, int n_pos, int n_heads, int dim,
+                                       float scale, int start_pos, int ratio, int dtype, int force_scalar,
+                                       const void* step, int pos_delta, void* stream) {
+    if (rows <= 0 || n_pos <= 0 || n_heads <= 0 || dim <= 0 || ratio <= 0 || !step) {
+        return (int)cudaErrorInvalidValue;
+    }
+    const Dsv4StepPos* sp = (const Dsv4StepPos*)step;
+    if (!force_scalar && dtype == 0 && n_heads == 32 && dim == 128) {
+        index_score_f16_32x128_kernel<<<dim3((n_pos + 3) / 4, rows), 128, 0, gb_stream(stream)>>>(
+            static_cast<const __half*>(q), static_cast<const __half*>(index_k), w, mask, mask_stride, score,
+            rows, n_pos, scale, start_pos, ratio, sp, pos_delta);
+    } else {
+        index_score_kernel<<<dim3(rows, (n_pos + 127) / 128), 128, 0, gb_stream(stream)>>>(
+            q, index_k, w, mask, mask_stride, score, rows, n_pos, n_heads, dim, scale, start_pos, ratio, dtype,
+            sp, pos_delta);
     }
     return GB_CHECK_LAUNCH();
 }
@@ -2479,7 +2735,30 @@ GB_EXPORT int gb_dsv4_topk_select(const float* score, int* out, int rows, int n_
     if (rows <= 0 || n_pos <= 0 || topk <= 0 || row_stride < col_offset + topk) {
         return (int)cudaErrorInvalidValue;
     }
-    topk_kernel<<<rows, THREADS, 0, gb_stream(stream)>>>(score, out, n_pos, topk, col_offset, val_offset, row_stride);
+    topk_kernel<<<rows, THREADS, 0, gb_stream(stream)>>>(score, out, n_pos, topk, col_offset, val_offset, row_stride,
+                                                        0, nullptr);
+    return GB_CHECK_LAUNCH();
+}
+
+/// [`gb_dsv4_topk_select`] with the compressed length read on the device: `n_pos` is the caller's value for validation
+/// only, the kernel uses `(pos + rows) / ratio`. `step` is a DEVICE `Dsv4StepPos*`.
+GB_EXPORT int gb_dsv4_topk_select_step(const float* score, int* out, int rows, int n_pos, int topk, int col_offset,
+                                       int val_offset, int row_stride, int ratio, const void* step, void* stream) {
+    if (rows <= 0 || n_pos <= 0 || topk <= 0 || row_stride < col_offset + topk || !step) {
+        return (int)cudaErrorInvalidValue;
+    }
+    topk_kernel<<<rows, THREADS, 0, gb_stream(stream)>>>(score, out, n_pos, topk, col_offset, val_offset, row_stride,
+                                                        ratio, (const Dsv4StepPos*)step);
+    return GB_CHECK_LAUNCH();
+}
+
+GB_EXPORT int gb_dsv4_compact_idxs(const int* src, int* dst, int rows, int idx_len, int src_stride, int dst_stride,
+                                   void* stream) {
+    if (src == nullptr || dst == nullptr || src == dst || rows <= 0 || idx_len < 0 || src_stride <= 0 ||
+        dst_stride <= 0) {
+        return (int)cudaErrorInvalidValue;
+    }
+    compact_idxs_kernel<<<rows, 32, 0, gb_stream(stream)>>>(src, dst, idx_len, src_stride, dst_stride);
     return GB_CHECK_LAUNCH();
 }
 
@@ -2489,7 +2768,19 @@ GB_EXPORT int gb_dsv4_window_idxs(int* out, int rows, int split, int row_stride,
     if (rows <= 0 || split <= 0 || win <= 0 || row_stride < win_slots) {
         return (int)cudaErrorInvalidValue;
     }
-    window_idxs_kernel<<<rows, THREADS, 0, gb_stream(stream)>>>(out, split, row_stride, win, start_pos, 0, 0);
+    window_idxs_kernel<<<rows, THREADS, 0, gb_stream(stream)>>>(out, split, row_stride, win, start_pos, 0, 0, nullptr);
+    return GB_CHECK_LAUNCH();
+}
+
+/// [`gb_dsv4_window_idxs`] with the position read on the device (`step` is a DEVICE `Dsv4StepPos*`).
+GB_EXPORT int gb_dsv4_window_idxs_step(int* out, int rows, int split, int row_stride, int win, int start_pos,
+                                       const void* step, void* stream) {
+    const int win_slots = (start_pos == 0 || (rows > 1 && split <= rows)) ? min(split, win) : win;
+    if (rows <= 0 || split <= 0 || win <= 0 || row_stride < win_slots || !step) {
+        return (int)cudaErrorInvalidValue;
+    }
+    window_idxs_kernel<<<rows, THREADS, 0, gb_stream(stream)>>>(out, split, row_stride, win, start_pos, 0, 0,
+                                                               (const Dsv4StepPos*)step);
     return GB_CHECK_LAUNCH();
 }
 
@@ -2499,7 +2790,20 @@ GB_EXPORT int gb_dsv4_window_and_cmp_idxs(int* out, int rows, int split, int row
     if (rows <= 0 || split <= 0 || win <= 0 || row_stride < win_slots + max(0, cmp_topk)) {
         return (int)cudaErrorInvalidValue;
     }
-    window_idxs_kernel<<<rows, THREADS, 0, gb_stream(stream)>>>(out, split, row_stride, win, start_pos, cmp_topk, ratio);
+    window_idxs_kernel<<<rows, THREADS, 0, gb_stream(stream)>>>(out, split, row_stride, win, start_pos, cmp_topk, ratio,
+                                                               nullptr);
+    return GB_CHECK_LAUNCH();
+}
+
+/// [`gb_dsv4_window_and_cmp_idxs`] with the position read on the device (`step` is a DEVICE `Dsv4StepPos*`).
+GB_EXPORT int gb_dsv4_window_and_cmp_idxs_step(int* out, int rows, int split, int row_stride, int win, int start_pos,
+                                               int cmp_topk, int ratio, const void* step, void* stream) {
+    const int win_slots = (start_pos == 0 || (rows > 1 && split <= rows)) ? min(split, win) : win;
+    if (rows <= 0 || split <= 0 || win <= 0 || row_stride < win_slots + max(0, cmp_topk) || !step) {
+        return (int)cudaErrorInvalidValue;
+    }
+    window_idxs_kernel<<<rows, THREADS, 0, gb_stream(stream)>>>(out, split, row_stride, win, start_pos, cmp_topk, ratio,
+                                                               (const Dsv4StepPos*)step);
     return GB_CHECK_LAUNCH();
 }
 
@@ -2515,10 +2819,33 @@ GB_EXPORT int gb_dsv4_candidate_blocks(const float* logits, float* bscore, uint8
     const int n_blocks = (width + block_size - 1) / block_size;
     const int tiles = (n_blocks + 4 * THREADS - 1) / (4 * THREADS);
     candidate_score_kernel<<<dim3(tiles, rows), THREADS, 0, gb_stream(stream)>>>(
-        logits, bscore, width, start_pos, ratio, block_size);
+        logits, bscore, width, start_pos, ratio, block_size, nullptr);
     GB_CHECK_LAUNCH();
     candidate_select_kernel<<<rows, THREADS, 0, gb_stream(stream)>>>(
-        bscore, mask, mask_stride, width, start_pos, ratio, topk_blocks, block_size);
+        bscore, mask, mask_stride, width, start_pos, ratio, topk_blocks, block_size, nullptr);
+    return GB_CHECK_LAUNCH();
+}
+
+/// [`gb_dsv4_candidate_blocks`] with the width and the position read on the device. `width` is the **capacity** the grid
+/// is sized for (a bucket covering a range of steps); both kernels derive the exact `(pos + rows) / ratio`, so the
+/// candidate blocks and the mask rows they write are the host's. `step` is a DEVICE `Dsv4StepPos*`.
+GB_EXPORT int gb_dsv4_candidate_blocks_step(const float* logits, float* bscore, uint8_t* mask, int mask_stride,
+                                            int rows, int width, int start_pos, int ratio, int topk_blocks,
+                                            int block_size, const void* step, void* stream) {
+    if (rows <= 0 || width <= 0 || block_size <= 0 || topk_blocks <= 0 || ratio <= 0 || !step) {
+        return (int)cudaErrorInvalidValue;
+    }
+    if (bscore == nullptr) {
+        return (int)cudaErrorInvalidValue;
+    }
+    const Dsv4StepPos* sp = (const Dsv4StepPos*)step;
+    const int n_blocks = (width + block_size - 1) / block_size;
+    const int tiles = (n_blocks + 4 * THREADS - 1) / (4 * THREADS);
+    candidate_score_kernel<<<dim3(tiles, rows), THREADS, 0, gb_stream(stream)>>>(
+        logits, bscore, width, start_pos, ratio, block_size, sp);
+    GB_CHECK_LAUNCH();
+    candidate_select_kernel<<<rows, THREADS, 0, gb_stream(stream)>>>(
+        bscore, mask, mask_stride, width, start_pos, ratio, topk_blocks, block_size, sp);
     return GB_CHECK_LAUNCH();
 }
 
@@ -2528,7 +2855,20 @@ GB_EXPORT int gb_dsv4_plane_write(const void* src, void* plane, int rows, int wi
         return (int)cudaErrorInvalidValue;
     }
     const int gx = min((width + 127) / 128, 32);
-    plane_write_kernel<<<dim3(gx, rows), 128, 0, gb_stream(stream)>>>(src, plane, width, dst_start, dtype);
+    plane_write_kernel<<<dim3(gx, rows), 128, 0, gb_stream(stream)>>>(src, plane, width, dst_start, dtype, nullptr, 0);
+    return GB_CHECK_LAUNCH();
+}
+
+/// [`gb_dsv4_plane_write`] with the destination row read on the device: `pos_div > 0` puts row `r` at `pos / pos_div`
+/// (the compressor's completed group row); `pos_div == 0` keeps `dst_start`. `step` is a DEVICE `Dsv4StepPos*`.
+GB_EXPORT int gb_dsv4_plane_write_step(const void* src, void* plane, int rows, int width, int dst_start, int dtype,
+                                       const void* step, int pos_div, void* stream) {
+    if (rows <= 0 || width <= 0) {
+        return (int)cudaErrorInvalidValue;
+    }
+    const int gx = min((width + 127) / 128, 32);
+    plane_write_kernel<<<dim3(gx, rows), 128, 0, gb_stream(stream)>>>(src, plane, width, dst_start, dtype,
+                                                                     (const Dsv4StepPos*)step, pos_div);
     return GB_CHECK_LAUNCH();
 }
 
@@ -2538,7 +2878,19 @@ GB_EXPORT int gb_dsv4_ring_write(const void* src, void* ring, int rows, int widt
         return (int)cudaErrorInvalidValue;
     }
     const int gx = min((width + 127) / 128, 32);
-    ring_write_kernel<<<dim3(gx, rows), 128, 0, gb_stream(stream)>>>(src, ring, width, slot0, n_slots, dtype);
+    ring_write_kernel<<<dim3(gx, rows), 128, 0, gb_stream(stream)>>>(src, ring, width, slot0, n_slots, dtype, nullptr);
+    return GB_CHECK_LAUNCH();
+}
+
+/// [`gb_dsv4_ring_write`] with the ring slot read on the device (`pos % n_slots`). `step` is a DEVICE `Dsv4StepPos*`.
+GB_EXPORT int gb_dsv4_ring_write_step(const void* src, void* ring, int rows, int width, int slot0, int n_slots,
+                                      int dtype, const void* step, void* stream) {
+    if (rows <= 0 || width <= 0 || n_slots <= 0) {
+        return (int)cudaErrorInvalidValue;
+    }
+    const int gx = min((width + 127) / 128, 32);
+    ring_write_kernel<<<dim3(gx, rows), 128, 0, gb_stream(stream)>>>(src, ring, width, slot0, n_slots, dtype,
+                                                                    (const Dsv4StepPos*)step);
     return GB_CHECK_LAUNCH();
 }
 
@@ -2561,7 +2913,19 @@ GB_EXPORT int gb_dsv4_q_rope_rot_f16(void* x, int rows, int stride, int sub, con
     const int warps = (sub >= 8) ? 8 : 4;
     const int gx = (sub + warps - 1) / warps;
     q_rope_rot_f16_kernel<<<dim3(gx, rows), warps * 32, 0, gb_stream(stream)>>>(
-        x, stride, sub, cos, sin, table_stride, pos0, pos_step, do_rot);
+        x, stride, sub, cos, sin, table_stride, pos0, pos_step, do_rot, nullptr);
+    return GB_CHECK_LAUNCH();
+}
+
+/// [`gb_dsv4_q_rope_rot_f16`] with the position read on the device (`step` is a DEVICE `Dsv4StepPos*`).
+GB_EXPORT int gb_dsv4_q_rope_rot_f16_step(void* x, int rows, int stride, int sub, const float* cos, const float* sin,
+                                          int table_stride, int pos0, int pos_step, int do_rot, const void* step,
+                                          void* stream) {
+    if (rows <= 0 || sub <= 0 || !step) return (int)cudaErrorInvalidValue;
+    const int warps = (sub >= 8) ? 8 : 4;
+    const int gx = (sub + warps - 1) / warps;
+    q_rope_rot_f16_kernel<<<dim3(gx, rows), warps * 32, 0, gb_stream(stream)>>>(
+        x, stride, sub, cos, sin, table_stride, pos0, pos_step, do_rot, (const Dsv4StepPos*)step);
     return GB_CHECK_LAUNCH();
 }
 
@@ -2571,7 +2935,19 @@ GB_EXPORT int gb_dsv4_o_rot_rope_quant_f16(void* x, int rows, int stride, int su
     const int warps = (sub >= 8) ? 8 : 4;
     const int gx = (sub + warps - 1) / warps;
     o_rot_rope_quant_f16_kernel<<<dim3(gx, rows), warps * 32, 0, gb_stream(stream)>>>(
-        x, stride, sub, cos, sin, table_stride, pos0, pos_step, do_rot);
+        x, stride, sub, cos, sin, table_stride, pos0, pos_step, do_rot, nullptr);
+    return GB_CHECK_LAUNCH();
+}
+
+/// [`gb_dsv4_o_rot_rope_quant_f16`] with the position read on the device (`step` is a DEVICE `Dsv4StepPos*`).
+GB_EXPORT int gb_dsv4_o_rot_rope_quant_f16_step(void* x, int rows, int stride, int sub, const float* cos,
+                                                const float* sin, int table_stride, int pos0, int pos_step, int do_rot,
+                                                const void* step, void* stream) {
+    if (rows <= 0 || sub <= 0 || !step) return (int)cudaErrorInvalidValue;
+    const int warps = (sub >= 8) ? 8 : 4;
+    const int gx = (sub + warps - 1) / warps;
+    o_rot_rope_quant_f16_kernel<<<dim3(gx, rows), warps * 32, 0, gb_stream(stream)>>>(
+        x, stride, sub, cos, sin, table_stride, pos0, pos_step, do_rot, (const Dsv4StepPos*)step);
     return GB_CHECK_LAUNCH();
 }
 
@@ -2583,6 +2959,295 @@ GB_EXPORT int gb_dsv4_kv_prepare(void* x, const float* w, int rows, int width, i
         return (int)cudaErrorInvalidValue;
     }
     kv_prepare_kernel<<<rows, THREADS, 0, gb_stream(stream)>>>(
-        x, w, width, eps, cos, sin, table_stride, pos0, pos_step, rope_dim, rope_block, do_rot);
+        x, w, width, eps, cos, sin, table_stride, pos0, pos_step, rope_dim, rope_block, do_rot, nullptr);
+    return GB_CHECK_LAUNCH();
+}
+
+/// [`gb_dsv4_kv_prepare`] with the position read on the device (`step` is a DEVICE `Dsv4StepPos*`).
+GB_EXPORT int gb_dsv4_kv_prepare_step(void* x, const float* w, int rows, int width, int rope_dim, int rope_block,
+                                      const float* cos, const float* sin, int table_stride, int pos0, int pos_step,
+                                      int do_rot, float eps, const void* step, void* stream) {
+    if (rows <= 0 || width <= 0 || width % 32 != 0 || rope_dim <= 0 || rope_dim % 2 != 0 || rope_block < rope_dim ||
+        rope_block % rope_dim != 0 || (width - rope_dim) % 64 != 0 || pos_step < 1 || !step) {
+        return (int)cudaErrorInvalidValue;
+    }
+    kv_prepare_kernel<<<rows, THREADS, 0, gb_stream(stream)>>>(
+        x, w, width, eps, cos, sin, table_stride, pos0, pos_step, rope_dim, rope_block, do_rot,
+        (const Dsv4StepPos*)step);
+    return GB_CHECK_LAUNCH();
+}
+
+// -------------------------------------------------------------------------------------------------- tensor-core indexer
+//
+// DeepSeek V4.1 DSA indexer scores on tensor cores.
+//
+//     score[r][p] = sum_{h=0..31} relu(q[r][h] . k[p]) * w[r][h]      (then * scale)
+//
+// The scalar path (`index_score_f16_32x128_kernel`) walks the 128-wide dot product one element at a time and folds the
+// 32 heads with 32 serial warp shuffles. That dot is a GEMM — `[rows * 32, 128] x [n_pos, 128]^T` — so it belongs on
+// tensor cores. The whole thing is fused here, so the `[rows * 32, n_pos]` intermediate that the GEMM formulation would
+// need never exists in HBM (at rows = 2048, n_pos = 16 K that buffer alone is 4 GiB):
+//
+//   * one block owns ONE row `r` and kTileN positions;
+//   * the row's 32 query heads (`[32, 128]`) and the position tile (`[kTileN, 128]`, dequantised from q4 to f16 when
+//     the index keys are compressed) are staged in shared memory once;
+//   * each warp owns `POS_PER_WARP` positions = two `n8` tiles, and holds all 32 heads of an `n8` tile as 8 f32
+//     accumulators (two `m16` tiles of 16 heads each) — the head reduction `sum_h relu(c_hp) * w_h` runs entirely in
+//     registers: every lane holds 4 heads of the 2 columns it owns, and three `shfl_xor` steps fold the 8 lanes that
+//     share a column. Nothing goes through shared memory or HBM between the MMA and the score.
+//
+// K is `[n_pos, 128]` shared by all 32 heads (`kv_heads = 1` for the indexer), which is why one staged K tile feeds all
+// 32 heads of a position — the reuse is 32x, and it is the whole reason this is cheaper than the scalar loop.
+//
+// Grid: `dim3(ceil(n_pos / TILE_N), rows)`. The POSITION axis is `gridDim.x` (max 2^31-1), rows is `gridDim.y`
+// (max 65,535, and rows is a chunk width). A positions-on-`grid.y` grid `cudaErrorInvalidConfiguration`s at n_pos =
+// 1,048,577 (bucket 2^21 -> 65,536 blocks); there is no position count that can overflow `gridDim.x`.
+//
+// Arithmetic contract: f16 operands with an f32 accumulator, so every product is exact (f16 x f16 fits f32) and only
+// the summation order differs from the scalar f32 reference. A q4 key dequantises to `nibble * 2^(e - 127)`, a value
+// that is exact in f16 (E2M1 magnitudes 0/0.5/1/1.5/2/3/4/6 times a power of two), so the q4 path loses nothing either.
+
+namespace {
+
+// `THREADS` is this translation unit's own 256-thread constant (top of the file); the indexer block reuses it.
+constexpr int WARPS = THREADS / 32;
+constexpr int TILE_N = 128;                 // positions per block
+constexpr int POS_PER_WARP = TILE_N / WARPS;  // 16 = two n8 tiles
+constexpr int N8_PER_WARP = POS_PER_WARP / 8;
+constexpr int KSTEPS = 8;                   // 128 / 16
+constexpr int STRIDE = 128 + 8;             // shared-memory row, padded: 32 lanes then hit 32 distinct banks
+constexpr int DIM = 128;
+
+/// 2^(b - 127); 0xFF is NaN in E8M0.
+__device__ __forceinline__ float e8m0v(uint8_t b) {
+    return (b == 0xFFu) ? __int_as_float(0x7fc00000) : __int_as_float((uint32_t)b << 23);
+}
+
+/// The value a nibble holds at `scale` — the same exact bit construction as `dsv4_kvq4.cu`'s `nibble_value`.
+__device__ __forceinline__ float nibble_value(int n, float scale) {
+    const int c = n & 7;
+    const uint32_t mag_bits = (c == 0) ? 0u : ((uint32_t)(c == 1 ? 252 : (c + 252)) << 22);
+    const uint32_t signed_bits = mag_bits | ((uint32_t)(n & 8) << 28);
+    return __uint_as_float(signed_bits) * scale;
+}
+
+/// D += A * B for one `m16n8k16` f16 tile, f32 accumulate.
+__device__ __forceinline__ void mma16816(float c[4], const uint32_t a[4], const uint32_t b[2]) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+
+__device__ __forceinline__ uint32_t ld_h2(const __half* p) {
+    return *reinterpret_cast<const uint32_t*>(p);
+}
+
+/// `(start_pos + r + 1) / ratio`: the compressed length this row may score, i.e. the reference's `len`.
+__device__ __forceinline__ int len_of(int start_pos, int r, int ratio) {
+    return (start_pos + r + 1) / ratio;
+}
+
+/// The row's 32 query heads into shared memory as f16 (`[32, STRIDE]`, 16-byte aligned).
+template <int DTYPE>
+__device__ __forceinline__ void stage_q(__half* q_s, const void* q, int r, int tid) {
+    const size_t base = (size_t)r * 32 * DIM;
+    for (int i = tid; i < 32 * DIM / 8; i += THREADS) {
+        const int row = (i * 8) >> 7;
+        const int col = (i * 8) & (DIM - 1);
+        uint4 u;
+        if constexpr (DTYPE == 0) {
+            u = *reinterpret_cast<const uint4*>(static_cast<const __half*>(q) + base + (size_t)i * 8);
+        } else {
+            const __nv_bfloat16* src = static_cast<const __nv_bfloat16*>(q) + base + (size_t)i * 8;
+            __half* dst = reinterpret_cast<__half*>(&u);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                dst[j] = __float2half(__bfloat162float(src[j]));
+            }
+        }
+        *reinterpret_cast<uint4*>(q_s + row * STRIDE + col) = u;
+    }
+}
+
+/// `TILE_N` index keys into shared memory as f16: a copy for f16 keys, a dequantise for q4 keys. Positions past
+/// `n_pos` are zero-filled so the tile never reads out of bounds.
+template <int FMT>
+__device__ __forceinline__ void stage_k(__half* k_s, const void* index_k, int p0, int n_pos, int key_row, int tid) {
+    if constexpr (FMT == 0) {
+        const __half* src = static_cast<const __half*>(index_k) + (size_t)p0 * DIM;
+        for (int i = tid; i < TILE_N * DIM / 8; i += THREADS) {
+            const int p = (i * 8) >> 7;
+            uint4 u = make_uint4(0u, 0u, 0u, 0u);
+            if (p0 + p < n_pos) {
+                u = *reinterpret_cast<const uint4*>(src + (size_t)p * DIM + ((i * 8) & (DIM - 1)));
+            }
+            *reinterpret_cast<uint4*>(k_s + p * STRIDE + ((i * 8) & (DIM - 1))) = u;
+        }
+    } else {
+        // dim = 128: 64 nibble bytes, 4 E8M0 group scales at byte 64, then pad. A 16-byte group of nibbles is one
+        // 32-value group, so each thread owns one (position, group) pair as a single uint4.
+        for (int i = tid; i < TILE_N * (DIM / 32); i += THREADS) {
+            const int p = i >> 2;
+            const int g = i & 3;
+            __half* dst = k_s + p * STRIDE + g * 32;
+            if (p0 + p >= n_pos) {
+#pragma unroll
+                for (int j = 0; j < 32; ++j) {
+                    dst[j] = __ushort_as_half(0u);
+                }
+                continue;
+            }
+            const uint8_t* kb = static_cast<const uint8_t*>(index_k) + (size_t)(p0 + p) * key_row;
+            const float s = e8m0v(kb[DIM / 2 + g]);
+            const uint4 u = *reinterpret_cast<const uint4*>(kb + g * 16);
+            const uint32_t words[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+            for (int wi = 0; wi < 4; ++wi) {
+                const uint32_t word = words[wi];
+#pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    const uint32_t byte = (word >> (8 * b)) & 0xFFu;
+                    dst[wi * 8 + 2 * b + 0] = __float2half(nibble_value((int)(byte & 0xFu), s));
+                    dst[wi * 8 + 2 * b + 1] = __float2half(nibble_value((int)(byte >> 4), s));
+                }
+            }
+        }
+    }
+}
+
+template <int FMT, int DTYPE>
+__global__ void index_score_tc_kernel(const void* __restrict__ q, const void* __restrict__ index_k,
+                                      const float* __restrict__ w, const uint8_t* __restrict__ mask,
+                                      int mask_stride, float* __restrict__ score, int n_pos_arg, float scale,
+                                      int start_pos_arg, int ratio, int key_row, const Dsv4StepPos* dp,
+                                      int pos_delta) {
+    __shared__ __align__(16) __half q_s[32 * STRIDE];
+    __shared__ __align__(16) __half k_s[TILE_N * STRIDE];
+
+    const int n_pos = dsv4_step_npos(dp, n_pos_arg, ratio);
+    const int start_pos = dsv4_step_pos(dp, start_pos_arg) + pos_delta;
+    const int r = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int p0 = blockIdx.x * TILE_N;
+
+    stage_q<DTYPE>(q_s, q, r, tid);
+    stage_k<FMT>(k_s, index_k, p0, n_pos, key_row, tid);
+    __syncthreads();
+
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int g = lane >> 2;          // fragment row (head) of the first m16 tile
+    const int t2 = (lane & 3) * 2;    // fragment column inside a k16 step
+
+    // Heads this lane contributes: m-tile 0 rows g, g+8 and m-tile 1 rows g, g+8 (= heads 16+g, 24+g).
+    const float* wr = w + (size_t)r * 32;
+    const float w0 = wr[g];
+    const float w1 = wr[g + 8];
+    const float w2 = wr[g + 16];
+    const float w3 = wr[g + 24];
+
+    float acc[N8_PER_WARP][2][4];  // [n8 tile][m16 tile][fragment reg]
+#pragma unroll
+    for (int j = 0; j < N8_PER_WARP; ++j) {
+#pragma unroll
+        for (int m = 0; m < 2; ++m) {
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                acc[j][m][e] = 0.0f;
+            }
+        }
+    }
+
+    const int pos_base = warp * POS_PER_WARP;
+#pragma unroll 1
+    for (int kt = 0; kt < KSTEPS; ++kt) {
+        const int kc = kt * 16 + t2;
+        // A = q_s rows (heads) g, g+8 (m-tile 0) and 16+g, 24+g (m-tile 1): a0/a1 are columns kc..kc+1 of rows g / g+8,
+        // a2/a3 the same of columns kc+8..kc+9 — the m16n8k16 A fragment of the PTX ISA.
+        uint32_t a0[4], a1[4];
+        a0[0] = ld_h2(q_s + (size_t)g * STRIDE + kc);
+        a0[1] = ld_h2(q_s + (size_t)(g + 8) * STRIDE + kc);
+        a0[2] = ld_h2(q_s + (size_t)g * STRIDE + kc + 8);
+        a0[3] = ld_h2(q_s + (size_t)(g + 8) * STRIDE + kc + 8);
+        a1[0] = ld_h2(q_s + (size_t)(g + 16) * STRIDE + kc);
+        a1[1] = ld_h2(q_s + (size_t)(g + 24) * STRIDE + kc);
+        a1[2] = ld_h2(q_s + (size_t)(g + 16) * STRIDE + kc + 8);
+        a1[3] = ld_h2(q_s + (size_t)(g + 24) * STRIDE + kc + 8);
+#pragma unroll
+        for (int j = 0; j < N8_PER_WARP; ++j) {
+            // B = one key row per lane group: this lane's column of the n8 tile is key `pos_base + j*8 + g`.
+            const __half* bp = k_s + (size_t)(pos_base + j * 8 + g) * STRIDE + kc;
+            const uint32_t b[2] = {ld_h2(bp), ld_h2(bp + 8)};
+            mma16816(acc[j][0], a0, b);
+            mma16816(acc[j][1], a1, b);
+        }
+    }
+
+    // Head reduction in registers: relu(dot) * w[h] per head, then the 8 lanes sharing a column (`lane & 3`) fold
+    // their 4 heads each. c0/c1 are the two columns this lane owns in rows g / g+8 of the fragment.
+#pragma unroll
+    for (int j = 0; j < N8_PER_WARP; ++j) {
+        const float* c0 = acc[j][0];
+        const float* c1 = acc[j][1];
+        float s0 = fmaxf(c0[0], 0.0f) * w0 + fmaxf(c0[2], 0.0f) * w1 + fmaxf(c1[0], 0.0f) * w2 +
+                   fmaxf(c1[2], 0.0f) * w3;
+        float s1 = fmaxf(c0[1], 0.0f) * w0 + fmaxf(c0[3], 0.0f) * w1 + fmaxf(c1[1], 0.0f) * w2 +
+                   fmaxf(c1[3], 0.0f) * w3;
+#pragma unroll
+        for (int off = 4; off <= 16; off <<= 1) {
+            s0 += __shfl_xor_sync(0xffffffffu, s0, off);
+            s1 += __shfl_xor_sync(0xffffffffu, s1, off);
+        }
+        if (lane < 4) {
+            const int p = p0 + pos_base + j * 8 + 2 * lane;
+            const bool live0 = p < len_of(start_pos, r, ratio) && (mask == nullptr || mask[(size_t)r * mask_stride + p] != 0);
+            if (p < n_pos) {
+                score[(size_t)r * n_pos + p] = live0 ? s0 * scale : -INFINITY;
+            }
+            const int q1 = p + 1;
+            if (q1 < n_pos) {
+                const bool live1 =
+                    q1 < len_of(start_pos, r, ratio) && (mask == nullptr || mask[(size_t)r * mask_stride + q1] != 0);
+                score[(size_t)r * n_pos + q1] = live1 ? s1 * scale : -INFINITY;
+            }
+        }
+    }
+}
+
+}  // namespace
+
+GB_EXPORT int gb_dsv4_indexer_tc(const void* q, const void* index_k, const float* w, const uint8_t* mask,
+                                 int mask_stride, float* score, int rows, int n_pos, int n_heads, int dim,
+                                 float scale, int start_pos, int ratio, int fmt, int key_row, int dtype,
+                                 const void* step, int pos_delta, void* stream) {
+    if (rows <= 0 || rows > 65535 || n_pos <= 0 || n_heads != 32 || dim != DIM || ratio <= 0 || key_row < 0) {
+        return (int)cudaErrorInvalidValue;
+    }
+    // The position axis is gridDim.x (2^31-1), NOT gridDim.y (65,535): at 1 M positions the bucket is 2^21 and a
+    // `grid.y` of 65,536 is the illegal configuration this path exists to remove.
+    if ((long long)((n_pos + TILE_N - 1) / TILE_N) > 0x7fffffffLL) {
+        return (int)cudaErrorInvalidValue;
+    }
+    const dim3 grid((unsigned)((n_pos + TILE_N - 1) / TILE_N), (unsigned)rows);
+    const Dsv4StepPos* dp = static_cast<const Dsv4StepPos*>(step);
+    if (fmt == 1) {
+        if (key_row == 0) {
+            return (int)cudaErrorInvalidValue;
+        }
+        if (dtype == 0) {
+            index_score_tc_kernel<1, 0><<<grid, THREADS, 0, gb_stream(stream)>>>(
+                q, index_k, w, mask, mask_stride, score, n_pos, scale, start_pos, ratio, key_row, dp, pos_delta);
+        } else {
+            index_score_tc_kernel<1, 1><<<grid, THREADS, 0, gb_stream(stream)>>>(
+                q, index_k, w, mask, mask_stride, score, n_pos, scale, start_pos, ratio, key_row, dp, pos_delta);
+        }
+    } else if (dtype == 0) {
+        index_score_tc_kernel<0, 0><<<grid, THREADS, 0, gb_stream(stream)>>>(
+            q, index_k, w, mask, mask_stride, score, n_pos, scale, start_pos, ratio, key_row, dp, pos_delta);
+    } else {
+        index_score_tc_kernel<0, 1><<<grid, THREADS, 0, gb_stream(stream)>>>(
+            q, index_k, w, mask, mask_stride, score, n_pos, scale, start_pos, ratio, key_row, dp, pos_delta);
+    }
     return GB_CHECK_LAUNCH();
 }

@@ -121,7 +121,12 @@ pub const BETA_FAST: f64 = 32.0;
 /// YaRN slow boundary (rotations).
 pub const BETA_SLOW: f64 = 1.0;
 /// Rows per call.
-pub const MAX_ROWS: usize = 2048;
+///
+/// 4,096 so that one prefill chunk can be the whole `--prefill-chunk 4096` the server ships: at 2,048 the kernel cap, not
+/// the flag, decided the chunk, so a 16K prompt ran eight passes over the expert stream instead of four. The kernels size
+/// their grids from `n`, so this is a bound on the staging buffers (`Dsv4Scratch` prices half of what it holds at 2,048
+/// through `score_rows`) and on the two `n` asserts, not a tile shape.
+pub const MAX_ROWS: usize = 4096;
 pub const MAX_SLOTS: usize = 32;
 /// Rows of selection/mask held inside each per-layer `Dsv4Planes`; wider calls (`n > PLANE_ROWS`) use `Dsv4Scratch::oq`.
 pub const PLANE_ROWS: usize = 128;
@@ -1625,8 +1630,30 @@ pub fn candidate_blocks_dev(
     assert!(score.bytes() >= rows * width * 4, "score staging too small");
     assert!(bscore.bytes() >= rows * width.div_ceil(block_size) * 4, "bscore staging too small");
     assert!(mask.bytes() >= rows * mask_stride, "mask staging too small");
+    let step = step_pos();
+    if !step.is_null() {
+        // the grid is sized for the width bucket; both kernels read the exact `(pos + rows) / ratio` on the device
+        let (cap, _) = n_pos_bucket(width);
+        unsafe {
+            CudaError::check(ffi::gb_dsv4_candidate_blocks_step(
+                score.ptr() as *const f32,
+                bscore.ptr() as *mut f32,
+                mask.ptr() as *mut u8,
+                mask_stride as i32,
+                rows as i32,
+                cap as i32,
+                start_pos as i32,
+                ratio as i32,
+                topk_blocks as i32,
+                block_size as i32,
+                step,
+                st.raw(),
+            ))?;
+        }
+        return Ok(());
+    }
     unsafe {
-        CudaError::check(ffi::gb_dsv4_candidate_blocks(
+        CudaError::check(candidate_blocks_routed(
             score.ptr() as *const f32,
             bscore.ptr() as *mut f32,
             mask.ptr() as *mut u8,
@@ -1641,6 +1668,47 @@ pub fn candidate_blocks_dev(
         ))?;
     }
     Ok(())
+}
+
+/// Pack each row's valid selected indices to the left in a separate attention-only buffer, preserving their order
+/// and filling the tail with holes. Tensor-core attention reduces 16-index tiles online; keeping chunk-end padding
+/// between the window and compressed halves would otherwise change a row's reduction grouping with the prefill
+/// chunk size. The published selection remains intact for every CSA2/DSA reader layer.
+///
+/// The source and destination must be distinct allocations. The guard below rejects equal base pointers only; it does not
+/// detect arbitrary overlap between interior slices of one allocation.
+pub fn compact_idxs_dev(
+    src: &DevBuf,
+    dst: &mut DevBuf,
+    rows: usize,
+    idx_len: usize,
+    src_stride: usize,
+    dst_stride: usize,
+    st: &Stream,
+) -> Result<(), CudaError> {
+    if rows == 0 || idx_len > src_stride || idx_len > dst_stride || src.ptr() == dst.ptr() {
+        return Err(CudaError(1));
+    }
+    let src_bytes = rows.checked_mul(src_stride).and_then(|n| n.checked_mul(4)).ok_or(CudaError(1))?;
+    let dst_bytes = rows.checked_mul(dst_stride).and_then(|n| n.checked_mul(4)).ok_or(CudaError(1))?;
+    if src.bytes() < src_bytes || dst.bytes() < dst_bytes {
+        return Err(CudaError(1));
+    }
+    let rows = i32::try_from(rows).map_err(|_| CudaError(1))?;
+    let idx_len = i32::try_from(idx_len).map_err(|_| CudaError(1))?;
+    let src_stride = i32::try_from(src_stride).map_err(|_| CudaError(1))?;
+    let dst_stride = i32::try_from(dst_stride).map_err(|_| CudaError(1))?;
+    unsafe {
+        CudaError::check(ffi::gb_dsv4_compact_idxs(
+            src.ptr() as *const i32,
+            dst.ptr() as *mut i32,
+            rows,
+            idx_len,
+            src_stride,
+            dst_stride,
+            st.raw(),
+        ))
+    }
 }
 
 /// Device ABI codes for the element type of an activation plane (the [`Dtype`] discriminants).
@@ -1859,6 +1927,31 @@ mod ffi {
                 force_scalar: i32,
                 stream: *mut c_void,
             ) -> i32;
+            /// The tensor-core indexer (`csrc/dsv4_attn.cu`): [`gb_dsv4_index_score`]'s scores for the 32-head /
+            /// 128-dim shape, as one `mma.sync.m16n8k16` GEMM with the relu-weighted head reduction fused in registers.
+            /// The position axis is the grid's `x`, so no `n_pos` bucket can hit the `gridDim.y` = 65,535 limit.
+            #[allow(clippy::too_many_arguments)]
+            pub fn gb_dsv4_indexer_tc(
+                q: *const c_void,
+                index_k: *const c_void,
+                w: *const f32,
+                mask: *const u8,
+                mask_stride: i32,
+                score: *mut f32,
+                rows: i32,
+                n_pos: i32,
+                n_heads: i32,
+                dim: i32,
+                scale: f32,
+                start_pos: i32,
+                ratio: i32,
+                fmt: i32,
+                key_row: i32,
+                dtype: i32,
+                step: *const c_void,
+                pos_delta: i32,
+                stream: *mut c_void,
+            ) -> i32;
             /// `topk` best positions per row, ascending, `+ val_offset`, `-1` past the count, written at `col_offset`.
             pub fn gb_dsv4_topk_select(
                 score: *const f32,
@@ -1869,6 +1962,15 @@ mod ffi {
                 col_offset: i32,
                 val_offset: i32,
                 row_stride: i32,
+                stream: *mut c_void,
+            ) -> i32;
+            pub fn gb_dsv4_compact_idxs(
+                src: *const i32,
+                dst: *mut i32,
+                rows: i32,
+                idx_len: i32,
+                src_stride: i32,
+                dst_stride: i32,
                 stream: *mut c_void,
             ) -> i32;
             #[allow(dead_code)]
@@ -1937,6 +2039,159 @@ mod ffi {
                 width: i32,
                 params: *const c_void,
                 dtype: i32,
+                stream: *mut c_void,
+            ) -> i32;
+            /// The decode step's position block (`Dsv4StepPos`, 16 bytes, DEVICE memory): every `*_step` launcher below
+            /// passes this pointer to its kernel, which then reads the step's position from the device instead of taking
+            /// it by value. That is what makes a captured graph replayable at another position with zero
+            /// `cudaGraphExecKernelNodeSetParams` calls.
+            ///
+            /// [`gb_dsv4_rope`] with the position read on the device; `pos_align > 0` rounds it down to that multiple.
+            pub fn gb_dsv4_rope_step(
+                x: *mut c_void,
+                dtype: i32,
+                rows: i32,
+                stride: i32,
+                dim: i32,
+                block: i32,
+                sub: i32,
+                cos: *const f32,
+                sin: *const f32,
+                table_stride: i32,
+                pos0: i32,
+                pos_step: i32,
+                inverse: i32,
+                pos_align: i32,
+                step: *const c_void,
+                stream: *mut c_void,
+            ) -> i32;
+            pub fn gb_dsv4_q_rope_rot_f16_step(
+                x: *mut c_void,
+                rows: i32,
+                stride: i32,
+                sub: i32,
+                cos: *const f32,
+                sin: *const f32,
+                table_stride: i32,
+                pos0: i32,
+                pos_step: i32,
+                do_rot: i32,
+                step: *const c_void,
+                stream: *mut c_void,
+            ) -> i32;
+            pub fn gb_dsv4_o_rot_rope_quant_f16_step(
+                x: *mut c_void,
+                rows: i32,
+                stride: i32,
+                sub: i32,
+                cos: *const f32,
+                sin: *const f32,
+                table_stride: i32,
+                pos0: i32,
+                pos_step: i32,
+                do_rot: i32,
+                step: *const c_void,
+                stream: *mut c_void,
+            ) -> i32;
+            pub fn gb_dsv4_kv_prepare_step(
+                x: *mut c_void,
+                w: *const f32,
+                rows: i32,
+                width: i32,
+                rope_dim: i32,
+                rope_block: i32,
+                cos: *const f32,
+                sin: *const f32,
+                table_stride: i32,
+                pos0: i32,
+                pos_step: i32,
+                do_rot: i32,
+                eps: f32,
+                step: *const c_void,
+                stream: *mut c_void,
+            ) -> i32;
+            /// [`gb_dsv4_index_score`] with the compressed length and the position read on the device; `n_pos` is the
+            /// capacity the grid is sized for.
+            #[allow(clippy::too_many_arguments)]
+            pub fn gb_dsv4_index_score_step(
+                q: *const c_void,
+                index_k: *const c_void,
+                w: *const f32,
+                mask: *const u8,
+                mask_stride: i32,
+                score: *mut f32,
+                rows: i32,
+                n_pos: i32,
+                n_heads: i32,
+                dim: i32,
+                scale: f32,
+                start_pos: i32,
+                ratio: i32,
+                dtype: i32,
+                force_scalar: i32,
+                step: *const c_void,
+                pos_delta: i32,
+                stream: *mut c_void,
+            ) -> i32;
+            pub fn gb_dsv4_topk_select_step(
+                score: *const f32,
+                out: *mut i32,
+                rows: i32,
+                n_pos: i32,
+                topk: i32,
+                col_offset: i32,
+                val_offset: i32,
+                row_stride: i32,
+                ratio: i32,
+                step: *const c_void,
+                stream: *mut c_void,
+            ) -> i32;
+            pub fn gb_dsv4_window_and_cmp_idxs_step(
+                out: *mut i32,
+                rows: i32,
+                split: i32,
+                row_stride: i32,
+                win: i32,
+                start_pos: i32,
+                cmp_topk: i32,
+                ratio: i32,
+                step: *const c_void,
+                stream: *mut c_void,
+            ) -> i32;
+            pub fn gb_dsv4_candidate_blocks_step(
+                logits: *const f32,
+                bscore: *mut f32,
+                mask: *mut u8,
+                mask_stride: i32,
+                rows: i32,
+                width: i32,
+                start_pos: i32,
+                ratio: i32,
+                topk_blocks: i32,
+                block_size: i32,
+                step: *const c_void,
+                stream: *mut c_void,
+            ) -> i32;
+            pub fn gb_dsv4_plane_write_step(
+                src: *const c_void,
+                plane: *mut c_void,
+                rows: i32,
+                width: i32,
+                dst_start: i32,
+                dtype: i32,
+                step: *const c_void,
+                pos_div: i32,
+                stream: *mut c_void,
+            ) -> i32;
+            pub fn gb_dsv4_ring_write_step(
+                src: *const c_void,
+                ring: *mut c_void,
+                rows: i32,
+                width: i32,
+                slot0: i32,
+                n_slots: i32,
+                dtype: i32,
+                step: *const c_void,
                 stream: *mut c_void,
             ) -> i32;
         }
@@ -2051,8 +2306,11 @@ impl Dsv4Planes {
         let o4 = o3 + align256(b_ik);
         let o5 = o4 + align256(b_cand);
         let total = o5 + align256(b_topk);
-        let arena =
-            if max_seq > 786_432 { DevBuf::zeroed_pageable_view(total.max(256))? } else { DevBuf::zeroed_view(total.max(256))? };
+        // Device memory, falling back to pageable host only when the allocator refuses: a 1M plane set fits a 121 GiB
+        // Spark, and the old `max_seq > 786_432` pivot moved every arena past 0.75 x 1M onto `mlock`ed host memory read
+        // over C2C — a hidden performance cliff at an arbitrary fraction of the window, and a lie in the admission
+        // arithmetic for exactly the contexts it is about. Behaviour is now a consequence of `cudaMalloc`, not a modulo.
+        let arena = DevBuf::zeroed_view(total.max(256)).or_else(|_| DevBuf::zeroed_pageable_view(total.max(256)))?;
         let blk = arena.block().expect("zeroed_view has a block").clone();
         Ok(Self {
             window: DevBuf::view(&blk, o0, b_win),
@@ -2099,16 +2357,44 @@ pub struct Dsv4Scratch {
     pub index_q: DevBuf,
     pub index_kt: DevBuf,
     pub index_w: DevBuf,
+    /// Attention-private compacted indices. Never aliases a plane's published `[window | compressed]` selection.
+    pub compact_idxs: DevBuf,
+    /// The free tail of the MoE arena (`arena.bytes() - total_shared`), strictly past `q`/`o`/`qr`/`kv` and their aux
+    /// staging: the zero-extra-byte scratch an EXL3 prefill projection uses while the routed block is idle. `None` when
+    /// the arena is too small to hold the shared layout (so the projection falls back to its own workspace).
+    pub mla_exl3_arena: Option<DevBuf>,
+    /// The tail of the Dsv4-owned block from `cand_off` (`win_stage + topk_stage`) to the end of the allocation:
+    /// `olora`, `out` and `compact_idxs` are views of it (with `oq`'s candidate/block-score staging continuing past
+    /// `cand_off`), and it never overlaps [`mla_exl3_arena`](Self::mla_exl3_arena) or the MoE arena. It starts strictly
+    /// past `[0, cand_off)` — the window staging and the published `topk_stage` that reader layers read out of `oq`
+    /// after `MoeShared` has run — so the shared expert's EXL3 prefill projection can never clobber a selection.
+    pub ffn_exl3_arena: DevBuf,
+    /// Process-wide latch set by the model: whether EXL3 prefill projections should use [`Self::mla_exl3_arena`] as
+    /// their scratch. Computed once at build from `scratch.max_rows` and each projection's widest needs, never per
+    /// chunk, so a short trailing chunk cannot switch arithmetic relative to a wide one.
+    pub mla_exl3_prefill: bool,
     pub rows: usize,
     pub max_seq: usize,
 }
 
 impl Dsv4Scratch {
+    /// Rows of score one call may carry, i.e. how many rows the `f32` score plane holds: `rows` when a full call
+    /// fits 2,048 x 8,193 score entries, else the widest that does. The `oq` candidate-mask staging is priced by the
+    /// same number (`cand_bytes = score_rows * nc`), so this is also the row count a wide call may mask through.
+    pub fn score_rows(cfg: &Dsv4Config, rows: usize, max_seq: usize) -> usize {
+        let nc = compress_slots_max(cfg, max_seq);
+        if rows * nc <= 2048 * 8193 {
+            rows
+        } else {
+            (2048 * 8193 / nc.max(1)).max(1).min(rows)
+        }
+    }
+
     fn layout(cfg: &Dsv4Config, rows: usize, max_seq: usize) -> (usize, usize, usize, usize, [usize; 7], usize, usize, usize) {
         let align4k = |n: usize| (n + 4095) & !4095;
         let hd = |n: usize| n * 2;
         let nc = compress_slots_max(cfg, max_seq);
-        let score_rows = if rows * nc <= 2048 * 8193 { rows } else { (2048 * 8193 / nc.max(1)).max(1).min(rows) };
+        let score_rows = Self::score_rows(cfg, rows, max_seq);
         let b_ckv = align4k(hd(rows * cfg.head_dim));
         let b_gate = align4k(hd(rows * cfg.head_dim));
         let b_lat = align4k(hd(rows * cfg.head_dim));
@@ -2159,7 +2445,7 @@ impl Dsv4Scratch {
         let align4k = |n: usize| (n + 4095) & !4095;
         let align16 = |n: usize| (n + 15) & !15;
         let nc = compress_slots_max(cfg, max_seq);
-        let score_rows = if rows * nc <= 2048 * 8193 { rows } else { (2048 * 8193 / nc.max(1)).max(1).min(rows) };
+        let score_rows = Self::score_rows(cfg, rows, max_seq);
         let win_stage = align4k((cfg.window + rows) * cfg.head_dim * 2);
         let topk_stage = align4k(rows * (cfg.window + cfg.index_topk) * 4);
         let cand_off = win_stage + topk_stage;
@@ -2173,13 +2459,44 @@ impl Dsv4Scratch {
     /// Bytes of the candidate-selection block-score staging (what [`Self::bscore_off`] sits on).
     pub fn bscore_bytes(cfg: &Dsv4Config, rows: usize, max_seq: usize) -> usize {
         let nc = compress_slots_max(cfg, max_seq);
-        let score_rows = if rows * nc <= 2048 * 8193 { rows } else { (2048 * 8193 / nc.max(1)).max(1).min(rows) };
+        let score_rows = Self::score_rows(cfg, rows, max_seq);
         score_rows * nc.div_ceil(8) * 4
+    }
+
+    /// Prefix of the shared MoE arena occupied by `q/o/aux`, `qr` and `kv` (4,096-aligned): where [`Self::mla_exl3_arena`]
+    /// starts when `shared_block_bytes > total_shared`. Exposed so the model can floor the shared arena to
+    /// `shared_prefix_bytes + mla_fp8_need` at small chunk widths (`256`/`512`) and keep `mla_exl3_prefill` invariant
+    /// across every chunk size (`+0` bytes at `rows >= 1024`).
+    pub fn shared_prefix_bytes(cfg: &Dsv4Config, rows: usize, max_seq: usize) -> usize {
+        let align4k = |n: usize| (n + 4095) & !4095;
+        let (qr_b, kv_b, qo_b, _, _, _, _, _) = Self::layout(cfg, rows, max_seq);
+        align4k(qo_b) + align4k(qr_b) + align4k(kv_b)
+    }
+
+    /// Bytes the scratch owns outright when `shared_block_bytes` is the byte length of the shared block the caller
+    /// passes to [`Self::new_with_shared_block`] (the MoE arena on the model, `0` when none): the unified Dsv4-owned
+    /// block (`oq_olora` + `out` + `compact_idxs`, each 4,096-aligned) plus `qr`, `kv` and the `q/o/aux` block only in
+    /// the fallback branches where the shared block cannot hold them. [`Self::bytes`] is the unaliased sum; this is what
+    /// the model's `Scratch::bytes_for` must charge so admission and the allocation agree to the byte.
+    pub fn own_bytes(cfg: &Dsv4Config, rows: usize, max_seq: usize, shared_block_bytes: usize) -> usize {
+        let align4k = |n: usize| (n + 4095) & !4095;
+        let (qr_b, kv_b, qo_b, oq_olora_b, _, _, _, out_b) = Self::layout(cfg, rows, max_seq);
+        let compact_b = rows * (cfg.window + cfg.index_topk) * 4;
+        let own_total = align4k(oq_olora_b) + align4k(out_b) + align4k(compact_b);
+        let total_shared = Self::shared_prefix_bytes(cfg, rows, max_seq);
+        let extra = if shared_block_bytes > total_shared {
+            0
+        } else if shared_block_bytes >= qo_b {
+            qr_b + kv_b
+        } else {
+            qo_b + qr_b + kv_b
+        };
+        own_total + extra
     }
 
     pub fn bytes(cfg: &Dsv4Config, rows: usize, max_seq: usize) -> usize {
         let (qr_b, kv_b, qo_b, oq_olora_b, _, _, _, out_b) = Self::layout(cfg, rows, max_seq);
-        qr_b + kv_b + qo_b + oq_olora_b + out_b
+        qr_b + kv_b + qo_b + oq_olora_b + out_b + rows * (cfg.window + cfg.index_topk) * 4
     }
 
     pub fn new(cfg: &Dsv4Config, rows: usize, max_seq: usize) -> Result<Self, CudaError> {
@@ -2196,25 +2513,36 @@ impl Dsv4Scratch {
         let align4k = |n: usize| (n + 4095) & !4095;
         let (qr_b, kv_b, qo_b, oq_olora_b, offs, score_b, cand_off, out_b) = Self::layout(cfg, rows, max_seq);
         let qo_aligned = align4k(qo_b);
-        let oq_aligned = align4k(oq_olora_b);
         let qr_aligned = align4k(qr_b);
         let kv_aligned = align4k(kv_b);
-        let _ = oq_aligned;
         let total_shared = qo_aligned + qr_aligned + kv_aligned;
-        let oq_view = DevBuf::zeroed_view(oq_olora_b)?;
-        let oq_blk = oq_view.block().expect("zeroed_view has a block").clone();
-        let oq_base = 0usize;
-        let (qo_blk, qr_view, kv_view) = match shared_blk {
-            Some(blk) if blk.bytes() >= total_shared => {
+        let out_aligned = align4k(out_b);
+        let compact_b = rows * (cfg.window + cfg.index_topk) * 4;
+        let compact_aligned = align4k(compact_b);
+        // One Dsv4-owned allocation: `oq_olora`, `out` and `compact_idxs` are 4,096-aligned views of this block (a
+        // single `cudaMalloc`, never a second allocation for each). Only the tail past `cand_off` is the shared
+        // expert's EXL3 prefill arena: `[0, cand_off)` holds the window stage and the published `topk_stage` a reader
+        // layer reads back from `oq` after `MoeShared`, so it must stay untouched.
+        let own_total = align4k(oq_olora_b) + out_aligned + compact_aligned;
+        debug_assert_eq!(cand_off % 4096, 0, "the ffn arena starts on a 4,096-byte boundary past the published selection");
+        let own_blk = DevBuf::zeroed_view(own_total)?.block().expect("zeroed_view has a block").clone();
+        let oq_view = DevBuf::view(&own_blk, 0, oq_olora_b);
+        let out_view = DevBuf::view(&own_blk, align4k(oq_olora_b), out_b);
+        let compact_view = DevBuf::view(&own_blk, align4k(oq_olora_b) + out_aligned, compact_b);
+        let (qo_blk, qr_view, kv_view, mla_exl3_arena) = match shared_blk {
+            Some(blk) if blk.bytes() > total_shared => {
                 let b = (*blk).clone();
                 let qr_v = DevBuf::view(&b, qo_aligned, qr_b);
                 let kv_v = DevBuf::view(&b, qo_aligned + qr_aligned, kv_b);
-                (b, qr_v, kv_v)
+                // Everything past the shared layout (`q/o/aux`, `qr`, `kv`) is idle during MLA projections:
+                // `qo_blk` holds q/o/aux and is live, `qr` and `kv` are live, the tail is not.
+                let tail = DevBuf::view(&b, total_shared, b.bytes() - total_shared);
+                (b, qr_v, kv_v, Some(tail))
             }
-            Some(blk) if blk.bytes() >= qo_b => ((*blk).clone(), DevBuf::zeroed_view(qr_b)?, DevBuf::zeroed_view(kv_b)?),
+            Some(blk) if blk.bytes() >= qo_b => ((*blk).clone(), DevBuf::zeroed_view(qr_b)?, DevBuf::zeroed_view(kv_b)?, None),
             _ => {
                 let b = DevBuf::zeroed_view(qo_b)?.block().expect("zeroed_view has a block").clone();
-                (b, DevBuf::zeroed_view(qr_b)?, DevBuf::zeroed_view(kv_b)?)
+                (b, DevBuf::zeroed_view(qr_b)?, DevBuf::zeroed_view(kv_b)?, None)
             }
         };
         let q_bytes = hd(rows * cfg.n_heads * cfg.head_dim);
@@ -2228,13 +2556,17 @@ impl Dsv4Scratch {
             gate: DevBuf::view(&qo_blk, offs[1], h_bytes),
             o: DevBuf::view(&qo_blk, 0, q_bytes),
             oq: oq_view,
-            olora: DevBuf::view(&oq_blk, oq_base + cand_off, olora_bytes),
-            out: DevBuf::zeroed_view(out_b)?,
+            olora: DevBuf::view(&own_blk, cand_off, olora_bytes),
+            out: out_view,
             score: DevBuf::view(&qo_blk, offs[6], score_b),
             latent: DevBuf::view(&qo_blk, offs[2], h_bytes),
             index_q: DevBuf::view(&qo_blk, offs[4], hd(rows * cfg.index_heads * cfg.index_dim)),
             index_kt: DevBuf::view(&qo_blk, offs[3], hd(rows * cfg.index_dim)),
             index_w: DevBuf::view(&qo_blk, offs[5], rows * cfg.index_heads * 4),
+            compact_idxs: compact_view,
+            mla_exl3_arena,
+            ffn_exl3_arena: DevBuf::view(&own_blk, cand_off, own_total - cand_off),
+            mla_exl3_prefill: false,
             rows,
             max_seq,
         })
@@ -2249,6 +2581,26 @@ pub struct MlaSeq<'a> {
     pub start_pos: usize,
     pub planes: &'a Dsv4Planes,
     pub shared: Option<&'a Dsv4Planes>,
+}
+
+/// The position of row 0 when a batch's rows are one stride of positions (row `r` sits at `pos0 + r`): a prefill chunk, a
+/// single sequence, or consecutive chunks of one sequence in one call. `None` otherwise, which leaves the query rotation to
+/// the per-sequence `q_rope_rot_f16` (the fused Q epilogue reads positions as `pos0 + row * pos_step`).
+fn qrope_linear_pos0(seqs: &[MlaSeq<'_>]) -> Option<usize> {
+    let first = seqs.first()?;
+    if first.row0 != 0 || first.rows == 0 {
+        return None;
+    }
+    let mut row = first.rows;
+    let mut pos = first.start_pos + first.rows;
+    for s in &seqs[1..] {
+        if s.rows == 0 || s.row0 != row || s.start_pos != pos {
+            return None;
+        }
+        row += s.rows;
+        pos += s.rows;
+    }
+    Some(first.start_pos)
 }
 
 /// Host snapshot of a slot's compressor carry-over state (`kv_state` and `score_state`).
@@ -2825,22 +3177,43 @@ impl MlaDsv4 {
                 if let Some(wk) = &ix.wk {
                     wk.forward(&scratch.latent, &mut scratch.index_kt, groups, Dtype::F16, st)?;
                     rmsnorm_dev(&scratch.index_kt, &ix.k_norm, groups, ix.dim, cfg.eps, st)?;
-                    rope_rows_dev(&scratch.index_kt, groups, ix.dim, rd, ix.dim, 1, self.crope.pair(), pos0, ratio, false, st)?;
+                    rope_rows_dev_group(
+                        &scratch.index_kt,
+                        groups,
+                        ix.dim,
+                        rd,
+                        ix.dim,
+                        1,
+                        self.crope.pair(),
+                        pos0,
+                        ratio,
+                        false,
+                        st,
+                    )?;
                     if q4_cache {
-                        kvq4::store_dev(&scratch.index_kt, 0, &planes.index_k, groups, dst_group0, ix.dim, 0, 0, st)?;
+                        kvq4::store_group_dev(&scratch.index_kt, 0, &planes.index_k, groups, dst_group0, ix.dim, 0, ratio, st)?;
                     } else {
                         quant_dev(&scratch.index_kt, groups, ix.dim, 32, 4, true, st)?;
-                        plane_write_dev(&scratch.index_kt, 0, &planes.index_k, groups, ix.dim, dst_group0 * ix.dim, st)?;
+                        plane_write_group_dev(
+                            &scratch.index_kt,
+                            0,
+                            &planes.index_k,
+                            groups,
+                            ix.dim,
+                            dst_group0 * ix.dim,
+                            ratio,
+                            st,
+                        )?;
                     }
                 }
             }
-            rope_rows_dev(&scratch.latent, groups, d, rd, d, 1, self.crope.pair(), pos0, ratio, false, st)?;
+            rope_rows_dev_group(&scratch.latent, groups, d, rd, d, 1, self.crope.pair(), pos0, ratio, false, st)?;
             if q4_cache {
                 kvq4::rot_dev(&scratch.latent, groups, d, nope, d, 1, st)?;
-                kvq4::store_dev(&scratch.latent, 0, &planes.compress, groups, dst_group0, d, ROPE_DIMS, 0, st)?;
+                kvq4::store_group_dev(&scratch.latent, 0, &planes.compress, groups, dst_group0, d, ROPE_DIMS, ratio, st)?;
             } else {
                 quant_dev(&scratch.latent, groups, d, 16, 4, false, st)?;
-                plane_write_dev(&scratch.latent, 0, &planes.compress, groups, d, dst_group0 * d, st)?;
+                plane_write_group_dev(&scratch.latent, 0, &planes.compress, groups, d, dst_group0 * d, ratio, st)?;
             }
         }
         Ok(())
@@ -2877,9 +3250,27 @@ impl MlaDsv4 {
         out: &mut DevBuf,
         st: &Stream,
     ) -> Result<(), CudaError> {
+        self.forward_batch_ex(x, total_rows, seqs, scratch, out, false, st)
+    }
+
+    /// [`Self::forward_batch`] with the prefill flag: `true` routes every EXL3 projection through the explicit aliased
+    /// arena ([`Dsv4Scratch::mla_exl3_arena`]) and forces the tensor-core MMA path for plain FP8 ones, the same
+    /// chunk-invariant prefill arm the single-sequence path takes. `false` is the decode/verify window's exact old path.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn forward_batch_ex(
+        &mut self,
+        x: &DevBuf,
+        total_rows: usize,
+        seqs: &[MlaSeq<'_>],
+        scratch: &mut Dsv4Scratch,
+        out: &mut DevBuf,
+        prefill: bool,
+        st: &Stream,
+    ) -> Result<(), CudaError> {
         if seqs.is_empty() || total_rows == 0 {
             return Ok(());
         }
+        let arena_on = prefill && scratch.mla_exl3_prefill;
         let cfg = self.cfg.clone();
         let (h, d, rd, f16) = (cfg.n_heads, cfg.head_dim, cfg.rope_dim, dt(Dtype::F16));
         assert!((1..=MAX_ROWS).contains(&total_rows) && total_rows <= scratch.rows, "row count {total_rows} out of range");
@@ -2893,8 +3284,22 @@ impl MlaDsv4 {
         let no_dsa = std::env::var_os("REXL3_DSV41_NO_DSA").is_some();
 
         // 1. Batched Q-LoRA + window KV projection and RMSNorms across all total_rows
-        Fp8Weights::forward_pair(&self.wq_a, &mut scratch.qr, &self.wkv, &mut scratch.kv, x, total_rows, Dtype::F16, st)
-            .map_err(fp8_err)?;
+        if prefill {
+            Fp8Weights::forward_pair_prefill_with_arena(
+                &self.wq_a,
+                &mut scratch.qr,
+                &self.wkv,
+                &mut scratch.kv,
+                x,
+                total_rows,
+                Dtype::F16,
+                if arena_on { scratch.mla_exl3_arena.as_mut() } else { None },
+                st,
+            )
+        } else {
+            Fp8Weights::forward_pair(&self.wq_a, &mut scratch.qr, &self.wkv, &mut scratch.kv, x, total_rows, Dtype::F16, st)
+        }
+        .map_err(fp8_err)?;
         rmsnorm_dev(&scratch.qr, &self.q_norm, total_rows, cfg.q_lora, cfg.eps, st)?;
         rmsnorm_dev(&scratch.kv, &self.kv_norm, total_rows, d, cfg.eps, st)?;
         for seq in seqs {
@@ -3041,7 +3446,19 @@ impl MlaDsv4 {
                             for &(si, g_off, groups, _dst_group0, pos0) in &grp_meta {
                                 let _ = si;
                                 let ikt_i = scratch.index_kt.subview(g_off * ix.dim * 2, groups * ix.dim * 2);
-                                rope_rows_dev(&ikt_i, groups, ix.dim, rd, ix.dim, 1, self.crope.pair(), pos0, ratio, false, st)?;
+                                rope_rows_dev_group(
+                                    &ikt_i,
+                                    groups,
+                                    ix.dim,
+                                    rd,
+                                    ix.dim,
+                                    1,
+                                    self.crope.pair(),
+                                    pos0,
+                                    ratio,
+                                    false,
+                                    st,
+                                )?;
                             }
                             if !q4_cache {
                                 quant_dev(&scratch.index_kt, total_groups, ix.dim, 32, 4, true, st)?;
@@ -3049,7 +3466,7 @@ impl MlaDsv4 {
                             for &(si, g_off, groups, dst_group0, _pos0) in &grp_meta {
                                 let sel = seqs[si].shared.unwrap_or(seqs[si].planes);
                                 if q4_cache {
-                                    kvq4::store_dev(
+                                    kvq4::store_group_dev(
                                         &scratch.index_kt,
                                         g_off,
                                         &sel.index_k,
@@ -3057,17 +3474,18 @@ impl MlaDsv4 {
                                         dst_group0,
                                         ix.dim,
                                         0,
-                                        0,
+                                        ratio,
                                         st,
                                     )?;
                                 } else {
-                                    plane_write_dev(
+                                    plane_write_group_dev(
                                         &scratch.index_kt,
                                         g_off,
                                         &sel.index_k,
                                         groups,
                                         ix.dim,
                                         dst_group0 * ix.dim,
+                                        ratio,
                                         st,
                                     )?;
                                 }
@@ -3076,19 +3494,29 @@ impl MlaDsv4 {
                     }
                     for &(_si, g_off, groups, _dst_group0, pos0) in &grp_meta {
                         let lat_i = scratch.latent.subview(g_off * d * 2, groups * d * 2);
-                        rope_rows_dev(&lat_i, groups, d, rd, d, 1, self.crope.pair(), pos0, ratio, false, st)?;
+                        rope_rows_dev_group(&lat_i, groups, d, rd, d, 1, self.crope.pair(), pos0, ratio, false, st)?;
                     }
                     if q4_cache {
                         kvq4::rot_dev(&scratch.latent, total_groups, d, nope, d, 1, st)?;
                         for &(si, g_off, groups, dst_group0, _pos0) in &grp_meta {
                             let sel = seqs[si].shared.unwrap_or(seqs[si].planes);
-                            kvq4::store_dev(&scratch.latent, g_off, &sel.compress, groups, dst_group0, d, ROPE_DIMS, 0, st)?;
+                            kvq4::store_group_dev(
+                                &scratch.latent,
+                                g_off,
+                                &sel.compress,
+                                groups,
+                                dst_group0,
+                                d,
+                                ROPE_DIMS,
+                                ratio,
+                                st,
+                            )?;
                         }
                     } else {
                         quant_dev(&scratch.latent, total_groups, d, 16, 4, false, st)?;
                         for &(si, g_off, groups, dst_group0, _pos0) in &grp_meta {
                             let sel = seqs[si].shared.unwrap_or(seqs[si].planes);
-                            plane_write_dev(&scratch.latent, g_off, &sel.compress, groups, d, dst_group0 * d, st)?;
+                            plane_write_group_dev(&scratch.latent, g_off, &sel.compress, groups, d, dst_group0 * d, ratio, st)?;
                         }
                     }
                 }
@@ -3107,7 +3535,20 @@ impl MlaDsv4 {
                     }
                 }
                 if any_active_ix {
-                    ix.wq_b.forward(&scratch.qr, &mut scratch.index_q, total_rows, Dtype::F16, st).map_err(fp8_err)?;
+                    if prefill {
+                        ix.wq_b
+                            .forward_prefill_with_arena(
+                                &scratch.qr,
+                                &mut scratch.index_q,
+                                total_rows,
+                                Dtype::F16,
+                                if arena_on { scratch.mla_exl3_arena.as_mut() } else { None },
+                                st,
+                            )
+                            .map_err(fp8_err)?;
+                    } else {
+                        ix.wq_b.forward(&scratch.qr, &mut scratch.index_q, total_rows, Dtype::F16, st).map_err(fp8_err)?;
+                    }
                     ix.weights_proj.forward(x, &mut scratch.index_w, total_rows, Dtype::F32, st)?;
                 }
                 let iq = ix.heads * ix.dim;
@@ -3135,7 +3576,7 @@ impl MlaDsv4 {
                         let iq_seq = scratch.index_q.subview(seq.row0 * iq * 2, n * iq * 2);
                         rope_rows_dev(&iq_seq, n, iq, rd, ix.dim, ix.heads, self.crope.pair(), start_pos, 1, false, st)?;
                         quant_dev(&iq_seq, n, iq, 32, 4, true, st)?;
-                        let cand_rows = sel.candidates.bytes() / sel.cand_stride.max(1);
+                        let cand_rows = (sel.candidates.bytes() / sel.cand_stride.max(1)).max(1);
                         // V57: candidate masking must depend only on the global compressed-block count, never on how
                         // many rows this call carries. `n <= PLANE_ROWS` made a 128-row chunk apply the level-1
                         // mask while 256/512 and the whole prompt did not, so the same KV produced different
@@ -3143,22 +3584,27 @@ impl MlaDsv4 {
                         let need_cand = force_ix || n_blocks > cfg.candidate_topk_blocks;
                         let use_mask =
                             self.layer_id != cfg.candidate_source_layer && cfg.uses_candidates(self.layer_id) && need_cand;
-                        // REXL3 field patch P3: batched sequences always use the plane candidate buffer.
-                        if need_cand && n > cand_rows && (use_mask || self.layer_id == cfg.candidate_source_layer) {
-                            eprintln!(
-                                "rexl3 level=error event=dsv41_candidate_guard layer={} rows={n} start={start_pos} plane_rows={cand_rows} batched (field patch P3)",
-                                self.layer_id
-                            );
-                            return Err(CudaError(9));
-                        }
+                        // The plane's mask buffer holds `cand_rows` rows of `cand_stride` bytes. A wider call — any
+                        // prefill chunk above 128 rows once `n_blocks > candidate_topk_blocks`, i.e. every chunk past
+                        // ~16K tokens — used to refuse with `CudaError(9)`. Instead the indexer loop below is capped at
+                        // `mask_cap` rows a sub-chunk and reuses the plane's rows from offset 0: the mask is written and
+                        // consumed inside the same sub-chunk, so this is byte-for-byte the same masking with no buffer
+                        // to outgrow. The cap applies ONLY when the call actually touches the mask: below
+                        // `candidate_topk_blocks` blocks nothing is masked, and capping on a buffer that is not read is
+                        // free launches (`n` sub-chunks of one row) for no safety.
+                        let masks = use_mask || (self.layer_id == cfg.candidate_source_layer && need_cand && n_pos > 0);
+                        let mask_cap = index_mask_cap(n, cand_rows, masks);
                         let score_cap = (scratch.score.bytes() / (n_pos.max(1) * 4)).max(1).min(n);
                         let mut r0 = 0usize;
                         while r0 < n {
-                            let chunk = (n - r0).min(score_cap);
+                            let chunk = (n - r0).min(score_cap).min(mask_cap);
+                            // rows of the mask plane this sub-chunk owns: its own `r0` rows when the call fits the
+                            // plane, offset 0 otherwise
+                            let cand_row = if cand_rows >= n { r0 } else { 0 };
                             let q_slice = scratch.index_q.subview((seq.row0 + r0) * iq * 2, chunk * iq * 2);
                             let w_slice = scratch.index_w.subview((seq.row0 + r0) * ix.heads * 4, chunk * ix.heads * 4);
                             let mask = if use_mask {
-                                unsafe { (cand_ptr as *const u8).add(r0 * sel.cand_stride) }
+                                unsafe { (cand_ptr as *const u8).add(cand_row * sel.cand_stride) }
                             } else {
                                 std::ptr::null()
                             };
@@ -3182,7 +3628,7 @@ impl MlaDsv4 {
                                 )?;
                             } else {
                                 let rc = unsafe {
-                                    ffi::gb_dsv4_index_score(
+                                    index_score_routed(
                                         q_slice.ptr(),
                                         sel.index_k.ptr(),
                                         w_slice.ptr() as *const f32,
@@ -3205,11 +3651,11 @@ impl MlaDsv4 {
                             }
                             if self.layer_id == cfg.candidate_source_layer && n_pos > 0 && need_cand {
                                 let rc = unsafe {
-                                    ffi::gb_dsv4_candidate_blocks(
+                                    candidate_blocks_routed(
                                         scratch.score.ptr() as *const f32,
                                         scratch.oq.ptr_at(Dsv4Scratch::bscore_off(&cfg, scratch.rows, scratch.max_seq))
                                             as *mut f32,
-                                        cand_ptr.add(r0 * sel.cand_stride),
+                                        cand_ptr.add(cand_row * sel.cand_stride),
                                         sel.cand_stride as i32,
                                         chunk as i32,
                                         n_pos as i32,
@@ -3224,7 +3670,7 @@ impl MlaDsv4 {
                             }
                             if n_pos > 0 {
                                 let rc = unsafe {
-                                    ffi::gb_dsv4_topk_select(
+                                    topk_select_routed(
                                         scratch.score.ptr() as *const f32,
                                         topk_ptr.add(r0 * sel.sel_stride),
                                         chunk as i32,
@@ -3233,6 +3679,7 @@ impl MlaDsv4 {
                                         win_slots as i32,
                                         split as i32,
                                         sel.sel_stride as i32,
+                                        ratio as i32,
                                         st.raw(),
                                     )
                                 };
@@ -3250,7 +3697,60 @@ impl MlaDsv4 {
         }
 
         // 4. Batched wq_b across all total_rows (now that compressor/indexer are done with qo_blk)
-        self.wq_b.forward(&scratch.qr, &mut scratch.q, total_rows, Dtype::F16, st).map_err(fp8_err)?;
+        //
+        // On the q4 path the query's second transform (the 64-point Hadamard blocks inside each head, then the pair
+        // rotation of block 7) is folded into wq_b's epilogue: `forward_prefill_pinned_fp8_qrope` writes the final query
+        // once instead of rot_out writing it, the rotation reading it back and rewriting it in place (268 MB each way a
+        // layer at 4,096 rows of a 32,768-wide query, 40 layers). Its bits are this batch call followed by the per-sequence
+        // `q_rope_rot_f16` below, so `fused_q` only decides which of the two runs. `qrope_pos0` is the position of row 0
+        // when the batch's rows are one stride of positions (a prefill chunk, a single sequence); anything else keeps the
+        // two-launch chain.
+        let fuse_qrope = prefill && d == 512 && rd == 64 && nope == 448 && self.wq_b.is_exl3();
+        let qrope_pos0 = if fuse_qrope { qrope_linear_pos0(seqs) } else { None };
+        let mut fused_q = false;
+        if let Some(pos0) = qrope_pos0 {
+            let (cos, sin) = self.rope.pair();
+            let rope = crate::exl3_linear::QRopeEpilogue {
+                cos,
+                sin,
+                table_stride: rd / 2,
+                pos0,
+                pos_step: 1,
+                do_rot: true,
+                row_pos: None,
+            };
+            fused_q = if prefill {
+                self.wq_b
+                    .forward_exl3_qrope_with_arena(
+                        &scratch.qr,
+                        &mut scratch.q,
+                        total_rows,
+                        Dtype::F16,
+                        &rope,
+                        if arena_on { scratch.mla_exl3_arena.as_mut() } else { None },
+                        st,
+                    )
+                    .map_err(fp8_err)?
+            } else {
+                self.wq_b.forward_exl3_qrope(&scratch.qr, &mut scratch.q, total_rows, Dtype::F16, &rope, st).map_err(fp8_err)?
+            };
+        }
+        if !fused_q {
+            if prefill {
+                self.wq_b
+                    .forward_prefill_with_arena(
+                        &scratch.qr,
+                        &mut scratch.q,
+                        total_rows,
+                        Dtype::F16,
+                        if arena_on { scratch.mla_exl3_arena.as_mut() } else { None },
+                        st,
+                    )
+                    .map_err(fp8_err)?;
+            } else {
+                self.wq_b.forward(&scratch.qr, &mut scratch.q, total_rows, Dtype::F16, st).map_err(fp8_err)?;
+            }
+        }
 
         // 5. Per-sequence window ring update, Q RoPE, Sink Attention, O inverse-RoPE + quant
         let scale = 1.0 / (d as f32).sqrt();
@@ -3304,7 +3804,7 @@ impl MlaDsv4 {
 
             if seq.shared.is_none() || fill_cmp_topk[si] > 0 {
                 let rc = unsafe {
-                    ffi::gb_dsv4_window_and_cmp_idxs(
+                    window_and_cmp_idxs_routed(
                         topk_ptr,
                         n as i32,
                         split as i32,
@@ -3321,10 +3821,10 @@ impl MlaDsv4 {
 
             let q_i = scratch.q.subview(seq.row0 * h * d * 2, n * h * d * 2);
             let o_i = scratch.o.subview(seq.row0 * h * d * 2, n * h * d * 2);
-            if d == 512 && rd == 64 && nope == 448 {
+            if !fused_q && d == 512 && rd == 64 && nope == 448 {
                 let (cos, sin) = self.rope.pair();
                 let rc = unsafe {
-                    ffi::gb_dsv4_q_rope_rot_f16(
+                    q_rope_rot_f16_routed(
                         q_i.ptr(),
                         n as i32,
                         (h * d) as i32,
@@ -3339,7 +3839,7 @@ impl MlaDsv4 {
                     )
                 };
                 CudaError::check(rc)?;
-            } else {
+            } else if !fused_q {
                 rope_rows_dev(&q_i, n, h * d, rd, d, h, self.rope.pair(), start_pos, 1, false, st)?;
                 if q4_cache {
                     kvq4::rot_dev(&q_i, n, h * d, nope, d, h, st)?;
@@ -3367,6 +3867,8 @@ impl MlaDsv4 {
                 &scratch.oq
             };
             let idx_len = win_slots + n_cmp_vec[si];
+            let compact_ptr = scratch.compact_idxs.ptr() as *mut i32;
+            compact_idxs_dev(&sel.topk, &mut scratch.compact_idxs, n, idx_len, sel.sel_stride, sel.sel_stride, st)?;
             if d == 512 || q4_cache || planes.win_fmt != KvFmt::F16 {
                 let wf = if !use_prev_win && planes.win_fmt != KvFmt::Q4 { KvFmt::F16 } else { planes.win_fmt };
                 kvq4::attn_raw_dev(
@@ -3375,7 +3877,7 @@ impl MlaDsv4 {
                     &sel.compress,
                     split,
                     &self.sink,
-                    topk_ptr as *const i32,
+                    compact_ptr as *const i32,
                     sel.sel_stride,
                     idx_len,
                     &o_i,
@@ -3395,7 +3897,7 @@ impl MlaDsv4 {
                         sel.compress.ptr(),
                         split as i32,
                         self.sink.ptr() as *const f32,
-                        topk_ptr as *const i32,
+                        compact_ptr as *const i32,
                         sel.sel_stride as i32,
                         idx_len as i32,
                         o_i.ptr(),
@@ -3413,7 +3915,7 @@ impl MlaDsv4 {
             if d == 512 && rd == 64 && nope == 448 {
                 let (cos, sin) = self.rope.pair();
                 let rc = unsafe {
-                    ffi::gb_dsv4_o_rot_rope_quant_f16(
+                    o_rot_rope_quant_f16_routed(
                         o_i.ptr(),
                         n as i32,
                         (h * d) as i32,
@@ -3450,12 +3952,25 @@ impl MlaDsv4 {
                 cfg.o_in_per_group() as i32,
                 f16,
                 0,
-                0,
+                i32::from(prefill),
                 st.raw(),
             )
         };
         CudaError::check(rc)?;
-        self.wo_b.forward(&scratch.olora, out, total_rows, Dtype::F16, st).map_err(fp8_err)?;
+        if prefill {
+            self.wo_b
+                .forward_prefill_with_arena(
+                    &scratch.olora,
+                    out,
+                    total_rows,
+                    Dtype::F16,
+                    if arena_on { scratch.mla_exl3_arena.as_mut() } else { None },
+                    st,
+                )
+                .map_err(fp8_err)?;
+        } else {
+            self.wo_b.forward(&scratch.olora, out, total_rows, Dtype::F16, st).map_err(fp8_err)?;
+        }
         Ok(())
     }
 
@@ -3474,8 +3989,48 @@ impl MlaDsv4 {
         prefill: bool,
         st: &Stream,
     ) -> Result<(), CudaError> {
+        // Thin wrapper preserving the `scratch.out` contract for external/test callers. The model writes the
+        // attention output straight into its own `sub_out` through [`Self::forward_slot_ex_out`], so no `DevBuf`
+        // handle is ever swapped between fields.
+        let mut out = scratch.out.slice(0, scratch.out.bytes());
+        self.forward_slot_ex_out(
+            x,
+            n,
+            start_pos,
+            seq_slot,
+            planes,
+            shared,
+            skip_compress,
+            ced_replay_tail,
+            scratch,
+            &mut *out,
+            prefill,
+            st,
+        )
+    }
+
+    /// [`Self::forward_slot_ex`] writing the attention output into `out` directly (the model's separate `sub_out`),
+    /// mirroring [`Self::forward_batch_ex`]. `out` must be outside `scratch`'s arenas.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_slot_ex_out(
+        &mut self,
+        x: &DevBuf,
+        n: usize,
+        start_pos: usize,
+        seq_slot: usize,
+        planes: &Dsv4Planes,
+        shared: Option<&Dsv4Planes>,
+        skip_compress: bool,
+        ced_replay_tail: bool,
+        scratch: &mut Dsv4Scratch,
+        out: &mut DevBuf,
+        prefill: bool,
+        st: &Stream,
+    ) -> Result<(), CudaError> {
         self.forward_slot_to_o(x, n, start_pos, seq_slot, planes, shared, skip_compress, ced_replay_tail, scratch, prefill, st)?;
-        self.o_proj(&scratch.o, &mut scratch.olora, &mut scratch.out, n, prefill, st)
+        let arena_on = prefill && scratch.mla_exl3_prefill;
+        let arena = if arena_on { scratch.mla_exl3_arena.as_mut() } else { None };
+        self.o_proj(&scratch.o, &mut scratch.olora, out, n, prefill, arena, st)
     }
 
     /// [`Self::forward_slot_ex`] up to and including the attention output's rotation-undo and quantisation. On return
@@ -3502,6 +4057,7 @@ impl MlaDsv4 {
         // the heads this device computes come from the weights' shape: every head on a single rank (`h == cfg.n_heads`, the
         // launches the single-node engine's), this rank's slice of `wq_b` on a group — the q and o widths below follow it
         let (h, d, rd, f16) = (self.q_heads, cfg.head_dim, cfg.rope_dim, dt(Dtype::F16));
+        let arena_on = prefill && scratch.mla_exl3_prefill;
         assert!((1..=MAX_ROWS).contains(&n) && n <= scratch.rows, "row count {n} out of range");
         assert!(x.bytes() >= n * cfg.dim * 2, "x must hold n rows of f16 dim");
         // The q4 cache rotates the 448 nope dims of every latent by an orthonormal 64-point Hadamard and keeps the
@@ -3521,16 +4077,39 @@ impl MlaDsv4 {
         let cand_stage_off = topk_stage_off + ((n * sel.sel_stride * 4 + 4095) & !4095);
         let topk_ptr: *mut i32 =
             if n <= PLANE_ROWS { sel.topk.ptr() as *mut i32 } else { scratch.oq.ptr_at(topk_stage_off) as *mut i32 };
-        let cand_rows = sel.candidates.bytes() / sel.cand_stride.max(1);
-        let cand_ptr: *mut u8 = if n <= cand_rows || cand_stage_off + n * sel.cand_stride > scratch.oq.bytes() {
-            sel.candidates.ptr() as *mut u8
+        // Rows of mask the plane holds: a row buffer only on the candidate source layer, a single mask COLUMN
+        // (`PLANE_ROWS` bytes) on the rest once `max_seq >= 4096` — i.e. 0 rows, not 1. The staged region in `oq` is the
+        // fallback and it is what a wide call masks through.
+        let cand_stride = sel.cand_stride.max(1);
+        let plane_mask_rows = sel.candidates.bytes() / cand_stride;
+        // `oq`'s candidate region is `score_rows * nc` bytes, so that — not the whole tail of `oq` — is the row count a
+        // staged mask may use; the block-score staging sits inside the same buffer right after it.
+        let staged_mask_rows = (scratch.oq.bytes().saturating_sub(cand_stage_off) / cand_stride).min(Dsv4Scratch::score_rows(
+            &cfg,
+            scratch.rows,
+            scratch.max_seq,
+        ));
+        // Prefer the plane when this call fits it, else stage — but only when the staging actually holds more rows than
+        // the plane does (`oq` is priced by `score_rows`, which is a handful of rows at a 1M context).
+        let (cand_ptr, mask_rows) = if plane_mask_rows < n && staged_mask_rows > plane_mask_rows {
+            (scratch.oq.ptr_at(cand_stage_off) as *mut u8, staged_mask_rows)
         } else {
-            scratch.oq.ptr_at(cand_stage_off) as *mut u8
+            (sel.candidates.ptr() as *mut u8, plane_mask_rows)
         };
 
         // --- Q + window KV: fuse wq_a (-> scratch.qr) and wkv (-> scratch.kv) in one launch
         if prefill {
-            Fp8Weights::forward_pair_force(&self.wq_a, &mut scratch.qr, &self.wkv, &mut scratch.kv, x, n, Dtype::F16, st)
+            Fp8Weights::forward_pair_prefill_with_arena(
+                &self.wq_a,
+                &mut scratch.qr,
+                &self.wkv,
+                &mut scratch.kv,
+                x,
+                n,
+                Dtype::F16,
+                if arena_on { scratch.mla_exl3_arena.as_mut() } else { None },
+                st,
+            )
         } else {
             Fp8Weights::forward_pair(&self.wq_a, &mut scratch.qr, &self.wkv, &mut scratch.kv, x, n, Dtype::F16, st)
         }
@@ -3626,36 +4205,40 @@ impl MlaDsv4 {
                     let iq = ix.heads * ix.dim;
                     let ix_scale = 1.0 / ((ix.dim * ix.heads) as f32).sqrt();
                     if prefill {
-                        ix.wq_b.forward_force(&scratch.qr, &mut scratch.index_q, n, Dtype::F16, st)
+                        ix.wq_b
+                            .forward_prefill_with_arena(
+                                &scratch.qr,
+                                &mut scratch.index_q,
+                                n,
+                                Dtype::F16,
+                                if arena_on { scratch.mla_exl3_arena.as_mut() } else { None },
+                                st,
+                            )
+                            .map_err(fp8_err)?;
                     } else {
-                        ix.wq_b.forward(&scratch.qr, &mut scratch.index_q, n, Dtype::F16, st)
+                        ix.wq_b.forward(&scratch.qr, &mut scratch.index_q, n, Dtype::F16, st).map_err(fp8_err)?;
                     }
-                    .map_err(fp8_err)?;
                     rope_rows_dev(&scratch.index_q, n, iq, rd, ix.dim, ix.heads, self.crope.pair(), start_pos, 1, false, st)?;
                     quant_dev(&scratch.index_q, n, iq, 32, 4, true, st)?;
                     ix.weights_proj.forward(x, &mut scratch.index_w, n, Dtype::F32, st)?;
                     let need_cand = force_ix || n_blocks > cfg.candidate_topk_blocks;
                     let use_mask = self.layer_id != cfg.candidate_source_layer && cfg.uses_candidates(self.layer_id) && need_cand;
-                    // REXL3 field patch P3: the plane buffer holds cand_rows mask rows; refuse rather than run past it.
-                    if need_cand
-                        && n > cand_rows
-                        && (use_mask || self.layer_id == cfg.candidate_source_layer)
-                        && cand_ptr == sel.candidates.ptr() as *mut u8
-                    {
-                        eprintln!(
-                            "rexl3 level=error event=dsv41_candidate_guard layer={} rows={n} start={start_pos} plane_rows={cand_rows} (field patch P3)",
-                            self.layer_id
-                        );
-                        return Err(CudaError(9));
-                    }
+                    // Only a call that touches the mask is capped by it: `need_cand` is false below
+                    // `candidate_topk_blocks` blocks, and capping there is what turned every prefill chunk into one
+                    // launch per row (a non-source layer's plane holds a mask COLUMN, i.e. 0 rows). A wider call masks
+                    // through the staged `oq` region and reuses its rows from offset 0: written and consumed inside one
+                    // sub-chunk, so a 4,096-row prefill chunk at 1M masks exactly as a 128-row one.
+                    let masks = use_mask || (self.layer_id == cfg.candidate_source_layer && need_cand && n_pos > 0);
+                    let mask_cap = index_mask_cap(n, mask_rows, masks);
                     let score_cap = (scratch.score.bytes() / (n_pos.max(1) * 4)).max(1).min(n);
                     let mut r0 = 0usize;
                     while r0 < n {
-                        let chunk = (n - r0).min(score_cap);
+                        let chunk = (n - r0).min(score_cap).min(mask_cap);
+                        let cand_row = if mask_rows >= n { r0 } else { 0 };
                         let q_slice = scratch.index_q.subview(r0 * iq * 2, chunk * iq * 2);
                         let w_slice = scratch.index_w.subview(r0 * ix.heads * 4, chunk * ix.heads * 4);
                         let mask = if use_mask {
-                            unsafe { (cand_ptr as *const u8).add(r0 * sel.cand_stride) }
+                            unsafe { (cand_ptr as *const u8).add(cand_row * sel.cand_stride) }
                         } else {
                             std::ptr::null()
                         };
@@ -3679,7 +4262,7 @@ impl MlaDsv4 {
                             )?;
                         } else {
                             let rc = unsafe {
-                                ffi::gb_dsv4_index_score(
+                                index_score_routed(
                                     q_slice.ptr(),
                                     sel.index_k.ptr(),
                                     w_slice.ptr() as *const f32,
@@ -3710,10 +4293,10 @@ impl MlaDsv4 {
                                 n_pos.div_ceil(cfg.candidate_block_size.max(1))
                             );
                             let rc = unsafe {
-                                ffi::gb_dsv4_candidate_blocks(
+                                candidate_blocks_routed(
                                     scratch.score.ptr() as *const f32,
                                     scratch.oq.ptr_at(Dsv4Scratch::bscore_off(&cfg, scratch.rows, scratch.max_seq)) as *mut f32,
-                                    cand_ptr.add(r0 * sel.cand_stride),
+                                    cand_ptr.add(cand_row * sel.cand_stride),
                                     sel.cand_stride as i32,
                                     chunk as i32,
                                     n_pos as i32,
@@ -3772,7 +4355,7 @@ impl MlaDsv4 {
                                 }
                             }
                             let rc = unsafe {
-                                ffi::gb_dsv4_topk_select(
+                                topk_select_routed(
                                     scratch.score.ptr() as *const f32,
                                     topk_ptr.add(r0 * sel.sel_stride),
                                     chunk as i32,
@@ -3781,6 +4364,7 @@ impl MlaDsv4 {
                                     win_slots as i32,
                                     split as i32,
                                     sel.sel_stride as i32,
+                                    ratio as i32,
                                     st.raw(),
                                 )
                             };
@@ -3799,7 +4383,7 @@ impl MlaDsv4 {
         // the selection their source already published into `shared`.
         if shared.is_none() || fill_cmp_topk > 0 {
             let rc = unsafe {
-                ffi::gb_dsv4_window_and_cmp_idxs(
+                window_and_cmp_idxs_routed(
                     topk_ptr,
                     n as i32,
                     split as i32,
@@ -3820,7 +4404,7 @@ impl MlaDsv4 {
         // never sets `fill_rows`).
         if fill_rows > 0 {
             let rc = unsafe {
-                ffi::gb_dsv4_window_and_cmp_idxs(
+                window_and_cmp_idxs_routed(
                     topk_ptr,
                     fill_rows as i32,
                     split as i32,
@@ -3836,34 +4420,72 @@ impl MlaDsv4 {
         }
 
         // --- Q: q_b -> rope (now that compressor and indexer are done with qo_block)
+        let fuse_qrope = prefill && d == 512 && rd == 64 && nope == 448 && self.wq_b.is_exl3();
+        let mut fused_q = false;
         if prefill {
-            self.wq_b.forward_force(&scratch.qr, &mut scratch.q, n, Dtype::F16, st)
+            if fuse_qrope {
+                let (cos, sin) = self.rope.pair();
+                let rope = crate::exl3_linear::QRopeEpilogue {
+                    cos,
+                    sin,
+                    table_stride: rd / 2,
+                    pos0: start_pos,
+                    pos_step: 1,
+                    do_rot: true,
+                    row_pos: None,
+                };
+                fused_q = self
+                    .wq_b
+                    .forward_exl3_qrope_with_arena(
+                        &scratch.qr,
+                        &mut scratch.q,
+                        n,
+                        Dtype::F16,
+                        &rope,
+                        if arena_on { scratch.mla_exl3_arena.as_mut() } else { None },
+                        st,
+                    )
+                    .map_err(fp8_err)?;
+            }
+            if !fused_q {
+                self.wq_b
+                    .forward_prefill_with_arena(
+                        &scratch.qr,
+                        &mut scratch.q,
+                        n,
+                        Dtype::F16,
+                        if arena_on { scratch.mla_exl3_arena.as_mut() } else { None },
+                        st,
+                    )
+                    .map_err(fp8_err)?;
+            }
         } else {
-            self.wq_b.forward(&scratch.qr, &mut scratch.q, n, Dtype::F16, st)
+            self.wq_b.forward(&scratch.qr, &mut scratch.q, n, Dtype::F16, st).map_err(fp8_err)?;
         }
-        .map_err(fp8_err)?;
-        if d == 512 && rd == 64 && nope == 448 {
-            let (cos, sin) = self.rope.pair();
-            let rc = unsafe {
-                ffi::gb_dsv4_q_rope_rot_f16(
-                    scratch.q.ptr(),
-                    n as i32,
-                    (h * d) as i32,
-                    h as i32,
-                    cos.ptr() as *const f32,
-                    sin.ptr() as *const f32,
-                    (rd / 2) as i32,
-                    start_pos as i32,
-                    1,
-                    i32::from(q4_cache),
-                    st.raw(),
-                )
-            };
-            CudaError::check(rc)?;
-        } else {
-            rope_rows_dev(&scratch.q, n, h * d, rd, d, h, self.rope.pair(), start_pos, 1, false, st)?;
-            if q4_cache {
-                kvq4::rot_dev(&scratch.q, n, h * d, nope, d, h, st)?;
+        if !fused_q {
+            if d == 512 && rd == 64 && nope == 448 {
+                let (cos, sin) = self.rope.pair();
+                let rc = unsafe {
+                    q_rope_rot_f16_routed(
+                        scratch.q.ptr(),
+                        n as i32,
+                        (h * d) as i32,
+                        h as i32,
+                        cos.ptr() as *const f32,
+                        sin.ptr() as *const f32,
+                        (rd / 2) as i32,
+                        start_pos as i32,
+                        1,
+                        i32::from(q4_cache),
+                        st.raw(),
+                    )
+                };
+                CudaError::check(rc)?;
+            } else {
+                rope_rows_dev(&scratch.q, n, h * d, rd, d, h, self.rope.pair(), start_pos, 1, false, st)?;
+                if q4_cache {
+                    kvq4::rot_dev(&scratch.q, n, h * d, nope, d, h, st)?;
+                }
             }
         }
 
@@ -3887,6 +4509,16 @@ impl MlaDsv4 {
         };
         let scale = 1.0 / (d as f32).sqrt();
         let idx_len = win_slots + n_cmp;
+        let compact_ptr = scratch.compact_idxs.ptr() as *mut i32;
+        // Wide calls stage the published selection in scratch.oq; compact that same source, not the stale plane.
+        let staged_topk;
+        let compact_src: &DevBuf = if n <= PLANE_ROWS {
+            &sel.topk
+        } else {
+            staged_topk = scratch.oq.slice(topk_stage_off, n * sel.sel_stride * 4);
+            &staged_topk
+        };
+        compact_idxs_dev(compact_src, &mut scratch.compact_idxs, n, idx_len, sel.sel_stride, sel.sel_stride, st)?;
         if d == 512 || q4_cache || planes.win_fmt != KvFmt::F16 {
             // prefill gathers the un-compressed chunk out of `scratch.kv` (fp16); a decode step gathers the ring
             let wf = if !use_prev_win && planes.win_fmt != KvFmt::Q4 { KvFmt::F16 } else { planes.win_fmt };
@@ -3896,7 +4528,7 @@ impl MlaDsv4 {
                 &sel.compress,
                 split,
                 &self.sink,
-                topk_ptr as *const i32,
+                compact_ptr as *const i32,
                 sel.sel_stride,
                 idx_len,
                 &scratch.o,
@@ -3916,7 +4548,7 @@ impl MlaDsv4 {
                     sel.compress.ptr(),
                     split as i32,
                     self.sink.ptr() as *const f32,
-                    topk_ptr as *const i32,
+                    compact_ptr as *const i32,
                     sel.sel_stride as i32,
                     idx_len as i32,
                     scratch.o.ptr(),
@@ -3935,7 +4567,7 @@ impl MlaDsv4 {
         if d == 512 && rd == 64 && nope == 448 {
             let (cos, sin) = self.rope.pair();
             let rc = unsafe {
-                ffi::gb_dsv4_o_rot_rope_quant_f16(
+                o_rot_rope_quant_f16_routed(
                     scratch.o.ptr(),
                     n as i32,
                     (h * d) as i32,
@@ -3964,6 +4596,9 @@ impl MlaDsv4 {
     /// columns (on a rank of a group that is the combined buffer, not the compact half [`Self::forward_slot_to_o`] leaves) —
     /// and the block-diagonal `wo_a` and `wo_b` are replicated whole on every rank, so these two launches are the single-node
     /// projection's, and a group runs them identically over the combined `o` on every rank.
+    /// `arena` is the aliased EXL3 prefill scratch the caller latched ([`Dsv4Scratch::mla_exl3_prefill`]); `None` keeps
+    /// the projection's own workspace. Only `prefill` uses it; the decode window's arithmetic is untouched.
+    #[allow(clippy::too_many_arguments)]
     pub fn o_proj(
         &self,
         o: &DevBuf,
@@ -3971,6 +4606,7 @@ impl MlaDsv4 {
         out: &mut DevBuf,
         n: usize,
         prefill: bool,
+        arena: Option<&mut DevBuf>,
         st: &Stream,
     ) -> Result<(), CudaError> {
         let cfg = &self.cfg;
@@ -3994,11 +4630,10 @@ impl MlaDsv4 {
         };
         CudaError::check(rc)?;
         if prefill {
-            self.wo_b.forward_force(olora, out, n, Dtype::F16, st)
+            self.wo_b.forward_prefill_with_arena(olora, out, n, Dtype::F16, arena, st).map_err(fp8_err)
         } else {
-            self.wo_b.forward(olora, out, n, Dtype::F16, st)
+            self.wo_b.forward(olora, out, n, Dtype::F16, st).map_err(fp8_err)
         }
-        .map_err(fp8_err)
     }
 
     /// Block-diagonal `wo_a` over THIS rank's `groups_local` output groups `[g0, g0 + groups_local)`: reads `o_compact`
@@ -4083,17 +4718,152 @@ impl MlaDsv4 {
     }
 
     /// The outer output projection `wo_b` over a full-width `olora_full` (`[n, o_groups * o_lora]`).
-    pub fn wob_proj(&self, olora_full: &DevBuf, out: &mut DevBuf, n: usize, prefill: bool, st: &Stream) -> Result<(), CudaError> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn wob_proj(
+        &self,
+        olora_full: &DevBuf,
+        out: &mut DevBuf,
+        n: usize,
+        prefill: bool,
+        arena: Option<&mut DevBuf>,
+        st: &Stream,
+    ) -> Result<(), CudaError> {
         if prefill {
-            self.wo_b.forward_force(olora_full, out, n, Dtype::F16, st)
+            self.wo_b.forward_prefill_with_arena(olora_full, out, n, Dtype::F16, arena, st).map_err(fp8_err)
         } else {
-            self.wo_b.forward(olora_full, out, n, Dtype::F16, st)
+            self.wo_b.forward(olora_full, out, n, Dtype::F16, st).map_err(fp8_err)
         }
-        .map_err(fp8_err)
     }
 }
 
+// --- the decode step's device position block
+//
+// The decode walk hands `pos` to its launchers by value, so a captured CUDA graph would bake one position in — and the
+// `cudaGraphExecKernelNodeSetParams` rewrite that fixes that costs 295 calls a token (`+12 ms/tok`, measured). Instead
+// the family keeps the step's position in one 16-byte device block and the `*_step` launchers pass its pointer, so the
+// kernels read `pos` from the device and a graph replays unchanged as positions advance. `REXL3_DSV41_GRAPH` uses it;
+// the eager decode path installs the same block, so an eager step and a graphed replay run the identical kernel body
+// with the identical inputs.
+//
+// `STEP_BAKED` is the fail-closed half: a launch site that bakes a position-derived scalar (one not yet moved onto the
+// block) sets it, and the graph cache refuses to capture or replay a step that raised it — the step runs eagerly
+// instead of replaying a graph with a stale row. See `families/deepseek_v41/graph.rs`.
+
+/// `csrc/dsv4_round_params.cuh`'s `Dsv4StepPos` (16 bytes, `#[repr(C)]`, field order and padding identical).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Dsv4StepPos {
+    /// Absolute position of the step's first row.
+    pub pos: i32,
+    /// Rows in the step (1 serial decode, 2..6 MTP verify).
+    pub rows: i32,
+    /// Sequence slot (the compressor's carry-over state slot).
+    pub slot: i32,
+    pub _pad: i32,
+}
+
+impl Dsv4StepPos {
+    pub const SIZE: usize = 16;
+}
+
+/// The installed block (a DEVICE pointer), or 0 when the eager scalar path is in force.
+static STEP_POS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The values the installed block holds (`pos`, `rows`, `slot`), packed; the host half of the same step, so a routed
+/// launcher can express its argument as an offset from the step's position instead of a baked absolute one.
+static STEP_VALUES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// A launch site baked a position-derived value this step.
+static STEP_BAKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The compressed-length bucket this step's indexer grids are sized for, as an exponent: **one value a step**, not one
+/// a layer, so every layer of a segment launches the same capacity grid and a captured segment is replayable under one
+/// key. It is `n_pos_bucket(pos + rows)` — the largest any layer's `(pos + rows) / ratio` can be, since `ratio >= 1`.
+static STEP_WB: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(3);
+
+/// Install `block` (a DEVICE `Dsv4StepPos*`) as the decode step's position block: every `*_step` launcher reads the
+/// position from it until [`clear_step_pos`]. Clears the baked-value flag.
+pub fn set_step_pos(block: *const core::ffi::c_void, pos: usize, rows: usize, slot: usize) {
+    let packed = ((pos as u64 & 0xFFFF_FFFF) << 32) | ((rows as u64 & 0xFF) << 8) | (slot as u64 & 0xFF);
+    STEP_VALUES.store(packed, std::sync::atomic::Ordering::Relaxed);
+    STEP_WB.store(n_pos_bucket(pos + rows).1, std::sync::atomic::Ordering::Relaxed);
+    STEP_POS.store(block as usize, std::sync::atomic::Ordering::Relaxed);
+    STEP_BAKED.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Back to the eager scalar path (prefill, or a step the graphs must not touch).
+pub fn clear_step_pos() {
+    STEP_POS.store(0, std::sync::atomic::Ordering::Relaxed);
+    STEP_VALUES.store(0, std::sync::atomic::Ordering::Relaxed);
+    STEP_BAKED.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The installed block, or null.
+pub fn step_pos() -> *const core::ffi::c_void {
+    STEP_POS.load(std::sync::atomic::Ordering::Relaxed) as *const core::ffi::c_void
+}
+
+/// `(pos, rows, slot)` of the installed step, or `None` when the scalar path is in force.
+pub fn step_values() -> Option<(usize, usize, usize)> {
+    if step_pos().is_null() {
+        return None;
+    }
+    let v = STEP_VALUES.load(std::sync::atomic::Ordering::Relaxed);
+    Some(((v >> 32) as usize, ((v >> 8) & 0xFF) as usize, (v & 0xFF) as usize))
+}
+
+/// The compressed-length bucket exponent this step's indexer grids are sized for (see [`STEP_WB`]).
+pub fn step_wb() -> u8 {
+    STEP_WB.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `2 ^ step_wb()`: the capacity every indexer launch of this step sizes its grid for.
+///
+/// Capped at `2^24` positions as a guard on the grid arithmetic, not on correctness: the widest bucket a 1,048,576-token
+/// plane can reach is `2^21` (`(pos + rows) / ratio` one token past the plane), so the cap is 16x beyond anything
+/// reachable and only keeps a corrupt exponent from sizing an absurd grid. The indexer grids put positions on
+/// `gridDim.x` (2^31 - 1), so even an uncapped bucket could not hit the old `gridDim.y` = 65,535 wall.
+pub fn step_wb_cap() -> usize {
+    1usize << core::cmp::min(step_wb(), 24)
+}
+
+/// Whether a launch site baked a position-derived value since the last [`set_step_pos`] / [`clear_step_pos`].
+pub fn step_baked() -> bool {
+    STEP_BAKED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Record that a launch site baked a position-derived scalar for this step (see the section comment).
+pub fn note_baked_pos_value() {
+    STEP_BAKED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The exponent of the power-of-two bucket `n_pos` rounds up to (at least 8 slots): the indexer's grid is sized for the
+/// bucket and the kernel reads the exact length from the step block, so one captured graph serves every step whose
+/// compressed length falls in the bucket. A bucket is at most 2x the true width, i.e. at most one full grid of no-op
+/// threads per indexer launch.
+pub fn n_pos_bucket(n_pos: usize) -> (usize, u8) {
+    let mut cap = 8usize;
+    let mut exp = 3u8;
+    while cap < n_pos {
+        cap <<= 1;
+        exp += 1;
+    }
+    (cap, exp)
+}
+
 // --- the kernels the device forward needs, as small helpers over the launchers
+
+/// Rows one indexer `index_score`/`topk` launch may carry, from the mask buffer's row capacity.
+///
+/// The cap exists because the level-1 candidate mask is a row buffer (`PLANE_ROWS` rows on the plane, `score_rows` on
+/// the `oq` staging) and a wider call would run past it. It must apply ONLY to a call that reads or writes the mask:
+/// below `candidate_topk_blocks` blocks nothing is masked, and a non-source layer's plane holds a mask COLUMN
+/// (`PLANE_ROWS` BYTES, see `Dsv4Planes::plane_sizes`), i.e. 0 rows — `.max(1)`-ing that 0 is what turned a 16,139-token
+/// prefill into 45,393 one-row launches (`1,101 ms` of `index_score_q4_kernel` + `1,242 ms` of `topk_kernel`).
+pub fn index_mask_cap(n: usize, mask_rows: usize, masks: bool) -> usize {
+    if masks {
+        mask_rows.max(1)
+    } else {
+        n
+    }
+}
 
 /// Rotate `rows` rows of `x` (`[rows][stride]`, `f16`) at positions `pos0 + r`, in place.
 #[allow(clippy::too_many_arguments)]
@@ -4110,6 +4880,9 @@ pub fn rope_rows_dev(
     inverse: bool,
     st: &Stream,
 ) -> Result<(), CudaError> {
+    if !step_pos().is_null() {
+        return rope_rows_dev_step(x, rows, stride, dim, block, sub, table, pos0, pos_step, inverse, 0, st);
+    }
     let rc = unsafe {
         ffi::gb_dsv4_rope(
             x.ptr(),
@@ -4129,6 +4902,73 @@ pub fn rope_rows_dev(
         )
     };
     CudaError::check(rc)
+}
+
+/// [`rope_rows_dev`] with the rotation origin read on the device: `pos_align == 0` rotates at the step's position,
+/// `pos_align == ratio` at the compressor's group-aligned origin (`pos - pos % ratio`). Falls back to the scalar path
+/// when no step block is installed.
+#[allow(clippy::too_many_arguments)]
+pub fn rope_rows_dev_step(
+    x: &DevBuf,
+    rows: usize,
+    stride: usize,
+    dim: usize,
+    block: usize,
+    sub: usize,
+    table: (&DevBuf, &DevBuf),
+    pos0: usize,
+    pos_step: usize,
+    inverse: bool,
+    pos_align: usize,
+    st: &Stream,
+) -> Result<(), CudaError> {
+    let step = step_pos();
+    if step.is_null() {
+        return rope_rows_dev(x, rows, stride, dim, block, sub, table, pos0, pos_step, inverse, st);
+    }
+    let rc = unsafe {
+        ffi::gb_dsv4_rope_step(
+            x.ptr(),
+            dt(Dtype::F16),
+            rows as i32,
+            stride as i32,
+            dim as i32,
+            block as i32,
+            sub as i32,
+            table.0.ptr() as *const f32,
+            table.1.ptr() as *const f32,
+            (dim / 2) as i32,
+            pos0 as i32,
+            pos_step as i32,
+            inverse as i32,
+            pos_align as i32,
+            step,
+            st.raw(),
+        )
+    };
+    CudaError::check(rc)
+}
+
+/// [`rope_rows_dev`] for the KV compressor's group: the rotation origin is the group's first position, `pos - pos %
+/// ratio`, read on the device when a step block is installed.
+#[allow(clippy::too_many_arguments)]
+pub fn rope_rows_dev_group(
+    x: &DevBuf,
+    rows: usize,
+    stride: usize,
+    dim: usize,
+    block: usize,
+    sub: usize,
+    table: (&DevBuf, &DevBuf),
+    pos0: usize,
+    ratio: usize,
+    inverse: bool,
+    st: &Stream,
+) -> Result<(), CudaError> {
+    if step_pos().is_null() {
+        return rope_rows_dev(x, rows, stride, dim, block, sub, table, pos0, ratio, inverse, st);
+    }
+    rope_rows_dev_step(x, rows, stride, dim, block, sub, table, pos0, ratio, inverse, ratio, st)
 }
 
 /// [`Self::rope_rows_dev`] with `pos0` coming from a device round-params block (`Dsv4MtpRoundParams`): the row
@@ -4248,7 +5088,7 @@ pub fn kv_prepare_dev(
     st: &Stream,
 ) -> Result<(), CudaError> {
     let rc = unsafe {
-        ffi::gb_dsv4_kv_prepare(
+        kv_prepare_routed(
             x.ptr(),
             w.ptr() as *const f32,
             rows as i32,
@@ -4282,8 +5122,64 @@ pub fn plane_write_dev(
     assert!(src.bytes() >= (src_row0 + rows) * width * 2, "src too small for the copy");
     assert!(plane.bytes() >= dst_off * 2 + rows * width * 2, "plane too small for the copy");
     let src_ptr = src.ptr_at(src_row0 * width * 2);
+    let step = step_pos();
+    if !step.is_null() {
+        // the row stays the caller's: only the position is read on the device (pos_div 0 = keep `dst_start`)
+        assert_eq!(dst_off % width.max(1), 0, "a step-copied plane row must be a whole row");
+        let rc = unsafe {
+            ffi::gb_dsv4_plane_write_step(
+                src_ptr,
+                plane.ptr(),
+                rows as i32,
+                width as i32,
+                (dst_off / width.max(1)) as i32,
+                dt(Dtype::F16),
+                step,
+                0,
+                st.raw(),
+            )
+        };
+        return CudaError::check(rc);
+    }
     let rc = unsafe {
         ffi::gb_dsv4_plane_write(src_ptr, plane.ptr_at(dst_off * 2), rows as i32, width as i32, 0, dt(Dtype::F16), st.raw())
+    };
+    CudaError::check(rc)
+}
+
+/// [`plane_write_dev`] into the **compressor's** plane: the destination row is the completed group, `pos / ratio`, read
+/// on the device when a step block is installed (otherwise `dst_off` is used as today).
+#[allow(clippy::too_many_arguments)]
+pub fn plane_write_group_dev(
+    src: &DevBuf,
+    src_row0: usize,
+    plane: &DevBuf,
+    rows: usize,
+    width: usize,
+    dst_off: usize,
+    ratio: usize,
+    st: &Stream,
+) -> Result<(), CudaError> {
+    let step = step_pos();
+    if step.is_null() {
+        return plane_write_dev(src, src_row0, plane, rows, width, dst_off, st);
+    }
+    assert!(src.bytes() >= (src_row0 + rows) * width * 2, "src too small for the copy");
+    assert!(ratio > 0, "a group row needs its ratio");
+    assert_eq!(dst_off % width.max(1), 0, "a group row must be a whole row");
+    let src_ptr = src.ptr_at(src_row0 * width * 2);
+    let rc = unsafe {
+        ffi::gb_dsv4_plane_write_step(
+            src_ptr,
+            plane.ptr(),
+            rows as i32,
+            width as i32,
+            (dst_off / width.max(1)) as i32,
+            dt(Dtype::F16),
+            step,
+            ratio as i32,
+            st.raw(),
+        )
     };
     CudaError::check(rc)
 }
@@ -4303,6 +5199,24 @@ pub fn ring_write_dev(
     assert!(src.bytes() >= (src_row0 + rows) * width * 2, "src too small for the copy");
     assert!(ring.bytes() >= n_slots * width * 2, "ring too small");
     let src_ptr = src.ptr_at(src_row0 * width * 2);
+    let step = step_pos();
+    if !step.is_null() {
+        // `(pos % n_slots + r) % n_slots` on the device is the caller's `(slot0 + r) % n_slots`
+        let rc = unsafe {
+            ffi::gb_dsv4_ring_write_step(
+                src_ptr,
+                ring.ptr(),
+                rows as i32,
+                width as i32,
+                slot0 as i32,
+                n_slots as i32,
+                dt(Dtype::F16),
+                step,
+                st.raw(),
+            )
+        };
+        return CudaError::check(rc);
+    }
     let rc = unsafe {
         ffi::gb_dsv4_ring_write(
             src_ptr,
@@ -4475,6 +5389,326 @@ pub fn prefill_fill_rows(start_pos: usize, n: usize, ratio: usize, topk: usize, 
     n.min(boundary.saturating_sub(start_pos))
 }
 
+// --- the decode path's launchers, routed through the device position block when one is installed
+//
+// Each wrapper has its launcher's exact signature and picks the `*_step` entry point when [`step_pos`] is non-null. The
+// call sites in `MlaDsv4::forward_slot_to_o` use these, so the eager decode step and a graphed replay enqueue the same
+// launches; a prefill (no block installed) runs the scalar launchers unchanged.
+
+/// `gb_dsv4_index_score`, with the length and position read on the device when a block is installed.
+#[allow(clippy::too_many_arguments)]
+pub fn index_score_routed(
+    q: *const core::ffi::c_void,
+    index_k: *const core::ffi::c_void,
+    w: *const f32,
+    mask: *const u8,
+    mask_stride: i32,
+    score: *mut f32,
+    rows: i32,
+    n_pos: i32,
+    n_heads: i32,
+    dim: i32,
+    scale: f32,
+    start_pos: i32,
+    ratio: i32,
+    dtype: i32,
+    force_scalar: i32,
+    stream: *mut core::ffi::c_void,
+) -> i32 {
+    let step = step_pos();
+    // The tensor-core route: prefill-width rows of the 32-head / 128-dim shape with f16 keys and queries gets the
+    // `mma.sync` GEMM (`csrc/dsv4_attn.cu`) instead of one scalar warp per position. Same scores, same masking,
+    // and the position axis is the grid's `x`, so a 1 M-position bucket cannot hit the `gridDim.y` = 65,535 limit.
+    const INDEX_TC_MIN_ROWS: i32 = 32;
+    if force_scalar == 0 && dtype == 0 && n_heads == 32 && dim == 128 && rows >= INDEX_TC_MIN_ROWS {
+        let (cap, pos_delta) = if step.is_null() {
+            (n_pos, 0)
+        } else {
+            (step_wb_cap() as i32, step_values().map_or(0, |(p, _, _)| start_pos - p as i32))
+        };
+        return unsafe {
+            ffi::gb_dsv4_indexer_tc(
+                q,
+                index_k,
+                w,
+                mask,
+                mask_stride,
+                score,
+                rows,
+                cap,
+                n_heads,
+                dim,
+                scale,
+                start_pos,
+                ratio,
+                0,
+                0,
+                dtype,
+                step,
+                pos_delta,
+                stream,
+            )
+        };
+    }
+    if step.is_null() {
+        return unsafe {
+            ffi::gb_dsv4_index_score(
+                q,
+                index_k,
+                w,
+                mask,
+                mask_stride,
+                score,
+                rows,
+                n_pos,
+                n_heads,
+                dim,
+                scale,
+                start_pos,
+                ratio,
+                dtype,
+                force_scalar,
+                stream,
+            )
+        };
+    }
+    // the grid is sized for the step's width bucket (one bucket a step, so every layer agrees); the kernel reads the
+    // exact `(pos + rows) / ratio`
+    let cap = step_wb_cap();
+    let pos_delta = step_values().map_or(0, |(p, _, _)| start_pos - p as i32);
+    unsafe {
+        ffi::gb_dsv4_index_score_step(
+            q,
+            index_k,
+            w,
+            mask,
+            mask_stride,
+            score,
+            rows,
+            cap as i32,
+            n_heads,
+            dim,
+            scale,
+            start_pos,
+            ratio,
+            dtype,
+            force_scalar,
+            step,
+            pos_delta,
+            stream,
+        )
+    }
+}
+
+/// `gb_dsv4_candidate_blocks`, with the width and position read on the device when a block is installed.
+#[allow(clippy::too_many_arguments)]
+pub fn candidate_blocks_routed(
+    logits: *const f32,
+    bscore: *mut f32,
+    mask: *mut u8,
+    mask_stride: i32,
+    rows: i32,
+    width: i32,
+    start_pos: i32,
+    ratio: i32,
+    topk_blocks: i32,
+    block_size: i32,
+    stream: *mut core::ffi::c_void,
+) -> i32 {
+    let step = step_pos();
+    if step.is_null() {
+        return unsafe {
+            ffi::gb_dsv4_candidate_blocks(
+                logits,
+                bscore,
+                mask,
+                mask_stride,
+                rows,
+                width,
+                start_pos,
+                ratio,
+                topk_blocks,
+                block_size,
+                stream,
+            )
+        };
+    }
+    let cap = step_wb_cap();
+    unsafe {
+        ffi::gb_dsv4_candidate_blocks_step(
+            logits,
+            bscore,
+            mask,
+            mask_stride,
+            rows,
+            cap as i32,
+            start_pos,
+            ratio,
+            topk_blocks,
+            block_size,
+            step,
+            stream,
+        )
+    }
+}
+
+/// `gb_dsv4_topk_select`, with the length read on the device when a block is installed.
+#[allow(clippy::too_many_arguments)]
+pub fn topk_select_routed(
+    score: *const f32,
+    out: *mut i32,
+    rows: i32,
+    n_pos: i32,
+    topk: i32,
+    col_offset: i32,
+    val_offset: i32,
+    row_stride: i32,
+    ratio: i32,
+    stream: *mut core::ffi::c_void,
+) -> i32 {
+    let step = step_pos();
+    if step.is_null() {
+        return unsafe { ffi::gb_dsv4_topk_select(score, out, rows, n_pos, topk, col_offset, val_offset, row_stride, stream) };
+    }
+    unsafe {
+        ffi::gb_dsv4_topk_select_step(score, out, rows, n_pos, topk, col_offset, val_offset, row_stride, ratio, step, stream)
+    }
+}
+
+/// `gb_dsv4_window_and_cmp_idxs`, with the position read on the device when a block is installed.
+#[allow(clippy::too_many_arguments)]
+pub fn window_and_cmp_idxs_routed(
+    out: *mut i32,
+    rows: i32,
+    split: i32,
+    row_stride: i32,
+    win: i32,
+    start_pos: i32,
+    cmp_topk: i32,
+    ratio: i32,
+    stream: *mut core::ffi::c_void,
+) -> i32 {
+    let step = step_pos();
+    if step.is_null() {
+        return unsafe {
+            ffi::gb_dsv4_window_and_cmp_idxs(out, rows, split, row_stride, win, start_pos, cmp_topk, ratio, stream)
+        };
+    }
+    unsafe { ffi::gb_dsv4_window_and_cmp_idxs_step(out, rows, split, row_stride, win, start_pos, cmp_topk, ratio, step, stream) }
+}
+
+/// `gb_dsv4_q_rope_rot_f16`, with the position read on the device when a block is installed.
+#[allow(clippy::too_many_arguments)]
+pub fn q_rope_rot_f16_routed(
+    x: *mut core::ffi::c_void,
+    rows: i32,
+    stride: i32,
+    sub: i32,
+    cos: *const f32,
+    sin: *const f32,
+    table_stride: i32,
+    pos0: i32,
+    pos_step: i32,
+    do_rot: i32,
+    stream: *mut core::ffi::c_void,
+) -> i32 {
+    let step = step_pos();
+    if step.is_null() {
+        return unsafe {
+            ffi::gb_dsv4_q_rope_rot_f16(x, rows, stride, sub, cos, sin, table_stride, pos0, pos_step, do_rot, stream)
+        };
+    }
+    unsafe {
+        ffi::gb_dsv4_q_rope_rot_f16_step(x, rows, stride, sub, cos, sin, table_stride, pos0, pos_step, do_rot, step, stream)
+    }
+}
+
+/// `gb_dsv4_o_rot_rope_quant_f16`, with the position read on the device when a block is installed.
+#[allow(clippy::too_many_arguments)]
+pub fn o_rot_rope_quant_f16_routed(
+    x: *mut core::ffi::c_void,
+    rows: i32,
+    stride: i32,
+    sub: i32,
+    cos: *const f32,
+    sin: *const f32,
+    table_stride: i32,
+    pos0: i32,
+    pos_step: i32,
+    do_rot: i32,
+    stream: *mut core::ffi::c_void,
+) -> i32 {
+    let step = step_pos();
+    if step.is_null() {
+        return unsafe {
+            ffi::gb_dsv4_o_rot_rope_quant_f16(x, rows, stride, sub, cos, sin, table_stride, pos0, pos_step, do_rot, stream)
+        };
+    }
+    unsafe {
+        ffi::gb_dsv4_o_rot_rope_quant_f16_step(x, rows, stride, sub, cos, sin, table_stride, pos0, pos_step, do_rot, step, stream)
+    }
+}
+
+/// `gb_dsv4_kv_prepare`, with the position read on the device when a block is installed.
+#[allow(clippy::too_many_arguments)]
+pub fn kv_prepare_routed(
+    x: *mut core::ffi::c_void,
+    w: *const f32,
+    rows: i32,
+    width: i32,
+    rope_dim: i32,
+    rope_block: i32,
+    cos: *const f32,
+    sin: *const f32,
+    table_stride: i32,
+    pos0: i32,
+    pos_step: i32,
+    do_rot: i32,
+    eps: f32,
+    stream: *mut core::ffi::c_void,
+) -> i32 {
+    let step = step_pos();
+    if step.is_null() {
+        return unsafe {
+            ffi::gb_dsv4_kv_prepare(
+                x,
+                w,
+                rows,
+                width,
+                rope_dim,
+                rope_block,
+                cos,
+                sin,
+                table_stride,
+                pos0,
+                pos_step,
+                do_rot,
+                eps,
+                stream,
+            )
+        };
+    }
+    unsafe {
+        ffi::gb_dsv4_kv_prepare_step(
+            x,
+            w,
+            rows,
+            width,
+            rope_dim,
+            rope_block,
+            cos,
+            sin,
+            table_stride,
+            pos0,
+            pos_step,
+            do_rot,
+            eps,
+            step,
+            stream,
+        )
+    }
+}
+
 #[cfg(test)]
 mod prefill_fill_rows_tests {
     use super::*;
@@ -4530,6 +5764,46 @@ mod prefill_fill_rows_tests {
         assert_eq!(prefill_fill_rows(1000, 100, 2, 512, &cfg), 24, "a cut at 1,000: rows 1,000..=1,023");
         assert_eq!(prefill_fill_rows(0, 2048, 1, 512, &cfg), 512);
         assert_eq!(prefill_fill_rows(0, 2048, 0, 512, &cfg), 0, "no compressed half");
+    }
+
+    /// **One launch per chunk, not one per row.** A 16,139-token prefill in 1,024-row chunks with `need_cand` false (2,018
+    /// blocks <= the 2,048 the pack's `candidate_topk_blocks` allows) must cost one indexer launch per layer-chunk: the
+    /// mask buffer holds no rows on a non-source layer (its plane carries a mask COLUMN, `PLANE_ROWS` bytes) and capping a
+    /// null-mask call on it fired 45,393 one-row launches (`2,343 ms`) in the v1 prefill nsys.
+    #[test]
+    fn a_prefill_chunk_costs_one_indexer_launch_not_one_per_row() {
+        let prompt = 16_139usize;
+        let chunk_rows = 1024usize;
+        // the score plane's row capacity at a 1M context: score_rows * nc / n_pos
+        let score_cap = 1_039usize;
+        let plane_mask_rows = 0usize; // non-source layer: `candidates` is PLANE_ROWS bytes, stride is nc
+        for masks in [false, true] {
+            let mut launches = 0usize;
+            let mut start = 0usize;
+            while start < prompt {
+                let n = chunk_rows.min(prompt - start);
+                let cap = index_mask_cap(n, plane_mask_rows, masks);
+                let mut r0 = 0usize;
+                while r0 < n {
+                    let chunk = (n - r0).min(score_cap).min(cap);
+                    assert!(chunk > 0);
+                    launches += 1;
+                    r0 += chunk;
+                }
+                start += n;
+            }
+            let expected = prompt.div_ceil(chunk_rows); // one launch per chunk
+            if masks {
+                // a masking call is still capped at the buffer's rows: 1 row when the buffer holds none
+                assert_eq!(launches, prompt, "a masked call with an empty mask plane must stay at 1 row a launch");
+            } else {
+                assert_eq!(launches, expected, "a null-mask prefill must be one launch per chunk, got {launches}");
+            }
+        }
+        // and a masked call with the 128-row plane / 16-row staging keeps the 128 (or 16) row sub-chunks it always had
+        assert_eq!(index_mask_cap(2048, PLANE_ROWS, true), 128);
+        assert_eq!(index_mask_cap(2048, 16, true), 16);
+        assert_eq!(index_mask_cap(2048, 0, false), 2048);
     }
 }
 
@@ -4637,7 +5911,7 @@ mod scratch_layout_tests {
                     let (_, _, qo_b, oq_olora_b, offs, score_b, cand_off, _) = Dsv4Scratch::layout(cfg, rows, max_seq);
                     let hd = |n: usize| n * 2;
                     let nc = compress_slots_max(cfg, max_seq);
-                    let score_rows = if rows * nc <= 2048 * 8193 { rows } else { (2048 * 8193 / nc.max(1)).max(1).min(rows) };
+                    let score_rows = Dsv4Scratch::score_rows(cfg, rows, max_seq);
                     let q_bytes = hd(rows * cfg.n_heads * cfg.head_dim);
                     let h_bytes = hd(rows * cfg.head_dim);
                     let olora_bytes = ((rows * cfg.o_groups * cfg.o_lora * 2) + 15) & !15;
@@ -4716,5 +5990,19 @@ mod scratch_layout_tests {
             let off = Dsv4Scratch::bscore_off(&cfg, rows, max_seq);
             assert_eq!(off % 16, 0, "rows={rows} max_seq={max_seq} bscore_off={off}");
         }
+    }
+
+    /// At exact equality with the shared layout, `own_bytes` must charge `qr` + `kv` just like
+    /// `new_with_shared_block`, which only aliases the shared layout when the block is strictly larger.
+    #[test]
+    fn own_bytes_charges_qr_kv_at_exact_shared_block_equality() {
+        let cfg = Dsv4Config::v41();
+        let (rows, max_seq) = (128usize, 262_144usize);
+        let align4k = |n: usize| (n + 4095) & !4095;
+        let (qr_b, kv_b, qo_b, oq_olora_b, _, _, _, out_b) = Dsv4Scratch::layout(&cfg, rows, max_seq);
+        let total_shared = align4k(qo_b) + align4k(qr_b) + align4k(kv_b);
+        let compact_b = rows * (cfg.window + cfg.index_topk) * 4;
+        let own_total = align4k(oq_olora_b) + align4k(out_b) + align4k(compact_b);
+        assert_eq!(Dsv4Scratch::own_bytes(&cfg, rows, max_seq, total_shared), own_total + qr_b + kv_b);
     }
 }

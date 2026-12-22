@@ -1,0 +1,121 @@
+{
+  "packs": {
+    "draft": {
+      "files": {
+        "LICENSE": {
+          "sha256": "233865af62bb52d7674c43c1478f1744c9022aee9561085296fdfbc7d1b384ea",
+          "bytes": 11539
+        },
+        "config.json": {
+          "sha256": "b91d0f0990524033162b8318d95de11f7e0e0ce8fb0764d45efe79ed694c9a9f",
+          "bytes": 2494
+        },
+        "model.safetensors": {
+          "sha256": "8fff0aca677dc2cb09d6a1f66406a812f90ea7ae3379dcfc7976930d44b41072",
+          "bytes": 405383368
+        },
+        "model.safetensors.index.json": {
+          "sha256": "795af1b95702fcbe1e5bc7473df03cddf94789b56da788dc80047294d59623c0",
+          "bytes": 10821
+        },
+        "quantization_config.json": {
+          "sha256": "d86071e2fe568db867abf5fe4dde70fb5066bb66ee10568f5451c583d17c388a",
+          "bytes": 34515
+        },
+        "quantization_report.json": {
+          "sha256": "c1750edc4bea1181d9de1cd27c9b4263fa2bf7fc384b72969c08a33f2ec9c6f6",
+          "bytes": 20712
+        }
+      },
+      "fingerprint": "sha256:0df013cc8fadea27b818259747ca834ada6d6d7a1e721cea8673214c2c1d0a6f",
+      "license": "Apache-2.0 (LICENSE and model card of the pack repository; source draft RadixArk/Qwen4-35B-A3B-Dflash2, Apache-2.0 since its revision 162f0a55, weights from cb9d9b21)",
+      "repo": "r0b0tlab/Qwen4-35B-A3B-DFlash2-EXL3-4.00bpw",
+      "revision": "fad58cd4ad9a9d36df83f04cf2077ca9fad99bab"
+    },
+    "target": {
+      "files": {
+        "LICENSE": {
+          "sha256": "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a",
+          "bytes": 11544
+        },
+        "chat_template.jinja": {
+          "sha256": "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0",
+          "bytes": 11897
+        },
+        "config.json": {
+          "sha256": "3610cfb4ff0ef7b2a7f2c8a1c2e3b657c512dc17d728fb9b9144f97bad91c657",
+          "bytes": 4662
+        },
+        "generation_config.json": {
+          "sha256": "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc",
+          "bytes": 201
+        },
+        "merges.txt": {
+          "sha256": "c816d8f77053cf52c4e3f7eca130460b3f6cc72c1eac31bb0251db38a86a75dd",
+          "bytes": 3600846
+        },
+        "model-00001-of-00004.safetensors": {
+          "sha256": "36a803ca7188b20296b3ea03c6c97dd4034ccecd098f4a03ae91e5d260fbff4f",
+          "bytes": 8593192816
+        },
+        "model-00002-of-00004.safetensors": {
+          "sha256": "584c82e1207a683ffb6bdcb6f9966eecb4ae321d130fbc6b7a6104a14f879e89",
+          "bytes": 8594668780
+        },
+        "model-00003-of-00004.safetensors": {
+          "sha256": "87697e6da6288558ce9cdd1e3fcffd2e26dbf1f1bc8b93902b1b8f1c466ab514",
+          "bytes": 8595660356
+        },
+        "model-00004-of-00004.safetensors": {
+          "sha256": "0cc4211df4f219da560f717710f555b88d40f3049082cf89c748568259f24a6e",
+          "bytes": 3076623412
+        },
+        "model.safetensors.index.json": {
+          "sha256": "ae050407b99389cc6189a147328b0294d15fe3b58556508632753db574c60350",
+          "bytes": 13240979
+        },
+        "ngram_embedding.safetensors": {
+          "sha256": "c2bf63aee13c3648fa3f9ac252cc8e935a1b9268b8ca5e7a1fc39efed101d8fe",
+          "bytes": 20800491560
+        },
+        "ngram_rows.safetensors": {
+          "sha256": "b8a245f4c141c9193b2116535bf04ab2b80aa6dfeffa21e74ecf476588d65044",
+          "bytes": 40960943288
+        },
+        "preprocessor_config.json": {
+          "sha256": "87f21cf5bc2c54d3932ae6f9c1a7a7bae4fa08f622a78b92242ff291f1aaad3b",
+          "bytes": 476
+        },
+        "processor_config.json": {
+          "sha256": "7d9a7834fe6f1b1510142f99002d51cef1654761976925642f08997b4dc276af",
+          "bytes": 132
+        },
+        "rexl3-pack.json": {
+          "sha256": "f822ec6cc58dde3846db7ea9ba0f9bd01f07080cece25171ef978e58bab9f072",
+          "bytes": 58630
+        },
+        "tokenizer.json": {
+          "sha256": "6380dccb685138c8fe8a417af8fd3bc0692920f96550adca0ddafe3c8e84e8eb",
+          "bytes": 9122393
+        },
+        "tokenizer_config.json": {
+          "sha256": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15",
+          "bytes": 7334
+        },
+        "video_preprocessor_config.json": {
+          "sha256": "c84e9c5e79d3d05b7cdd19362a03d9b41cc1cc1af4c41b7ddabe399c1628a85a",
+          "bytes": 471
+        },
+        "vocab.json": {
+          "sha256": "af00aa80af1c7596b813f6f4123ffc70791aeafcf903f66dc5506cf8d93b7b42",
+          "bytes": 6970804
+        }
+      },
+      "fingerprint": "sha256:fed297a81456a060ce038076bba32a931678c1e05a87bb7eccafb5ebe4d9bf49",
+      "license": "Apache-2.0 (model card metadata of the pack repository; source model Qwen/Qwen4-35B-A3B @ c06f0c19)",
+      "repo": "r0b0tlab/Qwen4-35B-A3B-EXL3-5.89bpw-SAGE-REXL3",
+      "revision": "45369ceca7638c7ebb7e40c6642cb63e6ad2ad7d"
+    }
+  },
+  "schema": "rexl3.model-lock.v1"
+}

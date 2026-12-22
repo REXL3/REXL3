@@ -201,6 +201,7 @@ fn glm_exchange_shape_pair() {
     eprintln!("glm_exchange_shape rank {rank}: one-shot staging {} MiB", staging >> 20);
     {
         let mut b = ck(DevBuf::zeroed(4096 * 4), "alloc");
+        ck(gb_cuda::rt::device_sync(), "device sync"); // the clear lands before NCCL writes on the compute stream
         ck(comm.allreduce_sum_f32(&mut b, 0, 4096, &st), "connect ring");
         ck(comm.oneshot_sum_f32(&mut b, 0, 4096, &st), "connect one-shot");
         ck(st.sync(), "sync");
@@ -348,6 +349,8 @@ fn glm_exchange_shape_pair() {
                 for y in [&ring, &gath, sel] {
                     let y_d = ck(DevBuf::from_slice(y), "y");
                     let mut out_d = ck(DevBuf::zeroed(rows * d.hidden * 4), "out");
+                    // the legacy-stream uploads and clear land before the non-blocking compute stream reads them
+                    ck(gb_cuda::rt::device_sync(), "device sync");
                     ck(combine_pairs(&y_d, &pick_d, &wts_d, Some(&sh_d), &mut out_d, rows, &d, &st), "combine_pairs");
                     ck(st.sync(), "sync");
                     let o: Vec<f32> = ck(out_d.to_vec(), "out");

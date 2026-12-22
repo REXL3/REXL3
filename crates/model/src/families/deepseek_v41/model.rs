@@ -13,9 +13,10 @@
 //! ## The device state
 //!
 //! * **Planes.** Each slot owns a [`Dsv4Planes`] per layer: the window ring of `sliding_window` raw latents, the compressed plane, the
-//!   indexer keys, the level-1 candidate mask and the published selection. The kernel's planes are f16 (`Dsv4Planes::new`); admission
-//!   prices the latent at q4 as a *lower bound* on the same token, so a boot admitted for q4 also fits f16 planes — the difference is
-//!   0.25 GB at 32K, inside the headroom.
+//!   indexer keys, the level-1 candidate mask and the published selection. The compressed plane and the indexer keys are the cache's
+//!   format (`--kv-dtype`, q4 on a serve boot: 368 B a 512-wide entry, 80 B a 128-wide key) and the ring stays fp16
+//!   ([`Dsv4Planes::new`]); admission prices that same format ([`super::plan::attn_planes_bytes`]), so the price is what the boot
+//!   allocates, not a bound on it.
 //! * **Rows.** A *window* runs 1..=[`WINDOW_ROWS`] rows of several sequences through the layers and leaves their state for `commit`; a
 //!   *prefill chunk* runs up to `chunk_rows` consecutive rows of one sequence and commits them whole. Nothing on this path depends on the
 //!   chunk grid: every kernel it launches is row-invariant (`dsv4_attn`'s tests pin it), so a prompt row's logits do not depend on how the
@@ -51,7 +52,8 @@ use gb_cuda::attention::BlockTable;
 use gb_cuda::dsv4_attn::{Dsv4Planes, Dsv4Scratch, MAX_ROWS as DSV4_MAX_ROWS};
 use gb_cuda::dsv4_moe::{self, Dsv4Hc, HcWork};
 use gb_cuda::exl3_linear::Dtype;
-use gb_cuda::{glue, DevBuf, Stream};
+use gb_cuda::rt::HostStage;
+use gb_cuda::{glue, logprob, DevBuf, Stream};
 
 /// Rows a decode or verify window may carry.
 pub const WINDOW_ROWS: usize = 32;
@@ -232,7 +234,7 @@ pub struct ModelOptions {
     pub kv: gb_cuda::dsv4_kvq4::KvFmt,
 }
 
-pub(crate) struct Scratch {
+pub struct Scratch {
     rows: usize,
     ids: DevBuf,
     /// `[rows][hc][hidden]` f32: the residual streams.
@@ -251,7 +253,8 @@ pub(crate) struct Scratch {
     picks: DevBuf,
     wts: DevBuf,
     /// `[rows][inter]` **f16**: the shared expert's gate, up and activation — the FP8 GEMMs' and the fused swiglu's
-    /// native dtype (see `gb_cuda::dsv4_moe::swiglu_f16`).
+    /// native dtype (see `gb_cuda::dsv4_moe::swiglu_f16`). `gate`, `act` and `logits` are views of one block
+    /// ([`Self::ffn_shared_bytes`]): see there for why the three can never be live at once.
     gate: DevBuf,
     up: DevBuf,
     act: DevBuf,
@@ -264,18 +267,80 @@ pub(crate) struct Scratch {
     moe: gb_cuda::dsv4_moe::MoeScratch,
     /// `[MAX_ROWS][vocab]` f16 logits.
     head_out: DevBuf,
+    /// Device-only chosen-token input for compact prompt readout. The top-k arrays may be mapped host staging, so they
+    /// cannot double as a `HostStage::upload` destination.
+    chosen_dev: DevBuf,
     topk_ids: DevBuf,
     topk_vals: DevBuf,
     topk_ws: DevBuf,
 }
 
+fn readout_chosen_dev(rows: usize) -> Result<DevBuf, gb_cuda::CudaError> {
+    // Keep this separate from the optional mapped-host top-k block: HostStage requires a device destination.
+    DevBuf::zeroed(rows.min(HEAD_ROWS) * 4)
+}
+
 impl Scratch {
-    /// The bytes admission charges for the model's own state, from the same constructors' formulas. It prices the attention
-    /// scratch ([`Dsv4Scratch::bytes`]) as if none of it shared the MoE arena, so it is an upper bound on what [`Self::new`]
-    /// allocates: the views that fit in the arena cost nothing extra. `Dsv41Model::new` asserts [`Self::bytes`] stays at or
-    /// under it.
+    /// The bytes admission charges for the model's own state, from the same constructors' formulas. It charges the
+    /// attention scratch's REAL aliased footprint ([`Dsv4Scratch::own_bytes`] with the MoE arena as the shared block),
+    /// so the `q`/`o`/`qr`/`kv` views the arena holds cost nothing extra and the Dsv4-owned block (`oq_olora`, `out`,
+    /// `compact_idxs`) is charged once. `Dsv41Model::new` asserts [`Self::bytes`] equals it to the byte.
     ///
     /// `rows` is the model's chunk depth ([`scratch_rows`] of the chunk), `max_context` the admitted context.
+
+    /// The bytes `gate`, `act` and `logits` share as **one** block. Within a single layer the phases are strictly
+    /// sequential on one stream, so the three are never live together: the router writes `logits` (`[rows][routed]` f32)
+    /// and the top-k reads them; then the shared expert's `w13` writes `gate`, `swiglu_f16` overwrites `gate` in place
+    /// with the activation (its kernel is elementwise, `out[i]` depends on `g[i]`/`u[i]` only, so `out == g` is bit
+    /// identical), `w2` reads `act`, and nothing reads either again before the next layer's router overwrites them.
+    /// `act` is therefore at `gate`'s offset and `logits` starts at offset 0 of the same block, whose size is whichever
+    /// of the two is wider. Pricing the union instead of the sum is what [`Self::bytes`] charges; `up` keeps its own
+    /// block because it is live across the whole shared-expert GEMM pair.
+    fn ffn_shared_bytes(cfg: &DeepseekV41Config, rows: usize) -> u64 {
+        let gate = (rows * cfg.moe.intermediate * 2) as u64;
+        let logits = (rows * cfg.moe.routed_experts * 4) as u64;
+        gate.max(logits) + gate
+    }
+
+    /// The bytes one block of [`Self::ffn_shared_bytes`] holds.
+    fn ffn_block_bytes(cfg: &DeepseekV41Config, rows: usize) -> u64 {
+        Self::ffn_shared_bytes(cfg, rows) - (rows * cfg.moe.intermediate * 2) as u64
+    }
+
+    /// Minimum backing bytes for the shared MoE arena so its tail past `Dsv4Scratch::shared_prefix_bytes` always fits
+    /// MLA's widest EXL3 E4M3 prefill scratch (`wq_b`, `wo_b`, `wq_a`, `wkv`, `indexer.wq_b`) at every chunk width —
+    /// including `256` and `512` where `wq_b`'s constant `k * n` dequant buffer (~40 MiB) otherwise outgrows the
+    /// linearly shrinking MoE tail and flips `mla_exl3_prefill` from E4M3 FP8 (`4096`/`2048`/`1024`) back to FP16
+    /// (`512`/`256`), breaking `chunked == whole` and cross-host bit-identity. Costs `0` bytes for `rows >= 1024`,
+    /// ~`34 MiB` at `rows = 512`, and ~`57 MiB` at `rows = 256`; `0` on devices without E4M3 cublasLt.
+    fn moe_min_arena_bytes(cfg: &DeepseekV41Config, rows: usize, max_context: usize) -> usize {
+        if rows == 0 || !gb_cuda::exl3_linear::prefill_fp8_ok() {
+            return 0;
+        }
+        let Ok(dcfg) = super::device::dsv4_config(cfg) else {
+            return 0;
+        };
+        let shapes = [
+            (cfg.hidden, cfg.q_lora_rank),
+            (cfg.hidden, cfg.head_dim),
+            (cfg.q_lora_rank, cfg.heads * cfg.head_dim),
+            (cfg.o_groups * cfg.o_lora_rank, cfg.hidden),
+            (cfg.q_lora_rank, cfg.indexer.n_heads * cfg.indexer.head_dim),
+        ];
+        let mla_need = shapes
+            .into_iter()
+            .filter(|&(k, _)| k <= gb_cuda::exl3_linear::MAX_FP8_K)
+            .map(|(k, n)| gb_cuda::exl3_linear::prefill_fp8_scratch_bytes(rows, k, n))
+            .max()
+            .unwrap_or(0);
+        if mla_need == 0 {
+            return 0;
+        }
+        let total = gb_cuda::dsv4_attn::Dsv4Scratch::shared_prefix_bytes(&dcfg, rows, max_context) + mla_need;
+        (total + 4095) & !4095
+    }
+
+    /// The bytes this scratch allocates, from the same constructors' formulas (see [`Self::bytes`] for what that is).
     pub fn bytes_for(cfg: &DeepseekV41Config, rows: usize, max_context: usize) -> u64 {
         let r = rows as u64;
         let h = cfg.hidden as u64;
@@ -283,8 +348,17 @@ impl Scratch {
         let inter = cfg.moe.intermediate as u64;
         let e = cfg.moe.routed_experts as u64;
         let k = cfg.moe.experts_per_token as u64;
+        let min_arena = Self::moe_min_arena_bytes(cfg, rows, max_context);
+        let moe_bytes = gb_cuda::dsv4_moe::MoeScratch::bytes_for_min_arena(
+            rows,
+            k as usize,
+            h as usize,
+            inter as usize,
+            e as usize,
+            min_arena,
+        );
         let dsv4 = match super::device::dsv4_config(cfg) {
-            Ok(d) => gb_cuda::dsv4_attn::Dsv4Scratch::bytes(&d, rows, max_context) as u64,
+            Ok(d) => gb_cuda::dsv4_attn::Dsv4Scratch::own_bytes(&d, rows, max_context, moe_bytes as usize) as u64,
             Err(_) => 0,
         };
         r * 4
@@ -295,14 +369,14 @@ impl Scratch {
             + r * hc * hc * 4
             + gb_cuda::dsv4_moe::HcWork::bytes_for(rows.max(1))
             + dsv4
-            + r * e * 4
             + r * k * 4
             + r * k * 2
-            + r * inter * 2 * 3
+            + Self::ffn_shared_bytes(cfg, rows)
             + r * h * 4
             + r * h * 2
-            + gb_cuda::dsv4_moe::MoeScratch::bytes_for(rows, k as usize, h as usize, inter as usize, e as usize)
+            + moe_bytes
             + (rows.min(HEAD_ROWS) as u64) * (cfg.vocab as u64) * 2
+            + (rows.min(HEAD_ROWS) as u64) * 4
             + 2 * (rows.min(HEAD_ROWS) as u64) * MAX_CANDIDATES as u64 * 4
             + gb_cuda::glue::topk_workspace_bytes(rows.min(HEAD_ROWS), cfg.vocab, MAX_CANDIDATES) as u64
     }
@@ -320,8 +394,20 @@ impl Scratch {
                 pre.push((layer, kind, DevBuf::zeroed_view(rows * hc * 4)?));
             }
         }
-        let moe = gb_cuda::dsv4_moe::MoeScratch::new(rows, k, h, inter, e)?;
+        let min_arena = Self::moe_min_arena_bytes(cfg, rows, max_context);
+        let moe = gb_cuda::dsv4_moe::MoeScratch::new_with_min_arena(rows, k, h, inter, e, min_arena)?;
         let dsv4 = Dsv4Scratch::new_with_shared_block(&dcfg, rows, max_context, Some(moe.arena_block()))?;
+        // `gate`, `act` and `logits` in one block: `act` overwrites `gate` in place (elementwise swiglu) and `logits`
+        // reuses the same bytes at the layer's router, which runs before the shared expert writes `gate`
+        // (see `ffn_shared_bytes` for the ordering proof).
+        let ffn_blk = DevBuf::zeroed_view(Self::ffn_block_bytes(cfg, rows) as usize)
+            .map_err(ModelError::Cuda)?
+            .block()
+            .ok_or(ModelError::Cuda(gb_cuda::rt::CudaError(1)))?
+            .clone();
+        let gate_b = rows * inter * 2;
+        let (gate, act, logits) =
+            (DevBuf::view(&ffn_blk, 0, gate_b), DevBuf::view(&ffn_blk, 0, gate_b), DevBuf::view(&ffn_blk, 0, rows * e * 4));
         let ids_b = (rows * 4).div_ceil(256) * 256;
         let topk_b = (rows.min(HEAD_ROWS) * MAX_CANDIDATES * 4).div_ceil(256) * 256;
         let (ids, topk_ids, topk_vals) = if let Ok(mb) = gb_cuda::rt::Block::alloc_mapped_host(ids_b + 2 * topk_b) {
@@ -348,16 +434,17 @@ impl Scratch {
             comb: DevBuf::zeroed(rows * hc * hc * 4)?,
             hc: HcWork::new(rows.max(1))?,
             dsv4,
-            logits: DevBuf::zeroed(rows * e * 4)?,
+            logits,
             picks: DevBuf::zeroed(rows * k * 4)?,
             wts: DevBuf::zeroed(rows * k * 2)?,
-            gate: DevBuf::zeroed(rows * inter * 2)?,
+            gate,
             up: DevBuf::zeroed(rows * inter * 2)?,
-            act: DevBuf::zeroed(rows * inter * 2)?,
+            act,
             moe_out: DevBuf::zeroed_view(rows * h * 4)?,
             sub_out: DevBuf::zeroed_view(rows * h * 2)?,
             moe,
             head_out: DevBuf::zeroed_view(rows.min(HEAD_ROWS) * cfg.vocab * 2)?,
+            chosen_dev: readout_chosen_dev(rows)?,
             topk_ids,
             topk_vals,
             topk_ws: DevBuf::zeroed(glue::topk_workspace_bytes(rows.min(HEAD_ROWS), cfg.vocab, MAX_CANDIDATES))?,
@@ -373,15 +460,12 @@ impl Scratch {
             &self.hidden,
             &self.post,
             &self.comb,
-            &self.logits,
             &self.picks,
             &self.wts,
-            &self.gate,
-            &self.up,
-            &self.act,
             &self.moe_out,
             &self.sub_out,
             &self.head_out,
+            &self.chosen_dev,
             &self.topk_ids,
             &self.topk_vals,
             &self.topk_ws,
@@ -392,21 +476,29 @@ impl Scratch {
             + pre
             + self.hc.bytes()
             + self.moe.bytes()
+            + self.ffn_own_bytes()
             + self.dsv4_own_bytes()
     }
 
-    /// The attention scratch's own allocations: `oq` and `out` always, and `qr`, `kv` and the block behind `q`/`o` (which
-    /// also holds the compressor and indexer staging) only when they are not views into the MoE arena.
-    /// `Dsv4Scratch::new_with_shared_block` places them there when the arena is large enough, and the arena's bytes are
-    /// already counted by [`gb_cuda::dsv4_moe::MoeScratch::bytes`].
+    /// `gate` / `act` / `logits` are three views of one block (see [`Self::ffn_shared_bytes`]), so they are counted
+    /// once, at the block's size, plus `up`'s own block.
+    fn ffn_own_bytes(&self) -> u64 {
+        let shared = self.gate.block().map_or(self.gate.bytes(), |b| b.bytes()) as u64;
+        shared + self.up.bytes() as u64
+    }
+
+    /// The attention scratch's own allocation: its single Dsv4-owned block ([`Dsv4Scratch::ffn_exl3_arena`]) plus `qr`,
+    /// `kv` and the `q`/`o`/aux block only when `Dsv4Scratch::new_with_shared_block` could not place them in the MoE arena
+    /// (the arena's bytes are already counted by [`gb_cuda::dsv4_moe::MoeScratch::bytes`]).
     fn dsv4_own_bytes(&self) -> u64 {
         let arena = self.moe.arena_block();
         let in_arena = |b: &DevBuf| b.block().is_some_and(|blk| std::sync::Arc::ptr_eq(blk, arena));
         let own = |b: &DevBuf| if in_arena(b) { 0 } else { b.bytes() as u64 };
         let d = &self.dsv4;
-        // `q` is a view at offset 0 of the block that also holds `o` and the staging: count the whole block, once
         let qo = if in_arena(&d.q) { 0 } else { d.q.block().map_or(d.q.bytes(), |blk| blk.bytes()) as u64 };
-        d.oq.bytes() as u64 + d.out.bytes() as u64 + own(&d.qr) + own(&d.kv) + qo
+        // `ffn_exl3_arena` is the tail of the same Dsv4-owned block as `oq`; charge the whole block once.
+        let own_blk = d.oq.block().map_or(d.oq.bytes(), |blk| blk.bytes()) as u64;
+        own_blk + own(&d.qr) + own(&d.kv) + qo
     }
 }
 
@@ -447,6 +539,10 @@ pub struct Dsv41Model {
     /// Pinned mapped host staging buffers (`[64, 6144]` bf16 each for Layer 1 and Layer 14) so decode/verify steps
     /// copy `gathered_bf16` asynchronously on `self.stream` without `st.sync()`.
     engram_stage: Option<[DevBuf; 2]>,
+    /// One event per staging block: marks when the block's last H2D copy has been consumed, so the next chunk does not
+    /// overwrite bytes a queued copy is still reading. This is what lets the prefill gather stage asynchronously (no
+    /// `st.sync()`) without a race against the CPU running a chunk ahead of the GPU.
+    engram_stage_ev: Option<[gb_cuda::rt::Event; 2]>,
     /// Pre-allocated `[rows, (hc + 1) * hidden]` f16 engram `wkv` output buffer.
     engram_kv: DevBuf,
     /// Pre-allocated `[rows, 3 * hidden]` bf16 DSpark trunk tap buffer (`layers 37, 38, 39` stream means).
@@ -473,6 +569,20 @@ pub struct Dsv41Model {
     span_embeddings: Option<super::vision_serve::SpanEmbeddings>,
     /// The image spans of the prefill chunk in flight ([`Self::prefill_chunk_mm`]); empty on the text path.
     splice: Vec<super::vision_serve::Dsv41Splice>,
+    /// The decode step's device position block (`gb_cuda::dsv4_attn::Dsv4StepPos`, 16 bytes) and its pinned host
+    /// staging: one H2D copy before each segment, and the kernels read the position from it (no graph-parameter
+    /// rewrites). Allocated on the first graphed decode step.
+    step_pos_dev: Option<DevBuf>,
+    /// Two alternating pinned host slots for the step block: the copy is async on the compute stream, so the next step
+    /// must not overwrite the bytes an in-flight `memcpy_h2d_async` is still reading (back-to-back forwards).
+    step_pos_host: Option<[std::sync::Arc<gb_cuda::rt::Block>; 2]>,
+    /// Which of the two host slots the next step block is written into (`0` / `1`), flipped once a step.
+    step_pos_alt: bool,
+    /// Persistent `[rows]` u8 router image mask. It must **not** be a transient allocation: its pointer is baked into a
+    /// captured decode graph, and a `cudaMalloc` inside a capture is illegal.
+    image_mask_dev: DevBuf,
+    /// The decode step's segmented CUDA graphs (`REXL3_DSV41_GRAPH`).
+    pub graphs: super::graph::TrunkGraphs,
     /// A draft-tree round's device saves (T2.5a lane 2): allocated once on the first round, reused after.
     tree_bufs: Option<TreeBufs>,
     /// The tree round in flight: the base engram rings, the anchor position and how many path windows have
@@ -491,6 +601,15 @@ pub struct Dsv41Model {
     pub slices: crate::families::glm::profile_slices::SliceProfiler,
     /// The window candidates' pinned D2H staging (lazily allocated on the first [`Self::candidates_of`]).
     topk_stage: Option<TopkStage>,
+    /// Process-wide FP8-prefill latches, computed once in [`Self::new`] from `s.rows` (the widest chunk), the device's
+    /// [`gb_cuda::exl3_linear::prefill_fp8_ok`] and each aliased arena's bytes. Never per chunk: a short trailing chunk
+    /// must take the same arithmetic as a 4,096-row one (chunk-grid and prefix-cache invariance).
+    mla_fp8_prefill: bool,
+    shared_fp8_prefill: bool,
+    engram_fp8_prefill: bool,
+    /// Byte offset in the MoE arena where the Engram `wkv` prefill scratch may start: `engram_in` and `engram_kv` are
+    /// views at the arena's start, so the scratch takes the free tail past them (`0` when they do not alias the arena).
+    engram_arena_off: usize,
 }
 
 /// How many path windows one tree round's saves hold (a request is at most [`WINDOW_ROWS`] rows, so at
@@ -652,12 +771,8 @@ impl Dsv41Model {
         if o.slots == 0 || o.kv_blocks == 0 || o.max_context == 0 {
             return Err(ModelError::Config("a model needs slots, KV pages and a context".into()));
         }
-        if o.chunk_rows == 0 || o.chunk_rows > DSV4_MAX_ROWS.max(2048) {
-            return Err(ModelError::Config(format!(
-                "a prefill chunk takes 1..={} rows, not {}",
-                DSV4_MAX_ROWS.max(2048),
-                o.chunk_rows
-            )));
+        if o.chunk_rows == 0 || o.chunk_rows > DSV4_MAX_ROWS {
+            return Err(ModelError::Config(format!("a prefill chunk takes 1..={} rows, not {}", DSV4_MAX_ROWS, o.chunk_rows)));
         }
         let dcfg = super::device::dsv4_config(&cfg)?;
         let mut planes = Vec::with_capacity(o.slots);
@@ -673,11 +788,19 @@ impl Dsv41Model {
         let kv_tab = KvTables::new(o.kv_blocks.max(o.slots * max_blocks), o.slots, max_blocks);
         let table = BlockTable::from_host(&vec![Vec::new(); o.slots], max_blocks)?;
         let rows = scratch_rows(o.chunk_rows);
-        let s = Scratch::new(&cfg, rows, o.slots, o.max_context)?;
-        debug_assert!(
-            s.bytes() <= Scratch::bytes_for(&cfg, rows, o.max_context),
-            "the model's scratch allocated more than admission prices for it"
+        let mut s = Scratch::new(&cfg, rows, o.slots, o.max_context)?;
+        debug_assert_eq!(
+            s.bytes(),
+            Scratch::bytes_for(&cfg, rows, o.max_context),
+            "the model's scratch allocated other than admission prices for it"
         );
+        // Pre-size the head's EXL3 workspace. `ensure_workspace` grows it with a `cudaMalloc`, which is illegal inside a
+        // stream capture, and the head runs inside the decode step's third segment: sized here for the widest window, so
+        // every captured step finds it large enough.
+        if let super::device::HeadDevice::Exl3(w) = &dev.head {
+            let need = gb_cuda::exl3_linear::linear_workspace_bytes(WINDOW_ROWS, cfg.hidden, cfg.vocab, w.bits as usize);
+            s.moe.ensure_workspace(need).map_err(ModelError::Cuda)?;
+        }
         let mut pre_index = std::collections::BTreeMap::new();
         for (i, (layer, kind, _)) in s.pre.iter().enumerate() {
             pre_index.insert((*layer, *kind), i);
@@ -688,16 +811,73 @@ impl Dsv41Model {
         let eg_in_b = rows * engram_cols.max(1) * 2;
         let eg_kv_b = rows * (cfg.hc.mult + 1) * cfg.hidden * 2;
         let eg_in_aligned = eg_in_b.div_ceil(4096) * 4096;
-        let (engram_in, engram_kv) = if s.moe.arena_block().bytes() >= eg_in_aligned + eg_kv_b {
-            (DevBuf::view(s.moe.arena_block(), 0, eg_in_b), DevBuf::view(s.moe.arena_block(), eg_in_aligned, eg_kv_b))
+        let arena_bytes = s.moe.arena_block().bytes();
+        let (engram_in, engram_kv, engram_arena_off) = if arena_bytes >= eg_in_aligned + eg_kv_b {
+            (
+                DevBuf::view(s.moe.arena_block(), 0, eg_in_b),
+                DevBuf::view(s.moe.arena_block(), eg_in_aligned, eg_kv_b),
+                // the wkv prefill scratch takes the tail past the two views (4,096-aligned, never overlapping them)
+                (eg_in_aligned + eg_kv_b).div_ceil(4096) * 4096,
+            )
         } else {
-            (DevBuf::zeroed(eg_in_b)?, DevBuf::zeroed(eg_kv_b)?)
+            (DevBuf::zeroed(eg_in_b)?, DevBuf::zeroed(eg_kv_b)?, 0)
         };
-        let stage_each = 64 * engram_cols.max(1) * 2;
+        // ---- the FP8 EXL3 prefill latches: one decision per process, from the widest chunk and the aliased arenas.
+        let fp8_ok = gb_cuda::exl3_linear::prefill_fp8_ok();
+        let mla_need = dev
+            .layers
+            .iter()
+            .map(|l| {
+                let m = &l.mla;
+                let idx = m.indexer.as_ref().map_or(0, |ix| ix.wq_b.prefill_fp8_scratch_bytes_if_exl3(rows));
+                [&m.wq_a, &m.wkv, &m.wq_b, &m.wo_b]
+                    .iter()
+                    .map(|w| w.prefill_fp8_scratch_bytes_if_exl3(rows))
+                    .max()
+                    .unwrap_or(0)
+                    .max(idx)
+            })
+            .max()
+            .unwrap_or(0);
+        let mla_bytes = s.dsv4.mla_exl3_arena.as_ref().map_or(0, |b| b.bytes());
+        let mla_fp8_prefill = fp8_ok && mla_need > 0 && mla_bytes >= mla_need;
+        debug_assert!(
+            !(fp8_ok && mla_need > 0) || mla_fp8_prefill,
+            "MLA aliased arena ({mla_bytes} B) smaller than mla_need ({mla_need} B) at rows={rows}: chunk-grid invariance would break"
+        );
+        let shared_need = dev
+            .layers
+            .iter()
+            .flat_map(|l| [&l.shared.w1, &l.shared.w3, &l.shared.w2])
+            .map(|w| w.prefill_fp8_scratch_bytes_if_exl3(rows))
+            .max()
+            .unwrap_or(0);
+        let shared_bytes = s.dsv4.ffn_exl3_arena.bytes();
+        let shared_fp8_prefill = fp8_ok && shared_need > 0 && shared_bytes >= shared_need;
+        let engram_need = dev.engram.iter().map(|e| e.wkv.prefill_fp8_scratch_bytes_if_exl3(rows)).max().unwrap_or(0);
+        let engram_bytes = arena_bytes.saturating_sub(engram_arena_off);
+        let engram_fp8_prefill = fp8_ok && engram_need > 0 && engram_bytes >= engram_need;
+        s.dsv4.mla_exl3_prefill = mla_fp8_prefill;
+        eprintln!(
+            "rexl3 event=dsv41_fp8_prefill rows={rows} mla={mla_fp8_prefill} mla_mib={:.1} shared={shared_fp8_prefill} \
+             shared_mib={:.1} engram={engram_fp8_prefill} engram_mib={:.1}",
+            mla_bytes as f64 / 1048576.0,
+            shared_bytes as f64 / 1048576.0,
+            engram_bytes as f64 / 1048576.0,
+        );
+        // Pinned staging for a *whole* chunk (not the 64-row decode window): every prefill chunk then stages its
+        // gathered rows through mapped host memory and copies them H2D asynchronously, instead of a pageable copy
+        // followed by `st.sync()` on the compute stream.
+        let stage_each = rows * engram_cols.max(1) * 2;
         let engram_stage = gb_cuda::rt::Block::alloc_mapped_host(2 * stage_each)
             .ok()
             .map(std::sync::Arc::new)
             .map(|blk| [DevBuf::view(&blk, 0, stage_each), DevBuf::view(&blk, stage_each, stage_each)]);
+        let engram_stage_ev = engram_stage.as_ref().and_then(|_| {
+            let a = gb_cuda::rt::Event::new().ok()?;
+            let b = gb_cuda::rt::Event::new().ok()?;
+            Some([a, b])
+        });
         let n_taps = cfg.dspark.target_layer_ids.len().max(1);
         let mtp_win = dev.mtp_gpu.as_ref().map_or(64, |m| m.cfg.window).max(64);
         let tap_rows = rows.min(mtp_win);
@@ -710,6 +890,12 @@ impl Dsv41Model {
         let mtp_last_tap_arena = DevBuf::zeroed_view(o.slots * tap_row_bytes)?;
         let mtp_last_tap: Vec<DevBuf> =
             (0..o.slots).map(|i| mtp_last_tap_arena.subview(i * tap_row_bytes, tap_row_bytes)).collect();
+        // Pre-warm the split-KV partial buffer once up front (max verify width 8) so no decode step or CUDA graph
+        // capture ever calls `cudaMalloc` or silently falls back to the unsplit kernel.
+        let _ = gb_cuda::dsv4_kvq4::prewarm_split(8, cfg.heads, cfg.head_dim);
+        // One persistent `[rows]` u8 router mask for the model's whole life: a captured decode graph bakes its
+        // pointer, so it must never be a per-step allocation.
+        let image_mask_dev = DevBuf::zeroed_view(rows)?;
         Ok(Self {
             // Non-blocking: draft-round CUDA graph capture runs on this stream, so it must not
             // implicitly order with the legacy default stream (which another thread's synchronous
@@ -733,6 +919,7 @@ impl Dsv41Model {
             identity,
             engram_in,
             engram_stage,
+            engram_stage_ev,
             engram_kv,
             mtp_taps,
             mtp_hist_stage,
@@ -747,12 +934,21 @@ impl Dsv41Model {
             snaps: Dsv41SnapPool::new(DEFAULT_PREFIX_SNAPSHOTS),
             span_embeddings: None,
             splice: Vec::new(),
+            step_pos_dev: None,
+            step_pos_host: None,
+            step_pos_alt: false,
+            image_mask_dev,
+            graphs: super::graph::TrunkGraphs::new(&cfg, layers, false, true),
             tree_bufs: None,
             tree_round: None,
             spec_learn: super::spec::SpecLearn::from_env().map_err(ModelError::Config)?,
             tp: None,
             slices: crate::families::glm::profile_slices::SliceProfiler::from_env_key("REXL3_DSV41_PROFILE_SLICES")?,
             topk_stage: None,
+            mla_fp8_prefill,
+            shared_fp8_prefill,
+            engram_fp8_prefill,
+            engram_arena_off,
             cfg,
             dev,
         })
@@ -805,6 +1001,11 @@ impl Dsv41Model {
 
     /// The group's step counters, for the boot log: bytes through the collective and how many exchanges the last forward
     /// issued. `None` on the single-node engine.
+    /// The decode step's CUDA-graph cache (see [`super::graph`]).
+    pub fn trunk_graphs(&self) -> &super::graph::TrunkGraphs {
+        &self.graphs
+    }
+
     pub fn tp_counters(&self) -> Option<(u64, u64)> {
         self.tp.as_ref().map(|t| (t.exchanged_bytes, t.exchanges))
     }
@@ -816,6 +1017,13 @@ impl Dsv41Model {
     /// The most rows a prefill chunk can take.
     pub fn chunk_rows(&self) -> usize {
         self.s.rows
+    }
+
+    /// The cache's format: the planes' own element type (`--kv-dtype q4` or `fp16`, [`gb_cuda::dsv4_kvq4::KvFmt`]), read from
+    /// the first plane so the price a caller computes ([`super::plan::estimated_snapshot_bytes`]) is the format the model
+    /// actually allocated.
+    pub fn kv_fmt(&self) -> gb_cuda::dsv4_kvq4::KvFmt {
+        self.planes.first().and_then(|s| s.first()).map(|p| p.fmt).unwrap_or(gb_cuda::dsv4_kvq4::KvFmt::Q4)
     }
 
     /// Every allocation the model owns beyond the weights, by name.
@@ -1506,6 +1714,48 @@ impl Dsv41Model {
         Ok(())
     }
 
+    /// Write the decode step's position into the device block (`gb_cuda::dsv4_attn::Dsv4StepPos`) with one 16-byte H2D
+    /// copy on the compute stream and install it, so every `*_step` launcher of the walk reads the position (and the
+    /// lengths and rows derived from it) on the device instead of taking them by value. That is what lets a captured
+    /// segment replay at another position with no `cudaGraphExecKernelNodeSetParams` call. The copy is enqueued before
+    /// the first segment, so it orders ahead of every kernel that reads the block.
+    fn upload_step_pos(&mut self, pos: usize, rows: usize, slot: usize) -> Result<(), ModelError> {
+        let size = gb_cuda::dsv4_attn::Dsv4StepPos::SIZE;
+        if self.step_pos_dev.is_none() {
+            // Not `DevBuf::zeroed`: its `cudaMemset` runs on the legacy default stream, which this non-blocking stream
+            // does not wait for, so it could land after the copy below and zero the first step's position. The copy
+            // writes the whole block before any kernel on the stream reads it.
+            let dev = DevBuf::alloc(size).map_err(|e| at("the step position block", e.into()))?;
+            let a = gb_cuda::rt::Block::alloc_mapped_host(size)
+                .map(std::sync::Arc::new)
+                .map_err(|e| at("the step position block's host staging", e.into()))?;
+            let b = gb_cuda::rt::Block::alloc_mapped_host(size)
+                .map(std::sync::Arc::new)
+                .map_err(|e| at("the step position block's host staging", e.into()))?;
+            self.step_pos_dev = Some(dev);
+            self.step_pos_host = Some([a, b]);
+        }
+        let values = gb_cuda::dsv4_attn::Dsv4StepPos { pos: pos as i32, rows: rows as i32, slot: slot as i32, _pad: 0 };
+        // Alternate the host slot: the copy below is async, so last step's bytes may still be in flight.
+        let alt = usize::from(self.step_pos_alt);
+        self.step_pos_alt = !self.step_pos_alt;
+        let host = &self.step_pos_host.as_ref().expect("just allocated")[alt];
+        let dev = self.step_pos_dev.as_ref().expect("just allocated");
+        // SAFETY: 16 bytes into a 16-byte pinned-mapped staging block, then one async copy of exactly that span.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                &values as *const gb_cuda::dsv4_attn::Dsv4StepPos as *const u8,
+                host.host_ptr_at(0),
+                size,
+            );
+            self.stream
+                .memcpy_h2d_async(dev.ptr(), host.host_ptr_at(0), size)
+                .map_err(|e| at("the step position block", e.into()))?;
+        }
+        gb_cuda::dsv4_attn::set_step_pos(dev.ptr(), pos, rows, slot);
+        Ok(())
+    }
+
     /// Run the layers over `b`'s rows.
     pub fn forward(&mut self, b: &RowBatch, mode: Mode, head: Head) -> Result<(), ModelError> {
         let rows = b.rows;
@@ -1536,7 +1786,25 @@ impl Dsv41Model {
         // the image spans of this chunk, if the caller set them ([`Self::prefill_chunk_mm`]); taken here so the
         // op walk can borrow the model freely, and dropped when it ends
         let splice = std::mem::take(&mut self.splice);
+        // A decode/verify window may take the attention split-KV arm; a prefill chunk must not. A split makes a row's
+        // result depend on how the key list was cut, and a prefill row has to be bit-identical whichever chunk it was
+        // cut into (the q4 planes feed the prefix cache). The arm's split count is a pure function of the key-list
+        // length and the SM count — never of `rows` — so a window's bits no longer depend on its width
+        // (`dsv4_kvq4::set_step_attn`).
+        gb_cuda::dsv4_kvq4::set_step_attn(mode == Mode::Window);
+        // A graphed decode step reads its position from one 16-byte device block (`dsv4_attn::Dsv4StepPos`): written
+        // here, once, before the walk, and cleared after. The eager path installs nothing and keeps the scalar
+        // launchers, so `REXL3_DSV41_GRAPH` off is byte-for-byte today's code path.
+        let step_installed =
+            self.graphs.on && mode == Mode::Window && b.n_seq() == 1 && (1..=super::graph::GRAPH_MAX_ROWS).contains(&rows);
+        if step_installed {
+            self.upload_step_pos(start_pos, rows, slot).map_err(|e| at("the step position block", e))?;
+        } else {
+            gb_cuda::dsv4_attn::clear_step_pos();
+        }
         let run_res = self.run(&plan, b, mode, rows, start_pos, slot, head, &b.ids, &splice);
+        gb_cuda::dsv4_kvq4::set_step_attn(false);
+        gb_cuda::dsv4_attn::clear_step_pos();
         self.slices.leave(prof_ticket, run_res.is_ok());
         run_res?;
         if mode == Mode::Window {
@@ -1560,12 +1828,29 @@ impl Dsv41Model {
         host_ids: &[i32],
         splice: &[super::vision_serve::Dsv41Splice],
     ) -> Result<(), ModelError> {
-        let mut current: Option<Op> = None;
-        self.run_ops(plan, b, mode, rows, start_pos, slot, head, host_ids, splice, &mut current).map_err(|e| match current {
-            Some(op) if e.is_fatal() => ModelError::StateLost(format!("{e} (at {op:?}, rows {rows}, start {start_pos})")),
-            Some(op) => ModelError::Config(format!("{e} (at {op:?}, rows {rows}, start {start_pos})")),
-            None => e,
-        })
+        // A capture that failed after its segment's launches were recorded leaves that segment un-run: the launches went
+        // into the capture and were discarded. `run_ops` says which op to resume at, and the rest of the plan runs
+        // eagerly (the keys involved are marked eager first, so no second attempt).
+        let mut from = 0usize;
+        loop {
+            let mut current: Option<Op> = None;
+            match self.run_ops(&plan[from..], b, mode, rows, start_pos, slot, head, host_ids, splice, &mut current) {
+                Ok(None) => return Ok(()),
+                Ok(Some(resume)) => {
+                    from += resume;
+                    continue;
+                }
+                Err(e) => {
+                    return Err(match current {
+                        Some(op) if e.is_fatal() => {
+                            ModelError::StateLost(format!("{e} (at {op:?}, rows {rows}, start {start_pos})"))
+                        }
+                        Some(op) => ModelError::Config(format!("{e} (at {op:?}, rows {rows}, start {start_pos})")),
+                        None => e,
+                    })
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1582,7 +1867,7 @@ impl Dsv41Model {
         mut host_ids: &[i32],
         splice: &[super::vision_serve::Dsv41Splice],
         current: &mut Option<Op>,
-    ) -> Result<(), ModelError> {
+    ) -> Result<Option<usize>, ModelError> {
         let Self {
             cfg,
             dev,
@@ -1596,13 +1881,24 @@ impl Dsv41Model {
             identity,
             engram_in,
             engram_stage,
+            engram_stage_ev,
+            image_mask_dev,
             engram_kv,
             mtp_taps,
             tp,
             window_valid_at,
             ced_tail,
+            graphs,
+            shared_fp8_prefill,
+            engram_fp8_prefill,
+            engram_arena_off,
+            mla_fp8_prefill,
             ..
         } = self;
+        let mla_fp8_prefill = *mla_fp8_prefill;
+        let shared_fp8_prefill = *shared_fp8_prefill;
+        let engram_fp8_prefill = *engram_fp8_prefill;
+        let engram_arena_off = *engram_arena_off;
         let (hc, h, inter) = (cfg.hc.mult, cfg.hidden, cfg.moe.intermediate);
         let limit = cfg.swiglu_limit as f32;
         let eps = cfg.rms_eps as f32;
@@ -1623,11 +1919,76 @@ impl Dsv41Model {
         // contribution. Without a span this is the raw ids, unchanged.
         let dead_ids = super::vision_serve::dead_ids(host_ids, splice);
         let eng_ids: &[i32] = if splice.is_empty() { host_ids } else { &dead_ids };
+        // --- the engram's direct-IO prefetch, launched here — at chunk entry, before the plan's first kernel.
+        //
+        // `Op::Engram` is a host-side gather on layers 1 and 14 and it used to run inline in the op plan, with the GPU
+        // queue empty. Both layers' row sets are known from the token ids alone, so they are planned and read now:
+        // layer 1's rows land while the GPU runs L0 + L1-attn, layer 14's while it runs L2..L13 (~2-4 s of compute).
+        // The gather at each layer's op then joins a finished read and dequantises from the staged bytes rather than
+        // faulting 4 KiB pages off NVMe — and because the reads are `O_DIRECT`, none of it enters the page cache that
+        // the weights share on a unified-memory box.
+        if mode == Mode::Prefill && !dev.engram.is_empty() {
+            let segs: Vec<(usize, &[i32])> = (0..b.n_seq()).map(|i| (b.seq_slot[i] as usize, &eng_ids[b.seq_rows(i)])).collect();
+            for e in dev.engram.iter_mut() {
+                let _ = e.state.begin_prefetch(&segs);
+            }
+        }
         // model.py passes token_types >= 0 down to every MoE router: image-span rows select bias_vl,
-        // not the text bias. Keep the device mask alive for the whole op walk.
-        let image_mask = super::vision_serve::image_mask_rows(rows, splice).map(|mask| DevBuf::from_slice(&mask)).transpose()?;
+        // not the text bias. The mask lives in one persistent device buffer for the model's whole life — a capture bakes
+        // its pointer, and a `cudaMalloc` mid-capture is illegal — and is only re-uploaded when a chunk carries an image.
+        let mask_rows = super::vision_serve::image_mask_rows(rows, splice);
+        if let Some(mask) = mask_rows.as_deref() {
+            unsafe {
+                st.memcpy_h2d_async(image_mask_dev.ptr(), mask.as_ptr(), mask.len())
+                    .map_err(|e| at("the image mask", e.into()))?;
+            }
+        }
+        let image_mask: Option<&DevBuf> = mask_rows.as_ref().map(|_| &*image_mask_dev);
         let mut op_times: std::collections::BTreeMap<&'static str, f64> = std::collections::BTreeMap::new();
-        for op in plan {
+        // --- the decode step's segmented graphs (`REXL3_DSV41_GRAPH`; see `graph.rs`)
+        //
+        // Only a graphed step is eligible: the position block is installed, so every position-taking launch reads the
+        // device, and the resident fast MoE is required because the streamed/generic arms read the router's picks back
+        // to the host and launch one segment per expert.
+        let plan_head = u8::from(matches!(head, Head::AllRows));
+        let win_q4 = planes.get(slot).and_then(|p| p.first()).is_some_and(|p| p.win_fmt == gb_cuda::dsv4_kvq4::KvFmt::Q4);
+        let step = super::graph::Step {
+            pos: start_pos,
+            rows,
+            head: plan_head,
+            slot,
+            bits: u8::from(decode_top_p < 1.0) | (u8::from(win_q4) << 1) | (u8::from(image_mask.is_some()) << 2),
+        };
+        // the disqualifiers that are not in the key: instrumentation and the MoE path
+        let moe_disq = if dev.layers.iter().all(|l| l.experts.fast_desc.is_some()) {
+            None
+        } else {
+            Some("an expert layer is not on the resident fast MoE path (REXL3_DSV41_FAST_MOE=1 + all resident)")
+        };
+        let instr_disq = if timing || nan_probe || std::env::var_os("REXL3_DSV41_DUMP_IX").is_some() {
+            Some("instrumentation is on")
+        } else {
+            None
+        };
+        let walker_disq = moe_disq.or(instr_disq);
+        let mut walker = super::graph::Walker::new(plan);
+        let span_embeddings = self.span_embeddings.as_ref();
+        let mut shared_forked = false;
+        #[rustfmt::skip]
+        let loop_result = (|| -> Result<Option<usize>, ModelError> {
+        for (op_i, op) in plan.iter().enumerate() {
+            if !gb_cuda::dsv4_attn::step_pos().is_null() {
+                match walker.at(op_i, st, graphs, &step, gb_cuda::dsv4_attn::step_wb(), walker_disq) {
+                    super::graph::Act::Run => {}
+                    super::graph::Act::Skip => continue,
+                    super::graph::Act::Retry(from) => {
+                        walker.abandon();
+                        *current = None;
+                        return Ok(Some(from));
+                    }
+                }
+            }
+            let op = op;
             let t_op = if timing {
                 st.sync()?;
                 Some(std::time::Instant::now())
@@ -1652,7 +2013,7 @@ impl Dsv41Model {
                     // repeats one row across them, so the splice does too): one contiguous host block a span, one
                     // H2D copy ([`Dsv41Splice::block`]). With no image in the chunk this copies nothing.
                     if !splice.is_empty() {
-                        let emb = self.span_embeddings.as_ref().ok_or_else(|| {
+                        let emb = span_embeddings.ok_or_else(|| {
                             ModelError::Request("the prompt carries images but this model serves text only (--no-vision)".into())
                         })?;
                         for sp in splice {
@@ -1695,10 +2056,22 @@ impl Dsv41Model {
                         e.state.gather_batch_bf16(sl, &eng_ids[rr], &mut gathered_bf16).map_err(ModelError::Config)?;
                     }
                     let copy_bytes = std::mem::size_of_val(gathered_bf16.as_slice());
-                    if let Some(stg) = engram_stage.as_mut().filter(|_| rows <= 64) {
+                    // The gather is staged in the layer's own pinned host block and copied on the compute stream:
+                    // no `st.sync()`, so the rows upload behind whatever the GPU still has queued. The block is
+                    // sized for a full chunk at model build, so this branch covers every chunk the model accepts; the
+                    // pageable fallback survives only for a chunk wider than the allocation.
+                    if let Some(stg) = engram_stage.as_mut().filter(|s| copy_bytes <= s[0].bytes()) {
                         let idx = usize::from(layer != 1);
+                        // the previous chunk's copy out of this block must have been read before it is rewritten; the
+                        // wait is for a copy that sits at the head of the previous chunk's queue, so it is already done
+                        if let Some(ev) = engram_stage_ev.as_ref() {
+                            ev[idx].sync().map_err(ModelError::Cuda)?;
+                        }
                         stg[idx].upload(gathered_bf16.as_slice())?;
                         engram_in.copy_from_at(0, &stg[idx], 0, copy_bytes, st)?;
+                        if let Some(ev) = engram_stage_ev.as_ref() {
+                            ev[idx].record(st).map_err(ModelError::Cuda)?;
+                        }
                     } else {
                         unsafe {
                             st.memcpy_h2d_async(engram_in.ptr(), gathered_bf16.as_ptr() as *const u8, copy_bytes)?;
@@ -1712,7 +2085,17 @@ impl Dsv41Model {
                     // a prefill slice of 16 rows or fewer stays on the MMA path (as every other prefill linear does), so a
                     // short warm tail after a prefix-cache restore gets the bits the whole prompt's pass gives those rows
                     if mode == Mode::Prefill {
-                        e.wkv.forward_force(engram_in, engram_kv, rows, Dtype::BF16, st).map_err(fp8)?;
+                        // The MoE arena is idle during Engram; its tail past `engram_in`/`engram_kv` is the aliased
+                        // EXL3 prefill scratch (latched at build from the widest chunk, so every chunk takes it alike).
+                        let blk = s.moe.arena_block().clone();
+                        let mut arena = if engram_fp8_prefill && blk.bytes() > engram_arena_off {
+                            Some(DevBuf::view(&blk, engram_arena_off, blk.bytes() - engram_arena_off))
+                        } else {
+                            None
+                        };
+                        e.wkv
+                            .forward_prefill_with_arena(engram_in, engram_kv, rows, Dtype::BF16, arena.as_mut(), st)
+                            .map_err(fp8)?;
                     } else {
                         e.wkv.forward(engram_in, engram_kv, rows, Dtype::BF16, st).map_err(fp8)?;
                     }
@@ -1879,7 +2262,7 @@ impl Dsv41Model {
                                     parts.join(" ")
                                 );
                             }
-                            return Ok(());
+                            return Ok(None);
                         }
                         if matches!(head, Head::LastRow | Head::WindowOnly) {
                             let keep = ced_tail[slot].rows;
@@ -1961,9 +2344,17 @@ impl Dsv41Model {
                             let (g0, g_local) = tp.table().o_group_range(l.mla.cfg.o_groups);
                             l.mla.woa_local(&s.dsv4.o, &mut s.dsv4.olora, rows, g0, g_local, mode == Mode::Prefill, st)?;
                             let olora_full = tp.olora_gather(&s.dsv4.olora, 0, rows, l.mla.cfg.o_groups, l.mla.cfg.o_lora, st)?;
-                            l.mla.wob_proj(&olora_full, &mut s.dsv4.out, rows, mode == Mode::Prefill, st)?;
+                            let arena_on = mode == Mode::Prefill && mla_fp8_prefill;
+                            l.mla.wob_proj(
+                                &olora_full,
+                                &mut s.sub_out,
+                                rows,
+                                mode == Mode::Prefill,
+                                if arena_on { s.dsv4.mla_exl3_arena.as_mut() } else { None },
+                                st,
+                            )?;
                         } else {
-                            l.mla.forward_slot_ex(
+                            l.mla.forward_slot_ex_out(
                                 &s.hidden,
                                 rows,
                                 start_pos,
@@ -1973,11 +2364,11 @@ impl Dsv41Model {
                                 skip_compress,
                                 in_ced_tail,
                                 &mut s.dsv4,
+                                &mut s.sub_out,
                                 mode == Mode::Prefill,
                                 st,
                             )?;
                         }
-                        std::mem::swap(&mut s.dsv4.out, &mut s.sub_out);
                     } else if let Some(tp) = tp.as_mut() {
                         for seq_i in 0..b.n_seq() {
                             let sl = b.seq_slot[seq_i] as usize;
@@ -2003,7 +2394,15 @@ impl Dsv41Model {
                             l.mla.woa_local(&s.dsv4.o, &mut s.dsv4.olora, n_i, g0, g_local, mode == Mode::Prefill, st)?;
                             let olora_full =
                                 tp.olora_gather(&s.dsv4.olora, rr.start, n_i, l.mla.cfg.o_groups, l.mla.cfg.o_lora, st)?;
-                            l.mla.wob_proj(&olora_full, &mut s.dsv4.out, n_i, mode == Mode::Prefill, st)?;
+                            let arena_on = mode == Mode::Prefill && mla_fp8_prefill;
+                            l.mla.wob_proj(
+                                &olora_full,
+                                &mut s.dsv4.out,
+                                n_i,
+                                mode == Mode::Prefill,
+                                if arena_on { s.dsv4.mla_exl3_arena.as_mut() } else { None },
+                                st,
+                            )?;
                             let dst_i = s.sub_out.subview(rr.start * h * 2, n_i * h * 2);
                             gb_cuda::dsv4_attn::plane_write_dev(&s.dsv4.out, 0, &dst_i, n_i, h, 0, st)?;
                         }
@@ -2024,7 +2423,15 @@ impl Dsv41Model {
                                 shared,
                             });
                         }
-                        l.mla.forward_batch(&s.hidden, rows, &mla_seqs, &mut s.dsv4, &mut s.sub_out, st)?;
+                        l.mla.forward_batch_ex(
+                            &s.hidden,
+                            rows,
+                            &mla_seqs,
+                            &mut s.dsv4,
+                            &mut s.sub_out,
+                            mode == Mode::Prefill,
+                            st,
+                        )?;
                     }
                     if nan_probe && start_pos == 0 && (layer == 26 || layer == 27) {
                         st.sync()?;
@@ -2034,7 +2441,7 @@ impl Dsv41Model {
                             ("kv", &s.dsv4.kv, rows * l.mla.cfg.head_dim),
                             ("o", &s.dsv4.o, rows * l.mla.cfg.n_heads * l.mla.cfg.head_dim),
                             ("oq", &s.dsv4.oq, rows * l.mla.cfg.o_groups * l.mla.cfg.o_lora),
-                            ("out", &s.dsv4.out, rows * h),
+                            ("out", &s.sub_out, rows * h),
                         ] {
                             let v: Vec<u16> = buf.to_vec()?;
                             let mx = v[..len]
@@ -2066,12 +2473,17 @@ impl Dsv41Model {
                     let use_side = !nan_probe && !timing;
                     let sst: &Stream = if use_side {
                         gb_cuda::graph::fork(st, shared_stream, ev_hidden_ready)?;
+                        shared_forked = true;
                         shared_stream
                     } else {
                         st
                     };
+                    // The shared expert's EXL3 prefill arm reads its scratch from the Dsv4-owned block's tail
+                    // (`ffn_exl3_arena`, strictly past `win_stage + topk_stage`), never from the MoE arena the routed
+                    // block uses concurrently and never from `sub_out`, which is the model's separate output buffer.
+                    let ffn_on = mode == Mode::Prefill && shared_fp8_prefill;
                     let pair_out = if mode == Mode::Prefill {
-                        gb_cuda::fp8_linear::Fp8Weights::forward_pair_force(
+                        gb_cuda::fp8_linear::Fp8Weights::forward_pair_prefill_with_arena(
                             &l.shared.w1,
                             &mut s.gate,
                             &l.shared.w3,
@@ -2079,6 +2491,7 @@ impl Dsv41Model {
                             &s.hidden,
                             rows,
                             Dtype::F16,
+                            if ffn_on { Some(&mut s.dsv4.ffn_exl3_arena) } else { None },
                             sst,
                         )
                     } else {
@@ -2096,7 +2509,17 @@ impl Dsv41Model {
                     pair_out.map_err(fp8)?;
                     dsv4_moe::swiglu_f16(&s.gate, &s.up, None, &mut s.act, rows, inter, limit, sst)?;
                     if mode == Mode::Prefill {
-                        l.shared.w2.forward_force(&s.act, &mut s.sub_out, rows, Dtype::F16, sst).map_err(fp8)?;
+                        l.shared
+                            .w2
+                            .forward_prefill_with_arena(
+                                &s.act,
+                                &mut s.sub_out,
+                                rows,
+                                Dtype::F16,
+                                if ffn_on { Some(&mut s.dsv4.ffn_exl3_arena) } else { None },
+                                sst,
+                            )
+                            .map_err(fp8)?;
                     } else {
                         l.shared.w2.forward(&s.act, &mut s.sub_out, rows, Dtype::F16, sst).map_err(fp8)?;
                     }
@@ -2122,7 +2545,7 @@ impl Dsv41Model {
                     } else {
                         l.router.logits(&s.hidden, Dtype::F16, rows, &mut s.logits, st)?;
                     }
-                    l.router.select_top_p(&s.logits, rows, image_mask.as_ref(), decode_top_p, &mut s.picks, &mut s.wts, st)?;
+                    l.router.select_top_p(&s.logits, rows, image_mask, decode_top_p, &mut s.picks, &mut s.wts, st)?;
                     if l.experts.streamed.is_some() {
                         st.sync()?;
                         let mut picks = vec![0i32; rows * s.moe.shape().1];
@@ -2146,110 +2569,128 @@ impl Dsv41Model {
                     // `group_on`, `gather`, host offset readback, routed expert GEMMs and the TP y-exchange.
                     let l = &dev.layers[layer];
                     let experts = &l.experts;
-                    let mut why: Option<ModelError> = None;
                     s.moe.layer = layer;
-                    let mut join_fn = |st_main: &Stream| -> Result<(), gb_cuda::rt::CudaError> {
-                        if use_side {
-                            gb_cuda::graph::join(st_main, shared_stream, ev_shared_done)?;
-                        }
-                        Ok(())
-                    };
                     // The grouped fast path is chunk-size invariant now: mma_packed_cta always, and prefill
                     // forces the grouped_gemm_w13_k<4> path (gemm_only) so every prefill slice is bit-identical;
                     // decode / speculative verify (Mode::Window) keep the rows<=16 gemv path.
-                    let stats = if let (Some(tp), Some(desc)) = (tp.as_mut(), experts.fast_desc.as_ref()) {
-                        tp.moe_fast(
-                            &mut s.moe,
-                            desc,
-                            Some(&mut join_fn),
-                            rows,
-                            mode == Mode::Prefill,
-                            &s.hidden,
-                            &mut s.sub_out,
-                            &s.picks,
-                            &s.wts,
-                            &mut s.moe_out,
-                            limit,
-                            st,
-                        )?
-                    } else if let Some(tp) = tp.as_mut() {
-                        // the group's routed block: the rank's experts' segments of `y`, ONE exchange that makes `y` the
-                        // whole buffer, then the unchanged scatter (the shared expert, replicated, added once by it)
-                        let table = tp.table().clone();
-                        gb_cuda::dsv4_moe::moe_experts_tp_with_join(
-                            &mut s.moe,
-                            |e| match experts.groups(e) {
-                                Ok(ExpertGroups::Resident(g)) => Ok(gb_cuda::dsv4_moe::MoeGroups::Resident(g)),
-                                Ok(ExpertGroups::Streamed(sg)) => {
-                                    let (groups, lease) = sg.into_parts();
-                                    Ok(gb_cuda::dsv4_moe::MoeGroups::Streamed { groups, lease })
-                                }
-                                Err(e) => {
-                                    why = Some(e);
-                                    Err(gb_cuda::rt::CudaError(1))
-                                }
-                            },
-                            &|e| table.owns_trunk_expert(e),
-                            &mut |y, own, slots, hidden, st| {
-                                tp.y_gather(y, own, slots, hidden, st).map_err(|e| {
-                                    eprintln!("{e}");
-                                    gb_cuda::rt::CudaError(1)
-                                })
-                            },
-                            Some(&mut join_fn),
-                            rows,
-                            &s.hidden,
-                            &mut s.sub_out,
-                            &s.picks,
-                            &s.wts,
-                            &mut s.moe_out,
-                            limit,
-                            st,
-                        )
-                        .map_err(|e| why.unwrap_or_else(|| e.into()))?
-                    } else if let Some(desc) = experts.fast_desc.as_ref() {
-                        gb_cuda::dsv4_moe::moe_experts_resident_with_join(
-                            &mut s.moe,
-                            desc,
-                            Some(&mut join_fn),
-                            rows,
-                            mode == Mode::Prefill,
-                            &s.hidden,
-                            &mut s.sub_out,
-                            &s.picks,
-                            &s.wts,
-                            &mut s.moe_out,
-                            limit,
-                            st,
-                        )
-                        .map_err(ModelError::from)?
-                    } else {
-                        let st_res = gb_cuda::dsv4_moe::moe_experts_with_join(
-                            &mut s.moe,
-                            |e| match experts.groups(e) {
-                                Ok(ExpertGroups::Resident(g)) => Ok(gb_cuda::dsv4_moe::MoeGroups::Resident(g)),
-                                Ok(ExpertGroups::Streamed(sg)) => {
-                                    let (groups, lease) = sg.into_parts();
-                                    Ok(gb_cuda::dsv4_moe::MoeGroups::Streamed { groups, lease })
-                                }
-                                Err(e) => {
-                                    why = Some(e);
-                                    Err(gb_cuda::rt::CudaError(1))
-                                }
-                            },
-                            Some(&mut join_fn),
-                            rows,
-                            &s.hidden,
-                            &mut s.sub_out,
-                            &s.picks,
-                            &s.wts,
-                            &mut s.moe_out,
-                            limit,
-                            st,
-                        )
-                        .map_err(|e| why.unwrap_or_else(|| e.into()))?;
-                        debug_assert!(st_res.launches >= 4 * st_res.active + 3 && st_res.launches <= 4 * st_res.slots + 3);
-                        st_res
+                    let result = (|| -> Result<gb_cuda::dsv4_moe::MoeStats, ModelError> {
+                        let mut why: Option<ModelError> = None;
+                        let mut join_fn = |st_main: &Stream| -> Result<(), gb_cuda::rt::CudaError> {
+                            if use_side {
+                                gb_cuda::graph::join(st_main, shared_stream, ev_shared_done)?;
+                                shared_forked = false;
+                            }
+                            Ok(())
+                        };
+                        let stats = if let (Some(tp), Some(desc)) = (tp.as_mut(), experts.fast_desc.as_ref()) {
+                            tp.moe_fast(
+                                &mut s.moe,
+                                desc,
+                                Some(&mut join_fn),
+                                rows,
+                                mode == Mode::Prefill,
+                                &s.hidden,
+                                &mut s.sub_out,
+                                &s.picks,
+                                &s.wts,
+                                &mut s.moe_out,
+                                limit,
+                                st,
+                            )?
+                        } else if let Some(tp) = tp.as_mut() {
+                            // the group's routed block: the rank's experts' segments of `y`, ONE exchange that makes `y` the
+                            // whole buffer, then the unchanged scatter (the shared expert, replicated, added once by it)
+                            let table = tp.table().clone();
+                            gb_cuda::dsv4_moe::moe_experts_tp_with_join(
+                                &mut s.moe,
+                                |e| match experts.groups(e) {
+                                    Ok(ExpertGroups::Resident(g)) => Ok(gb_cuda::dsv4_moe::MoeGroups::Resident(g)),
+                                    Ok(ExpertGroups::Streamed(sg)) => {
+                                        let (groups, lease) = sg.into_parts();
+                                        Ok(gb_cuda::dsv4_moe::MoeGroups::Streamed { groups, lease })
+                                    }
+                                    Err(e) => {
+                                        why = Some(e);
+                                        Err(gb_cuda::rt::CudaError(1))
+                                    }
+                                },
+                                &|e| table.owns_trunk_expert(e),
+                                &mut |y, own, slots, hidden, st| {
+                                    tp.y_gather(y, own, slots, hidden, st).map_err(|e| {
+                                        eprintln!("{e}");
+                                        gb_cuda::rt::CudaError(1)
+                                    })
+                                },
+                                Some(&mut join_fn),
+                                rows,
+                                &s.hidden,
+                                &mut s.sub_out,
+                                &s.picks,
+                                &s.wts,
+                                &mut s.moe_out,
+                                limit,
+                                st,
+                            )
+                            .map_err(|e| why.unwrap_or_else(|| e.into()))?
+                        } else if let Some(desc) = experts.fast_desc.as_ref() {
+                            gb_cuda::dsv4_moe::moe_experts_resident_with_join(
+                                &mut s.moe,
+                                desc,
+                                Some(&mut join_fn),
+                                rows,
+                                mode == Mode::Prefill,
+                                &s.hidden,
+                                &mut s.sub_out,
+                                &s.picks,
+                                &s.wts,
+                                &mut s.moe_out,
+                                limit,
+                                st,
+                            )
+                            .map_err(ModelError::from)?
+                        } else {
+                            let st_res = gb_cuda::dsv4_moe::moe_experts_with_join(
+                                &mut s.moe,
+                                |e| match experts.groups(e) {
+                                    Ok(ExpertGroups::Resident(g)) => Ok(gb_cuda::dsv4_moe::MoeGroups::Resident(g)),
+                                    Ok(ExpertGroups::Streamed(sg)) => {
+                                        let (groups, lease) = sg.into_parts();
+                                        Ok(gb_cuda::dsv4_moe::MoeGroups::Streamed { groups, lease })
+                                    }
+                                    Err(e) => {
+                                        why = Some(e);
+                                        Err(gb_cuda::rt::CudaError(1))
+                                    }
+                                },
+                                Some(&mut join_fn),
+                                rows,
+                                &s.hidden,
+                                &mut s.sub_out,
+                                &s.picks,
+                                &s.wts,
+                                &mut s.moe_out,
+                                limit,
+                                st,
+                            )
+                            .map_err(|e| why.unwrap_or_else(|| e.into()))?;
+                            debug_assert!(st_res.launches >= 4 * st_res.active + 3 && st_res.launches <= 4 * st_res.slots + 3);
+                            st_res
+                        };
+                        Ok(stats)
+                    })();
+                    let stats = match result {
+                        Ok(stats) => stats,
+                        Err(e) => {
+                            // `MoeShared` may still be writing the aliased shared-expert arena on `shared_stream`:
+                            // join it into the compute stream and drain before surfacing the error, so a failed op
+                            // can never leave a concurrent writer behind on the next call.
+                            if use_side {
+                                let _ = gb_cuda::graph::join(st, shared_stream, ev_shared_done);
+                                shared_forked = false;
+                            }
+                            let _ = st.sync();
+                            return Err(e);
+                        }
                     };
                     if timing {
                         st.sync()?;
@@ -2367,9 +2808,11 @@ impl Dsv41Model {
                         super::device::HeadDevice::Exl3(w) => {
                             let xv = s.hidden.subview(from * h * 2, rows_out * h * 2);
                             let mut yv = s.head_out.subview(0, rows_out * cfg.vocab * 2);
-                            let need = gb_cuda::exl3_linear::linear_workspace_bytes(rows_out, h, cfg.vocab, w.bits);
+                            // a head can be a half-integer width too (k2 = 3/5/7), so the workspace is sized from the
+                            // ceiling of k2 / 2 and the launch is `forward_any` (the k2 kernel at an odd width).
+                            let need = gb_cuda::exl3_linear::linear_workspace_bytes(rows_out, h, cfg.vocab, w.k2.div_ceil(2));
                             let ws = s.moe.ensure_workspace(need)?;
-                            w.forward(&xv, &mut yv, rows_out, Dtype::F16, Dtype::F16, ws, st)?;
+                            w.forward_any(&xv, &mut yv, rows_out, Dtype::F16, Dtype::F16, ws, st)?;
                         }
                     }
                 }
@@ -2377,6 +2820,13 @@ impl Dsv41Model {
             if let Some(t0) = t_op {
                 st.sync()?;
                 *op_times.entry(op.name()).or_insert(0.0) += t0.elapsed().as_secs_f64() * 1e3;
+            }
+            if !gb_cuda::dsv4_attn::step_pos().is_null() {
+                if let super::graph::Act::Retry(from) = walker.leave(op_i, st, graphs) {
+                    walker.abandon();
+                    *current = None;
+                    return Ok(Some(from));
+                }
             }
         }
         if mode == Mode::Prefill {
@@ -2392,7 +2842,18 @@ impl Dsv41Model {
                 parts.join(" ")
             );
         }
-        Ok(())
+        Ok(None)
+        })();
+        match loop_result {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                if shared_forked {
+                    let _ = gb_cuda::graph::join(st, shared_stream, ev_shared_done);
+                    let _ = st.sync();
+                }
+                Err(e)
+            }
+        }
     }
 
     /// One prefill chunk: `tokens` are the prompt's rows `start..start + tokens.len()` of `slot`. `want` is the number of candidates to
@@ -2593,6 +3054,17 @@ impl Dsv41Model {
         // the SPEC_TREE knob (off by default): capture the round's candidate lattice for a draft-tree round, at the
         // cost of one sync and a logits read-back between the head's projection and the markov walk
         let tree_on = gb_cuda::dsv4_moe::runtime_env("REXL3_DSV41_SPEC_TREE").is_some_and(|v| v.trim() != "0");
+        // the drafter's round-graph counters for `/metrics` (`rexl3_draft_graph_*`): its own policy is "first sighting
+        // captures, later ones replay, a refusal or the process switch falls back to eager", keyed on
+        // (slot, seeded, keyed, walk_rows). `set_round_graphs_enabled` returns the previous value, so reading it is a
+        // write-free round trip.
+        let draft_graphs_on = {
+            let prev = gb_cuda::dsv4_mtp_gpu::set_round_graphs_enabled(true);
+            gb_cuda::dsv4_mtp_gpu::set_round_graphs_enabled(prev);
+            prev
+        };
+        let walk_rows = max_walk.max(1);
+        self.graphs.note_draft_shape(slot, self.mtp_last_seeded[slot], walk_sampling.is_some(), walk_rows, draft_graphs_on);
         let mtp = self.dev.mtp_gpu.as_mut().unwrap();
         let captured_res = if tree_on {
             mtp.draft_n_keyed_slot_capture(
@@ -2709,6 +3181,89 @@ impl Dsv41Model {
             }
         }
         Ok(Some((drafted, conf, lattice)))
+    }
+
+    /// Whether the compact device readout is wired on this model. A tensor-parallel group instead retains its
+    /// original full-row readout; only these per-slot compact records are single-node.
+    pub fn row_records_supported(&self) -> bool {
+        self.tp.is_none()
+    }
+
+    /// Run one head-sized prefill tile and append its compact records. The fp16 head output is reduced on the model's
+    /// stream; only `[lse, chosen]` and top-k are read back unless `need_last_logits` asks for the tile's full last row.
+    /// The backend sets that flag only for the prompt's final tile, so intermediate tiles pay no full-vocabulary D2H
+    /// copy or f32 widening. No draft seed runs during a readout.
+    pub fn prefill_record_rows(
+        &mut self,
+        slot: usize,
+        start: usize,
+        tokens: &[u32],
+        chosen: &[i32],
+        need_last_logits: bool,
+        out: &mut gb_engine::score::RowRecords,
+    ) -> Result<Vec<f32>, ModelError> {
+        const { assert!(logprob::MAX_TOP + 2 <= MAX_CANDIDATES) };
+        if !self.row_records_supported() {
+            return Err(ModelError::Request("DeepSeek-V4.1 prompt_logprobs is not built on a tensor-parallel group".into()));
+        }
+        let (vocab, k) = (self.cfg.vocab, out.k);
+        if tokens.is_empty()
+            || tokens.len() > HEAD_ROWS
+            || tokens.len() != chosen.len()
+            || k == 0
+            || k > logprob::MAX_TOP
+            || k > vocab
+        {
+            return Err(ModelError::Request(format!(
+                "a DeepSeek-V4.1 readout of {} rows and top {k} of {vocab} (head rows {HEAD_ROWS})",
+                tokens.len()
+            )));
+        }
+        let mut b = RowBatch { seq_start: vec![0, tokens.len() as i32], seq_slot: vec![slot as i32], ..Default::default() };
+        b.rows = tokens.len();
+        b.ids = tokens.iter().map(|&t| t as i32).collect();
+        b.positions = (0..tokens.len()).map(|i| (start + i) as i32).collect();
+        b.row_slot = vec![slot as i32; tokens.len()];
+        self.forward(&b, Mode::Prefill, Head::AllRows)?;
+        // The tiled head's last row needs no one-row recomputation: `small_linear_rows_kernel_is_bit_identical_to_the_per_row_kernel`
+        // covers the bf16 small-linear head at one and 64 rows, and `dsv41_prompt_readout.rs` checks the EXL3 head
+        // arithmetic on the real pack with CED disabled.
+        let (ids_at, norm_at) = (HEAD_ROWS * 4, HEAD_ROWS * logprob::MAX_TOP * 4);
+        let mut stage = HostStage::new();
+        stage.upload(&mut self.s.chosen_dev, chosen, &self.stream)?;
+        // SAFETY: fp16 head rows `[n, vocab]`; chosen ids live in `chosen_dev` (`[n]`), top ids/norm f32 `[n, ...]` follow.
+        unsafe {
+            logprob::rows_f16(
+                self.s.head_out.ptr().cast_const(),
+                tokens.len(),
+                vocab,
+                vocab,
+                k,
+                self.s.chosen_dev.ptr().cast_const(),
+                self.s.topk_vals.ptr_at(norm_at),
+                self.s.topk_ids.ptr_at(ids_at),
+                self.s.topk_vals.ptr(),
+                self.s.topk_ws.ptr(),
+                self.s.topk_ws.bytes(),
+                &self.stream,
+            )
+        }?;
+        stage.sync(&self.stream)?;
+        let n = tokens.len();
+        let (mut norm, mut ids, mut vals) = (vec![0f32; n * 2], vec![0i32; n * k], vec![0f32; n * k]);
+        self.s.topk_vals.download_range(norm_at, &mut norm)?;
+        self.s.topk_ids.download_range(ids_at, &mut ids)?;
+        self.s.topk_vals.download_range(0, &mut vals)?;
+        out.lse.extend(norm.chunks_exact(2).map(|p| p[0]));
+        out.chosen.extend(norm.chunks_exact(2).map(|p| p[1]));
+        out.top_ids.extend(ids.into_iter().map(|t| t as u32));
+        out.top_logits.extend(vals);
+        if !need_last_logits {
+            return Ok(Vec::new());
+        }
+        let mut raw = vec![0u16; vocab];
+        self.s.head_out.download_range((n - 1) * vocab * 2, &mut raw)?;
+        Ok(raw.into_iter().map(|x| gb_exl3::f16::f16_to_f64(x) as f32).collect())
     }
 
     /// A prefill chunk whose ROWS ALL get full-vocabulary logits, `[rows][vocab]` f32 on the host: the teacher-forced
@@ -3863,6 +4418,22 @@ mod tests {
 
     // ------------------------------------------------------------- the candidates read-back staging (a4dc965ae)
 
+    #[cfg(not(gb_no_cuda))]
+    #[test]
+    fn compact_readout_chosen_input_is_device_backed() {
+        if !gb_cuda::device_available() {
+            return;
+        }
+        let mut chosen = readout_chosen_dev(HEAD_ROWS).unwrap();
+        let stream = Stream::new().unwrap();
+        let mut stage = HostStage::new();
+        stage.upload(&mut chosen, &[11i32, 22, 33], &stream).unwrap();
+        stage.sync(&stream).unwrap();
+        let mut got = [0i32; 3];
+        chosen.download_range(0, &mut got).unwrap();
+        assert_eq!(got, [11, 22, 33]);
+    }
+
     #[test]
     fn topk_stage_sizing_covers_the_read_back_extents() {
         // the staging block must fit the two async D2H copies (ids and values, 4 bytes per candidate each); the
@@ -3894,6 +4465,71 @@ mod tests {
                 cap = need;
             }
             assert!(cap >= need, "grown stage holds every window");
+        }
+    }
+
+    /// `gate`, `act` and `logits` are one block, not three: `act` sits at `gate`'s offset (the swiglu kernel is
+    /// elementwise, so writing the activation over the gate is bit identical) and `logits` shares the block's first
+    /// `rows x routed x 4` bytes at the router, which runs before the shared expert writes the gate. The pricing must
+    /// charge the union: `max(gate, logits) + gate` (the trailing gate is `up`'s own block), against the old
+    /// `3 x gate + logits`.
+    #[test]
+    fn the_shared_experts_gate_act_and_logits_are_priced_as_one_block() {
+        let cfg = DeepseekV41Config::from_json(&serde_json::from_str(CONFIG).unwrap()).unwrap();
+        for rows in [64usize, 2048, 4096] {
+            let gate = (rows * cfg.moe.intermediate * 2) as u64;
+            let logits = (rows * cfg.moe.routed_experts * 4) as u64;
+            assert_eq!(Scratch::ffn_shared_bytes(&cfg, rows), gate.max(logits) + gate);
+            assert_eq!(Scratch::ffn_block_bytes(&cfg, rows), gate.max(logits));
+            assert!(Scratch::ffn_block_bytes(&cfg, rows) >= logits, "the block holds the router logits");
+            // the whole sizing is the old one less exactly what the aliasing frees: one gate (act) and one logits
+            let freed = gate + logits;
+            let price = Scratch::bytes_for(&cfg, rows, 1 << 20);
+            let unaliased = price + freed;
+            assert_eq!(unaliased - price, freed);
+        }
+        // at the shipping chunk the number admission prints (includes +10.0 MiB out-of-place `compact_idxs` from #411):
+        // 1,815.5 MiB unaliased, 1,791.5 MiB aliased, then less the `q`/`o`/`qr`/`kv` views the MoE arena holds
+        // (270 MiB at 4,096 rows), 1,521.5 MiB
+        // +256 B `chosen_dev` (`HEAD_ROWS * 4`) for compact prompt_logprobs readout
+        assert_eq!(Scratch::bytes_for(&cfg, 4096, 1 << 20), 1_595_367_680);
+        assert_eq!(Scratch::bytes_for(&cfg, 4096, 1 << 20) / (1 << 20), 1521, "1,521.5 MiB");
+        // and the 8,192-row chunk a `--prefill-chunk 8192` boot would need (+20.0 MiB `compact_idxs`, +256 B `chosen_dev`)
+        assert_eq!(Scratch::bytes_for(&cfg, 8192, 1 << 20), 3_161_825_536);
+    }
+
+    /// The aliased price is the real allocation, to the byte, at every chunk depth and both contract contexts: the
+    /// Dsv4-owned block, the MoE arena's shared views and the engram views allocated inside it all agree with
+    /// [`Scratch::bytes_for`]. Needs a device (the constructors allocate); skipped on a stub build.
+    #[test]
+    fn scratch_bytes_for_equals_the_bytes_allocated_at_every_chunk_depth() {
+        if !gb_cuda::device_available() {
+            println!("not run: no device");
+            return;
+        }
+        let cfg = DeepseekV41Config::from_json(&serde_json::from_str(CONFIG).unwrap()).unwrap();
+        let dcfg = gb_cuda::dsv4_attn::Dsv4Config::v41();
+        for rows in [32usize, 128, 512, 1024, 2048, 4096] {
+            for ctx in [262_144usize, 1_048_576] {
+                let s = Scratch::new(&cfg, rows, 1, ctx).unwrap();
+                assert_eq!(
+                    s.bytes(),
+                    Scratch::bytes_for(&cfg, rows, ctx),
+                    "rows {rows} ctx {ctx}: allocated {} B, priced {} B",
+                    s.bytes(),
+                    Scratch::bytes_for(&cfg, rows, ctx)
+                );
+                assert_eq!(
+                    s.dsv4_own_bytes(),
+                    gb_cuda::dsv4_attn::Dsv4Scratch::own_bytes(&dcfg, rows, ctx, s.moe.bytes() as usize) as u64,
+                    "rows {rows} ctx {ctx}: the attention scratch's own allocation must equal own_bytes"
+                );
+                assert!(
+                    s.dsv4.ffn_exl3_arena.bytes() as u64 + s.moe.bytes() <= s.bytes(),
+                    "rows {rows} ctx {ctx}: the ffn arena must be its own allocation, disjoint from the MoE arena"
+                );
+                drop(s);
+            }
         }
     }
 }

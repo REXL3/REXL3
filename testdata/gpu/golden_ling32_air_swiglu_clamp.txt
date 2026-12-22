@@ -1,0 +1,4 @@
+decode post_silu=1 t=8 f7a1b330d5d30bba
+prefill post_silu=1 t=8 d8ff7bf0165d0e11
+decode post_silu=0 t=8 b74670732bd4b57c
+prefill post_silu=0 t=8 65de80031878ba17

@@ -177,7 +177,7 @@ fn every_shipped_family_names_a_registered_chat_format() {
         );
         if dir == "qwen_flash_next" {
             assert!(plan.missing_components().is_empty(), "Flash-Next text must build");
-            assert_eq!(plan.unbuilt_vision(), Some("vision_flash_next"));
+            assert_eq!(plan.unbuilt_vision(), None, "the Flash-Next tower is built: images are served");
             assert!(family.prefix_cache(), "Flash-Next prefix hooks must be wired");
         }
     }

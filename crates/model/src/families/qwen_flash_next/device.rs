@@ -19,6 +19,7 @@ use crate::pack::{Pack, PackError};
 use gb_cuda::exl3_linear::Exl3Weights;
 use gb_cuda::fn_mhc::Mixer;
 use gb_cuda::fn_moe::{ktab_k2, ExpertTables};
+use gb_cuda::moe::ExpertOwnership;
 use gb_cuda::DevBuf;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -116,7 +117,8 @@ pub struct MoeWeights {
     pub router: DevBuf,
     pub shared_gate: DevBuf,
     pub shared_expert: Box<ExpertWeights>,
-    pub experts: Vec<ExpertWeights>,
+    /// Global expert id order; `None` is an expert owned by another TP rank. Pointer tables alias the first resident expert for those slots.
+    pub experts: Vec<Option<ExpertWeights>>,
     pub g_trellis_ptrs: DevBuf,
     pub g_suh_ptrs: DevBuf,
     pub g_svh_ptrs: DevBuf,
@@ -193,6 +195,8 @@ pub struct FlashNextWeights {
     pub mtp: Option<MtpWeights>,
     /// `None` when the config has no PLE layer, or with `REXL3_PLE=0`.
     pub ple: Option<PleWeights>,
+    /// The resident routed experts of every trunk layer (`None`: the full bank).
+    pub own: Option<ExpertOwnership>,
     /// Device bytes of every weight buffer above.
     pub bytes: usize,
 }
@@ -385,6 +389,7 @@ fn claim_layer(
     cfg: &FlashNextConfig,
     p: &str,
     full: bool,
+    own: Option<&ExpertOwnership>,
     bytes: &mut usize,
 ) -> Result<FlashNextLayer, ModelError> {
     let mut b = 0usize;
@@ -452,6 +457,10 @@ fn claim_layer(
     b += shared_expert.bytes();
     let mut experts = Vec::with_capacity(cfg.experts);
     for e in 0..cfg.experts {
+        if p.starts_with(LM) && own.is_some_and(|o| !o.owns(e)) {
+            experts.push(None);
+            continue;
+        }
         let ep = format!("{mp}.experts.{e}");
         let w = ExpertWeights {
             gate: s.take_group(&format!("{ep}.gate_proj"))?,
@@ -459,7 +468,7 @@ fn claim_layer(
             down: s.take_group(&format!("{ep}.down_proj"))?,
         };
         b += w.bytes();
-        experts.push(w);
+        experts.push(Some(w));
     }
 
     let n = cfg.experts + 1;
@@ -489,7 +498,7 @@ impl FlashNextWeights {
     /// When `warm` is set and the pack has a PLE stage, the n-gram table warm must complete before load returns:
     /// this is the readiness gate (the server cannot become ready before a successful warm).
     pub fn load(dir: &Path, cfg: &FlashNextConfig, warm: bool, progress: impl FnMut(usize, usize)) -> Result<Self, ModelError> {
-        Self::load_with(dir, cfg, warm, true, progress)
+        Self::load_with(dir, cfg, warm, true, None, progress)
     }
 
     /// [`FlashNextWeights::load`], with the MTP head's tensors bound only when `mtp` (and the pack and `REXL3_MTP` allow it): a boot
@@ -499,9 +508,10 @@ impl FlashNextWeights {
         cfg: &FlashNextConfig,
         warm: bool,
         mtp: bool,
+        own: Option<ExpertOwnership>,
         progress: impl FnMut(usize, usize),
     ) -> Result<Self, ModelError> {
-        let map = WeightMap::from_dir(dir, cfg).map_err(|errs| {
+        let map = WeightMap::from_dir_owned(dir, cfg, own).map_err(|errs| {
             let head: Vec<&str> = errs.iter().take(8).map(String::as_str).collect();
             ModelError::Config(format!("Qwen3.8-Flash-Next pack: {} problems: {}", errs.len(), head.join("; ")))
         })?;
@@ -523,8 +533,8 @@ impl FlashNextWeights {
         let mut want = Wanted::new(cfg);
         want.mtp &= mtp;
         let mut ctx = LoadCtx::from_env();
-        let mut staged = stage(&mut ctx, pack, dir, map, &want)?;
-        let mut w = Self::claim(&mut staged, cfg, dir, &want, progress)?;
+        let mut staged = stage(&mut ctx, &pack, dir, &map, &want)?;
+        let mut w = Self::claim(&mut staged, cfg, dir, &want, map.own.as_ref(), progress)?;
         // the loader's copies run here; every buffer claimed above holds its weight only afterwards
         ctx.finish()?;
         w.init_ptr_tables()?;
@@ -546,6 +556,7 @@ impl FlashNextWeights {
         cfg: &FlashNextConfig,
         dir: &Path,
         want: &Wanted,
+        own: Option<&ExpertOwnership>,
         mut progress: impl FnMut(usize, usize),
     ) -> Result<Self, ModelError> {
         let mut bytes = 0usize;
@@ -554,7 +565,7 @@ impl FlashNextWeights {
 
         let mut layers = Vec::with_capacity(cfg.layers);
         for (i, t) in cfg.layer_types.iter().enumerate() {
-            layers.push(claim_layer(s, cfg, &format!("{LM}.layers.{i}"), t == "full_attention", &mut bytes)?);
+            layers.push(claim_layer(s, cfg, &format!("{LM}.layers.{i}"), t == "full_attention", own, &mut bytes)?);
             progress(i + 1, cfg.layers);
         }
 
@@ -579,7 +590,7 @@ impl FlashNextWeights {
             } else {
                 None
             };
-            let layer = claim_layer(s, cfg, "mtp.layers.0", true, &mut bytes)?;
+            let layer = claim_layer(s, cfg, "mtp.layers.0", true, None, &mut bytes)?;
             Some(MtpWeights { norm_hidden, norm_emb, fc_hidden, fc_embedding, mixer, layer })
         } else {
             None
@@ -629,7 +640,7 @@ impl FlashNextWeights {
                 head.join("; ")
             )));
         }
-        Ok(Self { embed, layers, head_hc, lm_head, mtp, ple, bytes })
+        Ok(Self { embed, layers, head_hc, lm_head, mtp, ple, own: own.cloned(), bytes })
     }
 
     /// Fill the per-layer expert pointer and bit-width tables the MoE kernels index by expert id (the shared expert is
@@ -639,9 +650,11 @@ impl FlashNextWeights {
         for layer in self.layers.iter_mut().chain(mtp_layer) {
             let m = &mut layer.moe;
             let n = m.experts.len() + 1;
+            let first = m.experts.iter().flatten().next().unwrap_or(&m.shared_expert);
             let mut t: Vec<Vec<u64>> = (0..9).map(|_| Vec::with_capacity(n)).collect();
             let mut kt: Vec<i32> = Vec::with_capacity(n * 3);
-            for (slot, e) in m.experts.iter().chain(std::iter::once(&*m.shared_expert)).enumerate() {
+            for slot in 0..n {
+                let e = if slot == n - 1 { &m.shared_expert } else { m.experts[slot].as_ref().unwrap_or(first) };
                 for (j, w) in [&e.gate, &e.up, &e.down].into_iter().enumerate() {
                     let [tr, su, sv] = ptrs_of(w, &format!("expert slot {slot} projection {j}"))?;
                     t[3 * j].push(tr);
@@ -742,6 +755,31 @@ mod tests {
         assert!(kept.is_subset(&names));
         let dropped: Vec<&&str> = names.difference(&kept).collect();
         assert!(dropped.iter().all(|n| n.starts_with("mtp.") || n.contains(".ple.")), "{dropped:?}");
+    }
+
+    #[test]
+    fn owned_upload_plan_stages_only_the_ranks_routed_experts() {
+        let cfg = cfg();
+        let tensors = inventory::expand_table(TABLE).unwrap();
+        let own = gb_cuda::moe::ExpertOwnership::range(cfg.experts, 3, 7).unwrap();
+        let full = WeightMap::bind(&cfg, &tensors).unwrap();
+        let map = WeightMap::bind_owned(&cfg, &tensors, Some(own.clone())).unwrap();
+        let plan = map.load_plan();
+        let full_experts: u64 = full.regions.iter().filter(|r| r.name.ends_with("_experts")).map(|r| r.bytes).sum();
+        let owned_experts: u64 = map.regions.iter().filter(|r| r.name.ends_with("_experts")).map(|r| r.bytes).sum();
+        assert!(owned_experts < full_experts && owned_experts > 0);
+        for slot in &plan.items {
+            let Some(rest) = slot.name.strip_prefix("model.language_model.layers.") else { continue };
+            let Some((_, part)) = rest.split_once('.') else { continue };
+            let Some(e) = part.strip_prefix("mlp.experts.").and_then(|s| s.split('.').next()) else { continue };
+            assert!(own.owns(e.parse().unwrap()), "unowned slot staged: {}", slot.name);
+        }
+        for e in 0..cfg.experts {
+            let name = format!("model.language_model.layers.0.mlp.experts.{e}.gate_proj.trellis");
+            assert_eq!(map.slots[&name].destination.is_some(), own.owns(e), "expert {e}");
+        }
+        // MTP is a separate single-node decision, not a trunk TP shard.
+        assert!(plan.items.iter().any(|s| s.name.starts_with("mtp.layers.0.mlp.experts.")));
     }
 
     /// A tiny n-gram sidecar (one shard of 4 rows) with a known `head_bias`, in the layout `NgramTable::open` reads.

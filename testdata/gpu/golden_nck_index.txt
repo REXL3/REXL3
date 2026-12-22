@@ -1,0 +1,3 @@
+case 0 n 3000 rows 1 cache 3aaecd581f1fe6a4 q8 6fe1bd15edb25d2a wq e24f970ae380e8a5 scores d775082bf72d8718 sel 071c3d6176017a1c
+case 1 n 9001 rows 4 cache e1421c6576d09b28 q8 f9c0cefdcba5e1bd wq e0e937d672c56709 scores bd2727879f6651cf sel 93c0a0c6c90059fe
+case 2 n 40000 rows 3 cache a048b4b457d82d6c q8 2cf5201a100cb2cf wq efa905591005e4db scores 408a474087481de0 sel 4a6e5e821d447365

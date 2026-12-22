@@ -6,6 +6,7 @@
 //! `testdata/vision` come from PIL and ExLlamaV3 themselves (`tools/gen_vision_fixtures.py`).
 #![forbid(unsafe_code)]
 
+pub mod bailing_vl;
 pub mod decode;
 pub mod dsv4;
 pub mod glm;
@@ -269,6 +270,18 @@ pub fn preprocess(img: &Rgb, p: &Preprocessing) -> Result<Preprocessed, VisionEr
 /// [`preprocess`] on at most `max_workers` threads (0: `resize::default_workers`, 1: everything inline). The bytes are the same for every value.
 pub fn preprocess_with(img: &Rgb, p: &Preprocessing, max_workers: usize) -> Result<Preprocessed, VisionError> {
     let (nw, nh) = smart_resize(img.width, img.height, p)?;
+    preprocess_at(img, p, (nw, nh), max_workers)
+}
+
+/// [`preprocess_with`] for a canvas the caller already chose: `(width, height)` in pixels, both multiples of the family's factor. A family
+/// with its own resize rule (BailingMM2's `smart_resize`, which differs from the ExLlamaV3 one at the edges) computes the canvas and calls
+/// this, so the bicubic resize, normalisation, layout and hash are the same code for every family. The bytes depend only on the canvas.
+pub fn preprocess_at(
+    img: &Rgb,
+    p: &Preprocessing,
+    (nw, nh): (usize, usize),
+    max_workers: usize,
+) -> Result<Preprocessed, VisionError> {
     let resized;
     let rgb: &Rgb = if (nw, nh) != (img.width, img.height) {
         resized =

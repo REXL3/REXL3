@@ -1017,6 +1017,7 @@ int launch_triple(const TripleArgs& a, cudaStream_t st) {
 // only what the family launches is instantiated here.
 int dispatch_pair(int k2, int cb, const PairArgs& a, cudaStream_t st) {
 #define GB_PAIR(K2_, CB_) if (k2 == K2_ && cb == CB_) return launch_pair<K2_, CB_>(a, st);
+    GB_PAIR(12, 2)   // Ling-3.2 6-bit (direct q_proj / KDA f,g / dense gate,up)
     GB_PAIR(10, 2)
     GB_PAIR(8, 2)
     GB_PAIR(7, 2)
@@ -1031,6 +1032,9 @@ int dispatch_triple(int k2_0, int k2_12, int cb, const TripleArgs& a, cudaStream
     GB_TRIPLE(7, 6, 2)
     GB_TRIPLE(6, 6, 2)
     GB_TRIPLE(7, 7, 2)
+    GB_TRIPLE(10, 10, 2)   // Ling-3.2 KDA (qkv, f, g) at 5 bits
+    GB_TRIPLE(12, 10, 2)   // qkv at 6 bits, f/g at 5
+    GB_TRIPLE(12, 12, 2)   // Ling-3.2 KDA at 6 bits
 #undef GB_TRIPLE
     return (int)cudaErrorInvalidValue;
 }
@@ -1346,6 +1350,7 @@ int launch_single(const SingleArgs& a, cudaStream_t st) {
 
 int dispatch_single(int k2, int cb, const SingleArgs& a, cudaStream_t st) {
 #define GB_SINGLE(K2_, CB_) if (k2 == K2_ && cb == CB_) return launch_single<K2_, CB_>(a, st);
+    GB_SINGLE(16, 2)   // Ling-3.2 lm_head at 8 bits
     GB_SINGLE(12, 2)
     GB_SINGLE(10, 2)
     GB_SINGLE(7, 2)
@@ -2528,9 +2533,9 @@ GB_EXPORT int gb_ling_rmsnorm_linear_bf16(
     if (m < 1 || m > 8 || k <= 0 || k % 128 != 0 || k > 1536 || eps <= 0.0f ||
         !shape_ok_k2(k, n, k2, codebook) || !x || !norm_w || !trellis || !suh || !svh || !y || !workspace)
         return (int)cudaErrorInvalidValue;
-    // dispatch_single instantiates only these pairs; check before any launch so an uncovered shape never
-    // partially runs (the caller falls back to the separate launches).
-    if (!((k2 == 10 && codebook == 2) || (k2 == 7 && codebook == 2)))
+    // dispatch_single instantiates these pairs (GB_SINGLE: 16, 12, 10, 7 at codebook 2); check before any launch so an
+    // uncovered shape never partially runs (the caller falls back to the separate launches).
+    if (!((k2 == 16 || k2 == 12 || k2 == 10 || k2 == 7) && codebook == 2))
         return (int)cudaErrorInvalidValue;
     const Plan p = plan_for(k, n);
     if (p.sk != 1) return (int)cudaErrorInvalidValue;   // the fusion covers the SK == 1 decode plans only

@@ -136,9 +136,10 @@ __global__ void __launch_bounds__(32 * 8)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// 3. Draft attention. 8..16 query rows per sequence (the draft block: REXL3_DRAFT_BLOCK, 8 the trained value), 32 q heads,
+// 3. Draft attention. 4, 8 or 16 query rows per sequence (the draft block: REXL3_DRAFT_BLOCK, 8 the trained value), 32 q heads,
 //    8 kv heads (group 4), head_dim 128; or 16 q heads over 2 kv heads (group 8: the Qwen4 draft), the same kernel built with
-//    GQA = 8 for the 8-row block (64 queries a kv head, the count of the 16-row block at group 4). A query's arithmetic does not
+//    GQA = 8 for the 4- and 8-row blocks (rows 4 and 8; 16 is refused at group 8 since 128 queries a kv head is past the shared-memory
+//    budget). A query's arithmetic does not
 //    depend on the group: its scores, its running softmax and its P.V sums are its own, in the same order. Row t (query position P+t) sees ctx keys kpos in [max(0,P-window)... with
 //    kpos >= P+t-window, kpos < P] and block keys 0..=t. Phase 1: one block per (key chunk, kv head, sequence) writes
 //    (m, l, acc[128]) per (row, q head); chunk `nchunks` is the in-block chunk (causal, or bidirectional for a draft trained so), ONE 64-key tile whatever the
@@ -146,9 +147,11 @@ __global__ void __launch_bounds__(32 * 8)
 //    m is kept in the log2 domain (scores pre-multiplied by scale * log2(e)).
 //
 //    The per-query reduction structure is the same at every block (8 lanes x 8 keys a query in the softmax, the P.V fmaf
-//    order over the tile's keys; the queries past 32 run as further passes of the same shape), and a row's visible keys do
-//    not change with the block, so rows 0..7 of a 16-block are the 8-block's bits exactly (attn_block16_levels_1_to_7_
-//    equal_block8 pins it: the deeper levels must not move the trained ones).
+//    order over the tile's keys; the queries past 32 run as further passes of the same shape). For a CAUSAL block a row's
+//    visible keys (the context ring plus block rows 0..=t) do not change with the block, so rows 0..3 of a 4-block equal
+//    rows 0..3 of an 8-block and rows 0..7 of an 16-block equal an 8-block bit for bit (attn_block4_rows_equal_block8_rows
+//    and attn_block16_levels_1_to_7_equal_block8 pin it). A BIDIRECTIONAL block sees block rows 0..rows-1, so its rows attend
+//    only keys 0..rows-1 and a 4-block is NOT the 8-block's rows 0..3 (attn_group4_block4_bidirectional_matches_the_reference).
 // ---------------------------------------------------------------------------------------------------------------
 constexpr int KT = 64;          // keys per chunk
 constexpr int AT = 256;         // threads
@@ -952,9 +955,10 @@ GB_EXPORT int gb_dflash_ctx_kv(const void* kproj, const void* vproj, const void*
 
 static int attn_nchunks(int window) { return (window + KT * TPB - 1) / (KT * TPB); }
 
-// The two blocks the attention is built for: the trained 8-row block and the 16-row one the depth study runs
+// The blocks the attention is built for: the trained 8-row block, the 4-row one a low-acceptance (prose) turn drafts
+// with (it need not pay for rows the target will not verify), and the 16-row one the depth study runs
 // (`REXL3_DRAFT_BLOCK`). Anything else is refused at the launcher, as before.
-static bool attn_rows_ok(int rows) { return rows == 8 || rows == 16; }
+static bool attn_rows_ok(int rows) { return rows == 4 || rows == 8 || rows == 16; }
 
 template <int GQA, int ROWS>
 static int attn_launch(const void* q, const void* block_k, const void* block_v, const void* kc, const void* vc, const void* slots,
@@ -987,9 +991,10 @@ GB_EXPORT size_t gb_dflash_attn_workspace_bytes(int n_seq, int window, int n_q_h
 
 // q: bf16 [n_seq*rows, n_q_heads, 128] (q_norm + rope applied); block_k, block_v: bf16 [n_seq*rows, n_kv_heads, 128] (k_norm + rope for k);
 // kc, vc: bf16 [n_slots, cap, n_kv_heads, 128] (this layer's ring); slots, P: i32 [n_seq] (cache slot, position of block row 0 = number of
-// committed context tokens); out: bf16 [n_seq*rows, n_q_heads*128]. n_q_heads == 4 * n_kv_heads, or 8 * n_kv_heads at rows 8. window: 2048.
+// committed context tokens); out: bf16 [n_seq*rows, n_q_heads*128]. n_q_heads == 4 * n_kv_heads (rows 4, 8 or 16), or 8 * n_kv_heads
+// (rows 4 or 8; 16 is refused). window: 2048.
 // cap >= window.
-// rows: the draft block, 8 (the trained value) or 16 (the depth study's; REXL3_DRAFT_BLOCK).
+// rows: the draft block, 8 (the trained value), 4 (a low-acceptance block) or 16 (the depth study's; REXL3_DRAFT_BLOCK).
 // `causal`: 1 for block rows that see block rows 0..=t (the Qwen3.8 draft, as the engine has always run it), 0 for a bidirectional block
 // (every row sees every block row; the GLM-5.3-Flash draft, whose config says `is_causal: false`). The context keys are the same either way.
 GB_EXPORT int gb_dflash_attn_vis(const void* q, const void* block_k, const void* block_v, const void* kc, const void* vc, const void* slots,
@@ -998,12 +1003,19 @@ GB_EXPORT int gb_dflash_attn_vis(const void* q, const void* block_k, const void*
     if (n_seq <= 0) return 0;
     if (n_kv_heads <= 0 || cap < window || window <= 0 || !attn_rows_ok(rows) || (causal != 0 && causal != 1))
         return (int)cudaErrorInvalidValue;
-    if (n_q_heads == 8 * n_kv_heads) {  // group 8 is built for the trained 8-row block only
-        if (rows != 8) return (int)cudaErrorInvalidValue;
-        return attn_launch<8, 8>(q, block_k, block_v, kc, vc, slots, P, n_seq, n_q_heads, n_kv_heads, cap, window, causal, ws, out,
-                                 stream);
+    if (n_q_heads == 8 * n_kv_heads) {  // group 8 is built for the trained 8-row block and the 4-row block (NQ = 32)
+        if (rows == 4)
+            return attn_launch<8, 4>(q, block_k, block_v, kc, vc, slots, P, n_seq, n_q_heads, n_kv_heads, cap, window, causal, ws,
+                                     out, stream);
+        if (rows == 8)
+            return attn_launch<8, 8>(q, block_k, block_v, kc, vc, slots, P, n_seq, n_q_heads, n_kv_heads, cap, window, causal, ws,
+                                     out, stream);
+        return (int)cudaErrorInvalidValue;
     }
     if (n_q_heads != 4 * n_kv_heads) return (int)cudaErrorInvalidValue;
+    if (rows == 4)  // the low-acceptance block: a quarter of the trained block's rows
+        return attn_launch<4, 4>(q, block_k, block_v, kc, vc, slots, P, n_seq, n_q_heads, n_kv_heads, cap, window, causal, ws, out,
+                                 stream);
     if (rows == 16)
         return attn_launch<4, 16>(q, block_k, block_v, kc, vc, slots, P, n_seq, n_q_heads, n_kv_heads, cap, window, causal, ws, out,
                                   stream);

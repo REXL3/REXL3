@@ -9,6 +9,9 @@ pub enum ModelError {
     Config(String),
     /// A request the runtime cannot serve (too many rows for one step, a slot that was never prefilled, ...).
     Request(String),
+    /// The device (or the reference that stands in for it) produced a non-finite result for this request, an image's features say: the request
+    /// is spoiled and must not be answered with those numbers; the engine itself is unaffected.
+    Numeric(String),
     /// The pack is of a family this release recognises and plans for but cannot run yet.
     NotBuilt(String),
     /// The request is fine but the memory set aside for it (an image's features, say) is all in use right now: retry shortly. The server answers 503
@@ -38,6 +41,7 @@ impl fmt::Display for ModelError {
             ModelError::Cuda(e) => write!(f, "{e}"),
             ModelError::Config(m) => write!(f, "configuration: {m}"),
             ModelError::Request(m) => write!(f, "{m}"),
+            ModelError::Numeric(m) => write!(f, "non-finite result: {m}"),
             ModelError::NotBuilt(m) => write!(f, "{m}"),
             ModelError::Busy(m) => write!(f, "{m}"),
             ModelError::StateLost(m) => write!(f, "device state lost: {m}"),

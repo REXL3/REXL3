@@ -449,11 +449,13 @@ async fn models(State(s): State<Arc<AppState>>) -> Json<Value> {
     }]}))
 }
 
-/// The sampling request fields a server applies (`/v1/models` `sampling`): the keyed sampler's always, the penalties when `penalties`.
+/// The sampling request fields a server applies (`/v1/models` `sampling`): the keyed sampler's always, the penalties and
+/// `uncapped_top_k` when `penalties` (the backend reads full logits rows back).
 pub fn sampling_fields(penalties: bool) -> Vec<&'static str> {
     let mut f = vec!["temperature", "top_p", "top_k", "min_p", "seed"];
     if penalties {
-        f.extend(["presence_penalty", "frequency_penalty", "repetition_penalty", "logit_bias"]);
+        // both need the full logits row read back
+        f.extend(["presence_penalty", "frequency_penalty", "repetition_penalty", "logit_bias", "uncapped_top_k"]);
     }
     f
 }
@@ -744,6 +746,26 @@ async fn metrics(State(s): State<Arc<AppState>>) -> String {
 /// it served before): penalised rows, and the rows whose candidate cut could not be proven exact and were recomputed from the full logits
 /// row.
 pub fn penalty_metrics(p: &gb_engine::PenaltyStats) -> String {
+    let mut out = String::new();
+    if p.rows > 0 {
+        out.push_str(&penalised_metrics(p));
+    }
+    // the uncapped sampler's own counters, again only once an uncapped row was sampled
+    if p.uncapped_rows > 0 {
+        out.push_str(&format!(
+            "# HELP rexl3_uncapped_rows_total Rows sampled with no top_k cutoff (uncapped_top_k).\n\
+             # TYPE rexl3_uncapped_rows_total counter\nrexl3_uncapped_rows_total {}\n\
+             # HELP rexl3_uncapped_widened_rows_total Uncapped rows answered from the top candidates with more tokens kept than the \
+             capped top_k keeps.\n# TYPE rexl3_uncapped_widened_rows_total counter\nrexl3_uncapped_widened_rows_total {}\n\
+             # HELP rexl3_uncapped_full_row_reads_total Uncapped rows sampled from the full logits row read back from the device.\n\
+             # TYPE rexl3_uncapped_full_row_reads_total counter\nrexl3_uncapped_full_row_reads_total {}\n",
+            p.uncapped_rows, p.uncapped_widened, p.uncapped_full_reads
+        ));
+    }
+    out
+}
+
+fn penalised_metrics(p: &gb_engine::PenaltyStats) -> String {
     format!(
         "# HELP rexl3_penalty_rows_total Rows sampled with sampling penalties.\n# TYPE rexl3_penalty_rows_total counter\n\
          rexl3_penalty_rows_total {}\n\
@@ -1145,6 +1167,7 @@ async fn start(
         reasoning_budget,
         constraint,
         penalties,
+        uncapped: p.uncapped_top_k,
     };
     let submit_at = std::time::Instant::now();
     s.handle.metrics.observability.preprocessing.record(submit_at.duration_since(arrival.0));

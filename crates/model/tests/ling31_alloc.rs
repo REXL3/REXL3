@@ -16,6 +16,7 @@ const KV_BLOCKS: usize = 32_768 / 256 + 1;
 
 #[test]
 #[ignore]
+#[cfg(not(rexl3_no_cuda))]
 fn allocations_equal_the_plan() {
     let Some(m) = load(1, KV_BLOCKS * 256, true) else { return };
     let p = AllocParams {
@@ -189,7 +190,7 @@ mod load_pipeline {
         let kvb_rows: Vec<u16> =
             s0[at_kvb as usize..][..kvb_n].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
         let (uk, uvt) =
-            gb_cuda::mla_gated::pack_kv_b(&kvb_rows, gb_cuda::exl3_linear::Dtype::F16, gb_cuda::exl3_linear::Dtype::BF16);
+            gb_cuda::mla_gated::pack_kv_b(&kvb_rows, 64, gb_cuda::exl3_linear::Dtype::F16, gb_cuda::exl3_linear::Dtype::BF16);
         let kvb_dev: Vec<u8> = [&uk, &uvt].into_iter().flat_map(|v| v.iter().flat_map(|x| x.to_le_bytes())).collect();
         assert_eq!(
             kvb_dev,
@@ -353,6 +354,7 @@ mod load_pipeline {
 
         #[test]
         #[ignore = "needs the real pack (REXL3_LING_DIR) and a GB10"]
+        #[cfg(not(rexl3_no_cuda))]
         fn the_real_pack_loads_the_same_bytes_both_ways() {
             let Ok(dir) = std::env::var("REXL3_LING_DIR") else {
                 eprintln!("REXL3_LING_DIR is not set: not run");

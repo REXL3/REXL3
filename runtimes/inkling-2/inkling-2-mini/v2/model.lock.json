@@ -1,0 +1,209 @@
+{
+  "schema": "rexl3.model-lock.v1",
+  "packs": {
+    "target": {
+      "repo": "REXL3/Inkling-2-Mini-EXL3-4.23bpw-SAGE-REXL3",
+      "revision": "852fd50d1a8449fa89554f1dde4c2d0583234493",
+      "fingerprint": "sha256:5edbf7b50399a31cd1699905d948db972ca588980a87e921edfa16757e6aaaa9",
+      "license": "Apache-2.0 (pack LICENSE and NOTICE; base model thinkingmachines/Inkling-2-Mini, Apache-2.0, revision ed40e7da625f594fc9c4990f5f66be24873c22d7)",
+      "files": {
+        "LICENSE": {
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+          "bytes": 11358
+        },
+        "NOTICE": {
+          "sha256": "e77de73147f7fc22d2b60f41b1dad319d6838e00f1eb97dcfbf77b03f6c5b784",
+          "bytes": 511
+        },
+        "PACK_FORMAT.json": {
+          "sha256": "5a26a48a874571c6bc44613c02e3993dd604f0914daaa3bcf802d4ead9bf5d5a",
+          "bytes": 536
+        },
+        "SOURCE_CONFIG.json": {
+          "sha256": "a7a349601f0984c4abf999c480ef775d8567d21f5f84b4e8a3e035b44f288dc2",
+          "bytes": 2722
+        },
+        "SOURCE_MODEL_CARD.md": {
+          "sha256": "02f4cd9085aebde693ba95bfefca487eb6c098fccce6fe826fd8e90dfac56034",
+          "bytes": 54831
+        },
+        "chat_template.jinja": {
+          "sha256": "53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc",
+          "bytes": 6868
+        },
+        "config.json": {
+          "sha256": "73e2f58018d6224ce30a959191865abbf0029cc8f01ec2d0b99e72dfb3038d87",
+          "bytes": 2774
+        },
+        "generation_config.json": {
+          "sha256": "a08737c07a65a8fdf69f7cf086576210e5aad4b241437090b26d7b0c4f7905f7",
+          "bytes": 98
+        },
+        "head/head.safetensors": {
+          "sha256": "947469f1c5d6991cc25e36f45c9a1de51008a6cbcb2962db905aa0a5e865a147",
+          "bytes": 232060532
+        },
+        "head/model.safetensors.index.json": {
+          "sha256": "e5c3081da7f3aee13d0eb4c235e76fb19daad8708ae54e11ba98f808ce2cdcbd",
+          "bytes": 275
+        },
+        "markov-fold.safetensors": {
+          "sha256": "aecc5fe1308551d53d034b12e61712511a78cb46e1a238b69b45ba6a145cd467",
+          "bytes": 102830308
+        },
+        "model-00001-of-00025.safetensors": {
+          "sha256": "cb50c34fabf85c7e0cd8534945f83cbabec3e2c9ac5fe5f591401e1a1423a562",
+          "bytes": 533431536
+        },
+        "model-00002-of-00025.safetensors": {
+          "sha256": "6ddfc084263ed3b33a4a609bfdf219b81343ddb131db0b65da3fdf28c5056809",
+          "bytes": 533431536
+        },
+        "model-00003-of-00025.safetensors": {
+          "sha256": "bc4b5482a54553b36e54b967a8651aaa7ba50937537c00e00d96a05d91070804",
+          "bytes": 533431536
+        },
+        "model-00004-of-00025.safetensors": {
+          "sha256": "d94d6ca3c862c24a9f2e0c6067517eda7d28819443d1c5187c7aa3bb85ae2853",
+          "bytes": 533431536
+        },
+        "model-00005-of-00025.safetensors": {
+          "sha256": "8fb19c0e5daaa115dc2720e72fbd4ee6cff1a7775350e0ec8866f07241727693",
+          "bytes": 533431536
+        },
+        "model-00006-of-00025.safetensors": {
+          "sha256": "8bb541c0fb1b7523d93eb7d23353f3b09542e5502b960ef459866cf51ed06fc6",
+          "bytes": 533736112
+        },
+        "model-00007-of-00025.safetensors": {
+          "sha256": "ca5f7051cb98c5564a37a779c9ff7edf56bc6474498f5e0373d8f620130a1480",
+          "bytes": 538151584
+        },
+        "model-00008-of-00025.safetensors": {
+          "sha256": "f3a64e1b2493c4a1b2321258dd091a5e0bec741e75e792adc65ab3cdf04e7b40",
+          "bytes": 538151584
+        },
+        "model-00009-of-00025.safetensors": {
+          "sha256": "611ef39edbb2b482d9dfc66758365214548ebb1a7f8d544c8252da09112c7d5f",
+          "bytes": 538151584
+        },
+        "model-00010-of-00025.safetensors": {
+          "sha256": "c96ceabbe4336201447edaae2a2c90d32861c79a7fead8457f8c871662861cd5",
+          "bytes": 538151584
+        },
+        "model-00011-of-00025.safetensors": {
+          "sha256": "7f2944905f11cc2e008269acb74449ff7dbc31156e8d359f387b13f98c0079eb",
+          "bytes": 538153168
+        },
+        "model-00012-of-00025.safetensors": {
+          "sha256": "dbe5ea1cedee3a643d57d31a95fff2ecd0084b9063f6d9c220507867adc90993",
+          "bytes": 538457752
+        },
+        "model-00013-of-00025.safetensors": {
+          "sha256": "8e1b1b153a20e48746e41a16720c53ce3b1c4f7c8e1929415ec855c1e950d61d",
+          "bytes": 538153168
+        },
+        "model-00014-of-00025.safetensors": {
+          "sha256": "d9eb5f8f5118c147c4c257d5ab8350fda109a2ca075daff397aebffb05e77844",
+          "bytes": 538153168
+        },
+        "model-00015-of-00025.safetensors": {
+          "sha256": "f342d1f4bfa7496bfd67bf7dd83a440196d74e851f8892ba15e31552151c3186",
+          "bytes": 538153168
+        },
+        "model-00016-of-00025.safetensors": {
+          "sha256": "dac3dbe965d6a0481714441b4b6efb67c5d074f84e3d5b0216daec4b3ce2e79a",
+          "bytes": 538153168
+        },
+        "model-00017-of-00025.safetensors": {
+          "sha256": "5a5aa1ad54180e20ffd1f2094ef264b1a64d3ab070278e0d209fb5ebaece5044",
+          "bytes": 538153168
+        },
+        "model-00018-of-00025.safetensors": {
+          "sha256": "dbaf5c20b2276b79cc47712dc0a40270d44e1f8878ad3ce72737ff57d1650fc1",
+          "bytes": 538457752
+        },
+        "model-00019-of-00025.safetensors": {
+          "sha256": "e99f7fe23502e56fe0a44f47307dc49a09195124e7d8e401137c127eba74c1ee",
+          "bytes": 533433104
+        },
+        "model-00020-of-00025.safetensors": {
+          "sha256": "517f0cd2df28f4b4679aaf78e0aa94f416581be75d0797e22447ed4a6a6a8967",
+          "bytes": 533433104
+        },
+        "model-00021-of-00025.safetensors": {
+          "sha256": "9f6b6dfd1a360da4f3e6a1e5ab3c454f2957bfbb332bd8f4c70fdfbdca062bff",
+          "bytes": 660835184
+        },
+        "model-00022-of-00025.safetensors": {
+          "sha256": "715bc64ee21bc891dfd07f37e355fd357782b06f383e9c8b16c86634921b77f6",
+          "bytes": 660835184
+        },
+        "model-00023-of-00025.safetensors": {
+          "sha256": "4b0afa918345e7e3f114e81a86580313ac226a50675353cff955f526d31b3126",
+          "bytes": 660835184
+        },
+        "model-00024-of-00025.safetensors": {
+          "sha256": "d81791990b4f8537b176d1be92cfcd629dbdc6abf860db01b40c21c2a421e9f0",
+          "bytes": 661139768
+        },
+        "model-00025-of-00025.safetensors": {
+          "sha256": "a2dc65fe28686d822ce86084e62ec05c3319bd51f415afd311892a677e55c7f4",
+          "bytes": 1563855888
+        },
+        "model.safetensors.index.json": {
+          "sha256": "23fddea2819cf8a96ccb5677d5c35d51a6fc93e5674b074ef3b1b4442d6b7960",
+          "bytes": 3299525
+        },
+        "mtp.safetensors": {
+          "sha256": "44a66e6fdc88a0124dccbc0a38411a8f109276deb7e4d1063e0661eb0e875a76",
+          "bytes": 236572756
+        },
+        "processor_config.json": {
+          "sha256": "d7350adce18c8be4b607f261c8f0f7eabbf720bb7aaf648a43d4f8372bbacc2d",
+          "bytes": 461
+        },
+        "special_tokens_map.json": {
+          "sha256": "c16f44b3594563d82743ddb0417a2be1bfe3e2000dfad2da4b8f32554593e1a0",
+          "bytes": 529
+        },
+        "tiktoken/tokenizer.model": {
+          "sha256": "f170372dd655728909228220d77cf6b8104a59f38a91262a7d2c4027906ec0d8",
+          "bytes": 3386494
+        },
+        "tokenizer.json": {
+          "sha256": "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6",
+          "bytes": 26178678
+        },
+        "tokenizer_config.json": {
+          "sha256": "bf09342d285139fd37ce10c70878af1d52cb390e9901e10248654293a80ee636",
+          "bytes": 13235
+        }
+      }
+    },
+    "draft": {
+      "repo": "r0b0tlab/Inkling-2-Mini-DFlash2-EXL3-4.00bpw-SAGE-REXL3",
+      "revision": "cb45a3285a600bd37f0642ce13a00bb1ec9d0b69",
+      "fingerprint": "sha256:79d3e882e51b3e457c0f84b96e6939afaf2017e964f0847e763fb9eb27abbee8",
+      "license": "Apache-2.0 (pack LICENSE; the draft is incoai/Inkling-2-Mini-DFlash2, Apache-2.0, as quantized by REXL3)",
+      "files": {
+        "config.json": {
+          "sha256": "e38a65a0606b7c8830851537a949b479fe0ada745d118f42efc78ee2bd817e7a",
+          "bytes": 1733
+        },
+        "model.safetensors": {
+          "sha256": "53d6fcbec881e0b7b6d987d629187299f27d0997ec2141caf1d7cd8598cb44b8",
+          "bytes": 423364376
+        },
+        "model.safetensors.index.json": {
+          "sha256": "cf4f920601b63428802d63f6826b15f47b1f8dfc70f25165bd4eb9f7034f62ec",
+          "bytes": 10821
+        },
+        "quantization_config.json": {
+          "sha256": "7fd29e2126d2880e594a0cd994b82327853701554e86202babcde2fdfaa695f7",
+          "bytes": 34544
+        }
+      }
+    }
+  }
+}

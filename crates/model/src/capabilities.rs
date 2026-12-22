@@ -258,7 +258,11 @@ pub fn family(id: &str) -> Option<Capabilities> {
             shape_rules: vec![MINICPM_SHAPES],
             ..base("minicpmv4_7", minicpm_roles(RoleMenu::stored()), qwen3_5_capture())
         },
-        // whole widths with `mul1` (`qwen_flash_next::inventory`, checked before the bind); the tower is not built
+        // whole widths with `mul1` (`qwen_flash_next::inventory`, checked before the bind); the vision tower is built
+        // (`vision_flash_next`, the Qwen3.8 encoder of `vision.rs` at the 2560-wide rows): an EXL3 pack of its own at whole
+        // widths, as the Qwen3.8 tower is. The role is accurate to this build: the component is in `BUILT_COMPONENTS` and the probe
+        // names no unbuilt vision, and a pack that carries no tower still boots and serves text (a request with an image is refused
+        // by naming the missing tower), so declaring the role never promises something a boot cannot do.
         "qwen_flash_next" => base(
             "qwen_flash_next",
             vec![
@@ -270,7 +274,7 @@ pub fn family(id: &str) -> Option<Capabilities> {
                 ("router", RoleMenu::stored()),
                 ("embed", RoleMenu::stored()),
                 ("norm", RoleMenu::stored()),
-                ("vision", RoleMenu::stored().none("not servable yet: the vision tower is not built for this family")),
+                ("vision", RoleMenu::quantized(w())),
             ],
             no_capture(),
         ),
@@ -289,7 +293,7 @@ pub fn family(id: &str) -> Option<Capabilities> {
                 ("residual", RoleMenu::stored()),
                 ("embed", RoleMenu::stored()),
                 ("norm", RoleMenu::stored()),
-                ("vision", RoleMenu::stored().none("not servable yet: the vision tower is not built for this family")),
+                ("vision", RoleMenu::quantized(w())),
             ],
             no_capture(),
         ),

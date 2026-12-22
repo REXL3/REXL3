@@ -36,6 +36,10 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           path: candidate
           persist-credentials: false
+          # actions/checkout refuses a fork head under pull_request_target unless this is set. It is safe here only
+          # because the candidate is data: every later step runs base tools that read it, and nothing installs,
+          # imports or executes a candidate file (tools/test_workflows.py checks this).
+          allow-unsafe-pr-checkout: true
       # Same authenticated dev assets as verify: protected base code, validated registry entries and
       # diff-scoped candidate trees. Legacy tags derive from runtime_id; unified tags use approve_tag.
       - name: Download the authenticated dev release assets for the candidate trees

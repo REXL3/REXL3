@@ -114,4 +114,8 @@ impl Pack {
     pub fn has_group(&self, prefix: &str) -> bool {
         self.ck.groups.contains_key(prefix)
     }
+
+    pub fn has_plain(&self, name: &str) -> bool {
+        self.ck.plain.contains_key(name)
+    }
 }

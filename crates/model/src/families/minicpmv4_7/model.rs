@@ -59,7 +59,7 @@ use gb_cuda::attention::{self, BlockTable, PagedKv, RowIndex};
 use gb_cuda::exl3_linear::{Dtype, Exl3Weights, MAX_DECODE_ROWS};
 use gb_cuda::gdn::{self, Batch, PreInputs, PreWeights, Record};
 use gb_cuda::glue::AttnPrepCfg;
-use gb_cuda::graph::{is_sticky, CaptureError, Graph};
+use gb_cuda::graph::{is_capture_code, is_sticky, CaptureError, Graph};
 use gb_cuda::{fmoe, fn_moe, glue, logprob, DevBuf, Stream};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -483,6 +483,8 @@ pub struct MiniCpmModel {
     graphs: GraphLru<WindowKey, Graph>,
     attn_ctx: Option<usize>,
     use_graphs: bool,
+    /// Window captures the runtime refused in a row (see [`CaptureRefusals`]).
+    refusals: CaptureRefusals,
     /// A page table change made outside a forward that the device table has not seen yet.
     table_dirty: bool,
     bytes: ModelBytes,
@@ -653,6 +655,7 @@ impl MiniCpmModel {
             graphs: GraphLru::new(GRAPH_CACHE_CAP),
             attn_ctx: None,
             use_graphs: env_on("REXL3_GRAPHS"),
+            refusals: CaptureRefusals::default(),
             table_dirty: false,
             bytes: ModelBytes { scratch: 0, workspaces: 0, window_records: 0 },
             spec: None,
@@ -1766,35 +1769,55 @@ impl MiniCpmModel {
         body: impl Fn(&mut Self) -> Result<(), ModelError>,
     ) -> Result<(), ModelError> {
         if map.get(&key).is_none() {
+            // A refusal runs this window eagerly and leaves the map untouched, so the next window of this shape tries again; the body
+            // changes no host state a second run would apply twice (its writes are device buffers and `last_rows`, which it sets).
             let cap = match Graph::begin(&self.stream) {
                 Ok(c) => c,
                 Err(e) if begin_refusal_is_fatal(&e) => return Err(ModelError::Cuda(e)),
                 Err(e) => {
-                    eprintln!("rexl3 level=warn graph capture refused ({e}): running MiniCPM-V-4.7 windows eagerly");
-                    self.use_graphs = false;
+                    self.capture_refused("begin", &e);
                     return body(self);
                 }
             };
             let ran = body(self);
             match cap.finish(ran) {
                 Ok(g) => {
+                    self.refusals.captured();
                     // the victims' launches are done before they are destroyed: `make_room` waits for the stream first
                     map.make_room(|| self.stream.sync()).map_err(ModelError::Cuda)?;
                     map.insert(key, g);
                 }
-                Err(CaptureError::Closure(e)) => return Err(e),
+                Err(CaptureError::Closure(e)) => {
+                    if !closure_refusal_falls_back(&e) {
+                        return Err(e);
+                    }
+                    self.capture_refused("closure", &e);
+                    return body(self);
+                }
                 Err(e) => {
                     if let Some(f) = e.fatal() {
                         return Err(ModelError::Cuda(gb_cuda::CudaError(f.0)));
                     }
-                    eprintln!("rexl3 level=warn {e}: running MiniCPM-V-4.7 windows eagerly");
-                    self.use_graphs = false;
+                    self.capture_refused("finish", &e);
                     return body(self);
                 }
             }
         }
         map.peek(&key).expect("a graph resident after its capture").launch(&self.stream)?;
         Ok(())
+    }
+
+    /// Count a refused window capture and log it; past [`CaptureRefusals::DISABLE_AT`] in a row, windows stop capturing.
+    fn capture_refused(&mut self, arm: &str, why: &dyn std::fmt::Display) {
+        let off = self.refusals.refused();
+        if off {
+            self.use_graphs = false;
+        }
+        eprintln!(
+            "rexl3 level=warn event=graph_capture_refused site=minicpmv47_window arm={arm} refusals={}/{} graphs_off={off} {why}: running this MiniCPM-V-4.7 window eagerly",
+            self.refusals.run(),
+            CaptureRefusals::DISABLE_AT
+        );
     }
 }
 
@@ -1805,10 +1828,101 @@ pub fn begin_refusal_is_fatal(e: &gb_cuda::CudaError) -> bool {
     is_sticky(e.0)
 }
 
+/// Whether a capture whose own launches failed (`CaptureError::Closure`) runs the same work eagerly instead of failing: only when the
+/// failure is the runtime refusing the capture (a 900-series code such as 901 `cudaErrorStreamCaptureInvalidated`, see
+/// `gb_cuda::graph::is_capture_code`), which another thread's work on the legacy stream can cause and which leaves the device usable.
+/// Every other error (a sticky device fault, lost state, a bad request) returns as it is.
+pub fn closure_refusal_falls_back(e: &ModelError) -> bool {
+    matches!(e, ModelError::Cuda(c) if is_capture_code(c.0))
+}
+
+/// Consecutive capture refusals of one graph cache. A refusal runs the work eagerly and leaves graphs on, so a transient one (vision
+/// encoding on another thread during the first captures) does not cost the rest of the process its graphs; [`Self::DISABLE_AT`]
+/// refusals in a row switch them off, so a capture that can never succeed is not retried forever.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CaptureRefusals {
+    run: u32,
+    total: u64,
+}
+
+impl CaptureRefusals {
+    pub const DISABLE_AT: u32 = 4;
+
+    /// Count a refusal; true when graphs should now be switched off.
+    pub fn refused(&mut self) -> bool {
+        self.run += 1;
+        self.total += 1;
+        self.run >= Self::DISABLE_AT
+    }
+
+    /// A capture succeeded: the run of refusals ends.
+    pub fn captured(&mut self) {
+        self.run = 0;
+    }
+
+    /// Refusals in the current run.
+    pub fn run(&self) -> u32 {
+        self.run
+    }
+
+    /// Refusals over the life of the cache.
+    pub fn total(&self) -> u64 {
+        self.total
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use gb_engine::RowRequest;
+
+    #[test]
+    fn a_capture_refusal_inside_the_closure_runs_eagerly_and_a_device_fault_stays_fatal() {
+        use gb_cuda::CudaError;
+        // 901 is what the co-maintainer's cold vision + text burst hit; every 900-series refusal goes the same way
+        for code in 900..=910 {
+            assert!(closure_refusal_falls_back(&ModelError::Cuda(CudaError(code))), "{code} must fall back to eager");
+        }
+        // sticky device faults, lost state and request errors are returned as they are
+        for code in [700, 719] {
+            assert!(!closure_refusal_falls_back(&ModelError::Cuda(CudaError(code))), "{code} is a sticky device fault");
+            assert!(ModelError::Cuda(CudaError(code)).is_fatal());
+        }
+        assert!(!closure_refusal_falls_back(&ModelError::StateLost("x".into())));
+        assert!(!closure_refusal_falls_back(&ModelError::Request("x".into())));
+        // the begin arm keeps its rule: only a sticky fault stops the process
+        assert!(!begin_refusal_is_fatal(&CudaError(901)) && begin_refusal_is_fatal(&CudaError(700)));
+    }
+
+    #[test]
+    fn graphs_stay_on_after_a_transient_refusal_and_go_off_after_a_run_of_them() {
+        let mut r = CaptureRefusals::default();
+        for _ in 1..CaptureRefusals::DISABLE_AT {
+            assert!(!r.refused(), "a refusal short of the run leaves graphs on");
+        }
+        r.captured();
+        assert_eq!((r.run(), r.total()), (0, u64::from(CaptureRefusals::DISABLE_AT - 1)));
+        for i in 1..=CaptureRefusals::DISABLE_AT {
+            assert_eq!(r.refused(), i == CaptureRefusals::DISABLE_AT, "refusal {i} in a row");
+        }
+    }
+
+    /// Every capture arm of the family goes through the filter: none returns a closure's error unfiltered (the 901 exit of a cold
+    /// vision + text burst), and none switches graphs off for the process on its first refusal.
+    #[test]
+    fn no_capture_arm_of_the_family_returns_a_refusal_unfiltered() {
+        for (file, src) in [("model.rs", include_str!("model.rs")), ("dspark.rs", include_str!("dspark.rs"))] {
+            let code: String = src.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+            let raw = ["Err(CaptureError::Closure(e)) => ", "return Err(e)"].concat();
+            assert!(!code.contains(&raw), "{file}: a Closure arm returns its error without `closure_refusal_falls_back`");
+            assert!(code.contains("closure_refusal_falls_back(&e)"), "{file}: the Closure arm is filtered");
+            let latch = ["use_graphs = ", "false;"].concat();
+            for (i, _) in code.match_indices(&latch) {
+                let before = &code[i.saturating_sub(120)..i];
+                assert!(before.contains("if off {"), "{file}: graphs are switched off only after a run of refusals");
+            }
+        }
+    }
 
     #[test]
     fn attention_grid_buckets_cover_their_window_and_nothing_larger() {

@@ -140,7 +140,7 @@ pub fn qhead_auto_bits(vocab_env: Option<&str>, head_bits: usize, free_bytes: u6
 
 /// The programmatic-dependent-launch (PDL) mask a boot sets: `REXL3_GLM_PDL` (the registered `0..=7` override) when it
 /// parses, else `gb_cuda::exl3_linear::pdl_bits::ALL` on `sm_120+` (`compute_capability() >= (12, 0)`, the Blackwell
-/// GB10 `sm_121` / `sm_120` devices) and `0` on older GPUs (also the no-CUDA stub). Always masked to the three PDL bits.
+/// GB10 `sm_121` / `sm_120` devices) and `0` on older GPUs (also the no-CUDA stub). Always masked to the PDL bits.
 pub fn pdl_mask_for_env(env: Option<&str>, cc: Option<(i32, i32)>) -> i32 {
     let blackwell = cc.is_some_and(|(major, minor)| (major, minor) >= (12, 0));
     let default = if blackwell { gb_cuda::exl3_linear::pdl_bits::ALL } else { 0 };
@@ -1219,7 +1219,7 @@ mod tests {
     #[test]
     fn pdl_defaults_to_all_on_blackwell_respects_the_registered_override_and_stays_off_elsewhere() {
         let all = gb_cuda::exl3_linear::pdl_bits::ALL;
-        assert_eq!(all, 7);
+        assert_eq!(all, 15);
         assert_eq!(pdl_mask_for_env(None, Some((12, 0))), all, "sm_120 GB10 gets the full PDL mask");
         assert_eq!(pdl_mask_for_env(None, Some((12, 1))), all, "sm_121 GB10 gets the full PDL mask");
         assert_eq!(pdl_mask_for_env(None, Some((9, 0))), 0, "Hopper stays serial");
@@ -1230,7 +1230,7 @@ mod tests {
         assert_eq!(pdl_mask_for_env(Some("7"), Some((8, 9))), 7, "REXL3_GLM_PDL can force it on an older device");
         assert_eq!(pdl_mask_for_env(Some(""), Some((12, 1))), all, "empty uses the default");
         assert_eq!(pdl_mask_for_env(Some("nope"), Some((12, 1))), all, "unparseable uses the default");
-        assert_eq!(pdl_mask_for_env(Some("-1"), Some((12, 1))), all, "masked to 3 bits");
+        assert_eq!(pdl_mask_for_env(Some("-1"), Some((12, 1))), all, "masked to all four bits");
     }
 
     #[test]

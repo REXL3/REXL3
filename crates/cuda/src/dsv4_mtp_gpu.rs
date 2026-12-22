@@ -1111,7 +1111,14 @@ impl DsparkGpu {
             let mut ms_mut = ms.as_mut();
             if let Some(last) = stages.last() {
                 if let Some(hw) = &last.lm_head_exl3 {
-                    let need = crate::exl3_linear::linear_workspace_bytes(cfg.block_size, cfg.dim, cfg.vocab, hw.bits);
+                    // A drafted head can be a half-integer width too (`k2` = 3/5/7), so the workspace is sized from the
+                    // ceiling of `k2 / 2` — as the trunk head is (`model.rs`) — and the launch below is `forward_any`.
+                    let need = crate::exl3_linear::linear_workspace_bytes(
+                        cfg.block_size,
+                        cfg.dim,
+                        cfg.vocab,
+                        hw.k2.div_ceil(2) as usize,
+                    );
                     if let Some(m) = ms_mut.as_mut() {
                         m.ensure_workspace(need)?;
                     } else if (ws as usize) < need {
@@ -2051,7 +2058,7 @@ impl DsparkGpu {
             rmsnorm_dev(&sc.hc16, last.norm.as_ref().unwrap(), rows, d, cfg.eps, st)?;
         }
         if let Some(hw) = &last.lm_head_exl3 {
-            let need = crate::exl3_linear::linear_workspace_bytes(walk_rows, d, vocab, hw.bits);
+            let need = crate::exl3_linear::linear_workspace_bytes(walk_rows, d, vocab, hw.k2.div_ceil(2) as usize);
             let work = match ms.as_mut() {
                 Some(m) => m.ensure_workspace(need)?,
                 None => {
@@ -2063,7 +2070,7 @@ impl DsparkGpu {
                     ws
                 }
             };
-            hw.forward(&sc.hc16, &mut sc.logits, walk_rows, Dtype::F16, Dtype::F32, work, st)?;
+            hw.forward_any(&sc.hc16, &mut sc.logits, walk_rows, Dtype::F16, Dtype::F32, work, st)?;
         } else {
             last.lm_head.as_ref().unwrap().logits(&sc.hc16, &mut sc.logits, walk_rows, st)?;
         }
@@ -2495,11 +2502,17 @@ impl DsparkGpu {
     /// accumulation order, same cycle table, same `>=` tie-break — the result is bit-for-bit the host function's
     /// for the same input vector.
     pub fn schedule_verify_len_launch(&mut self, min_conf: f32, max_drafts: usize, st: &Stream) -> Result<(), CudaError> {
+        let first = self.sched_cycle.is_none() || self.sched_out.is_none();
         if self.sched_cycle.is_none() {
             self.sched_cycle = Some(DevBuf::from_slice(&Self::VERIFY_CYCLE_MS)?);
         }
         if self.sched_out.is_none() {
             self.sched_out = Some(DevBuf::zeroed(4)?);
+        }
+        if first {
+            // `from_slice` (a pageable copy) and `zeroed` (a `cudaMemset`) run on the legacy default stream, which a
+            // non-blocking `st` does not wait for: finish them before the first launch reads the table and writes `out`.
+            crate::rt::device_sync()?;
         }
         let cycle = self.sched_cycle.as_ref().unwrap();
         let out = self.sched_out.as_ref().unwrap();

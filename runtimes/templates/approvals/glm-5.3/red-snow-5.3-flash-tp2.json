@@ -29,6 +29,21 @@
       "runtime_id": "redsnow-5.3-flash-tp2-sage-4.91",
       "source_commit": "5dc1d10c4cee1364e7a5d69066777a7d1f6afd0e",
       "source_tree": "1e8616d08295c114fd486927b720095d88406482"
+    },
+    "glm-5.3/red-snow-5.3-flash-tp2/v4": {
+      "approval_sha256": "c82922b4330ab90bed904fb0b0802497d73dae4b39e5411e31fbf10d729a0f8e",
+      "approve_tag": "engine-v0.1.5-5b710c61",
+      "binary_sha256": "438ecd8692cec6884531afb6dcad00d0eb8a37810b3434ee687cad945bad2b5d",
+      "profiles": {
+        "redsnow-tp2-512k": {
+          "receipt": {
+            "sha256": "25ec3b6edb4ab4e53bd76287c2a658c8e87a836647e45f67d095c33f761e16ee"
+          }
+        }
+      },
+      "runtime_id": "redsnow-5.3-flash-tp2-sage-4.91",
+      "source_commit": "5b710c61554ea4a65ba798a32e3405a12ce3a9c1",
+      "source_tree": "cccd4ba24b6092b664f4a546b70c036dac1c2dd1"
     }
   },
   "schema": "rexl3.approval-registry.v1"

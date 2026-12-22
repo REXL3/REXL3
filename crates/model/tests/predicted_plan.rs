@@ -104,6 +104,7 @@ fn ling_plan_at(free: u64, slots: usize) -> Result<gb_model::plan::MemoryPlan, P
         family_floor_bytes(3 * GIB),
         slots,
         32_768,
+        0, // no vision tower on a text plan
         AUTO,
         snapshot_fixed_bytes(&c, true),
         32_768,

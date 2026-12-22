@@ -4,7 +4,8 @@
 //! Backend integration (text prompts only until Flash-Next vision is built):
 //! * At boot reserve `budget.snapshot_slots * snapshot_bytes(cfg, mtp)` outside admission and
 //!   `budget.page_blocks` extra KV pages (none for a pool-page cache, `page_blocks == 0`: its entries keep idle pages of the KV pool, and the
-//!   engine's room step evicts them, `FlashNextModel::kv_pool_room`); construct `SnapshotArena::new(model, budget)` once.
+//!   engine's room step evicts them, `FlashNextModel::kv_pool_room`); construct `SnapshotArena::new(model, budget)` once. The budget is
+//!   `budget_for_bytes_with_kv(cfg, mtp, kv_fmt, bytes)`: a page is priced in the model's KV format (bf16, int8 or q4).
 //! * `prefix_store` returns `caps(&arena, fingerprint, pin_name)`; `prefix_path(total)` returns
 //!   `path(total)` only when the arena exists. The fingerprint identifies the upstream pack description and sidecar headers,
 //!   not merely its directory; `pin_name` is `exl3_linear::prefill_pin_name()`.
@@ -25,11 +26,13 @@
 //! from the whole prompt, so split and one-row tails use the same pinned GEMM arithmetic.
 
 use super::config::FlashNextConfig;
+use super::memory::{kv_row, KvRow};
 use super::model::{FlashNextModel, PLE_RING, QSA_RING};
 use crate::error::ModelError;
 use crate::forward::{Candidates, PrefillPath};
 use crate::kvtables::BLOCK_TOKENS;
 use crate::rows::RowBatch;
+use gb_cuda::qfn_kv::QfnKvFmt;
 use gb_cuda::{qsa, DevBuf};
 use gb_engine::prefix::{Captured, PrefixCaps, PrefixHandle};
 use gb_engine::RowRequest;
@@ -44,10 +47,35 @@ pub fn path(total: usize) -> Option<u32> {
 /// The namespace covers pack identity, path (also included separately in index keys), and
 /// arithmetic choices. No snapshots persist across boots. Do not key only by the pack path.
 pub fn namespace_of(fingerprint: &str, pinned_algorithm: &str, mtp: bool) -> u64 {
-    let key = format!(
-        "rexl3-flash-next-prefix-v2|{fingerprint}|path={PATH_ID}|arith=pinned-tiled-per-row-router-hcx-coopmk-qsa1-ple-prefill-native-attn|pin={pinned_algorithm}|page={BLOCK_TOKENS}|kv=bf16x2|gdn=f32+bf16|ple=f16|qsa=f16|mtp={mtp}"
-    );
+    namespace_of_with_kv(fingerprint, pinned_algorithm, mtp, QfnKvFmt::Bf16)
+}
+/// [`namespace_of`] for a cache in `kv_fmt`: the bf16 key text is unchanged, and an int8 or q4 cache never shares an entry with it.
+pub fn namespace_of_with_kv(fingerprint: &str, pinned_algorithm: &str, mtp: bool, kv_fmt: QfnKvFmt) -> u64 {
+    namespace_of_with_kv_fp8(fingerprint, pinned_algorithm, mtp, kv_fmt, false)
+}
+/// [`namespace_of_with_kv`] with the Qwen4-MoE E4M3 prefill arm named when it is enabled (`fp8_prefill`): the prefill
+/// arithmetic changes a prompt's KV bits, so a snapshot taken with the fp16 pinned arm must never be restored into a
+/// model running the FP8 arm (or the reverse). `false` leaves the key text byte-for-byte the legacy one.
+pub fn namespace_of_with_kv_fp8(
+    fingerprint: &str,
+    pinned_algorithm: &str,
+    mtp: bool,
+    kv_fmt: QfnKvFmt,
+    fp8_prefill: bool,
+) -> u64 {
+    let key = namespace_key_with(fingerprint, pinned_algorithm, mtp, kv_fmt, fp8_prefill);
     key.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
+}
+/// The text the namespace hashes: pack identity, path, pinned arithmetic, page size, and the KV format (`kv=bf16x2` for bf16).
+fn namespace_key(fingerprint: &str, pinned_algorithm: &str, mtp: bool, kv_fmt: QfnKvFmt) -> String {
+    namespace_key_with(fingerprint, pinned_algorithm, mtp, kv_fmt, false)
+}
+fn namespace_key_with(fingerprint: &str, pinned_algorithm: &str, mtp: bool, kv_fmt: QfnKvFmt, fp8_prefill: bool) -> String {
+    let arm = if fp8_prefill { "|fp8_prefill=1" } else { "" };
+    format!(
+        "rexl3-flash-next-prefix-v2|{fingerprint}|path={PATH_ID}|arith=pinned-tiled-per-row-router-hcx-coopmk-qsa1-ple-prefill-native-attn|pin={pinned_algorithm}|page={BLOCK_TOKENS}|kv={}x2|gdn=f32+bf16|ple=f16|qsa=f16|mtp={mtp}{arm}",
+        kv_fmt.name()
+    )
 }
 
 /// Full pages are shared, and the last partial page gets a private full-plane copy.
@@ -118,18 +146,27 @@ pub fn snapshot_bytes(cfg: &FlashNextConfig, mtp: bool) -> u64 {
 pub fn snapshot_bytes_with(cfg: &FlashNextConfig, mtp: bool, draft: bool) -> u64 {
     snapshot_bytes(cfg, mtp) + if draft { cfg.member.draft_geom().window_snapshot_bytes() } else { 0 }
 }
-pub fn page_bytes(cfg: &FlashNextConfig, mtp: bool) -> u64 {
+/// Bytes of one KV page across the layers that cache it, in the format `kv_fmt`: K and V rows of [`kv_row`] and the fp16 QSA pool.
+pub fn page_bytes_with_kv(cfg: &FlashNextConfig, mtp: bool, kv_fmt: QfnKvFmt) -> u64 {
     let layers = cfg.full_layers() + usize::from(mtp);
-    let kv = 2 * BLOCK_TOKENS * cfg.kv_heads * cfg.head_dim * 2;
+    let kv = 2 * BLOCK_TOKENS * kv_row(cfg, kv_fmt).total() as usize;
     let pool = (BLOCK_TOKENS / qsa::CR) * cfg.indexer_head_dim * 2;
     (layers * (kv + pool)) as u64
+}
+/// [`page_bytes_with_kv`] for the bf16 cache.
+pub fn page_bytes(cfg: &FlashNextConfig, mtp: bool) -> u64 {
+    page_bytes_with_kv(cfg, mtp, QfnKvFmt::Bf16)
 }
 /// Feed this budget into the upstream memory planner BEFORE sizing the admitted KV pool:
 /// snapshot slots consume `snapshot_slots * snapshot_bytes`, and `page_blocks` additional
 /// physical KV pages consume `page_blocks * page_bytes`. Admission only sees the original
 /// KV share, never those additional cache pages. Zero means the cache is off.
 pub fn budget_for_bytes(cfg: &FlashNextConfig, mtp: bool, bytes: u64) -> CacheBudget {
-    CacheBudget::fit(bytes, snapshot_bytes(cfg, mtp), page_bytes(cfg, mtp))
+    budget_for_bytes_with_kv(cfg, mtp, QfnKvFmt::Bf16, bytes)
+}
+/// [`budget_for_bytes`] for a cache in `kv_fmt`: the snapshot slot is the same in every format, a page is [`page_bytes_with_kv`].
+pub fn budget_for_bytes_with_kv(cfg: &FlashNextConfig, mtp: bool, kv_fmt: QfnKvFmt, bytes: u64) -> CacheBudget {
+    CacheBudget::fit(bytes, snapshot_bytes(cfg, mtp), page_bytes_with_kv(cfg, mtp, kv_fmt))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -171,6 +208,10 @@ pub struct SnapshotArena {
     layout: Layout,
     slots: SlotBook,
     budget: CacheBudget,
+    /// The cache format the budget prices and the snapshots copy (the model's `kv_fmt`).
+    kv_fmt: QfnKvFmt,
+    /// Whether this model's Tiled prefill takes the Qwen4-MoE E4M3 arm, which changes the KV bits the snapshot holds.
+    fp8_prefill: bool,
     /// With a DFlash2 draft: per draft layer, its K and V rows of the window of every snapshot (`[snapshots][2048][8 x 128]` bf16);
     /// empty without one.
     draft_k: Vec<DevBuf>,
@@ -181,11 +222,25 @@ impl SnapshotArena {
     pub fn new(m: &FlashNextModel, budget: CacheBudget) -> Result<Self, ModelError> {
         let layout = Layout::from_model(m);
         let draft = m.has_dflash();
+        let (mtp, kv_fmt) = (m.mtp_kv.is_some(), m.kv_fmt());
         if !budget.enabled()
-            || budget.snapshot_bytes != snapshot_bytes_with(&m.cfg, m.mtp_kv.is_some(), draft)
-            || budget.page_bytes != page_bytes(&m.cfg, m.mtp_kv.is_some())
+            || budget.snapshot_bytes != snapshot_bytes_with(&m.cfg, mtp, draft)
+            || budget.page_bytes != page_bytes_with_kv(&m.cfg, mtp, kv_fmt)
         {
             return Err(ModelError::Config("Flash-Next prefix budget does not match model allocations".into()));
+        }
+        // Every cache plane must be the page the budget prices, or each copy addresses the wrong bytes; the snapshot's one-ahead row
+        // must hold a token row of this format.
+        let row = kv_row(&m.cfg, kv_fmt);
+        if m.kv.iter().chain(m.mtp_kv.iter()).any(|kv| kv.block_bytes() != PageRegions::of(row).page_bytes()) {
+            return Err(ModelError::Config(format!(
+                "Flash-Next KV planes are not the {kv_fmt:?} pages the prefix budget prices"
+            )));
+        }
+        if mtp && row.total() as usize > layout.mtp_row {
+            return Err(ModelError::Config(
+                "Flash-Next snapshot's MTP row is smaller than a token row of the cache format".into(),
+            ));
         }
         let bytes = budget
             .snapshot_slots
@@ -200,17 +255,34 @@ impl SnapshotArena {
                 draft_v.push(DevBuf::alloc(per)?);
             }
         }
-        Ok(Self { data: DevBuf::alloc(bytes)?, layout, slots: SlotBook::new(budget.snapshot_slots), budget, draft_k, draft_v })
+        Ok(Self {
+            data: DevBuf::alloc(bytes)?,
+            layout,
+            slots: SlotBook::new(budget.snapshot_slots),
+            budget,
+            kv_fmt,
+            fp8_prefill: super::model::qwen4_prefill_fp8_enabled(m.cfg.member),
+            draft_k,
+            draft_v,
+        })
     }
     pub fn free_count(&self) -> usize {
         self.slots.free.len()
+    }
+    /// Bytes of the trunk's snapshots (the arena without the draft windows a rank with a DFlash2 draft adds): the same on every rank of a
+    /// group.
+    pub fn trunk_bytes(&self) -> u64 {
+        self.data.bytes() as u64
     }
     pub fn allocated_bytes(&self) -> u64 {
         self.data.bytes() as u64 + self.draft_k.iter().chain(&self.draft_v).map(|b| b.bytes() as u64).sum::<u64>()
     }
 }
 pub fn caps(arena: &SnapshotArena, fingerprint: &str, pin_name: &str) -> PrefixCaps {
-    PrefixCaps { namespace: namespace_of(fingerprint, pin_name, arena.layout.mtp_row != 0), budget: arena.budget }
+    PrefixCaps {
+        namespace: namespace_of_with_kv_fp8(fingerprint, pin_name, arena.layout.mtp_row != 0, arena.kv_fmt, arena.fp8_prefill),
+        budget: arena.budget,
+    }
 }
 
 /// Capture after `len` prefill rows; the MTP head must already have processed the known next
@@ -246,8 +318,21 @@ pub fn capture(m: &mut FlashNextModel, a: &mut SnapshotArena, slot: usize, len: 
                 .ok_or_else(|| ModelError::Request("MTP one-ahead page is missing".into()))? as usize;
             let cache = m.mtp_kv.as_ref().ok_or_else(|| ModelError::Request("MTP cache is missing".into()))?;
             let off = page * cache.block_bytes();
-            a.data.copy_range_from(base + lay.mtp_at(), &cache.k, off, lay.mtp_row, &m.stream)?;
-            a.data.copy_range_from(base + lay.mtp_at() + lay.mtp_row, &cache.v, off, lay.mtp_row, &m.stream)?;
+            // The one-ahead token is row 0 of its page: its K and V rows in the cache's format (data, then scales) go to the slot's two
+            // rows, span by span, so a quantized page is never read past its data region into another token's scales.
+            for (plane, plane_base) in [(&cache.k, 0), (&cache.v, lay.mtp_row)] {
+                for (page_off, row_off, n) in PageRegions::of(kv_row(&m.cfg, a.kv_fmt)).token_spans(0) {
+                    if n > 0 {
+                        a.data.copy_range_from(
+                            base + lay.mtp_at() + plane_base + row_off,
+                            plane,
+                            off + page_off,
+                            n,
+                            &m.stream,
+                        )?;
+                    }
+                }
+            }
             let pool_off = page * qsa::PAGE_BLOCKS * qsa::DK * 2;
             a.data.copy_range_from(
                 base + lay.mtp_at() + 2 * lay.mtp_row,
@@ -306,7 +391,7 @@ pub fn restore(
             let src = handle.pages[full] as usize;
             let dst = m.kv_tab.alloc_block(slot).map_err(|e| ModelError::Request(format!("prefix copy-on-write page: {e:?}")))?
                 as usize;
-            copy_page(m, src, dst, len)?;
+            copy_page(m, src, dst, len, a.kv_fmt)?;
         } else if meta.mtp_done {
             // Keep the aligned one-ahead row in a page the resumed slot owns.
             m.kv_tab.alloc_block(slot).map_err(|e| ModelError::Request(format!("prefix MTP page: {e:?}")))?;
@@ -325,10 +410,22 @@ pub fn restore(
         if meta.mtp_done {
             if !partial {
                 let page = m.kv_tab.blocks_of(slot)[full] as usize;
+                let regions = PageRegions::of(kv_row(&m.cfg, a.kv_fmt));
                 let kv = m.mtp_kv.as_mut().ok_or_else(|| ModelError::Request("MTP cache is missing".into()))?;
                 let off = page * kv.block_bytes();
-                kv.k.copy_range_from(off, &a.data, base + lay.mtp_at(), lay.mtp_row, &m.stream)?;
-                kv.v.copy_range_from(off, &a.data, base + lay.mtp_at() + lay.mtp_row, lay.mtp_row, &m.stream)?;
+                for (plane, plane_base) in [(&mut kv.k, 0), (&mut kv.v, lay.mtp_row)] {
+                    for (page_off, row_off, n) in regions.token_spans(0) {
+                        if n > 0 {
+                            plane.copy_range_from(
+                                off + page_off,
+                                &a.data,
+                                base + lay.mtp_at() + plane_base + row_off,
+                                n,
+                                &m.stream,
+                            )?;
+                        }
+                    }
+                }
                 let pool_off = page * qsa::PAGE_BLOCKS * qsa::DK * 2;
                 m.qsa_pool.last_mut().ok_or_else(|| ModelError::Request("MTP pool is missing".into()))?.copy_range_from(
                     pool_off,
@@ -351,6 +448,38 @@ pub fn restore(
     copy
 }
 
+/// The byte regions of one K (or V) page of a cache format, from its token row: every token's data at the page's start, then every
+/// token's scales in the scale region (a bf16 page has none). A page is `BLOCK_TOKENS * (data + scales)` bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PageRegions {
+    data: usize,
+    scales: usize,
+}
+impl PageRegions {
+    fn of(row: KvRow) -> Self {
+        Self { data: row.data as usize, scales: row.scales as usize }
+    }
+    fn data_region(self) -> usize {
+        BLOCK_TOKENS * self.data
+    }
+    fn page_bytes(self) -> usize {
+        BLOCK_TOKENS * (self.data + self.scales)
+    }
+    /// The `(offset, bytes)` of the data and of the scales of tokens `rows..` in the page: the bytes a copy leaves for the tokens
+    /// after the cut, zeroed so the page holds what a from-scratch prefill of `rows` tokens would hold.
+    fn tail(self, rows: usize) -> [(usize, usize); 2] {
+        let rows = rows.min(BLOCK_TOKENS);
+        [
+            (rows * self.data, self.data_region() - rows * self.data),
+            (self.data_region() + rows * self.scales, BLOCK_TOKENS * self.scales - rows * self.scales),
+        ]
+    }
+    /// Token `token`'s row as `(page offset, offset in the snapshot row, bytes)`: its data, then its scales.
+    fn token_spans(self, token: usize) -> [(usize, usize, usize); 2] {
+        [(token * self.data, 0, self.data), (self.data_region() + token * self.scales, self.data, self.scales)]
+    }
+}
+
 /// Copy the partial page to a private block, then scrub every byte at or beyond `len`
 /// (the restored prefix's valid token count inside this page): K/V rows from `len % PAGE`
 /// and QSA pooled-key groups from `len / CR` are zeroed. The copied page afterwards holds
@@ -363,17 +492,27 @@ pub fn restore(
 /// raw-key ring (for the shared rows) and the fresh keys. Scrub is therefore both exact and
 /// free: it is a small memset, and the plan's memory pricing (one page per partial page) is
 /// unchanged.
-fn copy_page(m: &mut FlashNextModel, src: usize, dst: usize, len: usize) -> Result<(), ModelError> {
+fn copy_page(m: &mut FlashNextModel, src: usize, dst: usize, len: usize, kv_fmt: QfnKvFmt) -> Result<(), ModelError> {
     let rows = len % BLOCK_TOKENS; // valid rows in this page; 0 only when the caller would not copy
     assert!(rows != 0, "copy_page is never called for an aligned cut");
+    let regions = PageRegions::of(kv_row(&m.cfg, kv_fmt));
+    let bytes = regions.page_bytes();
     for kv in m.kv.iter_mut().chain(m.mtp_kv.iter_mut()) {
-        let bytes = kv.block_bytes();
-        let row = bytes / BLOCK_TOKENS; // one K (or V) row's bytes in this plane
-        let scrub = (BLOCK_TOKENS - rows) * row;
+        if kv.block_bytes() != bytes {
+            return Err(ModelError::Config(format!(
+                "prefix copy: a cache page is {} bytes, not the {bytes} of {kv_fmt:?}",
+                kv.block_bytes()
+            )));
+        }
         kv.k.copy_within(dst * bytes, src * bytes, bytes, &m.stream)?;
         kv.v.copy_within(dst * bytes, src * bytes, bytes, &m.stream)?;
-        kv.k.memset_range_async(dst * bytes + rows * row, scrub, 0, &m.stream)?;
-        kv.v.memset_range_async(dst * bytes + rows * row, scrub, 0, &m.stream)?;
+        // the data and the scales of every token past `rows` (a bf16 page has no scale region)
+        for (off, n) in regions.tail(rows) {
+            if n > 0 {
+                kv.k.memset_range_async(dst * bytes + off, n, 0, &m.stream)?;
+                kv.v.memset_range_async(dst * bytes + off, n, 0, &m.stream)?;
+            }
+        }
     }
     let pool_bytes = qsa::PAGE_BLOCKS * qsa::DK * 2;
     let group = qsa::DK * 2;
@@ -485,6 +624,18 @@ mod tests {
         assert_ne!(ns, namespace_of("pack-a", "pin-1", false));
     }
     #[test]
+    fn the_fp8_prefill_arm_has_its_own_namespace_and_false_keeps_the_legacy_key() {
+        let off = namespace_of_with_kv("pack-a", "pin-1", true, QfnKvFmt::Bf16);
+        assert_eq!(namespace_of_with_kv_fp8("pack-a", "pin-1", true, QfnKvFmt::Bf16, false), off);
+        assert_eq!(
+            namespace_key_with("pack-a", "pin-1", true, QfnKvFmt::Bf16, false),
+            namespace_key("pack-a", "pin-1", true, QfnKvFmt::Bf16)
+        );
+        let on = namespace_of_with_kv_fp8("pack-a", "pin-1", true, QfnKvFmt::Bf16, true);
+        assert_ne!(on, off, "the E4M3 prefill arm must never share a prefix namespace with the fp16 arm");
+        assert!(namespace_key_with("pack-a", "pin-1", true, QfnKvFmt::Bf16, true).ends_with("|mtp=true|fp8_prefill=1"));
+    }
+    #[test]
     fn snapshot_layout_counts_every_plane_and_the_mtp_ahead_row() {
         let c = FlashNextConfig::from_json(
             &serde_json::from_str::<serde_json::Value>(super::super::config::tests::FLASH_NEXT_CONFIG).unwrap(),
@@ -531,6 +682,98 @@ mod tests {
         assert_eq!(i.page_holders(9), 1);
         i.check().unwrap();
     }
+    #[test]
+    fn the_bf16_key_text_is_unchanged_and_each_format_has_its_own_namespace() {
+        assert_eq!(
+            namespace_key("pack-a", "pin-1", true, QfnKvFmt::Bf16),
+            "rexl3-flash-next-prefix-v2|pack-a|path=1|arith=pinned-tiled-per-row-router-hcx-coopmk-qsa1-ple-prefill-native-attn|pin=pin-1|page=256|kv=bf16x2|gdn=f32+bf16|ple=f16|qsa=f16|mtp=true"
+        );
+        assert_eq!(namespace_of("pack-a", "pin-1", true), namespace_of_with_kv("pack-a", "pin-1", true, QfnKvFmt::Bf16));
+        let ns = |f: QfnKvFmt| namespace_of_with_kv("pack-a", "pin-1", true, f);
+        assert!(
+            ns(QfnKvFmt::Bf16) != ns(QfnKvFmt::Int8)
+                && ns(QfnKvFmt::Int8) != ns(QfnKvFmt::Q4)
+                && ns(QfnKvFmt::Bf16) != ns(QfnKvFmt::Q4)
+        );
+        assert!(namespace_key("pack-a", "pin-1", true, QfnKvFmt::Int8).contains("|kv=int8x2|"));
+        assert!(namespace_key("pack-a", "pin-1", true, QfnKvFmt::Q4).contains("|kv=q4x2|"));
+    }
+    #[test]
+    fn page_bytes_with_kv_is_the_cuda_page_of_every_format() {
+        use crate::families::qwen_flash_next::memory::memory_profile_with_kv;
+        use gb_cuda::attention::KvHeads;
+        let c = FlashNextConfig::from_json(
+            &serde_json::from_str::<serde_json::Value>(super::super::config::tests::FLASH_NEXT_CONFIG).unwrap(),
+        )
+        .unwrap();
+        let opts = crate::memory::MemoryOptions { mtp: true, vision: None, ..crate::memory::MemoryOptions::serving_defaults() };
+        for fmt in [QfnKvFmt::Bf16, QfnKvFmt::Int8, QfnKvFmt::Q4] {
+            for mtp in [false, true] {
+                // K and V of every attention layer (the trunk's, and the MTP layer's when it drafts), and the fp16 pool's 16,384 B a page
+                let layers = c.full_layers() as u64 + u64::from(mtp);
+                let want = layers * (2 * fmt.block_bytes(KvHeads::Two) as u64 + 16_384);
+                assert_eq!(page_bytes_with_kv(&c, mtp, fmt), want, "{fmt:?} mtp {mtp}");
+            }
+            assert_eq!(
+                page_bytes_with_kv(&c, true, fmt),
+                memory_profile_with_kv(&c, &opts, fmt).unwrap().kv_page_bytes(),
+                "{fmt:?}"
+            );
+        }
+        assert_eq!(page_bytes(&c, true), page_bytes_with_kv(&c, true, QfnKvFmt::Bf16));
+        assert_eq!(
+            budget_for_bytes_with_kv(&c, true, QfnKvFmt::Int8, 1 << 40).page_bytes,
+            page_bytes_with_kv(&c, true, QfnKvFmt::Int8)
+        );
+    }
+    #[test]
+    fn the_scrub_zeroes_exactly_the_tail_of_each_region_in_every_format() {
+        let c = FlashNextConfig::from_json(
+            &serde_json::from_str::<serde_json::Value>(super::super::config::tests::FLASH_NEXT_CONFIG).unwrap(),
+        )
+        .unwrap();
+        let overlaps = |off: usize, n: usize, (o, m): (usize, usize)| m > 0 && off < o + m && o < off + n;
+        for fmt in [QfnKvFmt::Bf16, QfnKvFmt::Int8, QfnKvFmt::Q4] {
+            let regions = PageRegions::of(kv_row(&c, fmt));
+            for rows in 0..=BLOCK_TOKENS {
+                let tail = regions.tail(rows);
+                assert!(tail.iter().all(|&(o, m)| o + m <= regions.page_bytes()), "{fmt:?}: a tail past the page");
+                for t in 0..BLOCK_TOKENS {
+                    let spans = [(t * regions.data, regions.data), (regions.data_region() + t * regions.scales, regions.scales)];
+                    for (off, n) in spans.iter().copied().filter(|&(_, n)| n > 0) {
+                        let hit = tail.iter().any(|&span| overlaps(off, n, span));
+                        let inside = tail.iter().any(|&(o, m)| o <= off && off + n <= o + m);
+                        if t < rows {
+                            assert!(!hit, "{fmt:?}: valid token {t} of {rows} rows is scrubbed");
+                        } else {
+                            assert!(inside, "{fmt:?}: token {t} of {rows} rows is not scrubbed");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn a_token_row_fits_the_snapshot_row_in_every_format() {
+        let c = FlashNextConfig::from_json(
+            &serde_json::from_str::<serde_json::Value>(super::super::config::tests::FLASH_NEXT_CONFIG).unwrap(),
+        )
+        .unwrap();
+        let lay = Layout::from_config(&c, true);
+        for fmt in [QfnKvFmt::Bf16, QfnKvFmt::Int8, QfnKvFmt::Q4] {
+            let regions = PageRegions::of(kv_row(&c, fmt));
+            assert!(regions.data + regions.scales <= lay.mtp_row, "{fmt:?}: a token row outgrows the snapshot's row");
+            for t in [0usize, 1, BLOCK_TOKENS - 1] {
+                let [(d_off, d_row, d_n), (s_off, s_row, s_n)] = regions.token_spans(t);
+                assert_eq!((d_row, d_n), (0, regions.data), "{fmt:?} data of token {t}");
+                assert_eq!((s_row, s_n), (regions.data, regions.scales), "{fmt:?} scales of token {t}");
+                assert!(d_off + d_n <= regions.data_region() && s_off + s_n <= regions.page_bytes(), "{fmt:?} token {t}");
+            }
+        }
+        // bf16 is the snapshot's own K row: its data is the whole row, as before the formats
+        assert_eq!(PageRegions::of(kv_row(&c, QfnKvFmt::Bf16)).token_spans(0)[0].2, lay.mtp_row);
+    }
+
     // Interior-cut restore round-trip, simulated on the host. This models the exact
     // state components `capture` copies and `restore` puts back — full-attention KV
     // pages (shared + copy-on-write partial page with its QSA pool plane), GDN

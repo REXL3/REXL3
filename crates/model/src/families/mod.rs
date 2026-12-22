@@ -13,6 +13,7 @@ pub mod inkling2_loop;
 pub mod mimo;
 pub mod minicpmv4_7;
 pub mod muse_glimmer;
+pub mod nemochonk;
 pub mod nemotron_h_omni;
 pub mod qwen;
 pub mod qwen4_moe;

@@ -71,6 +71,7 @@ pub mod fn_moe_prefill;
 pub mod fp4_linear;
 pub mod fp8_linear;
 pub mod gdn;
+pub mod gdp;
 pub mod glm_glue;
 pub mod glm_mtp;
 pub mod glm_p2;
@@ -102,6 +103,7 @@ pub mod moe_subbanks;
 pub mod mtpk;
 pub mod muse_glimmer;
 pub mod nccl;
+pub mod nck_dsa;
 pub mod nemotron_attn;
 pub mod nemotron_attn_prefill;
 pub mod nemotron_dense;
@@ -112,8 +114,11 @@ pub mod nemotron_moe_prefill;
 pub mod nemotron_ssm;
 pub mod nemotron_tp;
 pub mod nemotron_vit;
+pub mod nmc_ffn;
+pub mod nmc_moe;
 pub mod num;
 pub mod ple;
+pub mod qfn_kv;
 pub mod qfn_verify;
 pub mod qsa;
 pub mod roce;
@@ -121,7 +126,8 @@ pub mod rt;
 pub mod state_digest;
 pub mod tree;
 pub mod vision;
-pub use rt::{device_available, CudaError, DevBuf, Stream};
+pub mod wres;
+pub use rt::{device_available, device_count, CudaError, DevBuf, Stream};
 
 #[cfg(not(gb_no_cuda))]
 mod smoke_ffi {

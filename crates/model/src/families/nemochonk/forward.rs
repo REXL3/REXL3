@@ -1,0 +1,1773 @@
+//! The NemoChonk trunk forward: embedding, the blocks in order, the final read and the head.
+//!
+//! One block, on the three streams of every row (the model's own order):
+//!
+//! 1. read A (the mixer's input) and, in an MoE block, read B (the shortcut), both from the streams as they are before the
+//!    mixer writes;
+//! 2. the mixer on read A; its output is written with the mixer's connection;
+//! 3. read C (the feed-forward's input) from the streams after that write, FP8-rounded;
+//! 4. dense block: the MLP on read C. MoE block: the router and the routed experts on read B, the shared expert on read C;
+//!    the two outputs are written together with the feed-forward's connection.
+//!
+//! **One path for every row count.** [`Forward::advance`] takes up to [`MAX_ROWS`] consecutive rows of one or more
+//! sequences and advances their state: the Gated DeltaProduct recurrence, the attention caches and the position. Every
+//! kernel under it gives a row the bits of that row's own inputs and of the state before it, so a prompt cut into calls
+//! anywhere, one row a call included, gives the same bits. A longer prefill chunk is a loop of calls; faster chunk kernels
+//! are later work.
+//!
+//! **The attention cache here is the simplest one that is correct:** every slot owns `window / 256` pages of every
+//! sparse-attention layer from the start (660 bytes a token a layer), through one identity block table. The served
+//! engine's shared page pool takes its place when the forward moves under the scheduler. A row reads positions up to its
+//! own only, so a slot is reset by setting its position to zero.
+//!
+//! **What is not here yet.** Speculative windows (verify, then commit or roll back) use the recurrence's window and commit
+//! launches and are added with the drafter. CUDA graph replay wraps `advance` once a boot exists. The q, k and v
+//! projections of a Gated DeltaProduct mixer are stacked into the recurrence's input with three strided copies a layer; the
+//! recurrence's prep reading the three outputs directly removes them.
+
+use super::config::{FfnKind, MixerKind, NemoChonkConfig, DIM, STREAMS};
+use super::weights::{
+    BlockWeights, DenseWeights, DsaWeights, FfnWeights, GdpWeights, MixerWeights, MoeWeights, NemoChonkWeights, ReadWeights,
+    WriteWeights,
+};
+use gb_cuda::exl3_linear::{Dtype, Exl3Weights};
+use gb_cuda::gdn::BatchBuf;
+use gb_cuda::nck_dsa::{self, AttnWorkspace, BlockTable, IndexWorkspace, Rows};
+use gb_cuda::nmc_ffn::{self, ActIn, ActMode};
+use gb_cuda::nmc_moe::{Experts, Scratch};
+use gb_cuda::rt::{CudaError, DevBuf, Stream};
+use gb_cuda::{gdp, mla_gated, wres};
+
+/// Rows one [`Forward::advance`] call takes: the row limit of the EXL3 decode linear and of the attention kernels.
+pub const MAX_ROWS: usize = 128;
+/// The LayerNorm epsilon of the indexer (`dsa.norm_eps`; the configuration refuses a pack with another value).
+pub(super) const DSA_NORM_EPS: f32 = 1e-6;
+/// Width of the attention's query (16 heads of 256) and of its one key and value head.
+pub(super) const DSA_Q: usize = nck_dsa::NQ * nck_dsa::HD;
+pub(super) const DSA_KV: usize = nck_dsa::HD;
+pub(super) const IDX_Q: usize = nck_dsa::IH * nck_dsa::ID;
+
+#[derive(Debug)]
+pub enum ForwardError {
+    Cuda(CudaError),
+    /// The weights or the call do not fit the configuration.
+    Shape(String),
+}
+
+impl std::fmt::Display for ForwardError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ForwardError::Cuda(e) => write!(f, "nemochonk forward: CUDA error {}", e.0),
+            ForwardError::Shape(why) => write!(f, "nemochonk forward: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for ForwardError {}
+
+impl From<CudaError> for ForwardError {
+    fn from(e: CudaError) -> Self {
+        ForwardError::Cuda(e)
+    }
+}
+
+pub(super) type R<T> = Result<T, ForwardError>;
+
+pub(super) fn shape<T>(why: String) -> R<T> {
+    Err(ForwardError::Shape(why))
+}
+
+/// The wide-residual factors of a write, computed once from the logits.
+#[derive(Clone, Copy)]
+struct WriteFactor {
+    gain: [f32; STREAMS],
+    retention: [f32; STREAMS],
+}
+
+fn read_factor(r: &ReadWeights) -> [f32; STREAMS] {
+    wres::Factors::read(r.logit)
+}
+
+fn write_factor(w: &WriteWeights, max_forget: f32) -> WriteFactor {
+    WriteFactor { gain: wres::Factors::gain(w.write_logit), retention: wres::Factors::retention(w.retention_logit, max_forget) }
+}
+
+/// What the forward holds for one sparse-attention layer: its cache pages and the indexer's query weight as the model
+/// computes with it.
+struct DsaState {
+    /// `[slots * blocks]` pages of [`nck_dsa::KV_PAGE_BYTES`] and of [`nck_dsa::IK_PAGE_BYTES`].
+    kv_pages: DevBuf,
+    ik_pages: DevBuf,
+    /// BF16 `[512, 3072]`: the stored weight divided by its block scale, rounded to E4M3 and multiplied back.
+    wq_b: DevBuf,
+}
+
+/// Per-block state the forward owns.
+pub(super) struct BlockState {
+    read: [f32; STREAMS],
+    write: WriteFactor,
+    /// Gated DeltaProduct: fp32 `[slots][24][64][128]` and BF16 `[slots][3][16896]`.
+    pub(super) gdp_pools: Option<(DevBuf, DevBuf)>,
+    dsa: Option<DsaState>,
+    ffn_read: Option<[f32; STREAMS]>,
+    ffn_write: Option<WriteFactor>,
+    shortcut: Option<[f32; STREAMS]>,
+    experts: Option<Experts>,
+}
+
+/// Buffers of one call, sized for [`MAX_ROWS`] rows.
+pub(super) struct Work {
+    pub(super) x: DevBuf,
+    pub(super) streams: DevBuf,
+    pub(super) read_a: DevBuf,
+    pub(super) read_b: DevBuf,
+    pub(super) read_c: DevBuf,
+    pub(super) update: DevBuf,
+    pub(super) extra: DevBuf,
+    // Gated DeltaProduct
+    pub(super) q: DevBuf,
+    pub(super) k: DevBuf,
+    pub(super) v: DevBuf,
+    pub(super) qkv: DevBuf,
+    pub(super) decay: DevBuf,
+    pub(super) beta: DevBuf,
+    pub(super) gate: DevBuf,
+    pub(super) o: DevBuf,
+    pub(super) y: DevBuf,
+    pub(super) gdp_ws: DevBuf,
+    // sparse attention
+    pub(super) xq: DevBuf,
+    pub(super) aq: DevBuf,
+    pub(super) ak: DevBuf,
+    pub(super) av: DevBuf,
+    pub(super) ao: DevBuf,
+    pub(super) iq_in: DevBuf,
+    pub(super) iq: DevBuf,
+    pub(super) ik: DevBuf,
+    pub(super) iw: DevBuf,
+    pub(super) q8: DevBuf,
+    pub(super) wq: DevBuf,
+    pub(super) idx: DevBuf,
+    pub(super) count: DevBuf,
+    // feed-forwards
+    pub(super) hidden: DevBuf,
+    pub(super) hidden_act: DevBuf,
+    pub(super) logits: DevBuf,
+    pub(super) pick: DevBuf,
+    pub(super) weights: DevBuf,
+    pub(super) z: DevBuf,
+    pub(super) expert_y: DevBuf,
+    pub(super) zn: DevBuf,
+    // every linear's workspace
+    pub(super) lin_ws: DevBuf,
+    /// fp32 `[rows][512]`: a BF16 linear's sums before they are rounded.
+    pub(super) lin_f32: DevBuf,
+}
+
+/// The attention's shared pieces: one table for every layer's pages, and the two workspaces.
+pub(super) struct DsaShared {
+    pub(super) table: BlockTable,
+    index_ws: IndexWorkspace,
+    attn_ws: AttnWorkspace,
+}
+
+pub struct Forward<'w> {
+    cfg: NemoChonkConfig,
+    pub(super) w: &'w NemoChonkWeights,
+    pub(super) slots: usize,
+    pub(super) window: usize,
+    /// Rows each slot has taken.
+    pub(super) pos: Vec<usize>,
+    pub(super) blocks: Vec<BlockState>,
+    final_read: [f32; STREAMS],
+    pub(super) work: Work,
+    pub(super) expert_scratch: Option<Scratch>,
+    pub(super) dsa: Option<DsaShared>,
+    pub(super) vocab: usize,
+    /// When set, every [`Forward::advance`] appends its intermediate values here (see [`Forward::probe`]).
+    probe: Option<Vec<(String, Vec<f32>)>>,
+    /// The last call's row arrays on the device. The call's kernels read them after `advance` has returned, so they live
+    /// here until the next call has waited for the stream.
+    pub(super) held: Option<(BatchBuf, Option<Rows>)>,
+    /// With the probe on, also keep the values inside a Gated DeltaProduct mixer (`b<i>.gdp_*`).
+    probe_inner: bool,
+    /// A verify window's state between [`Forward::verify`] and [`Forward::commit`] (`super::verify`).
+    pub(super) spec: Option<super::verify::SpecState>,
+}
+
+pub(super) fn check_linear(what: &str, l: &Exl3Weights, k: usize, n: usize) -> R<()> {
+    if l.k != k || l.n != n {
+        return shape(format!("{what} is {} -> {}, expected {k} -> {n}", l.k, l.n));
+    }
+    Ok(())
+}
+
+pub(super) fn check_buf(what: &str, b: &DevBuf, bytes: usize) -> R<()> {
+    if b.bytes() < bytes {
+        return shape(format!("{what} holds {} bytes, expected {bytes}", b.bytes()));
+    }
+    Ok(())
+}
+
+pub(super) fn check_read(what: &str, r: &ReadWeights) -> R<()> {
+    check_buf(what, &r.norm, DIM * 4)
+}
+
+fn linears_of(b: &BlockWeights) -> Vec<&Exl3Weights> {
+    let mut out = Vec::new();
+    match &b.mixer {
+        MixerWeights::Gdp(g) => out.extend([&g.wq, &g.wk, &g.wv, &g.wo_gate, &g.wo]),
+        MixerWeights::Dsa(d) => out.extend([&d.wq, &d.wk, &d.wv, &d.wo]),
+    }
+    match &b.ffn {
+        Some(FfnWeights::Dense(m)) => out.extend([&m.w1, &m.w2]),
+        Some(FfnWeights::Moe(m)) => out.extend([&m.down, &m.up, &m.shared_w1, &m.shared_w2]),
+        None => {}
+    }
+    out
+}
+
+/// The indexer's query weight as served: every stored BF16 value divided by the scale of its block of 32 inputs, clamped
+/// to +-448, rounded to E4M3 and multiplied back. The scales are powers of two, so the result is a BF16 value.
+pub(super) fn served_wq_b(at: &str, stored: &DevBuf, scale: &DevBuf) -> R<DevBuf> {
+    let w: Vec<u16> = stored.to_vec()?;
+    let s: Vec<f32> = scale.to_vec()?;
+    let blocks = DIM / wres::ACT_BLOCK;
+    if w.len() < IDX_Q * DIM || s.len() < IDX_Q * blocks {
+        return shape(format!("{at}: the indexer's wq_b holds {} values and {} scales", w.len(), s.len()));
+    }
+    let mut out = vec![0u16; IDX_Q * DIM];
+    for (i, (o, &v)) in out.iter_mut().zip(&w).enumerate() {
+        let sc = s[(i / DIM) * blocks + (i % DIM) / wres::ACT_BLOCK];
+        let bits = sc.to_bits();
+        if bits & 0x807f_ffff != 0 || !(1..=254).contains(&((bits >> 23) & 0xff)) {
+            return shape(format!("{at}: the indexer's wq_b scale {sc:e} is not a positive normal power of two"));
+        }
+        let x = f32::from_bits((v as u32) << 16);
+        let r = nck_dsa::reference::e4m3_decode(nck_dsa::reference::e4m3_encode((x / sc).clamp(-448.0, 448.0))) * sc;
+        if r.to_bits() & 0xffff != 0 {
+            return shape(format!("{at}: the indexer's served wq_b value {r:e} is not a BF16 value"));
+        }
+        *o = (r.to_bits() >> 16) as u16;
+    }
+    Ok(DevBuf::from_slice(&out)?)
+}
+
+impl<'w> Forward<'w> {
+    /// A forward over `weights` with `slots` sequence slots of up to `window` tokens each, every slot empty. Checks every
+    /// shape the kernels take against the configuration and allocates the state and the call buffers; nothing is allocated
+    /// after this.
+    pub fn new(cfg: &NemoChonkConfig, weights: &'w NemoChonkWeights, slots: usize, window: usize) -> R<Self> {
+        if slots == 0 || window == 0 {
+            return shape(format!("{slots} sequence slots of {window} tokens"));
+        }
+        if weights.blocks.len() != cfg.blocks.len() {
+            return shape(format!("{} blocks of weights for {} blocks of configuration", weights.blocks.len(), cfg.blocks.len()));
+        }
+        let moe = cfg.moe;
+        if (moe.experts, moe.top, moe.latent) != (nmc_ffn::EXPERTS, nmc_ffn::TOP_K, nmc_ffn::LATENT) {
+            return shape(format!(
+                "the MoE shape {moe:?} is not the kernels' ({} experts, top {}, latent {})",
+                nmc_ffn::EXPERTS,
+                nmc_ffn::TOP_K,
+                nmc_ffn::LATENT
+            ));
+        }
+        if moe.shared != 1 {
+            return shape(format!("{} shared experts: the forward runs one", moe.shared));
+        }
+        let d = cfg.dsa;
+        let any_dsa = cfg.blocks.iter().any(|b| b.mixer == MixerKind::Dsa);
+        if any_dsa
+            && ((d.heads, d.kv_heads, d.head_dim, d.top_k, d.index_heads, d.index_dim, d.fp8_kv, d.fp8_index)
+                != (nck_dsa::NQ, 1, nck_dsa::HD, nck_dsa::TOPK, nck_dsa::IH, nck_dsa::ID, true, true))
+        {
+            return shape(format!("the sparse-attention shape {d:?} is not the kernels'"));
+        }
+        let page_blocks = window.div_ceil(nck_dsa::PAGE);
+        let vocab = weights.head.n;
+        check_linear("the head", &weights.head, DIM, vocab)?;
+        check_buf("the embedding", &weights.embed, vocab * DIM * 2)?;
+        check_read("the final norm", &weights.final_read)?;
+        let mut blocks = Vec::with_capacity(cfg.blocks.len());
+        let mut ws_bytes = weights.head.workspace_bytes(MAX_ROWS);
+        let mut widest_hidden = 0;
+        let mut expert_scratch = None;
+        for (i, (b, bw)) in cfg.blocks.iter().zip(&weights.blocks).enumerate() {
+            let at = format!("block {i}");
+            for l in linears_of(bw) {
+                ws_bytes = ws_bytes.max(l.workspace_bytes(MAX_ROWS));
+            }
+            let mut state = match (b.mixer, &bw.mixer) {
+                (MixerKind::Gdp, MixerWeights::Gdp(g)) => {
+                    check_gdp(&at, g)?;
+                    let pools =
+                        (DevBuf::zeroed(slots * gdp::S_SLOT_ELEMS * 4)?, DevBuf::zeroed(slots * gdp::CONV_SLOT_ELEMS * 2)?);
+                    BlockState::new(&g.read, &g.write, cfg.max_forget, Some(pools), None)
+                }
+                (MixerKind::Dsa, MixerWeights::Dsa(a)) => {
+                    check_dsa(&at, a)?;
+                    let dsa = DsaState {
+                        kv_pages: DevBuf::zeroed(slots * page_blocks * nck_dsa::KV_PAGE_BYTES)?,
+                        ik_pages: DevBuf::zeroed(slots * page_blocks * nck_dsa::IK_PAGE_BYTES)?,
+                        wq_b: served_wq_b(&at, &a.indexer.wq_b, &a.indexer.wq_b_scale)?,
+                    };
+                    BlockState::new(&a.read, &a.write, cfg.max_forget, None, Some(dsa))
+                }
+                _ => return shape(format!("{at}: the mixer's weights are not the configuration's kind")),
+            };
+            match (b.ffn, &bw.ffn) {
+                (None, None) => {}
+                (Some((FfnKind::Dense, _)), Some(FfnWeights::Dense(m))) => {
+                    check_read(&format!("{at}: feed-forward norm"), &m.read)?;
+                    check_mlp(&format!("{at}: dense feed-forward"), &m.w1, &m.w2, cfg.dense_hidden)?;
+                    widest_hidden = widest_hidden.max(cfg.dense_hidden);
+                    state.ffn_read = Some(read_factor(&m.read));
+                    state.ffn_write = Some(write_factor(&m.write, cfg.max_forget));
+                }
+                (Some((FfnKind::LatentMoe, _)), Some(FfnWeights::Moe(m))) => {
+                    check_moe(&at, m, cfg)?;
+                    widest_hidden = widest_hidden.max(moe.hidden);
+                    state.ffn_read = Some(read_factor(&m.read));
+                    state.ffn_write = Some(write_factor(&m.write, cfg.max_forget));
+                    state.shortcut = Some(read_factor(&m.shortcut_read));
+                    let w1: Vec<&Exl3Weights> = m.expert_w1.iter().collect();
+                    let w2: Vec<&Exl3Weights> = m.expert_w2.iter().collect();
+                    let experts = Experts::new(&w1, &w2, moe.top, cfg.relu2_clamp)?;
+                    if expert_scratch.is_none() {
+                        // sized from the expert count and widths, which every layer shares (checked above)
+                        expert_scratch = Some(Scratch::new(&experts, MAX_ROWS)?);
+                    }
+                    state.experts = Some(experts);
+                }
+                (None, Some(_)) | (Some(_), None) => {
+                    return shape(format!("{at}: a feed-forward in one of the configuration and the weights only"))
+                }
+                _ => return shape(format!("{at}: the feed-forward's weights are not the configuration's kind")),
+            }
+            blocks.push(state);
+        }
+        let dsa = if any_dsa {
+            let ids: Vec<i32> = (0..(slots * page_blocks) as i32).collect();
+            Some(DsaShared {
+                table: BlockTable::from_host(&ids, page_blocks)?,
+                index_ws: IndexWorkspace::new(MAX_ROWS, page_blocks * nck_dsa::PAGE)?,
+                attn_ws: AttnWorkspace::new(MAX_ROWS)?,
+            })
+        } else {
+            None
+        };
+        let rows = MAX_ROWS;
+        let bf = |n: usize| DevBuf::zeroed(rows * n * 2);
+        let work = Work {
+            x: bf(DIM)?,
+            streams: bf(wres::ROW_ELEMS)?,
+            read_a: bf(DIM)?,
+            read_b: bf(DIM)?,
+            read_c: bf(DIM)?,
+            update: bf(DIM)?,
+            extra: bf(DIM)?,
+            q: bf(gdp::Q_DIM)?,
+            k: bf(gdp::K_DIM)?,
+            v: bf(gdp::V_DIM)?,
+            qkv: bf(gdp::CONV_DIM)?,
+            decay: bf(gdp::HEADS)?,
+            beta: bf(gdp::HEADS * gdp::UPDATES)?,
+            gate: bf(gdp::OUT_DIM)?,
+            o: bf(gdp::OUT_DIM)?,
+            y: bf(gdp::OUT_DIM)?,
+            gdp_ws: DevBuf::zeroed(gdp::prefill_workspace_bytes(rows).max(4))?,
+            xq: bf(DIM)?,
+            aq: bf(DSA_Q)?,
+            ak: bf(DSA_KV)?,
+            av: bf(DSA_KV)?,
+            ao: bf(DSA_Q)?,
+            iq_in: bf(DIM)?,
+            iq: bf(IDX_Q)?,
+            ik: bf(nck_dsa::ID)?,
+            iw: bf(nck_dsa::IH)?,
+            q8: DevBuf::zeroed(rows * IDX_Q)?,
+            wq: DevBuf::zeroed(rows * nck_dsa::IH * 4)?,
+            idx: DevBuf::zeroed(rows * nck_dsa::TOPK * 4)?,
+            count: DevBuf::zeroed(rows * 4)?,
+            hidden: bf(widest_hidden.max(32))?,
+            hidden_act: bf(widest_hidden.max(32))?,
+            logits: DevBuf::zeroed((rows * nmc_ffn::EXPERTS * 4).max(rows * vocab * 4))?,
+            pick: DevBuf::zeroed(rows * nmc_ffn::TOP_K * 4)?,
+            weights: DevBuf::zeroed(rows * nmc_ffn::TOP_K * 4)?,
+            z: bf(nmc_ffn::LATENT)?,
+            expert_y: DevBuf::zeroed(rows * nmc_ffn::TOP_K * nmc_ffn::LATENT * 4)?,
+            zn: bf(nmc_ffn::LATENT)?,
+            lin_ws: DevBuf::zeroed(ws_bytes.max(4))?,
+            lin_f32: DevBuf::zeroed(rows * IDX_Q * 4)?,
+        };
+        Ok(Self {
+            cfg: cfg.clone(),
+            w: weights,
+            slots,
+            window,
+            pos: vec![0; slots],
+            blocks,
+            final_read: read_factor(&weights.final_read),
+            work,
+            expert_scratch,
+            dsa,
+            vocab,
+            probe: None,
+            held: None,
+            probe_inner: false,
+            spec: None,
+        })
+    }
+
+    /// Turns the probe on or off. On, every call waits for the device after each step and keeps, as f32, per block `i`
+    /// (names as the teacher's traces): `b<i>.read_a`, `b<i>.read_b` (MoE blocks), `b<i>.mixed` (the mixer's output),
+    /// `b<i>.read_c`, `b<i>.upd` and `b<i>.ext` (the feed-forward's outputs); the streams (`[rows][3][3072]`) as `in`
+    /// before the first sublayer and `s<NN>` after sublayer NN's write; then `hidden` and `logits`. For the comparison with the teacher, not for serving.
+    pub fn probe(&mut self, on: bool) {
+        self.probe = on.then(Vec::new);
+    }
+
+    /// The values kept since the probe was turned on or last taken.
+    pub fn take_probe(&mut self) -> Vec<(String, Vec<f32>)> {
+        self.probe.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
+    pub fn vocab(&self) -> usize {
+        self.vocab
+    }
+
+    /// Rows `slot` has taken since it was last reset.
+    pub fn position(&self, slot: usize) -> usize {
+        self.pos[slot]
+    }
+
+    /// Empties `slot` for a new sequence: zeroes its recurrent state and its position (the attention caches are read up
+    /// to a row's own position only, so they need no clearing). Waits for the stream.
+    pub fn reset_slot(&mut self, st: &Stream, slot: usize) -> R<()> {
+        if self.spec.as_ref().is_some_and(|sp| sp.awaiting()) {
+            return shape("a verify window awaits its commit".into());
+        }
+        if slot >= self.slots {
+            return shape(format!("slot {slot} of {}", self.slots));
+        }
+        let (s_bytes, c_bytes) = (gdp::S_SLOT_ELEMS * 4, gdp::CONV_SLOT_ELEMS * 2);
+        let zero = DevBuf::zeroed(s_bytes.max(c_bytes))?;
+        for b in &mut self.blocks {
+            if let Some((s, conv)) = &mut b.gdp_pools {
+                s.copy_2d_from(slot * s_bytes, s_bytes, &zero, 0, s_bytes, s_bytes, 1, st)?;
+                conv.copy_2d_from(slot * c_bytes, c_bytes, &zero, 0, c_bytes, c_bytes, 1, st)?;
+            }
+        }
+        st.sync()?;
+        self.pos[slot] = 0;
+        Ok(())
+    }
+
+    /// Runs `ids` (consecutive rows: `lens[i]` rows of the sequence in `slots[i]`, each slot once, at most [`MAX_ROWS`]
+    /// rows in all) through the trunk, advancing each sequence's state, and leaves the fp32 logits of every row in
+    /// [`Forward::logits`] (`[rows][vocab]`). The work is queued on `st`; the results are valid once it is done. A call
+    /// first waits for the one before it (its row arrays are replaced); every call of one forward uses the same stream.
+    pub fn advance(&mut self, st: &Stream, ids: &[u32], lens: &[usize], slots: &[usize]) -> R<()> {
+        if self.spec.as_ref().is_some_and(|sp| sp.awaiting()) {
+            return shape("a verify window awaits its commit".into());
+        }
+        let rows = ids.len();
+        if rows == 0 || rows > MAX_ROWS || lens.iter().sum::<usize>() != rows || lens.len() != slots.len() {
+            return shape(format!(
+                "{rows} rows in {} sequences ({} slots named); a call takes 1 to {MAX_ROWS} rows",
+                lens.len(),
+                slots.len()
+            ));
+        }
+        if let Some(bad) = ids.iter().find(|&&t| t as usize >= self.vocab) {
+            return shape(format!("token {bad} is outside the vocabulary of {}", self.vocab));
+        }
+        let mut row_slot = Vec::with_capacity(rows);
+        let mut row_pos = Vec::with_capacity(rows);
+        for (i, (&s, &n)) in slots.iter().zip(lens).enumerate() {
+            if s >= self.slots {
+                return shape(format!("slot {s} of {}", self.slots));
+            }
+            if slots[..i].contains(&s) {
+                return shape(format!("slot {s} is named twice in one call"));
+            }
+            if self.pos[s] + n > self.window {
+                return shape(format!("slot {s} holds {} rows and {n} more pass its window of {}", self.pos[s], self.window));
+            }
+            for r in 0..n {
+                row_slot.push(s as i32);
+                row_pos.push((self.pos[s] + r) as i32);
+            }
+        }
+        // the last call's row arrays may still be read by queued kernels: wait before they are replaced
+        st.sync()?;
+        self.held = None;
+        let batch = BatchBuf::with_pool_slots(lens, slots, self.slots)?;
+        let dsa_rows = if self.dsa.is_some() { Some(Rows::from_host(&row_slot, &row_pos)?) } else { None };
+        self.held = Some((batch, dsa_rows));
+        let (batch, dsa_rows) = self.held.as_ref().map(|(b, r)| (b, r.as_ref())).expect("set above");
+        let row_bytes = DIM * 2;
+        for (r, &t) in ids.iter().enumerate() {
+            self.work.x.copy_2d_from(
+                r * row_bytes,
+                row_bytes,
+                &self.w.embed,
+                t as usize * row_bytes,
+                row_bytes,
+                row_bytes,
+                1,
+                st,
+            )?;
+        }
+        wres::fill(st, &self.work.x, &mut self.work.streams, rows)?;
+        grab_streams(&mut self.probe, st, None, &self.work.streams, rows)?;
+        let (cfg, w) = (&self.cfg, self.w);
+        let eps = cfg.norm_eps;
+        for (bi, (bw, state)) in w.blocks.iter().zip(&mut self.blocks).enumerate() {
+            let wk = &mut self.work;
+            let probe = &mut self.probe;
+            let (mixer_read, moe) = match (&bw.mixer, &bw.ffn) {
+                (MixerWeights::Gdp(g), f) => (&g.read, f),
+                (MixerWeights::Dsa(a), f) => (&a.read, f),
+            };
+            // reads A and B of the streams as they are
+            {
+                let a = wres::Read { factor: state.read, weight: &mixer_read.norm, eps, fp8: false, out: &mut wk.read_a };
+                match (state.shortcut, moe) {
+                    (Some(sc), Some(FfnWeights::Moe(m))) => {
+                        let rb = wres::Read { factor: sc, weight: &m.shortcut_read.norm, eps, fp8: false, out: &mut wk.read_b };
+                        wres::step(st, &mut wk.streams, rows, None, &mut [a, rb])?;
+                    }
+                    _ => wres::step(st, &mut wk.streams, rows, None, &mut [a])?,
+                }
+            }
+            grab_bf16(probe, st, bi, "read_a", &wk.read_a, rows * DIM)?;
+            if state.shortcut.is_some() {
+                grab_bf16(probe, st, bi, "read_b", &wk.read_b, rows * DIM)?;
+            }
+            // the mixer, into `update`
+            match &bw.mixer {
+                MixerWeights::Gdp(g) => {
+                    let (s_pool, conv_pool) = state.gdp_pools.as_mut().expect("a Gated DeltaProduct block has its pools");
+                    let inner = if self.probe_inner { Some((&mut *probe, bi)) } else { None };
+                    let window = self.spec.as_mut().and_then(|sp| sp.window_of(bi));
+                    gdp_mixer(st, g, wk, s_pool, conv_pool, batch, rows, eps, inner, window)?;
+                }
+                MixerWeights::Dsa(a) => {
+                    let ds = state.dsa.as_mut().expect("a sparse-attention block has its pages");
+                    let shared = self.dsa.as_mut().expect("a sparse-attention block has the shared pieces");
+                    dsa_mixer(st, a, ds, shared, wk, dsa_rows.expect("built with the shared pieces"), rows)?;
+                }
+            }
+            grab_bf16(probe, st, bi, "mixed", &wk.update, rows * DIM)?;
+            // the mixer's write, and read C of the streams as written
+            let mixer_write =
+                wres::Write { update: &wk.update, extra: None, gain: state.write.gain, retention: state.write.retention };
+            let Some(f) = &bw.ffn else {
+                wres::step(st, &mut wk.streams, rows, Some(&mixer_write), &mut [])?;
+                grab_streams(probe, st, Some(cfg.blocks[bi].mixer_sublayer), &wk.streams, rows)?;
+                continue;
+            };
+            let (fr, fw) = (state.ffn_read.expect("checked at build"), state.ffn_write.expect("checked at build"));
+            let ffn_norm = match f {
+                FfnWeights::Dense(m) => &m.read.norm,
+                FfnWeights::Moe(m) => &m.read.norm,
+            };
+            {
+                let c = wres::Read { factor: fr, weight: ffn_norm, eps, fp8: true, out: &mut wk.read_c };
+                wres::step(st, &mut wk.streams, rows, Some(&mixer_write), &mut [c])?;
+            }
+            grab_streams(probe, st, Some(cfg.blocks[bi].mixer_sublayer), &wk.streams, rows)?;
+            grab_bf16(probe, st, bi, "read_c", &wk.read_c, rows * DIM)?;
+            let clamp = cfg.relu2_clamp;
+            match f {
+                FfnWeights::Dense(m) => {
+                    mlp(
+                        st,
+                        &m.w1,
+                        &m.w2,
+                        &wk.read_c,
+                        &mut wk.hidden,
+                        &mut wk.hidden_act,
+                        &mut wk.update,
+                        &mut wk.lin_ws,
+                        rows,
+                        clamp,
+                    )?;
+                    let write = wres::Write { update: &wk.update, extra: None, gain: fw.gain, retention: fw.retention };
+                    wres::step(st, &mut wk.streams, rows, Some(&write), &mut [])?;
+                    grab_bf16(probe, st, bi, "upd", &wk.update, rows * DIM)?;
+                }
+                FfnWeights::Moe(m) => {
+                    let experts = state.experts.as_ref().expect("an MoE block has its experts");
+                    let scratch = self.expert_scratch.as_mut().expect("an MoE block has the expert scratch");
+                    routed(st, m, experts, scratch, wk, rows, cfg.moe.routed_scale, eps)?;
+                    mlp(
+                        st,
+                        &m.shared_w1,
+                        &m.shared_w2,
+                        &wk.read_c,
+                        &mut wk.hidden,
+                        &mut wk.hidden_act,
+                        &mut wk.extra,
+                        &mut wk.lin_ws,
+                        rows,
+                        clamp,
+                    )?;
+                    let write =
+                        wres::Write { update: &wk.update, extra: Some(&wk.extra), gain: fw.gain, retention: fw.retention };
+                    wres::step(st, &mut wk.streams, rows, Some(&write), &mut [])?;
+                    grab_bf16(probe, st, bi, "upd", &wk.update, rows * DIM)?;
+                    grab_bf16(probe, st, bi, "ext", &wk.extra, rows * DIM)?;
+                }
+            }
+            grab_streams(probe, st, cfg.blocks[bi].ffn.map(|f| f.1), &wk.streams, rows)?;
+        }
+        // the final read and the head
+        let wk = &mut self.work;
+        {
+            let read = wres::Read { factor: self.final_read, weight: &w.final_read.norm, eps, fp8: false, out: &mut wk.read_a };
+            wres::step(st, &mut wk.streams, rows, None, &mut [read])?;
+        }
+        w.head.forward_any(&wk.read_a, &mut wk.logits, rows, Dtype::BF16, Dtype::F32, &mut wk.lin_ws, st)?;
+        if let Some(p) = &mut self.probe {
+            st.sync()?;
+            let h: Vec<u16> = wk.read_a.to_vec()?;
+            p.push(("hidden".into(), h[..rows * DIM].iter().map(|&v| f32::from_bits((v as u32) << 16)).collect()));
+            let l: Vec<f32> = wk.logits.to_vec()?;
+            p.push(("logits".into(), l[..rows * self.vocab].to_vec()));
+        }
+        // a verify window's positions move only when it is committed (`super::verify`)
+        if self.spec.as_ref().is_none_or(|sp| !sp.running()) {
+            for (&s, &n) in slots.iter().zip(lens) {
+                self.pos[s] += n;
+            }
+        }
+        Ok(())
+    }
+
+    /// fp32 `[rows][vocab]` of the last [`Forward::advance`], valid once its stream work is done.
+    pub fn logits(&self) -> &DevBuf {
+        &self.work.logits
+    }
+
+    /// BF16 `[rows][3072]`: the hidden rows the head read in the last [`Forward::advance`].
+    pub fn hidden(&self) -> &DevBuf {
+        &self.work.read_a
+    }
+
+    /// The streams of the last call's rows, BF16 `[rows][3][3072]` (for tests and probes).
+    pub fn streams(&self) -> &DevBuf {
+        &self.work.streams
+    }
+}
+
+/// Appends the streams of `rows` rows to the probe as `s<NN>` (after sublayer NN's write) or `in` (before the first).
+fn grab_streams(
+    probe: &mut Option<Vec<(String, Vec<f32>)>>,
+    st: &Stream,
+    sublayer: Option<usize>,
+    buf: &DevBuf,
+    rows: usize,
+) -> R<()> {
+    if let Some(p) = probe {
+        st.sync()?;
+        let v: Vec<u16> = buf.to_vec()?;
+        let name = sublayer.map_or("in".to_string(), |s| format!("s{s:02}"));
+        p.push((name, v[..rows * wres::ROW_ELEMS].iter().map(|&x| f32::from_bits((x as u32) << 16)).collect()));
+    }
+    Ok(())
+}
+
+/// Appends `n` BF16 values of `buf` to the probe as f32, after the device has finished what is queued.
+fn grab_bf16(
+    probe: &mut Option<Vec<(String, Vec<f32>)>>,
+    st: &Stream,
+    block: usize,
+    name: &str,
+    buf: &DevBuf,
+    n: usize,
+) -> R<()> {
+    if let Some(p) = probe {
+        st.sync()?;
+        let v: Vec<u16> = buf.to_vec()?;
+        p.push((format!("b{block}.{name}"), v[..n].iter().map(|&x| f32::from_bits((x as u32) << 16)).collect()));
+    }
+    Ok(())
+}
+
+impl BlockState {
+    fn new(
+        read: &ReadWeights,
+        write: &WriteWeights,
+        max_forget: f32,
+        gdp_pools: Option<(DevBuf, DevBuf)>,
+        dsa: Option<DsaState>,
+    ) -> Self {
+        Self {
+            read: read_factor(read),
+            write: write_factor(write, max_forget),
+            gdp_pools,
+            dsa,
+            ffn_read: None,
+            ffn_write: None,
+            shortcut: None,
+            experts: None,
+        }
+    }
+}
+
+fn check_gdp(at: &str, g: &GdpWeights) -> R<()> {
+    check_read(&format!("{at}: mixer norm"), &g.read)?;
+    check_linear(&format!("{at}: wq"), &g.wq, DIM, gdp::Q_DIM)?;
+    check_linear(&format!("{at}: wk"), &g.wk, DIM, gdp::K_DIM)?;
+    check_linear(&format!("{at}: wv"), &g.wv, DIM, gdp::V_DIM)?;
+    check_linear(&format!("{at}: wo_gate"), &g.wo_gate, DIM, gdp::OUT_DIM)?;
+    check_linear(&format!("{at}: wo"), &g.wo, gdp::OUT_DIM, DIM)?;
+    check_buf(&format!("{at}: w_decay"), &g.w_decay, gdp::HEADS * DIM * 2)?;
+    check_buf(&format!("{at}: w_beta"), &g.w_beta, gdp::HEADS * gdp::UPDATES * DIM * 2)?;
+    check_buf(&format!("{at}: conv filters"), &g.conv_w, gdp::CONV_DIM * gdp::CONV_TAPS * 2)?;
+    check_buf(&format!("{at}: A_log"), &g.a_log, gdp::HEADS * 4)?;
+    check_buf(&format!("{at}: dt_bias"), &g.dt_bias, gdp::HEADS * 4)?;
+    check_buf(&format!("{at}: o_norm"), &g.o_norm, gdp::OUT_DIM * 4)
+}
+
+pub(super) fn check_dsa(at: &str, a: &DsaWeights) -> R<()> {
+    check_read(&format!("{at}: mixer norm"), &a.read)?;
+    check_linear(&format!("{at}: wq"), &a.wq, DIM, DSA_Q)?;
+    check_linear(&format!("{at}: wk"), &a.wk, DIM, DSA_KV)?;
+    check_linear(&format!("{at}: wv"), &a.wv, DIM, DSA_KV)?;
+    check_linear(&format!("{at}: wo"), &a.wo, DSA_Q, DIM)?;
+    let i = &a.indexer;
+    check_buf(&format!("{at}: indexer wq_b"), &i.wq_b, IDX_Q * DIM * 2)?;
+    check_buf(&format!("{at}: indexer wq_b scales"), &i.wq_b_scale, IDX_Q * (DIM / wres::ACT_BLOCK) * 4)?;
+    check_buf(&format!("{at}: indexer wk"), &i.wk, nck_dsa::ID * DIM * 2)?;
+    check_buf(&format!("{at}: indexer weights_proj"), &i.weights_proj, nck_dsa::IH * DIM * 2)?;
+    check_buf(&format!("{at}: indexer k_norm weight"), &i.k_norm_w, nck_dsa::ID * 4)?;
+    check_buf(&format!("{at}: indexer k_norm bias"), &i.k_norm_b, nck_dsa::ID * 4)?;
+    check_buf(&format!("{at}: indexer q_input_norm weight"), &i.q_norm_w, DIM * 4)?;
+    check_buf(&format!("{at}: indexer q_input_norm bias"), &i.q_norm_b, DIM * 4)
+}
+
+fn check_mlp(at: &str, w1: &Exl3Weights, w2: &Exl3Weights, hidden: usize) -> R<()> {
+    check_linear(&format!("{at}: w1"), w1, DIM, hidden)?;
+    check_linear(&format!("{at}: w2"), w2, hidden, DIM)
+}
+
+pub(super) fn check_moe(at: &str, m: &MoeWeights, cfg: &NemoChonkConfig) -> R<()> {
+    let moe = cfg.moe;
+    check_read(&format!("{at}: feed-forward norm"), &m.read)?;
+    check_read(&format!("{at}: shortcut norm"), &m.shortcut_read)?;
+    check_buf(&format!("{at}: gate"), &m.gate, moe.experts * DIM * 2)?;
+    check_buf(&format!("{at}: router biases"), &m.router_bias, moe.experts * 4)?;
+    check_buf(&format!("{at}: expert norm"), &m.expert_norm, moe.latent * 4)?;
+    check_linear(&format!("{at}: down projection"), &m.down, DIM, moe.latent)?;
+    check_linear(&format!("{at}: up projection"), &m.up, moe.latent, DIM)?;
+    check_mlp(&format!("{at}: shared expert"), &m.shared_w1, &m.shared_w2, moe.hidden)?;
+    if m.expert_w1.len() != moe.experts || m.expert_w2.len() != moe.experts {
+        return shape(format!(
+            "{at}: {} and {} expert matrices for {} experts",
+            m.expert_w1.len(),
+            m.expert_w2.len(),
+            moe.experts
+        ));
+    }
+    for (e, (w1, w2)) in m.expert_w1.iter().zip(&m.expert_w2).enumerate() {
+        check_linear(&format!("{at}: expert {e} w1"), w1, moe.latent, moe.hidden)?;
+        check_linear(&format!("{at}: expert {e} w2"), w2, moe.hidden, moe.latent)?;
+    }
+    Ok(())
+}
+
+pub(super) fn linear(st: &Stream, l: &Exl3Weights, x: &DevBuf, y: &mut DevBuf, ws: &mut DevBuf, rows: usize) -> R<()> {
+    Ok(l.forward_any(x, y, rows, Dtype::BF16, Dtype::BF16, ws, st)?)
+}
+
+/// `y = bf16(x . w^T)` for BF16 `x` `[rows][3072]` and `w` `[n][3072]`, `n <= 512`: one warp a (row, output) with a fixed
+/// order of the sum at every row count, then one rounding. (`mla_gated::bf16_linear` is not used: above four rows it
+/// calls a library GEMM whose low bits depend on the row count.)
+pub(super) fn bf16_linear(
+    st: &Stream,
+    x: &DevBuf,
+    w: &DevBuf,
+    y: &mut DevBuf,
+    sums: &mut DevBuf,
+    rows: usize,
+    n: usize,
+) -> R<()> {
+    mla_gated::bf16_linear_f32(x, w, sums, rows, DIM, n, st)?;
+    Ok(gb_cuda::fmoe::cast_f32_to_bf16(sums, y, rows * n, st)?)
+}
+
+/// The Gated DeltaProduct mixer on `read_a`, into `update`; advances the state and the convolution history of the batch.
+#[allow(clippy::too_many_arguments)]
+fn gdp_mixer(
+    st: &Stream,
+    g: &GdpWeights,
+    wk: &mut Work,
+    s_pool: &mut DevBuf,
+    conv_pool: &mut DevBuf,
+    batch: &BatchBuf,
+    rows: usize,
+    eps: f32,
+    mut inner: Option<(&mut Option<Vec<(String, Vec<f32>)>>, usize)>,
+    window: Option<&mut super::verify::GdpWindow>,
+) -> R<()> {
+    linear(st, &g.wq, &wk.read_a, &mut wk.q, &mut wk.lin_ws, rows)?;
+    linear(st, &g.wk, &wk.read_a, &mut wk.k, &mut wk.lin_ws, rows)?;
+    linear(st, &g.wv, &wk.read_a, &mut wk.v, &mut wk.lin_ws, rows)?;
+    let pitch = gdp::CONV_DIM * 2;
+    wk.qkv.copy_2d_from(0, pitch, &wk.q, 0, gdp::Q_DIM * 2, gdp::Q_DIM * 2, rows, st)?;
+    wk.qkv.copy_2d_from(gdp::Q_DIM * 2, pitch, &wk.k, 0, gdp::K_DIM * 2, gdp::K_DIM * 2, rows, st)?;
+    wk.qkv.copy_2d_from((gdp::Q_DIM + gdp::K_DIM) * 2, pitch, &wk.v, 0, gdp::V_DIM * 2, gdp::V_DIM * 2, rows, st)?;
+    bf16_linear(st, &wk.read_a, &g.w_decay, &mut wk.decay, &mut wk.lin_f32, rows, gdp::HEADS)?;
+    bf16_linear(st, &wk.read_a, &g.w_beta, &mut wk.beta, &mut wk.lin_f32, rows, gdp::HEADS * gdp::UPDATES)?;
+    linear(st, &g.wo_gate, &wk.read_a, &mut wk.gate, &mut wk.lin_ws, rows)?;
+    if let Some((p, bi)) = inner.as_mut() {
+        grab_bf16(p, st, *bi, "gdp_q", &wk.q, rows * gdp::Q_DIM)?;
+        grab_bf16(p, st, *bi, "gdp_k", &wk.k, rows * gdp::K_DIM)?;
+        grab_bf16(p, st, *bi, "gdp_v", &wk.v, rows * gdp::V_DIM)?;
+        grab_bf16(p, st, *bi, "gdp_qkv", &wk.qkv, rows * gdp::CONV_DIM)?;
+        grab_bf16(p, st, *bi, "gdp_decay", &wk.decay, rows * gdp::HEADS)?;
+        grab_bf16(p, st, *bi, "gdp_beta", &wk.beta, rows * gdp::HEADS * gdp::UPDATES)?;
+        grab_bf16(p, st, *bi, "gdp_gate", &wk.gate, rows * gdp::OUT_DIM)?;
+    }
+    let x = gdp::PreInputs { qkv: &wk.qkv, a: &wk.decay, b: &wk.beta };
+    let pw = gdp::PreWeights { conv_w: &g.conv_w, a_log: &g.a_log, dt_bias: &g.dt_bias };
+    super::verify::recurrence(st, &x, &pw, s_pool, conv_pool, batch, &mut wk.gdp_ws, &mut wk.o, window)?;
+    if let Some((p, bi)) = inner.as_mut() {
+        grab_bf16(p, st, *bi, "gdp_o", &wk.o, rows * gdp::OUT_DIM)?;
+    }
+    gdp::out_norm(st, &wk.o, &wk.gate, &g.o_norm, eps, &mut wk.y, rows)?;
+    if let Some((p, bi)) = inner.as_mut() {
+        grab_bf16(p, st, *bi, "gdp_y", &wk.y, rows * gdp::OUT_DIM)?;
+    }
+    linear(st, &g.wo, &wk.y, &mut wk.update, &mut wk.lin_ws, rows)
+}
+
+/// The sparse-attention mixer on `read_a`, into `update`: every row's keys go into the caches at its position, then
+/// every row selects among the positions up to its own and attends to them.
+fn dsa_mixer(
+    st: &Stream,
+    a: &DsaWeights,
+    ds: &mut DsaState,
+    shared: &mut DsaShared,
+    wk: &mut Work,
+    r: &Rows,
+    rows: usize,
+) -> R<()> {
+    let i = &a.indexer;
+    // the attention's q, k, v from the FP8-rounded read
+    wk.xq.copy_2d_from(0, DIM * 2, &wk.read_a, 0, DIM * 2, DIM * 2, rows, st)?;
+    wres::act_quant(st, &mut wk.xq, rows, DIM)?;
+    linear(st, &a.wq, &wk.xq, &mut wk.aq, &mut wk.lin_ws, rows)?;
+    linear(st, &a.wk, &wk.xq, &mut wk.ak, &mut wk.lin_ws, rows)?;
+    linear(st, &a.wv, &wk.xq, &mut wk.av, &mut wk.lin_ws, rows)?;
+    // the indexer: the query from the normed, FP8-rounded read; the key and the head weights from the read itself
+    nck_dsa::q_norm(st, &wk.read_a, DIM, &i.q_norm_w, &i.q_norm_b, DSA_NORM_EPS, &mut wk.iq_in, DIM, rows)?;
+    wres::act_quant(st, &mut wk.iq_in, rows, DIM)?;
+    bf16_linear(st, &wk.iq_in, &ds.wq_b, &mut wk.iq, &mut wk.lin_f32, rows, IDX_Q)?;
+    bf16_linear(st, &wk.read_a, &i.wk, &mut wk.ik, &mut wk.lin_f32, rows, nck_dsa::ID)?;
+    bf16_linear(st, &wk.read_a, &i.weights_proj, &mut wk.iw, &mut wk.lin_f32, rows, nck_dsa::IH)?;
+    nck_dsa::ik_write(st, &wk.ik, nck_dsa::ID, &i.k_norm_w, &i.k_norm_b, DSA_NORM_EPS, &mut ds.ik_pages, &shared.table, r)?;
+    nck_dsa::iq_quant(st, &wk.iq, IDX_Q, &wk.iw, nck_dsa::IH, &mut wk.q8, &mut wk.wq, rows)?;
+    nck_dsa::index(st, &wk.q8, &wk.wq, &ds.ik_pages, &shared.table, r, &mut shared.index_ws, &mut wk.idx, &mut wk.count)?;
+    // the attention over the selection, then the output projection of its FP8-rounded output
+    nck_dsa::kv_write(st, &wk.ak, DSA_KV, &wk.av, DSA_KV, &mut ds.kv_pages, &shared.table, r)?;
+    nck_dsa::attn(st, &wk.aq, DSA_Q, &ds.kv_pages, &shared.table, r, &wk.idx, &wk.count, &mut shared.attn_ws, &mut wk.ao, DSA_Q)?;
+    wres::act_quant(st, &mut wk.ao, rows, DSA_Q)?;
+    linear(st, &a.wo, &wk.ao, &mut wk.update, &mut wk.lin_ws, rows)
+}
+
+/// `w2 . fp8(bf16(relu2c(bf16(w1 . x))))` on the FP8-rounded read `x`, into `out`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn mlp(
+    st: &Stream,
+    w1: &Exl3Weights,
+    w2: &Exl3Weights,
+    x: &DevBuf,
+    hidden: &mut DevBuf,
+    hidden_act: &mut DevBuf,
+    out: &mut DevBuf,
+    ws: &mut DevBuf,
+    rows: usize,
+    clamp: f32,
+) -> R<()> {
+    linear(st, w1, x, hidden, ws, rows)?;
+    nmc_ffn::act(st, hidden, ActIn::Bf16, hidden_act, rows, w1.n, ActMode::mlp(clamp))?;
+    linear(st, w2, hidden_act, out, ws, rows)
+}
+
+/// The router and the routed experts on the shortcut read, into `update`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn routed(
+    st: &Stream,
+    m: &MoeWeights,
+    experts: &Experts,
+    scratch: &mut Scratch,
+    wk: &mut Work,
+    rows: usize,
+    scale: f32,
+    eps: f32,
+) -> R<()> {
+    nmc_ffn::router_logits(st, &wk.read_b, &m.gate, &mut wk.logits, rows)?;
+    nmc_ffn::route(st, &wk.logits, &m.router_bias, scale, &mut wk.pick, &mut wk.weights, rows)?;
+    linear(st, &m.down, &wk.read_b, &mut wk.z, &mut wk.lin_ws, rows)?;
+    wres::act_quant(st, &mut wk.z, rows, nmc_ffn::LATENT)?;
+    experts.run(&wk.z, Dtype::BF16, &wk.pick, rows, &mut wk.expert_y, scratch, st)?;
+    nmc_ffn::combine_norm(st, &wk.expert_y, &wk.weights, &m.expert_norm, eps, &mut wk.zn, rows)?;
+    linear(st, &m.up, &wk.zn, &mut wk.update, &mut wk.lin_ws, rows)
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::super::config::tests::real;
+    use super::super::config::Block;
+    use super::super::weights::{DenseWeights, IndexerWeights};
+    use super::*;
+    use gb_exl3::checkpoint::{Group, LoadedGroup};
+    use gb_exl3::f16::{f16_to_f64, f64_to_f16};
+    use gb_exl3::{Bits, Codebook};
+
+    pub(crate) struct Rng(pub(crate) u64);
+    impl Rng {
+        pub(crate) fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        pub(crate) fn uniform(&mut self, lo: f32, hi: f32) -> f32 {
+            lo + (hi - lo) * ((self.next() >> 40) as f32 / 16_777_216.0)
+        }
+    }
+
+    pub(crate) fn f32_to_bf16(x: f32) -> u16 {
+        let b = x.to_bits();
+        (((b as u64) + 0x7FFF + ((b >> 16) & 1) as u64) >> 16) as u16
+    }
+
+    /// A random packed EXL3 linear with f16-exact scales, in the checkpoint's tile layout.
+    pub(crate) fn exl3(r: &mut Rng, k: usize, n: usize, bits: usize) -> Exl3Weights {
+        let words = (k / 16) * (n / 16) * 16 * bits;
+        let trellis: Vec<i16> = (0..words).map(|_| r.next() as i16).collect();
+        let mut scales = |len: usize, mag: f64| -> Vec<f64> {
+            (0..len)
+                .map(|_| {
+                    let sign = if r.next() & 1 == 1 { -1.0 } else { 1.0 };
+                    f16_to_f64(f64_to_f16(sign * mag * (0.5 + (r.next() >> 40) as f64 / 16_777_216.0)))
+                })
+                .collect()
+        };
+        let group = Group {
+            prefix: "synthetic".into(),
+            bits: Bits::from_twice(2 * bits as u8).unwrap(),
+            codebook: Codebook::Mul1,
+            k,
+            n,
+            in_scales: "suh",
+            out_scales: "svh",
+            bias: false,
+            files: vec![],
+            bytes: 0,
+        };
+        let svh = scales(n, 1.0 / (k as f64).sqrt());
+        let suh = scales(k, 1.0);
+        Exl3Weights::from_loaded(&LoadedGroup { group, trellis, kt: k / 16, nt: n / 16, suh, svh, bias: None }).unwrap()
+    }
+
+    pub(crate) fn bf16_buf(r: &mut Rng, n: usize, mag: f32) -> DevBuf {
+        let v: Vec<u16> = (0..n).map(|_| f32_to_bf16(r.uniform(-mag, mag))).collect();
+        DevBuf::from_slice(&v).unwrap()
+    }
+
+    pub(crate) fn f32_buf(r: &mut Rng, n: usize, lo: f32, hi: f32) -> DevBuf {
+        let v: Vec<f32> = (0..n).map(|_| r.uniform(lo, hi)).collect();
+        DevBuf::from_slice(&v).unwrap()
+    }
+
+    pub(crate) fn read(r: &mut Rng) -> ReadWeights {
+        ReadWeights { logit: [r.uniform(-1.0, 1.0), r.uniform(-1.0, 1.0), r.uniform(-1.0, 1.0)], norm: f32_buf(r, DIM, 0.5, 1.5) }
+    }
+
+    pub(crate) fn write(r: &mut Rng) -> WriteWeights {
+        let mut three = || [r.uniform(-1.0, 1.0), r.uniform(-1.0, 1.0), r.uniform(-1.0, 1.0)];
+        WriteWeights { write_logit: three(), retention_logit: three() }
+    }
+
+    pub(crate) fn gdp_weights(r: &mut Rng) -> GdpWeights {
+        GdpWeights {
+            read: read(r),
+            write: write(r),
+            wq: exl3(r, DIM, gdp::Q_DIM, 4),
+            wk: exl3(r, DIM, gdp::K_DIM, 4),
+            wv: exl3(r, DIM, gdp::V_DIM, 4),
+            w_decay: bf16_buf(r, gdp::HEADS * DIM, 0.02),
+            w_beta: bf16_buf(r, gdp::HEADS * gdp::UPDATES * DIM, 0.02),
+            conv_w: bf16_buf(r, gdp::CONV_DIM * gdp::CONV_TAPS, 0.5),
+            a_log: f32_buf(r, gdp::HEADS, -1.0, 0.0),
+            dt_bias: f32_buf(r, gdp::HEADS, -1.0, 1.0),
+            o_norm: f32_buf(r, gdp::OUT_DIM, 0.5, 1.5),
+            wo_gate: exl3(r, DIM, gdp::OUT_DIM, 4),
+            wo: exl3(r, gdp::OUT_DIM, DIM, 4),
+        }
+    }
+
+    pub(crate) fn dsa_weights(r: &mut Rng) -> DsaWeights {
+        let scales = vec![2f32.powi(-11); IDX_Q * (DIM / 32)];
+        DsaWeights {
+            read: read(r),
+            write: write(r),
+            wq: exl3(r, DIM, DSA_Q, 4),
+            wk: exl3(r, DIM, DSA_KV, 4),
+            wv: exl3(r, DIM, DSA_KV, 4),
+            wo: exl3(r, DSA_Q, DIM, 4),
+            indexer: IndexerWeights {
+                wq_b: bf16_buf(r, IDX_Q * DIM, 0.05),
+                wq_b_scale: DevBuf::from_slice(&scales).unwrap(),
+                wk: bf16_buf(r, nck_dsa::ID * DIM, 0.05),
+                weights_proj: bf16_buf(r, nck_dsa::IH * DIM, 0.05),
+                k_norm_w: f32_buf(r, nck_dsa::ID, 0.5, 1.5),
+                k_norm_b: f32_buf(r, nck_dsa::ID, -0.1, 0.1),
+                q_norm_w: f32_buf(r, DIM, 0.5, 1.5),
+                q_norm_b: f32_buf(r, DIM, -0.1, 0.1),
+            },
+        }
+    }
+
+    pub(crate) fn dense_weights(r: &mut Rng, hidden: usize) -> DenseWeights {
+        DenseWeights { read: read(r), write: write(r), w1: exl3(r, DIM, hidden, 4), w2: exl3(r, hidden, DIM, 4) }
+    }
+
+    pub(crate) fn moe_weights(r: &mut Rng, cfg: &NemoChonkConfig) -> MoeWeights {
+        let m = cfg.moe;
+        MoeWeights {
+            read: read(r),
+            write: write(r),
+            gate: bf16_buf(r, m.experts * DIM, 0.05),
+            router_bias: f32_buf(r, m.experts, -0.1, 0.1),
+            down: exl3(r, DIM, m.latent, 4),
+            up: exl3(r, m.latent, DIM, 4),
+            expert_w1: (0..m.experts).map(|_| exl3(r, m.latent, m.hidden, 4)).collect(),
+            expert_w2: (0..m.experts).map(|_| exl3(r, m.hidden, m.latent, 4)).collect(),
+            expert_norm: f32_buf(r, m.latent, 0.5, 1.5),
+            shared_w1: exl3(r, DIM, m.hidden, 4),
+            shared_w2: exl3(r, m.hidden, DIM, 4),
+            shortcut_read: read(r),
+        }
+    }
+
+    pub(crate) const VOCAB: usize = 4096;
+    pub(crate) const WINDOW: usize = 4096;
+
+    /// A three-block trunk with every piece of the model: a Gated DeltaProduct mixer with a dense feed-forward, one
+    /// alone, and sparse attention with an MoE (the order of the model's first seven sublayers); a 4,096-token vocabulary.
+    pub(crate) fn small() -> (NemoChonkConfig, NemoChonkWeights) {
+        let mut cfg = real();
+        cfg.blocks = vec![
+            Block { mixer: MixerKind::Gdp, mixer_sublayer: 0, ffn: Some((FfnKind::Dense, 1)) },
+            Block { mixer: MixerKind::Gdp, mixer_sublayer: 2, ffn: None },
+            Block { mixer: MixerKind::Dsa, mixer_sublayer: 3, ffn: Some((FfnKind::LatentMoe, 4)) },
+        ];
+        cfg.mtp = None;
+        let mut r = Rng(0x6e6d_6301);
+        let mut blocks = Vec::new();
+        for b in cfg.blocks.clone() {
+            let mixer = match b.mixer {
+                MixerKind::Gdp => MixerWeights::Gdp(Box::new(gdp_weights(&mut r))),
+                MixerKind::Dsa => MixerWeights::Dsa(Box::new(dsa_weights(&mut r))),
+            };
+            let ffn = match b.ffn {
+                None => None,
+                Some((FfnKind::Dense, _)) => Some(FfnWeights::Dense(Box::new(dense_weights(&mut r, cfg.dense_hidden)))),
+                Some((FfnKind::LatentMoe, _)) => Some(FfnWeights::Moe(Box::new(moe_weights(&mut r, &cfg)))),
+            };
+            blocks.push(BlockWeights { mixer, ffn });
+        }
+        let w = NemoChonkWeights {
+            embed: bf16_buf(&mut r, VOCAB * DIM, 0.05),
+            blocks,
+            final_read: read(&mut r),
+            head: exl3(&mut r, DIM, VOCAB, 4),
+        };
+        (cfg, w)
+    }
+
+    pub(crate) fn ids(r: &mut Rng, n: usize) -> Vec<u32> {
+        (0..n).map(|_| (r.next() % VOCAB as u64) as u32).collect()
+    }
+
+    /// The logits of `ids` for one sequence in `slot`, cut into calls of the sizes in `cuts` (repeated).
+    pub(crate) fn run(f: &mut Forward, st: &Stream, ids: &[u32], slot: usize, cuts: &[usize]) -> Vec<u32> {
+        let mut out = Vec::new();
+        let (mut at, mut c) = (0, 0);
+        while at < ids.len() {
+            let n = cuts[c % cuts.len()].min(ids.len() - at);
+            f.advance(st, &ids[at..at + n], &[n], &[slot]).unwrap();
+            st.sync().unwrap();
+            out.extend_from_slice(&f.logits().to_vec::<u32>().unwrap()[..n * VOCAB]);
+            at += n;
+            c += 1;
+        }
+        out
+    }
+
+    pub(crate) fn assert_same(what: &str, got: &[u32], want: &[u32]) {
+        assert_eq!(got.len(), want.len(), "{what}: length");
+        if let Some(i) = (0..got.len()).find(|&i| got[i] != want[i]) {
+            panic!("{what}: first difference at logit {i} (row {}): {:08x} != {:08x}", i / VOCAB, got[i], want[i]);
+        }
+    }
+
+    /// THE composition check of this forward: a prompt run as one call, as one row a call (decode), and in uneven
+    /// slices gives the same logits, every bit, for every row; so does a sequence run beside another one. The state a
+    /// sequence leaves is checked by the rows that follow it. The outputs are finite and differ from row to row, so the
+    /// comparison is not of saturated values. It says nothing about the order of the steps inside a block: that is the
+    /// comparison with the teacher.
+    #[test]
+    fn a_prompt_cut_anywhere_and_batched_gives_the_same_bits() {
+        if !gb_cuda::rt::device_available() {
+            eprintln!("SKIP: no CUDA device");
+            return;
+        }
+        let (cfg, w) = small();
+        let st = Stream::new().unwrap();
+        let mut f = Forward::new(&cfg, &w, 3, WINDOW).unwrap();
+        assert_eq!(f.vocab(), VOCAB);
+        let mut r = Rng(0x6e6d_6302);
+        let (a, b) = (ids(&mut r, 41), ids(&mut r, 23));
+        let whole = run(&mut f, &st, &a, 0, &[MAX_ROWS]);
+        assert_eq!(f.position(0), 41);
+        assert!(whole.iter().all(|&x| f32::from_bits(x).is_finite()), "logits are not finite");
+        assert_ne!(whole[..VOCAB], whole[VOCAB..2 * VOCAB], "two rows have the same logits");
+        assert_ne!(whole[..VOCAB], whole[40 * VOCAB..], "the first and last rows have the same logits");
+        // a new sequence in another slot: one row a call, then uneven slices after a reset
+        assert_same("one row a call", &run(&mut f, &st, &a, 1, &[1]), &whole);
+        f.reset_slot(&st, 1).unwrap();
+        assert_same("slices of 5, 1, 17, 2", &run(&mut f, &st, &a, 1, &[5, 1, 17, 2]), &whole);
+        // the same slot again without a reset is a longer sequence, not the same one
+        let again = run(&mut f, &st, &a, 1, &[MAX_ROWS]);
+        assert_ne!(again, whole, "a second pass over a slot ignored its state");
+        // two sequences in one call, the later slot first, against each alone
+        f.reset_slot(&st, 0).unwrap();
+        let b_alone = run(&mut f, &st, &b, 2, &[MAX_ROWS]);
+        let mut both: Vec<u32> = b.clone();
+        both.extend_from_slice(&a);
+        f.reset_slot(&st, 2).unwrap();
+        f.advance(&st, &both, &[b.len(), a.len()], &[2, 0]).unwrap();
+        st.sync().unwrap();
+        let got = f.logits().to_vec::<u32>().unwrap();
+        assert_same("batched: first sequence", &got[..b.len() * VOCAB], &b_alone);
+        assert_same("batched: second sequence", &got[b.len() * VOCAB..(b.len() + a.len()) * VOCAB], &whole);
+    }
+
+    /// Past 2,048 tokens a row attends to the positions its indexer selects. A 2,300-token prompt in full calls and in
+    /// uneven ones gives the same bits for every row, the selecting rows included, and those rows do not see what a
+    /// dense row would (a prompt whose first token differs changes them).
+    #[test]
+    fn a_prompt_past_the_selection_size_cut_anywhere_gives_the_same_bits() {
+        if !gb_cuda::rt::device_available() {
+            eprintln!("SKIP: no CUDA device");
+            return;
+        }
+        let (cfg, w) = small();
+        let st = Stream::new().unwrap();
+        let mut f = Forward::new(&cfg, &w, 2, WINDOW).unwrap();
+        let mut r = Rng(0x6e6d_6303);
+        let a = ids(&mut r, 2300);
+        let whole = run(&mut f, &st, &a, 0, &[MAX_ROWS]);
+        assert!(whole.iter().all(|&x| f32::from_bits(x).is_finite()), "logits are not finite");
+        assert_same("slices of 97, 1, 128, 33, 7", &run(&mut f, &st, &a, 1, &[97, 1, 128, 33, 7]), &whole);
+        // the cache is live: another first token moves the last row
+        let mut c = a.clone();
+        c[0] = (c[0] + 1) % VOCAB as u32;
+        f.reset_slot(&st, 1).unwrap();
+        let other = run(&mut f, &st, &c, 1, &[MAX_ROWS]);
+        assert_ne!(other[2299 * VOCAB..], whole[2299 * VOCAB..], "the last row does not depend on the first token");
+    }
+
+    #[test]
+    fn calls_and_weights_that_do_not_fit_are_refused_by_name() {
+        if !gb_cuda::rt::device_available() {
+            eprintln!("SKIP: no CUDA device");
+            return;
+        }
+        let (cfg, w) = small();
+        let st = Stream::new().unwrap();
+        {
+            let mut f = Forward::new(&cfg, &w, 2, 256).unwrap();
+            let e = |r: R<()>| r.unwrap_err().to_string();
+            assert!(e(f.advance(&st, &[], &[], &[])).contains("1 to 128 rows"));
+            assert!(e(f.advance(&st, &[1, 2], &[1], &[0])).contains("2 rows in 1 sequences"));
+            assert!(e(f.advance(&st, &[VOCAB as u32], &[1], &[0])).contains("outside the vocabulary"));
+            assert!(e(f.advance(&st, &[1], &[1], &[2])).contains("slot 2 of 2"));
+            assert!(e(f.advance(&st, &[1, 2], &[1, 1], &[1, 1])).contains("slot 1 is named twice"));
+            assert!(e(f.reset_slot(&st, 5)).contains("slot 5 of 2"));
+            // the window: 256 rows fit, one more does not, and a refused call moves nothing
+            let ids = vec![3u32; 128];
+            f.advance(&st, &ids, &[128], &[0]).unwrap();
+            f.advance(&st, &ids, &[128], &[0]).unwrap();
+            st.sync().unwrap();
+            assert!(e(f.advance(&st, &[1], &[1], &[0])).contains("slot 0 holds 256 rows and 1 more pass its window of 256"));
+            assert_eq!((f.position(0), f.position(1)), (256, 0));
+        }
+        assert!(Forward::new(&cfg, &w, 0, 256).err().unwrap().to_string().contains("0 sequence slots"));
+        // a block short, a wrong width, and a mixer of the other kind
+        let mut short = cfg.clone();
+        short.blocks.pop();
+        assert!(Forward::new(&short, &w, 1, 256).err().unwrap().to_string().contains("3 blocks of weights for 2"));
+        let mut wide = cfg.clone();
+        wide.dense_hidden = 8192;
+        let e = Forward::new(&wide, &w, 1, 256).err().unwrap().to_string();
+        assert!(e.contains("block 0: dense feed-forward: w1 is 3072 -> 12288"), "{e}");
+        let mut other = cfg.clone();
+        other.blocks[1].mixer = MixerKind::Dsa;
+        let e = Forward::new(&other, &w, 1, 256).err().unwrap().to_string();
+        assert!(e.contains("block 1: the mixer's weights are not the configuration's kind"), "{e}");
+    }
+
+    /// The indexer's query weight is the stored value rounded to E4M3 under its block scale.
+    #[test]
+    fn the_indexer_query_weight_is_rounded_as_the_model_serves_it() {
+        if !gb_cuda::rt::device_available() {
+            eprintln!("SKIP: no CUDA device");
+            return;
+        }
+        let mut stored = vec![0u16; IDX_Q * DIM];
+        // 0.3 under scale 1/16: 4.8 rounds to 5 (steps of 0.5 between 4 and 8), so 0.3125
+        stored[0] = f32_to_bf16(0.3);
+        // past the clamp: 448 * scale
+        stored[1] = f32_to_bf16(100.0);
+        stored[DIM + 32] = f32_to_bf16(-0.3);
+        let mut scales = vec![0.0625f32; IDX_Q * (DIM / 32)];
+        scales[DIM / 32 + 1] = 0.125;
+        let (sd, cd) = (DevBuf::from_slice(&stored).unwrap(), DevBuf::from_slice(&scales).unwrap());
+        let got: Vec<u16> = served_wq_b("t", &sd, &cd).unwrap().to_vec().unwrap();
+        let f = |v: u16| f32::from_bits((v as u32) << 16);
+        assert_eq!((f(got[0]), f(got[1]), f(got[2])), (0.3125, 28.0, 0.0));
+        // -0.3 under 1/8: -2.4 rounds to -2.5 (steps of 0.25 between 2 and 4), so -0.3125
+        assert_eq!(f(got[DIM + 32]), -0.3125);
+        scales[7] = 0.3;
+        let bad = DevBuf::from_slice(&scales).unwrap();
+        assert!(served_wq_b("t", &sd, &bad).err().unwrap().to_string().contains("not a positive normal power of two"));
+    }
+    /// The seven-sublayer bring-up pack through the loader and this forward, when `NEMOCHONK_TRUNC7_PACK_GPU` names it:
+    /// every sublayer kind of the model on a pack's own tensors. The logits are finite, differ from row to row, and are
+    /// the same bits one row a call. (The pack's weights are synthetic: this is a boot, not a quality check.)
+    #[test]
+    fn the_bring_up_pack_runs_when_present() {
+        let Some(dir) = std::env::var_os("NEMOCHONK_TRUNC7_PACK_GPU") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        let cfg = NemoChonkConfig::from_dir(&dir).unwrap();
+        let pack = crate::pack::Pack::open(&dir).unwrap();
+        let mut ctx = crate::loadctx::LoadCtx::new(crate::loadctx::LoadMode::Pipeline);
+        let w = NemoChonkWeights::load(&mut ctx, &pack, &cfg).unwrap();
+        ctx.finish().unwrap();
+        let st = Stream::new().unwrap();
+        let mut f = Forward::new(&cfg, &w, 2, 4096).unwrap();
+        let vocab = f.vocab();
+        let mut r = Rng(0x6e6d_6304);
+        let ids: Vec<u32> = (0..48).map(|_| (r.next() % vocab as u64) as u32).collect();
+        let t0 = std::time::Instant::now();
+        f.advance(&st, &ids, &[ids.len()], &[0]).unwrap();
+        st.sync().unwrap();
+        let whole: Vec<u32> = f.logits().to_vec::<u32>().unwrap()[..ids.len() * vocab].to_vec();
+        eprintln!("bring-up pack: 48 rows in one call, {:.1} ms (first call)", t0.elapsed().as_secs_f64() * 1e3);
+        assert!(whole.iter().all(|&x| f32::from_bits(x).is_finite()), "logits are not finite");
+        assert_ne!(whole[..vocab], whole[vocab..2 * vocab], "two rows have the same logits");
+        let t0 = std::time::Instant::now();
+        for (i, &t) in ids.iter().enumerate() {
+            f.advance(&st, &[t], &[1], &[1]).unwrap();
+            st.sync().unwrap();
+            let row = f.logits().to_vec::<u32>().unwrap();
+            assert_eq!(row[..vocab], whole[i * vocab..(i + 1) * vocab], "row {i} one row a call");
+        }
+        eprintln!(
+            "bring-up pack: 48 one-row calls with the logits read back, {:.2} ms a row",
+            t0.elapsed().as_secs_f64() * 1e3 / 48.0
+        );
+        let top: Vec<usize> = (0..4)
+            .map(|i| {
+                let row = &whole[i * vocab..(i + 1) * vocab];
+                (0..vocab).max_by(|&a, &b| f32::from_bits(row[a]).total_cmp(&f32::from_bits(row[b]))).unwrap()
+            })
+            .collect();
+        eprintln!("bring-up pack: argmax of the first four rows {top:?}");
+    }
+    /// The probe changes no bit and names every value of every block.
+    #[test]
+    fn the_probe_keeps_every_step_and_moves_no_bit() {
+        if !gb_cuda::rt::device_available() {
+            eprintln!("SKIP: no CUDA device");
+            return;
+        }
+        let (cfg, w) = small();
+        let st = Stream::new().unwrap();
+        let mut f = Forward::new(&cfg, &w, 2, WINDOW).unwrap();
+        let a = ids(&mut Rng(0x6e6d_6305), 9);
+        let plain = run(&mut f, &st, &a, 0, &[MAX_ROWS]);
+        f.probe(true);
+        let probed = run(&mut f, &st, &a, 1, &[MAX_ROWS]);
+        assert_same("probed", &probed, &plain);
+        let p = f.take_probe();
+        let names: Vec<&str> = p.iter().map(|(n, _)| n.as_str()).collect();
+        let want = [
+            "in",
+            "b0.read_a",
+            "b0.mixed",
+            "s00",
+            "b0.read_c",
+            "b0.upd",
+            "s01",
+            "b1.read_a",
+            "b1.mixed",
+            "s02",
+            "b2.read_a",
+            "b2.read_b",
+            "b2.mixed",
+            "s03",
+            "b2.read_c",
+            "b2.upd",
+            "b2.ext",
+            "s04",
+            "hidden",
+            "logits",
+        ];
+        assert_eq!(names, want);
+        for (n, v) in &p {
+            let per_row = if n == "in" || n.starts_with('s') {
+                3 * DIM
+            } else if n == "logits" {
+                VOCAB
+            } else {
+                DIM
+            };
+            assert_eq!(v.len(), 9 * per_row, "{n}");
+            assert!(v.iter().all(|x| x.is_finite()) && v.iter().any(|&x| x != 0.0), "{n} is zero or not finite");
+        }
+        let logits: Vec<u32> = p.last().unwrap().1.iter().map(|x| x.to_bits()).collect();
+        assert_same("probe logits", &logits, &plain);
+        assert!(f.take_probe().is_empty());
+    }
+
+    /// The dump for the comparison with the teacher, when asked: `NEMOCHONK_DUMP_PACK` (a pack folder),
+    /// `NEMOCHONK_DUMP_IDS` (token ids, u32 little-endian, the sequences one after another), `NEMOCHONK_DUMP_LENS` (their
+    /// lengths, comma-separated; each starts at position 0) and `NEMOCHONK_DUMP_OUT` (a folder). Appends every probe value
+    /// to `<name>.f32` (little-endian, rows in order; 128 rows a call) and writes `index.json`.
+    #[test]
+    fn dump_for_the_teacher_comparison_when_asked() {
+        use std::io::Write;
+        let var = std::env::var_os;
+        let (Some(pack), Some(ids), Some(lens), Some(out)) =
+            (var("NEMOCHONK_DUMP_PACK"), var("NEMOCHONK_DUMP_IDS"), var("NEMOCHONK_DUMP_LENS"), var("NEMOCHONK_DUMP_OUT"))
+        else {
+            return;
+        };
+        let (dir, out) = (std::path::PathBuf::from(pack), std::path::PathBuf::from(out));
+        let raw = std::fs::read(&ids).unwrap();
+        let ids: Vec<u32> = raw.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+        let lens: Vec<usize> = lens.to_str().unwrap().split(',').map(|l| l.trim().parse().unwrap()).collect();
+        assert_eq!(lens.iter().sum::<usize>(), ids.len(), "the lengths do not add up to the ids");
+        let cfg = NemoChonkConfig::from_dir(&dir).unwrap();
+        let pack = crate::pack::Pack::open(&dir).unwrap();
+        let mut ctx = crate::loadctx::LoadCtx::new(crate::loadctx::LoadMode::Pipeline);
+        let w = NemoChonkWeights::load(&mut ctx, &pack, &cfg).unwrap();
+        ctx.finish().unwrap();
+        let st = Stream::new().unwrap();
+        let mut f = Forward::new(&cfg, &w, 1, *lens.iter().max().unwrap()).unwrap();
+        f.probe(true);
+        std::fs::create_dir_all(&out).unwrap();
+        let mut files: Vec<(String, std::io::BufWriter<std::fs::File>, usize)> = Vec::new();
+        let mut at = 0;
+        for &len in &lens {
+            f.reset_slot(&st, 0).unwrap();
+            for chunk in ids[at..at + len].chunks(MAX_ROWS) {
+                f.advance(&st, chunk, &[chunk.len()], &[0]).unwrap();
+                for (i, (name, v)) in f.take_probe().into_iter().enumerate() {
+                    if files.len() <= i {
+                        let file = std::fs::File::create(out.join(format!("{name}.f32"))).unwrap();
+                        files.push((name.clone(), std::io::BufWriter::new(file), v.len() / chunk.len()));
+                    }
+                    assert_eq!(files[i].0, name);
+                    let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+                    files[i].1.write_all(&bytes).unwrap();
+                }
+            }
+            at += len;
+        }
+        let mut index = Vec::new();
+        for (name, file, width) in &mut files {
+            file.flush().unwrap();
+            index.push(format!("    {{\"name\": \"{name}\", \"rows\": {}, \"width\": {width}}}", ids.len()));
+        }
+        let json = format!(
+            "{{\n  \"tokens\": {},\n  \"lens\": {:?},\n  \"vocab\": {},\n  \"values\": [\n{}\n  ]\n}}\n",
+            ids.len(),
+            lens,
+            f.vocab(),
+            index.join(",\n")
+        );
+        std::fs::write(out.join("index.json"), json).unwrap();
+        eprintln!("dump: {} values of {} tokens in {}", files.len(), ids.len(), out.display());
+    }
+    /// Every probed value of a prompt, row by row, with the calls cut as `cuts`.
+    fn probed(f: &mut Forward, st: &Stream, ids: &[u32], slot: usize, cuts: &[usize]) -> Vec<(String, Vec<f32>)> {
+        f.reset_slot(st, slot).unwrap();
+        f.probe(true);
+        let mut all: Vec<(String, Vec<f32>)> = Vec::new();
+        let (mut at, mut c) = (0, 0);
+        while at < ids.len() {
+            let n = cuts[c % cuts.len()].min(ids.len() - at);
+            f.advance(st, &ids[at..at + n], &[n], &[slot]).unwrap();
+            for (i, (name, v)) in f.take_probe().into_iter().enumerate() {
+                if all.len() <= i {
+                    all.push((name, v));
+                } else {
+                    all[i].1.extend(v);
+                }
+            }
+            at += n;
+            c += 1;
+        }
+        f.probe(false);
+        all
+    }
+
+    /// Step by step, no value of any row depends on where the calls are cut: names the first step and row that does.
+    #[test]
+    fn no_step_of_any_block_depends_on_the_cut() {
+        if !gb_cuda::rt::device_available() {
+            eprintln!("SKIP: no CUDA device");
+            return;
+        }
+        let (cfg, w) = small();
+        let st = Stream::new().unwrap();
+        let mut f = Forward::new(&cfg, &w, 2, WINDOW).unwrap();
+        f.probe_inner = true;
+        let a = ids(&mut Rng(0x6e6d_6302), 300);
+        let whole = probed(&mut f, &st, &a, 0, &[MAX_ROWS]);
+        for cuts in [&[5usize, 1, 17, 2][..], &[97, 1, 128, 33][..], &[1][..]] {
+            let cut = probed(&mut f, &st, &a, 1, cuts);
+            for ((name, x), (_, y)) in whole.iter().zip(&cut) {
+                let width = x.len() / a.len();
+                if let Some(i) = (0..x.len()).find(|&i| x[i].to_bits() != y[i].to_bits()) {
+                    panic!(
+                        "cuts {cuts:?}: {name} differs first at row {} element {}: {:e} != {:e}",
+                        i / width,
+                        i % width,
+                        y[i],
+                        x[i]
+                    );
+                }
+            }
+        }
+    }
+    /// The MoE of the pack's last block alone, on the teacher's own streams, when asked: `NEMOCHONK_ISO_PACK` (a pack
+    /// folder) and `NEMOCHONK_ISO_TEACHER` (the folder holding `out/streams/sNN.f32`, f32 `[tokens][3][3072]`). The
+    /// shortcut read takes the teacher's streams before the block's mixer wrote, the feed-forward read those after it,
+    /// and the result is compared with the teacher's streams after the MoE: what is left is this sublayer's own error.
+    #[test]
+    fn the_moe_alone_on_the_teachers_streams_when_asked() {
+        let (Some(pack), Some(teacher)) = (std::env::var_os("NEMOCHONK_ISO_PACK"), std::env::var_os("NEMOCHONK_ISO_TEACHER"))
+        else {
+            return;
+        };
+        let (dir, teacher) = (std::path::PathBuf::from(pack), std::path::PathBuf::from(teacher));
+        let cfg = NemoChonkConfig::from_dir(&dir).unwrap();
+        let pack = crate::pack::Pack::open(&dir).unwrap();
+        let mut ctx = crate::loadctx::LoadCtx::new(crate::loadctx::LoadMode::Pipeline);
+        let w = NemoChonkWeights::load(&mut ctx, &pack, &cfg).unwrap();
+        ctx.finish().unwrap();
+        let st = Stream::new().unwrap();
+        let mut f = Forward::new(&cfg, &w, 1, 256).unwrap();
+        let bi = cfg.blocks.len() - 1;
+        let (mixer_sub, ffn_sub) = (cfg.blocks[bi].mixer_sublayer, cfg.blocks[bi].ffn.unwrap().1);
+        let Some(FfnWeights::Moe(m)) = &w.blocks[bi].ffn else { panic!("the last block has no MoE") };
+        let load = |sub: usize| -> Vec<u16> {
+            let raw = std::fs::read(teacher.join(format!("out/streams/s{sub:02}.f32"))).unwrap();
+            raw.chunks_exact(4)
+                .map(|b| {
+                    let bits = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                    assert_eq!(bits & 0xffff, 0, "a teacher stream value is not a BF16 value");
+                    (bits >> 16) as u16
+                })
+                .collect()
+        };
+        let (before, after, want) = (load(mixer_sub - 1), load(mixer_sub), load(ffn_sub));
+        let row = wres::ROW_ELEMS;
+        let tokens = before.len() / row;
+        let val = |v: u16| f32::from_bits((v as u32) << 16) as f64;
+        // per stream: squared error and reference of the streams, and of the sublayer's own change to them
+        let (mut e, mut r, mut de, mut dr) = ([0f64; 3], [0f64; 3], [0f64; 3], [0f64; 3]);
+        let (eps, clamp, scale) = (cfg.norm_eps, cfg.relu2_clamp, cfg.moe.routed_scale);
+        for at in (0..tokens).step_by(MAX_ROWS) {
+            let rows = MAX_ROWS.min(tokens - at);
+            let span = at * row..(at + rows) * row;
+            let state = &f.blocks[bi];
+            let (sc, fr, fw) = (state.shortcut.unwrap(), state.ffn_read.unwrap(), state.ffn_write.unwrap());
+            let wk = &mut f.work;
+            wk.streams.upload(&before[span.clone()]).unwrap();
+            let rb = wres::Read { factor: sc, weight: &m.shortcut_read.norm, eps, fp8: false, out: &mut wk.read_b };
+            wres::step(&st, &mut wk.streams, rows, None, &mut [rb]).unwrap();
+            st.sync().unwrap();
+            wk.streams.upload(&after[span.clone()]).unwrap();
+            let rc = wres::Read { factor: fr, weight: &m.read.norm, eps, fp8: true, out: &mut wk.read_c };
+            wres::step(&st, &mut wk.streams, rows, None, &mut [rc]).unwrap();
+            let experts = state.experts.as_ref().unwrap();
+            routed(&st, m, experts, f.expert_scratch.as_mut().unwrap(), wk, rows, scale, eps).unwrap();
+            mlp(
+                &st,
+                &m.shared_w1,
+                &m.shared_w2,
+                &wk.read_c,
+                &mut wk.hidden,
+                &mut wk.hidden_act,
+                &mut wk.extra,
+                &mut wk.lin_ws,
+                rows,
+                clamp,
+            )
+            .unwrap();
+            let write = wres::Write { update: &wk.update, extra: Some(&wk.extra), gain: fw.gain, retention: fw.retention };
+            wres::step(&st, &mut wk.streams, rows, Some(&write), &mut []).unwrap();
+            st.sync().unwrap();
+            let got: Vec<u16> = wk.streams.to_vec().unwrap();
+            for (i, j) in span.enumerate() {
+                let s = (i % row) / DIM;
+                let (g, t, a) = (val(got[i]), val(want[j]), val(after[j]));
+                e[s] += (g - t) * (g - t);
+                r[s] += t * t;
+                de[s] += (g - t) * (g - t);
+                dr[s] += (t - a) * (t - a);
+            }
+        }
+        for s in 0..3 {
+            eprintln!(
+                "moe alone, stream {s}: relative L2 of the streams after it {:.3e}; of its own change {:.3e} (change norm {:.1})",
+                (e[s] / r[s]).sqrt(),
+                (de[s] / dr[s]).sqrt(),
+                dr[s].sqrt()
+            );
+        }
+    }
+    /// Each BF16 linear of the forward gives a row the same bits at any row count (the library GEMM behind
+    /// `mla_gated::bf16_linear` does not, above four rows), and its cost at a full call is printed beside the GEMM's.
+    #[test]
+    fn a_bf16_linear_row_is_the_same_at_any_row_count() {
+        if !gb_cuda::rt::device_available() {
+            eprintln!("SKIP: no CUDA device");
+            return;
+        }
+        let st = Stream::new().unwrap();
+        let mut r = Rng(0x6e6d_6310);
+        let xh: Vec<u16> = (0..MAX_ROWS * DIM).map(|_| f32_to_bf16(r.uniform(-1.0, 1.0))).collect();
+        let x = DevBuf::from_slice(&xh).unwrap();
+        let mut sums = DevBuf::zeroed(MAX_ROWS * IDX_Q * 4).unwrap();
+        let (mut fixed_us, mut gemm_us) = (0.0, 0.0);
+        for n in [gdp::HEADS, gdp::HEADS * gdp::UPDATES, IDX_Q, nck_dsa::ID, nck_dsa::IH] {
+            let w = bf16_buf(&mut r, n * DIM, 0.05);
+            let mut y = DevBuf::zeroed(MAX_ROWS * n * 2).unwrap();
+            let mut one = Vec::new();
+            for row in 0..MAX_ROWS {
+                let xr = DevBuf::from_slice(&xh[row * DIM..(row + 1) * DIM]).unwrap();
+                bf16_linear(&st, &xr, &w, &mut y, &mut sums, 1, n).unwrap();
+                st.sync().unwrap();
+                one.extend_from_slice(&y.to_vec::<u16>().unwrap()[..n]);
+            }
+            for m in [2usize, 3, 4, 5, 7, 8, 9, 16, 17, 33, 64, 97, 127, 128] {
+                bf16_linear(&st, &x, &w, &mut y, &mut sums, m, n).unwrap();
+                st.sync().unwrap();
+                let got = y.to_vec::<u16>().unwrap();
+                assert_eq!(&got[..m * n], &one[..m * n], "{DIM}->{n} at {m} rows");
+            }
+            // each kernel once to warm (the library creates its handle on first use), then the mean of 200 full calls
+            // of each, synchronised once at the end
+            let reps = 200;
+            for (pass, gemm) in [(0, false), (0, true), (1, false), (1, true)] {
+                let t = std::time::Instant::now();
+                for _ in 0..reps {
+                    if gemm {
+                        mla_gated::bf16_linear(&x, &w, &mut y, MAX_ROWS, DIM, n, &st).unwrap();
+                    } else {
+                        bf16_linear(&st, &x, &w, &mut y, &mut sums, MAX_ROWS, n).unwrap();
+                    }
+                }
+                st.sync().unwrap();
+                let us = t.elapsed().as_secs_f64() * 1e6 / reps as f64;
+                if pass == 0 {
+                    continue;
+                }
+                let name = if gemm { "library GEMM" } else { "fixed order" };
+                eprintln!("bf16 linear {DIM}->{n}, {MAX_ROWS} rows, {name}: {us:.1} us a call");
+                if gemm {
+                    gemm_us += us
+                } else {
+                    fixed_us += us
+                }
+            }
+        }
+        eprintln!("the five BF16 linears at {MAX_ROWS} rows, summed: fixed order {fixed_us:.1} us, library GEMM {gemm_us:.1} us");
+    }
+
+    /// Every dense feed-forward of the pack alone, on the teacher's own streams, when asked (the variables of the MoE
+    /// run): the teacher's streams after the block's mixer in, compared with its streams after the feed-forward.
+    #[test]
+    fn the_dense_alone_on_the_teachers_streams_when_asked() {
+        let (Some(pack), Some(teacher)) = (std::env::var_os("NEMOCHONK_ISO_PACK"), std::env::var_os("NEMOCHONK_ISO_TEACHER"))
+        else {
+            return;
+        };
+        let (dir, teacher) = (std::path::PathBuf::from(pack), std::path::PathBuf::from(teacher));
+        let cfg = NemoChonkConfig::from_dir(&dir).unwrap();
+        let pack = crate::pack::Pack::open(&dir).unwrap();
+        let mut ctx = crate::loadctx::LoadCtx::new(crate::loadctx::LoadMode::Pipeline);
+        let w = NemoChonkWeights::load(&mut ctx, &pack, &cfg).unwrap();
+        ctx.finish().unwrap();
+        let st = Stream::new().unwrap();
+        let mut f = Forward::new(&cfg, &w, 1, 256).unwrap();
+        let load = |sub: usize| -> Vec<u16> {
+            let raw = std::fs::read(teacher.join(format!("out/streams/s{sub:02}.f32"))).unwrap();
+            raw.chunks_exact(4).map(|b| (u32::from_le_bytes([b[0], b[1], b[2], b[3]]) >> 16) as u16).collect()
+        };
+        let val = |v: u16| f32::from_bits((v as u32) << 16) as f64;
+        let row = wres::ROW_ELEMS;
+        for (bi, b) in cfg.blocks.iter().enumerate() {
+            let (Some((FfnKind::Dense, ffn_sub)), Some(FfnWeights::Dense(m))) = (b.ffn, &w.blocks[bi].ffn) else { continue };
+            let (after, want) = (load(b.mixer_sublayer), load(ffn_sub));
+            let tokens = after.len() / row;
+            let (mut e, mut r, mut dr) = ([0f64; 3], [0f64; 3], [0f64; 3]);
+            let mut worst = (0f64, 0usize);
+            for at in (0..tokens).step_by(MAX_ROWS) {
+                let rows = MAX_ROWS.min(tokens - at);
+                let span = at * row..(at + rows) * row;
+                let (fr, fw) = (f.blocks[bi].ffn_read.unwrap(), f.blocks[bi].ffn_write.unwrap());
+                let wk = &mut f.work;
+                wk.streams.upload(&after[span.clone()]).unwrap();
+                let rc = wres::Read { factor: fr, weight: &m.read.norm, eps: cfg.norm_eps, fp8: true, out: &mut wk.read_c };
+                wres::step(&st, &mut wk.streams, rows, None, &mut [rc]).unwrap();
+                let (h, ha) = (&mut wk.hidden, &mut wk.hidden_act);
+                mlp(&st, &m.w1, &m.w2, &wk.read_c, h, ha, &mut wk.update, &mut wk.lin_ws, rows, cfg.relu2_clamp).unwrap();
+                let write = wres::Write { update: &wk.update, extra: None, gain: fw.gain, retention: fw.retention };
+                wres::step(&st, &mut wk.streams, rows, Some(&write), &mut []).unwrap();
+                st.sync().unwrap();
+                let got: Vec<u16> = wk.streams.to_vec().unwrap();
+                for (i, j) in span.enumerate() {
+                    let s = (i % row) / DIM;
+                    let (g, t, a) = (val(got[i]), val(want[j]), val(after[j]));
+                    e[s] += (g - t) * (g - t);
+                    r[s] += t * t;
+                    dr[s] += (t - a) * (t - a);
+                    if (g - t).abs() > worst.0 {
+                        worst = ((g - t).abs(), j);
+                    }
+                }
+            }
+            for s in 0..3 {
+                eprintln!(
+                    "dense alone s{ffn_sub:02}, stream {s}: relative L2 of the streams after it {:.3e}; of its own change {:.3e} (change norm {:.1})",
+                    (e[s] / r[s]).sqrt(),
+                    (e[s] / dr[s]).sqrt(),
+                    dr[s].sqrt()
+                );
+            }
+            eprintln!(
+                "dense alone s{ffn_sub:02}: gain {:?}; worst element {:.3e} at token {} stream {} dim {}",
+                f.blocks[bi].ffn_write.unwrap().gain,
+                worst.0,
+                worst.1 / row,
+                (worst.1 % row) / DIM,
+                worst.1 % DIM
+            );
+        }
+    }
+
+    /// The first dense feed-forward one step at a time against the teacher's own inner values, when asked
+    /// (`NEMOCHONK_ISO_PACK`, `NEMOCHONK_ISO_INNER` = the teacher's `s01` folder): each step is fed the TEACHER's input,
+    /// so a step's figure is that step's own difference; the last line is the chain on our own values.
+    #[test]
+    fn the_first_dense_step_by_step_against_the_teacher_when_asked() {
+        let (Some(pack), Some(inner)) = (std::env::var_os("NEMOCHONK_ISO_PACK"), std::env::var_os("NEMOCHONK_ISO_INNER")) else {
+            return;
+        };
+        let (dir, inner) = (std::path::PathBuf::from(pack), std::path::PathBuf::from(inner));
+        let cfg = NemoChonkConfig::from_dir(&dir).unwrap();
+        let pack = crate::pack::Pack::open(&dir).unwrap();
+        let mut ctx = crate::loadctx::LoadCtx::new(crate::loadctx::LoadMode::Pipeline);
+        let w = NemoChonkWeights::load(&mut ctx, &pack, &cfg).unwrap();
+        ctx.finish().unwrap();
+        let st = Stream::new().unwrap();
+        let mut f = Forward::new(&cfg, &w, 1, 256).unwrap();
+        let load = |name: &str| -> Vec<u16> {
+            let raw = std::fs::read(inner.join(name)).unwrap();
+            raw.chunks_exact(4).map(|b| (u32::from_le_bytes([b[0], b[1], b[2], b[3]]) >> 16) as u16).collect()
+        };
+        let val = |v: u16| f32::from_bits((v as u32) << 16) as f64;
+        let bi = cfg.blocks.iter().position(|b| matches!(b.ffn, Some((FfnKind::Dense, _)))).unwrap();
+        let Some(FfnWeights::Dense(m)) = &w.blocks[bi].ffn else { unreachable!() };
+        let hid = cfg.dense_hidden;
+        let (t_c16, t_c, t_w1, t_a8, t_w2) =
+            (load("read_c_bf16.f32"), load("read_c.f32"), load("mlp_w1.f32"), load("mlp_act8.f32"), load("mlp_w2.f32"));
+        let tokens = t_c.len() / DIM;
+        // name -> (squared error, squared reference, values that differ, values)
+        let mut acc: Vec<(&str, f64, f64, usize, usize)> = Vec::new();
+        let mut add = |name: &'static str, got: &[u16], want: &[u16]| {
+            let k = match acc.iter().position(|a| a.0 == name) {
+                Some(k) => k,
+                None => {
+                    acc.push((name, 0.0, 0.0, 0, 0));
+                    acc.len() - 1
+                }
+            };
+            for (&g, &t) in got.iter().zip(want) {
+                let (g, t) = (val(g), val(t));
+                acc[k].1 += (g - t) * (g - t);
+                acc[k].2 += t * t;
+                acc[k].3 += usize::from(g != t);
+                acc[k].4 += 1;
+            }
+        };
+        for at in (0..tokens).step_by(MAX_ROWS) {
+            let rows = MAX_ROWS.min(tokens - at);
+            let (x, h) = (at * DIM..(at + rows) * DIM, at * hid..(at + rows) * hid);
+            let wk = &mut f.work;
+            // the E4M3 rounding of the read, on the teacher's unrounded read
+            wk.read_c.upload(&t_c16[x.clone()]).unwrap();
+            wres::act_quant(&st, &mut wk.read_c, rows, DIM).unwrap();
+            st.sync().unwrap();
+            add("1 fp8 of the teacher's read", &wk.read_c.to_vec::<u16>().unwrap()[..rows * DIM], &t_c[x.clone()]);
+            // w1 on the teacher's rounded read
+            wk.read_c.upload(&t_c[x.clone()]).unwrap();
+            linear(&st, &m.w1, &wk.read_c, &mut wk.hidden, &mut wk.lin_ws, rows).unwrap();
+            st.sync().unwrap();
+            add("2 w1 on the teacher's read", &wk.hidden.to_vec::<u16>().unwrap()[..rows * hid], &t_w1[h.clone()]);
+            // the activation and its rounding on the teacher's w1 output
+            wk.hidden.upload(&t_w1[h.clone()]).unwrap();
+            nmc_ffn::act(&st, &wk.hidden, ActIn::Bf16, &mut wk.hidden_act, rows, hid, ActMode::mlp(cfg.relu2_clamp)).unwrap();
+            st.sync().unwrap();
+            add(
+                "3 activation on the teacher's w1 output",
+                &wk.hidden_act.to_vec::<u16>().unwrap()[..rows * hid],
+                &t_a8[h.clone()],
+            );
+            // w2 on the teacher's rounded activation
+            wk.hidden_act.upload(&t_a8[h.clone()]).unwrap();
+            linear(&st, &m.w2, &wk.hidden_act, &mut wk.update, &mut wk.lin_ws, rows).unwrap();
+            st.sync().unwrap();
+            add("4 w2 on the teacher's activation", &wk.update.to_vec::<u16>().unwrap()[..rows * DIM], &t_w2[x.clone()]);
+            // the chain on our own values from the teacher's rounded read
+            wk.read_c.upload(&t_c[x.clone()]).unwrap();
+            let (hb, ha) = (&mut wk.hidden, &mut wk.hidden_act);
+            mlp(&st, &m.w1, &m.w2, &wk.read_c, hb, ha, &mut wk.update, &mut wk.lin_ws, rows, cfg.relu2_clamp).unwrap();
+            st.sync().unwrap();
+            add("5 chain: our activation", &wk.hidden_act.to_vec::<u16>().unwrap()[..rows * hid], &t_a8[h.clone()]);
+            add("6 chain: our w2 output", &wk.update.to_vec::<u16>().unwrap()[..rows * DIM], &t_w2[x]);
+        }
+        for (name, e, r, d, n) in acc {
+            eprintln!("dense step {name}: relative L2 {:.3e}; {d} of {n} values differ", (e / r).sqrt());
+        }
+    }
+}

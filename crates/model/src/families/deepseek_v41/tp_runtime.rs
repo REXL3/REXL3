@@ -454,10 +454,21 @@ pub fn prefill_of(b: &RowBatch) -> Result<(usize, usize, Vec<u32>), ModelError> 
 pub trait Dsv41Runtime: super::tree::TreeRoundHost {
     fn vocab_size(&self) -> usize;
     fn has_mtp(&self) -> bool;
+    /// The decode step's CUDA-graph counters, or why there are none (`REXL3_DSV41_GRAPH`; see `graph.rs`).
+    fn graph_telemetry(&self) -> gb_engine::GraphTelemetry {
+        gb_engine::GraphTelemetry::NoGraphs
+    }
     /// The most rows a prefill chunk can take (the backend's own chunking).
     fn chunk_rows(&self) -> usize;
     fn max_context(&self) -> usize {
         65_536
+    }
+    /// Host bytes of one prefix-cache snapshot at [`super::plan::SNAPSHOT_REF_TOKENS`], at this runtime's cache format: the
+    /// per-slot reservation [`Dsv41Backend::with_default_prefix_cache`] hands the cache budget. A runtime that cannot price
+    /// its own planes keeps the flat estimate ([`super::backend::ESTIMATED_SNAPSHOT_BYTES`]); both DeepSeek-V4.1 runtimes
+    /// price themselves ([`super::plan::estimated_snapshot_bytes`]), so a q4 pool is not reserved at fp16's price.
+    fn snapshot_bytes_per_slot(&self) -> u64 {
+        super::backend::ESTIMATED_SNAPSHOT_BYTES
     }
     fn image_token_id(&self) -> u32 {
         129264
@@ -536,6 +547,21 @@ pub trait Dsv41Runtime: super::tree::TreeRoundHost {
     fn flush(&mut self) -> Result<(), ModelError>;
     fn prefill_logits_last_row(&mut self, slot: usize, start: usize, tokens: &[u32]) -> Result<Vec<f32>, ModelError>;
     fn prefill_logits_rows(&mut self, slot: usize, start: usize, tokens: &[u32]) -> Result<Vec<Vec<f32>>, ModelError>;
+    /// Compact per-slot prompt records are a single-node capability. TP keeps the full-row methods above instead.
+    fn row_records_supported(&self) -> bool {
+        false
+    }
+    fn prefill_record_rows(
+        &mut self,
+        _slot: usize,
+        _start: usize,
+        _tokens: &[u32],
+        _chosen: &[i32],
+        _need_last_logits: bool,
+        _out: &mut gb_engine::score::RowRecords,
+    ) -> Result<Vec<f32>, ModelError> {
+        Err(ModelError::Request("this DeepSeek-V4.1 runtime does not read compact prompt records".into()))
+    }
     fn propose_mtp(&mut self, slot: usize, tokens: &[u32], max: usize) -> Result<Option<DraftRound>, ModelError>;
     fn propose_mtp_sampled(
         &mut self,
@@ -564,6 +590,10 @@ impl Dsv41Runtime for Dsv41Model {
     fn vocab_size(&self) -> usize {
         self.cfg.vocab
     }
+    fn graph_telemetry(&self) -> gb_engine::GraphTelemetry {
+        self.graphs.log_boot();
+        self.graphs.telemetry()
+    }
     fn head_row(&mut self, row: usize) -> Result<Vec<f32>, ModelError> {
         Dsv41Model::head_row(self, row)
     }
@@ -581,6 +611,12 @@ impl Dsv41Runtime for Dsv41Model {
     }
     fn max_context(&self) -> usize {
         self.max_context
+    }
+    /// The slots' host bytes at this model's own cache format: a q4 boot reserves 2.8x less a snapshot than the fp16 figure the
+    /// pool used to be sized from.
+    fn snapshot_bytes_per_slot(&self) -> u64 {
+        let kv = super::alloc::KvQuant::from_fmt(self.kv_fmt());
+        super::plan::estimated_snapshot_bytes(&self.cfg, kv)
     }
     fn image_token_id(&self) -> u32 {
         self.cfg.image_token_id
@@ -678,6 +714,20 @@ impl Dsv41Runtime for Dsv41Model {
     }
     fn prefill_logits_rows(&mut self, slot: usize, start: usize, tokens: &[u32]) -> Result<Vec<Vec<f32>>, ModelError> {
         Dsv41Model::prefill_logits_rows(self, slot, start, tokens)
+    }
+    fn row_records_supported(&self) -> bool {
+        Dsv41Model::row_records_supported(self)
+    }
+    fn prefill_record_rows(
+        &mut self,
+        slot: usize,
+        start: usize,
+        tokens: &[u32],
+        chosen: &[i32],
+        need_last_logits: bool,
+        out: &mut gb_engine::score::RowRecords,
+    ) -> Result<Vec<f32>, ModelError> {
+        Dsv41Model::prefill_record_rows(self, slot, start, tokens, chosen, need_last_logits, out)
     }
     fn propose_mtp(&mut self, slot: usize, tokens: &[u32], max: usize) -> Result<Option<DraftRound>, ModelError> {
         Dsv41Model::propose_mtp(self, slot, tokens, max)
@@ -970,6 +1020,10 @@ impl<R: Dsv41Runtime> Dsv41Runtime for TpLeader<R> {
     }
     fn max_context(&self) -> usize {
         self.inner().model().max_context()
+    }
+    /// Rank 0's model answers: every rank allocated the same cache format (the boot refuses a rank that did not).
+    fn snapshot_bytes_per_slot(&self) -> u64 {
+        self.inner().model().snapshot_bytes_per_slot()
     }
     fn image_token_id(&self) -> u32 {
         self.inner().model().image_token_id()

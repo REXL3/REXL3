@@ -1,0 +1,12 @@
+case 0 rows 1 logits 58f2b6eabfe2c451 pick e850c122795d079c weights 946e07be70af3a21
+case 0 rows 1 act z cd234e2b5d38e89f expert 08ed0631ca96fd28 mlp a92635ba09d956bb
+case 0 rows 1 combine 2af8a6a79349b77f
+case 1 rows 4 logits 2a9f1d7691d14ea4 pick cec99c88c70afbb6 weights 00ac0244ea9590e0
+case 1 rows 4 act z 5f78656114157413 expert 28aa9c9319d84a45 mlp bf98aa122d00790b
+case 1 rows 4 combine e64f9bed39d18da0
+case 2 rows 9 logits d599ef3dc5587d1a pick 204de82ef4623eeb weights d45c15ff11eff7de
+case 2 rows 9 act z 63c521705e1c6dd0 expert d2461e68aadb98cb mlp 00a6c16acbe652de
+case 2 rows 9 combine 7ac3a4764af86996
+case 3 rows 33 logits 997ffe8cda9f29da pick 8bc23a6be5b9e914 weights e34a5c22e24be71f
+case 3 rows 33 act z 556b4afec266e85e expert 40d476318de6820f mlp dcdb480cb4f8657d
+case 3 rows 33 combine f0d9a7d0dfbe0c84

@@ -16,6 +16,12 @@ impl CudaError {
         }
     }
 
+    /// `cudaErrorInvalidValue` from a wrapper's own argument check (a copy longer than its buffer, say): the code CUDA returns for a bad
+    /// argument, so a caller's sizing mistake is an error the caller can fall back from, not a panic.
+    pub fn invalid() -> CudaError {
+        CudaError(1)
+    }
+
     /// The error leaves the CUDA context unusable or the engine's device state unknown: no later call can be trusted and only a
     /// new process helps. Everything is fatal except the few codes below that spoil only the call that returned them, so a code
     /// this build has never seen fails closed.
@@ -94,6 +100,7 @@ mod ffi {
     extern "C" {
         pub fn cudaGetDeviceCount(n: *mut i32) -> i32;
         pub fn cudaGetDevice(dev: *mut i32) -> i32;
+        pub fn cudaSetDevice(dev: i32) -> i32;
         pub fn cudaProfilerStart() -> i32;
         pub fn cudaProfilerStop() -> i32;
         pub fn cudaMalloc(p: *mut *mut c_void, bytes: usize) -> i32;
@@ -185,14 +192,25 @@ const H2D: i32 = 1;
 const D2H: i32 = 2;
 const D2D: i32 = 3;
 
-pub fn device_available() -> bool {
+/// Number of visible CUDA devices, or zero when the driver is unavailable or this is a stub build.
+pub fn device_count() -> usize {
     #[cfg(not(gb_no_cuda))]
     unsafe {
         let mut n = 0;
-        ffi::cudaGetDeviceCount(&mut n) == 0 && n > 0
+        if ffi::cudaGetDeviceCount(&mut n) == 0 && n > 0 {
+            n as usize
+        } else {
+            0
+        }
     }
     #[cfg(gb_no_cuda)]
-    false
+    {
+        0
+    }
+}
+
+pub fn device_available() -> bool {
+    device_count() > 0
 }
 
 /// The current device's `(compute capability major, minor)`, cached independently for every device. `None` means the
@@ -270,6 +288,33 @@ pub fn device_sync() -> Result<(), CudaError> {
     }
     #[cfg(gb_no_cuda)]
     Err(CudaError(-1))
+}
+
+/// The calling host thread's current device (`cudaGetDevice`). The runtime keeps the current device per thread: an allocation or a
+/// stream made on a thread belongs to the device current there, so a component records it when it is built.
+pub fn current_device() -> Result<i32, CudaError> {
+    #[cfg(not(gb_no_cuda))]
+    unsafe {
+        let mut dev = 0i32;
+        CudaError::check(ffi::cudaGetDevice(&mut dev))?;
+        Ok(dev)
+    }
+    #[cfg(gb_no_cuda)]
+    Err(CudaError(-1))
+}
+
+/// Make `dev` the calling host thread's current device (`cudaSetDevice`). A thread that did not build the work it launches (a pool
+/// thread, say) has whatever device it was given, so the work's owner calls this on the thread before it launches or allocates.
+pub fn set_device(dev: i32) -> Result<(), CudaError> {
+    #[cfg(not(gb_no_cuda))]
+    unsafe {
+        CudaError::check(ffi::cudaSetDevice(dev))
+    }
+    #[cfg(gb_no_cuda)]
+    {
+        let _ = dev;
+        Err(CudaError(-1))
+    }
 }
 
 /// One `cudaMalloc` that [`DevBuf`] views are carved from (see [`crate::arena::Arena`]), or one mapped pinned host
@@ -415,7 +460,7 @@ impl Block {
     /// the rows that are read and dropped under pressure (the bytes are the file's, so a dropped page costs one re-read and never a
     /// wrong byte). Requires `cudaDevAttrPageableMemoryAccess` (see [`pageable_memory_access`]); the caller decides.
     pub fn map_file_readonly(path: &std::path::Path, offset: u64, bytes: usize) -> Result<Self, CudaError> {
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         unsafe {
             use std::os::unix::io::AsRawFd;
             let f = std::fs::File::open(path).map_err(|_| CudaError(2))?;
@@ -433,7 +478,7 @@ impl Block {
             let p = (base as *mut u8).add(lead) as *mut c_void;
             Ok(Self { ptr: p, bytes, host: p, pageable: false, file_mmap: true, map_base: base, map_len: len })
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(unix))]
         {
             let _ = (path, offset, bytes);
             Err(CudaError(2))
@@ -468,7 +513,7 @@ impl Drop for Block {
             if self.host.is_null() {
                 ffi::cudaFree(self.ptr);
             } else if self.file_mmap {
-                #[cfg(target_os = "linux")]
+                #[cfg(unix)]
                 {
                     libc::munmap(self.map_base, self.map_len);
                 }
@@ -568,6 +613,10 @@ impl DevBuf {
             Err(CudaError(-1))
         }
     }
+    /// A new buffer cleared by an asynchronous `cudaMemset` on the legacy default stream. A non-blocking stream does not
+    /// wait for that stream, so a kernel launched on one right after this can run before the clear lands, or have its
+    /// stores zeroed by it: clear with [`DevBuf::memset_async`] on that stream instead, or synchronise first (see
+    /// [`HostStage`]).
     pub fn zeroed(bytes: usize) -> Result<Self, CudaError> {
         let b = Self::alloc(bytes)?;
         #[cfg(not(gb_no_cuda))]
@@ -579,6 +628,7 @@ impl DevBuf {
     }
     /// [`DevBuf::zeroed`] as a view of a block of its own, so that [`DevBuf::subview`] works on it (a chunk's row-indexed activations are cut into
     /// slabs of rows that way). The same one `cudaMalloc`.
+    /// The same legacy-stream clear, with the same hazard for work on a non-blocking stream.
     pub fn zeroed_view(bytes: usize) -> Result<Self, CudaError> {
         let block = std::sync::Arc::new(Block::alloc(bytes.max(1))?);
         #[cfg(not(gb_no_cuda))]
@@ -1155,6 +1205,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn integrated_memory_compatibility_name_uses_the_same_probe_and_stub() {
+        assert_eq!(integrated_memory(), device_is_integrated());
+        #[cfg(gb_no_cuda)]
+        assert!(integrated_memory(), "the stub keeps the historical unified-memory planning path");
+    }
+
+    #[test]
     fn sticky_device_errors_are_fatal_and_per_call_errors_are_not() {
         // every code driver_types.h (CUDA 13.0) says leaves the process in an inconsistent state, plus the ones that mean the device is
         // gone or its memory unusable
@@ -1212,6 +1269,32 @@ mod tests {
     }
 }
 
+/// Whether device 0 has integrated host/device memory (`cudaDevAttrIntegrated`). Discrete PCIe GPUs can still report
+/// `cudaDevAttrPageableMemoryAccess = 1` on Linux with nvidia-open HMM, so that capability must not decide memory planning.
+/// Probed once; false when there is no device or the probe fails. The no-CUDA test stub keeps the historical unified-memory behavior.
+/// [`device_is_integrated`] is the compatibility name for this same probe, including the stub value.
+pub fn integrated_memory() -> bool {
+    static PROBE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PROBE.get_or_init(|| {
+        #[cfg(not(gb_no_cuda))]
+        unsafe {
+            let mut n = 0i32;
+            if ffi::cudaGetDeviceCount(&mut n) != 0 || n < 1 {
+                return false;
+            }
+            let mut v = 0i32;
+            const INTEGRATED: i32 = 18; // cudaDevAttrIntegrated
+            ffi::cudaDeviceGetAttribute(&mut v, INTEGRATED, 0) == 0 && v != 0
+        }
+        #[cfg(gb_no_cuda)]
+        {
+            // CPU/stub tests model the historical unified-memory GB10 path. Discrete planning is tested explicitly
+            // through `planning_free_for(.., integrated = false)`; no real device is hidden behind this value.
+            true
+        }
+    })
+}
+
 /// Whether the GPU reads ordinary pageable host memory, file mappings included, through the CPU's page tables
 /// (`cudaDevAttrPageableMemoryAccess`): true on the GB10, where the whole of memory is one coherent pool. Probed once; false when there
 /// is no device or the probe fails, so a caller that needs the capability falls back to device memory.
@@ -1235,9 +1318,9 @@ pub fn pageable_memory_access() -> bool {
     })
 }
 
-/// The multiprocessor count of the active device (`cudaDevAttrMultiProcessorCount`): what a split-K decode plan sizes
-/// its CTA count against. Probed once; 0 when there is no device or the probe fails (the no-CUDA stub), which every
-/// caller reads as "no scaling" and keeps the default plan.
+/// The multiprocessor count of device 0 (`cudaDevAttrMultiProcessorCount`): what a split-K decode plan sizes its CTA
+/// count against. Probed once; 0 when there is no device or the probe fails (the no-CUDA stub), which every caller reads
+/// as "no scaling" and keeps the default plan.
 pub fn sm_count() -> usize {
     static PROBE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *PROBE.get_or_init(|| {
@@ -1247,10 +1330,7 @@ pub fn sm_count() -> usize {
             if ffi::cudaGetDeviceCount(&mut n) != 0 || n < 1 {
                 return 0;
             }
-            let mut dev = 0i32;
-            if ffi::cudaGetDevice(&mut dev) != 0 || !(0..64).contains(&dev) {
-                return 0;
-            }
+            let dev = current_device().unwrap_or(0);
             let mut v = 0i32;
             const MULTIPROCESSOR_COUNT: i32 = 16; // cudaDevAttrMultiProcessorCount
             if ffi::cudaDeviceGetAttribute(&mut v, MULTIPROCESSOR_COUNT, dev) != 0 || v <= 0 {
@@ -1268,24 +1348,7 @@ pub fn sm_count() -> usize {
 /// Whether the device shares the host's memory (`cudaDevAttrIntegrated`): true on the GB10, where `cudaMalloc`
 /// draws on the host pool and reclaims its page cache, so a memory plan is sized from `MemAvailable` alone. False
 /// on a discrete GPU (its own VRAM), where a plan must not ask it for more than `cudaMemGetInfo` reports free.
-/// Probed once; false when there is no device or the probe fails, so a discrete-aware planner falls back to the
-/// narrower figure.
+/// Probed once by [`integrated_memory`], whose no-CUDA stub deliberately preserves the unified-memory test path.
 pub fn device_is_integrated() -> bool {
-    static PROBE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *PROBE.get_or_init(|| {
-        #[cfg(not(gb_no_cuda))]
-        unsafe {
-            let mut n = 0i32;
-            if ffi::cudaGetDeviceCount(&mut n) != 0 || n < 1 {
-                return false;
-            }
-            let mut v = 0i32;
-            const INTEGRATED: i32 = 18; // cudaDevAttrIntegrated
-            ffi::cudaDeviceGetAttribute(&mut v, INTEGRATED, 0) == 0 && v == 1
-        }
-        #[cfg(gb_no_cuda)]
-        {
-            false
-        }
-    })
+    integrated_memory()
 }

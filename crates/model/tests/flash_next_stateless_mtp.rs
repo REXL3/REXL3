@@ -53,6 +53,7 @@ fn real_opts() -> ModelOptions {
         max_context: env_usize("REXL3_FN_CTX", 16_384),
         prefill_rows: env_usize("REXL3_FN_PREFILL_ROWS", 1024),
         warm: false,
+        kv_fmt: gb_cuda::qfn_kv::QfnKvFmt::Bf16,
     }
 }
 
@@ -215,8 +216,18 @@ fn stateless_prefill_matches_serial_and_is_reproducible_from_fresh_slot() {
 // ------------------------------------------------------- prefix cache / continuation
 
 fn prefix_model(dir: &Path) -> FlashNextModel {
-    FlashNextModel::load(dir, ModelOptions { slots: 2, kv_pages: 64, max_context: 4096, prefill_rows: 1024, warm: false })
-        .unwrap()
+    FlashNextModel::load(
+        dir,
+        ModelOptions {
+            slots: 2,
+            kv_pages: 64,
+            max_context: 4096,
+            prefill_rows: 1024,
+            warm: false,
+            kv_fmt: gb_cuda::qfn_kv::QfnKvFmt::Bf16,
+        },
+    )
+    .unwrap()
 }
 
 fn hash_range(h: &mut Sha256, buf: &gb_cuda::DevBuf, at: usize, n: usize) {

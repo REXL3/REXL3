@@ -114,6 +114,23 @@ fn setup_in(
     let format = Arc::new(FixtureFormat(gb_server::chat_format::FormatRegistry::builtin().open(dir, None).unwrap()));
     (start(Opts { vision: Some(vision), format: Some(format), dir: Some(dir.to_path_buf()), ..Default::default() }), calls, gate)
 }
+/// [`setup_in`] under an image policy of the caller's choosing (the count, the aggregate byte budget, and the matching auto-scaled
+/// retained credits `main.rs` derives): the Qwen image-flow server.
+fn setup_with_limits(limits: gb_server::vision::Limits) -> (common::Server, Arc<AtomicUsize>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let slot = Arc::new(OnceLock::new());
+    slot.set(Arc::new(VisionService::new(Box::new(Encoder { calls: calls.clone(), mode: "ok", barrier: None }), 4096))).unwrap();
+    let mut prep = PreparationLimits::default();
+    if let Some(need) = gb_server::vision::max_retained_bytes_for_images(limits.max_images, limits.max_bytes) {
+        prep.retained_bytes = prep.retained_bytes.max(need);
+    }
+    let gate = PreparationGate::new(prep).unwrap();
+    let vision = VisionHandle { slot, limits, gate, ..Default::default() };
+    let format = Arc::new(FixtureFormat(
+        gb_server::chat_format::FormatRegistry::builtin().open(&common::qwen_fixture_dir(), None).unwrap(),
+    ));
+    (start(Opts { vision: Some(vision), format: Some(format), max_model_len: 8192, ..Default::default() }), calls)
+}
 fn body(n: usize) -> Value {
     let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/vision/check_512x512.png")).unwrap();
     let uri = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes));
@@ -218,6 +235,87 @@ fn four_complete_valid_ten_mib_pngs_remain_accepted() {
     assert_eq!(calls.load(Ordering::SeqCst), 4);
     assert_eq!(gate.retained_bytes(), 0);
 }
+#[test]
+fn sixteen_images_per_request_are_served_and_seventeen_are_refused_before_the_encoder() {
+    // sixteen images cross the default 128 MiB retained-bytes cap (16 x 10 MiB > 128 MiB), proving auto-scaled retained credits work end to end
+    let (s, calls) = setup_with_limits(gb_server::vision::Limits::default().with_max_images(16));
+    for n in [6usize, 16] {
+        let r = post(s.port, "/v1/chat/completions", &body(n));
+        assert_eq!(r.status, 200, "{n} images: {}", r.body);
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 22);
+    let r = post(s.port, "/v1/chat/completions", &body(17));
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert!(r.body.contains("at most 16 images per request"), "{}", r.body);
+    assert_eq!(calls.load(Ordering::SeqCst), 22, "a refused count never reaches the encoder");
+    // the same server shape under the default policy still stops at four
+    let (s, calls) = setup_with_limits(gb_server::vision::Limits::default());
+    assert_eq!(post(s.port, "/v1/chat/completions", &body(4)).status, 200);
+    let r = post(s.port, "/v1/chat/completions", &body(5));
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert!(r.body.contains("at most 4 images per request"), "{}", r.body);
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+}
+
+#[test]
+fn every_chat_format_honors_the_scaled_image_count() {
+    let registry = gb_server::chat_format::FormatRegistry::builtin();
+    let qwen = registry.open(&common::qwen_fixture_dir(), None).unwrap();
+    let mut mini = registry
+        .open(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/minicpmv4_7").as_path(), None)
+        .unwrap();
+    assert_eq!(mini.id(), "minicpmv");
+    mini.enable_video(&gb_server::chat_format::VideoOptions::default()).unwrap();
+    let nemo = registry
+        .open(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/nemotron_omni").as_path(), None)
+        .unwrap();
+    assert_eq!(nemo.id(), "nemotron_omni");
+    let limits = gb_server::vision::Limits::default().with_max_images(8);
+    for f in [&qwen, &mini, &nemo] {
+        let is_image = |p: &Value| f.is_image_part(p);
+        for n in [6usize, 8] {
+            let m = body(n)["messages"].clone();
+            let got = f.extract_images(&m, &limits).unwrap();
+            assert_eq!(got.len(), n, "{}: {n} images", f.id());
+            assert!(gb_server::vision::image_input_reserve(&m, &limits, &is_image).unwrap().is_some(), "{}: {n}", f.id());
+        }
+        let m = body(9)["messages"].clone();
+        for (what, e) in [
+            ("extract_images", f.extract_images(&m, &limits).unwrap_err()),
+            ("image_input_reserve", gb_server::vision::image_input_reserve(&m, &limits, &is_image).unwrap_err()),
+        ] {
+            assert!(e.message.contains("at most 8 images per request"), "{} {what}: {}", f.id(), e.message);
+        }
+        // the default policy, on the same format: four images fit, five do not
+        assert!(f.extract_images(&body(4)["messages"].clone(), &Default::default()).is_ok());
+        assert!(f.extract_images(&body(5)["messages"].clone(), &Default::default()).is_err());
+    }
+    // minicpmv's video-ingress reserve counts image parts independently: verify it follows `limits.max_images` too
+    let vi = mini.video().expect("minicpmv video enabled");
+    assert!(vi.reserve(&body(8)["messages"].clone(), &limits).unwrap().is_some());
+    let err = vi.reserve(&body(9)["messages"].clone(), &limits).unwrap_err();
+    assert!(err.message.contains("at most 8 images per request"), "{}", err.message);
+}
+
+#[test]
+fn single_request_exceeding_explicit_image_retained_bytes_returns_413_not_503() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let slot = Arc::new(OnceLock::new());
+    slot.set(Arc::new(VisionService::new(Box::new(Encoder { calls: calls.clone(), mode: "ok", barrier: None }), 4096))).unwrap();
+    // Explicit retained_bytes capped below 16 x 10 MiB: a 16-image request must return 413 (not a retryable 503).
+    let limits = gb_server::vision::Limits::default().with_max_images(16);
+    let gate = PreparationGate::new(PreparationLimits { retained_bytes: 128 << 20, ..Default::default() }).unwrap();
+    let vision = VisionHandle { slot, limits, gate, ..Default::default() };
+    let format = Arc::new(FixtureFormat(
+        gb_server::chat_format::FormatRegistry::builtin().open(&common::qwen_fixture_dir(), None).unwrap(),
+    ));
+    let s = start(Opts { vision: Some(vision), format: Some(format), max_model_len: 8192, ..Default::default() });
+    let r = post(s.port, "/v1/chat/completions", &body(16));
+    assert_eq!(r.status, 413, "single request exceeding --image-retained-bytes must be 413: {}", r.body);
+    assert!(r.body.contains("--image-retained-bytes"), "{}", r.body);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
 #[test]
 fn an_aggregate_overrun_is_413_and_names_the_image() {
     let calls = Arc::new(AtomicUsize::new(0));

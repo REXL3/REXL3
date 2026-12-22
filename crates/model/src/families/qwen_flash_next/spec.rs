@@ -16,6 +16,25 @@ use std::collections::BTreeMap;
 /// The draft call for one sequence (ms), MEASURED: a steady DFlash2 round's draft at depth 7 (5 layers over the 8-row block, the target's
 /// `lm_head` over the asked rows, the selector's walk) on a GB10.
 pub const DRAFT_MS: f64 = 4.4;
+/// The same full-block draft call measured on a discrete L40S Tensor-Core GPU.
+pub const DISCRETE_DRAFT_MS: f32 = 1.32;
+/// Verify costs for windows of one through eight rows on one or two discrete L40S GPUs (ms), fitted to measured runs.
+pub const DISCRETE_STEP_MS_LOW_RANK: [f32; 8] = [13.622, 14.227, 14.831, 15.436, 16.041, 16.645, 17.250, 17.855];
+/// Verify costs on three or more discrete L40S GPUs (ms), fitted to the measured TP=4 runs.
+pub const DISCRETE_STEP_MS_HIGH_RANK: [f32; 8] = [13.375, 13.820, 14.265, 14.710, 15.155, 15.599, 16.044, 16.489];
+
+/// The measured discrete verify curve for this TP group's rank count.
+pub fn discrete_step_ms(ranks: usize) -> &'static [f32; 8] {
+    if ranks >= 3 {
+        &DISCRETE_STEP_MS_HIGH_RANK
+    } else {
+        &DISCRETE_STEP_MS_LOW_RANK
+    }
+}
+/// Discrete GPUs run the whole DFlash2 block and verify its rows in parallel; unified-memory GB10 timings do not apply.
+pub(crate) fn discrete_gpu() -> bool {
+    gb_cuda::rt::device_available() && !gb_cuda::rt::integrated_memory()
+}
 /// What each further sequence of a batched draft call adds (ms) [estimate: the block's 8 rows a sequence through the same weights].
 pub const DRAFT_PER_STREAM_MS: f64 = 0.6;
 /// The deepest draft (the block's rows past the anchor).
@@ -41,6 +60,7 @@ fn scale_range(member: Member) -> (f64, f64) {
 /// tracks what was observed.
 pub struct FnCost {
     verify: CostModel,
+    draft_ms: f64,
     pub verify_scale: f64,
     pub draft_scale: f64,
     range: (f64, f64),
@@ -48,7 +68,20 @@ pub struct FnCost {
 
 impl FnCost {
     pub fn new(member: Member, step_ms: &[(usize, f64)]) -> Self {
-        Self { verify: CostModel::from_table(step_ms.to_vec()), verify_scale: 1.0, draft_scale: 1.0, range: scale_range(member) }
+        Self::for_device(member, step_ms, false)
+    }
+
+    /// The cost of a member on a device class: a discrete GPU prices the DFlash2 draft call at its own measured time for Flash-Next
+    /// ([`DISCRETE_DRAFT_MS`]); the unified-memory prior ([`DRAFT_MS`]) and every Qwen4-MoE prior stay as they were.
+    pub fn for_device(member: Member, step_ms: &[(usize, f64)], discrete: bool) -> Self {
+        let draft_ms = if discrete && member == Member::FlashNext { f64::from(DISCRETE_DRAFT_MS) } else { DRAFT_MS };
+        Self {
+            verify: CostModel::from_table(step_ms.to_vec()),
+            draft_ms,
+            verify_scale: 1.0,
+            draft_scale: 1.0,
+            range: scale_range(member),
+        }
     }
     fn blend(range: (f64, f64), scale: f64, ratio: f64) -> f64 {
         if !ratio.is_finite() || ratio <= 0.0 {
@@ -56,8 +89,8 @@ impl FnCost {
         }
         (scale * SCALE_DECAY + ratio * (1.0 - SCALE_DECAY)).clamp(range.0, range.1)
     }
-    fn draft_unscaled(streams: usize) -> f64 {
-        DRAFT_MS + DRAFT_PER_STREAM_MS * streams.saturating_sub(1) as f64
+    fn draft_unscaled(&self, streams: usize) -> f64 {
+        self.draft_ms + DRAFT_PER_STREAM_MS * streams.saturating_sub(1) as f64
     }
     /// A window of `rows` rows took `ms`.
     pub fn observe_window(&mut self, rows: usize, ms: f64) {
@@ -65,7 +98,7 @@ impl FnCost {
     }
     /// A draft call for `streams` sequences took `ms`.
     pub fn observe_draft(&mut self, streams: usize, ms: f64) {
-        self.draft_scale = Self::blend(self.range, self.draft_scale, ms / Self::draft_unscaled(streams));
+        self.draft_scale = Self::blend(self.range, self.draft_scale, ms / self.draft_unscaled(streams));
     }
 }
 
@@ -78,18 +111,24 @@ impl ArbiterCost for FnCost {
         if streams == 0 || depth == 0 {
             return 0.0;
         }
-        Self::draft_unscaled(streams) * self.draft_scale
+        self.draft_unscaled(streams) * self.draft_scale
     }
 }
 
 /// The arbiter's settings for the DFlash2 draft. The acceptance prior is MEASURED (the conditional acceptance by depth of `gates.py bench`
 /// on a GB10: about 0.8 at the first draft, flatter behind it than a head's chain, 0.65-0.9 by class).
 pub fn config() -> ArbiterConfig {
+    config_for(false)
+}
+
+/// The arbiter's settings for a device class: a discrete GPU warms the whole block depth up (`MAX_DEPTH`) since its verify rows are
+/// nearly flat in cost (`DISCRETE_STEP_MS_LOW_RANK`); the unified-memory prior warms three deep.
+fn config_for(discrete: bool) -> ArbiterConfig {
     ArbiterConfig {
         allow_mtp: true,
         allow_copy: true,
         max_mtp_depth: MAX_DEPTH,
-        warmup_depth: 3,
+        warmup_depth: if discrete { MAX_DEPTH } else { 3 },
         warmup_rounds: 2,
         max_rows: super::memory::WINDOW_ROWS,
         mtp_prior: vec![0.82, 0.78, 0.76, 0.75, 0.75, 0.75, 0.75],
@@ -127,9 +166,16 @@ pub enum Pick {
 
 impl DraftSpec {
     pub fn new(member: Member, step_ms: &[(usize, f64)]) -> Self {
+        Self::for_device(member, step_ms, false)
+    }
+
+    /// The arbiter and its costs for a device class (see [`FnCost::for_device`], [`config_for`]): only Flash-Next on a discrete GPU
+    /// differs from [`DraftSpec::new`].
+    pub fn for_device(member: Member, step_ms: &[(usize, f64)], discrete: bool) -> Self {
+        let discrete = discrete && member == Member::FlashNext;
         Self {
-            arbiter: Arbiter::new(config()),
-            cost: FnCost::new(member, step_ms),
+            arbiter: Arbiter::new(config_for(discrete)),
+            cost: FnCost::for_device(member, step_ms, discrete),
             copy: BTreeMap::new(),
             rounds: BTreeMap::new(),
         }
@@ -256,5 +302,49 @@ mod tests {
             }
             assert!((c.verify_scale - SCALE_HIGH).abs() < 1e-9 && (c.draft_scale - low).abs() < 1e-9, "{member:?}");
         }
+    }
+
+    #[test]
+    fn discrete_calibration_uses_flat_verify_cost_and_full_depth_warmup() {
+        let integrated = config_for(false);
+        let discrete = config_for(true);
+        assert_eq!(integrated.warmup_depth, 3);
+        assert_eq!(discrete.warmup_depth, MAX_DEPTH);
+        assert_eq!(integrated.warmup_rounds, discrete.warmup_rounds);
+
+        let table: Vec<(usize, f64)> = discrete_step_ms(1).iter().enumerate().map(|(i, &ms)| (i + 1, f64::from(ms))).collect();
+        let integrated_cost = FnCost::for_device(Member::FlashNext, &table, false);
+        let discrete_cost = FnCost::for_device(Member::FlashNext, &table, true);
+        assert_eq!(integrated_cost.mtp_ms(1, 0, MAX_DEPTH), DRAFT_MS);
+        assert_eq!(discrete_cost.mtp_ms(1, 0, MAX_DEPTH), f64::from(DISCRETE_DRAFT_MS));
+        assert_eq!(discrete_cost.verify_ms(1), f64::from(DISCRETE_STEP_MS_LOW_RANK[0]));
+        assert_eq!(discrete_cost.verify_ms(8), f64::from(DISCRETE_STEP_MS_LOW_RANK[7]));
+        assert!(discrete_cost.verify_ms(8) - discrete_cost.verify_ms(1) < 5.0);
+        // a Qwen4-MoE boot keeps its priors on a discrete GPU
+        assert_eq!(FnCost::for_device(Member::Qwen4Moe, &table, true).mtp_ms(1, 0, MAX_DEPTH), DRAFT_MS);
+        assert_eq!(config_for(false).warmup_depth, 3);
+    }
+
+    #[test]
+    fn discrete_verify_cost_is_rank_aware() {
+        // Compare the tables by value: a `&const` is a fresh allocation per use site, so `std::ptr::eq` here depends on
+        // codegen-unit partitioning rather than on which table the rank count selects.
+        for ranks in [0, 1, 2] {
+            assert_eq!(discrete_step_ms(ranks), &DISCRETE_STEP_MS_LOW_RANK);
+        }
+        for ranks in [3, 4, 8] {
+            assert_eq!(discrete_step_ms(ranks), &DISCRETE_STEP_MS_HIGH_RANK);
+        }
+        assert_eq!(DISCRETE_STEP_MS_LOW_RANK, [13.622, 14.227, 14.831, 15.436, 16.041, 16.645, 17.250, 17.855]);
+        assert_eq!(DISCRETE_STEP_MS_HIGH_RANK, [13.375, 13.820, 14.265, 14.710, 15.155, 15.599, 16.044, 16.489]);
+        assert_eq!(
+            super::super::engine::step_ms_for_ranks(Member::FlashNext, false, 2),
+            super::super::engine::DISCRETE_STEP_TABLE_LOW_RANK
+        );
+        assert_eq!(
+            super::super::engine::step_ms_for_ranks(Member::FlashNext, false, 4),
+            super::super::engine::DISCRETE_STEP_TABLE_HIGH_RANK
+        );
+        assert_eq!(super::super::engine::step_ms_for_ranks(Member::FlashNext, true, 4), super::super::engine::STEP_MS);
     }
 }

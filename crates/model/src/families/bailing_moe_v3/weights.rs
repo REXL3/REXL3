@@ -156,15 +156,35 @@ pub struct KdaWeights {
     pub o_norm: PlainTensor,
 }
 
-/// Gated MLA (9 trunk layers + the MTP layer).
+/// The MLA query path: a LoRA pair (Ling-3.1, `q_lora_rank = Some(r)`) or one direct projection (Ling-3.2, `q_lora_rank = None`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum MlaQProj {
+    Lora {
+        /// `[hidden -> q_lora_rank]`.
+        q_a_proj: Exl3Linear,
+        /// bf16 `[q_lora_rank]`.
+        q_a_layernorm: PlainTensor,
+        /// `[q_lora_rank -> heads x qk_head_dim]`.
+        q_b_proj: Exl3Linear,
+    },
+    /// `[hidden -> heads x qk_head_dim]` (`attention.q_proj`).
+    Direct { q_proj: Exl3Linear },
+}
+
+impl MlaQProj {
+    /// The EXL3 groups of the query path, in pack order.
+    pub fn groups(&self) -> Vec<&Exl3Linear> {
+        match self {
+            MlaQProj::Lora { q_a_proj, q_b_proj, .. } => vec![q_a_proj, q_b_proj],
+            MlaQProj::Direct { q_proj } => vec![q_proj],
+        }
+    }
+}
+
+/// Gated MLA (9 trunk layers + the MTP layer; 7 + the MTP layer for Ling-3.2).
 #[derive(Clone, Debug, PartialEq)]
 pub struct MlaWeights {
-    /// `[hidden -> q_lora_rank]`.
-    pub q_a_proj: Exl3Linear,
-    /// bf16 `[q_lora_rank]`.
-    pub q_a_layernorm: PlainTensor,
-    /// `[q_lora_rank -> heads x qk_head_dim]`.
-    pub q_b_proj: Exl3Linear,
+    pub q: MlaQProj,
     /// `[hidden -> kv_lora_rank + qk_rope_head_dim]` padded to a multiple of 128 (`kv_a_group_n`).
     pub kv_a_proj_with_mqa: Exl3Linear,
     /// bf16 `[kv_lora_rank]`.
@@ -282,6 +302,75 @@ pub struct BailingMtpWeights {
     pub layer: BailingLayerWeights,
 }
 
+/// One vision block (`model.visual.blocks.{i}`): two LayerNorms, the fused qkv and output projection, and the GELU MLP. Every
+/// tensor is a plain bf16 tensor, bound as stored.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VisionBlock {
+    pub norm1_weight: PlainTensor,
+    pub norm1_bias: PlainTensor,
+    pub norm2_weight: PlainTensor,
+    pub norm2_bias: PlainTensor,
+    /// `[3 x hidden, hidden]`.
+    pub qkv_weight: PlainTensor,
+    pub qkv_bias: PlainTensor,
+    /// `[hidden, hidden]`.
+    pub proj_weight: PlainTensor,
+    pub proj_bias: PlainTensor,
+    /// `[intermediate, hidden]`.
+    pub fc1_weight: PlainTensor,
+    pub fc1_bias: PlainTensor,
+    /// `[hidden, intermediate]`.
+    pub fc2_weight: PlainTensor,
+    pub fc2_bias: PlainTensor,
+}
+
+/// The vision tower (`qwen3_moe_vit`, `disable_merger_proj = true`) and the projector (`linear_proj`): 329 `model.visual.*` plus 4
+/// `linear_proj.*` plain bf16 tensors (333 in all).
+#[derive(Clone, Debug, PartialEq)]
+pub struct VisionWeights {
+    /// `[hidden, in_channels, temporal, patch, patch]` (Conv3d, bias).
+    pub patch_weight: PlainTensor,
+    pub patch_bias: PlainTensor,
+    /// `[num_position_embeddings, hidden]`: the learned grid, bilinearly resampled per image.
+    pub pos_embed: PlainTensor,
+    pub blocks: Vec<VisionBlock>,
+    /// The merger's LayerNorm (`merger.norm`), applied before the 2 x 2 merge.
+    pub merger_norm_weight: PlainTensor,
+    pub merger_norm_bias: PlainTensor,
+    /// `linear_proj.0`: `[text_hidden, hidden x spatial_merge^2]`.
+    pub proj0_weight: PlainTensor,
+    pub proj0_bias: PlainTensor,
+    /// `linear_proj.2`: `[text_hidden, text_hidden]` (GELU between the two projections).
+    pub proj2_weight: PlainTensor,
+    pub proj2_bias: PlainTensor,
+}
+
+impl VisionWeights {
+    /// Every plain tensor of the tower and the projector, in pack order (333 for Ling-3.2-air).
+    pub fn plain_tensors(&self) -> Vec<&PlainTensor> {
+        let mut v = vec![&self.patch_weight, &self.patch_bias, &self.pos_embed];
+        for b in &self.blocks {
+            v.extend([
+                &b.norm1_weight,
+                &b.norm1_bias,
+                &b.norm2_weight,
+                &b.norm2_bias,
+                &b.qkv_weight,
+                &b.qkv_bias,
+                &b.proj_weight,
+                &b.proj_bias,
+                &b.fc1_weight,
+                &b.fc1_bias,
+                &b.fc2_weight,
+                &b.fc2_bias,
+            ]);
+        }
+        v.extend([&self.merger_norm_weight, &self.merger_norm_bias, &self.proj0_weight, &self.proj0_bias]);
+        v.extend([&self.proj2_weight, &self.proj2_bias]);
+        v
+    }
+}
+
 /// Every tensor of the pack, typed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BailingWeights {
@@ -293,12 +382,14 @@ pub struct BailingWeights {
     pub embed_tokens: PlainTensor,
     /// bf16 `[hidden]`.
     pub final_norm: PlainTensor,
-    /// `[hidden -> vocab]`.
+    /// `[hidden -> vocab]`. Its EXL3 width is the pack's own (`lm_head.bits`: 6 for Ling-3.1, 8 for Ling-3.2).
     pub lm_head: Exl3Linear,
     /// The trunk.
     pub layers: Vec<BailingLayerWeights>,
     /// The NextN layer (none or one).
     pub mtp: Vec<BailingMtpWeights>,
+    /// The vision tower and projector (the VL variant only; `None` for text checkpoints).
+    pub vision: Option<VisionWeights>,
 }
 
 /// The fused KDA conv1d: three source tensors `q/k/v_conv1d.weight` (`[channels, 1, conv]` bf16) claimed from the pack and
@@ -334,6 +425,11 @@ impl BailingWeights {
             f(Leaf::Plain(&m.final_layernorm));
             let _ = m.layer.visit(f);
         }
+        if let Some(v) = &self.vision {
+            for t in v.plain_tensors() {
+                f(Leaf::Plain(t));
+            }
+        }
     }
 }
 
@@ -354,9 +450,14 @@ impl BailingLayerWeights {
                 f(Leaf::Plain(&k.o_norm));
             }
             MixerWeights::Mla(m) => {
-                f(Leaf::Exl3(&m.q_a_proj));
-                f(Leaf::Plain(&m.q_a_layernorm));
-                f(Leaf::Exl3(&m.q_b_proj));
+                match &m.q {
+                    MlaQProj::Lora { q_a_proj, q_a_layernorm, q_b_proj } => {
+                        f(Leaf::Exl3(q_a_proj));
+                        f(Leaf::Plain(q_a_layernorm));
+                        f(Leaf::Exl3(q_b_proj));
+                    }
+                    MlaQProj::Direct { q_proj } => f(Leaf::Exl3(q_proj)),
+                }
                 f(Leaf::Exl3(&m.kv_a_proj_with_mqa));
                 f(Leaf::Plain(&m.kv_a_layernorm));
                 f(Leaf::Plain(&m.kv_b_proj));

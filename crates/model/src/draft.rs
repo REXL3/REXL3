@@ -30,29 +30,29 @@ pub const BLOCK: usize = 8;
 /// Most sequences one batched draft round carries (its rows go through the decode kernels, which take at most 128).
 pub const MAX_DRAFT_SEQS: usize = 16;
 pub const DRAFTS: usize = BLOCK - 1;
-/// The least and most rows a draft block may run (`REXL3_DRAFT_BLOCK`, for the depth study; the pack was trained with 8,
-/// which stays the default and what `BLOCK`/`DRAFTS` say). A 16-row block halves the batched round to 8 sequences
-/// (`MAX_DRAFT_SEQS` blocks of rows still fit the decode kernels' 128), so it is opt-in.
-pub const MIN_DRAFT_BLOCK: usize = 8;
+/// The least and most rows a draft block may run (`REXL3_DRAFT_BLOCK`; the pack was trained with 8, which stays the
+/// default and what `BLOCK`/`DRAFTS` say). A 16-row block halves the batched round to 8 sequences
+/// (`MAX_DRAFT_SEQS` blocks of rows still fit the decode kernels' 128), so it is opt-in; a 4-row block is the
+/// low-acceptance (prose) block, where paying for 8 rows to verify 3 of them is a loss.
+pub const MIN_DRAFT_BLOCK: usize = 4;
 pub const MAX_DRAFT_BLOCK: usize = 16;
 
-/// `REXL3_DRAFT_BLOCK`: the draft block's rows, 8..=16 (the trained value when unset). Only the depth study sets it;
+/// The block sizes the draft attention kernels are built for (`attn_rows_ok` in `dflash2.cu`). Anything else is refused
+/// before a launch: the launcher rejects it with `cudaErrorInvalidValue`, which is opaque at the engine boundary.
+pub const DRAFT_BLOCKS: [usize; 3] = [4, 8, 16];
+
+/// `REXL3_DRAFT_BLOCK`: the draft block's rows, 4, 8 or 16 (the trained value when unset). Only the depth study sets it;
 /// the engine's chains stay at `DRAFTS` deep whatever it says (`arbiter::MAX_DEPTH` does not move).
 pub fn draft_block_from_env() -> Result<usize, ModelError> {
+    const EXPECTED: &str = "expected 4, 8 or 16";
     match std::env::var("REXL3_DRAFT_BLOCK").ok().as_deref() {
         None | Some("") => Ok(BLOCK),
         Some(v) => {
-            let b = v.trim().parse::<usize>().map_err(|_| {
-                ModelError::Config(format!(
-                    "REXL3_DRAFT_BLOCK={v:?}: expected a number from {MIN_DRAFT_BLOCK} to {MAX_DRAFT_BLOCK}"
-                ))
-            })?;
-            if (MIN_DRAFT_BLOCK..=MAX_DRAFT_BLOCK).contains(&b) {
+            let b = v.trim().parse::<usize>().map_err(|_| ModelError::Config(format!("REXL3_DRAFT_BLOCK={v:?}: {EXPECTED}")))?;
+            if DRAFT_BLOCKS.contains(&b) {
                 Ok(b)
             } else {
-                Err(ModelError::Config(format!(
-                    "REXL3_DRAFT_BLOCK={v:?}: expected a number from {MIN_DRAFT_BLOCK} to {MAX_DRAFT_BLOCK}"
-                )))
+                Err(ModelError::Config(format!("REXL3_DRAFT_BLOCK={v:?}: {EXPECTED}")))
             }
         }
     }
@@ -1162,7 +1162,7 @@ impl Draft {
         Self::load_block(pack, vocab, slots, max_ctx_rows, BLOCK)
     }
 
-    /// [`Draft::load`] with an explicit draft block (8..=16, `draft_block_from_env`): a 16-row block halves the batched
+    /// [`Draft::load`] with an explicit draft block (4, 8 or 16, `draft_block_from_env`): a 16-row block halves the batched
     /// round to 8 sequences, so it is opt-in.
     pub fn load_block(
         pack: &Pack,
@@ -1234,9 +1234,16 @@ impl Draft {
         let (q_heads, kv_heads) = (geom.q_heads, geom.kv_heads);
         // FP8 in-memory draft linears: the Qwen4-35B-A3B draft only (`am423` finding 4); GLM and Flash-Next DFlash stay BF16
         let fp8 = use_fp8_draft(geom);
-        if !(MIN_DRAFT_BLOCK..=MAX_DRAFT_BLOCK).contains(&block) {
+        let allowed: &[usize] = if q_heads == 8 * kv_heads {
+            &[4, 8]
+        } else if q_heads == 4 * kv_heads {
+            &[4, 8, 16]
+        } else {
+            &[]
+        };
+        if !allowed.contains(&block) {
             return Err(ModelError::Config(format!(
-                "the draft block is {block} rows, the kernels are built for {MIN_DRAFT_BLOCK} to {MAX_DRAFT_BLOCK}"
+                "the draft block is {block} rows: the attention kernel builds {q_heads} query over {kv_heads} key/value heads for rows {allowed:?}"
             )));
         }
         let mut bytes = 0usize;

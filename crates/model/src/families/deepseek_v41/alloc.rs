@@ -289,13 +289,24 @@ pub fn engram_branch_bytes(cfg: &DeepseekV41Config) -> u64 {
     tables * (2 * ng + fp8_linear_bytes(5 * cfg.hidden, 3 * e.n_heads * e.head_dim))
 }
 
-/// Bytes one EXL3 projection of a `k x n` expert takes: an `I16` trellis `[k / 16, n / 16, 16 * bits]`, an `I32` codebook
+/// Bytes one EXL3 projection of a `k x n` expert takes: an `I16` trellis `[k / 16, n / 16, 8 * k2]`, an `I32` codebook
 /// marker, and the `F16` scales `suh` `[k]` and `svh` `[n]`.
+///
+/// `(k / 16) * (n / 16) * (8 * k2) * 2 + 4 + k * 2 + n * 2`  =  `k * n * k2 / 16 + 4 + 2k + 2n`
+///
+/// `k2` is twice the bits per weight, so the half-integer widths (3 = 1.5, 5 = 2.5, 7 = 3.5 bpw) are exact: the tile a
+/// 16x16 block carries is `8 * k2` int16 words, never `bits` rounded.
+pub fn expert_projection_bytes_k2(k: usize, n: usize, k2: u8) -> u64 {
+    let trellis = (k as u64 / 16) * (n as u64 / 16) * (8 * k2 as u64) * ELEM_2;
+    trellis + 4 + (k as u64) * ELEM_2 + (n as u64) * ELEM_2
+}
+
+/// Bytes one EXL3 projection of a `k x n` expert takes at a whole-bit width (`k2 = 2 * bits`). Half-integer widths have
+/// no `bits` to state them and go through [`expert_projection_bytes_k2`].
 ///
 /// `(k / 16) * (n / 16) * (16 * bits) * 2 + 4 + k * 2 + n * 2`  =  `k * n * bits / 8 + 4 + 2k + 2n`
 pub fn expert_projection_bytes(k: usize, n: usize, bits: u8) -> u64 {
-    let trellis = (k as u64 / 16) * (n as u64 / 16) * (16 * bits as u64) * ELEM_2;
-    trellis + 4 + (k as u64) * ELEM_2 + (n as u64) * ELEM_2
+    expert_projection_bytes_k2(k, n, 2 * bits)
 }
 
 /// The bytes of one projection group of a bound expert (its four tensors, as the pack states them).
@@ -474,8 +485,10 @@ mod tests {
         assert!(pooled > 655_400);
     }
 
-    /// The price is the device's own bytes, exactly: `layers x slots x Dsv4Planes::bytes` — the five planes of every layer,
-    /// at the cache's format, with nothing subtracted and nothing charged twice.
+    /// The price is the device's own bytes, exactly: `slots x sum_l Dsv4Planes::bytes(planes_ctx(l))` — the five planes of
+    /// every layer, at the cache's format, with nothing subtracted and nothing charged twice. The context is allocated only
+    /// on the KV source layers (`[2, 8, 14, 20]`, `model.rs:682`); every other layer is a one-position stub that reads its
+    /// source's arena, so pricing it a full context charged 12.48 GiB at 1M that nothing allocates (F1).
     #[test]
     fn the_price_is_the_device_allocation() {
         use gb_cuda::dsv4_attn::Dsv4Planes;
@@ -484,8 +497,13 @@ mod tests {
         for fmt in [KvQuant::Q4, KvQuant::F16] {
             for ctx in [4_096usize, 32_768, 131_072] {
                 for slots in [1usize, 8] {
-                    let device: u64 =
-                        (0..c.layers).map(|l| Dsv4Planes::bytes(&dcfg, ctx, l, fmt.fmt()) as u64).sum::<u64>() * slots as u64;
+                    let device: u64 = (0..c.layers)
+                        .map(|l| {
+                            let layer_ctx = if dcfg.is_kv_source(l) { ctx } else { 1 };
+                            Dsv4Planes::bytes(&dcfg, layer_ctx, l, fmt.fmt()) as u64
+                        })
+                        .sum::<u64>()
+                        * slots as u64;
                     let planes = crate::families::deepseek_v41::plan::attn_planes_bytes(&c, ctx, slots, fmt);
                     assert_eq!(device, planes, "{fmt:?} at {ctx} x {slots}: the price is not the allocation");
                 }

@@ -88,9 +88,15 @@ pub struct MockOptions {
     pub compact_rows: bool,
     /// Serve the `prompt_logprobs` readout only (`Backend::score_supported` false, `score_rows_supported` true).
     pub readout_only: bool,
+    /// Refuse the `prompt_logprobs` readout by name, as a build whose `--prefill-chunk` is below one 64-row tile does
+    /// (`Backend::score_rows_refusal`): the reason names `--prefill-chunk`.
+    pub small_chunk_readout: bool,
     /// Read full logits rows back (`Backend::full_row`), as the sampling penalties' exact fallback needs. Off: the mock refuses
     /// penalised requests, as a backend without the readback does.
     pub full_rows: bool,
+    /// Answer the readout the two-node way: full rows in one backend-wide vector that `release` drops unless the slot was
+    /// taken first (`MockBackend::with_tp_score_rows`).
+    pub tp_rows: bool,
 }
 
 impl MockOptions {
@@ -99,8 +105,9 @@ impl MockOptions {
     /// `refuse_boot` (1: refuse the boot by name while building the engine),
     /// `prefix_cache` (entries of a prefix cache), `graphs` (1: report graph-cache counters), `prefill_floor_us` (a prefill floor a token),
     /// `last_row_only` (1: score the prompt's last row only, refusing `prompt_logprobs`), `compact_rows` (1: answer the
-    /// readout in the compact form), `readout_only` (1: serve the readout but not last-row scoring), `full_rows` (1: read full logits
-    /// rows back, so sampling penalties are served).
+    /// readout in the compact form), `readout_only` (1: serve the readout but not last-row scoring), `small_chunk_readout`
+    /// (1: refuse the readout by name, as a prefill chunk below one tile does), `full_rows` (1: read full logits rows back,
+    /// so sampling penalties are served), `tp_rows` (1: answer the readout with full rows from one backend-wide vector).
     pub fn parse(spec: &str) -> Result<Self, String> {
         let mut o = Self::default();
         for kv in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
@@ -130,7 +137,9 @@ impl MockOptions {
                 "last_row_only" => o.last_row_only = n != 0,
                 "compact_rows" => o.compact_rows = n != 0,
                 "readout_only" => o.readout_only = n != 0,
+                "small_chunk_readout" => o.small_chunk_readout = n != 0,
                 "full_rows" => o.full_rows = n != 0,
+                "tp_rows" => o.tp_rows = n != 0,
                 _ => return Err(format!("--mock: unknown option `{k}`")),
             }
         }
@@ -158,11 +167,17 @@ impl MockOptions {
         if self.compact_rows {
             b = b.with_compact_score_rows();
         }
+        if self.small_chunk_readout {
+            b = b.with_small_chunk_refusal();
+        }
         if self.readout_only {
             b = b.with_readout_only();
         }
         if self.full_rows {
             b = b.with_full_rows();
+        }
+        if self.tp_rows {
+            b = b.with_tp_score_rows();
         }
         if self.prefix_cache > 0 {
             let units = self.prefix_cache;
@@ -400,12 +415,20 @@ pub struct MockBackend {
     score_rows: Vec<Vec<f32>>,
     /// Score like a backend that reads out only the prompt's last row (`Backend::score_rows_supported` false).
     last_row_only: bool,
+    /// Refuse the readout by name (`Backend::score_rows_refusal`): a build whose prefill chunk is below one tile.
+    small_chunk_refusal: bool,
     /// Answer a readout with [`crate::score::RowRecords`] per slot instead of full rows: the slots a readout is in flight
     /// in (`Backend::score_begin`), with the records of the ones that finished.
     compact_rows: bool,
     records: std::collections::BTreeMap<usize, Option<crate::score::RowRecords>>,
     /// Serve the readout but not last-row scoring.
     readout_only: bool,
+    /// Answer a readout the two-node way: full rows in ONE backend-wide vector (`Backend::take_score_rows`, kept because the
+    /// trait's getter has no slot argument), and `release` drops them when the slot's readout was never taken. A readout whose
+    /// records are taken after the slot is released loses its rows, so this pins the engine's completion order.
+    tp_rows: bool,
+    /// The slots a two-node readout is in flight in (`score_begin` .. `take_score_records` / `release`).
+    tp_in_flight: std::collections::BTreeSet<usize>,
     /// Keep every row's full logits for `Backend::full_row` (`with_full_rows`): the last step's, by request and row, and each slot's
     /// last prompt row.
     full_rows: bool,
@@ -458,7 +481,10 @@ impl MockBackend {
             floor_per_token: None,
             score_rows_on: false,
             score_rows: Vec::new(),
+            tp_rows: false,
+            tp_in_flight: Default::default(),
             last_row_only: false,
+            small_chunk_refusal: false,
             compact_rows: false,
             records: Default::default(),
             readout_only: false,
@@ -499,6 +525,18 @@ impl MockBackend {
     /// Score like a backend whose readout is the prompt's last row only (`Backend::score_rows_supported` false).
     pub fn with_last_row_scores_only(mut self) -> Self {
         self.last_row_only = true;
+        self
+    }
+
+    /// Answer the readout the two-node way: full rows in one backend-wide vector that `release` drops unless the slot's
+    /// readout was taken first (`Backend::take_score_records`). Pins the engine's completion order.
+    pub fn with_tp_score_rows(mut self) -> Self {
+        self.tp_rows = true;
+        self
+    }
+    /// Refuse the readout by name, as a build whose prefill chunk is below one 64-row tile does (`Backend::score_rows_refusal`).
+    pub fn with_small_chunk_refusal(mut self) -> Self {
+        self.small_chunk_refusal = true;
         self
     }
 
@@ -942,9 +980,19 @@ impl Backend for MockBackend {
         self.glm.is_none() && !self.readout_only
     }
     fn score_rows_supported(&self) -> bool {
-        self.glm.is_none() && !self.last_row_only
+        self.glm.is_none() && !self.last_row_only && !self.small_chunk_refusal
+    }
+    fn score_rows_refusal(&self) -> Option<String> {
+        self.small_chunk_refusal.then(|| {
+            "--prefill-chunk is below 64: the readout runs whole 64-row tiles, and this build's prefill chunk cannot hold one; restart with --prefill-chunk 64 or more (generation is unaffected)".to_string()
+        })
     }
     fn score_begin(&mut self, slot: usize, all_rows: bool) {
+        if self.tp_rows && all_rows {
+            self.tp_in_flight.insert(slot);
+        } else {
+            self.tp_in_flight.remove(&slot);
+        }
         if self.compact_rows && all_rows {
             self.records.insert(slot, None);
         } else {
@@ -952,6 +1000,8 @@ impl Backend for MockBackend {
         }
     }
     fn take_score_records(&mut self, slot: usize) -> Option<crate::score::RowRecords> {
+        // the entry goes with the take, which is what keeps a two-node readout's rows alive across the release
+        self.tp_in_flight.remove(&slot);
         self.records.remove(&slot).flatten()
     }
     fn score_all_rows(&mut self, on: bool) {
@@ -1341,6 +1391,10 @@ impl Backend for MockBackend {
     }
     fn release(&mut self, slot: usize) {
         assert!(!self.watched[slot], "slot {slot} released while its full rows are still watched");
+        // a two-node readout that was never taken leaves its rows in the shared vector
+        if self.tp_rows && self.tp_in_flight.remove(&slot) {
+            self.score_rows.clear();
+        }
         self.forget_full_rows();
         self.records.remove(&slot);
         self.prefill_full.remove(&slot);

@@ -391,15 +391,22 @@ impl PackLayout {
     }
 }
 
-/// The layout of the model in `dir` (a pack, or a source checkpoint: only `config.json` is read), from the family that claims its
-/// architecture. Unlike the serving probe this needs no `quantization_config`, so the quantizer can read the layout of the pack it is
-/// about to write. Refused by name when no family claims the architecture or the family declares no layout yet.
+/// The layout of the model in `dir` (a pack, or a source checkpoint: its `config.json`, or for the Mistral layout with none its
+/// `params.json`), from the family that claims it. Unlike the serving probe this needs no `quantization_config`, so the quantizer can
+/// read the layout of the pack it is about to write. Refused by name when no family claims the model or the family declares no
+/// layout yet.
 pub fn for_model(dir: &std::path::Path) -> Result<PackLayout, String> {
     let path = dir.join("config.json");
-    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let root: Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-    let family = crate::family::Registry::global().detect(&root).map_err(|e| format!("{}: {e}", dir.display()))?;
-    match family.pack_layout(&root) {
+    let registry = crate::family::Registry::global();
+    let family = if path.exists() || !dir.join(crate::family::PARAMS_FILE).exists() {
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let root: Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        registry.detect(&root)
+    } else {
+        registry.detect_params(dir)
+    }
+    .map_err(|e| format!("{}: {e}", dir.display()))?;
+    match family.pack_layout_of_dir(dir) {
         Some(r) => r.map_err(|e| format!("{}: {e}", dir.display())),
         None => Err(format!("{}: family `{}` declares no pack layout yet", dir.display(), family.id())),
     }

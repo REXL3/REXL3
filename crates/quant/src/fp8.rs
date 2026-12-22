@@ -40,6 +40,26 @@ pub fn e4m3fn_table() -> [f32; 256] {
     std::array::from_fn(|b| e4m3fn_to_f32(b as u8))
 }
 
+/// Decodes a block-scaled E4M3FN weight with UE8M0 (power-of-two) scales on the host, the DeepSeek-V4.1 layout: `values`
+/// row-major `b.rows x b.cols`, `scales` row-major over the block grid (`32 x 32` blocks for the dense projections, `1 x 32`
+/// for the engram tables; [`crate::fp4::Blocks::from_shapes`] derives which). value = e4m3(code) x 2^(scale - 127), exact
+/// in f32. The device decode ([`dequant_e4m3_blocks`]) takes the same layout once the scales are
+/// [`crate::fp4::ue8m0_scales`].
+pub fn decode_e4m3_ue8m0_host(
+    values: &[u8],
+    scales: &[u8],
+    b: crate::fp4::Blocks,
+) -> std::result::Result<Vec<f32>, crate::fp4::BlockError> {
+    b.check(crate::fp4::Format::Fp8E4m3, values.len(), scales.len())?;
+    let scale = crate::fp4::ue8m0_scales(scales)?;
+    let table = e4m3fn_table();
+    let mut out = Vec::with_capacity(b.rows * b.cols);
+    for (i, row) in values.chunks_exact(b.cols).enumerate() {
+        out.extend(row.iter().enumerate().map(|(j, &v)| table[v as usize] * scale[b.scale_index(i, j)]));
+    }
+    Ok(out)
+}
+
 /// The number of scales a (rows x cols) weight in (block_rows x block_cols) blocks has, row-major (rows of blocks).
 pub fn scale_count(rows: usize, cols: usize, block_rows: usize, block_cols: usize) -> usize {
     rows.div_ceil(block_rows) * cols.div_ceil(block_cols)
@@ -122,4 +142,44 @@ pub fn dequant_e4m3_blocks(
         )?
     };
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fp4::{BlockError, Blocks, Format};
+
+    #[test]
+    fn the_e4m3_table_matches_the_other_decoder_on_every_code() {
+        for b in 0u8..=255 {
+            let (x, y) = (e4m3fn_to_f32(b), crate::lowp::e4m3fn(b));
+            assert!(x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan()), "code {b:#04x}: {x} vs {y}");
+        }
+    }
+
+    #[test]
+    fn ue8m0_blocks_of_32_by_32_scale_their_own_tile() {
+        // a 64 x 64 weight of 1.0 (0x38) with four 32 x 32 tiles scaled 2^0, 2^1, 2^-2, 2^5
+        let b = Blocks::from_shapes(Format::Fp8E4m3, &[64, 64], &[2, 2]).unwrap();
+        let mut values = vec![0x38u8; 64 * 64];
+        values[33 * 64 + 31] = 0xc4; // -3.0 in the bottom-left tile
+        let v = decode_e4m3_ue8m0_host(&values, &[127, 128, 125, 132], b).unwrap();
+        assert_eq!((v[0], v[31], v[32], v[63]), (1.0, 1.0, 2.0, 2.0));
+        assert_eq!((v[32 * 64], v[32 * 64 + 32], v[63 * 64 + 63]), (0.25, 32.0, 32.0));
+        assert_eq!(v[33 * 64 + 31], -0.75);
+        // the device decode's f32 scales are the same powers of two
+        assert_eq!(crate::fp4::ue8m0_scales(&[127, 128, 125, 132]).unwrap(), vec![1.0, 2.0, 0.25, 32.0]);
+        assert_eq!(scale_count(64, 64, 32, 32), b.scale_count());
+    }
+
+    #[test]
+    fn ue8m0_rows_of_32_scale_each_row_on_its_own() {
+        // an engram-table layout: [rows, 64] with scales [rows, 2]
+        let b = Blocks::from_shapes(Format::Fp8E4m3, &[3, 64], &[3, 2]).unwrap();
+        let v = decode_e4m3_ue8m0_host(&[0x38u8; 3 * 64], &[127, 126, 128, 129, 0, 254], b).unwrap();
+        assert_eq!((v[0], v[32], v[64], v[96]), (1.0, 0.5, 2.0, 4.0));
+        assert_eq!((v[128], v[191]), (2f32.powi(-127), 2f32.powi(127)));
+        assert_eq!(decode_e4m3_ue8m0_host(&[0x38u8; 3 * 64], &[127, 255, 1, 1, 1, 1], b), Err(BlockError::NanScale { index: 1 }));
+        assert!(matches!(decode_e4m3_ue8m0_host(&[0x38u8; 3 * 63], &[127; 6], b), Err(BlockError::Shape(_))));
+    }
 }

@@ -105,12 +105,15 @@ fn warm_preflight_returns_an_error_not_serving_before_completion() {
 }
 
 #[test]
-fn unbuilt_vision_or_window_width_is_refused_before_loading() {
+fn window_width_is_refused_before_loading_and_images_are_no_longer_refused_at_the_options_check() {
     let mut o = crate::serve::ServeOptions::new(std::path::PathBuf::from("/nonexistent"));
     o.window_rows = 128;
     assert!(check_flash_options(&o).unwrap_err().to_string().contains("--window-rows"));
     o.window_rows = 64;
     assert!(check_flash_options(&o).is_ok());
+    // the vision tower is built: a server asking for images passes the options check (the tower's own config check decides at load)
+    o.vision = Some(Default::default());
+    assert!(check_flash_options(&o).is_ok(), "images are served by the built tower");
 }
 
 /// Flash-Next cuts with the interactive policy (the default one serves neither a second question about a document nor a short tool
@@ -918,4 +921,161 @@ fn a_draft_is_used_with_spec_auto_refused_with_spec_mtp_and_ignored_without_draf
     o.drafting = true;
     o.draft_dir = None;
     assert_eq!(draft_dir_of(&o).unwrap(), None);
+}
+
+#[test]
+fn load_vision_tower_returns_none_when_config_has_vision_but_pack_omits_visual_tensors() {
+    let dir = std::env::temp_dir().join(format!("rexl3-qfn-no-vis-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = include_str!("../../../../../testdata/qwen_flash_next/config.json");
+    std::fs::write(dir.join("config.json"), cfg).unwrap();
+    // Minimal valid safetensors file with no tensors (8-byte LE header len = 2, body "{}").
+    std::fs::write(dir.join("model.safetensors"), b"\x02\x00\x00\x00\x00\x00\x00\x00{}").unwrap();
+    let pack = crate::pack::Pack::open(&dir).unwrap();
+    let mut o = crate::serve::ServeOptions::new(dir.clone());
+    o.vision = Some(std::sync::Arc::new(std::sync::OnceLock::new()));
+    assert!(load_vision_tower(&o, &pack, 2560).unwrap().is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn discrete_l40s_plan_uses_cuda_free_but_warm_uses_host_ram() {
+    const G: u64 = 1 << 30;
+    let host = MemInfo { total: 755 * G, free: 700 * G, available: 749 * G, cached: 40 * G };
+    assert_eq!(free_after_load_for(47 * G, Some(&host), 12 * G, false), 35 * G);
+    assert!(wants_warm(WarmMode::Auto, Some(&host), 12 * G, 37 * G, 2 * G));
+}
+
+#[test]
+fn discrete_plan_refreshes_free_after_the_draft_without_double_counting_future_buffers() {
+    const G: u64 = 1 << 30;
+    let pre_draft_free = 100 * G;
+    let draft_bytes = 7 * G;
+    let post_draft_free = pre_draft_free - draft_bytes;
+    let target_bytes = 50 * G;
+    let tap_bytes = 2 * G;
+    let sub_head_bytes = G;
+    let plan_weights = target_bytes + tap_bytes + sub_head_bytes;
+    let host = MemInfo { total: 256 * G, free: 200 * G, available: 220 * G, cached: 20 * G };
+
+    // The post-load snapshot already contains the draft's weights and context rings. Only the target, tap and future
+    // restricted sub-head remain in `plan_weights`; deducting `draft_bytes` again would under-plan by 7 GiB.
+    assert_eq!(free_after_load_for(post_draft_free, Some(&host), plan_weights, false), 40 * G);
+    assert_eq!(free_after_load_for(pre_draft_free, Some(&host), plan_weights, false), 47 * G);
+    assert_eq!(free_after_load_for(post_draft_free, Some(&host), plan_weights + draft_bytes, false), 33 * G);
+
+    // Integrated memory ignores both device snapshots and uses the independently refreshed host figure instead.
+    let integrated_host = MemInfo { available: 80 * G, ..host };
+    assert_eq!(free_after_load_for(post_draft_free, Some(&integrated_host), plan_weights, true), 27 * G);
+}
+
+// ---------------------------------------------------------------------------
+// The stated discrete-card arithmetic: Cyber-Frost-35B at 3.89 bpw (17.98 GiB of weights) on a card with 22.45 GiB free and a
+// 0.5 GiB floor, one slot and 512-row prefill chunks, planned as the boot plans it (`memory_profile_with_kv` and
+// `plan_memory_cached_windowed`, with the MTP layer off because a DFlash2 draft replaces it). These are arithmetic statements
+// about those inputs, not fit claims: with the 5 GiB activation blanket every format reserves (am423's review of #691,
+// finding 5) the stated card has no room for a slot in any format, and the draft footprint is a parameter (0.5 GiB is the
+// boot's own comment for the DFlash2 draft, not a measurement).
+
+use gb_cuda::qfn_kv::QfnKvFmt;
+
+/// `g` GiB in bytes, as the planner's inputs are stated (22.45 GiB is 24,105,503,948 bytes).
+fn gib_bytes(g: f64) -> u64 {
+    (g * (1u64 << 30) as f64) as u64
+}
+
+/// What the stated card leaves the planner: 22.45 GiB free, minus the weights and the floor, minus `draft_bytes` of draft
+/// resident.
+fn stated_card_free(draft_bytes: u64) -> u64 {
+    gib_bytes(22.45) - gib_bytes(17.98) - gib_bytes(0.5) - draft_bytes
+}
+
+/// One slot's plan on the stated card: `kv` cache, `window_rows`, `max_context` tokens, `draft_bytes` of draft resident.
+fn stated_card_plan(
+    kv: QfnKvFmt,
+    prefill_rows: usize,
+    window_rows: usize,
+    max_context: usize,
+    draft_bytes: u64,
+) -> Result<crate::plan::MemoryPlan, crate::plan::PlanError> {
+    use crate::plan::{plan_memory_cached_windowed, CacheRequest};
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/qwen_flash_next");
+    let cfg = crate::families::qwen_flash_next::config::FlashNextConfig::from_dir(&dir).unwrap();
+    let opts = crate::memory::MemoryOptions { window_rows, prefill_rows, max_context, mtp: false, vision: None, trees: false };
+    let profile = crate::families::qwen_flash_next::memory::memory_profile_with_kv(&cfg, &opts, kv).unwrap();
+    assert_eq!(
+        profile.engine_reserve_bytes(),
+        crate::families::qwen_flash_next::memory::ACTIVATION_RESERVE,
+        "{kv:?} reserves the 5 GiB blanket"
+    );
+    plan_memory_cached_windowed(
+        &profile,
+        stated_card_free(draft_bytes),
+        gib_bytes(0.5),
+        1,
+        max_context as u64,
+        0,
+        CacheRequest::Off,
+        0,
+        0,
+        max_context as u64,
+    )
+}
+
+#[test]
+fn the_stated_card_arithmetic_has_no_room_for_a_slot_while_the_blanket_reserve_holds() {
+    // 22.45 - 17.98 - 0.5 GiB = 4,262,755,041 bytes (each GiB truncated to bytes), less than the 5,368,709,120 bytes every
+    // format reserves: the plan refuses before it prices a page, in all three formats at every window
+    assert_eq!(stated_card_free(0), 4_262_755_041);
+    assert!(stated_card_free(0) < crate::families::qwen_flash_next::memory::ACTIVATION_RESERVE);
+    for fmt in [QfnKvFmt::Bf16, QfnKvFmt::Int8, QfnKvFmt::Q4] {
+        for window_rows in [16usize, 64] {
+            for max_context in [65_536usize, 131_072, 262_144] {
+                let e = stated_card_plan(fmt, 512, window_rows, max_context, 0).unwrap_err();
+                assert!(
+                    matches!(e, crate::plan::PlanError::NoRoom { allocatable: 0, .. }),
+                    "{fmt:?} at {window_rows} rows / {max_context} tokens: {e}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_modelled_reserve_would_put_every_format_back_on_the_stated_card() {
+    // What the per-format allocator measurement is for: if the reserve were the modelled workspaces instead of the blanket
+    // (1,945,707,520 bytes at 16 window rows and 131,072 tokens, the figure `memory.rs` pins), the same card and weights hold
+    // one slot in every format. The blanket's headroom, not the page sizes, is what the card is short of.
+    use crate::families::qwen_flash_next::memory::ACTIVATION_RESERVE;
+    const MODELLED_AT_131K_16_ROWS: u64 = 1_945_707_520;
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/qwen_flash_next");
+    let cfg = crate::families::qwen_flash_next::config::FlashNextConfig::from_dir(&dir).unwrap();
+    let opts = crate::memory::MemoryOptions {
+        window_rows: 16,
+        prefill_rows: 512,
+        max_context: 131_072,
+        mtp: false,
+        vision: None,
+        trees: false,
+    };
+    let free_if_measured = stated_card_free(0) + (ACTIVATION_RESERVE - MODELLED_AT_131K_16_ROWS);
+    for fmt in [QfnKvFmt::Bf16, QfnKvFmt::Int8, QfnKvFmt::Q4] {
+        let profile = crate::families::qwen_flash_next::memory::memory_profile_with_kv(&cfg, &opts, fmt).unwrap();
+        let plan = crate::plan::plan_memory_cached_windowed(
+            &profile,
+            free_if_measured,
+            gib_bytes(0.5),
+            1,
+            131_072,
+            0,
+            crate::plan::CacheRequest::Off,
+            0,
+            0,
+            131_072,
+        )
+        .unwrap();
+        assert!(plan.kv_tokens > 0, "{fmt:?}: the pages fit once the reserve is measured");
+        assert!(plan.planned_bytes(1) <= free_if_measured, "{fmt:?}");
+    }
 }

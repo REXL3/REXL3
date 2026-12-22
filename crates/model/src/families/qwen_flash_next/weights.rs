@@ -12,6 +12,7 @@ use super::{
     config::FlashNextConfig,
     inventory::{self, Tensors},
 };
+use gb_cuda::moe::ExpertOwnership;
 use gb_exl3::checkpoint::{read_header_checked, scan, Checkpoint};
 use gb_exl3::{Bits, Codebook};
 use std::{collections::BTreeMap, path::Path};
@@ -88,6 +89,8 @@ pub struct WeightMap {
     pub slots: BTreeMap<String, Slot>,
     pub groups: BTreeMap<String, Exl3Group>,
     pub regions: Vec<Region>,
+    /// Routed experts this map stages and prices. `None` means the whole bank.
+    pub own: Option<ExpertOwnership>,
 }
 
 fn specification(name: &str) -> (&'static str, Kind, Transform) {
@@ -142,10 +145,34 @@ fn region_name(name: &str) -> String {
     }
 }
 
+/// The global routed-expert id in a trunk tensor name, or `None` for replicated weights and the MTP head.
+fn routed_expert(name: &str) -> Option<usize> {
+    let rest = name.strip_prefix("model.language_model.layers.")?;
+    let (_, part) = rest.split_once('.')?;
+    let experts = part.strip_prefix("mlp.experts.")?;
+    experts.split('.').next()?.parse().ok()
+}
+
 impl WeightMap {
     /// Bind the text forward's recipe, including MTP and both sidecars, exactly once. Vision is separate.
     pub fn bind(cfg: &FlashNextConfig, tensors: &Tensors) -> Result<Self, Vec<String>> {
+        Self::bind_owned(cfg, tensors, None)
+    }
+
+    /// [`WeightMap::bind`], with device destinations only for `own`'s routed experts. All tensors are still validated and claimed by the
+    /// closed-world inventory; unowned experts simply allocate no region and produce no upload items.
+    pub fn bind_owned(cfg: &FlashNextConfig, tensors: &Tensors, own: Option<ExpertOwnership>) -> Result<Self, Vec<String>> {
         let (mut errors, claimed) = inventory::check_with_claims(cfg, tensors);
+        if let Some(o) = &own {
+            if o.experts != cfg.experts || o.local() == 0 {
+                errors.push(format!(
+                    "expert ownership covers {} of {}, expected a nonempty share of {}",
+                    o.local(),
+                    o.experts,
+                    cfg.experts
+                ));
+            }
+        }
         // The supported pack's PLE sidecar is 128 contiguous shards. Without the final count a
         // truncated table can look like a valid, smaller table to a header-only inventory.
         if !cfg.ple_layer_ids.is_empty() {
@@ -188,7 +215,8 @@ impl WeightMap {
                     errors.push(format!("{name}: unsupported EXL3 bit width"));
                 }
             }
-            let destination = if matches!(kind, Kind::Plain | Kind::Exl3Part) {
+            let unowned = routed_expert(name).is_some_and(|e| own.as_ref().is_some_and(|o| !o.owns(e)));
+            let destination = if matches!(kind, Kind::Plain | Kind::Exl3Part) && !unowned {
                 let region = region_name(name);
                 let id = *region_ids.entry(region.clone()).or_insert_with(|| {
                     let id = regions.len() as u32;
@@ -233,21 +261,35 @@ impl WeightMap {
             errors.push(format!("{name}: no Flash-Next text slot claims this tensor"));
         }
         if errors.is_empty() {
-            Ok(Self { slots, groups, regions })
+            Ok(Self { slots, groups, regions, own })
         } else {
             Err(errors)
         }
     }
 
-    /// Scan headers and EXL3 codebook markers, not weight arrays; map both configured sidecars.
+    /// Scan headers and EXL3 codebook markers, not weight arrays; map both configured sidecars and the whole expert bank.
     pub fn from_dir(dir: &Path, cfg: &FlashNextConfig) -> Result<Self, Vec<String>> {
-        let ck = scan(dir, true).map_err(|e| vec![e.to_string()])?;
-        Self::from_checkpoint(dir, &ck, cfg)
+        Self::from_dir_owned(dir, cfg, None)
     }
 
-    /// [`WeightMap::from_dir`] on the pack in `dir` already scanned as `ck` (`scan(dir, true)`): the same checks and the same map, so a
-    /// boot that keeps the scan for the load scans the pack once. The two sidecars are read from `dir`.
+    /// [`WeightMap::from_dir`] with only this rank's routed experts priced and staged.
+    pub fn from_dir_owned(dir: &Path, cfg: &FlashNextConfig, own: Option<ExpertOwnership>) -> Result<Self, Vec<String>> {
+        let ck = scan(dir, true).map_err(|e| vec![e.to_string()])?;
+        Self::from_checkpoint_owned(dir, &ck, cfg, own)
+    }
+
+    /// Build a whole-bank map from an existing scan.
     pub fn from_checkpoint(dir: &Path, ck: &Checkpoint, cfg: &FlashNextConfig) -> Result<Self, Vec<String>> {
+        Self::from_checkpoint_owned(dir, ck, cfg, None)
+    }
+
+    /// Build a rank-owned map from an existing scan without rescanning the pack.
+    pub fn from_checkpoint_owned(
+        dir: &Path,
+        ck: &Checkpoint,
+        cfg: &FlashNextConfig,
+        own: Option<ExpertOwnership>,
+    ) -> Result<Self, Vec<String>> {
         let bad: Vec<String> = ck
             .bad
             .iter()
@@ -361,7 +403,7 @@ impl WeightMap {
                 );
             }
         }
-        let mut map = Self::bind(cfg, &tensors)?;
+        let mut map = Self::bind_owned(cfg, &tensors, own)?;
         for (name, slot) in &mut map.slots {
             slot.source = sources.remove(name);
         }
@@ -373,7 +415,7 @@ impl WeightMap {
         for slot in self.slots.values() {
             if matches!(slot.kind, Kind::Sidecar | Kind::Marker) {
                 sidecars.push(slot.clone());
-            } else {
+            } else if slot.destination.is_some() {
                 items.push(slot.clone());
             }
         }

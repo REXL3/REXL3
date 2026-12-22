@@ -717,8 +717,9 @@ pub fn prefill_algo67_available() -> bool {
 }
 
 /// Test hook: which kernel families the decode path launches with the programmatic-dependent-launch attribute (`csrc/pdl.cuh`): bit 1
-/// the EXL3 chain (`rot_in`, the linear kernel, `rot_out`), bit 2 mHC, bit 4 the routed MoE chain; 7 all, 0 none (the default; the
-/// environment variable `REXL3_GLM_PDL` sets it at start). The bits do not depend on it; only the speed.
+/// the EXL3 chain (`rot_in`, the linear kernel, `rot_out`), bit 2 mHC, bit 4 the routed MoE chain, bit 8 the DeepSeek-V4.1 chain
+/// (`dsv4_moe_group.cu`, `fp8_linear.cu`); 15 all, 0 none (the default; the environment variable `REXL3_GLM_PDL` sets it at start).
+/// The bits do not depend on it; only the speed.
 #[doc(hidden)]
 pub fn set_pdl_mask(mask: i32) -> Result<(), CudaError> {
     #[cfg(not(gb_no_cuda))]
@@ -738,7 +739,8 @@ pub mod pdl_bits {
     pub const EXL3: i32 = 1;
     pub const MHC: i32 = 2;
     pub const MOE: i32 = 4;
-    pub const ALL: i32 = 7;
+    pub const DSV4: i32 = 8;
+    pub const ALL: i32 = 15;
 }
 
 /// [`set_pdl_mask`] with every family (`true`) or none.
@@ -2016,6 +2018,53 @@ impl Exl3Weights {
         }
     }
 
+    /// The E4M3 prefill arm with separate input and output dtypes: the same four steps and bits as
+    /// [`Exl3Weights::forward_prefill_pinned_fp8`], for a caller whose input and output dtypes differ (the Engram `wkv`
+    /// feeds BF16 rows and reads the fp16 output its gate kernel consumes), and the implementation `forward_prefill_pinned_fp8`
+    /// delegates to.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_prefill_pinned_fp8_io(
+        &self,
+        x: &DevBuf,
+        y: &mut DevBuf,
+        m: usize,
+        x_dtype: Dtype,
+        y_dtype: Dtype,
+        scratch: &mut DevBuf,
+        st: &Stream,
+    ) -> Result<(), CudaError> {
+        self.check_io(x, y, m, x_dtype, y_dtype)?;
+        if scratch.bytes() < prefill_fp8_scratch_bytes(m, self.k, self.n) {
+            return Err(INVALID);
+        }
+        #[cfg(not(gb_no_cuda))]
+        unsafe {
+            CudaError::check(ffi::gb_exl3_prefill_pinned_fp8(
+                x.ptr(),
+                x_dtype as i32,
+                self.trellis.ptr(),
+                self.suh.ptr(),
+                self.svh.ptr(),
+                self.bias_ptr(),
+                y.ptr(),
+                y_dtype as i32,
+                m as i32,
+                self.k as i32,
+                self.n as i32,
+                self.k2 as i32,
+                codebook_code(self.codebook),
+                scratch.ptr(),
+                scratch.bytes(),
+                st.raw(),
+            ))
+        }
+        #[cfg(gb_no_cuda)]
+        {
+            let _ = (scratch, st);
+            Err(CudaError(-1))
+        }
+    }
+
     /// Wave 5B single-linear NVFP4 prefill (test / non-pipe path): rotate_in + E2M1/UE4M3 quant -> unpack or shadow
     /// -> cublasLt NVFP4 GEMM -> rotate_out with no dequant scale. Row invariant; quality gate is the format's floor.
     #[allow(clippy::too_many_arguments)]
@@ -2076,36 +2125,7 @@ impl Exl3Weights {
         scratch: &mut DevBuf,
         st: &Stream,
     ) -> Result<(), CudaError> {
-        self.check_io(x, y, m, dtype, dtype)?;
-        if scratch.bytes() < prefill_fp8_scratch_bytes(m, self.k, self.n) {
-            return Err(INVALID);
-        }
-        #[cfg(not(gb_no_cuda))]
-        unsafe {
-            CudaError::check(ffi::gb_exl3_prefill_pinned_fp8(
-                x.ptr(),
-                dtype as i32,
-                self.trellis.ptr(),
-                self.suh.ptr(),
-                self.svh.ptr(),
-                self.bias_ptr(),
-                y.ptr(),
-                dtype as i32,
-                m as i32,
-                self.k as i32,
-                self.n as i32,
-                self.k2 as i32,
-                codebook_code(self.codebook),
-                scratch.ptr(),
-                scratch.bytes(),
-                st.raw(),
-            ))
-        }
-        #[cfg(gb_no_cuda)]
-        {
-            let _ = (scratch, st);
-            Err(CudaError(-1))
-        }
+        self.forward_prefill_pinned_fp8_io(x, y, m, dtype, dtype, scratch, st)
     }
 
     /// The E4M3 prefill arm for a SwiGLU output without materializing it: `y [m, n]` = the layer applied to

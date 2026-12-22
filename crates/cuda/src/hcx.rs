@@ -49,6 +49,13 @@ mod ffi {
             inject_w: *const c_void, y_out: *mut c_void, inj_out: *mut f32, scratch: *mut c_void,
             h: i32, hc: i32, rank: i32, eps: f32, t: i32, stream: *mut c_void,
         ) -> i32;
+        pub fn gb_hcg_pre_fast(
+            streams: *const c_void, norm_w: *const c_void, down_w: *const c_void, up_w: *const c_void,
+            inject_w: *const c_void, y_out: *mut c_void, inj_out: *mut f32, scratch: *mut c_void,
+            h: i32, hc: i32, rank: i32, eps: f32, t: i32, stream: *mut c_void,
+        ) -> i32;
+        pub fn gb_hcg_set_fast_mode(mode: i32) -> i32;
+        pub fn gb_hcg_get_fast_mode() -> i32;
     }
 }
 
@@ -214,6 +221,69 @@ pub fn hcx_ffi_z_ref(
 /// Scratch bytes of [`pre_gemm`] for up to `rows` rows.
 pub fn gemm_scratch_bytes(rows: usize, h: usize, hc: usize, rank: usize) -> usize {
     unsafe { ffi::gb_hcg_scratch_bytes(rows as i32, h as i32, hc as i32, rank as i32) }
+}
+
+/// Set the process-global HCG pre-mix mode: `0` forces the Dekker hi+lo path, any nonzero value selects the
+/// single-operand path (`1`; the default). Returns the previous mode. Thread-safe (atomic in `hcg.cu`).
+pub fn set_hcg_fast_mode(mode: i32) -> i32 {
+    unsafe { ffi::gb_hcg_set_fast_mode(mode) }
+}
+
+/// The current HCG pre-mix mode (`0` Dekker, `1` single-operand; see [`set_hcg_fast_mode`]).
+pub fn hcg_fast_mode() -> i32 {
+    unsafe { ffi::gb_hcg_get_fast_mode() }
+}
+
+/// [`pre_gemm`] through the single-operand path (same buffers, same scratch size, same contract).
+pub fn pre_gemm_fast(
+    streams: &DevBuf,
+    mix: &Mixer<'_>,
+    y_out: &mut DevBuf,
+    inj_out: Option<&mut DevBuf>,
+    scratch: &mut DevBuf,
+    h: usize,
+    hc: usize,
+    rank: usize,
+    eps: f32,
+    rows: usize,
+    st: &Stream,
+) -> Result<(), CudaError> {
+    if mix.inject.is_some() != inj_out.is_some() {
+        eprintln!("rexl3 level=error launch contract: hcg inj_out must be given exactly when the mixer has inject weights");
+        return Err(CudaError(1));
+    }
+    mix.check(h, hc, rank, "hcg_fast")?;
+    need(streams, rows * hc * h * 4, "hcg_fast streams")?;
+    need(y_out, rows * h * 2, "hcg_fast y")?;
+    let yp = y_out.ptr();
+    let ip = match inj_out {
+        Some(b) => {
+            need(b, rows * hc * 4, "hcg_fast inj")?;
+            b.ptr() as *mut f32
+        }
+        None => core::ptr::null_mut(),
+    };
+    need(scratch, gemm_scratch_bytes(rows, h, hc, rank), "hcg_fast scratch")?;
+    let sp = scratch.ptr();
+    let inj_w = mix.inject.map_or(core::ptr::null(), |b| b.ptr());
+    CudaError::check(unsafe {
+        ffi::gb_hcg_pre_fast(
+            streams.ptr(),
+            mix.norm.ptr(),
+            mix.down.ptr(),
+            mix.up.ptr(),
+            inj_w,
+            yp,
+            ip,
+            sp,
+            h as i32,
+            hc as i32,
+            rank as i32,
+            eps,
+            rows as i32,
+            st.raw(),
+        )
+    })
 }
 
 /// [`pre`] for large row counts (prefill chunks): the two low-rank products run as tensor-core GEMMs (fp16 operands,

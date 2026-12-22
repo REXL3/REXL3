@@ -294,7 +294,7 @@ pub fn prefill_workspace_bytes(_rows: usize) -> usize {
     0
 }
 
-mod ffi {
+pub(crate) mod ffi {
     use core::ffi::c_void;
     crate::launchers! {
         pub fn gb_kv_write(

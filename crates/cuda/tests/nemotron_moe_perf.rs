@@ -603,6 +603,7 @@ fn stage_table(label: &str, layer: &Layer, other: &Layer, rows_list: &[usize], r
             .map(|i| DevBuf::from_slice(&Rng(7000 + 31 * i as u64 + rows as u64).vec(rows * HIDDEN, -1.0, 1.0)).unwrap())
             .collect();
         let mut out = DevBuf::zeroed(rows * HIDDEN * 4).unwrap();
+        gb_cuda::rt::device_sync().unwrap(); // legacy-stream uploads and clears land before st reads them
         let mut times: Vec<Vec<f64>> = vec![Vec::new(); stages.len()];
         let mut bytes: Vec<Vec<f64>> = vec![Vec::new(); stages.len()];
         let mut whole: Vec<f64> = Vec::new();
@@ -685,6 +686,7 @@ fn whole_block_us(layer: &Layer, other: &Layer, rows: usize, reps: usize, fast: 
         .map(|i| DevBuf::from_slice(&Rng(9000 + 17 * i as u64 + rows as u64).vec(rows * HIDDEN, -1.0, 1.0)).unwrap())
         .collect();
     let mut out = DevBuf::zeroed(rows * HIDDEN * 4).unwrap();
+    gb_cuda::rt::device_sync().unwrap(); // legacy-stream uploads and clears land before st reads them
     let (a, b) = (Ev::new(), Ev::new());
     let mut t = Vec::new();
     for i in 0..reps + 1 {

@@ -25,7 +25,7 @@
 //! prompt: the generation prompt is prefilled at `to=user<|message|>`, so the reply starts as the answer with no reasoning block.
 
 use crate::api::{self, ApiError};
-use crate::chat_format::{ChatFormat, FormatEntry, RenderedChat, ReplyReader, ReplyStart};
+use crate::chat_format::{ChatFormat, EncodedRef, FormatEntry, Placed, RenderedChat, ReplyReader, ReplyStart};
 use crate::reasoning::Split;
 use crate::reasoning_caps::{AliasTable, EffortLevel, Markers, ReasoningCapabilities, TemplateVar};
 use crate::template::{python_json, ChatTemplate, TemplateError};
@@ -58,6 +58,13 @@ pub const ANSWER_PREFILL: &str = "<|start|>assistant to=user<|message|>";
 pub const REASONING_PROMPT: &str = "to=self<|message|>";
 /// The markers the reasoning capabilities name: the reasoning block is `<|start|>assistant to=self<|message|>...<|eom|>`.
 pub const REASONING_MARKER_OPEN: &str = "<|start|>assistant to=self<|message|>";
+
+/// The multimodal placeholder token the chat template writes once per image part (`<|patch|>`, id 200_092).
+pub const IMAGE_PATCH: &str = "<|patch|>";
+/// The token that opens an image's run of placeholder tokens (`<|image_start|>`, id 200_080).
+pub const IMAGE_START: &str = "<|image_start|>";
+/// The token that closes an image's run of placeholder tokens (`<|image_end|>`, id 200_081).
+pub const IMAGE_END: &str = "<|image_end|>";
 
 /// The `<atem:function_calls>` container the template wraps one tool call in.
 pub const ATEM_OPEN: &str = "<atem:function_calls>";
@@ -410,10 +417,88 @@ impl ChatFormat for MuseGlimmerFormat {
         ATEM_TOOL_SYNTAX
     }
 
-    /// Text only: this server has no vision tower for the family, so every media part is refused by name (the template's `esc`
-    /// neutralises the media placeholders a text message can type).
-    fn check_media(&self, messages: &Value, _allow_images: bool) -> Result<(), ApiError> {
-        api::refuse_media(messages, false)
+    /// Multimodal template: `image`/`input_image`/`image_url` render a `<|patch|>` placeholder (which `place_images`
+    /// expands to `<|image_start|>` + `N_merged` placeholders + `<|image_end|>`), text parts render escaped text; video
+    /// and any other non-text part are refused by name. A server started without image support refuses images by name.
+    fn check_media(&self, messages: &Value, allow_images: bool) -> Result<(), ApiError> {
+        let Some(list) = messages.as_array() else { return Ok(()) };
+        for (i, m) in list.iter().enumerate() {
+            let Some(parts) = m.get("content").and_then(Value::as_array) else { continue };
+            for (j, part) in parts.iter().enumerate() {
+                let ty = part.get("type").and_then(Value::as_str).unwrap_or("");
+                let at = format!("messages[{i}].content[{j}]");
+                if self.is_image_part(part) {
+                    if !allow_images {
+                        return Err(ApiError::bad(format!(
+                            "{at}: `{}` input is not supported by this server (it was started without image support); send text only",
+                            if ty.is_empty() { "image" } else { ty }
+                        )));
+                    }
+                } else if matches!(ty, "text" | "input_text" | "output_text") || part.get("text").is_some() {
+                } else {
+                    return Err(ApiError::bad(format!(
+                        "{at}: `{}` input is not supported by this model; send text or images",
+                        if ty.is_empty() { "content" } else { ty }
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn is_image_part(&self, part: &Value) -> bool {
+        matches!(part.get("type").and_then(Value::as_str), Some("image" | "input_image" | "image_url"))
+    }
+
+    fn image_placeholder(&self, tok: &Tok) -> Result<(u32, &'static str), String> {
+        tok.token_to_id(IMAGE_PATCH)
+            .map(|id| (id, IMAGE_PATCH))
+            .ok_or_else(|| format!("the tokenizer has no {IMAGE_PATCH} token"))
+    }
+
+    fn serves_images(&self) -> bool {
+        true
+    }
+
+    /// Expand each of the template's single `<|patch|>` placeholders into `<|image_start|>` + `N_merged` placeholder
+    /// tokens + `<|image_end|>`, reporting where the run of placeholder tokens starts (`start` is the first `<|patch|>`
+    /// after `<|image_start|>`) and its length in merged tokens. The engine's `ImageSpan` covers exactly that run.
+    fn place_images(&self, tok: &Tok, ids: &[u32], encoded: &[EncodedRef<'_>]) -> Result<(Vec<u32>, Vec<Placed>), ApiError> {
+        let (pad, literal) = self.image_placeholder(tok).map_err(ApiError::bad)?;
+        let pads = ids.iter().filter(|&&t| t == pad).count();
+        if pads != encoded.len() {
+            return Err(ApiError::bad(format!(
+                "the prompt has {pads} image placeholders but {} images were sent (the literal text {literal} is not allowed in messages)",
+                encoded.len()
+            )));
+        }
+        let start_id =
+            tok.token_to_id(IMAGE_START).ok_or_else(|| ApiError::bad(format!("the tokenizer has no {IMAGE_START} token")))?;
+        let end_id =
+            tok.token_to_id(IMAGE_END).ok_or_else(|| ApiError::bad(format!("the tokenizer has no {IMAGE_END} token")))?;
+        let mut out = Vec::with_capacity(ids.len() + encoded.iter().map(|e| e.tokens + 2).sum::<usize>());
+        let mut placed = Vec::with_capacity(encoded.len());
+        let mut k = 0usize;
+        for &t in ids {
+            if t != pad {
+                out.push(t);
+                continue;
+            }
+            let e = &encoded[k];
+            if e.tokens == 0 || e.tokens != e.merged.0 * e.merged.1 {
+                return Err(ApiError::bad(format!(
+                    "image {k}: encoder returned {} rows for a {}x{} merged grid",
+                    e.tokens, e.merged.0, e.merged.1
+                )));
+            }
+            out.push(start_id);
+            let start = out.len();
+            out.extend(std::iter::repeat(pad).take(e.tokens));
+            out.push(end_id);
+            placed.push(Placed { start, tokens: e.tokens, merged: e.merged });
+            k += 1;
+        }
+        Ok((out, placed))
     }
 }
 
@@ -1434,12 +1519,46 @@ mod tests {
     }
 
     #[test]
-    fn media_is_refused_by_name() {
+    fn media_is_served_and_placeholders_expand_to_the_merged_grid() {
         let img =
             json!([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]}]);
-        let e = fmt().check_media(&img, true).unwrap_err().message;
-        assert!(e.contains("image_url") && e.contains("is not supported"), "{e}");
+        // with image support on, the part is accepted; video and unknown parts are refused by name
+        assert!(fmt().check_media(&img, true).is_ok());
+        let e = fmt().check_media(&img, false).unwrap_err().message;
+        assert!(e.contains("image_url") && e.contains("image support"), "{e}");
         assert!(fmt().check_media(&json!([{"role": "user", "content": "x"}]), false).is_ok());
-        assert!(!fmt().serves_images());
+        let video = json!([{"role": "user", "content": [{"type": "video_url", "video_url": {"url": "x"}}]}]);
+        let e = fmt().check_media(&video, true).unwrap_err().message;
+        assert!(e.contains("video_url") && e.contains("not supported"), "{e}");
+        assert!(fmt().serves_images());
+        // the template renders one `<|patch|>` per image part, and place_images expands it to start + N + end
+        let mut tok: Value = serde_json::from_str(include_str!("../../tests/fixtures/mock_model/tokenizer.json")).unwrap();
+        let added = tok["added_tokens"].as_array_mut().unwrap();
+        for (id, content) in
+            [(272u32, START), (273, MESSAGE), (274, EOM), (275, EOT), (276, IMAGE_PATCH), (277, IMAGE_START), (278, IMAGE_END)]
+        {
+            added.push(json!({"id": id, "content": content, "single_word": false, "lstrip": false, "rstrip": false,
+                "normalized": false, "special": true}));
+        }
+        let dir = std::env::temp_dir().join(format!("rexl3-muse-glimmer-media-tok-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("tokenizer.json"), tok.to_string()).unwrap();
+        let tok = Tok::from_dir(&dir).unwrap();
+        let ids = vec![1u32, 276, 2, 276, 3];
+        let empty = ();
+        let e1 = crate::chat_format::EncodedRef { tokens: 2, merged: (1, 2), features: &empty };
+        let e2 = crate::chat_format::EncodedRef { tokens: 4, merged: (2, 2), features: &empty };
+        let (out, placed) = fmt().place_images(&tok, &ids, &[e1, e2]).unwrap();
+        assert_eq!(out, vec![1, 277, 276, 276, 278, 2, 277, 276, 276, 276, 276, 278, 3]);
+        assert_eq!(
+            placed,
+            vec![
+                crate::chat_format::Placed { start: 2, tokens: 2, merged: (1, 2) },
+                crate::chat_format::Placed { start: 7, tokens: 4, merged: (2, 2) },
+            ]
+        );
+        let e3 = crate::chat_format::EncodedRef { tokens: 2, merged: (1, 2), features: &empty };
+        let bad = fmt().place_images(&tok, &ids, &[e3]).unwrap_err();
+        assert!(bad.message.contains("2 image placeholders") && bad.message.contains("1 images"), "{}", bad.message);
     }
 }

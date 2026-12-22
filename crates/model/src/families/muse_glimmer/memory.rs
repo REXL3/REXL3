@@ -144,6 +144,8 @@ pub struct MuseGlimmerMemory<'a> {
     opts: MemoryOptions,
     /// The activation reserve this profile plans with ([`ACTIVATION_RESERVE`]).
     reserve: u64,
+    /// Whether the pack actually carries the vision tower's tensors (`--no-vision` or a text-only pack prices nothing).
+    has_vision: bool,
 }
 
 impl MemoryModel for MuseGlimmerMemory<'_> {
@@ -191,7 +193,18 @@ impl MemoryModel for MuseGlimmerMemory<'_> {
     }
 
     fn vision(&self) -> Option<VisionMemory> {
-        None
+        let v = self.cfg.vision.as_ref()?;
+        let o = self.opts.vision?;
+        if !self.has_vision {
+            return None;
+        }
+        let tokens = super::vision::image_token_cap(self.cfg, o.max_image_tokens);
+        let _ = v;
+        Some(VisionMemory {
+            weight_bytes: Some(super::vision::weight_bytes()),
+            encoder_scratch_bytes: super::vision::scratch_bytes(tokens * super::vision::PATCHES_PER_TOKEN),
+            feature_bytes_per_image: super::vision::feature_bytes(tokens),
+        })
     }
 }
 
@@ -207,6 +220,18 @@ pub fn memory_profile_with(
     opts: &MemoryOptions,
     reserve: u64,
 ) -> Result<MemoryProfile, MemoryError> {
+    memory_profile_for_pack(cfg, kv, opts, reserve, cfg.vision.is_some())
+}
+
+/// [`memory_profile_with`] with whether the pack actually holds the vision tower's tensors: a text-only pack (or a `--no-vision`
+/// boot, where `opts.vision` is `None`) prices no vision bytes.
+pub fn memory_profile_for_pack(
+    cfg: &MuseGlimmerConfig,
+    kv: KvDtype,
+    opts: &MemoryOptions,
+    reserve: u64,
+    has_vision: bool,
+) -> Result<MemoryProfile, MemoryError> {
     if opts.trees {
         return Err(MemoryError::Inconsistent(
             "muse_glimmer: tree windows (--spec-tree) are not built for this family; its verify windows are linear".into(),
@@ -217,7 +242,7 @@ pub fn memory_profile_with(
         window_rows: opts.window_rows as u64,
         scratch_rows: (opts.prefill_rows as u64).max(opts.window_rows as u64),
     };
-    MemoryProfile::new(&MuseGlimmerMemory { cfg, kv, opts: *opts, reserve }, shape)
+    MemoryProfile::new(&MuseGlimmerMemory { cfg, kv, opts: *opts, reserve, has_vision }, shape)
 }
 
 /// The family's [`MemorySource`]: the profile at the KV dtype it was given (BF16 by default, the largest and so the safe upper
@@ -225,22 +250,29 @@ pub fn memory_profile_with(
 pub struct MuseGlimmerMemorySource {
     pub cfg: MuseGlimmerConfig,
     pub kv: KvDtype,
+    /// Whether the pack carries the vision tower's tensors (from its safetensors headers, not just `config.json`).
+    pub has_vision: bool,
 }
 
 impl MuseGlimmerMemorySource {
     pub fn new(cfg: MuseGlimmerConfig) -> Self {
-        Self { cfg, kv: KvDtype::Bf16 }
+        Self { has_vision: cfg.vision.is_some(), cfg, kv: KvDtype::Bf16 }
     }
 
     /// The same source at `kv` (`--kv-dtype`).
     pub fn with_kv(cfg: MuseGlimmerConfig, kv: KvDtype) -> Self {
-        Self { cfg, kv }
+        Self { has_vision: cfg.vision.is_some(), cfg, kv }
+    }
+
+    /// The source for a pack whose safetensors headers say whether the vision tower is present.
+    pub fn for_pack(cfg: MuseGlimmerConfig, has_vision: bool) -> Self {
+        Self { has_vision: has_vision && cfg.vision.is_some(), cfg, kv: KvDtype::Bf16 }
     }
 }
 
 impl MemorySource for MuseGlimmerMemorySource {
     fn profile(&self, opts: &MemoryOptions) -> Result<MemoryProfile, MemoryError> {
-        memory_profile(&self.cfg, self.kv, opts)
+        memory_profile_for_pack(&self.cfg, self.kv, opts, ACTIVATION_RESERVE, self.has_vision)
     }
 }
 
@@ -333,7 +365,7 @@ mod tests {
         assert_eq!(p.drafter_state_bytes_per_slot(), 0);
         assert_eq!(p.activation_floor(), ACTIVATION_RESERVE);
         assert_eq!(p.engine_reserve_bytes(), ACTIVATION_RESERVE);
-        assert!(p.vision().is_none());
+        assert!(p.vision().is_some(), "serving defaults include the vision tower");
     }
 
     #[test]

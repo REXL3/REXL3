@@ -18,6 +18,7 @@ use super::config::MuseGlimmerConfig;
 use super::dflash2::MuseGlimmerDflash;
 use super::memory::DRAFTER_STATE_BYTES_PER_SLOT;
 use super::model::{DflashAsk, MuseGlimmerModel};
+use super::vision_serve::{MuseGlimmerImageFeatures, SpliceOp};
 use gb_cuda::muse_glimmer::{KvFmt, PAGE_TOKENS};
 use gb_cuda::rt::{CudaError, DevBuf, Stream};
 use gb_engine::prefix::{CacheBudget, Captured, PrefixCaps, PrefixHandle};
@@ -30,6 +31,56 @@ use gb_sampling::Sampling;
 
 /// The longest prefix a snapshot may hold, in tokens (the model's whole context, 1,048,576), a whole number of pages.
 pub const PREFIX_CAP_TOKENS: usize = 1 << 20;
+
+/// Validate the image spans of a prompt against its placeholder tokens and the encoder's features.
+fn mm_image_features(
+    prompt: &[u32],
+    images: &[ImageSpan],
+) -> Result<Vec<std::sync::Arc<MuseGlimmerImageFeatures>>, crate::error::ModelError> {
+    let token = super::config::IMAGE_TOKEN_ID;
+    let mut out = Vec::with_capacity(images.len());
+    let mut at = 0usize;
+    for im in images {
+        let f = std::sync::Arc::clone(&im.features).downcast::<MuseGlimmerImageFeatures>().map_err(|_| {
+            crate::error::ModelError::Request("image features were not produced by the muse_glimmer backend".into())
+        })?;
+        if f.tokens != im.tokens || f.merged != im.merged {
+            return Err(crate::error::ModelError::Request(format!(
+                "image has {} encoder rows ({}x{}) for {} placeholders ({}x{})",
+                f.tokens, f.merged.0, f.merged.1, im.tokens, im.merged.0, im.merged.1
+            )));
+        }
+        if im.start < at || im.start + im.tokens > prompt.len() {
+            return Err(crate::error::ModelError::Request(format!(
+                "image span at {} of {} tokens does not fit the prompt of {} tokens",
+                im.start,
+                im.tokens,
+                prompt.len()
+            )));
+        }
+        if prompt[im.start..im.start + im.tokens].iter().any(|&x| x != token) {
+            return Err(crate::error::ModelError::Request(format!(
+                "the {} tokens at {} are not all image placeholders ({token})",
+                im.tokens, im.start
+            )));
+        }
+        at = im.start + im.tokens;
+        out.push(f);
+    }
+    Ok(out)
+}
+
+/// The rows of each image inside the prefill chunk `at..end`, as the splice the model writes after the embedding.
+fn splice_for(images: &[ImageSpan], feats: &[std::sync::Arc<MuseGlimmerImageFeatures>], at: usize, end: usize) -> Vec<SpliceOp> {
+    images
+        .iter()
+        .zip(feats)
+        .filter_map(|(im, f)| {
+            let (lo, hi) = (im.start.max(at), (im.start + im.tokens).min(end));
+            (lo < hi).then(|| SpliceOp { feats: std::sync::Arc::clone(f), dst_row: lo - at, src_row: lo - im.start, n: hi - lo })
+        })
+        .collect()
+}
 
 /// What a round of `rows` rows does to its slot when the engine keeps `keep` of them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -526,12 +577,20 @@ impl Backend for MuseGlimmerBackend {
         self.prefill_mm(slot, start, tokens, &[], candidates)
     }
 
-    fn prefill_mm(&mut self, slot: usize, start: u64, tokens: &[u32], _images: &[ImageSpan], candidates: usize) -> RowOutput {
+    fn prefill_mm(&mut self, slot: usize, start: u64, tokens: &[u32], images: &[ImageSpan], candidates: usize) -> RowOutput {
         self.model.forget_rows(slot);
         if start == 0 {
             let _ = self.model.state.clear_slot(slot, &self.model.cfg, &self.model.stream);
         }
         self.rounds[slot] = None;
+        // Validate every image span against the prompt (placeholder ids, token counts, feature dtype) before any state runs.
+        let feats = match mm_image_features(tokens, images) {
+            Ok(f) => f,
+            Err(e) => {
+                self.latch(format!("muse_glimmer prefill_mm slot={slot}: {e}"), e.is_fatal());
+                return Self::nan_row(candidates);
+            }
+        };
         let mut pos = start as usize;
         let end_all = start as usize + tokens.len();
         let has_draft = self.model.has_dflash();
@@ -540,7 +599,8 @@ impl Backend for MuseGlimmerBackend {
             let is_last = pos + chunk.len() == end_all;
             let rows: Vec<(usize, usize, u32)> = chunk.iter().enumerate().map(|(i, &t)| (slot, pos + i, t)).collect();
             let absorb = chunk_needs_draft_absorb(pos, pos + chunk.len(), end_all, has_draft, &[]);
-            match self.model.forward_rows_emit(&rows, candidates, false, absorb, is_last) {
+            let splice = splice_for(images, &feats, pos, pos + chunk.len());
+            match self.model.forward_rows_emit_mm(&rows, candidates, false, absorb, is_last, &splice) {
                 Ok(mut rows_out) => {
                     self.model.commit(slot, chunk.len());
                     if is_last {
@@ -575,16 +635,23 @@ impl Backend for MuseGlimmerBackend {
             let _ = self.model.state.clear_slot(slot, &self.model.cfg, &self.model.stream);
         }
         self.rounds[slot] = None;
+        let feats = match mm_image_features(prompt, images) {
+            Ok(f) => f,
+            Err(e) => {
+                self.latch(format!("muse_glimmer prefill_slice slot={slot}: {e}"), e.is_fatal());
+                return PrefillStep { done: prompt.len(), row: Some(Self::nan_row(candidates)) };
+            }
+        };
         let rem = prompt.len().saturating_sub(done);
         let cap = self.slice_rows();
         let take = prefill_take(rem, cap, gb_cuda::exl3_linear::prefill_fp8_ok(), gb_cuda::exl3_linear::prefill_fp8_min_rows());
         let end = done + take;
         let chunk = &prompt[done..end];
         let rows: Vec<(usize, usize, u32)> = chunk.iter().enumerate().map(|(i, &t)| (slot, done + i, t)).collect();
-        let _ = images;
+        let splice = splice_for(images, &feats, done, end);
         let absorb = chunk_needs_draft_absorb(done, end, prompt.len(), self.model.has_dflash(), &[]);
         let emit = end == prompt.len();
-        match self.model.forward_rows_emit(&rows, candidates, false, absorb, emit) {
+        match self.model.forward_rows_emit_mm(&rows, candidates, false, absorb, emit, &splice) {
             Ok(mut rows_out) => {
                 self.model.commit(slot, chunk.len());
                 let row = if end == prompt.len() { rows_out.pop() } else { None };
@@ -1005,6 +1072,16 @@ impl Backend for MuseGlimmerBackend {
             let _ = self.model.state.clear_slot(slot, &self.model.cfg, &self.model.stream);
         }
         self.rounds[slot] = None;
+        let feats = match mm_image_features(prompt, images) {
+            Ok(f) => f,
+            Err(e) => {
+                self.latch(format!("muse_glimmer prefill_slice_cuts slot={slot}: {e}"), e.is_fatal());
+                return CutStep {
+                    step: PrefillStep { done: prompt.len(), row: Some(Self::nan_row(candidates)) },
+                    captured: Vec::new(),
+                };
+            }
+        };
         let end = (done + self.slice_rows()).min(prompt.len());
         let cap = self.prefix.as_ref().map_or(0, |p| p.cap_tokens);
         let has_draft = self.model.has_dflash();
@@ -1032,7 +1109,8 @@ impl Backend for MuseGlimmerBackend {
                 let rows: Vec<(usize, usize, u32)> = seg.iter().enumerate().map(|(i, &t)| (slot, pos + i, t)).collect();
                 let absorb = chunk_needs_draft_absorb(pos, chunk_end, prompt.len(), has_draft, &snap_cuts);
                 let emit = chunk_end == prompt.len();
-                match self.model.forward_rows_emit(&rows, candidates, false, absorb, emit) {
+                let splice = splice_for(images, &feats, pos, chunk_end);
+                match self.model.forward_rows_emit_mm(&rows, candidates, false, absorb, emit, &splice) {
                     Ok(mut rows_out) => {
                         self.model.commit(slot, seg.len());
                         if emit {

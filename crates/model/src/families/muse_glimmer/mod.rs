@@ -18,10 +18,12 @@ pub mod engine;
 pub mod inventory;
 pub mod memory;
 pub mod model;
+pub mod vision;
+pub mod vision_serve;
 pub mod weights;
 
 use crate::error::ModelError;
-use crate::family::{BuildCtx, FamilyError, FamilyPlan, ModelFamily};
+use crate::family::{BuildCtx, FamilyError, FamilyPlan, ModelFamily, VisionSpec};
 use gb_engine::ServeEngine;
 use std::path::Path;
 
@@ -73,6 +75,14 @@ impl ModelFamily for MuseGlimmerFamily {
         Ok(plan_for(dir, cfg))
     }
 
+    fn image_preprocessor(
+        &self,
+        dir: &Path,
+        o: &crate::serve::ServeOptions,
+    ) -> Result<Option<std::sync::Arc<dyn gb_vision::preprocessor::ImagePreprocessor>>, ModelError> {
+        image_preprocessor(dir, o)
+    }
+
     fn build(&self, plan: FamilyPlan, ctx: &BuildCtx<'_>) -> Result<Box<dyn ServeEngine>, ModelError> {
         if !plan.missing_components().is_empty() {
             return Err(plan.not_built("the Muse-Glimmer serving engine"));
@@ -82,19 +92,55 @@ impl ModelFamily for MuseGlimmerFamily {
 }
 
 /// What the family tells the engine core about a pack whose config and headers have been checked: no shared `Mixer` schedule
-/// (the 52 layers run in the family's own forward), text only, chat format `muse_glimmer`, the DFlash-2 and copy drafters.
+/// (the 52 layers run in the family's own forward), the chat format `muse_glimmer`, the DFlash-2 and copy drafters, and — when
+/// the pack's headers carry the 809 BF16 vision tensors — the vision tower.
 pub fn plan_for(dir: &Path, cfg: config::MuseGlimmerConfig) -> FamilyPlan {
+    let has_vision =
+        cfg.vision.is_some() && inventory::read_main(dir).map(|shards| inventory::pack_has_vision(&shards)).unwrap_or(false);
+    let vision = has_vision.then(|| VisionSpec {
+        tower: "vision_muse_glimmer",
+        patch_size: config::VISION_PATCH,
+        merge_size: config::VISION_MERGE,
+        temporal_patch_size: config::VISION_TEMPORAL,
+        out_hidden: config::HIDDEN,
+        image_token_id: config::IMAGE_TOKEN_ID,
+        max_image_tokens: 4096,
+    });
     FamilyPlan {
         family: "muse_glimmer",
         dir: dir.to_path_buf(),
         layers: Vec::new(),
         mtp_layers: Vec::new(),
-        memory: Box::new(memory::MuseGlimmerMemorySource::new(cfg.clone())),
-        vision: None,
+        memory: Box::new(memory::MuseGlimmerMemorySource::for_pack(cfg, has_vision)),
+        vision,
         chat_format: CHAT_FORMAT,
         drafters: DRAFTERS.to_vec(),
         required_components: REQUIRED_COMPONENTS.to_vec(),
     }
+}
+
+/// Muse-Glimmer's image preprocessing (`gb_vision::muse_glimmer::MuseGlimmerPreprocessing`), from the pack's
+/// `processor_config.json` and the server's `--max-image-tokens` budget. `None` for a text-only pack: its headers hold no
+/// vision tensors (even when `config.json` carries a `vision_config` block).
+pub fn image_preprocessor(
+    dir: &Path,
+    o: &crate::serve::ServeOptions,
+) -> Result<Option<std::sync::Arc<dyn gb_vision::preprocessor::ImagePreprocessor>>, ModelError> {
+    let cfg = config::MuseGlimmerConfig::from_dir(dir).map_err(ModelError::Config)?;
+    if cfg.vision.is_none() {
+        return Ok(None);
+    }
+    let has_vision = inventory::read_main(dir).map(|shards| inventory::pack_has_vision(&shards)).unwrap_or(false);
+    if !has_vision {
+        return Ok(None);
+    }
+    let path = dir.join("processor_config.json");
+    let text = std::fs::read_to_string(&path).map_err(|e| ModelError::Config(format!("{}: {e}", path.display())))?;
+    let json: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| ModelError::Config(format!("{}: {e}", path.display())))?;
+    let pp = gb_vision::muse_glimmer::MuseGlimmerPreprocessing::from_processor_config(&json, o.max_image_tokens)
+        .map_err(ModelError::Config)?;
+    Ok(Some(std::sync::Arc::new(pp)))
 }
 
 #[cfg(test)]

@@ -286,6 +286,9 @@ pub struct MuseGlimmerModel {
     /// P-6 resident unpacked E4M3 weight shadow for the 52 trunk layers (25.16 GiB); `None` until
     /// [`MuseGlimmerModel::build_prefill_shadow`] runs (or when the boot has too little headroom).
     pub shadow: Option<DevBuf>,
+    /// Image feature rows to overwrite the current pass's embeddings with right after `embed` + weightless `embed_norm`
+    /// (set only around one multimodal prefill chunk by [`MuseGlimmerModel::forward_rows_emit_mm`]; empty for text).
+    pub splices: Vec<super::vision_serve::SpliceOp>,
 }
 
 /// Whether decode/verify graphs are enabled (`REXL3_GRAPHS=0` turns them off; unset is on).
@@ -326,6 +329,7 @@ impl MuseGlimmerModel {
             readback,
             tree_bufs: None,
             shadow: None,
+            splices: Vec::new(),
         })
     }
 
@@ -675,6 +679,25 @@ impl MuseGlimmerModel {
 
     /// [`Self::forward_rows_absorb`] with an explicit `emit` flag: a prefill chunk that is not the prompt's last emits no
     /// head row (the LM head, softcap and top-k are skipped; the trunk state is identical).
+    /// [`MuseGlimmerModel::forward_rows_emit`] for one multimodal prefill chunk: the image rows of `splices` overwrite the
+    /// embedded residual rows right after the embedding lookup + weightless `embed_norm`, before layer 0. A pass with any
+    /// splice runs eagerly (never through the graph cache).
+    pub fn forward_rows_emit_mm(
+        &mut self,
+        rows: &[(usize, usize, u32)],
+        candidates: usize,
+        all_rows: bool,
+        absorb_draft: bool,
+        emit: bool,
+        splices: &[super::vision_serve::SpliceOp],
+    ) -> Result<Vec<RowOutput>, CudaError> {
+        self.splices.clear();
+        self.splices.extend_from_slice(splices);
+        let r = self.forward_rows_emit(rows, candidates, all_rows, absorb_draft, emit);
+        self.splices.clear();
+        r
+    }
+
     pub fn forward_rows_emit(
         &mut self,
         rows: &[(usize, usize, u32)],
@@ -947,7 +970,10 @@ impl MuseGlimmerModel {
             && !all_rows
             && ((rows <= self.piece_cap() && matches!(rows, 512 | 1024 | 2048 | 2304 | 4096 | 4608))
                 || (rows == self.piece_cap() && rows > MAX_ROWS));
-        let eligible = self.graphs_on && (rows <= MAX_ROWS || graphed_prefill) && self.graph_cap.is_some();
+        // With image splices in this pass the capture path would bake the feature pointers and offsets into the graph:
+        // such a pass always runs eagerly, with the splice kernel queued after `embed` + `embed_norm`.
+        let eligible =
+            self.graphs_on && self.splices.is_empty() && (rows <= MAX_ROWS || graphed_prefill) && self.graph_cap.is_some();
         let ran = if !eligible {
             self.graph_counters.eager_windows += 1;
             self.run_region(rows, all_rows, k_cand, absorb_draft, emit, tree, max_pos)
@@ -1167,7 +1193,7 @@ impl MuseGlimmerModel {
         tree: bool,
         max_pos: usize,
     ) -> Result<(), CudaError> {
-        let Self { cfg, plans, weights, state, scratch: s, dflash, stream: st, tree_bufs, aux, .. } = self;
+        let Self { cfg, plans, weights, state, scratch: s, dflash, stream: st, tree_bufs, aux, splices, .. } = self;
         let h = cfg.hidden;
         let eps = cfg.rms_norm_eps as f32;
         let post_eps = cfg.post_norm_eps as f32;
@@ -1261,6 +1287,12 @@ impl MuseGlimmerModel {
         unsafe {
             glue::embed(weights.embed.ptr(), s.token_ids.ptr(), s.residual_bf16.ptr(), rows, h, cfg.vocab, st)?;
             glue::rmsnorm(s.residual_bf16.ptr(), weights.ones_hidden.ptr(), s.residual_bf16.ptr(), rows, h, eps, st)?;
+            // Multimodal prefill: project image features (BF16, after `perception_emb_norm`) overwrite the embedded rows of
+            // their placeholder spans; every other row keeps its text embedding. The splice reads the features buffer as
+            // it was encoded; the residual rows it writes are exactly what layer 0's input_layernorm reads next.
+            for sp in splices.iter() {
+                gb_cuda::muse_glimmer::vision::splice(&mut s.residual_bf16, &sp.feats.buf, sp.dst_row, sp.src_row, sp.n, h, st)?;
+            }
         }
 
         // 2. The 52 dense layers (13 global NoPE, 39 sliding-window, `L % 4 == 3` is global). The sandwich norms are fused:

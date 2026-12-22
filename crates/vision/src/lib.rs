@@ -13,6 +13,7 @@ pub mod inkling2;
 pub mod key;
 pub mod layout;
 pub mod minicpmv;
+pub mod muse_glimmer;
 pub mod nemotron;
 pub mod nemotron_video;
 pub mod posemb;
@@ -141,6 +142,18 @@ impl Preprocessed {
     pub fn n_tokens(&self, p: &Preprocessing) -> usize {
         self.n_patches() / (p.merge_size * p.merge_size)
     }
+}
+
+/// float32 -> bfloat16 bits, round to nearest even (what `torch.bfloat16` / numpy `astype(bfloat16)` do): the top 16 bits of
+/// the float32 after rounding at bit 16 on a tie.
+pub fn f32_to_bf16_bits(v: f32) -> u16 {
+    let x = v.to_bits();
+    if (x & 0x7fff_ffff) > 0x7f80_0000 {
+        // NaN stays a quiet NaN (never rounded into an infinity)
+        return ((x >> 16) | 0x0040) as u16;
+    }
+    let bias = 0x7fff + ((x >> 16) & 1);
+    (x.wrapping_add(bias) >> 16) as u16
 }
 
 /// float32 -> float16 bits, round to nearest even (what `torch.half()` / numpy `astype(float16)` do).

@@ -89,6 +89,95 @@ pub const DFLASH2_TAP_LAYERS: [usize; 5] = [1, 13, 25, 37, 49];
 /// The repeating schedule: every fourth layer (`L % 4 == 3`) is global NoPE attention.
 pub const GLOBAL_LAYER_STRIDE: usize = 4;
 
+// ------------------------------------------------------------------------------------------------ the vision tower's recipe
+
+/// Vision tower transformer layers.
+pub const VISION_LAYERS: usize = 50;
+/// Vision tower hidden width.
+pub const VISION_HIDDEN: usize = 1536;
+/// Vision tower MLP width.
+pub const VISION_INTERMEDIATE: usize = 8960;
+/// Vision tower attention heads.
+pub const VISION_HEADS: usize = 16;
+/// Vision tower head dimension (`1536 / 16`).
+pub const VISION_HEAD_DIM: usize = 96;
+/// Vision patch side in pixels.
+pub const VISION_PATCH: usize = 14;
+/// Vision temporal patch size (static images repeat their patch).
+pub const VISION_TEMPORAL: usize = 2;
+/// Vision spatial merge (`2 x 2` patches become one language-model token).
+pub const VISION_MERGE: usize = 2;
+/// Learned position grid side (`32 x 32` entries, resampled bilinearly).
+pub const VISION_POS_SIDE: usize = 32;
+/// Vision LayerNorm epsilon.
+pub const VISION_LN_EPS: f64 = 1e-5;
+/// Vision axial 2-D RoPE base.
+pub const VISION_ROPE_THETA: f64 = 10_000.0;
+/// Values of one raw image patch (`temporal * 3 * 14 * 14`).
+pub const VISION_PATCH_DIM: usize = VISION_TEMPORAL * 3 * VISION_PATCH * VISION_PATCH;
+/// Vision patch-embedding output dimension (input of `model.vision_adapter.fc1`).
+pub const VISION_OUT_HIDDEN: usize = 6144;
+/// Vision adapter width.
+pub const VISION_PROJECTOR_HIDDEN: usize = 4096;
+/// The multimodal image placeholder token (`<|patch|>`).
+pub const IMAGE_TOKEN_ID: u32 = 200_092;
+
+/// How one vision layer mixes patches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VisionLayerType {
+    WindowAttention,
+    FullAttention,
+}
+
+impl VisionLayerType {
+    pub fn name(self) -> &'static str {
+        match self {
+            VisionLayerType::WindowAttention => "window_attention",
+            VisionLayerType::FullAttention => "full_attention",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "window_attention" => Some(VisionLayerType::WindowAttention),
+            "full_attention" => Some(VisionLayerType::FullAttention),
+            _ => None,
+        }
+    }
+    /// The schedule: `full_attention` on every 4th layer and on the last (indices 3, 7, ..., 47, 49).
+    pub fn of_layer(layer: usize) -> Self {
+        if (layer + 1) % 4 == 0 || layer == VISION_LAYERS - 1 {
+            VisionLayerType::FullAttention
+        } else {
+            VisionLayerType::WindowAttention
+        }
+    }
+}
+
+/// The `vision_config` block of a multimodal Muse-Glimmer pack, every fact the kernels bake in checked against the recipe.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VisionConfig {
+    pub hidden: usize,
+    pub intermediate: usize,
+    pub layers: usize,
+    pub heads: usize,
+    pub head_dim: usize,
+    pub patch_size: usize,
+    pub patch_temporal: usize,
+    pub merge_size: usize,
+    pub pos_emb_height: usize,
+    pub pos_emb_width: usize,
+    pub layer_norm_eps: f64,
+    pub rope_theta: f64,
+    pub layer_types: Vec<VisionLayerType>,
+}
+
+impl VisionConfig {
+    /// Full-attention layers, in order (13): 3, 7, ..., 47, 49.
+    pub fn full_layers(&self) -> Vec<usize> {
+        (0..self.layers).filter(|&l| self.layer_types[l] == VisionLayerType::FullAttention).collect()
+    }
+}
+
 /// Width of the LM head a pack stores for `vocab` real ids: `vocab` rounded up to [`LM_HEAD_PAD`] (202,112 for 202,048).
 pub fn padded_vocab(vocab: usize) -> usize {
     vocab.div_ceil(LM_HEAD_PAD) * LM_HEAD_PAD
@@ -187,6 +276,110 @@ pub struct MuseGlimmerConfig {
     pub eos_token_ids: Vec<u32>,
     pub tie_word_embeddings: bool,
     pub quant: Quant,
+    /// The vision tower's `vision_config`, when the pack's `config.json` carries one (the pack may still hold no vision tensors; the
+    /// inventory tells the two apart).
+    pub vision: Option<VisionConfig>,
+}
+
+/// Validate the `vision_config` block against the vision tower's recipe.
+fn parse_vision_config(v: &Value) -> Result<VisionConfig, String> {
+    let s = Section { v, name: "vision_config" };
+    if let Some(mt) = s.get("model_type") {
+        let mt = mt.as_str().ok_or_else(|| format!("{} is not a string", s.at("model_type")))?;
+        if mt != "muse_glimmer_vision" {
+            return Err(format!("{} is `{mt}`, this family is `muse_glimmer_vision`", s.at("model_type")));
+        }
+    }
+    let hidden = s.usize("hidden_size")?;
+    expect(&s, "hidden_size", hidden, VISION_HIDDEN)?;
+    let intermediate = s.usize("intermediate_size")?;
+    expect(&s, "intermediate_size", intermediate, VISION_INTERMEDIATE)?;
+    let layers = s.usize("num_hidden_layers")?;
+    expect(&s, "num_hidden_layers", layers, VISION_LAYERS)?;
+    let heads = s.usize("num_attention_heads")?;
+    expect(&s, "num_attention_heads", heads, VISION_HEADS)?;
+    let head_dim = hidden / heads;
+    if head_dim != VISION_HEAD_DIM {
+        return Err(format!(
+            "vision_config: hidden_size / num_attention_heads is {head_dim}, this tower is written for {VISION_HEAD_DIM}"
+        ));
+    }
+    let patch_size = s.usize("patch_size")?;
+    expect(&s, "patch_size", patch_size, VISION_PATCH)?;
+    let patch_temporal = s.usize("patch_temporal")?;
+    expect(&s, "patch_temporal", patch_temporal, VISION_TEMPORAL)?;
+    let merge_size = s.usize("merge_size")?;
+    expect(&s, "merge_size", merge_size, VISION_MERGE)?;
+    let pos_emb_height = s.usize("pos_emb_height")?;
+    expect(&s, "pos_emb_height", pos_emb_height, VISION_POS_SIDE)?;
+    let pos_emb_width = s.usize("pos_emb_width")?;
+    expect(&s, "pos_emb_width", pos_emb_width, VISION_POS_SIDE)?;
+    let layer_norm_eps = s.f64("layer_norm_eps")?;
+    expect(&s, "layer_norm_eps", layer_norm_eps, VISION_LN_EPS)?;
+    let rope_theta = match s.get("rope_parameters") {
+        Some(rp) => {
+            let rp = Section { v: rp, name: "vision_config.rope_parameters" };
+            if let Some(rt) = rp.get("rope_type") {
+                let rt = rt.as_str().ok_or_else(|| format!("{} is not a string", rp.at("rope_type")))?;
+                // the upstream config spells the base "default"; the tower's rotary is axial over (h, w)
+                if rt != "default" && rt != "axial" {
+                    return Err(format!("{} is `{rt}`, this tower is axial/default", rp.at("rope_type")));
+                }
+            }
+            rp.f64("rope_theta")?
+        }
+        None => s.f64_or("rope_theta", VISION_ROPE_THETA)?,
+    };
+    expect(&s, "rope_theta", rope_theta, VISION_ROPE_THETA)?;
+    if let Some(ha) = s.get("hidden_act") {
+        let ha = ha.as_str().ok_or_else(|| format!("{} is not a string", s.at("hidden_act")))?;
+        if ha != "gelu" {
+            return Err(format!("{} is `{ha}`, this tower is written for `gelu`", s.at("hidden_act")));
+        }
+    }
+    let layer_types: Vec<VisionLayerType> = match s.get("layer_types") {
+        None => (0..layers).map(VisionLayerType::of_layer).collect(),
+        Some(v) => {
+            let arr = v.as_array().ok_or_else(|| format!("{} is not a list", s.at("layer_types")))?;
+            if arr.len() != layers {
+                return Err(format!("{} holds {} entries, the recipe has {layers} layers", s.at("layer_types"), arr.len()));
+            }
+            arr.iter()
+                .enumerate()
+                .map(|(i, x)| {
+                    let name = x.as_str().ok_or_else(|| format!("{} holds a non-string at {i}", s.at("layer_types")))?;
+                    let lt = VisionLayerType::parse(name).ok_or_else(|| {
+                        format!("{}[{i}] is `{name}`, not window_attention or full_attention", s.at("layer_types"))
+                    })?;
+                    let want = VisionLayerType::of_layer(i);
+                    if lt != want {
+                        return Err(format!(
+                            "{}[{i}] is `{}`, but the 3:1 schedule puts `{}` there",
+                            s.at("layer_types"),
+                            lt.name(),
+                            want.name()
+                        ));
+                    }
+                    Ok(lt)
+                })
+                .collect::<Result<_, String>>()?
+        }
+    };
+    Ok(VisionConfig {
+        hidden,
+        intermediate,
+        layers,
+        heads,
+        head_dim,
+        patch_size,
+        patch_temporal,
+        merge_size,
+        pos_emb_height,
+        pos_emb_width,
+        layer_norm_eps,
+        rope_theta,
+        layer_types,
+    })
 }
 
 struct Section<'a> {
@@ -473,6 +666,38 @@ impl MuseGlimmerConfig {
         let eos_token_ids = read_eos(&t, root, "eos_token_id")?;
         let eos_token_id = eos_token_ids[0];
 
+        // multimodal facts: when a `vision_config` is present it must be this tower, and the top-level projection/image facts match.
+        let vision = match root.get("vision_config") {
+            None | Some(Value::Null) => None,
+            Some(v) if v.is_object() => Some(parse_vision_config(v)?),
+            Some(_) => return Err("config.json: vision_config is not an object".into()),
+        };
+        if vision.is_some() {
+            if let Some(tok) = root.get("image_token_id").filter(|x| !x.is_null()) {
+                let tok = tok.as_u64().ok_or("config.json: image_token_id is not an integer")?;
+                if tok != IMAGE_TOKEN_ID as u64 {
+                    return Err(format!("config.json: image_token_id is {tok}, this family is built for {IMAGE_TOKEN_ID}"));
+                }
+            } else {
+                return Err(format!("config.json: image_token_id is missing for a multimodal pack (expected {IMAGE_TOKEN_ID})"));
+            }
+            let o = root.get("out_hidden_size").filter(|x| !x.is_null()).and_then(Value::as_u64);
+            if o != Some(VISION_OUT_HIDDEN as u64) {
+                return Err(format!("config.json: out_hidden_size is {o:?}, this family is built for {VISION_OUT_HIDDEN}"));
+            }
+            let p = root.get("projector_hidden_size").filter(|x| !x.is_null()).and_then(Value::as_u64);
+            if p != Some(VISION_PROJECTOR_HIDDEN as u64) {
+                return Err(format!(
+                    "config.json: projector_hidden_size is {p:?}, this family is built for {VISION_PROJECTOR_HIDDEN}"
+                ));
+            }
+            if let Some(a) = root.get("projector_hidden_act").and_then(Value::as_str) {
+                if a != "gelu" {
+                    return Err(format!("config.json: projector_hidden_act is `{a}`, this family is built for `gelu`"));
+                }
+            }
+        }
+
         Ok(Self {
             hidden,
             layers,
@@ -496,6 +721,7 @@ impl MuseGlimmerConfig {
             eos_token_ids,
             tie_word_embeddings,
             quant,
+            vision,
         })
     }
 

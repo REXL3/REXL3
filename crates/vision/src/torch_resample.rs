@@ -47,6 +47,32 @@ fn aa_filter(x: f64) -> f64 {
     }
 }
 
+/// Lanczos-3 (`sinc(x) * sinc(x / 3)`, support 3), the kernel `torch.nn.functional.interpolate(mode="lanczos", antialias=True)`
+/// runs (Muse-Glimmer's image processor resizes with LANCZOS through torchvision on a uint8 tensor).
+fn lanczos_filter(x: f64) -> f64 {
+    let sinc = |t: f64| if t.abs() < 1e-12 { 1.0 } else { (std::f64::consts::PI * t).sin() / (std::f64::consts::PI * t) };
+    if x.abs() < 3.0 {
+        sinc(x) * sinc(x / 3.0)
+    } else {
+        0.0
+    }
+}
+
+/// The filter kernel and its support (`aa_filter` bicubic: 2; `lanczos_filter`: 3).
+fn filter_of(filter: Filter, x: f64) -> f64 {
+    match filter {
+        Filter::Bicubic => aa_filter(x),
+        Filter::Lanczos => lanczos_filter(x),
+    }
+}
+
+fn support_of(filter: Filter) -> f64 {
+    match filter {
+        Filter::Bicubic => 2.0,
+        Filter::Lanczos => 3.0,
+    }
+}
+
 /// One axis of the resample: per output pixel the first source index and the number of taps, and the `i16` coefficients (`ksize` slots a pixel).
 struct Axis {
     ksize: usize,
@@ -55,11 +81,18 @@ struct Axis {
     precision: u32,
 }
 
-/// The weights of an axis resized from `in_size` to `out_size` (both at least 1): `_compute_indices_min_size_weights_aa`, then the precision and the
-/// integer weights of `_compute_index_ranges_int16_weights`.
-fn axis(in_size: usize, out_size: usize) -> Axis {
+/// The filter an axis resampled with: ATen's antialiased bicubic (`bicubic_rgb_torch`) or its antialiased Lanczos-3
+/// (`lanczos_rgb_torch`, `upsample_lanczos2d_aa`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Filter {
+    Bicubic,
+    Lanczos,
+}
+
+/// The weights of an axis resized from `in_size` to `out_size` (both at least 1) with `filter`.
+fn axis_with(in_size: usize, out_size: usize, filter: Filter) -> Axis {
     let scale = in_size as f64 / out_size as f64;
-    let support = if scale >= 1.0 { 2.0 * scale } else { 2.0 };
+    let support = if scale >= 1.0 { support_of(filter) * scale } else { support_of(filter) };
     let ksize = support.ceil() as usize * 2 + 1;
     let invscale = if scale >= 1.0 { 1.0 / scale } else { 1.0 };
     let mut bounds = Vec::with_capacity(out_size);
@@ -73,7 +106,7 @@ fn axis(in_size: usize, out_size: usize) -> Axis {
         let row = &mut w[i * ksize..(i + 1) * ksize];
         let mut total = 0.0f64;
         for (j, slot) in row.iter_mut().take(xsize as usize).enumerate() {
-            let v = aa_filter(((j as i64 + xmin) as f64 - center + 0.5) * invscale);
+            let v = filter_of(filter, ((j as i64 + xmin) as f64 - center + 0.5) * invscale);
             *slot = v;
             total += v;
         }
@@ -102,6 +135,11 @@ fn axis(in_size: usize, out_size: usize) -> Axis {
         })
         .collect();
     Axis { ksize, bounds, kk, precision }
+}
+
+/// [`axis_with`] for ATen's bicubic filter (kept as the name the existing tests and callers use).
+fn axis(in_size: usize, out_size: usize) -> Axis {
+    axis_with(in_size, out_size, Filter::Bicubic)
 }
 
 #[inline]
@@ -187,11 +225,16 @@ struct Plan {
 }
 
 impl Plan {
+    /// For a resize that changes the size (all four sizes at least 1) with `filter`.
+    fn new_with(sw: usize, sh: usize, dw: usize, dh: usize, filter: Filter) -> Self {
+        let vt = (dh != sh).then(|| axis_with(sh, dh, filter));
+        let (first, last) = vt.as_ref().map_or((0, sh), |vt| (vt.bounds[0].0, vt.bounds[dh - 1].0 + vt.bounds[dh - 1].1));
+        Plan { hz: (dw != sw).then(|| axis_with(sw, dw, filter)), vt, first, last }
+    }
+
     /// For a resize that changes the size (all four sizes at least 1).
     fn new(sw: usize, sh: usize, dw: usize, dh: usize) -> Self {
-        let vt = (dh != sh).then(|| axis(sh, dh));
-        let (first, last) = vt.as_ref().map_or((0, sh), |vt| (vt.bounds[0].0, vt.bounds[dh - 1].0 + vt.bounds[dh - 1].1));
-        Plan { hz: (dw != sw).then(|| axis(sw, dw)), vt, first, last }
+        Self::new_with(sw, sh, dw, dh, Filter::Bicubic)
     }
 
     /// Multiply-accumulates of the passes that run (three channels): the unit `resize::resize_workers` divides into threads.
@@ -251,11 +294,45 @@ pub fn bicubic_rgb_torch(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize)
 /// [`bicubic_rgb_torch`] on at most `max_workers` threads (0: `resize::default_workers`); a resize with little work still runs inline
 /// (`resize::resize_workers`). The bytes are the same for every value.
 pub fn bicubic_rgb_torch_with(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize, max_workers: usize) -> Vec<u8> {
+    resample_with(src, sw, sh, dw, dh, Filter::Bicubic, max_workers)
+}
+
+/// Resize an RGB image (3 bytes a pixel) from `sw x sh` to `dw x dh` the way torch's uint8 antialiased LANCZOS does
+/// (`torch.nn.functional.interpolate(mode="lanczos", antialias=True)` on a uint8 tensor, what torchvision's
+/// `tvF.resize(..., InterpolationMode.LANCZOS, antialias=True)` runs for Muse-Glimmer), on the default number of threads.
+pub fn lanczos_rgb_torch(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
+    lanczos_rgb_torch_with(src, sw, sh, dw, dh, 0)
+}
+
+/// [`lanczos_rgb_torch`] on at most `max_workers` threads; the bytes are the same for every value.
+pub fn lanczos_rgb_torch_with(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize, max_workers: usize) -> Vec<u8> {
+    resample_with(src, sw, sh, dw, dh, Filter::Lanczos, max_workers)
+}
+
+/// [`lanczos_rgb_torch`] with an exact thread count for both passes.
+pub fn lanczos_rgb_torch_threads(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize, workers: usize) -> Vec<u8> {
     check(src, sw, sh, dw, dh);
     if (sw, sh) == (dw, dh) {
         return src.to_vec();
     }
-    let plan = Plan::new(sw, sh, dw, dh);
+    Plan::new_with(sw, sh, dw, dh, Filter::Lanczos).run(src, sw, dw, dh, workers)
+}
+
+/// Multiply-accumulates [`lanczos_rgb_torch`] does for this resize (what `resize::resize_workers` divides into threads).
+pub fn lanczos_resize_work(sw: usize, sh: usize, dw: usize, dh: usize) -> usize {
+    assert!(sw > 0 && sh > 0 && dw > 0 && dh > 0, "a resize of {sw}x{sh} to {dw}x{dh} has an empty side");
+    if (sw, sh) == (dw, dh) {
+        return 0;
+    }
+    Plan::new_with(sw, sh, dw, dh, Filter::Lanczos).work(dw)
+}
+
+fn resample_with(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize, filter: Filter, max_workers: usize) -> Vec<u8> {
+    check(src, sw, sh, dw, dh);
+    if (sw, sh) == (dw, dh) {
+        return src.to_vec();
+    }
+    let plan = Plan::new_with(sw, sh, dw, dh, filter);
     let max_workers = if max_workers == 0 { default_workers() } else { max_workers };
     let workers = resize_workers(max_workers, plan.work(dw));
     #[cfg(test)]

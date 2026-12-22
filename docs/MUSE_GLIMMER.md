@@ -393,7 +393,7 @@ full **`262,144`-token Q4 global KV + DFlash-2 (`4.00 bpw`) + Q4 Tensor-Core dra
 
 ## Remaining work
 
-- **Vision tower:** this PR serves text-only packs; multimodal image input is refused cleanly until a dedicated vision tower is added.
+- **Vision tower:** the GPU-native BF16 vision tower, Lanczos preprocessing, pixel shuffle/adapter and multimodal prefill are implemented and match the PyTorch oracle (`cos=1.00000000` on all four fixtures); text-only packs continue to serve with `--no-vision` or when the pack has no vision weights.
 - **General attention shapes:** the tensor-core shared-KV path covers `heads / kv_heads == 16` (Muse's 32Q/2KV); other GQA
   ratios keep the scalar one-warp-per-head path.
 - **Multi-node TP and validated fingerprint pins:** single-GPU serving is supported in this PR; pack fingerprint pins

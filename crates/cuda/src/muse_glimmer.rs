@@ -2700,3 +2700,324 @@ mod tests {
         assert!(got.iter().all(|&b| bf16_to_f32(b).is_nan()), "a NaN key logit must not be clamped away");
     }
 }
+
+/// Kernels of the Muse-Glimmer vision tower (`csrc/muse_glimmer.cu` `mg_vis::*`): BF16 cuBLAS GEMM, bilinear position
+/// add, LayerNorm, row gather, axial 2-D RoPE, bidirectional segment flash attention (head_dim 96, BF16 tensor cores),
+/// bias/residual/round, exact-erf GELU, weightless RMSNorm, pixel shuffle and the prefill image splice. Every wrapper
+/// launches on `stream` and returns without synchronising; buffer sizes are checked.
+pub mod vision {
+    use crate::rt::{CudaError, DevBuf, Stream};
+    use core::ffi::c_void;
+
+    /// Hidden width of the vision tower.
+    pub const HIDDEN: usize = 1536;
+    /// Attention heads.
+    pub const HEADS: usize = 16;
+    /// Head dimension.
+    pub const HEAD_DIM: usize = 96;
+    /// Layers.
+    pub const LAYERS: usize = 50;
+    /// MLP width.
+    pub const INTERMEDIATE: usize = 8960;
+    /// Adapter input width (4 merged patches).
+    pub const ADAPTER_IN: usize = 6144;
+    /// Adapter width.
+    pub const ADAPTER_HIDDEN: usize = 4096;
+    /// Language-model hidden width.
+    pub const OUT_HIDDEN: usize = 6656;
+    /// LayerNorm epsilon of the tower.
+    pub const LN_EPS: f32 = 1e-5;
+    /// `perception_emb_norm` (weightless RMSNorm) epsilon: `text_config.rms_norm_eps`.
+    pub const RMS_EPS: f32 = 1e-5;
+    /// cuBLAS workspace the tower hands the library.
+    pub const GEMM_WORKSPACE: usize = 32 << 20;
+
+    mod ffi {
+        use core::ffi::c_void;
+        crate::launchers! {
+                pub fn gb_mgvis_gemm(a: *const c_void, lda: i32, w: *const c_void, c: *mut c_void, ldc: i32, m: i32, k: i32, n: i32, ws: *mut c_void, ws_bytes: usize, s: *mut c_void) -> i32;
+                pub fn gb_mgvis_pos_add(gemm: *const c_void, table: *const c_void, taps: *const c_void, wts: *const c_void, out: *mut c_void, rows: i32, s: *mut c_void) -> i32;
+                pub fn gb_mgvis_layernorm(x: *const c_void, w: *const c_void, b: *const c_void, y: *mut c_void, rows: i32, dim: i32, eps: f32, s: *mut c_void) -> i32;
+                pub fn gb_mgvis_rmsnorm_noscale(x: *const c_void, y: *mut c_void, rows: i32, dim: i32, eps: f32, s: *mut c_void) -> i32;
+                pub fn gb_mgvis_gather(src: *const c_void, idx: *const c_void, dst: *mut c_void, rows: i32, dim: i32, s: *mut c_void) -> i32;
+                pub fn gb_mgvis_rope(q: *mut c_void, k: *mut c_void, pos0: *const c_void, pos1: *const c_void, inv_freq: *const c_void, rows: i32, heads: i32, s: *mut c_void) -> i32;
+                pub fn gb_mgvis_attention(q: *const c_void, k: *const c_void, v: *const c_void, out: *mut c_void, cu: *const c_void, nseg: i32, p: i32, ws: *mut c_void, ticket: *mut c_void, s: *mut c_void) -> i32;
+        pub fn gb_mgvis_attention_tail(q: *const c_void, k: *const c_void, v: *const c_void, out: *mut c_void, cu: *const c_void, p: i32, ws: *mut c_void, prob: *mut c_void, cws: *mut c_void, cws_bytes: usize, s: *mut c_void) -> i32;
+                pub fn gb_mgvis_bias_round(in_: *const c_void, bias: *const c_void, out: *mut c_void, rows: i32, n: i32, s: *mut c_void) -> i32;
+                pub fn gb_mgvis_bias_round_resid(in_: *const c_void, bias: *const c_void, res: *mut c_void, rows: i32, n: i32, s: *mut c_void) -> i32;
+                pub fn gb_mgvis_fc1_gelu(in_: *const c_void, bias: *const c_void, out: *mut c_void, rows: i32, n: i32, s: *mut c_void) -> i32;
+                pub fn gb_mgvis_pixel_shuffle(x: *const c_void, shuffle: *const c_void, out: *mut c_void, n_merged: i32, dim: i32, s: *mut c_void) -> i32;
+                pub fn gb_mgvis_splice(dst: *mut c_void, feats: *const c_void, dst_row: i32, src_row: i32, n: i32, hidden: i32, s: *mut c_void) -> i32;
+            }
+    }
+
+    fn need(b: &DevBuf, bytes: usize, what: &str) {
+        assert!(b.bytes() >= bytes, "muse vision {what}: buffer of {} bytes, need {bytes}", b.bytes());
+    }
+    fn i(v: usize) -> Result<i32, CudaError> {
+        i32::try_from(v).map_err(|_| CudaError(1))
+    }
+
+    /// `c [m, n]` f32 = `a [m, k]` bf16 (row stride `lda`) @ `w [n, k]^T` bf16.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm(
+        a: &DevBuf,
+        lda: usize,
+        w: &DevBuf,
+        c: &mut DevBuf,
+        ldc: usize,
+        m: usize,
+        k: usize,
+        n: usize,
+        ws: &mut DevBuf,
+        st: &Stream,
+    ) -> Result<(), CudaError> {
+        need(a, (m.max(1) - 1) * lda * 2 + k * 2, "gemm a");
+        need(w, n * k * 2, "gemm w");
+        need(c, (m.max(1) - 1) * ldc * 4 + n * 4, "gemm c");
+        need(ws, 1, "gemm ws");
+        CudaError::check(unsafe {
+            ffi::gb_mgvis_gemm(a.ptr(), i(lda)?, w.ptr(), c.ptr(), i(ldc)?, i(m)?, i(k)?, i(n)?, ws.ptr(), ws.bytes(), st.raw())
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pos_add(
+        gemm: &DevBuf,
+        table: &DevBuf,
+        taps: &DevBuf,
+        wts: &DevBuf,
+        out: &mut DevBuf,
+        rows: usize,
+        st: &Stream,
+    ) -> Result<(), CudaError> {
+        need(gemm, rows * HIDDEN * 4, "pos_add gemm");
+        need(table, 1024 * HIDDEN * 2, "pos_add table");
+        need(taps, rows * 16, "pos_add taps");
+        need(wts, rows * 16, "pos_add wts");
+        need(out, rows * HIDDEN * 2, "pos_add out");
+        CudaError::check(unsafe {
+            ffi::gb_mgvis_pos_add(gemm.ptr(), table.ptr(), taps.ptr(), wts.ptr(), out.ptr(), i(rows)?, st.raw())
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn layernorm(
+        x: &DevBuf,
+        w: &DevBuf,
+        b: &DevBuf,
+        y: &mut DevBuf,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        st: &Stream,
+    ) -> Result<(), CudaError> {
+        need(x, rows * dim * 2, "layernorm x");
+        need(w, dim * 2, "layernorm w");
+        need(b, dim * 2, "layernorm b");
+        need(y, rows * dim * 2, "layernorm y");
+        CudaError::check(unsafe { ffi::gb_mgvis_layernorm(x.ptr(), w.ptr(), b.ptr(), y.ptr(), i(rows)?, i(dim)?, eps, st.raw()) })
+    }
+
+    pub fn rmsnorm_noscale(x: &DevBuf, y: &mut DevBuf, rows: usize, dim: usize, eps: f32, st: &Stream) -> Result<(), CudaError> {
+        need(x, rows * dim * 2, "rmsnorm x");
+        need(y, rows * dim * 2, "rmsnorm y");
+        CudaError::check(unsafe { ffi::gb_mgvis_rmsnorm_noscale(x.ptr(), y.ptr(), i(rows)?, i(dim)?, eps, st.raw()) })
+    }
+
+    pub fn gather(src: &DevBuf, idx: &DevBuf, dst: &mut DevBuf, rows: usize, dim: usize, st: &Stream) -> Result<(), CudaError> {
+        need(src, rows * dim * 2, "gather src");
+        need(idx, rows * 4, "gather idx");
+        need(dst, rows * dim * 2, "gather dst");
+        CudaError::check(unsafe { ffi::gb_mgvis_gather(src.ptr(), idx.ptr(), dst.ptr(), i(rows)?, i(dim)?, st.raw()) })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn rope(
+        q: &mut DevBuf,
+        k: &mut DevBuf,
+        pos0: &DevBuf,
+        pos1: &DevBuf,
+        inv_freq: &DevBuf,
+        rows: usize,
+        heads: usize,
+        st: &Stream,
+    ) -> Result<(), CudaError> {
+        need(q, rows * heads * HEAD_DIM * 2, "rope q");
+        need(k, rows * heads * HEAD_DIM * 2, "rope k");
+        need(pos0, rows * 4, "rope pos0");
+        need(pos1, rows * 4, "rope pos1");
+        need(inv_freq, 24 * 4, "rope inv_freq");
+        CudaError::check(unsafe {
+            ffi::gb_mgvis_rope(q.ptr(), k.ptr(), pos0.ptr(), pos1.ptr(), inv_freq.ptr(), i(rows)?, i(heads)?, st.raw())
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    /// Workspace slots for `attention`'s large-segment (P > 2048) path: 512 CTA slots x 32 rows x 1024 partial sums.
+    pub const ATTENTION_WS_SLOTS: usize = 512;
+    pub const ATTENTION_WS_BYTES: usize = ATTENTION_WS_SLOTS * 32 * 1024 * 4;
+    /// Probability buffer for the chunked cuBLASLt PV path: 16 heads x 32 rows x max 16384 patches, bf16.
+    pub const ATTENTION_PROB_BYTES: usize = 16 * 32 * 16384 * 2;
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention(
+        q: &DevBuf,
+        k: &DevBuf,
+        v: &DevBuf,
+        out: &mut DevBuf,
+        cu: &DevBuf,
+        nseg: usize,
+        p: usize,
+        ws: &mut DevBuf,
+        ticket: &mut DevBuf,
+        st: &Stream,
+    ) -> Result<(), CudaError> {
+        need(q, p * HIDDEN * 2, "attention q");
+        need(k, p * HIDDEN * 2, "attention k");
+        need(v, p * HIDDEN * 2, "attention v");
+        need(out, p * HIDDEN * 2, "attention out");
+        need(cu, (nseg + 1) * 4, "attention cu");
+        need(ws, 1, "attention ws");
+        need(ticket, 4, "attention ticket");
+        CudaError::check(unsafe {
+            ffi::gb_mgvis_attention(
+                q.ptr(),
+                k.ptr(),
+                v.ptr(),
+                out.ptr(),
+                cu.ptr(),
+                i(nseg)?,
+                i(p)?,
+                ws.ptr(),
+                ticket.ptr(),
+                st.raw(),
+            )
+        })
+    }
+    /// Full-attention path for P > 2048 with a K tail not divisible by 16 (PyTorch dispatches PV through cuBLASLt and
+    /// the residual tile rounds differently): computes exact softmax probabilities per 32-row block and runs the batched
+    /// PV GEMM via cuBLASLt with PyTorch's descriptors/preferences.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_tail(
+        q: &DevBuf,
+        k: &DevBuf,
+        v: &DevBuf,
+        out: &mut DevBuf,
+        cu: &DevBuf,
+        p: usize,
+        ws: &mut DevBuf,
+        prob: &mut DevBuf,
+        cws: &mut DevBuf,
+        st: &Stream,
+    ) -> Result<(), CudaError> {
+        need(q, p * HIDDEN * 2, "attention tail q");
+        need(k, p * HIDDEN * 2, "attention tail k");
+        need(v, p * HIDDEN * 2, "attention tail v");
+        need(out, p * HIDDEN * 2, "attention tail out");
+        need(cu, 8, "attention tail cu");
+        need(ws, 16 * 32 * 1024 * 4, "attention tail ws");
+        need(prob, 16 * 32 * p * 2, "attention tail prob");
+        need(cws, 4 << 20, "attention tail cws");
+        CudaError::check(unsafe {
+            ffi::gb_mgvis_attention_tail(
+                q.ptr(),
+                k.ptr(),
+                v.ptr(),
+                out.ptr(),
+                cu.ptr(),
+                i(p)?,
+                ws.ptr(),
+                prob.ptr(),
+                cws.ptr(),
+                cws.bytes(),
+                st.raw(),
+            )
+        })
+    }
+
+    pub fn bias_round(
+        in_: &DevBuf,
+        bias: Option<&DevBuf>,
+        out: &mut DevBuf,
+        rows: usize,
+        n: usize,
+        st: &Stream,
+    ) -> Result<(), CudaError> {
+        need(in_, rows * n * 4, "bias_round in");
+        if let Some(b) = bias {
+            need(b, n * 2, "bias_round bias");
+        }
+        need(out, rows * n * 2, "bias_round out");
+        let bp = bias.map_or(core::ptr::null(), |b| b.ptr() as *const c_void);
+        CudaError::check(unsafe { ffi::gb_mgvis_bias_round(in_.ptr(), bp, out.ptr(), i(rows)?, i(n)?, st.raw()) })
+    }
+
+    pub fn bias_round_resid(
+        in_: &DevBuf,
+        bias: Option<&DevBuf>,
+        res: &mut DevBuf,
+        rows: usize,
+        n: usize,
+        st: &Stream,
+    ) -> Result<(), CudaError> {
+        need(in_, rows * n * 4, "bias_round_resid in");
+        if let Some(b) = bias {
+            need(b, n * 2, "bias_round_resid bias");
+        }
+        need(res, rows * n * 2, "bias_round_resid res");
+        let bp = bias.map_or(core::ptr::null(), |b| b.ptr() as *const c_void);
+        CudaError::check(unsafe { ffi::gb_mgvis_bias_round_resid(in_.ptr(), bp, res.ptr(), i(rows)?, i(n)?, st.raw()) })
+    }
+
+    pub fn fc1_gelu(
+        in_: &DevBuf,
+        bias: Option<&DevBuf>,
+        out: &mut DevBuf,
+        rows: usize,
+        n: usize,
+        st: &Stream,
+    ) -> Result<(), CudaError> {
+        need(in_, rows * n * 4, "fc1_gelu in");
+        if let Some(b) = bias {
+            need(b, n * 2, "fc1_gelu bias");
+        }
+        need(out, rows * n * 2, "fc1_gelu out");
+        let bp = bias.map_or(core::ptr::null(), |b| b.ptr() as *const c_void);
+        CudaError::check(unsafe { ffi::gb_mgvis_fc1_gelu(in_.ptr(), bp, out.ptr(), i(rows)?, i(n)?, st.raw()) })
+    }
+
+    pub fn pixel_shuffle(
+        x: &DevBuf,
+        shuffle: &DevBuf,
+        out: &mut DevBuf,
+        n_merged: usize,
+        dim: usize,
+        st: &Stream,
+    ) -> Result<(), CudaError> {
+        need(x, n_merged * 4 * dim * 2, "pixel_shuffle x");
+        need(shuffle, n_merged * 4 * 4, "pixel_shuffle shuffle");
+        need(out, n_merged * dim * 4 * 2, "pixel_shuffle out");
+        CudaError::check(unsafe {
+            ffi::gb_mgvis_pixel_shuffle(x.ptr(), shuffle.ptr(), out.ptr(), i(n_merged)?, i(dim)?, st.raw())
+        })
+    }
+
+    /// Overwrite residual rows `dst_row..dst_row+n` (stride `hidden`, BF16) with feature rows `src_row..`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn splice(
+        dst: &mut DevBuf,
+        feats: &DevBuf,
+        dst_row: usize,
+        src_row: usize,
+        n: usize,
+        hidden: usize,
+        st: &Stream,
+    ) -> Result<(), CudaError> {
+        need(dst, (dst_row + n) * hidden * 2, "splice dst");
+        need(feats, (src_row + n) * hidden * 2, "splice feats");
+        CudaError::check(unsafe {
+            ffi::gb_mgvis_splice(dst.ptr(), feats.ptr(), i(dst_row)?, i(src_row)?, i(n)?, i(hidden)?, st.raw())
+        })
+    }
+}

@@ -50,6 +50,71 @@ pub const LAYER_NORMS: [&str; 4] = [
     "pre_feedforward_layernorm.weight",
     "post_feedforward_layernorm.weight",
 ];
+
+// ------------------------------------------------------------------------------------------------ the vision tower's tensors
+
+/// Prefix every vision tensor of a multimodal pack starts with.
+pub const VISION_PREFIX: &str = "model.vision";
+/// Vision tower prefix.
+pub const VISION_TOWER: &str = "model.vision_tower";
+/// Vision patch embedder's linear weight (`[1536, 1176]`, BF16, no bias).
+pub const VISION_PATCH_EMBED: &str = "model.vision_tower.patch_embedder.patch_embedding.weight";
+/// Vision learned position table (`[1024, 1536]`, BF16).
+pub const VISION_POS_TABLE: &str = "model.vision_tower.patch_embedder.position_embedding_table.weight";
+/// Vision adapter's first projection (`[4096, 6144]`, BF16, no bias).
+pub const VISION_ADAPTER_FC1: &str = "model.vision_adapter.fc1.weight";
+/// Vision adapter's second projection (`[4096, 4096]`, BF16, no bias).
+pub const VISION_ADAPTER_FC2: &str = "model.vision_adapter.fc2.weight";
+/// Vision projection into the language model (`[6656, 4096]`, BF16, no bias).
+pub const VISION_PROJECTION: &str = "model.vision_projection.weight";
+/// BF16 tensors of a pack with vision: 50 layers x 16 + 9 globals = 809.
+pub const VISION_TENSORS: usize = 2 + 2 + 50 * 16 + 2 + 2 + 1;
+/// Total tensors of a multimodal pack (`1,878` text + `809` vision).
+pub const MULTIMODAL_TENSOR_COUNT: usize = TENSOR_COUNT + VISION_TENSORS;
+
+/// Whether any shard of a pack holds a vision tensor (any name under [`VISION_PREFIX`]). The closed-world inventory binds the
+/// whole vision recipe only to a pack that holds at least one of its tensors: a text-only pack (1,878 tensors) stays valid.
+pub fn pack_has_vision(shards: &[ShardRows]) -> bool {
+    shards.iter().any(|s| s.tensors.iter().any(|t| t.name.starts_with(VISION_PREFIX)))
+}
+
+/// The vision tensors of a pack with vision: every one is BF16, by name and shape.
+pub fn vision_recipe() -> Vec<Plain> {
+    use super::config::{
+        VISION_HEADS, VISION_HIDDEN, VISION_INTERMEDIATE, VISION_LAYERS, VISION_OUT_HIDDEN, VISION_PATCH_DIM, VISION_POS_SIDE,
+        VISION_PROJECTOR_HIDDEN,
+    };
+    let h = VISION_HIDDEN;
+    let i = VISION_INTERMEDIATE;
+    let mut v = Vec::with_capacity(VISION_TENSORS);
+    let mut add = |name: String, shape: &[usize]| v.push(Plain { name, dtype: "BF16", shape: shape.to_vec() });
+    add(VISION_PATCH_EMBED.into(), &[h, VISION_PATCH_DIM]);
+    add(VISION_POS_TABLE.into(), &[VISION_POS_SIDE * VISION_POS_SIDE, h]);
+    add(format!("{VISION_TOWER}.ln_pre.weight"), &[h]);
+    add(format!("{VISION_TOWER}.ln_pre.bias"), &[h]);
+    for l in 0..VISION_LAYERS {
+        let p = format!("{VISION_TOWER}.layers.{l}.");
+        add(format!("{p}norm1.weight"), &[h]);
+        add(format!("{p}norm1.bias"), &[h]);
+        add(format!("{p}norm2.weight"), &[h]);
+        add(format!("{p}norm2.bias"), &[h]);
+        for proj in ["attn.q_proj", "attn.k_proj", "attn.v_proj", "attn.proj"] {
+            add(format!("{p}{proj}.weight"), &[h, h]);
+            add(format!("{p}{proj}.bias"), &[h]);
+        }
+        add(format!("{p}mlp.fc1.weight"), &[i, h]);
+        add(format!("{p}mlp.fc1.bias"), &[i]);
+        add(format!("{p}mlp.fc2.weight"), &[h, i]);
+        add(format!("{p}mlp.fc2.bias"), &[h]);
+    }
+    add(format!("{VISION_TOWER}.ln_post.weight"), &[h]);
+    add(format!("{VISION_TOWER}.ln_post.bias"), &[h]);
+    add(VISION_ADAPTER_FC1.into(), &[VISION_PROJECTOR_HIDDEN, VISION_OUT_HIDDEN]);
+    add(VISION_ADAPTER_FC2.into(), &[VISION_PROJECTOR_HIDDEN, VISION_PROJECTOR_HIDDEN]);
+    add(VISION_PROJECTION.into(), &[super::config::HIDDEN, VISION_PROJECTOR_HIDDEN]);
+    let _ = VISION_HEADS;
+    v
+}
 /// The eight EXL3 linear projections of every layer, by canonical suffix (relative to `layers.{L}.`).
 pub const LAYER_LINEARS: [&str; 8] = [
     "self_attn.q_proj",
@@ -382,11 +447,33 @@ pub fn check_main(cfg: &MuseGlimmerConfig, main: &ShardRows) -> Result<(), Vec<S
 /// layout (the embedding first at byte 0 of the first shard, every shard's data section on a 64-byte boundary).
 pub fn check_main_shards(cfg: &MuseGlimmerConfig, shards: &[ShardRows]) -> Result<(), Vec<String>> {
     let t = tensor_map(shards).map_err(|e| vec![e])?;
+    let has_vision = pack_has_vision(shards);
+    if has_vision && cfg.vision.is_none() {
+        return Err(vec!["the pack holds model.vision* tensors but config.json has no vision_config".into()]);
+    }
     let mut ck = Check { t: &t, errors: Vec::new(), claimed: BTreeSet::new() };
     ck.check(&main_recipe(cfg));
+    if has_vision {
+        for p in &vision_recipe() {
+            ck.plain(&p.name, p.dtype, &p.shape);
+        }
+    }
     ck.closed_world();
     let mut errors = ck.errors;
     check_layout(shards, &mut errors);
+    if has_vision {
+        // every vision tensor starts on a 64-byte boundary inside its shard's data section (the loader's alignment contract)
+        for s in shards {
+            for t in &s.tensors {
+                if t.name.starts_with(VISION_PREFIX) && t.begin % TENSOR_ALIGN != 0 {
+                    layout_error(
+                        &mut errors,
+                        format!("{}: {} starts at data byte {}, not on a {TENSOR_ALIGN}-byte boundary", s.file, t.name, t.begin),
+                    );
+                }
+            }
+        }
+    }
     if errors.is_empty() {
         Ok(())
     } else {
@@ -480,6 +567,52 @@ pub mod tests {
     pub fn synthetic_main(cfg: &MuseGlimmerConfig, bits_twice: u8) -> ShardRows {
         let r = main_recipe(cfg);
         lay_out(64, &r.plain, &r.groups, bits_twice)
+    }
+
+    /// A synthetic main shard with the text recipe plus the 809 BF16 vision tensors (laid out after the text plain tensors,
+    /// every vision tensor on a 64-byte boundary, as the staged shard is).
+    pub fn synthetic_vision_main(cfg: &MuseGlimmerConfig, bits_twice: u8) -> ShardRows {
+        let r = main_recipe(cfg);
+        let mut plain = r.plain.clone();
+        plain.extend(vision_recipe());
+        let mut rows: Vec<(String, String, Vec<usize>, u64)> = Vec::new();
+        let mut plain_sorted: Vec<&Plain> = plain.iter().collect();
+        plain_sorted.sort_by_key(|p| p.name != EMBED_WEIGHT);
+        for p in &plain_sorted[..r.plain.len()] {
+            let numel: u64 = p.shape.iter().map(|&d| d as u64).product();
+            rows.push((p.name.clone(), p.dtype.to_string(), p.shape.clone(), numel * 2));
+        }
+        let mut off = rows.iter().map(|x| x.3).sum::<u64>();
+        for p in &r.groups {
+            let trellis = 2 * (p.k / 16) as u64 * (p.n / 16) as u64 * 8 * bits_twice as u64;
+            for (name, dtype, shape, bytes) in [
+                (format!("{}.trellis", p.name), "I16".to_string(), vec![p.k / 16, p.n / 16, 8 * bits_twice as usize], trellis),
+                (format!("{}.mul1", p.name), "I32".into(), vec![], 4),
+                (format!("{}.suh", p.name), "F16".into(), vec![p.k], 2 * p.k as u64),
+                (format!("{}.svh", p.name), "F16".into(), vec![p.n], 2 * p.n as u64),
+            ] {
+                rows.push((name, dtype, shape, bytes));
+                off += bytes;
+            }
+        }
+        let _ = off;
+        for p in &plain_sorted[r.plain.len()..] {
+            let numel: u64 = p.shape.iter().map(|&d| d as u64).product();
+            rows.push((p.name.clone(), p.dtype.to_string(), p.shape.clone(), numel * 2));
+        }
+        let mut off = 0u64;
+        let tensors = rows
+            .into_iter()
+            .map(|(name, dtype, shape, bytes)| {
+                let align = if name.starts_with(VISION_PREFIX) { TENSOR_ALIGN } else { 1 };
+                let pad = (align - (off % align)) % align;
+                off += pad;
+                let t = TensorRow { name, dtype, shape, begin: off, end: off + bytes };
+                off += bytes;
+                t
+            })
+            .collect();
+        ShardRows { file: SINGLE_SHARD.into(), data_start: 64, tensors }
     }
 
     /// Split a single-shard pack into two shards, the second starting at the tensor named `first_of_b`. Each shard keeps its own

@@ -16,10 +16,13 @@ use super::backend::{prefix_snapshot_bytes, MuseGlimmerBackend, PREFIX_CAP_TOKEN
 use super::config::MuseGlimmerConfig;
 use super::dflash2;
 use super::inventory;
-use super::memory::{memory_profile, ACTIVATION_RESERVE, DRAFTER_STATE_BYTES_PER_SLOT, PREFIX_SNAPSHOT_CAP_TOKENS};
+use super::memory::{memory_profile_for_pack, ACTIVATION_RESERVE, DRAFTER_STATE_BYTES_PER_SLOT, PREFIX_SNAPSHOT_CAP_TOKENS};
 use super::model::MuseGlimmerModel;
+use super::vision::{self, MuseGlimmerVisionTower, MuseGlimmerVisionWeights};
+use super::vision_serve::{FeatureBudget, MuseGlimmerEncoder};
 use super::weights::MuseGlimmerWeights;
 use crate::error::ModelError;
+use crate::memory::VisionOptions;
 use crate::serve::{PrefixCacheOption, ServeOptions};
 use gb_cuda::muse_glimmer::PAGE_TOKENS;
 use gb_engine::{boot, BudgetPolicy, Drafter, Engine, EngineConfig, NoDrafts};
@@ -572,6 +575,38 @@ pub fn build_engine(o: &ServeOptions) -> Result<Engine<MuseGlimmerBackend>, Mode
     let mut weight_bytes = weights.bytes as u64;
     let head_bits = weights.lm_head.bits;
 
+    // The vision tower (when the pack carries its 809 BF16 tensors and the server asked for images): load it beside the
+    // target weights and allocate its scratch, so the memory model, the KV-mode choice and the prefix arena all plan with
+    // the tower's 3.58 GiB + scratch already spent. `--no-vision` or a text-only pack loads nothing.
+    let mut vision_tower: Option<MuseGlimmerVisionTower> = None;
+    let mut vision_tokens = 0usize;
+    if o.vision.is_some() && cfg.vision.is_some() && inventory::pack_has_vision(&shards) {
+        let vcfg = cfg.vision.as_ref().expect("checked");
+        let cap = vision::image_token_cap(&cfg, o.max_image_tokens);
+        let max_patches = cap * vision::PATCHES_PER_TOKEN;
+        let t0 = std::time::Instant::now();
+        let vw = MuseGlimmerVisionWeights::load(&pack, vcfg, |done, total| {
+            if done == total || done % 10 == 0 {
+                eprintln!("rexl3 event=weight_load family=muse_glimmer_vision components={done}/{total}");
+            }
+        })?;
+        let weights_gib = vw.bytes as f64 / (1u64 << 30) as f64;
+        let scratch_gib = vision::scratch_bytes(max_patches) as f64 / (1u64 << 30) as f64;
+        let tower = MuseGlimmerVisionTower::new(vw, vcfg, max_patches)?;
+        weight_bytes = weight_bytes.saturating_add(tower.weights.bytes as u64).saturating_add(vision::scratch_bytes(max_patches));
+        vision_tokens = cap;
+        boot::fact("vision_tower", "vision_muse_glimmer".to_string());
+        boot::fact("vision_max_tokens", cap.to_string());
+        eprintln!(
+            "rexl3 event=muse_vision_loaded weights_gib={:.2} scratch_gib={:.2} max_tokens={} ms={:.1}",
+            weights_gib,
+            scratch_gib,
+            cap,
+            t0.elapsed().as_secs_f64() * 1e3
+        );
+        vision_tower = Some(tower);
+    }
+
     // The DFlash-2 draft loads beside the target weights, before the plan (which reads what memory is left after it).
     let loaded_draft = match (&draft_pack, &draft_dir) {
         (Some(p), Some(d)) => {
@@ -844,12 +879,20 @@ pub fn build_engine(o: &ServeOptions) -> Result<Engine<MuseGlimmerBackend>, Mode
     let has_draft = model.has_dflash();
     let mut backend = MuseGlimmerBackend::new(model, prefill_chunk);
 
+    let vision_mem_opts = vision_tower.as_ref().map(|_| VisionOptions {
+        max_image_tokens: vision_tokens,
+        max_images_per_request: VisionOptions::SERVER_DEFAULT.max_images_per_request,
+    });
+    // Feature-buffer budget of the images in flight (zero without the tower): held back from the prefix arena and counted
+    // in the admission, so the cache can never starve image features.
+    let features_reserve =
+        vision_mem_opts.map(|v| v.concurrent_images(slots) * vision::feature_bytes(v.max_image_tokens)).unwrap_or(0);
     // The prefix arena is sized from what this boot has left once the weights, the draft, the state and the scratch are
     // allocated, less any auto-Q4-draft-head reserve so the arena cannot starve the draft `lm_head` on a 24 GB GPU.
     let (cuda_free2, _) = gb_cuda::rt::mem_info().map_err(ModelError::Cuda)?;
     let host2 = crate::hostmem::MemInfo::read();
     let free = Some(crate::hostmem::planning_free_on(cuda_free2 as u64, host2.as_ref(), integrated))
-        .map(|f| f.saturating_sub(floor_bytes).saturating_sub(reserve));
+        .map(|f| f.saturating_sub(floor_bytes).saturating_sub(reserve).saturating_sub(features_reserve));
     let prefix = prefix_shape(prefix_request(o), &cfg, kv_mode, has_draft, max_ctx, free, PREFIX_MARGIN_BYTES)?;
     let arena_bytes = prefix.map_or(0, |(_, _, b)| b as u64);
     if let Some((snap_slots, cap, bytes)) = prefix {
@@ -902,13 +945,14 @@ pub fn build_engine(o: &ServeOptions) -> Result<Engine<MuseGlimmerBackend>, Mode
         prefill_rows: prefill_chunk,
         max_context: max_ctx,
         mtp: has_draft,
-        vision: None,
+        vision: vision_mem_opts,
         trees: false,
     };
-    let profile = memory_profile(&cfg, kv_dtype, &mem_opts).map_err(|e| ModelError::Config(e.to_string()))?;
+    let profile = memory_profile_for_pack(&cfg, kv_dtype, &mem_opts, ACTIVATION_RESERVE, vision_tower.is_some())
+        .map_err(|e| ModelError::Config(e.to_string()))?;
     let mm = ModelMemory::from_profile(&profile, weight_bytes, scratch_bytes);
     let draft_slots_bytes = if has_draft { slots as u64 * DRAFTER_STATE_BYTES_PER_SLOT } else { 0 };
-    let extra = arena_bytes.saturating_add(draft_slots_bytes);
+    let extra = arena_bytes.saturating_add(draft_slots_bytes).saturating_add(features_reserve);
     let allocatable =
         weight_bytes.saturating_add(state_bytes).saturating_add(scratch_bytes).saturating_add(extra).saturating_add(floor_bytes);
     let admission = Admission::new(allocatable, floor_bytes, mm, slots)
@@ -980,6 +1024,15 @@ pub fn build_engine(o: &ServeOptions) -> Result<Engine<MuseGlimmerBackend>, Mode
     );
     boot::fact("activation_reserve_bytes", ACTIVATION_RESERVE.to_string());
     boot::fact("prefix_cache_cap_tokens", PREFIX_SNAPSHOT_CAP_TOKENS.to_string());
+
+    // The tower becomes the server's image encoder only now that the engine is allocated: a request with an image cannot
+    // arrive before `build_engine` returns.
+    if let (Some(slot), Some(tower)) = (&o.vision, vision_tower) {
+        let pp_id = super::image_preprocessor(dir, o)?.map(|p| p.id()).unwrap_or_default();
+        let enc = MuseGlimmerEncoder::new(tower, FeatureBudget::new(features_reserve), &pp_id)?;
+        let _ = slot.set(std::sync::Arc::new(crate::serve::VisionService::new(Box::new(enc), vision_tokens)));
+        boot::fact("vision_encoder", "muse_glimmer".to_string());
+    }
 
     Ok(if prefix.is_some() { engine.with_prefix_cache(crate::serve::prefix_config_from_env_with(CUT_POLICY)?) } else { engine })
 }

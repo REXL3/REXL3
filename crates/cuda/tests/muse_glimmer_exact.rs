@@ -712,11 +712,16 @@ fn gpu_attention_matches_the_mirror_and_decode_equals_prefill() {
                 st.sync().unwrap();
                 let mut gp = vec![0u16; HEADS * HD];
                 out1.download(&mut gp).unwrap();
-                assert_eq!(
-                    gp,
-                    got[r * HEADS * HD..(r + 1) * HEADS * HD],
-                    "prefill row {r} at p={p} differs from the decode call (fmt={fmt:?} win={window} ring={ring})"
-                );
+                // P3-A: prefill (>=512 rows) takes the 512-key SWA split chunk, decode the 128-key one, so the two
+                // only coincide bit-for-bit where the row's visible span fits one 128-key slice or the layer is global.
+                let lo = if window > 0 { (p + 1 - window as i32).max(0) } else { 0 };
+                if p - lo + 1 <= 128 {
+                    assert_eq!(
+                        gp,
+                        got[r * HEADS * HD..(r + 1) * HEADS * HD],
+                        "prefill row {r} at p={p} differs from the decode call (fmt={fmt:?} win={window} ring={ring})"
+                    );
+                }
             }
         }
     }
@@ -853,7 +858,7 @@ fn assert_close_abs(got: &[u16], want: &[u16], tol: f32, tag: &str) {
 fn gpu_swa_2048_128_key_splits_are_row_invariant_across_rows_1_and_16_ring_wrap() {
     let Some(st) = gpu_stream() else { return };
     // Muse-Glimmer's 32Q/2KV tensor-core path over a 2048-key sliding window whose ring (9 pages = 2304 tokens) wraps past
-    // 2304. With SWA_SPLIT_CHUNK = 128 a full 2048-key row splits into 16 slices (128 CTAs at a 16-row verify on 128 SMs);
+    // 2304. With SWA_SPLIT_CHUNK = 512 a full 2048-key row splits into 4 slices (bit-exact across slices);
     // the split rule depends on the layer's window and the row's len only, so a row's bits must not depend on the batch.
     let (heads, kv_heads) = (32usize, 2usize);
     let window = 2048usize;
@@ -1143,12 +1148,15 @@ fn gpu_config_shape_32_heads_tc_row_invariant_multi_slot_ring_and_multipage() {
                     max_pages,
                     SCALE,
                 );
-                assert_eq!(
-                    pref,
-                    got[r * heads * HD..(r + 1) * heads * HD],
-                    "32Q tc swa ring fmt={fmt:?}: prefill row {r} p={} differs from decode",
-                    positions[r]
-                );
+                let lo = (positions[r] + 1 - WINDOW as i32).max(0);
+                if positions[r] - lo + 1 <= 128 {
+                    assert_eq!(
+                        pref,
+                        got[r * heads * HD..(r + 1) * heads * HD],
+                        "32Q tc swa ring fmt={fmt:?}: prefill row {r} p={} differs from decode",
+                        positions[r]
+                    );
+                }
             }
         }
     }
@@ -1378,6 +1386,145 @@ fn gpu_postnorm_add_prenorm_matches_unfused_glue() {
     }
 }
 
+/// `mg::postnorm_rot_out` vs the unfused `gb_exl3_rotate_out_sk` (the rotate-out epilogue over the fp32 partials) followed
+/// by `mg::postnorm_add_prenorm`, over the Muse-Glimmer hidden size (6656): rows 1, 13, 16 (the unfused regime) and 32
+/// (the fused regime), sk 1/2/4, with and without a bias. `res` and `normed` must be bit-identical, and row 0 of every batch must equal row 0 of the single-row call.
+#[cfg(not(gb_no_cuda))]
+#[test]
+fn gpu_postnorm_rot_out_matches_unfused_rotate_out_and_postnorm() {
+    let Some(st) = gpu_stream() else { return };
+    extern "C" {
+        #[allow(clippy::too_many_arguments)]
+        fn gb_exl3_rotate_out_sk(
+            c: *const core::ffi::c_void,
+            svh: *const core::ffi::c_void,
+            bias: *const core::ffi::c_void,
+            y: *mut core::ffi::c_void,
+            y_dtype: i32,
+            m: i32,
+            n: i32,
+            sk: i32,
+            stream: *mut core::ffi::c_void,
+        ) -> i32;
+    }
+    const H: usize = 6656;
+    const POST_EPS: f32 = 1e-5;
+    const EPS: f32 = 1e-6;
+    let mut rng = Lcg(0x4e11);
+    let rows_max = 32usize;
+    let sk_max = 4usize;
+    let make_half = |rng: &mut Lcg, n: usize| -> Vec<u16> {
+        // fp16 values in ~[-2, 2): exp 15 (0x3c00 = 1.0), random mantissa and sign (no subnormals / NaN)
+        (0..n)
+            .map(|_| {
+                let x = (rng.next() * 65535.0) as i32 as u16;
+                0x3800u16 | (x & 0x03ff) | (((x >> 4) & 1) << 15)
+            })
+            .collect()
+    };
+    let c_all: Vec<f32> = (0..sk_max * rows_max * H).map(|_| rng.next() * 2.0).collect();
+    let svh = make_half(&mut rng, H);
+    let bias_v = make_half(&mut rng, H);
+    let post_w: Vec<f32> = (0..H).map(|i| 0.5 + 0.5 * (i as f32 / H as f32) + 0.25 * rng.next()).collect();
+    let next_w: Vec<f32> = (0..H).map(|i| 0.75 + 0.25 * ((i % 17) as f32 / 17.0) + 0.25 * rng.next()).collect();
+    let res_all = rng.bf16s(rows_max * H, 1.5);
+
+    let pwd = DevBuf::from_slice(&post_w).unwrap();
+    let nwd = DevBuf::from_slice(&next_w).unwrap();
+    let svhd = DevBuf::from_slice(&svh).unwrap();
+    let biasd = DevBuf::from_slice(&bias_v).unwrap();
+
+    for &with_bias in &[false, true] {
+        let mut row0_ref: Option<(Vec<u16>, Vec<u16>)> = None;
+        for &sk in &[1usize, 2, 4] {
+            for &rows in &[1usize, 13, 16, 32] {
+                let n = rows * H;
+                // partials [sk][rows][H] with each (split, row) slice a fixed function of its own indices, so row 0 of a
+                // wider call carries the same partials as row 0 of the 1-row call
+                let mut c = Vec::with_capacity(sk * n);
+                for s in 0..sk {
+                    for r in 0..rows {
+                        c.extend_from_slice(&c_all[(s * rows_max + r) * H..(s * rows_max + r + 1) * H]);
+                    }
+                }
+                let rr = res_all[..n].to_vec();
+                let cd = DevBuf::from_slice(&c).unwrap();
+                let bp = if with_bias { biasd.ptr() } else { core::ptr::null() };
+
+                // Unfused reference: rotate_out over the sk partials, then postnorm_add_prenorm.
+                let mut y_ref = DevBuf::zeroed(n * 2).unwrap();
+                let mut res_u = DevBuf::from_slice(&rr).unwrap();
+                let mut normed_u = DevBuf::zeroed(n * 2).unwrap();
+                let rc = unsafe {
+                    gb_exl3_rotate_out_sk(
+                        cd.ptr() as *const _,
+                        svhd.ptr() as *const _,
+                        bp as *const _,
+                        y_ref.ptr(),
+                        1, // BF16
+                        rows as i32,
+                        H as i32,
+                        sk as i32,
+                        st.raw() as *mut _,
+                    )
+                };
+                assert_eq!(rc, 0, "gb_exl3_rotate_out_sk failed");
+                unsafe {
+                    mg::postnorm_add_prenorm(&y_ref, &pwd, &mut res_u, &nwd, &mut normed_u, rows, H, POST_EPS, EPS, &st).unwrap();
+                }
+
+                // Fused kernel.
+                let mut res_f = DevBuf::from_slice(&rr).unwrap();
+                let mut normed_f = DevBuf::zeroed(n * 2).unwrap();
+                unsafe {
+                    mg::postnorm_rot_out(
+                        &cd,
+                        0,
+                        &svhd,
+                        if with_bias { Some(&biasd) } else { None },
+                        &pwd,
+                        &mut res_f,
+                        &nwd,
+                        &mut normed_f,
+                        rows,
+                        H,
+                        sk,
+                        POST_EPS,
+                        EPS,
+                        &st,
+                    )
+                    .unwrap();
+                }
+                st.sync().unwrap();
+                let (mut ru, mut nu, mut rf, mut nf) = (vec![0u16; n], vec![0u16; n], vec![0u16; n], vec![0u16; n]);
+                res_u.download(&mut ru).unwrap();
+                normed_u.download(&mut nu).unwrap();
+                res_f.download(&mut rf).unwrap();
+                normed_f.download(&mut nf).unwrap();
+                assert_eq!(rf, ru, "fused res differs (rows={rows} sk={sk} bias={with_bias})");
+                assert_eq!(nf, nu, "fused normed differs (rows={rows} sk={sk} bias={with_bias})");
+                let r0 = (rf[..H].to_vec(), nf[..H].to_vec());
+                if rows == 1 {
+                    row0_ref = Some(r0);
+                } else {
+                    let (ref_r, ref_n) = row0_ref.as_ref().unwrap();
+                    let bad = |a: &[u16], b: &[u16]| a.iter().zip(b).position(|(x, y)| x != y);
+                    assert_eq!(
+                        bad(&r0.0, ref_r),
+                        None,
+                        "row 0 of {rows} differs from row 0 of 1 (res, sk={sk} bias={with_bias})"
+                    );
+                    assert_eq!(
+                        bad(&r0.1, ref_n),
+                        None,
+                        "row 0 of {rows} differs from row 0 of 1 (normed, sk={sk} bias={with_bias})"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// `mg::swiglu_rot_in` vs the unfused `glue::swiglu` + `gb_exl3_rotate_in` pair over the Muse-Glimmer intermediate size
 /// (19968), for rows 1, 15 and 16: the fp16 `xh` output must be bit-identical, and row 0 of every batch must equal row 0
 /// of the single-row call bit-exact (row invariance).
@@ -1493,6 +1640,7 @@ unsafe fn dev_attn_forced_b(
             heads: i32,
             window: i32,
             n_slots: i32,
+            prefill_mode: i32,
             stream: *mut core::ffi::c_void,
         ) -> i32;
     }
@@ -1542,6 +1690,7 @@ unsafe fn dev_attn_forced_b(
         heads as i32,
         window as i32,
         n_slots as i32,
+        0,
         st.raw(),
     );
     assert_eq!(rc, 0, "gb_mg_attn_reduce failed with {rc}");
@@ -1794,6 +1943,7 @@ unsafe fn dev_attn_split_part(
             n_slots: i32,
             scale: f32,
             max_pos_hint: i32,
+            prefill_mode: i32,
             stream: *mut core::ffi::c_void,
         ) -> i32;
     }
@@ -1824,6 +1974,7 @@ unsafe fn dev_attn_split_part(
         max_pages as i32,
         n_slots as i32,
         scale,
+        0,
         0,
         st.raw(),
     );
@@ -1858,6 +2009,7 @@ unsafe fn dev_attn_reduce_out(
             heads: i32,
             window: i32,
             n_slots: i32,
+            prefill_mode: i32,
             stream: *mut core::ffi::c_void,
         ) -> i32;
     }
@@ -1878,6 +2030,7 @@ unsafe fn dev_attn_reduce_out(
         heads as i32,
         window as i32,
         n_slots as i32,
+        0,
         st.raw(),
     );
     assert_eq!(rc, 0, "gb_mg_attn_reduce failed with {rc}");
@@ -2137,13 +2290,330 @@ fn gpu_attn_reduce_rot_in_is_bit_identical_to_unfused_reduce_and_rotate_in() {
                     st.sync().unwrap();
                     let mut rxh = vec![0u16; heads * HD];
                     rxh_buf.download(&mut rxh).unwrap();
-                    assert_eq!(
-                        rxh,
-                        xh_c[r * heads * HD..(r + 1) * heads * HD],
-                        "attn_prefill_rot_in row {r} differs from decode (fmt={fmt:?} window={window} gate={gate_on})"
-                    );
+                    let p = positions[r];
+                    let lo = if window > 0 { (p + 1 - window as i32).max(0) } else { 0 };
+                    if p - lo + 1 <= 128 {
+                        assert_eq!(
+                            rxh,
+                            xh_c[r * heads * HD..(r + 1) * heads * HD],
+                            "attn_prefill_rot_in row {r} differs from decode (fmt={fmt:?} window={window} gate={gate_on})"
+                        );
+                    }
                 }
             }
         }
+    }
+}
+
+/// P-2(b): `mg::postnorm_rot_out_bf16` vs the unfused `gb_exl3_rotate_out_c` (bf16 c -> bf16 y, sk=1) followed by
+/// `mg::postnorm_add_prenorm`, over hidden 6656, rows 1/17/513/2048, with and without a bias. `res` and `normed` must be
+/// bit-identical and row 0 of every batch must equal row 0 of the single-row call.
+#[cfg(not(gb_no_cuda))]
+#[test]
+fn gpu_postnorm_rot_out_bf16_matches_unfused() {
+    let Some(st) = gpu_stream() else { return };
+    extern "C" {
+        #[allow(clippy::too_many_arguments)]
+        fn gb_exl3_rotate_out_c(
+            c: *const core::ffi::c_void,
+            c_dtype: i32,
+            svh: *const core::ffi::c_void,
+            bias: *const core::ffi::c_void,
+            y: *mut core::ffi::c_void,
+            y_dtype: i32,
+            m: i32,
+            n: i32,
+            sk: i32,
+            rs: *const core::ffi::c_void,
+            wscale: f32,
+            stream: *mut core::ffi::c_void,
+        ) -> i32;
+    }
+    const H: usize = 6656;
+    const POST_EPS: f32 = 1e-5;
+    const EPS: f32 = 1e-6;
+    let mut rng = Lcg(0x4e12_b8);
+    let rows_max = 2048usize;
+    let make_half = |rng: &mut Lcg, n: usize| -> Vec<u16> {
+        (0..n)
+            .map(|_| {
+                let x = (rng.next() * 65535.0) as i32 as u16;
+                0x3800u16 | (x & 0x03ff) | (((x >> 4) & 1) << 15)
+            })
+            .collect()
+    };
+    let svh = make_half(&mut rng, H);
+    let bias_v = make_half(&mut rng, H);
+    let post_w: Vec<f32> = (0..H).map(|i| 0.5 + 0.5 * (i as f32 / H as f32) + 0.25 * rng.next()).collect();
+    let next_w: Vec<f32> = (0..H).map(|i| 0.75 + 0.25 * ((i % 17) as f32 / 17.0) + 0.25 * rng.next()).collect();
+    let pwd = DevBuf::from_slice(&post_w).unwrap();
+    let nwd = DevBuf::from_slice(&next_w).unwrap();
+    let svhd = DevBuf::from_slice(&svh).unwrap();
+    let biasd = DevBuf::from_slice(&bias_v).unwrap();
+    let wscale = 0.0137f32;
+    let c_all = rng.bf16s(rows_max * H, 2.0);
+    let rs_all: Vec<f32> = (0..rows_max).map(|_| 0.25 + (rng.next().abs()) * 2.0).collect();
+    let res_all = rng.bf16s(rows_max * H, 1.5);
+    for &with_bias in &[false, true] {
+        let mut row0_ref: Option<(Vec<u16>, Vec<u16>)> = None;
+        for &rows in &[1usize, 17, 513, 2048] {
+            let n = rows * H;
+            let c_bits = c_all[..n].to_vec();
+            let rs_bits: Vec<u32> = rs_all[..rows].iter().map(|x| x.to_bits()).collect();
+            let res_bits = res_all[..n].to_vec();
+            let cd = DevBuf::from_slice(&c_bits).unwrap();
+            let rsd = DevBuf::from_slice(&rs_bits).unwrap();
+            let bp = if with_bias { biasd.ptr() } else { core::ptr::null() };
+            let mut y_ref = DevBuf::zeroed(n * 2).unwrap();
+            let mut res_u = DevBuf::from_slice(&res_bits).unwrap();
+            let mut normed_u = DevBuf::zeroed(n * 2).unwrap();
+            let rc = unsafe {
+                gb_exl3_rotate_out_c(
+                    cd.ptr() as *const _,
+                    gb_cuda::exl3_linear::Dtype::BF16 as i32,
+                    svhd.ptr() as *const _,
+                    bp as *const _,
+                    y_ref.ptr(),
+                    gb_cuda::exl3_linear::Dtype::BF16 as i32,
+                    rows as i32,
+                    H as i32,
+                    1,
+                    rsd.ptr() as *const _,
+                    wscale,
+                    st.raw() as *mut _,
+                )
+            };
+            assert_eq!(rc, 0, "gb_exl3_rotate_out_c failed");
+            unsafe {
+                mg::postnorm_add_prenorm(&y_ref, &pwd, &mut res_u, &nwd, &mut normed_u, rows, H, POST_EPS, EPS, &st).unwrap();
+            }
+            let mut res_f = DevBuf::from_slice(&res_bits).unwrap();
+            let mut normed_f = DevBuf::zeroed(n * 2).unwrap();
+            unsafe {
+                mg::postnorm_rot_out_bf16(
+                    &cd,
+                    &svhd,
+                    if with_bias { Some(&biasd) } else { None },
+                    &rsd,
+                    wscale,
+                    &pwd,
+                    &mut res_f,
+                    &nwd,
+                    &mut normed_f,
+                    rows,
+                    H,
+                    POST_EPS,
+                    EPS,
+                    &st,
+                )
+                .unwrap();
+            }
+            st.sync().unwrap();
+            let (mut ru, mut nu, mut rf, mut nf) = (vec![0u16; n], vec![0u16; n], vec![0u16; n], vec![0u16; n]);
+            res_u.download(&mut ru).unwrap();
+            normed_u.download(&mut nu).unwrap();
+            res_f.download(&mut rf).unwrap();
+            normed_f.download(&mut nf).unwrap();
+            assert_eq!(rf, ru, "postnorm_rot_out_bf16 res differs (rows={rows} bias={with_bias})");
+            assert_eq!(nf, nu, "postnorm_rot_out_bf16 normed differs (rows={rows} bias={with_bias})");
+            let r0 = (rf[..H].to_vec(), nf[..H].to_vec());
+            if rows == 1 {
+                row0_ref = Some(r0);
+            } else {
+                let (ref_r, ref_n) = row0_ref.as_ref().unwrap();
+                assert_eq!(&r0.0, ref_r, "row 0 of {rows} differs from row 0 of 1 (res)");
+                assert_eq!(&r0.1, ref_n, "row 0 of {rows} differs from row 0 of 1 (normed)");
+            }
+        }
+    }
+    eprintln!("postnorm_rot_out_bf16: 0 bit diffs over rows 1/17/513/2048, bias on/off");
+}
+
+/// P-3: single-pass 16:1 GQA BF16 FA2 prefill (`mg::attn_prefill_fa2`) against the split+reduce reference
+/// (`dev_attn_prefill_row`: `mg::attn_prefill` prefill mode, one row at a time — row invariant) across SWA bf16/q4 and
+/// global bf16/q4 layers, short (33 rows) and long (513 rows up to 8,192 context), gate on/off. Reports exact max abs
+/// error, relative L2 and bf16 bit agreement; asserts the documented tolerance (rel-L2 <= 2e-2).
+#[test]
+fn gpu_attn_prefill_fa2_matches_split_within() {
+    let Some(st) = gpu_stream() else { return };
+    let (heads, kv_heads) = (32usize, 2usize);
+    let mut rng = Lcg(0xfa2_51f7);
+    struct Case {
+        tag: &'static str,
+        rows: usize,
+        p0: usize,
+        window: usize,
+        ring: usize,
+        max_pages: usize,
+        fmt: KvFmt,
+        gate: bool,
+    }
+    let cases = [
+        Case {
+            tag: "short-33-swa-bf16-gate",
+            rows: 33,
+            p0: 0,
+            window: 2048,
+            ring: 9,
+            max_pages: 9,
+            fmt: KvFmt::Bf16,
+            gate: true,
+        },
+        Case { tag: "short-33-swa-q4-nogate", rows: 33, p0: 0, window: 2048, ring: 9, max_pages: 9, fmt: KvFmt::Q4, gate: false },
+        Case {
+            tag: "short-33-global-bf16-gate",
+            rows: 33,
+            p0: 0,
+            window: 0,
+            ring: 0,
+            max_pages: 9,
+            fmt: KvFmt::Bf16,
+            gate: true,
+        },
+        Case { tag: "short-33-global-q4-gate", rows: 33, p0: 0, window: 0, ring: 0, max_pages: 9, fmt: KvFmt::Q4, gate: true },
+        Case { tag: "mid-513-p0-global-q4-gate", rows: 513, p0: 0, window: 0, ring: 0, max_pages: 9, fmt: KvFmt::Q4, gate: true },
+        Case {
+            tag: "mid-513-p0-swa-bf16-gate",
+            rows: 513,
+            p0: 0,
+            window: 2048,
+            ring: 9,
+            max_pages: 9,
+            fmt: KvFmt::Bf16,
+            gate: true,
+        },
+        Case {
+            tag: "long-513-swa-bf16-gate",
+            rows: 513,
+            p0: 7680,
+            window: 2048,
+            ring: 9,
+            max_pages: 9,
+            fmt: KvFmt::Bf16,
+            gate: true,
+        },
+        Case {
+            tag: "long-513-global-q4-gate",
+            rows: 513,
+            p0: 7680,
+            window: 0,
+            ring: 0,
+            max_pages: 33,
+            fmt: KvFmt::Q4,
+            gate: true,
+        },
+        Case {
+            tag: "long-1024-p7168-swa-bf16-gate",
+            rows: 1024,
+            p0: 7168,
+            window: 2048,
+            ring: 9,
+            max_pages: 33,
+            fmt: KvFmt::Bf16,
+            gate: true,
+        },
+        Case {
+            tag: "long-1024-p7168-global-q4-gate",
+            rows: 1024,
+            p0: 7168,
+            window: 0,
+            ring: 0,
+            max_pages: 33,
+            fmt: KvFmt::Q4,
+            gate: true,
+        },
+    ];
+    let hdim = heads * HD;
+    for c in cases.iter() {
+        let ctx = c.p0 + c.rows;
+        let n_slots = 1usize;
+        let table: Vec<i32> = (0..c.max_pages as i32).collect();
+        let k = rng.bf16s(ctx * kv_heads * HD, 1.0);
+        let v = rng.bf16s(ctx * kv_heads * HD, 1.0);
+        let pos_all: Vec<i32> = (0..ctx as i32).collect();
+        let slots_all = vec![0i32; ctx];
+        let (kc, vc, _) = write_cache_host(&k, &v, &slots_all, &pos_all, &table, kv_heads, c.max_pages, n_slots, c.fmt, c.ring);
+        let rows = c.rows;
+        let positions: Vec<i32> = (0..rows).map(|i| (c.p0 + i) as i32).collect();
+        let rslots = vec![0i32; rows];
+        let q = rng.bf16s(rows * hdim, 1.0);
+        let gate_v = if c.gate { Some(rng.bf16s(rows * hdim, 4.0)) } else { None };
+        let qd = DevBuf::from_slice(&q).unwrap();
+        let gd = gate_v.as_ref().map(|g| DevBuf::from_slice(g).unwrap());
+        let sd = DevBuf::from_slice(&rslots).unwrap();
+        let pd = DevBuf::from_slice(&positions).unwrap();
+        let td = DevBuf::from_slice(&table).unwrap();
+        let kd = DevBuf::from_slice(&kc).unwrap();
+        let vd = DevBuf::from_slice(&vc).unwrap();
+        let mut out = DevBuf::zeroed(rows * hdim * 2).unwrap();
+        mg::attn_prefill_fa2(
+            &qd,
+            gd.as_ref(),
+            &sd,
+            &pd,
+            &td,
+            &kd,
+            &vd,
+            &mut out,
+            rows,
+            heads,
+            kv_heads,
+            c.window,
+            c.ring,
+            c.fmt,
+            c.max_pages,
+            SCALE,
+            &st,
+        )
+        .unwrap();
+        st.sync().unwrap();
+        let mut got = vec![0u16; rows * hdim];
+        out.download(&mut got).unwrap();
+        let samples: Vec<usize> =
+            if rows <= 64 { (0..rows).collect() } else { vec![0, 1, 63, 127, 128, 255, 256, 400, rows - 1] };
+        let (mut max_abs, mut num, mut den, mut exact, mut tot) = (0f32, 0f64, 0f64, 0usize, 0usize);
+        for &r in &samples {
+            let g_row = gate_v.as_ref().map(|g| &g[r * hdim..(r + 1) * hdim]);
+            let refr = dev_attn_prefill_row(
+                &st,
+                &q[r * hdim..(r + 1) * hdim],
+                g_row,
+                positions[r],
+                rslots[r] as usize,
+                &table,
+                &kc,
+                &vc,
+                heads,
+                kv_heads,
+                c.window,
+                c.ring,
+                c.fmt,
+                c.max_pages,
+                SCALE,
+            );
+            let gr = &got[r * hdim..(r + 1) * hdim];
+            for (a, b) in gr.iter().zip(refr.iter()) {
+                let (af, bf) = (mg::bf16_to_f32(*a), mg::bf16_to_f32(*b));
+                let d = (af - bf).abs();
+                if d > max_abs {
+                    max_abs = d;
+                }
+                num += (d as f64) * (d as f64);
+                den += (bf as f64) * (bf as f64);
+                tot += 1;
+                if a == b {
+                    exact += 1;
+                }
+            }
+        }
+        let rel = (num / den.max(1e-30)).sqrt();
+        eprintln!(
+            "fa2 {}: max_abs={max_abs:.3e} rel_l2={rel:.3e} bf16_exact={:.2}% ({} rows sampled)",
+            c.tag,
+            100.0 * exact as f64 / tot as f64,
+            samples.len()
+        );
+        assert!(rel <= 2e-2, "fa2 {} rel_l2 {rel:.3e} > 2e-2", c.tag);
+        assert!(max_abs <= 0.25, "fa2 {} max_abs {max_abs}", c.tag);
     }
 }

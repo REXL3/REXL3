@@ -281,7 +281,7 @@ fn the_memory_planner_holds_the_4090_q4_and_the_gb10_bf16_working_points() {
     assert_eq!(kv_bytes_per_token(&c, KvDtype::Q4), 3_536);
     assert_eq!(kv_bytes_per_token(&c, KvDtype::Q4) * 262_144, 926_941_184);
     assert_eq!(swa_passes(&c), 39);
-    assert_eq!(swa_ring_bytes_per_slot(&c), 92_012_544, "87.75 MiB a slot, BF16 whatever the paged dtype");
+    assert_eq!(swa_ring_bytes_per_slot(&c), 122_683_392, "117 MiB a slot, BF16 whatever the paged dtype");
 
     // ---- 24 GB RTX 4090: Q4 KV, 262,144-token context, DFlash-2 attached
     let p4090 = AllocPlan::new(&c, 1, 262_144, gb_model::families::muse_glimmer::alloc::KvMode::Q4, MAX_ROWS);
@@ -303,7 +303,7 @@ fn the_memory_planner_holds_the_4090_q4_and_the_gb10_bf16_working_points() {
     // ---- 121 GB GB10: BF16 KV, 262,144-token context, DFlash-2 attached, two window-sized prefix snapshots
     let snap = prefix_snapshot_bytes(&c, gb_model::families::muse_glimmer::alloc::KvMode::Bf16, 262_144, true);
     assert_eq!(snap, 13 * 2 * 1024 * 131_072 + 39 * 2 * SWA_RING_PAGES as u64 * 131_072 + 52_428_800);
-    assert_eq!(snap, 3_489_660_928 + 92_012_544 + 52_428_800);
+    assert_eq!(snap, 3_489_660_928 + 122_683_392 + 52_428_800);
     let res_gb10 =
         plan_residency_bytes(&c, 1, 262_144, gb_model::families::muse_glimmer::alloc::KvMode::Bf16, MAX_ROWS, true, 2 * snap);
     assert!(res_gb10 < 121 * GIB, "GB10 BF16 262K + DFlash-2 + 2 snapshots residency is {res_gb10} bytes");

@@ -4,8 +4,8 @@
 //! * **KV per token**, over the 13 global NoPE attention layers (`L % 4 == 3`): K and V of `2 kv heads x 128` values a layer.
 //!   BF16 ([`KvDtype::Bf16`]): `13 * 2 * 512 = 13,312 B` a token (3.25 GiB at 262,144 tokens). Q4 ([`KvDtype::Q4`]):
 //!   `13 * 2 * 136 = 3,536 B` a token (**0.86 GiB at 262,144 tokens**, the 24 GB RTX 4090 `262K` working point).
-//! * **Sliding-window rings** (the other 39 layers, `w = 2048`): BF16 K and V of `SWA_RING_TOKENS` (`2,304`: the window plus
-//!   a full 256-row attention slice) a layer, `2,359,296 B`; `92,012,544 B` (87.75 MiB) a slot. The rings stay BF16 whatever
+//! * **Sliding-window rings** (the other 39 layers, `w = 2048`): BF16 K and V of `SWA_RING_TOKENS` (`3,072`: the window plus
+//!   a full 1,024-row attention slice) a layer, `3,145,728 B`; `122,683,392 B` (117 MiB) a slot. The rings stay BF16 whatever
 //!   the paged dtype is, and are the family's recurrent state (39 layers).
 //! * **Window records** (the rollback history one verify window keeps): per row, the BF16 K and V each sliding-window layer
 //!   overwrites: `39 * 2 * 2 * 128 * 2 = 39,936 B` a row.
@@ -262,8 +262,8 @@ mod tests {
         assert_eq!(global_passes(&c), 13);
         assert_eq!(swa_passes(&c), 39);
         assert_eq!(global_passes(&c) + swa_passes(&c), 52);
-        assert_eq!(SWA_RING_PAGES, 9);
-        assert_eq!(SWA_RING_TOKENS, 2304);
+        assert_eq!(SWA_RING_PAGES, 12);
+        assert_eq!(SWA_RING_TOKENS, 3072);
     }
 
     #[test]
@@ -285,13 +285,13 @@ mod tests {
     #[test]
     fn the_sliding_window_rings_are_the_stated_bytes() {
         let c = real();
-        // per pass: 2,304 tokens x 2 (K, V) x 2 heads x 128 x 2 B = 2,359,296 B
-        assert_eq!(swa_ring_bytes_per_pass(&c), 2_359_296);
+        // per pass: 3,072 tokens x 2 (K, V) x 2 heads x 128 x 2 B = 3,145,728 B
+        assert_eq!(swa_ring_bytes_per_pass(&c), 3_145_728);
         assert_eq!(swa_ring_bytes_per_pass(&c), SWA_RING_PAGES as u64 * 131_072 * 2);
-        // a slot: 39 passes x 2 planes x 9 pages x 131,072 B = 92,012,544 B (87.75 MiB)
-        assert_eq!(swa_ring_bytes_per_slot(&c), 92_012_544);
-        assert_eq!(swa_ring_bytes_per_slot(&c), 39 * 2 * 9 * 131_072);
-        assert_eq!(swa_ring_bytes_per_slot(&c) / (1 << 20), 87);
+        // a slot: 39 passes x 2 planes x 12 pages x 131,072 B = 122,683,392 B (117 MiB)
+        assert_eq!(swa_ring_bytes_per_slot(&c), 122_683_392);
+        assert_eq!(swa_ring_bytes_per_slot(&c), 39 * 2 * 12 * 131_072);
+        assert_eq!(swa_ring_bytes_per_slot(&c) / (1 << 20), 117);
     }
 
     #[test]
@@ -309,11 +309,11 @@ mod tests {
         let cap = 4096usize;
         let pages = cap.div_ceil(256) as u64;
         let global = 13 * 2 * pages * 131_072;
-        assert_eq!(prefix_snapshot_bytes(&c, KvDtype::Bf16, cap, false), global + 92_012_544);
-        assert_eq!(prefix_snapshot_bytes(&c, KvDtype::Bf16, cap, true), global + 92_012_544 + 41_943_040);
+        assert_eq!(prefix_snapshot_bytes(&c, KvDtype::Bf16, cap, false), global + 122_683_392);
+        assert_eq!(prefix_snapshot_bytes(&c, KvDtype::Bf16, cap, true), global + 122_683_392 + 41_943_040);
         // Q4 shrinks only the global pages of the snapshot
         let global_q4 = 13 * 2 * pages * 34_816;
-        assert_eq!(prefix_snapshot_bytes(&c, KvDtype::Q4, cap, false), global_q4 + 92_012_544);
+        assert_eq!(prefix_snapshot_bytes(&c, KvDtype::Q4, cap, false), global_q4 + 122_683_392);
         assert_eq!(PREFIX_SNAPSHOT_CAP_TOKENS, 1 << 20);
     }
 
@@ -325,8 +325,8 @@ mod tests {
         assert_eq!(p.kv_bytes_per_token(), 13_312);
         assert_eq!(p.kv_page_bytes(), 256 * 13_312);
         assert_eq!(p.recurrent_layers(), 39);
-        assert_eq!(p.state_bytes_per_seq(), 92_012_544);
-        assert_eq!(p.state_bytes_per_slot(), 92_012_544, "no drafter");
+        assert_eq!(p.state_bytes_per_seq(), 122_683_392);
+        assert_eq!(p.state_bytes_per_slot(), 122_683_392, "no drafter");
         assert_eq!(p.window_record_bytes_per_row(), 39_936);
         assert_eq!(p.window_record_bytes(), 64 * 39_936);
         assert_eq!(p.scratch_bytes(), Scratch::planned_bytes(&c, MAX_ROWS));
@@ -343,7 +343,7 @@ mod tests {
         let p = memory_profile(&c, KvDtype::Bf16, &text).unwrap();
         assert_eq!(p.drafter_state_bytes_per_slot(), DRAFTER_STATE_BYTES_PER_SLOT);
         assert_eq!(DRAFTER_STATE_BYTES_PER_SLOT, 50 << 20);
-        assert_eq!(p.state_bytes_per_slot(), 92_012_544 + 52_428_800);
+        assert_eq!(p.state_bytes_per_slot(), 122_683_392 + 52_428_800);
         assert_eq!(p.kv_bytes_per_token(), 13_312, "the draft's own ring is charged per slot, not per paged token");
     }
 

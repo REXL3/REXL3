@@ -48,9 +48,10 @@ pub struct Policy {
 }
 
 impl Default for Policy {
-    /// TensorFold's constants: the best of the 24 grid points of the S0 study on the lattices of 72 real generations.
+    /// Mia's Muse-Glimmer coupled Gumbel-max frontier constants (edge 1.0, noise 1.0, scale 1.6, branch 6), replacing the
+    /// S0 study's weaker 0.6 / 0.7 / 1.5 / 4. Env overrides (REXL3_TREE_EDGE/NOISE/SCALE/BRANCH) tune these for A/B.
     fn default() -> Self {
-        Self { edge: 0.6, noise: 0.7, scale: 1.5, branch: 4 }
+        Self { edge: 1.0, noise: 1.0, scale: 1.6, branch: 6 }
     }
 }
 
@@ -173,22 +174,91 @@ pub fn gumbel(seed: u64, position: u64, id: u64) -> f64 {
 }
 
 /// One level's per-candidate log probabilities given the parent's index among the previous level's candidates.
+///
+/// Sampled (`keyed.is_some()`, `temperature > 0`) requests mirror Mia's nucleus filter (selector.zig): rank candidates by
+/// `z = (unary + edge * edge_weight) / T`, keep the top `min(top_k, k)` (`top_k == 0`: all), cut by the cumulative
+/// softmax at `min(1, top_p + slack)` (`slack` 0.01 at k >= 64, else 0.03) and by `min_p` relative to the top score, mask
+/// every other candidate to `-inf`, add keyed Gumbel noise ONLY to kept candidates, and normalize over the kept set.
+/// Greedy (`temperature == 0`, `keyed == None`) is untouched: no filtering, no noise.
 fn level_logp(l: &Lattice, p: &Policy, keyed: Option<(&Sampling, u64)>, d: usize, parent: usize) -> Vec<f64> {
     let k = l.k;
-    let t = keyed.map_or(1.0, |(s, _)| s.temperature.max(1e-6));
-    let mut z: Vec<f64> = (0..k)
-        .map(|c| {
-            let mut v = (l.unary[d * k + c] as f64 + p.edge * l.edge[(d * k + parent) * k + c] as f64) / t;
-            if let Some((s, pos0)) = keyed {
-                v += p.noise * gumbel(s.seed, pos0 + d as u64, l.ids[d * k + c] as u64);
+    let raw_z = |c: usize, t: f64| -> f64 { (l.unary[d * k + c] as f64 + p.edge * l.edge[(d * k + parent) * k + c] as f64) / t };
+    let Some((s, pos0)) = keyed else {
+        // Greedy: original path, no nucleus masking and no Gumbel noise.
+        let mut z: Vec<f64> = (0..k).map(|c| raw_z(c, 1.0) / p.scale).collect();
+        let m = z.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let lse = z.iter().map(|&x| (x - m).exp()).sum::<f64>().ln();
+        for x in z.iter_mut() {
+            *x = *x - m - lse;
+        }
+        return z;
+    };
+    let t = s.temperature.max(1e-6);
+    let raw: Vec<f64> = (0..k).map(|c| raw_z(c, t)).collect();
+    // Nucleus filter: sort by raw score descending, ties by token id ascending (Mia's ZRank.less).
+    let mut order: Vec<usize> = (0..k).collect();
+    order.sort_by(|&a, &b| raw[b].total_cmp(&raw[a]).then(l.ids[d * k + a].cmp(&l.ids[d * k + b])));
+    let mut keep = k;
+    if s.top_k > 0 && s.top_k < keep {
+        keep = s.top_k;
+    }
+    let slack: f64 = if k >= 64 { 0.01 } else { 0.03 };
+    let eff_top_p = if s.top_p > 0.0 && s.top_p < 1.0 { (s.top_p + slack).min(1.0) } else { s.top_p };
+    if eff_top_p > 0.0 && eff_top_p < 1.0 && keep > 1 {
+        let z0 = raw[order[0]];
+        let probs: Vec<f64> = (0..keep).map(|j| (raw[order[j]] - z0).exp()).collect();
+        let total: f64 = probs.iter().sum();
+        if total > 0.0 && total.is_finite() {
+            let mut cum = 0.0f64;
+            let mut below = 0usize;
+            for &q in probs.iter() {
+                cum += q / total;
+                if cum < eff_top_p {
+                    below += 1;
+                }
             }
-            v / p.scale
-        })
-        .collect();
-    let m = z.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let lse = z.iter().map(|&x| (x - m).exp()).sum::<f64>().ln();
-    for x in z.iter_mut() {
-        *x = *x - m - lse;
+            keep = keep.min(below + 1);
+        }
+    }
+    if s.min_p > 0.0 && keep > 1 {
+        let floor = raw[order[0]] + s.min_p.ln();
+        let mut m = 0usize;
+        for &c in order.iter().take(keep) {
+            if raw[c] >= floor {
+                m += 1;
+            } else {
+                break;
+            }
+        }
+        keep = m.max(1);
+    }
+    let mut kept = vec![false; k];
+    for &c in order.iter().take(keep) {
+        kept[c] = true;
+    }
+    // Gumbel noise ONLY on kept candidates; masked candidates stay -inf and contribute nothing to the log-softmax.
+    let mut z = vec![f64::NEG_INFINITY; k];
+    let mut maximum = f64::NEG_INFINITY;
+    for c in 0..k {
+        if !kept[c] {
+            continue;
+        }
+        let mut v = raw[c] + p.noise * gumbel(s.seed, pos0 + d as u64, l.ids[d * k + c] as u64);
+        v /= p.scale;
+        z[c] = v;
+        maximum = maximum.max(v);
+    }
+    let mut denominator = 0.0f64;
+    for &sc in z.iter() {
+        if sc.is_finite() {
+            denominator += (sc - maximum).exp();
+        }
+    }
+    let normalizer = denominator.ln();
+    for sc in z.iter_mut() {
+        if sc.is_finite() {
+            *sc -= maximum + normalizer;
+        }
     }
     z
 }
@@ -549,7 +619,8 @@ mod tests {
             scale: p["scale"].as_f64().unwrap(),
             branch: p["branch"].as_u64().unwrap() as usize,
         };
-        assert_eq!(policy, Policy::default(), "the fixtures are TensorFold's policy, which is the shipped default");
+        assert_eq!(policy, Policy { edge: 0.6, noise: 0.7, scale: 1.5, branch: 4 }, "the fixtures pin the S0 study's policy");
+        assert_eq!(Policy::default(), Policy { edge: 1.0, noise: 1.0, scale: 1.6, branch: 6 }, "shipped Muse-Glimmer frontier");
         let nodes = doc["nodes"].as_u64().unwrap() as usize;
         let cases = doc["cases"].as_array().unwrap();
         assert!(cases.len() >= 6);
@@ -565,13 +636,8 @@ mod tests {
                 restricted_head: true,
             };
             let temperature = c["temperature"].as_f64().unwrap();
-            let s = Sampling {
-                seed: c["seed"].as_u64().unwrap(),
-                temperature,
-                top_k: 20,
-                top_p: c["top_p"].as_f64().unwrap(),
-                min_p: 0.0,
-            };
+            // The S0 study fixtures predate the nucleus filter: top_k=0/top_p=1 reproduce them bit for bit.
+            let s = Sampling { seed: c["seed"].as_u64().unwrap(), temperature, top_k: 0, top_p: 1.0, min_p: 0.0 };
             let keyed = (temperature > 0.0).then_some((&s, c["first_position"].as_u64().unwrap()));
             sampled += keyed.is_some() as usize;
             let t = best_first(&l, keyed, &policy, nodes);
@@ -857,5 +923,48 @@ mod tests {
                 assert!(c.parents[i] < i as i32);
             }
         }
+    }
+
+    /// Nucleus masking: candidates outside top_k / top_p / min_p get prob == 0 (-inf logp), receive no Gumbel noise, and
+    /// are never expanded into tree nodes; greedy is untouched.
+    #[test]
+    fn sampled_nucleus_masks_outside_candidates_and_greedy_is_untouched() {
+        let l = lattice(19, 7, 64);
+        let p = Policy::default();
+        let s = Sampling { seed: 77, temperature: 1.0, top_k: 20, top_p: 1.0, min_p: 0.0 };
+        // level_logp directly: exactly top_k finite entries, rest -inf; log-softmax sums to 1 over kept.
+        let lp = level_logp(&l, &p, Some((&s, 50)), 0, 0);
+        assert_eq!(lp.iter().filter(|x| x.is_finite()).count(), 20, "top_k=20 keeps exactly 20");
+        assert!(lp.iter().any(|x| *x == f64::NEG_INFINITY), "outside top_k masked to -inf");
+        let mass: f64 = lp.iter().filter(|x| x.is_finite()).map(|x| x.exp()).sum();
+        assert!((mass - 1.0).abs() < 1e-9, "log-softmax over kept sums to 1: {mass}");
+        // top_p=0.95 also cuts the nucleus below top_k=20 (and stays <= 20).
+        let s95 = Sampling { seed: 77, temperature: 1.0, top_k: 20, top_p: 0.95, min_p: 0.0 };
+        let lp95 = level_logp(&l, &p, Some((&s95, 50)), 0, 0);
+        let kept95 = lp95.iter().filter(|x| x.is_finite()).count();
+        assert!(kept95 >= 1 && kept95 <= 20, "top_k+top_p keeps within top_k=20: {kept95}");
+
+        // best_first expands only kept candidates: every node token lies in the top_k set of its level's raw score.
+        let t = best_first(&l, Some((&s, 50)), &p, 63);
+        assert!(t.len() > 0);
+        for i in 0..t.len() {
+            let d = t.depth[i] as usize - 1;
+            let c = t.cand[i] as usize;
+            let parent = if t.parents[i] < 0 { 0 } else { t.cand[t.parents[i] as usize] as usize };
+            let raw: Vec<f64> =
+                (0..l.k).map(|x| (l.unary[d * l.k + x] as f64 + p.edge * l.edge[(d * l.k + parent) * l.k + x] as f64)).collect();
+            let mut order: Vec<usize> = (0..l.k).collect();
+            order.sort_by(|&a, &b| raw[b].total_cmp(&raw[a]).then(l.ids[d * l.k + a].cmp(&l.ids[d * l.k + b])));
+            assert!(order[..20].contains(&c), "node {i} cand {c} outside top_k=20 at depth {d}");
+        }
+
+        // top_p / min_p also cut: top_k=0 with tiny top_p keeps few; greedy ignores all sampling fields.
+        let s2 = Sampling { seed: 77, temperature: 1.0, top_k: 0, top_p: 0.01, min_p: 0.0 };
+        let lp2 = level_logp(&l, &p, Some((&s2, 50)), 0, 0);
+        assert!(lp2.iter().filter(|x| x.is_finite()).count() <= 2, "tiny top_p cuts hard");
+        let g1 = level_logp(&l, &p, None, 0, 0);
+        assert_eq!(g1.iter().filter(|x| x.is_finite()).count(), l.k, "greedy keeps every candidate");
+        let greedy_tree = best_first(&l, None, &p, 63);
+        assert!(greedy_tree.len() > 20, "greedy expands past top_k=20 without masking");
     }
 }

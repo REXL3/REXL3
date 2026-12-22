@@ -63,7 +63,6 @@ pub struct Exl3Dims {
     pub codebook: Codebook,
 }
 
-#[cfg(not(gb_no_cuda))]
 fn codebook_code(cb: Codebook) -> i32 {
     match cb {
         Codebook::Inst3 => 0,
@@ -321,6 +320,318 @@ mod ffi {
         ) -> i32;
         pub fn gb_exl3_prefill_fp8_min_rows() -> i32;
         pub fn gb_exl3_prefill_fp8_scratch_bytes(m: i32, k: i32, n: i32) -> usize;
+        /// Scratch bytes for the pipelined pair entry (two `W_q8` planes of `k * n` E4M3).
+        pub fn gb_exl3_prefill_fp8_pair_scratch_bytes(m: i32, k: i32, n: i32) -> usize;
+        /// Two FP8 prefill linears of one `(k, n)` on one input: weight 1's unpack overlaps weight 0's GEMM on `aux_stream`.
+        #[allow(clippy::too_many_arguments)]
+        pub fn gb_exl3_prefill_pinned_fp8_pair(
+            x: *const c_void,
+            x_dtype: i32,
+            trellis0: *const c_void,
+            suh0: *const c_void,
+            svh0: *const c_void,
+            bias0: *const c_void,
+            y0: *mut c_void,
+            trellis1: *const c_void,
+            suh1: *const c_void,
+            svh1: *const c_void,
+            bias1: *const c_void,
+            y1: *mut c_void,
+            y_dtype: i32,
+            m: i32,
+            k: i32,
+            n: i32,
+            k2_0: i32,
+            codebook0: i32,
+            k2_1: i32,
+            codebook1: i32,
+            scratch: *mut c_void,
+            scratch_bytes: usize,
+            main_stream: *mut c_void,
+            aux_stream: *mut c_void,
+        ) -> i32;
+        /// Scratch bytes for the cross-projection FP8 pipeline (`gb_exl3_prefill_fp8_pipe_*`): two `plane_bytes` W_q8
+        /// planes + shared activation planes sized for `k_max` / `n_max`.
+        pub fn gb_exl3_prefill_fp8_pipe_scratch_bytes(m: i32, k_max: i32, n_max: i32, plane_bytes: usize, k_multi: i32) -> usize;
+        #[allow(clippy::too_many_arguments)]
+        pub fn gb_exl3_prefill_fp8_pipe_reset(
+            scratch: *mut c_void,
+            scratch_bytes: usize,
+            m: i32,
+            k_max: i32,
+            n_max: i32,
+            plane_bytes: usize,
+            k_multi: i32,
+        ) -> i32;
+        #[allow(clippy::too_many_arguments)]
+        pub fn gb_exl3_prefill_pinned_fp8_pipe_ex(
+            x: *const c_void,
+            x_dtype: i32,
+            gate: *const c_void,
+            up: *const c_void,
+            trellis: *const c_void,
+            suh: *const c_void,
+            svh: *const c_void,
+            bias: *const c_void,
+            y: *mut c_void,
+            y_dtype: i32,
+            m: i32,
+            k: i32,
+            n: i32,
+            k2: i32,
+            codebook: i32,
+            next_trellis: *const c_void,
+            next_k: i32,
+            next_n: i32,
+            next_k2: i32,
+            next_codebook: i32,
+            scratch: *mut c_void,
+            scratch_bytes: usize,
+            main_stream: *mut c_void,
+            aux_stream: *mut c_void,
+            pre_idx: i32,
+            epi: i32,
+        ) -> i32;
+        pub fn gb_exl3_prefill_fp8_pipe_last_c() -> *const c_void;
+        pub fn gb_exl3_prefill_fp8_pipe_last_rs() -> *const c_void;
+        pub fn gb_exl3_prefill_fp8_pipe_last_wscale() -> f32;
+        #[allow(clippy::too_many_arguments)]
+        pub fn gb_exl3_prefill_fp8_pipe_rotate_in_multi(
+            x: *const c_void,
+            x_dtype: i32,
+            su0: *const c_void,
+            su1: *const c_void,
+            su2: *const c_void,
+            su3: *const c_void,
+            n_out: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        #[allow(clippy::too_many_arguments)]
+        pub fn gb_exl3_prefill_pinned_fp8_pipe_mlp(
+            x: *const c_void,
+            x_dtype: i32,
+            m: i32,
+            k: i32,
+            n_mid: i32,
+            n_out: i32,
+            t_gate: *const c_void,
+            suh_g: *const c_void,
+            svh_g: *const c_void,
+            bias_g: *const c_void,
+            k2_g: i32,
+            cb_g: i32,
+            t_up: *const c_void,
+            suh_u: *const c_void,
+            svh_u: *const c_void,
+            bias_u: *const c_void,
+            k2_u: i32,
+            cb_u: i32,
+            t_down: *const c_void,
+            suh_d: *const c_void,
+            svh_d: *const c_void,
+            bias_d: *const c_void,
+            k2_d: i32,
+            cb_d: i32,
+            y_down: *mut c_void,
+            y_dtype: i32,
+            next_trellis: *const c_void,
+            next_k: i32,
+            next_n: i32,
+            next_k2: i32,
+            next_cb: i32,
+            scratch: *mut c_void,
+            scratch_bytes: usize,
+            main_stream: *mut c_void,
+            aux_stream: *mut c_void,
+            skip_down_epi: i32,
+        ) -> i32;
+        #[allow(clippy::too_many_arguments)]
+        pub fn gb_exl3_prefill_fp8_pipe_rotate_overlap(
+            x: *const c_void,
+            x_dtype: i32,
+            su_main: *const c_void,
+            su_a0: *const c_void,
+            su_a1: *const c_void,
+            su_a2: *const c_void,
+            first_main: i32,
+            first_aux: i32,
+            n_aux: i32,
+            m: i32,
+            k: i32,
+            main_stream: *mut c_void,
+            aux_stream: *mut c_void,
+        ) -> i32;
+        pub fn gb_exl3_prefill_fp8_pipe_rotate_overlap_wait(main_stream: *mut c_void) -> i32;
+        pub fn gb_exl3_prefill_fp8_prewarm(kn: *const i32, n_shapes: i32, stream: *mut c_void) -> i32;
+        pub fn gb_exl3_prefill_fp8_shadow_build(
+            trellis: *const c_void,
+            k: i32,
+            n: i32,
+            k2: i32,
+            codebook: i32,
+            dst: *mut c_void,
+            stream: *mut c_void,
+        ) -> i32;
+        pub fn gb_exl3_prefill_fp8_shadow_clear() -> i32;
+        pub fn gb_exl3_prefill_set_nvfp4(on: i32) -> i32;
+        pub fn gb_exl3_prefill_set_mode(mode: i32) -> i32;
+        pub fn gb_exl3_prefill_nvfp4_ok() -> i32;
+        pub fn gb_exl3_prefill_nvfp4_prewarm(kn: *const i32, n_shapes: i32, stream: *mut c_void) -> i32;
+        pub fn gb_exl3_prefill_nvfp4_shadow_build(
+            trellis: *const c_void,
+            k: i32,
+            n: i32,
+            k2: i32,
+            codebook: i32,
+            dst: *mut c_void,
+            stream: *mut c_void,
+        ) -> i32;
+        pub fn gb_exl3_prefill_nvfp4_shadow_clear() -> i32;
+        pub fn gb_exl3_prefill_nvfp4_scratch_bytes(m: i32, k: i32, n: i32) -> usize;
+        #[allow(clippy::too_many_arguments)]
+        pub fn gb_exl3_prefill_pinned_nvfp4(
+            x: *const c_void,
+            x_dtype: i32,
+            trellis: *const c_void,
+            suh: *const c_void,
+            svh: *const c_void,
+            bias: *const c_void,
+            y: *mut c_void,
+            y_dtype: i32,
+            m: i32,
+            k: i32,
+            n: i32,
+            k2: i32,
+            codebook: i32,
+            scratch: *mut c_void,
+            scratch_bytes: usize,
+            stream: *mut c_void,
+        ) -> i32;
+        pub fn gb_exl3_rotate_in_quant_nvfp4(
+            x: *const c_void,
+            x_dtype: i32,
+            suh: *const c_void,
+            packed: *mut c_void,
+            scales: *mut c_void,
+            m: i32,
+            k: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        #[allow(clippy::too_many_arguments)]
+        pub fn gb_exl3_rotate_in_quant_nvfp4_multi(
+            x: *const c_void,
+            x_dtype: i32,
+            su0: *const c_void,
+            su1: *const c_void,
+            su2: *const c_void,
+            su3: *const c_void,
+            p0: *mut c_void,
+            p1: *mut c_void,
+            p2: *mut c_void,
+            p3: *mut c_void,
+            s0: *mut c_void,
+            s1: *mut c_void,
+            s2: *mut c_void,
+            s3: *mut c_void,
+            m: i32,
+            k: i32,
+            n_out: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        pub fn gb_exl3_swiglu_rot_in_quant_nvfp4(
+            gate: *const c_void,
+            up: *const c_void,
+            suh: *const c_void,
+            packed: *mut c_void,
+            scales: *mut c_void,
+            m: i32,
+            k: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        #[allow(clippy::too_many_arguments)]
+        pub fn gb_exl3_rot_out_swiglu_rot_in_quant_nvfp4(
+            cg: *const c_void,
+            cu: *const c_void,
+            svhg: *const c_void,
+            svhu: *const c_void,
+            biasg: *const c_void,
+            biasu: *const c_void,
+            suhd: *const c_void,
+            packed: *mut c_void,
+            scales: *mut c_void,
+            m: i32,
+            k: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        #[allow(clippy::too_many_arguments)]
+        pub fn gb_exl3_rotate_in_quant_e4m3_multi(
+            x: *const c_void,
+            x_dtype: i32,
+            su0: *const c_void,
+            su1: *const c_void,
+            su2: *const c_void,
+            su3: *const c_void,
+            q0: *mut c_void,
+            q1: *mut c_void,
+            q2: *mut c_void,
+            q3: *mut c_void,
+            r0: *mut c_void,
+            r1: *mut c_void,
+            r2: *mut c_void,
+            r3: *mut c_void,
+            m: i32,
+            k: i32,
+            n_out: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        #[allow(clippy::too_many_arguments)]
+        pub fn gb_exl3_rot_out_swiglu_rot_in_quant_e4m3(
+            cg: *const c_void,
+            cu: *const c_void,
+            svhg: *const c_void,
+            svhu: *const c_void,
+            biasg: *const c_void,
+            biasu: *const c_void,
+            suhd: *const c_void,
+            rsg: *const c_void,
+            rsu: *const c_void,
+            wsg: f32,
+            wsu: f32,
+            xq: *mut c_void,
+            rs_d: *mut c_void,
+            m: i32,
+            k: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        /// One projection of the cross-projection FP8 pipeline: `self`'s weight is in a preloaded plane (or unpacked on
+        /// main), and `next_trellis` (when non-null) is unpacked on `aux_stream` into the other plane behind this GEMM.
+        #[allow(clippy::too_many_arguments)]
+        pub fn gb_exl3_prefill_pinned_fp8_pipe(
+            x: *const c_void,
+            x_dtype: i32,
+            gate: *const c_void,
+            up: *const c_void,
+            trellis: *const c_void,
+            suh: *const c_void,
+            svh: *const c_void,
+            bias: *const c_void,
+            y: *mut c_void,
+            y_dtype: i32,
+            m: i32,
+            k: i32,
+            n: i32,
+            k2: i32,
+            codebook: i32,
+            next_trellis: *const c_void,
+            next_k: i32,
+            next_n: i32,
+            next_k2: i32,
+            next_codebook: i32,
+            scratch: *mut c_void,
+            scratch_bytes: usize,
+            main_stream: *mut c_void,
+            aux_stream: *mut c_void,
+        ) -> i32;
         pub fn gb_exl3_prefill_fp8_c_bf16() -> i32;
         #[allow(clippy::too_many_arguments)]
         pub fn gb_exl3_prefill(
@@ -543,6 +854,332 @@ pub fn prefill_fp8_scratch_bytes(m: usize, k: usize, n: usize) -> usize {
             return usize::MAX;
         }
         ffi::gb_exl3_prefill_fp8_scratch_bytes(m as i32, k as i32, n as i32)
+    }
+    #[cfg(gb_no_cuda)]
+    {
+        let _ = (m, k, n);
+        0
+    }
+}
+
+/// Scratch bytes of the pipelined pair prefill entry ([`Exl3Weights::forward_prefill_pinned_fp8_pair`]): the single-linear
+/// layout plus a second `W_q8` plane (`k * n` E4M3), priced by `gb_exl3_prefill_fp8_pair_scratch_bytes` in
+/// `csrc/exl3_linear.cu`.
+pub fn prefill_fp8_pair_scratch_bytes(m: usize, k: usize, n: usize) -> usize {
+    #[cfg(not(gb_no_cuda))]
+    unsafe {
+        if m > i32::MAX as usize || k > i32::MAX as usize || n > i32::MAX as usize {
+            return usize::MAX;
+        }
+        ffi::gb_exl3_prefill_fp8_pair_scratch_bytes(m as i32, k as i32, n as i32)
+    }
+    #[cfg(gb_no_cuda)]
+    {
+        let _ = (m, k, n);
+        0
+    }
+}
+
+/// Scratch bytes for the cross-projection FP8 weight pipeline: two `plane_bytes`-sized `W_q8` planes (each at least the
+/// largest `k * n` of the model's projections) plus the shared activation planes sized for `k_max` / `n_max`.
+pub fn prefill_fp8_pipe_scratch_bytes(m: usize, k_max: usize, n_max: usize, plane_bytes: usize, k_multi: usize) -> usize {
+    #[cfg(not(gb_no_cuda))]
+    unsafe {
+        if m > i32::MAX as usize || k_max > i32::MAX as usize || n_max > i32::MAX as usize || k_multi > i32::MAX as usize {
+            return usize::MAX;
+        }
+        ffi::gb_exl3_prefill_fp8_pipe_scratch_bytes(m as i32, k_max as i32, n_max as i32, plane_bytes, k_multi as i32)
+    }
+    #[cfg(gb_no_cuda)]
+    {
+        let _ = (m, k_max, n_max, plane_bytes, k_multi);
+        0
+    }
+}
+
+/// Start a cross-projection FP8 pipeline over `scratch` for a pass of `m` rows: sets the shared layout and clears any
+/// pending preload (`Gb_exl3_prefill_fp8_pipe_reset`).
+pub fn prefill_fp8_pipe_reset(
+    scratch: &mut DevBuf,
+    m: usize,
+    k_max: usize,
+    n_max: usize,
+    plane_bytes: usize,
+    k_multi: usize,
+) -> Result<(), CudaError> {
+    if m == 0
+        || k_max == 0
+        || n_max == 0
+        || plane_bytes == 0
+        || scratch.bytes() < prefill_fp8_pipe_scratch_bytes(m, k_max, n_max, plane_bytes, k_multi)
+    {
+        return Err(INVALID);
+    }
+    #[cfg(not(gb_no_cuda))]
+    unsafe {
+        CudaError::check(ffi::gb_exl3_prefill_fp8_pipe_reset(
+            scratch.ptr(),
+            scratch.bytes(),
+            m as i32,
+            k_max as i32,
+            n_max as i32,
+            plane_bytes,
+            k_multi as i32,
+        ))
+    }
+    #[cfg(gb_no_cuda)]
+    {
+        let _ = scratch;
+        Err(CudaError(-1))
+    }
+}
+
+/// P-2(c): rotate+quantize up to 4 outputs of the pipe's shared input `x` into the pipe's multi xq/rs planes in one
+/// launch (N = 2 or 4); a following [`Exl3Weights::forward_prefill_pinned_fp8_pipe_ex`] with `pre_idx = o` consumes
+/// plane `o`.
+pub fn prefill_fp8_pipe_rotate_in_multi(
+    x: &DevBuf,
+    x_dtype: Dtype,
+    su: [Option<&DevBuf>; 4],
+    n_out: usize,
+    st: &Stream,
+) -> Result<(), CudaError> {
+    if n_out != 2 && n_out != 4 {
+        return Err(INVALID);
+    }
+    let ptr = |i: usize| -> *const core::ffi::c_void { su[i].map_or(core::ptr::null(), |b| b.ptr() as *const _) };
+    #[cfg(not(gb_no_cuda))]
+    unsafe {
+        CudaError::check(ffi::gb_exl3_prefill_fp8_pipe_rotate_in_multi(
+            x.ptr(),
+            x_dtype as i32,
+            ptr(0),
+            ptr(1),
+            ptr(2),
+            ptr(3),
+            n_out as i32,
+            st.raw(),
+        ))
+    }
+    #[cfg(gb_no_cuda)]
+    {
+        let _ = (x, x_dtype, su, n_out, st);
+        Err(CudaError(-1))
+    }
+}
+
+/// Raw pointer of the bf16 GEMM plane a pipe call with `epi = 1` left for the fused post-norm kernel.
+pub fn prefill_fp8_pipe_last_c() -> *const core::ffi::c_void {
+    #[cfg(not(gb_no_cuda))]
+    unsafe {
+        ffi::gb_exl3_prefill_fp8_pipe_last_c()
+    }
+    #[cfg(gb_no_cuda)]
+    {
+        core::ptr::null()
+    }
+}
+
+/// Raw pointer of the row-scale plane the last pipe call used (paired with [`prefill_fp8_pipe_last_wscale`]).
+pub fn prefill_fp8_pipe_last_rs() -> *const core::ffi::c_void {
+    #[cfg(not(gb_no_cuda))]
+    unsafe {
+        ffi::gb_exl3_prefill_fp8_pipe_last_rs()
+    }
+    #[cfg(gb_no_cuda)]
+    {
+        core::ptr::null()
+    }
+}
+
+/// Folded dequantization factor (`fp8_weight_scale / 448`) of the last pipe call's epilogue.
+pub fn prefill_fp8_pipe_last_wscale() -> f32 {
+    #[cfg(not(gb_no_cuda))]
+    unsafe {
+        ffi::gb_exl3_prefill_fp8_pipe_last_wscale()
+    }
+    #[cfg(gb_no_cuda)]
+    {
+        1.0
+    }
+}
+
+/// P-2(c) overlap: rotate+quantize `su_main` into pipe plane `first_main` on the main stream (N=1) and `su_aux`
+/// (2 or 3 planes) into `first_aux..` on the aux stream, ordered after `x` is ready on main. The caller then runs the
+/// first projection's GEMM on main and calls [`prefill_fp8_pipe_rotate_overlap_wait`] before consuming aux planes.
+#[allow(clippy::too_many_arguments)]
+pub fn prefill_fp8_pipe_rotate_overlap(
+    x: &DevBuf,
+    x_dtype: Dtype,
+    su_main: &DevBuf,
+    su_aux: &[&DevBuf],
+    first_main: i32,
+    first_aux: i32,
+    m: usize,
+    k: usize,
+    st: &Stream,
+    aux: &Stream,
+) -> Result<(), CudaError> {
+    if su_aux.len() != 2 && su_aux.len() != 3 {
+        return Err(INVALID);
+    }
+    let a2 = if su_aux.len() == 3 { su_aux[2].ptr() } else { core::ptr::null() };
+    #[cfg(not(gb_no_cuda))]
+    unsafe {
+        CudaError::check(ffi::gb_exl3_prefill_fp8_pipe_rotate_overlap(
+            x.ptr(),
+            x_dtype as i32,
+            su_main.ptr(),
+            su_aux[0].ptr(),
+            su_aux[1].ptr(),
+            a2 as *const _,
+            first_main,
+            first_aux,
+            su_aux.len() as i32,
+            m as i32,
+            k as i32,
+            st.raw(),
+            aux.raw(),
+        ))
+    }
+    #[cfg(gb_no_cuda)]
+    {
+        let _ = (x, x_dtype, su_main, su_aux, first_main, first_aux, m, k, st, aux, a2);
+        Err(CudaError(-1))
+    }
+}
+
+/// Wait on the aux rotate+quant issued by [`prefill_fp8_pipe_rotate_overlap`] before consuming its planes on main.
+pub fn prefill_fp8_pipe_rotate_overlap_wait(st: &Stream) -> Result<(), CudaError> {
+    #[cfg(not(gb_no_cuda))]
+    unsafe {
+        CudaError::check(ffi::gb_exl3_prefill_fp8_pipe_rotate_overlap_wait(st.raw()))
+    }
+    #[cfg(gb_no_cuda)]
+    {
+        let _ = st;
+        Err(CudaError(-1))
+    }
+}
+
+/// P-4: boot-time pre-warm of the FP8 shape cache for the trunk `(k, n)` shapes over the canonical chunk ladder.
+pub fn prefill_fp8_prewarm(shapes: &[(usize, usize)], st: &Stream) -> Result<(), CudaError> {
+    let mut flat = Vec::with_capacity(shapes.len() * 2);
+    for &(k, n) in shapes {
+        if k > i32::MAX as usize || n > i32::MAX as usize {
+            return Err(INVALID);
+        }
+        flat.push(k as i32);
+        flat.push(n as i32);
+    }
+    #[cfg(not(gb_no_cuda))]
+    unsafe {
+        CudaError::check(ffi::gb_exl3_prefill_fp8_prewarm(flat.as_ptr(), shapes.len() as i32, st.raw()))
+    }
+    #[cfg(gb_no_cuda)]
+    {
+        let _ = (&flat, shapes, st);
+        Err(CudaError(-1))
+    }
+}
+
+/// P-6: clear the resident FP8 weight shadow registry (the pipe streams/rebuilds from its trellises again).
+pub fn prefill_fp8_shadow_clear() -> Result<(), CudaError> {
+    #[cfg(not(gb_no_cuda))]
+    unsafe {
+        CudaError::check(ffi::gb_exl3_prefill_fp8_shadow_clear())
+    }
+    #[cfg(gb_no_cuda)]
+    {
+        Err(CudaError(-1))
+    }
+}
+
+/// Wave 5B: switch the prefill pipe between the E4M3 arm (`false`) and the NVFP4 arm (`true`). Call once at boot before
+/// any prefill pass; the pipe reset snapshots the mode.
+pub fn prefill_set_nvfp4(on: bool) -> Result<(), CudaError> {
+    #[cfg(not(gb_no_cuda))]
+    unsafe {
+        CudaError::check(ffi::gb_exl3_prefill_set_nvfp4(i32::from(on)))
+    }
+    #[cfg(gb_no_cuda)]
+    {
+        let _ = on;
+        Err(CudaError(-1))
+    }
+}
+
+/// Wave 5C: select the prefill shadow arm: `0` = FP8 (zero-loss), `1` = NVFP4 (lossy), `2` = hybrid (FP8 self_attn +
+/// NVFP4 MLP). Call once at boot before any prefill pass; the pipe reset snapshots the mode.
+pub fn prefill_set_mode(mode: u8) -> Result<(), CudaError> {
+    #[cfg(not(gb_no_cuda))]
+    unsafe {
+        CudaError::check(ffi::gb_exl3_prefill_set_mode(i32::from(mode)))
+    }
+    #[cfg(gb_no_cuda)]
+    {
+        let _ = mode;
+        Err(CudaError(-1))
+    }
+}
+
+/// Whether this GPU's `cublasLt` exposes an sm_121 NVFP4 GEMM (`CUDA_R_4F_E2M1` x `VEC16_UE4M3`) for the trunk shape.
+pub fn prefill_nvfp4_ok() -> bool {
+    #[cfg(not(gb_no_cuda))]
+    {
+        static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *OK.get_or_init(|| unsafe { ffi::gb_exl3_prefill_nvfp4_ok() != 0 })
+    }
+    #[cfg(gb_no_cuda)]
+    {
+        false
+    }
+}
+
+/// Bytes of one NVFP4 resident weight shadow plane: packed E2M1 `[N, K/2]` + swizzled UE4M3 scales, both 256-aligned.
+pub fn prefill_nvfp4_weight_bytes(k: usize, n: usize) -> usize {
+    let a = |x: usize| (x + 255) & !255;
+    a(k * n / 2) + a((n / 128) * (k / 64) * 512)
+}
+
+/// Boot-time pre-warm of the NVFP4 shape cache over the canonical chunk ladder.
+pub fn prefill_nvfp4_prewarm(shapes: &[(usize, usize)], st: &Stream) -> Result<(), CudaError> {
+    let mut flat = Vec::with_capacity(shapes.len() * 2);
+    for &(k, n) in shapes {
+        if k > i32::MAX as usize || n > i32::MAX as usize {
+            return Err(INVALID);
+        }
+        flat.push(k as i32);
+        flat.push(n as i32);
+    }
+    #[cfg(not(gb_no_cuda))]
+    unsafe {
+        CudaError::check(ffi::gb_exl3_prefill_nvfp4_prewarm(flat.as_ptr(), shapes.len() as i32, st.raw()))
+    }
+    #[cfg(gb_no_cuda)]
+    {
+        let _ = (&flat, shapes, st);
+        Err(CudaError(-1))
+    }
+}
+
+/// Clear the resident NVFP4 weight shadow registry.
+pub fn prefill_nvfp4_shadow_clear() -> Result<(), CudaError> {
+    #[cfg(not(gb_no_cuda))]
+    unsafe {
+        CudaError::check(ffi::gb_exl3_prefill_nvfp4_shadow_clear())
+    }
+    #[cfg(gb_no_cuda)]
+    {
+        Err(CudaError(-1))
+    }
+}
+
+/// Scratch bytes of the single-linear NVFP4 prefill entry (test path).
+pub fn prefill_nvfp4_scratch_bytes(m: usize, k: usize, n: usize) -> usize {
+    #[cfg(not(gb_no_cuda))]
+    unsafe {
+        ffi::gb_exl3_prefill_nvfp4_scratch_bytes(m as i32, k as i32, n as i32)
     }
     #[cfg(gb_no_cuda)]
     {
@@ -1076,9 +1713,83 @@ impl Exl3Weights {
         prefill_scratch_bytes(m, self.k, self.n)
     }
 
-    #[cfg(not(gb_no_cuda))]
-    fn bias_ptr(&self) -> *const core::ffi::c_void {
+    pub fn bias_ptr(&self) -> *const core::ffi::c_void {
         self.bias.as_ref().map_or(core::ptr::null(), |b| b.ptr() as *const _)
+    }
+
+    /// Raw device pointer of the trellis (the key of the P-6 resident FP8 shadow registry).
+    pub fn trellis_ptr(&self) -> *const core::ffi::c_void {
+        self.trellis.ptr() as *const _
+    }
+
+    /// The rotate-in `suh` fp16 `[K]` buffer.
+    pub fn suh_buf(&self) -> &DevBuf {
+        &self.suh
+    }
+
+    /// The rotate-out `svh` fp16 `[N]` buffer.
+    pub fn svh_buf(&self) -> &DevBuf {
+        &self.svh
+    }
+
+    /// The optional bias fp16 `[N]` buffer.
+    pub fn bias_buf(&self) -> Option<&DevBuf> {
+        self.bias.as_ref()
+    }
+
+    /// The codebook as the kernels' integer code (3INST=0, MCG=1, MUL1=2).
+    pub fn cb_code(&self) -> i32 {
+        codebook_code(self.codebook)
+    }
+
+    /// Unpack one projection into an external resident E4M3 shadow plane and register it by trellis pointer (P-6).
+    pub fn shadow_add(&self, dst: &mut DevBuf, off: usize, st: &Stream) -> Result<(), CudaError> {
+        let need = self.k * self.n;
+        if off % 256 != 0 || off.checked_add(need).is_none_or(|e| e > dst.bytes()) {
+            return Err(INVALID);
+        }
+        #[cfg(not(gb_no_cuda))]
+        unsafe {
+            CudaError::check(ffi::gb_exl3_prefill_fp8_shadow_build(
+                self.trellis.ptr(),
+                self.k as i32,
+                self.n as i32,
+                self.k2 as i32,
+                codebook_code(self.codebook),
+                dst.ptr_at(off),
+                st.raw(),
+            ))
+        }
+        #[cfg(gb_no_cuda)]
+        {
+            let _ = (dst, off, st);
+            Err(CudaError(-1))
+        }
+    }
+
+    /// Wave 5B: unpack one projection into an external resident NVFP4 shadow plane and register it by trellis pointer.
+    pub fn shadow_add_nvfp4(&self, dst: &mut DevBuf, off: usize, st: &Stream) -> Result<(), CudaError> {
+        let need = prefill_nvfp4_weight_bytes(self.k, self.n);
+        if off % 256 != 0 || off.checked_add(need).is_none_or(|e| e > dst.bytes()) {
+            return Err(INVALID);
+        }
+        #[cfg(not(gb_no_cuda))]
+        unsafe {
+            CudaError::check(ffi::gb_exl3_prefill_nvfp4_shadow_build(
+                self.trellis.ptr(),
+                self.k as i32,
+                self.n as i32,
+                self.k2 as i32,
+                codebook_code(self.codebook),
+                dst.ptr_at(off),
+                st.raw(),
+            ))
+        }
+        #[cfg(gb_no_cuda)]
+        {
+            let _ = (dst, off, st);
+            Err(CudaError(-1))
+        }
     }
 
     fn check_io(&self, x: &DevBuf, y: &DevBuf, m: usize, x_dtype: Dtype, y_dtype: Dtype) -> Result<(), CudaError> {
@@ -1305,6 +2016,50 @@ impl Exl3Weights {
         }
     }
 
+    /// Wave 5B single-linear NVFP4 prefill (test / non-pipe path): rotate_in + E2M1/UE4M3 quant -> unpack or shadow
+    /// -> cublasLt NVFP4 GEMM -> rotate_out with no dequant scale. Row invariant; quality gate is the format's floor.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_prefill_pinned_nvfp4(
+        &self,
+        x: &DevBuf,
+        y: &mut DevBuf,
+        m: usize,
+        dtype: Dtype,
+        scratch: &mut DevBuf,
+        st: &Stream,
+    ) -> Result<(), CudaError> {
+        self.check_io(x, y, m, dtype, dtype)?;
+        if self.k % 128 != 0 || self.n % 128 != 0 || scratch.bytes() < prefill_nvfp4_scratch_bytes(m, self.k, self.n) {
+            return Err(INVALID);
+        }
+        #[cfg(not(gb_no_cuda))]
+        unsafe {
+            CudaError::check(ffi::gb_exl3_prefill_pinned_nvfp4(
+                x.ptr(),
+                dtype as i32,
+                self.trellis.ptr(),
+                self.suh.ptr(),
+                self.svh.ptr(),
+                self.bias_ptr(),
+                y.ptr(),
+                dtype as i32,
+                m as i32,
+                self.k as i32,
+                self.n as i32,
+                self.k2 as i32,
+                codebook_code(self.codebook),
+                scratch.ptr(),
+                scratch.bytes(),
+                st.raw(),
+            ))
+        }
+        #[cfg(gb_no_cuda)]
+        {
+            let _ = (x, y, m, dtype, scratch, st);
+            Err(CudaError(-1))
+        }
+    }
+
     /// The E4M3 prefill arm: `y [m, n] = layer(x [m, k])` with W_q and the rotated input quantized to E4M3 and the GEMM on
     /// `cublasLt`'s FP8 tensor cores (see `csrc/exl3_linear.cu`). Row invariant for every `m >= 1`; same rotations and
     /// `x`/`y` contract as [`Exl3Weights::forward_prefill_pinned`], except that its numerics are the FP8 ones (measured
@@ -1402,6 +2157,313 @@ impl Exl3Weights {
         #[cfg(gb_no_cuda)]
         {
             let _ = (gate, up, scratch, st);
+            Err(CudaError(-1))
+        }
+    }
+
+    /// The pipelined prefill pair: two FP8 linears (`self`, `w1`) of identical `(k, n)` applied to the same bf16 input `x`
+    /// (`q|gate`, `k|v`, `mlp.gate|mlp.up`). Weight `self` unpacks on `st`, weight `w1` unpacks on the auxiliary `aux`
+    /// stream and overlaps `self`'s GEMM and epilogue (and `w1`'s quantization), hiding half the weight-unpack cost of a
+    /// pair. Same bits as two [`Exl3Weights::forward_prefill_pinned_fp8`] calls on the same input and scratch; `scratch`
+    /// is sized by [`prefill_fp8_pair_scratch_bytes`]. `aux` must be a nonblocking stream of the model's device.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_prefill_pinned_fp8_pair(
+        &self,
+        w1: &Exl3Weights,
+        x: &DevBuf,
+        y0: &mut DevBuf,
+        y1: &mut DevBuf,
+        m: usize,
+        dtype: Dtype,
+        scratch: &mut DevBuf,
+        st: &Stream,
+        aux: &Stream,
+    ) -> Result<(), CudaError> {
+        if self.k != w1.k
+            || self.n != w1.n
+            || m < 1
+            || x.bytes() < m * self.k * 2
+            || y0.bytes() < m * self.n * dtype.size()
+            || y1.bytes() < m * self.n * dtype.size()
+            || scratch.bytes() < prefill_fp8_pair_scratch_bytes(m, self.k, self.n)
+        {
+            return Err(INVALID);
+        }
+        #[cfg(not(gb_no_cuda))]
+        unsafe {
+            CudaError::check(ffi::gb_exl3_prefill_pinned_fp8_pair(
+                x.ptr(),
+                dtype as i32,
+                self.trellis.ptr(),
+                self.suh.ptr(),
+                self.svh.ptr(),
+                self.bias_ptr(),
+                y0.ptr(),
+                w1.trellis.ptr(),
+                w1.suh.ptr(),
+                w1.svh.ptr(),
+                w1.bias_ptr(),
+                y1.ptr(),
+                dtype as i32,
+                m as i32,
+                self.k as i32,
+                self.n as i32,
+                self.k2 as i32,
+                codebook_code(self.codebook),
+                w1.k2 as i32,
+                codebook_code(w1.codebook),
+                scratch.ptr(),
+                scratch.bytes(),
+                st.raw(),
+                aux.raw(),
+            ))
+        }
+        #[cfg(gb_no_cuda)]
+        {
+            let _ = (w1, y0, y1, scratch, st, aux);
+            Err(CudaError(-1))
+        }
+    }
+
+    /// One projection of the cross-projection FP8 prefill pipeline: `self`'s weight is either already preloaded in a
+    /// `W_q8` plane by the previous call's aux-stream unpack, or unpacked on `st`; when `next` is `Some`, its weight is
+    /// unpacked on `aux` into the other plane behind this projection's input stage, GEMM and epilogue. `x` drives the
+    /// rotate-input form; `gate_up` (gate, up bf16 `[m, k]`) drives the fused SwiGLU form. The scratch layout is set by
+    /// [`prefill_fp8_pipe_reset`]; same bits as [`Exl3Weights::forward_prefill_pinned_fp8`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_prefill_pinned_fp8_pipe(
+        &self,
+        next: Option<&Exl3Weights>,
+        x: Option<&DevBuf>,
+        gate_up: Option<(&DevBuf, &DevBuf)>,
+        y: &mut DevBuf,
+        m: usize,
+        dtype: Dtype,
+        scratch: &mut DevBuf,
+        st: &Stream,
+        aux: &Stream,
+    ) -> Result<(), CudaError> {
+        if m == 0 || y.bytes() < m * self.n * dtype.size() || self.k % 128 != 0 || self.n % 128 != 0 {
+            return Err(INVALID);
+        }
+        let (xp, gp, up_p, x_dt): (*const core::ffi::c_void, *const core::ffi::c_void, *const core::ffi::c_void, i32) =
+            match (x, gate_up) {
+                (Some(x), None) => {
+                    if x.bytes() < m * self.k * 2 {
+                        return Err(INVALID);
+                    }
+                    (x.ptr() as *const _, core::ptr::null(), core::ptr::null(), dtype as i32)
+                }
+                (None, Some((g, u))) => {
+                    if g.bytes() < m * self.k * 2 || u.bytes() < m * self.k * 2 {
+                        return Err(INVALID);
+                    }
+                    (core::ptr::null(), g.ptr() as *const _, u.ptr() as *const _, Dtype::BF16 as i32)
+                }
+                _ => return Err(INVALID),
+            };
+        let (nt, nk, nn, nk2, ncb): (*const core::ffi::c_void, i32, i32, i32, i32) = match next {
+            Some(w) => (w.trellis.ptr() as *const _, w.k as i32, w.n as i32, w.k2 as i32, codebook_code(w.codebook)),
+            None => (core::ptr::null(), 0, 0, 0, 0),
+        };
+        #[cfg(not(gb_no_cuda))]
+        unsafe {
+            CudaError::check(ffi::gb_exl3_prefill_pinned_fp8_pipe(
+                xp,
+                x_dt,
+                gp,
+                up_p,
+                self.trellis.ptr(),
+                self.suh.ptr(),
+                self.svh.ptr(),
+                self.bias_ptr(),
+                y.ptr(),
+                dtype as i32,
+                m as i32,
+                self.k as i32,
+                self.n as i32,
+                self.k2 as i32,
+                codebook_code(self.codebook),
+                nt,
+                nk,
+                nn,
+                nk2,
+                ncb,
+                scratch.ptr(),
+                scratch.bytes(),
+                st.raw(),
+                aux.raw(),
+            ))
+        }
+        #[cfg(gb_no_cuda)]
+        {
+            let _ = (xp, x_dt, gp, up_p, nt, nk, nn, nk2, ncb, m, dtype, scratch, st, aux);
+            Err(CudaError(-1))
+        }
+    }
+
+    /// Extended pipe call: `pre_idx >= 0` skips the rotate/SwiGLU input stage and consumes the pre-quantized xq/rs plane
+    /// `pre_idx` written by [`prefill_fp8_pipe_rotate_in_multi`]; `epi == 1` skips the rotate-out epilogue so the raw
+    /// bf16 GEMM plane `c` is left for a fused post-norm kernel (getters [`prefill_fp8_pipe_last_c`], `_last_rs`,
+    /// `_last_wscale`). Same bits as [`Exl3Weights::forward_prefill_pinned_fp8_pipe`] for `pre_idx = -1, epi = 0`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_prefill_pinned_fp8_pipe_ex(
+        &self,
+        next: Option<&Exl3Weights>,
+        x: Option<&DevBuf>,
+        gate_up: Option<(&DevBuf, &DevBuf)>,
+        y: &mut DevBuf,
+        m: usize,
+        dtype: Dtype,
+        scratch: &mut DevBuf,
+        st: &Stream,
+        aux: &Stream,
+        pre_idx: i32,
+        epi: i32,
+    ) -> Result<(), CudaError> {
+        if m == 0
+            || y.bytes() < m * self.n * dtype.size()
+            || self.k % 128 != 0
+            || self.n % 128 != 0
+            || !(-1..=3).contains(&pre_idx)
+            || (epi != 0 && epi != 1)
+        {
+            return Err(INVALID);
+        }
+        let (xp, gp, up_p, x_dt): (*const core::ffi::c_void, *const core::ffi::c_void, *const core::ffi::c_void, i32) =
+            match (x, gate_up) {
+                (Some(x), None) => {
+                    if x.bytes() < m * self.k * 2 {
+                        return Err(INVALID);
+                    }
+                    (x.ptr() as *const _, core::ptr::null(), core::ptr::null(), dtype as i32)
+                }
+                (None, Some((g, u))) => {
+                    if g.bytes() < m * self.k * 2 || u.bytes() < m * self.k * 2 {
+                        return Err(INVALID);
+                    }
+                    (core::ptr::null(), g.ptr() as *const _, u.ptr() as *const _, Dtype::BF16 as i32)
+                }
+                _ => return Err(INVALID),
+            };
+        let (nt, nk, nn, nk2, ncb): (*const core::ffi::c_void, i32, i32, i32, i32) = match next {
+            Some(w) => (w.trellis.ptr() as *const _, w.k as i32, w.n as i32, w.k2 as i32, codebook_code(w.codebook)),
+            None => (core::ptr::null(), 0, 0, 0, 0),
+        };
+        #[cfg(not(gb_no_cuda))]
+        unsafe {
+            CudaError::check(ffi::gb_exl3_prefill_pinned_fp8_pipe_ex(
+                xp,
+                x_dt,
+                gp,
+                up_p,
+                self.trellis.ptr(),
+                self.suh.ptr(),
+                self.svh.ptr(),
+                self.bias_ptr(),
+                y.ptr(),
+                dtype as i32,
+                m as i32,
+                self.k as i32,
+                self.n as i32,
+                self.k2 as i32,
+                codebook_code(self.codebook),
+                nt,
+                nk,
+                nn,
+                nk2,
+                ncb,
+                scratch.ptr(),
+                scratch.bytes(),
+                st.raw(),
+                aux.raw(),
+                pre_idx,
+                epi,
+            ))
+        }
+        #[cfg(gb_no_cuda)]
+        {
+            let _ = (xp, x_dt, gp, up_p, nt, nk, nn, nk2, ncb, m, dtype, scratch, st, aux, pre_idx, epi);
+            Err(CudaError(-1))
+        }
+    }
+
+    /// The folded FP8 MLP pipeline: `gate` (`self`) -> `up` -> fused rotate-out + SwiGLU + down rotate-in + E4M3 quant
+    /// -> `down`, with `next` preloaded behind down's GEMM. `y` is `mlp_down`; with `skip_down_epi` the final rotate-out
+    /// is skipped and the raw bf16 GEMM plane is left for [`crate::muse_glimmer`]'s fused post-norm kernel.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_prefill_pinned_fp8_pipe_mlp(
+        &self,
+        up: &Exl3Weights,
+        down: &Exl3Weights,
+        x: &DevBuf,
+        y: &mut DevBuf,
+        m: usize,
+        dtype: Dtype,
+        next: Option<&Exl3Weights>,
+        scratch: &mut DevBuf,
+        st: &Stream,
+        aux: &Stream,
+        skip_down_epi: bool,
+    ) -> Result<(), CudaError> {
+        if m == 0
+            || self.k != up.k
+            || self.n != up.n
+            || down.k != self.n
+            || down.n != self.k
+            || x.bytes() < m * self.k * 2
+            || y.bytes() < m * down.n * dtype.size()
+        {
+            return Err(INVALID);
+        }
+        let (nt, nk, nn, nk2, ncb): (*const core::ffi::c_void, i32, i32, i32, i32) = match next {
+            Some(w) => (w.trellis.ptr() as *const _, w.k as i32, w.n as i32, w.k2 as i32, codebook_code(w.codebook)),
+            None => (core::ptr::null(), 0, 0, 0, 0),
+        };
+        #[cfg(not(gb_no_cuda))]
+        unsafe {
+            CudaError::check(ffi::gb_exl3_prefill_pinned_fp8_pipe_mlp(
+                x.ptr(),
+                dtype as i32,
+                m as i32,
+                self.k as i32,
+                self.n as i32,
+                down.n as i32,
+                self.trellis.ptr(),
+                self.suh.ptr(),
+                self.svh.ptr(),
+                self.bias_ptr(),
+                self.k2 as i32,
+                codebook_code(self.codebook),
+                up.trellis.ptr(),
+                up.suh.ptr(),
+                up.svh.ptr(),
+                up.bias_ptr(),
+                up.k2 as i32,
+                codebook_code(up.codebook),
+                down.trellis.ptr(),
+                down.suh.ptr(),
+                down.svh.ptr(),
+                down.bias_ptr(),
+                down.k2 as i32,
+                codebook_code(down.codebook),
+                y.ptr(),
+                dtype as i32,
+                nt,
+                nk,
+                nn,
+                nk2,
+                ncb,
+                scratch.ptr(),
+                scratch.bytes(),
+                st.raw(),
+                aux.raw(),
+                i32::from(skip_down_epi),
+            ))
+        }
+        #[cfg(gb_no_cuda)]
+        {
+            let _ = (up, down, x, y, m, dtype, next, scratch, st, aux, skip_down_epi, nt, nk, nn, nk2, ncb);
             Err(CudaError(-1))
         }
     }

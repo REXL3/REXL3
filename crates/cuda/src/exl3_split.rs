@@ -412,7 +412,8 @@ pub fn forward_pre_workspace_bytes(m: usize, k: usize, n: usize, sk: usize) -> u
 }
 
 /// Decode path on an input already rotated into `ws`'s first bytes (the plain 1..=16-row form, or plain row-major above 16
-/// rows where the one-pass kernel loops over its 16-row passes): `y [m, N]` = the layer on that input with plan
+/// rows through the multi-pass kernel with `FRAG = false` for the Muse-Glimmer widths at `wk = 4`, else the one-pass
+/// kernel's 16-row loop): `y [m, N]` = the layer on that input with plan
 /// `(sk, wk)` (`(0, 0)` = [`Exl3Weights::plan`]), finishing into `y` (`z = null`, so the kernel adds the splits itself).
 /// 1..=[`BATCH_MAX_ROWS`] rows, integer widths only. A layer's bits are [`Exl3Weights::forward_planned`]'s at the same plan.
 /// Asynchronous on `st`; `ws` needs [`forward_pre_workspace_bytes`] bytes.
@@ -465,6 +466,167 @@ pub fn forward_pre(
     {
         let _ = (sk, wk, ws, st);
         Err(CudaError(-1))
+    }
+}
+
+/// Byte offset of the `sk > 1` fp32 partials `z[sk][m][n]` inside a workspace sized by [`forward_pre_workspace_bytes`]
+/// (`linear_workspace_bytes_planned`): the rotated input occupies the first `xf` bytes (whole 16-row tiles, 256-aligned)
+/// and `z` follows. This is the pointer `gb_mg_postnorm_rot_out` reads.
+pub fn partials_offset(m: usize, k: usize) -> usize {
+    ((m + 15) / 16 * 16 * k * 2).div_ceil(256) * 256
+}
+
+/// [`forward_pre`] that stops at the partials: the same GEMM kernel (and the same plan) on the already-rotated input
+/// in `ws`'s first bytes, writing its `sk` fp32 partials `z[sk][m][n]` at [`partials_offset`] and finishing nothing.
+/// Same bits as the partials `forward_pre` hands its `rot_out` (`rotate_out` over `z` in split order). 1 <= m <=
+/// [`BATCH_MAX_ROWS`], integer widths only, `sk > 1`. Returns the byte offset of `z` in `ws`. Asynchronous on `st`.
+pub fn forward_pre_partials(
+    w: &Exl3Weights,
+    m: usize,
+    sk: usize,
+    wk: usize,
+    ws: &DevBuf,
+    st: &Stream,
+) -> Result<usize, CudaError> {
+    if w.k2 % 2 != 0 || m == 0 || m > BATCH_MAX_ROWS || sk <= 1 || sk > 64 || (wk != 4 && wk != 8) || (w.k / 16) % (sk * wk) != 0
+    {
+        return Err(INVALID);
+    }
+    let xf = partials_offset(m, w.k);
+    let need = xf.checked_add(sk * m * w.n * 4).ok_or(INVALID)?;
+    if ws.bytes() < need {
+        return Err(INVALID);
+    }
+    #[cfg(not(gb_no_cuda))]
+    let rc: Result<(), CudaError> = unsafe {
+        CudaError::check(ffi::gb_exl3_linear_ex_pre(
+            w.trellis.ptr(),
+            w.n as i32,
+            w.svh.ptr(),
+            w.bias.as_ref().map_or(core::ptr::null(), |b| b.ptr() as *const _),
+            core::ptr::null_mut(),
+            Dtype::BF16 as i32,
+            m as i32,
+            w.k as i32,
+            w.n as i32,
+            w.bits as i32,
+            codebook_code(w.codebook),
+            sk as i32,
+            wk as i32,
+            ws.ptr_at(xf),
+            ws.ptr(),
+            ws.bytes(),
+            0,
+            st.raw(),
+        ))
+    };
+    #[cfg(gb_no_cuda)]
+    let rc: Result<(), CudaError> = {
+        let _ = (ws, st);
+        Err(INVALID)
+    };
+    rc?;
+    Ok(xf)
+}
+
+/// [`Exl3Weights::forward_planned`] that stops at the partials (see [`forward_pre_partials`]): rotates `x` into `ws` and
+/// runs the decode GEMM at plan `(sk, wk)`, writing `z[sk][m][n]` fp32 at [`partials_offset`] and finishing nothing.
+/// Same bits as the partials `forward_planned` hands `rotate_out`. 1 <= m <= [`BATCH_MAX_ROWS`], integer widths, `sk > 1`.
+/// Returns the byte offset of `z` in `ws`. Asynchronous on `st`.
+pub fn forward_partials(
+    w: &Exl3Weights,
+    x: &DevBuf,
+    m: usize,
+    x_dtype: Dtype,
+    sk: usize,
+    wk: usize,
+    ws: &DevBuf,
+    st: &Stream,
+) -> Result<usize, CudaError> {
+    if w.k2 % 2 != 0 || m == 0 || m > BATCH_MAX_ROWS || x_dtype != Dtype::BF16 || sk <= 1 || sk > 64 || (wk != 4 && wk != 8) {
+        return Err(INVALID);
+    }
+    if x.bytes() < m * w.k * 2 || (w.k / 16) % (sk * wk) != 0 {
+        return Err(INVALID);
+    }
+    let xf = partials_offset(m, w.k);
+    let need = xf.checked_add(sk * m * w.n * 4).ok_or(INVALID)?;
+    if ws.bytes() < need {
+        return Err(INVALID);
+    }
+    #[cfg(not(gb_no_cuda))]
+    let rc: Result<(), CudaError> = unsafe {
+        CudaError::check(ffi::gb_exl3_linear_ex(
+            x.ptr(),
+            x_dtype as i32,
+            w.trellis.ptr(),
+            w.n as i32,
+            w.suh.ptr(),
+            w.svh.ptr(),
+            w.bias.as_ref().map_or(core::ptr::null(), |b| b.ptr() as *const _),
+            core::ptr::null_mut(),
+            Dtype::BF16 as i32,
+            m as i32,
+            w.k as i32,
+            w.n as i32,
+            w.bits as i32,
+            codebook_code(w.codebook),
+            sk as i32,
+            wk as i32,
+            ws.ptr_at(xf),
+            ws.ptr(),
+            ws.bytes(),
+            st.raw(),
+        ))
+    };
+    #[cfg(gb_no_cuda)]
+    let rc: Result<(), CudaError> = {
+        let _ = (x, ws, st);
+        Err(INVALID)
+    };
+    rc?;
+    Ok(xf)
+}
+
+/// Finish `sk > 1` fp32 partials written by [`forward_partials`] / [`forward_pre_partials`] into `ws` at `c_off` with
+/// the fused rotate-out + post-norm kernel on the layer's own `svh`/`bias` (see
+/// [`crate::muse_glimmer::postnorm_rot_out`]). Bit-identical to `rotate_out` over the partials followed by `postnorm`.
+#[allow(clippy::too_many_arguments)]
+pub fn finish_partials_postnorm(
+    w: &Exl3Weights,
+    ws: &DevBuf,
+    c_off: usize,
+    sk: usize,
+    post_w: &DevBuf,
+    res: &mut DevBuf,
+    next_w: &DevBuf,
+    normed: &mut DevBuf,
+    rows: usize,
+    hidden: usize,
+    post_eps: f32,
+    eps: f32,
+    st: &Stream,
+) -> Result<(), CudaError> {
+    if w.n != hidden {
+        return Err(INVALID);
+    }
+    unsafe {
+        crate::muse_glimmer::postnorm_rot_out(
+            ws,
+            c_off,
+            &w.svh,
+            w.bias.as_ref(),
+            post_w,
+            res,
+            next_w,
+            normed,
+            rows,
+            hidden,
+            sk,
+            post_eps,
+            eps,
+            st,
+        )
     }
 }
 

@@ -9,7 +9,8 @@
 //! check them on any host; GPU differential tests live in `tests/muse_glimmer_exact.rs` and skip without a device.
 //!
 //! Attention contract: one warp owns each (row, head, slice) and (row, head). A row's visible key range `[lo, p]` is cut into
-//! `nsplit = min(ceil(len / chunk), SPLIT_MAX)` slices (chunk 128 for a sliding-window layer, 512 for a global one) by a
+//! `nsplit = min(ceil(len / chunk), SPLIT_MAX)` slices (chunk 128 on decode rows < 512 and 512 on prefill rows >= 512 for a
+//! sliding-window layer, 512 for a global one) by a
 //! rule of that row's own length and the layer's window, so a row's output bits depend only
 //! on its `(q, gate, pos, slot)` and its slot's K/V pages — never on the batch size, other rows, or decode-vs-prefill
 //! chunking. [`attn_decode`] and [`attn_prefill`] run the exact same two kernels (`attn_prefill` passes a null slots pointer
@@ -28,10 +29,12 @@ pub const Q4_RECORD_BYTES: usize = 68;
 pub const SPLIT_MAX: usize = 64;
 /// Keys per slice of a global layer (`window == 0`) before the [`SPLIT_MAX`] cap.
 pub const SPLIT_CHUNK: usize = 512;
-/// Keys per slice of a sliding-window layer (`window > 0`) before the [`SPLIT_MAX`] cap: 1024/2048-key windows split into
-/// 8/16 slices, so the 128-SM decode launches 64/128 CTAs at a 16-row verify instead of 32. Depends on `window` alone,
-/// never on the row count, so a row's bits stay identical across batch sizes and decode-vs-prefill.
+/// Keys per slice of a sliding-window layer (`window > 0`) on decode calls (`rows < 512`): 128. Kept at 128 so decode
+/// attention keeps its 8/16 slices and full SM occupancy.
 pub const SWA_SPLIT_CHUNK: usize = 128;
+/// Keys per slice of a sliding-window layer (`window > 0`) on prefill calls (`rows >= 512`): 512 (4 slices for 2048 keys,
+/// fewer partials and a much shorter reduce; the Wave-4B-2 prefill win).
+pub const SWA_PREFILL_CHUNK: usize = 512;
 
 /// Keys per slice of a layer: [`SWA_SPLIT_CHUNK`] when `window > 0`, else [`SPLIT_CHUNK`] (the kernel's `split_chunk_size`).
 pub fn split_chunk_for(window: usize) -> usize {
@@ -80,6 +83,7 @@ mod ffi {
             n_slots: i32,
             scale: f32,
             max_pos_hint: i32,
+            prefill_mode: i32,
             stream: *mut c_void,
         ) -> i32;
         pub fn gb_mg_attn_reduce(
@@ -93,6 +97,7 @@ mod ffi {
             heads: i32,
             window: i32,
             n_slots: i32,
+            prefill_mode: i32,
             stream: *mut c_void,
         ) -> i32;
         pub fn gb_mg_attn_reduce_rot_in(
@@ -107,6 +112,7 @@ mod ffi {
             heads: i32,
             window: i32,
             n_slots: i32,
+            prefill_mode: i32,
             stream: *mut c_void,
         ) -> i32;
         pub fn gb_mg_scale_softcap(
@@ -130,6 +136,61 @@ mod ffi {
             eps: f32,
             stream: *mut c_void,
         ) -> i32;
+        #[allow(clippy::too_many_arguments)]
+        pub fn gb_mg_postnorm_rot_out(
+            c: *const c_void,
+            svh: *const c_void,
+            bias: *const c_void,
+            post_w: *const c_void,
+            res: *mut c_void,
+            next_w: *const c_void,
+            normed: *mut c_void,
+            rows: i32,
+            hidden: i32,
+            sk: i32,
+            post_eps: f32,
+            eps: f32,
+            stream: *mut c_void,
+        ) -> i32;
+        #[allow(clippy::too_many_arguments)]
+        pub fn gb_mg_attn_prefill_fa2(
+            q: *const c_void,
+            slots: *const c_void,
+            slot0: i32,
+            pos: *const c_void,
+            block_table: *const c_void,
+            k_cache: *const c_void,
+            v_cache: *const c_void,
+            out: *mut c_void,
+            gate: *const c_void,
+            rows: i32,
+            heads: i32,
+            kv_heads: i32,
+            window: i32,
+            ring_pages: i32,
+            kv_fmt: i32,
+            max_pages: i32,
+            n_slots: i32,
+            scale: f32,
+            stream: *mut c_void,
+        ) -> i32;
+        #[allow(clippy::too_many_arguments)]
+        pub fn gb_mg_postnorm_rot_out_bf16(
+            c: *const c_void,
+            svh: *const c_void,
+            bias: *const c_void,
+            rs: *const c_void,
+            wscale: f32,
+            post_w: *const c_void,
+            res: *mut c_void,
+            next_w: *const c_void,
+            normed: *mut c_void,
+            rows: i32,
+            hidden: i32,
+            post_eps: f32,
+            eps: f32,
+            stream: *mut c_void,
+        ) -> i32;
         pub fn gb_mg_swiglu_rot_in(
             gate: *const c_void,
             up: *const c_void,
@@ -137,6 +198,67 @@ mod ffi {
             xh: *mut c_void,
             rows: i32,
             k: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        pub fn gb_mg_node_write(
+            k: *const c_void,
+            v: *const c_void,
+            node_k: *mut c_void,
+            node_v: *mut c_void,
+            rows: i32,
+            kv_heads: i32,
+            kv_fmt: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        pub fn gb_mg_attn_split_tree(
+            q: *const c_void,
+            slots: *const c_void,
+            slot0: i32,
+            pos: *const c_void,
+            row_base: *const c_void,
+            paths: *const c_void,
+            path_stride: i32,
+            node_k: *const c_void,
+            node_v: *const c_void,
+            block_table: *const c_void,
+            k_cache: *const c_void,
+            v_cache: *const c_void,
+            part: *mut c_void,
+            rows: i32,
+            heads: i32,
+            kv_heads: i32,
+            window: i32,
+            ring_pages: i32,
+            kv_fmt: i32,
+            max_pages: i32,
+            n_slots: i32,
+            scale: f32,
+            max_pos_hint: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        pub fn gb_mg_kv_write_rows(
+            node_k: *const c_void,
+            node_v: *const c_void,
+            src_row: *const c_void,
+            slots: *const c_void,
+            pos: *const c_void,
+            block_table: *const c_void,
+            k_cache: *mut c_void,
+            v_cache: *mut c_void,
+            n: i32,
+            kv_heads: i32,
+            max_pages: i32,
+            n_slots: i32,
+            kv_fmt: i32,
+            ring_pages: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        pub fn gb_mg_gather_rows(
+            dst: *mut c_void,
+            src: *const c_void,
+            src_row: *const c_void,
+            n: i32,
+            row_elems: i32,
             stream: *mut c_void,
         ) -> i32;
     }
@@ -319,6 +441,7 @@ fn attn_run(
     scale: f32,
     max_pos_hint: usize,
     st: &Stream,
+    prefill: bool,
 ) -> Result<(), CudaError> {
     if rows == 0 {
         return Ok(());
@@ -344,6 +467,7 @@ fn attn_run(
             i(n_slots)?,
             scale,
             i(max_pos_hint)?,
+            prefill as i32,
             st.raw(),
         )
     })?;
@@ -359,9 +483,310 @@ fn attn_run(
             i(heads)?,
             i(window)?,
             i(n_slots)?,
+            prefill as i32,
             st.raw(),
         )
     })
+}
+
+/// Write one tree window's node K/V (bf16 `[rows, kv_heads, 128]`) into node buffers laid out `[rows, kv_heads,
+/// record_bytes]` in the layer's cache format `kv_fmt` (the exact quantisation of [`kv_write`]).
+pub fn node_write(
+    k: &DevBuf,
+    v: &DevBuf,
+    node_k: &mut DevBuf,
+    node_v: &mut DevBuf,
+    rows: usize,
+    kv_heads: usize,
+    kv_fmt: KvFmt,
+    st: &Stream,
+) -> Result<(), CudaError> {
+    if kv_heads == 0 {
+        return Err(CudaError(1));
+    }
+    need(k, rows * kv_heads * HEAD_DIM * 2, "node_write k")?;
+    need(v, rows * kv_heads * HEAD_DIM * 2, "node_write v")?;
+    let recs = rows * kv_heads * kv_fmt.record_bytes();
+    need(node_k, recs, "node_write node_k")?;
+    need(node_v, recs, "node_write node_v")?;
+    CudaError::check(unsafe {
+        ffi::gb_mg_node_write(k.ptr(), v.ptr(), node_k.ptr(), node_v.ptr(), i(rows)?, i(kv_heads)?, kv_fmt.code(), st.raw())
+    })
+}
+
+/// Tree-window attention (the split pass of [`attn_decode`] over a draft tree): `row_base[r]` is row r's root logical
+/// position (the slot's committed length, keys `0..base` come from the page pool/ring), `paths[r * path_stride + level]`
+/// is the window row of r's ancestor at `level` (root at level 0, -1 past the row), and `node_k`/`node_v` hold the
+/// window rows' K/V records. `gate` and `out` are as in [`attn_decode`].
+#[allow(clippy::too_many_arguments)]
+pub fn attn_decode_tree(
+    q: &DevBuf,
+    gate: Option<&DevBuf>,
+    slots: &DevBuf,
+    pos: &DevBuf,
+    row_base: &DevBuf,
+    paths: &DevBuf,
+    path_stride: usize,
+    node_k: &DevBuf,
+    node_v: &DevBuf,
+    block_table: &DevBuf,
+    k_cache: &DevBuf,
+    v_cache: &DevBuf,
+    part: &mut DevBuf,
+    out: &mut DevBuf,
+    rows: usize,
+    heads: usize,
+    kv_heads: usize,
+    window: usize,
+    ring_pages: usize,
+    kv_fmt: KvFmt,
+    max_pages: usize,
+    scale: f32,
+    max_pos: usize,
+    st: &Stream,
+) -> Result<(), CudaError> {
+    let n_slots = attn_check(
+        q,
+        gate,
+        Some(slots),
+        pos,
+        block_table,
+        k_cache,
+        v_cache,
+        part,
+        out,
+        rows,
+        heads,
+        kv_heads,
+        window,
+        ring_pages,
+        kv_fmt,
+        max_pages,
+        scale,
+    )?;
+    need(row_base, rows * 4, "attn_tree row_base")?;
+    need(paths, rows * path_stride * 4, "attn_tree paths")?;
+    need(node_k, rows * kv_heads * kv_fmt.record_bytes(), "attn_tree node_k")?;
+    need(node_v, rows * kv_heads * kv_fmt.record_bytes(), "attn_tree node_v")?;
+    if rows == 0 {
+        return Ok(());
+    }
+    CudaError::check(unsafe {
+        ffi::gb_mg_attn_split_tree(
+            q.ptr(),
+            slots.ptr(),
+            0,
+            pos.ptr(),
+            row_base.ptr(),
+            paths.ptr(),
+            i(path_stride)?,
+            node_k.ptr(),
+            node_v.ptr(),
+            block_table.ptr(),
+            k_cache.ptr(),
+            v_cache.ptr(),
+            part.ptr(),
+            i(rows)?,
+            i(heads)?,
+            i(kv_heads)?,
+            i(window)?,
+            i(ring_pages)?,
+            kv_fmt.code(),
+            i(max_pages)?,
+            i(n_slots)?,
+            scale,
+            i(max_pos)?,
+            st.raw(),
+        )
+    })?;
+    CudaError::check(unsafe {
+        ffi::gb_mg_attn_reduce(
+            opt_ptr(gate),
+            slots.ptr(),
+            0,
+            pos.ptr(),
+            part.ptr(),
+            out.ptr(),
+            i(rows)?,
+            i(heads)?,
+            i(window)?,
+            i(n_slots)?,
+            0,
+            st.raw(),
+        )
+    })
+}
+
+/// [`attn_decode_tree`] whose output is the EXL3 rotate-in of the gated attention output (fp16 `xh` `[rows, heads * 128]`)
+/// instead of the bf16 attention output: the tree split pass followed by the fused [`attn_reduce_rot_in`] kernel, saving
+/// the bf16 intermediate and the separate rotate-in launch. `suh` is fp16 `[heads * 128]` (the `o_proj` input scale).
+/// Bit-identical to [`attn_decode_tree`] followed by `gb_exl3_rotate_in(out, BF16, suh, xh, rows, heads * 128)`.
+#[allow(clippy::too_many_arguments)]
+pub fn attn_decode_tree_rot_in(
+    q: &DevBuf,
+    gate: Option<&DevBuf>,
+    suh: &DevBuf,
+    slots: &DevBuf,
+    pos: &DevBuf,
+    row_base: &DevBuf,
+    paths: &DevBuf,
+    path_stride: usize,
+    node_k: &DevBuf,
+    node_v: &DevBuf,
+    block_table: &DevBuf,
+    k_cache: &DevBuf,
+    v_cache: &DevBuf,
+    part: &mut DevBuf,
+    xh: &mut DevBuf,
+    rows: usize,
+    heads: usize,
+    kv_heads: usize,
+    window: usize,
+    ring_pages: usize,
+    kv_fmt: KvFmt,
+    max_pages: usize,
+    scale: f32,
+    max_pos: usize,
+    st: &Stream,
+) -> Result<(), CudaError> {
+    let n_slots = attn_check(
+        q,
+        gate,
+        Some(slots),
+        pos,
+        block_table,
+        k_cache,
+        v_cache,
+        part,
+        xh,
+        rows,
+        heads,
+        kv_heads,
+        window,
+        ring_pages,
+        kv_fmt,
+        max_pages,
+        scale,
+    )?;
+    need(row_base, rows * 4, "attn_tree_rot_in row_base")?;
+    need(paths, rows * path_stride * 4, "attn_tree_rot_in paths")?;
+    need(node_k, rows * kv_heads * kv_fmt.record_bytes(), "attn_tree_rot_in node_k")?;
+    need(node_v, rows * kv_heads * kv_fmt.record_bytes(), "attn_tree_rot_in node_v")?;
+    need(suh, heads * HEAD_DIM * 2, "attn_decode_tree_rot_in suh")?;
+    if rows == 0 {
+        return Ok(());
+    }
+    CudaError::check(unsafe {
+        ffi::gb_mg_attn_split_tree(
+            q.ptr(),
+            slots.ptr(),
+            0,
+            pos.ptr(),
+            row_base.ptr(),
+            paths.ptr(),
+            i(path_stride)?,
+            node_k.ptr(),
+            node_v.ptr(),
+            block_table.ptr(),
+            k_cache.ptr(),
+            v_cache.ptr(),
+            part.ptr(),
+            i(rows)?,
+            i(heads)?,
+            i(kv_heads)?,
+            i(window)?,
+            i(ring_pages)?,
+            kv_fmt.code(),
+            i(max_pages)?,
+            i(n_slots)?,
+            scale,
+            i(max_pos)?,
+            st.raw(),
+        )
+    })?;
+    CudaError::check(unsafe {
+        ffi::gb_mg_attn_reduce_rot_in(
+            opt_ptr(gate),
+            slots.ptr(),
+            0,
+            pos.ptr(),
+            part.ptr(),
+            suh.ptr(),
+            xh.ptr(),
+            i(rows)?,
+            i(heads)?,
+            i(window)?,
+            i(n_slots)?,
+            0,
+            st.raw(),
+        )
+    })
+}
+
+/// Commit an accepted tree path: copy node rows `src_row[e]` into the page pool / sliding ring at position `pos[e]` of
+/// slot `slots[e]` (records already in the layer's cache format).
+#[allow(clippy::too_many_arguments)]
+pub fn kv_write_rows(
+    node_k: &DevBuf,
+    node_v: &DevBuf,
+    src_row: &DevBuf,
+    slots: &DevBuf,
+    pos: &DevBuf,
+    block_table: &DevBuf,
+    k_cache: &mut DevBuf,
+    v_cache: &mut DevBuf,
+    n: usize,
+    kv_heads: usize,
+    max_pages: usize,
+    kv_fmt: KvFmt,
+    ring_pages: usize,
+    st: &Stream,
+) -> Result<(), CudaError> {
+    if kv_heads == 0 || max_pages == 0 {
+        return Err(CudaError(1));
+    }
+    let n_slots = table_slots(block_table, max_pages)?;
+    need(node_k, n * kv_heads * kv_fmt.record_bytes(), "kv_write_rows node_k")?;
+    need(node_v, n * kv_heads * kv_fmt.record_bytes(), "kv_write_rows node_v")?;
+    need(src_row, n * 4, "kv_write_rows src_row")?;
+    need(slots, n * 4, "kv_write_rows slots")?;
+    need(pos, n * 4, "kv_write_rows pos")?;
+    need(block_table, max_pages * 4, "kv_write_rows block_table")?;
+    need(k_cache, kv_fmt.page_bytes(kv_heads), "kv_write_rows k_cache")?;
+    need(v_cache, kv_fmt.page_bytes(kv_heads), "kv_write_rows v_cache")?;
+    CudaError::check(unsafe {
+        ffi::gb_mg_kv_write_rows(
+            node_k.ptr(),
+            node_v.ptr(),
+            src_row.ptr(),
+            slots.ptr(),
+            pos.ptr(),
+            block_table.ptr(),
+            k_cache.ptr(),
+            v_cache.ptr(),
+            i(n)?,
+            i(kv_heads)?,
+            i(max_pages)?,
+            i(n_slots)?,
+            kv_fmt.code(),
+            i(ring_pages)?,
+            st.raw(),
+        )
+    })
+}
+
+/// Gather `n` rows of `row_elems` bf16 from `src[src_row[e]]` into `dst[e]`.
+pub fn gather_rows(
+    dst: &mut DevBuf,
+    src: &DevBuf,
+    src_row: &DevBuf,
+    n: usize,
+    row_elems: usize,
+    st: &Stream,
+) -> Result<(), CudaError> {
+    need(dst, n * row_elems * 2, "gather_rows dst")?;
+    need(src_row, n * 4, "gather_rows src_row")?;
+    CudaError::check(unsafe { ffi::gb_mg_gather_rows(dst.ptr(), src.ptr(), src_row.ptr(), i(n)?, i(row_elems)?, st.raw()) })
 }
 
 /// Decode / verify attention: row r reads slot `slots[r]` at position `pos[r]`. q bf16 `[rows, heads, 128]`; gate bf16
@@ -431,6 +856,237 @@ pub fn attn_decode(
         n_slots,
         scale,
         0,
+        st,
+        false,
+    )
+}
+
+/// Prefill variant of [`attn_decode`]: identical kernels with the sliding-window split chunk 512 (prefill), not 128 (decode).
+pub fn attn_decode_prefill(
+    q: &DevBuf,
+    gate: Option<&DevBuf>,
+    slots: &DevBuf,
+    pos: &DevBuf,
+    block_table: &DevBuf,
+    k_cache: &DevBuf,
+    v_cache: &DevBuf,
+    part: &mut DevBuf,
+    out: &mut DevBuf,
+    rows: usize,
+    heads: usize,
+    kv_heads: usize,
+    window: usize,
+    ring_pages: usize,
+    kv_fmt: KvFmt,
+    max_pages: usize,
+    scale: f32,
+    st: &Stream,
+) -> Result<(), CudaError> {
+    let n_slots = attn_check(
+        q,
+        gate,
+        Some(slots),
+        pos,
+        block_table,
+        k_cache,
+        v_cache,
+        part,
+        out,
+        rows,
+        heads,
+        kv_heads,
+        window,
+        ring_pages,
+        kv_fmt,
+        max_pages,
+        scale,
+    )?;
+    attn_run(
+        q,
+        gate,
+        Some(slots),
+        0,
+        pos,
+        block_table,
+        k_cache,
+        v_cache,
+        part,
+        out,
+        rows,
+        heads,
+        kv_heads,
+        window,
+        ring_pages,
+        kv_fmt,
+        max_pages,
+        n_slots,
+        scale,
+        0,
+        st,
+        true,
+    )
+}
+
+/// P-3: single-pass 16:1 GQA BF16 FlashAttention-2 prefill attention (`rows > 128`, 32Q/2KV only): same inputs as
+/// [`attn_decode_prefill`] minus the split scratch, with the sigmoid output gate folded into the epilogue. Per row the
+/// result is the split+reduce attention up to the fp32 online-softmax regrouping; row invariant.
+#[allow(clippy::too_many_arguments)]
+pub fn attn_prefill_fa2(
+    q: &DevBuf,
+    gate: Option<&DevBuf>,
+    slots: &DevBuf,
+    pos: &DevBuf,
+    block_table: &DevBuf,
+    k_cache: &DevBuf,
+    v_cache: &DevBuf,
+    out: &mut DevBuf,
+    rows: usize,
+    heads: usize,
+    kv_heads: usize,
+    window: usize,
+    ring_pages: usize,
+    kv_fmt: KvFmt,
+    max_pages: usize,
+    scale: f32,
+    st: &Stream,
+) -> Result<(), CudaError> {
+    if heads != 32 || kv_heads != 2 || max_pages == 0 || !scale.is_finite() || scale <= 0.0 {
+        return Err(CudaError(1));
+    }
+    if rows == 0 {
+        return Ok(());
+    }
+    let n_slots = table_slots(block_table, max_pages)?;
+    need(q, rows * heads * HEAD_DIM * 2, "fa2 q")?;
+    if let Some(g) = gate {
+        need(g, rows * heads * HEAD_DIM * 2, "fa2 gate")?;
+    }
+    need(slots, rows * 4, "fa2 slots")?;
+    need(pos, rows * 4, "fa2 pos")?;
+    need(block_table, max_pages * 4, "fa2 block_table")?;
+    need(k_cache, kv_fmt.page_bytes(kv_heads), "fa2 k_cache")?;
+    need(v_cache, kv_fmt.page_bytes(kv_heads), "fa2 v_cache")?;
+    need(out, rows * heads * HEAD_DIM * 2, "fa2 out")?;
+    CudaError::check(unsafe {
+        ffi::gb_mg_attn_prefill_fa2(
+            q.ptr(),
+            slots.ptr(),
+            0,
+            pos.ptr(),
+            block_table.ptr(),
+            k_cache.ptr(),
+            v_cache.ptr(),
+            out.ptr(),
+            opt_ptr(gate),
+            i(rows)?,
+            i(heads)?,
+            i(kv_heads)?,
+            i(window)?,
+            i(ring_pages)?,
+            kv_fmt.code(),
+            i(max_pages)?,
+            i(n_slots)?,
+            scale,
+            st.raw(),
+        )
+    })
+}
+
+/// P-2(b): fused bf16 rotate-out + post-attention RMSNorm + residual add + pre-feedforward RMSNorm. `c` is the bf16
+/// FP8 GEMM plane `[rows, hidden]` (row-major), `rs` its row-scale plane `[rows]`, `wscale` the folded factor. Bit-identical
+/// to `gb_exl3_rotate_out_c(c, BF16, svh, bias, y, BF16, rows, hidden, 1, rs, wscale)` followed by
+/// [`postnorm_add_prenorm`] on that `y`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn postnorm_rot_out_bf16_ptr(
+    c: *const core::ffi::c_void,
+    svh: *const core::ffi::c_void,
+    bias: *const core::ffi::c_void,
+    rs: *const core::ffi::c_void,
+    wscale: f32,
+    post_w: *const core::ffi::c_void,
+    res: *mut core::ffi::c_void,
+    next_w: *const core::ffi::c_void,
+    normed: *mut core::ffi::c_void,
+    rows: usize,
+    hidden: usize,
+    post_eps: f32,
+    eps: f32,
+    st: &Stream,
+) -> Result<(), CudaError> {
+    if hidden == 0 || hidden % 128 != 0 || hidden > 8192 || rows == 0 || rows > 65535 {
+        return Err(CudaError(1));
+    }
+    if c.is_null() || svh.is_null() || post_w.is_null() || res.is_null() || next_w.is_null() || normed.is_null() {
+        return Err(CudaError(1));
+    }
+    CudaError::check(unsafe {
+        ffi::gb_mg_postnorm_rot_out_bf16(
+            c,
+            svh,
+            bias,
+            rs,
+            wscale,
+            post_w,
+            res,
+            next_w,
+            normed,
+            i(rows)?,
+            i(hidden)?,
+            post_eps,
+            eps,
+            st.raw(),
+        )
+    })
+}
+
+/// P-2(b) over owned buffers (tests): same contract as [`postnorm_rot_out_bf16_ptr`].
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn postnorm_rot_out_bf16(
+    c: &DevBuf,
+    svh: &DevBuf,
+    bias: Option<&DevBuf>,
+    rs: &DevBuf,
+    wscale: f32,
+    post_w: &DevBuf,
+    res: &mut DevBuf,
+    next_w: &DevBuf,
+    normed: &mut DevBuf,
+    rows: usize,
+    hidden: usize,
+    post_eps: f32,
+    eps: f32,
+    st: &Stream,
+) -> Result<(), CudaError> {
+    let row_bytes = hidden * 2;
+    if c.bytes() < rows * row_bytes
+        || svh.bytes() < hidden * 2
+        || rs.bytes() < rows * 4
+        || post_w.bytes() < hidden * 4
+        || res.bytes() < rows * row_bytes
+        || next_w.bytes() < hidden * 4
+        || normed.bytes() < rows * row_bytes
+    {
+        return Err(CudaError(1));
+    }
+    if let Some(b) = bias {
+        if b.bytes() < hidden * 2 {
+            return Err(CudaError(1));
+        }
+    }
+    postnorm_rot_out_bf16_ptr(
+        c.ptr(),
+        svh.ptr(),
+        bias.map_or(core::ptr::null(), |b| b.ptr()),
+        rs.ptr(),
+        wscale,
+        post_w.ptr(),
+        res.ptr(),
+        next_w.ptr(),
+        normed.ptr(),
+        rows,
+        hidden,
+        post_eps,
+        eps,
         st,
     )
 }
@@ -504,6 +1160,7 @@ pub fn attn_decode_bounded(
         scale,
         max_pos,
         st,
+        false,
     )
 }
 
@@ -572,6 +1229,7 @@ pub fn attn_prefill(
         scale,
         0,
         st,
+        true,
     )
 }
 
@@ -645,6 +1303,7 @@ pub fn attn_prefill_bounded(
         scale,
         max_pos,
         st,
+        true,
     )
 }
 
@@ -697,6 +1356,7 @@ pub fn attn_reduce_rot_in(
             i(heads)?,
             i(window)?,
             i(n_slots)?,
+            0,
             st.raw(),
         )
     })
@@ -725,6 +1385,7 @@ fn attn_run_rot_in(
     scale: f32,
     max_pos_hint: usize,
     st: &Stream,
+    prefill: bool,
 ) -> Result<(), CudaError> {
     if rows == 0 {
         return Ok(());
@@ -750,6 +1411,7 @@ fn attn_run_rot_in(
             i(n_slots)?,
             scale,
             i(max_pos_hint)?,
+            prefill as i32,
             st.raw(),
         )
     })?;
@@ -766,6 +1428,7 @@ fn attn_run_rot_in(
             i(heads)?,
             i(window)?,
             i(n_slots)?,
+            prefill as i32,
             st.raw(),
         )
     })
@@ -839,6 +1502,76 @@ pub fn attn_decode_rot_in(
         scale,
         0,
         st,
+        false,
+    )
+}
+
+/// Prefill variant of [`attn_decode_rot_in`]: identical kernels with the sliding-window split chunk 512 (prefill), not 128 (decode).
+pub fn attn_decode_rot_in_prefill(
+    q: &DevBuf,
+    gate: Option<&DevBuf>,
+    suh: &DevBuf,
+    slots: &DevBuf,
+    pos: &DevBuf,
+    block_table: &DevBuf,
+    k_cache: &DevBuf,
+    v_cache: &DevBuf,
+    part: &mut DevBuf,
+    xh: &mut DevBuf,
+    rows: usize,
+    heads: usize,
+    kv_heads: usize,
+    window: usize,
+    ring_pages: usize,
+    kv_fmt: KvFmt,
+    max_pages: usize,
+    scale: f32,
+    st: &Stream,
+) -> Result<(), CudaError> {
+    let n_slots = attn_check(
+        q,
+        gate,
+        Some(slots),
+        pos,
+        block_table,
+        k_cache,
+        v_cache,
+        part,
+        xh,
+        rows,
+        heads,
+        kv_heads,
+        window,
+        ring_pages,
+        kv_fmt,
+        max_pages,
+        scale,
+    )?;
+    need(suh, heads * HEAD_DIM * 2, "attn_decode_rot_in suh")?;
+    attn_run_rot_in(
+        q,
+        gate,
+        suh,
+        Some(slots),
+        0,
+        pos,
+        block_table,
+        k_cache,
+        v_cache,
+        part,
+        xh,
+        rows,
+        heads,
+        kv_heads,
+        window,
+        ring_pages,
+        kv_fmt,
+        max_pages,
+        n_slots,
+        scale,
+        0,
+        st,
+        true,
     )
 }
 
@@ -909,6 +1642,7 @@ pub fn attn_prefill_rot_in(
         scale,
         0,
         st,
+        true,
     )
 }
 
@@ -973,6 +1707,64 @@ pub unsafe fn postnorm_add_prenorm(
             normed.ptr(),
             i(rows)?,
             i(hidden)?,
+            post_eps,
+            eps,
+            st.raw(),
+        )
+    })
+}
+
+/// Fused EXL3 rotate-out epilogue + post-attention RMSNorm + residual add + pre-feedforward RMSNorm (one CTA per row,
+/// one launch instead of `rotate_out` + `postnorm_add_prenorm` and no bf16 projection round trip). `c` fp32 partials
+/// `[sk][rows][hidden]` at byte offset `c_off` inside `c_buf` (sk >= 1; sk == 1 is a plain fp32 GEMM output), `svh`
+/// fp16 `[hidden]`, `bias` fp16 `[hidden]` or None, `post_w` f32 `[hidden]`, `res` bf16 `[rows, hidden]` (updated in
+/// place), `next_w` f32 `[hidden]`, `normed` bf16 `[rows, hidden]` (out). `hidden % 128 == 0` and `hidden <= 8192`;
+/// pointers 16-byte aligned. Bit-identical to `rotate_out(c, svh, bias, y, BF16, rows, hidden, sk)` followed by
+/// [`postnorm_add_prenorm`] on that `y`; row invariant (each row is an independent CTA).
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn postnorm_rot_out(
+    c_buf: &DevBuf,
+    c_off: usize,
+    svh: &DevBuf,
+    bias: Option<&DevBuf>,
+    post_w: &DevBuf,
+    res: &mut DevBuf,
+    next_w: &DevBuf,
+    normed: &mut DevBuf,
+    rows: usize,
+    hidden: usize,
+    sk: usize,
+    post_eps: f32,
+    eps: f32,
+    st: &Stream,
+) -> Result<(), CudaError> {
+    if hidden == 0 || hidden % 128 != 0 || hidden > 8192 || rows == 0 || rows > 65535 || !(1..=64).contains(&sk) {
+        return Err(CudaError(1));
+    }
+    let row_bytes = hidden * 2;
+    if c_off % 16 != 0 || c_off.checked_add(sk * rows * hidden * 4).is_none_or(|end| end > c_buf.bytes()) {
+        return Err(CudaError(1));
+    }
+    need(svh, hidden * 2, "postnorm_rot_out svh")?;
+    if let Some(b) = bias {
+        need(b, hidden * 2, "postnorm_rot_out bias")?;
+    }
+    need(post_w, hidden * 4, "postnorm_rot_out post_w")?;
+    need(res, rows * row_bytes, "postnorm_rot_out res")?;
+    need(next_w, hidden * 4, "postnorm_rot_out next_w")?;
+    need(normed, rows * row_bytes, "postnorm_rot_out normed")?;
+    CudaError::check(unsafe {
+        ffi::gb_mg_postnorm_rot_out(
+            c_buf.ptr_at(c_off),
+            svh.ptr(),
+            bias.map_or(core::ptr::null(), |b| b.ptr()),
+            post_w.ptr(),
+            res.ptr(),
+            next_w.ptr(),
+            normed.ptr(),
+            i(rows)?,
+            i(hidden)?,
+            i(sk)?,
             post_eps,
             eps,
             st.raw(),
@@ -1126,8 +1918,8 @@ fn warp_max_nan_host(mut v: [f32; 32]) -> f32 {
     v[0]
 }
 
-/// Slices of a row's `len` visible keys and the keys per slice (the kernel's `split_count` / `split_chunk`): the chunk is
-/// [`SWA_SPLIT_CHUNK`] for a sliding-window layer (`window > 0`), [`SPLIT_CHUNK`] for a global one.
+/// Slices of a row's `len` visible keys and the keys per slice (the kernel's `split_count` / `split_chunk`): the host mirror
+/// is the decode chunk ([`SWA_SPLIT_CHUNK`]) for a sliding-window layer (`window > 0`), [`SPLIT_CHUNK`] for a global one.
 fn split_plan_host(len: usize, window: usize) -> (usize, usize) {
     let n = len.div_ceil(split_chunk_for(window)).clamp(1, SPLIT_MAX);
     (n, len.div_ceil(n))

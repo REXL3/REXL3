@@ -31,15 +31,39 @@ use gb_spec::{CopyDrafter, SpecMode};
 /// cache), `q4` (`int4`; the 68-byte Q4 records), `auto` (the default: BF16 when it fits the room left at the requested context,
 /// Q4 when it does not). Anything else is refused by name.
 pub const KV_DTYPE_ENV: &str = "REXL3_KV_DTYPE";
-/// Verify-step ms by rows: measured on GB10 with TC attention + CUDA graphs + raw embed on Stock 4.38bpw + DFlash-2.
-/// Rows `1..16` are weight-bandwidth bound (~71.0-72.5 ms, the trunk differs by only ~1.5 ms total); the concurrent
-/// `C=2`/`C=4` verify shapes (`32`, `64`, `128` rows) were anchored from the live GB10 trace (~76, ~82, ~96 ms) so the
-/// budget policy no longer extrapolates the flat `~0.1 ms/row` slope past 16 rows and backs off sensibly at high
-/// concurrency instead of assuming wide rounds are nearly free. With the flat curve under 16 rows,
-/// `BudgetPolicy::Legacy` keeps full `k = 15` verification at C1 (trimming C1 on a bandwidth-bound GB10 hurts acceptance
-/// without saving latency) and at C2, while keeping a sensible high `k` at C4.
-pub const STEP_MS: &[(usize, f64)] =
-    &[(1, 71.0), (2, 71.1), (4, 71.3), (8, 71.7), (12, 72.1), (16, 72.5), (32, 76.0), (64, 82.0), (128, 96.0)];
+/// Verify-step ms by rows, measured on the GB10 (`sm_121`) with the served 4.38 bpw pack + DFlash-2:
+/// `62.54 + 0.836 * rows` (1 row 63.4 ms — the weight-read floor; 16 rows 75.9 ms; 64 rows 116.0 ms; 128 rows 169.5 ms).
+/// Sampling the linear curve at the shapes the engine plans and decodes keeps `StepCost` / `CostModel` exactly on the
+/// measured line instead of the stale `~0.10-0.22 ms/row` anchors.
+pub const STEP_MS: &[(usize, f64)] = &[
+    (1, 63.376),
+    (2, 64.212),
+    (4, 65.884),
+    (8, 69.228),
+    (16, 75.916),
+    (32, 89.292),
+    (48, 102.668),
+    (64, 116.044),
+    (96, 142.796),
+    (128, 169.548),
+];
+/// Tree-window verify ms by rows for ONE stream, measured on the GB10 (`sm_121`) working point with CUDA-graphed tree
+/// windows (`forward_tree_rows` replays a captured graph keyed by shape, its round metadata staged in fixed device
+/// buffers): the sweep timed 8/16/24/32/48/64-row windows (rows = anchor + nodes); 4-row anchors interpolate the 1..8 leg.
+/// A single stream plans up to 63 nodes (64 rows with the anchor).
+pub const TREE_STEP_MS: &[(usize, f64)] =
+    &[(1, 64.1), (2, 64.7), (4, 66.1), (8, 69.9), (16, 74.2), (24, 80.0), (32, 85.4), (48, 96.8), (64, 108.4)];
+/// Two-stream tree window (rows = 2 anchors + 2 * nodes a stream, capped at 32 rows total): measured on the GB10 with
+/// graphed tree windows at rows 8 (8x1 node), 16 (8 nodes a stream) and 32 (15 nodes a stream).
+pub const TREE_STEP_MS_WIDE_2: &[(usize, f64)] =
+    &[(1, 64.5), (2, 65.0), (4, 65.8), (8, 66.4), (16, 73.2), (24, 76.6), (32, 79.6)];
+/// Four-stream tree window (rows capped at 32 total: 8 rows a stream), measured at rows 8 (4x1 node), 16 (4x3 nodes) and
+/// 32 (4x7 nodes). Its line is reused for 8 streams (same 32-row cap).
+pub const TREE_STEP_MS_WIDE_4: &[(usize, f64)] =
+    &[(1, 65.0), (2, 65.5), (4, 66.5), (8, 70.5), (16, 74.2), (24, 74.8), (32, 75.1)];
+/// Past the first stream a tree window is capped at 32 rows total (16 rows a stream at 2 streams, 8 a stream at 4): see the
+/// wide measured curves above.
+pub const TREE_STEP_MS_WIDE_ROWS: usize = 32;
 /// Extra verify ms per context token (see [`STEP_MS`]).
 pub const VERIFY_MS_PER_KV_TOKEN: f64 = 1.62e-4;
 /// Extra ms per draft row and context token (see [`STEP_MS`]).
@@ -53,14 +77,54 @@ pub const DRAFT_MS_PER_PICK: f64 = 0.05;
 pub const DFLASH2_DRAFT_MS_PER_KV_TOKEN: f64 = 0.0;
 /// Most drafts one round carries (the Muse-Glimmer DFlash-2 block of 16 gives 15).
 pub const MAX_DRAFTS: usize = dflash2::GEOM.block_size - 1;
+/// Default fill-cap row caps (roots included) for the Muse-Glimmer tree lattice by concurrency bucket `[C1, C2, C3, C4+]`.
+/// C1 = 16: the one-pass (NT=1) verify window — measured on the GB10 with Wave-4D's faster draft (edge-walk + batched
+/// commit) 16 rows beats 24 (+3.7% mean tok/s on fixed-prompt 512-token prose: 36.22 vs 34.92; verify 73.8 vs 81.0 ms)
+/// because rows 17..24 leave the fused one-pass kernel path for a ~4 ms fixed NT=2 penalty. C2/C3/C4 = 32 (Wave-4C sweep).
+/// `REXL3_TREE_C{1,2,3,4}_ROWS` overrides at boot.
+pub const DEFAULT_TREE_FILL_C1_ROWS: usize = 16;
+pub const DEFAULT_TREE_FILL_C2_ROWS: usize = 32;
+pub const DEFAULT_TREE_FILL_C3_ROWS: usize = 32;
+pub const DEFAULT_TREE_FILL_C4_ROWS: usize = 32;
+
+fn env_bool_default(name: &str, default: bool) -> bool {
+    match std::env::var(name).ok().as_deref().map(str::trim) {
+        None | Some("") => default,
+        Some("0") | Some("false") | Some("off") | Some("FALSE") | Some("OFF") => false,
+        Some("1") | Some("true") | Some("on") | Some("TRUE") | Some("ON") => true,
+        Some(_) => default,
+    }
+}
+
+fn env_usize_default(name: &str, default: usize) -> usize {
+    std::env::var(name).ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n >= 1).unwrap_or(default)
+}
+
+/// `REXL3_MUSE_TREE`: `0`/`false`/`off` turns draft-tree verification off (chain rounds on the same binary); unset, `1`,
+/// `true` or `on` keeps trees on when the DFlash-2 draft is loaded (`--no-spec-tree` still turns them off too).
+pub fn muse_tree_from_env(v: Option<&str>) -> bool {
+    !matches!(v.map(str::trim), Some("0") | Some("false") | Some("off") | Some("FALSE") | Some("OFF"))
+}
+
 /// Free device memory a boot must still have after the weights, draft, state, scratch and prefix arena are allocated for the
 /// draft-only Hadamard-space Q4 `lm_head` to engage on its own (`1.5 GiB`; the 121 GiB GB10 and a 24 GB RTX 4090 at 262K Q4
 /// KV, where the Q4 head is ~755 MiB and the rest keeps CUDA graphs and the driver comfortable).
 pub const QHEAD_MIN_POST_KV_FREE_BYTES: u64 = 1536 << 20;
 
-/// Default bits of the automatic draft-only Hadamard-space `lm_head` ([`qhead_auto_bits`]): Q4 (`4`) for bit-exact
-/// safety. A Q3 head stays an explicit `Draft::quantize_head(head, 3, ..)` call, never an environment variable.
+/// Default bits of the automatic draft-only Hadamard-space `lm_head` ([`qhead_auto_bits`]): Q4 (`4`). Q3 was measured
+/// on the GB10 and rejected: its head is faster (525.5 MB vs 693.6 MB per round) but its top-16 candidates are worse,
+/// cutting C=2/C=4 acceptance and net tok/s (C4 87.0 vs 95.3 agg_wall tok/s, C2 54.8 vs 59.9). The exact 6-bit target
+/// head is untouched. `REXL3_DRAFT_HEAD_BITS=3` overrides for A/B.
 pub const QHEAD_AUTO_BITS: u8 = 4;
+
+/// `REXL3_DRAFT_HEAD_BITS`: explicit `3` or `4` for the draft head A/B; anything else is ignored (the default applies).
+pub fn draft_head_bits_override(v: Option<&str>) -> Option<u8> {
+    match v.map(str::trim) {
+        Some("3") => Some(3),
+        Some("4") => Some(4),
+        _ => None,
+    }
+}
 
 /// The draft-only Hadamard-space head's bit width to enable on its own: Q4 ([`QHEAD_AUTO_BITS`]) when `REXL3_DRAFT_VOCAB`
 /// is unset or empty, the target head is at least 5 bits wide (reconstruction is worthwhile), and `free_bytes` leaves at
@@ -232,11 +296,12 @@ fn kv_mode_choose(
 }
 
 /// Candidate prefill chunk sizes for a requested `requested` chunk, widest first: the request clamped to
-/// [`PREFILL_CHUNK_CAP`] (`2048`), then `1024`, `512` and [`MAX_ROWS`] (`128`) only when they are smaller than the request.
+/// [`PREFILL_CHUNK_CAP`] (`4608`), then `2304` (`CAP / 2`), `2048` (the 24 GB RTX 4090 ceiling), `512` and [`MAX_ROWS`]
+/// (`128`) only when they are smaller than the request. The widest entry that fits the boot's free memory wins.
 pub fn prefill_chunk_ladder(requested: usize) -> Vec<usize> {
     let req = requested.clamp(1, PREFILL_CHUNK_CAP);
     let mut out = vec![req];
-    for step in [PREFILL_CHUNK_CAP, PREFILL_CHUNK_CAP / 2, 512, MAX_ROWS] {
+    for step in [PREFILL_CHUNK_CAP, PREFILL_CHUNK_CAP / 2, 2048, 512, MAX_ROWS] {
         if step < req && !out.contains(&step) {
             out.push(step);
         }
@@ -417,13 +482,27 @@ pub fn draft_source(drafting: bool, spec: SpecMode, has_dflash: bool) -> DraftSo
 /// The spec round's cost model: the verify step by rows plus its depth term, and the DFlash-2 draft (no depth term).
 pub fn round_cost() -> RoundCost {
     let verify: Vec<(usize, usize, f64)> = STEP_MS.iter().map(|&(rows, ms)| (1, rows, ms)).collect();
+    // the tree table, measured with graphed tree windows: one stream to 64 rows (63 nodes + anchor), two streams to 32
+    // (15 nodes a stream), four and eight streams to 32 (7 nodes a stream at 4). `RoundCost::tree_window_rows` reads these
+    // per-stream lines, so C=1 may plan up to 63 nodes and multi-stream windows cap at 32 rows total.
+    let mut tree: Vec<(usize, usize, f64)> = Vec::new();
+    for &(rows, ms) in TREE_STEP_MS {
+        tree.push((1, rows, ms));
+    }
+    for &(rows, ms) in TREE_STEP_MS_WIDE_2 {
+        tree.push((2, rows, ms));
+    }
+    for &(rows, ms) in TREE_STEP_MS_WIDE_4 {
+        tree.push((4, rows, ms));
+        tree.push((8, rows, ms));
+    }
     let head: Vec<(usize, f64)> = (1..=MAX_DRAFTS).map(|k| (k, DRAFT_MS_PER_PICK * k as f64)).collect();
     let draft = DraftCost::new(vec![(1, DRAFT_BASE_MS)], head, 0.0)
         .with_depth(DFLASH2_DRAFT_MS_PER_KV_TOKEN, ROW_MS_PER_KV_TOKEN)
         .expect("finite, non-negative depth rates");
     RoundCost {
         verify: StepCost::from_grid(verify),
-        tree_verify: None,
+        tree_verify: Some(StepCost::from_grid(tree)),
         draft: Some(draft),
         kv_ms_per_token: VERIFY_MS_PER_KV_TOKEN,
         kv_pass_ms_per_token: 0.0,
@@ -458,9 +537,16 @@ pub fn build_engine(o: &ServeOptions) -> Result<Engine<MuseGlimmerBackend>, Mode
         &format!("one whole window per slot (--slots {slots} x --max-model-len {max_ctx})"),
     )
     .map_err(ModelError::Config)?;
-    let requested_chunk = o.prefill_chunk.clamp(1, PREFILL_CHUNK_CAP);
-    // The widest pass the model can run for the draft load: the requested prefill chunk or a verify window (`MAX_ROWS`).
-    let requested_pass_rows = requested_chunk.max(o.window_rows).clamp(1, PREFILL_CHUNK_CAP);
+    // `REXL3_PREFILL_CHUNK=<n>` overrides the CLI request (clamped to the cap). The effective cap is 4,608 rows on a
+    // large-RAM host (128 GB DGX Spark, >= 40 GiB planning free) and 2,048 rows otherwise, so a 24 GB RTX 4090 keeps its
+    // proven 2,048 chunk and never reserves the +3 GiB of 4,608-row scratch.
+    let cli_chunk =
+        std::env::var("REXL3_PREFILL_CHUNK").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(o.prefill_chunk);
+    // The server's default `--prefill-chunk 4096` maps to the full 4608-row cap here (the shared `check_options` cap is
+    // 4096); an explicit other request (or REXL3_PREFILL_CHUNK) is honoured as given, clamped to the cap.
+    let requested_chunk = if cli_chunk == 4096 { PREFILL_CHUNK_CAP } else { cli_chunk.clamp(1, PREFILL_CHUNK_CAP) };
+    // The widest pass the draft load sizes its window buffers for: the legacy 2,048-row prefill pass or a verify window.
+    let requested_pass_rows = requested_chunk.min(2048).max(o.window_rows).clamp(1, 2048);
 
     // Programmatic dependent launch on Blackwell (`sm_120+`, the GB10 `sm_121`): full mask on those devices, off
     // elsewhere, with the registered `REXL3_GLM_PDL` (`0..=7`) override. Timing only, never a bit.
@@ -519,7 +605,9 @@ pub fn build_engine(o: &ServeOptions) -> Result<Engine<MuseGlimmerBackend>, Mode
     // VRAM is tighter. A boot whose automatic Q4 draft head can engage reserves its post-KV headroom (only when a draft is
     // loaded, `REXL3_DRAFT_VOCAB` is unset/empty, and the target head is >= 5 bits), so a 24 GB RTX 4090 at 262K Q4 KV
     // takes `2048` when the state + scratch leave that room, else falls back to `1024`, `512` (or `128`).
-    let ladder = prefill_chunk_ladder(o.prefill_chunk);
+    let effective_cap = if planning_free >= (40u64 << 30) { PREFILL_CHUNK_CAP } else { 2048.min(PREFILL_CHUNK_CAP) };
+    let requested_for_ladder = requested_chunk.min(effective_cap);
+    let ladder = prefill_chunk_ladder(requested_for_ladder);
     let vocab_env = std::env::var("REXL3_DRAFT_VOCAB").ok();
     let reserve = qhead_reserve_bytes(loaded_draft.is_some(), vocab_env.as_deref(), head_bits);
     let limit = room.min(planning_free.saturating_sub(reserve));
@@ -571,6 +659,188 @@ pub fn build_engine(o: &ServeOptions) -> Result<Engine<MuseGlimmerBackend>, Mode
         // Draft-only Hadamard-space Q4 `lm_head` is quantized below, AFTER the KV cache, scratch and prefix arena are
         // allocated, from the free memory that is left.
     }
+    // Draft trees (`REXL3_MUSE_TREE=0` turns them off on the same binary; `--no-spec-tree` too): the selector's lattice is
+    // captured into the proposals and the trunk verifies the best-first tree in one parallel tree window. Needs the
+    // DFlash-2 draft and the 32Q/2KV attention shape.
+    let trees = model.has_dflash() && o.spec_tree && muse_tree_from_env(std::env::var("REXL3_MUSE_TREE").ok().as_deref());
+    let mut tree_bytes = 0u64;
+    if trees {
+        tree_bytes = model.enable_trees(max_rows)?;
+        if let Some(d) = model.dflash.as_mut() {
+            d.draft.enable_lattice()?;
+            tree_bytes = tree_bytes.saturating_add(d.draft.lattice_scratch_bytes() as u64);
+        }
+        eprintln!("rexl3 event=muse_trees family=muse_glimmer enabled=true rows_cap={max_rows} bytes={tree_bytes}");
+    } else {
+        eprintln!("rexl3 event=muse_trees family=muse_glimmer enabled=false");
+    }
+    weight_bytes = weight_bytes.saturating_add(tree_bytes);
+    boot::fact("spec_tree", trees.to_string());
+    // P-4: boot-time pre-warm of the FP8 shape cache for the trunk prefill shapes (no cudaEventSynchronize on the first
+    // prompt request), and P-6: resident unpacked FP8 weight shadow (25.16 GiB, zero-loss) when the boot has headroom.
+    let prewarm_on = std::env::var("REXL3_FP8_PREWARM")
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+        .unwrap_or(true);
+    if prewarm_on && gb_cuda::exl3_linear::prefill_fp8_ok() {
+        let shapes = [
+            (cfg.hidden, cfg.intermediate),
+            (cfg.intermediate, cfg.hidden),
+            (cfg.hidden, cfg.q_dim()),
+            (cfg.q_dim(), cfg.hidden),
+            (cfg.hidden, cfg.kv_dim()),
+        ];
+        let t0 = std::time::Instant::now();
+        match gb_cuda::rt::Stream::new() {
+            Ok(st_pw) => match gb_cuda::exl3_linear::prefill_fp8_prewarm(&shapes, &st_pw) {
+                Ok(()) => eprintln!(
+                    "rexl3 event=exl3_fp8_prewarm family=muse_glimmer n={} ms={:.1}",
+                    shapes.len() * 5,
+                    t0.elapsed().as_secs_f64() * 1e3
+                ),
+                Err(e) => eprintln!("rexl3 level=warn event=exl3_fp8_prewarm_skipped family=muse_glimmer reason={e:?}"),
+            },
+            Err(e) => eprintln!("rexl3 level=warn event=exl3_fp8_prewarm_skipped family=muse_glimmer reason={e:?}"),
+        }
+    }
+    let shadow_env = std::env::var("REXL3_PREFILL_SHADOW").unwrap_or_else(|_| "auto".into());
+    let shadow_ask = shadow_env.trim().to_ascii_lowercase();
+    let shadow_hybrid_open = matches!(shadow_ask.as_str(), "hybrid" | "mix" | "fp8+fp4" | "nvfp4mlp");
+    let shadow_nvfp4_open = matches!(shadow_ask.as_str(), "nvfp4" | "fp4");
+    let shadow_forced = matches!(shadow_ask.as_str(), "1" | "fp8" | "on" | "true") || shadow_nvfp4_open || shadow_hybrid_open;
+    let shadow_requested = shadow_forced || !matches!(shadow_ask.as_str(), "0" | "off" | "false");
+    let (cf_sh, _) = gb_cuda::rt::mem_info().map_err(ModelError::Cuda)?;
+    let h_sh = crate::hostmem::MemInfo::read();
+    let free_sh = crate::hostmem::planning_free_on(cf_sh as u64, h_sh.as_ref(), integrated);
+    let shadow_headroom = 40u64 << 30;
+    let shadow_ok = shadow_requested
+        && (shadow_forced || free_sh >= shadow_headroom)
+        && free_sh >= (30u64 << 30)
+        && gb_cuda::exl3_linear::prefill_fp8_ok()
+        && prefill_chunk >= gb_cuda::exl3_linear::prefill_fp8_min_rows();
+    let mut shadow_built = false;
+    if shadow_ok && shadow_hybrid_open && gb_cuda::exl3_linear::prefill_nvfp4_ok() && gb_cuda::exl3_linear::prefill_fp8_ok() {
+        // Wave 5C: hybrid resident shadow — FP8 (E4M3, zero-loss) for self_attn (q/gate/k/v/o; the KV cache is written
+        // from self_attn so 4-bit there corrupts keys/values) + NVFP4 (packed E2M1, swizzled UE4M3 scales) for MLP
+        // (gate/up/down, 82.4% of prefill GEMM FLOPs). On any failure the FP8 zero-loss shadow below is used instead.
+        let t0 = std::time::Instant::now();
+        let st_sh = gb_cuda::rt::Stream::new().map_err(ModelError::Cuda)?;
+        let _ = gb_cuda::exl3_linear::prefill_set_mode(2);
+        if prewarm_on {
+            let attn_shapes = [(cfg.hidden, cfg.q_dim()), (cfg.q_dim(), cfg.hidden), (cfg.hidden, cfg.kv_dim())];
+            let mlp_shapes = [(cfg.hidden, cfg.intermediate), (cfg.intermediate, cfg.hidden)];
+            let t0a = std::time::Instant::now();
+            match gb_cuda::exl3_linear::prefill_fp8_prewarm(&attn_shapes, &st_sh) {
+                Ok(()) => eprintln!(
+                    "rexl3 event=exl3_fp8_prewarm family=muse_glimmer n={} ms={:.1}",
+                    attn_shapes.len() * 5,
+                    t0a.elapsed().as_secs_f64() * 1e3
+                ),
+                Err(e) => eprintln!("rexl3 level=warn event=exl3_fp8_prewarm_skipped family=muse_glimmer reason={e:?}"),
+            }
+            let t0m = std::time::Instant::now();
+            match gb_cuda::exl3_linear::prefill_nvfp4_prewarm(&mlp_shapes, &st_sh) {
+                Ok(()) => eprintln!(
+                    "rexl3 event=exl3_fp4_prewarm family=muse_glimmer n={} ms={:.1}",
+                    mlp_shapes.len() * 5,
+                    t0m.elapsed().as_secs_f64() * 1e3
+                ),
+                Err(e) => eprintln!("rexl3 level=warn event=exl3_fp4_prewarm_skipped family=muse_glimmer reason={e:?}"),
+            }
+        }
+        match model.build_prefill_shadow_hybrid(&st_sh) {
+            Ok(bytes) => {
+                weight_bytes = weight_bytes.saturating_add(bytes);
+                shadow_built = true;
+                eprintln!(
+                    "rexl3 event=exl3_prefill_shadow family=muse_glimmer mode=hybrid enabled=1 bytes={} gib={:.2} free_before_gib={:.2} ms={:.1}",
+                    bytes,
+                    bytes as f64 / (1u64 << 30) as f64,
+                    free_sh as f64 / (1u64 << 30) as f64,
+                    t0.elapsed().as_secs_f64() * 1e3
+                );
+            }
+            Err(e) => {
+                let _ = gb_cuda::exl3_linear::prefill_set_mode(0);
+                eprintln!("rexl3 level=warn event=exl3_prefill_shadow family=muse_glimmer mode=hybrid enabled=0 reason={e:?}");
+            }
+        }
+    } else if shadow_ok && shadow_hybrid_open {
+        eprintln!(
+            "rexl3 level=warn event=exl3_prefill_shadow family=muse_glimmer mode=hybrid enabled=0 reason=hybrid_unsupported"
+        );
+    }
+    if shadow_ok && !shadow_built && !shadow_hybrid_open && shadow_nvfp4_open && gb_cuda::exl3_linear::prefill_nvfp4_ok() {
+        // Wave 5B: NVFP4 resident shadow (packed E2M1 + swizzled UE4M3 scales, ~14.16 GB decimal). Opt-in until the
+        // quality gates are recorded; on any failure the FP8 zero-loss shadow below is used instead.
+        let t0 = std::time::Instant::now();
+        let st_sh = gb_cuda::rt::Stream::new().map_err(ModelError::Cuda)?;
+        let _ = gb_cuda::exl3_linear::prefill_set_mode(1);
+        if prewarm_on {
+            let shapes = [
+                (cfg.hidden, cfg.intermediate),
+                (cfg.intermediate, cfg.hidden),
+                (cfg.hidden, cfg.q_dim()),
+                (cfg.q_dim(), cfg.hidden),
+                (cfg.hidden, cfg.kv_dim()),
+            ];
+            let t0p = std::time::Instant::now();
+            match gb_cuda::exl3_linear::prefill_nvfp4_prewarm(&shapes, &st_sh) {
+                Ok(()) => eprintln!(
+                    "rexl3 event=exl3_fp4_prewarm family=muse_glimmer n={} ms={:.1}",
+                    shapes.len() * 5,
+                    t0p.elapsed().as_secs_f64() * 1e3
+                ),
+                Err(e) => eprintln!("rexl3 level=warn event=exl3_fp4_prewarm_skipped family=muse_glimmer reason={e:?}"),
+            }
+        }
+        match model.build_prefill_shadow_nvfp4(&st_sh) {
+            Ok(bytes) => {
+                weight_bytes = weight_bytes.saturating_add(bytes);
+                shadow_built = true;
+                eprintln!(
+                    "rexl3 event=exl3_prefill_shadow family=muse_glimmer mode=nvfp4 enabled=1 bytes={} gib={:.2} free_before_gib={:.2} ms={:.1}",
+                    bytes,
+                    bytes as f64 / (1u64 << 30) as f64,
+                    free_sh as f64 / (1u64 << 30) as f64,
+                    t0.elapsed().as_secs_f64() * 1e3
+                );
+            }
+            Err(e) => {
+                let _ = gb_cuda::exl3_linear::prefill_set_mode(0);
+                eprintln!("rexl3 level=warn event=exl3_prefill_shadow family=muse_glimmer mode=nvfp4 enabled=0 reason={e:?}");
+            }
+        }
+    } else if shadow_ok && !shadow_hybrid_open && shadow_nvfp4_open {
+        eprintln!("rexl3 level=warn event=exl3_prefill_shadow family=muse_glimmer mode=nvfp4 enabled=0 reason=nvfp4_unsupported");
+    }
+    if shadow_ok && !shadow_built {
+        let t0 = std::time::Instant::now();
+        let st_sh = gb_cuda::rt::Stream::new().map_err(ModelError::Cuda)?;
+        match model.build_prefill_shadow(&st_sh) {
+            Ok(bytes) => {
+                weight_bytes = weight_bytes.saturating_add(bytes);
+                shadow_built = true;
+                eprintln!(
+                    "rexl3 event=exl3_prefill_shadow family=muse_glimmer mode={} enabled=1 bytes={} gib={:.2} free_before_gib={:.2} ms={:.1}",
+                    if shadow_forced { "fp8" } else { "auto" },
+                    bytes,
+                    bytes as f64 / (1u64 << 30) as f64,
+                    free_sh as f64 / (1u64 << 30) as f64,
+                    t0.elapsed().as_secs_f64() * 1e3
+                );
+            }
+            Err(e) => eprintln!(
+                "rexl3 level=warn event=exl3_prefill_shadow family=muse_glimmer mode={shadow_ask} enabled=0 reason={e:?}"
+            ),
+        }
+    } else if !shadow_ok {
+        eprintln!(
+            "rexl3 event=exl3_prefill_shadow family=muse_glimmer mode={} enabled=0 free_gib={:.2}",
+            shadow_ask,
+            free_sh as f64 / (1u64 << 30) as f64
+        );
+    }
+
     let has_draft = model.has_dflash();
     let mut backend = MuseGlimmerBackend::new(model, prefill_chunk);
 
@@ -600,7 +870,9 @@ pub fn build_engine(o: &ServeOptions) -> Result<Engine<MuseGlimmerBackend>, Mode
         let h_q = crate::hostmem::MemInfo::read();
         let free_q = crate::hostmem::planning_free_on(cf_q as u64, h_q.as_ref(), integrated);
         let vocab_env = std::env::var("REXL3_DRAFT_VOCAB").ok();
-        if let Some(bits) = qhead_auto_bits(vocab_env.as_deref(), head_bits, free_q) {
+        let head_ov = draft_head_bits_override(std::env::var("REXL3_DRAFT_HEAD_BITS").ok().as_deref());
+        if let Some(default_bits) = qhead_auto_bits(vocab_env.as_deref(), head_bits, free_q) {
+            let bits = head_ov.unwrap_or(default_bits);
             let t0 = std::time::Instant::now();
             let st_q = gb_cuda::rt::Stream::new().map_err(ModelError::Cuda)?;
             let MuseGlimmerModel { dflash, weights, .. } = &mut backend.model;
@@ -674,6 +946,25 @@ pub fn build_engine(o: &ServeOptions) -> Result<Engine<MuseGlimmerBackend>, Mode
     )
     .build()
     .with_budget(policy, round_cost());
+    let mut engine = engine;
+    if trees {
+        let mut tree = crate::costs::tree_config_from_env()?;
+        tree.fill_cap = env_bool_default("REXL3_TREE_FILL_CAP", true);
+        tree.fill_cap_rows = [
+            env_usize_default("REXL3_TREE_C1_ROWS", DEFAULT_TREE_FILL_C1_ROWS),
+            env_usize_default("REXL3_TREE_C2_ROWS", DEFAULT_TREE_FILL_C2_ROWS),
+            env_usize_default("REXL3_TREE_C3_ROWS", DEFAULT_TREE_FILL_C3_ROWS),
+            env_usize_default("REXL3_TREE_C4_ROWS", DEFAULT_TREE_FILL_C4_ROWS),
+        ];
+        boot::fact("spec_tree_fill_cap", tree.fill_cap.to_string());
+        boot::fact("spec_tree_c1_rows", tree.fill_cap_rows[0].to_string());
+        boot::fact("spec_tree_c2_rows", tree.fill_cap_rows[1].to_string());
+        boot::fact("spec_tree_c4_rows", tree.fill_cap_rows[3].to_string());
+        boot::fact("spec_tree_nodes", tree.max_nodes.to_string());
+        boot::fact("spec_tree_branch", tree.policy.branch.to_string());
+        boot::fact("spec_tree_copy", tree.copy_min_match.to_string());
+        engine = engine.with_trees(tree);
+    }
 
     boot::fact("kv_dtype", kv_name(kv_mode).to_string());
     boot::fact("slots", slots.to_string());
@@ -799,15 +1090,18 @@ mod tests {
     fn the_draft_qhead_enables_only_without_a_restricted_vocab_bits_at_least_5_and_1_5_gib_post_kv_free() {
         let gib = QHEAD_MIN_POST_KV_FREE_BYTES;
         assert_eq!(gib, 1536 << 20, "1.5 GiB after KV + scratch + prefix arena");
-        assert_eq!(qhead_auto_bits(None, 6, gib), Some(4));
-        assert_eq!(qhead_auto_bits(Some("  "), 6, gib), Some(4));
+        assert_eq!(qhead_auto_bits(None, 6, gib), Some(QHEAD_AUTO_BITS));
+        assert_eq!(qhead_auto_bits(Some("  "), 6, gib), Some(QHEAD_AUTO_BITS));
         assert_eq!(QHEAD_AUTO_BITS, 4);
+        assert_eq!(draft_head_bits_override(Some("4")), Some(4));
+        assert_eq!(draft_head_bits_override(Some("3")), Some(3));
+        assert_eq!(draft_head_bits_override(Some("2")), None);
         assert_eq!(qhead_auto_bits(Some("tf"), 6, 64 << 30), None, "an explicit restricted vocab keeps the stock head");
         assert_eq!(qhead_auto_bits(None, 4, 64 << 30), None, "below 5-bit head needs no reconstruction");
         assert_eq!(qhead_auto_bits(None, 6, gib - 1), None, "under 1.5 GiB post-KV free stays stock");
-        assert_eq!(qhead_auto_bits(None, 5, 121 << 30), Some(4));
-        // the 24 GB RTX 4090 at 262K Q4 KV has ~2.75 GiB free after KV + scratch: the Q4 head engages
-        assert_eq!(qhead_auto_bits(None, 6, 2_750 << 20), Some(4));
+        assert_eq!(qhead_auto_bits(None, 5, 121 << 30), Some(QHEAD_AUTO_BITS));
+        // the 24 GB RTX 4090 at 262K Q4 KV has ~2.75 GiB free after KV + scratch: the Q3 head engages
+        assert_eq!(qhead_auto_bits(None, 6, 2_750 << 20), Some(QHEAD_AUTO_BITS));
     }
 
     #[test]
@@ -821,9 +1115,10 @@ mod tests {
     }
 
     #[test]
-    fn the_prefill_chunk_ladder_tries_2048_then_1024_then_512_then_128_and_picks_what_fits() {
-        assert_eq!(prefill_chunk_ladder(4096), vec![2048, 1024, 512, 128]);
-        assert_eq!(prefill_chunk_ladder(2048), vec![2048, 1024, 512, 128]);
+    fn the_prefill_chunk_ladder_tries_4608_then_2304_then_2048_then_512_then_128_and_picks_what_fits() {
+        assert_eq!(prefill_chunk_ladder(4608), vec![4608, 2304, 2048, 512, 128]);
+        assert_eq!(prefill_chunk_ladder(4096), vec![4096, 2304, 2048, 512, 128]);
+        assert_eq!(prefill_chunk_ladder(2048), vec![2048, 512, 128]);
         assert_eq!(prefill_chunk_ladder(1024), vec![1024, 512, 128]);
         assert_eq!(prefill_chunk_ladder(512), vec![512, 128]);
         assert_eq!(prefill_chunk_ladder(256), vec![256, 128]);
@@ -832,20 +1127,29 @@ mod tests {
 
         let c = real();
         let (slots, max_ctx, window_rows) = (1, 262_144, 128);
-        let ladder = prefill_chunk_ladder(4096);
+        let ladder = prefill_chunk_ladder(4608);
         let need = |chunk: usize| state_scratch_bytes_with_prefill(&c, slots, max_ctx, KvMode::Q4, MAX_ROWS, chunk);
+        let need_4608 = need(4608);
+        let need_2304 = need(2304);
         let need_2048 = need(2048);
         let need_1024 = need(1024);
         let need_512 = need(512);
         let need_128 = need(128);
         assert!(need_128 < need_512 && need_512 < need_1024 && need_1024 < need_2048);
-        // huge room (GB10): 2048
-        assert_eq!(pick_prefill_chunk(&c, slots, max_ctx, window_rows, &ladder, KvAsk::Auto, 121 << 30), (2048, 2048, 128));
-        // room for 2048 (4090 post-KV Q4 head reserve included): 2048
+        assert!(need_2048 < need_2304 && need_2304 < need_4608);
+        // huge room (GB10): 4608
+        assert_eq!(pick_prefill_chunk(&c, slots, max_ctx, window_rows, &ladder, KvAsk::Auto, 121 << 30), (4608, 4608, 128));
+        // room for 4608 exactly: 4608
+        assert_eq!(pick_prefill_chunk(&c, slots, max_ctx, window_rows, &ladder, KvAsk::Q4, need_4608), (4608, 4608, 128));
+        // room for 2304 only: 2304
+        assert_eq!(pick_prefill_chunk(&c, slots, max_ctx, window_rows, &ladder, KvAsk::Q4, need_4608 - 1), (2304, 2304, 128));
+        assert_eq!(pick_prefill_chunk(&c, slots, max_ctx, window_rows, &ladder, KvAsk::Q4, need_2304), (2304, 2304, 128));
+        // room for 2048 only (24 GB 4090): 2048
+        assert_eq!(pick_prefill_chunk(&c, slots, max_ctx, window_rows, &ladder, KvAsk::Q4, need_2304 - 1), (2048, 2048, 128));
         assert_eq!(pick_prefill_chunk(&c, slots, max_ctx, window_rows, &ladder, KvAsk::Q4, need_2048), (2048, 2048, 128));
-        // room for 1024 only (24 GB 4090 at 262K Q4 KV + Q4 head reserve): falls back to 1024
-        assert_eq!(pick_prefill_chunk(&c, slots, max_ctx, window_rows, &ladder, KvAsk::Q4, need_2048 - 1), (1024, 1024, 128));
-        assert_eq!(pick_prefill_chunk(&c, slots, max_ctx, window_rows, &ladder, KvAsk::Q4, need_1024), (1024, 1024, 128));
+        // room for 1024 only: the 4608 ladder skips 1024, so it falls back to 512
+        assert_eq!(pick_prefill_chunk(&c, slots, max_ctx, window_rows, &ladder, KvAsk::Q4, need_2048 - 1), (512, 512, 128));
+        assert_eq!(pick_prefill_chunk(&c, slots, max_ctx, window_rows, &ladder, KvAsk::Q4, need_1024), (512, 512, 128));
         // room for 512 only: falls back to 512 (pass_rows 512, decode rows still MAX_ROWS)
         assert_eq!(pick_prefill_chunk(&c, slots, max_ctx, window_rows, &ladder, KvAsk::Q4, need_1024 - 1), (512, 512, 128));
         assert_eq!(pick_prefill_chunk(&c, slots, max_ctx, window_rows, &ladder, KvAsk::Q4, need_512), (512, 512, 128));
@@ -879,7 +1183,7 @@ mod tests {
     #[test]
     fn the_round_cost_grid_is_monotone_and_anchors_the_measured_verify_windows() {
         let c = round_cost();
-        for &(rows, ms) in &[(1usize, 71.0), (16, 72.5), (32, 76.0), (64, 82.0), (128, 96.0)] {
+        for &(rows, ms) in &[(1usize, 63.376), (16, 75.916), (32, 89.292), (64, 116.044), (128, 169.548)] {
             assert!((c.verify.ms(rows, 1) - ms).abs() < 1e-9, "verify ms at {rows} rows: {}", c.verify.ms(rows, 1));
         }
         let mut prev = 0.0;
@@ -888,9 +1192,21 @@ mod tests {
             assert!(ms > prev, "verify ms must rise with rows: {rows} -> {ms} vs {prev}");
             prev = ms;
         }
-        // The concurrent shapes cost more than a flat extrapolation of the 1..16 slope.
-        let slope_1_16 = (72.5 - 71.0) / 15.0;
-        assert!(c.verify.ms(64, 1) > 71.0 + slope_1_16 * 63.0);
+        // The measured curve is the GB10 4.38 bpw line: 62.54 + 0.836 * rows.
+        assert!((c.verify.ms(64, 1) - 116.044).abs() < 1e-6);
+        let tree = c.tree_verify.as_ref().expect("tree verify table");
+        for &(rows, ms) in TREE_STEP_MS {
+            assert!((tree.ms(rows, 1) - ms).abs() < 1e-6, "tree verify ms at {rows} rows: {}", tree.ms(rows, 1));
+        }
+        let wide8 = TREE_STEP_MS_WIDE_4.iter().find(|p| p.0 == 8).unwrap().1;
+        assert!((tree.ms(8, 4) - wide8).abs() < 1e-6, "tree verify at 8 rows x 4 streams: {}", tree.ms(8, 4));
+        let c2_16 = TREE_STEP_MS_WIDE_2.iter().find(|p| p.0 == 16).unwrap().1;
+        assert!((tree.ms(16, 2) - c2_16).abs() < 1e-6, "tree verify at 16 rows x 2 streams: {}", tree.ms(16, 2));
+        // one stream plans up to 64 rows (63 nodes + anchor); multi-stream tree windows stop at 32 rows total
+        assert_eq!(c.tree_window_rows(1), 64);
+        assert_eq!(c.tree_window_rows(2), TREE_STEP_MS_WIDE_ROWS);
+        assert_eq!(c.tree_window_rows(4), TREE_STEP_MS_WIDE_ROWS);
+        assert_eq!(c.tree_window_rows(8), TREE_STEP_MS_WIDE_ROWS);
         let draft = c.draft.as_ref().expect("draft cost");
         assert!((draft.ms(1, 15) - (DRAFT_BASE_MS + DRAFT_MS_PER_PICK * 15.0)).abs() < 1e-9);
         assert_eq!(draft.ms(0, 0), 0.0);
@@ -908,13 +1224,29 @@ mod tests {
             gb_sched::choose_budget(&CostModel::from_table(STEP_MS.to_vec()), &demands, MAX_ROWS).1
         };
         for accept in [0.8, 0.85, 0.9] {
-            assert_eq!(plan(1, accept), vec![MAX_DRAFTS], "plan C=1 at accept {accept}");
-            assert_eq!(plan(2, accept), vec![MAX_DRAFTS; 2], "plan C=2 at accept {accept}");
-            assert_eq!(legacy(1, accept), vec![MAX_DRAFTS], "legacy C=1 at accept {accept}");
-            assert_eq!(legacy(2, accept), vec![MAX_DRAFTS; 2], "legacy C=2 at accept {accept}");
-            for (label, c4) in [("plan", plan(4, accept)), ("legacy", legacy(4, accept))] {
-                assert!(c4.iter().all(|&k| (12..=MAX_DRAFTS).contains(&k)), "{label} C=4 at accept {accept}: {c4:?}");
+            // Under the measured GB10 curve (62.54 + 0.836 ms/row) a marginal verify row costs 0.836 ms at every row
+            // count, so both the post-draft plan and Legacy trim a few depth levels when the marginal pick's expected
+            // token falls below its verify cost: near the full block at C=1, fewer at C=2 and a sensible depth at C=4.
+            let (p1, l1, p2, l2, p4, l4) =
+                (plan(1, accept), legacy(1, accept), plan(2, accept), legacy(2, accept), plan(4, accept), legacy(4, accept));
+            for (label, c1) in [("plan", &p1), ("legacy", &l1)] {
+                assert!((10..=MAX_DRAFTS).contains(&c1[0]), "{label} C=1 at accept {accept}: {c1:?}");
             }
+            for (label, c2) in [("plan", &p2), ("legacy", &l2)] {
+                assert!(c2.iter().all(|&k| (8..=MAX_DRAFTS).contains(&k)), "{label} C=2 at accept {accept}: {c2:?}");
+            }
+            for (label, c4) in [("plan", &p4), ("legacy", &l4)] {
+                assert!(c4.iter().all(|&k| (4..=MAX_DRAFTS).contains(&k)), "{label} C=4 at accept {accept}: {c4:?}");
+            }
+            // more streams share one verify step, so each gets fewer rows
+            assert!(
+                p1[0] >= p2[0] && p2[0] >= p4[0],
+                "accept {accept}: plan rows must not rise with streams: {p1:?} {p2:?} {p4:?}"
+            );
+            assert!(
+                l1[0] >= l2[0] && l2[0] >= l4[0],
+                "accept {accept}: legacy rows must not rise with streams: {l1:?} {l2:?} {l4:?}"
+            );
         }
     }
 

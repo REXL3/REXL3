@@ -97,6 +97,19 @@ pub fn check(dir: &Path, cfg: &MuseGlimmerConfig) -> Result<Pack, ModelError> {
     Ok(pack)
 }
 
+/// Draft block rows the Muse-Glimmer draft runs: the trained `GEOM.block_size` (16) by default, overridable to a
+/// shorter block (`8..=trained`) with `REXL3_MUSE_DRAFT_BLOCK` for the block-depth A/B. The draft's block attention is
+/// bidirectional (`is_causal: false`), so every block row sees every other block row and a shorter block changes what
+/// the mask rows see — an opt-in experiment, never the default: at block 8 the A/B measured the draft phase
+/// 14.1 -> 11.7 ms per round at C=4 (and 12.1 -> 10.4 ms at C=2) but acceptance fell with it (C=1 3.13 -> 3.02 tok/rnd,
+/// -2.3 % tok/s, and only +1.8 % C=4 agg tok/s), so 16 stays the default.
+fn muse_draft_block(trained: usize) -> usize {
+    match std::env::var("REXL3_MUSE_DRAFT_BLOCK").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(b) if (8..=16).contains(&b) && b <= trained => b,
+        _ => trained,
+    }
+}
+
 /// A loaded draft: what [`load`] returns.
 pub struct LoadedDraft {
     pub draft: Draft,
@@ -124,7 +137,8 @@ pub fn load(
     let mut ctx =
         crate::loadctx::LoadCtx::from_env_with_block(crate::draft::arena_block_bytes(pack, crate::draft::use_fp8_draft(GEOM)));
     let ctx_rows = piece_rows.clamp(1, ABSORB_ROWS);
-    let (draft, bytes) = Draft::declare_geom(&mut ctx, pack, GEOM, head_bits, cfg.vocab, slots, ctx_rows, GEOM.block_size)?;
+    let block = muse_draft_block(GEOM.block_size);
+    let (draft, bytes) = Draft::declare_geom(&mut ctx, pack, GEOM, head_bits, cfg.vocab, slots, ctx_rows, block)?;
     ctx.finish()?;
     let after = crate::serve::mem_available();
     let total_bytes = match (before, after) {

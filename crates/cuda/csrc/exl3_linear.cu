@@ -23,7 +23,13 @@
 #include <stdint.h>
 #include <atomic>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <vector>
 #include <cuda_fp8.h>
+#include <cuda_fp4.h>
 
 #include "common.cuh"
 #include "cuda_caps.cuh"
@@ -493,7 +499,7 @@ __global__ void __launch_bounds__(256) rot_out_q_rope_f16_kernel(
 // The decode kernel's block body: the 128-column tile `nb` of the K split `split` of one layer (the single kernel's block
 // (blockIdx.x, blockIdx.y); the grouped kernel's block mapped to its layer's tile). Every sum runs in its fixed order and there
 // are no atomics: a block's partials are its layer's whatever launch it came from.
-template <int K2, int CB, int WK, int NT, int H, bool FUSE = false>
+template <int K2, int CB, int WK, int NT, int H, bool FUSE = false, bool FRAG_ARG = (NT >= 2)>
 __device__ __forceinline__ void linear_block(
     const half* __restrict__ xh, const uint32_t* __restrict__ T, long long stride_k, long long stride_nb,
     const half* __restrict__ svh, const half* __restrict__ bias, void* __restrict__ y, int y_dtype,
@@ -503,7 +509,7 @@ __device__ __forceinline__ void linear_block(
     // parent's K splits can be one split). The partials are the same sums the finishing paths use: the warp-order sum per split.
     constexpr int TW = tile_words<K2>();
     constexpr int LW = lane_words<K2>();
-    constexpr bool FRAG = NT >= 2;                            // the A fragments come in fragment order (see rot_in_frag_kernel)
+    constexpr bool FRAG = FRAG_ARG;                           // A fragments in rot_in_frag order; false: plain row-major (pre-rotated)
     constexpr int JN = 8 / H;                                 // 16-column tiles of a sweep
     constexpr int RC = JN * 16;                               // columns of a sweep
     static_assert(H == 1 || H == 2, "a block row is swept whole or in halves");
@@ -723,14 +729,14 @@ __device__ __forceinline__ void linear_block(
 // registers (203-238 asked for one) with no spill at any width, so a 144-CTA launch fills one GB10 wave instead of a wave
 // and a half. Everything else keeps one block, which is where ptxas's own cap lands: asked for two a 256-thread block
 // lands on 128 registers and spills 32 to 108 bytes at 5 and 6 bits, and the multi-pass kernels spill 100 to 450 bytes.
-template <int K2, int CB, int WK, int NT, int H, bool FUSE = false>
+template <int K2, int CB, int WK, int NT, int H, bool FUSE = false, bool FRAG_ARG = (NT >= 2)>
 __global__ void __launch_bounds__(WK * 32, (NT == 1 && H == 1 && WK == 4) ? 3 : 1) linear_kernel(
     const half* __restrict__ xh, const uint32_t* __restrict__ T, long long stride_k, long long stride_nb,
     const half* __restrict__ svh, const half* __restrict__ bias, void* __restrict__ y, int y_dtype,
     float* __restrict__ Z, int M, int K, int N, int SK, int ZM,
     const void* __restrict__ x_raw, int x_dtype, const half* __restrict__ suh) {
-    linear_block<K2, CB, WK, NT, H, FUSE>(xh, T, stride_k, stride_nb, svh, bias, y, y_dtype, Z, M, K, N, SK, ZM, blockIdx.x, blockIdx.y,
-                                          x_raw, x_dtype, suh);
+    linear_block<K2, CB, WK, NT, H, FUSE, FRAG_ARG>(xh, T, stride_k, stride_nb, svh, bias, y, y_dtype, Z, M, K, N, SK, ZM,
+                                                     blockIdx.x, blockIdx.y, x_raw, x_dtype, suh);
 }
 
 struct LinDesc { const half* xh; const uint32_t* T; const half* svh; const half* bias; void* y; float* Z; int N; };
@@ -829,6 +835,7 @@ struct LinArgs {
     int zmode = 0;                                           // 1: the split partials to Z, nothing finished (gb_exl3_linear_ex)
     bool pdl = false;                                        // the launches carry the programmatic-dependent-launch attribute (decode path)
     bool nt1 = false;                                        // force the one-pass (plain row-major input) kernel for m > 16 (forward_pre)
+    bool plain_multi = false;                                // m > 16, plain row-major pre-rotated input: multi-pass kernel with FRAG=false
     const void* x_raw = nullptr;                             // non-null: fuse rot_in inline inside linear_kernel (NT == 1, H == 1)
     int x_dtype = 0;
     const half* suh = nullptr;
@@ -923,7 +930,7 @@ constexpr int sweeps_of(int nt) {
     return nt >= 3 || (nt == 2 && K2 >= 10 && CB != 2) ? 2 : 1;
 }
 
-template <int K2, int CB, int NT, int H>
+template <int K2, int CB, int NT, int H, bool FRAG_ARG = (NT >= 2)>
 void launch_linear_nt(const LinArgs& a, const dim3& grid, int rh, cudaStream_t st) {
     constexpr int RC = (8 / H) * 16;
     // the stage of finished sums (16 NT rows x 128 columns) exists when a block rotates and stores the rows itself
@@ -948,13 +955,34 @@ void launch_linear_nt(const LinArgs& a, const dim3& grid, int rh, cudaStream_t s
         }
     }
     if (a.plan.wk == 4) {
-        launch_k(a.pdl, linear_kernel<K2, CB, 4, NT, H, false>, grid, dim3(128), (size_t)4 * rh * RC * sizeof(float) + stage, st,
-                 a.xh, a.T, a.stride_k, a.stride_nb, a.svh, a.bias, a.y, a.y_dtype, a.Z, a.M, a.K, a.N, a.plan.sk, a.zmode,
-                 nullptr, 0, nullptr);
+        launch_k(a.pdl, linear_kernel<K2, CB, 4, NT, H, false, FRAG_ARG>, grid, dim3(128),
+                 (size_t)4 * rh * RC * sizeof(float) + stage, st, a.xh, a.T, a.stride_k, a.stride_nb, a.svh, a.bias, a.y,
+                 a.y_dtype, a.Z, a.M, a.K, a.N, a.plan.sk, a.zmode, nullptr, 0, nullptr);
     } else {
-        launch_k(a.pdl, linear_kernel<K2, CB, 8, NT, H, false>, grid, dim3(256), (size_t)8 * rh * RC * sizeof(float) + stage, st,
-                 a.xh, a.T, a.stride_k, a.stride_nb, a.svh, a.bias, a.y, a.y_dtype, a.Z, a.M, a.K, a.N, a.plan.sk, a.zmode,
-                 nullptr, 0, nullptr);
+        launch_k(a.pdl, linear_kernel<K2, CB, 8, NT, H, false, FRAG_ARG>, grid, dim3(256),
+                 (size_t)8 * rh * RC * sizeof(float) + stage, st, a.xh, a.T, a.stride_k, a.stride_nb, a.svh, a.bias, a.y,
+                 a.y_dtype, a.Z, a.M, a.K, a.N, a.plan.sk, a.zmode, nullptr, 0, nullptr);
+    }
+}
+
+// Plain row-major multi-pass decode (m > 16 on a pre-rotated input, forward_pre): the same linear_kernel with FRAG=false, so
+// a block reads its rows straight from `xh` with the multi-pass kernel's row order and bits (row invariance makes it the
+// fragment-order path's bits). Instantiations are narrowed to the Muse-Glimmer widths (Mul1 4/5/6-bit, wk 4) and the
+// sweep count `sweeps_of` actually selects per NT (NT=2: H=1; NT=3,4: H=2): 9 kernels, every one with 0 spill bytes (the
+// H=1 NT=3/4 combinations `sweeps_of` never picks spill their doubled accumulators; instantiating them would fail the
+// spill gate for dead code).
+template <int K2, int CB, int NT>
+void launch_plain_multi_nt(const LinArgs& a, const dim3& grid, int rh, cudaStream_t st) {
+    launch_linear_nt<K2, CB, NT, sweeps_of<K2, CB>(NT), false>(a, grid, rh, st);
+}
+
+template <int K2, int CB>
+void launch_plain_multi(const LinArgs& a, const dim3& grid, int rh, int nt, cudaStream_t st) {
+    switch (nt) {
+        case 4: launch_plain_multi_nt<K2, CB, 4>(a, grid, rh, st); break;
+        case 3: launch_plain_multi_nt<K2, CB, 3>(a, grid, rh, st); break;
+        case 2: launch_plain_multi_nt<K2, CB, 2>(a, grid, rh, st); break;
+        default: break;
     }
 }
 
@@ -964,11 +992,19 @@ int launch_linear(const LinArgs& a, cudaStream_t st) {
     if (a.x_raw != nullptr && (nt != 1 || sweeps_of<K2, CB>(1) != 1)) return (int)cudaErrorInvalidValue;
     const dim3 grid((unsigned)(a.N / 128), (unsigned)a.plan.sk);
     const int rh = a.M < 8 ? a.M : 8;
-    switch (nt) {
-        case 4: launch_linear_nt<K2, CB, 4, sweeps_of<K2, CB>(4)>(a, grid, rh, st); break;
-        case 3: launch_linear_nt<K2, CB, 3, sweeps_of<K2, CB>(3)>(a, grid, rh, st); break;
-        case 2: launch_linear_nt<K2, CB, 2, sweeps_of<K2, CB>(2)>(a, grid, rh, st); break;
-        default: launch_linear_nt<K2, CB, 1, sweeps_of<K2, CB>(1)>(a, grid, rh, st); break;
+    if (a.plain_multi) {
+        if constexpr (CB == 2 && (K2 == 8 || K2 == 10 || K2 == 12)) {
+            launch_plain_multi<K2, CB>(a, grid, rh, nt, st);
+        } else {
+            return (int)cudaErrorInvalidValue;
+        }
+    } else {
+        switch (nt) {
+            case 4: launch_linear_nt<K2, CB, 4, sweeps_of<K2, CB>(4)>(a, grid, rh, st); break;
+            case 3: launch_linear_nt<K2, CB, 3, sweeps_of<K2, CB>(3)>(a, grid, rh, st); break;
+            case 2: launch_linear_nt<K2, CB, 2, sweeps_of<K2, CB>(2)>(a, grid, rh, st); break;
+            default: launch_linear_nt<K2, CB, 1, sweeps_of<K2, CB>(1)>(a, grid, rh, st); break;
+        }
     }
     const int rc = GB_CHECK_LAUNCH();
     if (rc || a.plan.sk == 1 || a.zmode) return rc;
@@ -1460,7 +1496,13 @@ static int linear_ex_impl(const void* x, int x_dtype, const void* trellis, int s
               (const half*)bias, y, y_dtype, Z, m, k, n, p};
     a.zmode = z != nullptr;
     a.pdl = pdl_exl3();
-    if (!rotate && group_tiles(m) >= 2 && !frag_in) a.nt1 = true;
+    if (!rotate && group_tiles(m) >= 2 && !frag_in) {
+        // Plain row-major pre-rotated input above 16 rows: the multi-pass kernel with FRAG=false decodes each weight tile
+        // once per 16-row pass (row-identical bits to the fragment-order path). Instantiated for the Muse-Glimmer widths at
+        // wk 4; any other width keeps the one-pass 16-row loop (re-reading the weights per pass).
+        if (codebook == 2 && (bits == 4 || bits == 5 || bits == 6) && p.wk == 4) a.plain_multi = true;
+        else a.nt1 = true;
+    }
     if (fuse) { a.x_raw = x; a.x_dtype = x_dtype; a.suh = (const half*)suh; }
     return dispatch_linear(bits, codebook, a, st);
 }
@@ -1934,12 +1976,17 @@ __global__ void __launch_bounds__(256) quant_rows_e4m3_kernel(const half* __rest
         *reinterpret_cast<uint4*>(rowbuf + i * 8) = *reinterpret_cast<const uint4*>(src + i * 8);
     __syncthreads();
     float mx = 0.f;
-    for (int i = threadIdx.x * 8; i < K; i += blockDim.x * 8)
+    const int mthreads = blockDim.x < 256 ? (int)blockDim.x : 256;
+    if ((int)threadIdx.x < mthreads) {
+        for (int i = threadIdx.x * 8; i < K; i += mthreads * 8)
 #pragma unroll
-        for (int j = 0; j < 8; ++j) mx = fmaxf(mx, fabsf(__half2float(rowbuf[i + j])));
-    sh[threadIdx.x] = mx;
+            for (int j = 0; j < 8; ++j) mx = fmaxf(mx, fabsf(__half2float(rowbuf[i + j])));
+        sh[threadIdx.x] = mx;
+    } else {
+        sh[threadIdx.x] = -INFINITY;
+    }
     __syncthreads();
-    for (int o = 128; o > 0; o >>= 1) {
+    for (int o = (int)(blockDim.x >> 1); o > 0; o >>= 1) {
         if (threadIdx.x < o) sh[threadIdx.x] = fmaxf(sh[threadIdx.x], sh[threadIdx.x + o]);
         __syncthreads();
     }
@@ -1965,7 +2012,7 @@ __global__ void __launch_bounds__(256) quant_rows_e4m3_kernel(const half* __rest
 // sm_89's and sm_120 / sm_121's 99 KiB opt-in). Returns a CUDA error code.
 int launch_quant_rows_e4m3(const half* x, __nv_fp8_e4m3* q, float* rs, int m, int k, cudaStream_t st) {
     const size_t smem = (size_t)k * 2;
-    if (smem + 256 * sizeof(float) > 48 * 1024) {
+    if (smem + 512 * sizeof(float) > 48 * 1024) {
         const cudaError_t e =
             cudaFuncSetAttribute(quant_rows_e4m3_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
         if (e != cudaSuccess) return (int)e;
@@ -2075,6 +2122,180 @@ __global__ void __launch_bounds__(256) swiglu_rot_in_quant_e4m3_kernel(
     quant_row_from_smem(rowbuf, q + (size_t)row * K, rs, row, K, sh);
 }
 
+template <typename F>
+int prepare_fused_quant_smem(F kernel, int k);
+
+// --- P-2(c): N rotations of one row in one pass (N = 2 or 4) -----------------------------------------------------
+// `rotate_in_quant_e4m3_kernel` is called many times on the same bf16 `x` (q/gate/k/v share `normed`; mlp.gate/mlp.up
+// share `normed`). Each output has its own `suh`, row scale and E4M3 destination; the read of `x` is shared. Arithmetic
+// per output is rotate_in_quant_e4m3_kernel's thread map, scale, Hadamard and quant_row_from_smem verbatim, so every
+// output is bit-identical to a separate launch. Row buffer is `[N][K]` fp16 in dynamic shared memory (`N*K*2` bytes,
+// opt-in above 48 KiB: N=4 at K=6656 is 53,248 B + the 1 KiB static reduction buffer).
+template <int N>
+__global__ void __launch_bounds__(256) rotate_in_quant_e4m3_multi_kernel(
+    const void* __restrict__ x, int x_dtype, const half* __restrict__ su0, const half* __restrict__ su1,
+    const half* __restrict__ su2, const half* __restrict__ su3, __nv_fp8_e4m3* __restrict__ q0,
+    __nv_fp8_e4m3* __restrict__ q1, __nv_fp8_e4m3* __restrict__ q2, __nv_fp8_e4m3* __restrict__ q3,
+    float* __restrict__ r0, float* __restrict__ r1, float* __restrict__ r2, float* __restrict__ r3, int K) {
+    extern __shared__ __align__(16) half rb[];
+    __shared__ float sh[512];
+    const int row = blockIdx.x;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int nw = blockDim.x >> 5;
+    const int nblk = K >> 7;
+    const half* suh[4] = {su0, su1, su2, su3};
+    __nv_fp8_e4m3* q[4] = {q0, q1, q2, q3};
+    float* rs[4] = {r0, r1, r2, r3};
+    for (int blk = warp; blk < nblk; blk += nw) {
+        const int k = blk * 128 + 4 * lane;
+        float xv[4];
+        load4(x, x_dtype, (size_t)row * K + k, xv);
+#pragma unroll
+        for (int o = 0; o < N; ++o) {
+            float v[4], s[4];
+            load4(suh[o], F16, k, s);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) v[j] = xv[j] * s[j];
+            fwht128(v, lane);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) v[j] *= HAD_SCALE;
+            store4(rb + (size_t)o * K, F16, (size_t)k, v);
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int o = 0; o < N; ++o) {
+        quant_row_from_smem(rb + (size_t)o * K, q[o] + (size_t)row * K, rs[o], row, K, sh);
+        if (o + 1 < N) __syncthreads();
+    }
+}
+
+template <int N>
+int prepare_multi_quant_smem(int k) {
+    const size_t smem = (size_t)N * k * 2;
+    if (smem > (size_t)kQuantMaxK * 2 * 4) return (int)cudaErrorInvalidValue;
+    if (smem + 256 * sizeof(float) > 48 * 1024) {
+        const cudaError_t e = cudaFuncSetAttribute(rotate_in_quant_e4m3_multi_kernel<N>,
+                                                   cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
+        if (e != cudaSuccess) return (int)e;
+    }
+    return 0;
+}
+
+int launch_rotate_in_quant_e4m3_multi(const void* x, int x_dtype, const void* su0, const void* su1, const void* su2,
+                                      const void* su3, void* q0, void* q1, void* q2, void* q3, void* r0, void* r1,
+                                      void* r2, void* r3, int m, int k, int n, cudaStream_t st) {
+    if (m < 1 || k <= 0 || k % 128 || n < 1 || n > 4 || !dtype_ok(x_dtype) || !x) return (int)cudaErrorInvalidValue;
+    const half* s0 = static_cast<const half*>(su0);
+    const half* s1 = static_cast<const half*>(su1);
+    const half* s2 = static_cast<const half*>(su2);
+    const half* s3 = static_cast<const half*>(su3);
+    __nv_fp8_e4m3* o0 = static_cast<__nv_fp8_e4m3*>(q0);
+    __nv_fp8_e4m3* o1 = static_cast<__nv_fp8_e4m3*>(q1);
+    __nv_fp8_e4m3* o2 = static_cast<__nv_fp8_e4m3*>(q2);
+    __nv_fp8_e4m3* o3 = static_cast<__nv_fp8_e4m3*>(q3);
+    float* f0 = static_cast<float*>(r0);
+    float* f1 = static_cast<float*>(r1);
+    float* f2 = static_cast<float*>(r2);
+    float* f3 = static_cast<float*>(r3);
+    if (!s0 || !o0 || !f0) return (int)cudaErrorInvalidValue;
+    if (n >= 2 && (!s1 || !o1 || !f1)) return (int)cudaErrorInvalidValue;
+    if (n >= 3 && (!s2 || !o2 || !f2)) return (int)cudaErrorInvalidValue;
+    if (n == 4 && (!s3 || !o3 || !f3)) return (int)cudaErrorInvalidValue;
+    if (n == 4) {
+        int rc = prepare_multi_quant_smem<4>(k);
+        if (rc) return rc;
+        rotate_in_quant_e4m3_multi_kernel<4><<<m, 256, (size_t)4 * k * 2, st>>>(x, x_dtype, s0, s1, s2, s3, o0, o1, o2,
+                                                                                o3, f0, f1, f2, f3, k);
+    } else if (n == 3) {
+        int rc = prepare_multi_quant_smem<3>(k);
+        if (rc) return rc;
+        rotate_in_quant_e4m3_multi_kernel<3><<<m, 256, (size_t)3 * k * 2, st>>>(x, x_dtype, s0, s1, s2, s3, o0, o1, o2,
+                                                                                o3, f0, f1, f2, f3, k);
+    } else if (n == 2) {
+        int rc = prepare_multi_quant_smem<2>(k);
+        if (rc) return rc;
+        rotate_in_quant_e4m3_multi_kernel<2><<<m, 256, (size_t)2 * k * 2, st>>>(x, x_dtype, s0, s1, s2, s3, o0, o1, o2,
+                                                                                o3, f0, f1, f2, f3, k);
+    } else {
+        int rc = prepare_multi_quant_smem<1>(k);
+        if (rc) return rc;
+        rotate_in_quant_e4m3_multi_kernel<1><<<m, 256, (size_t)k * 2, st>>>(x, x_dtype, s0, s1, s2, s3, o0, o1, o2,
+                                                                            o3, f0, f1, f2, f3, k);
+    }
+    return GB_CHECK_LAUNCH();
+}
+
+// --- P-2(a): fused mlp.gate/mlp.up rotate-out + SwiGLU + down_proj rotate-in + E4M3 quant -------------------------
+// One CTA per row, 256 threads, dynamic smem K*2 bytes (K = 19,968 -> 39,936 B, same budget as
+// swiglu_rot_in_quant_e4m3_kernel). `cg`, `cu` are the two bf16 FP8 GEMM outputs ([m, K], row-major like c); `rsg`,
+// `rsu` their input row scales; `wsg`, `wsu` the folded dequantization factors (`fp8_weight_scale / 448`); `suhd` is
+// down_proj's rotate-in. Arithmetic equals `rot_out_wide_kernel<bf16>` for both outputs (finish_scaled with the same
+// factor order), the bf16 boundary `swiglu_rbf`, then `swiglu_rot_in_quant_e4m3_kernel`'s silu/mul/rotate/quant chain.
+__global__ void __launch_bounds__(256) rot_out_swiglu_rot_in_quant_e4m3_kernel(
+    const __nv_bfloat16* __restrict__ cg, const __nv_bfloat16* __restrict__ cu,
+    const half* __restrict__ svhg, const half* __restrict__ svhu, const half* __restrict__ biasg,
+    const half* __restrict__ biasu, const half* __restrict__ suhd, const float* __restrict__ rsg,
+    const float* __restrict__ rsu, float wsg, float wsu, const float* __restrict__ gx_in_dev,
+    __nv_fp8_e4m3* __restrict__ xq, float* __restrict__ rs_d, int K) {
+    extern __shared__ __align__(16) half rowbuf[];
+    __shared__ float sh[256];
+    const int row = blockIdx.x;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int nblk = K >> 7;
+    const float dg_inv = gx_in_dev ? (1.f / gx_in_dev[0]) : 1.f;
+    const float du_inv = gx_in_dev ? (1.f / gx_in_dev[1]) : 1.f;
+    const float sg = (rsg ? rsg[row] * wsg : 1.f) * dg_inv, su = (rsu ? rsu[row] * wsu : 1.f) * du_inv;
+    for (int blk = warp; blk < nblk; blk += 8) {
+        const int k = blk * 128 + 4 * lane;
+        const size_t at = (size_t)row * K + k;
+        const float4 g4 = ldcg4<__nv_bfloat16>(cg, at);
+        const float4 u4 = ldcg4<__nv_bfloat16>(cu, at);
+        float vg[4] = {g4.x, g4.y, g4.z, g4.w};
+        float vu[4] = {u4.x, u4.y, u4.z, u4.w};
+        fwht128(vg, lane);
+        fwht128(vu, lane);
+        float s[4];
+        load4(suhd, F16, k, s);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float sgl = __half2float(__ldg(svhg + k + j));
+            const float sul = __half2float(__ldg(svhu + k + j));
+            float g = biasg ? __fmaf_rn(__fmul_rn(vg[j], HAD_SCALE * sg), sgl, __half2float(__ldg(biasg + k + j)))
+                            : __fmul_rn(__fmul_rn(vg[j], HAD_SCALE * sg), sgl);
+            float u = biasu ? __fmaf_rn(__fmul_rn(vu[j], HAD_SCALE * su), sul, __half2float(__ldg(biasu + k + j)))
+                            : __fmul_rn(__fmul_rn(vu[j], HAD_SCALE * su), sul);
+            g = swiglu_rbf(g);
+            u = swiglu_rbf(u);
+            const float a = swiglu_rbf(swiglu_silu(g) * u);
+            vg[j] = __fmul_rn(a, s[j]);
+        }
+        fwht128(vg, lane);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) vg[j] *= HAD_SCALE;
+        store4(rowbuf, F16, (size_t)k, vg);
+    }
+    __syncthreads();
+    quant_row_from_smem(rowbuf, xq + (size_t)row * K, rs_d, row, K, sh);
+}
+
+int launch_rot_out_swiglu_rot_in_quant_e4m3(const void* cg, const void* cu, const void* svhg, const void* svhu,
+                                            const void* biasg, const void* biasu, const void* suhd, const void* rsg,
+                                            const void* rsu, float wsg, float wsu, void* xq, void* rs_d, int m, int k,
+                                            cudaStream_t st, const float* gx_in_dev = nullptr) {
+    // rsg / rsu may be null: the inputs are already the true (unscaled) gate/up products (the NVFP4 hybrid MLP arm).
+    if (m < 1 || k <= 0 || k % 128 || !fused_quant_k_ok(k) || !cg || !cu || !svhg || !svhu || !suhd || !xq || !rs_d)
+        return (int)cudaErrorInvalidValue;
+    int rc = prepare_fused_quant_smem(rot_out_swiglu_rot_in_quant_e4m3_kernel, k);
+    if (rc) return rc;
+    rot_out_swiglu_rot_in_quant_e4m3_kernel<<<m, 256, (size_t)k * 2, st>>>(
+        static_cast<const __nv_bfloat16*>(cg), static_cast<const __nv_bfloat16*>(cu), static_cast<const half*>(svhg),
+        static_cast<const half*>(svhu), static_cast<const half*>(biasg), static_cast<const half*>(biasu),
+        static_cast<const half*>(suhd), static_cast<const float*>(rsg), static_cast<const float*>(rsu), wsg, wsu,
+        gx_in_dev, static_cast<__nv_fp8_e4m3*>(xq), static_cast<float*>(rs_d), k);
+    return GB_CHECK_LAUNCH();
+}
+
 // Opt a fused row-staged kernel into the device's dynamic shared-memory ceiling when the row buffer plus the 1 KiB
 // static reduction buffer (`sh[256]`) is past the default 48 KiB per-block limit (only for k > 24,064, the top of the
 // kFusedQuantMaxK range; the 1 KiB overhang is inside sm_89's and sm_120 / sm_121's 99 KiB opt-in). Below that no
@@ -2109,237 +2330,483 @@ int dispatch_unpack_e4m3_k2(int k2, int cb, const uint32_t* T, __nv_fp8_e4m3* W,
 
 // One FP8 GEMM problem: c [n, m] = W_q [n, k] E4M3 @ xq [k, m] E4M3, stored as CUDA_R_32F or CUDA_R_16BF (the FP8 arm's
 // `c` is bf16: cublasLt still accumulates in fp32 and rounds the stored element once, and bf16 has fp32's exponent range,
-// so the epilogue reads the same values out of half the bytes). The algorithm comes from cublasLt's heuristic and is
-// cached per (device, padded m, k, n, c_dtype) in a 16-entry ring, so a prefill's 61 layers of one chunk shape ask for it
-// once and a >16-shape sweep evicts the oldest entry instead of dropping a new one (or returning a wrong shape).
-// FP8 GEMM operand layout this device's cublasLt takes for an E4M3 x E4M3 problem: 0 none, NN = the weight buffer as
-// unpacked row-major [K, N] (sm_120 / sm_121 +), TN = Ada sm_89's required TRANSA = OP_T operand pair (the weight buffer
-// transposed to [N, K], xq unchanged), with FAST_ACCUM on (2) or off (3, the fallback when the fast-accum heuristic
-// refuses). Probed once per device; the NN probe is the original workspace-free one so Blackwell stays on the same path.
-enum { FP8_MODE_NONE = 0, FP8_MODE_NN = 1, FP8_MODE_TN = 2, FP8_MODE_TN_SLOW = 3 };
+// so the epilogue reads the same values out of half the bytes). The algorithm is the fastest measured heuristic candidate
+// of the device's winning layout, cached per (device, padded m, k, n, c_dtype) in a 16-entry ring.
+// Operand layouts: NN = the weight buffer as unpacked row-major [K, N] (column-major [N, K]); TN = the weight buffer
+// transposed to [N, K] at unpack time (column-major [K, N], TRANSA = T, Ada's layout). Each layout is probed with and
+// without FAST_ACCUM on the dominant trunk GEMM shape; the fastest measured combination is cached per device. Every
+// shape then benchmarks the heuristic's candidate algorithms (256 MiB workspace) once on its first non-capturing call and
+// caches the fastest measured one (the old minimum-workspace pick and NN-first probe are gone).
+enum { FP8_MODE_NONE = 0, FP8_MODE_NN = 1, FP8_MODE_TN = 2, FP8_MODE_TN_SLOW = 3, FP8_MODE_NN_FAST = 4 };
+constexpr size_t kFp8MaxWs = 256u << 20;
 
 bool fp8_mode_is_tn(int mode) { return mode == FP8_MODE_TN || mode == FP8_MODE_TN_SLOW; }
+bool fp8_mode_fast(int mode) { return mode == FP8_MODE_TN || mode == FP8_MODE_NN_FAST; }
 
-int fp8_probe_mode() {
-    static std::atomic<int> cached[64] = {};
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return 0;
-    int v = cached[dev].load(std::memory_order_relaxed);
-    if (v == 0) {
-        cublasLtHandle_t lt = lt_handle();
-        const int attempts[3][2] = {{FP8_MODE_NN, 0}, {FP8_MODE_TN, 1}, {FP8_MODE_TN_SLOW, 0}};
-        int mode = 0;
-        for (int ai = 0; ai < 3 && mode == 0; ++ai) {
-            const int m_mode = attempts[ai][0];
-            const int8_t fast = (int8_t)attempts[ai][1];
-            const cublasOperation_t transa = fp8_mode_is_tn(m_mode) ? CUBLAS_OP_T : CUBLAS_OP_N;
-            const cublasOperation_t transb = CUBLAS_OP_N;
-            const size_t ws = 32u << 20;
-            cublasLtMatmulDesc_t desc = nullptr;
-            cublasLtMatrixLayout_t a = nullptr, b = nullptr, cl = nullptr;
-            cublasLtMatmulPreference_t pref = nullptr;
-            cublasLtMatmulHeuristicResult_t res[2];
-            int nret = 0;
-            bool ok = lt && cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS &&
-                      cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &transa, sizeof(transa)) == CUBLAS_STATUS_SUCCESS &&
-                      cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &transb, sizeof(transb)) == CUBLAS_STATUS_SUCCESS;
-            if (ok && attempts[ai][1])
-                ok = cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fast, sizeof(fast)) == CUBLAS_STATUS_SUCCESS;
-            if (ok)
-                ok = cublasLtMatrixLayoutCreate(&a, CUDA_R_8F_E4M3, 128, 128, 128) == CUBLAS_STATUS_SUCCESS &&
-                     cublasLtMatrixLayoutCreate(&b, CUDA_R_8F_E4M3, 128, 256, 128) == CUBLAS_STATUS_SUCCESS &&
-                     cublasLtMatrixLayoutCreate(&cl, CUDA_R_32F, 128, 256, 128) == CUBLAS_STATUS_SUCCESS &&
-                     cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS;
-            if (ok && fp8_mode_is_tn(m_mode))
-                ok = cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)) == CUBLAS_STATUS_SUCCESS;
-            if (ok)
-                ok = cublasLtMatmulAlgoGetHeuristic(lt, desc, a, b, cl, cl, pref, 2, res, &nret) == CUBLAS_STATUS_SUCCESS && nret > 0;
-            if (pref) cublasLtMatmulPreferenceDestroy(pref);
-            if (a) cublasLtMatrixLayoutDestroy(a);
-            if (b) cublasLtMatrixLayoutDestroy(b);
-            if (cl) cublasLtMatrixLayoutDestroy(cl);
-            if (desc) cublasLtMatmulDescDestroy(desc);
-            if (ok) mode = m_mode;
-        }
-        v = mode == 0 ? -1 : mode;
-        cached[dev].store(v, std::memory_order_relaxed);
+bool fp8_desc(int mode, int m, int k, int n, int c_bf16, cublasLtMatmulDesc_t* desc, cublasLtMatrixLayout_t* a,
+              cublasLtMatrixLayout_t* b, cublasLtMatrixLayout_t* c) {
+    *desc = nullptr;
+    *a = nullptr;
+    *b = nullptr;
+    *c = nullptr;
+    if (!mode) return false;
+    const cublasOperation_t transa = fp8_mode_is_tn(mode) ? CUBLAS_OP_T : CUBLAS_OP_N;
+    const cublasOperation_t transb = CUBLAS_OP_N;
+    const int8_t fast = 1;
+    bool ok = cublasLtMatmulDescCreate(desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS &&
+              cublasLtMatmulDescSetAttribute(*desc, CUBLASLT_MATMUL_DESC_TRANSA, &transa, sizeof(transa)) == CUBLAS_STATUS_SUCCESS &&
+              cublasLtMatmulDescSetAttribute(*desc, CUBLASLT_MATMUL_DESC_TRANSB, &transb, sizeof(transb)) == CUBLAS_STATUS_SUCCESS;
+    if (ok && fp8_mode_fast(mode))
+        ok = cublasLtMatmulDescSetAttribute(*desc, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fast, sizeof(fast)) == CUBLAS_STATUS_SUCCESS;
+    if (ok)
+        ok = (fp8_mode_is_tn(mode) ? cublasLtMatrixLayoutCreate(a, CUDA_R_8F_E4M3, k, n, k)
+                                   : cublasLtMatrixLayoutCreate(a, CUDA_R_8F_E4M3, n, k, n)) == CUBLAS_STATUS_SUCCESS &&
+             cublasLtMatrixLayoutCreate(b, CUDA_R_8F_E4M3, k, m, k) == CUBLAS_STATUS_SUCCESS &&
+             cublasLtMatrixLayoutCreate(c, c_bf16 ? CUDA_R_16BF : CUDA_R_32F, n, m, n) == CUBLAS_STATUS_SUCCESS;
+    if (!ok) {
+        if (*a) cublasLtMatrixLayoutDestroy(*a);
+        if (*b) cublasLtMatrixLayoutDestroy(*b);
+        if (*c) cublasLtMatrixLayoutDestroy(*c);
+        if (*desc) cublasLtMatmulDescDestroy(*desc);
+        *desc = nullptr;
+        *a = nullptr;
+        *b = nullptr;
+        *c = nullptr;
+        return false;
     }
-    return v > 0 ? v : 0;
+    return true;
 }
 
+void fp8_desc_destroy(cublasLtMatmulDesc_t desc, cublasLtMatrixLayout_t a, cublasLtMatrixLayout_t b, cublasLtMatrixLayout_t c) {
+    if (a) cublasLtMatrixLayoutDestroy(a);
+    if (b) cublasLtMatrixLayoutDestroy(b);
+    if (c) cublasLtMatrixLayoutDestroy(c);
+    if (desc) cublasLtMatmulDescDestroy(desc);
+}
+
+int fp8_heuristic(cublasLtHandle_t lt, cublasLtMatmulDesc_t desc, cublasLtMatrixLayout_t a, cublasLtMatrixLayout_t b,
+                  cublasLtMatrixLayout_t c, cublasLtMatmulHeuristicResult_t* res, int want, size_t ws_cap) {
+    cublasLtMatmulPreference_t pref = nullptr;
+    if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) return 0;
+    cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_cap, sizeof(ws_cap));
+    int nret = 0;
+    const cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(lt, desc, a, b, c, c, pref, want, res, &nret);
+    cublasLtMatmulPreferenceDestroy(pref);
+    return hs == CUBLAS_STATUS_SUCCESS ? nret : 0;
+}
+
+// Mean ms of one candidate algorithm over `reps` launches on `st` after one warm-up (negative on failure).
+double fp8_time_algo(cublasLtHandle_t lt, cublasLtMatmulDesc_t desc, cublasLtMatrixLayout_t a, cublasLtMatrixLayout_t b,
+                     cublasLtMatrixLayout_t c, const cublasLtMatmulAlgo_t* algo, const void* w, const void* xq, void* cc,
+                     void* wsp, size_t ws, cudaStream_t st, int reps) {
+    const float one = 1.f, zero = 0.f;
+    if (cublasLtMatmul(lt, desc, &one, w, a, xq, b, &zero, cc, c, cc, c, algo, wsp, ws, st) != CUBLAS_STATUS_SUCCESS) return -1.0;
+    cudaEvent_t e0 = nullptr, e1 = nullptr;
+    if (cudaEventCreate(&e0) != cudaSuccess) return -1.0;
+    if (cudaEventCreate(&e1) != cudaSuccess) {
+        cudaEventDestroy(e0);
+        return -1.0;
+    }
+    cudaEventRecord(e0, st);
+    bool ok = true;
+    for (int i = 0; i < reps && ok; ++i)
+        ok = cublasLtMatmul(lt, desc, &one, w, a, xq, b, &zero, cc, c, cc, c, algo, wsp, ws, st) == CUBLAS_STATUS_SUCCESS;
+    cudaEventRecord(e1, st);
+    float ms = -1.f;
+    if (cudaEventSynchronize(e1) != cudaSuccess || cudaEventElapsedTime(&ms, e0, e1) != cudaSuccess) ms = -1.f;
+    cudaEventDestroy(e0);
+    cudaEventDestroy(e1);
+    return ok && ms >= 0.f ? (double)ms / (double)reps : -1.0;
+}
+
+struct Fp8DeviceState {
+    int mode = 0;
+    int c_bf16 = 0;
+};
+
+// Test/A-B hooks: `REXL3_FP8_MODE` forces a layout/accumulator combination (`old` = the pre-Wave-4B1 NN + minimum-workspace
+// selection, `nn` / `nn_fast` / `tn` / `tn_fast`) instead of benchmarking; unset keeps the measured fastest.
+int fp8_mode_override() {
+    static std::atomic<int> once = 0;
+    static int mode = -2;
+    if (once.load(std::memory_order_acquire) == 0) {
+        int m = -1;
+        const char* e = std::getenv("REXL3_FP8_MODE");
+        if (e) {
+            if (!strcmp(e, "old")) m = -3;
+            else if (!strcmp(e, "nn")) m = FP8_MODE_NN;
+            else if (!strcmp(e, "nn_fast")) m = FP8_MODE_NN_FAST;
+            else if (!strcmp(e, "tn")) m = FP8_MODE_TN_SLOW;
+            else if (!strcmp(e, "tn_fast")) m = FP8_MODE_TN;
+        }
+        mode = m;
+        once.store(1, std::memory_order_release);
+    }
+    return mode;
+}
+
+// `old`: the previous generation's algorithm choice — heuristic ranked list (4 results, 32 MiB workspace), the entry with
+// the smallest workspace (which ranked NN first, workspace-free). Used only by the parity A/B hook.
+bool fp8_old_algo() {
+    static std::atomic<int> once = 0;
+    static bool old = false;
+    if (once.load(std::memory_order_acquire) == 0) {
+        const char* e = std::getenv("REXL3_FP8_MODE");
+        old = e && !strcmp(e, "old");
+        once.store(1, std::memory_order_release);
+    }
+    return old;
+}
+
+// Benchmark every accepted layout/accumulator combination on the dominant trunk GEMM shape (2048 x 6656 x 19968) and keep
+// the fastest measured. Returns {mode, c_bf16}; mode 0 when the device refuses every combination.
+Fp8DeviceState fp8_probe_state() {
+    static std::atomic<int> ready[64] = {};
+    static Fp8DeviceState states[64];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return Fp8DeviceState{};
+    if (ready[dev].load(std::memory_order_acquire) == 0) {
+        Fp8DeviceState st;
+        const int ov = fp8_mode_override();
+        cublasLtHandle_t lt = lt_handle();
+        const int m = 2048, k = 6656, n = 19968;
+        if (ov == -3) {
+            // old: NN workspace-free heuristic acceptance on the 128 x 256 probe shape
+            cublasLtMatmulDesc_t desc;
+            cublasLtMatrixLayout_t a, b, c;
+            if (lt && fp8_desc(FP8_MODE_NN, 128, 128, 256, 1, &desc, &a, &b, &c)) {
+                cublasLtMatmulHeuristicResult_t res[2];
+                const int nret = fp8_heuristic(lt, desc, a, b, c, res, 2, 32u << 20);
+                fp8_desc_destroy(desc, a, b, c);
+                if (nret > 0) {
+                    st.mode = FP8_MODE_NN;
+                    st.c_bf16 = 1;
+                }
+            }
+        } else if (ov > 0) {
+            cublasLtMatmulDesc_t desc;
+            cublasLtMatrixLayout_t a, b, c;
+            if (lt && fp8_desc(ov, 128, 128, 256, 1, &desc, &a, &b, &c)) {
+                cublasLtMatmulHeuristicResult_t res[2];
+                const int nret = fp8_heuristic(lt, desc, a, b, c, res, 2, kFp8MaxWs);
+                fp8_desc_destroy(desc, a, b, c);
+                if (nret > 0) {
+                    st.mode = ov;
+                    st.c_bf16 = 1;
+                }
+            }
+        } else if (lt) {
+            void *w = nullptr, *xq = nullptr, *cc = nullptr, *wsp = nullptr;
+            cudaStream_t ps = nullptr;
+            bool alloc_ok = cudaMalloc(&w, (size_t)k * n) == cudaSuccess && cudaMalloc(&xq, (size_t)m * k) == cudaSuccess &&
+                            cudaMalloc(&cc, (size_t)m * n * 4) == cudaSuccess && cudaMalloc(&wsp, kFp8MaxWs) == cudaSuccess &&
+                            cudaStreamCreateWithFlags(&ps, cudaStreamNonBlocking) == cudaSuccess;
+            if (alloc_ok) {
+                cudaMemsetAsync(w, 0, (size_t)k * n, ps);
+                cudaMemsetAsync(xq, 0, (size_t)m * k, ps);
+                cudaMemsetAsync(cc, 0, (size_t)m * n * 4, ps);
+                cudaStreamSynchronize(ps);
+                double best_ms = -1.0, best_score = -1.0;
+                // NN layout only by default: the transposed TN unpack kernel is ~2x slower (686 vs 345 ms on 8K prefill)
+                // and its GEMM saving does not pay for it end to end; REXL3_FP8_MODE=tn / tn_fast forces TN for A/B.
+                const int modes[2] = {FP8_MODE_NN, FP8_MODE_NN_FAST};
+                for (int mi = 0; mi < 2; ++mi) {
+                    const int mode = modes[mi];
+                    for (int cb = 1; cb >= 0; --cb) {
+                        cublasLtMatmulDesc_t desc;
+                        cublasLtMatrixLayout_t a, b, c;
+                        if (!fp8_desc(mode, m, k, n, cb, &desc, &a, &b, &c)) continue;
+                        cublasLtMatmulHeuristicResult_t res[8];
+                        const int nret = fp8_heuristic(lt, desc, a, b, c, res, 8, kFp8MaxWs);
+                        double mode_ms = -1.0;
+                        for (int i = 0; i < nret && i < 4; ++i) {
+                            if (res[i].workspaceSize > kFp8MaxWs) continue;
+                            cublasLtMatmulHeuristicResult_t chk;
+                            if (cublasLtMatmulAlgoCheck(lt, desc, a, b, c, c, &res[i].algo, &chk) != CUBLAS_STATUS_SUCCESS) continue;
+                            const double ms = fp8_time_algo(lt, desc, a, b, c, &res[i].algo, w, xq, cc, wsp,
+                                                            res[i].workspaceSize, ps, 2);
+                            if (ms > 0.0 && (mode_ms < 0.0 || ms < mode_ms)) mode_ms = ms;
+                        }
+                        fp8_desc_destroy(desc, a, b, c);
+                        // prefer the non-FAST_ACCUM form unless the fast one is clearly faster (>= 3%): the bit-closer
+                        // accumulation is the default when the speed is the same within measurement noise
+                        const double score = mode_ms > 0.0 ? mode_ms * (fp8_mode_fast(mode) ? 1.03 : 1.0) : -1.0;
+                        if (score > 0.0 && (best_score < 0.0 || score < best_score)) {
+                            best_score = score;
+                            best_ms = mode_ms;
+                            st.mode = mode;
+                            st.c_bf16 = cb;
+                        }
+                        // one c_bf16 form per device (the scratch layout is priced for it): stop after the first that works
+                        if (mode_ms > 0.0) break;
+                    }
+                }
+                if (best_ms > 0.0)
+                    fprintf(stderr,
+                            "rexl3 event=exl3_fp8_algo mode=%d fast=%d c_bf16=%d m=%d k=%d n=%d ms=%.3f tflops=%.1f\n",
+                            st.mode, fp8_mode_fast(st.mode) ? 1 : 0, st.c_bf16, m, k, n, best_ms,
+                            2.0 * (double)m * k * n / (best_ms * 1e9));
+            }
+            if (ps) cudaStreamDestroy(ps);
+            if (w) cudaFree(w);
+            if (xq) cudaFree(xq);
+            if (cc) cudaFree(cc);
+            if (wsp) cudaFree(wsp);
+        }
+        states[dev] = st;
+        ready[dev].store(1, std::memory_order_release);
+    }
+    return states[dev];
+}
+
+int fp8_probe_mode() { return fp8_probe_state().mode; }
+
+// The cuBLASLt FP8 shape cache: one entry per (device, m, k, n, c_bf16, mode), the first encounter benchmarking the
+// heuristic's candidate algorithms (one shared 256 MiB workspace, 1 warm-up + 2 timed reps) and caching the fastest.
+//
+// One shared workspace serves every entry and is never freed while the cache lives: a captured prefill graph bakes the
+// workspace pointer into its cuBLASLt node, so evicting a per-entry buffer with cudaFree would leave a replayed graph
+// writing to freed memory. It also makes the cache capture-safe: on a capture stream `get` only looks up (no
+// allocation, free, benchmark or sync), and a shape that is not cached yet returns nullptr with `capture_miss` set so
+// the caller refuses the capture and the pass runs eagerly, where the entry is created.
 struct LtFp8 {
     struct Entry {
         int dev = -1, m = 0, k = 0, n = 0, c_bf16 = 0;
         int mode = 0;
         cublasLtMatmulAlgo_t algo;
         size_t ws = 0;
-        void* wsp = nullptr;
     };
-    Entry e[16];
+    static constexpr int kCap = 64;
+    Entry e[kCap];
     int used = 0;
     int next_evict = 0;
+    void* ws_mem = nullptr;
+    bool capture_miss = false;
     ~LtFp8() {
         if (!cuda_runtime_alive()) return;
-        for (int i = 0; i < used; ++i)
-            if (e[i].wsp) cudaFree(e[i].wsp);
+        if (ws_mem) cudaFree(ws_mem);
     }
-    const Entry* get(cublasLtHandle_t lt, int m, int k, int n, int c_bf16) {
+    void* ws_ptr(const Entry& en) const { return en.ws ? ws_mem : nullptr; }
+    // One shared workspace malloc'd only once some accepted algorithm needs one.
+    bool ensure_ws() {
+        if (!ws_mem && cudaMalloc(&ws_mem, kFp8MaxWs) != cudaSuccess) ws_mem = nullptr;
+        return ws_mem != nullptr;
+    }
+    const Entry* get(cublasLtHandle_t lt, int m, int k, int n, int c_bf16, const void* w, const void* xq, void* cc,
+                     cudaStream_t st, bool bench = false) {
+        capture_miss = false;
         int dev = 0;
         cudaGetDevice(&dev);
         const int mode = fp8_probe_mode();
         for (int i = 0; i < used; ++i)
             if (e[i].dev == dev && e[i].m == m && e[i].k == k && e[i].n == n && e[i].c_bf16 == c_bf16 && e[i].mode == mode)
                 return &e[i];
-        cublasLtMatmulDesc_t desc = nullptr;
-        cublasLtMatrixLayout_t a = nullptr, b = nullptr, c = nullptr;
-        const cublasOperation_t transa = fp8_mode_is_tn(mode) ? CUBLAS_OP_T : CUBLAS_OP_N;
-        const cublasOperation_t transb = CUBLAS_OP_N;
-        const int8_t fast = 1;
-        Entry out;
-        do {
-            if (!mode) break;
-            if (cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) break;
-            if (cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &transa, sizeof(transa)) != CUBLAS_STATUS_SUCCESS ||
-                cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &transb, sizeof(transb)) != CUBLAS_STATUS_SUCCESS)
-                break;
-            if (mode == FP8_MODE_TN &&
-                cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fast, sizeof(fast)) != CUBLAS_STATUS_SUCCESS)
-                break;
-            if (fp8_mode_is_tn(mode) ? cublasLtMatrixLayoutCreate(&a, CUDA_R_8F_E4M3, k, n, k) != CUBLAS_STATUS_SUCCESS
-                                     : cublasLtMatrixLayoutCreate(&a, CUDA_R_8F_E4M3, n, k, n) != CUBLAS_STATUS_SUCCESS)
-                break;
-            if (cublasLtMatrixLayoutCreate(&b, CUDA_R_8F_E4M3, k, m, k) != CUBLAS_STATUS_SUCCESS ||
-                cublasLtMatrixLayoutCreate(&c, c_bf16 ? CUDA_R_16BF : CUDA_R_32F, n, m, n) != CUBLAS_STATUS_SUCCESS)
-                break;
-            cublasLtMatmulPreference_t pref = nullptr;
-            if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) break;
-            const size_t want = 32u << 20;
-            cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &want, sizeof(want));
-            cublasLtMatmulHeuristicResult_t res[4];
-            int nret = 0;
-            const cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(lt, desc, a, b, c, c, pref, 4, res, &nret);
-            cublasLtMatmulPreferenceDestroy(pref);
-            if (hs != CUBLAS_STATUS_SUCCESS || nret < 1) break;
-            int best = 0;
-            for (int i = 1; i < nret; ++i) if (res[i].workspaceSize < res[best].workspaceSize) best = i;
-            out.algo = res[best].algo;
-            out.ws = res[best].workspaceSize;
-            if (out.ws && cudaMalloc(&out.wsp, out.ws) != cudaSuccess) break;
-            out.dev = dev;
-            out.m = m;
-            out.k = k;
-            out.n = n;
-            out.c_bf16 = c_bf16;
-            out.mode = mode;
-        } while (false);
-        if (a) cublasLtMatrixLayoutDestroy(a);
-        if (b) cublasLtMatrixLayoutDestroy(b);
-        if (c) cublasLtMatrixLayoutDestroy(c);
-        if (desc) cublasLtMatmulDescDestroy(desc);
-        if (out.m != m) {
-            if (out.wsp) cudaFree(out.wsp);
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        const bool capturing = cudaStreamIsCapturing(st, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone;
+        if (capturing) {
+            // A capture cannot allocate the workspace, benchmark a candidate or synchronise: refuse the capture (the
+            // pass runs eagerly and populates the entry) rather than failing the whole launch.
+            capture_miss = true;
             return nullptr;
         }
-        if (used < 16) {
+        Entry out;
+        cublasLtMatmulDesc_t desc = nullptr;
+        cublasLtMatrixLayout_t a = nullptr, b = nullptr, c = nullptr;
+        do {
+            if (!mode) break;
+            if (!fp8_desc(mode, m, k, n, c_bf16, &desc, &a, &b, &c)) break;
+            if (fp8_old_algo()) {
+                // the previous generation's selection: 4 heuristic results, 32 MiB cap, smallest workspace
+                cublasLtMatmulHeuristicResult_t res[4];
+                const int nret = fp8_heuristic(lt, desc, a, b, c, res, 4, 32u << 20);
+                int best = -1;
+                for (int i = 0; i < nret && i < 4; ++i) {
+                    if (res[i].workspaceSize > (32u << 20)) continue;
+                    if (res[i].workspaceSize && !ensure_ws()) continue;
+                    if (best < 0 || res[i].workspaceSize < res[best].workspaceSize) best = i;
+                }
+                if (best >= 0) {
+                    out.algo = res[best].algo;
+                    out.ws = res[best].workspaceSize;
+                    out.dev = dev;
+                    out.m = m;
+                    out.k = k;
+                    out.n = n;
+                    out.c_bf16 = c_bf16;
+                    out.mode = mode;
+                }
+                fp8_desc_destroy(desc, a, b, c);
+                break;
+            }
+            cublasLtMatmulHeuristicResult_t res[8];
+            const int nret = fp8_heuristic(lt, desc, a, b, c, res, 8, kFp8MaxWs);
+            int best = -1;
+            double best_ms = -1.0;
+            const char* sweep_env = std::getenv("REXL3_FP8_ALGO_SWEEP");
+            const bool sweep =
+                bench || (sweep_env && (!strcmp(sweep_env, "1") || !strcmp(sweep_env, "on")));
+            bool pinned = false;
+            if (!sweep) {
+                // P-4b: a new chunk remainder (m not in the boot pre-warmed ladder) takes cublasLt's own top heuristic
+                // candidate (zero benchmark launches and zero device sync on the request path); the canonical ladder
+                // shapes were benchmarked at boot (bench = true), so only remainders skip the sweep.
+                if (!pinned) {
+                    for (int i = 0; i < nret && i < 8; ++i) {
+                        if (res[i].workspaceSize > kFp8MaxWs) continue;
+                        if (res[i].workspaceSize && !ensure_ws()) continue;
+                        cublasLtMatmulHeuristicResult_t chk;
+                        if (cublasLtMatmulAlgoCheck(lt, desc, a, b, c, c, &res[i].algo, &chk) != CUBLAS_STATUS_SUCCESS)
+                            continue;
+                        out.algo = res[i].algo;
+                        out.ws = res[i].workspaceSize;
+                        out.dev = dev;
+                        out.m = m;
+                        out.k = k;
+                        out.n = n;
+                        out.c_bf16 = c_bf16;
+                        out.mode = mode;
+                        pinned = true;
+                        break;
+                    }
+                }
+            } else {
+                for (int i = 0; i < nret && i < 8; ++i) {
+                    if (res[i].workspaceSize > kFp8MaxWs) continue;
+                    if (res[i].workspaceSize && !ensure_ws()) continue;   // no workspace: only a ws-free algorithm can host
+                    cublasLtMatmulHeuristicResult_t chk;
+                    if (cublasLtMatmulAlgoCheck(lt, desc, a, b, c, c, &res[i].algo, &chk) != CUBLAS_STATUS_SUCCESS) continue;
+                    if (best < 0) best = i;  // heuristic's first valid result (its own estimate's fastest)
+                    if (w && xq && cc) {
+                        const double ms = fp8_time_algo(lt, desc, a, b, c, &res[i].algo, w, xq, cc, ws_mem,
+                                                        res[i].workspaceSize, st, 2);
+                        if (ms > 0.0 && (best_ms < 0.0 || ms < best_ms)) {
+                            best_ms = ms;
+                            best = i;
+                        }
+                    }
+                }
+                if (best >= 0) {
+                    out.algo = res[best].algo;
+                    out.ws = res[best].workspaceSize;
+                    out.dev = dev;
+                    out.m = m;
+                    out.k = k;
+                    out.n = n;
+                    out.c_bf16 = c_bf16;
+                    out.mode = mode;
+                    if (best_ms > 0.0)
+                        fprintf(stderr,
+                                "rexl3 event=exl3_fp8_shape mode=%d c_bf16=%d m=%d k=%d n=%d ws=%zu ms=%.3f tflops=%.1f\n",
+                                mode, c_bf16, m, k, n, out.ws, best_ms, 2.0 * (double)m * k * n / (best_ms * 1e9));
+                }
+            }
+            (void)pinned;
+            fp8_desc_destroy(desc, a, b, c);
+        } while (false);
+        if (out.m != m) return nullptr;
+        if (used < kCap) {
             int slot = used++;
             e[slot] = out;
             return &e[slot];
         }
         int slot = next_evict;
-        next_evict = (next_evict + 1) & 15;
-        if (e[slot].wsp) cudaFree(e[slot].wsp);
+        next_evict = (next_evict + 1) & (kCap - 1);
         e[slot] = out;
         return &e[slot];
     }
 };
 
+std::mutex g_ltfp8_mu;
+LtFp8& shared_ltfp8_cache() {
+    static LtFp8 cache;
+    return cache;
+}
+
+// The FP8 shape cache is process-wide (guarded by a mutex) so a boot-time pre-warm on one thread is visible to the
+// engine's inference thread without re-benchmarking; the per-entry workspace lives in the cache's shared allocation and
+// is never freed while the process runs (captured graphs bake its pointer in).
 int run_fp8_gemm(const void* w, const void* xq, void* c, int m, int k, int n, int c_bf16, cudaStream_t st) {
     cublasLtHandle_t lt = lt_handle();
     if (!lt) return (int)cudaErrorUnknown;
-    static thread_local LtFp8 cache;
-    const LtFp8::Entry* e = cache.get(lt, m, k, n, c_bf16);
-    if (!e) return (int)cudaErrorNotSupported;
+    LtFp8::Entry e;
+    void* wsm = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_ltfp8_mu);
+        LtFp8& cache = shared_ltfp8_cache();
+        const LtFp8::Entry* ep = cache.get(lt, m, k, n, c_bf16, w, xq, c, st);
+        if (!ep) return cache.capture_miss ? (int)cudaErrorNotReady : (int)cudaErrorNotSupported;
+        e = *ep;
+        wsm = cache.ws_ptr(*ep);
+    }
     cublasLtMatmulDesc_t desc = nullptr;
     cublasLtMatrixLayout_t a = nullptr, b = nullptr, cl = nullptr;
     int rc = 0;
-    const int mode = e->mode;
-    const cublasOperation_t transa = fp8_mode_is_tn(mode) ? CUBLAS_OP_T : CUBLAS_OP_N;
-    const cublasOperation_t transb = CUBLAS_OP_N;
-    const int8_t fast = 1;
-    do {
-        if (cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) { rc = (int)cudaErrorUnknown; break; }
-        if (cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &transa, sizeof(transa)) != CUBLAS_STATUS_SUCCESS ||
-            cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &transb, sizeof(transb)) != CUBLAS_STATUS_SUCCESS) {
-            rc = (int)cudaErrorUnknown;
-            break;
-        }
-        if (mode == FP8_MODE_TN &&
-            cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fast, sizeof(fast)) != CUBLAS_STATUS_SUCCESS) {
-            rc = (int)cudaErrorUnknown;
-            break;
-        }
-        if ((fp8_mode_is_tn(mode) ? cublasLtMatrixLayoutCreate(&a, CUDA_R_8F_E4M3, k, n, k)
-                                  : cublasLtMatrixLayoutCreate(&a, CUDA_R_8F_E4M3, n, k, n)) != CUBLAS_STATUS_SUCCESS ||
-            cublasLtMatrixLayoutCreate(&b, CUDA_R_8F_E4M3, k, m, k) != CUBLAS_STATUS_SUCCESS ||
-            cublasLtMatrixLayoutCreate(&cl, c_bf16 ? CUDA_R_16BF : CUDA_R_32F, n, m, n) != CUBLAS_STATUS_SUCCESS) {
-            rc = (int)cudaErrorUnknown;
-            break;
-        }
-        const float one = 1.f, zero = 0.f;
-        if (cublasLtMatmul(lt, desc, &one, w, a, xq, b, &zero, c, cl, c, cl, &e->algo, e->wsp, e->ws, st) != CUBLAS_STATUS_SUCCESS)
-            rc = (int)cudaErrorNotSupported;
-    } while (false);
-    if (a) cublasLtMatrixLayoutDestroy(a);
-    if (b) cublasLtMatrixLayoutDestroy(b);
-    if (cl) cublasLtMatrixLayoutDestroy(cl);
-    if (desc) cublasLtMatmulDescDestroy(desc);
+    if (!fp8_desc(e.mode, m, k, n, c_bf16, &desc, &a, &b, &cl)) return (int)cudaErrorUnknown;
+    const float one = 1.f, zero = 0.f;
+    if (cublasLtMatmul(lt, desc, &one, w, a, xq, b, &zero, c, cl, c, cl, &e.algo, wsm, e.ws, st) !=
+        CUBLAS_STATUS_SUCCESS)
+        rc = (int)cudaErrorNotSupported;
+    fp8_desc_destroy(desc, a, b, cl);
     return rc;
 }
 
-// Whether cublasLt here takes an E4M3 x E4M3 -> bf16 GEMM (CUBLAS_COMPUTE_32F, so the accumulation stays fp32 and only the
-// stored element is rounded). Probed once per device with a 128 x 256 problem, the same way `gb_exl3_prefill_fp8_ok`
-// probes the fp32 form; a device that refuses keeps the fp32 `c` and the larger scratch.
-bool fp8_c_bf16() {
-    static std::atomic<int> cached[64] = {};
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
-    int v = cached[dev].load(std::memory_order_relaxed);
-    if (v == 0) {
-        const int mode = fp8_probe_mode();
-        cublasLtHandle_t lt = lt_handle();
-        cublasLtMatmulDesc_t desc = nullptr;
-        cublasLtMatrixLayout_t a = nullptr, b = nullptr, cl = nullptr;
-        cublasLtMatmulPreference_t pref = nullptr;
-        cublasLtMatmulHeuristicResult_t res[2];
-        const cublasOperation_t transa = fp8_mode_is_tn(mode) ? CUBLAS_OP_T : CUBLAS_OP_N;
-        const cublasOperation_t transb = CUBLAS_OP_N;
-        const int8_t fast = 1;
-        const size_t ws = 32u << 20;
-        int nret = 0;
-        bool ok = false;
-        if (mode && lt && cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS &&
-            cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &transa, sizeof(transa)) == CUBLAS_STATUS_SUCCESS &&
-            cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &transb, sizeof(transb)) == CUBLAS_STATUS_SUCCESS &&
-            (mode != FP8_MODE_TN ||
-             cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fast, sizeof(fast)) == CUBLAS_STATUS_SUCCESS) &&
-            cublasLtMatrixLayoutCreate(&a, CUDA_R_8F_E4M3, 128, 128, 128) == CUBLAS_STATUS_SUCCESS &&
-            cublasLtMatrixLayoutCreate(&b, CUDA_R_8F_E4M3, 128, 256, 128) == CUBLAS_STATUS_SUCCESS &&
-            cublasLtMatrixLayoutCreate(&cl, CUDA_R_16BF, 128, 256, 128) == CUBLAS_STATUS_SUCCESS &&
-            cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS &&
-            (!fp8_mode_is_tn(mode) ||
-             cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)) == CUBLAS_STATUS_SUCCESS) &&
-            cublasLtMatmulAlgoGetHeuristic(lt, desc, a, b, cl, cl, pref, 2, res, &nret) == CUBLAS_STATUS_SUCCESS && nret > 0)
-            ok = true;
-        if (pref) cublasLtMatmulPreferenceDestroy(pref);
-        if (a) cublasLtMatrixLayoutDestroy(a);
-        if (b) cublasLtMatrixLayoutDestroy(b);
-        if (cl) cublasLtMatrixLayoutDestroy(cl);
-        if (desc) cublasLtMatmulDescDestroy(desc);
-        v = ok ? 1 : -1;
-        cached[dev].store(v, std::memory_order_relaxed);
+bool fp8_c_bf16();
+int fp8_m_pad(int m);
+size_t fp8_c_bytes(int m, int n);
+
+int fp8_prewarm_impl(const int* kn, int n_shapes, cudaStream_t st) {
+    if (!kn || n_shapes <= 0) return (int)cudaErrorInvalidValue;
+    const int mode = fp8_probe_mode();
+    if (!mode) return 0;
+    const int c_bf16 = fp8_c_bf16() ? 1 : 0;
+    const int ms[5] = {512, 1024, 2048, 2304, 4608};
+    for (int si = 0; si < n_shapes; ++si) {
+        const int k = kn[2 * si], n = kn[2 * si + 1];
+        if (k <= 0 || n <= 0 || k % 128 || n % 128) return (int)cudaErrorInvalidValue;
+        const int mp_max = fp8_m_pad(4608);
+        const size_t szW = (size_t)k * (size_t)n, szX = (size_t)mp_max * (size_t)k, szC = fp8_c_bytes(mp_max, n);
+        void *w = nullptr, *xq = nullptr, *cc = nullptr;
+        bool ok = cudaMalloc(&w, szW) == cudaSuccess && cudaMalloc(&xq, szX) == cudaSuccess &&
+                  cudaMalloc(&cc, szC) == cudaSuccess;
+        if (ok) {
+            cudaMemsetAsync(w, 0, szW, st);
+            cudaMemsetAsync(xq, 0, szX, st);
+            cudaMemsetAsync(cc, 0, szC, st);
+            cudaStreamSynchronize(st);
+            std::lock_guard<std::mutex> lk(g_ltfp8_mu);
+            LtFp8& cache = shared_ltfp8_cache();
+            for (int mi = 0; mi < 5; ++mi) {
+                const int mp = fp8_m_pad(ms[mi]);
+                cache.get(lt_handle(), mp, k, n, c_bf16, w, xq, cc, st, true);
+            }
+        }
+        if (w) cudaFree(w);
+        if (xq) cudaFree(xq);
+        if (cc) cudaFree(cc);
     }
-    return v > 0;
+    return 0;
 }
+
+// P-6: resident unpacked FP8 weight shadow registry (keyed by the immutable trellis pointer).
+struct ShadowPlane {
+    const void* trellis;
+    __nv_fp8_e4m3* w;
+};
+std::mutex g_shadow_mu;
+std::vector<ShadowPlane> g_shadow_planes;
+
+const __nv_fp8_e4m3* fp8_shadow_lookup(const void* trellis) {
+    if (!trellis) return nullptr;
+    std::lock_guard<std::mutex> lk(g_shadow_mu);
+    for (const auto& e : g_shadow_planes)
+        if (e.trellis == trellis) return e.w;
+    return nullptr;
+}
+
+// Whether cublasLt here takes an E4M3 x E4M3 -> bf16 GEMM (CUBLAS_COMPUTE_32F, so the accumulation stays fp32 and only the
+// stored element is rounded): the device probe's chosen c form (see `fp8_probe_state`). A device that refuses keeps the fp32
+// `c` and the larger scratch.
+bool fp8_c_bf16() { return fp8_probe_state().c_bf16 != 0; }
 
 // Overflow-checked extent helpers for the FP8 scratch pricing: each term is a product of caller extents and the sum is
 // the one place a large shape could wrap size_t. Any overflow saturates at SIZE_MAX, so the `scratch_bytes < ...`
@@ -2377,20 +2844,1378 @@ int fp8_m_pad(int m) {
     return p < 256 ? 256 : p;
 }
 
+// The NVFP4 problem is padded to a multiple of 128 rows (the scale layout's row tile) and at least 128.
+int fp4_m_pad(int m) {
+    int p = (m + 127) & ~127;
+    return p < 128 ? 128 : p;
+}
+// Prefill shadow mode: 0 = FP8 (zero-loss), 1 = NVFP4 (lossy), 2 = hybrid (FP8 self_attn + NVFP4 MLP).
+static std::atomic<int> g_prefill_mode{0};
+int prefill_mode() { return g_prefill_mode.load(std::memory_order_acquire); }
+bool prefill_fp4_on() { return prefill_mode() == 1; }
+int prefill_m_pad_mode(int m, int mode) {
+    if (mode == 1) return fp4_m_pad(m);
+    if (mode == 2) {
+        const int a = fp8_m_pad(m), b = fp4_m_pad(m);
+        return a > b ? a : b;
+    }
+    return fp8_m_pad(m);
+}
+int prefill_m_pad(int m) { return prefill_m_pad_mode(m, prefill_mode()); }
 // [xh: m*k fp16][W_q8: k*n E4M3][xq: m_pad*k E4M3][c: m_pad*n bf16 (fp32 if the device refuses)][rs: m fp32], each 256-aligned.
 // Prices every scratch plane the E4M3 prefill arm reads/writes at K = 33,280 (and up to kQuantMaxK = 36,864) with
 // overflow-checked multiplies/adds; the cuBLASLt algorithm workspace is a separate allocation cached per (device, shape)
 // in LtFp8::get, not part of this scratch. Returns SIZE_MAX if any term overflows.
-size_t fp8_scratch_bytes(int m, int k, int n) {
-    const size_t mp = (size_t)fp8_m_pad(m);
+size_t fp8_scratch_bytes_planes(int m, int k, int n, int nplanes) {
+    const size_t mp = (size_t)prefill_m_pad(m);
     size_t total = 0, t = 0;
     if (!fp8_mul((size_t)m, (size_t)k, &t) || !fp8_mul(t, (size_t)2, &t) || !fp8_add_aligned(&total, t)) return SIZE_MAX;  // xh
-    if (!fp8_mul((size_t)k, (size_t)n, &t) || !fp8_add_aligned(&total, t)) return SIZE_MAX;                               // W_q8
+    for (int p = 0; p < nplanes; ++p)
+        if (!fp8_mul((size_t)k, (size_t)n, &t) || !fp8_add_aligned(&total, t)) return SIZE_MAX;  // W_q8 plane p
     if (!fp8_mul(mp, (size_t)k, &t) || !fp8_add_aligned(&total, t)) return SIZE_MAX;                                      // xq
     if (!fp8_mul(mp, (size_t)n, &t) || !fp8_mul(t, fp8_c_bf16() ? (size_t)2 : (size_t)4, &t) ||
         !fp8_add_aligned(&total, t))
         return SIZE_MAX;                                                                                                  // c
     if (!fp8_mul((size_t)m, (size_t)4, &t) || !fp8_add_aligned(&total, t)) return SIZE_MAX;                               // rs
+    return total;
+}
+
+size_t fp8_scratch_bytes(int m, int k, int n) { return fp8_scratch_bytes_planes(m, k, n, 1); }
+
+// The FP8 arm's scratch planes for `nplanes` E4M3 weight buffers (1: the single-linear entry points; 2: the pipelined pair,
+// where plane 1's unpack overlaps plane 0's GEMM).
+struct Fp8Planes {
+    half* xh;
+    __nv_fp8_e4m3* wq[2];
+    __nv_fp8_e4m3* xq;
+    char* c;
+    float* rs;
+};
+
+Fp8Planes fp8_planes(void* scratch, int m, int k, int n, int nplanes) {
+    const size_t mp = (size_t)prefill_m_pad(m);
+    char* s = static_cast<char*>(scratch);
+    Fp8Planes p;
+    p.wq[0] = nullptr;
+    p.wq[1] = nullptr;
+    size_t off = 0;
+    p.xh = reinterpret_cast<half*>(s + off);
+    off += align256((size_t)m * k * 2);
+    for (int i = 0; i < nplanes; ++i) {
+        p.wq[i] = reinterpret_cast<__nv_fp8_e4m3*>(s + off);
+        off += align256((size_t)k * n);
+    }
+    p.xq = reinterpret_cast<__nv_fp8_e4m3*>(s + off);
+    off += align256(mp * k);
+    p.c = s + off;
+    off += fp8_c_bytes((int)mp, n);
+    p.rs = reinterpret_cast<float*>(s + off);
+    return p;
+}
+
+// ====================================================================================================================
+// Wave 5B — resident EXL3 -> NVFP4 (E2M1 + swizzled per-16 UE4M3 block scales) prefill path.
+//
+// The GEMM is cublasLt CUDA_R_4F_E2M1 x CUDA_R_4F_E2M1 with CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3, layout
+// A[K, N] col-major (memory row-major [N, K] packed along K, TRANSA=T), B[K, M] col-major (memory row-major [M, K]),
+// C[N, M] col-major bf16 (memory row-major [M, N]). Verified on GB10 sm_121 by probe_nvfp4_layout.cu: low nibble = even
+// k; scale byte for row r, 16-block kb lives at 128x4-swizzled offset tile*512 + (r%32)*16 + ((r%128)/32)*4 + (kb%4),
+// tile = (r/128)*(K/64) + (kb/4); rel-L2 vs an fp32 matmul of the dequantized operands 0.0017 (bf16 store).
+// Weights: unpack_nvfp4_kernel decodes the trellis 16x16 tile and emits the transposed [N, K] packed E2M1 + swizzled
+// scales straight into the resident shadow. Activations: the fused rotate/SwiGLU kernels stage the rotated row in smem
+// (identical arithmetic to the E4M3 path) and quantize each 16-block to E2M1 + UE4M3. The GEMM output is already the
+// true dequantized product, so the epilogue applies no row/weight scale (rs = nullptr, wscale = 1).
+// ====================================================================================================================
+constexpr int kFp4MaxWs = 64 << 20;
+// NVFP4 global scaling (the per-tensor alpha that keeps the per-16 UE4M3 block scales in the normal range):
+//   weights  : q = round_e2m1(w * kW / s_w), s_w = e4m3(amax(w) * kW / 6),  dequant = q * s_w / kW
+//   activations: q = round_e2m1(x * kX / s_x), s_x = e4m3(amax(x) * kX / 6), dequant = q * s_x / kX
+// With kW = kX = 1 the weight block scales (amax ~ 0.01-0.1) sit in the E4M3 subnormal range (2-3 significant bits);
+// scaling both operands up puts every scale in the normal range (full 3-bit mantissa) and the 1/(kW*kX) factor folds
+// exactly (a power of two) into the cublasLt GEMM alpha, so no extra epilogue math is needed. Shapes with amax up to
+// 84 * kW stay far below the E4M3 max (448).
+constexpr float kFp4WScale = 32.f;   // fixed fallback (REXL3_FP4_DYNAMIC=0)
+constexpr float kFp4XScale = 4.f;
+constexpr float kFp4GemmAlpha = 1.f / (kFp4WScale * kFp4XScale);
+// Wave 5D exact per-tensor dynamic global scaling: a tensor's exact amax maps to a largest per-16 UE4M3 block scale of
+// 224 = 6 * 448 * 0.5 / amax (s = (6 * 448 * 0.5) / max|v|), keeping every block scale in the E4M3 normal range with
+// half the exponent headroom unused. Set REXL3_FP4_DYNAMIC=0 to fall back to the fixed x32 / x4 / alpha=1/128 scheme.
+constexpr float kFp4MaxBlockScale = 6.f * 448.f * 0.5f;
+bool fp4_dynamic_scale() {
+    static const bool d = [] {
+        const char* v = std::getenv("REXL3_FP4_DYNAMIC");
+        return !(v != nullptr && std::strcmp(v, "0") == 0);
+    }();
+    return d;
+}
+
+// Scales of an [R, K] matrix with R a multiple of 128 and K a multiple of 64: (R/128) * (K/64) tiles of 512 B = R*K/16.
+size_t fp4_scale_bytes(int R, int K) { return (size_t)(R >> 7) * (size_t)(K >> 6) * 512; }
+// One weight shadow plane: packed E2M1 [N, K/2] at offset 0, swizzled scales at a 256-aligned offset after it.
+size_t fp4_weight_bytes(int k, int n) {
+    return align256((size_t)k * (size_t)n / 2) + align256((n >> 7) * (size_t)(k >> 6) * 512);
+}
+unsigned char* fp4_weight_scales(unsigned char* w, int k, int n) { return w + align256((size_t)k * (size_t)n / 2); }
+
+__device__ __forceinline__ unsigned char fp4_e4m3_code(float s) {
+    return (unsigned char)__nv_cvt_float_to_fp8(s, __NV_SATFINITE, __NV_E4M3);
+}
+__device__ __forceinline__ float fp4_e4m3_val(unsigned char c) {
+    return __half2float(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t)c, __NV_E4M3));
+}
+// 128x4-swizzled UE4M3 block-scale offset for row r, 16-block kb, of a matrix with K columns.
+__device__ __forceinline__ size_t fp4_scale_off(int r, int kb, int K) {
+    const int kb4 = K >> 6;
+    const int tile = (r >> 7) * kb4 + (kb >> 2);
+    return (size_t)tile * 512 + (size_t)(r & 31) * 16 + (size_t)((r & 127) >> 5) * 4 + (size_t)(kb & 3);
+}
+
+// Fast E2M1 round-to-nearest-even quantization of one fp32 value. On a family-specific target (sm_121a) this is the
+// native Blackwell instruction `cvt.rn.satfinite.e2m1x2.f32`; under a plain sm_121 target the CUDA header's
+// __nv_cvt_float2_to_fp4x2 falls back to a double-precision software path (FP64 is heavily throttled on GB10), so this
+// branchless FP32 form is used instead. It is bit-identical to both the header fallback and the hardware instruction
+// (validated over 2M random + exact-midpoint values, including ties-to-even at 0.25/0.75/1.25/1.75/2.5/3.5/5.0, the
+// sign bit, saturation above 6 and signed zero, against an sm_121a cubin).
+__device__ __forceinline__ unsigned char fp4_e2m1_code(float q) {
+#if defined(__CUDA_ARCH_FAMILY_SPECIFIC__)
+    unsigned short s;
+    asm("{ .reg .b8 t;\n cvt.rn.satfinite.e2m1x2.f32 t, %2, %1;\n mov.b16 %0, {t, 0}; }"
+        : "=h"(s)
+        : "f"(q), "f"(0.0f));
+    return (unsigned char)s;
+#else
+    const unsigned int bits = __float_as_uint(q);
+    const float a = fabsf(q);
+    unsigned int c = 0;
+    c += (a > 0.25f);
+    c += (a >= 0.75f);
+    c += (a > 1.25f);
+    c += (a >= 1.75f);
+    c += (a > 2.5f);
+    c += (a >= 3.5f);
+    c += (a > 5.0f);
+    return (unsigned char)(c | ((bits >> 28) & 8u));
+#endif
+}
+// Two values -> one packed E2M1x2 byte (low nibble = x, high nibble = y).
+__device__ __forceinline__ unsigned char fp4_e2m1_pair(float x, float y) {
+#if defined(__CUDA_ARCH_FAMILY_SPECIFIC__)
+    unsigned short s;
+    asm("{ .reg .b8 t;\n cvt.rn.satfinite.e2m1x2.f32 t, %2, %1;\n mov.b16 %0, {t, 0}; }"
+        : "=h"(s)
+        : "f"(x), "f"(y));
+    return (unsigned char)s;
+#else
+    return (unsigned char)(fp4_e2m1_code(x) | (fp4_e2m1_code(y) << 4));
+#endif
+}
+
+// Dynamic global scale from a device-resident exact tensor amax (read inside the quantizer: capture-safe).
+__device__ __forceinline__ float nvfp4_gx_from_amax(float amax, float fallback) {
+    return (amax > 1e-12f && amax < 3.0e38f) ? (kFp4MaxBlockScale / amax) : fallback;
+}
+
+// Device block-level max reduction into a global float (atomicMax over non-negative IEEE float bits). One block =
+// 256 threads = 8 warps; `NP` planes are reduced in parallel.
+template <int NP>
+__device__ __forceinline__ void block_amax_atomic(const float (&lm)[NP], float* __restrict__ amax_out) {
+    __shared__ float wm[NP][8];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+#pragma unroll
+    for (int p = 0; p < NP; ++p) {
+        float v = lm[p];
+#pragma unroll
+        for (int m = 16; m >= 1; m >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, m));
+        if (lane == 0) wm[p][warp] = v;
+    }
+    __syncthreads();
+    if (threadIdx.x < NP) {
+        const int p = threadIdx.x;
+        float b = wm[p][0];
+#pragma unroll
+        for (int w = 1; w < 8; ++w) b = fmaxf(b, wm[p][w]);
+        atomicMax(reinterpret_cast<int*>(amax_out + p), __float_as_int(b));
+    }
+}
+
+// Quantize one row staged as fp16 in shared memory into packed E2M1 (K/2 bytes) + directly 128x4-swizzled UE4M3
+// scales (no separate linear buffer / swizzle pass). Rows at `row >= m_real` (the m_pad padding) are written as zeros
+// in both planes. No cross-thread reduction is needed. `gx` is the per-tensor global activation scale (the exact
+// dynamic amax scale when REXL3_FP4_DYNAMIC is on, kFp4XScale otherwise).
+__device__ __forceinline__ void quant_row_nvfp4_from_smem(const half* __restrict__ rowbuf, unsigned char* __restrict__ packed,
+                                                          unsigned char* __restrict__ scales, int row, int K, int m_real,
+                                                          float gx) {
+    const int kb_n = K >> 4;
+    if (row >= m_real) {
+        for (int kb = threadIdx.x; kb < kb_n; kb += blockDim.x) {
+            *reinterpret_cast<uint2*>(packed + (size_t)kb * 8) = make_uint2(0u, 0u);
+            scales[fp4_scale_off(row, kb, K)] = 0;
+        }
+        return;
+    }
+    for (int kb = threadIdx.x; kb < kb_n; kb += blockDim.x) {
+        const uint4 u0 = *reinterpret_cast<const uint4*>(rowbuf + (size_t)kb * 16);
+        const uint4 u1 = *reinterpret_cast<const uint4*>(rowbuf + (size_t)kb * 16 + 8);
+        const half2* h0 = reinterpret_cast<const half2*>(&u0);
+        const half2* h1 = reinterpret_cast<const half2*>(&u1);
+        float2 f[8];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            f[j] = __half22float2(h0[j]);
+            f[4 + j] = __half22float2(h1[j]);
+        }
+        float amax = 0.f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            amax = fmaxf(amax, fabsf(f[j].x));
+            amax = fmaxf(amax, fabsf(f[j].y));
+        }
+        const unsigned char sc = fp4_e4m3_code(amax > 0.f ? amax * (gx / 6.f) : 0.f);
+        const float sv = fp4_e4m3_val(sc);
+        const float inv = sv > 0.f ? gx / sv : 0.f;
+        uint2 pk;
+        unsigned char* bpk = reinterpret_cast<unsigned char*>(&pk);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) bpk[j] = fp4_e2m1_pair(f[j].x * inv, f[j].y * inv);
+        *reinterpret_cast<uint2*>(packed + (size_t)kb * 8) = pk;
+        scales[fp4_scale_off(row, kb, K)] = sc;
+    }
+}
+
+__global__ void __launch_bounds__(256) rotate_in_quant_nvfp4_kernel(const void* __restrict__ x, int x_dtype,
+                                                                    const half* __restrict__ suh,
+                                                                    unsigned char* __restrict__ packed,
+                                                                    unsigned char* __restrict__ scales, int K, int m_real,
+                                                                    float gx) {
+    extern __shared__ __align__(16) half rowbuf[];
+    const int row = blockIdx.x;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int nblk = K >> 7;
+    if (row < m_real) {
+        for (int blk = warp; blk < nblk; blk += 8) {
+            const int k = blk * 128 + 4 * lane;
+            float v[4], s[4];
+            load4(suh, F16, k, s);
+            load4(x, x_dtype, (size_t)row * K + k, v);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) v[j] *= s[j];
+            fwht128(v, lane);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) v[j] *= HAD_SCALE;
+            store4(rowbuf, F16, (size_t)k, v);
+        }
+    }
+    __syncthreads();
+    quant_row_nvfp4_from_smem(rowbuf, packed + (size_t)row * (K / 2), scales, row, K, m_real, gx);
+}
+
+// Amax twin of rotate_in_quant_nvfp4_kernel: identical rotation arithmetic, no stores, reduces max|fp16(xh)| into
+// `amax_out[0]`. Used for the exact per-tensor global activation scale.
+__global__ void __launch_bounds__(256) rotate_in_amax_nvfp4_kernel(const void* __restrict__ x, int x_dtype,
+                                                                   const half* __restrict__ suh,
+                                                                   float* __restrict__ amax_out, int K, int m_real) {
+    const int row = blockIdx.x;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int nblk = K >> 7;
+    float lm = 0.f;
+    if (row < m_real) {
+        for (int blk = warp; blk < nblk; blk += 8) {
+            const int k = blk * 128 + 4 * lane;
+            float v[4], s[4];
+            load4(suh, F16, k, s);
+            load4(x, x_dtype, (size_t)row * K + k, v);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) v[j] *= s[j];
+            fwht128(v, lane);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                v[j] *= HAD_SCALE;
+                lm = fmaxf(lm, fabsf(__half2float(__float2half_rn(v[j]))));
+            }
+        }
+    }
+    float lma[1] = {lm};
+    block_amax_atomic<1>(lma, amax_out);
+}
+
+template <int N>
+__global__ void __launch_bounds__(256) rotate_in_quant_nvfp4_multi_kernel(
+    const void* __restrict__ x, int x_dtype, const half* __restrict__ su0, const half* __restrict__ su1,
+    const half* __restrict__ su2, const half* __restrict__ su3, unsigned char* __restrict__ p0,
+    unsigned char* __restrict__ p1, unsigned char* __restrict__ p2, unsigned char* __restrict__ p3,
+    unsigned char* __restrict__ s0, unsigned char* __restrict__ s1, unsigned char* __restrict__ s2,
+    unsigned char* __restrict__ s3, int K, int m_real, float gx0, float gx1, float gx2, float gx3,
+    const float* __restrict__ amax_in, float* __restrict__ gx_dev, float* __restrict__ rs_dev) {
+    extern __shared__ __align__(16) half rb[];
+    const int row = blockIdx.x;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int nw = blockDim.x >> 5;
+    const int nblk = K >> 7;
+    const half* suh[4] = {su0, su1, su2, su3};
+    unsigned char* pk[4] = {p0, p1, p2, p3};
+    unsigned char* sc[4] = {s0, s1, s2, s3};  // linear scale rows (swizzled by the launcher)
+    float gxs[N];
+#pragma unroll
+    for (int o = 0; o < N; ++o) {
+        const float fb = (o == 0 ? gx0 : (o == 1 ? gx1 : (o == 2 ? gx2 : gx3)));
+        gxs[o] = amax_in ? nvfp4_gx_from_amax(amax_in[o], fb) : fb;
+    }
+    if (blockIdx.x == 0 && threadIdx.x == 0 && gx_dev) {
+#pragma unroll
+        for (int o = 0; o < N; ++o) gx_dev[o] = gxs[o];
+    }
+    if (rs_dev && row < m_real && threadIdx.x == 0) rs_dev[row] = 1.f / gxs[0];
+    if (row < m_real) {
+        for (int blk = warp; blk < nblk; blk += nw) {
+            const int k = blk * 128 + 4 * lane;
+            float xv[4];
+            load4(x, x_dtype, (size_t)row * K + k, xv);
+#pragma unroll
+            for (int o = 0; o < N; ++o) {
+                float v[4], s[4];
+                load4(suh[o], F16, k, s);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) v[j] = xv[j] * s[j];
+                fwht128(v, lane);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) v[j] *= HAD_SCALE;
+                store4(rb + (size_t)o * K, F16, (size_t)k, v);
+            }
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int o = 0; o < N; ++o)
+        quant_row_nvfp4_from_smem(rb + (size_t)o * K, pk[o] + (size_t)row * (K / 2), sc[o], row, K, m_real, gxs[o]);
+}
+
+// Amax twin of rotate_in_quant_nvfp4_multi_kernel: reduces each plane's max|fp16(xh)| into amax_out[0..N).
+template <int N>
+__global__ void __launch_bounds__(256) rotate_in_amax_nvfp4_multi_kernel(
+    const void* __restrict__ x, int x_dtype, const half* __restrict__ su0, const half* __restrict__ su1,
+    const half* __restrict__ su2, const half* __restrict__ su3, float* __restrict__ amax_out, int K, int m_real) {
+    const int row = blockIdx.x;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int nw = blockDim.x >> 5;
+    const int nblk = K >> 7;
+    const half* suh[4] = {su0, su1, su2, su3};
+    float lm[N];
+#pragma unroll
+    for (int o = 0; o < N; ++o) lm[o] = 0.f;
+    if (row < m_real) {
+        for (int blk = warp; blk < nblk; blk += nw) {
+            const int k = blk * 128 + 4 * lane;
+            float xv[4];
+            load4(x, x_dtype, (size_t)row * K + k, xv);
+#pragma unroll
+            for (int o = 0; o < N; ++o) {
+                float v[4], s[4];
+                load4(suh[o], F16, k, s);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) v[j] = xv[j] * s[j];
+                fwht128(v, lane);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    v[j] *= HAD_SCALE;
+                    lm[o] = fmaxf(lm[o], fabsf(__half2float(__float2half_rn(v[j]))));
+                }
+            }
+        }
+    }
+    block_amax_atomic<N>(lm, amax_out);
+}
+
+__global__ void __launch_bounds__(256) swiglu_rot_in_quant_nvfp4_kernel(
+    const unsigned short* __restrict__ gate, const unsigned short* __restrict__ up, const half* __restrict__ suh,
+    unsigned char* __restrict__ packed, unsigned char* __restrict__ scales, int K, int m_real, float gx) {
+    extern __shared__ __align__(16) half rowbuf[];
+    const int row = blockIdx.x;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int nblk = K >> 7;
+    if (row < m_real) {
+        for (int blk = warp; blk < nblk; blk += 8) {
+            const int k = blk * 128 + 4 * lane;
+            float v[4], s[4];
+            load4(suh, F16, k, s);
+            const size_t at = (size_t)row * K + k;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float g = __uint_as_float((uint32_t)gate[at + j] << 16);
+                const float u = __uint_as_float((uint32_t)up[at + j] << 16);
+                v[j] = swiglu_rbf(swiglu_silu(g) * u) * s[j];
+            }
+            fwht128(v, lane);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) v[j] *= HAD_SCALE;
+            store4(rowbuf, F16, (size_t)k, v);
+        }
+    }
+    __syncthreads();
+    quant_row_nvfp4_from_smem(rowbuf, packed + (size_t)row * (K / 2), scales, row, K, m_real, gx);
+}
+
+__global__ void __launch_bounds__(256) swiglu_rot_in_amax_nvfp4_kernel(
+    const unsigned short* __restrict__ gate, const unsigned short* __restrict__ up, const half* __restrict__ suh,
+    float* __restrict__ amax_out, int K, int m_real) {
+    const int row = blockIdx.x;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int nblk = K >> 7;
+    float lm = 0.f;
+    if (row < m_real) {
+        for (int blk = warp; blk < nblk; blk += 8) {
+            const int k = blk * 128 + 4 * lane;
+            float v[4], s[4];
+            load4(suh, F16, k, s);
+            const size_t at = (size_t)row * K + k;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float g = __uint_as_float((uint32_t)gate[at + j] << 16);
+                const float u = __uint_as_float((uint32_t)up[at + j] << 16);
+                v[j] = swiglu_rbf(swiglu_silu(g) * u) * s[j];
+            }
+            fwht128(v, lane);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                v[j] *= HAD_SCALE;
+                lm = fmaxf(lm, fabsf(__half2float(__float2half_rn(v[j]))));
+            }
+        }
+    }
+    float lma[1] = {lm};
+    block_amax_atomic<1>(lma, amax_out);
+}
+
+__global__ void __launch_bounds__(256) rot_out_swiglu_rot_in_quant_nvfp4_kernel(
+    const __nv_bfloat16* __restrict__ cg, const __nv_bfloat16* __restrict__ cu, const half* __restrict__ svhg,
+    const half* __restrict__ svhu, const half* __restrict__ biasg, const half* __restrict__ biasu,
+    const half* __restrict__ suhd, unsigned char* __restrict__ packed, unsigned char* __restrict__ scales, int K,
+    int m_real, float gx_fb, const float* __restrict__ amax_in, const float* __restrict__ gx_in_dev,
+    float* __restrict__ rs_dev) {
+    extern __shared__ __align__(16) half rowbuf[];
+    const int row = blockIdx.x;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int nblk = K >> 7;
+    const float gx = amax_in ? nvfp4_gx_from_amax(amax_in[0], gx_fb) : gx_fb;
+    const float sg_inv = gx_in_dev ? (1.f / gx_in_dev[0]) : 1.f;
+    const float su_inv = gx_in_dev ? (1.f / gx_in_dev[1]) : 1.f;
+    if (rs_dev && row < m_real && threadIdx.x == 0) rs_dev[row] = 1.f / gx;
+    if (row < m_real) {
+        for (int blk = warp; blk < nblk; blk += 8) {
+            const int k = blk * 128 + 4 * lane;
+            const size_t at = (size_t)row * K + k;
+            const float4 g4 = ldcg4<__nv_bfloat16>(cg, at);
+            const float4 u4 = ldcg4<__nv_bfloat16>(cu, at);
+            float vg[4] = {__fmul_rn(g4.x, sg_inv), __fmul_rn(g4.y, sg_inv), __fmul_rn(g4.z, sg_inv),
+                           __fmul_rn(g4.w, sg_inv)};
+            float vu[4] = {__fmul_rn(u4.x, su_inv), __fmul_rn(u4.y, su_inv), __fmul_rn(u4.z, su_inv),
+                           __fmul_rn(u4.w, su_inv)};
+            fwht128(vg, lane);
+            fwht128(vu, lane);
+            float s[4];
+            load4(suhd, F16, k, s);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float sgl = __half2float(__ldg(svhg + k + j));
+                const float sul = __half2float(__ldg(svhu + k + j));
+                float g = biasg ? __fmaf_rn(__fmul_rn(vg[j], HAD_SCALE), sgl, __half2float(__ldg(biasg + k + j)))
+                                : __fmul_rn(__fmul_rn(vg[j], HAD_SCALE), sgl);
+                float u = biasu ? __fmaf_rn(__fmul_rn(vu[j], HAD_SCALE), sul, __half2float(__ldg(biasu + k + j)))
+                                : __fmul_rn(__fmul_rn(vu[j], HAD_SCALE), sul);
+                g = swiglu_rbf(g);
+                u = swiglu_rbf(u);
+                const float a = swiglu_rbf(swiglu_silu(g) * u);
+                vg[j] = __fmul_rn(a, s[j]);
+            }
+            fwht128(vg, lane);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) vg[j] *= HAD_SCALE;
+            store4(rowbuf, F16, (size_t)k, vg);
+        }
+    }
+    __syncthreads();
+    quant_row_nvfp4_from_smem(rowbuf, packed + (size_t)row * (K / 2), scales, row, K, m_real, gx);
+}
+
+__global__ void __launch_bounds__(256) rot_out_swiglu_rot_in_amax_nvfp4_kernel(
+    const __nv_bfloat16* __restrict__ cg, const __nv_bfloat16* __restrict__ cu, const half* __restrict__ svhg,
+    const half* __restrict__ svhu, const half* __restrict__ biasg, const half* __restrict__ biasu,
+    const half* __restrict__ suhd, const float* __restrict__ gx_in_dev, float* __restrict__ amax_out, int K,
+    int m_real) {
+    const int row = blockIdx.x;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int nblk = K >> 7;
+    const float sg_inv = gx_in_dev ? (1.f / gx_in_dev[0]) : 1.f;
+    const float su_inv = gx_in_dev ? (1.f / gx_in_dev[1]) : 1.f;
+    float lm = 0.f;
+    if (row < m_real) {
+        for (int blk = warp; blk < nblk; blk += 8) {
+            const int k = blk * 128 + 4 * lane;
+            const size_t at = (size_t)row * K + k;
+            const float4 g4 = ldcg4<__nv_bfloat16>(cg, at);
+            const float4 u4 = ldcg4<__nv_bfloat16>(cu, at);
+            float vg[4] = {__fmul_rn(g4.x, sg_inv), __fmul_rn(g4.y, sg_inv), __fmul_rn(g4.z, sg_inv),
+                           __fmul_rn(g4.w, sg_inv)};
+            float vu[4] = {__fmul_rn(u4.x, su_inv), __fmul_rn(u4.y, su_inv), __fmul_rn(u4.z, su_inv),
+                           __fmul_rn(u4.w, su_inv)};
+            fwht128(vg, lane);
+            fwht128(vu, lane);
+            float s[4];
+            load4(suhd, F16, k, s);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float sgl = __half2float(__ldg(svhg + k + j));
+                const float sul = __half2float(__ldg(svhu + k + j));
+                float g = biasg ? __fmaf_rn(__fmul_rn(vg[j], HAD_SCALE), sgl, __half2float(__ldg(biasg + k + j)))
+                                : __fmul_rn(__fmul_rn(vg[j], HAD_SCALE), sgl);
+                float u = biasu ? __fmaf_rn(__fmul_rn(vu[j], HAD_SCALE), sul, __half2float(__ldg(biasu + k + j)))
+                                : __fmul_rn(__fmul_rn(vu[j], HAD_SCALE), sul);
+                g = swiglu_rbf(g);
+                u = swiglu_rbf(u);
+                const float a = swiglu_rbf(swiglu_silu(g) * u);
+                vg[j] = __fmul_rn(a, s[j]);
+            }
+            fwht128(vg, lane);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                vg[j] *= HAD_SCALE;
+                lm = fmaxf(lm, fabsf(__half2float(__float2half_rn(vg[j]))));
+            }
+        }
+    }
+    float lma[1] = {lm};
+    block_amax_atomic<1>(lma, amax_out);
+}
+
+// Per-16-block amax over the decoded trellis values (the same tile decode unpack_nvfp4_kernel quantizes), reduced
+// into amax_out[0] so the exact per-weight-matrix global scale s_W = (6 * 448 * 0.5) / max|W_rot| is known at build.
+template <int K2, int CB>
+__global__ void __launch_bounds__(32) trellis_amax_nvfp4_kernel(const uint32_t* __restrict__ T,
+                                                                float* __restrict__ amax_out, int K, int N,
+                                                                int64_t stride_k, int64_t stride_nb) {
+    const int kt = blockIdx.y, nt = blockIdx.x, lane = threadIdx.x;
+    uint32_t w[lane_words<K2>()];
+    ldg_lane_words<K2>(T + kt * stride_k + (nt >> 3) * stride_nb + (nt & 7) * tile_words<K2>(), lane, w);
+    uint32_t b[2][2];
+    decode_lane<K2, CB>(w, lane, b[0], b[1]);
+    float am = 0.f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const uint32_t v = b[j >> 2][(j >> 1) & 1];
+        const unsigned short h = (j & 1) ? (unsigned short)(v >> 16) : (unsigned short)(v & 0xffffu);
+        am = fmaxf(am, fabsf(__half2float(__ushort_as_half(h))));
+    }
+#pragma unroll
+    for (int m = 16; m >= 1; m >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, m));
+    if (lane == 0) atomicMax(reinterpret_cast<int*>(amax_out), __float_as_int(am));
+}
+
+template <int K2, int CB>
+__global__ void __launch_bounds__(32) unpack_nvfp4_kernel(const uint32_t* __restrict__ T, unsigned char* __restrict__ W,
+                                                          unsigned char* __restrict__ S, int K, int N, int64_t stride_k,
+                                                          int64_t stride_nb, float wscale) {
+    const int kt = blockIdx.y, nt = blockIdx.x, lane = threadIdx.x;
+    uint32_t w[lane_words<K2>()];
+    ldg_lane_words<K2>(T + kt * stride_k + (nt >> 3) * stride_nb + (nt & 7) * tile_words<K2>(), lane, w);
+    uint32_t b[2][2];
+    decode_lane<K2, CB>(w, lane, b[0], b[1]);
+    __shared__ __align__(16) half tile[16][16];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const uint32_t v = b[j >> 2][(j >> 1) & 1];
+        const unsigned short h = (j & 1) ? (unsigned short)(v >> 16) : (unsigned short)(v & 0xffffu);
+        tile[value_row(lane, j)][value_col(lane, j)] = __ushort_as_half(h);
+    }
+    __syncwarp();
+    if (lane < 16) {
+        const int n = nt * 16 + lane;
+        float f[16];
+#pragma unroll
+        for (int i = 0; i < 16; ++i) f[i] = __half2float(tile[i][lane]);
+        float amax = 0.f;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) amax = fmaxf(amax, fabsf(f[i]));
+        const unsigned char sc = fp4_e4m3_code(amax > 0.f ? amax * (wscale / 6.f) : 0.f);
+        const float sv = fp4_e4m3_val(sc);
+        const float inv = sv > 0.f ? wscale / sv : 0.f;
+        uint2 pk;
+        unsigned char* bpk = reinterpret_cast<unsigned char*>(&pk);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) bpk[i] = fp4_e2m1_pair(f[2 * i] * inv, f[2 * i + 1] * inv);
+        *reinterpret_cast<uint2*>(W + (size_t)n * (K / 2) + (size_t)kt * 8) = pk;
+        S[fp4_scale_off(n, kt, K)] = sc;
+    }
+}
+
+// Per-device 16-float amax scratch + host readback for the exact dynamic global scales.
+static float* fp4_amax_dev() {
+    static float* buf[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return nullptr;
+    if (!buf[dev]) {
+        if (cudaMalloc(&buf[dev], 16 * sizeof(float)) != cudaSuccess) buf[dev] = nullptr;
+    }
+    return buf[dev];
+}
+static int fp4_amax_zero(cudaStream_t st, float** d) {
+    *d = fp4_amax_dev();
+    if (!*d) return (int)cudaErrorMemoryAllocation;
+    return cudaMemsetAsync(*d, 0, 16 * sizeof(float), st) == cudaSuccess ? 0 : (int)cudaErrorUnknown;
+}
+static int fp4_amax_read(float* d, int n, float* out, cudaStream_t st) {
+    float h[16];
+    if (cudaMemcpyAsync(h, d, (size_t)n * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess)
+        return (int)cudaErrorUnknown;
+    if (cudaStreamSynchronize(st) != cudaSuccess) return (int)cudaErrorUnknown;
+    for (int i = 0; i < n; ++i) out[i] = h[i];
+    return 0;
+}
+static inline float fp4_global_scale(float amax, float fallback) {
+    return (fp4_dynamic_scale() && amax > 1e-12f && isfinite(amax)) ? kFp4MaxBlockScale / amax : fallback;
+}
+static float* fp4_gx_dev() {
+    static float* buf[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return nullptr;
+    if (!buf[dev]) {
+        if (cudaMalloc(&buf[dev], 16 * sizeof(float)) != cudaSuccess) buf[dev] = nullptr;
+    }
+    return buf[dev];
+}
+static bool fp4_stream_capturing(cudaStream_t st) {
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    return cudaStreamIsCapturing(st, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone;
+}
+
+// Exact per-weight-matrix global scale s_W = (6 * 448 * 0.5) / max|W_rot| over the decoded trellis.
+int fp4_trellis_wscale(int k2, int cb, const uint32_t* T, int k, int n, float* out, cudaStream_t st) {
+    if (!fp4_dynamic_scale() || fp4_stream_capturing(st)) {
+        *out = kFp4WScale;
+        return 0;
+    }
+    float* d = nullptr;
+    int rc = fp4_amax_zero(st, &d);
+    if (rc) return rc;
+    const dim3 grid((unsigned)(n / 16), (unsigned)(k / 16));
+    const int tw = 4 * k2;
+    bool launched = false;
+#define GB_A4(K2_, CB_)                                                                                             \
+    if (k2 == K2_ && cb == CB_) {                                                                                   \
+        trellis_amax_nvfp4_kernel<K2_, CB_><<<grid, 32, 0, st>>>(T, d, k, n, (int64_t)(n / 16) * tw, 8LL * tw);      \
+        launched = true;                                                                                            \
+        rc = GB_CHECK_LAUNCH();                                                                                     \
+    }
+    GB_EXL3_FOR_ALL(GB_A4)
+#undef GB_A4
+    if (!launched) return (int)cudaErrorInvalidValue;
+    if (rc) return rc;
+    float am = 0.f;
+    rc = fp4_amax_read(d, 1, &am, st);
+    if (rc) return rc;
+    *out = fp4_global_scale(am, kFp4WScale);
+    return 0;
+}
+
+int dispatch_unpack_nvfp4_k2(int k2, int cb, const uint32_t* T, unsigned char* W, unsigned char* S, int k, int n,
+                             float wscale, cudaStream_t st) {
+    const dim3 grid((unsigned)(n / 16), (unsigned)(k / 16));
+    const int tw = 4 * k2;
+#define GB_F4(K2_, CB_)                                                                                             \
+    if (k2 == K2_ && cb == CB_) {                                                                                   \
+        unpack_nvfp4_kernel<K2_, CB_><<<grid, 32, 0, st>>>(T, W, S, k, n, (int64_t)(n / 16) * tw, 8LL * tw, wscale); \
+        return GB_CHECK_LAUNCH();                                                                                   \
+    }
+    GB_EXL3_FOR_ALL(GB_F4)
+#undef GB_F4
+    return (int)cudaErrorInvalidValue;
+}
+
+int launch_rotate_in_quant_nvfp4(const void* x, int x_dtype, const void* suh, void* packed, void* scales, void* lin,
+                                 int m, int k, int m_pad, float* gx_out, cudaStream_t st) {
+    (void)lin;  // scales are written directly in the 128x4 swizzled layout; no linear plane / swizzle pass
+    int rc = prepare_fused_quant_smem(rotate_in_quant_nvfp4_kernel, k);
+    if (rc) return rc;
+    float gx = kFp4XScale;
+    if (fp4_dynamic_scale() && !fp4_stream_capturing(st)) {
+        float* d = nullptr;
+        rc = fp4_amax_zero(st, &d);
+        if (rc) return rc;
+        rotate_in_amax_nvfp4_kernel<<<m_pad, 256, 0, st>>>(x, x_dtype, static_cast<const half*>(suh), d, k, m);
+        rc = GB_CHECK_LAUNCH();
+        if (rc) return rc;
+        float am = 0.f;
+        rc = fp4_amax_read(d, 1, &am, st);
+        if (rc) return rc;
+        gx = fp4_global_scale(am, kFp4XScale);
+    }
+    rotate_in_quant_nvfp4_kernel<<<m_pad, 256, (size_t)k * 2, st>>>(
+        x, x_dtype, static_cast<const half*>(suh), static_cast<unsigned char*>(packed),
+        static_cast<unsigned char*>(scales), k, m, gx);
+    rc = GB_CHECK_LAUNCH();
+    if (!rc && gx_out) *gx_out = gx;
+    return rc;
+}
+
+int launch_rotate_in_quant_nvfp4_multi(const void* x, int x_dtype, const void* const* su, void* const* pk,
+                                       void* const* sc, void* const* lin, int m, int k, int n, int m_pad,
+                                       float* gx_out, cudaStream_t st) {
+    if (m < 1 || k <= 0 || k % 128 || n < 1 || n > 4 || !dtype_ok(x_dtype) || !x) return (int)cudaErrorInvalidValue;
+    const half* s0 = static_cast<const half*>(su[0]);
+    const half* s1 = static_cast<const half*>(su[1]);
+    const half* s2 = static_cast<const half*>(su[2]);
+    const half* s3 = static_cast<const half*>(su[3]);
+    unsigned char* p0 = static_cast<unsigned char*>(pk[0]);
+    unsigned char* p1 = static_cast<unsigned char*>(pk[1]);
+    unsigned char* p2 = static_cast<unsigned char*>(pk[2]);
+    unsigned char* p3 = static_cast<unsigned char*>(pk[3]);
+    unsigned char* q0 = static_cast<unsigned char*>(sc[0]);
+    unsigned char* q1 = static_cast<unsigned char*>(sc[1]);
+    unsigned char* q2 = static_cast<unsigned char*>(sc[2]);
+    unsigned char* q3 = static_cast<unsigned char*>(sc[3]);
+    unsigned char* l0 = static_cast<unsigned char*>(lin[0]);
+    unsigned char* l1 = static_cast<unsigned char*>(lin[1]);
+    unsigned char* l2 = static_cast<unsigned char*>(lin[2]);
+    unsigned char* l3 = static_cast<unsigned char*>(lin[3]);
+    float gx[4] = {kFp4XScale, kFp4XScale, kFp4XScale, kFp4XScale};
+    if (fp4_dynamic_scale() && !fp4_stream_capturing(st)) {
+        float* d = nullptr;
+        int rc = fp4_amax_zero(st, &d);
+        if (rc) return rc;
+        if (n == 4) {
+            rotate_in_amax_nvfp4_multi_kernel<4><<<m_pad, 256, 0, st>>>(x, x_dtype, s0, s1, s2, s3, d, k, m);
+        } else if (n == 3) {
+            rotate_in_amax_nvfp4_multi_kernel<3><<<m_pad, 256, 0, st>>>(x, x_dtype, s0, s1, s2, s3, d, k, m);
+        } else if (n == 2) {
+            rotate_in_amax_nvfp4_multi_kernel<2><<<m_pad, 256, 0, st>>>(x, x_dtype, s0, s1, s2, s3, d, k, m);
+        } else {
+            rotate_in_amax_nvfp4_multi_kernel<1><<<m_pad, 256, 0, st>>>(x, x_dtype, s0, s1, s2, s3, d, k, m);
+        }
+        rc = GB_CHECK_LAUNCH();
+        if (rc) return rc;
+        float am[4] = {0.f, 0.f, 0.f, 0.f};
+        rc = fp4_amax_read(d, n, am, st);
+        if (rc) return rc;
+        for (int i = 0; i < n; ++i) gx[i] = fp4_global_scale(am[i], kFp4XScale);
+    }
+    auto prep = [&](void (*kern)(const void*, int, const half*, const half*, const half*, const half*, unsigned char*,
+                                 unsigned char*, unsigned char*, unsigned char*, unsigned char*, unsigned char*,
+                                 unsigned char*, unsigned char*, int, int, float, float, float, float, const float*,
+                                 float*, float*)) -> int {
+        const size_t smem = (size_t)n * k * 2;
+        if (smem > (size_t)kQuantMaxK * 2 * 4) return (int)cudaErrorInvalidValue;
+        if (smem + 256 * sizeof(float) > 48 * 1024) {
+            const cudaError_t e = cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
+            if (e != cudaSuccess) return (int)e;
+        }
+        return 0;
+    };
+    int rc = 0;
+    if (n == 4) {
+        rc = prep(rotate_in_quant_nvfp4_multi_kernel<4>);
+        if (rc) return rc;
+        rotate_in_quant_nvfp4_multi_kernel<4><<<m_pad, 256, (size_t)4 * k * 2, st>>>(
+            x, x_dtype, s0, s1, s2, s3, p0, p1, p2, p3, q0, q1, q2, q3, k, m, gx[0], gx[1], gx[2], gx[3],
+            nullptr, nullptr, nullptr);
+    } else if (n == 3) {
+        rc = prep(rotate_in_quant_nvfp4_multi_kernel<3>);
+        if (rc) return rc;
+        rotate_in_quant_nvfp4_multi_kernel<3><<<m_pad, 256, (size_t)3 * k * 2, st>>>(
+            x, x_dtype, s0, s1, s2, s3, p0, p1, p2, p3, q0, q1, q2, q3, k, m, gx[0], gx[1], gx[2], gx[3],
+            nullptr, nullptr, nullptr);
+    } else if (n == 2) {
+        rc = prep(rotate_in_quant_nvfp4_multi_kernel<2>);
+        if (rc) return rc;
+        rotate_in_quant_nvfp4_multi_kernel<2><<<m_pad, 256, (size_t)2 * k * 2, st>>>(
+            x, x_dtype, s0, s1, s2, s3, p0, p1, p2, p3, q0, q1, q2, q3, k, m, gx[0], gx[1], gx[2], gx[3],
+            nullptr, nullptr, nullptr);
+    } else {
+        rc = prep(rotate_in_quant_nvfp4_multi_kernel<1>);
+        if (rc) return rc;
+        rotate_in_quant_nvfp4_multi_kernel<1><<<m_pad, 256, (size_t)k * 2, st>>>(
+            x, x_dtype, s0, s1, s2, s3, p0, p1, p2, p3, q0, q1, q2, q3, k, m, gx[0], gx[1], gx[2], gx[3],
+            nullptr, nullptr, nullptr);
+    }
+    (void)l0; (void)l1; (void)l2; (void)l3;
+    rc = GB_CHECK_LAUNCH();
+    if (!rc && gx_out) {
+        for (int i = 0; i < n; ++i) gx_out[i] = gx[i];
+    }
+    return rc;
+}
+
+int launch_swiglu_rot_in_quant_nvfp4(const void* gate, const void* up, const void* suh, void* packed, void* scales,
+                                     void* lin, int m, int k, int m_pad, float* gx_out, cudaStream_t st) {
+    if (m < 1 || k <= 0 || k % 128 || !fused_quant_k_ok(k) || !gate || !up || !suh || !packed || !scales || !lin)
+        return (int)cudaErrorInvalidValue;
+    (void)lin;
+    int rc = prepare_fused_quant_smem(swiglu_rot_in_quant_nvfp4_kernel, k);
+    if (rc) return rc;
+    float gx = kFp4XScale;
+    if (fp4_dynamic_scale() && !fp4_stream_capturing(st)) {
+        float* d = nullptr;
+        rc = fp4_amax_zero(st, &d);
+        if (rc) return rc;
+        swiglu_rot_in_amax_nvfp4_kernel<<<m_pad, 256, 0, st>>>(
+            static_cast<const unsigned short*>(gate), static_cast<const unsigned short*>(up),
+            static_cast<const half*>(suh), d, k, m);
+        rc = GB_CHECK_LAUNCH();
+        if (rc) return rc;
+        float am = 0.f;
+        rc = fp4_amax_read(d, 1, &am, st);
+        if (rc) return rc;
+        gx = fp4_global_scale(am, kFp4XScale);
+    }
+    swiglu_rot_in_quant_nvfp4_kernel<<<m_pad, 256, (size_t)k * 2, st>>>(
+        static_cast<const unsigned short*>(gate), static_cast<const unsigned short*>(up),
+        static_cast<const half*>(suh), static_cast<unsigned char*>(packed), static_cast<unsigned char*>(scales), k, m,
+        gx);
+    rc = GB_CHECK_LAUNCH();
+    if (!rc && gx_out) *gx_out = gx;
+    return rc;
+}
+
+int launch_rot_out_swiglu_rot_in_quant_nvfp4(const void* cg, const void* cu, const void* svhg, const void* svhu,
+                                             const void* biasg, const void* biasu, const void* suhd, void* packed,
+                                             void* scales, void* lin, int m, int k, int m_pad, float* gx_out,
+                                             cudaStream_t st) {
+    if (m < 1 || k <= 0 || k % 128 || !fused_quant_k_ok(k) || !cg || !cu || !svhg || !svhu || !suhd || !packed ||
+        !scales || !lin)
+        return (int)cudaErrorInvalidValue;
+    (void)lin;
+    int rc = prepare_fused_quant_smem(rot_out_swiglu_rot_in_quant_nvfp4_kernel, k);
+    if (rc) return rc;
+    float gx = kFp4XScale;
+    if (fp4_dynamic_scale() && !fp4_stream_capturing(st)) {
+        float* d = nullptr;
+        rc = fp4_amax_zero(st, &d);
+        if (rc) return rc;
+        rot_out_swiglu_rot_in_amax_nvfp4_kernel<<<m_pad, 256, 0, st>>>(
+            static_cast<const __nv_bfloat16*>(cg), static_cast<const __nv_bfloat16*>(cu),
+            static_cast<const half*>(svhg), static_cast<const half*>(svhu), static_cast<const half*>(biasg),
+            static_cast<const half*>(biasu), static_cast<const half*>(suhd), nullptr, d, k, m);
+        rc = GB_CHECK_LAUNCH();
+        if (rc) return rc;
+        float am = 0.f;
+        rc = fp4_amax_read(d, 1, &am, st);
+        if (rc) return rc;
+        gx = fp4_global_scale(am, kFp4XScale);
+    }
+    rot_out_swiglu_rot_in_quant_nvfp4_kernel<<<m_pad, 256, (size_t)k * 2, st>>>(
+        static_cast<const __nv_bfloat16*>(cg), static_cast<const __nv_bfloat16*>(cu),
+        static_cast<const half*>(svhg), static_cast<const half*>(svhu), static_cast<const half*>(biasg),
+        static_cast<const half*>(biasu), static_cast<const half*>(suhd), static_cast<unsigned char*>(packed),
+        static_cast<unsigned char*>(scales), k, m, gx, nullptr, nullptr, nullptr);
+    rc = GB_CHECK_LAUNCH();
+    if (!rc && gx_out) *gx_out = gx;
+    return rc;
+}
+
+// Capture-safe dynamic path (the exact tensor amax stays on device; the quantizer derives the per-tensor global
+// activation scale from it and writes the fused consumers' scales): no host readback, so it is legal inside a CUDA
+// graph capture.
+int launch_rotate_in_quant_nvfp4_multi_dev(const void* x, int x_dtype, const void* const* su, void* const* pk,
+                                           void* const* sc, void* const* lin, int m, int k, int n, int m_pad,
+                                           cudaStream_t st) {
+    if (m < 1 || k <= 0 || k % 128 || n < 1 || n > 4 || !dtype_ok(x_dtype) || !x) return (int)cudaErrorInvalidValue;
+    const half* s0 = static_cast<const half*>(su[0]);
+    const half* s1 = static_cast<const half*>(su[1]);
+    const half* s2 = static_cast<const half*>(su[2]);
+    const half* s3 = static_cast<const half*>(su[3]);
+    unsigned char* p0 = static_cast<unsigned char*>(pk[0]);
+    unsigned char* p1 = static_cast<unsigned char*>(pk[1]);
+    unsigned char* p2 = static_cast<unsigned char*>(pk[2]);
+    unsigned char* p3 = static_cast<unsigned char*>(pk[3]);
+    unsigned char* q0 = static_cast<unsigned char*>(sc[0]);
+    unsigned char* q1 = static_cast<unsigned char*>(sc[1]);
+    unsigned char* q2 = static_cast<unsigned char*>(sc[2]);
+    unsigned char* q3 = static_cast<unsigned char*>(sc[3]);
+    unsigned char* l0 = static_cast<unsigned char*>(lin[0]);
+    unsigned char* l1 = static_cast<unsigned char*>(lin[1]);
+    unsigned char* l2 = static_cast<unsigned char*>(lin[2]);
+    unsigned char* l3 = static_cast<unsigned char*>(lin[3]);
+    float* d = nullptr;
+    int rc = fp4_amax_zero(st, &d);
+    if (rc) return rc;
+    if (n == 4) {
+        rotate_in_amax_nvfp4_multi_kernel<4><<<m_pad, 256, 0, st>>>(x, x_dtype, s0, s1, s2, s3, d, k, m);
+    } else if (n == 3) {
+        rotate_in_amax_nvfp4_multi_kernel<3><<<m_pad, 256, 0, st>>>(x, x_dtype, s0, s1, s2, s3, d, k, m);
+    } else if (n == 2) {
+        rotate_in_amax_nvfp4_multi_kernel<2><<<m_pad, 256, 0, st>>>(x, x_dtype, s0, s1, s2, s3, d, k, m);
+    } else {
+        rotate_in_amax_nvfp4_multi_kernel<1><<<m_pad, 256, 0, st>>>(x, x_dtype, s0, s1, s2, s3, d, k, m);
+    }
+    rc = GB_CHECK_LAUNCH();
+    if (rc) return rc;
+    float* gxd = fp4_gx_dev();
+    if (!gxd) return (int)cudaErrorMemoryAllocation;
+    auto prep = [&](void (*kern)(const void*, int, const half*, const half*, const half*, const half*, unsigned char*,
+                                 unsigned char*, unsigned char*, unsigned char*, unsigned char*, unsigned char*,
+                                 unsigned char*, unsigned char*, int, int, float, float, float, float, const float*,
+                                 float*, float*)) -> int {
+        const size_t smem = (size_t)n * k * 2;
+        if (smem > (size_t)kQuantMaxK * 2 * 4) return (int)cudaErrorInvalidValue;
+        if (smem + 256 * sizeof(float) > 48 * 1024) {
+            const cudaError_t e = cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
+            if (e != cudaSuccess) return (int)e;
+        }
+        return 0;
+    };
+    if (n == 4) {
+        rc = prep(rotate_in_quant_nvfp4_multi_kernel<4>);
+        if (rc) return rc;
+        rotate_in_quant_nvfp4_multi_kernel<4><<<m_pad, 256, (size_t)4 * k * 2, st>>>(
+            x, x_dtype, s0, s1, s2, s3, p0, p1, p2, p3, q0, q1, q2, q3, k, m, kFp4XScale, kFp4XScale, kFp4XScale,
+            kFp4XScale, d, gxd, nullptr);
+    } else if (n == 3) {
+        rc = prep(rotate_in_quant_nvfp4_multi_kernel<3>);
+        if (rc) return rc;
+        rotate_in_quant_nvfp4_multi_kernel<3><<<m_pad, 256, (size_t)3 * k * 2, st>>>(
+            x, x_dtype, s0, s1, s2, s3, p0, p1, p2, p3, q0, q1, q2, q3, k, m, kFp4XScale, kFp4XScale, kFp4XScale,
+            kFp4XScale, d, gxd, nullptr);
+    } else if (n == 2) {
+        rc = prep(rotate_in_quant_nvfp4_multi_kernel<2>);
+        if (rc) return rc;
+        rotate_in_quant_nvfp4_multi_kernel<2><<<m_pad, 256, (size_t)2 * k * 2, st>>>(
+            x, x_dtype, s0, s1, s2, s3, p0, p1, p2, p3, q0, q1, q2, q3, k, m, kFp4XScale, kFp4XScale, kFp4XScale,
+            kFp4XScale, d, gxd, nullptr);
+    } else {
+        rc = prep(rotate_in_quant_nvfp4_multi_kernel<1>);
+        if (rc) return rc;
+        rotate_in_quant_nvfp4_multi_kernel<1><<<m_pad, 256, (size_t)k * 2, st>>>(
+            x, x_dtype, s0, s1, s2, s3, p0, p1, p2, p3, q0, q1, q2, q3, k, m, kFp4XScale, kFp4XScale, kFp4XScale,
+            kFp4XScale, d, gxd, nullptr);
+    }
+    (void)l0; (void)l1; (void)l2; (void)l3;
+    return GB_CHECK_LAUNCH();
+}
+
+int launch_rot_out_swiglu_rot_in_quant_nvfp4_dev(const void* cg, const void* cu, const void* svhg, const void* svhu,
+                                                 const void* biasg, const void* biasu, const void* suhd, void* packed,
+                                                 void* scales, void* lin, int m, int k, int m_pad, float* rs_dev,
+                                                 cudaStream_t st) {
+    if (m < 1 || k <= 0 || k % 128 || !fused_quant_k_ok(k) || !cg || !cu || !svhg || !svhu || !suhd || !packed ||
+        !scales || !lin)
+        return (int)cudaErrorInvalidValue;
+    (void)lin;
+    int rc = prepare_fused_quant_smem(rot_out_swiglu_rot_in_quant_nvfp4_kernel, k);
+    if (rc) return rc;
+    float* d = nullptr;
+    rc = fp4_amax_zero(st, &d);
+    if (rc) return rc;
+    float* gxd = fp4_gx_dev();
+    if (!gxd) return (int)cudaErrorMemoryAllocation;
+    rot_out_swiglu_rot_in_amax_nvfp4_kernel<<<m_pad, 256, 0, st>>>(
+        static_cast<const __nv_bfloat16*>(cg), static_cast<const __nv_bfloat16*>(cu),
+        static_cast<const half*>(svhg), static_cast<const half*>(svhu), static_cast<const half*>(biasg),
+        static_cast<const half*>(biasu), static_cast<const half*>(suhd), gxd, d, k, m);
+    rc = GB_CHECK_LAUNCH();
+    if (rc) return rc;
+    rot_out_swiglu_rot_in_quant_nvfp4_kernel<<<m_pad, 256, (size_t)k * 2, st>>>(
+        static_cast<const __nv_bfloat16*>(cg), static_cast<const __nv_bfloat16*>(cu),
+        static_cast<const half*>(svhg), static_cast<const half*>(svhu), static_cast<const half*>(biasg),
+        static_cast<const half*>(biasu), static_cast<const half*>(suhd), static_cast<unsigned char*>(packed),
+        static_cast<unsigned char*>(scales), k, m, kFp4XScale, d, gxd, rs_dev);
+    return GB_CHECK_LAUNCH();
+}
+
+// --- cublasLt NVFP4 GEMM cache --------------------------------------------------------------------------------------
+bool fp4_desc(int m, int k, int n, const void* sa, const void* sb, cublasLtMatmulDesc_t* desc, cublasLtMatrixLayout_t* a,
+              cublasLtMatrixLayout_t* b, cublasLtMatrixLayout_t* c) {
+    *desc = nullptr;
+    *a = nullptr;
+    *b = nullptr;
+    *c = nullptr;
+    bool ok = cublasLtMatmulDescCreate(desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS;
+    if (ok) {
+        const int mode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
+        const cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
+        ok = cublasLtMatmulDescSetAttribute(*desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &mode, sizeof(mode)) == CUBLAS_STATUS_SUCCESS &&
+             cublasLtMatmulDescSetAttribute(*desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &mode, sizeof(mode)) == CUBLAS_STATUS_SUCCESS &&
+             cublasLtMatmulDescSetAttribute(*desc, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta)) == CUBLAS_STATUS_SUCCESS &&
+             cublasLtMatmulDescSetAttribute(*desc, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb)) == CUBLAS_STATUS_SUCCESS;
+    }
+    if (ok && sa && sb) {
+        const void* pa = sa;
+        const void* pb = sb;
+        ok = cublasLtMatmulDescSetAttribute(*desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &pa, sizeof(pa)) == CUBLAS_STATUS_SUCCESS &&
+             cublasLtMatmulDescSetAttribute(*desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &pb, sizeof(pb)) == CUBLAS_STATUS_SUCCESS;
+    }
+    if (ok)
+        ok = cublasLtMatrixLayoutCreate(a, CUDA_R_4F_E2M1, k, n, k) == CUBLAS_STATUS_SUCCESS &&
+             cublasLtMatrixLayoutCreate(b, CUDA_R_4F_E2M1, k, m, k) == CUBLAS_STATUS_SUCCESS &&
+             cublasLtMatrixLayoutCreate(c, CUDA_R_16BF, n, m, n) == CUBLAS_STATUS_SUCCESS;
+    if (!ok) {
+        if (*a) cublasLtMatrixLayoutDestroy(*a);
+        if (*b) cublasLtMatrixLayoutDestroy(*b);
+        if (*c) cublasLtMatrixLayoutDestroy(*c);
+        if (*desc) cublasLtMatmulDescDestroy(*desc);
+        *desc = nullptr;
+        *a = nullptr;
+        *b = nullptr;
+        *c = nullptr;
+        return false;
+    }
+    return true;
+}
+
+double fp4_time_algo(cublasLtHandle_t lt, cublasLtMatmulDesc_t desc, cublasLtMatrixLayout_t a, cublasLtMatrixLayout_t b,
+                     cublasLtMatrixLayout_t c, const cublasLtMatmulAlgo_t* algo, const void* w, const void* x, void* cc,
+                     void* wsp, size_t ws, cudaStream_t st, int reps, void* flush, size_t flush_bytes) {
+    const float one = 1.f, zero = 0.f;
+    if (cublasLtMatmul(lt, desc, &one, w, a, x, b, &zero, cc, c, cc, c, algo, wsp, ws, st) != CUBLAS_STATUS_SUCCESS) return -1.0;
+    cudaEvent_t e0 = nullptr, e1 = nullptr;
+    if (cudaEventCreate(&e0) != cudaSuccess) return -1.0;
+    if (cudaEventCreate(&e1) != cudaSuccess) {
+        cudaEventDestroy(e0);
+        return -1.0;
+    }
+    bool ok = true;
+    double sum_ms = 0.0;
+    int timed = 0;
+    for (int i = 0; i < reps && ok; ++i) {
+        // evict the operands from L2 before each timed launch: a stream-K style candidate that re-reads the weights
+        // looks artificially fast on a warm cache and much slower on the cold weights a real prefill streams.
+        if (flush) cudaMemsetAsync(flush, 0x5a, flush_bytes, st);
+        cudaEventRecord(e0, st);
+        ok = cublasLtMatmul(lt, desc, &one, w, a, x, b, &zero, cc, c, cc, c, algo, wsp, ws, st) == CUBLAS_STATUS_SUCCESS;
+        cudaEventRecord(e1, st);
+        float ms = -1.f;
+        if (cudaEventSynchronize(e1) != cudaSuccess || cudaEventElapsedTime(&ms, e0, e1) != cudaSuccess) ok = false;
+        if (ok) {
+            sum_ms += ms;
+            timed++;
+        }
+    }
+    cudaEventDestroy(e0);
+    cudaEventDestroy(e1);
+    return ok && timed > 0 ? sum_ms / (double)timed : -1.0;
+}
+
+// `REXL3_FP4_ALGO=heuristic`: skip the cold timing sweep and take the first valid cuBLASLt heuristic candidate. Makes
+// the per-shape algorithm choice deterministic across boots/requests (timing noise otherwise flips near-tied kernels).
+// cuBLASLt candidate selection for the NVFP4 GEMM. Default: the heuristic's first valid candidate (deterministic across
+// boots and prompt lengths, no cold timing sweep; measured equal-or-faster than the sweep on the trunk shapes).
+// `REXL3_FP4_ALGO=bench` restores the cold-cache sweep over the top-8 heuristic candidates.
+bool fp4_algo_heuristic() {
+    static const bool h = [] {
+        const char* v = std::getenv("REXL3_FP4_ALGO");
+        return !(v != nullptr && std::strcmp(v, "bench") == 0);
+    }();
+    return h;
+}
+
+struct LtFp4 {
+    struct Entry {
+        int dev = -1, m = 0, k = 0, n = 0;
+        cublasLtMatmulAlgo_t algo;
+        size_t ws = 0;
+    };
+    static constexpr int kCap = 64;
+    Entry e[kCap];
+    int used = 0;
+    int next_evict = 0;
+    void* ws_mem = nullptr;
+    void* dummy_s = nullptr;
+    void* flush_buf = nullptr;
+    static constexpr size_t kFlushBytes = 256u << 20;
+    bool capture_miss = false;
+    ~LtFp4() {
+        if (!cuda_runtime_alive()) return;
+        if (ws_mem) cudaFree(ws_mem);
+        if (dummy_s) cudaFree(dummy_s);
+        if (flush_buf) cudaFree(flush_buf);
+    }
+    void* ensure_flush() {
+        if (!flush_buf && cudaMalloc(&flush_buf, kFlushBytes) != cudaSuccess) flush_buf = nullptr;
+        return flush_buf;
+    }
+    void* ws_ptr(const Entry& en) const { return en.ws ? ws_mem : nullptr; }
+    bool ensure_ws() {
+        if (!ws_mem && cudaMalloc(&ws_mem, kFp4MaxWs) != cudaSuccess) ws_mem = nullptr;
+        return ws_mem != nullptr;
+    }
+    bool ensure_dummy() {
+        if (!dummy_s && cudaMalloc(&dummy_s, 16u << 20) != cudaSuccess) dummy_s = nullptr;
+        if (dummy_s) cudaMemset(dummy_s, 0x38, 16u << 20);
+        return dummy_s != nullptr;
+    }
+    const Entry* get(cublasLtHandle_t lt, int m, int k, int n, const void* w, const void* wsc, const void* x,
+                     const void* xsc, void* cc, cudaStream_t st, bool bench = false) {
+        capture_miss = false;
+        int dev = 0;
+        cudaGetDevice(&dev);
+        for (int i = 0; i < used; ++i)
+            if (e[i].dev == dev && e[i].m == m && e[i].k == k && e[i].n == n) return &e[i];
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        const bool capturing = cudaStreamIsCapturing(st, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone;
+        if (capturing) {
+            capture_miss = true;
+            return nullptr;
+        }
+        if (!ensure_dummy()) return nullptr;
+        ensure_flush();
+        Entry out;
+        cublasLtMatmulDesc_t desc = nullptr;
+        cublasLtMatrixLayout_t a = nullptr, b = nullptr, c = nullptr;
+        cublasLtMatmulPreference_t pref = nullptr;
+        do {
+            if (!fp4_desc(m, k, n, dummy_s, dummy_s, &desc, &a, &b, &c)) break;
+            if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) break;
+            size_t capws = kFp4MaxWs;
+            cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &capws, sizeof(capws));
+            cublasLtMatmulHeuristicResult_t res[16];
+            int nret = 0;
+            const cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(lt, desc, a, b, c, c, pref, 16, res, &nret);
+            if (hs != CUBLAS_STATUS_SUCCESS || nret <= 0) break;
+            int best = -1;
+            double best_ms = -1.0;
+            if (w && x && cc && wsc && xsc && !fp4_algo_heuristic()) {
+                // benchmark with the real scale pointers on a descriptor carrying them, cold-cache
+                cublasLtMatmulDesc_t d2 = nullptr;
+                cublasLtMatrixLayout_t a2 = nullptr, b2 = nullptr, c2 = nullptr;
+                if (fp4_desc(m, k, n, wsc, xsc, &d2, &a2, &b2, &c2)) {
+                    int benched = 0;
+                    for (int i = 0; i < nret && benched < 8; ++i) {
+                        if (res[i].workspaceSize > kFp4MaxWs) continue;
+                        if (res[i].workspaceSize && !ensure_ws()) continue;
+                        cublasLtMatmulHeuristicResult_t chk;
+                        if (cublasLtMatmulAlgoCheck(lt, d2, a2, b2, c2, c2, &res[i].algo, &chk) != CUBLAS_STATUS_SUCCESS)
+                            continue;
+                        if (best < 0) best = i;
+                        benched++;
+                        const double ms = fp4_time_algo(lt, d2, a2, b2, c2, &res[i].algo, w, x, cc, ws_mem,
+                                                        res[i].workspaceSize, st, 2, flush_buf, kFlushBytes);
+                        if (ms > 0.0 && (best_ms < 0.0 || ms < best_ms)) {
+                            best_ms = ms;
+                            best = i;
+                        }
+                    }
+                    if (a2) cublasLtMatrixLayoutDestroy(a2);
+                    if (b2) cublasLtMatrixLayoutDestroy(b2);
+                    if (c2) cublasLtMatrixLayoutDestroy(c2);
+                    if (d2) cublasLtMatmulDescDestroy(d2);
+                }
+                if (best >= 0 && best_ms > 0.0)
+                    fprintf(stderr, "rexl3 event=exl3_fp4_shape m=%d k=%d n=%d ws=%zu ms=%.3f tflops=%.1f\n", m, k, n,
+                            res[best].workspaceSize, best_ms, 2.0 * (double)m * k * n / (best_ms * 1e9));
+            } else {
+                for (int i = 0; i < nret && i < 16; ++i) {
+                    if (res[i].workspaceSize > kFp4MaxWs) continue;
+                    if (res[i].workspaceSize && !ensure_ws()) continue;
+                    cublasLtMatmulHeuristicResult_t chk;
+                    if (cublasLtMatmulAlgoCheck(lt, desc, a, b, c, c, &res[i].algo, &chk) != CUBLAS_STATUS_SUCCESS) continue;
+                    best = i;
+                    break;
+                }
+            }
+            if (best >= 0) {
+                out.algo = res[best].algo;
+                out.ws = res[best].workspaceSize;
+                out.dev = dev;
+                out.m = m;
+                out.k = k;
+                out.n = n;
+            }
+        } while (false);
+        if (pref) cublasLtMatmulPreferenceDestroy(pref);
+        if (desc) fp8_desc_destroy(desc, a, b, c);
+        if (out.m != m) return nullptr;
+        if (used < kCap) {
+            int slot = used++;
+            e[slot] = out;
+            return &e[slot];
+        }
+        int slot = next_evict;
+        next_evict = (next_evict + 1) & (kCap - 1);
+        e[slot] = out;
+        return &e[slot];
+    }
+};
+
+std::mutex g_ltfp4_mu;
+LtFp4& shared_ltfp4_cache() {
+    static LtFp4 cache;
+    return cache;
+}
+
+int run_nvfp4_gemm(const void* w, const void* wsc, const void* x, const void* xsc, void* c, int m, int k, int n,
+                   float alpha, cudaStream_t st) {
+    cublasLtHandle_t lt = lt_handle();
+    if (!lt) return (int)cudaErrorUnknown;
+    LtFp4::Entry e;
+    void* wsm = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_ltfp4_mu);
+        LtFp4& cache = shared_ltfp4_cache();
+        const LtFp4::Entry* ep = cache.get(lt, m, k, n, w, wsc, x, xsc, c, st);
+        if (!ep) return cache.capture_miss ? (int)cudaErrorNotReady : (int)cudaErrorNotSupported;
+        e = *ep;
+        wsm = cache.ws_ptr(*ep);
+    }
+    cublasLtMatmulDesc_t desc = nullptr;
+    cublasLtMatrixLayout_t a = nullptr, b = nullptr, cl = nullptr;
+    if (!fp4_desc(m, k, n, wsc, xsc, &desc, &a, &b, &cl)) return (int)cudaErrorUnknown;
+    const float one = alpha, zero = 0.f;
+    int rc = 0;
+    if (cublasLtMatmul(lt, desc, &one, w, a, x, b, &zero, c, cl, c, cl, &e.algo, wsm, e.ws, st) !=
+        CUBLAS_STATUS_SUCCESS)
+        rc = (int)cudaErrorNotSupported;
+    fp8_desc_destroy(desc, a, b, cl);
+    return rc;
+}
+
+// Resident NVFP4 shadow registry, keyed by trellis pointer: `w` = packed [N, K/2] base, scales at +align256(K*N/2).
+struct Fp4ShadowPlane {
+    const void* trellis;
+    unsigned char* w;
+    float wscale;
+};
+std::mutex g_shadow4_mu;
+std::vector<Fp4ShadowPlane> g_shadow4_planes;
+
+const unsigned char* nvfp4_shadow_lookup(const void* trellis) {
+    if (!trellis) return nullptr;
+    std::lock_guard<std::mutex> lk(g_shadow4_mu);
+    for (const auto& e : g_shadow4_planes)
+        if (e.trellis == trellis) return e.w;
+    return nullptr;
+}
+
+// Per-weight-matrix global network scale of a resident shadow plane, matched by shadow base pointer or trellis.
+bool nvfp4_wscale_lookup(const void* key, float* out) {
+    if (!key || !out) return false;
+    std::lock_guard<std::mutex> lk(g_shadow4_mu);
+    for (const auto& e : g_shadow4_planes)
+        if (e.w == key || e.trellis == key) {
+            *out = e.wscale;
+            return true;
+        }
+    return false;
+}
+
+int nvfp4_probe_ok() {
+    static std::atomic<int> ready[64] = {};
+    static int okv[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return 0;
+    if (ready[dev].load(std::memory_order_acquire) == 0) {
+        int ok = 0;
+        cublasLtHandle_t lt = lt_handle();
+        void* d = nullptr;
+        if (lt && cudaMalloc(&d, 1u << 20) == cudaSuccess) {
+            cudaMemset(d, 0x38, 1u << 20);
+            cublasLtMatmulDesc_t desc = nullptr;
+            cublasLtMatrixLayout_t a = nullptr, b = nullptr, c = nullptr;
+            if (fp4_desc(2304, 6656, 19968, d, d, &desc, &a, &b, &c)) {
+                cublasLtMatmulPreference_t pref = nullptr;
+                if (cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS) {
+                    size_t capws = kFp4MaxWs;
+                    cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &capws, sizeof(capws));
+                    cublasLtMatmulHeuristicResult_t res[8];
+                    int nret = 0;
+                    if (cublasLtMatmulAlgoGetHeuristic(lt, desc, a, b, c, c, pref, 8, res, &nret) == CUBLAS_STATUS_SUCCESS &&
+                        nret > 0)
+                        ok = 1;
+                    cublasLtMatmulPreferenceDestroy(pref);
+                }
+                fp8_desc_destroy(desc, a, b, c);
+            }
+            cudaFree(d);
+        }
+        okv[dev] = ok;
+        ready[dev].store(1, std::memory_order_release);
+    }
+    return okv[dev];
+}
+
+int fp4_prewarm_impl(const int* kn, int n_shapes, cudaStream_t st) {
+    if (!kn || n_shapes <= 0) return (int)cudaErrorInvalidValue;
+    if (!nvfp4_probe_ok()) return 0;
+    const int ms[5] = {512, 1024, 2048, 2304, 4608};
+    for (int si = 0; si < n_shapes; ++si) {
+        const int k = kn[2 * si], n = kn[2 * si + 1];
+        if (k <= 0 || n <= 0 || k % 128 || n % 128) return (int)cudaErrorInvalidValue;
+        const int mp_max = fp4_m_pad(4608);
+        const size_t szW = align256((size_t)k * n / 2);
+        const size_t szS = align256(fp4_scale_bytes(n, k));
+        const size_t szX = align256((size_t)mp_max * k / 2);
+        const size_t szXS = align256(fp4_scale_bytes(mp_max, k));
+        const size_t szC = (size_t)mp_max * n * 2;
+        void *w = nullptr, *ws = nullptr, *x = nullptr, *xs = nullptr, *cc = nullptr;
+        bool ok = cudaMalloc(&w, szW) == cudaSuccess && cudaMalloc(&ws, szS) == cudaSuccess &&
+                  cudaMalloc(&x, szX) == cudaSuccess && cudaMalloc(&xs, szXS) == cudaSuccess &&
+                  cudaMalloc(&cc, szC) == cudaSuccess;
+        if (ok) {
+            cudaMemsetAsync(w, 0, szW, st);
+            cudaMemsetAsync(ws, 0x38, szS, st);
+            cudaMemsetAsync(x, 0, szX, st);
+            cudaMemsetAsync(xs, 0x38, szXS, st);
+            cudaMemsetAsync(cc, 0, szC, st);
+            cudaStreamSynchronize(st);
+            std::lock_guard<std::mutex> lk(g_ltfp4_mu);
+            LtFp4& cache = shared_ltfp4_cache();
+            for (int mi = 0; mi < 5; ++mi) {
+                const int mp = fp4_m_pad(ms[mi]);
+                cache.get(lt_handle(), mp, k, n, w, ws, x, xs, cc, st, true);
+            }
+        }
+        if (w) cudaFree(w);
+        if (ws) cudaFree(ws);
+        if (x) cudaFree(x);
+        if (xs) cudaFree(xs);
+        if (cc) cudaFree(cc);
+    }
+    return 0;
+}
+
+// Activation plane pointers inside the pipe scratch: packed at `base`, scales at +align256(mp*k/2).
+struct Fp4Act {
+    unsigned char* data;
+    unsigned char* scales;  // swizzled
+    unsigned char* lin;     // linear scratch (same size, swizzled into `scales` after the quant kernel)
+};
+Fp4Act fp4_act_plane(unsigned char* base, int mp, int k) {
+    Fp4Act p;
+    p.data = base;
+    p.lin = base + align256((size_t)mp * (size_t)(k / 2));
+    p.scales = p.lin + align256(fp4_scale_bytes(mp, k));
+    return p;
+}
+size_t fp4_act_plane_bytes(int mp, int k) {
+    return align256((size_t)mp * (size_t)(k / 2)) + 2 * align256(fp4_scale_bytes(mp, k));
+}
+// Scratch planes for the single-linear NVFP4 entry (same region order as the FP8 arm, sized with fp4_m_pad).
+struct Fp4SinglePlanes {
+    half* xh;
+    unsigned char* wq;
+    unsigned char* xq;
+    char* c;
+    float* rs;
+};
+Fp4SinglePlanes fp4_single_planes(void* scratch, int m, int k, int n) {
+    const size_t mp = (size_t)fp4_m_pad(m);
+    char* s = static_cast<char*>(scratch);
+    Fp4SinglePlanes p;
+    size_t off = 0;
+    p.xh = reinterpret_cast<half*>(s + off);
+    off += align256((size_t)m * k * 2);
+    p.wq = reinterpret_cast<unsigned char*>(s + off);
+    off += align256((size_t)k * n);
+    p.xq = reinterpret_cast<unsigned char*>(s + off);
+    off += align256(mp * k);
+    p.c = s + off;
+    off += align256(mp * n * 2);
+    p.rs = reinterpret_cast<float*>(s + off);
+    return p;
+}
+size_t fp4_single_scratch_bytes(int m, int k, int n) {
+    const size_t mp = (size_t)fp4_m_pad(m);
+    size_t total = 0;
+    total += align256((size_t)m * k * 2);
+    total += align256((size_t)k * n);
+    total += align256(mp * k);
+    total += align256(mp * n * 2);
+    total += align256((size_t)m * 4);
     return total;
 }
 
@@ -2469,20 +4294,11 @@ GB_EXPORT int gb_exl3_prefill_fp8_c_bf16() { return fp8_c_bf16() ? 1 : 0; }
 // k <= kQuantMaxK (36,864), or a refused shared-memory opt-in, falls back to the old rotate_in + quant_rows_e4m3 pair
 // (the caller's validation already refuses k > kQuantMaxK on every entry point; the SwiGLU form has no unfused staging
 // buffer here and reports the opt-in error instead).
-static int gb_exl3_linear_prefill_fp8_ex(const void* x, int x_dtype, const void* gate, const void* up, const void* trellis,
-                                 const void* suh, const void* svh, const void* bias, void* y, int y_dtype, int m,
-                                 int k, int n, int k2, int codebook, void* scratch, size_t scratch_bytes,
-                                 cudaStream_t st, bool qrope, const void* cos, const void* sin, int table_stride,
-                                 int pos0, int pos_step, int do_rot, const void* row_pos) {
+// The FP8 input stage: fused rotate_in/SwiGLU + E4M3 row quantization (or the unfused fallback) into xq/rs, plus the
+// padding-row zero fill. Same arithmetic as before, factored so the pipelined pair entry point can interleave two layers.
+static int fp8_input_stage(const void* x, int x_dtype, const void* gate, const void* up, const void* suh, half* xh,
+                           __nv_fp8_e4m3* xq, float* rs, int m, int k, cudaStream_t st) {
     const int m_pad = fp8_m_pad(m);
-    char* s = static_cast<char*>(scratch);
-    half* xh = reinterpret_cast<half*>(s);
-    __nv_fp8_e4m3* wq8 = reinterpret_cast<__nv_fp8_e4m3*>(s + align256((size_t)m * k * 2));
-    __nv_fp8_e4m3* xq = reinterpret_cast<__nv_fp8_e4m3*>(s + align256((size_t)m * k * 2) + align256((size_t)k * n));
-    char* c = s + align256((size_t)m * k * 2) + align256((size_t)k * n) + align256((size_t)m_pad * k);
-    float* rs = reinterpret_cast<float*>(c + fp8_c_bytes(m_pad, n));
-    const int c_bf16 = fp8_c_bf16() ? 1 : 0;
-    const int fp8_transpose = fp8_mode_is_tn(fp8_probe_mode()) ? 1 : 0;   // Ada TN: W_q unpacked as [N, K]
     int rc = 0;
     bool fused_ran = false;
     if (fused_quant_k_ok(k)) {
@@ -2511,11 +4327,12 @@ static int gb_exl3_linear_prefill_fp8_ex(const void* x, int x_dtype, const void*
     if (rc) return rc;
     if (m_pad > m && cudaMemsetAsync(xq + (size_t)m * k, 0, (size_t)(m_pad - m) * k, st) != cudaSuccess)
         return (int)cudaErrorUnknown;
-    const float wscale = fp8_weight_scale(codebook);
-    rc = dispatch_unpack_e4m3_k2(k2, codebook, static_cast<const uint32_t*>(trellis), wq8, k, n, 1.f / wscale, fp8_transpose, st);
-    if (rc) return rc;
-    rc = run_fp8_gemm(wq8, xq, c, m_pad, k, n, c_bf16, st);  // A = W_q [n, k], B = xq [k, m_pad], C [n, m_pad]
-    if (rc) return rc;
+    return 0;
+}
+
+static int fp8_epilogue(char* c, const float* rs, float wscale, const void* svh, const void* bias, void* y, int y_dtype,
+                        int m, int n, int c_bf16, bool qrope, const void* cos, const void* sin, int table_stride,
+                        int pos0, int pos_step, int do_rot, const void* row_pos, cudaStream_t st) {
     // dequantization: xq holds q = x * 448 / s, W_q8 holds w * 448 / s_w (= w / s_w), so the epilogue's factor is
     // (s / 448) * s_w
     const half* sv = static_cast<const half*>(svh);
@@ -2534,6 +4351,574 @@ static int gb_exl3_linear_prefill_fp8_ex(const void* x, int x_dtype, const void*
     if (c_bf16)
         return rotate_out_bf16(reinterpret_cast<const __nv_bfloat16*>(c), sv, bi, y, y_dtype, m, n, 1, st, rs, wscale / 448.f);
     return rotate_out(reinterpret_cast<const float*>(c), sv, bi, y, y_dtype, m, n, 1, st, false, rs, wscale / 448.f);
+}
+
+static int gb_exl3_linear_prefill_fp8_ex(const void* x, int x_dtype, const void* gate, const void* up, const void* trellis,
+                                 const void* suh, const void* svh, const void* bias, void* y, int y_dtype, int m,
+                                 int k, int n, int k2, int codebook, void* scratch, size_t scratch_bytes,
+                                 cudaStream_t st, bool qrope, const void* cos, const void* sin, int table_stride,
+                                 int pos0, int pos_step, int do_rot, const void* row_pos) {
+    const int m_pad = fp8_m_pad(m);
+    const Fp8Planes p = fp8_planes(scratch, m, k, n, 1);
+    const int c_bf16 = fp8_c_bf16() ? 1 : 0;
+    const int fp8_transpose = fp8_mode_is_tn(fp8_probe_mode()) ? 1 : 0;   // Ada TN: W_q unpacked as [N, K]
+    int rc = fp8_input_stage(x, x_dtype, gate, up, suh, p.xh, p.xq, p.rs, m, k, st);
+    if (rc) return rc;
+    const float wscale = fp8_weight_scale(codebook);
+    rc = dispatch_unpack_e4m3_k2(k2, codebook, static_cast<const uint32_t*>(trellis), p.wq[0], k, n, 1.f / wscale, fp8_transpose, st);
+    if (rc) return rc;
+    rc = run_fp8_gemm(p.wq[0], p.xq, p.c, m_pad, k, n, c_bf16, st);  // A = W_q [n, k], B = xq [k, m_pad], C [n, m_pad]
+    if (rc) return rc;
+    return fp8_epilogue(p.c, p.rs, wscale, svh, bias, y, y_dtype, m, n, c_bf16, qrope, cos, sin, table_stride, pos0,
+                        pos_step, do_rot, row_pos, st);
+}
+
+// Pipelined pair: two linears of one shape (k, n) on one input `x` (q|gate, k|v, mlp.gate|mlp.up prefill), each with its
+// own weights and `suh` rotation. The aux stream unpacks weight 0 while the main stream quantizes x; weight 1's unpack is
+// then queued on the aux stream behind weight 0's and overlaps the main stream's GEMM + epilogue of layer 0 (and the
+// quantization of layer 1), hiding the second unpack behind the first GEMM. Both W_q8 planes live in one scratch (see
+// fp8_scratch_bytes_planes(..., 2)); the main stream forks the aux stream through an event pair, so a CUDA-graph capture
+// of the pair records the cross-stream dependency. Bits are the single-linear entry points' (same kernels, same order).
+GB_EXPORT size_t gb_exl3_prefill_fp8_pair_scratch_bytes(int m, int k, int n) {
+    if (m < 1 || k <= 0 || n <= 0 || k > kQuantMaxK) return 0;
+    return fp8_scratch_bytes_planes(m, k, n, 2);
+}
+
+GB_EXPORT int gb_exl3_prefill_pinned_fp8_pair(const void* x, int x_dtype, const void* trellis0, const void* suh0,
+                                              const void* svh0, const void* bias0, void* y0, const void* trellis1,
+                                              const void* suh1, const void* svh1, const void* bias1, void* y1,
+                                              int y_dtype, int m, int k, int n, int k2_0, int codebook0, int k2_1,
+                                              int codebook1, void* scratch, size_t scratch_bytes, void* main_stream,
+                                              void* aux_stream) {
+    if (m < 1 || k <= 0 || n <= 0 || k % 128 || n % 128 || !shape_ok_k2(k, n, k2_0, codebook0) ||
+        !shape_ok_k2(k, n, k2_1, codebook1) || !dtype_ok(x_dtype) || !dtype_ok(y_dtype) || k > kQuantMaxK ||
+        !fused_quant_k_ok(k) || !x || !trellis0 || !suh0 || !svh0 || !y0 || !trellis1 || !suh1 || !svh1 || !y1 ||
+        !scratch || !aux_stream || scratch_bytes < fp8_scratch_bytes_planes(m, k, n, 2))
+        return (int)cudaErrorInvalidValue;
+    const int m_pad = fp8_m_pad(m);
+    const cudaStream_t st = gb_stream(main_stream);
+    const cudaStream_t aux = gb_stream(aux_stream);
+    const Fp8Planes p = fp8_planes(scratch, m, k, n, 2);
+    const int c_bf16 = fp8_c_bf16() ? 1 : 0;
+    const int fp8_transpose = fp8_mode_is_tn(fp8_probe_mode()) ? 1 : 0;
+    static thread_local cudaEvent_t ev_fork[64] = {}, ev0[64] = {}, ev1[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return (int)cudaErrorInvalidDevice;
+    if (!ev_fork[dev]) {
+        if (cudaEventCreateWithFlags(&ev_fork[dev], cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&ev0[dev], cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&ev1[dev], cudaEventDisableTiming) != cudaSuccess)
+            return (int)cudaErrorUnknown;
+    }
+    const float wscale0 = fp8_weight_scale(codebook0);
+    const float wscale1 = fp8_weight_scale(codebook1);
+    // fork the aux stream off the main stream's current position (a legal CUDA-graph capture fork)
+    if (cudaEventRecord(ev_fork[dev], st) != cudaSuccess) return (int)cudaErrorUnknown;
+    if (cudaStreamWaitEvent(aux, ev_fork[dev], 0) != cudaSuccess) return (int)cudaErrorUnknown;
+    int rc = dispatch_unpack_e4m3_k2(k2_0, codebook0, static_cast<const uint32_t*>(trellis0), p.wq[0], k, n,
+                                     1.f / wscale0, fp8_transpose, aux);
+    if (rc) return rc;
+    if (cudaEventRecord(ev0[dev], aux) != cudaSuccess) return (int)cudaErrorUnknown;
+    rc = dispatch_unpack_e4m3_k2(k2_1, codebook1, static_cast<const uint32_t*>(trellis1), p.wq[1], k, n,
+                                 1.f / wscale1, fp8_transpose, aux);
+    if (rc) return rc;
+    if (cudaEventRecord(ev1[dev], aux) != cudaSuccess) return (int)cudaErrorUnknown;
+    // main: layer 0 input stage (overlaps fork/unpack 0), wait unpack 0, GEMM 0, epilogue 0
+    rc = fp8_input_stage(x, x_dtype, nullptr, nullptr, suh0, p.xh, p.xq, p.rs, m, k, st);
+    if (rc) return rc;
+    if (cudaStreamWaitEvent(st, ev0[dev], 0) != cudaSuccess) return (int)cudaErrorUnknown;
+    rc = run_fp8_gemm(p.wq[0], p.xq, p.c, m_pad, k, n, c_bf16, st);
+    if (rc) return rc;
+    rc = fp8_epilogue(p.c, p.rs, wscale0, svh0, bias0, y0, y_dtype, m, n, c_bf16, false, nullptr, nullptr, 0, 0, 0, 0,
+                      nullptr, st);
+    if (rc) return rc;
+    // main: layer 1 input stage (overlaps unpack 1), wait unpack 1, GEMM 1, epilogue 1
+    rc = fp8_input_stage(x, x_dtype, nullptr, nullptr, suh1, p.xh, p.xq, p.rs, m, k, st);
+    if (rc) return rc;
+    if (cudaStreamWaitEvent(st, ev1[dev], 0) != cudaSuccess) return (int)cudaErrorUnknown;
+    rc = run_fp8_gemm(p.wq[1], p.xq, p.c, m_pad, k, n, c_bf16, st);
+    if (rc) return rc;
+    return fp8_epilogue(p.c, p.rs, wscale1, svh1, bias1, y1, y_dtype, m, n, c_bf16, false, nullptr, nullptr, 0, 0, 0, 0,
+                        nullptr, st);
+}
+
+// Cross-projection FP8 weight pipeline: one scratch holds two W_q8 planes (`plane_bytes` each, the largest k*n of the
+// model's projections) plus the shared activation planes; every call unpacks the NEXT projection's trellis into the free
+// plane on the aux stream while the CURRENT projection's input quant + GEMM + epilogue run on the main stream. Every
+// unpack (except the first projection of a pass) is therefore hidden behind the previous projection's FP8 GEMM. Same
+// kernels and order as the single/pair entry points, so the bits are identical.
+static int fp8_pipe_layout(size_t* total, int m, int k_max, int n_max, size_t plane_bytes, int k_multi, int mode,
+                           size_t* off_xh, size_t* off_w0, size_t* off_w1, size_t* off_xq, size_t* off_c0, size_t* off_c1,
+                           size_t* off_xqm, size_t* off_rs, size_t* off_rsm) {
+    if (m < 1 || k_max <= 0 || n_max <= 0 || plane_bytes == 0 || k_multi < 0 || !total) return 0;
+    const size_t mp = (size_t)prefill_m_pad_mode(m, mode);
+    size_t t = 0, acc = 0;
+    *off_xh = 0;
+    if (k_max > kFusedQuantMaxK) {
+        if (!fp8_mul((size_t)m, (size_t)k_max, &t) || !fp8_mul(t, (size_t)2, &t) || !fp8_add_aligned(&acc, t)) return 0;
+    }
+    *off_w0 = acc;
+    if (!fp8_add_aligned(&acc, plane_bytes)) return 0;
+    *off_w1 = acc;
+    if (!fp8_add_aligned(&acc, plane_bytes)) return 0;
+    *off_xq = acc;
+    if (!fp8_mul(mp, (size_t)k_max, &t) || !fp8_add_aligned(&acc, t)) return 0;
+    *off_c0 = acc;
+    if (!fp8_mul(mp, (size_t)n_max, &t) || !fp8_mul(t, fp8_c_bf16() ? (size_t)2 : (size_t)4, &t) || !fp8_add_aligned(&acc, t))
+        return 0;
+    *off_c1 = acc;
+    if (!fp8_mul(mp, (size_t)n_max, &t) || !fp8_mul(t, fp8_c_bf16() ? (size_t)2 : (size_t)4, &t) || !fp8_add_aligned(&acc, t))
+        return 0;
+    *off_xqm = acc;
+    if (k_multi > 0) {
+        if (!fp8_mul(mp, (size_t)k_multi, &t) || !fp8_mul(t, (size_t)4, &t) || !fp8_add_aligned(&acc, t)) return 0;
+    }
+    *off_rs = acc;
+    if (!fp8_mul((size_t)m, (size_t)4, &t) || !fp8_add_aligned(&acc, t)) return 0;
+    *off_rsm = acc;
+    if (!fp8_mul((size_t)m, (size_t)16, &t) || !fp8_add_aligned(&acc, t)) return 0;
+    *total = acc;
+    return 1;
+}
+
+GB_EXPORT size_t gb_exl3_prefill_fp8_pipe_scratch_bytes(int m, int k_max, int n_max, size_t plane_bytes, int k_multi) {
+    size_t total = 0, xh = 0, w0 = 0, w1 = 0, xq = 0, c0 = 0, c1 = 0, xqm = 0, rs = 0, rsm = 0;
+    if (!fp8_pipe_layout(&total, m, k_max, n_max, plane_bytes, k_multi, prefill_mode(), &xh, &w0, &w1, &xq, &c0, &c1, &xqm, &rs, &rsm))
+        return 0;
+    return total;
+}
+
+struct Fp8PipeState {
+    bool active = false;
+    int mode = 0;   // 0 fp8, 1 nvfp4, 2 hybrid
+    void* scratch = nullptr;
+    int m = 0, m_pad = 0, k_max = 0, n_max = 0, k_multi = 0;
+    size_t plane_bytes = 0;
+    half* xh = nullptr;
+    __nv_fp8_e4m3* wq[2] = {nullptr, nullptr};
+    __nv_fp8_e4m3* xq = nullptr;
+    char* c0 = nullptr;
+    char* c1 = nullptr;
+    __nv_fp8_e4m3* xqm = nullptr;
+    float* rs = nullptr;
+    float* rsm = nullptr;
+    bool pending = false;
+    bool pending_shadow = false;
+    int pending_plane = 0;
+    int pending_mode = 0;   // which arm owns pending_w (0 fp8, 1 nvfp4; hybrid crosses arms)
+    const void* pending_trellis = nullptr;
+    const __nv_fp8_e4m3* pending_w = nullptr;
+    float pending_wscale = 0.f;       // streaming NVFP4 plane's per-matrix weight scale when pending_w is a wq plane
+    float wq_wscale[2] = {0.f, 0.f};  // per-matrix weight scale of each unpacked wq plane
+    float pre_gx[4] = {1.f, 1.f, 1.f, 1.f};  // per-tensor activation scales of the pre-quantized xqm planes
+    int pending_k = 0, pending_n = 0, pending_k2 = 0, pending_codebook = 0;
+    const void* last_c = nullptr;
+    const void* last_rs = nullptr;
+    float last_wscale = 1.f;
+    cudaEvent_t ev_fork = nullptr, ev_tmp[4] = {nullptr, nullptr, nullptr, nullptr},
+                ev_pend[2] = {nullptr, nullptr};
+    int dev = -1;
+};
+static thread_local Fp8PipeState g_pipe;
+static int fp4_pipe_ex_impl(const void* x, int x_dtype, const void* gate, const void* up, const void* trellis,
+                            const void* suh, const void* svh, const void* bias, void* y, int y_dtype, int m, int k,
+                            int n, int k2, int codebook, const void* next_trellis, int next_k, int next_n,
+                            int next_k2, int next_codebook, void* scratch, size_t scratch_bytes, void* main_stream,
+                            void* aux_stream, int pre_idx, int epi);
+static int fp4_pipe_mlp_impl(const void* x, int x_dtype, int m, int k, int n_mid, int n_out, const void* t_gate,
+                             const void* suh_g, const void* svh_g, const void* bias_g, int k2_g, int cb_g,
+                             const void* t_up, const void* suh_u, const void* svh_u, const void* bias_u, int k2_u,
+                             int cb_u, const void* t_down, const void* suh_d, const void* svh_d, const void* bias_d,
+                             int k2_d, int cb_d, void* y_down, int y_dtype, const void* next_trellis, int next_k,
+                             int next_n, int next_k2, int next_cb, void* scratch, size_t scratch_bytes,
+                             void* main_stream, void* aux_stream, int skip_down_epi);
+static int fp4_pipe_rotate_multi(const void* x, int x_dtype, const void* su0, const void* su1, const void* su2,
+                                 const void* su3, int n_out, cudaStream_t st);
+static int fp4_pipe_overlap_begin(const void* x, int x_dtype, const void* su_main, const void* su_a0,
+                                  const void* su_a1, const void* su_a2, int first_main, int first_aux, int n_aux,
+                                  int m, int k, cudaStream_t st, cudaStream_t aux);
+
+GB_EXPORT int gb_exl3_prefill_fp8_pipe_reset(void* scratch, size_t scratch_bytes, int m, int k_max, int n_max,
+                                             size_t plane_bytes, int k_multi) {
+    size_t total = 0, xh = 0, w0 = 0, w1 = 0, xq = 0, c0 = 0, c1 = 0, xqm = 0, rs = 0, rsm = 0;
+    const int mode = prefill_mode();
+    if (!scratch || !fp8_pipe_layout(&total, m, k_max, n_max, plane_bytes, k_multi, mode, &xh, &w0, &w1, &xq, &c0, &c1, &xqm,
+                                     &rs, &rsm) ||
+        scratch_bytes < total || scratch_bytes < (w1 + align256(plane_bytes)))
+        return (int)cudaErrorInvalidValue;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return (int)cudaErrorInvalidDevice;
+    if (!g_pipe.ev_fork) {
+        if (cudaEventCreateWithFlags(&g_pipe.ev_fork, cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&g_pipe.ev_pend[0], cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&g_pipe.ev_pend[1], cudaEventDisableTiming) != cudaSuccess)
+            return (int)cudaErrorUnknown;
+        for (int i = 0; i < 4; ++i)
+            if (cudaEventCreateWithFlags(&g_pipe.ev_tmp[i], cudaEventDisableTiming) != cudaSuccess)
+                return (int)cudaErrorUnknown;
+    }
+    char* s = static_cast<char*>(scratch);
+    Fp8PipeState st;
+    st.active = true;
+    st.scratch = scratch;
+    st.m = m;
+    st.m_pad = prefill_m_pad_mode(m, mode);
+    st.mode = mode;
+    st.k_max = k_max;
+    st.n_max = n_max;
+    st.k_multi = k_multi;
+    st.plane_bytes = plane_bytes;
+    st.xh = (k_max > kFusedQuantMaxK) ? reinterpret_cast<half*>(s + xh) : nullptr;
+    st.wq[0] = reinterpret_cast<__nv_fp8_e4m3*>(s + w0);
+    st.wq[1] = reinterpret_cast<__nv_fp8_e4m3*>(s + w1);
+    st.xq = reinterpret_cast<__nv_fp8_e4m3*>(s + xq);
+    st.c0 = s + c0;
+    st.c1 = s + c1;
+    st.xqm = k_multi > 0 ? reinterpret_cast<__nv_fp8_e4m3*>(s + xqm) : nullptr;
+    st.rs = reinterpret_cast<float*>(s + rs);
+    st.rsm = reinterpret_cast<float*>(s + rsm);
+    st.dev = dev;
+    st.ev_fork = g_pipe.ev_fork;
+    st.ev_pend[0] = g_pipe.ev_pend[0];
+    st.ev_pend[1] = g_pipe.ev_pend[1];
+    for (int i = 0; i < 4; ++i) st.ev_tmp[i] = g_pipe.ev_tmp[i];
+    st.pending = false;
+    st.pending_mode = 0;
+    g_pipe = st;
+    return 0;
+}
+
+static int fp8_pipe_ex_impl(const void* x, int x_dtype, const void* gate, const void* up, const void* trellis,
+                             const void* suh, const void* svh, const void* bias, void* y, int y_dtype, int m, int k,
+                             int n, int k2, int codebook, const void* next_trellis, int next_k, int next_n,
+                             int next_k2, int next_codebook, void* scratch, size_t scratch_bytes, void* main_stream,
+                             void* aux_stream, int pre_idx, int epi) {
+    if (!g_pipe.active || g_pipe.scratch != scratch || g_pipe.m != m || !main_stream || !aux_stream) return (int)cudaErrorInvalidValue;
+    const bool swiglu = gate != nullptr || up != nullptr;
+    if (m < 1 || k <= 0 || n <= 0 || k % 128 || n % 128 || k > g_pipe.k_max || n > g_pipe.n_max || k > kQuantMaxK ||
+        (size_t)k * (size_t)n > g_pipe.plane_bytes || !shape_ok_k2(k, n, k2, codebook) || !dtype_ok(y_dtype) ||
+        (swiglu ? (!gate || !up || !fused_quant_k_ok(k) || x_dtype != BF16) : (!x || !dtype_ok(x_dtype))) ||
+        !trellis || !suh || !svh || !y || pre_idx < -1 || pre_idx > 3 || (epi != 0 && epi != 1) ||
+        (pre_idx >= 0 && (!g_pipe.xqm || g_pipe.k_multi <= 0 || k != g_pipe.k_multi || swiglu)) ||
+        scratch_bytes < gb_exl3_prefill_fp8_pipe_scratch_bytes(m, g_pipe.k_max, g_pipe.n_max, g_pipe.plane_bytes, g_pipe.k_multi))
+        return (int)cudaErrorInvalidValue;
+    const bool has_next = next_trellis != nullptr;
+    if (has_next && (next_k <= 0 || next_n <= 0 || next_k % 128 || next_n % 128 || next_k > g_pipe.k_max ||
+                     next_n > g_pipe.n_max || next_k > kQuantMaxK || (size_t)next_k * (size_t)next_n > g_pipe.plane_bytes ||
+                     !shape_ok_k2(next_k, next_n, next_k2, next_codebook)))
+        return (int)cudaErrorInvalidValue;
+    const cudaStream_t st = gb_stream(main_stream);
+    const cudaStream_t aux = gb_stream(aux_stream);
+    const int c_bf16 = fp8_c_bf16() ? 1 : 0;
+    const int fp8_transpose = fp8_mode_is_tn(fp8_probe_mode()) ? 1 : 0;
+    const bool cur_preloaded = g_pipe.pending && g_pipe.pending_mode == 0 && g_pipe.pending_trellis == trellis && g_pipe.pending_k == k &&
+                               g_pipe.pending_n == n && g_pipe.pending_k2 == k2 && g_pipe.pending_codebook == codebook;
+    if (!cur_preloaded && g_pipe.pending) {
+        // a mismatched preload cannot be used: drain it so its plane is safe to rewrite
+        if (!g_pipe.pending_shadow && cudaStreamWaitEvent(st, g_pipe.ev_pend[g_pipe.pending_plane], 0) != cudaSuccess)
+            return (int)cudaErrorUnknown;
+        g_pipe.pending = false;
+    }
+    const int cur_plane = cur_preloaded ? g_pipe.pending_plane : 0;
+    const int next_plane = 1 - cur_plane;
+    // fork the aux stream at main's current position (legal in a CUDA-graph capture): the next weight unpacks there while
+    // the current projection's input stage, GEMM and epilogue run on main.
+    if (cudaEventRecord(g_pipe.ev_fork, st) != cudaSuccess) return (int)cudaErrorUnknown;
+    if (cudaStreamWaitEvent(aux, g_pipe.ev_fork, 0) != cudaSuccess) return (int)cudaErrorUnknown;
+    const __nv_fp8_e4m3* wnext_shadow = has_next ? fp8_shadow_lookup(next_trellis) : nullptr;
+    // hybrid: the next projection may belong to the NVFP4 MLP arm; its shadow is resident, so no unpack is needed.
+    const __nv_fp8_e4m3* wnext_fp4 = (has_next && g_pipe.mode == 2) ? reinterpret_cast<const __nv_fp8_e4m3*>(nvfp4_shadow_lookup(next_trellis)) : nullptr;
+    if (has_next && !wnext_shadow && !wnext_fp4) {
+        const float wnext = fp8_weight_scale(next_codebook);
+        int rc = dispatch_unpack_e4m3_k2(next_k2, next_codebook, static_cast<const uint32_t*>(next_trellis),
+                                         g_pipe.wq[next_plane], next_k, next_n, 1.f / wnext, fp8_transpose, aux);
+        if (rc) return rc;
+        if (cudaEventRecord(g_pipe.ev_pend[next_plane], aux) != cudaSuccess) return (int)cudaErrorUnknown;
+    }
+    __nv_fp8_e4m3* xq_use = g_pipe.xq;
+    float* rs_use = g_pipe.rs;
+    if (pre_idx >= 0) {
+        const size_t stride = (size_t)g_pipe.m_pad * (size_t)g_pipe.k_multi;
+        xq_use = g_pipe.xqm + (size_t)pre_idx * stride;
+        rs_use = g_pipe.rsm + (size_t)pre_idx * (size_t)g_pipe.m;
+    } else {
+        int rc = fp8_input_stage(swiglu ? nullptr : x, swiglu ? BF16 : x_dtype, gate, up, suh, g_pipe.xh, g_pipe.xq,
+                                 g_pipe.rs, m, k, st);
+        if (rc) {
+            g_pipe.pending = false;
+            return rc;
+        }
+    }
+    const float wscale = fp8_weight_scale(codebook);
+    const __nv_fp8_e4m3* wcur = nullptr;
+    if (cur_preloaded) {
+        if (!g_pipe.pending_shadow && cudaStreamWaitEvent(st, g_pipe.ev_pend[cur_plane], 0) != cudaSuccess)
+            return (int)cudaErrorUnknown;
+        wcur = g_pipe.pending_w ? g_pipe.pending_w : g_pipe.wq[cur_plane];
+        g_pipe.pending = false;
+    } else if ((wcur = fp8_shadow_lookup(trellis)) == nullptr) {
+        int rc = dispatch_unpack_e4m3_k2(k2, codebook, static_cast<const uint32_t*>(trellis), g_pipe.wq[cur_plane], k, n,
+                                         1.f / wscale, fp8_transpose, st);
+        if (rc) {
+            g_pipe.pending = false;
+            return rc;
+        }
+        wcur = g_pipe.wq[cur_plane];
+    }
+    int rc = run_fp8_gemm(wcur, xq_use, g_pipe.c0, g_pipe.m_pad, k, n, c_bf16, st);
+    if (rc) {
+        g_pipe.pending = false;
+        return rc;
+    }
+    if (epi == 1) {
+        // leave the raw bf16 GEMM plane for the caller's fused post-norm kernel
+        g_pipe.last_c = g_pipe.c0;
+        g_pipe.last_rs = rs_use;
+        g_pipe.last_wscale = wscale / 448.f;
+    } else {
+        rc = fp8_epilogue(g_pipe.c0, rs_use, wscale, svh, bias, y, y_dtype, m, n, c_bf16, false, nullptr, nullptr, 0, 0,
+                          0, 0, nullptr, st);
+        if (rc) {
+            g_pipe.pending = false;
+            return rc;
+        }
+        g_pipe.last_c = g_pipe.c0;
+        g_pipe.last_rs = rs_use;
+        g_pipe.last_wscale = wscale / 448.f;
+    }
+    if (has_next) {
+        g_pipe.pending = true;
+        g_pipe.pending_shadow = wnext_shadow != nullptr || wnext_fp4 != nullptr;
+        g_pipe.pending_plane = next_plane;
+        g_pipe.pending_trellis = next_trellis;
+        g_pipe.pending_w = wnext_shadow ? wnext_shadow : (wnext_fp4 ? wnext_fp4 : g_pipe.wq[next_plane]);
+        g_pipe.pending_mode = (wnext_shadow || !wnext_fp4) ? 0 : 1;
+        g_pipe.pending_k = next_k;
+        g_pipe.pending_n = next_n;
+        g_pipe.pending_k2 = next_k2;
+        g_pipe.pending_codebook = next_codebook;
+    } else {
+        g_pipe.pending = false;
+    }
+    return 0;
+}
+
+GB_EXPORT int gb_exl3_prefill_pinned_fp8_pipe(const void* x, int x_dtype, const void* gate, const void* up,
+                                              const void* trellis, const void* suh, const void* svh, const void* bias,
+                                              void* y, int y_dtype, int m, int k, int n, int k2, int codebook,
+                                              const void* next_trellis, int next_k, int next_n, int next_k2,
+                                              int next_codebook, void* scratch, size_t scratch_bytes, void* main_stream,
+                                              void* aux_stream) {
+    if (g_pipe.mode == 1 || (g_pipe.mode == 2 && nvfp4_shadow_lookup(trellis) != nullptr))
+        return fp4_pipe_ex_impl(x, x_dtype, gate, up, trellis, suh, svh, bias, y, y_dtype, m, k, n, k2, codebook,
+                                next_trellis, next_k, next_n, next_k2, next_codebook, scratch, scratch_bytes,
+                                main_stream, aux_stream, -1, 0);
+    return fp8_pipe_ex_impl(x, x_dtype, gate, up, trellis, suh, svh, bias, y, y_dtype, m, k, n, k2, codebook,
+                            next_trellis, next_k, next_n, next_k2, next_codebook, scratch, scratch_bytes, main_stream,
+                            aux_stream, -1, 0);
+}
+
+GB_EXPORT int gb_exl3_prefill_pinned_fp8_pipe_ex(const void* x, int x_dtype, const void* gate, const void* up,
+                                                 const void* trellis, const void* suh, const void* svh, const void* bias,
+                                                 void* y, int y_dtype, int m, int k, int n, int k2, int codebook,
+                                                 const void* next_trellis, int next_k, int next_n, int next_k2,
+                                                 int next_codebook, void* scratch, size_t scratch_bytes,
+                                                 void* main_stream, void* aux_stream, int pre_idx, int epi) {
+    if (g_pipe.mode == 1 || (g_pipe.mode == 2 && nvfp4_shadow_lookup(trellis) != nullptr))
+        return fp4_pipe_ex_impl(x, x_dtype, gate, up, trellis, suh, svh, bias, y, y_dtype, m, k, n, k2, codebook,
+                                next_trellis, next_k, next_n, next_k2, next_codebook, scratch, scratch_bytes,
+                                main_stream, aux_stream, pre_idx, epi);
+    return fp8_pipe_ex_impl(x, x_dtype, gate, up, trellis, suh, svh, bias, y, y_dtype, m, k, n, k2, codebook,
+                            next_trellis, next_k, next_n, next_k2, next_codebook, scratch, scratch_bytes, main_stream,
+                            aux_stream, pre_idx, epi);
+}
+
+GB_EXPORT const void* gb_exl3_prefill_fp8_pipe_last_c() { return g_pipe.last_c; }
+GB_EXPORT const void* gb_exl3_prefill_fp8_pipe_last_rs() { return g_pipe.last_rs; }
+GB_EXPORT float gb_exl3_prefill_fp8_pipe_last_wscale() { return g_pipe.last_wscale; }
+
+// P-2(c) inside the pipe: rotate+quantize up to 4 outputs of the pipe's shared input `x` into the pipe's multi xq/rs
+// planes (`xqm[o]`, `rsm[o]`); the following pipe_ex calls use `pre_idx = o` to skip their own input stage.
+GB_EXPORT int gb_exl3_prefill_fp8_pipe_rotate_in_multi(const void* x, int x_dtype, const void* su0, const void* su1,
+                                                      const void* su2, const void* su3, int n_out, void* stream) {
+    if (g_pipe.mode == 1) return fp4_pipe_rotate_multi(x, x_dtype, su0, su1, su2, su3, n_out, gb_stream(stream));
+    if (!g_pipe.active || !g_pipe.xqm || g_pipe.k_multi <= 0 || g_pipe.k_multi % 128 || (n_out != 2 && n_out != 4) ||
+        !dtype_ok(x_dtype) || !x)
+        return (int)cudaErrorInvalidValue;
+    const size_t stride = (size_t)g_pipe.m_pad * (size_t)g_pipe.k_multi;
+    void* q[4] = {g_pipe.xqm, g_pipe.xqm + stride, g_pipe.xqm + 2 * stride, g_pipe.xqm + 3 * stride};
+    float* r[4] = {g_pipe.rsm, g_pipe.rsm + g_pipe.m, g_pipe.rsm + 2 * g_pipe.m, g_pipe.rsm + 3 * g_pipe.m};
+    return launch_rotate_in_quant_e4m3_multi(x, x_dtype, su0, su1, su2, su3, q[0], q[1], q[2], q[3], r[0], r[1], r[2],
+                                             r[3], g_pipe.m, g_pipe.k_multi, n_out, gb_stream(stream));
+}
+
+// P-2(a)+P-2(c)+P-2(b) folded MLP pipeline: gate -> up (fused rotate-out + SwiGLU + down rotate-in + E4M3 quant) ->
+// down, with the aux-stream unpack pipeline preserved across the three weights and into `next_trellis`.
+GB_EXPORT int gb_exl3_prefill_pinned_fp8_pipe_mlp(
+    const void* x, int x_dtype, int m, int k, int n_mid, int n_out, const void* t_gate, const void* suh_g,
+    const void* svh_g, const void* bias_g, int k2_g, int cb_g, const void* t_up, const void* suh_u, const void* svh_u,
+    const void* bias_u, int k2_u, int cb_u, const void* t_down, const void* suh_d, const void* svh_d, const void* bias_d,
+    int k2_d, int cb_d, void* y_down, int y_dtype, const void* next_trellis, int next_k, int next_n, int next_k2,
+    int next_cb, void* scratch, size_t scratch_bytes, void* main_stream, void* aux_stream, int skip_down_epi) {
+    if (g_pipe.mode == 1 || (g_pipe.mode == 2 && nvfp4_shadow_lookup(t_gate) != nullptr))
+        return fp4_pipe_mlp_impl(x, x_dtype, m, k, n_mid, n_out, t_gate, suh_g, svh_g, bias_g, k2_g, cb_g, t_up, suh_u,
+                                 svh_u, bias_u, k2_u, cb_u, t_down, suh_d, svh_d, bias_d, k2_d, cb_d, y_down, y_dtype,
+                                 next_trellis, next_k, next_n, next_k2, next_cb, scratch, scratch_bytes, main_stream,
+                                 aux_stream, skip_down_epi);
+    if (!g_pipe.active || g_pipe.scratch != scratch || g_pipe.m != m || !main_stream || !aux_stream || !g_pipe.xqm ||
+        g_pipe.k_multi <= 0 || m < 1 || k <= 0 || k % 128 || n_mid <= 0 || n_mid % 128 || n_out <= 0 || n_out % 128 ||
+        k != g_pipe.k_multi || k > g_pipe.k_max || n_mid > g_pipe.n_max || n_out > g_pipe.n_max || k > kQuantMaxK ||
+        (size_t)k * (size_t)n_mid > g_pipe.plane_bytes || (size_t)n_mid * (size_t)n_out > g_pipe.plane_bytes ||
+        !shape_ok_k2(k, n_mid, k2_g, cb_g) || !shape_ok_k2(k, n_mid, k2_u, cb_u) ||
+        !shape_ok_k2(n_mid, n_out, k2_d, cb_d) || !dtype_ok(x_dtype) || !dtype_ok(y_dtype) || !x || !t_gate ||
+        !suh_g || !svh_g || !t_up || !suh_u || !svh_u || !t_down || !suh_d || !svh_d || !y_down ||
+        (skip_down_epi != 0 && skip_down_epi != 1) ||
+        scratch_bytes < gb_exl3_prefill_fp8_pipe_scratch_bytes(m, g_pipe.k_max, g_pipe.n_max, g_pipe.plane_bytes, g_pipe.k_multi))
+        return (int)cudaErrorInvalidValue;
+    const bool has_next = next_trellis != nullptr;
+    if (has_next && (next_k <= 0 || next_n <= 0 || next_k % 128 || next_n % 128 || next_k > g_pipe.k_max ||
+                     next_n > g_pipe.n_max || next_k > kQuantMaxK || (size_t)next_k * (size_t)next_n > g_pipe.plane_bytes ||
+                     !shape_ok_k2(next_k, next_n, next_k2, next_cb)))
+        return (int)cudaErrorInvalidValue;
+    const cudaStream_t st = gb_stream(main_stream);
+    const cudaStream_t aux = gb_stream(aux_stream);
+    const int c_bf16 = fp8_c_bf16() ? 1 : 0;
+    const int fp8_transpose = fp8_mode_is_tn(fp8_probe_mode()) ? 1 : 0;
+    const bool gate_pre = g_pipe.pending && g_pipe.pending_mode == 0 && g_pipe.pending_trellis == t_gate && g_pipe.pending_k == k &&
+                          g_pipe.pending_n == n_mid && g_pipe.pending_k2 == k2_g && g_pipe.pending_codebook == cb_g;
+    if (!gate_pre && g_pipe.pending) {
+        if (!g_pipe.pending_shadow && cudaStreamWaitEvent(st, g_pipe.ev_pend[g_pipe.pending_plane], 0) != cudaSuccess)
+            return (int)cudaErrorUnknown;
+        g_pipe.pending = false;
+    }
+    const int plane_g = gate_pre ? g_pipe.pending_plane : 0;
+    const int plane_u = 1 - plane_g;
+    const size_t stride = (size_t)g_pipe.m_pad * (size_t)g_pipe.k_multi;
+    bool gate_aux = false, up_aux = false, down_aux = false;
+    const __nv_fp8_e4m3* w_gate = nullptr;
+    if (gate_pre) {
+        if (!g_pipe.pending_shadow && cudaStreamWaitEvent(st, g_pipe.ev_pend[plane_g], 0) != cudaSuccess)
+            return (int)cudaErrorUnknown;
+        w_gate = g_pipe.pending_w ? g_pipe.pending_w : g_pipe.wq[plane_g];
+        g_pipe.pending = false;
+    } else {
+        w_gate = fp8_shadow_lookup(t_gate);
+    }
+    const __nv_fp8_e4m3* w_up = fp8_shadow_lookup(t_up);
+    const __nv_fp8_e4m3* w_down = fp8_shadow_lookup(t_down);
+    if (cudaEventRecord(g_pipe.ev_tmp[0], st) != cudaSuccess) return (int)cudaErrorUnknown;
+    if (cudaStreamWaitEvent(aux, g_pipe.ev_tmp[0], 0) != cudaSuccess) return (int)cudaErrorUnknown;
+    if (!w_gate) {
+        const float wg0 = fp8_weight_scale(cb_g);
+        int rc = dispatch_unpack_e4m3_k2(k2_g, cb_g, static_cast<const uint32_t*>(t_gate), g_pipe.wq[plane_g], k, n_mid,
+                                         1.f / wg0, fp8_transpose, aux);
+        if (rc) return rc;
+        if (cudaEventRecord(g_pipe.ev_tmp[1], aux) != cudaSuccess) return (int)cudaErrorUnknown;
+        w_gate = g_pipe.wq[plane_g];
+        gate_aux = true;
+    }
+    if (!w_up) {
+        const float wu = fp8_weight_scale(cb_u);
+        int rc = dispatch_unpack_e4m3_k2(k2_u, cb_u, static_cast<const uint32_t*>(t_up), g_pipe.wq[plane_u], k, n_mid,
+                                         1.f / wu, fp8_transpose, aux);
+        if (rc) return rc;
+        if (cudaEventRecord(g_pipe.ev_pend[plane_u], aux) != cudaSuccess) return (int)cudaErrorUnknown;
+        w_up = g_pipe.wq[plane_u];
+        up_aux = true;
+    }
+    int rc = launch_rotate_in_quant_e4m3_multi(x, x_dtype, suh_g, suh_u, nullptr, nullptr, g_pipe.xqm,
+                                               g_pipe.xqm + stride, nullptr, nullptr, g_pipe.rsm,
+                                               g_pipe.rsm + g_pipe.m, nullptr, nullptr, m, k, 2, st);
+    if (rc) {
+        g_pipe.pending = false;
+        return rc;
+    }
+    if (gate_aux) {
+        if (cudaStreamWaitEvent(st, g_pipe.ev_tmp[1], 0) != cudaSuccess) return (int)cudaErrorUnknown;
+    }
+    rc = run_fp8_gemm(w_gate, g_pipe.xqm, g_pipe.c0, g_pipe.m_pad, k, n_mid, c_bf16, st);
+    if (rc) {
+        g_pipe.pending = false;
+        return rc;
+    }
+    // unpack down into plane_g behind the gate GEMM
+    if (!w_down) {
+        if (cudaEventRecord(g_pipe.ev_tmp[2], st) != cudaSuccess) return (int)cudaErrorUnknown;
+        if (cudaStreamWaitEvent(aux, g_pipe.ev_tmp[2], 0) != cudaSuccess) return (int)cudaErrorUnknown;
+        const float wd = fp8_weight_scale(cb_d);
+        rc = dispatch_unpack_e4m3_k2(k2_d, cb_d, static_cast<const uint32_t*>(t_down), g_pipe.wq[plane_g], n_mid, n_out,
+                                     1.f / wd, fp8_transpose, aux);
+        if (rc) {
+            g_pipe.pending = false;
+            return rc;
+        }
+        if (cudaEventRecord(g_pipe.ev_pend[plane_g], aux) != cudaSuccess) return (int)cudaErrorUnknown;
+        w_down = g_pipe.wq[plane_g];
+        down_aux = true;
+    }
+    if (up_aux && cudaStreamWaitEvent(st, g_pipe.ev_pend[plane_u], 0) != cudaSuccess) return (int)cudaErrorUnknown;
+    rc = run_fp8_gemm(w_up, g_pipe.xqm + stride, g_pipe.c1, g_pipe.m_pad, k, n_mid, c_bf16, st);
+    if (rc) {
+        g_pipe.pending = false;
+        return rc;
+    }
+    if (cudaEventRecord(g_pipe.ev_tmp[3], st) != cudaSuccess) return (int)cudaErrorUnknown;
+    {
+        const float wsg = fp8_weight_scale(cb_g) / 448.f;
+        const float wsu = fp8_weight_scale(cb_u) / 448.f;
+        rc = launch_rot_out_swiglu_rot_in_quant_e4m3(g_pipe.c0, g_pipe.c1, svh_g, svh_u, bias_g, bias_u, suh_d,
+                                                     g_pipe.rsm, g_pipe.rsm + g_pipe.m, wsg, wsu, g_pipe.xq,
+                                                     g_pipe.rs, m, n_mid, st);
+        if (rc) {
+            g_pipe.pending = false;
+            return rc;
+        }
+    }
+    if (down_aux && cudaStreamWaitEvent(st, g_pipe.ev_pend[plane_g], 0) != cudaSuccess) return (int)cudaErrorUnknown;
+    rc = run_fp8_gemm(w_down, g_pipe.xq, g_pipe.c0, g_pipe.m_pad, n_mid, n_out, c_bf16, st);
+    if (rc) {
+        g_pipe.pending = false;
+        return rc;
+    }
+    const float wscale_d = fp8_weight_scale(cb_d);
+    if (!skip_down_epi) {
+        rc = fp8_epilogue(g_pipe.c0, g_pipe.rs, wscale_d, svh_d, bias_d, y_down, y_dtype, m, n_out, c_bf16, false,
+                          nullptr, nullptr, 0, 0, 0, 0, nullptr, st);
+        if (rc) {
+            g_pipe.pending = false;
+            return rc;
+        }
+    }
+    g_pipe.last_c = g_pipe.c0;
+    g_pipe.last_rs = g_pipe.rs;
+    g_pipe.last_wscale = wscale_d / 448.f;
+    if (has_next) {
+        const __nv_fp8_e4m3* wnext_shadow = fp8_shadow_lookup(next_trellis);
+        if (!wnext_shadow) {
+            if (cudaStreamWaitEvent(aux, g_pipe.ev_tmp[3], 0) != cudaSuccess) return (int)cudaErrorUnknown;
+            const float wn = fp8_weight_scale(next_cb);
+            rc = dispatch_unpack_e4m3_k2(next_k2, next_cb, static_cast<const uint32_t*>(next_trellis),
+                                         g_pipe.wq[plane_u], next_k, next_n, 1.f / wn, fp8_transpose, aux);
+            if (rc) {
+                g_pipe.pending = false;
+                return rc;
+            }
+            if (cudaEventRecord(g_pipe.ev_pend[plane_u], aux) != cudaSuccess) return (int)cudaErrorUnknown;
+        }
+        g_pipe.pending = true;
+        g_pipe.pending_shadow = wnext_shadow != nullptr;
+        g_pipe.pending_plane = plane_u;
+        g_pipe.pending_trellis = next_trellis;
+        g_pipe.pending_w = wnext_shadow ? wnext_shadow : g_pipe.wq[plane_u];
+        g_pipe.pending_mode = 0;
+        g_pipe.pending_k = next_k;
+        g_pipe.pending_n = next_n;
+        g_pipe.pending_k2 = next_k2;
+        g_pipe.pending_codebook = next_cb;
+    } else {
+        g_pipe.pending = false;
+    }
+    return 0;
 }
 
 GB_EXPORT int gb_exl3_prefill_pinned_fp8(const void* x, int x_dtype, const void* trellis, const void* suh,
@@ -2639,4 +5024,707 @@ GB_EXPORT int gb_exl3_prefill_pinned_fp8_qrope(const void* x, int x_dtype, const
     return gb_exl3_linear_prefill_fp8_ex(x, x_dtype, nullptr, nullptr, trellis, suh, svh, bias, y, 0, m, k, n, k2, codebook,
                                  scratch, scratch_bytes, gb_stream(stream), true, cos, sin, table_stride, pos0,
                                  pos_step, do_rot, row_pos);
+}
+
+// P-2(c) test hook: N rotations + E4M3 quantizations of one row in one pass (N = 2 or 4). Every output is bit-identical
+// to a separate gb_exl3_rotate_in_quant_e4m3 launch on the same x and suh.
+GB_EXPORT int gb_exl3_rotate_in_quant_e4m3_multi(const void* x, int x_dtype, const void* su0, const void* su1,
+                                                 const void* su2, const void* su3, void* q0, void* q1, void* q2,
+                                                 void* q3, void* r0, void* r1, void* r2, void* r3, int m, int k,
+                                                 int n_out, void* stream) {
+    return launch_rotate_in_quant_e4m3_multi(x, x_dtype, su0, su1, su2, su3, q0, q1, q2, q3, r0, r1, r2, r3, m, k,
+                                             n_out, gb_stream(stream));
+}
+
+// P-2(a) test hook: fused gate/up rotate-out + SwiGLU + down rotate-in + E4M3 quant. Bit-identical to two
+// gb_exl3_rotate_out_c(BF16 -> BF16, sk=1) calls followed by gb_exl3_swiglu_rot_in_quant_e4m3.
+GB_EXPORT int gb_exl3_rot_out_swiglu_rot_in_quant_e4m3(const void* cg, const void* cu, const void* svhg,
+                                                       const void* svhu, const void* biasg, const void* biasu,
+                                                       const void* suhd, const void* rsg, const void* rsu, float wsg,
+                                                       float wsu, void* xq, void* rs_d, int m, int k, void* stream) {
+    return launch_rot_out_swiglu_rot_in_quant_e4m3(cg, cu, svhg, svhu, biasg, biasu, suhd, rsg, rsu, wsg, wsu, xq,
+                                                   rs_d, m, k, gb_stream(stream));
+}
+
+// --- P-2(c) pipeline overlap: rotate+quantize `su` outputs into pipe planes for the pipe's shared input `x`, all in one
+// multi<N> launch, encoded in C++ so the model can target arbitrary planes across two streams.
+static void fp8_pipe_plane_ptrs(int plane, __nv_fp8_e4m3** q, float** rs) {
+    const size_t stride = (size_t)g_pipe.m_pad * (size_t)g_pipe.k_multi;
+    *q = g_pipe.xqm + (size_t)plane * stride;
+    *rs = g_pipe.rsm + (size_t)plane * g_pipe.m;
+}
+
+static cudaEvent_t g_ov_ready = nullptr, g_ov_aux = nullptr;
+static int g_ov_init = 0;
+
+// Main stream: N=1 rotate+quant of `su_main` into plane first_main. Aux stream: N=n_aux rotate+quant of su_a0.. into
+// planes first_aux.., ordered after `x` is ready on main. Returns immediately after enqueuing; the q GEMM then overlaps
+// the aux rotation. Call gb_exl3_prefill_fp8_pipe_rotate_overlap_wait before consuming an aux plane.
+static int fp8_pipe_overlap_begin(const void* x, int x_dtype, const void* su_main, const void* su_a0, const void* su_a1,
+                                  const void* su_a2, int first_main, int first_aux, int n_aux, int m, int k,
+                                  cudaStream_t st, cudaStream_t aux) {
+    if (!g_ov_init) {
+        if (cudaEventCreateWithFlags(&g_ov_ready, cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&g_ov_aux, cudaEventDisableTiming) != cudaSuccess)
+            return (int)cudaErrorUnknown;
+        g_ov_init = 1;
+    }
+    __nv_fp8_e4m3* qa0;
+    __nv_fp8_e4m3* qa1;
+    __nv_fp8_e4m3* qa2;
+    __nv_fp8_e4m3* qa3;
+    __nv_fp8_e4m3* qm;
+    float* ra0;
+    float* ra1;
+    float* ra2;
+    float* ra3;
+    float* rm;
+    fp8_pipe_plane_ptrs(first_main, &qm, &rm);
+    fp8_pipe_plane_ptrs(first_aux + 0, &qa0, &ra0);
+    fp8_pipe_plane_ptrs(first_aux + 1, &qa1, &ra1);
+    fp8_pipe_plane_ptrs(first_aux + 2, &qa2, &ra2);
+    fp8_pipe_plane_ptrs(first_aux + 3, &qa3, &ra3);
+    if (cudaEventRecord(g_ov_ready, st) != cudaSuccess) return (int)cudaErrorUnknown;
+    if (cudaStreamWaitEvent(aux, g_ov_ready, 0) != cudaSuccess) return (int)cudaErrorUnknown;
+    int rc = launch_rotate_in_quant_e4m3_multi(x, x_dtype, su_a0, su_a1, su_a2, nullptr, qa0, qa1, qa2, qa3, ra0, ra1,
+                                               ra2, ra3, m, k, n_aux, aux);
+    if (rc) return rc;
+    if (cudaEventRecord(g_ov_aux, aux) != cudaSuccess) return (int)cudaErrorUnknown;
+    return launch_rotate_in_quant_e4m3_multi(x, x_dtype, su_main, nullptr, nullptr, nullptr, qm, nullptr, nullptr,
+                                             nullptr, rm, nullptr, nullptr, nullptr, m, k, 1, st);
+}
+
+GB_EXPORT int gb_exl3_prefill_fp8_pipe_rotate_overlap(const void* x, int x_dtype, const void* su_main,
+                                                      const void* su_a0, const void* su_a1, const void* su_a2,
+                                                      int first_main, int first_aux, int n_aux, int m, int k,
+                                                      void* main_stream, void* aux_stream) {
+    if (!x || !su_main || !su_a0 || !su_a1 || (n_aux == 3 && !su_a2) || m < 1 || k <= 0 || k % 128 || !g_pipe.xqm ||
+        (n_aux != 2 && n_aux != 3) || first_main + 1 > g_pipe.k_multi || first_aux + n_aux > g_pipe.k_multi)
+        return (int)cudaErrorInvalidValue;
+    if (g_pipe.mode == 1)
+        return fp4_pipe_overlap_begin(x, x_dtype, su_main, su_a0, su_a1, su_a2, first_main, first_aux, n_aux, m, k,
+                                      gb_stream(main_stream), gb_stream(aux_stream));
+    return fp8_pipe_overlap_begin(x, x_dtype, su_main, su_a0, su_a1, su_a2, first_main, first_aux, n_aux, m, k,
+                                  gb_stream(main_stream), gb_stream(aux_stream));
+}
+
+GB_EXPORT int gb_exl3_prefill_fp8_pipe_rotate_overlap_wait(void* main_stream) {
+    if (!g_ov_init) return 0;
+    return cudaStreamWaitEvent(gb_stream(main_stream), g_ov_aux, 0) == cudaSuccess ? 0 : (int)cudaErrorUnknown;
+}
+
+// --- Wave 5B: NVFP4 twins of the FP8 pipe kernels (the FP8 code above/below is untouched) ---------------------------
+static int fp4_pipe_ex_impl(const void* x, int x_dtype, const void* gate, const void* up, const void* trellis,
+                            const void* suh, const void* svh, const void* bias, void* y, int y_dtype, int m, int k,
+                            int n, int k2, int codebook, const void* next_trellis, int next_k, int next_n,
+                            int next_k2, int next_codebook, void* scratch, size_t scratch_bytes, void* main_stream,
+                            void* aux_stream, int pre_idx, int epi) {
+    if (!g_pipe.active || g_pipe.scratch != scratch || g_pipe.m != m || !main_stream || !aux_stream)
+        return (int)cudaErrorInvalidValue;
+    const bool swiglu = gate != nullptr || up != nullptr;
+    if (m < 1 || k <= 0 || n <= 0 || k % 128 || n % 128 || k > g_pipe.k_max || n > g_pipe.n_max || k > kQuantMaxK ||
+        (size_t)k * (size_t)n > g_pipe.plane_bytes || !shape_ok_k2(k, n, k2, codebook) || !dtype_ok(y_dtype) ||
+        (swiglu ? (!gate || !up || !fused_quant_k_ok(k) || x_dtype != BF16) : (!x || !dtype_ok(x_dtype))) ||
+        !trellis || !suh || !svh || !y || pre_idx < -1 || pre_idx > 3 || (epi != 0 && epi != 1) ||
+        (pre_idx >= 0 && (!g_pipe.xqm || g_pipe.k_multi <= 0 || k != g_pipe.k_multi || swiglu)) ||
+        scratch_bytes < gb_exl3_prefill_fp8_pipe_scratch_bytes(m, g_pipe.k_max, g_pipe.n_max, g_pipe.plane_bytes, g_pipe.k_multi))
+        return (int)cudaErrorInvalidValue;
+    const bool has_next = next_trellis != nullptr;
+    if (has_next && (next_k <= 0 || next_n <= 0 || next_k % 128 || next_n % 128 || next_k > g_pipe.k_max ||
+                     next_n > g_pipe.n_max || next_k > kQuantMaxK || (size_t)next_k * (size_t)next_n > g_pipe.plane_bytes ||
+                     !shape_ok_k2(next_k, next_n, next_k2, next_codebook)))
+        return (int)cudaErrorInvalidValue;
+    const cudaStream_t st = gb_stream(main_stream);
+    const cudaStream_t aux = gb_stream(aux_stream);
+    const int mp = g_pipe.m_pad;
+    const bool cur_preloaded = g_pipe.pending && g_pipe.pending_mode == 1 && g_pipe.pending_trellis == trellis && g_pipe.pending_k == k &&
+                               g_pipe.pending_n == n && g_pipe.pending_k2 == k2 && g_pipe.pending_codebook == codebook;
+    if (!cur_preloaded && g_pipe.pending) {
+        if (!g_pipe.pending_shadow && cudaStreamWaitEvent(st, g_pipe.ev_pend[g_pipe.pending_plane], 0) != cudaSuccess)
+            return (int)cudaErrorUnknown;
+        g_pipe.pending = false;
+    }
+    const int cur_plane = cur_preloaded ? g_pipe.pending_plane : 0;
+    const int next_plane = 1 - cur_plane;
+    if (cudaEventRecord(g_pipe.ev_fork, st) != cudaSuccess) return (int)cudaErrorUnknown;
+    if (cudaStreamWaitEvent(aux, g_pipe.ev_fork, 0) != cudaSuccess) return (int)cudaErrorUnknown;
+    const unsigned char* wnext_shadow = has_next ? nvfp4_shadow_lookup(next_trellis) : nullptr;
+    // hybrid: the next projection may belong to the FP8 attention arm; its shadow is resident, so no unpack is needed.
+    const unsigned char* wnext_fp8 = (has_next && g_pipe.mode == 2) ? reinterpret_cast<const unsigned char*>(fp8_shadow_lookup(next_trellis)) : nullptr;
+    const void* wnext = wnext_shadow ? static_cast<const void*>(wnext_shadow) : static_cast<const void*>(wnext_fp8);
+    float ws_next = kFp4WScale;
+    if (has_next && !wnext_shadow && !wnext_fp8) {
+        unsigned char* base = reinterpret_cast<unsigned char*>(g_pipe.wq[next_plane]);
+        int rc = fp4_trellis_wscale(next_k2, next_codebook, static_cast<const uint32_t*>(next_trellis), next_k, next_n,
+                                    &ws_next, aux);
+        if (rc) return rc;
+        g_pipe.wq_wscale[next_plane] = ws_next;
+        rc = dispatch_unpack_nvfp4_k2(next_k2, next_codebook, static_cast<const uint32_t*>(next_trellis), base,
+                                      fp4_weight_scales(base, next_k, next_n), next_k, next_n, ws_next, aux);
+        if (rc) return rc;
+        if (cudaEventRecord(g_pipe.ev_pend[next_plane], aux) != cudaSuccess) return (int)cudaErrorUnknown;
+        wnext = base;
+    }
+    unsigned char* xdata = nullptr;
+    unsigned char* xsc = nullptr;
+    float gx = kFp4XScale;
+    if (pre_idx >= 0) {
+        const int km = g_pipe.k_multi;
+        const size_t stride = fp4_act_plane_bytes(mp, km);
+        Fp4Act ap = fp4_act_plane(reinterpret_cast<unsigned char*>(g_pipe.xqm) + (size_t)pre_idx * stride, mp, km);
+        xdata = ap.data;
+        xsc = ap.scales;
+        gx = g_pipe.pre_gx[pre_idx];
+    } else {
+        Fp4Act ap = fp4_act_plane(reinterpret_cast<unsigned char*>(g_pipe.xq), mp, k);
+        xdata = ap.data;
+        xsc = ap.scales;
+        float gxo = kFp4XScale;
+        int rc = swiglu ? launch_swiglu_rot_in_quant_nvfp4(gate, up, suh, ap.data, ap.scales, ap.lin, m, k, mp, &gxo, st)
+                        : launch_rotate_in_quant_nvfp4(x, x_dtype, suh, ap.data, ap.scales, ap.lin, m, k, mp, &gxo, st);
+        if (rc) {
+            g_pipe.pending = false;
+            return rc;
+        }
+        gx = gxo;
+    }
+    const unsigned char* wcur = nullptr;
+    float ws_cur = kFp4WScale;
+    if (cur_preloaded) {
+        if (!g_pipe.pending_shadow && cudaStreamWaitEvent(st, g_pipe.ev_pend[cur_plane], 0) != cudaSuccess)
+            return (int)cudaErrorUnknown;
+        wcur = g_pipe.pending_w ? reinterpret_cast<const unsigned char*>(g_pipe.pending_w)
+                                : reinterpret_cast<const unsigned char*>(g_pipe.wq[cur_plane]);
+        if (g_pipe.pending_shadow) {
+            if (!nvfp4_wscale_lookup(wcur, &ws_cur)) ws_cur = kFp4WScale;
+        } else {
+            ws_cur = g_pipe.pending_wscale;
+        }
+        g_pipe.pending = false;
+    } else if ((wcur = nvfp4_shadow_lookup(trellis)) == nullptr) {
+        unsigned char* base = reinterpret_cast<unsigned char*>(g_pipe.wq[cur_plane]);
+        int rc = fp4_trellis_wscale(k2, codebook, static_cast<const uint32_t*>(trellis), k, n, &ws_cur, st);
+        if (rc) {
+            g_pipe.pending = false;
+            return rc;
+        }
+        g_pipe.wq_wscale[cur_plane] = ws_cur;
+        rc = dispatch_unpack_nvfp4_k2(k2, codebook, static_cast<const uint32_t*>(trellis), base,
+                                      fp4_weight_scales(base, k, n), k, n, ws_cur, st);
+        if (rc) {
+            g_pipe.pending = false;
+            return rc;
+        }
+        wcur = base;
+    } else {
+        if (!nvfp4_wscale_lookup(wcur, &ws_cur)) ws_cur = kFp4WScale;
+    }
+    int rc = run_nvfp4_gemm(wcur, fp4_weight_scales(const_cast<unsigned char*>(wcur), k, n), xdata, xsc, g_pipe.c0, mp,
+                            k, n, 1.f / (ws_cur * gx), st);
+    if (rc) {
+        g_pipe.pending = false;
+        return rc;
+    }
+    g_pipe.last_c = g_pipe.c0;
+    g_pipe.last_rs = nullptr;
+    g_pipe.last_wscale = 1.f;
+    if (epi == 0) {
+        rc = fp8_epilogue(g_pipe.c0, nullptr, 1.f, svh, bias, y, y_dtype, m, n, 1, false, nullptr, nullptr, 0, 0, 0, 0,
+                          nullptr, st);
+        if (rc) {
+            g_pipe.pending = false;
+            return rc;
+        }
+    }
+    if (has_next) {
+        g_pipe.pending = true;
+        g_pipe.pending_shadow = wnext_shadow != nullptr || wnext_fp8 != nullptr;
+        g_pipe.pending_plane = next_plane;
+        g_pipe.pending_trellis = next_trellis;
+        g_pipe.pending_w = reinterpret_cast<const __nv_fp8_e4m3*>(wnext);
+        g_pipe.pending_wscale = ws_next;
+        g_pipe.pending_mode = (wnext_shadow || !wnext_fp8) ? 1 : 0;
+        g_pipe.pending_k = next_k;
+        g_pipe.pending_n = next_n;
+        g_pipe.pending_k2 = next_k2;
+        g_pipe.pending_codebook = next_codebook;
+    } else {
+        g_pipe.pending = false;
+    }
+    return 0;
+}
+
+static int fp4_pipe_mlp_impl(const void* x, int x_dtype, int m, int k, int n_mid, int n_out, const void* t_gate,
+                             const void* suh_g, const void* svh_g, const void* bias_g, int k2_g, int cb_g,
+                             const void* t_up, const void* suh_u, const void* svh_u, const void* bias_u, int k2_u,
+                             int cb_u, const void* t_down, const void* suh_d, const void* svh_d, const void* bias_d,
+                             int k2_d, int cb_d, void* y_down, int y_dtype, const void* next_trellis, int next_k,
+                             int next_n, int next_k2, int next_cb, void* scratch, size_t scratch_bytes,
+                             void* main_stream, void* aux_stream, int skip_down_epi) {
+    if (!g_pipe.active || g_pipe.scratch != scratch || g_pipe.m != m || !main_stream || !aux_stream || !g_pipe.xqm ||
+        g_pipe.k_multi <= 0 || m < 1 || k <= 0 || k % 128 || n_mid <= 0 || n_mid % 128 || n_out <= 0 || n_out % 128 ||
+        k != g_pipe.k_multi || k > g_pipe.k_max || n_mid > g_pipe.n_max || n_out > g_pipe.n_max || k > kQuantMaxK ||
+        (size_t)k * (size_t)n_mid > g_pipe.plane_bytes || (size_t)n_mid * (size_t)n_out > g_pipe.plane_bytes ||
+        !shape_ok_k2(k, n_mid, k2_g, cb_g) || !shape_ok_k2(k, n_mid, k2_u, cb_u) ||
+        !shape_ok_k2(n_mid, n_out, k2_d, cb_d) || !dtype_ok(x_dtype) || !dtype_ok(y_dtype) || !x || !t_gate ||
+        !suh_g || !svh_g || !t_up || !suh_u || !svh_u || !t_down || !suh_d || !svh_d || !y_down ||
+        (skip_down_epi != 0 && skip_down_epi != 1) ||
+        scratch_bytes < gb_exl3_prefill_fp8_pipe_scratch_bytes(m, g_pipe.k_max, g_pipe.n_max, g_pipe.plane_bytes, g_pipe.k_multi))
+        return (int)cudaErrorInvalidValue;
+    const bool has_next = next_trellis != nullptr;
+    if (has_next && (next_k <= 0 || next_n <= 0 || next_k % 128 || next_n % 128 || next_k > g_pipe.k_max ||
+                     next_n > g_pipe.n_max || next_k > kQuantMaxK || (size_t)next_k * (size_t)next_n > g_pipe.plane_bytes ||
+                     !shape_ok_k2(next_k, next_n, next_k2, next_cb)))
+        return (int)cudaErrorInvalidValue;
+    const cudaStream_t st = gb_stream(main_stream);
+    const cudaStream_t aux = gb_stream(aux_stream);
+    const int mp = g_pipe.m_pad;
+    const bool dyn = fp4_dynamic_scale();
+    const bool gate_pre = g_pipe.pending && g_pipe.pending_mode == 1 && g_pipe.pending_trellis == t_gate && g_pipe.pending_k == k &&
+                          g_pipe.pending_n == n_mid && g_pipe.pending_k2 == k2_g && g_pipe.pending_codebook == cb_g;
+    if (!gate_pre && g_pipe.pending) {
+        if (!g_pipe.pending_shadow && cudaStreamWaitEvent(st, g_pipe.ev_pend[g_pipe.pending_plane], 0) != cudaSuccess)
+            return (int)cudaErrorUnknown;
+        g_pipe.pending = false;
+    }
+    const int plane_g = gate_pre ? g_pipe.pending_plane : 0;
+    const int plane_u = 1 - plane_g;
+    bool gate_aux = false, up_aux = false, down_aux = false;
+    const unsigned char* w_gate = nullptr;
+    float ws_gate = kFp4WScale, ws_up = kFp4WScale, ws_down = kFp4WScale;
+    if (gate_pre) {
+        if (!g_pipe.pending_shadow && cudaStreamWaitEvent(st, g_pipe.ev_pend[plane_g], 0) != cudaSuccess)
+            return (int)cudaErrorUnknown;
+        w_gate = g_pipe.pending_w ? reinterpret_cast<const unsigned char*>(g_pipe.pending_w)
+                                  : reinterpret_cast<const unsigned char*>(g_pipe.wq[plane_g]);
+        if (g_pipe.pending_shadow) {
+            if (!nvfp4_wscale_lookup(w_gate, &ws_gate)) ws_gate = kFp4WScale;
+        } else {
+            ws_gate = g_pipe.pending_wscale;
+        }
+        g_pipe.pending = false;
+    } else {
+        w_gate = nvfp4_shadow_lookup(t_gate);
+        if (w_gate && !nvfp4_wscale_lookup(w_gate, &ws_gate)) ws_gate = kFp4WScale;
+    }
+    const unsigned char* w_up = nvfp4_shadow_lookup(t_up);
+    if (w_up && !nvfp4_wscale_lookup(w_up, &ws_up)) ws_up = kFp4WScale;
+    const unsigned char* w_down = nvfp4_shadow_lookup(t_down);
+    if (w_down && !nvfp4_wscale_lookup(w_down, &ws_down)) ws_down = kFp4WScale;
+    // Hybrid (FP8 self_attn + NVFP4 MLP): when down_proj is kept in the FP8 shadow (the quality-safe hybrid default),
+    // gate/up run the NVFP4 GEMMs and down runs the fused rotate-out + SwiGLU + E4M3 rotate-in + FP8 GEMM.
+    const __nv_fp8_e4m3* w_down8 = w_down ? nullptr : fp8_shadow_lookup(t_down);
+    const bool down_fp8 = w_down8 != nullptr;
+    if (cudaEventRecord(g_pipe.ev_tmp[0], st) != cudaSuccess) return (int)cudaErrorUnknown;
+    if (cudaStreamWaitEvent(aux, g_pipe.ev_tmp[0], 0) != cudaSuccess) return (int)cudaErrorUnknown;
+    if (!w_gate) {
+        unsigned char* base = reinterpret_cast<unsigned char*>(g_pipe.wq[plane_g]);
+        int rc = fp4_trellis_wscale(k2_g, cb_g, static_cast<const uint32_t*>(t_gate), k, n_mid, &ws_gate, aux);
+        if (rc) return rc;
+        g_pipe.wq_wscale[plane_g] = ws_gate;
+        rc = dispatch_unpack_nvfp4_k2(k2_g, cb_g, static_cast<const uint32_t*>(t_gate), base,
+                                      fp4_weight_scales(base, k, n_mid), k, n_mid, ws_gate, aux);
+        if (rc) return rc;
+        if (cudaEventRecord(g_pipe.ev_tmp[1], aux) != cudaSuccess) return (int)cudaErrorUnknown;
+        w_gate = base;
+        gate_aux = true;
+    }
+    if (!w_up) {
+        unsigned char* base = reinterpret_cast<unsigned char*>(g_pipe.wq[plane_u]);
+        int rc = fp4_trellis_wscale(k2_u, cb_u, static_cast<const uint32_t*>(t_up), k, n_mid, &ws_up, aux);
+        if (rc) return rc;
+        g_pipe.wq_wscale[plane_u] = ws_up;
+        rc = dispatch_unpack_nvfp4_k2(k2_u, cb_u, static_cast<const uint32_t*>(t_up), base,
+                                      fp4_weight_scales(base, k, n_mid), k, n_mid, ws_up, aux);
+        if (rc) return rc;
+        if (cudaEventRecord(g_pipe.ev_pend[plane_u], aux) != cudaSuccess) return (int)cudaErrorUnknown;
+        w_up = base;
+        up_aux = true;
+    }
+    const size_t stride = fp4_act_plane_bytes(mp, k);
+    unsigned char* base0 = reinterpret_cast<unsigned char*>(g_pipe.xqm);
+    unsigned char* base1 = base0 + stride;
+    Fp4Act a0 = fp4_act_plane(base0, mp, k);
+    Fp4Act a1 = fp4_act_plane(base1, mp, k);
+    const void* su[4] = {suh_g, suh_u, nullptr, nullptr};
+    void* pk[4] = {a0.data, a1.data, nullptr, nullptr};
+    void* sc[4] = {a0.scales, a1.scales, nullptr, nullptr};
+    void* ln[4] = {a0.lin, a1.lin, nullptr, nullptr};
+    float gx2[2] = {kFp4XScale, kFp4XScale};
+    int rc = dyn ? launch_rotate_in_quant_nvfp4_multi_dev(x, x_dtype, su, pk, sc, ln, m, k, 2, mp, st)
+                 : launch_rotate_in_quant_nvfp4_multi(x, x_dtype, su, pk, sc, ln, m, k, 2, mp, gx2, st);
+    if (rc) {
+        g_pipe.pending = false;
+        return rc;
+    }
+    if (gate_aux && cudaStreamWaitEvent(st, g_pipe.ev_tmp[1], 0) != cudaSuccess) return (int)cudaErrorUnknown;
+    rc = run_nvfp4_gemm(w_gate, fp4_weight_scales(const_cast<unsigned char*>(w_gate), k, n_mid), a0.data, a0.scales,
+                        g_pipe.c0, mp, k, n_mid, dyn ? (1.f / ws_gate) : (1.f / (ws_gate * gx2[0])), st);
+    if (rc) {
+        g_pipe.pending = false;
+        return rc;
+    }
+    if (!w_down && !down_fp8) {
+        if (cudaEventRecord(g_pipe.ev_tmp[2], st) != cudaSuccess) return (int)cudaErrorUnknown;
+        if (cudaStreamWaitEvent(aux, g_pipe.ev_tmp[2], 0) != cudaSuccess) return (int)cudaErrorUnknown;
+        unsigned char* base = reinterpret_cast<unsigned char*>(g_pipe.wq[plane_g]);
+        rc = fp4_trellis_wscale(k2_d, cb_d, static_cast<const uint32_t*>(t_down), n_mid, n_out, &ws_down, aux);
+        if (rc) {
+            g_pipe.pending = false;
+            return rc;
+        }
+        g_pipe.wq_wscale[plane_g] = ws_down;
+        rc = dispatch_unpack_nvfp4_k2(k2_d, cb_d, static_cast<const uint32_t*>(t_down), base,
+                                      fp4_weight_scales(base, n_mid, n_out), n_mid, n_out, ws_down, aux);
+        if (rc) {
+            g_pipe.pending = false;
+            return rc;
+        }
+        if (cudaEventRecord(g_pipe.ev_pend[plane_g], aux) != cudaSuccess) return (int)cudaErrorUnknown;
+        w_down = base;
+        down_aux = true;
+    }
+    if (up_aux && cudaStreamWaitEvent(st, g_pipe.ev_pend[plane_u], 0) != cudaSuccess) return (int)cudaErrorUnknown;
+    rc = run_nvfp4_gemm(w_up, fp4_weight_scales(const_cast<unsigned char*>(w_up), k, n_mid), a1.data, a1.scales,
+                        g_pipe.c1, mp, k, n_mid, dyn ? (1.f / ws_up) : (1.f / (ws_up * gx2[1])), st);
+    if (rc) {
+        g_pipe.pending = false;
+        return rc;
+    }
+    if (cudaEventRecord(g_pipe.ev_tmp[3], st) != cudaSuccess) return (int)cudaErrorUnknown;
+    if (down_fp8) {
+        const int c_bf16_d = fp8_c_bf16() ? 1 : 0;
+        const float wscale_d = fp8_weight_scale(cb_d);
+        __nv_fp8_e4m3* xq_d = reinterpret_cast<__nv_fp8_e4m3*>(g_pipe.xq);
+        float* rs_d = g_pipe.rs;
+        rc = launch_rot_out_swiglu_rot_in_quant_e4m3(g_pipe.c0, g_pipe.c1, svh_g, svh_u, bias_g, bias_u, suh_d, nullptr,
+                                                     nullptr, 1.f, 1.f, xq_d, rs_d, m, n_mid, st,
+                                                     dyn ? fp4_gx_dev() : nullptr);
+        if (rc) {
+            g_pipe.pending = false;
+            return rc;
+        }
+        if (down_aux && cudaStreamWaitEvent(st, g_pipe.ev_pend[plane_g], 0) != cudaSuccess) return (int)cudaErrorUnknown;
+        rc = run_fp8_gemm(w_down8, xq_d, g_pipe.c0, mp, n_mid, n_out, c_bf16_d, st);
+        if (rc) {
+            g_pipe.pending = false;
+            return rc;
+        }
+        if (!skip_down_epi) {
+            rc = fp8_epilogue(g_pipe.c0, rs_d, wscale_d, svh_d, bias_d, y_down, y_dtype, m, n_out, c_bf16_d, false,
+                              nullptr, nullptr, 0, 0, 0, 0, nullptr, st);
+            if (rc) {
+                g_pipe.pending = false;
+                return rc;
+            }
+        }
+        g_pipe.last_c = g_pipe.c0;
+        g_pipe.last_rs = rs_d;
+        g_pipe.last_wscale = wscale_d / 448.f;
+    } else {
+        Fp4Act dap = fp4_act_plane(reinterpret_cast<unsigned char*>(g_pipe.xq), mp, n_mid);
+        float gxd = kFp4XScale;
+        rc = dyn ? launch_rot_out_swiglu_rot_in_quant_nvfp4_dev(g_pipe.c0, g_pipe.c1, svh_g, svh_u, bias_g, bias_u,
+                                                               suh_d, dap.data, dap.scales, dap.lin, m, n_mid, mp,
+                                                               g_pipe.rs, st)
+                 : launch_rot_out_swiglu_rot_in_quant_nvfp4(g_pipe.c0, g_pipe.c1, svh_g, svh_u, bias_g, bias_u,
+                                                            suh_d, dap.data, dap.scales, dap.lin, m, n_mid, mp,
+                                                            &gxd, st);
+        if (rc) {
+            g_pipe.pending = false;
+            return rc;
+        }
+        if (down_aux && cudaStreamWaitEvent(st, g_pipe.ev_pend[plane_g], 0) != cudaSuccess) return (int)cudaErrorUnknown;
+        rc = run_nvfp4_gemm(w_down, fp4_weight_scales(const_cast<unsigned char*>(w_down), n_mid, n_out), dap.data,
+                            dap.scales, g_pipe.c0, mp, n_mid, n_out,
+                            dyn ? (1.f / ws_down) : (1.f / (ws_down * gxd)), st);
+        if (rc) {
+            g_pipe.pending = false;
+            return rc;
+        }
+        if (!skip_down_epi) {
+            rc = dyn ? fp8_epilogue(g_pipe.c0, g_pipe.rs, 448.f, svh_d, bias_d, y_down, y_dtype, m, n_out, 1,
+                                    false, nullptr, nullptr, 0, 0, 0, 0, nullptr, st)
+                     : fp8_epilogue(g_pipe.c0, nullptr, 1.f, svh_d, bias_d, y_down, y_dtype, m, n_out, 1, false,
+                                    nullptr, nullptr, 0, 0, 0, 0, nullptr, st);
+            if (rc) {
+                g_pipe.pending = false;
+                return rc;
+            }
+        }
+        g_pipe.last_c = g_pipe.c0;
+        g_pipe.last_rs = dyn ? g_pipe.rs : nullptr;
+        g_pipe.last_wscale = 1.f;
+    }
+    if (has_next) {
+        const unsigned char* wnext_shadow = nvfp4_shadow_lookup(next_trellis);
+        const unsigned char* wnext_fp8 = (g_pipe.mode == 2) ? reinterpret_cast<const unsigned char*>(fp8_shadow_lookup(next_trellis)) : nullptr;
+        const void* wnext = wnext_shadow ? static_cast<const void*>(wnext_shadow) : static_cast<const void*>(wnext_fp8);
+        float ws_next = kFp4WScale;
+        if (!wnext_shadow && !wnext_fp8) {
+            if (cudaStreamWaitEvent(aux, g_pipe.ev_tmp[3], 0) != cudaSuccess) return (int)cudaErrorUnknown;
+            unsigned char* base = reinterpret_cast<unsigned char*>(g_pipe.wq[plane_u]);
+            rc = fp4_trellis_wscale(next_k2, next_cb, static_cast<const uint32_t*>(next_trellis), next_k, next_n,
+                                    &ws_next, aux);
+            if (rc) {
+                g_pipe.pending = false;
+                return rc;
+            }
+            g_pipe.wq_wscale[plane_u] = ws_next;
+            rc = dispatch_unpack_nvfp4_k2(next_k2, next_cb, static_cast<const uint32_t*>(next_trellis), base,
+                                          fp4_weight_scales(base, next_k, next_n), next_k, next_n, ws_next, aux);
+            if (rc) {
+                g_pipe.pending = false;
+                return rc;
+            }
+            if (cudaEventRecord(g_pipe.ev_pend[plane_u], aux) != cudaSuccess) return (int)cudaErrorUnknown;
+            wnext = base;
+        }
+        g_pipe.pending = true;
+        g_pipe.pending_shadow = wnext_shadow != nullptr || wnext_fp8 != nullptr;
+        g_pipe.pending_plane = plane_u;
+        g_pipe.pending_trellis = next_trellis;
+        g_pipe.pending_w = reinterpret_cast<const __nv_fp8_e4m3*>(wnext);
+        g_pipe.pending_wscale = ws_next;
+        g_pipe.pending_mode = (wnext_shadow || !wnext_fp8) ? 1 : 0;
+        g_pipe.pending_k = next_k;
+        g_pipe.pending_n = next_n;
+        g_pipe.pending_k2 = next_k2;
+        g_pipe.pending_codebook = next_cb;
+    } else {
+        g_pipe.pending = false;
+    }
+    return 0;
+}
+
+static int fp4_pipe_rotate_multi(const void* x, int x_dtype, const void* su0, const void* su1, const void* su2,
+                                 const void* su3, int n_out, cudaStream_t st) {
+    if (!g_pipe.active || !g_pipe.xqm || g_pipe.k_multi <= 0 || g_pipe.k_multi % 128 || (n_out != 2 && n_out != 4) ||
+        !dtype_ok(x_dtype) || !x)
+        return (int)cudaErrorInvalidValue;
+    const int mp = g_pipe.m_pad, km = g_pipe.k_multi;
+    const size_t stride = fp4_act_plane_bytes(mp, km);
+    unsigned char* base = reinterpret_cast<unsigned char*>(g_pipe.xqm);
+    const void* su[4] = {su0, su1, su2, su3};
+    void* pk[4] = {nullptr, nullptr, nullptr, nullptr};
+    void* sc[4] = {nullptr, nullptr, nullptr, nullptr};
+    void* ln[4] = {nullptr, nullptr, nullptr, nullptr};
+    for (int o = 0; o < n_out; ++o) {
+        unsigned char* b = base + (size_t)o * stride;
+        Fp4Act ap = fp4_act_plane(b, mp, km);
+        pk[o] = ap.data;
+        sc[o] = ap.scales;
+        ln[o] = ap.lin;
+    }
+    float gx[4] = {1.f, 1.f, 1.f, 1.f};
+    int rc = launch_rotate_in_quant_nvfp4_multi(x, x_dtype, su, pk, sc, ln, g_pipe.m, km, n_out, mp, gx, st);
+    if (!rc) {
+        for (int o = 0; o < n_out; ++o) g_pipe.pre_gx[o] = gx[o];
+    }
+    return rc;
+}
+
+static int fp4_pipe_overlap_begin(const void* x, int x_dtype, const void* su_main, const void* su_a0,
+                                  const void* su_a1, const void* su_a2, int first_main, int first_aux, int n_aux,
+                                  int m, int k, cudaStream_t st, cudaStream_t aux) {
+    if (!g_pipe.active || !g_pipe.xqm || g_pipe.k_multi <= 0 || g_pipe.k_multi % 128 || (n_aux != 2 && n_aux != 3) ||
+        first_main + 1 > g_pipe.k_multi || first_aux + n_aux > g_pipe.k_multi)
+        return (int)cudaErrorInvalidValue;
+    if (!g_ov_init) {
+        if (cudaEventCreateWithFlags(&g_ov_ready, cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&g_ov_aux, cudaEventDisableTiming) != cudaSuccess)
+            return (int)cudaErrorUnknown;
+        g_ov_init = 1;
+    }
+    const int mp = g_pipe.m_pad, km = g_pipe.k_multi;
+    const size_t stride = fp4_act_plane_bytes(mp, km);
+    unsigned char* base = reinterpret_cast<unsigned char*>(g_pipe.xqm);
+    const void* sua[4] = {su_a0, su_a1, su_a2, nullptr};
+    void* pka[4] = {nullptr, nullptr, nullptr, nullptr};
+    void* sca[4] = {nullptr, nullptr, nullptr, nullptr};
+    void* lna[4] = {nullptr, nullptr, nullptr, nullptr};
+    for (int i = 0; i < n_aux; ++i) {
+        Fp4Act ap = fp4_act_plane(base + (size_t)(first_aux + i) * stride, mp, km);
+        pka[i] = ap.data;
+        sca[i] = ap.scales;
+        lna[i] = ap.lin;
+    }
+    Fp4Act mainp = fp4_act_plane(base + (size_t)first_main * stride, mp, km);
+    if (cudaEventRecord(g_ov_ready, st) != cudaSuccess) return (int)cudaErrorUnknown;
+    if (cudaStreamWaitEvent(aux, g_ov_ready, 0) != cudaSuccess) return (int)cudaErrorUnknown;
+    float gxa[4] = {1.f, 1.f, 1.f, 1.f};
+    int rc = launch_rotate_in_quant_nvfp4_multi(x, x_dtype, sua, pka, sca, lna, m, k, n_aux, mp, gxa, aux);
+    if (rc) return rc;
+    for (int i = 0; i < n_aux; ++i) g_pipe.pre_gx[first_aux + i] = gxa[i];
+    if (cudaEventRecord(g_ov_aux, aux) != cudaSuccess) return (int)cudaErrorUnknown;
+    const void* summ[4] = {su_main, nullptr, nullptr, nullptr};
+    void* pkm[4] = {mainp.data, nullptr, nullptr, nullptr};
+    void* scm[4] = {mainp.scales, nullptr, nullptr, nullptr};
+    void* lnm[4] = {mainp.lin, nullptr, nullptr, nullptr};
+    float gxm = 1.f;
+    int rm = launch_rotate_in_quant_nvfp4_multi(x, x_dtype, summ, pkm, scm, lnm, m, k, 1, mp, &gxm, st);
+    if (!rm) g_pipe.pre_gx[first_main] = gxm;
+    return rm;
+}
+
+// P-4: boot-time pre-warm of the FP8 shape cache for canonical prefill shapes (`kn` = n_shapes (k, n) pairs; the
+// m_pad ladder is 512, 1024, 2048, 2304, 4608). Runs outside any capture; populates the process-wide cache.
+GB_EXPORT int gb_exl3_prefill_fp8_prewarm(const int* kn, int n_shapes, void* stream) {
+    return fp8_prewarm_impl(kn, n_shapes, gb_stream(stream));
+}
+
+// P-6: unpack one trunk projection's trellis straight into its resident FP8 shadow plane (same kernel, layout and
+// weight scale the streaming pipe uses) and register it by trellis pointer.
+GB_EXPORT int gb_exl3_prefill_fp8_shadow_build(const void* trellis, int k, int n, int k2, int codebook, void* dst,
+                                               void* stream) {
+    if (!trellis || !dst || k <= 0 || n <= 0 || k % 128 || n % 128 || !shape_ok_k2(k, n, k2, codebook) ||
+        k > kQuantMaxK)
+        return (int)cudaErrorInvalidValue;
+    if (!fp8_probe_mode()) return (int)cudaErrorNotSupported;
+    const int transpose = fp8_mode_is_tn(fp8_probe_mode()) ? 1 : 0;
+    const float wscale = fp8_weight_scale(codebook);
+    int rc = dispatch_unpack_e4m3_k2(k2, codebook, static_cast<const uint32_t*>(trellis),
+                                     static_cast<__nv_fp8_e4m3*>(dst), k, n, 1.f / wscale, transpose, gb_stream(stream));
+    if (rc) return rc;
+    std::lock_guard<std::mutex> lk(g_shadow_mu);
+    for (auto& e : g_shadow_planes)
+        if (e.trellis == trellis) {
+            e.w = static_cast<__nv_fp8_e4m3*>(dst);
+            return 0;
+        }
+    g_shadow_planes.push_back({trellis, static_cast<__nv_fp8_e4m3*>(dst)});
+    return 0;
+}
+
+GB_EXPORT int gb_exl3_prefill_fp8_shadow_clear() {
+    std::lock_guard<std::mutex> lk(g_shadow_mu);
+    g_shadow_planes.clear();
+    return 0;
+}
+
+// ====================================================================================================================
+// Wave 5B — NVFP4 exports (resident shadow, probe/prewarm, single-linear test entry, quantizer hooks)
+// ====================================================================================================================
+GB_EXPORT int gb_exl3_prefill_set_nvfp4(int on) {
+    g_prefill_mode.store(on ? 1 : 0, std::memory_order_release);
+    return 0;
+}
+
+GB_EXPORT int gb_exl3_prefill_set_mode(int mode) {
+    if (mode < 0 || mode > 2) return (int)cudaErrorInvalidValue;
+    g_prefill_mode.store(mode, std::memory_order_release);
+    return 0;
+}
+
+GB_EXPORT int gb_exl3_prefill_nvfp4_ok() { return nvfp4_probe_ok() ? 1 : 0; }
+
+GB_EXPORT int gb_exl3_prefill_nvfp4_prewarm(const int* kn, int n_shapes, void* stream) {
+    return fp4_prewarm_impl(kn, n_shapes, gb_stream(stream));
+}
+
+GB_EXPORT int gb_exl3_prefill_nvfp4_shadow_build(const void* trellis, int k, int n, int k2, int codebook, void* dst,
+                                                 void* stream) {
+    if (!trellis || !dst || k <= 0 || n <= 0 || k % 128 || n % 128 || !shape_ok_k2(k, n, k2, codebook) ||
+        k > kQuantMaxK)
+        return (int)cudaErrorInvalidValue;
+    unsigned char* w = static_cast<unsigned char*>(dst);
+    unsigned char* s = fp4_weight_scales(w, k, n);
+    float wscale = kFp4WScale;
+    const cudaStream_t st = gb_stream(stream);
+    int rc = fp4_trellis_wscale(k2, codebook, static_cast<const uint32_t*>(trellis), k, n, &wscale, st);
+    if (rc) return rc;
+    rc = dispatch_unpack_nvfp4_k2(k2, codebook, static_cast<const uint32_t*>(trellis), w, s, k, n, wscale, st);
+    if (rc) return rc;
+    std::lock_guard<std::mutex> lk(g_shadow4_mu);
+    for (auto& e : g_shadow4_planes)
+        if (e.trellis == trellis) {
+            e.w = w;
+            e.wscale = wscale;
+            return 0;
+        }
+    g_shadow4_planes.push_back({trellis, w, wscale});
+    return 0;
+}
+
+GB_EXPORT int gb_exl3_prefill_nvfp4_shadow_clear() {
+    std::lock_guard<std::mutex> lk(g_shadow4_mu);
+    g_shadow4_planes.clear();
+    return 0;
+}
+
+GB_EXPORT size_t gb_exl3_prefill_nvfp4_scratch_bytes(int m, int k, int n) {
+    if (m < 1 || k <= 0 || n <= 0 || k % 128 || n % 128) return 0;
+    return fp4_single_scratch_bytes(m, k, n);
+}
+
+// Single-linear NVFP4 prefill (test / non-pipe path): rotate_in -> E2M1+UE4M3 quant -> unpack (or shadow) ->
+// cublasLt NVFP4 GEMM -> rotate_out with no dequant scale. Same arithmetic the pipe uses.
+GB_EXPORT int gb_exl3_prefill_pinned_nvfp4(const void* x, int x_dtype, const void* trellis, const void* suh,
+                                           const void* svh, const void* bias, void* y, int y_dtype, int m, int k, int n,
+                                           int k2, int codebook, void* scratch, size_t scratch_bytes, void* stream) {
+    if (m < 1 || k <= 0 || n <= 0 || k % 128 || n % 128 || !shape_ok_k2(k, n, k2, codebook) || !dtype_ok(x_dtype) ||
+        !dtype_ok(y_dtype) || k > kQuantMaxK || !x || !trellis || !suh || !svh || !y || !scratch ||
+        scratch_bytes < fp4_single_scratch_bytes(m, k, n))
+        return (int)cudaErrorInvalidValue;
+    if (!nvfp4_probe_ok()) return (int)cudaErrorNotSupported;
+    const int mp = fp4_m_pad(m);
+    const cudaStream_t st = gb_stream(stream);
+    const Fp4SinglePlanes p = fp4_single_planes(scratch, m, k, n);
+    Fp4Act ap = fp4_act_plane(p.xq, mp, k);
+    float gx = kFp4XScale;
+    int rc = launch_rotate_in_quant_nvfp4(x, x_dtype, suh, ap.data, ap.scales, ap.lin, m, k, mp, &gx, st);
+    if (rc) return rc;
+    const unsigned char* w = nvfp4_shadow_lookup(trellis);
+    float ws = kFp4WScale;
+    if (w) {
+        if (!nvfp4_wscale_lookup(w, &ws)) ws = kFp4WScale;
+    } else {
+        rc = fp4_trellis_wscale(k2, codebook, static_cast<const uint32_t*>(trellis), k, n, &ws, st);
+        if (rc) return rc;
+        rc = dispatch_unpack_nvfp4_k2(k2, codebook, static_cast<const uint32_t*>(trellis), p.wq,
+                                      fp4_weight_scales(p.wq, k, n), k, n, ws, st);
+        if (rc) return rc;
+        w = p.wq;
+    }
+    rc = run_nvfp4_gemm(w, fp4_weight_scales(const_cast<unsigned char*>(w), k, n), ap.data, ap.scales, p.c, mp, k, n,
+                        1.f / (ws * gx), st);
+    if (rc) return rc;
+    return fp8_epilogue(p.c, nullptr, 1.f, svh, bias, y, y_dtype, m, n, 1, false, nullptr, nullptr, 0, 0, 0, 0, nullptr,
+                        st);
+}
+
+// Test hooks for the fused NVFP4 input quantizers (packed row stride K/2, swizzled scales for an R-row matrix).
+GB_EXPORT int gb_exl3_rotate_in_quant_nvfp4(const void* x, int x_dtype, const void* suh, void* packed, void* scales,
+                                            void* lin, int m, int k, void* stream) {
+    if (m < 1 || k <= 0 || k % 128 || !fused_quant_k_ok(k) || !dtype_ok(x_dtype) || !x || !suh || !packed || !scales || !lin)
+        return (int)cudaErrorInvalidValue;
+    float gx = kFp4XScale;
+    return launch_rotate_in_quant_nvfp4(x, x_dtype, suh, packed, scales, lin, m, k, fp4_m_pad(m), &gx, gb_stream(stream));
+}
+
+GB_EXPORT int gb_exl3_rotate_in_quant_nvfp4_multi(const void* x, int x_dtype, const void* su0, const void* su1,
+                                                  const void* su2, const void* su3, void* p0, void* p1, void* p2,
+                                                  void* p3, void* s0, void* s1, void* s2, void* s3, void* l0, void* l1,
+                                                  void* l2, void* l3, int m, int k, int n_out, void* stream) {
+    const void* su[4] = {su0, su1, su2, su3};
+    void* pk[4] = {p0, p1, p2, p3};
+    void* sc[4] = {s0, s1, s2, s3};
+    void* lin[4] = {l0, l1, l2, l3};
+    float gx[4] = {1.f, 1.f, 1.f, 1.f};
+    return launch_rotate_in_quant_nvfp4_multi(x, x_dtype, su, pk, sc, lin, m, k, n_out, fp4_m_pad(m), gx, gb_stream(stream));
+}
+
+GB_EXPORT int gb_exl3_swiglu_rot_in_quant_nvfp4(const void* gate, const void* up, const void* suh, void* packed,
+                                                void* scales, void* lin, int m, int k, void* stream) {
+    float gx = kFp4XScale;
+    return launch_swiglu_rot_in_quant_nvfp4(gate, up, suh, packed, scales, lin, m, k, fp4_m_pad(m), &gx, gb_stream(stream));
+}
+
+GB_EXPORT int gb_exl3_rot_out_swiglu_rot_in_quant_nvfp4(const void* cg, const void* cu, const void* svhg,
+                                                        const void* svhu, const void* biasg, const void* biasu,
+                                                        const void* suhd, void* packed, void* scales, void* lin, int m,
+                                                        int k, void* stream) {
+    float gx = kFp4XScale;
+    return launch_rot_out_swiglu_rot_in_quant_nvfp4(cg, cu, svhg, svhu, biasg, biasu, suhd, packed, scales, lin, m, k,
+                                                    fp4_m_pad(m), &gx, gb_stream(stream));
 }

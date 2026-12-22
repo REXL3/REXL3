@@ -334,7 +334,7 @@ packs `vcruz305/Muse-Glimmer-1.5-30B-SAGE-REXL3-4.38bpw` (`4.38 bpw` EXL3 target
   - **JSON (`320 tok`):** `62.55 tok/s` e2e (`5.60 tok/r`).
   - **ToolCall (`tools` schema, `260 tok`):** `88.65 tok/s` e2e including a `774`-tok prefill (**`11.26 tok/r`, `132.1 tok/s`
     pure decode**).
-- **Wave-3 measured GB10 speculative decode (`METAMUSIL-1.5` `4.38 bpw` + `DFlash-2` `4.00 bpw`, `q4` KV, `262K` context,
+- **Wave-3 measured GB10 speculative decode (`4.38 bpw` EXL3 target + `DFlash-2` `4.00 bpw`, `q4` KV, `262K` context,
   `pdl_mask=7`):**
   - **Single-stream short decode (`t=0`, bit-exact greedy parity):** **`82.28-83.52 ms/round`** (down **`-0.93%` to
     `-1.31%`** vs `83.05-84.51 ms/r`): B+tree **`41.51 tok/s`**, Math **`66.64 tok/s`**, Python **`35.57 tok/s`**,
@@ -384,7 +384,7 @@ full **`262,144`-token Q4 global KV + DFlash-2 (`4.00 bpw`) + Q4 Tensor-Core dra
   explicit-plan `sk == 1` and `sk > 1`, and `batch_workspace_bytes` covering `z` partials at `sk == 1`) — and
   `--test muse_glimmer_exact` (**13/13 passed**).
 - **Sustained sampled speculative decode & quality (SixCat `v0.9.0` `challenge-v2`, 64K thinking budget, `temperature=1.0`,
-  `top_p=0.95`, `top_k=64`, `seed=1`, `vcruz305/METAMUSIL-1.5-SAGE-REXL3-4.38bpw` + `vcruz305/Muse-Glimmer-1.5-30B-DFlash2-SAGE-REXL3-4.00bpw`):**
+  `top_p=0.95`, `top_k=64`, `seed=1`, `vcruz305/Muse-Glimmer-1.5-30B-SAGE-REXL3-4.38bpw` + `vcruz305/Muse-Glimmer-1.5-30B-DFlash2-SAGE-REXL3-4.00bpw`):**
   - **`120 / 120` scored (`0` errors, `0` engine step errors)** across **`520,930`** completion tokens (`55.1 min` wall time):
     **`80.83%`** overall (Knowledge `60`, Math `95`, Truth `50`, Instruct `100`, Code `95`, Tools `85`).
   - **Engine decode throughput (sampled `temp=1.0`, `127,811` speculative rounds, `521,877` generated tokens):**

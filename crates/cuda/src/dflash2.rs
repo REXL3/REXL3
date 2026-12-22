@@ -268,6 +268,21 @@ mod gpu {
                 edge: *mut c_void,
                 stream: *mut c_void,
             ) -> i32;
+            pub fn gb_dflash_selector_walk_edges(
+                anchor: *const c_void,
+                topk_ids: *const c_void,
+                topk_vals: *const c_void,
+                edge: *const c_void,
+                n_seq: i32,
+                k: i32,
+                sampling: *const c_void,
+                row_off: *const c_void,
+                cap: f32,
+                out_tokens: *mut c_void,
+                conf: *mut c_void,
+                margin: *mut c_void,
+                stream: *mut c_void,
+            ) -> i32;
             pub fn gb_dflash_remap_ids(
                 ids: *mut c_void,
                 count: i32,
@@ -833,6 +848,69 @@ mod gpu {
                 rank as i32,
                 row_off.ptr(),
                 edge.ptr(),
+                stream.raw(),
+            )
+        };
+        CudaError::check(rc)
+    }
+
+    /// The selector chain walk over a lattice [`selector_edges`] produced: bit-for-bit the tokens, conf and margin of
+    /// [`selector_walk_ragged_cap`] on the same inputs (the edge kernel runs the walk's own arithmetic), without the walk
+    /// reading either codebook. `edge` is f32 `[total_rows, k, k]` in the edge layout; every other argument is the walk's.
+    #[allow(clippy::too_many_arguments)]
+    pub fn selector_walk_edges(
+        anchor: &DevBuf,
+        topk_ids: &DevBuf,
+        topk_vals: &DevBuf,
+        edge: &DevBuf,
+        n_seq: usize,
+        total_rows: usize,
+        k: usize,
+        out_tokens: &mut DevBuf,
+        sampling: Option<&DevBuf>,
+        row_off: &DevBuf,
+        cap: f32,
+        conf: Option<&mut DevBuf>,
+        margin: Option<&mut DevBuf>,
+        stream: &Stream,
+    ) -> Result<(), CudaError> {
+        if let Some(sm) = sampling {
+            need(sm, n_seq * core::mem::size_of::<WalkSampling>(), "walk sampling");
+        }
+        need(anchor, n_seq * 4, "walk edges anchor");
+        need(row_off, (n_seq + 1) * 4, "walk edges row offsets");
+        need(topk_ids, total_rows * k * 4, "walk edges ids");
+        need(topk_vals, total_rows * k * 4, "walk edges vals");
+        need(edge, total_rows * k * k * 4, "walk edges edge");
+        need(out_tokens, total_rows * 4, "walk edges out");
+        let cp = match conf {
+            Some(c) => {
+                need(c, total_rows * 4, "walk edges conf");
+                c.ptr()
+            }
+            None => core::ptr::null_mut(),
+        };
+        let mp = match margin {
+            Some(m) => {
+                need(m, total_rows * 4, "walk edges margin");
+                m.ptr()
+            }
+            None => core::ptr::null_mut(),
+        };
+        let rc = unsafe {
+            ffi::gb_dflash_selector_walk_edges(
+                anchor.ptr(),
+                topk_ids.ptr(),
+                topk_vals.ptr(),
+                edge.ptr(),
+                n_seq as i32,
+                k as i32,
+                sampling.map_or(core::ptr::null(), |b| b.ptr() as *const _),
+                row_off.ptr(),
+                cap,
+                out_tokens.ptr(),
+                cp,
+                mp,
                 stream.raw(),
             )
         };
@@ -2423,6 +2501,116 @@ mod tests {
                     edge[(g * k + 1) * k..(g * k + k) * k].iter().all(|&e| e == 0.0),
                     "seq {s}: first-row parents past the anchor"
                 );
+            }
+        }
+
+        /// The lattice walk (`selector_walk_edges` over `selector_edges`) reproduces the codebook walk bit for bit:
+        /// greedy and keyed draws (top_p / min_p), softcapped and not, ragged rows, k = 64.
+        #[test]
+        fn walk_edges_match_the_ragged_walk_bit_for_bit() {
+            let Some(st) = dev() else { return };
+            let (v, rank, k) = (4000usize, 256usize, 64usize);
+            let mut rng = Rng(9191);
+            let cb = |rng: &mut Rng| -> Vec<u16> { rng.vec(v * rank, -1.0, 1.0).iter().map(|&x| f64_to_f16(x as f64)).collect() };
+            let (dpred, dsucc) = (DevBuf::from_slice(&cb(&mut rng)).unwrap(), DevBuf::from_slice(&cb(&mut rng)).unwrap());
+            let rows_of = [7usize, 3, 5, 2];
+            let n_seq = rows_of.len();
+            let mut off = vec![0i32];
+            for &r in &rows_of {
+                off.push(off.last().unwrap() + r as i32);
+            }
+            let total = off[n_seq] as usize;
+            let (mut ids, mut vals) = (Vec::new(), Vec::new());
+            for _ in 0..total {
+                let mut row: Vec<i32> = Vec::new();
+                while row.len() < k {
+                    let c = (rng.next_u64() % v as u64) as i32;
+                    if !row.contains(&c) {
+                        row.push(c);
+                    }
+                }
+                let mut u: Vec<f32> = rng.vec(k, 0.0, 6.0);
+                u.sort_by(|a, b| b.partial_cmp(a).unwrap());
+                ids.extend(row);
+                vals.extend(u);
+            }
+            let gate: Vec<u16> = rng.vec(total * rank, -1.0, 1.0).iter().map(|&g| f32_to_bf16(g)).collect();
+            let anchors: Vec<i32> = (0..n_seq).map(|s| (s * 31 + 7) as i32).collect();
+            let rec: Vec<WalkSampling> = (0..n_seq)
+                .map(|s| WalkSampling {
+                    seed: 77 + s as u64,
+                    first_position: 40 + 9 * s as u64,
+                    temperature: [0.0, 1.0, 0.7, 0.0][s],
+                    top_p: [1.0, 0.9, 0.9, 1.0][s],
+                    min_p: [0.0, 0.0, 0.05, 0.0][s],
+                    keyed: [true, true, true, false][s] as u32, // keyed T=0, keyed T>0 with top_p/min_p, and greedy
+                    pad: 0,
+                })
+                .collect();
+            let (da, di, dv, dg, dr, doff) = (
+                DevBuf::from_slice(&anchors).unwrap(),
+                DevBuf::from_slice(&ids).unwrap(),
+                DevBuf::from_slice(&vals).unwrap(),
+                DevBuf::from_slice(&gate).unwrap(),
+                DevBuf::from_slice(&rec).unwrap(),
+                DevBuf::from_slice(&off).unwrap(),
+            );
+            let mut edge = DevBuf::zeroed(total * k * k * 4).unwrap();
+            selector_edges(&da, &di, &dg, GateDtype::Bf16, &dpred, &dsucc, n_seq, total, k, rank, &doff, &mut edge, &st).unwrap();
+            for cap in [0.0f32, 15.0] {
+                let mut out_a = DevBuf::zeroed(total * 4).unwrap();
+                let mut conf_a = DevBuf::zeroed(total * 4).unwrap();
+                let mut margin_a = DevBuf::zeroed(total * 4).unwrap();
+                selector_walk_ragged_cap(
+                    &da,
+                    &di,
+                    &dv,
+                    &dg,
+                    GateDtype::Bf16,
+                    &dpred,
+                    &dsucc,
+                    n_seq,
+                    total,
+                    k,
+                    rank,
+                    &mut out_a,
+                    Some(&dr),
+                    &doff,
+                    cap,
+                    Some(&mut conf_a),
+                    Some(&mut margin_a),
+                    &st,
+                )
+                .unwrap();
+                let mut out_b = DevBuf::zeroed(total * 4).unwrap();
+                let mut conf_b = DevBuf::zeroed(total * 4).unwrap();
+                let mut margin_b = DevBuf::zeroed(total * 4).unwrap();
+                selector_walk_edges(
+                    &da,
+                    &di,
+                    &dv,
+                    &edge,
+                    n_seq,
+                    total,
+                    k,
+                    &mut out_b,
+                    Some(&dr),
+                    &doff,
+                    cap,
+                    Some(&mut conf_b),
+                    Some(&mut margin_b),
+                    &st,
+                )
+                .unwrap();
+                st.sync().unwrap();
+                let (ta, tb): (Vec<i32>, Vec<i32>) = (out_a.to_vec().unwrap(), out_b.to_vec().unwrap());
+                let (ca, cbb): (Vec<f32>, Vec<f32>) = (conf_a.to_vec().unwrap(), conf_b.to_vec().unwrap());
+                let (ma, mb): (Vec<f32>, Vec<f32>) = (margin_a.to_vec().unwrap(), margin_b.to_vec().unwrap());
+                assert_eq!(ta, tb, "cap={cap}: tokens");
+                for i in 0..total {
+                    assert_eq!(ca[i].to_bits(), cbb[i].to_bits(), "cap={cap} conf at {i}");
+                    assert_eq!(ma[i].to_bits(), mb[i].to_bits(), "cap={cap} margin at {i}");
+                }
             }
         }
 

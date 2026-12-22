@@ -434,6 +434,7 @@ __device__ __forceinline__ float gate_at(const void* g, bool f32, size_t i) {
 }
 
 using gb_keyed::keyed_choose;  // csrc/keyed.cuh: the target sampler's keyed draw, shared with the GLM NextN head
+using gb_keyed::keyed_uniform;
 
 struct WalkSampling {
     unsigned long long seed;
@@ -500,6 +501,151 @@ __global__ void __launch_bounds__(WT)
             out[(size_t)(base + i)] = s_pred;
             if (conf) conf[(size_t)(base + i)] = bs;
             if (margin) margin[(size_t)(base + i)] = mg;
+        }
+        __syncthreads();
+    }
+}
+
+// The same chain walk over the precomputed lattice (`gb_dflash_selector_edges`): the edge kernel runs the walk's own
+// A*gate product, fmaf lane loop and butterfly, so `vals[row][c] + edge[row][p][c]` is bit-for-bit the walk's score of
+// candidate c when the previous pick is p (p = 0: the anchor). The walk then reads no codebook at all, and the keyed
+// draw (`keyed_choose`) is spread over the block instead of running on one thread: a rank sort, the top_p/min_p
+// partition and the Gumbel noise all run 64-wide in shared memory (the same double arithmetic, the same summation and
+// argmax orders, so every token, score and margin is bit-for-bit the codebook walk's).
+__device__ __forceinline__ bool keyed_before(float sj, int idj, int j, float si, int idi, int i) {
+    if (sj > si) return true;
+    if (sj == si && idj < idi) return true;
+    const bool nj = sj != sj, ni = si != si;
+    if (ni && !nj) return true;
+    if (nj && ni && j < i) return true;  // stable among equal NaNs, as the insertion sort is
+    return false;
+}
+
+__global__ void __launch_bounds__(64)
+    walk_edges_kernel(const int* __restrict__ anchor, const int* __restrict__ ids, const float* __restrict__ vals,
+                      const float* __restrict__ edge, int* __restrict__ out, float* conf, float* margin, int k,
+                      const WalkSampling* __restrict__ ws, const int* __restrict__ row_off, float cap) {
+    __shared__ float s_scores[64];
+    __shared__ int s_ids[64], s_ord[64], s_pick, s_keep;
+    __shared__ double s_sc[64], s_pr[64], s_z[64];
+    const int b = blockIdx.x, t = threadIdx.x;
+    const int base = row_off[b], nrows = row_off[b + 1] - base;
+    if (t == 0) s_pick = 0;  // the first row's parent is the anchor (edge parent 0)
+    __syncthreads();
+    for (int i = 0; i < nrows; ++i) {
+        const int row = base + i;
+        const int p = s_pick;
+        if (t < k) {
+            const float s = vals[(size_t)row * k + t] + edge[((size_t)row * k + p) * k + t];
+            s_scores[t] = cap > 0.f ? cap * tanhf(s / cap) : s;
+            s_ids[t] = ids[(size_t)row * k + t];
+        }
+        __syncthreads();
+        const bool keyed = ws != nullptr && ws[b].keyed != 0;
+        if (!keyed) {
+            if (t == 0) {
+                int best = 0;
+                float bs = s_scores[0], mg = 30.f;
+                for (int c = 1; c < k; ++c)
+                    if (s_scores[c] > bs) {
+                        bs = s_scores[c];
+                        best = c;
+                    }
+                if (margin) {
+                    float second = -INFINITY;
+                    for (int c = 0; c < k; ++c)
+                        if (c != best && s_scores[c] > second) second = s_scores[c];
+                    mg = k > 1 ? fminf(bs - second, 30.f) : 30.f;
+                }
+                s_pick = best;
+                out[row] = s_ids[best];
+                if (conf) conf[row] = bs;
+                if (margin) margin[row] = mg;
+            }
+            __syncthreads();
+            continue;
+        }
+        // keyed draw: order by (score desc, id asc, NaN last) = the insertion sort's comparator, as a rank sort
+        if (t < k) {
+            const float si = s_scores[t];
+            const int idi = s_ids[t];
+            int rk = 0;
+            for (int j = 0; j < k; ++j) {
+                if (j == t) continue;
+                if (keyed_before(s_scores[j], s_ids[j], j, si, idi, t)) ++rk;
+            }
+            s_ord[rk] = t;
+        }
+        __syncthreads();
+        const double temp = ws[b].temperature > 1e-6 ? ws[b].temperature : 1e-6;
+        if (t < k) s_sc[t] = (double)s_scores[s_ord[t]] / temp;
+        __syncthreads();
+        // the top_p weights: one exp a thread (the same double exp(sc[j] - max(sc)) the single-threaded draw computes)
+        const bool use_top_p = ws[b].top_p > 0.0 && ws[b].top_p < 1.0;
+        if (t < k && use_top_p && ws[b].temperature != 0.0) s_pr[t] = exp(s_sc[t] - s_sc[0]);
+        __syncthreads();
+        if (t == 0) {
+            if (ws[b].temperature == 0.0) {
+                s_keep = 0;  // raw score order, no noise
+            } else {
+                int keep = k;
+                if (use_top_p) {
+                    const double total = gb_keyed::pairwise_small(s_pr, k);
+                    double c = 0.0;
+                    int below = 0;
+                    for (int j = 0; j < k; ++j) {
+                        c += s_pr[j] / total;
+                        if (c < ws[b].top_p) ++below;
+                    }
+                    keep = below + 1 < k ? below + 1 : k;
+                }
+                if (ws[b].min_p > 0.0) {
+                    const double floor_v = s_sc[0] + log(ws[b].min_p);
+                    int n = 0;
+                    for (int j = 0; j < keep; ++j)
+                        if (s_sc[j] >= floor_v) ++n;
+                    keep = n > 1 ? n : 1;
+                }
+                s_keep = keep;
+            }
+        }
+        __syncthreads();
+        if (s_keep == 0) {
+            if (t == 0) {
+                const int best = s_ord[0];
+                s_pick = best;
+                out[row] = s_ids[best];
+                if (conf) conf[row] = s_scores[best];
+                if (margin) margin[row] = k > 1 ? fminf(s_scores[s_ord[0]] - s_scores[s_ord[1]], 30.f) : 30.f;
+            }
+            __syncthreads();
+            continue;
+        }
+        if (t < s_keep) {
+            const double u = keyed_uniform(ws[b].seed, ws[b].first_position + i, (unsigned long long)s_ids[s_ord[t]]);
+            s_z[t] = s_sc[t] + (-log(-log(u)));
+        }
+        __syncthreads();
+        if (t == 0) {
+            const int keep = s_keep;
+            int best = 0;
+            double best_score = -INFINITY, second_score = -INFINITY;
+            for (int j = 0; j < keep; ++j) {
+                const double score = s_z[j];
+                if (score > best_score) {
+                    second_score = best_score;
+                    best_score = score;
+                    best = j;
+                } else if (score > second_score) {
+                    second_score = score;
+                }
+            }
+            const int pick = s_ord[best];
+            const float mg = keep > 1 ? (float)fmin(best_score - second_score, 30.0) : 30.f;
+            s_pick = pick;
+            out[row] = s_ids[pick];
+            if (conf) conf[row] = s_scores[pick];
+            if (margin) margin[row] = mg;
         }
         __syncthreads();
     }
@@ -1010,6 +1156,19 @@ GB_EXPORT int gb_dflash_selector_edges(const void* anchor, const void* topk_ids,
     edge_kernel<<<dim3(total_rows, k), WT, smem, gb_stream(stream)>>>((const int*)anchor, (const int*)topk_ids, gate, gate_is_f32,
                                                                     (const __half*)pred_codebook, (const __half*)succ_codebook, n_seq, k, rank,
                                                                     (const int*)row_off, (float*)edge);
+    return GB_CHECK_LAUNCH();
+}
+
+// The chain walk over a lattice `gb_dflash_selector_edges` filled (f32 [total_rows, k, k], the ragged walk's row_off):
+// same tokens, conf and margin as gb_dflash_selector_walk_ragged_capped, bit for bit, without reading either codebook.
+GB_EXPORT int gb_dflash_selector_walk_edges(const void* anchor, const void* topk_ids, const void* topk_vals, const void* edge,
+                                            int n_seq, int k, const void* sampling, const void* row_off, float cap,
+                                            void* out_tokens, void* conf, void* margin, void* stream) {
+    if (n_seq <= 0) return 0;
+    if (k < 1 || k > 64 || !row_off || !topk_ids || !topk_vals || !edge || !out_tokens) return (int)cudaErrorInvalidValue;
+    walk_edges_kernel<<<n_seq, 64, 0, gb_stream(stream)>>>((const int*)anchor, (const int*)topk_ids, (const float*)topk_vals,
+                                                           (const float*)edge, (int*)out_tokens, (float*)conf, (float*)margin, k,
+                                                           (const WalkSampling*)sampling, (const int*)row_off, cap);
     return GB_CHECK_LAUNCH();
 }
 

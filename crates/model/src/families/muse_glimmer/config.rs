@@ -15,8 +15,8 @@
 //! `MuseGlimmerForCausalLM` pack may carry them at the top level and either model type is accepted.
 //!
 //! Note on `sliding_window`: the upstream checkpoint's `config.json` and reference spec declare `2048`, and that is the
-//! runtime window this family serves ([`SLIDING_WINDOW`]): the SWA ring (`alloc::SWA_RING_PAGES = 9`) holds 2,304 tokens =
-//! the 2,048-token window plus one 256-row attention slice (`alloc::ATTN_SLICE_ROWS`) with a 128-row rollback margin left
+//! runtime window this family serves ([`SLIDING_WINDOW`]): the SWA ring (`alloc::SWA_RING_PAGES = 12`) holds 3,072 tokens =
+//! the 2,048-token window plus one 1,024-row attention slice (`alloc::SWA_SLICE_ROWS`) with the slice-width margin
 //! over. The parsed value is kept in [`MuseGlimmerConfig::sliding_window`] and must be exactly 2,048.
 
 use serde_json::Value;

@@ -1,14 +1,14 @@
 //! `gb_engine::Backend` adapter for [`super::model::MuseGlimmerModel`]: speculation, the prefix cache and the score readout.
 //!
 //! * **Speculative rounds.** Muse-Glimmer is pure attention: the 13 global NoPE layers own paged KV and the 39 sliding-window
-//!   layers own a 9-page (`2,304`-token) ring. A verify round writes `rows` positions; if the engine keeps only the first `keep`
+//!   layers own a 12-page (`3,072`-token) ring. A verify round writes `rows` positions; if the engine keeps only the first `keep`
 //!   (`rollback_plan`), the slot's committed length advances by `keep` and nothing has to be rewound: the rejected rows' KV lies
 //!   at positions at or past the new committed length, which the next forward writes before it reads them (causal), and the ring
-//!   holds `SLIDING_WINDOW + MAX_ROWS` = `2,176 <= 2,304` tokens, so a 128-row round never overwrites a ring slot still inside
+//!   holds `SLIDING_WINDOW + MAX_ROWS` = `2,176 <= 3,072` tokens, so a 128-row round never overwrites a ring slot still inside
 //!   the window of its first row. The draft's context ring is position-indexed: after a partial accept its absorbed length is
 //!   set to `first + keep`.
 //! * **The prefix cache.** A snapshot slot holds the prefix's global KV pages (`ceil(len/256)` pages x 13 layers), the whole
-//!   9-page ring of every sliding layer (39 layers; the ring is position-indexed, so the whole ring is the live window at exact
+//!   12-page ring of every sliding layer (39 layers; the ring is position-indexed, so the whole ring is the live window at exact
 //!   `pos % ring_cap`), and, with a draft, its whole context ring (5 layers x 2,560 entries = 50 MiB). Every copy goes through
 //!   one function per part so save and restore walk the same bytes.
 //! * The byte and decision functions here are pure, so the host tests pin them without a device.
@@ -24,7 +24,7 @@ use gb_engine::prefix::{CacheBudget, Captured, PrefixCaps, PrefixHandle};
 use gb_engine::score::{RowRecords, ScoreStep};
 use gb_engine::{
     Backend, BackendError, CutStep, FullRow, FullRows, GraphTelemetry, ImageSpan, PrefillStep, Proposal, ProposeRequest, RowAt,
-    RowLimit, RowOutput, RowRequest, StepBudgetSource,
+    RowLimit, RowOutput, RowRequest, StepBudgetSource, TreeRequest,
 };
 use gb_sampling::Sampling;
 
@@ -74,7 +74,7 @@ fn draft_batch_chunks(eligibility: &[bool], max_seqs: usize) -> Vec<Vec<usize>> 
 }
 
 /// Bytes of the KV part of one prefix-cache snapshot slot for prefixes of up to `cap_tokens`: `ceil(cap / 256)` pages of K and
-/// of V for each of the 13 global layers (`kv_mode` records), and the whole 9-page BF16 ring of K and of V for each of the 39
+/// of V for each of the 13 global layers (`kv_mode` records), and the whole 12-page BF16 ring of K and of V for each of the 39
 /// sliding-window layers.
 pub fn kv_snapshot_bytes(cfg: &MuseGlimmerConfig, kv_mode: KvMode, cap_tokens: usize) -> u64 {
     let cap_pages = (cap_tokens as u64).div_ceil(PAGE_TOKENS as u64);
@@ -149,6 +149,16 @@ struct PrefixStore {
     caps: PrefixCaps,
 }
 
+/// One stream's draft-tree window verified by [`MuseGlimmerBackend::step_tree`] and awaiting its commit: the request's
+/// slot, row offset in the pass's window rows, row count, parents and the root's absolute position.
+struct TreePlan {
+    slot: usize,
+    first_position: usize,
+    row0: usize,
+    n: usize,
+    parents: Vec<i32>,
+}
+
 pub struct MuseGlimmerBackend {
     pub model: MuseGlimmerModel,
     /// The slot of each request of the last `step`, in its order: where [`MuseGlimmerBackend::step_row`] finds a step row.
@@ -163,6 +173,8 @@ pub struct MuseGlimmerBackend {
     prefix: Option<PrefixStore>,
     /// The `prompt_logprobs` readouts in flight, by slot (`Backend::score_begin`).
     records: std::collections::BTreeMap<usize, RowRecords>,
+    /// The tree windows verified by the last `step_tree`, by slot, until their `commit_path` (or release).
+    tree_plans: std::collections::BTreeMap<usize, TreePlan>,
 }
 
 /// One copy between a device buffer and the snapshot arena, in the direction `to_arena` says.
@@ -183,7 +195,7 @@ fn move_bytes(
 }
 
 /// The KV part of `slot` at `base` in `arena`: `pages = ceil(len / 256)` global KV pages per global layer (the layout reserves
-/// `cap_pages` per plane, so every snapshot length has the same offsets), then the whole 9-page ring of each sliding layer.
+/// `cap_pages` per plane, so every snapshot length has the same offsets), then the whole 12-page ring of each sliding layer.
 #[allow(clippy::too_many_arguments)]
 fn move_kv(
     state: &mut State,
@@ -252,6 +264,7 @@ impl MuseGlimmerBackend {
             rounds: vec![None; slots],
             prefix: None,
             records: std::collections::BTreeMap::new(),
+            tree_plans: std::collections::BTreeMap::new(),
         }
     }
 
@@ -527,7 +540,7 @@ impl Backend for MuseGlimmerBackend {
             let is_last = pos + chunk.len() == end_all;
             let rows: Vec<(usize, usize, u32)> = chunk.iter().enumerate().map(|(i, &t)| (slot, pos + i, t)).collect();
             let absorb = chunk_needs_draft_absorb(pos, pos + chunk.len(), end_all, has_draft, &[]);
-            match self.model.forward_rows_absorb(&rows, candidates, false, absorb) {
+            match self.model.forward_rows_emit(&rows, candidates, false, absorb, is_last) {
                 Ok(mut rows_out) => {
                     self.model.commit(slot, chunk.len());
                     if is_last {
@@ -570,7 +583,8 @@ impl Backend for MuseGlimmerBackend {
         let rows: Vec<(usize, usize, u32)> = chunk.iter().enumerate().map(|(i, &t)| (slot, done + i, t)).collect();
         let _ = images;
         let absorb = chunk_needs_draft_absorb(done, end, prompt.len(), self.model.has_dflash(), &[]);
-        match self.model.forward_rows_absorb(&rows, candidates, false, absorb) {
+        let emit = end == prompt.len();
+        match self.model.forward_rows_emit(&rows, candidates, false, absorb, emit) {
             Ok(mut rows_out) => {
                 self.model.commit(slot, chunk.len());
                 let row = if end == prompt.len() { rows_out.pop() } else { None };
@@ -672,8 +686,201 @@ impl Backend for MuseGlimmerBackend {
     fn release(&mut self, slot: usize) {
         self.rounds[slot] = None;
         self.records.remove(&slot);
+        self.tree_plans.remove(&slot);
         self.model.host_rows.watch(slot, false);
         self.model.release(slot);
+    }
+
+    /// Draft-tree windows: enabled when the model allocated tree buffers (`MuseGlimmerModel::enable_trees`).
+    fn supports_trees(&self) -> bool {
+        self.model.trees_enabled()
+    }
+
+    /// One parallel tree window over every request's rows: each row's context is the committed prefix plus its own
+    /// ancestors (the attention kernel reads ancestors from the node buffers by the row's path table; no sibling's keys
+    /// are visible), so every node's candidates equal serial decoding of its root path. Every row emits.
+    fn step_tree(&mut self, reqs: &[TreeRequest], candidates: usize) -> Vec<Vec<RowOutput>> {
+        let nans = || reqs.iter().map(|q| vec![Self::nan_row(candidates); q.tokens.len()]).collect();
+        if self.last_error.is_some() {
+            return nans();
+        }
+        if !self.model.trees_enabled() {
+            self.latch("muse_glimmer tree window: tree buffers are not enabled".into(), true);
+            return nans();
+        }
+        self.last_slots.clear();
+        self.last_slots.extend(reqs.iter().map(|r| r.slot));
+        let mut tokens: Vec<u32> = Vec::new();
+        let mut positions: Vec<usize> = Vec::new();
+        let mut slots: Vec<usize> = Vec::new();
+        let mut base: Vec<usize> = Vec::new();
+        let mut paths: Vec<Vec<i32>> = Vec::new();
+        let mut plans: Vec<TreePlan> = Vec::with_capacity(reqs.len());
+        for r in reqs {
+            let n = r.tokens.len();
+            if n == 0 || r.parents.len() != n || r.slot >= self.model.state.slots {
+                self.latch(format!("muse_glimmer tree window: invalid request (rows {n}, parents {})", r.parents.len()), true);
+                return nans();
+            }
+            let row0 = tokens.len();
+            let first = r.first_position as usize;
+            let mut depth = vec![0usize; n];
+            for i in 0..n {
+                let p = r.parents[i];
+                if i == 0 {
+                    if p != -1 {
+                        self.latch(format!("muse_glimmer tree window: root parent is {p}, not -1"), true);
+                        return nans();
+                    }
+                } else {
+                    if p < 0 || p as usize >= i {
+                        self.latch(format!("muse_glimmer tree window: row {i} parent {p} is not an earlier row"), true);
+                        return nans();
+                    }
+                    depth[i] = depth[p as usize] + 1;
+                }
+            }
+            for i in 0..n {
+                tokens.push(r.tokens[i]);
+                positions.push(first + depth[i]);
+                slots.push(r.slot);
+                base.push(first);
+                let mut pth = Vec::with_capacity(depth[i] + 1);
+                let mut cur = i as i32;
+                while cur >= 0 {
+                    pth.push(row0 as i32 + cur);
+                    cur = r.parents[cur as usize];
+                }
+                pth.reverse();
+                paths.push(pth);
+            }
+            self.model.host_rows.forget_from(r.slot, 1);
+            if r.slot < self.rounds.len() {
+                self.rounds[r.slot] = None;
+            }
+            plans.push(TreePlan { slot: r.slot, first_position: first, row0, n, parents: r.parents.clone() });
+        }
+        match self.model.forward_tree_rows(&tokens, &positions, &slots, &base, &paths, candidates) {
+            Ok(outputs) => {
+                for p in plans {
+                    self.tree_plans.insert(p.slot, p);
+                }
+                let total = outputs.len();
+                if total != tokens.len() {
+                    self.latch(format!("muse_glimmer tree window: {} rows for {} inputs", total, tokens.len()), true);
+                    return nans();
+                }
+                let mut kept: Vec<(usize, usize, usize)> = Vec::new();
+                let mut off = 0usize;
+                for r in reqs {
+                    if self.model.host_rows.watched(r.slot) {
+                        for j in 0..r.tokens.len() {
+                            kept.push((r.slot, j, off + j));
+                        }
+                    }
+                    off += r.tokens.len();
+                }
+                if !kept.is_empty() {
+                    if let Err(e) = self.model.keep_step_rows(&kept) {
+                        self.latch(format!("muse_glimmer tree step row stash: {e}"), true);
+                    }
+                }
+                let mut out = Vec::with_capacity(reqs.len());
+                let mut it = outputs.into_iter();
+                for r in reqs {
+                    out.push(it.by_ref().take(r.tokens.len()).collect::<Vec<_>>());
+                }
+                out
+            }
+            Err(e) => {
+                self.latch(format!("muse_glimmer tree window: {e}"), e.is_fatal());
+                nans()
+            }
+        }
+    }
+
+    /// Commit the engine's accepted root path (row indices, root 0 first) of `slot`'s tree window: copy the accepted
+    /// path's node K/V into the caches at its positions, absorb its taps and advance the committed length.
+    fn commit_path(&mut self, slot: usize, path: &[usize]) {
+        let Some(plan) = self.tree_plans.remove(&slot) else {
+            if path.iter().enumerate().all(|(i, &r)| i == r) {
+                self.model.commit(slot, path.len());
+            } else {
+                self.latch(format!("muse_glimmer tree commit slot={slot}: no tree round and not a chain path {path:?}"), true);
+            }
+            return;
+        };
+        let mut good = !path.is_empty() && path[0] == 0 && path.iter().all(|&r| r < plan.n);
+        if good {
+            for k in 1..path.len() {
+                if path[k] == 0 || plan.parents[path[k]] != path[k - 1] as i32 {
+                    good = false;
+                    break;
+                }
+            }
+        }
+        if !good {
+            self.latch(format!("muse_glimmer tree commit slot={slot}: not a root path of the tree: {path:?}"), true);
+            return;
+        }
+        let rows: Vec<usize> = path.iter().map(|&r| plan.row0 + r).collect();
+        if let Err(e) = self.model.commit_tree_path(slot, plan.first_position, &rows) {
+            self.latch(format!("muse_glimmer tree commit slot={slot}: {e}"), true);
+            return;
+        }
+        self.rounds[slot] = None;
+    }
+
+    /// [`Backend::commit_paths`]: every stream's accepted root path in one commit — one staging upload and one draft
+    /// absorb (`fc` projection read once for all the paths) instead of one per stream. Paths are validated as in
+    /// [`Backend::commit_path`]; a slot with no tree round falls back to the chain commit there.
+    fn commit_paths(&mut self, items: &[(usize, Vec<usize>)]) {
+        if items.len() <= 1 {
+            for (slot, path) in items {
+                self.commit_path(*slot, path);
+            }
+            return;
+        }
+        let mut batch: Vec<(usize, usize, Vec<usize>)> = Vec::with_capacity(items.len());
+        let mut fallback: Vec<(usize, Vec<usize>)> = Vec::new();
+        for (slot, path) in items {
+            let Some(plan) = self.tree_plans.remove(slot) else {
+                fallback.push((*slot, path.clone()));
+                continue;
+            };
+            let mut good = !path.is_empty() && path[0] == 0 && path.iter().all(|&r| r < plan.n);
+            if good {
+                for k in 1..path.len() {
+                    if path[k] == 0 || plan.parents[path[k]] != path[k - 1] as i32 {
+                        good = false;
+                        break;
+                    }
+                }
+            }
+            if !good {
+                self.latch(format!("muse_glimmer tree commit slot={slot}: not a root path of the tree: {path:?}"), true);
+                continue;
+            }
+            let rows: Vec<usize> = path.iter().map(|&r| plan.row0 + r).collect();
+            batch.push((*slot, plan.first_position, rows));
+        }
+        for (slot, path) in fallback {
+            self.commit_path(slot, &path);
+        }
+        if batch.is_empty() {
+            return;
+        }
+        match self.model.commit_tree_paths(&batch) {
+            Ok(()) => {
+                for (slot, _, _) in &batch {
+                    self.rounds[*slot] = None;
+                }
+            }
+            Err(e) => {
+                let slots: Vec<usize> = batch.iter().map(|(s, _, _)| *s).collect();
+                self.latch(format!("muse_glimmer tree commit slots={slots:?}: {e}"), true);
+            }
+        }
     }
 
     fn propose(&mut self, slot: usize, tokens: &[u32], sampling: &Sampling, max: usize) -> Option<Vec<u32>> {
@@ -721,7 +928,13 @@ impl Backend for MuseGlimmerBackend {
                 Ok(picked) => {
                     for (&i, got) in chunk.iter().zip(picked) {
                         if let Some(p) = got {
-                            out[i] = Some(Proposal { tokens: p.tokens, ..Default::default() });
+                            out[i] = Some(Proposal {
+                                tokens: p.tokens,
+                                conf: p.score,
+                                margin: p.margin,
+                                lattice: p.lattice,
+                                ..Default::default()
+                            });
                         }
                     }
                 }
@@ -805,35 +1018,46 @@ impl Backend for MuseGlimmerBackend {
         let mut captured: Vec<Captured> = Vec::new();
         let mut pos = done;
         let mut last_row: Option<RowOutput> = None;
+        let have_cap = self.slice_rows();
+        let (fp8_ok, fp8_min) = (gb_cuda::exl3_linear::prefill_fp8_ok(), gb_cuda::exl3_linear::prefill_fp8_min_rows());
         for stop in stops {
-            let seg = &prompt[pos..stop];
-            let rows: Vec<(usize, usize, u32)> = seg.iter().enumerate().map(|(i, &t)| (slot, pos + i, t)).collect();
-            let absorb = chunk_needs_draft_absorb(pos, stop, prompt.len(), has_draft, &snap_cuts);
-            match self.model.forward_rows_absorb(&rows, candidates, false, absorb) {
-                Ok(mut rows_out) => {
-                    self.model.commit(slot, seg.len());
-                    if stop == prompt.len() {
-                        last_row = rows_out.pop();
-                        if last_row.is_some() {
-                            // kept before a capture at the prompt's end runs
-                            if let Err(e) = self.model.keep_prompt_row(slot) {
-                                self.latch(format!("muse_glimmer prompt row stash slot={slot}: {e}"), true);
+            // a segment between cuts takes the same decomposition `prefill_slice` uses: tails shorter than the FP8 prefill
+            // arm run graphed <=MAX_ROWS decode chunks instead of the slow ungraphed fp16 pinned prefill; wider pieces run
+            // whole up to the slice cap. Splits are bit-exact (every kernel is row invariant).
+            while pos < stop {
+                let rem = stop - pos;
+                let take = prefill_take(rem, have_cap, fp8_ok, fp8_min);
+                let chunk_end = pos + take;
+                let seg = &prompt[pos..chunk_end];
+                let rows: Vec<(usize, usize, u32)> = seg.iter().enumerate().map(|(i, &t)| (slot, pos + i, t)).collect();
+                let absorb = chunk_needs_draft_absorb(pos, chunk_end, prompt.len(), has_draft, &snap_cuts);
+                let emit = chunk_end == prompt.len();
+                match self.model.forward_rows_emit(&rows, candidates, false, absorb, emit) {
+                    Ok(mut rows_out) => {
+                        self.model.commit(slot, seg.len());
+                        if emit {
+                            last_row = rows_out.pop();
+                            if last_row.is_some() {
+                                // kept before a capture at the prompt's end runs
+                                if let Err(e) = self.model.keep_prompt_row(slot) {
+                                    self.latch(format!("muse_glimmer prompt row stash slot={slot}: {e}"), true);
+                                }
                             }
                         }
                     }
-                }
-                Err(e) => {
-                    self.latch(format!("muse_glimmer prefill_slice_cuts slot={slot} pos={pos}: {e}"), e.is_fatal());
-                    for c in captured.drain(..) {
-                        self.free_snapshot(c.handle.snap);
+                    Err(e) => {
+                        self.latch(format!("muse_glimmer prefill_slice_cuts slot={slot} pos={pos}: {e}"), e.is_fatal());
+                        for c in captured.drain(..) {
+                            self.free_snapshot(c.handle.snap);
+                        }
+                        return CutStep {
+                            step: PrefillStep { done: prompt.len(), row: Some(Self::nan_row(candidates)) },
+                            captured: Vec::new(),
+                        };
                     }
-                    return CutStep {
-                        step: PrefillStep { done: prompt.len(), row: Some(Self::nan_row(candidates)) },
-                        captured: Vec::new(),
-                    };
                 }
+                pos = chunk_end;
             }
-            pos = stop;
             if stop <= cap && cuts.contains(&stop) {
                 match self.capture(slot, stop) {
                     Ok(Some(c)) => captured.push(c),

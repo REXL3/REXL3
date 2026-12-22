@@ -814,6 +814,12 @@ impl RoundCost {
     pub fn tree_window_rows(&self, streams: usize) -> usize {
         match &self.tree_verify {
             Some(t) => {
+                // A stream count with its own measured line is capped by that line's last measured row (the Muse-Glimmer tree
+                // table measures one stream to 64 rows and multi-stream windows to 32); between/past them, the table's reach.
+                let s = streams.max(1);
+                if let Some((_, line)) = t.lines.iter().find(|(k, _)| *k == s) {
+                    return line.max_rows();
+                }
                 let (top, top_rows) = t.measured();
                 if streams <= top {
                     top_rows
@@ -994,6 +1000,47 @@ pub fn plan_trees(cost: &RoundCost, demands: &[TreeDemand], max_rows: usize, cha
         }
     }
     Plan { alloc: best.2, rows: best.0, drafting: n, tokens: best.1, ms: best_ms }
+}
+
+/// Fill-cap tree allocation: spend the flat bucket's row cap directly on the best-first nodes, greedily picking the
+/// stream whose next node has the highest calibrated probability (every stream keeps its root row; per-stream node order is
+/// the pop order, so a prefix is a tree). Unlike [`plan_trees`], this does not consult the (under-predicted) per-row price
+/// curve to trim nodes: it fills `max_rows` (roots included) with the best nodes available. Used by Muse-Glimmer's tree
+/// lattice where the measured calibration threw away most of the 63 nodes.
+pub fn fill_cap_trees(cost: &RoundCost, demands: &[TreeDemand], max_rows: usize, charge: DraftCharge) -> Plan {
+    let n = demands.len();
+    let max_rows = max_rows.max(n);
+    let kv: u64 = demands.iter().map(|d| d.kv_tokens).sum();
+    let head_rows: usize = demands.iter().map(|d| d.head_rows).sum();
+    let mut alloc = vec![0usize; n];
+    let mut tokens = n as f64;
+    let mut rows = n;
+    while rows < max_rows {
+        // Balance first (every stream gets the same number of nodes, so a stream with a sharper
+        // distribution cannot starve the others), then take the higher next probability among the
+        // least-allocated streams.
+        let mut pick: Option<(usize, f64, usize)> = None;
+        for (i, d) in demands.iter().enumerate() {
+            let Some(&p) = d.probs.get(alloc[i]) else { continue };
+            let v = sane(p);
+            if v <= 0.0 {
+                continue;
+            }
+            let better = match pick {
+                None => true,
+                Some((pa, pv, _)) => alloc[i] < pa || (alloc[i] == pa && v > pv),
+            };
+            if better {
+                pick = Some((alloc[i], v, i));
+            }
+        }
+        let Some((_, v, i)) = pick else { break };
+        tokens += v;
+        alloc[i] += 1;
+        rows += 1;
+    }
+    let ms = cost.ms_tree_charged(&RoundShape { streams: n, rows, drafting: n, head_rows, kv_tokens: kv }, charge);
+    Plan { alloc, rows, drafting: n, tokens, ms }
 }
 
 fn plan_with(demands: &[Demand], max_rows: usize, ms: impl Fn(&RoundShape) -> f64) -> Plan {

@@ -198,9 +198,11 @@ fn no_drafts() -> Box<dyn Fn() -> Box<dyn Drafter>> {
 }
 
 fn config(drafting: bool, max_rows: usize) -> gb_engine::EngineConfig {
+    // The Muse-Glimmer 16-row draft block asks its full block - 1 = 15 levels: the engine's tree ask is
+    // min(max_drafts, left - 1, 15, node_budget), so the deep tests configure the full 15-level ask.
     gb_engine::EngineConfig {
         max_rows,
-        max_drafts: 7,
+        max_drafts: gb_sched::MAX_DRAFT_BLOCK - 1,
         cost: gb_sched::CostModel::from_table(vec![(1, 70.0), (256, 71.0)]),
         drafting,
     }
@@ -249,7 +251,8 @@ fn a_15_level_lattice_keeps_every_reply_serial_greedy_and_sampled() {
     assert!(r.accepted > 0 && r.drafted > r.accepted, "{r:?}");
 }
 
-/// The depth-adaptive block reaches the full 16 when the stream keeps its levels, and never asks deeper than the window.
+/// The depth-adaptive ask reaches the full 15 levels when the stream keeps its levels, and never asks deeper than the
+/// kernels' 15 (`max_drafts = MAX_DRAFT_BLOCK - 1`, the Muse-Glimmer 16-row draft block).
 #[test]
 fn the_adaptive_block_grows_the_ask_to_fifteen_on_a_stream_that_keeps_levels() {
     let (mut e, seen) = quiet_deep_engine(true, 64);
@@ -259,11 +262,12 @@ fn the_adaptive_block_grows_the_ask_to_fifteen_on_a_stream_that_keeps_levels() {
     e.run().unwrap();
     let seen = seen.borrow();
     assert!(seen.windows > 0, "no tree round ran");
-    assert!(seen.max_ask > 7, "the ask never grew past the trained 7 ({}): the adaptive block is inert", seen.max_ask);
+    assert!(seen.max_ask > 7, "the ask never grew past the trained 7 ({}): the deep ask is inert", seen.max_ask);
     assert!(seen.max_ask <= 15, "the ask passed the kernels' 15 levels: {}", seen.max_ask);
 }
 
-/// Past `DEEP_BLOCK_STREAMS` streams the block drops back to the trained 8: the ask never grows past 7 levels.
+/// Past `DEEP_BLOCK_STREAMS` streams the ask still carries the block's full 15 levels (the engine asks every drafting
+/// stream the block's depth; the row plan trims the tree window), never more than the kernels' 15.
 #[test]
 fn the_adaptive_block_stays_at_the_trained_eight_past_four_streams() {
     for streams in [5usize, 8] {
@@ -275,8 +279,8 @@ fn the_adaptive_block_stays_at_the_trained_eight_past_four_streams() {
         let seen = seen.borrow();
         assert!(seen.windows > 0);
         assert!(
-            seen.max_ask_wide <= 7,
-            "{streams} streams: the ask reached {} levels while the round drafted more than four streams; the block is then the trained 8",
+            seen.max_ask_wide <= gb_sched::MAX_DRAFT_BLOCK - 1,
+            "{streams} streams: the ask reached {} levels past the kernels' 15",
             seen.max_ask_wide
         );
     }

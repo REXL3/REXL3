@@ -497,6 +497,9 @@ pub const INTERMEDIATE: usize = 17408;
 pub const CONV_GROUP: usize = 16;
 pub const SELECTOR_RANK: usize = 256;
 pub const SELECTOR_TOP_K: usize = 16;
+/// The candidate lattice width the tree search reads (the DFlash-2 selector kernel accepts `k <= 64`; the pack's trained
+/// `selector_top_k` of 16 stays the chain-walk reporting value, and is checked against the config by `shapes`).
+pub const SELECTOR_LATTICE_K: usize = 64;
 pub const MASK_TOKEN: i32 = 248070;
 pub const EPS: f32 = 1e-6;
 pub const ROPE_THETA: f64 = 1e7;
@@ -1373,12 +1376,12 @@ impl Draft {
             sw: z(nb * intermediate * 2)?,
             sel: z(nd * hidden * 2)?,
             logits: z(nd * head_w * 2)?,
-            top_ids: z(nd * SELECTOR_TOP_K * 4)?,
-            top_vals: z(nd * SELECTOR_TOP_K * 4)?,
+            top_ids: z(nd * SELECTOR_LATTICE_K * 4)?,
+            top_vals: z(nd * SELECTOR_LATTICE_K * 4)?,
             top_ws: z(if geom.head_valid > 0 {
-                glue::topk_valid_workspace_bytes(nd, geom.head_valid, SELECTOR_TOP_K)
+                glue::topk_valid_workspace_bytes(nd, geom.head_valid, SELECTOR_LATTICE_K)
             } else {
-                glue::topk_workspace_bytes(nd, vocab, SELECTOR_TOP_K)
+                glue::topk_workspace_bytes(nd, vocab, SELECTOR_LATTICE_K)
             })?,
             gate: z(nd * SELECTOR_RANK * 2)?,
             ids: z(nb * 4)?,
@@ -1878,9 +1881,15 @@ impl Draft {
 
     /// Capture every round's selector lattice into [`Picked::lattice`] (what draft trees are searched over). Allocates the edge buffer now,
     /// so a server that calls it before its memory plan has the 114 KB counted (the plan measures what is free after it).
+    /// Bytes of the selector-lattice edge buffer (`enable_lattice` allocates it lazily; the admission adds it to the tree
+    /// budget so the widened 64-wide lattice is accounted for before boot).
+    pub fn lattice_scratch_bytes(&self) -> usize {
+        self.max_seqs * (self.block - 1) * SELECTOR_LATTICE_K * SELECTOR_LATTICE_K * 4
+    }
+
     pub fn enable_lattice(&mut self) -> Result<(), ModelError> {
         if self.edge.is_none() {
-            self.edge = Some(DevBuf::zeroed(self.max_seqs * (self.block - 1) * SELECTOR_TOP_K * SELECTOR_TOP_K * 4)?);
+            self.edge = Some(DevBuf::zeroed(self.max_seqs * (self.block - 1) * SELECTOR_LATTICE_K * SELECTOR_LATTICE_K * 4)?);
         }
         self.capture_lattice = true;
         Ok(())
@@ -1992,12 +2001,26 @@ impl Draft {
         // the 5-layer block, head, top-k and walk then have one launch geometry for every `want`, so a round that
         // shrinks its draft budget replays the captured graph instead of instantiating another; the picks are sliced
         // on the host to each sequence's `want`. Other drafts run only the rows their requests need.
+        // Muse-Glimmer tree drafting: the fill-cap tree gives a stream at most `(cap - 1) / n` nodes (7 at 4 streams, 10
+        // at 3, the 32-row bucket), so the head/walk rows a graph runs follow the stream count (which the graph key
+        // holds): 4 streams read 28 lattice rows instead of 60 and 3 streams 30 instead of 45, for the very same rows
+        // 1..7 / 1..10 bit for bit (every head/walk row is row-invariant; the slots' `want` is clamped to it).
         let out_wants: Vec<usize> = reqs.iter().map(|r| r.want.clamp(1, block - 1)).collect();
+        let muse_rows = match n {
+            0..=2 => block - 1,
+            3 => (block - 1).min(10),
+            _ => (block - 1).min(7),
+        };
         let row_wants: Vec<usize> = if matches!(self.geom, DraftGeom::QWEN4_MOE | DraftGeom::MUSE_GLIMMER) {
-            vec![block - 1; n]
+            if self.geom == DraftGeom::MUSE_GLIMMER {
+                vec![muse_rows; n]
+            } else {
+                vec![block - 1; n]
+            }
         } else {
             out_wants.clone()
         };
+        let out_wants: Vec<usize> = out_wants.iter().zip(&row_wants).map(|(&w, &r)| w.min(r)).collect();
         let mut row_off = Vec::with_capacity(n + 1);
         row_off.push(0i32);
         for &w in &row_wants {
@@ -2021,7 +2044,7 @@ impl Draft {
         let use_qhead = !use_sub && self.qhead.is_some();
         let capture = self.capture_lattice;
         if capture && self.edge.is_none() {
-            self.edge = Some(DevBuf::zeroed(self.max_seqs * (self.block - 1) * SELECTOR_TOP_K * SELECTOR_TOP_K * 4)?);
+            self.edge = Some(DevBuf::zeroed(self.max_seqs * (self.block - 1) * SELECTOR_LATTICE_K * SELECTOR_LATTICE_K * 4)?);
             self.propose_graphs.clear();
         }
         let nd = row_off[n] as usize;
@@ -2207,7 +2230,7 @@ impl Draft {
                             cp(&sub.logits),
                             nd,
                             sub.w.n,
-                            SELECTOR_TOP_K,
+                            SELECTOR_LATTICE_K,
                             mp(top_ids),
                             mp(top_vals),
                             mp(top_ws),
@@ -2215,7 +2238,7 @@ impl Draft {
                             stream,
                         )?;
                     }
-                    dflash2::remap_ids(top_ids, nd * SELECTOR_TOP_K, &sub.ranges, stream)?;
+                    dflash2::remap_ids(top_ids, nd * SELECTOR_LATTICE_K, &sub.ranges, stream)?;
                 } else if let Some(qh) = qhead.as_mut().filter(|_| use_qhead) {
                     qh.forward(sel, head, logits, nd, stream)?;
                     unsafe {
@@ -2225,7 +2248,7 @@ impl Draft {
                                 nd,
                                 qh.n,
                                 geom.head_valid,
-                                SELECTOR_TOP_K,
+                                SELECTOR_LATTICE_K,
                                 mp(top_ids),
                                 mp(top_vals),
                                 mp(top_ws),
@@ -2237,7 +2260,7 @@ impl Draft {
                                 cp(logits),
                                 nd,
                                 vocab,
-                                SELECTOR_TOP_K,
+                                SELECTOR_LATTICE_K,
                                 mp(top_ids),
                                 mp(top_vals),
                                 mp(top_ws),
@@ -2255,7 +2278,7 @@ impl Draft {
                             nd,
                             head.n,
                             geom.head_valid,
-                            SELECTOR_TOP_K,
+                            SELECTOR_LATTICE_K,
                             mp(top_ids),
                             mp(top_vals),
                             mp(top_ws),
@@ -2270,7 +2293,7 @@ impl Draft {
                             cp(logits),
                             nd,
                             vocab,
-                            SELECTOR_TOP_K,
+                            SELECTOR_LATTICE_K,
                             mp(top_ids),
                             mp(top_vals),
                             mp(top_ws),
@@ -2283,8 +2306,8 @@ impl Draft {
                     gb_cuda::muse_glimmer::scale_softcap(
                         top_vals,
                         nd,
-                        SELECTOR_TOP_K,
-                        SELECTOR_TOP_K,
+                        SELECTOR_LATTICE_K,
+                        SELECTOR_LATTICE_K,
                         geom.unary_scale,
                         geom.unary_softcap,
                         stream,
@@ -2293,27 +2316,9 @@ impl Draft {
                 unsafe {
                     glue::small_linear_f16w(cp(sel), cp(sel_proj), mp(gate), nd, hidden, SELECTOR_RANK, stream)?;
                 }
-                dflash2::selector_walk_ragged_cap(
-                    anchor_d,
-                    top_ids,
-                    top_vals,
-                    gate,
-                    GateDtype::Bf16,
-                    pred,
-                    succ,
-                    n,
-                    nd,
-                    SELECTOR_TOP_K,
-                    SELECTOR_RANK,
-                    out_tokens,
-                    Some(walk),
-                    row_off_d,
-                    geom.select_softcap,
-                    Some(conf),
-                    Some(margin),
-                    stream,
-                )?;
                 if capture {
+                    // Tree drafting: fill the lattice edges first (the edge kernel runs the walk's own arithmetic), then
+                    // walk it without reading either codebook — same tokens/scores/margin bit for bit, ~2 ms less a round.
                     let edge = edge.as_mut().expect("allocated above");
                     dflash2::selector_edges(
                         anchor_d,
@@ -2324,10 +2329,47 @@ impl Draft {
                         succ,
                         n,
                         nd,
-                        SELECTOR_TOP_K,
+                        SELECTOR_LATTICE_K,
                         SELECTOR_RANK,
                         row_off_d,
                         edge,
+                        stream,
+                    )?;
+                    dflash2::selector_walk_edges(
+                        anchor_d,
+                        top_ids,
+                        top_vals,
+                        &*edge,
+                        n,
+                        nd,
+                        SELECTOR_LATTICE_K,
+                        out_tokens,
+                        Some(walk),
+                        row_off_d,
+                        geom.select_softcap,
+                        Some(conf),
+                        Some(margin),
+                        stream,
+                    )?;
+                } else {
+                    dflash2::selector_walk_ragged_cap(
+                        anchor_d,
+                        top_ids,
+                        top_vals,
+                        gate,
+                        GateDtype::Bf16,
+                        pred,
+                        succ,
+                        n,
+                        nd,
+                        SELECTOR_LATTICE_K,
+                        SELECTOR_RANK,
+                        out_tokens,
+                        Some(walk),
+                        row_off_d,
+                        geom.select_softcap,
+                        Some(conf),
+                        Some(margin),
                         stream,
                     )?;
                 }
@@ -2375,11 +2417,11 @@ impl Draft {
             self.margin.download(&mut m)?;
         }
         let lat = if capture {
-            let mut ids = vec![0i32; nd * SELECTOR_TOP_K];
+            let mut ids = vec![0i32; nd * SELECTOR_LATTICE_K];
             self.top_ids.download(&mut ids)?;
-            let mut vals = vec![0f32; nd * SELECTOR_TOP_K];
+            let mut vals = vec![0f32; nd * SELECTOR_LATTICE_K];
             self.top_vals.download(&mut vals)?;
-            let mut ed = vec![0f32; nd * SELECTOR_TOP_K * SELECTOR_TOP_K];
+            let mut ed = vec![0f32; nd * SELECTOR_LATTICE_K * SELECTOR_LATTICE_K];
             self.edge.as_ref().expect("allocated above").download(&mut ed)?;
             Some((ids, vals, ed))
         } else {
@@ -2389,7 +2431,7 @@ impl Draft {
             .map(|s| {
                 let a = row_off[s] as usize;
                 let b = a + out_wants[s];
-                let k = SELECTOR_TOP_K;
+                let k = SELECTOR_LATTICE_K;
                 let lattice = lat.as_ref().map(|(ids, vals, ed)| Lattice {
                     rows: b - a,
                     k,

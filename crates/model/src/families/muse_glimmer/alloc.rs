@@ -6,9 +6,9 @@
 //!   page), `slots * max_pages` pages per plane per layer. At the 262,144-token context that is `13 * 2 * 1024` pages:
 //!   3.25 GiB in BF16, **0.86 GiB in Q4** (`3,536 B/token`).
 //! * **Sliding-window attention** (`39` layers) stays BF16 and maps every logical page `pi` through a [`SWA_RING_PAGES`]-page
-//!   ring (`slot * SWA_RING_PAGES + (pi % SWA_RING_PAGES)`), so the ring holds `2,304` tokens (`>= SLIDING_WINDOW + MAX_ROWS
-//!   = 2,176`) per slot and never collides at any context length while keeping O(1) memory per slot:
-//!   `39 * 2 * 9 * 131,072 = 92,012,544 B` (87.75 MiB) a slot.
+//!   ring (`slot * SWA_RING_PAGES + (pi % SWA_RING_PAGES)`), so the ring holds `3,072` tokens (`>= SLIDING_WINDOW + SWA_SLICE_ROWS
+//!   = 3,072`) per slot and never collides at any context length while keeping O(1) memory per slot:
+//!   `39 * 2 * 12 * 131,072 = 122,683,392 B` (117 MiB) a slot.
 //!
 //! Every buffer of [`State`] and [`Scratch`] is a [`DevBuf::zeroed_view`] (never a plain `zeroed` allocation): a prefill chunk
 //! cuts them into row slabs with [`DevBuf::subview`], and a `zeroed` buffer has no owning block to subview from. [`AllocPlan`]
@@ -17,34 +17,42 @@
 use super::config::{MuseGlimmerConfig, DFLASH2_TAP_LAYERS, SLIDING_WINDOW};
 use super::memory::KvDtype;
 use gb_cuda::exl3_linear::{
-    linear_workspace_bytes, linear_workspace_bytes_planned, prefill_fp8_scratch_bytes, prefill_scratch_bytes,
+    linear_workspace_bytes, linear_workspace_bytes_planned, prefill_fp8_pipe_scratch_bytes, prefill_fp8_scratch_bytes,
+    prefill_scratch_bytes,
 };
 use gb_cuda::muse_glimmer::{attn_split_scratch_bytes, KvFmt, PAGE_TOKENS};
 use gb_cuda::rt::{CudaError, DevBuf, Stream};
 
 /// Most rows one verify or decode forward takes (and one `all_rows` scoring pass emits).
 pub const MAX_ROWS: usize = 128;
-/// Most rows one prefill chunk takes: the E4M3 tensor-core prefill arm's `prefill_fp8_min_rows()` is 512, so a chunk at
-/// least that wide makes the FP8 path reachable, and the `[2048, 1024, 512, 128]` ladder ([`crate::families::muse_glimmer::engine::prefill_chunk_ladder`])
-/// halves the number of WDDM/launch passes of a long prompt while attention still slices each chunk into [`ATTN_SLICE_ROWS`]
-/// pieces on the ring-bounded sliding layers.
-pub const PREFILL_CHUNK_CAP: usize = 2048;
-/// Physical BF16 pages per slot for each sliding-window layer: `9 x 256 = 2,304 = 2,048 + 256` — the upstream 2,048-token
-/// window plus one full 256-row attention slice (`ATTN_SLICE_ROWS`), with a 128-row rollback margin (`MAX_ROWS`) still left
-/// over before the ring wraps onto a live key.
-pub const SWA_RING_PAGES: usize = 9;
-/// Tokens one sliding-window ring holds: `SWA_RING_PAGES * PAGE_TOKENS` (2,304).
+/// Most rows one prefill chunk takes: `2 x 2304 = 2 x Mia's prompt chunk`, `= 18 x ATTN_SLICE_ROWS`, `= 96 x 48 SMs`
+/// (row-per-CTA grids), `= 36 x 128` (nvjet M-tiles). 8,690 uncached tokens = 2 chunks, no tail. The `[4608, 2304, 2048,
+/// 512, 128]` ladder ([`crate::families::muse_glimmer::engine::prefill_chunk_ladder`]) halves the number of WDDM/launch
+/// passes of a long prompt while attention still slices each chunk into [`ATTN_SLICE_ROWS`] pieces on the ring-bounded
+/// sliding layers.
+pub const PREFILL_CHUNK_CAP: usize = 4608;
+/// Physical BF16 pages per slot for each sliding-window layer: `12 x 256 = 3,072 = 2,048 + 1,024` — the upstream
+/// 2,048-token window plus one full 1,024-row attention slice (`SWA_SLICE_ROWS`). Wave 5A: 4x fewer SWA attention
+/// launches and a 1,024-row slice lets the single-pass FA2 kernel fill all 48 SMs (was 9 pages / 256-row slices).
+pub const SWA_RING_PAGES: usize = 12;
+/// Tokens one sliding-window ring holds: `SWA_RING_PAGES * PAGE_TOKENS` (3,072).
 pub const SWA_RING_TOKENS: usize = SWA_RING_PAGES * PAGE_TOKENS;
-/// Most rows one attention slice writes+attends: `SWA_RING_TOKENS - SLIDING_WINDOW` (256), so a 2,048-row prefill chunk
-/// runs its sliding layers' attention in eight slices and never overwrites a ring slot still inside the window
-/// (`< 2,304 - 2,048 + 2`).
-pub const ATTN_SLICE_ROWS: usize = SWA_RING_TOKENS - SLIDING_WINDOW;
+/// Most rows a sliding-window attention slice writes+attends: `SWA_RING_TOKENS - SLIDING_WINDOW` (1,024), so a
+/// 4,608-row prefill chunk runs its sliding layers' attention in five slices and the ring never overwrites a key the
+/// slice's last row still attends (the 1,024-row margin equals the slice width).
+pub const SWA_SLICE_ROWS: usize = SWA_RING_TOKENS - SLIDING_WINDOW;
+/// Most rows a global-attention split needs the fp32 partial plane for: `256` (the `attn_part` scratch width; the FA2
+/// single-pass prefill path does not use it).
+pub const ATTN_SLICE_ROWS: usize = 256;
 /// The measured `(sk, wk)` decode plan of the `K=6,656, N=256` k/v projections (`kt = 6,656 / 16 = 416 = 4 x (26 x 4)`,
 /// 52 CTAs on the 48-SM GB10): `(26, 4)` measured `16.3 us` vs `20.4 us` for `plan_for`'s `(8, 4)` at `m = 15`, run through
 /// `exl3_split::forward_batch_plan` for the paired projections and `Exl3Weights::forward_planned` unpaired.
 pub const KV_DECODE_PLAN: (usize, usize) = (26, 4);
 /// The measured `(sk, wk)` decode plan of `q_proj` / `attn.gate_proj` (`K=6,656, N=4,096`): `(4, 4)` (`13` tiles a warp,
 /// `128` CTAs; `-204 MB` of `Z` partials a round vs `plan_for`'s `(8, 4)`), run through `exl3_split::forward_batch_plan`.
+/// `(2, 4)` was A/B'd (half the partials, 52 tiles a warp) and rejected: changing the K-split regrouping moves the
+/// trunk's bf16 bits (`prompt_logprobs:10` max |Δ| 0.0 -> 0.59/1.33 vs `fedf876e`) and the controlled throughput A/B
+/// was mixed (C1 36.56 -> 35.32, C4 93.70 -> 94.97 agg_wall tok/s), so it does not clear the bit-exactness gate.
 pub const Q_DECODE_PLAN: (usize, usize) = (4, 4);
 /// The measured `(sk, wk)` decode plans of `down_proj` (`K=19,968, N=6,656`): 5-bit `(2, 4)` (`104` CTAs, one wave,
 /// `-83 MB` `Z` partials, `391.4 -> 369.7 us`) and 4-bit `(4, 4)`, run through `muse_glimmer::swiglu_rot_in` +
@@ -110,6 +118,18 @@ impl DecodePlans {
     }
 }
 
+/// Test hook for the down_proj decode-plan A/B: `REXL3_MUSE_DOWN_PLAN_4B` / `_5B` as `"sk,wk"` replaces the GB10
+/// default when it parses to a usable plan (`1 <= sk <= 64`, `wk` 4 or 8); unset or malformed keeps `default`.
+fn plan_override(var: &str, default: (usize, usize)) -> (usize, usize) {
+    let Some(v) = std::env::var(var).ok() else { return default };
+    let mut it = v.split(',');
+    let (Some(sk), Some(wk), None) = (it.next(), it.next(), it.next()) else { return default };
+    match (sk.trim().parse::<usize>(), wk.trim().parse::<usize>()) {
+        (Ok(sk), Ok(wk)) if (1..=64).contains(&sk) && (wk == 4 || wk == 8) => (sk, wk),
+        _ => default,
+    }
+}
+
 /// The decode plans for a GPU with `sm_count` multiprocessors: below [`WIDE_SM_COUNT`] (GB10 `48`, CPU stub `0`) the
 /// GB10 plans (now with `gate_up_plan = Some((1, 8))` for the in-kernel `ZM = 0` finish), and from [`WIDE_SM_COUNT`] up the
 /// wide-GPU plans.
@@ -117,8 +137,8 @@ pub fn decode_plans_for_sm(sm_count: usize) -> DecodePlans {
     if sm_count < WIDE_SM_COUNT {
         DecodePlans {
             gate_up_plan: Some(GATE_UP_DECODE_PLAN_GB10),
-            down_4b: DOWN_DECODE_PLAN_4B,
-            down_5b: DOWN_DECODE_PLAN_5B,
+            down_4b: plan_override("REXL3_MUSE_DOWN_PLAN_4B", DOWN_DECODE_PLAN_4B),
+            down_5b: plan_override("REXL3_MUSE_DOWN_PLAN_5B", DOWN_DECODE_PLAN_5B),
             q_gate_plan: Some(Q_DECODE_PLAN),
             o_proj_4b: (0, 0),
             o_proj_5b: (0, 0),
@@ -144,7 +164,9 @@ pub const MAX_CANDIDATES: usize = 64;
 
 // A full attention slice fits the ring: the window plus one slice never wrap onto a live key.
 const _: () = assert!(SWA_RING_TOKENS >= SLIDING_WINDOW + ATTN_SLICE_ROWS);
-const _: () = assert!(PREFILL_CHUNK_CAP <= 8 * ATTN_SLICE_ROWS);
+const _: () = assert!(PREFILL_CHUNK_CAP <= 18 * ATTN_SLICE_ROWS);
+const _: () = assert!(PREFILL_CHUNK_CAP % ATTN_SLICE_ROWS == 0);
+const _: () = assert!(PREFILL_CHUNK_CAP % 128 == 0);
 
 /// Paged KV record format supported by the CUDA kernels (`gb_cuda::muse_glimmer::KvFmt`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -460,11 +482,31 @@ pub fn exl3_workspace_bytes_with_prefill(cfg: &MuseGlimmerConfig, decode_rows: u
                 fp8_ok && prefill_rows >= fp8_min && k % 128 == 0 && n % 128 == 0 && k <= gb_cuda::exl3_linear::MAX_FP8_K;
             if fp8_shape {
                 b = b.max(prefill_fp8_scratch_bytes(prefill_rows, k, n) as u64);
+                b = b.max(gb_cuda::exl3_linear::prefill_fp8_pair_scratch_bytes(prefill_rows, k, n) as u64);
             }
             // The FP16 pinned arm only serves the rows below the FP8 threshold (or the whole chunk without FP8).
             let fp16_rows = if fp8_shape { fp8_min.min(prefill_rows).saturating_sub(1) } else { prefill_rows };
             if fp16_rows > MAX_ROWS {
                 b = b.max(prefill_scratch_bytes(fp16_rows, k, n) as u64);
+            }
+        }
+        // Cross-projection FP8 pipeline (two W_q8 planes sized by the largest projection plus shared activation planes).
+        if fp8_ok && prefill_rows >= fp8_min {
+            let shapes = [(h, i), (i, h), (h, q), (q, h), (h, kv)];
+            let mut ok = true;
+            let (mut kmax, mut nmax, mut plane) = (0usize, 0usize, 0usize);
+            for &(k, n) in &shapes {
+                if k % 128 != 0 || n % 128 != 0 || k > gb_cuda::exl3_linear::MAX_FP8_K || k > 24320 {
+                    ok = false;
+                    break;
+                }
+                kmax = kmax.max(k);
+                nmax = nmax.max(n);
+                plane = plane.max(k * n);
+            }
+            if ok {
+                let k_multi = if h % 128 == 0 && h <= 24320 && i % 128 == 0 && i <= 24320 { h } else { 0 };
+                b = b.max(prefill_fp8_pipe_scratch_bytes(prefill_rows, kmax, nmax, plane, k_multi) as u64);
             }
         }
     }
@@ -712,9 +754,9 @@ mod tests {
     }
 
     #[test]
-    fn the_swa_ring_is_nine_pages_of_two_thousand_three_hundred_four_tokens() {
-        assert_eq!(SWA_RING_PAGES, 9);
-        assert_eq!(SWA_RING_TOKENS, 2304);
+    fn the_swa_ring_is_twelve_pages_of_three_thousand_seventy_two_tokens() {
+        assert_eq!(SWA_RING_PAGES, 12);
+        assert_eq!(SWA_RING_TOKENS, 3072);
         assert!(SWA_RING_TOKENS >= super::super::config::SLIDING_WINDOW + MAX_ROWS);
         assert_eq!(MAX_ROWS, 128);
     }
@@ -727,9 +769,9 @@ mod tests {
         assert_eq!(cfg.global_nope_layers().len(), 13);
         assert_eq!(cfg.sliding_window_layers().len(), 39);
         let max_pages = (262_144usize.div_ceil(256)) as u64;
-        let swa_ring = 39u64 * 2 * 9 * 131_072;
+        let swa_ring = 39u64 * 2 * 12 * 131_072;
         let tables = 2 * max_pages * 4;
-        assert_eq!(swa_ring, 92_012_544, "87.75 MiB a slot");
+        assert_eq!(swa_ring, 122_683_392, "117 MiB a slot");
         assert_eq!(bf16, 13 * 2 * max_pages * 131_072 + swa_ring + tables);
         assert_eq!(q4, 13 * 2 * max_pages * 34_816 + swa_ring + tables);
         assert_eq!(bf16 - q4, 13 * max_pages * 2 * (131_072 - 34_816));
@@ -780,8 +822,8 @@ mod tests {
         let cfg = real();
         let p = alloc_plan(&cfg, 1, 262_144, KvMode::Q4, MAX_ROWS);
         assert_eq!(p.max_pages, 1024);
-        assert_eq!(p.swa_ring_bytes, 39 * 2 * 9 * 131_072);
-        assert_eq!(p.swa_ring_bytes, 92_012_544);
+        assert_eq!(p.swa_ring_bytes, 39 * 2 * 12 * 131_072);
+        assert_eq!(p.swa_ring_bytes, 122_683_392);
         assert_eq!(p.global_kv_bytes, 13 * 2 * 1024 * 34_816);
         assert_eq!(p.block_table_bytes, 2 * 1024 * 4);
         assert_eq!(p.state_bytes, State::planned_bytes(&cfg, 1, 262_144, KvMode::Q4));
@@ -815,11 +857,13 @@ mod tests {
 
     #[test]
     fn the_prefill_chunk_cap_and_attention_slice_fit_the_swa_ring() {
-        assert_eq!(PREFILL_CHUNK_CAP, 2048);
+        assert_eq!(PREFILL_CHUNK_CAP, 4608);
         assert_eq!(ATTN_SLICE_ROWS, 256);
-        assert_eq!(SWA_RING_TOKENS, 2304);
+        assert_eq!(SWA_RING_TOKENS, 3072);
         assert!(SWA_RING_TOKENS >= super::super::config::SLIDING_WINDOW + ATTN_SLICE_ROWS);
-        assert!(PREFILL_CHUNK_CAP <= 8 * ATTN_SLICE_ROWS);
+        assert!(PREFILL_CHUNK_CAP <= 18 * ATTN_SLICE_ROWS);
+        assert_eq!(PREFILL_CHUNK_CAP % ATTN_SLICE_ROWS, 0);
+        assert_eq!(PREFILL_CHUNK_CAP % 128, 0);
         // the k/v decode plan measured at m = 15 on the 48-SM GB10: kt = 6656 / 16 = 416 = 4 tiles x (26 splits x 4 warps),
         // 26 x 2 = 52 CTAs (a 4-CTA second wave, still faster than plan_for's (8, 4) = 16 CTAs)
         assert_eq!(KV_DECODE_PLAN, (26, 4));
@@ -884,14 +928,14 @@ mod tests {
     }
 
     #[test]
-    fn the_prefill_scratch_plan_is_the_decode_plan_at_a_128_row_chunk_and_grows_to_2048() {
+    fn the_prefill_scratch_plan_is_the_decode_plan_at_a_128_row_chunk_and_grows_to_the_cap() {
         let cfg = real();
         // a chunk no wider than MAX_ROWS prices exactly the decode scratch
         assert_eq!(Scratch::planned_bytes_with_prefill(&cfg, MAX_ROWS, MAX_ROWS), Scratch::planned_bytes(&cfg, MAX_ROWS));
         let decode = Scratch::planned_bytes(&cfg, MAX_ROWS);
         let prefill = Scratch::planned_bytes_with_prefill(&cfg, MAX_ROWS, PREFILL_CHUNK_CAP);
-        assert!(prefill > decode, "a 2048-row activation scratch is bigger than the 128-row one");
-        assert!(prefill > Scratch::planned_bytes_with_prefill(&cfg, MAX_ROWS, 1024), "2048 > 1024 rows");
+        assert!(prefill > decode, "a 4608-row activation scratch is bigger than the 128-row one");
+        assert!(prefill > Scratch::planned_bytes_with_prefill(&cfg, MAX_ROWS, 1024), "4608 > 1024 rows");
         // the exact formula: common rows at 2048, logits at 128, attention part at 256 slices, one workspace
         let common = scratch_bytes_per_row(&cfg) - logits_row_bytes(&cfg) - attn_part_row_bytes(&cfg);
         let ws = exl3_workspace_bytes_with_prefill(&cfg, MAX_ROWS, PREFILL_CHUNK_CAP);

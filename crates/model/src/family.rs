@@ -195,6 +195,13 @@ pub const BUILT_COMPONENTS: &[&str] = &[
     "inkling2_routed_moe",
     "inkling2_dspark_drafter",
     "vision_inkling2",
+    // LFM3-1.7B / LFM3-VL-2B (`families::lfm3`): hybrid 13-conv / 6-full-attention / 5-sliding-attention trunk, the 14-layer
+    // vision tower and projector, the prefix rewind and the tree verify (`lfm3_ops.cu`, `dflash2.cu`, `families::lfm3::*`)
+    "lfm3_forward",
+    "lfm3_conv7",
+    "lfm3_gqa_gated",
+    "lfm3_tree_verify",
+    "vision_lfm3",
 ];
 
 /// Components of `required` that are not built, in the order given.
@@ -905,6 +912,7 @@ mod tests {
                 "bailing_moe_v3",
                 "inkling2_loop",
                 "qwen4_moe",
+                "lfm3",
                 "toy"
             ]
         );
@@ -1071,7 +1079,8 @@ mod tests {
                 ("deepseek_v41", true),
                 ("bailing_moe_v3", true),
                 ("inkling2_loop", true),
-                ("qwen4_moe", true)
+                ("qwen4_moe", true),
+                ("lfm3", true)
             ],
             "a family says true only when its snapshot and restore are proven cached == uncached (a new family starts at false; Flash-Next's bitwise GPU gate remains separate)"
         );
@@ -1250,7 +1259,8 @@ mod tests {
                 "deepseek_v41",
                 "bailing_moe_v3",
                 "inkling2_loop",
-                "qwen4_moe"
+                "qwen4_moe",
+                "lfm3"
             ]
         );
     }

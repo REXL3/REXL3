@@ -414,6 +414,26 @@ pub fn family(id: &str) -> Option<Capabilities> {
             ],
             no_capture(),
         ),
+        // any stored width, the half widths included: the loader parses a trellis of any `Bits` width
+        // (`lfm3::weights::group_in` -> `Bits::from_trellis_last`), and the family's decode/verify kernels dispatch every width;
+        // the `attention` role also carries the plain BF16 attention output gate (`self_attn.gate_proj`) and the plain BF16
+        // depthwise short-conv taps (`conv.conv`), which `pack_layout` assigns to it: the role is quantized or stored;
+        // the vision tower and projector are plain BF16 passthrough (`lfm3::inventory`, `vision.rs`)
+        "lfm3" => {
+            let a = all_widths;
+            base(
+                "lfm3",
+                vec![
+                    ("attention", RoleMenu::quantized(a()).or_stored()),
+                    ("mlp", RoleMenu::quantized(a())),
+                    ("head", RoleMenu::quantized(a())),
+                    ("embed", RoleMenu::stored()),
+                    ("norm", RoleMenu::stored()),
+                    ("vision", RoleMenu::stored()),
+                ],
+                no_capture(),
+            )
+        }
         _ => return None,
     };
     Some(c)
@@ -687,7 +707,11 @@ mod tests {
                 if m.widths.is_empty() {
                     continue;
                 }
-                let want = if c.family == "bailing_moe_v3" && *role != "head" { all_widths() } else { whole_widths() };
+                let want = if (c.family == "bailing_moe_v3" && *role != "head") || c.family == "lfm3" {
+                    all_widths()
+                } else {
+                    whole_widths()
+                };
                 assert_eq!(m.widths, want, "{} {role}", c.family);
             }
         }

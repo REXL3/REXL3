@@ -22,6 +22,7 @@ mod ffi {
         pub fn cudaStreamBeginCapture(s: *mut c_void, mode: i32) -> i32;
         pub fn cudaStreamEndCapture(s: *mut c_void, g: *mut *mut c_void) -> i32;
         pub fn cudaGraphInstantiate(exec: *mut *mut c_void, g: *mut c_void, flags: u64) -> i32;
+        pub fn cudaGraphUpload(exec: *mut c_void, s: *mut c_void) -> i32;
         pub fn cudaGraphLaunch(exec: *mut c_void, s: *mut c_void) -> i32;
         pub fn cudaGraphExecDestroy(exec: *mut c_void) -> i32;
         pub fn cudaGraphDestroy(g: *mut c_void) -> i32;
@@ -164,6 +165,8 @@ impl Capture {
                 ffi::cudaGetLastError();
                 return Err(CaptureError::Refused(CudaError(if inst != 0 { inst } else { 1 })));
             }
+            // Pre-upload graph metadata to the device command processor once at instantiation so the first replay pays no lazy upload.
+            let _ = ffi::cudaGraphUpload(exec, self.stream);
             Ok(Graph { exec })
         }
         #[cfg(gb_no_cuda)]

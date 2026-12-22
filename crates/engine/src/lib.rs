@@ -31,7 +31,9 @@ use gb_sched::{
     StepCost, TreeDemand,
 };
 use gb_spec::stats::{conditional_prior, AcceptCurve, Calibration, MarginTable, Mode, SpecStats, MAX_POSITIONS};
-use gb_spec::tree::{accept_tree, best_first, limit_depth_with, with_copy, CopyBranch, DraftTree, Lattice, Policy};
+use gb_spec::tree::{
+    accept_tree, best_first, limit_depth_with, with_copies_scaled, AnchorCopy, CopyBranch, DraftTree, Lattice, Policy,
+};
 use gb_spec::{accept, AcceptStats, CopyDrafter};
 use std::fmt;
 use std::time::Instant;
@@ -387,6 +389,14 @@ pub trait Backend {
             .map(|r| RowRequest { slot: r.slot, tokens: r.tokens.clone(), first_position: r.first_position })
             .collect();
         self.step(&chains, candidates)
+    }
+    /// [`Backend::step_tree`] with the greedy flag of every request (`greedy[i]` is true exactly when request
+    /// `i` samples at temperature 0 and carries no token constraint or penalty: see [`Backend::step_verified`]).
+    /// A backend that serves all-greedy tree rounds with a 1-candidate argmax kernel overrides this; the default
+    /// is [`Backend::step_tree`].
+    fn step_tree_verified(&mut self, reqs: &[TreeRequest], candidates: usize, greedy: &[bool]) -> Vec<Vec<RowOutput>> {
+        assert_eq!(reqs.len(), greedy.len(), "step_tree_verified: flags and requests differ in length");
+        self.step_tree(reqs, candidates)
     }
     /// [`Backend::commit`] for a tree window: the accepted rows of `slot`'s last window are `path` (row indices within the window, root
     /// first, each the parent of the next). The default accepts only a prefix `0..n`, which is `commit(slot, n)`.
@@ -858,8 +868,10 @@ impl Seq {
     /// Append a committed token; true when the sequence is finished.
     fn push(&mut self, t: u32) -> bool {
         // `REXL3_DEBUG_TOKENS=1`: the ids a stream commits, so a reply that decodes to nothing can be traced back to
-        // either the sampler or the detokeniser. One line per token, on stderr like the op timing.
-        if std::env::var_os("REXL3_DEBUG_TOKENS").is_some() {
+        // either the sampler or the detokeniser. One line per token, on stderr like the op timing. The env lookup is a
+        // process-wide constant: read it once instead of once per committed token.
+        static DEBUG_TOKENS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *DEBUG_TOKENS.get_or_init(|| std::env::var_os("REXL3_DEBUG_TOKENS").is_some()) {
             eprintln!("rexl3 event=token id={t} index={}", self.generated());
         }
         if self.budget.is_some_and(|b| b.close == t) {
@@ -1081,12 +1093,71 @@ pub struct TreeConfig {
     pub copy_min_match: usize,
     /// Most tokens one copy branch carries (at most `gb_spec::tree::MAX_COPY`).
     pub max_copy: usize,
+    /// Fixed draft-block depth for a drafter whose block size is fixed (e.g. LFM3 DFlash2's 16-row block): when `Some(d)`,
+    /// the round's draft ask is `d + 1` levels (clamped to the kernels' block range) for up to
+    /// [`gb_sched::DEEP_BLOCK_STREAMS`] streams, instead of `gb_sched::adaptive_block`'s feedback rule. Asking for fewer
+    /// levels saves no draft work when the block is fixed and only truncates an already-computed lattice. `None` keeps the
+    /// adaptive rule (the default for every family that does not opt in).
+    pub fixed_block_depth: Option<usize>,
+    /// The verify-row bucket sizes the backend's CUDA graph cache serves (`rows = nodes + 1`). When a single stream's
+    /// allocation already lands in a bucket, the remaining rows inside that bucket are free GPU time: fill them with
+    /// the next real ranked candidates instead of leaving dummy zero rows. Empty (`&[]`, the default) leaves the
+    /// allocation exactly as `plan_trees` chose it.
+    pub bucket_sizes: &'static [usize],
 }
 
 impl Default for TreeConfig {
     fn default() -> Self {
-        Self { policy: Policy::default(), max_nodes: 63, copy_min_match: 0, max_copy: gb_spec::tree::MAX_COPY }
+        Self {
+            policy: Policy::default(),
+            max_nodes: 63,
+            copy_min_match: 0,
+            max_copy: gb_spec::tree::MAX_COPY,
+            fixed_block_depth: None,
+            bucket_sizes: &[],
+        }
     }
+}
+
+/// Fill the unused tail of a single stream's CUDA-graph bucket with real ranked candidates: when `alloc` holds one
+/// stream and its `rows = alloc[0] + 1` already fits inside a bucket `b`, the rows up to `b - 1` are already paid for,
+/// so grow the allocation to the most real nodes available under the bucket, `max_nodes`, `max_rows` and the tree's
+/// own length. Empty `bucket_sizes` (the default) leaves `alloc` untouched.
+fn bucket_fill_alloc(alloc: &mut [usize], tcfg: &TreeConfig, first_tree_len: usize, max_rows: usize) {
+    if alloc.len() == 1 && !tcfg.bucket_sizes.is_empty() && alloc[0] > 0 {
+        let rows = alloc[0] + 1;
+        if let Some(&b) = tcfg.bucket_sizes.iter().find(|&&b| b >= rows) {
+            let cap = b.saturating_sub(1).min(first_tree_len).min(tcfg.max_nodes).min(max_rows.saturating_sub(1));
+            if cap > alloc[0] {
+                alloc[0] = cap;
+            }
+        }
+    }
+}
+
+/// The draft block rows one stream asks for in a tree round: a fixed block depth ignores the stream's acceptance feedback.
+fn tree_block(tcfg: &TreeConfig, kept_depth: usize, last_level_kept: bool, streams: usize) -> usize {
+    match tcfg.fixed_block_depth {
+        Some(d) if streams <= gb_sched::DEEP_BLOCK_STREAMS => (d + 1).clamp(gb_sched::MIN_DRAFT_BLOCK, gb_sched::MAX_DRAFT_BLOCK),
+        _ => gb_sched::adaptive_block(kept_depth, last_level_kept, streams),
+    }
+}
+
+/// The probability each node of a merged draft tree is on the accepted path, in the tree's order (parents first), as the allocator
+/// spends rows by. Lattice nodes are scaled by the stream's calibration `factor`; copied nodes keep their full `copy_q` price — the
+/// DFlash2 stream factor was fitted against the draft head's nodes and must not suppress copy chains whose confidence was measured on
+/// a different distribution — and every node is capped at its parent's probability so the order stays non-increasing and parent-first.
+fn tree_probs(tree: &DraftTree, model: &[f64], copied: &[bool], factor: f64) -> Vec<f64> {
+    let mut probs = Vec::with_capacity(model.len());
+    for i in 0..model.len() {
+        let own = if copied[i] { model[i].min(1.0) } else { (model[i] * factor).min(1.0) };
+        let p = match tree.parents[i] {
+            par if par >= 0 => own.min(probs[par as usize]),
+            _ => own,
+        };
+        probs.push(p);
+    }
+    probs
 }
 
 /// Cumulative successful backend prefill progress and restored tokens; no inference decisions changed.
@@ -2862,10 +2933,11 @@ impl<B: Backend> Engine<B> {
         // theirs): each stream's last tree round kept `kept` levels, so next round's draft runs `kept + 2` rows of levels (or
         // `kept + 5` when the block's last level was itself kept), floored at `MIN_DRAFT_BLOCK` (4, the low-acceptance block),
         // capped at the kernels' 16, and back at 4 past 4 streams (a 16-row block halves the sequences a
-        // draft round carries). The block only changes how deep the draft PROPOSES: nothing a draft does can move a committed
+        // draft round carries). A drafter with a fixed block (`TreeConfig::fixed_block_depth`, e.g. LFM3 DFlash2's 16-row
+        // block) always computes its whole lattice, so it always asks for all of it instead of being truncated by the
+        // feedback rule. The block only changes how deep the draft PROPOSES: nothing a draft does can move a committed
         // token, and a smaller ask is a truncation the existing exactness covers.
-        let blocks: Vec<usize> =
-            self.active.iter().map(|s| gb_sched::adaptive_block(s.kept_depth, s.last_level_kept, n)).collect();
+        let blocks: Vec<usize> = self.active.iter().map(|s| tree_block(&tcfg, s.kept_depth, s.last_level_kept, n)).collect();
         let maxes: Vec<usize> = self
             .active
             .iter()
@@ -2918,56 +2990,92 @@ impl<B: Backend> Engine<B> {
             tree: DraftTree,
             /// P(node on the accepted path) by the model, in pop order.
             model: Vec<f64>,
-            /// The same scaled by the stream's own record: what the allocation spends rows by.
+            /// The same scaled by the stream's own record: what the allocation spends rows by (moved into `TreeDemand`).
             probs: Vec<f64>,
             /// Which nodes are tokens copied from the stream's own text (the copy branch).
             copied: Vec<bool>,
+            /// Nodes the tree ranked before the planner cut it to its allocation (`spec.record`'s offered count).
+            tree_nodes: usize,
             from_lattice: bool,
         }
-        // the copy continuation of each stream (needs its copy index, so before the immutable pass below)
-        let copies: Vec<(usize, Vec<u32>)> = if tcfg.copy_min_match > 0 {
+        // the copy continuations of each stream (needs its copy index, so before the immutable pass below): the TAIL branch hung off the
+        // end of the draft's picks (`propose_after` the committed context and the picks) and the ANCHOR branch hanging straight off the
+        // root (`propose_after` the committed context alone: the continuation of the longest earlier match of the context's own suffix —
+        // on code editing, structured JSON, RAG and repetitive spans it lands at depth 1 without waiting for the draft's picks to match).
+        struct CopyPlans {
+            tail: (usize, Vec<u32>),
+            anchor: (usize, Vec<u32>),
+        }
+        let copies: Vec<CopyPlans> = if tcfg.copy_min_match > 0 {
             self.active
                 .iter_mut()
                 .enumerate()
-                .map(|(i, s)| match &proposals[i].lattice {
-                    Some(_) if maxes[i] > 0 && !proposals[i].tokens.is_empty() => {
-                        let cd = s.copy.get_or_insert_with(|| CopyDrafter::new(tcfg.copy_min_match, tcfg.max_copy));
-                        let (m, cont) = cd.propose_after(&s.tokens, &proposals[i].tokens, tcfg.max_copy);
-                        // a continuation shorter than 3 tokens is not worth a branch
-                        if cont.len() >= 3 {
-                            (m, cont)
-                        } else {
-                            (0, Vec::new())
+                .map(|(i, s)| {
+                    let none = || CopyPlans { tail: (0, Vec::new()), anchor: (0, Vec::new()) };
+                    match &proposals[i].lattice {
+                        Some(_) if maxes[i] > 0 && !proposals[i].tokens.is_empty() => {
+                            let cd = s.copy.get_or_insert_with(|| CopyDrafter::new(tcfg.copy_min_match, tcfg.max_copy));
+                            // a continuation shorter than 3 tokens is not worth a branch
+                            let tail = cd.propose_after(&s.tokens, &proposals[i].tokens, tcfg.max_copy);
+                            let tail = if tail.1.len() >= 3 { tail } else { (0, Vec::new()) };
+                            let anchor = cd.propose_after(&s.tokens, &[], tcfg.max_copy);
+                            let anchor = if anchor.1.len() >= 3 { anchor } else { (0, Vec::new()) };
+                            if tail.1.is_empty() && anchor.1.is_empty() {
+                                none()
+                            } else {
+                                CopyPlans { tail, anchor }
+                            }
                         }
+                        _ => none(),
                     }
-                    _ => (0, Vec::new()),
                 })
                 .collect()
         } else {
-            vec![(0, Vec::new()); n]
+            (0..n).map(|_| CopyPlans { tail: (0, Vec::new()), anchor: (0, Vec::new()) }).collect()
         };
         let mut cands: Vec<Cand> = Vec::with_capacity(n);
         for (i, s) in self.active.iter().enumerate() {
             let p = &proposals[i];
             let f = s.tree_cal.factor(CALIBRATION_PRIOR);
             let c = if maxes[i] == 0 {
-                Cand { tree: DraftTree::chain(&[]), model: vec![], probs: vec![], copied: vec![], from_lattice: false }
+                Cand {
+                    tree: DraftTree::chain(&[]),
+                    model: vec![],
+                    probs: vec![],
+                    copied: vec![],
+                    tree_nodes: 0,
+                    from_lattice: false,
+                }
             } else if let Some(l) = &p.lattice {
                 let keyed = (s.req.sampling.temperature > 0.0).then_some((&s.req.sampling, s.tokens.len() as u64));
                 let plain = best_first(l, keyed, &tcfg.policy, tcfg.max_nodes);
-                let (m, cont) = &copies[i];
-                let copying = !cont.is_empty();
-                let branch = copying.then_some(CopyBranch { picks: &p.tokens, copy: cont, match_len: *m });
-                let (tree, model, copied) = with_copy(&plain, l, keyed, &tcfg.policy, s.mode, branch);
+                let (tm, tcont) = &copies[i].tail;
+                let (am, acont) = &copies[i].anchor;
+                let copying = !tcont.is_empty() || !acont.is_empty();
+                let branch = (!tcont.is_empty()).then_some(CopyBranch { picks: &p.tokens, copy: tcont, match_len: *tm });
+                let anchor = (!acont.is_empty()).then_some(AnchorCopy { copy: acont, match_len: *am });
+                // order the merged tree with lattice nodes scaled by this stream's factor while copied nodes keep their full
+                // `copy_q` price, so a confident copy chain is not ranked below weak lattice nodes after `f < 1`
+                let (tree, model, copied) = with_copies_scaled(&plain, l, keyed, &tcfg.policy, s.mode, branch, anchor, f);
                 // a stream with `left` tokens to go gains nothing from nodes deeper than left - 1 (a draft is at most as deep
                 // as its block unless it carries a copy branch), and a tree window is never deeper than `--window-rows`
                 let left = s.req.max_new - s.generated();
                 let cap = (if copying { left.saturating_sub(1) } else { maxes[i] }).min(self.cfg.max_rows.saturating_sub(1));
                 let (tree, model, copied) = limit_depth_with(tree, model, copied, cap);
-                let probs = model.iter().map(|&q| (q * f).min(1.0)).collect();
-                Cand { tree, model, probs, copied, from_lattice: true }
+                // the copy chains are MERGED into the search's tree after `best_first` capped it at `max_nodes`, so the merged
+                // tree can hold more nodes than `max_nodes` (up to 64 extra copied nodes): cut the (already probability-ordered)
+                // merged tree back to `max_nodes` so `REXL3_TREE_NODES` bounds the nodes VERIFIED, not just the lattice ones
+                let n = tree.len().min(tcfg.max_nodes);
+                let (tree, model, copied) = if n < tree.len() {
+                    (tree.prefix(n), model[..n].to_vec(), copied[..n].to_vec())
+                } else {
+                    (tree, model, copied)
+                };
+                let probs = tree_probs(&tree, &model, &copied, f);
+                let tree_nodes = tree.len();
+                Cand { tree, model, probs, copied, tree_nodes, from_lattice: true }
             } else {
-                let k = p.tokens.len().min(maxes[i]);
+                let k = p.tokens.len().min(maxes[i]).min(tcfg.max_nodes);
                 let demand = Demand::from_conditional(&s.curve.curve(&priors[s.mode as usize], PRIOR_WEIGHT), k);
                 let model: Vec<f64> = (1..=k).map(|j| demand.marginal(j)).collect();
                 Cand {
@@ -2975,20 +3083,43 @@ impl<B: Backend> Engine<B> {
                     probs: model.clone(),
                     model,
                     copied: vec![false; k],
+                    tree_nodes: k,
                     from_lattice: false,
                 }
             };
             cands.push(c);
         }
+        // move each stream's allocation probabilities into the planner's demand: no per-round clone of the probability vectors
         let demands: Vec<TreeDemand> = self
             .active
             .iter()
-            .zip(&cands)
+            .zip(cands.iter_mut())
             .zip(&proposals)
-            .map(|((s, c), p)| TreeDemand { probs: c.probs.clone(), head_rows: p.tokens.len(), kv_tokens: s.tokens.len() as u64 })
+            .map(|((s, c), p)| TreeDemand {
+                probs: std::mem::take(&mut c.probs),
+                head_rows: p.tokens.len(),
+                kv_tokens: s.tokens.len() as u64,
+            })
             .collect();
         let plan = plan_trees(&self.round_cost, &demands, self.cfg.max_rows, DraftCharge::Spent(spent_draft_ms));
-        let kept: Vec<DraftTree> = cands.iter().zip(&plan.alloc).map(|(c, &k)| c.tree.prefix(k)).collect();
+        let mut alloc = plan.alloc;
+        if alloc.len() == 1 {
+            bucket_fill_alloc(&mut alloc, &tcfg, cands[0].tree.len(), self.cfg.max_rows);
+        }
+        // move the whole tree when the planner kept all of its nodes (no prefix clone on the common full-allocation path)
+        let kept: Vec<DraftTree> = cands
+            .iter_mut()
+            .zip(&alloc)
+            .map(
+                |(c, &k)| {
+                    if k >= c.tree.len() {
+                        std::mem::replace(&mut c.tree, DraftTree::chain(&[]))
+                    } else {
+                        c.tree.prefix(k)
+                    }
+                },
+            )
+            .collect();
         let plan_ns = t_plan.elapsed().as_nanos() as u64;
         let reqs: Vec<TreeRequest> = self
             .active
@@ -3001,8 +3132,9 @@ impl<B: Backend> Engine<B> {
             .collect();
         let vocab = self.backend.vocab_size();
         let cand_count = self.active.iter().map(|s| s.candidates(vocab)).max().unwrap();
+        let greedy: Vec<bool> = self.active.iter().map(Seq::device_greedy).collect();
         let t_verify = Instant::now();
-        let outs = self.backend.step_tree(&reqs, cand_count);
+        let outs = self.backend.step_tree_verified(&reqs, cand_count, &greedy);
         let verify_ns = t_verify.elapsed().as_nanos() as u64;
         if let Some(m) = self.backend_fault()? {
             return Err(StepError::Backend(m.message()));
@@ -3113,7 +3245,7 @@ impl<B: Backend> Engine<B> {
                     s.curve.update(verified, a);
                 }
             }
-            self.spec.trees[s.mode as usize].record(&req.parents, &path, cand.tree.len(), cand.model[..verified].iter().sum());
+            self.spec.trees[s.mode as usize].record(&req.parents, &path, cand.tree_nodes, cand.model[..verified].iter().sum());
             self.spec.trees[s.mode as usize].record_copy(&cand.copied[..verified], &cand.model[..verified], &path);
             // the per-position counters (what `tools/spec_hist.py` and the B6 tables read) see a tree round as the chain it contains: the window's
             // depth is what was verified, the accepted path's length what was accepted (positions past MAX_POSITIONS only reach the tree counters)
@@ -3488,5 +3620,468 @@ impl<B: Backend> ServeEngine for Engine<B> {
     }
     fn prefill_floor(&self, req: &Request) -> Option<std::time::Duration> {
         Engine::prefill_floor(self, req)
+    }
+}
+
+#[cfg(test)]
+mod tree_block_tests {
+    use super::*;
+    use crate::mock::{Fault, MockBackend};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    const VOCAB: usize = 389;
+    const SLOTS: usize = 16;
+    const K: usize = 16;
+
+    fn admission() -> gb_sched::Admission {
+        let mm = gb_sched::ModelMemory {
+            weights_bytes: 0,
+            kv_bytes_per_token: 65536,
+            state_bytes_per_slot: 150 << 20,
+            activation_reserve: 0,
+        };
+        gb_sched::Admission::new(64 << 30, 0, mm, SLOTS).unwrap()
+    }
+
+    fn hash(a: u64, b: u64) -> u64 {
+        let mut x = a ^ (b.wrapping_mul(0x9E3779B97F4A7C15));
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xBF58476D1CE4E5B9);
+        x ^= x >> 27;
+        x = x.wrapping_mul(0x94D049BB133111EB);
+        x ^ (x >> 31)
+    }
+
+    /// A lattice of `rows` levels over the mock's own logits, so its chain is the mock's greedy text;
+    /// `wrong` shifts every candidate token by one so the target rejects the root on the first round.
+    fn lattice(tokens: &[u32], rows: usize, wrong: bool) -> (Vec<u32>, Lattice) {
+        let mut ids = vec![0u32; rows * K];
+        let mut unary = vec![0f32; rows * K];
+        let mut edge = vec![0f32; rows * K * K];
+        let mut ctx = tokens.to_vec();
+        let mut chain = Vec::new();
+        let mut parent = 0usize;
+        for d in 0..rows {
+            let parents: Vec<Vec<f32>> = if d == 0 {
+                vec![crate::mock::mock_logits(&ctx, VOCAB)]
+            } else {
+                let mut base = ctx.clone();
+                base.pop();
+                (0..K)
+                    .map(|p| {
+                        let mut c = base.clone();
+                        c.push(ids[(d - 1) * K + p]);
+                        crate::mock::mock_logits(&c, VOCAB)
+                    })
+                    .collect()
+            };
+            let own = crate::mock::mock_logits(&ctx, VOCAB);
+            let mut score: Vec<(f32, u32)> =
+                (0..VOCAB).map(|t| (parents.iter().map(|l| l[t]).fold(f32::NEG_INFINITY, f32::max), t as u32)).collect();
+            score.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+            let mut cands: Vec<u32> = score.iter().take(K).map(|s| s.1).collect();
+            let noisy = |t: u32| {
+                own[t as usize] + ((hash(d as u64 * 7919 + ctx.len() as u64, t as u64) >> 40) as f32 / 16777216.0 - 0.5) * 3.0
+            };
+            cands.sort_by(|&a, &b| noisy(b).total_cmp(&noisy(a)).then(a.cmp(&b)));
+            for (c, &t) in cands.iter().enumerate() {
+                let t = if wrong { (t + 1) % VOCAB as u32 } else { t };
+                ids[d * K + c] = t;
+                unary[d * K + c] = noisy(t);
+                for p in 0..K {
+                    edge[(d * K + p) * K + c] = if d == 0 { 0.0 } else { parents[p][t as usize] };
+                }
+            }
+            let s = |c: usize| unary[d * K + c] + edge[(d * K + parent) * K + c];
+            let best = (1..K).fold(0, |b, c| if s(c) > s(b) { c } else { b });
+            chain.push(ids[d * K + best]);
+            ctx.push(ids[d * K + best]);
+            parent = best;
+        }
+        (chain, Lattice { rows, k: K, ids, unary, edge, restricted_head: false })
+    }
+
+    #[derive(Default)]
+    struct Seen {
+        /// One entry per draft round: the ask of each stream in it.
+        asks: Vec<Vec<usize>>,
+        /// One entry per tree window: the deepest row depth verified in it.
+        depths: Vec<usize>,
+        /// One entry per tree window: the nodes (rows past the anchor) verified in it.
+        nodes: Vec<usize>,
+    }
+
+    /// A tree-round mock backend serving `max`-level lattices and recording every ask and verified depth.
+    struct Rec {
+        inner: MockBackend,
+        wrong: bool,
+        seen: Rc<RefCell<Seen>>,
+    }
+
+    impl Backend for Rec {
+        crate::plain_hooks!(set_prefill_row_limit, step_budget, graph_counters, prefix_store, prefix_free_pages, full_row);
+        fn vocab_size(&self) -> usize {
+            self.inner.vocab_size()
+        }
+        fn supports_trees(&self) -> bool {
+            self.inner.supports_trees()
+        }
+        fn step_tree(&mut self, reqs: &[TreeRequest], candidates: usize) -> Vec<Vec<RowOutput>> {
+            let mut seen = self.seen.borrow_mut();
+            for r in reqs {
+                seen.depths.push(r.depths().into_iter().max().unwrap_or(0));
+                seen.nodes.push(r.tokens.len().saturating_sub(1));
+            }
+            drop(seen);
+            self.inner.step_tree(reqs, candidates)
+        }
+        fn commit_path(&mut self, slot: usize, path: &[usize]) {
+            self.inner.commit_path(slot, path)
+        }
+        fn take_error(&mut self) -> Option<BackendError> {
+            self.inner.take_error()
+        }
+        fn prefill(&mut self, slot: usize, start: u64, tokens: &[u32], candidates: usize) -> RowOutput {
+            self.inner.prefill(slot, start, tokens, candidates)
+        }
+        fn prefill_slice(
+            &mut self,
+            slot: usize,
+            prompt: &[u32],
+            images: &[ImageSpan],
+            done: usize,
+            candidates: usize,
+        ) -> PrefillStep {
+            self.inner.prefill_slice(slot, prompt, images, done, candidates)
+        }
+        fn step(&mut self, reqs: &[RowRequest], candidates: usize) -> Vec<Vec<RowOutput>> {
+            self.inner.step(reqs, candidates)
+        }
+        fn commit(&mut self, slot: usize, keep: usize) {
+            self.inner.commit(slot, keep)
+        }
+        fn release(&mut self, slot: usize) {
+            self.inner.release(slot)
+        }
+        fn propose_batch_scored(&mut self, reqs: &[ProposeRequest]) -> Vec<Option<Proposal>> {
+            self.seen.borrow_mut().asks.push(reqs.iter().map(|r| r.max).collect());
+            reqs.iter()
+                .map(|r| {
+                    let (chain, l) = lattice(r.tokens, r.max.max(1), self.wrong);
+                    Some(Proposal { tokens: chain, lattice: Some(l), ..Default::default() })
+                })
+                .collect()
+        }
+    }
+
+    fn engine(wrong: bool, tcfg: TreeConfig) -> (Engine<Rec>, Rc<RefCell<Seen>>) {
+        let seen = Rc::new(RefCell::new(Seen::default()));
+        let inner = MockBackend::new(VOCAB, SLOTS, Fault::None).with_trees();
+        let backend = Rec { inner, wrong, seen: seen.clone() };
+        let cfg = EngineConfig {
+            max_rows: 64,
+            max_drafts: 7,
+            cost: gb_sched::CostModel::from_table(vec![(1, 70.0), (256, 71.0)]),
+            drafting: true,
+        };
+        let no_drafts: Box<dyn Fn() -> Box<dyn Drafter>> = Box::new(|| Box::new(NoDrafts) as Box<dyn Drafter>);
+        let e = Engine::new(backend, admission(), cfg, no_drafts).with_trees(tcfg);
+        (e, seen)
+    }
+
+    fn greedy_request() -> Request {
+        Request {
+            sampling: Sampling { seed: 7, temperature: 0.0, top_k: 1, top_p: 1.0, min_p: 0.0 },
+            prompt: (0..12u32).map(|j| (j * 17 + 11) % VOCAB as u32).collect(),
+            max_new: 24,
+            stop: vec![],
+            draft: true,
+            images: vec![],
+            cache: true,
+        }
+    }
+
+    #[test]
+    fn fixed_block_depth_keeps_full_lattice_while_default_keeps_adaptive() {
+        let legacy = TreeConfig::default();
+        assert_eq!(legacy.fixed_block_depth, None, "the default leaves every other family on the adaptive rule");
+        assert_eq!(tree_block(&legacy, 0, false, 1), 4, "legacy round 1: the 4-row floor");
+        assert_eq!(tree_block(&legacy, 5, false, 2), 7);
+        assert_eq!(tree_block(&legacy, 15, true, 1), 16);
+        assert_eq!(tree_block(&legacy, 15, true, 5), 4, "past DEEP_BLOCK_STREAMS the adaptive floor applies");
+
+        let fixed = TreeConfig { fixed_block_depth: Some(15), ..TreeConfig::default() };
+        for kept in [0usize, 1, 7, 15] {
+            assert_eq!(tree_block(&fixed, kept, false, 1), 16, "kept {kept}: the fixed 16-row block always asks all 15 levels");
+        }
+        assert_eq!(tree_block(&fixed, 0, false, gb_sched::DEEP_BLOCK_STREAMS), 16);
+        assert_eq!(
+            tree_block(&fixed, 0, false, gb_sched::DEEP_BLOCK_STREAMS + 1),
+            4,
+            "past DEEP_BLOCK_STREAMS the group limit still drops the block to the floor"
+        );
+        let tiny = TreeConfig { fixed_block_depth: Some(1), ..TreeConfig::default() };
+        assert_eq!(tree_block(&tiny, 0, false, 1), gb_sched::MIN_DRAFT_BLOCK, "clamped up to the kernels' smallest block");
+        let huge = TreeConfig { fixed_block_depth: Some(31), ..TreeConfig::default() };
+        assert_eq!(tree_block(&huge, 0, false, 1), gb_sched::MAX_DRAFT_BLOCK, "clamped down to the kernels' largest block");
+    }
+
+    #[test]
+    fn copied_nodes_keep_their_price_and_stay_parent_capped() {
+        // a lattice root scaled to .45, then a copied child priced at .5 (not .25: copy_q is not multiplied by the .5 stream factor)
+        // capped at its parent's .45, then a copied grandchild .4 capped at .4: the order stays parent-first and non-increasing
+        let tree = DraftTree {
+            tokens: vec![1, 2, 3],
+            parents: vec![-1, 0, 1],
+            depth: vec![1, 2, 3],
+            cand: vec![0; 3],
+            neg_log_p: vec![0.0; 3],
+        };
+        let probs = tree_probs(&tree, &[0.9, 0.5, 0.4], &[false, true, true], 0.5);
+        assert_eq!(probs, vec![0.45, 0.45, 0.4]);
+        // zero copy branch (`copied` all false): the factor applies to every node exactly as before
+        let scaled = tree_probs(&tree, &[0.9, 0.5, 0.4], &[false, false, false], 0.5);
+        assert_eq!(scaled, vec![0.45, 0.25, 0.2]);
+    }
+
+    #[test]
+    fn fixed_block_depth_asks_and_verifies_fifteen_levels_on_round_one() {
+        let tcfg = TreeConfig { fixed_block_depth: Some(15), ..TreeConfig::default() };
+        let (mut e, seen) = engine(false, tcfg);
+        e.submit(greedy_request()).unwrap();
+        e.run().unwrap();
+        let seen = seen.borrow();
+        assert!(seen.asks.len() >= 2, "expected several tree rounds, got {}", seen.asks.len());
+        assert_eq!(seen.asks[0], vec![15], "round 1 (kept_depth == 0) asks all 15 levels, not adaptive_block's 3");
+        assert_eq!(seen.depths[0], 15, "the round-1 tree verifies a depth-15 node: limit_depth_with at maxes=15 keeps it");
+
+        let (mut e, seen) = engine(false, TreeConfig::default());
+        e.submit(greedy_request()).unwrap();
+        e.run().unwrap();
+        let seen = seen.borrow();
+        assert_eq!(seen.asks[0], vec![3], "legacy default: round 1 asks 3 levels (block 4)");
+        assert!(seen.depths[0] <= 3, "legacy default: round-1 tree is capped at 3 levels, got {}", seen.depths[0]);
+    }
+
+    #[test]
+    fn fixed_block_depth_keeps_fifteen_levels_after_a_zero_kept_round() {
+        // `wrong`: the target rejects the draft's root, so the round keeps 0 levels (kept_depth == 0)
+        let tcfg = TreeConfig { fixed_block_depth: Some(15), ..TreeConfig::default() };
+        let (mut e, seen) = engine(true, tcfg);
+        e.submit(greedy_request()).unwrap();
+        e.run().unwrap();
+        let seen = seen.borrow();
+        assert!(seen.asks.len() >= 3, "expected several zero-kept rounds, got {}", seen.asks.len());
+        assert!(seen.asks[..3].iter().all(|a| a == &vec![15]), "every ask stays at 15, got {:?}", &seen.asks[..3]);
+        assert!(
+            seen.depths[0] > 3,
+            "the zero-kept round verifies past adaptive_block's 3-level cap, got depth {}",
+            seen.depths[0]
+        );
+
+        let (mut e, seen) = engine(true, TreeConfig::default());
+        e.submit(greedy_request()).unwrap();
+        e.run().unwrap();
+        let seen = seen.borrow();
+        assert!(
+            seen.asks[..3].iter().all(|a| a == &vec![3]),
+            "legacy default: after every zero-kept round the ask falls back to 3 (block 4), got {:?}",
+            &seen.asks[..3]
+        );
+    }
+
+    /// A prompt holding one 28-token body between two copies of a 3-token marker, so the committed context's suffix matches its own
+    /// head and the anchor copy has a long continuation straight off the root (the body the mock target then repeats).
+    fn repeated_request() -> Request {
+        let mut prompt: Vec<u32> = vec![31, 32, 33];
+        prompt.extend((0..25u32).map(|j| 40 + j));
+        prompt.extend([31, 32, 33]);
+        Request {
+            sampling: Sampling { seed: 11, temperature: 0.0, top_k: 1, top_p: 1.0, min_p: 0.0 },
+            prompt,
+            max_new: 40,
+            stop: vec![],
+            draft: true,
+            images: vec![],
+            cache: true,
+        }
+    }
+
+    #[test]
+    fn an_anchor_copy_chain_fires_from_the_root_and_keeps_committed_tokens_exact() {
+        // the same prompt with no copy branch at all: the reference committed stream
+        let (mut plain_e, _) = engine(false, TreeConfig { fixed_block_depth: Some(15), ..TreeConfig::default() });
+        plain_e.submit(repeated_request()).unwrap();
+        plain_e.run().unwrap();
+        let want = plain_e.take_outputs();
+        assert_eq!(want.len(), 1);
+
+        // `wrong`: the target rejects the draft's root on every round, so only the anchor copy chain can reach past depth 15
+        let tcfg = TreeConfig { copy_min_match: 3, max_copy: 32, fixed_block_depth: Some(15), ..TreeConfig::default() };
+        let (mut e, seen) = engine(false, tcfg);
+        e.submit(repeated_request()).unwrap();
+        e.run().unwrap();
+        let got = e.take_outputs();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].tokens, want[0].tokens, "the anchor copy branch never changes a committed token");
+        let stats = e.spec_stats();
+        let trees = &stats.trees[0];
+        assert!(trees.copy_rounds > 0, "the anchor copy branch fired");
+        assert!(trees.copy_verified > 0, "anchor copy rows were verified");
+        let deepest = seen.borrow().depths.iter().copied().max().unwrap_or(0);
+        assert!(deepest > 15, "the anchor copy extends the verify window past the draft's 15 levels, got deepest {deepest}");
+    }
+
+    /// A prompt whose 4-token suffix repeats its head: the anchor copy continuation comes straight out of the PROMPT tokens (the mock
+    /// target continues the earlier occurrence, so the copied chain is what the target samples next).
+    fn prompt_copy_request() -> Request {
+        let mut prompt: Vec<u32> = vec![31, 32, 33, 34];
+        prompt.extend((0..20u32).map(|j| 60 + j));
+        prompt.extend([31, 32, 33, 34]);
+        Request {
+            sampling: Sampling { seed: 11, temperature: 0.0, top_k: 1, top_p: 1.0, min_p: 0.0 },
+            prompt,
+            max_new: 8,
+            stop: vec![],
+            draft: true,
+            images: vec![],
+            cache: true,
+        }
+    }
+
+    #[test]
+    fn copy_drafter_matches_a_four_token_prompt_suffix_and_the_anchor_copy_fires_in_the_first_rounds() {
+        let r = prompt_copy_request();
+        let body: Vec<u32> = (0..20u32).map(|j| 60 + j).collect();
+        // the copy index built over the PROMPT ALONE matches the suffix's earlier occurrence: the continuation is the prompt body
+        let mut cd = CopyDrafter::new(4, 32);
+        let (m, cont) = cd.propose_after(&r.prompt, &[], 32);
+        assert_eq!(m, 4, "the 4-token suffix 31,32,33,34 matches its occurrence at the head of the prompt");
+        assert_eq!(&cont[..body.len()], &body[..], "the anchor continuation is the prompt body after the earlier match");
+        assert_eq!(cont.len(), r.prompt.len() - 4, "the continuation runs to the end of the committed prompt");
+
+        // the engine's anchor copy branch fires on the first round (max_new 8 leaves one or two rounds) and commits tokens exactly
+        let plain_cfg = TreeConfig { fixed_block_depth: Some(15), ..TreeConfig::default() };
+        let (mut plain_e, _) = engine(false, plain_cfg);
+        plain_e.submit(r.clone()).unwrap();
+        plain_e.run().unwrap();
+        let want = plain_e.take_outputs().remove(0).tokens;
+
+        let tcfg = TreeConfig { copy_min_match: 4, max_copy: 32, fixed_block_depth: Some(15), ..TreeConfig::default() };
+        let (mut e, _) = engine(false, tcfg);
+        e.submit(r).unwrap();
+        e.run().unwrap();
+        let got = e.take_outputs().remove(0).tokens;
+        assert_eq!(got, want, "the anchor copy branch never changes a committed token");
+        let stats = e.spec_stats();
+        let trees = &stats.trees[0];
+        assert!(trees.rounds >= 1 && trees.rounds <= 2, "max_new 8 runs one or two rounds, got {}", trees.rounds);
+        assert!(trees.copy_rounds >= 1, "the anchor-root copy branch fired on round 1/2");
+        assert!(trees.copy_verified > 0, "anchor copy rows were verified");
+        assert!(trees.copy_accepted > 0, "the prompt-suffix copy continuation was accepted (round 1/2)");
+    }
+
+    #[test]
+    fn bucket_sizes_fill_only_the_paid_bucket_with_real_candidates() {
+        // `&[]` (the default) leaves the planner's allocation untouched
+        let plain = TreeConfig { fixed_block_depth: Some(15), ..TreeConfig::default() };
+        assert!(plain.bucket_sizes.is_empty(), "the default bucket list is empty for every family that does not opt in");
+        let mut alloc = [25usize];
+        bucket_fill_alloc(&mut alloc, &plain, 63, 64);
+        assert_eq!(alloc, [25]);
+        let mut alloc = [17usize];
+        bucket_fill_alloc(&mut alloc, &plain, 63, 64);
+        assert_eq!(alloc, [17]);
+
+        // bucketed: 25 nodes (26 rows) already pays the 32-row bucket, so the free tail fills to 31 nodes
+        let bucketed = TreeConfig { fixed_block_depth: Some(15), bucket_sizes: &[8, 16, 24, 32], ..TreeConfig::default() };
+        let mut alloc = [25usize];
+        bucket_fill_alloc(&mut alloc, &bucketed, 63, 64);
+        assert_eq!(alloc, [31], "25 nodes (26 rows) fill the 32-row bucket to 31 nodes");
+        let mut alloc = [17usize];
+        bucket_fill_alloc(&mut alloc, &bucketed, 63, 64);
+        assert_eq!(alloc, [23], "17 nodes (18 rows) fill the 24-row bucket to 23 nodes");
+
+        // bounded by the real tree, max_nodes and max_rows - 1; a bucket edge is a no-op
+        let mut alloc = [25usize];
+        bucket_fill_alloc(&mut alloc, &bucketed, 20, 64);
+        assert_eq!(alloc, [25], "no real candidates past 20: nothing to fill");
+        let mut alloc = [17usize];
+        bucket_fill_alloc(&mut alloc, &bucketed, 63, 20);
+        assert_eq!(alloc, [19], "max_rows - 1 caps the fill");
+        let capped = TreeConfig { max_nodes: 27, ..bucketed };
+        let mut alloc = [25usize];
+        bucket_fill_alloc(&mut alloc, &capped, 63, 64);
+        assert_eq!(alloc, [27], "max_nodes caps the fill");
+        let mut alloc = [31usize];
+        bucket_fill_alloc(&mut alloc, &bucketed, 63, 64);
+        assert_eq!(alloc, [31]);
+        let mut alloc = [25usize, 8];
+        bucket_fill_alloc(&mut alloc, &bucketed, 63, 64);
+        assert_eq!(alloc, [25, 8], "multi-stream rounds keep their planned allocation");
+    }
+
+    #[test]
+    fn bucket_fill_keeps_committed_tokens_exact_and_fills_the_free_tail() {
+        // a steep tree-cost step past row 26 makes the planner buy 25 nodes (26 rows), inside the 32-row bucket
+        let rc = || RoundCost {
+            verify: StepCost::rows_only(CostModel::from_table(vec![(1, 70.0), (256, 71.0)])),
+            tree_verify: Some(StepCost::from_grid(vec![(1, 1, 10.0), (1, 26, 10.0), (1, 27, 100.0), (1, 64, 100.0)])),
+            draft: None,
+            kv_ms_per_token: 0.0,
+            kv_pass_ms_per_token: 0.0,
+            fixed_ms: 0.0,
+        };
+        let plain_cfg = TreeConfig { fixed_block_depth: Some(15), ..TreeConfig::default() };
+        let (plain_e, plain_seen) = engine(false, plain_cfg);
+        let mut plain_e = plain_e.with_budget(BudgetPolicy::Legacy, rc());
+        plain_e.submit(greedy_request()).unwrap();
+        plain_e.run().unwrap();
+        let want = plain_e.take_outputs();
+        assert_eq!(want.len(), 1);
+        assert_eq!(plain_seen.borrow().nodes[0], 25, "the planner buys 25 nodes (26 rows) on round 1");
+
+        let bucketed_cfg =
+            TreeConfig { fixed_block_depth: Some(15), bucket_sizes: &[8, 16, 24, 32, 48, 64], ..TreeConfig::default() };
+        let (e, seen) = engine(false, bucketed_cfg);
+        let mut e = e.with_budget(BudgetPolicy::Legacy, rc());
+        e.submit(greedy_request()).unwrap();
+        e.run().unwrap();
+        let got = e.take_outputs();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].tokens, want[0].tokens, "filling the bucket tail with real candidates never changes a committed token");
+
+        let plain = plain_seen.borrow();
+        let filled = seen.borrow();
+        assert_eq!(filled.nodes[0], 31, "25 planned nodes fill the 32-row bucket to 31 real candidates at 0.000 ms extra");
+        assert!(
+            filled.nodes.iter().sum::<usize>() > plain.nodes.iter().sum::<usize>(),
+            "bucket fill verified more real candidates inside the same paid buckets: {:?} vs {:?}",
+            filled.nodes,
+            plain.nodes
+        );
+        for &n in &filled.nodes {
+            let rows = n + 1;
+            if let Some(b) = [8usize, 16, 24, 32, 48, 64].into_iter().find(|&b| b >= rows) {
+                assert!(n <= b - 1, "{n} nodes overflowed the {b}-row bucket");
+            }
+        }
+    }
+
+    #[test]
+    fn max_nodes_caps_the_verified_tree_even_after_the_copy_branches_are_merged() {
+        // the copy chains are merged after `best_first` caps the lattice at `max_nodes`; the merged tree is cut back to `max_nodes`
+        let tcfg =
+            TreeConfig { copy_min_match: 3, max_copy: 32, max_nodes: 23, fixed_block_depth: Some(15), ..TreeConfig::default() };
+        let (mut e, seen) = engine(false, tcfg);
+        e.submit(repeated_request()).unwrap();
+        e.run().unwrap();
+        let seen = seen.borrow();
+        assert!(seen.nodes.iter().all(|&n| n <= 23), "a window verified more than max_nodes nodes: {:?}", seen.nodes);
+        assert!(seen.nodes.iter().any(|&n| n == 23), "the cap bound (the tree wanted its full max_nodes), got {:?}", seen.nodes);
+        let stats = e.spec_stats();
+        let trees = &stats.trees[0];
+        assert!(trees.copy_verified > 0, "the copy nodes were part of the capped tree");
     }
 }

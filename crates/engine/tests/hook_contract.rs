@@ -79,9 +79,10 @@ fn shipped_code(path: &Path) -> String {
 }
 
 /// Shipped files that pass the engine a pool no `MemoryPlan` sized, each with the reason at the call. A new entry is a decision to review.
-const HAND_DERIVED: [&str; 3] = [
+const HAND_DERIVED: [&str; 4] = [
     "crates/model/src/families/inkling2_loop/engine.rs",
     "crates/model/src/families/deepseek_v41/engine.rs",
+    "crates/model/src/families/lfm3/engine.rs",
     "crates/server/src/main.rs",
 ];
 

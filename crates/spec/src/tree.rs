@@ -95,7 +95,13 @@ impl DraftTree {
     /// A node's parent is shallower than it, so what is kept is a tree and the order is the pop order.
     pub fn limit_depth(&self, cap: usize) -> DraftTree {
         let mut map = vec![-1i32; self.len()];
-        let mut out = DraftTree { tokens: vec![], parents: vec![], depth: vec![], cand: vec![], neg_log_p: vec![] };
+        let mut out = DraftTree {
+            tokens: Vec::with_capacity(self.len()),
+            parents: Vec::with_capacity(self.len()),
+            depth: Vec::with_capacity(self.len()),
+            cand: Vec::with_capacity(self.len()),
+            neg_log_p: Vec::with_capacity(self.len()),
+        };
         for i in 0..self.len() {
             if self.depth[i] as usize > cap {
                 continue;
@@ -172,43 +178,81 @@ pub fn gumbel(seed: u64, position: u64, id: u64) -> f64 {
     -(-uniform(seed, position, id).ln()).ln()
 }
 
-/// One level's per-candidate log probabilities given the parent's index among the previous level's candidates.
-fn level_logp(l: &Lattice, p: &Policy, keyed: Option<(&Sampling, u64)>, d: usize, parent: usize) -> Vec<f64> {
+/// One level's per-candidate log probabilities given the parent's index among the previous level's candidates, written into the reused
+/// buffer `z` (zero allocation). `noise` is a lazily filled `[rows][k]` cache of the keyed Gumbel draw at `(seed, pos0 + d, id)`: the
+/// noise of a candidate depends only on its level and token, not on the path above it, so each level's `k` draws are computed once per
+/// round instead of once per heap expansion.
+fn level_logp_into(
+    l: &Lattice,
+    p: &Policy,
+    keyed: Option<(&Sampling, u64)>,
+    noise: &mut [f64],
+    d: usize,
+    parent: usize,
+    z: &mut Vec<f64>,
+) {
     let k = l.k;
     let t = keyed.map_or(1.0, |(s, _)| s.temperature.max(1e-6));
-    let mut z: Vec<f64> = (0..k)
-        .map(|c| {
-            let mut v = (l.unary[d * k + c] as f64 + p.edge * l.edge[(d * k + parent) * k + c] as f64) / t;
-            if let Some((s, pos0)) = keyed {
-                v += p.noise * gumbel(s.seed, pos0 + d as u64, l.ids[d * k + c] as u64);
+    if let Some((s, pos0)) = keyed {
+        let row = &mut noise[d * k..(d + 1) * k];
+        if row[0].is_nan() {
+            for (c, slot) in row.iter_mut().enumerate() {
+                *slot = gumbel(s.seed, pos0 + d as u64, l.ids[d * k + c] as u64);
             }
-            v / p.scale
-        })
-        .collect();
+        }
+    }
+    z.clear();
+    for c in 0..k {
+        let mut v = (l.unary[d * k + c] as f64 + p.edge * l.edge[(d * k + parent) * k + c] as f64) / t;
+        if keyed.is_some() {
+            v += p.noise * noise[d * k + c];
+        }
+        z.push(v / p.scale);
+    }
     let m = z.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     let lse = z.iter().map(|&x| (x - m).exp()).sum::<f64>().ln();
     for x in z.iter_mut() {
         *x = *x - m - lse;
     }
-    z
 }
 
 /// The best-first tree over `l` with at most `max_nodes` nodes. `keyed`: for a sampled request, its sampling and the absolute position of
 /// the first draft row (the anchor's position + 1); `None` for greedy. The first `n` nodes are the `n`-node tree, so a smaller budget is
 /// [`DraftTree::prefix`].
 pub fn best_first(l: &Lattice, keyed: Option<(&Sampling, u64)>, p: &Policy, max_nodes: usize) -> DraftTree {
-    let mut tree = DraftTree { tokens: vec![], parents: vec![], depth: vec![], cand: vec![], neg_log_p: vec![] };
-    let mut heap: BinaryHeap<Reverse<Entry>> = BinaryHeap::new();
-    let push = |heap: &mut BinaryHeap<Reverse<Entry>>, d: usize, parent_cand: usize, parent_node: i32, base: f64| {
-        let lp = level_logp(l, p, keyed, d, parent_cand);
-        let mut order: Vec<usize> = (0..l.k).collect();
-        order.sort_by(|&a, &b| lp[b].total_cmp(&lp[a]).then(a.cmp(&b)));
+    let mut tree = DraftTree {
+        tokens: Vec::with_capacity(max_nodes),
+        parents: Vec::with_capacity(max_nodes),
+        depth: Vec::with_capacity(max_nodes),
+        cand: Vec::with_capacity(max_nodes),
+        neg_log_p: Vec::with_capacity(max_nodes),
+    };
+    if l.rows == 0 || max_nodes == 0 {
+        return tree;
+    }
+    let mut heap: BinaryHeap<Reverse<Entry>> = BinaryHeap::with_capacity(max_nodes + p.branch + 1);
+    // reused scratch across every expansion: no per-pop heap allocations, and the keyed noise is computed once per level
+    let mut z: Vec<f64> = Vec::with_capacity(l.k);
+    let mut order: Vec<usize> = Vec::with_capacity(l.k);
+    let mut noise: Vec<f64> = if keyed.is_some() { vec![f64::NAN; l.rows * l.k] } else { Vec::new() };
+    let push = |heap: &mut BinaryHeap<Reverse<Entry>>,
+                d: usize,
+                parent_cand: usize,
+                parent_node: i32,
+                base: f64,
+                z: &mut Vec<f64>,
+                order: &mut Vec<usize>,
+                noise: &mut [f64]| {
+        level_logp_into(l, p, keyed, noise, d, parent_cand, z);
+        order.clear();
+        order.extend(0..l.k);
+        order.sort_by(|&a, &b| z[b].total_cmp(&z[a]).then(a.cmp(&b)));
         for &c in order.iter().take(p.branch) {
-            if !lp[c].is_finite() {
+            if !z[c].is_finite() {
                 break;
             }
             heap.push(Reverse(Entry {
-                score: base - lp[c],
+                score: base - z[c],
                 parent: parent_node,
                 token: l.ids[d * l.k + c],
                 depth: (d + 1) as u8,
@@ -216,10 +260,7 @@ pub fn best_first(l: &Lattice, keyed: Option<(&Sampling, u64)>, p: &Policy, max_
             }));
         }
     };
-    if l.rows == 0 || max_nodes == 0 {
-        return tree;
-    }
-    push(&mut heap, 0, 0, -1, 0.0);
+    push(&mut heap, 0, 0, -1, 0.0, &mut z, &mut order, &mut noise);
     while tree.len() < max_nodes {
         let Some(Reverse(e)) = heap.pop() else { break };
         let me = tree.len() as i32;
@@ -229,7 +270,7 @@ pub fn best_first(l: &Lattice, keyed: Option<(&Sampling, u64)>, p: &Policy, max_
         tree.cand.push(e.cand);
         tree.neg_log_p.push(e.score);
         if (e.depth as usize) < l.rows {
-            push(&mut heap, e.depth as usize, e.cand as usize, me, e.score);
+            push(&mut heap, e.depth as usize, e.cand as usize, me, e.score, &mut z, &mut order, &mut noise);
         }
     }
     tree
@@ -237,6 +278,11 @@ pub fn best_first(l: &Lattice, keyed: Option<(&Sampling, u64)>, p: &Policy, max_
 
 /// The most tokens one copy branch carries (the width of `measured_copy::COPY_Q`).
 pub const MAX_COPY: usize = crate::measured_copy::COPY_Q[0].len();
+
+/// The most tokens one copy chain may carry in a tree. Past the calibrated table's width [`MAX_COPY`] the chain is priced by
+/// `copy_q`'s clamp (its last column), so a long high-confidence match can still accept a whole copied line or block in one verify
+/// round; the tree never carries more copied tokens than the copy slice handed to [`with_copies`].
+pub const MAX_COPY_CHAIN: usize = 32;
 
 /// The probability that the `k`-th (0-based) token of a copy chain, produced by a match of `match_len` tokens, equals the target's, given the
 /// chain's tokens before it did (`measured_copy`).
@@ -257,6 +303,18 @@ pub struct CopyBranch<'a> {
     pub match_len: usize,
 }
 
+/// A chain of tokens copied from the stream's own text (`CopyDrafter::propose`) starting at the ANCHOR (a child of the root, depth 1):
+/// the continuation of the longest earlier match of the context's own suffix. Unlike [`CopyBranch`] it does not wait for the draft's
+/// picks to be accepted — the match lies wholly in the committed context, so the chain hangs straight off the anchor and merges into the
+/// draft tree: a node the tree already has under the same parent is reused, never duplicated.
+#[derive(Clone, Copy, Debug)]
+pub struct AnchorCopy<'a> {
+    /// The copied tokens, the continuation after the longest earlier match of the context's suffix.
+    pub copy: &'a [u32],
+    /// How many tokens that match spans (the context's suffix included).
+    pub match_len: usize,
+}
+
 /// The tree of [`best_first`] plus the draft's own picks path and a copy chain off the end of it, every node with its calibrated probability
 /// of lying on the accepted path, in order of decreasing probability (a node's probability never exceeds its parent's, so parents come
 /// first and a prefix of the order is a tree: the nested allocation of `gb_sched::plan_trees` works on it unchanged). A lattice node's
@@ -273,6 +331,45 @@ pub fn with_copy(
     mode: Mode,
     branch: Option<CopyBranch>,
 ) -> (DraftTree, Vec<f64>, Vec<bool>) {
+    with_copies(tree, l, keyed, p, mode, branch, None)
+}
+
+/// [`with_copy`] with up to two copy chains: the tail branch off the end of the draft's picks (`branch`, [`CopyBranch`]) and an
+/// anchor-root branch off the root (`anchor`, [`AnchorCopy`]). The anchor chain is walked from the root (`parent = -1`, depth 1); at
+/// each step it REUSES the tree's own child of the current parent when one carries the same token (zero duplicate children under a
+/// parent, zero wasted verify rows) and upgrades that node's probability to `max(node's, chain's)` (never above its parent's), or
+/// appends a new copied node priced at the previous node's probability times `copy_q(match_len, k)`. Both chains are then merged into
+/// one node set in decreasing-probability topological order (parents always before children, `prob[child] <= prob[parent]`), so
+/// `DraftTree::prefix` and `gb_sched::plan_trees` work unchanged. Without a usable branch/anchor this is [`with_copy`] with the other
+/// (and with neither, the plain tree).
+///
+/// Nothing here changes what is committed: the copied tokens are only more chances for a child to equal the sample drawn at its parent.
+pub fn with_copies(
+    tree: &DraftTree,
+    l: &Lattice,
+    keyed: Option<(&Sampling, u64)>,
+    p: &Policy,
+    mode: Mode,
+    branch: Option<CopyBranch>,
+    anchor: Option<AnchorCopy>,
+) -> (DraftTree, Vec<f64>, Vec<bool>) {
+    with_copies_scaled(tree, l, keyed, p, mode, branch, anchor, 1.0)
+}
+
+/// [`with_copies`] with the stream's calibration factor `tree_scale` applied to every NON-copied (lattice) node's probability for the
+/// probability ORDER the merged tree is returned in. Copied tokens are priced by `copy_q` alone and are never down-scaled by the
+/// DFlash2 stream factor (a copy chain's confidence was measured against a different model than the tree's calibration); a copied
+/// node's score is still capped at its parent's score so the returned order stays parent-first and non-increasing.
+pub fn with_copies_scaled(
+    tree: &DraftTree,
+    l: &Lattice,
+    keyed: Option<(&Sampling, u64)>,
+    p: &Policy,
+    mode: Mode,
+    branch: Option<CopyBranch>,
+    anchor: Option<AnchorCopy>,
+    tree_scale: f64,
+) -> (DraftTree, Vec<f64>, Vec<bool>) {
     struct Node {
         parent: i32,
         token: u32,
@@ -281,81 +378,151 @@ pub fn with_copy(
         prob: f64,
         copied: bool,
     }
-    let mut nodes: Vec<Node> = (0..tree.len())
-        .map(|i| Node {
+    // a branch whose picks are not all candidates of their levels is not usable (and drops only itself; an anchor branch still applies)
+    let branch = match branch.filter(|b| !b.copy.is_empty() && !b.picks.is_empty() && b.picks.len() <= l.rows) {
+        Some(b) => {
+            let pick_cand: Option<Vec<usize>> =
+                b.picks.iter().enumerate().map(|(d, &tok)| (0..l.k).find(|&c| l.ids[d * l.k + c] == tok)).collect();
+            pick_cand.map(|c| (b, c))
+        }
+        None => None,
+    };
+    let anchor = anchor.filter(|a| !a.copy.is_empty());
+    if branch.is_none() && anchor.is_none() {
+        let plain: Vec<f64> = (0..tree.len()).map(|i| calibrated(tree.raw(i), mode)).collect();
+        return (tree.clone(), plain, vec![false; tree.len()]);
+    }
+    let mut nodes: Vec<Node> = Vec::with_capacity(tree.len() + 2 * MAX_COPY_CHAIN + l.rows + 2);
+    for i in 0..tree.len() {
+        nodes.push(Node {
             parent: tree.parents[i],
             token: tree.tokens[i],
             depth: tree.depth[i],
             cand: tree.cand[i],
             prob: calibrated(tree.raw(i), mode),
             copied: false,
-        })
-        .collect();
-    let base_probs: Vec<f64> = nodes.iter().map(|n| n.prob).collect();
-    let plain = || (tree.clone(), base_probs.clone(), vec![false; tree.len()]);
-    let Some(b) = branch.filter(|b| !b.copy.is_empty() && !b.picks.is_empty() && b.picks.len() <= l.rows) else {
-        return plain();
-    };
-    let mut at: std::collections::HashMap<(i32, u32), usize> =
-        nodes.iter().enumerate().map(|(i, n)| ((n.parent, n.token), i)).collect();
+        });
+    }
+    let mut at: std::collections::HashMap<(i32, u32), usize> = std::collections::HashMap::with_capacity(nodes.len() * 2 + 8);
+    for (i, n) in nodes.iter().enumerate() {
+        at.insert((n.parent, n.token), i);
+    }
     // the picks path: every pick must be a candidate of its level; each node of it that the search has not reached joins with its own probability
-    let (mut parent, mut parent_cand, mut neg) = (-1i32, 0usize, 0.0f64);
-    for (d, &tok) in b.picks.iter().enumerate() {
-        let Some(c) = (0..l.k).find(|&c| l.ids[d * l.k + c] == tok) else { return plain() };
-        neg -= level_logp(l, p, keyed, d, parent_cand)[c];
-        let idx = match at.get(&(parent, tok)) {
-            Some(&i) => i,
-            None => {
-                nodes.push(Node {
-                    parent,
-                    token: tok,
-                    depth: (d + 1) as u8,
-                    cand: c as u8,
-                    prob: calibrated((-neg).exp(), mode),
-                    copied: false,
-                });
-                at.insert((parent, tok), nodes.len() - 1);
-                nodes.len() - 1
+    if let Some((b, pick_cand)) = branch {
+        let mut z: Vec<f64> = Vec::with_capacity(l.k);
+        let mut noise: Vec<f64> = if keyed.is_some() { vec![f64::NAN; l.rows * l.k] } else { Vec::new() };
+        let (mut parent, mut parent_cand, mut neg) = (-1i32, 0usize, 0.0f64);
+        for (d, &tok) in b.picks.iter().enumerate() {
+            let c = pick_cand[d];
+            level_logp_into(l, p, keyed, &mut noise, d, parent_cand, &mut z);
+            neg -= z[c];
+            let idx = match at.get(&(parent, tok)) {
+                Some(&i) => i,
+                None => {
+                    nodes.push(Node {
+                        parent,
+                        token: tok,
+                        depth: (d + 1) as u8,
+                        cand: c as u8,
+                        prob: calibrated((-neg).exp(), mode),
+                        copied: false,
+                    });
+                    at.insert((parent, tok), nodes.len() - 1);
+                    nodes.len() - 1
+                }
+            };
+            parent = idx as i32;
+            parent_cand = c;
+        }
+        // a node is never likelier than its parent, EXACTLY: the probabilities are floating point (the picks path's sums, the calibration's knots)
+        // and the allocation's contract (a prefix of the order is a tree) needs parents first, which a one-ulp inversion between a certain pick and
+        // its parent would break in a release build (`nodes` is in parent-first arrival order, so one forward pass is enough)
+        for i in 0..nodes.len() {
+            let par = nodes[i].parent;
+            if par >= 0 {
+                debug_assert!((par as usize) < i, "node {i} arrives before its parent {par}");
+                let cap = nodes[par as usize].prob;
+                if nodes[i].prob > cap {
+                    nodes[i].prob = cap;
+                }
             }
-        };
-        parent = idx as i32;
-        parent_cand = c;
+        }
+        let mut prob = nodes[parent as usize].prob;
+        let mut depth = b.picks.len();
+        for (k, &tok) in b.copy.iter().take(MAX_COPY_CHAIN).enumerate() {
+            prob *= copy_q(b.match_len, k);
+            depth += 1;
+            let idx = match at.get(&(parent, tok)) {
+                Some(&i) => i,
+                None => {
+                    nodes.push(Node { parent, token: tok, depth: depth.min(255) as u8, cand: 0, prob, copied: true });
+                    at.insert((parent, tok), nodes.len() - 1);
+                    nodes.len() - 1
+                }
+            };
+            parent = idx as i32;
+            // a node that was already there keeps its own probability; the chain goes on below it
+            prob = nodes[idx].prob;
+        }
     }
-    // a node is never likelier than its parent, EXACTLY: the probabilities are floating point (the picks path's sums, the calibration's knots)
-    // and the allocation's contract (a prefix of the order is a tree) needs parents first, which a one-ulp inversion between a certain pick and
-    // its parent would break in a release build (`nodes` is in parent-first arrival order, so one forward pass is enough)
-    let parent_of: Vec<i32> = nodes.iter().map(|n| n.parent).collect();
-    let mut probs_now: Vec<f64> = nodes.iter().map(|n| n.prob).collect();
-    cap_at_parent(&mut probs_now, &parent_of);
-    for (n, &p) in nodes.iter_mut().zip(&probs_now) {
-        n.prob = p;
+    // the anchor-root copy chain: walk it from the root, REUSING a node the tree already has under the same parent (upgrading its
+    // probability to the chain's when the chain is more confident, never above the parent's) or appending a copied node. `nodes` is in
+    // parent-first arrival order and each step's parent is the previous step's node, so after each step `prob[node] <= prob[parent]`
+    // holds and every later child of an upgraded node stays at or below it.
+    if let Some(a) = anchor {
+        let mut parent = -1i32;
+        for (k, &tok) in a.copy.iter().take(MAX_COPY_CHAIN).enumerate() {
+            let base = if parent < 0 { 1.0 } else { nodes[parent as usize].prob };
+            let prob = (base * copy_q(a.match_len, k)).min(base);
+            let depth = if parent < 0 { 1 } else { nodes[parent as usize].depth as usize + 1 };
+            let idx = match at.get(&(parent, tok)) {
+                Some(&i) => {
+                    // reuse the existing node: raise its probability to the chain's (clamped at the parent's) and mark it copied
+                    if prob > nodes[i].prob {
+                        nodes[i].prob = prob;
+                    }
+                    nodes[i].copied = true;
+                    i
+                }
+                None => {
+                    nodes.push(Node { parent, token: tok, depth: depth.min(255) as u8, cand: 0, prob, copied: true });
+                    at.insert((parent, tok), nodes.len() - 1);
+                    nodes.len() - 1
+                }
+            };
+            parent = idx as i32;
+        }
     }
-    let mut prob = nodes[parent as usize].prob;
-    let mut depth = b.picks.len();
-    for (k, &tok) in b.copy.iter().take(MAX_COPY).enumerate() {
-        prob *= copy_q(b.match_len, k);
-        depth += 1;
-        let idx = match at.get(&(parent, tok)) {
-            Some(&i) => i,
-            None => {
-                nodes.push(Node { parent, token: tok, depth: depth.min(255) as u8, cand: 0, prob, copied: true });
-                at.insert((parent, tok), nodes.len() - 1);
-                nodes.len() - 1
-            }
-        };
-        parent = idx as i32;
-        // a node that was already there keeps its own probability; the chain goes on below it
-        prob = nodes[idx].prob;
-    }
-    // decreasing probability, parents first: ties by depth, then by arrival
+    // decreasing probability, parents first: ties by depth, then by arrival. With a stream scale, lattice nodes are ordered by their
+    // scaled probability while copied nodes keep their full `copy_q` price (capped at their parent's score so parents still come first).
     let mut order: Vec<usize> = (0..nodes.len()).collect();
-    order.sort_by(|&a, &b| nodes[b].prob.total_cmp(&nodes[a].prob).then(nodes[a].depth.cmp(&nodes[b].depth)).then(a.cmp(&b)));
+    if tree_scale == 1.0 {
+        order.sort_by(|&a, &b| nodes[b].prob.total_cmp(&nodes[a].prob).then(nodes[a].depth.cmp(&nodes[b].depth)).then(a.cmp(&b)));
+    } else {
+        let mut score = vec![0.0f64; nodes.len()];
+        for i in 0..nodes.len() {
+            let own = if nodes[i].copied { nodes[i].prob } else { nodes[i].prob * tree_scale };
+            let own = own.min(1.0).max(0.0);
+            score[i] = match nodes[i].parent {
+                par if par >= 0 => own.min(score[par as usize]),
+                _ => own,
+            };
+        }
+        order.sort_by(|&a, &b| score[b].total_cmp(&score[a]).then(nodes[a].depth.cmp(&nodes[b].depth)).then(a.cmp(&b)));
+    }
     let mut place = vec![0usize; nodes.len()];
     for (new, &old) in order.iter().enumerate() {
         place[old] = new;
     }
-    let mut out = DraftTree { tokens: vec![], parents: vec![], depth: vec![], cand: vec![], neg_log_p: vec![] };
-    let (mut probs, mut copied) = (Vec::with_capacity(nodes.len()), Vec::with_capacity(nodes.len()));
+    let n_out = nodes.len();
+    let mut out = DraftTree {
+        tokens: Vec::with_capacity(n_out),
+        parents: Vec::with_capacity(n_out),
+        depth: Vec::with_capacity(n_out),
+        cand: Vec::with_capacity(n_out),
+        neg_log_p: Vec::with_capacity(n_out),
+    };
+    let (mut probs, mut copied) = (Vec::with_capacity(n_out), Vec::with_capacity(n_out));
     for &old in &order {
         let n = &nodes[old];
         // a parent has a probability at least its child's and a smaller depth, so it was placed first
@@ -376,11 +543,34 @@ pub fn with_copy(
 /// a node from one and not from the others would price every later node by the wrong probability.
 pub fn limit_depth_with(tree: DraftTree, model: Vec<f64>, copied: Vec<bool>, cap: usize) -> (DraftTree, Vec<f64>, Vec<bool>) {
     assert!(model.len() == tree.len() && copied.len() == tree.len());
-    let keep: Vec<usize> = (0..tree.len()).filter(|&k| tree.depth[k] as usize <= cap).collect();
-    if keep.len() == tree.len() {
+    if tree.depth.iter().all(|&d| d as usize <= cap) {
         return (tree, model, copied);
     }
-    (tree.limit_depth(cap), keep.iter().map(|&k| model[k]).collect(), keep.iter().map(|&k| copied[k]).collect())
+    let len = tree.len();
+    let mut map = vec![-1i32; len];
+    let mut out = DraftTree {
+        tokens: Vec::with_capacity(len),
+        parents: Vec::with_capacity(len),
+        depth: Vec::with_capacity(len),
+        cand: Vec::with_capacity(len),
+        neg_log_p: Vec::with_capacity(len),
+    };
+    let mut mp = Vec::with_capacity(len);
+    let mut mc = Vec::with_capacity(len);
+    for i in 0..len {
+        if tree.depth[i] as usize > cap {
+            continue;
+        }
+        map[i] = out.len() as i32;
+        out.tokens.push(tree.tokens[i]);
+        out.parents.push(if tree.parents[i] < 0 { -1 } else { map[tree.parents[i] as usize] });
+        out.depth.push(tree.depth[i]);
+        out.cand.push(tree.cand[i]);
+        out.neg_log_p.push(tree.neg_log_p[i]);
+        mp.push(model[i]);
+        mc.push(copied[i]);
+    }
+    (out, mp, mc)
 }
 
 /// Make no node likelier than its parent (`parent[i] < i`, -1 for a child of the anchor), in one forward pass. Probabilities that come from
@@ -833,6 +1023,188 @@ mod tests {
                 assert!((0..pre.len()).all(|i| pre.parents[i] < i as i32), "prefix {n} is not a tree");
             }
         }
+    }
+
+    /// Every node valid: parents first, depths one past the parent's, probabilities monotone down every edge and decreasing in the
+    /// tree's order, no two children of one parent with the same token.
+    fn assert_valid_tree(m: &DraftTree, probs: &[f64]) {
+        assert_eq!(m.len(), probs.len());
+        for i in 0..m.len() {
+            let par = m.parents[i];
+            assert!(par < i as i32, "node {i} sits before its parent {par}");
+            assert_eq!(m.depth[i] as usize, if par < 0 { 1 } else { m.depth[par as usize] as usize + 1 });
+            if par >= 0 {
+                assert!(probs[par as usize] >= probs[i], "node {i} outweighs its parent");
+            }
+            if i > 0 {
+                assert!(probs[i - 1] >= probs[i], "not in order of decreasing probability at {i}");
+            }
+        }
+        for i in 0..m.len() {
+            for j in i + 1..m.len() {
+                assert!(!(m.parents[i] == m.parents[j] && m.tokens[i] == m.tokens[j]), "duplicate child under one parent");
+            }
+        }
+        for n in 0..=m.len() {
+            let pre = m.prefix(n);
+            assert!((0..pre.len()).all(|i| pre.parents[i] < i as i32), "prefix {n} is not a tree");
+        }
+    }
+
+    #[test]
+    fn with_copy_is_with_copies_without_an_anchor() {
+        let l = lattice(11, 7, 16);
+        let pol = Policy::default();
+        let t = best_first(&l, None, &pol, 20);
+        let picks = greedy_chain(&l);
+        let copy: Vec<u32> = (0..8).map(|i| 650_000 + i).collect();
+        let b = Some(CopyBranch { picks: &picks, copy: &copy, match_len: 10 });
+        assert_eq!(
+            with_copy(&t, &l, None, &pol, Mode::Sampled, b),
+            with_copies(&t, &l, None, &pol, Mode::Sampled, b, None),
+            "the old entry point is the new one without an anchor branch"
+        );
+    }
+
+    #[test]
+    fn an_anchor_copy_chain_reuses_shared_prefix_nodes_and_keeps_a_valid_tree() {
+        let l = lattice(11, 7, 16);
+        let pol = Policy::default();
+        let t = best_first(&l, None, &pol, 20);
+        let base: Vec<f64> = (0..t.len()).map(|i| calibrated(t.raw(i), Mode::Greedy)).collect();
+        // make the copy chain start along an existing root -> child path of the plain tree: both nodes must be reused, not duplicated
+        let child = (0..t.len()).find(|&i| t.parents[i] == 0).expect("a child of the root");
+        let mut copy = vec![t.tokens[0], t.tokens[child]];
+        copy.extend((0..28).map(|i| 800_000 + i)); // 30 tokens, past the table's 24 columns
+        assert_eq!(copy.len(), 30);
+        let (m, probs, copied) =
+            with_copies(&t, &l, None, &pol, Mode::Greedy, None, Some(AnchorCopy { copy: &copy, match_len: 24 }));
+        assert_valid_tree(&m, &probs);
+        // every plain node is still there exactly once; the two shared prefix nodes were reused (only the new copy tokens were added)
+        assert_eq!(m.len(), t.len() + copy.len() - 2, "shared prefix reused, not duplicated");
+        assert!(copied.iter().filter(|&&c| c).count() >= copy.len());
+        for i in 0..t.len() {
+            let path = root_path(&t, i);
+            let j = (0..m.len()).find(|&j| root_path(&m, j) == path).expect("a lattice node was lost");
+            assert!(probs[j] >= base[i] - 1e-12, "an anchor copy never lowers an existing node's probability");
+        }
+        // each copied token's node sits at depth k+1 off the root along the copy chain, at the chain's probability (or higher when
+        // it was an existing node upgraded by the chain)
+        let mut node: i32 = -1;
+        let mut prob = 1.0f64;
+        for (k, &tok) in copy.iter().enumerate() {
+            prob = (prob * copy_q(24, k)).min(prob);
+            let j = (0..m.len()).find(|&j| m.parents[j] == node && m.tokens[j] == tok).expect("the copy chain is broken");
+            assert_eq!(m.depth[j] as usize, k + 1);
+            assert!(copied[j]);
+            if tok >= 800_000 {
+                assert!((probs[j] - prob).abs() < 1e-12, "new copy token {k}: {} vs {prob}", probs[j]);
+            }
+            // the chain continues below the node at its actual probability
+            prob = probs[j];
+            node = j as i32;
+        }
+        // tokens past MAX_COPY_CHAIN are not carried
+        let long: Vec<u32> = (0..40).map(|i| 900_000 + i).collect();
+        let (m2, p2, _) = with_copies(&t, &l, None, &pol, Mode::Greedy, None, Some(AnchorCopy { copy: &long, match_len: 30 }));
+        assert_valid_tree(&m2, &p2);
+        assert_eq!(m2.len(), t.len() + MAX_COPY_CHAIN);
+        // a 32-token chain is the most one copy branch can add
+        let exact: Vec<u32> = (0..MAX_COPY_CHAIN as u32).map(|i| 950_000 + i).collect();
+        let (m3, p3, _) = with_copies(&t, &l, None, &pol, Mode::Greedy, None, Some(AnchorCopy { copy: &exact, match_len: 30 }));
+        assert_valid_tree(&m3, &p3);
+        assert_eq!(m3.depth.iter().copied().max().unwrap() as usize, MAX_COPY_CHAIN);
+    }
+
+    #[test]
+    fn anchor_and_tail_copy_merge_together_in_one_valid_tree() {
+        let l = lattice(7, 7, 16);
+        let pol = Policy::default();
+        let s = Sampling { seed: 9, temperature: 0.8, top_k: 20, top_p: 0.95, min_p: 0.0 };
+        for (keyed, mode) in [(None, Mode::Greedy), (Some((&s, 100u64)), Mode::Sampled)] {
+            let t = best_first(&l, keyed, &pol, 24);
+            let picks = greedy_chain(&l);
+            let tail: Vec<u32> = (0..10).map(|i| 700_000 + i).collect();
+            let anchor: Vec<u32> = (0..12).map(|i| 720_000 + i).collect();
+            let (m, probs, copied) = with_copies(
+                &t,
+                &l,
+                keyed,
+                &pol,
+                mode,
+                Some(CopyBranch { picks: &picks, copy: &tail, match_len: 8 }),
+                Some(AnchorCopy { copy: &anchor, match_len: 12 }),
+            );
+            assert_eq!((m.len(), probs.len(), copied.len()), (m.len(), m.len(), m.len()));
+            assert_valid_tree(&m, &probs);
+            // both chains are present as paths from the root
+            let tail_path: Vec<u32> = picks.iter().chain(tail.iter()).copied().collect();
+            for want_path in [anchor.clone(), tail_path] {
+                let j = (0..m.len()).find(|&j| root_path(&m, j) == want_path).expect("a copy chain was lost in the merge");
+                assert!(copied[j]);
+            }
+            // the anchor chain is depth 1..=12, the tail chain 7 + 1..=10
+            let maxd = m.depth.iter().copied().max().unwrap() as usize;
+            assert_eq!(maxd, picks.len() + tail.len());
+        }
+    }
+
+    #[test]
+    fn stream_scaling_orders_the_tree_against_full_price_copies() {
+        let l = lattice(19, 15, 16);
+        let pol = Policy::default();
+        let t = best_first(&l, None, &pol, 47);
+        let copy: Vec<u32> = (0..32).map(|i| 500_000 + i).collect();
+        let anchor = Some(AnchorCopy { copy: &copy, match_len: 6 });
+        let (plain, base_model, base_copied) = with_copies(&t, &l, None, &pol, Mode::Greedy, None, anchor);
+        let (scaled, scaled_model, scaled_copied) = with_copies_scaled(&t, &l, None, &pol, Mode::Greedy, None, anchor, 0.25);
+        assert_eq!(scaled_copied.iter().filter(|&&c| c).count(), 32);
+        assert_eq!(base_copied.iter().filter(|&&c| c).count(), 32);
+        // copied node model probabilities are exactly what copy_q prices, untouched by the stream factor
+        for (i, &tok) in copy.iter().enumerate() {
+            let want = (0..scaled.len()).find(|&j| scaled_copied[j] && scaled.tokens[j] == tok).unwrap();
+            let orig = (0..plain.len()).find(|&j| base_copied[j] && plain.tokens[j] == tok).unwrap();
+            assert!((scaled_model[want] - base_model[orig]).abs() < 1e-12, "copy {i} was re-priced by the scale");
+            let cum: f64 = (0..=i).map(|k| copy_q(6, k)).product();
+            assert!((scaled_model[want] - cum).abs() < 1e-12, "copy {i}: {} vs {cum}", scaled_model[want]);
+            // lowering the lattice scale can only move a copied node earlier or keep it in place
+            assert!(want <= orig, "copy {i}: rank moved from {orig} to {want}");
+        }
+        // the full-price copy chain fills a good share of the 31-node (32-row) bucket against down-scaled lattice nodes
+        let in_bucket = (0..scaled.len().min(31)).filter(|&j| scaled_copied[j]).count();
+        assert!(in_bucket >= 8, "only {in_bucket} copy nodes landed in the 31-node bucket");
+    }
+
+    #[test]
+    fn tree_search_and_copy_merge_stay_under_30us() {
+        // one full-cost round's host search: best-first over the 15-level x 16-candidate DFlash2 lattice (47 nodes) plus a 32-token
+        // copy chain merged into the tree. Warm up, then time 200 runs and check the median; catches accidental O(N^2) scans or
+        // per-node heap churn in `best_first`, `with_copies_scaled` or `limit_depth_with`.
+        let l = lattice(23, 15, 16);
+        let pol = Policy::default();
+        let picks = greedy_chain(&l);
+        let copy: Vec<u32> = (0..32).map(|i| 500_000 + i).collect();
+        let branch = Some(CopyBranch { picks: &picks, copy: &copy, match_len: 6 });
+        let anchor = Some(AnchorCopy { copy: &copy, match_len: 6 });
+        let one = || {
+            let t = best_first(&l, None, &pol, 47);
+            let (m, probs, copied) = with_copies_scaled(&t, &l, None, &pol, Mode::Sampled, branch, anchor, 0.8);
+            let _ = limit_depth_with(m, probs, copied, 31);
+        };
+        for _ in 0..10 {
+            one();
+        }
+        let mut samples: Vec<f64> = Vec::with_capacity(200);
+        for _ in 0..200 {
+            let t0 = std::time::Instant::now();
+            one();
+            samples.push(t0.elapsed().as_secs_f64() * 1e6);
+        }
+        samples.sort_by(|a, b| a.total_cmp(b));
+        let median = samples[samples.len() / 2];
+        let budget = if cfg!(debug_assertions) { 400.0 } else { 30.0 };
+        eprintln!("tree search + 32-token copy merge median {median:.1} us");
+        assert!(median < budget, "tree search + 32-token copy merge took {median:.1} us (budget {budget} us)");
     }
 
     #[test]

@@ -121,6 +121,17 @@ mod ffi {
             k: i32,
             stream: *mut c_void,
         ) -> i32;
+        /// [`gb_exl3_rotate_in_n`] into the decode kernel's fragment order (the `NT = 2` grouped path, 17..32 rows).
+        pub fn gb_exl3_rotate_in_frag_n(
+            x: *const *const c_void,
+            x_dtype: i32,
+            suh: *const *const c_void,
+            xh: *const *mut c_void,
+            n: i32,
+            m: i32,
+            k: i32,
+            stream: *mut c_void,
+        ) -> i32;
         #[allow(clippy::too_many_arguments)]
         pub fn gb_exl3_rotate_out_sk_n(
             c: *const *const c_void,
@@ -137,6 +148,26 @@ mod ffi {
         /// n layers of one K, plan and width in one launch of the decode kernel's blocks (see [`forward_batch`]).
         #[allow(clippy::too_many_arguments)]
         pub fn gb_exl3_linear_grouped_pre(
+            xh: *const *mut c_void,
+            trellis: *const *const c_void,
+            ns: *const i32,
+            svh: *const *const c_void,
+            bias: *const *const c_void,
+            y: *const *mut c_void,
+            z: *const *mut c_void,
+            n: i32,
+            m: i32,
+            k: i32,
+            bits: i32,
+            codebook: i32,
+            sk: i32,
+            wk: i32,
+            y_dtype: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        /// [`gb_exl3_linear_grouped_pre`] for 1..32 rows with an explicit plan: `sk == 1` finishes into `y` directly.
+        #[allow(clippy::too_many_arguments)]
+        pub fn gb_exl3_linear_grouped_plan(
             xh: *const *mut c_void,
             trellis: *const *const c_void,
             ns: *const i32,
@@ -336,6 +367,282 @@ pub fn forward_batch(
     {
         let _ = (xf_bytes, off, xp, suhp, xhp, zp, svhp, biasp, yp, ns, sks, wks, regions, st);
         Err(CudaError(-1))
+    }
+}
+
+/// The most rows [`forward_batch_plan`] groups into one launch: two 16-row decode passes (`NT = 2`).
+const PLAN_MAX_ROWS: usize = 32;
+
+/// The workspace [`forward_batch_plan`] needs for `m` rows and `sk` splits: every layer's planned decode
+/// workspace side by side, each 256-byte aligned. With `sk == 1` there are no split partials, so a layer's region
+/// is only its rotated input.
+pub fn batch_workspace_bytes_plan(layers: &[&Exl3Weights], m: usize, sk: usize) -> usize {
+    layers.iter().map(|w| w.workspace_bytes_plan(m, sk).div_ceil(256) * 256).sum()
+}
+
+/// The decode path on `n` independent BF16 layers of one K at once with an explicit `(sk, wk)` plan, 1 <= m <= 32,
+/// row invariant: one launch rotates every layer's input (`xs[i]` `[m, K]` by its own `suh`, into its own
+/// workspace region; `gb_exl3_rotate_in_n` up to 16 rows, `gb_exl3_rotate_in_frag_n` above), then every layer's
+/// decode runs as ONE launch of all their blocks (`gb_exl3_linear_grouped_plan`): with `sk == 1` each block
+/// rotates and stores its rows straight into `ys[i]` (no partials, no finish launch), with `sk > 1` the partials
+/// go to the workspace and `gb_exl3_rotate_out_sk_n` finishes every layer into `ys[i]`. A layer's bits are its own
+/// [`Exl3Weights::forward_plan`]'s: every block does the single launch's arithmetic for its layer, row and
+/// 128-column block. Layers of different K, k2, bits or codebook (or `m > 32`) fall back to one
+/// [`Exl3Weights::forward_plan`] a layer. `xs` may repeat a buffer. Even `k2` only; asynchronous on `st`; `ws`
+/// needs [`batch_workspace_bytes_plan`] bytes.
+#[allow(clippy::too_many_arguments)]
+pub fn forward_batch_plan(
+    layers: &[&Exl3Weights],
+    xs: &[&DevBuf],
+    ys: &mut [&mut DevBuf],
+    m: usize,
+    sk: usize,
+    wk: usize,
+    ws: &mut DevBuf,
+    st: &Stream,
+) -> Result<(), CudaError> {
+    let n = layers.len();
+    let k = layers.first().map_or(0, |w| w.k);
+    if n == 0
+        || n > BATCH_MAX_LAYERS
+        || xs.len() != n
+        || ys.len() != n
+        || m == 0
+        || sk == 0
+        || ws.bytes() < batch_workspace_bytes_plan(layers, m, sk)
+    {
+        return Err(INVALID);
+    }
+    let uniform = m <= PLAN_MAX_ROWS
+        && layers.iter().all(|w| w.k == k && w.k2 % 2 == 0)
+        && layers.iter().all(|w| w.k2 == layers[0].k2 && w.bits == layers[0].bits && w.codebook == layers[0].codebook);
+    if !uniform {
+        for (i, w) in layers.iter().enumerate() {
+            w.forward_plan(xs[i], &mut *ys[i], m, sk, wk, &mut *ws, st)?;
+        }
+        return Ok(());
+    }
+    let (x_dtype, y_dtype) = (Dtype::BF16, Dtype::BF16);
+    for (i, w) in layers.iter().enumerate() {
+        if xs[i].bytes() < m * k * x_dtype.size() || ys[i].bytes() < m * w.n * y_dtype.size() {
+            return Err(INVALID);
+        }
+    }
+    let xf_bytes = |w: &Exl3Weights| ((m + 15) / 16 * 16 * w.k * 2).div_ceil(256) * 256; // the C xf_bytes
+    let mut off = 0usize;
+    let mut xp: Vec<*const core::ffi::c_void> = Vec::with_capacity(n);
+    let mut suhp: Vec<*const core::ffi::c_void> = Vec::with_capacity(n);
+    let mut xhp: Vec<*mut core::ffi::c_void> = Vec::with_capacity(n);
+    let mut zp: Vec<*mut core::ffi::c_void> = Vec::with_capacity(n);
+    let mut svhp: Vec<*const core::ffi::c_void> = Vec::with_capacity(n);
+    let mut biasp: Vec<*const core::ffi::c_void> = Vec::with_capacity(n);
+    let mut yp: Vec<*mut core::ffi::c_void> = Vec::with_capacity(n);
+    let mut ns: Vec<i32> = Vec::with_capacity(n);
+    let mut sks: Vec<i32> = Vec::with_capacity(n);
+    for (i, w) in layers.iter().enumerate() {
+        let bytes = w.workspace_bytes_plan(m, sk);
+        if bytes == 0 {
+            return Err(INVALID);
+        }
+        xp.push(xs[i].ptr() as *const _);
+        suhp.push(w.suh.ptr() as *const _);
+        xhp.push(ws.ptr_at(off));
+        zp.push(if sk > 1 { ws.ptr_at(off + xf_bytes(w)) } else { core::ptr::null_mut() });
+        svhp.push(w.svh.ptr() as *const _);
+        biasp.push(w.bias.as_ref().map_or(core::ptr::null(), |b| b.ptr() as *const _));
+        yp.push(ys[i].ptr());
+        ns.push(w.n as i32);
+        sks.push(sk as i32);
+        off += bytes.div_ceil(256) * 256;
+    }
+    #[cfg(not(gb_no_cuda))]
+    unsafe {
+        if m <= 16 {
+            CudaError::check(ffi::gb_exl3_rotate_in_n(
+                xp.as_ptr(),
+                x_dtype as i32,
+                suhp.as_ptr(),
+                xhp.as_ptr(),
+                n as i32,
+                m as i32,
+                k as i32,
+                st.raw(),
+            ))?;
+        } else {
+            CudaError::check(ffi::gb_exl3_rotate_in_frag_n(
+                xp.as_ptr(),
+                x_dtype as i32,
+                suhp.as_ptr(),
+                xhp.as_ptr(),
+                n as i32,
+                m as i32,
+                k as i32,
+                st.raw(),
+            ))?;
+        }
+        let tp: Vec<*const core::ffi::c_void> = layers.iter().map(|w| w.trellis.ptr() as *const _).collect();
+        CudaError::check(ffi::gb_exl3_linear_grouped_plan(
+            xhp.as_ptr(),
+            tp.as_ptr(),
+            ns.as_ptr(),
+            svhp.as_ptr(),
+            biasp.as_ptr(),
+            yp.as_ptr(),
+            zp.as_ptr(),
+            n as i32,
+            m as i32,
+            k as i32,
+            layers[0].bits as i32,
+            codebook_code(layers[0].codebook),
+            sk as i32,
+            wk as i32,
+            y_dtype as i32,
+            st.raw(),
+        ))?;
+        if sk == 1 {
+            return Ok(()); // the grouped blocks stored each layer's rows themselves
+        }
+        let cp: Vec<*const core::ffi::c_void> = zp.iter().map(|p| *p as *const _).collect();
+        CudaError::check(ffi::gb_exl3_rotate_out_sk_n(
+            cp.as_ptr(),
+            svhp.as_ptr(),
+            biasp.as_ptr(),
+            yp.as_ptr(),
+            ns.as_ptr(),
+            sks.as_ptr(),
+            n as i32,
+            m as i32,
+            y_dtype as i32,
+            st.raw(),
+        ))
+    }
+    #[cfg(gb_no_cuda)]
+    {
+        for (i, w) in layers.iter().enumerate() {
+            w.forward_plan(xs[i], &mut *ys[i], m, sk, wk, &mut *ws, st)?;
+        }
+        let _ = (x_dtype, y_dtype, xf_bytes, off, xp, suhp, xhp, zp, svhp, biasp, yp, ns, sks);
+        Ok(())
+    }
+}
+
+/// The decode path on `n` independent BF16 layers of one K at once over inputs ALREADY rotated into the decode
+/// kernel's layout, with an explicit `(sk, wk)` plan, 1 <= m <= 32: `xhs[i]` is `[m, K]` fp16 row-major (the
+/// `rot_in` layout) up to 16 rows and the mma A-fragment order of the two 16-row tiles (the `rot_in_frag` layout)
+/// at 17..32 rows, so no `rot_in` launch runs at all (the caller rotated the activations into it, via
+/// `forward_plan_prerotated`'s contract). Every layer's decode runs as ONE launch of all their blocks
+/// (`gb_exl3_linear_grouped_plan`) over those buffers: with `sk == 1` each block stores its rows straight into
+/// `ys[i]` (no partials, no `Z` buffer and no finish launch), with `sk > 1` the partials go to `ws` and
+/// `gb_exl3_rotate_out_sk_n` finishes every layer into `ys[i]`. A layer's bits are its own
+/// [`Exl3Weights::forward_plan_prerotated`]'s (and so its [`Exl3Weights::forward_plan`]'s on the same rotated
+/// input), bit for bit. Layers of different K, k2, bits or codebook (or `m > 32`) fall back to one
+/// [`Exl3Weights::forward_plan_prerotated`] a layer. `xhs` may repeat a buffer. Even `k2` only; asynchronous on
+/// `st`; `ws` needs [`batch_workspace_bytes_plan`] bytes (the rotated-input part is unused; only the `sk > 1`
+/// split partials are written, at the same layer offsets `forward_batch_plan` uses).
+#[allow(clippy::too_many_arguments)]
+pub fn forward_batch_plan_prerotated(
+    layers: &[&Exl3Weights],
+    xhs: &[&DevBuf],
+    ys: &mut [&mut DevBuf],
+    m: usize,
+    sk: usize,
+    wk: usize,
+    ws: &mut DevBuf,
+    st: &Stream,
+) -> Result<(), CudaError> {
+    let n = layers.len();
+    let k = layers.first().map_or(0, |w| w.k);
+    if n == 0
+        || n > BATCH_MAX_LAYERS
+        || xhs.len() != n
+        || ys.len() != n
+        || m == 0
+        || sk == 0
+        || ws.bytes() < batch_workspace_bytes_plan(layers, m, sk)
+    {
+        return Err(INVALID);
+    }
+    let uniform = m <= PLAN_MAX_ROWS
+        && layers.iter().all(|w| w.k == k && w.k2 % 2 == 0)
+        && layers.iter().all(|w| w.k2 == layers[0].k2 && w.bits == layers[0].bits && w.codebook == layers[0].codebook);
+    if !uniform {
+        for (i, w) in layers.iter().enumerate() {
+            w.forward_plan_prerotated(xhs[i], &mut *ys[i], m, sk, wk, &mut *ws, st)?;
+        }
+        return Ok(());
+    }
+    let y_dtype = Dtype::BF16;
+    for (i, w) in layers.iter().enumerate() {
+        if xhs[i].bytes() < m * k * 2 || ys[i].bytes() < m * w.n * y_dtype.size() {
+            return Err(INVALID);
+        }
+    }
+    let xf_bytes = |w: &Exl3Weights| ((m + 15) / 16 * 16 * w.k * 2).div_ceil(256) * 256; // the C xf_bytes
+    let mut off = 0usize;
+    let mut xhp: Vec<*mut core::ffi::c_void> = Vec::with_capacity(n);
+    let mut zp: Vec<*mut core::ffi::c_void> = Vec::with_capacity(n);
+    let mut svhp: Vec<*const core::ffi::c_void> = Vec::with_capacity(n);
+    let mut biasp: Vec<*const core::ffi::c_void> = Vec::with_capacity(n);
+    let mut yp: Vec<*mut core::ffi::c_void> = Vec::with_capacity(n);
+    let mut ns: Vec<i32> = Vec::with_capacity(n);
+    let mut sks: Vec<i32> = Vec::with_capacity(n);
+    for (i, w) in layers.iter().enumerate() {
+        let bytes = w.workspace_bytes_plan(m, sk);
+        if bytes == 0 {
+            return Err(INVALID);
+        }
+        // the caller's already-rotated input, never copied into the workspace
+        xhp.push(xhs[i].ptr());
+        zp.push(if sk > 1 { ws.ptr_at(off + xf_bytes(w)) } else { core::ptr::null_mut() });
+        svhp.push(w.svh.ptr() as *const _);
+        biasp.push(w.bias.as_ref().map_or(core::ptr::null(), |b| b.ptr() as *const _));
+        yp.push(ys[i].ptr());
+        ns.push(w.n as i32);
+        sks.push(sk as i32);
+        off += bytes.div_ceil(256) * 256;
+    }
+    #[cfg(not(gb_no_cuda))]
+    unsafe {
+        let tp: Vec<*const core::ffi::c_void> = layers.iter().map(|w| w.trellis.ptr() as *const _).collect();
+        CudaError::check(ffi::gb_exl3_linear_grouped_plan(
+            xhp.as_ptr(),
+            tp.as_ptr(),
+            ns.as_ptr(),
+            svhp.as_ptr(),
+            biasp.as_ptr(),
+            yp.as_ptr(),
+            zp.as_ptr(),
+            n as i32,
+            m as i32,
+            k as i32,
+            layers[0].bits as i32,
+            codebook_code(layers[0].codebook),
+            sk as i32,
+            wk as i32,
+            y_dtype as i32,
+            st.raw(),
+        ))?;
+        if sk == 1 {
+            return Ok(()); // the grouped blocks stored each layer's rows themselves
+        }
+        let cp: Vec<*const core::ffi::c_void> = zp.iter().map(|p| *p as *const _).collect();
+        CudaError::check(ffi::gb_exl3_rotate_out_sk_n(
+            cp.as_ptr(),
+            svhp.as_ptr(),
+            biasp.as_ptr(),
+            yp.as_ptr(),
+            ns.as_ptr(),
+            sks.as_ptr(),
+            n as i32,
+            m as i32,
+            y_dtype as i32,
+            st.raw(),
+        ))
+    }
+    #[cfg(gb_no_cuda)]
+    {
+        let _ = (y_dtype, xf_bytes, off, xhp, zp, svhp, biasp, yp, ns, sks, st, wk);
+        Ok(())
     }
 }
 

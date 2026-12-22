@@ -139,6 +139,9 @@ mod ffi {
         pub fn cudaRuntimeGetVersion(v: *mut i32) -> i32;
         pub fn cudaDriverGetVersion(v: *mut i32) -> i32;
         pub fn cublasGetProperty(kind: i32, v: *mut i32) -> i32;
+        /// `cudaGraphUpload(cudaGraphExec_t graphExec, cudaStream_t stream)`: pre-uploads an instantiated graph's
+        /// kernel-node metadata to the device so its first launch does not pay for it.
+        pub fn cudaGraphUpload(graph_exec: *mut c_void, stream: *mut c_void) -> i32;
     }
 }
 
@@ -1073,6 +1076,37 @@ impl Drop for Stream {
         #[cfg(not(gb_no_cuda))]
         unsafe {
             ffi::cudaStreamDestroy(self.0);
+        }
+    }
+}
+
+/// The instantiated graph handle under the runtime layer's name: the same type as [`crate::graph::Graph`],
+/// so an upload through this name reaches any graph the capture API returned.
+pub use crate::graph::Graph as CudaGraph;
+
+impl CudaGraph {
+    /// `cudaGraphUpload`: upload this instantiated graph's command-processor metadata on `stream` now, so the
+    /// first [`Self::launch`] does not pay for it (a freshly instantiated graph's upload cost; on the GB10 it is
+    /// worth moving to boot). Call once right after capture/instantiate, on the stream the graph will replay on;
+    /// the graph stays replayable as before. A no-op returning `Ok(())` in a stub build.
+    pub fn upload(&self, stream: &Stream) -> Result<(), CudaError> {
+        #[cfg(not(gb_no_cuda))]
+        unsafe {
+            // `Graph` is a private single `*mut c_void` field (`exec`, the `cudaGraphExec_t` handle). Its layout
+            // is verified here at compile time, and the handle is read through its pointer representation since
+            // the field is private to `graph.rs`. Size and alignment both equal a pointer's, so the single field
+            // lies at offset 0.
+            const _: () = {
+                assert!(core::mem::size_of::<CudaGraph>() == core::mem::size_of::<*mut c_void>());
+                assert!(core::mem::align_of::<CudaGraph>() == core::mem::align_of::<*mut c_void>());
+            };
+            let exec = *(self as *const CudaGraph as *const *mut c_void);
+            CudaError::check(ffi::cudaGraphUpload(exec, stream.raw()))
+        }
+        #[cfg(gb_no_cuda)]
+        {
+            let _ = stream;
+            Ok(())
         }
     }
 }

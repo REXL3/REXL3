@@ -10,6 +10,7 @@ pub mod bailing_moe_v3;
 pub mod deepseek_v41;
 pub mod glm;
 pub mod inkling2_loop;
+pub mod lfm3;
 pub mod mimo;
 pub mod minicpmv4_7;
 pub mod nemochonk;
@@ -30,4 +31,5 @@ pub static FAMILIES: &[&'static dyn ModelFamily] = &[
     &bailing_moe_v3::BailingFamily,
     &inkling2_loop::Inkling2LoopFamily,
     &qwen4_moe::Qwen4MoeFamily,
+    &lfm3::Lfm3Family,
 ];

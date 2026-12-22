@@ -85,6 +85,7 @@ pub mod hcx;
 pub mod inkling2_loop;
 pub mod inkling2_moe;
 pub mod kda;
+pub mod lfm3_ops;
 pub mod ling_fmoe;
 pub mod ling_kda_fused;
 pub mod ling_kda_proj_fused;

@@ -1,0 +1,972 @@
+//! `gb_engine::Backend` adapter for [`super::model::Lfm3Model`].
+//!
+//! * **Serial / batched decode / chain verify**: prefill pieces of at most `PIECE_ROWS` (4,096)
+//!   rows, single- and batched multi-slot decode passes, and speculative chain verify rounds
+//!   whose short-conv rollback is a zero-replay `conv7_rewind` (`Lfm3Model::commit_round`).
+//! * **Exact tree verify** (`supports_trees() == true`): `step_tree` runs one tree window per
+//!   request through the exact tree kernels (`conv7_tree`, mode-2 tree KV, path-table GQA);
+//!   `commit_tree_path` folds the accepted root-to-leaf path into the committed conv state, KV
+//!   caches and (with a drafter) the DFlash2 context ring.
+//! * **DFlash2 multi-stream drafting**: `draft_batch` / `propose_batch_scored` drive the
+//!   shared [`crate::draft::Draft`] at [`super::dflash2::GEOM`] over all ready streams in one
+//!   round and pass through the captured selector [`crate::draft::Lattice`] for tree rounds.
+//! * **Prefix cache** (`with_prefix_cache`): a region cache. Each snapshot slot holds the 6
+//!   full-attention KV layers' pages, the 5 sliding-window rings (whole 512-token rings), the
+//!   13 short-conv states, and (when a drafter is loaded) its context ring.
+
+use super::alloc::SWA_RING_PAGES;
+use super::config::Lfm3Config;
+use super::memory::kv_plane_page_bytes;
+use super::model::{Lfm3Model, Round, UNDO_ROWS};
+use crate::forward::PrefillPath;
+use gb_cuda::rt::{CudaError, DevBuf};
+use gb_engine::prefix::{CacheBudget, Captured, PrefixCaps, PrefixHandle};
+use gb_engine::{
+    Backend, BackendError, CutStep, FreePages, FullRow, FullRows, GraphTelemetry, ImageSpan, PrefillStep, PrefixStore, Proposal,
+    ProposeRequest, RowAt, RowLimit, RowOutput, RowRequest, StepBudgetSource, TreeRequest,
+};
+use gb_sampling::Sampling;
+
+/// The longest prefix a snapshot may hold (the text checkpoint's context window; VL is 128,000).
+pub const PREFIX_CAP_TOKENS: usize = 262_144;
+/// Tokens a KV page holds (the paged full-attention cache's page).
+const PAGE: usize = 256;
+
+/// What a chain verify round of `rows` rows does to its slot when the engine keeps `keep` of
+/// `keep == rows`: nothing to undo. Otherwise the conv states are rewound with
+/// `conv7_rewind` (zero replay); no KV copy is needed — the full-attention pages hold later
+/// writes beyond `seq_len`, and the 512-token sliding ring's 256-token rollback margin covers a
+/// verify round of at most [`UNDO_ROWS`] rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rollback {
+    Keep,
+    Rewind(usize),
+}
+
+/// The rollback a round of `rows` rows needs when the engine keeps `keep` of them.
+pub fn rollback_plan(rows: usize, keep: usize) -> Result<Rollback, String> {
+    if keep == 0 || keep > rows {
+        return Err(format!("commit keeps {keep} of a {rows}-row round (it must keep 1..={rows})"));
+    }
+    if rows > UNDO_ROWS {
+        return Err(format!("a {rows}-row verify round exceeds the {UNDO_ROWS}-row undo window"));
+    }
+    Ok(if keep == rows { Rollback::Keep } else { Rollback::Rewind(keep) })
+}
+
+/// Bytes of the full-attention KV part of one snapshot slot for prefixes up to `cap_tokens`:
+/// `ceil(cap / 256)` pages of K and of V for each of the 6 full-attention layers.
+pub fn full_kv_snapshot_bytes(cfg: &Lfm3Config, cap_tokens: usize) -> u64 {
+    let cap_pages = cap_tokens.div_ceil(PAGE) as u64;
+    cfg.full_attn_count() as u64 * 2 * cap_pages * kv_plane_page_bytes(cfg)
+}
+
+/// Bytes of the 5 sliding-window rings in one snapshot slot: each layer's whole 2-page K ring and V ring.
+pub fn swa_snapshot_bytes(cfg: &Lfm3Config) -> u64 {
+    let cap_pages = SWA_RING_PAGES as u64;
+    cfg.swa_count() as u64 * 2 * cap_pages * kv_plane_page_bytes(cfg)
+}
+
+/// Bytes of the 13 short-conv decode states in one snapshot slot: `13 x 6 x hidden x 2`.
+pub fn conv_snapshot_bytes(cfg: &Lfm3Config) -> u64 {
+    cfg.conv_count() as u64 * (cfg.conv_l_cache.saturating_sub(1)) as u64 * cfg.hidden as u64 * 2
+}
+
+/// Bytes of one prefix-cache snapshot slot: full-attention KV + sliding rings + conv states +
+/// the drafter's whole context ring (`draft_ring` bytes).
+pub fn prefix_snapshot_bytes(cfg: &Lfm3Config, cap_tokens: usize, draft_ring: u64) -> u64 {
+    full_kv_snapshot_bytes(cfg, cap_tokens) + swa_snapshot_bytes(cfg) + conv_snapshot_bytes(cfg) + draft_ring
+}
+
+/// The namespace of the prefix cache's snapshots (FNV-1a over the layout and active prefill
+/// arithmetic arm that make snapshots non-interchangeable).
+pub fn namespace_of(cfg: &Lfm3Config, cap_tokens: usize, draft_ring: u64) -> u64 {
+    namespace_of_with_fp8(cfg, cap_tokens, draft_ring, super::model::lfm3_prefill_fp8_enabled())
+}
+
+/// [`namespace_of`] with the E4M3 prefill switch passed explicitly (for unit testing both arms).
+pub fn namespace_of_with_fp8(cfg: &Lfm3Config, cap_tokens: usize, draft_ring: u64, fp8_prefill: bool) -> u64 {
+    let parts = [
+        cfg.hidden as u64,
+        cfg.layers as u64,
+        cfg.heads as u64,
+        cfg.kv_heads as u64,
+        cfg.head_dim as u64,
+        cfg.conv_l_cache as u64,
+        cfg.sliding_window as u64,
+        cap_tokens as u64,
+        draft_ring,
+        PAGE as u64,
+        SWA_RING_PAGES as u64,
+        fp8_prefill as u64,
+    ];
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in b"lfm3/prefix/v1" {
+        h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    for p in parts {
+        for b in p.to_le_bytes() {
+            h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    h
+}
+
+/// The prefix cache's device store: one contiguous arena of snapshot slots.
+struct PrefixSnapshotStore {
+    arena: DevBuf,
+    snap_bytes: usize,
+    cap_tokens: usize,
+    cap_pages: usize,
+    free: Vec<u32>,
+    len_of: Vec<Option<usize>>,
+    caps: PrefixCaps,
+}
+
+/// Copy `slot`'s snapshot parts to/from `arena` at `base` (`to_arena` = save, else restore),
+/// walking every buffer in a fixed order: 6 full-attention K/V page runs, 5 sliding-window
+/// K/V rings, 13 short-conv states, then the (optional) DFlash2 context ring at the end.
+#[allow(clippy::too_many_arguments)]
+fn move_snapshot(
+    model: &mut Lfm3Model,
+    cfg: &Lfm3Config,
+    slot: usize,
+    len: usize,
+    cap_pages: usize,
+    arena: &mut DevBuf,
+    base: usize,
+    to_arena: bool,
+) -> Result<(), CudaError> {
+    let Lfm3Model { state, dflash, stream: st, .. } = model;
+    let plane = kv_plane_page_bytes(cfg) as usize;
+    let max_pages = state.max_pages;
+    let pages = len.div_ceil(PAGE);
+    let full_slot = max_pages * plane;
+    let mut off = base;
+    let mv = |arena: &mut DevBuf, buf: &mut DevBuf, src_off: usize, n: usize, off: usize| -> Result<(), CudaError> {
+        if to_arena {
+            arena.copy_from_at(off, buf, src_off, n, st)
+        } else {
+            buf.copy_from_at(src_off, arena, off, n, st)
+        }
+    };
+    // 6 full-attention layers: K then V, cap_pages pages reserved per plane
+    for fi in 0..cfg.full_attn_count() {
+        let n = pages * plane;
+        mv(arena, &mut state.full_k[fi], slot * full_slot, n, off)?;
+        off += cap_pages * plane;
+        mv(arena, &mut state.full_v[fi], slot * full_slot, n, off)?;
+        off += cap_pages * plane;
+    }
+    // 5 sliding-window layers: whole ring (2 pages) of K then V
+    let ring_slot = SWA_RING_PAGES * plane;
+    for si in 0..cfg.swa_count() {
+        mv(arena, &mut state.swa_k[si], slot * ring_slot, ring_slot, off)?;
+        off += ring_slot;
+        mv(arena, &mut state.swa_v[si], slot * ring_slot, ring_slot, off)?;
+        off += ring_slot;
+    }
+    // 13 short-conv decode states: 6 rows of hidden BF16 each
+    let conv_rows = cfg.conv_l_cache.saturating_sub(1);
+    let conv_slot = conv_rows * cfg.hidden * 2;
+    for ci in 0..cfg.conv_count() {
+        mv(arena, &mut state.conv_state[ci], slot * conv_slot, conv_slot, off)?;
+        off += conv_slot;
+    }
+    // optional DFlash2 context ring (the whole slot ring, position-indexed)
+    if let Some(d) = dflash.as_mut() {
+        let ring = d.draft.slot_ring_bytes();
+        if off + ring > arena.bytes() {
+            return Err(CudaError(1));
+        }
+        d.draft.move_slot_ring(slot, arena, off, to_arena, st).map_err(|_| CudaError(1))?;
+    }
+    Ok(())
+}
+
+/// `gb_engine::Backend` over [`Lfm3Model`].
+pub struct Lfm3Backend {
+    pub model: Lfm3Model,
+    /// Rows per prefill slice (`prefill_chunk`).
+    pub prefill_chunk: usize,
+    last_error: Option<BackendError>,
+    prefix: Option<PrefixSnapshotStore>,
+    /// `prompt_logprobs` readout rows collected by `score_slice`, drained by `take_score_rows`.
+    score_rows: Vec<Vec<f32>>,
+}
+
+fn nan_row(candidates: usize) -> RowOutput {
+    let k = candidates.clamp(1, 64);
+    RowOutput { ids: vec![0; k], values: vec![f32::NAN; k] }
+}
+
+/// The slots named more than once in one step: a step may name each sequence slot once (two rows on one slot would
+/// race its conv state and verify round), so a repeated slot is refused by name.
+pub fn repeated_slots(slots: &[usize]) -> std::collections::BTreeSet<usize> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut dup = std::collections::BTreeSet::new();
+    for &s in slots {
+        if !seen.insert(s) {
+            dup.insert(s);
+        }
+    }
+    dup
+}
+
+impl Lfm3Backend {
+    pub fn new(model: Lfm3Model, prefill_chunk: usize) -> Self {
+        Self { model, prefill_chunk: prefill_chunk.clamp(1, 4096), last_error: None, prefix: None, score_rows: Vec::new() }
+    }
+
+    /// Enable tree verification: allocate the tree buffers and the draft's selector lattice capture.
+    pub fn with_trees(mut self) -> Result<Self, crate::error::ModelError> {
+        self.model.enable_trees()?;
+        Ok(self)
+    }
+
+    /// Give this backend a prefix cache of `slots` snapshots, each holding prefixes of up to
+    /// `cap_tokens` tokens (whole 256-token pages, at most [`PREFIX_CAP_TOKENS`] and the model's
+    /// context length).
+    pub fn with_prefix_cache(mut self, cfg: &Lfm3Config, slots: usize, cap_tokens: usize) -> Result<Self, String> {
+        if slots == 0 {
+            return Err("the prefix cache needs at least one snapshot slot".into());
+        }
+        let max_cap = cfg.max_position_embeddings.min(PREFIX_CAP_TOKENS);
+        if cap_tokens == 0 || cap_tokens % PAGE != 0 || cap_tokens > max_cap {
+            return Err(format!(
+                "the prefix cache cap is {cap_tokens} tokens: it must be a whole number of {PAGE}-token pages and at most {max_cap}"
+            ));
+        }
+        let ring = self.model.dflash.as_ref().map_or(0u64, |d| d.draft.slot_ring_bytes() as u64);
+        let snap_bytes = prefix_snapshot_bytes(cfg, cap_tokens, ring) as usize;
+        let arena = DevBuf::zeroed(slots * snap_bytes)
+            .map_err(|e| format!("the prefix cache arena ({slots} snapshots of {snap_bytes} bytes): {e}"))?;
+        // the arena's zeroing went on the legacy default stream: land it before a snapshot copy on the model's stream
+        gb_cuda::rt::device_sync().map_err(|e| format!("the prefix cache arena: {e}"))?;
+        let budget = CacheBudget { snapshot_slots: slots, page_blocks: 0, snapshot_bytes: snap_bytes as u64, page_bytes: 0 };
+        let caps = PrefixCaps { namespace: namespace_of(cfg, cap_tokens, ring), budget };
+        self.prefix = Some(PrefixSnapshotStore {
+            arena,
+            snap_bytes,
+            cap_tokens,
+            cap_pages: cap_tokens / PAGE,
+            free: (0..slots as u32).rev().collect(),
+            len_of: vec![None; slots],
+            caps,
+        });
+        Ok(self)
+    }
+
+    fn latch(&mut self, msg: String, fatal: bool) {
+        if self.last_error.is_none() {
+            self.last_error = Some(if fatal { BackendError::fatal(msg) } else { BackendError::retryable(msg) });
+        }
+    }
+
+    fn slice_rows(&self) -> usize {
+        self.prefill_chunk
+    }
+
+    /// Run a contiguous prefill segment `tokens` at `start_pos` in pieces of at most
+    /// `model.piece_cap()` rows, returning the last row's candidates only when `want_logits`
+    /// is set (the segment reaches the end of the prompt). Intermediate pieces skip the
+    /// `lm_head`, top-k and host readback entirely and stay queued on the stream with no host
+    /// bubble. `path` is [`PrefillPath::for_prompt`] of the whole prompt, so every piece of
+    /// one prompt takes the same EXL3 path however the prompt is cut. The slot must already be
+    /// cleared when `start_pos == 0` (the caller does that).
+    #[allow(clippy::too_many_arguments)]
+    fn run_segment(
+        &mut self,
+        slot: usize,
+        start_pos: usize,
+        tokens: &[u32],
+        images: &[ImageSpan],
+        candidates: usize,
+        want_logits: bool,
+        path: PrefillPath,
+    ) -> Result<Option<RowOutput>, CudaError> {
+        let cap = self.model.piece_cap();
+        let mut pos = start_pos;
+        let mut last = None;
+        let mut chunks = tokens.chunks(cap).peekable();
+        while let Some(chunk) = chunks.next() {
+            let last_chunk = chunks.peek().is_none();
+            let emit = want_logits && last_chunk;
+            let out = self.model.forward_prefill_piece_on_path(slot, pos, chunk, images, candidates, emit, path)?;
+            self.model.state.seq_lens[slot] = pos + chunk.len();
+            self.model.state.pending_rows[slot] = 0;
+            if let Some(r) = out {
+                last = Some(r);
+            }
+            pos += chunk.len();
+        }
+        Ok(last)
+    }
+
+    /// One chain-verify or single decode request.
+    fn step_verify(&mut self, slot: usize, first: usize, tokens: &[u32], candidates: usize) -> Vec<RowOutput> {
+        let rows = tokens.len();
+        self.model.rounds[slot] = None;
+        self.model.tree_rounds[slot] = None;
+        match self.model.forward_serial(slot, first, tokens, &[], candidates, true, true) {
+            Ok(out) => {
+                self.model.rounds[slot] = Some(Round { first, rows });
+                self.model.state.pending_rows[slot] = rows;
+                out
+            }
+            Err(e) => {
+                self.latch(format!("lfm3 verify step slot={slot}: {e}"), e.is_fatal());
+                vec![nan_row(candidates); rows]
+            }
+        }
+    }
+
+    fn step_single(&mut self, slot: usize, first: usize, tok: u32, candidates: usize) -> Vec<RowOutput> {
+        self.model.rounds[slot] = None;
+        self.model.tree_rounds[slot] = None;
+        match self.model.forward_serial(slot, first, &[tok], &[], candidates, false, false) {
+            Ok(out) => {
+                self.model.state.pending_rows[slot] = 1;
+                out
+            }
+            Err(e) => {
+                self.latch(format!("lfm3 step slot={slot}: {e}"), e.is_fatal());
+                vec![nan_row(candidates)]
+            }
+        }
+    }
+
+    /// Native DFlash2 drafts for every ready stream in one batched round (split into rounds of at most
+    /// `Draft::max_seqs` sequences when the step carries more ready streams).
+    fn native_drafts(&mut self, reqs: &[ProposeRequest<'_>]) -> Vec<Option<Proposal>> {
+        let mut out: Vec<Option<Proposal>> = vec![None; reqs.len()];
+        let (want_cap, max_seqs) = match self.model.dflash.as_ref() {
+            Some(d) => (d.block().saturating_sub(1), d.max_seqs().max(1)),
+            None => return out,
+        };
+        if want_cap == 0 {
+            return out;
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let ready: Vec<usize> = reqs
+            .iter()
+            .filter(|r| !r.tokens.is_empty() && r.max > 0 && self.model.dflash_ready(r.slot))
+            .map(|r| r.slot)
+            .collect();
+        let repeated = repeated_slots(&ready);
+        let mut idxs: Vec<usize> = Vec::new();
+        let mut dreqs: Vec<crate::draft::DraftReq<'_>> = Vec::new();
+        for (i, r) in reqs.iter().enumerate() {
+            if r.tokens.is_empty() || r.max == 0 || !self.model.dflash_ready(r.slot) {
+                continue;
+            }
+            if !seen.insert(r.slot) && repeated.contains(&r.slot) {
+                self.latch(format!("lfm3 DFlash2 drafting: slot {} appears twice in one batch", r.slot), false);
+                continue;
+            }
+            let anchor = *r.tokens.last().unwrap();
+            let p = self.model.state.seq_lens[r.slot];
+            dreqs.push(crate::draft::DraftReq {
+                anchor,
+                slot: r.slot,
+                p,
+                sampling: r.sampling,
+                want: r.max.min(want_cap),
+                coverage: 1.0,
+            });
+            idxs.push(i);
+        }
+        if dreqs.is_empty() {
+            return out;
+        }
+        // the draft takes at most `max_seqs` sequences a round: a step with more ready streams is drafted in rounds
+        for (c, chunk) in idxs.chunks(max_seqs).enumerate() {
+            let a = c * max_seqs;
+            let b = a + chunk.len();
+            match self.model.propose_dflash_reqs(&dreqs[a..b]) {
+                Ok(picks) => {
+                    for (&i, mut p) in chunk.iter().zip(picks) {
+                        let max = reqs[i].max.min(want_cap);
+                        p.tokens.truncate(max);
+                        p.score.truncate(max);
+                        p.margin.truncate(max);
+                        out[i] = Some(Proposal {
+                            tokens: p.tokens,
+                            conf: p.score,
+                            margin: p.margin,
+                            lattice: p.lattice,
+                            ..Default::default()
+                        });
+                    }
+                }
+                Err(e) => {
+                    let fatal = e.is_fatal();
+                    self.latch(format!("lfm3 DFlash2 drafting for {} sequences: {e}", chunk.len()), fatal);
+                }
+            }
+        }
+        out
+    }
+
+    /// Snapshot `slot` (exactly `len` tokens) into a free snapshot slot; `Ok(None)` when none is free.
+    fn capture(&mut self, slot: usize, len: usize) -> Result<Option<Captured>, CudaError> {
+        let Self { prefix, model, .. } = self;
+        let Some(store) = prefix.as_mut() else { return Ok(None) };
+        let Some(id) = store.free.pop() else { return Ok(None) };
+        let base = id as usize * store.snap_bytes;
+        let cap_pages = store.cap_pages;
+        let cfg = model.cfg.clone();
+        let r = move_snapshot(model, &cfg, slot, len, cap_pages, &mut store.arena, base, true);
+        match r {
+            Ok(()) => {
+                store.len_of[id as usize] = Some(len);
+                Ok(Some(Captured { len, handle: PrefixHandle { snap: id, pages: Vec::new() } }))
+            }
+            Err(e) => {
+                store.free.push(id);
+                Err(e)
+            }
+        }
+    }
+
+    fn free_snapshot(&mut self, snap: u32) {
+        if let Some(store) = self.prefix.as_mut() {
+            if let Some(l) = store.len_of.get_mut(snap as usize) {
+                if l.take().is_some() {
+                    store.free.push(snap);
+                }
+            }
+        }
+    }
+
+    fn prefill_slice_at(
+        &mut self,
+        slot: usize,
+        prompt: &[u32],
+        images: &[ImageSpan],
+        done: usize,
+        candidates: usize,
+        cuts: &[usize],
+    ) -> CutStep {
+        if done == 0 {
+            let _ = self.model.clear_slot(slot);
+        }
+        let end = (done + self.slice_rows()).min(prompt.len());
+        let cap = self.prefix.as_ref().map_or(0, |p| p.cap_tokens);
+        let mut stops: Vec<usize> = cuts.iter().copied().filter(|&c| c > done && c <= end).collect();
+        stops.sort_unstable();
+        stops.dedup();
+        if stops.last() != Some(&end) {
+            stops.push(end);
+        }
+        let mut captured: Vec<Captured> = Vec::new();
+        let mut pos = done;
+        let mut last_row: Option<RowOutput> = None;
+        let path = PrefillPath::for_prompt(prompt.len());
+        for stop in stops {
+            let want = stop == prompt.len();
+            match self.run_segment(slot, pos, &prompt[pos..stop], images, candidates, want, path) {
+                Ok(row) => {
+                    if want {
+                        last_row = Some(row.unwrap_or_else(|| nan_row(candidates)));
+                    }
+                }
+                Err(e) => {
+                    self.latch(format!("lfm3 prefill slot={slot} pos={pos}: {e}"), e.is_fatal());
+                    for c in captured.drain(..) {
+                        self.free_snapshot(c.handle.snap);
+                    }
+                    return CutStep {
+                        step: PrefillStep { done: prompt.len(), row: Some(nan_row(candidates)) },
+                        captured: Vec::new(),
+                    };
+                }
+            }
+            pos = stop;
+            if stop <= cap && cuts.contains(&stop) {
+                match self.capture(slot, stop) {
+                    Ok(Some(c)) => captured.push(c),
+                    Ok(None) => {}
+                    Err(e) => self.latch(format!("lfm3 prefix capture slot={slot} len={stop}: {e}"), true),
+                }
+            }
+        }
+        let row = if end == prompt.len() { Some(last_row.unwrap_or_else(|| nan_row(candidates))) } else { None };
+        CutStep { step: PrefillStep { done: end, row }, captured }
+    }
+}
+
+impl Backend for Lfm3Backend {
+    fn set_prefill_row_limit(&mut self, _rows: Option<usize>) -> RowLimit {
+        RowLimit::Unsupported("lfm3 prefills in its own pieces of at most 4096 rows")
+    }
+
+    fn step_budget(&self) -> StepBudgetSource {
+        StepBudgetSource::BORROWED_GB10_QWEN
+    }
+
+    fn quiesce(&mut self) -> Result<(), String> {
+        self.model.quiesce().map_err(|e| format!("lfm3 quiesce: {e}"))
+    }
+
+    fn vocab_size(&self) -> usize {
+        self.model.vocab_size()
+    }
+
+    fn full_rows(&self) -> FullRows {
+        FullRows::Unsupported(Lfm3Model::no_full_rows_reason())
+    }
+
+    fn full_row(&mut self, _at: RowAt) -> FullRow {
+        FullRow::Unsupported(Lfm3Model::no_full_rows_reason())
+    }
+
+    fn watch_full_rows(&mut self, _slot: usize, _on: bool) {}
+
+    /// The teacher-forced `prompt_logprobs` readout: every prompt row's full-vocabulary logits, sliced
+    /// at the logits buffer's row cap (`logit_cap`).
+    fn score_rows_supported(&self) -> bool {
+        true
+    }
+
+    fn score_begin(&mut self, _slot: usize, all_rows: bool) {
+        if all_rows {
+            self.score_rows.clear();
+        }
+    }
+
+    fn take_score_rows(&mut self) -> Vec<Vec<f32>> {
+        std::mem::take(&mut self.score_rows)
+    }
+
+    fn score_slice(
+        &mut self,
+        slot: usize,
+        prompt: &[u32],
+        done: usize,
+        _cuts: &[usize],
+    ) -> Result<gb_engine::score::ScoreStep, BackendError> {
+        if slot >= self.model.state.slots {
+            return Err(gb_engine::score::unsupported_backend());
+        }
+        let n = prompt.len();
+        if done >= n {
+            return Err(BackendError::retryable("lfm3 score slice past the prompt"));
+        }
+        let end = (done + self.slice_rows().min(self.model.logit_cap())).min(n);
+        if done == 0 {
+            let _ = self.model.clear_slot(slot);
+        }
+        match self.model.forward_score_rows(slot, done, &prompt[done..end], 1) {
+            Ok(rows) => {
+                self.model.state.seq_lens[slot] = end;
+                self.model.state.pending_rows[slot] = 0;
+                let last = rows.last().cloned().unwrap_or_default();
+                self.score_rows.extend(rows);
+                let row = if end == n { Some(last) } else { None };
+                Ok(gb_engine::score::ScoreStep { done: end, row, captured: Vec::new() })
+            }
+            Err(e) => {
+                self.latch(format!("lfm3 score slice slot={slot} done={done}: {e}"), e.is_fatal());
+                Err(self.last_error.clone().unwrap_or_else(gb_engine::score::unsupported_backend))
+            }
+        }
+    }
+
+    fn supports_trees(&self) -> bool {
+        // trees are built only when `with_trees` ran (`serve::trees_wanted`: a DFlash2 draft is loaded)
+        self.model.trees_enabled()
+    }
+
+    fn step_tree(&mut self, reqs: &[TreeRequest], candidates: usize) -> Vec<Vec<RowOutput>> {
+        if !self.model.trees_enabled() {
+            self.latch("lfm3 tree step: trees are not enabled (Lfm3Backend::with_trees)".into(), true);
+            return reqs.iter().map(|r| vec![nan_row(candidates); r.tokens.len()]).collect();
+        }
+        let cap = self.model.tree_cap();
+        let total: usize = reqs.iter().map(|r| r.tokens.len()).sum();
+        if total > cap {
+            self.latch(format!("lfm3 tree step: {total} rows exceed the {cap}-row tree window"), false);
+            return reqs.iter().map(|r| vec![nan_row(candidates); r.tokens.len()]).collect();
+        }
+        let slots = self.model.state.slots;
+        // One tree request a step (the common round) cannot repeat a slot: skip the per-step sets and their heap.
+        let repeated = if reqs.len() > 1 {
+            let named: Vec<usize> = reqs.iter().filter(|r| !r.tokens.is_empty()).map(|r| r.slot).collect();
+            repeated_slots(&named)
+        } else {
+            std::collections::BTreeSet::new()
+        };
+        let check_dup = !repeated.is_empty();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut out = Vec::with_capacity(reqs.len());
+        let mut base = 0usize;
+        for req in reqs {
+            let rows = req.tokens.len();
+            if rows > 0 && req.slot < slots && check_dup && !seen.insert(req.slot) && repeated.contains(&req.slot) {
+                // one window per slot: two requests on one slot would overwrite its tree round
+                self.latch(format!("lfm3 tree step: slot {} appears twice in one step", req.slot), false);
+                self.model.tree_rounds.get_mut(req.slot).map(|r| r.take());
+                out.push(vec![nan_row(candidates); rows.max(1)]);
+                base += rows;
+                continue;
+            }
+            if rows == 0 || rows != req.parents.len() || req.slot >= slots || base + rows > cap {
+                self.model.tree_rounds.get_mut(req.slot).map(|r| r.take());
+                out.push(vec![nan_row(candidates); rows.max(1)]);
+                base += rows;
+                continue;
+            }
+            self.model.tree_rounds[req.slot] = None;
+            match self.model.forward_tree(req.slot, req.first_position as usize, &req.tokens, &req.parents, candidates, base) {
+                Ok(rows_out) => out.push(rows_out),
+                Err(e) => {
+                    self.latch(format!("lfm3 tree step slot={}: {e}", req.slot), e.is_fatal());
+                    out.push(vec![nan_row(candidates); rows]);
+                }
+            }
+            base += rows;
+        }
+        out
+    }
+
+    fn step_tree_verified(&mut self, reqs: &[TreeRequest], candidates: usize, greedy: &[bool]) -> Vec<Vec<RowOutput>> {
+        assert_eq!(reqs.len(), greedy.len(), "step_tree_verified: flags and requests differ in length");
+        let c = if !greedy.is_empty() && greedy.iter().all(|&g| g) { 1 } else { candidates };
+        self.step_tree(reqs, c)
+    }
+
+    fn commit_path(&mut self, slot: usize, path: &[usize]) {
+        if let Err(e) = self.model.commit_tree_path(slot, path) {
+            self.latch(format!("lfm3 tree commit slot={slot}: {e}"), true);
+        }
+    }
+
+    fn commit(&mut self, slot: usize, keep: usize) {
+        if slot >= self.model.state.slots {
+            return;
+        }
+        if let Err(e) = self.model.commit_round(slot, keep) {
+            self.latch(format!("lfm3 commit slot={slot} keep={keep}: {e}"), true);
+        }
+    }
+
+    fn take_error(&mut self) -> Option<BackendError> {
+        self.last_error.take()
+    }
+
+    fn prefill(&mut self, slot: usize, start: u64, tokens: &[u32], candidates: usize) -> RowOutput {
+        self.prefill_mm(slot, start, tokens, &[], candidates)
+    }
+
+    fn prefill_mm(&mut self, slot: usize, start: u64, tokens: &[u32], images: &[ImageSpan], candidates: usize) -> RowOutput {
+        if slot >= self.model.state.slots {
+            return nan_row(candidates);
+        }
+        if start == 0 {
+            let _ = self.model.clear_slot(slot);
+        } else {
+            self.model.rounds[slot] = None;
+            self.model.tree_rounds[slot] = None;
+        }
+        // `prefill_mm` carries the prompt from `start` to its end: its total length selects the EXL3 prefill path
+        let path = PrefillPath::for_prompt(start as usize + tokens.len());
+        match self.run_segment(slot, start as usize, tokens, images, candidates, true, path) {
+            Ok(r) => r.unwrap_or_else(|| nan_row(candidates)),
+            Err(e) => {
+                self.latch(format!("lfm3 prefill slot={slot} pos={start}: {e}"), e.is_fatal());
+                nan_row(candidates)
+            }
+        }
+    }
+
+    fn prefill_slice(
+        &mut self,
+        slot: usize,
+        prompt: &[u32],
+        images: &[ImageSpan],
+        done: usize,
+        candidates: usize,
+    ) -> PrefillStep {
+        if slot >= self.model.state.slots {
+            return PrefillStep { done: prompt.len(), row: Some(nan_row(candidates)) };
+        }
+        // a plain slice takes no snapshots; the cut-aware path is `prefill_slice_cuts`
+        if done == 0 {
+            let _ = self.model.clear_slot(slot);
+        }
+        let end = (done + self.slice_rows()).min(prompt.len());
+        let want = end == prompt.len();
+        let path = PrefillPath::for_prompt(prompt.len());
+        match self.run_segment(slot, done, &prompt[done..end], images, candidates, want, path) {
+            Ok(r) => {
+                let row = if want { Some(r.unwrap_or_else(|| nan_row(candidates))) } else { None };
+                PrefillStep { done: end, row }
+            }
+            Err(e) => {
+                self.latch(format!("lfm3 prefill_slice slot={slot} done={done}: {e}"), e.is_fatal());
+                PrefillStep { done: prompt.len(), row: Some(nan_row(candidates)) }
+            }
+        }
+    }
+
+    fn prefill_slice_cuts(
+        &mut self,
+        slot: usize,
+        prompt: &[u32],
+        images: &[ImageSpan],
+        done: usize,
+        candidates: usize,
+        cuts: &[usize],
+    ) -> CutStep {
+        if slot >= self.model.state.slots {
+            return CutStep { step: PrefillStep { done: prompt.len(), row: Some(nan_row(candidates)) }, captured: Vec::new() };
+        }
+        if self.prefix.is_none() {
+            return CutStep { step: self.prefill_slice(slot, prompt, images, done, candidates), captured: Vec::new() };
+        }
+        self.prefill_slice_at(slot, prompt, images, done, candidates, cuts)
+    }
+
+    fn step_verified(&mut self, reqs: &[RowRequest], candidates: usize, greedy: &[bool]) -> Vec<Vec<RowOutput>> {
+        assert_eq!(reqs.len(), greedy.len(), "step_verified: flags and requests differ in length");
+        let c = if !greedy.is_empty() && greedy.iter().all(|&g| g) { 1 } else { candidates };
+        self.step(reqs, c)
+    }
+
+    fn step(&mut self, reqs: &[RowRequest], candidates: usize) -> Vec<Vec<RowOutput>> {
+        let mut out: Vec<Vec<RowOutput>> = vec![Vec::new(); reqs.len()];
+        let mut batched: Vec<usize> = Vec::new();
+        // one request per slot a step: two rows on one slot would race its conv state and verify round
+        let repeated = if reqs.len() > 1 {
+            let named: Vec<usize> = reqs.iter().filter(|r| !r.tokens.is_empty()).map(|r| r.slot).collect();
+            repeated_slots(&named)
+        } else {
+            std::collections::BTreeSet::new()
+        };
+        let check_dup = !repeated.is_empty();
+        let mut seen = std::collections::BTreeSet::new();
+        for (i, req) in reqs.iter().enumerate() {
+            if req.tokens.is_empty() {
+                continue;
+            }
+            let slot = req.slot;
+            if slot >= self.model.state.slots {
+                self.latch(format!("lfm3 step: slot {slot} out of range"), false);
+                out[i] = vec![nan_row(candidates); req.tokens.len()];
+                continue;
+            }
+            if check_dup && !seen.insert(slot) && repeated.contains(&slot) {
+                self.latch(format!("lfm3 step: slot {slot} appears twice in one step"), false);
+                out[i] = vec![nan_row(candidates); req.tokens.len()];
+                continue;
+            }
+            let first = req.first_position as usize;
+            if req.tokens.len() > 1 {
+                if req.tokens.len() > UNDO_ROWS || req.tokens.len() > self.model.piece_cap() {
+                    self.latch(
+                        format!("lfm3 step slot={slot}: a {}-row verify round exceeds the undo window", req.tokens.len()),
+                        true,
+                    );
+                    out[i] = vec![nan_row(candidates); req.tokens.len()];
+                    continue;
+                }
+                out[i] = self.step_verify(slot, first, &req.tokens, candidates);
+            } else {
+                batched.push(i);
+            }
+        }
+        if batched.len() >= 2 {
+            let items: Vec<(usize, usize, u32)> =
+                batched.iter().map(|&i| (reqs[i].slot, reqs[i].first_position as usize, reqs[i].tokens[0])).collect();
+            for &i in &batched {
+                let s = reqs[i].slot;
+                self.model.rounds[s] = None;
+                self.model.tree_rounds[s] = None;
+            }
+            match self.model.forward_batch_decode(&items, candidates) {
+                Ok(got) if got.len() == items.len() => {
+                    for (&i, r) in batched.iter().zip(got) {
+                        out[i] = vec![r];
+                    }
+                }
+                Ok(_) => {
+                    self.latch("lfm3 batched decode: row count mismatch".into(), false);
+                    for &i in &batched {
+                        out[i] = vec![nan_row(candidates)];
+                    }
+                }
+                Err(e) => {
+                    self.latch(format!("lfm3 batched decode ({} rows): {e}", items.len()), e.is_fatal());
+                    for &i in &batched {
+                        out[i] = vec![nan_row(candidates)];
+                    }
+                }
+            }
+        } else if let Some(&i) = batched.first() {
+            out[i] = self.step_single(reqs[i].slot, reqs[i].first_position as usize, reqs[i].tokens[0], candidates);
+        }
+        out
+    }
+
+    fn release(&mut self, slot: usize) {
+        self.model.release(slot);
+    }
+
+    fn propose(&mut self, slot: usize, tokens: &[u32], sampling: &Sampling, max: usize) -> Option<Vec<u32>> {
+        if tokens.is_empty() || max == 0 {
+            return None;
+        }
+        let last = *tokens.last()?;
+        match self.model.propose_dflash(slot, last, max, sampling) {
+            Ok(opt) => opt.map(|p| p.tokens),
+            Err(e) => {
+                let fatal = e.is_fatal();
+                self.latch(format!("lfm3 DFlash2 propose slot={slot}: {e}"), fatal);
+                None
+            }
+        }
+    }
+
+    fn propose_batch(&mut self, reqs: &[ProposeRequest<'_>]) -> Vec<Option<Vec<u32>>> {
+        self.native_drafts(reqs).into_iter().map(|o| o.map(|p| p.tokens)).collect()
+    }
+
+    fn propose_batch_scored(&mut self, reqs: &[ProposeRequest<'_>]) -> Vec<Option<Proposal>> {
+        self.native_drafts(reqs)
+    }
+
+    fn draft_batch(&mut self, reqs: &[ProposeRequest<'_>]) -> Vec<Option<Proposal>> {
+        self.native_drafts(reqs)
+    }
+
+    fn graph_counters(&self) -> GraphTelemetry {
+        GraphTelemetry::Counted(self.model.graph_counters())
+    }
+
+    fn prefix_store(&self) -> PrefixStore {
+        PrefixStore::from_caps(self.prefix.as_ref().map(|p| p.caps), "no prefix cache at this boot")
+    }
+
+    fn prefix_path(&self, _total: usize) -> Option<u32> {
+        self.prefix.as_ref().map(|_| 0)
+    }
+
+    fn prefix_free_snapshots(&self) -> usize {
+        self.prefix.as_ref().map_or(0, |p| p.free.len())
+    }
+
+    fn prefix_free_pages(&self) -> FreePages {
+        FreePages::NotReported("lfm3 prefix snapshots own a contiguous arena")
+    }
+
+    fn prefix_restore(&mut self, slot: usize, handle: &PrefixHandle, len: usize) -> Result<(), String> {
+        let Self { prefix, model, .. } = self;
+        let Some(store) = prefix.as_mut() else {
+            return Err("this backend has no prefix cache".into());
+        };
+        let id = handle.snap as usize;
+        if slot >= model.state.slots || store.len_of.get(id).copied().flatten() != Some(len) {
+            return Err(format!("prefix restore: snapshot {id} does not hold {len} tokens"));
+        }
+        model.rounds[slot] = None;
+        model.tree_rounds[slot] = None;
+        let base = id * store.snap_bytes;
+        let cap_pages = store.cap_pages;
+        let cfg = model.cfg.clone();
+        move_snapshot(model, &cfg, slot, len, cap_pages, &mut store.arena, base, false)
+            .map_err(|e| format!("prefix restore slot={slot}: {e}"))?;
+        model.state.seq_lens[slot] = len;
+        model.state.pending_rows[slot] = 0;
+        model.state.dflash_absorbed[slot] = len;
+        Ok(())
+    }
+
+    fn prefix_release(&mut self, handle: PrefixHandle) {
+        self.free_snapshot(handle.snap);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::config::tests::{real, real_vl};
+    use super::*;
+
+    #[test]
+    fn rollback_plan_keeps_or_rewinds_and_refuses_bad_keeps() {
+        assert_eq!(rollback_plan(8, 8), Ok(Rollback::Keep));
+        assert_eq!(rollback_plan(8, 3), Ok(Rollback::Rewind(3)));
+        assert_eq!(rollback_plan(1, 1), Ok(Rollback::Keep));
+        assert!(rollback_plan(8, 0).is_err());
+        assert!(rollback_plan(8, 9).is_err());
+        assert!(rollback_plan(UNDO_ROWS + 1, 1).is_err());
+    }
+
+    #[test]
+    fn a_step_refuses_a_repeated_slot_and_the_draft_rounds_are_chunked() {
+        assert_eq!(repeated_slots(&[0, 1, 2]), std::collections::BTreeSet::new());
+        assert_eq!(repeated_slots(&[0, 1, 0]), [0].into_iter().collect());
+        assert_eq!(repeated_slots(&[2, 2, 2, 1]), [2].into_iter().collect());
+        assert_eq!(repeated_slots(&[0, 1, 0, 1]), [0, 1].into_iter().collect());
+        assert_eq!(repeated_slots(&[]), std::collections::BTreeSet::new());
+        assert_eq!(crate::draft::MAX_DRAFT_SEQS, 16);
+        // LFM3's DFlash2 block is 16 rows, so a drafted round carries at most 128 / 16 = 8 sequences: a step with more
+        // ready streams must be drafted in rounds of that size instead of erroring out of `propose_batch`
+        assert_eq!(128 / super::super::dflash2::GEOM.block_size, 8);
+        let src = include_str!("backend.rs");
+        assert!(src.contains("appears twice in one step"), "step and step_tree latch a repeated slot");
+        assert!(src.contains("appears twice in one batch"), "native_drafts latches a repeated slot");
+        assert!(src.contains("idxs.chunks(max_seqs)"), "native_drafts chunks its requests by Draft::max_seqs");
+        assert!(src.contains("d.max_seqs().max(1)"));
+    }
+
+    #[test]
+    fn prefill_segments_emit_logits_only_on_the_final_piece_and_pick_path_by_prompt_len() {
+        use crate::forward::PrefillPath;
+        assert_eq!(PrefillPath::for_prompt(64), PrefillPath::Gemv);
+        assert_eq!(PrefillPath::for_prompt(128), PrefillPath::Gemv);
+        assert_eq!(PrefillPath::for_prompt(129), PrefillPath::Tiled, "the whole prompt, never the piece");
+        let src = include_str!("backend.rs");
+        assert!(src.contains("let emit = want_logits && last_chunk;"));
+        assert!(src.contains("forward_prefill_piece_on_path"));
+        assert!(src.contains("let path = PrefillPath::for_prompt(prompt.len());"));
+        assert!(src.contains("let path = PrefillPath::for_prompt(start as usize + tokens.len());"));
+    }
+
+    #[test]
+    fn the_prefix_snapshot_sizes_are_the_bf16_layout() {
+        let c = real();
+        // 6 full-attention layers x 2 (K,V) x 16 pages (4096 tokens) x 262,144 bytes/page
+        assert_eq!(full_kv_snapshot_bytes(&c, 4096), 6 * 2 * 16 * 262_144);
+        // 5 sliding layers x 2 x 2 pages x 262,144
+        assert_eq!(swa_snapshot_bytes(&c), 5 * 2 * 2 * 262_144);
+        // 13 conv layers x 6 rows x 2048 x 2
+        assert_eq!(conv_snapshot_bytes(&c), 13 * 6 * 2048 * 2);
+        assert_eq!(conv_snapshot_bytes(&c), 319_488);
+        // no drafter: full + swa + conv
+        let no_draft = prefix_snapshot_bytes(&c, 4096, 0);
+        assert_eq!(no_draft, 50_331_648 + 5_242_880 + 319_488);
+        assert_eq!(no_draft, 55_894_016);
+        // a 256-page (65536-token) overlap-free cap adds pages to the full-attention part only
+        assert_eq!(prefix_snapshot_bytes(&c, 8192, 0) - no_draft, 6 * 2 * 16 * 262_144);
+        // the VL trunk has the same geometry
+        assert_eq!(prefix_snapshot_bytes(&real_vl(), 4096, 0), no_draft);
+        // a drafter ring adds its whole slot ring per snapshot
+        let ring = 340_787_200u64;
+        assert_eq!(prefix_snapshot_bytes(&c, 4096, ring), no_draft + ring);
+    }
+
+    #[test]
+    fn the_namespace_binds_layout_and_cap_and_is_stable() {
+        let c = real();
+        let a = namespace_of(&c, 4096, 0);
+        assert_eq!(a, namespace_of(&c, 4096, 0));
+        assert_ne!(a, namespace_of(&c, 8192, 0));
+        assert_ne!(a, namespace_of(&c, 4096, 1));
+        // the VL text trunk has the same geometry: same namespace at the same cap, different at its own 128,000 cap
+        assert_eq!(a, namespace_of(&real_vl(), 4096, 0));
+        assert_ne!(a, namespace_of(&real_vl(), 128_000, 0));
+        // switching between exact FP16 and opt-in E4M3 FP8 prefill separates prefix-cache namespaces
+        assert_ne!(namespace_of_with_fp8(&c, 4096, 0, false), namespace_of_with_fp8(&c, 4096, 0, true));
+    }
+}

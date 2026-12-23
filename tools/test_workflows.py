@@ -206,6 +206,25 @@ class WorkflowStructureTest(unittest.TestCase):
             if 'inputs.tag' in line:
                 self.assertRegex(line.strip(), r'^(TAG: |ref: refs/tags/|group: attest-release-)', line)
 
+    def test_update_check_reads_the_pull_request_as_git_objects_only(self):
+        body = text('update-check.yml')
+        on = body.split('\non:\n', 1)[1].split('\npermissions:', 1)[0]
+        self.assertRegex(on, r'^  pull_request_target:\n    branches: \[main\]\n')
+        self.assertNotRegex(on, r'(?m)^  (pull_request|push|pull_request_review|issue_comment|workflow_run):|paths')
+        self.assertRegex(body, r'(?m)^permissions:\n  contents: read\n')
+        self.assertNotRegex(body, r': write|secrets\.|(?m:^ +if: )')
+        # One checkout, of the protected base; the pull request is fetched into it and never checked out.
+        self.assertEqual(body.count('actions/checkout@'), 1)
+        self.assertIn('ref: ${{ github.sha }}', body)
+        self.assertNotRegex(body, r'git [^\n]*\b(checkout|switch|reset|restore|worktree|merge|pull)\b ')
+        self.assertEqual(re.findall(r'python3 .*', body), [
+            'python3 -B -E -s base/tools/check_update.py --repo base --base "$main" --head "$merge"'])
+        # The merge must be of this head: GitHub's merge ref lags a push by a few seconds.
+        self.assertIn('"$(git -C base rev-parse \'FETCH_HEAD^2\')" = "$REXL3_HEAD_SHA"', body)
+        for line in body.splitlines():
+            if '${{ github.event.pull_request' in line:
+                self.assertRegex(line.strip(), r'^(REXL3_PR_NUMBER: |REXL3_HEAD_SHA: |group: )', line)
+
     def test_community_intake_reads_the_head_as_data_only(self):
         body = text('community-intake.yml')
         on = body.split('\non:\n', 1)[1].split('\npermissions:', 1)[0]

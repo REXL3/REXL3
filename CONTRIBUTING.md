@@ -245,6 +245,9 @@ no-op, never workflow-level path or branch filters):
   development repository, never merged here); passes maintainers' PRs and outside PRs without engine paths.
 - `license/cla`: the CLA bot's status (section 10); updates when the contributor signs.
 
+Also reported on every PR, not required yet: `tested-engine` runs `tools/check_update.py` (section 6). It passes as a
+no-op until `updates/main.json` exists on main.
+
 Security model for every workflow: `pull_request_target` (and `pull_request_review` only where needed),
 code and policy read from the protected base checkout only, never execute PR-head code, `permissions`
 read-only unless a narrowly needed write (e.g. `statuses: write`) is justified, actions pinned by full
@@ -333,6 +336,14 @@ and digest-checks the dev assets via `tools/fetch_dev_assets.py`.
 
 ```bash
 python3 tools/check_pr_rules.py --repo OWNER/REPO --pr N --title T --head-ref REF --token TOKEN
+```
+
+**`tools/check_update.py`** — checks that engine code merging to main is the code a gate tested. An engine
+change needs a new `updates/main.json`, built on the engine main has now, that names this exact engine
+code and carries passing gate receipts. It reads Git objects only:
+
+```bash
+python3 tools/check_update.py --base MAIN_COMMIT --head MERGE_COMMIT
 ```
 
 **`tools/check_local_validation.py`** — evaluates APPROVED maintainer reviews carrying a

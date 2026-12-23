@@ -349,3 +349,32 @@ fn the_hardened_minicpm5_parser_handles_cdata_entities_quotes_and_stream_splits(
         assert_eq!(second["path"], "a<&AB\"q\"'", "step {step}");
     }
 }
+
+#[test]
+fn non_tool_function_identifier_does_not_stall_streaming_and_split_cdata_decodes_cleanly() {
+    let schemas = gb_server::tools::ToolSchemas::from_request(&json!({
+        "tools": [{"type": "function", "function": {"name": "read_file", "parameters": {"type": "object", "properties": {
+            "path": {"type": "string"}
+        }}}}]
+    }))
+    .unwrap();
+
+    // Non-call prose starting with `<function` without whitespace must stream immediately instead of buffering until EOS.
+    let mut sp = gb_server::tools::ToolSplitter::with_syntax(schemas.clone(), gb_server::tools::MINICPM5_TOOL_SYNTAX);
+    let (t1, c1) = sp.push("use <function_name(a, b) now");
+    assert!(c1.is_empty());
+    assert_eq!(t1, "use <function_name(a, b) now");
+    let (t2, c2) = sp.finish();
+    assert!(t2.is_empty() && c2.is_empty());
+
+    // XML-escaped `]]>` split across adjacent CDATA sections must decode to literal `]]>`.
+    let escaped = r#"<function name="read_file"><param name="path"><![CDATA[foo]]]]><![CDATA[>bar]]></param></function>"#;
+    let mut sp = gb_server::tools::ToolSplitter::with_syntax(schemas, gb_server::tools::MINICPM5_TOOL_SYNTAX);
+    let (t, mut calls) = sp.push(escaped);
+    let (tail, more) = sp.finish();
+    calls.extend(more);
+    assert!(t.is_empty() && tail.is_empty());
+    assert_eq!(calls.len(), 1);
+    let args: Value = serde_json::from_str(&calls[0].arguments).unwrap();
+    assert_eq!(args["path"], "foo]]>bar");
+}

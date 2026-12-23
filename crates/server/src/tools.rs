@@ -298,8 +298,8 @@ fn find_outside_cdata(s: &str, needle: &str) -> Option<usize> {
     let mut at = 0;
     while at < s.len() {
         let rest = &s[at..];
-        if rest.starts_with("<![CDATA[") {
-            let end = rest["<![CDATA[".len()..].find("]]>").map(|e| e + "<![CDATA[".len() + "]]>".len())?;
+        if let Some(after) = rest.strip_prefix("<![CDATA[") {
+            let end = after.find("]]>").map(|e| e + "<![CDATA[".len() + "]]>".len())?;
             at += end;
             continue;
         }
@@ -322,17 +322,46 @@ fn name_attribute(header: &str) -> Option<&str> {
     Some(&rest[..end])
 }
 
-/// The literal text of a MiniCPM5 parameter value: whitespace around one CDATA wrapper is not part of the value, while
-/// the CDATA contents are byte-for-byte literal. Entity references in an ordinary value are XML-unescaped.
+/// Concatenate the payloads when `s` consists solely of one or more adjacent `<![CDATA[...]]>` sections (including the
+/// standard XML `]]]]><![CDATA[>` escape for `]]>`).
+fn unwrap_pure_cdata(s: &str) -> Option<String> {
+    let mut rest = s;
+    let mut out = String::new();
+    let mut count = 0usize;
+    while let Some(after) = rest.strip_prefix("<![CDATA[") {
+        let end = after.find("]]>")?;
+        out.push_str(&after[..end]);
+        rest = &after[end + "]]>".len()..];
+        count += 1;
+    }
+    (count > 0 && rest.is_empty()).then_some(out)
+}
+
+/// The literal text of a MiniCPM5 parameter value: whitespace around one or more CDATA wrappers is not part of the
+/// value, while CDATA contents are byte-for-byte literal. Entity references outside CDATA are XML-unescaped.
 fn minicpm5_param_text(raw: &str) -> String {
-    let surrounded = raw.trim();
-    if let Some(inner) = surrounded.strip_prefix("<![CDATA[").and_then(|v| v.strip_suffix("]]>")) {
-        return inner.to_string();
+    if let Some(inner) = unwrap_pure_cdata(raw.trim()) {
+        return inner;
     }
     // the template puts exactly one newline on each side of an ordinary value
     let raw = raw.strip_prefix('\n').unwrap_or(raw);
-    let raw = raw.strip_suffix('\n').unwrap_or(raw);
-    xml_unescape(raw)
+    let mut rest = raw.strip_suffix('\n').unwrap_or(raw);
+    if !rest.contains("<![CDATA[") {
+        return xml_unescape(rest);
+    }
+    let mut out = String::with_capacity(rest.len());
+    while let Some(pos) = rest.find("<![CDATA[") {
+        out.push_str(&xml_unescape(&rest[..pos]));
+        let after = &rest[pos + "<![CDATA[".len()..];
+        let Some(end) = after.find("]]>") else {
+            out.push_str(&xml_unescape(&rest[pos..]));
+            return out;
+        };
+        out.push_str(&after[..end]);
+        rest = &after[end + "]]>".len()..];
+    }
+    out.push_str(&xml_unescape(rest));
+    out
 }
 
 /// XML's five named entities plus decimal and hexadecimal numeric character references. Unknown or malformed references
@@ -414,13 +443,15 @@ fn minicpm5_param_at(s: &str) -> Option<usize> {
     None
 }
 
-/// How much of a buffer suffix could still become a MiniCPM5 opening tag. A `<function` without its closing `>` is held:
-/// attributes decide whether it is a call, and streaming may split them anywhere.
+/// How much of a buffer suffix could still become a MiniCPM5 opening tag. A `<function` without its closing `>` is held
+/// only when it ends the buffer or is followed by whitespace (a non-whitespace suffix like `<function_name` cannot be a
+/// MiniCPM5 call tag and must not stall streaming).
 fn minicpm5_open_holdback(s: &str) -> usize {
     let mut hold = partial_marker(s, "<function");
     if let Some(pos) = s.rfind("<function") {
         let tail = &s[pos..];
-        if unquoted_gt(tail).is_none() {
+        let after = &tail["<function".len()..];
+        if (after.is_empty() || after.starts_with(char::is_whitespace)) && unquoted_gt(tail).is_none() {
             hold = hold.max(tail.len());
         }
     }

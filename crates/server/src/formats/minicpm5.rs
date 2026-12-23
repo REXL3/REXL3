@@ -6,13 +6,64 @@
 //! Text only: MiniCPM5-15B-A2.5B is a text model and a request carrying media is refused.
 
 use crate::api::{self, ApiError};
-use crate::chat_format::{render_normalized, ChatFormat, FormatEntry, RenderedChat};
+use crate::chat_format::{render_normalized, ChatFormat, FormatEntry, RenderedChat, ReplyReader, ReplyStart};
+use crate::reasoning::{ReasoningCount, ReasoningSplitter, Split};
 use crate::reasoning_caps::{AliasTable, EffortLevel, Markers, ReasoningCapabilities, TemplateVar, ThinkingSwitch};
 use crate::template::{ChatTemplate, TemplateError};
-use crate::tokenizer::Tok;
+use crate::tokenizer::{StreamDecoder, Tok};
 use crate::tools::{ToolSyntax, MINICPM5_TOOL_SYNTAX};
 use serde_json::{Map, Value};
 use std::path::Path;
+
+const THINK_CLOSE: &str = "</think>";
+const TOOL_SPECIAL_MARKERS: [&str; 4] = ["<function", "</function>", "<param", "</param>"];
+
+/// Reply reader for MiniCPM5 tool turns where `<function`, `</function>`, `<param`, and `</param>` are special added
+/// tokens that `skip_special_tokens` strips to `""`. Restores `</think>` inside reasoning and the tool markers outside
+/// reasoning, matching `ReplyText`'s normal decoder/splitter path while keeping EOS and role tokens invisible.
+struct MiniCpm5ReplyReader {
+    dec: StreamDecoder,
+    split: ReasoningSplitter,
+    thinking: ReasoningCount,
+    reasoning_close_id: Option<u32>,
+    preserved: Vec<(u32, &'static str)>,
+}
+
+impl ReplyReader for MiniCpm5ReplyReader {
+    fn push(&mut self, tok: &Tok, ids: &[u32]) -> Split {
+        let mut out = Split::default();
+        for one in ids.chunks(1) {
+            self.thinking.push(one);
+            let mut text = self.dec.push(tok, one);
+            if text.is_empty() {
+                let id = one[0];
+                if self.split.in_reasoning() {
+                    if self.reasoning_close_id == Some(id) {
+                        text.push_str(THINK_CLOSE);
+                    }
+                } else if let Some(&(_, marker)) = self.preserved.iter().find(|&&(tid, _)| tid == id) {
+                    text.push_str(marker);
+                }
+            }
+            let split = self.split.push(&text);
+            out.reasoning.push_str(&split.reasoning);
+            out.content.push_str(&split.content);
+        }
+        out
+    }
+
+    fn finish(&mut self, tok: &Tok) -> Split {
+        let mut split = self.split.push(&self.dec.finish(tok));
+        let rest = self.split.finish();
+        split.reasoning.push_str(&rest.reasoning);
+        split.content.push_str(&rest.content);
+        split
+    }
+
+    fn reasoning_tokens(&self) -> usize {
+        self.thinking.tokens()
+    }
+}
 
 pub const ENTRY: FormatEntry =
     FormatEntry { id: "minicpm5", names: &["MiniCPM5MoEForCausalLM", "MiniCPM5MoeForCausalLM", "minicpm5_moe"], open };
@@ -98,12 +149,23 @@ impl ChatFormat for MiniCpm5Format {
         ["<|im_start|>"].iter().filter_map(|t| tok.token_to_id(t)).collect()
     }
 
-    fn preserved_special_tokens(&self, has_tools: bool) -> &'static [&'static str] {
-        if has_tools {
-            &["<function", "</function>", "<param", "</param>"]
-        } else {
-            &[]
+    fn reply_reader(&self, tok: &Tok, start: ReplyStart) -> Option<Box<dyn ReplyReader>> {
+        if !start.tools {
+            return None;
         }
+        let preserved: Vec<(u32, &'static str)> =
+            TOOL_SPECIAL_MARKERS.iter().filter_map(|&text| tok.token_to_id(text).map(|id| (id, text))).collect();
+        if preserved.is_empty() {
+            return None;
+        }
+        let close_id = tok.token_to_id(THINK_CLOSE);
+        Some(Box::new(MiniCpm5ReplyReader {
+            dec: StreamDecoder::new(start.skip_special),
+            split: ReasoningSplitter::with_close(start.starts_in_reasoning, THINK_CLOSE),
+            thinking: ReasoningCount::new(start.starts_in_reasoning, close_id),
+            reasoning_close_id: close_id,
+            preserved,
+        }))
     }
 
     fn reasoning_capabilities(&self) -> Option<ReasoningCapabilities> {

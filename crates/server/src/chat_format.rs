@@ -97,13 +97,6 @@ pub trait ChatFormat: Send + Sync {
         Vec::new()
     }
 
-    /// Special added tokens whose literal text is part of the reply's markup and must survive `skip_special_tokens`.
-    /// `has_tools` is whether the request offered tools. Most families write their tool markup as ordinary text and
-    /// preserve nothing.
-    fn preserved_special_tokens(&self, _has_tools: bool) -> &'static [&'static str] {
-        &[]
-    }
-
     /// The reasoning/thinking controls this family's template offers, as data (`docs/REASONING_CAPABILITIES.md`): which
     /// `chat_template_kwargs`, effort levels and reasoning budget a request may use, the markers, the template's default. The server
     /// checks it against the template at load (`reasoning_caps::derive`). `None` (the default): inferred from [`ChatFormat::chat_template`]

@@ -518,7 +518,7 @@ impl Backend for MiniCpm5Backend {
             Ok(c) => {
                 for (k, &i) in run.iter().enumerate() {
                     out[i] = batch.seq_rows(k).map(|r| row_of(&c, r, candidates)).collect();
-                    if let Some(first) = usize::try_from(reqs[i].first_position).ok() {
+                    if let Ok(first) = usize::try_from(reqs[i].first_position) {
                         if let Some(pos) = self.window_pos.get_mut(reqs[i].slot) {
                             *pos = Some(first);
                         }

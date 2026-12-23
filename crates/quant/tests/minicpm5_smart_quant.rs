@@ -312,7 +312,7 @@ fn the_minicpm5_sage_stats_adapter_reads_expert_qmaps_cold_priors_and_the_head_m
     )
     .unwrap();
 
-    let caps = read_captures(&[cap.clone()]).unwrap();
+    let caps = read_captures(std::slice::from_ref(&cap)).unwrap();
     assert!(caps.contains_key(&0));
     assert!(caps[&1].stats.contains_key("head.hidden"), "the module-numbered head capture was skipped");
 

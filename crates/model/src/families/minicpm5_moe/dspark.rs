@@ -808,6 +808,7 @@ fn lin_rows(l: &Lin, x: &DevBuf, y: &mut DevBuf, rows: usize, sc: &mut LinScratc
 
 /// Two linears on the same input in one launch where both are dense (the serving shape: k+v and gate+up), two calls
 /// otherwise. Same bits either way.
+#[allow(clippy::too_many_arguments)]
 fn lin_pair_rows(
     a: &Lin,
     b: &Lin,
@@ -946,7 +947,7 @@ fn block_forward(
             d.layer_out.push(rd(&bk.x, rows * HIDDEN)?);
         }
     }
-    if let Some(d) = dump.as_deref_mut() {
+    if let Some(d) = dump {
         st.sync()?;
         d.final_norm = rd(&bk.h, rows * HIDDEN)?;
     }

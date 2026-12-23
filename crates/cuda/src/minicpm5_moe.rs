@@ -629,6 +629,7 @@ pub fn forward(
 /// Host mirror of the fp32 combine, used by stub tests and as a small exact reference. `y` here is in ordinary
 /// `[row * topk + slot]` pair order (unlike the grouped device workspace); arithmetic is in the same slot order as the
 /// kernel, invalid picks are dropped, and the shared row is copied when every valid routed weight is zero.
+#[allow(clippy::too_many_arguments)]
 pub fn combine_host(
     y: &[f32],
     pick: &[i32],

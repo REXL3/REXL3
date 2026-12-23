@@ -9,9 +9,9 @@
 //! forward in fp32 from the checkpoint's own tensors and compare with the device readbacks (`read_kv`, `StageDump`).
 //!
 //! Needs a device for the GPU tests (every one skips with `not run: ...` without it) and:
-//!   * `REXL3_MINICPM5_DIR`: the target pack; default `~/.hermes/cache/scratch/minicpm5/synth-pack-1bit` (the full-geometry
-//!     1-bit pack: exact shapes, noise weights — bit-exactness is what is proven, never quality);
-//!   * `REXL3_DSPARK5_DIR`: the draft checkpoint; default `/home/wikiwayne/models/minicpm5-15b-a2.5b-dspark`.
+//!   * `REXL3_MINICPM5_DIR`: path to a target pack (a full-geometry 1-bit synthetic pack suffices for bit-exactness);
+//!   * `REXL3_DSPARK5_DIR`: path to the `MiniCPM5-15B-A2.5B-DSpark` draft checkpoint;
+//!   * `REXL3_MINICPM5_REAL_DIR`: path to a real quantized target pack (for the `#[ignore]`d acceptance test).
 //!
 //! ```text
 //! flock -s -w 1800 /tmp/rexl3-gpu.lock cargo test --release -p gb-model --test minicpm5_moe_dspark -- --nocapture --test-threads=1
@@ -37,14 +37,11 @@ use gb_sampling::Sampling;
 use gb_sched::{CostModel, ModelMemory};
 use std::path::{Path, PathBuf};
 
-fn home() -> PathBuf {
-    PathBuf::from(std::env::var_os("HOME").expect("HOME"))
-}
-
 fn pack_dir() -> Option<PathBuf> {
-    let d = std::env::var_os("REXL3_MINICPM5_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home().join(".hermes/cache/scratch/minicpm5/synth-pack-1bit"));
+    let Some(d) = std::env::var_os("REXL3_MINICPM5_DIR").map(PathBuf::from) else {
+        eprintln!("not run: REXL3_MINICPM5_DIR is not set");
+        return None;
+    };
     if d.join("config.json").exists() {
         Some(d)
     } else {
@@ -54,9 +51,10 @@ fn pack_dir() -> Option<PathBuf> {
 }
 
 fn draft_dir() -> Option<PathBuf> {
-    let d = std::env::var_os("REXL3_DSPARK5_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/home/wikiwayne/models/minicpm5-15b-a2.5b-dspark"));
+    let Some(d) = std::env::var_os("REXL3_DSPARK5_DIR").map(PathBuf::from) else {
+        eprintln!("not run: REXL3_DSPARK5_DIR is not set");
+        return None;
+    };
     if d.join("config.json").exists() {
         Some(d)
     } else {
@@ -834,7 +832,7 @@ fn host_block_forward(
                 let nctx = ctx_k[l].len();
                 let total = nctx + rows;
                 let mut scores = vec![0f32; total];
-                for t in 0..total {
+                for (t, score) in scores.iter_mut().enumerate() {
                     let kvrow: &[f32] = if t < nctx {
                         &ctx_k[l][t][kvh * 128..kvh * 128 + 128]
                     } else {
@@ -842,7 +840,7 @@ fn host_block_forward(
                         &krope[br * 256 + kvh * 128..br * 256 + kvh * 128 + 128]
                     };
                     let dot: f32 = qv.iter().zip(kvrow).map(|(a, b)| a * b).sum();
-                    scores[t] = dot * scale;
+                    *score = dot * scale;
                 }
                 let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
                 let mut exps: Vec<f32> = scores.iter().map(|s| (s - max).exp()).collect();
@@ -852,14 +850,14 @@ fn host_block_forward(
                 }
                 for d in 0..128 {
                     let mut acc = 0f32;
-                    for t in 0..total {
+                    for (t, &weight) in exps.iter().enumerate() {
                         let vv: f32 = if t < nctx {
                             ctx_v[l][t][kvh * 128 + d]
                         } else {
                             let br = t - nctx;
                             v[br * 256 + kvh * 128 + d]
                         };
-                        acc += exps[t] * vv;
+                        acc += weight * vv;
                     }
                     attn[r * 4096 + hd * 128 + d] = acc;
                 }
@@ -955,9 +953,9 @@ fn the_block_forward_matches_a_host_reference() {
             assert!(d < 1e-6, "embed row {r}: rel {d:.2e} (the row is a copy)");
         }
         // the residual stream after each layer: fp16/bf16 storage against fp32 reference — close, never a pipeline error
-        for l in 0..5 {
+        for (l, layer_x) in layer_xs.iter().enumerate().take(5) {
             let dev = widen(&dump.layer_out[l]);
-            let want = layer_xs[l].iter().flatten().copied().collect::<Vec<f32>>();
+            let want = layer_x.iter().flatten().copied().collect::<Vec<f32>>();
             let d = rel_l2(&dev, &want);
             assert!(d < 3e-2, "layer {l} output rel {d:.3e} — a stage of the block forward diverges from the reference");
             eprintln!("layer {l}: rel_l2 {d:.3e}");
@@ -1152,9 +1150,10 @@ fn a_restored_slots_draft_context_is_the_donors_own_pages() {
 #[test]
 #[ignore]
 fn the_real_pack_drafts_with_real_acceptance() {
-    let real = std::env::var("REXL3_MINICPM5_REAL_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| home().join(".hermes/cache/scratch/minicpm5/packwork/packs/MiniCPM5-15B-A2.5B-6bpw-SAGE-REXL3"));
+    let Some(real) = std::env::var_os("REXL3_MINICPM5_REAL_DIR").map(PathBuf::from) else {
+        eprintln!("not run: REXL3_MINICPM5_REAL_DIR is not set");
+        return;
+    };
     if !real.join("config.json").exists() {
         eprintln!("not run: no real pack at {}", real.display());
         return;

@@ -275,7 +275,7 @@ impl PackLayout {
     /// as its stored weight and bias; a claimed prefix adds nothing.
     pub fn tensors_at(&self, bits: usize) -> Tensors {
         let mut t = Tensors::new();
-        let mut exl3 = |t: &mut Tensors, name: &str, k: usize, n: usize| {
+        let exl3 = |t: &mut Tensors, name: &str, k: usize, n: usize| {
             t.insert(format!("{name}.trellis"), ("I16".into(), vec![k / 16, n / 16, 16 * bits]));
             t.insert(format!("{name}.suh"), ("F16".into(), vec![k]));
             t.insert(format!("{name}.svh"), ("F16".into(), vec![n]));

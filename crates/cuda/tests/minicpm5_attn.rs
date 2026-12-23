@@ -345,9 +345,7 @@ fn context_524288_reversed_pages_is_finite_and_matches_sparse_mirror_head() {
 }
 
 fn oracle_dir() -> Option<PathBuf> {
-    let d = std::env::var_os("REXL3_MINICPM5_ORACLE_DIR")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".hermes/cache/scratch/minicpm5/golden/tier_a")))?;
+    let d = PathBuf::from(std::env::var_os("REXL3_MINICPM5_ORACLE_DIR")?);
     d.join("manifest.json").exists().then_some(d)
 }
 

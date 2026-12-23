@@ -117,27 +117,26 @@ pub unsafe fn route(
 // The constants are written as decimal values whose compile-time rounding is identical in Rust and nvcc. Do not replace
 // them with `ln(2)` or `1.0 / n!` expressions evaluated at run time: the point is that both implementations round the
 // same fixed operations in the same order.
+#[allow(clippy::excessive_precision, clippy::approx_constant)]
 const LOG2E: f32 = 1.4426950408889634;
+#[allow(clippy::excessive_precision)]
 const LN2_HI: f32 = 0.693359375;
+#[allow(clippy::excessive_precision)]
 const LN2_LO: f32 = -0.00021219444005469057;
 
 /// The host mirror of the kernel's fixed polynomial exponential, clamped to the range that matters to a fp32 sigmoid.
 /// It is within about two fp32 ulps of the correctly rounded exponential on `[-80, 80]`; unlike a platform `expf`, its
 /// operation order is exactly the CUDA kernel's.
+#[allow(clippy::excessive_precision)]
 pub fn exp_mirror(x0: f32) -> f32 {
     if x0.is_nan() {
         return x0;
     }
-    let mut x = x0;
-    if x < -80.0 {
-        x = -80.0;
-    } else if x > 80.0 {
-        x = 80.0;
-    }
+    let x = x0.clamp(-80.0, 80.0);
     let nf = (x * LOG2E).round_ties_even();
     let n = nf as i32;
     let mut t = x - nf * LN2_HI;
-    t = t - nf * LN2_LO;
+    t -= nf * LN2_LO;
     let mut p = 0.0001984126984126984f32; // 1 / 7!
     p = 0.001388888888888889f32 + t * p; // 1 / 6!
     p = 0.008333333333333333f32 + t * p; // 1 / 5!
@@ -188,7 +187,7 @@ pub fn select_mirror(logits: &[f32], bias: &[f32], top_k: usize, scale: f32, pic
         scores[e] = s;
         keys[e] = s + bias[e];
     }
-    for slot in 0..top_k {
+    for slot in pick.iter_mut().take(top_k) {
         let mut best = f32::NEG_INFINITY;
         let mut best_e = -1i32;
         for e in 0..experts {
@@ -202,7 +201,7 @@ pub fn select_mirror(logits: &[f32], bias: &[f32], top_k: usize, scale: f32, pic
             }
         }
         chosen[best_e as usize] = true;
-        pick[slot] = best_e;
+        *slot = best_e;
     }
     let mut sum = 0.0f32;
     for slot in 0..top_k {
@@ -216,6 +215,7 @@ pub fn select_mirror(logits: &[f32], bias: &[f32], top_k: usize, scale: f32, pic
 
 /// The whole router on host memory, in exactly the kernel's reduction and selection order. `x` is bf16 bits
 /// `[rows, hidden]`, `gate` is `[experts, hidden]`, and `bias` is `[experts]`; the result is `(logits, pick, wts)`.
+#[allow(clippy::too_many_arguments)]
 pub fn route_host(
     x: &[u16],
     gate: &[f32],

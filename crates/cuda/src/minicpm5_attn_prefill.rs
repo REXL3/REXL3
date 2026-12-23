@@ -266,10 +266,10 @@ mod tests {
     #[test]
     fn deep_row_block_count_matches_the_plan_grouping_rule() {
         assert_eq!(deep_row_blocks(&[]), 0);
-        assert_eq!(deep_row_blocks(&vec![0; 1]), 1);
-        assert_eq!(deep_row_blocks(&vec![0; 8]), 1);
-        assert_eq!(deep_row_blocks(&vec![0; 9]), 2);
-        assert_eq!(deep_row_blocks(&vec![0; 1024]), 128);
+        assert_eq!(deep_row_blocks(&[0; 1]), 1);
+        assert_eq!(deep_row_blocks(&[0; 8]), 1);
+        assert_eq!(deep_row_blocks(&[0; 9]), 2);
+        assert_eq!(deep_row_blocks(&[0; 1024]), 128);
         let mut mixed = vec![0i32; 7];
         mixed.extend([1i32; 9]);
         mixed.extend([0i32; 2]);

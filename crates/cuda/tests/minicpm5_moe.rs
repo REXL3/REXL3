@@ -491,9 +491,7 @@ fn exl3_shape_plans_and_decode_prefill_row_invariance_pins_cover_all_minicpm5_sh
 }
 
 fn oracle_dir() -> Option<PathBuf> {
-    let d = std::env::var_os("REXL3_MINICPM5_ORACLE_DIR")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".hermes/cache/scratch/minicpm5/golden/tier_a")))?;
+    let d = PathBuf::from(std::env::var_os("REXL3_MINICPM5_ORACLE_DIR")?);
     d.join("manifest.json").exists().then_some(d)
 }
 

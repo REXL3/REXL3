@@ -31,17 +31,12 @@ use readout_support::{bits, check_against_row, check_rows, compare};
 use std::path::{Path, PathBuf};
 
 fn pack_dir() -> Option<PathBuf> {
-    let dir = std::env::var("REXL3_MINICPM5_SYNTH_PACK")
-        .ok()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/home/wikiwayne/.hermes/cache/scratch/minicpm5/synth-pack-1bit"));
+    let dir = PathBuf::from(std::env::var_os("REXL3_MINICPM5_SYNTH_PACK")?);
     (dir.join("config.json").exists() && dir.join("model.safetensors").exists()).then_some(dir)
 }
 
 fn draft_dir() -> Option<PathBuf> {
-    let dir = std::env::var_os("REXL3_DSPARK5_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/home/wikiwayne/models/minicpm5-15b-a2.5b-dspark"));
+    let dir = PathBuf::from(std::env::var_os("REXL3_DSPARK5_DIR")?);
     (dir.join("config.json").exists() && dir.join("model.safetensors").exists()).then_some(dir)
 }
 

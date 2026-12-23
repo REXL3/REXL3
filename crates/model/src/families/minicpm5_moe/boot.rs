@@ -674,7 +674,7 @@ mod tests {
         assert!(plan.memory.cache.page_blocks > 0);
         assert_eq!(plan.memory.cache.snapshot_bytes, super::prefix::SNAPSHOT_BYTES);
         assert_eq!(plan.kv_pages, plan.memory.kv_blocks + plan.memory.cache.page_blocks);
-        assert_eq!(plan.memory.cache.bytes() <= 512u64 << 20, true);
+        assert!(plan.memory.cache.bytes() <= 512u64 << 20);
 
         // pool mode: no pages of the cache's own, at least the minimum snapshot slots, the same admitted pool
         o.prefix_cache = PrefixCacheOption::On;

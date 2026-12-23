@@ -230,8 +230,7 @@ pub fn qgate_split_rope_mirror(
     let mut q_out = vec![0u16; rows * heads * head_dim];
     let mut gate_out = vec![0u16; rows * heads * head_dim];
     let mut k_out = vec![0u16; rows * kv_heads * head_dim];
-    for row in 0..rows {
-        let pos = positions[row];
+    for (row, &pos) in positions.iter().enumerate().take(rows) {
         assert!(0 <= pos && (pos as usize) < max_pos, "position {pos} outside the table");
         for hh in 0..heads + kv_heads {
             let is_q = hh < heads;

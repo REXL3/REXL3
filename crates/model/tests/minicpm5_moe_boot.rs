@@ -83,16 +83,13 @@ fn dtype_bytes(d: &str) -> usize {
 }
 
 fn svh_magnitude(name: &str) -> f32 {
-    if name == "lm_head.svh" {
-        0.006
-    } else if name.ends_with("self_attn.q_proj.svh")
+    if name == "lm_head.svh"
+        || name.ends_with("self_attn.q_proj.svh")
         || name.ends_with("self_attn.k_proj.svh")
         || name.ends_with("self_attn.v_proj.svh")
     {
         0.006
-    } else if name.ends_with("self_attn.o_proj.svh") {
-        0.0015
-    } else if name.contains("down_proj.svh") {
+    } else if name.ends_with("self_attn.o_proj.svh") || name.contains("down_proj.svh") {
         0.0015
     } else {
         0.004
@@ -202,10 +199,7 @@ fn write_a_synthetic_pack() {
 }
 
 pub fn synthetic_pack() -> Option<PathBuf> {
-    let dir = std::env::var("REXL3_MINICPM5_SYNTH_PACK")
-        .ok()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/home/wikiwayne/.hermes/cache/scratch/minicpm5/synth-pack-1bit"));
+    let dir = PathBuf::from(std::env::var_os("REXL3_MINICPM5_SYNTH_PACK")?);
     (dir.join("config.json").exists() && dir.join("model.safetensors").exists()).then_some(dir)
 }
 

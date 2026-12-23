@@ -162,6 +162,7 @@ impl ModelBytes {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn linear(
     w: &Exl3Weights,
     x: &DevBuf,
@@ -874,7 +875,7 @@ impl MiniCpm5MoeModel {
                 rows,
                 self.cfg.hidden,
                 self.cfg.vocab,
-                &st,
+                st,
             )?;
         }
         self.run_layers(rows, slots, pos, path, window)?;
@@ -1173,14 +1174,14 @@ impl MiniCpm5MoeModel {
                 hidden,
                 eps,
                 self.h.ptr(),
-                &st,
+                st,
             )?;
         }
         let (head_input_rows, use_full_h) = if rows == head_rows {
             (rows, true)
         } else {
             let src = (rows - 1) * hidden * 2;
-            self.head_x.copy_from_at(0, &self.h, src, hidden * 2, &st)?;
+            self.head_x.copy_from_at(0, &self.h, src, hidden * 2, st)?;
             (1, false)
         };
         if head_input_rows != head_rows {
@@ -1195,7 +1196,7 @@ impl MiniCpm5MoeModel {
             Dtype::BF16,
             Dtype::BF16,
             &mut self.lin_decode_ws,
-            &st,
+            st,
         )?;
         self.head_rows = head_rows;
         Ok(())

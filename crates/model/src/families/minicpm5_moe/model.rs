@@ -314,6 +314,13 @@ impl MiniCpm5MoeModel {
     /// the pools inside `state`; `state.slots`/`kv_pages` must match `opts`.
     pub fn new(cfg: MiniCpm5MoeConfig, w: MiniCpm5Weights, state: ModelState, opts: ModelOptions) -> Result<Self, ModelError> {
         cfg.check_geometry().map_err(ModelError::Config)?;
+        let max_supported = cfg.max_supported_context().min(MAX_POSITIONS);
+        if opts.max_context == 0 || opts.max_context > max_supported {
+            return Err(ModelError::Config(format!(
+                "max_context {} outside MiniCPM5-MoE's verified 1..={max_supported} context cap",
+                opts.max_context
+            )));
+        }
         // the shared pool may be smaller than one context (`--kv-tokens`): admission is what keeps the sequences
         // inside it, and the per-slot table caps a sequence at `max_context` either way
         if cfg.layers != state.kv.len()
@@ -323,8 +330,6 @@ impl MiniCpm5MoeModel {
             || opts.kv_pages == 0
             || opts.prefill_rows == 0
             || opts.prefill_rows > MAX_PREFILL_ROWS
-            || opts.max_context == 0
-            || opts.max_context > MAX_POSITIONS
         {
             return Err(ModelError::Config(format!(
                 "model options slots {} pages {} context {} prefill rows {} for {} KV layers",

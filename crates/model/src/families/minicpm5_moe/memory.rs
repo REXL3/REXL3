@@ -3,7 +3,7 @@
 //!
 //! The arithmetic (all integers, so the planner's page math and admission can never disagree):
 //! * KV lives on all 28 layers: 28 x 2 (K and V) x 2 KV heads x 128 x 2 bytes (bf16) = 28,672 B
-//!   a token. A full 524,288-token sequence is 14.0 GiB of KV (15,032,385,536 B).
+//!   a token. A full 262,144-token verified sequence is 7.0 GiB of KV (7,516,192,768 B).
 //! * No recurrent state anywhere (a pure-attention model: nothing like GDN or KDA to snapshot).
 //! * Weights are priced by the loader, not here.
 //! * Model-owned scratch is the exact allocator mirror in `alloc.rs` (RoPE, attention partials, EXL3 and MoE
@@ -161,6 +161,13 @@ pub fn memory_profile_with_draft(
     draft: Option<&DSparkConfig>,
     opts: &MemoryOptions,
 ) -> Result<MemoryProfile, MemoryError> {
+    let max_supported = cfg.max_supported_context();
+    if opts.max_context == 0 || opts.max_context > max_supported {
+        return Err(MemoryError::Inconsistent(format!(
+            "max_context {} outside MiniCPM5-MoE's verified 1..={max_supported} context cap",
+            opts.max_context
+        )));
+    }
     if let Some(d) = draft {
         super::dspark::check_pairing(d, cfg).map_err(MemoryError::Inconsistent)?;
     }
@@ -198,13 +205,19 @@ mod tests {
         assert_eq!(p.state_bytes_per_seq(), 0);
         assert_eq!(p.window_record_bytes_per_row(), 0);
         assert_eq!(p.drafter_state_bytes_per_slot(), 0);
-        // 524,288 tokens of KV
-        let want = 28_672u64 * 524_288;
-        let full = memory_profile(&c, &MemoryOptions { max_context: 524_288, ..opts() }).unwrap();
+        // 262,144 tokens of KV (the verified runtime context cap)
+        let want = 28_672u64 * 262_144;
+        let full = memory_profile(&c, &MemoryOptions { max_context: 262_144, ..opts() }).unwrap();
         assert_eq!(full.kv_bytes_per_token(), 28_672);
-        assert_eq!(full.kv_bytes_per_token() * 524_288, want);
-        assert_eq!(want, 15_032_385_536);
-        assert!(want < 15 * (1 << 30), "{} bytes", want);
+        assert_eq!(full.kv_bytes_per_token() * 262_144, want);
+        assert_eq!(want, 7_516_192_768);
+        assert!(want < 8 * (1 << 30), "{} bytes", want);
+
+        // Context lengths outside 1..=262_144 are refused even though config.json has max_position_embeddings = 524_288.
+        for bad in [0usize, 262_145, 524_288] {
+            let e = memory_profile(&c, &MemoryOptions { max_context: bad, ..opts() }).unwrap_err().to_string();
+            assert!(e.contains("262144") && e.contains("context cap"), "bad={bad}: {e}");
+        }
     }
 
     #[test]

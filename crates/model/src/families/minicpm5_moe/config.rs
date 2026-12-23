@@ -9,7 +9,8 @@
 //! one shared expert of 512) behind a DeepSeek-style sigmoid router with a zero `e_score_correction_bias`, a single
 //! group (`n_group`/`topk_group` 1), top-k weights renormalised over their sum (+1e-20) and scaled by
 //! `routed_scaling_factor` 3.66. Final RMSNorm (eps 1e-6, T5-style: fp32 variance, cast back, then the weight), lm_head
-//! untied, vocab 130,560, native context 524,288. No MTP layer and no vision tower; an external DSpark drafter
+//! untied, vocab 130,560, checkpoint `max_position_embeddings` 524,288 with runtime context capped at 262,144 tokens
+//! (verified NIAH recall ceiling). No MTP layer and no vision tower; an external DSpark drafter
 //! (`openbmb/MiniCPM5-15B-A2.5B-DSpark`, 5 layers of 32 query over 2 KV heads of 128, block 7) is the targeted one.
 //!
 //! Every fact here was read from the checkpoint's `config.json` (openbmb/MiniCPM5-15B-A2.5B, revision 060a3266) and the
@@ -21,6 +22,11 @@ use serde_json::Value;
 /// The reference's defaults for keys the checkpoint omits (DeepSeek-V3 router fields the template carries).
 pub const DEFAULT_GROUPS: usize = 1;
 pub const DEFAULT_TOPK_GROUP: usize = 1;
+
+/// Verified runtime context ceiling for MiniCPM5-MoE. The `openbmb/MiniCPM5-15B-A2.5B` checkpoint declares
+/// `max_position_embeddings = 524_288`, so checkpoints with `524_288` still load cleanly, while serving and memory
+/// planning refuse requests above this verified 262,144-token NIAH recall ceiling.
+pub const MAX_SUPPORTED_CONTEXT: usize = 262_144;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct MiniCpm5MoeConfig {
@@ -267,6 +273,12 @@ impl MiniCpm5MoeConfig {
             Ok(())
         }
     }
+
+    /// Effective runtime context ceiling: capped at [`MAX_SUPPORTED_CONTEXT`] even though the checkpoint declares
+    /// `max_position_embeddings = 524_288`.
+    pub fn max_supported_context(&self) -> usize {
+        self.max_position_embeddings.min(MAX_SUPPORTED_CONTEXT)
+    }
 }
 
 #[cfg(test)]
@@ -393,5 +405,19 @@ pub(crate) mod tests {
             let e = MiniCpm5MoeConfig::from_json(&v).unwrap_err();
             assert!(e.contains("rope_scaling"), "refusal {e:?} does not name rope_scaling");
         }
+    }
+
+    #[test]
+    fn real_config_loads_and_caps_supported_context_at_262144() {
+        let c = real();
+        assert_eq!(c.max_position_embeddings, 524_288);
+        c.check_shapes().unwrap();
+        assert_eq!(MAX_SUPPORTED_CONTEXT, 262_144);
+        assert_eq!(c.max_supported_context(), 262_144);
+
+        let src = MiniCpm5MoeConfig::from_json(&source_config()).unwrap();
+        assert_eq!(src.max_position_embeddings, 524_288);
+        src.check_geometry().unwrap();
+        assert_eq!(src.max_supported_context(), 262_144);
     }
 }

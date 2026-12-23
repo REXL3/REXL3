@@ -225,6 +225,8 @@ const MINICPM_SHAPES: &str =
     "(hidden, moe_intermediate) is one the MoE kernels are built for ((2560, 640), (2048, 512) or (3072, 1024)), \
      and every (K, N) has a decode plan and a pinned prefill GEMM; a boot refuses any other shape by name";
 
+const MINICPM5_CONTEXT_CAP: &str = "runtime context (--max-model-len) is capped at 262,144 tokens (verified NIAH recall ceiling)";
+
 /// A family's description without a model, by its registry id. `None` for an id no family has.
 pub fn family(id: &str) -> Option<Capabilities> {
     let w = whole_widths;
@@ -321,7 +323,7 @@ pub fn family(id: &str) -> Option<Capabilities> {
         // whole widths with `mul1` (`minicpm5_moe::weights::check_widths`, the closed-world bind before any payload is read);
         // the router is stored fp32, the norms and the embedding stored BF16; text-only, no vision role at all
         "minicpm5_moe" => Capabilities {
-            shape_rules: vec![MINICPM_SHAPES],
+            shape_rules: vec![MINICPM_SHAPES, MINICPM5_CONTEXT_CAP],
             ..base(
                 "minicpm5_moe",
                 vec![

@@ -708,6 +708,13 @@ impl DraftOptions {
                 self.max_ctx_rows, self.slots, self.pages, self.head_stride, self.vocab
             ));
         }
+        if self.max_context == 0 || self.max_context > super::config::MAX_SUPPORTED_CONTEXT {
+            return bad(format!(
+                "max_context {} outside MiniCPM5-MoE's verified 1..={} context cap",
+                self.max_context,
+                super::config::MAX_SUPPORTED_CONTEXT
+            ));
+        }
         if self.max_context + BLOCK > self.max_blocks * PAGE_TOKENS as usize {
             return bad(format!(
                 "max_context {} + a block exceeds {} blocks of {PAGE_TOKENS}",
@@ -1762,4 +1769,31 @@ pub struct DraftModel {
     /// CUDA graphs of the block forward, bounded and keyed by [`BlockKey`]; `REXL3_DSPARK_GRAPH=0` runs the block eagerly.
     graphs: GraphLru<BlockKey, Graph>,
     use_graphs: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn draft_options_enforce_the_262144_context_cap() {
+        let base = |max_context: usize| DraftOptions {
+            slots: 1,
+            pages: 1026,
+            max_streams: 1,
+            max_ctx_rows: 512,
+            max_context,
+            max_blocks: max_context.div_ceil(PAGE_TOKENS as usize) + 1,
+            vocab: 130_560,
+            target_layers: 28,
+            head_stride: 130_560,
+            head: HeadKind::Exl3 { bits: 6 },
+        };
+        base(4096).check().unwrap();
+        base(262_144).check().unwrap();
+        for bad in [0usize, 262_145, 524_288] {
+            let e = base(bad).check().unwrap_err().to_string();
+            assert!(e.contains("262144") && e.contains("context cap"), "bad={bad}: {e}");
+        }
+    }
 }

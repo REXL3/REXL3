@@ -6,7 +6,7 @@
 //! or the plan already know the answer.
 
 use super::alloc;
-use super::config::MiniCpm5MoeConfig;
+use super::config::{MiniCpm5MoeConfig, MAX_SUPPORTED_CONTEXT};
 use super::device::{LoadStats, MiniCpm5Weights};
 use super::dspark::DSparkConfig;
 use super::inventory;
@@ -166,11 +166,10 @@ fn check_boot_options(o: &ServeOptions) -> Result<(), ModelError> {
     if o.slots == 0 {
         return Err(ModelError::Config("--slots must be at least 1".into()));
     }
-    if o.max_model_len == 0 || o.max_model_len > gb_cuda::minicpm5_attn::MAX_POSITIONS {
+    if o.max_model_len == 0 || o.max_model_len > MAX_SUPPORTED_CONTEXT {
         return Err(ModelError::Config(format!(
-            "--max-model-len {} outside MiniCPM5-MoE's 1..={}",
-            o.max_model_len,
-            gb_cuda::minicpm5_attn::MAX_POSITIONS
+            "--max-model-len {} outside MiniCPM5-MoE's verified 1..={MAX_SUPPORTED_CONTEXT} context cap",
+            o.max_model_len
         )));
     }
     if o.prefill_chunk == 0 || o.prefill_chunk > MAX_PREFILL_ROWS {
@@ -291,6 +290,13 @@ fn plan_boot(
     host: Option<&MemInfo>,
     integrated: bool,
 ) -> Result<BootPlan, ModelError> {
+    let max_supported = cfg.max_supported_context();
+    if o.max_model_len == 0 || o.max_model_len > max_supported {
+        return Err(ModelError::Config(format!(
+            "--max-model-len {} outside MiniCPM5-MoE's verified 1..={max_supported} context cap",
+            o.max_model_len
+        )));
+    }
     let draft = draft_for(o, cfg)?;
     let memopts = MemoryOptions {
         window_rows: WINDOW_ROWS,
@@ -684,5 +690,52 @@ mod tests {
         assert_eq!(pooled.memory.cache.page_blocks, 0);
         assert!(pooled.memory.cache.snapshot_slots as u64 >= gb_sched::prefix::MIN_CACHE_SNAPSHOT_SLOTS);
         assert_eq!(pooled.kv_pages, pooled.memory.kv_blocks);
+    }
+
+    #[test]
+    fn context_cap_accepts_up_to_262144_and_refuses_longer_requests() {
+        let cfg = real();
+        assert_eq!(cfg.max_position_embeddings, 524_288);
+        assert_eq!(cfg.max_supported_context(), 262_144);
+        let tensors = inventory::layout(&cfg).tensors_at(1);
+        let map = WeightMap::bind(&cfg, &tensors).unwrap();
+        let host = MemInfo { total: 96 << 30, free: 90 << 30, available: 90 << 30, cached: 1 << 30 };
+
+        // Default ServeOptions (omitted --max-model-len = 262,144) and explicit <= 262,144 both succeed.
+        let default_opts = ServeOptions::new(std::path::PathBuf::from("/synthetic"));
+        assert_eq!(default_opts.max_model_len, 262_144);
+        check_boot_options(&default_opts).unwrap();
+        let mut o = default_opts;
+        o.slots = 1;
+        o.prefill_chunk = 512;
+        o.floor_bytes = 1 << 30;
+        o.prefix_cache = PrefixCacheOption::Off;
+        let plan = plan_boot(&cfg, &o, &map, 90 << 30, Some(&host), true).unwrap();
+        assert_eq!(plan.max_context, 262_144);
+        assert_eq!(plan.memory.kv_tokens, 262_144);
+
+        for ok in [1usize, 4096, 262_144] {
+            let mut o = o.clone();
+            o.max_model_len = ok;
+            check_boot_options(&o).unwrap();
+            let plan = plan_boot(&cfg, &o, &map, 90 << 30, Some(&host), true).unwrap();
+            assert_eq!(plan.max_context, ok);
+        }
+
+        // Requests outside 1..=262_144 (0, 262_145, 524_288) are refused with a clear context-cap error.
+        for bad in [0usize, 262_145, 524_288] {
+            let mut o = o.clone();
+            o.max_model_len = bad;
+            let e_opt = check_boot_options(&o).unwrap_err().to_string();
+            assert!(
+                e_opt.contains("--max-model-len") && e_opt.contains("262144") && e_opt.contains("context cap"),
+                "bad={bad}: {e_opt}"
+            );
+            let e_plan = plan_boot(&cfg, &o, &map, 90 << 30, Some(&host), true).unwrap_err().to_string();
+            assert!(
+                e_plan.contains("--max-model-len") && e_plan.contains("262144") && e_plan.contains("context cap"),
+                "bad={bad}: {e_plan}"
+            );
+        }
     }
 }

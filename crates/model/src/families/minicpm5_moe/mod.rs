@@ -212,4 +212,28 @@ mod tests {
         assert!(format!("{e}").contains("num_experts_per_tok 8"), "{e}");
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    #[test]
+    fn family_build_and_capabilities_enforce_the_262144_context_cap() {
+        let dir = dir_with("ctx-cap", MINICPM5_CONFIG);
+        // The real checkpoint config (max_position_embeddings: 524288) probes cleanly and reports the 262,144 cap.
+        let caps = crate::capabilities::for_pack(&dir).unwrap();
+        assert_eq!(caps.family, "minicpm5_moe");
+        let mem = caps.memory.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(mem["at"]["max_context"], 262_144);
+        assert!(caps.shape_rules.iter().any(|r| r.contains("262,144")));
+
+        // Requesting --max-model-len > 262,144 is refused immediately with the verified context-cap error.
+        for bad in [262_145usize, 524_288] {
+            let (_, plan) = Registry::global().probe(&dir).unwrap();
+            let mut o = crate::serve::ServeOptions::new(dir.clone());
+            o.max_model_len = bad;
+            let e = match MiniCpm5MoeFamily.build(plan, &BuildCtx { options: &o }) {
+                Err(e) => e.to_string(),
+                Ok(_) => panic!("expected refusal for max_model_len={bad}"),
+            };
+            assert!(e.contains("--max-model-len") && e.contains("262144") && e.contains("context cap"), "bad={bad}: {e}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

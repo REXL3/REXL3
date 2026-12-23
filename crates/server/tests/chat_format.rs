@@ -105,7 +105,18 @@ fn a_model_is_matched_by_architecture_then_model_type() {
     let r = FormatRegistry::builtin();
     assert_eq!(
         r.ids(),
-        vec!["qwen", "glm5_next", "mimo", "nemotron_omni", "minicpmv", "minicpm5", "deepseek_v41", "bailing_moe_v3", "inkling2", "qwen4"]
+        vec![
+            "qwen",
+            "glm5_next",
+            "mimo",
+            "nemotron_omni",
+            "minicpmv",
+            "minicpm5",
+            "deepseek_v41",
+            "bailing_moe_v3",
+            "inkling2",
+            "qwen4"
+        ]
     );
     assert_eq!(r.for_config(&json_fixture("qwen38_config_head.json")).unwrap().id, "qwen");
     assert_eq!(r.for_config(&json_fixture("glm53_config_head.json")).unwrap().id, "glm5_next");

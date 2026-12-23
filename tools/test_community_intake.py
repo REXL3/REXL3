@@ -282,7 +282,7 @@ class ContributorRoleTests(unittest.TestCase):
     BIG = [file(f'docs/G{i}.md', additions=30) for i in range(21)]  # 630 lines in 21 files: needs a linked issue
 
     def run_as(self, association, p=None, files=None):
-        p = dict(p or pr(open_prs=5))
+        p = dict(p or pr(open_prs=9))
         p['association'] = association
         results, _ = ci.evaluate(p, files if files is not None else self.BIG, MAINTAINERS)
         by_name = {}
@@ -307,8 +307,8 @@ class ContributorRoleTests(unittest.TestCase):
 
     def test_open_pr_limit_counts_this_one(self):
         small = [file('docs/A.md')]
-        self.assertEqual(status(self.run_as('NONE', p=pr(open_prs=3), files=small), 'open-pr-limit'), 'PASS')
-        self.assertEqual(status(self.run_as('NONE', p=pr(open_prs=4), files=small), 'open-pr-limit'), 'FAIL')
+        self.assertEqual(status(self.run_as('NONE', p=pr(open_prs=5), files=small), 'open-pr-limit'), 'PASS')
+        self.assertEqual(status(self.run_as('NONE', p=pr(open_prs=6), files=small), 'open-pr-limit'), 'FAIL')
         self.assertEqual(status(self.run_as('NONE', p=pr(), files=small), 'open-pr-limit'), 'NOTE')
 
     def test_collaborator_still_fails_every_other_rule(self):

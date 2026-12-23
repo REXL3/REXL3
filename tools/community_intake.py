@@ -44,7 +44,7 @@ except ImportError:
 
 LARGE_LINES = 400
 LARGE_FILES = 20
-OPEN_PR_LIMIT = 3  # open pull requests per outside author, counting this one (CONTRIBUTING.md section 10.4)
+OPEN_PR_LIMIT = 5  # open pull requests per outside author, counting this one (CONTRIBUTING.md section 10.4)
 TRUSTED_ASSOCIATIONS = {'COLLABORATOR', 'MEMBER', 'OWNER'}  # GitHub author_association values with the contributor role
 TEMPLATE_HEADINGS = ('## Purpose', '## What and why', '## Contributor attestations', '## How it was checked')
 ENGINE_PREFIXES = ('crates/', 'testdata/', 'third_party/', '.cargo/')

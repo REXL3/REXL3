@@ -1104,6 +1104,8 @@ pub struct TreeConfig {
     /// the next real ranked candidates instead of leaving dummy zero rows. Empty (`&[]`, the default) leaves the
     /// allocation exactly as `plan_trees` chose it.
     pub bucket_sizes: &'static [usize],
+    /// Shortest AnchorCopy match (in tokens) that skips GPU `draft_batch` on greedy rounds (`0` disables).
+    pub copy_bypass_min_match: usize,
 }
 
 impl Default for TreeConfig {
@@ -1115,6 +1117,7 @@ impl Default for TreeConfig {
             max_copy: gb_spec::tree::MAX_COPY,
             fixed_block_depth: None,
             bucket_sizes: &[],
+            copy_bypass_min_match: 0,
         }
     }
 }
@@ -2955,10 +2958,40 @@ impl<B: Backend> Engine<B> {
                 }
             })
             .collect();
-        // the draft runs its whole block for every stream that may draft: the tree search needs every level
-        let asks: Vec<usize> = (0..n).filter(|&i| maxes[i] > 0).collect();
+        // Pre-probe AnchorCopy on CPU (<15 us) before launching GPU draft_batch: when a greedy stream already
+        // has a long, high-confidence verbatim suffix match in its prompt/history (match_len >= copy_bypass_min),
+        // the AnchorCopy chain out-ranks DFlash-2's branches in the top-N tree cut anyway — so skip the GPU draft pass
+        // for that stream (commit_path absorbs accepted target taps independently of draft_batch, keeping ring state exact).
+        let copy_bypass_min = tcfg.copy_bypass_min_match;
+        let mut pre_anchors: Vec<(usize, Vec<u32>)> = vec![(0, Vec::new()); n];
+        let mut copy_bypass: Vec<bool> = vec![false; n];
+        let bypass_min_cont = tcfg.max_nodes.min(16);
+        if tcfg.copy_min_match > 0 {
+            for (i, s) in self.active.iter_mut().enumerate() {
+                if maxes[i] == 0 {
+                    continue;
+                }
+                let cd = s.copy.get_or_insert_with(|| CopyDrafter::new(tcfg.copy_min_match, tcfg.max_copy));
+                let anchor = cd.propose_after(&s.tokens, &[], tcfg.max_copy);
+                if anchor.1.len() >= 3 {
+                    let left = s.req.max_new - s.generated();
+                    if copy_bypass_min > 0
+                        && s.mode == Mode::Greedy
+                        && anchor.0 >= copy_bypass_min
+                        && anchor.1.len() >= bypass_min_cont.min(left.saturating_sub(1).max(1))
+                    {
+                        copy_bypass[i] = true;
+                    }
+                    pre_anchors[i] = anchor;
+                }
+            }
+        }
+        // the draft runs its whole block for every non-bypassed stream that may draft
+        let asks: Vec<usize> = (0..n).filter(|&i| maxes[i] > 0 && !copy_bypass[i]).collect();
         let t_draft = Instant::now();
-        let native = {
+        let native = if asks.is_empty() {
+            Vec::new()
+        } else {
             let reqs: Vec<ProposeRequest> = asks
                 .iter()
                 .map(|&i| {
@@ -2969,7 +3002,9 @@ impl<B: Backend> Engine<B> {
                 .collect();
             self.backend.draft_batch(&reqs)
         };
-        self.backend_fault()?;
+        if !asks.is_empty() {
+            self.backend_fault()?;
+        }
         let mut proposals: Vec<Proposal> = vec![Proposal::default(); n];
         for (&i, d) in asks.iter().zip(native) {
             let s = &mut self.active[i];
@@ -2982,7 +3017,11 @@ impl<B: Backend> Engine<B> {
         }
         let draft_ns = t_draft.elapsed().as_nanos() as u64;
         let t_plan = Instant::now();
-        let spent_draft_ms = self.round_cost.draft_ms(asks.len(), proposals.iter().map(|p| p.tokens.len()).sum());
+        let spent_draft_ms = if asks.is_empty() {
+            0.0
+        } else {
+            self.round_cost.draft_ms(asks.len(), proposals.iter().map(|p| p.tokens.len()).sum())
+        };
         // the trees and the probability of each node: the search's raw path number through the frozen calibration (a chain from a
         // drafter without a lattice takes the conditional-acceptance curve of the stream), scaled by how this stream has done
         let priors = self.priors();
@@ -2998,10 +3037,7 @@ impl<B: Backend> Engine<B> {
             tree_nodes: usize,
             from_lattice: bool,
         }
-        // the copy continuations of each stream (needs its copy index, so before the immutable pass below): the TAIL branch hung off the
-        // end of the draft's picks (`propose_after` the committed context and the picks) and the ANCHOR branch hanging straight off the
-        // root (`propose_after` the committed context alone: the continuation of the longest earlier match of the context's own suffix —
-        // on code editing, structured JSON, RAG and repetitive spans it lands at depth 1 without waiting for the draft's picks to match).
+        // the copy continuations of each stream: reuse `pre_anchors` computed above and compute TAIL branch for lattice streams.
         struct CopyPlans {
             tail: (usize, Vec<u32>),
             anchor: (usize, Vec<u32>),
@@ -3011,22 +3047,18 @@ impl<B: Backend> Engine<B> {
                 .iter_mut()
                 .enumerate()
                 .map(|(i, s)| {
-                    let none = || CopyPlans { tail: (0, Vec::new()), anchor: (0, Vec::new()) };
+                    let anchor = std::mem::take(&mut pre_anchors[i]);
+                    if copy_bypass[i] {
+                        return CopyPlans { tail: (0, Vec::new()), anchor };
+                    }
                     match &proposals[i].lattice {
                         Some(_) if maxes[i] > 0 && !proposals[i].tokens.is_empty() => {
                             let cd = s.copy.get_or_insert_with(|| CopyDrafter::new(tcfg.copy_min_match, tcfg.max_copy));
-                            // a continuation shorter than 3 tokens is not worth a branch
                             let tail = cd.propose_after(&s.tokens, &proposals[i].tokens, tcfg.max_copy);
                             let tail = if tail.1.len() >= 3 { tail } else { (0, Vec::new()) };
-                            let anchor = cd.propose_after(&s.tokens, &[], tcfg.max_copy);
-                            let anchor = if anchor.1.len() >= 3 { anchor } else { (0, Vec::new()) };
-                            if tail.1.is_empty() && anchor.1.is_empty() {
-                                none()
-                            } else {
-                                CopyPlans { tail, anchor }
-                            }
+                            CopyPlans { tail, anchor }
                         }
-                        _ => none(),
+                        _ => CopyPlans { tail: (0, Vec::new()), anchor: (0, Vec::new()) },
                     }
                 })
                 .collect()
@@ -3045,6 +3077,25 @@ impl<B: Backend> Engine<B> {
                     copied: vec![],
                     tree_nodes: 0,
                     from_lattice: false,
+                }
+            } else if copy_bypass[i] {
+                let (am, acont) = &copies[i].anchor;
+                let left = s.req.max_new - s.generated();
+                let k = acont.len().min(tcfg.max_nodes).min(left.saturating_sub(1)).min(self.cfg.max_rows.saturating_sub(1));
+                let mut model = Vec::with_capacity(k);
+                let mut p_cum = 1.0f64;
+                for j in 0..k {
+                    p_cum *= gb_spec::tree::copy_q(*am, j);
+                    model.push(p_cum);
+                }
+                let probs = model.clone();
+                Cand {
+                    tree: DraftTree::chain(&acont[..k]),
+                    model,
+                    probs,
+                    copied: vec![true; k],
+                    tree_nodes: k,
+                    from_lattice: true,
                 }
             } else if let Some(l) = &p.lattice {
                 let keyed = (s.req.sampling.temperature > 0.0).then_some((&s.req.sampling, s.tokens.len() as u64));
@@ -3706,6 +3757,8 @@ mod tree_block_tests {
     struct Seen {
         /// One entry per draft round: the ask of each stream in it.
         asks: Vec<Vec<usize>>,
+        /// One entry per draft round: the slots passed to `propose_batch_scored`.
+        draft_slots: Vec<Vec<usize>>,
         /// One entry per tree window: the deepest row depth verified in it.
         depths: Vec<usize>,
         /// One entry per tree window: the nodes (rows past the anchor) verified in it.
@@ -3765,7 +3818,11 @@ mod tree_block_tests {
             self.inner.release(slot)
         }
         fn propose_batch_scored(&mut self, reqs: &[ProposeRequest]) -> Vec<Option<Proposal>> {
-            self.seen.borrow_mut().asks.push(reqs.iter().map(|r| r.max).collect());
+            {
+                let mut s = self.seen.borrow_mut();
+                s.asks.push(reqs.iter().map(|r| r.max).collect());
+                s.draft_slots.push(reqs.iter().map(|r| r.slot).collect());
+            }
             reqs.iter()
                 .map(|r| {
                     let (chain, l) = lattice(r.tokens, r.max.max(1), self.wrong);
@@ -4083,5 +4140,75 @@ mod tree_block_tests {
         let stats = e.spec_stats();
         let trees = &stats.trees[0];
         assert!(trees.copy_verified > 0, "the copy nodes were part of the capped tree");
+    }
+
+    #[test]
+    fn copy_bypass_skips_gpu_draft_for_copying_stream_while_sibling_drafts() {
+        // Two concurrent greedy streams: stream A repeats a 10-token suffix of its prompt with a >= 24-token
+        // continuation (matching AnchorCopy with match_len >= 8), while stream B has no repeated suffix and
+        // must keep drafting through `propose_batch_scored`.
+        let make_copy_req = || {
+            let mut prompt: Vec<u32> = (10..20u32).collect();
+            prompt.extend(20..52u32);
+            prompt.extend(10..20u32);
+            Request {
+                sampling: Sampling { seed: 11, temperature: 0.0, top_k: 1, top_p: 1.0, min_p: 0.0 },
+                prompt,
+                max_new: 32,
+                stop: vec![],
+                draft: true,
+                images: vec![],
+                cache: true,
+            }
+        };
+        let make_plain_req = || Request {
+            sampling: Sampling { seed: 19, temperature: 0.0, top_k: 1, top_p: 1.0, min_p: 0.0 },
+            prompt: vec![7, 13, 29, 41, 53],
+            max_new: 32,
+            stop: vec![],
+            draft: true,
+            images: vec![],
+            cache: true,
+        };
+
+        let run_pair = |bypass_min: usize| {
+            let tcfg = TreeConfig {
+                copy_min_match: 4,
+                max_copy: 32,
+                max_nodes: 31,
+                fixed_block_depth: Some(7),
+                copy_bypass_min_match: bypass_min,
+                ..TreeConfig::default()
+            };
+            let (mut eng, seen) = engine(false, tcfg);
+            let id_copy = eng.submit(make_copy_req()).unwrap();
+            let id_plain = eng.submit(make_plain_req()).unwrap();
+            eng.run().unwrap();
+            let mut out_copy = Vec::new();
+            let mut out_plain = Vec::new();
+            for o in eng.take_outputs() {
+                if o.id == id_copy {
+                    out_copy = o.tokens;
+                } else if o.id == id_plain {
+                    out_plain = o.tokens;
+                }
+            }
+            let slots = seen.borrow().draft_slots.clone();
+            (out_copy, out_plain, slots)
+        };
+
+        let (copy_off_a, copy_off_b, slots_off) = run_pair(0);
+        let (copy_on_a, copy_on_b, slots_on) = run_pair(8);
+
+        assert_eq!(copy_on_a, copy_off_a, "copying stream tokens must be exact under copy_bypass");
+        assert_eq!(copy_on_b, copy_off_b, "sibling drafting stream tokens must be exact under copy_bypass");
+        assert!(
+            slots_off.first().is_some_and(|s| s.len() == 2 && s.contains(&0) && s.contains(&1)),
+            "without bypass both streams draft together on round 1: {slots_off:?}"
+        );
+        assert!(
+            slots_on.first().is_some_and(|s| s == &[1]),
+            "expected slot 0 to bypass GPU draft while sibling slot 1 drafts on round 1, got {slots_on:?}"
+        );
     }
 }

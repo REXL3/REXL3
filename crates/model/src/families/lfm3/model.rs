@@ -171,6 +171,15 @@ pub(crate) struct Round {
     pub(crate) rows: usize,
 }
 
+/// Cache key for multi-stream batched tree-verify CUDA graphs.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct BatchTreeGraphKey {
+    slices: Vec<(usize, usize, usize)>,
+    padded: usize,
+    k_cand: usize,
+    taps: bool,
+}
+
 /// The tree verify window last run for one slot (where its rows sit in [`TreeBufs`]).
 #[derive(Clone, Debug)]
 pub(crate) struct TreeRound {
@@ -231,6 +240,9 @@ pub struct Lfm3Model {
     /// Tree-verify window graphs, keyed by shape/slot/taps (ctx_len is read on device).
     tree_graphs: GraphLru<TreeGraphKey, Graph>,
     tree_refused: HashSet<TreeGraphKey>,
+    /// Multi-stream batched tree-verify graphs, keyed by bucketed stream slice layout.
+    batch_tree_graphs: GraphLru<BatchTreeGraphKey, Graph>,
+    batch_tree_refused: HashSet<BatchTreeGraphKey>,
     /// Reusable host-side input tables (preallocated so a round allocates no host Vecs):
     /// serial/decode token ids, positions and slots; tree depths, path table and chain scratch.
     host_tok: Vec<i32>,
@@ -416,7 +428,7 @@ fn run_w1_w3(
         return Ok(());
     }
     if sm121
-        && m <= 32
+        && m <= 64
         && w1.k2 == w3.k2
         && w1.k2 % 2 == 0
         && w1.codebook == w3.codebook
@@ -455,7 +467,7 @@ fn run_w2(
     }
     let frag = rows > 16;
     let m_pad = rows.div_ceil(16) * 16;
-    let can_fuse = rows <= 32
+    let can_fuse = rows <= 64
         && w2.k == inter
         && w2.n == hidden
         && w2.k2 % 2 == 0
@@ -487,7 +499,7 @@ fn fused_single_plan(
     use_plan: bool,
     ws_bytes: usize,
 ) -> Option<(usize, usize)> {
-    if rows == 0 || rows > 32 || hidden % 128 != 0 || w.k != hidden || w.k2 % 2 != 0 || w.k % 128 != 0 || w.n % 128 != 0 {
+    if rows == 0 || rows > 64 || hidden % 128 != 0 || w.k != hidden || w.k2 % 2 != 0 || w.k % 128 != 0 || w.n % 128 != 0 {
         return None;
     }
     if use_plan && sm121 && rows <= 64 {
@@ -529,13 +541,13 @@ impl Lfm3Model {
             LayerOp::Conv(_) => None,
         }) {
             exl3_bytes = exl3_bytes.max(gb_cuda::exl3_split::batch_workspace_bytes(&[&a.q_proj, &a.k_proj, &a.v_proj], 16));
-            // the planned NT=2 grouped QKV launch at its 32-row domain (three layers side by side, sk = 4)
+            // the planned NT=2..4 grouped QKV launch at its 64-row domain (three layers side by side, sk = 4)
             exl3_bytes =
-                exl3_bytes.max(gb_cuda::exl3_split::batch_workspace_bytes_plan(&[&a.q_proj, &a.k_proj, &a.v_proj], 32, 4));
+                exl3_bytes.max(gb_cuda::exl3_split::batch_workspace_bytes_plan(&[&a.q_proj, &a.k_proj, &a.v_proj], 64, 4));
         }
-        // the planned NT=2 grouped FFN (w1, w3) launch at its 32-row domain (two layers side by side, sk = 1, ZERO partials)
+        // the planned NT=2..4 grouped FFN (w1, w3) launch at its 64-row domain (two layers side by side, sk = 1, ZERO partials)
         if let Some(l) = weights.layers.first() {
-            exl3_bytes = exl3_bytes.max(gb_cuda::exl3_split::batch_workspace_bytes_plan(&[&l.ffn.w1, &l.ffn.w3], 32, 1));
+            exl3_bytes = exl3_bytes.max(gb_cuda::exl3_split::batch_workspace_bytes_plan(&[&l.ffn.w1, &l.ffn.w3], 64, 1));
         }
         // the planned decode paths need the split-K workspace at the plan's row bound (64 rows)
         if sm121 {
@@ -668,6 +680,8 @@ impl Lfm3Model {
             graph_refused: HashSet::new(),
             tree_graphs: GraphLru::new(TREE_GRAPH_CAP),
             tree_refused: HashSet::new(),
+            batch_tree_graphs: GraphLru::new(64),
+            batch_tree_refused: HashSet::new(),
             host_tok: vec![0; max_rows],
             host_pos: vec![0; max_rows],
             host_slot: vec![0; max_rows],
@@ -699,19 +713,25 @@ impl Lfm3Model {
         (self.scratch.logits.bytes() / (self.cfg.vocab * 2)).max(1)
     }
 
+    /// Maximum combined rows supported by [`Lfm3Model::forward_tree_batch`].
+    pub fn batch_tree_cap(&self) -> usize {
+        MAX_TREE_ROWS.min(self.tree_cap()).min(self.logit_cap()).min(self.scratch.max_rows)
+    }
+
     pub fn graph_counters(&self) -> GraphCounters {
         let d = self.decode_graphs.graph_counters();
         let t = self.tree_graphs.graph_counters();
+        let b = self.batch_tree_graphs.graph_counters();
         GraphCounters {
-            replays: d.replays + t.replays,
-            captures: d.captures + t.captures,
-            eager_windows: d.eager_windows + t.eager_windows,
-            capture_failures: d.capture_failures + t.capture_failures,
-            evictions: d.evictions + t.evictions,
-            capture_ms: d.capture_ms + t.capture_ms,
-            draft_replays: d.draft_replays + t.draft_replays,
-            draft_captures: d.draft_captures + t.draft_captures,
-            draft_eager: d.draft_eager + t.draft_eager,
+            replays: d.replays + t.replays + b.replays,
+            captures: d.captures + t.captures + b.captures,
+            eager_windows: d.eager_windows + t.eager_windows + b.eager_windows,
+            capture_failures: d.capture_failures + t.capture_failures + b.capture_failures,
+            evictions: d.evictions + t.evictions + b.evictions,
+            capture_ms: d.capture_ms + t.capture_ms + b.capture_ms,
+            draft_replays: d.draft_replays + t.draft_replays + b.draft_replays,
+            draft_captures: d.draft_captures + t.draft_captures + b.draft_captures,
+            draft_eager: d.draft_eager + t.draft_eager + b.draft_eager,
         }
     }
 
@@ -736,6 +756,8 @@ impl Lfm3Model {
             self.graph_refused.clear();
             self.tree_graphs.clear();
             self.tree_refused.clear();
+            self.batch_tree_graphs.clear();
+            self.batch_tree_refused.clear();
             self.taps_enabled = true;
         }
         Ok(())
@@ -1213,7 +1235,7 @@ impl Lfm3Model {
                 LayerOp::Attn(a) => {
                     let mut qkv_grouped = false;
                     if !prefill_pinned
-                        && rows <= 32
+                        && rows <= 64
                         && a.q_proj.k2 == a.k_proj.k2
                         && a.k_proj.k2 == a.v_proj.k2
                         && a.q_proj.k2 % 2 == 0
@@ -1953,7 +1975,7 @@ impl Lfm3Model {
                 }
                 LayerOp::Attn(a) => {
                     let mut qkv_grouped = false;
-                    if rows <= 32
+                    if rows <= 64
                         && a.q_proj.k2 == a.k_proj.k2
                         && a.k_proj.k2 == a.v_proj.k2
                         && a.q_proj.k2 % 2 == 0
@@ -2230,6 +2252,353 @@ impl Lfm3Model {
         Ok(())
     }
 
+    /// Multi-stream batched tree verify body: runs all 143 EXL3 linear projections, norms, RoPE,
+    /// head-gate, FFN, lm_head, and argmax/topk ONCE across all `rows` packed from `slices`
+    /// (`(slot, base_row, slice_len)`), while executing `conv7_tree` and `gqa_attn_tree_mma` per
+    /// stream slice so every stream stays 100% isolated on the fast `uniform_slot >= 0` path.
+    fn tree_body_batch(&mut self, slices: &[(usize, usize, usize)], rows: usize, k_cand: usize) -> Result<(), CudaError> {
+        let Self {
+            cfg,
+            weights,
+            state,
+            scratch,
+            stream,
+            sm121,
+            taps_enabled,
+            exl3_ws,
+            topk_ids,
+            topk_vals,
+            topk_ws,
+            attn_split_ws,
+            argmax_ws,
+            w2_xh,
+            rot_xh,
+            w2_plan,
+            tree,
+            ..
+        } = self;
+        let rot_xh0 = &mut rot_xh[0];
+        let h = cfg.hidden;
+        let eps = RMS_EPS;
+        let scale = 1.0f32 / (HEAD_DIM as f32).sqrt();
+        let q_dim = cfg.q_dim();
+        let kv_dim = cfg.kv_dim();
+        let tb = tree.as_ref().ok_or(CudaError(1))?;
+        if rows > tb.cap || rows > MAX_TREE_ROWS {
+            return Err(CudaError(1));
+        }
+        let attn_split_rows = scratch.max_rows.min(ATTN_SPLIT_ROWS).max(1);
+        if rows > attn_split_rows {
+            return Err(CudaError(1));
+        }
+        let out_rows = rows;
+        let frag = rows > 16;
+
+        unsafe {
+            glue::embed(weights.embed.ptr(), scratch.token_ids.ptr(), scratch.h_bf16_a.ptr(), rows, h, cfg.vocab, stream)?;
+        }
+
+        let attn_legacy = lfm3_ops::attn_mode_legacy();
+        let (mut fi, mut si, mut ai, mut ci) = (0usize, 0usize, 0usize, 0usize);
+        for l in 0..cfg.layers {
+            let lw = &weights.layers[l];
+            if l == 0 {
+                lfm3_ops::rmsnorm(&scratch.h_bf16_a, &lw.operator_norm, &mut scratch.h_bf16_b, rows, h, eps, stream)?;
+            }
+            match &lw.op {
+                LayerOp::Conv(c) => {
+                    let bcx_bytes = rows * 3 * h * 2;
+                    let mut bcx_view = tb.bcx[ci].subview(0, bcx_bytes);
+                    run_linear(*sm121, &c.in_proj, &scratch.h_bf16_b, &mut bcx_view, rows, true, exl3_ws, stream)?;
+                    for &(slot_s, base_s, slen_s) in slices {
+                        let bcx_s = tb.bcx[ci].subview(base_s * 3 * h * 2, slen_s * 3 * h * 2);
+                        let par_s = scratch.tree.parent.subview(base_s * 4, slen_s * 4);
+                        let mut y_s = scratch.conv_out.subview(base_s * h * 2, slen_s * h * 2);
+                        lfm3_ops::conv7_tree(
+                            &bcx_s,
+                            &c.conv,
+                            &state.conv_state[ci],
+                            &par_s,
+                            &mut y_s,
+                            slen_s,
+                            h,
+                            slot_s,
+                            state.slots,
+                            stream,
+                        )?;
+                    }
+                    run_linear(*sm121, &c.out_proj, &scratch.conv_out, &mut scratch.h_bf16_c, rows, true, exl3_ws, stream)?;
+                    lfm3_ops::rmsnorm_add_norm(
+                        &scratch.h_bf16_c,
+                        &lw.post_operator_norm,
+                        &mut scratch.h_bf16_a,
+                        &lw.ffn_norm,
+                        &mut scratch.h_bf16_b,
+                        rows,
+                        h,
+                        eps,
+                        stream,
+                    )?;
+                    ci += 1;
+                }
+                LayerOp::Attn(a) => {
+                    let mut qkv_grouped = false;
+                    if rows <= 64
+                        && a.q_proj.k2 == a.k_proj.k2
+                        && a.k_proj.k2 == a.v_proj.k2
+                        && a.q_proj.k2 % 2 == 0
+                        && a.q_proj.codebook == a.k_proj.codebook
+                        && a.k_proj.codebook == a.v_proj.codebook
+                    {
+                        gb_cuda::exl3_split::forward_batch_plan(
+                            &[&a.q_proj, &a.k_proj, &a.v_proj],
+                            &[&scratch.h_bf16_b, &scratch.h_bf16_b, &scratch.h_bf16_b],
+                            &mut [&mut scratch.q, &mut scratch.k, &mut scratch.v],
+                            rows,
+                            4,
+                            4,
+                            exl3_ws,
+                            stream,
+                        )?;
+                        qkv_grouped = true;
+                    }
+                    if !qkv_grouped {
+                        run_linear(*sm121, &a.q_proj, &scratch.h_bf16_b, &mut scratch.q, rows, false, exl3_ws, stream)?;
+                        run_linear(*sm121, &a.k_proj, &scratch.h_bf16_b, &mut scratch.k, rows, false, exl3_ws, stream)?;
+                        run_linear(*sm121, &a.v_proj, &scratch.h_bf16_b, &mut scratch.v, rows, false, exl3_ws, stream)?;
+                    }
+                    let full = cfg.layer_types[l] == "full_attention";
+                    let (rotary, theta, window, ring) = if full {
+                        (FULL_ROTARY_PAIRS, FULL_THETA, 0usize, false)
+                    } else {
+                        (SLIDING_ROTARY_PAIRS, SLIDING_THETA, cfg.sliding_window, true)
+                    };
+                    let qbytes = rows * q_dim * 2;
+                    let kvbytes = rows * kv_dim * 2;
+                    let node_k_view = tb.node_k[ai].subview(0, kvbytes);
+                    let node_v_view = tb.node_v[ai].subview(0, kvbytes);
+                    let mut qo = scratch.q_rope.subview(0, qbytes);
+                    let mut ko = scratch.k_rope.subview(0, kvbytes);
+                    let mut vo = scratch.v.subview(0, kvbytes);
+                    lfm3_ops::qk_rope_kv_write(
+                        &scratch.q,
+                        &scratch.k,
+                        &scratch.v,
+                        &a.q_norm,
+                        &a.k_norm,
+                        &mut qo,
+                        &mut ko,
+                        &mut vo,
+                        &scratch.positions,
+                        None,
+                        None,
+                        Some(&node_k_view),
+                        Some(&node_v_view),
+                        rows,
+                        HEADS,
+                        KV_HEADS,
+                        HEAD_DIM,
+                        state.max_pages,
+                        state.slots,
+                        rotary,
+                        theta,
+                        eps,
+                        2,
+                        stream,
+                    )?;
+                    let (k_cache, v_cache, bt) = if full {
+                        (&state.full_k[fi], &state.full_v[fi], Some(&state.full_block_table))
+                    } else {
+                        (&state.swa_k[si], &state.swa_v[si], None)
+                    };
+                    for &(_slot_s, base_s, slen_s) in slices {
+                        let qo_s = scratch.q_rope.subview(base_s * q_dim * 2, slen_s * q_dim * 2);
+                        let slot_s = scratch.slot_ids.subview(base_s * 4, slen_s * 4);
+                        let pos_s = scratch.positions.subview(base_s * 4, slen_s * 4);
+                        let nk_s = tb.node_k[ai].subview(base_s * kv_dim * 2, slen_s * kv_dim * 2);
+                        let nv_s = tb.node_v[ai].subview(base_s * kv_dim * 2, slen_s * kv_dim * 2);
+                        let path_s = scratch.tree.path.subview(base_s * PATH_STRIDE * 4, slen_s * PATH_STRIDE * 4);
+                        let mut ao_s = scratch.attn_out.subview(base_s * q_dim * 2, slen_s * q_dim * 2);
+                        if attn_legacy {
+                            lfm3_ops::gqa_attn(
+                                &qo_s,
+                                k_cache,
+                                v_cache,
+                                bt,
+                                Some(&slot_s),
+                                &pos_s,
+                                Some(&nk_s),
+                                Some(&nv_s),
+                                Some(&path_s),
+                                &mut ao_s,
+                                slen_s,
+                                HEADS,
+                                KV_HEADS,
+                                HEAD_DIM,
+                                window,
+                                state.max_pages,
+                                state.slots,
+                                usize::MAX,
+                                ring,
+                                scale,
+                                stream,
+                            )?;
+                        } else {
+                            lfm3_ops::gqa_attn_tree_mma(
+                                &qo_s,
+                                k_cache,
+                                v_cache,
+                                bt,
+                                Some(&slot_s),
+                                &pos_s,
+                                Some(&nk_s),
+                                Some(&nv_s),
+                                Some(&path_s),
+                                &mut ao_s,
+                                slen_s,
+                                HEADS,
+                                KV_HEADS,
+                                HEAD_DIM,
+                                window,
+                                state.max_pages,
+                                state.slots,
+                                usize::MAX,
+                                ring,
+                                scale,
+                                attn_split_ws,
+                                stream,
+                            )?;
+                        }
+                    }
+                    let mut ao = scratch.attn_out.subview(0, qbytes);
+                    let o_plan = fused_single_plan(*sm121, &a.o_proj, rows, h, true, exl3_ws.bytes());
+                    if let Some((sk, wk)) = o_plan {
+                        lfm3_ops::gate_mul_rot_in(
+                            &scratch.h_bf16_b,
+                            &a.gate_proj,
+                            &ao,
+                            a.o_proj.suh_buf(),
+                            rot_xh0,
+                            rows,
+                            HEADS,
+                            h,
+                            HEAD_DIM,
+                            frag,
+                            stream,
+                        )?;
+                        a.o_proj.forward_plan_prerotated(rot_xh0, &mut scratch.o_out, rows, sk, wk, exl3_ws, stream)?;
+                    } else {
+                        lfm3_ops::attn_head_gate(&scratch.h_bf16_b, &a.gate_proj, &mut ao, rows, HEADS, h, HEAD_DIM, stream)?;
+                        run_linear(*sm121, &a.o_proj, &scratch.attn_out, &mut scratch.o_out, rows, true, exl3_ws, stream)?;
+                    }
+                    lfm3_ops::rmsnorm_add_norm(
+                        &scratch.o_out,
+                        &lw.post_operator_norm,
+                        &mut scratch.h_bf16_a,
+                        &lw.ffn_norm,
+                        &mut scratch.h_bf16_b,
+                        rows,
+                        h,
+                        eps,
+                        stream,
+                    )?;
+                    if full {
+                        fi += 1;
+                    } else {
+                        si += 1;
+                    }
+                    ai += 1;
+                }
+            }
+
+            run_w1_w3(
+                *sm121,
+                &lw.ffn.w1,
+                &lw.ffn.w3,
+                &scratch.h_bf16_b,
+                &mut scratch.mlp_gate,
+                &mut scratch.mlp_up,
+                rows,
+                exl3_ws,
+                stream,
+            )?;
+            run_w2(
+                *sm121,
+                &lw.ffn.w2,
+                &scratch.mlp_gate,
+                &scratch.mlp_up,
+                &mut scratch.mlp_act,
+                w2_xh,
+                &mut scratch.mlp_out,
+                rows,
+                cfg.intermediate,
+                cfg.hidden,
+                *w2_plan,
+                exl3_ws,
+                stream,
+            )?;
+            if l + 1 < cfg.layers {
+                let nl = &weights.layers[l + 1];
+                lfm3_ops::rmsnorm_add_norm(
+                    &scratch.mlp_out,
+                    &lw.post_ffn_norm,
+                    &mut scratch.h_bf16_a,
+                    &nl.operator_norm,
+                    &mut scratch.h_bf16_b,
+                    rows,
+                    h,
+                    eps,
+                    stream,
+                )?;
+            } else {
+                lfm3_ops::rmsnorm_add_norm(
+                    &scratch.mlp_out,
+                    &lw.post_ffn_norm,
+                    &mut scratch.h_bf16_a,
+                    &weights.embedding_norm,
+                    &mut scratch.h_bf16_c,
+                    rows,
+                    h,
+                    eps,
+                    stream,
+                )?;
+            }
+            if *taps_enabled {
+                if let Some(t) = tap_index(l) {
+                    unsafe {
+                        glue::copy_rows(scratch.h_bf16_a.ptr(), h, scratch.taps.ptr_at(t * h * 2), TAPS * h, rows, h, stream)?;
+                    }
+                }
+            }
+        }
+
+        run_linear(*sm121, &weights.lm_head, &scratch.h_bf16_c, &mut scratch.logits, out_rows, true, exl3_ws, stream)?;
+
+        if k_cand == 1 {
+            lfm3_ops::argmax_bf16_ws(&scratch.logits, topk_ids, topk_vals, &mut *argmax_ws, out_rows, cfg.vocab, stream)?;
+        } else {
+            unsafe {
+                glue::topk(
+                    scratch.logits.ptr(),
+                    rows,
+                    cfg.vocab,
+                    k_cand,
+                    topk_ids.ptr(),
+                    topk_vals.ptr(),
+                    topk_ws.ptr(),
+                    topk_ws.bytes(),
+                    stream,
+                )?;
+            }
+        }
+        if *taps_enabled {
+            let row_bytes = TAPS * h * 2;
+            let mut tap_dst = tree.as_mut().ok_or(CudaError(1))?.taps.subview(0, rows * row_bytes);
+            tap_dst.copy_from_at(0, &scratch.taps, 0, rows * row_bytes, stream)?;
+        }
+        Ok(())
+    }
+
     /// Run a decode pass through the CUDA graph cache (`key`), capturing it on first sight.
     #[allow(clippy::too_many_arguments)]
     fn run_graphed(
@@ -2272,6 +2641,47 @@ impl Lfm3Model {
                 }
                 self.graph_refused.insert(key);
                 self.serial_body(slot, start_pos, rows, batched, &[], all_rows, undo, k_cand, true, false, false)
+            }
+        }
+    }
+
+    /// Run a multi-stream batched tree-verify pass through the CUDA graph cache.
+    fn run_batch_tree_graphed(
+        &mut self,
+        key: BatchTreeGraphKey,
+        slices: &[(usize, usize, usize)],
+        rows: usize,
+        k_cand: usize,
+    ) -> Result<(), CudaError> {
+        if let Some(g) = self.batch_tree_graphs.get(&key) {
+            return g.launch(&self.stream);
+        }
+        if self.batch_tree_refused.contains(&key) {
+            return self.tree_body_batch(slices, rows, k_cand);
+        }
+        let me: *mut Self = self;
+        let res = Graph::capture(&self.stream, || -> Result<(), CudaError> {
+            // SAFETY: closure runs strictly inside Graph::capture; no other borrow of Self is live.
+            let m = unsafe { &mut *me };
+            m.tree_body_batch(slices, rows, k_cand)
+        });
+        match res {
+            Ok(g) => {
+                {
+                    let (graphs, stage, stream) = (&mut self.batch_tree_graphs, &mut self.stage, &self.stream);
+                    graphs.make_room(|| stage.sync(stream))?;
+                    g.launch(&self.stream)?;
+                    graphs.insert(key, g);
+                }
+                Ok(())
+            }
+            Err(CaptureError::Closure(e)) => Err(e),
+            Err(CaptureError::Refused(e)) => {
+                if let Some(f) = CaptureError::<CudaError>::Refused(e).fatal() {
+                    return Err(f.clone());
+                }
+                self.batch_tree_refused.insert(key);
+                self.tree_body_batch(slices, rows, k_cand)
             }
         }
     }
@@ -2672,6 +3082,161 @@ impl Lfm3Model {
         if slot < self.rounds.len() {
             self.tree_rounds[slot] = Some(TreeRound { first: first_position, base_row, rows, parents: parents.to_vec() });
             self.rounds[slot] = None;
+        }
+        Ok(out)
+    }
+
+    /// Batched multi-stream tree verify: executes ONE target-model pass across all `reqs`
+    /// (`(slot, first_position, tokens, parents)`), sharing a single weight read across all streams
+    /// and avoiding per-stream `base_row > 0` graph capture/eviction thrashing.
+    pub fn forward_tree_batch(
+        &mut self,
+        reqs: &[(usize, usize, &[u32], &[i32])],
+        candidates: usize,
+    ) -> Result<Vec<Vec<RowOutput>>, CudaError> {
+        let total: usize = reqs.iter().map(|r| r.2.len()).sum();
+        let lcap = self.logit_cap();
+        if reqs.is_empty()
+            || total == 0
+            || total > MAX_TREE_ROWS
+            || total > lcap
+            || total > self.scratch.max_rows
+            || self.tree.is_none()
+            || reqs.iter().any(|r| r.0 >= self.state.slots)
+        {
+            return Err(CudaError(1));
+        }
+        let k_cand = candidates.clamp(1, 64);
+        let cap = self.tree.as_ref().unwrap().cap;
+        if total > cap {
+            return Err(CudaError(1));
+        }
+        // Uniform per-stream slice bucketing when <= 4 streams fit cleanly inside a 64-row window:
+        // gives a small fixed set of slice layouts so `batch_tree_graphs` replays a cached CUDA graph
+        // on ~100% of concurrent steps instead of running eager launches.
+        let row_limit = cap.min(lcap).min(self.scratch.max_rows).min(MAX_TREE_ROWS);
+        let base_bucket = if total <= MAX_TREE_ROWS { tree_graph_bucket(total) } else { total };
+        let max_len = reqs.iter().map(|r| r.2.len()).max().unwrap_or(0);
+        let uniform_slice = if reqs.len() <= 4 {
+            [8usize, 12, 16, 24, 32].into_iter().find(|&b| b >= max_len && reqs.len() * b <= base_bucket.min(row_limit))
+        } else {
+            None
+        };
+        let padded = match uniform_slice {
+            Some(b) => reqs.len() * b,
+            None => {
+                let want = if total <= MAX_TREE_ROWS { tree_graph_bucket(total) } else { total };
+                if want <= cap && want <= lcap && want <= self.scratch.max_rows {
+                    want
+                } else {
+                    total
+                }
+            }
+        };
+        let path_len = padded * PATH_STRIDE;
+
+        // Sort requests into canonical ascending-slot order so `BatchTreeGraphKey` depends only on
+        // the active slot set (1 permutation for C=4 instead of 4! = 24), avoiding graph cache churn.
+        let mut order: Vec<usize> = (0..reqs.len()).collect();
+        order.sort_unstable_by_key(|&idx| reqs[idx].0);
+        if order.windows(2).any(|w| reqs[w[0]].0 == reqs[w[1]].0) {
+            return Err(CudaError(1));
+        }
+
+        let mut slices: Vec<(usize, usize, usize)> = Vec::with_capacity(reqs.len());
+        let mut meta: Vec<(usize, usize, usize, usize, usize)> = Vec::with_capacity(reqs.len());
+        {
+            let Self {
+                stage,
+                stream: st,
+                scratch,
+                host_tok,
+                host_pos,
+                host_slot,
+                tree_depth,
+                tree_path,
+                tree_chain,
+                tree_parents,
+                ..
+            } = self;
+            tree_path[..path_len].fill(-1);
+            let mut base = 0usize;
+            for (pos_idx, &orig_idx) in order.iter().enumerate() {
+                let (slot, first_position, tokens, parents) = reqs[orig_idx];
+                let len = tokens.len();
+                if len == 0 || len != parents.len() || parents[0] != -1 {
+                    return Err(CudaError(1));
+                }
+                let slice_len = match uniform_slice {
+                    Some(b) => b,
+                    None => {
+                        if pos_idx + 1 == reqs.len() {
+                            padded - base
+                        } else {
+                            len
+                        }
+                    }
+                };
+                tree_depth[0] = 0;
+                for i in 1..len {
+                    let p = parents[i];
+                    if p < 0 || p as usize >= i {
+                        return Err(CudaError(1));
+                    }
+                    tree_depth[i] = tree_depth[p as usize] + 1;
+                }
+                for i in 0..len {
+                    tree_chain.clear();
+                    let mut cur = i as i32;
+                    while cur >= 0 {
+                        tree_chain.push(cur);
+                        cur = parents[cur as usize];
+                    }
+                    tree_chain.reverse();
+                    for (d, &node) in tree_chain.iter().enumerate() {
+                        if d < PATH_STRIDE {
+                            tree_path[(base + i) * PATH_STRIDE + d] = node;
+                        }
+                    }
+                    host_tok[base + i] = tokens[i] as i32;
+                    host_pos[base + i] = (first_position + tree_depth[i]) as i32;
+                    host_slot[base + i] = slot as i32;
+                    tree_parents[base + i] = parents[i];
+                }
+                for i in len..slice_len {
+                    tree_path[(base + i) * PATH_STRIDE] = 0;
+                    host_tok[base + i] = tokens[0] as i32;
+                    host_pos[base + i] = first_position as i32;
+                    host_slot[base + i] = slot as i32;
+                    tree_parents[base + i] = -1;
+                }
+                slices.push((slot, base, slice_len));
+                meta.push((orig_idx, slot, first_position, base, len));
+                base += slice_len;
+            }
+            put(stage, &mut scratch.token_ids, &host_tok[..padded], st)?;
+            put(stage, &mut scratch.positions, &host_pos[..padded], st)?;
+            put(stage, &mut scratch.slot_ids, &host_slot[..padded], st)?;
+            put(stage, &mut scratch.tree.parent, &tree_parents[..padded], st)?;
+            put(stage, &mut scratch.tree.path, &tree_path[..path_len], st)?;
+        }
+
+        if uniform_slice.is_some() {
+            let key = BatchTreeGraphKey { slices: slices.clone(), padded, k_cand, taps: self.taps_enabled };
+            self.run_batch_tree_graphed(key, &slices, padded, k_cand)?;
+        } else {
+            self.tree_body_batch(&slices, padded, k_cand)?;
+        }
+        let all_rows = self.download_rows(padded, k_cand)?;
+
+        let mut out: Vec<Vec<RowOutput>> = vec![Vec::new(); reqs.len()];
+        for (orig_idx, slot, first_position, base, len) in meta {
+            out[orig_idx] = all_rows[base..base + len].to_vec();
+            if slot < self.rounds.len() {
+                self.tree_rounds[slot] =
+                    Some(TreeRound { first: first_position, base_row: base, rows: len, parents: reqs[orig_idx].3.to_vec() });
+                self.rounds[slot] = None;
+            }
         }
         Ok(out)
     }

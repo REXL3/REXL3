@@ -121,6 +121,8 @@ pub struct RoundCalibration {
     pub tree_verify16_ms: Option<f64>,
     pub tree_verify24_ms: Option<f64>,
     pub tree_verify32_ms: Option<f64>,
+    pub tree_verify48_ms: Option<f64>,
+    pub tree_verify64_ms: Option<f64>,
     pub boot_ms: f64,
 }
 
@@ -182,11 +184,11 @@ pub fn round_cost_from(cal: Option<RoundCalibration>) -> RoundCost {
     let t32 = t32_measured.max(t24);
     let t8 = fallback(8).min(t16).max(0.01);
     let t1 = fallback(1).min(t8).max(0.01);
-    // the NT = 4 bucket (`linear_kernel<16,2,4,4,2>`, 33..=48 rows): twice the measured NT = 2 -> NT = 3
-    // step above `t32`, so `plan_trees` never jumps into 48 rows for a price the kernel does not honor
-    let p48 = (t32 + (t32 - t24) * 2.0).max(0.01);
-    // every bucket edge is a point: flat inside a bucket (9..=16, 17..=24, 25..=32) so the
-    // scheduler's row budget sees the `16 -> 17` and `24 -> 25` cliffs exactly
+    // Use measured 48- and 64-row tree windows when calibrated at boot (fused 64-row path),
+    // falling back to the conservative shape estimate when unmeasured.
+    let p48 = c.tree_verify48_ms.map_or_else(|| (t32 + (t32 - t24) * 2.0).max(0.01), |ms| ms.max(t32).max(0.01));
+    let p64 = c.tree_verify64_ms.map_or_else(|| (t32 * shape_64).max(p48).max(0.01), |ms| ms.max(p48).max(0.01));
+    // every bucket edge is a point: flat inside a bucket (9..=16, 17..=24, 25..=32, 33..=48, 49..=64)
     let tree_rows: Vec<(usize, f64)> = vec![
         (1, t1),
         (8, t8),
@@ -198,7 +200,8 @@ pub fn round_cost_from(cal: Option<RoundCalibration>) -> RoundCost {
         (32, t32),
         (33, p48),
         (48, p48),
-        (64, (t32 * shape_64).max(0.01)),
+        (49, p64),
+        (64, p64),
     ];
     let verify = StepCost::from_grid(step_grid(&chain_rows, STREAM_MS));
     let tree_verify = Some(StepCost::from_grid(step_grid(&tree_rows, TREE_STREAM_MS)));
@@ -253,7 +256,7 @@ pub fn calibrate_round(model: &mut Lfm3Model, candidates: usize) -> Option<Round
     let cand = candidates.clamp(1, 64);
     let t0 = std::time::Instant::now();
     let vocab = model.vocab_size().max(2000) as u32;
-    let toks: Vec<u32> = (0..32u32).map(|i| 1000 + (i * 7919) % (vocab - 1000)).collect();
+    let toks: Vec<u32> = (0..64u32).map(|i| 1000 + (i * 7919) % (vocab - 1000)).collect();
     let mut best_d1 = f64::INFINITY;
     let mut best_d15 = f64::INFINITY;
     let mut best_v1 = f64::INFINITY;
@@ -263,6 +266,8 @@ pub fn calibrate_round(model: &mut Lfm3Model, candidates: usize) -> Option<Round
     let mut best_t16 = f64::INFINITY;
     let mut best_t24 = f64::INFINITY;
     let mut best_t32 = f64::INFINITY;
+    let mut best_t48 = f64::INFINITY;
+    let mut best_t64 = f64::INFINITY;
     // draft timings: absorb an 8-token context once, then time 1- and 15-pick rounds
     if model.clear_slot(0).is_err() {
         return None;
@@ -377,6 +382,35 @@ pub fn calibrate_round(model: &mut Lfm3Model, candidates: usize) -> Option<Round
                 }
             }
         }
+        // Pre-warm and time the 48- and 64-row buckets (fused 64-row path) when the tree window holds them.
+        for (rows, slot_best) in [(48usize, &mut best_t48), (64usize, &mut best_t64)] {
+            if model.tree_cap() < rows || model.logit_cap() < rows {
+                continue;
+            }
+            let parents: Vec<i32> = (0..rows as i32).map(|i| i - 1).collect();
+            if model.clear_slot(0).is_ok() && model.forward_serial(0, 0, &toks[..8], &[], cand, false, false).is_ok() {
+                model.state.seq_lens[0] = 8;
+                let _ = model.quiesce();
+                let _ = model.forward_tree(0, 8, &toks[..rows], &parents, cand, 0);
+                let _ = model.quiesce();
+                for _ in 0..3 {
+                    if model.clear_slot(0).is_err() {
+                        break;
+                    }
+                    if model.forward_serial(0, 0, &toks[..8], &[], cand, false, false).is_err() {
+                        break;
+                    }
+                    model.state.seq_lens[0] = 8;
+                    model.quiesce().ok()?;
+                    let t = std::time::Instant::now();
+                    if model.forward_tree(0, 8, &toks[..rows], &parents, cand, 0).is_err() {
+                        break;
+                    }
+                    model.quiesce().ok()?;
+                    *slot_best = slot_best.min(t.elapsed().as_secs_f64() * 1e3);
+                }
+            }
+        }
         // Pre-warm the DFlash2 draft's own graphs with the serving buffers: every draft width
         // the scheduler asks for (`want` 1..=DRAFTS) and every accepted path length the draft
         // absorbs as a graph (`keep` 1..=block, 16). They sit in the draft's own caches, separate
@@ -421,6 +455,8 @@ pub fn calibrate_round(model: &mut Lfm3Model, candidates: usize) -> Option<Round
         tree_verify16_ms: best_t16.is_finite().then_some(best_t16),
         tree_verify24_ms: best_t24.is_finite().then_some(best_t24),
         tree_verify32_ms: best_t32.is_finite().then_some(best_t32),
+        tree_verify48_ms: best_t48.is_finite().then_some(best_t48),
+        tree_verify64_ms: best_t64.is_finite().then_some(best_t64),
         boot_ms: t0.elapsed().as_secs_f64() * 1e3,
     })
 }
@@ -595,23 +631,35 @@ fn tree_config() -> Result<TreeConfig, ModelError> {
     if std::env::var("REXL3_TREE_NODES").is_err() {
         tcfg.max_nodes = LFM3_DEFAULT_TREE_NODES;
     }
-    Ok(tree_config_from(tcfg, std::env::var("REXL3_TREE_COPY").ok().as_deref()))
+    Ok(tree_config_from(
+        tcfg,
+        std::env::var("REXL3_TREE_COPY").ok().as_deref(),
+        std::env::var("REXL3_COPY_BYPASS_MIN_MATCH").ok().as_deref(),
+    ))
 }
 
 /// LFM3's default tree node cap when `REXL3_TREE_NODES` is unset (Wave 20: 31 beat 63 by +28 tok/s on math and
 /// +17 tok/s on code_edit). An explicit `REXL3_TREE_NODES` still wins.
 const LFM3_DEFAULT_TREE_NODES: usize = 31;
 
-/// [`tree_config`] without the env read: `copy_env` is the raw `REXL3_TREE_COPY` value (`None` when unset).
-fn tree_config_from(mut tcfg: TreeConfig, copy_env: Option<&str>) -> TreeConfig {
+/// LFM3's default AnchorCopy draft-bypass threshold when `REXL3_COPY_BYPASS_MIN_MATCH` is unset and copy is active.
+const LFM3_DEFAULT_COPY_BYPASS_MIN_MATCH: usize = 8;
+
+/// [`tree_config`] without the env read: `copy_env` is the raw `REXL3_TREE_COPY` value and `bypass_env` is the raw
+/// `REXL3_COPY_BYPASS_MIN_MATCH` value (`None` when unset).
+fn tree_config_from(mut tcfg: TreeConfig, copy_env: Option<&str>, bypass_env: Option<&str>) -> TreeConfig {
     if copy_env.is_none_or(|v| v.trim().is_empty()) {
         tcfg.copy_min_match = 5;
     }
     // The anchor copy branch hangs straight off the root, so one copy branch can accept a whole copied line/block in one verify
-    // round: allow chains of 32 tokens (past the copy table's 24 columns; `copy_q` clamps its column, the probability only falls),
-    // capped by the widest verify window a tree can ever carry (`max_rows - 1` = 63 rows past the anchor).
+    // round: scale max_copy with max_nodes (32 at t31, 63 at t63), capped by the widest verify window (`max_rows - 1` = 63).
     if tcfg.copy_min_match > 0 {
-        tcfg.max_copy = tcfg.max_copy.max(32).min(63);
+        tcfg.max_copy = tcfg.max_copy.max(tcfg.max_nodes.max(32)).min(63);
+        if bypass_env.is_none_or(|v| v.trim().is_empty()) {
+            tcfg.copy_bypass_min_match = LFM3_DEFAULT_COPY_BYPASS_MIN_MATCH;
+        }
+    } else {
+        tcfg.copy_bypass_min_match = 0;
     }
     tcfg.fixed_block_depth = Some(DRAFTS);
     // LFM3's 15-level bidirectional diffusion DFlash2 lattice is sharper than Qwen3.8's 7-level causal lattice
@@ -849,7 +897,7 @@ pub fn build_engine(o: &ServeOptions) -> Result<Engine<Lfm3Backend>, ModelError>
         let ms_or_na = |v: Option<f64>| v.map_or_else(|| "na".to_string(), |ms| format!("{ms:.2}"));
         eprintln!(
             "rexl3 event=round_calibration family=lfm3 draft1_ms={:.2} draft15_ms={:.2} verify1_ms={:.2} verify8_ms={:.2} \
-             verify16_ms={:.2} verify32_ms={:.2} tree_verify16_ms={} tree_verify24_ms={} tree_verify32_ms={} boot_ms={:.0}",
+             verify16_ms={:.2} verify32_ms={:.2} tree_verify16_ms={} tree_verify24_ms={} tree_verify32_ms={} tree_verify48_ms={} tree_verify64_ms={} boot_ms={:.0}",
             c.draft1_ms,
             c.draft15_ms,
             c.verify1_ms,
@@ -859,6 +907,8 @@ pub fn build_engine(o: &ServeOptions) -> Result<Engine<Lfm3Backend>, ModelError>
             ms_or_na(c.tree_verify16_ms),
             ms_or_na(c.tree_verify24_ms),
             ms_or_na(c.tree_verify32_ms),
+            ms_or_na(c.tree_verify48_ms),
+            ms_or_na(c.tree_verify64_ms),
             c.boot_ms
         );
     }
@@ -926,6 +976,8 @@ mod tests {
             tree_verify16_ms: None,
             tree_verify24_ms: None,
             tree_verify32_ms: None,
+            tree_verify48_ms: None,
+            tree_verify64_ms: None,
             boot_ms: 0.0,
         };
         let c = round_cost_from(Some(cal));
@@ -978,6 +1030,8 @@ mod tests {
             tree_verify16_ms: None,
             tree_verify24_ms: None,
             tree_verify32_ms: None,
+            tree_verify48_ms: None,
+            tree_verify64_ms: None,
             boot_ms: 0.0,
         };
         let c = round_cost_from(Some(cal));
@@ -1006,6 +1060,8 @@ mod tests {
             tree_verify16_ms: Some(9.82),
             tree_verify24_ms: Some(10.65),
             tree_verify32_ms: Some(11.87),
+            tree_verify48_ms: None,
+            tree_verify64_ms: None,
             boot_ms: 0.0,
         };
         let c = round_cost_from(Some(cal));
@@ -1061,6 +1117,8 @@ mod tests {
             tree_verify16_ms: Some(9.05),
             tree_verify24_ms: Some(10.4),
             tree_verify32_ms: Some(10.66),
+            tree_verify48_ms: None,
+            tree_verify64_ms: None,
             boot_ms: 0.0,
         };
         let c = round_cost_from(Some(cal));
@@ -1236,9 +1294,28 @@ mod tests {
 
     #[test]
     fn tree_config_reads_the_tree_knobs_and_defaults_copy_to_five_on_the_fixed_block() {
-        let base = tree_config_from(TreeConfig::default(), None);
+        let base = tree_config_from(TreeConfig::default(), None, None);
         assert_eq!(base.copy_min_match, 5, "unset REXL3_TREE_COPY: the copy branch is on at 5 tokens");
-        assert_eq!(base.max_copy, 32, "the anchor copy branch allows a 32-token copy chain in one verify round");
+        assert_eq!(base.copy_bypass_min_match, 8, "unset REXL3_COPY_BYPASS_MIN_MATCH: LFM3 defaults to 8");
+        assert_eq!(
+            tree_config_from(TreeConfig::default(), None, Some("0")).copy_bypass_min_match,
+            0,
+            "REXL3_COPY_BYPASS_MIN_MATCH=0 turns bypass off"
+        );
+        assert_eq!(
+            tree_config_from(TreeConfig::default(), Some("0"), None).copy_bypass_min_match,
+            0,
+            "copy off disables bypass too"
+        );
+        assert_eq!(
+            base.max_copy,
+            TreeConfig::default().max_nodes.max(32).min(63),
+            "max_copy scales with max_nodes up to 63 (32 at 31-node default, 63 at 63-node window)"
+        );
+        let t31 = tree_config_from(TreeConfig { max_nodes: 31, ..TreeConfig::default() }, None, None);
+        assert_eq!(t31.max_copy, 32, "31-node tree keeps 32-token copy chain");
+        let t63 = tree_config_from(TreeConfig { max_nodes: 63, ..TreeConfig::default() }, None, None);
+        assert_eq!(t63.max_copy, 63, "63-node tree allows 63-token copy chain");
         assert_eq!(base.fixed_block_depth, Some(DRAFTS));
         assert_eq!(
             base.bucket_sizes,
@@ -1247,23 +1324,23 @@ mod tests {
         );
         assert!(TreeConfig::default().bucket_sizes.is_empty(), "other families keep the empty default");
         assert_eq!(DRAFTS, 15, "LFM3 DFlash2 computes a fixed 15-level (16-row) block");
-        assert_eq!(tree_config_from(TreeConfig::default(), Some("0")).copy_min_match, 0, "REXL3_TREE_COPY=0 turns it off");
+        assert_eq!(tree_config_from(TreeConfig::default(), Some("0"), None).copy_min_match, 0, "REXL3_TREE_COPY=0 turns it off");
         assert_eq!(
-            tree_config_from(TreeConfig::default(), Some("0")).max_copy,
+            tree_config_from(TreeConfig::default(), Some("0"), None).max_copy,
             gb_spec::tree::MAX_COPY,
             "no copy branch: max_copy stays the tree default"
         );
-        let long = tree_config_from(TreeConfig { max_copy: 100, ..TreeConfig::default() }, None);
+        let long = tree_config_from(TreeConfig { max_copy: 100, ..TreeConfig::default() }, None, None);
         assert_eq!(long.max_copy, 63, "a copy chain never asks for more than max_rows - 1 = 63 rows");
-        let pinned = tree_config_from(TreeConfig { copy_min_match: 4, ..TreeConfig::default() }, Some("4"));
+        let pinned = tree_config_from(TreeConfig { copy_min_match: 4, ..TreeConfig::default() }, Some("4"), None);
         assert_eq!(pinned.copy_min_match, 4, "an explicit REXL3_TREE_COPY wins over the LFM3 default");
         assert_eq!(
-            tree_config_from(TreeConfig { copy_min_match: 3, ..TreeConfig::default() }, Some("3")).copy_min_match,
+            tree_config_from(TreeConfig { copy_min_match: 3, ..TreeConfig::default() }, Some("3"), None).copy_min_match,
             3,
             "an explicit 3 is honored"
         );
         assert_eq!(
-            tree_config_from(TreeConfig { copy_min_match: 6, ..TreeConfig::default() }, Some("6")).copy_min_match,
+            tree_config_from(TreeConfig { copy_min_match: 6, ..TreeConfig::default() }, Some("6"), None).copy_min_match,
             6,
             "an explicit 6 is honored"
         );
@@ -1281,7 +1358,7 @@ mod tests {
                 }
             }
         }
-        let keys = ["REXL3_TREE_NODES", "REXL3_TREE_BRANCH", "REXL3_TREE_COPY"];
+        let keys = ["REXL3_TREE_NODES", "REXL3_TREE_BRANCH", "REXL3_TREE_COPY", "REXL3_COPY_BYPASS_MIN_MATCH"];
         let _guard = EnvGuard(keys.iter().map(|&k| (k, std::env::var(k).ok())).collect());
         std::env::set_var("REXL3_TREE_NODES", "15");
         std::env::remove_var("REXL3_TREE_BRANCH");

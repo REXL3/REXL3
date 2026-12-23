@@ -9,7 +9,12 @@ use gb_cuda::exl3_linear::{
     prefill_ffn_scratch_bytes, prefill_fp8_ffn_scratch_bytes, prefill_fp8_ok, prefill_fp8_qkv_scratch_bytes,
     prefill_fp8_scratch_bytes, prefill_qkv_scratch_bytes, prefill_scratch_bytes, Dtype, Exl3Weights,
 };
-use gb_cuda::lfm3_ops::{attn_head_gate, cpu::*, gqa_attn_prefill_mma, rmsnorm_add_norm, RMS_EPS};
+use gb_cuda::exl3_split::{batch_workspace_bytes_plan, forward_batch_plan, forward_batch_plan_prerotated};
+use gb_cuda::lfm3_ops::{
+    attn_head_gate, conv7_forward, conv7_forward_rot_in, conv7_tree, conv7_tree_rot_in, cpu::*, gate_mul_rot_in,
+    gqa_attn_prefill_mma, gqa_attn_tree_mma, gqa_attn_tree_mma_workspace_bytes, rmsnorm, rmsnorm_add_norm,
+    rmsnorm_add_norm_rot_in, rmsnorm_rot_in, swiglu_rot_in_frag, CONV_K, CONV_STATE, PATH_STRIDE, RMS_EPS,
+};
 use gb_cuda::{device_available, DevBuf, Stream};
 use gb_exl3::checkpoint::{Group, LoadedGroup};
 use gb_exl3::f16::{f16_to_f64, f64_to_f16};
@@ -1072,6 +1077,491 @@ fn prefill_gated_o_proj_rmsnorm_matches_unfused() {
             st.sync().unwrap();
             assert_eq!(res_got.to_vec::<u8>().unwrap(), res_ref.to_vec::<u8>().unwrap(), "{what}: fused resid differs");
             assert_eq!(norm_got.to_vec::<u8>().unwrap(), norm_ref.to_vec::<u8>().unwrap(), "{what}: fused normed differs");
+        }
+    }
+}
+
+// ------------------------------------------------------------------ 33..=64 row fused / grouped / shared-chain GPU tests
+
+#[test]
+fn rot_in_wrappers_33_to_64_gpu_bit_identical_to_unfused() {
+    let Some(st) = gpu() else { return };
+    let rows_list = [33usize, 48, 49, 64];
+
+    // 1. swiglu_rot_in_frag + forward_plan_prerotated vs glue::swiglu + forward_plan
+    {
+        let k = 512usize;
+        let n = 256usize;
+        let w = make_k2_layer(k, n, 16, Codebook::Mul1, false, 9101);
+        let (sk, wk) = (1usize, 4usize);
+        let mut rng = Rng::new(0x9101_aabb);
+        for &rows in &rows_list {
+            let m_rows = rows.div_ceil(16) * 16;
+            let gate_v = rng.bf16s(rows * k);
+            let up_v = rng.bf16s(rows * k);
+            let gate = up16(&gate_v);
+            let up = up16(&up_v);
+            // Reference: host swiglu + rot_in_frag AND GPU glue::swiglu + forward_plan
+            let act_host = swiglu_host(&gate_v, &up_v, rows * k);
+            let act_gpu = DevBuf::zeroed(rows * k * 2).unwrap();
+            unsafe { gb_cuda::glue::swiglu(gate.ptr(), up.ptr(), act_gpu.ptr(), rows * k, &st).unwrap() };
+            let mut xh = DevBuf::zeroed(m_rows * k * 2).unwrap();
+            swiglu_rot_in_frag(&gate, &up, w.suh_buf(), &mut xh, rows, k, true, &st).unwrap();
+            let mut ws_ref = DevBuf::zeroed(w.workspace_bytes_plan(rows, sk).max(64)).unwrap();
+            let mut ws_got = DevBuf::zeroed(w.workspace_bytes_plan(rows, sk).max(64)).unwrap();
+            let mut y_ref = DevBuf::zeroed(rows * n * 2).unwrap();
+            let mut y_got = DevBuf::zeroed(rows * n * 2).unwrap();
+            w.forward_plan(&act_gpu, &mut y_ref, rows, sk, wk, &mut ws_ref, &st).unwrap();
+            w.forward_plan_prerotated(&xh, &mut y_got, rows, sk, wk, &mut ws_got, &st).unwrap();
+            st.sync().unwrap();
+            let suh_v = w.suh_buf().to_vec::<u16>().unwrap();
+            let xh_want = rot_in_frag_host(&act_host, &suh_v, rows, k);
+            assert_eq!(xh.to_vec::<u16>().unwrap(), xh_want, "swiglu_rot_in_frag xh bits rows={rows}");
+            assert_eq!(y_got.to_vec::<u16>().unwrap(), y_ref.to_vec::<u16>().unwrap(), "swiglu_rot_in_frag y bits rows={rows}");
+        }
+    }
+
+    // 2. rmsnorm_rot_in vs rmsnorm + forward_plan
+    {
+        let dim = 512usize;
+        let n = 256usize;
+        let w = make_k2_layer(dim, n, 16, Codebook::Mul1, false, 9201);
+        let gamma = bf16_gamma(dim, 9202);
+        let mut rng = Rng::new(0x9201_ccdd);
+        for &rows in &rows_list {
+            let m_rows = rows.div_ceil(16) * 16;
+            let x = up16(&rng.bf16s(rows * dim));
+            let mut normed = DevBuf::zeroed(rows * dim * 2).unwrap();
+            rmsnorm(&x, &gamma, &mut normed, rows, dim, RMS_EPS, &st).unwrap();
+            let mut xh = DevBuf::zeroed(m_rows * dim * 2).unwrap();
+            rmsnorm_rot_in(&x, &gamma, w.suh_buf(), &mut xh, rows, dim, RMS_EPS, true, &st).unwrap();
+            let mut ws_ref = DevBuf::zeroed(w.workspace_bytes_plan(rows, 1).max(64)).unwrap();
+            let mut ws_got = DevBuf::zeroed(w.workspace_bytes_plan(rows, 1).max(64)).unwrap();
+            let mut y_ref = DevBuf::zeroed(rows * n * 2).unwrap();
+            let mut y_got = DevBuf::zeroed(rows * n * 2).unwrap();
+            w.forward_plan(&normed, &mut y_ref, rows, 1, 4, &mut ws_ref, &st).unwrap();
+            w.forward_plan_prerotated(&xh, &mut y_got, rows, 1, 4, &mut ws_got, &st).unwrap();
+            st.sync().unwrap();
+            assert_eq!(y_got.to_vec::<u16>().unwrap(), y_ref.to_vec::<u16>().unwrap(), "rmsnorm_rot_in rows={rows}");
+        }
+    }
+
+    // 3. rmsnorm_add_norm_rot_in (n_out = 3) vs rmsnorm_add_norm + forward_plan (also checks resid[rows-1] race guard!)
+    {
+        let dim = 512usize;
+        let n = 256usize;
+        let w0 = make_k2_layer(dim, n, 16, Codebook::Mul1, false, 9301);
+        let w1 = make_k2_layer(dim, n, 16, Codebook::Mul1, false, 9302);
+        let w2 = make_k2_layer(dim, n, 16, Codebook::Mul1, false, 9303);
+        let g1 = bf16_gamma(dim, 9304);
+        let g2 = bf16_gamma(dim, 9305);
+        let mut rng = Rng::new(0x9301_eeff);
+        for &rows in &rows_list {
+            let m_rows = rows.div_ceil(16) * 16;
+            let x = up16(&rng.bf16s(rows * dim));
+            let res_v = rng.bf16s(rows * dim);
+            let mut res_ref = up16(&res_v);
+            let mut res_got = up16(&res_v);
+            let mut norm_ref = DevBuf::zeroed(rows * dim * 2).unwrap();
+            let mut norm_got = DevBuf::zeroed(rows * dim * 2).unwrap();
+            rmsnorm_add_norm(&x, &g1, &mut res_ref, &g2, &mut norm_ref, rows, dim, RMS_EPS, &st).unwrap();
+            let mut xh0 = DevBuf::zeroed(m_rows * dim * 2).unwrap();
+            let mut xh1 = DevBuf::zeroed(m_rows * dim * 2).unwrap();
+            let mut xh2 = DevBuf::zeroed(m_rows * dim * 2).unwrap();
+            rmsnorm_add_norm_rot_in(
+                &x,
+                &g1,
+                &mut res_got,
+                &g2,
+                Some(&mut norm_got),
+                &[w0.suh_buf(), w1.suh_buf(), w2.suh_buf()],
+                &mut [&mut xh0, &mut xh1, &mut xh2],
+                rows,
+                dim,
+                RMS_EPS,
+                true,
+                &st,
+            )
+            .unwrap();
+            let layers = [&w0, &w1, &w2];
+            let xhs = [&xh0, &xh1, &xh2];
+            for (idx, (&w, &xh)) in layers.iter().zip(xhs.iter()).enumerate() {
+                let mut ws_ref = DevBuf::zeroed(w.workspace_bytes_plan(rows, 1).max(64)).unwrap();
+                let mut ws_got = DevBuf::zeroed(w.workspace_bytes_plan(rows, 1).max(64)).unwrap();
+                let mut y_ref = DevBuf::zeroed(rows * n * 2).unwrap();
+                let mut y_got = DevBuf::zeroed(rows * n * 2).unwrap();
+                w.forward_plan(&norm_ref, &mut y_ref, rows, 1, 4, &mut ws_ref, &st).unwrap();
+                w.forward_plan_prerotated(xh, &mut y_got, rows, 1, 4, &mut ws_got, &st).unwrap();
+                st.sync().unwrap();
+                assert_eq!(
+                    y_got.to_vec::<u16>().unwrap(),
+                    y_ref.to_vec::<u16>().unwrap(),
+                    "rmsnorm_add_norm_rot_in out={idx} rows={rows}"
+                );
+            }
+            st.sync().unwrap();
+            assert_eq!(
+                res_got.to_vec::<u16>().unwrap(),
+                res_ref.to_vec::<u16>().unwrap(),
+                "rmsnorm_add_norm_rot_in resid rows={rows}"
+            );
+            assert_eq!(
+                norm_got.to_vec::<u16>().unwrap(),
+                norm_ref.to_vec::<u16>().unwrap(),
+                "rmsnorm_add_norm_rot_in norm rows={rows}"
+            );
+        }
+    }
+
+    // 4. gate_mul_rot_in vs attn_head_gate + forward_plan
+    {
+        let heads = 4usize;
+        let head_dim = 128usize;
+        let hidden = 512usize;
+        let q_dim = heads * head_dim;
+        let w = make_k2_layer(q_dim, hidden, 16, Codebook::Mul1, false, 9401);
+        let mut rng = Rng::new(0x9401_1122);
+        let gate_proj = up16(&rng.bf16s(heads * hidden));
+        for &rows in &rows_list {
+            let m_rows = rows.div_ceil(16) * 16;
+            let h_in = up16(&rng.bf16s(rows * hidden));
+            let ao_v = rng.bf16s(rows * q_dim);
+            let ao = up16(&ao_v);
+            let mut ao_gated = up16(&ao_v);
+            attn_head_gate(&h_in, &gate_proj, &mut ao_gated, rows, heads, hidden, head_dim, &st).unwrap();
+            let mut xh = DevBuf::zeroed(m_rows * q_dim * 2).unwrap();
+            gate_mul_rot_in(&h_in, &gate_proj, &ao, w.suh_buf(), &mut xh, rows, heads, hidden, head_dim, true, &st).unwrap();
+            let mut ws_ref = DevBuf::zeroed(w.workspace_bytes_plan(rows, 1).max(64)).unwrap();
+            let mut ws_got = DevBuf::zeroed(w.workspace_bytes_plan(rows, 1).max(64)).unwrap();
+            let mut y_ref = DevBuf::zeroed(rows * hidden * 2).unwrap();
+            let mut y_got = DevBuf::zeroed(rows * hidden * 2).unwrap();
+            w.forward_plan(&ao_gated, &mut y_ref, rows, 1, 4, &mut ws_ref, &st).unwrap();
+            w.forward_plan_prerotated(&xh, &mut y_got, rows, 1, 4, &mut ws_got, &st).unwrap();
+            st.sync().unwrap();
+            assert_eq!(y_got.to_vec::<u16>().unwrap(), y_ref.to_vec::<u16>().unwrap(), "gate_mul_rot_in rows={rows}");
+        }
+    }
+
+    // 5 & 6. conv7_tree_rot_in and conv7_forward_rot_in vs unfused conv7_tree / conv7_forward + forward_plan
+    {
+        let ch = 512usize;
+        let w = make_k2_layer(ch, 256, 16, Codebook::Mul1, false, 9501);
+        let mut rng = Rng::new(0x9501_3344);
+        let conv_w = up16(&rng.bf16s(ch * CONV_K));
+        let state0_v = rng.bf16s(CONV_STATE * ch);
+        let slots_d = DevBuf::from_slice(&[0i32]).unwrap();
+        let off_d = DevBuf::from_slice(&[0i32]).unwrap();
+        for &rows in &rows_list {
+            let m_rows = rows.div_ceil(16) * 16;
+            let bcx = up16(&rng.bf16s(rows * 3 * ch));
+            let parents_v: Vec<i32> = (0..rows as i32).map(|i| i - 1).collect();
+            let parents_d = DevBuf::from_slice(&parents_v).unwrap();
+            let cstate = up16(&state0_v);
+
+            // conv7_tree_rot_in
+            let mut y_tree = DevBuf::zeroed(rows * ch * 2).unwrap();
+            conv7_tree(&bcx, &conv_w, &cstate, &parents_d, &mut y_tree, rows, ch, 0, 1, &st).unwrap();
+            let mut xh_tree = DevBuf::zeroed(m_rows * ch * 2).unwrap();
+            conv7_tree_rot_in(&bcx, &conv_w, &cstate, &parents_d, w.suh_buf(), &mut xh_tree, rows, ch, 0, 1, true, &st).unwrap();
+
+            // conv7_forward_rot_in
+            let len_d = DevBuf::from_slice(&[rows as i32]).unwrap();
+            let mut st_ref = up16(&state0_v);
+            let mut st_got = up16(&state0_v);
+            let mut y_fwd = DevBuf::zeroed(rows * ch * 2).unwrap();
+            let mut y_unused = DevBuf::zeroed(rows * ch * 2).unwrap();
+            let mut xh_fwd = DevBuf::zeroed(m_rows * ch * 2).unwrap();
+            conv7_forward(&bcx, &conv_w, &mut st_ref, &mut y_fwd, None, &slots_d, &off_d, &len_d, 1, ch, 1, &st).unwrap();
+            conv7_forward_rot_in(
+                &bcx,
+                &conv_w,
+                &mut st_got,
+                &mut y_unused,
+                None,
+                &slots_d,
+                &off_d,
+                &len_d,
+                w.suh_buf(),
+                &mut xh_fwd,
+                1,
+                rows,
+                ch,
+                1,
+                true,
+                &st,
+            )
+            .unwrap();
+
+            let mut ws_ref = DevBuf::zeroed(w.workspace_bytes_plan(rows, 1).max(64)).unwrap();
+            let mut ws_got = DevBuf::zeroed(w.workspace_bytes_plan(rows, 1).max(64)).unwrap();
+            let mut out_ref = DevBuf::zeroed(rows * 256 * 2).unwrap();
+            let mut out_tree = DevBuf::zeroed(rows * 256 * 2).unwrap();
+            let mut out_fwd = DevBuf::zeroed(rows * 256 * 2).unwrap();
+            w.forward_plan(&y_tree, &mut out_ref, rows, 1, 4, &mut ws_ref, &st).unwrap();
+            w.forward_plan_prerotated(&xh_tree, &mut out_tree, rows, 1, 4, &mut ws_got, &st).unwrap();
+            w.forward_plan_prerotated(&xh_fwd, &mut out_fwd, rows, 1, 4, &mut ws_got, &st).unwrap();
+            st.sync().unwrap();
+            assert_eq!(out_tree.to_vec::<u16>().unwrap(), out_ref.to_vec::<u16>().unwrap(), "conv7_tree_rot_in rows={rows}");
+            assert_eq!(out_fwd.to_vec::<u16>().unwrap(), out_ref.to_vec::<u16>().unwrap(), "conv7_forward_rot_in rows={rows}");
+            assert_eq!(
+                st_got.to_vec::<u16>().unwrap(),
+                st_ref.to_vec::<u16>().unwrap(),
+                "conv7_forward_rot_in state rows={rows}"
+            );
+        }
+    }
+}
+
+#[test]
+fn grouped_linear_33_to_64_gpu_bit_identical_to_serial() {
+    let Some(st) = gpu() else { return };
+    let rows_list = [33usize, 48, 49, 64];
+    for (k2, cb, sk, wk, ns) in [
+        (16usize, Codebook::Mul1, 4usize, 4usize, vec![512usize, 256, 256]), // QKV-like triple (sk > 1)
+        (16usize, Codebook::Mul1, 1usize, 4usize, vec![512usize, 512]),      // FFN w1+w3 pair (sk == 1)
+        (8usize, Codebook::Mcg, 4usize, 8usize, vec![256usize, 256]),        // 4-bit WK=8
+    ] {
+        let k = 512usize;
+        let layers: Vec<Exl3Weights> =
+            ns.iter().enumerate().map(|(i, &n)| make_k2_layer(k, n, k2, cb, false, 9600 + (k2 * 10 + i) as u64)).collect();
+        let lrefs: Vec<&Exl3Weights> = layers.iter().collect();
+        let mut rng = Rng::new(0x9600_5566 + k2 as u64);
+        for &m in &rows_list {
+            let x = up16(&rng.bf16s(m * k));
+            let xs: Vec<&DevBuf> = vec![&x; layers.len()];
+            let mut ys_grp: Vec<DevBuf> = ns.iter().map(|&n| DevBuf::zeroed(m * n * 2).unwrap()).collect();
+            let mut ws_grp = DevBuf::zeroed(batch_workspace_bytes_plan(&lrefs, m, sk).max(64)).unwrap();
+            {
+                let mut yrefs: Vec<&mut DevBuf> = ys_grp.iter_mut().collect();
+                forward_batch_plan(&lrefs, &xs, &mut yrefs, m, sk, wk, &mut ws_grp, &st).unwrap();
+            }
+            // Also test forward_batch_plan_prerotated using rmsnorm_rot_in-produced fragment inputs
+            let gamma = bf16_gamma(k, 9650);
+            let m_rows = m.div_ceil(16) * 16;
+            let mut normed = DevBuf::zeroed(m * k * 2).unwrap();
+            rmsnorm(&x, &gamma, &mut normed, m, k, RMS_EPS, &st).unwrap();
+            let mut xhs: Vec<DevBuf> = Vec::with_capacity(layers.len());
+            for w in &layers {
+                let mut xh = DevBuf::zeroed(m_rows * k * 2).unwrap();
+                rmsnorm_rot_in(&x, &gamma, w.suh_buf(), &mut xh, m, k, RMS_EPS, true, &st).unwrap();
+                xhs.push(xh);
+            }
+            let xhrefs: Vec<&DevBuf> = xhs.iter().collect();
+            let mut ys_pre: Vec<DevBuf> = ns.iter().map(|&n| DevBuf::zeroed(m * n * 2).unwrap()).collect();
+            {
+                let mut yrefs: Vec<&mut DevBuf> = ys_pre.iter_mut().collect();
+                forward_batch_plan_prerotated(&lrefs, &xhrefs, &mut yrefs, m, sk, wk, &mut ws_grp, &st).unwrap();
+            }
+
+            for (i, w) in layers.iter().enumerate() {
+                let mut ws_s = DevBuf::zeroed(w.workspace_bytes_plan(m, sk).max(64)).unwrap();
+                let mut y_ref = DevBuf::zeroed(m * w.n * 2).unwrap();
+                let mut y_pre_ref = DevBuf::zeroed(m * w.n * 2).unwrap();
+                w.forward_plan(&x, &mut y_ref, m, sk, wk, &mut ws_s, &st).unwrap();
+                w.forward_plan(&normed, &mut y_pre_ref, m, sk, wk, &mut ws_s, &st).unwrap();
+                st.sync().unwrap();
+                assert_eq!(
+                    ys_grp[i].to_vec::<u16>().unwrap(),
+                    y_ref.to_vec::<u16>().unwrap(),
+                    "forward_batch_plan k2={k2} sk={sk} wk={wk} m={m} layer={i}"
+                );
+                assert_eq!(
+                    ys_pre[i].to_vec::<u16>().unwrap(),
+                    y_pre_ref.to_vec::<u16>().unwrap(),
+                    "forward_batch_plan_prerotated k2={k2} sk={sk} wk={wk} m={m} layer={i}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn gqa_tree_mma_shared_chain_gpu_is_0_ulp_bit_identical_to_per_row() {
+    let Some(st) = gpu() else { return };
+    let scale = 1.0f32 / (HEAD_DIM as f32).sqrt();
+    let kv_stride = KV_HEADS * HEAD_DIM;
+    let q_stride = HEADS * HEAD_DIM;
+
+    let build_path_table = |parents: &[i32]| -> (Vec<usize>, Vec<i32>) {
+        let n = parents.len();
+        let mut depths = vec![0usize; n];
+        let mut pt = vec![-1i32; n * PATH_STRIDE];
+        for i in 0..n {
+            if i > 0 {
+                depths[i] = depths[parents[i] as usize] + 1;
+            }
+            let mut chain = Vec::new();
+            let mut cur = i as i32;
+            while cur >= 0 {
+                chain.push(cur);
+                cur = parents[cur as usize];
+            }
+            chain.reverse();
+            for (d, &node) in chain.iter().enumerate() {
+                pt[i * PATH_STRIDE + d] = node;
+            }
+        }
+        (depths, pt)
+    };
+
+    // Four required regimes: (label, ring, window, ctx_len, branching)
+    let cases = [
+        ("full_chain", false, 0usize, 64usize, false),
+        ("full_branching_tree", false, 0usize, 64usize, true),
+        ("swa_ring_chain", true, 256usize, 300usize, false),
+        ("swa_ring_branching", true, 256usize, 300usize, true),
+        ("full_straddle_ctx24_chain", false, 0usize, 24usize, false),
+        ("full_straddle_ctx24_tree", false, 0usize, 24usize, true),
+        ("swa_straddle_ctx24_chain", true, 256usize, 24usize, false),
+    ];
+
+    for (ci, &(label, ring, window, ctx_len, branching)) in cases.iter().enumerate() {
+        let mut rng = Rng::new(0x9700_0001 + ci as u64 * 997);
+        for &rows in &[33usize, 48, 49, 64] {
+            let parents: Vec<i32> = if !branching {
+                (0..rows as i32).map(|i| i - 1).collect()
+            } else {
+                let mut p = vec![-1i32; rows];
+                for i in 1..rows {
+                    // Mix long shared prefixes (hitting same_tree_blk) and branches (falling back per-row)
+                    p[i] = if i % 7 == 0 { (rng.next_u64() as usize % i) as i32 } else { (i - 1) as i32 };
+                }
+                p
+            };
+            let (depths, path_table) = build_path_table(&parents);
+            let max_depth = *depths.iter().max().unwrap_or(&0);
+            let q_v = rng.bf16s(rows * q_stride);
+            let tree_k_v = rng.bf16s(rows * kv_stride);
+            let tree_v_v = rng.bf16s(rows * kv_stride);
+            let committed_k_v = rng.bf16s(ctx_len * kv_stride);
+            let committed_v_v = rng.bf16s(ctx_len * kv_stride);
+
+            // Pack committed KV into paged (full) or ring (SWA) layout for slot 0
+            let max_pages = (ctx_len + max_depth + 1).div_ceil(PAGE_TOKENS).max(2);
+            let (k_cache_v, v_cache_v, bt_v) = if ring {
+                let mut kc = vec![0u16; RING_TOKENS * kv_stride];
+                let mut vc = vec![0u16; RING_TOKENS * kv_stride];
+                for p in 0..ctx_len {
+                    let s = p % RING_TOKENS;
+                    kc[s * kv_stride..(s + 1) * kv_stride].copy_from_slice(&committed_k_v[p * kv_stride..(p + 1) * kv_stride]);
+                    vc[s * kv_stride..(s + 1) * kv_stride].copy_from_slice(&committed_v_v[p * kv_stride..(p + 1) * kv_stride]);
+                }
+                (kc, vc, Vec::new())
+            } else {
+                let mut kc = vec![0u16; max_pages * PAGE_TOKENS * kv_stride];
+                let mut vc = vec![0u16; max_pages * PAGE_TOKENS * kv_stride];
+                for p in 0..ctx_len {
+                    kc[p * kv_stride..(p + 1) * kv_stride].copy_from_slice(&committed_k_v[p * kv_stride..(p + 1) * kv_stride]);
+                    vc[p * kv_stride..(p + 1) * kv_stride].copy_from_slice(&committed_v_v[p * kv_stride..(p + 1) * kv_stride]);
+                }
+                let bt: Vec<i32> = (0..max_pages as i32).collect();
+                (kc, vc, bt)
+            };
+
+            let q_d = up16(&q_v);
+            let tk_d = up16(&tree_k_v);
+            let tv_d = up16(&tree_v_v);
+            let kc_d = up16(&k_cache_v);
+            let vc_d = up16(&v_cache_v);
+            let bt_d = if ring { None } else { Some(DevBuf::from_slice(&bt_v).unwrap()) };
+            let slots_d = DevBuf::from_slice(&vec![0i32; rows]).unwrap();
+            let pos_v: Vec<i32> = depths.iter().map(|&d| (ctx_len + d) as i32).collect();
+            let pos_d = DevBuf::from_slice(&pos_v).unwrap();
+            let pt_d = DevBuf::from_slice(&path_table).unwrap();
+            let mut out_tree = DevBuf::zeroed(rows * q_stride * 2).unwrap();
+            let mut ws = DevBuf::zeroed(gqa_attn_tree_mma_workspace_bytes(rows, HEADS, HEAD_DIM)).unwrap();
+
+            gqa_attn_tree_mma(
+                &q_d,
+                &kc_d,
+                &vc_d,
+                bt_d.as_ref(),
+                Some(&slots_d),
+                &pos_d,
+                Some(&tk_d),
+                Some(&tv_d),
+                Some(&pt_d),
+                &mut out_tree,
+                rows,
+                HEADS,
+                KV_HEADS,
+                HEAD_DIM,
+                window,
+                max_pages,
+                1,
+                ctx_len,
+                ring,
+                scale,
+                &mut ws,
+                &st,
+            )
+            .unwrap();
+            st.sync().unwrap();
+            let got_all = out_tree.to_vec::<u16>().unwrap();
+
+            // Compare representative rows (including row 0, tile boundaries 15/16/31/32/47/48, and rows-1)
+            // against single-row serial gqa_attn_tree_mma (which never takes the multi-row shared-chain path)
+            // with that exact row's ancestor chain committed in KV cache: MUST be 0-ULP bit-identical!
+            let mut check_rows: Vec<usize> = vec![0, 1, 15, 16, 17, 31, 32, rows - 1];
+            if rows > 48 {
+                check_rows.push(47);
+                check_rows.push(48);
+            }
+            check_rows.sort_unstable();
+            check_rows.dedup();
+            let mut ws1 = DevBuf::zeroed(gqa_attn_tree_mma_workspace_bytes(1, HEADS, HEAD_DIM)).unwrap();
+            let slot1_d = DevBuf::from_slice(&[0i32]).unwrap();
+            for r in check_rows {
+                let mut kc1 = k_cache_v.clone();
+                let mut vc1 = v_cache_v.clone();
+                for d in 0..=depths[r] {
+                    let node = path_table[r * PATH_STRIDE + d] as usize;
+                    let p = ctx_len + d;
+                    let dst = if ring { p % RING_TOKENS } else { p };
+                    kc1[dst * kv_stride..(dst + 1) * kv_stride]
+                        .copy_from_slice(&tree_k_v[node * kv_stride..(node + 1) * kv_stride]);
+                    vc1[dst * kv_stride..(dst + 1) * kv_stride]
+                        .copy_from_slice(&tree_v_v[node * kv_stride..(node + 1) * kv_stride]);
+                }
+                let kc1_d = up16(&kc1);
+                let vc1_d = up16(&vc1);
+                let q1_d = up16(&q_v[r * q_stride..(r + 1) * q_stride]);
+                let pos1_d = DevBuf::from_slice(&[(ctx_len + depths[r]) as i32]).unwrap();
+                let mut out1 = DevBuf::zeroed(q_stride * 2).unwrap();
+                gqa_attn_tree_mma(
+                    &q1_d,
+                    &kc1_d,
+                    &vc1_d,
+                    bt_d.as_ref(),
+                    Some(&slot1_d),
+                    &pos1_d,
+                    None,
+                    None,
+                    None,
+                    &mut out1,
+                    1,
+                    HEADS,
+                    KV_HEADS,
+                    HEAD_DIM,
+                    window,
+                    max_pages,
+                    1,
+                    ctx_len + depths[r] + 1,
+                    ring,
+                    scale,
+                    &mut ws1,
+                    &st,
+                )
+                .unwrap();
+                st.sync().unwrap();
+                let want = out1.to_vec::<u16>().unwrap();
+                let got = &got_all[r * q_stride..(r + 1) * q_stride];
+                assert_eq!(
+                    got,
+                    want.as_slice(),
+                    "gqa_attn_tree_mma shared-chain != per-row serial ({label}, rows={rows}, row={r})"
+                );
+            }
         }
     }
 }

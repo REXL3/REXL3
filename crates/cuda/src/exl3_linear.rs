@@ -1763,7 +1763,8 @@ impl Exl3Weights {
             if self.k2 % 2 != 0 {
                 return Err(CudaError(1));
             }
-            if m < 1 || m > 32 || xh.bytes() < m * self.k * 2 || y.bytes() < m * self.n * 2 {
+            let m_rows = if m > 16 { m.div_ceil(16) * 16 } else { m };
+            if m < 1 || m > 64 || xh.bytes() < m_rows * self.k * 2 || y.bytes() < m * self.n * 2 {
                 return Err(INVALID);
             }
             let need = self.workspace_bytes_plan(m, sk);

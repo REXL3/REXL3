@@ -599,6 +599,31 @@ impl Backend for Lfm3Backend {
         };
         let check_dup = !repeated.is_empty();
         let mut seen = std::collections::BTreeSet::new();
+        // Fast batched multi-stream tree verify when >= 2 valid, distinct-slot requests fit in one window.
+        let parents_valid = |parents: &[i32]| -> bool {
+            parents.first() == Some(&-1) && parents[1..].iter().enumerate().all(|(i, &p)| p >= 0 && (p as usize) <= i)
+        };
+        let all_valid = reqs.len() >= 2
+            && !check_dup
+            && total > 0
+            && total <= self.model.batch_tree_cap()
+            && reqs.iter().all(|r| {
+                !r.tokens.is_empty() && r.tokens.len() == r.parents.len() && r.slot < slots && parents_valid(&r.parents)
+            });
+        if all_valid {
+            for r in reqs {
+                self.model.tree_rounds[r.slot] = None;
+            }
+            let batch_reqs: Vec<(usize, usize, &[u32], &[i32])> =
+                reqs.iter().map(|r| (r.slot, r.first_position as usize, r.tokens.as_slice(), r.parents.as_slice())).collect();
+            match self.model.forward_tree_batch(&batch_reqs, candidates) {
+                Ok(rows_out) => return rows_out,
+                Err(e) => {
+                    self.latch(format!("lfm3 batched tree step ({} streams, {total} rows): {e}", reqs.len()), e.is_fatal());
+                    return reqs.iter().map(|r| vec![nan_row(candidates); r.tokens.len()]).collect();
+                }
+            }
+        }
         let mut out = Vec::with_capacity(reqs.len());
         let mut base = 0usize;
         for req in reqs {

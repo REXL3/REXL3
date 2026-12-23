@@ -106,6 +106,11 @@ impl MiniCpm5MoeConfig {
                 .map(|x| vec![x])
                 .ok_or_else(|| "config.json: eos_token_id is not a token id".to_string())?,
         };
+        if let Some(scaling) = root.get("rope_scaling").filter(|v| !v.is_null()) {
+            return Err(format!(
+                "config.json: rope_scaling {scaling} is not supported (the MiniCPM5-MoE kernels implement plain RoPE only)"
+            ));
+        }
         let hidden_act = root
             .get("hidden_act")
             .and_then(|v| v.as_str())
@@ -362,6 +367,31 @@ pub(crate) mod tests {
             v.as_object_mut().unwrap().remove(key);
             let e = MiniCpm5MoeConfig::from_json(&v).err().unwrap();
             assert!(e.contains(key), "{key}: {e}");
+        }
+    }
+
+    #[test]
+    fn rope_scaling_must_be_null_or_absent() {
+        // Explicit null succeeds.
+        let mut v: Value = serde_json::from_str(MINICPM5_CONFIG).unwrap();
+        v["rope_scaling"] = Value::Null;
+        MiniCpm5MoeConfig::from_json(&v).and_then(|c| c.check_shapes()).unwrap();
+
+        // Omitted key succeeds.
+        v.as_object_mut().unwrap().remove("rope_scaling");
+        MiniCpm5MoeConfig::from_json(&v).and_then(|c| c.check_shapes()).unwrap();
+
+        // Any non-null value is explicitly refused.
+        for bad in [
+            serde_json::json!({"rope_type": "yarn", "factor": 2.0}),
+            serde_json::json!({"type": "linear", "factor": 4.0}),
+            serde_json::json!({}),
+            serde_json::json!("linear"),
+        ] {
+            let mut v: Value = serde_json::from_str(MINICPM5_CONFIG).unwrap();
+            v["rope_scaling"] = bad;
+            let e = MiniCpm5MoeConfig::from_json(&v).unwrap_err();
+            assert!(e.contains("rope_scaling"), "refusal {e:?} does not name rope_scaling");
         }
     }
 }

@@ -227,8 +227,6 @@ pub struct MiniCpm5MoeModel {
     top_vals: DevBuf,
     top_ws: DevBuf,
     head_rows: usize,
-    /// Rows of the last prefill chunk or window whose residual rows are still in `x`.
-    last_rows: usize,
     /// Finished prompts' last logits rows, kept on the host only for slots whose request reads full rows.
     pub prompt_rows: crate::full_row::HostRows,
 
@@ -248,10 +246,67 @@ pub struct MiniCpm5MoeModel {
 
     /// The DSpark draft and the tap export it needs (M7, `spec.rs`); `None` is the text engine of M5/M6, whose bits it leaves alone.
     spec: Option<SpecRig>,
-    /// The window that ran last, kept for the commit's ring copies (`flush`).
+    /// Last forward's row count, last window record, and accepted rows owed to the draft's rings (`flush`).
+    commits: CommitLedger,
+}
+
+/// Host-side tracking of the last forward's rows and pending window commits owed to the draft's rings.
+#[derive(Default)]
+struct CommitLedger {
+    last_rows: usize,
     last_window: Option<RowBatch>,
-    /// Accepted rows owed to the draft's rings, by slot (pure attention has no recurrent replay: this is the commit's only device work).
     pending: BTreeMap<usize, usize>,
+}
+
+impl CommitLedger {
+    fn commit(&mut self, slot: usize, tokens: usize) {
+        if tokens > 0 {
+            self.pending.insert(slot, tokens);
+        }
+    }
+
+    fn release(&mut self, slot: usize) {
+        self.pending.remove(&slot);
+        self.last_rows = 0;
+    }
+
+    /// Consume pending commits against `last_window`, returning `(window, keep_per_seq)` if taps must be copied to rings.
+    fn take_flush(&mut self) -> Option<(RowBatch, Vec<i32>)> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        let Some(win) = self.last_window.take() else {
+            self.pending.clear();
+            return None;
+        };
+        let keep: Vec<i32> = win
+            .seq_slot
+            .iter()
+            .enumerate()
+            .map(|(i, &sl)| self.pending.get(&(sl as usize)).copied().unwrap_or(0).min(win.seq_rows(i).len()) as i32)
+            .collect();
+        self.pending.clear();
+        Some((win, keep))
+    }
+
+    /// Clear previous window/row state at the start of any forward, after flushing pending commits.
+    fn clear_before_forward(&mut self) {
+        self.last_window = None;
+        self.last_rows = 0;
+    }
+
+    fn record_window(&mut self, win: RowBatch) {
+        self.last_rows = win.rows;
+        self.last_window = Some(win);
+    }
+
+    fn set_last_rows(&mut self, rows: usize) {
+        self.last_rows = rows;
+    }
+
+    fn last_rows(&self) -> usize {
+        self.last_rows
+    }
 }
 
 impl MiniCpm5MoeModel {
@@ -437,7 +492,6 @@ impl MiniCpm5MoeModel {
             top_vals,
             top_ws,
             head_rows: 0,
-            last_rows: 0,
             prompt_rows: crate::full_row::HostRows::new(
                 opts.slots,
                 crate::full_row::RowLayout { dtype: crate::full_row::RowDtype::Bf16, stride: vocab, valid: vocab },
@@ -451,8 +505,7 @@ impl MiniCpm5MoeModel {
             capture: false,
             captured: Vec::new(),
             spec: None,
-            last_window: None,
-            pending: BTreeMap::new(),
+            commits: CommitLedger::default(),
         })
     }
 
@@ -560,6 +613,10 @@ impl MiniCpm5MoeModel {
         k_top: usize,
         dump: &mut super::dspark::StageDump,
     ) -> Result<Option<Vec<super::dspark::Proposal>>, ModelError> {
+        if self.spec.is_none() {
+            return Ok(None);
+        }
+        self.flush()?;
         let Some(sp) = self.spec.as_mut() else { return Ok(None) };
         let head = super::dspark::Head::Exl3 { w: &self.w.lm_head, valid: self.w.vocab };
         sp.propose_debug(&self.w.embed, &head, reqs, k_top, dump).map(Some)
@@ -658,9 +715,7 @@ impl MiniCpm5MoeModel {
         if slot >= self.opts.slots || pos + tokens > self.opts.max_context {
             return Err(ModelError::Request(format!("commit of slot {slot} at {pos}+{tokens} outside the context")));
         }
-        if tokens > 0 {
-            self.pending.insert(slot, tokens);
-        }
+        self.commits.commit(slot, tokens);
         Ok(())
     }
 
@@ -674,9 +729,8 @@ impl MiniCpm5MoeModel {
 
     pub fn release(&mut self, slot: usize) {
         if slot < self.opts.slots {
-            self.pending.remove(&slot);
+            self.commits.release(slot);
             self.prompt_rows.forget(slot);
-            self.last_rows = 0;
             if let Some(sp) = self.spec.as_mut() {
                 sp.begin_slot(slot);
             }
@@ -690,21 +744,10 @@ impl MiniCpm5MoeModel {
     /// the synchronisation the callers already relied on.
     pub fn flush(&mut self) -> Result<(), ModelError> {
         let mut queued = false;
-        if !self.pending.is_empty() {
-            if let Some(win) = self.last_window.clone() {
-                let keep: Vec<i32> = win
-                    .seq_slot
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &sl)| self.pending.get(&(sl as usize)).copied().unwrap_or(0).min(win.seq_rows(i).len()) as i32)
-                    .collect();
-                self.pending.clear();
-                if let Some(sp) = self.spec.as_mut() {
-                    sp.commit_window(&win, &keep, &self.kv_tab, &self.stream)?;
-                    queued = true;
-                }
-            } else {
-                self.pending.clear();
+        if let Some((win, keep)) = self.commits.take_flush() {
+            if let Some(sp) = self.spec.as_mut() {
+                sp.commit_window(&win, &keep, &self.kv_tab, &self.stream)?;
+                queued = true;
             }
         }
         // Every forward already drains the stream before returning its rows. Without ring copies owed to the draft a
@@ -741,6 +784,10 @@ impl MiniCpm5MoeModel {
         if tokens.iter().any(|&t| t as usize >= self.cfg.vocab) {
             return Err(ModelError::Request("token id outside the vocabulary".into()));
         }
+        // Flush any pending window commits before this prefill overwrites the shared tap buffer, and clear the previous
+        // window record so a failed chunk or later commit cannot read stale taps.
+        self.flush()?;
+        self.commits.clear_before_forward();
         self.reserve(slot, first_position, rows)?;
         self.upload_table_if_dirty()?;
         let ids: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
@@ -803,21 +850,19 @@ impl MiniCpm5MoeModel {
             }
         }
         self.flush()?;
+        self.commits.clear_before_forward();
         for (slot, max_pos) in b.slot_max_positions() {
             self.ensure_pages(slot, max_pos)?;
         }
         self.upload_table_if_dirty()?;
         self.prepare_rows(b.rows, &b.ids, &b.row_slot, &b.positions)?;
-        self.last_window = None;
-        self.last_rows = 0;
         let live = b.positions.iter().map(|&p| p as usize + 1).max().unwrap_or(1);
         let key = WindowKey { rows: b.rows, count, attn_grid: AttnGrid::cover(live, self.opts.max_context) };
         self.run_graph(key, live, |m| {
             m.run_rows(b.rows, &b.row_slot, &b.positions, PrefillPath::Gemv, b.rows, true)?;
             m.topk_launch(b.rows, count)
         })?;
-        self.last_window = Some(b.clone());
-        self.last_rows = b.rows;
+        self.commits.record_window(b.clone());
         self.candidates_after_topk(b.rows, count)
     }
 
@@ -880,7 +925,7 @@ impl MiniCpm5MoeModel {
         }
         self.run_layers(rows, slots, pos, path, window)?;
         self.run_head(rows, head_rows)?;
-        self.last_rows = rows;
+        self.commits.set_last_rows(rows);
         Ok(())
     }
 
@@ -1219,7 +1264,7 @@ impl MiniCpm5MoeModel {
     /// The final T5 norm of every row of the last forward, from `x` into `h`. Prefill heads normally normalize only the
     /// rows they use; the readout needs every row and recomputes the same deterministic kernel over the whole chunk.
     fn final_norm_last_rows(&mut self) -> Result<(), ModelError> {
-        let rows = self.last_rows;
+        let rows = self.commits.last_rows();
         if rows == 0 {
             return Err(ModelError::Request("no prefill chunk or window has left rows to read out".into()));
         }
@@ -1244,11 +1289,11 @@ impl MiniCpm5MoeModel {
     /// are the same bits as the rows the forward itself wrote.
     pub fn last_rows_logits(&mut self, first: usize, n: usize, out: &mut [u16]) -> Result<(), ModelError> {
         let (h, vocab) = (self.cfg.hidden, self.cfg.vocab);
-        if n == 0 || n > WINDOW_ROWS || first + n > self.last_rows {
+        let last_rows = self.commits.last_rows();
+        if n == 0 || n > WINDOW_ROWS || first + n > last_rows {
             return Err(ModelError::Request(format!(
-                "rows {first}..{} of the last chunk: it left {} rows, and a call reads 1..={WINDOW_ROWS}",
+                "rows {first}..{} of the last chunk: it left {last_rows} rows, and a call reads 1..={WINDOW_ROWS}",
                 first + n,
-                self.last_rows
             )));
         }
         if out.len() < n * vocab {
@@ -1270,11 +1315,11 @@ impl MiniCpm5MoeModel {
     pub fn chunk_row_records(&mut self, chosen: &[i32], out: &mut gb_engine::score::RowRecords) -> Result<(), ModelError> {
         let (h, vocab, k, cap) = (self.cfg.hidden, self.cfg.vocab, out.k, WINDOW_ROWS);
         let ws_need = logprob::workspace_bytes(cap, vocab, k);
-        if chosen.len() > self.last_rows || k == 0 || k > logprob::MAX_TOP || k > vocab || ws_need > self.top_ws.bytes() {
+        let last_rows = self.commits.last_rows();
+        if chosen.len() > last_rows || k == 0 || k > logprob::MAX_TOP || k > vocab || ws_need > self.top_ws.bytes() {
             return Err(ModelError::Request(format!(
-                "a readout of {} rows with the top {k} of {vocab}: the last chunk left {} rows",
+                "a readout of {} rows with the top {k} of {vocab}: the last chunk left {last_rows} rows",
                 chosen.len(),
-                self.last_rows
             )));
         }
         // the candidate buffers hold MAX_CANDIDATES entries a window row: chosen ids in front of the top ids, normalisers
@@ -1323,7 +1368,7 @@ impl MiniCpm5MoeModel {
     /// The full-vocabulary logits of the last row of the last prefill chunk, widened from bf16.
     pub fn chunk_last_row_logits(&mut self) -> Result<Vec<f32>, ModelError> {
         let mut row = vec![0u16; self.cfg.vocab];
-        self.last_rows_logits(self.last_rows.saturating_sub(1), 1, &mut row)?;
+        self.last_rows_logits(self.commits.last_rows().saturating_sub(1), 1, &mut row)?;
         Ok(row.into_iter().map(gb_cuda::num::bf16_to_f32).collect())
     }
 
@@ -1439,4 +1484,100 @@ impl MiniCpm5MoeModel {
 /// (the 900-series) and the other non-sticky codes run the window eagerly, as the finish path does.
 pub fn begin_refusal_is_fatal(e: &gb_cuda::CudaError) -> bool {
     is_sticky(e.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gb_engine::RowRequest;
+
+    /// Host mirror of the shared tap buffer, per-slot draft rings, and per-slot draft KV, driven through the model's
+    /// real [`CommitLedger`] in the exact sequence `prefill_chunk` / `window_candidates` / `commit` / `flush` execute.
+    struct DraftTapHarness {
+        commits: CommitLedger,
+        shared_taps: Vec<u32>,
+        rings: [Vec<u32>; 2],
+        draft_kv: [Vec<u32>; 2],
+    }
+
+    impl DraftTapHarness {
+        fn new() -> Self {
+            Self {
+                commits: CommitLedger::default(),
+                shared_taps: Vec::new(),
+                rings: [Vec::new(), Vec::new()],
+                draft_kv: [Vec::new(), Vec::new()],
+            }
+        }
+
+        fn flush(&mut self) {
+            if let Some((win, keep)) = self.commits.take_flush() {
+                for (i, &k) in keep.iter().enumerate() {
+                    let slot = win.seq_slot[i] as usize;
+                    let rows = win.seq_rows(i);
+                    let take = (k.max(0) as usize).min(rows.len());
+                    self.rings[slot].extend_from_slice(&self.shared_taps[rows.start..rows.start + take]);
+                }
+            }
+        }
+
+        fn prefill_chunk(&mut self, slot: usize, tokens: &[u32]) {
+            self.flush();
+            self.commits.clear_before_forward();
+            self.shared_taps = tokens.to_vec();
+            self.commits.set_last_rows(tokens.len());
+            self.draft_kv[slot].extend_from_slice(&self.shared_taps);
+        }
+
+        fn window(&mut self, slot: usize, pos: usize, tokens: &[u32]) {
+            self.flush();
+            self.commits.clear_before_forward();
+            let b = RowBatch::from_requests(&[RowRequest { slot, first_position: pos as u64, tokens: tokens.to_vec() }]);
+            self.shared_taps = tokens.to_vec();
+            self.commits.record_window(b);
+        }
+
+        fn commit(&mut self, slot: usize, keep: usize) {
+            self.commits.commit(slot, keep);
+        }
+
+        fn propose_absorb(&mut self, slot: usize) {
+            self.flush();
+            let drained: Vec<u32> = self.rings[slot].drain(..).collect();
+            self.draft_kv[slot].extend(drained);
+        }
+    }
+
+    #[test]
+    fn prefill_on_slot_b_flushes_slot_a_before_overwriting_shared_taps() {
+        let prompt_a = [10u32, 11, 12, 13];
+        let win_a = [101u32, 102, 103];
+        let prompt_b = [900u32, 901, 902, 903, 904];
+
+        // Baseline: slot A alone, no interleaved prefill on slot B.
+        let mut alone = DraftTapHarness::new();
+        alone.prefill_chunk(0, &prompt_a);
+        alone.window(0, prompt_a.len(), &win_a);
+        alone.commit(0, 2);
+        alone.propose_absorb(0);
+
+        // Interleaved: slot A commits its window, then slot B prefills BEFORE slot A proposes.
+        let mut with_b = DraftTapHarness::new();
+        with_b.prefill_chunk(0, &prompt_a);
+        with_b.window(0, prompt_a.len(), &win_a);
+        with_b.commit(0, 2);
+        with_b.prefill_chunk(1, &prompt_b);
+        assert!(with_b.commits.last_window.is_none(), "prefill_chunk must clear last_window");
+        assert_eq!(with_b.commits.last_rows(), prompt_b.len());
+        with_b.propose_absorb(0);
+
+        assert_eq!(with_b.draft_kv[0], alone.draft_kv[0], "slot B's prefill corrupted slot A's draft KV");
+        assert_eq!(with_b.draft_kv[0], vec![10, 11, 12, 13, 101, 102]);
+        assert_eq!(with_b.draft_kv[1], prompt_b);
+
+        // A second flush or a stray commit after prefill must not replay stale window rows.
+        with_b.commit(0, 1);
+        with_b.propose_absorb(0);
+        assert_eq!(with_b.draft_kv[0], alone.draft_kv[0]);
+    }
 }

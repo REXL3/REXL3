@@ -203,9 +203,9 @@ pub fn parse_minicpm5_call(block: &str, schemas: &ToolSchemas) -> Option<ToolCal
             break;
         }
         let val_start = &after[gt + 1..];
-        let (val, next) = match find_outside_cdata(val_start, "</param>") {
-            Some(e) => (&val_start[..e], &val_start[e + "</param>".len()..]),
-            None => (val_start, ""), // an unterminated value runs to the end of the block
+        let (val, next) = match scan_outside_cdata(val_start, "</param>", 0) {
+            CdataScan::Found(e) => (&val_start[..e], &val_start[e + "</param>".len()..]),
+            CdataScan::PendingCdata | CdataScan::NotFound { .. } => (val_start, ""), // an unterminated value runs to the end of the block
         };
         let raw = minicpm5_param_text(val);
         if !args.contains_key(&key) {
@@ -292,23 +292,52 @@ fn unquoted_gt(s: &str) -> Option<usize> {
     None
 }
 
-/// The first occurrence of `needle` that is not inside a `<![CDATA[...]]>` section. An unterminated CDATA section hides
-/// every later occurrence: its end marker has not arrived yet.
-fn find_outside_cdata(s: &str, needle: &str) -> Option<usize> {
+/// Maximum bytes held back while waiting for `<function` + whitespace to become `<function name="`.
+const MAX_MINICPM5_OPEN_HOLDBACK: usize = 64;
+
+/// Maximum bytes held back after an unclosed `<![CDATA[` inside a MiniCPM5 call before treating it as malformed so
+/// the rest of the stream does not stall until EOF.
+const MAX_MINICPM5_CDATA_HOLDBACK: usize = 64 * 1024;
+
+/// Outcome of scanning for a closing tag outside `<![CDATA[...]]>` sections.
+enum CdataScan {
+    Found(usize),
+    /// An unclosed `<![CDATA[` is still within `max_unclosed` bytes; wait for `]]>`.
+    PendingCdata,
+    /// Not found; `abandoned_cdata` is true when an unclosed `<![CDATA[` exceeded `max_unclosed`.
+    NotFound {
+        abandoned_cdata: bool,
+    },
+}
+
+/// Find the first occurrence of `needle` outside `<![CDATA[...]]>` sections. An unclosed `<![CDATA[` hides later
+/// markers only up to `max_unclosed` bytes so an unterminated CDATA cannot hold back the rest of a stream forever.
+fn scan_outside_cdata(s: &str, needle: &str, max_unclosed: usize) -> CdataScan {
     let mut at = 0;
+    let mut abandoned_cdata = false;
     while at < s.len() {
         let rest = &s[at..];
-        if let Some(after) = rest.strip_prefix("<![CDATA[") {
-            let end = after.find("]]>").map(|e| e + "<![CDATA[".len() + "]]>".len())?;
-            at += end;
-            continue;
+        let next_needle = rest.find(needle);
+        let next_cdata = rest.find("<![CDATA[");
+        match (next_needle, next_cdata) {
+            (Some(n), None) => return CdataScan::Found(at + n),
+            (Some(n), Some(c)) if n < c => return CdataScan::Found(at + n),
+            (_, Some(c)) => {
+                let after_start = at + c + "<![CDATA[".len();
+                let after = &s[after_start..];
+                if let Some(end) = after.find("]]>") {
+                    at = after_start + end + "]]>".len();
+                } else if after.len() <= max_unclosed {
+                    return CdataScan::PendingCdata;
+                } else {
+                    abandoned_cdata = true;
+                    at = after_start;
+                }
+            }
+            (None, None) => return CdataScan::NotFound { abandoned_cdata },
         }
-        if rest.starts_with(needle) {
-            return Some(at);
-        }
-        at += rest.chars().next().map_or(1, char::len_utf8);
     }
-    None
+    CdataScan::NotFound { abandoned_cdata }
 }
 
 /// The `name` attribute of an XML-ish opening tag's inside text, tolerant of whitespace and either quote.
@@ -443,15 +472,35 @@ fn minicpm5_param_at(s: &str) -> Option<usize> {
     None
 }
 
-/// How much of a buffer suffix could still become a MiniCPM5 opening tag. A `<function` without its closing `>` is held
-/// only when it ends the buffer or is followed by whitespace (a non-whitespace suffix like `<function_name` cannot be a
-/// MiniCPM5 call tag and must not stall streaming).
+/// Whether `after` (the text immediately following `<function`) can still become a valid MiniCPM5 opening tag
+/// (`whitespace+ "name" whitespace* "=" whitespace* ('"' | '\'')`) once more bytes arrive.
+fn could_be_minicpm5_open(after: &str) -> bool {
+    if after.is_empty() {
+        return true;
+    }
+    if !after.starts_with(char::is_whitespace) {
+        return false;
+    }
+    let rest = after.trim_start();
+    if rest.is_empty() || "name".starts_with(rest) {
+        return true;
+    }
+    let Some(rest) = rest.strip_prefix("name") else { return false };
+    let rest = rest.trim_start();
+    if rest.is_empty() {
+        return true;
+    }
+    let Some(rest) = rest.strip_prefix('=') else { return false };
+    rest.trim_start().is_empty()
+}
+
+/// How much of a buffer suffix could still become a MiniCPM5 opening tag. Only a bounded prefix of
+/// `<function` + whitespace + `name =` is held, so prose like `<function don't ...` streams immediately.
 fn minicpm5_open_holdback(s: &str) -> usize {
     let mut hold = partial_marker(s, "<function");
     if let Some(pos) = s.rfind("<function") {
         let tail = &s[pos..];
-        let after = &tail["<function".len()..];
-        if (after.is_empty() || after.starts_with(char::is_whitespace)) && unquoted_gt(tail).is_none() {
+        if tail.len() <= MAX_MINICPM5_OPEN_HOLDBACK && could_be_minicpm5_open(&tail["<function".len()..]) {
             hold = hold.max(tail.len());
         }
     }
@@ -566,7 +615,21 @@ impl ToolSplitter {
         let (mut out, mut calls) = (String::new(), Vec::new());
         loop {
             if self.in_call {
-                let close_at = if close == MINICPM5_CLOSE { find_outside_cdata(&self.buf, close) } else { self.buf.find(close) };
+                let close_at = if close == MINICPM5_CLOSE {
+                    match scan_outside_cdata(&self.buf, close, MAX_MINICPM5_CDATA_HOLDBACK) {
+                        CdataScan::Found(e) => Some(e),
+                        CdataScan::NotFound { abandoned_cdata: true } => {
+                            // An unclosed CDATA exceeded the holdback bound with no closing tag: release the malformed
+                            // call prefix so the rest of the stream flushes instead of stalling until EOF.
+                            out.push_str("<function");
+                            self.in_call = false;
+                            continue;
+                        }
+                        CdataScan::PendingCdata | CdataScan::NotFound { abandoned_cdata: false } => None,
+                    }
+                } else {
+                    self.buf.find(close)
+                };
                 let Some(e) = close_at else {
                     if self.closed && self.syntax.open == DSML_OPEN {
                         let call = (self.syntax.parse)(&self.buf, &self.schemas);
@@ -858,5 +921,60 @@ mod tests {
         assert_eq!(m[1]["content"], json!(""));
         let mut bad = json!([{"role": "assistant", "tool_calls": [{"function": {"name": "f", "arguments": "not json"}}]}]);
         assert!(normalize_messages(&mut bad).unwrap_err().contains("messages[0].tool_calls[0]"));
+    }
+
+    #[test]
+    fn minicpm5_prose_with_function_and_apostrophe_does_not_hold_back_stream() {
+        for prose in [
+            "Note: <function don't forget the closing tag> and keep streaming.",
+            "Try <function 'x'> then more prose without stalling.",
+            &format!("Spaces: <function{}still prose.", " ".repeat(MAX_MINICPM5_OPEN_HOLDBACK + 8)),
+        ] {
+            for step in [1usize, 3, 11, prose.len()] {
+                let mut sp = ToolSplitter::with_syntax(schemas(), MINICPM5_TOOL_SYNTAX);
+                let mut emitted = String::new();
+                let mut calls = Vec::new();
+                for piece in prose.as_bytes().chunks(step) {
+                    let (t, c) = sp.push(std::str::from_utf8(piece).unwrap());
+                    emitted.push_str(&t);
+                    calls.extend(c);
+                }
+                // All prose must already have streamed out before finish() is called.
+                assert_eq!(emitted, prose, "step {step}: held back stream for {prose:?}");
+                assert!(calls.is_empty(), "step {step}");
+                let (tail, more) = sp.finish();
+                assert!(tail.is_empty() && more.is_empty(), "step {step}: unexpected tail {tail:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn minicpm5_unclosed_cdata_holdback_is_bounded() {
+        let filler = "a".repeat(MAX_MINICPM5_CDATA_HOLDBACK + 32);
+
+        // Case 1: unclosed CDATA inside a call that does have `</function>` followed by prose.
+        let mut sp = ToolSplitter::with_syntax(schemas(), MINICPM5_TOOL_SYNTAX);
+        let (t1, c1) = sp.push(r#"<function name="get_weather"><param name="city"><![CDATA[Paris</param></function>"#);
+        assert!(t1.is_empty() && c1.is_empty(), "held while under CDATA holdback limit");
+        let (t2, c2) = sp.push(&format!("{filler} tail prose."));
+        assert_eq!(c2.len(), 1, "closing tag is recognized once unclosed CDATA exceeds bound");
+        assert!(t2.ends_with(" tail prose."), "following prose streamed before finish(): {t2:?}");
+        let (tail, more) = sp.finish();
+        assert!(tail.is_empty() && more.is_empty(), "unexpected tail {tail:?}");
+
+        // Case 2: unclosed CDATA with no `</function>` flushes once the bound is crossed, and a later valid call still parses.
+        let mut sp = ToolSplitter::with_syntax(schemas(), MINICPM5_TOOL_SYNTAX);
+        let (t1, c1) = sp.push(r#"<function name="get_weather"><param name="city"><![CDATA[unclosed "#);
+        assert!(t1.is_empty() && c1.is_empty());
+        let (t2, c2) = sp.push(&format!("{filler} after. "));
+        assert!(t2.starts_with(r#"<function name="get_weather">"#), "malformed prefix flushed: {t2:?}");
+        assert!(t2.ends_with(" after."), "stream resumed before finish(): {t2:?}");
+        assert!(c2.is_empty());
+        let (t3, c3) = sp.push(r#"<function name="get_weather"><param name="city">Lyon</param></function> done."#);
+        assert_eq!(t3.trim(), "done.");
+        assert_eq!(c3.len(), 1, "subsequent valid call still parsed after abandoning unclosed CDATA");
+        assert_eq!(serde_json::from_str::<Value>(&c3[0].arguments).unwrap()["city"], json!("Lyon"));
+        let (tail, more) = sp.finish();
+        assert!(tail.is_empty() && more.is_empty(), "unexpected tail {tail:?}");
     }
 }

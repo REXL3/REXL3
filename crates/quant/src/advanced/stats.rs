@@ -146,22 +146,16 @@ pub fn inventory(
                 // lower explicit --floor still relaxes it
                 let need_rows = floor.min(n.k as u64);
                 if rows < need_rows {
-                    match cold {
-                        ColdPolicy::Pooled => {
-                            let prior = match kind {
-                                "input" => look(&format!("{base}.input"))
-                                    .is_some_and(|(r, width)| r > 0 && width.is_none_or(|width| width == n.k)),
-                                _ => {
-                                    let prefix = format!("{base}.experts.");
-                                    ls.stats
-                                        .iter()
-                                        .filter(|(q, _)| q.starts_with(&prefix) && q.ends_with(".mid"))
-                                        .map(|(_, (r, _))| *r)
-                                        .sum::<u64>()
-                                        > 0
-                                }
-                            };
-                            if prior {
+                    match (kind, cold) {
+                        ("mid", ColdPolicy::Pooled) => {
+                            let prefix = format!("{base}.experts.");
+                            let pooled_rows: u64 = ls
+                                .stats
+                                .iter()
+                                .filter(|(q, _)| q.starts_with(&prefix) && q.ends_with(".mid"))
+                                .map(|(_, (r, _))| *r)
+                                .sum();
+                            if pooled_rows >= need_rows {
                                 let xs = pooled.entry(layer.unwrap_or(0)).or_default();
                                 if !xs.contains(&e) {
                                     xs.push(e);
@@ -169,18 +163,19 @@ pub fn inventory(
                             } else {
                                 missing.push(miss(
                                     n,
-                                    format!(
-                                        "{rows} rows < floor {need_rows} and the layer has no {} prior statistic",
-                                        if kind == "input" { "pre-router input" } else { "pooled expert activation" }
-                                    ),
+                                    format!("{rows} rows < floor {need_rows} ({pooled_rows} pooled rows < floor {need_rows})"),
                                 ));
                             }
                         }
-                        ColdPolicy::Refuse => missing.push(miss(
+                        ("mid", ColdPolicy::Refuse) => missing.push(miss(
                             n,
                             format!(
-                                "{rows} rows < floor {need_rows} (cold expert; --cold pooled shrinks it toward the layer prior)"
+                                "{rows} rows < floor {need_rows} (cold expert; --cold pooled uses the layer's pooled down-projection statistic)"
                             ),
+                        )),
+                        _ => missing.push(miss(
+                            n,
+                            format!("{rows} rows < floor {need_rows} (cold expert input; add calibration rows or lower --floor)"),
                         )),
                     }
                     continue;

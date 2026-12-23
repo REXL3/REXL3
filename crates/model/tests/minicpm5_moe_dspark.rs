@@ -695,6 +695,57 @@ fn the_bits_of_the_target_do_not_depend_on_the_draft() {
     assert_eq!(attached, detached, "the target's token stream is bit-identical with the draft attached and detached");
 }
 
+#[test]
+fn a_prefill_on_another_slot_does_not_corrupt_a_committed_slots_draft_kv() {
+    use gb_model::families::minicpm5_moe::spec::SpecAsk;
+    use gb_model::rows::RowBatch;
+
+    let Some(mut r) = rig(true, 2, 4096) else { return };
+    let v = r.cfg.vocab;
+    let prompt_a = noise_tokens(31, 40, v);
+    let win_tokens = noise_tokens(32, 4, v);
+    let prompt_b = noise_tokens(97, 48, v);
+    let keep = 3usize;
+    let total_a = prompt_a.len() + keep;
+    let mut seq_a = prompt_a.clone();
+    seq_a.extend_from_slice(&win_tokens[..keep]);
+    seq_a.push(win_tokens[keep]);
+    let win_a =
+        RowBatch::from_requests(&[RowRequest { slot: 0, first_position: prompt_a.len() as u64, tokens: win_tokens.clone() }]);
+    let samp = greedy();
+
+    let run = |r: &mut Rig, interleave_b: bool| -> Vec<(Vec<u16>, Vec<u16>)> {
+        with_model(r, |m| {
+            m.release(0);
+            m.release(1);
+            m.prefill_chunk(0, 0, &prompt_a, prompt_a.len(), gb_model::forward::HeadMode::None).unwrap();
+            m.window_candidates(&win_a, 16).unwrap();
+            m.commit(0, prompt_a.len(), keep).unwrap();
+            if interleave_b {
+                // Slot B prefills immediately after slot A's commit, before any flush or propose_round.
+                m.prefill_chunk(1, 0, &prompt_b, prompt_b.len(), gb_model::forward::HeadMode::None).unwrap();
+            }
+            let asks = [SpecAsk { slot: 0, tokens: &seq_a, sampling: &samp, max: BLOCK }];
+            let props = m.propose_round(&asks).unwrap();
+            assert!(props[0].is_some(), "slot 0 must stay live and draft");
+            let sp = m.spec().unwrap();
+            assert_eq!(sp.draft.len(0), total_a);
+            let kv: Vec<_> = (0..sp.cfg.layers).map(|l| sp.draft.read_kv(0, l, 0, total_a).unwrap()).collect();
+            m.release(0);
+            m.release(1);
+            kv
+        })
+    };
+
+    let kv_alone = run(&mut r, false);
+    let kv_with_b = run(&mut r, true);
+    assert_eq!(kv_alone.len(), kv_with_b.len());
+    for (l, ((ka, va), (kb, vb))) in kv_alone.iter().zip(kv_with_b.iter()).enumerate() {
+        assert_eq!(kb, ka, "draft layer {l} K for slot A changed when slot B prefilled before flush");
+        assert_eq!(vb, va, "draft layer {l} V for slot A changed when slot B prefilled before flush");
+    }
+}
+
 fn run_one(e: &mut Engine<Shared>, req: Request) -> Vec<u32> {
     e.submit(req).unwrap_or_else(|e| panic!("submit: {e}"));
     e.run().unwrap_or_else(|e| panic!("run: {e}"));

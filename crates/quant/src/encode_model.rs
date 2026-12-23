@@ -18,9 +18,8 @@
 //! other inputs is refused by naming what changed.
 //!
 //! **Statistics.** A linear is encoded against its own qmap's H. One with fewer rows than the floor (default: its input width,
-//! the rank a full H needs) is refused unless `--cold pooled`, which shrinks a routed expert statistic toward its stronger
-//! prior (the layer's pre-router input for gate/up, the unit's pooled expert activations for down), and still refuses any
-//! other. A linear the capture has no
+//! the rank a full H needs) is refused unless `--cold pooled`, which uses the sum of the statistics of every routed expert's
+//! down projection of the same unit for a routed down projection, and still refuses any other. A linear the capture has no
 //! statistic for (the head, when the capture covered the decoder layers only) is refused unless `--missing-statistic identity`,
 //! which encodes it against the identity (every input weighs the same, the plain weight error). Every record says which
 //! statistic it used.
@@ -144,7 +143,7 @@ impl Encoder for CoreEncoder {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cold {
     Refuse,
-    /// a routed expert statistic shrinks toward its layer-input or pooled-activation prior; any other linear is refused
+    /// a routed expert's down projection takes its unit's pooled statistic; any other linear is still refused
     Pooled,
 }
 
@@ -183,31 +182,17 @@ impl Settings {
             "floor": self.floor.map(|f| json!(f)).unwrap_or(json!("input width")),
             "cold": match self.cold { Cold::Refuse => "refuse", Cold::Pooled => "pooled" },
             "missing_statistic": match self.missing { Missing::Refuse => "refuse", Missing::Identity => "identity" },
-            "sigma_reg": self.sigma_reg,
-            "refit_guard": self.refit_guard,
         })
     }
 }
 
 /// Where a linear's statistic comes from.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StatRef {
     /// its own qmap in module `module`
     Own { module: u64, qmap: String, rows: u64 },
     /// the sum of these qmaps of module `module` (a routed unit's down projections)
     Pooled { module: u64, qmaps: Vec<String>, rows: u64 },
-    /// its own qmap shrunk toward a stronger prior: `H_own + alpha * H_prior`, treated as `floor` rows
-    Shrunk {
-        module: u64,
-        qmap: String,
-        rows: u64,
-        /// `layer_input` for a routed gate/up projection, `pooled_mid` for a routed down projection
-        prior_kind: String,
-        prior_qmaps: Vec<String>,
-        prior_rows: u64,
-        alpha: f64,
-        floor: u64,
-    },
     /// none
     Identity,
 }
@@ -219,11 +204,6 @@ impl StatRef {
             StatRef::Pooled { module, qmaps, rows } => {
                 json!({"kind": "pooled", "module": module, "qmaps": qmaps.len(), "first": qmaps.first(), "rows": rows})
             }
-            StatRef::Shrunk { module, qmap, rows, prior_kind, prior_qmaps, prior_rows, alpha, floor } => json!({
-                "kind": "shrunk", "module": module, "qmap": qmap, "rows": rows, "prior": prior_kind,
-                "prior_qmaps": prior_qmaps.len(), "prior_first": prior_qmaps.first(), "prior_rows": prior_rows,
-                "alpha": alpha, "effective_rows": floor,
-            }),
             StatRef::Identity => json!({"kind": "identity"}),
         }
     }
@@ -231,14 +211,12 @@ impl StatRef {
         match self {
             StatRef::Own { qmap, .. } => qmap.clone(),
             StatRef::Pooled { qmaps, .. } => format!("pooled:{}", qmaps.first().map(String::as_str).unwrap_or("")),
-            // every expert's qmap shrinks by its own alpha; gate and up of one expert still share their one input qmap
-            StatRef::Shrunk { qmap, .. } => format!("shrunk:{qmap}"),
             StatRef::Identity => format!("identity:{key}"),
         }
     }
     fn module(&self) -> Option<u64> {
         match self {
-            StatRef::Own { module, .. } | StatRef::Pooled { module, .. } | StatRef::Shrunk { module, .. } => Some(*module),
+            StatRef::Own { module, .. } | StatRef::Pooled { module, .. } => Some(*module),
             StatRef::Identity => None,
         }
     }
@@ -378,18 +356,11 @@ pub fn plan(
         Some(d) => capture_index(d)?,
         None => (BTreeMap::new(), BTreeMap::new(), "none".to_string()),
     };
-    // a routed unit's down projections, for the pooled activation prior; and its gate/up projections' layer-input prior
+    // a routed unit's down projections, for the pooled statistic
     let mut unit_downs: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut expert_inputs: BTreeMap<String, String> = BTreeMap::new();
     for u in &inv.units {
-        if let Unit::Routed { name, experts, .. } = u {
-            let base = name.strip_suffix(".experts").unwrap_or(name);
-            let layer_input = format!("{base}.input");
+        if let Unit::Routed { experts, .. } = u {
             let downs: Vec<String> = experts.iter().map(|e| e[2].key.clone()).collect();
-            for e in experts {
-                expert_inputs.insert(e[0].key.clone(), layer_input.clone());
-                expert_inputs.insert(e[1].key.clone(), layer_input.clone());
-            }
             for d in &downs {
                 unit_downs.insert(d.clone(), downs.clone());
             }
@@ -439,11 +410,9 @@ pub fn plan(
             let own = by_key.get(&l.key).map(|(m, q)| (*m, q.clone(), qmap_rows(&modules[m], q).unwrap_or(0)));
             let stat = match own {
                 Some((module, qmap, rows)) if rows >= floor && rows > 0 => StatRef::Own { module, qmap, rows },
-                Some((module, qmap, rows)) => {
-                    let prior = if s.cold != Cold::Pooled {
-                        None
-                    } else if let Some(downs) = unit_downs.get(&l.key) {
-                        let qmaps: Vec<String> = downs
+                Some((module, qmap, rows)) => match (s.cold, unit_downs.get(&l.key)) {
+                    (Cold::Pooled, Some(downs)) => {
+                        let mut qmaps: Vec<String> = downs
                             .iter()
                             .filter_map(|d| by_key.get(d))
                             .filter(|(m, _)| *m == module)
@@ -451,45 +420,22 @@ pub fn plan(
                             .collect::<BTreeSet<_>>()
                             .into_iter()
                             .collect();
+                        qmaps.sort();
                         let rows: u64 = qmaps.iter().filter_map(|q| qmap_rows(&modules[&module], q)).sum();
-                        Some(("pooled_mid", qmaps, rows))
-                    } else if let Some(input) = expert_inputs.get(&l.key) {
-                        modules[&module].info["qmaps"]
-                            .get(input)
-                            .map(|_| ("layer_input", vec![input.clone()], qmap_rows(&modules[&module], input).unwrap_or(0)))
-                    } else {
-                        None
-                    };
-                    match prior {
-                        Some((prior_kind, prior_qmaps, prior_rows))
-                            if floor > rows && !prior_qmaps.is_empty() && prior_rows > 0 =>
-                        {
-                            let pseudo = floor - rows;
-                            let alpha = pseudo as f64 / prior_rows as f64;
-                            StatRef::Shrunk {
-                                module,
-                                qmap,
-                                rows,
-                                prior_kind: prior_kind.into(),
-                                prior_qmaps,
-                                prior_rows,
-                                alpha,
-                                floor,
-                            }
-                        }
-                        _ => {
-                            let why = match s.cold {
-                                Cold::Pooled => "no layer-input or pooled-expert prior statistic",
-                                Cold::Refuse => "add calibration rows, lower --floor, or use --cold pooled",
-                            };
-                            problems.push(format!(
-                                "{}: cold: qmap {qmap} has {rows} rows, under the floor of {floor} ({why})",
-                                l.key
-                            ));
+                        if rows < floor {
+                            problems.push(format!("{}: cold ({rows} pooled rows, floor {floor})", l.key));
                             continue;
                         }
+                        StatRef::Pooled { module, qmaps, rows }
                     }
-                }
+                    _ => {
+                        problems.push(format!(
+                            "{}: cold: qmap {qmap} has {rows} rows, under the floor of {floor} (add calibration rows, lower --floor, or --cold pooled for routed down projections)",
+                            l.key
+                        ));
+                        continue;
+                    }
+                },
                 None if s.missing == Missing::Identity => StatRef::Identity,
                 None => {
                     problems.push(format!(
@@ -587,20 +533,6 @@ fn read_stat(modules_h: &BTreeMap<String, Vec<f32>>, stat: &StatRef, k0: usize, 
                 }
             }
             Ok(Stat { k, rows: *rows, h_sum: Some(padded(&sum)) })
-        }
-        StatRef::Shrunk { qmap, prior_qmaps, alpha, floor, .. } => {
-            let mut h = get(qmap)?.clone();
-            let mut prior = vec![0f32; k0 * k0];
-            for q in prior_qmaps {
-                for (s, v) in prior.iter_mut().zip(get(q)?) {
-                    *s += *v;
-                }
-            }
-            let a = *alpha as f32;
-            for (h, p) in h.iter_mut().zip(&prior) {
-                *h += a * *p;
-            }
-            Ok(Stat { k, rows: *floor, h_sum: Some(padded(&h)) })
         }
         // no statistic: every input weighs the same (H = I over one row), so the rounding minimises the plain weight error
         StatRef::Identity => {
@@ -1014,20 +946,15 @@ mod tests {
         let t = p.tasks.iter().find(|t| t.key.ends_with("experts.1.down_proj")).unwrap();
         assert_eq!(
             t.stat,
-            StatRef::Shrunk {
+            StatRef::Pooled {
                 module: 1,
-                qmap: "m.layers.0.mlp.experts.1.mid".into(),
-                rows: 20,
-                prior_kind: "pooled_mid".into(),
-                prior_qmaps: vec!["m.layers.0.mlp.experts.0.mid".into(), "m.layers.0.mlp.experts.1.mid".into()],
-                prior_rows: 320,
-                alpha: 108.0 / 320.0,
-                floor: 128,
+                qmaps: vec!["m.layers.0.mlp.experts.0.mid".into(), "m.layers.0.mlp.experts.1.mid".into()],
+                rows: 320
             }
         );
         let mut enc = HostEncoder { calls: vec![], prepared: vec![] };
         run(&src, &p, Some(&cap), &out, &pooled, &mut enc).unwrap();
-        assert_eq!(read_json(&part_paths(&out, "m.layers.0.mlp.experts.1.down_proj").1).unwrap()["statistic"]["kind"], "shrunk");
+        assert_eq!(read_json(&part_paths(&out, "m.layers.0.mlp.experts.1.down_proj").1).unwrap()["statistic"]["kind"], "pooled");
         // a lower floor takes the thin statistic as it is
         let low = Settings { floor: Some(16), ..settings() };
         let p = plan(&src, &inv, "i", &alloc, Some(&cap), &low).unwrap();
@@ -1035,6 +962,67 @@ mod tests {
             p.tasks.iter().find(|t| t.key.ends_with("experts.1.down_proj")).unwrap().stat,
             StatRef::Own { rows: 20, .. }
         ));
+        std::fs::remove_dir_all(out.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn settings_json_omits_encoder_tuning_so_older_encodes_can_resume() {
+        struct TunedHostEncoder {
+            sigma_reg: f64,
+            refit_guard: bool,
+        }
+        impl Encoder for TunedHostEncoder {
+            type Prepared = ();
+            fn configure(&mut self, s: &Settings) {
+                self.sigma_reg = s.sigma_reg;
+                self.refit_guard = s.refit_guard;
+            }
+            fn prepare(&mut self, _label: &str, _stat: &Stat, _bits: f64) -> Result<(), String> {
+                Ok(())
+            }
+            fn encode_batch(&mut self, _prep: &(), items: &[(&str, &Weight)], bits: f64) -> Result<Vec<Encoded>, String> {
+                let b = crate::core::bits_of(bits).unwrap();
+                Ok(items
+                    .iter()
+                    .map(|(_, w)| Encoded {
+                        bits: b,
+                        suh: vec![0x3c00; w.k],
+                        svh: vec![0x3c00; w.n],
+                        trellis: vec![0; (w.k / 16) * (w.n / 16) * b.tile_words()],
+                        proxy_err: Some(0.0),
+                    })
+                    .collect())
+            }
+            fn describe(&self) -> Value {
+                json!({"encoder": "tuned-host", "sigma_reg": self.sigma_reg, "refit_guard": self.refit_guard})
+            }
+        }
+
+        let (src, inv, alloc, cap, out) = setup("resume-compat", 200);
+        let s = settings();
+        // Settings JSON holds only the three legacy keys (sigma_reg and refit_guard live in encoder.describe()).
+        assert_eq!(s.json(), json!({"floor": "input width", "cold": "refuse", "missing_statistic": "identity"}));
+
+        let p = plan(&src, &inv, "sha256:inv", &alloc, Some(&cap), &s).unwrap();
+        let mut enc = TunedHostEncoder { sigma_reg: 0.025, refit_guard: false };
+        let first = run(&src, &p, Some(&cap), &out, &Settings { limit: Some(3), ..s.clone() }, &mut enc).unwrap();
+        assert_eq!((first.encoded, first.remaining), (3, 6));
+
+        // Simulate a manifest written before sigma_reg/refit_guard existed on Settings.
+        let manifest_path = out.join("encode.json");
+        let mut old = read_json(&manifest_path).unwrap();
+        old["settings"] = json!({"floor": "input width", "cold": "refuse", "missing_statistic": "identity"});
+        std::fs::write(&manifest_path, serde_json::to_string_pretty(&old).unwrap()).unwrap();
+
+        // Resuming with default tuning succeeds and reuses the 3 completed parts.
+        let resumed = run(&src, &p, Some(&cap), &out, &s, &mut enc).unwrap();
+        assert_eq!((resumed.resumed, resumed.encoded, resumed.remaining), (3, 6, 0));
+
+        // Changing sigma_reg or refit_guard is still refused via the encoder description.
+        let err = run(&src, &p, Some(&cap), &out, &Settings { sigma_reg: 0.1, ..s.clone() }, &mut enc).unwrap_err();
+        assert!(err.contains("encoder:"), "{err}");
+        let err = run(&src, &p, Some(&cap), &out, &Settings { refit_guard: true, ..s }, &mut enc).unwrap_err();
+        assert!(err.contains("encoder:"), "{err}");
         std::fs::remove_dir_all(out.parent().unwrap()).unwrap();
     }
 

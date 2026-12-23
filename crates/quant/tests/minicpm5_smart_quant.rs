@@ -1,6 +1,7 @@
-//! MiniCPM5 quantization smartness: empirical-Bayes cold-expert statistics, encode tuning in the resumable
-//! fingerprint/manifest, the SAGE stats adapter's qmap naming and head capture, and DSpark pack-layout recognition.
-//! Everything is synthetic and CPU-only; no model weights or GPU are needed.
+//! MiniCPM5 quantization smartness: encode tuning in the resumable encoder description/fingerprint without breaking
+//! manifest resume, upstream `--cold pooled` preservation on routed experts, the SAGE stats adapter's qmap naming and
+//! head capture, and DSpark pack-layout recognition. Everything is synthetic and CPU-only; no model weights or GPU are
+//! needed.
 
 use gb_model::pack_layout::{for_model, Rule};
 use gb_quant::advanced::family::{adapter_for, RecipeNeeds};
@@ -34,7 +35,7 @@ fn linear(key: &str, inputs: usize, outputs: usize) -> LinearSpec {
     LinearSpec { key: key.into(), inputs, outputs, role: "expert".into() }
 }
 
-/// One routed expert: hidden 128, expert width 256. The weight values are exact one-quarter increments, so BF16 carries
+/// Two routed experts: hidden 128, expert width 256. The weight values are exact one-quarter increments, so BF16 carries
 /// them exactly; the statistic, not the rounding, is what this test measures.
 fn toy_model() -> (PathBuf, Inventory) {
     let d = tmp("model");
@@ -47,6 +48,9 @@ fn toy_model() -> (PathBuf, Inventory) {
         ("model.layers.1.mlp.experts.0.gate_proj", 128, 256, 1.0),
         ("model.layers.1.mlp.experts.0.up_proj", 128, 256, 2.0),
         ("model.layers.1.mlp.experts.0.down_proj", 256, 128, 3.0),
+        ("model.layers.1.mlp.experts.1.gate_proj", 128, 256, 4.0),
+        ("model.layers.1.mlp.experts.1.up_proj", 128, 256, 5.0),
+        ("model.layers.1.mlp.experts.1.down_proj", 256, 128, 6.0),
     ] {
         parts.push(Part {
             name: format!("{key}.weight"),
@@ -65,20 +69,27 @@ fn toy_model() -> (PathBuf, Inventory) {
         units: vec![Unit::Routed {
             name: "model.layers.1.mlp.experts".into(),
             input: "model.layers.1.mlp.input".into(),
-            experts: vec![[
-                linear("model.layers.1.mlp.experts.0.gate_proj", 128, 256),
-                linear("model.layers.1.mlp.experts.0.up_proj", 128, 256),
-                linear("model.layers.1.mlp.experts.0.down_proj", 256, 128),
-            ]],
+            experts: vec![
+                [
+                    linear("model.layers.1.mlp.experts.0.gate_proj", 128, 256),
+                    linear("model.layers.1.mlp.experts.0.up_proj", 128, 256),
+                    linear("model.layers.1.mlp.experts.0.down_proj", 256, 128),
+                ],
+                [
+                    linear("model.layers.1.mlp.experts.1.gate_proj", 128, 256),
+                    linear("model.layers.1.mlp.experts.1.up_proj", 128, 256),
+                    linear("model.layers.1.mlp.experts.1.down_proj", 256, 128),
+                ],
+            ],
         }],
         sources: BTreeMap::new(),
         padded: BTreeMap::new(),
         block_scaled: BTreeMap::new(),
         stored: vec![],
         unassigned: vec![],
-        tensors: 3,
+        tensors: 6,
         source_bytes: 0,
-        quantized_params: 3 * 128 * 256,
+        quantized_params: 6 * 128 * 256,
     };
     (model, inv)
 }
@@ -91,9 +102,9 @@ fn diag(k: usize, scale: f32) -> Vec<f32> {
     h
 }
 
-/// The MiniCPM5 capture naming contract: a layer-wide pre-router `.input`, one per-expert `.input`, and one
-/// per-expert activation `.mid`. Both expert statistics are thin (20 rows below their 128/256 row floors).
-fn toy_capture(root: &Path) -> PathBuf {
+/// The MiniCPM5 capture naming contract: warm expert 0 (300 rows) and cold expert 1 down_proj (20 rows, warm 128-row
+/// input). Pooled down rows = 320 >= 256 floor, so upstream `--cold pooled` pools expert 1's down_proj only.
+fn toy_capture(root: &Path, expert1_input_rows: u64, expert0_mid_rows: u64) -> PathBuf {
     let cap = root.join("capture");
     let m2 = cap.join("m2");
     std::fs::create_dir_all(&m2).unwrap();
@@ -101,6 +112,8 @@ fn toy_capture(root: &Path) -> PathBuf {
         Part::f32("model.layers.1.mlp.input".into(), vec![128, 128], &diag(128, 10.0)),
         Part::f32("model.layers.1.mlp.experts.0.input".into(), vec![128, 128], &diag(128, 2.0)),
         Part::f32("model.layers.1.mlp.experts.0.mid".into(), vec![256, 256], &diag(256, 3.0)),
+        Part::f32("model.layers.1.mlp.experts.1.input".into(), vec![128, 128], &diag(128, 2.0)),
+        Part::f32("model.layers.1.mlp.experts.1.mid".into(), vec![256, 256], &diag(256, 4.0)),
     ];
     write_safetensors(&m2.join("hessians.safetensors"), &parts, None).unwrap();
     let doc = json!({
@@ -109,14 +122,18 @@ fn toy_capture(root: &Path) -> PathBuf {
         "route": "generic",
         "qmaps": {
             "model.layers.1.mlp.input": {"count": 1024, "dropped": 0, "k": 128},
-            "model.layers.1.mlp.experts.0.input": {"count": 20, "dropped": 0, "k": 128},
-            "model.layers.1.mlp.experts.0.mid": {"count": 20, "dropped": 0, "k": 256}
+            "model.layers.1.mlp.experts.0.input": {"count": 300, "dropped": 0, "k": 128},
+            "model.layers.1.mlp.experts.0.mid": {"count": expert0_mid_rows, "dropped": 0, "k": 256},
+            "model.layers.1.mlp.experts.1.input": {"count": expert1_input_rows, "dropped": 0, "k": 128},
+            "model.layers.1.mlp.experts.1.mid": {"count": 20, "dropped": 0, "k": 256}
         },
-        "routing_counts": [20],
+        "routing_counts": [300, 20],
         "readers": {
             "model.layers.1.mlp.input": [],
             "model.layers.1.mlp.experts.0.input": ["model.layers.1.mlp.experts.0.gate_proj", "model.layers.1.mlp.experts.0.up_proj"],
-            "model.layers.1.mlp.experts.0.mid": ["model.layers.1.mlp.experts.0.down_proj"]
+            "model.layers.1.mlp.experts.0.mid": ["model.layers.1.mlp.experts.0.down_proj"],
+            "model.layers.1.mlp.experts.1.input": ["model.layers.1.mlp.experts.1.gate_proj", "model.layers.1.mlp.experts.1.up_proj"],
+            "model.layers.1.mlp.experts.1.mid": ["model.layers.1.mlp.experts.1.down_proj"]
         }
     });
     std::fs::write(m2.join("capture.json"), doc.to_string()).unwrap();
@@ -168,69 +185,44 @@ fn settings() -> Settings {
 }
 
 #[test]
-fn cold_gate_up_and_down_statistics_shrink_to_their_minicpm5_priors() {
+fn cold_pooled_keeps_upstream_rules_and_encoder_tuning_stays_out_of_settings_json() {
     let (model, inv) = toy_model();
     let root = model.parent().unwrap();
-    let cap = toy_capture(root);
+    let cap = toy_capture(root, 128, 300);
     let out = root.join("out");
     let src = Source::open(&model).unwrap();
     let alloc = Allocation::uniform(&inv, &gb_quant::alloc::parse_widths("expert=3").unwrap()).unwrap();
     let s = settings();
     let plan = gb_quant::encode_model::plan(&src, &inv, "sha256:test-inventory", &alloc, Some(&cap), &s).unwrap();
 
-    let gate = plan.tasks.iter().find(|t| t.key.ends_with("gate_proj")).unwrap();
-    let input_alpha = (128.0 - 20.0) / 1024.0;
-    assert_eq!(
-        gate.stat,
-        StatRef::Shrunk {
-            module: 2,
-            qmap: "model.layers.1.mlp.experts.0.input".into(),
-            rows: 20,
-            prior_kind: "layer_input".into(),
-            prior_qmaps: vec!["model.layers.1.mlp.input".into()],
-            prior_rows: 1024,
-            alpha: input_alpha,
-            floor: 128,
-        }
-    );
-    let down = plan.tasks.iter().find(|t| t.key.ends_with("down_proj")).unwrap();
-    let mid_alpha = (256.0 - 20.0) / 20.0;
+    let down = plan.tasks.iter().find(|t| t.key.ends_with("experts.1.down_proj")).unwrap();
     assert_eq!(
         down.stat,
-        StatRef::Shrunk {
+        StatRef::Pooled {
             module: 2,
-            qmap: "model.layers.1.mlp.experts.0.mid".into(),
-            rows: 20,
-            prior_kind: "pooled_mid".into(),
-            prior_qmaps: vec!["model.layers.1.mlp.experts.0.mid".into()],
-            prior_rows: 20,
-            alpha: mid_alpha,
-            floor: 256,
+            qmaps: vec!["model.layers.1.mlp.experts.0.mid".into(), "model.layers.1.mlp.experts.1.mid".into()],
+            rows: 320,
         }
     );
 
     let mut enc = HostEncoder { prepared: BTreeMap::new(), sigma_reg: 0.0, refit_guard: false };
     let summary = gb_quant::encode_model::run(&src, &plan, Some(&cap), &out, &s, &mut enc).unwrap();
-    assert_eq!(summary.encoded, 3);
+    assert_eq!(summary.encoded, 6);
 
-    let input = enc.prepared.get("shrunk:model.layers.1.mlp.experts.0.input").expect("gate/up statistic");
-    assert_eq!(input.0, 128, "the shrunk input statistic is treated as floor rows");
-    let input_diag = input.1[0];
-    assert!((input_diag - (2.0 + input_alpha as f32 * 10.0)).abs() < 1e-6, "input diagonal {}", input_diag);
-    let mid = enc.prepared.get("shrunk:model.layers.1.mlp.experts.0.mid").expect("down statistic");
-    assert_eq!(mid.0, 256, "the shrunk activation statistic is treated as floor rows");
-    let mid_diag = mid.1[0];
-    assert!((mid_diag - (3.0 + mid_alpha as f32 * 3.0)).abs() < 1e-5, "mid diagonal {}", mid_diag);
+    let mid = enc.prepared.get("pooled:model.layers.1.mlp.experts.0.mid").expect("pooled down statistic");
+    assert_eq!(mid.0, 320);
+    assert!((mid.1[0] - 7.0).abs() < 1e-6, "pooled diagonal {}", mid.1[0]);
 
     let rec: Value = serde_json::from_str(&std::fs::read_to_string(part_paths(&out, &down.key).1).unwrap()).unwrap();
-    assert_eq!(rec["statistic"]["kind"], "shrunk");
-    assert_eq!(rec["statistic"]["alpha"], json!(mid_alpha));
-    assert_eq!(rec["statistic"]["effective_rows"], 256);
+    assert_eq!(rec["statistic"]["kind"], "pooled");
     assert_eq!(rec["encoder"]["sigma_reg"], 0.125);
     assert_eq!(rec["encoder"]["refit_guard"], true);
+
+    // Manifest `settings` keeps the three legacy keys so pre-existing encode folders remain resumable.
     let manifest: Value = serde_json::from_str(&std::fs::read_to_string(out.join("encode.json")).unwrap()).unwrap();
-    assert_eq!(manifest["settings"]["sigma_reg"], 0.125);
-    assert_eq!(manifest["settings"]["refit_guard"], true);
+    assert_eq!(manifest["settings"], json!({"floor": "input width", "cold": "pooled", "missing_statistic": "refuse"}));
+    assert_eq!(manifest["encoder"]["sigma_reg"], 0.125);
+    assert_eq!(manifest["encoder"]["refit_guard"], true);
 
     // The encoder settings are inside the part fingerprint: a different sigma or guard is not interchangeable work.
     let fp = gb_quant::encode_model::Plan::fingerprint(down, &enc.describe());
@@ -239,6 +231,19 @@ fn cold_gate_up_and_down_statistics_shrink_to_their_minicpm5_priors() {
     assert_ne!(fp, gb_quant::encode_model::Plan::fingerprint(down, &other.describe()));
     other.configure(&Settings { refit_guard: false, ..settings() });
     assert_ne!(fp, gb_quant::encode_model::Plan::fingerprint(down, &other.describe()));
+
+    // Upstream `--cold pooled` refuses cold gate/up projections and refuses pooled down rows below the floor.
+    let cap_cold_input = toy_capture(root, 20, 300);
+    let err = gb_quant::encode_model::plan(&src, &inv, "sha256:test-inventory", &alloc, Some(&cap_cold_input), &s)
+        .err()
+        .expect("cold gate/up under pooled must be refused");
+    assert!(err.contains("experts.1.gate_proj: cold"), "{err}");
+
+    let cap_under_floor = toy_capture(root, 128, 100);
+    let err = gb_quant::encode_model::plan(&src, &inv, "sha256:test-inventory", &alloc, Some(&cap_under_floor), &s)
+        .err()
+        .expect("pooled down below floor must be refused");
+    assert!(err.contains("experts.1.down_proj: cold (120 pooled rows, floor 256)"), "{err}");
 
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -249,7 +254,7 @@ fn the_minicpm5_sage_stats_adapter_reads_expert_qmaps_cold_priors_and_the_head_m
         "model_type": "minicpm5_moe",
         "num_hidden_layers": 1,
         "first_k_dense_replace": 0,
-        "n_routed_experts": 1,
+        "n_routed_experts": 2,
         "num_experts_per_tok": 1,
         "hidden_size": 128,
         "intermediate_size": 128,
@@ -260,11 +265,11 @@ fn the_minicpm5_sage_stats_adapter_reads_expert_qmaps_cold_priors_and_the_head_m
     });
     let fam = adapter_for(&cfg).unwrap();
     assert_eq!(fam.family(), "minicpm5_moe");
-    assert_eq!(fam.schedule().experts, 1);
+    assert_eq!(fam.schedule().experts, 2);
     let needs = fam.stat_needs(&RecipeNeeds::default());
-    assert_eq!(needs.len(), 2, "one expert input and one expert activation statistic");
+    assert_eq!(needs.len(), 4, "two experts x (input + mid)");
     assert!(needs.iter().any(|n| n.statistic == "model.layers.0.mlp.experts.0.input" && n.k == 128));
-    assert!(needs.iter().any(|n| n.statistic == "model.layers.0.mlp.experts.0.mid" && n.k == 256));
+    assert!(needs.iter().any(|n| n.statistic == "model.layers.0.mlp.experts.1.mid" && n.k == 256));
 
     let root = tmp("stats");
     let cap = root.join("capture");
@@ -278,6 +283,8 @@ fn the_minicpm5_sage_stats_adapter_reads_expert_qmaps_cold_priors_and_the_head_m
             Part::f32("model.layers.0.mlp.input".into(), vec![128, 128], &diag(128, 1.0)),
             Part::f32("model.layers.0.mlp.experts.0.input".into(), vec![128, 128], &diag(128, 1.0)),
             Part::f32("model.layers.0.mlp.experts.0.mid".into(), vec![256, 256], &diag(256, 1.0)),
+            Part::f32("model.layers.0.mlp.experts.1.input".into(), vec![128, 128], &diag(128, 1.0)),
+            Part::f32("model.layers.0.mlp.experts.1.mid".into(), vec![256, 256], &diag(256, 1.0)),
         ],
         None,
     )
@@ -288,10 +295,12 @@ fn the_minicpm5_sage_stats_adapter_reads_expert_qmaps_cold_priors_and_the_head_m
             "module": 1,
             "qmaps": {
                 "model.layers.0.mlp.input": {"count": 1024, "dropped": 0, "k": 128},
-                "model.layers.0.mlp.experts.0.input": {"count": 20, "dropped": 0, "k": 128},
-                "model.layers.0.mlp.experts.0.mid": {"count": 20, "dropped": 0, "k": 256}
+                "model.layers.0.mlp.experts.0.input": {"count": 300, "dropped": 0, "k": 128},
+                "model.layers.0.mlp.experts.0.mid": {"count": 300, "dropped": 0, "k": 256},
+                "model.layers.0.mlp.experts.1.input": {"count": 128, "dropped": 0, "k": 128},
+                "model.layers.0.mlp.experts.1.mid": {"count": 20, "dropped": 0, "k": 256}
             },
-            "routing_counts": [20],
+            "routing_counts": [300, 20],
             "readers": {}
         })
         .to_string(),
@@ -316,12 +325,12 @@ fn the_minicpm5_sage_stats_adapter_reads_expert_qmaps_cold_priors_and_the_head_m
     assert!(caps.contains_key(&0));
     assert!(caps[&1].stats.contains_key("head.hidden"), "the module-numbered head capture was skipped");
 
-    let inv = stat_inventory(needs.clone(), &caps, 128, ColdPolicy::Pooled, None);
+    let inv = stat_inventory(needs.clone(), &caps, 256, ColdPolicy::Pooled, None);
     assert!(inv.missing.is_empty(), "missing: {:?}", inv.missing.iter().map(|m| m.why.clone()).collect::<Vec<_>>());
-    assert_eq!(inv.pooled.get(&0).cloned().unwrap_or_default(), vec![0]);
-    let refused = stat_inventory(needs, &caps, 128, ColdPolicy::Refuse, None);
-    assert_eq!(refused.missing.len(), 2, "both thin input and activation statistics are cold under refuse");
-    assert!(refused.missing.iter().all(|m| m.why.contains("--cold pooled")));
+    assert_eq!(inv.pooled.get(&0).cloned().unwrap_or_default(), vec![1]);
+    let refused = stat_inventory(needs, &caps, 256, ColdPolicy::Refuse, None);
+    assert_eq!(refused.missing.len(), 1, "expert 1's thin activation statistic is cold under refuse");
+    assert!(refused.missing[0].why.contains("--cold pooled"));
 
     std::fs::remove_dir_all(root).unwrap();
 }

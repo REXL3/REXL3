@@ -4,7 +4,7 @@ This repository (`REXL3/REXL3`) is the **production** side of REXL3, published u
 Its content is sealed, data-only runtime trees under `runtimes/`, the policy that decides which trees
 are accepted, the small stdlib-Python tools that verify and promote them, and the AGPL-3.0 corresponding
 source of the engine release (`crates/`, `third_party/`, `testdata/`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/`, `SOURCE_BUILD.md` and `SOURCE_IDENTITY.json`), a snapshot of one commit of the dev repository
-that changes only by a maintainer sync from dev, at every release and after each batch of engine merges in between. The engine,
+that changes only by a maintainer sync from dev, at every release and after each batch of engine merges in between (until section 11 is in force; engine changes then merge here directly). The engine,
 the runtime template, model profiles and every qualification gate live in the dev repository, `REXL3/REXL3-dev`, which is
 private. **Outside contributors open pull requests here, including for engine code;** section 10 says how each kind of change
 is checked and where it lands.
@@ -20,7 +20,7 @@ section 7.
 | 1 | Never push to `main`: not directly, not by merge, not by force-push. Every change lands through a pull request. |
 | 2 | One purpose per PR. If you cannot state it in one sentence without "and", split the PR. |
 | 3 | Every PR title is `TYPE: Past-tense summary` (section 5). |
-| 4 | Every PR into `main` needs an approving review from the **other** maintainer, given personally after their own review (section 4). There is no single-maintainer self-merge exception. |
+| 4 | Every PR into `main` needs an approving review from the **other** maintainer, given personally after their own review (section 4). There is no single-maintainer self-merge exception. Section 11.4 changes this for `engine/<topic>` pull requests once it is in force. |
 | 5 | **Never hand-edit `runtimes/<family>/<model>/v<N>/`.** A sealed tree changes only by a new promoted version, never in place. |
 | 6 | Models enter production only through the dev repository's approval and `tools/promote_runtime.py`. An agent prepares a model branch, registry entry or promotion only on an explicit, quoted maintainer instruction (section 7). |
 | 7 | Never weaken a test, a gate or the verifier in the same PR as the change it gates. That goes in its own TEST PR. |
@@ -162,6 +162,8 @@ model lock of one pack stand for the other.
   brought in).
 
 ## 4. Review and merge
+
+Once section 11 is in force, `engine/<topic>` pull requests follow section 11.4 instead of the first three points.
 
 - Every PR into prod main needs an approving review from the OTHER maintainer (code owner; CODEOWNERS
   `* @am423 @vcruz305`), given by that human personally after their own review. No agent approvals in
@@ -473,6 +475,8 @@ branch, review and check rules above.
 6. **Never edit a sealed tree** (`runtimes/*/*/v*/`) **or the engine source snapshot** (`crates/`, `third_party/`, `testdata/`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/`, `SOURCE_BUILD.md` and `SOURCE_IDENTITY.json`). A sealed tree is data with a hash-pinned
    inventory; a pack changes only through a new sealed version from the dev repository. The snapshot is bound
    file by file by `SOURCE_IDENTITY.json`; it is replaced by a sync from dev, never edited by hand.
+   Once section 11 is in force, an `engine/<topic>` pull request may change the engine source, and merges only
+   with its tested record; you never write `updates/main.json` by hand.
 7. **Never weaken the verifier, a check, a test or a workflow safety rule**, and never in the same PR
    as the change it guards. Workflows read code and policy from the protected base revision and never
    execute pull-request code; keep it that way.
@@ -541,6 +545,9 @@ branch, review and check rules above.
 Everyone who is not a maintainer follows this section. Agents working for an outside contributor follow it too.
 
 ### 10.1 Where each kind of change goes
+
+Once section 11 is in force, engine source is merged here as your own pull request (section 11.4) and is no longer
+imported and closed.
 
 | Change | Open | What happens after review |
 |---|---|---|
@@ -620,3 +627,85 @@ Shared engine changes are their own pull request, separate from family work.
   it can be reopened at any time. Waiting on a maintainer never makes it stale.
 - Triage automation labels, de-duplicates and summarises. It never runs submitted code, never approves or merges, and
   never closes anything on its own judgement; only the stale rule above closes automatically.
+
+## 11. Updates between releases
+
+**In force from the first tested build: when `updates/main.json` is on `main`.** Until then this section is notice of
+what comes, and every rule above applies as it is written. From then on, where this section says something different
+about engine code, a new model or a fix, this section applies.
+
+A fix or a new model reaches users when it merges, not when a release is cut. A release is a named copy of a `main`
+that was already tested.
+
+### 11.1 How a change reaches users
+
+1. The change is a pull request here, with its engine code.
+2. The maintainers test that exact code, merged onto the `main` of the day, on GB10 machines.
+3. A maintainer adds one commit to the pull request: the record `updates/main.json`. It names the engine code that was
+   tested, the test receipts, and the build that came out of them. The build itself is in the project's public package
+   registry (`ghcr.io/rexl3/updates`).
+4. `tested-engine` compares the engine code of the merge with the record. Any difference fails it: a change after the
+   tests, or another engine change that reached `main` first, means testing again.
+5. After the merge, `rexl3-update.sh install main` installs that build. `rexl3-update.sh check` shows what is new, and
+   `install latest` or `install v<X.Y.Z>` stays on releases. A build holds every model; users pick a version, never a
+   model. The updater never stops a running server.
+
+The record is written by the maintainers only. A pull request from outside that adds or edits anything under
+`updates/` itself is refused.
+
+### 11.2 What is tested
+
+| What changed | Tests on a GB10 before the merge |
+|---|---|
+| Docs, tools | None |
+| Server only | The gate without its two long-context stages, on one model |
+| One model's own code | The full gate on that model |
+| Code some models share | The full gate on those models, a short check on every other model that can reach it |
+| Code every model uses | The full gate on four representative models, a short check on the rest |
+| A new model or a new pack | The full gate and the quality suite |
+
+The full gate is the GB10 gate with exact output and the prefix cache checked at the profile's whole window. The short
+check starts the model and checks prefill. The quality suite of a fix may finish after the merge; it finishes before
+the next release. For a new model or pack it finishes before the merge.
+
+Pull requests that build on each other are tested once, on the last of them, when they touch the same model.
+
+### 11.3 New models
+
+A new model is a pull request here from the start, open for anyone to try. Its description carries this notice until
+the model is validated:
+
+> This PR is experimental and may encounter bugs and or issues as it has not gone through our full validation suite.
+
+To try it, build it yourself (`SOURCE_BUILD.md`):
+
+```bash
+git fetch origin pull/<number>/head && git checkout FETCH_HEAD
+cargo build --release --locked -p gb-server --bin rexl3-serve
+```
+
+It merges only when it is fully validated. Until then it is in no build and no release, and `main` never waits for it.
+Its sealed runtime tree joins `runtimes/` with the next release; until then users get it from the build.
+
+### 11.4 Who merges
+
+- Either maintainer merges an `engine/<topic>` pull request, their own included, once every required check passes. The
+  other one reads it afterwards. A concern found then is fixed forward.
+- An outside contributor's engine pull request is merged here, as theirs, once a maintainer has approved its exact head
+  and added the record. It is no longer closed as imported.
+- `release/v<X.Y.Z>` and `model/<model>` pull requests keep section 4: the other maintainer's approval of the exact
+  head, and `local-validation`.
+- "Maintainer" means the person. The agent rules in section 7 do not change: no agent approves or merges.
+
+### 11.5 Releases
+
+- A release takes `main` as it stands. What is unfinished is in a pull request, not on `main`, so nothing waits for it.
+- A model whose results still stand is not tested or sealed again. Owed checks (section 11.2) finish first.
+- The notes come from the fragments of what merged. One pull request, reviewed under section 4, then the cut
+  (`docs/RELEASING.md`).
+- A release or a build is never pulled. A problem is fixed with the next one.
+
+### 11.6 Security fixes
+
+A security fix stays private until its pull request opens and merges, together, with its tested build ready
+(`SECURITY.md`).

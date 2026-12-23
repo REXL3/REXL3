@@ -19,6 +19,9 @@ attestations" below).
 
 ## Grouped releases
 
+Once `CONTRIBUTING.md` section 11 is in force, a release takes `main` as it stands and does not test again what its
+recorded results still cover. The ceremony below does not change.
+
 A release is cut from an explicitly agreed group of models listed in the release manifest
 (`releases/v<X.Y.Z>/manifest.json`). v0.1.0's current manifest holds the five already-sealed
 models: Qwen3.8-27B, Qwen3.8-Flash-Next, GLM-5.3-Flash, Nemotron-3.5-Super-VL and

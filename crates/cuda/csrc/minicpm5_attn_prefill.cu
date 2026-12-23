@@ -1,9 +1,9 @@
 // MiniCPM5-15B-A2.5B fast dense causal GQA prefill attention: 32 bf16 query heads of 128 over 2 bf16 KV heads,
 // scale 128^-0.5, 256-token paged KV behind a block table.
 //
-// This is the deep-position companion of the scalar kernel in minicpm5_attn.cu.  One CTA serves up to eight rows of one
-// slot, one KV head and one absolute 8,192-key split.  Its eight warps own one row each and all sixteen query heads of
-// the KV head, so every K/V tile is loaded once and used by 16 heads x 8 rows.  Inside a split the 64-key tiles advance
+// This is the deep-position companion of the scalar kernel in minicpm5_attn.cu.  One CTA serves up to twelve rows of one
+// slot, one KV head and one absolute 32,768-key split.  Its twelve warps own one row each and all sixteen query heads of
+// the KV head, so every K/V tile is loaded once and used by 16 heads x 12 rows.  Inside a split the 64-key tiles advance
 // in ascending absolute key order through an online softmax in the exp2 domain.  S = Q K^T and O += P V are bf16
 // tensor-core m16n8k16 operations with fp32 accumulators; P is rounded to bf16 once per tile, the same rounding point
 // the scalar arithmetic and the oracle use.  Splits are merged left to right in a second kernel.

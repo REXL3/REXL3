@@ -153,7 +153,7 @@ pub fn engine_from(loaded: LoadedModel, o: &ServeOptions) -> Result<Engine<MiniC
         let b = rig.bytes();
         if b.pool != want_pool {
             return Err(ModelError::Config(format!(
-                "MiniCPM5-MoE plan and allocation disagree: the draft's pool holds {} B, the plan prices {want_pool} B ({} pages and                  {} overflow pages)",
+                "MiniCPM5-MoE plan and allocation disagree: the draft's pool holds {} B, the plan prices {want_pool} B ({} pages and {} overflow pages)",
                 b.pool, plan.kv_pages, plan.slots
             )));
         }
@@ -223,7 +223,7 @@ pub fn engine_from(loaded: LoadedModel, o: &ServeOptions) -> Result<Engine<MiniC
         Box::new(|| Box::new(NoDrafts) as Box<dyn Drafter>)
     };
     let max_drafts = if native { super::dspark::BLOCK } else { MAX_DRAFTS };
-    let max_rows = o.window_rows.min(WINDOW_ROWS).max(1);
+    let max_rows = o.window_rows.clamp(1, WINDOW_ROWS);
     let engine =
         gb_engine::EngineBuilder::new(backend, pools, EngineConfig { max_rows, max_drafts, cost, drafting }, make).build();
     let engine = engine.with_prefix_cache(crate::serve::interactive_prefix_config_from_env()?);

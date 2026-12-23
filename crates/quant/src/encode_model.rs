@@ -461,7 +461,9 @@ pub fn plan(
                         None
                     };
                     match prior {
-                        Some((prior_kind, prior_qmaps, prior_rows)) if !prior_qmaps.is_empty() && prior_rows > 0 => {
+                        Some((prior_kind, prior_qmaps, prior_rows))
+                            if floor > rows && !prior_qmaps.is_empty() && prior_rows > 0 =>
+                        {
                             let pseudo = floor - rows;
                             let alpha = pseudo as f64 / prior_rows as f64;
                             StatRef::Shrunk {

@@ -370,6 +370,26 @@ fn internal(message: &str) -> ApiError {
     ApiError::status(500, "server_error", message)
 }
 
+/// Accurate-mode prefill tokens: one full prompt (`shared_prefix` plus that question's tail) per question.
+/// `None` if a prompt length or the running total overflows `usize`.
+fn accurate_mode_token_total(shared_len: usize, tail_lens: impl IntoIterator<Item = usize>) -> Option<usize> {
+    let mut total = 0usize;
+    for tail_len in tail_lens {
+        total = total.checked_add(shared_len.checked_add(tail_len)?)?;
+    }
+    Some(total)
+}
+
+fn accurate_mode_over_limit(total: usize, n_questions: usize, max_tokens: usize) -> ApiError {
+    ApiError {
+        code: Some(crate::api::CONTEXT_LENGTH_EXCEEDED),
+        param: Some("questions".into()),
+        ..bad(format!(
+            "accurate mode reads {total} tokens across {n_questions} questions, over the request limit of {max_tokens}; input is not truncated"
+        ))
+    }
+}
+
 pub fn prepare_nemotron(
     body: &Value,
     protocol: &NemotronDecisionProtocol,
@@ -433,7 +453,14 @@ impl PreparedNemotronRequest {
             DecisionLayout::StateSeesOwnQuestion => {
                 // Accurate mode re-prefills the shared state once per question. Cap the request's total
                 // prefill tokens at the same per-read limit, so one request cannot do `max_questions`
-                // full-window prefills.
+                // full-window prefills. Sum the lengths first so an oversized request is refused before
+                // those copies are allocated; overflow is treated as oversized.
+                let Some(total) = accurate_mode_token_total(shared, self.questions.iter().map(|q| q.tail.len())) else {
+                    return Err(accurate_mode_over_limit(usize::MAX, self.questions.len(), max_tokens));
+                };
+                if total > max_tokens {
+                    return Err(accurate_mode_over_limit(total, self.questions.len(), max_tokens));
+                }
                 let jobs: Vec<NemotronScoreJob> = self
                     .questions
                     .iter()
@@ -444,17 +471,6 @@ impl PreparedNemotronRequest {
                         NemotronScoreJob { question_indices: vec![i], prompt, decision }
                     })
                     .collect();
-                let total: usize = jobs.iter().map(|j| j.prompt.len()).sum();
-                if total > max_tokens {
-                    return Err(ApiError {
-                        code: Some(crate::api::CONTEXT_LENGTH_EXCEEDED),
-                        param: Some("questions".into()),
-                        ..bad(format!(
-                            "accurate mode reads {total} tokens across {} questions, over the request limit of {max_tokens}; input is not truncated",
-                            jobs.len()
-                        ))
-                    });
-                }
                 Ok(jobs)
             }
             DecisionLayout::StateSeesNoQuestions => {
@@ -1045,5 +1061,64 @@ pub mod tests {
         let mut nan = rows.clone();
         nan[0][0][10] = f32::NAN;
         assert_eq!(build_response("m", &p, &r, &jobs, &nan, 9).unwrap_err().status, 500);
+    }
+
+    #[test]
+    fn accurate_mode_refuses_an_oversized_total_before_building_prompts() {
+        let p = protocol();
+        let accurate = prepare_nemotron(&body(), &p, &TestTok, 4096, BIG).unwrap();
+        let total: usize = accurate.questions.iter().map(|q| accurate.shared_prefix.len() + q.tail.len()).sum();
+        assert!(total > 0);
+        // exactly at the request limit still builds one read a question
+        let jobs = accurate.jobs(total, 1024).unwrap();
+        assert_eq!(jobs.len(), accurate.questions.len());
+        assert_eq!(jobs.iter().map(|j| j.prompt.len()).sum::<usize>(), total);
+
+        let e = accurate.jobs(total - 1, 1024).unwrap_err();
+        assert_eq!(
+            (e.status, e.kind, e.code, e.param.as_deref()),
+            (400, "invalid_request_error", Some("context_length_exceeded"), Some("questions"))
+        );
+        assert_eq!(
+            e.message,
+            format!(
+                "accurate mode reads {total} tokens across {} questions, over the request limit of {}; input is not truncated",
+                accurate.questions.len(),
+                total - 1
+            )
+        );
+    }
+
+    #[test]
+    fn accurate_mode_treats_an_overflowing_token_total_as_oversized() {
+        // a prompt length or the running total that cannot fit in `usize` is refused as oversized, without
+        // needing vectors whose lengths would overflow
+        assert_eq!(accurate_mode_token_total(1, [usize::MAX]), None);
+        assert_eq!(accurate_mode_token_total(usize::MAX, [1]), None);
+        assert_eq!(accurate_mode_token_total(usize::MAX, [0, 1]), None);
+        assert_eq!(accurate_mode_token_total(2, [3, 4]), Some(2 + 3 + 2 + 4));
+
+        let p = protocol();
+        let accurate = prepare_nemotron(&body(), &p, &TestTok, 4096, BIG).unwrap();
+        let max_tokens = 8;
+        let e = accurate_mode_over_limit(usize::MAX, accurate.questions.len(), max_tokens);
+        assert_eq!(
+            (e.status, e.kind, e.code, e.param.as_deref()),
+            (400, "invalid_request_error", Some("context_length_exceeded"), Some("questions"))
+        );
+        assert_eq!(
+            e.message,
+            format!(
+                "accurate mode reads {} tokens across {} questions, over the request limit of {max_tokens}; input is not truncated",
+                usize::MAX,
+                accurate.questions.len()
+            )
+        );
+        // the live path still refuses a request whose real total is over a tiny limit, with that same error shape
+        let live = accurate.jobs(max_tokens, 1024).unwrap_err();
+        let total: usize = accurate.questions.iter().map(|q| accurate.shared_prefix.len() + q.tail.len()).sum();
+        assert!(total > max_tokens);
+        assert_eq!(live.message, accurate_mode_over_limit(total, accurate.questions.len(), max_tokens).message);
+        assert_eq!((live.status, live.code, live.param.as_deref()), (e.status, e.code, e.param.as_deref()));
     }
 }

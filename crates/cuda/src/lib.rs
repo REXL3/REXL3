@@ -49,6 +49,9 @@ impl Stubbed for i64 {
 pub mod arena;
 pub mod attention;
 pub mod bf16_linear;
+pub mod decision_attn;
+pub mod decision_glue;
+pub mod decision_rope;
 pub mod dflash2;
 pub mod dsa;
 pub mod dspark;

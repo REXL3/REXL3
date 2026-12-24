@@ -14,6 +14,7 @@ pub mod lfm3;
 pub mod mimo;
 pub mod minicpmv4_7;
 pub mod nemochonk;
+pub mod nemotron_decision;
 pub mod nemotron_h_omni;
 pub mod qwen;
 pub mod qwen4_moe;
@@ -25,6 +26,7 @@ pub static FAMILIES: &[&'static dyn ModelFamily] = &[
     &glm::GlmFamily,
     &qwen_flash_next::FlashNextFamily,
     &mimo::MiMoFamily,
+    &nemotron_decision::NemotronDecisionFamily,
     &nemotron_h_omni::NemotronOmniFamily,
     &minicpmv4_7::MiniCpmFamily,
     &deepseek_v41::DeepseekV41Family,

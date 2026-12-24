@@ -174,13 +174,14 @@ fn nemochonk_probe_dir() -> PathBuf {
 #[test]
 fn every_shipped_family_names_a_registered_chat_format() {
     let registry = Registry::global();
-    assert_eq!(registry.families().len(), 12, "a new family needs a config fixture dir listed in this test");
+    assert_eq!(registry.families().len(), 13, "a new family needs a config fixture dir listed in this test");
     let formats = FormatRegistry::builtin();
     for dir in [
         "qwen38",
         "glm53",
         "qwen_flash_next",
         "mimo",
+        "nemotron_decision",
         "nemotron_omni",
         "minicpmv4_7",
         "deepseek_v41",

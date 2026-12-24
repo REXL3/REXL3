@@ -326,6 +326,7 @@ fn the_shipping_registry_lists_every_family_and_a_test_family_registers_alone() 
             "glm5_next",
             "mimo",
             "nemotron_omni",
+            "nemotron_decision",
             "minicpmv",
             "deepseek_v41",
             "bailing_moe_v3",

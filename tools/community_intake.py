@@ -28,6 +28,11 @@ FAILs, 1 on any FAIL, 2 on a usage error. `--labels-out FILE` writes the labels,
 imported into the development repository and never merged here (CONTRIBUTING.md section 10.1), so an outside pull
 request that touches an engine path FAILs it by design. Maintainers' pull requests (the engine source updates) and
 outside pull requests without engine paths PASS. It enforces only once the `main-guard` ruleset requires it.
+
+Tested updates: once `updates/main.json` is on the base, an outside engine pull request may merge here after a maintainer
+added the record of its tested build. It PASSes only when it changes that record AND a maintainer's latest review
+approves the exact head. Without that approval a record proves nothing, because anyone can write one in a fork.
+The approval does not start this check again: re-run it after approving.
 """
 import argparse
 import json
@@ -49,7 +54,8 @@ TRUSTED_ASSOCIATIONS = {'COLLABORATOR', 'MEMBER', 'OWNER'}  # GitHub author_asso
 TEMPLATE_HEADINGS = ('## Purpose', '## What and why', '## Contributor attestations', '## How it was checked')
 ENGINE_PREFIXES = ('crates/', 'testdata/', 'third_party/', '.cargo/')
 ENGINE_FILES = {'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'rustfmt.toml'}
-CLOSED_PREFIXES = ('.github/', 'runtimes/templates/', 'releases/')
+RECORD = 'updates/main.json'  # the record of a tested build; the maintainers write it (tools/check_update.py)
+CLOSED_PREFIXES = ('.github/', 'runtimes/templates/', 'releases/', 'updates/')
 CLOSED_FILES = {'SOURCE_IDENTITY.json', '.rexl3_commit', 'SOURCE_BUILD.md', 'CHANGELOG.md', 'LICENSE', 'NOTICE',
                 'CODEOWNERS'}
 SEALED_RE = re.compile(r'^runtimes/[^/]+/[^/]+/(?:v[1-9][0-9]*/|MODEL\.json$|LATEST$)')
@@ -144,6 +150,20 @@ def parse_receipts(body):
     return blocks
 
 
+def tested_update(pr, paths, maintainers):
+    """Whether a maintainer vouched for this exact head and the record of a tested build in it."""
+    if not pr.get('updates_on') or RECORD not in paths:
+        return False
+    latest = {}  # reviews come oldest first; a comment does not replace an approval
+    for review in pr.get('reviews') or []:
+        login = str((review.get('user') or {}).get('login') or '').lower()
+        if review.get('state') in ('APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'):
+            latest[login] = review
+    held = any(r['state'] == 'CHANGES_REQUESTED' for login, r in latest.items() if login in maintainers)
+    return not held and any(r['state'] == 'APPROVED' and r.get('commit_id') == pr.get('head_sha')
+                            for login, r in latest.items() if login in maintainers)
+
+
 def evaluate(pr, files, maintainers):
     """Pure check. pr: dict with title, head_ref, head_sha, author, body and optionally changed_files, open_prs (the
     author's open pull requests in the repository, this one included) and association (GitHub's author_association).
@@ -210,11 +230,12 @@ def evaluate(pr, files, maintainers):
             '' if linked else f'{changes} changed lines in {len(files)} files: link the issue (`Issue: #N`)')
     else:
         out('PASS', 0, 'linked-issue', 'not required for this size')
-    closed = [p for p in every_path if is_closed(p)]
+    vouched = tested_update(pr, paths, maintainers)
+    closed = [p for p in every_path if is_closed(p) and not (vouched and p == RECORD)]
     out('FAIL' if closed else 'PASS', 0, 'closed-paths',
         'maintainer-only paths: ' + ', '.join(closed) if closed else '')
     engine = [p for p in every_path if is_engine(p)]
-    mixed = engine and len(engine) != len(every_path)
+    mixed = engine and len(engine) != len([p for p in every_path if not (vouched and p == RECORD)])
     out('FAIL' if mixed else 'PASS', 0, 'split',
         'engine source and other paths in one pull request: split them (CONTRIBUTING.md section 10.1)' if mixed else '')
     if build_inputs or proc_macro:
@@ -303,6 +324,8 @@ def import_only(pr, files, maintainers):
         return 'PASS', 'maintainer pull request'
     every_path = {f['filename'] for f in files} | {f['previous_filename'] for f in files if f.get('previous_filename')}
     engine = sorted(p for p in every_path if is_engine(p))
+    if engine and tested_update(pr, {f['filename'] for f in files}, maintainers):
+        return 'PASS', 'tested update: a maintainer added its record and approved this exact head'
     if engine:
         shown = ', '.join(engine[:10]) + (f' and {len(engine) - 10} more' if len(engine) > 10 else '')
         return 'FAIL', ('expected for engine source from outside: a maintainer imports it into the development '
@@ -315,6 +338,16 @@ def api_json(path, token):
     return json.loads(rules.api(path, token).decode('utf-8'))
 
 
+def fetch_reviews(repo, number, token):
+    reviews, page = [], 1
+    while True:
+        batch = api_json(f'/repos/{repo}/pulls/{number}/reviews?per_page=100&page={page}', token)
+        reviews.extend(batch)
+        if len(batch) < 100:
+            return reviews
+        page += 1
+
+
 def fetch(repo, number, token):
     meta = api_json(f'/repos/{repo}/pulls/{number}', token)
     files = rules.changed_files(repo, number, token)
@@ -323,7 +356,10 @@ def fetch(repo, number, token):
     open_prs = api_json(f'/search/issues?q={query}&per_page=1', token).get('total_count')
     pr = {'title': meta['title'], 'head_ref': meta['head']['ref'], 'head_sha': meta['head']['sha'],
           'author': author, 'body': meta.get('body') or '', 'changed_files': meta.get('changed_files'),
-          'open_prs': open_prs if isinstance(open_prs, int) else None, 'association': meta.get('author_association')}
+          'open_prs': open_prs if isinstance(open_prs, int) else None, 'association': meta.get('author_association'),
+          'updates_on': (Path(__file__).resolve().parents[1] / RECORD).is_file()}
+    if pr['updates_on'] and any(f['filename'] == RECORD for f in files):
+        pr['reviews'] = fetch_reviews(repo, number, token)
     return pr, files
 
 

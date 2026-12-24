@@ -134,6 +134,8 @@ per runtime. Versioning is SemVer 0.x; the first release is **v0.1.0**.
   model, as in v0.1.0–v0.1.4, or packed into one `rexl3-runtimes-v<X.Y.Z>.tar.gz` archive when the
   manifest carries `runtime_assets`), the engine binaries, and the engine corresponding source.
 - Releases are immutable: a bad release is superseded by a patch release, never edited.
+- Between releases, tested fixes and new models will be installable from `main` as soon as they merge. This starts with
+  the first tested build; [CONTRIBUTING.md](CONTRIBUTING.md) section 11 describes it.
 - Cutting a release is a maintainer ceremony following [docs/RELEASING.md](docs/RELEASING.md); agents
   never create or publish releases.
 

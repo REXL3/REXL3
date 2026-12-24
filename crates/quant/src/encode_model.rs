@@ -21,8 +21,9 @@
 //! the rank a full H needs) is refused unless `--cold pooled` (which uses the sum of the statistics of every routed expert's
 //! down projection of the same unit for a routed down projection, and still refuses any other or a pool below the floor) or
 //! `--cold shrink` (which shrinks a routed expert's own statistic toward its layer-input prior for gate/up or its unit's
-//! pooled expert activations for down, requiring that prior to meet the row floor, and still refuses any other linear). A
-//! linear the capture has no statistic for (the head, when the capture covered the decoder layers only) is refused unless
+//! pooled expert activations for down, requiring that prior to meet the row floor, and still refuses any other linear). The
+//! shrink prior includes the expert's own calibration rows, so those rows count twice; the effect is small. A linear the
+//! capture has no statistic for (the head, when the capture covered the decoder layers only) is refused unless
 //! `--missing-statistic identity`, which encodes it against the identity (every input weighs the same, the plain weight error).
 //! Every record says which statistic it used.
 //!
@@ -605,8 +606,39 @@ pub fn read_weight(src: &Source, t: &Task) -> Result<Weight, String> {
     Ok(Weight { k: t.k, n: t.n, w })
 }
 
-/// The statistic of `stat` for a linear of `k0` inputs, padded to `k`.
-fn read_stat(modules_h: &BTreeMap<String, Vec<f32>>, stat: &StatRef, k0: usize, k: usize) -> Result<Stat, String> {
+/// One qmap's H of a linear of `k0` inputs.
+fn qmap_h<'a>(modules_h: &'a BTreeMap<String, Vec<f32>>, q: &str, k0: usize) -> Result<&'a Vec<f32>, String> {
+    let h = modules_h.get(q).ok_or_else(|| format!("qmap {q}: not in hessians.safetensors"))?;
+    if h.len() != k0 * k0 {
+        return Err(format!("qmap {q}: {} values, a linear of {k0} inputs needs [{k0}, {k0}]", h.len()));
+    }
+    if let Some(i) = h.iter().position(|v| !v.is_finite()) {
+        return Err(format!("qmap {q}: element {i} is not finite"));
+    }
+    Ok(h)
+}
+
+/// The sum of these qmaps, in the order given: zeros, then each matrix added element-wise. The same loop a fresh
+/// `read_stat` uses, so a cached sum is bit-identical to summing again.
+fn sum_qmaps(modules_h: &BTreeMap<String, Vec<f32>>, qmaps: &[String], k0: usize) -> Result<Vec<f32>, String> {
+    let mut sum = vec![0f32; k0 * k0];
+    for q in qmaps {
+        for (s, v) in sum.iter_mut().zip(qmap_h(modules_h, q, k0)?) {
+            *s += *v;
+        }
+    }
+    Ok(sum)
+}
+
+/// The statistic of `stat` for a linear of `k0` inputs, padded to `k`. `cached_prior` is the already-summed shrink prior
+/// of `k0 * k0` values, when `run` has one for this unit and width.
+fn read_stat(
+    modules_h: &BTreeMap<String, Vec<f32>>,
+    stat: &StatRef,
+    k0: usize,
+    k: usize,
+    cached_prior: Option<&[f32]>,
+) -> Result<Stat, String> {
     let padded = |h: &[f32]| {
         let mut out = vec![0f32; k * k];
         for i in 0..k0 {
@@ -614,37 +646,32 @@ fn read_stat(modules_h: &BTreeMap<String, Vec<f32>>, stat: &StatRef, k0: usize, 
         }
         out
     };
-    let get = |q: &str| -> Result<&Vec<f32>, String> {
-        let h = modules_h.get(q).ok_or_else(|| format!("qmap {q}: not in hessians.safetensors"))?;
-        if h.len() != k0 * k0 {
-            return Err(format!("qmap {q}: {} values, a linear of {k0} inputs needs [{k0}, {k0}]", h.len()));
-        }
-        if let Some(i) = h.iter().position(|v| !v.is_finite()) {
-            return Err(format!("qmap {q}: element {i} is not finite"));
-        }
-        Ok(h)
-    };
     match stat {
-        StatRef::Own { qmap, rows, .. } => Ok(Stat { k, rows: *rows, h_sum: Some(padded(get(qmap)?)) }),
+        StatRef::Own { qmap, rows, .. } => Ok(Stat { k, rows: *rows, h_sum: Some(padded(qmap_h(modules_h, qmap, k0)?)) }),
         StatRef::Pooled { qmaps, rows, .. } => {
-            let mut sum = vec![0f32; k0 * k0];
-            for q in qmaps {
-                for (s, v) in sum.iter_mut().zip(get(q)?) {
-                    *s += *v;
-                }
-            }
+            let sum = sum_qmaps(modules_h, qmaps, k0)?;
             Ok(Stat { k, rows: *rows, h_sum: Some(padded(&sum)) })
         }
         StatRef::Shrunk { qmap, prior_qmaps, alpha, floor, .. } => {
-            let mut h = get(qmap)?.clone();
-            let mut prior = vec![0f32; k0 * k0];
-            for q in prior_qmaps {
-                for (s, v) in prior.iter_mut().zip(get(q)?) {
-                    *s += *v;
+            let mut h = qmap_h(modules_h, qmap, k0)?.clone();
+            let owned;
+            let prior = match cached_prior {
+                Some(p) => {
+                    if p.len() != k0 * k0 {
+                        return Err(format!(
+                            "cached shrink prior: {} values, a linear of {k0} inputs needs [{k0}, {k0}]",
+                            p.len()
+                        ));
+                    }
+                    p
                 }
-            }
+                None => {
+                    owned = sum_qmaps(modules_h, prior_qmaps, k0)?;
+                    &owned
+                }
+            };
             let a = *alpha as f32;
-            for (h, p) in h.iter_mut().zip(&prior) {
+            for (h, p) in h.iter_mut().zip(prior) {
                 *h += a * *p;
             }
             Ok(Stat { k, rows: *floor, h_sum: Some(padded(&h)) })
@@ -770,6 +797,9 @@ pub fn run<E: Encoder>(
         groups.entry((m, t.stat.label(&t.key), t.bits.to_bits())).or_default().push(t);
     }
     let mut loaded: Option<(u64, BTreeMap<String, Vec<f32>>)> = None;
+    // Summed `--cold shrink` priors of the module in `loaded`, keyed by prior kind, prior qmaps and input width, so each
+    // unit's down prior is summed once and reused for every cold expert of that unit.
+    let mut shrink_priors: BTreeMap<(String, Vec<String>, usize), Vec<f32>> = BTreeMap::new();
     let mut budget = s.limit.unwrap_or(usize::MAX);
     for ((m, label, _), tasks) in &groups {
         if budget == 0 {
@@ -780,11 +810,22 @@ pub fn run<E: Encoder>(
         if m != u64::MAX && loaded.as_ref().map(|(lm, _)| *lm) != Some(m) {
             let dir = modules.get(&m).ok_or_else(|| format!("capture module {m} is gone"))?;
             loaded = Some((m, crate::capture_folder::hessians(dir)?));
+            shrink_priors.clear();
         }
         let empty = BTreeMap::new();
         let hs = loaded.as_ref().filter(|(lm, _)| *lm == m).map(|(_, h)| h).unwrap_or(&empty);
         let first = tasks[0];
-        let stat = read_stat(hs, &first.stat, first.k0, first.k).map_err(|e| format!("{}: {e}", first.key))?;
+        let cached_prior = if let StatRef::Shrunk { prior_kind, prior_qmaps, .. } = &first.stat {
+            let key = (prior_kind.clone(), prior_qmaps.clone(), first.k0);
+            if !shrink_priors.contains_key(&key) {
+                let prior = sum_qmaps(hs, prior_qmaps, first.k0).map_err(|e| format!("{}: {e}", first.key))?;
+                shrink_priors.insert(key.clone(), prior);
+            }
+            shrink_priors.get(&key).map(Vec::as_slice)
+        } else {
+            None
+        };
+        let stat = read_stat(hs, &first.stat, first.k0, first.k, cached_prior).map_err(|e| format!("{}: {e}", first.key))?;
         let prep = enc.prepare(label, &stat, first.bits).map_err(|e| format!("{label}: {e}"))?;
         drop(stat);
         // one batch per shape
@@ -1331,6 +1372,49 @@ mod tests {
             }
         );
 
+        std::fs::remove_dir_all(out.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn cached_shrink_prior_matches_a_fresh_sum_bit_for_bit_across_two_cold_downs() {
+        let (src, inv, alloc, cap, out) = setup("shrink-prior-cache", 20);
+        // Both experts are cold on down (80 and 70 < 128); the pooled prior has 150 rows, at least the floor.
+        write_routed_capture(&cap, 500, Some((1024, 128)), 300, 300, 80, 70);
+        let shrink = Settings { cold: Cold::Shrink, ..settings() };
+        let p = plan(&src, &inv, "sha256:inv", &alloc, Some(&cap), &shrink).unwrap();
+        let downs: Vec<&Task> =
+            p.tasks.iter().filter(|t| t.key.ends_with("down_proj") && matches!(t.stat, StatRef::Shrunk { .. })).collect();
+        assert_eq!(downs.len(), 2, "{:?}", downs.iter().map(|t| &t.key).collect::<Vec<_>>());
+        let prior_qmaps = match &downs[0].stat {
+            StatRef::Shrunk { prior_qmaps, .. } => prior_qmaps.clone(),
+            other => panic!("expected shrunk down, got {other:?}"),
+        };
+        assert_eq!(
+            prior_qmaps,
+            match &downs[1].stat {
+                StatRef::Shrunk { prior_qmaps, .. } => prior_qmaps.clone(),
+                other => panic!("expected shrunk down, got {other:?}"),
+            }
+        );
+
+        let hs = crate::capture_folder::hessians(&cap.join("m1")).unwrap();
+        let fresh_prior = sum_qmaps(&hs, &prior_qmaps, downs[0].k0).unwrap();
+        let mut enc = InspectEncoder::new(0, 0.025, false);
+        run(&src, &p, Some(&cap), &out, &shrink, &mut enc).unwrap();
+
+        for t in &downs {
+            let fresh = read_stat(&hs, &t.stat, t.k0, t.k, None).unwrap();
+            let cached = read_stat(&hs, &t.stat, t.k0, t.k, Some(&fresh_prior)).unwrap();
+            let run_h = &enc.prepared.get(&t.stat.label(&t.key)).unwrap().1;
+            let fresh_h = fresh.h_sum.as_ref().unwrap();
+            let cached_h = cached.h_sum.as_ref().unwrap();
+            assert_eq!(fresh_h.len(), cached_h.len());
+            assert_eq!(fresh_h.len(), run_h.len());
+            for i in 0..fresh_h.len() {
+                assert_eq!(fresh_h[i].to_bits(), cached_h[i].to_bits(), "{} cached vs fresh at {i}", t.key);
+                assert_eq!(fresh_h[i].to_bits(), run_h[i].to_bits(), "{} run vs fresh at {i}", t.key);
+            }
+        }
         std::fs::remove_dir_all(out.parent().unwrap()).unwrap();
     }
 

@@ -151,6 +151,10 @@ pub struct ToolSplitter {
     max_calls: Option<usize>,
     /// Calls completed so far.
     n_calls: usize,
+    /// Incremental CDATA close-tag scanner state while `in_call` is true for MiniCPM5 syntax.
+    cdata_scan: CdataScanner,
+    /// Maximum unclosed CDATA bytes held back before treating the CDATA section as malformed.
+    cdata_holdback: usize,
 }
 
 /// A family's parser for the inside of one tool-call block: `None` when it is not a call the family's template would produce.
@@ -296,8 +300,9 @@ fn unquoted_gt(s: &str) -> Option<usize> {
 const MAX_MINICPM5_OPEN_HOLDBACK: usize = 64;
 
 /// Maximum bytes held back after an unclosed `<![CDATA[` inside a MiniCPM5 call before treating it as malformed so
-/// the rest of the stream does not stall until EOF.
-const MAX_MINICPM5_CDATA_HOLDBACK: usize = 64 * 1024;
+/// the rest of the stream does not stall until EOF. Sized well above any realistic tool-call argument (e.g. writing
+/// large files) while still bounding memory on an unterminated CDATA section.
+const MAX_MINICPM5_CDATA_HOLDBACK: usize = 16 * 1024 * 1024;
 
 /// Outcome of scanning for a closing tag outside `<![CDATA[...]]>` sections.
 enum CdataScan {
@@ -310,34 +315,72 @@ enum CdataScan {
     },
 }
 
-/// Find the first occurrence of `needle` outside `<![CDATA[...]]>` sections. An unclosed `<![CDATA[` hides later
-/// markers only up to `max_unclosed` bytes so an unterminated CDATA cannot hold back the rest of a stream forever.
-fn scan_outside_cdata(s: &str, needle: &str, max_unclosed: usize) -> CdataScan {
-    let mut at = 0;
-    let mut abandoned_cdata = false;
-    while at < s.len() {
-        let rest = &s[at..];
-        let next_needle = rest.find(needle);
-        let next_cdata = rest.find("<![CDATA[");
-        match (next_needle, next_cdata) {
-            (Some(n), None) => return CdataScan::Found(at + n),
-            (Some(n), Some(c)) if n < c => return CdataScan::Found(at + n),
-            (_, Some(c)) => {
-                let after_start = at + c + "<![CDATA[".len();
-                let after = &s[after_start..];
-                if let Some(end) = after.find("]]>") {
-                    at = after_start + end + "]]>".len();
-                } else if after.len() <= max_unclosed {
+/// Incremental scanner state for finding a closing tag outside `<![CDATA[...]]>` sections without rescanning
+/// `ToolSplitter::buf` from byte 0 on every push.
+#[derive(Default)]
+struct CdataScanner {
+    /// Byte offset in `s` where scanning resumes on the next push (always a UTF-8 char boundary).
+    cursor: usize,
+    /// Payload start offset (right after `<![CDATA[`) when currently inside an open CDATA section.
+    cdata_start: Option<usize>,
+}
+
+impl CdataScanner {
+    fn reset(&mut self) {
+        self.cursor = 0;
+        self.cdata_start = None;
+    }
+
+    /// Resume scanning `s` for `needle` outside `<![CDATA[...]]>` sections. An unclosed `<![CDATA[` hides later
+    /// markers only up to `max_unclosed` bytes so an unterminated CDATA cannot hold back the rest of a stream forever.
+    fn scan(&mut self, s: &str, needle: &str, max_unclosed: usize) -> CdataScan {
+        let mut abandoned_cdata = false;
+        while self.cursor < s.len() {
+            if let Some(after_start) = self.cdata_start {
+                if let Some(end) = s[self.cursor..].find("]]>") {
+                    self.cursor += end + "]]>".len();
+                    self.cdata_start = None;
+                } else if s.len() - after_start <= max_unclosed {
+                    let hold = partial_marker(&s[self.cursor..], "]]>");
+                    self.cursor = s.len() - hold;
                     return CdataScan::PendingCdata;
                 } else {
                     abandoned_cdata = true;
-                    at = after_start;
+                    self.cdata_start = None;
+                    self.cursor = after_start;
+                }
+            } else {
+                let rest = &s[self.cursor..];
+                let next_needle = rest.find(needle);
+                let next_cdata = rest.find("<![CDATA[");
+                match (next_needle, next_cdata) {
+                    (Some(n), None) => return CdataScan::Found(self.cursor + n),
+                    (Some(n), Some(c)) if n < c => return CdataScan::Found(self.cursor + n),
+                    (_, Some(c)) => {
+                        let after_start = self.cursor + c + "<![CDATA[".len();
+                        self.cdata_start = Some(after_start);
+                        self.cursor = after_start;
+                    }
+                    (None, None) => {
+                        let hold = partial_marker(rest, needle).max(partial_marker(rest, "<![CDATA["));
+                        self.cursor = s.len() - hold;
+                        return CdataScan::NotFound { abandoned_cdata };
+                    }
                 }
             }
-            (None, None) => return CdataScan::NotFound { abandoned_cdata },
+        }
+        if self.cdata_start.is_some() {
+            CdataScan::PendingCdata
+        } else {
+            CdataScan::NotFound { abandoned_cdata }
         }
     }
-    CdataScan::NotFound { abandoned_cdata }
+}
+
+/// Find the first occurrence of `needle` outside `<![CDATA[...]]>` sections. An unclosed `<![CDATA[` hides later
+/// markers only up to `max_unclosed` bytes so an unterminated CDATA cannot hold back the rest of a stream forever.
+fn scan_outside_cdata(s: &str, needle: &str, max_unclosed: usize) -> CdataScan {
+    CdataScanner::default().scan(s, needle, max_unclosed)
 }
 
 /// The `name` attribute of an XML-ish opening tag's inside text, tolerant of whitespace and either quote.
@@ -523,7 +566,23 @@ impl ToolSplitter {
 
     /// A splitter for a family's own markers and block syntax.
     pub fn with_syntax(schemas: ToolSchemas, syntax: ToolSyntax) -> Self {
-        Self { schemas, syntax, buf: String::new(), in_call: false, closed: false, max_calls: None, n_calls: 0 }
+        Self {
+            schemas,
+            syntax,
+            buf: String::new(),
+            in_call: false,
+            closed: false,
+            max_calls: None,
+            n_calls: 0,
+            cdata_scan: CdataScanner::default(),
+            cdata_holdback: MAX_MINICPM5_CDATA_HOLDBACK,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_cdata_holdback(mut self, limit: usize) -> Self {
+        self.cdata_holdback = limit;
+        self
     }
 
     /// Close the splitter once its first call completes (`parallel_tool_calls: false`): later text, and any later call, is dropped,
@@ -616,13 +675,14 @@ impl ToolSplitter {
         loop {
             if self.in_call {
                 let close_at = if close == MINICPM5_CLOSE {
-                    match scan_outside_cdata(&self.buf, close, MAX_MINICPM5_CDATA_HOLDBACK) {
+                    match self.cdata_scan.scan(&self.buf, close, self.cdata_holdback) {
                         CdataScan::Found(e) => Some(e),
                         CdataScan::NotFound { abandoned_cdata: true } => {
                             // An unclosed CDATA exceeded the holdback bound with no closing tag: release the malformed
                             // call prefix so the rest of the stream flushes instead of stalling until EOF.
                             out.push_str("<function");
                             self.in_call = false;
+                            self.cdata_scan.reset();
                             continue;
                         }
                         CdataScan::PendingCdata | CdataScan::NotFound { abandoned_cdata: false } => None,
@@ -635,6 +695,7 @@ impl ToolSplitter {
                         let call = (self.syntax.parse)(&self.buf, &self.schemas);
                         self.buf.clear();
                         self.in_call = false;
+                        self.cdata_scan.reset();
                         if let Some(c) = call {
                             calls.push(c);
                             self.count_call();
@@ -645,6 +706,7 @@ impl ToolSplitter {
                 let block: String = self.buf[..e].to_string();
                 self.buf = self.buf[e + close.len()..].to_string();
                 self.in_call = false;
+                self.cdata_scan.reset();
                 match parse(&block, &self.schemas) {
                     Some(c) => {
                         calls.push(c);
@@ -669,6 +731,7 @@ impl ToolSplitter {
                 out.push_str(self.buf[..o].trim_end());
                 self.buf = self.buf[o + open_len..].to_string();
                 self.in_call = true;
+                self.cdata_scan.reset();
             } else {
                 // hold back a possible marker prefix and any trailing whitespace (it may precede a marker)
                 let mut partial =
@@ -709,6 +772,7 @@ impl ToolSplitter {
 
     /// End of the text: whatever is still held is plain content (an unterminated call is shown as written).
     pub fn finish(&mut self) -> (String, Vec<ToolCall>) {
+        self.cdata_scan.reset();
         if self.closed {
             self.buf.clear();
             return (String::new(), Vec::new());
@@ -950,10 +1014,13 @@ mod tests {
 
     #[test]
     fn minicpm5_unclosed_cdata_holdback_is_bounded() {
-        let filler = "a".repeat(MAX_MINICPM5_CDATA_HOLDBACK + 32);
+        let default_sp = ToolSplitter::with_syntax(schemas(), MINICPM5_TOOL_SYNTAX);
+        assert!(default_sp.cdata_holdback >= 16 * 1024 * 1024, "default CDATA holdback must allow multi-MiB values");
+        const TEST_LIMIT: usize = 4096;
+        let filler = "a".repeat(TEST_LIMIT + 32);
 
         // Case 1: unclosed CDATA inside a call that does have `</function>` followed by prose.
-        let mut sp = ToolSplitter::with_syntax(schemas(), MINICPM5_TOOL_SYNTAX);
+        let mut sp = ToolSplitter::with_syntax(schemas(), MINICPM5_TOOL_SYNTAX).with_cdata_holdback(TEST_LIMIT);
         let (t1, c1) = sp.push(r#"<function name="get_weather"><param name="city"><![CDATA[Paris</param></function>"#);
         assert!(t1.is_empty() && c1.is_empty(), "held while under CDATA holdback limit");
         let (t2, c2) = sp.push(&format!("{filler} tail prose."));
@@ -963,7 +1030,7 @@ mod tests {
         assert!(tail.is_empty() && more.is_empty(), "unexpected tail {tail:?}");
 
         // Case 2: unclosed CDATA with no `</function>` flushes once the bound is crossed, and a later valid call still parses.
-        let mut sp = ToolSplitter::with_syntax(schemas(), MINICPM5_TOOL_SYNTAX);
+        let mut sp = ToolSplitter::with_syntax(schemas(), MINICPM5_TOOL_SYNTAX).with_cdata_holdback(TEST_LIMIT);
         let (t1, c1) = sp.push(r#"<function name="get_weather"><param name="city"><![CDATA[unclosed "#);
         assert!(t1.is_empty() && c1.is_empty());
         let (t2, c2) = sp.push(&format!("{filler} after. "));
@@ -976,5 +1043,77 @@ mod tests {
         assert_eq!(serde_json::from_str::<Value>(&c3[0].arguments).unwrap()["city"], json!("Lyon"));
         let (tail, more) = sp.finish();
         assert!(tail.is_empty() && more.is_empty(), "unexpected tail {tail:?}");
+    }
+
+    #[test]
+    fn minicpm5_streams_200kib_cdata_call_in_small_chunks() {
+        let write_schemas = ToolSchemas::from_request(&json!({
+            "tools": [{"type": "function", "function": {"name": "write_file", "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}, "content": {"type": "string"}}
+            }}}]
+        }))
+        .unwrap();
+
+        // Build a ~200 KiB file body containing tags, brackets, and UTF-8 that must remain literal inside CDATA.
+        let line = "fn sample() { let s = \"</param></function>] ]] café\"; }\n";
+        let repeats = (200 * 1024) / line.len() + 1;
+        let payload = line.repeat(repeats);
+        assert!(payload.len() >= 200 * 1024, "payload should be at least 200 KiB: {}", payload.len());
+
+        let full = format!(
+            "Writing the file.\n\n<function name=\"write_file\"><param name=\"path\">src/big.rs</param><param name=\"content\"><![CDATA[{payload}]]></param></function>"
+        );
+
+        for chunk_chars in [64usize, 137, 256] {
+            let mut sp = ToolSplitter::with_syntax(write_schemas.clone(), MINICPM5_TOOL_SYNTAX);
+            let mut emitted = String::new();
+            let mut calls = Vec::new();
+            let mut max_cursor = 0usize;
+            let chars: Vec<char> = full.chars().collect();
+            for ch in chars.chunks(chunk_chars) {
+                let piece: String = ch.iter().collect();
+                let (t, c) = sp.push(&piece);
+                emitted.push_str(&t);
+                calls.extend(c);
+                if sp.in_call {
+                    // Cursor must stay within the max delimiter holdback of the buffer end so pushes do not rescan from 0.
+                    assert!(
+                        sp.buf.len().saturating_sub(sp.cdata_scan.cursor) <= MINICPM5_CLOSE.len(),
+                        "chunk {chunk_chars}: cursor {} lagged behind buf len {}",
+                        sp.cdata_scan.cursor,
+                        sp.buf.len()
+                    );
+                    max_cursor = max_cursor.max(sp.cdata_scan.cursor);
+                }
+            }
+            let (tail, more) = sp.finish();
+            emitted.push_str(&tail);
+            calls.extend(more);
+
+            assert!(
+                max_cursor >= payload.len().saturating_sub(chunk_chars * 4),
+                "chunk {chunk_chars}: cursor never advanced through CDATA ({max_cursor})"
+            );
+            assert_eq!(emitted, "Writing the file.", "chunk {chunk_chars}");
+            assert_eq!(calls.len(), 1, "chunk {chunk_chars}: expected exactly one tool call");
+            assert_eq!(calls[0].name, "write_file", "chunk {chunk_chars}");
+            let args: Value = serde_json::from_str(&calls[0].arguments).unwrap();
+            assert_eq!(args["path"], json!("src/big.rs"), "chunk {chunk_chars}");
+            assert_eq!(args["content"].as_str(), Some(payload.as_str()), "chunk {chunk_chars}: content mismatch");
+        }
+    }
+
+    #[test]
+    fn minicpm5_incremental_cdata_scanner_handles_split_delimiters() {
+        let raw =
+            r#"<function name="get_weather"><param name="city"><![CDATA[a]b]]c</function>]]]]><![CDATA[>d]]></param></function>"#;
+        for step in [1usize, 2, 3, 4, 5, 7, 9, 11, raw.len()] {
+            let (text, calls, _) = run_split(ToolSplitter::with_syntax(schemas(), MINICPM5_TOOL_SYNTAX), raw, step);
+            assert!(text.is_empty(), "step {step}: unexpected text {text:?}");
+            assert_eq!(calls.len(), 1, "step {step}");
+            let args: Value = serde_json::from_str(&calls[0].arguments).unwrap();
+            assert_eq!(args["city"], json!("a]b]]c</function>]]>d"), "step {step}");
+        }
     }
 }

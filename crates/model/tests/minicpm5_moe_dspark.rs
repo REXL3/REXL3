@@ -375,10 +375,28 @@ mod host {
     }
 }
 
+/// Resolve the shard filename holding `tensor` inside `dir`: looks up `weight_map[tensor]` in
+/// `model.safetensors.index.json` when present, otherwise falls back to `model.safetensors`.
+fn tensor_shard(dir: &Path, tensor: &str) -> String {
+    let index = dir.join("model.safetensors.index.json");
+    if index.exists() {
+        let text = std::fs::read_to_string(&index).unwrap_or_else(|e| panic!("read {}: {e}", index.display()));
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("parse {}: {e}", index.display()));
+        if let Some(file) = v.get("weight_map").and_then(|m| m.get(tensor)).and_then(|s| s.as_str()) {
+            return file.to_string();
+        }
+        if !dir.join("model.safetensors").exists() {
+            panic!("{} has no weight_map entry for {tensor}", index.display());
+        }
+    }
+    "model.safetensors".to_string()
+}
+
 /// Read a tensor of the draft checkpoint as fp32 (bf16 bits, little endian). `name` is the checkpoint name.
 fn draft_tensor(dir: &Path, name: &str) -> (Vec<f32>, Vec<usize>) {
     use std::io::{Read, Seek, SeekFrom};
-    let mut f = std::fs::File::open(dir.join("model.safetensors")).unwrap();
+    let shard = tensor_shard(dir, name);
+    let mut f = std::fs::File::open(dir.join(&shard)).unwrap();
     let mut n8 = [0u8; 8];
     f.read_exact(&mut n8).unwrap();
     let hlen = u64::from_le_bytes(n8) as usize;
@@ -989,11 +1007,12 @@ fn the_block_forward_matches_a_host_reference() {
             ctx_k.push(widen(&kk).chunks_exact(256).map(|c| c.to_vec()).collect());
             ctx_v.push(widen(&vv).chunks_exact(256).map(|c| c.to_vec()).collect());
         }
+        let embed_shard = tensor_shard(&pdir, "model.embed_tokens.weight");
         let mask = 5u32;
         let mut x0: Vec<Vec<f32>> = Vec::new();
         for j in 0..BLOCK {
             let tok = if j == 0 { anchor } else { mask };
-            x0.push(st_row(&pdir, "model.safetensors", "model.embed_tokens.weight", tok as usize));
+            x0.push(st_row(&pdir, &embed_shard, "model.embed_tokens.weight", tok as usize));
         }
         let positions: Vec<i32> = (0..BLOCK).map(|j| (n_prompt + j) as i32).collect();
         let (layer_xs, final_h) = host_block_forward(&dir, &x0, &positions, &ctx_k, &ctx_v);
@@ -1018,6 +1037,53 @@ fn the_block_forward_matches_a_host_reference() {
         assert!(d < 3e-2, "final norm rel {d:.3e}");
         m.release(0);
     });
+}
+
+#[test]
+fn st_row_reads_embed_rows_from_a_sharded_pack_index() {
+    let dir = std::env::temp_dir().join(format!("rexl3-minicpm5-sharded-embed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Without an index file, tensor_shard falls back to single-file model.safetensors.
+    assert_eq!(tensor_shard(&dir, "model.embed_tokens.weight"), "model.safetensors");
+
+    let shard_name = "model-00002-of-00002.safetensors";
+    let row0 = [1.0f32, -2.0, 0.5, 3.5];
+    let row1 = [-0.25f32, 4.0, 0.0, 1.5];
+    let mut payload = Vec::new();
+    for v in row0.iter().chain(row1.iter()) {
+        let bf16 = (v.to_bits() >> 16) as u16;
+        payload.extend_from_slice(&bf16.to_le_bytes());
+    }
+    let header = serde_json::json!({
+        "model.embed_tokens.weight": {
+            "dtype": "BF16",
+            "shape": [2, 4],
+            "data_offsets": [0, payload.len()]
+        }
+    })
+    .to_string();
+    let mut st = Vec::new();
+    st.extend_from_slice(&(header.len() as u64).to_le_bytes());
+    st.extend_from_slice(header.as_bytes());
+    st.extend_from_slice(&payload);
+    std::fs::write(dir.join(shard_name), &st).unwrap();
+
+    let index = serde_json::json!({
+        "weight_map": {
+            "model.embed_tokens.weight": shard_name
+        }
+    });
+    std::fs::write(dir.join("model.safetensors.index.json"), index.to_string()).unwrap();
+    assert!(!dir.join("model.safetensors").exists());
+
+    let resolved = tensor_shard(&dir, "model.embed_tokens.weight");
+    assert_eq!(resolved, shard_name);
+    assert_eq!(st_row(&dir, &resolved, "model.embed_tokens.weight", 0), row0);
+    assert_eq!(st_row(&dir, &resolved, "model.embed_tokens.weight", 1), row1);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ------------------------------------------------------------------------------------------------------------- the prefix cache

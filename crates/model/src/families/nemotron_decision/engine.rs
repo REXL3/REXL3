@@ -12,7 +12,7 @@
 //! on the box that has the checkpoint. It is never chosen silently: without the variable a machine with no CUDA device
 //! refuses to start.
 
-use super::backend::DecisionBackend;
+use super::backend::{decision_read_rows, DecisionBackend};
 use super::config::{DecisionMetadata, NemotronDecisionConfig};
 use super::device::{CudaOps, DeviceWeights};
 use super::trunk::{Geometry, HostOps, HostSink, HostWeights, TrunkOps};
@@ -134,7 +134,8 @@ pub fn build(plan: &FamilyPlan, o: &ServeOptions) -> Result<Box<dyn ServeEngine>
         Some((ck, weight_plan))
     };
     boot::mark("packs_checked", None);
-    let max_tokens = max_read_tokens(o, &cfg, &meta);
+    // The window stays `max_read_tokens`. One read is capped so it cannot outlast the default prefill budget.
+    let max_tokens = decision_read_rows(max_read_tokens(o, &cfg, &meta));
     if max_tokens == 0 {
         return Err(ModelError::Config("nemotron_decision: --max-model-len leaves no room for a read".into()));
     }
@@ -288,5 +289,28 @@ mod tests {
         refuse_options(&o).unwrap();
         o.draft_dir = Some("/some/draft".into());
         assert!(refuse_options(&o).unwrap_err().to_string().contains("--draft"));
+    }
+}
+
+/// Boot admits one read only up to the family's row cap; the window function itself is unchanged.
+#[cfg(test)]
+mod read_cap_tests {
+    use super::super::backend::{decision_read_rows, DECISION_READ_ROW_CAP};
+    use super::super::config::tests::{reference_config, reference_metadata};
+    use super::*;
+
+    fn options() -> ServeOptions {
+        ServeOptions::new(std::path::PathBuf::from("/nonexistent"))
+    }
+
+    #[test]
+    fn boot_caps_one_read_without_changing_the_window() {
+        let (cfg, meta) = (reference_config(), reference_metadata());
+        let mut o = options();
+        o.max_model_len = 1 << 20;
+        assert_eq!(max_read_tokens(&o, &cfg, &meta), 131_072, "the sidecar's max_input_tokens");
+        assert_eq!(decision_read_rows(max_read_tokens(&o, &cfg, &meta)), DECISION_READ_ROW_CAP);
+        o.max_model_len = 4_096;
+        assert_eq!(decision_read_rows(max_read_tokens(&o, &cfg, &meta)), 4_096);
     }
 }

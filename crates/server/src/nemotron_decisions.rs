@@ -1122,3 +1122,52 @@ pub mod tests {
         assert_eq!((live.status, live.code, live.param.as_deref()), (e.status, e.code, e.param.as_deref()));
     }
 }
+
+/// The HTTP preparation path refuses a read over the family's row cap with the same 400 as any other oversized read.
+#[cfg(test)]
+mod read_cap_tests {
+    use super::tests::{protocol, TestTok};
+    use super::*;
+    use gb_model::families::nemotron_decision::backend::DECISION_READ_ROW_CAP;
+    use serde_json::json;
+
+    const BIG: usize = 1 << 20;
+
+    fn one_question(state: &str) -> Value {
+        json!({
+            "model": "nemotron",
+            "state": state,
+            "mode": "fast",
+            "questions": {
+                "gate": {"type": "noul", "instructions": "Is this safe to ship?", "criteria": {"true": "Safe", "false": "Unsafe"}}
+            }
+        })
+    }
+
+    fn prompt_len(state: &str) -> usize {
+        let p = protocol();
+        let r = prepare_nemotron(&one_question(state), &p, &TestTok, 1 << 20, BIG).unwrap();
+        r.shared_prefix.len() + r.questions[0].tail.len()
+    }
+
+    fn state_of_len(target: usize) -> String {
+        let base = prompt_len("");
+        assert!(base < target, "the empty-state prompt is already {base} tokens");
+        let state = "x".repeat(target - base);
+        assert_eq!(prompt_len(&state), target);
+        state
+    }
+
+    #[test]
+    fn a_read_just_over_the_cap_is_a_400_and_a_read_at_the_cap_is_accepted() {
+        let p = protocol();
+        let at = state_of_len(DECISION_READ_ROW_CAP);
+        prepare_nemotron(&one_question(&at), &p, &TestTok, DECISION_READ_ROW_CAP, BIG).unwrap();
+
+        let over = state_of_len(DECISION_READ_ROW_CAP + 1);
+        let e = prepare_nemotron(&one_question(&over), &p, &TestTok, DECISION_READ_ROW_CAP, BIG).unwrap_err();
+        assert_eq!((e.status, e.code), (400, Some("context_length_exceeded")));
+        assert!(e.message.contains("input is not truncated"), "{}", e.message);
+        assert!(e.message.contains(&format!("read limit of {DECISION_READ_ROW_CAP}")), "{}", e.message);
+    }
+}

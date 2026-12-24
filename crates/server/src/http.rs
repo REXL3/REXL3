@@ -404,7 +404,12 @@ async fn nemotron_decisions(s: Arc<AppState>, request: ApiJson, request_deadline
         Err(e) => return err(e),
     };
     let deadline: tokio::time::Instant = request_deadline.min(Instant::now() + s.handle.decision_timeout()).into();
-    let limit = s.handle.metrics.effective_limit(s.max_model_len).min(protocol.metadata.max_input_tokens);
+    let limit = s
+        .handle
+        .metrics
+        .effective_limit(s.max_model_len)
+        .min(protocol.metadata.max_input_tokens)
+        .min(gb_model::families::nemotron_decision::backend::DECISION_READ_ROW_CAP);
     let work = crate::preparation::RequestWork::new(deadline.saturating_duration_since(tokio::time::Instant::now()));
     let _cancel = crate::preparation::CancelOnDrop(work.clone());
     let state = s.clone();

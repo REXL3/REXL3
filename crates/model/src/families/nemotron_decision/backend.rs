@@ -29,6 +29,29 @@ const NO_PREFIX: &str =
     "nemotron_decision: a bidirectional read has no prefix state to reuse (every row attends the rows after it)";
 const WHOLE_READS: &str = "nemotron_decision: a bidirectional read is one complete prefill and cannot be sliced";
 
+/// The most rows one decision read may take.
+///
+/// A GB10 run of this PR's 6.0-bit pack measured one read at 7,534 tokens in 40 s and at 32,223 tokens
+/// in 715 s. Time grows with the square of the length: 4.3 times the tokens took 17.8 times as long.
+/// The quadratic fit of those two points puts the default `--prefill-budget` of 1,800 s at about
+/// 51,000 tokens. A read is one slice, so the server cannot report progress or stop it early; when
+/// it outlasts the budget the client gets a 504, and the progress watchdog then ends the process.
+///
+/// 32,768 is the power-of-two cap with a clear margin below that break-even. The same fit puts a
+/// 32,768-token read near 740 s, well inside the default 1,800 s budget. `--prefill-budget` is a
+/// server runtime flag and is not on `ServeOptions`, so the cap is this documented constant for the
+/// default budget rather than a value derived from the configured budget. The model's
+/// `max_position_embeddings` and 131,072-token window stay unchanged; only one decision read is
+/// capped. A faster attention kernel can raise this cap. Serving the full 131,072 window needs that
+/// kernel.
+pub const DECISION_READ_ROW_CAP: usize = 32_768;
+
+/// The rows one decision read may take: the window this server was started for, capped at
+/// [`DECISION_READ_ROW_CAP`].
+pub fn decision_read_rows(window_tokens: usize) -> usize {
+    window_tokens.min(DECISION_READ_ROW_CAP)
+}
+
 /// The positions, key ranges and readout rows of one read, from the engine's description of it.
 pub fn read_geometry(decision: &DecisionScore, rows: usize) -> Result<(Vec<i32>, RowKeys), String> {
     decision.validate(rows)?;
@@ -122,9 +145,10 @@ impl<O: TrunkOps> Backend for DecisionBackend<O> {
         true
     }
 
-    /// A read is one forward over buffers and rotary tables sized at boot, so their row count is the single-call cap.
+    /// A read is one forward over buffers and rotary tables sized at boot, so their row count is the single-call cap,
+    /// and never more than [`DECISION_READ_ROW_CAP`].
     fn decision_max_rows(&self) -> Option<usize> {
-        Some(self.max_rows)
+        Some(decision_read_rows(self.max_rows))
     }
 
     fn score_begin(&mut self, slot: usize, _all_rows: bool) {
@@ -404,5 +428,107 @@ mod tests {
         assert!(read_geometry(&d, 6).is_err());
         let bad = DecisionScore { attention: DecisionAttention::Packed { layout: vec![2, 2, 1] }, readout_positions: vec![2, 4] };
         assert!(read_geometry(&bad, 5).is_err());
+    }
+}
+
+/// The per-read row cap: a longer read is refused before reservation, a read at the cap is admitted, and the
+/// family's reported limit is the cap.
+#[cfg(test)]
+mod read_cap_tests {
+    use super::super::trunk::tests::{tiny_ops, tiny_rope};
+    use super::super::trunk::HostOps;
+    use super::*;
+    use gb_engine::score::ScoreRequest;
+    use gb_engine::{Engine, EngineConfig, NoDrafts};
+    use gb_sched::{Admission, CostModel, KvLayerClass, KvLayout, MemoryModel, MemoryProfile, ModelMemory, StepShape};
+
+    struct TinyMemory;
+    impl MemoryModel for TinyMemory {
+        fn family(&self) -> &str {
+            "nemotron_decision"
+        }
+        fn kv_layout(&self) -> KvLayout {
+            KvLayout::new().with(KvLayerClass::gqa(1, 1, 64, 4))
+        }
+        fn recurrent_layers(&self) -> u64 {
+            0
+        }
+        fn state_bytes_per_seq(&self) -> u64 {
+            0
+        }
+        fn window_record_bytes_per_row(&self) -> u64 {
+            0
+        }
+        fn scratch_bytes(&self, rows: u64) -> u64 {
+            rows * 64
+        }
+        fn activation_reserve(&self) -> u64 {
+            1 << 16
+        }
+        fn drafter_state_bytes_per_slot(&self) -> u64 {
+            0
+        }
+        fn vision(&self) -> Option<gb_sched::VisionMemory> {
+            None
+        }
+    }
+
+    fn engine_with_window(max_rows: usize) -> Engine<DecisionBackend<HostOps>> {
+        let backend = DecisionBackend::new(tiny_ops(59, false), tiny_rope(), max_rows);
+        let profile = MemoryProfile::new(
+            &TinyMemory,
+            StepShape { page_tokens: 256, window_rows: 8, scratch_rows: DECISION_READ_ROW_CAP as u64 },
+        )
+        .unwrap();
+        let admission = Admission::new(1 << 30, 0, ModelMemory::from_profile(&profile, 0, 0), 4)
+            .unwrap()
+            .with_max_context(max_rows as u64)
+            .with_kv_tokens(max_rows as u64);
+        Engine::new(
+            backend,
+            admission,
+            EngineConfig { max_rows: 8, max_drafts: 0, cost: CostModel::from_table(vec![(1, 1.0), (8, 2.0)]), drafting: false },
+            Box::new(|| Box::new(NoDrafts) as Box<dyn gb_engine::Drafter>),
+        )
+    }
+
+    #[test]
+    fn the_read_cap_is_the_power_of_two_below_the_budget_break_even() {
+        assert_eq!(DECISION_READ_ROW_CAP, 32_768);
+        assert_eq!(decision_read_rows(131_072), DECISION_READ_ROW_CAP);
+        assert_eq!(decision_read_rows(DECISION_READ_ROW_CAP), DECISION_READ_ROW_CAP);
+        assert_eq!(decision_read_rows(4_096), 4_096);
+    }
+
+    #[test]
+    fn the_family_reports_the_read_cap_when_the_window_is_wider() {
+        let e = engine_with_window(131_072);
+        assert_eq!(e.backend.decision_max_rows(), Some(DECISION_READ_ROW_CAP));
+    }
+
+    #[test]
+    fn a_read_just_over_the_cap_is_refused_before_reservation() {
+        let mut e = engine_with_window(131_072);
+        let before = e.admission().available();
+        let over = DECISION_READ_ROW_CAP + 1;
+        let err = e
+            .decision_score_submit(
+                ScoreRequest { prompt: vec![1u32; over], cache: false, all_rows: false },
+                DecisionScore::full(over),
+            )
+            .unwrap_err();
+        assert!(
+            format!("{err}").contains(&format!("exceeds this backend's single-call prefill of {DECISION_READ_ROW_CAP} rows")),
+            "{err}"
+        );
+        assert_eq!(e.admission().available(), before, "the over-cap read reserves nothing");
+        assert!(!e.busy(), "the over-cap read queues nothing");
+    }
+
+    #[test]
+    fn a_read_exactly_at_the_cap_is_accepted() {
+        let e = engine_with_window(131_072);
+        let at = ScoreRequest { prompt: vec![1u32; DECISION_READ_ROW_CAP], cache: false, all_rows: false };
+        e.decision_score_validate(&at, &DecisionScore::full(DECISION_READ_ROW_CAP)).unwrap();
     }
 }

@@ -54,6 +54,59 @@ def status(by_name, name):
     return by_name[name][0][0]
 
 
+def approval(login='am423', commit=HEAD, state='APPROVED'):
+    return {'user': {'login': login}, 'state': state, 'commit_id': commit}
+
+
+class TestedUpdateTests(unittest.TestCase):
+    FILES = [file('crates/model/src/x.rs'), file(ci.RECORD)]
+
+    def both(self, **overrides):
+        p = pr(updates_on=True, **overrides)
+        by_name, _ = run(p, self.FILES)
+        return ci.import_only(p, self.FILES, MAINTAINERS)[0], status(by_name, 'closed-paths'), status(by_name, 'split')
+
+    def test_a_record_with_a_maintainers_approval_of_this_head_passes(self):
+        self.assertEqual(self.both(reviews=[approval()]), ('PASS', 'PASS', 'PASS'))
+        self.assertEqual(self.both(reviews=[approval('VCruz305'), approval(state='COMMENTED')]), ('PASS',) * 3)
+
+    def test_a_forged_record_fails(self):
+        refused = ('FAIL', 'FAIL', 'FAIL')
+        self.assertEqual(self.both(), refused)
+        self.assertEqual(self.both(reviews=[approval('outside-dev'), approval('someone')]), refused)
+        self.assertEqual(self.both(reviews=[approval(commit='b' * 40)]), refused, 'an approval of an earlier head')
+        self.assertEqual(self.both(reviews=[approval(), approval(state='DISMISSED')]), refused)
+        self.assertEqual(self.both(reviews=[approval(), approval('vcruz305', state='CHANGES_REQUESTED')]), refused)
+
+    def test_an_approval_without_a_record_is_still_import_only(self):
+        p = pr(updates_on=True, reviews=[approval()])
+        self.assertEqual(ci.import_only(p, [file('crates/model/src/x.rs')], MAINTAINERS)[0], 'FAIL')
+
+    def test_nothing_changes_before_the_first_record_is_on_main(self):
+        p = pr(updates_on=False, reviews=[approval()])
+        self.assertEqual(ci.import_only(p, self.FILES, MAINTAINERS)[0], 'FAIL')
+        self.assertEqual(status(run(p, self.FILES)[0], 'closed-paths'), 'FAIL')
+
+    def test_a_vouched_record_opens_no_other_closed_path(self):
+        p = pr(updates_on=True, reviews=[approval()])
+        for name in ('.github/workflows/x.yml', 'updates/other.json', 'SOURCE_IDENTITY.json'):
+            self.assertEqual(status(run(p, self.FILES + [file(name)])[0], 'closed-paths'), 'FAIL', name)
+
+    def test_fetch_reads_reviews_only_for_a_record(self):
+        meta = {'title': 't', 'head': {'ref': 'engine/x', 'sha': HEAD}, 'user': {'login': 'outside-dev'}}
+        for on, files, want in ((True, self.FILES, True), (True, self.FILES[:1], False), (False, self.FILES, False)):
+            asked = []
+
+            def fake(path, token):
+                asked.append(path)
+                return [approval()] if '/reviews' in path else ({'total_count': 1} if '/search/' in path else meta)
+            with mock.patch.object(ci, 'api_json', side_effect=fake), \
+                    mock.patch.object(ci.rules, 'changed_files', return_value=files), \
+                    mock.patch.object(ci.Path, 'is_file', return_value=on):
+                got, _ = ci.fetch('o/r', 1, 'tok')
+            self.assertEqual((got['updates_on'], any('/reviews' in p for p in asked)), (on, want))
+
+
 class IntakeTests(unittest.TestCase):
     def test_clean_outside_engine_pr_passes(self):
         by_name, labels = run()

@@ -91,6 +91,24 @@ class MergedPrCheckTest(unittest.TestCase):
             problems = g.check_merged_prs(self.root, REPO, 'tok', OWNERS, reviews_for=lambda n: [])
         self.assertTrue(any('PR #7 ' in p for p in problems), problems)
 
+    def merged(self, author, ref, merger, on=True):
+        if on:
+            write(self.tmp.name, 'updates/main.json', b'{}')
+        pull = dict(merged_pr(5), user={'login': author}, head={'ref': ref})
+        return g.check_merged_prs(self.root, REPO, 'tok', OWNERS, pulls=[pull], reviews_for=lambda n: [],
+                                  merger_for=lambda n: merger)
+
+    def test_a_maintainer_merges_an_engine_pr_without_review_once_updates_are_on(self):
+        self.assertTrue(self.merged('vcruz305', 'engine/fix', 'vcruz305', on=False), 'before the first record')
+        self.assertEqual(self.merged('vcruz305', 'engine/fix', 'vcruz305'), [])
+        self.assertEqual(self.merged('vcruz305', 'engine/fix', 'am423'), [])
+
+    def test_everything_else_still_needs_the_approval(self):
+        for author, ref, merger in (('vcruz305', 'release/v9.9.9', 'am423'), ('vcruz305', 'model/x', 'am423'),
+                                    ('outside-dev', 'engine/fix', 'am423'), ('vcruz305', 'engine/fix', 'some-bot'),
+                                    ('vcruz305', 'engine/fix', None)):
+            self.assertTrue(self.merged(author, ref, merger), (author, ref, merger))
+
     def test_old_merge_is_ignored(self):
         problems = g.check_merged_prs(self.root, REPO, 'tok', OWNERS, pulls=[merged_pr(1, days=30)],
                                       reviews_for=lambda n: [])

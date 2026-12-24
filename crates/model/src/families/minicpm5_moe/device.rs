@@ -1,8 +1,9 @@
 //! The MiniCPM5-MoE weights on the device, claimed slot by slot from the pack's closed-world [`WeightMap`].
 //!
 //! The text trunk is deliberately simpler than MiniCPM-V-4.7's: every layer is full attention, layer 0 is the dense
-//! SwiGLU MLP, and layers 1-27 are the strict-fp32-router MoE. Norms and the embedding remain bf16 exactly as stored
-//! (the T5 norm kernel reads bf16 gamma and applies no `+1` fold); the router weight and correction bias remain fp32.
+//! SwiGLU MLP, and layers 1-27 are the fp32-router MoE. Norms and the embedding remain bf16 exactly as stored (the T5
+//! norm kernel reads bf16 gamma and applies no `+1` fold); `mlp.gate.weight` is loaded as fp32 (directly if stored F32,
+//! or widened losslessly from source BF16 by [`LoadCtx::f32_plain`]) and `mlp.gate.e_score_correction_bias` remains fp32.
 //! Every EXL3 group is uploaded once. Routed experts are owned by [`gb_cuda::minicpm5_moe::ExpertLayer`], whose decode
 //! pointer tables and prefill bank both reference that one copy.
 
@@ -438,5 +439,57 @@ impl MiniCpm5Weights {
             }
         }
         v
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::pack::Pack;
+    use serde_json::{json, Map, Value};
+    use std::io::Write;
+
+    #[test]
+    fn bf16_router_weight_widens_bit_exact_to_f32_on_load() {
+        let dir = std::env::temp_dir().join(format!("rexl3-minicpm5-bf16-router-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Covers +0.0, positive/negative subnormals, small router weights, +-1.0, pi approx, and +-max finite BF16.
+        let bf16_bits: [u16; 16] = [
+            0x0000, 0x0001, 0x8001, 0x007f, 0x0080, 0x3c80, 0xbc80, 0x3e20, 0xbe20, 0x3f80, 0xbf80, 0x4049, 0xc2f6, 0x477f,
+            0x7f7f, 0xff7f,
+        ];
+        let mut payload = Vec::with_capacity(bf16_bits.len() * 2);
+        for bits in bf16_bits {
+            payload.extend_from_slice(&bits.to_le_bytes());
+        }
+        let mut header = Map::new();
+        header.insert(
+            "model.layers.1.mlp.gate.weight".into(),
+            json!({"dtype": "BF16", "shape": [2, 8], "data_offsets": [0, payload.len()]}),
+        );
+        let text = serde_json::to_vec(&Value::Object(header)).unwrap();
+        let mut f = std::fs::File::create(dir.join("model.safetensors")).unwrap();
+        f.write_all(&(text.len() as u64).to_le_bytes()).unwrap();
+        f.write_all(&text).unwrap();
+        f.write_all(&payload).unwrap();
+        drop(f);
+
+        let pack = Pack::open(&dir).unwrap();
+        // `stage` routes F32 slots (including BF16-stored mlp.gate.weight) through `LoadCtx::f32_plain(..., false)`,
+        // which widens BF16 via `Pack::f32_from_bf16(..., false)`.
+        let widened = pack.f32_from_bf16("model.layers.1.mlp.gate.weight", &[2, 8], false).unwrap();
+        assert_eq!(widened.len(), bf16_bits.len());
+        for (i, (&bits, &got)) in bf16_bits.iter().zip(widened.iter()).enumerate() {
+            let want_bits = (bits as u32) << 16;
+            assert_eq!(
+                got.to_bits(),
+                want_bits,
+                "element {i} (bf16 0x{bits:04x}): got 0x{:08x}, want 0x{want_bits:08x}",
+                got.to_bits()
+            );
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

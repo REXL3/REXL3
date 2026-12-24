@@ -62,7 +62,7 @@ fn source_tensors(c: &MiniCpm5MoeConfig) -> Vec<(String, &'static str, Vec<usize
                 t(format!("{p}.mlp.{n}.weight"), "BF16", vec![rows, cols]);
             }
         } else {
-            t(format!("{p}.mlp.gate.weight"), "F32", vec![c.experts, h]);
+            t(format!("{p}.mlp.gate.weight"), "BF16", vec![c.experts, h]);
             t(format!("{p}.mlp.gate.e_score_correction_bias"), "F32", vec![c.experts]);
             for e in 0..c.experts {
                 for (n, rows, cols) in [

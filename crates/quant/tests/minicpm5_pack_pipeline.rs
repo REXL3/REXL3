@@ -187,7 +187,7 @@ fn the_sparse_minicpm5_checkpoint_reaches_a_full_closed_world_pack_check() {
     let work = dir.join("_pipeline_work");
     std::fs::create_dir_all(&work).unwrap();
 
-    // Inventory: the full source population is closed, with the production counts and strict-F32 router tensors.
+    // Inventory: the full source population is closed, with the production counts and BF16 router weights / F32 biases.
     let inv = inventory(&dir).unwrap();
     assert_eq!(inv.tensors, 13_269);
     assert!(inv.unassigned.is_empty(), "unassigned: {:?}", inv.unassigned.iter().take(8).collect::<Vec<_>>());
@@ -197,12 +197,13 @@ fn the_sparse_minicpm5_checkpoint_reaches_a_full_closed_world_pack_check() {
     let quantized = linear_keys(&inv);
     assert_eq!(quantized.len(), 13_157);
     for layer in 1..28 {
-        for (suffix, shape, role) in
-            [("mlp.gate.weight", vec![160, 2048], "router"), ("mlp.gate.e_score_correction_bias", vec![160], "other")]
-        {
+        for (suffix, dtype, shape, role) in [
+            ("mlp.gate.weight", "BF16", vec![160, 2048], "router"),
+            ("mlp.gate.e_score_correction_bias", "F32", vec![160], "other"),
+        ] {
             let name = format!("model.layers.{layer}.{suffix}");
             let kept = inv.stored.iter().find(|k| k.name == name).unwrap_or_else(|| panic!("{name} is not stored"));
-            assert_eq!((kept.dtype.as_str(), kept.shape.as_slice(), kept.role.as_str()), ("F32", shape.as_slice(), role));
+            assert_eq!((kept.dtype.as_str(), kept.shape.as_slice(), kept.role.as_str()), (dtype, shape.as_slice(), role));
         }
     }
 
@@ -225,7 +226,10 @@ fn the_sparse_minicpm5_checkpoint_reaches_a_full_closed_world_pack_check() {
     assert_eq!(parsed_layout.entries.iter().filter(|e| matches!(e, PackEntry::Stored { .. })).count(), 112);
     for entry in &parsed_layout.entries {
         if let PackEntry::Stored { name, dtypes, write, .. } = entry {
-            if name.ends_with("mlp.gate.weight") || name.ends_with("mlp.gate.e_score_correction_bias") {
+            if name.ends_with("mlp.gate.weight") {
+                assert_eq!(dtypes, &vec!["F32".to_string(), "BF16".to_string()], "{name}");
+                assert_eq!(write.as_deref(), Some("F32"), "{name}");
+            } else if name.ends_with("mlp.gate.e_score_correction_bias") {
                 assert_eq!(dtypes, &vec!["F32".to_string()], "{name}");
                 assert_eq!(write.as_deref(), Some("F32"), "{name}");
             }

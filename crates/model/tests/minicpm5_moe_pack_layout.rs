@@ -53,10 +53,10 @@ fn source_and_pack_configs_export_the_same_closed_world_layout() {
         vec!["attention", "embed", "expert", "head", "mlp", "norm", "router", "shared_expert"]
     );
 
-    // The router is strict fp32; embeddings and norms stay bf16; the head needs no vocab padding rows.
+    // The router weight accepts F32 or source BF16 (written F32, widened on load); bias stays strict F32; embeddings and norms stay bf16; the head needs no vocab padding rows.
     let entries = doc["tensors"].as_array().unwrap();
     let router = entries.iter().find(|e| e["name"] == "model.layers.1.mlp.gate.weight").unwrap();
-    assert_eq!(router["dtypes"], serde_json::json!(["F32"]));
+    assert_eq!(router["dtypes"], serde_json::json!(["F32", "BF16"]));
     assert_eq!(router["write"], "F32");
     let bias = entries.iter().find(|e| e["name"] == "model.layers.1.mlp.gate.e_score_correction_bias").unwrap();
     assert_eq!((bias["dtypes"].clone(), bias["shape"].clone()), (serde_json::json!(["F32"]), serde_json::json!([160])));

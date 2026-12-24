@@ -39,6 +39,8 @@ pub enum Dtype {
     /// BF16 or F16, written BF16 (a tensor the checkpoint ships in BF16 and the loader also takes in F16); a refusal names F16, as
     /// [`Dtype::Half`]'s does.
     Bf16OrF16,
+    /// F32 or BF16, written F32 (a tensor computed in fp32 that a pack may keep in the checkpoint's BF16 and widen on load).
+    F32OrBf16,
 }
 
 impl Dtype {
@@ -48,6 +50,7 @@ impl Dtype {
             Dtype::Half { allow_bf16 } => d == "F16" || (*allow_bf16 && d == "BF16"),
             Dtype::Float => matches!(d, "BF16" | "F16" | "F32"),
             Dtype::Bf16OrF16 => matches!(d, "BF16" | "F16"),
+            Dtype::F32OrBf16 => matches!(d, "F32" | "BF16"),
         }
     }
 
@@ -59,6 +62,7 @@ impl Dtype {
             Dtype::Half { allow_bf16: true } => vec!["F16", "BF16"],
             Dtype::Float => vec!["BF16", "F16", "F32"],
             Dtype::Bf16OrF16 => vec!["BF16", "F16"],
+            Dtype::F32OrBf16 => vec!["F32", "BF16"],
         }
     }
 
@@ -69,6 +73,7 @@ impl Dtype {
             Dtype::Half { .. } => Some("F16"),
             Dtype::Float => None,
             Dtype::Bf16OrF16 => Some("BF16"),
+            Dtype::F32OrBf16 => Some("F32"),
         }
     }
 
@@ -77,6 +82,7 @@ impl Dtype {
             Dtype::Exactly(x) => x.to_string(),
             Dtype::Half { .. } | Dtype::Bf16OrF16 => "F16".into(),
             Dtype::Float => "a floating-point tensor".into(),
+            Dtype::F32OrBf16 => "F32 or BF16".into(),
         }
     }
 }

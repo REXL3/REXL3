@@ -9,8 +9,9 @@
 //! head and no vision tower, and the absence rules below say so before the closed-world check names anything else stray.
 //!
 //! Layer 0 is the dense SwiGLU MLP. Layers 1-27 hold 160 routed experts of three projections each, the plural-named
-//! ungated shared expert (`mlp.shared_experts.*`, not `shared_expert.*`), and the strict-fp32 router: both
-//! `mlp.gate.weight` and `mlp.gate.e_score_correction_bias` are stored F32, never halved.
+//! ungated shared expert (`mlp.shared_experts.*`, not `shared_expert.*`), and the fp32 router: `mlp.gate.weight`
+//! accepts F32 or the source checkpoint's BF16 (widened losslessly to F32 on load) while `mlp.gate.e_score_correction_bias`
+//! is stored F32, never halved.
 
 use super::config::MiniCpm5MoeConfig;
 use crate::pack_layout::{Dtype, Entry, PackLayout, Rule, Tensors};
@@ -36,6 +37,10 @@ impl Decl {
 
     fn f32(&mut self, role: &'static str, name: String, shape: &[usize]) {
         self.stored(role, name, Dtype::Exactly("F32"), shape);
+    }
+
+    fn f32_or_bf16(&mut self, role: &'static str, name: String, shape: &[usize]) {
+        self.stored(role, name, Dtype::F32OrBf16, shape);
     }
 
     /// An EXL3 linear `k -> n` (see [`crate::pack_layout`]: trellis, input and output scales, the `mul1` marker).
@@ -78,10 +83,11 @@ impl Decl {
         self.absent(format!("{p}.mlp.gate."), "layer 0 is the dense MLP");
     }
 
-    /// A routed MoE layer: the strict-F32 sigmoid router, 160 routed experts, and the one ungated shared expert.
+    /// A routed MoE layer: the fp32 sigmoid router (`mlp.gate.weight` in F32 or source BF16 widened on load, bias F32),
+    /// 160 routed experts, and the one ungated shared expert.
     fn moe(&mut self, p: &str, c: &MiniCpm5MoeConfig) {
         let (h, i, si) = (c.hidden, c.moe_intermediate, c.shared_intermediate());
-        self.f32("router", format!("{p}.mlp.gate.weight"), &[c.experts, h]);
+        self.f32_or_bf16("router", format!("{p}.mlp.gate.weight"), &[c.experts, h]);
         self.f32("router", format!("{p}.mlp.gate.e_score_correction_bias"), &[c.experts]);
         for e in 0..c.experts {
             self.exl3("expert", format!("{p}.mlp.experts.{e}.gate_proj"), h, i);
@@ -254,11 +260,11 @@ mod tests {
             &|t| t.get_mut("model.layers.1.mlp.experts.0.gate_proj.trellis").unwrap().1[1] = 64,
             "model.layers.1.mlp.experts.0.gate_proj.trellis: shape [128, 64, 64]",
         );
-        // the router is strict fp32: f16 is refused even though other families store fp16 routers
+        // the router weight accepts F32 or source BF16 (widened on load), never F16; the correction bias stays strict F32
         refused(
             &base,
             &|t| t.get_mut("model.layers.1.mlp.gate.weight").unwrap().0 = "F16".into(),
-            "model.layers.1.mlp.gate.weight: dtype F16, the recipe needs F32",
+            "model.layers.1.mlp.gate.weight: dtype F16, the recipe needs F32 or BF16",
         );
         refused(
             &base,
@@ -308,6 +314,39 @@ mod tests {
             &base,
             &|t| drop(t.insert("model.layers.0.mlp.experts.0.gate_proj.trellis".into(), ("I16".into(), vec![128, 32, 64]))),
             "model.layers.0.mlp.experts.0.gate_proj.trellis: present",
+        );
+    }
+
+    #[test]
+    fn bf16_and_f32_router_weights_are_accepted_while_other_dtypes_are_refused() {
+        let cfg = real();
+        let lay = layout(&cfg);
+        let f32_pack = lay.tensors_at(4);
+        let (errs, claimed) = lay.check(&f32_pack);
+        assert!(errs.is_empty(), "{errs:?}");
+        assert_eq!(claimed.len(), f32_pack.len());
+
+        // A pack that keeps openbmb's source BF16 for every routed layer's mlp.gate.weight passes.
+        let mut bf16_pack = f32_pack.clone();
+        for layer in cfg.first_k_dense..cfg.layers {
+            bf16_pack.get_mut(&format!("model.layers.{layer}.mlp.gate.weight")).unwrap().0 = "BF16".into();
+        }
+        let (errs, bf16_claimed) = lay.check(&bf16_pack);
+        assert!(errs.is_empty(), "{errs:?}");
+        assert_eq!(bf16_claimed, claimed);
+
+        // Invalid dtypes on mlp.gate.weight and BF16 on e_score_correction_bias are still refused.
+        for bad in ["F16", "I8", "I16"] {
+            refused(
+                &bf16_pack,
+                &|t| t.get_mut("model.layers.1.mlp.gate.weight").unwrap().0 = bad.into(),
+                &format!("model.layers.1.mlp.gate.weight: dtype {bad}, the recipe needs F32 or BF16"),
+            );
+        }
+        refused(
+            &bf16_pack,
+            &|t| t.get_mut("model.layers.1.mlp.gate.e_score_correction_bias").unwrap().0 = "BF16".into(),
+            "model.layers.1.mlp.gate.e_score_correction_bias: dtype BF16, the recipe needs F32",
         );
     }
 

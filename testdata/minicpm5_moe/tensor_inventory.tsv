@@ -13,7 +13,7 @@ model.layers.{L}.self_attn.o_proj.weight	BF16	2048,4096	0-27
 model.layers.{L}.mlp.gate_proj.weight	BF16	8192,2048	0
 model.layers.{L}.mlp.up_proj.weight	BF16	8192,2048	0
 model.layers.{L}.mlp.down_proj.weight	BF16	2048,8192	0
-model.layers.{L}.mlp.gate.weight	F32	160,2048	1-27
+model.layers.{L}.mlp.gate.weight	BF16	160,2048	1-27
 model.layers.{L}.mlp.gate.e_score_correction_bias	F32	160	1-27
 model.layers.{L}.mlp.experts.{E}.gate_proj.weight	BF16	512,2048	1-27
 model.layers.{L}.mlp.experts.{E}.up_proj.weight	BF16	512,2048	1-27

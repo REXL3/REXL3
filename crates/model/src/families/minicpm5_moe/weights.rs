@@ -6,9 +6,10 @@
 //! binding after a pack scan and records the file extent of every slot. Nothing here reads weight payloads or touches the device;
 //! `device.rs` executes the plan.
 //!
-//! MiniCPM5's plain tensors are used exactly as stored: embedding and all RMSNorm gammas are BF16 (the T5 norm kernel reads BF16
-//! weights, with no `(1 + w)` fold), and the router weight and correction bias are strict FP32. Every EXL3 linear must be a
-//! bias-free whole-bit `mul1` group; mixed whole widths across experts are legal, half-widths are not.
+//! MiniCPM5's plain tensors are used as stored except for `mlp.gate.weight`, which accepts F32 or source BF16 and is
+//! widened losslessly to F32 on load so the router always computes in fp32: embedding and all RMSNorm gammas are BF16
+//! (the T5 norm kernel reads BF16 weights, with no `(1 + w)` fold), and the router correction bias is strict FP32. Every
+//! EXL3 linear must be a bias-free whole-bit `mul1` group; mixed whole widths across experts are legal, half-widths are not.
 
 use super::config::MiniCpm5MoeConfig;
 use super::inventory;
@@ -114,6 +115,11 @@ fn specification(name: &str) -> (&'static str, Kind) {
     }
 }
 
+/// Whether an on-disk `source_dtype` is accepted for a slot whose device dtype is `device_dtype`.
+fn source_dtype_accepted(name: &str, source_dtype: &str, device_dtype: &str) -> bool {
+    source_dtype == device_dtype || (name.ends_with(".mlp.gate.weight") && source_dtype == "BF16")
+}
+
 /// The accounting region a tensor lands in.
 fn region_name(name: &str) -> String {
     if let Some(rest) = name.strip_prefix("model.layers.") {
@@ -153,8 +159,9 @@ impl WeightMap {
                 continue;
             };
             let (want_dtype, kind) = specification(name);
-            if dtype != want_dtype {
-                errors.push(format!("{name}: dtype {dtype}, the weight map needs {want_dtype}"));
+            if !source_dtype_accepted(name, dtype, want_dtype) {
+                let need = if name.ends_with(".mlp.gate.weight") { "F32 or BF16" } else { want_dtype };
+                errors.push(format!("{name}: dtype {dtype}, the weight map needs {need}"));
                 continue;
             }
             if kind == Kind::Exl3Part && name.ends_with(".trellis") && shape.len() == 3 {
@@ -181,7 +188,7 @@ impl WeightMap {
                     regions.push(Region { name: region, bytes: 0 });
                     (regions.len() - 1) as u32
                 });
-                let size = gb_exl3::checkpoint::dtype_size(dtype).unwrap_or(0);
+                let size = gb_exl3::checkpoint::dtype_size(want_dtype).unwrap_or(0);
                 let bytes = shape.iter().fold(size, |n, &d| n.saturating_mul(d as u64));
                 let r = &mut regions[id as usize];
                 let offset = round_up(r.bytes);
@@ -192,7 +199,7 @@ impl WeightMap {
             };
             slots.insert(
                 name.clone(),
-                Slot { name: name.clone(), dtype: dtype.to_string(), shape: shape.clone(), kind, source: None, destination },
+                Slot { name: name.clone(), dtype: want_dtype.to_string(), shape: shape.clone(), kind, source: None, destination },
             );
         }
         for r in &mut regions {
@@ -391,5 +398,30 @@ mod tests {
         t.get_mut("model.layers.1.mlp.gate.weight").unwrap().0 = "F16".into();
         let errs = WeightMap::bind(&cfg, &t).unwrap_err();
         assert!(has(&errs, "model.layers.1.mlp.gate.weight"), "{errs:?}");
+
+        let mut t = lay.tensors_at(4);
+        t.get_mut("model.layers.1.mlp.gate.e_score_correction_bias").unwrap().0 = "BF16".into();
+        let errs = WeightMap::bind(&cfg, &t).unwrap_err();
+        assert!(has(&errs, "model.layers.1.mlp.gate.e_score_correction_bias"), "{errs:?}");
+    }
+
+    #[test]
+    fn bf16_router_weights_bind_to_f32_device_slots_with_identical_upload_accounting() {
+        let cfg = real();
+        let f32_tensors = inventory::layout(&cfg).tensors_at(4);
+        let f32_map = WeightMap::bind(&cfg, &f32_tensors).unwrap();
+
+        let mut bf16_tensors = f32_tensors.clone();
+        for layer in cfg.first_k_dense..cfg.layers {
+            bf16_tensors.get_mut(&format!("model.layers.{layer}.mlp.gate.weight")).unwrap().0 = "BF16".into();
+        }
+        let bf16_map = WeightMap::bind(&cfg, &bf16_tensors).unwrap();
+        assert_eq!(bf16_map.upload_bytes(), f32_map.upload_bytes());
+        assert_eq!(bf16_map.payload_bytes(), f32_map.payload_bytes());
+        for layer in cfg.first_k_dense..cfg.layers {
+            let slot = &bf16_map.slots[&format!("model.layers.{layer}.mlp.gate.weight")];
+            assert_eq!(slot.dtype, "F32", "device slot is fp32 after BF16 widening on load");
+            assert_eq!(slot.destination.as_ref().unwrap().bytes, (cfg.experts * cfg.hidden * 4) as u64);
+        }
     }
 }

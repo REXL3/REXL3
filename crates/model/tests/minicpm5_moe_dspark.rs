@@ -10,7 +10,11 @@
 //!
 //! Needs a device for the GPU tests (every one skips with `not run: ...` without it) and:
 //!   * `REXL3_MINICPM5_DIR`: path to a target pack (a full-geometry 1-bit synthetic pack suffices for bit-exactness);
-//!   * `REXL3_DSPARK5_DIR`: path to the `MiniCPM5-15B-A2.5B-DSpark` draft checkpoint;
+//!   * `REXL3_DSPARK5_DIR`: path to the original unquantized BF16 `MiniCPM5-15B-A2.5B-DSpark` draft checkpoint.
+//!     Four tests (`the_draft_inventory_is_closed_world`, `the_plan_is_the_allocation_with_the_draft_attached`,
+//!     `the_context_kv_is_the_host_reference`, and `the_block_forward_matches_a_host_reference`) read tensors of the
+//!     original drafter by name or check its unquantized weight footprint, so they fail when `REXL3_DSPARK5_DIR`
+//!     points at an EXL3-quantized drafter; the remaining engine and speculative tests work with either.
 //!   * `REXL3_MINICPM5_REAL_DIR`: path to a real quantized target pack (for the `#[ignore]`d acceptance test).
 //!
 //! ```text

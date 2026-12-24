@@ -13,7 +13,7 @@
 //! * A layer's 512 experts of one projection share one width and one codebook (the grouped expert kernels take them as one
 //!   set); a pack that breaks this is refused by name.
 
-use super::config::{FfnKind, MixerKind, NemoChonkConfig, DIM, STREAMS, VOCAB};
+use super::config::{DsaShape, FfnKind, MixerKind, NemoChonkConfig, DIM, STREAMS, VOCAB};
 use super::inventory;
 use crate::error::ModelError;
 use crate::loadctx::LoadCtx;
@@ -214,37 +214,7 @@ impl NemoChonkWeights {
                         o_norm: ctx.f32_from_bf16(pack, &format!("{a}.o_norm.weight"), &[g.heads * g.value_dim], false)?,
                     }))
                 }
-                MixerKind::Dsa => {
-                    let d = &cfg.dsa;
-                    let i = format!("{a}.indexer");
-                    let iq = d.index_heads * d.index_dim;
-                    let f32w =
-                        |ctx: &mut LoadCtx<'p>, n: &str, w: usize| ctx.f32_from_bf16(pack, &format!("{i}.{n}"), &[w], false);
-                    let indexer = IndexerWeights {
-                        wq_b: ctx.raw16(pack, &format!("{i}.wq_b.weight"), "BF16", &[iq, DIM])?,
-                        wq_b_scale: ctx.f32_plain(
-                            pack,
-                            &format!("{i}.wq_b.qscale_weight"),
-                            &[iq, DIM / inventory::SOURCE_SCALE_BLOCK],
-                            false,
-                        )?,
-                        wk: ctx.raw16(pack, &format!("{i}.wk.weight"), "BF16", &[d.index_dim, DIM])?,
-                        weights_proj: ctx.raw16(pack, &format!("{i}.weights_proj.weight"), "BF16", &[d.index_heads, DIM])?,
-                        k_norm_w: f32w(ctx, "k_norm.weight", d.index_dim)?,
-                        k_norm_b: f32w(ctx, "k_norm.bias", d.index_dim)?,
-                        q_norm_w: f32w(ctx, "q_input_norm.weight", DIM)?,
-                        q_norm_b: f32w(ctx, "q_input_norm.bias", DIM)?,
-                    };
-                    MixerWeights::Dsa(Box::new(DsaWeights {
-                        read: rd,
-                        write: wr,
-                        wq: ctx.group(pack, &format!("{a}.wq"))?,
-                        wk: ctx.group(pack, &format!("{a}.wk"))?,
-                        wv: ctx.group(pack, &format!("{a}.wv"))?,
-                        wo: ctx.group(pack, &format!("{a}.wo"))?,
-                        indexer,
-                    }))
-                }
+                MixerKind::Dsa => MixerWeights::Dsa(Box::new(dsa(ctx, pack, &a, &cfg.dsa, rd, wr)?)),
             };
             let ffn = match b.ffn {
                 None => None,
@@ -259,34 +229,22 @@ impl NemoChonkWeights {
                 }
                 // the source keeps the mixture under the mixer's sublayer
                 Some((FfnKind::LatentMoe, _)) => {
-                    let m = &cfg.moe;
-                    let mut expert_w1 = Vec::with_capacity(m.experts);
-                    let mut expert_w2 = Vec::with_capacity(m.experts);
-                    for e in 0..m.experts {
-                        expert_w1.push(ctx.group(pack, &format!("{l}.experts.{e}.w1"))?);
-                        expert_w2.push(ctx.group(pack, &format!("{l}.experts.{e}.w2"))?);
-                    }
-                    uniform(&expert_w1, &format!("{l}.experts.*.w1"))?;
-                    uniform(&expert_w2, &format!("{l}.experts.*.w2"))?;
-                    Some(FfnWeights::Moe(Box::new(MoeWeights {
-                        read: read(ctx, pack, &format!("{l}.ffn_connection.reader.read_logit"), &format!("{l}.ffn_norm.weight"))?,
-                        write: write(pack, &format!("{l}.ffn_connection"))?,
-                        gate: ctx.raw16(pack, &format!("{l}.gate.weight"), "BF16", &[m.experts, DIM])?,
-                        router_bias: ctx.f32_plain(pack, &format!("{l}.router_biases"), &[m.experts], false)?,
-                        down: ctx.group(pack, &format!("{l}.routed_expert_down_proj"))?,
-                        up: ctx.group(pack, &format!("{l}.routed_expert_up_proj"))?,
-                        expert_w1,
-                        expert_w2,
-                        expert_norm: ctx.f32_from_bf16(pack, &format!("{l}.routed_expert_norm.weight"), &[m.latent], false)?,
-                        shared_w1: ctx.group(pack, &format!("{l}.shared_experts.w1"))?,
-                        shared_w2: ctx.group(pack, &format!("{l}.shared_experts.w2"))?,
-                        shortcut_read: read(
-                            ctx,
-                            pack,
-                            &format!("{l}.shortcut_moe_reader.read_logit"),
-                            &format!("{l}.shortcut_moe_pre_norm.weight"),
-                        )?,
-                    })))
+                    let rd = read(ctx, pack, &format!("{l}.ffn_connection.reader.read_logit"), &format!("{l}.ffn_norm.weight"))?;
+                    let sc = read(
+                        ctx,
+                        pack,
+                        &format!("{l}.shortcut_moe_reader.read_logit"),
+                        &format!("{l}.shortcut_moe_pre_norm.weight"),
+                    )?;
+                    Some(FfnWeights::Moe(Box::new(moe(
+                        ctx,
+                        pack,
+                        &l,
+                        cfg,
+                        rd,
+                        write(pack, &format!("{l}.ffn_connection"))?,
+                        sc,
+                    )?)))
                 }
             };
             blocks.push(BlockWeights { mixer, ffn });
@@ -297,6 +255,119 @@ impl NemoChonkWeights {
             final_read: read(ctx, pack, "wide_residual_readout.read_logit", "norm.weight")?,
             head: ctx.group(pack, "output")?,
         })
+    }
+}
+
+/// One sparse-attention layer's weights under `a` (`layers.<i>.attention` or `mtp_layers.0.attention`).
+fn dsa<'p>(
+    ctx: &mut LoadCtx<'p>,
+    pack: &'p Pack,
+    a: &str,
+    d: &DsaShape,
+    read: ReadWeights,
+    write: WriteWeights,
+) -> Result<DsaWeights, ModelError> {
+    let i = format!("{a}.indexer");
+    let iq = d.index_heads * d.index_dim;
+    let f32w = |ctx: &mut LoadCtx<'p>, n: &str, w: usize| ctx.f32_from_bf16(pack, &format!("{i}.{n}"), &[w], false);
+    let indexer = IndexerWeights {
+        wq_b: ctx.raw16(pack, &format!("{i}.wq_b.weight"), "BF16", &[iq, DIM])?,
+        wq_b_scale: ctx.f32_plain(pack, &format!("{i}.wq_b.qscale_weight"), &[iq, DIM / inventory::SOURCE_SCALE_BLOCK], false)?,
+        wk: ctx.raw16(pack, &format!("{i}.wk.weight"), "BF16", &[d.index_dim, DIM])?,
+        weights_proj: ctx.raw16(pack, &format!("{i}.weights_proj.weight"), "BF16", &[d.index_heads, DIM])?,
+        k_norm_w: f32w(ctx, "k_norm.weight", d.index_dim)?,
+        k_norm_b: f32w(ctx, "k_norm.bias", d.index_dim)?,
+        q_norm_w: f32w(ctx, "q_input_norm.weight", DIM)?,
+        q_norm_b: f32w(ctx, "q_input_norm.bias", DIM)?,
+    };
+    Ok(DsaWeights {
+        read,
+        write,
+        wq: ctx.group(pack, &format!("{a}.wq"))?,
+        wk: ctx.group(pack, &format!("{a}.wk"))?,
+        wv: ctx.group(pack, &format!("{a}.wv"))?,
+        wo: ctx.group(pack, &format!("{a}.wo"))?,
+        indexer,
+    })
+}
+
+/// One latent mixture of experts under `l` (the mixer's sublayer, or `mtp_layers.0`).
+fn moe<'p>(
+    ctx: &mut LoadCtx<'p>,
+    pack: &'p Pack,
+    l: &str,
+    cfg: &NemoChonkConfig,
+    read: ReadWeights,
+    write: WriteWeights,
+    shortcut_read: ReadWeights,
+) -> Result<MoeWeights, ModelError> {
+    let m = &cfg.moe;
+    let mut expert_w1 = Vec::with_capacity(m.experts);
+    let mut expert_w2 = Vec::with_capacity(m.experts);
+    for e in 0..m.experts {
+        expert_w1.push(ctx.group(pack, &format!("{l}.experts.{e}.w1"))?);
+        expert_w2.push(ctx.group(pack, &format!("{l}.experts.{e}.w2"))?);
+    }
+    uniform(&expert_w1, &format!("{l}.experts.*.w1"))?;
+    uniform(&expert_w2, &format!("{l}.experts.*.w2"))?;
+    Ok(MoeWeights {
+        read,
+        write,
+        gate: ctx.raw16(pack, &format!("{l}.gate.weight"), "BF16", &[m.experts, DIM])?,
+        router_bias: ctx.f32_plain(pack, &format!("{l}.router_biases"), &[m.experts], false)?,
+        down: ctx.group(pack, &format!("{l}.routed_expert_down_proj"))?,
+        up: ctx.group(pack, &format!("{l}.routed_expert_up_proj"))?,
+        expert_w1,
+        expert_w2,
+        expert_norm: ctx.f32_from_bf16(pack, &format!("{l}.routed_expert_norm.weight"), &[m.latent], false)?,
+        shared_w1: ctx.group(pack, &format!("{l}.shared_experts.w1"))?,
+        shared_w2: ctx.group(pack, &format!("{l}.shared_experts.w2"))?,
+        shortcut_read,
+    })
+}
+
+/// The MTP block (`mtp_layers.0`, `mtp_linear`, `mtp_norm*`): one sparse-attention layer with its own indexer and one latent
+/// mixture of experts on ONE residual stream. It has no connection scalars, so the `read` / `write` parts of its
+/// [`DsaWeights`] and [`MoeWeights`] carry zero logits and only their norm weights mean anything: `attention.read.norm` =
+/// `attention_norm`, `moe.read.norm` = `ffn_norm` (the shared expert's input), `moe.shortcut_read.norm` =
+/// `shortcut_moe_pre_norm` (the routed input). Loaded beside [`NemoChonkWeights`], never inside it.
+pub struct MtpWeights {
+    /// `mtp_linear`: EXL3, 6,144 -> 3,072.
+    pub linear: Exl3Weights,
+    /// f32 `[3072]`: `mtp_norm_e` (on the embedding row), `mtp_norm_h` (on the trunk's hidden row), `mtp_norm` (the output).
+    pub norm_e: DevBuf,
+    pub norm_h: DevBuf,
+    pub norm_out: DevBuf,
+    pub attention: DsaWeights,
+    pub moe: MoeWeights,
+}
+
+impl MtpWeights {
+    /// The MTP block of `pack`, or `None` when the configuration has none (a truncated pack). Run after
+    /// [`NemoChonkWeights::load`] (which checks every tensor of the pack, these included) and before [`LoadCtx::finish`].
+    pub fn load<'p>(ctx: &mut LoadCtx<'p>, pack: &'p Pack, cfg: &NemoChonkConfig) -> Result<Option<Self>, ModelError> {
+        let Some(m) = &cfg.mtp else {
+            return Ok(None);
+        };
+        let l = "mtp_layers.0";
+        let none = |ctx: &mut LoadCtx<'p>, norm: &str| -> Result<ReadWeights, ModelError> {
+            Ok(ReadWeights { logit: [0.0; STREAMS], norm: ctx.f32_from_bf16(pack, norm, &[DIM], false)? })
+        };
+        let zero = || WriteWeights { write_logit: [0.0; STREAMS], retention_logit: [0.0; STREAMS] };
+        let att_read = none(ctx, &format!("{l}.attention_norm.weight"))?;
+        let attention = dsa(ctx, pack, &format!("{l}.attention"), &m.dsa, att_read, zero())?;
+        let ffn = none(ctx, &format!("{l}.ffn_norm.weight"))?;
+        let short = none(ctx, &format!("{l}.shortcut_moe_pre_norm.weight"))?;
+        let moe = moe(ctx, pack, l, cfg, ffn, zero(), short)?;
+        let f = |ctx: &mut LoadCtx<'p>, n: &str| ctx.f32_from_bf16(pack, n, &[DIM], false);
+        Ok(Some(Self {
+            linear: ctx.group(pack, "mtp_linear")?,
+            norm_e: f(ctx, "mtp_norm_e.weight")?,
+            norm_h: f(ctx, "mtp_norm_h.weight")?,
+            norm_out: f(ctx, "mtp_norm.weight")?,
+            attention,
+            moe,
+        }))
     }
 }
 

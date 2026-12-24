@@ -249,6 +249,8 @@ mod ffi {
             n_exp: i32,
             e_lo: i32,
             e_hi: i32,
+            e_stride: i32,
+            own_mask: *const u64,
             gemm_only: i32,
             limit: f32,
             stream: *mut c_void,
@@ -274,6 +276,141 @@ mod ffi {
             dst: *mut c_void,
             rows: i32,
             half_f16: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        pub fn gb_dsv4_reduce_sk_f32(
+            partials: *const c_void,
+            out_f32: *mut c_void,
+            sk_local: i32,
+            count: usize,
+            stream: *mut c_void,
+        ) -> i32;
+        pub fn gb_dsv4_moe_scatter_local(
+            shared_partial_f32: *const c_void,
+            y: *const c_void,
+            picks: *const i32,
+            pinv: *const i32,
+            wpack: *const c_void,
+            part_out_f32: *mut c_void,
+            rows: i32,
+            topk: i32,
+            h: i32,
+            e_lo: i32,
+            e_hi: i32,
+            e_stride: i32,
+            own_mask: *const u64,
+            stream: *mut c_void,
+        ) -> i32;
+        pub fn gb_dsv4_moe_scatter_local_f16(
+            shared_partial_f32: *const c_void,
+            y: *const c_void,
+            picks: *const i32,
+            pinv: *const i32,
+            wpack: *const c_void,
+            part_out_f16: *mut c_void,
+            rows: i32,
+            topk: i32,
+            h: i32,
+            e_lo: i32,
+            e_hi: i32,
+            e_stride: i32,
+            own_mask: *const u64,
+            stream: *mut c_void,
+        ) -> i32;
+        pub fn gb_dsv4_moe_finalize_part(
+            moe_out_f32: *mut c_void,
+            shared_out_f16: *mut c_void,
+            add_shared_f16: i32,
+            count: usize,
+            stream: *mut c_void,
+        ) -> i32;
+        pub fn gb_dsv4_moe_finalize_part_f16(
+            r0_f16: *const c_void,
+            r1_f16: *const c_void,
+            shared_out_f16: *mut c_void,
+            moe_out_f32: *mut c_void,
+            count: usize,
+            add_shared_f16: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        pub fn gb_dsv4_quant_f16_to_e4m3_row(
+            src_f16: *const c_void,
+            dst_packed: *mut c_void,
+            rows: i32,
+            cols: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        pub fn gb_dsv4_dequant_interleave_e4m3_to_f16(
+            left_packed: *const c_void,
+            right_packed: *const c_void,
+            dst_f16: *mut c_void,
+            rows: i32,
+            half_cols: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        pub fn gb_dsv4_moe_scatter_local_f16_sh16(
+            shared_partial_f16: *const c_void,
+            y: *const c_void,
+            picks: *const i32,
+            pinv: *const i32,
+            wpack: *const c_void,
+            part_out_f16: *mut c_void,
+            rows: i32,
+            topk: i32,
+            h: i32,
+            e_lo: i32,
+            e_hi: i32,
+            e_stride: i32,
+            own_mask: *const u64,
+            stream: *mut c_void,
+        ) -> i32;
+        pub fn gb_dsv4_moe_scatter_local_e4m3(
+            shared_partial_f32: *const c_void,
+            y: *const c_void,
+            picks: *const i32,
+            pinv: *const i32,
+            wpack: *const c_void,
+            dst_packed: *mut c_void,
+            rows: i32,
+            topk: i32,
+            h: i32,
+            e_lo: i32,
+            e_hi: i32,
+            e_stride: i32,
+            own_mask: *const u64,
+            stream: *mut c_void,
+        ) -> i32;
+        pub fn gb_dsv4_moe_finalize_part_e4m3(
+            r0_packed: *const c_void,
+            r1_packed: *const c_void,
+            shared_out_f16: *mut c_void,
+            moe_out_f32: *mut c_void,
+            rows: i32,
+            h: i32,
+            add_shared_f16: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        pub fn gb_dsv4_add_e4m3_pair_to_f16(
+            r0_packed: *const c_void,
+            r1_packed: *const c_void,
+            out_f16: *mut c_void,
+            rows: i32,
+            h: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        pub fn gb_dsv4_add_f16_pair(
+            r0_f16: *const c_void,
+            r1_f16: *const c_void,
+            out_f16: *mut c_void,
+            count: usize,
+            stream: *mut c_void,
+        ) -> i32;
+        pub fn gb_dsv4_interleave_f16_to_f32(
+            left_f16: *const c_void,
+            right_f16: *const c_void,
+            dst_f32: *mut c_void,
+            rows: i32,
+            half_cols: i32,
             stream: *mut c_void,
         ) -> i32;
         pub fn gb_dsv4_sqrtsoftplus(x: *const c_void, y: *mut c_void, n: i32, s: *mut c_void) -> i32;
@@ -486,10 +623,15 @@ pub fn runtime_env(key: &str) -> Option<String> {
     std::env::var(key).ok()
 }
 
+/// Rows up to which a step runs the decode kernels: the router's small-row product, the experts' pre-rotated outputs and
+/// [`moe_top_p`]'s pruning. Wider steps run other kernels, which round differently (`launch_router_logits` in `csrc/dsv4_moe.cu` holds
+/// the same number), so a family whose replies must not depend on the step's width keeps its steps at or under this.
+pub const SMALL_STEP_ROWS: usize = 16;
+
 /// Routed-expert top-p pruning threshold for a step of `rows` rows. The default is `1.0`, which disables the pruning;
 /// `REXL3_DSV41_MOE_TOPP` (a finite value above 0) sets it for steps of at most 16 rows. Above 16 rows it is always `1.0`.
 pub fn moe_top_p(rows: usize) -> f32 {
-    if rows > 16 {
+    if rows > SMALL_STEP_ROWS {
         return 1.0;
     }
     let default_top_p = 1.0;
@@ -1435,7 +1577,7 @@ impl Layout {
         let g = at(slots * inter * 2);
         let u = at(slots * inter * 2);
         let align256 = |v: usize| (v + 255) & !255;
-        let z_slots = slots.min(16 * topk);
+        let z_slots = slots.min(SMALL_STEP_ROWS * topk);
         let fast_need = if hidden == 5120 {
             2 * align256(slots * 4) + 256 + align256(2 * slots * hidden * 2) + align256(4 * z_slots * inter * 4)
         } else {
@@ -1449,6 +1591,11 @@ impl Layout {
 }
 
 impl MoeScratch {
+    /// The model's hidden width: the row length of the packed expert outputs.
+    pub fn hidden(&self) -> usize {
+        self.hidden
+    }
+
     /// The bytes [`Self::new`] allocates, from the same layout: what admission charges for the routed block.
     pub fn bytes_for(rows: usize, topk: usize, hidden: usize, inter: usize, experts: usize) -> u64 {
         Self::bytes_for_min_arena(rows, topk, hidden, inter, experts, 0)
@@ -1828,7 +1975,9 @@ pub fn interleave_o_halves(
 }
 
 /// Fast grouped MoE for one rank of a tensor-parallel group whose owned experts `own_range` (`[e_lo, e_hi)`) are all resident:
-/// zero host stream syncs, 5 compute launches + 1 fixed-size `slots * h * 2` byte swap into `y_peer` + 1 scatter launch.
+/// zero host stream syncs, 5 compute launches + the caller's swap into `y_peer` + 1 scatter launch. `swap_y(y, y_peer, offsets, bytes, st)`
+/// must put the peer's slots at their places in `y_peer`: slots `[offsets[own.start], offsets[own.end])` of `y` are this rank's (`offsets` is
+/// device memory), the scatter reads every other slot from `y_peer`, and `bytes` is the whole packed array.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_experts_resident_tp<F>(
     s: &mut MoeScratch,
@@ -1847,12 +1996,164 @@ pub fn moe_experts_resident_tp<F>(
     st: &Stream,
 ) -> Result<MoeStats, CudaError>
 where
-    F: FnMut(&DevBuf, &mut DevBuf, usize, &Stream) -> Result<(), CudaError>,
+    F: FnMut(&DevBuf, &mut DevBuf, &DevBuf, usize, &Stream) -> Result<(), CudaError>,
 {
     let (topk, h, inter, experts) = (s.topk, s.hidden, s.inter, s.experts);
     let slots = rows * topk;
     if rows == 0 || rows > s.rows || y_peer.bytes() < slots * h * 2 {
         return Err(CudaError(1));
+    }
+    let align256 = |x: usize| (x + 255) & !255;
+    let z_slots = if rows <= SMALL_STEP_ROWS && !gemm_only { slots } else { 0 };
+    let need = 2 * align256(slots * 4) + 256 + align256(2 * slots * h * 2) + align256(4 * z_slots * inter * 4);
+    let x_off = Layout::of(s.rows, s.topk, s.hidden, s.inter, s.experts).x;
+    let tail_avail = s.arena.bytes().saturating_sub(x_off);
+    let (ws_ptr, ws_len) = if tail_avail >= need {
+        (s.x.ptr(), tail_avail)
+    } else {
+        s.ensure_workspace(need)?;
+        (s.ws.ptr(), s.ws.bytes())
+    };
+    unsafe {
+        CudaError::check(ffi::gb_dsv4_moe_fast_experts_tp_pre(
+            hidden_in.ptr(),
+            picks.ptr() as *const i32,
+            wts.ptr(),
+            descs.ptr(),
+            s.counts.ptr() as *mut i32,
+            s.offsets.ptr() as *mut i32,
+            s.perm.ptr() as *mut i32,
+            s.pinv.ptr() as *mut i32,
+            s.wpack.ptr(),
+            s.act.ptr(),
+            s.y.ptr(),
+            ws_ptr,
+            ws_len,
+            i32_of(rows)?,
+            i32_of(topk)?,
+            i32_of(h)?,
+            i32_of(inter)?,
+            i32_of(experts)?,
+            i32_of(own_range.start)?,
+            i32_of(own_range.end)?,
+            1,
+            core::ptr::null(),
+            i32_of(gemm_only as usize)?,
+            limit,
+            st.raw(),
+        ))?;
+    }
+    swap_y(&s.y, y_peer, &s.offsets, slots * h * 2, st)?;
+    unsafe {
+        CudaError::check(ffi::gb_dsv4_moe_fast_experts_tp_post(
+            shared_f16.ptr(),
+            s.y.ptr(),
+            y_peer.ptr(),
+            s.offsets.ptr() as *const i32,
+            s.pinv.ptr() as *const i32,
+            s.wpack.ptr(),
+            moe_out_f32.ptr(),
+            i32_of(rows)?,
+            i32_of(topk)?,
+            i32_of(h)?,
+            i32_of(own_range.start)?,
+            i32_of(own_range.end)?,
+            st.raw(),
+        ))?;
+    }
+    Ok(MoeStats { active: slots.min(own_range.len()), launches: 6, slots })
+}
+
+/// Sum `sk_local` consecutive `[count]` f32 split-K slabs into one `[count]` f32 output buffer in exact split order.
+pub fn reduce_sk_f32(
+    partials: &DevBuf,
+    out_f32: &mut DevBuf,
+    sk_local: usize,
+    count: usize,
+    st: &Stream,
+) -> Result<(), CudaError> {
+    if sk_local == 0 || count == 0 || partials.bytes() < sk_local * count * 4 || out_f32.bytes() < count * 4 {
+        return Err(CudaError(1));
+    }
+    unsafe { CudaError::check(ffi::gb_dsv4_reduce_sk_f32(partials.ptr(), out_f32.ptr(), i32_of(sk_local)?, count, st.raw())) }
+}
+
+/// Elementwise symmetric sum of two f16 vectors into f16 (`out = f16(f32(r0) + f32(r1))`).
+pub fn add_f16_pair(r0: &DevBuf, r1: &DevBuf, out: &mut DevBuf, count: usize, st: &Stream) -> Result<(), CudaError> {
+    if count == 0 || r0.bytes() < count * 2 || r1.bytes() < count * 2 || out.bytes() < count * 2 {
+        return Err(CudaError(1));
+    }
+    unsafe { CudaError::check(ffi::gb_dsv4_add_f16_pair(r0.ptr(), r1.ptr(), out.ptr(), count, st.raw())) }
+}
+
+/// Interleave `[rows, half_cols]` f16 left + right halves directly into `[rows, 2 * half_cols]` f32.
+pub fn interleave_f16_to_f32(
+    left: &DevBuf,
+    right: &DevBuf,
+    dst_f32: &mut DevBuf,
+    rows: usize,
+    half_cols: usize,
+    st: &Stream,
+) -> Result<(), CudaError> {
+    let half_b = rows * half_cols * 2;
+    if rows == 0 || half_cols == 0 || left.bytes() < half_b || right.bytes() < half_b || dst_f32.bytes() < rows * half_cols * 8 {
+        return Err(CudaError(1));
+    }
+    unsafe {
+        CudaError::check(ffi::gb_dsv4_interleave_f16_to_f32(
+            left.ptr(),
+            right.ptr(),
+            dst_f32.ptr(),
+            i32_of(rows)?,
+            i32_of(half_cols)?,
+            st.raw(),
+        ))
+    }
+}
+
+/// Reduced-exchange fast grouped MoE for one rank of a TP2 group: computes only this rank's owned experts,
+/// joins the side-stream shared expert (if any), locally scatters owned experts (+ sharded f32 shared partial if present)
+/// into `[rows, h]` f32 `moe_out_f32`, calls `reduce_part` to sum `moe_out_f32` across ranks (3x smaller than full-`y`),
+/// and finalizes (`add_shared_f16` when shared expert was replicated + mirrors f16 into `shared_f16` for `HcPost`).
+#[allow(clippy::too_many_arguments)]
+pub fn moe_experts_resident_tp_reduced<J, R>(
+    s: &mut MoeScratch,
+    descs: &DevBuf,
+    own_spec: (usize, usize, usize),
+    own_mask: Option<&[u64; 6]>,
+    mut join_shared: Option<J>,
+    shared_partial_f32: Option<&DevBuf>,
+    mut reduce_part: R,
+    rows: usize,
+    gemm_only: bool,
+    hidden_in: &DevBuf,
+    shared_f16: &mut DevBuf,
+    picks: &DevBuf,
+    wts: &DevBuf,
+    moe_out_f32: &mut DevBuf,
+    limit: f32,
+    st: &Stream,
+) -> Result<MoeStats, CudaError>
+where
+    J: FnMut(&Stream) -> Result<(), CudaError>,
+    R: FnMut(&mut DevBuf, usize, &Stream) -> Result<(), CudaError>,
+{
+    let (e_lo, e_hi, e_stride) = own_spec;
+    let mask_ptr = own_mask.map_or(core::ptr::null(), |m| m.as_ptr());
+    let own_count = own_mask.map_or_else(
+        || if e_stride <= 1 { e_hi.saturating_sub(e_lo) } else { e_hi.saturating_sub(e_lo).div_ceil(e_stride) },
+        |m| m.iter().map(|w| w.count_ones() as usize).sum(),
+    );
+    let (topk, h, inter, experts) = (s.topk, s.hidden, s.inter, s.experts);
+    let slots = rows * topk;
+    let elems = rows * h;
+    if rows == 0 || rows > s.rows || moe_out_f32.bytes() < elems * 4 || shared_f16.bytes() < elems * 2 {
+        return Err(CudaError(1));
+    }
+    if let Some(sp) = shared_partial_f32 {
+        if sp.bytes() < elems * 4 {
+            return Err(CudaError(1));
+        }
     }
     let align256 = |x: usize| (x + 255) & !255;
     let z_slots = if rows <= 16 && !gemm_only { slots } else { 0 };
@@ -1885,32 +2186,511 @@ where
             i32_of(h)?,
             i32_of(inter)?,
             i32_of(experts)?,
-            i32_of(own_range.start)?,
-            i32_of(own_range.end)?,
+            i32_of(e_lo)?,
+            i32_of(e_hi)?,
+            i32_of(e_stride)?,
+            mask_ptr,
             i32_of(gemm_only as usize)?,
             limit,
             st.raw(),
         ))?;
     }
-    swap_y(&s.y, y_peer, slots * h * 2, st)?;
+    if let Some(j) = join_shared.as_mut() {
+        j(st)?;
+    }
+    let sp_ptr = shared_partial_f32.map_or(core::ptr::null(), |b| b.ptr());
     unsafe {
-        CudaError::check(ffi::gb_dsv4_moe_fast_experts_tp_post(
-            shared_f16.ptr(),
+        CudaError::check(ffi::gb_dsv4_moe_scatter_local(
+            sp_ptr,
             s.y.ptr(),
-            y_peer.ptr(),
-            s.offsets.ptr() as *const i32,
+            picks.ptr() as *const i32,
             s.pinv.ptr() as *const i32,
             s.wpack.ptr(),
             moe_out_f32.ptr(),
             i32_of(rows)?,
             i32_of(topk)?,
             i32_of(h)?,
-            i32_of(own_range.start)?,
-            i32_of(own_range.end)?,
+            i32_of(e_lo)?,
+            i32_of(e_hi)?,
+            i32_of(e_stride)?,
+            mask_ptr,
             st.raw(),
         ))?;
     }
-    Ok(MoeStats { active: slots.min(own_range.len()), launches: 6, slots })
+    reduce_part(moe_out_f32, elems, st)?;
+    let add_shared = i32::from(shared_partial_f32.is_none());
+    unsafe {
+        CudaError::check(ffi::gb_dsv4_moe_finalize_part(moe_out_f32.ptr(), shared_f16.ptr(), add_shared, elems, st.raw()))?;
+    }
+    Ok(MoeStats { active: slots.min(own_count), launches: 7, slots })
+}
+
+/// Compact f16 partial-swap fast grouped MoE for both decode (`rows >= 2`, optional `shared_partial_f32` folded in)
+/// and prefill (`gemm_only = true`, `shared_partial_f32 = None`): halves wire bytes vs f32 while accumulating in f32.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_experts_resident_tp_reduced_f16<J, S>(
+    s: &mut MoeScratch,
+    descs: &DevBuf,
+    own_spec: (usize, usize, usize),
+    own_mask: Option<&[u64; 6]>,
+    rank: usize,
+    mut join_shared: Option<J>,
+    shared_partial_f32: Option<&DevBuf>,
+    part_own_f16: &mut DevBuf,
+    part_peer_f16: &mut DevBuf,
+    mut swap_part_f16: S,
+    rows: usize,
+    gemm_only: bool,
+    hidden_in: &DevBuf,
+    shared_f16: &mut DevBuf,
+    picks: &DevBuf,
+    wts: &DevBuf,
+    moe_out_f32: &mut DevBuf,
+    limit: f32,
+    st: &Stream,
+) -> Result<MoeStats, CudaError>
+where
+    J: FnMut(&Stream) -> Result<(), CudaError>,
+    S: FnMut(&DevBuf, &mut DevBuf, usize, &Stream) -> Result<(), CudaError>,
+{
+    let (e_lo, e_hi, e_stride) = own_spec;
+    let mask_ptr = own_mask.map_or(core::ptr::null(), |m| m.as_ptr());
+    let own_count = own_mask.map_or_else(
+        || if e_stride <= 1 { e_hi.saturating_sub(e_lo) } else { e_hi.saturating_sub(e_lo).div_ceil(e_stride) },
+        |m| m.iter().map(|w| w.count_ones() as usize).sum(),
+    );
+    let (topk, h, inter, experts) = (s.topk, s.hidden, s.inter, s.experts);
+    let slots = rows * topk;
+    let elems = rows * h;
+    let bytes_f16 = elems * 2;
+    if rows == 0
+        || rows > s.rows
+        || moe_out_f32.bytes() < elems * 4
+        || shared_f16.bytes() < bytes_f16
+        || part_own_f16.bytes() < bytes_f16
+        || part_peer_f16.bytes() < bytes_f16
+    {
+        return Err(CudaError(1));
+    }
+    if let Some(sp) = shared_partial_f32 {
+        if sp.bytes() < elems * 4 {
+            return Err(CudaError(1));
+        }
+    }
+    let align256 = |x: usize| (x + 255) & !255;
+    let z_slots = if rows <= 16 && !gemm_only { slots } else { 0 };
+    let need = 2 * align256(slots * 4) + 256 + align256(2 * slots * h * 2) + align256(4 * z_slots * inter * 4);
+    let x_off = Layout::of(s.rows, s.topk, s.hidden, s.inter, s.experts).x;
+    let tail_avail = s.arena.bytes().saturating_sub(x_off);
+    let (ws_ptr, ws_len) = if tail_avail >= need {
+        (s.x.ptr(), tail_avail)
+    } else {
+        s.ensure_workspace(need)?;
+        (s.ws.ptr(), s.ws.bytes())
+    };
+    unsafe {
+        CudaError::check(ffi::gb_dsv4_moe_fast_experts_tp_pre(
+            hidden_in.ptr(),
+            picks.ptr() as *const i32,
+            wts.ptr(),
+            descs.ptr(),
+            s.counts.ptr() as *mut i32,
+            s.offsets.ptr() as *mut i32,
+            s.perm.ptr() as *mut i32,
+            s.pinv.ptr() as *mut i32,
+            s.wpack.ptr(),
+            s.act.ptr(),
+            s.y.ptr(),
+            ws_ptr,
+            ws_len,
+            i32_of(rows)?,
+            i32_of(topk)?,
+            i32_of(h)?,
+            i32_of(inter)?,
+            i32_of(experts)?,
+            i32_of(e_lo)?,
+            i32_of(e_hi)?,
+            i32_of(e_stride)?,
+            mask_ptr,
+            i32_of(gemm_only as usize)?,
+            limit,
+            st.raw(),
+        ))?;
+    }
+    if let Some(j) = join_shared.as_mut() {
+        j(st)?;
+    }
+    let sp_ptr = shared_partial_f32.map_or(core::ptr::null(), |b| b.ptr());
+    unsafe {
+        CudaError::check(ffi::gb_dsv4_moe_scatter_local_f16(
+            sp_ptr,
+            s.y.ptr(),
+            picks.ptr() as *const i32,
+            s.pinv.ptr() as *const i32,
+            s.wpack.ptr(),
+            part_own_f16.ptr(),
+            i32_of(rows)?,
+            i32_of(topk)?,
+            i32_of(h)?,
+            i32_of(e_lo)?,
+            i32_of(e_hi)?,
+            i32_of(e_stride)?,
+            mask_ptr,
+            st.raw(),
+        ))?;
+    }
+    swap_part_f16(part_own_f16, part_peer_f16, bytes_f16, st)?;
+    let (r0_ptr, r1_ptr) =
+        if rank == 0 { (part_own_f16.ptr(), part_peer_f16.ptr()) } else { (part_peer_f16.ptr(), part_own_f16.ptr()) };
+    let add_shared = i32::from(shared_partial_f32.is_none());
+    unsafe {
+        CudaError::check(ffi::gb_dsv4_moe_finalize_part_f16(
+            r0_ptr,
+            r1_ptr,
+            shared_f16.ptr(),
+            moe_out_f32.ptr(),
+            elems,
+            add_shared,
+            st.raw(),
+        ))?;
+    }
+    Ok(MoeStats { active: slots.min(own_count), launches: 7, slots })
+}
+
+/// Compact f16 partial-swap fast grouped MoE with an f16 `shared_partial_f16` folded into `part_own_f16` before swap
+/// (eliminates separate shared swaps in TP2 NextN/DSpark draft stages).
+#[allow(clippy::too_many_arguments)]
+pub fn moe_experts_resident_tp_reduced_f16_sh16<S>(
+    s: &mut MoeScratch,
+    descs: &DevBuf,
+    own_spec: (usize, usize, usize),
+    own_mask: Option<&[u64; 6]>,
+    rank: usize,
+    part_own_f16: &mut DevBuf,
+    part_peer_f16: &mut DevBuf,
+    mut swap_part_f16: S,
+    rows: usize,
+    hidden_in: &DevBuf,
+    shared_partial_and_out_f16: &mut DevBuf,
+    picks: &DevBuf,
+    wts: &DevBuf,
+    moe_out_f32: &mut DevBuf,
+    limit: f32,
+    st: &Stream,
+) -> Result<MoeStats, CudaError>
+where
+    S: FnMut(&DevBuf, &mut DevBuf, usize, &Stream) -> Result<(), CudaError>,
+{
+    let (e_lo, e_hi, e_stride) = own_spec;
+    let mask_ptr = own_mask.map_or(core::ptr::null(), |m| m.as_ptr());
+    let own_count = own_mask.map_or_else(
+        || if e_stride <= 1 { e_hi.saturating_sub(e_lo) } else { e_hi.saturating_sub(e_lo).div_ceil(e_stride) },
+        |m| m.iter().map(|w| w.count_ones() as usize).sum(),
+    );
+    let (topk, h, inter, experts) = (s.topk, s.hidden, s.inter, s.experts);
+    let slots = rows * topk;
+    let elems = rows * h;
+    let bytes_f16 = elems * 2;
+    if rows == 0
+        || rows > s.rows
+        || moe_out_f32.bytes() < elems * 4
+        || shared_partial_and_out_f16.bytes() < bytes_f16
+        || part_own_f16.bytes() < bytes_f16
+        || part_peer_f16.bytes() < bytes_f16
+    {
+        return Err(CudaError(1));
+    }
+    let align256 = |x: usize| (x + 255) & !255;
+    let z_slots = if rows <= 16 { slots } else { 0 };
+    let need = 2 * align256(slots * 4) + 256 + align256(2 * slots * h * 2) + align256(4 * z_slots * inter * 4);
+    let x_off = Layout::of(s.rows, s.topk, s.hidden, s.inter, s.experts).x;
+    let tail_avail = s.arena.bytes().saturating_sub(x_off);
+    let (ws_ptr, ws_len) = if tail_avail >= need {
+        (s.x.ptr(), tail_avail)
+    } else {
+        s.ensure_workspace(need)?;
+        (s.ws.ptr(), s.ws.bytes())
+    };
+    unsafe {
+        CudaError::check(ffi::gb_dsv4_moe_fast_experts_tp_pre(
+            hidden_in.ptr(),
+            picks.ptr() as *const i32,
+            wts.ptr(),
+            descs.ptr(),
+            s.counts.ptr() as *mut i32,
+            s.offsets.ptr() as *mut i32,
+            s.perm.ptr() as *mut i32,
+            s.pinv.ptr() as *mut i32,
+            s.wpack.ptr(),
+            s.act.ptr(),
+            s.y.ptr(),
+            ws_ptr,
+            ws_len,
+            i32_of(rows)?,
+            i32_of(topk)?,
+            i32_of(h)?,
+            i32_of(inter)?,
+            i32_of(experts)?,
+            i32_of(e_lo)?,
+            i32_of(e_hi)?,
+            i32_of(e_stride)?,
+            mask_ptr,
+            0,
+            limit,
+            st.raw(),
+        ))?;
+        CudaError::check(ffi::gb_dsv4_moe_scatter_local_f16_sh16(
+            shared_partial_and_out_f16.ptr(),
+            s.y.ptr(),
+            picks.ptr() as *const i32,
+            s.pinv.ptr() as *const i32,
+            s.wpack.ptr(),
+            part_own_f16.ptr(),
+            i32_of(rows)?,
+            i32_of(topk)?,
+            i32_of(h)?,
+            i32_of(e_lo)?,
+            i32_of(e_hi)?,
+            i32_of(e_stride)?,
+            mask_ptr,
+            st.raw(),
+        ))?;
+    }
+    swap_part_f16(part_own_f16, part_peer_f16, bytes_f16, st)?;
+    let (r0_ptr, r1_ptr) =
+        if rank == 0 { (part_own_f16.ptr(), part_peer_f16.ptr()) } else { (part_peer_f16.ptr(), part_own_f16.ptr()) };
+    unsafe {
+        CudaError::check(ffi::gb_dsv4_moe_finalize_part_f16(
+            r0_ptr,
+            r1_ptr,
+            shared_partial_and_out_f16.ptr(),
+            moe_out_f32.ptr(),
+            elems,
+            0, // shared partial already folded in before swap!
+            st.raw(),
+        ))?;
+    }
+    Ok(MoeStats { active: slots.min(own_count), launches: 7, slots })
+}
+
+/// Prefill/decode FP8 E4M3 partial-swap fast grouped MoE (`20.016 MiB` at 4096 rows vs `40 MiB` f16; `40 KiB` vs `80 KiB` at R=8):
+/// scatters owned experts (+ optional `shared_partial_f32`) per row into packed `[rows * h E4M3 | rows * 4 f32 scale]`, swaps once, and finalizes.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_experts_resident_tp_reduced_e4m3<J, S>(
+    s: &mut MoeScratch,
+    descs: &DevBuf,
+    own_spec: (usize, usize, usize),
+    own_mask: Option<&[u64; 6]>,
+    rank: usize,
+    mut join_shared: Option<J>,
+    shared_partial_f32: Option<&DevBuf>,
+    part_own_e4m3: &mut DevBuf,
+    part_peer_e4m3: &mut DevBuf,
+    mut swap_part_e4m3: S,
+    rows: usize,
+    gemm_only: bool,
+    hidden_in: &DevBuf,
+    shared_f16: &mut DevBuf,
+    picks: &DevBuf,
+    wts: &DevBuf,
+    moe_out_f32: &mut DevBuf,
+    limit: f32,
+    st: &Stream,
+) -> Result<MoeStats, CudaError>
+where
+    J: FnMut(&Stream) -> Result<(), CudaError>,
+    S: FnMut(&DevBuf, &mut DevBuf, usize, &mut DevBuf, &Stream) -> Result<(), CudaError>,
+{
+    let (e_lo, e_hi, e_stride) = own_spec;
+    let mask_ptr = own_mask.map_or(core::ptr::null(), |m| m.as_ptr());
+    let own_count = own_mask.map_or_else(
+        || if e_stride <= 1 { e_hi.saturating_sub(e_lo) } else { e_hi.saturating_sub(e_lo).div_ceil(e_stride) },
+        |m| m.iter().map(|w| w.count_ones() as usize).sum(),
+    );
+    let (topk, h, inter, experts) = (s.topk, s.hidden, s.inter, s.experts);
+    let slots = rows * topk;
+    let elems = rows * h;
+    let packed_bytes = elems + rows * 4;
+    if rows == 0
+        || rows > s.rows
+        || moe_out_f32.bytes() < elems * 4
+        || shared_f16.bytes() < elems * 2
+        || part_own_e4m3.bytes() < packed_bytes
+        || part_peer_e4m3.bytes() < packed_bytes
+    {
+        return Err(CudaError(1));
+    }
+    if let Some(sp) = shared_partial_f32 {
+        if sp.bytes() < elems * 4 {
+            return Err(CudaError(1));
+        }
+    }
+    let align256 = |x: usize| (x + 255) & !255;
+    let z_slots = if rows <= 16 && !gemm_only { slots } else { 0 };
+    let need = 2 * align256(slots * 4) + 256 + align256(2 * slots * h * 2) + align256(4 * z_slots * inter * 4);
+    let x_off = Layout::of(s.rows, s.topk, s.hidden, s.inter, s.experts).x;
+    let tail_avail = s.arena.bytes().saturating_sub(x_off);
+    let (ws_ptr, ws_len) = if tail_avail >= need {
+        (s.x.ptr(), tail_avail)
+    } else {
+        s.ensure_workspace(need)?;
+        (s.ws.ptr(), s.ws.bytes())
+    };
+    unsafe {
+        CudaError::check(ffi::gb_dsv4_moe_fast_experts_tp_pre(
+            hidden_in.ptr(),
+            picks.ptr() as *const i32,
+            wts.ptr(),
+            descs.ptr(),
+            s.counts.ptr() as *mut i32,
+            s.offsets.ptr() as *mut i32,
+            s.perm.ptr() as *mut i32,
+            s.pinv.ptr() as *mut i32,
+            s.wpack.ptr(),
+            s.act.ptr(),
+            s.y.ptr(),
+            ws_ptr,
+            ws_len,
+            i32_of(rows)?,
+            i32_of(topk)?,
+            i32_of(h)?,
+            i32_of(inter)?,
+            i32_of(experts)?,
+            i32_of(e_lo)?,
+            i32_of(e_hi)?,
+            i32_of(e_stride)?,
+            mask_ptr,
+            i32_of(gemm_only as usize)?,
+            limit,
+            st.raw(),
+        ))?;
+    }
+    let sp_ptr = shared_partial_f32.map_or(core::ptr::null(), |b| b.ptr());
+    if shared_partial_f32.is_some() {
+        if let Some(j) = join_shared.as_mut() {
+            j(st)?;
+        }
+    }
+    unsafe {
+        CudaError::check(ffi::gb_dsv4_moe_scatter_local_e4m3(
+            sp_ptr,
+            s.y.ptr(),
+            picks.ptr() as *const i32,
+            s.pinv.ptr() as *const i32,
+            s.wpack.ptr(),
+            part_own_e4m3.ptr(),
+            i32_of(rows)?,
+            i32_of(topk)?,
+            i32_of(h)?,
+            i32_of(e_lo)?,
+            i32_of(e_hi)?,
+            i32_of(e_stride)?,
+            mask_ptr,
+            st.raw(),
+        ))?;
+    }
+    swap_part_e4m3(part_own_e4m3, part_peer_e4m3, packed_bytes, shared_f16, st)?;
+    if shared_partial_f32.is_none() {
+        // When shared_f16 is not folded into `part_own_e4m3` (prefill!), joining AFTER swap lets `shared_experts`
+        // overlap concurrently with `roce_bulk_k` (46 SMs compute while 2 SMs poll CX7 NIC!).
+        if let Some(j) = join_shared.as_mut() {
+            j(st)?;
+        }
+    }
+    let (r0_ptr, r1_ptr) =
+        if rank == 0 { (part_own_e4m3.ptr(), part_peer_e4m3.ptr()) } else { (part_peer_e4m3.ptr(), part_own_e4m3.ptr()) };
+    let add_shared = i32::from(shared_partial_f32.is_none());
+    unsafe {
+        CudaError::check(ffi::gb_dsv4_moe_finalize_part_e4m3(
+            r0_ptr,
+            r1_ptr,
+            shared_f16.ptr(),
+            moe_out_f32.ptr(),
+            i32_of(rows)?,
+            i32_of(h)?,
+            add_shared,
+            st.raw(),
+        ))?;
+    }
+    Ok(MoeStats { active: slots.min(own_count), launches: 7, slots })
+}
+
+/// Elementwise symmetric sum of two packed row-scaled E4M3 buffers into f16 (`out = f16(r0*s0 + r1*s1)`).
+pub fn add_e4m3_pair_to_f16(
+    r0_packed: &DevBuf,
+    r1_packed: &DevBuf,
+    out_f16: &mut DevBuf,
+    rows: usize,
+    h: usize,
+    st: &Stream,
+) -> Result<(), CudaError> {
+    let packed = rows * h + rows * 4;
+    if rows == 0 || h == 0 || r0_packed.bytes() < packed || r1_packed.bytes() < packed || out_f16.bytes() < rows * h * 2 {
+        return Err(CudaError(1));
+    }
+    unsafe {
+        CudaError::check(ffi::gb_dsv4_add_e4m3_pair_to_f16(
+            r0_packed.ptr(),
+            r1_packed.ptr(),
+            out_f16.ptr(),
+            i32_of(rows)?,
+            i32_of(h)?,
+            st.raw(),
+        ))
+    }
+}
+
+/// Quantize `[rows, cols]` f16 into packed `[rows * cols E4M3 | rows * 4 f32 per-row scale]`.
+pub fn quant_f16_to_e4m3_row(
+    src_f16: &DevBuf,
+    dst_packed: &mut DevBuf,
+    rows: usize,
+    cols: usize,
+    st: &Stream,
+) -> Result<(), CudaError> {
+    let packed = rows * cols + rows * 4;
+    if rows == 0 || cols == 0 || src_f16.bytes() < rows * cols * 2 || dst_packed.bytes() < packed {
+        return Err(CudaError(1));
+    }
+    unsafe {
+        CudaError::check(ffi::gb_dsv4_quant_f16_to_e4m3_row(
+            src_f16.ptr(),
+            dst_packed.ptr(),
+            i32_of(rows)?,
+            i32_of(cols)?,
+            st.raw(),
+        ))
+    }
+}
+
+/// Dequantize and interleave two packed E4M3+scale buffers (`left`, `right`) directly into `[rows, 2*half_cols]` f16.
+pub fn dequant_interleave_e4m3_to_f16(
+    left_packed: &DevBuf,
+    right_packed: &DevBuf,
+    dst_f16: &mut DevBuf,
+    rows: usize,
+    half_cols: usize,
+    st: &Stream,
+) -> Result<(), CudaError> {
+    let packed = rows * half_cols + rows * 4;
+    if rows == 0
+        || half_cols == 0
+        || left_packed.bytes() < packed
+        || right_packed.bytes() < packed
+        || dst_f16.bytes() < rows * half_cols * 4
+    {
+        return Err(CudaError(1));
+    }
+    unsafe {
+        CudaError::check(ffi::gb_dsv4_dequant_interleave_e4m3_to_f16(
+            left_packed.ptr(),
+            right_packed.ptr(),
+            dst_f16.ptr(),
+            i32_of(rows)?,
+            i32_of(half_cols)?,
+            st.raw(),
+        ))
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1950,7 +2730,7 @@ pub fn moe_experts_resident_with_join(
         return Err(CudaError(1));
     }
     let align256 = |x: usize| (x + 255) & !255;
-    let z_slots = if rows <= 16 && !gemm_only { slots } else { 0 };
+    let z_slots = if rows <= SMALL_STEP_ROWS && !gemm_only { slots } else { 0 };
     let need = 2 * align256(slots * 4) + 256 + align256(2 * slots * h * 2) + align256(4 * z_slots * inter * 4);
     let x_off = Layout::of(s.rows, s.topk, s.hidden, s.inter, s.experts).x;
     let tail_avail = s.arena.bytes().saturating_sub(x_off);
@@ -1983,6 +2763,8 @@ pub fn moe_experts_resident_with_join(
                 i32_of(experts)?,
                 0,
                 i32_of(experts)?,
+                1,
+                core::ptr::null(),
                 i32_of(gemm_only as usize)?,
                 limit,
                 st.raw(),

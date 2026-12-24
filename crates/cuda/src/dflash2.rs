@@ -74,6 +74,12 @@ impl DraftCtxLayout {
     pub fn with_kv_heads(slots: usize, kv_heads: usize) -> Self {
         Self { kv_heads, ..Self::qwen38(slots) }
     }
+    /// A draft with an explicit context `window` and ring `cap` (`cap >= window + 1`): the LFM3-*-DFlash2 drafters have no
+    /// `sliding_window` (the full trained context, 32768) and 4 kv heads; every older geometry keeps `with_kv_heads`.
+    pub fn with_window(slots: usize, kv_heads: usize, window: usize, cap: usize) -> Self {
+        assert!(window > 0 && cap > window, "draft ring cap {cap} must exceed its window {window}");
+        Self { layers: 5, slots, cap, kv_heads, head_dim: 128, window }
+    }
     /// bf16 elements of one layer's K (or V) buffer for one slot.
     pub fn elems_per_slot_layer(&self) -> usize {
         self.cap * self.kv_heads * self.head_dim
@@ -113,6 +119,27 @@ mod gpu {
     use super::DraftCtxLayout;
     use crate::{CudaError, DevBuf, Stream};
 
+    #[cfg(not(gb_no_cuda))]
+    extern "C" {
+        fn cudaStreamIsCapturing(stream: *mut core::ffi::c_void, status: *mut i32) -> i32;
+    }
+
+    /// Whether `stream` is currently inside a CUDA stream capture (for example a target decode graph being recorded).
+    /// A draft that captures its own CUDA graph asks this first: a nested capture is refused by the runtime, while
+    /// letting the launches run eagerly records them into the enclosing graph. Always false in the no-CUDA stub.
+    pub fn stream_is_capturing(stream: &Stream) -> bool {
+        #[cfg(not(gb_no_cuda))]
+        unsafe {
+            let mut status: i32 = 0;
+            cudaStreamIsCapturing(stream.raw(), &mut status) == 0 && status != 0
+        }
+        #[cfg(gb_no_cuda)]
+        {
+            let _ = stream;
+            false
+        }
+    }
+
     pub mod ffi {
         use core::ffi::c_void;
         crate::launchers! {
@@ -144,6 +171,39 @@ mod gpu {
                 vc: *mut c_void,
                 stream: *mut c_void,
             ) -> i32;
+            pub fn gb_dflash_ctx_kv_ex(
+                kproj: *const c_void,
+                vproj: *const c_void,
+                gamma: *const c_void,
+                positions: *const c_void,
+                slots: *const c_void,
+                n: i32,
+                kv_heads: i32,
+                cap: i32,
+                eps: f32,
+                rope_theta: f64,
+                neox: i32,
+                kc: *mut c_void,
+                vc: *mut c_void,
+                stream: *mut c_void,
+            ) -> i32;
+            pub fn gb_dflash_qk_prep(
+                q_in: *const c_void,
+                k_in: *const c_void,
+                positions: *const c_void,
+                q_w: *const c_void,
+                k_w: *const c_void,
+                q_out: *mut c_void,
+                k_out: *mut c_void,
+                rows: i32,
+                n_q_heads: i32,
+                n_kv_heads: i32,
+                eps: f32,
+                theta: f64,
+                neox: i32,
+                stream: *mut c_void,
+            ) -> i32;
+            pub fn gb_dflash_prepare_attn(gqa: i32, rows: i32) -> i32;
             pub fn gb_dflash_attn_workspace_bytes(n_seq: i32, window: i32, n_q_heads: i32, rows: i32) -> usize;
             pub fn gb_dflash_attn(
                 q: *const c_void,
@@ -275,6 +335,40 @@ mod gpu {
                 base: *const i32,
                 stream: *mut c_void,
             ) -> i32;
+            pub fn gb_dflash_remap_ids_lut(
+                ids: *mut c_void,
+                map: *const c_void,
+                n: i32,
+                sub_vocab: i32,
+                stream: *mut c_void,
+            ) -> i32;
+            pub fn gb_dflash_small_linear_mma(
+                x: *const c_void,
+                w: *const c_void,
+                y: *mut c_void,
+                m: i32,
+                k: i32,
+                n: i32,
+                stream: *mut c_void,
+            ) -> i32;
+            pub fn gb_dflash_small_linear_vec(
+                x: *const c_void,
+                w: *const c_void,
+                y: *mut c_void,
+                m: i32,
+                k: i32,
+                n: i32,
+                stream: *mut c_void,
+            ) -> i32;
+            pub fn gb_dflash_silu_mul_rot_in(
+                gate: *const c_void,
+                up: *const c_void,
+                suh: *const c_void,
+                xh: *mut c_void,
+                rows: i32,
+                hidden: i32,
+                stream: *mut c_void,
+            ) -> i32;
         }
     }
 
@@ -305,7 +399,7 @@ mod gpu {
         pub fn v(&self, layer: usize) -> &DevBuf {
             &self.v[layer]
         }
-        /// Write `n` committed context rows of draft layer `layer` (see [`ctx_kv`]).
+        /// Write `n` committed context rows of draft layer `layer` (see [`ctx_kv`]); rotate-half RoPE.
         #[allow(clippy::too_many_arguments)]
         pub fn write_ctx(
             &mut self,
@@ -320,9 +414,28 @@ mod gpu {
             rope_theta: f64,
             stream: &Stream,
         ) -> Result<(), CudaError> {
+            self.write_ctx_ex(layer, kproj, vproj, k_norm, positions, slots, n, eps, rope_theta, true, stream)
+        }
+        /// [`DraftCache::write_ctx`] with the RoPE pairing chosen: `neox` true rotate-half `(d, d + 64)`, false GPT-J
+        /// interleaved `(2i, 2i + 1)` (the LFM3-*-DFlash2 drafters, `rope_is_neox_style: false`).
+        #[allow(clippy::too_many_arguments)]
+        pub fn write_ctx_ex(
+            &mut self,
+            layer: usize,
+            kproj: &DevBuf,
+            vproj: &DevBuf,
+            k_norm: &DevBuf,
+            positions: &DevBuf,
+            slots: &DevBuf,
+            n: usize,
+            eps: f32,
+            rope_theta: f64,
+            neox: bool,
+            stream: &Stream,
+        ) -> Result<(), CudaError> {
             let l = self.layout;
             let (kc, vc) = (&mut self.k[layer], &mut self.v[layer]);
-            ctx_kv(kproj, vproj, k_norm, positions, slots, n, l.kv_heads, l.cap, eps, rope_theta, kc, vc, stream)
+            ctx_kv_ex(kproj, vproj, k_norm, positions, slots, n, l.kv_heads, l.cap, eps, rope_theta, neox, kc, vc, stream)
         }
     }
 
@@ -378,6 +491,51 @@ mod gpu {
     /// Context K/V write: for each of `n` rows, `k = rope(rmsnorm_plain(kproj_head) * k_norm, pos)` and `v = vproj` go to
     /// ring entry `slots[i] * cap + positions[i] % cap` of `kc`/`vc` (`[n_slots, cap, kv_heads, 128]`).
     /// `kproj`/`vproj` bf16 `[n, kv_heads*128]`, `k_norm` f32 `[128]`, `positions`/`slots` i32 `[n]`.
+    /// [`ctx_kv`] with the RoPE pairing chosen: `neox` true rotate-half `(d, d + 64)`, false GPT-J interleaved `(2i, 2i + 1)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ctx_kv_ex(
+        kproj: &DevBuf,
+        vproj: &DevBuf,
+        k_norm: &DevBuf,
+        positions: &DevBuf,
+        slots: &DevBuf,
+        n: usize,
+        kv_heads: usize,
+        cap: usize,
+        eps: f32,
+        rope_theta: f64,
+        neox: bool,
+        kc: &mut DevBuf,
+        vc: &mut DevBuf,
+        stream: &Stream,
+    ) -> Result<(), CudaError> {
+        need(kproj, n * kv_heads * 128 * 2, "ctx_kv kproj");
+        need(vproj, n * kv_heads * 128 * 2, "ctx_kv vproj");
+        need(k_norm, 128 * 4, "ctx_kv k_norm");
+        need(positions, n * 4, "ctx_kv positions");
+        need(slots, n * 4, "ctx_kv slots");
+        let rc = unsafe {
+            ffi::gb_dflash_ctx_kv_ex(
+                kproj.ptr(),
+                vproj.ptr(),
+                k_norm.ptr(),
+                positions.ptr(),
+                slots.ptr(),
+                n as i32,
+                kv_heads as i32,
+                cap as i32,
+                eps,
+                rope_theta,
+                neox as i32,
+                kc.ptr(),
+                vc.ptr(),
+                stream.raw(),
+            )
+        };
+        CudaError::check(rc)
+    }
+
+    /// The rotate-half entry point of [`ctx_kv_ex`] (every geometry but LFM3's).
     #[allow(clippy::too_many_arguments)]
     pub fn ctx_kv(
         kproj: &DevBuf,
@@ -394,29 +552,75 @@ mod gpu {
         vc: &mut DevBuf,
         stream: &Stream,
     ) -> Result<(), CudaError> {
-        need(kproj, n * kv_heads * 128 * 2, "ctx_kv kproj");
-        need(vproj, n * kv_heads * 128 * 2, "ctx_kv vproj");
-        need(k_norm, 128 * 4, "ctx_kv k_norm");
-        need(positions, n * 4, "ctx_kv positions");
-        need(slots, n * 4, "ctx_kv slots");
+        ctx_kv_ex(kproj, vproj, k_norm, positions, slots, n, kv_heads, cap, eps, rope_theta, true, kc, vc, stream)
+    }
+
+    /// Block Q/K prep of the draft: `q_out = rope(rmsnorm_plain(q_in, q_w), pos)`, `k_out = rope(rmsnorm_plain(k_in, k_w), pos)`,
+    /// head_dim 128, rotary dim 128, plain gamma (`rmsnorm` folded to bf16 before the rotate, the same arithmetic as
+    /// `glue::attn_prep` at the draft geometry). `q_in` bf16 `[rows, n_q_heads, 128]`, `k_in` bf16 `[rows, n_kv_heads, 128]`,
+    /// `q_w`/`k_w` f32 `[128]`, `positions` i32 `[rows]`, outputs like the inputs. `theta` is `f64` and the angle is computed
+    /// in double, the same as [`DraftCache::write_ctx_ex`]'s context K rows. `neox` true rotate-half `(d, d + 64)`,
+    /// false GPT-J interleaved `(2i, 2i + 1)` (LFM3-*-DFlash2).
+    #[allow(clippy::too_many_arguments)]
+    pub fn qk_prep(
+        q_in: &DevBuf,
+        k_in: &DevBuf,
+        positions: &DevBuf,
+        q_w: &DevBuf,
+        k_w: &DevBuf,
+        q_out: &mut DevBuf,
+        k_out: &mut DevBuf,
+        rows: usize,
+        n_q_heads: usize,
+        n_kv_heads: usize,
+        eps: f32,
+        theta: f64,
+        neox: bool,
+        stream: &Stream,
+    ) -> Result<(), CudaError> {
+        need(q_in, rows * n_q_heads * 128 * 2, "qk_prep q_in");
+        need(k_in, rows * n_kv_heads * 128 * 2, "qk_prep k_in");
+        need(positions, rows * 4, "qk_prep positions");
+        need(q_w, 128 * 4, "qk_prep q_w");
+        need(k_w, 128 * 4, "qk_prep k_w");
+        need(q_out, rows * n_q_heads * 128 * 2, "qk_prep q_out");
+        need(k_out, rows * n_kv_heads * 128 * 2, "qk_prep k_out");
         let rc = unsafe {
-            ffi::gb_dflash_ctx_kv(
-                kproj.ptr(),
-                vproj.ptr(),
-                k_norm.ptr(),
+            ffi::gb_dflash_qk_prep(
+                q_in.ptr(),
+                k_in.ptr(),
                 positions.ptr(),
-                slots.ptr(),
-                n as i32,
-                kv_heads as i32,
-                cap as i32,
+                q_w.ptr(),
+                k_w.ptr(),
+                q_out.ptr(),
+                k_out.ptr(),
+                rows as i32,
+                n_q_heads as i32,
+                n_kv_heads as i32,
                 eps,
-                rope_theta,
-                kc.ptr(),
-                vc.ptr(),
+                theta,
+                neox as i32,
                 stream.raw(),
             )
         };
         CudaError::check(rc)
+    }
+
+    /// Opt the attention kernel instantiation for `gqa` query heads per kv head (4 or 8) and `rows` block rows (4, 8 or 16)
+    /// into its dynamic shared-memory size (over 48 KiB for a 16-row block at group 4 and an 8-row block at group 8). The
+    /// `cudaFuncSetAttribute` call is illegal inside CUDA graph capture, so the draft runs this once when it is declared
+    /// (`Draft::declare_geom`), before any graph is captured; the launch then only reads a host-side flag.
+    pub fn prepare_attn(gqa: usize, rows: usize) -> Result<(), CudaError> {
+        #[cfg(not(gb_no_cuda))]
+        {
+            let rc = unsafe { ffi::gb_dflash_prepare_attn(gqa as i32, rows as i32) };
+            CudaError::check(rc)
+        }
+        #[cfg(gb_no_cuda)]
+        {
+            let _ = (gqa, rows);
+            Ok(())
+        }
     }
 
     /// Workspace bytes `attn` needs for `n_seq` sequences at a block of `rows` rows (4, 8 or 16).
@@ -817,6 +1021,108 @@ mod gpu {
         CudaError::check(rc)
     }
 
+    /// Map the first `count` ids of `ids` (i32) in place through a LUT `map` (i32 `[sub_vocab]`): `ids[i] =
+    /// map[ids[i]]` for ids in `[0, sub_vocab)`. This is the pack-bundled BPE-indexed sub-head's compact-column to
+    /// original-token mapping (`sub_lm_head.ids`), one tiny launch (~1 µs), bounds-safe (an id outside
+    /// `[0, sub_vocab)` is left unchanged) and CUDA-graph safe.
+    pub fn remap_ids_lut(
+        ids: &mut DevBuf,
+        map: &DevBuf,
+        count: usize,
+        sub_vocab: usize,
+        stream: &Stream,
+    ) -> Result<(), CudaError> {
+        need(ids, count * 4, "remap ids lut ids");
+        need(map, sub_vocab * 4, "remap ids lut map");
+        let rc = unsafe { ffi::gb_dflash_remap_ids_lut(ids.ptr(), map.ptr(), count as i32, sub_vocab as i32, stream.raw()) };
+        CudaError::check(rc)
+    }
+
+    /// Small tensor-core linear `y [m, n] = bf16(x [m, k] @ w [n, k]^T)`: `x` bf16 `[m, k]`, `w` fp16 `[n, k]` (the
+    /// draft's `kernel_projection` / `hidden_projection` weights as loaded), `y` bf16 `[m, n]`. Specialized for
+    /// `1 <= m <= 16`, `k % 64 == 0`, `n % 32 == 0` (other shapes are `CudaError(1)`); one CTA per 8 output columns,
+    /// 4 warps split K, `m16n8k16` fp16 MMA with fp32 accumulation. CUDA-graph safe.
+    pub fn small_linear_mma(
+        x: &DevBuf,
+        w: &DevBuf,
+        y: &mut DevBuf,
+        m: usize,
+        k: usize,
+        n: usize,
+        stream: &Stream,
+    ) -> Result<(), CudaError> {
+        if m > 16 || k == 0 || k % 64 != 0 || n % 32 != 0 {
+            return Err(CudaError(1));
+        }
+        if m == 0 || n == 0 {
+            return Ok(());
+        }
+        need(x, m * k * 2, "small_linear_mma x");
+        need(w, n * k * 2, "small_linear_mma w");
+        need(y, m * n * 2, "small_linear_mma y");
+        let rc =
+            unsafe { ffi::gb_dflash_small_linear_mma(x.ptr(), w.ptr(), y.ptr(), m as i32, k as i32, n as i32, stream.raw()) };
+        CudaError::check(rc)
+    }
+
+    /// Vectorized fp32 small linear `y [m, n] = bf16(x [m, k] @ w [n, k]^T)`: `x` bf16 `[m, k]`, `w` fp16 `[n, k]`
+    /// (the draft's `kernel_projection` / `hidden_projection` weights as loaded), `y` bf16 `[m, n]`. Specialized for
+    /// the LFM3 draft's `k == 2048` projections: `1 <= m <= 16`, `k == 2048`, `n % 64 == 0` (other shapes are
+    /// `CudaError(1)`); one CTA per 8 output columns, 128 threads, 16 threads a column, coalesced `uint4` weight rows
+    /// held in registers, fp32 accumulation **bit-identical** to `glue::small_linear_f16w_rows`
+    /// (`small_linear_cols_k`). CUDA-graph safe.
+    pub fn small_linear_vec(
+        x: &DevBuf,
+        w: &DevBuf,
+        y: &mut DevBuf,
+        m: usize,
+        k: usize,
+        n: usize,
+        stream: &Stream,
+    ) -> Result<(), CudaError> {
+        if m > 16 || k != 2048 || n % 64 != 0 {
+            return Err(CudaError(1));
+        }
+        if m == 0 || n == 0 {
+            return Ok(());
+        }
+        need(x, m * k * 2, "small_linear_vec x");
+        need(w, n * k * 2, "small_linear_vec w");
+        need(y, m * n * 2, "small_linear_vec y");
+        let rc =
+            unsafe { ffi::gb_dflash_small_linear_vec(x.ptr(), w.ptr(), y.ptr(), m as i32, k as i32, n as i32, stream.raw()) };
+        CudaError::check(rc)
+    }
+
+    /// Fused SwiGLU + EXL3 rotate-in of the draft's down projection: `xh = rot_in(bf16(silu(gate) * up))` in the fp16
+    /// `[rows, hidden]` row-major layout [`crate::exl3_linear::Exl3Weights::forward_plan_prerotated`] reads (1..16
+    /// rows). `gate`, `up` bf16 `[rows, hidden]`, `suh` fp16 `[hidden]`, `xh` fp16 `[rows, hidden]`; bit for bit
+    /// `glue::swiglu` followed by `gb_exl3_rotate_in`. CUDA-graph safe.
+    pub fn silu_mul_rot_in(
+        gate: &DevBuf,
+        up: &DevBuf,
+        suh: &DevBuf,
+        xh: &mut DevBuf,
+        rows: usize,
+        hidden: usize,
+        stream: &Stream,
+    ) -> Result<(), CudaError> {
+        if rows > 16 || hidden == 0 || hidden % 128 != 0 {
+            return Err(CudaError(1));
+        }
+        if rows == 0 {
+            return Ok(());
+        }
+        need(gate, rows * hidden * 2, "silu_mul_rot_in gate");
+        need(up, rows * hidden * 2, "silu_mul_rot_in up");
+        need(suh, hidden * 2, "silu_mul_rot_in suh");
+        need(xh, rows * hidden * 2, "silu_mul_rot_in xh");
+        let rc = unsafe {
+            ffi::gb_dflash_silu_mul_rot_in(gate.ptr(), up.ptr(), suh.ptr(), xh.ptr(), rows as i32, hidden as i32, stream.raw())
+        };
+        CudaError::check(rc)
+    }
+
     /// The selector chain walk (spec 8.4), one block per sequence. `anchor` i32 `[n_seq]`, `topk_ids` i32
     /// `[n_seq, rows, k]`, `topk_vals` f32 `[n_seq, rows, k]` (descending, ties lowest id), `gate` bf16 or f32
     /// `[n_seq, rows, rank]`, codebooks f16 `[V, rank]`, `out_tokens` i32 `[n_seq, rows]` (d_1..d_rows; the anchor is not
@@ -876,6 +1182,8 @@ pub mod cpu {
         pub window: usize,
         pub eps: f64,
         pub rope_theta: f64,
+        /// RoPE pairing: `true` rotate-half `(d, d + hd/2)` (every geometry but LFM3's), `false` GPT-J interleaved `(2i, 2i + 1)`.
+        pub rope_neox: bool,
     }
 
     impl Dims {
@@ -889,6 +1197,21 @@ pub mod cpu {
             window: 2048,
             eps: 1e-6,
             rope_theta: 1e7,
+            rope_neox: true,
+        };
+        /// `LiquidAI/LFM3-1.7B-DFlash2`: 2048 wide, 16Q/4KV, block 16, interleaved rope (theta 1e6), no sliding window
+        /// (the full trained 32768 context).
+        pub const LFM3_1_7B: Dims = Dims {
+            hidden: 2048,
+            q_heads: 16,
+            kv_heads: 4,
+            head_dim: 128,
+            conv_group: 16,
+            rows: 16,
+            window: 32768,
+            eps: 1e-5,
+            rope_theta: 1e6,
+            rope_neox: false,
         };
         pub fn groups(&self) -> usize {
             self.hidden / self.conv_group
@@ -974,6 +1297,29 @@ pub mod cpu {
         }
     }
 
+    /// GPT-J interleaved rope over a whole head vector: pairs `(2i, 2i + 1)`, `inv_freq[i] = theta^(-2i/hd)` (the same
+    /// 64 frequencies as [`rope_head`], a different pairing; LiquidAI/LFM3-*-DFlash2's `rope_is_neox_style: false`).
+    pub fn rope_head_interleaved(x: &mut [f64], pos: usize, theta: f64) {
+        let hd = x.len();
+        let half = hd / 2;
+        for i in 0..half {
+            let ang = pos as f64 * theta.powf(-(i as f64) / half as f64);
+            let (s, c) = ang.sin_cos();
+            let (a, b) = (x[2 * i], x[2 * i + 1]);
+            x[2 * i] = a * c - b * s;
+            x[2 * i + 1] = b * c + a * s;
+        }
+    }
+
+    /// [`rope_head`] (split-half) when `neox`, else [`rope_head_interleaved`].
+    pub fn rope_head_style(x: &mut [f64], pos: usize, theta: f64, neox: bool) {
+        if neox {
+            rope_head(x, pos, theta);
+        } else {
+            rope_head_interleaved(x, pos, theta);
+        }
+    }
+
     /// Grouped dynamic conv over one block: `u` `[rows, hidden]`, `dyn_` `[rows, 4 * groups]`, `base` `[2][2][hidden]`.
     pub fn dynconv(d: &Dims, u: &[f64], rows: usize, dyn_: &[f64], base: &[f32], which: usize) -> Vec<f64> {
         let (h, g, gs) = (d.hidden, d.groups(), d.conv_group);
@@ -1006,11 +1352,42 @@ pub mod cpu {
         for (i, &pos) in positions.iter().enumerate() {
             for hd in kproj[i * w..(i + 1) * w].chunks(d.head_dim) {
                 let mut v = rmsnorm_plain(hd, gamma, d.eps);
-                rope_head(&mut v, pos, d.rope_theta);
+                rope_head_style(&mut v, pos, d.rope_theta, d.rope_neox);
                 k.extend(v);
             }
         }
         (k, vproj.to_vec())
+    }
+
+    /// Block Q/K prep: `q_out` `[rows, q_heads*hd]` = rope(rmsnorm_plain(q_proj_row, q_norm), position), `k_out`
+    /// `[rows, kv_heads*hd]` likewise; the CPU mirror of [`qk_prep`] (with `d.rope_neox` choosing the pairing).
+    pub fn qk_prep(
+        d: &Dims,
+        q_proj: &[f64],
+        k_proj: &[f64],
+        q_norm: &[f32],
+        k_norm: &[f32],
+        positions: &[usize],
+    ) -> (Vec<f64>, Vec<f64>) {
+        let (qw, kw) = (d.q_heads * d.head_dim, d.kv_heads * d.head_dim);
+        let n = positions.len();
+        assert_eq!(q_proj.len(), n * qw);
+        assert_eq!(k_proj.len(), n * kw);
+        let mut q = Vec::with_capacity(n * qw);
+        let mut k = Vec::with_capacity(n * kw);
+        for (i, &pos) in positions.iter().enumerate() {
+            for hd in q_proj[i * qw..(i + 1) * qw].chunks(d.head_dim) {
+                let mut v = rmsnorm_plain(hd, q_norm, d.eps);
+                rope_head_style(&mut v, pos, d.rope_theta, d.rope_neox);
+                q.extend(v);
+            }
+            for hd in k_proj[i * kw..(i + 1) * kw].chunks(d.head_dim) {
+                let mut v = rmsnorm_plain(hd, k_norm, d.eps);
+                rope_head_style(&mut v, pos, d.rope_theta, d.rope_neox);
+                k.extend(v);
+            }
+        }
+        (q, k)
     }
 
     /// Draft attention of one block. `q` `[rows, q_heads*hd]`, `bk`/`bv` `[rows, kv_heads*hd]`; `ctx_k`/`ctx_v` hold
@@ -1169,6 +1546,16 @@ pub mod cpu {
         best
     }
 
+    /// Map compact sub-head ids back to original token ids through a LUT (the CPU mirror of [`super::remap_ids_lut`]):
+    /// `ids[i] = map[ids[i]]` for ids in `[0, map.len())`; ids outside that range are left unchanged.
+    pub fn remap_ids_lut(ids: &mut [i32], map: &[i32]) {
+        for v in ids.iter_mut() {
+            if let Some(&m) = usize::try_from(*v).ok().and_then(|c| map.get(c)) {
+                *v = m;
+            }
+        }
+    }
+
     /// Selector chain walk (spec 8.4). `unary[t][c]`, `cand[t][c]` per row `t` (rows 1..=7 of the draft), `gate[t]` the
     /// `rank` projection of that row's state; `pred(id)` / `succ(id)` return a codebook row. Returns `d_1..d_rows`.
     pub fn selector_walk(
@@ -1287,6 +1674,16 @@ mod tests {
         assert_eq!(t, vec![(1, 3.0), (2, 3.0), (4, 3.0), (5, 2.0)]);
     }
 
+    /// The CPU mirror of the sub-head LUT remap: compact column ids map to their original token ids, and an id
+    /// outside `[0, sub_vocab)` is left unchanged (bounds-safe, as the device kernel does).
+    #[test]
+    fn cpu_remap_ids_lut_matches_the_device_contract() {
+        let map = [3i32, 17, 129, 32768, 124893, 127999];
+        let mut ids = [0i32, 5, 3, 1, 6, -1];
+        cpu::remap_ids_lut(&mut ids, &map);
+        assert_eq!(ids, [3, 127999, 32768, 17, 6, -1]);
+    }
+
     #[test]
     fn cpu_dynconv_is_stateless_across_blocks_and_causal() {
         let d = Dims { hidden: 32, conv_group: 16, ..D };
@@ -1306,6 +1703,96 @@ mod tests {
         assert!((full[5] - w0 * u[5]).abs() < 1e-12);
     }
 
+    // ------------------------------------------------------------------------------------------------ interleaved RoPE (LFM3)
+
+    /// LiquidAI/LFM3-*-DFlash2 uses GPT-J interleaved RoPE (`rope_is_neox_style: false`): pair `(2i, 2i+1)` with
+    /// `inv_freq[i] = theta^(-2i/128)`, theta 1e6. The older drafts use rotate-half `(d, d+64)`. Check the CPU mirror's
+    /// block Q/K prep and context K write at the LFM3 geometry (block 16, 16 query over 4 key/value heads) against an
+    /// independent interleaved reference, and that the split-half path is a different vector.
+    #[test]
+    fn interleaved_rope_matches_gpt_j_pairs_at_lfm3_block16_16q4kv() {
+        let d = Dims::LFM3_1_7B;
+        assert_eq!((d.rows, d.q_heads, d.kv_heads, d.head_dim, d.rope_neox), (16, 16, 4, 128, false));
+        let hd = d.head_dim;
+        let rows = d.rows;
+        let (qw, kw) = (d.q_heads * hd, d.kv_heads * hd);
+        let mut rng = Rng(77);
+        let q_proj: Vec<f64> = rng.vec(rows * qw, -2.0, 2.0).iter().map(|&x| x as f64).collect();
+        let k_proj: Vec<f64> = rng.vec(rows * kw, -2.0, 2.0).iter().map(|&x| x as f64).collect();
+        let q_norm: Vec<f32> = rng.vec(hd, 0.5, 1.5);
+        let k_norm: Vec<f32> = rng.vec(hd, 0.5, 1.5);
+        let positions: Vec<usize> = (0..rows).map(|t| 1000 + t).collect();
+        let (q_out, k_out) = cpu::qk_prep(&d, &q_proj, &k_proj, &q_norm, &k_norm, &positions);
+        let interleaved = |src: &[f64], heads: usize, norm: &[f32]| -> Vec<f64> {
+            let mut out = Vec::with_capacity(src.len());
+            for (t, &pos) in positions.iter().enumerate() {
+                for h in 0..heads {
+                    let off = t * heads * hd + h * hd;
+                    let x = cpu::rmsnorm_plain(&src[off..off + hd], norm, d.eps);
+                    let mut y = vec![0.0; hd];
+                    for i in 0..hd / 2 {
+                        let ang = pos as f64 * d.rope_theta.powf(-((2 * i) as f64) / hd as f64);
+                        let (s, c) = ang.sin_cos();
+                        y[2 * i] = x[2 * i] * c - x[2 * i + 1] * s;
+                        y[2 * i + 1] = x[2 * i + 1] * c + x[2 * i] * s;
+                    }
+                    out.extend(y);
+                }
+            }
+            out
+        };
+        let want_q = interleaved(&q_proj, d.q_heads, &q_norm);
+        let want_k = interleaved(&k_proj, d.kv_heads, &k_norm);
+        assert_close("qk_prep interleaved q (block 16, 16Q/4KV)", &q_out, &want_q, 0.999999, 1e-9);
+        assert_close("qk_prep interleaved k (block 16, 16Q/4KV)", &k_out, &want_k, 0.999999, 1e-9);
+        // the context K write uses the same pairing
+        let (ck, _) = cpu::ctx_kv(&d, &k_proj, &k_proj, &k_norm, &positions);
+        assert_close("ctx_kv interleaved k (block 16, 16Q/4KV)", &ck, &want_k, 0.999999, 1e-9);
+        // rotate-half is a different pairing: the same values give different vectors
+        let mut dn = d;
+        dn.rope_neox = true;
+        let (q_neox, k_neox) = cpu::qk_prep(&dn, &q_proj, &k_proj, &q_norm, &k_norm, &positions);
+        let (ck_neox, _) = cpu::ctx_kv(&dn, &k_proj, &k_proj, &k_norm, &positions);
+        assert_ne!(q_out, q_neox);
+        assert_ne!(k_out, k_neox);
+        assert_ne!(ck, ck_neox);
+        // and the neox path is still the rotate-half reference: pair (d, d+64)
+        let mut y = cpu::rmsnorm_plain(&q_proj[..hd], &q_norm, d.eps);
+        cpu::rope_head(&mut y, positions[0], d.rope_theta);
+        assert_close("qk_prep neox q row 0", &q_neox[..hd], &y, 0.999999, 1e-9);
+    }
+
+    /// The query and context-K rotations compute their angle in `f64` on both sides (`qk_prep_kernel` and
+    /// `ctx_kv_kernel`): at the draft's deep context (pos 32,768) the fp32 route `(float)pos * (float)inv_freq`
+    /// drifts by >1e-4 on the slow pairs, so a query rotated in fp32 would not match the context K it attends to.
+    /// The cpu mirror is the f64 reference.
+    #[test]
+    fn lfm3_rope_angles_at_32768_need_the_double_precision_path() {
+        let d = Dims::LFM3_1_7B;
+        let (pos, hd, theta) = (32_768usize, d.head_dim, d.rope_theta);
+        assert!((theta - 1e6).abs() < 1e-9);
+        // pair i = 1 (dims 2, 3): inv_freq = theta^(-2/128) = 0.8058, angle 26,404 rad at pos 32,768
+        let inv_freq = theta.powf(-2.0 / hd as f64);
+        let (s64, c64) = (pos as f64 * inv_freq).sin_cos();
+        // the fp32 route: inv_freq and the product both rounded to f32
+        let (s32, c32) = (((pos as f32) * (inv_freq as f32)) as f64).sin_cos();
+        let drift = ((c64 - c32).powi(2) + (s64 - s32).powi(2)).sqrt();
+        assert!(drift > 1e-4, "fp32 angles should drift at pos {pos}: drift {drift}");
+        // the cpu mirror rotates the pair (2, 3) by the double-precision angle
+        let mut v = vec![0.0f64; hd];
+        v[2] = 1.0;
+        cpu::rope_head_interleaved(&mut v, pos, theta);
+        assert!((v[2] - c64).abs() < 1e-12, "even dim: {} vs {c64}", v[2]);
+        assert!((v[3] - s64).abs() < 1e-12, "odd dim: {} vs {s64}", v[3]);
+        assert!((v[2] - c32).abs() > 1e-4, "the mirror must not be the fp32 angle");
+        // the pair at i = 0 (angle = pos exactly) is identical either way
+        let (s0, c0) = (pos as f64).sin_cos();
+        let mut v0 = vec![0.0f64; hd];
+        v0[0] = 1.0;
+        cpu::rope_head_interleaved(&mut v0, pos, theta);
+        assert!((v0[0] - c0).abs() < 1e-12 && (v0[1] - s0).abs() < 1e-12);
+    }
+
     // ------------------------------------------------------------------------------------------------ GPU kernels
 
     mod gpu_tests {
@@ -1318,6 +1805,175 @@ mod tests {
                 return None;
             }
             Some(Stream::new().unwrap())
+        }
+
+        crate::launchers! {
+            pub fn gb_exl3_rotate_in(
+                x: *const core::ffi::c_void,
+                x_dtype: i32,
+                suh: *const core::ffi::c_void,
+                xh: *mut core::ffi::c_void,
+                m: i32,
+                k: i32,
+                stream: *mut core::ffi::c_void,
+            ) -> i32;
+        }
+
+        /// The draft's small tensor-core linear against the float64 reference over the exact bf16 / f16 inputs: the
+        /// MMA output stays inside the bf16 tolerance (`max_abs < 2e-2`), is run-to-run reproducible, and is close to
+        /// the scalar f16-weight kernel it replaces; shapes outside `m <= 16, k % 64 == 0, n % 32 == 0` are refused.
+        #[test]
+        fn small_linear_mma_matches_f64_reference_and_is_deterministic() {
+            let Some(st) = dev() else { return };
+            let mut rng = Rng(7);
+            for &(m, k, n) in
+                &[(1usize, 64usize, 32usize), (3, 128, 64), (7, 256, 96), (16, 2048, 512), (16, 2048, 256), (5, 2048, 512)]
+            {
+                let x: Vec<u16> = rng.vec(m * k, -1.0, 1.0).iter().map(|&v| f32_to_bf16(v)).collect();
+                let w: Vec<u16> = rng.vec(n * k, -0.04, 0.04).iter().map(|&v| f64_to_f16(v as f64)).collect();
+                let (dx, dw) = (DevBuf::from_slice(&x).unwrap(), DevBuf::from_slice(&w).unwrap());
+                let mut y = DevBuf::zeroed(m * n * 2).unwrap();
+                small_linear_mma(&dx, &dw, &mut y, m, k, n, &st).unwrap();
+                st.sync().unwrap();
+                let got: Vec<u16> = y.to_vec().unwrap();
+                let mut worst = 0f64;
+                for r in 0..m {
+                    for c in 0..n {
+                        let mut acc = 0f64;
+                        for t in 0..k {
+                            acc += bf16_to_f32(x[r * k + t]) as f64 * f16_to_f64(w[c * k + t]);
+                        }
+                        worst = worst.max((bf16_to_f32(got[r * n + c]) as f64 - acc).abs());
+                    }
+                }
+                assert!(worst < 2e-2, "small_linear_mma {m}x{k}x{n}: max abs error vs f64 {worst:e}");
+                // a second run is bit-identical
+                let mut y2 = DevBuf::zeroed(m * n * 2).unwrap();
+                small_linear_mma(&dx, &dw, &mut y2, m, k, n, &st).unwrap();
+                st.sync().unwrap();
+                assert_eq!(y2.to_vec::<u16>().unwrap(), got, "small_linear_mma is not deterministic");
+                // and agrees with the scalar f16-weight path the draft ran before (same values up to accumulation order)
+                let mut ys = DevBuf::zeroed(m * n * 2).unwrap();
+                unsafe {
+                    crate::glue::small_linear_f16w_rows(dx.ptr(), dw.ptr(), ys.ptr(), m, k, n, &st).unwrap();
+                }
+                st.sync().unwrap();
+                let scalar = ys.to_vec::<u16>().unwrap();
+                let worst_rel = got
+                    .iter()
+                    .zip(&scalar)
+                    .map(|(&a, &b)| (bf16_to_f32(a) as f64 - bf16_to_f32(b) as f64).abs())
+                    .fold(0f64, f64::max);
+                assert!(worst_rel < 3e-2, "small_linear_mma {m}x{k}x{n}: max abs error vs scalar {worst_rel:e}");
+            }
+            let z = |b: usize| DevBuf::zeroed(b).unwrap();
+            let (dx, dw, mut dy) = (z(17 * 64 * 2), z(32 * 64 * 2), z(17 * 32 * 2));
+            assert!(small_linear_mma(&dx, &dw, &mut dy, 17, 64, 32, &st).is_err(), "m > 16 must be refused");
+            assert!(small_linear_mma(&dx, &dw, &mut dy, 16, 96, 32, &st).is_err(), "k % 64 != 0 must be refused");
+            assert!(small_linear_mma(&dx, &dw, &mut dy, 16, 64, 48, &st).is_err(), "n % 32 != 0 must be refused");
+        }
+
+        /// The vectorized small linear (`k == 2048`, `n % 64 == 0`, `m <= 16`) is bit-identical to the shared
+        /// `glue::small_linear_f16w_rows` kernel it replaces (`small_linear_cols_k`), so the `max_abs` against it is
+        /// 0 (< 1e-3) and the per-row greedy top-1 is the same; it agrees with the f64 reference inside the bf16
+        /// tolerance, is deterministic, and refuses shapes outside its domain.
+        #[test]
+        fn small_linear_vec_is_bit_identical_to_cols_k_and_deterministic() {
+            let Some(st) = dev() else { return };
+            let mut rng = Rng(11);
+            let k = 2048usize;
+            for &(m, n) in &[(16usize, 512usize), (16, 256), (7, 256), (5, 512), (1, 64)] {
+                let x: Vec<u16> = rng.vec(m * k, -1.0, 1.0).iter().map(|&v| f32_to_bf16(v)).collect();
+                let w: Vec<u16> = rng.vec(n * k, -0.04, 0.04).iter().map(|&v| f64_to_f16(v as f64)).collect();
+                let (dx, dw) = (DevBuf::from_slice(&x).unwrap(), DevBuf::from_slice(&w).unwrap());
+                let mut y = DevBuf::zeroed(m * n * 2).unwrap();
+                small_linear_vec(&dx, &dw, &mut y, m, k, n, &st).unwrap();
+                st.sync().unwrap();
+                let got: Vec<u16> = y.to_vec().unwrap();
+                // the many-row shared kernel the draft ran before (k / 8 == 256 takes small_linear_cols_k)
+                let mut ys = DevBuf::zeroed(m * n * 2).unwrap();
+                unsafe {
+                    crate::glue::small_linear_f16w_rows(dx.ptr(), dw.ptr(), ys.ptr(), m, k, n, &st).unwrap();
+                }
+                st.sync().unwrap();
+                let cols = ys.to_vec::<u16>().unwrap();
+                let max_abs = got
+                    .iter()
+                    .zip(&cols)
+                    .map(|(&a, &b)| (bf16_to_f32(a) as f64 - bf16_to_f32(b) as f64).abs())
+                    .fold(0f64, f64::max);
+                assert!(max_abs < 1e-3, "small_linear_vec {m}x{k}x{n}: max abs vs small_linear_cols_k {max_abs:e}");
+                assert_eq!(got, cols, "small_linear_vec {m}x{k}x{n} must be bit-identical to small_linear_cols_k");
+                // the greedy per-row top-1 (the selector's pick) is the same on both
+                for r in 0..m {
+                    let top = |v: &[u16]| {
+                        let mut best = 0usize;
+                        for c in 1..n {
+                            if bf16_to_f32(v[r * n + c]) > bf16_to_f32(v[r * n + best]) {
+                                best = c;
+                            }
+                        }
+                        best
+                    };
+                    assert_eq!(top(&got), top(&cols), "small_linear_vec {m}x{k}x{n}: row {r} greedy top-1 differs");
+                }
+                // vs the float64 reference over the exact bf16 / f16 inputs
+                let mut worst = 0f64;
+                for r in 0..m {
+                    for c in 0..n {
+                        let mut acc = 0f64;
+                        for t in 0..k {
+                            acc += bf16_to_f32(x[r * k + t]) as f64 * f16_to_f64(w[c * k + t]);
+                        }
+                        worst = worst.max((bf16_to_f32(got[r * n + c]) as f64 - acc).abs());
+                    }
+                }
+                assert!(worst < 2e-2, "small_linear_vec {m}x{k}x{n}: max abs error vs f64 {worst:e}");
+                // a second run is bit-identical
+                let mut y2 = DevBuf::zeroed(m * n * 2).unwrap();
+                small_linear_vec(&dx, &dw, &mut y2, m, k, n, &st).unwrap();
+                st.sync().unwrap();
+                assert_eq!(y2.to_vec::<u16>().unwrap(), got, "small_linear_vec is not deterministic");
+            }
+            let z = |b: usize| DevBuf::zeroed(b).unwrap();
+            let (dx, dw, mut dy) = (z(16 * 2048 * 2), z(64 * 2048 * 2), z(16 * 64 * 2));
+            assert!(small_linear_vec(&dx, &dw, &mut dy, 17, 2048, 64, &st).is_err(), "m > 16 must be refused");
+            assert!(small_linear_vec(&dx, &dw, &mut dy, 16, 1024, 64, &st).is_err(), "k != 2048 must be refused");
+            assert!(small_linear_vec(&dx, &dw, &mut dy, 16, 2048, 96, &st).is_err(), "n % 64 != 0 must be refused");
+        }
+
+        /// The fused SwiGLU + rotate-in is bit-identical to `glue::swiglu` followed by `gb_exl3_rotate_in`, the two
+        /// kernels the draft's down projection ran before (the EXL3 decode kernel reads the same fp16 layout), and
+        /// refuses more than 16 rows.
+        #[test]
+        fn silu_mul_rot_in_is_bit_exact_with_swiglu_then_rotate_in() {
+            let Some(st) = dev() else { return };
+            let mut rng = Rng(13);
+            for &(rows, hidden) in &[(1usize, 128usize), (5, 2048), (16, 6144)] {
+                let gate: Vec<u16> = rng.vec(rows * hidden, -4.0, 4.0).iter().map(|&v| f32_to_bf16(v)).collect();
+                let up: Vec<u16> = rng.vec(rows * hidden, -3.0, 3.0).iter().map(|&v| f32_to_bf16(v)).collect();
+                let suh: Vec<u16> = rng.vec(hidden, -2.0, 2.0).iter().map(|&v| f64_to_f16(v as f64)).collect();
+                let (dg, du, ds) =
+                    (DevBuf::from_slice(&gate).unwrap(), DevBuf::from_slice(&up).unwrap(), DevBuf::from_slice(&suh).unwrap());
+                let mut act = DevBuf::zeroed(rows * hidden * 2).unwrap();
+                unsafe {
+                    crate::glue::swiglu(dg.ptr(), du.ptr(), act.ptr(), rows * hidden, &st).unwrap();
+                }
+                let mut want = DevBuf::zeroed(rows * hidden * 2).unwrap();
+                let rc = unsafe { gb_exl3_rotate_in(act.ptr(), 1, ds.ptr(), want.ptr(), rows as i32, hidden as i32, st.raw()) };
+                assert_eq!(rc, 0, "gb_exl3_rotate_in");
+                let mut got = DevBuf::zeroed(rows * hidden * 2).unwrap();
+                silu_mul_rot_in(&dg, &du, &ds, &mut got, rows, hidden, &st).unwrap();
+                st.sync().unwrap();
+                assert_eq!(
+                    got.to_vec::<u16>().unwrap(),
+                    want.to_vec::<u16>().unwrap(),
+                    "silu_mul_rot_in rows {rows} hidden {hidden}: not bit-identical to swiglu + rotate_in"
+                );
+            }
+            let z = |b: usize| DevBuf::zeroed(b).unwrap();
+            let (dg, du, ds, mut dxh) = (z(17 * 128 * 2), z(17 * 128 * 2), z(128 * 2), z(17 * 128 * 2));
+            assert!(silu_mul_rot_in(&dg, &du, &ds, &mut dxh, 17, 128, &st).is_err(), "rows > 16 must be refused");
         }
 
         #[test]
@@ -1448,6 +2104,112 @@ mod tests {
             // untouched ring entries stay zero
             let o = layout.elem_offset(1, 7);
             assert!(kc[o..o + w].iter().all(|&x| x == 0));
+        }
+
+        /// The LFM3-DFlash2 geometry at the kernel level: interleaved rope in the context K write and in the block Q/K
+        /// prep (16 query over 4 key/value heads, block 16), against the cpu mirror; the rotate-half flags give another
+        /// vector, so the pairing flag is read.
+        #[test]
+        fn interleaved_rope_context_kv_and_qk_prep_match_cpu_lfm3() {
+            let Some(st) = dev() else {
+                return;
+            };
+            let d = Dims::LFM3_1_7B;
+            let mut rng = Rng(90);
+            // context K: 4 positions, 4 kv heads
+            let hd = d.head_dim;
+            let (n, kw) = (4usize, d.kv_heads * hd);
+            let kp = rbf(&rng.vec(n * kw, -2.0, 2.0).iter().map(|&x| x as f64).collect::<Vec<_>>());
+            let vp = rbf(&rng.vec(n * kw, -2.0, 2.0).iter().map(|&x| x as f64).collect::<Vec<_>>());
+            let gamma: Vec<f32> = rng.vec(hd, 0.5, 1.5);
+            let positions: Vec<usize> = (0..n).map(|i| 500 + i).collect();
+            let pos_i32: Vec<i32> = positions.iter().map(|&p| p as i32).collect();
+            let slot_i32: Vec<i32> = vec![0; n];
+            let (dk, dv, dg, dp, ds) = (
+                DevBuf::from_slice(&bfs(&kp)).unwrap(),
+                DevBuf::from_slice(&bfs(&vp)).unwrap(),
+                DevBuf::from_slice(&gamma).unwrap(),
+                DevBuf::from_slice(&pos_i32).unwrap(),
+                DevBuf::from_slice(&slot_i32).unwrap(),
+            );
+            let layout = DraftCtxLayout::with_window(1, d.kv_heads, d.window, d.window + 512);
+            let mut cache = DraftCache::new(layout).unwrap();
+            cache.write_ctx_ex(0, &dk, &dv, &dg, &dp, &ds, n, d.eps as f32, d.rope_theta, false, &st).unwrap();
+            st.sync().unwrap();
+            let kc: Vec<u16> = cache.k(0).to_vec().unwrap();
+            let mut got = Vec::new();
+            for &pos in &positions {
+                let o = layout.elem_offset(0, pos);
+                got.extend(unbf(&kc[o..o + kw]));
+            }
+            let (ck, _) = cpu::ctx_kv(&d, &kp, &vp, &gamma, &positions);
+            assert_close("ctx K interleaved (4 kv heads)", &got, &ck, 0.99999, 5e-3);
+            // rotate-half writes different bits for the same inputs
+            let mut cache_n = DraftCache::new(layout).unwrap();
+            cache_n.write_ctx_ex(0, &dk, &dv, &dg, &dp, &ds, n, d.eps as f32, d.rope_theta, true, &st).unwrap();
+            st.sync().unwrap();
+            assert_ne!(cache_n.k(0).to_vec::<u16>().unwrap(), kc, "the neox flag changed nothing");
+            // block Q/K prep: 16 rows, 16 query over 4 key/value heads
+            let rows = d.rows;
+            let (qw, kw) = (d.q_heads * hd, d.kv_heads * hd);
+            let qp = rbf(&rng.vec(rows * qw, -2.0, 2.0).iter().map(|&x| x as f64).collect::<Vec<_>>());
+            let kp2 = rbf(&rng.vec(rows * kw, -2.0, 2.0).iter().map(|&x| x as f64).collect::<Vec<_>>());
+            let qn: Vec<f32> = rng.vec(hd, 0.5, 1.5);
+            let kn: Vec<f32> = rng.vec(hd, 0.5, 1.5);
+            let bpos: Vec<usize> = (0..rows).map(|i| 700 + i).collect();
+            let bpos_i32: Vec<i32> = bpos.iter().map(|&p| p as i32).collect();
+            let (dqp, dk2, dqn, dkn, dbp) = (
+                DevBuf::from_slice(&bfs(&qp)).unwrap(),
+                DevBuf::from_slice(&bfs(&kp2)).unwrap(),
+                DevBuf::from_slice(&qn).unwrap(),
+                DevBuf::from_slice(&kn).unwrap(),
+                DevBuf::from_slice(&bpos_i32).unwrap(),
+            );
+            let mut qo = DevBuf::zeroed(rows * qw * 2).unwrap();
+            let mut ko = DevBuf::zeroed(rows * kw * 2).unwrap();
+            qk_prep(
+                &dqp,
+                &dk2,
+                &dbp,
+                &dqn,
+                &dkn,
+                &mut qo,
+                &mut ko,
+                rows,
+                d.q_heads,
+                d.kv_heads,
+                d.eps as f32,
+                d.rope_theta,
+                false,
+                &st,
+            )
+            .unwrap();
+            st.sync().unwrap();
+            let (cqq, ck2) = cpu::qk_prep(&d, &qp, &kp2, &qn, &kn, &bpos);
+            assert_close("qk_prep q interleaved", &unbf(&qo.to_vec::<u16>().unwrap()), &cqq, 0.99999, 5e-3);
+            assert_close("qk_prep k interleaved", &unbf(&ko.to_vec::<u16>().unwrap()), &ck2, 0.99999, 5e-3);
+            // and the neox flag is the shared glue arithmetic: the interleaved output is another vector
+            let mut qo_n = DevBuf::zeroed(rows * qw * 2).unwrap();
+            let mut ko_n = DevBuf::zeroed(rows * kw * 2).unwrap();
+            qk_prep(
+                &dqp,
+                &dk2,
+                &dbp,
+                &dqn,
+                &dkn,
+                &mut qo_n,
+                &mut ko_n,
+                rows,
+                d.q_heads,
+                d.kv_heads,
+                d.eps as f32,
+                d.rope_theta,
+                true,
+                &st,
+            )
+            .unwrap();
+            st.sync().unwrap();
+            assert_ne!(qo_n.to_vec::<u16>().unwrap(), qo.to_vec::<u16>().unwrap(), "the qk_prep neox flag changed nothing");
         }
 
         /// Fills a cache and runs the attention for several sequences with different P, comparing with the f64 reference.
@@ -1737,6 +2499,164 @@ mod tests {
                     "causal {causal} P {ps:?}: the group-8 build differs from the group-4 build on doubled kv heads"
                 );
             }
+        }
+
+        /// The wide-window path (`nchunks > 32`: LFM3-*-DFlash2's full 32,768-token context, 256 chunks): the row-tiled
+        /// `attn_split_loop_kernel` worker grid against the f64 reference. The ring is filled with stale garbage outside
+        /// the visible window, so a tile that reads a chunk it must not shows up; single and batched sequences, both
+        /// visibilities, every block (4, 8, 16 rows) and both groups (16 over 4, 16 over 2), plus bit-exact rows 0..7
+        /// of a causal 16-block against the 8-block (a row's context keys do not change with the block, so the row
+        /// tiles must agree).
+        #[test]
+        fn attn_lfm3_wide_window_matches_the_reference() {
+            let Some(st) = dev() else { return };
+            let window = 32768usize;
+            // single sequence, the LFM3 geometry (16 query over 4 key/value heads, block 16), bidirectional
+            for (i, &p) in [0usize, 1, 63, 128, 129, 256, 257, 511, 1024].iter().enumerate() {
+                run_attn_case_wide(&st, &[p], 16, false, 16, 4, 800 + i as u64, window);
+            }
+            // causal block rows on the same wide path
+            for (i, &p) in [1usize, 127, 128, 129, 256].iter().enumerate() {
+                run_attn_case_wide(&st, &[p], 16, true, 16, 4, 820 + i as u64, window);
+            }
+            // the 8- and 4-row blocks (2 and 1 row tiles) and a batch of two sequences
+            for rows in [8usize, 4] {
+                for (i, &p) in [64usize, 300].iter().enumerate() {
+                    run_attn_case_wide(&st, &[p], rows, false, 16, 4, 840 + i as u64 + rows as u64, window);
+                }
+            }
+            run_attn_case_wide(&st, &[0, 129], 16, false, 16, 4, 860, window);
+            run_attn_case_wide(&st, &[256, 1024], 16, true, 16, 4, 861, window);
+            // the group-8 build (16 query over 2 key/value heads) at the wide window: NQ = 32 per CTA
+            run_attn_case_wide(&st, &[300], 8, false, 16, 2, 862, window);
+
+            // a causal 16-block's rows 0..7 are the 8-block's rows bit for bit, row tiles included
+            let n_seq = 1usize;
+            let layout = DraftCtxLayout::with_window(n_seq, 4, window, window + 512);
+            let mut rng = Rng(870);
+            let (kvw, qw) = (4 * 128, 16 * 128);
+            let p = 260usize;
+            let (cells, w) = (layout.bytes_per_layer_buffer() / 2, kvw);
+            let k = rng.vec(p * w, -2.0, 2.0).iter().map(|&x| f32_to_bf16(x)).collect::<Vec<_>>();
+            let v = rng.vec(p * w, -2.0, 2.0).iter().map(|&x| f32_to_bf16(x)).collect::<Vec<_>>();
+            let (mut kc, mut vc) = (vec![0u16; cells], vec![0u16; cells]);
+            for pos in layout.ctx_window_start(p)..p {
+                let o = layout.elem_offset(0, pos);
+                kc[o..o + w].copy_from_slice(&k[pos * w..(pos + 1) * w]);
+                vc[o..o + w].copy_from_slice(&v[pos * w..(pos + 1) * w]);
+            }
+            let q16 = rng.vec(16 * qw, -2.0, 2.0).iter().map(|&x| f32_to_bf16(x)).collect::<Vec<_>>();
+            let bk16 = rng.vec(16 * kvw, -2.0, 2.0).iter().map(|&x| f32_to_bf16(x)).collect::<Vec<_>>();
+            let bv16 = rng.vec(16 * kvw, -2.0, 2.0).iter().map(|&x| f32_to_bf16(x)).collect::<Vec<_>>();
+            let mut outs: Vec<Vec<u16>> = Vec::new();
+            for rows in [16usize, 8] {
+                let n = rows;
+                let (q, bk, bv) = (q16[..n * qw].to_vec(), bk16[..n * kvw].to_vec(), bv16[..n * kvw].to_vec());
+                let (dq, dbk, dbv) =
+                    (DevBuf::from_slice(&q).unwrap(), DevBuf::from_slice(&bk).unwrap(), DevBuf::from_slice(&bv).unwrap());
+                let (dkc, dvc) = (DevBuf::from_slice(&kc).unwrap(), DevBuf::from_slice(&vc).unwrap());
+                let (dslots, dp) = (DevBuf::from_slice(&[0i32]).unwrap(), DevBuf::from_slice(&[p as i32]).unwrap());
+                let mut ws = DevBuf::alloc(attn_workspace_bytes(1, window, 16, rows)).unwrap();
+                let mut out = DevBuf::zeroed(n * qw * 2).unwrap();
+                attn_vis(
+                    &dq, &dbk, &dbv, &dkc, &dvc, &dslots, &dp, 1, 16, 4, layout.cap, window, rows, true, &mut ws, &mut out, &st,
+                )
+                .unwrap();
+                st.sync().unwrap();
+                outs.push(out.to_vec().unwrap());
+            }
+            assert!(outs[0].iter().any(|&x| x != 0));
+            assert_eq!(
+                outs[0][..8 * qw],
+                outs[1][..],
+                "wide window: rows 0..7 of a 16-block differ from the 8-block (row tiles moved a level)"
+            );
+        }
+
+        /// One wide-window (`nchunks > 32`) attention call at `rows` rows over `q_heads`/`kv_heads` against the f64
+        /// reference, with the ring's positions past the visible window holding garbage.
+        #[allow(clippy::too_many_arguments)]
+        fn run_attn_case_wide(
+            st: &Stream,
+            ps: &[usize],
+            rows: usize,
+            causal: bool,
+            q_heads: usize,
+            kv_heads: usize,
+            seed: u64,
+            window: usize,
+        ) {
+            let n_seq = ps.len();
+            let layout = DraftCtxLayout::with_window(n_seq, kv_heads, window, window + 512);
+            let dims = cpu::Dims { q_heads, kv_heads, window, ..D };
+            let mut rng = Rng(seed);
+            let (kvw, qw) = (kv_heads * 128, q_heads * 128);
+            let cells = layout.bytes_per_layer_buffer() / 2;
+            // stale garbage everywhere the context does not overwrite
+            let garbage: Vec<u16> = (0..cells).map(|i| f32_to_bf16(((i % 101) as f32 - 50.0) / 25.0)).collect();
+            let (mut kc_h, mut vc_h) = (garbage.clone(), garbage);
+            let mut ctx = Vec::with_capacity(n_seq);
+            for (s, &p) in ps.iter().enumerate() {
+                let k = rbf(&rng.vec(p * kvw, -2.0, 2.0).iter().map(|&x| x as f64).collect::<Vec<_>>());
+                let v = rbf(&rng.vec(p * kvw, -2.0, 2.0).iter().map(|&x| x as f64).collect::<Vec<_>>());
+                for pos in layout.ctx_window_start(p)..p {
+                    let o = layout.elem_offset(s, pos);
+                    for i in 0..kvw {
+                        kc_h[o + i] = bf(k[pos * kvw + i]);
+                        vc_h[o + i] = bf(v[pos * kvw + i]);
+                    }
+                }
+                ctx.push((k, v));
+            }
+            let q = rbf(&rng.vec(n_seq * rows * qw, -2.0, 2.0).iter().map(|&x| x as f64).collect::<Vec<_>>());
+            let bk = rbf(&rng.vec(n_seq * rows * kvw, -2.0, 2.0).iter().map(|&x| x as f64).collect::<Vec<_>>());
+            let bv = rbf(&rng.vec(n_seq * rows * kvw, -2.0, 2.0).iter().map(|&x| x as f64).collect::<Vec<_>>());
+            let (dq, dbk, dbv) = (
+                DevBuf::from_slice(&bfs(&q)).unwrap(),
+                DevBuf::from_slice(&bfs(&bk)).unwrap(),
+                DevBuf::from_slice(&bfs(&bv)).unwrap(),
+            );
+            let (dkc, dvc) = (DevBuf::from_slice(&kc_h).unwrap(), DevBuf::from_slice(&vc_h).unwrap());
+            let slots: Vec<i32> = (0..n_seq as i32).collect();
+            let pv: Vec<i32> = ps.iter().map(|&p| p as i32).collect();
+            let (dslots, dp) = (DevBuf::from_slice(&slots).unwrap(), DevBuf::from_slice(&pv).unwrap());
+            let mut ws = DevBuf::alloc(attn_workspace_bytes(n_seq, window, q_heads, rows)).unwrap();
+            ws.memset_async(0xFF, st).unwrap(); // NaN bytes: the kernel must not read what it did not write
+            let mut out = DevBuf::zeroed(n_seq * rows * qw * 2).unwrap();
+            let run = |ws: &mut DevBuf, out: &mut DevBuf| {
+                attn_vis(
+                    &dq, &dbk, &dbv, &dkc, &dvc, &dslots, &dp, n_seq, q_heads, kv_heads, layout.cap, window, rows, causal, ws,
+                    out, st,
+                )
+                .unwrap();
+            };
+            run(&mut ws, &mut out);
+            st.sync().unwrap();
+            let got: Vec<u16> = out.to_vec().unwrap();
+            for s in 0..n_seq {
+                let want = cpu::attention_vis(
+                    &dims,
+                    &q[s * rows * qw..(s + 1) * rows * qw],
+                    &bk[s * rows * kvw..(s + 1) * rows * kvw],
+                    &bv[s * rows * kvw..(s + 1) * rows * kvw],
+                    &ctx[s].0,
+                    &ctx[s].1,
+                    ps[s],
+                    causal,
+                );
+                assert_close(
+                    &format!("wide attn {q_heads}/{kv_heads} block {rows} causal {causal} seq {s} P {}", ps[s]),
+                    &unbf(&got[s * rows * qw..(s + 1) * rows * qw]),
+                    &want,
+                    0.99999,
+                    5e-3,
+                );
+            }
+            // deterministic: a second run (workspace re-poisoned) is bit-identical
+            ws.memset_async(0xFF, st).unwrap();
+            run(&mut ws, &mut out);
+            st.sync().unwrap();
+            assert_eq!(out.to_vec::<u16>().unwrap(), got, "wide attn is not run-to-run reproducible");
         }
 
         /// A 4-row block against the f64 reference (the low-acceptance block: `MIN_DRAFT_BLOCK`). The reference is block
@@ -2487,6 +3407,50 @@ mod tests {
             remap_ids(&mut d, 4, &[(100, 10), (500, 1), (900, 100)], &st).unwrap();
             st.sync().unwrap();
             assert_eq!(d.to_vec::<i32>().unwrap(), vec![105, 500, 900, 914]);
+        }
+
+        /// A pack-bundled BPE-indexed sub-head's top-k compact column ids map back to the original 128K token ids
+        /// through its `sub_lm_head.ids` LUT; an id outside `[0, sub_vocab)` is left unchanged (bounds-safe).
+        #[test]
+        fn remap_ids_maps_top_k_indices_to_original_vocab() {
+            let Some(st) = dev() else { return };
+            // 16 columns of a 128000-token vocabulary, strictly ascending (the pinned sub_lm_head.ids contract)
+            let map: Vec<i32> = vec![
+                3,
+                17,
+                129,
+                1024,
+                4096,
+                9001,
+                12345,
+                32768,
+                64000,
+                99999,
+                100000,
+                110000,
+                120000,
+                124893,
+                127999,
+                128000 - 1,
+            ];
+            let dmap = DevBuf::from_slice(&map).unwrap();
+            let ids = vec![0i32, 15, 7, 3, 11];
+            let mut d = DevBuf::from_slice(&ids).unwrap();
+            remap_ids_lut(&mut d, &dmap, ids.len(), map.len(), &st).unwrap();
+            st.sync().unwrap();
+            assert_eq!(d.to_vec::<i32>().unwrap(), vec![3, 127999, 32768, 1024, 110000]);
+            // out-of-range compact ids stay untouched, and the CPU mirror agrees on the same LUT
+            let bad = vec![16i32, -1, 0];
+            let mut db = DevBuf::from_slice(&bad).unwrap();
+            remap_ids_lut(&mut db, &dmap, bad.len(), map.len(), &st).unwrap();
+            st.sync().unwrap();
+            let want = {
+                let mut v = bad.clone();
+                cpu::remap_ids_lut(&mut v, &map);
+                v
+            };
+            assert_eq!(want, vec![16, -1, 3]);
+            assert_eq!(db.to_vec::<i32>().unwrap(), want);
         }
 
         /// The selector walk on the real codebooks against EX's own selected path, all three dumped rounds.

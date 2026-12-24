@@ -163,6 +163,22 @@ mod ffi {
             bulk_blocks: i32,
             stream: *mut c_void,
         ) -> i32;
+        pub fn gb_roce_split_swap(
+            d: *const GbRoceDev,
+            s: *const GbRoceSite,
+            src: *const c_void,
+            dst: *mut c_void,
+            split: *const i32,
+            lo: i32,
+            hi: i32,
+            rows: u64,
+            row_bytes: u64,
+            piece: u64,
+            k: u32,
+            sms: i32,
+            bulk_blocks: i32,
+            stream: *mut c_void,
+        ) -> i32;
         pub fn gb_roce_abi(out: *mut u64, n: i32) -> i32;
         pub fn cudaDeviceGetAttribute(v: *mut i32, attr: i32, dev: i32) -> i32;
         pub fn cudaGetDevice(dev: *mut i32) -> i32;
@@ -246,7 +262,7 @@ impl Default for RoceConfig {
             tclass: 106,
             proxy_cpu: Some(19),
             isolate_proxy: true,
-            stripe_min: 32 << 10,
+            stripe_min: 8 << 10,
             bulk_min: 1 << 20,
             chunk: 2 << 20,
             chunk_min: 128 << 10,
@@ -865,6 +881,79 @@ impl RoceComm {
         #[cfg(gb_no_cuda)]
         {
             let _ = (srcp, dstp, st);
+            Err(CudaError(-1))
+        }
+    }
+
+    /// A SPLIT swap at site `site`, queued on `st`: `src` is a packed array of `rows` rows of `row_bytes`, of which this rank filled rows
+    /// `[split[own.start], split[own.end])` and the peer all the others (`split` is DEVICE memory, `i32`, equal on both ranks; one rank's
+    /// rows start at 0 and the other's end at `rows`). The peer's rows land at their own places in `dst`; the rest of `dst` is not
+    /// written. Only filled rows cross the wire, in pieces of the site's cap: the host launches as many as one rank holding everything
+    /// would need, since where the array divides is known on the device alone. Answers the number of exchanges launched.
+    #[allow(clippy::too_many_arguments)]
+    pub fn split_swap(
+        &self,
+        site: usize,
+        src: &DevBuf,
+        dst: &mut DevBuf,
+        split: &DevBuf,
+        own: core::ops::Range<usize>,
+        rows: usize,
+        row_bytes: usize,
+        st: &Stream,
+    ) -> Result<usize, CudaError> {
+        let s = self.layout.sites.get(site).ok_or(CudaError(ERR_BAD_ARGUMENT))?;
+        let bytes = rows.checked_mul(row_bytes).ok_or(CudaError(ERR_BAD_ARGUMENT))?;
+        if bytes < 4096
+            || row_bytes % 16 != 0
+            || src.bytes() < bytes
+            || dst.bytes() < bytes
+            || own.start > own.end
+            || split.bytes() < (own.end + 1) * 4
+        {
+            return Err(CudaError(ERR_BAD_ARGUMENT));
+        }
+        if !self.started.load(Ordering::Acquire) || self.is_aborted() {
+            return Err(CudaError(ERR_ABORTED));
+        }
+        let piece = s.cap as usize;
+        let n = bytes.div_ceil(piece);
+        #[cfg(not(gb_no_cuda))]
+        {
+            let mut cap = 0i32;
+            // SAFETY: a status query of a live stream into a local
+            if unsafe { ffi::cudaStreamIsCapturing(st.raw(), &mut cap) } != 0 || cap != 0 {
+                self.captured[site].store(true, Ordering::Release);
+            }
+            for k in 0..n {
+                // SAFETY: both buffers hold `rows * row_bytes` and `split` holds `own.end` (checked above); the split is within `rows` by
+                // the caller's contract; the kernel is queued on `st`
+                let rc = unsafe {
+                    ffi::gb_roce_split_swap(
+                        &self.dev,
+                        s,
+                        src.ptr() as *const c_void,
+                        dst.ptr(),
+                        split.ptr() as *const i32,
+                        own.start as i32,
+                        own.end as i32,
+                        rows as u64,
+                        row_bytes as u64,
+                        piece as u64,
+                        k as u32,
+                        self.sms,
+                        self.cfg.bulk_blocks as i32,
+                        st.raw(),
+                    )
+                };
+                CudaError::check(rc)?;
+                self.issued[site].fetch_add(1, Ordering::AcqRel);
+            }
+            Ok(n)
+        }
+        #[cfg(gb_no_cuda)]
+        {
+            let _ = (split, st, n);
             Err(CudaError(-1))
         }
     }

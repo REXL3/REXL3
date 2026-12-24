@@ -425,6 +425,35 @@ fn gpu_router_select_matches_host() {
     assert_eq!(got, hp);
 }
 
+/// A row's router logits are the same bits alone and in a step of up to [`SMALL_STEP_ROWS`] rows: a stream's experts, so its reply, do
+/// not depend on the streams beside it.
+#[test]
+fn gpu_router_logits_do_not_depend_on_a_small_steps_width() {
+    gpu!();
+    let d = Dsv4Dims::V41;
+    let st = Stream::new().unwrap();
+    let mut rng = Rng(0x6E03);
+    let bf = |v: f32| (v.to_bits() >> 16) as u16;
+    let gate: Vec<u16> = (0..d.experts * d.hidden).map(|_| bf(rng.uniform(-0.05, 0.05))).collect();
+    let zero = vec![0f32; d.experts];
+    let rtr = Dsv4Router::new(&gate, &zero, &zero, d).unwrap();
+    let x: Vec<u16> = (0..SMALL_STEP_ROWS * d.hidden).map(|_| bf(rng.uniform(-2.0, 2.0))).collect();
+    let run = |x: &[u16]| {
+        let rows = x.len() / d.hidden;
+        let mut out = DevBuf::alloc(rows * d.experts * 4).unwrap();
+        rtr.logits(&up(x), gb_cuda::exl3_linear::Dtype::BF16, rows, &mut out, &st).unwrap();
+        st.sync().unwrap();
+        bits(&out.to_vec::<f32>().unwrap())
+    };
+    let alone: Vec<Vec<u32>> = x.chunks(d.hidden).map(run).collect();
+    for rows in 2..=SMALL_STEP_ROWS {
+        let step = run(&x[..rows * d.hidden]);
+        for (r, got) in step.chunks(d.experts).enumerate() {
+            assert_eq!(got, alone[r], "row {r} of a {rows}-row step");
+        }
+    }
+}
+
 #[test]
 fn gpu_sqrtsoftplus_matches_host() {
     gpu!();

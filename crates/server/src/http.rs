@@ -538,6 +538,23 @@ async fn metrics(State(s): State<Arc<AppState>>) -> String {
             .filter_map(|p| p.gib.map(|gb| (format!("{{phase=\"{}\"}}", p.name), format!("{gb:.3}"))))
             .collect::<Vec<_>>(),
     );
+    // only once a background task reported (the default text is unchanged for an engine that runs none)
+    let background = gb_engine::boot::progress_all();
+    if !background.is_empty() {
+        let task = |p: &gb_engine::boot::Progress| format!("{{task=\"{}\"}}", label(p.task));
+        put(
+            "rexl3_background_done_bytes_total",
+            "counter",
+            "Bytes a background task after ready has processed (the n-gram table warm: bytes read into the page cache).",
+            &background.iter().map(|p| (task(p), p.done.to_string())).collect::<Vec<_>>(),
+        );
+        put(
+            "rexl3_background_total_bytes",
+            "gauge",
+            "Bytes a background task after ready processes in all (done equals this when it completed).",
+            &background.iter().map(|p| (task(p), p.total.to_string())).collect::<Vec<_>>(),
+        );
+    }
     let rows = gb_model::loadstats::snapshot();
     let cell = |r: &gb_model::loadstats::Row| format!("{{component=\"{}\",stage=\"{}\"}}", r.component.name(), r.stage.name());
     put(
@@ -1383,7 +1400,8 @@ fn chat_prompt(s: &AppState, body: &Value) -> Result<(Vec<u32>, bool), ApiError>
         return Err(ApiError::bad("messages must be a list"));
     }
     s.format.check_media(messages, s.vision.is_some())?;
-    let kwargs = s.reasoning(body)?.kwargs;
+    let mut kwargs = s.reasoning(body)?.kwargs;
+    s.format.request_kwargs(body, &mut kwargs);
     if let Some(encoded) = s.format.encode_chat(&s.tok, messages, &kwargs, s.request_budget.limits.rendered_bytes) {
         return encoded;
     }

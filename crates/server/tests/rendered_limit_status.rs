@@ -38,6 +38,7 @@ fn families() -> Vec<(&'static str, Arc<dyn ChatFormat>)> {
         ),
         ("qwen4", Arc::new(formats::qwen4::Qwen4Format)),
         ("deepseek_v41", Arc::new(formats::deepseek_v41::DeepseekV41Format)),
+        ("lfm3", Arc::new(formats::lfm3::Lfm3Format::new(&read("../../testdata/lfm3/chat_template.jinja")).unwrap())),
     ]
 }
 

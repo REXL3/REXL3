@@ -209,7 +209,53 @@ pub struct Fp8Weights {
     s: DevBuf,
     n: usize,
     k: usize,
-    exl3: Option<(crate::exl3_linear::Exl3Weights, std::sync::Mutex<DevBuf>)>,
+    exl3: Option<(crate::exl3_linear::Exl3Weights, DecodeWorkspace)>,
+}
+
+/// The decode scratch of one or more EXL3 projections ([`crate::exl3_linear::Exl3Weights::forward_chunked`]). A clone is the
+/// same buffer. Its contents do not outlive a call, so projections whose calls are ordered on ONE stream can share one;
+/// projections driven from different streams must not.
+///
+/// It only grows, and only in [`Fp8Weights::from_exl3_in`]: build every projection before the first forward, because an
+/// enqueued kernel or a captured graph holds the buffer's address.
+#[derive(Clone, Debug, Default)]
+pub struct DecodeWorkspace(std::sync::Arc<std::sync::Mutex<Option<DevBuf>>>);
+
+impl DecodeWorkspace {
+    /// Bytes on the device now.
+    pub fn bytes(&self) -> usize {
+        self.lock().as_ref().map_or(0, DevBuf::bytes)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<DevBuf>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn reserve(&self, bytes: usize) -> Result<(), CudaError> {
+        let mut g = self.lock();
+        if g.as_ref().map_or(0, DevBuf::bytes) < bytes {
+            *g = None; // free the smaller buffer first
+            *g = Some(DevBuf::alloc(bytes)?);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward(
+        &self,
+        exl: &crate::exl3_linear::Exl3Weights,
+        x: &DevBuf,
+        y: &mut DevBuf,
+        m: usize,
+        x_dtype: Dtype,
+        y_dtype: Dtype,
+        st: &Stream,
+    ) -> Result<(), Fp8Error> {
+        let mut g = self.lock();
+        let ws = g.as_mut().ok_or(Fp8Error::BufferTooSmall { what: "decode workspace", need: 1, have: 0 })?;
+        exl.forward_chunked(x, y, m, x_dtype, y_dtype, ws, st)?;
+        Ok(())
+    }
 }
 
 /// Process-latched state of the EXL3 prefill arena shared across all `Fp8Weights::from_exl3` projections.
@@ -340,11 +386,37 @@ fn prefill_arena(need: usize) -> std::sync::MutexGuard<'static, PrefillArenaStat
 
 impl Fp8Weights {
     /// Wrap an uploaded [`crate::exl3_linear::Exl3Weights`] (`k` inputs, `n` outputs) behind the `Fp8Weights` interface.
+    /// It owns its decode workspace; [`Fp8Weights::from_exl3_in`] shares one.
     pub fn from_exl3(exl: crate::exl3_linear::Exl3Weights) -> Result<Self, Fp8Error> {
+        Self::from_exl3_in(exl, &DecodeWorkspace::default())
+    }
+
+    /// [`Fp8Weights::from_exl3`] over the shared decode workspace `ws`, grown here to this projection's need.
+    pub fn from_exl3_in(exl: crate::exl3_linear::Exl3Weights, ws: &DecodeWorkspace) -> Result<Self, Fp8Error> {
         let (k, n) = (exl.k, exl.n);
-        let ws_b = exl.workspace_bytes(crate::exl3_linear::MAX_DECODE_ROWS).max(256);
-        let ws = DevBuf::alloc(ws_b)?;
-        Ok(Self { w: DevBuf::alloc(16)?, s: DevBuf::alloc(16)?, n, k, exl3: Some((exl, std::sync::Mutex::new(ws))) })
+        ws.reserve(exl.workspace_bytes(crate::exl3_linear::MAX_DECODE_ROWS).max(256))?;
+        Ok(Self { w: DevBuf::alloc(16)?, s: DevBuf::alloc(16)?, n, k, exl3: Some((exl, ws.clone())) })
+    }
+
+    /// Borrow the underlying [`crate::exl3_linear::Exl3Weights`] when this weight was constructed via [`Self::from_exl3`].
+    pub fn exl3(&self) -> Option<&crate::exl3_linear::Exl3Weights> {
+        self.exl3.as_ref().map(|(e, _)| e)
+    }
+
+    /// Zero-copy output-row slice `[n_start .. n_start + n_len)` of a native FP8 weight (`exl3` must be `None`,
+    /// `n_start` and `n_len` multiples of 32). Used to split `engram.wkv` across 2 ranks in decode without copying.
+    pub fn row_slice(&self, n_start: usize, n_len: usize) -> Option<Self> {
+        if self.exl3.is_some() || n_len == 0 || n_start % 32 != 0 || n_len % 32 != 0 || n_start + n_len > self.n {
+            return None;
+        }
+        let s_stride = self.k / 32;
+        Some(Self {
+            w: self.w.subview(n_start * self.k, n_len * self.k),
+            s: self.s.subview((n_start / 32) * s_stride, (n_len / 32) * s_stride),
+            n: n_len,
+            k: self.k,
+            exl3: None,
+        })
     }
 
     /// Upload `w` (`[n, k]`, one byte per element) and `s` (`[n/32, k/32]` E8M0 bytes), validating both.
@@ -438,7 +510,7 @@ impl Fp8Weights {
     #[allow(clippy::too_many_arguments)]
     fn forward_exl3(
         exl: &crate::exl3_linear::Exl3Weights,
-        ws: &std::sync::Mutex<DevBuf>,
+        ws: &DecodeWorkspace,
         x: &DevBuf,
         y: &mut DevBuf,
         m: usize,
@@ -457,9 +529,7 @@ impl Fp8Weights {
                 }
             }
         }
-        let mut ws = ws.lock().unwrap_or_else(|e| e.into_inner());
-        exl.forward_chunked(x, y, m, dtype, y_dtype, &mut ws, st)?;
-        Ok(())
+        ws.forward(exl, x, y, m, dtype, y_dtype, st)
     }
 
     /// `y [m, n] = layer(x [m, k])`, fp16 out, asynchronous on `st`. Decode shape for `m <= MAX_DECODE_ROWS`, prefill
@@ -554,9 +624,7 @@ impl Fp8Weights {
                 return Ok(());
             }
         }
-        let mut ws = ws.lock().unwrap_or_else(|e| e.into_inner());
-        exl.forward_chunked(x, y, m, x_dtype, Dtype::F16, &mut ws, st)?;
-        Ok(())
+        ws.forward(exl, x, y, m, x_dtype, Dtype::F16, st)
     }
 
     /// [`Fp8Weights::forward_exl3_qrope`] over an explicit arena: the Q projection's E4M3 prefill arm with the query's

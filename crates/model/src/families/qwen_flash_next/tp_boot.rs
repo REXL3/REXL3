@@ -158,6 +158,11 @@ fn load_rank(
     p.pack = None;
     p.weights = None;
     m.enable_tp(comm)?;
+    // Started after the rank's last boot allocation: rank 0's engine build (`finish_engine`), a follower's first applied call
+    // (`tp::FnRt::apply_call`).
+    if p.background_warm {
+        super::ngram::defer_background_warm(m.ngram_table());
+    }
     Ok(m)
 }
 
@@ -259,7 +264,8 @@ pub fn follow(ctx: &BuildCtx<'_>) -> Result<(), ModelError> {
                 warm: p.want_warm,
                 kv_fmt: p.kv_fmt,
             };
-            load_rank(o, &mut p, mo, comm).map(tp::FnRt::new)
+            let m = load_rank(o, &mut p, mo, comm)?;
+            Ok(tp::FnRt::new(m).with_deferred_warm(p.background_warm))
         },
     )?;
     eprintln!("rexl3 event=tp_follower_ready family=qwen_flash_next boot_s={:.1}", t0.elapsed().as_secs_f64());

@@ -546,8 +546,10 @@ pub const UNVALIDATED_PACK_WARNING: &str =
 /// target (and the draft, when one is given) opened for their headers ([`Pack::open`], as `--print-fingerprints` does), fingerprinted
 /// and checked against the validated list ([`check_packs`]); with `--verify-pack`, their files against their checksums
 /// ([`verify_packs`]). A pack outside the list is refused by its directory and fingerprint unless `--allow-unvalidated-pack` is given,
-/// and is then served and reported as unvalidated (the warning line, the boot facts, `/v1/models`).
-pub fn check_pack_dirs(o: &ServeOptions) -> Result<(), ModelError> {
+/// and is then served and reported as unvalidated (the warning line, the boot facts, `/v1/models`). Returns the packs it opened, which
+/// [`start_in`] hands to the family ([`crate::family::ModelFamily::build_scanned`]) so that a family can build from this scan instead of
+/// scanning the same headers again.
+pub fn check_pack_dirs(o: &ServeOptions) -> Result<ScannedPacks, ModelError> {
     let open = |d: &Path| Pack::open(d).map_err(|e| ModelError::Config(format!("{}: {e}", d.display())));
     let target = open(&o.model_dir)?;
     let draft = match &o.draft_dir {
@@ -562,7 +564,23 @@ pub fn check_pack_dirs(o: &ServeOptions) -> Result<(), ModelError> {
     if o.verify_pack {
         verify_packs(o, &target, draft.as_ref())?;
     }
-    Ok(())
+    Ok(ScannedPacks { target, draft })
+}
+
+/// The pack gate's scan of a boot's packs ([`check_pack_dirs`]): the target in `--model`, and the draft in `--draft` when one was given,
+/// each as [`Pack::open`] returns it.
+pub struct ScannedPacks {
+    pub target: Pack,
+    pub draft: Option<Pack>,
+}
+
+impl std::fmt::Debug for ScannedPacks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScannedPacks")
+            .field("target", &self.target.ck.root)
+            .field("draft", &self.draft.as_ref().map(|d| &d.ck.root))
+            .finish()
+    }
 }
 
 /// What the pack gate decided for a target (and a draft): the target's validated name, and how the draft was validated.
@@ -690,12 +708,35 @@ pub fn verify_packs(o: &ServeOptions, target: &Pack, draft: Option<&Pack>) -> Re
     let mut unverified = 0usize;
     let packs = std::iter::once((&o.model_dir, target)).chain(o.draft_dir.as_ref().zip(draft));
     for (dir, pack) in packs {
-        let pins: Vec<(&str, u32)> = crate::fingerprint::pinned_shards(&crate::fingerprint::fingerprint(&pack.ck))
-            .iter()
-            .map(|&(n, _, c)| (n, c))
-            .collect();
-        let v = crate::verify::verify_pack(dir, &pins, &pack.shard_files())
-            .map_err(|e| ModelError::Config(format!("--verify-pack: {}: {e}", dir.display())))?;
+        let fp = crate::fingerprint::fingerprint(&pack.ck);
+        let sets = crate::fingerprint::pinned_shard_sets(&fp);
+        let shards = pack.shard_files();
+        let v = if sets.len() <= 1 {
+            let pins: Vec<(&str, u32)> = sets.first().map(|s| s.iter().map(|&(n, _, c)| (n, c)).collect()).unwrap_or_default();
+            crate::verify::verify_pack(dir, &pins, &shards)
+        } else {
+            let mut last_err = None;
+            let mut matched = None;
+            for s in sets {
+                let pins: Vec<(&str, u32)> = s.iter().map(|&(n, _, c)| (n, c)).collect();
+                match crate::verify::verify_pack(dir, &pins, &shards) {
+                    Ok(ok) => {
+                        matched = Some(ok);
+                        break;
+                    }
+                    Err(e) => {
+                        if last_err.is_none() {
+                            last_err = Some(e);
+                        }
+                    }
+                }
+            }
+            match matched {
+                Some(ok) => Ok(ok),
+                None => Err(last_err.expect("non-empty shard sets")),
+            }
+        }
+        .map_err(|e| ModelError::Config(format!("--verify-pack: {}: {e}", dir.display())))?;
         for w in &v.warnings {
             eprintln!("rexl3 level=warn event=verify_pack pack={} {w}", dir.display());
         }
@@ -747,6 +788,24 @@ pub fn memory_options(o: &ServeOptions, mtp: bool) -> MemoryOptions {
             .as_ref()
             .map(|_| VisionOptions { max_image_tokens: o.max_image_tokens, max_images_per_request: o.max_images_per_request }),
     }
+}
+
+/// `rexl3-serve --plan`: the boot plan of the pack in `o.model_dir`, from the family that recognises it
+/// ([`crate::family::ModelFamily::boot_plan`]). A family with no plan is refused by name.
+pub fn boot_plan(o: &ServeOptions, q: &crate::family::PlanQuery<'_>) -> Result<String, ModelError> {
+    boot_plan_in(Registry::global(), o, q)
+}
+
+/// [`boot_plan`] against a given registry.
+pub fn boot_plan_in(registry: &Registry, o: &ServeOptions, q: &crate::family::PlanQuery<'_>) -> Result<String, ModelError> {
+    let (family, _) = registry.probe(&o.model_dir)?;
+    family.boot_plan(o, q).unwrap_or_else(|| {
+        Err(ModelError::Config(format!(
+            "--plan: the {} family has no boot plan; start the server without --plan and read its boot events for the slots and \
+             memory it holds",
+            family.id()
+        )))
+    })
 }
 
 /// The vision component the family of the pack at `dir` declares (the server asks it for the default `--max-image-tokens` before it starts anything).
@@ -889,7 +948,7 @@ pub fn start_in(registry: &Registry, o: &ServeOptions) -> Result<Box<dyn ServeEn
     refuse_unoffered_drafter(&plan, o)?;
     refuse_tensor_parallel(family, o, 0)?;
     // the validated list (and `--verify-pack`): before the family binds, plans or reads a byte of weights
-    check_pack_dirs(o)?;
+    let scanned = check_pack_dirs(o)?;
     // a family that cannot snapshot and restore a prompt never gets a cache, whatever the flags say
     let mut opts = o.clone();
     let effective = effective_prefix_cache(family.prefix_cache(), o.prefix_cache);
@@ -898,7 +957,8 @@ pub fn start_in(registry: &Registry, o: &ServeOptions) -> Result<Box<dyn ServeEn
     }
     opts.prefix_cache = effective;
     boot::checkpoint();
-    let engine = family.build(plan, &BuildCtx { options: &opts })?;
+    // the family builds from the gate's scan (or drops it first: `ModelFamily::build_scanned`)
+    let engine = family.build_scanned(plan, &BuildCtx { options: &opts }, scanned)?;
     boot_checkpoint()?;
     if !missing.is_empty() && !ungated_override(id, &missing) {
         drop(engine);
@@ -1018,6 +1078,16 @@ pub type QwenEngine = Engine<QwenBackend>;
 
 /// Build the Qwen3.5/3.8 engine: what `families::qwen::QwenFamily::build` wraps.
 pub fn build_engine(o: &ServeOptions) -> Result<QwenEngine, ModelError> {
+    build_engine_from(o, None)
+}
+
+/// [`build_engine`] from the pack gate's scan of the target in `o.model_dir` (and of the draft in `o.draft_dir`), the boot's path
+/// (`ModelFamily::build_scanned`): the packs are not scanned again.
+pub fn build_engine_scanned(o: &ServeOptions, scanned: ScannedPacks) -> Result<QwenEngine, ModelError> {
+    build_engine_from(o, Some(scanned))
+}
+
+fn build_engine_from(o: &ServeOptions, scanned: Option<ScannedPacks>) -> Result<QwenEngine, ModelError> {
     check_options(o)?;
     crate::shapes::check_driver(&gb_cuda::rt::versions()).map_err(ModelError::Config)?;
     loadstats::set_component(Component::Scan);
@@ -1028,7 +1098,10 @@ pub fn build_engine(o: &ServeOptions) -> Result<QwenEngine, ModelError> {
     crate::shapes::check_target(&cfg).map_err(ModelError::Config)?;
     // the family's memory model, validated before a single weight is read: a config that prices a token at zero bytes stops here
     let profile = qwen::memory_profile(&cfg, &memory_options(o, false)).map_err(|e| ModelError::Config(e.to_string()))?;
-    let pack = Pack::open(&o.model_dir)?;
+    let (pack, mut gate_draft) = match scanned {
+        Some(s) => (s.target, s.draft),
+        None => (Pack::open(&o.model_dir)?, None),
+    };
     let mut draft_geom = crate::draft::DraftGeom::QWEN38;
     let dpack = match (o.drafting, &o.draft_dir) {
         (true, Some(dir)) => {
@@ -1051,10 +1124,15 @@ pub fn build_engine(o: &ServeOptions) -> Result<QwenEngine, ModelError> {
                     )))
                 }
             }
-            Some(Pack::open(dir)?)
+            // the pack gate opened this draft (`--draft`) already
+            match gate_draft.take() {
+                Some(d) => Some(d),
+                None => Some(Pack::open(dir)?),
+            }
         }
         _ => None,
     };
+    drop(gate_draft);
     boot::mark("packs_scanned", None);
     check_packs(&o.model_dir, &pack, dpack.as_ref(), o.allow_unvalidated_pack)?;
     boot::mark("packs_checked", None);
@@ -2040,7 +2118,7 @@ mod tests {
         // both start paths check the pack after the cheap refusals and before the family builds anything
         let code = include_str!("serve.rs").split("#[cfg(test)]").next().unwrap();
         for (start, build) in
-            [("pub fn start_in(", "family.build(plan"), ("pub fn start_follower_in(", "family.run_follower(plan")]
+            [("pub fn start_in(", "family.build_scanned(plan"), ("pub fn start_follower_in(", "family.run_follower(plan")]
         {
             let body = &code[code.find(start).unwrap()..];
             let (check, built) = (body.find("check_pack_dirs(o)?").unwrap(), body.find(build).unwrap());

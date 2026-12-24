@@ -37,11 +37,13 @@
 //!
 //! Everything else runs on the device: the MLA block (`MlaDsv4::forward`), the router (`Dsv4Router::logits` / `select`), the shared expert
 //! (`Fp8Weights` + `dsv4_moe::swiglu`), the routed experts (`Exl3Weights::forward`, gathered per expert), the mHC sites (`Dsv4Hc`), the
-//! embedding (`mhc::embed_expand`) and the head (`glue::small_linear_f16w_rows` over the bf16 matrix).
+//! embedding (`mhc::embed_expand`) and the head (`HeadDevice::logits`: a bf16 matrix or an EXL3 group).
 
 use super::config::DeepseekV41Config;
 use super::device::{Dsv41Device, ExpertGroups};
 use super::ops::{self, Op, PreMix, SiteKind};
+use super::snap_disk::{AlignedBuf, SnapDisk, BATCH_PAGES};
+use super::snap_pages::{HostPages, Lineage, PageLayout, PAGE_TOKENS};
 use super::tp::{ShardTable, TpComm};
 use super::tp_arm::TpArms;
 use crate::error::ModelError;
@@ -55,8 +57,10 @@ use gb_cuda::exl3_linear::Dtype;
 use gb_cuda::rt::HostStage;
 use gb_cuda::{glue, logprob, DevBuf, Stream};
 
-/// Rows a decode or verify window may carry.
-pub const WINDOW_ROWS: usize = 32;
+/// Rows a decode or verify window may carry, all its sequences together. The router and the expert batches switch to other kernels above
+/// this many rows, which round differently: with 32 here three or more streams with drafts got other replies than each gets alone. It
+/// is also the most sequences a server takes (each needs a row), and what several streams share for their drafts.
+pub const WINDOW_ROWS: usize = gb_cuda::dsv4_moe::SMALL_STEP_ROWS;
 
 /// The rows the model's scratch is built at for a prefill chunk of `chunk_rows`: the chunk or a verify window, whichever is
 /// wider, capped at the kernels' `MAX_ROWS`. [`Dsv41Model::new`] allocates at this depth and admission prices at it
@@ -83,7 +87,7 @@ pub fn head_layout(vocab: usize) -> crate::full_row::RowLayout {
 /// `REXL3_DSV41_WINDOW_ROWS` (T2.5c): the verify window's row budget — this family's analog of the Qwen engine's
 /// `--window-rows` (`docs/SERVING.md`, "Window rows"). That flag is a Qwen option: a family that sizes its own
 /// window refuses a non-default `--window-rows` by name (`serve.rs::refuse_unsupported_window`), so this family's
-/// knob is the environment variable. Unset keeps [`WINDOW_ROWS`] (8); a value NARROWS the rows one verify window
+/// knob is the environment variable. Unset keeps [`WINDOW_ROWS`]; a value NARROWS the rows one verify window
 /// may carry — the engine's `max_rows`, the drafts a round may ask for (`max_drafts`), and the DSpark walk's own
 /// cap ([`window_rows`]) all follow the one number, so they cannot drift apart.
 ///
@@ -116,8 +120,12 @@ pub fn window_rows() -> usize {
     parse_window_rows(gb_cuda::dsv4_moe::runtime_env("REXL3_DSV41_WINDOW_ROWS").as_deref(), WINDOW_ROWS).unwrap_or(WINDOW_ROWS)
 }
 
-/// Default number of host-RAM prefix snapshot slots.
-pub const DEFAULT_PREFIX_SNAPSHOTS: usize = 32;
+/// Host-RAM prefix snapshot slots every boot has unless `REXL3_DSV41_PREFIX_SNAPSHOTS` says otherwise (a single node with memory to
+/// spare gets more, up to [`MAX_DEFAULT_PREFIX_SNAPSHOTS`]: [`super::backend::prefix_budget`]). A slot costs its fixed state, about
+/// 27 MB, whatever the prefix's length; the rows themselves are shared pages ([`super::snap_pages`]).
+pub const DEFAULT_PREFIX_SNAPSHOTS: usize = 8;
+/// The most slots a boot takes on its own.
+pub const MAX_DEFAULT_PREFIX_SNAPSHOTS: usize = 32;
 
 /// Host memory that must stay available after a prefix snapshot is taken. This is the snapshot guard alone, decoupled from the boot
 /// floor (`REXL3_DSV41_FLOOR_GIB` sets only that): a full-residency single-node boot has about 0.5 GiB free at ready, so a 0.25 GiB
@@ -133,25 +141,22 @@ pub fn snapshot_floor_bytes(_env_gib: Option<&str>) -> u64 {
     SNAPSHOT_FLOOR_DEFAULT_BYTES
 }
 
-/// Host-RAM snapshot of a single KV source layer (`[2, 8, 14, 20]`).
-#[derive(Clone, Debug)]
-pub struct KvSourceSnap {
-    pub layer: usize,
-    pub compress: Vec<u8>,
-    pub index_k: Vec<u8>,
-    pub comp_state: Option<gb_cuda::dsv4_attn::CompressorStateSnap>,
-}
-
 /// Complete host-RAM prefix snapshot of a slot at token position `len`.
 #[derive(Clone, Debug)]
 pub struct Dsv41Snapshot {
     pub len: usize,
-    pub kv_sources: Vec<KvSourceSnap>,
+    /// The pages holding the KV source layers' (`[2, 8, 14, 20]`) compressed entries and index keys, in prefix order: this
+    /// snapshot holds one reference to each, and shares the whole pages with the snapshots it grew from.
+    pub pages: Vec<u32>,
+    /// Each KV source layer's compressor carry-over.
+    pub comp_states: Vec<(usize, Option<gb_cuda::dsv4_attn::CompressorStateSnap>)>,
     pub windows: Vec<Vec<u8>>,
     pub engram: Vec<super::engram::Slot>,
     pub mtp_taps: Vec<u8>,
     /// The slot's CED layer-20 tail (the last `PLANE_ROWS` rows that ran through Layers `20..39`) at `len`.
     pub ced_tail: CedTailSnap,
+    /// With a disk arena: the lengths of [`Self::buffers`], whose bytes are in the slot's own pages of the file and empty here.
+    pub on_disk: Vec<usize>,
 }
 
 /// One slot's rolling host-side copy of the last `PLANE_ROWS` rows that ran through Layers `20..39`
@@ -188,16 +193,130 @@ pub struct CedTailSnap {
     pub hc_comb: Vec<u8>,
 }
 
-/// Host-RAM pool of prefix snapshots.
+impl Dsv41Snapshot {
+    /// Whether it holds the tail layers' windows and the draft taps ([`Dsv41Model::tail_layers_at`]).
+    pub fn has_tail_layers(&self) -> bool {
+        self.windows.get(TAIL_FROM_LAYER).is_some_and(|w| !w.is_empty())
+    }
+
+    /// The snapshot's large buffers, in the order the disk arena keeps them.
+    fn buffers(&mut self) -> impl Iterator<Item = &mut Vec<u8>> {
+        let t = &mut self.ced_tail;
+        let tail = [&mut t.streams, &mut t.moe_out, &mut t.hidden, &mut t.pre20, &mut t.hc_post, &mut t.mtp_taps, &mut t.hc_comb];
+        self.windows.iter_mut().chain([&mut self.mtp_taps]).chain(tail)
+    }
+
+    /// Host bytes this snapshot holds besides its pages.
+    pub fn fixed_bytes(&self) -> u64 {
+        let t = &self.ced_tail;
+        let comp: usize =
+            self.comp_states.iter().flat_map(|(_, s)| s).map(|s| (s.kv_state.len() + s.score_state.len()) * 4).sum();
+        let tail = t.ids.len() * 4
+            + [&t.streams, &t.moe_out, &t.hidden, &t.pre20, &t.hc_post, &t.mtp_taps, &t.hc_comb]
+                .iter()
+                .map(|v| v.len())
+                .sum::<usize>();
+        let windows: usize = self.windows.iter().map(Vec::len).sum();
+        (comp + tail + windows + self.mtp_taps.len() + std::mem::size_of_val(self.engram.as_slice())) as u64
+    }
+}
+
+/// Host-RAM pool of prefix snapshots: the slots, and the pages the snapshots share.
 pub struct Dsv41SnapPool {
     pub slots: Vec<Option<Dsv41Snapshot>>,
     pub free: Vec<u32>,
+    pub layout: PageLayout,
+    pub pages: HostPages,
+    /// The page budget the engine evicts by. The arena has one page more a slot, for the private partial last pages of nested cuts.
+    pub page_blocks: usize,
+    /// Per sequence slot: which pages still hold its first rows ([`Lineage`]).
+    lineage: Vec<Lineage>,
+    /// With a disk arena: the file's pages one snapshot slot's large buffers take, after the arena's own.
+    state_pages: usize,
 }
 
 impl Dsv41SnapPool {
-    pub fn new(n: usize) -> Self {
-        Self { slots: vec![None; n], free: (0..n as u32).rev().collect() }
+    /// No slots and no pages, until [`Dsv41Model::enable_prefix_cache`].
+    fn off(layout: PageLayout, seq_slots: usize) -> Self {
+        let pages = HostPages::new(0, layout.bytes).expect("an empty arena maps nothing");
+        Self {
+            slots: Vec::new(),
+            free: Vec::new(),
+            layout,
+            pages,
+            page_blocks: 0,
+            lineage: vec![Lineage::default(); seq_slots],
+            state_pages: 0,
+        }
     }
+}
+
+impl Dsv41SnapPool {
+    /// The arena's pages: the budget, and one more a slot for the private partial last pages of nested cuts.
+    fn arena(page_blocks: usize, slots: usize) -> usize {
+        page_blocks + slots
+    }
+    /// The file's pages that hold slot `snap`'s large buffers.
+    fn state_ids(&self, snap: u32) -> Vec<u32> {
+        let first = Self::arena(self.page_blocks, self.slots.len()) + snap as usize * self.state_pages;
+        (first as u32..(first + self.state_pages) as u32).collect()
+    }
+    /// Move `s`'s large buffers into slot `snap`'s pages of the file (nothing to do for an arena in memory).
+    fn stow(&mut self, snap: u32, s: &mut Dsv41Snapshot) -> std::io::Result<()> {
+        let ids = self.state_ids(snap);
+        let Some(disk) = self.pages.disk_mut() else { return Ok(()) };
+        let parts: Vec<Vec<u8>> = s.buffers().map(std::mem::take).collect();
+        s.on_disk = parts.iter().map(Vec::len).collect();
+        disk.write_parts(&ids, &parts)
+    }
+    /// Slot `snap`'s snapshot with every buffer in memory, read back from the file when it is there.
+    fn stored(&self, snap: u32) -> std::io::Result<Option<std::borrow::Cow<'_, Dsv41Snapshot>>> {
+        let Some(s) = self.slots.get(snap as usize).and_then(|s| s.as_ref()) else { return Ok(None) };
+        let Some(disk) = self.pages.disk().filter(|_| !s.on_disk.is_empty()) else {
+            return Ok(Some(std::borrow::Cow::Borrowed(s)));
+        };
+        let parts = disk.read_parts(&self.state_ids(snap), &s.on_disk)?;
+        let mut whole = s.clone();
+        whole.buffers().zip(parts).for_each(|(b, p)| *b = p);
+        Ok(Some(std::borrow::Cow::Owned(whole)))
+    }
+}
+
+/// A failed transfer of the disk arena: the request goes on without this snapshot.
+fn disk_error(e: std::io::Error) -> ModelError {
+    ModelError::Request(format!("the prefix cache's disk arena: {e}"))
+}
+
+/// One line a snapshot saved to the disk arena or restored from it: what moved, the file's part of the time, and the whole of it.
+fn log_moved(what: &str, len: usize, started: std::time::Instant, before: (u64, f64), after: (u64, f64)) {
+    eprintln!(
+        "rexl3 event=dsv41_prefix_disk_{what} len={len} mib={:.1} disk_ms={:.1} total_ms={:.1} mib_so_far={:.0}",
+        (after.0 - before.0) as f64 / (1u64 << 20) as f64,
+        after.1 - before.1,
+        started.elapsed().as_secs_f64() * 1e3,
+        after.0 as f64 / (1u64 << 20) as f64,
+    );
+}
+
+/// The first layer a prefill runs over the prompt's tail rows alone. Its window and every later layer's hold a sequence's rows only once such a
+/// pass has run; until then what lies in them is another sequence's.
+const TAIL_FROM_LAYER: usize = 20;
+
+/// The engram rings as the state digest reads them.
+fn engram_bytes(slots: &[super::engram::Slot]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for s in slots {
+        out.extend(s.ring.iter().flat_map(|v| v.to_le_bytes()));
+        out.extend_from_slice(&(s.filled as u64).to_le_bytes());
+    }
+    out
+}
+
+/// `REXL3_DSV41_PREFIX_VERIFY=1`: check every shared snapshot page against the slot's live rows at each capture, log the capture, and compare
+/// the stored copy's digest with the live state's after each capture and restore.
+fn prefix_verify() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| gb_cuda::dsv4_moe::runtime_env("REXL3_DSV41_PREFIX_VERIFY").is_some_and(|v| v.trim() == "1"))
 }
 
 /// How a forward ends.
@@ -569,6 +688,8 @@ pub struct Dsv41Model {
     span_embeddings: Option<super::vision_serve::SpanEmbeddings>,
     /// The image spans of the prefill chunk in flight ([`Self::prefill_chunk_mm`]); empty on the text path.
     splice: Vec<super::vision_serve::Dsv41Splice>,
+    /// The slot and token ids of the prefill chunk expected after the current one ([`Self::hint_next_chunk`]).
+    next_chunk: Option<(usize, Vec<i32>)>,
     /// The decode step's device position block (`gb_cuda::dsv4_attn::Dsv4StepPos`, 16 bytes) and its pinned host
     /// staging: one H2D copy before each segment, and the kernels read the position from it (no graph-parameter
     /// rewrites). Allocated on the first graphed decode step.
@@ -601,6 +722,9 @@ pub struct Dsv41Model {
     pub slices: crate::families::glm::profile_slices::SliceProfiler,
     /// The window candidates' pinned D2H staging (lazily allocated on the first [`Self::candidates_of`]).
     topk_stage: Option<TopkStage>,
+    /// When `Some(rows_out)`, the last forward wrote vocab-sharded `[rows_out, vocab / 2]` f16 logits into `s.head_out`
+    /// (`REXL3_DSV41_TP_SPLIT` `lm` mode); `candidates_of` swaps local top-K (~2 KiB), while `head_row`/`head_rows` materialize full logits on demand.
+    head_out_sharded: Option<usize>,
     /// Process-wide FP8-prefill latches, computed once in [`Self::new`] from `s.rows` (the widest chunk), the device's
     /// [`gb_cuda::exl3_linear::prefill_fp8_ok`] and each aliased arena's bytes. Never per chunk: a short trailing chunk
     /// must take the same arithmetic as a 4,096-row one (chunk-grid and prefix-cache invariance).
@@ -896,6 +1020,7 @@ impl Dsv41Model {
         // One persistent `[rows]` u8 router mask for the model's whole life: a captured decode graph bakes its
         // pointer, so it must never be a per-step allocation.
         let image_mask_dev = DevBuf::zeroed_view(rows)?;
+        let snap_layout = super::plan::snapshot_layout(&cfg, o.kv).map_err(ModelError::Config)?;
         Ok(Self {
             // Non-blocking: draft-round CUDA graph capture runs on this stream, so it must not
             // implicitly order with the legacy default stream (which another thread's synchronous
@@ -931,20 +1056,22 @@ impl Dsv41Model {
             mtp_last_seeded: vec![false; o.slots],
             window_valid_at: vec![0; o.slots],
             ced_tail: vec![CedTailSnap::default(); o.slots],
-            snaps: Dsv41SnapPool::new(DEFAULT_PREFIX_SNAPSHOTS),
+            snaps: Dsv41SnapPool::off(snap_layout, o.slots),
             span_embeddings: None,
             splice: Vec::new(),
+            next_chunk: None,
             step_pos_dev: None,
             step_pos_host: None,
             step_pos_alt: false,
             image_mask_dev,
-            graphs: super::graph::TrunkGraphs::new(&cfg, layers, false, true),
+            graphs: super::graph::TrunkGraphs::new(&cfg, layers, o.slots, false, true),
             tree_bufs: None,
             tree_round: None,
             spec_learn: super::spec::SpecLearn::from_env().map_err(ModelError::Config)?,
             tp: None,
             slices: crate::families::glm::profile_slices::SliceProfiler::from_env_key("REXL3_DSV41_PROFILE_SLICES")?,
             topk_stage: None,
+            head_out_sharded: None,
             mla_fp8_prefill,
             shared_fp8_prefill,
             engram_fp8_prefill,
@@ -967,13 +1094,7 @@ impl Dsv41Model {
         if self.tp.is_some() {
             return Err(ModelError::Config("this model is already a rank of a tensor-parallel group".into()));
         }
-        if self.dev.mtp_gpu.is_some() && !table.replicated_nextn {
-            return Err(ModelError::Config(
-                "deepseek_v41: the DSpark (NextN) stages are not built for tensor parallelism (their experts are split across \
-                 the ranks); boot the group with drafting off"
-                    .into(),
-            ));
-        }
+        let nextn_sharded = self.dev.mtp_gpu.is_some() && !table.replicated_nextn;
         super::tp_arm::check_two_rank(comm.topology())?;
         let heads = table.q_head_range().len();
         if let Some(l) = self.dev.layers.iter().find(|l| l.mla.q_heads != heads) {
@@ -985,10 +1106,42 @@ impl Dsv41Model {
         }
         let total = table.q_heads * table.head_dim;
         let arms = TpArms::new(comm, table, self.s.rows, total)?;
+        if nextn_sharded {
+            let mtp = self.dev.mtp_gpu.as_mut().unwrap();
+            let comm_sum = std::sync::Arc::clone(arms.comm());
+            let comm_swap = std::sync::Arc::clone(arms.comm());
+            let lm_bytes = mtp.cfg.block_size * (mtp.cfg.vocab / 2) * 2;
+            let lm_own_f16 = DevBuf::zeroed_view(lm_bytes.max(1))
+                .map_err(|e| ModelError::Config(format!("the NextN TP lm_head staging: {e}")))?;
+            let lm_peer_f16 = DevBuf::zeroed_view(lm_bytes.max(1))
+                .map_err(|e| ModelError::Config(format!("the NextN TP lm_head peer staging: {e}")))?;
+            let stage_cols = mtp.cfg.dim.max((mtp.cfg.o_groups / 2) * mtp.cfg.o_lora);
+            let stage_bytes = mtp.cfg.block_size * stage_cols * 2;
+            let stage_own = DevBuf::zeroed_view(stage_bytes.max(1))
+                .map_err(|e| ModelError::Config(format!("the NextN TP stage staging: {e}")))?;
+            let stage_peer = DevBuf::zeroed_view(stage_bytes.max(1))
+                .map_err(|e| ModelError::Config(format!("the NextN TP stage peer staging: {e}")))?;
+            mtp.set_tp(gb_cuda::dsv4_mtp_gpu::MtpTp {
+                rank: arms.table().topo.rank,
+                own_range: arms.table().nextn_expert_range(),
+                sum_f32: std::sync::Arc::new(move |buf, off, elems, st| comm_sum.allreduce_sum_f32(buf, off, elems, st)),
+                swap_bytes: std::sync::Arc::new(move |src, soff, dst, doff, bytes, st| {
+                    comm_swap.swap_bytes(src, soff, bytes, dst, doff, bytes, st)
+                }),
+                lm_own_f16,
+                lm_peer_f16,
+                stage_own,
+                stage_peer,
+            });
+        }
         eprintln!(
-            "rexl3 event=dsv41_tp rank={} ranks={} trunk_experts={:?} nextn_experts={:?} q_heads={:?} o_rows={}-{}",
+            "rexl3 event=dsv41_tp rank={} ranks={} split_bits={:#x} interleaved={} balanced_experts={} nextn_sharded={} trunk_experts={:?} nextn_experts={:?} q_heads={:?} o_rows={}-{}",
             arms.table().topo.rank,
             arms.table().topo.ranks,
+            arms.split_bits(),
+            arms.table().interleaved_trunk,
+            arms.table().layer_masks.is_some(),
+            nextn_sharded,
             arms.table().trunk_expert_range(),
             arms.table().nextn_expert_range(),
             arms.table().q_head_range(),
@@ -1055,6 +1208,9 @@ impl Dsv41Model {
         self.prompt_rows.forget(slot);
         self.slices.begin_prompt(slot);
         self.kv_tab.release(slot);
+        if let Some(l) = self.snaps.lineage.get_mut(slot) {
+            l.clear();
+        }
         if let Some(w) = self.window_valid_at.get_mut(slot) {
             *w = 0;
         }
@@ -1089,6 +1245,9 @@ impl Dsv41Model {
             self.tree_round = None;
         }
         self.kv_tab.release(slot);
+        if let Some(l) = self.snaps.lineage.get_mut(slot) {
+            l.clear();
+        }
         if let Some(w) = self.window_valid_at.get_mut(slot) {
             *w = 0;
         }
@@ -1461,8 +1620,74 @@ impl Dsv41Model {
 
     // ------------------------------------------------------------------------------------------------ prefix snapshots
 
-    pub fn enable_prefix_cache(&mut self, snapshot_slots: usize) {
-        self.snaps = Dsv41SnapPool::new(snapshot_slots);
+    /// Size the host pool: `snapshot_slots` slots over `page_blocks` pages. An arena that cannot be mapped leaves the pool empty (a group's
+    /// boot then fails by name, its ranks' pools being unequal; a single node serves without a cache).
+    pub fn enable_prefix_cache(&mut self, snapshot_slots: usize, page_blocks: usize) {
+        let layout = self.snaps.layout.clone();
+        self.snaps = Dsv41SnapPool::off(layout.clone(), self.slots);
+        if snapshot_slots == 0 {
+            return;
+        }
+        let arena = Dsv41SnapPool::arena(page_blocks, snapshot_slots);
+        let on_disk = super::snap_disk::asked_bytes().is_some();
+        let state_pages =
+            if on_disk { (super::plan::snapshot_fixed_bytes(&self.cfg) as usize).div_ceil(layout.bytes) } else { 0 };
+        let pages = if on_disk {
+            SnapDisk::open(arena + snapshot_slots * state_pages, layout.bytes).map(|d| HostPages::on_disk(arena, layout.bytes, d))
+        } else {
+            HostPages::new(arena, layout.bytes)
+        };
+        match pages {
+            Ok(pages) => {
+                self.snaps.state_pages = state_pages;
+                self.snaps.pages = pages;
+                self.snaps.page_blocks = page_blocks;
+                self.snaps.slots = vec![None; snapshot_slots];
+                self.snaps.free = (0..snapshot_slots as u32).rev().collect();
+            }
+            Err(e) => eprintln!("rexl3 level=error event=dsv41_prefix_pool_failed error=\"{e}\""),
+        }
+    }
+
+    /// Whether `slot`'s windows from [`TAIL_FROM_LAYER`] on, and its draft taps, are those of its first `len` tokens. After a chunk that ended
+    /// below them they are not, and nothing reads them before the next prefill writes them.
+    fn tail_layers_at(&self, slot: usize, len: usize) -> bool {
+        self.window_valid_at.get(slot) == Some(&len)
+    }
+
+    /// Host bytes of one page of the pool ([`super::snap_pages`]).
+    pub fn prefix_page_bytes(&self) -> u64 {
+        self.snaps.layout.bytes as u64
+    }
+
+    /// The pool's page budget.
+    pub fn prefix_pool_pages(&self) -> usize {
+        self.snaps.page_blocks
+    }
+
+    /// Pages a capture may take now: what the budget has left, and no more than the host's memory above the snapshot floor can back. The
+    /// second term makes the engine evict old entries when the host runs short, instead of keeping them and skipping every new capture.
+    pub fn prefix_free_pages(&self) -> usize {
+        let left = self.snaps.page_blocks.saturating_sub(self.snaps.pages.used());
+        if let Some(d) = self.snaps.pages.disk() {
+            let state = (self.snaps.state_pages * self.snaps.layout.bytes) as u64;
+            let spare =
+                d.free_bytes().unwrap_or(u64::MAX).saturating_sub(super::snap_disk::DISK_FLOOR_BYTES).saturating_sub(state);
+            return left.min((spare / self.prefix_page_bytes().max(1)) as usize);
+        }
+        let Some(avail) = crate::serve::mem_available() else { return left };
+        let spare = avail.saturating_sub(snapshot_floor_bytes(None)).saturating_sub(super::plan::snapshot_fixed_bytes(&self.cfg));
+        left.min((spare / self.prefix_page_bytes().max(1)) as usize)
+    }
+
+    /// Pages the stored snapshots take, those that hold their state on disk included.
+    pub fn prefix_used_pages(&self) -> usize {
+        self.snaps.pages.used() + self.snaps.slots.iter().flatten().count() * self.snaps.state_pages
+    }
+
+    /// The pages snapshot `snap` holds.
+    pub fn prefix_pages(&self, snap: u32) -> Vec<u32> {
+        self.snaps.slots.get(snap as usize).and_then(|s| s.as_ref()).map(|s| s.pages.clone()).unwrap_or_default()
     }
 
     pub fn prefix_free_snapshots(&self) -> usize {
@@ -1501,25 +1726,20 @@ impl Dsv41Model {
             ranges.push((kv, bytes));
             ranges.push((score, bytes));
         }
+        let tail_layers = self.tail_layers_at(slot, len);
         for layer in 0..self.layers {
             let w = &self.planes[slot][layer].window;
-            ranges.push((w.ptr() as *const _, w.bytes()));
+            let held = layer < TAIL_FROM_LAYER || tail_layers;
+            ranges.push(if held { (w.ptr() as *const _, w.bytes()) } else { (std::ptr::null(), 0) });
         }
-        match self.slot_taps.get(slot) {
+        match self.slot_taps.get(slot).filter(|_| tail_layers) {
             Some(t) => ranges.push((t.ptr() as *const _, t.bytes())),
             None => ranges.push((std::ptr::null(), 0)),
         }
         // after whatever the stream has queued (a restore's copies)
         let dev = gb_cuda::state_digest::sum_device(&ranges, &self.stream)?;
-        let mut host = Vec::new();
-        for eg in &self.dev.engram {
-            if let Some(s) = eg.state.slot_snapshot(slot) {
-                for v in s.ring.iter() {
-                    host.extend_from_slice(&v.to_le_bytes());
-                }
-                host.extend_from_slice(&(s.filled as u64).to_le_bytes());
-            }
-        }
+        let engram: Vec<super::engram::Slot> = self.dev.engram.iter().filter_map(|eg| eg.state.slot_snapshot(slot)).collect();
+        let host = engram_bytes(&engram);
         let k = ranges.len();
         let len_bytes = (len as u64).to_le_bytes();
         let sum = dev
@@ -1543,54 +1763,53 @@ impl Dsv41Model {
         if len < self.cfg.sliding_window {
             return false;
         }
-        #[cfg(target_os = "linux")]
-        {
-            if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
-                if let Some(avail_kib) = meminfo
-                    .lines()
-                    .find(|l| l.starts_with("MemAvailable:"))
-                    .and_then(|l| l.split_whitespace().nth(1))
-                    .and_then(|v| v.parse::<u64>().ok())
-                {
-                    let avail_bytes = avail_kib * 1024;
-                    let fmt = self.planes.first().and_then(|s| s.first()).map(|p| p.fmt).unwrap_or(gb_cuda::dsv4_kvq4::KvFmt::Q4);
-                    let cmp_row = fmt.row_bytes(self.cfg.head_dim, gb_cuda::dsv4_kvq4::ROPE_DIMS);
-                    let ik_row = fmt.row_bytes(self.cfg.indexer.head_dim, 0);
-                    let kv_bytes: u64 = self
-                        .cfg
-                        .compress
-                        .source_layer_ids
-                        .iter()
-                        .map(|&layer| {
-                            let ratio = self.cfg.compress.ratios.get(layer).copied().unwrap_or(1).max(1);
-                            ((len / ratio as usize) * (cmp_row + ik_row)) as u64
-                        })
-                        .sum();
-                    let floor = snapshot_floor_bytes(None);
-                    let needed = kv_bytes + 8 * 1024 * 1024 + floor;
-                    if avail_bytes < needed {
-                        return false;
-                    }
-                }
+        // This rank's own memory. In a group a follower that says no here answers the capture as skipped, and rank 0 then releases it on
+        // every rank, so the ranks' pools never differ (`tp_runtime`).
+        let mut pages = super::snap_pages::pages_for(len) as u64 * self.prefix_page_bytes();
+        if let Some(d) = self.snaps.pages.disk() {
+            let state = (self.snaps.state_pages * self.snaps.layout.bytes) as u64;
+            if d.free_bytes().is_some_and(|free| free < pages + state + super::snap_disk::DISK_FLOOR_BYTES) {
+                return false;
+            }
+            pages = (BATCH_PAGES * self.snaps.layout.bytes) as u64; // what the capture borrows
+        }
+        if let Some(avail) = crate::serve::mem_available() {
+            if avail < pages + super::plan::snapshot_fixed_bytes(&self.cfg) + snapshot_floor_bytes(None) {
+                return false;
             }
         }
         true
+    }
+
+    /// Whether the arena has the pages a snapshot of `slot` at `len` would add to those it shares.
+    pub fn prefix_has_room(&self, slot: usize, len: usize) -> bool {
+        self.snaps.lineage.get(slot).is_some_and(|l| self.snaps.pages.fits(l, len))
     }
 
     pub fn alloc_snapshot(&mut self) -> Option<u32> {
         self.snaps.free.pop()
     }
 
+    /// Free snapshot `snap`: its slot, and every page no other snapshot holds. The memory goes back to the OS, the pages by the arena's own
+    /// `madvise` and the rest by a heap trim (glibc keeps freed buffers of this size otherwise).
     pub fn release_prefix(&mut self, snap: u32) {
-        if let Some(slot) = self.snaps.slots.get_mut(snap as usize) {
-            *slot = None;
-            if !self.snaps.free.contains(&snap) {
-                self.snaps.free.push(snap);
+        let Some(slot) = self.snaps.slots.get_mut(snap as usize) else { return };
+        if let Some(s) = slot.take() {
+            self.snaps.pages.release(&s.pages);
+            if !s.on_disk.is_empty() {
+                let (first, n) = (self.snaps.state_ids(snap)[0], self.snaps.state_pages);
+                self.snaps.pages.disk_mut().expect("the snapshot is on it").free(first, n);
             }
+            drop(s);
+            super::engine::trim_heap();
+        }
+        if !self.snaps.free.contains(&snap) {
+            self.snaps.free.push(snap);
         }
     }
 
-    /// Snapshot `slot`'s state at committed prefix length `len` (`0 < len <= max_context`) into snapshot slot `snap`.
+    /// Snapshot `slot`'s state at committed prefix length `len` (`0 < len <= max_context`) into snapshot slot `snap`. The whole pages
+    /// `slot`'s lineage proves unchanged since an earlier snapshot are shared with it; only the rest is copied.
     pub fn prefix_snapshot(&mut self, slot: usize, snap: u32, len: usize) -> Result<(), ModelError> {
         if slot >= self.slots || len == 0 || len > self.max_context || (snap as usize) >= self.snaps.slots.len() {
             return Err(ModelError::Request(format!(
@@ -1600,42 +1819,242 @@ impl Dsv41Model {
                 self.max_context
             )));
         }
-        self.snaps.free.retain(|&s| s != snap);
         self.flush()?;
         self.stream.sync()?;
-        let dcfg = super::device::dsv4_config(&self.cfg)?;
-        let mut kv_sources = Vec::with_capacity(dcfg.kv_source_layers.len());
-        for &layer in &dcfg.kv_source_layers {
-            let ratio = (dcfg.ratio(layer) as usize).max(1);
-            let n_comp = len / ratio;
-            let pl = &self.planes[slot][layer];
-            let cmp_row = pl.fmt.row_bytes(dcfg.head_dim, gb_cuda::dsv4_kvq4::ROPE_DIMS);
-            let ik_row = pl.fmt.row_bytes(dcfg.index_dim, 0);
-            let cmp_bytes = n_comp * cmp_row;
-            let ik_bytes = n_comp * ik_row;
-            let mut compress = vec![0u8; cmp_bytes];
-            let mut index_k = vec![0u8; ik_bytes];
-            if cmp_bytes > 0 {
-                pl.compress.download_range(0, &mut compress)?;
+        let started = std::time::Instant::now();
+        let before = self.snaps.pages.disk().map(|d| d.wrote.so_far());
+        self.release_prefix(snap);
+        self.snaps.free.retain(|&s| s != snap);
+        let Some((pages, shared)) = self.snaps.pages.take(&self.snaps.lineage[slot], len) else {
+            return Err(ModelError::Request(format!("the prefix snapshot pool has no room for the pages of {len} tokens")));
+        };
+        let captured = self.capture(slot, len, &pages, shared).and_then(|mut s| {
+            self.snaps.stow(snap, &mut s).map_err(disk_error)?;
+            Ok(s)
+        });
+        match captured {
+            Ok(s) => {
+                self.snaps.lineage[slot] = self.snaps.pages.lineage(&pages, len);
+                self.snaps.slots[snap as usize] = Some(s);
+                if let Some((before, d)) = before.zip(self.snaps.pages.disk()) {
+                    log_moved("save", len, started, before, d.wrote.so_far());
+                }
+                if prefix_verify() {
+                    self.verify_stored(slot, snap, len, "capture")?;
+                }
+                Ok(())
             }
-            if ik_bytes > 0 {
-                pl.index_k.download_range(0, &mut index_k)?;
+            Err(e) => {
+                eprintln!("rexl3 level=warn event=dsv41_prefix_capture_failed slot={slot} len={len} error=\"{e}\"");
+                self.snaps.pages.release(&pages);
+                let state = self.snaps.state_ids(snap);
+                if let Some(d) = self.snaps.pages.disk_mut() {
+                    d.free(state[0], state.len());
+                }
+                Err(e)
             }
-            let comp_state = self.dev.layers[layer].mla.comp_state_snapshot(slot, len)?;
-            kv_sources.push(KvSourceSnap { layer, compress, index_k, comp_state });
         }
+    }
+
+    /// [`Self::capture`]'s rows for a disk arena: a batch of pages is laid out in memory, then written.
+    fn capture_to_disk(&mut self, slot: usize, len: usize, pages: &[u32], shared: usize) -> Result<(), ModelError> {
+        let (whole, bytes) = (len / PAGE_TOKENS, self.snaps.layout.bytes);
+        let new = &pages[shared..];
+        let mut buf = AlignedBuf::new(BATCH_PAGES.min(new.len()) * bytes);
+        let mut stage = vec![0u8; self.snaps.layout.parts.iter().map(|p| p.bytes_per_page()).max().unwrap_or(0) * BATCH_PAGES];
+        for (b, ids) in new.chunks(BATCH_PAGES).enumerate() {
+            let first = shared + b * BATCH_PAGES;
+            let out = &mut buf[..ids.len() * bytes];
+            if first + ids.len() > whole {
+                out[(ids.len() - 1) * bytes..].fill(0); // the partial last page: no other prefix's rows past its own
+            }
+            for part in &self.snaps.layout.parts {
+                let pl = &self.planes[slot][part.layer];
+                let src = if part.index_k { &pl.index_k } else { &pl.compress };
+                let width = part.bytes_per_page();
+                let n = ((first + ids.len()) * width).min(whole * width + part.tail_bytes(len)) - first * width;
+                if n == 0 {
+                    continue;
+                }
+                src.download_range(first * width, &mut stage[..n])?;
+                for (rows, page) in stage[..n].chunks(width).zip(out.chunks_mut(bytes)) {
+                    page[part.offset..part.offset + rows.len()].copy_from_slice(rows);
+                }
+            }
+            self.snaps.pages.disk_mut().expect("a disk arena").write(ids, out).map_err(disk_error)?;
+        }
+        Ok(())
+    }
+
+    /// [`Self::restore_prefix`]'s rows from a disk arena: a batch of pages is read and checked, then copied to the planes.
+    fn restore_from_disk(&self, slot: usize, len: usize, pages: &[u32]) -> Result<(), ModelError> {
+        let (whole, bytes) = (len / PAGE_TOKENS, self.snaps.layout.bytes);
+        let mut buf = AlignedBuf::new(BATCH_PAGES.min(pages.len()) * bytes);
+        for (b, ids) in pages.chunks(BATCH_PAGES).enumerate() {
+            let first = b * BATCH_PAGES;
+            let got = &mut buf[..ids.len() * bytes];
+            self.snaps.pages.disk().expect("a disk arena").read(ids, got).map_err(disk_error)?;
+            let full = ids.len().min(whole - first);
+            for part in &self.snaps.layout.parts {
+                let pl = &self.planes[slot][part.layer];
+                let dst = if part.index_k { pl.index_k.ptr() } else { pl.compress.ptr() } as *mut u8;
+                let (width, tail) = (part.bytes_per_page(), part.tail_bytes(len));
+                // SAFETY: the batch's pages, `full` whole ones and perhaps the partial last, into the plane's rows of the same positions;
+                // synced before `buf` is filled again.
+                unsafe {
+                    if full > 0 {
+                        self.stream.memcpy_h2d_2d_async(
+                            dst.add(first * width) as *mut _,
+                            got.as_ptr().add(part.offset),
+                            bytes,
+                            width,
+                            full,
+                        )?;
+                    }
+                    if full < ids.len() && tail > 0 {
+                        self.stream.memcpy_h2d_async(
+                            dst.add(whole * width) as *mut _,
+                            got.as_ptr().add(full * bytes + part.offset),
+                            tail,
+                        )?;
+                    }
+                }
+            }
+            self.stream.sync()?;
+        }
+        Ok(())
+    }
+
+    /// Copy `slot`'s state at `len` out: the KV source rows from page `shared` on into `pages`, and everything else into buffers of its own.
+    fn capture(&mut self, slot: usize, len: usize, pages: &[u32], shared: usize) -> Result<Dsv41Snapshot, ModelError> {
+        let started = std::time::Instant::now();
+        let whole = len / PAGE_TOKENS;
+        let on_disk = self.snaps.pages.disk().is_some();
+        if on_disk {
+            self.capture_to_disk(slot, len, pages, shared)?;
+        }
+        let mut stage = vec![0u8; if on_disk { 0 } else { 8 << 20 }];
+        for part in self.snaps.layout.parts.iter().filter(|_| !on_disk) {
+            let pl = &self.planes[slot][part.layer];
+            let src = if part.index_k { &pl.index_k } else { &pl.compress };
+            let (width, tail) = (part.bytes_per_page(), part.tail_bytes(len));
+            // One contiguous copy of a few pages' rows at a time, then the CPU spreads them: a pitched copy into pageable memory runs row by row.
+            let mut at = shared * width;
+            let end = whole * width + tail;
+            while at < end {
+                let n = stage.len().min(end - at) / width * width;
+                let n = if n == 0 { end - at } else { n };
+                src.download_range(at, &mut stage[..n])?;
+                for (k, rows) in stage[..n].chunks(width).enumerate() {
+                    let dst = self.snaps.pages.ptr(pages[at / width + k], part.offset);
+                    // SAFETY: a page this snapshot alone holds, whose part is `width` bytes.
+                    unsafe { std::ptr::copy_nonoverlapping(rows.as_ptr(), dst, rows.len()) };
+                }
+                at += n;
+            }
+        }
+        let pages_ms = started.elapsed().as_secs_f64() * 1e3;
+        if prefix_verify() {
+            self.verify_shared(slot, len, pages, shared)?;
+        }
+        let dcfg = super::device::dsv4_config(&self.cfg)?;
+        let mut comp_states = Vec::with_capacity(dcfg.kv_source_layers.len());
+        for &layer in &dcfg.kv_source_layers {
+            comp_states.push((layer, self.dev.layers[layer].mla.comp_state_snapshot(slot, len)?));
+        }
+        let tail_layers = self.tail_layers_at(slot, len);
         let mut windows = Vec::with_capacity(self.layers);
         for layer in 0..self.layers {
-            let wb = self.planes[slot][layer].window.bytes();
+            let wb = if layer < TAIL_FROM_LAYER || tail_layers { self.planes[slot][layer].window.bytes() } else { 0 };
             let mut w = vec![0u8; wb];
             self.planes[slot][layer].window.download_range(0, &mut w)?;
             windows.push(w);
         }
         let engram: Vec<super::engram::Slot> = self.dev.engram.iter().filter_map(|eg| eg.state.slot_snapshot(slot)).collect();
-        let mut mtp_taps = vec![0u8; self.slot_taps[slot].bytes()];
+        let mut mtp_taps = vec![0u8; if tail_layers { self.slot_taps[slot].bytes() } else { 0 }];
         self.slot_taps[slot].download_range(0, &mut mtp_taps)?;
         let ced_tail = self.ced_tail[slot].clone();
-        self.snaps.slots[snap as usize] = Some(Dsv41Snapshot { len, kv_sources, windows, engram, mtp_taps, ced_tail });
+        let s =
+            Dsv41Snapshot { len, pages: pages.to_vec(), comp_states, windows, engram, mtp_taps, ced_tail, on_disk: Vec::new() };
+        if prefix_verify() {
+            eprintln!(
+                "rexl3 event=dsv41_prefix_capture slot={slot} len={len} pages={} shared={shared} pool_used={} pool_pages={} fixed_bytes={} \
+                 priced_fixed_bytes={} pages_ms={pages_ms:.1}",
+                pages.len(),
+                self.snaps.pages.used(),
+                self.snaps.page_blocks,
+                s.fixed_bytes(),
+                super::plan::snapshot_fixed_bytes(&self.cfg)
+            );
+        }
+        Ok(s)
+    }
+
+    /// [`Self::prefix_state_digest`] over the STORED copy: snapshot `snap`'s own bytes, on the CPU, in the live digest's order. Equal to the
+    /// live digest at capture and after a restore, so a mismatch between those two names the side that moved.
+    pub fn prefix_snapshot_digest(&self, snap: u32) -> Result<u64, ModelError> {
+        let s = self.snaps.stored(snap).map_err(disk_error)?;
+        let s = s.ok_or_else(|| ModelError::Request(format!("snapshot {snap} holds nothing to digest")))?;
+        let whole = s.len / PAGE_TOKENS;
+        let parts = &self.snaps.layout.parts;
+        let mut planes: Vec<Vec<u8>> = parts.iter().map(|part| Vec::with_capacity(s.len / part.ratio * part.row)).collect();
+        for (i, &id) in s.pages.iter().enumerate() {
+            let page = self.snaps.pages.page(id).map_err(disk_error)?;
+            for (part, rows) in parts.iter().zip(&mut planes) {
+                let n = if i < whole { part.bytes_per_page() } else { part.tail_bytes(s.len) };
+                rows.extend_from_slice(&page[part.offset..part.offset + n]);
+            }
+        }
+        let mut planes = planes.into_iter();
+        let le = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let mut ranges: Vec<Vec<u8>> = Vec::new();
+        for (_, comp) in &s.comp_states {
+            // the layout's parts come in the source layers' order, the compressed plane before its index keys
+            ranges.extend(planes.by_ref().take(2));
+            ranges.push(comp.as_ref().map(|c| le(&c.kv_state)).unwrap_or_default());
+            ranges.push(comp.as_ref().map(|c| le(&c.score_state)).unwrap_or_default());
+        }
+        drop(planes);
+        let (engram, len) = (engram_bytes(&s.engram), (s.len as u64).to_le_bytes());
+        let mut all: Vec<&[u8]> = ranges.iter().map(Vec::as_slice).chain(s.windows.iter().map(Vec::as_slice)).collect();
+        all.extend([s.mtp_taps.as_slice(), engram.as_slice(), len.as_slice()]);
+        Ok(gb_cuda::state_digest::digest_host(&all))
+    }
+
+    /// `REXL3_DSV41_PREFIX_VERIFY`: the live state of `slot` and the stored copy `snap` digest alike.
+    fn verify_stored(&mut self, slot: usize, snap: u32, len: usize, when: &str) -> Result<(), ModelError> {
+        let (live, stored) = (self.prefix_state_digest(slot, len)?, self.prefix_snapshot_digest(snap)?);
+        if live == stored {
+            return Ok(());
+        }
+        eprintln!(
+            "rexl3 level=error event=dsv41_prefix_stored_copy_differs when={when} slot={slot} len={len} live={live:016x} stored={stored:016x}"
+        );
+        Err(ModelError::Request(format!("the stored prefix of {len} tokens differs from the slot's state after its {when}")))
+    }
+
+    /// `REXL3_DSV41_PREFIX_VERIFY`: compare every shared page with the slot's live rows, byte for byte.
+    fn verify_shared(&self, slot: usize, len: usize, pages: &[u32], shared: usize) -> Result<(), ModelError> {
+        for part in &self.snaps.layout.parts {
+            let pl = &self.planes[slot][part.layer];
+            let src = if part.index_k { &pl.index_k } else { &pl.compress };
+            let width = part.bytes_per_page();
+            let mut live = vec![0u8; width];
+            for (i, &id) in pages[..shared].iter().enumerate() {
+                src.download_range(i * width, &mut live)?;
+                if self.snaps.pages.page(id).map_err(disk_error)?[part.offset..part.offset + width] != live {
+                    let what = if part.index_k { "index keys" } else { "compressed entries" };
+                    eprintln!(
+                        "rexl3 level=error event=dsv41_prefix_shared_page_differs slot={slot} len={len} page={i} layer={} plane=\"{what}\"",
+                        part.layer
+                    );
+                    return Err(ModelError::Request(format!(
+                        "shared snapshot page {i} differs from layer {}'s {what}",
+                        part.layer
+                    )));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1648,22 +2067,35 @@ impl Dsv41Model {
         if !has_valid {
             return Err(ModelError::Request(format!("snapshot {snap} does not hold a valid prefix of length {len}")));
         }
+        let started = std::time::Instant::now();
+        let before = self.snaps.pages.disk().map(|d| d.read.so_far());
         self.begin_slot(slot)?;
         self.kv_tab.ensure(slot, len).map_err(|e| ModelError::Request(format!("{e:?}")))?;
-        let entry = self.snaps.slots[snap as usize].as_ref().unwrap();
-        for src in &entry.kv_sources {
-            let pl = &self.planes[slot][src.layer];
-            if !src.compress.is_empty() {
+        let entry = self.snaps.stored(snap).map_err(disk_error)?.expect("checked above");
+        let whole = len / PAGE_TOKENS;
+        let on_disk = self.snaps.pages.disk().is_some();
+        if on_disk {
+            self.restore_from_disk(slot, len, &entry.pages)?;
+        }
+        for part in self.snaps.layout.parts.iter().filter(|_| !on_disk) {
+            let pl = &self.planes[slot][part.layer];
+            let dst = if part.index_k { pl.index_k.ptr() } else { pl.compress.ptr() } as *mut u8;
+            let (width, tail) = (part.bytes_per_page(), part.tail_bytes(len));
+            for (first, n) in super::snap_pages::runs(&entry.pages[..whole]) {
+                let src = self.snaps.pages.ptr(entry.pages[first], part.offset);
+                // SAFETY: `n` consecutive pages the entry holds, into the plane's rows of the same positions; synced below.
                 unsafe {
-                    self.stream.memcpy_h2d_async(pl.compress.ptr(), src.compress.as_ptr(), src.compress.len())?;
+                    self.stream.memcpy_h2d_2d_async(dst.add(first * width) as *mut _, src, self.snaps.layout.bytes, width, n)?;
                 }
             }
-            if !src.index_k.is_empty() {
-                unsafe {
-                    self.stream.memcpy_h2d_async(pl.index_k.ptr(), src.index_k.as_ptr(), src.index_k.len())?;
-                }
+            if tail > 0 {
+                let src = self.snaps.pages.ptr(entry.pages[whole], part.offset);
+                // SAFETY: as above, the partial last page's rows.
+                unsafe { self.stream.memcpy_h2d_async(dst.add(whole * width) as *mut _, src, tail)? };
             }
-            self.dev.layers[src.layer].mla.comp_state_restore(slot, src.comp_state.as_ref(), &self.stream)?;
+        }
+        for (layer, st) in &entry.comp_states {
+            self.dev.layers[*layer].mla.comp_state_restore(slot, st.as_ref(), &self.stream)?;
         }
         for (layer, win) in entry.windows.iter().enumerate() {
             if !win.is_empty() {
@@ -1682,7 +2114,14 @@ impl Dsv41Model {
         }
         self.ced_tail[slot] = entry.ced_tail.clone();
         self.stream.sync()?;
-        self.window_valid_at[slot] = len;
+        let lineage = self.snaps.pages.lineage(&entry.pages, len);
+        let tail_layers = entry.has_tail_layers();
+        drop(entry);
+        if let Some((before, d)) = before.zip(self.snaps.pages.disk()) {
+            log_moved("restore", len, started, before, d.read.so_far());
+        }
+        self.snaps.lineage[slot] = lineage;
+        self.window_valid_at[slot] = if tail_layers { len } else { 0 };
         if self.mtp_slot == Some(slot) {
             self.mtp_slot = None;
         }
@@ -1697,6 +2136,9 @@ impl Dsv41Model {
                 *sp = None;
             }
         }
+        if prefix_verify() {
+            self.verify_stored(slot, snap, len, "restore")?;
+        }
         Ok(())
     }
 
@@ -1710,6 +2152,10 @@ impl Dsv41Model {
                 return Err(ModelError::Request(format!("position {last} is past the model's context of {}", self.max_context)));
             }
             self.kv_tab.ensure(b.seq_slot[i] as usize, last + 1).map_err(|e| ModelError::Request(format!("{e:?}")))?;
+            // every forward passes here: the rows it writes no longer match a snapshot page that covers them
+            if let Some(l) = self.snaps.lineage.get_mut(b.seq_slot[i] as usize) {
+                l.wrote_from(b.positions[rows.start] as usize);
+            }
         }
         Ok(())
     }
@@ -1884,8 +2330,10 @@ impl Dsv41Model {
             engram_stage_ev,
             image_mask_dev,
             engram_kv,
+            next_chunk,
             mtp_taps,
             tp,
+            head_out_sharded,
             window_valid_at,
             ced_tail,
             graphs,
@@ -1903,6 +2351,18 @@ impl Dsv41Model {
         let limit = cfg.swiglu_limit as f32;
         let eps = cfg.rms_eps as f32;
         let dsv4_hc = Dsv4Hc { cfg: gb_cuda::dsv4_moe::HcCfg::V41 };
+        let lm_rows_out = match head {
+            Head::None | Head::WindowOnly => 0,
+            Head::LastRow => 1,
+            Head::AllRows => rows,
+        };
+        let lm_will_shard = lm_rows_out > 0
+            && matches!(
+                &dev.head,
+                super::device::HeadDevice::Exl3(w) if tp.as_ref().is_some_and(|t| t.use_lm_split(w, lm_rows_out))
+            );
+        *head_out_sharded = lm_will_shard.then_some(lm_rows_out);
+        let mut shared_split_active = false;
         // `REXL3_DSV41_OP_TIMING=1`: one line a layer with the routed block's wall time, expert count and launch count.
         let timing = std::env::var_os("REXL3_DSV41_OP_TIMING").is_some();
         let identity = &*identity;
@@ -1927,8 +2387,11 @@ impl Dsv41Model {
         // The gather at each layer's op then joins a finished read and dequantises from the staged bytes rather than
         // faulting 4 KiB pages off NVMe — and because the reads are `O_DIRECT`, none of it enters the page cache that
         // the weights share on a unified-memory box.
-        if mode == Mode::Prefill && !dev.engram.is_empty() {
-            let segs: Vec<(usize, &[i32])> = (0..b.n_seq()).map(|i| (b.seq_slot[i] as usize, &eng_ids[b.seq_rows(i)])).collect();
+        //
+        // A decode window's rows are read the same way, as one batch a table, while layer 0 runs.
+        let segs: Vec<(usize, &[i32])> = (0..b.n_seq()).map(|i| (b.seq_slot[i] as usize, &eng_ids[b.seq_rows(i)])).collect();
+        let batched = super::engram::batch_reads_on();
+        if mode == Mode::Prefill || batched {
             for e in dev.engram.iter_mut() {
                 let _ = e.state.begin_prefetch(&segs);
             }
@@ -1974,6 +2437,7 @@ impl Dsv41Model {
         let mut walker = super::graph::Walker::new(plan);
         let span_embeddings = self.span_embeddings.as_ref();
         let mut shared_forked = false;
+        let mut shared_deferred_prefill = false;
         #[rustfmt::skip]
         let loop_result = (|| -> Result<Option<usize>, ModelError> {
         for (op_i, op) in plan.iter().enumerate() {
@@ -2055,6 +2519,13 @@ impl Dsv41Model {
                         let rr = b.seq_rows(seq_i);
                         e.state.gather_batch_bf16(sl, &eng_ids[rr], &mut gathered_bf16).map_err(ModelError::Config)?;
                     }
+                    // this layer's rows are in hand and its ring ends where the next chunk starts: read that chunk's rows now, behind
+                    // this chunk's remaining layers, so its gather does not wait for the drive
+                    if mode == Mode::Prefill && b.n_seq() == 1 {
+                        if let Some((sl, ids)) = next_chunk.as_ref().filter(|(sl, _)| *sl == b.seq_slot[0] as usize) {
+                            let _ = e.state.prefetch_ahead(*sl, ids);
+                        }
+                    }
                     let copy_bytes = std::mem::size_of_val(gathered_bf16.as_slice());
                     // The gather is staged in the layer's own pinned host block and copied on the compute stream:
                     // no `st.sync()`, so the rows upload behind whatever the GPU still has queued. The block is
@@ -2096,6 +2567,10 @@ impl Dsv41Model {
                         e.wkv
                             .forward_prefill_with_arena(engram_in, engram_kv, rows, Dtype::BF16, arena.as_mut(), st)
                             .map_err(fp8)?;
+                    } else if let Some(arms) = tp.as_mut() {
+                        if !arms.engram_wkv_split_decode(&e.wkv, engram_in, engram_kv, rows, st)? {
+                            e.wkv.forward(engram_in, engram_kv, rows, Dtype::BF16, st).map_err(fp8)?;
+                        }
                     } else {
                         e.wkv.forward(engram_in, engram_kv, rows, Dtype::BF16, st).map_err(fp8)?;
                     }
@@ -2328,6 +2803,10 @@ impl Dsv41Model {
                             // the rank's heads' attention output, projected through this rank's half of the block-diagonal
                             // `wo_a`, combined with the peer's at the `olora` boundary (16x smaller than `o`), then the
                             // unchanged `wo_b` over the combined `olora`
+                            let rank = tp.table().topo.rank;
+                            let mut swap = |sel: &DevBuf, rows: usize, row_bytes: usize| tp.select_swap(sel, rows, row_bytes, st);
+                            let mut select = (mode == Mode::Prefill && !in_ced_tail && super::tp_arm::split_select_on())
+                                .then_some(gb_cuda::dsv4_attn::SelectSplit { rank, swap: &mut swap });
                             l.mla.forward_slot_to_o(
                                 &s.hidden,
                                 rows,
@@ -2339,20 +2818,81 @@ impl Dsv41Model {
                                 in_ced_tail,
                                 &mut s.dsv4,
                                 mode == Mode::Prefill,
+                                select.as_mut(),
                                 st,
                             )?;
                             let (g0, g_local) = tp.table().o_group_range(l.mla.cfg.o_groups);
-                            l.mla.woa_local(&s.dsv4.o, &mut s.dsv4.olora, rows, g0, g_local, mode == Mode::Prefill, st)?;
-                            let olora_full = tp.olora_gather(&s.dsv4.olora, 0, rows, l.mla.cfg.o_groups, l.mla.cfg.o_lora, st)?;
-                            let arena_on = mode == Mode::Prefill && mla_fp8_prefill;
-                            l.mla.wob_proj(
-                                &olora_full,
-                                &mut s.sub_out,
-                                rows,
-                                mode == Mode::Prefill,
-                                if arena_on { s.dsv4.mla_exl3_arena.as_mut() } else { None },
-                                st,
-                            )?;
+                            let use_olora_pipe = mode == Mode::Prefill
+                                && !timing
+                                && !nan_probe
+                                && rows >= 512
+                                && rows % 2 == 0
+                                && tp.can_olora_pipe(rows / 2, l.mla.cfg.o_groups, l.mla.cfg.o_lora);
+                            if use_olora_pipe {
+                                // 2-stage pipelined prefill `wo_a` + `roce_bulk_k(olora)` + `wo_b`: hides ~100% of
+                                // site1 RoCE bulk latency behind `wo_a(B)` and `wo_b(A)` using idle `shared_stream`!
+                                let half = rows / 2;
+                                let o_in = l.mla.cfg.o_in_per_group();
+                                let local_o = g_local * o_in;
+                                let local_olora = g_local * l.mla.cfg.o_lora;
+                                let o_a = s.dsv4.o.subview(0, half * local_o * 2);
+                                let o_b = s.dsv4.o.subview(half * local_o * 2, half * local_o * 2);
+                                let mut olora_a = s.dsv4.olora.subview(0, half * local_olora * 2);
+                                let mut olora_b = s.dsv4.olora.subview(half * local_olora * 2, half * local_olora * 2);
+                                let mut sub_a = s.sub_out.subview(0, half * h * 2);
+                                let mut sub_b = s.sub_out.subview(half * h * 2, half * h * 2);
+                                let arena_on = mla_fp8_prefill;
+                                // Half A: wo_a + quant -> launch RoCE swap(A) on shared_stream
+                                l.mla.woa_local(&o_a, &mut olora_a, half, g0, g_local, true, st)?;
+                                tp.olora_pipe_quant(&olora_a, half, l.mla.cfg.o_groups, l.mla.cfg.o_lora, 0, st)?;
+                                gb_cuda::graph::fork(st, shared_stream, ev_hidden_ready)?;
+                                tp.olora_pipe_swap(half, l.mla.cfg.o_groups, l.mla.cfg.o_lora, 0, shared_stream)?;
+                                // Half B: wo_a + quant concurrently on main stream while RoCE swap(A) runs!
+                                l.mla.woa_local(&o_b, &mut olora_b, half, g0, g_local, true, st)?;
+                                tp.olora_pipe_quant(&olora_b, half, l.mla.cfg.o_groups, l.mla.cfg.o_lora, 1, st)?;
+                                // Join swap(A) -> launch RoCE swap(B) on shared_stream
+                                gb_cuda::graph::join(st, shared_stream, ev_shared_done)?;
+                                gb_cuda::graph::fork(st, shared_stream, ev_hidden_ready)?;
+                                tp.olora_pipe_swap(half, l.mla.cfg.o_groups, l.mla.cfg.o_lora, 1, shared_stream)?;
+                                // Half A: dequant + wo_b concurrently on main stream while RoCE swap(B) runs!
+                                let full_a = tp.olora_pipe_dequant(0, half, l.mla.cfg.o_groups, l.mla.cfg.o_lora, 0, st)?;
+                                l.mla.wob_proj(
+                                    &full_a,
+                                    &mut sub_a,
+                                    half,
+                                    true,
+                                    if arena_on { s.dsv4.mla_exl3_arena.as_mut() } else { None },
+                                    st,
+                                )?;
+                                // Join swap(B) -> Half B: dequant + wo_b
+                                gb_cuda::graph::join(st, shared_stream, ev_shared_done)?;
+                                let full_b = tp.olora_pipe_dequant(half, half, l.mla.cfg.o_groups, l.mla.cfg.o_lora, 1, st)?;
+                                l.mla.wob_proj(
+                                    &full_b,
+                                    &mut sub_b,
+                                    half,
+                                    true,
+                                    if arena_on { s.dsv4.mla_exl3_arena.as_mut() } else { None },
+                                    st,
+                                )?;
+                            } else {
+                                l.mla.woa_local(&s.dsv4.o, &mut s.dsv4.olora, rows, g0, g_local, mode == Mode::Prefill, st)?;
+                                if tp.use_wob_split(rows, mode == Mode::Prefill, l.mla.wo_b.exl3(), l.mla.cfg.o_groups, l.mla.cfg.o_lora) {
+                                    let wo_b = l.mla.wo_b.exl3().expect("checked");
+                                    tp.wob_split_decode(wo_b, &s.dsv4.olora, rows, &mut s.sub_out, st)?;
+                                } else {
+                                    let olora_full = tp.olora_gather(&s.dsv4.olora, 0, rows, l.mla.cfg.o_groups, l.mla.cfg.o_lora, st)?;
+                                    let arena_on = mode == Mode::Prefill && mla_fp8_prefill;
+                                    l.mla.wob_proj(
+                                        &olora_full,
+                                        &mut s.sub_out,
+                                        rows,
+                                        mode == Mode::Prefill,
+                                        if arena_on { s.dsv4.mla_exl3_arena.as_mut() } else { None },
+                                        st,
+                                    )?;
+                                }
+                            }
                         } else {
                             l.mla.forward_slot_ex_out(
                                 &s.hidden,
@@ -2388,6 +2928,7 @@ impl Dsv41Model {
                                 false,
                                 &mut s.dsv4,
                                 mode == Mode::Prefill,
+                                None,
                                 st,
                             )?;
                             let (g0, g_local) = tp.table().o_group_range(l.mla.cfg.o_groups);
@@ -2471,6 +3012,19 @@ impl Dsv41Model {
                         other => ModelError::Config(other.to_string()),
                     };
                     let use_side = !nan_probe && !timing;
+                    shared_split_active = false;
+                    shared_deferred_prefill = false;
+                    // On TP2 prefill with fast resident MoE + FP8 E4M3 swap, defer `shared_experts` until
+                    // `Op::MoeExperts` starts `roce_bulk_k` on `shared_stream`: then `grouped_gemm` gets 100% of
+                    // DRAM/TCs AND `shared_experts` runs on 46 SMs concurrently with the 2-SM RoCE NIC wait!
+                    if mode == Mode::Prefill
+                        && use_side
+                        && l.experts.fast_desc.is_some()
+                        && tp.as_ref().is_some_and(|t| t.use_moe_part() && super::tp_arm::prefill_fp8_on())
+                    {
+                        shared_deferred_prefill = true;
+                        continue;
+                    }
                     let sst: &Stream = if use_side {
                         gb_cuda::graph::fork(st, shared_stream, ev_hidden_ready)?;
                         shared_forked = true;
@@ -2478,6 +3032,32 @@ impl Dsv41Model {
                     } else {
                         st
                     };
+                    if let Some(tp) = tp.as_mut().filter(|t| {
+                        t.use_shared_split(
+                            rows,
+                            mode == Mode::Prefill,
+                            l.shared.w1.exl3(),
+                            l.shared.w3.exl3(),
+                            l.shared.w2.exl3(),
+                        )
+                    }) {
+                        let w1 = l.shared.w1.exl3().expect("checked");
+                        let w3 = l.shared.w3.exl3().expect("checked");
+                        let w2 = l.shared.w2.exl3().expect("checked");
+                        tp.shared_split_decode(
+                            w1,
+                            w3,
+                            w2,
+                            &s.hidden,
+                            &mut s.gate,
+                            &mut s.up,
+                            &mut s.act,
+                            rows,
+                            limit,
+                            sst,
+                        )?;
+                        shared_split_active = true;
+                    } else {
                     // The shared expert's EXL3 prefill arm reads its scratch from the Dsv4-owned block's tail
                     // (`ffn_exl3_arena`, strictly past `win_stage + topk_stage`), never from the MoE arena the routed
                     // block uses concurrently and never from `sub_out`, which is the model's separate output buffer.
@@ -2523,6 +3103,7 @@ impl Dsv41Model {
                     } else {
                         l.shared.w2.forward(&s.act, &mut s.sub_out, rows, Dtype::F16, sst).map_err(fp8)?;
                     }
+                    }
                     if nan_probe && start_pos == 0 && layer <= 2 {
                         st.sync()?;
                         let v: Vec<u16> = s.sub_out.to_vec()?;
@@ -2554,7 +3135,7 @@ impl Dsv41Model {
                             // a rank of a group prefetches only its own experts: the peer's picks stay in the grouping (the
                             // router is replicated, the slot layout is the single-node one) and their `y` segments arrive by
                             // the combine, so filling their cache slots would be reads nobody consumes
-                            if e >= 0 && tp.as_ref().is_none_or(|t| t.table().owns_trunk_expert(e as usize)) {
+                            if e >= 0 && tp.as_ref().is_none_or(|t| t.table().owns_trunk_expert_layer(layer, e as usize)) {
                                 l.experts.prefetch(e as usize)?;
                             }
                         }
@@ -2583,20 +3164,95 @@ impl Dsv41Model {
                             Ok(())
                         };
                         let stats = if let (Some(tp), Some(desc)) = (tp.as_mut(), experts.fast_desc.as_ref()) {
-                            tp.moe_fast(
-                                &mut s.moe,
-                                desc,
-                                Some(&mut join_fn),
-                                rows,
-                                mode == Mode::Prefill,
-                                &s.hidden,
-                                &mut s.sub_out,
-                                &s.picks,
-                                &s.wts,
-                                &mut s.moe_out,
-                                limit,
-                                st,
-                            )?
+                            if tp.use_moe_part() && shared_deferred_prefill {
+                                shared_deferred_prefill = false;
+                                let ffn_on = shared_fp8_prefill;
+                                let gate = &mut s.gate;
+                                let up = &mut s.up;
+                                let act = &mut s.act;
+                                let hidden_ref = &s.hidden;
+                                let ffn_arena = &mut s.dsv4.ffn_exl3_arena;
+                                let mut run_shared_fn = |sub_out: &mut DevBuf, st_main: &Stream| -> Result<(), gb_cuda::rt::CudaError> {
+                                    let to_cu = |e: gb_cuda::fp8_linear::Fp8Error| match e {
+                                        gb_cuda::fp8_linear::Fp8Error::Cuda(c) => c,
+                                        _ => gb_cuda::rt::CudaError(1),
+                                    };
+                                    gb_cuda::fp8_linear::Fp8Weights::forward_pair_prefill_with_arena(
+                                        &l.shared.w1,
+                                        gate,
+                                        &l.shared.w3,
+                                        up,
+                                        hidden_ref,
+                                        rows,
+                                        Dtype::F16,
+                                        if ffn_on { Some(&mut *ffn_arena) } else { None },
+                                        st_main,
+                                    )
+                                    .map_err(to_cu)?;
+                                    dsv4_moe::swiglu_f16(gate, up, None, act, rows, inter, limit, st_main)?;
+                                    l.shared
+                                        .w2
+                                        .forward_prefill_with_arena(
+                                            act,
+                                            sub_out,
+                                            rows,
+                                            Dtype::F16,
+                                            if ffn_on { Some(&mut *ffn_arena) } else { None },
+                                            st_main,
+                                        )
+                                        .map_err(to_cu)?;
+                                    Ok(())
+                                };
+                                tp.moe_fast_reduced_overlap(
+                                    layer,
+                                    &mut s.moe,
+                                    desc,
+                                    None,
+                                    Some((shared_stream, ev_hidden_ready, ev_shared_done, &mut run_shared_fn)),
+                                    false,
+                                    rows,
+                                    true,
+                                    &s.hidden,
+                                    &mut s.sub_out,
+                                    &s.picks,
+                                    &s.wts,
+                                    &mut s.moe_out,
+                                    limit,
+                                    st,
+                                )?
+                            } else if tp.use_moe_part() {
+                                tp.moe_fast_reduced(
+                                    layer,
+                                    &mut s.moe,
+                                    desc,
+                                    Some(&mut join_fn),
+                                    shared_split_active,
+                                    rows,
+                                    mode == Mode::Prefill,
+                                    &s.hidden,
+                                    &mut s.sub_out,
+                                    &s.picks,
+                                    &s.wts,
+                                    &mut s.moe_out,
+                                    limit,
+                                    st,
+                                )?
+                            } else {
+                                tp.moe_fast(
+                                    &mut s.moe,
+                                    desc,
+                                    Some(&mut join_fn),
+                                    rows,
+                                    mode == Mode::Prefill,
+                                    &s.hidden,
+                                    &mut s.sub_out,
+                                    &s.picks,
+                                    &s.wts,
+                                    &mut s.moe_out,
+                                    limit,
+                                    st,
+                                )?
+                            }
                         } else if let Some(tp) = tp.as_mut() {
                             // the group's routed block: the rank's experts' segments of `y`, ONE exchange that makes `y` the
                             // whole buffer, then the unchanged scatter (the shared expert, replicated, added once by it)
@@ -2614,7 +3270,7 @@ impl Dsv41Model {
                                         Err(gb_cuda::rt::CudaError(1))
                                     }
                                 },
-                                &|e| table.owns_trunk_expert(e),
+                                &|e| table.owns_trunk_expert_layer(layer, e),
                                 &mut |y, own, slots, hidden, st| {
                                     tp.y_gather(y, own, slots, hidden, st).map_err(|e| {
                                         eprintln!("{e}");
@@ -2800,20 +3456,20 @@ impl Dsv41Model {
                         s.hidden.bytes(),
                         rows * h * 2
                     );
-                    match &dev.head {
-                        super::device::HeadDevice::Bf16(buf) => {
-                            let x = s.hidden.ptr_at(from * h * 2);
-                            unsafe { glue::small_linear_f16w_rows(x, buf.ptr(), s.head_out.ptr(), rows_out, h, cfg.vocab, st)? };
-                        }
-                        super::device::HeadDevice::Exl3(w) => {
-                            let xv = s.hidden.subview(from * h * 2, rows_out * h * 2);
-                            let mut yv = s.head_out.subview(0, rows_out * cfg.vocab * 2);
-                            // a head can be a half-integer width too (k2 = 3/5/7), so the workspace is sized from the
-                            // ceiling of k2 / 2 and the launch is `forward_any` (the k2 kernel at an odd width).
-                            let need = gb_cuda::exl3_linear::linear_workspace_bytes(rows_out, h, cfg.vocab, w.k2.div_ceil(2));
+                    let xv = s.hidden.subview(from * h * 2, rows_out * h * 2);
+                    if lm_will_shard {
+                        if let (super::device::HeadDevice::Exl3(w), Some(tp)) = (&dev.head, tp.as_mut()) {
+                            let half_strips = w.n / 128 / 2;
+                            let need = w.strip_workspace_bytes(half_strips, rows_out);
                             let ws = s.moe.ensure_workspace(need)?;
-                            w.forward_any(&xv, &mut yv, rows_out, Dtype::F16, Dtype::F16, ws, st)?;
+                            tp.lm_head_split(w, &xv, &mut s.head_out, rows_out, ws, st)?;
+                        } else {
+                            let mut yv = s.head_out.subview(0, rows_out * cfg.vocab * 2);
+                            dev.head.logits(&xv, &mut yv, rows_out, h, cfg.vocab, &mut s.moe, st)?;
                         }
+                    } else {
+                        let mut yv = s.head_out.subview(0, rows_out * cfg.vocab * 2);
+                        dev.head.logits(&xv, &mut yv, rows_out, h, cfg.vocab, &mut s.moe, st)?;
                     }
                 }
             }
@@ -2866,6 +3522,12 @@ impl Dsv41Model {
         want: Option<usize>,
     ) -> Result<Option<Candidates>, ModelError> {
         self.prefill_chunk_ex(slot, start, tokens, want, false)
+    }
+
+    /// Name the chunk expected after the next prefill call (empty: none), so its engram rows are read while that call computes. A hint:
+    /// it changes no result, whatever follows.
+    pub fn hint_next_chunk(&mut self, slot: usize, tokens: &[u32]) {
+        self.next_chunk = (!tokens.is_empty()).then(|| (slot, tokens.iter().map(|&t| t as i32).collect()));
     }
 
     /// [`Self::prefill_chunk`] with `for_snapshot`: when `true` and `want` is `None`, runs `Head::WindowOnly` so Layers `20..39`
@@ -2954,6 +3616,10 @@ impl Dsv41Model {
         self.dev.mtp_gpu.is_some()
     }
 
+    pub fn has_sharded_mtp(&self) -> bool {
+        self.dev.mtp_gpu.as_ref().is_some_and(|m| m.has_tp())
+    }
+
     /// The three span embeddings, on the host, when the tower is bound (the engine calls this once, after the
     /// regions are loaded); without them a prompt with images is refused by name.
     pub fn set_span_embeddings(&mut self, emb: super::vision_serve::SpanEmbeddings) {
@@ -3013,18 +3679,54 @@ impl Dsv41Model {
         sampling: &gb_sampling::Sampling,
         max: usize,
     ) -> Result<Option<DraftRound>, ModelError> {
-        if slot >= self.slots || slot >= gb_cuda::dsv4_mtp_gpu::MAX_SLOTS || tokens.len() < 2 || max == 0 {
+        if tokens.len() < 2 || max == 0 {
+            return Ok(None);
+        }
+        let mut res = self.propose_mtp_sampled_core(slot, tokens.len(), *tokens.last().unwrap(), sampling, max)?;
+        self.apply_ngram_splice(tokens, &mut res, max);
+        Ok(res)
+    }
+
+    /// Rank-0 post-draft n-gram splice (applied after lockstep GPU drafting so full token history never crosses the wire).
+    pub fn apply_ngram_splice(&self, tokens: &[u32], round: &mut Option<DraftRound>, max: usize) {
+        let Some((drafted, conf, lattice)) = round.as_mut() else { return };
+        if lattice.is_some() || tokens.len() < 8 {
+            return;
+        }
+        let win = window_rows();
+        let cap: usize = gb_cuda::dsv4_moe::runtime_env("REXL3_DSV41_MTP_DRAFTS")
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(MTP_MAX_DRAFTS)
+            .min(win - 1)
+            .min(MTP_MAX_DRAFTS);
+        let max_total = max.min(cap).min(win - 1);
+        if max_total > 1 {
+            ngram_splice(tokens, drafted, conf, max_total);
+        }
+    }
+
+    /// Core DSpark GPU draft round needing only `(slot, seq_len, anchor, sampling, max)` — identical on both ranks of a
+    /// sharded TP2 group so lockstep verifies exact drafted ids/confidences and both ranks warm their own Engram pages.
+    pub fn propose_mtp_sampled_core(
+        &mut self,
+        slot: usize,
+        seq_len: usize,
+        anchor_u32: u32,
+        sampling: &gb_sampling::Sampling,
+        max: usize,
+    ) -> Result<Option<DraftRound>, ModelError> {
+        if slot >= self.slots || slot >= gb_cuda::dsv4_mtp_gpu::MAX_SLOTS || seq_len < 2 || max == 0 {
             return Ok(None);
         }
         self.flush()?;
-        let start_pos = tokens.len() - 2;
+        let start_pos = seq_len - 2;
         if start_pos == 0 || self.mtp_last_pos[slot] != Some(start_pos) {
             return Ok(None);
         }
         let Some(mtp) = self.dev.mtp_gpu.as_mut() else {
             return Ok(None);
         };
-        let anchor = *tokens.last().unwrap() as i32;
+        let anchor = anchor_u32 as i32;
         let thr: f32 =
             gb_cuda::dsv4_moe::runtime_env("REXL3_DSV41_MTP_THRESHOLD").and_then(|v| v.trim().parse().ok()).unwrap_or(0.38);
         // T2.5c — the walk's ceiling follows the window knob (`REXL3_DSV41_WINDOW_ROWS`, the family's
@@ -3047,7 +3749,7 @@ impl Dsv41Model {
             temperature: sampling.temperature,
             top_p: sampling.top_p,
             min_p: sampling.min_p,
-            base_pos: tokens.len() as u64,
+            base_pos: seq_len as u64,
         });
         let t_draft = std::time::Instant::now();
         let prof_ticket = self.slices.enter(crate::families::glm::profile_slices::Kind::Draft, max_walk, Some(slot));
@@ -3090,9 +3792,8 @@ impl Dsv41Model {
         };
         self.mtp_slot = Some(slot);
         self.mtp_last_seeded[slot] = true;
-        for eg in self.dev.engram.iter() {
-            eg.state.prefetch_batch(slot, &[anchor]);
-        }
+        // Skip `MADV_WILLNEED` here: `forward()` uses `O_DIRECT` `begin_prefetch_min(..., 1)` on both ranks so
+        // decode Engram reads never pollute Linux page cache or trigger direct-reclaim stalls.
         self.slices.leave(prof_ticket, true);
         let mtp = self.dev.mtp_gpu.as_mut().unwrap();
         let max_len = max.min(cap).min(mtp.cfg.block_size);
@@ -3126,7 +3827,7 @@ impl Dsv41Model {
             sched.unwrap_or(1).max(1)
         } else if thr > 0.0 {
             if use_sched {
-                gb_cuda::dsv4_mtp_gpu::DsparkGpu::schedule_verify_len(&sched_conf, thr, max_len).max(1)
+                mtp.schedule_verify_len_for(&sched_conf, thr, max_len).max(1)
             } else {
                 gb_cuda::dsv4_mtp_gpu::DsparkGpu::accept_host(&sched_conf, thr).max(1).min(max_len)
             }
@@ -3143,13 +3844,6 @@ impl Dsv41Model {
         conf.truncate(drafted.len());
         if drafted.is_empty() {
             return Ok(None);
-        }
-        let max_total = max.min(cap).min(win - 1);
-        // the n-gram splice is the CHAIN's poor-man's branching: with the tree capture on, the round's tree already
-        // adds candidate continuations where the chain is weak, so the splice would only cut the lattice's chain
-        // (its `conf` is the DSpark head's, not the copied tokens'); without it (the default) the splice is unchanged
-        if !tree_on && tokens.len() >= 8 && max_total > 1 {
-            ngram_splice(tokens, &mut drafted, &mut conf, max_total);
         }
         if std::env::var_os("REXL3_DSV41_OP_TIMING").is_some() || std::env::var_os("REXL3_DSV41_STEP_TIMING").is_some() {
             eprintln!(
@@ -3225,8 +3919,8 @@ impl Dsv41Model {
         b.positions = (0..tokens.len()).map(|i| (start + i) as i32).collect();
         b.row_slot = vec![slot as i32; tokens.len()];
         self.forward(&b, Mode::Prefill, Head::AllRows)?;
-        // The tiled head's last row needs no one-row recomputation: `small_linear_rows_kernel_is_bit_identical_to_the_per_row_kernel`
-        // covers the bf16 small-linear head at one and 64 rows, and `dsv41_prompt_readout.rs` checks the EXL3 head
+        // The tiled head's last row needs no one-row recomputation: `a_bf16_head_gives_the_reference_logits_at_any_row_count`
+        // (`device.rs`) covers the bf16 head at one to 64 rows, and `dsv41_prompt_readout.rs` checks the EXL3 head
         // arithmetic on the real pack with CED disabled.
         let (ids_at, norm_at) = (HEAD_ROWS * 4, HEAD_ROWS * logprob::MAX_TOP * 4);
         let mut stage = HostStage::new();
@@ -3316,6 +4010,11 @@ impl Dsv41Model {
     /// Row `row` of the last head output (`head_out`), widened to f32 exactly: the values `candidates_of` cut its top-k from. A read of
     /// the buffer, never a second head run; valid until the next forward that runs the head (the DSpark draft round does not).
     pub fn head_row(&mut self, row: usize) -> Result<Vec<f32>, ModelError> {
+        if let Some(n_sh) = self.head_out_sharded.take() {
+            if let Some(tp) = self.tp.as_mut() {
+                tp.lm_head_gather_full(&mut self.s.head_out, n_sh, self.cfg.vocab / 2, &self.stream)?;
+            }
+        }
         let layout = head_layout(self.cfg.vocab);
         let held = self.s.head_out.bytes() / layout.row_bytes();
         if row >= held {
@@ -3327,6 +4026,11 @@ impl Dsv41Model {
 
     /// The first `rows` rows of the head's f16 output as f32 (the head writes them; see [`Head`]).
     fn head_rows(&mut self, rows: usize, vocab: usize) -> Result<Vec<f32>, ModelError> {
+        if let Some(n_sh) = self.head_out_sharded.take() {
+            if let Some(tp) = self.tp.as_mut() {
+                tp.lm_head_gather_full(&mut self.s.head_out, n_sh, self.cfg.vocab / 2, &self.stream)?;
+            }
+        }
         self.stream.sync()?;
         let n = rows * vocab;
         assert!(n * 2 <= self.s.head_out.bytes(), "head_out holds {} B, asked for {n} f16 rows", self.s.head_out.bytes());
@@ -3337,6 +4041,77 @@ impl Dsv41Model {
 
     /// The candidates of the rows of the last forward (the head must have run with [`Head::AllRows`]).
     pub fn candidates_of(&mut self, rows: usize, count: usize) -> Result<Candidates, ModelError> {
+        if self.head_out_sharded.is_some_and(|n_sh| n_sh >= rows) && self.tp.is_some() {
+            let half_vocab = self.cfg.vocab / 2;
+            gb_cuda::glm_glue::topk_f16(
+                &self.s.head_out,
+                rows,
+                half_vocab,
+                half_vocab,
+                count,
+                &mut self.s.topk_ids,
+                &mut self.s.topk_vals,
+                &mut self.s.topk_ws,
+                &self.stream,
+            )?;
+            let n = rows * count;
+            let total_b = n * 8;
+            let need = total_b * 2;
+            match &mut self.topk_stage {
+                None => self.topk_stage = Some(TopkStage::new(need)?),
+                Some(stg) => stg.ensure(need)?,
+            }
+            let stg = self.topk_stage.as_ref().unwrap();
+            let tp = self.tp.as_mut().unwrap();
+            let rank = tp.table().topo.rank;
+            let (own_buf, peer_buf) = tp.topk_swap(&self.s.topk_ids, &self.s.topk_vals, n, &self.stream)?;
+            unsafe {
+                self.stream.memcpy_d2h_async(stg.block.host_ptr_at(0), own_buf.ptr(), total_b)?;
+                self.stream.memcpy_d2h_async(stg.block.host_ptr_at(total_b), peer_buf.ptr(), total_b)?;
+            }
+            stg.ev.record(&self.stream)?;
+            stg.ev.sync()?;
+            let mut own_ids = vec![0i32; n];
+            let mut own_vals = vec![0f32; n];
+            let mut peer_ids = vec![0i32; n];
+            let mut peer_vals = vec![0f32; n];
+            unsafe {
+                core::ptr::copy_nonoverlapping(stg.block.host_ptr_at(0) as *const i32, own_ids.as_mut_ptr(), n);
+                core::ptr::copy_nonoverlapping(stg.block.host_ptr_at(n * 4) as *const f32, own_vals.as_mut_ptr(), n);
+                core::ptr::copy_nonoverlapping(stg.block.host_ptr_at(total_b) as *const i32, peer_ids.as_mut_ptr(), n);
+                core::ptr::copy_nonoverlapping(stg.block.host_ptr_at(total_b + n * 4) as *const f32, peer_vals.as_mut_ptr(), n);
+            }
+            let own_base = (rank * half_vocab) as i32;
+            let peer_base = ((1 - rank) * half_vocab) as i32;
+            let mut ids = Vec::with_capacity(n);
+            let mut vals = Vec::with_capacity(n);
+            let mut pairs: Vec<(i32, f32)> = Vec::with_capacity(count * 2);
+            for r in 0..rows {
+                pairs.clear();
+                let off = r * count;
+                for k in 0..count {
+                    let oi = own_ids[off + k];
+                    if oi >= 0 {
+                        pairs.push((oi + own_base, own_vals[off + k]));
+                    }
+                    let pi = peer_ids[off + k];
+                    if pi >= 0 {
+                        pairs.push((pi + peer_base, peer_vals[off + k]));
+                    }
+                }
+                pairs.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                for k in 0..count {
+                    if let Some(&(id, v)) = pairs.get(k) {
+                        ids.push(id);
+                        vals.push(v);
+                    } else {
+                        ids.push(-1);
+                        vals.push(f32::NEG_INFINITY);
+                    }
+                }
+            }
+            return Ok(Candidates { rows, count, ids, vals });
+        }
         gb_cuda::glm_glue::topk_f16(
             &self.s.head_out,
             rows,

@@ -225,6 +225,14 @@ const MINICPM_SHAPES: &str =
     "(hidden, moe_intermediate) is one the MoE kernels are built for ((2560, 640), (2048, 512) or (3072, 1024)), \
      and every (K, N) has a decode plan and a pinned prefill GEMM; a boot refuses any other shape by name";
 
+const NEMOCHONK_SHAPES: &str =
+    "the published NemoChonk-Nano geometry (hidden 3072, 3 residual streams, 72 sublayers in 40 blocks, a 262,144-token \
+     vocabulary, 512 routed experts of one width and codebook per projection); the kernels carry it as constants and \
+     params.json is refused by field for any other value";
+
+const NEMOCHONK_NO_TOWER: &str =
+    "not servable yet: this build has no NemoChonk vision tower; the pack stores it, and a text-only boot (--no-vision) serves the pack";
+
 /// A family's description without a model, by its registry id. `None` for an id no family has.
 pub fn family(id: &str) -> Option<Capabilities> {
     let w = whole_widths;
@@ -414,6 +422,53 @@ pub fn family(id: &str) -> Option<Capabilities> {
             ],
             no_capture(),
         ),
+        // any stored width, the half widths included: the loader parses a trellis of any `Bits` width
+        // (`lfm3::weights::group_in` -> `Bits::from_trellis_last`), and the family's decode/verify kernels dispatch every width;
+        // the `attention` role also carries the plain BF16 attention output gate (`self_attn.gate_proj`) and the plain BF16
+        // depthwise short-conv taps (`conv.conv`), which `pack_layout` assigns to it: the role is quantized or stored;
+        // the vision tower and projector are plain BF16 passthrough (`lfm3::inventory`, `vision.rs`)
+        "lfm3" => {
+            let a = all_widths;
+            base(
+                "lfm3",
+                vec![
+                    ("attention", RoleMenu::quantized(a()).or_stored()),
+                    ("mlp", RoleMenu::quantized(a())),
+                    ("head", RoleMenu::quantized(a())),
+                    ("embed", RoleMenu::stored()),
+                    ("norm", RoleMenu::stored()),
+                    ("vision", RoleMenu::stored()),
+                ],
+                no_capture(),
+            )
+        }
+        // whole widths: the routed experts' grouped kernels take integer widths 1 to 8 with one width and codebook per projection
+        // (`gb_cuda::nmc_moe`, `nemochonk::weights`), and the other linears are proven on whole widths (the published pack: 5, 6 and
+        // 8 bits). Attention covers the Gated DeltaProduct and sparse-attention projections; mlp the dense feed-forwards and the latent
+        // projections; residual the stored connection scalars. The kernels carry the one published geometry as constants
+        // (`nemochonk::config` refuses any other by field). The tower is stored in the pack and not built: a text-only boot
+        // (`--no-vision`) serves the pack. The boot also refuses the family until its components are on `BUILT_COMPONENTS`
+        // (`family.rs`), a gate of its own that this description does not restate.
+        "nemochonk" => Capabilities {
+            shape_rules: vec![NEMOCHONK_SHAPES],
+            ..base(
+                "nemochonk",
+                vec![
+                    ("attention", RoleMenu::quantized(w())),
+                    ("mlp", RoleMenu::quantized(w())),
+                    ("expert", RoleMenu::quantized(w())),
+                    ("shared_expert", RoleMenu::quantized(w())),
+                    ("head", RoleMenu::quantized(w())),
+                    ("mtp", RoleMenu::quantized(w())),
+                    ("router", RoleMenu::stored()),
+                    ("residual", RoleMenu::stored()),
+                    ("embed", RoleMenu::stored()),
+                    ("norm", RoleMenu::stored()),
+                    ("vision", RoleMenu::stored().none(NEMOCHONK_NO_TOWER)),
+                ],
+                no_capture(),
+            )
+        },
         _ => return None,
     };
     Some(c)
@@ -687,7 +742,11 @@ mod tests {
                 if m.widths.is_empty() {
                     continue;
                 }
-                let want = if c.family == "bailing_moe_v3" && *role != "head" { all_widths() } else { whole_widths() };
+                let want = if (c.family == "bailing_moe_v3" && *role != "head") || c.family == "lfm3" {
+                    all_widths()
+                } else {
+                    whole_widths()
+                };
                 assert_eq!(m.widths, want, "{} {role}", c.family);
             }
         }

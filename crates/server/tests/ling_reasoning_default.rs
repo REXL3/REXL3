@@ -15,6 +15,24 @@ fn manifest(rel: &str) -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join(rel)
 }
 
+/// A runtime entry's files: the entry itself when it is flat, or the version its `LATEST` names when it is versioned
+/// (`<model>/LATEST` holding `v<N>`, the layout of a release tree).
+fn runtime_entry(rel: &str) -> (std::path::PathBuf, bool) {
+    let dir = manifest(rel);
+    match std::fs::read_to_string(dir.join("LATEST")) {
+        Ok(latest) => {
+            let v = latest.trim();
+            assert!(
+                v.len() > 1 && v.starts_with('v') && v[1..].bytes().all(|b| b.is_ascii_digit()),
+                "{}/LATEST names {v:?}, not a version directory",
+                dir.display()
+            );
+            (dir.join(v), true)
+        }
+        Err(_) => (dir, false),
+    }
+}
+
 fn format() -> BailingFormat {
     let src = std::fs::read_to_string(manifest("../../testdata/ling31-flash-1019/chat_template.jinja")).unwrap();
     BailingFormat::new(&src).unwrap()
@@ -77,7 +95,8 @@ fn a_level_the_descriptor_does_not_declare_is_refused() {
 #[test]
 fn the_shipped_profile_and_recipe_carry_the_default() {
     let read = |rel: &str| -> Value { serde_json::from_str(&std::fs::read_to_string(manifest(rel)).unwrap()).unwrap() };
-    let profile = read("../../runtimes/ling-3.1/ling-3.1-flash-1019/profile.json");
+    let (entry, versioned) = runtime_entry("../../runtimes/ling-3.1/ling-3.1-flash-1019");
+    let profile: Value = serde_json::from_str(&std::fs::read_to_string(entry.join("profile.json")).unwrap()).unwrap();
     let argv: Vec<&str> =
         profile["profiles"]["ling31-single-262k"]["argv"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
     let at = argv.iter().position(|a| *a == "--default-reasoning-effort").expect("the profile sets the thinking default");
@@ -86,6 +105,11 @@ fn the_shipped_profile_and_recipe_carry_the_default() {
     assert!(!argv.contains(&"--default-thinking"), "one switch sets the default, not two");
     // the level the profile names is one the descriptor declares, and it thinks
     assert!(reasoning_capabilities().level(argv[at + 1]).is_some_and(|l| l.thinks));
-    let recipe = read("../../scripts/gates/recipes/ling31-flash-1019-sage-1.51.json");
+    // The gate recipe lives in the development tree; a release tree (versioned entries) does not ship scripts/gates/recipes.
+    let recipe_rel = "../../scripts/gates/recipes/ling31-flash-1019-sage-1.51.json";
+    if versioned && !manifest(recipe_rel).is_file() {
+        return;
+    }
+    let recipe = read(recipe_rel);
     assert_eq!(recipe["switch_justifications"]["--default-reasoning-effort"]["value"], "on");
 }

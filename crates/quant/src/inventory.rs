@@ -15,11 +15,14 @@
 //!   `source::modelopt_expert` decodes; their gate/up row order is the family's): one `routed_mlp` per `<p>`;
 //! - **shared experts**: `<p>.shared_expert(s).{gate,up,down}_proj.weight`: a `gated_mlp`, role `shared_expert`;
 //! - **dense MLPs**: `<p>.{mlp|feed_forward|ffn}.{gate,up,down}_proj` (or `w1`, `w3`, `w2`): a `gated_mlp`, role `mlp`;
-//! - **token mixers** (a path segment `self_attn`, `attention`, `attn`, `linear_attn`, `mixer`, `mamba`, `cross_attn`): the
+//! - **token mixers** (a path segment `self_attn`, `attention`, `attn`, `linear_attn`, `mixer`, `mamba`, `cross_attn`,
+//!   `conv`): the
 //!   projections that read the mixer's input (`q_proj`, `k_proj`, `v_proj`, `qkv_proj`, `in_proj*`, ...) form one
 //!   `linear_group`; every other projection is a group of its own. Role `attention`;
 //! - **head**: `lm_head`, `unembed`, `embed_out` or `output_layer` as a whole path segment, matched before the embedding
-//!   rule; its rows are padded to a multiple of [`BLOCK`] (`padded`); **embeddings** (whole segments: `embed`,
+//!   rule; its rows are padded to a multiple of [`BLOCK`] (`padded`). A checkpoint that ties its head (`tie_word_embeddings`)
+//!   has no such tensor: the head is then the unit `lm_head`, and `sources` names the embedding table it reads;
+//!   **embeddings** (whole segments: `embed`,
 //!   `embed_tokens`, `*_embedding`, ...), **norms**, **routers** (`<p>.gate.weight` / `<p>.router.weight` with as many
 //!   rows as the config's experts), 1-D tensors and biases are stored;
 //! - a linear under a vision tower (`visual`, `vision`) takes role `vision`, one under next-token layers (`mtp`, `nextn`)
@@ -210,7 +213,7 @@ pub(crate) fn config_count(config: &Value, keys: &[&str]) -> Option<u64> {
     keys.iter().find_map(|k| sections.iter().flatten().find_map(|s| s.get(*k).and_then(Value::as_u64)))
 }
 
-const MIXER_SEGMENTS: [&str; 7] = ["self_attn", "attention", "attn", "linear_attn", "mixer", "mamba", "cross_attn"];
+const MIXER_SEGMENTS: [&str; 8] = ["self_attn", "attention", "attn", "linear_attn", "mixer", "mamba", "cross_attn", "conv"];
 /// Projections that read the token mixer's own input.
 const MIXER_INPUTS: [&str; 17] = [
     "q_proj",
@@ -236,7 +239,7 @@ const STACKED: [(&str, &str); 2] = [("gate_up_proj", "down_proj"), ("w13_weight"
 const EMBED_NAMES: [&str; 5] = ["embed_tokens", "wte", "word_embeddings", "tok_embeddings", "embeddings"];
 /// The output head's module names: matched as whole path segments, before any embedding rule (`unembed` and `embed_out` are
 /// heads, not embedding tables).
-const HEAD_NAMES: [&str; 4] = ["lm_head", "unembed", "embed_out", "output_layer"];
+pub(crate) const HEAD_NAMES: [&str; 4] = ["lm_head", "unembed", "embed_out", "output_layer"];
 
 /// Whether a path segment names an embedding table: a whole-segment match, never a substring (`unembed` is a head).
 fn embed_segment(s: &str) -> bool {
@@ -266,6 +269,30 @@ fn mlp_slot(proj: &str) -> Option<usize> {
         "gate_proj" | "w1" => Some(0),
         "up_proj" | "w3" => Some(1),
         "down_proj" | "w2" => Some(2),
+        _ => None,
+    }
+}
+
+/// The key of a tied head's unit: the module name the reference gives the head whatever the checkpoint stores.
+const TIED_HEAD: &str = "lm_head";
+
+/// Whether the config ties the output head to the embedding table (at the top level, or in the text model's own config).
+pub(crate) fn tied(config: &Value) -> bool {
+    [Some(config), config.get("text_config")]
+        .into_iter()
+        .flatten()
+        .any(|c| c.get("tie_word_embeddings").and_then(Value::as_bool) == Some(true))
+}
+
+/// The token embedding table among the stored tensors, as (name, rows, width): the one 2-D table named as such outside a tower.
+/// `None` when there is not exactly one, so a head is never read from a guess.
+fn tied_table(stored: &[Kept]) -> Option<(String, usize, usize)> {
+    let mut it = stored.iter().filter(|k| {
+        let module = k.name.strip_suffix(".weight").and_then(|n| n.rsplit('.').next()).unwrap_or("");
+        k.role == "embed" && k.shape.len() == 2 && EMBED_NAMES.contains(&module) && override_role(&k.name).is_none()
+    });
+    match (it.next(), it.next()) {
+        (Some(k), None) => Some((k.name.clone(), k.shape[0], k.shape[1])),
         _ => None,
     }
 }
@@ -462,6 +489,21 @@ pub fn inventory(dir: &Path) -> Result<Inventory, String> {
         }
         b.unassign(name, "no rule placed it: a family adapter or an edited recipe must say what it is");
     }
+    if tied(&config) && !groups.iter().any(|(_, input, _)| input == "final_hidden") {
+        if let Some((table, rows, width)) = tied_table(&b.stored) {
+            let padded_rows = rows.div_ceil(BLOCK) * BLOCK;
+            if width % BLOCK == 0 {
+                if padded_rows != rows {
+                    padded.insert(TIED_HEAD.into(), Padding { rows, padded_rows });
+                }
+                let format = src.dtype(&table).unwrap_or("").to_lowercase();
+                b.sources.insert(TIED_HEAD.into(), Slice { tensor: table, index: 0, rows: (0, rows), format, part: None });
+                let head = Builder::lin(TIED_HEAD, &[padded_rows, width], "head");
+                groups.push((TIED_HEAD.into(), "final_hidden".into(), vec![head]));
+                quantized_params += (rows * width) as u64;
+            }
+        }
+    }
     for (g, input, linears) in groups {
         b.units.push((g.clone(), Unit::LinearGroup { name: g, input, linears }));
     }
@@ -622,6 +664,47 @@ mod tests {
         // every 2-D weight is in exactly one place
         let linears: usize = inv.units.iter().map(|u| u.linears().len()).sum();
         assert_eq!(linears + inv.stored.iter().filter(|k| k.shape.len() == 2).count() + inv.unassigned.len(), 2 + 2 * 7 + 1);
+    }
+
+    #[test]
+    fn a_tied_head_is_a_unit_that_reads_the_embedding_table() {
+        let ts = vec![
+            t("model.embed_tokens.weight", "BF16", &[1000, 256]),
+            t("model.layers.0.conv.in_proj.weight", "BF16", &[768, 256]),
+            t("model.layers.0.conv.out_proj.weight", "BF16", &[256, 256]),
+            t("model.layers.0.conv.conv.weight", "BF16", &[256, 1, 3]),
+        ];
+        let read = |tag: &str, cfg: &str, ts: &[(String, &'static str, Vec<usize>)]| {
+            let dir = checkpoint(tag, cfg, ts);
+            let inv = inventory(&dir).unwrap();
+            std::fs::remove_dir_all(&dir).unwrap();
+            inv
+        };
+        let keys = |inv: &Inventory| -> Vec<(String, String)> {
+            inv.units.iter().flat_map(|u| u.linears()).map(|l| (l.key.clone(), l.role.clone())).collect()
+        };
+        for (tag, cfg) in [
+            ("tied", r#"{"model_type":"toy","tie_word_embeddings":true}"#),
+            ("tied-text", r#"{"model_type":"toy","text_config":{"tie_word_embeddings":true}}"#),
+        ] {
+            let inv = read(tag, cfg, &ts);
+            let head = inv.units.iter().flat_map(|u| u.linears()).find(|l| l.key == "lm_head").unwrap();
+            assert_eq!((head.inputs, head.outputs, head.role.as_str()), (256, 1024, "head"));
+            assert_eq!(inv.padded["lm_head"], Padding { rows: 1000, padded_rows: 1024 });
+            let s = &inv.sources["lm_head"];
+            assert_eq!((s.tensor.as_str(), s.rows, s.format.as_str()), ("model.embed_tokens.weight", (0, 1000), "bf16"));
+            // the table itself stays stored, and the convolution's two projections are linears with an input of their own
+            assert!(inv.stored.iter().any(|k| k.name == "model.embed_tokens.weight" && k.role == "embed"));
+            assert!(inv.unassigned.is_empty(), "{:?}", inv.unassigned);
+            assert_eq!(keys(&inv).iter().filter(|(k, r)| k.contains(".conv.") && r == "attention").count(), 2);
+        }
+        // untied by the config, or a head of its own: no head is made up
+        assert!(!keys(&read("untied", r#"{"model_type":"toy"}"#, &ts)).iter().any(|(k, _)| k == "lm_head"));
+        let mut own = ts.clone();
+        own.push(t("lm_head.weight", "BF16", &[1000, 256]));
+        let inv = read("own-head", r#"{"model_type":"toy","tie_word_embeddings":true}"#, &own);
+        assert_eq!(keys(&inv).iter().filter(|(k, _)| k == "lm_head").count(), 1);
+        assert!(inv.sources.is_empty());
     }
 
     #[test]

@@ -68,7 +68,10 @@ pub fn digest_host(ranges: &[&[u8]]) -> u64 {
 /// The sum of the contributions of device ranges (range `k` is `ranges[k]`: a device pointer, or pageable host memory the GPU reads in
 /// place, 4-byte aligned, and its bytes), run on `stream` after whatever it has queued (a restore's copies), then synchronized.
 pub fn sum_device(ranges: &[(*const c_void, usize)], stream: &Stream) -> Result<u64, CudaError> {
-    let out = DevBuf::zeroed(8)?;
+    // Cleared on `stream` itself: `DevBuf::zeroed` clears on the legacy default stream, which a non-blocking `stream` does not wait for, so the
+    // clear could land after some ranges were added and drop them from the sum.
+    let mut out = DevBuf::alloc(8)?;
+    out.memset_async(0, stream)?;
     for (k, &(p, n)) in ranges.iter().enumerate() {
         if n == 0 {
             continue;
@@ -140,6 +143,28 @@ mod tests {
         let ds = DevBuf::from_slice(&stale).unwrap();
         assert_ne!(digest_device(&[(ds.ptr() as *const c_void, a.len()), ranges[1]], &st).unwrap(), digest_host(&[&a, &b]));
         assert!(digest_device(&[(da.ptr_at(2) as *const c_void, 8)], &st).is_err(), "a misaligned range is refused");
+    }
+
+    /// The model's stream is non-blocking: a sum cleared on the legacy default stream lost whatever was added before the clear landed, and an
+    /// intact state then digested differently. Here the legacy stream is kept busy, so such a clear always lands late.
+    #[test]
+    fn a_busy_default_stream_does_not_change_the_digest_on_a_non_blocking_stream() {
+        if !crate::device_available() {
+            eprintln!("no CUDA device: skipping");
+            return;
+        }
+        let st = Stream::new_nonblocking().unwrap();
+        let a = bytes(1 << 16, 6);
+        let da = DevBuf::from_slice(&a).unwrap();
+        let ranges = [(da.ptr() as *const c_void, a.len())];
+        let want = digest_host(&[&a]);
+        assert_eq!(digest_device(&ranges, &st).unwrap(), want, "idle");
+        for round in 0..20 {
+            // each clears 1 GiB on the default stream and returns before the clear has run
+            let busy: Vec<DevBuf> = (0..2).map(|_| DevBuf::zeroed(1 << 30).unwrap()).collect();
+            assert_eq!(digest_device(&ranges, &st).unwrap(), want, "round {round}");
+            drop(busy);
+        }
     }
 
     /// The cost per GiB on this device (report only): `cargo test -p gb-cuda --release state_digest -- --ignored --nocapture`.

@@ -318,10 +318,10 @@ impl Layout {
         let mut resident_slab = 0u64;
         let mut stream_record = 0u64;
         let mut expert_offsets: BTreeMap<(usize, usize), u64> = BTreeMap::new();
-        for l in &w.layers {
+        for (li, l) in w.layers.iter().enumerate() {
             for (e, expert) in l.experts.experts.iter().enumerate() {
-                // a rank walks only its own range (`ShardTable::owns_trunk_expert`): the peer's experts are absent
-                if !shard.is_none_or(|s| s.owns_trunk_expert(e)) {
+                // a rank walks only its own range (`ShardTable::owns_trunk_expert_layer`): the peer's experts are absent
+                if !shard.is_none_or(|s| s.owns_trunk_expert_layer(li, e)) {
                     continue;
                 }
                 // fitted and placed by its aligned record ([`Expert::record_layout`]), counted by its parts: the same rule as

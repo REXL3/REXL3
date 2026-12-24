@@ -35,7 +35,7 @@ pub mod vision;
 pub mod weights;
 
 use crate::error::ModelError;
-use crate::family::{BuildCtx, FamilyError, FamilyPlan, ModelFamily};
+use crate::family::{BuildCtx, FamilyError, FamilyPlan, ModelFamily, PlanQuery};
 use config::Inkling2Config;
 use gb_engine::ServeEngine;
 use std::path::Path;
@@ -80,6 +80,10 @@ impl ModelFamily for Inkling2LoopFamily {
         // the tensors must bind to the recipe: this is where the EXL3 format is proven for a config that does not say so
         weights::Inkling2Weights::new(&cfg, dir, main, sidecar).map_err(FamilyError::Config)?;
         Ok(plan_for(dir, cfg))
+    }
+
+    fn boot_plan(&self, o: &crate::serve::ServeOptions, q: &PlanQuery<'_>) -> Option<Result<String, ModelError>> {
+        Some(bootplan::plan(o, q.windows, q.expert_bits, q.json))
     }
 
     fn build(&self, plan: FamilyPlan, ctx: &BuildCtx<'_>) -> Result<Box<dyn ServeEngine>, ModelError> {

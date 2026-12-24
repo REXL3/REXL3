@@ -9,6 +9,7 @@
 //! absorb of the kept rows needs only the taps and the keep counts, not the state, so it never forces that commit: it runs once per window
 //! and slot, at the first of a draft round, a flush, or the next window's preparation, always before the next forward overwrites the taps.
 
+use super::super::prefix::CutSink;
 use super::FlashNextModel;
 use crate::draft::{Absorb, Draft, DraftReq, Picked, TAPS};
 use crate::error::ModelError;
@@ -288,19 +289,38 @@ impl FlashNextModel {
     }
 
     /// A prompt chunk of `rows` rows of `slot` from `start` has run (the tap buffer holds its rows): absorb the rows the draft will read.
-    /// Flash-Next takes its prefix snapshots between slices, so a chunk has no cut inside it.
-    pub(super) fn dflash_prefill_chunk(&mut self, slot: usize, start: usize, rows: usize) -> Result<(), ModelError> {
+    /// A chunk that takes snapshots inside itself (`sink`) absorbs in the parts that end at its cuts, each the absorb a slice ending
+    /// there makes: after a part the ring is the context of exactly the cut, its window goes to the snapshot, and the rows after the
+    /// cut are absorbed from the first position `dflash::ctx_from` names at the cut.
+    pub(super) fn dflash_prefill_chunk(
+        &mut self,
+        slot: usize,
+        start: usize,
+        rows: usize,
+        mut sink: Option<&mut CutSink<'_>>,
+    ) -> Result<(), ModelError> {
         let FlashNextModel { dflash, stream, .. } = self;
         let Some(d) = dflash.as_mut() else { return Ok(()) };
-        let from = d.from[slot];
-        let Some(range) = d.books[slot].prefill(start, rows, from) else { return Ok(()) };
-        let piece = ABSORB_PIECE.min(d.draft.max_ctx_rows());
-        let mut at = range.start;
-        while at < range.end {
-            let n = (range.end - at).min(piece);
-            d.draft.absorb(&d.taps, at - start, n, slot, at, stream)?;
-            d.absorbed += n as u64;
-            at += n;
+        let cuts = sink.as_deref().map_or(0, |s| s.bounds().len());
+        let mut first = 0;
+        for k in 0..=cuts {
+            let end = sink.as_deref().and_then(|s| s.bounds().get(k).copied()).unwrap_or(rows);
+            if let Some(range) = d.books[slot].prefill(start + first, end - first, d.from[slot]) {
+                let piece = ABSORB_PIECE.min(d.draft.max_ctx_rows());
+                let mut at = range.start;
+                while at < range.end {
+                    let n = (range.end - at).min(piece);
+                    d.draft.absorb(&d.taps, at - start, n, slot, at, stream)?;
+                    d.absorbed += n as u64;
+                    at += n;
+                }
+            }
+            if let Some(s) = sink.as_deref_mut().filter(|_| k < cuts) {
+                let (len, book) = (s.len_of(k), d.books[slot]);
+                s.save_draft(k, &d.draft, (book.ok && book.end == len).then(|| book.window_of(len)), stream)?;
+                d.from[slot] = s.from_after(k);
+            }
+            first = end;
         }
         Ok(())
     }

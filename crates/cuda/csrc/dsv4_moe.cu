@@ -287,44 +287,97 @@ __global__ void __launch_bounds__(128) router_logits_k(const void* __restrict__ 
                                                        const u16* __restrict__ w,
                                                        float* __restrict__ logits,
                                                        int rows) {
-    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31, warp = tid >> 5;
     const int e = blockIdx.y * 4 + warp;
-    if (e >= E) return;
     const int r0 = blockIdx.x * ROWS;
-    const u16* wr = w + (size_t)e * HID;
+    const u16* wr = w + (size_t)(e < E ? e : 0) * HID;
     float acc[ROWS];
 #pragma unroll
     for (int r = 0; r < ROWS; ++r) acc[r] = 0.f;
-    for (int k_base = 0; k_base < HID; k_base += 256) {
-        const int i = k_base + lane * 8;
-        const uint4 uw = __ldg(reinterpret_cast<const uint4*>(wr + i));
-        const float wv[8] = {
-            bf2f(uw.x & 0xFFFFu), bf2f(uw.x >> 16),
-            bf2f(uw.y & 0xFFFFu), bf2f(uw.y >> 16),
-            bf2f(uw.z & 0xFFFFu), bf2f(uw.z >> 16),
-            bf2f(uw.w & 0xFFFFu), bf2f(uw.w >> 16)
-        };
+
+    if constexpr (ROWS >= 6) {
+        // For wider decode batches (`ROWS >= 6`, e.g. p1/p3 spec verify), stage x[ROWS][256] once in shared memory
+        // across all 4 warps (4x fewer x loads) and prefetch next uint4 weight chunk.
+        __shared__ float sx[ROWS][256];
+        uint4 uw_next = (e < E) ? __ldg(reinterpret_cast<const uint4*>(wr + lane * 8)) : make_uint4(0u, 0u, 0u, 0u);
+        for (int k_base = 0; k_base < HID; k_base += 256) {
+            const uint4 uw = uw_next;
+            if (k_base + 256 < HID && e < E) {
+                uw_next = __ldg(reinterpret_cast<const uint4*>(wr + k_base + 256 + lane * 8));
+            }
 #pragma unroll
-        for (int r = 0; r < ROWS; ++r) {
-            const int rc = r0 + r;
-            if (rc < rows) {
+            for (int r = warp; r < ROWS; r += 4) {
+                const int rc = r0 + r;
                 float xv[8];
-                ldx8<T>(x, (size_t)rc * HID + i, xv);
+                if (rc < rows) {
+                    ldx8<T>(x, (size_t)rc * HID + k_base + lane * 8, xv);
+                } else {
 #pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    acc[r] = fmaf(xv[j], wv[j], acc[r]);
+                    for (int j = 0; j < 8; ++j) xv[j] = 0.f;
+                }
+                *reinterpret_cast<float4*>(&sx[r][lane * 8 + 0]) = make_float4(xv[0], xv[1], xv[2], xv[3]);
+                *reinterpret_cast<float4*>(&sx[r][lane * 8 + 4]) = make_float4(xv[4], xv[5], xv[6], xv[7]);
+            }
+            __syncthreads();
+            if (e < E) {
+                const float wv[8] = {
+                    bf2f(uw.x & 0xFFFFu), bf2f(uw.x >> 16),
+                    bf2f(uw.y & 0xFFFFu), bf2f(uw.y >> 16),
+                    bf2f(uw.z & 0xFFFFu), bf2f(uw.z >> 16),
+                    bf2f(uw.w & 0xFFFFu), bf2f(uw.w >> 16)
+                };
+#pragma unroll
+                for (int r = 0; r < ROWS; ++r) {
+                    const int rc = r0 + r;
+                    if (rc < rows) {
+                        const float4 x0 = *reinterpret_cast<const float4*>(&sx[r][lane * 8 + 0]);
+                        const float4 x1 = *reinterpret_cast<const float4*>(&sx[r][lane * 8 + 4]);
+                        acc[r] = fmaf(x0.x, wv[0], acc[r]);
+                        acc[r] = fmaf(x0.y, wv[1], acc[r]);
+                        acc[r] = fmaf(x0.z, wv[2], acc[r]);
+                        acc[r] = fmaf(x0.w, wv[3], acc[r]);
+                        acc[r] = fmaf(x1.x, wv[4], acc[r]);
+                        acc[r] = fmaf(x1.y, wv[5], acc[r]);
+                        acc[r] = fmaf(x1.z, wv[6], acc[r]);
+                        acc[r] = fmaf(x1.w, wv[7], acc[r]);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    } else {
+        if (e >= E) return;
+        for (int k = lane * 8; k < HID; k += 256) {
+            const uint4 uw = __ldg(reinterpret_cast<const uint4*>(wr + k));
+            const float wv[8] = {
+                bf2f(uw.x & 0xFFFFu), bf2f(uw.x >> 16),
+                bf2f(uw.y & 0xFFFFu), bf2f(uw.y >> 16),
+                bf2f(uw.z & 0xFFFFu), bf2f(uw.z >> 16),
+                bf2f(uw.w & 0xFFFFu), bf2f(uw.w >> 16)
+            };
+#pragma unroll
+            for (int r = 0; r < ROWS; ++r) {
+                const int rc = r0 + r;
+                if (rc < rows) {
+                    float xv[8];
+                    ldx8<T>(x, (size_t)rc * HID + k, xv);
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) acc[r] = fmaf(xv[j], wv[j], acc[r]);
                 }
             }
         }
     }
+    if (e < E) {
 #pragma unroll
-    for (int r = 0; r < ROWS; ++r) {
-        const int rc = r0 + r;
-        if (rc < rows) {
-            float v = acc[r];
+        for (int r = 0; r < ROWS; ++r) {
+            const int rc = r0 + r;
+            if (rc < rows) {
+                float v = acc[r];
 #pragma unroll
-            for (int m = 16; m >= 1; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
-            if (lane == 0) logits[(size_t)rc * E + e] = v;
+                for (int m = 16; m >= 1; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
+                if (lane == 0) logits[(size_t)rc * E + e] = v;
+            }
         }
     }
 }

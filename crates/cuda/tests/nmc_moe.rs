@@ -63,6 +63,27 @@ fn picks(r: &mut Rng, rows: usize, e: usize, hot: bool) -> Vec<i32> {
     out
 }
 
+/// Ten distinct experts a row drawn with weights `1 / (rank + 1)^skew` (rank = the expert's place in a seeded order): the routing of
+/// a real prompt, where a few experts take most rows of a call and the rest a handful.
+fn skewed_picks(r: &mut Rng, rows: usize, e: usize, skew: f64) -> Vec<i32> {
+    let mut order: Vec<usize> = (0..e).collect();
+    for i in (1..e).rev() {
+        order.swap(i, (r.next_u64() % (i as u64 + 1)) as usize);
+    }
+    let w: Vec<f64> = (0..e).map(|x| 1.0 / ((order[x] + 1) as f64).powf(skew)).collect();
+    let mut out = Vec::with_capacity(rows * TOPK);
+    for _ in 0..rows {
+        // weighted sampling without replacement: the TOPK largest u^(1 / w)
+        let mut keys: Vec<(f64, i32)> = (0..e)
+            .map(|x| (((r.next_u64() >> 11) as f64 + 1.0) / (1u64 << 53) as f64).powf(1.0 / w[x]))
+            .zip(0..e as i32)
+            .collect();
+        keys.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+        out.extend(keys[..TOPK].iter().map(|k| k.1));
+    }
+    out
+}
+
 struct Layer {
     w1: Vec<Exl3Weights>,
     w2: Vec<Exl3Weights>,
@@ -101,7 +122,8 @@ fn fnv(v: &[f32]) -> u64 {
     h
 }
 
-const SHAPES: [(usize, usize, Codebook); 3] = [(4, 4, Codebook::Mul1), (5, 4, Codebook::Mul1), (4, 5, Codebook::Mcg)];
+const SHAPES: [(usize, usize, Codebook); 4] =
+    [(4, 4, Codebook::Mul1), (5, 4, Codebook::Mul1), (4, 5, Codebook::Mcg), (5, 5, Codebook::Mul1)];
 
 /// The fused first linear equals the same steps as separate launches: the linear to fp32, the standalone activation kernel
 /// (`nmc_ffn::act`, whose bits `tests/nmc_ffn.rs` pins against the host), the rotation, the second linear.
@@ -161,6 +183,36 @@ fn rows_and_grouping_do_not_change_bits() {
                 assert_eq!(bits(&part), bits(&all[t0 * n..t1 * n]), "shape {si} rows {rows} slice {t0}..{t1}");
                 t0 = t1;
             }
+        }
+    }
+}
+
+/// Above `PARALLEL_PLAN_ROWS` rows a call plans with the parallel planner: every pair's `y` equals the single-block plan's bit for bit,
+/// on skewed routing (experts with many full groups and every remainder size) and at the row counts around the switch, with the same
+/// items.
+#[test]
+fn the_parallel_plan_gives_the_single_plans_bits() {
+    need_gpu!();
+    let st = Stream::new().unwrap();
+    for (si, (b1, b2, cb)) in SHAPES.into_iter().enumerate() {
+        let l = layer(24, b1, b2, cb, 51 + si as u64);
+        let x = experts(&l);
+        let mut s1 = Scratch::new(&x, 4096).unwrap();
+        let mut sp = Scratch::new(&x, 4096).unwrap();
+        let mut r = Rng(0x6e6d_0008 + si as u64);
+        for (rows, skew) in
+            [(64usize, 1.0f64), (65, 1.5), (96, 0.0), (129, 1.2), (300, 2.0), (1000, 1.0), (2048, 1.4), (4096, 0.7)]
+        {
+            let z = dev(&random_z(&mut r, rows));
+            let pick = dev(&skewed_picks(&mut r, rows, x.experts, skew));
+            let mut y1 = DevBuf::zeroed(rows * TOPK * LATENT * 4).unwrap();
+            let mut yp = DevBuf::zeroed(rows * TOPK * LATENT * 4).unwrap();
+            x.run_single_plan(&z, Dtype::BF16, &pick, rows, &mut y1, &mut s1, &st).unwrap();
+            x.run(&z, Dtype::BF16, &pick, rows, &mut yp, &mut sp, &st).unwrap();
+            st.sync().unwrap();
+            let (a, b): (Vec<f32>, Vec<f32>) = (y1.to_vec().unwrap(), yp.to_vec().unwrap());
+            assert_eq!(bits(&a), bits(&b), "shape {si} rows {rows} skew {skew}");
+            assert_eq!(s1.items().unwrap(), sp.items().unwrap(), "shape {si} rows {rows}: the same items");
         }
     }
 }
@@ -267,7 +319,7 @@ fn golden_nmc_moe_hashes() {
     let path = std::env::var("REXL3_GOLDEN_OUT").expect("REXL3_GOLDEN_OUT");
     let st = Stream::new().unwrap();
     let mut out = String::new();
-    for (si, (b1, b2, cb)) in SHAPES.into_iter().enumerate() {
+    for (si, (b1, b2, cb)) in SHAPES[..3].iter().copied().enumerate() {
         let l = layer(20, b1, b2, cb, 900 + si as u64);
         let x = experts(&l);
         let mut s = Scratch::new(&x, 64).unwrap();
@@ -278,10 +330,23 @@ fn golden_nmc_moe_hashes() {
             out += &format!("shape {si} bits {b1} {b2} rows {rows} y {:016x}\n", fnv(&run(&x, &mut s, &st, &z, &pick)));
         }
     }
+    // prompt calls: above PARALLEL_PLAN_ROWS rows (the parallel plan) on skewed routing (the lines above are the shapes before the real
+    // pack's (5, 5) and keep their seeds)
+    for (si, (b1, b2, cb)) in SHAPES.into_iter().enumerate() {
+        let l = layer(20, b1, b2, cb, 950 + si as u64);
+        let x = experts(&l);
+        let mut s = Scratch::new(&x, 2048).unwrap();
+        let mut r = Rng(0x6e6d_0009 + si as u64);
+        for rows in [300usize, 2048] {
+            let z = random_z(&mut r, rows);
+            let pick = skewed_picks(&mut r, rows, x.experts, 1.2);
+            out += &format!("call shape {si} bits {b1} {b2} rows {rows} y {:016x}\n", fnv(&run(&x, &mut s, &st, &z, &pick)));
+        }
+    }
     std::fs::write(path, out).unwrap();
 }
 
-/// Time of the four launches against the bytes they must move (weights once an expert, plus the rows' traffic).
+/// Time of the launches against the bytes they must move (weights once an expert, plus the rows' traffic).
 #[test]
 #[ignore]
 fn bench_experts() {
@@ -292,18 +357,30 @@ fn bench_experts() {
         let l = layer(e, bits, bits, Codebook::Mul1, 400 + bits as u64);
         let x = experts(&l);
         let mut r = Rng(0x6e6d_0005);
-        for rows in [1usize, 4, 8, 64, 256, 1024, 2048, 4096] {
+        for (rows, skew, single) in [1usize, 4, 8, 64, 256, 1024, 2048, 4096]
+            .into_iter()
+            .flat_map(|n| [(n, 0.0, true), (n, 0.0, false), (n, 1.0, true), (n, 1.0, false)])
+            .filter(|c| c.0 > 64 || !c.2)
+        {
             let mut s = Scratch::new(&x, rows).unwrap();
-            let (z, pick) = (dev(&random_z(&mut r, rows)), dev(&picks(&mut r, rows, e, false)));
+            let p = if skew > 0.0 { skewed_picks(&mut r, rows, e, skew) } else { picks(&mut r, rows, e, false) };
+            let (z, pick) = (dev(&random_z(&mut r, rows)), dev(&p));
             let mut y = DevBuf::zeroed(rows * TOPK * LATENT * 4).unwrap();
+            let go = |y: &mut DevBuf, s: &mut Scratch| {
+                if single {
+                    x.run_single_plan(&z, Dtype::BF16, &pick, rows, y, s, &st).unwrap()
+                } else {
+                    x.run(&z, Dtype::BF16, &pick, rows, y, s, &st).unwrap()
+                }
+            };
             for _ in 0..3 {
-                x.run(&z, Dtype::BF16, &pick, rows, &mut y, &mut s, &st).unwrap();
+                go(&mut y, &mut s);
             }
             st.sync().unwrap();
             let mut times: Vec<f64> = (0..7)
                 .map(|_| {
                     let t0 = Instant::now();
-                    x.run(&z, Dtype::BF16, &pick, rows, &mut y, &mut s, &st).unwrap();
+                    go(&mut y, &mut s);
                     st.sync().unwrap();
                     t0.elapsed().as_secs_f64() * 1e6
                 })
@@ -315,7 +392,8 @@ fn bench_experts() {
             let row_bytes = (rows * TOPK) as f64 * (LATENT * 2 + LATENT * 2 + HIDDEN * 2 * 2 + LATENT * 4) as f64;
             let roof = (weight_bytes + row_bytes) / 235e9 * 1e6;
             eprintln!(
-                "{bits} bits {rows:5} row(s) {items:5} item(s): {:9.1} us ({:8.2} us a row); {:8.1} MB, {:8.1} us at 235 GB/s ({:3.0}% of the byte rate)",
+                "{bits} bits {rows:5} row(s) skew {skew} {} plan {items:5} item(s): {:9.1} us ({:8.2} us a row); {:8.1} MB, {:8.1} us at 235 GB/s ({:3.0}% of the byte rate)",
+                if single { "single  " } else { "run's   " },
                 times[3],
                 times[3] / rows as f64,
                 (weight_bytes + row_bytes) / 1e6,

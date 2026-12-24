@@ -90,6 +90,30 @@ pub fn facts() -> Vec<(&'static str, String)> {
     FACTS.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// Progress of a background task that runs after ready (a page-cache warm, for example): bytes done of a total.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Progress {
+    pub task: &'static str,
+    pub done: u64,
+    pub total: u64,
+}
+
+static PROGRESS: Mutex<Vec<Progress>> = Mutex::new(Vec::new());
+
+/// Record a background task's progress (replacing its earlier figure). `/metrics` exports it once any task reported.
+pub fn progress(task: &'static str, done: u64, total: u64) {
+    let mut p = PROGRESS.lock().unwrap_or_else(|e| e.into_inner());
+    match p.iter_mut().find(|x| x.task == task) {
+        Some(slot) => *slot = Progress { task, done, total },
+        None => p.push(Progress { task, done, total }),
+    }
+}
+
+/// Every background task's latest progress, in the order the tasks first reported.
+pub fn progress_all() -> Vec<Progress> {
+    PROGRESS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -106,5 +130,13 @@ mod tests {
         fact("test_fact", "a");
         fact("test_fact", "b");
         assert_eq!(facts().iter().filter(|(n, _)| *n == "test_fact").map(|(_, v)| v.as_str()).collect::<Vec<_>>(), ["b"]);
+    }
+
+    #[test]
+    fn progress_keeps_one_latest_figure_per_task() {
+        progress("test_task", 0, 10);
+        progress("test_task", 7, 10);
+        let mine: Vec<_> = progress_all().into_iter().filter(|p| p.task == "test_task").collect();
+        assert_eq!(mine, [Progress { task: "test_task", done: 7, total: 10 }]);
     }
 }

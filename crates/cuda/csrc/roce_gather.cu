@@ -198,16 +198,17 @@ __global__ void __launch_bounds__(512) roce_small_k(GbRoceDev d, GbRoceSite s, c
 // form staged every chunk before it copied any out: 64 MiB took 3.53 ms against 2.77 for the exchange alone, N3+N2). A message
 // whose source overlaps its destination (an in-place sum or swap) keeps the sequential form: a drained chunk must not overwrite
 // source bytes a stager has yet to read.
-__global__ void __launch_bounds__(512) roce_bulk_k(GbRoceDev d, GbRoceSite s, const char* src, char* dst, uint64_t send,
-                                                   uint64_t recv, uint64_t stride, int mode) {
-    gb_roce_pdl_wait();
+//
+// `keep`: how many of the peer's `recv` bytes are copied out (all of them, but for a split swap's placeholder piece).
+__device__ __forceinline__ void bulk_exchange(const GbRoceDev& d, const GbRoceSite& s, const char* src, char* dst, uint64_t send,
+                                              uint64_t recv, uint64_t keep, uint64_t stride, int mode) {
     const uint32_t seq = gb_roce_seq(d, s);
     const uint32_t par = seq & 1u;
     char* own = gb_roce_half(d, s, seq, d.rank);
     const char* peer = gb_roce_half(d, s, seq, 1 - d.rank);
     const uint64_t cm = gb_roce_chunk(&d, send), ct = gb_roce_chunk(&d, recv);
     const uint32_t mine = (uint32_t)((send + cm - 1) / cm), theirs = (uint32_t)((recv + ct - 1) / ct);
-    const uint64_t total = mode == kSwap ? recv : send;
+    const uint64_t total = mode == kSwap ? keep : send;
     const uint64_t out_bytes = mode == kGather ? stride + total : total;  // the destination range this exchange writes
     const bool overlap = src != nullptr && dst != nullptr && src < dst + out_bytes && dst < src + send;
     const bool split = gridDim.x >= 2 && dst != nullptr && mode != kNone && !overlap;
@@ -246,6 +247,33 @@ __global__ void __launch_bounds__(512) roce_bulk_k(GbRoceDev d, GbRoceSite s, co
         }
     }
     gb_roce_finish(d, s, seq);
+}
+
+__global__ void __launch_bounds__(512) roce_bulk_k(GbRoceDev d, GbRoceSite s, const char* src, char* dst, uint64_t send,
+                                                   uint64_t recv, uint64_t stride, int mode) {
+    gb_roce_pdl_wait();
+    bulk_exchange(d, s, src, dst, send, recv, recv, stride, mode);
+}
+
+// Bytes a split swap's piece carries when its side has none left: an exchange must carry something each way, because the peer's
+// message is what says it has consumed the exchange before (roce_dev.cuh, slot reuse).
+constexpr uint64_t kSplitFiller = 4096;
+
+// Piece `k` of a split swap: a packed array of `rows` rows of `row_bytes`, of which this rank filled the rows [split[lo], split[hi])
+// and the peer the rest (one of the two ranges starts at row 0, the other ends at row `rows`). Each side sends its own rows only, in
+// pieces of `piece` bytes, to the same place in the peer's `dst`. Where the array divides is known on the device alone and is the
+// same on both ranks, so the host launches the pieces of the worst case (one rank filled everything) and a piece past both ends is
+// a filler each way.
+__global__ void __launch_bounds__(512) roce_split_k(GbRoceDev d, GbRoceSite s, const char* src, char* dst, const int* split, int lo,
+                                                    int hi, uint64_t rows, uint64_t row_bytes, uint64_t piece, uint32_t k) {
+    gb_roce_pdl_wait();
+    const uint64_t a = (uint64_t)split[lo], b = (uint64_t)split[hi];
+    const uint64_t pa = a == 0 ? b : 0, pb = a == 0 ? rows : a;  // the peer's rows
+    const uint64_t mine = (b - a) * row_bytes, theirs = (pb - pa) * row_bytes, off = (uint64_t)k * piece;
+    const uint64_t send = off < mine ? (mine - off < piece ? mine - off : piece) : 0;
+    const uint64_t recv = off < theirs ? (theirs - off < piece ? theirs - off : piece) : 0;
+    bulk_exchange(d, s, send ? src + a * row_bytes + off : src, recv ? dst + pa * row_bytes + off : dst, send ? send : kSplitFiller,
+                  recv ? recv : kSplitFiller, recv, 0, kSwap);
 }
 
 }  // namespace
@@ -287,6 +315,26 @@ extern "C" int gb_roce_exchange(const GbRoceDev* d, const GbRoceSite* s, const v
     const cudaError_t e = bulk ? cudaLaunchKernelEx(&cfg, roce_bulk_k, *d, *s, source, out, send, recv, stride, mode)
                                : cudaLaunchKernelEx(&cfg, roce_small_k, *d, *s, source, out, send, recv, stride, mode);
     return (int)e;
+}
+
+// Launch piece `k` of a split swap (roce_split_k) at `site` on `stream`. `piece` is a multiple of `row_bytes` or not (pieces cut the
+// byte range), at least bulk_min and at most the site's cap; `split` is DEVICE memory. Returns a cudaError_t (0 on success).
+extern "C" int gb_roce_split_swap(const GbRoceDev* d, const GbRoceSite* s, const void* src, void* dst, const int* split, int lo, int hi,
+                                  uint64_t rows, uint64_t row_bytes, uint64_t piece, uint32_t k, int sms, int bulk_blocks,
+                                  void* stream) {
+    if (piece > s->cap || piece < kSplitFiller || rows == 0 || rows * row_bytes < kSplitFiller || (piece % 16) != 0 || lo < 0 || hi < lo)
+        return (int)cudaErrorInvalidValue;
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim = dim3((unsigned)(bulk_blocks > 0 && bulk_blocks < sms ? bulk_blocks : sms));
+    cfg.blockDim = dim3(512);
+    cfg.stream = static_cast<cudaStream_t>(stream);
+    cudaLaunchAttribute attr[1];
+    attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr[0].val.programmaticStreamSerializationAllowed = 1;
+    cfg.attrs = attr;
+    cfg.numAttrs = gbx_cuda::device_supports_pdl() ? 1 : 0;
+    return (int)cudaLaunchKernelEx(&cfg, roce_split_k, *d, *s, static_cast<const char*>(src), static_cast<char*>(dst), split, lo, hi,
+                                   rows, row_bytes, piece, k);
 }
 
 // sizeof / offsetof of the records the Rust binding mirrors (src/roce.rs checks its #[repr(C)] copies against these).

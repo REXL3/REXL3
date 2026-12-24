@@ -111,6 +111,12 @@ pub struct ShardTable {
     /// Whether the 3 NextN stages' experts (2.78 GiB total) are replicated across ranks so `DsparkGpu` can draft
     /// on rank 0 without inter-rank collectives inside the draft loop.
     pub replicated_nextn: bool,
+    /// Whether trunk routed experts are owned interleaved (`e % ranks == rank`) instead of contiguous halves.
+    /// Interleaving splits all 8 DeepSeek grouped-router blocks 50/50 across ranks, eliminating per-layer straggler skew.
+    pub interleaved_trunk: bool,
+    /// Optional per-layer 384-bit ownership masks (SAGE byte-balanced snake assignment across ranks) so both ranks
+    /// hold equal expert bytes on every layer (`< 0.01 MiB` imbalance vs `120 MiB` contiguous).
+    pub layer_masks: Option<Vec<[u64; 6]>>,
 }
 
 impl ShardTable {
@@ -123,6 +129,8 @@ impl ShardTable {
             q_heads: splits::Q_HEADS,
             head_dim: splits::HEAD_DIM,
             replicated_nextn: false,
+            interleaved_trunk: false,
+            layer_masks: None,
         }
     }
 
@@ -130,6 +138,103 @@ impl ShardTable {
     pub fn with_replicated_nextn(mut self, replicated: bool) -> Self {
         self.replicated_nextn = replicated;
         self
+    }
+
+    /// Use interleaved (`e % ranks == rank`) trunk routed-expert sharding instead of contiguous ranges.
+    pub fn with_interleaved_trunk(mut self, interleaved: bool) -> Self {
+        self.interleaved_trunk = interleaved && !self.is_single();
+        self
+    }
+
+    /// Attach per-router-group SAGE byte-balanced expert ownership masks (`24/24` greedy LPT inside EACH of the
+    /// `n_groups` DeepSeek router groups, e.g. `8` groups of `48` experts) so EVERY router group is split 50/50 across
+    /// ranks (zero `3:1`/`4:0` hypergeometric straggler skew!) AND balanced in bytes per group and per layer.
+    pub fn with_group_balanced_masks(mut self, layer_expert_bytes: &[Vec<u64>], n_groups: usize) -> (Self, u64) {
+        if self.is_single() || self.topo.ranks != 2 || self.trunk_experts > 384 || self.interleaved_trunk || n_groups == 0 {
+            return (self, 0);
+        }
+        let rank = self.topo.rank;
+        let mut masks = Vec::with_capacity(layer_expert_bytes.len());
+        let mut max_imbal = 0u64;
+        for bytes in layer_expert_bytes {
+            let n_exp = bytes.len();
+            if n_exp % n_groups != 0 || (n_exp / n_groups) % 2 != 0 {
+                return self.with_sage_balanced_masks(layer_expert_bytes);
+            }
+            let gsz = n_exp / n_groups;
+            let ghalf = gsz / 2;
+            let mut mask = [0u64; 6];
+            let mut layer_sum = [0u64; 2];
+            for g in 0..n_groups {
+                let g0 = g * gsz;
+                let mut order: Vec<(u64, usize)> = (0..gsz).map(|i| (bytes[g0 + i], g0 + i)).collect();
+                order.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                let mut gsum = [0u64; 2];
+                let mut gcnt = [0usize; 2];
+                for &(b, e) in &order {
+                    // Prefer the rank with smaller group sum; break ties by smaller total layer sum.
+                    let owner = if gcnt[0] >= ghalf {
+                        1
+                    } else if gcnt[1] >= ghalf {
+                        0
+                    } else if gsum[0] != gsum[1] {
+                        usize::from(gsum[0] > gsum[1])
+                    } else {
+                        usize::from(layer_sum[0] > layer_sum[1])
+                    };
+                    gsum[owner] += b;
+                    layer_sum[owner] += b;
+                    gcnt[owner] += 1;
+                    if owner == rank && e < 384 {
+                        mask[e >> 6] |= 1u64 << (e & 63);
+                    }
+                }
+            }
+            max_imbal = max_imbal.max(layer_sum[0].abs_diff(layer_sum[1]));
+            masks.push(mask);
+        }
+        self.layer_masks = Some(masks);
+        (self, max_imbal)
+    }
+
+    /// Attach per-layer SAGE byte-balanced expert ownership masks (`0, 1, 1, 0, ...` snake order sorted by expert byte size)
+    /// when `ranks == 2` and `trunk_experts <= 384`. Returns `(self, max_imbalance_bytes)`.
+    pub fn with_sage_balanced_masks(mut self, layer_expert_bytes: &[Vec<u64>]) -> (Self, u64) {
+        if self.is_single() || self.topo.ranks != 2 || self.trunk_experts > 384 || self.interleaved_trunk {
+            return (self, 0);
+        }
+        let rank = self.topo.rank;
+        let mut masks = Vec::with_capacity(layer_expert_bytes.len());
+        let mut max_imbal = 0u64;
+        for bytes in layer_expert_bytes {
+            let mut order: Vec<(u64, usize)> = bytes.iter().copied().enumerate().map(|(e, b)| (b, e)).collect();
+            order.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            let mut mask = [0u64; 6];
+            let mut sum = [0u64; 2];
+            let mut cnt = [0usize; 2];
+            let half = bytes.len() / 2;
+            for &(b, e) in &order {
+                // Greedy LPT with exact 192/192 cardinality cap -> exact 192/192 split and ~0.0000 MiB imbalance per layer.
+                let owner = if cnt[0] >= half {
+                    1
+                } else if cnt[1] >= half {
+                    0
+                } else if sum[0] <= sum[1] {
+                    0
+                } else {
+                    1
+                };
+                sum[owner] += b;
+                cnt[owner] += 1;
+                if owner == rank && e < 384 {
+                    mask[e >> 6] |= 1u64 << (e & 63);
+                }
+            }
+            max_imbal = max_imbal.max(sum[0].abs_diff(sum[1]));
+            masks.push(mask);
+        }
+        self.layer_masks = Some(masks);
+        (self, max_imbal)
     }
 
     /// The split table of one rank of a group for a config. Fails closed, naming the numbers, when a split does not
@@ -147,6 +252,8 @@ impl ShardTable {
             q_heads: cfg.heads,
             head_dim: cfg.head_dim,
             replicated_nextn: false,
+            interleaved_trunk: false,
+            layer_masks: None,
         };
         if t.is_single() {
             return Ok(t);
@@ -181,7 +288,39 @@ impl ShardTable {
     /// Whether expert `e` of a trunk layer is this rank's (the single rank owns them all). THE choke point of the
     /// trunk's ownership: the plan seam asks it of every routed expert it walks.
     pub fn owns_trunk_expert(&self, e: usize) -> bool {
-        self.is_single() || self.trunk_expert_range().contains(&e)
+        if self.is_single() {
+            true
+        } else if self.interleaved_trunk {
+            e < self.trunk_experts && (e % self.topo.ranks) == self.topo.rank
+        } else {
+            self.trunk_expert_range().contains(&e)
+        }
+    }
+
+    /// Whether expert `e` of trunk layer `layer` is this rank's (uses SAGE byte-balanced per-layer mask when present).
+    pub fn owns_trunk_expert_layer(&self, layer: usize, e: usize) -> bool {
+        if let Some(masks) = self.layer_masks.as_ref() {
+            if let Some(m) = masks.get(layer) {
+                return e < 384 && ((m[e >> 6] >> (e & 63)) & 1) != 0;
+            }
+        }
+        self.owns_trunk_expert(e)
+    }
+
+    /// Optional per-layer 384-bit ownership mask for `dsv4_moe_group.cu`.
+    pub fn trunk_layer_mask(&self, layer: usize) -> Option<&[u64; 6]> {
+        self.layer_masks.as_ref().and_then(|ms| ms.get(layer))
+    }
+
+    /// Kernel ownership descriptor `(e_lo, e_hi, e_stride)` for `dsv4_moe_group.cu`:
+    /// contiguous `[lo, hi)` passes `(lo, hi, 1)`; interleaved `e % ranks == rank` passes `(rank, trunk_experts, ranks)`.
+    pub fn trunk_expert_kernel_spec(&self) -> (usize, usize, usize) {
+        if self.interleaved_trunk && !self.is_single() {
+            (self.topo.rank, self.trunk_experts, self.topo.ranks)
+        } else {
+            let r = self.trunk_expert_range();
+            (r.start, r.end, 1)
+        }
     }
 
     /// The routed experts of EVERY NextN stage this rank holds: `[128 r / R, 128 (r + 1) / R)` (at two ranks

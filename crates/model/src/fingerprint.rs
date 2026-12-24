@@ -149,6 +149,15 @@ pub const DSV41_SAGE_155: &str = "vcruz305/DSV4.1-Flash-1017-SAGE-EXL3-1.55bpw";
 pub const DSV41_SAGE_155_FP: &str = "sha256:5aaff81ca01e970f9372bcf4c5f0fd578296b9dd879cfc543673a321882e4e26";
 pub const DSV41_SAGE_REXL3_155: &str = "vcruz305/DSV4.1-Flash-1017-SAGE-REXL3-1.55bpw";
 pub const DSV41_SAGE_REXL3_155_FP: &str = "sha256:c34045423c126e40d051943ff46bd57a67c07350d8b1743ed5185415db61351c";
+/// DeepSeek-V4.1-Flash-1214 SAGE REXL3 1.55bpw (standard and DEFUSED share the same canonical
+/// form fingerprint; both packs' shard CRC-32 tables are pinned in [`VALIDATED_SHARDS`]).
+/// SAGE is our own mixed-precision quantization method for EXL3. The method is not published.
+pub const DSV41_1214_SAGE_155: &str = "vcruz305/DSV4.1-Flash-1214-SAGE-REXL3-1.55bpw";
+pub const DSV41_1214_SAGE_155_FP: &str = "sha256:4d93b2794cae39f8e04f2a22cfe1ce1785388564ade300d0cf4fe5ee43c7a79d";
+/// DeepSeek-V4.1-Flash-1214 SAGE REXL3 2.84bpw (two-node TP2 pack, 27 shards).
+/// SAGE is our own mixed-precision quantization method for EXL3. The method is not published.
+pub const DSV41_1214_SAGE_284: &str = "vcruz305/DSV4.1-Flash-1214-SAGE-REXL3-2.84bpw";
+pub const DSV41_1214_SAGE_284_FP: &str = "sha256:864328d09fed9c0daa3ec09672ce73eef753f16750bfc7eb71f14f17b415601b";
 /// The DSV4.1-Flash SAGE r0b0t 1.60bpw max-performance pack (2026-10-21): r0b0tlab's extension of vcruz305's SAGE 1.62bpw EXL3 quant
 /// of DeepSeek-V4.1-Flash-1017 (4-bit EXL3 head, trunk wq_b/wo_b/shared_experts, and 3-bit EXL3 routed expert outlier replacement;
 /// 1.60 bpw routed experts, 100% resident experts on single-rank).
@@ -210,6 +219,8 @@ pub const VALIDATED_TEXT: &[ValidatedText] = &[
     (DSV41_R0B0T, DSV41_R0B0T_FP),
     (DSV41_SAGE_155, DSV41_SAGE_155_FP),
     (DSV41_SAGE_REXL3_155, DSV41_SAGE_REXL3_155_FP),
+    (DSV41_1214_SAGE_155, DSV41_1214_SAGE_155_FP),
+    (DSV41_1214_SAGE_284, DSV41_1214_SAGE_284_FP),
     ("Ling-3.1-flash-1019-EXL3-SAGE-1.51bpw (text)", "sha256:84c8b957a7268a0a721ea81280dadf96fa803d3ce2231991c2f0f6f1df6f2547"),
     ("vcruz305/Ornith-1.5-122B-EXL3-SAGE-2.58bpw", "sha256:e1c56961f37d8d4a7ade0f24368dd1f2950b8dffdd93b792746350f0828f62e3"),
     // RED-SNOW-5.3-FLASH 2.49bpw (2026-10-25): a GLM-5.3-Flash derivative (`glm5_next`, one MTP layer in the pack, mixed-width experts),
@@ -608,7 +619,97 @@ pub const VALIDATED_SHARDS: &[(&str, &[PinnedShard])] = &[
             ("model-00036-of-00036.safetensors", "4facffc0fc9ef862403f1cb9c3e9a20e3ab29a6a7335791eb04c611ef4b05e4c", 0xa9fc8b86),
         ],
     ),
+    // DeepSeek-V4.1-Flash-1214 SAGE REXL3 1.55bpw (rev 943a30c66b391db14b70bf01efdeffde23d45a90, 17 shards).
+    (
+        DSV41_1214_SAGE_155_FP,
+        &[
+            ("model-00001-of-00017.safetensors", "536fb014c448554ce5ce80736e0eb4418fd6cbad440c9ac081eafb90b0ec6eb5", 0x0e532370),
+            ("model-00002-of-00017.safetensors", "aef210f7a2b63a3cdc4946652c6767dfc27bcea83d945d8c83e416d4c5be4d51", 0xa4523737),
+            ("model-00003-of-00017.safetensors", "36fd9b023fa43b4d368026def6ee8612188c477cc784f31179759c2dcc2dc4ea", 0xb79747b4),
+            ("model-00004-of-00017.safetensors", "793ad9ac9bb8f687e861dc4704be8157235cfe7e5aa21a9103094991a6c1550f", 0xf6008240),
+            ("model-00005-of-00017.safetensors", "d9d47b61693656faf1cf37e3b4fde455deb98e1729ed001bd0d591fc26bd296c", 0x91e4a7ab),
+            ("model-00006-of-00017.safetensors", "4f533e90f10af6208889933b933d76bf70cd7cd6a4f8313a7b69d6e5c4c68de8", 0xca4551fe),
+            ("model-00007-of-00017.safetensors", "b488759f95d1871a4f3406e0f7cc4497735fee082cdbc07c4f1b18f593a72cca", 0x51891bc4),
+            ("model-00008-of-00017.safetensors", "836690eb5b87b50aa01a116d2fc296a42fb276b6373115b2cd4c0404c17df067", 0xa881eee9),
+            ("model-00009-of-00017.safetensors", "8a85947c3266bd315a76edb42625c0019c8a172fddc40ce1703fbe3d1c342769", 0x79b6b674),
+            ("model-00010-of-00017.safetensors", "13aa858ff13c0e02613e1374f5666d4b05fdc257ec9540f5f472f3bcc0b806f5", 0xab3af3c4),
+            ("model-00011-of-00017.safetensors", "ff326940be7144d29f01467c4db479b75f9d010f63f412944fec85459b15496b", 0x22ab1124),
+            ("model-00012-of-00017.safetensors", "a3156ae8dad443d3ada10dc737910564a52d2f0b0c35f40ba0911b3a704cf1e1", 0x2c0286ed),
+            ("model-00013-of-00017.safetensors", "cf921346880def0d6ae881d150543c8a75837dd9b1427279c2b00c13709a60fe", 0xe894ceb4),
+            ("model-00014-of-00017.safetensors", "853f646a24bda612b5f9b3c04311456b91367d5c9b9f0a04dd151cc10e67fb3e", 0xb85f2384),
+            ("model-00015-of-00017.safetensors", "be66f379809f55438aca71dc7115e8a2646ea18a74336dd0365a7ffc1d82af9a", 0x5ca0bac4),
+            ("model-00016-of-00017.safetensors", "d2f2b00b1913d0c508acee1c04051c648ce9dcf4e0328702fc5f0ed4d14dc7bf", 0x9eadac18),
+            ("model-00017-of-00017.safetensors", "56f2a0e34e77d02ced3a9a25569283b1836dd0480faeb5c26811d9fdb70e9ead", 0x1b844ca0),
+        ],
+    ),
+    // DeepSeek-V4.1-Flash-1214 DEFUSED SAGE REXL3 1.55bpw (rev b821e5adfb46fbc26477c213deae54d89f50c221, 17 shards).
+    (
+        DSV41_1214_SAGE_155_FP,
+        &[
+            ("model-00001-of-00017.safetensors", "536fb014c448554ce5ce80736e0eb4418fd6cbad440c9ac081eafb90b0ec6eb5", 0x0e532370),
+            ("model-00002-of-00017.safetensors", "aef210f7a2b63a3cdc4946652c6767dfc27bcea83d945d8c83e416d4c5be4d51", 0xa4523737),
+            ("model-00003-of-00017.safetensors", "36fd9b023fa43b4d368026def6ee8612188c477cc784f31179759c2dcc2dc4ea", 0xb79747b4),
+            ("model-00004-of-00017.safetensors", "793ad9ac9bb8f687e861dc4704be8157235cfe7e5aa21a9103094991a6c1550f", 0xf6008240),
+            ("model-00005-of-00017.safetensors", "8d5d5498eb8e07c95730c6d0bfffd71ee4d203ceb89c3a3913265120c868cd04", 0xeb6d0c6f),
+            ("model-00006-of-00017.safetensors", "8b2c481e8576d907a82aea8ea17c482c29fd0ad434b2fb1239d0abc6d68b8f3f", 0x7202354a),
+            ("model-00007-of-00017.safetensors", "4f3fe2641672e33855dc2907406f020a61fa76ee5a4b5293b8340728ec702008", 0xda2efe36),
+            ("model-00008-of-00017.safetensors", "0c780a009a86effe50efdfaf5c27676ee3fceeae7ec08166b8d05d4591532b28", 0x474bec68),
+            ("model-00009-of-00017.safetensors", "352806c6d18dd7fd0c341336dfa96725072b3b0115fcc3ca02632ab4806ab4ca", 0x69b786ea),
+            ("model-00010-of-00017.safetensors", "01fa71acc6df2aca014a4fa8dca73a8e7a445db7c1ec3b40d6569ecd4278324b", 0xa4d1cf00),
+            ("model-00011-of-00017.safetensors", "53ca622e9df723c95b6fad3157d8b0ba26210acb37284f8f12ef7b9d859ccda9", 0x086c7bf6),
+            ("model-00012-of-00017.safetensors", "255c297cf21a569257a0ef7324e5c43ab8cfd1ec85671764f18b1fe944e47371", 0xd2aaa3c4),
+            ("model-00013-of-00017.safetensors", "d723349f2fb0abb4b00d1d19da7df517533876f7eb589a8fb5860300a4ef6b83", 0x77cf26c8),
+            ("model-00014-of-00017.safetensors", "fcd9685fb9c3992e532fac6bff03473381705220d2335ff22e3abb66f573734a", 0x0ba338f0),
+            ("model-00015-of-00017.safetensors", "42f5b1418c283e439ec0bc053794d4fb5b5a7bd8afcead652035e7ef7c863211", 0x02c590a8),
+            ("model-00016-of-00017.safetensors", "d2f2b00b1913d0c508acee1c04051c648ce9dcf4e0328702fc5f0ed4d14dc7bf", 0x9eadac18),
+            ("model-00017-of-00017.safetensors", "56f2a0e34e77d02ced3a9a25569283b1836dd0480faeb5c26811d9fdb70e9ead", 0x1b844ca0),
+        ],
+    ),
+    // DeepSeek-V4.1-Flash-1214 SAGE REXL3 2.84bpw (rev a75f74da3903ce55c50e5c3a22592492a5dc86b2, 27 shards).
+    (
+        DSV41_1214_SAGE_284_FP,
+        &[
+            ("model-00001-of-00027.safetensors", "5980976af63acd3f8c24ff4a074cd0e4f53148eb281e2ade8925fa4e53d80747", 0xa23a8232),
+            ("model-00002-of-00027.safetensors", "4925b80b622d333e6c4244eb4720bd4b0e392f922419a9f5b25b27d30000fab2", 0x8122abb4),
+            ("model-00003-of-00027.safetensors", "af1e93950c59daceb7b957a8069049f7c6656c3f6dcc2afbc5fe08c5d28defc3", 0xb527957e),
+            ("model-00004-of-00027.safetensors", "14daae7f6b18003318754d772d7e8717d30961226296f8e03127f7290702b9d1", 0x9ebe27f0),
+            ("model-00005-of-00027.safetensors", "be9b7c840bf8a682fe9a34dbcb55e4dc27c1b0a3f7f028302a5341563492e195", 0x9b075393),
+            ("model-00006-of-00027.safetensors", "38c2f0928c3a1aa10f46d7f0bea89fb9e8412712e130b514fef44ec48abde0ba", 0xa4280d2a),
+            ("model-00007-of-00027.safetensors", "a84c4db8e9c83a6646dde776a8611e208ea7f37de5b5d6102381362d33c34831", 0x21b0af20),
+            ("model-00008-of-00027.safetensors", "6b4b7133bb6759aeaadba13b744e9f326fd8b8512ee152617426b7e9a2eac9f0", 0x2c5d48f0),
+            ("model-00009-of-00027.safetensors", "45f94a20feb5d2e1564f50f646ed0c140c56968d8948c12dc64fc694d37ba57a", 0x8a18fb8e),
+            ("model-00010-of-00027.safetensors", "9903ad4e43d8c881dae9502a4fb4161f78273ff0fc30e0be362455f509a40adf", 0xa0034b86),
+            ("model-00011-of-00027.safetensors", "13ef071af3617de62dc14b4f9ffc7d205baaa7a46721a5b73a122cd24ef3074f", 0x0c1b6837),
+            ("model-00012-of-00027.safetensors", "f11ea4319668b199daedcc560c65f59e3def872e642a4a146d469c0c045347d0", 0x1da488c5),
+            ("model-00013-of-00027.safetensors", "66c5b7060b09708a6f336b5a0e5881d44bd7bd4a0ccf5ac26d4300a3b0aee71b", 0x80c6dce3),
+            ("model-00014-of-00027.safetensors", "6dc4de985d6a129be84cfab9a6488b20f9eb9f912b92467c213ea375a5515ff0", 0x2f1bdd4f),
+            ("model-00015-of-00027.safetensors", "077da577a8c960a00e69b3f6a0362bbc6488b49eadcca1ce7fa4afbee4f310fa", 0x91a46793),
+            ("model-00016-of-00027.safetensors", "82dc221a706a9940d747c58e328491925510adb3614aba5345af9e53e350e301", 0xdab5c64f),
+            ("model-00017-of-00027.safetensors", "3e1bd7f877c52a4b725e41f3217dc8de98b161dbd47e8e8b4fd3189c8aad4fbe", 0xd61330b5),
+            ("model-00018-of-00027.safetensors", "dfde1113d957c37a879b150d777af8ec1fcb82e8894b4a7464ba793c11cd7f9e", 0x2dc08007),
+            ("model-00019-of-00027.safetensors", "aab645427d2255e6dc7bd99de9deabf80afd345ff1fe93e8f6dba5bcc91bbfba", 0xfa3634a6),
+            ("model-00020-of-00027.safetensors", "56c0a1b1f5b8c9e18be9617b1edb6096003add58f7c2e9cb515ae02d3b6d6aa8", 0x38f8278a),
+            ("model-00021-of-00027.safetensors", "d7337b4c08043e68ac4252662c23ae9f6d8411662d80147aa591bfb564966a2a", 0xca09e001),
+            ("model-00022-of-00027.safetensors", "d0ce7f7583228a268cbf0dc2f93b395fb454c5a45e9ce37c55153d50b918a3f7", 0xf91987b4),
+            ("model-00023-of-00027.safetensors", "b75554e0d3354fec57678287fa63fad24ef265a271a7a071b8fbecd5bf03b3af", 0x8d7f43bf),
+            ("model-00024-of-00027.safetensors", "ec3229eab78df8287a973cac0d7a620306abac80931d51be1d97756d1667e078", 0xa8998fb7),
+            ("model-00025-of-00027.safetensors", "1f6b59428800f303ac793b9d865d6ec95525afde6cb8a90d16f3b1fae90aca4a", 0x8d5c4122),
+            ("model-00026-of-00027.safetensors", "d2f2b00b1913d0c508acee1c04051c648ce9dcf4e0328702fc5f0ed4d14dc7bf", 0x9eadac18),
+            ("model-00027-of-00027.safetensors", "56f2a0e34e77d02ced3a9a25569283b1836dd0480faeb5c26811d9fdb70e9ead", 0x1b844ca0),
+        ],
+    ),
 ];
+
+/// Every pinned shard table registered for this fingerprint (multiple packs can share a canonical form fingerprint).
+pub fn pinned_shard_sets(fingerprint: &str) -> Vec<&'static [PinnedShard]> {
+    VALIDATED_SHARDS
+        .iter()
+        .chain(VALIDATED_GLM53_DRAFT_SHARDS)
+        .chain(VALIDATED_FLASH_NEXT_DRAFT_SHARDS)
+        .filter(|(f, _)| *f == fingerprint)
+        .map(|(_, s)| *s)
+        .collect()
+}
 
 /// The pinned shards of the pack with this fingerprint (empty for a pack that is not validated).
 pub fn pinned_shards(fingerprint: &str) -> &'static [PinnedShard] {

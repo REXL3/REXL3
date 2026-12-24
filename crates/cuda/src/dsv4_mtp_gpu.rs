@@ -160,6 +160,30 @@ mod ffi {
                                        vocab: i32, stream: *mut c_void) -> i32;
         pub fn gb_dsv4_mtp_fill_ids(ids: *mut i32, pre_mix: *mut f32, anchor: i32, noise: i32, block: i32,
                                     stream: *mut c_void) -> i32;
+        pub fn gb_dsv4_fp8_col_slice_copy(src_w: *const c_void, src_s: *const c_void, dst_w: *mut c_void,
+                                          dst_s: *mut c_void, n: i32, k_full: i32, k0: i32, k_len: i32,
+                                          stream: *mut c_void) -> i32;
+        pub fn gb_dsv4_mtp_topk_candidates_half_f16(logits_half: *const c_void, out_pairs: *mut c_void,
+                                                    walk_rows: i32, half_vocab: i32, vocab_base: i32,
+                                                    stream: *mut c_void) -> i32;
+        pub fn gb_dsv4_mtp_scatter_cand_logits(r0_pairs: *const c_void, r1_pairs: *const c_void,
+                                               cand_ids_ws: *mut c_void, logits: *mut c_void,
+                                               walk_rows: i32, vocab: i32, stream: *mut c_void) -> i32;
+        pub fn gb_dsv4_mtp_markov_walk_precand_bf16(logits: *mut c_void, ids: *mut i32, embed: *const c_void,
+                                                    head: *const c_void, cand_ids_ws: *mut c_void,
+                                                    cand_scores_ws: *mut c_void, walk_rows: i32, vocab: i32,
+                                                    rank: i32, stream: *mut c_void) -> i32;
+        pub fn gb_dsv4_mtp_markov_walk_precand_keyed_bf16(logits: *mut c_void, ids: *mut i32, conf: *mut f32,
+                                                          embed: *const c_void, head: *const c_void,
+                                                          cand_ids_ws: *mut c_void, cand_scores_ws: *mut c_void,
+                                                          walk_rows: i32, vocab: i32, rank: i32, cand_k: i32,
+                                                          seed: u64, temperature: f64, top_p: f64, min_p: f64,
+                                                          base_pos: u64, stream: *mut c_void) -> i32;
+        pub fn gb_dsv4_mtp_markov_walk_precand_keyed_bf16_params(logits: *mut c_void, ids: *mut i32, conf: *mut f32,
+                                                                 embed: *const c_void, head: *const c_void,
+                                                                 cand_ids_ws: *mut c_void, cand_scores_ws: *mut c_void,
+                                                                 walk_rows: i32, vocab: i32, rank: i32,
+                                                                 params: *const c_void, stream: *mut c_void) -> i32;
     }
 }
 
@@ -247,6 +271,43 @@ impl MtpDense {
 
     pub fn shape(&self) -> (usize, usize) {
         (self.n, self.k)
+    }
+
+    /// Zero-copy output-row slice `[n_start .. n_start + n_len)` (`n_start` and `n_len` multiples of 32).
+    pub fn row_slice(&self, n_start: usize, n_len: usize) -> Option<Self> {
+        if n_len == 0 || n_start % 32 != 0 || n_len % 32 != 0 || n_start + n_len > self.n {
+            return None;
+        }
+        let s_stride = self.k / 32;
+        Some(Self {
+            w: self.w.subview(n_start * self.k, n_len * self.k),
+            s: self.s.subview((n_start / 32) * s_stride, (n_len / 32) * s_stride),
+            n: n_len,
+            k: self.k,
+        })
+    }
+
+    /// Owned column-slice `[k0 .. k0 + k_len)` (`k0` and `k_len` multiples of 32) copied once on device for K-split TP2.
+    pub fn col_slice_owned(&self, k0: usize, k_len: usize, st: &Stream) -> Result<Self, CudaError> {
+        if k_len == 0 || k0 % 32 != 0 || k_len % 32 != 0 || k0 + k_len > self.k {
+            return Err(CudaError(1));
+        }
+        let mut dst_w = DevBuf::alloc(self.n * k_len)?;
+        let mut dst_s = DevBuf::alloc((self.n / 32) * (k_len / 32))?;
+        unsafe {
+            CudaError::check(ffi::gb_dsv4_fp8_col_slice_copy(
+                self.w.ptr(),
+                self.s.ptr(),
+                dst_w.ptr(),
+                dst_s.ptr(),
+                i32_of(self.n)?,
+                i32_of(self.k)?,
+                i32_of(k0)?,
+                i32_of(k_len)?,
+                st.raw(),
+            ))?;
+        }
+        Ok(Self { w: dst_w, s: dst_s, n: self.n, k: k_len })
     }
 
     pub fn bytes(&self) -> u64 {
@@ -488,6 +549,8 @@ impl Mxfp4Experts {
 pub enum RoutedExperts {
     /// EXL3, the v2 pack: `w1` `[inter, dim]`, `w3` `[inter, dim]`, `w2` `[dim, inter]` an expert.
     Exl3(Vec<[Exl3Weights; 3]>),
+    /// Sparse EXL3 (TP2 NextN sharding: only this rank's owned experts are bound; `None` entries are never read).
+    Exl3Sparse(Vec<Option<[Exl3Weights; 3]>>),
     /// MXFP4: `w1` / `w3` `[inter, dim]`, `w2` `[dim, inter]`, E2M1 with an E8M0 scale a row per 32.
     Mxfp4(Mxfp4Experts),
 }
@@ -496,6 +559,7 @@ impl RoutedExperts {
     pub fn n_experts(&self) -> usize {
         match self {
             RoutedExperts::Exl3(g) => g.len(),
+            RoutedExperts::Exl3Sparse(g) => g.len(),
             RoutedExperts::Mxfp4(m) => m.n_experts(),
         }
     }
@@ -503,6 +567,7 @@ impl RoutedExperts {
     pub fn weight_bytes(&self) -> u64 {
         match self {
             RoutedExperts::Exl3(g) => g.iter().flat_map(|e| e.iter()).map(|w| w.weight_bytes() as u64).sum(),
+            RoutedExperts::Exl3Sparse(g) => g.iter().flatten().flat_map(|e| e.iter()).map(|w| w.weight_bytes() as u64).sum(),
             RoutedExperts::Mxfp4(m) => m.weight_bytes(),
         }
     }
@@ -511,7 +576,7 @@ impl RoutedExperts {
     /// [`MoeScratch`], which `DsparkGpu` allocates and prices separately.
     pub fn workspace_bytes(&self, slots: usize) -> u64 {
         match self {
-            RoutedExperts::Exl3(_) => 0,
+            RoutedExperts::Exl3(_) | RoutedExperts::Exl3Sparse(_) => 0,
             RoutedExperts::Mxfp4(m) => m.workspace_bytes(slots),
         }
     }
@@ -711,6 +776,8 @@ pub struct MtpStage {
     pub lm_head: Option<MtpDense>,
     /// `mtp[-1].head` when stored as EXL3 (`K=8` in the v2 pack).
     pub lm_head_exl3: Option<Exl3Weights>,
+    /// `mtp[-1].head` when stored as a bf16 matrix `[vocab, dim]`.
+    pub lm_head_bf16: Option<DevBuf>,
 }
 
 impl MtpStage {
@@ -773,6 +840,7 @@ impl MtpStage {
             conf_bias: if last { Some(DevBuf::from_slice(&[0f32])?) } else { None },
             lm_head: p.lm_head.map(dense).transpose()?,
             lm_head_exl3: None,
+            lm_head_bf16: None,
         })
     }
 
@@ -1021,6 +1089,28 @@ impl DraftReadbackStage {
     }
 }
 
+/// Tensor-parallel collective hooks attached to [`DsparkGpu`] when NextN experts (`64/64`) and `lm_head_exl3`
+/// (`505/505` strips) are sharded across 2 ranks. Allocated once at `enable_tp` so draft round graphs stay allocation-free.
+#[allow(clippy::type_complexity)]
+pub struct MtpTp {
+    pub rank: usize,
+    pub own_range: std::ops::Range<usize>,
+    pub sum_f32: std::sync::Arc<dyn Fn(&mut DevBuf, usize, usize, &Stream) -> Result<(), CudaError> + Send + Sync>,
+    pub swap_bytes:
+        std::sync::Arc<dyn Fn(&DevBuf, usize, &mut DevBuf, usize, usize, &Stream) -> Result<(), CudaError> + Send + Sync>,
+    pub lm_own_f16: DevBuf,
+    pub lm_peer_f16: DevBuf,
+    /// Preallocated `[block_size * max(dim, o_groups*o_lora/2)]` f16 staging buffers for sharded NextN MLA / shared / MoE swaps.
+    pub stage_own: DevBuf,
+    pub stage_peer: DevBuf,
+}
+
+impl std::fmt::Debug for MtpTp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MtpTp").field("rank", &self.rank).field("own_range", &self.own_range).finish()
+    }
+}
+
 pub struct DsparkGpu {
     pub cfg: MtpConfig,
     pub stages: Vec<MtpStage>,
@@ -1043,7 +1133,8 @@ pub struct DsparkGpu {
     pub seeded_pos: [Option<usize>; MAX_SLOTS],
     /// Pinned host staging + completion event for the round's async D2H read-back ([`Self::read_begin`]).
     stage: Option<DraftReadbackStage>,
-    /// Device copy of [`Self::VERIFY_CYCLE_MS`] and the one-int schedule result (lazily allocated).
+    /// Device copy of [`Self::verify_cycle_ms`] and the one-int schedule result (lazily allocated).
+    verify_cycle_ms: [f32; 8],
     sched_cycle: Option<DevBuf>,
     sched_out: Option<DevBuf>,
     /// Device-resident round params ([`Dsv4MtpRoundParams`]) for the draft-round graphs, and the pinned host
@@ -1054,6 +1145,12 @@ pub struct DsparkGpu {
     round_graphs: Option<HashMap<DraftRoundKey, Graph>>,
     /// Consecutive capture/launch refusals; past [`REFUSAL_DISABLE_AT`] the feature is disabled for the process.
     graph_refusals: u32,
+    /// Optional 2-rank TP sharding hooks for NextN routed experts (`64/64`) and `lm_head_exl3` (`505/505` strips).
+    tp: Option<MtpTp>,
+    /// Pre-sliced per-stage K-halves of `wo_b` (`[dim, olora/2]`) and `shared_w2` (`[dim, inter/2]`) so TP2 draft
+    /// stages drop from 5 RoCE swaps/stage to 2 (1 MLA K-split + 1 fused shared+routed MoE swap).
+    tp_wob_khalf: Vec<MtpDense>,
+    tp_shw2_khalf: Vec<MtpDense>,
 }
 
 impl DsparkGpu {
@@ -1074,7 +1171,7 @@ impl DsparkGpu {
         if stages.len() != cfg.n_stages
             || stages[0].main_proj.is_none()
             || stages[last].markov_embed.is_none()
-            || (stages[last].lm_head.is_none() && stages[last].lm_head_exl3.is_none())
+            || (stages[last].lm_head.is_none() && stages[last].lm_head_exl3.is_none() && stages[last].lm_head_bf16.is_none())
         {
             return Err(CudaError(1));
         }
@@ -1088,7 +1185,7 @@ impl DsparkGpu {
         }
         let slots = cfg.block_size * cfg.topk;
         let mut ws = stages.iter().map(|s| s.routed.workspace_bytes(slots)).max().unwrap_or(0);
-        let exl3 = stages.iter().any(|s| matches!(s.routed, RoutedExperts::Exl3(_)));
+        let exl3 = stages.iter().any(|s| matches!(s.routed, RoutedExperts::Exl3(_) | RoutedExperts::Exl3Sparse(_)));
         let mut ms = if exl3 {
             Some(MoeScratch::new(cfg.block_size, cfg.topk, cfg.dim, cfg.inter_dim, cfg.n_routed_experts)?)
         } else {
@@ -1100,6 +1197,10 @@ impl DsparkGpu {
                 RoutedExperts::Exl3(groups) => {
                     let refs: Vec<&[Exl3Weights]> = groups.iter().map(|g| g.as_slice()).collect();
                     ms_descs.push(crate::dsv4_moe::build_expert_descs(&refs, cfg.dim, cfg.inter_dim)?);
+                }
+                RoutedExperts::Exl3Sparse(groups) => {
+                    let opts: Vec<Option<&[Exl3Weights]>> = groups.iter().map(|g| g.as_ref().map(|a| a.as_slice())).collect();
+                    ms_descs.push(crate::dsv4_moe::build_expert_descs_sparse(&opts, cfg.dim, cfg.inter_dim)?);
                 }
                 RoutedExperts::Mxfp4(_) => ms_descs.push(None),
             }
@@ -1155,13 +1256,62 @@ impl DsparkGpu {
             active_slot: 0,
             seeded_pos: [None; MAX_SLOTS],
             stage: None,
+            verify_cycle_ms: Self::VERIFY_CYCLE_MS,
             sched_cycle: None,
             sched_out: None,
             round_params_dev: None,
             round_params_host: None,
             round_graphs: None,
             graph_refusals: 0,
+            tp: None,
+            tp_wob_khalf: Vec::new(),
+            tp_shw2_khalf: Vec::new(),
         })
+    }
+
+    /// Attach 2-rank tensor-parallel collective hooks (sharded NextN routed experts + vocab-sharded `lm_head_exl3`).
+    /// Clears any cached round graphs so the next draft round captures with the TP collectives in place, pre-slices
+    /// K-halves of `wo_b` and `shared_w2` to cut draft swaps 18 -> 7, and switches to the TP2 verify cycle curve.
+    pub fn set_tp(&mut self, tp: MtpTp) {
+        let r = tp.rank;
+        let half_olora = (self.cfg.o_groups / 2) * self.cfg.o_lora;
+        let half_inter = self.cfg.inter_dim / 2;
+        self.tp_wob_khalf.clear();
+        self.tp_shw2_khalf.clear();
+        if let Ok(st) = Stream::new() {
+            let mut wob_v = Vec::with_capacity(self.stages.len());
+            let mut shw2_v = Vec::with_capacity(self.stages.len());
+            let mut ok = self.cfg.o_groups % 2 == 0 && half_olora % 32 == 0 && half_inter % 32 == 0;
+            if ok {
+                for stg in &self.stages {
+                    match (
+                        stg.wo_b.col_slice_owned(r * half_olora, half_olora, &st),
+                        stg.shared_w2.col_slice_owned(r * half_inter, half_inter, &st),
+                    ) {
+                        (Ok(wob), Ok(sh2)) => {
+                            wob_v.push(wob);
+                            shw2_v.push(sh2);
+                        }
+                        _ => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if ok && st.sync().is_ok() {
+                self.tp_wob_khalf = wob_v;
+                self.tp_shw2_khalf = shw2_v;
+            }
+        }
+        self.set_verify_cycle_ms(Self::VERIFY_CYCLE_MS_TP2);
+        self.tp = Some(tp);
+        self.round_graphs = None;
+    }
+
+    /// Whether this drafter runs sharded across a 2-rank tensor-parallel group.
+    pub fn has_tp(&self) -> bool {
+        self.tp.is_some()
     }
 
     /// Device bytes one draft round's scratch needs.
@@ -1193,11 +1343,34 @@ impl DsparkGpu {
         let s0 = &self.stages[0];
         let sc = &mut self.scratch;
         if let Some(taps) = taps {
+            let split_mp = self.tp.as_ref().is_some() && cfg.dim % 64 == 0;
             if self.taps_dtype == Dtype::F16 {
-                s0.main_proj.as_ref().unwrap().forward(taps, &mut sc.main_x, 1, st)?;
+                if split_mp {
+                    let tp = self.tp.as_ref().unwrap();
+                    let r = tp.rank;
+                    let half_d = cfg.dim / 2;
+                    let mp_h = s0.main_proj.as_ref().unwrap().row_slice(r * half_d, half_d).ok_or(CudaError(1))?;
+                    let mut own_v = sc.main_x.subview(r * half_d * 2, half_d * 2);
+                    let mut peer_v = sc.main_x.subview((1 - r) * half_d * 2, half_d * 2);
+                    mp_h.forward(taps, &mut own_v, 1, st)?;
+                    (tp.swap_bytes)(&own_v, 0, &mut peer_v, 0, half_d * 2, st)?;
+                } else {
+                    s0.main_proj.as_ref().unwrap().forward(taps, &mut sc.main_x, 1, st)?;
+                }
                 rmsnorm_dev(&sc.main_x, s0.main_norm.as_ref().unwrap(), 1, cfg.dim, cfg.eps, st)?;
             } else {
-                s0.main_proj.as_ref().unwrap().logits_typed(taps, self.taps_dtype, &mut sc.hc32, 1, st)?;
+                if split_mp {
+                    let tp = self.tp.as_ref().unwrap();
+                    let r = tp.rank;
+                    let half_d = cfg.dim / 2;
+                    let mp_h = s0.main_proj.as_ref().unwrap().row_slice(r * half_d, half_d).ok_or(CudaError(1))?;
+                    let mut own_v = sc.hc32.subview(r * half_d * 4, half_d * 4);
+                    let mut peer_v = sc.hc32.subview((1 - r) * half_d * 4, half_d * 4);
+                    mp_h.logits_typed(taps, self.taps_dtype, &mut own_v, 1, st)?;
+                    (tp.swap_bytes)(&own_v, 0, &mut peer_v, 0, half_d * 4, st)?;
+                } else {
+                    s0.main_proj.as_ref().unwrap().logits_typed(taps, self.taps_dtype, &mut sc.hc32, 1, st)?;
+                }
                 crate::dsv4_attn::rmsnorm_f32_to_f16_dev(
                     &sc.hc32,
                     s0.main_norm.as_ref().unwrap(),
@@ -1752,15 +1925,31 @@ impl DsparkGpu {
         // first row is the next one (`freqs_cis[start_pos + seqlen : ...]`, model.py:1057).
         MtpDense::forward_pair(&stage.wq_a, &mut sc.qr, &stage.wkv, &mut sc.kv, &sc.xn, n, st)?;
         rmsnorm_dev(&sc.qr, &stage.q_norm, n, cfg.q_lora, cfg.eps, st)?;
-        stage.wq_b.forward(&sc.qr, &mut sc.q, n, st)?;
+        let split_attn = self.tp.as_ref().is_some_and(|t| {
+            nh % 2 == 0
+                && cfg.o_groups % 2 == 0
+                && cfg.dim % 64 == 0
+                && t.stage_own.bytes() >= n * cfg.dim.max((cfg.o_groups / 2) * cfg.o_lora) * 2
+        });
+        let (nh_run, sink_ptr) = if split_attn {
+            let r = self.tp.as_ref().unwrap().rank;
+            let half_nh = nh / 2;
+            let wqb_half = stage.wq_b.row_slice(r * half_nh * hd, half_nh * hd).ok_or(CudaError(1))?;
+            wqb_half.forward(&sc.qr, &mut sc.q, n, st)?;
+            let sink_v = stage.sink.subview(r * half_nh * 4, half_nh * 4);
+            (half_nh, sink_v.ptr() as *const f32)
+        } else {
+            stage.wq_b.forward(&sc.qr, &mut sc.q, n, st)?;
+            (nh, stage.sink.ptr() as *const f32)
+        };
         match params {
             Some(p) => crate::dsv4_attn::rope_rows_dev_params(
                 &sc.q,
                 n,
-                nh * hd,
+                nh_run * hd,
                 cfg.rope_dim,
                 hd,
-                nh,
+                nh_run,
                 stage.rope.pair(),
                 1,
                 1,
@@ -1768,7 +1957,9 @@ impl DsparkGpu {
                 p,
                 st,
             )?,
-            None => rope_rows_dev(&sc.q, n, nh * hd, cfg.rope_dim, hd, nh, stage.rope.pair(), start_pos + 1, 1, false, st)?,
+            None => {
+                rope_rows_dev(&sc.q, n, nh_run * hd, cfg.rope_dim, hd, nh_run, stage.rope.pair(), start_pos + 1, 1, false, st)?
+            }
         }
         rmsnorm_dev(&sc.kv, &stage.kv_norm, n, hd, cfg.eps, st)?;
         match params {
@@ -1808,11 +1999,11 @@ impl DsparkGpu {
                 Some(p) => CudaError::check(ffi::gb_dsv4_mtp_attn_params(
                     sc.q.ptr(),
                     sc.combined.ptr(),
-                    stage.sink.ptr() as *const f32,
+                    sink_ptr,
                     sc.idxs.ptr() as *const i32,
                     sc.o.ptr(),
                     i32_of(n)?,
-                    i32_of(nh)?,
+                    i32_of(nh_run)?,
                     i32_of(hd)?,
                     scale,
                     p.ptr(),
@@ -1821,11 +2012,11 @@ impl DsparkGpu {
                 None => CudaError::check(ffi::gb_dsv4_mtp_attn(
                     sc.q.ptr(),
                     sc.combined.ptr(),
-                    stage.sink.ptr() as *const f32,
+                    sink_ptr,
                     sc.idxs.ptr() as *const i32,
                     sc.o.ptr(),
                     i32_of(n)?,
-                    i32_of(nh)?,
+                    i32_of(nh_run)?,
                     i32_of(hd)?,
                     i32_of(n_kv)?,
                     scale,
@@ -1838,10 +2029,10 @@ impl DsparkGpu {
             Some(p) => crate::dsv4_attn::rope_rows_dev_params(
                 &sc.o,
                 n,
-                nh * hd,
+                nh_run * hd,
                 cfg.rope_dim,
                 hd,
-                nh,
+                nh_run,
                 stage.rope.pair(),
                 1,
                 1,
@@ -1849,11 +2040,53 @@ impl DsparkGpu {
                 p,
                 st,
             )?,
-            None => rope_rows_dev(&sc.o, n, nh * hd, cfg.rope_dim, hd, nh, stage.rope.pair(), start_pos + 1, 1, true, st)?,
+            None => {
+                rope_rows_dev(&sc.o, n, nh_run * hd, cfg.rope_dim, hd, nh_run, stage.rope.pair(), start_pos + 1, 1, true, st)?
+            }
         }
-        quant_dev(&sc.o, n, nh * hd, 32, 8, true, st)?;
-        stage.wo_a.woa_grouped(&sc.o, &mut sc.olora, n, cfg.o_groups, cfg.o_lora, cfg.o_in_per_group(), st)?;
-        stage.wo_b.forward(&sc.olora, &mut sc.y, n, st)
+        quant_dev(&sc.o, n, nh_run * hd, 32, 8, true, st)?;
+        if split_attn {
+            let tp = self.tp.as_mut().unwrap();
+            let r = tp.rank;
+            let half_g = cfg.o_groups / 2;
+            let half_olora = half_g * cfg.o_lora;
+            let woa_half = stage.wo_a.row_slice(r * half_olora, half_olora).ok_or(CudaError(1))?;
+            woa_half.woa_grouped(&sc.o, &mut tp.stage_own, n, half_g, cfg.o_lora, cfg.o_in_per_group(), st)?;
+            if let Some(wob_k) = self.tp_wob_khalf.get(idx) {
+                // K-split wo_b: project local half_olora directly -> 1 swap of [n, dim] f16 + add_f16_pair (ZERO olora swap!).
+                wob_k.forward(&tp.stage_own, &mut sc.y, n, st)?;
+                let y_b = n * cfg.dim * 2;
+                (tp.swap_bytes)(&sc.y, 0, &mut tp.stage_peer, 0, y_b, st)?;
+                if r == 0 {
+                    crate::dsv4_moe::add_f16_pair(&sc.y, &tp.stage_peer, &mut tp.stage_own, n * cfg.dim, st)?;
+                } else {
+                    crate::dsv4_moe::add_f16_pair(&tp.stage_peer, &sc.y, &mut tp.stage_own, n * cfg.dim, st)?;
+                }
+                sc.y.copy_from_at(0, &tp.stage_own, 0, y_b, st)?;
+                Ok(())
+            } else {
+                let olora_b = n * half_olora * 2;
+                (tp.swap_bytes)(&tp.stage_own, 0, &mut tp.stage_peer, 0, olora_b, st)?;
+                if r == 0 {
+                    crate::dsv4_moe::interleave_o_halves(&tp.stage_own, &tp.stage_peer, &mut sc.olora, n, half_olora, st)?;
+                } else {
+                    crate::dsv4_moe::interleave_o_halves(&tp.stage_peer, &tp.stage_own, &mut sc.olora, n, half_olora, st)?;
+                }
+                let half_d = cfg.dim / 2;
+                let wob_half = stage.wo_b.row_slice(r * half_d, half_d).ok_or(CudaError(1))?;
+                wob_half.forward(&sc.olora, &mut tp.stage_own, n, st)?;
+                let y_b = n * half_d * 2;
+                (tp.swap_bytes)(&tp.stage_own, 0, &mut tp.stage_peer, 0, y_b, st)?;
+                if r == 0 {
+                    crate::dsv4_moe::interleave_o_halves(&tp.stage_own, &tp.stage_peer, &mut sc.y, n, half_d, st)
+                } else {
+                    crate::dsv4_moe::interleave_o_halves(&tp.stage_peer, &tp.stage_own, &mut sc.y, n, half_d, st)
+                }
+            }
+        } else {
+            stage.wo_a.woa_grouped(&sc.o, &mut sc.olora, n, cfg.o_groups, cfg.o_lora, cfg.o_in_per_group(), st)?;
+            stage.wo_b.forward(&sc.olora, &mut sc.y, n, st)
+        }
     }
 
     /// `MoE.forward`: noaux_tc router, top-`k` routed experts, one shared expert.
@@ -1888,31 +2121,125 @@ impl DsparkGpu {
             }
         }
         // The shared expert is dense and unweighted. `act` carries its swiglu output ([rows, inter], and the routed
-        // gate_up overwrites it afterwards) and `y` its [rows, dim] result, which the routed sum is added to.
+        // gate_up overwrites it afterwards) and `y` its [rows, dim] result (or local K-split partial when `tp_shw2_khalf`
+        // is attached, folded directly into the single routed MoE partial swap -> 6 fewer RoCE barriers/round!).
+        let mut shared_folded = false;
         {
             let stage = &self.stages[idx];
             let sc = &mut self.scratch;
-            MtpDense::forward_pair(&stage.shared_w1, &mut sc.qr, &stage.shared_w3, &mut sc.act, &sc.xn, rows, st)?;
-            unsafe {
-                CudaError::check(ffi::gb_dsv4_swiglu_f16(
-                    sc.qr.ptr(),
-                    sc.act.ptr(),
-                    core::ptr::null(),
-                    sc.act.ptr(),
-                    i32_of(rows * cfg.inter_dim)?,
-                    i32_of(cfg.inter_dim)?,
-                    cfg.swiglu_limit,
-                    st.raw(),
-                ))?;
+            let split_sh = self
+                .tp
+                .as_ref()
+                .is_some_and(|t| cfg.inter_dim % 64 == 0 && cfg.dim % 64 == 0 && t.stage_own.bytes() >= rows * cfg.dim * 2);
+            if split_sh {
+                let tp = self.tp.as_mut().unwrap();
+                let r = tp.rank;
+                let half_inter = cfg.inter_dim / 2;
+                let w1_h = stage.shared_w1.row_slice(r * half_inter, half_inter).ok_or(CudaError(1))?;
+                let w3_h = stage.shared_w3.row_slice(r * half_inter, half_inter).ok_or(CudaError(1))?;
+                MtpDense::forward_pair(&w1_h, &mut sc.qr, &w3_h, &mut tp.stage_own, &sc.xn, rows, st)?;
+                unsafe {
+                    CudaError::check(ffi::gb_dsv4_swiglu_f16(
+                        sc.qr.ptr(),
+                        tp.stage_own.ptr(),
+                        core::ptr::null(),
+                        tp.stage_own.ptr(),
+                        i32_of(rows * half_inter)?,
+                        i32_of(half_inter)?,
+                        cfg.swiglu_limit,
+                        st.raw(),
+                    ))?;
+                }
+                if let Some(w2_k) = self.tp_shw2_khalf.get(idx) {
+                    // K-split shared_w2 into local partial `sc.y` [rows, dim] f16 -> folded into routed MoE swap!
+                    w2_k.forward(&tp.stage_own, &mut sc.y, rows, st)?;
+                    shared_folded = true;
+                } else {
+                    let act_b = rows * half_inter * 2;
+                    (tp.swap_bytes)(&tp.stage_own, 0, &mut tp.stage_peer, 0, act_b, st)?;
+                    if r == 0 {
+                        crate::dsv4_moe::interleave_o_halves(&tp.stage_own, &tp.stage_peer, &mut sc.act, rows, half_inter, st)?;
+                    } else {
+                        crate::dsv4_moe::interleave_o_halves(&tp.stage_peer, &tp.stage_own, &mut sc.act, rows, half_inter, st)?;
+                    }
+                    let half_d = cfg.dim / 2;
+                    let w2_h = stage.shared_w2.row_slice(r * half_d, half_d).ok_or(CudaError(1))?;
+                    w2_h.forward(&sc.act, &mut tp.stage_own, rows, st)?;
+                    let y_b = rows * half_d * 2;
+                    (tp.swap_bytes)(&tp.stage_own, 0, &mut tp.stage_peer, 0, y_b, st)?;
+                    if r == 0 {
+                        crate::dsv4_moe::interleave_o_halves(&tp.stage_own, &tp.stage_peer, &mut sc.y, rows, half_d, st)?;
+                    } else {
+                        crate::dsv4_moe::interleave_o_halves(&tp.stage_peer, &tp.stage_own, &mut sc.y, rows, half_d, st)?;
+                    }
+                }
+            } else {
+                MtpDense::forward_pair(&stage.shared_w1, &mut sc.qr, &stage.shared_w3, &mut sc.act, &sc.xn, rows, st)?;
+                unsafe {
+                    CudaError::check(ffi::gb_dsv4_swiglu_f16(
+                        sc.qr.ptr(),
+                        sc.act.ptr(),
+                        core::ptr::null(),
+                        sc.act.ptr(),
+                        i32_of(rows * cfg.inter_dim)?,
+                        i32_of(cfg.inter_dim)?,
+                        cfg.swiglu_limit,
+                        st.raw(),
+                    ))?;
+                }
+                stage.shared_w2.forward(&sc.act, &mut sc.y, rows, st)?;
             }
-            stage.shared_w2.forward(&sc.act, &mut sc.y, rows, st)?;
         }
         // --- routed experts
-        let Self { cfg, stages, scratch: sc, ws, ms, ms_descs, .. } = self;
+        let Self { cfg, stages, scratch: sc, ws, ms, ms_descs, tp, .. } = self;
         match &stages[idx].routed {
             RoutedExperts::Exl3(groups) => {
                 let m = ms.as_mut().ok_or(CudaError(1))?;
-                if let Some(desc) = ms_descs.get(idx).and_then(|d| d.as_ref()) {
+                if let (Some(tp), Some(desc)) = (tp.as_mut(), ms_descs.get(idx).and_then(|d| d.as_ref())) {
+                    let swap_bytes = &tp.swap_bytes;
+                    if shared_folded {
+                        crate::dsv4_moe::moe_experts_resident_tp_reduced_f16_sh16(
+                            m,
+                            desc,
+                            (tp.own_range.start, tp.own_range.end, 1),
+                            None,
+                            tp.rank,
+                            &mut tp.stage_own,
+                            &mut tp.stage_peer,
+                            |src, dst, bytes, stream| (swap_bytes)(src, 0, dst, 0, bytes, stream),
+                            rows,
+                            &sc.xn,
+                            &mut sc.y,
+                            &sc.picks,
+                            &sc.wts,
+                            &mut sc.moe32,
+                            cfg.swiglu_limit,
+                            st,
+                        )
+                    } else {
+                        crate::dsv4_moe::moe_experts_resident_tp_reduced_f16::<fn(&Stream) -> Result<(), CudaError>, _>(
+                            m,
+                            desc,
+                            (tp.own_range.start, tp.own_range.end, 1),
+                            None,
+                            tp.rank,
+                            None,
+                            None,
+                            &mut tp.stage_own,
+                            &mut tp.stage_peer,
+                            |src, dst, bytes, stream| (swap_bytes)(src, 0, dst, 0, bytes, stream),
+                            rows,
+                            false,
+                            &sc.xn,
+                            &mut sc.y,
+                            &sc.picks,
+                            &sc.wts,
+                            &mut sc.moe32,
+                            cfg.swiglu_limit,
+                            st,
+                        )
+                    }
+                } else if let Some(desc) = ms_descs.get(idx).and_then(|d| d.as_ref()) {
                     crate::dsv4_moe::moe_experts_resident(
                         m,
                         desc,
@@ -1930,6 +2257,54 @@ impl DsparkGpu {
                         m,
                         |e| Ok(MoeGroups::Resident(&groups[e])),
                         rows,
+                        &sc.xn,
+                        &mut sc.y,
+                        &sc.picks,
+                        &sc.wts,
+                        &mut sc.moe32,
+                        cfg.swiglu_limit,
+                        st,
+                    )
+                }
+            }
+            RoutedExperts::Exl3Sparse(_) => {
+                let m = ms.as_mut().ok_or(CudaError(1))?;
+                let tp = tp.as_mut().ok_or(CudaError(1))?;
+                let desc = ms_descs.get(idx).and_then(|d| d.as_ref()).ok_or(CudaError(1))?;
+                let swap_bytes = &tp.swap_bytes;
+                if shared_folded {
+                    crate::dsv4_moe::moe_experts_resident_tp_reduced_f16_sh16(
+                        m,
+                        desc,
+                        (tp.own_range.start, tp.own_range.end, 1),
+                        None,
+                        tp.rank,
+                        &mut tp.stage_own,
+                        &mut tp.stage_peer,
+                        |src, dst, bytes, stream| (swap_bytes)(src, 0, dst, 0, bytes, stream),
+                        rows,
+                        &sc.xn,
+                        &mut sc.y,
+                        &sc.picks,
+                        &sc.wts,
+                        &mut sc.moe32,
+                        cfg.swiglu_limit,
+                        st,
+                    )
+                } else {
+                    crate::dsv4_moe::moe_experts_resident_tp_reduced_f16::<fn(&Stream) -> Result<(), CudaError>, _>(
+                        m,
+                        desc,
+                        (tp.own_range.start, tp.own_range.end, 1),
+                        None,
+                        tp.rank,
+                        None,
+                        None,
+                        &mut tp.stage_own,
+                        &mut tp.stage_peer,
+                        |src, dst, bytes, stream| (swap_bytes)(src, 0, dst, 0, bytes, stream),
+                        rows,
+                        false,
                         &sc.xn,
                         &mut sc.y,
                         &sc.picks,
@@ -2027,10 +2402,12 @@ impl DsparkGpu {
         let cfg = self.cfg.clone();
         let (rows, d, vocab, rank) = (cfg.block_size, cfg.dim, cfg.vocab, cfg.markov_rank);
         let walk_rows = max_drafts.clamp(1, rows);
-        let Self { stages, scratch: sc, ms, ws, .. } = self;
+        let Self { stages, scratch: sc, ms, ws, tp, .. } = self;
         let last = &stages[cfg.n_stages - 1];
+        // the EXL3 and bf16 heads read fp16 rows normed from the fp32 collapse; the fp8 head reads bf16 rows
+        let head_f16 = last.lm_head_exl3.is_some() || last.lm_head_bf16.is_some();
         unsafe {
-            if last.lm_head_exl3.is_some() {
+            if head_f16 {
                 CudaError::check(ffi::gb_dsv4_hc_collapse_f32(
                     sc.h.ptr() as *const f32,
                     sc.pre_mix.ptr() as *const f32,
@@ -2052,13 +2429,29 @@ impl DsparkGpu {
                 CudaError::check(ffi::gb_dsv4_mtp_widen(sc.hc16.ptr(), sc.hc32.ptr() as *mut f32, i32_of(rows * d)?, st.raw()))?;
             }
         }
-        if last.lm_head_exl3.is_some() {
+        if head_f16 {
             crate::dsv4_attn::rmsnorm_f32_to_f16_dev(&sc.hc32, last.norm.as_ref().unwrap(), &mut sc.hc16, rows, d, cfg.eps, st)?;
         } else {
             rmsnorm_dev(&sc.hc16, last.norm.as_ref().unwrap(), rows, d, cfg.eps, st)?;
         }
+        let mut precand_ready = false;
+        let (embed_ref, _mhead_ref) = (last.markov_embed.as_ref(), last.markov_head.as_ref());
+        let fast_markov_eligible = capture_k.is_none()
+            && embed_ref.is_some_and(|e| e.bytes() == cfg.vocab * cfg.markov_rank * 2)
+            && cfg.markov_rank == 256
+            && cfg.vocab >= 4096
+            && sc.q.bytes() >= walk_rows * 1024 * 4
+            && sc.o.bytes() >= 1024 * 4
+            && crate::dsv4_moe::runtime_env("REXL3_DSV41_MTP_FULL_MARKOV").map(|v| v.trim() != "1").unwrap_or(true);
         if let Some(hw) = &last.lm_head_exl3 {
-            let need = crate::exl3_linear::linear_workspace_bytes(walk_rows, d, vocab, hw.k2.div_ceil(2) as usize);
+            let split_lm = tp
+                .as_ref()
+                .is_some_and(|t| hw.k2 % 2 == 0 && hw.n % 256 == 0 && t.lm_own_f16.bytes() >= walk_rows * (hw.n / 2) * 2);
+            let need = if split_lm {
+                hw.strip_workspace_bytes(hw.n / 128 / 2, walk_rows)
+            } else {
+                crate::exl3_linear::linear_workspace_bytes(walk_rows, d, vocab, hw.k2.div_ceil(2) as usize)
+            };
             let work = match ms.as_mut() {
                 Some(m) => m.ensure_workspace(need)?,
                 None => {
@@ -2070,7 +2463,86 @@ impl DsparkGpu {
                     ws
                 }
             };
-            hw.forward_any(&sc.hc16, &mut sc.logits, walk_rows, Dtype::F16, Dtype::F32, work, st)?;
+            if split_lm {
+                let tp = tp.as_mut().unwrap();
+                let half_strips = hw.n / 128 / 2;
+                let half_vocab = half_strips * 128;
+                let r = tp.rank;
+                hw.forward_strip(
+                    r * half_strips,
+                    (r + 1) * half_strips,
+                    &sc.hc16,
+                    &mut tp.lm_own_f16,
+                    walk_rows,
+                    Dtype::F16,
+                    Dtype::F16,
+                    work,
+                    st,
+                )?;
+                let pair_bytes = walk_rows * 512 * 8;
+                if fast_markov_eligible
+                    && half_vocab >= 512
+                    && tp.stage_own.bytes() >= pair_bytes
+                    && tp.stage_peer.bytes() >= pair_bytes
+                {
+                    // Swap ONLY 512 local top-(id, f32_logit) pairs/row (20 KiB vs 646 KiB = 31.6x smaller!) and
+                    // scatter 1,024 base logits/row directly into `sc.logits` + `sc.q` (skips interleave + topk!).
+                    unsafe {
+                        CudaError::check(ffi::gb_dsv4_mtp_topk_candidates_half_f16(
+                            tp.lm_own_f16.ptr(),
+                            tp.stage_own.ptr(),
+                            i32_of(walk_rows)?,
+                            i32_of(half_vocab)?,
+                            i32_of(r * half_vocab)?,
+                            st.raw(),
+                        ))?;
+                    }
+                    (tp.swap_bytes)(&tp.stage_own, 0, &mut tp.stage_peer, 0, pair_bytes, st)?;
+                    let (r0_p, r1_p) = if r == 0 {
+                        (tp.stage_own.ptr(), tp.stage_peer.ptr())
+                    } else {
+                        (tp.stage_peer.ptr(), tp.stage_own.ptr())
+                    };
+                    unsafe {
+                        CudaError::check(ffi::gb_dsv4_mtp_scatter_cand_logits(
+                            r0_p,
+                            r1_p,
+                            sc.q.ptr(),
+                            sc.logits.ptr(),
+                            i32_of(walk_rows)?,
+                            i32_of(vocab)?,
+                            st.raw(),
+                        ))?;
+                    }
+                    precand_ready = true;
+                } else {
+                    let half_bytes = walk_rows * half_vocab * 2;
+                    (tp.swap_bytes)(&tp.lm_own_f16, 0, &mut tp.lm_peer_f16, 0, half_bytes, st)?;
+                    if r == 0 {
+                        crate::dsv4_moe::interleave_f16_to_f32(
+                            &tp.lm_own_f16,
+                            &tp.lm_peer_f16,
+                            &mut sc.logits,
+                            walk_rows,
+                            half_vocab,
+                            st,
+                        )?;
+                    } else {
+                        crate::dsv4_moe::interleave_f16_to_f32(
+                            &tp.lm_peer_f16,
+                            &tp.lm_own_f16,
+                            &mut sc.logits,
+                            walk_rows,
+                            half_vocab,
+                            st,
+                        )?;
+                    }
+                }
+            } else {
+                hw.forward_any(&sc.hc16, &mut sc.logits, walk_rows, Dtype::F16, Dtype::F32, work, st)?;
+            }
+        } else if let Some(hw) = &last.lm_head_bf16 {
+            crate::bf16_linear::forward(&sc.hc16, hw, &mut sc.logits, walk_rows, d, vocab, true, st)?;
         } else {
             last.lm_head.as_ref().unwrap().logits(&sc.hc16, &mut sc.logits, walk_rows, st)?;
         }
@@ -2104,8 +2576,8 @@ impl DsparkGpu {
         {
             unsafe {
                 if let Some(s) = keyed {
-                    match params {
-                        Some(p) => CudaError::check(ffi::gb_dsv4_mtp_markov_walk_keyed_bf16_params(
+                    match (precand_ready, params) {
+                        (true, Some(p)) => CudaError::check(ffi::gb_dsv4_mtp_markov_walk_precand_keyed_bf16_params(
                             sc.logits.ptr(),
                             sc.ids.ptr() as *mut i32,
                             sc.conf.ptr() as *mut f32,
@@ -2119,7 +2591,40 @@ impl DsparkGpu {
                             p.ptr(),
                             st.raw(),
                         ))?,
-                        None => CudaError::check(ffi::gb_dsv4_mtp_markov_walk_keyed_bf16(
+                        (true, None) => CudaError::check(ffi::gb_dsv4_mtp_markov_walk_precand_keyed_bf16(
+                            sc.logits.ptr(),
+                            sc.ids.ptr() as *mut i32,
+                            sc.conf.ptr() as *mut f32,
+                            embed.ptr(),
+                            mhead.ptr(),
+                            sc.q.ptr(),
+                            sc.o.ptr(),
+                            i32_of(walk_rows)?,
+                            i32_of(mh_vocab)?,
+                            i32_of(mh_rank)?,
+                            i32_of(s.cand_k.clamp(1, 64))?,
+                            s.seed,
+                            s.temperature,
+                            s.top_p,
+                            s.min_p,
+                            s.base_pos,
+                            st.raw(),
+                        ))?,
+                        (false, Some(p)) => CudaError::check(ffi::gb_dsv4_mtp_markov_walk_keyed_bf16_params(
+                            sc.logits.ptr(),
+                            sc.ids.ptr() as *mut i32,
+                            sc.conf.ptr() as *mut f32,
+                            embed.ptr(),
+                            mhead.ptr(),
+                            sc.q.ptr(),
+                            sc.o.ptr(),
+                            i32_of(walk_rows)?,
+                            i32_of(mh_vocab)?,
+                            i32_of(mh_rank)?,
+                            p.ptr(),
+                            st.raw(),
+                        ))?,
+                        (false, None) => CudaError::check(ffi::gb_dsv4_mtp_markov_walk_keyed_bf16(
                             sc.logits.ptr(),
                             sc.ids.ptr() as *mut i32,
                             sc.conf.ptr() as *mut f32,
@@ -2139,6 +2644,19 @@ impl DsparkGpu {
                             st.raw(),
                         ))?,
                     }
+                } else if precand_ready {
+                    CudaError::check(ffi::gb_dsv4_mtp_markov_walk_precand_bf16(
+                        sc.logits.ptr(),
+                        sc.ids.ptr() as *mut i32,
+                        embed.ptr(),
+                        mhead.ptr(),
+                        sc.q.ptr(),
+                        sc.o.ptr(),
+                        i32_of(walk_rows)?,
+                        i32_of(mh_vocab)?,
+                        i32_of(mh_rank)?,
+                        st.raw(),
+                    ))?;
                 } else {
                     CudaError::check(ffi::gb_dsv4_mtp_markov_walk_fast_bf16(
                         sc.logits.ptr(),
@@ -2468,9 +2986,28 @@ impl DsparkGpu {
     /// plus the per-row routed-expert activation cost across 40 MoE layers with `fast_step_shuffled<2,4,6,8>()`.
     pub const VERIFY_CYCLE_MS: [f32; 8] = [46.0, 52.0, 54.0, 56.0, 61.5, 65.5, 69.5, 73.5];
 
+    /// Measured TP2 full-cycle step-time curve `T(R)` in milliseconds for `R = 1 + l` verify rows (`l = 0..=7`)
+    /// on 2-node GB10 (`verify(R) + draft`), tuned from Stage 6D/8D A/B measurements.
+    pub const VERIFY_CYCLE_MS_TP2: [f32; 8] = [38.5, 42.5, 46.5, 50.5, 54.5, 58.5, 62.5, 66.5];
+
+    /// Override the verify cycle table (e.g. [`Self::VERIFY_CYCLE_MS_TP2`] when tensor parallelism is enabled).
+    pub fn set_verify_cycle_ms(&mut self, cycle: [f32; 8]) {
+        self.verify_cycle_ms = cycle;
+        self.sched_cycle = None;
+    }
+
     /// Choose the speculative verify length `l in 1..=max_drafts` that maximizes expected throughput
     /// `(1 + sum_{j=1..l} prod_{i=1..j} c_i) / T(1 + l)` subject to `c_j >= min_conf` for `j > 1`.
     pub fn schedule_verify_len(conf: &[f32], min_conf: f32, max_drafts: usize) -> usize {
+        Self::schedule_verify_len_with(&Self::VERIFY_CYCLE_MS, conf, min_conf, max_drafts)
+    }
+
+    /// Like [`Self::schedule_verify_len`], using `self.verify_cycle_ms`.
+    pub fn schedule_verify_len_for(&self, conf: &[f32], min_conf: f32, max_drafts: usize) -> usize {
+        Self::schedule_verify_len_with(&self.verify_cycle_ms, conf, min_conf, max_drafts)
+    }
+
+    pub fn schedule_verify_len_with(cycle: &[f32; 8], conf: &[f32], min_conf: f32, max_drafts: usize) -> usize {
         let cap = conf.len().min(max_drafts);
         if cap == 0 {
             return 0;
@@ -2486,7 +3023,7 @@ impl DsparkGpu {
             }
             cum_prod *= c;
             expected_tokens += cum_prod;
-            let t_ms = Self::VERIFY_CYCLE_MS[l.min(Self::VERIFY_CYCLE_MS.len() - 1)];
+            let t_ms = cycle[l.min(cycle.len() - 1)];
             let rate = expected_tokens / t_ms;
             if l == 1 || rate >= best_rate {
                 best_rate = rate;
@@ -2504,7 +3041,7 @@ impl DsparkGpu {
     pub fn schedule_verify_len_launch(&mut self, min_conf: f32, max_drafts: usize, st: &Stream) -> Result<(), CudaError> {
         let first = self.sched_cycle.is_none() || self.sched_out.is_none();
         if self.sched_cycle.is_none() {
-            self.sched_cycle = Some(DevBuf::from_slice(&Self::VERIFY_CYCLE_MS)?);
+            self.sched_cycle = Some(DevBuf::from_slice(&self.verify_cycle_ms)?);
         }
         if self.sched_out.is_none() {
             self.sched_out = Some(DevBuf::zeroed(4)?);

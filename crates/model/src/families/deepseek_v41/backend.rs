@@ -8,7 +8,7 @@
 //! A prompt is fed in chunks of [`Dsv41Backend::chunk`] rows (up to the model's chunk capacity), one chunk per `prefill_slice` so the engine
 //! can run a decode round for the other sequences in between. Every chunk commits as it goes, and the model's arithmetic is row-invariant, so
 //! the bits of a prompt row do not depend on how the prompt was cut.
-use super::model::{Dsv41Model, Head, DEFAULT_PREFIX_SNAPSHOTS};
+use super::model::{Dsv41Model, Head, DEFAULT_PREFIX_SNAPSHOTS, MAX_DEFAULT_PREFIX_SNAPSHOTS};
 use super::tp_runtime::Dsv41Runtime;
 use crate::error::ModelError;
 use crate::forward::Candidates;
@@ -23,10 +23,8 @@ use std::collections::BTreeMap;
 /// The prefix cache path id for DeepSeek-V4.1-Flash.
 pub const PATH_ID: u32 = 1;
 
-/// The flat per-slot reservation a runtime that cannot price its own cache keeps (`8 MiB`, the figure this replaced). A
-/// DeepSeek-V4.1 runtime prices its snapshots instead ([`super::plan::estimated_snapshot_bytes`], through
-/// [`Dsv41Runtime::snapshot_bytes_per_slot`]): the same slot costs 4.4 MiB at a 4K prefix in the q4 format a boot runs and
-/// 12.5 MiB at fp16, so a flat number is 1.8x high for one and 0.6x of the other.
+/// The flat per-slot reservation a runtime that cannot price its own cache keeps (`8 MiB`). A DeepSeek-V4.1 runtime prices its
+/// snapshots instead ([`super::plan::snapshot_fixed_bytes`], through [`Dsv41Runtime::snapshot_bytes_per_slot`]).
 pub const ESTIMATED_SNAPSHOT_BYTES: u64 = 8 << 20;
 
 /// Compute the prefix cache namespace hash for this pack, KV format, and MTP configuration.
@@ -36,14 +34,95 @@ pub fn prefix_namespace(target_fingerprint: &str, kv_fmt: &str, mtp: bool) -> u6
     text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
 }
 
-/// Slots of the host-RAM snapshot pool. REXL3 field patch P2: `REXL3_DSV41_PREFIX_SNAPSHOTS` sizes it (default
-/// [`DEFAULT_PREFIX_SNAPSHOTS`]). Every rank of a group reads its own, says it in the Hello (`Dsv41Facts::cache_slots`),
-/// and is then sized to rank 0's count.
-pub fn prefix_snapshot_slots() -> usize {
+/// `REXL3_DSV41_PREFIX_SNAPSHOTS`: the snapshot slots the operator asked for.
+fn asked_snapshot_slots() -> Option<usize> {
     gb_cuda::dsv4_moe::runtime_env("REXL3_DSV41_PREFIX_SNAPSHOTS")
         .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|&n| n >= 1)
-        .unwrap_or(DEFAULT_PREFIX_SNAPSHOTS)
+}
+
+/// Slots of the host-RAM snapshot pool before a measurement can add any: `REXL3_DSV41_PREFIX_SNAPSHOTS`, or
+/// [`DEFAULT_PREFIX_SNAPSHOTS`]. Every rank of a group reads its own, says it in the Hello (`Dsv41Facts::cache_slots`), and is then
+/// sized to rank 0's count.
+pub fn prefix_snapshot_slots() -> usize {
+    asked_snapshot_slots().unwrap_or(DEFAULT_PREFIX_SNAPSHOTS)
+}
+
+/// Host memory a full prefix cache leaves available on a node that measures its own: the default size grows only into what is above it.
+pub const PREFIX_CACHE_KEEP_FREE_BYTES: u64 = 2 << 30;
+
+/// The prefix cache's size in bytes, cut into snapshot slots (`fixed_bytes` each) and shared pages (`page_bytes` each).
+///
+/// By default it holds one full window and an eighth of one a sequence slot (`WindowRule`), so any prompt the server accepts can be kept.
+/// `spare` bytes beyond that go half to more slots, up to [`MAX_DEFAULT_PREFIX_SNAPSHOTS`], and the rest to pages. `explicit` bytes
+/// are spent as given, at most a quarter on slots. `REXL3_DSV41_PREFIX_SNAPSHOTS` fixes the slots in every case. A slot can use one
+/// window of pages at most. A runtime without pages (`page_bytes` 0) is bounded by slots alone.
+pub fn prefix_budget(
+    explicit: Option<u64>,
+    spare: Option<u64>,
+    fixed_bytes: u64,
+    page_bytes: u64,
+    max_context: usize,
+    seq_slots: usize,
+) -> CacheBudget {
+    budget_for(
+        asked_snapshot_slots(),
+        explicit,
+        spare,
+        fixed_bytes,
+        page_bytes,
+        max_context,
+        seq_slots,
+        MAX_DEFAULT_PREFIX_SNAPSHOTS,
+    )
+}
+
+/// The disk pool's size, when there is one ([`super::snap_disk::DISK_ENV`]): `bytes` spent as [`prefix_budget`] spends an explicit
+/// size, on up to [`super::snap_disk::MAX_DISK_SNAPSHOTS`] slots, a slot's state rounded up to pages as the file keeps it.
+fn disk_budget(
+    asked: Option<usize>,
+    bytes: u64,
+    fixed_bytes: u64,
+    page_bytes: u64,
+    max_context: usize,
+    seq_slots: usize,
+) -> CacheBudget {
+    let fixed = fixed_bytes.next_multiple_of(page_bytes.max(1));
+    budget_for(asked, Some(bytes), None, fixed, page_bytes, max_context, seq_slots, super::snap_disk::MAX_DISK_SNAPSHOTS)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn budget_for(
+    asked: Option<usize>,
+    explicit: Option<u64>,
+    spare: Option<u64>,
+    fixed_bytes: u64,
+    page_bytes: u64,
+    max_context: usize,
+    seq_slots: usize,
+    most: usize,
+) -> CacheBudget {
+    let rule = gb_sched::prefix::WindowRule { window_tokens: max_context as u64, live_slots: seq_slots };
+    let (fixed, most) = (fixed_bytes.max(1), most as u64);
+    let (mut slots, mut pages) = (asked.unwrap_or(DEFAULT_PREFIX_SNAPSHOTS) as u64, rule.target_pages());
+    if page_bytes > 0 {
+        if let Some(bytes) = explicit {
+            slots = asked.map_or((bytes / 4 / fixed).clamp(1, most), |n| n as u64);
+            pages = (bytes.saturating_sub(slots * fixed) / page_bytes).max(1);
+        } else if let Some(spare) = spare {
+            let mut extra = spare.saturating_sub(slots * fixed + pages * page_bytes);
+            if asked.is_none() {
+                let more = (extra / 2 / fixed).min(most.saturating_sub(slots));
+                slots += more;
+                extra -= more * fixed;
+            }
+            pages += extra / page_bytes;
+        }
+    } else {
+        pages = u64::MAX;
+    }
+    pages = pages.min(slots * (max_context as u64).div_ceil(gb_sched::prefix::BLOCK_TOKENS as u64));
+    CacheBudget { snapshot_slots: slots as usize, page_blocks: pages as usize, snapshot_bytes: fixed_bytes, page_bytes }
 }
 
 /// The backend over the model surface a single rank or a group leader shares ([`Dsv41Runtime`]): the plain
@@ -213,27 +292,38 @@ impl<R: Dsv41Runtime> Dsv41Backend<R> {
 
     pub fn with_prefix_cache(mut self, namespace: u64, budget: CacheBudget) -> Self {
         if budget.enabled() {
-            self.m.enable_prefix_cache(budget.snapshot_slots);
+            self.m.enable_prefix_cache(budget.snapshot_slots, budget.page_blocks);
             self.prefix = Some(PrefixCaps { namespace, budget });
         } else {
-            self.m.enable_prefix_cache(0);
+            self.m.enable_prefix_cache(0, 0);
             self.prefix = None;
         }
         self
     }
 
     pub fn with_default_prefix_cache(self, namespace: u64) -> Self {
-        let snaps = prefix_snapshot_slots();
-        // the slot's own host bytes at the cache's format ([`super::plan::estimated_snapshot_bytes`]), not a flat fp16-era
-        // 8 MiB: the pool is sized in snapshot slots, and a q4 snapshot is 2.8x smaller than an fp16 one
-        let snapshot_bytes = self.m.snapshot_bytes_per_slot();
-        eprintln!("rexl3 event=dsv41_prefix_snapshots slots={snaps} snapshot_bytes={snapshot_bytes} (field patch P2)");
-        let budget = CacheBudget {
-            snapshot_slots: snaps,
-            page_blocks: self.m.max_context().div_ceil(crate::kvtables::BLOCK_TOKENS) * snaps,
-            snapshot_bytes,
-            page_bytes: 0,
+        self.with_sized_prefix_cache(namespace, None, None, 1)
+    }
+
+    /// The cache at the size [`prefix_budget`] gives it: `explicit` bytes when the operator named them (`--prefix-cache <MiB>`), and
+    /// otherwise the default, grown into `spare` host bytes where a rank may measure them (a single node; a group's ranks take the same size).
+    pub fn with_sized_prefix_cache(self, namespace: u64, explicit: Option<u64>, spare: Option<u64>, seq_slots: usize) -> Self {
+        let (fixed, page, window) = (self.m.snapshot_bytes_per_slot(), self.m.prefix_page_bytes(), self.m.max_context());
+        let disk = super::snap_disk::asked_bytes().filter(|_| page > 0);
+        let budget = match disk {
+            Some(bytes) => disk_budget(asked_snapshot_slots(), bytes, fixed, page, window, seq_slots),
+            None => prefix_budget(explicit, spare, fixed, page, window, seq_slots),
         };
+        eprintln!(
+            "rexl3 event=dsv41_prefix_snapshots slots={} snapshot_bytes={} pages={} page_bytes={} budget_gib={:.3} reach_tokens={} on={}",
+            budget.snapshot_slots,
+            budget.snapshot_bytes,
+            budget.page_blocks,
+            budget.page_bytes,
+            budget.bytes() as f64 / (1u64 << 30) as f64,
+            budget.reach_tokens(),
+            if disk.is_some() { "disk" } else { "memory" }
+        );
         self.with_prefix_cache(namespace, budget)
     }
 
@@ -431,10 +521,19 @@ impl<R: Dsv41Runtime> Dsv41Backend<R> {
             }
             let mut cur = done;
             let mut last_cand = None;
-            for &seg_end in &waypoints {
+            // A cut needs no upper layers of its own: the prefill that goes on from it, live or restored, runs them over the tail rows the
+            // snapshot keeps (`CedTailSnap`), as it does after any other chunk. An image's rows go on without that tail, so a server that
+            // takes images still runs them at the cut. The leader decides for the group.
+            let upper_at_cut = !super::model::ced_replay_enabled() || self.m.span_embeddings_tuple().is_some();
+            for (w, &seg_end) in waypoints.iter().enumerate() {
                 let is_cut = active_cuts.contains(&seg_end);
+                if images.is_empty() && engram_ahead() {
+                    // what the next prefill call takes: this slice's next piece, else the next slice
+                    let next = waypoints.get(w + 1).copied().unwrap_or_else(|| self.compute_slice_end(seg_end, n, cuts));
+                    self.m.hint_next_chunk(slot, &prompt[seg_end..next.max(seg_end)])?;
+                }
                 let want = (seg_end == n).then_some(candidates);
-                let need_window = is_cut;
+                let need_window = is_cut && upper_at_cut;
                 let splices = self.image_splices(prompt, images, cur, seg_end)?;
                 last_cand = if splices.is_empty() {
                     self.m.prefill_chunk_ex(slot, cur, &prompt[cur..seg_end], want, need_window)?
@@ -447,7 +546,10 @@ impl<R: Dsv41Runtime> Dsv41Backend<R> {
                         match self.m.prefix_snapshot(slot, snap, seg_end) {
                             Ok(()) => {
                                 taken.clear();
-                                captured.push(Captured { len: seg_end, handle: PrefixHandle { snap, pages: Vec::new() } });
+                                captured.push(Captured {
+                                    len: seg_end,
+                                    handle: PrefixHandle { snap, pages: self.m.prefix_pages(snap) },
+                                });
                             }
                             Err(_) => {
                                 taken.clear();
@@ -475,6 +577,12 @@ impl<R: Dsv41Runtime> Dsv41Backend<R> {
             }
         }
     }
+}
+
+/// Whether a prefill reads the next chunk's engram rows while it computes the current one (`REXL3_DSV41_ENGRAM_AHEAD=0`: no).
+fn engram_ahead() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("REXL3_DSV41_ENGRAM_AHEAD").map_or(true, |v| v.trim() != "0"))
 }
 
 impl<R: Dsv41Runtime> Backend for Dsv41Backend<R> {
@@ -525,7 +633,8 @@ impl<R: Dsv41Runtime> Backend for Dsv41Backend<R> {
         self.m.graph_telemetry()
     }
     fn prefix_free_pages(&self) -> gb_engine::FreePages {
-        gb_engine::FreePages::NotReported("no page count yet; PR-B1a turns it on")
+        let count = if self.prefix.is_some() { self.m.prefix_free_pages() } else { None };
+        gb_engine::FreePages::from_count(count, "this runtime's snapshots keep no pages")
     }
     fn quiesce(&mut self) -> Result<(), String> {
         gb_cuda::rt::device_sync().map_err(|e| e.to_string())
@@ -666,7 +775,10 @@ impl<R: Dsv41Runtime> Backend for Dsv41Backend<R> {
                         match self.m.prefix_snapshot(slot, snap, seg_end) {
                             Ok(()) => {
                                 taken.clear();
-                                captured.push(Captured { len: seg_end, handle: PrefixHandle { snap, pages: Vec::new() } });
+                                captured.push(Captured {
+                                    len: seg_end,
+                                    handle: PrefixHandle { snap, pages: self.m.prefix_pages(snap) },
+                                });
                             }
                             Err(_) => {
                                 taken.clear();
@@ -725,6 +837,9 @@ impl<R: Dsv41Runtime> Backend for Dsv41Backend<R> {
             let mut last = None;
             while at < n {
                 let end = (at + chunk).min(n);
+                if engram_ahead() {
+                    self.m.hint_next_chunk(slot, &tokens[end..(end + chunk).min(n)])?;
+                }
                 let want = (end == n).then_some(candidates);
                 last = self.m.prefill_chunk(slot, pos, &tokens[at..end], want)?;
                 pos += end - at;
@@ -1279,6 +1394,43 @@ mod degraded_tree_tests {
             caps.budget.page_blocks,
             be.m.max_context().div_ceil(crate::kvtables::BLOCK_TOKENS) * caps.budget.snapshot_slots
         );
+    }
+
+    const GIB: u64 = 1 << 30;
+    /// The V4.1 pack at q4: 27 MB of fixed state a slot (rounded here) and 280 KiB a page.
+    const FIXED: u64 = 27 << 20;
+    const PAGE: u64 = 286_720;
+
+    /// **The default holds any prompt the server accepts, and grows only into memory measured to spare.**
+    #[test]
+    fn the_prefix_budget_is_bounded_in_bytes_and_always_reaches_the_window() {
+        let at =
+            |asked, explicit, spare| budget_for(asked, explicit, spare, FIXED, PAGE, 262_144, 1, MAX_DEFAULT_PREFIX_SNAPSHOTS);
+        // what a group's ranks all take: no measurement in it
+        let base = at(None, None, None);
+        assert_eq!((base.snapshot_slots, base.page_blocks), (DEFAULT_PREFIX_SNAPSHOTS, 1_024 + 128));
+        assert!(base.bytes() < GIB * 6 / 10, "{}", base.bytes());
+        assert!(base.reach_tokens() >= 262_144);
+        // nothing to spare: still the base (a capture that does not fit is skipped when it is taken)
+        assert_eq!(at(None, None, Some(0)), base);
+        let grown = at(None, None, Some(GIB * 12 / 10));
+        assert!(grown.snapshot_slots > base.snapshot_slots && grown.page_blocks > 2 * 1_024, "{grown:?}");
+        assert!(grown.bytes() <= GIB * 12 / 10);
+        // plenty: the slots stop at their most, the pages at one window a slot
+        let most = at(None, None, Some(100 * GIB));
+        assert_eq!((most.snapshot_slots, most.page_blocks), (MAX_DEFAULT_PREFIX_SNAPSHOTS, 32 * 1_024));
+        // the environment fixes the slots, and one slot never needs more than one window
+        assert_eq!(at(Some(1), None, Some(GIB)).snapshot_slots, 1);
+        assert_eq!(at(Some(1), None, Some(GIB)).page_blocks, 1_024);
+        // an explicit size is spent, not exceeded
+        let one = at(None, Some(GIB), Some(0));
+        assert!(one.bytes() <= GIB && one.bytes() > GIB - PAGE, "{one:?}");
+        // a disk pool spends its size the same way, on more slots, each rounded up to whole pages of the file
+        let disk = disk_budget(None, 32 * GIB, FIXED, PAGE, 1_048_576, 1);
+        assert_eq!(disk.snapshot_slots, super::super::snap_disk::MAX_DISK_SNAPSHOTS);
+        assert_eq!(disk.snapshot_bytes % PAGE, 0);
+        assert!(disk.bytes() <= 32 * GIB && disk.bytes() > 32 * GIB - PAGE, "{disk:?}");
+        assert!(disk.reach_tokens() > 16 * 1_048_576, "{disk:?}");
     }
 
     /// A tree on `slot`: row 0 the root, rows 1-2 one branch, rows 3-4 a second branch off the root (two leaves).

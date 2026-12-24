@@ -37,6 +37,8 @@
 // product with an explicit `fmaf`. `--fmad=false` keeps the swiglu's `a * b` and the silu's division as two
 // roundings, so the host mirror in `src/dsv4_moe.rs` (`moe_scatter_host`) is exact and the test can compare bits.
 // `out[r][d]` is read once and written once by the same thread: the in-place f16 output is not a hazard.
+#include <cstdlib>
+#include <cuda_fp8.h>
 #include <type_traits>
 
 #include "common.cuh"
@@ -271,6 +273,13 @@ __device__ __forceinline__ void load4h(const __half* p, float (&v)[4]) {
     v[0] = a.x; v[1] = a.y; v[2] = b.x; v[3] = b.y;
 }
 
+__device__ __forceinline__ void load4h_smem(const __half* p, float (&v)[4]) {
+    const uint2 u = *reinterpret_cast<const uint2*>(p);
+    const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&u.x));
+    const float2 b = __half22float2(*reinterpret_cast<const __half2*>(&u.y));
+    v[0] = a.x; v[1] = a.y; v[2] = b.x; v[3] = b.y;
+}
+
 __device__ __forceinline__ void store4h(__half* p, const float (&v)[4]) {
     __half2 a = __floats2half2_rn(v[0], v[1]), b = __floats2half2_rn(v[2], v[3]);
     uint2 u;
@@ -432,11 +441,37 @@ __device__ __forceinline__ void fast_step_lane_words(const uint32_t (&raw)[fast_
     }
 }
 
+struct GbOwnMask {
+    uint64_t w[6];
+    int use_mask;
+};
+
+static inline GbOwnMask make_own_mask(const uint64_t* p) {
+    GbOwnMask m = {{0, 0, 0, 0, 0, 0}, 0};
+    if (p != nullptr) {
+        for (int i = 0; i < 6; ++i) m.w[i] = p[i];
+        m.use_mask = 1;
+    }
+    return m;
+}
+
+__device__ __forceinline__ bool expert_owned(int e, int e_lo, int e_hi, int e_stride) {
+    return (e_stride <= 1) ? (e >= e_lo && e < e_hi) : (e >= 0 && e < e_hi && (e % e_stride) == e_lo);
+}
+
+__device__ __forceinline__ bool expert_owned_m(int e, int e_lo, int e_hi, int e_stride, GbOwnMask m) {
+    if (m.use_mask) {
+        return (e >= 0 && e < 384) && (((m.w[e >> 6] >> (e & 63)) & 1ull) != 0);
+    }
+    return expert_owned(e, e_lo, e_hi, e_stride);
+}
+
 __global__ void group_fast_k(const int* __restrict__ picks, const u16* __restrict__ wts,
                              int* __restrict__ counts, int* __restrict__ offsets,
                              int* __restrict__ perm, int* __restrict__ pinv, u16* __restrict__ wpack,
                              int* __restrict__ active_e, int* __restrict__ n_active, int* __restrict__ slot_e,
-                             int slots, int n_exp, int step_r, int e_lo = 0, int e_hi = -1) {
+                             int slots, int n_exp, int step_r, int e_lo = 0, int e_hi = -1, int e_stride = 1,
+                             GbOwnMask own_mask = {{0, 0, 0, 0, 0, 0}, 0}) {
     gbp_pdl::pdl_wait();     // picks is the router's output
     gbp_pdl::pdl_trigger();
     extern __shared__ int sh[];
@@ -469,7 +504,7 @@ __global__ void group_fast_k(const int* __restrict__ picks, const u16* __restric
                     sh[e] = off;
                 }
                 acc += __shfl_sync(0xffffffffu, scan_c, 31);
-                const bool owned = (e >= e_lo && e < e_hi);
+                const bool owned = (e < n_exp) && expert_owned_m(e, e_lo, e_hi, e_stride, own_mask);
                 const uint32_t act_mask = __ballot_sync(0xffffffffu, c > 0 && owned);
                 if (act_mask) {
                     if (__all_sync(0xffffffffu, !owned || c <= step_r)) {
@@ -518,7 +553,8 @@ __global__ void group_fast_k(const int* __restrict__ picks, const u16* __restric
         for (int target_mt = (step_r >> 4); target_mt >= 1; --target_mt) {
             const int lo_r = (target_mt == 1) ? 9 : ((target_mt - 1) * 16 + 1);
             const int hi_r = target_mt * 16;
-            for (int e = e_lo; e < e_hi; ++e) {
+            for (int e = 0; e < n_exp; ++e) {
+                if (!expert_owned_m(e, e_lo, e_hi, e_stride, own_mask)) continue;
                 const int c = counts[e];
                 if (c <= 8) continue;
                 for (int m0 = 0; m0 < c; m0 += step_r) {
@@ -529,7 +565,8 @@ __global__ void group_fast_k(const int* __restrict__ picks, const u16* __restric
                 }
             }
         }
-        for (int e = e_lo; e < e_hi; ++e) {
+        for (int e = 0; e < n_exp; ++e) {
+            if (!expert_owned_m(e, e_lo, e_hi, e_stride, own_mask)) continue;
             const int c = counts[e];
             for (int m0 = 0; m0 < c; m0 += step_r) {
                 const int rem = min(c - m0, step_r);
@@ -603,7 +640,7 @@ __global__ void __launch_bounds__(1024) group_chunk_hist_k(const int* __restrict
 __global__ void __launch_bounds__(1024) group_prefix_k(int* __restrict__ scratch, int* __restrict__ counts,
                                                       int* __restrict__ offsets, int* __restrict__ active_e,
                                                       int* __restrict__ n_active, int n_exp, int step_r, int e_lo,
-                                                      int e_hi, int nchunks) {
+                                                      int e_hi, int e_stride, int nchunks, GbOwnMask own_mask) {
     extern __shared__ int sh[];
     int* cnt = sh;               // n_exp: per-expert counts
     int* band = sh + n_exp;      // NB * n_exp: per-band entry counts
@@ -644,7 +681,7 @@ __global__ void __launch_bounds__(1024) group_prefix_k(int* __restrict__ scratch
     __syncthreads();
     for (int e = t; e < n_exp; e += nt) {  // entries per band: exactly the predicate of the serial enumeration
         const int c = cnt[e];
-        const bool owned = (e >= e_lo && e < e_hi);
+        const bool owned = expert_owned_m(e, e_lo, e_hi, e_stride, own_mask);
         int n_e = 0;
         for (int b = 0; b < NB; ++b) {
             int n = 0;
@@ -685,7 +722,7 @@ __global__ void __launch_bounds__(1024) group_prefix_k(int* __restrict__ scratch
     }
     __syncthreads();
     for (int e = t; e < n_exp; e += nt) {
-        if (e < e_lo || e >= e_hi) continue;
+        if (!expert_owned_m(e, e_lo, e_hi, e_stride, own_mask)) continue;
         const int c = cnt[e];
         int pos = tot[e];
         for (int b = 0; b < NB; ++b) {
@@ -751,7 +788,7 @@ __global__ void __launch_bounds__(1024) group_place_k(const int* __restrict__ pi
 // Launcher: the single block for decode, the three-step parallel shape for prefill.
 static void group_fast_launch(const int* picks, const u16* wts, int* counts, int* offsets, int* perm, int* pinv,
                               u16* wpack, int* active_e, int* n_active, int* slot_e, int slots, int n_exp,
-                              int step_r, int e_lo, int e_hi, cudaStream_t st) {
+                              int step_r, int e_lo, int e_hi, int e_stride, GbOwnMask own_mask, cudaStream_t st) {
     int threads = 32;
     while (threads < slots && threads < 1024) threads <<= 1;
     if (e_hi < 0) e_hi = n_exp;  // group_fast_k's default, resolved once for both paths
@@ -770,7 +807,7 @@ static void group_fast_launch(const int* picks, const u16* wts, int* counts, int
         gbp_pdl::launch_pdl(pdl_dsv4(), group_chunk_hist_k, dim3((unsigned)nchunks), dim3(threads), sh1, st, picks,
                             g_group_chunk, slots, n_exp, chunk);
         group_prefix_k<<<1, dim3(threads), sh2, st>>>(g_group_chunk, counts, offsets, active_e, n_active, n_exp, step_r,
-                                                     e_lo, e_hi, nchunks);
+                                                     e_lo, e_hi, e_stride, nchunks, own_mask);
         group_place_k<<<dim3((unsigned)nchunks), dim3(threads), sh3, st>>>(picks, wts, g_group_chunk, offsets, perm,
                                                                             pinv, wpack, slot_e, slots, n_exp, chunk,
                                                                             nchunks);
@@ -778,7 +815,7 @@ static void group_fast_launch(const int* picks, const u16* wts, int* counts, int
     }
     const size_t shbytes = (size_t)n_exp * sizeof(int);
     gbp_pdl::launch_pdl(pdl_dsv4(), group_fast_k, dim3(1), dim3(threads), shbytes, st, picks, wts, counts, offsets,
-                        perm, pinv, wpack, active_e, n_active, slot_e, slots, n_exp, step_r, e_lo, e_hi);
+                        perm, pinv, wpack, active_e, n_active, slot_e, slots, n_exp, step_r, e_lo, e_hi, e_stride, own_mask);
 }
 
 __global__ void __launch_bounds__(128) gather_rot_in_w13_k(const __half* __restrict__ hidden_in,
@@ -790,7 +827,9 @@ __global__ void __launch_bounds__(128) gather_rot_in_w13_k(const __half* __restr
                                                            int topk,
                                                            int H,
                                                            int e_lo = 0,
-                                                           int e_hi = 0x7fffffff) {
+                                                           int e_hi = 0x7fffffff,
+                                                           int e_stride = 1,
+                                                           GbOwnMask own_mask = {{0, 0, 0, 0, 0, 0}, 0}) {
     gbp_pdl::pdl_wait();     // perm, slot_e and the descriptors are the predecessors' outputs
     gbp_pdl::pdl_trigger();
     const int p = blockIdx.x;
@@ -798,7 +837,7 @@ __global__ void __launch_bounds__(128) gather_rot_in_w13_k(const __half* __restr
     if (blk * 128 >= H) return;
     const int s = perm[p];
     const int e = slot_e[p];
-    if (s < 0 || e < e_lo || e >= e_hi) return;
+    if (s < 0 || !expert_owned_m(e, e_lo, e_hi, e_stride, own_mask)) return;
     const int row = s / topk;
     const int k = blk * 128 + 4 * lane;
     const Dsv4ExpertDesc d = desc[e];
@@ -937,8 +976,9 @@ __device__ __forceinline__ void gemv_packed_cta(const __half* __restrict__ X,
                 }
                 *reinterpret_cast<float4*>(Z_base + (size_t)r * N + c) = s;
             }
-        } else {
+        } else if constexpr (OUT_MODE == 1 || OUT_MODE == 3) {
             const int c = 4 * lane;
+            const int out_stride = (OUT_MODE == 3) ? 128 : N;
             float sv[4];
             load4h(svh_nb + c, sv);
             for (int r = warp; r < rn; r += WK) {
@@ -952,6 +992,38 @@ __device__ __forceinline__ void gemv_packed_cta(const __half* __restrict__ X,
                 fwht128(v, lane);
 #pragma unroll
                 for (int j = 0; j < 4; ++j) v[j] = v[j] * HAD_SCALE * sv[j];
+                store4h(Y_base + (size_t)r * out_stride + c, v);
+            }
+        } else {
+            const int c = 4 * lane;
+            float sv[4], sd4[4];
+            load4h(svh_nb + c, sv);
+            load4h(suh2_nb + c, sd4);
+            for (int r = warp; r < rn; r += WK) {
+                float4 s = *reinterpret_cast<const float4*>(red + r * 128 + c);
+#pragma unroll
+                for (int w = 1; w < WK; ++w) {
+                    const float4 q = *reinterpret_cast<const float4*>(red + (w * MAX_R + r) * 128 + c);
+                    s.x += q.x; s.y += q.y; s.z += q.z; s.w += q.w;
+                }
+                float uv[4] = {s.x, s.y, s.z, s.w};
+                fwht128(uv, lane);
+                float gv[4], v[4];
+                load4h_smem(G_base + (size_t)r * 128 + c, gv);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float g_val = gv[j];
+                    float u_val = __half2float(__float2half(uv[j] * HAD_SCALE * sv[j]));
+                    if (limit > 0.f) {
+                        u_val = fminf(fmaxf(u_val, -limit), limit);
+                        g_val = fminf(g_val, limit);
+                    }
+                    const float act_val = __half2float(__float2half((g_val / (1.0f + expf(-g_val))) * u_val));
+                    v[j] = act_val * sd4[j];
+                }
+                fwht128(v, lane);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) v[j] *= HAD_SCALE;
                 store4h(Y_base + (size_t)r * N + c, v);
             }
         }
@@ -1072,7 +1144,7 @@ __device__ __forceinline__ void gemv_packed_cta(const __half* __restrict__ X,
                     float uv[4] = {s.x, s.y, s.z, s.w};
                     fwht128(uv, lane);
                     float gv[4], v[4];
-                    load4h(G_base + (size_t)(m0 + r) * 128 + c, gv);
+                    load4h_smem(G_base + (size_t)(m0 + r) * 128 + c, gv);
 #pragma unroll
                     for (int j = 0; j < 4; ++j) {
                         float g_val = gv[j];
@@ -1180,12 +1252,14 @@ __global__ void __launch_bounds__(128) rot_out_swiglu_rot_in_w2_k(const float* _
                                                                   int SK,
                                                                   float limit,
                                                                   int e_lo = 0,
-                                                                  int e_hi = 0x7fffffff) {
+                                                                  int e_hi = 0x7fffffff,
+                                                                  int e_stride = 1,
+                                                                  GbOwnMask own_mask = {{0, 0, 0, 0, 0, 0}, 0}) {
     const int p = blockIdx.x;
     const int blk = blockIdx.y * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (blk * 128 >= I) return;
     const int e = slot_e[p];
-    if (e < e_lo || e >= e_hi) return;
+    if (!expert_owned_m(e, e_lo, e_hi, e_stride, own_mask)) return;
     const Dsv4ExpertDesc d = desc[e];
     const int col = blk * 128 + 4 * lane;
 
@@ -1233,12 +1307,14 @@ __global__ void __launch_bounds__(128) swiglu_rot_in_w2_half_k(const __half* __r
                                                                int I,
                                                                float limit,
                                                                int e_lo = 0,
-                                                               int e_hi = 0x7fffffff) {
+                                                               int e_hi = 0x7fffffff,
+                                                               int e_stride = 1,
+                                                               GbOwnMask own_mask = {{0, 0, 0, 0, 0, 0}, 0}) {
     const int p = blockIdx.x;
     const int blk = blockIdx.y * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (blk * 128 >= I) return;
     const int e = slot_e[p];
-    if (e < e_lo || e >= e_hi) return;
+    if (!expert_owned_m(e, e_lo, e_hi, e_stride, own_mask)) return;
     const Dsv4ExpertDesc d = desc[e];
     const int col = blk * 128 + 4 * lane;
 
@@ -1890,6 +1966,627 @@ __global__ void interleave_o_halves_k(const uint4* __restrict__ left,
     dst[(size_t)r * (2 * half_u4) + half_u4 + i] = right[(size_t)r * half_u4 + i];
 }
 
+// Sum `sk_local` consecutive `[count]` f32 split-K slabs into one `[count]` f32 vector in exact split order.
+__global__ void reduce_sk_f32_k(const float* __restrict__ partials,
+                                float* __restrict__ out,
+                                int sk_local,
+                                size_t count) {
+    const size_t i = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (i + 3 < count) {
+        float4 acc = *reinterpret_cast<const float4*>(partials + i);
+        for (int s = 1; s < sk_local; ++s) {
+            const float4 v = *reinterpret_cast<const float4*>(partials + (size_t)s * count + i);
+            acc.x += v.x;
+            acc.y += v.y;
+            acc.z += v.z;
+            acc.w += v.w;
+        }
+        *reinterpret_cast<float4*>(out + i) = acc;
+    } else {
+        for (size_t j = i; j < count && j < i + 4; ++j) {
+            float acc = partials[j];
+            for (int s = 1; s < sk_local; ++s) acc += partials[(size_t)s * count + j];
+            out[j] = acc;
+        }
+    }
+}
+
+// Per-rank local scatter over ONLY this rank's owned experts (contiguous `[e_lo, e_hi)` when `e_stride <= 1`,
+// or interleaved `e % e_stride == e_lo` when `e_stride > 1`) into `[rows, h]` f32.
+// If `shared_partial_f32` is non-null (sharded shared expert), initializes `acc` from it so one
+// single `[rows, h]` f32 allreduce combines BOTH shared and routed experts with zero extra collectives.
+__global__ void scatter_local_k(const float* __restrict__ shared_partial_f32,
+                                const __half* __restrict__ yp,
+                                const int* __restrict__ picks,
+                                const int* __restrict__ pinv,
+                                const __half* __restrict__ wpack,
+                                float* __restrict__ part_out_f32,
+                                int topk,
+                                int h,
+                                int e_lo,
+                                int e_hi,
+                                int e_stride,
+                                GbOwnMask own_mask) {
+    const int r = blockIdx.x;
+    const int* pv = pinv + (size_t)r * topk;
+    const int* pk = picks + (size_t)r * topk;
+    if (topk == 6 && (h & 3) == 0) {
+        int ps[6];
+        float ws[6];
+#pragma unroll
+        for (int k = 0; k < 6; ++k) {
+            const int e = pk[k];
+            const bool mine = expert_owned_m(e, e_lo, e_hi, e_stride, own_mask);
+            const int p = pv[k];
+            ps[k] = mine ? p : -1;
+            ws[k] = mine ? __half2float(wpack[p]) : 0.0f;
+        }
+        for (int d0 = threadIdx.x * 4; d0 < h; d0 += blockDim.x * 4) {
+            float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            if (shared_partial_f32 != nullptr) {
+                const float4 sp = *reinterpret_cast<const float4*>(shared_partial_f32 + (size_t)r * h + d0);
+                acc[0] = sp.x;
+                acc[1] = sp.y;
+                acc[2] = sp.z;
+                acc[3] = sp.w;
+            }
+#pragma unroll
+            for (int k = 0; k < 6; ++k) {
+                if (ps[k] < 0) continue;
+                const uint2 uy = __ldg(reinterpret_cast<const uint2*>(yp + (size_t)ps[k] * h + d0));
+                const float2 ya = __half22float2(*reinterpret_cast<const __half2*>(&uy.x));
+                const float2 yb = __half22float2(*reinterpret_cast<const __half2*>(&uy.y));
+                acc[0] = fmaf(ws[k], ya.x, acc[0]);
+                acc[1] = fmaf(ws[k], ya.y, acc[1]);
+                acc[2] = fmaf(ws[k], yb.x, acc[2]);
+                acc[3] = fmaf(ws[k], yb.y, acc[3]);
+            }
+            *reinterpret_cast<float4*>(part_out_f32 + (size_t)r * h + d0) = make_float4(acc[0], acc[1], acc[2], acc[3]);
+        }
+        return;
+    }
+    for (int d = threadIdx.x; d < h; d += blockDim.x) {
+        float acc = (shared_partial_f32 != nullptr) ? shared_partial_f32[(size_t)r * h + d] : 0.0f;
+        for (int k = 0; k < topk; ++k) {
+            if (expert_owned_m(pk[k], e_lo, e_hi, e_stride, own_mask)) {
+                const int p = pv[k];
+                acc = fmaf(__half2float(wpack[p]), __half2float(yp[(size_t)p * h + d]), acc);
+            }
+        }
+        part_out_f32[(size_t)r * h + d] = acc;
+    }
+}
+
+// Prefill compact variant: accumulates this rank's owned experts in f32 and stores `[rows, h]` f16
+// (40 MiB at 4096 rows vs 80 MiB f32 -> 2x fewer RoCE bytes in prefill, matching s.sub_out f16 precision).
+// Compact f16 variant of `scatter_local_k` for both decode (`rows >= 2`, with optional `shared_partial_f32` folded in)
+// and prefill (`shared_partial_f32 == nullptr`): halves wire bytes vs f32 while accumulating in f32 per row.
+__global__ void scatter_local_f16_k(const float* __restrict__ shared_partial_f32,
+                                    const __half* __restrict__ yp,
+                                    const int* __restrict__ picks,
+                                    const int* __restrict__ pinv,
+                                    const __half* __restrict__ wpack,
+                                    __half* __restrict__ part_out_f16,
+                                    int topk,
+                                    int h,
+                                    int e_lo,
+                                    int e_hi,
+                                    int e_stride,
+                                    GbOwnMask own_mask) {
+    const int r = blockIdx.x;
+    const int* pv = pinv + (size_t)r * topk;
+    const int* pk = picks + (size_t)r * topk;
+    if (topk == 6 && (h & 3) == 0) {
+        int ps[6];
+        float ws[6];
+#pragma unroll
+        for (int k = 0; k < 6; ++k) {
+            const int e = pk[k];
+            const bool mine = expert_owned_m(e, e_lo, e_hi, e_stride, own_mask);
+            const int p = pv[k];
+            ps[k] = mine ? p : -1;
+            ws[k] = mine ? __half2float(wpack[p]) : 0.0f;
+        }
+        for (int d0 = threadIdx.x * 4; d0 < h; d0 += blockDim.x * 4) {
+            float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            if (shared_partial_f32 != nullptr) {
+                const float4 sh = *reinterpret_cast<const float4*>(shared_partial_f32 + (size_t)r * h + d0);
+                acc[0] = sh.x;
+                acc[1] = sh.y;
+                acc[2] = sh.z;
+                acc[3] = sh.w;
+            }
+#pragma unroll
+            for (int k = 0; k < 6; ++k) {
+                if (ps[k] < 0) continue;
+                const uint2 uy = __ldg(reinterpret_cast<const uint2*>(yp + (size_t)ps[k] * h + d0));
+                const float2 ya = __half22float2(*reinterpret_cast<const __half2*>(&uy.x));
+                const float2 yb = __half22float2(*reinterpret_cast<const __half2*>(&uy.y));
+                acc[0] = fmaf(ws[k], ya.x, acc[0]);
+                acc[1] = fmaf(ws[k], ya.y, acc[1]);
+                acc[2] = fmaf(ws[k], yb.x, acc[2]);
+                acc[3] = fmaf(ws[k], yb.y, acc[3]);
+            }
+            const __half2 ha = __floats2half2_rn(acc[0], acc[1]);
+            const __half2 hb = __floats2half2_rn(acc[2], acc[3]);
+            *reinterpret_cast<uint2*>(part_out_f16 + (size_t)r * h + d0) =
+                make_uint2(*reinterpret_cast<const uint32_t*>(&ha), *reinterpret_cast<const uint32_t*>(&hb));
+        }
+        return;
+    }
+    for (int d = threadIdx.x; d < h; d += blockDim.x) {
+        float acc = shared_partial_f32 ? shared_partial_f32[(size_t)r * h + d] : 0.0f;
+        for (int k = 0; k < topk; ++k) {
+            if (expert_owned_m(pk[k], e_lo, e_hi, e_stride, own_mask)) {
+                const int p = pv[k];
+                acc = fmaf(__half2float(wpack[p]), __half2float(yp[(size_t)p * h + d]), acc);
+            }
+        }
+        part_out_f16[(size_t)r * h + d] = __float2half(acc);
+    }
+}
+
+__global__ void scatter_local_f16_sh16_k(const __half* __restrict__ shared_partial_f16,
+                                         const __half* __restrict__ yp,
+                                         const int* __restrict__ picks,
+                                         const int* __restrict__ pinv,
+                                         const __half* __restrict__ wpack,
+                                         __half* __restrict__ part_out_f16,
+                                         int topk,
+                                         int h,
+                                         int e_lo,
+                                         int e_hi,
+                                         int e_stride,
+                                         GbOwnMask own_mask) {
+    const int r = blockIdx.x;
+    const int* pv = pinv + (size_t)r * topk;
+    const int* pk = picks + (size_t)r * topk;
+    for (int d = threadIdx.x; d < h; d += blockDim.x) {
+        float acc = shared_partial_f16 ? __half2float(shared_partial_f16[(size_t)r * h + d]) : 0.0f;
+        for (int k = 0; k < topk; ++k) {
+            if (expert_owned_m(pk[k], e_lo, e_hi, e_stride, own_mask)) {
+                const int p = pv[k];
+                acc = fmaf(__half2float(wpack[p]), __half2float(yp[(size_t)p * h + d]), acc);
+            }
+        }
+        part_out_f16[(size_t)r * h + d] = __float2half(acc);
+    }
+}
+
+// Deterministic symmetric finalize for f16 partial swap: always computes `f32(r0) + f32(r1)` (+ optional `f32(shared)`)
+// in fixed rank0 -> rank1 order on both ranks, storing both `moe_out_f32` and `shared_out_f16` (s.sub_out).
+__global__ void finalize_moe_part_f16_k(const __half* __restrict__ r0_f16,
+                                        const __half* __restrict__ r1_f16,
+                                        __half* __restrict__ shared_out_f16,
+                                        float* __restrict__ moe_out_f32,
+                                        size_t count,
+                                        int add_shared_f16) {
+    const size_t i = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (i + 3 < count) {
+        const uint2 u0 = *reinterpret_cast<const uint2*>(r0_f16 + i);
+        const uint2 u1 = *reinterpret_cast<const uint2*>(r1_f16 + i);
+        const float2 a0 = __half22float2(*reinterpret_cast<const __half2*>(&u0.x));
+        const float2 b0 = __half22float2(*reinterpret_cast<const __half2*>(&u0.y));
+        const float2 a1 = __half22float2(*reinterpret_cast<const __half2*>(&u1.x));
+        const float2 b1 = __half22float2(*reinterpret_cast<const __half2*>(&u1.y));
+        float4 v = make_float4(a0.x + a1.x, a0.y + a1.y, b0.x + b1.x, b0.y + b1.y);
+        if (add_shared_f16) {
+            const uint2 us = *reinterpret_cast<const uint2*>(shared_out_f16 + i);
+            const float2 as = __half22float2(*reinterpret_cast<const __half2*>(&us.x));
+            const float2 bs = __half22float2(*reinterpret_cast<const __half2*>(&us.y));
+            v.x += as.x;
+            v.y += as.y;
+            v.z += bs.x;
+            v.w += bs.y;
+        }
+        *reinterpret_cast<float4*>(moe_out_f32 + i) = v;
+        const __half2 ha = __floats2half2_rn(v.x, v.y);
+        const __half2 hb = __floats2half2_rn(v.z, v.w);
+        *reinterpret_cast<uint2*>(shared_out_f16 + i) =
+            make_uint2(*reinterpret_cast<const uint32_t*>(&ha), *reinterpret_cast<const uint32_t*>(&hb));
+    } else {
+        for (size_t j = i; j < count && j < i + 4; ++j) {
+            float v = __half2float(r0_f16[j]) + __half2float(r1_f16[j]);
+            if (add_shared_f16) v += __half2float(shared_out_f16[j]);
+            moe_out_f32[j] = v;
+            shared_out_f16[j] = __float2half(v);
+        }
+    }
+}
+
+// Per-row block max reduction helper (256 threads).
+__device__ __forceinline__ float block_max_256(float v) {
+    __shared__ float sm[8];
+    const int lane = threadIdx.x & 31;
+    const int wid = threadIdx.x >> 5;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, off));
+    }
+    if (lane == 0) sm[wid] = v;
+    __syncthreads();
+    float out = (threadIdx.x < 8) ? sm[threadIdx.x] : 0.0f;
+    if (wid == 0) {
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            out = fmaxf(out, __shfl_xor_sync(0xffffffffu, out, off));
+        }
+        if (lane == 0) sm[0] = out;
+    }
+    __syncthreads();
+    return sm[0];
+}
+
+// Quantize `[rows, cols]` f16 into packed buffer `[rows * cols bytes E4M3 | rows * 4 bytes f32 per-row scale]`
+// (2x smaller wire payload for prefill `olora_gather`, matching the FP8 E4M3 input precision of `wo_b` prefill GEMM).
+__global__ void quant_f16_to_e4m3_row_k(const __half* __restrict__ src_f16,
+                                        uint8_t* __restrict__ dst_packed,
+                                        int rows,
+                                        int cols) {
+    const int r = blockIdx.x;
+    if (r >= rows) return;
+    const __half* row = src_f16 + (size_t)r * cols;
+    float amax = 0.0f;
+    for (int c = threadIdx.x * 4; c < cols; c += blockDim.x * 4) {
+        if (c + 3 < cols) {
+            const uint2 u = *reinterpret_cast<const uint2*>(row + c);
+            const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&u.x));
+            const float2 b = __half22float2(*reinterpret_cast<const __half2*>(&u.y));
+            amax = fmaxf(amax, fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(b.x), fabsf(b.y))));
+        } else {
+            for (int j = c; j < cols; ++j) amax = fmaxf(amax, fabsf(__half2float(row[j])));
+        }
+    }
+    const float row_max = block_max_256(amax);
+    const float scale = (row_max > 0.0f) ? (row_max / 448.0f) : 1.0f;
+    const float inv_s = (row_max > 0.0f) ? (448.0f / row_max) : 0.0f;
+    if (threadIdx.x == 0) {
+        reinterpret_cast<float*>(dst_packed + (size_t)rows * cols)[r] = scale;
+    }
+    uint8_t* out = dst_packed + (size_t)r * cols;
+    for (int c = threadIdx.x * 4; c < cols; c += blockDim.x * 4) {
+        if (c + 3 < cols) {
+            const uint2 u = *reinterpret_cast<const uint2*>(row + c);
+            const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&u.x));
+            const float2 b = __half22float2(*reinterpret_cast<const __half2*>(&u.y));
+            const __nv_fp8_storage_t q0 = __nv_cvt_float_to_fp8(a.x * inv_s, __NV_SATFINITE, __NV_E4M3);
+            const __nv_fp8_storage_t q1 = __nv_cvt_float_to_fp8(a.y * inv_s, __NV_SATFINITE, __NV_E4M3);
+            const __nv_fp8_storage_t q2 = __nv_cvt_float_to_fp8(b.x * inv_s, __NV_SATFINITE, __NV_E4M3);
+            const __nv_fp8_storage_t q3 = __nv_cvt_float_to_fp8(b.y * inv_s, __NV_SATFINITE, __NV_E4M3);
+            const uint32_t packed = (uint32_t)q0 | ((uint32_t)q1 << 8) | ((uint32_t)q2 << 16) | ((uint32_t)q3 << 24);
+            *reinterpret_cast<uint32_t*>(out + c) = packed;
+        } else {
+            for (int j = c; j < cols; ++j) {
+                out[j] = (uint8_t)__nv_cvt_float_to_fp8(__half2float(row[j]) * inv_s, __NV_SATFINITE, __NV_E4M3);
+            }
+        }
+    }
+}
+
+// Reinterpret an 8-bit E4M3 storage byte as f32 via `__nv_cvt_fp8_to_halfraw` (never `__nv_fp8_e4m3(uint8_t)`!).
+__device__ __forceinline__ float fp8_e4m3_bits_to_f32(uint8_t bits) {
+    return __half2float(__half(__nv_cvt_fp8_to_halfraw(bits, __NV_E4M3)));
+}
+
+// Dequantize + interleave two packed E4M3+scale buffers (`left`, `right`) directly into `[rows, 2*half_cols]` f16.
+__global__ void dequant_interleave_e4m3_to_f16_k(const uint8_t* __restrict__ left_packed,
+                                                 const uint8_t* __restrict__ right_packed,
+                                                 __half* __restrict__ dst_f16,
+                                                 int rows,
+                                                 int half_cols) {
+    const int r = blockIdx.y;
+    const int c = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (r >= rows || c >= half_cols) return;
+    const float sl = reinterpret_cast<const float*>(left_packed + (size_t)rows * half_cols)[r];
+    const float sr = reinterpret_cast<const float*>(right_packed + (size_t)rows * half_cols)[r];
+    const uint8_t* ql = left_packed + (size_t)r * half_cols + c;
+    const uint8_t* qr = right_packed + (size_t)r * half_cols + c;
+    __half* dl = dst_f16 + (size_t)r * (2 * half_cols) + c;
+    __half* dr = dl + half_cols;
+    if (c + 3 < half_cols) {
+        const uint32_t pl = *reinterpret_cast<const uint32_t*>(ql);
+        const uint32_t pr = *reinterpret_cast<const uint32_t*>(qr);
+        const float l0 = fp8_e4m3_bits_to_f32((uint8_t)(pl & 0xff)) * sl;
+        const float l1 = fp8_e4m3_bits_to_f32((uint8_t)((pl >> 8) & 0xff)) * sl;
+        const float l2 = fp8_e4m3_bits_to_f32((uint8_t)((pl >> 16) & 0xff)) * sl;
+        const float l3 = fp8_e4m3_bits_to_f32((uint8_t)((pl >> 24) & 0xff)) * sl;
+        const float r0 = fp8_e4m3_bits_to_f32((uint8_t)(pr & 0xff)) * sr;
+        const float r1 = fp8_e4m3_bits_to_f32((uint8_t)((pr >> 8) & 0xff)) * sr;
+        const float r2 = fp8_e4m3_bits_to_f32((uint8_t)((pr >> 16) & 0xff)) * sr;
+        const float r3 = fp8_e4m3_bits_to_f32((uint8_t)((pr >> 24) & 0xff)) * sr;
+        const __half2 la = __floats2half2_rn(l0, l1), lb = __floats2half2_rn(l2, l3);
+        const __half2 ra = __floats2half2_rn(r0, r1), rb = __floats2half2_rn(r2, r3);
+        *reinterpret_cast<uint2*>(dl) =
+            make_uint2(*reinterpret_cast<const uint32_t*>(&la), *reinterpret_cast<const uint32_t*>(&lb));
+        *reinterpret_cast<uint2*>(dr) =
+            make_uint2(*reinterpret_cast<const uint32_t*>(&ra), *reinterpret_cast<const uint32_t*>(&rb));
+    } else {
+        for (int j = 0; c + j < half_cols && j < 4; ++j) {
+            dl[j] = __float2half(fp8_e4m3_bits_to_f32(ql[j]) * sl);
+            dr[j] = __float2half(fp8_e4m3_bits_to_f32(qr[j]) * sr);
+        }
+    }
+}
+
+// Single-pass scatter + row-amax FP8 E4M3 packer for prefill `moe_part` (`20.016 MiB` vs `40 MiB` f16 / `80 MiB` f32!).
+// Packs `[rows * h bytes E4M3 | rows * 4 bytes f32 per-row scale]` in one contiguous buffer (h = 5120 -> 5 float4/thread).
+__global__ void scatter_local_e4m3_k(const float* __restrict__ shared_partial_f32,
+                                     const __half* __restrict__ yp,
+                                     const int* __restrict__ picks,
+                                     const int* __restrict__ pinv,
+                                     const __half* __restrict__ wpack,
+                                     uint8_t* __restrict__ dst_packed,
+                                     int rows,
+                                     int topk,
+                                     int h,
+                                     int e_lo,
+                                     int e_hi,
+                                     int e_stride,
+                                     GbOwnMask own_mask) {
+    const int r = blockIdx.x;
+    if (r >= rows) return;
+    const int* pv = pinv + (size_t)r * topk;
+    const int* pk = picks + (size_t)r * topk;
+    int ps[6];
+    float ws[6];
+    if (topk == 6 && h == 5120) {
+#pragma unroll
+        for (int k = 0; k < 6; ++k) {
+            const int e = pk[k];
+            const bool mine = expert_owned_m(e, e_lo, e_hi, e_stride, own_mask);
+            const int p = pv[k];
+            ps[k] = mine ? p : -1;
+            ws[k] = mine ? __half2float(wpack[p]) : 0.0f;
+        }
+        // 5120 / (256 * 4) = 5 chunks of 4 floats per thread -> hold all 20 floats in registers (single global pass!)
+        float vals[5][4];
+        float amax = 0.0f;
+#pragma unroll
+        for (int t = 0; t < 5; ++t) {
+            const int d0 = (t * 256 + threadIdx.x) * 4;
+            float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            if (shared_partial_f32 != nullptr) {
+                const float4 sh = *reinterpret_cast<const float4*>(shared_partial_f32 + (size_t)r * h + d0);
+                acc[0] = sh.x;
+                acc[1] = sh.y;
+                acc[2] = sh.z;
+                acc[3] = sh.w;
+            }
+#pragma unroll
+            for (int k = 0; k < 6; ++k) {
+                if (ps[k] < 0) continue;
+                const uint2 uy = __ldg(reinterpret_cast<const uint2*>(yp + (size_t)ps[k] * h + d0));
+                const float2 ya = __half22float2(*reinterpret_cast<const __half2*>(&uy.x));
+                const float2 yb = __half22float2(*reinterpret_cast<const __half2*>(&uy.y));
+                acc[0] = fmaf(ws[k], ya.x, acc[0]);
+                acc[1] = fmaf(ws[k], ya.y, acc[1]);
+                acc[2] = fmaf(ws[k], yb.x, acc[2]);
+                acc[3] = fmaf(ws[k], yb.y, acc[3]);
+            }
+            vals[t][0] = acc[0];
+            vals[t][1] = acc[1];
+            vals[t][2] = acc[2];
+            vals[t][3] = acc[3];
+            amax = fmaxf(amax, fmaxf(fmaxf(fabsf(acc[0]), fabsf(acc[1])), fmaxf(fabsf(acc[2]), fabsf(acc[3]))));
+        }
+        const float row_max = block_max_256(amax);
+        const float scale = (row_max > 0.0f) ? (row_max / 448.0f) : 1.0f;
+        const float inv_s = (row_max > 0.0f) ? (448.0f / row_max) : 0.0f;
+        if (threadIdx.x == 0) {
+            reinterpret_cast<float*>(dst_packed + (size_t)rows * h)[r] = scale;
+        }
+        uint8_t* out = dst_packed + (size_t)r * h;
+#pragma unroll
+        for (int t = 0; t < 5; ++t) {
+            const int d0 = (t * 256 + threadIdx.x) * 4;
+            const __nv_fp8_storage_t q0 = __nv_cvt_float_to_fp8(vals[t][0] * inv_s, __NV_SATFINITE, __NV_E4M3);
+            const __nv_fp8_storage_t q1 = __nv_cvt_float_to_fp8(vals[t][1] * inv_s, __NV_SATFINITE, __NV_E4M3);
+            const __nv_fp8_storage_t q2 = __nv_cvt_float_to_fp8(vals[t][2] * inv_s, __NV_SATFINITE, __NV_E4M3);
+            const __nv_fp8_storage_t q3 = __nv_cvt_float_to_fp8(vals[t][3] * inv_s, __NV_SATFINITE, __NV_E4M3);
+            const uint32_t packed = (uint32_t)q0 | ((uint32_t)q1 << 8) | ((uint32_t)q2 << 16) | ((uint32_t)q3 << 24);
+            *reinterpret_cast<uint32_t*>(out + d0) = packed;
+        }
+        return;
+    }
+    // Generic fallback for any other (topk, h)
+    float amax = 0.0f;
+    for (int d = threadIdx.x; d < h; d += blockDim.x) {
+        float acc = shared_partial_f32 ? shared_partial_f32[(size_t)r * h + d] : 0.0f;
+        for (int k = 0; k < topk; ++k) {
+            if (expert_owned_m(pk[k], e_lo, e_hi, e_stride, own_mask)) {
+                const int p = pv[k];
+                acc = fmaf(__half2float(wpack[p]), __half2float(yp[(size_t)p * h + d]), acc);
+            }
+        }
+        amax = fmaxf(amax, fabsf(acc));
+    }
+    const float row_max = block_max_256(amax);
+    const float scale = (row_max > 0.0f) ? (row_max / 448.0f) : 1.0f;
+    const float inv_s = (row_max > 0.0f) ? (448.0f / row_max) : 0.0f;
+    if (threadIdx.x == 0) {
+        reinterpret_cast<float*>(dst_packed + (size_t)rows * h)[r] = scale;
+    }
+    uint8_t* out = dst_packed + (size_t)r * h;
+    for (int d = threadIdx.x; d < h; d += blockDim.x) {
+        float acc = shared_partial_f32 ? shared_partial_f32[(size_t)r * h + d] : 0.0f;
+        for (int k = 0; k < topk; ++k) {
+            if (expert_owned_m(pk[k], e_lo, e_hi, e_stride, own_mask)) {
+                const int p = pv[k];
+                acc = fmaf(__half2float(wpack[p]), __half2float(yp[(size_t)p * h + d]), acc);
+            }
+        }
+        out[d] = (uint8_t)__nv_cvt_float_to_fp8(acc * inv_s, __NV_SATFINITE, __NV_E4M3);
+    }
+}
+
+// Symmetric finalize for prefill/decode E4M3 `moe_part` swap: unpacks `r0` + `r1` E4M3+scale (+ optional `shared_f16`).
+__global__ void finalize_moe_part_e4m3_k(const uint8_t* __restrict__ r0_packed,
+                                         const uint8_t* __restrict__ r1_packed,
+                                         __half* __restrict__ shared_out_f16,
+                                         float* __restrict__ moe_out_f32,
+                                         int rows,
+                                         int h,
+                                         int add_shared_f16) {
+    const int r = blockIdx.y;
+    const int d = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (r >= rows || d >= h) return;
+    const float s0 = reinterpret_cast<const float*>(r0_packed + (size_t)rows * h)[r];
+    const float s1 = reinterpret_cast<const float*>(r1_packed + (size_t)rows * h)[r];
+    const size_t off = (size_t)r * h + d;
+    if (d + 3 < h) {
+        const uint32_t p0 = *reinterpret_cast<const uint32_t*>(r0_packed + off);
+        const uint32_t p1 = *reinterpret_cast<const uint32_t*>(r1_packed + off);
+        float sh0 = 0.0f, sh1 = 0.0f, sh2 = 0.0f, sh3 = 0.0f;
+        if (add_shared_f16) {
+            const uint2 us = *reinterpret_cast<const uint2*>(shared_out_f16 + off);
+            const float2 as = __half22float2(*reinterpret_cast<const __half2*>(&us.x));
+            const float2 bs = __half22float2(*reinterpret_cast<const __half2*>(&us.y));
+            sh0 = as.x; sh1 = as.y; sh2 = bs.x; sh3 = bs.y;
+        }
+        const float v0 = (fp8_e4m3_bits_to_f32((uint8_t)(p0 & 0xff)) * s0 +
+                          fp8_e4m3_bits_to_f32((uint8_t)(p1 & 0xff)) * s1) + sh0;
+        const float v1 = (fp8_e4m3_bits_to_f32((uint8_t)((p0 >> 8) & 0xff)) * s0 +
+                          fp8_e4m3_bits_to_f32((uint8_t)((p1 >> 8) & 0xff)) * s1) + sh1;
+        const float v2 = (fp8_e4m3_bits_to_f32((uint8_t)((p0 >> 16) & 0xff)) * s0 +
+                          fp8_e4m3_bits_to_f32((uint8_t)((p1 >> 16) & 0xff)) * s1) + sh2;
+        const float v3 = (fp8_e4m3_bits_to_f32((uint8_t)((p0 >> 24) & 0xff)) * s0 +
+                          fp8_e4m3_bits_to_f32((uint8_t)((p1 >> 24) & 0xff)) * s1) + sh3;
+        *reinterpret_cast<float4*>(moe_out_f32 + off) = make_float4(v0, v1, v2, v3);
+        const __half2 ha = __floats2half2_rn(v0, v1);
+        const __half2 hb = __floats2half2_rn(v2, v3);
+        *reinterpret_cast<uint2*>(shared_out_f16 + off) =
+            make_uint2(*reinterpret_cast<const uint32_t*>(&ha), *reinterpret_cast<const uint32_t*>(&hb));
+    } else {
+        for (int j = 0; d + j < h && j < 4; ++j) {
+            const float sh = add_shared_f16 ? __half2float(shared_out_f16[off + j]) : 0.0f;
+            const float v = (fp8_e4m3_bits_to_f32(r0_packed[off + j]) * s0 +
+                             fp8_e4m3_bits_to_f32(r1_packed[off + j]) * s1) + sh;
+            moe_out_f32[off + j] = v;
+            shared_out_f16[off + j] = __float2half(v);
+        }
+    }
+}
+
+// Elementwise symmetric sum of two packed row-scaled E4M3 buffers into f16 (`out = f16(r0*s0 + r1*s1)`) for wo_b E4M3 K-split.
+__global__ void add_e4m3_pair_to_f16_k(const uint8_t* __restrict__ r0_packed,
+                                       const uint8_t* __restrict__ r1_packed,
+                                       __half* __restrict__ out_f16,
+                                       int rows,
+                                       int h) {
+    const int r = blockIdx.y;
+    const int d = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (r >= rows || d >= h) return;
+    const float s0 = reinterpret_cast<const float*>(r0_packed + (size_t)rows * h)[r];
+    const float s1 = reinterpret_cast<const float*>(r1_packed + (size_t)rows * h)[r];
+    const size_t off = (size_t)r * h + d;
+    if (d + 3 < h) {
+        const uint32_t p0 = *reinterpret_cast<const uint32_t*>(r0_packed + off);
+        const uint32_t p1 = *reinterpret_cast<const uint32_t*>(r1_packed + off);
+        const float v0 = fp8_e4m3_bits_to_f32((uint8_t)(p0 & 0xff)) * s0 + fp8_e4m3_bits_to_f32((uint8_t)(p1 & 0xff)) * s1;
+        const float v1 = fp8_e4m3_bits_to_f32((uint8_t)((p0 >> 8) & 0xff)) * s0 + fp8_e4m3_bits_to_f32((uint8_t)((p1 >> 8) & 0xff)) * s1;
+        const float v2 = fp8_e4m3_bits_to_f32((uint8_t)((p0 >> 16) & 0xff)) * s0 + fp8_e4m3_bits_to_f32((uint8_t)((p1 >> 16) & 0xff)) * s1;
+        const float v3 = fp8_e4m3_bits_to_f32((uint8_t)((p0 >> 24) & 0xff)) * s0 + fp8_e4m3_bits_to_f32((uint8_t)((p1 >> 24) & 0xff)) * s1;
+        const __half2 ha = __floats2half2_rn(v0, v1);
+        const __half2 hb = __floats2half2_rn(v2, v3);
+        *reinterpret_cast<uint2*>(out_f16 + off) =
+            make_uint2(*reinterpret_cast<const uint32_t*>(&ha), *reinterpret_cast<const uint32_t*>(&hb));
+    } else {
+        for (int j = 0; d + j < h && j < 4; ++j) {
+            out_f16[off + j] = __float2half(fp8_e4m3_bits_to_f32(r0_packed[off + j]) * s0 +
+                                            fp8_e4m3_bits_to_f32(r1_packed[off + j]) * s1);
+        }
+    }
+}
+
+// Elementwise symmetric sum of two f16 vectors into f16 (`out = f16(f32(r0) + f32(r1))`) for wo_b f16 K-split.
+__global__ void add_f16_pair_k(const __half* __restrict__ r0_f16,
+                               const __half* __restrict__ r1_f16,
+                               __half* __restrict__ out_f16,
+                               size_t count) {
+    const size_t i = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (i + 3 < count) {
+        const uint2 u0 = *reinterpret_cast<const uint2*>(r0_f16 + i);
+        const uint2 u1 = *reinterpret_cast<const uint2*>(r1_f16 + i);
+        const float2 a0 = __half22float2(*reinterpret_cast<const __half2*>(&u0.x));
+        const float2 b0 = __half22float2(*reinterpret_cast<const __half2*>(&u0.y));
+        const float2 a1 = __half22float2(*reinterpret_cast<const __half2*>(&u1.x));
+        const float2 b1 = __half22float2(*reinterpret_cast<const __half2*>(&u1.y));
+        const __half2 ha = __floats2half2_rn(a0.x + a1.x, a0.y + a1.y);
+        const __half2 hb = __floats2half2_rn(b0.x + b1.x, b0.y + b1.y);
+        *reinterpret_cast<uint2*>(out_f16 + i) =
+            make_uint2(*reinterpret_cast<const uint32_t*>(&ha), *reinterpret_cast<const uint32_t*>(&hb));
+    } else {
+        for (size_t j = i; j < count && j < i + 4; ++j) {
+            out_f16[j] = __float2half(__half2float(r0_f16[j]) + __half2float(r1_f16[j]));
+        }
+    }
+}
+
+// Interleave `[rows, half_cols]` f16 left + right halves directly into `[rows, 2 * half_cols]` f32 logits
+// (used by TP2 vocab-sharded DSpark `lm_head_exl3` so Markov walk / top-K read exact full f32 logits).
+__global__ void interleave_f16_to_f32_k(const __half* __restrict__ left,
+                                        const __half* __restrict__ right,
+                                        float* __restrict__ dst,
+                                        int rows,
+                                        int half_cols) {
+    const int r = blockIdx.y;
+    const int c = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (r >= rows || c >= half_cols) return;
+    const size_t src_off = (size_t)r * half_cols + c;
+    const size_t dst_l = (size_t)r * (2 * half_cols) + c;
+    const size_t dst_r = dst_l + half_cols;
+    if (c + 3 < half_cols) {
+        const uint2 ul = *reinterpret_cast<const uint2*>(left + src_off);
+        const uint2 ur = *reinterpret_cast<const uint2*>(right + src_off);
+        const float2 la = __half22float2(*reinterpret_cast<const __half2*>(&ul.x));
+        const float2 lb = __half22float2(*reinterpret_cast<const __half2*>(&ul.y));
+        const float2 ra = __half22float2(*reinterpret_cast<const __half2*>(&ur.x));
+        const float2 rb = __half22float2(*reinterpret_cast<const __half2*>(&ur.y));
+        *reinterpret_cast<float4*>(dst + dst_l) = make_float4(la.x, la.y, lb.x, lb.y);
+        *reinterpret_cast<float4*>(dst + dst_r) = make_float4(ra.x, ra.y, rb.x, rb.y);
+    } else {
+        for (int j = 0; c + j < half_cols && j < 4; ++j) {
+            dst[dst_l + j] = __half2float(left[src_off + j]);
+            dst[dst_r + j] = __half2float(right[src_off + j]);
+        }
+    }
+}
+
+// Finalize post-allreduce `[count]` f32 MoE sum: optionally add replicated `shared_f16` into `moe_out_f32`,
+// and mirror the final f32 values as f16 into `out_f16` (s.sub_out) for Op::HcPost.
+__global__ void finalize_moe_part_k(float* __restrict__ moe_out_f32,
+                                    __half* __restrict__ shared_out_f16,
+                                    int add_shared_f16,
+                                    size_t count) {
+    const size_t i = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (i + 3 < count) {
+        float4 v = *reinterpret_cast<const float4*>(moe_out_f32 + i);
+        if (add_shared_f16) {
+            const uint2 us = *reinterpret_cast<const uint2*>(shared_out_f16 + i);
+            const float2 sa = __half22float2(*reinterpret_cast<const __half2*>(&us.x));
+            const float2 sb = __half22float2(*reinterpret_cast<const __half2*>(&us.y));
+            v.x += sa.x;
+            v.y += sa.y;
+            v.z += sb.x;
+            v.w += sb.y;
+            *reinterpret_cast<float4*>(moe_out_f32 + i) = v;
+        }
+        const __half2 ha = __floats2half2_rn(v.x, v.y);
+        const __half2 hb = __floats2half2_rn(v.z, v.w);
+        *reinterpret_cast<uint2*>(shared_out_f16 + i) =
+            make_uint2(*reinterpret_cast<const uint32_t*>(&ha), *reinterpret_cast<const uint32_t*>(&hb));
+    } else {
+        for (size_t j = i; j < count && j < i + 4; ++j) {
+            float v = moe_out_f32[j];
+            if (add_shared_f16) {
+                v += __half2float(shared_out_f16[j]);
+                moe_out_f32[j] = v;
+            }
+            shared_out_f16[j] = __float2half(v);
+        }
+    }
+}
+
 }  // namespace
 
 GB_EXPORT size_t gb_dsv4_moe_fast_ws_bytes(int slots, int h, int inter) {
@@ -1945,20 +2642,24 @@ GB_EXPORT int gb_dsv4_moe_fast_experts(const void* hidden_in,
     float* z_w13 = reinterpret_cast<float*>(wptr);
 
     // Prefill tiles a routed expert into 128-row blocks (MT = 8): at 4096-8192 prompt rows an expert carries ~64-128
-    // tokens, and a 64-row block split it into 2 CTAs that each streamed and decoded the same trellis. step_r must
-    // equal the wide kernel's MAX_R (16 * MT) or a tile's tail rows are dropped.
-    const int step_r = use_gemv ? ((rows == 1) ? 1 : (rows <= 4) ? 4 : 8) : 128;
+    // tokens, and a 64-row block split it into 2 CTAs that each streamed and decoded the same trellis. For decode
+    // (`rows = 2..16`), keep `step_r = 4` (`MAX_R = 4`, 8 KiB smem -> full 5-CTA/SM occupancy on sm_121; 99.9% of
+    // active experts at 384 experts have cnt <= 4, eliminating the +6 ms MAX_R=8 cliff at rows >= 5!).
+    const int step_r = use_gemv ? ((rows == 1) ? 1 : 4) : 128;
+    const GbOwnMask no_mask = make_own_mask(nullptr);
     group_fast_launch(picks, (const u16*)wts, counts, offsets, perm, pinv, (u16*)wpack, active_e, n_active, slot_e,
-                      slots, n_exp, step_r, 0, -1, st);
+                      slots, n_exp, step_r, 0, -1, 1, no_mask, st);
 
     const Dsv4ExpertDesc* d_ptr = reinterpret_cast<const Dsv4ExpertDesc*>(descs);
     const dim3 g_rot13((unsigned)slots, (unsigned)((h / 128 + 3) / 4));
     gbp_pdl::launch_pdl(pdl_dsv4(), gather_rot_in_w13_k, g_rot13, dim3(128), 0, st,
-                        (const __half*)hidden_in, perm, slot_e, d_ptr, xh_w13, slots, topk, h, 0, 0x7fffffff);
+                        (const __half*)hidden_in, perm, slot_e, d_ptr, xh_w13, slots, topk, h, 0, 0x7fffffff, 1, no_mask);
 
+    const bool fuse_w13 = false;
     const int sk_13 = use_gemv ? 2 : 1;
     const unsigned max_act_e = (unsigned)min(slots, n_exp + slots / step_r);
     const dim3 g_gemv13((unsigned)(inter / 128), (unsigned)(2 * sk_13), max_act_e);
+    const dim3 g_gemv13_fused((unsigned)(inter / 128), 1u, max_act_e);
     const dim3 g_gemm13((unsigned)(inter / 128), 2u, max_act_e);
     const dim3 g_act((unsigned)slots, (unsigned)((inter / 128 + 3) / 4));
     const dim3 g_gemv2((unsigned)(h / 128), 1, max_act_e);
@@ -1966,14 +2667,14 @@ GB_EXPORT int gb_dsv4_moe_fast_experts(const void* hidden_in,
         grouped_gemv_w13_k<1><<<g_gemv13, 128, 0, st>>>(xh_w13, d_ptr, active_e, n_active, offsets, counts, z_w13, nullptr, limit, slots, h, inter, sk_13);
         rot_out_swiglu_rot_in_w2_k<<<g_act, 128, 0, st>>>(z_w13, slot_e, d_ptr, (__half*)xh_w2, slots, inter, sk_13, limit);
         grouped_gemv_w2_k<1><<<g_gemv2, 128, 0, st>>>((const __half*)xh_w2, d_ptr, active_e, n_active, offsets, counts, (__half*)y, inter, h);
-    } else if (use_gemv && rows <= 4) {
-        grouped_gemv_w13_k<4><<<g_gemv13, 128, 0, st>>>(xh_w13, d_ptr, active_e, n_active, offsets, counts, z_w13, nullptr, limit, slots, h, inter, sk_13);
-        rot_out_swiglu_rot_in_w2_k<<<g_act, 128, 0, st>>>(z_w13, slot_e, d_ptr, (__half*)xh_w2, slots, inter, sk_13, limit);
-        grouped_gemv_w2_k<4><<<g_gemv2, 128, 0, st>>>((const __half*)xh_w2, d_ptr, active_e, n_active, offsets, counts, (__half*)y, inter, h);
     } else if (use_gemv && rows <= 16) {
-        grouped_gemv_w13_k<8><<<g_gemv13, 128, 0, st>>>(xh_w13, d_ptr, active_e, n_active, offsets, counts, z_w13, nullptr, limit, slots, h, inter, sk_13);
-        rot_out_swiglu_rot_in_w2_k<<<g_act, 128, 0, st>>>(z_w13, slot_e, d_ptr, (__half*)xh_w2, slots, inter, sk_13, limit);
-        grouped_gemv_w2_k<8><<<g_gemv2, 128, 0, st>>>((const __half*)xh_w2, d_ptr, active_e, n_active, offsets, counts, (__half*)y, inter, h);
+        if (fuse_w13) {
+            grouped_gemv_w13_k<4, true><<<g_gemv13_fused, 128, 0, st>>>(xh_w13, d_ptr, active_e, n_active, offsets, counts, nullptr, (__half*)xh_w2, limit, slots, h, inter, 1);
+        } else {
+            grouped_gemv_w13_k<4><<<g_gemv13, 128, 0, st>>>(xh_w13, d_ptr, active_e, n_active, offsets, counts, z_w13, nullptr, limit, slots, h, inter, sk_13);
+            rot_out_swiglu_rot_in_w2_k<<<g_act, 128, 0, st>>>(z_w13, slot_e, d_ptr, (__half*)xh_w2, slots, inter, sk_13, limit);
+        }
+        grouped_gemv_w2_k<4><<<g_gemv2, 128, 0, st>>>((const __half*)xh_w2, d_ptr, active_e, n_active, offsets, counts, (__half*)y, inter, h);
     } else {
         ensure_wide_gemm_smem();
         grouped_gemm_w13_kd<8><<<g_gemm13, 256, kGemmRingCap, st>>>(xh_w13, d_ptr, active_e, n_active, offsets, counts, (__half*)y, slots, h, inter);
@@ -2008,13 +2709,15 @@ GB_EXPORT int gb_dsv4_moe_fast_experts_tp_pre(const void* hidden_in,
                                               int n_exp,
                                               int e_lo,
                                               int e_hi,
+                                              int e_stride,
+                                              const uint64_t* own_mask_ptr,
                                               int gemm_only,
                                               float limit,
                                               void* stream) {
     const int slots = rows * topk;
     if (rows <= 0 || topk <= 0 || h <= 0 || inter <= 0 || (h % 128) != 0 || (inter % 128) != 0) return ERR_INVALID;
     if (((h / 16) % 8) != 0 || ((inter / 16) % 4) != 0) return ERR_INVALID;
-    if (e_lo < 0 || e_hi < e_lo || e_hi > n_exp) return ERR_INVALID;
+    if (e_stride <= 0 || e_lo < 0 || e_hi < e_lo || e_hi > n_exp) return ERR_INVALID;
     const bool use_gemv = (rows <= 16) && !gemm_only;
     const size_t z_slots = use_gemv ? (size_t)slots : 0;
     const size_t min_ws = align256_sz((size_t)slots * 4) + 256 + align256_sz((size_t)slots * 4)
@@ -2034,41 +2737,48 @@ GB_EXPORT int gb_dsv4_moe_fast_experts_tp_pre(const void* hidden_in,
     wptr += align256_sz((size_t)2 * slots * h * 2);
     float* z_w13 = reinterpret_cast<float*>(wptr);
 
-    // Prefill tiles a routed expert into 128-row blocks (MT = 8): at 4096-8192 prompt rows an expert carries ~64-128
-    // tokens, and a 64-row block split it into 2 CTAs that each streamed and decoded the same trellis. step_r must
-    // equal the wide kernel's MAX_R (16 * MT) or a tile's tail rows are dropped.
-    const int step_r = use_gemv ? ((rows == 1) ? 1 : (rows <= 4) ? 4 : 8) : 128;
+    // Prefill tiles a routed expert into 128-row blocks (MT = 8); decode (`rows = 2..16`) stays on `MAX_R = 4`
+    // (8 KiB smem -> full 5-CTA/SM occupancy on sm_121) and fuses w1+w3+SwiGLU+rot_in_w2 for `rows >= 3`!
+    const int step_r = use_gemv ? ((rows == 1) ? 1 : 4) : 128;
+    const GbOwnMask own_mask = make_own_mask(own_mask_ptr);
     group_fast_launch(picks, (const u16*)wts, counts, offsets, perm, pinv, (u16*)wpack, active_e, n_active, slot_e,
-                      slots, n_exp, step_r, e_lo, e_hi, st);
+                      slots, n_exp, step_r, e_lo, e_hi, e_stride, own_mask, st);
 
     const Dsv4ExpertDesc* d_ptr = reinterpret_cast<const Dsv4ExpertDesc*>(descs);
     const dim3 g_rot13((unsigned)slots, (unsigned)((h / 128 + 3) / 4));
     gbp_pdl::launch_pdl(pdl_dsv4(), gather_rot_in_w13_k, g_rot13, dim3(128), 0, st,
-                        (const __half*)hidden_in, perm, slot_e, d_ptr, xh_w13, slots, topk, h, e_lo, e_hi);
+                        (const __half*)hidden_in, perm, slot_e, d_ptr, xh_w13, slots, topk, h, e_lo, e_hi, e_stride, own_mask);
 
+    const bool fuse_w13 = false;
     const int sk_13 = use_gemv ? 2 : 1;
-    const int own_exp = max(1, e_hi - e_lo);
+    int own_exp = max(1, (e_stride <= 1) ? (e_hi - e_lo) : ((e_hi - e_lo + e_stride - 1) / e_stride));
+    if (own_mask.use_mask) {
+        int pop = 0;
+        for (int i = 0; i < 6; ++i) pop += __builtin_popcountll(own_mask.w[i]);
+        own_exp = max(1, pop);
+    }
     const unsigned max_act_e = (unsigned)min(slots, own_exp + slots / step_r);
     const dim3 g_gemv13((unsigned)(inter / 128), (unsigned)(2 * sk_13), max_act_e);
+    const dim3 g_gemv13_fused((unsigned)(inter / 128), 1u, max_act_e);
     const dim3 g_gemm13((unsigned)(inter / 128), 2u, max_act_e);
     const dim3 g_act((unsigned)slots, (unsigned)((inter / 128 + 3) / 4));
     const dim3 g_gemv2((unsigned)(h / 128), 1, max_act_e);
     if (use_gemv && rows == 1) {
         grouped_gemv_w13_k<1><<<g_gemv13, 128, 0, st>>>(xh_w13, d_ptr, active_e, n_active, offsets, counts, z_w13, nullptr, limit, slots, h, inter, sk_13);
-        rot_out_swiglu_rot_in_w2_k<<<g_act, 128, 0, st>>>(z_w13, slot_e, d_ptr, (__half*)xh_w2, slots, inter, sk_13, limit, e_lo, e_hi);
+        rot_out_swiglu_rot_in_w2_k<<<g_act, 128, 0, st>>>(z_w13, slot_e, d_ptr, (__half*)xh_w2, slots, inter, sk_13, limit, e_lo, e_hi, e_stride, own_mask);
         grouped_gemv_w2_k<1><<<g_gemv2, 128, 0, st>>>((const __half*)xh_w2, d_ptr, active_e, n_active, offsets, counts, (__half*)y, inter, h);
-    } else if (use_gemv && rows <= 4) {
-        grouped_gemv_w13_k<4><<<g_gemv13, 128, 0, st>>>(xh_w13, d_ptr, active_e, n_active, offsets, counts, z_w13, nullptr, limit, slots, h, inter, sk_13);
-        rot_out_swiglu_rot_in_w2_k<<<g_act, 128, 0, st>>>(z_w13, slot_e, d_ptr, (__half*)xh_w2, slots, inter, sk_13, limit, e_lo, e_hi);
-        grouped_gemv_w2_k<4><<<g_gemv2, 128, 0, st>>>((const __half*)xh_w2, d_ptr, active_e, n_active, offsets, counts, (__half*)y, inter, h);
     } else if (use_gemv && rows <= 16) {
-        grouped_gemv_w13_k<8><<<g_gemv13, 128, 0, st>>>(xh_w13, d_ptr, active_e, n_active, offsets, counts, z_w13, nullptr, limit, slots, h, inter, sk_13);
-        rot_out_swiglu_rot_in_w2_k<<<g_act, 128, 0, st>>>(z_w13, slot_e, d_ptr, (__half*)xh_w2, slots, inter, sk_13, limit, e_lo, e_hi);
-        grouped_gemv_w2_k<8><<<g_gemv2, 128, 0, st>>>((const __half*)xh_w2, d_ptr, active_e, n_active, offsets, counts, (__half*)y, inter, h);
+        if (fuse_w13) {
+            grouped_gemv_w13_k<4, true><<<g_gemv13_fused, 128, 0, st>>>(xh_w13, d_ptr, active_e, n_active, offsets, counts, nullptr, (__half*)xh_w2, limit, slots, h, inter, 1);
+        } else {
+            grouped_gemv_w13_k<4><<<g_gemv13, 128, 0, st>>>(xh_w13, d_ptr, active_e, n_active, offsets, counts, z_w13, nullptr, limit, slots, h, inter, sk_13);
+            rot_out_swiglu_rot_in_w2_k<<<g_act, 128, 0, st>>>(z_w13, slot_e, d_ptr, (__half*)xh_w2, slots, inter, sk_13, limit, e_lo, e_hi, e_stride, own_mask);
+        }
+        grouped_gemv_w2_k<4><<<g_gemv2, 128, 0, st>>>((const __half*)xh_w2, d_ptr, active_e, n_active, offsets, counts, (__half*)y, inter, h);
     } else {
         ensure_wide_gemm_smem();
         grouped_gemm_w13_kd<8><<<g_gemm13, 256, kGemmRingCap, st>>>(xh_w13, d_ptr, active_e, n_active, offsets, counts, (__half*)y, slots, h, inter);
-        swiglu_rot_in_w2_half_k<<<g_act, 128, 0, st>>>((const __half*)y, slot_e, d_ptr, (__half*)xh_w2, slots, inter, limit, e_lo, e_hi);
+        swiglu_rot_in_w2_half_k<<<g_act, 128, 0, st>>>((const __half*)y, slot_e, d_ptr, (__half*)xh_w2, slots, inter, limit, e_lo, e_hi, e_stride, own_mask);
         grouped_gemm_w2_kd<8><<<g_gemv2, 256, kGemmRingCap, st>>>((const __half*)xh_w2, d_ptr, active_e, n_active, offsets, counts, (__half*)y, inter, h);
     }
     return GB_CHECK_LAUNCH();
@@ -2111,5 +2821,300 @@ GB_EXPORT int gb_dsv4_interleave_o_halves(const void* left,
         reinterpret_cast<uint4*>(dst),
         rows,
         half_u4);
+    return GB_CHECK_LAUNCH();
+}
+
+GB_EXPORT int gb_dsv4_reduce_sk_f32(const void* partials,
+                                    void* out_f32,
+                                    int sk_local,
+                                    size_t count,
+                                    void* stream) {
+    if (sk_local <= 0 || count == 0 || !partials || !out_f32) return ERR_INVALID;
+    const size_t n4 = (count + 3) / 4;
+    const unsigned blocks = (unsigned)((n4 + 255) / 256);
+    reduce_sk_f32_k<<<blocks, 256, 0, gb_stream(stream)>>>(
+        reinterpret_cast<const float*>(partials),
+        reinterpret_cast<float*>(out_f32),
+        sk_local,
+        count);
+    return GB_CHECK_LAUNCH();
+}
+
+GB_EXPORT int gb_dsv4_moe_scatter_local(const void* shared_partial_f32,
+                                        const void* y,
+                                        const int* picks,
+                                        const int* pinv,
+                                        const void* wpack,
+                                        void* part_out_f32,
+                                        int rows,
+                                        int topk,
+                                        int h,
+                                        int e_lo,
+                                        int e_hi,
+                                        int e_stride,
+                                        const uint64_t* own_mask_ptr,
+                                        void* stream) {
+    if (rows <= 0 || topk <= 0 || h <= 0 || e_stride <= 0 || !y || !picks || !pinv || !wpack || !part_out_f32) {
+        return ERR_INVALID;
+    }
+    const GbOwnMask own_mask = make_own_mask(own_mask_ptr);
+    scatter_local_k<<<(unsigned)rows, 256, 0, gb_stream(stream)>>>(
+        reinterpret_cast<const float*>(shared_partial_f32),
+        reinterpret_cast<const __half*>(y),
+        picks,
+        pinv,
+        reinterpret_cast<const __half*>(wpack),
+        reinterpret_cast<float*>(part_out_f32),
+        topk,
+        h,
+        e_lo,
+        e_hi,
+        e_stride,
+        own_mask);
+    return GB_CHECK_LAUNCH();
+}
+
+GB_EXPORT int gb_dsv4_moe_scatter_local_f16(const void* shared_partial_f32,
+                                            const void* y,
+                                            const int* picks,
+                                            const int* pinv,
+                                            const void* wpack,
+                                            void* part_out_f16,
+                                            int rows,
+                                            int topk,
+                                            int h,
+                                            int e_lo,
+                                            int e_hi,
+                                            int e_stride,
+                                            const uint64_t* own_mask_ptr,
+                                            void* stream) {
+    if (rows <= 0 || topk <= 0 || h <= 0 || e_stride <= 0 || !y || !picks || !pinv || !wpack || !part_out_f16) {
+        return ERR_INVALID;
+    }
+    const GbOwnMask own_mask = make_own_mask(own_mask_ptr);
+    scatter_local_f16_k<<<(unsigned)rows, 256, 0, gb_stream(stream)>>>(
+        reinterpret_cast<const float*>(shared_partial_f32),
+        reinterpret_cast<const __half*>(y),
+        picks,
+        pinv,
+        reinterpret_cast<const __half*>(wpack),
+        reinterpret_cast<__half*>(part_out_f16),
+        topk,
+        h,
+        e_lo,
+        e_hi,
+        e_stride,
+        own_mask);
+    return GB_CHECK_LAUNCH();
+}
+
+GB_EXPORT int gb_dsv4_moe_finalize_part_f16(const void* r0_f16,
+                                            const void* r1_f16,
+                                            void* shared_out_f16,
+                                            void* moe_out_f32,
+                                            size_t count,
+                                            int add_shared_f16,
+                                            void* stream) {
+    if (count == 0 || !r0_f16 || !r1_f16 || !shared_out_f16 || !moe_out_f32) return ERR_INVALID;
+    const size_t n4 = (count + 3) / 4;
+    const unsigned blocks = (unsigned)((n4 + 255) / 256);
+    finalize_moe_part_f16_k<<<blocks, 256, 0, gb_stream(stream)>>>(
+        reinterpret_cast<const __half*>(r0_f16),
+        reinterpret_cast<const __half*>(r1_f16),
+        reinterpret_cast<__half*>(shared_out_f16),
+        reinterpret_cast<float*>(moe_out_f32),
+        count,
+        add_shared_f16);
+    return GB_CHECK_LAUNCH();
+}
+
+GB_EXPORT int gb_dsv4_quant_f16_to_e4m3_row(const void* src_f16,
+                                            void* dst_packed,
+                                            int rows,
+                                            int cols,
+                                            void* stream) {
+    if (rows <= 0 || cols <= 0 || !src_f16 || !dst_packed) return ERR_INVALID;
+    quant_f16_to_e4m3_row_k<<<(unsigned)rows, 256, 0, gb_stream(stream)>>>(
+        reinterpret_cast<const __half*>(src_f16),
+        reinterpret_cast<uint8_t*>(dst_packed),
+        rows,
+        cols);
+    return GB_CHECK_LAUNCH();
+}
+
+GB_EXPORT int gb_dsv4_dequant_interleave_e4m3_to_f16(const void* left_packed,
+                                                     const void* right_packed,
+                                                     void* dst_f16,
+                                                     int rows,
+                                                     int half_cols,
+                                                     void* stream) {
+    if (rows <= 0 || half_cols <= 0 || !left_packed || !right_packed || !dst_f16) return ERR_INVALID;
+    const int n4 = (half_cols + 3) / 4;
+    const dim3 grid((unsigned)((n4 + 255) / 256), (unsigned)rows);
+    dequant_interleave_e4m3_to_f16_k<<<grid, 256, 0, gb_stream(stream)>>>(
+        reinterpret_cast<const uint8_t*>(left_packed),
+        reinterpret_cast<const uint8_t*>(right_packed),
+        reinterpret_cast<__half*>(dst_f16),
+        rows,
+        half_cols);
+    return GB_CHECK_LAUNCH();
+}
+
+GB_EXPORT int gb_dsv4_moe_scatter_local_f16_sh16(const void* shared_partial_f16,
+                                                 const void* y,
+                                                 const int* picks,
+                                                 const int* pinv,
+                                                 const void* wpack,
+                                                 void* part_out_f16,
+                                                 int rows,
+                                                 int topk,
+                                                 int h,
+                                                 int e_lo,
+                                                 int e_hi,
+                                                 int e_stride,
+                                                 const uint64_t* own_mask_ptr,
+                                                 void* stream) {
+    if (rows <= 0 || topk <= 0 || h <= 0 || e_stride <= 0 || !y || !picks || !pinv || !wpack || !part_out_f16) {
+        return ERR_INVALID;
+    }
+    const GbOwnMask own_mask = make_own_mask(own_mask_ptr);
+    scatter_local_f16_sh16_k<<<(unsigned)rows, 256, 0, gb_stream(stream)>>>(
+        reinterpret_cast<const __half*>(shared_partial_f16),
+        reinterpret_cast<const __half*>(y),
+        picks,
+        pinv,
+        reinterpret_cast<const __half*>(wpack),
+        reinterpret_cast<__half*>(part_out_f16),
+        topk,
+        h,
+        e_lo,
+        e_hi,
+        e_stride,
+        own_mask);
+    return GB_CHECK_LAUNCH();
+}
+
+GB_EXPORT int gb_dsv4_moe_scatter_local_e4m3(const void* shared_partial_f32,
+                                             const void* y,
+                                             const int* picks,
+                                             const int* pinv,
+                                             const void* wpack,
+                                             void* dst_packed,
+                                             int rows,
+                                             int topk,
+                                             int h,
+                                             int e_lo,
+                                             int e_hi,
+                                             int e_stride,
+                                             const uint64_t* own_mask_ptr,
+                                             void* stream) {
+    if (rows <= 0 || topk <= 0 || h <= 0 || e_stride <= 0 || !y || !picks || !pinv || !wpack || !dst_packed) {
+        return ERR_INVALID;
+    }
+    const GbOwnMask own_mask = make_own_mask(own_mask_ptr);
+    scatter_local_e4m3_k<<<(unsigned)rows, 256, 0, gb_stream(stream)>>>(
+        reinterpret_cast<const float*>(shared_partial_f32),
+        reinterpret_cast<const __half*>(y),
+        picks,
+        pinv,
+        reinterpret_cast<const __half*>(wpack),
+        reinterpret_cast<uint8_t*>(dst_packed),
+        rows,
+        topk,
+        h,
+        e_lo,
+        e_hi,
+        e_stride,
+        own_mask);
+    return GB_CHECK_LAUNCH();
+}
+
+GB_EXPORT int gb_dsv4_moe_finalize_part_e4m3(const void* r0_packed,
+                                             const void* r1_packed,
+                                             void* shared_out_f16,
+                                             void* moe_out_f32,
+                                             int rows,
+                                             int h,
+                                             int add_shared_f16,
+                                             void* stream) {
+    if (rows <= 0 || h <= 0 || !r0_packed || !r1_packed || !shared_out_f16 || !moe_out_f32) return ERR_INVALID;
+    const int n4 = (h + 3) / 4;
+    const dim3 grid((unsigned)((n4 + 255) / 256), (unsigned)rows);
+    finalize_moe_part_e4m3_k<<<grid, 256, 0, gb_stream(stream)>>>(
+        reinterpret_cast<const uint8_t*>(r0_packed),
+        reinterpret_cast<const uint8_t*>(r1_packed),
+        reinterpret_cast<__half*>(shared_out_f16),
+        reinterpret_cast<float*>(moe_out_f32),
+        rows,
+        h,
+        add_shared_f16);
+    return GB_CHECK_LAUNCH();
+}
+
+GB_EXPORT int gb_dsv4_add_e4m3_pair_to_f16(const void* r0_packed,
+                                           const void* r1_packed,
+                                           void* out_f16,
+                                           int rows,
+                                           int h,
+                                           void* stream) {
+    if (rows <= 0 || h <= 0 || !r0_packed || !r1_packed || !out_f16) return ERR_INVALID;
+    const int n4 = (h + 3) / 4;
+    const dim3 grid((unsigned)((n4 + 255) / 256), (unsigned)rows);
+    add_e4m3_pair_to_f16_k<<<grid, 256, 0, gb_stream(stream)>>>(
+        reinterpret_cast<const uint8_t*>(r0_packed),
+        reinterpret_cast<const uint8_t*>(r1_packed),
+        reinterpret_cast<__half*>(out_f16),
+        rows,
+        h);
+    return GB_CHECK_LAUNCH();
+}
+
+GB_EXPORT int gb_dsv4_add_f16_pair(const void* r0_f16,
+                                   const void* r1_f16,
+                                   void* out_f16,
+                                   size_t count,
+                                   void* stream) {
+    if (count == 0 || !r0_f16 || !r1_f16 || !out_f16) return ERR_INVALID;
+    const size_t n4 = (count + 3) / 4;
+    const unsigned blocks = (unsigned)((n4 + 255) / 256);
+    add_f16_pair_k<<<blocks, 256, 0, gb_stream(stream)>>>(
+        reinterpret_cast<const __half*>(r0_f16),
+        reinterpret_cast<const __half*>(r1_f16),
+        reinterpret_cast<__half*>(out_f16),
+        count);
+    return GB_CHECK_LAUNCH();
+}
+
+GB_EXPORT int gb_dsv4_interleave_f16_to_f32(const void* left_f16,
+                                            const void* right_f16,
+                                            void* dst_f32,
+                                            int rows,
+                                            int half_cols,
+                                            void* stream) {
+    if (rows <= 0 || half_cols <= 0 || !left_f16 || !right_f16 || !dst_f32) return ERR_INVALID;
+    const int n4 = (half_cols + 3) / 4;
+    const dim3 grid((unsigned)((n4 + 255) / 256), (unsigned)rows);
+    interleave_f16_to_f32_k<<<grid, 256, 0, gb_stream(stream)>>>(
+        reinterpret_cast<const __half*>(left_f16),
+        reinterpret_cast<const __half*>(right_f16),
+        reinterpret_cast<float*>(dst_f32),
+        rows,
+        half_cols);
+    return GB_CHECK_LAUNCH();
+}
+
+GB_EXPORT int gb_dsv4_moe_finalize_part(void* moe_out_f32,
+                                        void* shared_out_f16,
+                                        int add_shared_f16,
+                                        size_t count,
+                                        void* stream) {
+    if (count == 0 || !moe_out_f32 || !shared_out_f16) return ERR_INVALID;
+    const size_t n4 = (count + 3) / 4;
+    const unsigned blocks = (unsigned)((n4 + 255) / 256);
+    finalize_moe_part_k<<<blocks, 256, 0, gb_stream(stream)>>>(
+        reinterpret_cast<float*>(moe_out_f32),
+        reinterpret_cast<__half*>(shared_out_f16),
+        add_shared_f16,
+        count);
     return GB_CHECK_LAUNCH();
 }

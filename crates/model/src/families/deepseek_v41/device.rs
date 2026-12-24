@@ -249,6 +249,33 @@ pub enum HeadDevice {
 }
 
 impl HeadDevice {
+    /// Logits `y [rows, vocab]` fp16 of the normed hidden rows `x [rows, hidden]` fp16, whatever form the head is stored in.
+    /// Every row's bits are the same at any row count. `moe` lends the EXL3 form its workspace.
+    #[allow(clippy::too_many_arguments)]
+    pub fn logits(
+        &self,
+        x: &DevBuf,
+        y: &mut DevBuf,
+        rows: usize,
+        hidden: usize,
+        vocab: usize,
+        moe: &mut gb_cuda::dsv4_moe::MoeScratch,
+        st: &gb_cuda::rt::Stream,
+    ) -> Result<(), gb_cuda::rt::CudaError> {
+        use gb_cuda::exl3_linear::{linear_workspace_bytes, Dtype};
+        match self {
+            // fp16 in, bf16 weights, fp16 out. `glue::small_linear_f16w_rows` is not this: it reads bf16 rows and fp16 weights and
+            // writes bf16.
+            HeadDevice::Bf16(w) => gb_cuda::bf16_linear::forward(x, w, y, rows, hidden, vocab, false, st),
+            HeadDevice::Exl3(w) => {
+                // a head can be a half-integer width too (k2 = 3/5/7), so the workspace is sized from the ceiling of k2 / 2 and
+                // the launch is `forward_any` (the k2 kernel at an odd width).
+                let ws = moe.ensure_workspace(linear_workspace_bytes(rows, hidden, vocab, w.k2.div_ceil(2)))?;
+                w.forward_any(x, y, rows, Dtype::F16, Dtype::F16, ws, st)
+            }
+        }
+    }
+
     pub fn bytes(&self) -> u64 {
         match self {
             HeadDevice::Bf16(b) => b.bytes() as u64,
@@ -348,6 +375,10 @@ struct Binder<'a> {
     cfg: &'a DeepseekV41Config,
     w: &'a DeepseekV41Weights,
     ck: &'a Checkpoint,
+    /// The one decode workspace of the EXL3 projections the model runs on its main stream (attention, engram).
+    decode_ws: gb_cuda::fp8_linear::DecodeWorkspace,
+    /// The same for the shared experts, which the model runs on its side stream beside the routed experts.
+    mlp_ws: gb_cuda::fp8_linear::DecodeWorkspace,
     layout: &'a Layout,
     regions: &'a Regions,
     /// The rank's split table, `None` on the single node: the only tensors it cuts at bind time are the FP8 `wq_b` (its row
@@ -449,10 +480,10 @@ impl Binder<'_> {
     }
 
     /// An `[n, k]` FP8 block matrix and its E8M0 scales (or an EXL3 `[k, n]` group), as the kernel takes them.
-    fn fp8(&self, prefix: &str) -> Result<Fp8Weights, ModelError> {
+    fn fp8(&self, prefix: &str, ws: &gb_cuda::fp8_linear::DecodeWorkspace) -> Result<Fp8Weights, ModelError> {
         if let Some(group) = self.ck.groups.get(prefix) {
             let exl = self.exl3(prefix, group.k, group.n)?;
-            return Fp8Weights::from_exl3(exl).map_err(|e| err(format!("{prefix}: {e}")));
+            return Fp8Weights::from_exl3_in(exl, ws).map_err(|e| err(format!("{prefix}: {e}")));
         }
         let weight = format!("{prefix}.weight");
         let e = self.ck.plain.get(&weight).ok_or_else(|| err(format!("deepseek_v41: `{weight}` is not in the pack")))?;
@@ -484,9 +515,9 @@ impl Binder<'_> {
 
     fn mlp(&self, prefix: &str) -> Result<Dsv4Mlp, ModelError> {
         Ok(Dsv4Mlp {
-            w1: self.fp8(&format!("{prefix}w1"))?,
-            w2: self.fp8(&format!("{prefix}w2"))?,
-            w3: self.fp8(&format!("{prefix}w3"))?,
+            w1: self.fp8(&format!("{prefix}w1"), &self.mlp_ws)?,
+            w2: self.fp8(&format!("{prefix}w2"), &self.mlp_ws)?,
+            w3: self.fp8(&format!("{prefix}w3"), &self.mlp_ws)?,
         })
     }
 
@@ -544,7 +575,28 @@ impl Binder<'_> {
             }
         };
         let (wkv, wkv_s) = (self.read(&format!("{attn}wkv.weight"))?, self.read(&format!("{attn}wkv.scale"))?);
-        let (wo_a, wo_a_s) = (self.read(&format!("{attn}wo_a.weight"))?, self.read(&format!("{attn}wo_a.scale"))?);
+        let (wo_a, wo_a_s) = match self.shard {
+            // Each TP rank ONLY ever reads its own `o_group_range` of block-diagonal `wo_a` (in BOTH decode and
+            // prefill via `woa_local`!) — slicing at load time frees 671 MB of dead VRAM/RAM per rank for Engram cache!
+            Some(s) => {
+                let (g0, g_local) = s.o_group_range(cfg.o_groups);
+                let o_in = cfg.heads * cfg.head_dim / cfg.o_groups;
+                let o_lora = cfg.o_lora_rank;
+                let full_w = self.read(&format!("{attn}wo_a.weight"))?;
+                let full_s = self.read(&format!("{attn}wo_a.scale"))?;
+                let w_lo = g0 * o_lora * o_in;
+                let w_hi = (g0 + g_local) * o_lora * o_in;
+                let ktiles = o_in / 32;
+                let s_lo = g0 * (o_lora / 32) * ktiles;
+                let s_hi = (g0 + g_local) * (o_lora / 32) * ktiles;
+                if w_hi <= full_w.len() && s_hi <= full_s.len() {
+                    (full_w[w_lo..w_hi].to_vec(), full_s[s_lo..s_hi].to_vec())
+                } else {
+                    (full_w, full_s)
+                }
+            }
+            None => (self.read(&format!("{attn}wo_a.weight"))?, self.read(&format!("{attn}wo_a.scale"))?),
+        };
         let (wo_b, wo_b_s) = if has_exl3_wob {
             (Vec::new(), Vec::new())
         } else {
@@ -617,11 +669,13 @@ impl Binder<'_> {
                     .map_err(|e| err(format!("layer {index}'s EXL3 wq_b slice: {e}")))?;
             }
             mla.q_heads = exl.n / cfg.head_dim;
-            mla.wq_b = Fp8Weights::from_exl3(exl).map_err(|e| err(format!("layer {index}'s EXL3 wq_b: {e}")))?;
+            mla.wq_b =
+                Fp8Weights::from_exl3_in(exl, &self.decode_ws).map_err(|e| err(format!("layer {index}'s EXL3 wq_b: {e}")))?;
         }
         if has_exl3_wob {
             let exl = self.exl3(&format!("{attn}wo_b"), cfg.o_groups * cfg.o_lora_rank, cfg.hidden)?;
-            mla.wo_b = Fp8Weights::from_exl3(exl).map_err(|e| err(format!("layer {index}'s EXL3 wo_b: {e}")))?;
+            mla.wo_b =
+                Fp8Weights::from_exl3_in(exl, &self.decode_ws).map_err(|e| err(format!("layer {index}'s EXL3 wo_b: {e}")))?;
         }
         let dims = Dsv4Dims {
             hidden: cfg.hidden,
@@ -714,7 +768,17 @@ pub fn bind(
     // **one table a distinct rotation, not one a layer.** 43 layers of this pack rotate with two specs; building the pair a layer cost
     // 0.67 GiB at a 32K context, which admission did not charge for.
     let rope = SharedRope::new(&dcfg, max_seq).map_err(|e| err(format!("deepseek_v41: the RoPE tables: {e}")))?;
-    let b = Binder { cfg, w, ck, layout, regions, shard, preloaded: std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+    let b = Binder {
+        cfg,
+        w,
+        ck,
+        decode_ws: Default::default(),
+        mlp_ws: Default::default(),
+        layout,
+        regions,
+        shard,
+        preloaded: std::cell::RefCell::new(std::collections::BTreeMap::new()),
+    };
     let embed = b.view("embed.weight")?;
     let head = match &w.head {
         super::weights::LmHead::Bf16(_) => HeadDevice::Bf16(b.view("head.weight")?),
@@ -817,9 +881,12 @@ pub fn bind(
         // and, for the re-upload, the experts as the kernel type the drafter's grouped GEMM takes: views of the parts above.
         // A rank of a group binds none (its NextN stages are refused under tensor parallelism — their experts are split —
         // so `DsparkGpu` is never built and `MtpDevice::experts` staying `None` is what keeps it that way)
-        let experts = if b.shard.is_none_or(|sh| sh.replicated_nextn) && m.experts.iter().any(|e| e.as_exl3().is_some()) {
+        let experts = if m.experts.iter().any(|e| e.as_exl3().is_some()) {
             let mut out = Vec::with_capacity(m.experts.len());
             for (e, _) in m.experts.iter().enumerate() {
+                if !b.shard.is_none_or(|sh| sh.owns_nextn_expert(e)) {
+                    continue;
+                }
                 let p = format!("mtp.{}.ffn.experts.{e}.", m.index);
                 out.push(vec![
                     b.exl3(&format!("{p}w1"), cfg.hidden, cfg.moe.intermediate)?,
@@ -840,7 +907,7 @@ pub fn bind(
         engram_dev.push(EngramDevice {
             layer: l,
             state,
-            wkv: b.fp8(&format!("{p}wkv"))?,
+            wkv: b.fp8(&format!("{p}wkv"), &b.decode_ws)?,
             q_weight: b.view(&format!("{p}q_weight"))?,
             k_weight: b.view(&format!("{p}k_weight"))?,
         });
@@ -857,12 +924,14 @@ pub fn bind(
         }
     }
     debug_assert_eq!(rope_bytes, rope.bytes(), "every shared table is used by at least one layer");
-    let mtp_gpu = if gb_cuda::device_available()
-        && cfg.nextn > 0
-        && mtp.len() == cfg.nextn
-        && mtp.iter().all(|m| m.experts.is_some())
-        && matches!(w.head, super::weights::LmHead::Exl3(_))
-    {
+    if w.mtp.iter().any(|m| m.experts.iter().any(|e| e.as_exl3().is_none())) {
+        eprintln!(
+            "rexl3 event=dsv41_draft_off reason=nextn_experts_not_exl3: this pack's NextN experts are not EXL3 groups, so the \
+             DSpark drafter is not built and decode is not speculative"
+        );
+    }
+    let drafts = cfg.nextn > 0 && mtp.len() == cfg.nextn && mtp.iter().all(|m| m.experts.is_some());
+    let mtp_gpu = if gb_cuda::device_available() && drafts {
         use gb_cuda::dsv4_mtp::MtpConfig;
         use gb_cuda::dsv4_mtp_gpu::{DsparkGpu, HcPack, MtpDense, MtpStage, RoutedExperts};
         use gb_cuda::exl3_linear::Dtype;
@@ -903,15 +972,34 @@ pub fn bind(
             let attn = format!("{p}attn.");
             let ffn = format!("{p}ffn.");
             let last = idx + 1 == cfg.nextn;
-            let mut exps = Vec::with_capacity(mcfg.n_routed_experts);
-            for e in 0..mcfg.n_routed_experts {
-                let ep = format!("{ffn}experts.{e}.");
-                exps.push([
-                    b.exl3(&format!("{ep}w1"), mcfg.dim, mcfg.inter_dim)?,
-                    b.exl3(&format!("{ep}w2"), mcfg.inter_dim, mcfg.dim)?,
-                    b.exl3(&format!("{ep}w3"), mcfg.dim, mcfg.inter_dim)?,
-                ]);
-            }
+            let routed = if b.shard.is_none_or(|sh| sh.is_single() || sh.replicated_nextn) {
+                let mut exps = Vec::with_capacity(mcfg.n_routed_experts);
+                for e in 0..mcfg.n_routed_experts {
+                    let ep = format!("{ffn}experts.{e}.");
+                    exps.push([
+                        b.exl3(&format!("{ep}w1"), mcfg.dim, mcfg.inter_dim)?,
+                        b.exl3(&format!("{ep}w2"), mcfg.inter_dim, mcfg.dim)?,
+                        b.exl3(&format!("{ep}w3"), mcfg.dim, mcfg.inter_dim)?,
+                    ]);
+                }
+                RoutedExperts::Exl3(exps)
+            } else {
+                let sh = b.shard.unwrap();
+                let mut exps = Vec::with_capacity(mcfg.n_routed_experts);
+                for e in 0..mcfg.n_routed_experts {
+                    if sh.owns_nextn_expert(e) {
+                        let ep = format!("{ffn}experts.{e}.");
+                        exps.push(Some([
+                            b.exl3(&format!("{ep}w1"), mcfg.dim, mcfg.inter_dim)?,
+                            b.exl3(&format!("{ep}w2"), mcfg.inter_dim, mcfg.dim)?,
+                            b.exl3(&format!("{ep}w3"), mcfg.dim, mcfg.inter_dim)?,
+                        ]));
+                    } else {
+                        exps.push(None);
+                    }
+                }
+                RoutedExperts::Exl3Sparse(exps)
+            };
             let hc_site = |tag: &str| -> Result<HcPack, ModelError> {
                 HcPack::from_parts(
                     mcfg.dim,
@@ -935,7 +1023,7 @@ pub fn bind(
                 window: DevBuf::zeroed(mcfg.window * mcfg.head_dim * 2).map_err(|e| err(format!("mtp window {idx}: {e}")))?,
                 gate: b.view(&format!("{ffn}gate.weight"))?,
                 gate_bias: b.view(&format!("{ffn}gate.bias"))?,
-                routed: RoutedExperts::Exl3(exps),
+                routed,
                 shared_w1: dense(&format!("{ffn}shared_experts.w1"), mcfg.inter_dim, mcfg.dim)?,
                 shared_w3: dense(&format!("{ffn}shared_experts.w3"), mcfg.inter_dim, mcfg.dim)?,
                 shared_w2: dense(&format!("{ffn}shared_experts.w2"), mcfg.dim, mcfg.inter_dim)?,
@@ -951,7 +1039,14 @@ pub fn bind(
                 conf_proj: if last { Some(b.view(&format!("{p}confidence_head.proj.weight"))?) } else { None },
                 conf_bias: if last { Some(DevBuf::from_slice(&[0f32]).map_err(|e| err(e.to_string()))?) } else { None },
                 lm_head: None,
-                lm_head_exl3: if last { Some(b.exl3("head", cfg.hidden, cfg.vocab)?) } else { None },
+                lm_head_exl3: match &w.head {
+                    super::weights::LmHead::Exl3(_) if last => Some(b.exl3("head", cfg.hidden, cfg.vocab)?),
+                    _ => None,
+                },
+                lm_head_bf16: match &w.head {
+                    super::weights::LmHead::Bf16(_) if last => Some(b.view("head.weight")?),
+                    _ => None,
+                },
             };
             stages.push(stg);
         }
@@ -997,6 +1092,8 @@ pub fn bind_experts(
         cfg,
         w,
         ck,
+        decode_ws: Default::default(),
+        mlp_ws: Default::default(),
         layout,
         regions,
         shard: None,
@@ -1058,6 +1155,52 @@ mod tests {
 
     fn real() -> DeepseekV41Config {
         DeepseekV41Config::from_json(&serde_json::from_str(CONFIG).unwrap()).unwrap()
+    }
+
+    /// The bf16 head reads fp16 rows and bf16 weights and writes fp16 logits: every value against an fp32 host product, at the real
+    /// hidden width, and every row the same bits alone as in a window. (A kernel of other formats runs without an error and
+    /// writes noise, so the values are compared, not only the shapes.)
+    #[test]
+    fn a_bf16_head_gives_the_reference_logits_at_any_row_count() {
+        if !gb_cuda::device_available() {
+            eprintln!("not run: no device");
+            return;
+        }
+        let f16_of = |b: u16| gb_exl3::f16::f16_to_f64(b) as f32;
+        let (hidden, vocab, most) = (real().hidden, 1_024usize, 64usize);
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut unit = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0
+        };
+        let x: Vec<u16> = (0..most * hidden).map(|_| gb_exl3::f16::f64_to_f16(4.0 * unit() as f64)).collect();
+        let w: Vec<u16> = (0..vocab * hidden).map(|_| ((0.05 * unit()).to_bits() >> 16) as u16).collect();
+        let st = gb_cuda::rt::Stream::new().unwrap();
+        let mut moe = gb_cuda::dsv4_moe::MoeScratch::new(1, 1, 128, 128, 1).unwrap();
+        let head = HeadDevice::Bf16(DevBuf::from_slice(&w).unwrap());
+        let mut run = |from: usize, rows: usize| -> Vec<u16> {
+            let xd = DevBuf::from_slice(&x[from * hidden..(from + rows) * hidden]).unwrap();
+            let mut y = DevBuf::zeroed(rows * vocab * 2).unwrap();
+            head.logits(&xd, &mut y, rows, hidden, vocab, &mut moe, &st).unwrap();
+            st.sync().unwrap();
+            y.to_vec::<u16>().unwrap()
+        };
+        let all = run(0, most);
+        for r in [0usize, 1, 17, 31, 32, 63] {
+            for j in 0..vocab {
+                let want: f32 =
+                    (0..hidden).map(|c| f16_of(x[r * hidden + c]) * f32::from_bits((w[j * hidden + c] as u32) << 16)).sum();
+                let got = f16_of(all[r * vocab + j]);
+                assert!((got - want).abs() <= 2e-3 * (1.0 + want.abs()), "row {r} token {j}: {got}, the reference is {want}");
+            }
+        }
+        for rows in [1usize, 5, 31, 32, 33] {
+            for from in [0usize, 7, 31] {
+                assert_eq!(run(from, rows), all[from * vocab..(from + rows) * vocab], "{rows} rows from {from}");
+            }
+        }
     }
 
     #[test]

@@ -533,10 +533,16 @@ impl std::fmt::Debug for MmapTable {
 /// The device block size an unaligned read is rounded up to, and the unit an `O_DIRECT` buffer must be aligned to.
 pub const IO_BLOCK: usize = 4096;
 
-/// Worker threads one prefetch's row set is split across: the queue depth of the read pool. A synchronous
-/// `mmap` page fault is queue depth 1 per thread; 24 workers put 24 reads in flight per table on NVMe that does
-/// 1 M+ IOPS at QD64, so the pool is fed wider than the faulting gather ever was.
+/// Threads a gather's dequantisation is split across: CPU work, so it is sized for cores and not for the drive.
 pub const PREFETCH_WORKERS: usize = 24;
+
+/// Threads one prefetch's row reads are split across. Each read is synchronous, so a thread is one read in flight and
+/// this is the read pool's queue depth per table (a chunk reads two tables at once); the threads sleep in the kernel.
+///
+/// Measured on two GB10s serving DeepSeek-V4.1 (4,096-row chunks, about 82K distinct rows a table a chunk): the reads of
+/// one table took about 1,800 ms with 24 threads and 260 ms with 128, and the GPU was idle for nearly all of the
+/// former. 192 threads were no faster than 128.
+pub const READ_WORKERS: usize = 128;
 
 /// A stack page-aligned bounce buffer. `O_DIRECT` rejects any read whose address or length is not a multiple of
 /// the block size, and a 264-byte row sits at an arbitrary offset inside a shard, so every read goes through one
@@ -770,6 +776,11 @@ pub struct Prefetch {
 }
 
 impl Prefetch {
+    /// Whether these reads hold every row of `rows`.
+    fn covers(&self, rows: &[usize]) -> bool {
+        rows.iter().all(|i| self.distinct.binary_search(i).is_ok())
+    }
+
     /// Block until the pool is done and take the bytes. Idempotent.
     fn finish(&mut self) -> Option<Staged> {
         let h = self.filled.take()?;
@@ -786,13 +797,13 @@ impl Drop for Prefetch {
     }
 }
 
-/// Read `distinct.len()` row records of `cols` bytes into one contiguous buffer across [`PREFETCH_WORKERS`]
+/// Read `distinct.len()` row records of `cols` bytes into one contiguous buffer across [`READ_WORKERS`]
 /// threads, each with its own aligned bounce buffers. A failed read zeroes its record and marks the index in
 /// `failed`, which the gather then re-reads through the mapping: a prefetch can lose time, never a byte.
 fn read_rows_into(reader: &ShardReader, distinct: &[usize], out: &mut [u8], cols: usize, failed: &mut [usize]) {
     let per = MmapTable::ROW_BYTES;
     debug_assert_eq!(cols, reader.cols);
-    let workers = PREFETCH_WORKERS.min(distinct.len()).max(1);
+    let workers = READ_WORKERS.min(distinct.len()).max(1);
     let chunk = distinct.len().div_ceil(workers).max(1);
     let (idx_chunks, out_chunks, failed_chunks): (Vec<_>, Vec<_>, Vec<_>) =
         (distinct.chunks(chunk).collect(), out.chunks_mut(chunk * per).collect(), failed.chunks_mut(chunk).collect());
@@ -829,6 +840,249 @@ fn spawn_row_read(
         (out, failed)
     })
 }
+
+// ------------------------------------------------------------------------------------- a decode window's reads, as one batch
+
+/// `REXL3_DSV41_ENGRAM_BATCH=0` turns [`BatchReads`] off: a window's rows are then read through the mapping. The bytes are the
+/// same either way.
+pub const BATCH_ENV: &str = "REXL3_DSV41_ENGRAM_BATCH";
+
+/// Whether [`BATCH_ENV`] leaves the batched reads on (the default).
+pub fn batch_reads_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !gb_cuda::dsv4_moe::runtime_env(BATCH_ENV).is_some_and(|v| v.trim() == "0"))
+}
+
+/// The most distinct rows one batch reads: a full 16-row window's, with no row repeated. A longer list goes to the read pool.
+pub const BATCH_ROWS: usize = 16 * HASH_COLS;
+
+/// Rows of a staged gather from which the dequantisation is worth starting threads for (one row takes well under a microsecond).
+const DEQUANT_POOL_ROWS: usize = 512;
+
+/// A few rows' `O_DIRECT` reads handed to the drive in one system call and collected later.
+///
+/// A decode window needs 24 rows a token from each table, as soon as its token ids are known. Through the mapping that is one
+/// `madvise` a page and one thread a fault, about 2 ms with the GPU idle; the drive itself answers the whole batch in a fraction of
+/// that, while layer 0 runs. The kernel's own asynchronous interface (`io_submit`) needs no thread, and a direct read leaves neither
+/// a cached page nor a page-table entry behind.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod batch {
+    use super::{MmapTable, ShardReader, Staged, BATCH_ROWS, BOUNCE_BYTES, IO_BLOCK};
+
+    /// One row's aligned windows: the fp8 weights', then the scales'. Two blocks each: nothing says a shard aligns the scales, and
+    /// eight bytes across a block's edge take both blocks.
+    const ROW_WINDOW: usize = 2 * BOUNCE_BYTES;
+
+    /// `struct io_event` of `linux/aio_abi.h`.
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct IoEvent {
+        data: u64,
+        obj: u64,
+        res: i64,
+        res2: i64,
+    }
+
+    pub struct BatchReads {
+        reader: ShardReader,
+        ctx: libc::c_ulong,
+        /// `BATCH_ROWS` windows, page aligned. The kernel writes here while `inflight > 0`.
+        buf: *mut u8,
+        /// The rows of the batch in flight, ascending, and where each half starts in its window.
+        rows: Vec<usize>,
+        delta: Vec<[usize; 2]>,
+        /// Halves read whole so far, per row: a row counts when both did.
+        done: Vec<u8>,
+        want: Vec<[usize; 2]>,
+        inflight: usize,
+        pending: bool,
+        /// A wait failed with reads outstanding: the buffer may still be written, so it is never read or handed out again.
+        broken: bool,
+    }
+
+    // SAFETY: the raw buffer is owned by this value alone, and every access goes through `&mut self`.
+    unsafe impl Send for BatchReads {}
+
+    fn layout() -> std::alloc::Layout {
+        std::alloc::Layout::from_size_align(BATCH_ROWS * ROW_WINDOW, IO_BLOCK).expect("a constant layout")
+    }
+
+    impl BatchReads {
+        /// `None` when the kernel refuses a context or the shards cannot be read directly (a buffered `io_submit` blocks).
+        pub fn new(table: &MmapTable) -> Option<Self> {
+            let reader = ShardReader::open(table).ok().filter(ShardReader::uncached)?;
+            let mut ctx: libc::c_ulong = 0;
+            // SAFETY: `ctx` is zeroed, as the call asks, and outlives it.
+            if unsafe { libc::syscall(libc::SYS_io_setup, (2 * BATCH_ROWS) as libc::c_uint, &mut ctx) } != 0 {
+                return None;
+            }
+            // SAFETY: a non-zero, valid layout.
+            let buf = unsafe { std::alloc::alloc(layout()) };
+            let s = Self {
+                reader,
+                ctx,
+                buf,
+                rows: Vec::new(),
+                delta: Vec::new(),
+                done: Vec::new(),
+                want: Vec::new(),
+                inflight: 0,
+                pending: false,
+                broken: false,
+            };
+            (!s.buf.is_null()).then_some(s)
+        }
+
+        /// Start reading `rows` (ascending, distinct, at most [`BATCH_ROWS`]). A row the call could not start is left to the mapping.
+        pub fn submit(&mut self, rows: &[usize]) -> bool {
+            self.drain();
+            self.pending = false;
+            if self.broken || rows.is_empty() || rows.len() > BATCH_ROWS {
+                return false;
+            }
+            self.rows = rows.to_vec();
+            self.done = vec![0; rows.len()];
+            self.delta = vec![[0; 2]; rows.len()];
+            self.want = vec![[0; 2]; rows.len()];
+            let mut cbs: Vec<libc::iocb> = Vec::with_capacity(2 * rows.len());
+            for (q, &idx) in rows.iter().enumerate() {
+                for (h, half) in [&self.reader.embed, &self.reader.scale].into_iter().enumerate() {
+                    let abs = half.base + (idx * half.width) as u64;
+                    let start = abs & !(IO_BLOCK as u64 - 1);
+                    let delta = (abs - start) as usize;
+                    let n = (delta + half.width).div_ceil(IO_BLOCK) * IO_BLOCK;
+                    // the block the end of the file cuts short cannot be read directly: the mapping has it
+                    if idx >= self.reader.rows || n > BOUNCE_BYTES || start + n as u64 > half.file_len {
+                        continue;
+                    }
+                    self.delta[q][h] = delta;
+                    self.want[q][h] = n;
+                    // SAFETY: a plain C struct for which zero is valid.
+                    let mut cb: libc::iocb = unsafe { std::mem::zeroed() };
+                    cb.aio_data = (2 * q + h) as u64;
+                    cb.aio_lio_opcode = 0; // IOCB_CMD_PREAD
+                    cb.aio_fildes = std::os::fd::AsRawFd::as_raw_fd(&half.direct) as u32;
+                    // SAFETY: window `q` lies inside the allocation, and `n` inside the half's part of it.
+                    cb.aio_buf = unsafe { self.buf.add(q * ROW_WINDOW + h * BOUNCE_BYTES) } as u64;
+                    cb.aio_nbytes = n as u64;
+                    cb.aio_offset = start as i64;
+                    cbs.push(cb);
+                }
+            }
+            let ptrs: Vec<*mut libc::iocb> = cbs.iter_mut().map(|c| c as *mut _).collect();
+            while self.inflight < ptrs.len() {
+                let left = &ptrs[self.inflight..];
+                // SAFETY: the kernel copies the control blocks during the call; the buffers they name live as long as `self`, whose
+                // drop waits for them.
+                let n = unsafe { libc::syscall(libc::SYS_io_submit, self.ctx, left.len() as libc::c_long, left.as_ptr()) };
+                if n <= 0 {
+                    break;
+                }
+                self.inflight += n as usize;
+            }
+            self.pending = true;
+            true
+        }
+
+        /// Wait for every read in flight.
+        fn drain(&mut self) {
+            let mut ev = [IoEvent::default(); 64];
+            while self.inflight > 0 && !self.broken {
+                let max = ev.len().min(self.inflight);
+                let none = std::ptr::null_mut::<libc::timespec>();
+                // SAFETY: `ev` holds `max` events.
+                let n = unsafe {
+                    libc::syscall(
+                        libc::SYS_io_getevents,
+                        self.ctx,
+                        max as libc::c_long,
+                        max as libc::c_long,
+                        ev.as_mut_ptr(),
+                        none,
+                    )
+                };
+                if n < 0 {
+                    if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                        self.broken = true;
+                    }
+                    continue;
+                }
+                for e in &ev[..n as usize] {
+                    let (q, h) = (e.data as usize / 2, e.data as usize % 2);
+                    self.done[q] += u8::from(e.res == self.want[q][h] as i64);
+                }
+                self.inflight -= n as usize;
+            }
+        }
+
+        /// Wait for the batch and take its records; `None` when none was started since the last call.
+        pub fn finish(&mut self) -> Option<Staged> {
+            if !std::mem::take(&mut self.pending) {
+                return None;
+            }
+            self.drain();
+            if self.broken {
+                return None;
+            }
+            let cols = self.reader.cols;
+            let widths = [cols, cols / super::FP8_TILE];
+            let mut bytes = vec![0u8; self.rows.len() * MmapTable::ROW_BYTES];
+            let mut failed = Vec::new();
+            for (q, rec) in bytes.chunks_mut(MmapTable::ROW_BYTES).enumerate() {
+                if self.done[q] != 2 {
+                    failed.push(self.rows[q]);
+                    continue;
+                }
+                let (e, k) = rec.split_at_mut(cols);
+                for (h, dst) in [e, k].into_iter().enumerate() {
+                    // SAFETY: both reads of the row completed whole, so these bytes are written and the kernel is done with them.
+                    let src = unsafe {
+                        std::slice::from_raw_parts(self.buf.add(q * ROW_WINDOW + h * BOUNCE_BYTES + self.delta[q][h]), widths[h])
+                    };
+                    dst.copy_from_slice(src);
+                }
+            }
+            Some(Staged { distinct: std::mem::take(&mut self.rows), bytes, failed })
+        }
+
+        pub fn pending(&self) -> bool {
+            self.pending
+        }
+    }
+
+    impl Drop for BatchReads {
+        fn drop(&mut self) {
+            self.drain();
+            // SAFETY: the context is this value's own; destroying it waits for whatever is still in flight.
+            unsafe { libc::syscall(libc::SYS_io_destroy, self.ctx) };
+            if !self.buf.is_null() && !self.broken {
+                // SAFETY: allocated with this layout, and no read is in flight.
+                unsafe { std::alloc::dealloc(self.buf, layout()) };
+            }
+        }
+    }
+}
+
+/// Without the kernel's asynchronous reads a window's rows come through the mapping.
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+mod batch {
+    pub struct BatchReads;
+    impl BatchReads {
+        pub fn new(_: &super::MmapTable) -> Option<Self> {
+            None
+        }
+        pub fn submit(&mut self, _: &[usize]) -> bool {
+            false
+        }
+        pub fn finish(&mut self) -> Option<super::Staged> {
+            None
+        }
+        pub fn pending(&self) -> bool {
+            false
+        }
+    }
+}
+use batch::BatchReads;
 
 // ---------------------------------------------------------------------------------------------------- the token map
 
@@ -1390,6 +1644,8 @@ pub enum WkvFiles {
 }
 
 const CACHE_SLOTS: usize = 65_536;
+/// The fewest rows worth handing to the read pool.
+const MIN_POOL_ROWS: usize = 32;
 const CACHE_WAYS: usize = 8;
 
 #[inline]
@@ -1517,7 +1773,7 @@ fn assemble_gather_bf16(
             madvise_row(e_base, k_base, idx, libc::MADV_WILLNEED);
         }
     }
-    if distinct.len() >= 8 {
+    if distinct.len() >= if staged.is_some() { DEQUANT_POOL_ROWS } else { 8 } {
         let n_workers = PREFETCH_WORKERS.min(distinct.len()).max(1);
         let chunk = distinct.len().div_ceil(n_workers).max(1);
         std::thread::scope(|s| {
@@ -1574,6 +1830,11 @@ pub struct EngramState {
     cache: std::sync::Mutex<Vec<(usize, [u16; 256])>>,
     /// The chunk's in-flight direct-IO prefetch, or `None` between chunks. Taken by the layer's `Op::Engram`.
     pending: std::sync::Mutex<Option<Prefetch>>,
+    /// The NEXT chunk's reads, started once this chunk's gather was done ([`Self::prefetch_ahead`]). [`Self::begin_prefetch`] takes them
+    /// over when they cover the rows it plans; anything else drops them.
+    ahead: Option<Prefetch>,
+    /// A decode window's rows, read as one batch. `None`: off, or the kernel or the filesystem refused it.
+    batch: std::sync::Mutex<Option<BatchReads>>,
     hidden: usize,
     head_dim: usize,
     layer_slot: usize,
@@ -1671,6 +1932,7 @@ impl EngramState {
         let pad = hash.pad();
         let _ = (d, rows);
         let init_cache = Vec::new();
+        let batch = if batch_reads_on() { BatchReads::new(&table) } else { None };
         Ok(Self {
             table,
             hash,
@@ -1681,6 +1943,8 @@ impl EngramState {
             slots: (0..slots).map(|_| Slot::new(pad)).collect(),
             cache: std::sync::Mutex::new(init_cache),
             pending: std::sync::Mutex::new(None),
+            ahead: None,
+            batch: std::sync::Mutex::new(batch),
             hidden,
             head_dim: d,
             layer_slot,
@@ -1752,7 +2016,8 @@ impl EngramState {
     pub fn prefetch_batch(&self, slot: usize, tokens: &[i32]) {
         #[cfg(target_os = "linux")]
         {
-            if tokens.len() > 16 {
+            // a batched window reads its rows itself, at its start
+            if tokens.len() > 16 || self.batch.lock().is_ok_and(|b| b.is_some()) {
                 return;
             }
             let Some(mut sim) = self.slots.get(slot).cloned() else { return };
@@ -1945,43 +2210,76 @@ impl EngramState {
     pub fn begin_prefetch(&mut self, segments: &[(usize, &[i32])]) -> usize {
         // an unclaimed prefetch from a previous chunk (a decode step in between, an errored chunk) is dropped here
         *self.pending.lock().unwrap() = None;
-        let cols = self.table.cols();
-        if cols != 256 || segments.is_empty() {
-            return 0;
+        let ahead = self.ahead.take();
+        let distinct = self.chunk_misses(segments);
+        let n = distinct.len();
+        let next = match ahead {
+            Some(a) if n >= MIN_POOL_ROWS && a.covers(&distinct) => Some(a),
+            _ if self.batch.lock().unwrap().as_mut().is_some_and(|b| b.submit(&distinct)) => return n,
+            _ => self.start_reads(distinct),
+        };
+        let started = next.is_some();
+        *self.pending.lock().unwrap() = next;
+        if started {
+            n
+        } else {
+            0
+        }
+    }
+
+    /// Start reading the rows `slot` will need when `tokens` follow what its ring holds now: the next prefill chunk's, called once this
+    /// chunk's gather has stored its own tokens. A hint only: the next [`Self::begin_prefetch`] plans its chunk as always and uses these
+    /// reads when they cover it, so a wrong hint costs reads and never a byte of the result.
+    pub fn prefetch_ahead(&mut self, slot: usize, tokens: &[i32]) -> usize {
+        self.ahead = None;
+        let distinct = self.chunk_misses(&[(slot, tokens)]);
+        let n = distinct.len();
+        self.ahead = self.start_reads(distinct);
+        if self.ahead.is_some() {
+            n
+        } else {
+            0
+        }
+    }
+
+    /// The distinct table rows a chunk needs from the drive, ascending: its plan less what the dequant cache holds.
+    fn chunk_misses(&self, segments: &[(usize, &[i32])]) -> Vec<usize> {
+        if self.table.cols() != 256 || segments.is_empty() {
+            return Vec::new();
         }
         let max_rows = self.table.rows();
         let mut misses = plan_chunk_rows(&self.hash, &self.map, self.layer_slot, &self.slots, segments, max_rows);
-        if misses.is_empty() {
-            return 0;
-        }
         // rows the dequant cache already holds need no I/O at all
         if let Ok(cache) = self.cache.lock() {
             if !cache.is_empty() {
                 misses.retain(|&idx| cache_get(&cache, idx).is_none());
             }
         }
-        if misses.is_empty() {
-            return 0;
+        misses
+    }
+
+    /// Hand `distinct` to the read pool. `None` when there is nothing worth a pool: a tail chunk of a few rows is cheaper to fault (and
+    /// the mapped path is bit-identical).
+    fn start_reads(&self, distinct: Vec<usize>) -> Option<Prefetch> {
+        if distinct.len() < MIN_POOL_ROWS {
+            return None;
         }
-        // a tail chunk of a few rows is cheaper to fault than to hand to a pool (and the mapped path is bit-identical)
-        if misses.len() < 32 {
-            return 0;
-        }
-        let distinct = misses;
-        let Ok(reader) = ShardReader::open(&self.table) else { return 0 };
-        let reader = std::sync::Arc::new(reader);
-        let filled = spawn_row_read(std::sync::Arc::clone(&reader), distinct.clone(), cols);
-        *self.pending.lock().unwrap() = Some(Prefetch { distinct: distinct.clone(), filled: Some(filled) });
-        distinct.len()
+        let reader = std::sync::Arc::new(ShardReader::open(&self.table).ok()?);
+        let filled = spawn_row_read(reader, distinct.clone(), self.table.cols());
+        Some(Prefetch { distinct, filled: Some(filled) })
     }
 
     /// Whether a prefetch is in flight (the chunk read its rows ahead of its Engram op).
     pub fn prefetch_pending(&self) -> bool {
-        self.pending.lock().map(|p| p.is_some()).unwrap_or(false)
+        self.pending.lock().is_ok_and(|p| p.is_some())
+            || self.batch.lock().is_ok_and(|b| b.as_ref().is_some_and(BatchReads::pending))
     }
 
     /// Join the chunk's prefetch and take its staged rows. `None` when nothing is in flight.
     fn take_staged(&self) -> Option<Staged> {
+        if let Some(staged) = self.batch.lock().ok()?.as_mut().and_then(BatchReads::finish) {
+            return Some(staged);
+        }
         let mut pending = self.pending.lock().ok()?;
         pending.as_mut()?.finish()
     }
@@ -2075,12 +2373,12 @@ mod tests {
     use std::io::Write;
 
     /// A map that must validate: `129_280` entries, `99_092` distinct ids, and small token ids pass through unchanged.
-    fn synthetic_map() -> TokenMap {
+    pub(super) fn synthetic_map() -> TokenMap {
         let ids = (0..TOKEN_MAP_LEN).map(|i| (i % COMPRESSED_VOCAB) as u32).collect();
         TokenMap::from_ids(ids).unwrap()
     }
 
-    fn small_cfg() -> EngramConfig {
+    pub(super) fn small_cfg() -> EngramConfig {
         EngramConfig {
             layer_ids: vec![1, 14],
             num_embeddings: vec![384_006_168, 384_016_682],
@@ -3173,6 +3471,74 @@ mod direct_io_tests {
         assemble_gather_bf16(&fx.table, &mut [], Some(&staged), &all_rows, &mut prefetched).unwrap();
         assert!(prefetched == reference, "the O_DIRECT gather differs from the per-position reference");
         assert!(prefetched == plain, "the two gather paths disagree");
+    }
+
+    /// A decode window's batch: the bytes of the mapping for every row, over reuse, an abandoned batch and a row at the file's end.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn a_batched_window_reads_the_mappings_bytes() {
+        let fx = Fixture::new("batch");
+        let Some(mut b) = BatchReads::new(&fx.table) else {
+            eprintln!("skipped: no direct asynchronous reads in the temporary directory");
+            return;
+        };
+        assert!(b.finish().is_none(), "nothing was started");
+        assert!(
+            !b.submit(&[]) && !b.submit(&(0..BATCH_ROWS + 1).collect::<Vec<_>>()),
+            "an empty or an over-long batch is refused"
+        );
+        for round in 0..6u32 {
+            let tokens: Vec<u32> = (0..1 + 3 * round).map(|i| 100 + 7 * round + i).collect();
+            let all_rows = gather_rows(&tokens);
+            let mut distinct = all_rows.clone();
+            distinct.push(ROWS - 1);
+            distinct.sort_unstable();
+            distinct.dedup();
+            if round % 2 == 1 {
+                // a window that ended before its gather leaves its reads behind; the next batch must not see them
+                assert!(b.submit(&[0, 1, 2]));
+            }
+            assert!(b.submit(&distinct) && b.pending());
+            let staged = b.finish().expect("the batch was started");
+            assert!(!b.pending() && b.finish().is_none(), "a batch is taken once");
+            assert_eq!(staged.distinct(), distinct.as_slice());
+            // exactly the rows with a half in the file's last, partial block are left to the mapping
+            let whole = (SCALE_OFF as usize + ROWS * (COLS / FP8_TILE)) / IO_BLOCK * IO_BLOCK;
+            let tail: Vec<usize> =
+                distinct.iter().copied().filter(|&r| SCALE_OFF as usize + (r + 1) * (COLS / FP8_TILE) > whole).collect();
+            assert!(tail.contains(&(ROWS - 1)));
+            assert_eq!(staged.failed, tail);
+            for &idx in &distinct {
+                if let Some(rec) = staged.get(idx) {
+                    let (e, k) = fx.table.row(idx);
+                    assert!(rec == [e, k].concat().as_slice(), "row {idx} differs from the mapping");
+                }
+            }
+            let mut got = vec![0u16; all_rows.len() * 256];
+            assemble_gather_bf16(&fx.table, &mut [], Some(&staged), &all_rows, &mut got).unwrap();
+            assert!(got == reference_gather(&fx.table, &all_rows), "a batched gather differs from the reference");
+        }
+    }
+
+    #[test]
+    fn the_next_chunks_rows_are_known_once_this_chunk_is_stored() {
+        let (cfg, map) = (super::tests::small_cfg(), super::tests::synthetic_map());
+        let h = NgramHash::new(&cfg, &map).unwrap();
+        let ids: Vec<i32> = (0..96).map(|i| 100 + (i * 7) % 61).collect();
+        let (cur, next) = ids.split_at(40);
+        let mut ring = Slot::new(h.pad());
+        let cold = plan_chunk_rows(&h, &map, 0, &[ring.clone()], &[(0, next)], usize::MAX);
+        for &t in cur {
+            ring.push(i64::from(map.get(t as u32).unwrap()));
+        }
+        let ahead = plan_chunk_rows(&h, &map, 0, &[ring.clone()], &[(0, next)], usize::MAX);
+        assert_ne!(ahead, cold, "the n-grams that reach back across the chunk edge must be the real ones");
+        let reads = Prefetch { distinct: ahead.clone(), filled: None };
+        assert!(reads.covers(&ahead));
+        // a chunk cut short (a snapshot cut inside the slice) is covered; one that runs further, or starts elsewhere, is not
+        assert!(reads.covers(&plan_chunk_rows(&h, &map, 0, &[ring.clone()], &[(0, &next[..20])], usize::MAX)));
+        assert!(!reads.covers(&cold));
+        assert!(!reads.covers(&plan_chunk_rows(&h, &map, 0, &[ring], &[(0, &[&next[..], &[190, 191]].concat())], usize::MAX)));
     }
 
     #[test]

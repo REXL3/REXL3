@@ -1068,11 +1068,20 @@ mod tree_safety_tests {
         for family in std::fs::read_dir(&root).unwrap().flatten() {
             let Ok(models) = std::fs::read_dir(family.path()) else { continue };
             for model in models.flatten() {
-                let f = model.path().join("config/sampling_defaults.json");
-                if f.is_file() {
-                    n += 1;
-                    let m = ModeDefaults::from_file(&f).unwrap_or_else(|e| panic!("{e}"));
-                    assert!(m.source["repo"].as_str().is_some_and(|r| r.contains('/')), "{}", f.display());
+                // A runtime entry is either flat (`<model>/config/...`) or versioned (`<model>/LATEST` naming one of
+                // `<model>/v<N>/`); every version a versioned entry ships is checked, not only the one LATEST names.
+                let mut dirs = vec![model.path()];
+                if model.path().join("LATEST").is_file() {
+                    let Ok(versions) = std::fs::read_dir(model.path()) else { continue };
+                    dirs = versions.flatten().map(|v| v.path()).filter(|v| v.is_dir()).collect();
+                }
+                for dir in dirs {
+                    let f = dir.join("config/sampling_defaults.json");
+                    if f.is_file() {
+                        n += 1;
+                        let m = ModeDefaults::from_file(&f).unwrap_or_else(|e| panic!("{}: {e}", f.display()));
+                        assert!(m.source["repo"].as_str().is_some_and(|r| r.contains('/')), "{}", f.display());
+                    }
                 }
             }
         }

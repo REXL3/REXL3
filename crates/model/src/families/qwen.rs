@@ -123,6 +123,21 @@ impl ModelFamily for QwenFamily {
         Ok(Box::new(engine))
     }
 
+    /// The boot's build: the Qwen3.8 engine from the pack gate's scan, which it would otherwise repeat (the MiniCPM-V path scans its own).
+    fn build_scanned(
+        &self,
+        plan: FamilyPlan,
+        ctx: &BuildCtx<'_>,
+        scanned: crate::serve::ScannedPacks,
+    ) -> Result<Box<dyn ServeEngine>, ModelError> {
+        if !plan.missing_components().is_empty() || is_qwen3_5_moe(&plan.dir) {
+            drop(scanned);
+            return self.build(plan, ctx);
+        }
+        let engine: crate::serve::QwenEngine = crate::serve::build_engine_scanned(ctx.options, scanned)?;
+        Ok(Box::new(engine))
+    }
+
     /// Qwen3.8's smart-resize preprocessing (`gb_vision::Preprocessing`), the one the server has always used; `--max-image-tokens` is
     /// enforced by the server's limits (the image is refused, not shrunk), as before.
     fn image_preprocessor(

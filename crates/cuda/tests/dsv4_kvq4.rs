@@ -869,6 +869,141 @@ fn gpu_index_score_matches_the_host() {
     assert!(worst < 5e-3, "device and host differ by {worst:e}");
 }
 
+/// Prefill and decode score q4 index keys with different kernels. Prefill's must give a row the same bits whatever chunk
+/// it arrives in (one row, a short tail, a wide chunk) and whatever number of positions the call covers, mask exactly
+/// what the scalar kernel masks (whole masked tiles included), and agree with it to rounding.
+#[test]
+fn gpu_prefill_index_scores_are_chunk_invariant_and_agree_with_decode() {
+    if !device_available() {
+        eprintln!("not run: no device");
+        return;
+    }
+    let st = Stream::new().unwrap();
+    let (id, ih, n, npos, start, ratio) = (128usize, 32usize, 70usize, 1000usize, 1500usize, 2usize);
+    let mut r = Rng(0xdddd_0000_0000_0021);
+    let q = down(&r.vec(n * ih * id, -1.0, 1.0));
+    let w: Vec<f32> = (0..n * ih).map(|_| r.uniform(-0.2, 0.2)).collect();
+    let mut keys = down(&latents(&mut r, npos, id, true));
+    for p in 0..npos {
+        qdq_e2m1(&mut keys[p * id..][..id], 32, true);
+    }
+    let keybuf = DevBuf::zeroed(npos * kvq4_index_row_bytes(id)).unwrap();
+    store_dev(&up(&keys), 0, &keybuf, npos, 0, id, 0, 0, &st).unwrap();
+    // blocks of 8 positions, most of them masked, so some 128-position tiles have no live position at all
+    let mask: Vec<u8> = (0..n * npos).map(|i| u8::from(((i % npos) / 8 * 7 + i / npos) % 41 == 0)).collect();
+    let run = |step: bool, r0: usize, rows: usize, npos_call: usize, masked: bool| -> Vec<f32> {
+        let score = DevBuf::from_slice(&vec![77_777f32; rows * npos_call + 64]).unwrap();
+        let cut: Vec<u8> = (r0..r0 + rows).flat_map(|row| mask[row * npos..][..npos_call].to_vec()).collect();
+        let m = DevBuf::from_slice(&cut).unwrap();
+        set_step_attn(step);
+        let rc = index_score_dev(
+            &up(&q[r0 * ih * id..][..rows * ih * id]),
+            &keybuf,
+            &DevBuf::from_slice(&w[r0 * ih..][..rows * ih]).unwrap(),
+            masked.then_some(&m),
+            npos_call,
+            &score,
+            rows,
+            npos_call,
+            ih,
+            id,
+            1.0 / (id as f32).sqrt(),
+            start + r0,
+            ratio,
+            KvFmt::Q4,
+            &st,
+        );
+        set_step_attn(false);
+        rc.unwrap();
+        st.sync().unwrap();
+        let v: Vec<f32> = score.to_vec().unwrap();
+        assert!(v[rows * npos_call..].iter().all(|&x| x == 77_777f32), "the kernel wrote past its output");
+        v[..rows * npos_call].to_vec()
+    };
+    for masked in [false, true] {
+        let whole = run(false, 0, n, npos, masked);
+        let scalar = run(true, 0, n, npos, masked);
+        let mag = scalar.iter().filter(|x| x.is_finite()).fold(0f32, |a, x| a.max(x.abs()));
+        assert!(mag > 0.0 && scalar.iter().any(|x| !x.is_finite()));
+        for (i, (a, b)) in whole.iter().zip(&scalar).enumerate() {
+            assert_eq!(a.is_finite(), b.is_finite(), "masked={masked} element {i}: the kernels mask differently");
+            assert!(!a.is_finite() || (a - b).abs() <= 1e-5 * mag, "masked={masked} element {i}: {a} against {b}");
+        }
+        for (r0, rows, npos_call) in [(0, 1, npos), (69, 1, npos), (64, 6, npos), (3, 33, npos), (0, n, 897), (69, 1, 897)] {
+            let part = run(false, r0, rows, npos_call, masked);
+            for row in 0..rows {
+                for p in 0..npos_call {
+                    assert_eq!(
+                        part[row * npos_call + p].to_bits(),
+                        whole[(r0 + row) * npos + p].to_bits(),
+                        "masked={masked} rows {r0}+{rows} of {npos_call} positions: row {row} position {p}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// **A wide chunk's q4 attention is the f16 attention over the same stored values, bit for bit.** The two take different kernels (the q4
+/// one copies each tile's packed keys ahead of its use), with holes, whole empty tiles and a last tile that is not full in the lists.
+/// Prints what a chunk of 4,096 rows costs in each.
+#[test]
+fn gpu_prefill_attn_on_q4_is_the_f16_attention_of_the_stored_values() {
+    if !device_available() {
+        return;
+    }
+    let st = Stream::new().unwrap();
+    let (hd, heads, window, cmp) = (512usize, 64usize, 4224usize, 3000usize);
+    let mut r = Rng(0xeeee_0000_0000_0011);
+    let plane = |r: &mut Rng, n: usize| -> [DevBuf; 2] {
+        let v = latents(r, n, hd, true);
+        let row = kvq4_row_bytes(hd);
+        let mut packed = vec![0u8; n * row];
+        for (src, dst) in v.chunks_exact(hd).zip(packed.chunks_exact_mut(row)) {
+            let (nope, rope) = src.split_at(hd - ROPE_DIMS);
+            pack_q4_row(nope, rope, true, dst);
+        }
+        [DevBuf::from_slice(&packed).unwrap(), up(&q4_plane(&v, hd, true))]
+    };
+    let ([win4, win16], [cmp4, cmp16]) = (plane(&mut r, window), plane(&mut r, cmp));
+    let sink = DevBuf::from_slice(&(0..heads).map(|h| h as f32 * 0.1 - 3.0).collect::<Vec<_>>()).unwrap();
+    let scale = 1.0 / (hd as f32).sqrt();
+    for (rows, len) in [(16usize, 7usize), (16, 640), (37, 633), (4096, 640)] {
+        let distinct = up(&latents(&mut r, rows.min(64) * heads, hd, false)).to_vec::<u16>().unwrap();
+        let q: Vec<u16> = distinct.iter().copied().cycle().take(rows * heads * hd).collect();
+        let q = DevBuf::from_slice(&q).unwrap();
+        let mut idx = vec![0i32; rows * len];
+        for (i, line) in idx.chunks_exact_mut(len).enumerate() {
+            for (j, x) in line.iter_mut().enumerate() {
+                *x = if j < 128 { (i + j) as i32 } else { (window + (i * 7 + j * 31) % cmp) as i32 };
+                if (i + j) % 29 == 3 || (i % 5 == 2 && (j / 16) % 4 == 1) || (i % 7 == 4 && j < 32) {
+                    *x = -1;
+                }
+            }
+        }
+        let idx = DevBuf::from_slice(&idx).unwrap();
+        let run = |win: &DevBuf, cmp: &DevBuf, wf: KvFmt, cf: KvFmt| -> (Vec<u16>, f64) {
+            let out = DevBuf::from_slice(&vec![0x7bffu16; rows * heads * hd]).unwrap();
+            let mut ms = f64::MAX;
+            for _ in 0..4 {
+                st.sync().unwrap();
+                let t = std::time::Instant::now();
+                attn_dev(&q, win, cmp, window, &sink, &idx, len, len, &out, rows, heads, hd, wf, cf, scale, &st).unwrap();
+                st.sync().unwrap();
+                ms = ms.min(t.elapsed().as_secs_f64() * 1e3);
+            }
+            (out.to_vec().unwrap(), ms)
+        };
+        let (want, base) = run(&win16, &cmp16, KvFmt::F16, KvFmt::F16);
+        for (name, win, wf) in [("q4", &win4, KvFmt::Q4), ("fp16", &win16, KvFmt::F16)] {
+            let (got, ms) = run(win, &cmp4, wf, KvFmt::Q4);
+            eprintln!("prefill attention, {rows} rows x {len} keys: window {name} + q4 {ms:.2} ms, all fp16 {base:.2} ms");
+            let bad = got.iter().zip(&want).position(|(x, y)| x != y);
+            assert_eq!(bad, None, "{rows} rows x {len} keys, window {name}: the first value that differs");
+        }
+    }
+}
+
 /// The decode read at 32K: 128 window rows and a 512-entry selection, per head, q4 against fp16.
 #[test]
 fn gpu_attn_microbench() {

@@ -2,13 +2,14 @@
 //! and 8 sparse-attention layers, a latent mixture of experts on 28 blocks and a dense feed-forward on 4.
 //!
 //! **What exists here.** The reader of the checkpoint's `params.json` ([`config`]), the block recipe, the memory model
-//! ([`memory`]) and the pack layout with its closed-world check ([`inventory`]). The family is probed and planned; its `build`
-//! checks every tensor of the pack against the layout and then refuses by name: the forward and the chat format are not built.
+//! ([`memory`]), the pack layout with its closed-world check ([`inventory`]), the device loader ([`weights`]), the trunk forward
+//! ([`forward`], with its verify windows in [`verify`]), the MTP drafter ([`mtp`], [`mtp_device`]), and the engine's backend over
+//! them ([`backend`], booted by [`engine`]). `build` boots the pack and the server serves it: every one of
+//! [`REQUIRED_COMPONENTS`] is in `BUILT_COMPONENTS` with its row-invariance test, golden hash and oracle comparison (listed
+//! there). The vision tower is not built, so images are refused by name.
 //!
-//! **Not registered yet.** The family is not in `families::FAMILIES`: a registered family's plan must name a chat format the
-//! server registers (`crates/server/tests/family_formats.rs`), and this model's format (Mistral's, over the Tekken tokenizer)
-//! lands separately. The registry line is added with it. Until then nothing in the server reaches this module; its tests build
-//! a registry of their own.
+//! **Registered.** The family is in `families::FAMILIES`; its plan names the chat format the server registers for it
+//! (`mistral_v15`, over the Tekken tokenizer).
 //!
 //! **Two directory shapes are read.** A directory in the publisher's layout has `params.json` and no `config.json`; the
 //! registry finds the family through [`ModelFamily::claims_params`]. A pack this project writes carries a small `config.json`
@@ -26,24 +27,31 @@
 //! `quantization_config`. `probe` reads the shard headers and requires [`FORMAT_WITNESS`], the EXL3 form of a linear every
 //! trunk of this family has, so the published checkpoint (the same linear as a plain `.weight`), an empty file and a file
 //! that is not safetensors are refused by name. That is a witness, not the binding of every tensor to the recipe: `build` binds
-//! them ([`inventory::check_dir`], headers only). `tensor_inventory_nemochonk` stays a required component until the forward
-//! loads its weights through the layout.
+//! them ([`inventory::check_dir`], headers only) before the loader ([`weights`]) reads a byte, so the forward loads its
+//! weights through the layout (`tensor_inventory_nemochonk`).
 
+pub mod backend;
 pub mod config;
+pub mod engine;
 pub mod forward;
+pub mod graph;
 pub mod inventory;
 pub mod memory;
+pub mod mtp;
+pub mod mtp_device;
+pub mod prefix;
+pub mod step;
 pub mod verify;
 pub mod weights;
 
 use crate::error::ModelError;
-use crate::family::{BuildCtx, FamilyError, FamilyPlan, ModelFamily, VisionSpec};
+use crate::family::{BuildCtx, FamilyError, FamilyPlan, ModelFamily, PlanQuery, VisionSpec};
 use config::NemoChonkConfig;
 use gb_engine::ServeEngine;
 use serde_json::Value;
 use std::path::Path;
 
-/// The chat format's id. The server does not register it yet (see the module doc).
+/// The chat format's id (the server registers it: `mistral_v15`, over the Tekken tokenizer).
 pub const CHAT_FORMAT: &str = "mistral_v15";
 /// The tensor whose presence shows a directory is an EXL3 pack of this family: the trellis of the first sublayer's query
 /// projection. The first sublayer is a mixer in every trunk, cut or whole, and a pack stores its projection as an EXL3 group;
@@ -53,8 +61,10 @@ pub const FORMAT_WITNESS: &str = "layers.0.attention.wq.trellis";
 pub const VISION_TOWER: &str = "vision_nemochonk";
 /// The drafters this family offers: the checkpoint's own multi-token-prediction block, and the copy drafter.
 pub const DRAFTERS: [&str; 2] = ["mtp", "copy"];
-/// The components the family needs. None is in `BUILT_COMPONENTS`: each name joins that list in the change that wires its kernel
-/// into this family's forward with its row-invariance test, golden hash and oracle comparison.
+/// The components the family needs, all in `BUILT_COMPONENTS` (the comment there gives the gates each passed): the pack layout,
+/// the three residual streams, the Gated DeltaProduct mixer (24 heads x 3 updates, key 128, value 64), the sparse attention of 16
+/// query heads over one FP8 KV head and its FP8 token indexer, the latent MoE (top 10 of 512 experts at width 768), the dense
+/// feed-forward (12,288), the MTP drafter and the trunk forward.
 pub const REQUIRED_COMPONENTS: [&str; 9] = [
     "tensor_inventory_nemochonk",
     "wide_residual_s3",
@@ -113,10 +123,20 @@ impl ModelFamily for NemoChonkFamily {
         Some(NemoChonkConfig::from_dir(dir).map(|c| inventory::layout(&c)))
     }
 
-    fn build(&self, plan: FamilyPlan, _ctx: &BuildCtx<'_>) -> Result<Box<dyn ServeEngine>, ModelError> {
-        let cfg = NemoChonkConfig::from_dir(&plan.dir).map_err(ModelError::Config)?;
-        inventory::check_dir(&plan.dir, &cfg).map_err(ModelError::Config)?;
-        Err(plan.not_built("the NemoChonk serving engine"))
+    /// The backend snapshots and restores a slot by copy (`prefix`); a hit equals a cold prompt bit for bit (`backend`'s tests, the
+    /// engine's cached-equals-cold test included).
+    fn prefix_cache(&self) -> bool {
+        true
+    }
+
+    /// The slots the boot would hold at each window, from the pack's tensor bytes and the memory free now (`engine::boot_plan`).
+    fn boot_plan(&self, o: &crate::serve::ServeOptions, q: &PlanQuery<'_>) -> Option<Result<String, ModelError>> {
+        Some(engine::boot_plan(o, q))
+    }
+
+    fn build(&self, _plan: FamilyPlan, ctx: &BuildCtx<'_>) -> Result<Box<dyn ServeEngine>, ModelError> {
+        // the loader checks every tensor of the pack against the layout before a byte is read (`inventory::check_dir`)
+        Ok(Box::new(engine::build_engine(ctx.options)?))
     }
 }
 
@@ -345,15 +365,14 @@ mod tests {
     }
 
     #[test]
-    fn build_refuses_by_name_until_the_components_exist() {
-        let missing = missing_components(&REQUIRED_COMPONENTS);
-        assert_eq!(missing, REQUIRED_COMPONENTS, "a component joins BUILT_COMPONENTS only with its wiring and gates");
+    fn every_required_component_is_built_and_the_tower_is_not() {
+        // each name joined BUILT_COMPONENTS with its row-invariance test, golden hash and oracle comparison (the comment there)
+        assert_eq!(missing_components(&REQUIRED_COMPONENTS), Vec::<&str>::new());
         assert!(!BUILT_COMPONENTS.contains(&VISION_TOWER));
         let dir = dir_with("build", &[(PARAMS_FILE, PARAMS), ("model.safetensors", &pack_shard())]);
         let plan = NemoChonkFamily.probe(&dir).unwrap();
-        let e = plan.not_built("the NemoChonk serving engine").to_string();
-        assert!(e.contains("tensor_inventory_nemochonk") && e.contains("forward_nemochonk"), "{e}");
-        assert!(!NemoChonkFamily.prefix_cache(), "no cache until the engine can snapshot a prompt");
+        assert!(plan.missing_components().is_empty(), "{:?}", plan.missing_components());
+        assert!(NemoChonkFamily.prefix_cache(), "the backend snapshots and restores a slot");
     }
 
     #[test]
@@ -434,9 +453,9 @@ mod tests {
         // one proven claim reaches the family
         let one = Registry::new(&[&Greedy(true)]).unwrap();
         assert!(one.probe(&dir).err().unwrap().to_string().contains("the greedy family was reached"));
-        // every registered family leaves the default: none claims this file
-        let e = Registry::global().probe(&dir).err().unwrap().to_string();
-        assert!(e.contains("no family reads this params.json"), "{e}");
+        // the registered family claims it through its params.json, and only it
+        let (family, _) = Registry::global().probe(&dir).unwrap();
+        assert_eq!(family.id(), "nemochonk");
         // and a directory with neither file fails as before, naming config.json
         let empty = dir_with("no-files", &[]);
         assert!(Registry::global().probe(&empty).err().unwrap().to_string().contains("config.json"));

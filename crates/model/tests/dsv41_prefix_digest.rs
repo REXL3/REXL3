@@ -105,12 +105,36 @@ fn the_prefix_state_digest_is_equal_after_a_restore_and_differs_for_stale_or_alt
         b.m.prefix_state_digest(0, n).unwrap()
     };
     assert_eq!(d_at_capture, d_snap, "the same prefix captured twice digests the same");
-    // an altered snapshot (one byte of one layer's window) is seen after its restore
-    if let Some(s) = b.m.snaps.slots[hp.snap as usize].as_mut() {
-        s.windows[3][77] ^= 0x01;
+    // many captures and restores, between two prompts: the live state and the stored copy digest alike after each
+    for (i, len) in (0..100).map(|i| (i, n - (i % 7))) {
+        let snap = b.m.alloc_snapshot().unwrap();
+        b.m.prefix_snapshot(0, snap, len).unwrap();
+        let live = b.m.prefix_state_digest(0, len).unwrap();
+        assert_eq!(live, b.m.prefix_snapshot_digest(snap).unwrap(), "cycle {i}: the stored copy is the live state");
+        b.prefix_restore(0, &hp, n).unwrap();
+        b.m.restore_prefix(0, snap, len).unwrap();
+        assert_eq!(live, b.m.prefix_state_digest(0, len).unwrap(), "cycle {i}: the restore wrote back what was captured");
+        b.m.release_prefix(snap);
     }
-    b.prefix_restore(0, &hp, n).unwrap();
-    assert_ne!(b.m.prefix_state_digest(0, n).unwrap(), d_snap, "one altered byte of the restored state differs");
+    // the warm continuation is the cold one whatever is left after the cut: fewer rows than the tail the upper
+    // layers run over, exactly as many, and more
+    let kept = b.m.snaps.slots[hp.snap as usize].as_ref().unwrap();
+    assert!(!kept.has_tail_layers(), "a cut of a text server stops below the tail layers");
+    for left in [1, 48, 127, 128, 129] {
+        let (cold, _) = prefill(b, &pq[..n + left], 0, &[]);
+        let (split, caps) = prefill(b, &pq[..n + left], 0, &[n]);
+        b.prefix_restore(0, &hp, n).unwrap();
+        let (warm, _) = prefill(b, &pq[..n + left], n, &[]);
+        assert!(split == cold && warm == cold, "{left} rows after the cut");
+        caps.into_iter().for_each(|c| b.prefix_release(c.handle));
+    }
+    // an altered snapshot (one byte of one layer's window) is seen after its restore
+    // (one in the disk arena has its bytes in the file, where the page checksums refuse a change: `snap_disk`'s own test)
+    if let Some(w) = b.m.snaps.slots[hp.snap as usize].as_mut().and_then(|s| s.windows[3].get_mut(77)) {
+        *w ^= 0x01;
+        b.prefix_restore(0, &hp, n).unwrap();
+        assert_ne!(b.m.prefix_state_digest(0, n).unwrap(), d_snap, "one altered byte of the restored state differs");
+    }
     // the cold fallback after a failed restore: the slot holds a restore's (wrong) state, then the prompt from 0 begins it again
     let ho = caps_o.into_iter().next().unwrap().handle;
     b.prefix_restore(0, &ho, other.len() - 64).unwrap();
@@ -143,9 +167,7 @@ fn the_prefix_state_digest_cost_at_the_1m_geometry() {
     let snap_ms = t.elapsed().as_secs_f64() * 1e3;
     let bytes: usize = {
         let s = m.snaps.slots[snap as usize].as_ref().unwrap();
-        s.kv_sources.iter().map(|k| k.compress.len() + k.index_k.len()).sum::<usize>()
-            + s.windows.iter().map(Vec::len).sum::<usize>()
-            + s.mtp_taps.len()
+        s.pages.len() * m.prefix_page_bytes() as usize + s.windows.iter().map(Vec::len).sum::<usize>() + s.mtp_taps.len()
     };
     let t = Instant::now();
     let d0 = m.prefix_state_digest(0, len).unwrap();

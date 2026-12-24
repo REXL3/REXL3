@@ -749,6 +749,73 @@ fn many_rows_equal_one_row_and_host() {
     }
 }
 
+/// The level-1 counts a call leaves for row `r` (bits 31..21 of every key it scored), from its workspace.
+fn level1(st: &Stream, c: &Cache, q8: &DevBuf, wq: &DevBuf, slots: &[i32], pos: &[i32], max_context: usize) -> (Sel, Vec<u32>) {
+    let rows = Rows::from_host(slots, pos).unwrap();
+    let mut ws = IndexWorkspace::new(slots.len(), max_context).unwrap();
+    let mut out = DevBuf::zeroed(slots.len() * TOPK * 4).unwrap();
+    let mut count = DevBuf::zeroed(slots.len() * 4).unwrap();
+    index(st, q8, wq, &c.pages, &c.table, &rows, &mut ws, &mut out, &mut count).unwrap();
+    st.sync().unwrap();
+    let h1 = ws.buf.slice(slots.len() * ws.s_stride * 4, slots.len() * 2048 * 4).to_vec::<u32>().unwrap();
+    (run_index(st, c, q8, wq, slots, pos, max_context), h1)
+}
+
+/// The many-row scan (it walks a 4,096-key tile a block and counts level 1 itself) gives the one-row scan's bits at depth: keys,
+/// level-1 counts and selections of 20 rows over 2 slots, at positions on both sides of the tile, page and half-page edges and past
+/// 131,072 (where a slot's keys no longer fit the L2), each against the row run alone; two of them against the host.
+#[test]
+fn many_rows_equal_one_row_at_depth() {
+    need_gpu!();
+    let st = Stream::new().unwrap();
+    let mut rng = Rng(23);
+    let max_ctx = 200_704;
+    let mut c = Cache::new(&mut rng, 2, max_ctx);
+    c.fill_random(&st, &mut rng, 0, 200_000);
+    c.fill_random(&st, &mut rng, 1, 140_000);
+    let edges = [
+        2_048, 4_095, 4_096, 4_097, 8_191, 8_192, 8_319, 131_071, 131_072, 131_200, 139_999, 150_000, 163_839, 163_840, 199_999,
+        65_535, 65_536, 2_200, 100_000, 123_456,
+    ];
+    let n = edges.len();
+    let slots: Vec<i32> = (0..n).map(|i| if edges[i] >= 140_000 { 0 } else { (i % 2) as i32 }).collect();
+    let pos: Vec<i32> = edges.iter().map(|&p| p as i32).collect();
+    let (q, w) = random_q(&mut rng, n);
+    let (q8, wq, h8, hw) = queries(&st, &q, &w);
+    let (all, h_all) = level1(&st, &c, &q8, &wq, &slots, &pos, max_ctx);
+    for r in 0..n {
+        let (one, h_one) = level1(
+            &st,
+            &c,
+            &dev(&h8[r * IH * ID..(r + 1) * IH * ID]),
+            &dev(&hw[r * IH..(r + 1) * IH]),
+            &slots[r..=r],
+            &pos[r..=r],
+            max_ctx,
+        );
+        let p = pos[r] as usize;
+        assert_eq!(&one.keys[..p + 1], &all.keys[r * all.s_stride..r * all.s_stride + p + 1], "row {r} keys: many vs one");
+        assert_eq!(&h_one[..], &h_all[r * 2048..(r + 1) * 2048], "row {r} level-1 counts: many vs one");
+        assert_eq!(&one.idx[..], &all.idx[r * TOPK..(r + 1) * TOPK], "row {r} selection: many vs one");
+        assert_eq!(h_one.iter().map(|&x| x as usize).sum::<usize>(), p + 1, "row {r}: every key counted once");
+    }
+    // the host on two rows (one past 131,072): the scores and the selection
+    for r in [8usize, 14] {
+        let one_slot = [slots[r]];
+        let one_pos = [pos[r]];
+        let sel = run_index(
+            &st,
+            &c,
+            &dev(&h8[r * IH * ID..(r + 1) * IH * ID]),
+            &dev(&hw[r * IH..(r + 1) * IH]),
+            &one_slot,
+            &one_pos,
+            max_ctx,
+        );
+        check_against_host(&c, &sel, &h8[r * IH * ID..], &hw[r * IH..], &one_slot, &one_pos, "depth, host");
+    }
+}
+
 #[test]
 fn chunked_prefill_equals_whole() {
     need_gpu!();
@@ -793,6 +860,7 @@ fn bytes_of<T: Copy>(v: &[T]) -> &[u8] {
 }
 
 /// Regenerate: REXL3_GOLDEN_WRITE=1 cargo test --release -p gb-cuda --test nck_index golden_nck_index_hashes -- --ignored
+/// The gate: REXL3_GOLDEN_OUT=<file> with the same command writes the hashes to <file> instead of comparing them.
 #[test]
 #[ignore]
 fn golden_nck_index_hashes() {
@@ -816,6 +884,12 @@ fn golden_nck_index_hashes() {
             fnv64(bytes_of(&sel.keys)), // the score order keys of every scored position: the score's bits, not only the set
             fnv64(bytes_of(&sel.idx))
         );
+    }
+    // the GPU gate (`scripts/gpu_gate.sh`) runs this with REXL3_GOLDEN_OUT and diffs the file it names against the committed one;
+    // run by hand, the test compares itself
+    if let Ok(out) = std::env::var("REXL3_GOLDEN_OUT") {
+        std::fs::write(&out, &text).unwrap_or_else(|e| panic!("{out}: {e}"));
+        return;
     }
     let (path, want) = common::golden::check_file("golden_nck_index.txt", &text);
     assert_eq!(text, want, "golden {}", path.display());

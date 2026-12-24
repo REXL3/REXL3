@@ -20,20 +20,42 @@
 //!   the error via the backend's existing error path. The same slice routine with empty cuts
 //!   is the uncached prefill path. Never capture a decode/verify window.
 //!
-//! A cut inside the natural chunk ENDS that slice at the cut. This deliberately costs one
-//! additional pinned W_q pass rather than taking an invalid post-chunk recurrent snapshot:
-//! `prefill_chunk` currently has no in-chunk recurrent-state callback. The path is selected
-//! from the whole prompt, so split and one-row tails use the same pinned GEMM arithmetic.
+//! Where a snapshot is taken. On one node a cut inside the natural chunk is captured INSIDE the
+//! chunk ([`chunk_plan`], [`CutSink`]): the chunk runs to its normal end, so the rows after the cut
+//! share its weight reads, and only the kernels that carry per-slot state are launched in parts
+//! that end at the cut, with the state copied into the arena slot between two parts. Those parts
+//! are the launches the two-slice path makes for the same rows, so the snapshot holds the same bytes:
+//! * GDN `S` and conv history: `gdn::prefill_part_shaped` up to the cut, copy, then the rest (any row);
+//! * PLE ring and the QSA raw-key rings (trunk layers and the MTP layer): `ring_store` of the rows
+//!   up to the cut, copy, then the rest (the conv and the pooling read a ring only for positions
+//!   before the chunk, so they run once over the whole chunk);
+//! * KV pages and pooled-key planes: by reference, a prefix of what the chunk writes (the restore
+//!   scrubs the donor's rows and groups at or past the cut);
+//! * the trunk's stack row before the cut, for the MTP head (below): after the forward;
+//! * the DFlash2 draft window: the chunk's taps are absorbed up to the cut, the window is saved,
+//!   then the rest is absorbed (after the forward: the taps hold the whole chunk).
+//!
+//! The MTP head runs one position ahead: its row at `len` pairs the trunk's stack row `len - 1` with the
+//! token at `len`, and that token is the resumed prompt's, not the donor's. So a snapshot does not keep
+//! the head's row at the cut. It keeps the stack row, and the first chunk after a restore runs the head
+//! for that one row before the trunk (`FlashNextModel::run_owed_mtp_row`), at an aligned cut and inside
+//! a page alike: the head's K, V, raw-key ring and pooled keys are then a cold prefill's.
+//!
+//! A cut on the chunk's boundary is captured after the chunk ([`capture`]). A model that cannot
+//! capture inside a chunk ([`FlashNextModel::captures_in_chunk`]) keeps the older behaviour
+//! ([`slice_end`]): a cut inside the natural chunk ENDS that slice at the cut, one more pinned W_q
+//! pass. The path is selected from the whole prompt, so every split and a one-row tail use the same
+//! pinned GEMM arithmetic.
 
 use super::config::FlashNextConfig;
 use super::memory::{kv_row, KvRow};
-use super::model::{FlashNextModel, PLE_RING, QSA_RING};
+use super::model::{FlashNextGdnPools, FlashNextModel, PLE_RING, QSA_RING};
 use crate::error::ModelError;
 use crate::forward::{Candidates, PrefillPath};
 use crate::kvtables::BLOCK_TOKENS;
 use crate::rows::RowBatch;
 use gb_cuda::qfn_kv::QfnKvFmt;
-use gb_cuda::{qsa, DevBuf};
+use gb_cuda::{qsa, DevBuf, Stream};
 use gb_engine::prefix::{Captured, PrefixCaps, PrefixHandle};
 use gb_engine::RowRequest;
 use gb_sched::prefix::CacheBudget;
@@ -90,6 +112,24 @@ pub fn slice_end(done: usize, total: usize, chunk: usize, cuts: &[usize]) -> usi
     cuts.iter().copied().find(|&c| c > done && c < end).unwrap_or(end)
 }
 
+/// Snapshots one chunk takes inside itself, at most (the model's part table holds one more part than this).
+pub const MAX_CHUNK_CUTS: usize = 4;
+
+/// One node's slice from `done`: its end, and the planned cuts strictly inside it, which are captured in the chunk
+/// ([`CutSink`]). The slice runs to the chunk grid's next boundary whatever the cuts; only a cut beyond
+/// [`MAX_CHUNK_CUTS`] of one chunk ends the slice (it is then captured at the slice's end, like a cut on the boundary).
+pub fn chunk_plan(done: usize, total: usize, chunk: usize, cuts: &[usize]) -> (usize, Vec<usize>) {
+    let end = slice_end(done, total, chunk, &[]);
+    let mut inner: Vec<usize> = cuts.iter().copied().filter(|&c| c > done && c < end).collect();
+    match inner.get(MAX_CHUNK_CUTS).copied() {
+        Some(over) => {
+            inner.truncate(MAX_CHUNK_CUTS);
+            (over, inner)
+        }
+        None => (end, inner),
+    }
+}
+
 /// Layout in one preallocated snapshot slot. All offsets and sizes are bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Layout {
@@ -99,9 +139,9 @@ pub struct Layout {
     pub ple: usize,
     pub qsa_layers: usize,
     pub qsa_ring: usize,
-    /// One MTP K row, V row and one pooled-key plane entry at the boundary.
-    pub mtp_row: usize,
-    pub mtp_pool: usize,
+    /// The trunk's stack row before the cut (fp32 `[hc][h]`), from which the resumed slot's MTP head writes its row at the cut; 0
+    /// without a head.
+    pub mtp_stack: usize,
 }
 impl Layout {
     fn s_at(self, i: usize) -> usize {
@@ -120,7 +160,7 @@ impl Layout {
         self.qsa_at(self.qsa_layers)
     }
     pub fn bytes(self) -> usize {
-        self.mtp_at() + 2 * self.mtp_row + self.mtp_pool
+        self.mtp_at() + self.mtp_stack
     }
     pub fn from_config(cfg: &FlashNextConfig, mtp: bool) -> Self {
         Self {
@@ -130,8 +170,7 @@ impl Layout {
             ple: PLE_RING * cfg.hc_streams * cfg.hidden * 2,
             qsa_layers: cfg.full_layers() + usize::from(mtp),
             qsa_ring: QSA_RING * cfg.indexer_head_dim * 2,
-            mtp_row: if mtp { cfg.kv_heads * cfg.head_dim * 2 } else { 0 },
-            mtp_pool: if mtp { cfg.indexer_head_dim * 2 } else { 0 },
+            mtp_stack: if mtp { cfg.hc_streams * cfg.hidden * 4 } else { 0 },
         }
     }
     fn from_model(m: &FlashNextModel) -> Self {
@@ -172,6 +211,7 @@ pub fn budget_for_bytes_with_kv(cfg: &FlashNextConfig, mtp: bool, kv_fmt: QfnKvF
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Meta {
     len: usize,
+    /// The MTP head had run on every row before the cut, and the slot keeps the stack row before it.
     mtp_done: bool,
     /// The first position of the DFlash2 draft window the snapshot keeps (`None`: no draft, or its context was not sound there).
     draft_lo: Option<usize>,
@@ -229,18 +269,12 @@ impl SnapshotArena {
         {
             return Err(ModelError::Config("Flash-Next prefix budget does not match model allocations".into()));
         }
-        // Every cache plane must be the page the budget prices, or each copy addresses the wrong bytes; the snapshot's one-ahead row
-        // must hold a token row of this format.
+        // Every cache plane must be the page the budget prices, or each copy addresses the wrong bytes.
         let row = kv_row(&m.cfg, kv_fmt);
         if m.kv.iter().chain(m.mtp_kv.iter()).any(|kv| kv.block_bytes() != PageRegions::of(row).page_bytes()) {
             return Err(ModelError::Config(format!(
                 "Flash-Next KV planes are not the {kv_fmt:?} pages the prefix budget prices"
             )));
-        }
-        if mtp && row.total() as usize > layout.mtp_row {
-            return Err(ModelError::Config(
-                "Flash-Next snapshot's MTP row is smaller than a token row of the cache format".into(),
-            ));
         }
         let bytes = budget
             .snapshot_slots
@@ -280,7 +314,7 @@ impl SnapshotArena {
 }
 pub fn caps(arena: &SnapshotArena, fingerprint: &str, pin_name: &str) -> PrefixCaps {
     PrefixCaps {
-        namespace: namespace_of_with_kv_fp8(fingerprint, pin_name, arena.layout.mtp_row != 0, arena.kv_fmt, arena.fp8_prefill),
+        namespace: namespace_of_with_kv_fp8(fingerprint, pin_name, arena.layout.mtp_stack != 0, arena.kv_fmt, arena.fp8_prefill),
         budget: arena.budget,
     }
 }
@@ -307,41 +341,13 @@ pub fn capture(m: &mut FlashNextModel, a: &mut SnapshotArena, slot: usize, len: 
         for (i, ring) in m.qsa_ring.iter().enumerate() {
             a.data.copy_range_from(base + lay.qsa_at(i), ring, slot * lay.qsa_ring, lay.qsa_ring, &m.stream)?;
         }
-        let mtp_done = lay.mtp_row != 0 && m.mtp_done.get(&slot) == Some(&len);
-        // At an aligned cut the MTP one-ahead row lives in a page past all trunk rows.
-        // It is NOT a page in the handle, so save it explicitly (including its pool entry).
-        if mtp_done && len % BLOCK_TOKENS == 0 {
-            let page = *m
-                .kv_tab
-                .blocks_of(slot)
-                .get(len / BLOCK_TOKENS)
-                .ok_or_else(|| ModelError::Request("MTP one-ahead page is missing".into()))? as usize;
-            let cache = m.mtp_kv.as_ref().ok_or_else(|| ModelError::Request("MTP cache is missing".into()))?;
-            let off = page * cache.block_bytes();
-            // The one-ahead token is row 0 of its page: its K and V rows in the cache's format (data, then scales) go to the slot's two
-            // rows, span by span, so a quantized page is never read past its data region into another token's scales.
-            for (plane, plane_base) in [(&cache.k, 0), (&cache.v, lay.mtp_row)] {
-                for (page_off, row_off, n) in PageRegions::of(kv_row(&m.cfg, a.kv_fmt)).token_spans(0) {
-                    if n > 0 {
-                        a.data.copy_range_from(
-                            base + lay.mtp_at() + plane_base + row_off,
-                            plane,
-                            off + page_off,
-                            n,
-                            &m.stream,
-                        )?;
-                    }
-                }
-            }
-            let pool_off = page * qsa::PAGE_BLOCKS * qsa::DK * 2;
-            a.data.copy_range_from(
-                base + lay.mtp_at() + 2 * lay.mtp_row,
-                m.qsa_pool.last().ok_or_else(|| ModelError::Request("MTP pool is missing".into()))?,
-                pool_off,
-                lay.mtp_pool,
-                &m.stream,
-            )?;
+        // The head's row AT the cut is not the prefix's: it holds the donor's next token. The snapshot keeps what the resumed slot
+        // needs to write its own, the trunk's stack row before the cut (still on the device: the chunk that ends here just ran).
+        let stack = m.stack_row(slot, len - 1).filter(|_| lay.mtp_stack != 0 && m.mtp_done.get(&slot) == Some(&len));
+        if let Some((rows, at)) = stack {
+            a.data.copy_range_from(base + lay.mtp_at(), rows, at, lay.mtp_stack, &m.stream)?;
         }
+        let mtp_done = stack.is_some();
         // Enqueue all device copies before retaining references; a later donor write is
         // ordered after these copies on the same stream.
         // the DFlash2 draft's window of this prefix (when the slot's draft context is sound at `len`)
@@ -364,7 +370,8 @@ pub fn capture(m: &mut FlashNextModel, a: &mut SnapshotArena, slot: usize, len: 
 }
 
 /// Restore the full pages by reference, copy the partial page's K/V AND QSA planes to a
-/// private page, then restore all recurrent state, rings and the MTP one-ahead row.
+/// private page, then restore all recurrent state and rings. The MTP head's row at the cut is owed: the
+/// first resumed chunk writes it from the restored stack row and its own token.
 pub fn restore(
     m: &mut FlashNextModel,
     a: &SnapshotArena,
@@ -392,9 +399,6 @@ pub fn restore(
             let dst = m.kv_tab.alloc_block(slot).map_err(|e| ModelError::Request(format!("prefix copy-on-write page: {e:?}")))?
                 as usize;
             copy_page(m, src, dst, len, a.kv_fmt)?;
-        } else if meta.mtp_done {
-            // Keep the aligned one-ahead row in a page the resumed slot owns.
-            m.kv_tab.alloc_block(slot).map_err(|e| ModelError::Request(format!("prefix MTP page: {e:?}")))?;
         }
         m.upload_table()?;
         let lay = a.layout;
@@ -408,34 +412,7 @@ pub fn restore(
             ring.copy_range_from(slot * lay.qsa_ring, &a.data, base + lay.qsa_at(i), lay.qsa_ring, &m.stream)?;
         }
         if meta.mtp_done {
-            if !partial {
-                let page = m.kv_tab.blocks_of(slot)[full] as usize;
-                let regions = PageRegions::of(kv_row(&m.cfg, a.kv_fmt));
-                let kv = m.mtp_kv.as_mut().ok_or_else(|| ModelError::Request("MTP cache is missing".into()))?;
-                let off = page * kv.block_bytes();
-                for (plane, plane_base) in [(&mut kv.k, 0), (&mut kv.v, lay.mtp_row)] {
-                    for (page_off, row_off, n) in regions.token_spans(0) {
-                        if n > 0 {
-                            plane.copy_range_from(
-                                off + page_off,
-                                &a.data,
-                                base + lay.mtp_at() + plane_base + row_off,
-                                n,
-                                &m.stream,
-                            )?;
-                        }
-                    }
-                }
-                let pool_off = page * qsa::PAGE_BLOCKS * qsa::DK * 2;
-                m.qsa_pool.last_mut().ok_or_else(|| ModelError::Request("MTP pool is missing".into()))?.copy_range_from(
-                    pool_off,
-                    &a.data,
-                    base + lay.mtp_at() + 2 * lay.mtp_row,
-                    lay.mtp_pool,
-                    &m.stream,
-                )?;
-            }
-            m.mtp_done.insert(slot, len);
+            m.owe_mtp_row(slot, len, &a.data, base + lay.mtp_at())?;
         }
         if !a.draft_k.is_empty() {
             m.dflash_load_window(slot, meta.draft_lo, len, &a.draft_k, &a.draft_v, handle.snap as usize)?;
@@ -473,10 +450,6 @@ impl PageRegions {
             (rows * self.data, self.data_region() - rows * self.data),
             (self.data_region() + rows * self.scales, BLOCK_TOKENS * self.scales - rows * self.scales),
         ]
-    }
-    /// Token `token`'s row as `(page offset, offset in the snapshot row, bytes)`: its data, then its scales.
-    fn token_spans(self, token: usize) -> [(usize, usize, usize); 2] {
-        [(token * self.data, 0, self.data), (self.data_region() + token * self.scales, self.data, self.scales)]
     }
 }
 
@@ -549,12 +522,120 @@ pub struct SliceRequest<'a> {
     pub cuts: &'a [usize],
     pub chunk: usize,
 }
+/// One snapshot a chunk takes inside itself.
+struct SinkCut {
+    /// The cut: the snapshot is the state after exactly `len` prompt tokens.
+    len: usize,
+    /// Rows of the chunk before the cut.
+    rows: usize,
+    snap: u32,
+    /// The first position the draft absorbs of the rows after this cut (`dflash::ctx_from` at the cut).
+    from_after: usize,
+    draft_lo: Option<usize>,
+}
+
+/// The snapshots a prefill chunk takes inside itself (the module docs say where each piece of state comes from): the arena's
+/// buffers and, per cut, the rows of the chunk before it and its arena slot. The forward calls a `save_*` right after the
+/// launches that leave the state of exactly those rows; every copy is queued on the model's stream, in its order.
+pub struct CutSink<'a> {
+    data: &'a mut DevBuf,
+    draft_k: &'a mut [DevBuf],
+    draft_v: &'a mut [DevBuf],
+    layout: Layout,
+    /// The chunk's slot (a prefill chunk is one sequence).
+    slot: usize,
+    cuts: Vec<SinkCut>,
+    bounds: Vec<usize>,
+    /// The MTP head ran on the chunk and left its state at every cut.
+    mtp_saved: bool,
+}
+impl CutSink<'_> {
+    /// The rows of the chunk before each cut, ascending: where the state-carrying kernels are split.
+    pub(crate) fn bounds(&self) -> &[usize] {
+        &self.bounds
+    }
+    fn base(&self, k: usize) -> usize {
+        self.cuts[k].snap as usize * self.layout.bytes()
+    }
+    /// GDN layer `li`'s state and conv history of the slot, as the part that ends at cut `k` left them.
+    pub(crate) fn save_gdn(&mut self, k: usize, li: usize, pools: &FlashNextGdnPools, st: &Stream) -> Result<(), ModelError> {
+        let (lay, base, slot) = (self.layout, self.base(k), self.slot);
+        self.data.copy_range_from(base + lay.s_at(li), &pools.s[li], slot * lay.s, lay.s, st)?;
+        self.data.copy_range_from(base + lay.conv_at(li), &pools.conv[li], slot * lay.conv, lay.conv, st)?;
+        Ok(())
+    }
+    /// The PLE ring of the slot after the rows before cut `k` were stored.
+    pub(crate) fn save_ple(&mut self, k: usize, ring: &DevBuf, st: &Stream) -> Result<(), ModelError> {
+        let (lay, base, slot) = (self.layout, self.base(k), self.slot);
+        self.data.copy_range_from(base + lay.ple_at(), ring, slot * lay.ple, lay.ple, st)?;
+        Ok(())
+    }
+    /// QSA raw-key ring `i` (a trunk attention layer, or the MTP layer last) of the slot after the rows before cut `k` were stored.
+    pub(crate) fn save_qsa(&mut self, k: usize, i: usize, ring: &DevBuf, st: &Stream) -> Result<(), ModelError> {
+        let (lay, base, slot) = (self.layout, self.base(k), self.slot);
+        self.data.copy_range_from(base + lay.qsa_at(i), ring, slot * lay.qsa_ring, lay.qsa_ring, st)?;
+        Ok(())
+    }
+    /// The trunk's stack row before cut `k` (at byte `at` of `rows`), for the head's row at the cut.
+    fn save_stack(&mut self, k: usize, rows: &DevBuf, at: usize, st: &Stream) -> Result<(), ModelError> {
+        let (lay, base) = (self.layout, self.base(k));
+        self.data.copy_range_from(base + lay.mtp_at(), rows, at, lay.mtp_stack, st)?;
+        Ok(())
+    }
+    /// The MTP head left its state (its raw-key ring) at every cut.
+    pub(crate) fn set_mtp_saved(&mut self) {
+        self.mtp_saved = true;
+    }
+    /// The first position the draft absorbs of the rows after cut `k`.
+    pub(crate) fn from_after(&self, k: usize) -> usize {
+        self.cuts[k].from_after
+    }
+    /// The cut `k` is taken at (prompt tokens).
+    pub(crate) fn len_of(&self, k: usize) -> usize {
+        self.cuts[k].len
+    }
+    /// The draft's window of the slot at cut `k` (`window`: the positions its ring holds for the cut, when its context is sound
+    /// there), right after the absorb of the rows before the cut.
+    pub(crate) fn save_draft(
+        &mut self,
+        k: usize,
+        draft: &crate::draft::Draft,
+        window: Option<std::ops::Range<usize>>,
+        st: &Stream,
+    ) -> Result<(), ModelError> {
+        self.cuts[k].draft_lo = match window.filter(|_| !self.draft_k.is_empty()) {
+            Some(w) => {
+                draft.save_window(self.slot, w.start, w.len(), self.draft_k, self.draft_v, self.cuts[k].snap as usize, st)?;
+                Some(w.start)
+            }
+            None => None,
+        };
+        Ok(())
+    }
+}
+
 /// A slice with planned cuts; caller translates `SliceResult` to the engine's `CutStep`.
 /// A cut at the prompt end is not useful: a strict prefix leaves a row to recompute.
 pub fn slice_with_cuts(m: &mut FlashNextModel, a: &mut SnapshotArena, req: SliceRequest<'_>) -> Result<SliceResult, ModelError> {
+    let in_chunk = m.captures_in_chunk();
+    slice_with_cuts_as(m, a, req, in_chunk)
+}
+
+/// [`slice_with_cuts`] with the place of a snapshot named: `in_chunk` captures the cuts inside the natural chunk in that chunk
+/// ([`chunk_plan`]); without it a cut ends the slice ([`slice_end`]: a model that cannot capture inside a chunk, and the
+/// reference the snapshot-bytes test compares the in-chunk capture with).
+pub(crate) fn slice_with_cuts_as(
+    m: &mut FlashNextModel,
+    a: &mut SnapshotArena,
+    req: SliceRequest<'_>,
+    in_chunk: bool,
+) -> Result<SliceResult, ModelError> {
     let SliceRequest { slot, prompt, done, candidates, cuts, chunk } = req;
     if prompt.is_empty() || done >= prompt.len() || slot >= m.opts.slots || cuts.windows(2).any(|w| w[0] >= w[1]) {
         return Err(ModelError::Request("invalid Flash-Next prefill slice or unordered cuts".into()));
+    }
+    if in_chunk && !m.captures_in_chunk() {
+        return Err(ModelError::Request("this model takes its snapshots between slices".into()));
     }
     if done == 0 {
         m.begin_slot(slot)?;
@@ -565,24 +646,101 @@ pub fn slice_with_cuts(m: &mut FlashNextModel, a: &mut SnapshotArena, req: Slice
         let hist: Vec<i32> = prompt[from..done].iter().map(|&x| x as i32).collect();
         m.ple_tok.store(slot, from, &hist);
     }
-    let cuts = if path(prompt.len()).is_some() { cuts } else { &[] };
+    let total = prompt.len();
+    let cuts = if path(total).is_some() { cuts } else { &[] };
+    let grid = chunk.min(m.opts.prefill_rows);
+    let plan = |at: usize| match in_chunk {
+        true => chunk_plan(at, total, grid, cuts),
+        false => (slice_end(at, total, grid, cuts), Vec::new()),
+    };
     // the DFlash2 draft's context starts at the last window before the prompt's end or before the first cut still to come
-    m.set_dflash_from(slot, super::dflash::ctx_from(prompt.len(), cuts, done));
-    let end = slice_end(done, prompt.len(), chunk.min(m.opts.prefill_rows), cuts);
-    if end < prompt.len() && end >= 2 {
+    m.set_dflash_from(slot, super::dflash::ctx_from(total, cuts, done));
+    let (end, inner) = plan(done);
+    if end < total && end >= 2 {
         // the slice after this one is known now: its n-gram table pages are read while this one runs
-        let after = slice_end(end, prompt.len(), chunk.min(m.opts.prefill_rows), cuts);
-        m.ple_readahead(&prompt[end - 2..after]);
+        m.ple_readahead(&prompt[end - 2..plan(end).0]);
     }
+    // an arena slot for every cut inside the chunk; a cut that finds none is not captured (as `capture` answers `None`)
+    let mut sink_cuts = Vec::with_capacity(inner.len());
+    for &len in &inner {
+        let Some(snap) = a.slots.alloc() else { break };
+        let from_after = super::dflash::ctx_from(total, cuts, len);
+        sink_cuts.push(SinkCut { len, rows: len - done, snap, from_after, draft_lo: None });
+    }
+    let taken: Vec<u32> = sink_cuts.iter().map(|c| c.snap).collect();
     let ids = prompt[done..end].to_vec();
     let b = RowBatch::from_requests(&[RowRequest { slot, first_position: done as u64, tokens: ids }]);
-    let row = m.prefill_chunk(&b, PrefillPath::for_prompt(prompt.len()), (end == prompt.len()).then_some(candidates))?;
-    m.mtp_after_prefill(slot, done, &prompt[done..end], prompt.get(end).copied(), PrefillPath::for_prompt(prompt.len()))?;
-    let captured = if end < prompt.len() && path(prompt.len()).is_some() && cuts.contains(&end) {
-        capture(m, a, slot, end)?.into_iter().collect()
-    } else {
-        Vec::new()
+    let prefill_path = PrefillPath::for_prompt(total);
+    let want = (end == total).then_some(candidates);
+    let run = (|| -> Result<(Option<Candidates>, Vec<Captured>), ModelError> {
+        if sink_cuts.is_empty() {
+            let row = m.prefill_chunk(&b, prefill_path, want)?;
+            m.mtp_after_prefill(slot, done, &prompt[done..end], prompt.get(end).copied(), prefill_path)?;
+            return Ok((row, Vec::new()));
+        }
+        let layout = a.layout;
+        let bounds = sink_cuts.iter().map(|c| c.rows).collect();
+        let mut sink = CutSink {
+            data: &mut a.data,
+            draft_k: &mut a.draft_k,
+            draft_v: &mut a.draft_v,
+            layout,
+            slot,
+            cuts: sink_cuts,
+            bounds,
+            mtp_saved: false,
+        };
+        let row = m.prefill_chunk_cuts(&b, prefill_path, want, Some(&mut sink))?;
+        m.mtp_after_prefill_cuts(slot, done, &prompt[done..end], prompt.get(end).copied(), prefill_path, Some(&mut sink))?;
+        if sink.mtp_saved {
+            // the chunk's stack is still the trunk's last one: the head reads it and writes its own
+            for k in 0..sink.cuts.len() {
+                let (rows, at) = m
+                    .stack_row(slot, sink.len_of(k) - 1)
+                    .ok_or_else(|| ModelError::Request("the chunk's stack rows are not on the device".into()))?;
+                sink.save_stack(k, rows, at, &m.stream)?;
+            }
+        }
+        if let Some(ring) = m.qsa_ring.last().filter(|_| layout.mtp_stack != 0 && !sink.mtp_saved) {
+            // the head did not run on this chunk: its ring is what it was before the chunk, at every cut
+            for k in 0..sink.cuts.len() {
+                sink.save_qsa(k, layout.qsa_layers - 1, ring, &m.stream)?;
+            }
+        }
+        // every device copy is queued; a later donor write is ordered after them on the same stream
+        let mtp_done = layout.mtp_stack != 0 && sink.mtp_saved;
+        let CutSink { cuts: made, .. } = sink;
+        let captured = made
+            .iter()
+            .map(|c| {
+                let pages = m.kv_tab.retain_prefix(slot, c.len.div_ceil(BLOCK_TOKENS));
+                a.slots.meta[c.snap as usize] = Some(Meta { len: c.len, mtp_done, draft_lo: c.draft_lo });
+                Captured { len: c.len, handle: PrefixHandle { snap: c.snap, pages } }
+            })
+            .collect();
+        Ok((row, captured))
+    })();
+    let (row, mut captured) = match run {
+        Ok(r) => r,
+        Err(e) => {
+            for id in taken {
+                a.slots.abandon(id);
+            }
+            return Err(e);
+        }
     };
+    if end < total && path(total).is_some() && cuts.contains(&end) {
+        match capture(m, a, slot, end) {
+            Ok(c) => captured.extend(c),
+            Err(e) => {
+                // the snapshots this chunk already took go back with the error
+                for c in captured {
+                    release(m, a, c.handle)?;
+                }
+                return Err(e);
+            }
+        }
+    }
     Ok(SliceResult { end, row, captured })
 }
 
@@ -599,6 +757,25 @@ mod tests {
         assert_eq!(slice_end(300, 1000, 512, &[300, 900]), 512);
         assert_eq!(slice_end(512, 1000, 512, &[300, 900]), 900);
         assert_eq!(slice_end(900, 1000, 512, &[300, 900]), 1000);
+    }
+    #[test]
+    fn one_node_slices_run_to_the_grid_and_name_the_cuts_inside_them() {
+        // the same prompt as above: the slices are the grid's, the cuts ride inside them
+        assert_eq!(chunk_plan(0, 1000, 512, &[300, 900]), (512, vec![300]));
+        assert_eq!(chunk_plan(512, 1000, 512, &[300, 900]), (1000, vec![900]));
+        // a cut on the chunk's boundary is not inside it (it is captured after the chunk), nor is one at or before `done`
+        assert_eq!(chunk_plan(0, 1000, 512, &[512, 936]), (512, vec![]));
+        assert_eq!(chunk_plan(300, 1000, 512, &[300, 936]), (512, vec![]));
+        // a resumed prefill ends on the absolute grid; the ordinary end cut of a short prompt no longer makes a second slice
+        assert_eq!(chunk_plan(236, 448, 4096, &[384]), (448, vec![384]));
+        assert_eq!(chunk_plan(0, 448, 4096, &[]), (448, vec![]));
+        // no chunk takes more than MAX_CHUNK_CUTS inside itself: the next one ends the slice, and the rest follow
+        assert_eq!(chunk_plan(0, 4000, 4096, &[130, 255, 2047, 2049, 3611, 3936]), (3611, vec![130, 255, 2047, 2049]));
+        assert_eq!(chunk_plan(3611, 4000, 4096, &[130, 255, 2047, 2049, 3611, 3936]), (4000, vec![3936]));
+        // with no cut inside the chunk the plan is `slice_end`'s for every position
+        for done in [0usize, 1, 511, 512, 700, 999] {
+            assert_eq!(chunk_plan(done, 1000, 512, &[]).0, slice_end(done, 1000, 512, &[]));
+        }
     }
     #[test]
     fn arena_book_releases_exactly_once() {
@@ -636,7 +813,7 @@ mod tests {
         assert!(namespace_key_with("pack-a", "pin-1", true, QfnKvFmt::Bf16, true).ends_with("|mtp=true|fp8_prefill=1"));
     }
     #[test]
-    fn snapshot_layout_counts_every_plane_and_the_mtp_ahead_row() {
+    fn snapshot_layout_counts_every_plane_and_the_mtp_stack_row() {
         let c = FlashNextConfig::from_json(
             &serde_json::from_str::<serde_json::Value>(super::super::config::tests::FLASH_NEXT_CONFIG).unwrap(),
         )
@@ -646,8 +823,8 @@ mod tests {
         assert_eq!(l.qsa_layers, 13);
         assert_eq!(l.mtp_at(), l.qsa_at(13));
         assert_eq!(snapshot_bytes(&c, true), l.bytes() as u64);
-        assert_eq!(l.mtp_row, c.kv_heads * c.head_dim * 2);
-        assert_eq!(l.mtp_pool, qsa::DK * 2);
+        assert_eq!(l.mtp_stack, c.hc_streams * c.hidden * 4);
+        assert_eq!(Layout::from_config(&c, false).mtp_stack, 0);
         assert!(page_bytes(&c, true) > page_bytes(&c, false));
         use crate::families::qwen_flash_next::memory::memory_profile;
         use crate::memory::MemoryOptions;
@@ -753,32 +930,13 @@ mod tests {
             }
         }
     }
-    #[test]
-    fn a_token_row_fits_the_snapshot_row_in_every_format() {
-        let c = FlashNextConfig::from_json(
-            &serde_json::from_str::<serde_json::Value>(super::super::config::tests::FLASH_NEXT_CONFIG).unwrap(),
-        )
-        .unwrap();
-        let lay = Layout::from_config(&c, true);
-        for fmt in [QfnKvFmt::Bf16, QfnKvFmt::Int8, QfnKvFmt::Q4] {
-            let regions = PageRegions::of(kv_row(&c, fmt));
-            assert!(regions.data + regions.scales <= lay.mtp_row, "{fmt:?}: a token row outgrows the snapshot's row");
-            for t in [0usize, 1, BLOCK_TOKENS - 1] {
-                let [(d_off, d_row, d_n), (s_off, s_row, s_n)] = regions.token_spans(t);
-                assert_eq!((d_row, d_n), (0, regions.data), "{fmt:?} data of token {t}");
-                assert_eq!((s_row, s_n), (regions.data, regions.scales), "{fmt:?} scales of token {t}");
-                assert!(d_off + d_n <= regions.data_region() && s_off + s_n <= regions.page_bytes(), "{fmt:?} token {t}");
-            }
-        }
-        // bf16 is the snapshot's own K row: its data is the whole row, as before the formats
-        assert_eq!(PageRegions::of(kv_row(&c, QfnKvFmt::Bf16)).token_spans(0)[0].2, lay.mtp_row);
-    }
 
     // Interior-cut restore round-trip, simulated on the host. This models the exact
     // state components `capture` copies and `restore` puts back — full-attention KV
     // pages (shared + copy-on-write partial page with its QSA pool plane), GDN
     // recurrent S and conv state, the PLE ring, the QSA raw-key rings, and the MTP
-    // one-ahead row (explicit at aligned cuts, inside the partial page otherwise) —
+    // head's rows, pooled keys and ring, whose row at the cut the resumed slot writes
+    // itself from the snapshot's stack row —
     // and asserts that a cold prefill of P, then an interior restore at a cut of P
     // followed by the rest of P plus a suffix, leaves the model in exactly the state
     // the cold run of the same full prompt leaves. The simulation is a faithful
@@ -791,7 +949,6 @@ mod tests {
         pub const PAGE: usize = BLOCK_TOKENS;
         const LAYERS: usize = 4; // GDN layers (s + conv each)
         const RING: usize = 128; // QSA ring length
-        const MTP: bool = true;
 
         /// Deterministic token stream (matches the model's "tokens are a pure function of
         /// the prompt" property).
@@ -809,27 +966,26 @@ mod tests {
 
         /// One logical KV page of one full-attention layer: K and V rows plus the QSA
         /// pool plane of the same block (mirrors `page_bytes` = kv + pool per page).
-        /// The MTP one-ahead rows are NOT part of the page planes: they live in the
-        /// MTP layers' own cache (`mtp_kv`), affect drafts only, and their coverage
-        /// depends on the slice grid (the cached==uncached contract allows draft
-        /// differences). The state the cache must reproduce exactly is the pages,
-        /// recurrent state and rings — the MTP row at the cut is asserted separately.
+        /// The MTP head's K, V and pooled keys sit in the same pages (its own planes, the
+        /// trunk's page ids), one position ahead of the trunk.
         #[derive(Clone, PartialEq)]
         struct Page {
-            kv: Vec<u32>,   // K rows then V rows, value = hash of (layer, position, token)
-            pool: Vec<u32>, // one pooled key per 4-token group of the block
+            kv: Vec<u32>,       // K rows then V rows, value = hash of (layer, position, token)
+            pool: Vec<u32>,     // one pooled key per 4-token group of the block
+            mtp: Vec<u32>,      // the head's K rows then V rows
+            mtp_pool: Vec<u32>, // the head's pooled keys, written when a group's fourth row is
         }
 
         /// The per-slot host mirror of `FlashNextModel` state at a cut.
         #[derive(Clone, PartialEq)]
         pub struct SlotState {
-            pages: Vec<u32>,             // physical page ids, position order
-            s: Vec<u32>,                 // GDN S, per layer, per slot
-            conv: Vec<u32>,              // GDN conv, per layer, per slot
-            ple: Vec<u32>,               // PLE device ring, per slot
-            qsa: Vec<Vec<u32>>,          // QSA rings, per layer, per slot
-            mtp_row: Option<(u32, u32)>, // MTP one-ahead K and V row at the cut
-            mtp_pool: Option<u32>,       // the MTP row's pooled key
+            pages: Vec<u32>,        // physical page ids, position order
+            s: Vec<u32>,            // GDN S, per layer, per slot
+            conv: Vec<u32>,         // GDN conv, per layer, per slot
+            ple: Vec<u32>,          // PLE device ring, per slot
+            qsa: Vec<Vec<u32>>,     // QSA rings, per layer, per slot
+            mtp_ring: Vec<u32>,     // the head's raw-key ring
+            mtp_stack: Option<u32>, // the trunk's stack row before the cut
             len: usize,
         }
 
@@ -847,7 +1003,12 @@ mod tests {
             }
             fn alloc(&mut self) -> u32 {
                 let i = self.pages.iter().position(|p| p.is_none()).expect("no free page") as u32;
-                self.pages[i as usize] = Some(Page { kv: vec![0; 2 * PAGE], pool: vec![0; PAGE / 4] });
+                self.pages[i as usize] = Some(Page {
+                    kv: vec![0; 2 * PAGE],
+                    pool: vec![0; PAGE / 4],
+                    mtp: vec![0; 2 * PAGE],
+                    mtp_pool: vec![0; PAGE / 4],
+                });
                 i
             }
             /// `copy_page`: whole page, K/V planes + pool plane, src -> dst, then SCRUB every byte at
@@ -860,9 +1021,12 @@ mod tests {
                 for r in rows..PAGE {
                     p.kv[r] = 0;
                     p.kv[PAGE + r] = 0;
+                    p.mtp[r] = 0;
+                    p.mtp[PAGE + r] = 0;
                 }
                 for g in (len / qsa::CR) % (PAGE / 4)..PAGE / 4 {
                     p.pool[g] = 0;
+                    p.mtp_pool[g] = 0;
                 }
                 self.pages[dst as usize] = Some(p);
             }
@@ -876,11 +1040,21 @@ mod tests {
             conv: Vec<u32>,
             ple: Vec<u32>,
             qsa: Vec<u32>,
+            mtp_ring: Vec<u32>,
+            /// The trunk's stack row of the last position: a function of the whole prefix.
+            stack: u32,
         }
 
         impl Recurrent {
             fn new() -> Self {
-                Self { s: vec![0; LAYERS], conv: vec![0; LAYERS], ple: vec![0; RING], qsa: vec![0; RING] }
+                Self {
+                    s: vec![0; LAYERS],
+                    conv: vec![0; LAYERS],
+                    ple: vec![0; RING],
+                    qsa: vec![0; RING],
+                    mtp_ring: vec![0; RING],
+                    stack: 0,
+                }
             }
         }
 
@@ -893,31 +1067,28 @@ mod tests {
             state: Recurrent,
             pages: Vec<u32>,
             len: usize,
-            /// MTP one-ahead rows (position -> (K, V)) and their pooled keys, in the
-            /// MTP layers' own cache (draft-side; asserted separately).
-            pub mtp_rows: std::collections::HashMap<usize, (u32, u32)>,
-            pub mtp_pool: std::collections::HashMap<usize, u32>,
+            /// The last position the head wrote its row of.
+            mtp_done: usize,
+            /// The stack row a restored slot's first slice writes the head's row at the cut from.
+            owed: Option<u32>,
         }
 
         impl Model {
             pub fn new(npages: usize) -> Self {
-                Self {
-                    store: Store::new(npages),
-                    state: Recurrent::new(),
-                    pages: Vec::new(),
-                    len: 0,
-                    mtp_rows: std::collections::HashMap::new(),
-                    mtp_pool: std::collections::HashMap::new(),
+                Self { store: Store::new(npages), state: Recurrent::new(), pages: Vec::new(), len: 0, mtp_done: 0, owed: None }
+            }
+
+            fn ensure(&mut self, pos: usize) {
+                while self.pages.len() <= pos / PAGE {
+                    let b = self.store.alloc();
+                    self.pages.push(b);
                 }
             }
 
             /// Write one token at absolute position `pos` (writes its KV rows into the
             /// block it belongs to and updates recurrent state).
             fn step(&mut self, pos: usize, tok: u32) {
-                while self.pages.len() <= pos / PAGE {
-                    let b = self.store.alloc();
-                    self.pages.push(b);
-                }
+                self.ensure(pos);
                 let b = self.pages[pos / PAGE] as usize;
                 let page = self.store.pages[b].as_mut().unwrap();
                 let r = pos % PAGE;
@@ -931,6 +1102,7 @@ mod tests {
                 self.state.conv[l] = self.state.conv[l].wrapping_add(tok).wrapping_mul(5);
                 self.state.ple[pos % RING] = self.state.ple[pos % RING].wrapping_add(tok).wrapping_mul(11);
                 self.state.qsa[pos % RING] = self.state.qsa[pos % RING].wrapping_add(tok).wrapping_mul(13);
+                self.state.stack = self.state.stack.wrapping_mul(1_000_003).wrapping_add(tok);
                 self.len = self.len.max(pos + 1);
             }
 
@@ -943,44 +1115,50 @@ mod tests {
             /// `prefill_chunk` + `mtp_after_prefill` at `first..end`, then `capture`
             /// when `end` is a planned cut (mirrors `slice_with_cuts`).
             pub fn run_slice(&mut self, first: usize, end: usize, prompt: &[u32]) {
+                // `run_owed_mtp_row`: the head's row at the cut a slot was restored at
+                if let Some(stack) = self.owed.take() {
+                    self.mtp_write(first, stack, prompt[first]);
+                }
                 for (i, &t) in prompt[first..end].iter().enumerate() {
                     self.step(first + i, t);
-                }
-                // MTP one-ahead row at `end` when the prompt continues past it.
-                if end < prompt.len() {
-                    self.mtp_write(end, prompt[end]);
+                    // the head's row of the next position, when the prompt has one
+                    if let Some(&next) = prompt.get(first + i + 1) {
+                        self.mtp_write(first + i + 1, self.state.stack, next);
+                    }
                 }
             }
 
-            /// `mtp_after_prefill`'s persistent write: the one-ahead K/V row and its
-            /// pool entry at position `pos` (the MTP layers' own cache, separate from
-            /// the trunk pages).
-            fn mtp_write(&mut self, pos: usize, tok: u32) {
-                self.mtp_rows.insert(
-                    pos,
-                    ((pos as u32).wrapping_mul(41).wrapping_add(tok), (pos as u32).wrapping_mul(43).wrapping_add(tok)),
-                );
-                self.mtp_pool.insert(pos, tok.wrapping_mul(19).wrapping_add(pos as u32));
+            /// The head's row at `pos`: K, V and raw key from the stack row before it and its token, and the group's pooled
+            /// key once its fourth row is there (from the ring, so from rows before a cut too).
+            fn mtp_write(&mut self, pos: usize, stack: u32, tok: u32) {
+                self.ensure(pos);
+                let raw = stack.wrapping_mul(41).wrapping_add(tok).wrapping_mul(43).wrapping_add(pos as u32);
+                self.state.mtp_ring[pos % RING] = raw;
+                let page = self.store.pages[self.pages[pos / PAGE] as usize].as_mut().unwrap();
+                let r = pos % PAGE;
+                page.mtp[r] = raw.wrapping_mul(7);
+                page.mtp[PAGE + r] = raw.wrapping_mul(11);
+                if pos % 4 == 3 {
+                    page.mtp_pool[r / 4] =
+                        (pos - 3..=pos).fold(0u32, |h, p| h.wrapping_mul(31).wrapping_add(self.state.mtp_ring[p % RING]));
+                }
+                self.mtp_done = pos;
             }
 
-            /// `capture`: copy the per-slot recurrent state and the MTP one-ahead row,
+            /// `capture`: copy the per-slot recurrent state and the stack row before the cut,
             /// retain the pages, and return the snapshot (the SlotState).
             pub fn capture(&self, len: usize) -> SlotState {
-                assert!(len <= self.len);
-                // The MTP one-ahead row at `len` exists exactly when `mtp_after_prefill`
-                // ran with `next = prompt[len]` — i.e. when a slice ended at `len` with
-                // the prompt continuing past it (a cut is strictly inside). The final
-                // slice of a prompt writes no one-ahead row.
-                let mtp_row = self.mtp_rows.get(&len).copied();
-                let mtp_pool = mtp_row.map(|_| self.mtp_pool[&len]);
+                assert_eq!(len, self.len, "a snapshot is the state after exactly `len` rows");
                 SlotState {
                     pages: self.pages[..len.div_ceil(PAGE)].to_vec(),
                     s: self.state.s.clone(),
                     conv: self.state.conv.clone(),
                     ple: self.state.ple.clone(),
                     qsa: vec![self.state.qsa.clone()],
-                    mtp_row,
-                    mtp_pool,
+                    mtp_ring: self.state.mtp_ring.clone(),
+                    // only when the head ran on every row before the cut: the prompt went on past it (a cut is strictly
+                    // inside; the final slice of a prompt leaves the head one row behind)
+                    mtp_stack: (self.mtp_done == len).then_some(self.state.stack),
                     len,
                 }
             }
@@ -1001,38 +1179,36 @@ mod tests {
                     let src = snap.pages[full];
                     self.store.copy_page(src, dst, snap.len);
                     self.pages.push(dst);
-                } else if MTP && snap.mtp_row.is_some() {
-                    // aligned cut with an MTP row: a fresh page for the one-ahead row
-                    let dst = self.store.alloc();
-                    self.pages.push(dst);
                 }
                 // recurrent state + rings
                 self.state.s = snap.s.clone();
                 self.state.conv = snap.conv.clone();
                 self.state.ple = snap.ple.clone();
                 self.state.qsa = snap.qsa[0].clone();
-                // the MTP one-ahead row and pool entry (the MTP layers' own cache)
-                if let (Some((k, v)), Some(p)) = (snap.mtp_row, snap.mtp_pool) {
-                    self.mtp_rows.insert(snap.len, (k, v));
-                    self.mtp_pool.insert(snap.len, p);
-                }
+                // the head's ring, and the row it owes at the cut
+                self.state.mtp_ring = snap.mtp_ring.clone();
+                self.state.stack = snap.mtp_stack.expect("a snapshot strictly inside a prompt");
+                self.mtp_done = snap.len - 1;
+                self.owed = snap.mtp_stack;
                 self.len = snap.len;
             }
 
             /// The state the cache promises to reproduce: everything that determines the
-            /// model's future outputs (the MTP one-ahead rows are draft-side and are
-            /// asserted separately at the cut).
+            /// model's future outputs, and the MTP head's own rows, pooled keys and ring.
             pub fn observables(&self) -> Vec<u64> {
                 let mut v = Vec::new();
                 for &b in &self.pages {
                     let p = self.store.pages[b as usize].as_ref().unwrap();
                     v.push(p.kv.iter().map(|&x| u64::from(x)).sum());
                     v.push(p.pool.iter().map(|&x| u64::from(x)).sum());
+                    v.extend(p.mtp.iter().chain(&p.mtp_pool).map(|&x| u64::from(x)));
                 }
                 v.push(self.state.s.iter().map(|&x| u64::from(x)).sum());
                 v.push(self.state.conv.iter().map(|&x| u64::from(x)).sum());
                 v.push(self.state.ple.iter().map(|&x| u64::from(x)).sum());
                 v.push(self.state.qsa.iter().map(|&x| u64::from(x)).sum());
+                v.extend(self.state.mtp_ring.iter().map(|&x| u64::from(x)));
+                v.push(self.mtp_done as u64);
                 v
             }
         }
@@ -1090,11 +1266,6 @@ mod tests {
                 "interior restore at cut {cut} (page {}), chunk {chunk}, total {total}: the resumed run diverged from cold",
                 page_plan(cut).0,
             );
-            // The MTP one-ahead row at the cut round-trips exactly (it is the only
-            // MTP row the restore must reproduce; draft coverage beyond it may differ
-            // by slice grid, which is the cached==uncached draft allowance).
-            assert_eq!(restored.mtp_rows.get(&cut), donor.mtp_rows.get(&cut), "MTP row at the cut must round-trip");
-            assert_eq!(restored.mtp_pool.get(&cut), donor.mtp_pool.get(&cut), "MTP pool entry at the cut must round-trip");
         }
 
         #[test]
@@ -1117,10 +1288,10 @@ mod tests {
             let prompt = toks(11, total);
             let mut donor = Model::new(16);
             donor.run_slice(0, total, &prompt);
-            // capture at total (the prompt end) has no one-ahead row: that is the final
-            // slice of a prompt, which is never a cut (a cut is strictly inside).
+            // at the prompt's end the head is one row behind (no next token): that is the
+            // final slice of a prompt, which is never a cut (a cut is strictly inside).
             let snap = donor.capture(total);
-            assert_eq!(snap.mtp_row, None);
+            assert_eq!(snap.mtp_stack, None);
         }
     }
 
@@ -1185,8 +1356,8 @@ mod tests {
             cold.run_slice(0, aligned, &full);
             cold.run_slice(aligned, aligned + suffix.len(), &full);
 
-            // an aligned donor: its slice ends exactly at the cut inside the full prompt, so the
-            // one-ahead MTP row at the cut exists (as a real capture's would)
+            // an aligned donor, whose next token is not the follower's: the head's row at the cut is
+            // the follower's own
             let mut donor = Model::new(2 * total.div_ceil(PAGE) + 16);
             donor.run_slice(0, aligned, &prompt);
             let snap = donor.capture(aligned);
@@ -1202,9 +1373,6 @@ mod tests {
                 cold.observables(),
                 "the aligned restore must equal cold in every plane (KV pages, QSA pool planes, recurrent state, rings)"
             );
-            // the MTP one-ahead row at the cut round-trips exactly
-            assert_eq!(restored.mtp_rows.get(&aligned), donor.mtp_rows.get(&aligned));
-            assert_eq!(restored.mtp_pool.get(&aligned), donor.mtp_pool.get(&aligned));
         }
 
         #[test]
@@ -1225,3 +1393,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "prefix_gpu_tests.rs"]
+mod gpu_tests;

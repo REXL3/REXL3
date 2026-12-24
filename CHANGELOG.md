@@ -1,5 +1,59 @@
 # Changelog
 
+## [v0.1.6] - 2026-12-24
+
+- **Three new DeepSeek-V4.1-Flash-1214 runtimes on canonical engine `0.1.6-9e66862c`:** Ships single-node 262K `1.55 bpw` (`deepseek-v4.1-flash-1214`, `34.68 tok/s` decode), single-node 262K `1.55 bpw` defused (`deepseek-v4.1-flash-1214-defused`, `35.34 tok/s` decode, fresh Q200 `91.5%` / BFCL `65.0%`), and two-node 1M `2.84 bpw` TP2 (`deepseek-v4.1-flash-1214-tp2`, `43.75 tok/s` decode, `2,681 tok/s` 50% / `2,339 tok/s` 100% 1M prefill).
+- **+41% faster DeepSeek-V4.1 TP2 decode with 68/68 exactness:** Sharded NextN drafting, attention QKV/o-projection, shared expert, MoE, and LM head across two GB10 ranks with row-count-invariant `f16` partial exchange across `rows = 1..=16` (`drafted_cold == drafted_cached == serial_cached` verified at full 1M context) and 32 GiB disk-backed prefix snapshots.
+- **Lean 8-asset public release:** All 16 GB10 runtimes (13 carried forward from `v0.1.5` plus 3 new `DeepSeek-V4.1-Flash-1214` runtimes) pack into one deterministic `rexl3-runtimes-v0.1.6.tar.gz` archive alongside the `0.1.6-9e66862c` and carried `0.1.5-5b710c61` engine binaries, corresponding source archives, and `rexl3-install.sh`.
+
+
+- **DeepSeek-V4.1-Flash-1214 runtimes (three new packs):** Added single-node 262K `1.55 bpw` (`deepseek-v4.1-flash-1214`), single-node 262K `1.55 bpw` defused (`deepseek-v4.1-flash-1214-defused`), and two-node 1M `2.84 bpw` TP2 (`deepseek-v4.1-flash-1214-tp2`) on canonical engine build `0.1.6-9e66862c`.
+- **Sharded DeepSeek-V4.1 TP2 decode (+41% decode speed) and disk-backed prefix cache:** Sharded NextN drafting, QKV/o-projection, shared expert, MoE, and LM head across two GB10 ranks with row-count-invariant `f16` partial exchange across `rows = 1..=16`, lifting two-node `2.84 bpw` decode to `43.75 tok/s` (`2,681 tok/s` 50% / `2,339 tok/s` 100% 1M prefill) with `68/68` exactness (including 1M full-window `drafted_cold == drafted_cached == serial_cached`) and 32 GiB disk-backed prefix snapshots.
+- **DeepSeek-V4.1 BF16 head, Flash-Next MTP, LFM3, and NemoChonk engine updates:** Included full 40-character engine commit stamps, BF16 head dispatch, Flash-Next in-chunk prefix snapshots and MTP restore fixes, and NemoChonk/LFM3 engine support.
+
+- The `local-validation` check now requires the other maintainer's approval on every release and model pull request, and
+  a review no longer turns it red on a pull request from a fork (#258).
+
+- The intake check's limit on open pull requests per outside author is now 5; it was 3 (#244). Trusted testers with
+  the contributor role stay exempt from it.
+
+- The update check now holds a release pull request while a quality run of a merged change is still open.
+  `updates/main.json` lists those runs, and a listed run can only be replaced by its report
+  (#259).
+
+- Added `tools/swarm_decision/`, a standard-library Python harness for Nemotron 3.5 Decision 8B on REXL3's
+  `POST /v1/decisions`: 25 fixed routing, output-judging and guardrail cases, a golden generator that records the
+  reference server's answers, a parity check that replays them against REXL3 and reports probability delta, argmax
+  match and p50/p95 latency (near-tie argmax flips whose live selected label sits within 0.02 of the reference
+  top label are reported separately and do not fail the gate), a decision regression gate with a 16-row
+  AGPL-3.0-only synthetic router prompt fixture written for REXL3, and a small decision-routed swarm
+  orchestrator. The 16-row fixture is a wiring and
+  label smoke test, not evidence of router quality; with 16 rows the `0.90` and `0.95` agreement defaults allow
+  one flip and zero flips. This is the tools half of the Nemotron 3.5 Decision series tracked in #239. The engine
+  work it calls is #243 (part (a), shared decision-read) plus the upcoming part (b) `nemotron_decision` family
+  and `/v1/decisions` endpoint pull request. Engine source and tools stay in separate pull requests.
+
+- Pull requests to main now get a `tested-engine` check: engine code that merges must be exactly the code the GB10 gates
+  were run on. It does nothing until main carries its first build record, `updates/main.json` (#255).
+
+- Once tested updates are on, an outside contributor's engine pull request can merge here as their own: it needs the
+  record of its tested build and a maintainer's approval of that exact commit. Until then it is imported as before. (#256)
+
+- The contributing guide now describes how tested fixes and new models will reach users from main between releases. It
+  takes effect with the first tested build (#257).
+
+- `verify` and `model-completeness` now run on pull requests from forks. The pinned checkout action refuses a fork's
+  head in a `pull_request_target` workflow unless the workflow opts in, so both required checks failed at checkout on
+  every outside pull request. They opt in on the candidate checkout only, where the head is read as data and never run.
+- `community-intake-labels` now applies labels when the intake check fails, and a failed `verify` prints its error
+  line. Both steps captured the exit status after a failing command, which the step shell never reached.
+
+- Two release-tooling tests that check the release-notes fragment parser no longer fail once a release cut has
+  emptied `changes/unreleased/`. Each now parses a pinned copy of the fragment it checked before, so `verify` on pull
+  requests to `main` passes again after a release.
+
+- Models: glm-5.3/glm-5.3-flash v5, glm-5.3/glm-5.3-flash-tp2 v4, nemotron-3.5/nemotron-3.5-super-vl v5, ling-3.1/ling-3.1-flash-1019 v4, qwen3.8/cyber-frost-3.8 v3, inkling-2/inkling-2-mini v2, qwen4/qwen4-35b-a3b v2, qwen3.8/qwen3.8-flash-next v6, minicpm-v-4.7/minicpm-v-4.7-35b-a3b v4, qwen3.8/qwen3.8-27b v7, deepseek-v4.1/deepseek-v4.1-flash-1017 v4, deepseek-v4.1/deepseek-v4.1-flash-1017-tp2 v4, glm-5.3/red-snow-5.3-flash-tp2 v4, deepseek-v4.1/deepseek-v4.1-flash-1214 v1, deepseek-v4.1/deepseek-v4.1-flash-1214-defused v1, deepseek-v4.1/deepseek-v4.1-flash-1214-tp2 v1.
+
 ## [v0.1.5] - 2026-12-20
 
 - **Unified 5-asset public release:** All 13 GB10 model runtimes ship inside one deterministic `rexl3-runtimes-v0.1.5.tar.gz` archive alongside `rexl3-serve`, `rexl3-cluster`, `rexl3-engine-source`, and `rexl3-install.sh`, collapsing the public release asset list from 40+ files to 5 shared assets (#224).

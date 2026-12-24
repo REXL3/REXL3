@@ -138,6 +138,30 @@ mod ffi {
             workspace_bytes: usize,
             stream: *mut c_void,
         ) -> i32;
+        /// Decode linear over an input the caller rotated into the kernel's layout (`xh`: `[m, k]`
+        /// fp16 row-major for `m <= 16`, the mma A-fragment order for `17 <= m <= 32`): skips
+        /// `rot_in` / `rot_in_frag`, so `xh` holds `suh_buf`'s rotation and the result is
+        /// `gb_exl3_linear_ex`'s bit for bit.
+        #[allow(clippy::too_many_arguments)]
+        pub fn gb_exl3_linear_prerotated_plan(
+            xh: *const c_void,
+            trellis: *const c_void,
+            stride_n: i32,
+            svh: *const c_void,
+            bias: *const c_void,
+            y: *mut c_void,
+            y_dtype: i32,
+            m: i32,
+            k: i32,
+            n: i32,
+            bits: i32,
+            codebook: i32,
+            sk: i32,
+            wk: i32,
+            workspace: *mut c_void,
+            workspace_bytes: usize,
+            stream: *mut c_void,
+        ) -> i32;
         pub fn gb_exl3_reconstruct(
             trellis: *const c_void,
             w: *mut c_void,
@@ -294,6 +318,394 @@ mod ffi {
             scratch_bytes: usize,
             stream: *mut c_void,
         ) -> i32;
+        /// [`gb_exl3_prefill_pinned`] over the bf16 SwiGLU of `gate` and `up`: the input rotation consumes
+        /// `bf16(silu(gate) * up)` directly (no `[m, k]` intermediate in DRAM).
+        #[allow(clippy::too_many_arguments)]
+        pub fn gb_exl3_prefill_pinned_swiglu(
+            gate: *const c_void,
+            up: *const c_void,
+            trellis: *const c_void,
+            suh: *const c_void,
+            svh: *const c_void,
+            bias: *const c_void,
+            y: *mut c_void,
+            y_dtype: i32,
+            m: i32,
+            k: i32,
+            n: i32,
+            bits: i32,
+            codebook: i32,
+            scratch: *mut c_void,
+            scratch_bytes: usize,
+            stream: *mut c_void,
+        ) -> i32;
+        /// [`gb_exl3_prefill_pinned_fp8`] over the bf16 SwiGLU of `gate` and `up`: the fused SwiGLU + rotation +
+        /// E4M3 quantize input stage writes neither the SwiGLU value nor `xh` to DRAM.
+        #[allow(clippy::too_many_arguments)]
+        pub fn gb_exl3_prefill_pinned_fp8_swiglu(
+            gate: *const c_void,
+            up: *const c_void,
+            trellis: *const c_void,
+            suh: *const c_void,
+            svh: *const c_void,
+            bias: *const c_void,
+            y: *mut c_void,
+            y_dtype: i32,
+            m: i32,
+            k: i32,
+            n: i32,
+            k2: i32,
+            codebook: i32,
+            scratch: *mut c_void,
+            scratch_bytes: usize,
+            stream: *mut c_void,
+        ) -> i32;
+        /// Scratch bytes of the fused SwiGLU FFN: [xh: m*max(hidden, inter) fp16][W_q: hidden*inter fp16]
+        /// [c_gate: m*cmax fp32][c_up: m*cmax fp32], each 256-byte aligned, `cmax = max(hidden, inter)`.
+        pub fn gb_exl3_prefill_ffn_scratch_bytes(m: i32, hidden: i32, inter: i32) -> usize;
+        /// Scratch bytes of the fused E4M3 SwiGLU FFN: [xq: m_pad*cmax E4M3][W_q8: hidden*inter E4M3]
+        /// [c_gate: m_pad*cmax (bf16 or fp32)][c_up: m_pad*cmax][rs1, rs3, rs2: m fp32], each 256-byte aligned.
+        pub fn gb_exl3_prefill_fp8_ffn_scratch_bytes(m: i32, hidden: i32, inter: i32) -> usize;
+        /// Fused FP16 SwiGLU FFN: `w2(SwiGLU(w1(x), w3(x)))` with the gate / up / act `[m, inter]` planes kept in
+        /// registers (one launch for rot_out(w1) + rot_out(w3) + SwiGLU + rot_in(w2)); bit-identical to w1 then w3
+        /// then w2's `forward_prefill_pinned_swiglu`.
+        #[allow(clippy::too_many_arguments)]
+        pub fn gb_exl3_prefill_pinned_ffn(
+            x: *const c_void,
+            x_dtype: i32,
+            t1: *const c_void,
+            suh1: *const c_void,
+            svh1: *const c_void,
+            b1: *const c_void,
+            t3: *const c_void,
+            suh3: *const c_void,
+            svh3: *const c_void,
+            b3: *const c_void,
+            t2: *const c_void,
+            suh2: *const c_void,
+            svh2: *const c_void,
+            b2: *const c_void,
+            y: *mut c_void,
+            y_dtype: i32,
+            m: i32,
+            hidden: i32,
+            inter: i32,
+            k2_1: i32,
+            cb1: i32,
+            k2_3: i32,
+            cb3: i32,
+            k2_2: i32,
+            cb2: i32,
+            scratch: *mut c_void,
+            scratch_bytes: usize,
+            stream: *mut c_void,
+        ) -> i32;
+        /// Fused E4M3 SwiGLU FFN: the same four stages per projection as `gb_exl3_prefill_pinned_fp8`, with the two
+        /// `c` planes finished, SwiGLU'd, rotated and quantized for w2 in one launch; bit-identical to w1 then w3
+        /// (BF16 output) then w2's `forward_prefill_pinned_fp8_swiglu`.
+        #[allow(clippy::too_many_arguments)]
+        pub fn gb_exl3_prefill_pinned_fp8_ffn(
+            x: *const c_void,
+            x_dtype: i32,
+            t1: *const c_void,
+            suh1: *const c_void,
+            svh1: *const c_void,
+            b1: *const c_void,
+            t3: *const c_void,
+            suh3: *const c_void,
+            svh3: *const c_void,
+            b3: *const c_void,
+            t2: *const c_void,
+            suh2: *const c_void,
+            svh2: *const c_void,
+            b2: *const c_void,
+            y: *mut c_void,
+            y_dtype: i32,
+            m: i32,
+            hidden: i32,
+            inter: i32,
+            k2_1: i32,
+            cb1: i32,
+            k2_3: i32,
+            cb3: i32,
+            k2_2: i32,
+            cb2: i32,
+            scratch: *mut c_void,
+            scratch_bytes: usize,
+            stream: *mut c_void,
+        ) -> i32;
+        /// Fused FP16 SwiGLU FFN + the post-FFN residual/norm sandwich: `w2(SwiGLU(w1(x), w3(x)))` finished straight
+        /// into `resid` / `normed` by `csrc/exl3_linear.cu`'s `rot_out_rmsnorm_add_norm_kernel`. `gamma2` / `normed`
+        /// null skips the second norm.
+        #[allow(clippy::too_many_arguments)]
+        pub fn gb_exl3_prefill_pinned_ffn_rmsnorm_add_norm(
+            x: *const c_void,
+            x_dtype: i32,
+            t1: *const c_void,
+            suh1: *const c_void,
+            svh1: *const c_void,
+            b1: *const c_void,
+            t3: *const c_void,
+            suh3: *const c_void,
+            svh3: *const c_void,
+            b3: *const c_void,
+            t2: *const c_void,
+            suh2: *const c_void,
+            svh2: *const c_void,
+            b2: *const c_void,
+            resid: *mut c_void,
+            gamma1: *const c_void,
+            gamma2: *const c_void,
+            normed: *mut c_void,
+            eps: f32,
+            m: i32,
+            hidden: i32,
+            inter: i32,
+            k2_1: i32,
+            cb1: i32,
+            k2_3: i32,
+            cb3: i32,
+            k2_2: i32,
+            cb2: i32,
+            scratch: *mut c_void,
+            scratch_bytes: usize,
+            stream: *mut c_void,
+        ) -> i32;
+        /// Fused E4M3 SwiGLU FFN + the post-FFN residual/norm sandwich (the E4M3 arm of the above, with the pair
+        /// `rot_in_quant_e4m3` sharing one read of `x` for w1 and w3).
+        #[allow(clippy::too_many_arguments)]
+        pub fn gb_exl3_prefill_pinned_fp8_ffn_rmsnorm_add_norm(
+            x: *const c_void,
+            x_dtype: i32,
+            t1: *const c_void,
+            suh1: *const c_void,
+            svh1: *const c_void,
+            b1: *const c_void,
+            t3: *const c_void,
+            suh3: *const c_void,
+            svh3: *const c_void,
+            b3: *const c_void,
+            t2: *const c_void,
+            suh2: *const c_void,
+            svh2: *const c_void,
+            b2: *const c_void,
+            resid: *mut c_void,
+            gamma1: *const c_void,
+            gamma2: *const c_void,
+            normed: *mut c_void,
+            eps: f32,
+            m: i32,
+            hidden: i32,
+            inter: i32,
+            k2_1: i32,
+            cb1: i32,
+            k2_3: i32,
+            cb3: i32,
+            k2_2: i32,
+            cb2: i32,
+            scratch: *mut c_void,
+            scratch_bytes: usize,
+            stream: *mut c_void,
+        ) -> i32;
+        /// Fused single-linear FP16 prefill (`gb_exl3_prefill_pinned`) + the post-operator residual/norm sandwich.
+        #[allow(clippy::too_many_arguments)]
+        pub fn gb_exl3_prefill_pinned_rmsnorm_add_norm(
+            x: *const c_void,
+            x_dtype: i32,
+            trellis: *const c_void,
+            suh: *const c_void,
+            svh: *const c_void,
+            bias: *const c_void,
+            resid: *mut c_void,
+            gamma1: *const c_void,
+            gamma2: *const c_void,
+            normed: *mut c_void,
+            eps: f32,
+            m: i32,
+            k: i32,
+            n: i32,
+            bits: i32,
+            codebook: i32,
+            scratch: *mut c_void,
+            scratch_bytes: usize,
+            stream: *mut c_void,
+        ) -> i32;
+        /// Fused single-linear E4M3 prefill (`gb_exl3_prefill_pinned_fp8`) + the post-operator residual/norm sandwich.
+        #[allow(clippy::too_many_arguments)]
+        pub fn gb_exl3_prefill_pinned_fp8_rmsnorm_add_norm(
+            x: *const c_void,
+            x_dtype: i32,
+            trellis: *const c_void,
+            suh: *const c_void,
+            svh: *const c_void,
+            bias: *const c_void,
+            resid: *mut c_void,
+            gamma1: *const c_void,
+            gamma2: *const c_void,
+            normed: *mut c_void,
+            eps: f32,
+            m: i32,
+            k: i32,
+            n: i32,
+            k2: i32,
+            codebook: i32,
+            scratch: *mut c_void,
+            scratch_bytes: usize,
+            stream: *mut c_void,
+        ) -> i32;
+        /// Test/debug hook: `gb_exl3_prefill_pinned_fp8` with the pre-fusion `rotate_in` + `quant_rows_e4m3`
+        /// input stage. Its output is bit-identical to the fused path; the parity test uses it as the reference.
+        #[allow(clippy::too_many_arguments)]
+        pub fn gb_exl3_prefill_pinned_fp8_unfused(
+            x: *const c_void,
+            x_dtype: i32,
+            trellis: *const c_void,
+            suh: *const c_void,
+            svh: *const c_void,
+            bias: *const c_void,
+            y: *mut c_void,
+            y_dtype: i32,
+            m: i32,
+            k: i32,
+            n: i32,
+            k2: i32,
+            codebook: i32,
+            scratch: *mut c_void,
+            scratch_bytes: usize,
+            stream: *mut c_void,
+        ) -> i32;
+        /// Fused FP16 Q/K/V prefill: one read of `x` rotated against all three `suh` scales in one launch, then each
+        /// projection's unpack / pinned GEMM / rotate_out (bit-identical to three `gb_exl3_prefill_pinned` calls).
+        #[allow(clippy::too_many_arguments)]
+        pub fn gb_exl3_prefill_pinned_qkv(
+            tq: *const c_void,
+            suhq: *const c_void,
+            svhq: *const c_void,
+            bq: *const c_void,
+            tk: *const c_void,
+            suhk: *const c_void,
+            svhk: *const c_void,
+            bk: *const c_void,
+            tv: *const c_void,
+            suhv: *const c_void,
+            svhv: *const c_void,
+            bv: *const c_void,
+            x: *const c_void,
+            x_dtype: i32,
+            yq: *mut c_void,
+            yk: *mut c_void,
+            yv: *mut c_void,
+            y_dtype: i32,
+            m: i32,
+            k: i32,
+            nq: i32,
+            nk: i32,
+            nv: i32,
+            bits_q: i32,
+            cb_q: i32,
+            bits_k: i32,
+            cb_k: i32,
+            bits_v: i32,
+            cb_v: i32,
+            scratch: *mut c_void,
+            scratch_bytes: usize,
+            stream: *mut c_void,
+        ) -> i32;
+        /// Scratch bytes of the fused FP16 Q/K/V prefill: three rotated inputs, one W_q and one `c` sized for the
+        /// widest `n`, each 256-byte aligned.
+        pub fn gb_exl3_prefill_qkv_scratch_bytes(m: i32, k: i32, nq: i32, nk: i32, nv: i32) -> usize;
+        /// Fused E4M3 Q/K/V prefill: the triple `rot_in_quant_e4m3` input stage, then each projection's E4M3 unpack /
+        /// FP8 GEMM / rotate_out (bit-identical to three `gb_exl3_prefill_pinned_fp8` calls).
+        #[allow(clippy::too_many_arguments)]
+        pub fn gb_exl3_prefill_pinned_fp8_qkv(
+            tq: *const c_void,
+            suhq: *const c_void,
+            svhq: *const c_void,
+            bq: *const c_void,
+            tk: *const c_void,
+            suhk: *const c_void,
+            svhk: *const c_void,
+            bk: *const c_void,
+            tv: *const c_void,
+            suhv: *const c_void,
+            svhv: *const c_void,
+            bv: *const c_void,
+            x: *const c_void,
+            x_dtype: i32,
+            yq: *mut c_void,
+            yk: *mut c_void,
+            yv: *mut c_void,
+            y_dtype: i32,
+            m: i32,
+            k: i32,
+            nq: i32,
+            nk: i32,
+            nv: i32,
+            k2_q: i32,
+            cb_q: i32,
+            k2_k: i32,
+            cb_k: i32,
+            k2_v: i32,
+            cb_v: i32,
+            scratch: *mut c_void,
+            scratch_bytes: usize,
+            stream: *mut c_void,
+        ) -> i32;
+        /// Scratch bytes of the fused E4M3 Q/K/V prefill: three quantized input planes, one E4M3 W_q, one `c` and
+        /// three per-row scale vectors, each 256-byte aligned.
+        pub fn gb_exl3_prefill_fp8_qkv_scratch_bytes(m: i32, k: i32, nq: i32, nk: i32, nv: i32) -> usize;
+        /// Fused attn_head_gate + FP16 `o_proj` prefill + residual/norm sandwich: bit-identical to `attn_head_gate`
+        /// followed by `gb_exl3_prefill_pinned_rmsnorm_add_norm`.
+        #[allow(clippy::too_many_arguments)]
+        pub fn gb_exl3_prefill_pinned_gated_rmsnorm_add_norm(
+            ao: *const c_void,
+            gate_x: *const c_void,
+            gate_w: *const c_void,
+            heads: i32,
+            head_dim: i32,
+            trellis: *const c_void,
+            suh: *const c_void,
+            svh: *const c_void,
+            bias: *const c_void,
+            resid: *mut c_void,
+            gamma1: *const c_void,
+            gamma2: *const c_void,
+            normed: *mut c_void,
+            eps: f32,
+            m: i32,
+            n: i32,
+            bits: i32,
+            codebook: i32,
+            scratch: *mut c_void,
+            scratch_bytes: usize,
+            stream: *mut c_void,
+        ) -> i32;
+        /// Fused attn_head_gate + E4M3 `o_proj` prefill + residual/norm sandwich: bit-identical to `attn_head_gate`
+        /// followed by `gb_exl3_prefill_pinned_fp8_rmsnorm_add_norm`.
+        #[allow(clippy::too_many_arguments)]
+        pub fn gb_exl3_prefill_pinned_fp8_gated_rmsnorm_add_norm(
+            ao: *const c_void,
+            gate_x: *const c_void,
+            gate_w: *const c_void,
+            heads: i32,
+            head_dim: i32,
+            trellis: *const c_void,
+            suh: *const c_void,
+            svh: *const c_void,
+            bias: *const c_void,
+            resid: *mut c_void,
+            gamma1: *const c_void,
+            gamma2: *const c_void,
+            normed: *mut c_void,
+            eps: f32,
+            m: i32,
+            n: i32,
+            k2: i32,
+            codebook: i32,
+            scratch: *mut c_void,
+            scratch_bytes: usize,
+            stream: *mut c_void,
+        ) -> i32;
         pub fn gb_exl3_prefill_fp8_ok() -> i32;
         pub fn gb_exl3_prefill_fp8_min_rows() -> i32;
         pub fn gb_exl3_prefill_fp8_scratch_bytes(m: i32, k: i32, n: i32) -> usize;
@@ -346,6 +758,32 @@ pub fn linear_workspace_bytes_planned(m: usize, k: usize, n: usize, sk: usize) -
     {
         let _ = (m, k, n, sk);
         0
+    }
+}
+
+/// Workspace bytes `gb_exl3_linear_ex` needs for `m` rows of a `k` x `n` layer with `sk` splits and no
+/// caller-supplied partials buffer (`z == null`): the rotated input `xh` in fragment order (whole 16-row tiles of
+/// `k` fp16 words) plus, when `sk > 1`, the `sk` fp32 partials `[sk, m, n]`, each part 256-byte aligned. Matches
+/// `gb_exl3_linear_ex_workspace_bytes(m, k, n, sk, 0)` in `csrc/exl3_linear.cu` (0 for `m == 0` or `sk == 0`).
+pub fn linear_plan_workspace_bytes(m: usize, k: usize, n: usize, sk: usize) -> usize {
+    if m == 0 || sk == 0 {
+        return 0;
+    }
+    let xh = (m.div_ceil(16) * 16 * k * 2 + 255) & !255;
+    let z = if sk > 1 { (sk * m * n * 4 + 255) & !255 } else { 0 };
+    xh + z
+}
+
+/// Whether the current device is `sm_121` (compute capability 12.1): `false` when the capability cannot be
+/// queried or in a no-CUDA build.
+pub fn is_sm_121() -> bool {
+    #[cfg(not(gb_no_cuda))]
+    {
+        crate::rt::compute_capability() == Some((12, 1))
+    }
+    #[cfg(gb_no_cuda)]
+    {
+        false
     }
 }
 
@@ -519,6 +957,67 @@ pub fn prefill_fp8_scratch_bytes(m: usize, k: usize, n: usize) -> usize {
     #[cfg(gb_no_cuda)]
     {
         let _ = (m, k, n);
+        0
+    }
+}
+
+/// Bytes of scratch for the fused SwiGLU FFN ([`Exl3Weights::forward_prefill_pinned_ffn`]) with `m` rows,
+/// `hidden` = w1.k = w3.k = w2.n and `inter` = w1.n = w3.n = w2.k: the fp16 rotated input, the fp16 `W_q`, and both
+/// fp32 GEMM outputs `c_gate` / `c_up` (`[m, max(hidden, inter)]` each; the gate / up / act planes never hit DRAM).
+pub fn prefill_ffn_scratch_bytes(m: usize, hidden: usize, inter: usize) -> usize {
+    #[cfg(not(gb_no_cuda))]
+    unsafe {
+        ffi::gb_exl3_prefill_ffn_scratch_bytes(m as i32, hidden as i32, inter as i32)
+    }
+    #[cfg(gb_no_cuda)]
+    {
+        let _ = (m, hidden, inter);
+        0
+    }
+}
+
+/// Bytes of scratch for the fused E4M3 SwiGLU FFN ([`Exl3Weights::forward_prefill_pinned_fp8_ffn`]): the two
+/// quantized input planes (w1's and w3's rotations of `x`, padded to [`prefill_fp8_scratch_bytes`]'s row width; the
+/// first is reused for w2's quantized SwiGLU input), the E4M3 `W_q8`, both `c` planes (bf16 on devices whose
+/// `cublasLt` takes the bf16 form — see [`prefill_fp8_c_bf16`] — fp32 otherwise), and the three per-row scale vectors.
+pub fn prefill_fp8_ffn_scratch_bytes(m: usize, hidden: usize, inter: usize) -> usize {
+    #[cfg(not(gb_no_cuda))]
+    unsafe {
+        ffi::gb_exl3_prefill_fp8_ffn_scratch_bytes(m as i32, hidden as i32, inter as i32)
+    }
+    #[cfg(gb_no_cuda)]
+    {
+        let _ = (m, hidden, inter);
+        0
+    }
+}
+
+/// Bytes of scratch for the fused FP16 Q/K/V prefill ([`Exl3Weights::forward_prefill_pinned_qkv`]) with `m` rows of
+/// layers sharing `k` and outputs `nq`, `nk`, `nv`: three rotated inputs, one `W_q` and one fp32 GEMM result sized for
+/// the widest `n`.
+pub fn prefill_qkv_scratch_bytes(m: usize, k: usize, nq: usize, nk: usize, nv: usize) -> usize {
+    #[cfg(not(gb_no_cuda))]
+    unsafe {
+        ffi::gb_exl3_prefill_qkv_scratch_bytes(m as i32, k as i32, nq as i32, nk as i32, nv as i32)
+    }
+    #[cfg(gb_no_cuda)]
+    {
+        let _ = (m, k, nq, nk, nv);
+        0
+    }
+}
+
+/// Bytes of scratch for the fused E4M3 Q/K/V prefill ([`Exl3Weights::forward_prefill_pinned_fp8_qkv`]): three
+/// quantized input planes padded to [`prefill_fp8_scratch_bytes`]'s row width, one E4M3 `W_q8`, one `c` plane and
+/// three per-row scale vectors, sized for the widest `n`.
+pub fn prefill_fp8_qkv_scratch_bytes(m: usize, k: usize, nq: usize, nk: usize, nv: usize) -> usize {
+    #[cfg(not(gb_no_cuda))]
+    unsafe {
+        ffi::gb_exl3_prefill_fp8_qkv_scratch_bytes(m as i32, k as i32, nq as i32, nk as i32, nv as i32)
+    }
+    #[cfg(gb_no_cuda)]
+    {
+        let _ = (m, k, nq, nk, nv);
         0
     }
 }
@@ -865,6 +1364,11 @@ impl Exl3Weights {
         Ok(Self { trellis, suh, svh, bias, k, n, bits: k2 / 2, k2, codebook: g.codebook })
     }
 
+    /// Whether this layer carries an additive output bias vector.
+    pub fn has_bias(&self) -> bool {
+        self.bias.is_some()
+    }
+
     /// [`Self::from_parts`] from a group's *numbers* rather than the group: what an expert page cache needs, because a slot is filled from
     /// the pack's bytes and no `Group` travels with it. The shape checks are the same. Whole-bit widths only — a
     /// half-integer width has no `bits` to state it, so a slot spells its `k2` out through [`Self::from_dims_k2`].
@@ -1036,6 +1540,13 @@ impl Exl3Weights {
         linear_workspace_bytes(m, self.k, self.n, self.bits)
     }
 
+    /// Exact workspace bytes [`Exl3Weights::forward_plan`] (and `gb_exl3_linear_ex` with `z == null`) needs
+    /// for `m` rows and `sk` splits: the rotated input in fragment order plus, when `sk > 1`, the fp32 split
+    /// partials. Matches `gb_exl3_linear_ex_workspace_bytes(m, k, n, sk, 0)` in `csrc/exl3_linear.cu`.
+    pub fn workspace_bytes_plan(&self, m: usize, sk: usize) -> usize {
+        linear_plan_workspace_bytes(m, self.k, self.n, sk)
+    }
+
     /// Twice the bits per weight: the width the stored trellis holds (odd for the half-integer widths — run
     /// [`Self::forward_k2`] / [`Self::prefill_pinned_parts`] for those, not `forward`).
     pub fn k2(&self) -> usize {
@@ -1164,6 +1675,134 @@ impl Exl3Weights {
         {
             let _ = (sk, wk, ws, st);
             Err(CudaError(-1))
+        }
+    }
+
+    /// Decode path with an explicit `(sk, wk)` launch plan over BF16 `x` and `y`:
+    /// `y [m, n] = layer(x [m, k])` into `gb_exl3_linear_ex` for `1 <= m <= 64` with an integer width
+    /// (even `k2`), finishing into `y` (`z == null`). Above 64 rows it delegates to [`Exl3Weights::forward`].
+    /// `ws` needs [`Exl3Weights::workspace_bytes_plan`] bytes for `(m, sk)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_plan(
+        &self,
+        x: &DevBuf,
+        y: &mut DevBuf,
+        m: usize,
+        sk: usize,
+        wk: usize,
+        ws: &mut DevBuf,
+        stream: &Stream,
+    ) -> Result<(), CudaError> {
+        if self.k2 % 2 != 0 {
+            return Err(CudaError(1));
+        }
+        let (x_dtype, y_dtype) = (Dtype::BF16, Dtype::BF16);
+        self.check_io(x, y, m, x_dtype, y_dtype)?;
+        if m > 64 {
+            return self.forward(x, y, m, x_dtype, y_dtype, ws, stream);
+        }
+        let need = self.workspace_bytes_plan(m, sk);
+        if need == 0 || ws.bytes() < need {
+            return Err(INVALID);
+        }
+        #[cfg(not(gb_no_cuda))]
+        unsafe {
+            CudaError::check(ffi::gb_exl3_linear_ex(
+                x.ptr(),
+                x_dtype as i32,
+                self.trellis.ptr(),
+                self.n as i32,
+                self.suh.ptr(),
+                self.svh.ptr(),
+                self.bias_ptr(),
+                y.ptr(),
+                y_dtype as i32,
+                m as i32,
+                self.k as i32,
+                self.n as i32,
+                self.bits as i32,
+                codebook_code(self.codebook),
+                sk as i32,
+                wk as i32,
+                core::ptr::null_mut(),
+                ws.ptr(),
+                ws.bytes(),
+                stream.raw(),
+            ))
+        }
+        #[cfg(gb_no_cuda)]
+        {
+            let _ = (sk, wk, ws, stream);
+            Err(CudaError(-1))
+        }
+    }
+
+    /// The layer's `suh` scale vector (fp16 `[k]`): the input Hadamard rotation's multipliers. Exposed so a
+    /// fused caller (e.g. a gated norm that rotates in registers before a SwiGLU projection) can rotate the
+    /// activations it already holds into `forward_plan_prerotated`'s layout.
+    pub fn suh_buf(&self) -> &DevBuf {
+        &self.suh
+    }
+
+    /// Decode path over an input that is ALREADY rotated into the decode kernel's layout, with an explicit
+    /// `(sk, wk)` launch plan: `y [m, n] = layer(xh)`, `1 <= m <= 32`. `xh` holds `[m, k]` fp16 row-major
+    /// (the layout `gb_exl3_rotate_in` writes) for `m <= 16` and the mma A-fragment order of `ceil(m / 16)`
+    /// 16-row tiles (`gb_exl3_rotate_in_frag`'s output) for `17 <= m <= 32`. Skips `rot_in` / `rot_in_frag`
+    /// and runs the same decode kernel, split reduction and `rot_out` as `forward_plan`: the finished BF16
+    /// `y` is `forward_plan`'s on the same rotated input, bit for bit. `ws` needs
+    /// [`Exl3Weights::workspace_bytes_plan`] bytes for `(m, sk)` (the `xh` part is unused; only the `sk > 1`
+    /// split partials land at `ws`'s start). Asynchronous on `st`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_plan_prerotated(
+        &self,
+        xh: &DevBuf,
+        y: &mut DevBuf,
+        m: usize,
+        sk: usize,
+        wk: usize,
+        ws: &mut DevBuf,
+        st: &Stream,
+    ) -> Result<(), CudaError> {
+        #[cfg(not(gb_no_cuda))]
+        {
+            if self.k2 % 2 != 0 {
+                return Err(CudaError(1));
+            }
+            // the kernel reads whole 16-row tiles above 16 rows
+            let xh_rows = if m > 16 { m.div_ceil(16) * 16 } else { m };
+            if m < 1 || m > 32 || xh.bytes() < xh_rows * self.k * 2 || y.bytes() < m * self.n * 2 {
+                return Err(INVALID);
+            }
+            let need = self.workspace_bytes_plan(m, sk);
+            if need == 0 || ws.bytes() < need {
+                return Err(INVALID);
+            }
+            unsafe {
+                CudaError::check(ffi::gb_exl3_linear_prerotated_plan(
+                    xh.ptr(),
+                    self.trellis.ptr(),
+                    self.n as i32,
+                    self.svh.ptr(),
+                    self.bias_ptr(),
+                    y.ptr(),
+                    Dtype::BF16 as i32,
+                    m as i32,
+                    self.k as i32,
+                    self.n as i32,
+                    self.bits as i32,
+                    codebook_code(self.codebook),
+                    sk as i32,
+                    wk as i32,
+                    ws.ptr(),
+                    ws.bytes(),
+                    st.raw(),
+                ))
+            }
+        }
+        #[cfg(gb_no_cuda)]
+        {
+            let _ = (xh, y, m, sk, wk, ws, st);
+            Ok(())
         }
     }
 
@@ -1631,12 +2270,879 @@ impl Exl3Weights {
         }
     }
 
+    /// [`Exl3Weights::forward_prefill_pinned`] over the bf16 SwiGLU of `gate` and `up` (`[m, k]` bf16 each, the two
+    /// halves of the MLP's gate/up projections): `y [m, n] = layer(gate, up)` with the activation `bf16(silu(gate) * up)`
+    /// folded into the input rotation (`rot_in_swiglu_kernel`), so no `[m, k]` activation buffer is written or read
+    /// back. Same scratch as [`Exl3Weights::forward_prefill_pinned`], row invariant, and bit-identical to
+    /// `glue::swiglu` followed by that call. `y_dtype` is the output element type.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_prefill_pinned_swiglu(
+        &self,
+        gate: &DevBuf,
+        up: &DevBuf,
+        y: &mut DevBuf,
+        m: usize,
+        y_dtype: Dtype,
+        scratch: &mut DevBuf,
+        st: &Stream,
+    ) -> Result<(), CudaError> {
+        if self.k2 % 2 != 0 {
+            return Err(CudaError(1));
+        }
+        if m == 0 || gate.bytes() < m * self.k * 2 || up.bytes() < m * self.k * 2 || y.bytes() < m * self.n * y_dtype.size() {
+            return Err(INVALID);
+        }
+        if scratch.bytes() < self.prefill_scratch_bytes(m) {
+            return Err(INVALID);
+        }
+        #[cfg(not(gb_no_cuda))]
+        unsafe {
+            CudaError::check(ffi::gb_exl3_prefill_pinned_swiglu(
+                gate.ptr(),
+                up.ptr(),
+                self.trellis.ptr(),
+                self.suh.ptr(),
+                self.svh.ptr(),
+                self.bias_ptr(),
+                y.ptr(),
+                y_dtype as i32,
+                m as i32,
+                self.k as i32,
+                self.n as i32,
+                self.bits as i32,
+                codebook_code(self.codebook),
+                scratch.ptr(),
+                scratch.bytes(),
+                st.raw(),
+            ))
+        }
+        #[cfg(gb_no_cuda)]
+        {
+            let _ = (gate, up, scratch, st);
+            Err(CudaError(-1))
+        }
+    }
+
+    /// [`Exl3Weights::forward_prefill_pinned_fp8`] over the bf16 SwiGLU of `gate` and `up`: the activation, the input
+    /// rotation and the per-row E4M3 quantize are one launch (`rot_in_swiglu_quant_e4m3_kernel`), with neither the
+    /// activation nor `xh` written to DRAM. Same scratch as [`Exl3Weights::forward_prefill_pinned_fp8`], row invariant
+    /// for any `k2`, and bit-identical to `glue::swiglu` followed by that call. `y_dtype` is the output element type.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_prefill_pinned_fp8_swiglu(
+        &self,
+        gate: &DevBuf,
+        up: &DevBuf,
+        y: &mut DevBuf,
+        m: usize,
+        y_dtype: Dtype,
+        scratch: &mut DevBuf,
+        st: &Stream,
+    ) -> Result<(), CudaError> {
+        if m == 0 || gate.bytes() < m * self.k * 2 || up.bytes() < m * self.k * 2 || y.bytes() < m * self.n * y_dtype.size() {
+            return Err(INVALID);
+        }
+        if scratch.bytes() < prefill_fp8_scratch_bytes(m, self.k, self.n) {
+            return Err(INVALID);
+        }
+        #[cfg(not(gb_no_cuda))]
+        unsafe {
+            CudaError::check(ffi::gb_exl3_prefill_pinned_fp8_swiglu(
+                gate.ptr(),
+                up.ptr(),
+                self.trellis.ptr(),
+                self.suh.ptr(),
+                self.svh.ptr(),
+                self.bias_ptr(),
+                y.ptr(),
+                y_dtype as i32,
+                m as i32,
+                self.k as i32,
+                self.n as i32,
+                self.k2 as i32,
+                codebook_code(self.codebook),
+                scratch.ptr(),
+                scratch.bytes(),
+                st.raw(),
+            ))
+        }
+        #[cfg(gb_no_cuda)]
+        {
+            let _ = (gate, up, scratch, st);
+            Err(CudaError(-1))
+        }
+    }
+
+    /// Fused SwiGLU FFN prefill (`self` = w1): `y [m, hidden] = w2(SwiGLU(w1(x), w3(x)))` with `w1` / `w3`
+    /// `[hidden, inter]` and `w2` `[inter, hidden]` (this layer's `k` = hidden, `n` = inter). The gate, up and
+    /// activation `[m, inter]` planes never touch DRAM: w1's and w3's epilogues, the BF16 SwiGLU and w2's input
+    /// rotation run over the same 128-column block in one launch
+    /// (`csrc/exl3_linear.cu`'s `rot_out_pair_swiglu_rot_in_kernel`), and the unpack/GEMM of all three layers read
+    /// only the mega-epilogue's own output planes. Row invariant, and bit-identical to `w1.forward_prefill_pinned`
+    /// (BF16 output, the gate plane), `w3.forward_prefill_pinned` (BF16 output, the up plane) and then
+    /// `w2.forward_prefill_pinned_swiglu` — same bits, far fewer DRAM passes. `scratch` needs
+    /// [`prefill_ffn_scratch_bytes`]`(m, hidden, inter)`. `x` and `y` may have different dtypes (gate / up are BF16
+    /// internally, as the unfused chain stores them). Any `k2` / codebook the single-linear arm takes, per weight.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_prefill_pinned_ffn(
+        &self,
+        w3: &Exl3Weights,
+        w2: &Exl3Weights,
+        x: &DevBuf,
+        y: &mut DevBuf,
+        m: usize,
+        x_dtype: Dtype,
+        y_dtype: Dtype,
+        scratch: &mut DevBuf,
+        st: &Stream,
+    ) -> Result<(), CudaError> {
+        let (hidden, inter) = (self.k, self.n);
+        if w3.k != hidden || w3.n != inter || w2.k != inter || w2.n != hidden {
+            return Err(INVALID);
+        }
+        if m == 0 || x.bytes() < m * hidden * x_dtype.size() || y.bytes() < m * hidden * y_dtype.size() {
+            return Err(INVALID);
+        }
+        if scratch.bytes() < prefill_ffn_scratch_bytes(m, hidden, inter) {
+            return Err(INVALID);
+        }
+        #[cfg(not(gb_no_cuda))]
+        unsafe {
+            CudaError::check(ffi::gb_exl3_prefill_pinned_ffn(
+                x.ptr(),
+                x_dtype as i32,
+                self.trellis.ptr(),
+                self.suh.ptr(),
+                self.svh.ptr(),
+                self.bias_ptr(),
+                w3.trellis.ptr(),
+                w3.suh.ptr(),
+                w3.svh.ptr(),
+                w3.bias_ptr(),
+                w2.trellis.ptr(),
+                w2.suh.ptr(),
+                w2.svh.ptr(),
+                w2.bias_ptr(),
+                y.ptr(),
+                y_dtype as i32,
+                m as i32,
+                hidden as i32,
+                inter as i32,
+                self.k2 as i32,
+                codebook_code(self.codebook),
+                w3.k2 as i32,
+                codebook_code(w3.codebook),
+                w2.k2 as i32,
+                codebook_code(w2.codebook),
+                scratch.ptr(),
+                scratch.bytes(),
+                st.raw(),
+            ))
+        }
+        #[cfg(gb_no_cuda)]
+        {
+            let _ = (w3, w2, x, y, x_dtype, y_dtype, scratch, st);
+            Err(CudaError(-1))
+        }
+    }
+
+    /// Fused E4M3 SwiGLU FFN prefill (`self` = w1): the E4M3 arm of [`Exl3Weights::forward_prefill_pinned_ffn`], on
+    /// a device [`prefill_fp8_ok`] accepts. Per projection it runs the same `rot_in_quant_e4m3`, E4M3 unpack and
+    /// `cublasLt` FP8 GEMM as [`Exl3Weights::forward_prefill_pinned_fp8`]; the two `c` planes are then finished
+    /// (per-row dequant scale + rot_out), BF16-SwiGLU'd, rotated and quantized for w2 in one launch
+    /// (`rot_out_pair_swiglu_rot_in_quant_e4m3_kernel`), so the `[m, inter]` gate / up / act planes never touch DRAM.
+    /// Row invariant, and bit-identical to `w1.forward_prefill_pinned_fp8_io` (BF16 output), `w3`'s the same, and then
+    /// `w2.forward_prefill_pinned_fp8_swiglu`. `scratch` needs [`prefill_fp8_ffn_scratch_bytes`]`(m, hidden, inter)`.
+    /// Any `k2` / codebook the single-linear FP8 arm takes, per weight.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_prefill_pinned_fp8_ffn(
+        &self,
+        w3: &Exl3Weights,
+        w2: &Exl3Weights,
+        x: &DevBuf,
+        y: &mut DevBuf,
+        m: usize,
+        x_dtype: Dtype,
+        y_dtype: Dtype,
+        scratch: &mut DevBuf,
+        st: &Stream,
+    ) -> Result<(), CudaError> {
+        let (hidden, inter) = (self.k, self.n);
+        if w3.k != hidden || w3.n != inter || w2.k != inter || w2.n != hidden {
+            return Err(INVALID);
+        }
+        if m == 0 || x.bytes() < m * hidden * x_dtype.size() || y.bytes() < m * hidden * y_dtype.size() {
+            return Err(INVALID);
+        }
+        if scratch.bytes() < prefill_fp8_ffn_scratch_bytes(m, hidden, inter) {
+            return Err(INVALID);
+        }
+        #[cfg(not(gb_no_cuda))]
+        unsafe {
+            CudaError::check(ffi::gb_exl3_prefill_pinned_fp8_ffn(
+                x.ptr(),
+                x_dtype as i32,
+                self.trellis.ptr(),
+                self.suh.ptr(),
+                self.svh.ptr(),
+                self.bias_ptr(),
+                w3.trellis.ptr(),
+                w3.suh.ptr(),
+                w3.svh.ptr(),
+                w3.bias_ptr(),
+                w2.trellis.ptr(),
+                w2.suh.ptr(),
+                w2.svh.ptr(),
+                w2.bias_ptr(),
+                y.ptr(),
+                y_dtype as i32,
+                m as i32,
+                hidden as i32,
+                inter as i32,
+                self.k2 as i32,
+                codebook_code(self.codebook),
+                w3.k2 as i32,
+                codebook_code(w3.codebook),
+                w2.k2 as i32,
+                codebook_code(w2.codebook),
+                scratch.ptr(),
+                scratch.bytes(),
+                st.raw(),
+            ))
+        }
+        #[cfg(gb_no_cuda)]
+        {
+            let _ = (w3, w2, x, y, x_dtype, y_dtype, scratch, st);
+            Err(CudaError(-1))
+        }
+    }
+
+    /// Fused single-linear prefill + the layer's post-operator residual/norm sandwich (`o_proj`, `conv.out_proj`):
+    /// `resid[r] = bf16(bf16(resid[r]) + bf16(rmsnorm(y[r], gamma1)))` and `normed[r] = bf16((resid[r] * inv) *
+    /// gamma2)` where `y` is this layer's BF16 output, all in one launch (`csrc/exl3_linear.cu`'s fused epilogue): the
+    /// `[m, n]` bf16 projection output the unfused pair wrote and read back never touches DRAM. Same four steps, scratch
+    /// and row invariance as [`Exl3Weights::forward_prefill_pinned`], and bit-identical to that call writing BF16 `y`
+    /// followed by `rmsnorm_add_norm``(y, gamma1, resid, gamma2, normed)`. `resid` is updated in
+    /// place and must not alias `normed`; `gamma2` and `normed` both `None` updates only `resid`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_prefill_pinned_rmsnorm_add_norm(
+        &self,
+        x: &DevBuf,
+        resid: &mut DevBuf,
+        normed: Option<&mut DevBuf>,
+        gamma1: &DevBuf,
+        gamma2: Option<&DevBuf>,
+        eps: f32,
+        m: usize,
+        x_dtype: Dtype,
+        scratch: &mut DevBuf,
+        st: &Stream,
+    ) -> Result<(), CudaError> {
+        if self.k2 % 2 != 0 {
+            return Err(CudaError(1));
+        }
+        if m == 0 || x.bytes() < m * self.k * x_dtype.size() || resid.bytes() < m * self.n * 2 || gamma1.bytes() < self.n * 2 {
+            return Err(INVALID);
+        }
+        if let Some(g) = gamma2 {
+            if g.bytes() < self.n * 2 || normed.as_ref().is_none_or(|nd| nd.bytes() < m * self.n * 2) {
+                return Err(INVALID);
+            }
+        } else if normed.is_some() {
+            return Err(INVALID);
+        }
+        if scratch.bytes() < self.prefill_scratch_bytes(m) {
+            return Err(INVALID);
+        }
+        #[cfg(not(gb_no_cuda))]
+        unsafe {
+            CudaError::check(ffi::gb_exl3_prefill_pinned_rmsnorm_add_norm(
+                x.ptr(),
+                x_dtype as i32,
+                self.trellis.ptr(),
+                self.suh.ptr(),
+                self.svh.ptr(),
+                self.bias_ptr(),
+                resid.ptr(),
+                gamma1.ptr(),
+                gamma2.map_or(core::ptr::null(), |g| g.ptr() as *const _),
+                normed.as_deref().map_or(core::ptr::null_mut(), |nd| nd.ptr()),
+                eps,
+                m as i32,
+                self.k as i32,
+                self.n as i32,
+                self.bits as i32,
+                codebook_code(self.codebook),
+                scratch.ptr(),
+                scratch.bytes(),
+                st.raw(),
+            ))
+        }
+        #[cfg(gb_no_cuda)]
+        {
+            let _ = (normed, gamma2, eps, scratch, st);
+            Err(CudaError(-1))
+        }
+    }
+
+    /// Fused single-linear E4M3 prefill + the post-operator residual/norm sandwich: the E4M3 arm of
+    /// [`Exl3Weights::forward_prefill_pinned_rmsnorm_add_norm`], with [`Exl3Weights::forward_prefill_pinned_fp8`]'s
+    /// steps and [`prefill_fp8_scratch_bytes`]`(m, k, n)` scratch. Bit-identical to
+    /// `forward_prefill_pinned_fp8_io` writing BF16 `y` followed by `rmsnorm_add_norm`. Any `k2`
+    /// (including the half-integer rates) and codebook the E4M3 arm takes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_prefill_pinned_fp8_rmsnorm_add_norm(
+        &self,
+        x: &DevBuf,
+        resid: &mut DevBuf,
+        normed: Option<&mut DevBuf>,
+        gamma1: &DevBuf,
+        gamma2: Option<&DevBuf>,
+        eps: f32,
+        m: usize,
+        x_dtype: Dtype,
+        scratch: &mut DevBuf,
+        st: &Stream,
+    ) -> Result<(), CudaError> {
+        if m == 0 || x.bytes() < m * self.k * x_dtype.size() || resid.bytes() < m * self.n * 2 || gamma1.bytes() < self.n * 2 {
+            return Err(INVALID);
+        }
+        if let Some(g) = gamma2 {
+            if g.bytes() < self.n * 2 || normed.as_ref().is_none_or(|nd| nd.bytes() < m * self.n * 2) {
+                return Err(INVALID);
+            }
+        } else if normed.is_some() {
+            return Err(INVALID);
+        }
+        if scratch.bytes() < prefill_fp8_scratch_bytes(m, self.k, self.n) {
+            return Err(INVALID);
+        }
+        #[cfg(not(gb_no_cuda))]
+        unsafe {
+            CudaError::check(ffi::gb_exl3_prefill_pinned_fp8_rmsnorm_add_norm(
+                x.ptr(),
+                x_dtype as i32,
+                self.trellis.ptr(),
+                self.suh.ptr(),
+                self.svh.ptr(),
+                self.bias_ptr(),
+                resid.ptr(),
+                gamma1.ptr(),
+                gamma2.map_or(core::ptr::null(), |g| g.ptr() as *const _),
+                normed.as_deref().map_or(core::ptr::null_mut(), |nd| nd.ptr()),
+                eps,
+                m as i32,
+                self.k as i32,
+                self.n as i32,
+                self.k2 as i32,
+                codebook_code(self.codebook),
+                scratch.ptr(),
+                scratch.bytes(),
+                st.raw(),
+            ))
+        }
+        #[cfg(gb_no_cuda)]
+        {
+            let _ = (normed, gamma2, eps, scratch, st);
+            Err(CudaError(-1))
+        }
+    }
+
+    /// Fused attention output head gate + FP16 `o_proj` prefill + the post-operator residual/norm sandwich: `ao`
+    /// `[m, heads * head_dim]` bf16 is scaled per head by `bf16(sigmoid(dot(gate_x[r], gate_w[h])))` (the
+    /// `attn_head_gate` gate), rotated against this layer's `suh`, multiplied by `W_q` on the pinned GEMM, and finished
+    /// straight into `resid` / `normed` by the fused epilogue. `gate_x` is `[m, n]` bf16 and `gate_w` `[heads, n]`
+    /// bf16 (the hidden width is the output width `n`); `head_dim` is a multiple of 128 and `heads * head_dim` is this
+    /// layer's `k`. Bit-identical to `attn_head_gate` on `ao` followed by
+    /// [`Exl3Weights::forward_prefill_pinned_rmsnorm_add_norm`]; same scratch as that method
+    /// ([`prefill_scratch_bytes`]). `resid` is updated in place and must not alias `normed`; `gamma2` / `normed` both
+    /// `None` updates only `resid`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_prefill_pinned_gated_rmsnorm_add_norm(
+        &self,
+        ao: &DevBuf,
+        gate_x: &DevBuf,
+        gate_w: &DevBuf,
+        heads: usize,
+        head_dim: usize,
+        resid: &mut DevBuf,
+        normed: Option<&mut DevBuf>,
+        gamma1: &DevBuf,
+        gamma2: Option<&DevBuf>,
+        eps: f32,
+        m: usize,
+        scratch: &mut DevBuf,
+        st: &Stream,
+    ) -> Result<(), CudaError> {
+        if self.k2 % 2 != 0 {
+            return Err(CudaError(1));
+        }
+        if m == 0
+            || heads == 0
+            || head_dim == 0
+            || head_dim % 128 != 0
+            || heads * head_dim != self.k
+            || ao.bytes() < m * self.k * 2
+            || gate_x.bytes() < m * self.n * 2
+            || gate_w.bytes() < heads * self.n * 2
+            || resid.bytes() < m * self.n * 2
+            || gamma1.bytes() < self.n * 2
+        {
+            return Err(INVALID);
+        }
+        if let Some(g) = gamma2 {
+            if g.bytes() < self.n * 2 || normed.as_ref().is_none_or(|nd| nd.bytes() < m * self.n * 2) {
+                return Err(INVALID);
+            }
+        } else if normed.is_some() {
+            return Err(INVALID);
+        }
+        if scratch.bytes() < self.prefill_scratch_bytes(m) {
+            return Err(INVALID);
+        }
+        #[cfg(not(gb_no_cuda))]
+        unsafe {
+            CudaError::check(ffi::gb_exl3_prefill_pinned_gated_rmsnorm_add_norm(
+                ao.ptr(),
+                gate_x.ptr(),
+                gate_w.ptr(),
+                heads as i32,
+                head_dim as i32,
+                self.trellis.ptr(),
+                self.suh.ptr(),
+                self.svh.ptr(),
+                self.bias_ptr(),
+                resid.ptr(),
+                gamma1.ptr(),
+                gamma2.map_or(core::ptr::null(), |g| g.ptr() as *const _),
+                normed.as_deref().map_or(core::ptr::null_mut(), |nd| nd.ptr()),
+                eps,
+                m as i32,
+                self.n as i32,
+                self.bits as i32,
+                codebook_code(self.codebook),
+                scratch.ptr(),
+                scratch.bytes(),
+                st.raw(),
+            ))
+        }
+        #[cfg(gb_no_cuda)]
+        {
+            let _ = (ao, gate_x, gate_w, heads, head_dim, normed, gamma1, gamma2, eps, scratch, st);
+            Err(CudaError(-1))
+        }
+    }
+
+    /// Fused attention output head gate + E4M3 `o_proj` prefill + the post-operator residual/norm sandwich: the E4M3
+    /// arm of [`Exl3Weights::forward_prefill_pinned_gated_rmsnorm_add_norm`], with
+    /// [`Exl3Weights::forward_prefill_pinned_fp8_rmsnorm_add_norm`]'s stages and
+    /// [`prefill_fp8_scratch_bytes`]`(m, k, n)` scratch. Bit-identical to `attn_head_gate` on `ao` followed by
+    /// [`Exl3Weights::forward_prefill_pinned_fp8_rmsnorm_add_norm`]. Any `k2` (including the half-integer rates) and
+    /// codebook the E4M3 arm takes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_prefill_pinned_fp8_gated_rmsnorm_add_norm(
+        &self,
+        ao: &DevBuf,
+        gate_x: &DevBuf,
+        gate_w: &DevBuf,
+        heads: usize,
+        head_dim: usize,
+        resid: &mut DevBuf,
+        normed: Option<&mut DevBuf>,
+        gamma1: &DevBuf,
+        gamma2: Option<&DevBuf>,
+        eps: f32,
+        m: usize,
+        scratch: &mut DevBuf,
+        st: &Stream,
+    ) -> Result<(), CudaError> {
+        if m == 0
+            || heads == 0
+            || head_dim == 0
+            || head_dim % 128 != 0
+            || heads * head_dim != self.k
+            || ao.bytes() < m * self.k * 2
+            || gate_x.bytes() < m * self.n * 2
+            || gate_w.bytes() < heads * self.n * 2
+            || resid.bytes() < m * self.n * 2
+            || gamma1.bytes() < self.n * 2
+        {
+            return Err(INVALID);
+        }
+        if let Some(g) = gamma2 {
+            if g.bytes() < self.n * 2 || normed.as_ref().is_none_or(|nd| nd.bytes() < m * self.n * 2) {
+                return Err(INVALID);
+            }
+        } else if normed.is_some() {
+            return Err(INVALID);
+        }
+        if scratch.bytes() < prefill_fp8_scratch_bytes(m, self.k, self.n) {
+            return Err(INVALID);
+        }
+        #[cfg(not(gb_no_cuda))]
+        unsafe {
+            CudaError::check(ffi::gb_exl3_prefill_pinned_fp8_gated_rmsnorm_add_norm(
+                ao.ptr(),
+                gate_x.ptr(),
+                gate_w.ptr(),
+                heads as i32,
+                head_dim as i32,
+                self.trellis.ptr(),
+                self.suh.ptr(),
+                self.svh.ptr(),
+                self.bias_ptr(),
+                resid.ptr(),
+                gamma1.ptr(),
+                gamma2.map_or(core::ptr::null(), |g| g.ptr() as *const _),
+                normed.as_deref().map_or(core::ptr::null_mut(), |nd| nd.ptr()),
+                eps,
+                m as i32,
+                self.n as i32,
+                self.k2 as i32,
+                codebook_code(self.codebook),
+                scratch.ptr(),
+                scratch.bytes(),
+                st.raw(),
+            ))
+        }
+        #[cfg(gb_no_cuda)]
+        {
+            let _ = (ao, gate_x, gate_w, heads, head_dim, normed, gamma1, gamma2, eps, scratch, st);
+            Err(CudaError(-1))
+        }
+    }
+
+    /// Fused SwiGLU FFN prefill + the layer's post-FFN residual/norm sandwich: `w1.forward_prefill_pinned_ffn`'s exact
+    /// stages, then w2's finished epilogue folds straight into
+    /// `rmsnorm_add_norm``(mlp_out, gamma1, resid, gamma2, normed)` instead of writing BF16
+    /// `mlp_out` and reading it back (see `csrc/exl3_linear.cu`'s fused epilogue). `resid` `[m, hidden]` is updated in
+    /// place and must not alias `normed`; `gamma2` and `normed` both `None` updates only `resid`. Bit-identical to
+    /// `w1.forward_prefill_pinned_ffn` writing BF16 `mlp_out` followed by that norm call; same scratch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_prefill_pinned_ffn_rmsnorm_add_norm(
+        &self,
+        w3: &Exl3Weights,
+        w2: &Exl3Weights,
+        x: &DevBuf,
+        resid: &mut DevBuf,
+        normed: Option<&mut DevBuf>,
+        gamma1: &DevBuf,
+        gamma2: Option<&DevBuf>,
+        eps: f32,
+        m: usize,
+        x_dtype: Dtype,
+        scratch: &mut DevBuf,
+        st: &Stream,
+    ) -> Result<(), CudaError> {
+        let (hidden, inter) = (self.k, self.n);
+        if w3.k != hidden || w3.n != inter || w2.k != inter || w2.n != hidden {
+            return Err(INVALID);
+        }
+        if m == 0 || x.bytes() < m * hidden * x_dtype.size() || resid.bytes() < m * hidden * 2 || gamma1.bytes() < hidden * 2 {
+            return Err(INVALID);
+        }
+        if let Some(g) = gamma2 {
+            if g.bytes() < hidden * 2 || normed.as_ref().is_none_or(|nd| nd.bytes() < m * hidden * 2) {
+                return Err(INVALID);
+            }
+        } else if normed.is_some() {
+            return Err(INVALID);
+        }
+        if scratch.bytes() < prefill_ffn_scratch_bytes(m, hidden, inter) {
+            return Err(INVALID);
+        }
+        #[cfg(not(gb_no_cuda))]
+        unsafe {
+            CudaError::check(ffi::gb_exl3_prefill_pinned_ffn_rmsnorm_add_norm(
+                x.ptr(),
+                x_dtype as i32,
+                self.trellis.ptr(),
+                self.suh.ptr(),
+                self.svh.ptr(),
+                self.bias_ptr(),
+                w3.trellis.ptr(),
+                w3.suh.ptr(),
+                w3.svh.ptr(),
+                w3.bias_ptr(),
+                w2.trellis.ptr(),
+                w2.suh.ptr(),
+                w2.svh.ptr(),
+                w2.bias_ptr(),
+                resid.ptr(),
+                gamma1.ptr(),
+                gamma2.map_or(core::ptr::null(), |g| g.ptr() as *const _),
+                normed.as_deref().map_or(core::ptr::null_mut(), |nd| nd.ptr()),
+                eps,
+                m as i32,
+                hidden as i32,
+                inter as i32,
+                self.k2 as i32,
+                codebook_code(self.codebook),
+                w3.k2 as i32,
+                codebook_code(w3.codebook),
+                w2.k2 as i32,
+                codebook_code(w2.codebook),
+                scratch.ptr(),
+                scratch.bytes(),
+                st.raw(),
+            ))
+        }
+        #[cfg(gb_no_cuda)]
+        {
+            let _ = (w3, w2, x, normed, gamma2, eps, scratch, st);
+            Err(CudaError(-1))
+        }
+    }
+
+    /// Fused E4M3 SwiGLU FFN prefill + the post-FFN residual/norm sandwich: the E4M3 arm of
+    /// [`Exl3Weights::forward_prefill_pinned_ffn_rmsnorm_add_norm`], with
+    /// [`Exl3Weights::forward_prefill_pinned_fp8_ffn`]'s stages (including the pair `rot_in_quant_e4m3` that reads `x`
+    /// once for w1 and w3) and [`prefill_fp8_ffn_scratch_bytes`] scratch. Bit-identical to
+    /// `w1.forward_prefill_pinned_fp8_ffn` writing BF16 `mlp_out` followed by
+    /// `rmsnorm_add_norm`. Any `k2` / codebook per weight.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_prefill_pinned_fp8_ffn_rmsnorm_add_norm(
+        &self,
+        w3: &Exl3Weights,
+        w2: &Exl3Weights,
+        x: &DevBuf,
+        resid: &mut DevBuf,
+        normed: Option<&mut DevBuf>,
+        gamma1: &DevBuf,
+        gamma2: Option<&DevBuf>,
+        eps: f32,
+        m: usize,
+        x_dtype: Dtype,
+        scratch: &mut DevBuf,
+        st: &Stream,
+    ) -> Result<(), CudaError> {
+        let (hidden, inter) = (self.k, self.n);
+        if w3.k != hidden || w3.n != inter || w2.k != inter || w2.n != hidden {
+            return Err(INVALID);
+        }
+        if m == 0 || x.bytes() < m * hidden * x_dtype.size() || resid.bytes() < m * hidden * 2 || gamma1.bytes() < hidden * 2 {
+            return Err(INVALID);
+        }
+        if let Some(g) = gamma2 {
+            if g.bytes() < hidden * 2 || normed.as_ref().is_none_or(|nd| nd.bytes() < m * hidden * 2) {
+                return Err(INVALID);
+            }
+        } else if normed.is_some() {
+            return Err(INVALID);
+        }
+        if scratch.bytes() < prefill_fp8_ffn_scratch_bytes(m, hidden, inter) {
+            return Err(INVALID);
+        }
+        #[cfg(not(gb_no_cuda))]
+        unsafe {
+            CudaError::check(ffi::gb_exl3_prefill_pinned_fp8_ffn_rmsnorm_add_norm(
+                x.ptr(),
+                x_dtype as i32,
+                self.trellis.ptr(),
+                self.suh.ptr(),
+                self.svh.ptr(),
+                self.bias_ptr(),
+                w3.trellis.ptr(),
+                w3.suh.ptr(),
+                w3.svh.ptr(),
+                w3.bias_ptr(),
+                w2.trellis.ptr(),
+                w2.suh.ptr(),
+                w2.svh.ptr(),
+                w2.bias_ptr(),
+                resid.ptr(),
+                gamma1.ptr(),
+                gamma2.map_or(core::ptr::null(), |g| g.ptr() as *const _),
+                normed.as_deref().map_or(core::ptr::null_mut(), |nd| nd.ptr()),
+                eps,
+                m as i32,
+                hidden as i32,
+                inter as i32,
+                self.k2 as i32,
+                codebook_code(self.codebook),
+                w3.k2 as i32,
+                codebook_code(w3.codebook),
+                w2.k2 as i32,
+                codebook_code(w2.codebook),
+                scratch.ptr(),
+                scratch.bytes(),
+                st.raw(),
+            ))
+        }
+        #[cfg(gb_no_cuda)]
+        {
+            let _ = (w3, w2, x, normed, gamma2, eps, scratch, st);
+            Err(CudaError(-1))
+        }
+    }
+
+    /// Fused FP16 Q/K/V prefill: `self` is the q projection, `wk` / `wv` the k / v projections (all three share `k`;
+    /// `n` and the width / codebook may differ). One launch rotates `x` `[m, k]` against all three `suh` scales (one
+    /// read of `x`), then each projection runs the single arm's unpack / pinned GEMM / rotate_out. Bit-identical to
+    /// `self.forward_prefill_pinned` for q, then `wk`'s, then `wv`'s; `scratch` needs
+    /// [`prefill_qkv_scratch_bytes`]`(m, k, self.n, wk.n, wv.n)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_prefill_pinned_qkv(
+        &self,
+        wk: &Exl3Weights,
+        wv: &Exl3Weights,
+        x: &DevBuf,
+        yq: &mut DevBuf,
+        yk: &mut DevBuf,
+        yv: &mut DevBuf,
+        m: usize,
+        x_dtype: Dtype,
+        y_dtype: Dtype,
+        scratch: &mut DevBuf,
+        st: &Stream,
+    ) -> Result<(), CudaError> {
+        if self.k2 % 2 != 0 || wk.k2 % 2 != 0 || wv.k2 % 2 != 0 {
+            return Err(CudaError(1));
+        }
+        if m == 0
+            || self.k == 0
+            || wk.k != self.k
+            || wv.k != self.k
+            || x.bytes() < m * self.k * x_dtype.size()
+            || yq.bytes() < m * self.n * y_dtype.size()
+            || yk.bytes() < m * wk.n * y_dtype.size()
+            || yv.bytes() < m * wv.n * y_dtype.size()
+        {
+            return Err(INVALID);
+        }
+        if scratch.bytes() < prefill_qkv_scratch_bytes(m, self.k, self.n, wk.n, wv.n) {
+            return Err(INVALID);
+        }
+        #[cfg(not(gb_no_cuda))]
+        unsafe {
+            CudaError::check(ffi::gb_exl3_prefill_pinned_qkv(
+                self.trellis.ptr(),
+                self.suh.ptr(),
+                self.svh.ptr(),
+                self.bias_ptr(),
+                wk.trellis.ptr(),
+                wk.suh.ptr(),
+                wk.svh.ptr(),
+                wk.bias_ptr(),
+                wv.trellis.ptr(),
+                wv.suh.ptr(),
+                wv.svh.ptr(),
+                wv.bias_ptr(),
+                x.ptr(),
+                x_dtype as i32,
+                yq.ptr(),
+                yk.ptr(),
+                yv.ptr(),
+                y_dtype as i32,
+                m as i32,
+                self.k as i32,
+                self.n as i32,
+                wk.n as i32,
+                wv.n as i32,
+                self.bits as i32,
+                codebook_code(self.codebook),
+                wk.bits as i32,
+                codebook_code(wk.codebook),
+                wv.bits as i32,
+                codebook_code(wv.codebook),
+                scratch.ptr(),
+                scratch.bytes(),
+                st.raw(),
+            ))
+        }
+        #[cfg(gb_no_cuda)]
+        {
+            let _ = (wk, wv, x, yq, yk, yv, x_dtype, y_dtype, scratch, st);
+            Err(CudaError(-1))
+        }
+    }
+
+    /// Fused E4M3 Q/K/V prefill: the E4M3 arm of [`Exl3Weights::forward_prefill_pinned_qkv`], with the triple
+    /// `rot_in_quant_e4m3` input stage, each projection's E4M3 unpack / FP8 GEMM / rotate_out, and
+    /// [`prefill_fp8_qkv_scratch_bytes`]`(m, k, self.n, wk.n, wv.n)` scratch. Bit-identical to
+    /// `self.forward_prefill_pinned_fp8_io` (BF16 output) for q, then `wk`'s, then `wv`'s. Any `k2` (including the
+    /// half-integer rates) and codebook per weight.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_prefill_pinned_fp8_qkv(
+        &self,
+        wk: &Exl3Weights,
+        wv: &Exl3Weights,
+        x: &DevBuf,
+        yq: &mut DevBuf,
+        yk: &mut DevBuf,
+        yv: &mut DevBuf,
+        m: usize,
+        x_dtype: Dtype,
+        y_dtype: Dtype,
+        scratch: &mut DevBuf,
+        st: &Stream,
+    ) -> Result<(), CudaError> {
+        if m == 0
+            || self.k == 0
+            || wk.k != self.k
+            || wv.k != self.k
+            || x.bytes() < m * self.k * x_dtype.size()
+            || yq.bytes() < m * self.n * y_dtype.size()
+            || yk.bytes() < m * wk.n * y_dtype.size()
+            || yv.bytes() < m * wv.n * y_dtype.size()
+        {
+            return Err(INVALID);
+        }
+        if scratch.bytes() < prefill_fp8_qkv_scratch_bytes(m, self.k, self.n, wk.n, wv.n) {
+            return Err(INVALID);
+        }
+        #[cfg(not(gb_no_cuda))]
+        unsafe {
+            CudaError::check(ffi::gb_exl3_prefill_pinned_fp8_qkv(
+                self.trellis.ptr(),
+                self.suh.ptr(),
+                self.svh.ptr(),
+                self.bias_ptr(),
+                wk.trellis.ptr(),
+                wk.suh.ptr(),
+                wk.svh.ptr(),
+                wk.bias_ptr(),
+                wv.trellis.ptr(),
+                wv.suh.ptr(),
+                wv.svh.ptr(),
+                wv.bias_ptr(),
+                x.ptr(),
+                x_dtype as i32,
+                yq.ptr(),
+                yk.ptr(),
+                yv.ptr(),
+                y_dtype as i32,
+                m as i32,
+                self.k as i32,
+                self.n as i32,
+                wk.n as i32,
+                wv.n as i32,
+                self.k2 as i32,
+                codebook_code(self.codebook),
+                wk.k2 as i32,
+                codebook_code(wk.codebook),
+                wv.k2 as i32,
+                codebook_code(wv.codebook),
+                scratch.ptr(),
+                scratch.bytes(),
+                st.raw(),
+            ))
+        }
+        #[cfg(gb_no_cuda)]
+        {
+            let _ = (wk, wv, x, yq, yk, yv, x_dtype, y_dtype, scratch, st);
+            Err(CudaError(-1))
+        }
+    }
+
     /// [`Exl3Weights::forward_prefill_pinned`] over caller-owned decomposed parts (the bailing `Lin` image): `k2 = 2 * bits`
     /// covers every EXL3 width in the pack (`k2` 2..16: 1.0 through 8.0 bits, including the half-integer 1.5/2.5/3.5),
     /// optional bias. The same pinned cublasLt GEMM, the same rotations, row-invariant, any `x_dtype`/`y_dtype` pair the
     /// rotate kernels support (BF16/F16/F32 in and out). The trellis is decoded with `fmoe::unpack` into the scratch's
     /// `W_q` section (a pure function of the trellis, so the GEMM sees exactly the bits `gb_exl3_reconstruct` would have
-    /// produced — and unlike it, every `k2` including the half-integer ones).
+    /// produced — and unlike it, every `k2` including the half-integer ones). `fmoe::unpack` (`csrc/fmoe.cu`) takes no
+    /// codebook argument and is specified for the `mul1` codebook only. The `Mul1` check is a guard against misuse: a
+    /// non-`Mul1` caller is refused rather than sent through that kernel. On current packs the checkpoint loader
+    /// already refuses a half-integer width without `mul1`, so this guard does not change a working profile.
     #[allow(clippy::too_many_arguments)]
     pub fn prefill_pinned_parts(
         x: &DevBuf,
@@ -1647,7 +3153,7 @@ impl Exl3Weights {
         k: usize,
         n: usize,
         k2: usize,
-        _codebook: Codebook,
+        codebook: Codebook,
         trellis: &DevBuf,
         suh: &DevBuf,
         svh: &DevBuf,
@@ -1655,7 +3161,7 @@ impl Exl3Weights {
         scratch: &mut DevBuf,
         st: &Stream,
     ) -> Result<(), CudaError> {
-        if m < 1 || k2 < 2 || k2 > 16 || k == 0 || n == 0 {
+        if m < 1 || k2 < 2 || k2 > 16 || k == 0 || n == 0 || codebook != Codebook::Mul1 {
             return Err(INVALID);
         }
         if x.bytes() < m * k * x_dtype.size() || y.bytes() < m * n * y_dtype.size() {
@@ -2886,6 +4392,251 @@ mod tests {
 
     // ---------------------------------------------------------------- pinned prefill: row invariance
 
+    /// The fused `rot_in + quant_rows_e4m3` input stage (`rot_in_quant_e4m3_kernel`) must stay 0-ULP bit-identical
+    /// to the pre-fusion two-launch stage (`gb_exl3_rotate_in` then `gb_exl3_quant_rows_e4m3`), hence the whole FP8
+    /// prefill output must equal the unfused reference hook's bytes exactly.
+    #[test]
+    fn prefill_fp8_fused_rot_in_quant_is_bit_identical_to_unfused() {
+        let Some(st) = gpu() else { return };
+        for (k, n, bits, cb, bias) in [(512usize, 384usize, 4usize, Codebook::Mul1, true), (1024, 512, 6, Codebook::Mcg, false)] {
+            let g = make_group(k, n, bits, cb, bias, 881 + k as u64);
+            let w = Exl3Weights::from_loaded(&g).unwrap();
+            let rows = 9usize;
+            let x = xs(rows, k, 17);
+            for xd in [Dtype::BF16, Dtype::F16] {
+                let (_, xb) = encode(&x, xd);
+                let xv = DevBuf::from_slice(&xb).unwrap();
+                let need = prefill_fp8_scratch_bytes(rows, k, n);
+                let mut fused = DevBuf::zeroed(rows * n * 2).unwrap();
+                let mut unfused = DevBuf::zeroed(rows * n * 2).unwrap();
+                let mut s1 = DevBuf::zeroed(need).unwrap();
+                let mut s2 = DevBuf::zeroed(need).unwrap();
+                w.forward_prefill_pinned_fp8_io(&xv, &mut fused, rows, xd, Dtype::BF16, &mut s1, &st).unwrap();
+                let rc = unsafe {
+                    ffi::gb_exl3_prefill_pinned_fp8_unfused(
+                        xv.ptr(),
+                        xd as i32,
+                        w.trellis.ptr(),
+                        w.suh.ptr(),
+                        w.svh.ptr(),
+                        w.bias_ptr(),
+                        unfused.ptr(),
+                        Dtype::BF16 as i32,
+                        rows as i32,
+                        k as i32,
+                        n as i32,
+                        w.k2 as i32,
+                        codebook_code(w.codebook),
+                        s2.ptr(),
+                        s2.bytes(),
+                        st.raw(),
+                    )
+                };
+                CudaError::check(rc).unwrap();
+                st.sync().unwrap();
+                assert_eq!(
+                    fused.to_vec::<u8>().unwrap(),
+                    unfused.to_vec::<u8>().unwrap(),
+                    "k={k} n={n} bits={bits} {}: fused rot_in+quant differs from the unfused two-launch stage",
+                    cb.name()
+                );
+            }
+        }
+    }
+
+    /// The fused SwiGLU entry points must equal `glue::swiglu` followed by the fp16 / FP8 pinned prefill bit for bit:
+    /// the activation inside the rotation is glue.cu's `OpSwiglu` (same RN ops), and everything after the input stage
+    /// is the same code.
+    #[test]
+    fn prefill_swiglu_matches_glue_swiglu_then_prefill() {
+        let Some(st) = gpu() else { return };
+        for (k, n, bits, cb, bias) in [(512usize, 384usize, 4usize, Codebook::Mul1, true), (1024, 512, 6, Codebook::Inst3, false)]
+        {
+            let g = make_group(k, n, bits, cb, bias, 941 + k as u64);
+            let w = Exl3Weights::from_loaded(&g).unwrap();
+            let rows = 40usize;
+            let (_, gb) = encode(&xs(rows, k, 31), Dtype::BF16);
+            let (_, ub) = encode(&xs(rows, k, 32), Dtype::BF16);
+            let gate = DevBuf::from_slice(&gb).unwrap();
+            let up = DevBuf::from_slice(&ub).unwrap();
+            let mut act = DevBuf::zeroed(rows * k * 2).unwrap();
+            unsafe { crate::glue::swiglu(gate.ptr(), up.ptr(), act.ptr(), rows * k, &st).unwrap() };
+
+            let mut want = DevBuf::zeroed(rows * n * 2).unwrap();
+            let mut sc = DevBuf::zeroed(w.prefill_scratch_bytes(rows)).unwrap();
+            w.forward_prefill_pinned(&act, &mut want, rows, Dtype::BF16, &mut sc, &st).unwrap();
+            let mut got = DevBuf::zeroed(rows * n * 2).unwrap();
+            let mut sc2 = DevBuf::zeroed(w.prefill_scratch_bytes(rows)).unwrap();
+            w.forward_prefill_pinned_swiglu(&gate, &up, &mut got, rows, Dtype::BF16, &mut sc2, &st).unwrap();
+            st.sync().unwrap();
+            assert_eq!(
+                got.to_vec::<u8>().unwrap(),
+                want.to_vec::<u8>().unwrap(),
+                "k={k} n={n} bits={bits} {}: fused swiglu fp16 prefill differs from glue::swiglu + forward_prefill_pinned",
+                cb.name()
+            );
+
+            if prefill_fp8_ok() {
+                let need = prefill_fp8_scratch_bytes(rows, k, n);
+                let mut want8 = DevBuf::zeroed(rows * n * 2).unwrap();
+                let mut sc8 = DevBuf::zeroed(need).unwrap();
+                w.forward_prefill_pinned_fp8(&act, &mut want8, rows, Dtype::BF16, &mut sc8, &st).unwrap();
+                let mut got8 = DevBuf::zeroed(rows * n * 2).unwrap();
+                let mut sc8b = DevBuf::zeroed(need).unwrap();
+                w.forward_prefill_pinned_fp8_swiglu(&gate, &up, &mut got8, rows, Dtype::BF16, &mut sc8b, &st).unwrap();
+                st.sync().unwrap();
+                assert_eq!(
+                    got8.to_vec::<u8>().unwrap(),
+                    want8.to_vec::<u8>().unwrap(),
+                    "k={k} n={n} bits={bits} {}: fused swiglu FP8 prefill differs from glue::swiglu + forward_prefill_pinned_fp8",
+                    cb.name()
+                );
+            }
+        }
+    }
+
+    /// The fused SwiGLU FFN (`forward_prefill_pinned_ffn`): 0-ULP bit-identical to the unfused chain
+    /// `w1.forward_prefill_pinned` -> BF16 gate, `w3.forward_prefill_pinned` -> BF16 up, `w2.forward_prefill_pinned_swiglu`,
+    /// on every row count (narrow and wide rot_out paths), input dtype, bias on/off and codebook — the mega-epilogue's
+    /// rot_out(w1) + rot_out(w3) + SwiGLU + rot_in(w2) reproduces the unfused bytes exactly.
+    #[test]
+    fn prefill_fp16_fused_ffn_is_bit_identical_to_unfused() {
+        let Some(st) = gpu() else { return };
+        for (hidden, inter, bits, cb, bias) in [
+            (512usize, 768usize, 4usize, Codebook::Mul1, true),
+            (768, 512, 6, Codebook::Inst3, false),
+            (256, 384, 3, Codebook::Mul1, true),
+        ] {
+            let w1 = Exl3Weights::from_loaded(&make_group(hidden, inter, bits, cb, bias, 1401 + hidden as u64)).unwrap();
+            let w3 = Exl3Weights::from_loaded(&make_group(hidden, inter, bits, cb, bias, 1402 + hidden as u64)).unwrap();
+            let w2 = Exl3Weights::from_loaded(&make_group(inter, hidden, bits, cb, bias, 1403 + hidden as u64)).unwrap();
+            for rows in [9usize, 40] {
+                for xd in [Dtype::BF16, Dtype::F16] {
+                    let (_, xb) = encode(&xs(rows, hidden, 71), xd);
+                    let x = DevBuf::from_slice(&xb).unwrap();
+                    let gate = DevBuf::zeroed(rows * inter * 2).unwrap();
+                    let up = DevBuf::zeroed(rows * inter * 2).unwrap();
+                    let sc1 = DevBuf::zeroed(w1.prefill_scratch_bytes(rows)).unwrap();
+                    let sc3 = DevBuf::zeroed(w3.prefill_scratch_bytes(rows)).unwrap();
+                    unsafe {
+                        // forward_prefill_pinned takes one dtype for x and y; gate / up are BF16 in the unfused chain.
+                        CudaError::check(ffi::gb_exl3_prefill_pinned(
+                            x.ptr(),
+                            xd as i32,
+                            w1.trellis.ptr(),
+                            w1.suh.ptr(),
+                            w1.svh.ptr(),
+                            w1.bias_ptr(),
+                            gate.ptr(),
+                            Dtype::BF16 as i32,
+                            rows as i32,
+                            hidden as i32,
+                            inter as i32,
+                            w1.bits as i32,
+                            codebook_code(w1.codebook),
+                            sc1.ptr(),
+                            sc1.bytes(),
+                            st.raw(),
+                        ))
+                        .unwrap();
+                        CudaError::check(ffi::gb_exl3_prefill_pinned(
+                            x.ptr(),
+                            xd as i32,
+                            w3.trellis.ptr(),
+                            w3.suh.ptr(),
+                            w3.svh.ptr(),
+                            w3.bias_ptr(),
+                            up.ptr(),
+                            Dtype::BF16 as i32,
+                            rows as i32,
+                            hidden as i32,
+                            inter as i32,
+                            w3.bits as i32,
+                            codebook_code(w3.codebook),
+                            sc3.ptr(),
+                            sc3.bytes(),
+                            st.raw(),
+                        ))
+                        .unwrap();
+                    }
+                    let mut want = DevBuf::zeroed(rows * hidden * 2).unwrap();
+                    let mut sc2 = DevBuf::zeroed(w2.prefill_scratch_bytes(rows)).unwrap();
+                    w2.forward_prefill_pinned_swiglu(&gate, &up, &mut want, rows, Dtype::BF16, &mut sc2, &st).unwrap();
+                    let mut got = DevBuf::zeroed(rows * hidden * 2).unwrap();
+                    let mut scf = DevBuf::zeroed(prefill_ffn_scratch_bytes(rows, hidden, inter)).unwrap();
+                    w1.forward_prefill_pinned_ffn(&w3, &w2, &x, &mut got, rows, xd, Dtype::BF16, &mut scf, &st).unwrap();
+                    st.sync().unwrap();
+                    assert_eq!(
+                        got.to_vec::<u8>().unwrap(),
+                        want.to_vec::<u8>().unwrap(),
+                        "hidden={hidden} inter={inter} bits={bits} {} rows={rows} xd={xd:?}: fused fp16 FFN differs \
+                         from w1/w3 forward_prefill_pinned + w2 forward_prefill_pinned_swiglu",
+                        cb.name()
+                    );
+                }
+            }
+        }
+    }
+
+    /// The fused E4M3 SwiGLU FFN (`forward_prefill_pinned_fp8_ffn`): 0-ULP bit-identical to the unfused FP8 chain
+    /// `w1.forward_prefill_pinned_fp8_io` -> BF16 gate, `w3` the same -> BF16 up, `w2.forward_prefill_pinned_fp8_swiglu`,
+    /// including half-integer widths (k2 = 3, 1.5 bits MUL1). The mega-epilogue finishes both bf16 / fp32 `c` planes
+    /// with the per-row dequant scales, BF16-SwiGLUs them, rotates and quantizes w2's input exactly as the four
+    /// unfused kernels do.
+    #[test]
+    fn prefill_fp8_fused_ffn_is_bit_identical_to_unfused() {
+        let Some(st) = gpu() else { return };
+        if !prefill_fp8_ok() {
+            eprintln!("FP8 prefill not supported on this device: skipping");
+            return;
+        }
+        for (hidden, inter, k2, cb, bias) in [
+            (512usize, 768usize, 8usize, Codebook::Mul1, true),
+            (768, 512, 12, Codebook::Mcg, false),
+            (256, 384, 3, Codebook::Mul1, true),
+        ] {
+            let layers: Vec<Exl3Weights> = (0..3usize)
+                .map(|i| {
+                    let (k, n) = if i < 2 { (hidden, inter) } else { (inter, hidden) };
+                    let mut g = make_group(k, n, k2.div_ceil(2), cb, bias, 1501 + i as u64 + hidden as u64);
+                    if k2 % 2 != 0 {
+                        g.group.bits = Bits::from_twice(k2 as u8).unwrap();
+                        g.trellis.truncate((k / 16) * (n / 16) * 8 * k2);
+                    }
+                    Exl3Weights::from_loaded(&g).unwrap()
+                })
+                .collect();
+            let (w1, w3, w2) = (&layers[0], &layers[1], &layers[2]);
+            for rows in [9usize, 40] {
+                for xd in [Dtype::BF16, Dtype::F16] {
+                    let (_, xb) = encode(&xs(rows, hidden, 81), xd);
+                    let x = DevBuf::from_slice(&xb).unwrap();
+                    let sg = prefill_fp8_scratch_bytes(rows, hidden, inter);
+                    let mut gate = DevBuf::zeroed(rows * inter * 2).unwrap();
+                    let mut up = DevBuf::zeroed(rows * inter * 2).unwrap();
+                    let mut sc1 = DevBuf::zeroed(sg).unwrap();
+                    let mut sc3 = DevBuf::zeroed(sg).unwrap();
+                    w1.forward_prefill_pinned_fp8_io(&x, &mut gate, rows, xd, Dtype::BF16, &mut sc1, &st).unwrap();
+                    w3.forward_prefill_pinned_fp8_io(&x, &mut up, rows, xd, Dtype::BF16, &mut sc3, &st).unwrap();
+                    let mut want = DevBuf::zeroed(rows * hidden * 2).unwrap();
+                    let mut sc2 = DevBuf::zeroed(prefill_fp8_scratch_bytes(rows, inter, hidden)).unwrap();
+                    w2.forward_prefill_pinned_fp8_swiglu(&gate, &up, &mut want, rows, Dtype::BF16, &mut sc2, &st).unwrap();
+                    let mut got = DevBuf::zeroed(rows * hidden * 2).unwrap();
+                    let mut scf = DevBuf::zeroed(prefill_fp8_ffn_scratch_bytes(rows, hidden, inter)).unwrap();
+                    w1.forward_prefill_pinned_fp8_ffn(&w3, &w2, &x, &mut got, rows, xd, Dtype::BF16, &mut scf, &st).unwrap();
+                    st.sync().unwrap();
+                    assert_eq!(
+                        got.to_vec::<u8>().unwrap(),
+                        want.to_vec::<u8>().unwrap(),
+                        "hidden={hidden} inter={inter} k2={k2} {} rows={rows} xd={xd:?}: fused FP8 FFN differs from \
+                         w1/w3 forward_prefill_pinned_fp8 + w2 forward_prefill_pinned_fp8_swiglu",
+                        cb.name()
+                    );
+                }
+            }
+        }
+    }
+
     /// (K, N) of every linear the Qwen3.8-27B prefill runs: MLP gate/up and down, the linear-attention qkv, z and out
     /// projections, the full-attention q (with its gate), k/v and o projections. The model-level test derives the same list
     /// from the loaded pack; this one needs no pack.
@@ -3625,5 +5376,36 @@ mod tests {
             let d = time_ms(&st, 10, |_| w.forward(&x, &mut y, m, Dtype::BF16, Dtype::BF16, &mut ws, &st).unwrap());
             eprintln!("decode kernel {m}x{k}x{n}: {d:.3} ms (trellis-direct, no W_q)");
         }
+    }
+}
+
+#[cfg(test)]
+mod plan_tests {
+    use super::*;
+
+    /// The `forward_plan` workspace mirrors `gb_exl3_linear_ex_workspace_bytes(m, k, n, sk, 0)` in
+    /// `csrc/exl3_linear.cu`: the rotated input in whole 16-row tiles, plus the `sk` fp32 partials only
+    /// when `sk > 1`, each part 256-byte aligned.
+    #[test]
+    fn plan_workspace_bytes_matches_the_ex_contract() {
+        let (m, k, n) = (4usize, 5120usize, 2304usize);
+        let xh = (m.div_ceil(16) * 16 * k * 2 + 255) & !255;
+        // sk = 1 finishes in the kernel: no Z buffer
+        assert_eq!(linear_plan_workspace_bytes(m, k, n, 1), xh);
+        // sk = 16 carries 16 fp32 partials of [m, n]
+        let z = (16 * m * n * 4 + 255) & !255;
+        assert_eq!(linear_plan_workspace_bytes(m, k, n, 16), xh + z);
+        assert!(linear_plan_workspace_bytes(m, k, n, 16) >= 16 * m * n * 4);
+        // rows pad to whole 16-row tiles; zero rows or zero splits need nothing
+        assert_eq!(linear_plan_workspace_bytes(1, k, n, 1), xh);
+        assert_eq!(linear_plan_workspace_bytes(16, k, n, 1), xh);
+        assert_eq!(linear_plan_workspace_bytes(0, k, n, 1), 0);
+        assert_eq!(linear_plan_workspace_bytes(m, k, n, 0), 0);
+    }
+
+    #[cfg(gb_no_cuda)]
+    #[test]
+    fn is_sm_121_is_false_without_cuda() {
+        assert!(!is_sm_121());
     }
 }

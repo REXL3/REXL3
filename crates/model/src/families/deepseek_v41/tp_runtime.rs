@@ -69,6 +69,9 @@ pub const K_PREFIX_SNAPSHOT: u8 = 38;
 pub const K_PREFIX_RESTORE: u8 = 39;
 pub const K_PREFIX_RELEASE: u8 = 40;
 pub const K_PREFIX_ENABLE: u8 = 41;
+pub const K_NEXT_CHUNK: u8 = 42;
+pub const K_PREFIX_SPARE: u8 = 43;
+pub const K_DRAFT_ROUND: u8 = 44;
 
 /// Wire representation of one [`super::vision_serve::Dsv41Splice`]: `(rows, tokens, merged_h, merged_w, types, src, dst, n)`.
 pub type WireSplice = (Vec<f32>, u32, u32, u32, Vec<i8>, u32, u32, u32);
@@ -108,9 +111,26 @@ pub enum Dsv41Call {
     PrefixRestore { slot: u32, len: u64, of: u64 },
     /// [`Dsv41Runtime::release_prefix`]: free the snapshot taken by call `of` (a rank that holds none answers Ok).
     PrefixRelease { of: u64 },
-    /// [`Dsv41Runtime::enable_prefix_cache`]: size this rank's snapshot pool to rank 0's `slots` (answered with the
+    /// [`Dsv41Runtime::enable_prefix_cache`]: size this rank's snapshot pool to rank 0's `slots` and `pages` (answered with the
     /// pool's size, compared like any call: a rank with another pool fails the boot by name).
-    PrefixEnable { slots: u32 },
+    PrefixEnable { slots: u32, pages: u32 },
+    /// [`Dsv41Runtime::prefix_free_pages`]: the pages a capture may take on this rank now (the answer; `u64::MAX` when it does not say).
+    PrefixSpare,
+    /// [`Dsv41Runtime::hint_next_chunk`]: the chunk expected after the next prefill call.
+    NextChunk { slot: u32, tokens: Vec<u32> },
+    /// Sharded TP2 DSpark (NextN) draft round: both ranks flush pending commits locally, run 3 sharded NextN stages
+    /// (`64/64` routed experts + `505/505` `lm_head_exl3`), warm their own Engram pages, and answer with `draft_round_digest`.
+    DraftRound {
+        slot: u32,
+        seq_len: u64,
+        anchor: u32,
+        temp_bits: u64,
+        top_p_bits: u64,
+        top_k: u64,
+        min_p_bits: u64,
+        seed: u64,
+        max: u32,
+    },
 }
 
 /// What the DSV4.1 ranks must agree on, beyond the shared geometry: the environment switches that change this
@@ -140,6 +160,14 @@ pub struct Dsv41Facts {
     /// `REXL3_DSV41_PREFIX_SNAPSHOTS`; 0 with the cache off). Rank 0 sizes every rank's pool to its own count
     /// (`PrefixEnable`), so a follower must be able to hold at least that many.
     pub cache_slots: u64,
+    /// Whether a prefill chunk's routed-expert outputs cross as split swaps (`REXL3_DSV41_SPLIT_SWAP`).
+    pub split_swap: bool,
+    /// Whether the ranks share a prefill chunk's index selection (`REXL3_DSV41_SPLIT_SELECT`).
+    pub split_select: bool,
+    /// The prefix snapshots' disk arena in GiB, 0 for memory (`REXL3_DSV41_PREFIX_DISK_GIB`).
+    pub prefix_disk_gib: u64,
+    /// Why this rank cannot keep its snapshots on disk ([`super::snap_disk::room`]), empty when it can or was not asked to.
+    pub prefix_disk_refusal: String,
 }
 
 impl Dsv41Facts {
@@ -158,6 +186,13 @@ impl Dsv41Facts {
             cache_slots: match o.prefix_cache {
                 crate::serve::PrefixCacheOption::Off | crate::serve::PrefixCacheOption::Mib(0) => 0,
                 _ => super::backend::prefix_snapshot_slots() as u64,
+            },
+            split_swap: super::tp_arm::split_swap_on(),
+            split_select: super::tp_arm::split_select_on(),
+            prefix_disk_gib: super::snap_disk::asked_gib().unwrap_or(u64::MAX),
+            prefix_disk_refusal: match o.prefix_cache {
+                crate::serve::PrefixCacheOption::Off | crate::serve::PrefixCacheOption::Mib(0) => String::new(),
+                _ => super::snap_disk::room().err().unwrap_or_default(),
             },
         }
     }
@@ -179,6 +214,9 @@ impl lockstep::FamilyCall for Dsv41Call {
             Dsv41Call::PrefixRestore { .. } => K_PREFIX_RESTORE,
             Dsv41Call::PrefixRelease { .. } => K_PREFIX_RELEASE,
             Dsv41Call::PrefixEnable { .. } => K_PREFIX_ENABLE,
+            Dsv41Call::PrefixSpare => K_PREFIX_SPARE,
+            Dsv41Call::NextChunk { .. } => K_NEXT_CHUNK,
+            Dsv41Call::DraftRound { .. } => K_DRAFT_ROUND,
         }
     }
 
@@ -195,6 +233,9 @@ impl lockstep::FamilyCall for Dsv41Call {
             Dsv41Call::PrefixRestore { .. } => "prefix_restore",
             Dsv41Call::PrefixRelease { .. } => "prefix_release",
             Dsv41Call::PrefixEnable { .. } => "prefix_enable",
+            Dsv41Call::PrefixSpare => "prefix_spare",
+            Dsv41Call::NextChunk { .. } => "next_chunk",
+            Dsv41Call::DraftRound { .. } => "draft_round",
         }
     }
 
@@ -256,7 +297,26 @@ impl lockstep::FamilyCall for Dsv41Call {
                 e.u64(*of);
             }
             Dsv41Call::PrefixRelease { of } => e.u64(*of),
-            Dsv41Call::PrefixEnable { slots } => e.u32(*slots),
+            Dsv41Call::PrefixSpare => {}
+            Dsv41Call::PrefixEnable { slots, pages } => {
+                e.u32(*slots);
+                e.u32(*pages);
+            }
+            Dsv41Call::NextChunk { slot, tokens } => {
+                e.u32(*slot);
+                e.u32s(tokens);
+            }
+            Dsv41Call::DraftRound { slot, seq_len, anchor, temp_bits, top_p_bits, top_k, min_p_bits, seed, max } => {
+                e.u32(*slot);
+                e.u64(*seq_len);
+                e.u32(*anchor);
+                e.u64(*temp_bits);
+                e.u64(*top_p_bits);
+                e.u64(*top_k);
+                e.u64(*min_p_bits);
+                e.u64(*seed);
+                e.u32(*max);
+            }
         }
     }
 
@@ -321,7 +381,20 @@ impl lockstep::FamilyCall for Dsv41Call {
                 Dsv41Call::PrefixRestore { slot: d.u32("restore slot")?, len: d.u64("restore len")?, of: d.u64("restore of")? }
             }
             K_PREFIX_RELEASE => Dsv41Call::PrefixRelease { of: d.u64("release of")? },
-            K_PREFIX_ENABLE => Dsv41Call::PrefixEnable { slots: d.u32("snapshot slots")? },
+            K_PREFIX_ENABLE => Dsv41Call::PrefixEnable { slots: d.u32("snapshot slots")?, pages: d.u32("snapshot pages")? },
+            K_PREFIX_SPARE => Dsv41Call::PrefixSpare,
+            K_NEXT_CHUNK => Dsv41Call::NextChunk { slot: d.u32("next slot")?, tokens: d.u32s("next tokens")? },
+            K_DRAFT_ROUND => Dsv41Call::DraftRound {
+                slot: d.u32("draft slot")?,
+                seq_len: d.u64("draft seq_len")?,
+                anchor: d.u32("draft anchor")?,
+                temp_bits: d.u64("draft temp")?,
+                top_p_bits: d.u64("draft top_p")?,
+                top_k: d.u64("draft top_k")?,
+                min_p_bits: d.u64("draft min_p")?,
+                seed: d.u64("draft seed")?,
+                max: d.u32("draft max")?,
+            },
             _ => return Ok(None),
         }))
     }
@@ -338,6 +411,10 @@ impl lockstep::FamilyCall for Dsv41Call {
         e.str(&f.spec);
         e.str(&f.cache_request);
         e.u64(f.cache_slots);
+        e.bool(f.split_swap);
+        e.bool(f.split_select);
+        e.u64(f.prefix_disk_gib);
+        e.str(&f.prefix_disk_refusal);
     }
 
     fn decode_facts(d: &mut lockstep::Dec<'_>) -> Result<Dsv41Facts, lockstep::WireError> {
@@ -355,6 +432,10 @@ impl lockstep::FamilyCall for Dsv41Call {
             spec: d.str("spec mode")?,
             cache_request: d.str("prefix cache request")?,
             cache_slots: d.u64("prefix cache snapshot slots")?,
+            split_swap: d.bool("split swap setting")?,
+            split_select: d.bool("split select setting")?,
+            prefix_disk_gib: d.u64("prefix cache disk size")?,
+            prefix_disk_refusal: d.str("prefix cache disk refusal")?,
         })
     }
 
@@ -390,6 +471,26 @@ impl lockstep::FamilyCall for Dsv41Call {
                 &follower.engram_shards,
                 who,
             ),
+            lockstep::fact_differs(
+                "the routed-expert exchange (REXL3_DSV41_SPLIT_SWAP; pass the same to every rank)",
+                leader.split_swap,
+                follower.split_swap,
+                who,
+            ),
+            lockstep::fact_differs(
+                "the index selection split (REXL3_DSV41_SPLIT_SELECT; pass the same to every rank)",
+                leader.split_select,
+                follower.split_select,
+                who,
+            ),
+            lockstep::fact_differs(
+                "the prefix cache's disk arena (REXL3_DSV41_PREFIX_DISK_GIB; pass the same to every rank)",
+                leader.prefix_disk_gib,
+                follower.prefix_disk_gib,
+                who,
+            ),
+            (!leader.prefix_disk_refusal.is_empty()).then(|| format!("rank 0: {}", leader.prefix_disk_refusal)),
+            (!follower.prefix_disk_refusal.is_empty()).then(|| format!("rank {who}: {}", follower.prefix_disk_refusal)),
             lockstep::fact_differs("the speculative mode (--spec; a group runs none)", &leader.spec, &follower.spec, who),
             lockstep::fact_differs(
                 "the prefix cache (--prefix-cache; pass the same to every rank)",
@@ -463,10 +564,8 @@ pub trait Dsv41Runtime: super::tree::TreeRoundHost {
     fn max_context(&self) -> usize {
         65_536
     }
-    /// Host bytes of one prefix-cache snapshot at [`super::plan::SNAPSHOT_REF_TOKENS`], at this runtime's cache format: the
-    /// per-slot reservation [`Dsv41Backend::with_default_prefix_cache`] hands the cache budget. A runtime that cannot price
-    /// its own planes keeps the flat estimate ([`super::backend::ESTIMATED_SNAPSHOT_BYTES`]); both DeepSeek-V4.1 runtimes
-    /// price themselves ([`super::plan::estimated_snapshot_bytes`]), so a q4 pool is not reserved at fp16's price.
+    /// Host bytes one prefix-cache snapshot holds besides its pages ([`super::plan::snapshot_fixed_bytes`]): what a slot costs the cache
+    /// budget. A runtime that cannot price itself keeps the flat estimate ([`super::backend::ESTIMATED_SNAPSHOT_BYTES`]).
     fn snapshot_bytes_per_slot(&self) -> u64 {
         super::backend::ESTIMATED_SNAPSHOT_BYTES
     }
@@ -483,7 +582,28 @@ pub trait Dsv41Runtime: super::tree::TreeRoundHost {
         None
     }
     fn ensure_span_embeddings(&mut self, _emb: (Vec<f32>, Vec<f32>, Vec<f32>)) {}
-    fn enable_prefix_cache(&mut self, _snapshot_slots: usize) {}
+    /// Size the host snapshot pool: slots, and the pages their shared rows live in ([`super::snap_pages`]).
+    fn enable_prefix_cache(&mut self, _snapshot_slots: usize, _page_blocks: usize) {}
+    /// Host bytes of one page of the pool; 0: this runtime keeps no pages, and its cache is bounded by slots alone.
+    fn prefix_page_bytes(&self) -> u64 {
+        0
+    }
+    /// The pool's page budget.
+    fn prefix_pool_pages(&self) -> usize {
+        0
+    }
+    /// Pages a capture may take now; `None` without pages. A group answers for the rank that has the fewest.
+    fn prefix_free_pages(&self) -> Option<usize> {
+        None
+    }
+    /// Pages the stored snapshots take: what a release gives back moves this and [`Self::prefix_free_pages`] alike.
+    fn prefix_used_pages(&self) -> usize {
+        0
+    }
+    /// The pages snapshot `snap` holds (rank 0's own, in a group): what the engine counts and evicts by.
+    fn prefix_pages(&self, _snap: u32) -> Vec<u32> {
+        Vec::new()
+    }
     /// Slots of the host snapshot pool (`enable_prefix_cache`'s count).
     fn prefix_pool_slots(&self) -> usize {
         0
@@ -500,6 +620,10 @@ pub trait Dsv41Runtime: super::tree::TreeRoundHost {
     fn can_snapshot_prefix(&self, _len: usize) -> bool {
         false
     }
+    /// Whether the page pool holds a snapshot of `slot` at `len`, after what it would share.
+    fn prefix_has_room(&self, _slot: usize, _len: usize) -> bool {
+        true
+    }
     fn alloc_snapshot(&mut self) -> Option<u32> {
         None
     }
@@ -509,6 +633,10 @@ pub trait Dsv41Runtime: super::tree::TreeRoundHost {
     }
     fn restore_prefix(&mut self, _slot: usize, _snap: u32, _len: usize) -> Result<(), ModelError> {
         Err(ModelError::NotBuilt("prefix cache is not built for this runtime".into()))
+    }
+    /// Name the chunk expected after the next prefill call (empty: none). A hint that changes no result.
+    fn hint_next_chunk(&mut self, _slot: usize, _tokens: &[u32]) -> Result<(), ModelError> {
+        Ok(())
     }
     fn begin_slot(&mut self, slot: usize) -> Result<(), ModelError>;
     fn end_slot(&mut self, slot: usize);
@@ -584,6 +712,20 @@ pub trait Dsv41Runtime: super::tree::TreeRoundHost {
     fn host_rows_mut(&mut self) -> Option<&mut crate::full_row::HostRows> {
         None
     }
+    fn has_sharded_mtp(&self) -> bool {
+        false
+    }
+    fn propose_mtp_sampled_core(
+        &mut self,
+        _slot: usize,
+        _seq_len: usize,
+        _anchor: u32,
+        _sampling: &gb_sampling::Sampling,
+        _max: usize,
+    ) -> Result<Option<DraftRound>, ModelError> {
+        Ok(None)
+    }
+    fn apply_ngram_splice(&self, _tokens: &[u32], _round: &mut Option<DraftRound>, _max: usize) {}
 }
 
 impl Dsv41Runtime for Dsv41Model {
@@ -612,11 +754,8 @@ impl Dsv41Runtime for Dsv41Model {
     fn max_context(&self) -> usize {
         self.max_context
     }
-    /// The slots' host bytes at this model's own cache format: a q4 boot reserves 2.8x less a snapshot than the fp16 figure the
-    /// pool used to be sized from.
     fn snapshot_bytes_per_slot(&self) -> u64 {
-        let kv = super::alloc::KvQuant::from_fmt(self.kv_fmt());
-        super::plan::estimated_snapshot_bytes(&self.cfg, kv)
+        super::plan::snapshot_fixed_bytes(&self.cfg)
     }
     fn image_token_id(&self) -> u32 {
         self.cfg.image_token_id
@@ -635,8 +774,23 @@ impl Dsv41Runtime for Dsv41Model {
             self.set_span_embeddings(super::vision_serve::SpanEmbeddings { start: emb.0, end: emb.1, newline: emb.2 });
         }
     }
-    fn enable_prefix_cache(&mut self, snapshot_slots: usize) {
-        Dsv41Model::enable_prefix_cache(self, snapshot_slots);
+    fn enable_prefix_cache(&mut self, snapshot_slots: usize, page_blocks: usize) {
+        Dsv41Model::enable_prefix_cache(self, snapshot_slots, page_blocks);
+    }
+    fn prefix_page_bytes(&self) -> u64 {
+        Dsv41Model::prefix_page_bytes(self)
+    }
+    fn prefix_pool_pages(&self) -> usize {
+        Dsv41Model::prefix_pool_pages(self)
+    }
+    fn prefix_free_pages(&self) -> Option<usize> {
+        Some(Dsv41Model::prefix_free_pages(self))
+    }
+    fn prefix_used_pages(&self) -> usize {
+        Dsv41Model::prefix_used_pages(self)
+    }
+    fn prefix_pages(&self, snap: u32) -> Vec<u32> {
+        Dsv41Model::prefix_pages(self, snap)
     }
     fn prefix_pool_slots(&self) -> usize {
         Dsv41Model::prefix_pool_slots(self)
@@ -650,6 +804,9 @@ impl Dsv41Runtime for Dsv41Model {
     fn can_snapshot_prefix(&self, len: usize) -> bool {
         Dsv41Model::can_snapshot_prefix(self, len)
     }
+    fn prefix_has_room(&self, slot: usize, len: usize) -> bool {
+        Dsv41Model::prefix_has_room(self, slot, len)
+    }
     fn alloc_snapshot(&mut self) -> Option<u32> {
         Dsv41Model::alloc_snapshot(self)
     }
@@ -661,6 +818,10 @@ impl Dsv41Runtime for Dsv41Model {
     }
     fn restore_prefix(&mut self, slot: usize, snap: u32, len: usize) -> Result<(), ModelError> {
         Dsv41Model::restore_prefix(self, slot, snap, len)
+    }
+    fn hint_next_chunk(&mut self, slot: usize, tokens: &[u32]) -> Result<(), ModelError> {
+        Dsv41Model::hint_next_chunk(self, slot, tokens);
+        Ok(())
     }
     fn begin_slot(&mut self, slot: usize) -> Result<(), ModelError> {
         Dsv41Model::begin_slot(self, slot)
@@ -741,6 +902,44 @@ impl Dsv41Runtime for Dsv41Model {
     ) -> Result<Option<DraftRound>, ModelError> {
         Dsv41Model::propose_mtp_sampled(self, slot, tokens, sampling, max)
     }
+    fn has_sharded_mtp(&self) -> bool {
+        Dsv41Model::has_sharded_mtp(self)
+    }
+    fn propose_mtp_sampled_core(
+        &mut self,
+        slot: usize,
+        seq_len: usize,
+        anchor: u32,
+        sampling: &gb_sampling::Sampling,
+        max: usize,
+    ) -> Result<Option<DraftRound>, ModelError> {
+        Dsv41Model::propose_mtp_sampled_core(self, slot, seq_len, anchor, sampling, max)
+    }
+    fn apply_ngram_splice(&self, tokens: &[u32], round: &mut Option<DraftRound>, max: usize) {
+        Dsv41Model::apply_ngram_splice(self, tokens, round, max);
+    }
+}
+
+fn draft_round_digest(r: &Option<DraftRound>) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    match r {
+        None => mix(&mut h, 0),
+        Some((ids, conf, _)) => {
+            mix(&mut h, 1);
+            mix(&mut h, ids.len() as u64);
+            for &id in ids {
+                mix(&mut h, id as u64);
+            }
+            for &c in conf {
+                mix(&mut h, c.to_bits() as u64);
+            }
+        }
+    }
+    h
 }
 
 fn row_outputs_digest(rows: &[gb_engine::RowOutput]) -> u64 {
@@ -779,11 +978,25 @@ pub struct Dsv41Rt<R: Dsv41Runtime> {
     leader_snaps: BTreeMap<u32, u64>,
     /// Rank 0: every rank's content digest of each snapshot every rank holds.
     book: lockstep::SnapshotBook,
+    /// Rank 0: the fewest pages any follower could still take, and rank 0's own used pages when it said so. Every rank stores the same
+    /// snapshots, so the difference in rank 0's used pages since then is the follower's too.
+    follower_spare: Option<(u64, usize)>,
+}
+
+/// A rank's answer to `PrefixEnable`: its pool's slots and page budget in one word, so a rank with another pool of either fails the boot.
+fn pool_size<R: Dsv41Runtime>(m: &R) -> u64 {
+    (m.prefix_pool_pages() as u64) << 32 | m.prefix_pool_slots() as u64
 }
 
 impl<R: Dsv41Runtime> Dsv41Rt<R> {
     pub fn new(inner: R) -> Dsv41Rt<R> {
-        Dsv41Rt { inner, follower_snaps: BTreeMap::new(), leader_snaps: BTreeMap::new(), book: lockstep::SnapshotBook::default() }
+        Dsv41Rt {
+            inner,
+            follower_snaps: BTreeMap::new(),
+            leader_snaps: BTreeMap::new(),
+            book: lockstep::SnapshotBook::default(),
+            follower_spare: None,
+        }
     }
 
     /// Snapshots this follower holds for rank 0 (by the call that took each).
@@ -800,7 +1013,7 @@ impl<R: Dsv41Runtime> Dsv41Rt<R> {
     /// call (a full-pool or low-memory rank SKIPS the capture and answers so, never allocates past the guard), then the
     /// capture into a slot of its own pool and the digest of what it captured.
     fn follower_snapshot(&mut self, seq: u64, slot: usize, len: usize) -> Result<u64, ModelError> {
-        if !self.inner.can_snapshot_prefix(len) {
+        if !self.inner.can_snapshot_prefix(len) || !self.inner.prefix_has_room(slot, len) {
             eprintln!(
                 "rexl3 level=warn event=tp_prefix_snapshot_skipped call={seq} slot={slot} len={len} free_snapshots={} (the memory \
                  guard or a full pool: rank 0 releases the entry on every rank)",
@@ -947,10 +1160,28 @@ impl<R: Dsv41Runtime> lockstep::LockstepRuntime for Dsv41Rt<R> {
                 }
                 Ok(lockstep::CallReply::NONE)
             }
-            Dsv41Call::PrefixEnable { slots } => {
+            Dsv41Call::PrefixEnable { slots, pages } => {
                 self.follower_snaps.clear();
-                self.inner.enable_prefix_cache(slots as usize);
-                Ok(lockstep::CallReply::digest(self.inner.prefix_pool_slots() as u64))
+                self.inner.enable_prefix_cache(slots as usize, pages as usize);
+                Ok(lockstep::CallReply::digest(pool_size(&self.inner)))
+            }
+            Dsv41Call::PrefixSpare => {
+                Ok(lockstep::CallReply::digest(self.inner.prefix_free_pages().map_or(u64::MAX, |n| n as u64)))
+            }
+            Dsv41Call::NextChunk { slot, tokens } => {
+                self.inner.hint_next_chunk(slot as usize, &tokens)?;
+                Ok(lockstep::CallReply::NONE)
+            }
+            Dsv41Call::DraftRound { slot, seq_len, anchor, temp_bits, top_p_bits, top_k, min_p_bits, seed, max } => {
+                let sampling = gb_sampling::Sampling {
+                    seed,
+                    temperature: f64::from_bits(temp_bits),
+                    top_k: top_k as usize,
+                    top_p: f64::from_bits(top_p_bits),
+                    min_p: f64::from_bits(min_p_bits),
+                };
+                let r = self.inner.propose_mtp_sampled_core(slot as usize, seq_len as usize, anchor, &sampling, max as usize)?;
+                Ok(lockstep::CallReply::digest(draft_round_digest(&r)))
             }
         }
     }
@@ -963,6 +1194,18 @@ impl<R: Dsv41Runtime> TpLeader<R> {
     /// [`boot_leader_group`]).
     pub fn start(inner: R, link: Link, timeouts: TpTimeouts) -> TpLeader<R> {
         lockstep::TpLeader::lead_group(Dsv41Rt::new(inner), vec![link], timeouts)
+    }
+
+    /// Asks every follower for the pages it could still take. A follower whose drive or memory is fuller than rank 0's would otherwise
+    /// skip every capture while rank 0 sees room and evicts nothing. A follower that does not answer in time leaves the last figure.
+    /// `used` is rank 0's used pages with the same snapshots stored as the followers hold now.
+    fn refresh_follower_spare(&mut self, used: usize) {
+        let Ok(out) = self.forward_cache_call(Dsv41Call::PrefixSpare, |_, _| Ok(()), true) else { return };
+        let answers: Option<Vec<u64>> =
+            out.followers.iter().map(|a| if let lockstep::RankAnswer::Ok(n) = a { Some(*n) } else { None }).collect();
+        if let Some(least) = answers.and_then(|a| a.into_iter().min()) {
+            self.inner_mut().follower_spare = Some((least, used));
+        }
     }
 }
 
@@ -1001,6 +1244,10 @@ impl<R: Dsv41Runtime> Dsv41Runtime for TpLeader<R> {
     fn vocab_size(&self) -> usize {
         self.inner().model().vocab_size()
     }
+    /// Rank 0's own counters: every rank walks the same steps, so the followers capture and replay the same graphs.
+    fn graph_telemetry(&self) -> gb_engine::GraphTelemetry {
+        self.inner().model().graph_telemetry()
+    }
     /// The leader reads its own rows: the `lm_head` is replicated, so every rank's head output holds the whole row and no call is
     /// forwarded (the follower is never watched and keeps nothing).
     fn head_row(&mut self, row: usize) -> Result<Vec<f32>, ModelError> {
@@ -1034,22 +1281,28 @@ impl<R: Dsv41Runtime> Dsv41Runtime for TpLeader<R> {
     fn spec_learn_on(&self) -> bool {
         self.inner().model().spec_learn_on()
     }
-    /// Sizes EVERY rank's snapshot pool to `snapshot_slots` (rank 0's count) and waits for every follower at the boot:
+    /// Sizes EVERY rank's snapshot pool to rank 0's slots and pages and waits for every follower at the boot:
     /// a follower whose pool differs fails the group by name before anything is served (its answer is its pool's size).
-    fn enable_prefix_cache(&mut self, snapshot_slots: usize) {
+    fn enable_prefix_cache(&mut self, snapshot_slots: usize, page_blocks: usize) {
         let enabled = self.forward_call(
-            Dsv41Call::PrefixEnable { slots: snapshot_slots as u32 },
+            Dsv41Call::PrefixEnable { slots: snapshot_slots as u32, pages: page_blocks as u32 },
             |m, _| {
                 m.leader_snaps.clear();
                 m.book = lockstep::SnapshotBook::default();
-                m.inner.enable_prefix_cache(snapshot_slots);
-                Ok(m.inner.prefix_pool_slots())
+                m.inner.enable_prefix_cache(snapshot_slots, page_blocks);
+                Ok(pool_size(&m.inner))
             },
-            |n| *n as u64,
+            |n| *n,
         );
         let settled = enabled.and_then(|_| self.settle(self.last_seq()));
         match settled {
-            Ok(()) => eprintln!("rexl3 event=tp_prefix_pool slots={snapshot_slots} ranks={} (every rank's pool)", self.ranks()),
+            Ok(()) => {
+                eprintln!(
+                    "rexl3 event=tp_prefix_pool slots={snapshot_slots} pages={page_blocks} ranks={} (every rank's pool)",
+                    self.ranks()
+                );
+                self.refresh_follower_spare(0);
+            }
             Err(e) => {
                 // the group is lost (latched): the first request fails by name and the process ends
                 eprintln!("rexl3 level=error event=tp_prefix_pool_failed slots={snapshot_slots} error=\"{e}\"");
@@ -1059,6 +1312,24 @@ impl<R: Dsv41Runtime> Dsv41Runtime for TpLeader<R> {
     }
     fn prefix_pool_slots(&self) -> usize {
         self.inner().model().prefix_pool_slots()
+    }
+    fn prefix_page_bytes(&self) -> u64 {
+        self.inner().model().prefix_page_bytes()
+    }
+    fn prefix_pool_pages(&self) -> usize {
+        self.inner().model().prefix_pool_pages()
+    }
+    fn prefix_free_pages(&self) -> Option<usize> {
+        let own = self.inner().model().prefix_free_pages()?;
+        let Some((spare, used_then)) = self.inner().follower_spare else { return Some(own) };
+        let used = self.inner().model().prefix_used_pages() as u64;
+        Some(own.min(usize::try_from(spare.saturating_add(used_then as u64).saturating_sub(used)).unwrap_or(usize::MAX)))
+    }
+    fn prefix_used_pages(&self) -> usize {
+        self.inner().model().prefix_used_pages()
+    }
+    fn prefix_pages(&self, snap: u32) -> Vec<u32> {
+        self.inner().model().prefix_pages(snap)
     }
     fn prefix_free_snapshots(&self) -> usize {
         self.inner().model().prefix_free_snapshots()
@@ -1098,6 +1369,7 @@ impl<R: Dsv41Runtime> Dsv41Runtime for TpLeader<R> {
     /// it on every rank that took it, and the engine never sees it.
     fn prefix_snapshot(&mut self, slot: usize, snap: u32, len: usize) -> Result<(), ModelError> {
         self.guard()?;
+        let used_before = self.inner().model().prefix_used_pages();
         let out = self.forward_cache_call(
             Dsv41Call::PrefixSnapshot { slot: slot as u32, len: len as u64 },
             |m, _| {
@@ -1118,7 +1390,11 @@ impl<R: Dsv41Runtime> Dsv41Runtime for TpLeader<R> {
                 lockstep::SNAPSHOT_SKIPPED
             }
         };
-        match self.inner_mut().book.settle_snapshot(seq, rank0, &out.followers) {
+        let settled = self.inner_mut().book.settle_snapshot(seq, rank0, &out.followers);
+        // a refused snapshot is one a follower skipped, and rank 0 is about to release its own
+        let used = if settled.is_ok() { self.inner().model().prefix_used_pages() } else { used_before };
+        self.refresh_follower_spare(used);
+        match settled {
             Ok(()) => Ok(()),
             Err(why) => {
                 eprintln!("rexl3 level=warn event=tp_prefix_snapshot_refused call={seq} slot={slot} len={len} reason=\"{why}\"");
@@ -1166,6 +1442,12 @@ impl<R: Dsv41Runtime> Dsv41Runtime for TpLeader<R> {
                 out.seq
             ))
         })
+    }
+
+    fn hint_next_chunk(&mut self, slot: usize, tokens: &[u32]) -> Result<(), ModelError> {
+        self.guard()?;
+        let call = Dsv41Call::NextChunk { slot: slot as u32, tokens: tokens.to_vec() };
+        self.forward_call(call, |m, _| m.inner.hint_next_chunk(slot, tokens), |_| 0)
     }
 
     fn begin_slot(&mut self, slot: usize) -> Result<(), ModelError> {
@@ -1302,7 +1584,35 @@ impl<R: Dsv41Runtime> Dsv41Runtime for TpLeader<R> {
                     .into(),
             ));
         }
-        lockstep::TpLeader::flush(self)?;
+        if self.inner().model().has_sharded_mtp() {
+            if tokens.len() < 2 || max == 0 {
+                return Ok(None);
+            }
+            self.guard()?;
+            let seq_len = tokens.len();
+            let anchor = *tokens.last().unwrap();
+            let call = Dsv41Call::DraftRound {
+                slot: slot as u32,
+                seq_len: seq_len as u64,
+                anchor,
+                temp_bits: sampling.temperature.to_bits(),
+                top_p_bits: sampling.top_p.to_bits(),
+                top_k: sampling.top_k as u64,
+                min_p_bits: sampling.min_p.to_bits(),
+                seed: sampling.seed,
+                max: max as u32,
+            };
+            let mut res = self.forward_call(
+                call,
+                |m, _| m.inner.propose_mtp_sampled_core(slot, seq_len, anchor, sampling, max),
+                draft_round_digest,
+            )?;
+            self.inner().model().apply_ngram_splice(tokens, &mut res, max);
+            return Ok(res);
+        }
+        // Replicated fallback (`REXL3_DSV41_TP_NEXTN_SPLIT=0`): flush locally on rank 0 so `mtp_last_tap` reflects
+        // the previous round's commit before drafting; follower applies its pending commits at the top of `Window`.
+        self.inner_mut().model_mut().flush()?;
         self.inner_mut().model_mut().propose_mtp_sampled(slot, tokens, sampling, max)
     }
 }

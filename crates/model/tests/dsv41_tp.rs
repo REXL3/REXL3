@@ -722,6 +722,8 @@ fn the_score_calls_round_trip_on_the_wire() {
     let calls = vec![
         Dsv41Call::ScoreLastRow { slot: 0, start: 12, tokens: vec![7, 9, 128_799, 3] },
         Dsv41Call::ScoreRows { slot: 2, start: 4096, tokens: (0..64).map(|i| i * 3 % 5000).collect() },
+        Dsv41Call::NextChunk { slot: 1, tokens: vec![128_000, 5, 0] },
+        Dsv41Call::NextChunk { slot: 0, tokens: Vec::new() },
     ];
     for c in &calls {
         let mut e = lockstep::Enc::new();
@@ -746,6 +748,10 @@ fn the_boot_facts_name_every_arithmetic_knob_that_differs() {
         spec: "none".into(),
         cache_request: "On".into(),
         cache_slots: 32,
+        split_swap: true,
+        split_select: true,
+        prefix_disk_gib: 0,
+        prefix_disk_refusal: String::new(),
     };
     let leader = base();
     assert!(Dsv41Call::check_facts(&leader, &base(), 1).is_empty(), "identical facts agree");
@@ -756,6 +762,9 @@ fn the_boot_facts_name_every_arithmetic_knob_that_differs() {
     other.engram_token_map = "/other/map.u32".into();
     other.engram_shards = "/other/shards".into();
     other.spec = "auto".into();
+    other.split_swap = false;
+    other.split_select = false;
+    other.prefix_disk_gib = 32;
     let why = Dsv41Call::check_facts(&leader, &other, 1).join("; ");
     for needle in [
         "kv-dtype",
@@ -764,9 +773,17 @@ fn the_boot_facts_name_every_arithmetic_knob_that_differs() {
         "REXL3_DSV41_ENGRAM_TOKEN_MAP",
         "REXL3_DSV41_ENGRAM_SHARDS",
         "--spec",
+        "REXL3_DSV41_SPLIT_SWAP",
+        "REXL3_DSV41_SPLIT_SELECT",
+        "REXL3_DSV41_PREFIX_DISK_GIB",
     ] {
         assert!(why.contains(needle), "names {needle}: {why}");
     }
+    // a full drive on either rank refuses the boot and says which rank's it is
+    let mut full = base();
+    full.prefix_disk_refusal = "the filesystem has 1 bytes free".into();
+    assert_eq!(Dsv41Call::check_facts(&leader, &full, 1), vec!["rank 1: the filesystem has 1 bytes free".to_string()]);
+    assert_eq!(Dsv41Call::check_facts(&full, &leader, 1), vec!["rank 0: the filesystem has 1 bytes free".to_string()]);
 }
 
 /// The gate's `model_options` is rank 0's geometry exactly — the follower is BUILT with the leader's slots, KV pages,
@@ -789,6 +806,10 @@ fn the_gate_carries_rank0s_model_options_for_the_follower() {
             spec: "none".into(),
             cache_request: "On".into(),
             cache_slots: 32,
+            split_swap: true,
+            split_select: true,
+            prefix_disk_gib: 0,
+            prefix_disk_refusal: String::new(),
         },
     )
     .at(1, 2);
@@ -852,6 +873,9 @@ impl gb_model::families::deepseek_v41::tree::TreeRoundHost for RecordingRt {
 impl Dsv41Runtime for RecordingRt {
     fn vocab_size(&self) -> usize {
         129_280
+    }
+    fn graph_telemetry(&self) -> gb_engine::GraphTelemetry {
+        gb_engine::GraphTelemetry::Counted(gb_engine::GraphCounters { replays: 7, captures: 3, ..Default::default() })
     }
     fn has_mtp(&self) -> bool {
         false
@@ -960,6 +984,11 @@ fn a_follower_replays_the_leaders_calls_in_lockstep() {
     // shutdown: the follower returns
     let stats = leader.stats();
     assert!(stats.commands > 0, "calls were forwarded");
+    let graphs = Dsv41Runtime::graph_telemetry(&leader);
+    assert!(
+        matches!(graphs, gb_engine::GraphTelemetry::Counted(c) if (c.replays, c.captures) == (7, 3)),
+        "the group reports rank 0's graph counters: {graphs:?}"
+    );
     drop(leader);
     let out = follower.join().expect("follower panicked");
     assert!(matches!(out, Ok(lockstep::FollowerExit::Shutdown(_))), "{out:?}");
@@ -1143,6 +1172,10 @@ struct Faults {
     restore: AtomicU8,
     /// The memory guard says no (a capture is skipped on this rank).
     mem_low: AtomicBool,
+    /// The page pool has no room for the snapshot on this rank, whatever rank 0's has.
+    pages_full: AtomicBool,
+    /// Pages this rank's drive holds (0: more than any test needs).
+    page_cap: AtomicU64,
     /// The restore sleeps this long first (a slow or stuck rank; cut short by the all-reduce's abort).
     restore_sleep_ms: AtomicU64,
     /// The pool is capped at this many slots, whatever rank 0 asks (0: no cap).
@@ -1153,6 +1186,7 @@ impl Faults {
     fn clear(&self) {
         self.restore.store(RESTORE_OK, Ordering::SeqCst);
         self.mem_low.store(false, Ordering::SeqCst);
+        self.pages_full.store(false, Ordering::SeqCst);
         self.restore_sleep_ms.store(0, Ordering::SeqCst);
     }
 }
@@ -1174,6 +1208,10 @@ struct ChainRt {
 const CHAIN_VOCAB: usize = 4096;
 
 impl ChainRt {
+    fn pages(len: usize) -> usize {
+        len.div_ceil(gb_model::kvtables::BLOCK_TOKENS)
+    }
+
     fn new(rank: usize, slots: usize, max_context: usize, reduce: Arc<Allreduce>, faults: Arc<Faults>) -> ChainRt {
         ChainRt {
             rank,
@@ -1229,7 +1267,7 @@ impl Dsv41Runtime for ChainRt {
     fn max_context(&self) -> usize {
         self.max_context
     }
-    fn enable_prefix_cache(&mut self, n: usize) {
+    fn enable_prefix_cache(&mut self, n: usize, _pages: usize) {
         let cap = self.faults.pool_cap.load(Ordering::SeqCst) as usize;
         let n = if cap > 0 { n.min(cap) } else { n };
         self.pool = vec![None; n];
@@ -1243,6 +1281,21 @@ impl Dsv41Runtime for ChainRt {
     }
     fn can_snapshot_prefix(&self, len: usize) -> bool {
         len > 0 && len <= self.max_context && !self.free.is_empty() && !self.faults.mem_low.load(Ordering::SeqCst)
+    }
+    fn prefix_has_room(&self, _slot: usize, len: usize) -> bool {
+        !self.faults.pages_full.load(Ordering::SeqCst) && ChainRt::pages(len) <= self.prefix_free_pages().unwrap()
+    }
+    fn prefix_free_pages(&self) -> Option<usize> {
+        let cap = self.faults.page_cap.load(Ordering::SeqCst) as usize;
+        Some(if cap == 0 { 1 << 20 } else { cap.saturating_sub(self.prefix_used_pages()) })
+    }
+    fn prefix_used_pages(&self) -> usize {
+        self.pool.iter().flatten().map(|s| ChainRt::pages(s.len())).sum()
+    }
+    /// No page is shared between this mock's snapshots.
+    fn prefix_pages(&self, snap: u32) -> Vec<u32> {
+        let n = self.pool.get(snap as usize).and_then(|s| s.as_ref()).map_or(0, |s| ChainRt::pages(s.len()));
+        (0..n as u32).map(|p| snap * 4096 + p).collect()
     }
     fn alloc_snapshot(&mut self) -> Option<u32> {
         self.free.pop()
@@ -1363,6 +1416,9 @@ impl Dsv41Runtime for ChainRt {
     }
 }
 
+/// The family's default pool, in slots.
+const POOL: usize = gb_model::families::deepseek_v41::model::DEFAULT_PREFIX_SNAPSHOTS;
+
 type GroupEngine = gb_engine::Engine<Dsv41Backend<TpLeader<ChainRt>>>;
 
 /// A two-rank group serving through the engine: rank 0's engine, rank 1's follower thread and its fault switches.
@@ -1407,7 +1463,7 @@ fn cache_group(slots: usize, max_context: usize, faults: Faults, deadlines: lock
     leader.set_cache_deadlines(deadlines);
     let r = reduce.clone();
     leader.on_group_lost(Box::new(move || r.abort.store(true, Ordering::SeqCst)));
-    // the backend exactly as the family builds it: its default pool (`REXL3_DSV41_PREFIX_SNAPSHOTS`, 32) sized on EVERY rank
+    // the backend exactly as the family builds it: its default pool (`REXL3_DSV41_PREFIX_SNAPSHOTS`, or the family's) sized on EVERY rank
     let backend = Dsv41Backend::new(leader)
         .with_spec(SpecMode::None, false)
         .with_default_prefix_cache(prefix_namespace("chain", "q4", false));
@@ -1581,11 +1637,17 @@ fn a_slow_follower_restore_falls_back_cold_and_keeps_the_group() {
 /// engine sees it: the index never holds it, nothing leaks, and the next turn prefills cold, exactly.
 #[test]
 fn a_snapshot_skipped_on_one_rank_is_never_entered_or_used_and_leaks_nothing() {
+    skipped_capture_scenario(|f| &f.mem_low);
+    // the follower's page pool is full where rank 0's is not
+    skipped_capture_scenario(|f| &f.pages_full);
+}
+
+fn skipped_capture_scenario(fault: fn(&Faults) -> &AtomicBool) {
     let mut g = cache_group(1, 65_536, Faults::default(), fast());
     let t1 = chain_toks(31, 2_000);
     let t2 = [t1.clone(), chain_toks(42, 300)].concat();
     let cold2 = g.run(&t2, 16, false).unwrap();
-    g.faults.mem_low.store(true, Ordering::SeqCst);
+    fault(&g.faults).store(true, Ordering::SeqCst);
     g.run(&t1, 16, true).unwrap();
     assert_eq!(g.stats().entries, 0, "the skipped snapshot never entered the index");
     assert!(g.alive());
@@ -1596,11 +1658,38 @@ fn a_snapshot_skipped_on_one_rank_is_never_entered_or_used_and_leaks_nothing() {
     assert_eq!(g.run(&t2, 16, true).unwrap(), cold2);
     assert_eq!(g.stats().hits, hits, "nothing to hit");
     // with the guard satisfied again the cache serves
-    g.faults.mem_low.store(false, Ordering::SeqCst);
+    fault(&g.faults).store(false, Ordering::SeqCst);
     g.run(&t1, 16, true).unwrap();
     assert!(g.stats().entries > 0);
     assert_eq!(g.run(&t2, 16, true).unwrap(), cold2);
     assert_eq!(g.stats().hits, hits + 1);
+    assert!(g.alive());
+    assert!(matches!(g.finish(), Ok(lockstep::FollowerExit::Shutdown(_))));
+}
+
+/// A follower whose drive holds fewer pages than rank 0's: rank 0 evicts its oldest entries for the follower's room, so the newest
+/// conversation is still stored and served, from the start and after another program filled the follower's drive.
+#[test]
+fn a_fuller_follower_drive_evicts_old_snapshots_and_keeps_the_cache_serving() {
+    let pages = ChainRt::pages(2_000) as u64;
+    let mut g = cache_group(1, 65_536, Faults { page_cap: AtomicU64::new(3 * pages), ..Default::default() }, fast());
+    let talk = |i: u32| chain_toks(100 + i as u64, 2_000);
+    for i in 0..8 {
+        g.run(&talk(i), 16, true).unwrap();
+        let hits = g.stats().hits;
+        g.run(&[talk(i), chain_toks(900 + i as u64, 200)].concat(), 16, true).unwrap();
+        assert_eq!(g.stats().hits, hits + 1, "conversation {i} was stored on both ranks");
+    }
+    assert!(g.stats().evictions > 0);
+    // the drive fills up: at most one save is lost before rank 0 knows
+    g.faults.page_cap.store(2 * pages, Ordering::SeqCst);
+    g.run(&talk(20), 16, true).unwrap();
+    g.run(&talk(21), 16, true).unwrap();
+    let hits = g.stats().hits;
+    let next = [talk(21), chain_toks(950, 200)].concat();
+    let warm = g.run(&next, 16, true).unwrap();
+    assert_eq!(g.stats().hits, hits + 1, "the cache serves again");
+    assert_eq!(g.run(&next, 16, false).unwrap(), warm);
     assert!(g.alive());
     assert!(matches!(g.finish(), Ok(lockstep::FollowerExit::Shutdown(_))));
 }
@@ -1618,6 +1707,10 @@ fn a_follower_pool_smaller_than_the_leaders_is_refused_at_the_boot() {
         spec: "none".into(),
         cache_request: "On".into(),
         cache_slots: slots,
+        split_swap: true,
+        split_select: true,
+        prefix_disk_gib: 0,
+        prefix_disk_refusal: String::new(),
     };
     let gate = |rank: usize, slots: u64| gate_of("pack".into(), 43, 1, 8192, 1_048_576, 128, facts(slots)).at(rank, 2);
     let why = lockstep::BootGate::check(&gate(0, 32), &gate(1, 8)).unwrap_err();
@@ -1628,7 +1721,7 @@ fn a_follower_pool_smaller_than_the_leaders_is_refused_at_the_boot() {
     off.family.cache_request = "Off".into();
     assert!(lockstep::BootGate::check(&gate(0, 32), &off).unwrap_err().contains("--prefix-cache"));
     // past the Hello: the pool rank 0 sizes on every rank must come out equal, or the boot fails by name
-    let g = cache_group(1, 65_536, Faults { pool_cap: AtomicU64::new(8), ..Default::default() }, fast());
+    let g = cache_group(1, 65_536, Faults { pool_cap: AtomicU64::new(POOL as u64 / 2), ..Default::default() }, fast());
     let mut g = g;
     let why = g.leader().failure().expect("the boot's pool settle fails the group");
     assert!(why.contains("prefix_enable") && why.contains("rank 1"), "{why}");
@@ -1651,13 +1744,13 @@ fn a_stuck_follower_restore_is_an_explicit_group_loss_not_a_hang() {
     assert!(r.is_err(), "the request fails by name, no reply is made up: {r:?}");
 }
 
-/// The pool under churn at the real pool size (32 slots, `REXL3_DSV41_PREFIX_SNAPSHOTS` default): more captures than slots, entries
+/// The pool under churn at the real pool size (the family's default): more captures than slots, entries
 /// evicted, one capture skipped on the follower midway; at the end rank 0's pool, the follower's pool, the group's book and the
 /// index agree (no slot leaks on either rank), and every warm reply equalled its cold one.
 #[test]
 fn the_pools_of_both_ranks_stay_equal_under_churn_at_the_real_pool_size() {
     let mut g = cache_group(1, 65_536, Faults::default(), fast());
-    assert_eq!(g.leader().prefix_pool_slots(), 32);
+    assert_eq!(g.leader().prefix_pool_slots(), POOL);
     let mut colds = Vec::new();
     for i in 0..40u64 {
         let t = [chain_toks(1000 + i, 600), chain_toks(2000 + i, 200)].concat();
@@ -1666,7 +1759,7 @@ fn the_pools_of_both_ranks_stay_equal_under_churn_at_the_real_pool_size() {
         g.run(&t, 6, true).unwrap();
     }
     g.faults.mem_low.store(false, Ordering::SeqCst);
-    for i in 30..40u64 {
+    for i in 40 - (POOL as u64).min(10)..40u64 {
         let t = [chain_toks(1000 + i, 600), chain_toks(2000 + i, 200)].concat();
         assert_eq!(g.run(&t, 6, true).unwrap(), colds[i as usize], "warm reply {i}");
     }
@@ -1675,7 +1768,7 @@ fn the_pools_of_both_ranks_stay_equal_under_churn_at_the_real_pool_size() {
     assert!(g.alive());
     let held = st.entries as usize;
     assert_eq!(g.leader().inner().group_snapshots(), held, "the book holds exactly the index's entries");
-    assert_eq!(g.leader().prefix_free_snapshots(), 32 - held, "rank 0's pool holds exactly the index's entries");
+    assert_eq!(g.leader().prefix_free_snapshots(), POOL - held, "rank 0's pool holds exactly the index's entries");
     // the follower's pool: it answers the release of every entry; drop the engine and read it from the follower thread's runtime
     let out = g.finish();
     assert!(matches!(out, Ok(lockstep::FollowerExit::Shutdown(_))), "{out:?}");
@@ -1688,4 +1781,263 @@ fn the_pools_of_both_ranks_stay_equal_under_churn_at_the_real_pool_size() {
 fn the_1m_profile_shape_falls_back_cold_exactly_on_a_stale_follower() {
     let r = restore_fault_scenario(|f| f.restore.store(RESTORE_STALE, Ordering::SeqCst), 1_048_576, 1_040_000).unwrap();
     assert_eq!(r, (false, 1));
+}
+
+// ------------------------------------------------------------------ the two pack forms of the five wide trunk projections
+
+/// `attn.wq_b`, `attn.wo_b` and `ffn.shared_experts.{w1,w2,w3}` of a trunk layer are stored either as the source stores them
+/// (an `F8_E4M3` weight `[n, k]` with its `F8_E8M0` 32x32 block scales) or as an EXL3 group (`trellis`, `mul1`, `suh`, `svh`).
+/// The form is read from the listing one linear at a time: a pack may keep all five plain in every layer beside EXL3 routed
+/// experts, quantize all of them, or mix. These walk both forms and a mix through the listing check, the bind, the memory
+/// plan and the device layout, where the difference is one of bytes and of how the tensor reaches the device: a plain
+/// projection is uploaded by its kernel's constructor from the shard's bytes, a group is a view of a region. The two-rank
+/// cut of a plain `wq_b` is the one above (the row ranges on any host, the kernel's bits on a device).
+mod trunk_projection_forms {
+    use super::{real, toy};
+    use gb_model::families::deepseek_v41::bind::bind;
+    use gb_model::families::deepseek_v41::config::DeepseekV41Config;
+    use gb_model::families::deepseek_v41::inventory::{MtpExpertFormat, PackInventory, Row};
+    use gb_model::families::deepseek_v41::load::{self, Binding, Layout};
+    use gb_model::families::deepseek_v41::plan::{LoadPlan, Placement};
+    use gb_model::families::deepseek_v41::tp::ShardTable;
+    use gb_model::families::deepseek_v41::weights::{DeepseekV41Weights, Dtype, Fp8Linear};
+    use gb_model::families::nemotron_h_omni::tp::TpTopology;
+
+    /// The five projections, by their name under `layers.{l}.`.
+    const ROLES: [&str; 5] =
+        ["attn.wq_b", "attn.wo_b", "ffn.shared_experts.w1", "ffn.shared_experts.w2", "ffn.shared_experts.w3"];
+
+    /// The listing the config implies, with EXL3 routed experts and the five projections plain: the form of a pack that keeps
+    /// them as the source stores them.
+    fn plain_rows(cfg: &DeepseekV41Config) -> Vec<Row> {
+        PackInventory::expected(cfg, MtpExpertFormat::Int4).unwrap().rows(1)
+    }
+
+    /// `rows` with the projection `prefix` (`[n, k]` plain) stored as an EXL3 group of `bits` bits instead.
+    fn as_group(mut rows: Vec<Row>, prefix: &str, bits: usize) -> Vec<Row> {
+        let weight = format!("{prefix}.weight");
+        let at = rows.iter().position(|r| r.name == weight).unwrap_or_else(|| panic!("{weight} is not in the listing"));
+        let (n, k, shard) = (rows[at].shape[0], rows[at].shape[1], rows[at].shard);
+        rows.retain(|r| r.name != weight && r.name != format!("{prefix}.scale"));
+        rows.push(Row::new(format!("{prefix}.trellis"), "I16", vec![k / 16, n / 16, 16 * bits], shard));
+        rows.push(Row::new(format!("{prefix}.mul1"), "I32", vec![], shard));
+        rows.push(Row::new(format!("{prefix}.suh"), "F16", vec![k], shard));
+        rows.push(Row::new(format!("{prefix}.svh"), "F16", vec![n], shard));
+        rows
+    }
+
+    fn bound(cfg: &DeepseekV41Config, rows: Vec<Row>) -> DeepseekV41Weights {
+        let inv = PackInventory::from_rows(cfg, rows).unwrap_or_else(|e| panic!("the listing is refused: {e}"));
+        bind(&inv, cfg).unwrap_or_else(|e| panic!("the bind is refused: {e}"))
+    }
+
+    /// The five projections of trunk layer `l`, in [`ROLES`] order.
+    fn five(w: &DeepseekV41Weights, l: usize) -> [&Fp8Linear; 5] {
+        let layer = &w.layers[l];
+        [&layer.mla.wq_b, &layer.mla.wo_b, &layer.shared.w1, &layer.shared.w2, &layer.shared.w3]
+    }
+
+    /// The plan's resident bytes under the names starting `prefix.`, and those names' suffixes in plan order.
+    fn planned(plan: &LoadPlan, prefix: &str) -> (u64, Vec<String>) {
+        let dot = format!("{prefix}.");
+        let items: Vec<_> = plan.items.iter().filter(|i| i.name.starts_with(&dot)).collect();
+        assert!(items.iter().all(|i| i.placement == Placement::Resident), "{prefix}: every part is resident device memory");
+        (items.iter().map(|i| i.bytes).sum(), items.iter().map(|i| i.name[dot.len()..].to_string()).collect())
+    }
+
+    #[test]
+    fn the_plain_form_binds_prices_and_uploads_every_one_of_the_five() {
+        let cfg = toy();
+        let w = bound(&cfg, plain_rows(&cfg));
+        let plan = LoadPlan::build(&w, 0).unwrap();
+        let layout = Layout::new(&w, &plan, 0, 0).unwrap();
+        load::check_agreement(&w, &plan, &layout).unwrap();
+        for l in 0..cfg.layers {
+            for (role, lin) in ROLES.iter().zip(five(&w, l)) {
+                let prefix = format!("layers.{l}.{role}");
+                assert!(lin.exl3.is_none(), "{prefix}: a plain projection carries no group");
+                let (n, k) = (lin.n(), lin.k());
+                assert_eq!((lin.weight.dtype, lin.weight.shape.as_slice()), (Dtype::Fp8, [n, k].as_slice()), "{prefix}");
+                assert_eq!((lin.scale.dtype, lin.scale.shape.as_slice()), (Dtype::E8m0, [n / 32, k / 32].as_slice()), "{prefix}");
+                // one byte a weight and one a 32x32 block: what the device holds for it
+                assert_eq!(lin.bytes(), (n * k + (n / 32) * (k / 32)) as u64, "{prefix}");
+                assert_eq!(planned(&plan, &prefix), (lin.bytes(), vec!["weight".to_string(), "scale".to_string()]), "{prefix}");
+                // uploaded by the kernel's constructor from the shard's bytes, not viewed in a region
+                for part in ["weight", "scale"] {
+                    let b = &layout.bindings[&format!("{prefix}.{part}")];
+                    assert!(matches!(b, Binding::Upload { .. }), "{prefix}.{part}: {b:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_real_config_prices_the_plain_five_at_their_stored_bytes() {
+        let cfg = real();
+        let w = bound(&cfg, plain_rows(&cfg));
+        // [n, k] of each projection, from the pack's config
+        let shapes = [(32_768usize, 1_280usize), (5_120, 8_192), (2_304, 5_120), (5_120, 2_304), (2_304, 5_120)];
+        let mut layer_bytes = 0u64;
+        for (lin, (n, k)) in five(&w, 3).into_iter().zip(shapes) {
+            assert_eq!((lin.n(), lin.k()), (n, k));
+            layer_bytes += lin.bytes();
+        }
+        assert_eq!(
+            layer_bytes, 119_392_000,
+            "41,984,000 B each for wq_b and wo_b, 11,808,000 B each for the shared expert's three"
+        );
+        let all: u64 = (0..cfg.layers).flat_map(|l| five(&w, l)).map(|lin| lin.bytes()).sum();
+        assert_eq!((cfg.layers, all), (40, 4_775_680_000), "4.448 GiB of device memory on a node that holds every layer");
+    }
+
+    #[test]
+    fn each_linear_takes_its_own_form() {
+        let cfg = toy();
+        let plain = bound(&cfg, plain_rows(&cfg));
+        let plain_plan = LoadPlan::build(&plain, 0).unwrap();
+        // one projection of each layer as a group, at two different widths; the other eight stay plain
+        let groups = [("layers.0.attn.wq_b", 4usize), ("layers.1.ffn.shared_experts.w2", 5)];
+        let mut rows = plain_rows(&cfg);
+        for (prefix, bits) in groups {
+            rows = as_group(rows, prefix, bits);
+        }
+        let w = bound(&cfg, rows);
+        let plan = LoadPlan::build(&w, 0).unwrap();
+        let layout = Layout::new(&w, &plan, 0, 0).unwrap();
+        load::check_agreement(&w, &plan, &layout).unwrap();
+        let mut delta = 0i64;
+        for l in 0..cfg.layers {
+            for ((role, lin), was) in ROLES.iter().zip(five(&w, l)).zip(five(&plain, l)) {
+                let prefix = format!("layers.{l}.{role}");
+                match groups.iter().find(|(p, _)| *p == prefix) {
+                    Some(&(_, bits)) => {
+                        let g = lin.exl3.as_ref().unwrap_or_else(|| panic!("{prefix}: stored as a group, bound as one"));
+                        assert_eq!((g.k, g.n, g.k2 as usize), (was.k(), was.n(), 2 * bits), "{prefix}");
+                        let group_bytes = (was.k() / 16 * (was.n() / 16) * 16 * bits * 2 + 4 + 2 * was.k() + 2 * was.n()) as u64;
+                        assert_eq!(lin.bytes(), group_bytes, "{prefix}: the trellis, the marker and the two scale vectors");
+                        let (bytes, parts) = planned(&plan, &prefix);
+                        assert_eq!((bytes, parts.len()), (group_bytes, 4), "{prefix}: {parts:?}");
+                        assert!(!parts.iter().any(|p| p == "weight" || p == "scale"), "{prefix}: {parts:?}");
+                        for part in ["trellis", "suh", "svh"] {
+                            let b = &layout.bindings[&format!("{prefix}.{part}")];
+                            assert!(b.is_region(), "{prefix}.{part}: a group is a view of a region, found {b:?}");
+                        }
+                        delta += group_bytes as i64 - was.bytes() as i64;
+                    }
+                    None => {
+                        assert_eq!(lin, was, "{prefix}: untouched by its neighbours' form");
+                        assert_eq!(planned(&plan, &prefix), planned(&plain_plan, &prefix), "{prefix}");
+                    }
+                }
+            }
+        }
+        assert_eq!(plan.resident_bytes as i64 - plain_plan.resident_bytes as i64, delta, "the plan moves by the two groups only");
+        assert_eq!((plan.expert_bytes, plan.sidecar_bytes), (plain_plan.expert_bytes, plain_plan.sidecar_bytes));
+    }
+
+    #[test]
+    fn a_projection_in_both_forms_or_missing_half_of_one_is_refused() {
+        let cfg = toy();
+        for role in ROLES {
+            let prefix = format!("layers.1.{role}");
+            // both forms at once: the group's parts beside the plain weight and scale
+            let both = {
+                let plain = plain_rows(&cfg);
+                let kept: Vec<Row> = plain.iter().filter(|r| r.name.starts_with(&format!("{prefix}."))).cloned().collect();
+                assert_eq!(kept.len(), 2, "{prefix}: a weight and a scale");
+                let mut rows = as_group(plain, &prefix, 4);
+                rows.extend(kept);
+                rows
+            };
+            assert!(PackInventory::from_rows(&cfg, both).is_err(), "{prefix}: both forms in one listing");
+            // a plain weight without its block scales, and a group without its trellis' scale vector
+            let mut no_scale = plain_rows(&cfg);
+            no_scale.retain(|r| r.name != format!("{prefix}.scale"));
+            assert!(PackInventory::from_rows(&cfg, no_scale).is_err(), "{prefix}: no block scales");
+            let mut no_suh = as_group(plain_rows(&cfg), &prefix, 4);
+            no_suh.retain(|r| r.name != format!("{prefix}.suh"));
+            assert!(PackInventory::from_rows(&cfg, no_suh).is_err(), "{prefix}: a group without `suh`");
+        }
+    }
+
+    #[test]
+    fn a_rank_of_two_plans_the_plain_five_whole() {
+        // the shared expert and `wo_b` are replicated on every rank; `wq_b` is cut by rows at bind time, from the whole tensor
+        // the rank read, and the plan charges the whole of it (the stored bytes): a rank never plans less than it reads
+        let cfg = toy();
+        let w = bound(&cfg, plain_rows(&cfg));
+        let single = LoadPlan::build(&w, 0).unwrap();
+        for rank in 0..2 {
+            let table = ShardTable::for_config(TpTopology { rank, ranks: 2 }, &cfg).unwrap();
+            let plan = LoadPlan::build_tp(&w, 0, &table).unwrap();
+            for l in 0..cfg.layers {
+                for role in ROLES {
+                    let prefix = format!("layers.{l}.{role}");
+                    assert_eq!(planned(&plan, &prefix), planned(&single, &prefix), "rank {rank}: {prefix}");
+                }
+            }
+            // the cut the bind makes of a plain `wq_b`: whole 32-row scale blocks, so the slice is an FP8 matrix of its own
+            let rows = table.o_row_range();
+            let wq_b = &w.layers[0].mla.wq_b;
+            assert_eq!((rows.start % 32, rows.end % 32), (0, 0), "rank {rank}");
+            assert_eq!(rows.len() * 2, wq_b.n(), "rank {rank}: half the output rows");
+            let scale_rows = rows.start / 32..rows.end / 32;
+            assert_eq!(scale_rows.len() * (wq_b.k() / 32) * 2, wq_b.scale.shape.iter().product::<usize>(), "rank {rank}");
+        }
+    }
+
+    #[test]
+    fn tp2_o_group_range_partitions_wo_a_disjointly_and_draft_round_tag_is_unique() {
+        use gb_model::families::deepseek_v41::tp_runtime::{Dsv41Call, K_DRAFT_ROUND, K_NEXT_CHUNK, K_PREFIX_SPARE};
+        assert_ne!(K_DRAFT_ROUND, K_NEXT_CHUNK);
+        assert_ne!(K_DRAFT_ROUND, K_PREFIX_SPARE);
+
+        let cfg = toy();
+        let t0 = ShardTable::for_config(TpTopology { rank: 0, ranks: 2 }, &cfg).unwrap();
+        let t1 = ShardTable::for_config(TpTopology { rank: 1, ranks: 2 }, &cfg).unwrap();
+        let (lo0, len0) = t0.o_group_range(8);
+        let (lo1, len1) = t1.o_group_range(8);
+        assert_eq!((lo0, len0), (0, 4));
+        assert_eq!((lo1, len1), (4, 4));
+        assert_eq!(len0 + len1, 8);
+
+        let call = Dsv41Call::DraftRound {
+            slot: 0,
+            seq_len: 128,
+            anchor: 42,
+            temp_bits: 0.0_f64.to_bits(),
+            top_p_bits: 1.0_f64.to_bits(),
+            top_k: 20,
+            min_p_bits: 0.0_f64.to_bits(),
+            seed: 7,
+            max: 7,
+        };
+        use gb_model::lockstep::{Dec, Enc, FamilyCall};
+        let mut enc = Enc::new();
+        call.encode(&mut enc);
+        let mut dec = Dec::new(&enc.0);
+        let decoded = Dsv41Call::decode(call.kind(), &mut dec).expect("decode DraftRound").expect("known DraftRound tag");
+        assert_eq!(decoded.kind(), K_DRAFT_ROUND);
+        assert_eq!(decoded.name(), "draft_round");
+    }
+}
+
+#[test]
+fn decode_tp_exchange_precision_is_row_count_invariant() {
+    use gb_model::families::deepseek_v41::tp_arm::{decode_e4m3_exchange_on, decode_f16_exchange_on, SPLIT_DECODE_MAX_ROWS};
+    assert!(!decode_f16_exchange_on(0));
+    assert!(!decode_f16_exchange_on(SPLIT_DECODE_MAX_ROWS + 1));
+    assert!(!decode_e4m3_exchange_on(0, true));
+    assert!(!decode_e4m3_exchange_on(SPLIT_DECODE_MAX_ROWS + 1, true));
+    for rows in 1..=SPLIT_DECODE_MAX_ROWS {
+        assert_eq!(decode_f16_exchange_on(rows), decode_f16_exchange_on(1), "f16 exchange differs at rows={rows}");
+        assert!(decode_f16_exchange_on(rows));
+        for fp8 in [false, true] {
+            assert_eq!(
+                decode_e4m3_exchange_on(rows, fp8),
+                decode_e4m3_exchange_on(1, fp8),
+                "e4m3 exchange differs at rows={rows}, fp8={fp8}"
+            );
+        }
+    }
 }

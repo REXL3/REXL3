@@ -5,6 +5,7 @@
 
 - A change to the engine's files needs a new updates/main.json that was built on the engine main has now.
 - That record must name this exact engine code, and every gate receipt in it must have passed on its commit.
+- Quality runs it still owes (`quality`: null) stay listed until their report is in, and a release (--release) owes none.
 Two engine changes tested side by side conflict in git, or fail here: the second goes on top of the first and is tested again.
 Reads Git objects only: nothing from the pull request is run.
 """
@@ -25,6 +26,7 @@ NOT_EXPORTED = ('.safetensors', '.pt', '.pth', '.ckpt', '.gguf', '.ggml', '.bin'
                 '.pkl', '.pickle', '.zip', '.tar', '.gz', '.tgz', '.bz2', '.xz', '.zst', '.7z')
 RECORD = 'updates/main.json'
 HEX40 = re.compile(r'[0-9a-f]{40}')
+HEX64 = re.compile(r'[0-9a-f]{64}')
 
 
 class Refused(Exception):
@@ -60,19 +62,38 @@ def digest(repo, commit):
     return hashlib.sha256(b'\0'.join(rows) + b'\0').hexdigest()
 
 
-def check(repo, base, head):
+def owed(record):
+    """The profiles whose quality suite is not finished: `quality` maps each one to its report's SHA-256, or to null."""
+    return sorted(choice for choice, report in ((record or {}).get('quality') or {}).items() if report is None)
+
+
+def only_paid(before, after):
+    """Quality runs finished after the merge: owed ones got their report, and nothing else in the record changed."""
+    if before is None or after is None:
+        return False
+    old, new = json.loads(before), json.loads(after)
+    was, now = old.pop('quality', {}), new.pop('quality', {})
+    return old == new and was.keys() == now.keys() and all(
+        now[c] == was[c] or (was[c] is None and isinstance(now[c], str) and HEX64.fullmatch(now[c])) for c in was)
+
+
+def check(repo, base, head, release=False):
     before, after = (git(repo, 'show', f'{c}:{RECORD}', missing_ok=True) for c in (base, head))
+    if release and after is not None:
+        need(not owed(json.loads(after)), 'finish these quality runs before the release: ' + ', '.join(owed(json.loads(after))))
     was, now = digest(repo, base), digest(repo, head)
     extra = sorted(row.partition(b'\t')[2].decode(errors='replace') for row in entries(repo, head) if left_out(row))
     need(not extra, 'model or archive files are not kept in the public engine source: ' + ', '.join(extra))
     need(was == now or after != before, 'the engine code changed without a new ' + RECORD)
-    if after == before:
+    if after == before or (was == now and only_paid(before, after)):
         return False
     need(after is not None, RECORD + ' cannot be removed')
     record = json.loads(after)
     need(record.get('schema') == 'rexl3.main-build.v1', RECORD + ' has an unknown schema')
     need(record.get('base_digest') == was, 'this was built on an older main: put the change on top of main and test it again')
     need(record.get('engine_digest') == now, 'this engine code is not the code that was tested')
+    lost = sorted(set(owed(json.loads(before or b'{}'))) - set(record.get('quality') or {}))
+    need(not lost, RECORD + ' forgets quality runs that are still owed: ' + ', '.join(lost))
     receipts = record.get('receipts')
     need(isinstance(receipts, list) and receipts, RECORD + ' carries no gate receipt')
     commit = record.get('engine_commit')
@@ -89,9 +110,10 @@ def main(argv=None):
     p.add_argument('--repo', type=Path, default=Path('.'))
     p.add_argument('--base', required=True)
     p.add_argument('--head', required=True)
+    p.add_argument('--release', action='store_true', help='this is a release: no quality run may still be owed')
     args = p.parse_args(argv)
     try:
-        changed = check(args.repo, args.base, args.head)
+        changed = check(args.repo, args.base, args.head, args.release)
     except (Refused, ValueError, KeyError, AttributeError, TypeError) as error:
         print('UPDATE_CHECK_FAILED: ' + str(error), file=sys.stderr)
         return 1

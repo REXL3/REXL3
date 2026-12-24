@@ -218,12 +218,15 @@ class WorkflowStructureTest(unittest.TestCase):
         self.assertIn('ref: ${{ github.sha }}', body)
         self.assertNotRegex(body, r'git [^\n]*\b(checkout|switch|reset|restore|worktree|merge|pull)\b ')
         self.assertEqual(re.findall(r'python3 .*', body), [
-            'python3 -B -E -s base/tools/check_update.py --repo base --base "$main" --head "$merge"'])
+            'python3 -B -E -s base/tools/check_update.py --repo base --base "$main" --head "$merge" "${release[@]}"'])
         # The merge must be of this head: GitHub's merge ref lags a push by a few seconds.
         self.assertIn('"$(git -C base rev-parse \'FETCH_HEAD^2\')" = "$REXL3_HEAD_SHA"', body)
         for line in body.splitlines():
             if '${{ github.event.pull_request' in line:
-                self.assertRegex(line.strip(), r'^(REXL3_PR_NUMBER: |REXL3_HEAD_SHA: |group: )', line)
+                self.assertRegex(line.strip(), r'^(REXL3_PR_NUMBER: |REXL3_HEAD_SHA: |REXL3_HEAD_REF: |group: )', line)
+        # The branch name is the author's text: only compared, never expanded into a command.
+        self.assertEqual(re.findall(r'.*\$\{?REXL3_HEAD_REF.*', body), [
+            '          if [[ "$REXL3_HEAD_REF" == release/* ]]; then release=(--release); fi'])
 
     def test_community_intake_reads_the_head_as_data_only(self):
         body = text('community-intake.yml')

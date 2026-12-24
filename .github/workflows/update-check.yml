@@ -1,0 +1,60 @@
+name: update-check
+# Engine code that merges to main is the engine code a gate tested (tools/check_update.py). Runs from the protected base
+# (pull_request_target): the checker is main's copy, and the pull request arrives as Git objects that are read and never
+# checked out or executed. The two commits compared are GitHub's own merge of the pull request and that merge's first
+# parent, main. The job reports on every pull request and passes as a no-op until updates/main.json exists.
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+permissions:
+  contents: read
+concurrency:
+  group: update-check-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+defaults:
+  run:
+    shell: bash
+jobs:
+  tested-engine:
+    name: tested-engine
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check out the protected base (tools and policy)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: base
+          persist-credentials: false
+      - name: Compare the engine code with the tested code
+        env:
+          REXL3_PR_NUMBER: ${{ github.event.pull_request.number }}
+          REXL3_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          merge=''
+          for _ in 1 2 3 4; do
+            # GitHub rebuilds this ref shortly after a push: wait until it is the merge of this head
+            if git -C base fetch -q --no-tags --depth=2 origin "refs/pull/$REXL3_PR_NUMBER/merge" \
+                && [ "$(git -C base rev-parse 'FETCH_HEAD^2')" = "$REXL3_HEAD_SHA" ]; then
+              merge=$(git -C base rev-parse FETCH_HEAD)
+              break
+            fi
+            sleep 10
+          done
+          if [ -z "$merge" ]; then
+            if [ ! -e base/updates/main.json ]; then
+              echo "UPDATE_CHECK_OFF: updates/main.json does not exist yet"
+              exit 0
+            fi
+            echo "UPDATE_CHECK_FAILED: GitHub has no merge of this head with main (a conflict?)" >&2
+            exit 1
+          fi
+          main=$(git -C base rev-parse "$merge^1")
+          if ! git -C base cat-file -e "$main:updates/main.json" 2>/dev/null \
+              && ! git -C base cat-file -e "$merge:updates/main.json" 2>/dev/null; then
+            echo "UPDATE_CHECK_OFF: updates/main.json does not exist yet"
+            exit 0
+          fi
+          python3 -B -E -s base/tools/check_update.py --repo base --base "$main" --head "$merge"

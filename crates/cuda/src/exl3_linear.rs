@@ -1432,6 +1432,47 @@ impl Exl3Weights {
         }
     }
 
+    /// [`Exl3Weights::forward_prefill_pinned_any`] with separate input and output dtypes. `Mul1` packs of any width
+    /// use the decomposed unpack + pinned-GEMM path (`prefill_pinned_parts`). An even-width pack whose codebook is
+    /// not `Mul1` cannot use that unpack kernel: when `x_dtype == y_dtype` this falls back to the integer pinned
+    /// path; mixed dtypes on a non-`Mul1` even width are refused, because the integer pinned path shares one dtype.
+    /// `prefill_pinned_parts` documents why the decomposed trellis bits are exactly the reconstruct path's.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_prefill_pinned_any_io(
+        &self,
+        x: &DevBuf,
+        y: &mut DevBuf,
+        m: usize,
+        x_dtype: Dtype,
+        y_dtype: Dtype,
+        scratch: &mut DevBuf,
+        st: &Stream,
+    ) -> Result<(), CudaError> {
+        if self.codebook == Codebook::Mul1 {
+            Self::prefill_pinned_parts(
+                x,
+                y,
+                m,
+                x_dtype,
+                y_dtype,
+                self.k,
+                self.n,
+                self.k2,
+                self.codebook,
+                &self.trellis,
+                &self.suh,
+                &self.svh,
+                self.bias.as_ref(),
+                scratch,
+                st,
+            )
+        } else if self.k2 % 2 == 0 && x_dtype == y_dtype {
+            self.forward_prefill_pinned(x, y, m, x_dtype, scratch, st)
+        } else {
+            Err(INVALID)
+        }
+    }
+
     /// The raw `gb_exl3_linear_k2` launch over caller-owned buffers: `x` `[m, k]`, `y` `[m, n]`, `k2 = 2 * bits`
     /// (2..16), `codebook`, `trellis`/`suh`/`svh` (optional `bias`) as stored, `ws` at least [`linear_workspace_bytes`].
     #[allow(clippy::too_many_arguments)]

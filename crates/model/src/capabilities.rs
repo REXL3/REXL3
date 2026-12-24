@@ -318,6 +318,34 @@ pub fn family(id: &str) -> Option<Capabilities> {
                 )
             }
         }
+        // Nemotron 3.5 Decision 8B loads the published ModelOpt FP8 / NVFP4 (or BF16) checkpoint, and an EXL3 pack of
+        // the same family takes a whole width on attention, mlp and head. The family is experimental: its five
+        // `REQUIRED` names stay out of `BUILT_COMPONENTS` until a maintainer GB10 gate, so this build reports it
+        // unservable and a bring-up boot needs `REXL3_ALLOW_UNGATED_COMPONENTS=1`.
+        "nemotron_decision" => {
+            let w = whole_widths;
+            let roles = vec![
+                ("attention", RoleMenu::quantized(w()).or_stored()),
+                ("mlp", RoleMenu::quantized(w()).or_stored()),
+                ("head", RoleMenu::quantized(w()).or_stored()),
+                ("embed", RoleMenu::stored()),
+                ("norm", RoleMenu::stored()),
+            ];
+            let gated = crate::family::missing_components(crate::families::nemotron_decision::REQUIRED);
+            let none = format!(
+                "{NOT_SERVABLE}{} are written and have not passed a maintainer GB10 gate (REXL3_ALLOW_UNGATED_COMPONENTS=1 runs them for bring-up)",
+                gated.join(", ")
+            );
+            Capabilities {
+                servable: false,
+                reason: Some(none.clone()),
+                ..base(
+                    "nemotron_decision",
+                    roles.into_iter().map(|(role, menu)| (role, menu.none(&none))).collect(),
+                    no_capture(),
+                )
+            }
+        }
         // every group whole widths (`glm::bind` `unsupported`); a tower is BF16 or EXL3 at one whole width (`vision_bits`)
         "glm5_next" => base(
             "glm5_next",
@@ -726,10 +754,13 @@ mod tests {
     #[test]
     fn a_family_without_an_engine_and_an_unknown_architecture_are_not_servable_yet() {
         for c in all() {
-            assert_eq!(c.servable, c.family != "mimo_v2", "{}", c.family);
+            assert_eq!(c.servable, !matches!(c.family.as_str(), "mimo_v2" | "nemotron_decision"), "{}", c.family);
             assert_eq!(c.reason.is_none(), c.servable, "{}", c.family);
         }
         assert!(family("mimo_v2").unwrap().reason.unwrap().starts_with(NOT_SERVABLE));
+        let d = family("nemotron_decision").unwrap();
+        assert!(d.reason.unwrap().starts_with(NOT_SERVABLE));
+        assert!(d.roles.iter().all(|(_, menu)| menu.tier == Tier::None));
         // an EXL3 pack of an architecture no family accepts: described, not refused, and marked
         let dir = std::env::temp_dir().join(format!("rexl3-capabilities-unknown-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

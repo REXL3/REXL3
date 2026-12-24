@@ -660,13 +660,17 @@ The record is written by the maintainers only. A pull request from outside that 
 | Docs, tools | None |
 | Server only | The gate without its two long-context stages, on one model |
 | One model's own code | The full gate on that model |
-| Code some models share | The full gate on those models, a short check on every other model that can reach it |
+| Code some models share | The full gate on those models, four at most, and a short check on every other model that can reach it |
 | Code every model uses | The full gate on four representative models, a short check on the rest |
 | A new model or a new pack | The full gate and the quality suite |
 
 The full gate is the GB10 gate with exact output and the prefix cache checked at the profile's whole window. The short
 check starts the model and checks prefill. The quality suite of a fix may finish after the merge; it finishes before
-the next release. For a new model or pack it finishes before the merge.
+the next release. For a new model or pack it finishes before the merge. `updates/main.json` lists the quality runs that
+are still open, and the update check holds a `release/` pull request until each has its report.
+
+When more than four models share the changed code, the representative models among them come first, then one model of
+each family not covered yet.
 
 Pull requests that build on each other are tested once, on the last of them, when they touch the same model.
 

@@ -220,6 +220,39 @@ nodes on a private network or firewall the port (see [SECURITY.md](SECURITY.md) 
 `logs`, `verify`, `diagnostics`, `reset-state`. `install-deps` and `--yes`/`--allow-driver-change`
 precede the command; `--profile`, `--site` and `--accept-model-download` follow it.
 
+### Stay up to date
+
+One script shows, installs and switches versions. A version holds every model; you pick a version, never a model. Get the
+script and the installer it uses once:
+
+```bash
+mkdir -p ~/rexl3/tools && cd ~/rexl3/tools &&
+  curl -fsSLO --proto '=https' "https://raw.githubusercontent.com/REXL3/REXL3/main/tools/{rexl3-update.sh,rexl3-install.sh}"
+```
+
+| Command | What it does |
+|---|---|
+| `bash rexl3-update.sh check` | Shows the version in use, the latest release and the latest `main` |
+| `bash rexl3-update.sh install latest` | Installs the latest release |
+| `bash rexl3-update.sh install main` | Installs the latest `main`: tested fixes and new models before the next release |
+| `bash rexl3-update.sh install v0.1.5` | Installs that release (v0.1.5 or later), also to go back to it |
+
+`~/rexl3/current` always points at the version in use, so start your model from there:
+
+```bash
+cd ~/rexl3/current/<runtime-id> && ./launch.sh --yes start
+```
+
+- **Nothing updates by itself**, and the script never stops a server. It refuses to switch while one runs, keeps what it
+  downloaded, and tells you which one to stop.
+- **Going back is instant.** Installed versions stay in `~/rexl3/<version>/`; a version is a download of about 430 MB and
+  takes about 0.5 GB on disk. Delete a version's folder when you no longer want it.
+- **Weights are kept.** They are downloaded again only when a model's pack changes.
+- **A model that is new to your machine** still needs the steps above once: `install-deps`, `doctor`, `setup`.
+- **Two-node models:** run the same command on both nodes before you start. Two different builds refuse to work together.
+- Every file is checked against its SHA-256 before it is used. On `main` that list is `updates/main.json` in this
+  repository.
+
 ## Recipe structure
 
 Recipes live under `runtimes/<family>/<model>/`, lowercase, for example

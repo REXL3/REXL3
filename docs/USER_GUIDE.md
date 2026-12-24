@@ -532,7 +532,9 @@ shortcut. If a launcher was killed and `start` refuses with an ownership error, 
 original bundle and profile first, and `reset-state` only after you have proved no server process
 remains.
 
-**Updating and rolling back.** Treat a new version as a new installation: stop the old bundle, extract
+**Updating and rolling back.** From v0.1.5 on, `rexl3-update.sh` installs a release or the latest `main`, switches
+between installed versions and goes back; "Stay up to date" in the [README](../README.md) shows the commands. By hand,
+treat a new version as a new installation: stop the old bundle, extract
 the new archive into a **new** directory after verifying it (section 4.3), repeat 4.5 to 4.9, and keep
 the old bundle and its approval file so you can roll back by launching the old exact artifact the same
 way. Never extract over a running bundle and never copy verification records between versions.

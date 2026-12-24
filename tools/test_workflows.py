@@ -90,6 +90,8 @@ class WorkflowStructureTest(unittest.TestCase):
         self.assertRegex(body, r'(?m)^\s+types: \[opened, synchronize, reopened\]$')
         self.assertIn('base/tools/check_local_validation.py', body)
         self.assertNotIn('pull_request:', body)
+        self.assertIn("REXL3_READ_ONLY: ${{ github.event_name == 'pull_request_review' && "
+                      'github.event.pull_request.head.repo.full_name != github.repository }}', body)
 
     def test_governance_audit_is_daily_read_only(self):
         body = text('governance-audit.yml')

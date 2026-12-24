@@ -242,7 +242,8 @@ no-op, never workflow-level path or branch filters):
 - `pr-rules`: title (above), branch name, path scope per branch type, `changes/unreleased/` fragment
   present for `model/*` and for `engine/*` PRs that change behavior (tools/workflows), not for DOCS-only.
 - `model-completeness`: runs `tools/check_model_branch.py` for `model/<model>` PRs; no-op success otherwise.
-- `local-validation`: section 4; no-op success for non-model PRs and `model/*-approval` PRs.
+- `local-validation`: section 4. Every `release/*` and `model/*` PR, and any change under `runtimes/templates/`, also
+  needs the other maintainer's approval of the current head to pass it. No-op success for every other PR.
 - `community-import-only`: section 10.1; fails, by design, an outside PR that changes engine source (imported into the
   development repository, never merged here); passes maintainers' PRs and outside PRs without engine paths.
 - `license/cla`: the CLA bot's status (section 10); updates when the contributor signs.

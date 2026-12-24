@@ -74,12 +74,30 @@ class CheckTest(unittest.TestCase):
                                             pr_files=files, pr_doc=pr_doc)
 
     def test_not_a_model_pr_is_a_no_op_success(self):
-        state, _ = self.run_check([{'filename': 'tools/check.py'}], pr_doc())
+        state, _ = self.run_check([{'filename': 'tools/check.py'}], pr_doc(ref='engine/check'))
         self.assertEqual(state, 'success')
 
-    def test_approval_registration_pr_is_a_no_op_success(self):
-        files = [{'filename': 'runtimes/templates/APPROVALS.json'}]
-        state, _ = self.run_check(files, pr_doc(ref='model/qwen3.8-27b-approval'))
+    def test_release_model_and_registry_prs_need_the_other_maintainer(self):
+        registry = [{'filename': 'runtimes/templates/APPROVALS.json'}]
+        notes = [{'filename': 'releases/v0.1.7/NOTES.md'}, {'filename': 'crates/engine/src/lib.rs'}]
+        for files, ref in ((registry, 'model/qwen3.8-27b-approval'), (notes, 'release/v0.1.7'), (registry, 'engine/any')):
+            stale = review('am423', commit_id='b' * 40)
+            for name, reviews, want in (
+                    ('none', [], 'failure'),
+                    ('approved', [review('am423')], 'success'),
+                    ('by the author', [review('vcruz305')], 'failure'),
+                    ('by someone else', [review('somebody')], 'failure'),
+                    ('of an older head', [stale], 'failure'),
+                    ('comment only', [review('am423', 'COMMENTED')], 'failure'),
+                    ('approved, then a comment', [review('am423'), review('am423', 'COMMENTED')], 'success'),
+                    ('approved, then changes requested', [review('am423'), review('am423', 'CHANGES_REQUESTED')], 'failure'),
+                    ('dismissed', [review('am423', 'DISMISSED')], 'failure'),
+                    ('deleted account', [review('am423') | {'user': None}], 'failure')):
+                with self.subTest(ref=ref, review=name):
+                    self.assertEqual(self.run_check(files, pr_doc(ref=ref), reviews=reviews)[0], want)
+
+    def test_an_engine_pr_needs_no_approval_from_this_check(self):
+        state, _ = self.run_check([{'filename': 'crates/engine/src/lib.rs'}], pr_doc(ref='engine/fix'), reviews=[])
         self.assertEqual(state, 'success')
 
     def test_model_pr_without_a_qualifying_review_fails(self):
@@ -184,6 +202,18 @@ class CheckTest(unittest.TestCase):
         payload = json.loads(posted[0][1])
         self.assertEqual(payload['context'], 'local-validation')
         self.assertEqual(payload['state'], 'success')
+
+    def test_a_review_on_a_fork_reports_the_answer_and_writes_no_status(self):
+        args = ['--repo', REPO, '--pr', str(PR), '--head-sha', HEAD, '--token', 't', '--codeowners', str(self.owners_file)]
+        for ref, read_only, code, written in (('engine/fix', 'true', 0, 0), ('release/v0.1.7', 'true', 1, 0),
+                                              ('engine/fix', 'false', 0, 1), ('release/v0.1.7', 'false', 0, 1)):
+            files = [{'filename': 'crates/engine/src/lib.rs'}]
+            doc = pr_doc(ref=ref)
+            with self.subTest(ref=ref, read_only=read_only), patch.dict('os.environ', {'REXL3_READ_ONLY': read_only}), \
+                    patch.object(l, 'changed_files', return_value=files), patch('builtins.print'), \
+                    patch.object(l, 'api_json', side_effect=lambda path, token: [] if '/reviews' in path else doc), \
+                    patch.object(l, 'set_status') as status:
+                self.assertEqual((l.main(args), status.call_count), (code, written))
 
 
 if __name__ == '__main__':

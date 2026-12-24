@@ -27,8 +27,10 @@
 //! What runs on the GPU is experimental until a maintainer GB10 run records the gate on this head.
 //! `crates/cuda/tests/decision_kernels.rs` is the host-twin comparison for the three device kernels. A development
 //! GB10 run of that file reported 6/6, and an EXL3 pack of this family exists, but those numbers are not a gate on
-//! this public head and the 131,072-token window has not been recorded here. All five `REQUIRED` names therefore stay
-//! out of `family::BUILT_COMPONENTS`; a default boot needs `REXL3_ALLOW_UNGATED_COMPONENTS=1`.
+//! this public head and the 131,072-token window has not been recorded here. One decision read is capped at 32,768
+//! rows (`backend::DECISION_READ_ROW_CAP`) so it fits the default 1,800 s prefill budget; a faster attention kernel
+//! can raise that cap. All five `REQUIRED` names therefore stay out of `family::BUILT_COMPONENTS`; a default boot
+//! needs `REXL3_ALLOW_UNGATED_COMPONENTS=1`.
 
 pub mod backend;
 pub mod config;

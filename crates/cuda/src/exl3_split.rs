@@ -188,9 +188,21 @@ pub fn ex_workspace_bytes(m: usize, k: usize, n: usize, sk: usize, partials: boo
     }
 }
 
+/// Per-layer workspace bytes inside [`forward_batch`]: `xf_bytes` for the rotated input plus `sk * m * n * 4` for the
+/// `Z` partials buffer that `forward_batch` unconditionally writes (even when `sk == 1`, where single-layer
+/// `Exl3Weights::workspace_bytes` omits `Z` because single-layer `linear_kernel` finishes inline). Without reserving `Z`
+/// for `sk == 1`, `zp[i]` aliases `xhp[i + 1]` and layer `i`'s fp32 partials overwrite layer `i + 1`'s rotated input.
+fn batch_layer_bytes(w: &Exl3Weights, m: usize) -> usize {
+    let xf = ((m + 15) / 16 * 16 * w.k * 2).div_ceil(256) * 256;
+    let sk = w.plan().map_or(1, |(sk, _)| sk).max(1);
+    let z = (sk * m * w.n * 4).div_ceil(256) * 256;
+    let base = w.workspace_bytes(m).div_ceil(256) * 256;
+    base.max(xf + z)
+}
+
 /// The workspace [`forward_batch`] needs for `m` rows: every layer's decode workspace side by side, each 256-byte aligned.
 pub fn batch_workspace_bytes(layers: &[&Exl3Weights], m: usize) -> usize {
-    layers.iter().map(|w| w.workspace_bytes(m).div_ceil(256) * 256).sum()
+    layers.iter().map(|w| batch_layer_bytes(w, m)).sum()
 }
 
 /// The decode path on `n` independent layers of one K at once, 1 <= m <= [`BATCH_MAX_ROWS`], row invariant: one launch rotates
@@ -242,7 +254,7 @@ pub fn forward_batch(
             return Err(INVALID);
         }
         let (sk, wk) = w.plan()?;
-        let bytes = w.workspace_bytes(m);
+        let bytes = batch_layer_bytes(w, m);
         xp.push(xs[i].ptr() as *const _);
         suhp.push(w.suh.ptr() as *const _);
         xhp.push(ws.ptr_at(off));

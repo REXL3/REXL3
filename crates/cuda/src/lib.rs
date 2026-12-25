@@ -82,6 +82,7 @@ pub mod glm_vision;
 pub mod glue;
 pub mod graph;
 pub mod hcx;
+pub mod hy_v4_flash;
 pub mod inkling2_loop;
 pub mod inkling2_moe;
 pub mod kda;

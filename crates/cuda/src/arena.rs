@@ -10,6 +10,7 @@
 //! one fill what it left.
 
 use crate::rt::{Block, CudaError, DevBuf};
+use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 
 /// Alignment of every carve, in bytes (the alignment `cudaMalloc` guarantees).
@@ -41,6 +42,22 @@ fn round_up(n: usize, to: usize) -> usize {
     n.div_ceil(to) * to
 }
 
+/// A thread-local "current" arena: when set (during a model load), weight loaders carve from it instead of
+/// issuing one `cudaMalloc` per tensor, eliminating 2 MiB page-rounding waste. Unset, loaders fall back to
+/// per-tensor allocations (tests, serial reference path).
+thread_local! {
+    static CURRENT: RefCell<Option<Arc<Arena>>> = RefCell::new(None);
+}
+
+/// Install `arena` as the current thread-local arena (or clear it with `None`).
+pub fn set_current(arena: Option<Arc<Arena>>) {
+    CURRENT.with(|c| *c.borrow_mut() = arena);
+}
+
+/// The current thread-local arena, if one has been installed.
+pub fn current() -> Option<Arc<Arena>> {
+    CURRENT.with(|c| c.borrow().clone())
+}
 impl Arena {
     /// An arena that allocates `block_bytes` at a time (at least [`ALIGN`]).
     pub fn new(block_bytes: usize) -> Arc<Self> {

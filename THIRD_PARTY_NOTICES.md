@@ -425,6 +425,20 @@ weights. They keep the licence of the model they come from, not this repository'
   (<https://huggingface.co/tencent/Hy4-flash/blob/main/LICENSE>), which adds commercial terms for large model-as-a-service businesses. The
   licence text is reproduced verbatim in `crates/quant/testdata/hy_v4_flash/LICENSE.tencent-hy-1.0.txt`, and
   `crates/quant/testdata/hy_v4_flash/NOTICE.md` states for each file where it comes from and what was changed.
+- `testdata/hy_v4_flash/` (`config.json`, `chat_template.jinja`, `generation_config.json`, `source_tensors.tsv`, `config_hy41.json`):
+  `config.json`, `chat_template.jinja` and `generation_config.json` are files of `tencent/Hy4-flash` at revision
+  `d88c9dfd96ba4f2e6b92adba0b8e8f1c8696f959`, unchanged, and `source_tensors.tsv` is a compact manifest derived from the safetensors
+  headers of its shards at the same revision; `config_hy41.json` is the unchanged `config.json` of `tencent/Hy4.1-flash` at revision
+  `0db369642c550cab91645d0c4a6bc1739da2ac0c`, renamed. All are under the Tencent Hy License, Version 1.0
+  (<https://huggingface.co/tencent/Hy4-flash/blob/main/LICENSE>), which adds commercial terms for large model-as-a-service businesses.
+  The licence text is reproduced verbatim in `testdata/hy_v4_flash/LICENSE.tencent-hy-1.0.txt`, and `testdata/hy_v4_flash/NOTICE.md`
+  states for each file where it comes from and what was changed.
+- `crates/model/src/families/hy_v4_flash/testdata/` (`config.json`, `canonical_plain.tsv`, `config_hy41.json`, `hy41_tensors.tsv`):
+  `config.json` and `canonical_plain.tsv` are from `tencent/Hy4-flash` at revision `d88c9dfd96ba4f2e6b92adba0b8e8f1c8696f959`;
+  `config_hy41.json` and `hy41_tensors.tsv` are from `tencent/Hy4.1-flash` at revision
+  `0db369642c550cab91645d0c4a6bc1739da2ac0c`. All are under the Tencent Hy License, Version 1.0
+  (<https://huggingface.co/tencent/Hy4-flash/blob/main/LICENSE>), which adds commercial terms for large model-as-a-service
+  businesses. The licence text is reproduced verbatim in `testdata/hy_v4_flash/LICENSE.tencent-hy-1.0.txt`.
 
 ## Dev evals: datasets and graders (not included)
 

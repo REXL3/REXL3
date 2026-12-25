@@ -67,15 +67,15 @@ __device__ __forceinline__ void ldsm_x4(uint32_t (&a)[4], const void* smem) {
 
 __device__ __forceinline__ void load4(const void* p, int dtype, size_t i, float (&v)[4]) {
     if (dtype == F32) {
-        const float4 u = *reinterpret_cast<const float4*>(static_cast<const float*>(p) + i);
+        const float4 u = __ldg(reinterpret_cast<const float4*>(static_cast<const float*>(p) + i));
         v[0] = u.x; v[1] = u.y; v[2] = u.z; v[3] = u.w;
     } else if (dtype == BF16) {
-        const uint2 u = *reinterpret_cast<const uint2*>(static_cast<const __nv_bfloat16*>(p) + i);
+        const uint2 u = __ldg(reinterpret_cast<const uint2*>(static_cast<const __nv_bfloat16*>(p) + i));
         const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
         const float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
         v[0] = a.x; v[1] = a.y; v[2] = b.x; v[3] = b.y;
     } else {
-        const uint2 u = *reinterpret_cast<const uint2*>(static_cast<const half*>(p) + i);
+        const uint2 u = __ldg(reinterpret_cast<const uint2*>(static_cast<const half*>(p) + i));
         const float2 a = __half22float2(*reinterpret_cast<const half2*>(&u.x));
         const float2 b = __half22float2(*reinterpret_cast<const half2*>(&u.y));
         v[0] = a.x; v[1] = a.y; v[2] = b.x; v[3] = b.y;
@@ -83,7 +83,7 @@ __device__ __forceinline__ void load4(const void* p, int dtype, size_t i, float 
 }
 
 __device__ __forceinline__ void load4h(const half* p, float (&v)[4]) {
-    const uint2 u = *reinterpret_cast<const uint2*>(p);
+    const uint2 u = __ldg(reinterpret_cast<const uint2*>(p));
     const float2 a = __half22float2(*reinterpret_cast<const half2*>(&u.x));
     const float2 b = __half22float2(*reinterpret_cast<const half2*>(&u.y));
     v[0] = a.x; v[1] = a.y; v[2] = b.x; v[3] = b.y;
@@ -95,6 +95,16 @@ __device__ __forceinline__ void store4h(half* p, const float (&v)[4]) {
     u.x = *reinterpret_cast<const uint32_t*>(&a);
     u.y = *reinterpret_cast<const uint32_t*>(&b);
     *reinterpret_cast<uint2*>(p) = u;
+}
+
+// Streaming store (st.global.cs): evict-first, so a large output write does not sweep the small hot input (x / suh)
+// out of L2. Same 4 fp16 values and rounding as store4h.
+__device__ __forceinline__ void store4h_cs(half* p, const float (&v)[4]) {
+    const half2 a = __floats2half2_rn(v[0], v[1]), b = __floats2half2_rn(v[2], v[3]);
+    uint2 u;
+    u.x = *reinterpret_cast<const uint32_t*>(&a);
+    u.y = *reinterpret_cast<const uint32_t*>(&b);
+    __stcs(reinterpret_cast<uint2*>(p), u);
 }
 
 __device__ __forceinline__ float silu_f(float x) { return x / (1.0f + expf(-x)); }
@@ -218,27 +228,45 @@ __global__ void __launch_bounds__(kPlanThreads) plan_place(const int* __restrict
 
 // Sorted row s of matrix z (0 gate, 1 up): A_z[s] = fp16((x[row of pair spair[s]] * suh_z[e]) H_128 / sqrt 128), row-major [S][K]. One warp a
 // 128-wide block of one sorted row; padding rows (spair -1) and rows past the plan's count are not written (the GEMMs zero-fill them).
+// Both matrices are rotated in ONE block from ONE load of x (W8-3): the gate and up rotations read the same x[row], so fusing mat 0 and
+// mat 1 into a single block halves x traffic while keeping each matrix's arithmetic (scale, FWHT order, HAD_SCALE, store) identical.
+// The 12.6 MB x table fits GB10's 24 MiB L2, so x and suh are read through __ldg and the ~400 MB of a0/a1 output is written with
+// streaming stores (__stcs, st.global.cs): the output stream then evicts first instead of flushing x from L2, so the 16 expert
+// pairs of each token reuse x from L2 instead of re-reading it from DRAM.
 __global__ void __launch_bounds__(128) rot_kernel(const void* __restrict__ x, int x_dtype, const int* __restrict__ pick,
                                                   const int* __restrict__ spair, const int* __restrict__ nitems,
                                                   const half* __restrict__ suh0, const half* __restrict__ suh1, half* __restrict__ a0,
                                                   half* __restrict__ a1, int K, int topk) {
-    const int srow = blockIdx.x, mat = blockIdx.z;
+    const int srow = blockIdx.x;
     const int blk = blockIdx.y * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
-    if (blk * 128 >= K || srow >= nitems[3]) return;
-    const int p = spair[srow];
+    if (blk * 128 >= K || srow >= __ldg(&nitems[3])) return;
+    const int p = __ldg(&spair[srow]);
     if (p < 0) return;
-    const int e = pick[p];
+    const int e = __ldg(&pick[p]);
     const int row = p / topk;
     const int k = blk * 128 + 4 * lane;
-    float v[4], s[4];
-    load4(x, x_dtype, (size_t)row * K + k, v);
-    load4h((mat ? suh1 : suh0) + (size_t)e * K + k, s);
+    float xv[4];
+    load4(x, x_dtype, (size_t)row * K + k, xv);
+    {
+        float v[4] = {xv[0], xv[1], xv[2], xv[3]}, s[4];
+        load4h(suh0 + (size_t)e * K + k, s);
 #pragma unroll
-    for (int j = 0; j < 4; ++j) v[j] *= s[j];
-    fwht128(v, lane);
+        for (int j = 0; j < 4; ++j) v[j] *= s[j];
+        fwht128(v, lane);
 #pragma unroll
-    for (int j = 0; j < 4; ++j) v[j] *= HAD_SCALE;
-    store4h((mat ? a1 : a0) + (size_t)srow * K + k, v);
+        for (int j = 0; j < 4; ++j) v[j] *= HAD_SCALE;
+        store4h_cs(a0 + (size_t)srow * K + k, v);
+    }
+    {
+        float v[4] = {xv[0], xv[1], xv[2], xv[3]}, s[4];
+        load4h(suh1 + (size_t)e * K + k, s);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) v[j] *= s[j];
+        fwht128(v, lane);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) v[j] *= HAD_SCALE;
+        store4h_cs(a1 + (size_t)srow * K + k, v);
+    }
 }
 
 // ---- the grouped GEMM -----------------------------------------------------------------------------------------------------------------
@@ -717,7 +745,7 @@ GB_EXPORT int gb_glm_p2m_rotate(const void* x, int x_dtype, const void* pick, co
         !suh0 || !suh1 || !a0 || !a1)
         return (int)cudaErrorInvalidValue;
     const long long P = (long long)rows * topk, padded = (P + 15LL * (E < P ? E : P) + 15) / 16 * 16;
-    const dim3 grid((unsigned)padded, (unsigned)((K / 128 + 3) / 4), 2);
+    const dim3 grid((unsigned)padded, (unsigned)((K / 128 + 3) / 4));
     rot_kernel<<<grid, 128, 0, gb_stream(stream)>>>(x, x_dtype, static_cast<const int*>(pick), static_cast<const int*>(spair),
                                                     static_cast<const int*>(nitems), static_cast<const half*>(suh0),
                                                     static_cast<const half*>(suh1), static_cast<half*>(a0), static_cast<half*>(a1), K, topk);

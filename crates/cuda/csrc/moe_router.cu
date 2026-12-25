@@ -153,6 +153,212 @@ __global__ void __launch_bounds__(WARPS * 32)
     }
 }
 
+// Hy4 decode fast router GEMV (F16 x, K = 3072, E = 512, rows <= 8): row-invariant vectorized kernel. Block = 64 threads =
+// 2 warps, one block per expert (512 blocks): warp `ks` (0 or 1) owns the expert's K half, each lane walks uint4 chunks
+// (8 halves) c = lane + ks * 32, c += 64 over the 384 chunks, so the whole 6 KiB gate row is read as 16-byte loads and
+// split in two fixed halves whose partial sums are added once as part[r][0] + part[r][1]. Every row's accumulator has its
+// own ascending fmaf chain with a fixed xor butterfly, independent of how many rows run, so m = 1 and m = 8 (and every
+// window between, and a serial step vs a drafted verify) give the identical bits. 512 blocks of 64 threads balance the
+// 48-SM GB10 (10-11 blocks/SM) where 128 blocks x 256 threads left an 11% tail. The expert's gate row is prefetched into L2
+// before pdl_wait() (weight, allowed before the predecessor completes); pdl_wait() always precedes the first read of x.
+__device__ __forceinline__ void hy4_half8_to_f32(const uint4& u, float (&f)[8]) {
+    const float2 a = __half22float2(*reinterpret_cast<const half2*>(&u.x));
+    const float2 b = __half22float2(*reinterpret_cast<const half2*>(&u.y));
+    const float2 c = __half22float2(*reinterpret_cast<const half2*>(&u.z));
+    const float2 d = __half22float2(*reinterpret_cast<const half2*>(&u.w));
+    f[0] = a.x; f[1] = a.y; f[2] = b.x; f[3] = b.y; f[4] = c.x; f[5] = c.y; f[6] = d.x; f[7] = d.y;
+}
+
+template <int MR>
+__global__ void __launch_bounds__(64) hy4_router_logits_fast_kernel(const __half* __restrict__ x,
+                                                                    const half* __restrict__ gate,
+                                                                    half* __restrict__ logits,
+                                                                    int rows) {
+    constexpr int K = 3072;
+    constexpr int CHUNKS = K / 8;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int ks = warp;                           // exact 2-warp K split: ks 0 -> lane, 64, ...; ks 1 -> lane + 32, ...
+    const int e = blockIdx.x;
+    if (e < 512 && warp == 0)                      // the expert's 6 KiB gate row is a weight: prefetch into L2 before the wait
+        for (int off = lane * 128; off < K * 2; off += 32 * 128)
+            prefetch_l2(reinterpret_cast<const char*>(gate + (size_t)e * K) + off);
+    pdl_wait();                                    // x is the predecessor's output: always waited before any read of x
+    if (e >= 512) return;
+    const uint4* wrow = reinterpret_cast<const uint4*>(gate + (size_t)e * K);
+    const uint4* xrow = reinterpret_cast<const uint4*>(x);
+    int xoff[MR];
+#pragma unroll
+    for (int r = 0; r < MR; ++r) xoff[r] = (r < rows ? r : 0) * CHUNKS;
+    float acc[MR];
+#pragma unroll
+    for (int r = 0; r < MR; ++r) acc[r] = 0.0f;
+    int c0 = lane + ks * 32;
+    if (c0 < CHUNKS) {
+        // Two-deep rolling prefetch: the next chunk's weight and x words are issued before the current chunk is consumed.
+        // Every lane still accumulates its c = c0, c0 + 64, ... chunk in ascending order with the same fmaf chain.
+        uint4 w_cur = __ldg(wrow + c0);
+        uint4 x_cur[MR];
+#pragma unroll
+        for (int r = 0; r < MR; ++r)
+            if (r < rows) x_cur[r] = __ldg(xrow + (size_t)xoff[r] + c0);
+        for (int c = c0; c < CHUNKS; c += 64) {
+            const int cn = c + 64;
+            uint4 w_nxt;
+            uint4 x_nxt[MR];
+            if (cn < CHUNKS) {
+                w_nxt = __ldg(wrow + cn);
+#pragma unroll
+                for (int r = 0; r < MR; ++r)
+                    if (r < rows) x_nxt[r] = __ldg(xrow + (size_t)xoff[r] + cn);
+            }
+            float wf[8];
+            hy4_half8_to_f32(w_cur, wf);
+#pragma unroll
+            for (int r = 0; r < MR; ++r) {
+                if (r < rows) {
+                    float xf[8];
+                    hy4_half8_to_f32(x_cur[r], xf);
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) acc[r] = fmaf(xf[j], wf[j], acc[r]);
+                }
+            }
+            if (cn < CHUNKS) {
+                w_cur = w_nxt;
+#pragma unroll
+                for (int r = 0; r < MR; ++r)
+                    if (r < rows) x_cur[r] = x_nxt[r];
+            }
+        }
+    }
+    pdl_trigger();                                 // x is read: the successor (the selection) may launch
+    __shared__ float part[MR][2];
+#pragma unroll
+    for (int r = 0; r < MR; ++r) {
+        float v = acc[r];
+#pragma unroll
+        for (int s = 16; s >= 1; s >>= 1) v += __shfl_xor_sync(0xffffffffu, v, s);
+        if (lane == 0) part[r][ks] = v;
+    }
+    __syncthreads();
+    if (ks == 0 && lane == 0) {
+#pragma unroll
+        for (int r = 0; r < MR; ++r) {
+            if (r < rows) {
+                const float v = part[r][0] + part[r][1];
+                logits[(size_t)r * 512 + e] = __float2half_rn(v);
+            }
+        }
+    }
+}
+
+// ---- tensor-core router GEMM (large prefill batches) ----
+// logits [rows, E] fp16 = x [rows, K] fp16 . gate [E, K]^T fp16, tiled BM = 64, BN = 64, BK = 32 with 256 threads
+// (8 warps). Each warp owns one m16 tile (warp >> 1) and 32 columns (warp & 1), as four m16n8 MMAs per k16 step.
+// Static smem: double-buffered sA [2][64][32] + sB [2][64][32] fp16 = 16 KiB, filled with cp.async.cg.
+// Row-invariant: every output depends only on its row of x and the gate row, and its K sum runs in tile order
+// 0..K/32 with two m16n8k16 MMA steps per tile, independent of rows, row order or grid shape. The arithmetic is
+// a tensor-core K chain (different bits from the scalar GEMV chain), so the launcher gates it to prefill chunks
+// (rows >= 9) only; decode, verify (rows <= 8) and the narrow DSA indexer GEMVs stay on the scalar chain.
+constexpr int RTC_BM = 64;
+constexpr int RTC_BN = 64;
+constexpr int RTC_BK = 32;
+
+__device__ __forceinline__ unsigned rtc_smem_u32(const void* p) {
+    return static_cast<unsigned>(__cvta_generic_to_shared(p));
+}
+
+__device__ __forceinline__ void rtc_cp16(unsigned dst, const void* src, int bytes) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(dst), "l"(src), "r"(bytes));
+}
+
+__device__ __forceinline__ void rtc_stage_tile(half (*sA)[RTC_BK], half (*sB)[RTC_BK], const half* x, const half* gate,
+                                               int arow, int acol, int brow, int bcol, size_t a_off, size_t b_off,
+                                               int a_ok, int b_ok, int k0) {
+    rtc_cp16(rtc_smem_u32(&sA[arow][acol]), x + a_off + k0, a_ok ? 16 : 0);
+    rtc_cp16(rtc_smem_u32(&sB[brow][bcol]), gate + b_off + k0, b_ok ? 16 : 0);
+}
+
+__global__ void __launch_bounds__(256) router_logits_tc_kernel(const void* __restrict__ x_in, const half* __restrict__ gate,
+                                                               half* __restrict__ logits, int rows, int K, int E) {
+    __shared__ __align__(16) half sA[2][RTC_BM][RTC_BK];
+    __shared__ __align__(16) half sB[2][RTC_BN][RTC_BK];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int m0 = blockIdx.y * RTC_BM;
+    const int n0 = blockIdx.x * RTC_BN;
+    if (m0 >= rows || n0 >= E) return;
+    const half* x = static_cast<const half*>(x_in);
+    const int nk = K / RTC_BK;
+    // One 16-byte chunk (8 halves) of A and of B per thread per stage: 64 rows x 4 chunks = 256.
+    const int arow = tid >> 2, acol = (tid & 3) * 8;
+    const int brow = tid >> 2, bcol = (tid & 3) * 8;
+    const int a_ok = (m0 + arow) < rows;
+    const int b_ok = (n0 + brow) < E;
+    const size_t a_off = (size_t)(a_ok ? m0 + arow : 0) * K + acol;
+    const size_t b_off = (size_t)(b_ok ? n0 + brow : 0) * K + bcol;
+
+    rtc_stage_tile(sA[0], sB[0], x, gate, arow, acol, brow, bcol, a_off, b_off, a_ok, b_ok, 0);
+    asm volatile("cp.async.commit_group;\n");
+
+    float acc[4][4];
+#pragma unroll
+    for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) acc[nt][i] = 0.0f;
+
+    const int warp_m = warp >> 1;
+    const int warp_n = warp & 1;
+    for (int kt = 0; kt < nk; ++kt) {
+        const int cur = kt & 1;
+        if (kt + 1 < nk) {
+            rtc_stage_tile(sA[cur ^ 1], sB[cur ^ 1], x, gate, arow, acol, brow, bcol, a_off, b_off, a_ok, b_ok,
+                           (kt + 1) * RTC_BK);
+            asm volatile("cp.async.commit_group;\n");
+            asm volatile("cp.async.wait_group 1;\n");
+        } else {
+            asm volatile("cp.async.wait_group 0;\n");
+        }
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < 2; ++kk) {
+            const int ks = kk * 16;
+            uint32_t a[4];
+            const unsigned a_addr = rtc_smem_u32(&sA[cur][warp_m * 16 + (lane & 15)][ks + ((lane >> 4) & 1) * 8]);
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                         : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3])
+                         : "r"(a_addr));
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                uint32_t b[2];
+                const unsigned b_addr =
+                    rtc_smem_u32(&sB[cur][warp_n * 32 + nt * 8 + (lane & 7)][ks + (((lane >> 3) & 1) * 8)]);
+                asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
+                             : "=r"(b[0]), "=r"(b[1])
+                             : "r"(b_addr));
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                    : "+f"(acc[nt][0]), "+f"(acc[nt][1]), "+f"(acc[nt][2]), "+f"(acc[nt][3])
+                    : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+            }
+        }
+        __syncthreads();
+    }
+
+    // Epilogue: m16n8 accumulators -> fp16 logits [rows, E] (one rounding per element).
+    const int lr0 = m0 + warp_m * 16 + (lane >> 2);
+    const int lr1 = lr0 + 8;
+    const int lc = n0 + warp_n * 32 + (lane & 3) * 2;
+#pragma unroll
+    for (int nt = 0; nt < 4; ++nt) {
+        const int col = lc + nt * 8;
+        if (lr0 < rows)
+            *reinterpret_cast<half2*>(&logits[(size_t)lr0 * E + col]) = __floats2half2_rn(acc[nt][0], acc[nt][1]);
+        if (lr1 < rows)
+            *reinterpret_cast<half2*>(&logits[(size_t)lr1 * E + col]) = __floats2half2_rn(acc[nt][2], acc[nt][3]);
+    }
+}
+
 constexpr int kMaxExperts = 512;
 constexpr int kMaxPerLane = kMaxExperts / 32;
 constexpr int kMaxTopK = 16;
@@ -219,6 +425,98 @@ __global__ void __launch_bounds__(32)
     }
 }
 
+// Hy4 fused selection for decode: the exact arithmetic of `hy4_route_select_fast_kernel` (hy4_decode_fast.cu) over the fp16
+// logits [rows, 512] plus the fp32->fp16 weight conversion of `wts_f32_f16_kernel` (moe_prefill.cu), in ONE launch. 256
+// threads fill the 512 sigmoid/choice entries two each (the same `1.0f / (1.0f + expf(-l))` and `sg + bias[e]` per expert,
+// so every value is the same bits), then warp 0 reproduces the fast selector's scan (lane t visits e = tid + 32 t in
+// ascending order; strict `>` keeps the lower expert id on ties), shfl_down tree 16 -> 1, `s_choice[best] = -1e30f` reuse
+// rule, and the same `inv = 1/(sum + 1e-20f)`, `(sig * inv) * scale` and `__float2half_rn` weight. It is only valid for the
+// ungrouped geometry (topk_group == n_group) the fast selector skips, E == 512 and topk <= 16; the launcher checks that.
+__global__ void __launch_bounds__(256)
+    hy4_router_select_fused_kernel(const half* __restrict__ logits, const float* __restrict__ bias, int* __restrict__ pick,
+                                   float* __restrict__ wts, half* __restrict__ wts16, float scale, int rows, int topk) {
+    const int r = blockIdx.x;
+    if (r >= rows) return;
+    const int tid = threadIdx.x;
+    __shared__ float s_sig[512];
+    __shared__ float s_choice[512];
+    __shared__ float s_lv[8][32];
+    __shared__ int s_li[8][32];
+    for (int e = tid; e < 512; e += 256) {
+        const float l = __half2float(logits[(size_t)r * 512 + e]);
+        const float sg = 1.0f / (1.0f + expf(-l));
+        s_sig[e] = sg;
+        s_choice[e] = sg + bias[e];
+    }
+    __syncthreads();
+    // All 256 threads scan the 512 candidates two each: thread (warp w, lane l) scans t = 2w and t = 2w + 1 for
+    // expert e = l + 32 t in ascending t. Warp 0 then merges the 8 two-t segments per lane in ascending t order and
+    // runs the identical shfl_down tree as the one-warp selector, so the strict-`>` tie handling (lower t within a
+    // lane), the sentinel -1e30f and the slot-order weight sum are bit-identical.
+    int* prow = pick + (size_t)r * topk;
+    const int w = tid >> 5;
+    const int lane = tid & 31;
+    for (int k = 0; k < topk; k++) {
+        float lbv = -1e30f;
+        int lbi = -1;
+#pragma unroll
+        for (int q = 0; q < 2; ++q) {
+            const int t = 2 * w + q;
+            const int e = lane + 32 * t;
+            const float v = s_choice[e];
+            if (lbi < 0 || v > lbv) {
+                lbi = e;
+                lbv = v;
+            }
+        }
+        s_lv[w][lane] = lbv;
+        s_li[w][lane] = lbi;
+        __syncthreads();
+        if (w == 0) {
+            lbv = s_lv[0][lane];
+            lbi = s_li[0][lane];
+#pragma unroll
+            for (int ww = 1; ww < 8; ++ww) {
+                const float ov = s_lv[ww][lane];
+                const int oi = s_li[ww][lane];
+                if (oi >= 0 && (lbi < 0 || ov > lbv)) {
+                    lbv = ov;
+                    lbi = oi;
+                }
+            }
+#pragma unroll
+            for (int d = 16; d > 0; d >>= 1) {
+                const float ov = __shfl_down_sync(0xffffffffu, lbv, d);
+                const int oi = __shfl_down_sync(0xffffffffu, lbi, d);
+                if (oi >= 0 && (lbi < 0 || ov > lbv)) {
+                    lbv = ov;
+                    lbi = oi;
+                }
+            }
+            if (lane == 0) {
+                prow[k] = lbi;
+                if (lbi >= 0) s_choice[lbi] = -1e30f;
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        float sum = 0.0f;
+        for (int k = 0; k < topk; k++) {
+            const int e = prow[k];
+            if (e >= 0) sum += s_sig[e];
+        }
+        const float inv = 1.0f / (sum + 1e-20f);
+        for (int k = 0; k < topk; k++) {
+            const int e = prow[k];
+            float wgt = 0.0f;
+            if (e >= 0) wgt = (s_sig[e] * inv) * scale;
+            wts[(size_t)r * topk + k] = wgt;
+            if (wts16) wts16[(size_t)r * topk + k] = __float2half_rn(wgt);
+        }
+    }
+}
+
 bool dtype_ok(int d) { return d >= 0 && d <= 2; }
 
 template <int RB, int WARPS, int UN, int DT>
@@ -271,6 +569,12 @@ int launch_eb_shape(const void* x, int dt, const half* gate, half* logits, int r
     return (int)cudaErrorInvalidValue;
 }
 
+template <int MR>
+static int launch_hy4_router_logits_fast(const __half* x, const half* gate, half* logits, int rows, cudaStream_t st) {
+    return gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kExl3 | gbp_pdl::kMoe), hy4_router_logits_fast_kernel<MR>, dim3(512), dim3(64), 0, st,
+                               x, gate, logits, rows);
+}
+
 }  // namespace
 
 GB_EXPORT int gb_moe_router_logits_ex(const void* x, int x_dtype, const void* gate, void* logits, int rows, int K, int E, int rb,
@@ -312,6 +616,18 @@ GB_EXPORT int gb_moe_router_logits_ex(const void* x, int x_dtype, const void* ga
 // logits [rows, E] fp16 from x [rows, K] (dtype x_dtype) and the fp16 gate [E, K]. K even. The blocking changes the speed, never the bits.
 GB_EXPORT int gb_moe_router_logits(const void* x, int x_dtype, const void* gate, void* logits, int rows, int K, int E,
                                    void* stream) {
+    // All fp16 prefill chunks (rows >= 9, including chunk tails like 225 as well as 1024/2273/4096) take the
+    // row-invariant tensor-core GEMM (`router_logits_tc_kernel`) so every chunk of the same prompt uses the same
+    // arithmetic and the same logits bits whatever the chunking. Decode and speculative verify windows (rows <= 8),
+    // non-fp16 inputs, shapes outside the 64x64x32 tiles and the DSA indexer's narrow GEMVs (E < 256) keep the scalar
+    // GEMV chain bit for bit. The tc kernel is safe for any rows: rows past `rows` are zero-filled by cp.async
+    // (a_ok -> src-size 0, a_off clamps to row 0) and the epilogue stores only lr0/lr1 < rows.
+    if (rows >= 9 && x_dtype == F16 && K == 3072 && E == 512 && x && gate && logits) {
+        const dim3 grid((unsigned)(E / RTC_BN), (unsigned)((rows + RTC_BM - 1) / RTC_BM));
+        router_logits_tc_kernel<<<grid, 256, 0, gb_stream(stream)>>>(x, static_cast<const half*>(gate), static_cast<half*>(logits),
+                                                                     rows, K, E);
+        return GB_CHECK_LAUNCH();
+    }
     // Prefill chunks (32 rows and more: the router and the DSA indexer's fp16 GEMVs of a prompt chunk) take the prefill tiling, four rows and
     // four experts a warp, four warps a block, one load in flight (router_logits_eb_kernel; the same chain per (row, expert), the tests compare
     // the bits with the host mirror): GLM 4096 x 288 at 2,048 / 4,096 rows 767 / 1,569 us, against 1,859 / 4,488 us one expert a warp
@@ -333,4 +649,30 @@ GB_EXPORT int gb_moe_router_select(const void* logits, const void* sig, const vo
     return gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kMoe), router_select_kernel, dim3((unsigned)rows), dim3(32), 0, gb_stream(stream),
                                static_cast<const half*>(logits), static_cast<const float*>(sig), static_cast<const float*>(bias),
                                static_cast<int*>(pick), static_cast<half*>(wts), scale, E, K);
+}
+
+// Hy4 decode fast router logits (F16 x, K = 3072, E = 512, rows <= 8): vectorized row-invariant kernel
+// `hy4_router_logits_fast_kernel` (2-warp K-split, 128 blocks on every row count).
+GB_EXPORT int gb_hy4_router_logits_fast(const void* x, const void* gate, void* logits, int rows, void* stream) {
+    if (rows < 1 || rows > 8 || !x || !gate || !logits) return (int)cudaErrorInvalidValue;
+    cudaStream_t st = gb_stream(stream);
+    const __half* xh = static_cast<const __half*>(x);
+    const half* g = static_cast<const half*>(gate);
+    half* l = static_cast<half*>(logits);
+    if (rows == 1) return launch_hy4_router_logits_fast<1>(xh, g, l, rows, st);
+    if (rows == 2) return launch_hy4_router_logits_fast<2>(xh, g, l, rows, st);
+    if (rows <= 4) return launch_hy4_router_logits_fast<4>(xh, g, l, rows, st);
+    return launch_hy4_router_logits_fast<8>(xh, g, l, rows, st);
+}
+
+// Hy4 decode fused selection (`hy4_route_select_fast_kernel` arithmetic + fp32/fp16 weights in one launch): ungrouped only
+// (topk_group == n_group), E == 512, topk <= 16, rows <= 8, fp16 logits, fp32 bias. `wts16` may be null.
+GB_EXPORT int gb_hy4_router_select_fused(const void* logits, const void* bias, void* pick, void* wts, void* wts16, float scale,
+                                         int rows, int n_group, int topk_group, int topk, void* stream) {
+    if (rows < 1 || rows > 8 || topk < 1 || topk > 16 || n_group < 1 || n_group != topk_group || !logits || !bias || !pick || !wts)
+        return (int)cudaErrorInvalidValue;
+    hy4_router_select_fused_kernel<<<(unsigned)rows, 256, 0, gb_stream(stream)>>>(
+        static_cast<const half*>(logits), static_cast<const float*>(bias), static_cast<int*>(pick), static_cast<float*>(wts),
+        static_cast<half*>(wts16), scale, rows, topk);
+    return GB_CHECK_LAUNCH();
 }

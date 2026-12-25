@@ -559,18 +559,29 @@ impl<'a> Binder<'a> {
                 ffn: self.mhc_set(&l, "ffn", streams, region, trunk),
             }),
             Residual::Plain => None,
+            Residual::Ihc { .. } => {
+                self.problems
+                    .push(Problem::HeaderIssue(format!("layer {index}: the GLM family has no residual {:?}", spec.residual)));
+                return None;
+            }
         };
         let mixer = match spec.mixer {
             Mixer::Kda => MixerWeights::Kda(Box::new(self.kda(&l, region, trunk))),
             Mixer::MlaDsa { indexer } => MixerWeights::Mla(Box::new(self.mla(&l, indexer, region, trunk))),
-            Mixer::Gqa | Mixer::Gdn | Mixer::Mamba2 | Mixer::GqaNope | Mixer::None => {
+            Mixer::Gqa
+            | Mixer::Gdn
+            | Mixer::Mamba2
+            | Mixer::GqaNope
+            | Mixer::None
+            | Mixer::MlaGatedSparse { .. }
+            | Mixer::MlaGatedSliding { .. } => {
                 self.problems.push(Problem::HeaderIssue(format!("layer {index}: the GLM family has no mixer {:?}", spec.mixer)));
                 return None;
             }
         };
         let ffn = match spec.ffn {
             Ffn::Dense => FfnWeights::Dense(Box::new(self.gated_mlp(&format!("{l}mlp."), dense_inter, region, trunk))),
-            Ffn::None | Ffn::LatentMoeRelu2 => {
+            Ffn::None | Ffn::LatentMoeRelu2 | Ffn::LatentMoeSilu => {
                 self.problems.push(Problem::HeaderIssue(format!("layer {index}: the GLM family has no FFN {:?}", spec.ffn)));
                 return None;
             }

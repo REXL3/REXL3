@@ -179,7 +179,7 @@ pub(crate) mod ffi {
 const INVALID: CudaError = CudaError(1);
 
 /// Most rows one prefill call takes.
-pub const MAX_ROWS: usize = 4096;
+pub const MAX_ROWS: usize = 8192;
 
 /// Picks per block of the parallel plan (`csrc/moe_prefill.cu` `kPlanChunk`). The parallel plan's histogram and
 /// scatter grids are `ceil(P / PLAN_CHUNK)` blocks; it is only a partitioning constant, never part of an arithmetic.
@@ -370,6 +370,48 @@ impl PrefillScratch {
                     self.dims.topk as i32,
                     e,
                     self.cap as i32,
+                    st.raw(),
+                ))
+            }
+        }
+    }
+
+    /// Like [`run_plan`] but with an explicit `cap` (row_cap) for the items stride / grid.y.
+    pub(crate) fn run_plan_cap(
+        &self,
+        pick: *const c_void,
+        rows: usize,
+        e: i32,
+        cap: usize,
+        st: &Stream,
+    ) -> Result<(), CudaError> {
+        unsafe {
+            if self.plan_parallel {
+                check(ffi::gb_moe_pf_plan_parallel(
+                    pick,
+                    self.spair.ptr(),
+                    self.items.ptr(),
+                    self.nitems.ptr(),
+                    self.plan_hist.ptr(),
+                    self.plan_toff.ptr(),
+                    self.plan_cnt.ptr(),
+                    self.plan_cls.ptr(),
+                    rows as i32,
+                    self.dims.topk as i32,
+                    e,
+                    cap as i32,
+                    st.raw(),
+                ))
+            } else {
+                check(ffi::gb_moe_pf_plan(
+                    pick,
+                    self.spair.ptr(),
+                    self.items.ptr(),
+                    self.nitems.ptr(),
+                    rows as i32,
+                    self.dims.topk as i32,
+                    e,
+                    cap as i32,
                     st.raw(),
                 ))
             }
@@ -591,6 +633,7 @@ impl MoeExperts {
                     let (sk_d, wk_d) = b.plan_d;
                     let cb = codebook_code(b.codebook);
                     let n = b.members.len() as i32;
+                    let row_cap = item_cap(rows * d.topk, n as usize);
                     check(crate::moe_owned::ffi::gb_moe_own_remap(
                         s.pick.ptr(),
                         b.local_of.ptr(),
@@ -602,7 +645,7 @@ impl MoeExperts {
                         st.raw(),
                     ))?;
                     let pl = s.pick_local.ptr();
-                    s.run_plan(pl, rows, n, st)?;
+                    s.run_plan_cap(pl, rows, n, row_cap, st)?;
                     mark("plan")?;
                     check(ffi::gb_moe_pf_rot_in(
                         x.ptr(),
@@ -638,22 +681,11 @@ impl MoeExperts {
                         cb,
                         sk_gu as i32,
                         wk_gu as i32,
-                        s.cap as i32,
+                        row_cap as i32,
                         d.limit,
                         st.raw(),
                     ))?;
                     mark("gate_up")?;
-                    check(crate::moe_owned::ffi::gb_moe_own_remap(
-                        s.pick.ptr(),
-                        b.local_of.ptr(),
-                        s.pick_local.ptr(),
-                        core::ptr::null_mut(),
-                        p as i32,
-                        d.hidden as i32,
-                        d.experts as i32,
-                        st.raw(),
-                    ))?;
-                    s.run_plan(pl, rows, n, st)?;
                     check(ffi::gb_moe_pf_down(
                         s.xd.ptr(),
                         b.down_ptrs.ptr(),
@@ -668,7 +700,7 @@ impl MoeExperts {
                         cb,
                         sk_d as i32,
                         wk_d as i32,
-                        s.cap as i32,
+                        row_cap as i32,
                         st.raw(),
                     ))?;
                     mark("down")?;
@@ -811,6 +843,11 @@ pub fn wts_f32_f16(src: &DevBuf, dst: &mut DevBuf, n: usize, st: &Stream) -> Res
         return Err(INVALID);
     }
     unsafe { check(ffi::gb_moe_pf_wts_f32_f16(src.ptr(), dst.ptr(), n as i64, st.raw())) }
+}
+
+/// Alias (task naming): convert f32 router weights to f16.
+pub fn wts_f32_to_f16(src: &DevBuf, dst: &mut DevBuf, n: usize, st: &Stream) -> Result<(), CudaError> {
+    wts_f32_f16(src, dst, n, st)
 }
 
 /// The shared expert's finish of the Qwen path: `out` [rows, D] bf16 = bf16(`routed` + sigmoid(`gate`) * `shared`),

@@ -90,10 +90,23 @@ fn inkling2_probe_dir() -> PathBuf {
     dir
 }
 
+/// The Hy4 flash fixture is the published checkpoint's config, which is not a pack: this builds a directory with that config and
+/// the quantisation block an EXL3 pack of it carries (no shard is read by a probe).
+fn hy4_probe_dir() -> PathBuf {
+    let text = std::fs::read_to_string(fixture("hy_v4_flash").join("config.json")).expect("the hy_v4_flash fixture config");
+    let mut cfg: serde_json::Value = serde_json::from_str(&text).expect("config json");
+    cfg["quantization_config"] = serde_json::json!({ "quant_method": "exl3" });
+    let dir = std::env::temp_dir().join(format!("rexl3-family-formats-hy4-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.json"), cfg.to_string()).unwrap();
+    dir
+}
+
 #[test]
 fn every_shipped_family_names_a_registered_chat_format() {
     let registry = Registry::global();
-    assert_eq!(registry.families().len(), 10, "a new family needs a config fixture dir listed in this test");
+    assert_eq!(registry.families().len(), 11, "a new family needs a config fixture dir listed in this test");
     let formats = FormatRegistry::builtin();
     for dir in [
         "qwen38",
@@ -106,10 +119,12 @@ fn every_shipped_family_names_a_registered_chat_format() {
         "ling31-flash-1019",
         "inkling2_loop",
         "qwen4_moe",
+        "hy_v4_flash",
     ] {
         let path = match dir {
             "nemotron_omni" => nemotron_probe_dir(),
             "inkling2_loop" => inkling2_probe_dir(),
+            "hy_v4_flash" => hy4_probe_dir(),
             _ => fixture(dir),
         };
         let (family, plan) = registry.probe(&path).unwrap_or_else(|e| panic!("{dir}: {e}"));
@@ -119,6 +134,14 @@ fn every_shipped_family_names_a_registered_chat_format() {
             family.id(),
             plan.chat_format
         );
+        if dir == "hy_v4_flash" {
+            assert_eq!((family.id(), plan.chat_format), ("hy_v4_flash", "hy_v4"));
+            assert!(plan.missing_components().is_empty(), "Hy4 flash text components are built: {:?}", plan.missing_components());
+            assert!(
+                family.prefix_cache(),
+                "the Hy4 prefix cache is wired (snapshot and restore of the slot's device state, prefix.rs)"
+            );
+        }
         if dir == "qwen_flash_next" {
             assert!(plan.missing_components().is_empty(), "Flash-Next text must build");
             assert_eq!(plan.unbuilt_vision(), None, "the Flash-Next tower is built: images are served");

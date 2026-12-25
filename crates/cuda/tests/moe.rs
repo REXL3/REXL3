@@ -2296,3 +2296,74 @@ fn pdl_graph_of_the_routed_moe_chain_equals_the_eager_chain_bit_for_bit() {
         }
     }
 }
+
+/// The fused Hy4 decode chain (gateup_fused + down_fused + combine_rows) matches the unfused (SK = 2, WK = 4) chain bit for
+/// bit at the Hy4 shape (hidden = inter = 1536, 64 experts, top-k 16) for 5-bit (K2 = 10) and 6-bit (K2 = 12) trellises, at
+/// 1, 2, 4 and 8 rows (0-ULP on out and every pair's y_pairs), and every row equals its one-row run in both chains.
+#[test]
+fn fused_hy4_shape_matches_unfused_bit_for_bit() {
+    gpu!();
+    let g = gpu_ctx();
+    let dims = MoeDims { hidden: 1536, inter: 1536, experts: 64, topk: 16, scale: 3.998, limit: 10.0 };
+    let max_rows = 8usize;
+    let same_bits = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+    for bits in [5usize, 6] {
+        let mut syn = synth_layer(dims, bits, bits, Codebook::Mul1, 500 + bits as u64);
+        assert_eq!(syn.ex.plan_gu, (2, 4), "{bits}-bit gate/up plan must be (2, 4)");
+        assert_eq!(syn.ex.plan_d, (2, 4), "{bits}-bit down plan must be (2, 4)");
+        assert!(syn.ex.fused_decode, "the fused Hy4 chain is on by default");
+        let pool = make_pool(dims, max_rows, 4.0, 600 + bits as u64);
+        let mut sc = MoeScratch::new(&dims, max_rows).unwrap();
+        sc.poison(0xAB, &g.st).unwrap();
+        // one-row runs of both paths: fused and unfused, on the same scratch
+        let mut solo_f: Vec<ExpertRun> = Vec::new();
+        let mut solo_u: Vec<ExpertRun> = Vec::new();
+        for i in 0..max_rows {
+            syn.ex.fused_decode = true;
+            solo_f.push(run_window(&syn.ex, &g, &mut sc, &pool, &[i]));
+            syn.ex.fused_decode = false;
+            solo_u.push(run_window(&syn.ex, &g, &mut sc, &pool, &[i]));
+        }
+        syn.ex.fused_decode = true;
+        for i in 0..max_rows {
+            assert!(same_bits(&solo_f[i].out, &solo_u[i].out), "{bits}-bit row {i}: fused out differs from unfused");
+            assert!(same_bits(&solo_f[i].y, &solo_u[i].y), "{bits}-bit row {i}: fused y_pairs differ from unfused");
+        }
+        for rows in [1usize, 2, 4, 8] {
+            let mut windows: Vec<Vec<usize>> = vec![(0..rows).collect(), vec![0; rows]];
+            if rows > 1 {
+                windows.push(vec![rows - 1; rows]); // all copies of one row: multi-member passes
+            }
+            for idx in windows {
+                syn.ex.fused_decode = true;
+                let f = run_window(&syn.ex, &g, &mut sc, &pool, &idx);
+                syn.ex.fused_decode = false;
+                let u = run_window(&syn.ex, &g, &mut sc, &pool, &idx);
+                syn.ex.fused_decode = true;
+                assert!(same_bits(&f.out, &u.out), "{bits}-bit rows={rows} idx={idx:?}: fused out differs from unfused");
+                assert!(same_bits(&f.y, &u.y), "{bits}-bit rows={rows} idx={idx:?}: fused y_pairs differ from unfused");
+                for (pos, &i) in idx.iter().enumerate() {
+                    let o = &f.out[pos * dims.hidden..(pos + 1) * dims.hidden];
+                    assert!(
+                        same_bits(o, &solo_f[i].out),
+                        "{bits}-bit rows={rows} pos={pos}: fused row {i} differs from its 1-row run"
+                    );
+                    let y0 = pos * dims.topk * dims.hidden;
+                    assert!(
+                        same_bits(&f.y[y0..y0 + dims.topk * dims.hidden], &solo_f[i].y),
+                        "{bits}-bit rows={rows} pos={pos}: fused pair outputs of row {i} differ from its 1-row run"
+                    );
+                    let uo = &u.out[pos * dims.hidden..(pos + 1) * dims.hidden];
+                    assert!(
+                        same_bits(uo, &solo_u[i].out),
+                        "{bits}-bit rows={rows} pos={pos}: unfused row {i} differs from its 1-row run"
+                    );
+                }
+            }
+        }
+        eprintln!(
+            "fused Hy4 {bits}-bit (K2 = {}): rows 1..=8 0-ULP identical to the unfused (SK = 2, WK = 4) chain and row-invariant",
+            2 * bits
+        );
+    }
+}

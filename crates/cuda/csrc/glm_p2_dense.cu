@@ -22,6 +22,7 @@
 #include <stdint.h>
 
 #include "common.cuh"
+#include "cuda_caps.cuh"
 #include "exl3_linear_decode.cuh"
 
 using namespace gbx;
@@ -57,19 +58,19 @@ __device__ __forceinline__ void load4(const void* p, int dtype, size_t i, float 
 
 __device__ __forceinline__ void store4(void* p, int dtype, size_t i, const float (&v)[4]) {
     if (dtype == F32) {
-        *reinterpret_cast<float4*>(static_cast<float*>(p) + i) = make_float4(v[0], v[1], v[2], v[3]);
+        __stcs(reinterpret_cast<float4*>(static_cast<float*>(p) + i), make_float4(v[0], v[1], v[2], v[3]));
     } else if (dtype == BF16) {
         __nv_bfloat162 a = __floats2bfloat162_rn(v[0], v[1]), b = __floats2bfloat162_rn(v[2], v[3]);
         uint2 u;
         u.x = *reinterpret_cast<uint32_t*>(&a);
         u.y = *reinterpret_cast<uint32_t*>(&b);
-        *reinterpret_cast<uint2*>(static_cast<__nv_bfloat16*>(p) + i) = u;
+        __stcs(reinterpret_cast<uint2*>(static_cast<__nv_bfloat16*>(p) + i), u);
     } else {
         half2 a = __floats2half2_rn(v[0], v[1]), b = __floats2half2_rn(v[2], v[3]);
         uint2 u;
         u.x = *reinterpret_cast<uint32_t*>(&a);
         u.y = *reinterpret_cast<uint32_t*>(&b);
-        *reinterpret_cast<uint2*>(static_cast<half*>(p) + i) = u;
+        __stcs(reinterpret_cast<uint2*>(static_cast<half*>(p) + i), u);
     }
 }
 
@@ -132,9 +133,10 @@ struct GemmArgs {
 // swizzle): the CTAs resident at once share a few column blocks' trellis and a group's A rows, so both stay in L2.
 constexpr int kGroupM = 8;
 __device__ __forceinline__ void tile_of(int bid, int num_m, int num_n, int& mt, int& nt) {
-    const int group = kGroupM * num_n;
-    const int gid = bid / group, first = gid * kGroupM;
-    const int gsz = min(num_m - first, kGroupM);
+    const int group_m = (num_m >= 16 && num_n >= 64) ? 24 : kGroupM;
+    const int group = group_m * num_n;
+    const int gid = bid / group, first = gid * group_m;
+    const int gsz = min(num_m - first, group_m);
     const int in = bid % group;
     mt = first + in % gsz;
     nt = in / gsz;
@@ -142,8 +144,8 @@ __device__ __forceinline__ void tile_of(int bid, int num_m, int num_n, int& mt, 
 
 // One BM x (128 SN) output tile through the whole K: SN 128-column strips (the output Hadamard's unit) a block; warp w owns the SN
 // 16-column tiles w SN .. w SN + SN - 1 (strip w SN / 8) and all BM rows. A strip past N (an odd strip count) is skipped whole.
-template <int K2, int CB, int BM, int SN, bool FOLD>
-__global__ void __launch_bounds__(kThreads, (BM == 64 && !(FOLD && SN == 2)) ? 2 : 1) gemm_kernel(const GemmArgs g) {
+template <int K2, int CB, int BM, int SN, bool FOLD, int ST>
+__global__ void __launch_bounds__(kThreads, (BM == 64 && !(FOLD && SN == 2)) || (BM == 128 && SN == 1 && !FOLD) ? 2 : 1) gemm_kernel(const GemmArgs g) {
     constexpr int TW = tile_words<K2>();
     constexpr int LW = lane_words<K2>();
     constexpr int MT = BM / 16;
@@ -180,19 +182,18 @@ __global__ void __launch_bounds__(kThreads, (BM == 64 && !(FOLD && SN == 2)) ? 2
             cp_async16(sa + r * kBK + ((c ^ (r & 7)) * 8), src, ok);
         }
         uint32_t* sb = stage_b(s);
-        constexpr int CH = B_WORDS / 4;
-        constexpr int CH_ROW = TN * TW / 4;
+        // Shift-only warp-pair mapping over (k-tile kl, 16-byte chunk w): kBK/16 = 4 k-tiles and 8 warps ->
+        // WPP = 2 warps per kl (pow2), so kl = warp >> 1 and tt = (warp & 1) * 32 + lane with no integer divisions.
+        constexpr int KTS = kBK / 16;
+        constexpr int WPP = (kThreads / 32) / KTS;
+        static_assert(WPP * KTS * 32 == kThreads && (WPP & (WPP - 1)) == 0, "warp-pair B copy needs a pow2 warp split");
         const int ch_valid = my_strips * 8 * TW / 4;
+        const int kl = warp / WPP;
+        const int tt = (warp % WPP) * 32 + lane;
 #pragma unroll
-        for (int i = 0; i < (CH + kThreads - 1) / kThreads; ++i) {
-            const int c = i * kThreads + t;
-            if (c < CH) {
-                const int kl = c / CH_ROW, w = c % CH_ROW;
-                if (w < ch_valid) {
-                    const uint32_t* src = g.T + ((size_t)(kc * (kBK / 16) + kl) * tiles_n + s0 * 8) * TW + w * 4;
-                    cp_async16(sb + kl * TN * TW + w * 4, src, true);
-                }
-            }
+        for (int w = tt; w < ch_valid; w += WPP * 32) {
+            const uint32_t* src = g.T + ((size_t)(kc * KTS + kl) * tiles_n + s0 * 8) * TW + w * 4;
+            cp_async16(sb + kl * TN * TW + w * 4, src, true);
         }
     };
 
@@ -218,7 +219,7 @@ __global__ void __launch_bounds__(kThreads, (BM == 64 && !(FOLD && SN == 2)) ? 2
     }
 
 #pragma unroll
-    for (int s = 0; s < kStages - 1; ++s) {
+    for (int s = 0; s < ST - 1; ++s) {
         if (s < KC) load_stage(s, s);
         cp_async_commit();
     }
@@ -230,19 +231,19 @@ __global__ void __launch_bounds__(kThreads, (BM == 64 && !(FOLD && SN == 2)) ? 2
 #pragma unroll
     for (int i = 0; i < LW; ++i) w_idx[i] = (l_word + i) % TW;
 
-    int stg_r = 0, stg_w = (kStages - 1) % kStages;
+    int stg_r = 0, stg_w = (ST - 1) % ST;
 #pragma unroll 1
     for (int kc = 0; kc < KC; ++kc) {
-        cp_async_wait<kStages - 2>();
+        cp_async_wait<ST - 2>();
         __syncthreads();
         {
-            const int nk = kc + kStages - 1;
+            const int nk = kc + ST - 1;
             if (nk < KC) load_stage(stg_w, nk);
             cp_async_commit();
         }
         const int cur_s = stg_r;
-        stg_r = (stg_r == kStages - 1) ? 0 : (stg_r + 1);
-        stg_w = (stg_w == kStages - 1) ? 0 : (stg_w + 1);
+        stg_r = (stg_r == ST - 1) ? 0 : (stg_r + 1);
+        stg_w = (stg_w == ST - 1) ? 0 : (stg_w + 1);
         if (!active) continue;
         const half* sa = stage_a(cur_s);
         const uint32_t* sb = stage_b(cur_s);
@@ -299,36 +300,14 @@ __global__ void __launch_bounds__(kThreads, (BM == 64 && !(FOLD && SN == 2)) ? 2
     cp_async_wait<0>();
 
     // Epilogue, one strip at a time: the fp32 sums of the BM x 128 strip through shared memory, then per row (one warp, 4 columns a
-    // lane): H_128, * 1/sqrt 128, * svh, + bias.
+    // lane): H_128, * 1/sqrt 128, * svh, + bias. BM = 128 stages 64 rows at a time (two halves; a row's epilogue is independent, so
+    // the bits are unchanged) to keep the staging at 64 * 132 * 4 B and the block at 49,152 B for two CTAs an SM.
     constexpr int LDS = 128 + 4;
+    constexpr int kEpiRows = 64;
     float* stg = reinterpret_cast<float*>(smem);
     const int rows = min(BM, M - m0);
 #pragma unroll 1
     for (int s = 0; s < my_strips; ++s) {
-        __syncthreads();
-        if ((warp * SN) / 8 == s) {
-#pragma unroll
-            for (int p = 0; p < MT; ++p)
-#pragma unroll
-                for (int j = 0; j < SN; ++j)
-#pragma unroll
-                    for (int h = 0; h < 2; ++h) {
-                        const int col = ((warp * SN + j) % 8) * 16 + h * 8 + 2 * t4;
-                        const int r = p * 16 + g8;
-                        float v[4];
-                        if constexpr (FOLD) {
-#pragma unroll
-                            for (int c = 0; c < 4; ++c) v[c] = tot[p][j][h][c];
-                        } else {
-#pragma unroll
-                            for (int c = 0; c < 4; ++c) v[c] = acc[p][j][h][c];
-                        }
-                        *reinterpret_cast<float2*>(stg + r * LDS + col) = make_float2(v[0], v[1]);
-                        *reinterpret_cast<float2*>(stg + (r + 8) * LDS + col) = make_float2(v[2], v[3]);
-                    }
-        }
-        __syncthreads();
-
         const int n = (s0 + s) * 128 + 4 * lane;
         float sv[4], bv[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
@@ -336,42 +315,78 @@ __global__ void __launch_bounds__(kThreads, (BM == 64 && !(FOLD && SN == 2)) ? 2
             sv[j] = load_scale(g.svh, g.scale_f32, n + j);
             if (g.bias) bv[j] = load_scale(g.bias, g.scale_f32, n + j);
         }
-        for (int r = warp; r < rows; r += kThreads / 32) {
-            const float4 u = *reinterpret_cast<const float4*>(stg + r * LDS + 4 * lane);
-            float v[4] = {u.x, u.y, u.z, u.w};
-            fwht128(v, lane);
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                float x = (v[j] * HAD_SCALE) * sv[j];
-                if (g.bias) x = x + bv[j];
-                v[j] = x;
+        for (int rb = 0; rb < BM; rb += kEpiRows) {
+            __syncthreads();
+            const int chunk = min(kEpiRows, rows - rb);
+            if (chunk > 0 && (warp * SN) / 8 == s) {
+#pragma unroll
+                for (int p = 0; p < MT; ++p) {
+                    if (p * 16 < rb || p * 16 >= rb + kEpiRows) continue;
+#pragma unroll
+                    for (int j = 0; j < SN; ++j)
+#pragma unroll
+                        for (int h = 0; h < 2; ++h) {
+                            const int col = ((warp * SN + j) % 8) * 16 + h * 8 + 2 * t4;
+                            const int r = p * 16 + g8 - rb;
+                            float v[4];
+                            if constexpr (FOLD) {
+#pragma unroll
+                                for (int c = 0; c < 4; ++c) v[c] = tot[p][j][h][c];
+                            } else {
+#pragma unroll
+                                for (int c = 0; c < 4; ++c) v[c] = acc[p][j][h][c];
+                            }
+                            *reinterpret_cast<float2*>(stg + r * LDS + col) = make_float2(v[0], v[1]);
+                            *reinterpret_cast<float2*>(stg + (r + 8) * LDS + col) = make_float2(v[2], v[3]);
+                        }
+                }
             }
-            store4(g.y, g.y_dtype, (size_t)(m0 + r) * g.ldy + n, v);
+            __syncthreads();
+            for (int r = warp; r < chunk; r += kThreads / 32) {
+                const float4 u = *reinterpret_cast<const float4*>(stg + r * LDS + 4 * lane);
+                float v[4] = {u.x, u.y, u.z, u.w};
+                fwht128(v, lane);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float x = (v[j] * HAD_SCALE) * sv[j];
+                    if (g.bias) x = x + bv[j];
+                    v[j] = x;
+                }
+                store4(g.y, g.y_dtype, (size_t)(m0 + rb + r) * g.ldy + n, v);
+            }
         }
     }
 }
 
-template <int K2, int BM, int SN>
+template <int K2, int BM, int SN, int ST>
 constexpr size_t smem_bytes() {
     constexpr size_t stage = (size_t)BM * kBK * 2 + (size_t)(kBK / 16) * 8 * SN * tile_words<K2>() * 4;
-    constexpr size_t pipe = kStages * stage;
-    constexpr size_t epi = (size_t)BM * (128 + 4) * 4;
+    constexpr size_t pipe = (size_t)ST * stage;
+    constexpr int epi_rows = BM < 64 ? BM : 64;
+    constexpr size_t epi = (size_t)epi_rows * (128 + 4) * 4;
     return pipe > epi ? pipe : epi;
 }
 
+// BM = 128, SN = 1, chain (W8-2): two stages keep a block at 49,152 B for K2 = 16 (2 * (16,384 + 8 * 1 * 64 * 4 * 4 / 4)), so two
+// blocks share an SM's 100 KiB (2 * (49,152 + 1 KiB reserved) = 100,352 <= 101,376) at __launch_bounds__(256, 2): 16 warps/SM. The
+// fold128 K order keeps its 3-stage pipe (its extra 64 accumulator floats would spill under the 128-register cap).
 template <int K2, int CB, int BM, int SN, bool FOLD>
 int launch_gemm(const GemmArgs& g, cudaStream_t st) {
-    constexpr size_t sm = smem_bytes<K2, BM, SN>();
+    constexpr int ST = (BM == 128 && SN == 1 && !FOLD) ? 2 : kStages;
+    constexpr size_t sm = smem_bytes<K2, BM, SN, ST>();
     static_assert(sm <= 101376, "a block's shared memory must fit the 99 KB an SM gives one");
+    static_assert(ST != 2 || 2 * (sm + 1024) <= 101376, "two blocks' shared memory must fit an SM at 2 CTAs/SM");
+    static_assert(ST != 2 || sm <= 49152, "BM=128 SN=1 ST=2 must stay within 48 KiB per block");
     static bool attr = false;  // idempotent; a race between host threads sets the same value twice
     if (!attr) {
-        const cudaError_t e = cudaFuncSetAttribute(gemm_kernel<K2, CB, BM, SN, FOLD>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm);
+        const cudaError_t e = cudaFuncSetAttribute(gemm_kernel<K2, CB, BM, SN, FOLD, ST>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm);
         if (e != cudaSuccess) return (int)e;
         attr = true;
     }
     const int strips = g.N / 128;
     const unsigned blocks = (unsigned)(((g.M + BM - 1) / BM) * ((strips + SN - 1) / SN));
-    gemm_kernel<K2, CB, BM, SN, FOLD><<<blocks, kThreads, sm, st>>>(g);
+    gemm_kernel<K2, CB, BM, SN, FOLD, ST><<<blocks, kThreads, sm, st>>>(g);
     return GB_CHECK_LAUNCH();
 }
 
@@ -393,11 +408,16 @@ int pick_tile(int m, int k, int n, int fold, int force, int& bm, int& sn, int k2
         sn = 1;
         return 0;
     }
-    // Ling's direct chain at prefill scale: 128 rows by two strips shares each decoded A tile across 256
-    // columns, for the big layers only (2-5 % over 64 x 1 there). Measured on GB10 (Ling-3.1 cold 4K):
-    // 920 tok/s versus 882 at 128 x 1 and 862 on fold128; the narrow and short-K layers lose to 64 x 1.
-    // kda o (4096 x 4096, k2 = 10) also wins at 128 x 2 (3.675 ms vs 3.944 at 64 x 2 in bench_ling_direct_tiles),
-    // while kda f/g (k2 = 7) still prefers 64 x 2 — so wide k2 layers get 128 x 2 from 16 Mi.
+    // sm_121 (GB10): the chain's 128 x 1 tile at two stages fits two CTAs/SM (49,152 B a block, 16 warps/SM at 4 warps a scheduler,
+    // 64 accumulator floats under the 128-register cap); measured on Hy4.1 8K prefill (w21_prefill8k.sqlite) 128 x 1 is 2x faster
+    // on o_proj (5.32 vs 11.32 ms) and 1.6x faster on linear_gate (7.51 vs 12.01 ms) than 128 x 2 (1 CTA/SM, 230 regs, 98 KiB).
+    if (gbx_cuda::compute_capability() == 1201 && m >= 128) {
+        bm = 128;
+        sn = 1;
+        return 0;
+    }
+    // Direct chain at prefill scale (non-sm_121): 128 rows by two strips (ST = 3) shares each decoded A tile across 256
+    // columns, for the big layers only (2-5 % over 64 x 1 there).
     if (m >= 1024 && ((long long)k * n >= (32LL << 20) || (k2 >= 9 && (long long)k * n >= (16LL << 20)))) {
         bm = 128;
         sn = 2;

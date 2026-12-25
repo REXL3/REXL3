@@ -375,6 +375,23 @@ pub fn family(id: &str) -> Option<Capabilities> {
             ],
             no_capture(),
         ),
+        // whole widths in every quantized role (`hy_v4_flash::weights` enforces whole-width trellises); the Engram tables and norms stay stored
+        "hy_v4_flash" => base(
+            "hy_v4_flash",
+            vec![
+                ("attention", RoleMenu::quantized(w())),
+                ("mlp", RoleMenu::quantized(w())),
+                ("expert", RoleMenu::quantized(w())),
+                ("shared_expert", RoleMenu::quantized(w())),
+                ("head", RoleMenu::quantized(w())),
+                ("mtp", RoleMenu::quantized(w())),
+                ("router", RoleMenu::stored()),
+                ("embed", RoleMenu::stored()),
+                ("norm", RoleMenu::stored()),
+                ("vision", RoleMenu::quantized(w())),
+            ],
+            no_capture(),
+        ),
         // any stored width, the half widths included (`bailing_moe_v3::bind` `unsupported` checks scales and bias only; the `k2` decode
         // path); the head whole widths, because the drafter's head is assembled at whole bits (`model.rs`, `from_dims`)
         "bailing_moe_v3" => {

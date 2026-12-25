@@ -924,7 +924,8 @@ impl Exl3Weights {
 
     /// Upload a loaded checkpoint group. Scales and bias become fp16 (they are fp16-exact in the checkpoint except
     /// a bf16 bias, which is rounded). Half-integer widths (1.5, 2.5, 3.5 bits) are stored as their k2 width and
-    /// run the k2 kernels (`forward_k2` / `prefill_pinned_parts`).
+    /// run the k2 kernels (`forward_k2` / `prefill_pinned_parts`). When a thread-local arena is installed (model
+    /// load), the four buffers are carved from it instead of separate `cudaMalloc`s.
     pub fn from_loaded(g: &LoadedGroup) -> Result<Self, CudaError> {
         let k2 = Self::k2_of(&g.group)?;
         let (k, n) = (g.group.k, g.group.n);
@@ -942,12 +943,31 @@ impl Exl3Weights {
             let _t = gb_exl3::loadstats::timer(gb_exl3::loadstats::Stage::Convert, (g.suh.len() + g.svh.len()) as u64 * 8);
             (f16_bits(&g.suh), f16_bits(&g.svh), g.bias.as_deref().map(f16_bits))
         };
+        // helper: carve from the current arena when one is installed, else a standalone block
+        let alloc = |v: &[u16]| -> Result<DevBuf, CudaError> {
+            if let Some(arena) = crate::arena::current() {
+                let mut b = arena.alloc(v.len().max(1) * 2)?;
+                b.upload(v)?;
+                Ok(b)
+            } else {
+                DevBuf::from_slice(v)
+            }
+        };
+        let alloc_i16 = |v: &[i16]| -> Result<DevBuf, CudaError> {
+            if let Some(arena) = crate::arena::current() {
+                let mut b = arena.alloc(v.len().max(1) * 2)?;
+                b.upload(v)?;
+                Ok(b)
+            } else {
+                DevBuf::from_slice(v)
+            }
+        };
         Ok(Self {
-            trellis: DevBuf::from_slice(&g.trellis)?,
-            suh: DevBuf::from_slice(&suh)?,
-            svh: DevBuf::from_slice(&svh)?,
+            trellis: alloc_i16(&g.trellis)?,
+            suh: alloc(&suh)?,
+            svh: alloc(&svh)?,
             bias: match &bias {
-                Some(b) => Some(DevBuf::from_slice(b)?),
+                Some(b) => Some(alloc(b)?),
                 None => None,
             },
             k,

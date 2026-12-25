@@ -48,6 +48,11 @@ pub enum Mixer {
     Kda,
     /// Multi-head latent attention without RoPE, scored through the DeepSeek sparse-attention indexer (GLM-5.3 attention layers).
     MlaDsa { indexer: IndexerMode },
+    /// Gated multi-head latent attention with a rotary key part and a sink logit, over every earlier token up to a key budget and
+    /// then over the token groups a compressed indexer selects (Hy4 flash sparse layers).
+    MlaGatedSparse { indexer: IndexerMode },
+    /// The same gated latent attention over the last `window` tokens only (Hy4 flash sliding layers).
+    MlaGatedSliding { window: usize },
 }
 
 /// Whether a sparse-attention layer scores its own selection (and so caches indexer planes) or reuses the nearest preceding
@@ -68,6 +73,9 @@ pub enum Ffn {
     LatentMoeRelu2,
     /// Routed experts plus shared experts behind a router.
     Moe,
+    /// Hy4 flash latent MoE: routed SwiGLU experts run at a latent width between a down- and an up-projection, beside a
+    /// full-width shared expert.
+    LatentMoeSilu,
 }
 
 /// How the layer's output joins the residual stream.
@@ -76,6 +84,11 @@ pub enum Residual {
     Plain,
     /// Manifold-constrained hyper-connections: `streams` residual streams mixed by a Sinkhorn-normalised matrix.
     Mhc {
+        streams: usize,
+    },
+    /// Hyper-connections with no stream-to-stream mixing: `streams` residual streams, each keeping itself, read through learned
+    /// per-stream weights and written through learned per-stream gains (Hy4 flash).
+    Ihc {
         streams: usize,
     },
 }
@@ -195,6 +208,12 @@ pub const BUILT_COMPONENTS: &[&str] = &[
     "inkling2_routed_moe",
     "inkling2_dspark_drafter",
     "vision_inkling2",
+    // HY4-Flash / Hy4.1-flash (`families::hy_v4_flash`): IHC streams, gated MLA (SWA + Q4 sparse),
+    // latent MoE, Engram NVMe sidecar, and DFly2.0 / DFly2.1 speculative drafter.
+    "hy_v4_flash_ihc",
+    "hy_v4_flash_gated_mla",
+    "hy_v4_flash_latent_moe",
+    "hy_v4_flash_dfly2",
 ];
 
 /// Components of `required` that are not built, in the order given.
@@ -905,6 +924,7 @@ mod tests {
                 "bailing_moe_v3",
                 "inkling2_loop",
                 "qwen4_moe",
+                "hy_v4_flash",
                 "toy"
             ]
         );
@@ -1071,7 +1091,8 @@ mod tests {
                 ("deepseek_v41", true),
                 ("bailing_moe_v3", true),
                 ("inkling2_loop", true),
-                ("qwen4_moe", true)
+                ("qwen4_moe", true),
+                ("hy_v4_flash", true)
             ],
             "a family says true only when its snapshot and restore are proven cached == uncached (a new family starts at false; Flash-Next's bitwise GPU gate remains separate)"
         );
@@ -1250,7 +1271,8 @@ mod tests {
                 "deepseek_v41",
                 "bailing_moe_v3",
                 "inkling2_loop",
-                "qwen4_moe"
+                "qwen4_moe",
+                "hy_v4_flash"
             ]
         );
     }

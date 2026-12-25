@@ -423,6 +423,8 @@ pub struct MockBackend {
     records: std::collections::BTreeMap<usize, Option<crate::score::RowRecords>>,
     /// Serve the readout but not last-row scoring.
     readout_only: bool,
+    /// The fewest tokens a restore leaves to prefill (`Backend::prefix_min_tail`): one, unless `with_prefix_min_tail` says otherwise.
+    prefix_min_tail: usize,
     /// Answer a readout the two-node way: full rows in ONE backend-wide vector (`Backend::take_score_rows`, kept because the
     /// trait's getter has no slot argument), and `release` drops them when the slot's readout was never taken. A readout whose
     /// records are taken after the slot is released loses its rows, so this pins the engine's completion order.
@@ -488,6 +490,7 @@ impl MockBackend {
             compact_rows: false,
             records: Default::default(),
             readout_only: false,
+            prefix_min_tail: 1,
             full_rows: false,
             last_step_full: Vec::new(),
             last_step_slots: Vec::new(),
@@ -929,6 +932,12 @@ impl MockBackend {
         self.slice = Some(n.max(1));
         self
     }
+    /// A restore leaves at least `n` tokens of the prompt to prefill (`Backend::prefix_min_tail`), as a family whose warm tail must take
+    /// the arithmetic of a cold prefill does.
+    pub fn with_prefix_min_tail(mut self, n: usize) -> Self {
+        self.prefix_min_tail = n;
+        self
+    }
     /// Refuse the engine's prefill row limit (`set_prefill_row_limit` returns false), as a backend that cannot slice row-invariantly.
     pub fn without_row_limit(mut self) -> Self {
         self.no_row_limit = true;
@@ -1143,6 +1152,9 @@ impl Backend for MockBackend {
         let c = self.cache.as_ref()?;
         // the GLM shape has one arithmetic for every length: no path rule, every prompt may be cached
         (total > MOCK_GEMV_MAX || c.fault == PrefixFault::PathIgnored || self.glm.is_some()).then_some(1)
+    }
+    fn prefix_min_tail(&self) -> usize {
+        self.prefix_min_tail
     }
     fn prefix_free_snapshots(&self) -> usize {
         self.cache.as_ref().map_or(0, |c| c.snaps.iter().filter(|s| s.is_none()).count())

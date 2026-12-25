@@ -529,32 +529,26 @@ __global__ void __launch_bounds__(32) combine_kernel(const float* __restrict__ y
 // The f32-weight combine (the Qwen grouped path's variant): out = the slots' y in slot order, acc = fmaf(w_k, y_k, acc)
 // from 0, with `wts` f32 [rows * topk] as the router wrote them (no f32 -> fp16 rounding), and the shared expert's output
 // last. Everything else is the fp16 combine's: the same slot order, the same fmaf chain, the same plain adds of the shared
-// slot, the same one fp32 store. Only the weight load differs (float instead of half).
-__global__ void __launch_bounds__(32) combine_f32_kernel(const float* __restrict__ y, const int* __restrict__ pick,
+// slot, the same one fp32 store. Only the weight load differs (float instead of half). Four warps a block: one warp a
+// (row, 128 columns), the topk loop streams one float4 at a time so the accumulator needs 4 registers instead of a
+// 64-register preload of every slot.
+__global__ void __launch_bounds__(128) combine_f32_kernel(const float* __restrict__ y, const int* __restrict__ pick,
                                                          const float* __restrict__ wts, const float* __restrict__ shared,
-                                                         float* __restrict__ out, int D, int E, int topk) {
-    const int r = blockIdx.x, lane = threadIdx.x;
+                                                         float* __restrict__ out, int rows, int D, int E, int topk) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int r = blockIdx.x * 4 + warp;
+    if (r >= rows) return;
     const int n = blockIdx.y * 128 + 4 * lane;
-    float4 u[kMaxTopK];
-    bool ok[kMaxTopK];
-#pragma unroll
-    for (int k = 0; k < kMaxTopK; ++k) {
-        ok[k] = false;
-        if (k < topk) {
-            const int e = pick[(size_t)r * topk + k];
-            ok[k] = e >= 0 && e < E;
-            if (ok[k]) u[k] = *reinterpret_cast<const float4*>(y + ((size_t)r * topk + k) * D + n);
-        }
-    }
     float acc[4] = {0.f, 0.f, 0.f, 0.f};
-#pragma unroll
-    for (int q = 0; q < kMaxTopK; ++q) {
-        if (q < topk && ok[q]) {
+    for (int q = 0; q < topk; ++q) {
+        const int e = pick[(size_t)r * topk + q];
+        if (e >= 0 && e < E) {
             const float w = wts[(size_t)r * topk + q];
-            acc[0] = fmaf(w, u[q].x, acc[0]);
-            acc[1] = fmaf(w, u[q].y, acc[1]);
-            acc[2] = fmaf(w, u[q].z, acc[2]);
-            acc[3] = fmaf(w, u[q].w, acc[3]);
+            const float4 u = *reinterpret_cast<const float4*>(y + ((size_t)r * topk + q) * D + n);
+            acc[0] = fmaf(w, u.x, acc[0]);
+            acc[1] = fmaf(w, u.y, acc[1]);
+            acc[2] = fmaf(w, u.z, acc[2]);
+            acc[3] = fmaf(w, u.w, acc[3]);
         }
     }
     if (shared) {
@@ -924,9 +918,9 @@ GB_EXPORT int gb_moe_pf_combine(const void* y, const void* pick, const void* wts
 GB_EXPORT int gb_moe_pf_combine_f32(const void* y, const void* pick, const void* wts, const void* shared, void* out, int rows, int topk, int D,
                                     int E, void* stream) {
     if (rows < 1 || topk < 1 || topk > kMaxTopK || D <= 0 || D % 128 || E < 1 || !y || !pick || !wts || !out) return (int)cudaErrorInvalidValue;
-    const dim3 grid((unsigned)rows, (unsigned)(D / 128));
-    combine_f32_kernel<<<grid, 32, 0, gb_stream(stream)>>>(static_cast<const float*>(y), static_cast<const int*>(pick), static_cast<const float*>(wts),
-                                                            static_cast<const float*>(shared), static_cast<float*>(out), D, E, topk);
+    const dim3 grid((unsigned)((rows + 3) / 4), (unsigned)(D / 128));
+    combine_f32_kernel<<<grid, 128, 0, gb_stream(stream)>>>(static_cast<const float*>(y), static_cast<const int*>(pick), static_cast<const float*>(wts),
+                                                            static_cast<const float*>(shared), static_cast<float*>(out), rows, D, E, topk);
     return GB_CHECK_LAUNCH();
 }
 

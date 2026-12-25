@@ -679,6 +679,50 @@ fn a_batch_of_one_layer_is_the_single_layer_chain_bit_for_bit() {
     }
 }
 
+/// The `sk == 1` batch regression: `forward_batch` writes every layer's fp32 partials to `zp[i]` even when `sk == 1`, so each
+/// layer's workspace must reserve `xf + sk * m * n * 4` bytes. Without the Z reservation `zp[0]` aliases `xhp[1]` and layer 0's
+/// partials overwrite layer 1's rotated input. Two Hy4.1 shared-expert gate/up layers (`K = 3072, N = 9216`, 8 bits, `sk == 1`
+/// on every device) must match two single-layer `forward` calls bit for bit, grouped and per-layer.
+#[test]
+fn sk_one_batch_reserves_partials_before_the_next_layers_input() {
+    gpu!();
+    use gb_cuda::exl3_split::{batch_workspace_bytes, forward_batch};
+    let st = Stream::new().unwrap();
+    let (k, n, m, bits) = (3072usize, 9216usize, 7usize, 8usize);
+    let layers: Vec<Exl3Weights> = (0..2).map(|i| synth(k, n, bits, Codebook::Mul1, i == 1, 8100 + i as u64)).collect();
+    for (i, w) in layers.iter().enumerate() {
+        assert_eq!(w.plan().unwrap().0, 1, "layer {i} ({}x{}) must plan sk == 1", w.k, w.n);
+    }
+    let refs: Vec<&Exl3Weights> = layers.iter().collect();
+    let mut r = Rng(90_003);
+    let xv = input(&mut r, m, k);
+    let x = DevBuf::from_slice(&xv).unwrap();
+    let mut want: Vec<Vec<u8>> = Vec::new();
+    for w in &layers {
+        let mut ws = DevBuf::zeroed(w.workspace_bytes(m).max(16)).unwrap();
+        let mut y = DevBuf::zeroed((m * w.n * 2).max(16)).unwrap();
+        w.forward(&x, &mut y, m, Dtype::F16, Dtype::F16, &mut ws, &st).unwrap();
+        st.sync().unwrap();
+        want.push(y.to_vec::<u8>().unwrap());
+    }
+    let xr: Vec<&DevBuf> = vec![&x, &x];
+    let ws = DevBuf::zeroed(batch_workspace_bytes(&refs, m).max(16)).unwrap();
+    for grouped in [true, false] {
+        let mut ys: Vec<DevBuf> = layers.iter().map(|w| DevBuf::zeroed((m * w.n * 2).max(16)).unwrap()).collect();
+        let mut yrefs: Vec<&mut DevBuf> = ys.iter_mut().collect();
+        forward_batch(&refs, &xr, &mut yrefs, m, Dtype::F16, Dtype::F16, grouped, &ws, &st).unwrap();
+        st.sync().unwrap();
+        for i in 0..2 {
+            let got = ys[i].to_vec::<u8>().unwrap();
+            assert_eq!(
+                got, want[i],
+                "layer {i} ({}x{}) at m={m}, grouped={grouped}: differs from the single-layer forward",
+                layers[i].k, layers[i].n
+            );
+        }
+    }
+}
+
 /// The cost of a decode step's attention projections (48 visits x five layers) one layer at a time against the batch, as a
 /// captured graph (the engine's decode is graph-replayed, so launch latency is the graph node's), event-timed over ABBA arms:
 /// the median of the paired ratios.     cargo test --release -p gb-cuda --test exl3_split bench_projection_batch -- --ignored --nocapture

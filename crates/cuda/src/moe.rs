@@ -89,6 +89,14 @@ mod ffi {
             k: i32,
             stream: *mut c_void,
         ) -> i32;
+        /// Hy4 decode fast router logits: F16 x, K = 3072, E = 512, rows <= 8 (row-invariant vectorized kernel).
+        pub fn gb_hy4_router_logits_fast(
+            x: *const c_void,
+            gate: *const c_void,
+            logits: *mut c_void,
+            rows: i32,
+            stream: *mut c_void,
+        ) -> i32;
         pub fn gb_moe_default_plan(k: i32, n: i32, bits: i32, mats: i32, out: *mut i32) -> i32;
         pub fn gb_moe_swiglu_limit(g: *const c_void, u: *const c_void, a: *mut c_void, n: i64, limit: f32, stream: *mut c_void) -> i32;
         pub fn gb_moe_swiglu_clamped(g: *const c_void, u: *const c_void, a: *mut c_void, n: i64, limit: f32, stream: *mut c_void) -> i32;
@@ -171,6 +179,61 @@ mod ffi {
             topk: i32,
             d: i32,
             sk: i32,
+            e: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        /// Fused Hy4 decode gate/up (no Z partials): xd [P, N] fp16 = fwht128(gate/up) * silu clamps * suh_d, in the GEMV CTA.
+        pub fn gb_moe_gateup_fused(
+            x0: *const c_void,
+            x1: *const c_void,
+            tp0: *const c_void,
+            tp1: *const c_void,
+            uids: *const c_void,
+            ucount: *const c_void,
+            mcount: *const c_void,
+            members: *const c_void,
+            svh_g: *const c_void,
+            svh_u: *const c_void,
+            suh_d: *const c_void,
+            xd: *mut c_void,
+            k: i32,
+            n: i32,
+            p: i32,
+            bits: i32,
+            codebook: i32,
+            umax: i32,
+            act: i32,
+            limit: f32,
+            stream: *mut c_void,
+        ) -> i32;
+        /// Fused Hy4 decode down (no Z partials): y_pairs [P, N] fp32 = fwht128(split sum) * HAD_SCALE * svh_d[e].
+        pub fn gb_moe_down_fused(
+            x: *const c_void,
+            tp: *const c_void,
+            uids: *const c_void,
+            ucount: *const c_void,
+            mcount: *const c_void,
+            members: *const c_void,
+            svh_d: *const c_void,
+            y_pairs: *mut c_void,
+            k: i32,
+            n: i32,
+            p: i32,
+            bits: i32,
+            codebook: i32,
+            umax: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        /// Full-machine slot combine: out [rows, D] fp32 = fmaf chain over the slots in slot order of w * y_pairs, + shared last.
+        pub fn gb_moe_combine_rows(
+            pick: *const c_void,
+            wts: *const c_void,
+            y_pairs: *const c_void,
+            shared: *const c_void,
+            out: *mut c_void,
+            rows: i32,
+            topk: i32,
+            d: i32,
             e: i32,
             stream: *mut c_void,
         ) -> i32;
@@ -426,6 +489,21 @@ impl MoeRouter {
         }
     }
 
+    /// Hy4 decode fast router logits: fp16 `x` [rows, 3072] with the fp16 gate [512, 3072], 1..=8 rows. Row-invariant
+    /// vectorized 2-warp K-split kernel (`gb_hy4_router_logits_fast`): the same bits at m = 1 and m = 8.
+    pub fn logits_hy4_decode(&self, x: &DevBuf, rows: usize, logits: &mut DevBuf, st: &Stream) -> Result<(), CudaError> {
+        if rows == 0
+            || rows > 8
+            || self.hidden != 3072
+            || self.experts != 512
+            || x.bytes() < rows * 3072 * 2
+            || logits.bytes() < rows * 512 * 2
+        {
+            return Err(INVALID);
+        }
+        unsafe { check(ffi::gb_hy4_router_logits_fast(x.ptr(), self.gate.ptr(), logits.ptr(), rows as i32, st.raw())) }
+    }
+
     /// [`MoeRouter::logits`] with the blocking spelled out (rows a warp 1/2/4, warps a block 2/4/8, loads in flight 1/4/8): the same bits
     /// for every shape (tested), only the speed differs.
     #[allow(clippy::too_many_arguments)]
@@ -627,6 +705,12 @@ pub fn default_plan(k: usize, n: usize, bits: usize, mats: usize) -> Result<(usi
     Ok((out[0] as usize, out[1] as usize))
 }
 
+/// Whether the fused Hy4 decode chain serves this layer and plan: a SHAPE-ONLY guard (hidden == inter == 1536 and the
+/// (2, 4) plan for both projections). It never looks at the row count: every window 1..=128 takes the same kernels.
+fn fused_hy4_decode_shape(d: &MoeDims, plans: ((usize, usize), (usize, usize))) -> bool {
+    d.hidden == 1536 && d.inter == 1536 && plans.0 == (2, 4) && plans.1 == (2, 4)
+}
+
 /// One band of [`MoeExperts`]: the experts that share a (bits_gu, bits_d, codebook) triple. Every buffer is LOCAL to the band:
 /// membership lists, the local index of a global expert (or -1), the band's pointer tables and its stacked fp16 scales. When the
 /// layer is uniform there is one band whose buffers are sub-views of the `MoeExperts` fields below (no second allocation).
@@ -715,6 +799,9 @@ pub struct MoeExperts {
     pub(crate) bits_u: usize,
     /// Run gate and up as two one-matrix launches even at equal widths (a test hook of `crate::moe_subbanks`).
     pub(crate) split_gu: bool,
+    /// Take the fused Hy4 decode chain (gateup_fused + down_fused + combine_rows) when the shape and plans allow it: a
+    /// shape-only switch (never a function of the row count); tests clear it to compare with the unfused path bit for bit.
+    pub fused_decode: bool,
     /// The width bands of this layer (always at least one; one when uniform). `run_prefill` runs each band with the band's own
     /// tables, stacks and bits; the `run` family (decode) is single-band only and refuses a mixed layer.
     pub(crate) bands: Vec<MoeBand>,
@@ -750,6 +837,15 @@ pub struct ExpertRegion {
     pub bits_gu: usize,
     pub bits_d: usize,
     pub codebook: Codebook,
+}
+
+/// Allocate a `DevBuf` carve out of `arena` and upload `v` into it (one upload, no per-tensor `cudaMalloc`, so no
+/// 2 MiB page-rounding waste). Generic over the element type so trellises (u16), pointer tables (u64) and index
+/// tables (i32) all share the same path.
+fn arena_alloc_slice<T: Copy>(arena: &crate::arena::Arena, v: &[T]) -> Result<DevBuf, CudaError> {
+    let mut b = arena.alloc(std::mem::size_of_val(v).max(1))?;
+    b.upload(v)?;
+    Ok(b)
 }
 
 impl MoeExperts {
@@ -790,6 +886,15 @@ impl MoeExperts {
             Some(BandKey { bits_gu: bg, bits_d: bd, codebook: gg.group.codebook })
         };
         let members = band_partition(e, key_of)?;
+        let total_trellis_bytes: usize = (0..e)
+            .map(|g| {
+                (gate[g].trellis.len() * 2).div_ceil(256) * 256
+                    + (up[g].trellis.len() * 2).div_ceil(256) * 256
+                    + (down[g].trellis.len() * 2).div_ceil(256) * 256
+            })
+            .sum::<usize>()
+            + (16 << 20);
+        let arena = crate::arena::Arena::new(total_trellis_bytes);
         let mut keep = Vec::with_capacity(3 * e);
         let stack_of = |gs: &[usize], proj: usize, suh: bool| -> Result<DevBuf, CudaError> {
             let mut v = Vec::new();
@@ -801,7 +906,7 @@ impl MoeExperts {
                 };
                 v.extend(f16s(if suh { &src.suh } else { &src.svh }));
             }
-            DevBuf::from_slice(&v)
+            arena_alloc_slice(arena.as_ref(), &v)
         };
         if members.len() == 1 {
             // uniform: exactly the previous single-band behaviour
@@ -824,13 +929,16 @@ impl MoeExperts {
             let mut down_ptrs = Vec::with_capacity(e);
             for &g in gs {
                 for (ptrs, grp) in [(&mut gate_ptrs, &gate[g]), (&mut up_ptrs, &up[g]), (&mut down_ptrs, &down[g])] {
-                    let b = DevBuf::from_slice(&grp.trellis)?;
+                    let b = arena_alloc_slice(arena.as_ref(), &grp.trellis)?;
                     ptrs.push(b.ptr() as u64);
                     keep.push(b);
                 }
             }
-            let (gate_ptrs, up_ptrs, down_ptrs) =
-                (DevBuf::from_slice(&gate_ptrs)?, DevBuf::from_slice(&up_ptrs)?, DevBuf::from_slice(&down_ptrs)?);
+            let (gate_ptrs, up_ptrs, down_ptrs) = (
+                arena_alloc_slice(arena.as_ref(), &gate_ptrs)?,
+                arena_alloc_slice(arena.as_ref(), &up_ptrs)?,
+                arena_alloc_slice(arena.as_ref(), &down_ptrs)?,
+            );
             let (suh_g, suh_u, svh_g, svh_u, suh_d, svh_d) = (
                 stack_of(gs, 0, true)?,
                 stack_of(gs, 1, true)?,
@@ -841,7 +949,7 @@ impl MoeExperts {
             );
             let expert_bytes =
                 [&gate[gs[0]], &up[gs[0]], &down[gs[0]]].iter().map(|g| g.trellis.len() * 2 + (g.group.k + g.group.n) * 2).sum();
-            let local_of = DevBuf::from_slice(&(0..e).map(|g| g as i32).collect::<Vec<i32>>())?;
+            let local_of = arena_alloc_slice(arena.as_ref(), &(0..e).map(|g| g as i32).collect::<Vec<i32>>())?;
             let band = MoeBand {
                 bits_gu: bg,
                 bits_d: bd,
@@ -882,6 +990,7 @@ impl MoeExperts {
                 own: None,
                 bits_u: bg,
                 split_gu: false,
+                fused_decode: true,
                 bands: vec![band],
             });
         }
@@ -895,7 +1004,7 @@ impl MoeExperts {
             let mut down_ptrs = Vec::with_capacity(eb);
             for &g in gs {
                 for (ptrs, grp) in [(&mut gate_ptrs, &gate[g]), (&mut up_ptrs, &up[g]), (&mut down_ptrs, &down[g])] {
-                    let b = DevBuf::from_slice(&grp.trellis)?;
+                    let b = arena_alloc_slice(arena.as_ref(), &grp.trellis)?;
                     ptrs.push(b.ptr() as u64);
                     keep.push(b);
                 }
@@ -909,9 +1018,9 @@ impl MoeExperts {
             let bg = bits_of(&gate[gs[0]])?;
             let bd = bits_of(&down[gs[0]])?;
             let cb = gate[gs[0]].group.codebook;
-            let gate_ptrs = DevBuf::from_slice(&gate_ptrs)?;
-            let up_ptrs = DevBuf::from_slice(&up_ptrs)?;
-            let down_ptrs = DevBuf::from_slice(&down_ptrs)?;
+            let gate_ptrs = arena_alloc_slice(arena.as_ref(), &gate_ptrs)?;
+            let up_ptrs = arena_alloc_slice(arena.as_ref(), &up_ptrs)?;
+            let down_ptrs = arena_alloc_slice(arena.as_ref(), &down_ptrs)?;
             let suh_g = stack_of(gs, 0, true)?;
             let suh_u = stack_of(gs, 1, true)?;
             let svh_g = stack_of(gs, 0, false)?;
@@ -929,7 +1038,7 @@ impl MoeExperts {
                 plan_gu: default_plan(d, i, bg, 2)?,
                 plan_d: default_plan(i, d, bd, 1)?,
                 members: gs.clone(),
-                local_of: DevBuf::from_slice(&local_of)?,
+                local_of: arena_alloc_slice(arena.as_ref(), &local_of)?,
                 gate_ptrs,
                 up_ptrs,
                 down_ptrs,
@@ -965,6 +1074,7 @@ impl MoeExperts {
             own: None,
             bits_u: b0.bits_gu,
             split_gu: false,
+            fused_decode: true,
             bands,
         })
     }
@@ -1112,6 +1222,7 @@ impl MoeExperts {
                 own: None,
                 bits_u: bg,
                 split_gu: false,
+                fused_decode: true,
                 bands: vec![band],
             });
         }
@@ -1194,6 +1305,7 @@ impl MoeExperts {
             own: None,
             bits_u: b0.bits_gu,
             split_gu: false,
+            fused_decode: true,
             bands,
         })
     }
@@ -1280,6 +1392,7 @@ impl MoeExperts {
             own: None,
             bits_u: lay.bits_gu,
             split_gu: false,
+            fused_decode: true,
             bands: vec![band],
         })
     }
@@ -1391,6 +1504,66 @@ impl MoeExperts {
                 st.raw(),
             ))?;
             mark("rot_in")?;
+            if self.fused_decode && fused_hy4_decode_shape(&d, plans) {
+                // Fused Hy4 decode chain: three zero-Z launches (gate/up GEMV + epilogue in one CTA on shared memory,
+                // down GEMV + per-slot Hadamard/scale in one CTA, full-machine (rows, 48) row combine). Bit-for-bit the
+                // unfused (2, 4) chain; `s.y_pairs` is the intermediate per-slot buffer, `s.z` is never touched.
+                check(ffi::gb_moe_gateup_fused(
+                    s.xg.ptr(),
+                    s.xu.ptr(),
+                    self.gate_ptrs.ptr(),
+                    self.up_ptrs.ptr(),
+                    s.uids.ptr(),
+                    s.ucount.ptr(),
+                    s.mcount.ptr(),
+                    s.members.ptr(),
+                    self.svh_g.ptr(),
+                    self.svh_u.ptr(),
+                    self.suh_d.ptr(),
+                    s.xd.ptr(),
+                    d.hidden as i32,
+                    d.inter as i32,
+                    p as i32,
+                    self.bits_gu as i32,
+                    codebook_code(self.codebook),
+                    umax as i32,
+                    0,
+                    d.limit,
+                    st.raw(),
+                ))?;
+                mark("gemv_gate_up")?;
+                check(ffi::gb_moe_down_fused(
+                    s.xd.ptr(),
+                    self.down_ptrs.ptr(),
+                    s.uids.ptr(),
+                    s.ucount.ptr(),
+                    s.mcount.ptr(),
+                    s.members.ptr(),
+                    self.svh_d.ptr(),
+                    s.y_pairs.ptr(),
+                    d.inter as i32,
+                    d.hidden as i32,
+                    p as i32,
+                    self.bits_d as i32,
+                    codebook_code(self.codebook),
+                    umax as i32,
+                    st.raw(),
+                ))?;
+                mark("gemv_down")?;
+                check(ffi::gb_moe_combine_rows(
+                    s.pick.ptr(),
+                    s.wts.ptr(),
+                    s.y_pairs.ptr(),
+                    shared.map_or(core::ptr::null(), |b| b.ptr() as *const _),
+                    out.ptr(),
+                    rows as i32,
+                    d.topk as i32,
+                    d.hidden as i32,
+                    d.experts as i32,
+                    st.raw(),
+                ))?;
+                return mark("down_combine");
+            }
             check(ffi::gb_moe_gemv(
                 s.xg.ptr(),
                 s.xu.ptr(),

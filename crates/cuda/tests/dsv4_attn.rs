@@ -2043,9 +2043,9 @@ fn gpu_real_dims_compressor_stage_trace() {
     cmp("index_kt vs host plane keys", &got_kt[..groups * cfg.index_dim], &hp.index_k[..groups * cfg.index_dim]);
 }
 
-/// The two bf16 GEMM kernels must agree: `bf16_linear_k` is the trivially correct fallback;
-/// `bf16_mma_k` (m > 8, k%64==0, n%32==0) is the fast path every real compressor wkv/wgate and
-/// indexer wk/weights_proj call takes. Same weights, same x, rows 0..7 shared.
+/// The two bf16 GEMM kernels must agree: the small-m path (`bf16_gemv_vec_k` for m <= 8 and k % 8 == 0, wave 5; `bf16_linear_k` for
+/// larger shapes) is the trivially correct reference; `bf16_mma_k` (m > 8, k%64==0, n%32==0) is the fast path
+/// every real compressor wkv/wgate and indexer wk/weights_proj call takes. Same weights, same x, rows 0..7 shared.
 #[test]
 fn gpu_bf16_mma_matches_the_fallback() {
     if !device_available() {
@@ -2068,7 +2068,7 @@ fn gpu_bf16_mma_matches_the_fallback() {
     let m_small = 8usize;
     let xs = DevBuf::from_slice(&xh[..m_small * k]).unwrap();
     let mut y_small = DevBuf::zeroed(m_small * n * 2).unwrap();
-    wgt.forward(&xs, &mut y_small, m_small, Dtype::F16, &st).unwrap(); // bf16_linear_k
+    wgt.forward_gemv(&xs, &mut y_small, m_small, Dtype::F16, &st).unwrap(); // bf16_gemv_vec_k<8>
     let got_small: Vec<u16> = y_small.to_vec::<u16>().unwrap();
 
     let want = host.matmul(&xh[..m_small * k].iter().map(|&b| gb_exl3::f16::f16_to_f64(b) as f32).collect::<Vec<f32>>(), m_small);
@@ -2090,6 +2090,36 @@ fn gpu_bf16_mma_matches_the_fallback() {
     );
     assert_eq!(mma_vs_fb, 0, "bf16_mma_k must agree with bf16_linear_k on shared rows");
     assert_eq!(fb_vs_host, 0, "the fallback must agree with the host twin");
+}
+
+/// The wave-5 warp GEMV (`bf16_gemv_vec_k`, m <= 8, k % 8 == 0) against the host twin at every small row count, so each
+/// instance runs: m = 1 (one row), 2, 3..=4 (four rows) and 5..=8 (eight rows). Its fp32 sums run in a different order from
+/// the host's, so the tolerance is the 2% of the mma comparison above.
+#[test]
+fn gpu_bf16_gemv_vec_matches_the_host_at_every_small_m() {
+    if !device_available() {
+        eprintln!("not run: no device");
+        return;
+    }
+    let st = Stream::new().unwrap();
+    let (k, n) = (3072usize, 64usize);
+    let mut r = Rng(0xb16_6e3);
+    let xh: Vec<u16> = (0..8 * k).map(|_| gb_exl3::f16::f64_to_f16(r.uniform(-1.0, 1.0) as f64)).collect();
+    let w: Vec<u8> = r.vec(n * k, -0.5, 0.5).iter().flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes()).collect();
+    let xdev = DevBuf::from_slice(&xh).unwrap();
+    let wgt = Bf16W::new(n, k, &w).unwrap();
+    let host = Bf16Host::new(n, k, &w);
+    let f = |b: u16| gb_exl3::f16::f16_to_f64(b) as f32;
+    for m in 1..=8usize {
+        let mut y = DevBuf::zeroed(m * n * 2).unwrap();
+        wgt.forward_gemv(&xdev, &mut y, m, Dtype::F16, &st).unwrap();
+        let got: Vec<u16> = y.to_vec::<u16>().unwrap();
+        let xf: Vec<f32> = xh[..m * k].iter().map(|&b| f(b)).collect();
+        let want = host.matmul(&xf, m);
+        let bad = (0..m * n).filter(|&i| (f(got[i]) - want[i]).abs() > 0.02 * (want[i].abs() + 0.02)).count();
+        eprintln!("bf16 gemv m={m} k={k} n={n}: mismatches vs host {bad}/{}", m * n);
+        assert_eq!(bad, 0, "m={m}: the warp GEMV must agree with the host twin");
+    }
 }
 
 #[test]

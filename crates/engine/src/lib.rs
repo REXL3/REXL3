@@ -532,6 +532,13 @@ pub trait Backend {
     fn prefix_cut_align(&self) -> usize {
         0
     }
+    /// The fewest tokens a restore leaves to prefill: a cached prefix is restored only when at least this many tokens of the prompt follow
+    /// it, so the entry is at most `total - min_tail` long, and the longest stored entry that is (a shorter one when the longest is too
+    /// close to the end). One, the default, is the rule the engine has always had: a hit is a strict prefix and its last row is prefilled.
+    /// A backend whose warm tail must take the arithmetic of a cold prefill sets it to the shortest call that arithmetic holds for.
+    fn prefix_min_tail(&self) -> usize {
+        1
+    }
     /// The prefill path id of a prompt of `total` tokens when its state may be cached, `None` when it may not. State depends on the
     /// arithmetic that produced it, and the arithmetic is picked by the prompt's TOTAL length (the Qwen backend: the decode GEMV up to
     /// 128 tokens, the pinned GEMM above), so a snapshot is only ever interchangeable between prompts of one path, and the GEMV path is
@@ -1496,9 +1503,10 @@ impl<B: Backend> Engine<B> {
     pub fn prefill_floor(&self, req: &Request) -> Option<std::time::Duration> {
         let total = req.prompt.len();
         let cold = self.backend.prefill_floor(0, total)?;
+        let min_tail = self.backend.prefix_min_tail();
         let from = match (&self.prefix, self.backend.prefix_path(total)) {
             (Some(st), Some(path)) if req.cache && !req.images.iter().any(|im| im.key == 0) => {
-                st.index.peek(path, &cache_tokens(&req.prompt, &req.images)).unwrap_or(0)
+                st.index.peek_tail(path, &cache_tokens(&req.prompt, &req.images), min_tail).unwrap_or(0)
             }
             _ => 0,
         };
@@ -1697,11 +1705,12 @@ impl<B: Backend> Engine<B> {
         };
         // the key stream: the prompt's tokens, with each image's placeholders replaced by tokens that name the image's content
         let prompt = std::sync::Arc::new(cache_tokens(&p.req.prompt, &p.req.images));
+        let min_tail = self.backend.prefix_min_tail();
         let hit = {
             let st = self.prefix.as_mut().unwrap();
             st.stats.lookups += 1;
             st.stats.lookup_tokens += total as u64;
-            st.index.lookup(path, &prompt)
+            st.index.lookup_tail(path, &prompt, min_tail)
         };
         let mut hit_len = 0usize;
         if let Some(hit) = hit {

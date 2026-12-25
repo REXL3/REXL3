@@ -88,11 +88,12 @@ __device__ __forceinline__ void finish(float (&v)[4], int lane, const half* svh,
     }
 }
 
-// A lane's words of one k step: at 1, 2, 3 (1.5 bpw), 5 (2.5 bpw) and 7 (3.5 bpw) bits the warp loads the step
-// together and each lane takes its words by shuffle out of the step's 8 * TW words.
+// A lane's words of one k step: at 1, 2, 3 (1.5 bpw), 5 (2.5 bpw), 7 (3.5 bpw) and 10 / 12 (5 / 6 bpw) bits the warp
+// loads the step together and each lane takes its words by shuffle out of the step's 8 * TW words. At 5 and 6 bits
+// 8 * TW = 320 / 384 words divides 32 lanes exactly (10 / 12 words a lane), so the whole-step load needs no round-up.
 template <int K2>
 __host__ __device__ constexpr bool step_shuffled() {
-    return K2 == 2 || K2 == 4 || K2 == 3 || K2 == 5 || K2 == 7;
+    return K2 == 2 || K2 == 4 || K2 == 6 || K2 == 8 || K2 == 3 || K2 == 5 || K2 == 7 || K2 == 10 || K2 == 12;
 }
 
 // Registers a lane holds for one k step of JN tiles (the whole 8-tile block row, or a column half of it). The
@@ -125,35 +126,47 @@ __device__ __forceinline__ void load_step(const uint32_t* step, int lane, uint32
     }
 }
 
-// One j of a half-integer step (K2 = 3, 5, 7): the lane's words of tile j out of the step's 8 * TW words, two shuffles
-// a word. `lane` fixes the lane's first word (`lane_start`), so the requested word is j * TW + (word + q) % TW — the
-// words `step_lane_words`' inline form loads. TW < 32, so a tile starts in one of the step's 32-lane rows (compile time
-// from j) and spans at most the next one: the shuffle source lane is the runtime index.
+// One j of a shuffled step whose tile spans at most two 32-lane rows (K2 = 3, 5, 7, 10, 12): the lane's words of tile j
+// out of the step's 8 * TW words, two shuffles a word. `lane` fixes the lane's first word (`lane_start`), so the requested
+// word is j * TW + (word + q) % TW — the
+// words `step_lane_words`' inline form loads. A tile starts in one of the step's 32-lane rows (compile time W0 from j) and
+// spans at most the next one (TW <= 48: residual + TW - 1 < 64, so idx >> 5 is W0 or W0 + 1): the shuffle source lane is
+// the runtime index, the source register W0 / W0 + 1 a compile-time pair.
 template <int K2, int J, int SR, int LW>
-__device__ __forceinline__ void step_lane_words_half(const uint32_t (&raw)[SR], int lane, uint32_t (&w)[LW]) {
+__device__ __forceinline__ void step_lane_words_half(const uint32_t (&raw)[SR], int word, uint32_t (&w)[LW]) {
     constexpr int TW = tile_words<K2>();
     constexpr int W0 = (J * TW) / 32;
-    int word, offset;
-    lane_start<K2>(lane, word, offset);
+    if constexpr (TW == 32) {
+        // K2 = 8 (4-bit): tile J starts exactly at word J * 32, residual 0, so every requested word lives in raw[J] and
+        // the (word + q) % 32 offset is (word + q) & 31. One shuffle a word, never reads raw[J + 1] (which at J = SR - 1
+        // would be out of bounds).
+        static_assert(W0 == J, "a 32-word tile starts on its own 32-lane row");
 #pragma unroll
-    for (int q = 0; q < LW; ++q) {
-        const int idx = J * TW + (word + q) % TW;
-        const uint32_t a = __shfl_sync(0xffffffffu, raw[W0], idx & 31);
-        if constexpr (W0 + 1 < SR) {
-            const uint32_t b = __shfl_sync(0xffffffffu, raw[W0 + 1], idx & 31);
-            w[q] = (idx < (W0 + 1) * 32) ? a : b;
-        } else {
-            w[q] = a;
+        for (int q = 0; q < LW; ++q) w[q] = __shfl_sync(0xffffffffu, raw[J], (word + q) & 31);
+    } else {
+#pragma unroll
+        for (int q = 0; q < LW; ++q) {
+            const int idx = J * TW + (word + q) % TW;
+            const uint32_t a = __shfl_sync(0xffffffffu, raw[W0], idx & 31);
+            if constexpr (W0 + 1 < SR) {
+                const uint32_t b = __shfl_sync(0xffffffffu, raw[W0 + 1], idx & 31);
+                w[q] = (idx < (W0 + 1) * 32) ? a : b;
+            } else {
+                w[q] = a;
+            }
         }
     }
 }
 
 // Tile j's lane words from a loaded step; prev: the lane's first window starts in the word before its own (K2 = 2, 4).
+// `word` is `lane_start<K2>`'s first word for this lane (hoisted out of the k loop by the caller, the same value the
+// inline form recomputes, so the words are bit for bit the same).
 template <int K2, int JN = 8>
-__device__ __forceinline__ void step_lane_words(const uint32_t (&raw)[step_regs<K2, JN>()], int j, int lane, bool prev,
-                                                uint32_t (&w)[lane_words<K2>()]) {
+__device__ __forceinline__ void step_lane_words(const uint32_t (&raw)[step_regs<K2, JN>()], int j, int lane, int word,
+                                                bool prev, uint32_t (&w)[lane_words<K2>()]) {
     constexpr int TW = tile_words<K2>(), LW = lane_words<K2>();
     if constexpr (K2 == 2 || K2 == 4) {
+        (void)word;
         static_assert(LW == 2, "a lane's windows span two words at 1 and 2 bits");
         constexpr int LPW = 8 / K2;                  // lanes whose windows end in the same word
         const uint32_t r = raw[j * TW / 32];
@@ -162,20 +175,32 @@ __device__ __forceinline__ void step_lane_words(const uint32_t (&raw)[step_regs<
         const uint32_t before = __shfl_sync(0xffffffffu, r, base + (lane / LPW + TW - 1) % TW);
         w[0] = prev ? before : own;
         w[1] = prev ? own : 0u;                      // a window inside one word never reads w[1]
-    } else if constexpr (K2 == 3 || K2 == 5 || K2 == 7) {
+    } else if constexpr (K2 == 3 || K2 == 5 || K2 == 6 || K2 == 7 || K2 == 8 || K2 == 10 || K2 == 12) {
         (void)prev;
         constexpr int SR = step_regs<K2, JN>();
-        switch (j) {
-            case 0: step_lane_words_half<K2, 0, SR, LW>(raw, lane, w); break;
-            case 1: step_lane_words_half<K2, 1, SR, LW>(raw, lane, w); break;
-            case 2: step_lane_words_half<K2, 2, SR, LW>(raw, lane, w); break;
-            case 3: step_lane_words_half<K2, 3, SR, LW>(raw, lane, w); break;
-            case 4: step_lane_words_half<K2, 4, SR, LW>(raw, lane, w); break;
-            case 5: step_lane_words_half<K2, 5, SR, LW>(raw, lane, w); break;
-            case 6: step_lane_words_half<K2, 6, SR, LW>(raw, lane, w); break;
-            default: step_lane_words_half<K2, 7, SR, LW>(raw, lane, w); break;
+        if constexpr (JN <= 4) {
+            switch (j) {
+                case 0: step_lane_words_half<K2, 0, SR, LW>(raw, word, w); break;
+                case 1: step_lane_words_half<K2, 1, SR, LW>(raw, word, w); break;
+                case 2: step_lane_words_half<K2, 2, SR, LW>(raw, word, w); break;
+                default: step_lane_words_half<K2, 3, SR, LW>(raw, word, w); break;
+            }
+        } else {
+            switch (j) {
+                case 0: step_lane_words_half<K2, 0, SR, LW>(raw, word, w); break;
+                case 1: step_lane_words_half<K2, 1, SR, LW>(raw, word, w); break;
+                case 2: step_lane_words_half<K2, 2, SR, LW>(raw, word, w); break;
+                case 3: step_lane_words_half<K2, 3, SR, LW>(raw, word, w); break;
+                case 4: step_lane_words_half<K2, 4, SR, LW>(raw, word, w); break;
+                case 5: step_lane_words_half<K2, 5, SR, LW>(raw, word, w); break;
+                case 6: step_lane_words_half<K2, 6, SR, LW>(raw, word, w); break;
+                default: step_lane_words_half<K2, 7, SR, LW>(raw, word, w); break;
+            }
         }
     } else {
+        (void)word;
+        (void)lane;
+        (void)prev;
 #pragma unroll
         for (int q = 0; q < LW; ++q) w[q] = raw[j * LW + q];
     }
@@ -559,6 +584,10 @@ __device__ __forceinline__ void linear_block(
             const uint32_t* tile = tiles + (size_t)kt0 * stride_k + (size_t)(hh * JN) * TW;
             // up to 6 bits the next k step's words are loaded while this one is decoded; 7 and 8 bits load per tile
             constexpr bool PF = K2 <= 12;
+            // A wave-6/7 experiment split each 8-tile step into two 4-tile halves to fit 4 blocks/SM; that cut the
+            // prefetch window from 8 to 4 tiles (-50% latency window, -33% MLP in flight) and regressed decode, so
+            // the full 8-tile cur/nxt prefetch is restored (4 blocks/SM at K2 >= 10, 3 below, no spill). Same tile
+            // order and mma accumulation as before: bits unchanged.
             constexpr int SR = step_regs<K2, JN>();
             uint32_t cur[PF ? SR : 1], nxt[PF ? SR : 1];
             if constexpr (PF) {
@@ -601,7 +630,7 @@ __device__ __forceinline__ void linear_block(
 #pragma unroll
                 for (int j = 0; j < JN; ++j) {
                     uint32_t w[LW];
-                    if constexpr (PF) step_lane_words<K2, JN>(cur, j, lane, prev, w);
+                    if constexpr (PF) step_lane_words<K2, JN>(cur, j, lane, lane_word, prev, w);
                     else ldg_lane_words_at<K2>(tile + (size_t)i * stride_k + j * TW, lane_word, w);
                     uint32_t b0[2], b1[2];
                     decode_lane_at<K2, CB>(w, lane_offset, b0, b1);
@@ -689,12 +718,23 @@ __device__ __forceinline__ void linear_block(
     }
 }
 
-// The 1-pass 128-thread decode kernel (NT = 1, H = 1, WK = 4) asks for three blocks an SM: ptxas then fits it in 135-168
-// registers (203-238 asked for one) with no spill at any width, so a 144-CTA launch fills one GB10 wave instead of a wave
-// and a half. Everything else keeps one block, which is where ptxas's own cap lands: asked for two a 256-thread block
-// lands on 128 registers and spills 32 to 108 bytes at 5 and 6 bits, and the multi-pass kernels spill 100 to 450 bytes.
+// The 1-pass 128-thread decode kernel (NT = 1, H = 1, WK = 4) asks for four blocks an SM at the 5 / 6 bit and wider
+// shuffled widths (K2 >= 10): ptxas then fits it in 128 registers with no spill (the 10 / 12-word step load plus the
+// 64-float accumulator leaves room once the per-tile lane word index is hoisted), so 4 CTAs/SM = 16 warps/SM (192 CTAs
+// a GB10 wave, o_proj's 192 blocks exactly one wave). Narrower widths (K2 < 10) keep three blocks an SM: their
+// non-shuffled step holds 32 words in cur + nxt and fits in 135-168 registers with no spill. Everything else keeps one
+// block, which is where ptxas's own cap lands: asked for two a 256-thread block lands on 128 registers and spills 32 to
+// 108 bytes at 5 and 6 bits, and the multi-pass kernels spill 100 to 450 bytes.
+// 4 blocks an SM for the 1-pass 128-thread decode kernel (NT = 1, H = 1, WK = 4) at the 3-bit / 4-bit (K2 = 6, 8)
+// and 5/6-bit and wider (K2 >= 10) shuffled widths; K2 = 7 (3.5 bpw) keeps 3.
+template <int K2>
+__host__ __device__ constexpr bool decode_4cta() {
+    return K2 == 6 || K2 == 8 || K2 >= 10;
+}
+
 template <int K2, int CB, int WK, int NT, int H, bool FUSE = false>
-__global__ void __launch_bounds__(WK * 32, (NT == 1 && H == 1 && WK == 4) ? 3 : 1) linear_kernel(
+__global__ void __launch_bounds__(WK * 32,
+    (NT == 1 && H == 1 && WK == 4 && decode_4cta<K2>()) ? 4 : (NT == 1 && H == 1 && WK == 4) ? 3 : 1) linear_kernel(
     const half* __restrict__ xh, const uint32_t* __restrict__ T, long long stride_k, long long stride_nb,
     const half* __restrict__ svh, const half* __restrict__ bias, void* __restrict__ y, int y_dtype,
     float* __restrict__ Z, int M, int K, int N, int SK, int ZM,
@@ -712,7 +752,8 @@ struct LinGroup { int n; int M; int K; int SK; int ZM; int y_dtype; LinDesc d[kM
 // single kernel's block body on its layer's pointers, so the partials are the single launches' bit for bit. Five narrow layers
 // launched one at a time each fill a fraction of the card (32 of 82 SMs for 2304 x 1024); together they fill it.
 template <int K2, int CB, int WK, int NT, int H>
-__global__ void __launch_bounds__(WK * 32, 1) linear_grouped_kernel(LinGroup g) {
+__global__ void __launch_bounds__(WK * 32,
+    (NT == 1 && H == 1 && WK == 4 && decode_4cta<K2>()) ? 4 : (NT == 1 && H == 1 && WK == 4) ? 3 : 1) linear_grouped_kernel(LinGroup g) {
     int layer = 0, nb = blockIdx.x;
     while (layer + 1 < g.n && nb >= g.d[layer].N / 128) {
         nb -= g.d[layer].N / 128;
@@ -746,6 +787,7 @@ struct Plan { int sk, wk; };
 
 bool is_sm_89() { return gbx_cuda::compute_capability() == 809; }
 bool is_sm_87() { return gbx_cuda::compute_capability() == 807; }  // Jetson AGX Orin
+bool is_sm_121() { return gbx_cuda::compute_capability() == 1201; }  // GB10
 
 Plan plan_for(int k, int n) {
     if (is_sm_87()) {
@@ -762,6 +804,23 @@ Plan plan_for(int k, int n) {
         if (k == 6144 && n == 2560) return {6, 8};
         if (k == 2560 && n == 6144) return {2, 8};
         if (k == 2560 && (n == 512 || n == 640)) return {10, 4};
+    }
+    if (is_sm_121()) {
+        // GB10 (Hy4.1 wide-N shapes only, preserving MiniCPM/Ling/exl3_big strip plans): keep sk = 1 (no fp32 Z
+        // partial plane, no rot_out launch) and use 4 warps so the 4-CTA/SM decode kernels fill the SM with 16 warps
+        // instead of 8 at wk = 8. Depends only on (k, n).
+        if ((k == 3072 && (n == 120832 || n == 9216 || n == 8192 || n == 16384))
+            || (k == 1024 && (n == 8192 || n == 16384))) {
+            return {1, 4};
+        }
+        // Hy4.1 shared-expert gate+up (3072 x 1536) and down (1536 x 3072), also the routed experts' latent projections
+        // of the same shapes: the generic rule falls to sk = 4 (96 blocks) and sk = 2 (48 blocks) on 48 SMs, only 2 and 1
+        // CTAs/SM, and the 41 shared layers' launches ran ~145 / ~122 GB/s. Eight splits of 192 k tiles (6 a warp) give the
+        // grouped gate+up launch 24 * 8 = 192 blocks = 4 CTAs/SM (a single layer 12 * 8 = 96 = 2), and six splits of 96 k
+        // tiles (4 a warp) give down 24 * 6 = 144 blocks = 3 CTAs/SM. Both keep ks = k / sk a whole number of 128-column
+        // Hadamard blocks (384 / 256), so the inline rot_in fusion stays legal, and both are a function of (k, n) alone.
+        if (k == 3072 && n == 1536) return {8, 4};
+        if (k == 1536 && n == 3072) return {6, 4};
     }
     int sk = 1, wk = nb >= 64 ? 8 : 4;
     if (nb < 64) {                                // a narrow layer needs K splits to fill the SMs at all

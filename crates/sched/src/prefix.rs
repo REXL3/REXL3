@@ -297,16 +297,25 @@ impl PrefixIndex {
         }
     }
 
+    /// The stored lengths of `path` that leave at least `min_tail` tokens of `tokens` to prefill (and at least one), ascending.
+    fn cut_candidates(&self, path: u32, tokens: &[u32], min_tail: usize) -> Vec<usize> {
+        match tokens.len().checked_sub(min_tail.max(1)) {
+            Some(max_len) if max_len >= 1 => self.lengths.range((path, 1)..=(path, max_len)).map(|(&(_, l), _)| l).collect(),
+            _ => Vec::new(),
+        }
+    }
+
     /// The longest stored entry that is a strict prefix of `tokens` (shorter than it: one token is left to prefill), pinned for the
     /// caller until `unpin`; refreshes its recency. Tokens are compared in full, a hash match alone is not a hit.
     pub fn lookup(&mut self, path: u32, tokens: &[u32]) -> Option<Hit> {
+        self.lookup_tail(path, tokens, 1)
+    }
+
+    /// [`PrefixIndex::lookup`] where the entry must leave at least `min_tail` tokens of `tokens` to prefill: the longest stored entry that
+    /// does (`Backend::prefix_min_tail`). A longer entry that leaves too short a tail is passed over, so the hit backs off to a shorter one.
+    pub fn lookup_tail(&mut self, path: u32, tokens: &[u32], min_tail: usize) -> Option<Hit> {
         self.clock += 1;
-        let cands: Vec<usize> = self
-            .lengths
-            .range((path, 1)..(path, tokens.len().max(1)))
-            .map(|(&(_, l), _)| l)
-            .filter(|&l| l < tokens.len())
-            .collect();
+        let cands = self.cut_candidates(path, tokens, min_tail);
         if cands.is_empty() {
             return None;
         }
@@ -335,12 +344,12 @@ impl PrefixIndex {
     /// The length of the entry [`PrefixIndex::lookup`] would return for `tokens`, without pinning it, counting it or touching its recency:
     /// what an admission estimate may read (a request that is refused must leave the cache as it was).
     pub fn peek(&self, path: u32, tokens: &[u32]) -> Option<usize> {
-        let cands: Vec<usize> = self
-            .lengths
-            .range((path, 1)..(path, tokens.len().max(1)))
-            .map(|(&(_, l), _)| l)
-            .filter(|&l| l < tokens.len())
-            .collect();
+        self.peek_tail(path, tokens, 1)
+    }
+
+    /// [`PrefixIndex::peek`] for [`PrefixIndex::lookup_tail`]: the length the lookup with `min_tail` would return.
+    pub fn peek_tail(&self, path: u32, tokens: &[u32], min_tail: usize) -> Option<usize> {
+        let cands = self.cut_candidates(path, tokens, min_tail);
         if cands.is_empty() {
             return None;
         }
@@ -991,6 +1000,33 @@ mod tests {
     }
     fn arc(t: &[u32]) -> Arc<Vec<u32>> {
         Arc::new(t.to_vec())
+    }
+
+    /// A restore leaves `min_tail` tokens to prefill: the lookup returns the longest entry that does, so a hit too close to the end backs
+    /// off to a shorter entry, and no entry at all when none leaves the tail. `peek_tail` answers the same length without touching anything.
+    #[test]
+    fn a_lookup_leaves_the_min_tail_and_backs_off_to_the_longest_entry_that_does() {
+        let mut ix = PrefixIndex::new(NS, LIM);
+        let long = arc(&toks(1000, 1));
+        ix.insert(1, long.clone(), cap(600, 0, 0));
+        ix.insert(1, long.clone(), cap(900, 1, 100));
+        // a prompt of 950 tokens that shares the first 950 of `long`: the 900 entry leaves 50 tokens, the 600 entry 350
+        let prompt = &long[..950];
+        assert_eq!(ix.peek_tail(1, prompt, 1), Some(900));
+        assert_eq!(ix.peek_tail(1, prompt, 0), Some(900), "a tail under one token is one token");
+        assert_eq!(ix.peek_tail(1, prompt, 50), Some(900), "900 leaves exactly 50");
+        assert_eq!(ix.peek_tail(1, prompt, 51), Some(600), "900 leaves too short a tail: back off to 600");
+        assert_eq!(ix.peek_tail(1, prompt, 351), None, "600 leaves 350: no entry leaves 351");
+        assert_eq!(ix.peek(1, prompt), Some(900), "peek is peek_tail with one token");
+        let hit = ix.lookup_tail(1, prompt, 51).expect("the 600 entry");
+        assert_eq!(hit.len, 600);
+        ix.unpin(hit.key);
+        assert!(ix.lookup_tail(1, prompt, 351).is_none(), "no pinned or counted hit when nothing leaves the tail");
+        let hit = ix.lookup(1, prompt).expect("the strict-prefix rule still takes the longest");
+        assert_eq!(hit.len, 900);
+        ix.unpin(hit.key);
+        // an entry as long as the prompt is not a strict prefix of it: nothing is left to prefill
+        assert_eq!(ix.peek_tail(1, &long[..600], 1), None, "the 600 entry is not strictly shorter than a prompt of 600");
     }
 
     fn size_aware(limits: Limits) -> PrefixIndex {

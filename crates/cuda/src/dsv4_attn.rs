@@ -922,6 +922,15 @@ impl Bf16W {
 
     /// `y [m, n] = x [m, k] @ W^T`, fp32 accumulate. `dtype` is the output's (`F16` or `F32`); the input is fp16.
     pub fn forward(&self, x: &DevBuf, y: &mut DevBuf, m: usize, dtype: Dtype, st: &Stream) -> Result<(), CudaError> {
+        self.launch(x, y, m, dtype, st, false)
+    }
+
+    /// As [`Self::forward`], but `m <= 8` with `k % 8 == 0` takes the warp GEMV (`gb_bf16_linear_gemv`), the Hy4 dispatch.
+    pub fn forward_gemv(&self, x: &DevBuf, y: &mut DevBuf, m: usize, dtype: Dtype, st: &Stream) -> Result<(), CudaError> {
+        self.launch(x, y, m, dtype, st, true)
+    }
+
+    fn launch(&self, x: &DevBuf, y: &mut DevBuf, m: usize, dtype: Dtype, st: &Stream, gemv: bool) -> Result<(), CudaError> {
         if m == 0 {
             return Ok(());
         }
@@ -933,18 +942,16 @@ impl Bf16W {
             Dtype::F16 => 0,
             _ => return Err(CudaError(1)),
         };
-        unsafe {
-            CudaError::check(ffi::gb_bf16_linear(
-                x.ptr(),
-                self.w.ptr(),
-                y.ptr(),
-                m as i32,
-                self.k as i32,
-                self.n as i32,
-                y_f32,
-                st.raw(),
-            ))
-        }
+        let (xp, wp, yp) = (x.ptr(), self.w.ptr(), y.ptr());
+        let (mi, ki, ni) = (m as i32, self.k as i32, self.n as i32);
+        let rc = unsafe {
+            if gemv {
+                ffi::gb_bf16_linear_gemv(xp, wp, yp, mi, ki, ni, y_f32, st.raw())
+            } else {
+                ffi::gb_bf16_linear(xp, wp, yp, mi, ki, ni, y_f32, st.raw())
+            }
+        };
+        CudaError::check(rc)
     }
 }
 
@@ -1721,6 +1728,17 @@ mod ffi {
     crate::launchers! {
             /// `y [m, n] = x [m, k] @ w [n, k]^T`, fp16 in, bf16 weights, fp32 accumulate, `y` fp16 or fp32 by `y_f32`.
             pub fn gb_bf16_linear(
+                x: *const c_void,
+                w: *const c_void,
+                y: *mut c_void,
+                m: i32,
+                k: i32,
+                n: i32,
+                y_f32: i32,
+                stream: *mut c_void,
+            ) -> i32;
+            /// `gb_bf16_linear` with the m <= 8 warp GEMV (`k % 8 == 0`): the Hy4 dispatch.
+            pub fn gb_bf16_linear_gemv(
                 x: *const c_void,
                 w: *const c_void,
                 y: *mut c_void,

@@ -356,6 +356,30 @@ pub trait Backend {
     /// A score request was admitted into `slot`; `all_rows` says whether it is the `prompt_logprobs` readout. A backend whose
     /// readout is per slot ([`Backend::take_score_records`]) starts or drops the slot's records here; the default ignores it.
     fn score_begin(&mut self, _slot: usize, _all_rows: bool) {}
+    /// Whether [`Engine::decision_score_submit`] is served: a bidirectional decision prefill with readouts at
+    /// explicit positions. The default refuses before any state is touched.
+    fn decision_score_supported(&self) -> bool {
+        false
+    }
+    /// The most prompt rows one decision read may prefill in a single [`Backend::score_slice`] call (`done == 0`).
+    /// A decision read is not resumed: any backend that caps single-call prefill rows (such as a chunked backend)
+    /// reports that cap here, and the engine rejects a longer decision read before reservation. `None` means no
+    /// separate per-call row cap beyond normal admission.
+    fn decision_max_rows(&self) -> Option<usize> {
+        None
+    }
+    /// A decision score was admitted into `slot`. A decision read is one complete slice: the backend keeps the
+    /// attention geometry and readout positions for that single prefill of the whole prompt, and must refuse a
+    /// sliced read (`done != 0` or a prefill row limit). The engine refuses a prompt longer than
+    /// [`Backend::decision_max_rows`] before reservation. Decision geometry ends at [`Backend::release`] of `slot`.
+    /// The default ignores it (and `decision_score_supported` stays false).
+    fn decision_begin(&mut self, _slot: usize, _decision: &score::DecisionScore) {}
+    /// The full-vocabulary rows of the decision readout `slot` just finished, in its position order. Read once at
+    /// completion, before the slot is released; the default has none. The engine checks that the count equals the
+    /// request's readout positions and that each row has [`Backend::vocab_size`] finite values.
+    fn take_decision_rows(&mut self, _slot: usize) -> Vec<Vec<f32>> {
+        Vec::new()
+    }
     /// The compact form of the readout `slot` just finished ([`score::RowRecords`], one row per prompt token), from a backend
     /// that reduces each row on the device instead of returning it ([`Backend::take_score_rows`] is then empty). Read once at
     /// completion, before the slot is released; the default has none.
@@ -1196,6 +1220,8 @@ struct Prefilling {
     hit: usize,
     /// Steps that served other prompts while this one waited (`PrefillPolicy::Burst`'s guard against starving a long prompt).
     passed: u32,
+    /// Set for a prefill-only bidirectional decision read (`score::DecisionScore`); ordinary generation has none.
+    decision: Option<score::DecisionScore>,
 }
 
 impl Prefilling {
@@ -1624,6 +1650,7 @@ impl<B: Backend> Engine<B> {
             constraint,
             penalties,
             uncapped,
+            decision: None,
         });
         Ok(id)
     }
@@ -2048,9 +2075,34 @@ impl<B: Backend> Engine<B> {
                 self.prefix_commit(c);
             }
             let records = self.backend.take_score_records(p.slot);
+            let decision_rows = if let Some(decision) = p.decision.as_ref() {
+                let rows = self.backend.take_decision_rows(p.slot);
+                let vocab = self.backend.vocab_size();
+                let valid = rows.len() == decision.readout_positions.len()
+                    && rows.iter().all(|r| r.len() == vocab && r.iter().all(|v| v.is_finite()));
+                if !valid {
+                    let bad = rows
+                        .iter()
+                        .enumerate()
+                        .find_map(|(i, r)| (r.len() != vocab || r.iter().any(|v| !v.is_finite())).then_some(i));
+                    eprintln!(
+                        "rexl3 level=warn event=decision_rows_invalid got={} want={} vocab={vocab} first_bad_row={bad:?}",
+                        rows.len(),
+                        decision.readout_positions.len()
+                    );
+                    self.fail_seq(p.slot, p.id, Failure::Backend("invalid decision readout rows".into()));
+                    return;
+                }
+                rows
+            } else {
+                Vec::new()
+            };
             self.free_slot(p.slot);
             let logits_rows = self.backend.take_score_rows();
-            self.scores.push((p.id, score::Scored { logits_row: row.values, logits_rows, records, cached_tokens: p.hit }));
+            self.scores.push((
+                p.id,
+                score::Scored { logits_row: row.values, logits_rows, records, decision_rows, cached_tokens: p.hit },
+            ));
             return;
         }
         let vocab = self.backend.vocab_size();
@@ -2250,22 +2302,31 @@ impl<B: Backend> Engine<B> {
         // A single score slice can still monopolize a decode turn if it contains
         // thousands of rows. Reuse the backend-supported, row-invariant slicing
         // limit when score prefill competes with generation. Unsupported backends
-        // retain the one-slice fairness guard; urgent teardown stays fail-closed.
+        // retain the one-slice fairness guard; urgent teardown stays fail-closed
+        // for decision reads as well.
         let mixed_score = self.prefilling.iter().any(|p| p.full_row)
             && (!self.active.is_empty() || self.prefilling.iter().any(|p| !p.full_row));
+        // A decision read is one complete slice: keep it out of the row-capped step even when another request is active.
+        // An uncapped decision prefill beside decoding streams adds its length to one step. That stall is bounded by
+        // [`Backend::decision_max_rows`] and the per-request token cap in part (b).
+        let next_decision = self.choose_prefill().is_some_and(|at| self.prefilling.get(at).is_some_and(|p| p.decision.is_some()));
         // While streams decode, the prefill a step adds is capped by their load ([`decode_row_cap`], read before this step's decode round):
         // the backend cuts its slices to the cap when it can, and the step's row budget is the cap either way.
         let decode_cap = if self.prefilling.is_empty() { None } else { self.decode_row_cap_now() };
         let urgent_cap = (urgent || mixed_score).then_some(128);
-        let slice_cap = match (urgent_cap, decode_cap) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
+        let slice_cap = if next_decision {
+            None
+        } else {
+            match (urgent_cap, decode_cap) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            }
         };
         let answer = slice_cap.map(|rows| self.backend.set_prefill_row_limit(Some(rows)));
         let limited = answer.is_some_and(RowLimit::applied);
         if urgent && !limited {
             // Nothing is stepped, decode rounds included, until the deadline passes: the refusal is unchanged, and is now counted and
-            // said once (it was silent).
+            // said once (it was silent). A decision read stays on this path too, so it is not run uncapped past the deadline.
             let why = match answer {
                 Some(RowLimit::Unsupported(why)) => why,
                 _ => "no cap was asked",
@@ -3232,6 +3293,16 @@ pub trait ServeEngine {
     fn score_submit(&mut self, _req: score::ScoreRequest) -> Result<u64, SubmitError> {
         Err(score::unsupported())
     }
+    /// Whether a bidirectional decision prefill with readouts at explicit rows is served.
+    fn decision_score_supported(&self) -> bool {
+        false
+    }
+    fn decision_score_validate(&self, _req: &score::ScoreRequest, _decision: &score::DecisionScore) -> Result<(), SubmitError> {
+        Err(score::unsupported())
+    }
+    fn decision_score_submit(&mut self, _req: score::ScoreRequest, _decision: score::DecisionScore) -> Result<u64, SubmitError> {
+        Err(score::unsupported())
+    }
     fn take_scores(&mut self) -> Vec<(u64, score::Scored)> {
         Vec::new()
     }
@@ -3381,6 +3452,15 @@ impl<B: Backend> ServeEngine for Engine<B> {
     }
     fn score_submit(&mut self, req: score::ScoreRequest) -> Result<u64, SubmitError> {
         Engine::score_submit(self, req)
+    }
+    fn decision_score_supported(&self) -> bool {
+        self.backend.decision_score_supported()
+    }
+    fn decision_score_validate(&self, req: &score::ScoreRequest, decision: &score::DecisionScore) -> Result<(), SubmitError> {
+        Engine::decision_score_validate(self, req, decision)
+    }
+    fn decision_score_submit(&mut self, req: score::ScoreRequest, decision: score::DecisionScore) -> Result<u64, SubmitError> {
+        Engine::decision_score_submit(self, req, decision)
     }
     fn take_scores(&mut self) -> Vec<(u64, score::Scored)> {
         Engine::take_scores(self)

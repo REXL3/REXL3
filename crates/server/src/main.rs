@@ -1197,6 +1197,25 @@ async fn serve_main() {
             Err(e) => fail(&format!("video input: {e}")),
         }
     }
+    // Activate the Nemotron Decision protocol only when the registry probed that family. A stray `decision.json` on
+    // another pack does not turn the protocol on.
+    let probed_family = gb_model::family::Registry::global().probe(&a.model).ok().map(|(f, _)| f.id()).unwrap_or("");
+    if probed_family == "nemotron_decision" {
+        let cfg = gb_model::families::nemotron_decision::config::NemotronDecisionConfig::from_dir(&a.model)
+            .unwrap_or_else(|e| fail(&format!("Nemotron Decision config: {e}")));
+        cfg.check_shapes().unwrap_or_else(|e| fail(&format!("Nemotron Decision config: {e}")));
+        let meta = gb_model::families::nemotron_decision::config::DecisionMetadata::from_dir(&a.model)
+            .unwrap_or_else(|e| fail(&format!("Nemotron Decision decision.json: {e}")));
+        let protocol = gb_server::nemotron_decisions::NemotronDecisionProtocol::new(meta, &*tok)
+            .unwrap_or_else(|e| fail(&format!("Nemotron Decision protocol: {e}")));
+        eprintln!(
+            "rexl3 event=nemotron_decision_protocol labels_choice={} labels_score={} default_layout={}",
+            protocol.label_ids_choice.len(),
+            protocol.label_ids_score.len(),
+            protocol.metadata.default_layout.name()
+        );
+        format = Box::new(gb_server::formats::nemotron_decision::NemotronDecisionFormat::with_protocol(Arc::new(protocol)));
+    }
     let format: Arc<dyn gb_server::chat_format::ChatFormat> = format.into();
     eprintln!("rexl3 event=chat_format id={}", format.id());
     // the model's reasoning capabilities: the family's descriptor checked against its template and tokenizer (or inferred from the template)

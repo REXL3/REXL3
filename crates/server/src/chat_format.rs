@@ -177,6 +177,12 @@ pub trait ChatFormat: Send + Sync {
         Err(format!("the `{}` chat format takes no video", self.id()))
     }
 
+    /// The checkpoint-owned Nemotron Decision protocol, present only when the server was started on a probed
+    /// `nemotron_decision` checkpoint. Every other format returns `None`.
+    fn nemotron_decision_protocol(&self) -> Option<std::sync::Arc<crate::nemotron_decisions::NemotronDecisionProtocol>> {
+        None
+    }
+
     /// The streaming splitter for this family's tool-call syntax.
     fn tool_splitter(&self, schemas: ToolSchemas) -> ToolSplitter {
         ToolSplitter::with_syntax(schemas, self.tool_syntax())

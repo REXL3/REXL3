@@ -33,7 +33,8 @@
 //! - `allocation --inventory FILE --widths ROLE=BITS,... --out FILE`: an allocation (`alloc`) giving every linear of a role
 //!   the role's width and keeping the rest, in the recipe format the allocation stage writes.
 //! - `encode --model DIR --inventory FILE --allocation FILE --out DIR [--capture DIR] [--seed S] [--floor ROWS]
-//!   [--cold refuse|pooled] [--missing-statistic refuse|identity] [--limit N] [--default-math]`: every linear the
+//!   [--cold refuse|pooled] [--missing-statistic refuse|identity] [--sigma-reg R] [--refit-guard] [--limit N]
+//!   [--default-math]`: every linear the
 //!   allocation gives a width, into a resumable parts store (`encode_model`); prints the run's summary.
 //! - `pack --model DIR --layout FILE --parts DIR --out DIR --name NAME [--shard-gib N] [--check-only]`: the pack of an
 //!   encode's parts store in the family's layout (`rexl3-serve --pack-layout --model DIR`), named NAME`-SAGE-REXL3` under
@@ -62,7 +63,7 @@
 
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: rexl3-quant COMMAND [OPTIONS]\n\ncommands:\n  info    print the device and library versions\n  parity  --dump DIR [--energy-order] [--refit-guard] [--stages] [--limit N] [--workers N] [--default-math] [--out FILE]\n  bench   --dump DIR [same options]\n  tensor  --model PATH --key NAME --hessian FILE --count N --out FILE [--bits K] [--seed S] [--parity] [--refit-guard] [--default-math]\n  capture --model DIR --rows FILE --out DIR [--layers N] [--cal-rows N] [--cal-cols N] [--batch-rows N] [--bits K] [--capture-gemm wide|batched] [--oracle DIR] [--default-math]\n  hy4-experts --model DIR --capture DIR --layer N --out DIR [--bits K] [--seed S] [--floor ROWS] [--cold refuse|pooled] [--experts-per-file N] [--revision REV] [--check-only] [--default-math]\n  hy4-dfly2-b6 --model DIR --out DIR [--experts-bits K] [--backbone-bits K] [--seed S] [--experts-per-file N] [--revision REV] [--check-only] [--default-math]\n  hy4-dfly2-b6 --verify DIR\n  inventory --model DIR [--out FILE]\n  allocation --inventory FILE --widths ROLE=BITS,... --out FILE\n  encode  --model DIR --inventory FILE --allocation FILE --out DIR [--capture DIR] [--seed S] [--floor ROWS] [--cold refuse|pooled] [--missing-statistic refuse|identity] [--limit N] [--default-math]\n  pack    --model DIR --layout FILE --parts DIR --out DIR --name NAME [--shard-gib N] [--check-only]\n  decode  --pack DIR --out DIR [--inventory FILE] [--file-gib N]\n  validate --pack DIR --serve BIN --out DIR [--draft DIR] (--model SRC --inventory FILE --rows FILE --reference FILE [--kl-check PATH] [--python PY] [--kl-device cuda|cpu] | --no-kl REASON) [--port N] [--boot-budget SECS] [--node NAME]\n  auto    (--model DIR | --hf ID [--revision REV]) --work DIR --serve BIN (--calib-text FILE --heldout-text FILE | --rows FILE --heldout FILE) [--name NAME] [--widths ROLE=BITS,...] [--capture-route auto|rust|generic] [--missing-statistic identity|refuse] [--python PY] [--tools DIR] [--kl-device cpu|cuda | --no-kl REASON] [--launcher BUNDLE] [--calib-rows N] [--heldout-rows N] [--cols N] [--port N] [--hf-bin PATH] [--yes] [--dry-run]\n  capture-merge --out DIR SHARD...\n  capture-compare A B [--max-rel R]\n\nadvanced tier (each with --help):\n  check   --model DIR (--head-config FILE | --hub REPO) [--capture DIR] [--accept-drift]\n  stats   --model DIR --capture DIR... [--recipe GROUP=BITS,...] [--cold refuse|pooled]\n  floor   --rows FILE --reference DIR --second DIR --repeat DIR --family NAME --out DIR [--table FILE]\n  scan    --rows FILE --configs FILE --out DIR --backend files|python|served|host|tiny ...\n  eval    --rows FILE --reference DIR --pack-logits DIR --out DIR [--floor-table FILE] | --role drafter ...\n  allocate, plan, recipe, presets, refine   (the advanced module, rexl3-sage)\n";
+const USAGE: &str = "usage: rexl3-quant COMMAND [OPTIONS]\n\ncommands:\n  info    print the device and library versions\n  parity  --dump DIR [--energy-order] [--refit-guard] [--stages] [--limit N] [--workers N] [--default-math] [--out FILE]\n  bench   --dump DIR [same options]\n  tensor  --model PATH --key NAME --hessian FILE --count N --out FILE [--bits K] [--seed S] [--parity] [--refit-guard] [--default-math]\n  capture --model DIR --rows FILE --out DIR [--layers N] [--cal-rows N] [--cal-cols N] [--batch-rows N] [--bits K] [--capture-gemm wide|batched] [--oracle DIR] [--default-math]\n  hy4-experts --model DIR --capture DIR --layer N --out DIR [--bits K] [--seed S] [--floor ROWS] [--cold refuse|pooled] [--experts-per-file N] [--revision REV] [--check-only] [--default-math]\n  hy4-dfly2-b6 --model DIR --out DIR [--experts-bits K] [--backbone-bits K] [--seed S] [--experts-per-file N] [--revision REV] [--check-only] [--default-math]\n  hy4-dfly2-b6 --verify DIR\n  inventory --model DIR [--out FILE]\n  allocation --inventory FILE --widths ROLE=BITS,... --out FILE\n  encode  --model DIR --inventory FILE --allocation FILE --out DIR [--capture DIR] [--seed S] [--floor ROWS] [--cold refuse|pooled] [--missing-statistic refuse|identity] [--sigma-reg R] [--refit-guard] [--limit N] [--default-math]\n  pack    --model DIR --layout FILE --parts DIR --out DIR --name NAME [--shard-gib N] [--check-only]\n  decode  --pack DIR --out DIR [--inventory FILE] [--file-gib N]\n  validate --pack DIR --serve BIN --out DIR [--draft DIR] (--model SRC --inventory FILE --rows FILE --reference FILE [--kl-check PATH] [--python PY] [--kl-device cuda|cpu] | --no-kl REASON) [--port N] [--boot-budget SECS] [--node NAME]\n  auto    (--model DIR | --hf ID [--revision REV]) --work DIR --serve BIN (--calib-text FILE --heldout-text FILE | --rows FILE --heldout FILE) [--name NAME] [--widths ROLE=BITS,...] [--capture-route auto|rust|generic] [--missing-statistic identity|refuse] [--python PY] [--tools DIR] [--kl-device cpu|cuda | --no-kl REASON] [--launcher BUNDLE] [--calib-rows N] [--heldout-rows N] [--cols N] [--port N] [--hf-bin PATH] [--yes] [--dry-run]\n  capture-merge --out DIR SHARD...\n  capture-compare A B [--max-rel R]\n\nadvanced tier (each with --help):\n  check   --model DIR (--head-config FILE | --hub REPO) [--capture DIR] [--accept-drift]\n  stats   --model DIR --capture DIR... [--recipe GROUP=BITS,...] [--cold refuse|pooled]\n  floor   --rows FILE --reference DIR --second DIR --repeat DIR --family NAME --out DIR [--table FILE]\n  scan    --rows FILE --configs FILE --out DIR --backend files|python|served|host|tiny ...\n  eval    --rows FILE --reference DIR --pack-logits DIR --out DIR [--floor-table FILE] | --role drafter ...\n  allocate, plan, recipe, presets, refine   (the advanced module, rexl3-sage)\n";
 
 fn usage(msg: &str) -> ExitCode {
     eprintln!("error: {msg}\n{USAGE}");
@@ -367,7 +368,7 @@ fn encode(args: &mut dyn Iterator<Item = String>) -> ExitCode {
     use gb_quant::encode_model::{Cold, Missing, Settings};
     let (mut model, mut inv, mut alloc, mut cap, mut out) = (None, None, None, None, None);
     let mut seed = 0u64;
-    let mut s = Settings { floor: None, cold: Cold::Refuse, missing: Missing::Refuse, limit: None };
+    let mut s = Settings::default();
     let mut mode = gb_quant::gpu::cublas::MathMode::Pedantic;
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -398,6 +399,11 @@ fn encode(args: &mut dyn Iterator<Item = String>) -> ExitCode {
                 Some("identity") => s.missing = Missing::Identity,
                 _ => return usage("--missing-statistic is refuse or identity"),
             },
+            "--sigma-reg" => match args.next().and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite() && *v >= 0.0) {
+                Some(v) => s.sigma_reg = v,
+                None => return usage("--sigma-reg needs a finite, non-negative number"),
+            },
+            "--refit-guard" => s.refit_guard = true,
             "--default-math" => mode = gb_quant::gpu::cublas::MathMode::Default,
             other => return usage(&format!("encode: unknown argument {other}")),
         }
@@ -417,8 +423,12 @@ fn encode(args: &mut dyn Iterator<Item = String>) -> ExitCode {
         let a = gb_quant::alloc::Allocation::parse(&text)?;
         let capture = cap.as_deref().map(std::path::Path::new);
         let p = gb_quant::encode_model::plan(&src, &inv, &inv_sha, &a, capture, &s)?;
-        let mut enc =
-            gb_quant::encode_model::CoreEncoder { gpu: gb_quant::core::dev::Gpu::new(mode).map_err(|e| e.to_string())?, seed };
+        let mut enc = gb_quant::encode_model::CoreEncoder {
+            gpu: gb_quant::core::dev::Gpu::new(mode).map_err(|e| e.to_string())?,
+            seed,
+            sigma_reg: s.sigma_reg,
+            refit_guard: s.refit_guard,
+        };
         let r = gb_quant::encode_model::run(&src, &p, capture, std::path::Path::new(&out), &s, &mut enc)?;
         Ok(serde_json::json!({"out": out, "linears": p.tasks.len(), "encoded": r.encoded, "resumed": r.resumed, "kept": r.kept,
                               "remaining": r.remaining}))

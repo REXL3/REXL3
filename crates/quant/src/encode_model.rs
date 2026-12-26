@@ -81,25 +81,45 @@ pub trait Encoder {
     fn encode_batch(&mut self, prep: &Self::Prepared, items: &[(&str, &Weight)], bits: f64) -> Result<Vec<Encoded>, String>;
     /// The settings that decide the output, recorded in every part and the manifest.
     fn describe(&self) -> Value;
+    /// Apply encode-wide tuning before the run's first fingerprint (`Settings` is the one declaration of these knobs).
+    fn configure(&mut self, _s: &Settings) {}
 }
 
 /// The quantizer's device core. Needs a GPU: a build without CUDA returns an error from `prepare`.
 pub struct CoreEncoder {
     pub gpu: crate::core::dev::Gpu,
     pub seed: u64,
+    /// Diagonal regularisation of the statistic, forwarded to `core::Options` (`--sigma-reg`).
+    pub sigma_reg: f64,
+    /// Refuse a refit that makes the proxy error worse, forwarded to `core::Options` (`--refit-guard`).
+    pub refit_guard: bool,
+}
+
+impl CoreEncoder {
+    fn options(&self, bits: f64) -> crate::core::Options {
+        let mut o = crate::core::Options::new(bits);
+        o.sigma_reg = self.sigma_reg;
+        o.refit_guard = self.refit_guard;
+        o
+    }
 }
 
 impl Encoder for CoreEncoder {
     type Prepared = crate::core::Prepared;
 
+    fn configure(&mut self, s: &Settings) {
+        self.sigma_reg = s.sigma_reg;
+        self.refit_guard = s.refit_guard;
+    }
+
     fn prepare(&mut self, label: &str, stat: &Stat, bits: f64) -> Result<Self::Prepared, String> {
         let su = crate::core::signs_named(self.seed, &format!("su:{label}"), stat.k);
-        let opts = crate::core::Options::new(bits);
+        let opts = self.options(bits);
         crate::core::prepare(&self.gpu, stat.h_sum.as_deref(), stat.k, stat.rows, &su, &opts).map_err(|e| e.to_string())
     }
 
     fn encode_batch(&mut self, prep: &Self::Prepared, items: &[(&str, &Weight)], bits: f64) -> Result<Vec<Encoded>, String> {
-        let opts = crate::core::Options::new(bits);
+        let opts = self.options(bits);
         let b = opts.bits().map_err(|e| e.to_string())?;
         let mut out = Vec::with_capacity(items.len());
         // one at a time: `core::quantize_batch` (same outputs, one batched rounding pass per shape) replaces this loop
@@ -113,7 +133,7 @@ impl Encoder for CoreEncoder {
     }
 
     fn describe(&self) -> Value {
-        let o = crate::core::Options::new(4.0);
+        let o = self.options(4.0);
         json!({"encoder": "core", "seed": self.seed, "energy_order": o.energy_order, "refit": o.refit, "refit_guard": o.refit_guard,
                "sigma_reg": o.sigma_reg})
     }
@@ -144,6 +164,16 @@ pub struct Settings {
     pub missing: Missing,
     /// stop after this many newly encoded linears (the rest stay for a rerun)
     pub limit: Option<usize>,
+    /// diagonal regularisation of the capture statistic (`--sigma-reg`, default the core's 0.025)
+    pub sigma_reg: f64,
+    /// refuse a harmful refit (`--refit-guard`)
+    pub refit_guard: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { floor: None, cold: Cold::Refuse, missing: Missing::Refuse, limit: None, sigma_reg: 0.025, refit_guard: false }
+    }
 }
 
 impl Settings {
@@ -589,6 +619,7 @@ pub fn run<E: Encoder>(
     enc: &mut E,
 ) -> Result<Summary, String> {
     std::fs::create_dir_all(out.join("parts")).map_err(|e| format!("{}: {e}", out.display()))?;
+    enc.configure(s);
     let encoder = enc.describe();
     let manifest_path = out.join("encode.json");
     let head = json!({"schema": MANIFEST_SCHEMA, "inputs": plan.inputs, "settings": s.json(), "encoder": encoder});
@@ -809,7 +840,14 @@ mod tests {
     }
 
     fn settings() -> Settings {
-        Settings { floor: None, cold: Cold::Refuse, missing: Missing::Identity, limit: None }
+        Settings {
+            floor: None,
+            cold: Cold::Refuse,
+            missing: Missing::Identity,
+            limit: None,
+            sigma_reg: 0.025,
+            refit_guard: false,
+        }
     }
 
     fn setup(tag: &str, rows: u64) -> (Source, Inventory, Allocation, PathBuf, PathBuf) {
@@ -924,6 +962,67 @@ mod tests {
             p.tasks.iter().find(|t| t.key.ends_with("experts.1.down_proj")).unwrap().stat,
             StatRef::Own { rows: 20, .. }
         ));
+        std::fs::remove_dir_all(out.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn settings_json_omits_encoder_tuning_so_older_encodes_can_resume() {
+        struct TunedHostEncoder {
+            sigma_reg: f64,
+            refit_guard: bool,
+        }
+        impl Encoder for TunedHostEncoder {
+            type Prepared = ();
+            fn configure(&mut self, s: &Settings) {
+                self.sigma_reg = s.sigma_reg;
+                self.refit_guard = s.refit_guard;
+            }
+            fn prepare(&mut self, _label: &str, _stat: &Stat, _bits: f64) -> Result<(), String> {
+                Ok(())
+            }
+            fn encode_batch(&mut self, _prep: &(), items: &[(&str, &Weight)], bits: f64) -> Result<Vec<Encoded>, String> {
+                let b = crate::core::bits_of(bits).unwrap();
+                Ok(items
+                    .iter()
+                    .map(|(_, w)| Encoded {
+                        bits: b,
+                        suh: vec![0x3c00; w.k],
+                        svh: vec![0x3c00; w.n],
+                        trellis: vec![0; (w.k / 16) * (w.n / 16) * b.tile_words()],
+                        proxy_err: Some(0.0),
+                    })
+                    .collect())
+            }
+            fn describe(&self) -> Value {
+                json!({"encoder": "tuned-host", "sigma_reg": self.sigma_reg, "refit_guard": self.refit_guard})
+            }
+        }
+
+        let (src, inv, alloc, cap, out) = setup("resume-compat", 200);
+        let s = settings();
+        // Settings JSON holds only the three legacy keys (sigma_reg and refit_guard live in encoder.describe()).
+        assert_eq!(s.json(), json!({"floor": "input width", "cold": "refuse", "missing_statistic": "identity"}));
+
+        let p = plan(&src, &inv, "sha256:inv", &alloc, Some(&cap), &s).unwrap();
+        let mut enc = TunedHostEncoder { sigma_reg: 0.025, refit_guard: false };
+        let first = run(&src, &p, Some(&cap), &out, &Settings { limit: Some(3), ..s.clone() }, &mut enc).unwrap();
+        assert_eq!((first.encoded, first.remaining), (3, 6));
+
+        // Simulate a manifest written before sigma_reg/refit_guard existed on Settings.
+        let manifest_path = out.join("encode.json");
+        let mut old = read_json(&manifest_path).unwrap();
+        old["settings"] = json!({"floor": "input width", "cold": "refuse", "missing_statistic": "identity"});
+        std::fs::write(&manifest_path, serde_json::to_string_pretty(&old).unwrap()).unwrap();
+
+        // Resuming with default tuning succeeds and reuses the 3 completed parts.
+        let resumed = run(&src, &p, Some(&cap), &out, &s, &mut enc).unwrap();
+        assert_eq!((resumed.resumed, resumed.encoded, resumed.remaining), (3, 6, 0));
+
+        // Changing sigma_reg or refit_guard is still refused via the encoder description.
+        let err = run(&src, &p, Some(&cap), &out, &Settings { sigma_reg: 0.1, ..s.clone() }, &mut enc).unwrap_err();
+        assert!(err.contains("encoder:"), "{err}");
+        let err = run(&src, &p, Some(&cap), &out, &Settings { refit_guard: true, ..s }, &mut enc).unwrap_err();
+        assert!(err.contains("encoder:"), "{err}");
         std::fs::remove_dir_all(out.parent().unwrap()).unwrap();
     }
 

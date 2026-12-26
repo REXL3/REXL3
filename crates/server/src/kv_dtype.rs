@@ -77,23 +77,25 @@ impl Fixed {
 /// * `bailing_moe_v3`: bf16 latent and rope key (`families::bailing_moe_v3::model`, `MlaGatedCache::new(.., Dtype::BF16)`).
 /// * `inkling2_loop`: bf16 K and V pages (`families::inkling2_loop::engine::kv_mode_from`, `KvMode::Bf16`). Its experimental q4
 ///   cache is not offered through the flag: only `REXL3_KV_DTYPE=q4` selects it, and the boot line says it is unqualified.
+/// * `minicpm5_moe`: bf16 K and V pages (`families::minicpm5_moe::state`, 256-token pages of `gb_cuda::minicpm5_attn::KvPool`).
 ///
 /// `qwen_flash_next` and `qwen4_moe` follow the same rule as `inkling2_loop` (the owner decision on the lossy caches): their
 /// release format is bf16 K and V (`gb_cuda::qfn_kv::QfnKvFmt::Bf16`, forwarding to `csrc/attention.cu` unchanged), and the
 /// experimental int8 and q4 pages of `gb_cuda::qfn_kv` are not offered through the flag either — only
 /// `REXL3_QFN_KV=int8|q4` selects them, for benchmarking and exactness work, and the boot line says they are unqualified.
-pub const FIXED_FORMATS: [(&str, &str, Fixed); 7] = [
+pub const FIXED_FORMATS: [(&str, &str, Fixed); 8] = [
     ("glm5_next", "GLM-5.3", Fixed::Fp16),
     ("qwen3_5", "Qwen3.8", Fixed::Bf16),
     ("qwen_flash_next", "Qwen3.8-Flash-Next", Fixed::Bf16),
     ("qwen4_moe", "Qwen4-MoE", Fixed::Bf16),
     ("minicpmv4_7", "MiniCPM-V 4.7", Fixed::Bf16),
+    ("minicpm5_moe", "MiniCPM5-MoE", Fixed::Bf16),
     ("bailing_moe_v3", "Ling-3.1", Fixed::Bf16),
     ("inkling2_loop", "Inkling-2-Mini", Fixed::Bf16),
 ];
 
 /// The part of the usage text that states the formats per family.
-pub const USAGE: &str = "--kv-dtype FORMAT (the KV cache's format; a value is accepted when the pack's model family implements it and refused at start otherwise: DeepSeek-V4.1 q4 (the default and the qualified one; a 4-bit compressed plane and indexer keys) or fp16; Nemotron 3.5 fp16 (the default and the qualified one) or int8 (experimental: not qualified, the 1M NIAH, task-level recall and two-node exactness-at-depth checks are pending); one format, which the flag may state and cannot change: GLM-5.3 fp16; Qwen3.8, Qwen3.8-Flash-Next, Qwen4-MoE, MiniCPM-V 4.7, Ling-3.1 and Inkling-2-Mini bf16)";
+pub const USAGE: &str = "--kv-dtype FORMAT (the KV cache's format; a value is accepted when the pack's model family implements it and refused at start otherwise: DeepSeek-V4.1 q4 (the default and the qualified one; a 4-bit compressed plane and indexer keys) or fp16; Nemotron 3.5 fp16 (the default and the qualified one) or int8 (experimental: not qualified, the 1M NIAH, task-level recall and two-node exactness-at-depth checks are pending); one format, which the flag may state and cannot change: GLM-5.3 fp16; Qwen3.8, Qwen3.8-Flash-Next, Qwen4-MoE, MiniCPM-V 4.7, MiniCPM5-MoE, Ling-3.1 and Inkling-2-Mini bf16)";
 
 /// What a resolved flag selects: the family's own setting, which the caller exports before anything is built.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -254,6 +256,7 @@ mod tests {
             ("qwen_flash_next", "Qwen3.8-Flash-Next", Fixed::Bf16),
             ("qwen4_moe", "Qwen4-MoE", Fixed::Bf16),
             ("minicpmv4_7", "MiniCPM-V 4.7", Fixed::Bf16),
+            ("minicpm5_moe", "MiniCPM5-MoE", Fixed::Bf16),
             ("bailing_moe_v3", "Ling-3.1", Fixed::Bf16),
             ("inkling2_loop", "Inkling-2-Mini", Fixed::Bf16),
         ];

@@ -195,6 +195,31 @@ pub const BUILT_COMPONENTS: &[&str] = &[
     "inkling2_routed_moe",
     "inkling2_dspark_drafter",
     "vision_inkling2",
+    // MiniCPM5-15B-A2.5B (`families::minicpm5_moe`): the dense causal attention at 32 query heads over 2 KV heads of
+    // 128 with the per-head output gate, the strict-fp32 sigmoid top-16 router over 160 experts of 512 with the shared
+    // expert, the 524,288-position theta-5e6 RoPE, and the serial forward with its prefill arms, windows, pure-KV
+    // prefix cache, backend and engine; gated by the kernel oracles of `crates/cuda/tests/minicpm5_*.rs`, the
+    // chunk/window bit-exactness of `crates/model/tests/minicpm5_moe_forward.rs`, the effective-weight oracle of
+    // `crates/model/tests/minicpm5_moe_oracle.rs` and the cold == warm bit-exactness of
+    // `crates/model/tests/minicpm5_moe_prefix.rs`.
+    "attention_q32kv2_h128",
+    "gated_attention_gate",
+    "router_sigmoid_top16",
+    "moe_experts_160x512",
+    "rope_524k_theta5e6",
+    "forward_minicpm5_moe",
+    // MiniCPM5-15B-A2.5B's external DSpark drafter in the serving engine (M7, `families::minicpm5_moe::{dspark, spec}`):
+    // the five-layer non-causal block of 7 rows (32 query heads over 2 KV heads of 128, the TARGET's attention kernel at
+    // the draft's positions) over the runtime taps [1, 7, 13, 19, 25] of 28, the keyed selector walk over the top-K
+    // candidates, the Markov head and the confidences that become `Proposal.accept`, its K/V riding in the target's page
+    // ids so the prefix cache shares and restores them. The draft's pipeline is MiniCPM-V-4.7's `dspark_drafter` at
+    // another shape; what the component certifies here is this family's wiring of it, gated on the synthetic full-geometry
+    // pack with the real checkpoint: the taps bit-equal to the target's residual stream, the context K/V and the block
+    // forward against host references recomputed from the checkpoint's tensors, drafted == serial greedy and sampled for
+    // one and several streams, the target's bits with the draft attached against detached, a cache hit still drafting,
+    // a restored slot's draft context bit-equal to the donor's pages, plan == allocations
+    // (`crates/model/tests/minicpm5_moe_dspark.rs`, `crates/cuda/tests/minicpm5_dspark_attn.rs`).
+    "dspark_drafter_minicpm5",
 ];
 
 /// Components of `required` that are not built, in the order given.
@@ -905,6 +930,7 @@ mod tests {
                 "bailing_moe_v3",
                 "inkling2_loop",
                 "qwen4_moe",
+                "minicpm5_moe",
                 "toy"
             ]
         );
@@ -1071,7 +1097,8 @@ mod tests {
                 ("deepseek_v41", true),
                 ("bailing_moe_v3", true),
                 ("inkling2_loop", true),
-                ("qwen4_moe", true)
+                ("qwen4_moe", true),
+                ("minicpm5_moe", true)
             ],
             "a family says true only when its snapshot and restore are proven cached == uncached (a new family starts at false; Flash-Next's bitwise GPU gate remains separate)"
         );
@@ -1250,7 +1277,8 @@ mod tests {
                 "deepseek_v41",
                 "bailing_moe_v3",
                 "inkling2_loop",
-                "qwen4_moe"
+                "qwen4_moe",
+                "minicpm5_moe"
             ]
         );
     }

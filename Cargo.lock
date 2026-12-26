@@ -590,6 +590,7 @@ version = "0.1.5"
 dependencies = [
  "gb-cuda",
  "gb-exl3",
+ "gb-model",
  "libc",
  "serde",
  "serde_json",

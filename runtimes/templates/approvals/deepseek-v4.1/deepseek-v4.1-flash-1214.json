@@ -1,7 +1,7 @@
 {
   "approvals": {
     "deepseek-v4.1/deepseek-v4.1-flash-1214/v1": {
-      "approval_sha256": "76b88413a761ccda52be9d00ed869bf1b1ebe2c76e5622645c6d378b6342cf8b",
+      "approval_sha256": "36ce377d8ad9e8cc8d42a04425b951eb8ff1dcaaf0c3eb9892724ce32a276f5c",
       "approve_tag": "engine-v0.1.6-1e9a390d",
       "binary_sha256": "c569d99a85238bd715e0a5b5a994a018aa17e61400f55ba06a6b93286cd06a0e",
       "profiles": [

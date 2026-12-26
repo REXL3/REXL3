@@ -256,7 +256,7 @@
       "vision": "on (image)"
     },
     {
-      "approval_sha256": "76b88413a761ccda52be9d00ed869bf1b1ebe2c76e5622645c6d378b6342cf8b",
+      "approval_sha256": "36ce377d8ad9e8cc8d42a04425b951eb8ff1dcaaf0c3eb9892724ce32a276f5c",
       "architectures": "DeepseekV41ForCausalLM",
       "context": "262,144 (single-node, dsv41-1214-single-262k)",
       "evidence": "dsv41-flash-1214-sage-1.55-v1-evidence.tar.gz",
@@ -270,7 +270,7 @@
       "vision": "off (declared in the recipe; see Known issues)"
     },
     {
-      "approval_sha256": "f63ed19c452bf4fecbb92f53040c9b60e5460130827ccb2c912b46104ef0b690",
+      "approval_sha256": "ca501ec19cfd5cac9aedca358ee57aa699fe1b12affb58a4e5101ea2b4a43228",
       "architectures": "DeepseekV41ForCausalLM",
       "context": "262,144 (single-node, dsv41-1214-defused-single-262k)",
       "evidence": "dsv41-flash-1214-defused-sage-1.55-v1-evidence.tar.gz",
@@ -284,7 +284,7 @@
       "vision": "off (declared in the recipe; see Known issues)"
     },
     {
-      "approval_sha256": "6a6628559cb2b465590cf7bbcd78b460d1685124710a99b1fc54b8d20756d7cd",
+      "approval_sha256": "fb0de13b44a78741705e2b457b5af3272e56b4488a2995fd8c11eabd5f928a1e",
       "architectures": "DeepseekV41ForCausalLM",
       "context": "1,048,576 (two-node, dsv41-1214-2.84-tp2-1m)",
       "evidence": "dsv41-flash-1214-sage-2.84-v1-evidence.tar.gz",
@@ -301,8 +301,8 @@
   "notes": "releases/v0.1.6/NOTES.md",
   "runtime_assets": {
     "archive": "rexl3-runtimes-v0.1.6.tar.gz",
-    "bytes": 9913228,
-    "sha256": "de0024b0f5ef6760ead2f60c48c6d7a6f2d601a05ed94e96b3990a330cc84422"
+    "bytes": 9913668,
+    "sha256": "3c9bfafb7548efe5b9ffbe3d2c32d0c430d2f2128b67135f62cc6ec089b2c779"
   },
   "schema": "rexl3.release-manifest.v1",
   "version": "v0.1.6"

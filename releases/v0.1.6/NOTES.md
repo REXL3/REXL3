@@ -3,10 +3,10 @@
 
 ## Highlights
 
-- **Three new DeepSeek-V4.1-Flash-1214 runtimes on canonical engine `0.1.6-1e9a390d`:**
-  - `deepseek-v4.1-flash-1214` (`dsv41-flash-1214-sage-1.55`, single node, 262K): median `35.74 tok/s` decode, `2,602 tok/s` 50% / `2,466 tok/s` 100% prefill.
-  - `deepseek-v4.1-flash-1214-defused` (`dsv41-flash-1214-defused-sage-1.55`, single node, 262K): median `35.42 tok/s` decode, `2,643 tok/s` 50% / `2,483 tok/s` 100% prefill; fresh Q200 `183/200` (`91.5%`, BFCL `65.0%`).
-  - `deepseek-v4.1-flash-1214-tp2` (`dsv41-flash-1214-sage-2.84`, two nodes, 1M): median `44.58 tok/s` decode, `2,268 tok/s` 50% / `2,017 tok/s` 100% prefill.
+- **Three new DeepSeek-V4.1-Flash-1214 runtimes on canonical engine `0.1.6-1e9a390d` (all 10 gates including fresh Q200 measured directly on `1e9a390d`, 0 carried gates):**
+  - `deepseek-v4.1-flash-1214` (`dsv41-flash-1214-sage-1.55`, single node, 262K): median `35.74 tok/s` decode, `2,602 tok/s` 50% / `2,466 tok/s` 100% prefill; Q200 `183/200` (`91.5%`, BFCL `60.0%`).
+  - `deepseek-v4.1-flash-1214-defused` (`dsv41-flash-1214-defused-sage-1.55`, single node, 262K): median `35.42 tok/s` decode, `2,643 tok/s` 50% / `2,483 tok/s` 100% prefill; Q200 `183/200` (`91.5%`, BFCL `65.0%`).
+  - `deepseek-v4.1-flash-1214-tp2` (`dsv41-flash-1214-sage-2.84`, two nodes, 1M): median `44.58 tok/s` decode, `2,268 tok/s` 50% / `2,017 tok/s` 100% prefill; Q200 `186/200` (`93.0%`, BFCL `65.0%`).
 - **Faster DeepSeek-V4.1 TP2 decode with exact f16 prompt and decode exchange (68/68 exactness):** Sharded NextN drafting, attention QKV/o-projection, shared expert, MoE, and LM head across two GB10 ranks with row-count-invariant `f16` partial exchange on decode (`rows = 1..=16`) and exact `f16` prompt exchange (`REXL3_DSV41_TP_PREFILL_FP8=0` set in the shipped TP2 profile, avoiding row-scaled FP8 rounding on prompt slices longer than 16 tokens), verified `drafted_cold == drafted_cached == serial_cached == serial_cold` at full 1M context, plus 32 GiB disk-backed prefix snapshots.
 - **Lean 8-asset public release:** All 16 GB10 runtimes (13 carried forward from `v0.1.5` plus 3 new `DeepSeek-V4.1-Flash-1214` runtimes) pack into one deterministic `rexl3-runtimes-v0.1.6.tar.gz` archive alongside the `0.1.6-1e9a390d` and carried `0.1.5-5b710c61` engine binaries, corresponding source archives, and `rexl3-install.sh`.
 
@@ -33,9 +33,48 @@
 
 ## New features and improvements
 
-None.
+- The `local-validation` check now requires the other maintainer's approval on every release and model pull request, and
+  a review no longer turns it red on a pull request from a fork (#258).
+
+- The intake check's limit on open pull requests per outside author is now 5; it was 3 (#244). Trusted testers with
+  the contributor role stay exempt from it.
+
+- The update check now holds a release pull request while a quality run of a merged change is still open.
+  `updates/main.json` lists those runs, and a listed run can only be replaced by its report
+  (#259).
+
+- Added `tools/swarm_decision/`, a standard-library Python harness for Nemotron 3.5 Decision 8B on REXL3's
+  `POST /v1/decisions`: 25 fixed routing, output-judging and guardrail cases, a golden generator that records the
+  reference server's answers, a parity check that replays them against REXL3 and reports probability delta, argmax
+  match and p50/p95 latency (near-tie argmax flips whose live selected label sits within 0.02 of the reference
+  top label are reported separately and do not fail the gate), a decision regression gate with a 16-row
+  AGPL-3.0-only synthetic router prompt fixture written for REXL3, and a small decision-routed swarm
+  orchestrator. The 16-row fixture is a wiring and
+  label smoke test, not evidence of router quality; with 16 rows the `0.90` and `0.95` agreement defaults allow
+  one flip and zero flips. This is the tools half of the Nemotron 3.5 Decision series tracked in #239. The engine
+  work it calls is #243 (part (a), shared decision-read) plus the upcoming part (b) `nemotron_decision` family
+  and `/v1/decisions` endpoint pull request. Engine source and tools stay in separate pull requests.
+
+- Pull requests to main now get a `tested-engine` check: engine code that merges must be exactly the code the GB10 gates
+  were run on. It does nothing until main carries its first build record, `updates/main.json` (#255).
+
+- Once tested updates are on, an outside contributor's engine pull request can merge here as their own: it needs the
+  record of its tested build and a maintainer's approval of that exact commit. Until then it is imported as before. (#256)
+
+- The contributing guide now describes how tested fixes and new models will reach users from main between releases. It
+  takes effect with the first tested build (#257).
 
 ## Bug fixes
+
+- `verify` and `model-completeness` now run on pull requests from forks. The pinned checkout action refuses a fork's
+  head in a `pull_request_target` workflow unless the workflow opts in, so both required checks failed at checkout on
+  every outside pull request. They opt in on the candidate checkout only, where the head is read as data and never run.
+- `community-intake-labels` now applies labels when the intake check fails, and a failed `verify` prints its error
+  line. Both steps captured the exit status after a failing command, which the step shell never reached.
+
+- Two release-tooling tests that check the release-notes fragment parser no longer fail once a release cut has
+  emptied `changes/unreleased/`. Each now parses a pinned copy of the fragment it checked before, so `verify` on pull
+  requests to `main` passes again after a release.
 
 - `NOTICE` and `THIRD_PARTY_NOTICES.md` on main are again the versions of the engine source beside them. The attributions
   of kernels, a tokenizer and test data added with v0.1.5 were only in the engine source archive (#265).
@@ -59,7 +98,7 @@ None.
 - `rexl3-serve-0.1.6-1e9a390d-linux-aarch64-sm121` sha256 `c569d99a85238bd715e0a5b5a994a018aa17e61400f55ba06a6b93286cd06a0e`
 - `rexl3-engine-source-0.1.5-5b710c61.tar.gz` sha256 `78e81b2165ef59b038e0505b099d177b422b8a57f7232ea6b4d9c2ab50f1d56f` (14460183 bytes): engine corresponding source, published once for every model whose sealed approval names this digest
 - `rexl3-engine-source-0.1.6-1e9a390d.tar.gz` sha256 `329651596389dd013dc8e9d5f5bb276dbf6c440b8529f19eba2eaaea9a2bcee8` (15116426 bytes): engine corresponding source, published once for every model whose sealed approval names this digest
-- `rexl3-runtimes-v0.1.6.tar.gz` sha256 `de0024b0f5ef6760ead2f60c48c6d7a6f2d601a05ed94e96b3990a330cc84422` (9913228 bytes): every model's sealed approval, runtime bundle and wrapper corresponding source, published as one release asset
+- `rexl3-runtimes-v0.1.6.tar.gz` sha256 `3c9bfafb7548efe5b9ffbe3d2c32d0c430d2f2128b67135f62cc6ec089b2c779` (9913668 bytes): every model's sealed approval, runtime bundle and wrapper corresponding source, published as one release asset
 - glm-5.3/glm-5.3-flash v5: approval sha256 `98c771333c43faa16584617be1fe6a8eb14fb9bd3d8369224d40ade492fd710c`, inside `rexl3-runtimes-v0.1.6.tar.gz`; qualification evidence `glm53-flash-sage-2.25-v5-evidence.tar.gz` sha256 `d35c9a4d7d1b0642cd842be8c0c1311e35d09611147f4236b0efcfa864d3185a` (4319563 bytes), bound by the sealed approval and held on the private development release `engine-v0.1.5-5b710c61`
 - glm-5.3/glm-5.3-flash-tp2 v4: approval sha256 `b6f2d934d55f2babd76ad674d9b8508e5dd4e01a0144074fa035860bd63ad449`, inside `rexl3-runtimes-v0.1.6.tar.gz`; qualification evidence `glm53-flash-tp2-sage-2.25-v4-evidence.tar.gz` sha256 `6fbb2d1ccf45a465c092a5e37a7cd0d1e7bd03a9f952b8779e788fff990cf2ed` (3973748 bytes), bound by the sealed approval and held on the private development release `engine-v0.1.5-5b710c61`
 - nemotron-3.5/nemotron-3.5-super-vl v5: approval sha256 `b013f55682db3d4219eb54462714c0bcd7336d0025b7dca3fc6acaeac4d57790`, inside `rexl3-runtimes-v0.1.6.tar.gz`; qualification evidence `nemotron35-super-vl-sage-3.85-v5-evidence.tar.gz` sha256 `a4d15334f2bcec728d8f6495996730e24e4ce9645c327324f328bc59282a193b` (3657078 bytes), bound by the sealed approval and held on the private development release `engine-v0.1.5-5b710c61`
@@ -73,9 +112,9 @@ None.
 - deepseek-v4.1/deepseek-v4.1-flash-1017 v4: approval sha256 `c3a21d48a8cc713b56d1307f9e0c38ce3ff0707039f6527ab2719e34e8d62145`, inside `rexl3-runtimes-v0.1.6.tar.gz`; qualification evidence `dsv41-flash-1017-sage-1.55-v4-evidence.tar.gz` sha256 `dc2091d39549f45ff25016c5441ebcb944e789bc879bc28e0064ef067fa8dbdc` (1893620 bytes), bound by the sealed approval and held on the private development release `engine-v0.1.5-5b710c61`
 - deepseek-v4.1/deepseek-v4.1-flash-1017-tp2 v4: approval sha256 `e381f76f05a85a1f9200ee5fc4df58049eca2089ea8faefcf6100acd41c9210c`, inside `rexl3-runtimes-v0.1.6.tar.gz`; qualification evidence `dsv41-flash-1017-sage-rexl3-1.55-v4-evidence.tar.gz` sha256 `07e600c528ff244a93d083b500b9317b68d31e0c986202ee7e072b689d0cc1da` (3481401 bytes), bound by the sealed approval and held on the private development release `engine-v0.1.5-5b710c61`
 - glm-5.3/red-snow-5.3-flash-tp2 v4: approval sha256 `c82922b4330ab90bed904fb0b0802497d73dae4b39e5411e31fbf10d729a0f8e`, inside `rexl3-runtimes-v0.1.6.tar.gz`; qualification evidence `redsnow-5.3-flash-tp2-sage-4.91-v4-evidence.tar.gz` sha256 `c128ebe4ccb6e179a1175d4dfec3e468ca2a9321f067c8ef423e290bb9017be0` (2788456 bytes), bound by the sealed approval and held on the private development release `engine-v0.1.5-5b710c61`
-- deepseek-v4.1/deepseek-v4.1-flash-1214 v1: approval sha256 `76b88413a761ccda52be9d00ed869bf1b1ebe2c76e5622645c6d378b6342cf8b`, inside `rexl3-runtimes-v0.1.6.tar.gz`; qualification evidence `dsv41-flash-1214-sage-1.55-v1-evidence.tar.gz` sha256 `35973912e3709e229c977f71bf6b053160eae7237e7a079653cf1cc9726d7047` (1022549 bytes), bound by the sealed approval and held on the private development release `engine-v0.1.6-1e9a390d`
-- deepseek-v4.1/deepseek-v4.1-flash-1214-defused v1: approval sha256 `f63ed19c452bf4fecbb92f53040c9b60e5460130827ccb2c912b46104ef0b690`, inside `rexl3-runtimes-v0.1.6.tar.gz`; qualification evidence `dsv41-flash-1214-defused-sage-1.55-v1-evidence.tar.gz` sha256 `b204ce7e57eb539a7c6aeb38ea41e4248f44a2a2e14786733946fefef877a9ce` (1022336 bytes), bound by the sealed approval and held on the private development release `engine-v0.1.6-1e9a390d`
-- deepseek-v4.1/deepseek-v4.1-flash-1214-tp2 v1: approval sha256 `6a6628559cb2b465590cf7bbcd78b460d1685124710a99b1fc54b8d20756d7cd`, inside `rexl3-runtimes-v0.1.6.tar.gz`; qualification evidence `dsv41-flash-1214-sage-2.84-v1-evidence.tar.gz` sha256 `fd786287b7f04ac893ced6217b7a5de72530d7f01536b20315bcf87c220d81aa` (1356649 bytes), bound by the sealed approval and held on the private development release `engine-v0.1.6-1e9a390d`
+- deepseek-v4.1/deepseek-v4.1-flash-1214 v1: approval sha256 `36ce377d8ad9e8cc8d42a04425b951eb8ff1dcaaf0c3eb9892724ce32a276f5c`, inside `rexl3-runtimes-v0.1.6.tar.gz`; qualification evidence `dsv41-flash-1214-sage-1.55-v1-evidence.tar.gz` sha256 `6a6e5be282005c23b6a7922cdcec2c1230665e1332820a77dd93a575445a050f` (1022738 bytes), bound by the sealed approval and held on the private development release `engine-v0.1.6-1e9a390d`
+- deepseek-v4.1/deepseek-v4.1-flash-1214-defused v1: approval sha256 `ca501ec19cfd5cac9aedca358ee57aa699fe1b12affb58a4e5101ea2b4a43228`, inside `rexl3-runtimes-v0.1.6.tar.gz`; qualification evidence `dsv41-flash-1214-defused-sage-1.55-v1-evidence.tar.gz` sha256 `f0108b7555eb3f9cd0f68572ca19f490770dcc6c1fdfc556776222d94d1e5c54` (1022487 bytes), bound by the sealed approval and held on the private development release `engine-v0.1.6-1e9a390d`
+- deepseek-v4.1/deepseek-v4.1-flash-1214-tp2 v1: approval sha256 `fb0de13b44a78741705e2b457b5af3272e56b4488a2995fd8c11eabd5f928a1e`, inside `rexl3-runtimes-v0.1.6.tar.gz`; qualification evidence `dsv41-flash-1214-sage-2.84-v1-evidence.tar.gz` sha256 `2b232c98dab078cf396d74809a1a45aff050258f313690d1e13b482193c8e0dd` (1357822 bytes), bound by the sealed approval and held on the private development release `engine-v0.1.6-1e9a390d`
 - The qualification evidence archives are not published with this release and cannot be downloaded from it. Each one is verified against its sealed approval when the release is cut, stays on the private development release and is available to the maintainers. The sealed approval records its name, sha256, size and file inventory.
 
 ## Provenance

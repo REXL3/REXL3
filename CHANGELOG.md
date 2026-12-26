@@ -2,13 +2,54 @@
 
 ## [v0.1.6] - 2026-12-26
 
-- **Three new DeepSeek-V4.1-Flash-1214 runtimes on canonical engine `0.1.6-1e9a390d`:**
-  - `deepseek-v4.1-flash-1214` (`dsv41-flash-1214-sage-1.55`, single node, 262K): median `35.74 tok/s` decode, `2,602 tok/s` 50% / `2,466 tok/s` 100% prefill.
-  - `deepseek-v4.1-flash-1214-defused` (`dsv41-flash-1214-defused-sage-1.55`, single node, 262K): median `35.42 tok/s` decode, `2,643 tok/s` 50% / `2,483 tok/s` 100% prefill; fresh Q200 `183/200` (`91.5%`, BFCL `65.0%`).
-  - `deepseek-v4.1-flash-1214-tp2` (`dsv41-flash-1214-sage-2.84`, two nodes, 1M): median `44.58 tok/s` decode, `2,268 tok/s` 50% / `2,017 tok/s` 100% prefill.
+- **Three new DeepSeek-V4.1-Flash-1214 runtimes on canonical engine `0.1.6-1e9a390d` (all 10 gates including fresh Q200 measured directly on `1e9a390d`, 0 carried gates):**
+  - `deepseek-v4.1-flash-1214` (`dsv41-flash-1214-sage-1.55`, single node, 262K): median `35.74 tok/s` decode, `2,602 tok/s` 50% / `2,466 tok/s` 100% prefill; Q200 `183/200` (`91.5%`, BFCL `60.0%`).
+  - `deepseek-v4.1-flash-1214-defused` (`dsv41-flash-1214-defused-sage-1.55`, single node, 262K): median `35.42 tok/s` decode, `2,643 tok/s` 50% / `2,483 tok/s` 100% prefill; Q200 `183/200` (`91.5%`, BFCL `65.0%`).
+  - `deepseek-v4.1-flash-1214-tp2` (`dsv41-flash-1214-sage-2.84`, two nodes, 1M): median `44.58 tok/s` decode, `2,268 tok/s` 50% / `2,017 tok/s` 100% prefill; Q200 `186/200` (`93.0%`, BFCL `65.0%`).
 - **Faster DeepSeek-V4.1 TP2 decode with exact f16 prompt and decode exchange (68/68 exactness):** Sharded NextN drafting, attention QKV/o-projection, shared expert, MoE, and LM head across two GB10 ranks with row-count-invariant `f16` partial exchange on decode (`rows = 1..=16`) and exact `f16` prompt exchange (`REXL3_DSV41_TP_PREFILL_FP8=0` set in the shipped TP2 profile, avoiding row-scaled FP8 rounding on prompt slices longer than 16 tokens), verified `drafted_cold == drafted_cached == serial_cached == serial_cold` at full 1M context, plus 32 GiB disk-backed prefix snapshots.
 - **Lean 8-asset public release:** All 16 GB10 runtimes (13 carried forward from `v0.1.5` plus 3 new `DeepSeek-V4.1-Flash-1214` runtimes) pack into one deterministic `rexl3-runtimes-v0.1.6.tar.gz` archive alongside the `0.1.6-1e9a390d` and carried `0.1.5-5b710c61` engine binaries, corresponding source archives, and `rexl3-install.sh`.
 
+
+- The `local-validation` check now requires the other maintainer's approval on every release and model pull request, and
+  a review no longer turns it red on a pull request from a fork (#258).
+
+- The intake check's limit on open pull requests per outside author is now 5; it was 3 (#244). Trusted testers with
+  the contributor role stay exempt from it.
+
+- The update check now holds a release pull request while a quality run of a merged change is still open.
+  `updates/main.json` lists those runs, and a listed run can only be replaced by its report
+  (#259).
+
+- Added `tools/swarm_decision/`, a standard-library Python harness for Nemotron 3.5 Decision 8B on REXL3's
+  `POST /v1/decisions`: 25 fixed routing, output-judging and guardrail cases, a golden generator that records the
+  reference server's answers, a parity check that replays them against REXL3 and reports probability delta, argmax
+  match and p50/p95 latency (near-tie argmax flips whose live selected label sits within 0.02 of the reference
+  top label are reported separately and do not fail the gate), a decision regression gate with a 16-row
+  AGPL-3.0-only synthetic router prompt fixture written for REXL3, and a small decision-routed swarm
+  orchestrator. The 16-row fixture is a wiring and
+  label smoke test, not evidence of router quality; with 16 rows the `0.90` and `0.95` agreement defaults allow
+  one flip and zero flips. This is the tools half of the Nemotron 3.5 Decision series tracked in #239. The engine
+  work it calls is #243 (part (a), shared decision-read) plus the upcoming part (b) `nemotron_decision` family
+  and `/v1/decisions` endpoint pull request. Engine source and tools stay in separate pull requests.
+
+- Pull requests to main now get a `tested-engine` check: engine code that merges must be exactly the code the GB10 gates
+  were run on. It does nothing until main carries its first build record, `updates/main.json` (#255).
+
+- Once tested updates are on, an outside contributor's engine pull request can merge here as their own: it needs the
+  record of its tested build and a maintainer's approval of that exact commit. Until then it is imported as before. (#256)
+
+- The contributing guide now describes how tested fixes and new models will reach users from main between releases. It
+  takes effect with the first tested build (#257).
+
+- `verify` and `model-completeness` now run on pull requests from forks. The pinned checkout action refuses a fork's
+  head in a `pull_request_target` workflow unless the workflow opts in, so both required checks failed at checkout on
+  every outside pull request. They opt in on the candidate checkout only, where the head is read as data and never run.
+- `community-intake-labels` now applies labels when the intake check fails, and a failed `verify` prints its error
+  line. Both steps captured the exit status after a failing command, which the step shell never reached.
+
+- Two release-tooling tests that check the release-notes fragment parser no longer fail once a release cut has
+  emptied `changes/unreleased/`. Each now parses a pinned copy of the fragment it checked before, so `verify` on pull
+  requests to `main` passes again after a release.
 
 - `NOTICE` and `THIRD_PARTY_NOTICES.md` on main are again the versions of the engine source beside them. The attributions
   of kernels, a tokenizer and test data added with v0.1.5 were only in the engine source archive (#265).

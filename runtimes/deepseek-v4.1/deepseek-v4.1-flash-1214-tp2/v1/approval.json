@@ -1,10 +1,10 @@
 {
   "approve_tag": "engine-v0.1.6-1e9a390d",
-  "approved_at": "2026-12-26T06:32:59.336263+00:00",
+  "approved_at": "2026-12-26T09:47:08.438413+00:00",
   "approved_by": "vcruz305",
   "bundle": {
     "archive": "dsv41-flash-1214-sage-2.84-v1-bundle.tar.gz",
-    "bytes": 249614,
+    "bytes": 247327,
     "files": 31,
     "members": {
       ".gitignore": {
@@ -163,7 +163,7 @@
         "sha256": "a801d8791eff052f7ced51a5b7655291da7267f038b91e1a2947b9620d766f6f"
       }
     },
-    "sha256": "b401f7ad4cda3a71a9b9387d1e254ca5981b40084366e557e26383bc9f19ec06"
+    "sha256": "53b8af4ba156ccd572aa01a9415303c25c7694e00b3fe4299e34e24317c7b6fb"
   },
   "engine_binaries": {
     "bin/rexl3-cluster": {
@@ -8266,7 +8266,7 @@
   },
   "evidence_asset": {
     "archive": "dsv41-flash-1214-sage-2.84-v1-evidence.tar.gz",
-    "bytes": 1356649,
+    "bytes": 1357822,
     "files": 568,
     "members": {
       "doctor/doctor-cases.json": {
@@ -8355,14 +8355,14 @@
         "sha256": "5a3b6f4bdf1dfe44a03a03952663f4b783cd301543cf7afb01b60966df101c4d"
       },
       "q200/rows.jsonl": {
-        "bytes": 701082,
+        "bytes": 705346,
         "mode": 420,
-        "sha256": "c09520eb5281aee1365d5d2551ede820101a7e28dd5fa146f77691d43bf503f2"
+        "sha256": "c2397470bf6c1c30e0205c447d08105e95c0b7e3d15c8b6837891926d8d5a124"
       },
       "q200/summary.json": {
-        "bytes": 8761,
+        "bytes": 9841,
         "mode": 420,
-        "sha256": "c87e219e4d0bbe3e802e584902105268857ac2d983798c02e9569cc1993c231c"
+        "sha256": "d09694db05eabbedf95bc86d07b7cd889ab35afaf74e73c41dbb63271a03b6db"
       },
       "qualification/evidence/001f13235dfcfc8bd8735db84325f263d484b25a398ade0733abfa3af5b8d909.json": {
         "bytes": 637,
@@ -10644,11 +10644,6 @@
         "mode": 420,
         "sha256": "cc8a69b2b77acf5b8dd7ca99492465e9eee5fc23db66d418a73096a34caa7db3"
       },
-      "qualification/evidence/cd1c64e3bfefcff1bf172bcb3925cec75fc3046a637ad8a661b52ab5f981dc01.json": {
-        "bytes": 1501,
-        "mode": 420,
-        "sha256": "cd1c64e3bfefcff1bf172bcb3925cec75fc3046a637ad8a661b52ab5f981dc01"
-      },
       "qualification/evidence/cdcfadbcef89dd35d5316a6fcddeb8f21104af5bb4a2444871568af23dcaa56d.json": {
         "bytes": 2351,
         "mode": 420,
@@ -10773,6 +10768,11 @@
         "bytes": 2097437,
         "mode": 420,
         "sha256": "d8863aa7f25b2b6d98529d85613bb6b68151b7654f7681a8fe737eb791711afe"
+      },
+      "qualification/evidence/d95696d0b29eb9c9cd2912f9804531cdaa907c4b3a14d17396465f02e42a9766.json": {
+        "bytes": 1501,
+        "mode": 420,
+        "sha256": "d95696d0b29eb9c9cd2912f9804531cdaa907c4b3a14d17396465f02e42a9766"
       },
       "qualification/evidence/d9ed4376b67b37dd64f81afd8c2661896c2293dcf398c1aa3cc21e03e2e7640c.raw": {
         "bytes": 53588,
@@ -11092,12 +11092,12 @@
       "qualification/summary.json": {
         "bytes": 127640,
         "mode": 420,
-        "sha256": "a1f330f8ab1442382b2989d55bc459536b1ef7fdc5e27b7598b5ef5b91b742f8"
+        "sha256": "ca50fd869e4d1ad08679fa80849a7ef33d3ad3c35e6b856b4c7e866f4c82cc46"
       },
       "quality/quality-cases.json": {
         "bytes": 3341,
         "mode": 420,
-        "sha256": "789c2292187d388c59816ecbfde6b1cbc4990b755b9bcf38ecd42184c6e23f39"
+        "sha256": "f1cbccbc3cf0c509f06e74db2d845530b11ffd1c49ccf178ae684c03e653c69a"
       },
       "rank0.proc.json": {
         "bytes": 2007,
@@ -11110,7 +11110,7 @@
         "sha256": "f721eec283d648a7b4b6cba72d68e38fc331f772ea13440a7d0ef3b9a3b6fe4f"
       }
     },
-    "sha256": "fd786287b7f04ac893ced6217b7a5de72530d7f01536b20315bcf87c220d81aa"
+    "sha256": "2b232c98dab078cf396d74809a1a45aff050258f313690d1e13b482193c8e0dd"
   },
   "identities": {
     "binary_sha256": "c569d99a85238bd715e0a5b5a994a018aa17e61400f55ba06a6b93286cd06a0e",
@@ -11151,7 +11151,7 @@
       },
       "receipt": {
         "path": "qualification/summary.json",
-        "sha256": "a1f330f8ab1442382b2989d55bc459536b1ef7fdc5e27b7598b5ef5b91b742f8"
+        "sha256": "ca50fd869e4d1ad08679fa80849a7ef33d3ad3c35e6b856b4c7e866f4c82cc46"
       }
     }
   },

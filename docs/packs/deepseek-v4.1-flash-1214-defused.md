@@ -1,6 +1,6 @@
 # Pack sheet: `dsv41-flash-1214-defused-sage-1.55`
 
-Checked against model version `v1` in release `v0.1.6` (source commit `1e9a390d13a3`, engine release `engine-v0.1.6-1e9a390d`, bundle `dsv41-flash-1214-defused-sage-1.55-v1-bundle.tar.gz` inside the unified release archive `rexl3-runtimes-v0.1.6.tar.gz`, sealed approval sha256 `f63ed19c452bf4fecbb92f53040c9b60e5460130827ccb2c912b46104ef0b690`).
+Checked against model version `v1` in release `v0.1.6` (source commit `1e9a390d13a3`, engine release `engine-v0.1.6-1e9a390d`, bundle `dsv41-flash-1214-defused-sage-1.55-v1-bundle.tar.gz` inside the unified release archive `rexl3-runtimes-v0.1.6.tar.gz`, sealed approval sha256 `ca501ec19cfd5cac9aedca358ee57aa699fe1b12affb58a4e5101ea2b4a43228`).
 
 ## 1. Identity
 
@@ -10,7 +10,7 @@ Checked against model version `v1` in release `v0.1.6` (source commit `1e9a390d1
 | Served model name | `DSV4.1-Flash-1214-DEFUSED-SAGE-REXL3-1.55bpw` | `profile.json` (`--served-model-name`) |
 | Versions | `v1` (latest, v0.1.6) | `runtimes/deepseek-v4.1/deepseek-v4.1-flash-1214-defused/LATEST` |
 | Release tag | version 1 ships in `v0.1.6` (there is no per-runtime tag) | `releases/v0.1.6/manifest.json` |
-| Release assets (version 1) | One archive for every runtime of the release, `rexl3-runtimes-v0.1.6.tar.gz`; version 1's sealed approval and its bundle `dsv41-flash-1214-defused-sage-1.55-v1-bundle.tar.gz` are members of it. The qualification evidence archive `dsv41-flash-1214-defused-sage-1.55-v1-evidence.tar.gz` is held on the development release (`engine-v0.1.6-1e9a390d`), and the sealed approval pins its sha256 (`b204ce7e…`) and every file in it | `releases/v0.1.6/manifest.json`, `approval.json` |
+| Release assets (version 1) | One archive for every runtime of the release, `rexl3-runtimes-v0.1.6.tar.gz`; version 1's sealed approval and its bundle `dsv41-flash-1214-defused-sage-1.55-v1-bundle.tar.gz` are members of it. The qualification evidence archive `dsv41-flash-1214-defused-sage-1.55-v1-evidence.tar.gz` is held on the development release (`engine-v0.1.6-1e9a390d`), and the sealed approval pins its sha256 (`f0108b75…`) and every file in it | `releases/v0.1.6/manifest.json`, `approval.json` |
 | What it serves | DeepSeek-V4.1-Flash-1214-Defused (`DeepseekV41ForCausalLM`, engine family `deepseek_v41`), EXL3 1.55 bits per weight quantized with SAGE (single node). SAGE is our own mixed-precision quantization method for EXL3. The method is not published. | `MODEL.json`, `model.lock.json` |
 | Model repository and revision | `vcruz305/DSV4.1-Flash-1214-DEFUSED-SAGE-REXL3-1.55bpw` at `b821e5adfb46fbc26477c213deae54d89f50c221` | `model.lock.json` |
 | Draft or second model | none (speculative decoding uses the pack's own MTP layer) | `model.lock.json` |
@@ -72,7 +72,7 @@ Measured on NVIDIA DGX Spark (GB10) with canonical `v0.1.6` engine build `1e9a39
 | Prefix cache gate | PASS (83 checks, 0 failures, 25 hits) |
 | Doctor / Lifecycle / Capability / Boundary / Context / Vision | all PASS |
 
-Quality: Fresh T3 Q200 run on this exact pack (`b821e5ad`, reasoning effort off, `max_tokens` 8,192): total 183/200 (91.5%) — gsm8k 98.75% (79/80), humaneval 97.5% (39/40), ifeval 87.5% (35/40), hard_reasoning 85.0% (17/20), BFCL hard20 65.0% (13/20).
+Quality: Fresh Q200 measured directly on `1e9a390d` (`c569d99a…`, reasoning effort off, `max_tokens` 8,192): total 183/200 (91.5%) — gsm8k 98.75% (79/80), humaneval 97.5% (39/40), ifeval 87.5% (35/40), hard_reasoning 85.0% (17/20; budget-cut rows `hard-04` and `hard-13` counted incorrect), BFCL hard20 65.0% (13/20).
 
 ## 7. Limits of this release
 

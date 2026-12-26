@@ -27,10 +27,13 @@ give the same binaries.
 Rules for contributing are in
 [CONTRIBUTING.md](CONTRIBUTING.md); how a recipe gets here is in [docs/PROMOTION.md](docs/PROMOTION.md).
 
-> **Status: v0.1.4 is the latest release.** The v0.1.4 models below are published as assets of
-> the [v0.1.4 release](https://github.com/REXL3/REXL3/releases/tag/v0.1.4), built from engine
-> commit `5dc1d10c4cee1364e7a5d69066777a7d1f6afd0e`. Every recipe in it was sealed on that one
-> engine build. The earlier versions stay available: the
+> **Status: v0.1.6 is the latest release.** The v0.1.6 models below are published in the
+> [v0.1.6 release](https://github.com/REXL3/REXL3/releases/tag/v0.1.6). The three DeepSeek-V4.1-Flash-1214 recipes were
+> sealed on engine commit `1e9a390d13a331532966f54b563ee381bec0f27c`; the other thirteen are those of the
+> [v0.1.5 release](https://github.com/REXL3/REXL3/releases/tag/v0.1.5), unchanged, on engine commit
+> `5b710c61554ea4a65ba798a32e3405a12ce3a9c1`. The earlier versions stay available: the
+> [v0.1.4 release](https://github.com/REXL3/REXL3/releases/tag/v0.1.4), built from engine commit
+> `5dc1d10c4cee1364e7a5d69066777a7d1f6afd0e`; the
 > [v0.1.3 release](https://github.com/REXL3/REXL3/releases/tag/v0.1.3), built from engine commit
 > `0c8bc43cf37318210544cd54da80b5b0bb6ccd76`; the
 > [v0.1.1 release](https://github.com/REXL3/REXL3/releases/tag/v0.1.1) and the
@@ -39,38 +42,44 @@ Rules for contributing are in
 > [v0.1.0 release](https://github.com/REXL3/REXL3/releases/tag/v0.1.0), built from engine commit
 > `afc9b5dfb69d070a306ffe6696d9b4f96db4ddec`.
 
-## v0.1.4 models
+## v0.1.6 models
 
 | Model | Version | Architecture | Runtime id | Profiles: context, nodes, port | Vision | Pack sheet |
 | --- | --- | --- | --- | --- | --- | --- |
-| Qwen3.8-27B | v6 | `qwen3_5` (family `qwen`) | `qwen38-27b-dflash2-exl3-4.00` | `qwen38-single-262k`: 262,144 tokens, one node, port 8889 | on | [qwen3.8-27b](docs/packs/qwen3.8-27b.md) |
-| Qwen3.8-Flash-Next | v5 | `qwen4_exp` (family `qwen_flash_next`) | `qwen38-flash-next-sage-rexl3-3.67` | `qwen38-flash-next-single-262k` (default, DFlash2, 16 slots) and `qwen38-flash-next-single-262k-mtp` (MTP, 2 slots): 262,144 tokens, one node, port 8899 | off | [qwen3.8-flash-next](docs/packs/qwen3.8-flash-next.md) |
-| Qwen4-35B-A3B | v1 | `qwen4_moe` (family `qwen4_moe`) | `qwen4-35b-a3b-sage-rexl3-5.89` | `qwen4-35b-a3b-single-262k-mtp` (default, MTP) and `qwen4-35b-a3b-single-262k` (DFlash2): 262,144 tokens, one node, 16 slots, port 8965 | off | [qwen4-35b-a3b](docs/packs/qwen4-35b-a3b.md) |
-| CYBER-FROST-3.8 | v2 | `qwen4_exp` (family `qwen_flash_next`) | `cyberfrost-3.8-sage-rexl3-3.35` | `cyberfrost-3.8-single-262k` (default, MTP) and `cyberfrost-3.8-dflash-single-262k` (DFlash2): 262,144 tokens, one node, port 8899 | off | [cyber-frost-3.8](docs/packs/cyber-frost-3.8.md) |
-| GLM-5.3-Flash | v4 | `glm` (glm5_next) | `glm53-flash-sage-2.25` | `glm53-flash-single` (default) and `glm53-flash-2.48-dflash-single`: 262,144 tokens, one node, port 8950 | on | [glm-5.3-flash](docs/packs/glm-5.3-flash.md) |
-| GLM-5.3-Flash, two nodes | v3 | `glm` (glm5_next) | `glm53-flash-tp2-sage-2.25` | `glm53-flash-tp2-1m`: 1,048,576 tokens, two nodes, port 8950 | on | [glm-5.3-flash-tp2](docs/packs/glm-5.3-flash-tp2.md) |
-| RED-SNOW-5.3-Flash, two nodes | v3 | `glm` (glm5_next) | `redsnow-5.3-flash-tp2-sage-4.91` | `redsnow-tp2-512k`: 524,288 tokens, two nodes, port 8952 | on | [red-snow-5.3-flash-tp2](docs/packs/red-snow-5.3-flash-tp2.md) |
-| Nemotron-3.5-Super-VL | v4 | `nemotron_h_omni` | `nemotron35-super-vl-sage-3.85` | `nemotron35-super-vl-single-1m`: 1,048,576 tokens, one node, port 9100 | on | [nemotron-3.5-super-vl](docs/packs/nemotron-3.5-super-vl.md) |
-| MiniCPM-V-4.7-35B-A3B | v3 | `minicpmv4_7` | `minicpmv47-35b-a3b-rexl3-sage-6.08` | `minicpmv47-single-262k`: 262,144 tokens, one node, port 8889 | on | [minicpm-v-4.7-35b-a3b](docs/packs/minicpm-v-4.7-35b-a3b.md) |
-| DeepSeek-V4.1-Flash-1017 | v3 | `deepseek_v41` (family `deepseek-v4.1`) | `dsv41-flash-1017-sage-1.55` | `dsv41-single-262k`: 262,144 tokens, one node, port 8940 | off | [deepseek-v4.1-flash-1017](docs/packs/deepseek-v4.1-flash-1017.md) |
-| DeepSeek-V4.1-Flash-1017, two nodes | v3 | `deepseek_v41` (family `deepseek-v4.1`) | `dsv41-flash-1017-sage-rexl3-1.55` | `dsv41-tp2-1m`: 1,048,576 tokens, two nodes, port 8940 | off | [deepseek-v4.1-flash-1017-tp2](docs/packs/deepseek-v4.1-flash-1017-tp2.md) |
-| Ling-3.1-Flash-1019 | v3 | `bailing_moe_v3` | `ling31-flash-1019-sage-1.51` | `ling31-single-262k`: 262,144 tokens, one node, port 8889 | off | [ling-3.1-flash-1019](docs/packs/ling-3.1-flash-1019.md) |
-| Inkling-2-Mini | v1 | `inkling2_loop` | `inkling2-mini-sage-4.23` | `inkling2-mini-single-262k`: 262,144 tokens, one node, port 8961 | on | [inkling-2-mini](docs/packs/inkling-2-mini.md) |
+| Qwen3.8-27B | v7 | `qwen3_5` (family `qwen`) | `qwen38-27b-dflash2-exl3-4.00` | `qwen38-single-262k`: 262,144 tokens, one node, port 8889 | on | [qwen3.8-27b](docs/packs/qwen3.8-27b.md) |
+| Qwen3.8-Flash-Next | v6 | `qwen4_exp` (family `qwen_flash_next`) | `qwen38-flash-next-sage-rexl3-3.67` | `qwen38-flash-next-single-262k` (default, DFlash2, 16 slots) and `qwen38-flash-next-single-262k-mtp` (MTP, 2 slots): 262,144 tokens, one node, port 8899 | off | [qwen3.8-flash-next](docs/packs/qwen3.8-flash-next.md) |
+| Qwen4-35B-A3B | v2 | `qwen4_moe` (family `qwen4_moe`) | `qwen4-35b-a3b-sage-rexl3-5.89` | `qwen4-35b-a3b-single-262k-mtp` (default, MTP) and `qwen4-35b-a3b-single-262k` (DFlash2): 262,144 tokens, one node, 16 slots, port 8965 | off | [qwen4-35b-a3b](docs/packs/qwen4-35b-a3b.md) |
+| CYBER-FROST-3.8 | v3 | `qwen4_exp` (family `qwen_flash_next`) | `cyberfrost-3.8-sage-rexl3-3.35` | `cyberfrost-3.8-single-262k` (default, MTP) and `cyberfrost-3.8-dflash-single-262k` (DFlash2): 262,144 tokens, one node, port 8899 | off | [cyber-frost-3.8](docs/packs/cyber-frost-3.8.md) |
+| GLM-5.3-Flash | v5 | `glm` (glm5_next) | `glm53-flash-sage-2.25` | `glm53-flash-single` (default) and `glm53-flash-2.48-dflash-single`: 262,144 tokens, one node, port 8950 | on | [glm-5.3-flash](docs/packs/glm-5.3-flash.md) |
+| GLM-5.3-Flash, two nodes | v4 | `glm` (glm5_next) | `glm53-flash-tp2-sage-2.25` | `glm53-flash-tp2-1m`: 1,048,576 tokens, two nodes, port 8950 | on | [glm-5.3-flash-tp2](docs/packs/glm-5.3-flash-tp2.md) |
+| RED-SNOW-5.3-Flash, two nodes | v4 | `glm` (glm5_next) | `redsnow-5.3-flash-tp2-sage-4.91` | `redsnow-tp2-512k`: 524,288 tokens, two nodes, port 8952 | on | [red-snow-5.3-flash-tp2](docs/packs/red-snow-5.3-flash-tp2.md) |
+| Nemotron-3.5-Super-VL | v5 | `nemotron_h_omni` | `nemotron35-super-vl-sage-3.85` | `nemotron35-super-vl-single-1m`: 1,048,576 tokens, one node, port 9100 | on | [nemotron-3.5-super-vl](docs/packs/nemotron-3.5-super-vl.md) |
+| MiniCPM-V-4.7-35B-A3B | v4 | `minicpmv4_7` | `minicpmv47-35b-a3b-rexl3-sage-6.08` | `minicpmv47-single-262k`: 262,144 tokens, one node, port 8889 | on | [minicpm-v-4.7-35b-a3b](docs/packs/minicpm-v-4.7-35b-a3b.md) |
+| DeepSeek-V4.1-Flash-1214 | v1 | `deepseek_v41` (family `deepseek-v4.1`) | `dsv41-flash-1214-sage-1.55` | `dsv41-1214-single-262k`: 262,144 tokens, one node, port 8940 | off | [deepseek-v4.1-flash-1214](docs/packs/deepseek-v4.1-flash-1214.md) |
+| DeepSeek-V4.1-Flash-1214-Defused | v1 | `deepseek_v41` (family `deepseek-v4.1`) | `dsv41-flash-1214-defused-sage-1.55` | `dsv41-1214-defused-single-262k`: 262,144 tokens, one node, port 8940 | off | [deepseek-v4.1-flash-1214-defused](docs/packs/deepseek-v4.1-flash-1214-defused.md) |
+| DeepSeek-V4.1-Flash-1214, two nodes | v1 | `deepseek_v41` (family `deepseek-v4.1`) | `dsv41-flash-1214-sage-2.84` | `dsv41-1214-2.84-tp2-1m`: 1,048,576 tokens, two nodes, port 8940 | off | [deepseek-v4.1-flash-1214-tp2](docs/packs/deepseek-v4.1-flash-1214-tp2.md) |
+| DeepSeek-V4.1-Flash-1017 | v4 | `deepseek_v41` (family `deepseek-v4.1`) | `dsv41-flash-1017-sage-1.55` | `dsv41-single-262k`: 262,144 tokens, one node, port 8940 | off | [deepseek-v4.1-flash-1017](docs/packs/deepseek-v4.1-flash-1017.md) |
+| DeepSeek-V4.1-Flash-1017, two nodes | v4 | `deepseek_v41` (family `deepseek-v4.1`) | `dsv41-flash-1017-sage-rexl3-1.55` | `dsv41-tp2-1m`: 1,048,576 tokens, two nodes, port 8940 | off | [deepseek-v4.1-flash-1017-tp2](docs/packs/deepseek-v4.1-flash-1017-tp2.md) |
+| Ling-3.1-Flash-1019 | v4 | `bailing_moe_v3` | `ling31-flash-1019-sage-1.51` | `ling31-single-262k`: 262,144 tokens, one node, port 8889 | off | [ling-3.1-flash-1019](docs/packs/ling-3.1-flash-1019.md) |
+| Inkling-2-Mini | v2 | `inkling2_loop` | `inkling2-mini-sage-4.23` | `inkling2-mini-single-262k`: 262,144 tokens, one node, port 8961 | on | [inkling-2-mini](docs/packs/inkling-2-mini.md) |
 
 Notes on this table:
 
-- **Qwen4-35B-A3B** and **Inkling-2-Mini** are new in v0.1.4.
-- **Qwen3.8-Flash-Next** version 5 serves a new pack, `r0b0tlab/Qwen3.8-Flash-Next-EXL3-3.67bpw-SAGE-REXL3`, under a
-  new runtime id. Its default choice now drafts with DFlash2 at 16 slots; the MTP head is the opt-in choice. The
+- The three **DeepSeek-V4.1-Flash-1214** recipes are new in v0.1.6.
+- In v0.1.5 every recipe moved to one engine build. Replies change on both **DeepSeek-V4.1-Flash-1017** recipes, and on the
+  Qwen, Ling-3.1 and MiniCPM-V chat formats a tool result must be sent as a `tool` message: see the v0.1.5 release notes,
+  "Breaking changes".
+- **Qwen3.8-Flash-Next** serves, from version 5 (v0.1.4) on, the pack `r0b0tlab/Qwen3.8-Flash-Next-EXL3-3.67bpw-SAGE-REXL3`, under a
+  runtime id of its own. Its default choice drafts with DFlash2 at 16 slots; the MTP head is the opt-in choice. The
   `qwen38-flash-next-single-262k-draft` choice of earlier versions is gone.
-- **GLM-5.3-Flash, single node,** and **CYBER-FROST-3.8** have both of their choices in v0.1.4, including the
-  opt-in drafting choices that were not part of v0.1.3.
+- **GLM-5.3-Flash, single node,** and **CYBER-FROST-3.8** have two choices each; the second is the opt-in
+  drafting choice.
 - **Inkling-2-Mini:** its `profile.json` also lists two choices for a 24 GiB card (`inkling2-mini-sm86-single-64k`
-  and `inkling2-mini-sm86-dflash-single-64k`), which are not part of v0.1.4; use the GB10 choice.
-- **RED-SNOW-5.3-Flash** has no single-node recipe in v0.1.4.
+  and `inkling2-mini-sm86-dflash-single-64k`), which are not part of the release; use the GB10 choice.
+- **RED-SNOW-5.3-Flash** has no single-node recipe.
 - **Two-node profiles need an API key** from v0.1.4 (below, and the v0.1.4 release notes, "Breaking changes").
 - A pack sheet names the version it describes. Where that is an earlier version than this table's, the
-  v0.1.4 release notes hold the current version's figures.
+  release notes hold the current version's figures.
 
 ## First release (v0.1.0) models
 
@@ -147,14 +156,14 @@ install a released recipe from the release's assets, never from a development ch
 Everything is public: installing needs no GitHub account, no login and no GitHub CLI, only `curl`,
 Python 3.11 or later, `bash` and coreutils, as on any Ubuntu 24.04 host. From v0.1.4 each release carries
 an install script, `rexl3-install.sh`. This command downloads it, checks its SHA-256, and only then runs
-it. The SHA-256 in the command is that of the v0.1.4 script, the value the v0.1.4 release notes list
+it. The SHA-256 in the command is that of the v0.1.6 script, the value the v0.1.6 release notes list
 under "Assets and checksums"; for a later release, use the value its notes list:
 
 ```bash
-TAG=v0.1.4
+TAG=v0.1.6
 RUNTIME_ID=<runtime-id>                  # from the model table, e.g. qwen38-27b-dflash2-exl3-4.00
 curl -fsSLO --proto '=https' "https://github.com/REXL3/REXL3/releases/download/$TAG/rexl3-install.sh" &&
-  echo "bca39649b3ba1cc62ca5313af65b5555e5def170a7501c1a3ce8af9dc87927b2  rexl3-install.sh" | sha256sum -c - &&
+  echo "5191e99989ca71892bb40fc88250dedb0c0280af679986acce8f9c37d3be0386  rexl3-install.sh" | sha256sum -c - &&
   bash rexl3-install.sh --tag "$TAG" --runtime-id "$RUNTIME_ID"
 ```
 

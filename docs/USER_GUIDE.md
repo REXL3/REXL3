@@ -9,7 +9,7 @@ size, which request switches it honours, its measured behaviour) is in that reci
 `profile.json`, `KNOWN_ISSUES.md` and `docs/` (inside the bundle you extract). Read this guide once,
 then keep the recipe's `KNOWN_ISSUES.md` beside you.
 
-> **Status: v0.1.4 is the latest release; v0.1.0 to v0.1.3 remain available.** The GitHub
+> **Status: v0.1.6 is the latest release; v0.1.0 to v0.1.5 remain available.** The GitHub
 > releases page names the exact tags; use the tag of the release that holds your model. Where this guide
 > says "from v0.1.3" or "from v0.1.4", a recipe from an earlier release behaves as that release's notes
 > describe.
@@ -69,17 +69,17 @@ such as `v0.1.3`. A line starting with `#` inside a code block is a comment.
 ## 3. Quick start
 
 For a single-node recipe, run this. It downloads the release's install script, checks its SHA-256
-against the value the v0.1.4 release notes list for `rexl3-install.sh` under "Assets and checksums"
+against the value the v0.1.6 release notes list for `rexl3-install.sh` under "Assets and checksums"
 (for a later release, put in the value its notes list), and only then runs it. If `sha256sum` prints
 `FAILED`, the script does not run. Releases before v0.1.4 do not carry the script; use section 4.4.
 Section 4.2 says what the script checks; to read it first, run the `curl` line alone, open the file,
 then run the rest.
 
 ```bash
-TAG=v0.1.4
+TAG=v0.1.6
 RUNTIME_ID=<runtime-id>                  # from the model table, e.g. qwen38-27b-dflash2-exl3-4.00
 curl -fsSLO --proto '=https' "https://github.com/REXL3/REXL3/releases/download/$TAG/rexl3-install.sh" &&
-  echo "bca39649b3ba1cc62ca5313af65b5555e5def170a7501c1a3ce8af9dc87927b2  rexl3-install.sh" | sha256sum -c - &&
+  echo "5191e99989ca71892bb40fc88250dedb0c0280af679986acce8f9c37d3be0386  rexl3-install.sh" | sha256sum -c - &&
   bash rexl3-install.sh --tag "$TAG" --runtime-id "$RUNTIME_ID"
 ```
 
@@ -194,7 +194,7 @@ first failed check (`sha256sum` prints `FAILED`) stops it without closing your t
 placed in the install directory until every check has passed:
 
 ```bash
-TAG=v0.1.4
+TAG=v0.1.6
 RUNTIME_ID=<runtime-id>                  # from the model table, e.g. qwen38-27b-dflash2-exl3-4.00
 ( set -euo pipefail                      # a subshell: a failed check stops it here, not your shell
 BASE="https://github.com/REXL3/REXL3/releases/download/$TAG"

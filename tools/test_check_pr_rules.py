@@ -156,6 +156,12 @@ class ScopeTest(unittest.TestCase):
         ]
         results = self.check('release/v0.1.2', files, title='BUMP: Cut the v0.1.2 release')
         self.assertEqual(self.names(results, 'scope'), [''])
+        notices = [f('NOTICE'), f('THIRD_PARTY_NOTICES.md')]
+        results = self.check('release/v0.1.2', files + notices, title='BUMP: Cut the v0.1.2 release')
+        self.assertEqual(self.names(results, 'scope'), [''])
+        for path in ('LICENSE', 'docs/NOTICE', 'tools/THIRD_PARTY_NOTICES.md'):
+            results = self.check('release/v0.1.2', files + [f(path)])
+            self.assertEqual(self.names(results, 'scope'), ['out of scope: ' + path])
         results = self.check('release/v0.1.2', files + [f('runtimes/templates/APPROVED.json')])
         self.assertTrue(any('out of scope' in reason for reason in self.names(results, 'scope')))
 

@@ -129,7 +129,7 @@ model lock of one pack stand for the other.
 | `model/<model>-approval` | legacy standalone registration of one dev approval (merges first; see the note below) | `runtimes/templates/approvals/<family>/<model>.json`, `runtimes/templates/APPROVALS.json` |
 | `model/<model>` | bring one validated model into prod; no registry edits | `runtimes/<family>/<model>/**`, `docs/packs/<model>.md`, `changes/unreleased/<model>.md` |
 | `engine/<topic>` | universal production changes: tools, workflows, policy, docs, templates | anything except `runtimes/*/*/v*/**`, `runtimes/templates/APPROVALS.json` and `runtimes/templates/approvals/**` |
-| `release/v<X.Y.Z>` | single-PR product cut, opened by a maintainer only | release manifest/notes, `CHANGELOG.md`, consumed fragment deletions, promoted `runtimes/<family>/<model>/**`, modular/top-level anchors, `docs/packs/**`, and the corresponding engine source under `crates/`, `testdata/` and the listed source-metadata files |
+| `release/v<X.Y.Z>` | single-PR product cut, opened by a maintainer only | release manifest/notes, `CHANGELOG.md`, consumed fragment deletions, promoted `runtimes/<family>/<model>/**`, modular/top-level anchors, `docs/packs/**`, and the corresponding engine source under `crates/`, `testdata/` and the listed source-metadata files, with the `NOTICE` and `THIRD_PARTY_NOTICES.md` that belong to it |
 
 - A release scope is an explicitly agreed group of models listed in the release manifest. v0.1.0's
   current manifest holds the five already-sealed models (section 2). The normal cut is one

@@ -93,7 +93,7 @@ fn inkling2_probe_dir() -> PathBuf {
 #[test]
 fn every_shipped_family_names_a_registered_chat_format() {
     let registry = Registry::global();
-    assert_eq!(registry.families().len(), 10, "a new family needs a config fixture dir listed in this test");
+    assert_eq!(registry.families().len(), 11, "a new family needs a config fixture dir listed in this test");
     let formats = FormatRegistry::builtin();
     for dir in [
         "qwen38",
@@ -106,6 +106,7 @@ fn every_shipped_family_names_a_registered_chat_format() {
         "ling31-flash-1019",
         "inkling2_loop",
         "qwen4_moe",
+        "minicpm5_moe",
     ] {
         let path = match dir {
             "nemotron_omni" => nemotron_probe_dir(),

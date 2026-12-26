@@ -370,8 +370,8 @@ pub fn forward_batch(
     }
 }
 
-/// The most rows [`forward_batch_plan`] groups into one launch: two 16-row decode passes (`NT = 2`).
-const PLAN_MAX_ROWS: usize = 32;
+/// The most rows [`forward_batch_plan`] groups into one launch: up to four 16-row decode passes (`NT = 1..=4`).
+const PLAN_MAX_ROWS: usize = 64;
 
 /// The workspace [`forward_batch_plan`] needs for `m` rows and `sk` splits: every layer's planned decode
 /// workspace side by side, each 256-byte aligned. With `sk == 1` there are no split partials, so a layer's region
@@ -380,7 +380,7 @@ pub fn batch_workspace_bytes_plan(layers: &[&Exl3Weights], m: usize, sk: usize) 
     layers.iter().map(|w| w.workspace_bytes_plan(m, sk).div_ceil(256) * 256).sum()
 }
 
-/// The decode path on `n` independent BF16 layers of one K at once with an explicit `(sk, wk)` plan, 1 <= m <= 32,
+/// The decode path on `n` independent BF16 layers of one K at once with an explicit `(sk, wk)` plan, 1 <= m <= 64,
 /// row invariant: one launch rotates every layer's input (`xs[i]` `[m, K]` by its own `suh`, into its own
 /// workspace region; `gb_exl3_rotate_in_n` up to 16 rows, `gb_exl3_rotate_in_frag_n` above), then every layer's
 /// decode runs as ONE launch of all their blocks (`gb_exl3_linear_grouped_plan`): with `sk == 1` each block
@@ -527,7 +527,7 @@ pub fn forward_batch_plan(
 }
 
 /// The decode path on `n` independent BF16 layers of one K at once over inputs ALREADY rotated into the decode
-/// kernel's layout, with an explicit `(sk, wk)` plan, 1 <= m <= 32: `xhs[i]` is `[m, K]` fp16 row-major (the
+/// kernel's layout, with an explicit `(sk, wk)` plan, 1 <= m <= 64: `xhs[i]` is `[m, K]` fp16 row-major (the
 /// `rot_in` layout) up to 16 rows and the mma A-fragment order of the two 16-row tiles (the `rot_in_frag` layout)
 /// at 17..32 rows, so no `rot_in` launch runs at all (the caller rotated the activations into it, via
 /// `forward_plan_prerotated`'s contract). Every layer's decode runs as ONE launch of all their blocks

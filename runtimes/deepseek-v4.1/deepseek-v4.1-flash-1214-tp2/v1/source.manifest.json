@@ -41,9 +41,9 @@
       "sha256": "c013766a92d9d20fec0246431beff887ccdfc97477558f4deea26404ba95fb1a"
     },
     "config/cluster.tp2-1m.json": {
-      "bytes": 2317,
+      "bytes": 2358,
       "mode": 420,
-      "sha256": "9053259df167d35506345db067237f0ad7b201c9afb21150dd0938db62651863"
+      "sha256": "c0ad33bf8439f45db6064a201b75b37b65ce3bd828cb2741dded0c51b42207db"
     },
     "dependencies.lock.json": {
       "bytes": 2959,
@@ -76,9 +76,9 @@
       "sha256": "4abad2195c0f63d0f6986a271d48b0f10f4edba4a8a9c8b20017497b3fbbf305"
     },
     "profile.json": {
-      "bytes": 2755,
+      "bytes": 2798,
       "mode": 420,
-      "sha256": "296cb614540a0fb54071784d0eadd9dd9644a74f9d65f01e9dc7594bb2b930d5"
+      "sha256": "ac90c040c7a4c1a14f5d9fa3168172e28097423a3a9efbeefe6bf4db08a9383c"
     },
     "requirements-runtime.lock": {
       "bytes": 1426,

@@ -1,19 +1,15 @@
 {
   "approvals": {
     "deepseek-v4.1/deepseek-v4.1-flash-1214-tp2/v1": {
-      "approval_sha256": "d5d53ea5980df28b7cd9940c7dd50522eff1014f01254d565ed2b8180d499b96",
-      "approve_tag": "engine-v0.1.6-9e66862c",
-      "binary_sha256": "eb410d0f61911b25f48a6078076c3e32673ea31fd280816f50a18f8c19b263d1",
-      "profiles": {
-        "dsv41-1214-2.84-tp2-1m": {
-          "receipt": {
-            "sha256": "635ea4fb04a1853a7d3140bc0193ba031fc9902c613139eb667e01f251238ecd"
-          }
-        }
-      },
+      "approval_sha256": "6a6628559cb2b465590cf7bbcd78b460d1685124710a99b1fc54b8d20756d7cd",
+      "approve_tag": "engine-v0.1.6-1e9a390d",
+      "binary_sha256": "c569d99a85238bd715e0a5b5a994a018aa17e61400f55ba06a6b93286cd06a0e",
+      "profiles": [
+        "dsv41-1214-2.84-tp2-1m"
+      ],
       "runtime_id": "dsv41-flash-1214-sage-2.84",
-      "source_commit": "9e66862c5ddf02b030aecd1689170deab5e04c56",
-      "source_tree": "407a0296d4d4ca623ee5201e84bc8bd198ece39b"
+      "source_commit": "1e9a390d13a331532966f54b563ee381bec0f27c",
+      "source_tree": "0442b0b6d39cf95d24a315bb80ae14e26086c3cf"
     }
   },
   "schema": "rexl3.approval-registry.v1"

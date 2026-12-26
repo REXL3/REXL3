@@ -51,7 +51,8 @@
       "REXL3_DSV41_KV": "q4",
       "REXL3_DSV41_SPEC_LEARN": "1",
       "REXL3_DSV41_MOE_TOPP": "1.0",
-      "REXL3_DSV41_PREFIX_DISK_GIB": "32"
+      "REXL3_DSV41_PREFIX_DISK_GIB": "32",
+      "REXL3_DSV41_TP_PREFILL_FP8": "0"
     }
   },
   "tp": {

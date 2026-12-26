@@ -64,10 +64,11 @@
         "NCCL_MAX_NCHANNELS": "4",
         "NCCL_SOCKET_IFNAME": "@FABRIC_INTERFACE@",
         "NCCL_IB_HCA": "=@HCA@",
-        "REXL3_DSV41_PREFIX_DISK_GIB": "32"
+        "REXL3_DSV41_PREFIX_DISK_GIB": "32",
+        "REXL3_DSV41_TP_PREFILL_FP8": "0"
       },
       "files": {
-        "config/cluster.tp2-1m.json": "9053259df167d35506345db067237f0ad7b201c9afb21150dd0938db62651863"
+        "config/cluster.tp2-1m.json": "c0ad33bf8439f45db6064a201b75b37b65ce3bd828cb2741dded0c51b42207db"
       },
       "capabilities": {
         "text": true,

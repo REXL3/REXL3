@@ -1,21 +1,21 @@
 {
   "engine": {
     "artifacts": {
-      "rexl3-cluster-0.1.6-9e66862c-linux-aarch64-sm121": "da9660f685a24a830979328430018d7d1f762d2513798f359900b1a5426eca0a",
+      "rexl3-cluster-0.1.6-1e9a390d-linux-aarch64-sm121": "da9660f685a24a830979328430018d7d1f762d2513798f359900b1a5426eca0a",
       "rexl3-install.sh": "5191e99989ca71892bb40fc88250dedb0c0280af679986acce8f9c37d3be0386",
-      "rexl3-serve-0.1.6-9e66862c-linux-aarch64-sm121": "eb410d0f61911b25f48a6078076c3e32673ea31fd280816f50a18f8c19b263d1"
+      "rexl3-serve-0.1.6-1e9a390d-linux-aarch64-sm121": "c569d99a85238bd715e0a5b5a994a018aa17e61400f55ba06a6b93286cd06a0e"
     },
-    "dev_commit": "9e66862c5ddf02b030aecd1689170deab5e04c56",
-    "dev_tree": "407a0296d4d4ca623ee5201e84bc8bd198ece39b",
-    "engine_release_tag": "engine-v0.1.6-9e66862c",
+    "dev_commit": "1e9a390d13a331532966f54b563ee381bec0f27c",
+    "dev_tree": "0442b0b6d39cf95d24a315bb80ae14e26086c3cf",
+    "engine_release_tag": "engine-v0.1.6-1e9a390d",
     "source_archives": {
       "rexl3-engine-source-0.1.5-5b710c61.tar.gz": {
         "bytes": 14460183,
         "sha256": "78e81b2165ef59b038e0505b099d177b422b8a57f7232ea6b4d9c2ab50f1d56f"
       },
-      "rexl3-engine-source-0.1.6-9e66862c.tar.gz": {
-        "bytes": 15116444,
-        "sha256": "16c677b6bdb6ad73e87e4e7cc45663be580bc5c81831e8e1c5a1d3abf4e4fa83"
+      "rexl3-engine-source-0.1.6-1e9a390d.tar.gz": {
+        "bytes": 15116426,
+        "sha256": "329651596389dd013dc8e9d5f5bb276dbf6c440b8529f19eba2eaaea9a2bcee8"
       }
     }
   },
@@ -256,7 +256,7 @@
       "vision": "on (image)"
     },
     {
-      "approval_sha256": "c41a455c749de8243f61497e324901f70dec36a4c8f4cd9438ad06daf3a0fd0f",
+      "approval_sha256": "76b88413a761ccda52be9d00ed869bf1b1ebe2c76e5622645c6d378b6342cf8b",
       "architectures": "DeepseekV41ForCausalLM",
       "context": "262,144 (single-node, dsv41-1214-single-262k)",
       "evidence": "dsv41-flash-1214-sage-1.55-v1-evidence.tar.gz",
@@ -270,7 +270,7 @@
       "vision": "off (declared in the recipe; see Known issues)"
     },
     {
-      "approval_sha256": "12491ea3a3790ff6f2d15dc08e59c24ce54f3699995de9ea9399b67542cee2ec",
+      "approval_sha256": "f63ed19c452bf4fecbb92f53040c9b60e5460130827ccb2c912b46104ef0b690",
       "architectures": "DeepseekV41ForCausalLM",
       "context": "262,144 (single-node, dsv41-1214-defused-single-262k)",
       "evidence": "dsv41-flash-1214-defused-sage-1.55-v1-evidence.tar.gz",
@@ -284,7 +284,7 @@
       "vision": "off (declared in the recipe; see Known issues)"
     },
     {
-      "approval_sha256": "d5d53ea5980df28b7cd9940c7dd50522eff1014f01254d565ed2b8180d499b96",
+      "approval_sha256": "6a6628559cb2b465590cf7bbcd78b460d1685124710a99b1fc54b8d20756d7cd",
       "architectures": "DeepseekV41ForCausalLM",
       "context": "1,048,576 (two-node, dsv41-1214-2.84-tp2-1m)",
       "evidence": "dsv41-flash-1214-sage-2.84-v1-evidence.tar.gz",
@@ -301,8 +301,8 @@
   "notes": "releases/v0.1.6/NOTES.md",
   "runtime_assets": {
     "archive": "rexl3-runtimes-v0.1.6.tar.gz",
-    "bytes": 9913339,
-    "sha256": "1b162b86c00895accc368845e9ab503b02d5b0f1309f3424d10140f1c7c84feb"
+    "bytes": 9913228,
+    "sha256": "de0024b0f5ef6760ead2f60c48c6d7a6f2d601a05ed94e96b3990a330cc84422"
   },
   "schema": "rexl3.release-manifest.v1",
   "version": "v0.1.6"

@@ -30,7 +30,7 @@
 //! latent/compressed/indexer formulas in [`super::alloc`] are *not* charged on top of it; the scratch is
 //! [`super::model::Scratch::bytes_for`], the buffers `Dsv41Model::new` allocates, not the nominal [`super::alloc::scratch_bytes`]
 //! workspace nothing allocates; the headroom defaults to zero because the floor already is the margin; and the runtime reserve is
-//! the measured [`runtime_reserve_for`] (0.25 GiB + 0.4% of the allocated bytes) rather than a flat guess.
+//! the measured [`runtime_reserve_for`] (0.68 GiB + 1.5% of the allocated bytes) rather than a flat guess.
 //!
 //! The measured starting point (121 GiB device, 32,768-token context, one slot, fp16): resident 18.750 GB + KV 1.446 GB +
 //! scratch 0.101 GB + rope 0.017 GB + the measured reserve leaves 108,823,634,856 B of expert slab — 98.0% of the experts, so
@@ -69,7 +69,7 @@ pub fn headroom_from_env() -> u64 {
 /// 110 GiB the trunk and the resident experts come out of, so it is priced, not free.
 pub const DEFAULT_STREAM_WINDOW_BYTES: u64 = 4 << 30;
 
-/// The **measured** runtime reserve: a boot pays 0.25 GiB plus 0.4% of the device bytes it allocates, for everything no
+/// The **measured** runtime reserve: a boot pays a base plus a percentage of the device bytes it allocates, for everything no
 /// constructor of ours names — the CUDA context and its kernel images, the host heap the pack's bindings are read through (a
 /// 167 MB `wq_b` is a `Vec<u8>` before it is a `DevBuf`), the loader's staging slots, and the GPU page tables that scale with
 /// the allocation.
@@ -83,7 +83,7 @@ pub const DEFAULT_STREAM_WINDOW_BYTES: u64 = 4 << 30;
 /// ```
 ///
 /// The flat 1.5 GiB this replaces over-charged that boot by 0.86 GiB and under-charged a boot with a bigger slab; the
-/// residual tracks the allocated bytes (page tables), which is what the 0.4% is. At the measured boot's own shape (113.62 GiB
+/// residual tracks the allocated bytes (page tables), which is what the percentage is (0.4% then; [`RUNTIME_RESERVE_PER_MILLE`] now). At the measured boot's own shape (113.62 GiB
 /// allocated: 91.182 of slab, 17.462 resident, 4.0 of window, 0.874 of planes, 0.086 of model scratch, 0.016 of rope) the model
 /// gives 0.25 + 0.45 = 0.704 GiB against the measured 0.642 — 0.06 GiB of margin, on the safe side.
 /// Overridable with `REXL3_DSV41_RUNTIME_RESERVE_GIB`.
@@ -94,11 +94,15 @@ pub const DEFAULT_STREAM_WINDOW_BYTES: u64 = 4 << 30;
 /// residual plus 0.1 GiB, so a boot lands on or above the floor.
 pub const RUNTIME_RESERVE_BASE_BYTES: u64 = 700 << 20;
 
-/// Basis points of the allocated device bytes the runtime reserve charges: 0.4% (4 per 1,000).
-pub const RUNTIME_RESERVE_PER_MILLE: u64 = 4;
+/// Parts per 1,000 of the allocated device bytes the runtime reserve charges: 1.5%.
+///
+/// Measured over the expert slab's allocation alone: 98.483 GiB of `cudaMalloc` regions took 99.946 GiB of `MemAvailable` (+1.49%), and
+/// the same boot's kernel counters rose by that much (`VmallocUsed` +0.87, `SUnreclaim` +0.34, `SecPageTables` +0.21 GiB): the driver's
+/// and the kernel's books for the pages. Four boots of 111.6 GiB consumed 1.89-1.99 GiB more than their named terms; base + 1.5% is 2.31.
+pub const RUNTIME_RESERVE_PER_MILLE: u64 = 15;
 
 /// The runtime reserve for a boot that allocates `allocated_bytes` of device memory
-/// ([`RUNTIME_RESERVE_BASE_BYTES`] + 0.4% of it).
+/// ([`RUNTIME_RESERVE_BASE_BYTES`] + [`RUNTIME_RESERVE_PER_MILLE`] of it).
 pub fn runtime_reserve_for(allocated_bytes: u64) -> u64 {
     RUNTIME_RESERVE_BASE_BYTES + allocated_bytes / 1_000 * RUNTIME_RESERVE_PER_MILLE
 }
@@ -186,6 +190,9 @@ pub struct LoadPlan {
     pub resident_bytes: u64,
     /// Device bytes of the NextN (MTP) routed experts: always resident, never part of the slab a budget buys.
     pub mtp_expert_bytes: u64,
+    /// Device bytes of the decode workspace the trunk's EXL3 projections share ([`projection_workspace_bytes`]): zero for a pack whose trunk is
+    /// FP8. Allocated at bind, on top of the tensors.
+    pub workspace_bytes: u64,
     /// Device bytes of the routed experts, all of them: 111,005,061,120 B.
     pub expert_bytes: u64,
     /// Bytes addressed through the `mmap` sidecar: 202,758,032,400 B.
@@ -255,8 +262,8 @@ impl LoadPlan {
             }
         }
         push_tensor(&mut items, &w.norm, Placement::Resident, Component::Norm);
-        for l in &w.layers {
-            push_trunk_layer(&mut items, l, shard, &mut absent);
+        for (li, l) in w.layers.iter().enumerate() {
+            push_trunk_layer(&mut items, li, l, shard, &mut absent);
         }
         for m in &w.mtp {
             push_mtp_layer(&mut items, m, shard, &mut absent);
@@ -298,9 +305,9 @@ impl LoadPlan {
         let mut left = expert_budget;
         let mut resident_experts = 0usize;
         let mut resident_expert_bytes = 0u64;
-        for l in &w.layers {
+        for (li, l) in w.layers.iter().enumerate() {
             for (e, ex) in l.experts.experts.iter().enumerate() {
-                if !shard.is_none_or(|s| s.owns_trunk_expert(e)) {
+                if !shard.is_none_or(|s| s.owns_trunk_expert_layer(li, e)) {
                     continue;
                 }
                 let rec = ex.record_bytes();
@@ -315,6 +322,7 @@ impl LoadPlan {
             items,
             resident_bytes,
             mtp_expert_bytes,
+            workspace_bytes: projection_workspace_bytes(w),
             expert_bytes,
             sidecar_bytes,
             expert_budget_bytes: resident_expert_bytes,
@@ -446,6 +454,23 @@ fn push_expert(items: &mut Vec<PlanItem>, g: &Exl3Linear) {
     }
 }
 
+/// Device bytes of the decode workspaces a bind allocates, whatever the rank: the trunk's EXL3 projections share one of
+/// `MAX_DECODE_ROWS` rows per stream, as large as the largest on it needs ([`gb_cuda::fp8_linear::Fp8Weights::from_exl3_in`]): one for
+/// the attention and engram projections, one for the shared experts.
+fn projection_workspace_bytes(w: &DeepseekV41Weights) -> u64 {
+    use gb_cuda::exl3_linear::{linear_workspace_bytes, MAX_DECODE_ROWS};
+    let need = |g: &super::weights::Exl3Linear| {
+        linear_workspace_bytes(MAX_DECODE_ROWS, g.k, g.n, (g.k2 / 2).max(1) as usize).max(256) as u64
+    };
+    let engrams = w.layers.iter().filter_map(|l| l.engram.as_ref()).filter_map(|e| match &e.wkv {
+        WkvProj::Group(g) => Some(g),
+        WkvProj::Plain(_) => None,
+    });
+    let main = w.layers.iter().flat_map(|l| [&l.mla.wq_b, &l.mla.wo_b]).filter_map(|p| p.exl3.as_ref()).chain(engrams);
+    let shared = w.layers.iter().flat_map(|l| [&l.shared.w1, &l.shared.w2, &l.shared.w3]).filter_map(|p| p.exl3.as_ref());
+    main.map(need).max().unwrap_or(0) + shared.map(need).max().unwrap_or(0)
+}
+
 /// The aligned record bytes of the routed trunk experts `shard` owns — all of them when it is `None`: the most a
 /// budget can buy, and the cap [`PlanError::ExpertBudget`] names. A rank's cap is its own range's records, not the
 /// pack's (the other half is never a candidate). `pub(crate)` for the layout's slab cap, which must be the same figure.
@@ -455,14 +480,21 @@ pub(crate) fn owned_expert_records(w: &DeepseekV41Weights, shard: Option<&super:
         Some(s) => w
             .layers
             .iter()
-            .flat_map(|l| l.experts.experts.iter().enumerate())
-            .filter(|&(e, _)| s.owns_trunk_expert(e))
-            .map(|(_, e)| e.record_bytes())
+            .enumerate()
+            .flat_map(|(li, l)| l.experts.experts.iter().enumerate().map(move |(e, ex)| (li, e, ex)))
+            .filter(|&(li, e, _)| s.owns_trunk_expert_layer(li, e))
+            .map(|(_, _, e)| e.record_bytes())
             .sum(),
     }
 }
 
-fn push_trunk_layer(items: &mut Vec<PlanItem>, l: &TrunkLayer, shard: Option<&super::tp::ShardTable>, absent: &mut (usize, u64)) {
+fn push_trunk_layer(
+    items: &mut Vec<PlanItem>,
+    layer: usize,
+    l: &TrunkLayer,
+    shard: Option<&super::tp::ShardTable>,
+    absent: &mut (usize, u64),
+) {
     push_tensor(items, &l.attn_norm, Placement::Resident, Component::Norm);
     push_tensor(items, &l.ffn_norm, Placement::Resident, Component::Norm);
     push_mla(items, &l.mla, None);
@@ -471,7 +503,7 @@ fn push_trunk_layer(items: &mut Vec<PlanItem>, l: &TrunkLayer, shard: Option<&su
     // the routed experts of the OTHER ranks are absent: counted here (the walk's exhaustiveness check needs them),
     // never placed, never read, never allocated
     for (e, ex) in l.experts.experts.iter().enumerate() {
-        if !shard.is_none_or(|s| s.owns_trunk_expert(e)) {
+        if !shard.is_none_or(|s| s.owns_trunk_expert_layer(layer, e)) {
             for g in ex.projections() {
                 absent.0 += 4;
                 absent.1 += g.bytes();
@@ -593,7 +625,10 @@ pub struct AdmissionRequest {
     pub headroom_bytes: u64,
     /// Host/unified bytes reserved for the encoder's concurrent image-feature budget (`0` when `--no-vision` or no vision tower).
     pub vision_feature_bytes: u64,
-    /// `None`: the measured model, [`runtime_reserve_for`] — 0.25 GiB plus 0.4% of the device bytes the boot allocates.
+    /// Host bytes the prefix cache may grow to while serving ([`prefix_cache_bytes`]; 0 with the cache off). It is charged last, from what the
+    /// experts and the context left free, so it never takes an expert out of memory.
+    pub prefix_cache_bytes: u64,
+    /// `None`: the measured model, [`runtime_reserve_for`] — 0.68 GiB plus 1.5% of the device bytes the boot allocates.
     /// `Some`: a flat reserve (`REXL3_DSV41_RUNTIME_RESERVE_GIB`).
     pub runtime_reserve_bytes: Option<u64>,
     /// Admit a shorter context rather than failing, reporting the length. Off by default: a server that silently serves less
@@ -618,6 +653,7 @@ impl AdmissionRequest {
             prefill_rows: 512,
             headroom_bytes: headroom_from_env(),
             vision_feature_bytes: 0,
+            prefix_cache_bytes: 0,
             runtime_reserve_bytes: runtime_reserve_from_env(),
             shrink_context: false,
             shrink_slab: false,
@@ -645,6 +681,8 @@ pub struct Admission {
     /// The NextN (MTP) routed experts: resident by construction, outside the slab. 3.180 GiB in the re-upload, 6.724 GiB in the
     /// first one.
     pub mtp_expert_bytes: u64,
+    /// The decode workspace the trunk's EXL3 projections share ([`LoadPlan::workspace_bytes`]).
+    pub workspace_bytes: u64,
     pub expert_slab_bytes: u64,
     /// The streaming window: device bytes, and the *only* device charge the non-resident tail carries. It is one region of
     /// the layout ([`super::load::Layout::window_region`]) and the cache's slab is a view of it, so this is charged once.
@@ -667,9 +705,11 @@ pub struct Admission {
     pub headroom_bytes: u64,
     /// Bytes reserved for the vision encoder's concurrent feature budget (`0` when `--no-vision`).
     pub vision_feature_bytes: u64,
+    /// Bytes charged for the prefix cache's host pool: the request, or what was left free when that is less.
+    pub prefix_cache_bytes: u64,
     /// Device bytes the boot allocates: `resident + slab + window + kv`. The runtime reserve is a percentage of this.
     pub allocated_bytes: u64,
-    /// `resident + slab + window + kv + scratch + rope + runtime reserve + headroom`.
+    /// `resident + slab + window + kv + scratch + rope + runtime reserve + headroom + prefix cache`.
     pub total_bytes: u64,
     /// `device - total`, the slack left for nothing to fall over into.
     pub free_bytes: u64,
@@ -677,16 +717,18 @@ pub struct Admission {
 
 impl Admission {
     /// The terms, in the order they are charged. `streamed_expert_bytes` is deliberately not one of them: it is disk.
-    pub fn terms(&self) -> [(&'static str, u64); 8] {
+    pub fn terms(&self) -> [(&'static str, u64); 10] {
         [
             ("resident", self.resident_bytes),
             ("mtp_experts", self.mtp_expert_bytes),
+            ("projection_workspaces", self.workspace_bytes),
             ("expert_slab", self.expert_slab_bytes),
             ("expert_window", self.expert_window_bytes),
             ("kv", self.kv_bytes),
             ("scratch", self.scratch_bytes),
             ("rope", self.rope_bytes),
             ("runtime_reserve", self.runtime_reserve_bytes),
+            ("prefix_cache", self.prefix_cache_bytes),
         ]
     }
 
@@ -859,16 +901,9 @@ pub fn rope_bytes(cfg: &DeepseekV41Config, context: usize) -> u64 {
     gb_cuda::dsv4_attn::shared_rope_bytes(&kernel_cfg(cfg), context)
 }
 
-/// Prefix length a prefix-cache snapshot's per-slot reservation is priced at: the 4 KiB reference the host pool has always
-/// been estimated at (the reservation is a *rate*, not a bound — a snapshot's bytes grow with the prefix it holds).
-pub const SNAPSHOT_REF_TOKENS: usize = 4_096;
-
-/// Host bytes one prefix-cache snapshot holds at `tokens` prefix length, at the cache's format: the source layers'
-/// compressed entries and indexer keys — the two planes `super::model::Dsv41Model::prefix_snapshot` copies — from the
-/// device's own row sizes ([`gb_cuda::dsv4_kvq4::KvFmt::row_bytes`]), one entry per that layer's own ratio.
-///
-/// This is the figure the prefix cache's slot budget is sized from ([`super::backend::Dsv41Backend::with_default_prefix_cache`]),
-/// so a q4 pool is not reserved at fp16's price: 368 + 80 B an entry against 1,024 + 256 B.
+/// Host bytes of the source layers' compressed entries and indexer keys over `tokens` tokens, at the cache's format, from the
+/// device's own row sizes ([`gb_cuda::dsv4_kvq4::KvFmt::row_bytes`]), one entry per that layer's own ratio: 368 + 80 B an entry at
+/// q4 against 1,024 + 256 B at fp16. This is what the snapshots' shared pages hold ([`snapshot_layout`]).
 pub fn snapshot_bytes(cfg: &DeepseekV41Config, tokens: usize, kv: KvQuant) -> u64 {
     let fmt = kv.fmt();
     let cmp_row = fmt.row_bytes(cfg.head_dim, gb_cuda::dsv4_kvq4::ROPE_DIMS) as u64;
@@ -883,10 +918,36 @@ pub fn snapshot_bytes(cfg: &DeepseekV41Config, tokens: usize, kv: KvQuant) -> u6
         .sum()
 }
 
-/// The per-slot prefix-cache reservation at [`SNAPSHOT_REF_TOKENS`] and `kv`'s format: what a serve boot hands the cache
-/// budget before a prompt exists to measure.
-pub fn estimated_snapshot_bytes(cfg: &DeepseekV41Config, kv: KvQuant) -> u64 {
-    snapshot_bytes(cfg, SNAPSHOT_REF_TOKENS, kv)
+/// The page the prefix snapshots keep those rows in ([`super::snap_pages`]), at the cache's format. Refused by name when a source
+/// layer's ratio does not divide it.
+pub fn snapshot_layout(cfg: &DeepseekV41Config, fmt: gb_cuda::dsv4_kvq4::KvFmt) -> Result<super::snap_pages::PageLayout, String> {
+    let cmp_row = fmt.row_bytes(cfg.head_dim, gb_cuda::dsv4_kvq4::ROPE_DIMS);
+    let ik_row = fmt.row_bytes(cfg.indexer.head_dim, 0);
+    let sources: Vec<_> =
+        cfg.compress.source_layer_ids.iter().map(|&l| (l, (cfg.compress.ratio(l) as usize).max(1), cmp_row, ik_row)).collect();
+    super::snap_pages::PageLayout::new(&sources)
+}
+
+/// Host bytes one snapshot holds besides its pages, whatever its length: every layer's sliding window, the compressors' carry, the MTP
+/// taps, the engram rings and the CED tail ([`super::model::Dsv41Snapshot::fixed_bytes`] counts a real one).
+pub fn snapshot_fixed_bytes(cfg: &DeepseekV41Config) -> u64 {
+    use gb_cuda::dsv4_kvq4::{KvFmt, ROPE_DIMS};
+    let (h, hc) = (cfg.hidden, cfg.hc.mult);
+    let windows = cfg.layers * cfg.sliding_window * KvFmt::F16.row_bytes(cfg.head_dim, ROPE_DIMS);
+    let carry: usize =
+        cfg.compress.source_layer_ids.iter().map(|&l| (cfg.compress.ratio(l) as usize).max(1) * cfg.head_dim * 4 * 2).sum();
+    let taps = cfg.sliding_window.max(64) * cfg.dspark.target_layer_ids.len().max(1) * h * 2;
+    let rings = 2 * std::mem::size_of::<super::engram::Slot>();
+    // streams, MoE output, hidden, pre, post and comb of the last `PLANE_ROWS` rows, their token ids, and the tail's own taps
+    let tail = gb_cuda::dsv4_attn::PLANE_ROWS * (2 * (hc * h * 2 + h * 2 + h + hc * 2 + hc * 2 + hc * hc * 2) + 4) + taps;
+    (windows + carry + taps + rings + tail) as u64
+}
+
+/// What a boot's prefix cache may hold at most, for admission: the slots' fixed state and one window (and an eighth) of pages, before a
+/// measurement can grant more ([`super::backend::prefix_budget`]).
+pub fn prefix_cache_bytes(cfg: &DeepseekV41Config, kv: KvQuant, context: usize, slots: usize, explicit: Option<u64>) -> u64 {
+    let page = snapshot_layout(cfg, kv.fmt()).map_or(0, |l| l.bytes as u64);
+    super::backend::prefix_budget(explicit, None, snapshot_fixed_bytes(cfg), page, context, slots).bytes()
 }
 
 /// Every term that moves with the context, in one place: the DSA planes (the KV) and the model's own [`super::model::Scratch`],
@@ -931,6 +992,7 @@ fn expert_terms(plan: &LoadPlan, slab: u64, window_bytes: u64) -> (u64, u64) {
 fn baseline(plan: &LoadPlan, req: &AdmissionRequest, m: &Moved) -> u64 {
     plan.resident_bytes
         .saturating_add(plan.mtp_expert_bytes)
+        .saturating_add(plan.workspace_bytes)
         .saturating_add(m.fixed())
         .saturating_add(req.headroom_bytes)
         .saturating_add(req.vision_feature_bytes)
@@ -972,7 +1034,7 @@ pub fn largest_context(plan: &LoadPlan, cfg: &DeepseekV41Config, req: &Admission
 
 /// The largest expert slab that fits at `req`'s settings (0 when even the resident set and the cache do not).
 ///
-/// The runtime reserve is 0.4% of the allocation, so the slab is solved for rather than subtracted: with `k = 4/1000`,
+/// The runtime reserve is a percentage of the allocation, so the slab is solved for rather than subtracted: with `k = 15/1000`,
 /// `total = base + C + k * (resident + window + kv + slab) + slab`, which inverts in one step. The answer is then checked
 /// against [`admit`]'s own arithmetic, which floors, so it never over-states.
 pub fn largest_slab(plan: &LoadPlan, cfg: &DeepseekV41Config, req: &AdmissionRequest) -> u64 {
@@ -1062,12 +1124,15 @@ pub fn admit(plan: &LoadPlan, cfg: &DeepseekV41Config, req: &AdmissionRequest) -
             .saturating_add(window)
             .saturating_add(t.kv);
         let runtime = reserve(req, allocated);
-        let total = allocated
+        let before_cache = allocated
+            .saturating_add(plan.workspace_bytes)
             .saturating_add(t.scratch)
             .saturating_add(t.rope)
             .saturating_add(runtime)
             .saturating_add(req.headroom_bytes)
             .saturating_add(req.vision_feature_bytes);
+        let cache = req.prefix_cache_bytes.min(req.device_bytes.saturating_sub(before_cache));
+        let total = before_cache.saturating_add(cache);
         Admission {
             device_bytes: req.device_bytes,
             context,
@@ -1076,6 +1141,7 @@ pub fn admit(plan: &LoadPlan, cfg: &DeepseekV41Config, req: &AdmissionRequest) -
             kv: req.kv,
             resident_bytes: plan.resident_bytes,
             mtp_expert_bytes: plan.mtp_expert_bytes,
+            workspace_bytes: plan.workspace_bytes,
             expert_slab_bytes: slab,
             expert_window_bytes: window,
             streamed_expert_bytes: plan.expert_bytes - slab,
@@ -1086,6 +1152,7 @@ pub fn admit(plan: &LoadPlan, cfg: &DeepseekV41Config, req: &AdmissionRequest) -
             runtime_reserve_bytes: runtime,
             headroom_bytes: req.headroom_bytes,
             vision_feature_bytes: req.vision_feature_bytes,
+            prefix_cache_bytes: cache,
             allocated_bytes: allocated,
             total_bytes: total,
             free_bytes: req.device_bytes.saturating_sub(total),
@@ -1392,9 +1459,9 @@ mod tests {
             a.resident_bytes + a.mtp_expert_bytes + a.expert_slab_bytes + a.expert_window_bytes + a.kv_bytes
         );
         assert_eq!(a.runtime_reserve_bytes, runtime_reserve_for(a.allocated_bytes));
-        assert_eq!(a.runtime_reserve_bytes, RUNTIME_RESERVE_BASE_BYTES + a.allocated_bytes / 1_000 * 4);
-        // 0.70 GiB plus 0.4% of ~19.8 GB, not the flat 1.5 GiB this replaces
-        assert!((0.81e9..0.82e9).contains(&(a.runtime_reserve_bytes as f64)), "{} B", a.runtime_reserve_bytes);
+        assert_eq!(a.runtime_reserve_bytes, RUNTIME_RESERVE_BASE_BYTES + a.allocated_bytes / 1_000 * 15);
+        // 0.68 GiB plus 1.5% of ~19.8 GB, not the flat 1.5 GiB this replaces
+        assert!((1.02e9..1.04e9).contains(&(a.runtime_reserve_bytes as f64)), "{} B", a.runtime_reserve_bytes);
         // and the total is exactly the named terms
         assert_eq!(a.terms().iter().map(|(_, b)| b).sum::<u64>() + a.headroom_bytes, a.total_bytes);
         assert_eq!(a.free_bytes, device - a.total_bytes);
@@ -1480,6 +1547,7 @@ mod tests {
             items: Vec::new(),
             resident_bytes: 11_530_714_440,
             mtp_expert_bytes: 7_219_445_760,
+            workspace_bytes: 0,
             expert_bytes: bank,
             sidecar_bytes: 202_758_032_400,
             expert_budget_bytes: bank,
@@ -1496,7 +1564,7 @@ mod tests {
             vision_feature_bytes: vision,
             ..AdmissionRequest::at_121_gib(1_048_576, bank)
         };
-        // a 121 GiB Spark: 14,888 of 15,360 experts resident, 3.17 GiB streamed — where F1's 12.48 GiB used to put a
+        // a 121 GiB Spark: 14,700 of 15,360 experts resident, 4.44 GiB streamed (the 1.5% reserve took 1.3 GiB of it) — where F1's 12.48 GiB used to put a
         // 15.25 GiB tail on NVMe at 580-700 ms a token
         let slab = largest_slab(&p, &c, &at(121 * GIB));
         let a = admit(&p, &c, &AdmissionRequest { expert_slab_bytes: slab, ..at(121 * GIB) }).unwrap();
@@ -1512,18 +1580,19 @@ mod tests {
             && gb_cuda::exl3_linear::prefill_fp8_c_bf16()
         {
             // +34.23 MiB floored MoE arena at rows=512 so MLA's aliased EXL3 E4M3 prefill stays chunk-grid invariant
-            (3_371_127_456u64, 14_893u64, 13_039u64)
+            (4_765_825_073u64, 14_700u64, 12_846u64)
         } else if gb_cuda::rt::kernels_built() {
-            (3_335_239_268u64, 14_898u64, 13_044u64)
+            // derived from the other two, not observed: every GB10 takes the arm above
+            (4_729_929_502u64, 14_705u64, 12_851u64)
         } else {
-            (3_330_873_372u64, 14_899u64, 13_045u64)
+            (4_725_562_708u64, 14_706u64, 12_852u64)
         };
         assert_eq!(a.streamed_expert_bytes, expected_streamed);
         assert_eq!(a.expert_slab_bytes / per_expert, expected_experts, "experts resident");
         let old_slab = a.expert_slab_bytes - 13_399_336_576;
         assert_eq!(old_slab / per_expert, expected_old_experts, "what the 12.48 GiB charged instead");
         // ... and a device that holds the whole bank does so with the KV term at its true size
-        let full = admit(&p, &c, &at(133_400_000_000)).unwrap();
+        let full = admit(&p, &c, &at(134_900_000_000)).unwrap();
         assert_eq!(full.streamed_expert_bytes, 0, "every expert resident");
         assert!(full.all_experts_resident());
         assert_eq!(full.expert_slab_bytes, bank);
@@ -1559,19 +1628,21 @@ mod tests {
     }
 
     /// **A prefix-cache snapshot is priced at the cache's format.** `snapshot_bytes` is the host copy's own bytes — the
-    /// source layers' compressed entries and index keys — so a q4 pool reserves 2.8x less a slot than an fp16 one, and the
-    /// estimate a boot hands the budget is that figure at [`SNAPSHOT_REF_TOKENS`].
+    /// source layers' compressed entries and index keys — so a q4 page is 2.8x smaller than an fp16 one.
     #[test]
     fn a_snapshot_is_priced_at_the_caches_format() {
         let c = real();
-        let q4 = snapshot_bytes(&c, SNAPSHOT_REF_TOKENS, KvQuant::Q4);
-        let f16 = snapshot_bytes(&c, SNAPSHOT_REF_TOKENS, KvQuant::F16);
+        let q4 = snapshot_bytes(&c, 4_096, KvQuant::Q4);
+        let f16 = snapshot_bytes(&c, 4_096, KvQuant::F16);
         // 4 source layers (one entry an index key per `ratio` tokens each) at 368 + 80 B against 1,024 + 256 B an entry
         let rows: u64 = c.compress.source_layer_ids.iter().map(|&l| 4_096 / (c.compress.ratio(l) as u64).max(1)).sum();
         assert_eq!(q4, rows * (368 + 80));
         assert_eq!(f16, rows * (1_024 + 256));
         assert!((f16 as f64 / q4 as f64 - 2.857).abs() < 0.01, "{}", f16 as f64 / q4 as f64);
-        assert_eq!(estimated_snapshot_bytes(&c, KvQuant::Q4), q4);
+        // the pages hold exactly those rows, and a slot's fixed state is priced apart from them
+        assert_eq!(snapshot_layout(&c, KvQuant::Q4.fmt()).unwrap().bytes as u64 * 16, q4);
+        assert_eq!(snapshot_layout(&c, KvQuant::F16.fmt()).unwrap().bytes as u64 * 16, f16);
+        assert!((20 << 20..40 << 20).contains(&snapshot_fixed_bytes(&c)), "{}", snapshot_fixed_bytes(&c));
         // and a longer prefix holds proportionally more, in both formats
         assert_eq!(snapshot_bytes(&c, 8_192, KvQuant::Q4), 2 * q4);
         assert_eq!(snapshot_bytes(&c, 0, KvQuant::Q4), 0);
@@ -1660,7 +1731,7 @@ mod tests {
         // the shape is admitted with no cache at all
         admit(&p, &c, &req).unwrap();
 
-        // the largest slab that fits at those settings: every term but the slab, solved for the 0.4% reserve
+        // the largest slab that fits at those settings: every term but the slab, solved for the 1.5% reserve
         let slab = largest_slab(&p, &c, &req);
         let a2 = admit(&p, &c, &AdmissionRequest { expert_slab_bytes: slab, ..req }).unwrap();
         assert!(a2.total_bytes <= device, "{} > {device}", a2.total_bytes);

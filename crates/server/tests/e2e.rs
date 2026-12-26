@@ -79,6 +79,12 @@ fn health_models_and_metrics() {
         "a recorded loader stage is not exported:\n{}",
         met.lines().filter(|l| l.contains("load_stage")).collect::<Vec<_>>().join("\n")
     );
+    // a background task after ready (the n-gram table warm) is exported once it reported, as bytes done of its total
+    gb_engine::boot::progress("ngram_warm", 3 << 20, 8 << 20);
+    let (_, met) = http(s.port, "GET", "/metrics", None);
+    assert!(met.contains("# TYPE rexl3_background_done_bytes_total counter"), "/metrics lacks the background counter");
+    assert!(met.lines().any(|l| l == "rexl3_background_done_bytes_total{task=\"ngram_warm\"} 3145728"), "{met}");
+    assert!(met.lines().any(|l| l == "rexl3_background_total_bytes{task=\"ngram_warm\"} 8388608"), "{met}");
 }
 
 #[test]

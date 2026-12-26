@@ -33,9 +33,67 @@
 
 use super::tp::{ShardTable, TpComm};
 use crate::error::ModelError;
-use gb_cuda::{DevBuf, Stream};
+use gb_cuda::exl3_linear::{Dtype, Exl3Weights};
+use gb_cuda::{CudaError, DevBuf, Stream};
 use std::ops::Range;
 use std::sync::Arc;
+
+/// Max rows handled by the decode-path K-split / strip-split TP buffers (`1..=16`, covering all decode + MTP verify windows).
+pub const SPLIT_DECODE_MAX_ROWS: usize = 16;
+
+/// Whether prefill (`rows > 16`) compresses `olora_gather` (`32 -> 16 MiB`) and `moe_part` (`40 -> 20 MiB`) to
+/// per-row-scaled FP8 E4M3 across the RoCE link (default ON; `REXL3_DSV41_TP_PREFILL_FP8=0` keeps exact f16).
+pub fn prefill_fp8_on() -> bool {
+    std::env::var("REXL3_DSV41_TP_PREFILL_FP8").ok().as_deref() != Some("0")
+}
+
+/// Whether decode compresses `wo_b` and `moe_part` swaps to per-row-scaled FP8 E4M3 across the RoCE link
+/// (default OFF: exact f16 keeps byte-identical greedy determinism and full spec acceptance; opt-in via
+/// `REXL3_DSV41_TP_DECODE_FP8=1`).
+pub fn decode_fp8_on() -> bool {
+    std::env::var("REXL3_DSV41_TP_DECODE_FP8").ok().as_deref() == Some("1")
+}
+
+/// Whether TP2 decode exchange uses compact f16 partial swap + symmetric add: uniform across `rows = 1..=SPLIT_DECODE_MAX_ROWS`
+/// so serial decode (`rows == 1`) and speculative verify (`rows >= 2`) round identically at every layer.
+pub fn decode_f16_exchange_on(rows: usize) -> bool {
+    (1..=SPLIT_DECODE_MAX_ROWS).contains(&rows)
+}
+
+/// Whether TP2 decode exchange uses opt-in per-row FP8 E4M3 swap: uniform across `rows = 1..=SPLIT_DECODE_MAX_ROWS`
+/// so serial and drafted steps share the exact same exchange precision when enabled.
+pub fn decode_e4m3_exchange_on(rows: usize, decode_fp8: bool) -> bool {
+    decode_fp8 && (1..=SPLIT_DECODE_MAX_ROWS).contains(&rows)
+}
+
+/// Bitflags controlling DeepSeek-V4.1 TP2 weight/communication splits (`REXL3_DSV41_TP_SPLIT`).
+pub const SPLIT_WOB: u8 = 1;
+pub const SPLIT_SHARED: u8 = 2;
+pub const SPLIT_MOE_PART: u8 = 4;
+pub const SPLIT_LM: u8 = 8;
+pub const DEFAULT_TP_SPLIT: u8 = SPLIT_WOB | SPLIT_SHARED | SPLIT_MOE_PART | SPLIT_LM;
+
+pub fn tp_split_from_env() -> u8 {
+    let Ok(val) = std::env::var("REXL3_DSV41_TP_SPLIT") else {
+        return DEFAULT_TP_SPLIT;
+    };
+    let t = val.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("none") || t == "0" || t.eq_ignore_ascii_case("off") {
+        return 0;
+    }
+    let mut bits = 0u8;
+    for part in t.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        bits |= match part {
+            "all" | "on" | "1" => DEFAULT_TP_SPLIT,
+            "wo_b" | "wob" => SPLIT_WOB,
+            "shared" | "sh" => SPLIT_SHARED | SPLIT_MOE_PART,
+            "moe_part" | "part" => SPLIT_MOE_PART,
+            "lm" | "lm_head" => SPLIT_LM,
+            _ => 0,
+        };
+    }
+    bits
+}
 
 /// The combine arms of one rank of a group, and their staging: the full-width attention-output buffer
 /// `[rows_cap, heads * head_dim]` f16 and the peer's compact half `[rows_cap, o_row_range().len()]` f16 the swap receives
@@ -43,15 +101,49 @@ use std::sync::Arc;
 pub struct TpArms {
     comm: Arc<dyn TpComm>,
     table: ShardTable,
+    split_bits: u8,
     /// `[rows_cap][heads * head_dim]` f16: the combined attention output every rank's `o_proj` reads.
     o_full: DevBuf,
     /// `[rows_cap][local heads * head_dim]` f16: the peer's compact half, the swap's receive buffer.
     o_peer: DevBuf,
-    /// `[rows_cap * topk][hidden]` f16: the peer's packed routed-expert output buffer for `moe_experts_resident_tp`.
+    /// `[rows_cap * topk][hidden]` f16: the peer's packed routed-expert output buffer for legacy `moe_experts_resident_tp`.
     y_peer: DevBuf,
+    /// Persistent decode-only buffers for K-split `wo_b` (up to `sk_local = 4` splits x 16 rows x 5120 f32).
+    wo_z: DevBuf,
+    wo_sum: DevBuf,
+    wo_own_f16: DevBuf,
+    wo_peer_f16: DevBuf,
+    wo_ws: DevBuf,
+    /// Persistent decode-only buffers for sharded `shared_experts` (`w1/w3` N-strips + `w2` K-split partials).
+    sh_z: DevBuf,
+    sh_sum: DevBuf,
+    sh_out_f32: DevBuf,
+    sh_ws: DevBuf,
+    /// Persistent small buffers for vocab-sharded `lm_head` top-K candidate swap (`[32 * 256 * 8]` = 64 KiB).
+    topk_own: DevBuf,
+    topk_peer: DevBuf,
+    /// Dedicated staging buffer for packed prefill FP8 E4M3 collectives (`rows_cap * (HIDDEN + 4)` = ~20 MiB).
+    fp8_own: DevBuf,
+    /// Decode-only staging buffers for N-sharded `engram.wkv` (`16 * 12800 * 2` = 400 KiB each).
+    engram_own: DevBuf,
+    engram_peer: DevBuf,
     /// Bytes this rank put through the collective, and how many exchanges it issued (the boot log's `event=dsv41_tp`).
     pub exchanged_bytes: u64,
     pub exchanges: u64,
+}
+
+/// Whether the ranks share a prefill chunk's index selection (`REXL3_DSV41_SPLIT_SELECT=0`: each computes all of it). Compared at the
+/// Hello like [`split_swap_on`].
+pub(super) fn split_select_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("REXL3_DSV41_SPLIT_SELECT").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Whether a prefill chunk's routed-expert outputs cross the wire as split swaps (`REXL3_DSV41_SPLIT_SWAP=0`: the whole array). The
+/// two forms are different exchanges, so the ranks compare the setting at the Hello ([`super::tp_runtime::Dsv41Facts`]).
+pub(super) fn split_swap_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("REXL3_DSV41_SPLIT_SWAP").map_or(true, |v| v.trim() != "0"))
 }
 
 impl TpArms {
@@ -65,20 +157,107 @@ impl TpArms {
                     .into(),
             ));
         }
+        let split_bits = tp_split_from_env();
         let local = table.o_row_range().len();
+        let h = super::tp::splits::HIDDEN;
         // `zeroed_view`, not `zeroed`: the full-width staging buffer is cut into per-step subviews at every `o_gather`
         // (`subview` works only on a view into a block — the device-gated arm test caught this: the first gather panicked
         // with "subview of a buffer that is not a view into a block"). The same one `cudaMalloc` and the same memset.
         let mk = |bytes: usize| DevBuf::zeroed_view(bytes.max(1)).map_err(|e| ModelError::Config(format!("the TP staging: {e}")));
+        let y_peer_bytes = if split_bits & SPLIT_MOE_PART != 0 { 1 } else { rows_cap * 12 * h * 2 };
+        let dec_row_f32 = SPLIT_DECODE_MAX_ROWS * h * 4;
+        let dec_row_f16 = SPLIT_DECODE_MAX_ROWS * h * 2;
         Ok(Self {
             comm,
             table,
+            split_bits,
             o_full: mk(rows_cap * o_rows_total * 2)?,
             o_peer: mk(rows_cap * local * 2)?,
-            y_peer: mk(rows_cap * 12 * 5120 * 2)?,
+            y_peer: mk(y_peer_bytes)?,
+            wo_z: mk(4 * dec_row_f32)?,
+            wo_sum: mk(dec_row_f32)?,
+            wo_own_f16: mk(dec_row_f16)?,
+            wo_peer_f16: mk(dec_row_f16)?,
+            wo_ws: mk(4 << 20)?,
+            sh_z: mk(4 * dec_row_f32)?,
+            sh_sum: mk(dec_row_f32)?,
+            sh_out_f32: mk(dec_row_f32)?,
+            sh_ws: mk(4 << 20)?,
+            topk_own: mk(32 * 256 * 8)?,
+            topk_peer: mk(32 * 256 * 8)?,
+            fp8_own: mk(rows_cap * (h + 4))?,
+            engram_own: mk(SPLIT_DECODE_MAX_ROWS * (5 * h / 2) * 2)?,
+            engram_peer: mk(SPLIT_DECODE_MAX_ROWS * (5 * h / 2) * 2)?,
             exchanged_bytes: 0,
             exchanges: 0,
         })
+    }
+
+    pub fn split_bits(&self) -> u8 {
+        self.split_bits
+    }
+
+    pub fn comm(&self) -> &Arc<dyn TpComm> {
+        &self.comm
+    }
+
+    pub fn use_wob_split(&self, rows: usize, prefill: bool, wo_b: Option<&Exl3Weights>, o_groups: usize, o_lora: usize) -> bool {
+        if prefill || rows == 0 || rows > SPLIT_DECODE_MAX_ROWS || (self.split_bits & SPLIT_WOB) == 0 {
+            return false;
+        }
+        let Some(w) = wo_b else { return false };
+        if w.k2 % 2 != 0 || w.n > super::tp::splits::HIDDEN {
+            return false;
+        }
+        let Ok((sk, _)) = w.plan() else { return false };
+        if sk == 0 || sk % 2 != 0 || sk / 2 > 4 {
+            return false;
+        }
+        let r = self.table.topo.rank;
+        let per = sk / 2;
+        let (g0, g_local) = self.table.o_group_range(o_groups);
+        w.split_k_range(r * per, (r + 1) * per).ok() == Some((g0 * o_lora, (g0 + g_local) * o_lora))
+    }
+
+    pub fn use_shared_split(
+        &self,
+        rows: usize,
+        prefill: bool,
+        w1: Option<&Exl3Weights>,
+        w3: Option<&Exl3Weights>,
+        w2: Option<&Exl3Weights>,
+    ) -> bool {
+        if prefill
+            || rows == 0
+            || rows > SPLIT_DECODE_MAX_ROWS
+            || (self.split_bits & SPLIT_SHARED) == 0
+            || (self.split_bits & SPLIT_MOE_PART) == 0
+        {
+            return false;
+        }
+        let (Some(w1), Some(w3), Some(w2)) = (w1, w3, w2) else { return false };
+        if w1.k2 % 2 != 0 || w3.k2 % 2 != 0 || w2.k2 % 2 != 0 || w2.has_bias() {
+            return false;
+        }
+        if w1.n != w3.n || w1.n != w2.k || w1.n % 256 != 0 || w2.n > super::tp::splits::HIDDEN {
+            return false;
+        }
+        let Ok((sk, _)) = w2.plan() else { return false };
+        if sk == 0 || sk % 2 != 0 || sk / 2 > 4 {
+            return false;
+        }
+        let r = self.table.topo.rank;
+        let per = sk / 2;
+        let half = w1.n / 2;
+        w2.split_k_range(r * per, (r + 1) * per).ok() == Some((r * half, (r + 1) * half))
+    }
+
+    pub fn use_moe_part(&self) -> bool {
+        (self.split_bits & SPLIT_MOE_PART) != 0
+    }
+
+    pub fn use_lm_split(&self, w: &Exl3Weights, rows_out: usize) -> bool {
+        (self.split_bits & SPLIT_LM) != 0 && rows_out > 0 && rows_out <= SPLIT_DECODE_MAX_ROWS && w.k2 % 2 == 0 && w.n % 256 == 0
     }
 
     /// This rank's place in the group and its split table.
@@ -125,6 +304,19 @@ impl TpArms {
         Ok(dst)
     }
 
+    /// Swap the index selection of a prefill chunk whose rows the ranks shared ([`gb_cuda::dsv4_attn::SelectSplit`]).
+    pub fn select_swap(&mut self, sel: &DevBuf, rows: usize, row_bytes: usize, st: &Stream) -> Result<(), CudaError> {
+        let rank = self.table.topo.rank;
+        let (mine, theirs) = (gb_cuda::dsv4_attn::select_share(rank, rows), gb_cuda::dsv4_attn::select_share(1 - rank, rows));
+        let (send, recv) = ((mine.1 - mine.0) * row_bytes, (theirs.1 - theirs.0) * row_bytes);
+        // the two ranges never overlap: one buffer is both sides of the swap
+        let mut dst = sel.slice(theirs.0 * row_bytes, recv);
+        self.comm.swap_bytes(sel, mine.0 * row_bytes, send, &mut dst, 0, recv, st)?;
+        self.exchanged_bytes += send as u64;
+        self.exchanges += 1;
+        Ok(())
+    }
+
     /// Gather the rank's compact `olora` half (`[rows, groups_local * o_lora]` f16, produced by
     /// [`gb_cuda::dsv4_attn::MlaDsv4::woa_local`]) with the peer's into rows `[row0, row0 + rows)` of the full-width
     /// staging buffer (`[rows, o_groups * o_lora]` f16). Because `wo_a` reduces each 4,096-dim head group to `o_lora`
@@ -152,9 +344,44 @@ impl TpArms {
                 self.o_full.bytes()
             )));
         }
-        self.comm
-            .swap_bytes(olora_compact, 0, rows * row_bytes, &mut self.o_peer, 0, rows * row_bytes, st)
-            .map_err(|e| ModelError::Config(format!("the olora attention exchange: {e}")))?;
+        const MAX_SWAP: usize = 24 << 20;
+        let packed_bytes = rows * local + rows * 4;
+        if rows > SPLIT_DECODE_MAX_ROWS
+            && prefill_fp8_on()
+            && mine_start != peer_start
+            && packed_bytes <= self.fp8_own.bytes()
+            && packed_bytes <= self.o_peer.bytes()
+        {
+            gb_cuda::dsv4_moe::quant_f16_to_e4m3_row(olora_compact, &mut self.fp8_own, rows, local, st)?;
+            let mut off = 0usize;
+            while off < packed_bytes {
+                let step = (packed_bytes - off).min(MAX_SWAP);
+                self.comm
+                    .swap_bytes(&self.fp8_own, off, step, &mut self.o_peer, off, step, st)
+                    .map_err(|e| ModelError::Config(format!("the olora fp8 attention exchange: {e}")))?;
+                self.exchanged_bytes += step as u64;
+                self.exchanges += 1;
+                off += step;
+            }
+            let mut dst = self.o_full.subview(row0 * total * 2, rows * total * 2);
+            if mine_start == 0 {
+                gb_cuda::dsv4_moe::dequant_interleave_e4m3_to_f16(&self.fp8_own, &self.o_peer, &mut dst, rows, local, st)?;
+            } else {
+                gb_cuda::dsv4_moe::dequant_interleave_e4m3_to_f16(&self.o_peer, &self.fp8_own, &mut dst, rows, local, st)?;
+            }
+            return Ok(dst);
+        }
+        let total_bytes = rows * row_bytes;
+        let mut off = 0usize;
+        while off < total_bytes {
+            let step = (total_bytes - off).min(MAX_SWAP);
+            self.comm
+                .swap_bytes(olora_compact, off, step, &mut self.o_peer, off, step, st)
+                .map_err(|e| ModelError::Config(format!("the olora attention exchange: {e}")))?;
+            self.exchanged_bytes += step as u64;
+            self.exchanges += 1;
+            off += step;
+        }
         let mut dst = self.o_full.subview(row0 * total * 2, rows * total * 2);
         if (local & 7) == 0 && mine_start == 0 && peer_start == local {
             gb_cuda::dsv4_moe::interleave_o_halves(olora_compact, &self.o_peer, &mut dst, rows, local, st)?;
@@ -167,9 +394,609 @@ impl TpArms {
                 gb_cuda::dsv4_attn::plane_write_dev(&self.o_peer, r, &self.o_full, 1, local, dst_row * total + peer_start, st)?;
             }
         }
-        self.exchanged_bytes += (rows * row_bytes) as u64;
-        self.exchanges += 1;
         Ok(dst)
+    }
+
+    /// Whether 2-stage pipelined prefill `olora` E4M3 gather (`half_rows` per slot) fits both slots in `fp8_own`/`o_peer`.
+    pub fn can_olora_pipe(&self, half_rows: usize, o_groups: usize, o_lora: usize) -> bool {
+        if !prefill_fp8_on() || half_rows == 0 {
+            return false;
+        }
+        let total = o_groups * o_lora;
+        let (g0, g_local) = self.table.o_group_range(o_groups);
+        let local = g_local * o_lora;
+        let mine_start = g0 * o_lora;
+        let peer_start = if mine_start == 0 { local } else { 0 };
+        let stride = (half_rows * local + half_rows * 4 + 255) & !255;
+        mine_start != peer_start
+            && 2 * stride <= self.fp8_own.bytes()
+            && 2 * stride <= self.o_peer.bytes()
+            && (2 * half_rows) * total * 2 <= self.o_full.bytes()
+    }
+
+    /// Stage 1 of pipelined `olora` gather: quantize `olora_half` (`[half_rows, local]` f16) into `fp8_own` slot `slot` (0 or 1).
+    pub fn olora_pipe_quant(
+        &mut self,
+        olora_half: &DevBuf,
+        half_rows: usize,
+        o_groups: usize,
+        o_lora: usize,
+        slot: usize,
+        st: &Stream,
+    ) -> Result<(), ModelError> {
+        let (_, g_local) = self.table.o_group_range(o_groups);
+        let local = g_local * o_lora;
+        let packed = half_rows * local + half_rows * 4;
+        let stride = (packed + 255) & !255;
+        let mut dst = self.fp8_own.subview(slot * stride, packed);
+        gb_cuda::dsv4_moe::quant_f16_to_e4m3_row(olora_half, &mut dst, half_rows, local, st)?;
+        Ok(())
+    }
+
+    /// Stage 2 of pipelined `olora` gather: swap `fp8_own` slot `slot` <-> `o_peer` slot `slot` on `comm_st` (runs
+    /// concurrently with GPU compute on the main stream!).
+    pub fn olora_pipe_swap(
+        &mut self,
+        half_rows: usize,
+        o_groups: usize,
+        o_lora: usize,
+        slot: usize,
+        comm_st: &Stream,
+    ) -> Result<(), ModelError> {
+        const MAX_SWAP: usize = 24 << 20;
+        let (_, g_local) = self.table.o_group_range(o_groups);
+        let local = g_local * o_lora;
+        let packed = half_rows * local + half_rows * 4;
+        let stride = (packed + 255) & !255;
+        let base = slot * stride;
+        let mut off = 0usize;
+        while off < packed {
+            let step = (packed - off).min(MAX_SWAP);
+            self.comm
+                .swap_bytes(&self.fp8_own, base + off, step, &mut self.o_peer, base + off, step, comm_st)
+                .map_err(|e| ModelError::Config(format!("the pipelined olora fp8 swap: {e}")))?;
+            self.exchanged_bytes += step as u64;
+            self.exchanges += 1;
+            off += step;
+        }
+        Ok(())
+    }
+
+    /// Stage 3 of pipelined `olora` gather: dequantize & interleave slot `slot` into `o_full[row0..row0+half_rows]`.
+    pub fn olora_pipe_dequant(
+        &mut self,
+        row0: usize,
+        half_rows: usize,
+        o_groups: usize,
+        o_lora: usize,
+        slot: usize,
+        st: &Stream,
+    ) -> Result<DevBuf, ModelError> {
+        let total = o_groups * o_lora;
+        let (g0, g_local) = self.table.o_group_range(o_groups);
+        let local = g_local * o_lora;
+        let mine_start = g0 * o_lora;
+        let packed = half_rows * local + half_rows * 4;
+        let stride = (packed + 255) & !255;
+        let own_v = self.fp8_own.subview(slot * stride, packed);
+        let peer_v = self.o_peer.subview(slot * stride, packed);
+        let mut dst = self.o_full.subview(row0 * total * 2, half_rows * total * 2);
+        if mine_start == 0 {
+            gb_cuda::dsv4_moe::dequant_interleave_e4m3_to_f16(&own_v, &peer_v, &mut dst, half_rows, local, st)?;
+        } else {
+            gb_cuda::dsv4_moe::dequant_interleave_e4m3_to_f16(&peer_v, &own_v, &mut dst, half_rows, local, st)?;
+        }
+        Ok(dst)
+    }
+
+    /// Swap a contiguous byte range inside `buf` (`own_off` <-> `peer_off`, non-overlapping) across the 2 TP ranks
+    /// (used by prefill row-sharded DSA indexer top-k selection: 5 MiB swap on 8 layers to halve `index_score_q4_kernel`!).
+    pub fn swap_subview_in_buf(
+        &mut self,
+        buf: &DevBuf,
+        own_off: usize,
+        peer_off: usize,
+        bytes: usize,
+        st: &Stream,
+    ) -> Result<(), gb_cuda::rt::CudaError> {
+        let own_v = buf.subview(own_off, bytes);
+        let mut peer_v = buf.subview(peer_off, bytes);
+        const MAX_SWAP: usize = 24 << 20;
+        let mut off = 0usize;
+        while off < bytes {
+            let step = (bytes - off).min(MAX_SWAP);
+            self.comm.swap_bytes(&own_v, off, step, &mut peer_v, off, step, st)?;
+            self.exchanged_bytes += step as u64;
+            self.exchanges += 1;
+            off += step;
+        }
+        Ok(())
+    }
+
+    /// K-split EXL3 `wo_b` for decode (`rows <= 16`): each rank projects ONLY its local half of `olora_compact`
+    /// (`[rows, 4096]` f16) through its half of `wo_b` (`per = sk / 2` splits -> half DRAM reads), reduces its
+    /// local splits to `[rows, 5120]` f32, runs ONE `allreduce_sum_f32` (replacing `olora_gather`), and finishes
+    /// `rot_out` (`sk = 1`) into `out_f16` (`s.sub_out`).
+    pub fn wob_split_decode(
+        &mut self,
+        wo_b: &Exl3Weights,
+        olora_compact: &DevBuf,
+        rows: usize,
+        out_f16: &mut DevBuf,
+        st: &Stream,
+    ) -> Result<(), ModelError> {
+        let (sk, _) = wo_b.plan()?;
+        let per = sk / 2;
+        let r = self.table.topo.rank;
+        let count = rows * wo_b.n;
+        wo_b.forward_split_partials(
+            r * per,
+            (r + 1) * per,
+            olora_compact,
+            Dtype::F16,
+            &mut self.wo_z,
+            0,
+            rows,
+            &mut self.wo_ws,
+            st,
+        )?;
+        gb_cuda::dsv4_moe::reduce_sk_f32(&self.wo_z, &mut self.wo_sum, per, count, st)?;
+        if !wo_b.has_bias()
+            && decode_e4m3_exchange_on(rows, decode_fp8_on())
+            && rows * wo_b.n + rows * 4 <= self.fp8_own.bytes().min(self.o_peer.bytes())
+        {
+            // `H_16 / sqrt(128) * svh` is linear: finish locally -> pack E4M3 -> swap -> symmetric add (uniform across rows 1..=16).
+            wo_b.finish_partials_sk(&self.wo_sum, 1, rows, &mut self.wo_own_f16, Dtype::F16, st)?;
+            gb_cuda::dsv4_moe::quant_f16_to_e4m3_row(&self.wo_own_f16, &mut self.fp8_own, rows, wo_b.n, st)?;
+            let bytes = rows * wo_b.n + rows * 4;
+            self.comm
+                .swap_bytes(&self.fp8_own, 0, bytes, &mut self.o_peer, 0, bytes, st)
+                .map_err(|e| ModelError::Config(format!("the wo_b K-split e4m3 swap: {e}")))?;
+            self.exchanged_bytes += bytes as u64;
+            self.exchanges += 1;
+            if r == 0 {
+                gb_cuda::dsv4_moe::add_e4m3_pair_to_f16(&self.fp8_own, &self.o_peer, out_f16, rows, wo_b.n, st)?;
+            } else {
+                gb_cuda::dsv4_moe::add_e4m3_pair_to_f16(&self.o_peer, &self.fp8_own, out_f16, rows, wo_b.n, st)?;
+            }
+        } else if !wo_b.has_bias() && decode_f16_exchange_on(rows) {
+            // `H_16 / sqrt(128) * svh` is linear: run `finish_partials_sk(1, F16)` locally and swap f16 across all decode rows 1..=16.
+            wo_b.finish_partials_sk(&self.wo_sum, 1, rows, &mut self.wo_own_f16, Dtype::F16, st)?;
+            let bytes = count * 2;
+            self.comm
+                .swap_bytes(&self.wo_own_f16, 0, bytes, &mut self.wo_peer_f16, 0, bytes, st)
+                .map_err(|e| ModelError::Config(format!("the wo_b K-split f16 swap: {e}")))?;
+            self.exchanged_bytes += bytes as u64;
+            self.exchanges += 1;
+            if r == 0 {
+                gb_cuda::dsv4_moe::add_f16_pair(&self.wo_own_f16, &self.wo_peer_f16, out_f16, count, st)?;
+            } else {
+                gb_cuda::dsv4_moe::add_f16_pair(&self.wo_peer_f16, &self.wo_own_f16, out_f16, count, st)?;
+            }
+        } else {
+            self.comm
+                .allreduce_sum_f32(&mut self.wo_sum, 0, count, st)
+                .map_err(|e| ModelError::Config(format!("the wo_b K-split allreduce: {e}")))?;
+            self.exchanged_bytes += (count * 4) as u64;
+            self.exchanges += 1;
+            wo_b.finish_partials_sk(&self.wo_sum, 1, rows, out_f16, Dtype::F16, st)?;
+        }
+        Ok(())
+    }
+
+    /// Sharded EXL3 `shared_experts` for decode (`rows <= 16`, runs on `shared_stream`):
+    /// `w1`/`w3` N-sharded (`9` strips/rank = half `inter`), `swiglu_f16` on `inter/2`,
+    /// `w2` K-sharded (`per = sk / 2` splits = half `w2` reads) -> local reduce + linear `rot_out` into
+    /// `self.sh_out_f32` (`[rows, 5120]` f32), which is folded into the MoE `allreduce_sum_f32` with ZERO extra collective.
+    #[allow(clippy::too_many_arguments)]
+    pub fn shared_split_decode(
+        &mut self,
+        w1: &Exl3Weights,
+        w3: &Exl3Weights,
+        w2: &Exl3Weights,
+        hidden: &DevBuf,
+        gate: &mut DevBuf,
+        up: &mut DevBuf,
+        act: &mut DevBuf,
+        rows: usize,
+        limit: f32,
+        st: &Stream,
+    ) -> Result<(), ModelError> {
+        let r = self.table.topo.rank;
+        let half_strips = w1.n / 128 / 2;
+        let half_inter = half_strips * 128;
+        w1.forward_strip(
+            r * half_strips,
+            (r + 1) * half_strips,
+            hidden,
+            gate,
+            rows,
+            Dtype::F16,
+            Dtype::F16,
+            &mut self.sh_ws,
+            st,
+        )?;
+        w3.forward_strip(r * half_strips, (r + 1) * half_strips, hidden, up, rows, Dtype::F16, Dtype::F16, &mut self.sh_ws, st)?;
+        gb_cuda::dsv4_moe::swiglu_f16(gate, up, None, act, rows, half_inter, limit, st)?;
+        let (sk, _) = w2.plan()?;
+        let per = sk / 2;
+        let count = rows * w2.n;
+        w2.forward_split_partials(r * per, (r + 1) * per, act, Dtype::F16, &mut self.sh_z, 0, rows, &mut self.sh_ws, st)?;
+        gb_cuda::dsv4_moe::reduce_sk_f32(&self.sh_z, &mut self.sh_sum, per, count, st)?;
+        w2.finish_partials_sk(&self.sh_sum, 1, rows, &mut self.sh_out_f32, Dtype::F32, st)?;
+        Ok(())
+    }
+
+    /// Reduced-exchange fast grouped MoE with optional prefill `roce_bulk_k` overlap: when `overlap_shared` is `Some`,
+    /// `swap_bytes` launches on `comm_st` while `run_shared(st)` executes `shared_experts` concurrently on the main
+    /// compute stream (`46` SMs compute while `2` SMs poll CX7 NIC!).
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn moe_fast_reduced_overlap(
+        &mut self,
+        layer: usize,
+        s: &mut gb_cuda::dsv4_moe::MoeScratch,
+        descs: &DevBuf,
+        join_shared: Option<&mut dyn FnMut(&Stream) -> Result<(), gb_cuda::rt::CudaError>>,
+        mut overlap_shared: Option<(
+            &Stream,
+            &gb_cuda::rt::Event,
+            &gb_cuda::rt::Event,
+            &mut dyn FnMut(&mut DevBuf, &Stream) -> Result<(), gb_cuda::rt::CudaError>,
+        )>,
+        shared_split: bool,
+        rows: usize,
+        gemm_only: bool,
+        hidden_in: &DevBuf,
+        shared_f16: &mut DevBuf,
+        picks: &DevBuf,
+        wts: &DevBuf,
+        moe_out_f32: &mut DevBuf,
+        limit: f32,
+        st: &Stream,
+    ) -> Result<gb_cuda::dsv4_moe::MoeStats, ModelError> {
+        let own_spec = self.table.trunk_expert_kernel_spec();
+        let own_mask = self.table.trunk_layer_mask(layer).copied();
+        let rank = self.table.topo.rank;
+        let comm = &self.comm;
+        let exchanged_bytes = &mut self.exchanged_bytes;
+        let exchanges = &mut self.exchanges;
+        const MAX_SWAP: usize = 24 << 20;
+        let h = super::tp::splits::HIDDEN;
+        let packed_e4m3 = rows * h + rows * 4;
+        let use_e4m3 = ((gemm_only && !shared_split && prefill_fp8_on())
+            || (!gemm_only && decode_e4m3_exchange_on(rows, decode_fp8_on())))
+            && packed_e4m3 <= self.fp8_own.bytes()
+            && packed_e4m3 <= self.o_peer.bytes();
+        if use_e4m3 {
+            let sp = shared_split.then_some(&self.sh_out_f32);
+            return gb_cuda::dsv4_moe::moe_experts_resident_tp_reduced_e4m3(
+                s,
+                descs,
+                own_spec,
+                own_mask.as_ref(),
+                rank,
+                join_shared,
+                sp,
+                &mut self.fp8_own,
+                &mut self.o_peer,
+                |own_buf, peer_buf, total_bytes, sh_out, stream| {
+                    if let Some((comm_st, ev_fork, ev_join, run_shared)) = overlap_shared.as_mut() {
+                        gb_cuda::graph::fork(stream, comm_st, ev_fork)?;
+                        let mut off = 0usize;
+                        while off < total_bytes {
+                            let step = (total_bytes - off).min(MAX_SWAP);
+                            comm.swap_bytes(own_buf, off, step, peer_buf, off, step, comm_st)?;
+                            *exchanged_bytes += step as u64;
+                            *exchanges += 1;
+                            off += step;
+                        }
+                        run_shared(sh_out, stream)?;
+                        gb_cuda::graph::join(stream, comm_st, ev_join)?;
+                    } else {
+                        let mut off = 0usize;
+                        while off < total_bytes {
+                            let step = (total_bytes - off).min(MAX_SWAP);
+                            comm.swap_bytes(own_buf, off, step, peer_buf, off, step, stream)?;
+                            *exchanged_bytes += step as u64;
+                            *exchanges += 1;
+                            off += step;
+                        }
+                    }
+                    Ok(())
+                },
+                rows,
+                gemm_only,
+                hidden_in,
+                shared_f16,
+                picks,
+                wts,
+                moe_out_f32,
+                limit,
+                st,
+            )
+            .map_err(ModelError::from);
+        }
+        // Fallback if e4m3 wasn't used (e.g. PREFILL_FP8=0): run deferred shared now on `st` if present.
+        if let Some((_, _, _, run_shared)) = overlap_shared.as_mut() {
+            run_shared(shared_f16, st)?;
+        }
+        self.moe_fast_reduced(
+            layer,
+            s,
+            descs,
+            join_shared,
+            shared_split,
+            rows,
+            gemm_only,
+            hidden_in,
+            shared_f16,
+            picks,
+            wts,
+            moe_out_f32,
+            limit,
+            st,
+        )
+    }
+
+    /// Reduced-exchange fast grouped MoE: computes only this rank's owned experts (contiguous or interleaved),
+    /// joins `shared_stream`, locally scatters owned experts into `[rows, h]`, exchanges across ranks (compact f16
+    /// swap `40 MiB` in prefill -> 2x fewer bytes; f32 `allreduce_sum_f32` in decode folding `shared` partial),
+    /// and finalizes `moe_out_f32` + `shared_f16` (`s.sub_out`).
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn moe_fast_reduced(
+        &mut self,
+        layer: usize,
+        s: &mut gb_cuda::dsv4_moe::MoeScratch,
+        descs: &DevBuf,
+        join_shared: Option<&mut dyn FnMut(&Stream) -> Result<(), gb_cuda::rt::CudaError>>,
+        shared_split: bool,
+        rows: usize,
+        gemm_only: bool,
+        hidden_in: &DevBuf,
+        shared_f16: &mut DevBuf,
+        picks: &DevBuf,
+        wts: &DevBuf,
+        moe_out_f32: &mut DevBuf,
+        limit: f32,
+        st: &Stream,
+    ) -> Result<gb_cuda::dsv4_moe::MoeStats, ModelError> {
+        let own_spec = self.table.trunk_expert_kernel_spec();
+        let own_mask = self.table.trunk_layer_mask(layer).copied();
+        let rank = self.table.topo.rank;
+        let comm = &self.comm;
+        let exchanged_bytes = &mut self.exchanged_bytes;
+        let exchanges = &mut self.exchanges;
+        const MAX_SWAP: usize = 24 << 20;
+        let h = super::tp::splits::HIDDEN;
+        let packed_e4m3 = rows * h + rows * 4;
+        let use_e4m3 = ((gemm_only && !shared_split && prefill_fp8_on())
+            || (!gemm_only && decode_e4m3_exchange_on(rows, decode_fp8_on())))
+            && packed_e4m3 <= self.fp8_own.bytes()
+            && packed_e4m3 <= self.o_peer.bytes();
+        if use_e4m3 {
+            let sp = shared_split.then_some(&self.sh_out_f32);
+            return gb_cuda::dsv4_moe::moe_experts_resident_tp_reduced_e4m3(
+                s,
+                descs,
+                own_spec,
+                own_mask.as_ref(),
+                rank,
+                join_shared,
+                sp,
+                &mut self.fp8_own,
+                &mut self.o_peer,
+                |own_buf, peer_buf, total_bytes, _sh_out, stream| {
+                    let mut off = 0usize;
+                    while off < total_bytes {
+                        let step = (total_bytes - off).min(MAX_SWAP);
+                        comm.swap_bytes(own_buf, off, step, peer_buf, off, step, stream)?;
+                        *exchanged_bytes += step as u64;
+                        *exchanges += 1;
+                        off += step;
+                    }
+                    Ok(())
+                },
+                rows,
+                gemm_only,
+                hidden_in,
+                shared_f16,
+                picks,
+                wts,
+                moe_out_f32,
+                limit,
+                st,
+            )
+            .map_err(ModelError::from);
+        }
+        let bytes_f16 = rows * h * 2;
+        if (gemm_only || decode_f16_exchange_on(rows)) && bytes_f16 <= self.o_full.bytes() && bytes_f16 <= self.o_peer.bytes() {
+            let sp = shared_split.then_some(&self.sh_out_f32);
+            return gb_cuda::dsv4_moe::moe_experts_resident_tp_reduced_f16(
+                s,
+                descs,
+                own_spec,
+                own_mask.as_ref(),
+                rank,
+                join_shared,
+                sp,
+                &mut self.o_full,
+                &mut self.o_peer,
+                |own_buf, peer_buf, total_bytes, stream| {
+                    let mut off = 0usize;
+                    while off < total_bytes {
+                        let step = (total_bytes - off).min(MAX_SWAP);
+                        comm.swap_bytes(own_buf, off, step, peer_buf, off, step, stream)?;
+                        *exchanged_bytes += step as u64;
+                        *exchanges += 1;
+                        off += step;
+                    }
+                    Ok(())
+                },
+                rows,
+                gemm_only,
+                hidden_in,
+                shared_f16,
+                picks,
+                wts,
+                moe_out_f32,
+                limit,
+                st,
+            )
+            .map_err(ModelError::from);
+        }
+        let sp = shared_split.then_some(&self.sh_out_f32);
+        gb_cuda::dsv4_moe::moe_experts_resident_tp_reduced(
+            s,
+            descs,
+            own_spec,
+            own_mask.as_ref(),
+            join_shared,
+            sp,
+            |buf, elems, stream| {
+                const MAX_SUM_ELEMS: usize = (8 << 20) / 4; // 8 MiB RoCE sum cap
+                let mut off_elems = 0usize;
+                while off_elems < elems {
+                    let step = (elems - off_elems).min(MAX_SUM_ELEMS);
+                    comm.allreduce_sum_f32(buf, off_elems * 4, step, stream)?;
+                    *exchanged_bytes += (step * 4) as u64;
+                    *exchanges += 1;
+                    off_elems += step;
+                }
+                Ok(())
+            },
+            rows,
+            gemm_only,
+            hidden_in,
+            shared_f16,
+            picks,
+            wts,
+            moe_out_f32,
+            limit,
+            st,
+        )
+        .map_err(ModelError::from)
+    }
+
+    /// Decode-only N-sharded `engram.wkv` (`[25600, 6144]` FP8): each rank projects half the output rows (`12800`),
+    /// swaps `[rows, 12800]` bf16 (`<= 400 KiB`), and interleaves into `engram_kv` (`[rows, 25600]` bf16).
+    pub fn engram_wkv_split_decode(
+        &mut self,
+        wkv: &gb_cuda::fp8_linear::Fp8Weights,
+        engram_in: &DevBuf,
+        engram_kv: &mut DevBuf,
+        rows: usize,
+        st: &Stream,
+    ) -> Result<bool, ModelError> {
+        let (n, _) = wkv.shape();
+        if rows == 0 || rows > SPLIT_DECODE_MAX_ROWS || n % 64 != 0 {
+            return Ok(false);
+        }
+        let half = n / 2;
+        let bytes = rows * half * 2;
+        if bytes > self.engram_own.bytes() || bytes > self.engram_peer.bytes() || engram_kv.bytes() < bytes * 2 {
+            return Ok(false);
+        }
+        let r = self.table.topo.rank;
+        let Some(w_half) = wkv.row_slice(r * half, half) else {
+            return Ok(false);
+        };
+        w_half
+            .forward(engram_in, &mut self.engram_own, rows, Dtype::BF16, st)
+            .map_err(|e| ModelError::Config(format!("the split engram wkv forward: {e}")))?;
+        self.comm
+            .swap_bytes(&self.engram_own, 0, bytes, &mut self.engram_peer, 0, bytes, st)
+            .map_err(|e| ModelError::Config(format!("the split engram wkv swap: {e}")))?;
+        self.exchanged_bytes += bytes as u64;
+        self.exchanges += 1;
+        if r == 0 {
+            gb_cuda::dsv4_moe::interleave_o_halves(&self.engram_own, &self.engram_peer, engram_kv, rows, half, st)?;
+        } else {
+            gb_cuda::dsv4_moe::interleave_o_halves(&self.engram_peer, &self.engram_own, engram_kv, rows, half, st)?;
+        }
+        Ok(true)
+    }
+
+    /// Vocab-sharded `lm_head`: computes ONLY this rank's `vocab/2` columns (`505` strips) into `head_out[0..rows*half_vocab]` f16.
+    pub fn lm_head_split(
+        &mut self,
+        w: &Exl3Weights,
+        x: &DevBuf,
+        head_out: &mut DevBuf,
+        rows_out: usize,
+        ws: &mut DevBuf,
+        st: &Stream,
+    ) -> Result<(), ModelError> {
+        let r = self.table.topo.rank;
+        let half_strips = w.n / 128 / 2;
+        let half_vocab = half_strips * 128;
+        let mut yv = head_out.subview(0, rows_out * half_vocab * 2);
+        w.forward_strip(r * half_strips, (r + 1) * half_strips, x, &mut yv, rows_out, Dtype::F16, Dtype::F16, ws, st)?;
+        Ok(())
+    }
+
+    /// Materialize full `[rows, vocab]` f16 logits in `head_out` from the local `[rows, half_vocab]` half
+    /// (used only by rare full-logit readers `head_row` / `head_rows`; decode `candidates_of` uses [`Self::topk_swap`]).
+    pub fn lm_head_gather_full(
+        &mut self,
+        head_out: &mut DevBuf,
+        rows: usize,
+        half_vocab: usize,
+        st: &Stream,
+    ) -> Result<(), ModelError> {
+        let r = self.table.topo.rank;
+        let bytes = rows * half_vocab * 2;
+        if self.o_peer.bytes() < bytes || self.o_full.bytes() < bytes {
+            return Err(ModelError::Config(format!(
+                "lm_head_gather_full: need {bytes} B staging, have o_peer={} o_full={}",
+                self.o_peer.bytes(),
+                self.o_full.bytes()
+            )));
+        }
+        // Copy local half into `o_full[0..bytes]` so `head_out` can be safely overwritten by `interleave_o_halves`!
+        let local_src = head_out.subview(0, bytes);
+        self.o_full.copy_from_at(0, &local_src, 0, bytes, st)?;
+        const MAX_SWAP: usize = 8 << 20;
+        let mut off = 0usize;
+        while off < bytes {
+            let step = (bytes - off).min(MAX_SWAP);
+            self.comm
+                .swap_bytes(&self.o_full, off, step, &mut self.o_peer, off, step, st)
+                .map_err(|e| ModelError::Config(format!("lm_head logits exchange: {e}")))?;
+            self.exchanged_bytes += step as u64;
+            self.exchanges += 1;
+            off += step;
+        }
+        let mut dst = head_out.subview(0, bytes * 2);
+        if r == 0 {
+            gb_cuda::dsv4_moe::interleave_o_halves(&self.o_full, &self.o_peer, &mut dst, rows, half_vocab, st)?;
+        } else {
+            gb_cuda::dsv4_moe::interleave_o_halves(&self.o_peer, &self.o_full, &mut dst, rows, half_vocab, st)?;
+        }
+        Ok(())
+    }
+
+    /// Pack local `(topk_ids, topk_vals)` (`n = rows * count` each) into `topk_own`, swap with peer into `topk_peer` (~2 KiB, ~5 us),
+    /// and return `(&topk_own, &topk_peer)` ready for async D2H and exact global top-K merge on CPU.
+    pub fn topk_swap(
+        &mut self,
+        topk_ids: &DevBuf,
+        topk_vals: &DevBuf,
+        n: usize,
+        st: &Stream,
+    ) -> Result<(&DevBuf, &DevBuf), ModelError> {
+        let half_b = n * 4;
+        let total_b = half_b * 2;
+        if total_b > self.topk_own.bytes() {
+            return Err(ModelError::Request(format!("topk_swap: {total_b} B exceeds buffer {}", self.topk_own.bytes())));
+        }
+        self.topk_own.copy_from_at(0, topk_ids, 0, half_b, st)?;
+        self.topk_own.copy_from_at(half_b, topk_vals, 0, half_b, st)?;
+        self.comm
+            .swap_bytes(&self.topk_own, 0, total_b, &mut self.topk_peer, 0, total_b, st)
+            .map_err(|e| ModelError::Config(format!("lm_head topk exchange: {e}")))?;
+        self.exchanged_bytes += total_b as u64;
+        self.exchanges += 1;
+        Ok((&self.topk_own, &self.topk_peer))
     }
 
     /// Fast grouped MoE for a layer whose owned experts (`table.trunk_expert_range()`) are all resident in `descs`:
@@ -191,6 +1018,8 @@ impl TpArms {
         st: &Stream,
     ) -> Result<gb_cuda::dsv4_moe::MoeStats, ModelError> {
         let own_range = self.table.trunk_expert_range();
+        let own = own_range.clone();
+        let row_bytes = s.hidden() * 2;
         let comm = &self.comm;
         let exchanged_bytes = &mut self.exchanged_bytes;
         let exchanges = &mut self.exchanges;
@@ -200,15 +1029,27 @@ impl TpArms {
             s,
             descs,
             own_range,
-            |y, yp, bytes, stream| {
+            |y, yp, offsets, bytes, stream| {
                 const MAX_SWAP: usize = 8 << 20;
-                let mut off = 0usize;
-                while off < bytes {
-                    let step = (bytes - off).min(MAX_SWAP);
-                    comm.swap_bytes(y, off, step, yp, off, step, stream)?;
-                    *exchanged_bytes += (2 * step) as u64;
-                    *exchanges += 1;
-                    off += step;
+                // a prefill chunk's array: each rank sends the slots it filled, not the whole array (about half the bytes). A decode
+                // step's fits one exchange and keeps the fixed-size swap its captured graphs hold
+                let split = if split_swap_on() {
+                    comm.roce_tp().and_then(|r| r.split_swap(y, yp, offsets, own.clone(), bytes / row_bytes, row_bytes, stream))
+                } else {
+                    None
+                };
+                if let Some(n) = split {
+                    *exchanges += n? as u64;
+                    *exchanged_bytes += bytes as u64;
+                } else {
+                    let mut off = 0usize;
+                    while off < bytes {
+                        let step = (bytes - off).min(MAX_SWAP);
+                        comm.swap_bytes(y, off, step, yp, off, step, stream)?;
+                        *exchanged_bytes += (2 * step) as u64;
+                        *exchanges += 1;
+                        off += step;
+                    }
                 }
                 if let Some(j) = join_opt.as_mut() {
                     j(stream)?;

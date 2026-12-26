@@ -1,0 +1,17 @@
+{
+  "architectures": [
+    "DeepseekV41ForCausalLM"
+  ],
+  "display_name": "DeepSeek-V4.1-Flash-1214",
+  "engine_family": "deepseek_v41",
+  "family": "deepseek-v4.1",
+  "model": "deepseek-v4.1-flash-1214",
+  "pack": {
+    "bits": "1.55",
+    "format": "exl3",
+    "target_repo": "vcruz305/DSV4.1-Flash-1214-SAGE-REXL3-1.55bpw",
+    "target_revision": "943a30c66b391db14b70bf01efdeffde23d45a90"
+  },
+  "runtime_id": "dsv41-flash-1214-sage-1.55",
+  "schema": "rexl3.prod-model.v1"
+}

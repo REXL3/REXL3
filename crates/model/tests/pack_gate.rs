@@ -120,3 +120,28 @@ fn the_pack_gate_returns_the_targets_fingerprint() {
     assert_eq!(gb_model::serve::check_packs(&dir, &pack, None, true).unwrap(), fingerprint(&pack.ck));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// The gate hands its scan to the family build (`ModelFamily::build_scanned`): what it returns is the target and the draft exactly as
+/// `Pack::open` reads them, so a family that builds from it builds from the same tensors it would have scanned itself.
+#[test]
+fn the_gate_returns_the_packs_it_opened() {
+    let _facts = FACTS.lock().unwrap_or_else(|e| e.into_inner());
+    let target = toy_pack("handoff-target", r#"{"architectures":["Qwen3_5ForConditionalGeneration"]}"#);
+    let draft = toy_pack("handoff-draft", r#"{"architectures":["DFlashDraftModel"]}"#);
+    let mut o = ServeOptions::new(target.clone());
+    o.draft_dir = Some(draft.clone());
+    o.allow_unvalidated_pack = true;
+    let scanned = check_pack_dirs(&o).unwrap();
+    let opened = Pack::open(&target).unwrap();
+    assert_eq!(scanned.target.ck.plain, opened.ck.plain);
+    assert_eq!(scanned.target.ck.groups, opened.ck.groups);
+    assert_eq!(scanned.target.ck.root, target);
+    let d = scanned.draft.expect("the gate opened the draft");
+    assert_eq!(d.ck.plain, Pack::open(&draft).unwrap().ck.plain);
+    assert_eq!(d.ck.root, draft);
+    // no draft given: none returned
+    o.draft_dir = None;
+    assert!(check_pack_dirs(&o).unwrap().draft.is_none());
+    let _ = std::fs::remove_dir_all(target);
+    let _ = std::fs::remove_dir_all(draft);
+}

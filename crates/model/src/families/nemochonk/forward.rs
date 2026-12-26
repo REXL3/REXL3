@@ -27,19 +27,33 @@
 
 use super::config::{FfnKind, MixerKind, NemoChonkConfig, DIM, STREAMS};
 use super::weights::{
-    BlockWeights, DenseWeights, DsaWeights, FfnWeights, GdpWeights, MixerWeights, MoeWeights, NemoChonkWeights, ReadWeights,
-    WriteWeights,
+    BlockWeights, DsaWeights, FfnWeights, GdpWeights, MixerWeights, MoeWeights, NemoChonkWeights, ReadWeights, WriteWeights,
 };
 use gb_cuda::exl3_linear::{Dtype, Exl3Weights};
-use gb_cuda::gdn::BatchBuf;
+use gb_cuda::gdn::{Batch, BatchBuf};
 use gb_cuda::nck_dsa::{self, AttnWorkspace, BlockTable, IndexWorkspace, Rows};
 use gb_cuda::nmc_ffn::{self, ActIn, ActMode};
 use gb_cuda::nmc_moe::{Experts, Scratch};
 use gb_cuda::rt::{CudaError, DevBuf, Stream};
 use gb_cuda::{gdp, mla_gated, wres};
 
-/// Rows one [`Forward::advance`] call takes: the row limit of the EXL3 decode linear and of the attention kernels.
+/// Rows of a decode, verify or drafter call, and of a call that keeps every row's logits: the row limit of the EXL3 decode
+/// linear and of the attention kernels.
 pub const MAX_ROWS: usize = 128;
+/// The most rows a prompt call ([`Forward::advance_with`] keeping the last row's logits or none) takes: the routed experts'
+/// bound (`gb_cuda::nmc_moe::MAX_ROWS`) and the recurrence's prefill bound (`gb_cuda::gdn::PREFILL_MAX_ROWS`).
+pub const PREFILL_MAX_ROWS: usize = 4096;
+
+/// Which rows of a call the head runs on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Head {
+    /// Every row, row `r`'s logits at row `r` of [`Forward::logits`]; at most [`MAX_ROWS`] rows.
+    All,
+    /// The last row only, its logits at row 0 (a prompt call's last slice).
+    Last,
+    /// None (a prompt call's slices before its last).
+    Skip,
+}
 /// The LayerNorm epsilon of the indexer (`dsa.norm_eps`; the configuration refuses a pack with another value).
 pub(super) const DSA_NORM_EPS: f32 = 1e-6;
 /// Width of the attention's query (16 heads of 256) and of its one key and value head.
@@ -94,10 +108,10 @@ fn write_factor(w: &WriteWeights, max_forget: f32) -> WriteFactor {
 
 /// What the forward holds for one sparse-attention layer: its cache pages and the indexer's query weight as the model
 /// computes with it.
-struct DsaState {
+pub(super) struct DsaState {
     /// `[slots * blocks]` pages of [`nck_dsa::KV_PAGE_BYTES`] and of [`nck_dsa::IK_PAGE_BYTES`].
-    kv_pages: DevBuf,
-    ik_pages: DevBuf,
+    pub(super) kv_pages: DevBuf,
+    pub(super) ik_pages: DevBuf,
     /// BF16 `[512, 3072]`: the stored weight divided by its block scale, rounded to E4M3 and multiplied back.
     wq_b: DevBuf,
 }
@@ -108,14 +122,14 @@ pub(super) struct BlockState {
     write: WriteFactor,
     /// Gated DeltaProduct: fp32 `[slots][24][64][128]` and BF16 `[slots][3][16896]`.
     pub(super) gdp_pools: Option<(DevBuf, DevBuf)>,
-    dsa: Option<DsaState>,
+    pub(super) dsa: Option<DsaState>,
     ffn_read: Option<[f32; STREAMS]>,
     ffn_write: Option<WriteFactor>,
     shortcut: Option<[f32; STREAMS]>,
     experts: Option<Experts>,
 }
 
-/// Buffers of one call, sized for [`MAX_ROWS`] rows.
+/// Buffers of one call, sized for the forward's call rows ([`Forward::call_rows`]); the logits hold [`MAX_ROWS`] rows.
 pub(super) struct Work {
     pub(super) x: DevBuf,
     pub(super) streams: DevBuf,
@@ -182,17 +196,27 @@ pub struct Forward<'w> {
     final_read: [f32; STREAMS],
     pub(super) work: Work,
     pub(super) expert_scratch: Option<Scratch>,
+    /// The experts' scratch for calls of more than [`MAX_ROWS`] rows, when the forward takes them. It is kept apart from
+    /// `expert_scratch` because the expert kernels size their grids from the scratch's capacity, so a decode or verify step
+    /// on a prompt-sized scratch would launch grids for thousands of rows.
+    prompt_expert_scratch: Option<Scratch>,
     pub(super) dsa: Option<DsaShared>,
     pub(super) vocab: usize,
+    /// The most rows a call takes ([`MAX_ROWS`] to [`PREFILL_MAX_ROWS`]): the call buffers are sized for it.
+    call_rows: usize,
     /// When set, every [`Forward::advance`] appends its intermediate values here (see [`Forward::probe`]).
     probe: Option<Vec<(String, Vec<f32>)>>,
     /// The last call's row arrays on the device. The call's kernels read them after `advance` has returned, so they live
     /// here until the next call has waited for the stream.
-    pub(super) held: Option<(BatchBuf, Option<Rows>)>,
+    pub(super) held: Option<(BatchBuf, Vec<Rows>)>,
     /// With the probe on, also keep the values inside a Gated DeltaProduct mixer (`b<i>.gdp_*`).
     probe_inner: bool,
     /// A verify window's state between [`Forward::verify`] and [`Forward::commit`] (`super::verify`).
     pub(super) spec: Option<super::verify::SpecState>,
+    /// This forward among the process's (graphs captured over its buffers replay only on it, `super::graph`).
+    pub(super) id: u64,
+    /// A graph launch failed: part of its kernels may have run, so the recurrent state is unknown and every later call is refused.
+    pub(super) poisoned: bool,
 }
 
 pub(super) fn check_linear(what: &str, l: &Exl3Weights, k: usize, n: usize) -> R<()> {
@@ -258,6 +282,21 @@ impl<'w> Forward<'w> {
     /// shape the kernels take against the configuration and allocates the state and the call buffers; nothing is allocated
     /// after this.
     pub fn new(cfg: &NemoChonkConfig, weights: &'w NemoChonkWeights, slots: usize, window: usize) -> R<Self> {
+        Self::with_call_rows(cfg, weights, slots, window, MAX_ROWS)
+    }
+
+    /// [`Forward::new`] whose prompt calls take up to `call_rows` rows ([`MAX_ROWS`] to [`PREFILL_MAX_ROWS`]): a longer call
+    /// streams each expert's and each linear's weights once for more rows. The bits do not depend on it.
+    pub fn with_call_rows(
+        cfg: &NemoChonkConfig,
+        weights: &'w NemoChonkWeights,
+        slots: usize,
+        window: usize,
+        call_rows: usize,
+    ) -> R<Self> {
+        if !(MAX_ROWS..=PREFILL_MAX_ROWS).contains(&call_rows) {
+            return shape(format!("calls of {call_rows} rows ({MAX_ROWS} to {PREFILL_MAX_ROWS})"));
+        }
         if slots == 0 || window == 0 {
             return shape(format!("{slots} sequence slots of {window} tokens"));
         }
@@ -291,12 +330,17 @@ impl<'w> Forward<'w> {
         check_read("the final norm", &weights.final_read)?;
         let mut blocks = Vec::with_capacity(cfg.blocks.len());
         let mut ws_bytes = weights.head.workspace_bytes(MAX_ROWS);
+        let big = call_rows > MAX_ROWS;
         let mut widest_hidden = 0;
         let mut expert_scratch = None;
+        let mut prompt_expert_scratch = None;
         for (i, (b, bw)) in cfg.blocks.iter().zip(&weights.blocks).enumerate() {
             let at = format!("block {i}");
             for l in linears_of(bw) {
                 ws_bytes = ws_bytes.max(l.workspace_bytes(MAX_ROWS));
+                if big && l.k2 % 2 == 0 {
+                    ws_bytes = ws_bytes.max(l.big_workspace_bytes(call_rows));
+                }
             }
             let mut state = match (b.mixer, &bw.mixer) {
                 (MixerKind::Gdp, MixerWeights::Gdp(g)) => {
@@ -337,6 +381,9 @@ impl<'w> Forward<'w> {
                     if expert_scratch.is_none() {
                         // sized from the expert count and widths, which every layer shares (checked above)
                         expert_scratch = Some(Scratch::new(&experts, MAX_ROWS)?);
+                        if big {
+                            prompt_expert_scratch = Some(Scratch::new(&experts, call_rows)?);
+                        }
                     }
                     state.experts = Some(experts);
                 }
@@ -357,7 +404,7 @@ impl<'w> Forward<'w> {
         } else {
             None
         };
-        let rows = MAX_ROWS;
+        let rows = call_rows;
         let bf = |n: usize| DevBuf::zeroed(rows * n * 2);
         let work = Work {
             x: bf(DIM)?,
@@ -392,7 +439,7 @@ impl<'w> Forward<'w> {
             count: DevBuf::zeroed(rows * 4)?,
             hidden: bf(widest_hidden.max(32))?,
             hidden_act: bf(widest_hidden.max(32))?,
-            logits: DevBuf::zeroed((rows * nmc_ffn::EXPERTS * 4).max(rows * vocab * 4))?,
+            logits: DevBuf::zeroed((rows * nmc_ffn::EXPERTS * 4).max(MAX_ROWS * vocab * 4))?,
             pick: DevBuf::zeroed(rows * nmc_ffn::TOP_K * 4)?,
             weights: DevBuf::zeroed(rows * nmc_ffn::TOP_K * 4)?,
             z: bf(nmc_ffn::LATENT)?,
@@ -411,12 +458,16 @@ impl<'w> Forward<'w> {
             final_read: read_factor(&weights.final_read),
             work,
             expert_scratch,
+            prompt_expert_scratch,
             dsa,
             vocab,
+            call_rows,
             probe: None,
             held: None,
             probe_inner: false,
             spec: None,
+            id: super::graph::next_id(),
+            poisoned: false,
         })
     }
 
@@ -437,6 +488,11 @@ impl<'w> Forward<'w> {
         self.vocab
     }
 
+    /// Whether the probe is on (a call then waits for the device between steps, which a graph cannot hold).
+    pub(super) fn probing(&self) -> bool {
+        self.probe.is_some()
+    }
+
     /// Rows `slot` has taken since it was last reset.
     pub fn position(&self, slot: usize) -> usize {
         self.pos[slot]
@@ -445,6 +501,7 @@ impl<'w> Forward<'w> {
     /// Empties `slot` for a new sequence: zeroes its recurrent state and its position (the attention caches are read up
     /// to a row's own position only, so they need no clearing). Waits for the stream.
     pub fn reset_slot(&mut self, st: &Stream, slot: usize) -> R<()> {
+        self.check_sound()?;
         if self.spec.as_ref().is_some_and(|sp| sp.awaiting()) {
             return shape("a verify window awaits its commit".into());
         }
@@ -469,15 +526,59 @@ impl<'w> Forward<'w> {
     /// [`Forward::logits`] (`[rows][vocab]`). The work is queued on `st`; the results are valid once it is done. A call
     /// first waits for the one before it (its row arrays are replaced); every call of one forward uses the same stream.
     pub fn advance(&mut self, st: &Stream, ids: &[u32], lens: &[usize], slots: &[usize]) -> R<()> {
+        self.advance_with(st, ids, lens, slots, Head::All)
+    }
+
+    /// [`Forward::advance`] with the head on the rows `head` names. A call that keeps every row's logits takes up to
+    /// [`MAX_ROWS`] rows; one that keeps the last row's or none takes up to [`Forward::call_rows`]. The hidden rows
+    /// ([`Forward::hidden`]) are every row's either way.
+    pub fn advance_with(&mut self, st: &Stream, ids: &[u32], lens: &[usize], slots: &[usize], head: Head) -> R<()> {
+        if head == Head::All && ids.len() > MAX_ROWS {
+            return shape(format!("{} rows with every row's logits; such a call takes 1 to {MAX_ROWS} rows", ids.len()));
+        }
+        let (row_slot, row_pos) = self.check_call(ids, lens, slots)?;
+        let rows = ids.len();
+        // the last call's row arrays may still be read by queued kernels: wait before they are replaced
+        st.sync()?;
+        self.held = None;
+        let batch = BatchBuf::with_pool_slots(lens, slots, self.slots)?;
+        // the attention kernels take MAX_ROWS rows a launch: one row list per piece of the call
+        let mut dsa_rows = Vec::new();
+        if self.dsa.is_some() {
+            for (sl, ps) in row_slot.chunks(nck_dsa::MAX_ROWS).zip(row_pos.chunks(nck_dsa::MAX_ROWS)) {
+                dsa_rows.push(Rows::from_host(sl, ps)?);
+            }
+        }
+        self.embed(st, ids)?;
+        let done = self.trunk_with(st, rows, &batch.view(), &dsa_rows, head);
+        // the call's kernels read the row arrays after this returns
+        self.held = Some((batch, dsa_rows));
+        done?;
+        self.advance_positions(lens, slots);
+        Ok(())
+    }
+
+    /// Refuses every call once a graph launch has failed (`poisoned`).
+    pub(super) fn check_sound(&self) -> R<()> {
+        if self.poisoned {
+            return shape("a graph launch failed on this forward: its state is unknown and it takes no more calls".into());
+        }
+        Ok(())
+    }
+
+    /// Refuses a call [`Forward::advance`] does not take; else each row's slot and position.
+    pub(super) fn check_call(&self, ids: &[u32], lens: &[usize], slots: &[usize]) -> R<(Vec<i32>, Vec<i32>)> {
+        self.check_sound()?;
         if self.spec.as_ref().is_some_and(|sp| sp.awaiting()) {
             return shape("a verify window awaits its commit".into());
         }
         let rows = ids.len();
-        if rows == 0 || rows > MAX_ROWS || lens.iter().sum::<usize>() != rows || lens.len() != slots.len() {
+        if rows == 0 || rows > self.call_rows || lens.iter().sum::<usize>() != rows || lens.len() != slots.len() {
             return shape(format!(
-                "{rows} rows in {} sequences ({} slots named); a call takes 1 to {MAX_ROWS} rows",
+                "{rows} rows in {} sequences ({} slots named); a call takes 1 to {} rows",
                 lens.len(),
-                slots.len()
+                slots.len(),
+                self.call_rows
             ));
         }
         if let Some(bad) = ids.iter().find(|&&t| t as usize >= self.vocab) {
@@ -500,13 +601,11 @@ impl<'w> Forward<'w> {
                 row_pos.push((self.pos[s] + r) as i32);
             }
         }
-        // the last call's row arrays may still be read by queued kernels: wait before they are replaced
-        st.sync()?;
-        self.held = None;
-        let batch = BatchBuf::with_pool_slots(lens, slots, self.slots)?;
-        let dsa_rows = if self.dsa.is_some() { Some(Rows::from_host(&row_slot, &row_pos)?) } else { None };
-        self.held = Some((batch, dsa_rows));
-        let (batch, dsa_rows) = self.held.as_ref().map(|(b, r)| (b, r.as_ref())).expect("set above");
+        Ok((row_slot, row_pos))
+    }
+
+    /// Queues the embedding rows of `ids` into the call's input (one copy a row; the source offset is the token).
+    pub(super) fn embed(&mut self, st: &Stream, ids: &[u32]) -> R<()> {
         let row_bytes = DIM * 2;
         for (r, &t) in ids.iter().enumerate() {
             self.work.x.copy_2d_from(
@@ -520,6 +619,19 @@ impl<'w> Forward<'w> {
                 st,
             )?;
         }
+        Ok(())
+    }
+
+    /// The trunk's kernels for a call of `rows` rows whose embedding rows are in place: `batch` and `dsa_rows` name each
+    /// row's sequence, slot and position on the device. Only queues device work (no wait, no allocation, no host copy)
+    /// unless the probe is on, so a CUDA graph can capture it (`super::graph`).
+    pub(super) fn trunk(&mut self, st: &Stream, rows: usize, batch: &Batch<'_>, dsa_rows: Option<&Rows>) -> R<()> {
+        self.trunk_with(st, rows, batch, dsa_rows.map(std::slice::from_ref).unwrap_or(&[]), Head::All)
+    }
+
+    /// [`Forward::trunk`] with the attention's rows in pieces of at most `nck_dsa::MAX_ROWS` (in row order) and the head on
+    /// the rows `head` names.
+    pub(super) fn trunk_with(&mut self, st: &Stream, rows: usize, batch: &Batch<'_>, dsa_rows: &[Rows], head: Head) -> R<()> {
         wres::fill(st, &self.work.x, &mut self.work.streams, rows)?;
         grab_streams(&mut self.probe, st, None, &self.work.streams, rows)?;
         let (cfg, w) = (&self.cfg, self.w);
@@ -557,7 +669,10 @@ impl<'w> Forward<'w> {
                 MixerWeights::Dsa(a) => {
                     let ds = state.dsa.as_mut().expect("a sparse-attention block has its pages");
                     let shared = self.dsa.as_mut().expect("a sparse-attention block has the shared pieces");
-                    dsa_mixer(st, a, ds, shared, wk, dsa_rows.expect("built with the shared pieces"), rows)?;
+                    if dsa_rows.iter().map(|r| r.n).sum::<usize>() != rows {
+                        return shape("the attention's row lists do not cover the call".into());
+                    }
+                    dsa_mixer(st, a, ds, shared, wk, dsa_rows, rows)?;
                 }
             }
             grab_bf16(probe, st, bi, "mixed", &wk.update, rows * DIM)?;
@@ -601,7 +716,10 @@ impl<'w> Forward<'w> {
                 }
                 FfnWeights::Moe(m) => {
                     let experts = state.experts.as_ref().expect("an MoE block has its experts");
-                    let scratch = self.expert_scratch.as_mut().expect("an MoE block has the expert scratch");
+                    let scratch = match self.prompt_expert_scratch.as_mut() {
+                        Some(long) if rows > MAX_ROWS => long,
+                        _ => self.expert_scratch.as_mut().expect("an MoE block has the expert scratch"),
+                    };
                     routed(st, m, experts, scratch, wk, rows, cfg.moe.routed_scale, eps)?;
                     mlp(
                         st,
@@ -630,24 +748,46 @@ impl<'w> Forward<'w> {
             let read = wres::Read { factor: self.final_read, weight: &w.final_read.norm, eps, fp8: false, out: &mut wk.read_a };
             wres::step(st, &mut wk.streams, rows, None, &mut [read])?;
         }
-        w.head.forward_any(&wk.read_a, &mut wk.logits, rows, Dtype::BF16, Dtype::F32, &mut wk.lin_ws, st)?;
+        match head {
+            Head::All => w.head.forward_any(&wk.read_a, &mut wk.logits, rows, Dtype::BF16, Dtype::F32, &mut wk.lin_ws, st)?,
+            Head::Last => {
+                let last = wk.read_a.slice((rows - 1) * DIM * 2, DIM * 2);
+                w.head.forward_any(&last, &mut wk.logits, 1, Dtype::BF16, Dtype::F32, &mut wk.lin_ws, st)?
+            }
+            Head::Skip => {}
+        }
         if let Some(p) = &mut self.probe {
             st.sync()?;
             let h: Vec<u16> = wk.read_a.to_vec()?;
             p.push(("hidden".into(), h[..rows * DIM].iter().map(|&v| f32::from_bits((v as u32) << 16)).collect()));
             let l: Vec<f32> = wk.logits.to_vec()?;
-            p.push(("logits".into(), l[..rows * self.vocab].to_vec()));
+            let kept = match head {
+                Head::All => rows,
+                Head::Last => 1,
+                Head::Skip => 0,
+            };
+            p.push(("logits".into(), l[..kept * self.vocab].to_vec()));
         }
-        // a verify window's positions move only when it is committed (`super::verify`)
+        Ok(())
+    }
+
+    /// Moves each sequence's position by its rows, unless a verify window runs (its positions move at the commit,
+    /// `super::verify`).
+    pub(super) fn advance_positions(&mut self, lens: &[usize], slots: &[usize]) {
         if self.spec.as_ref().is_none_or(|sp| !sp.running()) {
             for (&s, &n) in slots.iter().zip(lens) {
                 self.pos[s] += n;
             }
         }
-        Ok(())
     }
 
-    /// fp32 `[rows][vocab]` of the last [`Forward::advance`], valid once its stream work is done.
+    /// The most rows a call takes (the call buffers' rows).
+    pub fn call_rows(&self) -> usize {
+        self.call_rows
+    }
+
+    /// fp32 `[rows][vocab]` of the last [`Forward::advance`] (with [`Head::Last`]: the last row's at row 0), valid once its
+    /// stream work is done.
     pub fn logits(&self) -> &DevBuf {
         &self.work.logits
     }
@@ -781,7 +921,21 @@ pub(super) fn check_moe(at: &str, m: &MoeWeights, cfg: &NemoChonkConfig) -> R<()
 }
 
 pub(super) fn linear(st: &Stream, l: &Exl3Weights, x: &DevBuf, y: &mut DevBuf, ws: &mut DevBuf, rows: usize) -> R<()> {
-    Ok(l.forward_any(x, y, rows, Dtype::BF16, Dtype::BF16, ws, st)?)
+    if rows <= MAX_ROWS {
+        return Ok(l.forward_any(x, y, rows, Dtype::BF16, Dtype::BF16, ws, st)?);
+    }
+    // a prompt call: the large-row kernel, each row's bits those of the decode kernel (`gb_cuda::exl3_big`); a half-integer
+    // width has none, so it runs the decode kernel a piece of MAX_ROWS rows at a time
+    if l.k2 % 2 == 0 {
+        return Ok(l.forward_big(x, y, rows, Dtype::BF16, Dtype::BF16, ws, st)?);
+    }
+    for at in (0..rows).step_by(MAX_ROWS) {
+        let n = MAX_ROWS.min(rows - at);
+        let xs = x.slice(at * l.k * 2, n * l.k * 2);
+        let mut ys = y.slice(at * l.n * 2, n * l.n * 2);
+        l.forward_any(&xs, &mut ys, n, Dtype::BF16, Dtype::BF16, ws, st)?;
+    }
+    Ok(())
 }
 
 /// `y = bf16(x . w^T)` for BF16 `x` `[rows][3072]` and `w` `[n][3072]`, `n <= 512`: one warp a (row, output) with a fixed
@@ -808,7 +962,7 @@ fn gdp_mixer(
     wk: &mut Work,
     s_pool: &mut DevBuf,
     conv_pool: &mut DevBuf,
-    batch: &BatchBuf,
+    batch: &Batch<'_>,
     rows: usize,
     eps: f32,
     mut inner: Option<(&mut Option<Vec<(String, Vec<f32>)>>, usize)>,
@@ -854,7 +1008,7 @@ fn dsa_mixer(
     ds: &mut DsaState,
     shared: &mut DsaShared,
     wk: &mut Work,
-    r: &Rows,
+    pieces: &[Rows],
     rows: usize,
 ) -> R<()> {
     let i = &a.indexer;
@@ -870,12 +1024,27 @@ fn dsa_mixer(
     bf16_linear(st, &wk.iq_in, &ds.wq_b, &mut wk.iq, &mut wk.lin_f32, rows, IDX_Q)?;
     bf16_linear(st, &wk.read_a, &i.wk, &mut wk.ik, &mut wk.lin_f32, rows, nck_dsa::ID)?;
     bf16_linear(st, &wk.read_a, &i.weights_proj, &mut wk.iw, &mut wk.lin_f32, rows, nck_dsa::IH)?;
-    nck_dsa::ik_write(st, &wk.ik, nck_dsa::ID, &i.k_norm_w, &i.k_norm_b, DSA_NORM_EPS, &mut ds.ik_pages, &shared.table, r)?;
-    nck_dsa::iq_quant(st, &wk.iq, IDX_Q, &wk.iw, nck_dsa::IH, &mut wk.q8, &mut wk.wq, rows)?;
-    nck_dsa::index(st, &wk.q8, &wk.wq, &ds.ik_pages, &shared.table, r, &mut shared.index_ws, &mut wk.idx, &mut wk.count)?;
-    // the attention over the selection, then the output projection of its FP8-rounded output
-    nck_dsa::kv_write(st, &wk.ak, DSA_KV, &wk.av, DSA_KV, &mut ds.kv_pages, &shared.table, r)?;
-    nck_dsa::attn(st, &wk.aq, DSA_Q, &ds.kv_pages, &shared.table, r, &wk.idx, &wk.count, &mut shared.attn_ws, &mut wk.ao, DSA_Q)?;
+    // the keys, the selection and the attention a piece of the call at a time (each row reads positions up to its own only,
+    // all of them written by its piece or one before it)
+    let mut at = 0;
+    for r in pieces {
+        let n = r.n;
+        let ik = wk.ik.slice(at * nck_dsa::ID * 2, n * nck_dsa::ID * 2);
+        let iq = wk.iq.slice(at * IDX_Q * 2, n * IDX_Q * 2);
+        let iw = wk.iw.slice(at * nck_dsa::IH * 2, n * nck_dsa::IH * 2);
+        let ak = wk.ak.slice(at * DSA_KV * 2, n * DSA_KV * 2);
+        let av = wk.av.slice(at * DSA_KV * 2, n * DSA_KV * 2);
+        let aq = wk.aq.slice(at * DSA_Q * 2, n * DSA_Q * 2);
+        let mut ao = wk.ao.slice(at * DSA_Q * 2, n * DSA_Q * 2);
+        nck_dsa::ik_write(st, &ik, nck_dsa::ID, &i.k_norm_w, &i.k_norm_b, DSA_NORM_EPS, &mut ds.ik_pages, &shared.table, r)?;
+        nck_dsa::iq_quant(st, &iq, IDX_Q, &iw, nck_dsa::IH, &mut wk.q8, &mut wk.wq, n)?;
+        nck_dsa::index(st, &wk.q8, &wk.wq, &ds.ik_pages, &shared.table, r, &mut shared.index_ws, &mut wk.idx, &mut wk.count)?;
+        // the attention over the selection
+        nck_dsa::kv_write(st, &ak, DSA_KV, &av, DSA_KV, &mut ds.kv_pages, &shared.table, r)?;
+        nck_dsa::attn(st, &aq, DSA_Q, &ds.kv_pages, &shared.table, r, &wk.idx, &wk.count, &mut shared.attn_ws, &mut ao, DSA_Q)?;
+        at += n;
+    }
+    // the output projection of the attention's FP8-rounded output
     wres::act_quant(st, &mut wk.ao, rows, DSA_Q)?;
     linear(st, &a.wo, &wk.ao, &mut wk.update, &mut wk.lin_ws, rows)
 }
@@ -1186,6 +1355,179 @@ pub(super) mod tests {
         f.reset_slot(&st, 1).unwrap();
         let other = run(&mut f, &st, &c, 1, &[MAX_ROWS]);
         assert_ne!(other[2299 * VOCAB..], whole[2299 * VOCAB..], "the last row does not depend on the first token");
+    }
+
+    fn fnv64(h: u64, bytes: &[u8]) -> u64 {
+        bytes.iter().fold(h, |h, &b| (h ^ b as u64).wrapping_mul(0x100000001b3))
+    }
+    fn h_u32(v: &[u32]) -> u64 {
+        v.iter().fold(0xcbf29ce484222325, |h, x| fnv64(h, &x.to_le_bytes()))
+    }
+    fn h_u16(v: &[u16]) -> u64 {
+        v.iter().fold(0xcbf29ce484222325, |h, x| fnv64(h, &x.to_le_bytes()))
+    }
+
+    /// Golden hashes of the trunk forward on the synthetic three-block trunk ([`small`]: a Gated DeltaProduct mixer with the dense
+    /// feed-forward, one alone, the sparse attention with the latent MoE, the final read and the head), no pack needed: every row's
+    /// logits and hidden row of a 41-token prompt and of a 2,300-token one (past the 2,048-position selection, so the indexer
+    /// selects), then four greedy decode rows after each. Every kernel of the trunk feeds them: the wide residual and its FP8
+    /// rounding, GDP prefill and decode, the DSA key and indexer writes, the selection and the attention, the router, the experts
+    /// and the combine, the dense MLP, the EXL3 linears and the head. `scripts/gpu_gate.sh` diffs the output against
+    /// `testdata/gpu/golden_nemochonk_forward.txt`, so a change meant to keep every bit is caught by name.
+    ///
+    ///     REXL3_GOLDEN_OUT=testdata/gpu/golden_nemochonk_forward.txt cargo test --release -p gb-model --lib golden_nemochonk_forward_hashes -- --ignored
+    #[test]
+    #[ignore]
+    fn golden_nemochonk_forward_hashes() {
+        if !gb_cuda::rt::device_available() {
+            eprintln!("SKIP: no CUDA device");
+            return;
+        }
+        let path = std::env::var("REXL3_GOLDEN_OUT").expect("REXL3_GOLDEN_OUT");
+        let (cfg, w) = small();
+        let st = Stream::new().unwrap();
+        let mut f = Forward::new(&cfg, &w, 2, WINDOW).unwrap();
+        let mut r = Rng(0x676f_6c64_6677);
+        let mut out = String::new();
+        for (case, n) in [41usize, 2300].into_iter().enumerate() {
+            let a = ids(&mut r, n);
+            let logits = run(&mut f, &st, &a, 0, &[MAX_ROWS]);
+            let (hidden, last) = run_prompt(&mut f, &st, &a, 1, &[MAX_ROWS]);
+            assert_same(&format!("case {case}: the last row of both runs"), &last, &logits[(n - 1) * VOCAB..]);
+            out += &format!("case {case} prompt {n} logits {:016x} hidden {:016x}\n", h_u32(&logits), h_u16(&hidden));
+            let mut row = logits[(n - 1) * VOCAB..].to_vec();
+            for step in 0..4 {
+                let t = (0..VOCAB)
+                    .max_by(|&i, &j| f32::from_bits(row[i]).total_cmp(&f32::from_bits(row[j])).then(j.cmp(&i)))
+                    .unwrap();
+                f.advance(&st, &[t as u32], &[1], &[0]).unwrap();
+                st.sync().unwrap();
+                row = f.logits().to_vec::<u32>().unwrap()[..VOCAB].to_vec();
+                let hid = f.hidden().to_vec::<u16>().unwrap()[..DIM].to_vec();
+                out += &format!("case {case} decode {step} token {t} logits {:016x} hidden {:016x}\n", h_u32(&row), h_u16(&hid));
+            }
+            f.reset_slot(&st, 0).unwrap();
+            f.reset_slot(&st, 1).unwrap();
+        }
+        std::fs::write(path, out).unwrap();
+    }
+
+    /// Every row's hidden row (what the head reads) and the logits of the last row, for one sequence in `slot` cut into
+    /// calls of the sizes in `cuts` (repeated); a call of more than [`MAX_ROWS`] rows keeps the last row's logits or none,
+    /// as a prompt call does.
+    pub(crate) fn run_prompt(f: &mut Forward, st: &Stream, ids: &[u32], slot: usize, cuts: &[usize]) -> (Vec<u16>, Vec<u32>) {
+        let (mut hidden, mut last) = (Vec::new(), Vec::new());
+        let (mut at, mut c) = (0, 0);
+        while at < ids.len() {
+            let n = cuts[c % cuts.len()].min(ids.len() - at);
+            let end = at + n == ids.len();
+            let head = if n <= MAX_ROWS && !end {
+                Head::All
+            } else if end {
+                Head::Last
+            } else {
+                Head::Skip
+            };
+            f.advance_with(st, &ids[at..at + n], &[n], &[slot], head).unwrap();
+            st.sync().unwrap();
+            hidden.extend_from_slice(&f.hidden().to_vec::<u16>().unwrap()[..n * DIM]);
+            if end {
+                last = f.logits().to_vec::<u32>().unwrap()[..VOCAB].to_vec();
+            }
+            at += n;
+            c += 1;
+        }
+        (hidden, last)
+    }
+
+    /// The logits of `n` decoded rows after a prompt (one row a call, every row's own token), which read the state the prompt left.
+    pub(crate) fn decode_after(f: &mut Forward, st: &Stream, slot: usize, toks: &[u32]) -> Vec<u32> {
+        let mut out = Vec::new();
+        for &t in toks {
+            f.advance(st, &[t], &[1], &[slot]).unwrap();
+            st.sync().unwrap();
+            out.extend_from_slice(&f.logits().to_vec::<u32>().unwrap()[..VOCAB]);
+        }
+        out
+    }
+
+    /// A prompt call of up to 4,096 rows (the routed experts' grouped path at that row count, the large-row linear, the
+    /// attention in pieces of 128) gives every row the bits of 128-row calls: the hidden rows, the last row's logits, and
+    /// the state (the decoded rows after it), for calls of 1,024 and 4,096 rows and uneven cuts, past the selection size, for
+    /// a sequence alone and beside another in one call.
+    #[test]
+    fn a_prompt_in_calls_of_up_to_4096_rows_gives_the_bits_of_128_row_calls() {
+        if !gb_cuda::rt::device_available() {
+            eprintln!("SKIP: no CUDA device");
+            return;
+        }
+        let (cfg, w) = small();
+        let st = Stream::new().unwrap();
+        let mut r = Rng(0x6e6d_6305);
+        let (a, b, tail) = (ids(&mut r, 2300), ids(&mut r, 700), ids(&mut r, 3));
+        let mut f = Forward::new(&cfg, &w, 2, WINDOW).unwrap();
+        let (want_h, want_l) = run_prompt(&mut f, &st, &a, 0, &[MAX_ROWS]);
+        let want_d = decode_after(&mut f, &st, 0, &tail);
+        assert!(want_l.iter().all(|&x| f32::from_bits(x).is_finite()), "logits are not finite");
+        let mut b_ref = Forward::new(&cfg, &w, 2, WINDOW).unwrap();
+        let (b_h, _) = run_prompt(&mut b_ref, &st, &b, 1, &[MAX_ROWS]);
+        for call_rows in [1024, PREFILL_MAX_ROWS] {
+            let mut g = Forward::with_call_rows(&cfg, &w, 2, WINDOW, call_rows).unwrap();
+            assert_eq!(g.call_rows(), call_rows);
+            for cuts in [vec![call_rows], vec![call_rows - 24, 37, 129, 1, call_rows], vec![MAX_ROWS], vec![1]] {
+                g.reset_slot(&st, 0).unwrap();
+                let what = format!("calls of up to {call_rows} rows cut {cuts:?}");
+                let (h, l) = run_prompt(&mut g, &st, &a, 0, &cuts);
+                assert_eq!(h, want_h, "{what}: hidden rows");
+                assert_same(&format!("{what}: last row"), &l, &want_l);
+                assert_same(&format!("{what}: decoded after"), &decode_after(&mut g, &st, 0, &tail), &want_d);
+            }
+            // two sequences in one call (b in slot 1 first), against each alone
+            g.reset_slot(&st, 0).unwrap();
+            g.reset_slot(&st, 1).unwrap();
+            let first = 1024.min(call_rows) - b.len();
+            let mut both = b.clone();
+            both.extend_from_slice(&a[..first]);
+            g.advance_with(&st, &both, &[b.len(), first], &[1, 0], Head::Skip).unwrap();
+            st.sync().unwrap();
+            let h = g.hidden().to_vec::<u16>().unwrap();
+            assert_eq!(h[..b.len() * DIM], b_h[..], "batched: first sequence");
+            assert_eq!(h[b.len() * DIM..(b.len() + first) * DIM], want_h[..first * DIM], "batched: second sequence");
+            let (rest_h, l) = run_prompt(&mut g, &st, &a[first..], 0, &[call_rows]);
+            assert_eq!(rest_h, want_h[first * DIM..], "batched, then the rest: hidden rows");
+            assert_same("batched, then the rest: last row", &l, &want_l);
+        }
+        // every row's logits are a call of at most 128 rows; any call is at most the forward's rows
+        let mut g = Forward::with_call_rows(&cfg, &w, 1, WINDOW, 1024).unwrap();
+        let e = g.advance(&st, &a[..129], &[129], &[0]).err().unwrap().to_string();
+        assert!(e.contains("129 rows with every row's logits"), "{e}");
+        let e = g.advance_with(&st, &a[..1025], &[1025], &[0], Head::Skip).err().unwrap().to_string();
+        assert!(e.contains("a call takes 1 to 1024 rows"), "{e}");
+        assert!(Forward::with_call_rows(&cfg, &w, 1, WINDOW, 4097).err().unwrap().to_string().contains("calls of 4097 rows"));
+    }
+
+    /// The memory model prices a prompt row's call buffers at `memory::SCRATCH_ROW_ALLOWANCE`: what a forward of 4,096-row calls
+    /// allocates beyond one of 128-row calls (its call buffers, the experts' scratch, the recurrence's and the linears'
+    /// workspaces; the shapes are the model's) is within it, measured as the device's free bytes.
+    #[test]
+    fn the_call_buffers_of_long_prompt_calls_are_within_the_priced_allowance() {
+        if !gb_cuda::rt::device_available() {
+            eprintln!("SKIP: no CUDA device");
+            return;
+        }
+        let (cfg, w) = small();
+        let free = || gb_cuda::rt::mem_info().unwrap().0 as u64;
+        let taken = |rows: usize| {
+            let before = free();
+            let f = Forward::with_call_rows(&cfg, &w, 1, WINDOW, rows).unwrap();
+            let after = free();
+            drop(f);
+            before - after
+        };
+        let (small_calls, long_calls) = (taken(MAX_ROWS), taken(PREFILL_MAX_ROWS));
+        let per_row = (long_calls - small_calls) / (PREFILL_MAX_ROWS - MAX_ROWS) as u64;
+        eprintln!("call buffers: {small_calls} B at {MAX_ROWS} rows, {long_calls} B at {PREFILL_MAX_ROWS}: {per_row} B a row");
+        assert!(per_row <= super::super::memory::SCRATCH_ROW_ALLOWANCE, "{per_row} B a row");
     }
 
     #[test]

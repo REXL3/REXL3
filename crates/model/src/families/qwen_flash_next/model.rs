@@ -31,6 +31,7 @@ use super::config::{FlashNextConfig, Geom};
 use super::device::{FlashNextLayer, FlashNextWeights, MixerWeights, PleWeights};
 use super::graph_cache::{logs_evictions, GraphLru, GraphStats, CHAIN_GRAPH_CAP, WINDOW_GRAPH_CAP};
 use super::ngram::TokContext;
+use super::prefix::{CutSink, MAX_CHUNK_CUTS};
 use super::weights::WeightMap;
 use crate::error::ModelError;
 use crate::forward::{Candidates, Mode, PrefillPath};
@@ -398,11 +399,13 @@ impl GraphKey for ChainKey {
     }
 }
 
-/// Where the MTP head reads its input stack: rows of the trunk's last stack, or of its own previous output.
+/// Where the MTP head reads its input stack: rows of the trunk's last stack, of its own previous output, or the row a snapshot kept
+/// for a slot.
 #[derive(Clone, Copy, Debug)]
 enum StackSrc {
     Trunk(usize),
     Head(usize),
+    Ahead(usize),
 }
 
 /// A debug readout of the residual streams for comparing a forward with a reference layer by layer: after each trunk layer in
@@ -458,6 +461,9 @@ pub struct FlashNextModel {
     pub table: BlockTable,
     /// Per slot: the position the MTP head has run through (its K/V row there is written).
     pub mtp_done: BTreeMap<usize, usize>,
+    /// Slots restored from a snapshot whose first resumed row still owes the MTP head its row at that position: slot -> the cut
+    /// ([`FlashNextModel::owe_mtp_row`]). The row needs the prompt's own token at the cut, which a snapshot cannot know.
+    mtp_owed: BTreeMap<usize, usize>,
 
     // ---- private: the weights, the scratch and the bookkeeping the forward runs on ----
     /// Shared so a layer's weights can be borrowed while the model runs it (`run_layer` takes `&mut self`).
@@ -496,6 +502,9 @@ pub struct FlashNextModel {
     seq_start: DevBuf,
     seq_slot: DevBuf,
     keep: DevBuf,
+    /// The `seq_start` pairs `[0, rows of the part]` (i32, one pair per part) of a prefill chunk whose state-carrying kernels run
+    /// in parts that end at the snapshots it takes inside itself (`prefix::CutSink`, [`FlashNextModel::stage_parts`]).
+    split_start: DevBuf,
     /// The residual stream stack `[rows, hc, h]` f32 and the buffers one layer reuses.
     x_streams: DevBuf,
     x_mixed: DevBuf,
@@ -583,6 +592,8 @@ pub struct FlashNextModel {
     qsa_ws: DevBuf,
     /// MTP head scratch and its device-resident draft chain.
     mtp_streams: DevBuf,
+    /// The trunk stack row before each slot's cut (fp32 `[slots][hc][h]`), for the row a restored slot owes the head.
+    mtp_ahead: DevBuf,
     mtp_xs: DevBuf,
     mtp_xe: DevBuf,
     mtp_h: DevBuf,
@@ -1090,6 +1101,57 @@ fn g_attn_prep(
     Ok(())
 }
 
+/// The parts a prefill chunk of `rows` rows is split into after each of `bounds` rows (ascending): `(part, first row, rows)`.
+/// A bound at or past `rows` leaves the parts after it empty (the MTP head has one row fewer than the trunk at a prompt's end).
+fn parts_of(bounds: &[usize], rows: usize) -> Vec<(usize, usize, usize)> {
+    let mut at = 0;
+    let ends = bounds.iter().copied().chain(std::iter::once(rows));
+    ends.enumerate()
+        .map(|(k, end)| {
+            let (first, end) = (at, end.clamp(at, rows));
+            at = end;
+            (k, first, end - first)
+        })
+        .collect()
+}
+
+/// What a ring store in parts reads besides the rows: the chunk's positions, the staged part pairs
+/// ([`FlashNextModel::stage_parts`]) and the chunk's own batch layout (one sequence).
+struct RingParts<'a> {
+    positions: &'a DevBuf,
+    split_start: &'a DevBuf,
+    seqs: &'a qsa::Seqs<'a>,
+}
+
+/// `qsa::ring_store` of a chunk's raw keys in parts that end at the sink's cuts, ring `i` copied out between two parts: each
+/// part is the store a slice ending there makes (the last `QSA_RING` positions of the rows it is given).
+fn qsa_ring_parts(
+    kraw: &DevBuf,
+    ring: &mut DevBuf,
+    i: usize,
+    p: &RingParts<'_>,
+    slots: usize,
+    sink: &mut CutSink<'_>,
+    st: &Stream,
+) -> Result<(), ModelError> {
+    for (k, at, n) in parts_of(sink.bounds(), p.seqs.rows) {
+        if n > 0 {
+            let part = qsa::Seqs {
+                positions: &p.positions.slice(at * 4, n * 4),
+                seq_start: &p.split_start.slice(8 * k, 8),
+                seq_slot: p.seqs.seq_slot,
+                n_seq: 1,
+                rows: n,
+            };
+            qsa::ring_store(&kraw.slice(at * qsa::DK * 2, n * qsa::DK * 2), ring, &part, slots, QSA_RING, st)?;
+        }
+        if k < sink.bounds().len() {
+            sink.save_qsa(k, i, ring, st)?;
+        }
+    }
+    Ok(())
+}
+
 /// [`g_attn_prep`] with the (T, H, W) interleaved M-RoPE of an image chunk: `pos3` holds three positions a row (`[rows * 3]`).
 #[allow(clippy::too_many_arguments)]
 fn g_attn_prep_mrope(
@@ -1335,6 +1397,7 @@ impl FlashNextModel {
             kv_tab: KvTables::new(kv_pages, slots, max_blocks),
             table: BlockTable::from_host(&vec![Vec::new(); slots], max_blocks)?,
             mtp_done: BTreeMap::new(),
+            mtp_owed: BTreeMap::new(),
 
             rows,
             rowidx: RowIndex { slot: DevBuf::zeroed_view(rows * 4)?, pos: DevBuf::zeroed_view(rows * 4)?, rows },
@@ -1348,6 +1411,7 @@ impl FlashNextModel {
             seq_start: DevBuf::zeroed((slots + 1) * 4)?,
             seq_slot: DevBuf::zeroed(slots * 4)?,
             keep: DevBuf::zeroed((slots + 1) * 4)?,
+            split_start: DevBuf::zeroed(8 * (MAX_CHUNK_CUTS + 1))?,
             x_streams: DevBuf::zeroed_view(rows * ch * 4)?,
             x_mixed: DevBuf::zeroed_view(rows * h * 2)?,
             x_normed: DevBuf::zeroed(one(!fast, rows * ch * 4))?,
@@ -1423,6 +1487,7 @@ impl FlashNextModel {
                 )),
             ))?,
             mtp_streams: DevBuf::zeroed_view(one(has_mtp, rows * ch * 4))?,
+            mtp_ahead: DevBuf::zeroed_view(one(has_mtp, slots * ch * 4))?,
             mtp_xs: DevBuf::zeroed_view(one(has_mtp, rows * ch * 2))?,
             mtp_xe: DevBuf::zeroed_view(one(has_mtp, rows * h * 2))?,
             mtp_h: DevBuf::zeroed_view(one(has_mtp, rows * ch * 2))?,
@@ -1481,6 +1546,11 @@ impl FlashNextModel {
         self.cfg.vocab
     }
 
+    /// The PLE stage's n-gram table (`None` for a pack without the stage).
+    pub fn ngram_table(&self) -> Option<&Arc<super::ngram::NgramTable>> {
+        self.w.ple.as_ref().map(|p| &p.table)
+    }
+
     /// The KV cache's format (`REXL3_QFN_KV`) this model was built with.
     pub fn kv_fmt(&self) -> QfnKvFmt {
         self.opts.kv_fmt
@@ -1504,6 +1574,7 @@ impl FlashNextModel {
         self.flush()?;
         self.prompt_rows.forget(slot);
         self.mtp_done.remove(&slot);
+        self.mtp_owed.remove(&slot);
         self.pending.remove(&slot);
         self.rope_delta[slot] = 0;
         self.dflash_begin(slot);
@@ -1530,6 +1601,7 @@ impl FlashNextModel {
         self.prompt_rows.forget(slot);
         self.pending.remove(&slot);
         self.mtp_done.remove(&slot);
+        self.mtp_owed.remove(&slot);
         self.stack.retain(|s| s.slot != slot);
         if slot < self.opts.slots {
             self.rope_delta[slot] = 0;
@@ -1560,14 +1632,43 @@ impl FlashNextModel {
         path: PrefillPath,
         want: Option<usize>,
     ) -> Result<Option<Candidates>, ModelError> {
+        self.prefill_chunk_cuts(b, path, want, None)
+    }
+
+    /// Whether a prefill chunk of this model can take prefix snapshots inside itself ([`FlashNextModel::prefill_chunk_cuts`]): a
+    /// model with the PLE stage, and an MTP head (if any) whose prefill body is the attention one the split is written for. A rank of
+    /// a tensor-parallel group takes its snapshots between slices: a follower reads the span of a slice from its cuts (`tp.rs`).
+    pub fn captures_in_chunk(&self) -> bool {
+        let head_ok = self.w.mtp.as_ref().is_none_or(|m| matches!(m.layer.mixer, MixerWeights::Full(_)));
+        self.tp.is_none() && self.w.ple.is_some() && head_ok
+    }
+
+    /// [`FlashNextModel::prefill_chunk`] that also leaves, in `sink`, the per-slot state after the rows before each of its cuts
+    /// (`prefix.rs` has the design). The chunk's rows, candidates and final state are the bits of the chunk without a sink: only
+    /// the kernels that carry per-slot state run in parts, each part the launch a slice ending there makes.
+    pub(crate) fn prefill_chunk_cuts(
+        &mut self,
+        b: &RowBatch,
+        path: PrefillPath,
+        want: Option<usize>,
+        mut sink: Option<&mut CutSink<'_>>,
+    ) -> Result<Option<Candidates>, ModelError> {
+        if let Some(s) = sink.as_deref() {
+            let bounds = s.bounds();
+            let ordered = bounds.windows(2).all(|w| w[0] < w[1]) && bounds.iter().all(|&r| r > 0 && r < b.rows);
+            if !self.captures_in_chunk() || path != PrefillPath::Tiled || bounds.len() > MAX_CHUNK_CUTS || !ordered {
+                return Err(ModelError::Request("a snapshot inside a chunk is not at a valid row of it".into()));
+            }
+        }
         self.check_prefill_chunk(b, path)?;
         if b.parents.is_some() || b.rope3.is_some() {
             return Err(ModelError::Request("a Flash-Next prefill chunk is a plain text chain".into()));
         }
-        self.forward(b, Mode::Prefill(path))?;
+        self.run_owed_mtp_row(b, path, None, &[])?;
+        self.forward(b, Mode::Prefill(path), sink.as_deref_mut())?;
         self.note_stack(b);
         self.mixed_rows = b.rows;
-        self.dflash_prefill_chunk(b.seq_slot[0] as usize, b.positions[0] as usize, b.rows)?;
+        self.dflash_prefill_chunk(b.seq_slot[0] as usize, b.positions[0] as usize, b.rows, sink)?;
         let Some(count) = want else { return Ok(None) };
         let c = self.candidates_of_last_row(b.rows, count)?;
         // the prompt's head row (buffer row 0) for a watched slot, before the caller's `mtp_after_prefill` can write row 0 again
@@ -1595,10 +1696,11 @@ impl FlashNextModel {
                 return Err(ModelError::Request(format!("rope3 holds {} values for {} rows (three each)", p3.len(), b.rows)));
             }
         }
+        self.run_owed_mtp_row(b, path, rope3, splices)?;
         self.forward_mm(b, Mode::Prefill(path), rope3, splices)?;
         self.note_stack(b);
         self.mixed_rows = b.rows;
-        self.dflash_prefill_chunk(b.seq_slot[0] as usize, b.positions[0] as usize, b.rows)?;
+        self.dflash_prefill_chunk(b.seq_slot[0] as usize, b.positions[0] as usize, b.rows, None)?;
         let Some(count) = want else { return Ok(None) };
         let c = self.candidates_of_last_row(b.rows, count)?;
         self.prompt_rows.keep(b.seq_slot[0] as usize, 0, &self.logits, 0, &self.stream)?;
@@ -2038,7 +2140,21 @@ impl FlashNextModel {
         next: Option<u32>,
         path: PrefillPath,
     ) -> Result<(), ModelError> {
-        self.mtp_after_prefill_inner(slot, first, chunk, next, path, ImageRows::default())
+        self.mtp_after_prefill_inner(slot, first, chunk, next, path, ImageRows::default(), None)
+    }
+
+    /// [`FlashNextModel::mtp_after_prefill`] for a chunk that takes snapshots inside itself: the head's state at each cut (it is
+    /// one position ahead, so its first `rows` rows end at the cut of `rows` trunk rows) goes to `sink`.
+    pub(crate) fn mtp_after_prefill_cuts(
+        &mut self,
+        slot: usize,
+        first: usize,
+        chunk: &[u32],
+        next: Option<u32>,
+        path: PrefillPath,
+        sink: Option<&mut CutSink<'_>>,
+    ) -> Result<(), ModelError> {
+        self.mtp_after_prefill_inner(slot, first, chunk, next, path, ImageRows::default(), sink)
     }
 
     /// [`FlashNextModel::mtp_after_prefill`] for the MTP rows of an image chunk: `rows` holds each MTP row's (T, H, W) rope position
@@ -2053,10 +2169,12 @@ impl FlashNextModel {
         path: PrefillPath,
         rows: ImageRows<'_>,
     ) -> Result<(), ModelError> {
-        self.mtp_after_prefill_inner(slot, first, chunk, next, path, rows)
+        self.mtp_after_prefill_inner(slot, first, chunk, next, path, rows, None)
     }
 
-    /// The MTP head's prefill rows, with the image rows' positions and splices (`mm` empty for text).
+    /// The MTP head's prefill rows, with the image rows' positions and splices (`mm` empty for text); its state at each cut of `sink`
+    /// goes there.
+    #[allow(clippy::too_many_arguments)]
     fn mtp_after_prefill_inner(
         &mut self,
         slot: usize,
@@ -2065,6 +2183,7 @@ impl FlashNextModel {
         next: Option<u32>,
         path: PrefillPath,
         mm: ImageRows<'_>,
+        sink: Option<&mut CutSink<'_>>,
     ) -> Result<(), ModelError> {
         let ImageRows { rope3, splices } = mm;
         if !self.has_mtp() || chunk.is_empty() {
@@ -2092,6 +2211,9 @@ impl FlashNextModel {
         }
         let b = RowBatch::from_requests(&[RowRequest { slot, first_position: (first + 1) as u64, tokens: ids }]);
         self.prepare_batch(&b)?;
+        if let Some(s) = sink.as_deref() {
+            self.stage_parts(s.bounds(), rows)?;
+        }
         let mode = Mode::Prefill(path);
         // The stateless prefill body is the only path for supported prefill calls: it writes the persistent MTP KV
         // and QSA indexer state, skipping the head's attention output / MoE / collapse / LM head, which the draft
@@ -2100,11 +2222,67 @@ impl FlashNextModel {
             if let Some(p3) = rope3 {
                 put(&mut m.stage, &mut m.pos3, p3, &m.stream)?;
             }
-            m.mtp_prefill_body(&b, StackSrc::Trunk(st.row0), mode, splices)
+            m.mtp_prefill_body(&b, StackSrc::Trunk(st.row0), mode, splices, sink)
         })?;
         self.sync()?;
         self.mtp_done.insert(slot, first + rows);
         Ok(())
+    }
+
+    /// The MTP head of a slot restored at `len`: the snapshot's pages and ring hold its rows before `len`. The row at `len` pairs the
+    /// trunk's stack row `len - 1` (`stack`, at byte `at`, kept by the snapshot) with the resumed prompt's own token at `len`, so the
+    /// first prefill chunk writes it ([`FlashNextModel::run_owed_mtp_row`]).
+    pub(crate) fn owe_mtp_row(&mut self, slot: usize, len: usize, stack: &DevBuf, at: usize) -> Result<(), ModelError> {
+        let row = self.stack_row_bytes();
+        self.mtp_ahead.copy_range_from(slot * row, stack, at, row, &self.stream)?;
+        self.mtp_done.insert(slot, len - 1);
+        self.mtp_owed.insert(slot, len);
+        Ok(())
+    }
+
+    /// The MTP row a restored slot owes, before the trunk runs the resumed chunk `b`: a one-row head prefill at the chunk's first
+    /// position, with that row's own token, rope and image splice. The head's prefill gives a row the same bits in any batch, so its
+    /// K, V, raw key and (when the row completes a group) pooled key are a cold prefill's. Nothing for any other slot.
+    fn run_owed_mtp_row(
+        &mut self,
+        b: &RowBatch,
+        path: PrefillPath,
+        rope3: Option<&[i32]>,
+        splices: &[ImageSplice<'_>],
+    ) -> Result<(), ModelError> {
+        let slot = b.seq_slot[0] as usize;
+        let Some(len) = self.mtp_owed.remove(&slot) else { return Ok(()) };
+        if b.positions[0] as usize != len {
+            return Err(ModelError::Request(format!("slot {slot} was restored at {len} and resumes at {}", b.positions[0])));
+        }
+        self.flush()?;
+        let row = RowBatch::from_requests(&[RowRequest { slot, first_position: len as u64, tokens: vec![b.ids[0] as u32] }]);
+        self.prepare_batch(&row)?;
+        let splice: Vec<ImageSplice<'_>> = splices
+            .iter()
+            .filter(|s| s.dst_row == 0)
+            .map(|s| ImageSplice { features: s.features, dst_row: 0, src_row: s.src_row, n: 1 })
+            .collect();
+        self.with_mrope(rope3.is_some(), |m| {
+            if let Some(p3) = rope3 {
+                put(&mut m.stage, &mut m.pos3, &p3[..3], &m.stream)?;
+            }
+            m.mtp_prefill_body(&row, StackSrc::Ahead(slot), Mode::Prefill(path), &splice, None)
+        })?;
+        self.mtp_done.insert(slot, len);
+        Ok(())
+    }
+
+    /// The trunk's stack row of `slot` at position `pos`, while it is on the device: its buffer and byte offset
+    /// ([`FlashNextModel::stack_row_bytes`] long). A prefix snapshot keeps the row before its cut.
+    pub(crate) fn stack_row(&self, slot: usize, pos: usize) -> Option<(&DevBuf, usize)> {
+        let st = self.stack_of(slot)?;
+        let row = pos.checked_sub(st.pos0).filter(|&r| r < st.rows)?;
+        Some((&self.x_streams, (st.row0 + row) * self.stack_row_bytes()))
+    }
+
+    pub(crate) fn stack_row_bytes(&self) -> usize {
+        self.cfg.hc_streams * self.cfg.hidden * 4
     }
 
     /// The trunk stack's entry for `slot`: where its rows of the last window or prefill chunk sit, if they are on the device.
@@ -2252,6 +2430,7 @@ impl FlashNextModel {
             &self.seq_start,
             &self.seq_slot,
             &self.keep,
+            &self.split_start,
             &self.x_streams,
             &self.x_mixed,
             &self.x_normed,
@@ -2301,6 +2480,7 @@ impl FlashNextModel {
             &self.qsa_sel_n,
             &self.qsa_ws,
             &self.mtp_streams,
+            &self.mtp_ahead,
             &self.mtp_xs,
             &self.mtp_xe,
             &self.mtp_h,
@@ -2431,7 +2611,7 @@ impl FlashNextModel {
     }
 
     /// The PLE stage on the device: `x_streams += gate * value + silu(conv(rms(gate * value)))` for every row.
-    fn run_ple(&mut self, p: &PleWeights, b: &RowBatch, mode: Mode) -> Result<(), ModelError> {
+    fn run_ple(&mut self, p: &PleWeights, b: &RowBatch, mode: Mode, sink: Option<&mut CutSink<'_>>) -> Result<(), ModelError> {
         let (rows, d, hc, pd) = (b.rows, self.cfg.hidden, self.cfg.hc_streams, self.cfg.ple_embed_dim);
         let (ch, slots, t) = (hc * d, self.pools.slots, &p.table);
         let st = &self.stream;
@@ -2480,11 +2660,39 @@ impl FlashNextModel {
             PLE_RING,
             st,
         )?;
-        ple::ring_store(&self.ple_nb, &mut self.ple_ring, &br, ch, slots, PLE_RING, st)?;
+        let Some(sink) = sink else {
+            ple::ring_store(&self.ple_nb, &mut self.ple_ring, &br, ch, slots, PLE_RING, st)?;
+            return Ok(());
+        };
+        // The conv above read the ring only for positions before the chunk. The store runs in parts that end at the cuts (each
+        // the store of a slice ending there), and the ring is copied out between two parts.
+        for (k, at, n) in parts_of(sink.bounds(), rows) {
+            if n > 0 {
+                let part = ple::BatchRows {
+                    positions: &self.positions.slice(at * 4, n * 4),
+                    seq_start: &self.split_start.slice(8 * k, 8),
+                    seq_slot: &self.seq_slot,
+                    n_seq: 1,
+                    rows: n,
+                };
+                ple::ring_store(&self.ple_nb.slice(at * ch * 2, n * ch * 2), &mut self.ple_ring, &part, ch, slots, PLE_RING, st)?;
+            }
+            if k < sink.bounds().len() {
+                sink.save_ple(k, &self.ple_ring, st)?;
+            }
+        }
         Ok(())
     }
 
-    fn forward(&mut self, b: &RowBatch, mode: Mode) -> Result<(), ModelError> {
+    /// Stages the `seq_start` pairs of the parts a chunk of `rows` rows is split into after each of `bounds` rows
+    /// ([`parts_of`]), in the stream's order: part `k`'s pair is at byte `8 * k` of `split_start`.
+    fn stage_parts(&mut self, bounds: &[usize], rows: usize) -> Result<(), ModelError> {
+        let pairs: Vec<i32> = parts_of(bounds, rows).into_iter().flat_map(|(_, _, n)| [0, n as i32]).collect();
+        put(&mut self.stage, &mut self.split_start, &pairs, &self.stream)?;
+        Ok(())
+    }
+
+    fn forward(&mut self, b: &RowBatch, mode: Mode, sink: Option<&mut CutSink<'_>>) -> Result<(), ModelError> {
         self.flush()?;
         if mode == Mode::Window {
             self.last_window = Some(b.clone());
@@ -2492,7 +2700,10 @@ impl FlashNextModel {
         }
         self.prepare_batch(b)?;
         self.prepare_ple(b)?;
-        self.compute_layers(b, mode, false)?;
+        if let Some(s) = sink.as_deref() {
+            self.stage_parts(s.bounds(), b.rows)?;
+        }
+        self.compute_layers(b, mode, false, sink)?;
         self.sync()?;
         Ok(())
     }
@@ -2512,7 +2723,7 @@ impl FlashNextModel {
         if let Some(p3) = rope3 {
             put(&mut self.stage, &mut self.pos3, p3, &self.stream)?;
         }
-        self.with_mrope(rope3.is_some(), |m| m.compute_layers_mm(b, mode, false, splices))?;
+        self.with_mrope(rope3.is_some(), |m| m.compute_layers_mm(b, mode, false, splices, None))?;
         self.sync()?;
         Ok(())
     }
@@ -2638,6 +2849,7 @@ impl FlashNextModel {
         mode: Mode,
         moe_layer: Option<usize>,
         owed: bool,
+        mut sink: Option<&mut CutSink<'_>>,
     ) -> Result<(), ModelError> {
         let rows = b.rows;
         let h = self.cfg.hidden;
@@ -2758,17 +2970,47 @@ impl FlashNextModel {
                     }
                 } else {
                     let inp = PreInputs { qkv: &self.qkv, a: &self.ga, b: &self.gb };
-                    gdn::prefill_shaped(
-                        self.geom.gdn,
-                        st,
-                        &inp,
-                        &wts,
-                        &mut self.pools.s[li],
-                        &mut self.pools.conv[li],
-                        &batch,
-                        &mut self.gdn_prefill_ws,
-                        &mut self.mixer_out,
-                    )?;
+                    match sink.as_deref_mut() {
+                        None => gdn::prefill_shaped(
+                            self.geom.gdn,
+                            st,
+                            &inp,
+                            &wts,
+                            &mut self.pools.s[li],
+                            &mut self.pools.conv[li],
+                            &batch,
+                            &mut self.gdn_prefill_ws,
+                            &mut self.mixer_out,
+                        )?,
+                        // The chunk's recurrence in parts that end at the cuts: exactly the bits of one call
+                        // (`gdn::prefill_part_shaped`), with the state copied out between two parts. The layer's linears ran once
+                        // for every row.
+                        Some(sink) => {
+                            for (k, at, n) in parts_of(sink.bounds(), rows) {
+                                if n > 0 {
+                                    gdn::prefill_part_shaped(
+                                        self.geom.gdn,
+                                        st,
+                                        &inp,
+                                        at,
+                                        n,
+                                        &wts,
+                                        &mut self.pools.s[li],
+                                        &mut self.pools.conv[li],
+                                        &self.split_start,
+                                        8 * k,
+                                        &self.seq_slot,
+                                        self.pools.slots,
+                                        &mut self.gdn_prefill_ws,
+                                        &mut self.mixer_out,
+                                    )?;
+                                }
+                                if k < sink.bounds().len() {
+                                    sink.save_gdn(k, li, &self.pools, st)?;
+                                }
+                            }
+                        }
+                    }
                 }
                 if overlap {
                     let sd = self
@@ -3054,7 +3296,18 @@ impl FlashNextModel {
                             self.cfg.rope_theta as f32,
                             st,
                         )?;
-                        qsa::ring_store(&self.qsa_kraw, &mut self.qsa_ring[plane], &seqs, slots, QSA_RING, st)?;
+                        match sink.as_deref_mut() {
+                            None => qsa::ring_store(&self.qsa_kraw, &mut self.qsa_ring[plane], &seqs, slots, QSA_RING, st)?,
+                            Some(sink) => {
+                                let part = RingParts { positions: &self.positions, split_start: &self.split_start, seqs: &seqs };
+                                qsa_ring_parts(&self.qsa_kraw, &mut self.qsa_ring[plane], plane, &part, slots, sink, st)?
+                            }
+                        }
+                    } else if let (Some(sink), Some(i)) = (sink.as_deref_mut(), fi.filter(|&i| i < self.qsa_ring.len())) {
+                        // a layer whose indexer does not run leaves its ring as it was, at every cut
+                        for k in 0..sink.bounds().len() {
+                            sink.save_qsa(k, i, &self.qsa_ring[i], &self.stream)?;
+                        }
                     }
                 }
                 let live = self.attn_ctx.unwrap_or_else(|| Self::live_of(b));
@@ -3331,13 +3584,20 @@ impl FlashNextModel {
         Ok(())
     }
 
-    fn compute_layers(&mut self, b: &RowBatch, mode: Mode, owed: bool) -> Result<(), ModelError> {
-        self.compute_layers_mm(b, mode, owed, &[])
+    fn compute_layers(&mut self, b: &RowBatch, mode: Mode, owed: bool, sink: Option<&mut CutSink<'_>>) -> Result<(), ModelError> {
+        self.compute_layers_mm(b, mode, owed, &[], sink)
     }
 
     /// [`FlashNextModel::compute_layers`] with image splices: after the token embedding, each splice overwrites its rows with encoder
     /// output (`apply_splices`). Without splices it is the text pass, bit for bit.
-    fn compute_layers_mm(&mut self, b: &RowBatch, mode: Mode, owed: bool, splices: &[ImageSplice<'_>]) -> Result<(), ModelError> {
+    fn compute_layers_mm(
+        &mut self,
+        b: &RowBatch,
+        mode: Mode,
+        owed: bool,
+        splices: &[ImageSplice<'_>],
+        mut sink: Option<&mut CutSink<'_>>,
+    ) -> Result<(), ModelError> {
         let rows = b.rows;
         let (h, hc) = (self.cfg.hidden, self.cfg.hc_streams);
         let w = Arc::clone(&self.w);
@@ -3359,18 +3619,18 @@ impl FlashNextModel {
                         )?;
                     }
                 }
-                self.run_ple(p, b, mode)?;
+                self.run_ple(p, b, mode, sink.as_deref_mut())?;
             }
             let moe_layer = self.moe_pf.as_ref().map(|_| i);
             match layer.mixer {
                 MixerWeights::Linear(_) => {
                     self.tap_at = Some(i);
-                    self.run_layer(layer, li, None, b, mode, moe_layer, owed)?;
+                    self.run_layer(layer, li, None, b, mode, moe_layer, owed, sink.as_deref_mut())?;
                     li += 1;
                 }
                 MixerWeights::Full(_) => {
                     self.tap_at = Some(i);
-                    self.run_layer(layer, 0, Some(fi), b, mode, moe_layer, owed)?;
+                    self.run_layer(layer, 0, Some(fi), b, mode, moe_layer, owed, sink.as_deref_mut())?;
                     fi += 1;
                 }
             }
@@ -3401,7 +3661,7 @@ impl FlashNextModel {
     /// separate eager commit pass.
     fn window_body(&mut self, b: &RowBatch, count: usize, owed: bool, dv: bool) -> Result<(), ModelError> {
         let rows = b.rows;
-        self.compute_layers(b, Mode::Window, owed)?;
+        self.compute_layers(b, Mode::Window, owed, None)?;
         self.w.lm_head.forward(&self.x_mixed, &mut self.logits, rows, Dtype::BF16, Dtype::BF16, &mut self.ws, &self.stream)?;
         g_topk(&self.logits, rows, self.cfg.vocab, count, &self.topk_ids, &self.topk_vals, &self.topk_ws, &self.stream)?;
         if dv {
@@ -3495,6 +3755,7 @@ impl FlashNextModel {
             let stack = match src {
                 StackSrc::Trunk(r) => self.x_streams.subview(r * row, rows * row),
                 StackSrc::Head(r) => self.mtp_streams.subview(r * row, rows * row),
+                StackSrc::Ahead(slot) => self.mtp_ahead.subview(slot * row, rows * row),
             };
             mtpk::input(
                 &stack,
@@ -3525,7 +3786,7 @@ impl FlashNextModel {
         // the decoder layer and the collapse run on the head's stack, swapped into x_streams
         std::mem::swap(&mut self.x_streams, &mut self.mtp_streams);
         let mix = mtp.mixer.as_ref().unwrap_or(&w.head_hc).mixer();
-        let r = self.run_layer(&mtp.layer, 0, None, b, mode, None, false).and_then(|_| self.collapse(&mix, mode, rows));
+        let r = self.run_layer(&mtp.layer, 0, None, b, mode, None, false, None).and_then(|_| self.collapse(&mix, mode, rows));
         std::mem::swap(&mut self.x_streams, &mut self.mtp_streams);
         r?;
         // The draft reads only the first MTP_HEAD_N columns; the model's exact draft-head copy evaluates exactly those
@@ -3551,8 +3812,13 @@ impl FlashNextModel {
         src: StackSrc,
         mode: Mode,
         splices: &[ImageSplice<'_>],
+        mut sink: Option<&mut CutSink<'_>>,
     ) -> Result<(), ModelError> {
         if !matches!(self.w.mtp.as_ref().map(|m| &m.layer.mixer), Some(MixerWeights::Full(_))) {
+            if sink.is_some() {
+                // `captures_in_chunk` says so before a sink is made
+                return Err(ModelError::Request("this MTP head's prefill body takes no snapshot inside a chunk".into()));
+            }
             return self.mtp_body(b, src, mode, 0, splices);
         }
         let rows = b.rows;
@@ -3569,6 +3835,7 @@ impl FlashNextModel {
             let stack = match src {
                 StackSrc::Trunk(r) => self.x_streams.subview(r * row, rows * row),
                 StackSrc::Head(r) => self.mtp_streams.subview(r * row, rows * row),
+                StackSrc::Ahead(slot) => self.mtp_ahead.subview(slot * row, rows * row),
             };
             mtpk::input(
                 &stack,
@@ -3691,7 +3958,21 @@ impl FlashNextModel {
                     self.cfg.rope_theta as f32,
                     st,
                 )?;
-                qsa::ring_store(&self.qsa_kraw, &mut self.qsa_ring[plane], &seqs, slots, QSA_RING, st)?;
+                match sink.as_deref_mut() {
+                    None => qsa::ring_store(&self.qsa_kraw, &mut self.qsa_ring[plane], &seqs, slots, QSA_RING, st)?,
+                    Some(sink) => {
+                        let part = RingParts { positions: &self.positions, split_start: &self.split_start, seqs: &seqs };
+                        qsa_ring_parts(&self.qsa_kraw, &mut self.qsa_ring[plane], plane, &part, slots, sink, st)?
+                    }
+                }
+            } else if let (Some(sink), Some(i)) = (sink.as_deref_mut(), self.qsa_ring.len().checked_sub(1)) {
+                // a head whose indexer does not run leaves its ring as it was, at every cut
+                for k in 0..sink.bounds().len() {
+                    sink.save_qsa(k, i, &self.qsa_ring[i], st)?;
+                }
+            }
+            if let Some(sink) = sink {
+                sink.set_mtp_saved();
             }
             Ok(())
         })();
@@ -3909,6 +4190,24 @@ mod tests {
         assert!(!code.contains(&["self.stream", ".sync()"].concat()), "a stream sync that does not release the stage");
         // and the engine's mode is the ordered one (only the GPU race test switches it)
         assert_eq!(upload_mode(), UploadMode::Ordered);
+    }
+
+    #[test]
+    fn a_chunk_splits_into_parts_that_end_at_its_cuts() {
+        // no cut: one part, the whole chunk
+        assert_eq!(parts_of(&[], 448), vec![(0, 0, 448)]);
+        // the ordinary end cut: the rows before it, then the tail
+        assert_eq!(parts_of(&[384], 448), vec![(0, 0, 384), (1, 384, 64)]);
+        assert_eq!(parts_of(&[1, 2, 3, 412], 476), vec![(0, 0, 1), (1, 1, 1), (2, 2, 1), (3, 3, 409), (4, 412, 64)]);
+        // the MTP head at a prompt's end has one row fewer than the trunk: a cut on its last row leaves an empty last part
+        assert_eq!(parts_of(&[447], 447), vec![(0, 0, 447), (1, 447, 0)]);
+        // the parts always cover the chunk in order, each one's pair is `[0, its rows]`
+        for (bounds, rows) in [(&[5usize, 9][..], 12usize), (&[64][..], 4096), (&[1, 4095][..], 4096)] {
+            let p = parts_of(bounds, rows);
+            assert_eq!(p.len(), bounds.len() + 1);
+            assert_eq!(p.iter().map(|x| x.2).sum::<usize>(), rows);
+            assert!(p.iter().zip(p.iter().skip(1)).all(|(a, b)| a.1 + a.2 == b.1));
+        }
     }
 
     #[test]
@@ -4461,7 +4760,8 @@ mod tests {
         let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/families/qwen_flash_next/model.rs")).unwrap();
         assert!(!src.contains(stateless_switch));
         assert!(!src.contains(planner_switch));
-        assert!(src.contains("m.mtp_prefill_body(&b, StackSrc::Trunk(0), mode, splices)"));
+        // two: the call itself and this line
+        assert_eq!(src.matches("m.mtp_prefill_body(&b, StackSrc::Trunk(st.row0), mode, splices, sink)").count(), 2);
         assert!(src.contains("p.use_parallel_plan(true);"));
         let registry = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/switch_registry.json")).unwrap();
         assert!(!registry.contains(stateless_switch));

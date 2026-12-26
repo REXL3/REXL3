@@ -21,6 +21,8 @@
 //!     (`RoceComm::next_halves`), an exchange with no source publishes it, and the peer's half is read in place; six in a row with
 //!     standalone swaps of the same site between them (the host's parity follows both), every byte checked; after (d) a site an
 //!     exchange was captured at has no zero-copy halves;
+//! (c3) split swaps: a packed array of which each rank filled one end, the split (device memory) anywhere from none to all: the peer's
+//!     rows arrive at their places, and nothing else is written;
 //! (d) a CUDA graph of 12 exchanges on two sites (both parities, back to back) replayed 300 times with fresh data every 30th replay
 //!     and eager exchanges between the replays (the device-resident sequences carry across);
 //! (d2) two streams at once: 16 KiB gathers on one site and 8 MiB gathers on another, queued in a different interleaving on each
@@ -365,6 +367,46 @@ fn roce_pair_against_nccl_graphs_and_failures() {
         }
         side.barrier();
         eprintln!("roce_pair rank {rank}: (c2) {zc} zero-copy swaps of 16 MiB with standalone swaps of the same site between: every byte right");
+    }
+
+    // ---- (c3) split swaps: one packed array, each rank sends the rows it filled -----------------------------------------------------
+    {
+        // 6,912 rows of 10,240 B = 67.5 MiB: three pieces of the 24 MiB site, launched whatever the split; repeated back to back so that
+        // a filler piece is always followed by exchanges that reuse its half
+        const ROWS: usize = 6912;
+        const ROW: usize = 10_240;
+        let site = rc.site_for(24 << 20).expect("site");
+        let mut swaps = 0;
+        for (k, &m) in [ROWS / 2, 0, ROWS, 1, ROWS - 1, 2457, 4915, 2458].iter().enumerate() {
+            // experts 0..2 are rank 0's (rows [0, m)), 2..4 rank 1's; an empty expert on either side
+            let split = ck(DevBuf::from_slice(&[0i32, (m / 3) as i32, m as i32, m as i32, ROWS as i32]), "split");
+            let own = if rank == 0 { 0..2 } else { 2..4 };
+            let (mine, theirs) = if rank == 0 { (0..m, m..ROWS) } else { (m..ROWS, 0..m) };
+            let whole = bytes_of(&words(0xC3C3 + k as u64, ROWS * ROW / 4), ROWS * ROW);
+            // what this rank did not fill is garbage that must never arrive at the peer
+            let mut src = vec![0x11 + rank as u8; ROWS * ROW];
+            src[mine.start * ROW..mine.end * ROW].copy_from_slice(&whole[mine.start * ROW..mine.end * ROW]);
+            let src = ck(DevBuf::from_slice(&src), "upload");
+            let mut out = ck(DevBuf::from_slice(&vec![CANARY; ROWS * ROW]), "upload");
+            ck(gb_cuda::rt::device_sync(), "sync");
+            for _ in 0..3 {
+                assert_eq!(ck(rc.split_swap(site, &src, &mut out, &split, own.clone(), ROWS, ROW, &st), "split swap"), 3);
+                swaps += 1;
+            }
+            ck(st.sync(), "sync");
+            if let Some(e) = rc.async_error() {
+                panic!("rank {rank}: {e}");
+            }
+            let r: Vec<u8> = ck(out.to_vec(), "download");
+            let (lo, hi) = (theirs.start * ROW, theirs.end * ROW);
+            assert!(r[lo..hi] == whole[lo..hi], "rank {rank}: split swap at {m}: the peer's rows differ");
+            assert!(
+                r[..lo].iter().chain(&r[hi..]).all(|&x| x == CANARY),
+                "rank {rank}: split swap at {m} wrote outside the peer's rows"
+            );
+        }
+        side.barrier();
+        eprintln!("roce_pair rank {rank}: (c3) {swaps} split swaps of 67.5 MiB arrays, the split at both ends, one row in and between: every byte right");
     }
 
     // ---- (d) a graph of 12 exchanges on two sites, replayed with fresh data --------------------------------------------------------

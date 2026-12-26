@@ -315,7 +315,9 @@ fn the_model_keeps_the_prompt_row_before_its_callers_run_the_mtp_head() {
             ["\n    pub fn ", "\n    fn ", "\npub fn ", "\nfn "].iter().filter_map(|p| rest.find(p)).min().unwrap_or(rest.len());
         &rest[..end]
     };
-    let chunk = body(model, "    pub fn prefill_chunk(");
+    // `prefill_chunk` is `prefill_chunk_cuts` without snapshots
+    assert!(body(model, "    pub fn prefill_chunk(").contains("self.prefill_chunk_cuts("));
+    let chunk = body(model, "    pub(crate) fn prefill_chunk_cuts(");
     let (head, keep) = (chunk.find("candidates_of_last_row(").unwrap(), chunk.find("self.prompt_rows.keep(").unwrap());
     assert!(head < keep, "the row is kept after the head wrote it");
     assert!(
@@ -325,8 +327,9 @@ fn the_model_keeps_the_prompt_row_before_its_callers_run_the_mtp_head() {
     // the hazard the keep exists for: the MTP head writes the trunk's logits buffer
     assert!(body(model, "    fn mtp_body(").contains("&mut self.logits"));
     let prefix = include_str!("../src/families/qwen_flash_next/prefix.rs");
-    let slice = body(prefix, "pub fn slice_with_cuts(");
+    let slice = body(prefix, "pub(crate) fn slice_with_cuts_as(");
     assert!(slice.find("m.prefill_chunk(").unwrap() < slice.find("m.mtp_after_prefill(").unwrap());
+    assert!(slice.find("m.prefill_chunk_cuts(").unwrap() < slice.find("m.mtp_after_prefill_cuts(").unwrap());
     // the step rows: the window's head writes `logits` and its top-k reads it; `window_row` reads that buffer, never a head
     assert!(body(model, "    fn window_body(").contains("&mut self.logits"));
     assert!(!body(model, "    pub fn window_row(").contains("forward("));

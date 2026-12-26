@@ -12,6 +12,7 @@
 //! layer's input.
 
 pub mod config;
+pub mod muse;
 pub mod ops;
 pub mod prefix;
 pub mod run;

@@ -121,6 +121,24 @@ impl ModelFamily for FlashNextFamily {
     ) -> Result<Option<std::sync::Arc<dyn gb_vision::preprocessor::ImagePreprocessor>>, ModelError> {
         Ok(Some(std::sync::Arc::new(gb_vision::Preprocessing::qwen38())))
     }
+
+    /// The boot's build: from the pack gate's scan, which the build would otherwise repeat. Rank 0 of a tensor-parallel group plans from a
+    /// scan of its own, as its followers do, so a group drops the gate's scan and takes [`ModelFamily::build`].
+    fn build_scanned(
+        &self,
+        plan: FamilyPlan,
+        ctx: &BuildCtx<'_>,
+        scanned: crate::serve::ScannedPacks,
+    ) -> Result<Box<dyn ServeEngine>, ModelError> {
+        if !plan.missing_components().is_empty() {
+            return Err(plan.not_built("Qwen3.8-Flash-Next engine"));
+        }
+        if ctx.options.tp.as_ref().is_some_and(|t| t.is_group()) {
+            drop(scanned);
+            return self.build(plan, ctx);
+        }
+        Ok(Box::new(engine::build_engine_scanned(ctx.options, scanned)?))
+    }
 }
 
 fn read_config(dir: &Path) -> Result<Value, FamilyError> {
@@ -224,6 +242,29 @@ mod tests {
             Ok(_) => panic!("built with unsupported window width"),
         };
         assert!(e.contains("--window-rows"), "{e}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_group_takes_the_build_that_knows_ranks_when_the_gate_hands_over_its_scan() {
+        let dir = dir_with("scanned-group", FLASH_NEXT_CONFIG);
+        // one bf16 tensor: enough for `Pack::open`
+        let header = br#"{"x.weight":{"dtype":"BF16","shape":[2],"data_offsets":[0,4]}}"#;
+        let mut f = (header.len() as u64).to_le_bytes().to_vec();
+        f.extend_from_slice(header);
+        f.extend_from_slice(&[0, 0x3f, 0, 0x40]);
+        std::fs::write(dir.join("model.safetensors"), f).unwrap();
+        let mut o = crate::serve::ServeOptions::new(dir.clone());
+        o.tp = Some(crate::serve::TpOptions::new(2, 0, "127.0.0.1:29600"));
+        o.spec = gb_spec::SpecMode::Mtp;
+        let scanned = crate::serve::ScannedPacks { target: crate::pack::Pack::open(&dir).unwrap(), draft: None };
+        let plan = FlashNextFamily.probe(&dir).unwrap();
+        // the refusal of an option a group cannot run comes from the group's build; one node would go on to read the pack
+        let e = match FlashNextFamily.build_scanned(plan, &BuildCtx { options: &o }, scanned) {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("built a group from a pack of one tensor"),
+        };
+        assert!(e.contains("tensor-parallel group does not support") && e.contains("--spec mtp"), "{e}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -1,7 +1,7 @@
 # REXL3 native corresponding-source build
 
-- Engine source commit: `5b710c61554ea4a65ba798a32e3405a12ce3a9c1`
-- Git tree: `cccd4ba24b6092b664f4a546b70c036dac1c2dd1`
+- Engine source commit: `1e9a390d13a331532966f54b563ee381bec0f27c`
+- Git tree: `0442b0b6d39cf95d24a315bb80ae14e26086c3cf`
 - Rust/Cargo toolchain: `1.89.0` (from `rust-toolchain.toml`).
 
 This is common REXL3 engine source, including the DSV4.1 implementation, under
@@ -124,7 +124,7 @@ rustup toolchain install 1.89.0 --profile minimal
 cargo +1.89.0 --version
 rustc +1.89.0 --version
 export REXL3_CUDA_ARCH=sm_121
-export REXL3_COMMIT=5b710c61554ea4a65ba798a32e3405a12ce3a9c1
+export REXL3_COMMIT=1e9a390d13a331532966f54b563ee381bec0f27c
 # A new target directory avoids cached CPU stubs and stale toolkit discovery.
 export CARGO_TARGET_DIR="$PWD/target-native"
 test ! -e "$CARGO_TARGET_DIR"
@@ -149,9 +149,9 @@ From a repository containing this exact commit and the matching exporter:
 
 ```sh
 python3 -B tools/build_corresponding_source.py --repo . \
-  --commit 5b710c61554ea4a65ba798a32e3405a12ce3a9c1 --output corresponding-source.tar.gz
+  --commit 1e9a390d13a331532966f54b563ee381bec0f27c --output corresponding-source.tar.gz
 python3 -B tools/build_corresponding_source.py --repo . \
-  --commit 5b710c61554ea4a65ba798a32e3405a12ce3a9c1 --output corresponding-source.tar.gz --check
+  --commit 1e9a390d13a331532966f54b563ee381bec0f27c --output corresponding-source.tar.gz --check
 ```
 
 The exporter reads Git objects, not the working tree. `--check` regenerates the

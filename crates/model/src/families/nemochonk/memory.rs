@@ -31,16 +31,27 @@
 //! * **The drafter's buffers** (`mtp_device.rs`, charged when `opts.mtp`): its call buffers for 128 rows (the BF16
 //!   activations, the fp32 head logits of 128 rows, 134,217,728 B at the real vocabulary, the router's picks and weights, the
 //!   experts' outputs, the linears' workspace and fp32 sums), its expert scratch, its own sparse-attention workspaces (the
-//!   indexer's selection is priced at the window like the trunk's) and selection, and the indexer's query weight as served
-//!   (BF16 `[512, 3072]`). Each is a named line of [`drafter_buffer_lines`]; they are in the scratch term. Its block table, a
-//!   page id a page of the window, is per slot ([`MemoryModel::drafter_state_bytes_per_slot`]); its cache pages are the 660 B a
-//!   token above.
+//!   indexer's selection is priced at the window like the trunk's) and selection, the indexer's query weight as served
+//!   (BF16 `[512, 3072]`), and the device round's rows (six BF16 `[128, 3072]`) and arrays. Each is a named line of
+//!   [`drafter_buffer_lines`]; they are in the scratch term. Its block table, a page id a page of the window, is per slot
+//!   ([`MemoryModel::drafter_state_bytes_per_slot`]); its cache pages are the 660 B a token above.
 //! * **Other scratch** (ALLOWANCE, not measured): 256 KiB a row for the activations between kernels (the three streams, two reads, the
 //!   stacked projections of 18,528 values, ten experts' hidden rows of 4,096), and fp32 logits for the window's rows. The
 //!   engine's allocation test replaces it with the real list when the forward exists.
+//! * **The CUDA graphs** (`graph.rs`, `step.rs`): the decode graphs' cache and, with the drafter, the fused steps' hold at most
+//!   [`DECODE_GRAPH_CAP`] and [`STEP_GRAPH_CAP`] graphs, whatever the window. Both are priced full in the scratch term ([`graph_cache_lines`]). They
+//!   are captured after the boot has sized its slots and the prefix cache, so they come out of [`ACTIVATION_RESERVE`]; the
+//!   test below holds the scratch, the window records and the full caches of a 262,144-token boot inside it.
+//! * **The prefix cache's store** (`prefix.rs`, sized at the boot from what is free once the slots and the backend are allocated):
+//!   a snapshot slot is one sequence's recurrent state, the 28,409,856 B a slot holds; a page is 256 positions of every
+//!   sparse-attention layer's KV rows and indexer keys, 1,351,680 B at eight layers. Each is a named line of
+//!   [`prefix_snapshot_lines`] and [`prefix_page_lines`]; the store's test compares them with its buffers. With the drafter a page
+//!   also holds the MTP block's 256 positions in the trunk's FP8 format (168,960 B), and a snapshot keeps the drafter's host state
+//!   at the cut, one waiting row and its token (12,292 B, [`prefix_snapshot_host_bytes`]; host memory is the GPU's on a GB10).
 //! * **Vision**: nothing is counted. The tower is declared and not built, so the server refuses images for this family.
 
 use super::config::{DsaShape, NemoChonkConfig, DIM, VOCAB};
+use super::mtp::MAX_DEPTH;
 use crate::family::MemorySource;
 use crate::kvtables::BLOCK_TOKENS;
 use crate::memory::MemoryOptions;
@@ -63,12 +74,36 @@ pub const SELECT_HISTOGRAM_BINS: u64 = 5120;
 pub const SELECT_TILE_CANDIDATES: u64 = 1024;
 /// Keys a chunk of the attention's sum; a row's `top_k` keys are `top_k / 128` chunks.
 pub const ATTN_CHUNK_KEYS: u64 = 128;
-/// The scratch allowance a row.
-pub const SCRATCH_ROW_ALLOWANCE: u64 = 256 << 10;
+/// The scratch allowance a row of a call: the call buffers, the routed experts' scratch and the recurrence's and the linears'
+/// workspaces grow by 418,151 bytes a row from 128-row to 4,096-row prompt calls (measured as device free bytes on a GB10,
+/// `forward::tests::the_call_buffers_of_long_prompt_calls_are_within_the_priced_allowance`), rounded up to 448 KiB.
+pub const SCRATCH_ROW_ALLOWANCE: u64 = 448 << 10;
 /// Rows one forward or drafter call takes (`forward::MAX_ROWS`): the call buffers are sized for it.
 pub const CALL_ROWS: u64 = 128;
 /// The commit's kept counts: an i32 a row of a call.
 pub const VERIFY_KEEP_BYTES: u64 = CALL_ROWS * 4;
+
+/// What a captured graph is charged: one of a decode call (a one-row step, a verify window or a commit), and one of a fused step
+/// (the last window's commit, the drafter's round and the next window). A graph's memory grows with its kernels. Measured as free
+/// device bytes on a GB10 over a synthetic three-block trunk: summing what each part adds over the real trunk's 40 blocks gives
+/// 28.4 to 31.1 MB for a window and its commit, and a fused step's drafter round adds up to 2.1 MB
+/// (`graph::tests::window_graph_bytes_on_the_small_trunk`, `step::tests::step_graph_bytes_on_the_small_trunk`).
+pub const WINDOW_GRAPH_BYTES: u64 = 30 << 20;
+pub const STEP_GRAPH_BYTES: u64 = 32 << 20;
+/// Graphs held at once: the decode calls' and the fused steps'. Under the other families' 64 each, because the two full caches
+/// must fit [`ACTIVATION_RESERVE`] beside the scratch and the window records. A fused step's key has the round's catch-up rows in
+/// it: 4 values for one stream at depth 3, 25 for eight streams, in each 4,096-position bucket of the window.
+pub const DECODE_GRAPH_CAP: usize = 24;
+pub const STEP_GRAPH_CAP: usize = 48;
+
+/// The CUDA graph caches at their cap: the decode calls' graphs and, with the drafter, the fused steps'.
+pub fn graph_cache_lines(with_mtp: bool) -> Vec<(&'static str, u64)> {
+    let mut lines = vec![("decode graphs", DECODE_GRAPH_CAP as u64 * WINDOW_GRAPH_BYTES)];
+    if with_mtp {
+        lines.push(("fused step graphs", STEP_GRAPH_CAP as u64 * STEP_GRAPH_BYTES));
+    }
+    lines
+}
 
 /// Bytes of a cached row of `values` values: FP8 codes with an f32 scale a group of 128, or BF16.
 pub fn row_bytes(values: u64, fp8: bool) -> u64 {
@@ -180,12 +215,63 @@ pub fn drafter_buffer_lines(cfg: &NemoChonkConfig, vocab: u64, max_context: u64)
         ("drafter attention workspace", attn_workspace_bytes(&d, r).max(4)),
         ("drafter selection", r * nd::TOPK as u64 * 4 + r * 4),
         ("drafter indexer wq_b as served", iq * dim * 2),
+        // the device round (`DeviceMtp::round`): x0, n2, r1, the shared expert's output, o and the head's input
+        ("drafter round rows", 6 * r * dim * 2),
+        // its tokens, hidden-row and last-row indices, picks and margins (a window's rows a stream), each depth's slots and positions
+        ("drafter round arrays", (3 * r + 2 * (MAX_DEPTH as u64 + 1) * r + 2 * MAX_DEPTH as u64 * r) * 4),
     ]
 }
 
 /// The drafter's block table a slot: one page id a page of the window.
 pub fn drafter_table_bytes_per_slot(max_context: u64) -> u64 {
     max_context.div_ceil(gb_cuda::nck_dsa::PAGE as u64) * 4
+}
+
+/// What one snapshot slot of the prefix cache's store holds on the device, line by line: every Gated DeltaProduct layer's fp32
+/// state and BF16 convolution history of one sequence.
+pub fn prefix_snapshot_lines(cfg: &NemoChonkConfig) -> Vec<(&'static str, u64)> {
+    let (g, layers) = (&cfg.gdp, cfg.gdp_layers() as u64);
+    vec![
+        ("snapshot gdp states", layers * (g.state_elems() * 4) as u64),
+        ("snapshot gdp conv histories", layers * ((g.conv_taps - 1) * g.conv_channels() * 2) as u64),
+    ]
+}
+
+/// What a snapshot keeps on the host with the drafter: the drafter's state at a prompt's cut, the one row it has not fed (its
+/// fp32 hidden row; the backend feeds every row of a prompt call but the last) and that row's token.
+pub fn prefix_snapshot_host_bytes(cfg: &NemoChonkConfig, with_mtp: bool) -> u64 {
+    if with_mtp && cfg.mtp.is_some() {
+        (DIM * 4 + 4) as u64
+    } else {
+        0
+    }
+}
+
+/// What one page of the prefix cache's store holds, line by line: 256 positions of every sparse-attention layer's KV rows and
+/// indexer keys, in the format the paged cache keeps them, and the MTP block's with `with_mtp` (FP8, as
+/// [`MemoryModel::kv_layout`]).
+pub fn prefix_page_lines(cfg: &NemoChonkConfig, with_mtp: bool) -> Vec<(&'static str, u64)> {
+    let (planes, layers) = (dsa_planes(&cfg.dsa), cfg.dsa_layers() as u64);
+    let mut lines: Vec<(&'static str, u64)> = planes
+        .iter()
+        .map(|p| {
+            (if p.name == "kv" { "page kv rows" } else { "page indexer keys" }, layers * PAGE_TOKENS * p.elems * p.bytes_per_elem)
+        })
+        .collect();
+    if let (true, Some(m)) = (with_mtp, &cfg.mtp) {
+        let d = DsaShape { fp8_kv: true, fp8_index: true, ..m.dsa };
+        for p in dsa_planes(&d) {
+            let name = if p.name == "kv" { "page drafter kv rows" } else { "page drafter indexer keys" };
+            lines.push((name, PAGE_TOKENS * p.elems * p.bytes_per_elem));
+        }
+    }
+    lines
+}
+
+/// Bytes of one snapshot slot (its device lines and its host state) and of one page of the prefix cache's store: what the boot
+/// sizes the cache with.
+pub fn prefix_unit_bytes(cfg: &NemoChonkConfig, with_mtp: bool) -> (u64, u64) {
+    (sum(&prefix_snapshot_lines(cfg)) + prefix_snapshot_host_bytes(cfg, with_mtp), sum(&prefix_page_lines(cfg, with_mtp)))
 }
 
 fn sum(lines: &[(&str, u64)]) -> u64 {
@@ -245,7 +331,13 @@ impl MemoryModel for NemoChonkMemory<'_> {
         };
         let drafter =
             if self.drafting() { sum(&drafter_buffer_lines(self.cfg, VOCAB as u64, self.opts.max_context as u64)) } else { 0 };
-        attention + rows * SCRATCH_ROW_ALLOWANCE + self.opts.window_rows as u64 * VOCAB as u64 * 4 + VERIFY_KEEP_BYTES + drafter
+        let graphs = sum(&graph_cache_lines(self.drafting()));
+        attention
+            + rows * SCRATCH_ROW_ALLOWANCE
+            + self.opts.window_rows as u64 * VOCAB as u64 * 4
+            + VERIFY_KEEP_BYTES
+            + drafter
+            + graphs
     }
 
     fn activation_reserve(&self) -> u64 {
@@ -339,6 +431,29 @@ mod tests {
     }
 
     #[test]
+    fn the_prefix_store_by_hand() {
+        let c = real();
+        // a snapshot is a slot's recurrent state: 32 layers x (24 x 64 x 128 fp32 + 3 x 16,896 BF16)
+        assert_eq!(sum(&prefix_snapshot_lines(&c)), 32 * (786_432 + 101_376));
+        let p = memory_profile(&c, &opts()).unwrap();
+        assert_eq!(sum(&prefix_snapshot_lines(&c)), p.state_bytes_per_seq());
+        // a page: 256 positions x 8 layers x (528 B of KV row + 132 B of indexer key), the paged cache's bytes a token
+        assert_eq!(sum(&prefix_page_lines(&c, false)), 256 * 8 * (528 + 132));
+        assert_eq!(sum(&prefix_page_lines(&c, false)), PAGE_TOKENS * p.kv_bytes_per_token());
+        assert_eq!(prefix_unit_bytes(&c, false), (28_409_856, 1_351_680));
+        // with the drafter: the block's 256 positions on a page (the paged cache's bytes a token with the drafter), and one
+        // waiting fp32 row of 3,072 and its token on the host a snapshot
+        let mtp = memory_profile(&c, &MemoryOptions { mtp: true, ..opts() }).unwrap();
+        assert_eq!(sum(&prefix_page_lines(&c, true)), PAGE_TOKENS * mtp.kv_bytes_per_token());
+        assert_eq!(prefix_snapshot_host_bytes(&c, true), 3_072 * 4 + 4);
+        assert_eq!(prefix_unit_bytes(&c, true), (28_409_856 + 12_292, 1_351_680 + 168_960));
+        // a checkpoint without the block prices none of it
+        let mut bare = c.clone();
+        bare.mtp = None;
+        assert_eq!(prefix_unit_bytes(&bare, true), prefix_unit_bytes(&bare, false));
+    }
+
+    #[test]
     fn the_drafter_buffers_by_hand() {
         let c = real();
         assert_eq!(CALL_ROWS as usize, super::super::forward::MAX_ROWS);
@@ -356,13 +471,16 @@ mod tests {
         assert_eq!(line("drafter attention workspace"), 128 * 264_192);
         assert_eq!(line("drafter selection"), 128 * (2_048 + 1) * 4);
         assert_eq!(line("drafter indexer wq_b as served"), 3_145_728);
+        assert_eq!(line("drafter round rows"), 6 * 128 * 3_072 * 2);
+        assert_eq!(line("drafter round arrays"), (3 + 18 + 16) * 128 * 4);
         assert_eq!(drafter_table_bytes_per_slot(262_144), 4_096);
         assert_eq!(drafter_table_bytes_per_slot(262_145), 4_100);
         // in the profile only with the drafter
         let o = MemoryOptions { max_context: 262_144, ..opts() };
         let without = NemoChonkMemory { cfg: &c, opts: o };
         let with = NemoChonkMemory { cfg: &c, opts: MemoryOptions { mtp: true, ..o } };
-        assert_eq!(with.scratch_bytes(128) - without.scratch_bytes(128), sum(&lines));
+        let step_graphs = STEP_GRAPH_CAP as u64 * STEP_GRAPH_BYTES;
+        assert_eq!(with.scratch_bytes(128) - without.scratch_bytes(128), sum(&lines) + step_graphs);
         assert_eq!((without.drafter_state_bytes_per_slot(), with.drafter_state_bytes_per_slot()), (0, 4_096));
     }
 
@@ -394,7 +512,12 @@ mod tests {
             let o = MemoryOptions { max_context, prefill_rows, ..opts() };
             NemoChonkMemory { cfg: &c, opts: o }.scratch_bytes(prefill_rows as u64)
         };
-        let flat = |rows: u64| rows * SCRATCH_ROW_ALLOWANCE + opts().window_rows as u64 * VOCAB as u64 * 4 + VERIFY_KEEP_BYTES;
+        let flat = |rows: u64| {
+            rows * SCRATCH_ROW_ALLOWANCE
+                + opts().window_rows as u64 * VOCAB as u64 * 4
+                + VERIFY_KEEP_BYTES
+                + DECODE_GRAPH_CAP as u64 * WINDOW_GRAPH_BYTES
+        };
         assert_eq!(at(262_144, 128), 203_981_320 + 33_816_576 + flat(128));
         assert_eq!(at(1_048_576, 128) - at(262_144, 128), 808_059_400 - 203_981_320);
         assert_eq!(at(262_144, 2_048) - at(262_144, 128), (2_048 - 128) * SCRATCH_ROW_ALLOWANCE);
@@ -403,6 +526,23 @@ mod tests {
         assert_eq!(short.dsa_layers(), 0);
         let o = MemoryOptions { max_context: 262_144, ..opts() };
         assert_eq!(NemoChonkMemory { cfg: &short, opts: o }.scratch_bytes(128), flat(128));
+    }
+
+    /// The graph caches are priced at their cap, the same at every window, and a 262,144-token boot with the drafter (the
+    /// serving defaults: 64-row windows, 4,096-row prompt calls) keeps its scratch, window records and full graph caches inside
+    /// the reserve the boot holds back.
+    #[test]
+    fn the_full_graph_caches_are_priced_inside_the_reserve() {
+        let c = real();
+        assert_eq!(graph_cache_lines(false), [("decode graphs", 720 << 20)]);
+        assert_eq!(sum(&graph_cache_lines(true)), (24 * 30 + 48 * 32) << 20);
+        let o = MemoryOptions { mtp: true, max_context: 262_144, ..opts() };
+        let m = NemoChonkMemory { cfg: &c, opts: o };
+        let p = memory_profile(&c, &o).unwrap();
+        let modelled = m.scratch_bytes(o.prefill_rows as u64) + p.window_record_bytes();
+        assert!(modelled > sum(&graph_cache_lines(true)));
+        assert!(modelled <= ACTIVATION_RESERVE, "{modelled} B of scratch, records and graphs");
+        assert_eq!(p.engine_reserve_bytes(), ACTIVATION_RESERVE);
     }
 
     #[test]

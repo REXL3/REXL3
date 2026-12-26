@@ -21,7 +21,7 @@ fn validate_pack_before_load<T>(
     load: impl FnOnce() -> Result<T, ModelError>,
 ) -> Result<(T, String), ModelError> {
     let ck = scan(dir, true).map_err(|e| crate::pack::PackError::Io(e.to_string()))?;
-    let (loaded, target, ..) = validate_scanned_pack_before_load(dir, ck, draft_dir, allow_unvalidated, load)?;
+    let (loaded, target, ..) = validate_scanned_pack_before_load(dir, TargetScan::Own(ck), draft_dir, allow_unvalidated, load)?;
     Ok((loaded, target))
 }
 
@@ -60,10 +60,12 @@ fn warm_mode_from_env_defaults_to_auto_and_only_zero_is_off() {
     assert_eq!(warm_mode_from_env(None), WarmMode::Auto);
     assert_eq!(warm_mode_from_env(Some("auto")), WarmMode::Auto);
     assert_eq!(warm_mode_from_env(Some("0")), WarmMode::Off);
+    assert_eq!(warm_mode_from_env(Some("background")), WarmMode::Background);
     assert_eq!(warm_mode_from_env(Some("1")), WarmMode::On);
     assert_eq!(warm_mode_from_env(Some("true")), WarmMode::On);
 }
 
+/// Qwen4-MoE's `auto`: the headroom after the weights.
 #[test]
 fn auto_warm_decides_from_headroom_and_on_off_override_it() {
     const G: u64 = 1 << 30;
@@ -78,6 +80,57 @@ fn auto_warm_decides_from_headroom_and_on_off_override_it() {
     assert!(wants_warm(WarmMode::Auto, None, weights, table, floor));
 }
 
+/// The spare a background read is measured against: on unified memory what the plan leaves, on a discrete GPU the host's own
+/// (the weights, the KV pool and the cache are in the card's memory), and the floor is kept in both.
+#[test]
+fn the_warm_spare_is_host_memory_on_both_device_classes() {
+    const G: u64 = 1 << 30;
+    let host = MemInfo { total: 128 * G, free: 2 * G, available: 100 * G, cached: 50 * G };
+    // unified: 100 GiB less 40 of weights is the 60 the plan was made from; it takes 25
+    assert_eq!(warm_spare(true, Some(&host), 60 * G, 25 * G, 8 * G), Some(27 * G));
+    // a 24 GiB card with 10 GiB free: a 48 GiB table fits in the host's memory whatever the card has left
+    let spare = warm_spare(false, Some(&host), 10 * G, 9 * G, G);
+    assert_eq!(spare, Some(99 * G));
+    assert_eq!(warm_plan(WarmMode::Auto, spare, 48 * G), WarmPlan::Background);
+    // a plan over its memory leaves nothing, and no host figure is unknown, not zero
+    assert_eq!(warm_spare(true, Some(&host), 10 * G, 25 * G, 8 * G), Some(0));
+    assert_eq!(warm_spare(true, None, 60 * G, 25 * G, 8 * G), None);
+}
+
+#[test]
+fn only_an_explicit_on_warms_before_ready() {
+    const G: u64 = 1 << 30;
+    let table = 36 * G;
+    for spare in [None, Some(0), Some(table), Some(100 * G)] {
+        assert_eq!(warm_plan(WarmMode::On, spare, table), WarmPlan::AtLoad);
+        for mode in [WarmMode::Auto, WarmMode::Background, WarmMode::Off] {
+            assert_ne!(warm_plan(mode, spare, table), WarmPlan::AtLoad, "{mode:?} must never delay ready");
+        }
+    }
+}
+
+#[test]
+fn auto_warms_in_the_background_only_when_the_plan_leaves_room_for_the_table() {
+    const G: u64 = 1 << 30;
+    let table = (30.4 * G as f64) as u64;
+    // one GB10 at a small window: about 66 GiB left after the plan and the floor
+    assert_eq!(warm_plan(WarmMode::Auto, Some(66 * G), table), WarmPlan::Background);
+    // one GB10 at 262,144 tokens with the 22,528 MiB prefix cache: the table does not fit beside the plan
+    assert_eq!(warm_plan(WarmMode::Auto, Some(20 * G), table), WarmPlan::Off);
+    assert_eq!(warm_plan(WarmMode::Auto, Some(table), table), WarmPlan::Background, "exactly enough room fits");
+    assert_eq!(warm_plan(WarmMode::Auto, Some(table - 1), table), WarmPlan::Off);
+    // no host figure (e.g. an old kernel): the pages are reclaimable, so auto warms
+    assert_eq!(warm_plan(WarmMode::Auto, None, table), WarmPlan::Background);
+    // the explicit values ignore the spare
+    assert_eq!(warm_plan(WarmMode::Background, Some(0), table), WarmPlan::Background);
+    assert_eq!(warm_plan(WarmMode::On, Some(0), table), WarmPlan::AtLoad);
+    assert_eq!(warm_plan(WarmMode::Off, Some(100 * G), table), WarmPlan::Off);
+    assert_eq!(warm_word(WarmPlan::Off, WarmMode::Auto), "auto-skip");
+    assert_eq!(warm_word(WarmPlan::Background, WarmMode::Auto), "background");
+    assert_eq!(warm_word(WarmPlan::Off, WarmMode::Off), "off");
+    assert_eq!(warm_word(WarmPlan::AtLoad, WarmMode::On), "on");
+}
+
 #[test]
 fn cf_131k_plan_recovers_full_kv_without_reserving_the_warm_table() {
     const G: u64 = 1 << 30;
@@ -88,8 +141,8 @@ fn cf_131k_plan_recovers_full_kv_without_reserving_the_warm_table() {
     let table = (36.36 * G as f64) as u64;
     let free = free_after_load(110 * G, Some(&host), weights);
     assert!(free >= 58 * G, "free after weights must not lose the table: {free}");
-    // auto still decides to warm: plenty of reclaimable headroom after the weights
-    assert!(wants_warm(WarmMode::Auto, Some(&host), weights, table, 2 * G));
+    // auto still decides to warm (in the background): plenty of reclaimable headroom after the weights
+    assert_eq!(warm_plan(WarmMode::Auto, Some(free - 2 * G), table), WarmPlan::Background);
 }
 
 #[test]
@@ -803,13 +856,11 @@ fn the_flash_next_kv_plan_line_pins_the_serving_contract() {
     assert!(line.starts_with(recipe), "recipe pattern must match the boot line: {line}");
 }
 
-/// Prefix-cache snapshot layout with the MTP head: the MTP one-ahead row (K, V) and its
-/// QSA pool entry live at the very tail of the slot, exactly `mtp_at()` = bytes() −
-/// (2*mtp_row + mtp_pool). `capture` writes them there and `restore` reads them back from
-/// the same offsets, so the copied region round-trips identically; the model's draft-head
-/// copy is weights, not slot state, and does not change any snapshot offset or size.
+/// Prefix-cache snapshot layout with the MTP head: the trunk's stack row before the cut lives at the very tail of the slot, at
+/// `mtp_at()` = bytes() - mtp_stack. `capture` writes it there and `restore` reads it back from the same offset; the model's
+/// draft-head copy is weights, not slot state, and does not change any snapshot offset or size.
 #[test]
-fn mtp_snapshot_layout_offsets_cover_exactly_the_mtp_row_and_pool() {
+fn mtp_snapshot_layout_offsets_cover_exactly_the_stack_row() {
     use super::prefix::Layout;
     use crate::families::qwen_flash_next::config::FlashNextConfig;
     let cfg = FlashNextConfig {
@@ -852,21 +903,16 @@ fn mtp_snapshot_layout_offsets_cover_exactly_the_mtp_row_and_pool() {
     };
     let no_mtp = Layout::from_config(&cfg, false);
     let mtp = Layout::from_config(&cfg, true);
-    assert!(mtp.mtp_row > 0 && mtp.mtp_pool > 0);
-    assert_eq!(mtp.mtp_row, cfg.kv_heads * cfg.head_dim * 2);
-    assert_eq!(mtp.mtp_pool, cfg.indexer_head_dim * 2);
+    // one fp32 row of the four streams
+    assert_eq!((mtp.mtp_stack, no_mtp.mtp_stack), (4 * 2560 * 4, 0));
     // only the MTP tail changes when drafting is on
     assert_eq!(mtp.gdn_layers, no_mtp.gdn_layers);
     assert_eq!(mtp.s, no_mtp.s);
     assert_eq!(mtp.qsa_layers, no_mtp.qsa_layers + 1);
     let mtp_bytes = mtp.bytes();
-    assert_eq!(
-        mtp_bytes,
-        no_mtp.bytes() + mtp.qsa_ring + 2 * mtp.mtp_row + mtp.mtp_pool,
-        "MTP adds one QSA ring layer plus the one-ahead row/pool tail"
-    );
-    // the MTP tail is exactly the last `2*mtp_row + mtp_pool` bytes of the slot
-    assert_eq!(mtp.mtp_at(), mtp.bytes() - (2 * mtp.mtp_row + mtp.mtp_pool));
+    assert_eq!(mtp_bytes, no_mtp.bytes() + mtp.qsa_ring + mtp.mtp_stack, "MTP adds one QSA ring layer plus the stack row");
+    // the MTP tail is exactly the last `mtp_stack` bytes of the slot
+    assert_eq!(mtp.mtp_at(), mtp.bytes() - mtp.mtp_stack);
     assert_eq!(no_mtp.bytes() + mtp.qsa_ring, mtp.mtp_at(), "the MTP tail sits right after the extra QSA ring layer");
 }
 
@@ -882,7 +928,7 @@ fn flash_next_sizes_its_prefix_cache_from_the_window() {
     let snapshot = super::super::prefix::snapshot_bytes(&cfg, true);
     let page = profile.kv_page_bytes();
     // the exact bytes behind the figures below (the testdata config: 12 full-attention layers, window 262,144, the MTP carry on)
-    assert_eq!((page, super::super::prefix::page_bytes(&cfg, true), snapshot), (7_028_736, 7_028_736, 118_507_776));
+    assert_eq!((page, super::super::prefix::page_bytes(&cfg, true), snapshot), (7_028_736, 7_028_736, 118_546_432));
     assert_eq!(cfg.max_position_embeddings, 262_144);
     // before: `Auto` at its 8 GiB cap is 49 slots and 392 pages, a reach of 100,352 tokens in a 262,144-token window
     let old = CacheBudget::fit(8 << 30, snapshot, page);

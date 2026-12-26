@@ -189,12 +189,14 @@ fn make_drafter(drafting: bool) -> Box<dyn Fn() -> Box<dyn Drafter>> {
     }
 }
 
-/// `REXL3_NGRAM_WARM`: unset or `auto` decides from headroom, `0` turns warming off, any
-/// other value forces it on.
+/// `REXL3_NGRAM_WARM`: unset or `auto` warms in the background when the memory plan leaves room
+/// for the whole table, `background` always warms in the background, `0` turns warming off, any
+/// other value warms before ready (readiness waits for the read).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WarmMode {
     Off,
     Auto,
+    Background,
     On,
 }
 
@@ -202,19 +204,49 @@ pub fn warm_mode_from_env(value: Option<&str>) -> WarmMode {
     match value {
         None | Some("auto") => WarmMode::Auto,
         Some("0") => WarmMode::Off,
+        Some("background") => WarmMode::Background,
         Some(_) => WarmMode::On,
+    }
+}
+
+/// When the n-gram table is read into the page cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WarmPlan {
+    /// Never: rows are faulted on first use (`0`, or `auto` when the plan leaves no room).
+    Off,
+    /// As the model loads (`REXL3_NGRAM_WARM=1`): readiness waits for the read, except on Qwen4-MoE, whose load starts it and goes
+    /// on (`ngram::warm_background`; its `auto` too).
+    AtLoad,
+    /// After the boot's last allocation, while the server serves (`background`, or `auto` when the plan leaves room).
+    Background,
+}
+
+/// When the table is warmed, from the mode and the memory plan. `spare` is what the plan leaves of MemAvailable after the
+/// weights, every planned allocation (KV pool, prefix cache, reserves) and the floor (`None`: no host figure, e.g. an old
+/// kernel). `auto` warms in the background only when the whole table fits in that spare. Where it does not (one GB10 at
+/// the full 262,144-token window with the 22,528 MiB prefix cache: about 25 GiB spare for the 30.4 GiB table), a read
+/// still leaves most of the table resident (about 27 GiB measured) and helps decode as much as a read before ready, but it
+/// takes MemFree down to 2-3 GiB while MemAvailable stays flat, so every device allocation after ready has to reclaim page
+/// cache first; `auto` skips it there and `background` is the explicit opt-in. Only an explicit `On` reads before ready.
+pub fn warm_plan(mode: WarmMode, spare: Option<u64>, table: u64) -> WarmPlan {
+    match mode {
+        WarmMode::Off => WarmPlan::Off,
+        WarmMode::On => WarmPlan::AtLoad,
+        WarmMode::Background => WarmPlan::Background,
+        WarmMode::Auto if spare.is_none_or(|s| s >= table) => WarmPlan::Background,
+        WarmMode::Auto => WarmPlan::Off,
     }
 }
 
 /// Whether the n-gram warm should run. `Auto` runs it only when the reclaimable headroom left
 /// after the weights still holds the whole table plus the floor; on a tight box the kernel would
-/// reclaim the warm pages under pressure anyway, so skipping avoids the churn. `On` ignores
-/// headroom, `Off` never warms. With no host figure (an old kernel) the device's numbers plan
+/// reclaim the warm pages under pressure anyway, so skipping avoids the churn. `On` and
+/// `Background` ignore headroom, `Off` never warms. With no host figure (an old kernel) the device's numbers plan
 /// the pool, and auto warms.
 pub fn wants_warm(mode: WarmMode, host: Option<&MemInfo>, weights: u64, table: u64, floor: u64) -> bool {
     match mode {
         WarmMode::Off => false,
-        WarmMode::On => true,
+        WarmMode::On | WarmMode::Background => true,
         WarmMode::Auto => host.map_or(true, |h| h.available.saturating_sub(weights) >= table.saturating_add(floor)),
     }
 }
@@ -229,13 +261,21 @@ fn warm_headroom_weights(integrated: bool, weights: u64) -> u64 {
     }
 }
 
-fn warm_word(want: bool, mode: WarmMode) -> &'static str {
-    if want {
-        "on"
-    } else if mode == WarmMode::Auto {
-        "auto-skip"
-    } else {
-        "off"
+/// What a full table read may take of the host's memory once the boot is done: MemAvailable less the weights and every planned
+/// allocation (KV pool, prefix cache, reserves) on a unified-memory device, whose plan (`free`, already without the weights) comes
+/// out of the same memory; a discrete GPU holds all of those in its own VRAM, so none of them leave host memory. The floor stays
+/// free in both. `None` without a host figure.
+fn warm_spare(integrated: bool, host: Option<&MemInfo>, free: u64, planned: u64, floor: u64) -> Option<u64> {
+    let left = |h: &MemInfo| if integrated { free.saturating_sub(planned) } else { h.available };
+    host.map(|h| left(h).saturating_sub(floor))
+}
+
+fn warm_word(plan: WarmPlan, mode: WarmMode) -> &'static str {
+    match (plan, mode) {
+        (WarmPlan::AtLoad, _) => "on",
+        (WarmPlan::Background, _) => "background",
+        (WarmPlan::Off, WarmMode::Auto) => "auto-skip",
+        (WarmPlan::Off, _) => "off",
     }
 }
 
@@ -410,16 +450,40 @@ pub fn served_fingerprint(dir: &Path, ck: &Checkpoint) -> Option<Result<String, 
 /// which the load then reads instead of scanning them again.
 fn validate_scanned_pack_before_load<T>(
     target_dir: &Path,
-    target: Checkpoint,
+    target: TargetScan,
     draft_dir: Option<&Path>,
     allow_unvalidated: bool,
     load: impl FnOnce() -> Result<T, ModelError>,
 ) -> Result<(T, String, Pack, Option<Pack>), ModelError> {
-    let pack = Pack::from_checkpoint(target)?;
-    let draft = draft_dir.map(Pack::open).transpose()?;
+    let (pack, gate_draft) = match target {
+        TargetScan::Own(ck) => (Pack::from_checkpoint(ck)?, None),
+        TargetScan::Gate(s) => (s.target, s.draft),
+    };
+    // the gate opened the draft in `--draft`, which is the one this boot drafts with whenever it drafts at all
+    let draft = match (draft_dir, gate_draft) {
+        (Some(_), Some(d)) => Some(d),
+        (Some(dir), None) => Some(Pack::open(dir)?),
+        (None, _) => None,
+    };
     let target = crate::serve::check_packs(target_dir, &pack, draft.as_ref(), allow_unvalidated)?;
     boot::mark("packs_checked", None);
     Ok((load()?, target, pack, draft))
+}
+
+/// The target's scan as the build has it: its own (`scan(dir, true)`), or the pack gate's (`serve::check_pack_dirs`, already opened as a
+/// pack, with the draft it opened).
+enum TargetScan {
+    Own(Checkpoint),
+    Gate(crate::serve::ScannedPacks),
+}
+
+impl TargetScan {
+    fn checkpoint(&self) -> &Checkpoint {
+        match self {
+            TargetScan::Own(ck) => ck,
+            TargetScan::Gate(s) => &s.target.ck,
+        }
+    }
 }
 
 /// Whether this boot loads the pack's MTP head. It does only when a drafter proposes from the head: a DFlash2 draft given with `--draft` takes
@@ -445,7 +509,10 @@ pub struct Planned {
     pub plan: MemoryPlan,
     /// KV pages the model allocates: the admitted pool and the prefix cache's pages.
     pub pool_pages: usize,
+    /// The load reads the n-gram table ([`WarmPlan::AtLoad`]).
     pub want_warm: bool,
+    /// The table is read once the boot has made its last allocation ([`WarmPlan::Background`]).
+    pub background_warm: bool,
     /// The cache's format: the plan priced it, the model allocates it, and the boot facts and the prefix namespace name it.
     pub kv_fmt: QfnKvFmt,
     pub with_mtp: bool,
@@ -479,7 +546,23 @@ impl Planned {
 }
 
 pub fn build_engine(o: &ServeOptions) -> Result<Engine<FlashNextBackend>, ModelError> {
-    let p = plan_boot(o, None)?;
+    build_engine_from(o, None)
+}
+
+/// [`build_engine`] from the pack gate's scan of the target in `o.model_dir` (and of the draft in `o.draft_dir`), the boot's path
+/// (`ModelFamily::build_scanned`): the pack is not scanned again.
+pub fn build_engine_scanned(
+    o: &ServeOptions,
+    scanned: crate::serve::ScannedPacks,
+) -> Result<Engine<FlashNextBackend>, ModelError> {
+    build_engine_from(o, Some(scanned))
+}
+
+fn build_engine_from(
+    o: &ServeOptions,
+    scanned: Option<crate::serve::ScannedPacks>,
+) -> Result<Engine<FlashNextBackend>, ModelError> {
+    let p = plan_boot_from(o, None, scanned)?;
     finish_engine(o, p, |p, draft| {
         let mut model = FlashNextModel::load_from(
             &o.model_dir,
@@ -500,6 +583,9 @@ pub fn build_engine(o: &ServeOptions) -> Result<Engine<FlashNextBackend>, ModelE
         // the scan has served the load: its host memory is released before the prefix arena is allocated
         p.pack = None;
         p.weights = None;
+        if p.background_warm {
+            super::ngram::defer_background_warm(model.ngram_table());
+        }
         // the draft joins the model before its snapshot arena (whose slots then keep the draft's window) and before any forward (the taps)
         if let Some(d) = draft {
             model.enable_dflash(d.draft, d.weight_bytes, d.sub_head_bytes)?;
@@ -516,6 +602,15 @@ pub fn build_engine(o: &ServeOptions) -> Result<Engine<FlashNextBackend>, ModelE
 /// The boot's plan ([`Planned`]). `group` is this process's rank in a tensor-parallel group (`None`: one node): a rank never loads the
 /// MTP head (it is not built for a group), and only rank 0 loads the DFlash2 draft.
 pub fn plan_boot(o: &ServeOptions, group: Option<usize>) -> Result<Planned, ModelError> {
+    plan_boot_from(o, group, None)
+}
+
+/// [`plan_boot`] from the pack gate's scan when the boot has it (`scanned`); without it the plan scans the pack itself.
+fn plan_boot_from(
+    o: &ServeOptions,
+    group: Option<usize>,
+    scanned: Option<crate::serve::ScannedPacks>,
+) -> Result<Planned, ModelError> {
     check_flash_options(o)?;
     let mut cfg = FlashNextConfig::from_dir(&o.model_dir).map_err(ModelError::Config)?;
     cfg.check_shapes().map_err(ModelError::Config)?;
@@ -556,14 +651,18 @@ pub fn plan_boot(o: &ServeOptions, group: Option<usize>) -> Result<Planned, Mode
     };
     // The pack is scanned once (its headers and EXL3 codebook markers, not the tensor payloads; a scan of the 3.05 bpw pack
     // takes seconds): the weight map, the pack gate, the prefix cache's header fingerprint and the weight load below all read
-    // this scan. A rank binds only its owned routed experts; the same scan feeds the pack gate, fingerprint and weight load.
-    let ck = scan(&o.model_dir, true).map_err(|e| ModelError::Config(format!("Flash-Next pack: {e}")))?;
-    let weights = WeightMap::from_checkpoint_owned(&o.model_dir, &ck, &cfg, own.clone())
+    // this scan, which is the boot's pack gate's when it hands it over (`scanned`). A rank binds only its owned routed experts; the same scan
+    // feeds the pack gate, fingerprint and weight load.
+    let target = match scanned {
+        Some(s) => TargetScan::Gate(s),
+        None => TargetScan::Own(scan(&o.model_dir, true).map_err(|e| ModelError::Config(format!("Flash-Next pack: {e}")))?),
+    };
+    let weights = WeightMap::from_checkpoint_owned(&o.model_dir, target.checkpoint(), &cfg, own.clone())
         .map_err(|errors| ModelError::Config(format!("Flash-Next pack: {}", errors.join("; "))))?;
     boot::mark("packs_scanned", None);
     let mode = warm_mode_from_env(std::env::var("REXL3_NGRAM_WARM").ok().as_deref());
     let (table_bytes, target_fp, pack, draft_pack) =
-        validate_scanned_pack_before_load(&o.model_dir, ck, draft_dir, o.allow_unvalidated_pack, || {
+        validate_scanned_pack_before_load(&o.model_dir, target, draft_dir, o.allow_unvalidated_pack, || {
             let table_bytes = if mode != WarmMode::Off && !cfg.ple_layer_ids.is_empty() {
                 let table = NgramTable::open(&o.model_dir, &cfg).map_err(ModelError::Config)?;
                 (table.rows as u64)
@@ -648,22 +747,9 @@ pub fn plan_boot(o: &ServeOptions, group: Option<usize>) -> Result<Planned, Mode
     // Integrated planning still selects the post-load host `MemAvailable` below, so the draft is never deducted twice.
     let cuda_free = gb_cuda::rt::mem_info()?.0 as u64;
     let host = MemInfo::read();
-    let want_warm = mode != WarmMode::Off
-        && !cfg.ple_layer_ids.is_empty()
-        && wants_warm(mode, host.as_ref(), warm_headroom_weights(integrated, weight_bytes), table_bytes, floor_bytes);
     let free = free_after_load_on(cuda_free, host.as_ref(), integrated, plan_weights);
     eprintln!("{}", hostmem::memory_view_line_on(cuda_free, host.as_ref(), floor_bytes, integrated));
-    eprintln!(
-        "rexl3 event=flash_next_plan_weights weights_gib={:.2} warm_table_gib={:.2} ngram_warm={} free_after_gib={:.2} prefill_contract={} kv_dtype={}",
-        gib(weight_bytes),
-        gib(table_bytes),
-        warm_word(want_warm, mode),
-        gib(free),
-        prefill_contract,
-        kv_fmt.name()
-    );
     boot::fact("plan_free_gib", format!("{:.1}", gib(free)));
-    boot::fact("ngram_warm", warm_word(want_warm, mode));
     boot::fact("prefill_contract", prefill_contract);
     boot::fact("kv_dtype", kv_fmt.name().to_string());
     let kv_tokens_cap = crate::plan::requested_kv_tokens_for_window(o.kv_tokens, o.slots, max_context, o.max_model_len)
@@ -694,6 +780,34 @@ pub fn plan_boot(o: &ServeOptions, group: Option<usize>) -> Result<Planned, Mode
         return Err(ModelError::Config("Flash-Next KV pool too small for the requested slots".into()));
     }
     let slots = choice.slots;
+    // when the table is warmed is decided from what the plan leaves: its pages are page cache, never planned, so the plan
+    // itself is the same in every mode
+    let spare = warm_spare(integrated, host.as_ref(), free, choice.plan.planned_bytes(slots), floor_bytes);
+    let warm = if mode == WarmMode::Off || cfg.ple_layer_ids.is_empty() {
+        WarmPlan::Off
+    } else if mode == WarmMode::Auto && cfg.member == super::config::Member::Qwen4Moe {
+        // this member's load starts its read behind readiness (`ngram::warm_background`) and keeps the headroom rule it was
+        // measured with
+        match wants_warm(mode, host.as_ref(), warm_headroom_weights(integrated, weight_bytes), table_bytes, floor_bytes) {
+            true => WarmPlan::AtLoad,
+            false => WarmPlan::Off,
+        }
+    } else {
+        warm_plan(mode, spare, table_bytes)
+    };
+    let want_warm = warm == WarmPlan::AtLoad;
+    let background_warm = warm == WarmPlan::Background;
+    eprintln!(
+        "rexl3 event=flash_next_plan_weights weights_gib={:.2} warm_table_gib={:.2} ngram_warm={} free_after_gib={:.2} spare_after_plan_gib={} prefill_contract={} kv_dtype={}",
+        gib(weight_bytes),
+        gib(table_bytes),
+        warm_word(warm, mode),
+        gib(free),
+        spare.map_or("unknown".into(), |s| format!("{:.2}", gib(s))),
+        prefill_contract,
+        kv_fmt.name()
+    );
+    boot::fact("ngram_warm", warm_word(warm, mode));
     if choice.shrunk() {
         eprintln!("rexl3 event=slots_shrunk requested={} granted={slots}", choice.requested);
     }
@@ -763,6 +877,7 @@ pub fn plan_boot(o: &ServeOptions, group: Option<usize>) -> Result<Planned, Mode
         plan,
         pool_pages,
         want_warm,
+        background_warm,
         kv_fmt,
         with_mtp,
         fingerprint,
@@ -852,6 +967,9 @@ pub fn finish_engine<M: super::backend::FlashNextRuntime>(
         let _ = slot.set(std::sync::Arc::new(svc));
     }
     let engine = engine.with_prefix_cache(flash_next_prefix_config(&|name| std::env::var(name).ok())?);
+    // every boot allocation is made (the prefix arena included): a background warm of the n-gram table starts now and never
+    // delays ready
+    super::ngram::start_deferred_warm();
     // the MTP head drafts one stream at a time, so a round's head cost grows with the streams it drafts for: a model with a measured
     // round cost decides before the head runs which streams draft (`mtp_budget`); a DFlash2 draft keeps its own arbiter
     if mtp_k == 0 || has_dflash {

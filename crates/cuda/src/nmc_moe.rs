@@ -6,9 +6,14 @@
 //! FP8 rounding of `csrc/nmc_act.cuh` are applied where the linear's sums are still in registers, then the second linear's input
 //! rotation, so the 4,096-wide intermediate is never written as fp32.
 //!
-//! **One path for every row count.** Decode (one row, or a verify window) and prefill run these same launches, so a row's bits
-//! do not depend on the rows beside it by construction of the grouped kernels (each row's sums are its own chains whatever the
-//! grouping: `csrc/exl3_grouped.cuh`), which `tests/nmc_moe.rs` checks at every row count.
+//! **One arithmetic for every row count.** Decode (one row, or a verify window) and prefill run the same kernels' arithmetic, so a
+//! row's bits do not depend on the rows beside it by construction of the grouped kernels (each row's sums are its own chains whatever
+//! the grouping: `csrc/exl3_grouped.cuh`), which `tests/nmc_moe.rs` checks at every row count.
+//!
+//! **The plan above 64 rows.** A call of more than [`PARALLEL_PLAN_ROWS`] rows (a prompt call) plans with the shared parallel planner
+//! (`gb_moe_pf_plan_parallel`: the same sorted order and items as `gb_moe_pf_plan`, counted over many blocks), where the
+//! single-block plan scans every pick once per expert (about 1.3 ms of a 2,048-row layer call on a GB10). Decode, verify windows
+//! and the graphs keep the single-block plan and its one launch. `tests/nmc_moe.rs` checks the two plans' outputs bit for bit.
 //!
 //! **What is stored between the linears.** The activation's output is rounded to the FP8 grid, scaled by the second linear's
 //! input scale, rotated, and stored as fp16 (the path's contract for a second linear's input). `tests/nmc_moe.rs` checks the
@@ -26,6 +31,10 @@ use crate::rt::{CudaError, DevBuf, Stream};
 const INVALID: CudaError = CudaError(1);
 /// The most rows one call takes (the plan kernel's bound).
 pub const MAX_ROWS: usize = crate::moe_prefill::MAX_ROWS;
+/// Calls of more rows than this plan with the parallel planner.
+pub const PARALLEL_PLAN_ROWS: usize = 64;
+/// Picks a block of the shared parallel planner counts (`csrc/moe_prefill.cu` `kPlanChunk`).
+const PLAN_CHUNK: usize = crate::moe_prefill::PLAN_CHUNK;
 
 mod ffi {
     use core::ffi::c_void;
@@ -49,6 +58,15 @@ mod ffi {
             stream: *mut c_void,
         ) -> i32;
     }
+}
+
+/// Which planner a call runs (both give the same plan).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Plan {
+    /// `gb_moe_pf_plan`: one block, one launch
+    Single,
+    /// `gb_moe_pf_plan_parallel`: many blocks, four launches
+    Parallel,
 }
 
 fn codebook_code(cb: gb_exl3::Codebook) -> i32 {
@@ -140,6 +158,7 @@ impl Experts {
     }
 
     /// `z`: `[rows][latent]` of `z_dtype`; `pick`: i32 `[rows][topk]`; `y`: fp32 `[rows * topk][latent]`. Asynchronous on `st`.
+    /// More than [`PARALLEL_PLAN_ROWS`] rows plan with the parallel planner; the bits are those of [`Experts::run_single_plan`].
     #[allow(clippy::too_many_arguments)]
     pub fn run(
         &self,
@@ -150,6 +169,38 @@ impl Experts {
         y: &mut DevBuf,
         s: &mut Scratch,
         st: &Stream,
+    ) -> Result<(), CudaError> {
+        let plan = if rows > PARALLEL_PLAN_ROWS { Plan::Parallel } else { Plan::Single };
+        self.launch(z, z_dtype, pick, rows, y, s, st, plan)
+    }
+
+    /// [`Experts::run`] with the single-block plan at every row count (the launches a call of at most [`PARALLEL_PLAN_ROWS`] rows makes),
+    /// for the tests and the benches.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_single_plan(
+        &self,
+        z: &DevBuf,
+        z_dtype: Dtype,
+        pick: &DevBuf,
+        rows: usize,
+        y: &mut DevBuf,
+        s: &mut Scratch,
+        st: &Stream,
+    ) -> Result<(), CudaError> {
+        self.launch(z, z_dtype, pick, rows, y, s, st, Plan::Single)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch(
+        &self,
+        z: &DevBuf,
+        z_dtype: Dtype,
+        pick: &DevBuf,
+        rows: usize,
+        y: &mut DevBuf,
+        s: &mut Scratch,
+        st: &Stream,
+        plan: Plan,
     ) -> Result<(), CudaError> {
         let p = rows * self.topk;
         if rows == 0
@@ -164,17 +215,34 @@ impl Experts {
         let (e, topk, cap) = (self.experts as i32, self.topk as i32, s.cap as i32);
         let (k, n) = (self.latent as i32, self.hidden as i32);
         unsafe {
-            CudaError::check(pf::gb_moe_pf_plan(
-                pick.ptr(),
-                s.spair.ptr(),
-                s.items.ptr(),
-                s.nitems.ptr(),
-                rows as i32,
-                topk,
-                e,
-                cap,
-                st.raw(),
-            ))?;
+            match plan {
+                Plan::Single => CudaError::check(pf::gb_moe_pf_plan(
+                    pick.ptr(),
+                    s.spair.ptr(),
+                    s.items.ptr(),
+                    s.nitems.ptr(),
+                    rows as i32,
+                    topk,
+                    e,
+                    cap,
+                    st.raw(),
+                ))?,
+                Plan::Parallel => CudaError::check(pf::gb_moe_pf_plan_parallel(
+                    pick.ptr(),
+                    s.spair.ptr(),
+                    s.items.ptr(),
+                    s.nitems.ptr(),
+                    s.hist.ptr(),
+                    s.toff.ptr(),
+                    s.cnt.ptr(),
+                    s.cls.ptr(),
+                    rows as i32,
+                    topk,
+                    e,
+                    cap,
+                    st.raw(),
+                ))?,
+            }
             // one matrix: the rotation's two slots are given the same scale and the same output
             CudaError::check(pf::gb_moe_pf_rot_in(
                 z.ptr(),
@@ -329,6 +397,12 @@ pub struct Scratch {
     nitems: DevBuf,
     xs: DevBuf,
     xd: DevBuf,
+    /// the parallel planner's workspaces: block histograms `[ceil(pairs / PLAN_CHUNK) * experts]`, tile offsets, pair counts and
+    /// class offsets `[experts]`, `[experts]`, `[3 * experts]`
+    hist: DevBuf,
+    toff: DevBuf,
+    cnt: DevBuf,
+    cls: DevBuf,
 }
 
 impl Scratch {
@@ -336,7 +410,12 @@ impl Scratch {
     pub fn bytes_for(experts: usize, topk: usize, latent: usize, hidden: usize, max_rows: usize) -> usize {
         let p = max_rows * topk;
         let s = padded_rows(p, experts);
-        s * 4 + 3 * item_cap(p, experts) * 16 + 16 + s * latent * 2 + s * hidden * 2
+        s * 4 + 3 * item_cap(p, experts) * 16 + 16 + s * latent * 2 + s * hidden * 2 + Self::plan_bytes(experts, p)
+    }
+
+    /// The parallel planner's workspaces for `p` pairs.
+    fn plan_bytes(experts: usize, p: usize) -> usize {
+        (p.div_ceil(PLAN_CHUNK) * experts + 5 * experts) * 4
     }
 
     pub fn new(x: &Experts, max_rows: usize) -> Result<Self, CudaError> {
@@ -354,6 +433,10 @@ impl Scratch {
             nitems: DevBuf::zeroed(16)?,
             xs: DevBuf::zeroed(s * x.latent * 2)?,
             xd: DevBuf::zeroed(s * x.hidden * 2)?,
+            hist: DevBuf::zeroed(p.div_ceil(PLAN_CHUNK) * x.experts * 4)?,
+            toff: DevBuf::zeroed(x.experts * 4)?,
+            cnt: DevBuf::zeroed(x.experts * 4)?,
+            cls: DevBuf::zeroed(3 * x.experts * 4)?,
         })
     }
 

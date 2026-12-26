@@ -1,0 +1,109 @@
+{
+ "schema": "rexl3.model-lock.v1",
+ "packs": {
+  "target": {
+   "repo": "vcruz305/DSV4.1-Flash-1214-DEFUSED-SAGE-REXL3-1.55bpw",
+   "revision": "b821e5adfb46fbc26477c213deae54d89f50c221",
+   "fingerprint": "sha256:4d93b2794cae39f8e04f2a22cfe1ce1785388564ade300d0cf4fe5ee43c7a79d",
+   "license": "see the upstream model card and LICENSE in the pack",
+   "files": {
+    "chat_template.jinja": {
+     "sha256": "fdcec095c496ddd4f7bf5272d906814a2f59c781a9a5075feefa6eae337b9910",
+     "bytes": 17077
+    },
+    "config.json": {
+     "sha256": "01cc765883a9cf8abad04434eb15a14d3cee01301acb0bd777a2a9d1b7011edb",
+     "bytes": 3169
+    },
+    "engram_token_map.u32": {
+     "sha256": "c60a86322ec17b4142bfef3c57a8d81fb428550cdf487f88a4320cb59fe46481",
+     "bytes": 517120
+    },
+    "generation_config.json": {
+     "sha256": "63708eb2508cb94999c79cc8f96b4f23168623d123881bf46bc67cd0f2b97802",
+     "bytes": 190
+    },
+    "model-00001-of-00017.safetensors": {
+     "sha256": "536fb014c448554ce5ce80736e0eb4418fd6cbad440c9ac081eafb90b0ec6eb5",
+     "bytes": 8494759500
+    },
+    "model-00002-of-00017.safetensors": {
+     "sha256": "aef210f7a2b63a3cdc4946652c6767dfc27bcea83d945d8c83e416d4c5be4d51",
+     "bytes": 8500085640
+    },
+    "model-00003-of-00017.safetensors": {
+     "sha256": "36fd9b023fa43b4d368026def6ee8612188c477cc784f31179759c2dcc2dc4ea",
+     "bytes": 8495730572
+    },
+    "model-00004-of-00017.safetensors": {
+     "sha256": "793ad9ac9bb8f687e861dc4704be8157235cfe7e5aa21a9103094991a6c1550f",
+     "bytes": 8498306544
+    },
+    "model-00005-of-00017.safetensors": {
+     "sha256": "8d5d5498eb8e07c95730c6d0bfffd71ee4d203ceb89c3a3913265120c868cd04",
+     "bytes": 8499835824
+    },
+    "model-00006-of-00017.safetensors": {
+     "sha256": "8b2c481e8576d907a82aea8ea17c482c29fd0ad434b2fb1239d0abc6d68b8f3f",
+     "bytes": 8500972264
+    },
+    "model-00007-of-00017.safetensors": {
+     "sha256": "4f3fe2641672e33855dc2907406f020a61fa76ee5a4b5293b8340728ec702008",
+     "bytes": 8500520652
+    },
+    "model-00008-of-00017.safetensors": {
+     "sha256": "0c780a009a86effe50efdfaf5c27676ee3fceeae7ec08166b8d05d4591532b28",
+     "bytes": 8498910884
+    },
+    "model-00009-of-00017.safetensors": {
+     "sha256": "352806c6d18dd7fd0c341336dfa96725072b3b0115fcc3ca02632ab4806ab4ca",
+     "bytes": 8500582144
+    },
+    "model-00010-of-00017.safetensors": {
+     "sha256": "01fa71acc6df2aca014a4fa8dca73a8e7a445db7c1ec3b40d6569ecd4278324b",
+     "bytes": 8496298744
+    },
+    "model-00011-of-00017.safetensors": {
+     "sha256": "53ca622e9df723c95b6fad3157d8b0ba26210acb37284f8f12ef7b9d859ccda9",
+     "bytes": 8500989376
+    },
+    "model-00012-of-00017.safetensors": {
+     "sha256": "255c297cf21a569257a0ef7324e5c43ab8cfd1ec85671764f18b1fe944e47371",
+     "bytes": 8499273988
+    },
+    "model-00013-of-00017.safetensors": {
+     "sha256": "d723349f2fb0abb4b00d1d19da7df517533876f7eb589a8fb5860300a4ef6b83",
+     "bytes": 8494573788
+    },
+    "model-00014-of-00017.safetensors": {
+     "sha256": "fcd9685fb9c3992e532fac6bff03473381705220d2335ff22e3abb66f573734a",
+     "bytes": 3419388788
+    },
+    "model-00015-of-00017.safetensors": {
+     "sha256": "42f5b1418c283e439ec0bc053794d4fb5b5a7bd8afcead652035e7ef7c863211",
+     "bytes": 3279056136
+    },
+    "model-00016-of-00017.safetensors": {
+     "sha256": "d2f2b00b1913d0c508acee1c04051c648ce9dcf4e0328702fc5f0ed4d14dc7bf",
+     "bytes": 101535150936
+    },
+    "model-00017-of-00017.safetensors": {
+     "sha256": "56f2a0e34e77d02ced3a9a25569283b1836dd0480faeb5c26811d9fdb70e9ead",
+     "bytes": 101537926640
+    },
+    "model.safetensors.index.json": {
+     "sha256": "05ca48bd16aa75c3c1924e83fce62c5216713072e1a85b45b5e59c653842ec0e",
+     "bytes": 14618660
+    },
+    "tokenizer.json": {
+     "sha256": "c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b",
+     "bytes": 6367257
+    },
+    "tokenizer_config.json": {
+     "sha256": "6ac8c8dc065ed118161d02dd532749ae3f52c243deac27872134fae2f50d8547",
+     "bytes": 801
+    }
+   }
+  }
+ }
+}

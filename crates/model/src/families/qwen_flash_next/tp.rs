@@ -332,11 +332,18 @@ fn handle_of(snap: u32, pages: Vec<u32>) -> PrefixHandle {
 pub struct FnRt<R: FlashNextRuntime> {
     inner: R,
     arena: Option<SnapshotArena>,
+    /// A follower whose load registered a background warm of the n-gram table, until its first call starts the read.
+    warm_due: bool,
 }
 
 impl<R: FlashNextRuntime> FnRt<R> {
     pub fn new(inner: R) -> FnRt<R> {
-        FnRt { inner, arena: None }
+        FnRt { inner, arena: None, warm_due: false }
+    }
+    /// A follower that starts the registered background warm (`ngram::start_deferred_warm`) after its first call, when `due`.
+    pub fn with_deferred_warm(mut self, due: bool) -> FnRt<R> {
+        self.warm_due = due;
+        self
     }
     pub fn model(&self) -> &R {
         &self.inner
@@ -382,7 +389,7 @@ impl<R: FlashNextRuntime> lockstep::LockstepRuntime for FnRt<R> {
     }
 
     fn apply_call(&mut self, _seq: u64, call: FnCall) -> Result<CallReply, ModelError> {
-        match call {
+        let reply = match call {
             FnCall::Prefill { batch, tiled, want } => {
                 let path = if tiled { PrefillPath::Tiled } else { PrefillPath::Gemv };
                 let c = self.inner.prefill_chunk(&batch, path, want.map(|w| w as usize))?;
@@ -403,21 +410,21 @@ impl<R: FlashNextRuntime> lockstep::LockstepRuntime for FnRt<R> {
                     cuts: &cuts,
                     chunk: chunk as usize,
                 };
-                let FnRt { inner, arena } = self;
+                let FnRt { inner, arena, .. } = self;
                 let arena = arena.as_mut().ok_or_else(|| ModelError::Request("this rank has no snapshot arena".into()))?;
                 let r = inner.cached_slice(arena, req)?;
                 Ok(CallReply::digest(slice_digest(&r)))
             }
             FnCall::Restore { slot, snap, pages, len } => {
                 let handle = handle_of(snap, pages);
-                let FnRt { inner, arena } = self;
+                let FnRt { inner, arena, .. } = self;
                 let arena = arena.as_ref().ok_or_else(|| ModelError::Request("this rank has no snapshot arena".into()))?;
                 inner.restore_snapshot(arena, slot as usize, &handle, len as usize)?;
                 Ok(CallReply::NONE)
             }
             FnCall::Release { snap, pages } => {
                 let handle = handle_of(snap, pages);
-                let FnRt { inner, arena } = self;
+                let FnRt { inner, arena, .. } = self;
                 let arena = arena.as_mut().ok_or_else(|| ModelError::Request("this rank has no snapshot arena".into()))?;
                 inner.release_snapshot(arena, handle)?;
                 Ok(CallReply::NONE)
@@ -437,7 +444,13 @@ impl<R: FlashNextRuntime> lockstep::LockstepRuntime for FnRt<R> {
                 let _ = self.arena()?;
                 Ok(CallReply::digest(bytes))
             }
+        };
+        // a follower's boot allocations end with its first call (the snapshot arena, when the group has one): the background warm of
+        // the n-gram table that its load registered starts here, once
+        if std::mem::take(&mut self.warm_due) {
+            super::ngram::start_deferred_warm();
         }
+        reply
     }
 }
 

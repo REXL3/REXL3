@@ -309,31 +309,44 @@ __device__ void find_bin(const uint32_t* __restrict__ h, uint32_t need, uint32_t
 
 // ---- scores for many rows (prefill chunks, verify windows): the same instruction sequence as nck_score_kernel (four chained FP8
 // mma.sync m16n8k32 k-steps a key and head from 0, then nck_score), so a key's score is bit-identical whichever kernel computed it
-// (the dispatch is by row count only). A block owns 128 keys (half a page) and MR = 8 rows: the 32 (row, head) pairs are two
-// 16-row A tiles (row 4m + i / 4, head i % 4 at A row i of tile m), the 128 keys sixteen 8-key B tiles (two a warp), and the dots
-// go through shared memory to the head combine. Keys only: level-1 counts are a pass of their own (nck_hist_kernel<1>).
-constexpr int MR = 8;         // rows a block (not part of the arithmetic)
-constexpr int MR_KEYS = 128;  // keys a block
-constexpr int MR_KPAD = MR_KEYS + 8;  // a tile row's stride in words: the B-fragment loads hit 32 different banks
-constexpr int MR_MIN_ROWS = 16;
+// (the dispatch is by row count only). A block owns MR = 8 rows and a chunk of `halves` 128-key halves of pages (at most one
+// 4,096-key selection tile; fewer at shallow depth, so that the grid fills the GPU), which it walks in order: the 32 (row, head) pairs are two 16-row A tiles (row 4m + i / 4, head i % 4 at A row i of tile m), a half's 128 keys
+// sixteen 8-key B tiles (two a warp). The next half's key codes are read into registers while the current one is scored. The four
+// head dots of a (row, key) sit in four lanes of the mma's C fragment; three shuffles give each lane the four of one (row, key), so
+// the head combine and the key write need no shared-memory round trip. The level-1 counts (bits 31..21 of every scored key, what
+// nck_hist_kernel<1> counts) are kept per row in shared memory over the chunk and added to the row's global histogram once. The
+// row groups of a chunk are neighbouring blocks (blockIdx.x), so the chunk's key codes are read from DRAM about once and served
+// to the other row groups from the L2.
+// v[i] for a lane-dependent i, by selects (no local-memory array)
+__device__ __forceinline__ float pick4(const float (&v)[4], int i) { return i == 0 ? v[0] : i == 1 ? v[1] : i == 2 ? v[2] : v[3]; }
 
-__global__ __launch_bounds__(256, 2) void nck_score_mr_kernel(const uint8_t* __restrict__ q8, const float* __restrict__ wq,
+constexpr int MR = 8;         // rows a block (not part of the arithmetic)
+constexpr int MR_KEYS = 128;  // keys a half
+constexpr int MR_KPAD = MR_KEYS + 8;  // a tile row's stride in words: the B-fragment loads hit 32 different banks
+constexpr int MR_HALVES = TILE / MR_KEYS;  // the most halves a block walks (one selection tile: 16-bit counts suffice)
+constexpr int MR_MIN_ROWS = 16;
+// dynamic shared memory: [MR][4 * 128] query codes | [32][MR_KPAD] key codes | [MR][HB1 / 2] level-1 counts, two 16-bit counts a word
+// (at most 4,096 keys a row a tile) | [128] key scales | [MR][4] head weights | [MR] slots | [MR] positions
+constexpr int MR_SMEM = MR * NCK_IH * NCK_ID + (NCK_ID / 4) * MR_KPAD * 4 + MR * (HB1 / 2) * 4 + MR_KEYS * 4 + MR * NCK_IH * 4 + 2 * MR * 4;
+
+__global__ __launch_bounds__(256, 1) void nck_score_mr_kernel(const uint8_t* __restrict__ q8, const float* __restrict__ wq,
                                                            const uint8_t* __restrict__ pages, const int* __restrict__ block_table,
                                                            int max_blocks, const int* __restrict__ row_slot,
                                                            const int* __restrict__ row_pos, int rows, uint32_t* __restrict__ keys,
-                                                           int s_stride) {
-    __shared__ __align__(16) uint8_t qraw[MR][NCK_IH * NCK_ID];    // 4 KB: the rows' e4m3 query codes (zero past the last row)
-    __shared__ __align__(16) uint32_t kt[NCK_ID / 4][MR_KPAD];     // 17 KB: 4 codes (dims 4c..4c+3) of key k at [c][k]
-    __shared__ float dots[MR][NCK_IH][MR_KEYS];                    // 16 KB: the head dots of the current slot
-    __shared__ float kscale[MR_KEYS];
-    __shared__ float ws[MR][NCK_IH];
-    __shared__ int rslot[MR], rpos[MR];
-    const int t = threadIdx.x, half = blockIdx.x, r0 = blockIdx.y * MR;
-    const int page = half >> 1, k0 = (half & 1) * MR_KEYS;  // keys page * 256 + k0 ..
-    const int j0 = page * NCK_PAGE + k0;
+                                                           int s_stride, uint32_t* __restrict__ hist1, int chunk_halves) {
+    extern __shared__ __align__(16) uint8_t sm[];
+    auto qraw = reinterpret_cast<uint8_t(*)[NCK_IH * NCK_ID]>(sm);
+    auto kt = reinterpret_cast<uint32_t(*)[MR_KPAD]>(sm + MR * NCK_IH * NCK_ID);
+    auto hist = reinterpret_cast<uint32_t(*)[HB1 / 2]>(sm + MR * NCK_IH * NCK_ID + (NCK_ID / 4) * MR_KPAD * 4);
+    float* kscale = reinterpret_cast<float*>(sm + MR * NCK_IH * NCK_ID + (NCK_ID / 4) * MR_KPAD * 4 + MR * (HB1 / 2) * 4);
+    auto ws = reinterpret_cast<float(*)[NCK_IH]>(kscale + MR_KEYS);
+    int* rslot = reinterpret_cast<int*>(ws + MR);
+    int* rpos = rslot + MR;
+    const int t = threadIdx.x, r0 = blockIdx.x * MR;
+    const int jt = blockIdx.y * chunk_halves * MR_KEYS;  // the chunk's first key
     const int nr = min(MR, rows - r0);
     if (t < MR) {
-        const bool live = t < nr && nck_row_sparse(row_pos[r0 + t]) && j0 <= row_pos[r0 + t];
+        const bool live = t < nr && nck_row_sparse(row_pos[r0 + t]) && jt <= row_pos[r0 + t];
         rslot[t] = live ? row_slot[r0 + t] : -1;
         rpos[t] = live ? row_pos[r0 + t] : -1;
     }
@@ -343,10 +356,10 @@ __global__ __launch_bounds__(256, 2) void nck_score_mr_kernel(const uint8_t* __r
             rr < nr ? reinterpret_cast<const uint32_t*>(q8 + (size_t)(r0 + rr) * NCK_IH * NCK_ID)[rem] : 0u;
     }
     if (t < MR * NCK_IH) ws[t / NCK_IH][t % NCK_IH] = (t / NCK_IH) < nr ? wq[(size_t)(r0 + t / NCK_IH) * NCK_IH + t % NCK_IH] : 0.0f;
+    for (int i = t; i < MR * (HB1 / 2); i += 256) hist[i / (HB1 / 2)][i % (HB1 / 2)] = 0u;
     __syncthreads();
     const int warp = t >> 5, lane = t & 31, g = lane >> 2, tq = lane & 3;
-    // A fragments, fixed for the block: [tile m][k-step][a0..a3]; A row g is (row 4m + g / 4, head g % 4), row g + 8 is
-    // (row 4m + 2 + g / 4, head g % 4)
+    const int head = g & 3;  // this lane's head in the C fragment; the (row, key) it combines is its `head`-th of four
     uint32_t af[2][4][4];
 #pragma unroll
     for (int m = 0; m < 2; ++m)
@@ -359,6 +372,12 @@ __global__ __launch_bounds__(256, 2) void nck_score_mr_kernel(const uint8_t* __r
             af[m][sp][2] = *reinterpret_cast<const uint32_t*>(lo + 16);
             af[m][sp][3] = *reinterpret_cast<const uint32_t*>(hi + 16);
         }
+    // the half h of the tile: keys jt + h * 128 .., page (jt + h * 128) / 256 at offset k0
+    auto half_page = [&](int slot, int h, int& k0) -> const uint8_t* {
+        const int j0 = jt + h * MR_KEYS;
+        k0 = j0 % NCK_PAGE;
+        return pages + (size_t)block_table[(size_t)slot * max_blocks + j0 / NCK_PAGE] * NCK_IK_PAGE_BYTES;
+    };
     uint32_t done = 0;  // rows handled (bit rr), uniform over the block
     for (;;) {
         // the next slot to serve: the first live row not done (rows of other slots are computed and not written)
@@ -369,51 +388,89 @@ __global__ __launch_bounds__(256, 2) void nck_score_mr_kernel(const uint8_t* __r
                 break;
             }
         if (cur < 0) break;
-        const uint8_t* pg = pages + (size_t)block_table[(size_t)cur * max_blocks + page] * NCK_IK_PAGE_BYTES;
-        __syncthreads();  // the previous slot's tile and dots are no longer read
+        int cur_last = -1;  // the slot's highest live position: its pages past it are not in the table
+        for (int rr = 0; rr < MR; ++rr)
+            if (rslot[rr] == cur) cur_last = max(cur_last, rpos[rr]);
+        const int halves = min(chunk_halves, (cur_last - jt) / MR_KEYS + 1);
+        uint4 nx[4];
+        float nks = 0.0f;
+        {
+            int k0;
+            const uint8_t* pg = half_page(cur, 0, k0);
 #pragma unroll
-        for (int it = 0; it < 4; ++it) {  // 1,024 16-byte pieces: key L & 127, piece L >> 7
-            const int L = it * 256 + t, kk = L & (MR_KEYS - 1), gp = L >> 7;
-            const uint4 v = __ldg(reinterpret_cast<const uint4*>(pg + (size_t)(k0 + kk) * NCK_ID) + gp);
-            kt[4 * gp][kk] = v.x;
-            kt[4 * gp + 1][kk] = v.y;
-            kt[4 * gp + 2][kk] = v.z;
-            kt[4 * gp + 3][kk] = v.w;
-        }
-        if (t < MR_KEYS) kscale[t] = reinterpret_cast<const float*>(pg + NCK_PAGE * NCK_ID)[k0 + t];
-        __syncthreads();
-#pragma unroll
-        for (int n2 = 0; n2 < 2; ++n2) {
-            const int nb = (warp * 2 + n2) * 8;  // the B tile's first key
-            uint32_t bf[4][2];
-#pragma unroll
-            for (int sp = 0; sp < 4; ++sp) {
-                bf[sp][0] = kt[sp * 8 + tq][nb + g];
-                bf[sp][1] = kt[sp * 8 + 4 + tq][nb + g];
+            for (int it = 0; it < 4; ++it) {  // 1,024 16-byte pieces: key L & 127, piece L >> 7
+                const int L = it * 256 + t;
+                nx[it] = __ldg(reinterpret_cast<const uint4*>(pg + (size_t)(k0 + (L & (MR_KEYS - 1))) * NCK_ID) + (L >> 7));
             }
-#pragma unroll
-            for (int m = 0; m < 2; ++m) {
-                float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-#pragma unroll
-                for (int sp = 0; sp < 4; ++sp)
-                    nck_mma_e4m3(c, af[m][sp][0], af[m][sp][1], af[m][sp][2], af[m][sp][3], bf[sp][0], bf[sp][1]);
-                const int rlo = 4 * m + (g >> 2), h = g & 3, kc = nb + tq * 2;
-                dots[rlo][h][kc] = c[0];
-                dots[rlo][h][kc + 1] = c[1];
-                dots[rlo + 2][h][kc] = c[2];
-                dots[rlo + 2][h][kc + 1] = c[3];
-            }
+            if (t < MR_KEYS) nks = reinterpret_cast<const float*>(pg + NCK_PAGE * NCK_ID)[k0 + t];
         }
-        __syncthreads();
-        for (int i = t; i < MR * MR_KEYS; i += 256) {
-            const int rr = i / MR_KEYS, kk = i % MR_KEYS, j = j0 + kk;
-            if (rslot[rr] != cur || (done >> rr & 1) || j > rpos[rr]) continue;
-            const float d[NCK_IH] = {dots[rr][0][kk], dots[rr][1][kk], dots[rr][2][kk], dots[rr][3][kk]};
-            const float w4[NCK_IH] = {ws[rr][0], ws[rr][1], ws[rr][2], ws[rr][3]};
-            keys[(size_t)(r0 + rr) * s_stride + j] = nck_order_key(nck_score(d, w4, kscale[kk]));
+        for (int h = 0; h < halves; ++h) {
+            __syncthreads();  // the previous half's codes are no longer read
+#pragma unroll
+            for (int it = 0; it < 4; ++it) {
+                const int L = it * 256 + t, kk = L & (MR_KEYS - 1), gp = L >> 7;
+                kt[4 * gp][kk] = nx[it].x;
+                kt[4 * gp + 1][kk] = nx[it].y;
+                kt[4 * gp + 2][kk] = nx[it].z;
+                kt[4 * gp + 3][kk] = nx[it].w;
+            }
+            if (t < MR_KEYS) kscale[t] = nks;
+            __syncthreads();
+            if (h + 1 < halves) {  // the next half, in flight while this one is scored
+                int k0;
+                const uint8_t* pg = half_page(cur, h + 1, k0);
+#pragma unroll
+                for (int it = 0; it < 4; ++it) {
+                    const int L = it * 256 + t;
+                    nx[it] = __ldg(reinterpret_cast<const uint4*>(pg + (size_t)(k0 + (L & (MR_KEYS - 1))) * NCK_ID) + (L >> 7));
+                }
+                if (t < MR_KEYS) nks = reinterpret_cast<const float*>(pg + NCK_PAGE * NCK_ID)[k0 + t];
+            }
+            const int j0 = jt + h * MR_KEYS;
+#pragma unroll
+            for (int n2 = 0; n2 < 2; ++n2) {
+                const int nb = (warp * 2 + n2) * 8;  // the B tile's first key
+                uint32_t bf[4][2];
+#pragma unroll
+                for (int sp = 0; sp < 4; ++sp) {
+                    bf[sp][0] = kt[sp * 8 + tq][nb + g];
+                    bf[sp][1] = kt[sp * 8 + 4 + tq][nb + g];
+                }
+#pragma unroll
+                for (int m = 0; m < 2; ++m) {
+                    float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+                    for (int sp = 0; sp < 4; ++sp)
+                        nck_mma_e4m3(c, af[m][sp][0], af[m][sp][1], af[m][sp][2], af[m][sp][3], bf[sp][0], bf[sp][1]);
+                    // The lanes 16a + 4hh + tq (hh = 0..3) hold the four heads' C entries c[q] of the same keys and rows: q = 2 * upper
+                    // + column (A row g or g + 8, key column tq * 2 or tq * 2 + 1). The lane of head `head` combines entry q = head:
+                    // in round s every lane sends its c[head ^ s] to the lane of head head ^ s (xor 4s), which so receives its own
+                    // entry from head head ^ s.
+                    float got[NCK_IH];
+#pragma unroll
+                    for (int s = 0; s < NCK_IH; ++s) {
+                        const float v = pick4(c, head ^ s);
+                        got[s] = s ? __shfl_xor_sync(0xffffffffu, v, 4 * s) : v;
+                    }
+                    const float d[NCK_IH] = {pick4(got, head), pick4(got, head ^ 1), pick4(got, head ^ 2), pick4(got, head ^ 3)};
+                    const int rr = 4 * m + 2 * (head >> 1) + (g >> 2), kc = nb + tq * 2 + (head & 1), j = j0 + kc;
+                    if (rslot[rr] == cur && !(done >> rr & 1) && j <= rpos[rr]) {
+                        const float w4[NCK_IH] = {ws[rr][0], ws[rr][1], ws[rr][2], ws[rr][3]};
+                        const uint32_t key = nck_order_key(nck_score(d, w4, kscale[kc]));
+                        keys[(size_t)(r0 + rr) * s_stride + j] = key;
+                        atomicAdd(&hist[rr][key >> 22], 1u << ((key >> 17) & 16u));
+                    }
+                }
+            }
         }
         for (int rr = 0; rr < MR; ++rr)
             if (rslot[rr] == cur) done |= 1u << rr;
+    }
+    __syncthreads();
+    for (int i = t; i < MR * HB1; i += 256) {
+        const int rr = i / HB1, b = i % HB1;
+        const uint32_t n = (hist[rr][b >> 1] >> ((b & 1) * 16)) & 0xffffu;
+        if (n) atomicAdd(hist1 + (size_t)(r0 + rr) * HB1 + b, n);
     }
 }
 
@@ -456,7 +513,7 @@ __global__ __launch_bounds__(ST) void nck_hist_kernel(const uint32_t* __restrict
     if (tile * TILE >= n) return;
     const uint32_t* h1 = hist1 + (size_t)r * HB1;
     const uint32_t* h2 = hist2 + (size_t)r * HB2;
-    // level 1 counts every key by bits 31..21 (the many-row scan writes keys only); levels 2 and 3 count the keys under the prefix
+    // levels 2 and 3 count the keys under the prefix (both score kernels count level 1 themselves; LEVEL 1 is not launched)
     Thresh th{0u, 0u};
     if (LEVEL > 1) th = resolve(h1, h2, nullptr, LEVEL - 1, red);
     constexpr int NB = LEVEL == 1 ? HB1 : LEVEL == 2 ? HB2 : HB3;
@@ -779,9 +836,15 @@ GB_EXPORT int gb_nck_index(const void* q8, const float* wq, const void* pages, c
     if (e != cudaSuccess) return (int)e;
     if (n_max > NCK_TOPK) {
         if (rows >= MR_MIN_ROWS) {  // same bits as the one-row path; only the speed differs
-            nck_score_mr_kernel<<<dim3(2 * pages_n, (rows + MR - 1) / MR), 256, 0, st>>>(
-                (const uint8_t*)q8, wq, (const uint8_t*)pages, block_table, max_blocks, row_slot, row_pos, rows, keys, s_stride);
-            nck_hist_kernel<1><<<dim3(tiles_n, rows), ST, 0, st>>>(keys, s_stride, row_pos, h1, h2, h3, fb);
+            e = cudaFuncSetAttribute(nck_score_mr_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, MR_SMEM);
+            if (e != cudaSuccess) return (int)e;
+            // halves a block: a whole tile, halved while the grid would hold fewer than 4 blocks an SM's worth of 48 SMs (not part
+            // of the arithmetic: a key's bits and a row's counts do not depend on the chunking)
+            const int groups = (rows + MR - 1) / MR, halves_n = (n_max + MR_KEYS - 1) / MR_KEYS;
+            int ch = MR_HALVES;
+            while (ch > 1 && groups * ((halves_n + ch - 1) / ch) < 192) ch >>= 1;
+            nck_score_mr_kernel<<<dim3(groups, (halves_n + ch - 1) / ch), 256, MR_SMEM, st>>>(
+                (const uint8_t*)q8, wq, (const uint8_t*)pages, block_table, max_blocks, row_slot, row_pos, rows, keys, s_stride, h1, ch);
         } else {
             nck_score_kernel<<<dim3(pages_n, (rows + SG - 1) / SG), 256, SCORE_SMEM, st>>>(
                 (const uint8_t*)q8, wq, (const uint8_t*)pages, block_table, max_blocks, row_slot, row_pos, rows, keys, s_stride, h1);

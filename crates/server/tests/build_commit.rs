@@ -34,13 +34,15 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&o.stdout).trim().to_string()
 }
 
-/// A git repository at `dir` with one commit; returns its HEAD, 12 hex digits.
+/// A git repository at `dir` with one commit; returns its full HEAD.
 fn repo(dir: &Path) -> String {
     git(dir, &["init", "-q"]);
     std::fs::write(dir.join("f.txt"), "x\n").unwrap();
     git(dir, &["add", "f.txt"]);
     git(dir, &["commit", "-q", "-m", "c"]);
-    git(dir, &["rev-parse", "--short=12", "HEAD"])
+    let head = git(dir, &["rev-parse", "HEAD"]);
+    assert_eq!(head.len(), 40, "the runtime launcher compares the full commit");
+    head
 }
 
 /// A workspace layout: `root/crates/server`.

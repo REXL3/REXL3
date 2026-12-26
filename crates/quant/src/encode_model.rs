@@ -348,6 +348,8 @@ pub fn plan(
             };
             let n0 = inv.padded.get(&l.key).map(|p| p.rows).unwrap_or(l.outputs);
             let weight = match inv.sources.get(&l.key) {
+                // a tied head: the whole embedding table, a tensor of its own
+                Some(sl) if src.shape(&sl.tensor) == Some(&[n0, l.inputs][..]) => WeightRef::Tensor(sl.tensor.clone()),
                 Some(sl) => {
                     if sl.part.is_some() || !matches!(sl.format.as_str(), "bf16" | "f16" | "f32") {
                         problems.push(format!(
@@ -806,6 +808,26 @@ mod tests {
         std::fs::write(m1.join("capture.json"), info.to_string()).unwrap();
         assert_eq!(capture_folder::modules(&cap).unwrap().len(), 1);
         (model, cap)
+    }
+
+    /// A checkpoint with a tied head: the head's task reads the embedding table, padded like any head.
+    #[test]
+    fn a_tied_head_is_encoded_from_the_embedding_table() {
+        let d = std::env::temp_dir().join(format!("rexl3-encode-tied-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let table: Vec<u8> = vec![0; 200 * 128 * 2];
+        let part = Part { name: "model.embed_tokens.weight".into(), dtype: "BF16", shape: vec![200, 128], bytes: table };
+        write_safetensors(&d.join("model.safetensors"), &[part], None).unwrap();
+        std::fs::write(d.join("config.json"), r#"{"model_type": "toy", "tie_word_embeddings": true}"#).unwrap();
+        let inv = crate::inventory::inventory(&d).unwrap();
+        let alloc = Allocation::uniform(&inv, &parse_widths("head=6").unwrap()).unwrap();
+        let p = plan(&Source::open(&d).unwrap(), &inv, "sha256:inv", &alloc, None, &settings()).unwrap();
+        assert_eq!(p.tasks.len(), 1);
+        let t = &p.tasks[0];
+        assert_eq!((t.key.as_str(), t.k, t.n, t.n0), ("lm_head", 128, 256, 200));
+        assert_eq!(t.weight, WeightRef::Tensor("model.embed_tokens.weight".into()));
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     fn settings() -> Settings {

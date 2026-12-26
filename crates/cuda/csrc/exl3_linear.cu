@@ -78,6 +78,14 @@ __device__ __forceinline__ void store4(void* p, int dtype, size_t i, const float
     }
 }
 
+// The `glue::swiglu` element `bf16(silu(g) * u)` with the exact RN operations that TU's --fmad=false build uses (silu_f
+// is `x / (1 + expf(-x))`, one rounding each; glue.cu's OpSwiglu rounds the product once to bf16).
+__device__ __forceinline__ float swiglu_bf16(float g, float u) {
+    const float sg = __fdiv_rn(g, __fadd_rn(1.0f, expf(-g)));
+    const unsigned short h = __bfloat16_as_ushort(__float2bfloat16_rn(__fmul_rn(sg, u)));
+    return __uint_as_float((uint32_t)h << 16);
+}
+
 // The finished outputs of one row's 128 columns from their fp32 sums (4 a lane): H / sqrt(128), * svh, + bias.
 __device__ __forceinline__ void finish(float (&v)[4], int lane, const half* svh, const half* bias, int col) {
     fwht128(v, lane);
@@ -133,17 +141,25 @@ template <int K2, int J, int SR, int LW>
 __device__ __forceinline__ void step_lane_words_half(const uint32_t (&raw)[SR], int lane, uint32_t (&w)[LW]) {
     constexpr int TW = tile_words<K2>();
     constexpr int W0 = (J * TW) / 32;
-    int word, offset;
-    lane_start<K2>(lane, word, offset);
+    if constexpr (W0 >= SR) {
+        // Dead switch case of a shorter step (j < JN never reaches it): do not index raw past its end.
+        (void)raw;
+        (void)lane;
 #pragma unroll
-    for (int q = 0; q < LW; ++q) {
-        const int idx = J * TW + (word + q) % TW;
-        const uint32_t a = __shfl_sync(0xffffffffu, raw[W0], idx & 31);
-        if constexpr (W0 + 1 < SR) {
-            const uint32_t b = __shfl_sync(0xffffffffu, raw[W0 + 1], idx & 31);
-            w[q] = (idx < (W0 + 1) * 32) ? a : b;
-        } else {
-            w[q] = a;
+        for (int q = 0; q < LW; ++q) w[q] = 0u;
+    } else {
+        int word, offset;
+        lane_start<K2>(lane, word, offset);
+#pragma unroll
+        for (int q = 0; q < LW; ++q) {
+            const int idx = J * TW + (word + q) % TW;
+            const uint32_t a = __shfl_sync(0xffffffffu, raw[W0], idx & 31);
+            if constexpr (W0 + 1 < SR) {
+                const uint32_t b = __shfl_sync(0xffffffffu, raw[W0 + 1], idx & 31);
+                w[q] = (idx < (W0 + 1) * 32) ? a : b;
+            } else {
+                w[q] = a;
+            }
         }
     }
 }
@@ -198,6 +214,65 @@ __global__ void __launch_bounds__(128) rot_in_kernel(const void* __restrict__ x,
 #pragma unroll
     for (int j = 0; j < 4; ++j) v[j] *= HAD_SCALE;
     store4(xh, F16, (size_t)row * K + k, v);
+}
+
+// Three rot_in rotations of ONE input x [M, K] (the Q/K/V projections share the layer's input): each output is
+// rot_in_kernel's exact body (same 128-wide warp block, same arithmetic), so the bits equal three calls of rot_in_kernel
+// with only one read of x and one launch.
+__global__ void __launch_bounds__(128) rot_in_triple_kernel(const void* __restrict__ x, int x_dtype,
+                                                            const half* __restrict__ suh_q, const half* __restrict__ suh_k,
+                                                            const half* __restrict__ suh_v, half* __restrict__ xh_q,
+                                                            half* __restrict__ xh_k, half* __restrict__ xh_v, int K) {
+    const int blk = blockIdx.y * 4 + (threadIdx.x >> 5), row = blockIdx.x, lane = threadIdx.x & 31;
+    if (blk * 128 >= K) return;
+    const int k = blk * 128 + 4 * lane;
+    const size_t at = (size_t)row * K + k;
+    float raw[4], s[4], v[4];
+    load4(x, x_dtype, at, raw);
+    load4(suh_q, F16, k, s);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) v[j] = raw[j] * s[j];
+    fwht128(v, lane);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) v[j] *= HAD_SCALE;
+    store4(xh_q, F16, at, v);
+    load4(suh_k, F16, k, s);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) v[j] = raw[j] * s[j];
+    fwht128(v, lane);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) v[j] *= HAD_SCALE;
+    store4(xh_k, F16, at, v);
+    load4(suh_v, F16, k, s);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) v[j] = raw[j] * s[j];
+    fwht128(v, lane);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) v[j] *= HAD_SCALE;
+    store4(xh_v, F16, at, v);
+}
+
+// rot_in_kernel over the bf16 SwiGLU of two gate/up rows: xh [M, K] fp16 = rot_in(bf16(silu(gate) * up)). The SwiGLU
+// element is glue::swiglu's `OpSwiglu` exactly (swiglu_bf16), the rotation is rot_in_kernel's body, so the result is
+// `glue::swiglu` followed by `gb_exl3_rotate_in` bit for bit, with no `[M, K]` bf16 intermediate in DRAM.
+__global__ void __launch_bounds__(128) rot_in_swiglu_kernel(const void* __restrict__ gate, const void* __restrict__ up,
+                                                            const half* __restrict__ suh, half* __restrict__ xh, int K) {
+    const int blk = blockIdx.y * 4 + (threadIdx.x >> 5), row = blockIdx.x, lane = threadIdx.x & 31;
+    if (blk * 128 >= K) return;
+    const int k = blk * 128 + 4 * lane;
+    const size_t at = (size_t)row * K + k;
+    float g[4], u[4], s[4], v[4];
+    load4(gate, BF16, at, g);
+    load4(up, BF16, at, u);
+    load4(suh, F16, k, s);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) v[j] = swiglu_bf16(g[j], u[j]);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) v[j] *= s[j];
+    fwht128(v, lane);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) v[j] *= HAD_SCALE;
+    store4(xh, F16, at, v);
 }
 
 // The same rotated input in the mma's A-fragment order, for the decode kernel: xf is [ceil(M / 16)][K / 16][32 lanes][4 words],
@@ -725,6 +800,9 @@ __global__ void __launch_bounds__(WK * 32, 1) linear_grouped_kernel(LinGroup g) 
 }
 
 // W_q [K, N] fp16 from the trellis words (tile (kt, nt) at kt * stride_k + (nt / 8) * stride_nb): one warp per tile.
+// The 16 x 16 tile is staged in shared memory (as unpack_e4m3_kernel's is) so its rows leave as coalesced 16-byte
+// stores: all 32 lanes write 16 bytes each, the whole 512-byte tile in one wave instead of 8 scattered 2-byte stores
+// a lane. Same values with the same bits.
 template <int K2, int CB>
 __global__ void __launch_bounds__(32) unpack_kernel(const uint32_t* __restrict__ T, half* __restrict__ W, int N,
                                                     int64_t stride_k, int64_t stride_nb) {
@@ -733,12 +811,17 @@ __global__ void __launch_bounds__(32) unpack_kernel(const uint32_t* __restrict__
     ldg_lane_words<K2>(T + kt * stride_k + (nt >> 3) * stride_nb + (nt & 7) * tile_words<K2>(), lane, w);
     uint32_t b[2][2];
     decode_lane<K2, CB>(w, lane, b[0], b[1]);
+    __shared__ __align__(16) half tile[16][16];
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
         const uint32_t v = b[j >> 2][(j >> 1) & 1];
         const unsigned short h = (j & 1) ? (unsigned short)(v >> 16) : (unsigned short)(v & 0xffffu);
-        W[(size_t)(kt * 16 + value_row(lane, j)) * N + nt * 16 + value_col(lane, j)] = __ushort_as_half(h);
+        tile[value_row(lane, j)][value_col(lane, j)] = __ushort_as_half(h);
     }
+    __syncwarp();
+    const int row = lane >> 1, half_row = lane & 1;   // N is a multiple of 128, so a tile row is two 16-byte stores
+    *reinterpret_cast<uint4*>(W + (size_t)(kt * 16 + row) * N + nt * 16 + half_row * 8) =
+        *reinterpret_cast<const uint4*>(&tile[row][half_row * 8]);
 }
 
 // (K splits, warps a block) for a K x N layer: the shape's alone, so a layer keeps one reduction for every row count.
@@ -808,8 +891,11 @@ static std::atomic<int> g_rot_in_fuse_mode{0};
 
 // Fuse rot_in directly into the compile-time specialized `FUSE = true` one-pass decode `linear_kernel` when each K
 // split covers whole 128-wide Hadamard blocks and duplicating the input FWHT across `N / 128` CTAs is cheaper than a
-// separate `rot_in_kernel` launch (`M <= 2` — serial decode and MTP verify — and `N <= 4096` on auto; wider N or
-// larger M amortize the single `rot_in_kernel` launch instead). Leaves the `FUSE = false` kernel identical in machine code.
+// separate `rot_in_kernel` launch. Auto: `M <= 2` at `N <= 4096` (serial decode and MTP verify; wider N amortizes the
+// single `rot_in_kernel` launch), and narrow matrices `N <= 2048` at `M = 3..16` (cold-DRAM GB10 sweep: at M = 16 the
+// fuse wins on narrow N — N = 512 +15.4%, N = 2048 +1.8%, the DFlash2 k/v and q/o projections — and loses on wide N:
+// N >= 6144 -14%..-17%, so M > 2 with N > 2048 stays unfused and `w1/w3/in_proj/lm_head` keep their occupancy).
+// Leaves the `FUSE = false` kernel identical in machine code.
 inline bool should_fuse_rot_in(int m, int k, int n, int sk, int wk) {
     const int mode = g_rot_in_fuse_mode.load(std::memory_order_relaxed);
     if (mode < 0) return false;
@@ -818,8 +904,9 @@ inline bool should_fuse_rot_in(int m, int k, int n, int sk, int wk) {
     if (ks % 128 != 0) return false;
     const size_t rot_smem = (size_t)m * (size_t)(ks + 8) * sizeof(half);
     if (mode > 0) return rot_smem <= 44 * 1024;
-    if (m > 2 || n > 4096) return false;
-    const size_t cap = (wk == 4) ? (16 * 1024) : (24 * 1024);
+    if (n > 4096) return false;
+    if (m > 2 && n > 2048) return false;
+    const size_t cap = (m <= 2) ? ((wk == 4) ? (16 * 1024) : (24 * 1024)) : (16 * 1024);
     return rot_smem <= cap;
 }
 
@@ -873,6 +960,306 @@ int rotate_out_q_bf16(const __nv_bfloat16* c, const half* svh, const half* bias,
     const dim3 grid((unsigned)((m + kRotRows - 1) / kRotRows), (unsigned)((n / 128 + 7) / 8));
     return launch_k(false, rot_out_q_rope_f16_kernel<__nv_bfloat16>, grid, dim3(256), 0, st, c, svh, bias, q, m, n, sk,
                     rs, wscale, cos_t, sin_t, table_stride, pos0, pos_step, do_rot, row_pos);
+}
+
+// --- fused rot_out + rmsnorm_add_norm epilogue (prefill wave 9) ---------------------------------------------------
+//
+// The decoder layer's post-projection norm was two launches and a [M, N] bf16 plane of DRAM: `rot_out` finished the
+// GEMM sum, stored bf16 to `o_out` / `conv_out` / `mlp_out`, and `lfm3_ops::rmsnorm_add_norm_k` read it back to add
+// the residual and produce the next layer's normed input. The fused kernel keeps the finished values in registers
+// (rounded to bf16 with the same instruction `store4` uses) and runs both norm reductions in the same CTA:
+//
+//   1. per-row rot_out in the warp's 128-column Hadamard blocks, rounded to bf16 (exact bits of the `rot_out` store);
+//   2. stage 2-5 of `rmsnorm_add_norm_k` (lfm3_ops.cu) in that kernel's exact element ownership, reduction order and
+//      arithmetic (the intrinsics below pin each op to its own rounding, matching the --fmad=false build of
+//      lfm3_ops.cu), so the output is bit-identical to `rot_out` storing bf16 followed by `rmsnorm_add_norm`.
+//
+// Fast path (N <= 2048, N % 128 == 0, 16-byte-aligned bf16 buffers): one CTA per row, 256 threads (8 warps). Warp w
+// owns the 128-blocks 2w and 2w+1 (the 256 columns of thread blocks 32w..32w+31 of `rmsnorm_add_norm_k`); after the
+// two rot_out passes each lane holds its 4 values of block 2w and 4 of block 2w+1, and a warp shuffle transpose
+// gives thread t exactly the 8 contiguous columns 8t..8t+7 that `rmsnorm_add_norm_k`'s uint4 path owns, so both
+// reductions reproduce its block_sum order with the values held in registers (no smem beyond the 8 warp sums).
+// Larger N (or an unaligned pointer) falls back to a dynamic-smem kernel: stage 1 writes the row's bf16 values to the
+// same shared buffer and stages 2-5 are `rmsnorm_add_norm_k`'s loops over it, unchanged.
+
+__device__ __forceinline__ float lfm3_bf2f(uint16_t u) { return __uint_as_float((uint32_t)u << 16); }
+__device__ __forceinline__ uint16_t lfm3_f2bf(float f) { return __bfloat16_as_ushort(__float2bfloat16_rn(f)); }
+__device__ __forceinline__ float lfm3_rbf(float f) { return lfm3_bf2f(lfm3_f2bf(f)); }  // round to bf16 precision
+
+// lfm3_ops.cu's load_bf16x8 / store_bf16x8 (same uint4 words, same per-element bf16 rounding).
+__device__ __forceinline__ void lfm3_load_bf16x8(const uint16_t* __restrict__ p, float (&out)[8]) {
+    const uint4 raw = *reinterpret_cast<const uint4*>(p);
+    out[0] = lfm3_bf2f((uint16_t)(raw.x & 0xffffu));
+    out[1] = lfm3_bf2f((uint16_t)(raw.x >> 16));
+    out[2] = lfm3_bf2f((uint16_t)(raw.y & 0xffffu));
+    out[3] = lfm3_bf2f((uint16_t)(raw.y >> 16));
+    out[4] = lfm3_bf2f((uint16_t)(raw.z & 0xffffu));
+    out[5] = lfm3_bf2f((uint16_t)(raw.z >> 16));
+    out[6] = lfm3_bf2f((uint16_t)(raw.w & 0xffffu));
+    out[7] = lfm3_bf2f((uint16_t)(raw.w >> 16));
+}
+
+__device__ __forceinline__ void lfm3_store_bf16x8(uint16_t* __restrict__ p, const float (&v)[8]) {
+    const uint32_t w0 = (uint32_t)lfm3_f2bf(v[0]) | ((uint32_t)lfm3_f2bf(v[1]) << 16);
+    const uint32_t w1 = (uint32_t)lfm3_f2bf(v[2]) | ((uint32_t)lfm3_f2bf(v[3]) << 16);
+    const uint32_t w2 = (uint32_t)lfm3_f2bf(v[4]) | ((uint32_t)lfm3_f2bf(v[5]) << 16);
+    const uint32_t w3 = (uint32_t)lfm3_f2bf(v[6]) | ((uint32_t)lfm3_f2bf(v[7]) << 16);
+    *reinterpret_cast<uint4*>(p) = make_uint4(w0, w1, w2, w3);
+}
+
+// lfm3_ops.cu's block_sum<256>: xor butterfly 16..1, one barrier, warp sums added in warp order 0..7, one barrier.
+__device__ __forceinline__ float lfm3_block_sum256(float v, float* sm) {
+#pragma unroll
+    for (int m = 16; m >= 1; m >>= 1) v = v + __shfl_xor_sync(0xffffffffu, v, m);
+    const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+    if (lane == 0) sm[wid] = v;
+    __syncthreads();
+    float s = sm[0];
+#pragma unroll
+    for (int w = 1; w < 8; ++w) s = s + sm[w];
+    __syncthreads();
+    return s;
+}
+
+// inv = 1 / sqrtf(ss / dim + eps), each op rounded once (the --fmad=false reference).
+__device__ __forceinline__ float lfm3_norm_inv(float ss, int dim, float eps) {
+    return __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(__fdiv_rn(ss, (float)dim), eps)));
+}
+
+// The attention output head gate of `attn_head_gate_k` (lfm3_ops.cu) for one (row, head): fp32 dot of h_in[row] and
+// gate_proj[head] over `hidden` (the same 8-element lane blocks, element order, warp butterfly and fp32 sigmoid), the
+// gate rounded to bf16. Every mul and add is pinned with the RN intrinsics so this TU without --fmad=false matches the
+// --fmad=false reference bit for bit.
+__device__ __forceinline__ float lfm3_gate_head(const uint16_t* __restrict__ h_in, const uint16_t* __restrict__ gate_proj,
+                                                int row, int head, int hidden, int lane) {
+    const uint16_t* hr = h_in + (size_t)row * hidden;
+    const uint16_t* gr = gate_proj + (size_t)head * hidden;
+    float acc = 0.f;
+    if (((hidden & 7) == 0) && ((((uintptr_t)hr) & 15u) == 0) && ((((uintptr_t)gr) & 15u) == 0)) {
+        const int nb = hidden >> 3;
+        for (int b = lane; b < nb; b += 32) {
+            float f[8], gv[8];
+            lfm3_load_bf16x8(hr + 8 * b, f);
+            lfm3_load_bf16x8(gr + 8 * b, gv);
+#pragma unroll
+            for (int k = 0; k < 8; ++k) acc = __fadd_rn(acc, __fmul_rn(f[k], gv[k]));
+        }
+    } else {
+        for (int d = lane; d < hidden; d += 32)
+            acc = __fadd_rn(acc, __fmul_rn(lfm3_bf2f(hr[d]), lfm3_bf2f(gr[d])));
+    }
+#pragma unroll
+    for (int o = 16; o >= 1; o >>= 1) acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, o));
+    const float sig = __fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-acc)));
+    return lfm3_rbf(sig);
+}
+
+// The gated element of `attn_head_gate_k`'s store: bf16(bf16(ao) * g), as a float holding the exact bf16 value.
+__device__ __forceinline__ float lfm3_gated_ao(float a, float g) { return lfm3_rbf(__fmul_rn(a, g)); }
+
+// Fast path: N <= 2048, N % 128 == 0, 16-byte-aligned bf16 buffers (see the section comment).
+template <typename CT>
+__global__ void __launch_bounds__(256) rot_out_rmsnorm_add_norm_fast_kernel(
+    const CT* __restrict__ c, const half* __restrict__ svh, const half* __restrict__ bias,
+    const float* __restrict__ rs, float wscale, uint16_t* __restrict__ resid, const uint16_t* __restrict__ gamma1,
+    const uint16_t* __restrict__ gamma2, uint16_t* __restrict__ normed, int N, float eps) {
+    __shared__ float sm[8];
+    const int row = (int)blockIdx.x, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const size_t base = (size_t)row * N;
+    const int b0 = 2 * w, b1 = 2 * w + 1;
+    const bool has0 = b0 * 128 < N, has1 = b1 * 128 < N;
+    // rot_out pass for the warp's two 128-blocks, each rounded to the bf16 store's bits: lo = block 2w, hi = block 2w+1
+    uint32_t lo0 = 0, lo1 = 0, hi0 = 0, hi1 = 0;
+    if (has0) {
+        const int col = b0 * 128 + 4 * lane;
+        const float4 s = ldcg4<CT>(c, base + col);
+        float v[4] = {s.x, s.y, s.z, s.w};
+        if (rs) finish_scaled(v, lane, svh, bias, col, rs[row] * wscale);
+        else finish(v, lane, svh, bias, col);
+        const __nv_bfloat162 p0 = __floats2bfloat162_rn(v[0], v[1]);
+        const __nv_bfloat162 p1 = __floats2bfloat162_rn(v[2], v[3]);
+        lo0 = *reinterpret_cast<const uint32_t*>(&p0);
+        lo1 = *reinterpret_cast<const uint32_t*>(&p1);
+    }
+    if (has1) {
+        const int col = b1 * 128 + 4 * lane;
+        const float4 s = ldcg4<CT>(c, base + col);
+        float v[4] = {s.x, s.y, s.z, s.w};
+        if (rs) finish_scaled(v, lane, svh, bias, col, rs[row] * wscale);
+        else finish(v, lane, svh, bias, col);
+        const __nv_bfloat162 p0 = __floats2bfloat162_rn(v[0], v[1]);
+        const __nv_bfloat162 p1 = __floats2bfloat162_rn(v[2], v[3]);
+        hi0 = *reinterpret_cast<const uint32_t*>(&p0);
+        hi1 = *reinterpret_cast<const uint32_t*>(&p1);
+    }
+    // Transpose the warp's two 4-element packs per lane into rmsnorm_add_norm_k's 8-contiguous-element ownership:
+    // thread t = 32w + lane gets columns 8t..8t+7, i.e. lanes 2*(lane & 15) and +1 of block 2w (lanes 0..15) or of
+    // block 2w+1 (lanes 16..31). Both packs are shuffled from every source, then the destination's half is picked.
+    const int sel = lane >> 4, s0 = (lane & 15) * 2, s1 = s0 + 1;
+    const uint32_t l00 = __shfl_sync(0xffffffffu, lo0, s0), l01 = __shfl_sync(0xffffffffu, lo1, s0);
+    const uint32_t l10 = __shfl_sync(0xffffffffu, lo0, s1), l11 = __shfl_sync(0xffffffffu, lo1, s1);
+    const uint32_t h00 = __shfl_sync(0xffffffffu, hi0, s0), h01 = __shfl_sync(0xffffffffu, hi1, s0);
+    const uint32_t h10 = __shfl_sync(0xffffffffu, hi0, s1), h11 = __shfl_sync(0xffffffffu, hi1, s1);
+    const uint4 xw = sel ? make_uint4(h00, h01, h10, h11) : make_uint4(l00, l01, l10, l11);
+    float xv[8];
+    xv[0] = lfm3_bf2f((uint16_t)(xw.x & 0xffffu));
+    xv[1] = lfm3_bf2f((uint16_t)(xw.x >> 16));
+    xv[2] = lfm3_bf2f((uint16_t)(xw.y & 0xffffu));
+    xv[3] = lfm3_bf2f((uint16_t)(xw.y >> 16));
+    xv[4] = lfm3_bf2f((uint16_t)(xw.z & 0xffffu));
+    xv[5] = lfm3_bf2f((uint16_t)(xw.z >> 16));
+    xv[6] = lfm3_bf2f((uint16_t)(xw.w & 0xffffu));
+    xv[7] = lfm3_bf2f((uint16_t)(xw.w >> 16));
+    const int t = (int)threadIdx.x;
+    const bool active = t < (N >> 3);
+    float ss = 0.f;
+    if (active) {
+#pragma unroll
+        for (int k = 0; k < 8; ++k) ss = __fadd_rn(ss, __fmul_rn(xv[k], xv[k]));
+    }
+    ss = lfm3_block_sum256(ss, sm);
+    const float inv1 = lfm3_norm_inv(ss, N, eps);
+    float h[8];
+    float ss2 = 0.f;
+    if (active) {
+        float g[8], r[8];
+        lfm3_load_bf16x8(gamma1 + 8 * t, g);
+        lfm3_load_bf16x8(resid + base + 8 * t, r);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const float n = lfm3_rbf(__fmul_rn(__fmul_rn(xv[k], inv1), g[k]));
+            h[k] = lfm3_rbf(__fadd_rn(r[k], n));
+            ss2 = __fadd_rn(ss2, __fmul_rn(h[k], h[k]));
+        }
+        lfm3_store_bf16x8(resid + base + 8 * t, h);
+    }
+    ss2 = lfm3_block_sum256(ss2, sm);
+    const float inv2 = lfm3_norm_inv(ss2, N, eps);
+    if (gamma2 != nullptr && normed != nullptr && active) {
+        float g[8], y[8];
+        lfm3_load_bf16x8(gamma2 + 8 * t, g);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) y[k] = __fmul_rn(__fmul_rn(h[k], inv2), g[k]);
+        lfm3_store_bf16x8(normed + base + 8 * t, y);
+    }
+}
+
+// General path: the same stages, stage 1 into a shared bf16 row buffer and stages 2-5 rmsnorm_add_norm_k's own
+// element ownership and (vec / scalar) arithmetic over it. Dynamic shared memory: N * 2 bytes (u16 xbuf).
+template <typename CT>
+__global__ void __launch_bounds__(256) rot_out_rmsnorm_add_norm_generic_kernel(
+    const CT* __restrict__ c, const half* __restrict__ svh, const half* __restrict__ bias,
+    const float* __restrict__ rs, float wscale, uint16_t* __restrict__ resid, const uint16_t* __restrict__ gamma1,
+    const uint16_t* __restrict__ gamma2, uint16_t* __restrict__ normed, int N, float eps) {
+    extern __shared__ __align__(16) uint16_t xbuf[];
+    __shared__ float sm[8];
+    const int row = (int)blockIdx.x, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const size_t base = (size_t)row * N;
+    for (int blk = w; blk < N / 128; blk += 8) {
+        const int col = blk * 128 + 4 * lane;
+        const float4 s = ldcg4<CT>(c, base + col);
+        float v[4] = {s.x, s.y, s.z, s.w};
+        if (rs) finish_scaled(v, lane, svh, bias, col, rs[row] * wscale);
+        else finish(v, lane, svh, bias, col);
+        const __nv_bfloat162 p0 = __floats2bfloat162_rn(v[0], v[1]);
+        const __nv_bfloat162 p1 = __floats2bfloat162_rn(v[2], v[3]);
+        uint2 u;
+        u.x = *reinterpret_cast<const uint32_t*>(&p0);
+        u.y = *reinterpret_cast<const uint32_t*>(&p1);
+        *reinterpret_cast<uint2*>(xbuf + col) = u;
+    }
+    __syncthreads();
+    const bool with2 = gamma2 != nullptr && normed != nullptr;
+    const bool vec = ((N & 7) == 0) && ((((uintptr_t)gamma1) & 15u) == 0) && ((((uintptr_t)resid) & 15u) == 0) &&
+                     (!with2 || ((((uintptr_t)gamma2) & 15u) == 0 && ((((uintptr_t)normed) & 15u) == 0)));
+    const int nb = N >> 3;
+    float ss = 0.f;
+    if (vec) {
+        for (int b = (int)threadIdx.x; b < nb; b += 256) {
+            float v[8];
+            lfm3_load_bf16x8(xbuf + 8 * b, v);
+#pragma unroll
+            for (int k = 0; k < 8; ++k) ss = __fadd_rn(ss, __fmul_rn(v[k], v[k]));
+        }
+    } else {
+        for (int b = (int)threadIdx.x; 8 * b < N; b += 256) {
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const int i = 8 * b + k;
+                if (i < N) {
+                    const float v = lfm3_bf2f(xbuf[i]);
+                    ss = __fadd_rn(ss, __fmul_rn(v, v));
+                }
+            }
+        }
+    }
+    ss = lfm3_block_sum256(ss, sm);
+    const float inv1 = lfm3_norm_inv(ss, N, eps);
+    float ss2 = 0.f;
+    if (vec) {
+        for (int b = (int)threadIdx.x; b < nb; b += 256) {
+            float v[8], g[8], r[8], h[8];
+            lfm3_load_bf16x8(xbuf + 8 * b, v);
+            lfm3_load_bf16x8(gamma1 + 8 * b, g);
+            lfm3_load_bf16x8(resid + base + 8 * b, r);
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const float n = lfm3_rbf(__fmul_rn(__fmul_rn(v[k], inv1), g[k]));
+                h[k] = lfm3_rbf(__fadd_rn(r[k], n));
+                ss2 = __fadd_rn(ss2, __fmul_rn(h[k], h[k]));
+            }
+            lfm3_store_bf16x8(resid + base + 8 * b, h);
+        }
+    } else {
+        for (int b = (int)threadIdx.x; 8 * b < N; b += 256) {
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const int i = 8 * b + k;
+                if (i < N) {
+                    const float n = lfm3_rbf(__fmul_rn(__fmul_rn(lfm3_bf2f(xbuf[i]), inv1), lfm3_bf2f(gamma1[i])));
+                    const float hv = lfm3_rbf(__fadd_rn(lfm3_bf2f(resid[base + i]), n));
+                    resid[base + i] = lfm3_f2bf(hv);
+                    ss2 = __fadd_rn(ss2, __fmul_rn(hv, hv));
+                }
+            }
+        }
+    }
+    ss2 = lfm3_block_sum256(ss2, sm);
+    const float inv2 = lfm3_norm_inv(ss2, N, eps);
+    if (with2) {
+        if (vec) {
+            for (int b = (int)threadIdx.x; b < nb; b += 256) {
+                float h[8], g[8];
+                lfm3_load_bf16x8(resid + base + 8 * b, h);
+                lfm3_load_bf16x8(gamma2 + 8 * b, g);
+#pragma unroll
+                for (int k = 0; k < 8; ++k) h[k] = __fmul_rn(__fmul_rn(h[k], inv2), g[k]);
+                lfm3_store_bf16x8(normed + base + 8 * b, h);
+            }
+        } else {
+            for (int b = (int)threadIdx.x; 8 * b < N; b += 256) {
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    const int i = 8 * b + k;
+                    if (i < N) normed[base + i] = lfm3_f2bf(__fmul_rn(__fmul_rn(lfm3_bf2f(resid[base + i]), inv2), lfm3_bf2f(gamma2[i])));
+                }
+            }
+        }
+    }
+}
+
+template <typename CT>
+int rotate_out_rmsnorm_add_norm(const CT* c, const half* svh, const half* bias, const float* rs, float wscale,
+                                uint16_t* resid, const uint16_t* gamma1, const uint16_t* gamma2, uint16_t* normed,
+                                int m, int n, float eps, cudaStream_t st) {
+    const bool aligned = ((((uintptr_t)resid) & 15u) == 0) && ((((uintptr_t)gamma1) & 15u) == 0) &&
+                         ((gamma2 == nullptr || normed == nullptr ||
+                           ((((uintptr_t)gamma2) & 15u) == 0 && ((((uintptr_t)normed) & 15u) == 0))));
+    if (n <= 2048 && (n & 127) == 0 && aligned)
+        return launch_k(false, rot_out_rmsnorm_add_norm_fast_kernel<CT>, dim3((unsigned)m), dim3(256), 0, st, c, svh,
+                        bias, rs, wscale, resid, gamma1, gamma2, normed, n, eps);
+    return launch_k(false, rot_out_rmsnorm_add_norm_generic_kernel<CT>, dim3((unsigned)m), dim3(256),
+                    (size_t)n * 2, st, c, svh, bias, rs, wscale, resid, gamma1, gamma2, normed, n, eps);
 }
 
 // 16-row passes that share a tile decode: one per 16 rows up to 4 (a 64 row window decodes each tile once). Past that, groups
@@ -933,10 +1320,25 @@ int launch_linear(const LinArgs& a, cudaStream_t st) {
     if (a.x_raw != nullptr && (nt != 1 || sweeps_of<K2, CB>(1) != 1)) return (int)cudaErrorInvalidValue;
     const dim3 grid((unsigned)(a.N / 128), (unsigned)a.plan.sk);
     const int rh = a.M < 8 ? a.M : 8;
+    // 8-bit MUL1 two-pass decode (K2 = 16, CB = 2, NT = 2): one sweep (H = 1) is 221-222 registers (two blocks an SM),
+    // two sweeps (H = 2) are 154 registers (three blocks an SM). On the GB10 the extra residency wins when it saves a
+    // wave (w1/w3 N=7680 SK=4, 240 CTAs: 87.9 -> 85.2 us; w2 N=2048 SK=8, 128 CTAs: 91.8 -> 85.4 us), and loses
+    // slightly without a wave saved (z 192 CTAs: 70.0 -> 71.7 us; q/kv neutral). Take H = 2 only when the CTA count
+    // fits fewer waves at 144 than at 96 blocks; the column sweeps change no sum order, so the bits are identical.
+    const int ctas = (a.N / 128) * a.plan.sk;
+    const bool h2 = K2 == 16 && CB == 2 && a.plan.wk == 4 && nt == 2 && (ctas + 95) / 96 > (ctas + 143) / 144;
     switch (nt) {
         case 4: launch_linear_nt<K2, CB, 4, sweeps_of<K2, CB>(4)>(a, grid, rh, st); break;
         case 3: launch_linear_nt<K2, CB, 3, sweeps_of<K2, CB>(3)>(a, grid, rh, st); break;
-        case 2: launch_linear_nt<K2, CB, 2, sweeps_of<K2, CB>(2)>(a, grid, rh, st); break;
+        case 2:
+            if (h2) {
+                if constexpr (K2 == 16 && CB == 2) {
+                    launch_linear_nt<K2, CB, 2, 2>(a, grid, rh, st);
+                    break;
+                }
+            }
+            launch_linear_nt<K2, CB, 2, sweeps_of<K2, CB>(2)>(a, grid, rh, st);
+            break;
         default: launch_linear_nt<K2, CB, 1, sweeps_of<K2, CB>(1)>(a, grid, rh, st); break;
     }
     const int rc = GB_CHECK_LAUNCH();
@@ -1071,6 +1473,34 @@ __global__ void __launch_bounds__(128) rot_in_n_kernel(RotInBatch b, int x_dtype
     store4(r.xh, F16, (size_t)row * b.k + k, v);
 }
 
+// rot_in_n_kernel into the decode kernel's fragment order (rot_in_frag_kernel's tile layout): row 0..ceil(m/16)*16-1,
+// the padded rows clamped to the last input row as the single launch does.
+__global__ void __launch_bounds__(128) rot_in_frag_n_kernel(RotInBatch b, int x_dtype, int m) {
+    pdl_wait();
+    const int blk = blockIdx.y * 4 + (threadIdx.x >> 5), row = blockIdx.x, lane = threadIdx.x & 31;
+    if ((int)blockIdx.z >= b.n || blk * 128 >= b.k) return;
+    const RotInDesc r = b.d[blockIdx.z];
+    const int k = blk * 128 + 4 * lane;
+    float v[4], s[4];
+    load4(r.suh, F16, k, s);
+    load4(r.x, x_dtype, (size_t)min(row, m - 1) * b.k + k, v);
+    pdl_trigger();
+#pragma unroll
+    for (int j = 0; j < 4; ++j) v[j] *= s[j];
+    fwht128(v, lane);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) v[j] *= HAD_SCALE;
+    const half2 pair[2] = {__floats2half2_rn(v[0], v[1]), __floats2half2_rn(v[2], v[3])};
+    const int mt = row >> 4, g = row & 7, rh = (row >> 3) & 1, KT = b.k >> 4;
+    uint32_t* xf = reinterpret_cast<uint32_t*>(r.xh);
+#pragma unroll
+    for (int q = 0; q < 2; ++q) {
+        const int col = k + 2 * q, kt = col >> 4, kk = col & 15;
+        xf[(((size_t)mt * KT + kt) * 32 + g * 4 + ((kk & 7) >> 1)) * 4 + 2 * (kk >> 3) + rh] =
+            *reinterpret_cast<const uint32_t*>(&pair[q]);
+    }
+}
+
 __global__ void __launch_bounds__(128) rot_out_n_kernel(RotOutBatch b, int y_dtype) {
     pdl_wait();                                  // c is the predecessor's output; first, early exits included
     const int blk = blockIdx.y * 4 + (threadIdx.x >> 5), row = blockIdx.x, lane = threadIdx.x & 31;
@@ -1109,6 +1539,22 @@ GB_EXPORT int gb_exl3_rotate_in_n(const void* const* x, int x_dtype, const void*
     }
     const dim3 grid((unsigned)m, (unsigned)((k / 128 + 3) / 4), (unsigned)n);
     return launch_k(pdl_exl3(), rot_in_n_kernel, grid, dim3(128), 0, gb_stream(stream), b, x_dtype);
+}
+
+// n independent rot_in of one k in the decode kernel's fragment order (rot_in_frag_kernel's layout, as
+// gb_exl3_linear_ex uses above 16 rows): xh[i] [ceil(m/16)*16, k] fp16; bit for bit n calls of the fragment form.
+GB_EXPORT int gb_exl3_rotate_in_frag_n(const void* const* x, int x_dtype, const void* const* suh, void* const* xh, int n,
+                                       int m, int k, void* stream) {
+    if (n < 1 || n > kMaxBatch || m < 1 || m > 32 || k <= 0 || k % 128 || !dtype_ok(x_dtype)) return (int)cudaErrorInvalidValue;
+    RotInBatch b;
+    b.n = n;
+    b.k = k;
+    for (int i = 0; i < n; ++i) {
+        if (!x[i] || !suh[i] || !xh[i]) return (int)cudaErrorInvalidValue;
+        b.d[i] = RotInDesc{x[i], (const half*)suh[i], (half*)xh[i]};
+    }
+    const dim3 grid((unsigned)(((m + 15) / 16) * 16), (unsigned)((k / 128 + 3) / 4), (unsigned)n);
+    return launch_k(pdl_exl3(), rot_in_frag_n_kernel, grid, dim3(128), 0, gb_stream(stream), b, x_dtype, m);
 }
 
 // n independent finishes in one launch: y[i] [m, n_i] = (the q = 0 .. sk_i - 1 partials c[i][q] [m, n_i] added in order) H /
@@ -1438,6 +1884,108 @@ GB_EXPORT int gb_exl3_linear_ex_pre(const void* trellis, int stride_n, const voi
                           workspace, workspace_bytes, gb_stream(stream), false);
 }
 
+// The decode kernel over an input the caller ALREADY rotated and placed in the layout the kernel reads:
+// 1 <= m <= 16: `xh` is `[m, k]` fp16 row-major (rot_in / rot_in_n's output);
+// 17 <= m <= 32: `xh` is `[32, k]` fp16 in the mma A-fragment order (rot_in_frag / rot_in_frag_n's output; the
+// NT = 2 kernel reads fragment order and its padded rows repeat row m - 1). `ws` only holds the split partials
+// when sk > 1 (at its first bytes, 256-byte aligned); no rotated input is written to it. The same block body,
+// same plan (sk, wk), same split order and same rot_out (sk > 1) dispatch as gb_exl3_linear_ex -- so
+// the finished y [m, n] is that call's bit for bit.
+GB_EXPORT int gb_exl3_linear_prerotated_plan(const void* xh, const void* trellis, int stride_n, const void* svh,
+                                             const void* bias, void* y, int y_dtype, int m, int k, int n, int bits,
+                                             int codebook, int sk, int wk, void* workspace, size_t workspace_bytes,
+                                             void* stream) {
+    if (m < 1 || m > 32 || !shape_ok(k, n, bits, codebook) || !dtype_ok(y_dtype) || !xh || !trellis || !svh ||
+        !y || !workspace || stride_n < n || stride_n % 128 || !plan_ok(k, sk, wk))
+        return (int)cudaErrorInvalidValue;
+    if (sk > 1 && workspace_bytes < align256((size_t)sk * m * n * sizeof(float))) return (int)cudaErrorInvalidValue;
+    float* Z = sk > 1 ? static_cast<float*>(workspace) : nullptr;
+    const int tw = 8 * bits;
+    LinArgs a{static_cast<const half*>(xh), static_cast<const uint32_t*>(trellis), (long long)(stride_n / 16) * tw,
+              8LL * tw, static_cast<const half*>(svh), static_cast<const half*>(bias), y, y_dtype, Z, m, k, n,
+              Plan{sk, wk}};
+    a.pdl = pdl_exl3();
+    return dispatch_linear(bits, codebook, a, gb_stream(stream));
+}
+
+// n independent layers of one K and one width in ONE launch of the decode kernel's blocks (linear_grouped_kernel):
+// 1 <= m <= 32 (NT = 1 over rot_in_n's row-major input up to 16 rows; NT = 2 over rot_in_frag_n's fragment layout
+// above), the plan (sk, wk) explicit, and zm = sk > 1. With sk == 1 every block rotates and stores its rows itself
+// straight into y (no Z partials, no gb_exl3_rotate_out_sk_n); with sk > 1 the partials go to z[i] [sk][m][n_i] and
+// nothing is finished. Every block runs the single launch's block body for its (layer, 128-column tile, K split) with
+// the same plan, so the outputs (or partials) are n calls of gb_exl3_linear_ex_pre's bit for bit. When NT == 2 the
+// 8-bit MUL1 (K2 = 16, CB = 2, wk = 4) launch takes launch_linear's H = 2 wave gate: only when the CTA count fits
+// fewer 144-CTA waves than 96-CTA ones (w1 + w3, 120 CTAs: one wave at three blocks an SM).
+namespace {
+template <int K2, int CB, int WK, int NT, int H>
+int launch_linear_grouped(const LinGroup& g, const dim3& grid, int rh, cudaStream_t st) {
+    constexpr int RC = (8 / H) * 16;
+    // the stage of finished sums (16 NT rows x 128 columns) exists when a block finishes its rows itself
+    const size_t stage = (H > 1 && g.SK == 1 && !g.ZM) ? (size_t)16 * NT * 128 * sizeof(float) : 0;
+    const size_t smem = (size_t)WK * rh * RC * sizeof(float) + stage;
+    return launch_k(pdl_exl3(), linear_grouped_kernel<K2, CB, WK, NT, H>, grid, dim3(WK * 32), smem, st, g);
+}
+
+template <int K2, int CB, int WK>
+int launch_linear_grouped_nt2(const LinGroup& g, const dim3& grid, int rh, int ctas, cudaStream_t st) {
+    if constexpr (K2 == 16 && CB == 2 && WK == 4) {
+        // the Wave-6 H gate (launch_linear's): the second sweep halves the accumulators so three blocks fit an SM;
+        // taken only when that fits the CTAs into fewer waves (144-CTA waves against 96)
+        if ((ctas + 95) / 96 > (ctas + 143) / 144) return launch_linear_grouped<K2, CB, WK, 2, 2>(g, grid, rh, st);
+        return launch_linear_grouped<K2, CB, WK, 2, 1>(g, grid, rh, st);
+    } else if constexpr (sweeps_of<K2, CB>(2) == 2) {
+        return launch_linear_grouped<K2, CB, WK, 2, 2>(g, grid, rh, st);
+    } else {
+        return launch_linear_grouped<K2, CB, WK, 2, 1>(g, grid, rh, st);
+    }
+}
+
+int linear_grouped_impl(const void* const* xh, const void* const* trellis, const int* ns, const void* const* svh,
+                        const void* const* bias, void* const* y, void* const* z, int n, int m, int k, int bits,
+                        int codebook, int sk, int wk, int y_dtype, int zm, bool plan_from_shape, void* stream) {
+    if (n < 1 || n > kMaxGrouped || m < 1 || m > 32 || !shape_ok(k, 128, bits, codebook) || !dtype_ok(y_dtype) || !ns ||
+        !plan_ok(k, sk, wk) || (zm && !z))
+        return (int)cudaErrorInvalidValue;
+    LinGroup g;
+    g.n = n;
+    g.M = m;
+    g.K = k;
+    g.SK = sk;
+    g.ZM = zm;
+    g.y_dtype = y_dtype;
+    int tiles = 0;
+    for (int i = 0; i < n; ++i) {
+        if (!xh[i] || !trellis[i] || !svh[i] || !y[i] || ns[i] <= 0 || ns[i] % 128 || !shape_ok(k, ns[i], bits, codebook) ||
+            (zm && !z[i]))
+            return (int)cudaErrorInvalidValue;
+        if (plan_from_shape) {
+            const Plan p = plan_for(k, ns[i]);
+            if (p.sk != sk || p.wk != wk) return (int)cudaErrorInvalidValue;
+        }
+        g.d[i] = LinDesc{(const half*)xh[i], (const uint32_t*)trellis[i], (const half*)svh[i], (const half*)bias[i], y[i],
+                         zm ? (float*)z[i] : nullptr, ns[i]};
+        tiles += ns[i] / 128;
+    }
+    const dim3 grid((unsigned)tiles, (unsigned)sk);
+    const int rh = m < 8 ? m : 8;
+    const int nt = m <= 16 ? 1 : 2;
+    const int ctas = tiles * sk;
+    cudaStream_t st = gb_stream(stream);
+#define GB_G(K2_, CB_)                                                                                                    \
+    if (2 * bits == K2_ && codebook == CB_) {                                                                             \
+        if (nt == 1) {                                                                                                    \
+            if (wk == 4) return launch_linear_grouped<K2_, CB_, 4, 1, 1>(g, grid, rh, st);                                \
+            return launch_linear_grouped<K2_, CB_, 8, 1, 1>(g, grid, rh, st);                                             \
+        }                                                                                                                 \
+        if (wk == 4) return launch_linear_grouped_nt2<K2_, CB_, 4>(g, grid, rh, ctas, st);                                 \
+        return launch_linear_grouped_nt2<K2_, CB_, 8>(g, grid, rh, ctas, st);                                             \
+    }
+    GB_EXL3_FOR_ALL(GB_G)
+#undef GB_G
+    return (int)cudaErrorInvalidValue;
+}
+}  // namespace
+
 // n independent layers of one K, one plan (sk, wk) and one width, 1 <= m <= 16, in ONE launch of the decode kernel's blocks
 // (linear_grouped_kernel): xh[i] [m, K] fp16 rotated already (the batch's gb_exl3_rotate_in_n), the partials to z[i] [sk][m][n_i],
 // nothing finished (gb_exl3_rotate_out_sk_n finishes them). Every layer's plan must be (sk, wk) (its own, so the block body
@@ -1445,38 +1993,21 @@ GB_EXPORT int gb_exl3_linear_ex_pre(const void* trellis, int stride_n, const voi
 GB_EXPORT int gb_exl3_linear_grouped_pre(const void* const* xh, const void* const* trellis, const int* ns, const void* const* svh,
                                          const void* const* bias, void* const* y, void* const* z, int n, int m, int k, int bits,
                                          int codebook, int sk, int wk, int y_dtype, void* stream) {
-    if (n < 1 || n > kMaxGrouped || m < 1 || m > 16 || group_tiles(m) >= 2 || !shape_ok(k, 128, bits, codebook) || !dtype_ok(y_dtype) ||
-        !ns || !plan_ok(k, sk, wk))
-        return (int)cudaErrorInvalidValue;
-    LinGroup g;
-    g.n = n;
-    g.M = m;
-    g.K = k;
-    g.SK = sk;
-    g.ZM = 1;
-    g.y_dtype = y_dtype;
-    int tiles = 0;
-    for (int i = 0; i < n; ++i) {
-        if (!xh[i] || !trellis[i] || !svh[i] || !y[i] || !z[i] || ns[i] <= 0 || ns[i] % 128 || !shape_ok(k, ns[i], bits, codebook))
-            return (int)cudaErrorInvalidValue;
-        const Plan p = plan_for(k, ns[i]);
-        if (p.sk != sk || p.wk != wk) return (int)cudaErrorInvalidValue;
-        g.d[i] = LinDesc{(const half*)xh[i], (const uint32_t*)trellis[i], (const half*)svh[i], (const half*)bias[i], y[i], (float*)z[i],
-                         ns[i]};
-        tiles += ns[i] / 128;
-    }
-    const dim3 grid((unsigned)tiles, (unsigned)sk);
-    const int rh = m < 8 ? m : 8;
-    const size_t smem = (size_t)wk * rh * 128 * sizeof(float);   // launch_linear_nt's red for NT = 1, H = 1 (no stage under ZM)
-    cudaStream_t st = gb_stream(stream);
-#define GB_G(K2_, CB_)                                                                                                    \
-    if (2 * bits == K2_ && codebook == CB_) {                                                                             \
-        if (wk == 4) return launch_k(pdl_exl3(), linear_grouped_kernel<K2_, CB_, 4, 1, 1>, grid, dim3(128), smem, st, g); \
-        return launch_k(pdl_exl3(), linear_grouped_kernel<K2_, CB_, 8, 1, 1>, grid, dim3(256), smem, st, g);              \
-    }
-    GB_EXL3_FOR_ALL(GB_G)
-#undef GB_G
-    return (int)cudaErrorInvalidValue;
+    if (m < 1 || m > 16 || group_tiles(m) >= 2) return (int)cudaErrorInvalidValue;   // the plain rotation form only
+    return linear_grouped_impl(xh, trellis, ns, svh, bias, y, z, n, m, k, bits, codebook, sk, wk, y_dtype, 1, true, stream);
+}
+
+// gb_exl3_linear_grouped_pre for 1 <= m <= 32 with an explicit plan (sk, wk) and zm = sk > 1: xh[i] is the batch's
+// rotation (gb_exl3_rotate_in_n up to 16 rows, gb_exl3_rotate_in_frag_n above — the NT = 2 kernel reads fragment order);
+// with sk == 1 nothing is finished by a later launch (the blocks store y[i] themselves, z unused and may be null),
+// with sk > 1 the partials go to z[i] [sk][m][n_i] (y unused) and gb_exl3_rotate_out_sk_n finishes them. Same bits as n
+// calls of gb_exl3_linear_ex_pre with the same plan and input form.
+GB_EXPORT int gb_exl3_linear_grouped_plan(const void* const* xh, const void* const* trellis, const int* ns, const void* const* svh,
+                                          const void* const* bias, void* const* y, void* const* z, int n, int m, int k, int bits,
+                                          int codebook, int sk, int wk, int y_dtype, void* stream) {
+    if (sk < 1) return (int)cudaErrorInvalidValue;
+    return linear_grouped_impl(xh, trellis, ns, svh, bias, y, z, n, m, k, bits, codebook, sk, wk, y_dtype, sk > 1 ? 1 : 0, false,
+                               stream);
 }
 
 // y [m, n] = (c H / sqrt(128)) * svh + bias from sk fp32 partials c [sk][m][n] added in split order (the decode path's second kernel):
@@ -1674,6 +2205,32 @@ GB_EXPORT int gb_exl3_prefill_pinned_with_w(const void* x, int x_dtype, const vo
     return rc;
 }
 
+// gb_exl3_prefill_pinned over the bf16 SwiGLU of gate/up: `gate` and `up` are [m, k] bf16, and the first step
+// (rotate_in on bf16(silu(gate) * up)) is `rot_in_swiglu_kernel`, which computes glue::swiglu's element and the exact
+// rot_in_kernel rotation in one launch with no `[m, k]` intermediate in DRAM. Everything after (reconstruct, the
+// pinned GEMM, rotate_out) is gb_exl3_prefill_pinned's, so the output is `glue::swiglu` followed by that call bit for
+// bit. Same scratch layout and size as gb_exl3_prefill_pinned (the xh section is written by the fused kernel).
+GB_EXPORT int gb_exl3_prefill_pinned_swiglu(const void* gate, const void* up, const void* trellis, const void* suh,
+                                            const void* svh, const void* bias, void* y, int y_dtype, int m, int k,
+                                            int n, int bits, int codebook, void* scratch, size_t scratch_bytes,
+                                            void* stream) {
+    if (m < 1 || !shape_ok(k, n, bits, codebook) || !dtype_ok(y_dtype) || !gate || !up || !trellis || !suh || !svh ||
+        !y || !scratch || scratch_bytes < gb_exl3_prefill_scratch_bytes(m, k, n))
+        return (int)cudaErrorInvalidValue;
+    char* s = static_cast<char*>(scratch);
+    void* xh = s;
+    void* w = s + align256((size_t)m * k * 2);
+    void* c = s + align256((size_t)m * k * 2) + align256((size_t)k * n * 2);
+    const dim3 grid((unsigned)m, (unsigned)((k / 128 + 3) / 4));
+    rot_in_swiglu_kernel<<<grid, 128, 0, gb_stream(stream)>>>(gate, up, static_cast<const half*>(suh),
+                                                              static_cast<half*>(xh), k);
+    int rc = GB_CHECK_LAUNCH();
+    if (!rc) rc = gb_exl3_reconstruct(trellis, w, k, n, bits, codebook, stream);
+    if (!rc) rc = gb_exl3_prefill_gemm_pinned(xh, w, c, m, k, n, stream);
+    if (!rc) rc = gb_exl3_rotate_out(c, svh, bias, y, y_dtype, m, n, stream);
+    return rc;
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // FP8 (E4M3) prefill: the same four steps with W_q and the rotated input quantized to E4M3 and the GEMM on cublasLt's
 // FP8 tensor cores (CUDA_R_8F_E4M3 x CUDA_R_8F_E4M3 -> bf16, fp32 accumulation). On a GB10 the FP8 shape runs 1.25x-2.2x
@@ -1782,7 +2339,7 @@ __global__ void __launch_bounds__(256) quant_rows_e4m3_kernel(const half* __rest
     sh[threadIdx.x] = mx;
     __syncthreads();
     for (int o = 128; o > 0; o >>= 1) {
-        if (threadIdx.x < o) sh[threadIdx.x] = fmaxf(sh[threadIdx.x], sh[threadIdx.x + o]);
+        if ((int)threadIdx.x < o) sh[threadIdx.x] = fmaxf(sh[threadIdx.x], sh[threadIdx.x + o]);
         __syncthreads();
     }
     const float s = sh[0];
@@ -1799,6 +2356,430 @@ __global__ void __launch_bounds__(256) quant_rows_e4m3_kernel(const half* __rest
                                 ((uint32_t)__nv_cvt_float_to_fp8(b.y * inv, __NV_SATFINITE, __NV_E4M3) << 24);
         *reinterpret_cast<uint32_t*>(dst + i) = packed;
     }
+}
+
+// Tail of a row-quantize over a row already staged in `rowbuf`: block-wide max reduction (warp butterfly, one
+// __syncthreads, 8 warp maxima) and the packed E4M3 store, identical per element to quant_rows_e4m3_kernel's tail
+// (the max order is fmaxf, so it is the same value; the store loop is the same code).
+__device__ __forceinline__ void rowbuf_quant_e4m3_tail(const half* rowbuf, float* sh, int K, float mx, float* rs_row,
+                                                       __nv_fp8_e4m3* dst) {
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    if (lane == 0) sh[w] = mx;
+    __syncthreads();
+    float s = sh[0];
+#pragma unroll
+    for (int i = 1; i < 8; ++i) s = fmaxf(s, sh[i]);
+    if (threadIdx.x == 0) rs_row[0] = s;
+    const float inv = 448.f / fmaxf(s, 1e-30f);      // an all-zero row scales to 0 (its outputs are 0 anyway)
+    for (int i = threadIdx.x * 4; i < K; i += blockDim.x * 4) {
+        const uint2 u = *reinterpret_cast<const uint2*>(rowbuf + i);
+        const float2 a = __half22float2(*reinterpret_cast<const half2*>(&u.x));
+        const float2 b = __half22float2(*reinterpret_cast<const half2*>(&u.y));
+        const uint32_t packed = (uint32_t)__nv_cvt_float_to_fp8(a.x * inv, __NV_SATFINITE, __NV_E4M3) |
+                                ((uint32_t)__nv_cvt_float_to_fp8(a.y * inv, __NV_SATFINITE, __NV_E4M3) << 8) |
+                                ((uint32_t)__nv_cvt_float_to_fp8(b.x * inv, __NV_SATFINITE, __NV_E4M3) << 16) |
+                                ((uint32_t)__nv_cvt_float_to_fp8(b.y * inv, __NV_SATFINITE, __NV_E4M3) << 24);
+        *reinterpret_cast<uint32_t*>(dst + i) = packed;
+    }
+}
+
+// Fused rot_in + quant_rows_e4m3: x [M, K] (any dtype) -> suh-rotated fp16 values staged in shared memory (as
+// rot_in_kernel rounds them: __floats2half2_rn per pair) -> per-row max-abs E4M3 quantize. One launch, no xh in
+// DRAM; the bits are rot_in_kernel followed by quant_rows_e4m3_kernel's, 0 ULP: same 128-wide block lane ownership,
+// same fp16 rounding, same max-abs over those fp16 values, same scale and packed store.
+__global__ void __launch_bounds__(256) rot_in_quant_e4m3_kernel(const void* __restrict__ x, int x_dtype,
+                                                                const half* __restrict__ suh, __nv_fp8_e4m3* __restrict__ q,
+                                                                float* __restrict__ rs, int K) {
+    extern __shared__ __align__(16) half rowbuf[];
+    __shared__ float sh[8];
+    const int row = blockIdx.x, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const size_t base = (size_t)row * K;
+    float mx = 0.f;
+    for (int blk = w; blk < K / 128; blk += 8) {
+        const int k = blk * 128 + 4 * lane;
+        float v[4], s[4];
+        load4(suh, F16, k, s);
+        load4(x, x_dtype, base + k, v);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) v[j] *= s[j];
+        fwht128(v, lane);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) v[j] *= HAD_SCALE;
+        const half2 a = __floats2half2_rn(v[0], v[1]), b = __floats2half2_rn(v[2], v[3]);
+        uint2 u;
+        u.x = *reinterpret_cast<const uint32_t*>(&a);
+        u.y = *reinterpret_cast<const uint32_t*>(&b);
+        *reinterpret_cast<uint2*>(rowbuf + k) = u;
+        const float2 fa = __half22float2(a), fb = __half22float2(b);
+        mx = fmaxf(mx, fmaxf(fmaxf(fabsf(fa.x), fabsf(fa.y)), fmaxf(fabsf(fb.x), fabsf(fb.y))));
+    }
+    rowbuf_quant_e4m3_tail(rowbuf, sh, K, mx, rs + row, q + base);
+}
+
+// Two rot_in_quant_e4m3 kernels over ONE input matrix: the FFN's w1 and w3 share the same x [M, K] and differ only in
+// their rotation (suh1 / suh3). Reading x once and rotating against both scales in the same CTA removes the second
+// 16 MB x pass (and launch) per chunk. Each half of dynamic shared memory stages one rotated row, and each output
+// runs the exact tail of rot_in_quant_e4m3_kernel, so both (q1, rs1) and (q3, rs3) are its output bit for bit.
+// Dynamic shared memory: 2 * K halves (4 * K bytes).
+__global__ void __launch_bounds__(256) rot_in_quant_e4m3_pair_kernel(
+    const void* __restrict__ x, int x_dtype, const half* __restrict__ suh1, const half* __restrict__ suh3,
+    __nv_fp8_e4m3* __restrict__ q1, float* __restrict__ rs1, __nv_fp8_e4m3* __restrict__ q3, float* __restrict__ rs3,
+    int K) {
+    extern __shared__ __align__(16) half rowbuf[];
+    __shared__ float sh[16];
+    const int row = blockIdx.x, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const size_t base = (size_t)row * K;
+    half* rb1 = rowbuf;
+    half* rb3 = rowbuf + K;
+    float mx1 = 0.f, mx3 = 0.f;
+    for (int blk = w; blk < K / 128; blk += 8) {
+        const int k = blk * 128 + 4 * lane;
+        float raw[4], s1[4], s3[4], v1[4], v3[4];
+        load4(x, x_dtype, base + k, raw);
+        load4(suh1, F16, k, s1);
+        load4(suh3, F16, k, s3);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) v1[j] = raw[j] * s1[j];
+        fwht128(v1, lane);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) v1[j] *= HAD_SCALE;
+        const half2 a1 = __floats2half2_rn(v1[0], v1[1]), b1 = __floats2half2_rn(v1[2], v1[3]);
+        uint2 u1;
+        u1.x = *reinterpret_cast<const uint32_t*>(&a1);
+        u1.y = *reinterpret_cast<const uint32_t*>(&b1);
+        *reinterpret_cast<uint2*>(rb1 + k) = u1;
+        const float2 fa1 = __half22float2(a1), fb1 = __half22float2(b1);
+        mx1 = fmaxf(mx1, fmaxf(fmaxf(fabsf(fa1.x), fabsf(fa1.y)), fmaxf(fabsf(fb1.x), fabsf(fb1.y))));
+#pragma unroll
+        for (int j = 0; j < 4; ++j) v3[j] = raw[j] * s3[j];
+        fwht128(v3, lane);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) v3[j] *= HAD_SCALE;
+        const half2 a3 = __floats2half2_rn(v3[0], v3[1]), b3 = __floats2half2_rn(v3[2], v3[3]);
+        uint2 u3;
+        u3.x = *reinterpret_cast<const uint32_t*>(&a3);
+        u3.y = *reinterpret_cast<const uint32_t*>(&b3);
+        *reinterpret_cast<uint2*>(rb3 + k) = u3;
+        const float2 fa3 = __half22float2(a3), fb3 = __half22float2(b3);
+        mx3 = fmaxf(mx3, fmaxf(fmaxf(fabsf(fa3.x), fabsf(fa3.y)), fmaxf(fabsf(fb3.x), fabsf(fb3.y))));
+    }
+    rowbuf_quant_e4m3_tail(rb1, sh, K, mx1, rs1 + row, q1 + base);
+    rowbuf_quant_e4m3_tail(rb3, sh + 8, K, mx3, rs3 + row, q3 + base);
+}
+
+// Three rot_in_quant_e4m3 kernels over ONE input matrix (the attention Q/K/V projections share the layer's input and
+// differ only in their rotation suh_q / suh_k / suh_v). Reading x once and rotating against all three scales in the same
+// CTA removes two reads of x and two launches per chunk. Each third of dynamic shared memory stages one rotated row and
+// each output runs the exact tail of rot_in_quant_e4m3_kernel, so (q0, rs0), (q1, rs1) and (q2, rs2) are three single
+// launches' outputs bit for bit. Dynamic shared memory: 3 * K halves (6 * K bytes).
+__global__ void __launch_bounds__(256) rot_in_quant_e4m3_triple_kernel(
+    const void* __restrict__ x, int x_dtype, const half* __restrict__ suh0, const half* __restrict__ suh1,
+    const half* __restrict__ suh2, __nv_fp8_e4m3* __restrict__ q0, float* __restrict__ rs0,
+    __nv_fp8_e4m3* __restrict__ q1, float* __restrict__ rs1, __nv_fp8_e4m3* __restrict__ q2,
+    float* __restrict__ rs2, int K) {
+    extern __shared__ __align__(16) half rowbuf[];
+    __shared__ float sh[24];
+    const int row = blockIdx.x, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const size_t base = (size_t)row * K;
+    half* rb0 = rowbuf;
+    half* rb1 = rowbuf + K;
+    half* rb2 = rowbuf + 2 * K;
+    float mx0 = 0.f, mx1 = 0.f, mx2 = 0.f;
+    for (int blk = w; blk < K / 128; blk += 8) {
+        const int k = blk * 128 + 4 * lane;
+        float raw[4], s[4], v[4];
+        load4(x, x_dtype, base + k, raw);
+        load4(suh0, F16, k, s);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) v[j] = raw[j] * s[j];
+        fwht128(v, lane);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) v[j] *= HAD_SCALE;
+        const half2 a0 = __floats2half2_rn(v[0], v[1]), b0 = __floats2half2_rn(v[2], v[3]);
+        uint2 u0;
+        u0.x = *reinterpret_cast<const uint32_t*>(&a0);
+        u0.y = *reinterpret_cast<const uint32_t*>(&b0);
+        *reinterpret_cast<uint2*>(rb0 + k) = u0;
+        const float2 fa0 = __half22float2(a0), fb0 = __half22float2(b0);
+        mx0 = fmaxf(mx0, fmaxf(fmaxf(fabsf(fa0.x), fabsf(fa0.y)), fmaxf(fabsf(fb0.x), fabsf(fb0.y))));
+        load4(suh1, F16, k, s);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) v[j] = raw[j] * s[j];
+        fwht128(v, lane);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) v[j] *= HAD_SCALE;
+        const half2 a1 = __floats2half2_rn(v[0], v[1]), b1 = __floats2half2_rn(v[2], v[3]);
+        uint2 u1;
+        u1.x = *reinterpret_cast<const uint32_t*>(&a1);
+        u1.y = *reinterpret_cast<const uint32_t*>(&b1);
+        *reinterpret_cast<uint2*>(rb1 + k) = u1;
+        const float2 fa1 = __half22float2(a1), fb1 = __half22float2(b1);
+        mx1 = fmaxf(mx1, fmaxf(fmaxf(fabsf(fa1.x), fabsf(fa1.y)), fmaxf(fabsf(fb1.x), fabsf(fb1.y))));
+        load4(suh2, F16, k, s);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) v[j] = raw[j] * s[j];
+        fwht128(v, lane);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) v[j] *= HAD_SCALE;
+        const half2 a2 = __floats2half2_rn(v[0], v[1]), b2 = __floats2half2_rn(v[2], v[3]);
+        uint2 u2;
+        u2.x = *reinterpret_cast<const uint32_t*>(&a2);
+        u2.y = *reinterpret_cast<const uint32_t*>(&b2);
+        *reinterpret_cast<uint2*>(rb2 + k) = u2;
+        const float2 fa2 = __half22float2(a2), fb2 = __half22float2(b2);
+        mx2 = fmaxf(mx2, fmaxf(fmaxf(fabsf(fa2.x), fabsf(fa2.y)), fmaxf(fabsf(fb2.x), fabsf(fb2.y))));
+    }
+    rowbuf_quant_e4m3_tail(rb0, sh, K, mx0, rs0 + row, q0 + base);
+    rowbuf_quant_e4m3_tail(rb1, sh + 8, K, mx1, rs1 + row, q1 + base);
+    rowbuf_quant_e4m3_tail(rb2, sh + 16, K, mx2, rs2 + row, q2 + base);
+}
+
+// Fused attn_head_gate + rot_in: attn_head_gate_k's per-(row, head) gate scales head `h = blk / (head_dim / 128)`
+// exactly as that kernel does (same dot, warp_sum, bf16 rounding), the gated element enters rot_in_kernel's rotation
+// with suh, and the result is xh [M, K] fp16. Each head is a whole number of 128-wide Hadamard blocks (head_dim a
+// multiple of 128), so the gate is computed once per block the warp owns; the bits equal attn_head_gate followed by
+// gb_exl3_rotate_in.
+__global__ void __launch_bounds__(128) rot_in_gated_kernel(
+    const uint16_t* __restrict__ ao, const uint16_t* __restrict__ gate_x, const uint16_t* __restrict__ gate_w,
+    const half* __restrict__ suh, half* __restrict__ xh, int K, int hidden, int head_dim) {
+    const int blk = blockIdx.y * 4 + (threadIdx.x >> 5), row = blockIdx.x, lane = threadIdx.x & 31;
+    if (blk * 128 >= K) return;
+    const int h = blk / (head_dim >> 7);
+    const float g = lfm3_gate_head(gate_x, gate_w, row, h, hidden, lane);
+    const int k = blk * 128 + 4 * lane;
+    const size_t at = (size_t)row * K + k;
+    float a[4], s[4], v[4];
+    load4(ao, BF16, at, a);
+    load4(suh, F16, k, s);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) v[j] = lfm3_gated_ao(a[j], g) * s[j];
+    fwht128(v, lane);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) v[j] *= HAD_SCALE;
+    store4(xh, F16, at, v);
+}
+
+// Fused attn_head_gate + rot_in_quant_e4m3: rot_in_gated_kernel's gate and rotation staged in shared memory as
+// rot_in_quant_e4m3_kernel does, then the same per-row max-abs E4M3 quantize. The bits equal attn_head_gate followed by
+// gb_exl3_rotate_in and quant_rows_e4m3. Dynamic shared memory: K halves (2 * K bytes).
+__global__ void __launch_bounds__(256) rot_in_gated_quant_e4m3_kernel(
+    const uint16_t* __restrict__ ao, const uint16_t* __restrict__ gate_x, const uint16_t* __restrict__ gate_w,
+    const half* __restrict__ suh, __nv_fp8_e4m3* __restrict__ q, float* __restrict__ rs, int K, int hidden,
+    int head_dim) {
+    extern __shared__ __align__(16) half rowbuf[];
+    __shared__ float sh[8];
+    const int row = blockIdx.x, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const size_t base = (size_t)row * K;
+    const int bph = head_dim >> 7;
+    float mx = 0.f;
+    for (int blk = w; blk < K / 128; blk += 8) {
+        const int h = blk / bph;
+        const float g = lfm3_gate_head(gate_x, gate_w, row, h, hidden, lane);
+        const int k = blk * 128 + 4 * lane;
+        float a[4], s[4], v[4];
+        load4(ao, BF16, base + k, a);
+        load4(suh, F16, k, s);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) v[j] = lfm3_gated_ao(a[j], g) * s[j];
+        fwht128(v, lane);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) v[j] *= HAD_SCALE;
+        const half2 pa = __floats2half2_rn(v[0], v[1]), pb = __floats2half2_rn(v[2], v[3]);
+        uint2 u;
+        u.x = *reinterpret_cast<const uint32_t*>(&pa);
+        u.y = *reinterpret_cast<const uint32_t*>(&pb);
+        *reinterpret_cast<uint2*>(rowbuf + k) = u;
+        const float2 fa = __half22float2(pa), fb = __half22float2(pb);
+        mx = fmaxf(mx, fmaxf(fmaxf(fabsf(fa.x), fabsf(fa.y)), fmaxf(fabsf(fb.x), fabsf(fb.y))));
+    }
+    rowbuf_quant_e4m3_tail(rowbuf, sh, K, mx, rs + row, q + base);
+}
+
+// Both rotations and E4M3 quantizes of x [m, K] for the FFN pair (suh1 -> q1, rs1; suh3 -> q3, rs3), padding rows
+// [m, m_pad) of both quantized planes with zeros. The pair kernel stages 2 * K halves (4 * K bytes of shared memory)
+// and is used while that fits the 48 KiB default; a wider K falls back to two single launches (same bits).
+int rot_in_quant_e4m3_pair(const void* x, int x_dtype, const half* suh1, const half* suh3, __nv_fp8_e4m3* q1,
+                           float* rs1, __nv_fp8_e4m3* q3, float* rs3, int m, int m_pad, int k, cudaStream_t st) {
+    if ((size_t)k * 4 <= 48 * 1024) {
+        rot_in_quant_e4m3_pair_kernel<<<m, 256, (size_t)k * 4, st>>>(x, x_dtype, suh1, suh3, q1, rs1, q3, rs3, k);
+    } else {
+        rot_in_quant_e4m3_kernel<<<m, 256, (size_t)k * 2, st>>>(x, x_dtype, suh1, q1, rs1, k);
+        int rc = GB_CHECK_LAUNCH();
+        if (rc) return rc;
+        rot_in_quant_e4m3_kernel<<<m, 256, (size_t)k * 2, st>>>(x, x_dtype, suh3, q3, rs3, k);
+    }
+    int rc = GB_CHECK_LAUNCH();
+    if (rc) return rc;
+    const size_t pad = (size_t)(m_pad - m);
+    if (pad) {
+        if (cudaMemsetAsync(q1 + (size_t)m * k, 0, pad * k, st) != cudaSuccess) return (int)cudaErrorUnknown;
+        if (cudaMemsetAsync(q3 + (size_t)m * k, 0, pad * k, st) != cudaSuccess) return (int)cudaErrorUnknown;
+    }
+    return 0;
+}
+
+// Three rotations and E4M3 quantizes of x [m, K] for Q/K/V (suh0 -> q0, rs0; suh1 -> q1, rs1; suh2 -> q2, rs2),
+// padding rows [m, m_pad) of all three quantized planes with zeros. The triple kernel stages 3 * K halves (6 * K bytes
+// of shared memory) and is used while that fits the 48 KiB default; a wider K falls back to three single launches (same
+// bits).
+int rot_in_quant_e4m3_triple(const void* x, int x_dtype, const half* suh0, const half* suh1, const half* suh2,
+                             __nv_fp8_e4m3* q0, float* rs0, __nv_fp8_e4m3* q1, float* rs1, __nv_fp8_e4m3* q2,
+                             float* rs2, int m, int m_pad, int k, cudaStream_t st) {
+    if ((size_t)k * 6 <= 48 * 1024) {
+        rot_in_quant_e4m3_triple_kernel<<<m, 256, (size_t)k * 6, st>>>(x, x_dtype, suh0, suh1, suh2, q0, rs0, q1, rs1,
+                                                                       q2, rs2, k);
+    } else {
+        rot_in_quant_e4m3_kernel<<<m, 256, (size_t)k * 2, st>>>(x, x_dtype, suh0, q0, rs0, k);
+        int rc = GB_CHECK_LAUNCH();
+        if (rc) return rc;
+        rot_in_quant_e4m3_kernel<<<m, 256, (size_t)k * 2, st>>>(x, x_dtype, suh1, q1, rs1, k);
+        rc = GB_CHECK_LAUNCH();
+        if (rc) return rc;
+        rot_in_quant_e4m3_kernel<<<m, 256, (size_t)k * 2, st>>>(x, x_dtype, suh2, q2, rs2, k);
+    }
+    int rc = GB_CHECK_LAUNCH();
+    if (rc) return rc;
+    const size_t pad = (size_t)(m_pad - m);
+    if (pad) {
+        if (cudaMemsetAsync(q0 + (size_t)m * k, 0, pad * k, st) != cudaSuccess) return (int)cudaErrorUnknown;
+        if (cudaMemsetAsync(q1 + (size_t)m * k, 0, pad * k, st) != cudaSuccess) return (int)cudaErrorUnknown;
+        if (cudaMemsetAsync(q2 + (size_t)m * k, 0, pad * k, st) != cudaSuccess) return (int)cudaErrorUnknown;
+    }
+    return 0;
+}
+
+// The same fused kernel over the bf16 SwiGLU of gate/up: rot_in_swiglu_kernel followed by quant_rows_e4m3_kernel's
+// bits in one launch, with neither the swiglu output nor xh in DRAM.
+__global__ void __launch_bounds__(256) rot_in_swiglu_quant_e4m3_kernel(
+    const void* __restrict__ gate, const void* __restrict__ up, const half* __restrict__ suh,
+    __nv_fp8_e4m3* __restrict__ q, float* __restrict__ rs, int K) {
+    extern __shared__ __align__(16) half rowbuf[];
+    __shared__ float sh[8];
+    const int row = blockIdx.x, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const size_t base = (size_t)row * K;
+    float mx = 0.f;
+    for (int blk = w; blk < K / 128; blk += 8) {
+        const int k = blk * 128 + 4 * lane;
+        float g[4], u[4], s[4], v[4];
+        load4(gate, BF16, base + k, g);
+        load4(up, BF16, base + k, u);
+        load4(suh, F16, k, s);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) v[j] = swiglu_bf16(g[j], u[j]);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) v[j] *= s[j];
+        fwht128(v, lane);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) v[j] *= HAD_SCALE;
+        const half2 a = __floats2half2_rn(v[0], v[1]), b = __floats2half2_rn(v[2], v[3]);
+        uint2 ub;
+        ub.x = *reinterpret_cast<const uint32_t*>(&a);
+        ub.y = *reinterpret_cast<const uint32_t*>(&b);
+        *reinterpret_cast<uint2*>(rowbuf + k) = ub;
+        const float2 fa = __half22float2(a), fb = __half22float2(b);
+        mx = fmaxf(mx, fmaxf(fmaxf(fabsf(fa.x), fabsf(fa.y)), fmaxf(fabsf(fb.x), fabsf(fb.y))));
+    }
+    rowbuf_quant_e4m3_tail(rowbuf, sh, K, mx, rs + row, q + base);
+}
+
+// --- fused SwiGLU FFN mega-epilogue (prefill wave 7) -------------------------------------------------------------
+//
+// The FFN's three middle planes (gate, up, act: [m, inter] each — 3 x 62.9 MB at m = 4096, inter = 7680) never touch
+// DRAM when w1 and w3 run back-to-back and their two GEMM outputs (c_gate, c_up) are finished together:
+//
+//   unfused : rot_out(w1) -> gate -> rot_out(w3) -> up -> SwiGLU -> act -> rot_in(w2)
+//   fused   : rot_out(w1) + rot_out(w3) + SwiGLU + rot_in(w2)  (one launch, all four live in 4 registers a lane)
+//
+// Every stage works on an independent 128-element block of `inter` (60 blocks at 7680), and w1's svh, w3's svh, the
+// SwiGLU element and w2's suh all belong to that same block, so the per-warp loop of the unfused rot_in_* kernels owns
+// exactly the data the two rot_out epilogues would have produced. Bit identity is by construction:
+//   * w1 / w3 epilogues call the same `finish` / `finish_scaled` helpers (`rotate_out_kernel` / `rot_out_wide_kernel`),
+//     then round to BF16 with `__floats2bfloat162_rn` and back (what the unfused chain's BF16 store + BF16 load does);
+//   * the SwiGLU is `swiglu_bf16` (glue.cu's `OpSwiglu` element), the rotation is `rot_in_swiglu_kernel`'s body, and
+//     the FP8 arm's per-row max-abs E4M3 quantize is `rowbuf_quant_e4m3_tail` (rot_in_swiglu_quant_e4m3_kernel's tail).
+
+// Round a lane's 4 fp32 values exactly as a BF16 store followed by a BF16 load would (bf16 -> float is lossless).
+__device__ __forceinline__ void round_bf16(float (&v)[4]) {
+    const __nv_bfloat162 a = __floats2bfloat162_rn(v[0], v[1]);
+    const __nv_bfloat162 b = __floats2bfloat162_rn(v[2], v[3]);
+    const float2 fa = __bfloat1622float2(a), fb = __bfloat1622float2(b);
+    v[0] = fa.x; v[1] = fa.y; v[2] = fb.x; v[3] = fb.y;
+}
+
+// FP16 arm: c_gate / c_up are the fp16 pinned GEMMs' fp32 [m, inter] outputs; xh is w2's fp16 rotated input [m, inter].
+// One warp a 128-wide block, block = 128 (4 warps), grid = (m, ceil((inter / 128) / 4)), no shared memory.
+__global__ void __launch_bounds__(128) rot_out_pair_swiglu_rot_in_kernel(
+    const float* __restrict__ c_gate, const float* __restrict__ c_up, const half* __restrict__ svh1,
+    const half* __restrict__ b1, const half* __restrict__ svh3, const half* __restrict__ b3,
+    const half* __restrict__ suh2, half* __restrict__ xh, int inter) {
+    const int blk = (int)blockIdx.y * 4 + (threadIdx.x >> 5), row = (int)blockIdx.x, lane = threadIdx.x & 31;
+    if (blk * 128 >= inter) return;
+    const int col = blk * 128 + 4 * lane;
+    const size_t at = (size_t)row * inter + col;
+    const float4 g4 = ldcg4<float>(c_gate, at), u4 = ldcg4<float>(c_up, at);
+    float g[4] = {g4.x, g4.y, g4.z, g4.w};
+    float u[4] = {u4.x, u4.y, u4.z, u4.w};
+    finish(g, lane, svh1, b1, col);
+    finish(u, lane, svh3, b3, col);
+    round_bf16(g);
+    round_bf16(u);
+    float v[4], s[4];
+    load4(suh2, F16, col, s);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) v[j] = swiglu_bf16(g[j], u[j]);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) v[j] *= s[j];
+    fwht128(v, lane);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) v[j] *= HAD_SCALE;
+    store4(xh, F16, at, v);
+}
+
+// FP8 arm: same four stages plus w2's per-row E4M3 quantize (rowbuf staged in shared memory, `inter * 2` bytes).
+// c_gate / c_up are CT (bf16 when the device takes the bf16 `c` plane, fp32 otherwise), scaled by rs1 / rs3 and the
+// host's wscale / 448 per row exactly as rotate_out_bf16 / rotate_out do; q and rs are w2's quantized input and scales.
+template <typename CT>
+__global__ void __launch_bounds__(256) rot_out_pair_swiglu_rot_in_quant_e4m3_kernel(
+    const CT* __restrict__ c_gate, const CT* __restrict__ c_up, const half* __restrict__ svh1,
+    const half* __restrict__ b1, const float* __restrict__ rs1, float ws1, const half* __restrict__ svh3,
+    const half* __restrict__ b3, const float* __restrict__ rs3, float ws3, const half* __restrict__ suh2,
+    __nv_fp8_e4m3* __restrict__ q, float* __restrict__ rs, int K) {
+    extern __shared__ __align__(16) half rowbuf[];
+    __shared__ float sh[8];
+    const int row = blockIdx.x, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const size_t base = (size_t)row * K;
+    const float s1 = rs1[row] * ws1, s3 = rs3[row] * ws3;
+    float mx = 0.f;
+    for (int blk = w; blk < K / 128; blk += 8) {
+        const int k = blk * 128 + 4 * lane;
+        const size_t at = base + k;
+        const float4 g4 = ldcg4<CT>(c_gate, at), u4 = ldcg4<CT>(c_up, at);
+        float g[4] = {g4.x, g4.y, g4.z, g4.w};
+        float u[4] = {u4.x, u4.y, u4.z, u4.w};
+        finish_scaled(g, lane, svh1, b1, k, s1);
+        finish_scaled(u, lane, svh3, b3, k, s3);
+        round_bf16(g);
+        round_bf16(u);
+        float v[4], s[4];
+        load4(suh2, F16, k, s);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) v[j] = swiglu_bf16(g[j], u[j]);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) v[j] *= s[j];
+        fwht128(v, lane);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) v[j] *= HAD_SCALE;
+        const half2 a = __floats2half2_rn(v[0], v[1]), b = __floats2half2_rn(v[2], v[3]);
+        uint2 ub;
+        ub.x = *reinterpret_cast<const uint32_t*>(&a);
+        ub.y = *reinterpret_cast<const uint32_t*>(&b);
+        *reinterpret_cast<uint2*>(rowbuf + k) = ub;
+        const float2 fa = __half22float2(a), fb = __half22float2(b);
+        mx = fmaxf(mx, fmaxf(fmaxf(fabsf(fa.x), fabsf(fa.y)), fmaxf(fabsf(fb.x), fabsf(fb.y))));
+    }
+    rowbuf_quant_e4m3_tail(rowbuf, sh, K, mx, rs + row, q + base);
 }
 
 int dispatch_unpack_e4m3_k2(int k2, int cb, const uint32_t* T, __nv_fp8_e4m3* W, int k, int n, float inv,
@@ -2065,6 +3046,629 @@ GB_EXPORT int gb_exl3_prefill_pinned_fp8(const void* x, int x_dtype, const void*
     cudaStream_t st = gb_stream(stream);
     const int m_pad = fp8_m_pad(m);
     char* s = static_cast<char*>(scratch);
+    __nv_fp8_e4m3* wq8 = reinterpret_cast<__nv_fp8_e4m3*>(s + align256((size_t)m * k * 2));
+    __nv_fp8_e4m3* xq = reinterpret_cast<__nv_fp8_e4m3*>(s + align256((size_t)m * k * 2) + align256((size_t)k * n));
+    char* c = s + align256((size_t)m * k * 2) + align256((size_t)k * n) + align256((size_t)m_pad * k);
+    float* rs = reinterpret_cast<float*>(c + fp8_c_bytes(m_pad, n));
+    const int c_bf16 = fp8_c_bf16() ? 1 : 0;
+    rot_in_quant_e4m3_kernel<<<m, 256, (size_t)k * 2, st>>>(
+        x, x_dtype, static_cast<const half*>(suh), xq, rs, k);
+    int rc = GB_CHECK_LAUNCH();
+    if (rc) return rc;
+    if (m_pad > m && cudaMemsetAsync(xq + (size_t)m * k, 0, (size_t)(m_pad - m) * k, st) != cudaSuccess)
+        return (int)cudaErrorUnknown;
+    const float wscale = fp8_weight_scale(codebook);
+    rc = dispatch_unpack_e4m3_k2(k2, codebook, static_cast<const uint32_t*>(trellis), wq8, k, n, 1.f / wscale, st);
+    if (rc) return rc;
+    rc = run_fp8_gemm(wq8, xq, c, m_pad, k, n, c_bf16, st);  // A = W_q [n, k], B = xq [k, m_pad], C [n, m_pad]
+    if (rc) return rc;
+    // dequantization: xq holds q = x * 448 / s, W_q8 holds w * 448 / s_w (= w / s_w), so the epilogue's factor is
+    // (s / 448) * s_w
+    const half* sv = static_cast<const half*>(svh);
+    const half* bi = static_cast<const half*>(bias);
+    if (c_bf16)
+        return rotate_out_bf16(reinterpret_cast<const __nv_bfloat16*>(c), sv, bi, y, y_dtype, m, n, 1, st, rs, wscale / 448.f);
+    return rotate_out(reinterpret_cast<const float*>(c), sv, bi, y, y_dtype, m, n, 1, st, false, rs, wscale / 448.f);
+}
+
+// gb_exl3_prefill_pinned_fp8 over the bf16 SwiGLU of gate/up: the input stage is `rot_in_swiglu_quant_e4m3_kernel`
+// (glue::swiglu's element, the rot_in rotation, and the per-row E4M3 quantize in one launch: neither the swiglu output
+// nor xh touches DRAM), everything after is gb_exl3_prefill_pinned_fp8's. Output is `glue::swiglu` followed by that
+// call bit for bit. Same scratch layout and size as gb_exl3_prefill_pinned_fp8 (the xh section is unused).
+GB_EXPORT int gb_exl3_prefill_pinned_fp8_swiglu(const void* gate, const void* up, const void* trellis, const void* suh,
+                                                const void* svh, const void* bias, void* y, int y_dtype, int m, int k,
+                                                int n, int k2, int codebook, void* scratch, size_t scratch_bytes,
+                                                void* stream) {
+    if (m < 1 || k <= 0 || n <= 0 || k % 128 || n % 128 || !shape_ok_k2(k, n, k2, codebook) || !dtype_ok(y_dtype) ||
+        k > kQuantMaxK || !gate || !up || !trellis || !suh || !svh || !y || !scratch ||
+        scratch_bytes < fp8_scratch_bytes(m, k, n))
+        return (int)cudaErrorInvalidValue;
+    cudaStream_t st = gb_stream(stream);
+    const int m_pad = fp8_m_pad(m);
+    char* s = static_cast<char*>(scratch);
+    __nv_fp8_e4m3* wq8 = reinterpret_cast<__nv_fp8_e4m3*>(s + align256((size_t)m * k * 2));
+    __nv_fp8_e4m3* xq = reinterpret_cast<__nv_fp8_e4m3*>(s + align256((size_t)m * k * 2) + align256((size_t)k * n));
+    char* c = s + align256((size_t)m * k * 2) + align256((size_t)k * n) + align256((size_t)m_pad * k);
+    float* rs = reinterpret_cast<float*>(c + fp8_c_bytes(m_pad, n));
+    const int c_bf16 = fp8_c_bf16() ? 1 : 0;
+    rot_in_swiglu_quant_e4m3_kernel<<<m, 256, (size_t)k * 2, st>>>(
+        gate, up, static_cast<const half*>(suh), xq, rs, k);
+    int rc = GB_CHECK_LAUNCH();
+    if (rc) return rc;
+    if (m_pad > m && cudaMemsetAsync(xq + (size_t)m * k, 0, (size_t)(m_pad - m) * k, st) != cudaSuccess)
+        return (int)cudaErrorUnknown;
+    const float wscale = fp8_weight_scale(codebook);
+    rc = dispatch_unpack_e4m3_k2(k2, codebook, static_cast<const uint32_t*>(trellis), wq8, k, n, 1.f / wscale, st);
+    if (rc) return rc;
+    rc = run_fp8_gemm(wq8, xq, c, m_pad, k, n, c_bf16, st);
+    if (rc) return rc;
+    const half* sv = static_cast<const half*>(svh);
+    const half* bi = static_cast<const half*>(bias);
+    if (c_bf16)
+        return rotate_out_bf16(reinterpret_cast<const __nv_bfloat16*>(c), sv, bi, y, y_dtype, m, n, 1, st, rs, wscale / 448.f);
+    return rotate_out(reinterpret_cast<const float*>(c), sv, bi, y, y_dtype, m, n, 1, st, false, rs, wscale / 448.f);
+}
+
+// --- fused Q/K/V prefill entry points (prefill wave 11) ------------------------------------------------------------
+//
+// Q, K and V share the layer's input x [m, k] and differ only in their weights and rotation scales. `rot_in_triple`
+// reads x once and produces all three rotated inputs in one launch (each output is rot_in_kernel's bits), then each
+// projection runs the single arms' exact unpack / pinned GEMM / rotate_out, so the three outputs are three separate
+// `forward_prefill_pinned*` calls bit for bit with two fewer reads of x and two fewer launches. Any width / codebook per
+// weight; n may differ between the projections.
+
+static size_t qkv_scratch_bytes(int m, int k, int nq, int nk, int nv) {
+    const int nmax = nq > nk ? (nq > nv ? nq : nv) : (nk > nv ? nk : nv);
+    return 3 * align256((size_t)m * k * 2) + align256((size_t)k * nmax * 2) + align256((size_t)m * nmax * 4);
+}
+
+GB_EXPORT size_t gb_exl3_prefill_qkv_scratch_bytes(int m, int k, int nq, int nk, int nv) {
+    if (m < 1 || k <= 0 || nq <= 0 || nk <= 0 || nv <= 0) return 0;
+    return qkv_scratch_bytes(m, k, nq, nk, nv);
+}
+
+GB_EXPORT int gb_exl3_prefill_pinned_qkv(
+    const void* tq, const void* suhq, const void* svhq, const void* bq, const void* tk, const void* suhk,
+    const void* svhk, const void* bk, const void* tv, const void* suhv, const void* svhv, const void* bv,
+    const void* x, int x_dtype, void* yq, void* yk, void* yv, int y_dtype, int m, int k, int nq, int nk, int nv,
+    int bits_q, int cb_q, int bits_k, int cb_k, int bits_v, int cb_v, void* scratch, size_t scratch_bytes,
+    void* stream) {
+    if (m < 1 || !shape_ok(k, nq, bits_q, cb_q) || !shape_ok(k, nk, bits_k, cb_k) || !shape_ok(k, nv, bits_v, cb_v) ||
+        !dtype_ok(x_dtype) || !dtype_ok(y_dtype) || !tq || !suhq || !svhq || !tk || !suhk || !svhk || !tv || !suhv ||
+        !svhv || !x || !yq || !yk || !yv || !scratch || scratch_bytes < qkv_scratch_bytes(m, k, nq, nk, nv))
+        return (int)cudaErrorInvalidValue;
+    cudaStream_t st = gb_stream(stream);
+    const int nmax = nq > nk ? (nq > nv ? nq : nv) : (nk > nv ? nk : nv);
+    char* s = static_cast<char*>(scratch);
+    const size_t xh_bytes = align256((size_t)m * k * 2);
+    half* xhq = reinterpret_cast<half*>(s);
+    half* xhk = reinterpret_cast<half*>(s + xh_bytes);
+    half* xhv = reinterpret_cast<half*>(s + 2 * xh_bytes);
+    void* w = s + 3 * xh_bytes;
+    void* c = s + 3 * xh_bytes + align256((size_t)k * nmax * 2);
+    const dim3 grid((unsigned)m, (unsigned)((k / 128 + 3) / 4));
+    rot_in_triple_kernel<<<grid, 128, 0, st>>>(x, x_dtype, static_cast<const half*>(suhq),
+                                              static_cast<const half*>(suhk), static_cast<const half*>(suhv), xhq, xhk,
+                                              xhv, k);
+    int rc = GB_CHECK_LAUNCH();
+    if (!rc) rc = dispatch_unpack(bits_q, cb_q, static_cast<const uint32_t*>(tq), reinterpret_cast<half*>(w), k, nq, st);
+    if (!rc) rc = gb_exl3_prefill_gemm_pinned(xhq, w, c, m, k, nq, stream);
+    if (!rc) rc = gb_exl3_rotate_out(c, svhq, bq, yq, y_dtype, m, nq, stream);
+    if (!rc) rc = dispatch_unpack(bits_k, cb_k, static_cast<const uint32_t*>(tk), reinterpret_cast<half*>(w), k, nk, st);
+    if (!rc) rc = gb_exl3_prefill_gemm_pinned(xhk, w, c, m, k, nk, stream);
+    if (!rc) rc = gb_exl3_rotate_out(c, svhk, bk, yk, y_dtype, m, nk, stream);
+    if (!rc) rc = dispatch_unpack(bits_v, cb_v, static_cast<const uint32_t*>(tv), reinterpret_cast<half*>(w), k, nv, st);
+    if (!rc) rc = gb_exl3_prefill_gemm_pinned(xhv, w, c, m, k, nv, stream);
+    if (!rc) rc = gb_exl3_rotate_out(c, svhv, bv, yv, y_dtype, m, nv, stream);
+    return rc;
+}
+
+// Scratch of gb_exl3_prefill_pinned_fp8_qkv: three quantized input planes [m_pad, k] E4M3, one W_q8 [k, max n] E4M3,
+// one c [m_pad, max n] (bf16 or fp32) and three per-row scale vectors [m] fp32, each 256-aligned.
+static size_t qkv_fp8_scratch_bytes(int m, int k, int nq, int nk, int nv) {
+    const size_t mp = (size_t)fp8_m_pad(m);
+    const int nmax = nq > nk ? (nq > nv ? nq : nv) : (nk > nv ? nk : nv);
+    return 3 * align256(mp * k) + align256((size_t)k * nmax) + fp8_c_bytes((int)mp, nmax) + 3 * align256((size_t)m * 4);
+}
+
+GB_EXPORT size_t gb_exl3_prefill_fp8_qkv_scratch_bytes(int m, int k, int nq, int nk, int nv) {
+    if (m < 1 || k <= 0 || nq <= 0 || nk <= 0 || nv <= 0) return 0;
+    return qkv_fp8_scratch_bytes(m, k, nq, nk, nv);
+}
+
+GB_EXPORT int gb_exl3_prefill_pinned_fp8_qkv(
+    const void* tq, const void* suhq, const void* svhq, const void* bq, const void* tk, const void* suhk,
+    const void* svhk, const void* bk, const void* tv, const void* suhv, const void* svhv, const void* bv,
+    const void* x, int x_dtype, void* yq, void* yk, void* yv, int y_dtype, int m, int k, int nq, int nk, int nv,
+    int k2_q, int cb_q, int k2_k, int cb_k, int k2_v, int cb_v, void* scratch, size_t scratch_bytes, void* stream) {
+    if (m < 1 || k <= 0 || nq <= 0 || nk <= 0 || nv <= 0 || k % 128 || nq % 128 || nk % 128 || nv % 128 ||
+        !shape_ok_k2(k, nq, k2_q, cb_q) || !shape_ok_k2(k, nk, k2_k, cb_k) || !shape_ok_k2(k, nv, k2_v, cb_v) ||
+        !dtype_ok(x_dtype) || !dtype_ok(y_dtype) || k > kQuantMaxK || !tq || !suhq || !svhq || !tk || !suhk ||
+        !svhk || !tv || !suhv || !svhv || !x || !yq || !yk || !yv || !scratch ||
+        scratch_bytes < qkv_fp8_scratch_bytes(m, k, nq, nk, nv))
+        return (int)cudaErrorInvalidValue;
+    cudaStream_t st = gb_stream(stream);
+    const int m_pad = fp8_m_pad(m);
+    const int nmax = nq > nk ? (nq > nv ? nq : nv) : (nk > nv ? nk : nv);
+    char* s = static_cast<char*>(scratch);
+    const size_t xq_bytes = align256((size_t)m_pad * k);
+    __nv_fp8_e4m3* xqq = reinterpret_cast<__nv_fp8_e4m3*>(s);
+    __nv_fp8_e4m3* xqk = reinterpret_cast<__nv_fp8_e4m3*>(s + xq_bytes);
+    __nv_fp8_e4m3* xqv = reinterpret_cast<__nv_fp8_e4m3*>(s + 2 * xq_bytes);
+    __nv_fp8_e4m3* wq8 = reinterpret_cast<__nv_fp8_e4m3*>(s + 3 * xq_bytes);
+    char* c = reinterpret_cast<char*>(wq8) + align256((size_t)k * nmax);
+    const size_t c_bytes = fp8_c_bytes(m_pad, nmax);
+    float* rsq = reinterpret_cast<float*>(c + c_bytes);
+    float* rsk = reinterpret_cast<float*>(reinterpret_cast<char*>(rsq) + align256((size_t)m * 4));
+    float* rsv = reinterpret_cast<float*>(reinterpret_cast<char*>(rsk) + align256((size_t)m * 4));
+    const int c_bf16 = fp8_c_bf16() ? 1 : 0;
+    int rc = rot_in_quant_e4m3_triple(x, x_dtype, static_cast<const half*>(suhq), static_cast<const half*>(suhk),
+                                      static_cast<const half*>(suhv), xqq, rsq, xqk, rsk, xqv, rsv, m, m_pad, k, st);
+    if (rc) return rc;
+    const float wscale_q = fp8_weight_scale(cb_q), wscale_k = fp8_weight_scale(cb_k),
+                wscale_v = fp8_weight_scale(cb_v);
+    rc = dispatch_unpack_e4m3_k2(k2_q, cb_q, static_cast<const uint32_t*>(tq), wq8, k, nq, 1.f / wscale_q, st);
+    if (rc) return rc;
+    rc = run_fp8_gemm(wq8, xqq, c, m_pad, k, nq, c_bf16, st);
+    if (rc) return rc;
+    const half* svq = static_cast<const half*>(svhq);
+    const half* biq = static_cast<const half*>(bq);
+    if (c_bf16)
+        rc = rotate_out_bf16(reinterpret_cast<const __nv_bfloat16*>(c), svq, biq, yq, y_dtype, m, nq, 1, st, rsq,
+                             wscale_q / 448.f);
+    else
+        rc = rotate_out(reinterpret_cast<const float*>(c), svq, biq, yq, y_dtype, m, nq, 1, st, false, rsq,
+                        wscale_q / 448.f);
+    if (rc) return rc;
+    rc = dispatch_unpack_e4m3_k2(k2_k, cb_k, static_cast<const uint32_t*>(tk), wq8, k, nk, 1.f / wscale_k, st);
+    if (rc) return rc;
+    rc = run_fp8_gemm(wq8, xqk, c, m_pad, k, nk, c_bf16, st);
+    if (rc) return rc;
+    const half* svk = static_cast<const half*>(svhk);
+    const half* bik = static_cast<const half*>(bk);
+    if (c_bf16)
+        rc = rotate_out_bf16(reinterpret_cast<const __nv_bfloat16*>(c), svk, bik, yk, y_dtype, m, nk, 1, st, rsk,
+                             wscale_k / 448.f);
+    else
+        rc = rotate_out(reinterpret_cast<const float*>(c), svk, bik, yk, y_dtype, m, nk, 1, st, false, rsk,
+                        wscale_k / 448.f);
+    if (rc) return rc;
+    rc = dispatch_unpack_e4m3_k2(k2_v, cb_v, static_cast<const uint32_t*>(tv), wq8, k, nv, 1.f / wscale_v, st);
+    if (rc) return rc;
+    rc = run_fp8_gemm(wq8, xqv, c, m_pad, k, nv, c_bf16, st);
+    if (rc) return rc;
+    const half* svv = static_cast<const half*>(svhv);
+    const half* biv = static_cast<const half*>(bv);
+    if (c_bf16)
+        return rotate_out_bf16(reinterpret_cast<const __nv_bfloat16*>(c), svv, biv, yv, y_dtype, m, nv, 1, st, rsv,
+                               wscale_v / 448.f);
+    return rotate_out(reinterpret_cast<const float*>(c), svv, biv, yv, y_dtype, m, nv, 1, st, false, rsv,
+                      wscale_v / 448.f);
+}
+
+// --- fused attn_head_gate + o_proj + post-operator residual/norm sandwich (prefill wave 11) ------------------------
+//
+// The attention output gate (`attn_head_gate_k`, lfm3_ops.cu) scaled each head of attn_out by its sigmoid gate, stored
+// the gated bf16 plane to DRAM, and o_proj's input rotation read it straight back. `rot_in_gated_kernel` /
+// `rot_in_gated_quant_e4m3_kernel` fuse the gate, the rotation against o_proj's suh, and the E4M3 quantize into one
+// launch (head_dim is a multiple of 128, so each head is whole 128-wide Hadamard blocks and its gate is computed once
+// per block), then the single arms' exact GEMM and fused `rotate_out_rmsnorm_add_norm` epilogue finish the layer.
+// Bits: attn_head_gate on `ao`, then `gb_exl3_prefill_pinned[_fp8]_rmsnorm_add_norm`, bit for bit.
+
+GB_EXPORT int gb_exl3_prefill_pinned_gated_rmsnorm_add_norm(
+    const void* ao, const void* gate_x, const void* gate_w, int heads, int head_dim, const void* trellis,
+    const void* suh, const void* svh, const void* bias, void* resid, const void* gamma1, const void* gamma2,
+    void* normed, float eps, int m, int n, int bits, int codebook, void* scratch, size_t scratch_bytes, void* stream) {
+    const int k = heads * head_dim;
+    if (m < 1 || heads <= 0 || head_dim <= 0 || (head_dim & 127) || n <= 0 || n > kQuantMaxK || k % 128 ||
+        !shape_ok(k, n, bits, codebook) || !ao || !gate_x || !gate_w || !trellis || !suh || !svh || !resid ||
+        !gamma1 || (gamma2 != nullptr && !normed) || !scratch || scratch_bytes < gb_exl3_prefill_scratch_bytes(m, k, n))
+        return (int)cudaErrorInvalidValue;
+    cudaStream_t st = gb_stream(stream);
+    char* s = static_cast<char*>(scratch);
+    void* xh = s;
+    void* w = s + align256((size_t)m * k * 2);
+    void* c = s + align256((size_t)m * k * 2) + align256((size_t)k * n * 2);
+    const dim3 grid((unsigned)m, (unsigned)((k / 128 + 3) / 4));
+    rot_in_gated_kernel<<<grid, 128, 0, st>>>(static_cast<const uint16_t*>(ao), static_cast<const uint16_t*>(gate_x),
+                                              static_cast<const uint16_t*>(gate_w), static_cast<const half*>(suh),
+                                              static_cast<half*>(xh), k, n, head_dim);
+    int rc = GB_CHECK_LAUNCH();
+    if (!rc) rc = dispatch_unpack(bits, codebook, static_cast<const uint32_t*>(trellis), static_cast<half*>(w), k, n, st);
+    if (!rc) rc = gb_exl3_prefill_gemm_pinned(xh, w, c, m, k, n, stream);
+    if (!rc)
+        rc = rotate_out_rmsnorm_add_norm<float>(
+            static_cast<const float*>(c), static_cast<const half*>(svh), static_cast<const half*>(bias), nullptr, 1.f,
+            static_cast<uint16_t*>(resid), static_cast<const uint16_t*>(gamma1), static_cast<const uint16_t*>(gamma2),
+            static_cast<uint16_t*>(normed), m, n, eps, st);
+    return rc;
+}
+
+GB_EXPORT int gb_exl3_prefill_pinned_fp8_gated_rmsnorm_add_norm(
+    const void* ao, const void* gate_x, const void* gate_w, int heads, int head_dim, const void* trellis,
+    const void* suh, const void* svh, const void* bias, void* resid, const void* gamma1, const void* gamma2,
+    void* normed, float eps, int m, int n, int k2, int codebook, void* scratch, size_t scratch_bytes, void* stream) {
+    const int k = heads * head_dim;
+    if (m < 1 || heads <= 0 || head_dim <= 0 || (head_dim & 127) || n <= 0 || n > kQuantMaxK || k % 128 ||
+        !shape_ok_k2(k, n, k2, codebook) || !ao || !gate_x || !gate_w || !trellis || !suh || !svh || !resid ||
+        !gamma1 || (gamma2 != nullptr && !normed) || !scratch || scratch_bytes < fp8_scratch_bytes(m, k, n))
+        return (int)cudaErrorInvalidValue;
+    cudaStream_t st = gb_stream(stream);
+    const int m_pad = fp8_m_pad(m);
+    char* s = static_cast<char*>(scratch);
+    __nv_fp8_e4m3* wq8 = reinterpret_cast<__nv_fp8_e4m3*>(s + align256((size_t)m * k * 2));
+    __nv_fp8_e4m3* xq = reinterpret_cast<__nv_fp8_e4m3*>(s + align256((size_t)m * k * 2) + align256((size_t)k * n));
+    char* c = s + align256((size_t)m * k * 2) + align256((size_t)k * n) + align256((size_t)m_pad * k);
+    float* rs = reinterpret_cast<float*>(c + fp8_c_bytes(m_pad, n));
+    const int c_bf16 = fp8_c_bf16() ? 1 : 0;
+    rot_in_gated_quant_e4m3_kernel<<<m, 256, (size_t)k * 2, st>>>(
+        static_cast<const uint16_t*>(ao), static_cast<const uint16_t*>(gate_x), static_cast<const uint16_t*>(gate_w),
+        static_cast<const half*>(suh), xq, rs, k, n, head_dim);
+    int rc = GB_CHECK_LAUNCH();
+    if (rc) return rc;
+    if (m_pad > m && cudaMemsetAsync(xq + (size_t)m * k, 0, (size_t)(m_pad - m) * k, st) != cudaSuccess)
+        return (int)cudaErrorUnknown;
+    const float wscale = fp8_weight_scale(codebook);
+    rc = dispatch_unpack_e4m3_k2(k2, codebook, static_cast<const uint32_t*>(trellis), wq8, k, n, 1.f / wscale, st);
+    if (rc) return rc;
+    rc = run_fp8_gemm(wq8, xq, c, m_pad, k, n, c_bf16, st);
+    if (rc) return rc;
+    const half* sv = static_cast<const half*>(svh);
+    const half* bi = static_cast<const half*>(bias);
+    if (c_bf16)
+        return rotate_out_rmsnorm_add_norm<__nv_bfloat16>(
+            reinterpret_cast<const __nv_bfloat16*>(c), sv, bi, rs, wscale / 448.f, static_cast<uint16_t*>(resid),
+            static_cast<const uint16_t*>(gamma1), static_cast<const uint16_t*>(gamma2),
+            static_cast<uint16_t*>(normed), m, n, eps, st);
+    return rotate_out_rmsnorm_add_norm<float>(
+        reinterpret_cast<const float*>(c), sv, bi, rs, wscale / 448.f, static_cast<uint16_t*>(resid),
+        static_cast<const uint16_t*>(gamma1), static_cast<const uint16_t*>(gamma2), static_cast<uint16_t*>(normed), m,
+        n, eps, st);
+}
+
+// --- fused SwiGLU FFN entry points (prefill wave 7) ---------------------------------------------------------------
+//
+// y [m, hidden] = w2(SwiGLU(w1(x), w3(x))), with w1: [inter, hidden], w3: [inter, hidden], w2: [hidden, inter] (the
+// EXL3 k x n convention: hidden = w1.k = w3.k = w2.n, inter = w1.n = w3.n = w2.k). Self-contained scratch: c_gate,
+// c_up and w2's input plane all live inside it, and the gate / up / act [m, inter] activations never touch DRAM (see
+// the mega-epilogue comment above). Row invariant for the same reason the single-linear arms are; the output bits are
+// w1's forward_prefill_pinned[_fp8] output followed by w3's and then w2's forward_prefill_pinned[_fp8]_swiglu, bit for
+// bit (the tests prove it). Any k2 / codebook the single-linear arm takes, per weight.
+
+// Scratch of gb_exl3_prefill_pinned_ffn: [xh: m*max(hidden, inter) fp16][W_q: hidden*inter fp16][c_gate: m*cmax fp32]
+// [c_up: m*cmax fp32], each 256-aligned, cmax = max(hidden, inter). c_gate is reused for w2's [m, hidden] output and xh
+// for w1/w3's [m, hidden] input and then w2's [m, inter] input.
+static size_t ffn_scratch_bytes(int m, int hidden, int inter) {
+    const size_t cmax = (size_t)(inter > hidden ? inter : hidden);
+    return align256((size_t)m * cmax * 2) + align256((size_t)hidden * inter * 2) +
+           2 * align256((size_t)m * cmax * 4);
+}
+
+// Scratch of gb_exl3_prefill_pinned_fp8_ffn: [xq: m_pad*cmax E4M3][xq3: m_pad*hidden E4M3]
+// [W_q8: hidden*inter E4M3][c_gate: m_pad*cmax (bf16 or fp32)][c_up: m_pad*cmax (bf16 or fp32)][rs1: m fp32]
+// [rs3: m fp32][rs2: m fp32], each 256-aligned, m_pad = fp8_m_pad(m). xq / xq3 hold x's E4M3 rotations for w1 and w3
+// (rot_in_quant_e4m3_pair_kernel, one read of x for both), xq is then reused for w2's quantized SwiGLU input; c_gate
+// is reused for w2's [m_pad, hidden] output.
+static size_t ffn_fp8_scratch_bytes(int m, int hidden, int inter) {
+    const size_t mp = (size_t)fp8_m_pad(m);
+    const size_t cmax = (size_t)(inter > hidden ? inter : hidden);
+    return align256(mp * cmax) + align256(mp * (size_t)hidden) + align256((size_t)hidden * inter) +
+           2 * fp8_c_bytes((int)mp, (int)cmax) + 3 * align256((size_t)m * 4);
+}
+
+GB_EXPORT size_t gb_exl3_prefill_ffn_scratch_bytes(int m, int hidden, int inter) {
+    if (m < 1 || hidden <= 0 || inter <= 0) return 0;
+    return ffn_scratch_bytes(m, hidden, inter);
+}
+
+GB_EXPORT size_t gb_exl3_prefill_fp8_ffn_scratch_bytes(int m, int hidden, int inter) {
+    if (m < 1 || hidden <= 0 || inter <= 0) return 0;
+    return ffn_fp8_scratch_bytes(m, hidden, inter);
+}
+
+// Fused FP16 SwiGLU FFN: rot_in(w1) -> unpack(w1) -> pinned GEMM -> c_gate; the same for w3 -> c_up; the mega-epilogue
+// (rot_out(w1) + rot_out(w3) + SwiGLU + rot_in(w2) in one launch, writing w2's rotated fp16 input); unpack(w2) ->
+// pinned GEMM -> rotate_out. Bits: w1.forward_prefill_pinned(x) -> gate, w3.forward_prefill_pinned(x) -> up,
+// w2.forward_prefill_pinned_swiglu(gate, up) -> y, bit for bit.
+GB_EXPORT int gb_exl3_prefill_pinned_ffn(
+    const void* x, int x_dtype, const void* t1, const void* suh1, const void* svh1, const void* b1, const void* t3,
+    const void* suh3, const void* svh3, const void* b3, const void* t2, const void* suh2, const void* svh2,
+    const void* b2, void* y, int y_dtype, int m, int hidden, int inter, int k2_1, int cb1, int k2_3, int cb3,
+    int k2_2, int cb2, void* scratch, size_t scratch_bytes, void* stream) {
+    if (m < 1 || hidden <= 0 || inter <= 0 || hidden % 128 || inter % 128 || hidden > kQuantMaxK ||
+        inter > kQuantMaxK || !shape_ok_k2(hidden, inter, k2_1, cb1) || !shape_ok_k2(hidden, inter, k2_3, cb3) ||
+        !shape_ok_k2(inter, hidden, k2_2, cb2) || !dtype_ok(x_dtype) || !dtype_ok(y_dtype) || !x || !t1 || !suh1 ||
+        !svh1 || !t3 || !suh3 || !svh3 || !t2 || !suh2 || !svh2 || !y || !scratch ||
+        scratch_bytes < ffn_scratch_bytes(m, hidden, inter))
+        return (int)cudaErrorInvalidValue;
+    cudaStream_t st = gb_stream(stream);
+    const size_t cmax = (size_t)(inter > hidden ? inter : hidden);
+    char* s = static_cast<char*>(scratch);
+    half* xh = reinterpret_cast<half*>(s);
+    char* w = s + align256((size_t)m * cmax * 2);
+    char* ca = w + align256((size_t)hidden * inter * 2);
+    char* cb = ca + align256((size_t)m * cmax * 4);
+    int rc = rotate_in(x, x_dtype, suh1, xh, m, hidden, st);
+    if (!rc) rc = dispatch_unpack_k2(k2_1, cb1, static_cast<const uint32_t*>(t1), reinterpret_cast<half*>(w), hidden, inter, st);
+    if (!rc) rc = gb_exl3_prefill_gemm_pinned(xh, w, ca, m, hidden, inter, stream);
+    if (!rc) rc = rotate_in(x, x_dtype, suh3, xh, m, hidden, st);
+    if (!rc) rc = dispatch_unpack_k2(k2_3, cb3, static_cast<const uint32_t*>(t3), reinterpret_cast<half*>(w), hidden, inter, st);
+    if (!rc) rc = gb_exl3_prefill_gemm_pinned(xh, w, cb, m, hidden, inter, stream);
+    if (!rc) {
+        const dim3 grid((unsigned)m, (unsigned)((inter / 128 + 3) / 4));
+        rot_out_pair_swiglu_rot_in_kernel<<<grid, 128, 0, st>>>(
+            reinterpret_cast<const float*>(ca), reinterpret_cast<const float*>(cb), static_cast<const half*>(svh1),
+            static_cast<const half*>(b1), static_cast<const half*>(svh3), static_cast<const half*>(b3),
+            static_cast<const half*>(suh2), xh, inter);
+        rc = GB_CHECK_LAUNCH();
+    }
+    if (!rc) rc = dispatch_unpack_k2(k2_2, cb2, static_cast<const uint32_t*>(t2), reinterpret_cast<half*>(w), inter, hidden, st);
+    if (!rc) rc = gb_exl3_prefill_gemm_pinned(xh, w, ca, m, inter, hidden, stream);
+    if (!rc)
+        rc = rotate_out(reinterpret_cast<const float*>(ca), static_cast<const half*>(svh2), static_cast<const half*>(b2),
+                        y, y_dtype, m, hidden, 1, st);
+    return rc;
+}
+
+// Fused FP16 SwiGLU FFN + the layer's post-FFN residual/norm sandwich (`post_ffn_norm` -> resid, then the next
+// layer's operator_norm / final embedding_norm -> normed): instead of `rotate_out` storing `mlp_out` bf16 and
+// `lfm3_ops::rmsnorm_add_norm` reading it back, w2's epilogue runs `rotate_out_rmsnorm_add_norm` over its fp32 sum
+// with the same bits (the fused FFN's exact stages, then the fused epilogue above). `resid` [m, hidden] is updated
+// in place; `gamma2` / `normed` both null skips the second norm (the last layer's unused `embedding_norm`).
+GB_EXPORT int gb_exl3_prefill_pinned_ffn_rmsnorm_add_norm(
+    const void* x, int x_dtype, const void* t1, const void* suh1, const void* svh1, const void* b1, const void* t3,
+    const void* suh3, const void* svh3, const void* b3, const void* t2, const void* suh2, const void* svh2,
+    const void* b2, void* resid, const void* gamma1, const void* gamma2, void* normed, float eps, int m, int hidden,
+    int inter, int k2_1, int cb1, int k2_3, int cb3, int k2_2, int cb2, void* scratch, size_t scratch_bytes,
+    void* stream) {
+    if (m < 1 || hidden <= 0 || inter <= 0 || hidden % 128 || inter % 128 || hidden > kQuantMaxK ||
+        inter > kQuantMaxK || !shape_ok_k2(hidden, inter, k2_1, cb1) || !shape_ok_k2(hidden, inter, k2_3, cb3) ||
+        !shape_ok_k2(inter, hidden, k2_2, cb2) || !dtype_ok(x_dtype) || !x || !t1 || !suh1 || !svh1 || !t3 ||
+        !suh3 || !svh3 || !t2 || !suh2 || !svh2 || !resid || !gamma1 || (gamma2 != nullptr && !normed) || !scratch ||
+        scratch_bytes < ffn_scratch_bytes(m, hidden, inter))
+        return (int)cudaErrorInvalidValue;
+    cudaStream_t st = gb_stream(stream);
+    const size_t cmax = (size_t)(inter > hidden ? inter : hidden);
+    char* s = static_cast<char*>(scratch);
+    half* xh = reinterpret_cast<half*>(s);
+    char* w = s + align256((size_t)m * cmax * 2);
+    char* ca = w + align256((size_t)hidden * inter * 2);
+    char* cb = ca + align256((size_t)m * cmax * 4);
+    int rc = rotate_in(x, x_dtype, suh1, xh, m, hidden, st);
+    if (!rc) rc = dispatch_unpack_k2(k2_1, cb1, static_cast<const uint32_t*>(t1), reinterpret_cast<half*>(w), hidden, inter, st);
+    if (!rc) rc = gb_exl3_prefill_gemm_pinned(xh, w, ca, m, hidden, inter, stream);
+    if (!rc) rc = rotate_in(x, x_dtype, suh3, xh, m, hidden, st);
+    if (!rc) rc = dispatch_unpack_k2(k2_3, cb3, static_cast<const uint32_t*>(t3), reinterpret_cast<half*>(w), hidden, inter, st);
+    if (!rc) rc = gb_exl3_prefill_gemm_pinned(xh, w, cb, m, hidden, inter, stream);
+    if (!rc) {
+        const dim3 grid((unsigned)m, (unsigned)((inter / 128 + 3) / 4));
+        rot_out_pair_swiglu_rot_in_kernel<<<grid, 128, 0, st>>>(
+            reinterpret_cast<const float*>(ca), reinterpret_cast<const float*>(cb), static_cast<const half*>(svh1),
+            static_cast<const half*>(b1), static_cast<const half*>(svh3), static_cast<const half*>(b3),
+            static_cast<const half*>(suh2), xh, inter);
+        rc = GB_CHECK_LAUNCH();
+    }
+    if (!rc) rc = dispatch_unpack_k2(k2_2, cb2, static_cast<const uint32_t*>(t2), reinterpret_cast<half*>(w), inter, hidden, st);
+    if (!rc) rc = gb_exl3_prefill_gemm_pinned(xh, w, ca, m, inter, hidden, stream);
+    if (!rc)
+        rc = rotate_out_rmsnorm_add_norm<float>(
+            reinterpret_cast<const float*>(ca), static_cast<const half*>(svh2), static_cast<const half*>(b2), nullptr,
+            1.f, static_cast<uint16_t*>(resid), static_cast<const uint16_t*>(gamma1),
+            static_cast<const uint16_t*>(gamma2), static_cast<uint16_t*>(normed), m, hidden, eps, st);
+    return rc;
+}
+
+// Fused FP8 (E4M3) SwiGLU FFN: the same four stages as gb_exl3_prefill_pinned_fp8 per projection (one pair
+// rot_in_quant_e4m3 for w1 and w3 sharing x, E4M3 unpack, cublasLt FP8 GEMM into c_gate / c_up), then the
+// mega-epilogue finishes both c planes with the per-row dequant scales, computes the BF16 SwiGLU, rotates w2's input
+// and quantizes it per row to E4M3, then w2's unpack + GEMM + rotate_out. Bits: w1's forward_prefill_pinned_fp8 with
+// BF16 output, w3's the same, and w2's forward_prefill_pinned_fp8_swiglu, bit for bit. Any k2 / codebook per weight.
+// The shared body (through w2's GEMM) leaves its fp32/bf16 GEMM output in `out.ca` for the caller's epilogue.
+struct FfnFp8Out {
+    char* ca;
+    const float* rs2;
+    float wscale2;
+    int c_bf16;
+};
+
+static int ffn_fp8_prepare(const void* x, int x_dtype, const void* t1, const void* suh1, const void* svh1,
+                           const void* b1, const void* t3, const void* suh3, const void* svh3, const void* b3,
+                           const void* t2, const void* suh2, int m, int hidden, int inter, int k2_1, int cb1,
+                           int k2_3, int cb3, int k2_2, int cb2, void* scratch, cudaStream_t st, FfnFp8Out& out) {
+    const int m_pad = fp8_m_pad(m);
+    const size_t cmax = (size_t)(inter > hidden ? inter : hidden);
+    char* s = static_cast<char*>(scratch);
+    __nv_fp8_e4m3* xq = reinterpret_cast<__nv_fp8_e4m3*>(s);
+    __nv_fp8_e4m3* xq3 = reinterpret_cast<__nv_fp8_e4m3*>(s + align256((size_t)m_pad * cmax));
+    __nv_fp8_e4m3* wq8 = reinterpret_cast<__nv_fp8_e4m3*>(s + align256((size_t)m_pad * cmax) +
+                                                          align256((size_t)m_pad * (size_t)hidden));
+    char* ca = reinterpret_cast<char*>(wq8) + align256((size_t)hidden * inter);
+    char* cb = ca + fp8_c_bytes(m_pad, (int)cmax);
+    float* rs1 = reinterpret_cast<float*>(cb + fp8_c_bytes(m_pad, (int)cmax));
+    float* rs3 = reinterpret_cast<float*>(reinterpret_cast<char*>(rs1) + align256((size_t)m * 4));
+    float* rs2 = reinterpret_cast<float*>(reinterpret_cast<char*>(rs3) + align256((size_t)m * 4));
+    const int c_bf16 = fp8_c_bf16() ? 1 : 0;
+    const float wscale1 = fp8_weight_scale(cb1), wscale3 = fp8_weight_scale(cb3), wscale2 = fp8_weight_scale(cb2);
+    int rc = rot_in_quant_e4m3_pair(x, x_dtype, static_cast<const half*>(suh1), static_cast<const half*>(suh3), xq,
+                                    rs1, xq3, rs3, m, m_pad, hidden, st);
+    if (rc) return rc;
+    rc = dispatch_unpack_e4m3_k2(k2_1, cb1, static_cast<const uint32_t*>(t1), wq8, hidden, inter, 1.f / wscale1, st);
+    if (rc) return rc;
+    rc = run_fp8_gemm(wq8, xq, ca, m_pad, hidden, inter, c_bf16, st);
+    if (rc) return rc;
+    rc = dispatch_unpack_e4m3_k2(k2_3, cb3, static_cast<const uint32_t*>(t3), wq8, hidden, inter, 1.f / wscale3, st);
+    if (rc) return rc;
+    rc = run_fp8_gemm(wq8, xq3, cb, m_pad, hidden, inter, c_bf16, st);
+    if (rc) return rc;
+    const size_t epi_smem = (size_t)inter * 2;
+    if (c_bf16)
+        rot_out_pair_swiglu_rot_in_quant_e4m3_kernel<__nv_bfloat16><<<m, 256, epi_smem, st>>>(
+            reinterpret_cast<const __nv_bfloat16*>(ca), reinterpret_cast<const __nv_bfloat16*>(cb),
+            static_cast<const half*>(svh1), static_cast<const half*>(b1), rs1, wscale1 / 448.f,
+            static_cast<const half*>(svh3), static_cast<const half*>(b3), rs3, wscale3 / 448.f,
+            static_cast<const half*>(suh2), xq, rs2, inter);
+    else
+        rot_out_pair_swiglu_rot_in_quant_e4m3_kernel<float><<<m, 256, epi_smem, st>>>(
+            reinterpret_cast<const float*>(ca), reinterpret_cast<const float*>(cb), static_cast<const half*>(svh1),
+            static_cast<const half*>(b1), rs1, wscale1 / 448.f, static_cast<const half*>(svh3),
+            static_cast<const half*>(b3), rs3, wscale3 / 448.f, static_cast<const half*>(suh2), xq, rs2, inter);
+    rc = GB_CHECK_LAUNCH();
+    if (rc) return rc;
+    const size_t pad_bytes = (size_t)(m_pad - m);
+    if (pad_bytes && cudaMemsetAsync(xq + (size_t)m * inter, 0, pad_bytes * inter, st) != cudaSuccess)
+        return (int)cudaErrorUnknown;
+    rc = dispatch_unpack_e4m3_k2(k2_2, cb2, static_cast<const uint32_t*>(t2), wq8, inter, hidden, 1.f / wscale2, st);
+    if (rc) return rc;
+    rc = run_fp8_gemm(wq8, xq, ca, m_pad, inter, hidden, c_bf16, st);
+    if (rc) return rc;
+    out.ca = ca;
+    out.rs2 = rs2;
+    out.wscale2 = wscale2;
+    out.c_bf16 = c_bf16;
+    return 0;
+}
+
+GB_EXPORT int gb_exl3_prefill_pinned_fp8_ffn(
+    const void* x, int x_dtype, const void* t1, const void* suh1, const void* svh1, const void* b1, const void* t3,
+    const void* suh3, const void* svh3, const void* b3, const void* t2, const void* suh2, const void* svh2,
+    const void* b2, void* y, int y_dtype, int m, int hidden, int inter, int k2_1, int cb1, int k2_3, int cb3,
+    int k2_2, int cb2, void* scratch, size_t scratch_bytes, void* stream) {
+    if (m < 1 || hidden <= 0 || inter <= 0 || hidden % 128 || inter % 128 || hidden > kQuantMaxK ||
+        inter > kQuantMaxK || !shape_ok_k2(hidden, inter, k2_1, cb1) || !shape_ok_k2(hidden, inter, k2_3, cb3) ||
+        !shape_ok_k2(inter, hidden, k2_2, cb2) || !dtype_ok(x_dtype) || !dtype_ok(y_dtype) || !x || !t1 || !suh1 ||
+        !svh1 || !t3 || !suh3 || !svh3 || !t2 || !suh2 || !svh2 || !y || !scratch ||
+        scratch_bytes < ffn_fp8_scratch_bytes(m, hidden, inter))
+        return (int)cudaErrorInvalidValue;
+    cudaStream_t st = gb_stream(stream);
+    FfnFp8Out o{};
+    int rc = ffn_fp8_prepare(x, x_dtype, t1, suh1, svh1, b1, t3, suh3, svh3, b3, t2, suh2, m, hidden, inter, k2_1,
+                             cb1, k2_3, cb3, k2_2, cb2, scratch, st, o);
+    if (rc) return rc;
+    if (o.c_bf16)
+        return rotate_out_bf16(reinterpret_cast<const __nv_bfloat16*>(o.ca), static_cast<const half*>(svh2),
+                               static_cast<const half*>(b2), y, y_dtype, m, hidden, 1, st, o.rs2, o.wscale2 / 448.f);
+    return rotate_out(reinterpret_cast<const float*>(o.ca), static_cast<const half*>(svh2), static_cast<const half*>(b2),
+                      y, y_dtype, m, hidden, 1, st, false, o.rs2, o.wscale2 / 448.f);
+}
+
+// Fused FP8 SwiGLU FFN + the layer's post-FFN residual/norm sandwich (see gb_exl3_prefill_pinned_ffn_rmsnorm_add_norm):
+// w2's finished epilogue runs `rotate_out_rmsnorm_add_norm` over its bf16 / fp32 GEMM output with w2's dequant scales,
+// bit-identical to `forward_prefill_pinned_fp8_ffn` storing BF16 `mlp_out` followed by `lfm3_ops::rmsnorm_add_norm`.
+GB_EXPORT int gb_exl3_prefill_pinned_fp8_ffn_rmsnorm_add_norm(
+    const void* x, int x_dtype, const void* t1, const void* suh1, const void* svh1, const void* b1, const void* t3,
+    const void* suh3, const void* svh3, const void* b3, const void* t2, const void* suh2, const void* svh2,
+    const void* b2, void* resid, const void* gamma1, const void* gamma2, void* normed, float eps, int m, int hidden,
+    int inter, int k2_1, int cb1, int k2_3, int cb3, int k2_2, int cb2, void* scratch, size_t scratch_bytes,
+    void* stream) {
+    if (m < 1 || hidden <= 0 || inter <= 0 || hidden % 128 || inter % 128 || hidden > kQuantMaxK ||
+        inter > kQuantMaxK || !shape_ok_k2(hidden, inter, k2_1, cb1) || !shape_ok_k2(hidden, inter, k2_3, cb3) ||
+        !shape_ok_k2(inter, hidden, k2_2, cb2) || !dtype_ok(x_dtype) || !x || !t1 || !suh1 || !svh1 || !t3 ||
+        !suh3 || !svh3 || !t2 || !suh2 || !svh2 || !resid || !gamma1 || (gamma2 != nullptr && !normed) || !scratch ||
+        scratch_bytes < ffn_fp8_scratch_bytes(m, hidden, inter))
+        return (int)cudaErrorInvalidValue;
+    cudaStream_t st = gb_stream(stream);
+    FfnFp8Out o{};
+    int rc = ffn_fp8_prepare(x, x_dtype, t1, suh1, svh1, b1, t3, suh3, svh3, b3, t2, suh2, m, hidden, inter, k2_1,
+                             cb1, k2_3, cb3, k2_2, cb2, scratch, st, o);
+    if (rc) return rc;
+    if (o.c_bf16)
+        return rotate_out_rmsnorm_add_norm<__nv_bfloat16>(
+            reinterpret_cast<const __nv_bfloat16*>(o.ca), static_cast<const half*>(svh2),
+            static_cast<const half*>(b2), o.rs2, o.wscale2 / 448.f, static_cast<uint16_t*>(resid),
+            static_cast<const uint16_t*>(gamma1), static_cast<const uint16_t*>(gamma2),
+            static_cast<uint16_t*>(normed), m, hidden, eps, st);
+    return rotate_out_rmsnorm_add_norm<float>(
+        reinterpret_cast<const float*>(o.ca), static_cast<const half*>(svh2), static_cast<const half*>(b2), o.rs2,
+        o.wscale2 / 448.f, static_cast<uint16_t*>(resid), static_cast<const uint16_t*>(gamma1),
+        static_cast<const uint16_t*>(gamma2), static_cast<uint16_t*>(normed), m, hidden, eps, st);
+}
+
+// Fused single-linear + post-operator norm sandwich (o_proj / conv.out_proj): `gb_exl3_prefill_pinned`'s four steps
+// with its final `rotate_out` replaced by `rotate_out_rmsnorm_add_norm` (bf16 GEMM output bits folded straight into
+// the residual add + next norm). Bit-identical to `gb_exl3_prefill_pinned` writing BF16 `y` followed by
+// `lfm3_ops::rmsnorm_add_norm(y, gamma1, resid, gamma2, normed)`. `gamma2` and `normed` both null skips the second
+// norm; `resid` is updated in place and must not alias `normed`. Any `bits` / codebook the fp16 arm takes.
+GB_EXPORT int gb_exl3_prefill_pinned_rmsnorm_add_norm(
+    const void* x, int x_dtype, const void* trellis, const void* suh, const void* svh, const void* bias, void* resid,
+    const void* gamma1, const void* gamma2, void* normed, float eps, int m, int k, int n, int bits, int codebook,
+    void* scratch, size_t scratch_bytes, void* stream) {
+    if (m < 1 || !shape_ok(k, n, bits, codebook) || !dtype_ok(x_dtype) || n > kQuantMaxK || !x || !trellis || !suh ||
+        !svh || !resid || !gamma1 || (gamma2 != nullptr && !normed) || !scratch ||
+        scratch_bytes < gb_exl3_prefill_scratch_bytes(m, k, n))
+        return (int)cudaErrorInvalidValue;
+    char* s = static_cast<char*>(scratch);
+    void* xh = s;
+    void* w = s + align256((size_t)m * k * 2);
+    void* c = s + align256((size_t)m * k * 2) + align256((size_t)k * n * 2);
+    int rc = gb_exl3_rotate_in(x, x_dtype, suh, xh, m, k, stream);
+    if (!rc) rc = gb_exl3_reconstruct(trellis, w, k, n, bits, codebook, stream);
+    if (!rc) rc = gb_exl3_prefill_gemm_pinned(xh, w, c, m, k, n, stream);
+    if (!rc)
+        rc = rotate_out_rmsnorm_add_norm<float>(
+            static_cast<const float*>(c), static_cast<const half*>(svh), static_cast<const half*>(bias), nullptr, 1.f,
+            static_cast<uint16_t*>(resid), static_cast<const uint16_t*>(gamma1), static_cast<const uint16_t*>(gamma2),
+            static_cast<uint16_t*>(normed), m, n, eps, gb_stream(stream));
+    return rc;
+}
+
+// Fused single-linear + post-operator norm sandwich, E4M3 arm (see gb_exl3_prefill_pinned_rmsnorm_add_norm):
+// `gb_exl3_prefill_pinned_fp8`'s steps with the final rotate_out folded into `rotate_out_rmsnorm_add_norm` over the
+// bf16 / fp32 `c` plane and its per-row dequant scales. Bit-identical to `gb_exl3_prefill_pinned_fp8` with BF16
+// output followed by `lfm3_ops::rmsnorm_add_norm`. Any k2 (including the half-integer rates) and codebook.
+GB_EXPORT int gb_exl3_prefill_pinned_fp8_rmsnorm_add_norm(
+    const void* x, int x_dtype, const void* trellis, const void* suh, const void* svh, const void* bias, void* resid,
+    const void* gamma1, const void* gamma2, void* normed, float eps, int m, int k, int n, int k2, int codebook,
+    void* scratch, size_t scratch_bytes, void* stream) {
+    if (m < 1 || k <= 0 || n <= 0 || k % 128 || n % 128 || !shape_ok_k2(k, n, k2, codebook) || !dtype_ok(x_dtype) ||
+        k > kQuantMaxK || n > kQuantMaxK || !x || !trellis || !suh || !svh || !resid || !gamma1 ||
+        (gamma2 != nullptr && !normed) || !scratch || scratch_bytes < fp8_scratch_bytes(m, k, n))
+        return (int)cudaErrorInvalidValue;
+    cudaStream_t st = gb_stream(stream);
+    const int m_pad = fp8_m_pad(m);
+    char* s = static_cast<char*>(scratch);
+    __nv_fp8_e4m3* wq8 = reinterpret_cast<__nv_fp8_e4m3*>(s + align256((size_t)m * k * 2));
+    __nv_fp8_e4m3* xq = reinterpret_cast<__nv_fp8_e4m3*>(s + align256((size_t)m * k * 2) + align256((size_t)k * n));
+    char* c = s + align256((size_t)m * k * 2) + align256((size_t)k * n) + align256((size_t)m_pad * k);
+    float* rs = reinterpret_cast<float*>(c + fp8_c_bytes(m_pad, n));
+    const int c_bf16 = fp8_c_bf16() ? 1 : 0;
+    rot_in_quant_e4m3_kernel<<<m, 256, (size_t)k * 2, st>>>(
+        x, x_dtype, static_cast<const half*>(suh), xq, rs, k);
+    int rc = GB_CHECK_LAUNCH();
+    if (rc) return rc;
+    if (m_pad > m && cudaMemsetAsync(xq + (size_t)m * k, 0, (size_t)(m_pad - m) * k, st) != cudaSuccess)
+        return (int)cudaErrorUnknown;
+    const float wscale = fp8_weight_scale(codebook);
+    rc = dispatch_unpack_e4m3_k2(k2, codebook, static_cast<const uint32_t*>(trellis), wq8, k, n, 1.f / wscale, st);
+    if (rc) return rc;
+    rc = run_fp8_gemm(wq8, xq, c, m_pad, k, n, c_bf16, st);
+    if (rc) return rc;
+    const half* sv = static_cast<const half*>(svh);
+    const half* bi = static_cast<const half*>(bias);
+    if (c_bf16)
+        return rotate_out_rmsnorm_add_norm<__nv_bfloat16>(
+            reinterpret_cast<const __nv_bfloat16*>(c), sv, bi, rs, wscale / 448.f, static_cast<uint16_t*>(resid),
+            static_cast<const uint16_t*>(gamma1), static_cast<const uint16_t*>(gamma2),
+            static_cast<uint16_t*>(normed), m, n, eps, st);
+    return rotate_out_rmsnorm_add_norm<float>(
+        reinterpret_cast<const float*>(c), sv, bi, rs, wscale / 448.f, static_cast<uint16_t*>(resid),
+        static_cast<const uint16_t*>(gamma1), static_cast<const uint16_t*>(gamma2), static_cast<uint16_t*>(normed), m,
+        n, eps, st);
+}
+
+// Test/debug hook: gb_exl3_prefill_pinned_fp8 with the pre-fusion two-launch input stage (rotate_in_kernel into the
+// scratch's xh, then quant_rows_e4m3_kernel). Its output must equal the fused path bit for bit; the parity test uses
+// it as the reference.
+GB_EXPORT int gb_exl3_prefill_pinned_fp8_unfused(const void* x, int x_dtype, const void* trellis, const void* suh,
+                                                 const void* svh, const void* bias, void* y, int y_dtype, int m, int k,
+                                                 int n, int k2, int codebook, void* scratch, size_t scratch_bytes,
+                                                 void* stream) {
+    if (m < 1 || k <= 0 || n <= 0 || k % 128 || n % 128 || !shape_ok_k2(k, n, k2, codebook) || !dtype_ok(x_dtype) ||
+        !dtype_ok(y_dtype) || k > kQuantMaxK || !x || !trellis || !suh || !svh || !y || !scratch ||
+        scratch_bytes < fp8_scratch_bytes(m, k, n))
+        return (int)cudaErrorInvalidValue;
+    cudaStream_t st = gb_stream(stream);
+    const int m_pad = fp8_m_pad(m);
+    char* s = static_cast<char*>(scratch);
     half* xh = reinterpret_cast<half*>(s);
     __nv_fp8_e4m3* wq8 = reinterpret_cast<__nv_fp8_e4m3*>(s + align256((size_t)m * k * 2));
     __nv_fp8_e4m3* xq = reinterpret_cast<__nv_fp8_e4m3*>(s + align256((size_t)m * k * 2) + align256((size_t)k * n));
@@ -2081,10 +3685,8 @@ GB_EXPORT int gb_exl3_prefill_pinned_fp8(const void* x, int x_dtype, const void*
     const float wscale = fp8_weight_scale(codebook);
     rc = dispatch_unpack_e4m3_k2(k2, codebook, static_cast<const uint32_t*>(trellis), wq8, k, n, 1.f / wscale, st);
     if (rc) return rc;
-    rc = run_fp8_gemm(wq8, xq, c, m_pad, k, n, c_bf16, st);  // A = W_q [n, k], B = xq [k, m_pad], C [n, m_pad]
+    rc = run_fp8_gemm(wq8, xq, c, m_pad, k, n, c_bf16, st);
     if (rc) return rc;
-    // dequantization: xq holds q = x * 448 / s, W_q8 holds w * 448 / s_w (= w / s_w), so the epilogue's factor is
-    // (s / 448) * s_w
     const half* sv = static_cast<const half*>(svh);
     const half* bi = static_cast<const half*>(bias);
     if (c_bf16)
@@ -2167,16 +3769,14 @@ GB_EXPORT int gb_exl3_prefill_pinned_fp8_qrope(const void* x, int x_dtype, const
     cudaStream_t st = gb_stream(stream);
     const int m_pad = fp8_m_pad(m);
     char* s = static_cast<char*>(scratch);
-    half* xh = reinterpret_cast<half*>(s);
     __nv_fp8_e4m3* wq8 = reinterpret_cast<__nv_fp8_e4m3*>(s + align256((size_t)m * k * 2));
     __nv_fp8_e4m3* xq = reinterpret_cast<__nv_fp8_e4m3*>(s + align256((size_t)m * k * 2) + align256((size_t)k * n));
     char* c = s + align256((size_t)m * k * 2) + align256((size_t)k * n) + align256((size_t)m_pad * k);
     float* rs = reinterpret_cast<float*>(c + fp8_c_bytes(m_pad, n));
     const int c_bf16 = fp8_c_bf16() ? 1 : 0;
-    int rc = rotate_in(x, x_dtype, suh, xh, m, k, st);
-    if (rc) return rc;
-    quant_rows_e4m3_kernel<<<m, 256, (size_t)k * 2, st>>>(xh, xq, rs, k);
-    rc = GB_CHECK_LAUNCH();
+    rot_in_quant_e4m3_kernel<<<m, 256, (size_t)k * 2, st>>>(
+        x, x_dtype, static_cast<const half*>(suh), xq, rs, k);
+    int rc = GB_CHECK_LAUNCH();
     if (rc) return rc;
     if (m_pad > m && cudaMemsetAsync(xq + (size_t)m * k, 0, (size_t)(m_pad - m) * k, st) != cudaSuccess)
         return (int)cudaErrorUnknown;

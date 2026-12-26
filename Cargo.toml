@@ -5,7 +5,7 @@ members = ["crates/vision", "crates/sampling", "crates/exl3", "crates/spec", "cr
 [workspace.package]
 edition = "2021"
 rust-version = "1.89"
-version = "0.1.5"
+version = "0.1.6"
 publish = false
 license = "AGPL-3.0-only"
 

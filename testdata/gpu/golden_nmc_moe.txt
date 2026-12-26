@@ -7,3 +7,11 @@ shape 1 bits 5 4 rows 33 y ac8cd9aa5012eb94
 shape 2 bits 4 5 rows 1 y 5eb2c7fbf9064323
 shape 2 bits 4 5 rows 4 y 3f855068bde3839f
 shape 2 bits 4 5 rows 33 y 2f468d08a41d11a7
+call shape 0 bits 4 4 rows 300 y a5c55af780326a06
+call shape 0 bits 4 4 rows 2048 y 7d581c672d6fdc80
+call shape 1 bits 5 4 rows 300 y 96da1aec9978ecab
+call shape 1 bits 5 4 rows 2048 y 1ef58fb15d02fea6
+call shape 2 bits 4 5 rows 300 y fd26ab5eae5933ff
+call shape 2 bits 4 5 rows 2048 y 3da2f1286053ca6b
+call shape 3 bits 5 5 rows 300 y ec0f7a9eac37a2c7
+call shape 3 bits 5 5 rows 2048 y ba62ce98a872f99e

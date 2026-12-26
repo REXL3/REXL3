@@ -111,7 +111,8 @@ struct Args {
     chat_format: Option<String>,
     print_fingerprints: bool,
     print_crc32: bool,
-    /// `--plan`: print the Inkling-2 loop family's boot plan for the pack (bytes by class, slot plan, cache) and exit; no weight loads.
+    /// `--plan`: print the pack's boot plan from its family (Inkling-2 loop: bytes by class, slot plan, cache; NemoChonk: weights,
+    /// slot bytes and the slots that fit at each window) and exit; no weight loads. A family with no plan is refused by name.
     plan: bool,
     /// `--plan-json`: the plan as one JSON document instead of text.
     plan_json: bool,
@@ -897,8 +898,8 @@ fn print_fingerprints(a: &Args) -> Result<(), String> {
 /// would take, printed and followed by an exit: the pack's bytes by class, the slot plan and the cache at each window and rate.
 fn plan_report(a: &Args) -> Result<String, String> {
     let o = serve_options(a, None);
-    gb_model::families::inkling2_loop::bootplan::plan(&o, &a.plan_windows, &a.plan_expert_bits, a.plan_json)
-        .map_err(|e| e.to_string())
+    let q = gb_model::family::PlanQuery { windows: &a.plan_windows, expert_bits: &a.plan_expert_bits, json: a.plan_json };
+    gb_model::serve::boot_plan(&o, &q).map_err(|e| e.to_string())
 }
 
 /// `--capabilities`: the capability description as JSON on stdout. With `--model DIR`, the pack's family with the memory and schedule

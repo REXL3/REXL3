@@ -54,13 +54,19 @@ pub fn shard_table_for(
     cfg: &DeepseekV41Config,
     o: &crate::serve::ServeOptions,
 ) -> Result<ShardTable, ModelError> {
-    let rep = o.drafting && o.spec.uses_mtp();
-    Ok(shard_table(tp, cfg)?.with_replicated_nextn(rep))
+    let nextn_split_off = std::env::var("REXL3_DSV41_TP_NEXTN_SPLIT").ok().as_deref() == Some("0");
+    let rep = o.drafting && o.spec.uses_mtp() && (tp.ranks != 2 || nextn_split_off);
+    let split_bits = super::tp_arm::tp_split_from_env();
+    let interleave_env = std::env::var("REXL3_DSV41_TP_INTERLEAVE").ok();
+    let interleaved =
+        tp.ranks == 2 && (split_bits & super::tp_arm::SPLIT_MOE_PART) != 0 && interleave_env.as_deref() == Some("1");
+    Ok(shard_table(tp, cfg)?.with_replicated_nextn(rep).with_interleaved_trunk(interleaved))
 }
 
-/// The RoCE transport's step sites for DSV4.1: covers `o_gather` (32 KiB/row) and `y_swap` (60 KiB/row) from 1-row
-/// decode through 8-row DSpark verify windows and 128-row prefill chunks (up to 8 MiB).
-pub const ROCE_SITES: [usize; 9] = [32 << 10, 64 << 10, 128 << 10, 256 << 10, 512 << 10, 1 << 20, 2 << 20, 4 << 20, 8 << 20];
+/// The RoCE transport's step sites for DSV4.1: covers decode exchanges (32 KiB..1 MiB) through full 4096-row
+/// FP8/f16 prefill collectives (`olora_gather` 16 MiB, `moe_part` 20 MiB) in a single pipelined bulk call up to 24 MiB.
+pub const ROCE_SITES: [usize; 11] =
+    [32 << 10, 64 << 10, 128 << 10, 256 << 10, 512 << 10, 1 << 20, 2 << 20, 4 << 20, 8 << 20, 16 << 20, 24 << 20];
 
 /// Exports `NCCL_MAX_NCHANNELS=4` when it is not set: NCCL's own tuning is 3 to 10 times slower on the two-node fabric
 /// (`docs/NEMOTRON_TP.md` section 10.3) and a group whose ranks run different channel counts runs the slower schedule

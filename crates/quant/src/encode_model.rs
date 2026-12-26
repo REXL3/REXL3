@@ -18,11 +18,14 @@
 //! other inputs is refused by naming what changed.
 //!
 //! **Statistics.** A linear is encoded against its own qmap's H. One with fewer rows than the floor (default: its input width,
-//! the rank a full H needs) is refused unless `--cold pooled`, which uses the sum of the statistics of every routed expert's
-//! down projection of the same unit for a routed down projection, and still refuses any other. A linear the capture has no
-//! statistic for (the head, when the capture covered the decoder layers only) is refused unless `--missing-statistic identity`,
-//! which encodes it against the identity (every input weighs the same, the plain weight error). Every record says which
-//! statistic it used.
+//! the rank a full H needs) is refused unless `--cold pooled` (which uses the sum of the statistics of every routed expert's
+//! down projection of the same unit for a routed down projection, and still refuses any other or a pool below the floor) or
+//! `--cold shrink` (which shrinks a routed expert's own statistic toward its layer-input prior for gate/up or its unit's
+//! pooled expert activations for down, requiring that prior to meet the row floor, and still refuses any other linear). The
+//! shrink prior includes the expert's own calibration rows, so those rows count twice; the effect is small. A linear the
+//! capture has no statistic for (the head, when the capture covered the decoder layers only) is refused unless
+//! `--missing-statistic identity`, which encodes it against the identity (every input weighs the same, the plain weight error).
+//! Every record says which statistic it used.
 //!
 //! **Batched.** The linears of one qmap at one width and one shape share a prepared statistic and go to the encoder together
 //! ([`Encoder::encode_batch`]); the device encoder quantizes them one at a time on main (`core::quantize`), and the batched
@@ -87,6 +90,35 @@ pub trait Encoder {
 pub struct CoreEncoder {
     pub gpu: crate::core::dev::Gpu,
     pub seed: u64,
+    /// Diagonal regularisation of the statistic, forwarded to `core::Options` (`--sigma-reg`).
+    pub sigma_reg: f64,
+    /// Refuse a refit that makes the proxy error worse, forwarded to `core::Options` (`--refit-guard`).
+    pub refit_guard: bool,
+}
+
+impl CoreEncoder {
+    pub fn new(gpu: crate::core::dev::Gpu, seed: u64) -> Self {
+        let o = crate::core::Options::new(4.0);
+        Self { gpu, seed, sigma_reg: o.sigma_reg, refit_guard: o.refit_guard }
+    }
+
+    fn options(&self, bits: f64) -> Result<crate::core::Options, String> {
+        if !self.sigma_reg.is_finite() || self.sigma_reg < 0.0 {
+            return Err(format!("sigma_reg {} must be finite and non-negative", self.sigma_reg));
+        }
+        let mut o = crate::core::Options::new(bits);
+        o.sigma_reg = self.sigma_reg;
+        o.refit_guard = self.refit_guard;
+        Ok(o)
+    }
+}
+
+fn core_description(seed: u64, sigma_reg: f64, refit_guard: bool) -> Value {
+    let mut o = crate::core::Options::new(4.0);
+    o.sigma_reg = sigma_reg;
+    o.refit_guard = refit_guard;
+    json!({"encoder": "core", "seed": seed, "energy_order": o.energy_order, "refit": o.refit, "refit_guard": o.refit_guard,
+           "sigma_reg": o.sigma_reg})
 }
 
 impl Encoder for CoreEncoder {
@@ -94,12 +126,12 @@ impl Encoder for CoreEncoder {
 
     fn prepare(&mut self, label: &str, stat: &Stat, bits: f64) -> Result<Self::Prepared, String> {
         let su = crate::core::signs_named(self.seed, &format!("su:{label}"), stat.k);
-        let opts = crate::core::Options::new(bits);
+        let opts = self.options(bits)?;
         crate::core::prepare(&self.gpu, stat.h_sum.as_deref(), stat.k, stat.rows, &su, &opts).map_err(|e| e.to_string())
     }
 
     fn encode_batch(&mut self, prep: &Self::Prepared, items: &[(&str, &Weight)], bits: f64) -> Result<Vec<Encoded>, String> {
-        let opts = crate::core::Options::new(bits);
+        let opts = self.options(bits)?;
         let b = opts.bits().map_err(|e| e.to_string())?;
         let mut out = Vec::with_capacity(items.len());
         // one at a time: `core::quantize_batch` (same outputs, one batched rounding pass per shape) replaces this loop
@@ -113,9 +145,7 @@ impl Encoder for CoreEncoder {
     }
 
     fn describe(&self) -> Value {
-        let o = crate::core::Options::new(4.0);
-        json!({"encoder": "core", "seed": self.seed, "energy_order": o.energy_order, "refit": o.refit, "refit_guard": o.refit_guard,
-               "sigma_reg": o.sigma_reg})
+        core_description(self.seed, self.sigma_reg, self.refit_guard)
     }
 }
 
@@ -125,6 +155,9 @@ pub enum Cold {
     Refuse,
     /// a routed expert's down projection takes its unit's pooled statistic; any other linear is still refused
     Pooled,
+    /// a routed expert's statistic shrinks toward its layer-input (gate/up) or pooled-activation (down) prior when that prior
+    /// meets the row floor; any other linear is still refused
+    Shrink,
 }
 
 /// What to do with a linear the capture has no statistic for.
@@ -146,23 +179,41 @@ pub struct Settings {
     pub limit: Option<usize>,
 }
 
+impl Default for Settings {
+    fn default() -> Self {
+        Self { floor: None, cold: Cold::Refuse, missing: Missing::Refuse, limit: None }
+    }
+}
+
 impl Settings {
     fn json(&self) -> Value {
         json!({
             "floor": self.floor.map(|f| json!(f)).unwrap_or(json!("input width")),
-            "cold": match self.cold { Cold::Refuse => "refuse", Cold::Pooled => "pooled" },
+            "cold": match self.cold { Cold::Refuse => "refuse", Cold::Pooled => "pooled", Cold::Shrink => "shrink" },
             "missing_statistic": match self.missing { Missing::Refuse => "refuse", Missing::Identity => "identity" },
         })
     }
 }
 
 /// Where a linear's statistic comes from.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum StatRef {
     /// its own qmap in module `module`
     Own { module: u64, qmap: String, rows: u64 },
     /// the sum of these qmaps of module `module` (a routed unit's down projections)
     Pooled { module: u64, qmaps: Vec<String>, rows: u64 },
+    /// its own qmap shrunk toward a stronger prior: `H_own + alpha * H_prior`, treated as `floor` rows
+    Shrunk {
+        module: u64,
+        qmap: String,
+        rows: u64,
+        /// `layer_input` for a routed gate/up projection, `pooled_mid` for a routed down projection
+        prior_kind: String,
+        prior_qmaps: Vec<String>,
+        prior_rows: u64,
+        alpha: f64,
+        floor: u64,
+    },
     /// none
     Identity,
 }
@@ -174,6 +225,11 @@ impl StatRef {
             StatRef::Pooled { module, qmaps, rows } => {
                 json!({"kind": "pooled", "module": module, "qmaps": qmaps.len(), "first": qmaps.first(), "rows": rows})
             }
+            StatRef::Shrunk { module, qmap, rows, prior_kind, prior_qmaps, prior_rows, alpha, floor } => json!({
+                "kind": "shrunk", "module": module, "qmap": qmap, "rows": rows, "prior": prior_kind,
+                "prior_qmaps": prior_qmaps.len(), "prior_first": prior_qmaps.first(), "prior_rows": prior_rows,
+                "alpha": alpha, "effective_rows": floor,
+            }),
             StatRef::Identity => json!({"kind": "identity"}),
         }
     }
@@ -181,12 +237,14 @@ impl StatRef {
         match self {
             StatRef::Own { qmap, .. } => qmap.clone(),
             StatRef::Pooled { qmaps, .. } => format!("pooled:{}", qmaps.first().map(String::as_str).unwrap_or("")),
+            // every expert's qmap shrinks by its own alpha; gate and up of one expert still share their one input qmap
+            StatRef::Shrunk { qmap, .. } => format!("shrunk:{qmap}"),
             StatRef::Identity => format!("identity:{key}"),
         }
     }
     fn module(&self) -> Option<u64> {
         match self {
-            StatRef::Own { module, .. } | StatRef::Pooled { module, .. } => Some(*module),
+            StatRef::Own { module, .. } | StatRef::Pooled { module, .. } | StatRef::Shrunk { module, .. } => Some(*module),
             StatRef::Identity => None,
         }
     }
@@ -326,11 +384,19 @@ pub fn plan(
         Some(d) => capture_index(d)?,
         None => (BTreeMap::new(), BTreeMap::new(), "none".to_string()),
     };
-    // a routed unit's down projections, for the pooled statistic
+    // a routed unit's down projections, for the pooled statistic and shrinkage activation prior; and its gate/up
+    // projections' layer-input prior for `--cold shrink`
     let mut unit_downs: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut expert_inputs: BTreeMap<String, String> = BTreeMap::new();
     for u in &inv.units {
-        if let Unit::Routed { experts, .. } = u {
+        if let Unit::Routed { name, experts, .. } = u {
+            let base = name.strip_suffix(".experts").unwrap_or(name);
+            let layer_input = format!("{base}.input");
             let downs: Vec<String> = experts.iter().map(|e| e[2].key.clone()).collect();
+            for e in experts {
+                expert_inputs.insert(e[0].key.clone(), layer_input.clone());
+                expert_inputs.insert(e[1].key.clone(), layer_input.clone());
+            }
             for d in &downs {
                 unit_downs.insert(d.clone(), downs.clone());
             }
@@ -380,27 +446,93 @@ pub fn plan(
             let own = by_key.get(&l.key).map(|(m, q)| (*m, q.clone(), qmap_rows(&modules[m], q).unwrap_or(0)));
             let stat = match own {
                 Some((module, qmap, rows)) if rows >= floor && rows > 0 => StatRef::Own { module, qmap, rows },
-                Some((module, qmap, rows)) => match (s.cold, unit_downs.get(&l.key)) {
-                    (Cold::Pooled, Some(downs)) => {
-                        let mut qmaps: Vec<String> = downs
-                            .iter()
-                            .filter_map(|d| by_key.get(d))
-                            .filter(|(m, _)| *m == module)
-                            .map(|(_, q)| q.clone())
-                            .collect::<BTreeSet<_>>()
-                            .into_iter()
-                            .collect();
-                        qmaps.sort();
-                        let rows: u64 = qmaps.iter().filter_map(|q| qmap_rows(&modules[&module], q)).sum();
-                        if rows < floor {
-                            problems.push(format!("{}: cold ({rows} pooled rows, floor {floor})", l.key));
+                Some((module, qmap, rows)) => match s.cold {
+                    Cold::Pooled => match unit_downs.get(&l.key) {
+                        Some(downs) => {
+                            let mut qmaps: Vec<String> = downs
+                                .iter()
+                                .filter_map(|d| by_key.get(d))
+                                .filter(|(m, _)| *m == module)
+                                .map(|(_, q)| q.clone())
+                                .collect::<BTreeSet<_>>()
+                                .into_iter()
+                                .collect();
+                            qmaps.sort();
+                            let rows: u64 = qmaps.iter().filter_map(|q| qmap_rows(&modules[&module], q)).sum();
+                            if rows < floor {
+                                problems.push(format!("{}: cold ({rows} pooled rows, floor {floor})", l.key));
+                                continue;
+                            }
+                            StatRef::Pooled { module, qmaps, rows }
+                        }
+                        None => {
+                            problems.push(format!(
+                                "{}: cold: qmap {qmap} has {rows} rows, under the floor of {floor} (add calibration rows, lower --floor, or --cold pooled for routed down projections)",
+                                l.key
+                            ));
                             continue;
                         }
-                        StatRef::Pooled { module, qmaps, rows }
+                    },
+                    Cold::Shrink => {
+                        let prior = if let Some(downs) = unit_downs.get(&l.key) {
+                            let qmaps: Vec<String> = downs
+                                .iter()
+                                .filter_map(|d| by_key.get(d))
+                                .filter(|(m, _)| *m == module)
+                                .map(|(_, q)| q.clone())
+                                .collect::<BTreeSet<_>>()
+                                .into_iter()
+                                .collect();
+                            let prior_rows: u64 = qmaps.iter().filter_map(|q| qmap_rows(&modules[&module], q)).sum();
+                            Some(("pooled_mid", qmaps, prior_rows))
+                        } else if let Some(input) = expert_inputs.get(&l.key) {
+                            modules[&module].info["qmaps"]
+                                .get(input)
+                                .filter(|entry| entry.get("k").and_then(Value::as_u64).is_none_or(|k| k == l.inputs as u64))
+                                .map(|_| ("layer_input", vec![input.clone()], qmap_rows(&modules[&module], input).unwrap_or(0)))
+                        } else {
+                            None
+                        };
+                        match prior {
+                            Some((prior_kind, prior_qmaps, prior_rows))
+                                if floor > rows && !prior_qmaps.is_empty() && prior_rows >= floor =>
+                            {
+                                let pseudo = floor - rows;
+                                let alpha = pseudo as f64 / prior_rows as f64;
+                                StatRef::Shrunk {
+                                    module,
+                                    qmap,
+                                    rows,
+                                    prior_kind: prior_kind.into(),
+                                    prior_qmaps,
+                                    prior_rows,
+                                    alpha,
+                                    floor,
+                                }
+                            }
+                            Some((prior_kind, prior_qmaps, prior_rows)) if !prior_qmaps.is_empty() && floor > rows => {
+                                problems.push(format!(
+                                    "{}: cold: {prior_kind} prior has {prior_rows} rows, under the floor of {floor}",
+                                    l.key
+                                ));
+                                continue;
+                            }
+                            _ if floor == 0 => {
+                                problems.push(format!("{}: cold: qmap {qmap} has {rows} rows (cannot shrink to floor 0)", l.key));
+                                continue;
+                            }
+                            _ => {
+                                problems.push(format!(
+                                    "{}: cold: qmap {qmap} has {rows} rows, under the floor of {floor} (no layer-input or pooled-expert prior statistic)",
+                                    l.key
+                                ));
+                                continue;
+                            }
+                        }
                     }
-                    _ => {
+                    Cold::Refuse => {
                         problems.push(format!(
-                            "{}: cold: qmap {qmap} has {rows} rows, under the floor of {floor} (add calibration rows, lower --floor, or --cold pooled for routed down projections)",
+                            "{}: cold: qmap {qmap} has {rows} rows, under the floor of {floor} (add calibration rows, lower --floor, --cold pooled for routed down projections, or --cold shrink for routed experts)",
                             l.key
                         ));
                         continue;
@@ -474,8 +606,39 @@ pub fn read_weight(src: &Source, t: &Task) -> Result<Weight, String> {
     Ok(Weight { k: t.k, n: t.n, w })
 }
 
-/// The statistic of `stat` for a linear of `k0` inputs, padded to `k`.
-fn read_stat(modules_h: &BTreeMap<String, Vec<f32>>, stat: &StatRef, k0: usize, k: usize) -> Result<Stat, String> {
+/// One qmap's H of a linear of `k0` inputs.
+fn qmap_h<'a>(modules_h: &'a BTreeMap<String, Vec<f32>>, q: &str, k0: usize) -> Result<&'a Vec<f32>, String> {
+    let h = modules_h.get(q).ok_or_else(|| format!("qmap {q}: not in hessians.safetensors"))?;
+    if h.len() != k0 * k0 {
+        return Err(format!("qmap {q}: {} values, a linear of {k0} inputs needs [{k0}, {k0}]", h.len()));
+    }
+    if let Some(i) = h.iter().position(|v| !v.is_finite()) {
+        return Err(format!("qmap {q}: element {i} is not finite"));
+    }
+    Ok(h)
+}
+
+/// The sum of these qmaps, in the order given: zeros, then each matrix added element-wise. The same loop a fresh
+/// `read_stat` uses, so a cached sum is bit-identical to summing again.
+fn sum_qmaps(modules_h: &BTreeMap<String, Vec<f32>>, qmaps: &[String], k0: usize) -> Result<Vec<f32>, String> {
+    let mut sum = vec![0f32; k0 * k0];
+    for q in qmaps {
+        for (s, v) in sum.iter_mut().zip(qmap_h(modules_h, q, k0)?) {
+            *s += *v;
+        }
+    }
+    Ok(sum)
+}
+
+/// The statistic of `stat` for a linear of `k0` inputs, padded to `k`. `cached_prior` is the already-summed shrink prior
+/// of `k0 * k0` values, when `run` has one for this unit and width.
+fn read_stat(
+    modules_h: &BTreeMap<String, Vec<f32>>,
+    stat: &StatRef,
+    k0: usize,
+    k: usize,
+    cached_prior: Option<&[f32]>,
+) -> Result<Stat, String> {
     let padded = |h: &[f32]| {
         let mut out = vec![0f32; k * k];
         for i in 0..k0 {
@@ -483,26 +646,35 @@ fn read_stat(modules_h: &BTreeMap<String, Vec<f32>>, stat: &StatRef, k0: usize, 
         }
         out
     };
-    let get = |q: &str| -> Result<&Vec<f32>, String> {
-        let h = modules_h.get(q).ok_or_else(|| format!("qmap {q}: not in hessians.safetensors"))?;
-        if h.len() != k0 * k0 {
-            return Err(format!("qmap {q}: {} values, a linear of {k0} inputs needs [{k0}, {k0}]", h.len()));
-        }
-        if let Some(i) = h.iter().position(|v| !v.is_finite()) {
-            return Err(format!("qmap {q}: element {i} is not finite"));
-        }
-        Ok(h)
-    };
     match stat {
-        StatRef::Own { qmap, rows, .. } => Ok(Stat { k, rows: *rows, h_sum: Some(padded(get(qmap)?)) }),
+        StatRef::Own { qmap, rows, .. } => Ok(Stat { k, rows: *rows, h_sum: Some(padded(qmap_h(modules_h, qmap, k0)?)) }),
         StatRef::Pooled { qmaps, rows, .. } => {
-            let mut sum = vec![0f32; k0 * k0];
-            for q in qmaps {
-                for (s, v) in sum.iter_mut().zip(get(q)?) {
-                    *s += *v;
-                }
-            }
+            let sum = sum_qmaps(modules_h, qmaps, k0)?;
             Ok(Stat { k, rows: *rows, h_sum: Some(padded(&sum)) })
+        }
+        StatRef::Shrunk { qmap, prior_qmaps, alpha, floor, .. } => {
+            let mut h = qmap_h(modules_h, qmap, k0)?.clone();
+            let owned;
+            let prior = match cached_prior {
+                Some(p) => {
+                    if p.len() != k0 * k0 {
+                        return Err(format!(
+                            "cached shrink prior: {} values, a linear of {k0} inputs needs [{k0}, {k0}]",
+                            p.len()
+                        ));
+                    }
+                    p
+                }
+                None => {
+                    owned = sum_qmaps(modules_h, prior_qmaps, k0)?;
+                    &owned
+                }
+            };
+            let a = *alpha as f32;
+            for (h, p) in h.iter_mut().zip(prior) {
+                *h += a * *p;
+            }
+            Ok(Stat { k, rows: *floor, h_sum: Some(padded(&h)) })
         }
         // no statistic: every input weighs the same (H = I over one row), so the rounding minimises the plain weight error
         StatRef::Identity => {
@@ -625,6 +797,9 @@ pub fn run<E: Encoder>(
         groups.entry((m, t.stat.label(&t.key), t.bits.to_bits())).or_default().push(t);
     }
     let mut loaded: Option<(u64, BTreeMap<String, Vec<f32>>)> = None;
+    // Summed `--cold shrink` priors of the module in `loaded`, keyed by prior kind, prior qmaps and input width, so each
+    // unit's down prior is summed once and reused for every cold expert of that unit.
+    let mut shrink_priors: BTreeMap<(String, Vec<String>, usize), Vec<f32>> = BTreeMap::new();
     let mut budget = s.limit.unwrap_or(usize::MAX);
     for ((m, label, _), tasks) in &groups {
         if budget == 0 {
@@ -635,11 +810,22 @@ pub fn run<E: Encoder>(
         if m != u64::MAX && loaded.as_ref().map(|(lm, _)| *lm) != Some(m) {
             let dir = modules.get(&m).ok_or_else(|| format!("capture module {m} is gone"))?;
             loaded = Some((m, crate::capture_folder::hessians(dir)?));
+            shrink_priors.clear();
         }
         let empty = BTreeMap::new();
         let hs = loaded.as_ref().filter(|(lm, _)| *lm == m).map(|(_, h)| h).unwrap_or(&empty);
         let first = tasks[0];
-        let stat = read_stat(hs, &first.stat, first.k0, first.k).map_err(|e| format!("{}: {e}", first.key))?;
+        let cached_prior = if let StatRef::Shrunk { prior_kind, prior_qmaps, .. } = &first.stat {
+            let key = (prior_kind.clone(), prior_qmaps.clone(), first.k0);
+            if !shrink_priors.contains_key(&key) {
+                let prior = sum_qmaps(hs, prior_qmaps, first.k0).map_err(|e| format!("{}: {e}", first.key))?;
+                shrink_priors.insert(key.clone(), prior);
+            }
+            shrink_priors.get(&key).map(Vec::as_slice)
+        } else {
+            None
+        };
+        let stat = read_stat(hs, &first.stat, first.k0, first.k, cached_prior).map_err(|e| format!("{}: {e}", first.key))?;
         let prep = enc.prepare(label, &stat, first.bits).map_err(|e| format!("{label}: {e}"))?;
         drop(stat);
         // one batch per shape
@@ -935,6 +1121,345 @@ mod tests {
         alloc.choices.insert("lm_head".into(), Choice::Bits(6.0));
         alloc.settings.insert("some.stage".into(), 1.0);
         assert!(plan(&src, &inv, "i", &alloc, Some(&cap), &settings()).err().unwrap().contains("stage settings"));
+        std::fs::remove_dir_all(out.parent().unwrap()).unwrap();
+    }
+
+    /// A host encoder that captures the exact prepared H matrices and emulates `CoreEncoder::describe` for tuning tests.
+    struct InspectEncoder {
+        prepared: BTreeMap<String, (u64, Vec<f32>)>,
+        calls: Vec<(String, usize)>,
+        seed: u64,
+        sigma_reg: f64,
+        refit_guard: bool,
+    }
+
+    impl InspectEncoder {
+        fn new(seed: u64, sigma_reg: f64, refit_guard: bool) -> Self {
+            Self { prepared: BTreeMap::new(), calls: vec![], seed, sigma_reg, refit_guard }
+        }
+    }
+
+    impl Encoder for InspectEncoder {
+        type Prepared = String;
+        fn prepare(&mut self, label: &str, stat: &Stat, _bits: f64) -> Result<String, String> {
+            self.prepared.insert(label.into(), (stat.rows, stat.h_sum.clone().unwrap_or_default()));
+            Ok(label.into())
+        }
+        fn encode_batch(&mut self, _p: &String, items: &[(&str, &Weight)], bits: f64) -> Result<Vec<Encoded>, String> {
+            self.calls.push((items[0].0.to_string(), items.len()));
+            let b = crate::core::bits_of(bits).unwrap();
+            Ok(items
+                .iter()
+                .map(|(_, w)| Encoded {
+                    bits: b,
+                    suh: vec![0x3c00; w.k],
+                    svh: vec![0x3c00; w.n],
+                    trellis: vec![0; (w.k / 16) * (w.n / 16) * b.tile_words()],
+                    proxy_err: Some(0.0),
+                })
+                .collect())
+        }
+        fn describe(&self) -> Value {
+            core_description(self.seed, self.sigma_reg, self.refit_guard)
+        }
+    }
+
+    fn write_routed_capture(
+        cap: &Path,
+        attn_rows: u64,
+        layer_input: Option<(u64, usize)>,
+        e0_in: u64,
+        e1_in: u64,
+        e0_mid: u64,
+        e1_mid: u64,
+    ) {
+        let _ = std::fs::remove_dir_all(cap);
+        let m1 = cap.join("m1");
+        std::fs::create_dir_all(&m1).unwrap();
+        let eye = |s: f32| -> Vec<f32> { (0..128 * 128).map(|i| if i / 128 == i % 128 { s } else { 0.01 }).collect() };
+        let mut hs = vec![
+            Part::f32("m.layers.0.self_attn.input".into(), vec![128, 128], &eye(1.0)),
+            Part::f32("m.layers.0.mlp.experts.0.input".into(), vec![128, 128], &eye(2.0)),
+            Part::f32("m.layers.0.mlp.experts.1.input".into(), vec![128, 128], &eye(5.0)),
+            Part::f32("m.layers.0.mlp.experts.0.mid".into(), vec![128, 128], &eye(3.0)),
+            Part::f32("m.layers.0.mlp.experts.1.mid".into(), vec![128, 128], &eye(4.0)),
+        ];
+        let mut qmaps = serde_json::Map::new();
+        qmaps.insert("m.layers.0.self_attn.input".into(), json!({"count": attn_rows, "dropped": 0, "k": 128}));
+        qmaps.insert("m.layers.0.mlp.experts.0.input".into(), json!({"count": e0_in, "dropped": 0, "k": 128}));
+        qmaps.insert("m.layers.0.mlp.experts.1.input".into(), json!({"count": e1_in, "dropped": 0, "k": 128}));
+        qmaps.insert("m.layers.0.mlp.experts.0.mid".into(), json!({"count": e0_mid, "dropped": 0, "k": 128}));
+        qmaps.insert("m.layers.0.mlp.experts.1.mid".into(), json!({"count": e1_mid, "dropped": 0, "k": 128}));
+        let mut readers = serde_json::Map::new();
+        readers
+            .insert("m.layers.0.self_attn.input".into(), json!(["m.layers.0.self_attn.q_proj", "m.layers.0.self_attn.k_proj"]));
+        readers.insert(
+            "m.layers.0.mlp.experts.0.input".into(),
+            json!(["m.layers.0.mlp.experts.0.gate_proj", "m.layers.0.mlp.experts.0.up_proj"]),
+        );
+        readers.insert(
+            "m.layers.0.mlp.experts.1.input".into(),
+            json!(["m.layers.0.mlp.experts.1.gate_proj", "m.layers.0.mlp.experts.1.up_proj"]),
+        );
+        readers.insert("m.layers.0.mlp.experts.0.mid".into(), json!(["m.layers.0.mlp.experts.0.down_proj"]));
+        readers.insert("m.layers.0.mlp.experts.1.mid".into(), json!(["m.layers.0.mlp.experts.1.down_proj"]));
+        if let Some((rows, k)) = layer_input {
+            let h = (0..k * k).map(|i| if i / k == i % k { 10.0f32 } else { 0.01 }).collect::<Vec<_>>();
+            hs.push(Part::f32("m.layers.0.mlp.input".into(), vec![k, k], &h));
+            qmaps.insert("m.layers.0.mlp.input".into(), json!({"count": rows, "dropped": 0, "k": k}));
+            readers.insert("m.layers.0.mlp.input".into(), json!([]));
+        }
+        write_safetensors(&m1.join("hessians.safetensors"), &hs, None).unwrap();
+        let info = json!({
+            "module": 1, "prefix": "quantized", "route": "generic",
+            "qmaps": qmaps,
+            "routing_counts": [e0_mid, e1_mid],
+            "readers": readers,
+        });
+        std::fs::write(m1.join("capture.json"), info.to_string()).unwrap();
+    }
+
+    #[test]
+    fn cold_pooled_is_unchanged_refusing_under_floor_pools_and_gate_up() {
+        let (src, inv, alloc, cap, out) = setup("pooled-unchanged", 20);
+        // pooled down rows = 60 + 20 = 80 < floor 128: must still refuse
+        write_routed_capture(&cap, 500, Some((1024, 128)), 300, 300, 60, 20);
+        let pooled = Settings { cold: Cold::Pooled, ..settings() };
+        let err = plan(&src, &inv, "i", &alloc, Some(&cap), &pooled).err().unwrap();
+        assert!(err.contains("experts.0.down_proj: cold (80 pooled rows, floor 128)"), "{err}");
+        assert!(err.contains("experts.1.down_proj: cold (80 pooled rows, floor 128)"), "{err}");
+
+        // pooled down rows >= floor (320 >= 128), but expert 1 gate/up is cold (20 < 128):
+        // `--cold pooled` must still cover routed down projections only and refuse gate/up
+        write_routed_capture(&cap, 500, Some((1024, 128)), 300, 20, 300, 20);
+        let err = plan(&src, &inv, "i", &alloc, Some(&cap), &pooled).err().unwrap();
+        assert!(err.contains("experts.1.gate_proj: cold"), "{err}");
+        assert!(err.contains("experts.1.up_proj: cold"), "{err}");
+        assert!(!err.contains("experts.1.down_proj"), "{err}");
+
+        std::fs::remove_dir_all(out.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn cold_shrink_refuses_priors_below_floor_and_non_routed_cold_linears() {
+        let (src, inv, alloc, cap, out) = setup("shrink-refuse", 20);
+        let shrink = Settings { cold: Cold::Shrink, ..settings() };
+
+        // 1-row pooled_mid prior (1 + 0 = 1 < 128) and 1-row layer_input prior (< 128): must refuse both
+        write_routed_capture(&cap, 500, Some((1, 128)), 300, 0, 1, 0);
+        let err = plan(&src, &inv, "i", &alloc, Some(&cap), &shrink).err().unwrap();
+        assert!(err.contains("experts.1.gate_proj: cold: layer_input prior has 1 rows, under the floor of 128"), "{err}");
+        assert!(err.contains("experts.1.down_proj: cold: pooled_mid prior has 1 rows, under the floor of 128"), "{err}");
+
+        // 127-row priors (one row under floor 128): still refused
+        write_routed_capture(&cap, 500, Some((127, 128)), 300, 20, 100, 27);
+        let err = plan(&src, &inv, "i", &alloc, Some(&cap), &shrink).err().unwrap();
+        assert!(err.contains("experts.1.gate_proj: cold: layer_input prior has 127 rows, under the floor of 128"), "{err}");
+        assert!(err.contains("experts.1.down_proj: cold: pooled_mid prior has 127 rows, under the floor of 128"), "{err}");
+
+        // Missing layer_input prior for cold gate/up: refused
+        write_routed_capture(&cap, 500, None, 300, 20, 300, 20);
+        let err = plan(&src, &inv, "i", &alloc, Some(&cap), &shrink).err().unwrap();
+        assert!(err.contains("experts.1.gate_proj: cold") && err.contains("no layer-input"), "{err}");
+
+        // Wrong-width layer_input prior (k = 64 != 128): refused
+        write_routed_capture(&cap, 500, Some((1024, 64)), 300, 20, 300, 20);
+        let err = plan(&src, &inv, "i", &alloc, Some(&cap), &shrink).err().unwrap();
+        assert!(err.contains("experts.1.gate_proj: cold") && err.contains("no layer-input"), "{err}");
+
+        // Non-routed linear (attention) under floor: refused even with `--cold shrink`
+        write_routed_capture(&cap, 20, Some((1024, 128)), 300, 20, 300, 20);
+        let err = plan(&src, &inv, "i", &alloc, Some(&cap), &shrink).err().unwrap();
+        assert!(err.contains("self_attn.q_proj: cold"), "{err}");
+
+        // Zero-row statistic with `--floor 0`: refused (never divides by zero)
+        write_routed_capture(&cap, 500, Some((1024, 128)), 300, 300, 300, 0);
+        let zero_floor = Settings { floor: Some(0), cold: Cold::Shrink, ..settings() };
+        let err = plan(&src, &inv, "i", &alloc, Some(&cap), &zero_floor).err().unwrap();
+        assert!(err.contains("experts.1.down_proj: cold") && err.contains("floor 0"), "{err}");
+
+        std::fs::remove_dir_all(out.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn cold_shrink_combines_own_and_prior_for_gate_up_and_down() {
+        let (src, inv, alloc, cap, out) = setup("shrink-ok", 20);
+        // Expert 0 is hot (300 >= 128); expert 1 is cold (20 < 128) on both input and mid.
+        // Priors satisfy the floor: layer_input = 1024 >= 128, pooled_mid = 300 + 20 = 320 >= 128.
+        write_routed_capture(&cap, 500, Some((1024, 128)), 300, 20, 300, 20);
+        let shrink = Settings { cold: Cold::Shrink, ..settings() };
+        let p = plan(&src, &inv, "sha256:inv", &alloc, Some(&cap), &shrink).unwrap();
+
+        // Hot expert stays Own
+        let e0_gate = p.tasks.iter().find(|t| t.key.ends_with("experts.0.gate_proj")).unwrap();
+        assert!(matches!(e0_gate.stat, StatRef::Own { rows: 300, .. }));
+
+        // Cold gate/up shrink toward layer_input
+        let input_alpha = (128.0 - 20.0) / 1024.0;
+        for proj in ["experts.1.gate_proj", "experts.1.up_proj"] {
+            let t = p.tasks.iter().find(|t| t.key.ends_with(proj)).unwrap();
+            assert_eq!(
+                t.stat,
+                StatRef::Shrunk {
+                    module: 1,
+                    qmap: "m.layers.0.mlp.experts.1.input".into(),
+                    rows: 20,
+                    prior_kind: "layer_input".into(),
+                    prior_qmaps: vec!["m.layers.0.mlp.input".into()],
+                    prior_rows: 1024,
+                    alpha: input_alpha,
+                    floor: 128,
+                }
+            );
+        }
+
+        // Cold down shrinks toward pooled_mid
+        let mid_alpha = (128.0 - 20.0) / 320.0;
+        let down = p.tasks.iter().find(|t| t.key.ends_with("experts.1.down_proj")).unwrap();
+        assert_eq!(
+            down.stat,
+            StatRef::Shrunk {
+                module: 1,
+                qmap: "m.layers.0.mlp.experts.1.mid".into(),
+                rows: 20,
+                prior_kind: "pooled_mid".into(),
+                prior_qmaps: vec!["m.layers.0.mlp.experts.0.mid".into(), "m.layers.0.mlp.experts.1.mid".into()],
+                prior_rows: 320,
+                alpha: mid_alpha,
+                floor: 128,
+            }
+        );
+
+        let mut enc = InspectEncoder::new(0, 0.025, false);
+        let summary = run(&src, &p, Some(&cap), &out, &shrink, &mut enc).unwrap();
+        assert_eq!(summary.encoded, 9);
+
+        // gate and up of expert 1 share one prepared shrunk statistic and one encode_batch call
+        assert!(enc.calls.contains(&("m.layers.0.mlp.experts.1.gate_proj".into(), 2)), "{:?}", enc.calls);
+        let (in_rows, in_h) = enc.prepared.get("shrunk:m.layers.0.mlp.experts.1.input").unwrap();
+        assert_eq!(*in_rows, 128);
+        // own diag = 5.0, layer_input diag = 10.0
+        assert!((in_h[0] - (5.0 + input_alpha as f32 * 10.0)).abs() < 1e-5, "got {}", in_h[0]);
+
+        let (mid_rows, mid_h) = enc.prepared.get("shrunk:m.layers.0.mlp.experts.1.mid").unwrap();
+        assert_eq!(*mid_rows, 128);
+        // own diag = 4.0, pooled_mid diag = 3.0 + 4.0 = 7.0
+        assert!((mid_h[0] - (4.0 + mid_alpha as f32 * 7.0)).abs() < 1e-5, "got {}", mid_h[0]);
+
+        let rec = read_json(&part_paths(&out, &down.key).1).unwrap();
+        assert_eq!(rec["statistic"]["kind"], "shrunk");
+        assert_eq!(rec["statistic"]["prior"], "pooled_mid");
+        assert_eq!(rec["statistic"]["effective_rows"], 128);
+        assert_eq!(rec["statistic"]["alpha"], json!(mid_alpha));
+        let manifest = read_json(&out.join("encode.json")).unwrap();
+        assert_eq!(manifest["settings"], json!({"floor": "input width", "cold": "shrink", "missing_statistic": "identity"}));
+
+        // Boundary case: prior_rows == floor (128 == 128) and zero-row cold expert (rows == 0)
+        write_routed_capture(&cap, 500, Some((128, 128)), 300, 0, 128, 0);
+        let p_boundary = plan(&src, &inv, "sha256:inv", &alloc, Some(&cap), &shrink).unwrap();
+        let e1_down = p_boundary.tasks.iter().find(|t| t.key.ends_with("experts.1.down_proj")).unwrap();
+        assert_eq!(
+            e1_down.stat,
+            StatRef::Shrunk {
+                module: 1,
+                qmap: "m.layers.0.mlp.experts.1.mid".into(),
+                rows: 0,
+                prior_kind: "pooled_mid".into(),
+                prior_qmaps: vec!["m.layers.0.mlp.experts.0.mid".into(), "m.layers.0.mlp.experts.1.mid".into()],
+                prior_rows: 128,
+                alpha: 1.0,
+                floor: 128,
+            }
+        );
+
+        std::fs::remove_dir_all(out.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn cached_shrink_prior_matches_a_fresh_sum_bit_for_bit_across_two_cold_downs() {
+        let (src, inv, alloc, cap, out) = setup("shrink-prior-cache", 20);
+        // Both experts are cold on down (80 and 70 < 128); the pooled prior has 150 rows, at least the floor.
+        write_routed_capture(&cap, 500, Some((1024, 128)), 300, 300, 80, 70);
+        let shrink = Settings { cold: Cold::Shrink, ..settings() };
+        let p = plan(&src, &inv, "sha256:inv", &alloc, Some(&cap), &shrink).unwrap();
+        let downs: Vec<&Task> =
+            p.tasks.iter().filter(|t| t.key.ends_with("down_proj") && matches!(t.stat, StatRef::Shrunk { .. })).collect();
+        assert_eq!(downs.len(), 2, "{:?}", downs.iter().map(|t| &t.key).collect::<Vec<_>>());
+        let prior_qmaps = match &downs[0].stat {
+            StatRef::Shrunk { prior_qmaps, .. } => prior_qmaps.clone(),
+            other => panic!("expected shrunk down, got {other:?}"),
+        };
+        assert_eq!(
+            prior_qmaps,
+            match &downs[1].stat {
+                StatRef::Shrunk { prior_qmaps, .. } => prior_qmaps.clone(),
+                other => panic!("expected shrunk down, got {other:?}"),
+            }
+        );
+
+        let hs = crate::capture_folder::hessians(&cap.join("m1")).unwrap();
+        let fresh_prior = sum_qmaps(&hs, &prior_qmaps, downs[0].k0).unwrap();
+        let mut enc = InspectEncoder::new(0, 0.025, false);
+        run(&src, &p, Some(&cap), &out, &shrink, &mut enc).unwrap();
+
+        for t in &downs {
+            let fresh = read_stat(&hs, &t.stat, t.k0, t.k, None).unwrap();
+            let cached = read_stat(&hs, &t.stat, t.k0, t.k, Some(&fresh_prior)).unwrap();
+            let run_h = &enc.prepared.get(&t.stat.label(&t.key)).unwrap().1;
+            let fresh_h = fresh.h_sum.as_ref().unwrap();
+            let cached_h = cached.h_sum.as_ref().unwrap();
+            assert_eq!(fresh_h.len(), cached_h.len());
+            assert_eq!(fresh_h.len(), run_h.len());
+            for i in 0..fresh_h.len() {
+                assert_eq!(fresh_h[i].to_bits(), cached_h[i].to_bits(), "{} cached vs fresh at {i}", t.key);
+                assert_eq!(fresh_h[i].to_bits(), run_h[i].to_bits(), "{} run vs fresh at {i}", t.key);
+            }
+        }
+        std::fs::remove_dir_all(out.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn partly_finished_encode_resumes_and_encoder_tuning_is_in_encoder_description() {
+        let (src, inv, alloc, cap, out) = setup("resume-compat", 200);
+        let first_settings = Settings { limit: Some(3), ..settings() };
+        let p = plan(&src, &inv, "sha256:inv", &alloc, Some(&cap), &first_settings).unwrap();
+
+        // Simulate a partly finished encode folder created before this change:
+        // `settings` has ONLY floor, cold, missing_statistic; `encoder` already holds sigma_reg and refit_guard.
+        let mut default_enc = InspectEncoder::new(0, 0.025, false);
+        assert_eq!(
+            default_enc.describe(),
+            json!({"encoder": "core", "seed": 0, "energy_order": true, "refit": true, "refit_guard": false, "sigma_reg": 0.025})
+        );
+        let part1 = run(&src, &p, Some(&cap), &out, &first_settings, &mut default_enc).unwrap();
+        assert_eq!((part1.encoded, part1.remaining), (3, 6));
+
+        let manifest = read_json(&out.join("encode.json")).unwrap();
+        let keys: BTreeSet<&str> = manifest["settings"].as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(keys, BTreeSet::from(["cold", "floor", "missing_statistic"]));
+        assert!(manifest["settings"].get("sigma_reg").is_none());
+        assert!(manifest["settings"].get("refit_guard").is_none());
+        assert_eq!(manifest["encoder"]["sigma_reg"], 0.025);
+        assert_eq!(manifest["encoder"]["refit_guard"], false);
+
+        // Resuming the partly finished folder with default tuning succeeds and completes the remaining 6 linears
+        let resume_settings = settings();
+        let part2 = run(&src, &p, Some(&cap), &out, &resume_settings, &mut default_enc).unwrap();
+        assert_eq!((part2.encoded, part2.resumed, part2.remaining), (6, 3, 0));
+
+        // Changing sigma_reg or refit_guard is refused against the existing folder (via `encoder`) and alters the fingerprint
+        let mut tuned_sigma = InspectEncoder::new(0, 0.125, false);
+        let err = run(&src, &p, Some(&cap), &out, &resume_settings, &mut tuned_sigma).unwrap_err();
+        assert!(err.contains("encoder:"), "{err}");
+        let mut tuned_guard = InspectEncoder::new(0, 0.025, true);
+        let err = run(&src, &p, Some(&cap), &out, &resume_settings, &mut tuned_guard).unwrap_err();
+        assert!(err.contains("encoder:"), "{err}");
+
+        let t0 = &p.tasks[0];
+        let fp_default = Plan::fingerprint(t0, &default_enc.describe());
+        assert_ne!(fp_default, Plan::fingerprint(t0, &tuned_sigma.describe()));
+        assert_ne!(fp_default, Plan::fingerprint(t0, &tuned_guard.describe()));
+
         std::fs::remove_dir_all(out.parent().unwrap()).unwrap();
     }
 }

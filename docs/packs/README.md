@@ -22,6 +22,11 @@ folder. The
 | Ling-3.1-Flash-1019 | `runtimes/ling-3.1/ling-3.1-flash-1019/` | [ling-3.1-flash-1019.md](ling-3.1-flash-1019.md) |
 | DeepSeek-V4.1-Flash-1017 (single node) | `runtimes/deepseek-v4.1/deepseek-v4.1-flash-1017/` | [deepseek-v4.1-flash-1017.md](deepseek-v4.1-flash-1017.md) |
 | DeepSeek-V4.1-Flash-1017 (two nodes) | `runtimes/deepseek-v4.1/deepseek-v4.1-flash-1017-tp2/` | [deepseek-v4.1-flash-1017-tp2.md](deepseek-v4.1-flash-1017-tp2.md) |
+| Inkling-2-Mini | `runtimes/inkling-2/inkling-2-mini/` | [inkling-2-mini.md](inkling-2-mini.md) |
+| Qwen4-35B-A3B | `runtimes/qwen4/qwen4-35b-a3b/` | [qwen4-35b-a3b.md](qwen4-35b-a3b.md) |
+| DeepSeek-V4.1-Flash-1214 (single node) | `runtimes/deepseek-v4.1/deepseek-v4.1-flash-1214/` | [deepseek-v4.1-flash-1214.md](deepseek-v4.1-flash-1214.md) |
+| DeepSeek-V4.1-Flash-1214-Defused (single node) | `runtimes/deepseek-v4.1/deepseek-v4.1-flash-1214-defused/` | [deepseek-v4.1-flash-1214-defused.md](deepseek-v4.1-flash-1214-defused.md) |
+| DeepSeek-V4.1-Flash-1214 (two nodes) | `runtimes/deepseek-v4.1/deepseek-v4.1-flash-1214-tp2/` | [deepseek-v4.1-flash-1214-tp2.md](deepseek-v4.1-flash-1214-tp2.md) |
 
 ## Rules for a sheet
 

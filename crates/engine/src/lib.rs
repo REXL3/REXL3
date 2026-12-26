@@ -27,8 +27,8 @@ use prefix::{PrefillCache, PrefixState};
 
 use gb_sampling::{try_choose, Sampling, SamplingError};
 use gb_sched::{
-    choose_budget, plan_round, plan_round_charged, plan_trees, Admission, AdmitError, CostModel, Demand, DraftCharge, RoundCost,
-    StepCost, TreeDemand,
+    choose_budget, fill_cap_trees, plan_round, plan_round_charged, plan_trees, Admission, AdmitError, CostModel, Demand,
+    DraftCharge, RoundCost, StepCost, TreeDemand,
 };
 use gb_spec::stats::{conditional_prior, AcceptCurve, Calibration, MarginTable, Mode, SpecStats, MAX_POSITIONS};
 use gb_spec::tree::{accept_tree, best_first, limit_depth_with, with_copy, CopyBranch, DraftTree, Lattice, Policy};
@@ -393,6 +393,14 @@ pub trait Backend {
     fn commit_path(&mut self, slot: usize, path: &[usize]) {
         assert!(path.iter().enumerate().all(|(i, &r)| i == r), "this backend does not commit a tree path: {path:?}");
         self.commit(slot, path.len());
+    }
+    /// [`Backend::commit_path`] for every stream that continues a round, in one call: a backend that can absorb several
+    /// paths together (one read of its shared weights, one staging upload, one sync) overrides it; the default commits
+    /// them one by one.
+    fn commit_paths(&mut self, items: &[(usize, Vec<usize>)]) {
+        for (slot, path) in items {
+            self.commit_path(*slot, path);
+        }
     }
     /// The first error recorded since the last call (cleared by the call). A backend whose methods cannot fail (they answer with
     /// NaN rows, an empty draft or nothing) says why here: the engine asks after every `prefill_slice`, `step`, `commit` and
@@ -1081,11 +1089,23 @@ pub struct TreeConfig {
     pub copy_min_match: usize,
     /// Most tokens one copy branch carries (at most `gb_spec::tree::MAX_COPY`).
     pub max_copy: usize,
+    /// Fill the flat bucket row cap directly with the best-first nodes instead of trimming through the calibrated price
+    /// curve (`fill_cap_trees`). Default off; Muse-Glimmer turns it on (REXL3_TREE_FILL_CAP=0|1 overrides).
+    pub fill_cap: bool,
+    /// Row caps (roots included) for fill-cap mode by concurrency bucket: `[1, 2, 3, 4+]` streams.
+    pub fill_cap_rows: [usize; 4],
 }
 
 impl Default for TreeConfig {
     fn default() -> Self {
-        Self { policy: Policy::default(), max_nodes: 63, copy_min_match: 0, max_copy: gb_spec::tree::MAX_COPY }
+        Self {
+            policy: Policy::default(),
+            max_nodes: 63,
+            copy_min_match: 0,
+            max_copy: gb_spec::tree::MAX_COPY,
+            fill_cap: false,
+            fill_cap_rows: [64, 32, 32, 32],
+        }
     }
 }
 
@@ -1172,6 +1192,9 @@ pub struct Engine<B: Backend> {
     budget_clip: bool,
     budget_stats: BudgetStats,
     penalty_stats: PenaltyStats,
+    /// Whether a multi-stream round has run since the engine was last idle: a stream left alone after a batch keeps the
+    /// batch's tree-window cap (the fast 32-row multi-stream bucket) instead of growing into the wide single-stream window.
+    multi_recent: bool,
 }
 
 struct Prefilling {
@@ -1311,6 +1334,7 @@ impl<B: Backend> Engine<B> {
             budget_clip: true,
             budget_stats: BudgetStats::default(),
             penalty_stats: PenaltyStats::default(),
+            multi_recent: false,
         }
     }
 
@@ -2305,6 +2329,9 @@ impl<B: Backend> Engine<B> {
     }
 
     fn step_inner(&mut self, urgent: bool, step_rows: usize) -> Result<bool, StepError> {
+        if self.active.is_empty() && self.prefilling.is_empty() {
+            self.multi_recent = false; // a fresh batch after an idle engine starts from the single-stream cap
+        }
         // one decode round for the running sequences, then one prefill slice for the next queued prompt in turn: a long prompt
         // delays the others by one slice a round instead of stalling them for its whole prefill, and a short prompt behind it
         // gets its slice at the next turn
@@ -2858,24 +2885,46 @@ impl<B: Backend> Engine<B> {
     fn decode_round_trees(&mut self) -> Result<bool, StepError> {
         let tcfg = self.tree.expect("a tree round needs a tree configuration");
         let n = self.active.len();
+        if n > 1 {
+            self.multi_recent = true;
+        }
         // the depth-adaptive block (`gb_sched::adaptive_block`, the idea of TensorFold's `_deepest` re-expressed: no code of
         // theirs): each stream's last tree round kept `kept` levels, so next round's draft runs `kept + 2` rows of levels (or
         // `kept + 5` when the block's last level was itself kept), floored at `MIN_DRAFT_BLOCK` (4, the low-acceptance block),
         // capped at the kernels' 16, and back at 4 past 4 streams (a 16-row block halves the sequences a
         // draft round carries). The block only changes how deep the draft PROPOSES: nothing a draft does can move a committed
         // token, and a smaller ask is a truncation the existing exactness covers.
-        let blocks: Vec<usize> =
-            self.active.iter().map(|s| gb_sched::adaptive_block(s.kept_depth, s.last_level_kept, n)).collect();
+        // The Muse-Glimmer DFlash-2 draft runs its whole `block - 1` (15) rows through its head every round regardless of
+        // the per-stream ask (`draft.rs` row_wants), and the tree search wants every level it paid for: the lattice depth
+        // is min(block - 1, left - 1, 15), never the trained chain floor of 7 (`adaptive_block` clamps to MIN_DRAFT_BLOCK=8
+        // which was chopping the lattice to 7 levels). For an 8-row draft block this is the old 7; a 16-row block gives 15.
+        let tree_block = (self.cfg.max_drafts + 1).min(gb_sched::MAX_DRAFT_BLOCK);
+        // Fill-cap mode spends a flat bucket row cap over the streams, balanced: a stream's tree then holds at most
+        // `(cap - 1) / n` nodes, so a deeper ask only computes draft-head/walk rows no tree can ever carry. Cap each
+        // stream's ask at that node budget: the same tree, bit for bit (rows 1..want of the block are the same whatever
+        // `want` is). The copy branch (off by default) may hang deeper nodes off the picks and keeps the full ask.
+        let cap_streams_pre = if self.multi_recent && n < 2 { 2 } else { n }.max(1);
+        let cap_idx_pre = match cap_streams_pre {
+            1 => 0,
+            2 => 1,
+            3 => 2,
+            _ => 3,
+        };
+        let node_budget = if tcfg.fill_cap && tcfg.copy_min_match == 0 {
+            let cap = tcfg.fill_cap_rows[cap_idx_pre.min(tcfg.fill_cap_rows.len() - 1)].min(self.cfg.max_rows).max(n);
+            ((cap - 1) / n).max(1)
+        } else {
+            usize::MAX
+        };
         let maxes: Vec<usize> = self
             .active
             .iter()
-            .zip(&blocks)
-            .map(|(s, &b)| {
+            .map(|s| {
                 let left = s.req.max_new - s.generated();
                 if !self.cfg.drafting || !s.draft {
                     0
                 } else {
-                    let m = (b - 1).min(left.saturating_sub(1));
+                    let m = (tree_block - 1).min(left.saturating_sub(1)).min(15).min(node_budget);
                     match s.budget_draft_cap().filter(|_| self.budget_clip) {
                         Some(cap) => m.min(cap),
                         None => m,
@@ -2987,7 +3036,24 @@ impl<B: Backend> Engine<B> {
             .zip(&proposals)
             .map(|((s, c), p)| TreeDemand { probs: c.probs.clone(), head_rows: p.tokens.len(), kv_tokens: s.tokens.len() as u64 })
             .collect();
-        let plan = plan_trees(&self.round_cost, &demands, self.cfg.max_rows, DraftCharge::Spent(spent_draft_ms));
+        // A stream that ran beside others (or is left over from a batch) keeps the multi-stream window cap: the 48-row bucket
+        // is a different kernel plan (NT=3, H=2) and its cliff costs more than the two extra rows buy.
+        let cap_streams = if self.multi_recent && n < 2 { 2 } else { n }.max(1);
+        let plan = if tcfg.fill_cap {
+            // Fill-cap mode: spend the flat bucket row cap directly on the best-first tree nodes (the frozen calibration
+            // under-predicts deep tree nodes ~3x and was throwing away most of the 63). Caps are tunable per concurrency.
+            let idx = match cap_streams {
+                1 => 0,
+                2 => 1,
+                3 => 2,
+                _ => 3,
+            };
+            let cap = tcfg.fill_cap_rows[idx.min(tcfg.fill_cap_rows.len() - 1)].min(self.cfg.max_rows).max(n);
+            fill_cap_trees(&self.round_cost, &demands, cap, DraftCharge::Spent(spent_draft_ms))
+        } else {
+            let plan_max_rows = self.cfg.max_rows.min(self.round_cost.tree_window_rows(cap_streams));
+            plan_trees(&self.round_cost, &demands, plan_max_rows, DraftCharge::Spent(spent_draft_ms))
+        };
         let kept: Vec<DraftTree> = cands.iter().zip(&plan.alloc).map(|(c, &k)| c.tree.prefix(k)).collect();
         let plan_ns = t_plan.elapsed().as_nanos() as u64;
         let reqs: Vec<TreeRequest> = self
@@ -3070,6 +3136,10 @@ impl<B: Backend> Engine<B> {
         let streams = reqs.len();
         let rows: usize = reqs.iter().map(|r| r.tokens.len()).sum();
         let mut commit_ns = 0u64;
+        // one batched commit for every stream that continues this round (a backend that can absorbs all their paths in
+        // one pass; the default loops `commit_path`)
+        let mut to_commit: Vec<(usize, Vec<usize>)> = Vec::with_capacity(n);
+        let mut commit_seqs: Vec<Seq> = Vec::with_capacity(n);
         for (i, (((mut s, req), samples), cand)) in
             std::mem::take(&mut self.active).into_iter().zip(&reqs).zip(all_samples).zip(&cands).enumerate()
         {
@@ -3136,20 +3206,30 @@ impl<B: Backend> Engine<B> {
                 // no commit: the slot's rows are dropped with the slot
                 self.finish(s);
             } else {
-                let t = Instant::now();
-                self.backend.commit_path(s.slot, &path);
-                commit_ns += t.elapsed().as_nanos() as u64;
-                match self.backend_fault() {
-                    Ok(None) => {
+                to_commit.push((s.slot, path));
+                commit_seqs.push(s);
+            }
+        }
+        if !to_commit.is_empty() {
+            let t = Instant::now();
+            self.backend.commit_paths(&to_commit);
+            commit_ns += t.elapsed().as_nanos() as u64;
+            match self.backend_fault() {
+                Ok(None) => {
+                    for mut s in commit_seqs {
                         Self::report_progress(&mut self.events, &mut s);
                         still.push(s);
                     }
-                    // its state may be half-committed: this sequence ends here, the others are unaffected
-                    Ok(Some(f)) => self.fail_seq(s.slot, s.out.id, f),
-                    Err(e) => {
-                        fatal = Some(e);
-                        still.push(s);
+                }
+                // a sequence whose state may be half-committed ends here: the others are unaffected
+                Ok(Some(m)) => {
+                    for s in commit_seqs {
+                        self.fail_seq(s.slot, s.out.id, m.clone());
                     }
+                }
+                Err(e) => {
+                    fatal = Some(e);
+                    still.extend(commit_seqs);
                 }
             }
         }

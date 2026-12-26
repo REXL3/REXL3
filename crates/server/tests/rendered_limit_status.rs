@@ -37,6 +37,12 @@ fn families() -> Vec<(&'static str, Arc<dyn ChatFormat>)> {
             Arc::new(formats::bailing_moe_v3::BailingFormat::new(&read("../../testdata/ling31/chat_template.jinja")).unwrap()),
         ),
         ("qwen4", Arc::new(formats::qwen4::Qwen4Format)),
+        (
+            "muse_glimmer",
+            Arc::new(
+                formats::muse_glimmer::MuseGlimmerFormat::new(&read("../../testdata/muse_glimmer/chat_template.jinja")).unwrap(),
+            ),
+        ),
         ("deepseek_v41", Arc::new(formats::deepseek_v41::DeepseekV41Format)),
     ]
 }

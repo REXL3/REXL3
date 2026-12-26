@@ -19,7 +19,7 @@ use crate::pack::Pack;
 use core::ffi::c_void;
 use gb_cuda::dflash2::{self, DraftCache, DraftCtxLayout, GateDtype, WalkSampling};
 use gb_cuda::exl3_linear::{linear_workspace_bytes, prefill_scratch_bytes, Dtype, Exl3Weights};
-use gb_cuda::fp8_linear::{Fp8Weights, TILE as FP8_TILE};
+use gb_cuda::fp8_linear::{pack_bf16, Fp8Weights, TILE as FP8_TILE};
 use gb_cuda::graph::{CaptureError, Graph};
 use gb_cuda::mla_gated;
 use gb_cuda::rt::{Block, HostStage};
@@ -66,8 +66,23 @@ pub struct DraftPlan {
     pub wk: usize,
 }
 
+/// SMs at or above which [`draft_plan`] accounts for the decode kernel's occupancy: the 1-pass 128-thread kernel (`wk = 4`)
+/// is built for 3 resident blocks an SM (`__launch_bounds__(128, 3)` in `exl3_linear.cu`), the 256-thread `wk = 8` kernel
+/// for 1. Below this SM count the historical single-block rule is kept verbatim (a GB10's 48 SMs).
+const OCCUPANCY_MIN_SM: usize = 96;
+
+/// Resident blocks an SM of the decode kernel at `wk`: 3 for the 128-thread `wk = 4` block on a wide device (>= 96 SMs),
+/// 1 for `wk = 8` (and for every `wk` below [`OCCUPANCY_MIN_SM`]).
+fn resident_blocks_per_sm(wk: usize, sm_count: usize) -> usize {
+    if wk == 4 && sm_count >= OCCUPANCY_MIN_SM {
+        3
+    } else {
+        1
+    }
+}
+
 /// The split-K decode plan a draft `k x n` projection uses on a device of `sm_count` SMs: `None` when the layer keeps the
-/// default plan (`plan_for(k, n)`: one CTA per 128-column N tile).
+/// default plan (`plan_for(k, n)`).
 ///
 /// A decode's only parallelism is its N tiles and its K splits (the 8 rows of a block give one warp's worth of work), so a
 /// part with fewer SMs than tiles wants a deeper K split to keep the lanes busy. The plan is the one the Ergo-DSpark
@@ -76,6 +91,14 @@ pub struct DraftPlan {
 /// must be tile aligned (`k % 128 == 0`, `n % 128 == 0`), and every plan it accepts is row-count invariant, so a plan only
 /// moves bits between numerically equivalent reduction orders — the target verifies every draft either way.
 ///
+/// On a wide device (`sm_count >= 96`, e.g. the 128-SM RTX 4090) the plan is occupancy aware instead: the `wk = 8` block
+/// holds one block an SM while the 128-thread `wk = 4` block holds three, so the resident capacity is `sm_count` slots for
+/// `wk = 8` and `3 * sm_count` for `wk = 4` (384 on an RTX 4090). Among the legal `(sk, wk)` it takes the one with the
+/// fewest resident waves `ceil(nb * sk / slots)`, then the most CTAs inside that wave, then `wk = 8`: for Muse-Glimmer's
+/// k/v (`6656 x 1024`, 8 tiles) `(26, 4)` = 208 CTAs fits in 0.54 resident waves where `(26, 8)` took 1.63, and for
+/// gate+up (`6656 x 19968`, 156 tiles) `(2, 4)` = 312 CTAs fits in one resident wave where the default `{1, 8}` plan took
+/// 2.44. Every plan stays inside the kernel's contract (`sk` 1..=64, `wk` 4 or 8, `(k / 16) % (sk * wk) == 0`).
+///
 /// `sm_count == 0` (no device: the no-CUDA stub) keeps the default plan.
 pub fn draft_plan(k: usize, n: usize, sm_count: usize) -> Option<DraftPlan> {
     if sm_count == 0 || n == 0 || n % 128 != 0 || k % 128 != 0 {
@@ -83,26 +106,79 @@ pub fn draft_plan(k: usize, n: usize, sm_count: usize) -> Option<DraftPlan> {
     }
     let base = n / 128; // CTAs the default plan issues
     let kt = k / 16;
+    if sm_count < OCCUPANCY_MIN_SM {
+        if base >= sm_count {
+            return None;
+        }
+        let want = (sm_count / base).max(1);
+        if want <= 1 {
+            return None;
+        }
+        // `sk * wk` must divide the k-tile count (the kernel's plan contract). Take the shallowest valid plan whose CTA
+        // count reaches the SM count (the smallest divisor of the wk's K-split capacity at or above `want`), and among
+        // those the fewest CTAs (on a tie, the wider block `wk = 8`). If the capacity cannot reach `want`, the deepest
+        // divisor below it (the old fallback). Splitting K further than the card holds adds partials and a reduction but
+        // no bandwidth, so the nearest plan at or above one wave is the one to take: for 6656 x 1024 on 48 SMs (8 tiles)
+        // this is `(8, 4)` = 64 CTAs instead of `(4, 8)` = 32 (16 SMs idle).
+        let mut best: Option<(usize, DraftPlan)> = None;
+        for &wk in &[8usize, 4] {
+            if kt % wk != 0 {
+                continue;
+            }
+            let unit = kt / wk; // the most K splits this wk can take
+            if unit < 2 {
+                continue;
+            }
+            let cap = unit.min(64);
+            let up = (want..=cap).find(|&s| unit % s == 0);
+            let sk = match up {
+                Some(s) => s,
+                None => {
+                    let mut s = want.min(cap);
+                    while s > 1 && unit % s != 0 {
+                        s -= 1;
+                    }
+                    s
+                }
+            };
+            if sk <= 1 {
+                continue;
+            }
+            let plan = DraftPlan { sk, wk };
+            let ctas = base * sk;
+            if best.is_none_or(|(b, _)| ctas < b) {
+                best = Some((ctas, plan));
+            }
+        }
+        return best.map(|(_, p)| p);
+    }
+    // wide device: occupancy-aware plan (see above). Per `wk`, the deepest legal split whose CTAs still fit in one
+    // resident wave (or `sk = 1` when the tiles alone exceed the wave); across `wk`, the fewest resident waves, then the
+    // most CTAs inside that wave, then `wk = 8`.
+    let mut best: Option<((usize, usize), DraftPlan)> = None;
     for &wk in &[8usize, 4] {
         if kt % wk != 0 {
             continue;
         }
-        let unit = kt / wk; // the most K splits this wk can take
-        if unit < 2 {
-            continue;
-        }
-        let want = (sm_count / base).max(1);
-        let mut sk = want.clamp(1, unit.min(64));
+        let unit = kt / wk;
+        let cap = unit.min(64);
+        let slots = sm_count * resident_blocks_per_sm(wk, sm_count);
+        let fit = (slots / base).min(cap);
+        let mut sk = fit;
         while sk > 1 && unit % sk != 0 {
             sk -= 1;
         }
-        // past the tiles the SM count asks for, nothing is gained by this wk: keep the default plan here, but let the
-        // loop try a narrower wk (4) before giving up
-        if sk > 1 {
-            return Some(DraftPlan { sk, wk });
+        if sk < 1 || unit % sk != 0 {
+            sk = 1;
+        }
+        let ctas = base * sk;
+        let waves = ctas.div_ceil(slots);
+        let key = (waves, usize::MAX - ctas);
+        if best.is_none_or(|(b, _)| key < b) {
+            best = Some((key, DraftPlan { sk, wk }));
         }
     }
-    None
+    best.map(|(_, p)| p)
 }
 
 /// The plans of a draft's projections, resolved once from the loaded shapes for the device's SM count (every layer of a
@@ -119,9 +195,17 @@ pub(crate) struct DraftPlans {
 
 impl DraftPlans {
     /// The plans of the draft's `shapes`, in [`declare_geom`](Draft::declare_geom)'s order: `q, kv, o, gate_up, down, fc`.
-    fn for_shapes(shapes: &[(usize, usize)], sm_count: usize) -> Self {
+    /// Only [`DraftGeom::MUSE_GLIMMER`] takes planned split-K decode launches; every other geometry keeps the default
+    /// plan it has always run (all `None`), so existing production drafts keep their exact launch geometry.
+    fn for_shapes(shapes: &[(usize, usize)], sm_count: usize, geom: DraftGeom) -> Self {
+        if geom != DraftGeom::MUSE_GLIMMER {
+            return Self::default();
+        }
         let at = |i: usize| shapes.get(i).and_then(|&(k, n)| draft_plan(k, n, sm_count));
-        Self { q: at(0), kv: at(1), o: at(2), gate_up: at(3), down: at(4), fc: at(5) }
+        // Muse-Glimmer's `mlp.gate_proj` + `mlp.up_proj` pair runs the in-kernel `ZM = 0` finish (`sk == 1`) on both
+        // device classes: `(1, 8)` on the 48-SM GB10 (Blackwell `wk = 8` grouped kernel), `(1, 4)` on the wide GPU.
+        let gate_up = shapes.get(3).map(|_| DraftPlan { sk: 1, wk: if sm_count < OCCUPANCY_MIN_SM { 8 } else { 4 } });
+        Self { q: at(0), kv: at(1), o: at(2), gate_up, down: at(4), fc: at(5) }
     }
 
     /// The workspace bytes the plans need for `m` rows (0 when no plan is taken), under the same shape order.
@@ -191,9 +275,18 @@ pub struct DraftGeom {
     /// The candidates' top-k reads only the first `head_valid` columns of each head row (0: every column): the target's sampler
     /// vocabulary when it is smaller than the head (Inkling-2-Mini: 200,058 sampled ids, the reference's `valid_vocab_size`).
     pub head_valid: usize,
+    /// Pre-selector unary logit multiplier (`output_multiplier` from target config; `1.0` for every draft here, including
+    /// Muse-Glimmer, whose `unary_scale`/`unary_softcap`/`select_softcap` are all the identity). Applied to `top_vals`
+    /// BEFORE `unary_softcap` and `candidate_selector` (`unary + edge`).
+    pub unary_scale: f32,
+    /// Pre-selector unary softcap (`cap * tanh((val * unary_scale) / cap)` applied to `top_vals` BEFORE `candidate_selector`,
+    /// matching upstream DFlash-2 `_transform_unary_logits`). `0.0`: no pre-selector softcap (Muse-Glimmer included).
+    pub unary_softcap: f32,
     /// The selector's score softcap after the correction (`selector_softcap_mode: after_correction`): each candidate's score is
     /// `cap * tanh((unary + edge) / cap)` before the pick. 0: no cap (every draft but Inkling-2-Mini's).
     pub select_softcap: f32,
+    /// Draft block rows the pack was trained with (`dflash_config.block_size`; 8 for most drafts, 16 for Muse-Glimmer).
+    pub block_size: usize,
 }
 
 impl DraftGeom {
@@ -214,7 +307,10 @@ impl DraftGeom {
         n_taps: TAPS,
         head_cols: 0,
         head_valid: 0,
+        unary_scale: 1.0,
+        unary_softcap: 0.0,
         select_softcap: 0.0,
+        block_size: BLOCK,
     };
     /// `incoai/GLM-5.3-Flash-DFlash2`: its `config.json` (`hidden_size` 4096, `intermediate_size` 12288, `mask_token_id` 154856,
     /// `rms_norm_eps` 1e-5, `rope_theta` 1e4, `is_causal: false`, so the block is bidirectional, as in the reference).
@@ -234,7 +330,10 @@ impl DraftGeom {
         n_taps: TAPS,
         head_cols: 0,
         head_valid: 0,
+        unary_scale: 1.0,
+        unary_softcap: 0.0,
         select_softcap: 0.0,
+        block_size: BLOCK,
     };
     /// `incoai/Qwen3.8-Flash-Next-DFlash2`: its `config.json` (`hidden_size` 2560, `intermediate_size` 7680, `mask_token_id` 248077,
     /// `rms_norm_eps` 1e-6, `rope_theta` 1e4, `is_causal: false`: a bidirectional block, as GLM's), tapping the completed zero-based
@@ -255,7 +354,10 @@ impl DraftGeom {
         n_taps: TAPS,
         head_cols: 0,
         head_valid: 0,
+        unary_scale: 1.0,
+        unary_softcap: 0.0,
         select_softcap: 0.0,
+        block_size: BLOCK,
     };
 
     /// `incoai/Inkling-2-Mini-DFlash2` (rev 4f9088ea): its `config.json` (`hidden_size` 2304, `intermediate_size` 6912, `mask_token_id`
@@ -280,7 +382,10 @@ impl DraftGeom {
         n_taps: 4,
         head_cols: 201088,
         head_valid: 200058,
+        unary_scale: 1.0,
+        unary_softcap: 0.0,
         select_softcap: 30.0,
+        block_size: BLOCK,
     };
 
     /// `RadixArk/Qwen4-35B-A3B-Dflash2`: its `config.json` (`hidden_size` 2048, `intermediate_size` 6144, 16 query over 2 key/value
@@ -302,7 +407,38 @@ impl DraftGeom {
         n_taps: TAPS,
         head_cols: 0,
         head_valid: 0,
+        unary_scale: 1.0,
+        unary_softcap: 0.0,
         select_softcap: 0.0,
+        block_size: BLOCK,
+    };
+
+    /// `meta-models/Muse-Glimmer-1.5-30B-assistant`: its `config.json` (`hidden_size` 6656, `intermediate_size` 19968,
+    /// 32 query over 8 key/value heads of 128, `mask_token_id` 201818, `rms_norm_eps` 1e-5, `rope_theta` 500000.0,
+    /// `is_causal: false`: a bidirectional block over 5 sliding layers of window 2048, `block_size` 16), tapping the completed
+    /// zero-based layers 1, 13, 25, 37 and 49 of the 52-layer target. Its head is the target's 202,112-column unembed over the
+    /// 202,048 vocabulary, with no pre-selector unary transform or softcap (`unary_scale: 1.0`, `unary_softcap: 0.0`,
+    /// `select_softcap: 0.0`).
+    pub const MUSE_GLIMMER: Self = Self {
+        name: "muse-glimmer",
+        vocab: 202048,
+        tap_layers: [1, 13, 25, 37, 49],
+        config_causal: false,
+        hidden: 6656,
+        intermediate: 19968,
+        q_heads: Q_HEADS,
+        kv_heads: KV_HEADS,
+        mask_token: 201818,
+        eps: 1e-5,
+        rope_theta: 500_000.0,
+        block_causal: false,
+        n_taps: TAPS,
+        head_cols: 202112,
+        head_valid: 202048,
+        unary_scale: 1.0,
+        unary_softcap: 0.0,
+        select_softcap: 0.0,
+        block_size: 16,
     };
 
     /// The tap layers the draft reads, in fc order.
@@ -321,7 +457,7 @@ impl DraftGeom {
 
     /// Every geometry this engine runs, for [`structural_check`].
     pub const KNOWN: &'static [DraftGeom] =
-        &[Self::QWEN38, Self::GLM53_FLASH, Self::FLASH_NEXT, Self::INKLING2_MINI, Self::QWEN4_MOE];
+        &[Self::QWEN38, Self::GLM53_FLASH, Self::FLASH_NEXT, Self::INKLING2_MINI, Self::QWEN4_MOE, Self::MUSE_GLIMMER];
 
     /// Width of one fc input row: the [`TAPS`] tapped hidden rows side by side.
     pub const fn fc_in(&self) -> usize {
@@ -361,6 +497,9 @@ pub const INTERMEDIATE: usize = 17408;
 pub const CONV_GROUP: usize = 16;
 pub const SELECTOR_RANK: usize = 256;
 pub const SELECTOR_TOP_K: usize = 16;
+/// The candidate lattice width the tree search reads (the DFlash-2 selector kernel accepts `k <= 64`; the pack's trained
+/// `selector_top_k` of 16 stays the chain-walk reporting value, and is checked against the config by `shapes`).
+pub const SELECTOR_LATTICE_K: usize = 64;
 pub const MASK_TOKEN: i32 = 248070;
 pub const EPS: f32 = 1e-6;
 pub const ROPE_THETA: f64 = 1e7;
@@ -369,11 +508,53 @@ pub const FC_IN: usize = TAPS * HIDDEN;
 /// Context positions the draft can ever look back over (its window plus a block of slack).
 pub const CTX_KEEP: usize = DraftCtxLayout::WINDOW + 16;
 
+enum ConvProj {
+    /// In-memory FP8 E4M3 quantisation of the projection (`[out, in]`, both 128-aligned), half the bytes of F16 and the
+    /// FP8 E4M3 kernel.
+    Fp8(Fp8Weights),
+    /// Dense fp16 fallback: shapes not both multiples of 128.
+    F16(DevBuf),
+}
+
 struct ConvPair {
     /// f16 `[2, 2, hidden]`
     base: DevBuf,
-    /// f16 `[hidden / 4, hidden]`
-    proj: DevBuf,
+    /// f16 `[hidden / 4, hidden]`, or its in-memory FP8 E4M3 quantisation
+    proj: ConvProj,
+}
+
+impl ConvPair {
+    /// `y = x @ proj^T` over `rows` bf16 rows of `hidden` columns, bf16 out.
+    fn forward_proj(&self, x: &DevBuf, y: &mut DevBuf, rows: usize, hidden: usize, stream: &Stream) -> Result<(), ModelError> {
+        match &self.proj {
+            ConvProj::Fp8(w) => {
+                w.forward_bf16(x, y, rows, stream).map_err(|e| ModelError::Config(format!("draft conv fp8: {e}")))
+            }
+            ConvProj::F16(w) => unsafe {
+                glue::small_linear_f16w(cp(x), cp(w), mp(y), rows, hidden, 4 * (hidden / CONV_GROUP), stream)?;
+                Ok(())
+            },
+        }
+    }
+
+    fn push<'a>(&'a self, v: &mut Vec<(String, &'a DevBuf)>, name: &str) {
+        v.push((format!("{name}.base"), &self.base));
+        match &self.proj {
+            ConvProj::Fp8(w) => {
+                for (part, b) in w.buffers() {
+                    v.push((format!("{name}.proj.{part}"), b));
+                }
+            }
+            ConvProj::F16(b) => v.push((format!("{name}.proj"), b)),
+        }
+    }
+}
+
+/// Whether the E4M3 prefill arm ([`Exl3Weights::forward_prefill_pinned_fp8`]) accepts a `k x n` layer at `rows` rows on a
+/// device where `fp8_ok` says the arm exists (`prefill_fp8_ok`): the row count reaches the arm's threshold (`512`), the
+/// shape is 128-aligned, and `k` fits the kernel's shared-memory row cap (`MAX_FP8_K`).
+fn fp8_prefill_shape_ok(rows: usize, k: usize, n: usize, fp8_ok: bool, fp8_min: usize) -> bool {
+    fp8_ok && rows >= fp8_min && k % 128 == 0 && n % 128 == 0 && k <= gb_cuda::exl3_linear::MAX_FP8_K
 }
 
 /// One projection of the draft: an EXL3 group, an in-memory FP8 E4M3 weight quantised from a published bf16 draft,
@@ -443,6 +624,55 @@ impl DraftLinear {
         if let (DraftLinear::Fp8(a), DraftLinear::Fp8(b)) = (w1, w2) {
             return Fp8Weights::forward_pair_bf16(a, y1, b, y2, x, rows, stream)
                 .map_err(|e| ModelError::Config(format!("draft fp8 pair: {e}")));
+        }
+        // EXL3 pair: one rotate-in, one grouped decode launch (both layers' blocks together) and one rotate-out across
+        // the pair when the rows fit the batch decode path (a single 16-row block and small batches); otherwise two
+        // independent forwards. Row-invariant and bit-identical to the two calls it replaces. With equal split-K plans
+        // (`Some(p)`) the pair still batches: `forward_batch_plan` runs one 128-thread `wk = 4` launch a layer at the
+        // planned split count, whose partials finish with one `rotate_out_sk_n` (the bits of two `forward_planned` calls).
+        if let (DraftLinear::Exl3(a), DraftLinear::Exl3(b)) = (w1, w2) {
+            let pair_rows = (1..=gb_cuda::exl3_split::BATCH_MAX_ROWS).contains(&rows);
+            let even = a.k2() % 2 == 0 && b.k2() % 2 == 0;
+            if plans.0.is_none() && plans.1.is_none() && a.k == b.k && even && pair_rows {
+                let need = gb_cuda::exl3_split::batch_workspace_bytes(&[a, b], rows);
+                if need != 0 && ws.bytes() >= need {
+                    let mut ys: [&mut DevBuf; 2] = [y1, y2];
+                    gb_cuda::exl3_split::forward_batch(
+                        &[a, b],
+                        &[x, x],
+                        &mut ys,
+                        rows,
+                        Dtype::BF16,
+                        Dtype::BF16,
+                        true,
+                        ws,
+                        stream,
+                    )
+                    .map_err(ModelError::Cuda)?;
+                    return Ok(());
+                }
+            } else if let (Some(pa), Some(pb)) = (plans.0, plans.1) {
+                if pa == pb && a.k == b.k && even && pair_rows {
+                    let need = gb_cuda::exl3_split::batch_workspace_bytes_planned(&[a, b], rows, pa.sk);
+                    if need != 0 && ws.bytes() >= need {
+                        let mut ys: [&mut DevBuf; 2] = [y1, y2];
+                        gb_cuda::exl3_split::forward_batch_plan(
+                            &[a, b],
+                            &[x, x],
+                            &mut ys,
+                            rows,
+                            Dtype::BF16,
+                            Dtype::BF16,
+                            pa.sk,
+                            pa.wk,
+                            ws,
+                            stream,
+                        )
+                        .map_err(ModelError::Cuda)?;
+                        return Ok(());
+                    }
+                }
+            }
         }
         w1.forward(x, y1, rows, ws, pws, plans.0, stream)?;
         w2.forward(x, y2, rows, ws, pws, plans.1, stream)
@@ -572,6 +802,77 @@ struct SubHead {
     ws: DevBuf,
 }
 
+/// The draft-only full-vocabulary head in Hadamard space: the target's already-rotated `lm_head` reconstructed
+/// chunk-by-chunk at boot and packed into per-column, per-128-K-group symmetric signed INT4 (`bits = 4`) or INT3
+/// (`bits = 3`) in the coalesced `[N/32, K/128, words, 32]` layout (`gb_cuda::dflash2::qhead_*`). At draft time
+/// `rotate_in -> qhead_gemm -> rotate_out` replaces the 6-bit EXL3 head for the top-16 candidates only; the target's
+/// verification head is untouched, so it changes no committed token.
+struct DraftQHead {
+    w_packed: DevBuf,
+    scales: DevBuf,
+    /// f16 `[max_rows, k]` rotated input.
+    xh: DevBuf,
+    /// f32 `[max_rows, n]` raw GEMM output before `rotate_out`.
+    c_fp32: DevBuf,
+    bits: u8,
+    k: usize,
+    n: usize,
+    max_rows: usize,
+}
+
+impl DraftQHead {
+    /// One head pass over `m` rows of `sel` (bf16 `[m, k]`) into `logits` (bf16 `[m, n]`): rotate the input into
+    /// Hadamard space, multiply the packed Q4/Q3 copy, rotate the output back (bias included).
+    fn forward(
+        &mut self,
+        sel: &DevBuf,
+        head: &Exl3Weights,
+        logits: &mut DevBuf,
+        m: usize,
+        stream: &Stream,
+    ) -> Result<(), ModelError> {
+        if m > self.max_rows || head.k != self.k || head.n != self.n {
+            return Err(ModelError::Request(format!(
+                "quantized draft head: {m} rows (scratch holds {}) or head {} x {} over {k} x {n}",
+                self.max_rows,
+                head.k,
+                head.n,
+                k = self.k,
+                n = self.n
+            )));
+        }
+        dflash2::qhead_rotate_in(sel, Dtype::BF16, head, &mut self.xh, m, stream)?;
+        dflash2::qhead_gemm(&self.xh, &self.w_packed, &self.scales, &mut self.c_fp32, m, self.k, self.n, self.bits, stream)?;
+        dflash2::qhead_rotate_out(&self.c_fp32, head, logits, Dtype::BF16, m, stream)?;
+        Ok(())
+    }
+}
+
+/// The column strips of a draft quantized head reconstructed per chunk: each chunk must hold at least 64 strips
+/// (`Exl3Weights::select_strips`'s minimum, the floor that keeps its decode K split), so a tail shorter than 64
+/// strips is folded into the chunk before it. Returns ascending half-open strip ranges covering `n_strips`.
+fn qhead_chunks(n_strips: usize) -> Result<Vec<(usize, usize)>, ModelError> {
+    const CHUNK: usize = 64;
+    if n_strips < CHUNK {
+        return Err(ModelError::Config(format!(
+            "the quantized draft head needs at least {CHUNK} 128-column strips ({0} columns); this head has {n_strips}",
+            CHUNK * 128
+        )));
+    }
+    let mut chunks = Vec::new();
+    let mut lo = 0usize;
+    while lo < n_strips {
+        let rem = n_strips - lo;
+        let mut take = rem.min(CHUNK);
+        if rem > take && rem - take < CHUNK {
+            take = rem;
+        }
+        chunks.push((lo, lo + take));
+        lo += take;
+    }
+    Ok(chunks)
+}
+
 /// Wall time of the steps of [`Draft::restrict_vocab`], in seconds: the strip copy ([`gb_cuda::exl3_linear::StripTimes`]), the logits and
 /// workspace buffers, and the whole call.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -661,6 +962,8 @@ pub struct Draft {
     propose_stage: HostStage,
     propose_stage_stream: Option<usize>,
     sub: Option<SubHead>,
+    /// The draft-only Hadamard-space Q4/Q3 full-vocabulary head, when [`Draft::quantize_head`] has run.
+    qhead: Option<DraftQHead>,
     /// With a restricted vocabulary: `Some(min)` runs the restricted head only in rounds where every sequence has at least `min` of
     /// its recent tokens inside the set (text the set cannot reach gets the full head), `None` runs it every round.
     adaptive_min: Option<f32>,
@@ -677,7 +980,7 @@ pub struct Draft {
     propose_graphs: HashMap<DraftGraphKey, Graph>,
     /// Set once a capture refusal occurs so subsequent rounds skip capture attempts and run eagerly.
     propose_graph_disabled: bool,
-    /// Captured CUDA graphs for single-sequence `absorb_batch` (`n <= 8`), keyed by `(n, row0, taps_ptr, stream_raw)`.
+    /// Captured CUDA graphs for single-sequence `absorb_batch` (`n <= block`), keyed by `(n, row0, taps_ptr, stream_raw)`.
     absorb_graphs: HashMap<(usize, usize, usize, usize), Graph>,
     /// Pinned host staging block for coalesced async D2H readback of `[out_tokens | conf | margin]` in one sync.
     readback: Option<Block>,
@@ -685,14 +988,16 @@ pub struct Draft {
 
 /// Static launch geometry + buffer identity for one captured `propose_batch_scored` CUDA graph.
 ///
-/// The graph bakes the device addresses it was captured with, so the key must name every buffer the body touches: the
-/// block input (`input`), the head's EXL3 buffers (`head`) and, when the restricted head is on, the strips it reads
-/// (`use_sub`; `restrict_vocab` clears the map, so the strips' own addresses are covered by that reset rather than by
-/// the key). All of these are fixed allocations of one `Draft` for its whole life, so the pointer identity is stable and
-/// costs no recap; what DOES vary round to round is `wants`, which sets the launch geometry.
+/// The graph bakes the device addresses and launch grids it was captured with, so the key must name every buffer the body
+/// touches: the block input (`input`), the head's EXL3 buffers (`head`) and, when the restricted head is on, the strips it
+/// reads (`use_sub`; `restrict_vocab` clears the map, so the strips' own addresses are covered by that reset rather than
+/// by the key). All of these are fixed allocations of one `Draft` for its whole life, so the pointer identity is stable and
+/// costs no recap. The number of sequences (`seqs`) sets the row count; `wants` does not key the graph because the
+/// graph-enabled drafts run a full `block - 1` rows per sequence whatever each request asked for and slice the picks on
+/// the host, so a round where the draft budget shrinks replays the same graph instead of instantiating another.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct DraftGraphKey {
-    wants: Vec<usize>,
+    seqs: usize,
     use_sub: bool,
     capture: bool,
     /// The block input buffer (`embed` or the caller's rows): the graph reads it at the captured address.
@@ -709,6 +1014,13 @@ const MAX_DRAFT_GRAPHS: usize = 32;
 /// sizing (`engine.rs` via [`arena_block_bytes`]), so the two cannot drift.
 pub(crate) fn use_fp8_draft(geom: DraftGeom) -> bool {
     geom == DraftGeom::QWEN4_MOE
+}
+
+/// Whether a draft of geometry `geom` stores its two conv projection weights (`attention_conv` / `mlp_conv`) as in-memory
+/// FP8 E4M3: Muse-Glimmer's draft only. Every other production geometry (Qwen3.8, GLM-5.3, Flash-Next, Inkling-2-Mini,
+/// Qwen4-35B-A3B) keeps the original origin/main F16 conv path bit for bit.
+pub(crate) fn use_fp8_conv(geom: DraftGeom) -> bool {
+    geom == DraftGeom::MUSE_GLIMMER
 }
 
 /// A projection `k -> n`: the pack's EXL3 group `name` when it has one, otherwise its bf16 tensor `name.weight` (`[n, k]`).
@@ -777,18 +1089,69 @@ fn codebook<'p>(
     f16_dev(ctx, pack, name, shape, bytes)
 }
 
+/// A conv projection is stored at FP8 E4M3 width only for a geometry whose [`use_fp8_conv`] says so (Muse-Glimmer) and
+/// when both its output and input widths are multiples of 128 (`hidden = 6656` and `hidden / 4 = 1664` for Muse-Glimmer,
+/// both exact); anything else keeps the dense fp16 path.
+const CONV_FP8_ALIGN: usize = 128;
+
+fn conv_fp8_eligible(geom: DraftGeom, n: usize, k: usize) -> bool {
+    use_fp8_conv(geom) && n > 0 && k > 0 && n % CONV_FP8_ALIGN == 0 && k % CONV_FP8_ALIGN == 0
+}
+
+/// A 16-bit plain weight quantised to FP8 E4M3 + per-32x32 E8M0 scales on a loader thread. BF16 goes through
+/// [`LoadCtx::fp8_from_bf16`]; F16 (an operator's EXL3 conversion keeps the conv tensors fp16) is widened to bf16 first.
+fn fp8_from_16bit<'p>(ctx: &mut LoadCtx<'p>, pack: &'p Pack, name: &str, n: usize, k: usize) -> Result<Fp8Weights, ModelError> {
+    match pack.ck.plain.get(name).map(|e| e.dtype.as_str()) {
+        Some("BF16") => ctx.fp8_from_bf16(pack, name, n, k),
+        Some("F16") => {
+            let _ = pack.entry(name, "F16", &[n, k])?;
+            let w_len = n * k;
+            let s_len = (n / FP8_TILE) * (k / FP8_TILE);
+            let name_owned = name.to_string();
+            let buf = ctx.computed(w_len + s_len, move || {
+                let v = pack.f16(&name_owned, &[n, k])?;
+                // f16 bits -> f32 -> bf16 bits (round to nearest, ties to even), then the shared host packer.
+                let raw: Vec<u8> = v
+                    .iter()
+                    .flat_map(|&b| {
+                        let f = gb_exl3::f16::f16_to_f64(b) as f32;
+                        let u = f.to_bits();
+                        let lsb = (u >> 16) & 1;
+                        (((u.wrapping_add(0x7FFF + lsb)) >> 16) as u16).to_le_bytes()
+                    })
+                    .collect();
+                let (mut w, s) = pack_bf16(n, k, &raw).map_err(|e| ModelError::Config(format!("{name_owned}: {e}")))?;
+                w.extend_from_slice(&s);
+                Ok(w)
+            })?;
+            let w_buf = buf.subview(0, w_len);
+            let s_buf = buf.subview(w_len, s_len);
+            Fp8Weights::from_buffers(n, k, w_buf, s_buf).map_err(|e| ModelError::Config(format!("{name}: {e}")))
+        }
+        other => Err(ModelError::Config(format!("draft {name}: expected BF16 or F16, found {}", other.unwrap_or("nothing")))),
+    }
+}
+
 fn conv_pair<'p>(
     ctx: &mut LoadCtx<'p>,
     pack: &'p Pack,
     p: &str,
     which: &str,
     hidden: usize,
+    geom: DraftGeom,
     bytes: &mut usize,
 ) -> Result<ConvPair, ModelError> {
-    Ok(ConvPair {
-        base: f16_dev(ctx, pack, &format!("{p}{which}.base_kernel"), &[2, 2, hidden], bytes)?,
-        proj: f16_dev(ctx, pack, &format!("{p}{which}.kernel_projection.weight"), &[4 * (hidden / CONV_GROUP), hidden], bytes)?,
-    })
+    let base = f16_dev(ctx, pack, &format!("{p}{which}.base_kernel"), &[2, 2, hidden], bytes)?;
+    let name = format!("{p}{which}.kernel_projection.weight");
+    let n = 4 * (hidden / CONV_GROUP);
+    let proj = if conv_fp8_eligible(geom, n, hidden) {
+        let w = fp8_from_16bit(ctx, pack, &name, n, hidden)?;
+        *bytes += w.total_bytes();
+        ConvProj::Fp8(w)
+    } else {
+        ConvProj::F16(f16_dev(ctx, pack, &name, &[n, hidden], bytes)?)
+    };
+    Ok(ConvPair { base, proj })
 }
 
 impl Draft {
@@ -832,8 +1195,7 @@ impl Draft {
             v.push((format!("{p}.q_norm"), &l.q_norm));
             v.push((format!("{p}.k_norm"), &l.k_norm));
             for (n, c) in [("attn_conv", &l.attn_conv), ("mlp_conv", &l.mlp_conv)] {
-                v.push((format!("{p}.{n}.base"), &c.base));
-                v.push((format!("{p}.{n}.proj"), &c.proj));
+                c.push(&mut v, &format!("{p}.{n}"));
             }
         }
         v.push(("sel_proj".into(), &self.sel_proj));
@@ -903,8 +1265,8 @@ impl Draft {
                 gate: load_linear(ctx, pack, &format!("{p}mlp.gate_proj"), hidden, intermediate, &mut bytes, fp8)?,
                 up: load_linear(ctx, pack, &format!("{p}mlp.up_proj"), hidden, intermediate, &mut bytes, fp8)?,
                 down: load_linear(ctx, pack, &format!("{p}mlp.down_proj"), intermediate, hidden, &mut bytes, fp8)?,
-                attn_conv: conv_pair(ctx, pack, &p, "attention_conv", hidden, &mut bytes)?,
-                mlp_conv: conv_pair(ctx, pack, &p, "mlp_conv", hidden, &mut bytes)?,
+                attn_conv: conv_pair(ctx, pack, &p, "attention_conv", hidden, geom, &mut bytes)?,
+                mlp_conv: conv_pair(ctx, pack, &p, "mlp_conv", hidden, geom, &mut bytes)?,
             });
         }
         let sel_proj = f16_dev(ctx, pack, "candidate_selector.hidden_projection.weight", &[SELECTOR_RANK, hidden], &mut bytes)?;
@@ -928,20 +1290,55 @@ impl Draft {
         } else {
             Vec::new()
         };
+        let fp8_prefill = (
+            geom == DraftGeom::MUSE_GLIMMER && gb_cuda::exl3_linear::prefill_fp8_ok(),
+            gb_cuda::exl3_linear::prefill_fp8_min_rows(),
+        );
         let max_seqs = slots.clamp(1, MAX_DRAFT_SEQS.min(128 / block));
         let (nb, nd) = (max_seqs * block, max_seqs * (block - 1));
         // the head's logits rows: `vocab` wide, or the head's own width when the geometry says it is stored wider
         let head_w = if geom.head_cols > 0 { geom.head_cols } else { vocab };
         // the split-K decode plans of the device's SM count, and the workspace their splits need at the decode row counts
-        let plans = DraftPlans::for_shapes(&shapes, gb_cuda::rt::sm_count());
+        let plans = DraftPlans::for_shapes(&shapes, gb_cuda::rt::sm_count(), geom);
+        let pair_rows = block.min(gb_cuda::exl3_split::BATCH_MAX_ROWS);
+        let batch_pair_ws = layers
+            .first()
+            .map(|l| {
+                let mut w = 0usize;
+                for (a, b, plan) in [(&l.k, &l.v, plans.kv), (&l.gate, &l.up, plans.gate_up)] {
+                    if let (DraftLinear::Exl3(a), DraftLinear::Exl3(b)) = (a, b) {
+                        if a.k == b.k {
+                            w = w.max(gb_cuda::exl3_split::batch_workspace_bytes(&[a, b], pair_rows));
+                            if let Some(p) = plan.filter(|_| a.k2() % 2 == 0 && b.k2() % 2 == 0) {
+                                w = w.max(gb_cuda::exl3_split::batch_workspace_bytes_planned(&[a, b], pair_rows, p.sk));
+                            }
+                        }
+                    }
+                }
+                w
+            })
+            .unwrap_or(0);
         let ws_bytes = shapes
             .iter()
             .map(|&(k, n)| linear_workspace_bytes(max_ctx_rows.min(128).max(nb), k, n, 4))
             .max()
             .unwrap_or(0)
             .max(plans.workspace_bytes(nb, &shapes))
-            .max(linear_workspace_bytes(nd, hidden, head_w, head_bits));
-        let pws_bytes = shapes.iter().map(|&(k, n)| prefill_scratch_bytes(max_ctx_rows, k, n)).max().unwrap_or(0);
+            .max(linear_workspace_bytes(nd, hidden, head_w, head_bits))
+            .max(batch_pair_ws);
+        // prefill scratch: the FP16 pinned arm for every shape, plus the E4M3 arm's scratch for Muse-Glimmer's `fc` when
+        // that arm accepts its shape (the FP8 arm never uses the FP16 scratch, but other projections still do).
+        let pws_bytes = shapes
+            .iter()
+            .map(|&(k, n)| {
+                let mut b = prefill_scratch_bytes(max_ctx_rows, k, n);
+                if geom == DraftGeom::MUSE_GLIMMER && fp8_prefill_shape_ok(max_ctx_rows, k, n, fp8_prefill.0, fp8_prefill.1) {
+                    b = b.max(gb_cuda::exl3_linear::prefill_fp8_scratch_bytes(max_ctx_rows, k, n));
+                }
+                b
+            })
+            .max()
+            .unwrap_or(0);
         let z = |n: usize| DevBuf::zeroed(n);
         let d = Self {
             geom,
@@ -986,12 +1383,12 @@ impl Draft {
             sw: z(nb * intermediate * 2)?,
             sel: z(nd * hidden * 2)?,
             logits: z(nd * head_w * 2)?,
-            top_ids: z(nd * SELECTOR_TOP_K * 4)?,
-            top_vals: z(nd * SELECTOR_TOP_K * 4)?,
+            top_ids: z(nd * SELECTOR_LATTICE_K * 4)?,
+            top_vals: z(nd * SELECTOR_LATTICE_K * 4)?,
             top_ws: z(if geom.head_valid > 0 {
-                glue::topk_valid_workspace_bytes(nd, geom.head_valid, SELECTOR_TOP_K)
+                glue::topk_valid_workspace_bytes(nd, geom.head_valid, SELECTOR_LATTICE_K)
             } else {
-                glue::topk_workspace_bytes(nd, vocab, SELECTOR_TOP_K)
+                glue::topk_workspace_bytes(nd, vocab, SELECTOR_LATTICE_K)
             })?,
             gate: z(nd * SELECTOR_RANK * 2)?,
             ids: z(nb * 4)?,
@@ -1007,6 +1404,7 @@ impl Draft {
             propose_stage: HostStage::new(),
             propose_stage_stream: None,
             sub: None,
+            qhead: None,
             adaptive_min: None,
             restrict_times: None,
             head_rounds: [0; 2],
@@ -1165,11 +1563,12 @@ impl Draft {
             &slots,
             stream,
         )?;
-        // the absorb and propose CUDA graphs are the Qwen4-35B-A3B draft's only; every other DFlash draft keeps its eager launches
-        let can_graph = self.geom == DraftGeom::QWEN4_MOE
+        // the absorb and propose CUDA graphs cover the Qwen4-35B-A3B (8-row block) and Muse-Glimmer-1.5 (16-row block)
+        // drafts; every other DFlash draft keeps its eager launches
+        let can_graph = matches!(self.geom, DraftGeom::QWEN4_MOE | DraftGeom::MUSE_GLIMMER)
             && !self.propose_graph_disabled
             && items.len() == 1
-            && n <= 8
+            && n <= self.block
             && std::env::var("REXL3_GRAPHS").map(|v| v != "0").unwrap_or(true);
         let absorb_key = if can_graph { Some((n, items[0].row0, taps.ptr() as usize, stream.raw() as usize)) } else { None };
         if let Some(key) = absorb_key {
@@ -1272,7 +1671,30 @@ impl Draft {
         if taps.bytes() < n * geom.fc_in() * 2 || positions.bytes() < n * 4 || slots.bytes() < n * 4 {
             return Err(ModelError::Request(format!("absorb_device: buffers shorter than {n} rows")));
         }
-        fc.forward(taps, ctx, n, ws, pws, plans.fc, stream)?;
+        // Muse-Glimmer's `fc` prefill takes the E4M3 tensor-core arm when the device, row count and shape accept it
+        // (the same eligibility as the trunk's `linear_bf16_planned`); every other draft and the narrower `n` calls keep
+        // the FP16 pinned/decode arm it has always run.
+        let fc_fp8 = match fc {
+            DraftLinear::Exl3(w) => {
+                *geom == DraftGeom::MUSE_GLIMMER
+                    && fp8_prefill_shape_ok(
+                        n,
+                        w.k,
+                        w.n,
+                        gb_cuda::exl3_linear::prefill_fp8_ok(),
+                        gb_cuda::exl3_linear::prefill_fp8_min_rows(),
+                    )
+                    && pws.bytes() >= gb_cuda::exl3_linear::prefill_fp8_scratch_bytes(n, w.k, w.n)
+            }
+            _ => false,
+        };
+        if fc_fp8 {
+            if let DraftLinear::Exl3(w) = fc {
+                w.forward_prefill_pinned_fp8(taps, ctx, n, Dtype::BF16, pws, stream)?;
+            }
+        } else {
+            fc.forward(taps, ctx, n, ws, pws, plans.fc, stream)?;
+        }
         unsafe {
             glue::rmsnorm(cp(ctx), cp(hidden_norm), mp(ctx), n, geom.hidden, geom.eps, stream)?;
         }
@@ -1399,11 +1821,82 @@ impl Draft {
         Ok(bytes)
     }
 
+    /// Collect the target `head`'s full `k x n` `lm_head` into the draft-only Hadamard-space quantized copy at `bits`
+    /// (`4`: INT4 `[-7, 7]` scale `amax / 7`, about `693.6 MB` for `6656 x 202112`; `3`: INT3 `[-3, 3]` scale
+    /// `amax / 3`, about `525.5 MB`), plus its `rotate_in`/`rotate_out` scratch (`xh` f16 `[max_rows, k]`, `c_fp32`
+    /// f32 `[max_rows, n]`). The head's `W_q` is already Hadamard-rotated (near-IID Gaussian), so no weight rotation is
+    /// applied: `W_q` is reconstructed 64-strip (8,192-column) chunks at boot via [`Exl3Weights::select_strips`] and
+    /// packed into `[N/32, K/128, words, 32]` (lane innermost, 100% coalesced). The verify head is untouched: at draft
+    /// time every row runs `rotate_in -> qhead_gemm -> rotate_out` into the bf16 `logits` for the top-16 candidates.
+    /// Clears the captured propose graphs (the head's launches changed); returns the bytes allocated.
+    pub fn quantize_head(&mut self, head: &Exl3Weights, bits: u8, st: &Stream) -> Result<usize, ModelError> {
+        if dflash2::qhead_words(bits).is_none() {
+            return Err(ModelError::Config(format!("the quantized draft head takes bits = 3 or 4, given {bits}")));
+        }
+        let head_w = if self.geom.head_cols > 0 { self.geom.head_cols } else { self.geom.vocab };
+        if head.k == 0 || head.n == 0 || head.k != self.geom.hidden || head.n != head_w || head.k % 128 != 0 || head.n % 128 != 0
+        {
+            return Err(ModelError::Config(format!(
+                "the quantized draft head takes the target head's {} rows over {} columns (the draft reads {head_w}), \
+                 not {} x {}",
+                self.geom.hidden, head_w, head.k, head.n
+            )));
+        }
+        if head.k2 % 2 != 0 {
+            return Err(ModelError::Config(format!(
+                "the quantized draft head needs a whole-bit EXL3 head (k2 even); this head's k2 is {}",
+                head.k2
+            )));
+        }
+        let chunks = qhead_chunks(head.n / 128)?;
+        let max_rows = self.max_seqs * (self.block - 1);
+        let packed_bytes = dflash2::qhead_packed_bytes(head.k, head.n, bits).expect("bits checked above");
+        let scales_bytes = dflash2::qhead_scales_bytes(head.k, head.n);
+        let xh_bytes = max_rows * head.k * 2;
+        let c_bytes = max_rows * head.n * 4;
+        let max_cols = chunks.iter().map(|&(lo, hi)| (hi - lo) * 128).max().unwrap_or(0);
+        let mut w_packed = DevBuf::zeroed(packed_bytes)?;
+        let mut scales = DevBuf::zeroed(scales_bytes)?;
+        let xh = DevBuf::zeroed(xh_bytes)?;
+        let c_fp32 = DevBuf::zeroed(c_bytes)?;
+        // One reconstructed-chunk buffer, reused across chunks: its peak is the largest chunk's fp16 W_q (109 MB for a
+        // 64-strip chunk of 6656 x 202112, 182 MB for the 107-strip tail chunk), beside the strip copy's trellis.
+        let mut wq = DevBuf::zeroed(head.k * max_cols * 2)?;
+        for &(lo, hi) in &chunks {
+            let wchunk = head.select_strips(&[(lo, hi)])?;
+            wchunk.reconstruct(&mut wq, st)?;
+            dflash2::qhead_pack(&wq, &mut w_packed, &mut scales, head.k, wchunk.n, lo * 128, bits, st)?;
+            // settle each chunk before its strip copy and the temporary construction are dropped
+            st.sync()?;
+        }
+        self.propose_graphs.clear();
+        let bytes = packed_bytes + scales_bytes + xh_bytes + c_bytes;
+        self.qhead = Some(DraftQHead { w_packed, scales, xh, c_fp32, bits, k: head.k, n: head.n, max_rows });
+        Ok(bytes)
+    }
+
+    /// Bits per weight of the draft-only quantized full-vocabulary head (3 or 4), or None when it is not active.
+    pub fn qhead_bits(&self) -> Option<u8> {
+        self.qhead.as_ref().map(|q| q.bits)
+    }
+
+    /// Drop the draft-only quantized head (back to the EXL3 full head or the restricted sub-head).
+    pub fn clear_qhead(&mut self) {
+        self.propose_graphs.clear();
+        self.qhead = None;
+    }
+
     /// Capture every round's selector lattice into [`Picked::lattice`] (what draft trees are searched over). Allocates the edge buffer now,
     /// so a server that calls it before its memory plan has the 114 KB counted (the plan measures what is free after it).
+    /// Bytes of the selector-lattice edge buffer (`enable_lattice` allocates it lazily; the admission adds it to the tree
+    /// budget so the widened 64-wide lattice is accounted for before boot).
+    pub fn lattice_scratch_bytes(&self) -> usize {
+        self.max_seqs * (self.block - 1) * SELECTOR_LATTICE_K * SELECTOR_LATTICE_K * 4
+    }
+
     pub fn enable_lattice(&mut self) -> Result<(), ModelError> {
         if self.edge.is_none() {
-            self.edge = Some(DevBuf::zeroed(self.max_seqs * (self.block - 1) * SELECTOR_TOP_K * SELECTOR_TOP_K * 4)?);
+            self.edge = Some(DevBuf::zeroed(self.max_seqs * (self.block - 1) * SELECTOR_LATTICE_K * SELECTOR_LATTICE_K * 4)?);
         }
         self.capture_lattice = true;
         Ok(())
@@ -1511,12 +2004,33 @@ impl Draft {
                 pad: 0,
             })
             .collect();
-        // the first `want` picks of each sequence: its rows 1..=want go through the head and the walk, packed one sequence after
-        // another (the block's own 8 rows are all needed by the layers, but row 0 and the rows past `want` are not by the head)
-        let wants: Vec<usize> = reqs.iter().map(|r| r.want.clamp(1, block - 1)).collect();
+        // The graph-enabled drafts run a full `block - 1` head/walk rows per sequence whatever each request asked for:
+        // the 5-layer block, head, top-k and walk then have one launch geometry for every `want`, so a round that
+        // shrinks its draft budget replays the captured graph instead of instantiating another; the picks are sliced
+        // on the host to each sequence's `want`. Other drafts run only the rows their requests need.
+        // Muse-Glimmer tree drafting: the fill-cap tree gives a stream at most `(cap - 1) / n` nodes (7 at 4 streams, 10
+        // at 3, the 32-row bucket), so the head/walk rows a graph runs follow the stream count (which the graph key
+        // holds): 4 streams read 28 lattice rows instead of 60 and 3 streams 30 instead of 45, for the very same rows
+        // 1..7 / 1..10 bit for bit (every head/walk row is row-invariant; the slots' `want` is clamped to it).
+        let out_wants: Vec<usize> = reqs.iter().map(|r| r.want.clamp(1, block - 1)).collect();
+        let muse_rows = match n {
+            0..=2 => block - 1,
+            3 => (block - 1).min(10),
+            _ => (block - 1).min(7),
+        };
+        let row_wants: Vec<usize> = if matches!(self.geom, DraftGeom::QWEN4_MOE | DraftGeom::MUSE_GLIMMER) {
+            if self.geom == DraftGeom::MUSE_GLIMMER {
+                vec![muse_rows; n]
+            } else {
+                vec![block - 1; n]
+            }
+        } else {
+            out_wants.clone()
+        };
+        let out_wants: Vec<usize> = out_wants.iter().zip(&row_wants).map(|(&w, &r)| w.min(r)).collect();
         let mut row_off = Vec::with_capacity(n + 1);
         row_off.push(0i32);
-        for &w in &wants {
+        for &w in &row_wants {
             row_off.push(row_off.last().unwrap() + w as i32);
         }
         bind_stage_stream(&mut self.propose_stage_stream, stream);
@@ -1533,16 +2047,18 @@ impl Draft {
         self.propose_stage.upload(&mut self.row_off, &row_off, stream)?;
         // the restricted head runs when there is one and, if it is adaptive, when every sequence is writing text it can reach
         let use_sub = self.sub.is_some() && self.adaptive_min.is_none_or(|min| reqs.iter().all(|r| r.coverage >= min));
+        // the quantized full-vocabulary head runs whenever the restricted head is not taking the round
+        let use_qhead = !use_sub && self.qhead.is_some();
         let capture = self.capture_lattice;
         if capture && self.edge.is_none() {
-            self.edge = Some(DevBuf::zeroed(self.max_seqs * (self.block - 1) * SELECTOR_TOP_K * SELECTOR_TOP_K * 4)?);
+            self.edge = Some(DevBuf::zeroed(self.max_seqs * (self.block - 1) * SELECTOR_LATTICE_K * SELECTOR_LATTICE_K * 4)?);
             self.propose_graphs.clear();
         }
         let nd = row_off[n] as usize;
         self.head_rounds[use_sub as usize] += 1;
 
         let graph_key = DraftGraphKey {
-            wants: wants.clone(),
+            seqs: n,
             use_sub,
             capture,
             input_ptr: match input {
@@ -1552,7 +2068,7 @@ impl Draft {
             head_ptr: head.buffers()[0].1.ptr() as usize,
             stream_raw: stream.raw() as usize,
         };
-        let can_graph = self.geom == DraftGeom::QWEN4_MOE
+        let can_graph = matches!(self.geom, DraftGeom::QWEN4_MOE | DraftGeom::MUSE_GLIMMER)
             && !self.propose_graph_disabled
             && std::env::var("REXL3_GRAPHS").map(|v| v != "0").unwrap_or(true);
         let replayed = if can_graph {
@@ -1611,6 +2127,7 @@ impl Draft {
                 walk,
                 row_off: row_off_d,
                 sub,
+                qhead,
                 edge,
                 propose_graphs,
                 propose_graph_disabled,
@@ -1631,16 +2148,8 @@ impl Draft {
                     // Step 0: read `x`, write `x2`.
                     unsafe {
                         glue::rmsnorm(cp(x), cp(&layer.input_norm), mp(h), rows, hidden, eps, stream)?;
-                        glue::small_linear_f16w(
-                            cp(h),
-                            cp(&layer.attn_conv.proj),
-                            mp(dynv),
-                            rows,
-                            hidden,
-                            4 * (hidden / CONV_GROUP),
-                            stream,
-                        )?;
                     }
+                    layer.attn_conv.forward_proj(h, dynv, rows, hidden, stream)?;
                     dflash2::dynconv(h, dynv, &layer.attn_conv.base, 0, n, block, hidden, CONV_GROUP, None, y, stream)?;
                     layer.q.forward(y, qb, rows, ws, pws, plans.q, stream)?;
                     DraftLinear::forward_pair(&layer.k, kb, &layer.v, vb, y, rows, ws, pws, (plans.kv, plans.kv), stream)?;
@@ -1683,16 +2192,8 @@ impl Draft {
                     // Step 1: read `x2`, write `x`. Every layer returns to `x` with zero pointer swaps.
                     unsafe {
                         glue::rmsnorm(cp(x2), cp(&layer.post_norm), mp(h), rows, hidden, eps, stream)?;
-                        glue::small_linear_f16w(
-                            cp(h),
-                            cp(&layer.mlp_conv.proj),
-                            mp(dynv),
-                            rows,
-                            hidden,
-                            4 * (hidden / CONV_GROUP),
-                            stream,
-                        )?;
                     }
+                    layer.mlp_conv.forward_proj(h, dynv, rows, hidden, stream)?;
                     dflash2::dynconv(h, dynv, &layer.mlp_conv.base, 0, n, block, hidden, CONV_GROUP, None, y, stream)?;
                     DraftLinear::forward_pair(
                         &layer.gate,
@@ -1715,7 +2216,7 @@ impl Draft {
                 unsafe {
                     glue::rmsnorm(cp(x), cp(norm), mp(h), rows, hidden, eps, stream)?;
                     let mut at = 0usize;
-                    for (s, &want) in wants.iter().enumerate() {
+                    for (s, &want) in row_wants.iter().enumerate() {
                         glue::copy_rows(
                             (h.ptr() as *const u16).add((s * block + 1) * hidden) as *const c_void,
                             hidden,
@@ -1728,33 +2229,45 @@ impl Draft {
                         at += want;
                     }
                 }
-                match sub.as_mut().filter(|_| use_sub) {
-                    None if geom.head_valid > 0 => {
-                        // a head stored wider than the sampled vocabulary: the top-k reads its first `head_valid` columns only
-                        head.forward(sel, logits, nd, Dtype::BF16, Dtype::BF16, ws, stream)?;
-                        unsafe {
+                if use_sub {
+                    let sub = sub.as_mut().expect("use_sub implies a restricted head");
+                    sub.w.forward(sel, &mut sub.logits, nd, Dtype::BF16, Dtype::BF16, &mut sub.ws, stream)?;
+                    unsafe {
+                        glue::topk(
+                            cp(&sub.logits),
+                            nd,
+                            sub.w.n,
+                            SELECTOR_LATTICE_K,
+                            mp(top_ids),
+                            mp(top_vals),
+                            mp(top_ws),
+                            top_ws.bytes(),
+                            stream,
+                        )?;
+                    }
+                    dflash2::remap_ids(top_ids, nd * SELECTOR_LATTICE_K, &sub.ranges, stream)?;
+                } else if let Some(qh) = qhead.as_mut().filter(|_| use_qhead) {
+                    qh.forward(sel, head, logits, nd, stream)?;
+                    unsafe {
+                        if geom.head_valid > 0 {
                             glue::topk_valid(
                                 cp(logits),
                                 nd,
-                                head.n,
+                                qh.n,
                                 geom.head_valid,
-                                SELECTOR_TOP_K,
+                                SELECTOR_LATTICE_K,
                                 mp(top_ids),
                                 mp(top_vals),
                                 mp(top_ws),
                                 top_ws.bytes(),
                                 stream,
                             )?;
-                        }
-                    }
-                    None => {
-                        head.forward(sel, logits, nd, Dtype::BF16, Dtype::BF16, ws, stream)?;
-                        unsafe {
+                        } else {
                             glue::topk(
                                 cp(logits),
                                 nd,
                                 vocab,
-                                SELECTOR_TOP_K,
+                                SELECTOR_LATTICE_K,
                                 mp(top_ids),
                                 mp(top_vals),
                                 mp(top_ws),
@@ -1763,48 +2276,56 @@ impl Draft {
                             )?;
                         }
                     }
-                    Some(sub) => {
-                        sub.w.forward(sel, &mut sub.logits, nd, Dtype::BF16, Dtype::BF16, &mut sub.ws, stream)?;
-                        unsafe {
-                            glue::topk(
-                                cp(&sub.logits),
-                                nd,
-                                sub.w.n,
-                                SELECTOR_TOP_K,
-                                mp(top_ids),
-                                mp(top_vals),
-                                mp(top_ws),
-                                top_ws.bytes(),
-                                stream,
-                            )?;
-                        }
-                        dflash2::remap_ids(top_ids, nd * SELECTOR_TOP_K, &sub.ranges, stream)?;
+                } else if geom.head_valid > 0 {
+                    // a head stored wider than the sampled vocabulary: the top-k reads its first `head_valid` columns only
+                    head.forward(sel, logits, nd, Dtype::BF16, Dtype::BF16, ws, stream)?;
+                    unsafe {
+                        glue::topk_valid(
+                            cp(logits),
+                            nd,
+                            head.n,
+                            geom.head_valid,
+                            SELECTOR_LATTICE_K,
+                            mp(top_ids),
+                            mp(top_vals),
+                            mp(top_ws),
+                            top_ws.bytes(),
+                            stream,
+                        )?;
                     }
+                } else {
+                    head.forward(sel, logits, nd, Dtype::BF16, Dtype::BF16, ws, stream)?;
+                    unsafe {
+                        glue::topk(
+                            cp(logits),
+                            nd,
+                            vocab,
+                            SELECTOR_LATTICE_K,
+                            mp(top_ids),
+                            mp(top_vals),
+                            mp(top_ws),
+                            top_ws.bytes(),
+                            stream,
+                        )?;
+                    }
+                }
+                if geom.unary_softcap > 0.0 {
+                    gb_cuda::muse_glimmer::scale_softcap(
+                        top_vals,
+                        nd,
+                        SELECTOR_LATTICE_K,
+                        SELECTOR_LATTICE_K,
+                        geom.unary_scale,
+                        geom.unary_softcap,
+                        stream,
+                    )?;
                 }
                 unsafe {
                     glue::small_linear_f16w(cp(sel), cp(sel_proj), mp(gate), nd, hidden, SELECTOR_RANK, stream)?;
                 }
-                dflash2::selector_walk_ragged_cap(
-                    anchor_d,
-                    top_ids,
-                    top_vals,
-                    gate,
-                    GateDtype::Bf16,
-                    pred,
-                    succ,
-                    n,
-                    nd,
-                    SELECTOR_TOP_K,
-                    SELECTOR_RANK,
-                    out_tokens,
-                    Some(walk),
-                    row_off_d,
-                    geom.select_softcap,
-                    Some(conf),
-                    Some(margin),
-                    stream,
-                )?;
                 if capture {
+                    // Tree drafting: fill the lattice edges first (the edge kernel runs the walk's own arithmetic), then
+                    // walk it without reading either codebook — same tokens/scores/margin bit for bit, ~2 ms less a round.
                     let edge = edge.as_mut().expect("allocated above");
                     dflash2::selector_edges(
                         anchor_d,
@@ -1815,10 +2336,47 @@ impl Draft {
                         succ,
                         n,
                         nd,
-                        SELECTOR_TOP_K,
+                        SELECTOR_LATTICE_K,
                         SELECTOR_RANK,
                         row_off_d,
                         edge,
+                        stream,
+                    )?;
+                    dflash2::selector_walk_edges(
+                        anchor_d,
+                        top_ids,
+                        top_vals,
+                        &*edge,
+                        n,
+                        nd,
+                        SELECTOR_LATTICE_K,
+                        out_tokens,
+                        Some(walk),
+                        row_off_d,
+                        geom.select_softcap,
+                        Some(conf),
+                        Some(margin),
+                        stream,
+                    )?;
+                } else {
+                    dflash2::selector_walk_ragged_cap(
+                        anchor_d,
+                        top_ids,
+                        top_vals,
+                        gate,
+                        GateDtype::Bf16,
+                        pred,
+                        succ,
+                        n,
+                        nd,
+                        SELECTOR_LATTICE_K,
+                        SELECTOR_RANK,
+                        out_tokens,
+                        Some(walk),
+                        row_off_d,
+                        geom.select_softcap,
+                        Some(conf),
+                        Some(margin),
                         stream,
                     )?;
                 }
@@ -1866,11 +2424,11 @@ impl Draft {
             self.margin.download(&mut m)?;
         }
         let lat = if capture {
-            let mut ids = vec![0i32; nd * SELECTOR_TOP_K];
+            let mut ids = vec![0i32; nd * SELECTOR_LATTICE_K];
             self.top_ids.download(&mut ids)?;
-            let mut vals = vec![0f32; nd * SELECTOR_TOP_K];
+            let mut vals = vec![0f32; nd * SELECTOR_LATTICE_K];
             self.top_vals.download(&mut vals)?;
-            let mut ed = vec![0f32; nd * SELECTOR_TOP_K * SELECTOR_TOP_K];
+            let mut ed = vec![0f32; nd * SELECTOR_LATTICE_K * SELECTOR_LATTICE_K];
             self.edge.as_ref().expect("allocated above").download(&mut ed)?;
             Some((ids, vals, ed))
         } else {
@@ -1878,8 +2436,9 @@ impl Draft {
         };
         Ok((0..n)
             .map(|s| {
-                let (a, b) = (row_off[s] as usize, row_off[s + 1] as usize);
-                let k = SELECTOR_TOP_K;
+                let a = row_off[s] as usize;
+                let b = a + out_wants[s];
+                let k = SELECTOR_LATTICE_K;
                 let lattice = lat.as_ref().map(|(ids, vals, ed)| Lattice {
                     rows: b - a,
                     k,
@@ -1929,7 +2488,7 @@ pub fn config_mismatches(cfg: &serde_json::Value, g: &DraftGeom) -> Vec<String> 
     want("rope_theta", &[&["rope_parameters", "rope_theta"], &["rope_theta"]], g.rope_theta);
     want("sliding_window", &[&["sliding_window"]], DraftCtxLayout::WINDOW as f64);
     want("vocab_size", &[&["vocab_size"]], g.vocab as f64);
-    want("block_size", &[&["dflash_config", "block_size"]], BLOCK as f64);
+    want("block_size", &[&["dflash_config", "block_size"]], g.block_size as f64);
     want("conv_group_size", &[&["dflash_config", "conv_group_size"]], CONV_GROUP as f64);
     want("conv_kernel_size", &[&["dflash_config", "conv_kernel_size"]], 2.0);
     want("mask_token_id", &[&["dflash_config", "mask_token_id"]], g.mask_token as f64);
@@ -2026,7 +2585,20 @@ pub fn arena_block_bytes(pack: &Pack, fp8: bool) -> usize {
                 && e.shape[0] % FP8_TILE == 0
                 && e.shape[1] % FP8_TILE == 0
                 && (name == "fc.weight" || (name.starts_with("layers.") && name.ends_with("_proj.weight")));
-            if is_fp8_linear {
+            // The conv projections are quantised in memory to FP8 E4M3 only for Muse-Glimmer's geometry, whatever the
+            // draft's linear gate (`load_linear`'s `fp8`) says: the loader and this sizing read one predicate, and the
+            // geometry is recovered from the conv tensor's `[4 * (hidden / 16), hidden]` shape so the arena matches the
+            // loader for every draft pack.
+            let is_fp8_conv = e.shape.len() == 2
+                && (e.dtype == "BF16" || e.dtype == "F16")
+                && name.starts_with("layers.")
+                && name.ends_with("kernel_projection.weight")
+                && DraftGeom::KNOWN
+                    .iter()
+                    .copied()
+                    .find(|g| e.shape[1] == g.hidden && e.shape[0] == 4 * (g.hidden / CONV_GROUP))
+                    .is_some_and(|g| conv_fp8_eligible(g, e.shape[0], e.shape[1]));
+            if is_fp8_linear || is_fp8_conv {
                 let (n, k) = (e.shape[0] as u64, e.shape[1] as u64);
                 n * k + (n / FP8_TILE as u64) * (k / FP8_TILE as u64)
             } else {
@@ -2235,7 +2807,7 @@ mod tests {
             "num_hidden_layers": 5, "num_attention_heads": g.q_heads, "num_key_value_heads": g.kv_heads, "head_dim": 128, "rms_norm_eps": g.eps,
             "sliding_window": 2048, "vocab_size": g.vocab, "is_causal": g.config_causal,
             "rope_parameters": {"rope_theta": g.rope_theta, "rope_type": "default"},
-            "dflash_config": {"block_size": 8, "conv_group_size": 16, "conv_kernel_size": 2, "mask_token_id": g.mask_token,
+            "dflash_config": {"block_size": g.block_size, "conv_group_size": 16, "conv_kernel_size": 2, "mask_token_id": g.mask_token,
                 "selector_rank": 256, "selector_top_k": 16, "target_layer_ids": g.tap_layers}
         })
     }
@@ -2450,6 +3022,12 @@ mod tests {
         assert!(p.sk > 1 && (p.wk == 4 || p.wk == 8), "{p:?}");
         // the kernel's own contract: (k / 16) must be a whole multiple of sk * wk
         assert_eq!((k / 16) % (p.sk * p.wk), 0, "{p:?} does not divide {} k-tiles", k / 16);
+        // Muse-Glimmer's k/v (6656 x 1024, 8 N tiles): the old plan took sk=4 wk=8 = 32 CTAs on 48 SMs; the nearest
+        // valid plan at or above one wave is sk=8 wk=4 = 64 CTAs (416 % 32 == 0). sk=6/12 do not divide 416.
+        let kv = draft_plan(6656, 1024, 48).expect("Muse-Glimmer's k/v splits on a GB10");
+        assert_eq!((kv.sk, kv.wk), (8, 4), "{kv:?}");
+        assert_eq!((6656 / 16) % (kv.sk * kv.wk), 0);
+        assert!(8 * kv.sk >= 48, "{} CTAs leave SMs idle", 8 * kv.sk);
         // more SMs never ask for a shallower split, and every SM count that returns a plan stays inside the contract
         let mut last = 1;
         for sms in [1usize, 8, 16, 32, 48, 64, 96, 132, 188] {
@@ -2465,12 +3043,68 @@ mod tests {
     }
 
     #[test]
+    fn the_draft_plan_is_occupancy_aware_on_a_128_sm_card_and_unchanged_on_gb10() {
+        // GB10 (48 SMs): the single-block rule is untouched — base tiles past the SM count keep the default plan, and the
+        // Muse-Glimmer k/v plan is the calibrated (8, 4) = 64 CTAs.
+        assert_eq!(draft_plan(6656, 1024, 48), Some(DraftPlan { sk: 8, wk: 4 }));
+        assert_eq!(draft_plan(6656, 6656, 48), None, "52 tiles already cover 48 SMs");
+        assert_eq!(draft_plan(6656, 19968, 48), None, "156 tiles already cover 48 SMs");
+        // RTX 4090 (128 SMs): wk = 4 holds 3 blocks an SM (384 resident slots), wk = 8 holds 1 (128 slots).
+        let slots = |wk: usize| 128 * if wk == 4 { 3 } else { 1 };
+        // Muse-Glimmer draft shapes: k/v 6656 x 1024 (8 tiles), q/o 6656 x 6656 (52 tiles), gate+up 6656 x 19968 (156),
+        // down 19968 x 6656 (52). Each pick must fit one resident wave where the default plan needs two or more.
+        let kv = draft_plan(6656, 1024, 128).expect("k/v plans on a 4090");
+        assert_eq!((kv.sk, kv.wk), (26, 4), "{kv:?}");
+        let q = draft_plan(6656, 6656, 128).expect("q plans on a 4090");
+        assert_eq!((q.sk, q.wk), (4, 4), "{q:?}");
+        let gu = draft_plan(6656, 19968, 128).expect("gate+up plans on a 4090");
+        assert_eq!((gu.sk, gu.wk), (2, 4), "{gu:?}");
+        assert_eq!(156 * gu.sk, 312, "the gate+up pair is 312 CTAs, one resident wave");
+        let down = draft_plan(19968, 6656, 128).expect("down plans on a 4090");
+        assert_eq!((down.sk, down.wk), (6, 4), "{down:?}");
+        for &(k, n, p) in &[(6656usize, 1024usize, kv), (6656, 6656, q), (6656, 19968, gu), (19968, 6656, down)] {
+            assert!((k / 16) % (p.sk * p.wk) == 0, "{p:?} does not divide {} k-tiles", k / 16);
+            assert!(p.sk >= 1 && p.sk <= 64 && (p.wk == 4 || p.wk == 8));
+            let ctas = (n / 128) * p.sk;
+            assert!(ctas.div_ceil(slots(p.wk)) == 1, "{p:?} = {ctas} CTAs is not one resident wave");
+        }
+        // the same device rules hold at other wide SM counts and stay inside the kernel's plan contract
+        for sms in [96usize, 128, 132, 142, 188] {
+            for &(k, n) in &[(6656usize, 1024usize), (6656, 6656), (6656, 19968), (19968, 6656), (2560, 2048)] {
+                let p = draft_plan(k, n, sms).expect("wide devices plan every draft shape");
+                assert!((k / 16) % (p.sk * p.wk) == 0, "{p:?} at {sms} SMs");
+                assert!(p.sk >= 1 && p.sk <= 64 && (p.wk == 4 || p.wk == 8));
+            }
+        }
+        // a device just below the occupancy threshold keeps the single-block rule (want = 95 / 8 = 11 -> (13, 8))
+        assert_eq!(draft_plan(6656, 1024, 95), Some(DraftPlan { sk: 13, wk: 8 }));
+    }
+
+    #[test]
     fn token_ranges_become_merged_strips() {
         // TensorFold's set: 768 strips from 0, and the strip holding 248032 up to the end (1937..1940)
         assert_eq!(vocab_strips(&TF_DRAFT_VOCAB, 248320).unwrap(), vec![(0, 768), (1937, 1940)]);
         // overlapping and touching ranges merge; a range is widened outward to whole strips
         assert_eq!(vocab_strips(&[(0, 100 * 128 + 1), (101 * 128, 200 * 128)], 248320).unwrap(), vec![(0, 200)]);
         assert_eq!(vocab_strips(&[(100, 9000), (50, 70)], 248320).unwrap(), vec![(0, 71)]);
+    }
+
+    #[test]
+    fn qhead_chunks_cover_the_head_with_at_least_64_strips_each() {
+        // Muse-Glimmer's 202112-column head: 1579 strips = 23 chunks of 64 plus a 107-strip tail chunk
+        let c = qhead_chunks(1579).unwrap();
+        assert_eq!(c.len(), 24);
+        assert_eq!(c[0], (0, 64));
+        assert_eq!(*c.last().unwrap(), (1472, 1579));
+        for w in c.windows(2) {
+            assert_eq!(w[0].1, w[1].0);
+        }
+        assert!(c.iter().all(|&(lo, hi)| hi - lo >= 64));
+        assert_eq!(c.iter().map(|&(lo, hi)| hi - lo).sum::<usize>(), 1579);
+        assert_eq!(qhead_chunks(64).unwrap(), vec![(0, 64)]);
+        assert_eq!(qhead_chunks(65).unwrap(), vec![(0, 65)]);
+        assert_eq!(qhead_chunks(128).unwrap(), vec![(0, 64), (64, 128)]);
+        assert!(qhead_chunks(63).is_err());
     }
 
     #[test]
@@ -2560,5 +3194,84 @@ mod tests {
         let saved: u64 = fp8_linears.iter().map(|&(n, k)| n * k - (n / FP8_TILE as u64) * (k / FP8_TILE as u64)).sum();
         assert!(arena < bf16_arena, "the FP8 draft is sized narrower than the same pack at BF16 width");
         assert_eq!(bf16_arena - arena, saved, "the arena saves one byte per FP8 element less its scale table");
+    }
+
+    /// The FP8 conv path and the split-K decode plans are gated to Muse-Glimmer only: Qwen3.8, GLM-5.3, Flash-Next,
+    /// Inkling-2-Mini and Qwen4-35B-A3B keep their original origin/main F16 conv tensors and default (no) draft plans,
+    /// and the arena prices conv weights at FP8 width only for Muse-Glimmer's pack.
+    #[test]
+    fn fp8_conv_and_split_k_draft_plans_are_gated_to_muse_glimmer_only() {
+        let muse = DraftGeom::MUSE_GLIMMER;
+        let base_arena = |p: &Pack| -> u64 {
+            let plain: u64 = p.ck.plain.values().map(|e| e.nbytes()).sum();
+            let norms: u64 = p.ck.plain.values().filter(|e| e.dtype == "BF16" && e.shape.len() == 1).map(|e| e.nbytes()).sum();
+            plain + norms + (p.ck.plain.len() as u64) * 4096 + (64 << 20)
+        };
+        for g in
+            [DraftGeom::QWEN38, DraftGeom::GLM53_FLASH, DraftGeom::FLASH_NEXT, DraftGeom::INKLING2_MINI, DraftGeom::QWEN4_MOE]
+        {
+            let n = 4 * (g.hidden / CONV_GROUP);
+            assert!(!use_fp8_conv(g), "{}", g.name);
+            assert!(!conv_fp8_eligible(g, n, g.hidden), "{} must keep its F16 conv path", g.name);
+            let shapes = [(g.hidden, g.q_heads * HEAD_DIM), (g.hidden, g.kv_heads * HEAD_DIM)];
+            assert_eq!(
+                DraftPlans::for_shapes(&shapes, 128, g),
+                DraftPlans::default(),
+                "{} must keep origin/main's default draft plan",
+                g.name
+            );
+            let mut p = bf16_pack(&g);
+            for e in p.ck.plain.values_mut() {
+                e.offsets = (0, e.shape.iter().product::<usize>() as u64 * 2);
+            }
+            assert_eq!(arena_block_bytes(&p, false) as u64, base_arena(&p), "{} must size conv at 16-bit width", g.name);
+        }
+        let n = 4 * (muse.hidden / CONV_GROUP);
+        assert!(use_fp8_conv(muse));
+        assert!(conv_fp8_eligible(muse, n, muse.hidden));
+        // Muse-Glimmer's 128-SM plan is occupancy aware for its k/v shape (6656 x 1024)
+        let muse_shapes = [(muse.hidden, muse.q_heads * HEAD_DIM), (muse.hidden, muse.kv_heads * HEAD_DIM)];
+        let plans = DraftPlans::for_shapes(&muse_shapes, 128, muse);
+        assert_eq!(plans.kv, Some(DraftPlan { sk: 26, wk: 4 }));
+        // gate+up (index 3) takes the in-kernel ZM=0 finish (`sk == 1`) on both device classes: (1, 8) on the 48-SM GB10
+        // and (1, 4) on the wide GPU
+        let full_shapes = [
+            (muse.hidden, muse.q_heads * HEAD_DIM),
+            (muse.hidden, muse.kv_heads * HEAD_DIM),
+            (muse.q_heads * HEAD_DIM, muse.hidden),
+            (muse.hidden, muse.intermediate),
+            (muse.intermediate, muse.hidden),
+            (muse.fc_in(), muse.hidden),
+        ];
+        assert_eq!(
+            DraftPlans::for_shapes(&full_shapes, 48, muse).gate_up,
+            Some(DraftPlan { sk: 1, wk: 8 }),
+            "GB10 gate+up runs the wk=8 in-kernel finish"
+        );
+        assert_eq!(
+            DraftPlans::for_shapes(&full_shapes, 128, muse).gate_up,
+            Some(DraftPlan { sk: 1, wk: 4 }),
+            "wide GPU gate+up runs the wk=4 in-kernel finish"
+        );
+        // the FC prefill E4M3 arm's eligibility: rows >= 512, 128-aligned, k within MAX_FP8_K, and the device arm on
+        assert!(fp8_prefill_shape_ok(512, 6656, 6656, true, 512));
+        assert!(!fp8_prefill_shape_ok(511, 6656, 6656, true, 512));
+        assert!(!fp8_prefill_shape_ok(512, 6656, 6656, false, 512));
+        assert!(!fp8_prefill_shape_ok(512, 6656, 6656, true, 513));
+        assert!(!fp8_prefill_shape_ok(512, 6656 + 1, 6656, true, 512));
+        assert!(!fp8_prefill_shape_ok(512, 6656, 6656 + 1, true, 512));
+        assert!(!fp8_prefill_shape_ok(512, gb_cuda::exl3_linear::MAX_FP8_K + 128, 6656, true, 512));
+        // its arena prices the 10 conv projection weights (5 layers x 2) at FP8 E4M3 width + E8M0 scale tables
+        let mut p = bf16_pack(&muse);
+        for e in p.ck.plain.values_mut() {
+            e.offsets = (0, e.shape.iter().product::<usize>() as u64 * 2);
+        }
+        let (n64, k64) = (n as u64, muse.hidden as u64);
+        let per_conv = n64 * k64 - (n64 / FP8_TILE as u64) * (k64 / FP8_TILE as u64);
+        assert_eq!(
+            arena_block_bytes(&p, false) as u64,
+            base_arena(&p) - 10 * per_conv,
+            "Muse-Glimmer prices its conv projections at FP8 width"
+        );
     }
 }

@@ -90,10 +90,64 @@ fn inkling2_probe_dir() -> PathBuf {
     dir
 }
 
+/// The Muse-Glimmer-1.5 probe proves EXL3 from the main shard's headers (its recipe), so this writes the fixture's config and
+/// template and a header-only shard laid out the way [`gb_model::families::muse_glimmer::inventory::main_recipe`] lays a pack
+/// out (the embedding first on a 64-byte boundary, the EXL3 groups' four parts together). No data is written: a probe reads
+/// headers only.
+fn muse_glimmer_probe_dir() -> PathBuf {
+    use gb_model::families::muse_glimmer::{
+        config::MuseGlimmerConfig,
+        inventory::{main_recipe, EMBED_WEIGHT},
+    };
+    let text = std::fs::read_to_string(fixture("muse_glimmer").join("config.json")).unwrap();
+    let cfg = MuseGlimmerConfig::from_json(&serde_json::from_str(&text).unwrap()).unwrap();
+    let dir = std::env::temp_dir().join(format!("rexl3-family-formats-muse-glimmer-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.json"), &text).unwrap();
+    std::fs::copy(fixture("muse_glimmer").join("chat_template.jinja"), dir.join("chat_template.jinja")).unwrap();
+    let size = |dtype: &str| -> u64 {
+        match dtype {
+            "BF16" | "F16" | "I16" => 2,
+            "F32" | "I32" => 4,
+            "U8" | "F8_E4M3" => 1,
+            other => panic!("dtype {other} is not in the recipe"),
+        }
+    };
+    let r = main_recipe(&cfg);
+    let mut plain: Vec<_> = r.plain.iter().collect();
+    plain.sort_by_key(|p| p.name != EMBED_WEIGHT);
+    let mut header = serde_json::Map::new();
+    let mut off = 0u64;
+    let mut put = |name: String, dtype: &str, shape: Vec<usize>, bytes: u64| {
+        header.insert(name, serde_json::json!({ "dtype": dtype, "shape": shape, "data_offsets": [off, off + bytes] }));
+        off += bytes;
+    };
+    for p in plain {
+        let numel: u64 = p.shape.iter().map(|&d| d as u64).product();
+        put(p.name.clone(), p.dtype, p.shape.clone(), numel * size(p.dtype));
+    }
+    for g in &r.groups {
+        let (k, n) = (g.k, g.n);
+        put(format!("{}.trellis", g.name), "I16", vec![k / 16, n / 16, 8 * 4], 2 * (k / 16) as u64 * (n / 16) as u64 * 8 * 4);
+        put(format!("{}.mul1", g.name), "I32", vec![], 4);
+        put(format!("{}.suh", g.name), "F16", vec![k], 2 * k as u64);
+        put(format!("{}.svh", g.name), "F16", vec![n], 2 * n as u64);
+    }
+    let mut json = serde_json::Value::Object(header).to_string().into_bytes();
+    while (8 + json.len()) % 64 != 0 {
+        json.push(b' ');
+    }
+    let mut bytes = (json.len() as u64).to_le_bytes().to_vec();
+    bytes.extend_from_slice(&json);
+    std::fs::write(dir.join("model-00001-of-00001.safetensors"), bytes).unwrap();
+    dir
+}
+
 #[test]
 fn every_shipped_family_names_a_registered_chat_format() {
     let registry = Registry::global();
-    assert_eq!(registry.families().len(), 10, "a new family needs a config fixture dir listed in this test");
+    assert_eq!(registry.families().len(), 11, "a new family needs a config fixture dir listed in this test");
     let formats = FormatRegistry::builtin();
     for dir in [
         "qwen38",
@@ -106,10 +160,12 @@ fn every_shipped_family_names_a_registered_chat_format() {
         "ling31-flash-1019",
         "inkling2_loop",
         "qwen4_moe",
+        "muse_glimmer",
     ] {
         let path = match dir {
             "nemotron_omni" => nemotron_probe_dir(),
             "inkling2_loop" => inkling2_probe_dir(),
+            "muse_glimmer" => muse_glimmer_probe_dir(),
             _ => fixture(dir),
         };
         let (family, plan) = registry.probe(&path).unwrap_or_else(|e| panic!("{dir}: {e}"));

@@ -560,7 +560,8 @@ fn bench_plan_sweep_decode() {
 /// The n-batch of the chain's rotation stages ([`gb_cuda::exl3_split::forward_batch`]) is the single-layer chain bit for bit:
 /// five layers of one K (the widths of an Inkling-2-Mini visit's attention projections: q, k, v, rel, gate), each with its own
 /// plan and partials, three of them reading the same input rows, at 1, 8 and 16 rows, fp16 and bf16 inputs and fp16, bf16 and fp32
-/// outputs. Above 16 rows the batch is refused (the plain rotation form's domain).
+/// outputs; above 16 rows the batch runs the multi-pass kernels and still matches bit for bit, and past [`BATCH_MAX_ROWS`]
+/// it is refused.
 #[test]
 fn the_batched_rotation_chain_is_the_single_layer_chain_bit_for_bit() {
     gpu!();
@@ -635,7 +636,7 @@ fn the_batched_rotation_chain_is_the_single_layer_chain_bit_for_bit() {
             }
         }
     }
-    // the plain form's domain: 17 rows is refused by name, before any launch
+    // the batch's domain: one row past BATCH_MAX_ROWS is refused by name, before any launch
     let mut r = Rng(5);
     let rows: Vec<u16> = (0..17 * 2304).map(|_| f64_to_f16(normal(&mut r))).collect();
     let x = DevBuf::from_slice(&rows).unwrap();
@@ -644,6 +645,74 @@ fn the_batched_rotation_chain_is_the_single_layer_chain_bit_for_bit() {
     let mut yrefs: Vec<&mut DevBuf> = ys.iter_mut().collect();
     let xr: Vec<&DevBuf> = (0..5).map(|_| &x).collect();
     assert!(forward_batch(&refs, &xr, &mut yrefs, BATCH_MAX_ROWS + 1, Dtype::F16, Dtype::F16, true, &ws, &st).is_err());
+}
+
+/// A batch of `sk == 1` layers reserves `z` and matches the single-layer chain bit for bit: `plan_for(128, 19968)` has one K split,
+/// and the grouped/pre-rotated decode path writes `z` (`ZM = 1`) for `rotate_out_sk_n` even then. [`batch_workspace_bytes`] must
+/// price each layer's `z` beside its rotated input so the regions never overlap (regression: with `z` omitted, layer 0's `z[0]`
+/// overwrote layer 1's `xh`). The CPU pricing check is exact; the GPU check runs two `sk == 1` layers grouped and one launch a
+/// layer against two individual `forward` calls at 1, 8 and 16 rows.
+#[test]
+fn a_batch_of_sk1_layers_reserves_z_and_matches_single_layers() {
+    gpu!();
+    use gb_cuda::exl3_split::{batch_workspace_bytes, forward_batch, BATCH_MAX_ROWS};
+    let st = Stream::new().unwrap();
+    let layers: Vec<Exl3Weights> = (0..2).map(|i| synth(128, 19968, 4, Codebook::Mul1, i % 2 == 0, 11_000 + i as u64)).collect();
+    let refs: Vec<&Exl3Weights> = layers.iter().collect();
+    for w in &layers {
+        let (sk, _) = w.plan().unwrap();
+        assert_eq!(sk, 1, "{}x{}: the regression shape must have sk == 1", w.k, w.n);
+    }
+    // CPU unit check: a layer's slot holds its rotated input (`xf`, 256-byte aligned) followed by its `z` partials even at sk == 1,
+    // and each slot ends at or before the next one starts; the old pricing (the sum of `workspace_bytes`) omitted `z` entirely.
+    for &m in &[1usize, 8, BATCH_MAX_ROWS] {
+        let mut off = 0usize;
+        for w in &layers {
+            let xf = ((m + 15) / 16 * 16 * w.k * 2).div_ceil(256) * 256;
+            let z = m * w.n * 4;
+            let bytes = w.workspace_bytes(m).max(xf + z).div_ceil(256) * 256;
+            assert!(bytes >= xf + z, "{m} rows: slot {bytes} bytes does not hold xf {xf} + z {z}");
+            assert!(off + bytes <= batch_workspace_bytes(&refs, m), "slot overlaps the next layer's at {m} rows");
+            off += bytes;
+        }
+        assert_eq!(batch_workspace_bytes(&refs, m), off, "batch_workspace_bytes at {m} rows");
+        let old = layers.iter().map(|w| w.workspace_bytes(m).div_ceil(256) * 256).sum::<usize>();
+        assert!(
+            batch_workspace_bytes(&refs, m) > old,
+            "batch_workspace_bytes at {m} rows ({}) must reserve z beyond the bare decode workspace ({old})",
+            batch_workspace_bytes(&refs, m)
+        );
+    }
+    // GPU differential: grouped and per-layer batches equal two individual forwards bit for bit.
+    for &m in &[1usize, 8, BATCH_MAX_ROWS] {
+        let mut r = Rng(11_100 + m as u64);
+        let xh = input(&mut r, m, layers[0].k);
+        let x = DevBuf::from_slice(&xh).unwrap();
+        let mut want: Vec<Vec<u8>> = Vec::new();
+        for w in &layers {
+            let mut ws = DevBuf::zeroed(w.workspace_bytes(m).max(16)).unwrap();
+            let mut y = DevBuf::zeroed((m * w.n * 2).max(16)).unwrap();
+            w.forward(&x, &mut y, m, Dtype::F16, Dtype::F16, &mut ws, &st).unwrap();
+            st.sync().unwrap();
+            want.push(y.to_vec::<u8>().unwrap());
+        }
+        for grouped in [true, false] {
+            let mut ys: Vec<DevBuf> = layers.iter().map(|w| DevBuf::zeroed((m * w.n * 2).max(16)).unwrap()).collect();
+            let mut ws = DevBuf::zeroed(batch_workspace_bytes(&refs, m).max(16)).unwrap();
+            ws.memset_async(0x5A, &st).unwrap(); // an unwritten or overrun region shows up as a poison byte
+            let xr: Vec<&DevBuf> = (0..layers.len()).map(|_| &x).collect();
+            let mut yrefs: Vec<&mut DevBuf> = ys.iter_mut().collect();
+            forward_batch(&refs, &xr, &mut yrefs, m, Dtype::F16, Dtype::F16, grouped, &ws, &st).unwrap();
+            st.sync().unwrap();
+            for i in 0..layers.len() {
+                assert_eq!(
+                    ys[i].to_vec::<u8>().unwrap(),
+                    want[i],
+                    "layer {i} at {m} rows (grouped={grouped}) differs from the single-layer chain"
+                );
+            }
+        }
+    }
 }
 
 /// A batch of one layer (grid.z = 1) is the single-layer chain bit for bit, on every layer of the visit's five: the n-kernels
@@ -676,6 +745,97 @@ fn a_batch_of_one_layer_is_the_single_layer_chain_bit_for_bit() {
         forward_batch(&refs, &xr, &mut yrefs, m, Dtype::F16, Dtype::F16, true, &ws2, &st).unwrap();
         st.sync().unwrap();
         assert_eq!(ys[0].to_vec::<u8>().unwrap(), want, "layer {i} ({}x{}) alone in a batch", w.k, w.n);
+    }
+}
+
+/// [`forward_batch_plan`] at `sk == 1` takes the grouped in-kernel-finish path (`gb_exl3_linear_grouped_plan_pre`, ZM = 0: no `z`
+/// partials, no `rotate_out_sk_n` launch) and matches [`Exl3Weights::forward_planned`] at `(1, 4)` bit for bit on every layer, at
+/// 1, 8 and 16 rows and fp16 / bf16 / fp32 outputs (bias on and off).
+#[test]
+fn planned_batch_at_sk1_matches_forward_planned_bit_for_bit() {
+    gpu!();
+    use gb_cuda::exl3_split::{batch_workspace_bytes_planned, forward_batch_plan, BATCH_MAX_ROWS};
+    let st = Stream::new().unwrap();
+    let shapes = [(2304usize, 3072usize), (2304, 1024), (2304, 1024), (2304, 2048), (2304, 128)];
+    let layers: Vec<Exl3Weights> =
+        shapes.iter().enumerate().map(|(i, &(k, n))| synth(k, n, 6, Codebook::Mul1, i % 2 == 0, 21_000 + i as u64)).collect();
+    let refs: Vec<&Exl3Weights> = layers.iter().collect();
+    let which = [0usize, 1, 2, 0, 0];
+    for &m in &[1usize, 8, BATCH_MAX_ROWS] {
+        for (x_dtype, y_dtype) in [(Dtype::F16, Dtype::F16), (Dtype::BF16, Dtype::BF16), (Dtype::BF16, Dtype::F32)] {
+            let xd: Vec<DevBuf> = (0..3usize).map(|j| input_typed(&mut Rng(21_100 + j as u64), m, 2304, x_dtype)).collect();
+            let xr: Vec<&DevBuf> = (0..5).map(|i| &xd[which[i]]).collect();
+            let mut want: Vec<Vec<u8>> = Vec::new();
+            for (i, w) in layers.iter().enumerate() {
+                let mut ws = DevBuf::zeroed(w.workspace_bytes(m).max(16)).unwrap();
+                let mut y = DevBuf::zeroed((m * w.n * y_dtype.size()).max(16)).unwrap();
+                w.forward_planned(&xd[which[i]], &mut y, m, x_dtype, y_dtype, 1, 4, &mut ws, &st).unwrap();
+                st.sync().unwrap();
+                want.push(y.to_vec::<u8>().unwrap());
+            }
+            let mut ys: Vec<DevBuf> =
+                layers.iter().map(|w| DevBuf::zeroed((m * w.n * y_dtype.size()).max(16)).unwrap()).collect();
+            let ws = DevBuf::zeroed(batch_workspace_bytes_planned(&refs, m, 1).max(16)).unwrap();
+            let mut yrefs: Vec<&mut DevBuf> = ys.iter_mut().collect();
+            forward_batch_plan(&refs, &xr, &mut yrefs, m, x_dtype, y_dtype, 1, 4, &ws, &st).unwrap();
+            st.sync().unwrap();
+            for i in 0..layers.len() {
+                assert_eq!(
+                    ys[i].to_vec::<u8>().unwrap(),
+                    want[i],
+                    "layer {i} ({}x{}) at m={m} {x_dtype:?}->{y_dtype:?}",
+                    layers[i].k,
+                    layers[i].n
+                );
+            }
+        }
+    }
+}
+
+/// [`forward_batch_plan`] at `sk > 1` takes the grouped path too (`gb_exl3_linear_grouped_plan_pre`, ZM = 1: every layer's
+/// partials written in ONE grouped launch, then the one `gb_exl3_rotate_out_sk_n` finish) and matches
+/// [`Exl3Weights::forward_planned`] at the same plan bit for bit on every layer, at 1 and 16 rows and fp16 / bf16 / fp32
+/// outputs (bias on and off), for `wk = 4` and `wk = 8`.
+#[test]
+fn planned_batch_at_sk_gt_1_matches_forward_planned_bit_for_bit() {
+    gpu!();
+    use gb_cuda::exl3_split::{batch_workspace_bytes_planned, forward_batch_plan, BATCH_MAX_ROWS};
+    let st = Stream::new().unwrap();
+    let shapes = [(2304usize, 3072usize), (2304, 1024), (2304, 128)];
+    let layers: Vec<Exl3Weights> =
+        shapes.iter().enumerate().map(|(i, &(k, n))| synth(k, n, 6, Codebook::Mul1, i % 2 == 0, 22_000 + i as u64)).collect();
+    let refs: Vec<&Exl3Weights> = layers.iter().collect();
+    let which = [0usize, 1, 2];
+    for &(sk, wk) in &[(4usize, 4usize), (18, 8)] {
+        for &m in &[1usize, BATCH_MAX_ROWS] {
+            for (x_dtype, y_dtype) in [(Dtype::F16, Dtype::F16), (Dtype::BF16, Dtype::BF16), (Dtype::BF16, Dtype::F32)] {
+                let xd: Vec<DevBuf> = (0..3usize).map(|j| input_typed(&mut Rng(22_100 + j as u64), m, 2304, x_dtype)).collect();
+                let xr: Vec<&DevBuf> = (0..3).map(|i| &xd[which[i]]).collect();
+                let mut want: Vec<Vec<u8>> = Vec::new();
+                for (i, w) in layers.iter().enumerate() {
+                    let mut ws = DevBuf::zeroed(batch_workspace_bytes_planned(&[w], m, sk).max(16)).unwrap();
+                    let mut y = DevBuf::zeroed((m * w.n * y_dtype.size()).max(16)).unwrap();
+                    w.forward_planned(&xd[which[i]], &mut y, m, x_dtype, y_dtype, sk, wk, &mut ws, &st).unwrap();
+                    st.sync().unwrap();
+                    want.push(y.to_vec::<u8>().unwrap());
+                }
+                let mut ys: Vec<DevBuf> =
+                    layers.iter().map(|w| DevBuf::zeroed((m * w.n * y_dtype.size()).max(16)).unwrap()).collect();
+                let ws = DevBuf::zeroed(batch_workspace_bytes_planned(&refs, m, sk).max(16)).unwrap();
+                let mut yrefs: Vec<&mut DevBuf> = ys.iter_mut().collect();
+                forward_batch_plan(&refs, &xr, &mut yrefs, m, x_dtype, y_dtype, sk, wk, &ws, &st).unwrap();
+                st.sync().unwrap();
+                for i in 0..layers.len() {
+                    assert_eq!(
+                        ys[i].to_vec::<u8>().unwrap(),
+                        want[i],
+                        "layer {i} ({}x{}) at m={m} plan=({sk},{wk}) {x_dtype:?}->{y_dtype:?}",
+                        layers[i].k,
+                        layers[i].n
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -837,6 +997,7 @@ fn fused_rot_in_is_bit_exact_with_unfused_across_widths_dtypes_and_paths() {
         (4096, 2048, 6, Codebook::Mcg, true),                 // SK > 1, MCG codebook
         (2560, 6144, 8, Codebook::Inst3, false),              // 8-bit 3INST (Flash-Next z)
         (5120, 1024, 3, Codebook::Mul1, false),               // Qwen3.8 k/v shape
+        (2048, 6656, 5, Codebook::Mul1, true),                // 5-bit coalesced shuffle + auto-fused rot_in at N = 6656
     ];
     let mut checked = 0usize;
     for (si, &(k, n, bits, cb, bias)) in shapes.iter().enumerate() {
@@ -1066,4 +1227,772 @@ fn bench_fused_rot_in_ab() {
         }
     }
     gb_cuda::exl3_linear::set_pdl(false).unwrap();
+}
+
+/// [`forward_batch_plan`] at `(sk = 1, wk = 8)` takes the grouped in-kernel-finish path (`gb_exl3_linear_grouped_plan_pre`,
+/// ZM = 0, `linear_grouped_kernel` with WK = 8) and must match [`Exl3Weights::forward_planned`] at `(1, 8)` bit for bit for
+/// the 4/5/6-bit widths (K2 = 8, 10, 12), across 1, 8 and [`BATCH_MAX_ROWS`] rows and fp16 / bf16 / fp32 outputs.
+#[test]
+fn planned_batch_at_sk1_wk8_matches_forward_planned_bit_for_bit() {
+    gpu!();
+    use gb_cuda::exl3_linear::linear_workspace_bytes_planned;
+    use gb_cuda::exl3_split::{batch_workspace_bytes_planned, forward_batch_plan, BATCH_MAX_ROWS};
+    let st = Stream::new().unwrap();
+    let shapes = [(2304usize, 3072usize), (2304, 1024), (2304, 128)];
+    for &k2 in &[8u8, 10, 12] {
+        let bits = k2 as usize / 2;
+        let layers: Vec<Exl3Weights> = shapes
+            .iter()
+            .enumerate()
+            .map(|(i, &(k, n))| synth(k, n, bits, Codebook::Mul1, i % 2 == 0, 0x53_0000 + k2 as u64 * 100 + i as u64))
+            .collect();
+        let refs: Vec<&Exl3Weights> = layers.iter().collect();
+        for &m in &[1usize, 8, BATCH_MAX_ROWS] {
+            for (x_dtype, y_dtype) in [(Dtype::F16, Dtype::F16), (Dtype::BF16, Dtype::BF16), (Dtype::BF16, Dtype::F32)] {
+                let xd = input_typed(&mut Rng(0x53_1000 + k2 as u64 * 10 + m as u64), m, 2304, x_dtype);
+                let xr: Vec<&DevBuf> = (0..layers.len()).map(|_| &xd).collect();
+                let mut want: Vec<Vec<u8>> = Vec::new();
+                for w in layers.iter() {
+                    let mut ws = DevBuf::zeroed(linear_workspace_bytes_planned(m, w.k, w.n, 1).max(16)).unwrap();
+                    let mut y = DevBuf::zeroed((m * w.n * y_dtype.size()).max(16)).unwrap();
+                    w.forward_planned(&xd, &mut y, m, x_dtype, y_dtype, 1, 8, &mut ws, &st).unwrap();
+                    st.sync().unwrap();
+                    want.push(y.to_vec::<u8>().unwrap());
+                }
+                let mut ys: Vec<DevBuf> =
+                    layers.iter().map(|w| DevBuf::zeroed((m * w.n * y_dtype.size()).max(16)).unwrap()).collect();
+                let ws = DevBuf::zeroed(batch_workspace_bytes_planned(&refs, m, 1).max(16)).unwrap();
+                let mut yrefs: Vec<&mut DevBuf> = ys.iter_mut().collect();
+                forward_batch_plan(&refs, &xr, &mut yrefs, m, x_dtype, y_dtype, 1, 8, &ws, &st).unwrap();
+                st.sync().unwrap();
+                for i in 0..layers.len() {
+                    assert_eq!(
+                        ys[i].to_vec::<u8>().unwrap(),
+                        want[i],
+                        "k2={k2} layer {i} ({}x{}) at m={m} plan=(1,8) {x_dtype:?}->{y_dtype:?}",
+                        layers[i].k,
+                        layers[i].n
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// [`forward_batch_plan`] above 16 rows runs the grouped multi-pass kernels (`linear_grouped_kernel` with `NT = 2, 3, 4`
+/// and the single kernel's `sweeps_of`), reading the batch's fragment-order rotation, for the Mul1 4/5/6-bit widths
+/// (K2 = 8, 10, 12) at the Muse-Glimmer decode plans `(1, 8)`, `(4, 4)` and `(26, 4)`. It must match
+/// [`Exl3Weights::forward_planned`] at the same plan bit for bit (0 byte diffs) on every layer at m = 30, 32, 48, 60 and
+/// 64 rows, fp16 -> fp16 and bf16 -> bf16; one row past [`BATCH_MAX_ROWS`] is refused.
+#[test]
+fn planned_batch_above_sixteen_rows_matches_forward_planned_bit_for_bit() {
+    gpu!();
+    use gb_cuda::exl3_linear::linear_workspace_bytes_planned;
+    use gb_cuda::exl3_split::{batch_workspace_bytes_planned, forward_batch_plan, BATCH_MAX_ROWS};
+    let st = Stream::new().unwrap();
+    assert_eq!(BATCH_MAX_ROWS, 64);
+    let (k, n) = (6656usize, 256usize);
+    for &k2 in &[8u8, 10, 12] {
+        let bits = k2 as usize / 2;
+        let layers: Vec<Exl3Weights> =
+            (0..2).map(|i| synth(k, n, bits, Codebook::Mul1, i % 2 == 0, 0x54_0000 + k2 as u64 * 100 + i as u64)).collect();
+        let refs: Vec<&Exl3Weights> = layers.iter().collect();
+        for &(sk, wk) in &[(1usize, 8usize), (4, 4), (26, 4)] {
+            for &m in &[30usize, 32, 48, 60, 64] {
+                for (x_dtype, y_dtype) in [(Dtype::F16, Dtype::F16), (Dtype::BF16, Dtype::BF16)] {
+                    let xd = input_typed(&mut Rng(0x54_1000 + k2 as u64 * 10 + m as u64), m, k, x_dtype);
+                    let xr: Vec<&DevBuf> = (0..layers.len()).map(|_| &xd).collect();
+                    let mut want: Vec<Vec<u8>> = Vec::new();
+                    for w in layers.iter() {
+                        let mut ws = DevBuf::zeroed(linear_workspace_bytes_planned(m, w.k, w.n, sk).max(16)).unwrap();
+                        let mut y = DevBuf::zeroed((m * w.n * y_dtype.size()).max(16)).unwrap();
+                        w.forward_planned(&xd, &mut y, m, x_dtype, y_dtype, sk, wk, &mut ws, &st).unwrap();
+                        st.sync().unwrap();
+                        want.push(y.to_vec::<u8>().unwrap());
+                    }
+                    let mut ys: Vec<DevBuf> =
+                        layers.iter().map(|w| DevBuf::zeroed((m * w.n * y_dtype.size()).max(16)).unwrap()).collect();
+                    let ws = DevBuf::zeroed(batch_workspace_bytes_planned(&refs, m, sk).max(16)).unwrap();
+                    let mut yrefs: Vec<&mut DevBuf> = ys.iter_mut().collect();
+                    forward_batch_plan(&refs, &xr, &mut yrefs, m, x_dtype, y_dtype, sk, wk, &ws, &st).unwrap();
+                    st.sync().unwrap();
+                    for i in 0..layers.len() {
+                        assert_eq!(
+                            ys[i].to_vec::<u8>().unwrap(),
+                            want[i],
+                            "k2={k2} layer {i} ({}x{}) at m={m} plan=({sk},{wk}) {x_dtype:?}->{y_dtype:?}",
+                            layers[i].k,
+                            layers[i].n
+                        );
+                    }
+                }
+            }
+        }
+    }
+    // one row past BATCH_MAX_ROWS is refused before any launch
+    let rl: Vec<Exl3Weights> = (0..2).map(|i| synth(k, n, 4, Codebook::Mul1, i % 2 == 0, 0x54_2000 + i as u64)).collect();
+    let rr: Vec<&Exl3Weights> = rl.iter().collect();
+    let xd = input_typed(&mut Rng(0x54_2000), BATCH_MAX_ROWS + 1, k, Dtype::F16);
+    let mut ys: Vec<DevBuf> = (0..2).map(|_| DevBuf::zeroed(((BATCH_MAX_ROWS + 1) * n * 2).max(16)).unwrap()).collect();
+    let ws = DevBuf::zeroed(batch_workspace_bytes_planned(&rr, BATCH_MAX_ROWS + 1, 1).max(16)).unwrap();
+    let mut yrefs: Vec<&mut DevBuf> = ys.iter_mut().collect();
+    let xr: Vec<&DevBuf> = (0..2).map(|_| &xd).collect();
+    assert!(forward_batch_plan(&rr, &xr, &mut yrefs, BATCH_MAX_ROWS + 1, Dtype::F16, Dtype::F16, 1, 8, &ws, &st).is_err());
+}
+
+/// [`forward_pre`] above 16 rows on the two real Muse-Glimmer projection shapes that take the pre-rotated arm in the trunk:
+/// `o_proj` (`k = 4096, n = 6656`, plan `(4, 4)`) and `down_proj` (`k = 19968, n = 6656`, plan `(2, 4)` at 5 bits). Plain
+/// row-major input through the multi-pass kernel with `FRAG = false` must equal [`Exl3Weights::forward_planned`]
+/// (fragment-order input, `FRAG = true`) bit for bit at rows 17..=64.
+#[test]
+fn forward_pre_real_projection_shapes_above_sixteen_rows_match_forward_planned() {
+    gpu!();
+    use gb_cuda::exl3_linear::linear_workspace_bytes_planned;
+    use gb_cuda::exl3_split::{forward_pre, forward_pre_workspace_bytes};
+    let st = Stream::new().unwrap();
+    let shapes: [(usize, usize, usize, usize, usize); 2] = [(4, 4, 4096, 6656, 4), (2, 4, 19968, 6656, 5)];
+    for (si, &(sk, wk, k, n, bits)) in shapes.iter().enumerate() {
+        let w = synth(k, n, bits, Codebook::Mul1, true, 0x56_0000 + si as u64);
+        let bufs = w.buffers();
+        let suh = bufs.iter().find(|(name, _)| *name == "suh").unwrap().1;
+        for m in [17usize, 18, 24, 31, 32, 33, 48, 49, 63, 64] {
+            let xd = input_typed(&mut Rng(0x56_1000 + si as u64 * 100 + m as u64), m, k, Dtype::BF16);
+            let mut ws_ref = DevBuf::zeroed(linear_workspace_bytes_planned(m, k, n, sk).max(16)).unwrap();
+            let mut y_ref = DevBuf::zeroed((m * n * 2).max(16)).unwrap();
+            w.forward_planned(&xd, &mut y_ref, m, Dtype::BF16, Dtype::BF16, sk, wk, &mut ws_ref, &st).unwrap();
+            let mut ws = DevBuf::zeroed(forward_pre_workspace_bytes(m, k, n, sk).max(16)).unwrap();
+            let mut y = DevBuf::zeroed((m * n * 2).max(16)).unwrap();
+            unsafe {
+                assert_eq!(gb_exl3_rotate_in(xd.ptr(), Dtype::BF16 as i32, suh.ptr(), ws.ptr(), m as i32, k as i32, st.raw()), 0);
+            }
+            forward_pre(&w, &mut y, m, Dtype::BF16, sk, wk, &ws, &st).unwrap();
+            st.sync().unwrap();
+            assert_eq!(y.to_vec::<u8>().unwrap(), y_ref.to_vec::<u8>().unwrap(), "shape ({k},{n}) plan=({sk},{wk}) m={m}");
+        }
+    }
+}
+
+/// [`forward_pre`] above 16 rows reads a plain row-major rotated input through the multi-pass kernel with `FRAG = false`
+/// (rows 17..=64, every NT 2..4 / sweep count the plans select) and must match [`Exl3Weights::forward_planned`]
+/// (fragment-order rotation, multi-pass kernel) bit for bit at the Muse-Glimmer widths (K2 = 8, 10, 12) and plans
+/// `(1, 8)`, `(4, 4)`, `(26, 4)` for rows 17..=64.
+#[test]
+fn forward_pre_above_sixteen_rows_matches_forward_planned_bit_for_bit() {
+    gpu!();
+    use gb_cuda::exl3_linear::linear_workspace_bytes_planned;
+    use gb_cuda::exl3_split::{forward_pre, forward_pre_workspace_bytes};
+    let st = Stream::new().unwrap();
+    let (k, n) = (6656usize, 256usize);
+    let rows: Vec<usize> = (17..=64).collect();
+    for &k2 in &[8u8, 10, 12] {
+        let w = synth(k, n, k2 as usize / 2, Codebook::Mul1, true, 0x55_0000 + k2 as u64);
+        let bufs = w.buffers();
+        let suh = bufs.iter().find(|(name, _)| *name == "suh").unwrap().1;
+        for &(sk, wk) in &[(1usize, 8usize), (4, 4), (26, 4)] {
+            for &m in &rows {
+                let xd = input_typed(&mut Rng(0x55_1000 + k2 as u64 * 10 + m as u64), m, k, Dtype::F16);
+                let mut ws_ref = DevBuf::zeroed(linear_workspace_bytes_planned(m, k, n, sk).max(16)).unwrap();
+                let mut y_ref = DevBuf::zeroed((m * n * 2).max(16)).unwrap();
+                w.forward_planned(&xd, &mut y_ref, m, Dtype::F16, Dtype::F16, sk, wk, &mut ws_ref, &st).unwrap();
+                let mut ws = DevBuf::zeroed(forward_pre_workspace_bytes(m, k, n, sk).max(16)).unwrap();
+                let mut y = DevBuf::zeroed((m * n * 2).max(16)).unwrap();
+                unsafe {
+                    assert_eq!(
+                        gb_exl3_rotate_in(xd.ptr(), Dtype::F16 as i32, suh.ptr(), ws.ptr(), m as i32, k as i32, st.raw()),
+                        0
+                    );
+                }
+                forward_pre(&w, &mut y, m, Dtype::F16, sk, wk, &ws, &st).unwrap();
+                st.sync().unwrap();
+                assert_eq!(y.to_vec::<u8>().unwrap(), y_ref.to_vec::<u8>().unwrap(), "k2={k2} m={m} plan=({sk},{wk})");
+            }
+        }
+    }
+}
+
+extern "C" {
+    fn gb_exl3_rotate_in(
+        x: *const core::ffi::c_void,
+        x_dtype: i32,
+        suh: *const core::ffi::c_void,
+        xh: *mut core::ffi::c_void,
+        m: i32,
+        k: i32,
+        stream: *mut core::ffi::c_void,
+    ) -> i32;
+    fn gb_exl3_quant_rows_e4m3(
+        x: *const core::ffi::c_void,
+        xq: *mut core::ffi::c_void,
+        rs: *mut core::ffi::c_void,
+        m: i32,
+        k: i32,
+        stream: *mut core::ffi::c_void,
+    ) -> i32;
+    fn gb_exl3_rotate_in_quant_e4m3(
+        x: *const core::ffi::c_void,
+        x_dtype: i32,
+        suh: *const core::ffi::c_void,
+        xq: *mut core::ffi::c_void,
+        rs: *mut core::ffi::c_void,
+        m: i32,
+        k: i32,
+        stream: *mut core::ffi::c_void,
+    ) -> i32;
+    fn gb_exl3_swiglu_rot_in_quant_e4m3(
+        gate: *const core::ffi::c_void,
+        up: *const core::ffi::c_void,
+        suh: *const core::ffi::c_void,
+        xq: *mut core::ffi::c_void,
+        rs: *mut core::ffi::c_void,
+        m: i32,
+        k: i32,
+        stream: *mut core::ffi::c_void,
+    ) -> i32;
+}
+
+fn suh_vec(r: &mut Rng, k: usize) -> Vec<u16> {
+    (0..k)
+        .map(|_| {
+            let mag = 0.5 + (r.next_u64() >> 40) as f64 / 16777216.0;
+            f64_to_f16(if r.next_u64() & 1 == 1 { -mag } else { mag })
+        })
+        .collect()
+}
+
+fn bf16_vec(r: &mut Rng, n: usize, scale: f64) -> Vec<u16> {
+    (0..n).map(|_| ((normal(r) * scale) as f32).to_bits().wrapping_shr(16) as u16).collect()
+}
+
+/// The fused smem-staged input kernel (`gb_exl3_rotate_in_quant_e4m3`) must write the exact E4M3 `x_q` bytes and f32
+/// `x_scale` bits that `gb_exl3_rotate_in` followed by `gb_exl3_quant_rows_e4m3` writes, for the Muse-Glimmer `K` widths
+/// (4096, 6656, 19968), 1..16 rows and all three input dtypes.
+#[test]
+fn fused_rotate_in_quant_e4m3_matches_unfused_bit_for_bit() {
+    gpu!();
+    let st = Stream::new().unwrap();
+    let mut checked = 0usize;
+    for &k in &[4096usize, 6656, 19968] {
+        for &m in &[1usize, 3, 8, 16] {
+            for dt in [Dtype::F16, Dtype::BF16, Dtype::F32] {
+                let mut r = Rng(0x50_0000 + k as u64 * 131 + m as u64 * 17 + dt as u64);
+                let x = input_typed(&mut r, m, k, dt);
+                let suh = DevBuf::from_slice(&suh_vec(&mut r, k)).unwrap();
+                let mut xh = DevBuf::zeroed(m * k * 2).unwrap();
+                let mut xq_ref = DevBuf::zeroed(m * k).unwrap();
+                let mut rs_ref = DevBuf::zeroed(m * 4).unwrap();
+                let mut xq_f = DevBuf::zeroed(m * k).unwrap();
+                let mut rs_f = DevBuf::zeroed(m * 4).unwrap();
+                unsafe {
+                    assert_eq!(gb_exl3_rotate_in(x.ptr(), dt as i32, suh.ptr(), xh.ptr(), m as i32, k as i32, st.raw()), 0);
+                    assert_eq!(gb_exl3_quant_rows_e4m3(xh.ptr(), xq_ref.ptr(), rs_ref.ptr(), m as i32, k as i32, st.raw()), 0);
+                    assert_eq!(
+                        gb_exl3_rotate_in_quant_e4m3(
+                            x.ptr(),
+                            dt as i32,
+                            suh.ptr(),
+                            xq_f.ptr(),
+                            rs_f.ptr(),
+                            m as i32,
+                            k as i32,
+                            st.raw()
+                        ),
+                        0
+                    );
+                }
+                st.sync().unwrap();
+                assert_eq!(xq_f.to_vec::<u8>().unwrap(), xq_ref.to_vec::<u8>().unwrap(), "x_q mismatch k={k} m={m} {dt:?}");
+                assert_eq!(rs_f.to_vec::<u32>().unwrap(), rs_ref.to_vec::<u32>().unwrap(), "x_scale mismatch k={k} m={m} {dt:?}");
+                checked += 1;
+            }
+        }
+    }
+    eprintln!("fused_rotate_in_quant_e4m3: {checked} cases, 0 bit diffs");
+}
+
+/// The fused SwiGLU + rotate + E4M3 kernel (`gb_exl3_swiglu_rot_in_quant_e4m3`) must write the exact `x_q` bytes and
+/// `x_scale` bits that `glue::swiglu` -> `gb_exl3_rotate_in` -> `gb_exl3_quant_rows_e4m3` writes, on bf16 gate/up.
+#[test]
+fn fused_swiglu_rot_in_quant_e4m3_matches_unfused_bit_for_bit() {
+    gpu!();
+    let st = Stream::new().unwrap();
+    let mut checked = 0usize;
+    for &k in &[4096usize, 6656, 19968] {
+        for &m in &[1usize, 3, 8, 16] {
+            let mut r = Rng(0x51_0000 + k as u64 * 131 + m as u64 * 17);
+            let gate_bits = bf16_vec(&mut r, m * k, 3.0);
+            let up_bits = bf16_vec(&mut r, m * k, 1.5);
+            let gate = DevBuf::from_slice(&gate_bits).unwrap();
+            let up = DevBuf::from_slice(&up_bits).unwrap();
+            let suh = DevBuf::from_slice(&suh_vec(&mut r, k)).unwrap();
+            let n = m * k;
+            let mut act = DevBuf::zeroed(n * 2).unwrap();
+            let mut xh = DevBuf::zeroed(n * 2).unwrap();
+            let mut xq_ref = DevBuf::zeroed(n).unwrap();
+            let mut rs_ref = DevBuf::zeroed(m * 4).unwrap();
+            let mut xq_f = DevBuf::zeroed(n).unwrap();
+            let mut rs_f = DevBuf::zeroed(m * 4).unwrap();
+            unsafe {
+                gb_cuda::glue::swiglu(gate.ptr(), up.ptr(), act.ptr(), n, &st).unwrap();
+                assert_eq!(
+                    gb_exl3_rotate_in(act.ptr(), Dtype::BF16 as i32, suh.ptr(), xh.ptr(), m as i32, k as i32, st.raw()),
+                    0
+                );
+                assert_eq!(gb_exl3_quant_rows_e4m3(xh.ptr(), xq_ref.ptr(), rs_ref.ptr(), m as i32, k as i32, st.raw()), 0);
+                assert_eq!(
+                    gb_exl3_swiglu_rot_in_quant_e4m3(
+                        gate.ptr(),
+                        up.ptr(),
+                        suh.ptr(),
+                        xq_f.ptr(),
+                        rs_f.ptr(),
+                        m as i32,
+                        k as i32,
+                        st.raw()
+                    ),
+                    0
+                );
+            }
+            st.sync().unwrap();
+            assert_eq!(xq_f.to_vec::<u8>().unwrap(), xq_ref.to_vec::<u8>().unwrap(), "x_q mismatch k={k} m={m}");
+            assert_eq!(rs_f.to_vec::<u32>().unwrap(), rs_ref.to_vec::<u32>().unwrap(), "x_scale mismatch k={k} m={m}");
+            checked += 1;
+        }
+    }
+    eprintln!("fused_swiglu_rot_in_quant_e4m3: {checked} cases, 0 bit diffs");
+}
+
+/// End to end: [`Exl3Weights::forward_prefill_pinned_fp8_swiglu`] must produce the same bytes as `glue::swiglu`
+/// followed by [`Exl3Weights::forward_prefill_pinned_fp8`] on the materialized bf16 activation buffer.
+#[test]
+fn swiglu_fp8_prefill_matches_swiglu_then_prefill_bit_for_bit() {
+    gpu!();
+    if !gb_cuda::exl3_linear::prefill_fp8_ok() {
+        eprintln!("no FP8 prefill on this device: not run");
+        return;
+    }
+    use gb_cuda::exl3_linear::prefill_fp8_scratch_bytes;
+    let st = Stream::new().unwrap();
+    let (k, n) = (4096usize, 512usize);
+    let w = synth(k, n, 4, Codebook::Mul1, true, 0x52_0000);
+    let m = 256usize;
+    let mut r = Rng(0x52_0100);
+    let gate = DevBuf::from_slice(&bf16_vec(&mut r, m * k, 3.0)).unwrap();
+    let up = DevBuf::from_slice(&bf16_vec(&mut r, m * k, 1.5)).unwrap();
+    let mut act = DevBuf::zeroed(m * k * 2).unwrap();
+    let mut y_ref = DevBuf::zeroed(m * n * 2).unwrap();
+    let mut y_f = DevBuf::zeroed(m * n * 2).unwrap();
+    let mut scratch = DevBuf::zeroed(prefill_fp8_scratch_bytes(m, k, n)).unwrap();
+    unsafe {
+        gb_cuda::glue::swiglu(gate.ptr(), up.ptr(), act.ptr(), m * k, &st).unwrap();
+    }
+    w.forward_prefill_pinned_fp8(&act, &mut y_ref, m, Dtype::BF16, &mut scratch, &st).unwrap();
+    w.forward_prefill_pinned_fp8_swiglu(&gate, &up, &mut y_f, m, Dtype::BF16, &mut scratch, &st).unwrap();
+    st.sync().unwrap();
+    assert_eq!(y_f.to_vec::<u8>().unwrap(), y_ref.to_vec::<u8>().unwrap(), "swiglu fp8 prefill != swiglu + prefill");
+}
+
+/// The pipelined pair entry ([`Exl3Weights::forward_prefill_pinned_fp8_pair`]) must produce the same bytes as two
+/// [`Exl3Weights::forward_prefill_pinned_fp8`] calls on the same input, at both a padded row count and one above the
+/// `m_pad` multiple, with weight 1 unpacked on the auxiliary stream behind weight 0's GEMM.
+#[test]
+fn pipelined_fp8_pair_matches_two_separate_prefill_calls_bit_for_bit() {
+    gpu!();
+    if !gb_cuda::exl3_linear::prefill_fp8_ok() {
+        eprintln!("no FP8 prefill on this device: not run");
+        return;
+    }
+    use gb_cuda::exl3_linear::{prefill_fp8_pair_scratch_bytes, prefill_fp8_scratch_bytes};
+    let st = Stream::new().unwrap();
+    let aux = Stream::new_nonblocking().unwrap();
+    let (k, n) = (4096usize, 512usize);
+    let w0 = synth(k, n, 4, Codebook::Mul1, true, 0x57_0000);
+    let w1 = synth(k, n, 4, Codebook::Mul1, false, 0x57_0100);
+    for m in [256usize, 513] {
+        let mut r = Rng(0x57_1000 + m as u64);
+        let x = DevBuf::from_slice(&bf16_vec(&mut r, m * k, 2.0)).unwrap();
+        let mut y0_ref = DevBuf::zeroed(m * n * 2).unwrap();
+        let mut y1_ref = DevBuf::zeroed(m * n * 2).unwrap();
+        let mut scratch = DevBuf::zeroed(prefill_fp8_scratch_bytes(m, k, n)).unwrap();
+        w0.forward_prefill_pinned_fp8(&x, &mut y0_ref, m, Dtype::BF16, &mut scratch, &st).unwrap();
+        w1.forward_prefill_pinned_fp8(&x, &mut y1_ref, m, Dtype::BF16, &mut scratch, &st).unwrap();
+        let mut y0 = DevBuf::zeroed(m * n * 2).unwrap();
+        let mut y1 = DevBuf::zeroed(m * n * 2).unwrap();
+        let mut scratch_p = DevBuf::zeroed(prefill_fp8_pair_scratch_bytes(m, k, n)).unwrap();
+        w0.forward_prefill_pinned_fp8_pair(&w1, &x, &mut y0, &mut y1, m, Dtype::BF16, &mut scratch_p, &st, &aux).unwrap();
+        st.sync().unwrap();
+        assert_eq!(y0.to_vec::<u8>().unwrap(), y0_ref.to_vec::<u8>().unwrap(), "pair row 0 m={m}");
+        assert_eq!(y1.to_vec::<u8>().unwrap(), y1_ref.to_vec::<u8>().unwrap(), "pair row 1 m={m}");
+    }
+}
+
+extern "C" {
+    #[allow(clippy::too_many_arguments)]
+    fn gb_exl3_rotate_in_quant_e4m3_multi(
+        x: *const core::ffi::c_void,
+        x_dtype: i32,
+        su0: *const core::ffi::c_void,
+        su1: *const core::ffi::c_void,
+        su2: *const core::ffi::c_void,
+        su3: *const core::ffi::c_void,
+        q0: *mut core::ffi::c_void,
+        q1: *mut core::ffi::c_void,
+        q2: *mut core::ffi::c_void,
+        q3: *mut core::ffi::c_void,
+        r0: *mut core::ffi::c_void,
+        r1: *mut core::ffi::c_void,
+        r2: *mut core::ffi::c_void,
+        r3: *mut core::ffi::c_void,
+        m: i32,
+        k: i32,
+        n_out: i32,
+        stream: *mut core::ffi::c_void,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    fn gb_exl3_rotate_out_c(
+        c: *const core::ffi::c_void,
+        c_dtype: i32,
+        svh: *const core::ffi::c_void,
+        bias: *const core::ffi::c_void,
+        y: *mut core::ffi::c_void,
+        y_dtype: i32,
+        m: i32,
+        n: i32,
+        sk: i32,
+        rs: *const core::ffi::c_void,
+        wscale: f32,
+        stream: *mut core::ffi::c_void,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    fn gb_exl3_rot_out_swiglu_rot_in_quant_e4m3(
+        cg: *const core::ffi::c_void,
+        cu: *const core::ffi::c_void,
+        svhg: *const core::ffi::c_void,
+        svhu: *const core::ffi::c_void,
+        biasg: *const core::ffi::c_void,
+        biasu: *const core::ffi::c_void,
+        suhd: *const core::ffi::c_void,
+        rsg: *const core::ffi::c_void,
+        rsu: *const core::ffi::c_void,
+        wsg: f32,
+        wsu: f32,
+        xq: *mut core::ffi::c_void,
+        rs_d: *mut core::ffi::c_void,
+        m: i32,
+        k: i32,
+        stream: *mut core::ffi::c_void,
+    ) -> i32;
+}
+
+/// P-2(c): `gb_exl3_rotate_in_quant_e4m3_multi` (N = 2 and N = 4 at K = 6656, rows 1/17/513/2048) must produce the exact
+/// same E4M3 bytes and row-scale bits as N separate `gb_exl3_rotate_in_quant_e4m3` launches.
+#[test]
+fn gpu_rotate_in_multi_matches_single() {
+    gpu!();
+    let st = Stream::new().unwrap();
+    let mut checked = 0usize;
+    for &n_out in &[2usize, 4] {
+        for &m in &[1usize, 17, 513, 2048] {
+            let k = 6656usize;
+            let mut r = Rng(0x52_0000 + n_out as u64 * 131 + m as u64 * 17);
+            let x_bits = bf16_vec(&mut r, m * k, 1.0);
+            let x = DevBuf::from_slice(&x_bits).unwrap();
+            let suh: Vec<DevBuf> = (0..n_out).map(|_| DevBuf::from_slice(&suh_vec(&mut r, k)).unwrap()).collect();
+            let mut q_ref: Vec<DevBuf> = (0..n_out).map(|_| DevBuf::zeroed(m * k).unwrap()).collect();
+            let mut rs_ref: Vec<DevBuf> = (0..n_out).map(|_| DevBuf::zeroed(m * 4).unwrap()).collect();
+            let mut q_m: Vec<DevBuf> = (0..n_out).map(|_| DevBuf::zeroed(m * k).unwrap()).collect();
+            let mut rs_m: Vec<DevBuf> = (0..n_out).map(|_| DevBuf::zeroed(m * 4).unwrap()).collect();
+            let null = core::ptr::null_mut::<core::ffi::c_void>();
+            let sp = |i: usize| if i < n_out { suh[i].ptr() } else { null };
+            let qp = |i: usize| if i < n_out { q_m[i].ptr() } else { null };
+            let rp = |i: usize| if i < n_out { rs_m[i].ptr() } else { null };
+            unsafe {
+                for o in 0..n_out {
+                    assert_eq!(
+                        gb_exl3_rotate_in_quant_e4m3(
+                            x.ptr(),
+                            Dtype::BF16 as i32,
+                            suh[o].ptr(),
+                            q_ref[o].ptr(),
+                            rs_ref[o].ptr(),
+                            m as i32,
+                            k as i32,
+                            st.raw()
+                        ),
+                        0
+                    );
+                }
+                assert_eq!(
+                    gb_exl3_rotate_in_quant_e4m3_multi(
+                        x.ptr(),
+                        Dtype::BF16 as i32,
+                        sp(0),
+                        sp(1),
+                        sp(2),
+                        sp(3),
+                        qp(0),
+                        qp(1),
+                        qp(2),
+                        qp(3),
+                        rp(0),
+                        rp(1),
+                        rp(2),
+                        rp(3),
+                        m as i32,
+                        k as i32,
+                        n_out as i32,
+                        st.raw()
+                    ),
+                    0
+                );
+            }
+            st.sync().unwrap();
+            for o in 0..n_out {
+                let qm = q_m[o].to_vec::<u8>().unwrap();
+                let qr = q_ref[o].to_vec::<u8>().unwrap();
+                if qm != qr {
+                    let d = qm.iter().zip(qr.iter()).filter(|(a, b)| a != b).count();
+                    let first = qm.iter().zip(qr.iter()).position(|(a, b)| a != b).unwrap();
+                    let rm = rs_m[o].to_vec::<u32>().unwrap();
+                    let rr = rs_ref[o].to_vec::<u32>().unwrap();
+                    panic!(
+                        "multi xq mismatch n={n_out} m={m} o={o}: diff={d} first={first} qm={} qr={} rs_m={:?} rs_r={:?}",
+                        qm[first],
+                        qr[first],
+                        &rm[..4.min(m)],
+                        &rr[..4.min(m)]
+                    );
+                }
+                assert_eq!(
+                    rs_m[o].to_vec::<u32>().unwrap(),
+                    rs_ref[o].to_vec::<u32>().unwrap(),
+                    "multi rs mismatch n={n_out} m={m} o={o}"
+                );
+            }
+            checked += 1;
+        }
+    }
+    eprintln!("rotate_in_multi: {checked} cases, 0 bit diffs");
+}
+
+/// P-2(a): `gb_exl3_rot_out_swiglu_rot_in_quant_e4m3` (rows 1/17/513/2048, K = 19,968) must produce the exact same E4M3
+/// bytes and row-scale bits as two `gb_exl3_rotate_out_c` (bf16 -> bf16, sk=1) calls followed by
+/// `gb_exl3_swiglu_rot_in_quant_e4m3`.
+#[test]
+fn gpu_rot_out_swiglu_matches_unfused() {
+    gpu!();
+    let st = Stream::new().unwrap();
+    let mut checked = 0usize;
+    for &k in &[19968usize] {
+        for &m in &[1usize, 17, 513, 2048] {
+            let mut r = Rng(0x53_0000 + k as u64 * 131 + m as u64 * 17);
+            let cg = DevBuf::from_slice(&bf16_vec(&mut r, m * k, 2.0)).unwrap();
+            let cu = DevBuf::from_slice(&bf16_vec(&mut r, m * k, 1.0)).unwrap();
+            let svhg = DevBuf::from_slice(&suh_vec(&mut r, k)).unwrap();
+            let svhu = DevBuf::from_slice(&suh_vec(&mut r, k)).unwrap();
+            let suhd = DevBuf::from_slice(&suh_vec(&mut r, k)).unwrap();
+            let rsg: Vec<f32> = (0..m).map(|_| 0.5 + (r.next_u64() % 1000) as f32 / 1000.0).collect();
+            let rsu: Vec<f32> = (0..m).map(|_| 0.5 + (r.next_u64() % 1000) as f32 / 1000.0).collect();
+            let rsg_b = DevBuf::from_slice(&rsg).unwrap();
+            let rsu_b = DevBuf::from_slice(&rsu).unwrap();
+            let (wsg, wsu) = (0.011f32, 0.023f32);
+            let mut gate_y = DevBuf::zeroed(m * k * 2).unwrap();
+            let mut up_y = DevBuf::zeroed(m * k * 2).unwrap();
+            let mut xq_ref = DevBuf::zeroed(m * k).unwrap();
+            let mut rs_ref = DevBuf::zeroed(m * 4).unwrap();
+            let mut xq_f = DevBuf::zeroed(m * k).unwrap();
+            let mut rs_f = DevBuf::zeroed(m * 4).unwrap();
+            let null = core::ptr::null::<core::ffi::c_void>();
+            unsafe {
+                assert_eq!(
+                    gb_exl3_rotate_out_c(
+                        cg.ptr(),
+                        Dtype::BF16 as i32,
+                        svhg.ptr(),
+                        null,
+                        gate_y.ptr(),
+                        Dtype::BF16 as i32,
+                        m as i32,
+                        k as i32,
+                        1,
+                        rsg_b.ptr(),
+                        wsg,
+                        st.raw()
+                    ),
+                    0
+                );
+                assert_eq!(
+                    gb_exl3_rotate_out_c(
+                        cu.ptr(),
+                        Dtype::BF16 as i32,
+                        svhu.ptr(),
+                        null,
+                        up_y.ptr(),
+                        Dtype::BF16 as i32,
+                        m as i32,
+                        k as i32,
+                        1,
+                        rsu_b.ptr(),
+                        wsu,
+                        st.raw()
+                    ),
+                    0
+                );
+                assert_eq!(
+                    gb_exl3_swiglu_rot_in_quant_e4m3(
+                        gate_y.ptr(),
+                        up_y.ptr(),
+                        suhd.ptr(),
+                        xq_ref.ptr(),
+                        rs_ref.ptr(),
+                        m as i32,
+                        k as i32,
+                        st.raw()
+                    ),
+                    0
+                );
+                assert_eq!(
+                    gb_exl3_rot_out_swiglu_rot_in_quant_e4m3(
+                        cg.ptr(),
+                        cu.ptr(),
+                        svhg.ptr(),
+                        svhu.ptr(),
+                        null,
+                        null,
+                        suhd.ptr(),
+                        rsg_b.ptr(),
+                        rsu_b.ptr(),
+                        wsg,
+                        wsu,
+                        xq_f.ptr(),
+                        rs_f.ptr(),
+                        m as i32,
+                        k as i32,
+                        st.raw()
+                    ),
+                    0
+                );
+            }
+            st.sync().unwrap();
+            assert_eq!(xq_f.to_vec::<u8>().unwrap(), xq_ref.to_vec::<u8>().unwrap(), "rot_out_swiglu xq mismatch m={m}");
+            assert_eq!(rs_f.to_vec::<u32>().unwrap(), rs_ref.to_vec::<u32>().unwrap(), "rot_out_swiglu rs mismatch m={m}");
+            checked += 1;
+        }
+    }
+    eprintln!("rot_out_swiglu: {checked} cases, 0 bit diffs");
+}
+
+/// Wave 5B: single-linear NVFP4 prefill vs the exact fp16 decode path (sanity check of the NVFP4 kernels).
+#[test]
+fn gpu_nvfp4_prefill_quality() {
+    gpu!();
+    if !gb_cuda::exl3_linear::prefill_nvfp4_ok() {
+        eprintln!("no NVFP4 prefill on this device: not run");
+        return;
+    }
+    use gb_cuda::exl3_linear::prefill_nvfp4_scratch_bytes;
+    let st = Stream::new().unwrap();
+    let (k, n) = (4096usize, 512usize);
+    let w = synth(k, n, 4, Codebook::Mul1, true, 0x5b_0000);
+    for &m in &[17usize, 113] {
+        let mut r = Rng(0x5b_0100 + m as u64);
+        let x = DevBuf::from_slice(&bf16_vec(&mut r, m * k, 1.0)).unwrap();
+        let mut y_ref = DevBuf::zeroed(m * n * 4).unwrap();
+        let mut ws = DevBuf::zeroed(w.workspace_bytes(m).max(16)).unwrap();
+        w.forward(&x, &mut y_ref, m, Dtype::BF16, Dtype::F32, &mut ws, &st).unwrap();
+        let mut y_nv = DevBuf::zeroed(m * n * 2).unwrap();
+        let mut sc = DevBuf::zeroed(prefill_nvfp4_scratch_bytes(m, k, n)).unwrap();
+        w.forward_prefill_pinned_nvfp4(&x, &mut y_nv, m, Dtype::BF16, &mut sc, &st).unwrap();
+        st.sync().unwrap();
+        let yref = y_ref.to_vec::<f32>().unwrap();
+        let yb = y_nv.to_vec::<u16>().unwrap();
+        let ygot: Vec<f32> = yb.iter().map(|&b| f32::from_bits((b as u32) << 16)).collect();
+        let (mut e2, mut r2) = (0f64, 0f64);
+        for (a, b) in yref.iter().zip(&ygot) {
+            let d = (*a as f64) - (*b as f64);
+            e2 += d * d;
+            r2 += (*a as f64) * (*a as f64);
+        }
+        let rl2 = (e2 / r2).sqrt();
+        eprintln!("nvfp4 {k}x{n} m={m}: rel-L2 vs fp16 = {rl2:.5} sample ref={} got={}", yref[0], ygot[0]);
+        assert!(rl2 < 0.20, "nvfp4 rel-L2 {rl2}");
+    }
+}
+
+/// Wave 5B: the NVFP4 pipe (single call, multi-plane pre-quant, fused MLP) must match the single-linear NVFP4 arm
+/// bit for bit; the resident NVFP4 shadow must match the streaming unpack bit for bit.
+#[test]
+fn gpu_nvfp4_pipe_and_shadow_match_single() {
+    gpu!();
+    if !gb_cuda::exl3_linear::prefill_nvfp4_ok() {
+        eprintln!("no NVFP4 prefill on this device: not run");
+        return;
+    }
+    use gb_cuda::exl3_linear::{
+        prefill_fp8_pipe_reset, prefill_fp8_pipe_rotate_in_multi, prefill_fp8_pipe_scratch_bytes, prefill_nvfp4_scratch_bytes,
+        prefill_nvfp4_shadow_clear, prefill_nvfp4_weight_bytes, prefill_set_nvfp4,
+    };
+    let st = Stream::new().unwrap();
+    let aux = Stream::new_nonblocking().unwrap();
+    let (k, n) = (4096usize, 512usize);
+    let w = synth(k, n, 4, Codebook::Mul1, true, 0x5b_1000);
+    let m = 113usize;
+    let mut r = Rng(0x5b_1100);
+    let x = DevBuf::from_slice(&bf16_vec(&mut r, m * k, 1.0)).unwrap();
+    let mut y_ref = DevBuf::zeroed(m * n * 2).unwrap();
+    let mut sc = DevBuf::zeroed(prefill_nvfp4_scratch_bytes(m, k, n)).unwrap();
+    w.forward_prefill_pinned_nvfp4(&x, &mut y_ref, m, Dtype::BF16, &mut sc, &st).unwrap();
+    let need = prefill_nvfp4_weight_bytes(k, n);
+    let mut sh = DevBuf::zeroed(need).unwrap();
+    w.shadow_add_nvfp4(&mut sh, 0, &st).unwrap();
+    let mut y_sh = DevBuf::zeroed(m * n * 2).unwrap();
+    let mut sc2 = DevBuf::zeroed(prefill_nvfp4_scratch_bytes(m, k, n)).unwrap();
+    w.forward_prefill_pinned_nvfp4(&x, &mut y_sh, m, Dtype::BF16, &mut sc2, &st).unwrap();
+    prefill_set_nvfp4(true).unwrap();
+    let mut y_pipe = DevBuf::zeroed(m * n * 2).unwrap();
+    let mut psc = DevBuf::zeroed(prefill_fp8_pipe_scratch_bytes(m, k, n, k * n, 0)).unwrap();
+    prefill_fp8_pipe_reset(&mut psc, m, k, n, k * n, 0).unwrap();
+    w.forward_prefill_pinned_fp8_pipe(None, Some(&x), None, &mut y_pipe, m, Dtype::BF16, &mut psc, &st, &aux).unwrap();
+    st.sync().unwrap();
+    let a = y_ref.to_vec::<u8>().unwrap();
+    eprintln!("shadow bit-equal {}", a == y_sh.to_vec::<u8>().unwrap());
+    eprintln!("pipe bit-equal {}", a == y_pipe.to_vec::<u8>().unwrap());
+    let w2 = synth(k, n, 4, Codebook::Mul1, false, 0x5b_1200);
+    let mut psc2 = DevBuf::zeroed(prefill_fp8_pipe_scratch_bytes(m, k, n, k * n, k)).unwrap();
+    prefill_fp8_pipe_reset(&mut psc2, m, k, n, k * n, k).unwrap();
+    prefill_fp8_pipe_rotate_in_multi(&x, Dtype::BF16, [Some(w.suh_buf()), Some(w2.suh_buf()), None, None], 2, &st).unwrap();
+    let mut y0 = DevBuf::zeroed(m * n * 2).unwrap();
+    let mut y1 = DevBuf::zeroed(m * n * 2).unwrap();
+    w.forward_prefill_pinned_fp8_pipe_ex(None, Some(&x), None, &mut y0, m, Dtype::BF16, &mut psc2, &st, &aux, 0, 0).unwrap();
+    w2.forward_prefill_pinned_fp8_pipe_ex(None, Some(&x), None, &mut y1, m, Dtype::BF16, &mut psc2, &st, &aux, 1, 0).unwrap();
+    let mut y1_ref = DevBuf::zeroed(m * n * 2).unwrap();
+    let mut sc3 = DevBuf::zeroed(prefill_nvfp4_scratch_bytes(m, k, n)).unwrap();
+    w2.forward_prefill_pinned_nvfp4(&x, &mut y1_ref, m, Dtype::BF16, &mut sc3, &st).unwrap();
+    st.sync().unwrap();
+    eprintln!("multi0 bit-equal {}", a == y0.to_vec::<u8>().unwrap());
+    eprintln!("multi1 bit-equal {}", y1_ref.to_vec::<u8>().unwrap() == y1.to_vec::<u8>().unwrap());
+    let (nm, no) = (512usize, 4096usize);
+    let wg = synth(k, nm, 4, Codebook::Mul1, true, 0x5b_1300);
+    let wu = synth(k, nm, 4, Codebook::Mul1, true, 0x5b_1301);
+    let wd = synth(nm, no, 4, Codebook::Mul1, true, 0x5b_1302);
+    let mut psc3 = DevBuf::zeroed(prefill_fp8_pipe_scratch_bytes(m, k, k, k * no, k)).unwrap();
+    prefill_fp8_pipe_reset(&mut psc3, m, k, k, k * no, k).unwrap();
+    let mut yd = DevBuf::zeroed(m * no * 2).unwrap();
+    wg.forward_prefill_pinned_fp8_pipe_mlp(&wu, &wd, &x, &mut yd, m, Dtype::BF16, None, &mut psc3, &st, &aux, false).unwrap();
+    let mut yg = DevBuf::zeroed(m * nm * 2).unwrap();
+    let mut yu = DevBuf::zeroed(m * nm * 2).unwrap();
+    let mut sca = DevBuf::zeroed(prefill_nvfp4_scratch_bytes(m, k, nm)).unwrap();
+    wg.forward_prefill_pinned_nvfp4(&x, &mut yg, m, Dtype::BF16, &mut sca, &st).unwrap();
+    let mut scb = DevBuf::zeroed(prefill_nvfp4_scratch_bytes(m, k, nm)).unwrap();
+    wu.forward_prefill_pinned_nvfp4(&x, &mut yu, m, Dtype::BF16, &mut scb, &st).unwrap();
+    let mut act = DevBuf::zeroed(m * nm * 2).unwrap();
+    unsafe {
+        gb_cuda::glue::swiglu(yg.ptr(), yu.ptr(), act.ptr(), m * nm, &st).unwrap();
+    }
+    let mut yd_ref = DevBuf::zeroed(m * no * 2).unwrap();
+    let mut scc = DevBuf::zeroed(prefill_nvfp4_scratch_bytes(m, nm, no)).unwrap();
+    wd.forward_prefill_pinned_nvfp4(&act, &mut yd_ref, m, Dtype::BF16, &mut scc, &st).unwrap();
+    st.sync().unwrap();
+    eprintln!("mlp bit-equal {}", yd_ref.to_vec::<u8>().unwrap() == yd.to_vec::<u8>().unwrap());
+    prefill_nvfp4_shadow_clear().unwrap();
+    prefill_set_nvfp4(false).unwrap();
 }

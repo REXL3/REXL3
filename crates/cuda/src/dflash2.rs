@@ -111,6 +111,7 @@ pub use gpu::*;
 
 mod gpu {
     use super::DraftCtxLayout;
+    use crate::exl3_linear::{Dtype, Exl3Weights};
     use crate::{CudaError, DevBuf, Stream};
 
     pub mod ffi {
@@ -267,12 +268,67 @@ mod gpu {
                 edge: *mut c_void,
                 stream: *mut c_void,
             ) -> i32;
+            pub fn gb_dflash_selector_walk_edges(
+                anchor: *const c_void,
+                topk_ids: *const c_void,
+                topk_vals: *const c_void,
+                edge: *const c_void,
+                n_seq: i32,
+                k: i32,
+                sampling: *const c_void,
+                row_off: *const c_void,
+                cap: f32,
+                out_tokens: *mut c_void,
+                conf: *mut c_void,
+                margin: *mut c_void,
+                stream: *mut c_void,
+            ) -> i32;
             pub fn gb_dflash_remap_ids(
                 ids: *mut c_void,
                 count: i32,
                 n_ranges: i32,
                 cum: *const i32,
                 base: *const i32,
+                stream: *mut c_void,
+            ) -> i32;
+            pub fn gb_dflash_qhead_pack(
+                wq: *const c_void,
+                w_packed: *mut c_void,
+                scales: *mut c_void,
+                k: i32,
+                n: i32,
+                col0: i32,
+                bits: i32,
+                stream: *mut c_void,
+            ) -> i32;
+            pub fn gb_dflash_qhead_gemm(
+                xh: *const c_void,
+                w_packed: *const c_void,
+                scales: *const c_void,
+                c_fp32: *mut c_void,
+                m: i32,
+                k: i32,
+                n: i32,
+                bits: i32,
+                stream: *mut c_void,
+            ) -> i32;
+            pub fn gb_exl3_rotate_in(
+                x: *const c_void,
+                x_dtype: i32,
+                suh: *const c_void,
+                xh: *mut c_void,
+                m: i32,
+                k: i32,
+                stream: *mut c_void,
+            ) -> i32;
+            pub fn gb_exl3_rotate_out(
+                c: *const c_void,
+                svh: *const c_void,
+                bias: *const c_void,
+                y: *mut c_void,
+                y_dtype: i32,
+                m: i32,
+                n: i32,
                 stream: *mut c_void,
             ) -> i32;
         }
@@ -799,6 +855,69 @@ mod gpu {
         CudaError::check(rc)
     }
 
+    /// The selector chain walk over a lattice [`selector_edges`] produced: bit-for-bit the tokens, conf and margin of
+    /// [`selector_walk_ragged_cap`] on the same inputs (the edge kernel runs the walk's own arithmetic), without the walk
+    /// reading either codebook. `edge` is f32 `[total_rows, k, k]` in the edge layout; every other argument is the walk's.
+    #[allow(clippy::too_many_arguments)]
+    pub fn selector_walk_edges(
+        anchor: &DevBuf,
+        topk_ids: &DevBuf,
+        topk_vals: &DevBuf,
+        edge: &DevBuf,
+        n_seq: usize,
+        total_rows: usize,
+        k: usize,
+        out_tokens: &mut DevBuf,
+        sampling: Option<&DevBuf>,
+        row_off: &DevBuf,
+        cap: f32,
+        conf: Option<&mut DevBuf>,
+        margin: Option<&mut DevBuf>,
+        stream: &Stream,
+    ) -> Result<(), CudaError> {
+        if let Some(sm) = sampling {
+            need(sm, n_seq * core::mem::size_of::<WalkSampling>(), "walk sampling");
+        }
+        need(anchor, n_seq * 4, "walk edges anchor");
+        need(row_off, (n_seq + 1) * 4, "walk edges row offsets");
+        need(topk_ids, total_rows * k * 4, "walk edges ids");
+        need(topk_vals, total_rows * k * 4, "walk edges vals");
+        need(edge, total_rows * k * k * 4, "walk edges edge");
+        need(out_tokens, total_rows * 4, "walk edges out");
+        let cp = match conf {
+            Some(c) => {
+                need(c, total_rows * 4, "walk edges conf");
+                c.ptr()
+            }
+            None => core::ptr::null_mut(),
+        };
+        let mp = match margin {
+            Some(m) => {
+                need(m, total_rows * 4, "walk edges margin");
+                m.ptr()
+            }
+            None => core::ptr::null_mut(),
+        };
+        let rc = unsafe {
+            ffi::gb_dflash_selector_walk_edges(
+                anchor.ptr(),
+                topk_ids.ptr(),
+                topk_vals.ptr(),
+                edge.ptr(),
+                n_seq as i32,
+                k as i32,
+                sampling.map_or(core::ptr::null(), |b| b.ptr() as *const _),
+                row_off.ptr(),
+                cap,
+                out_tokens.ptr(),
+                cp,
+                mp,
+                stream.raw(),
+            )
+        };
+        CudaError::check(rc)
+    }
+
     /// Map the first `count` ids of `ids` (i32) from a restricted candidate set back to token ids, in place. The set is
     /// `ranges` laid end to end, as `(first token id, length)` pairs in ascending order (at most 4): compact id `c` in the
     /// `r`-th range is token `first_r + (c - start_r)`.
@@ -855,6 +974,148 @@ mod gpu {
             conf,
             stream,
         )
+    }
+    /// Packed-word count per 128-K group of one column for the draft-only Hadamard-space head at `bits` (3 or 4): Q4
+    /// packs 8 signed nibbles a word (16 words = 128 values), Q3 packs 32 three-bit values into 3 words (12 words).
+    pub fn qhead_words(bits: u8) -> Option<usize> {
+        match bits {
+            3 => Some(12),
+            4 => Some(16),
+            _ => None,
+        }
+    }
+
+    /// Bytes of the packed weights of a `k x n` draft head at `bits`: `[n/32, k/128, words, 32]` uint32 (lane innermost).
+    pub fn qhead_packed_bytes(k: usize, n: usize, bits: u8) -> Option<usize> {
+        Some((n / 32) * (k / 128) * qhead_words(bits)? * 32 * 4)
+    }
+
+    /// Bytes of the per-column per-group scales: `[n/32, k/128, 32]` f16 (lane innermost).
+    pub fn qhead_scales_bytes(k: usize, n: usize) -> usize {
+        (n / 32) * (k / 128) * 32 * 2
+    }
+
+    /// Scratch bytes for `max_rows` head rows: `xh` f16 `[max_rows, k]` + `c_fp32` f32 `[max_rows, n]`.
+    pub fn qhead_scratch_bytes(k: usize, n: usize, max_rows: usize) -> usize {
+        max_rows * k * 2 + max_rows * n * 4
+    }
+
+    /// Quantize a reconstructed fp16 `W_q` chunk `wq` (`[k, n]` row-major, from [`Exl3Weights::reconstruct`]) into the
+    /// coalesced per-128-group symmetric signed layout at column offset `col0` (multiple of 128): `bits = 4` (`[-7, 7]`,
+    /// scale `amax / 7`) or `bits = 3` (`[-3, 3]`, scale `amax / 3`). Writes only the columns starting at `col0`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qhead_pack(
+        wq: &DevBuf,
+        w_packed: &mut DevBuf,
+        scales: &mut DevBuf,
+        k: usize,
+        n: usize,
+        col0: usize,
+        bits: u8,
+        stream: &Stream,
+    ) -> Result<(), CudaError> {
+        let words = qhead_words(bits).ok_or(CudaError(1))?;
+        if k == 0 || n == 0 || k % 128 != 0 || n % 128 != 0 || col0 % 128 != 0 {
+            return Err(CudaError(1));
+        }
+        let total = col0 + n;
+        need(wq, k * n * 2, "qhead_pack wq");
+        need(w_packed, (total / 32) * (k / 128) * words * 32 * 4, "qhead_pack w_packed");
+        need(scales, (total / 32) * (k / 128) * 32 * 2, "qhead_pack scales");
+        let rc = unsafe {
+            ffi::gb_dflash_qhead_pack(
+                wq.ptr(),
+                w_packed.ptr(),
+                scales.ptr(),
+                k as i32,
+                n as i32,
+                col0 as i32,
+                bits as i32,
+                stream.raw(),
+            )
+        };
+        CudaError::check(rc)
+    }
+
+    /// The draft head's GEMM in Hadamard space: `c_fp32 [m, n] = xh [m, k] (f16) @ W_packed`, fp32 accumulate. Any
+    /// `m >= 1`: rows are tiled 16 at a time, and a CTA stages 32 rows at `17..=32` and 64 rows above (so the packed
+    /// head is read once per 32/64-row tile instead of once per 16 rows). Row invariant: a row's bits do not depend
+    /// on `m`, its index or its tile.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qhead_gemm(
+        xh: &DevBuf,
+        w_packed: &DevBuf,
+        scales: &DevBuf,
+        c_fp32: &mut DevBuf,
+        m: usize,
+        k: usize,
+        n: usize,
+        bits: u8,
+        stream: &Stream,
+    ) -> Result<(), CudaError> {
+        let words = qhead_words(bits).ok_or(CudaError(1))?;
+        if m == 0 || k == 0 || n == 0 || k % 128 != 0 || n % 128 != 0 {
+            return Err(CudaError(1));
+        }
+        need(xh, m * k * 2, "qhead_gemm xh");
+        need(w_packed, (n / 32) * (k / 128) * words * 32 * 4, "qhead_gemm w_packed");
+        need(scales, (n / 32) * (k / 128) * 32 * 2, "qhead_gemm scales");
+        need(c_fp32, m * n * 4, "qhead_gemm c_fp32");
+        let rc = unsafe {
+            ffi::gb_dflash_qhead_gemm(
+                xh.ptr(),
+                w_packed.ptr(),
+                scales.ptr(),
+                c_fp32.ptr(),
+                m as i32,
+                k as i32,
+                n as i32,
+                bits as i32,
+                stream.raw(),
+            )
+        };
+        CudaError::check(rc)
+    }
+
+    /// The draft head's input Hadamard rotation: `xh [m, head.k]` f16 = `(x * suh) H / sqrt(128)` (`gb_exl3_rotate_in`).
+    pub fn qhead_rotate_in(
+        x: &DevBuf,
+        x_dtype: Dtype,
+        head: &Exl3Weights,
+        xh: &mut DevBuf,
+        m: usize,
+        stream: &Stream,
+    ) -> Result<(), CudaError> {
+        if m == 0 || head.k == 0 {
+            return Err(CudaError(1));
+        }
+        need(x, m * head.k * x_dtype.size(), "qhead_rotate_in x");
+        need(xh, m * head.k * 2, "qhead_rotate_in xh");
+        let rc = unsafe {
+            ffi::gb_exl3_rotate_in(x.ptr(), x_dtype as i32, head.suh.ptr(), xh.ptr(), m as i32, head.k as i32, stream.raw())
+        };
+        CudaError::check(rc)
+    }
+
+    /// The draft head's output Hadamard rotation: `y [m, head.n] = (c H / sqrt(128)) * svh + bias` (`gb_exl3_rotate_out`).
+    pub fn qhead_rotate_out(
+        c: &DevBuf,
+        head: &Exl3Weights,
+        y: &mut DevBuf,
+        y_dtype: Dtype,
+        m: usize,
+        stream: &Stream,
+    ) -> Result<(), CudaError> {
+        if m == 0 || head.n == 0 {
+            return Err(CudaError(1));
+        }
+        need(c, m * head.n * 4, "qhead_rotate_out c");
+        need(y, m * head.n * y_dtype.size(), "qhead_rotate_out y");
+        let bias = head.bias.as_ref().map_or(core::ptr::null(), |b| b.ptr() as *const _);
+        let rc = unsafe {
+            ffi::gb_exl3_rotate_out(c.ptr(), head.svh.ptr(), bias, y.ptr(), y_dtype as i32, m as i32, head.n as i32, stream.raw())
+        };
+        CudaError::check(rc)
     }
 }
 
@@ -2371,6 +2632,116 @@ mod tests {
                     edge[(g * k + 1) * k..(g * k + k) * k].iter().all(|&e| e == 0.0),
                     "seq {s}: first-row parents past the anchor"
                 );
+            }
+        }
+
+        /// The lattice walk (`selector_walk_edges` over `selector_edges`) reproduces the codebook walk bit for bit:
+        /// greedy and keyed draws (top_p / min_p), softcapped and not, ragged rows, k = 64.
+        #[test]
+        fn walk_edges_match_the_ragged_walk_bit_for_bit() {
+            let Some(st) = dev() else { return };
+            let (v, rank, k) = (4000usize, 256usize, 64usize);
+            let mut rng = Rng(9191);
+            let cb = |rng: &mut Rng| -> Vec<u16> { rng.vec(v * rank, -1.0, 1.0).iter().map(|&x| f64_to_f16(x as f64)).collect() };
+            let (dpred, dsucc) = (DevBuf::from_slice(&cb(&mut rng)).unwrap(), DevBuf::from_slice(&cb(&mut rng)).unwrap());
+            let rows_of = [7usize, 3, 5, 2];
+            let n_seq = rows_of.len();
+            let mut off = vec![0i32];
+            for &r in &rows_of {
+                off.push(off.last().unwrap() + r as i32);
+            }
+            let total = off[n_seq] as usize;
+            let (mut ids, mut vals) = (Vec::new(), Vec::new());
+            for _ in 0..total {
+                let mut row: Vec<i32> = Vec::new();
+                while row.len() < k {
+                    let c = (rng.next_u64() % v as u64) as i32;
+                    if !row.contains(&c) {
+                        row.push(c);
+                    }
+                }
+                let mut u: Vec<f32> = rng.vec(k, 0.0, 6.0);
+                u.sort_by(|a, b| b.partial_cmp(a).unwrap());
+                ids.extend(row);
+                vals.extend(u);
+            }
+            let gate: Vec<u16> = rng.vec(total * rank, -1.0, 1.0).iter().map(|&g| f32_to_bf16(g)).collect();
+            let anchors: Vec<i32> = (0..n_seq).map(|s| (s * 31 + 7) as i32).collect();
+            let rec: Vec<WalkSampling> = (0..n_seq)
+                .map(|s| WalkSampling {
+                    seed: 77 + s as u64,
+                    first_position: 40 + 9 * s as u64,
+                    temperature: [0.0, 1.0, 0.7, 0.0][s],
+                    top_p: [1.0, 0.9, 0.9, 1.0][s],
+                    min_p: [0.0, 0.0, 0.05, 0.0][s],
+                    keyed: [true, true, true, false][s] as u32, // keyed T=0, keyed T>0 with top_p/min_p, and greedy
+                    pad: 0,
+                })
+                .collect();
+            let (da, di, dv, dg, dr, doff) = (
+                DevBuf::from_slice(&anchors).unwrap(),
+                DevBuf::from_slice(&ids).unwrap(),
+                DevBuf::from_slice(&vals).unwrap(),
+                DevBuf::from_slice(&gate).unwrap(),
+                DevBuf::from_slice(&rec).unwrap(),
+                DevBuf::from_slice(&off).unwrap(),
+            );
+            let mut edge = DevBuf::zeroed(total * k * k * 4).unwrap();
+            selector_edges(&da, &di, &dg, GateDtype::Bf16, &dpred, &dsucc, n_seq, total, k, rank, &doff, &mut edge, &st).unwrap();
+            for cap in [0.0f32, 15.0] {
+                let mut out_a = DevBuf::zeroed(total * 4).unwrap();
+                let mut conf_a = DevBuf::zeroed(total * 4).unwrap();
+                let mut margin_a = DevBuf::zeroed(total * 4).unwrap();
+                selector_walk_ragged_cap(
+                    &da,
+                    &di,
+                    &dv,
+                    &dg,
+                    GateDtype::Bf16,
+                    &dpred,
+                    &dsucc,
+                    n_seq,
+                    total,
+                    k,
+                    rank,
+                    &mut out_a,
+                    Some(&dr),
+                    &doff,
+                    cap,
+                    Some(&mut conf_a),
+                    Some(&mut margin_a),
+                    &st,
+                )
+                .unwrap();
+                let mut out_b = DevBuf::zeroed(total * 4).unwrap();
+                let mut conf_b = DevBuf::zeroed(total * 4).unwrap();
+                let mut margin_b = DevBuf::zeroed(total * 4).unwrap();
+                selector_walk_edges(
+                    &da,
+                    &di,
+                    &dv,
+                    &edge,
+                    n_seq,
+                    total,
+                    k,
+                    &mut out_b,
+                    Some(&dr),
+                    &doff,
+                    cap,
+                    Some(&mut conf_b),
+                    Some(&mut margin_b),
+                    &st,
+                )
+                .unwrap();
+                st.sync().unwrap();
+                let (ta, tb): (Vec<i32>, Vec<i32>) = (out_a.to_vec().unwrap(), out_b.to_vec().unwrap());
+                let (ca, cbb): (Vec<f32>, Vec<f32>) = (conf_a.to_vec().unwrap(), conf_b.to_vec().unwrap());
+                let (ma, mb): (Vec<f32>, Vec<f32>) = (margin_a.to_vec().unwrap(), margin_b.to_vec().unwrap());
+                assert_eq!(ta, tb, "cap={cap}: tokens");
+                for i in 0..total {
+                    assert_eq!(ca[i].to_bits(), cbb[i].to_bits(), "cap={cap} conf at {i}");
+                    assert_eq!(ma[i].to_bits(), mb[i].to_bits(), "cap={cap} margin at {i}");
+                }
             }
         }
 

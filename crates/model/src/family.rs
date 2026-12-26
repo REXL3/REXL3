@@ -195,6 +195,12 @@ pub const BUILT_COMPONENTS: &[&str] = &[
     "inkling2_routed_moe",
     "inkling2_dspark_drafter",
     "vision_inkling2",
+    // Muse-Glimmer-1.5 (`families::muse_glimmer`): 52 dense layers (39 SWA-1024 + 13 global NoPE), gated 32Q/2KVx128
+    // attention with BF16/Q4 paged KV, sandwich (1+w) norms, scale+softcap head, DFlash-2 drafter, prefix cache, and the
+    // 50-layer BF16 vision tower (`csrc/muse_glimmer.cu` `mg_vis_*`, `gb_cuda::muse_glimmer::vision`, `families::muse_glimmer::vision`).
+    "muse_glimmer_attn",
+    "muse_glimmer_forward",
+    "vision_muse_glimmer",
 ];
 
 /// Components of `required` that are not built, in the order given.
@@ -905,6 +911,7 @@ mod tests {
                 "bailing_moe_v3",
                 "inkling2_loop",
                 "qwen4_moe",
+                "muse_glimmer",
                 "toy"
             ]
         );
@@ -1071,7 +1078,8 @@ mod tests {
                 ("deepseek_v41", true),
                 ("bailing_moe_v3", true),
                 ("inkling2_loop", true),
-                ("qwen4_moe", true)
+                ("qwen4_moe", true),
+                ("muse_glimmer", true)
             ],
             "a family says true only when its snapshot and restore are proven cached == uncached (a new family starts at false; Flash-Next's bitwise GPU gate remains separate)"
         );
@@ -1250,7 +1258,8 @@ mod tests {
                 "deepseek_v41",
                 "bailing_moe_v3",
                 "inkling2_loop",
-                "qwen4_moe"
+                "qwen4_moe",
+                "muse_glimmer"
             ]
         );
     }

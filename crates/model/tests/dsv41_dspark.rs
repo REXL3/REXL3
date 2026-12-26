@@ -493,7 +493,7 @@ fn the_tree_round_is_best_first_over_the_markov_lattice() {
     let r = tree_round(&l, &conf);
     assert_eq!(
         r.policy,
-        Policy { edge: 0.6, noise: 0.7, scale: 1.5, branch: 4 },
+        Policy { edge: 1.0, noise: 1.0, scale: 1.6, branch: 4 },
         "the engine's tuned constants, only the fanout scheduled"
     );
     assert!(!r.tree.is_empty() && r.tree.len() < WINDOW_ROWS, "{} nodes", r.tree.len());

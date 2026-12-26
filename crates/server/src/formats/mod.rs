@@ -7,6 +7,7 @@ pub mod glm;
 pub mod inkling2;
 pub mod mimo;
 pub mod minicpmv;
+pub mod muse_glimmer;
 pub mod nemotron_omni;
 pub mod qwen;
 pub mod qwen4;
@@ -24,4 +25,5 @@ pub const BUILTIN: &[FormatEntry] = &[
     bailing_moe_v3::ENTRY,
     inkling2::ENTRY,
     qwen4::ENTRY,
+    muse_glimmer::ENTRY,
 ];

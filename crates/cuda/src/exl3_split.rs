@@ -109,6 +109,7 @@ mod ffi {
             z: *mut c_void,
             workspace: *mut c_void,
             workspace_bytes: usize,
+            frag: i32,
             stream: *mut c_void,
         ) -> i32;
         pub fn gb_exl3_rotate_in_n(
@@ -154,6 +155,26 @@ mod ffi {
             y_dtype: i32,
             stream: *mut c_void,
         ) -> i32;
+        /// The same grouped launch with an explicit plan `(sk, wk)`; at `sk == 1` it finishes into `y` in-kernel (no `z`).
+        #[allow(clippy::too_many_arguments)]
+        pub fn gb_exl3_linear_grouped_plan_pre(
+            xh: *const *mut c_void,
+            trellis: *const *const c_void,
+            ns: *const i32,
+            svh: *const *const c_void,
+            bias: *const *const c_void,
+            y: *const *mut c_void,
+            z: *const *mut c_void,
+            n: i32,
+            m: i32,
+            k: i32,
+            bits: i32,
+            codebook: i32,
+            sk: i32,
+            wk: i32,
+            y_dtype: i32,
+            stream: *mut c_void,
+        ) -> i32;
     }
 }
 
@@ -161,9 +182,17 @@ const INVALID: CudaError = CudaError(1);
 const MAX_DECODE_ROWS: usize = 128;
 /// The most layers one [`forward_batch`] takes (the kernel's parameter space).
 pub const BATCH_MAX_LAYERS: usize = 8;
-/// The most rows one [`forward_batch`] takes: the plain rotation form's domain (above 16 rows the decode kernel reads
-/// `rot_in_frag`'s layout, which the batch does not write).
-pub const BATCH_MAX_ROWS: usize = 16;
+/// The most rows one [`forward_batch`] / [`forward_batch_plan`] / [`forward_pre`] takes: up to 16 rows the decode kernel is
+/// the one-pass (plain rotation) form, 17..=64 rows the two-to-four-pass form (the batch rotates in fragment order; a
+/// pre-rotated plain input runs the one-pass kernel over its 16-row passes).
+pub const BATCH_MAX_ROWS: usize = 64;
+
+/// Whether the grouped multi-pass kernel (`NT = 2..4`) exists for this layer's width: the Mul1 4/5/6-bit instantiations
+/// (the Muse-Glimmer and Inkling-2-Mini decode widths). Other widths above 16 rows run one launch a layer through
+/// `gb_exl3_linear_ex_pre`, which has the full single-layer dispatch.
+fn multi_row_grouped_width(w: &Exl3Weights) -> bool {
+    w.codebook == gb_exl3::Codebook::Mul1 && matches!(w.k2, 8 | 10 | 12)
+}
 
 #[cfg(not(gb_no_cuda))]
 fn codebook_code(cb: gb_exl3::Codebook) -> i32 {
@@ -188,9 +217,417 @@ pub fn ex_workspace_bytes(m: usize, k: usize, n: usize, sk: usize, partials: boo
     }
 }
 
-/// The workspace [`forward_batch`] needs for `m` rows: every layer's decode workspace side by side, each 256-byte aligned.
+/// One layer's slot in the batch workspace: the rotated input (`xf`, 256-byte aligned) plus its `z` partials (`sk * m * n` fp32),
+/// taking the larger of that and the layer's own decode workspace, rounded to 256 bytes.
+fn batch_layer_bytes_for(m: usize, k: usize, n: usize, sk: usize, workspace_bytes: usize) -> usize {
+    let xf = ((m + 15) / 16 * 16 * k * 2).div_ceil(256) * 256;
+    let z = sk * m * n * 4;
+    workspace_bytes.max(xf + z).div_ceil(256) * 256
+}
+
+fn batch_layer_bytes(w: &Exl3Weights, m: usize) -> usize {
+    batch_layer_bytes_for(m, w.k, w.n, w.plan().map_or(1, |(s, _)| s), w.workspace_bytes(m))
+}
+
+/// The workspace [`forward_batch`] needs for `m` rows: every layer's decode workspace side by side (including `z` partials even
+/// when `sk == 1`, because the grouped/pre-rotated decode path always writes `z` for `rotate_out_sk_n`), each 256-byte aligned.
 pub fn batch_workspace_bytes(layers: &[&Exl3Weights], m: usize) -> usize {
-    layers.iter().map(|w| w.workspace_bytes(m).div_ceil(256) * 256).sum()
+    layers.iter().map(|w| batch_layer_bytes(w, m)).sum()
+}
+
+/// The workspace [`forward_batch_plan`] needs for `m` rows at plan `(sk, wk)`: every layer's slot holds its rotated input and
+/// `sk * m * n` fp32 partials, each region 256-byte aligned (the same layout [`forward_batch`] uses at [`Exl3Weights::plan`]).
+pub fn batch_workspace_bytes_planned(layers: &[&Exl3Weights], m: usize, sk: usize) -> usize {
+    layers.iter().map(|w| batch_layer_bytes_for(m, w.k, w.n, sk, w.workspace_bytes(m))).sum()
+}
+
+/// [`forward_batch`] with an explicit decode plan `(sk, wk)` instead of each layer's [`Exl3Weights::plan`]: the same rotation
+/// and finish launches, but the decode kernel runs one launch a layer through `gb_exl3_linear_ex_pre`; when the layers share
+/// one K, width and codebook the decode kernels instead run as ONE grouped launch (`gb_exl3_linear_grouped_plan_pre`) for any
+/// plan (above 16 rows only for the Mul1 4/5/6-bit widths, else one launch a layer): at `sk == 1` it finishes every layer's
+/// output in-kernel (no `z` partials and no `rotate_out_sk_n` launch), and at `sk > 1` it writes every layer's partials for
+/// the single `rotate_out_sk_n` finish. A layer's bits are [`Exl3Weights::forward_planned`]'s at `(sk, wk)`. 1 <= m <=
+/// [`BATCH_MAX_ROWS`], integer widths only, one `(sk, wk)` for every layer. `ws` needs [`batch_workspace_bytes_planned`]
+/// bytes. Asynchronous on `st`.
+#[allow(clippy::too_many_arguments)]
+pub fn forward_batch_plan(
+    layers: &[&Exl3Weights],
+    xs: &[&DevBuf],
+    ys: &mut [&mut DevBuf],
+    m: usize,
+    x_dtype: Dtype,
+    y_dtype: Dtype,
+    sk: usize,
+    wk: usize,
+    ws: &DevBuf,
+    st: &Stream,
+) -> Result<(), CudaError> {
+    let n = layers.len();
+    let k = layers.first().map_or(0, |w| w.k);
+    if n == 0
+        || n > BATCH_MAX_LAYERS
+        || xs.len() != n
+        || ys.len() != n
+        || m == 0
+        || m > BATCH_MAX_ROWS
+        || sk == 0
+        || sk > 64
+        || (wk != 4 && wk != 8)
+        || k == 0
+        || k % 16 != 0
+        || (k / 16) % (sk * wk) != 0
+        || ws.bytes() < batch_workspace_bytes_planned(layers, m, sk)
+    {
+        return Err(INVALID);
+    }
+    let xf_bytes = |w: &Exl3Weights| ((m + 15) / 16 * 16 * w.k * 2).div_ceil(256) * 256;
+    // Layers that share one K, width and codebook (m <= BATCH_MAX_ROWS is already validated; above 16 rows the grouped
+    // multi-pass kernels exist for the Mul1 4/5/6-bit widths, else one launch a layer): the grouped kernel runs every
+    // layer in one launch for any plan. At `sk == 1` it finishes every layer's output
+    // in-kernel (ZM = 0: no Z partials are written, and no `gb_exl3_rotate_out_sk_n` launch follows the GEMM); at `sk > 1` it
+    // writes every layer's partials and the batch finishes them in the one `gb_exl3_rotate_out_sk_n` launch. Otherwise one
+    // launch a layer writes its partials and the batch finishes them in one launch.
+    let grouped = layers.iter().all(|w| {
+        w.k2 % 2 == 0
+            && w.bits == layers[0].bits
+            && w.codebook == layers[0].codebook
+            && w.k % 128 == 0
+            && w.n % 128 == 0
+            && (1..=8).contains(&w.bits)
+    }) && (m <= 16 || multi_row_grouped_width(layers[0]));
+    let mut off = 0usize;
+    let mut xp: Vec<*const core::ffi::c_void> = Vec::with_capacity(n);
+    let mut suhp: Vec<*const core::ffi::c_void> = Vec::with_capacity(n);
+    let mut xhp: Vec<*mut core::ffi::c_void> = Vec::with_capacity(n);
+    let mut zp: Vec<*mut core::ffi::c_void> = Vec::with_capacity(n);
+    let mut svhp: Vec<*const core::ffi::c_void> = Vec::with_capacity(n);
+    let mut biasp: Vec<*const core::ffi::c_void> = Vec::with_capacity(n);
+    let mut yp: Vec<*mut core::ffi::c_void> = Vec::with_capacity(n);
+    let mut ns: Vec<i32> = Vec::with_capacity(n);
+    let mut sks: Vec<i32> = Vec::with_capacity(n);
+    let mut regions: Vec<(usize, usize)> = Vec::with_capacity(n);
+    for (i, w) in layers.iter().enumerate() {
+        if w.k != k || w.k2 % 2 != 0 || xs[i].bytes() < m * k * x_dtype.size() || ys[i].bytes() < m * w.n * y_dtype.size() {
+            return Err(INVALID);
+        }
+        let bytes = batch_layer_bytes_for(m, w.k, w.n, sk, w.workspace_bytes(m));
+        xp.push(xs[i].ptr() as *const _);
+        suhp.push(w.suh.ptr() as *const _);
+        xhp.push(ws.ptr_at(off));
+        zp.push(ws.ptr_at(off + xf_bytes(w)));
+        svhp.push(w.svh.ptr() as *const _);
+        biasp.push(w.bias.as_ref().map_or(core::ptr::null(), |b| b.ptr() as *const _));
+        yp.push(ys[i].ptr());
+        ns.push(w.n as i32);
+        sks.push(sk as i32);
+        regions.push((off, bytes));
+        off += bytes;
+    }
+    #[cfg(not(gb_no_cuda))]
+    unsafe {
+        CudaError::check(ffi::gb_exl3_rotate_in_n(
+            xp.as_ptr(),
+            x_dtype as i32,
+            suhp.as_ptr(),
+            xhp.as_ptr(),
+            n as i32,
+            m as i32,
+            k as i32,
+            st.raw(),
+        ))?;
+        if grouped {
+            let tp: Vec<*const core::ffi::c_void> = layers.iter().map(|w| w.trellis.ptr() as *const _).collect();
+            CudaError::check(ffi::gb_exl3_linear_grouped_plan_pre(
+                xhp.as_ptr(),
+                tp.as_ptr(),
+                ns.as_ptr(),
+                svhp.as_ptr(),
+                biasp.as_ptr(),
+                yp.as_ptr(),
+                zp.as_ptr(),
+                n as i32,
+                m as i32,
+                k as i32,
+                layers[0].bits as i32,
+                codebook_code(layers[0].codebook),
+                sk as i32,
+                wk as i32,
+                y_dtype as i32,
+                st.raw(),
+            ))?;
+            // `sk == 1` finished every layer in-kernel (ZM = 0): no partials and no finish launch.
+            if sk == 1 {
+                return Ok(());
+            }
+        } else {
+            for (i, w) in layers.iter().enumerate() {
+                let (off, bytes) = regions[i];
+                CudaError::check(ffi::gb_exl3_linear_ex_pre(
+                    w.trellis.ptr(),
+                    w.n as i32,
+                    w.svh.ptr(),
+                    biasp[i],
+                    yp[i],
+                    y_dtype as i32,
+                    m as i32,
+                    k as i32,
+                    w.n as i32,
+                    w.bits as i32,
+                    codebook_code(w.codebook),
+                    sk as i32,
+                    wk as i32,
+                    zp[i],
+                    ws.ptr_at(off),
+                    bytes,
+                    (m > 16) as i32,
+                    st.raw(),
+                ))?;
+            }
+        }
+        let cp: Vec<*const core::ffi::c_void> = zp.iter().map(|p| *p as *const _).collect();
+        CudaError::check(ffi::gb_exl3_rotate_out_sk_n(
+            cp.as_ptr(),
+            svhp.as_ptr(),
+            biasp.as_ptr(),
+            yp.as_ptr(),
+            ns.as_ptr(),
+            sks.as_ptr(),
+            n as i32,
+            m as i32,
+            y_dtype as i32,
+            st.raw(),
+        ))
+    }
+    #[cfg(gb_no_cuda)]
+    {
+        let _ = (xf_bytes, off, xp, suhp, xhp, zp, svhp, biasp, yp, ns, sks, regions, grouped, st);
+        Err(CudaError(-1))
+    }
+}
+
+/// Bytes of workspace [`forward_pre`] needs at `m` rows: the pre-rotated input (`m` rows of `k` fp16) plus the split partials
+/// when `sk > 1`.
+pub fn forward_pre_workspace_bytes(m: usize, k: usize, n: usize, sk: usize) -> usize {
+    ex_workspace_bytes(m, k, n, sk, false)
+}
+
+/// Decode path on an input already rotated into `ws`'s first bytes (the plain 1..=16-row form, or plain row-major above 16
+/// rows through the multi-pass kernel with `FRAG = false` for the Muse-Glimmer widths at `wk = 4`, else the one-pass
+/// kernel's 16-row loop): `y [m, N]` = the layer on that input with plan
+/// `(sk, wk)` (`(0, 0)` = [`Exl3Weights::plan`]), finishing into `y` (`z = null`, so the kernel adds the splits itself).
+/// 1..=[`BATCH_MAX_ROWS`] rows, integer widths only. A layer's bits are [`Exl3Weights::forward_planned`]'s at the same plan.
+/// Asynchronous on `st`; `ws` needs [`forward_pre_workspace_bytes`] bytes.
+#[allow(clippy::too_many_arguments)]
+pub fn forward_pre(
+    w: &Exl3Weights,
+    y: &mut DevBuf,
+    m: usize,
+    y_dtype: Dtype,
+    sk: usize,
+    wk: usize,
+    ws: &DevBuf,
+    st: &Stream,
+) -> Result<(), CudaError> {
+    if w.k2 % 2 != 0 || m == 0 || m > BATCH_MAX_ROWS || y.bytes() < m * w.n * y_dtype.size() {
+        return Err(INVALID);
+    }
+    let (sk, wk) = if sk == 0 && wk == 0 { w.plan()? } else { (sk, wk) };
+    if sk == 0 || sk > 64 || (wk != 4 && wk != 8) || (w.k / 16) % (sk * wk) != 0 {
+        return Err(INVALID);
+    }
+    let need = ex_workspace_bytes(m, w.k, w.n, sk, false);
+    if need == 0 || ws.bytes() < need {
+        return Err(INVALID);
+    }
+    #[cfg(not(gb_no_cuda))]
+    unsafe {
+        CudaError::check(ffi::gb_exl3_linear_ex_pre(
+            w.trellis.ptr(),
+            w.n as i32,
+            w.svh.ptr(),
+            w.bias.as_ref().map_or(core::ptr::null(), |b| b.ptr() as *const _),
+            y.ptr(),
+            y_dtype as i32,
+            m as i32,
+            w.k as i32,
+            w.n as i32,
+            w.bits as i32,
+            codebook_code(w.codebook),
+            sk as i32,
+            wk as i32,
+            core::ptr::null_mut(),
+            ws.ptr(),
+            ws.bytes(),
+            0,
+            st.raw(),
+        ))
+    }
+    #[cfg(gb_no_cuda)]
+    {
+        let _ = (sk, wk, ws, st);
+        Err(CudaError(-1))
+    }
+}
+
+/// Byte offset of the `sk > 1` fp32 partials `z[sk][m][n]` inside a workspace sized by [`forward_pre_workspace_bytes`]
+/// (`linear_workspace_bytes_planned`): the rotated input occupies the first `xf` bytes (whole 16-row tiles, 256-aligned)
+/// and `z` follows. This is the pointer `gb_mg_postnorm_rot_out` reads.
+pub fn partials_offset(m: usize, k: usize) -> usize {
+    ((m + 15) / 16 * 16 * k * 2).div_ceil(256) * 256
+}
+
+/// [`forward_pre`] that stops at the partials: the same GEMM kernel (and the same plan) on the already-rotated input
+/// in `ws`'s first bytes, writing its `sk` fp32 partials `z[sk][m][n]` at [`partials_offset`] and finishing nothing.
+/// Same bits as the partials `forward_pre` hands its `rot_out` (`rotate_out` over `z` in split order). 1 <= m <=
+/// [`BATCH_MAX_ROWS`], integer widths only, `sk > 1`. Returns the byte offset of `z` in `ws`. Asynchronous on `st`.
+pub fn forward_pre_partials(
+    w: &Exl3Weights,
+    m: usize,
+    sk: usize,
+    wk: usize,
+    ws: &DevBuf,
+    st: &Stream,
+) -> Result<usize, CudaError> {
+    if w.k2 % 2 != 0 || m == 0 || m > BATCH_MAX_ROWS || sk <= 1 || sk > 64 || (wk != 4 && wk != 8) || (w.k / 16) % (sk * wk) != 0
+    {
+        return Err(INVALID);
+    }
+    let xf = partials_offset(m, w.k);
+    let need = xf.checked_add(sk * m * w.n * 4).ok_or(INVALID)?;
+    if ws.bytes() < need {
+        return Err(INVALID);
+    }
+    #[cfg(not(gb_no_cuda))]
+    let rc: Result<(), CudaError> = unsafe {
+        CudaError::check(ffi::gb_exl3_linear_ex_pre(
+            w.trellis.ptr(),
+            w.n as i32,
+            w.svh.ptr(),
+            w.bias.as_ref().map_or(core::ptr::null(), |b| b.ptr() as *const _),
+            core::ptr::null_mut(),
+            Dtype::BF16 as i32,
+            m as i32,
+            w.k as i32,
+            w.n as i32,
+            w.bits as i32,
+            codebook_code(w.codebook),
+            sk as i32,
+            wk as i32,
+            ws.ptr_at(xf),
+            ws.ptr(),
+            ws.bytes(),
+            0,
+            st.raw(),
+        ))
+    };
+    #[cfg(gb_no_cuda)]
+    let rc: Result<(), CudaError> = {
+        let _ = (ws, st);
+        Err(INVALID)
+    };
+    rc?;
+    Ok(xf)
+}
+
+/// [`Exl3Weights::forward_planned`] that stops at the partials (see [`forward_pre_partials`]): rotates `x` into `ws` and
+/// runs the decode GEMM at plan `(sk, wk)`, writing `z[sk][m][n]` fp32 at [`partials_offset`] and finishing nothing.
+/// Same bits as the partials `forward_planned` hands `rotate_out`. 1 <= m <= [`BATCH_MAX_ROWS`], integer widths, `sk > 1`.
+/// Returns the byte offset of `z` in `ws`. Asynchronous on `st`.
+pub fn forward_partials(
+    w: &Exl3Weights,
+    x: &DevBuf,
+    m: usize,
+    x_dtype: Dtype,
+    sk: usize,
+    wk: usize,
+    ws: &DevBuf,
+    st: &Stream,
+) -> Result<usize, CudaError> {
+    if w.k2 % 2 != 0 || m == 0 || m > BATCH_MAX_ROWS || x_dtype != Dtype::BF16 || sk <= 1 || sk > 64 || (wk != 4 && wk != 8) {
+        return Err(INVALID);
+    }
+    if x.bytes() < m * w.k * 2 || (w.k / 16) % (sk * wk) != 0 {
+        return Err(INVALID);
+    }
+    let xf = partials_offset(m, w.k);
+    let need = xf.checked_add(sk * m * w.n * 4).ok_or(INVALID)?;
+    if ws.bytes() < need {
+        return Err(INVALID);
+    }
+    #[cfg(not(gb_no_cuda))]
+    let rc: Result<(), CudaError> = unsafe {
+        CudaError::check(ffi::gb_exl3_linear_ex(
+            x.ptr(),
+            x_dtype as i32,
+            w.trellis.ptr(),
+            w.n as i32,
+            w.suh.ptr(),
+            w.svh.ptr(),
+            w.bias.as_ref().map_or(core::ptr::null(), |b| b.ptr() as *const _),
+            core::ptr::null_mut(),
+            Dtype::BF16 as i32,
+            m as i32,
+            w.k as i32,
+            w.n as i32,
+            w.bits as i32,
+            codebook_code(w.codebook),
+            sk as i32,
+            wk as i32,
+            ws.ptr_at(xf),
+            ws.ptr(),
+            ws.bytes(),
+            st.raw(),
+        ))
+    };
+    #[cfg(gb_no_cuda)]
+    let rc: Result<(), CudaError> = {
+        let _ = (x, ws, st);
+        Err(INVALID)
+    };
+    rc?;
+    Ok(xf)
+}
+
+/// Finish `sk > 1` fp32 partials written by [`forward_partials`] / [`forward_pre_partials`] into `ws` at `c_off` with
+/// the fused rotate-out + post-norm kernel on the layer's own `svh`/`bias` (see
+/// [`crate::muse_glimmer::postnorm_rot_out`]). Bit-identical to `rotate_out` over the partials followed by `postnorm`.
+#[allow(clippy::too_many_arguments)]
+pub fn finish_partials_postnorm(
+    w: &Exl3Weights,
+    ws: &DevBuf,
+    c_off: usize,
+    sk: usize,
+    post_w: &DevBuf,
+    res: &mut DevBuf,
+    next_w: &DevBuf,
+    normed: &mut DevBuf,
+    rows: usize,
+    hidden: usize,
+    post_eps: f32,
+    eps: f32,
+    st: &Stream,
+) -> Result<(), CudaError> {
+    if w.n != hidden {
+        return Err(INVALID);
+    }
+    unsafe {
+        crate::muse_glimmer::postnorm_rot_out(
+            ws,
+            c_off,
+            &w.svh,
+            w.bias.as_ref(),
+            post_w,
+            res,
+            next_w,
+            normed,
+            rows,
+            hidden,
+            sk,
+            post_eps,
+            eps,
+            st,
+        )
+    }
 }
 
 /// The decode path on `n` independent layers of one K at once, 1 <= m <= [`BATCH_MAX_ROWS`], row invariant: one launch rotates
@@ -242,7 +679,7 @@ pub fn forward_batch(
             return Err(INVALID);
         }
         let (sk, wk) = w.plan()?;
-        let bytes = w.workspace_bytes(m);
+        let bytes = batch_layer_bytes(w, m);
         xp.push(xs[i].ptr() as *const _);
         suhp.push(w.suh.ptr() as *const _);
         xhp.push(ws.ptr_at(off));
@@ -254,7 +691,7 @@ pub fn forward_batch(
         sks.push(sk as i32);
         wks.push(wk as i32);
         regions.push((off, bytes));
-        off += bytes.div_ceil(256) * 256;
+        off += bytes;
     }
     #[cfg(not(gb_no_cuda))]
     unsafe {
@@ -271,6 +708,7 @@ pub fn forward_batch(
         // the decode kernels as one launch when the layers share a plan and a width (Inkling-2-Mini's projections do:
         // 6-bit mul1, plan (4, 4)): their blocks run together on the card; else one launch a layer, the same blocks
         let uniform = grouped
+            && (m <= 16 || layers.iter().all(|w| multi_row_grouped_width(w)))
             && layers.iter().all(|w| w.plan().ok() == layers[0].plan().ok())
             && layers.iter().all(|w| w.bits == layers[0].bits && w.codebook == layers[0].codebook);
         if uniform {
@@ -314,6 +752,7 @@ pub fn forward_batch(
                     zp[i],
                     ws.ptr_at(off),
                     bytes,
+                    (m > 16) as i32,
                     st.raw(),
                 ))?;
             }
@@ -334,8 +773,35 @@ pub fn forward_batch(
     }
     #[cfg(gb_no_cuda)]
     {
-        let _ = (xf_bytes, off, xp, suhp, xhp, zp, svhp, biasp, yp, ns, sks, wks, regions, st);
+        let _ = (xf_bytes, off, xp, suhp, xhp, zp, svhp, biasp, yp, ns, sks, wks, regions, grouped, st);
         Err(CudaError(-1))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::batch_layer_bytes_for;
+
+    /// `sk == 1` still reserves `z` beside the rotated input: `xf` + `z`, 256-byte aligned (regression: omitting `z` let the
+    /// grouped decode write `z[0]` over the next layer's `xh`).
+    #[test]
+    fn sk1_batch_layer_reserves_z_beside_xf() {
+        for &m in &[1usize, 8, 16, 64] {
+            for &(k, n) in &[(128usize, 19968usize), (6656, 19968), (2304, 3072)] {
+                let xf = ((m + 15) / 16 * 16 * k * 2).div_ceil(256) * 256;
+                let z = m * n * 4;
+                let want = (xf + z).div_ceil(256) * 256;
+                // sk == 1 with the bare decode workspace (`linear_workspace_bytes` prices only `xf` for one split)
+                assert_eq!(batch_layer_bytes_for(m, k, n, 1, xf), want, "{k}x{n} at {m} rows");
+                assert!(want > xf, "{k}x{n} at {m} rows: z must be priced for sk == 1");
+                // a layer's slot holds its own input and partials, so two slots are disjoint
+                let bytes = batch_layer_bytes_for(m, k, n, 1, xf);
+                assert!(bytes >= xf + z);
+                // sk > 1 keeps the larger split-partial plane
+                let zk = 4 * z;
+                assert_eq!(batch_layer_bytes_for(m, k, n, 4, xf + zk), (xf + zk).div_ceil(256) * 256);
+            }
+        }
     }
 }
 
@@ -347,6 +813,12 @@ fn check_strips(n: usize, s0: usize, s1: usize) -> Result<(), CudaError> {
 }
 
 impl Exl3Weights {
+    /// The input rotation's per-column scale `suh` (fp16 `[k]`), for a caller that pre-rotates the input itself
+    /// (`muse_glimmer::swiglu_rot_in` followed by [`forward_pre`]).
+    pub fn suh(&self) -> &DevBuf {
+        &self.suh
+    }
+
     /// The plan this layer's decode (and big) kernel reduces with: `plan_for(K, N)`.
     pub fn plan(&self) -> Result<Plan, CudaError> {
         decode_plan(self.k, self.n)

@@ -254,18 +254,28 @@ pub fn spec_learn_from_env() -> Result<bool, ModelError> {
 }
 
 /// `REXL3_TREE_NODES` (most nodes one stream's draft tree is searched to, 1..=63), `REXL3_TREE_BRANCH` (children expanded under a node,
-/// 1..=8) and `REXL3_TREE_COPY` (shortest match of the copy branch, 0 for none, else 2..=16) tune `--spec-tree` for measurements; unset keeps
-/// the defaults (`TreeConfig::default`). The search's other constants (edge, noise and scale weights) are not knobs: the calibration table is
-/// only valid for them.
+/// 1..=8), `REXL3_TREE_COPY` (shortest match of the copy branch, 0 for none, else 2..=16) and the frontier constants
+/// `REXL3_TREE_EDGE` / `REXL3_TREE_NOISE` / `REXL3_TREE_SCALE` tune `--spec-tree` for measurements; unset keeps the defaults
+/// (`TreeConfig::default`, Mia's Muse-Glimmer frontier: edge 1.0, noise 1.0, scale 1.6, branch 6).
 pub fn tree_config_from_env() -> Result<gb_engine::TreeConfig, ModelError> {
     parse_tree_config(
         std::env::var("REXL3_TREE_NODES").ok().as_deref(),
         std::env::var("REXL3_TREE_BRANCH").ok().as_deref(),
         std::env::var("REXL3_TREE_COPY").ok().as_deref(),
+        std::env::var("REXL3_TREE_EDGE").ok().as_deref(),
+        std::env::var("REXL3_TREE_NOISE").ok().as_deref(),
+        std::env::var("REXL3_TREE_SCALE").ok().as_deref(),
     )
 }
 
-fn parse_tree_config(nodes: Option<&str>, branch: Option<&str>, copy: Option<&str>) -> Result<gb_engine::TreeConfig, ModelError> {
+fn parse_tree_config(
+    nodes: Option<&str>,
+    branch: Option<&str>,
+    copy: Option<&str>,
+    edge: Option<&str>,
+    noise: Option<&str>,
+    scale: Option<&str>,
+) -> Result<gb_engine::TreeConfig, ModelError> {
     let mut cfg = gb_engine::TreeConfig::default();
     let num = |name: &str, v: &str, lo: usize, hi: usize| -> Result<usize, ModelError> {
         v.trim()
@@ -274,14 +284,30 @@ fn parse_tree_config(nodes: Option<&str>, branch: Option<&str>, copy: Option<&st
             .filter(|n| (lo..=hi).contains(n))
             .ok_or_else(|| ModelError::Config(format!("{name}={v:?}: expected a number from {lo} to {hi}")))
     };
+    let flt = |name: &str, v: &str, lo: f64, hi: f64| -> Result<f64, ModelError> {
+        v.trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|x| x.is_finite() && *x >= lo && *x <= hi)
+            .ok_or_else(|| ModelError::Config(format!("{name}={v:?}: expected a number from {lo} to {hi}")))
+    };
     if let Some(v) = nodes.filter(|v| !v.trim().is_empty()) {
         cfg.max_nodes = num("REXL3_TREE_NODES", v, 1, 63)?;
     }
     if let Some(v) = branch.filter(|v| !v.trim().is_empty()) {
-        cfg.policy.branch = num("REXL3_TREE_BRANCH", v, 1, 8)?;
+        cfg.policy.branch = num("REXL3_TREE_BRANCH", v, 1, 16)?;
     }
     if let Some(v) = copy.filter(|v| !v.trim().is_empty()) {
         cfg.copy_min_match = if v.trim() == "0" { 0 } else { num("REXL3_TREE_COPY", v, 2, 16)? };
+    }
+    if let Some(v) = edge.filter(|v| !v.trim().is_empty()) {
+        cfg.policy.edge = flt("REXL3_TREE_EDGE", v, 0.0, 4.0)?;
+    }
+    if let Some(v) = noise.filter(|v| !v.trim().is_empty()) {
+        cfg.policy.noise = flt("REXL3_TREE_NOISE", v, 0.0, 4.0)?;
+    }
+    if let Some(v) = scale.filter(|v| !v.trim().is_empty()) {
+        cfg.policy.scale = flt("REXL3_TREE_SCALE", v, 0.05, 16.0)?;
     }
     Ok(cfg)
 }
@@ -305,20 +331,25 @@ mod tests {
             d.copy_min_match, 0,
             "the copy branch is off by default (docs/TREE_DRAFTING.md section 10): REXL3_TREE_COPY=4 turns it on"
         );
-        assert_eq!(parse_tree_config(None, None, None).unwrap(), d);
-        assert_eq!(parse_tree_config(Some(""), Some(" "), Some("")).unwrap(), d);
-        let c = parse_tree_config(Some("24"), Some("3"), Some("4")).unwrap();
+        assert_eq!(parse_tree_config(None, None, None, None, None, None).unwrap(), d);
+        assert_eq!(parse_tree_config(Some(""), Some(" "), Some(""), None, None, None).unwrap(), d);
+        let c = parse_tree_config(Some("24"), Some("3"), Some("4"), None, None, None).unwrap();
         assert_eq!((c.max_nodes, c.policy.branch, c.copy_min_match), (24, 3, 4));
-        assert_eq!(parse_tree_config(None, None, Some("0")).unwrap().copy_min_match, 0);
-        assert_eq!((c.policy.edge, c.policy.noise, c.policy.scale), (d.policy.edge, d.policy.noise, d.policy.scale));
+        assert_eq!(parse_tree_config(None, None, Some("0"), None, None, None).unwrap().copy_min_match, 0);
+        assert_eq!((c.policy.edge, c.policy.noise, c.policy.scale), (1.0, 1.0, 1.6));
+        assert_eq!((d.policy.edge, d.policy.noise, d.policy.scale), (1.0, 1.0, 1.6));
+        assert_eq!(d.policy.branch, 6);
+        let tuned = parse_tree_config(None, None, None, Some("0.5"), Some("0.3"), Some("2.0")).unwrap();
+        assert_eq!((tuned.policy.edge, tuned.policy.noise, tuned.policy.scale), (0.5, 0.3, 2.0));
+        assert!(parse_tree_config(None, None, None, Some("x"), None, None).is_err());
         for bad in ["0", "64", "-1", "x", "1.5"] {
-            assert!(parse_tree_config(Some(bad), None, None).is_err(), "{bad}");
+            assert!(parse_tree_config(Some(bad), None, None, None, None, None).is_err(), "{bad}");
         }
-        for bad in ["0", "9", "x"] {
-            assert!(parse_tree_config(None, Some(bad), None).is_err(), "{bad}");
+        for bad in ["0", "17", "x"] {
+            assert!(parse_tree_config(None, Some(bad), None, None, None, None).is_err(), "{bad}");
         }
         for bad in ["1", "17", "x"] {
-            assert!(parse_tree_config(None, None, Some(bad)).is_err(), "{bad}");
+            assert!(parse_tree_config(None, None, Some(bad), None, None, None).is_err(), "{bad}");
         }
     }
 

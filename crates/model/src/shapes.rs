@@ -175,7 +175,10 @@ impl DraftConfig {
             n_taps: crate::draft::TAPS,
             head_cols: 0,
             head_valid: 0,
+            unary_scale: 1.0,
+            unary_softcap: 0.0,
             select_softcap: 0.0,
+            block_size: crate::draft::BLOCK,
         };
         for known in crate::draft::DraftGeom::KNOWN {
             let mut candidate = geom;

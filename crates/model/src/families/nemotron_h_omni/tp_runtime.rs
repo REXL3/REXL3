@@ -1659,7 +1659,10 @@ mod tests {
             let r = leader.barrier();
             assert!(matches!(&r, Err(e) if e.is_fatal()), "fatal={fatal}: {r:?}");
             let why = leader.failure().unwrap();
-            assert!(why.contains("mtp_draft") && why.contains("rank 1"), "{why}");
+            // a rank with a fatal error of its own answers and leaves: the leader may meet the closed link while it sends the barrier,
+            // before it has read that answer, and then the reason is the send that failed
+            let left = fatal && why.contains("sending barrier");
+            assert!((why.contains("mtp_draft") || left) && why.contains("rank 1"), "{why}");
             assert_eq!(leader.stats().tolerated, 0);
             drop(leader);
             let _ = t.join();

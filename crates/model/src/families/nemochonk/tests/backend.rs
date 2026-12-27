@@ -1,7 +1,8 @@
 //! Tests of the NemoChonk backend (`super`): the engine harness, the drafter through the engine, the prefix cache and the real
 //! truncated pack. A child module of `backend.rs`, kept in its own file.
 
-use super::super::forward::tests::{ids, small, Rng, VOCAB, WINDOW};
+use super::super::forward::tests::{dim, ids, pooled, small, Rng, VOCAB, WINDOW};
+use super::super::graph::fault::{self, Fault};
 use super::*;
 use gb_engine::harness::{chunked_prefill_equals_whole, rollback_equals_replay, row_invariance};
 
@@ -28,8 +29,58 @@ fn backend<'w>(
     cfg: &super::super::config::NemoChonkConfig,
     w: &'w super::super::weights::NemoChonkWeights,
 ) -> NemoChonkBackend<'w> {
-    let f = Forward::new(cfg, w, SLOTS, WINDOW).unwrap();
-    NemoChonkBackend::new(f, None, 64).unwrap()
+    backend_over(cfg, w, None, MAX_ROWS, pooled())
+}
+
+/// The pages of a test pool: every slot's window and a rounding page each, as the boot plans them.
+const POOL_PAGES: usize = pool_pages(SLOTS);
+
+const fn pool_pages(slots: usize) -> usize {
+    slots * (WINDOW / 256 + 1)
+}
+
+/// A backend of [`SLOTS`] slots whose prompt calls take `call_rows`, with the MTP drafter over `mtp` when given, over the page pool
+/// (`pool`) or slots that own their pages.
+fn backend_over<'w>(
+    cfg: &super::super::config::NemoChonkConfig,
+    w: &'w super::super::weights::NemoChonkWeights,
+    mtp: Option<&'w super::super::weights::MtpWeights>,
+    call_rows: usize,
+    pool: bool,
+) -> NemoChonkBackend<'w> {
+    backend_of(SLOTS, cfg, w, mtp, call_rows, pool)
+}
+
+/// [`backend_over`] with `slots` slots.
+fn backend_of<'w>(
+    slots: usize,
+    cfg: &super::super::config::NemoChonkConfig,
+    w: &'w super::super::weights::NemoChonkWeights,
+    mtp: Option<&'w super::super::weights::MtpWeights>,
+    call_rows: usize,
+    pool: bool,
+) -> NemoChonkBackend<'w> {
+    let one = std::sync::Arc::new(super::super::split::OneRank::new(cfg));
+    let f = Forward::with_pages(cfg, w, slots, WINDOW, call_rows, one.clone(), pool.then_some(pool_pages(slots))).unwrap();
+    let d = mtp.map(|m| {
+        let mtp = DeviceMtp::with_table(cfg, m, &w.embed, &w.head, slots, WINDOW, one, f.pool_table()).unwrap();
+        Drafter::new(mtp, slots, 3)
+    });
+    NemoChonkBackend::new(f, d, 64).unwrap()
+}
+
+/// `b` with a prefix cache of `snapshots`: of its pool's pages when it has one, else of `pages` pages of its own.
+fn cached(b: NemoChonkBackend<'_>, namespace: u64, snapshots: usize, pages: usize) -> NemoChonkBackend<'_> {
+    if !b.f.pooled() {
+        return b.with_prefix_cache(namespace, snapshots, pages).unwrap();
+    }
+    let budget = CacheBudget {
+        snapshot_slots: snapshots,
+        page_blocks: 0,
+        snapshot_bytes: SnapshotStore::snapshot_bytes(&b.f),
+        page_bytes: SnapshotStore::page_bytes(&b.f, b.drafter.as_ref().map(|d| d.mtp.kv_rows())),
+    };
+    b.with_pool_prefix_cache(namespace, budget).unwrap()
 }
 
 /// The device top-k and the host fallback give the same candidates for the same row (the engine cuts a wider list to a
@@ -37,7 +88,7 @@ fn backend<'w>(
 #[test]
 fn device_and_host_candidates_agree() {
     if !gb_cuda::rt::device_available() {
-        eprintln!("SKIP: no CUDA device");
+        eprintln!("no CUDA device: skipping");
         return;
     }
     let (cfg, w) = small();
@@ -58,7 +109,7 @@ fn device_and_host_candidates_agree() {
 #[test]
 fn the_harness_contracts_hold_on_the_synthetic_trunk() {
     if !gb_cuda::rt::device_available() {
-        eprintln!("SKIP: no CUDA device");
+        eprintln!("no CUDA device: skipping");
         return;
     }
     let (cfg, w) = small();
@@ -114,14 +165,14 @@ fn engine<'w>(
 
 /// The synthetic MTP block (the shapes `mtp_device`'s own tests use).
 fn mtp_weights(r: &mut Rng, cfg: &super::super::config::NemoChonkConfig) -> super::super::weights::MtpWeights {
-    use super::super::forward::tests::{dsa_weights, exl3, f32_buf, moe_weights};
+    use super::super::forward::tests::{dsa_weights, exl3, f32_buf, mtp_moe_weights};
     super::super::weights::MtpWeights {
-        linear: exl3(r, 2 * DIM, DIM, 4),
-        norm_e: f32_buf(r, DIM, 0.5, 1.5),
-        norm_h: f32_buf(r, DIM, 0.5, 1.5),
-        norm_out: f32_buf(r, DIM, 0.5, 1.5),
+        linear: exl3(r, 2 * dim(), dim(), if dim() == 3072 { 4 } else { 6 }).into(),
+        norm_e: f32_buf(r, dim(), 0.5, 1.5),
+        norm_h: f32_buf(r, dim(), 0.5, 1.5),
+        norm_out: f32_buf(r, dim(), 0.5, 1.5),
         attention: dsa_weights(r),
-        moe: moe_weights(r, cfg),
+        moe: mtp_moe_weights(r, cfg),
     }
 }
 
@@ -135,6 +186,24 @@ fn engine_with<'w>(
     graphs: bool,
     known: Known,
 ) -> gb_engine::Engine<NemoChonkBackend<'w>> {
+    // without a cache the slots own their pages, so a pooled run is compared with one that has no pool
+    let mut b = backend_over(cfg, w, mtp, MAX_ROWS, cache && pooled());
+    if cache {
+        b = cached(b, 9, 8, 64);
+    }
+    if graphs {
+        b = b.with_graphs().unwrap();
+    }
+    engine_from(cfg, b, drafting, known)
+}
+
+/// The engine over `b`, with the prefix cache when `b` has one.
+fn engine_from<'w>(
+    cfg: &super::super::config::NemoChonkConfig,
+    b: NemoChonkBackend<'w>,
+    drafting: bool,
+    known: Known,
+) -> gb_engine::Engine<NemoChonkBackend<'w>> {
     use gb_engine::{Drafter as EngineDrafter, EngineConfig, NoDrafts};
     let profile = super::super::memory::memory_profile(cfg, &crate::memory::MemoryOptions::serving_defaults()).unwrap();
     let make: Box<dyn Fn() -> Box<dyn EngineDrafter>> = if drafting {
@@ -143,23 +212,24 @@ fn engine_with<'w>(
         Box::new(|| Box::new(NoDrafts) as Box<dyn EngineDrafter>)
     };
     let cost = gb_sched::CostModel::from_table(vec![(1, 1.0), (MAX_ROWS, 1.0)]);
-    let drafter = mtp.map(|m| Drafter::new(DeviceMtp::new(cfg, m, &w.embed, &w.head, SLOTS, WINDOW).unwrap(), SLOTS, 3));
-    let max_drafts = if drafter.is_some() { 3 } else { 7 };
-    let mut b = NemoChonkBackend::new(Forward::new(cfg, w, SLOTS, WINDOW).unwrap(), drafter, 64).unwrap();
-    if cache {
-        b = b.with_prefix_cache(9, 8, 64).unwrap();
-    }
-    if graphs {
-        b = b.with_graphs().unwrap();
-    }
+    let max_drafts = if b.drafter.is_some() { 3 } else { 7 };
+    let (slots, cache) = (b.slots, b.prefix.is_some());
     // the boot's own plan over these slots and this window, with the cache the backend holds
     let budget = match gb_engine::Backend::prefix_store(&b) {
         gb_engine::PrefixStore::On(caps) => caps.budget,
         gb_engine::PrefixStore::Off(_) => gb_sched::prefix::CacheBudget::NONE,
     };
-    let pools = super::super::engine::memory_plan(&profile, SLOTS, WINDOW, budget, 0)
-        .pools(gb_sched::ModelMemory::from_profile(&profile, 0, 0), SLOTS, WINDOW)
-        .unwrap();
+    let plan = if b.f.pooled() {
+        // the pool's pages are the same with a cache and without one, whose snapshots are priced at a slot's state
+        let snapshot = budget.snapshot_bytes.max(profile.state_bytes_per_slot());
+        let mut p = super::super::engine::pool_plan(&profile, 0, 64 << 30, slots, WINDOW, snapshot).unwrap();
+        assert_eq!(p.kv_blocks, pool_pages(slots), "the pool the boot plans");
+        p.cache = budget;
+        p
+    } else {
+        super::super::engine::memory_plan(&profile, slots, WINDOW, budget, 0)
+    };
+    let pools = plan.pools(gb_sched::ModelMemory::from_profile(&profile, 0, 0), slots, WINDOW).unwrap();
     let e = gb_engine::EngineBuilder::new(b, pools, EngineConfig { max_rows: 64, max_drafts, cost, drafting }, make).build();
     if cache {
         e.with_prefix_cache(gb_engine::PrefixConfig::default())
@@ -173,7 +243,7 @@ fn engine_with<'w>(
 #[test]
 fn the_engine_over_the_backend_batches_and_drafts_exactly() {
     if !gb_cuda::rt::device_available() {
-        eprintln!("SKIP: no CUDA device");
+        eprintln!("no CUDA device: skipping");
         return;
     }
     use gb_engine::harness::{drafted_equals_serial, serial_batched_equals_solo};
@@ -225,7 +295,7 @@ fn the_engine_over_the_backend_batches_and_drafts_exactly() {
 #[test]
 fn the_mtp_drafter_follows_windows_that_keep_any_number_of_rows() {
     if !gb_cuda::rt::device_available() {
-        eprintln!("SKIP: no CUDA device");
+        eprintln!("no CUDA device: skipping");
         return;
     }
     let (cfg, w) = small();
@@ -237,8 +307,7 @@ fn the_mtp_drafter_follows_windows_that_keep_any_number_of_rows() {
         run_cut(&mut b0, 0, &prompt, 0, &[], 40).0
     };
     let g: Vec<u32> = truth.iter().map(|x| x.0[0]).collect();
-    let d = Drafter::new(DeviceMtp::new(&cfg, &mw, &w.embed, &w.head, SLOTS, WINDOW).unwrap(), SLOTS, 3);
-    let mut b = NemoChonkBackend::new(Forward::new(&cfg, &w, SLOTS, WINDOW).unwrap(), Some(d), 64).unwrap();
+    let mut b = backend_over(&cfg, &w, Some(&mw), MAX_ROWS, pooled());
     let mut done = 0;
     let mut row = None;
     while done < prompt.len() {
@@ -282,7 +351,7 @@ fn the_mtp_drafter_follows_windows_that_keep_any_number_of_rows() {
 #[test]
 fn the_mtp_drafter_through_the_engine_is_exact_and_fed_in_step() {
     if !gb_cuda::rt::device_available() {
-        eprintln!("SKIP: no CUDA device");
+        eprintln!("no CUDA device: skipping");
         return;
     }
     use gb_engine::harness::drafted_equals_serial;
@@ -367,13 +436,15 @@ fn run_cut(
 #[test]
 fn a_prefix_cache_hit_continues_as_the_cold_prompt() {
     if !gb_cuda::rt::device_available() {
-        eprintln!("SKIP: no CUDA device");
+        eprintln!("no CUDA device: skipping");
         return;
     }
     let (cfg, w) = small();
     let mut r = Rng(0x6e6d_6807);
     let p = ids(&mut r, 2600);
-    let mut b = backend(&cfg, &w).with_prefix_cache(7, 6, 64).unwrap();
+    let mut b = cached(backend(&cfg, &w), 7, 6, 64);
+    // a pooled store counts no pages of its own; the pool's own count is checked at the end
+    let pages = |n: usize| (!pooled()).then_some(n);
     assert!(b.prefix_store().caps().is_some_and(|c| c.budget.enabled()));
     let (cold, none) = run_cut(&mut b, 0, &p, 0, &[], 6);
     assert!(none.is_empty());
@@ -382,7 +453,7 @@ fn a_prefix_cache_hit_continues_as_the_cold_prompt() {
     assert_eq!(cut, cold, "cuts move no bit");
     assert_eq!(caps.iter().map(|c| c.len).collect::<Vec<_>>(), cuts);
     assert_eq!(caps.iter().map(|c| c.handle.pages.len()).collect::<Vec<_>>(), [1, 2, 2, 9, 11]);
-    assert_eq!((b.prefix_free_snapshots(), b.prefix_free_pages().reported()), (1, Some(64 - 25)));
+    assert_eq!((b.prefix_free_snapshots(), b.prefix_free_pages().reported()), (1, pages(64 - 25)));
     for c in &caps {
         b.prefix_restore(2, &c.handle, c.len).unwrap();
         let (hit, _) = run_cut(&mut b, 2, &p, c.len, &[], 6);
@@ -405,9 +476,15 @@ fn a_prefix_cache_hit_continues_as_the_cold_prompt() {
         b.prefix_release(c.handle);
     }
     assert!(b.take_error().is_none());
-    assert_eq!((b.prefix_free_snapshots(), b.prefix_free_pages().reported()), (6, Some(64)));
+    assert_eq!((b.prefix_free_snapshots(), b.prefix_free_pages().reported()), (6, pages(64)));
     b.prefix_release(PrefixHandle { snap: 0, pages: vec![0] });
     assert!(b.take_error().is_some_and(|e| !e.fatal), "a handle released twice is refused");
+    if let Some(room) = b.prefix_pool_room() {
+        let held: std::collections::BTreeSet<usize> = (0..SLOTS).flat_map(|s| page_ids(&b.f, s)).collect();
+        assert_eq!(room.free_pages + held.len(), POOL_PAGES, "the slots alone hold pages: {room:?}");
+        (0..SLOTS).for_each(|s| b.release(s));
+        assert_eq!(b.prefix_pool_room().unwrap().free_pages, POOL_PAGES);
+    }
 }
 
 /// One round's drafts: ids, and the confidence of each as bits.
@@ -455,7 +532,7 @@ fn drafted_decode(b: &mut NemoChonkBackend, slot: usize, prompt: &[u32], first: 
 #[test]
 fn a_restored_stream_drafts_with_the_block_as_a_cold_one() {
     if !gb_cuda::rt::device_available() {
-        eprintln!("SKIP: no CUDA device");
+        eprintln!("no CUDA device: skipping");
         return;
     }
     let (cfg, w) = small();
@@ -466,11 +543,7 @@ fn a_restored_stream_drafts_with_the_block_as_a_cold_one() {
         let mut b0 = backend(&cfg, &w);
         run_cut(&mut b0, 0, &prompt, 0, &[], 29).0.iter().map(|x| x.0[0]).collect()
     };
-    let d = Drafter::new(DeviceMtp::new(&cfg, &mw, &w.embed, &w.head, SLOTS, WINDOW).unwrap(), SLOTS, 3);
-    let mut b = NemoChonkBackend::new(Forward::new(&cfg, &w, SLOTS, WINDOW).unwrap(), Some(d), 64)
-        .unwrap()
-        .with_prefix_cache(5, 4, 64)
-        .unwrap();
+    let mut b = cached(backend_over(&cfg, &w, Some(&mw), MAX_ROWS, pooled()), 5, 4, 64);
     let prefill = |b: &mut NemoChonkBackend, slot: usize, mut done: usize, cuts: &[usize]| {
         let mut caps = Vec::new();
         let mut row = None;
@@ -486,7 +559,7 @@ fn a_restored_stream_drafts_with_the_block_as_a_cold_one() {
     let (first, caps) = prefill(&mut b, 0, 0, &[2100]);
     assert_eq!(caps.len(), 1);
     // the snapshot keeps on the host what the memory model prices: one waiting row and its token
-    let priced = super::super::memory::prefix_snapshot_host_bytes(&super::super::config::tests::real(), true);
+    let priced = super::super::memory::prefix_snapshot_host_bytes(&super::super::forward::tests::model(), true);
     assert_eq!(b.prefix.as_ref().unwrap().2.host_bytes(), priced);
     let (cold, cold_drafts) = drafted_decode(&mut b, 0, &prompt, first, 30);
     assert_eq!(cold, serial, "drafted == serial");
@@ -507,7 +580,7 @@ fn a_restored_stream_drafts_with_the_block_as_a_cold_one() {
 #[test]
 fn cached_replies_through_the_engine_equal_cold_replies() {
     if !gb_cuda::rt::device_available() {
-        eprintln!("SKIP: no CUDA device");
+        eprintln!("no CUDA device: skipping");
         return;
     }
     let (cfg, w) = small();
@@ -564,6 +637,7 @@ fn cached_replies_through_the_engine_equal_cold_replies() {
 #[test]
 fn a_real_pack_decodes_through_the_backend_as_through_the_forward() {
     let Some(dir) = std::env::var_os("NEMOCHONK_TRUNC7_PACK_GPU") else {
+        eprintln!("NEMOCHONK_TRUNC7_PACK_GPU is not set: not run");
         return;
     };
     use super::super::config::NemoChonkConfig;
@@ -647,7 +721,7 @@ fn a_real_pack_decodes_through_the_backend_as_through_the_forward() {
 #[test]
 fn uncommitted_windows_settle_and_refusals_are_recoverable() {
     if !gb_cuda::rt::device_available() {
-        eprintln!("SKIP: no CUDA device");
+        eprintln!("no CUDA device: skipping");
         return;
     }
     let (cfg, w) = small();
@@ -715,7 +789,7 @@ fn run_waves(e: &mut gb_engine::Engine<NemoChonkBackend<'_>>, waves: &[&Vec<gb_e
 #[test]
 fn graphed_steps_serve_what_eager_steps_serve() {
     if !gb_cuda::rt::device_available() {
-        eprintln!("SKIP: no CUDA device");
+        eprintln!("no CUDA device: skipping");
         return;
     }
     let (cfg, w) = small();
@@ -768,18 +842,111 @@ fn graphed_steps_serve_what_eager_steps_serve() {
     }
 }
 
+/// Graphs the runtime refuses to record cost no request: with every capture refused, and with only some, the plain and the
+/// drafted streams get the eager backend's tokens, nothing is recorded as an error, and the counters name the refusals.
+#[test]
+fn refused_graphs_cost_no_request() {
+    if !gb_cuda::rt::device_available() {
+        eprintln!("no CUDA device: skipping");
+        return;
+    }
+    let (cfg, w) = small();
+    let mut r = Rng(0x6e6d_6811);
+    let mw = mtp_weights(&mut r, &cfg);
+    // replies of three lengths, so that streams without a drafter too have calls of more than one shape
+    let reqs: Vec<gb_engine::Request> = [(40usize, 30), (9, 20), (300, 10)]
+        .iter()
+        .map(|&(n, max_new)| gb_engine::Request {
+            prompt: ids(&mut r, n),
+            sampling: gb_sampling::Sampling { temperature: 0.0, top_k: 20, ..Default::default() },
+            max_new,
+            stop: vec![],
+            draft: true,
+            images: vec![],
+            cache: true,
+        })
+        .collect();
+    for mtp in [None, Some(&mw)] {
+        let mut eager = engine_with(&cfg, &w, mtp, mtp.is_some(), false, false, Known::default());
+        let want = run_waves(&mut eager, &[&reqs]).0;
+        for (refused, every) in [(Fault::EveryCapture, true), (Fault::Capture, false)] {
+            let mut graphed = engine_with(&cfg, &w, mtp, mtp.is_some(), false, true, Known::default());
+            fault::set(refused);
+            let what = format!("drafter {}, {refused:?}", mtp.is_some());
+            assert_eq!(run_waves(&mut graphed, &[&reqs, &reqs]).0, [&want[..], &want[..]].concat(), "{what}");
+            assert_eq!(graphed.backend.recorded, Vec::<String>::new(), "{what}");
+            let gb_engine::GraphTelemetry::Counted(c) = graphed.backend.graph_counters() else { panic!("{what}: no counters") };
+            assert!(c.eager_windows > 0, "{what}: {c:?}");
+            if every {
+                assert_eq!((c.captures, c.replays, c.draft_captures, c.draft_replays), (0, 0, 0, 0), "{what}: {c:?}");
+                // one refusal a shape: a refused shape is not tried again
+                assert!(c.capture_failures > 1 && c.eager_windows + c.draft_eager > 2 * c.capture_failures, "{what}: {c:?}");
+                assert!(mtp.is_none() || graphed.backend.fused_stats().served > 0, "{what}: no fused step was served");
+            } else {
+                assert!(c.capture_failures == 1 && c.replays > 0, "{what}: {c:?}");
+            }
+        }
+    }
+    fault::clear();
+}
+
+/// What leaves the forward unable to go on ends the backend with a fatal error, whatever kind of error it was: the engine would
+/// otherwise fail one request after another on it. A window whose commit is refused, and a step that stopped half way without a
+/// graph.
+#[test]
+fn a_forward_that_can_not_go_on_ends_the_backend() {
+    if !gb_cuda::rt::device_available() {
+        eprintln!("no CUDA device: skipping");
+        return;
+    }
+    let (cfg, w) = small();
+    let mut r = Rng(0x6e6d_6812);
+    let (prompt, win) = (ids(&mut r, 20), ids(&mut r, 4));
+    let start = || {
+        let mut b = backend(&cfg, &w).with_graphs().unwrap();
+        b.prefill(0, 0, &prompt, COUNT);
+        assert!(b.take_error().is_none());
+        b
+    };
+    let row = |tokens: Vec<u32>, at: usize| [RowRequest { slot: 0, tokens, first_position: at as u64 }];
+
+    let mut b = start();
+    b.step(&row(win.clone(), prompt.len()), COUNT);
+    fault::set(Fault::Argument);
+    b.commit_many(&[(0, 2)]);
+    assert!(b.take_error().is_some_and(|e| e.fatal && e.message.contains("settling the last window")));
+
+    let mut b = start();
+    fault::set(Fault::Capture);
+    b.step(&row(vec![5], prompt.len()), COUNT);
+    assert!(b.take_error().is_none(), "the refused capture ran without its graph");
+    fault::set(Fault::Launch);
+    b.step(&row(vec![6], prompt.len() + 1), COUNT);
+    assert!(b.take_error().is_some_and(|e| e.fatal && e.message.contains("a launch refused by the test")));
+}
+
+/// The pages of `slot`'s positions, in position order: the pool's, or the identity table's row.
+fn page_ids(f: &Forward, slot: usize) -> Vec<usize> {
+    let row = WINDOW / gb_cuda::nck_dsa::PAGE;
+    match &f.pool {
+        Some(p) => p.kv.blocks_of(slot).iter().map(|&b| b as usize).collect(),
+        None => (slot * row..(slot + 1) * row).collect(),
+    }
+}
+
 /// The committed state of `slot`: every Gated DeltaProduct block's recurrence state and conv history, and every sparse-attention
-/// layer's KV row and indexer key at the positions the slot holds (rows past them are a window's scratch).
+/// layer's KV row and indexer key at the positions the slot holds (rows past them are a window's scratch). The last round's commit must
+/// have run: with fused steps it waits for the next call, and until then the state is the round's before (`Backend::quiesce` runs it).
 fn committed_bytes(b: &NemoChonkBackend, slot: usize) -> Vec<u8> {
-    use gb_cuda::{gdp, nck_dsa};
+    use gb_cuda::nck_dsa;
+    assert!(b.window.is_none() && b.fused.is_none(), "a round's commit is still open: settle it before its state is read");
     b.st.sync().unwrap();
     let f = &b.f;
-    let (sb, cb) = (gdp::S_SLOT_ELEMS * 4, gdp::CONV_SLOT_ELEMS * 2);
+    let (sb, cb) = (f.share.state_elems() * 4, f.share.history_elems() * 2);
     let (kvb, ikb, page) = (nck_dsa::KV_PAGE_BYTES, nck_dsa::IK_PAGE_BYTES, nck_dsa::PAGE);
     let pos = f.pos[slot];
     let pages = pos.div_ceil(page);
-    // the identity table's row: the pages of positions a slot owns in every sparse-attention layer
-    let row = WINDOW.div_ceil(page);
+    let held = page_ids(f, slot);
     let take = |buf: &DevBuf, off: usize, n: usize| {
         let mut v = vec![0u8; n];
         buf.download_range(off, &mut v).unwrap();
@@ -792,8 +959,8 @@ fn committed_bytes(b: &NemoChonkBackend, slot: usize) -> Vec<u8> {
             out.extend(take(c, slot * cb, cb));
         }
         if let Some(d) = &blk.dsa {
-            let kv = take(&d.kv_pages, slot * row * kvb, pages * kvb);
-            let ik = take(&d.ik_pages, slot * row * ikb, pages * ikb);
+            let all = |buf: &DevBuf, n: usize| held[..pages].iter().flat_map(|&p| take(buf, p * n, n)).collect::<Vec<u8>>();
+            let (kv, ik) = (all(&d.kv_pages, kvb), all(&d.ik_pages, ikb));
             for p in 0..pos {
                 let (pg, r) = (p / page, p % page);
                 out.extend(&kv[pg * kvb + r * nck_dsa::KV_ROW..pg * kvb + (r + 1) * nck_dsa::KV_ROW]);
@@ -910,6 +1077,50 @@ fn fused_script(b: &mut NemoChonkBackend, prompts: &[Vec<u32>; 3]) -> ScriptRun 
     ScriptRun { drafts: all_drafts, rows: all_rows, tokens, state, stats: b.drafter_stats().unwrap() }
 }
 
+/// A request that runs to the last row of its window, drafting, with graphs, alone and beside others: the rounds a full window no longer
+/// fits are drafted by the phase-one path, as deep as fits. No round records an error, steps were fused before the end, and the replies
+/// are those of the eager calls. Slots that own their pages, and the page pool.
+#[test]
+fn a_reply_to_the_last_row_of_its_window_is_drafted_without_an_error() {
+    if !gb_cuda::rt::device_available() {
+        eprintln!("no CUDA device: skipping");
+        return;
+    }
+    let (cfg, w) = small();
+    let mut r = Rng(0x6e6d_7010);
+    let mw = mtp_weights(&mut r, &cfg);
+    let request = |prompt: Vec<u32>, max_new| gb_engine::Request {
+        prompt,
+        sampling: gb_sampling::Sampling { temperature: 0.0, top_k: 20, ..Default::default() },
+        max_new,
+        stop: vec![],
+        draft: true,
+        images: vec![],
+        cache: true,
+    };
+    // every reply ends at the window's end; the replies' lengths differ, so the streams reach it in different rounds
+    let reqs: Vec<_> = [40usize, 61, 83].iter().map(|&n| request(ids(&mut r, WINDOW - n), n)).collect();
+    let run = |pool: bool, graphs: bool, reqs: &[gb_engine::Request]| {
+        let mut b = backend_over(&cfg, &w, Some(&mw), MAX_ROWS, pool);
+        if graphs {
+            b = b.with_graphs().unwrap();
+        }
+        let mut e = engine_from(&cfg, b, true, Known::default());
+        let outs = super::super::churn::serve(&mut e, reqs, |_| ());
+        assert_eq!(e.backend.recorded, Vec::<String>::new(), "pool {pool}, graphs {graphs}");
+        (outs.into_iter().map(|o| (o.tokens, o.finish)).collect::<Vec<_>>(), e.backend.fused_stats())
+    };
+    for reqs in [&reqs[..1], &reqs[..]] {
+        let (want, _) = run(false, false, reqs);
+        assert!(want.iter().zip(reqs).all(|(o, q)| o.0.len() == q.max_new), "every reply runs to its window's end");
+        for pool in [false, true] {
+            let (got, fused) = run(pool, true, reqs);
+            assert_eq!(got, want, "pool {pool}, {} streams", reqs.len());
+            assert!(fused.served > 0 && fused.shape > 0, "fused steps, and rounds too near the end for one: {fused:?}");
+        }
+    }
+}
+
 /// The fused speculative steps serve what the phase-one graphed calls and the eager calls serve: the same drafts and rows round
 /// by round, the same tokens, and the same committed state, through trimmed windows, a round that verifies another set of
 /// streams, another call between drafting and the step, and a release with a commit recorded. The round that verifies only one
@@ -919,7 +1130,7 @@ fn fused_script(b: &mut NemoChonkBackend, prompts: &[Vec<u32>; 3]) -> ScriptRun 
 #[test]
 fn fused_steps_serve_what_phase_one_and_eager_calls_serve() {
     if !gb_cuda::rt::device_available() {
-        eprintln!("SKIP: no CUDA device");
+        eprintln!("no CUDA device: skipping");
         return;
     }
     let (cfg, w) = small();
@@ -927,8 +1138,8 @@ fn fused_steps_serve_what_phase_one_and_eager_calls_serve() {
     let mw = mtp_weights(&mut r, &cfg);
     let prompts = [ids(&mut r, 140), ids(&mut r, 2300), ids(&mut r, 60)];
     let make = |graphs: bool, fused: bool| {
-        let d = Drafter::new(DeviceMtp::new(&cfg, &mw, &w.embed, &w.head, SLOTS, WINDOW).unwrap(), SLOTS, 3);
-        let mut b = NemoChonkBackend::new(Forward::new(&cfg, &w, SLOTS, WINDOW).unwrap(), Some(d), 64).unwrap();
+        // the eager reference keeps its pages in slots; the graphed runs are over the pool when the test is
+        let mut b = backend_over(&cfg, &w, Some(&mw), MAX_ROWS, graphs && pooled());
         if graphs {
             b = b.with_graphs().unwrap();
             b.set_fused_steps(fused).unwrap();
@@ -1001,7 +1212,7 @@ fn drive(
 #[test]
 fn fused_steps_through_the_engine_serve_what_eager_steps_serve() {
     if !gb_cuda::rt::device_available() {
-        eprintln!("SKIP: no CUDA device");
+        eprintln!("no CUDA device: skipping");
         return;
     }
     let (cfg, w) = small();
@@ -1091,7 +1302,7 @@ fn fused_steps_through_the_engine_serve_what_eager_steps_serve() {
 #[test]
 fn prompt_slices_of_up_to_4096_rows_serve_what_128_row_slices_serve() {
     if !gb_cuda::rt::device_available() {
-        eprintln!("SKIP: no CUDA device");
+        eprintln!("no CUDA device: skipping");
         return;
     }
     use super::super::forward::PREFILL_MAX_ROWS;
@@ -1100,13 +1311,7 @@ fn prompt_slices_of_up_to_4096_rows_serve_what_128_row_slices_serve() {
     let mw = mtp_weights(&mut r, &cfg);
     let prompt = ids(&mut r, 3000);
     let cuts = [700, 2100, 2999];
-    let make = |rows: usize| {
-        let d = Drafter::new(DeviceMtp::new(&cfg, &mw, &w.embed, &w.head, SLOTS, WINDOW).unwrap(), SLOTS, 3);
-        NemoChonkBackend::new(Forward::with_call_rows(&cfg, &w, SLOTS, WINDOW, rows).unwrap(), Some(d), 64)
-            .unwrap()
-            .with_prefix_cache(5, 4, 64)
-            .unwrap()
-    };
+    let make = |rows: usize| cached(backend_over(&cfg, &w, Some(&mw), rows, pooled()), 5, 4, 64);
     let serve = |b: &mut NemoChonkBackend| {
         let (cold, caps) = run_cut(b, 0, &prompt, 0, &cuts, 0);
         let first = cold[0].0[0];
@@ -1174,7 +1379,7 @@ fn readout_records_are_the_engines_reduction() {
 #[test]
 fn the_prompt_readout_is_the_forwards_rows() {
     if !gb_cuda::rt::device_available() {
-        eprintln!("SKIP: no CUDA device");
+        eprintln!("no CUDA device: skipping");
         return;
     }
     let (cfg, w) = small();
@@ -1245,7 +1450,7 @@ fn the_prompt_readout_is_the_forwards_rows() {
 fn the_drafters_host_reads_give_each_row_its_own_bits() {
     use super::super::mtp::MtpOps;
     if !gb_cuda::rt::device_available() {
-        eprintln!("SKIP: no CUDA device");
+        eprintln!("no CUDA device: skipping");
         return;
     }
     let (cfg, w) = small();
@@ -1256,19 +1461,19 @@ fn the_drafters_host_reads_give_each_row_its_own_bits() {
     let toks = ids(&mut r, n);
     let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
     let x = d.embed_norm(&toks);
-    assert_eq!(x.len(), n * DIM);
+    assert_eq!(x.len(), n * dim());
     let picks = d.head(&x);
-    let cat: Vec<f32> = x.chunks(DIM).flat_map(|row| row.iter().chain(row.iter()).copied()).collect();
+    let cat: Vec<f32> = x.chunks(dim()).flat_map(|row| row.iter().chain(row.iter()).copied()).collect();
     let lin = d.mtp_linear(&cat);
-    assert_eq!((picks.len(), lin.len()), (n, n * DIM));
+    assert_eq!((picks.len(), lin.len()), (n, n * dim()));
     for i in [0, 1, MAX_ROWS - 1, MAX_ROWS, MAX_ROWS + 5, 2 * MAX_ROWS, n - 1] {
         let one = d.embed_norm(&toks[i..i + 1]);
-        assert_eq!(bits(&one), bits(&x[i * DIM..(i + 1) * DIM]), "row {i}: embed + norm");
+        assert_eq!(bits(&one), bits(&x[i * dim()..(i + 1) * dim()]), "row {i}: embed + norm");
         let p = d.head(&one);
         assert_eq!((p[0].0, p[0].1.to_bits()), (picks[i].0, picks[i].1.to_bits()), "row {i}: head pick and margin");
         assert_eq!(
-            bits(&d.mtp_linear(&cat[i * 2 * DIM..(i + 1) * 2 * DIM])),
-            bits(&lin[i * DIM..(i + 1) * DIM]),
+            bits(&d.mtp_linear(&cat[i * 2 * dim()..(i + 1) * 2 * dim()])),
+            bits(&lin[i * dim()..(i + 1) * dim()]),
             "row {i}: linear"
         );
     }
@@ -1361,7 +1566,7 @@ fn the_resident_bytes_leave_out_the_vision_tower_and_the_unused_mtp_block() {
 #[test]
 fn a_prompt_call_feeds_the_drafter_on_the_device_with_the_host_paths_cache() {
     if !gb_cuda::rt::device_available() {
-        eprintln!("SKIP: no CUDA device");
+        eprintln!("no CUDA device: skipping");
         return;
     }
     let (cfg, w) = small();
@@ -1378,12 +1583,12 @@ fn a_prompt_call_feeds_the_drafter_on_the_device_with_the_host_paths_cache() {
         [(1, 1), (2, 300), (1, 128), (2, 129), (1, 2), (1, 127), (2, 700), (1, 2048), (2, 1)].iter().enumerate()
     {
         let tokens = ids(&mut r, n);
-        let raw: Vec<u16> = (0..n * DIM).map(|_| bf16(r.uniform(-2.0, 2.0))).collect();
+        let raw: Vec<u16> = (0..n * dim()).map(|_| bf16(r.uniform(-2.0, 2.0))).collect();
         let mut hidden = DevBuf::zeroed(raw.len() * 2).unwrap();
         hidden.upload(&raw).unwrap();
         host.push(slot, &tokens, &widen_bf16(&raw));
         host.feed(slot, 2);
-        assert!(dev.feed_call(&st, slot, &tokens, &hidden).unwrap(), "call {k}: fed on the device");
+        assert!(dev.feed_call(&st, slot, &tokens, &hidden, None).unwrap(), "call {k}: fed on the device");
         st.sync().unwrap();
         let what = format!("call {k} ({n} rows, slot {slot})");
         assert_eq!(dev.cursors[slot].done, host.cursors[slot].done, "{what}: cursor");
@@ -1395,15 +1600,15 @@ fn a_prompt_call_feeds_the_drafter_on_the_device_with_the_host_paths_cache() {
     }
     // two rows waiting on the host: the call is left to the host path, untouched
     let (slot, t) = (3, ids(&mut r, 2));
-    dev.push(slot, &t, &vec![0.5; 2 * DIM]);
+    dev.push(slot, &t, &vec![0.5; 2 * dim()]);
     let before = dev.mtp.cache_bytes().unwrap();
-    let hidden = DevBuf::zeroed(4 * DIM * 2).unwrap();
-    assert!(!dev.feed_call(&st, slot, &ids(&mut r, 4), &hidden).unwrap());
+    let hidden = DevBuf::zeroed(4 * dim() * 2).unwrap();
+    assert!(!dev.feed_call(&st, slot, &ids(&mut r, 4), &hidden, None).unwrap());
     assert!(dev.mtp.cache_bytes().unwrap() == before && dev.tokens[slot] == t && dev.cursors[slot].done == 0);
 }
 
 /// The served MTP drafter against the teacher's MTP steps (a measurement, run by hand): `NEMOCHONK_MTP_PACK` (a pack with the
-/// block), `NEMOCHONK_MTP_TEACHER` (the teacher's `mtp-steps-fp8` folder: `hidden.f32` `[tokens][3072]`, `step{1,2,3}/`
+/// block), `NEMOCHONK_MTP_TEACHER` (the teacher's `mtp-steps-fp8` folder: `hidden.f32` `[tokens][dim]`, `step{1,2,3}/`
 /// `logits.f32` `[positions][vocab]` and `meta.json`), `NEMOCHONK_MTP_TABLE` (where the summary JSON goes). The device drafter
 /// is fed the teacher's hidden rows (rounded to BF16, as the trunk hands them over) and the row's tokens, one position a round,
 /// and drafts depth k; its depth-k head logits are compared with the teacher's step k: KL(teacher || drafter) in f64 over the
@@ -1415,7 +1620,7 @@ fn a_prompt_call_feeds_the_drafter_on_the_device_with_the_host_paths_cache() {
 #[ignore]
 fn the_served_drafter_against_the_teachers_steps() {
     let (Some(pack_dir), Some(tdir)) = (std::env::var_os("NEMOCHONK_MTP_PACK"), std::env::var_os("NEMOCHONK_MTP_TEACHER")) else {
-        eprintln!("SKIP: NEMOCHONK_MTP_PACK and NEMOCHONK_MTP_TEACHER");
+        eprintln!("NEMOCHONK_MTP_PACK and NEMOCHONK_MTP_TEACHER are not set: not run");
         return;
     };
     use super::super::config::NemoChonkConfig;
@@ -1485,7 +1690,7 @@ fn the_served_drafter_against_the_teachers_steps() {
             for p in 0..len {
                 tokens[p + 1] = fed[first + p] as u32;
             }
-            let h: Vec<u16> = hidden_all[g0 * DIM..(g0 + len) * DIM].iter().map(|&x| bf16(x)).collect();
+            let h: Vec<u16> = hidden_all[g0 * cfg.geom.dim..(g0 + len) * cfg.geom.dim].iter().map(|&x| bf16(x)).collect();
             let hidden = DevBuf::from_slice(&h).unwrap();
             for p in 0..len {
                 let di = first + p;
@@ -1553,3 +1758,41 @@ fn the_served_drafter_against_the_teachers_steps() {
         std::fs::write(out, serde_json::to_vec_pretty(&serde_json::Value::Object(summary)).unwrap()).unwrap();
     }
 }
+
+use crate::families::nemochonk::forward::tests::also_on_flash;
+also_on_flash! {
+    the_harness_contracts_hold_on_the_synthetic_trunk,
+    the_mtp_drafter_through_the_engine_is_exact_and_fed_in_step,
+    a_restored_stream_drafts_with_the_block_as_a_cold_one,
+    cached_replies_through_the_engine_equal_cold_replies,
+    fused_steps_through_the_engine_serve_what_eager_steps_serve,
+    prompt_slices_of_up_to_4096_rows_serve_what_128_row_slices_serve,
+    a_prompt_call_feeds_the_drafter_on_the_device_with_the_host_paths_cache,
+    a_reply_to_the_last_row_of_its_window_is_drafted_without_an_error,
+}
+
+use crate::families::nemochonk::forward::tests::also_on_bf16_rows;
+also_on_bf16_rows! {
+    the_mtp_drafter_through_the_engine_is_exact_and_fed_in_step,
+    a_restored_stream_drafts_with_the_block_as_a_cold_one,
+    a_prompt_call_feeds_the_drafter_on_the_device_with_the_host_paths_cache,
+}
+
+use crate::families::nemochonk::forward::tests::also_in_the_pool;
+also_in_the_pool! {
+    the_harness_contracts_hold_on_the_synthetic_trunk,
+    the_mtp_drafter_follows_windows_that_keep_any_number_of_rows,
+    a_prefix_cache_hit_continues_as_the_cold_prompt,
+    a_restored_stream_drafts_with_the_block_as_a_cold_one,
+    cached_replies_through_the_engine_equal_cold_replies,
+    graphed_steps_serve_what_eager_steps_serve,
+    fused_steps_serve_what_phase_one_and_eager_calls_serve,
+    fused_steps_through_the_engine_serve_what_eager_steps_serve,
+    prompt_slices_of_up_to_4096_rows_serve_what_128_row_slices_serve,
+}
+
+#[path = "pool.rs"]
+mod pool;
+
+#[path = "images.rs"]
+mod images;

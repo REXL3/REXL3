@@ -580,8 +580,9 @@ pub trait Backend {
     }
     /// `Some` when this backend's prefix cache keeps its entries in the KV pool's idle pages (a pool-page cache: its budget has no pages of
     /// its own, `page_blocks == 0`) instead of a region of its own: the pool's physical state now. The engine then keeps the pages every
-    /// live sequence may still claim free by evicting entries before a prefill begins (`Engine::pool_room`). `None` (every backend's default,
-    /// and every cache with a region of its own): the region's limit alone keeps entries out of the sequences' way.
+    /// live sequence is about to write free, by evicting entries before a prompt begins and before a decode round (`Engine::pool_room`).
+    /// `None` (every backend's default, and every cache with a region of its own): the region's limit alone keeps entries out of the
+    /// sequences' way.
     fn prefix_pool_room(&self) -> Option<PoolRoom> {
         None
     }
@@ -1769,6 +1770,9 @@ impl<B: Backend> Engine<B> {
         }
         self.backend.release(slot);
         self.admission.release(slot);
+        if let Some(claim) = self.prefix.as_mut().and_then(|st| st.claims.get_mut(slot)) {
+            *claim = 0;
+        }
     }
 
     /// Give a sequence's slot and memory back and record why it failed (the others go on).
@@ -1786,11 +1790,11 @@ impl<B: Backend> Engine<B> {
         let total = p.req.prompt.len();
         if self.prefix.is_none() || !p.req.cache || p.req.images.iter().any(|im| im.key == 0) {
             // an uncached prompt still needs its pages: a pool-page cache's idle entries make room for it
-            self.pool_room(None, 0);
+            self.pool_claim([(p.slot, total)]);
             return Ok(());
         }
         let Some(path) = self.backend.prefix_path(total) else {
-            self.pool_room(None, 0);
+            self.pool_claim([(p.slot, total)]);
             return Ok(());
         };
         // the key stream: the prompt's tokens, with each image's placeholders replaced by tokens that name the image's content
@@ -1804,8 +1808,8 @@ impl<B: Backend> Engine<B> {
         let mut hit_len = 0usize;
         if let Some(hit) = hit {
             // a pool-page cache: room for the restore's copy of the partial last page, the other live sequences' room kept, the hit itself
-            // pinned (the lookup pins it), and nothing owed for this slot yet: its room is made below, AFTER the hit's pages are its own
-            self.pool_room(Some(p.slot), 1);
+            // pinned (the lookup pins it), and nothing claimed for this slot yet: it claims below, AFTER the hit's pages are its own
+            self.pool_room(1);
             let restored = self.backend.prefix_restore(p.slot, &hit.handle, hit.len);
             let fault = self.backend_fault()?; // a fatal error stops the engine; a recoverable one spoils only this restore
             let st = self.prefix.as_mut().unwrap();
@@ -1834,9 +1838,9 @@ impl<B: Backend> Engine<B> {
                 }
             }
         }
-        // a pool-page cache: the pages this sequence may still claim (its admitted tokens less the pages it holds, the hit's shared pages
-        // credited), and every other live sequence's, are free before its first slice runs
-        self.pool_room(None, 0);
+        // a pool-page cache: the pages this prompt will write (the hit's shared pages credited), and what every other begun sequence has
+        // claimed, are free before its first slice runs
+        self.pool_claim([(p.slot, total)]);
         let st = self.prefix.as_mut().unwrap();
         let ghost = st.ghost.observe(path, &prompt);
         // a cut never falls inside an image: it moves to the image's first placeholder (a prefix that ends before it), or goes; that happens BEFORE the
@@ -1875,20 +1879,11 @@ impl<B: Backend> Engine<B> {
             }
         }
         if !cuts.is_empty() {
-            // a snapshot needs a free slot: evict the least recently used entries until there is one per cut
-            let free = self.backend.prefix_free_snapshots();
-            for v in st.index.evict_for_snapshots(cuts.len(), free) {
-                self.backend.prefix_release(v);
-            }
+            self.capture_room(&cuts);
+            let st = self.prefix.as_mut().unwrap();
             if let Some(free_pages) = self.backend.prefix_free_pages().reported() {
-                // and room for every planned capture's pages (nested cuts share their pages, so the largest cut is what they need):
-                // evict the least recently used entries nothing pins until the pages fit. A cut the room could not be made for (only
-                // pinned entries were left) is skipped on its own, counted like one past the reach; the shorter cuts that fit stay.
-                let need_pages = cuts.iter().copied().max().unwrap_or(0).div_ceil(gb_sched::prefix::BLOCK_TOKENS);
-                for v in st.index.evict_for_pages(need_pages, free_pages) {
-                    self.backend.prefix_release(v);
-                }
-                let free_pages = self.backend.prefix_free_pages().reported().unwrap_or(0);
+                // a cut the room could not be made for (only pinned entries were left) is skipped on its own, counted like one past the
+                // reach; the shorter cuts that fit stay
                 let planned = cuts.len();
                 cuts.retain(|&c| c.div_ceil(gb_sched::prefix::BLOCK_TOKENS) <= free_pages);
                 st.index.stats.no_room += (planned - cuts.len()) as u64;
@@ -1896,12 +1891,15 @@ impl<B: Backend> Engine<B> {
             // take fewer cuts (the latest ones) when the free slots are fewer than the plan
             let free = self.backend.prefix_free_snapshots();
             if free < cuts.len() {
+                st.index.stats.no_room += (cuts.len() - free) as u64;
                 cuts.drain(..cuts.len() - free);
             }
         }
+        let planned = cuts.len();
         // progressive cuts (`PrefixConfig::checkpoint_every`): every multiple of the period between the resume point and the end cut, outside
         // images and not stored yet. Only into snapshot slots that are free now (a checkpoint is insurance, it never evicts an entry), and only
         // with two to spare beyond the planned cuts (the next checkpoint is taken before the one it replaces is released)
+        let st = self.prefix.as_ref().unwrap();
         let every = st.cfg.checkpoint_every;
         let mut rolling = Vec::new();
         if every > 0 && total.saturating_sub(hit_len) > every {
@@ -1926,38 +1924,56 @@ impl<B: Backend> Engine<B> {
             cuts.dedup();
         }
         if !cuts.is_empty() {
-            p.cache = Some(PrefillCache { path, prompt, cuts, pending: Vec::new(), rolling });
+            p.cache = Some(PrefillCache { path, prompt, cuts, planned, pending: Vec::new(), rolling });
         }
         Ok(())
     }
 
-    /// Give back snapshots that will not enter the index: the prompt did not complete (the sequence failed or was cancelled), or a slice failed.
-    /// The room step of a pool-page cache (`Backend::prefix_pool_room`; a no-op for every other cache and without one). Every live slot is owed
-    /// the pages its admitted tokens (plus the backend's write-ahead) need beyond the pages its table holds now, shared ones included: what it
-    /// holds by reference from an entry is credited, never evicted to be allocated again. `skip`: a slot owed nothing yet (it is about to
-    /// adopt a hit's pages); `extra`: pages wanted on top (the restore's copy of the partial last page). While the free pages fall short,
-    /// the least recently used UNPINNED entry is evicted and the backend asked again (an eviction frees only the pages no other holder
-    /// references). Whatever is left short is the backend's backstop (`OutOfPages`), named here first.
-    ///
-    /// The invariant it keeps from one prefill's start to the next: free >= the pages every live slot may still claim. A slot's growth
-    /// takes from both sides alike, a release only frees, an entry adds references to pages its slot holds, never pages.
-    fn pool_room(&mut self, skip: Option<usize>, extra: usize) {
-        if self.prefix.is_none() {
-            return;
+    /// A pool-page cache (`Backend::prefix_pool_room`): the sequences `known` (slot, tokens known so far) are about to write, so each claims
+    /// the pages of those tokens and of one round after them, and idle entries give way ([`Engine::pool_room`]). A no-op for every other
+    /// cache and without one. Called when a prompt begins (its whole length: all of it will be written) and before every decode round.
+    fn pool_claim(&mut self, known: impl IntoIterator<Item = (usize, usize)>) {
+        let round = self.cfg.max_rows;
+        let Some(st) = self.prefix.as_mut() else { return };
+        for (slot, tokens) in known {
+            if st.claims.len() <= slot {
+                st.claims.resize(slot + 1, 0);
+            }
+            st.claims[slot] = tokens + round;
         }
+        self.pool_room(0);
+    }
+
+    /// The room step of a pool-page cache. Every slot is owed the pages its claim (plus the backend's write-ahead) needs beyond the pages
+    /// its table holds now, shared ones included: what it holds by reference from an entry is credited, never evicted to be allocated
+    /// again. A claim is what the slot is CERTAIN to write next ([`Engine::pool_claim`]), never what its request may generate: a request
+    /// with a huge length limit that stops early costs no other conversation its entry. An admitted prompt that has not begun claims
+    /// nothing, so it cannot evict the entry it is about to resume from. `extra`: pages wanted on top (the restore's copy of the partial
+    /// last page). While the free pages fall short, the least recently used UNPINNED entry is evicted and the backend asked again (an
+    /// eviction frees only the pages no other holder references).
+    ///
+    /// Why a later claim always finds its pages: admission keeps the sum of the live requests' whole reservations within the pool
+    /// (`Admission::with_kv_tokens`; the planner adds each slot's rounding page and write-ahead), a claim never exceeds its slot's
+    /// reservation, and every page no slot holds is free or an entry's. An entry is pinned only from its lookup to its restore, inside one
+    /// call. So with every entry evicted the free pages cover every claim, whatever the order of the claims.
+    fn pool_room(&mut self, extra: usize) {
+        let Some(st) = self.prefix.as_ref() else { return };
         let Some(mut room) = self.backend.prefix_pool_room() else { return };
         let per = room.page_tokens.max(1);
+        let claims: Vec<(usize, usize)> = self
+            .admission
+            .reserved()
+            .filter_map(|(slot, reserved)| {
+                let claim = st.claims.get(slot).copied().filter(|&c| c > 0)?;
+                Some((slot, claim.min(reserved as usize).saturating_add(room.write_ahead_tokens).div_ceil(per)))
+            })
+            .collect();
         loop {
-            let owed: usize = self
-                .admission
-                .reserved()
-                .filter(|&(slot, _)| Some(slot) != skip)
-                .map(|(slot, tokens)| {
-                    let need = (tokens as usize).saturating_add(room.write_ahead_tokens).div_ceil(per);
-                    need.saturating_sub(room.slot_pages.get(slot).copied().unwrap_or(0))
-                })
-                .sum::<usize>()
-                + extra;
+            let owed = extra
+                + claims
+                    .iter()
+                    .map(|&(slot, pages)| pages.saturating_sub(room.slot_pages.get(slot).copied().unwrap_or(0)))
+                    .sum::<usize>();
             if room.free_pages >= owed {
                 return;
             }
@@ -1976,6 +1992,7 @@ impl<B: Backend> Engine<B> {
         }
     }
 
+    /// Give back snapshots that will not enter the index: the prompt did not complete (the sequence failed or was cancelled), or a slice failed.
     fn prefix_discard(&mut self, cache: Option<PrefillCache>, extra: Vec<Captured>) {
         let mut n = 0u64;
         for cap in cache.into_iter().flat_map(|c| c.pending).chain(extra) {
@@ -1987,11 +2004,32 @@ impl<B: Backend> Engine<B> {
         }
     }
 
+    /// Room for the snapshots of `cuts`, one prompt's: a free snapshot slot for each, and the pages of the largest (nested cuts share theirs).
+    /// The least recently used entries that nothing pins give way until there is. A snapshot takes its room only when the slice it falls in
+    /// runs, so this is called when a prompt is planned and again before each slice of a prompt that still has cuts: prompts read at the same
+    /// time all find the same room free when they are planned, and the first to take it leaves the others none. Pages this prompt's earlier
+    /// snapshots hold are not credited, because a family may copy a snapshot's pages instead of sharing them.
+    fn capture_room(&mut self, cuts: &[usize]) {
+        let Some(st) = self.prefix.as_mut().filter(|_| !cuts.is_empty()) else { return };
+        for v in st.index.evict_for_snapshots(cuts.len(), self.backend.prefix_free_snapshots()) {
+            self.backend.prefix_release(v);
+        }
+        if let Some(free) = self.backend.prefix_free_pages().reported() {
+            let need = cuts.iter().copied().max().unwrap_or(0).div_ceil(gb_sched::prefix::BLOCK_TOKENS);
+            for v in st.index.evict_for_pages(need, free) {
+                self.backend.prefix_release(v);
+            }
+        }
+    }
+
     /// The prompt is complete and its first token was sampled: the snapshots it took become entries.
     fn prefix_commit(&mut self, cache: PrefillCache) {
         let mut release = Vec::new();
         match self.prefix.as_mut() {
             Some(st) => {
+                // a planned cut the backend took no snapshot of: the prompt does not mind, the next turn does, so it is counted
+                let taken = cache.pending.iter().filter(|x| !cache.rolling.contains(&x.len)).count();
+                st.index.stats.no_room += cache.planned.saturating_sub(taken) as u64;
                 for cap in cache.pending {
                     release.extend(st.index.insert(cache.path, cache.prompt.clone(), cap).into_release());
                 }
@@ -2035,6 +2073,11 @@ impl<B: Backend> Engine<B> {
     /// taken inside the chunk of ONE prompt: the only call that can). A recoverable backend error fails this prompt only (`SliceResult::Failed`);
     /// a fatal one is the `Err`, with `p` untouched for the caller to put back.
     fn slice_alone(&mut self, p: &Prefilling) -> Result<SliceResult, StepError> {
+        if let Some(c) = &p.cache {
+            // a checkpoint only ever takes a slot that is free (`plan_prefix`); a planned cut gets one made
+            let left: Vec<usize> = c.cuts.iter().copied().filter(|&x| x > p.done && !c.rolling.contains(&x)).collect();
+            self.capture_room(&left);
+        }
         if p.full_row {
             let cuts = p.cache.as_ref().map_or(&[][..], |c| c.cuts.as_slice());
             return match self.backend.score_slice(p.slot, &p.req.prompt, p.done, cuts) {
@@ -2652,6 +2695,9 @@ impl<B: Backend> Engine<B> {
         if self.active.is_empty() {
             return Ok(false);
         }
+        // before the draft, which may write the round's rows ahead of the window that verifies them
+        let known: Vec<(usize, usize)> = self.active.iter().map(|s| (s.slot, s.tokens.len())).collect();
+        self.pool_claim(known);
         if self.verifies_trees() {
             return self.decode_round_trees();
         }

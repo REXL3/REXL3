@@ -28,12 +28,23 @@ folder. The
 | DeepSeek-V4.1-Flash-1214-Defused (single node) | `runtimes/deepseek-v4.1/deepseek-v4.1-flash-1214-defused/` | [deepseek-v4.1-flash-1214-defused.md](deepseek-v4.1-flash-1214-defused.md) |
 | DeepSeek-V4.1-Flash-1214 (two nodes) | `runtimes/deepseek-v4.1/deepseek-v4.1-flash-1214-tp2/` | [deepseek-v4.1-flash-1214-tp2.md](deepseek-v4.1-flash-1214-tp2.md) |
 
+New models in the build of `main` that [`updates/main.json`](../../updates/main.json) names, not yet in a release:
+
+| Model | Sheet |
+| --- | --- |
+| NemoChonk-Nano-95B-A7B-Preview | [nemochonk-nano-95b-a7b.md](nemochonk-nano-95b-a7b.md) |
+| NemoChonk-Flash-422B-A24B-Preview (two nodes) | [nemochonk-flash-422b-a24b.md](nemochonk-flash-422b-a24b.md) |
+| LFM3-1.7B | [lfm3-1.7b.md](lfm3-1.7b.md) |
+| LFM3-VL-2B | [lfm3-vl-2b.md](lfm3-vl-2b.md) |
+
 ## Rules for a sheet
 
 1. **A sheet describes a sealed version, never a plan.** It is added in the `model/<model>` pull request
    that brings that version in (`tools/check_model_branch.py` requires `docs/packs/<model>.md`), from the
    sealed files in that pull request. Do not describe a model that has no
-   `runtimes/<family>/<model>/v<N>/` tree.
+   `runtimes/<family>/<model>/v<N>/` tree. One exception: a new model in a build of `main`
+   (CONTRIBUTING section 11.3) gets a short sheet from the files inside its bundle, which names that build
+   and says the model is in no release. The sheet is completed when a release seals the model.
 2. **Every fact has a source.** Copy values from the release itself, not from memory: the sealed
    `profile.json` (window, slots, port, flags, capabilities, readiness timeout), `model.lock.json` (model
    repository, revision, file count, size, licence), the sealed `approval.json` (source commit, bundle

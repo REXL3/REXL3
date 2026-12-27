@@ -81,6 +81,21 @@ Notes on this table:
 - A pack sheet names the version it describes. Where that is an earlier version than this table's, the
   release notes hold the current version's figures.
 
+## New models in the build of `main`
+
+These four are in no release yet. They come with the build that [`updates/main.json`](updates/main.json) names, and
+`rexl3-update.sh install main` installs them with every other model. They passed the full gate and the quality suite on
+that build.
+
+| Model | Version | Architecture | Runtime id | Profiles: context, nodes, port | Vision | Pack sheet |
+| --- | --- | --- | --- | --- | --- | --- |
+| NemoChonk-Nano-95B-A7B-Preview | v1 | `nemochonk` | `nemochonk-nano-95b-a7b-sage-rexl3-5.06` | `nemochonk-nano-single-262k`: 262,144 tokens, one node, port 8975 | on | [nemochonk-nano-95b-a7b](docs/packs/nemochonk-nano-95b-a7b.md) |
+| NemoChonk-Flash-422B-A24B-Preview, two nodes | v1 | `nemochonk` | `nemochonk-flash-422b-a24b-tp2-sage-rexl3-2.72` | `nemochonk-flash-tp2-262k` (default, 4 slots, images) and `nemochonk-flash-tp2-1m` (1,048,576 tokens, 2 slots, text only): two nodes, port 8976 | on | [nemochonk-flash-422b-a24b](docs/packs/nemochonk-flash-422b-a24b.md) |
+| LFM3-1.7B | v1 | `lfm3` | `lfm3-1.7b-sage-rexl3-8.00` | `lfm3-1.7b-single-262k`: 262,144 tokens, one node, port 8966 | off | [lfm3-1.7b](docs/packs/lfm3-1.7b.md) |
+| LFM3-VL-2B | v1 | `lfm3` | `lfm3-vl-2b-sage-rexl3-8.00` | `lfm3-vl-2b-single-128k`: 128,000 tokens, one node, port 8967 | on | [lfm3-vl-2b](docs/packs/lfm3-vl-2b.md) |
+
+Their weights have licences with limits on commercial use. Each pack sheet names its licence.
+
 ## First release (v0.1.0) models
 
 | Model | Architecture | Runtime id | Profiles: context, nodes, port | Vision |

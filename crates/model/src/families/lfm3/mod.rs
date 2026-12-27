@@ -16,6 +16,7 @@ pub mod config;
 pub mod device;
 pub mod dflash2;
 pub mod engine;
+pub mod head_rows;
 pub mod inventory;
 pub mod memory;
 pub mod model;

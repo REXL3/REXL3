@@ -749,6 +749,45 @@ fn many_rows_equal_one_row_and_host() {
     }
 }
 
+/// Two ranks share a scan: each scores a contiguous part of a call's rows, a view that keeps the call's `n_max`, in the call's own
+/// output. The parts together are the whole call bit for bit, with a tie group across the cut, a slot of fewer than 2,048 keys in the
+/// same call, and even and odd row counts; a part alone is not the call.
+#[test]
+fn a_call_in_two_parts_equals_the_whole() {
+    need_gpu!();
+    let st = Stream::new().unwrap();
+    let mut rng = Rng(23);
+    let max_ctx = 20_480;
+    let mut c = Cache::new(&mut rng, 3, max_ctx);
+    c.set_ln(tie_ln());
+    let (kw, q, w) = tie_kw_by(&mut rng, 20_000, |j| if j % 37 == 0 { 0 } else { (j % 7 != 0) as u8 + 1 });
+    write_keys(&st, &mut c, &kw, 0, 0);
+    write_keys(&st, &mut c, &kw[..1500 * KW_STRIDE], 1, 0);
+    // random keys beside the ties
+    c.fill_random(&st, &mut rng, 2, 9000);
+    for n in [2usize, 32, 33, 127, 128] {
+        let slots: Vec<i32> = (0..n).map(|i| [0, 0, 2, 0, 1][i % 5]).collect();
+        let pos: Vec<i32> = (0..n).map(|i| [19_999, 16_384, 8_999, 2_048, 1_499][i % 5] - (i / 5) as i32).collect();
+        let (qq, ww) = (q.repeat(n), w.repeat(n));
+        let (q8, wq, h8, hw) = queries(&st, &qq, &ww);
+        let whole = run_index(&st, &c, &q8, &wq, &slots, &pos, max_ctx);
+        check_against_host(&c, &whole, &h8, &hw, &slots, &pos, "the whole call");
+        let rows = Rows::from_host(&slots, &pos).unwrap();
+        let mut ws = IndexWorkspace::new(n, max_ctx).unwrap();
+        let (out, count) = (dev(&vec![-7i32; n * TOPK]), dev(&vec![-7i32; n]));
+        let cut = n.div_ceil(2);
+        for part in [0..cut, cut..n] {
+            let of = |b: &DevBuf, row: usize| b.slice(part.start * row, part.len() * row);
+            let (q8, wq) = (of(&q8, IH * ID), of(&wq, IH * 4));
+            let (mut o, mut k) = (of(&out, TOPK * 4), of(&count, 4));
+            index(&st, &q8, &wq, &c.pages, &c.table, &rows.part(part.clone()), &mut ws, &mut o, &mut k).unwrap();
+            st.sync().unwrap();
+            let same = out.to_vec::<i32>().unwrap() == whole.idx && count.to_vec::<i32>().unwrap() == whole.count;
+            assert_eq!(same, part.end == n, "{n} rows after the part {part:?}");
+        }
+    }
+}
+
 /// The level-1 counts a call leaves for row `r` (bits 31..21 of every key it scored), from its workspace.
 fn level1(st: &Stream, c: &Cache, q8: &DevBuf, wq: &DevBuf, slots: &[i32], pos: &[i32], max_context: usize) -> (Sel, Vec<u32>) {
     let rows = Rows::from_host(slots, pos).unwrap();

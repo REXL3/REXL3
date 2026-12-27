@@ -96,11 +96,16 @@ pub type EntryKey = (u32, u64);
 /// An entry hit this many times is a prefix shared by several requests, and is kept ahead of the recency order while it is live.
 const SHARED_HITS: u64 = 2;
 
+/// An entry this close to the end of the prompt it was taken from is that prompt's own end cut (`CutPolicy::tail`, moved at most to a coarser
+/// grid), not a prefix cut where other prompts branch off.
+const END_CUT_WITHIN: usize = BLOCK_TOKENS;
+
 /// How the index chooses what to evict (`docs/LONG_PREFILL_POLICY.md`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Eviction {
-    /// Least recently used first, a prefix hit at least [`SHARED_HITS`] times last while it is live (`lru_victim`). Sizes play no part: an
-    /// entry that holds every page of the cache is the victim of the next insert that needs one page. The default.
+    /// The least recently used first, a prefix hit at least [`SHARED_HITS`] times last while it is live. When a snapshot slot is what is missing, the
+    /// entries a conversation has moved past ([`Past`]) go before all others (`lru_victim`). Sizes play no part: an entry that holds every page of the cache is the victim of the next insert that needs one
+    /// page. The default.
     #[default]
     Lru,
     /// GreedyDual-Size with frequency (Cao and Irani, 1997), deterministic in index operations. Each entry has a credit
@@ -118,6 +123,24 @@ pub enum Eviction {
 /// The most a hit count multiplies an entry's credit by under [`Eviction::SizeAware`].
 pub const FREQ_CAP: u64 = 4;
 
+/// Whether the conversation of an entry has gone on without it: the order in which entries go when a snapshot slot is needed, first to last.
+///
+/// Not when pages are needed: an entry shares all but its last page with the longer one that passed it, so dropping it frees next to nothing,
+/// and every conversation would lose its passed entries before one entry went that gives real room.
+///
+/// A turn resumes from an entry and stores a longer one, so what a conversation needs is its last entry. One more matters: many chat templates
+/// drop a tool loop's thinking from the prompt at the next user message, and that prompt then branches off at the entry of the loop's own
+/// user message, which the loop's first tool step has passed. That entry starts a chain, and outlives the ones between.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Past {
+    /// Passed, and neither the start nor the end of its chain; or left behind by a request that went back to where its chain starts.
+    Middle,
+    /// Passed, and the start of its chain.
+    Start,
+    /// Not passed, or asked for again since.
+    No,
+}
+
 struct Entry {
     path: u32,
     len: usize,
@@ -127,6 +150,11 @@ struct Entry {
     last_use: u64,
     pins: u32,
     hits: u64,
+    past: Past,
+    /// Stored by a request that found nothing, a branch cut, or a prompt that had been continued before: where a conversation's chain starts.
+    starts: bool,
+    /// How many different longer entries were stored by requests that resumed from this one.
+    continued: u32,
     /// The entry's credit under [`Eviction::SizeAware`] (0 and unused under `Lru`).
     credit: f64,
 }
@@ -317,6 +345,7 @@ impl PrefixIndex {
                     e.last_use = self.clock;
                     e.pins += 1;
                     e.hits += 1;
+                    e.past = Past::No; // asked for again
                     let hit = Hit { len, handle: e.handle.clone(), key: (path, h) };
                     if matches!(self.eviction, Eviction::SizeAware { .. }) {
                         let hits = e.hits;
@@ -381,15 +410,16 @@ impl PrefixIndex {
         self.drop_entry(key)
     }
 
-    /// Whom to evict next: the least recently used entry, except that an entry hit at least `SHARED_HITS` times (a prefix several requests share: a system
-    /// prompt, not one conversation's own history) is protected while it is live, and goes last. Live means touched within 8 x `snapshot_slots` index
+    /// Whom to evict next. For a snapshot slot (`for_slot`): an entry its own conversation has passed ([`Past`], set by `pass`) first. Then, and for
+    /// pages at once, the least recently used entry, except that an entry hit at least `SHARED_HITS` times (a prefix several requests share: a system prompt, not one conversation's own
+    /// history) is protected while it is live, and goes last. Live means touched within 8 x `snapshot_slots` index
     /// operations: a shared prefix nobody asks for any more competes by age like the rest, so it does not hold the budget for ever. Pinned entries are never chosen.
     ///
     /// Why not "entries that never hit first": the entry a conversation resumes from next turn is, by construction, one that has not hit yet, while its
     /// superseded parents have; that rule evicts the frontier of every chat before the parents nobody needs again, and a request that misses leaves another
     /// entry that has not hit, so a miss begets a miss. A prefix hit twice is evidence of sharing, the one thing recency does not show
     /// (`conversations_in_flight_resume_from_their_own_last_turn_under_pressure`: the frontier hit 99 of 300 turns with 4 chats on 16 slots under that rule, 297 with this one).
-    fn lru_victim(&self) -> Option<EntryKey> {
+    fn lru_victim(&self, for_slot: bool) -> Option<EntryKey> {
         if matches!(self.eviction, Eviction::SizeAware { .. }) {
             return self.credit_victims().into_iter().next();
         }
@@ -397,7 +427,13 @@ impl PrefixIndex {
         self.entries
             .iter()
             .filter(|(_, e)| e.pins == 0)
-            .min_by_key(|(_, e)| (e.hits >= SHARED_HITS && self.clock.saturating_sub(e.last_use) <= live, e.last_use))
+            .min_by_key(|(_, e)| {
+                (
+                    if for_slot { e.past } else { Past::No },
+                    e.hits >= SHARED_HITS && self.clock.saturating_sub(e.last_use) <= live,
+                    e.last_use,
+                )
+            })
             .map(|(&k, _)| k)
     }
 
@@ -409,10 +445,10 @@ impl PrefixIndex {
         v.into_iter().map(|(_, _, k)| k).collect()
     }
 
-    /// Evict the next victim (see `lru_victim`): the least recently used, shared prefixes last; never a pinned one. Under
-    /// [`Eviction::SizeAware`] the entry of least credit, and the inflation rises to its credit.
-    pub fn evict_lru(&mut self) -> Option<PrefixHandle> {
-        let k = self.lru_victim()?;
+    /// Evict the next victim (see `lru_victim`) for a snapshot slot, or for pages; never a pinned one. Under [`Eviction::SizeAware`] the entry of
+    /// least credit, and the inflation rises to its credit.
+    fn evict(&mut self, for_slot: bool) -> Option<PrefixHandle> {
+        let k = self.lru_victim(for_slot)?;
         if let Some(e) = self.entries.get(&k) {
             if matches!(self.eviction, Eviction::SizeAware { .. }) {
                 self.inflation = self.inflation.max(e.credit);
@@ -428,10 +464,10 @@ impl PrefixIndex {
         self.limits.page_blocks = pages;
     }
 
-    /// One eviction to make room in the KV pool for a live sequence (a pool-page cache): the next victim of [`PrefixIndex::evict_lru`], never a
+    /// One eviction to make room in the KV pool for a live sequence (a pool-page cache): the least recently used, shared prefixes last, never a
     /// pinned entry, counted as an eviction for pages. `None` when every entry left is pinned.
     pub fn evict_for_pool(&mut self) -> Option<PrefixHandle> {
-        let h = self.evict_lru()?;
+        let h = self.evict(false)?;
         self.stats.evicted_for_pages += 1;
         Some(h)
     }
@@ -477,7 +513,7 @@ impl PrefixIndex {
         let mut out = Vec::new();
         let mut free = free_now;
         while free < need {
-            match self.evict_lru() {
+            match self.evict(true) {
                 Some(h) => {
                     self.stats.evicted_for_slots += 1;
                     out.push(h);
@@ -498,7 +534,7 @@ impl PrefixIndex {
         let mut free = free_now;
         while free < need {
             let before = self.pages_held();
-            match self.evict_lru() {
+            match self.evict(false) {
                 Some(h) => {
                     self.stats.evicted_for_pages += 1;
                     out.push(h);
@@ -550,7 +586,7 @@ impl PrefixIndex {
             if !pages_short && self.entries.len() < self.limits.snapshot_slots {
                 break;
             }
-            match self.evict_lru() {
+            match self.evict(!pages_short) {
                 Some(h) => {
                     if pages_short {
                         self.stats.evicted_for_pages += 1;
@@ -567,6 +603,7 @@ impl PrefixIndex {
                 }
             }
         }
+        let starts = self.pass(path, &prompt, len);
         self.clock += 1;
         for &p in &distinct {
             *self.page_refs.entry(p).or_insert(0) += 1;
@@ -574,9 +611,71 @@ impl PrefixIndex {
         *self.lengths.entry((path, len)).or_insert(0) += 1;
         // the credit at the inflation AFTER the evictions this insert made (GreedyDual's `H = L + value / cost`)
         let credit = if matches!(self.eviction, Eviction::SizeAware { .. }) { self.credit_of(len, 0) } else { 0.0 };
-        self.entries.insert(key, Entry { path, len, prompt, handle: cap.handle, last_use: self.clock, pins: 0, hits: 0, credit });
+        self.entries.insert(
+            key,
+            Entry {
+                path,
+                len,
+                prompt,
+                handle: cap.handle,
+                last_use: self.clock,
+                pins: 0,
+                hits: 0,
+                past: Past::No,
+                starts,
+                continued: 0,
+                credit,
+            },
+        );
         self.stats.inserts += 1;
         Insert::Stored { release }
+    }
+
+    /// Marks what a conversation leaves behind when it stores the first `len` tokens of `prompt`, and says whether the new entry starts a chain.
+    ///
+    /// Only the end cut of a prompt continues a conversation, and only from another prompt's end cut: a cut further from its prompt's
+    /// end is one where prompts branch off (a system prompt) and serves them all, so it is never passed. The first time an entry is continued it is passed. The second time, a request has gone
+    /// back to it: what grew from it so far is left behind, and the new entry starts the chain it did. From the third time on it is a prompt
+    /// that several conversations grow from, and nothing is marked. A wrong mark costs a prompt computed again, never a wrong reply, and the
+    /// next hit takes it away.
+    fn pass(&mut self, path: u32, prompt: &[u32], len: usize) -> bool {
+        if prompt.len() - len > END_CUT_WITHIN {
+            return true;
+        }
+        let Some(from) = self.longest_under(path, prompt, len) else { return true };
+        let e = self.entries.get_mut(&from).expect("just found");
+        if e.prompt.len() - e.len > END_CUT_WITHIN {
+            return true;
+        }
+        e.continued += 1;
+        match e.continued {
+            1 => {
+                e.past = if e.starts { Past::Start } else { Past::Middle };
+                false
+            }
+            2 => {
+                e.past = Past::Middle;
+                let (stem, at) = (e.prompt.clone(), e.len);
+                for d in self.entries.values_mut() {
+                    if d.path == path && d.len > at && d.prompt[..at] == stem[..at] {
+                        d.past = Past::Middle;
+                    }
+                }
+                true
+            }
+            _ => true,
+        }
+    }
+
+    /// The longest stored entry that is a prefix of the first `len` tokens of `prompt` and shorter than that.
+    fn longest_under(&self, path: u32, prompt: &[u32], len: usize) -> Option<EntryKey> {
+        let at: Vec<usize> = self.lengths.range((path, 1)..(path, len)).map(|(&(_, l), _)| l).collect();
+        let hs = self.hashes_at(path, prompt, &at);
+        at.iter()
+            .zip(&hs)
+            .rev()
+            .find(|&(&l, &h)| self.entries.get(&(path, h)).is_some_and(|e| e.len == l && e.prompt[..l] == prompt[..l]))
+            .map(|(_, &h)| (path, h))
     }
 
     /// Everything the index believes about itself, checked: the page counts equal the sum over entries, the length table equals the entries,
@@ -800,6 +899,14 @@ pub const MIN_CACHE_REACH_TOKENS: u64 = 4096;
 pub const WANTED_SLOTS_PER_LIVE_SLOT: u64 = 4;
 pub const MIN_WANTED_SLOTS: u64 = 8;
 
+/// A pool-page cache wants a snapshot slot per this many tokens of the pool ([`WindowRule::pool_wanted_slots`]). A conversation needs one,
+/// the state its latest turn saved ([`Past`]), and many conversations are only a few thousand tokens long: with one per 16,384
+/// tokens, 48 of 2K to 7K tokens lost each other's states on 32 slots while most of the pool's pages were idle.
+pub const POOL_TOKENS_PER_SNAPSHOT: u64 = 4_096;
+/// The snapshots wanted for the pool's size take at most one part in this many of the pool's bytes. A conversation needs its snapshots whatever
+/// they cost, so this only holds back a family whose snapshot costs more than the pages it covers.
+pub const POOL_SNAPSHOT_SHARE: u64 = 2;
+
 /// The working set beside the one full-window entry: every live slot may keep an entry of this fraction of the window (`ceil(C / 8)` pages).
 pub const WORKING_SET_WINDOW_FRACTION: u64 = 8;
 
@@ -835,6 +942,14 @@ impl WindowRule {
     /// `N = max(8, 4 x S)`: the snapshot slots the target wants.
     pub fn wanted_slots(&self) -> u64 {
         MIN_WANTED_SLOTS.max(WANTED_SLOTS_PER_LIVE_SLOT.saturating_mul(self.live_slots as u64))
+    }
+    /// The snapshot slots a pool-page cache wants: the rule's own count, or one per [`POOL_TOKENS_PER_SNAPSHOT`] tokens of the pool when the
+    /// pool is large enough for that to be more, those taking at most a [`POOL_SNAPSHOT_SHARE`]th of the pool's bytes. The pool's idle pages
+    /// are the cache, so its size and not only the live slots says how many conversations it can keep; a snapshot short, their pages are
+    /// kept for nobody.
+    pub fn pool_wanted_slots(&self, pool_tokens: u64, pool_bytes: u64, snapshot_bytes: u64) -> u64 {
+        let affordable = pool_bytes / POOL_SNAPSHOT_SHARE / snapshot_bytes.max(1);
+        self.wanted_slots().max((pool_tokens / POOL_TOKENS_PER_SNAPSHOT).min(affordable))
     }
     /// `C + S x ceil(C / 8)`: the full-window entry and a working set of fractional entries, one per live slot.
     pub fn target_pages(&self) -> u64 {
@@ -1218,10 +1333,10 @@ mod tests {
         assert_eq!(ix.pages_held(), 4);
         assert_eq!((ix.page_holders(0), ix.page_holders(3)), (2, 1));
         // evicting the older entry leaves the shared pages held by the other
-        let h = ix.evict_lru().unwrap();
+        let h = ix.evict(true).unwrap();
         assert_eq!(h.snap, 0);
         assert_eq!((ix.pages_held(), ix.page_holders(0)), (4, 1));
-        let h = ix.evict_lru().unwrap();
+        let h = ix.evict(true).unwrap();
         assert_eq!(h.snap, 1);
         assert_eq!(ix.pages_held(), 0);
         ix.check().unwrap();
@@ -1259,8 +1374,8 @@ mod tests {
         assert!(ix.insert(1, arc(&b), cap(100, 1, 1)).stored());
         let h = ix.lookup(1, &a).unwrap(); // pins a
                                            // everything is held and a is pinned: eviction takes b, never a
-        assert_eq!(ix.evict_lru().unwrap().snap, 1);
-        assert!(ix.evict_lru().is_none(), "only a pinned entry is left");
+        assert_eq!(ix.evict(true).unwrap().snap, 1);
+        assert!(ix.evict(true).is_none(), "only a pinned entry is left");
         // an insert that needs room beyond what the unpinned ones give is refused, nothing pinned is touched
         let c = toks(300, 52);
         match ix.insert(1, arc(&c), cap(300, 2, 5)) {
@@ -1269,7 +1384,7 @@ mod tests {
         }
         assert!(ix.contains(1, &a, 100));
         ix.unpin(h.key);
-        assert_eq!(ix.evict_lru().unwrap().snap, 0);
+        assert_eq!(ix.evict(true).unwrap().snap, 0);
     }
 
     #[test]
@@ -1342,7 +1457,7 @@ mod tests {
                     }
                 }
                 _ => {
-                    if let Some(h) = ix.evict_lru() {
+                    if let Some(h) = ix.evict(true) {
                         assert!(live.remove(&h.snap).is_some());
                     }
                 }
@@ -1390,9 +1505,9 @@ mod tests {
             ix.unpin(h.key);
         }
         // b was hit once, which proves nothing about the future: it is older than c and goes first (never-hit-first would take c); a goes last
-        assert_eq!(ix.evict_lru().unwrap().snap, 1);
-        assert_eq!(ix.evict_lru().unwrap().snap, 2);
-        assert_eq!(ix.evict_lru().unwrap().snap, 0, "only then the shared one");
+        assert_eq!(ix.evict(true).unwrap().snap, 1);
+        assert_eq!(ix.evict(true).unwrap().snap, 2);
+        assert_eq!(ix.evict(true).unwrap().snap, 0, "only then the shared one");
     }
 
     fn lcg(s: &mut u64) -> u64 {
@@ -1462,6 +1577,177 @@ mod tests {
         let (total, resumed) = conversations_through_the_index(16, 8);
         eprintln!("8 chats on 16 slots: {resumed} of {total}");
         assert!(resumed * 100 >= total * 75, "8 chats on 16 slots: {resumed} of {total}");
+    }
+
+    #[test]
+    fn a_conversation_needs_one_slot_not_two_when_slots_run_out() {
+        // every turn stores its own entry; before the passed ones went first, 12 chats on 16 slots lost their newest entries to old turns
+        for (slots, chats) in [(16, 12), (32, 24)] {
+            let (total, resumed) = conversations_through_the_index(slots, chats);
+            eprintln!("{chats} chats on {slots} slots: {resumed} of {total}");
+            assert!(resumed * 100 >= total * 90, "{chats} chats on {slots} slots: {resumed} of {total}");
+        }
+    }
+
+    /// Resume `p` and store its end cut, ten tokens before its end; returns how much was resumed.
+    fn turn(ix: &mut PrefixIndex, p: &[u32], n: u32) -> usize {
+        let hit = ix.lookup(1, p);
+        if let Some(h) = &hit {
+            ix.unpin(h.key);
+        }
+        assert!(ix.insert(1, arc(p), cap(p.len() - 10, n, 1000 * n)).stored());
+        hit.map_or(0, |h| h.len)
+    }
+
+    fn past(ix: &PrefixIndex, p: &[u32]) -> Past {
+        ix.entries[&ix.key_of(1, p, p.len() - 10)].past
+    }
+
+    #[test]
+    fn a_chain_keeps_its_end_and_then_its_start() {
+        let mut ix = PrefixIndex::new(NS, Limits { snapshot_slots: 16, page_blocks: 1000 });
+        // a user turn and three tool steps, each prompt the one before it and some more
+        let steps: Vec<Vec<u32>> = (0..4).map(|i| toks(400 + 300 * i, 1)).collect();
+        for (i, p) in steps.iter().enumerate() {
+            assert_eq!(turn(&mut ix, p, i as u32), if i == 0 { 0 } else { steps[i - 1].len() - 10 });
+        }
+        let of = |ix: &PrefixIndex| steps.iter().map(|p| past(ix, p)).collect::<Vec<_>>();
+        assert_eq!(of(&ix), [Past::Start, Past::Middle, Past::Middle, Past::No]);
+        assert_eq!(ix.lru_victim(true), Some(ix.key_of(1, &steps[1], 690)), "for a slot, the oldest of the middle goes first");
+        assert_eq!(ix.lru_victim(false), Some(ix.key_of(1, &steps[0], 390)), "for pages, the oldest");
+        // the next user message drops the loop's thinking: the prompt goes back to the user turn, and the loop is left behind
+        let next = [&steps[0][..390], &toks(500, 6)[..]].concat();
+        assert_eq!(turn(&mut ix, &next, 10), 390);
+        assert_eq!(of(&ix), [Past::Middle; 4]);
+        assert_eq!(past(&ix, &next), Past::No);
+        // which starts the chain now: the next loop's first step leaves it as the start
+        let step = [&next[..], &toks(300, 7)[..]].concat();
+        assert_eq!(turn(&mut ix, &step, 11), next.len() - 10);
+        assert_eq!((past(&ix, &next), past(&ix, &step)), (Past::Start, Past::No));
+        ix.check().unwrap();
+    }
+
+    #[test]
+    fn pages_run_short_and_the_oldest_conversation_goes_before_what_a_live_one_has_passed() {
+        // slots to spare, pages for about two conversations: what the live one has passed shares its pages with its newest entry and frees one each
+        for by_insert in [true, false] {
+            let mut ix = PrefixIndex::new(NS, Limits { snapshot_slots: 64, page_blocks: 24 });
+            let idle = toks(10 * BLOCK_TOKENS, 1);
+            turn(&mut ix, &idle, 0);
+            let live: Vec<Vec<u32>> = (0..4).map(|i| toks((7 + i) * BLOCK_TOKENS, 2)).collect();
+            for (i, p) in live.iter().enumerate() {
+                let shared = if i == 0 { 0 } else { (live[i - 1].len() - 10).div_ceil(BLOCK_TOKENS) as u32 - 1 };
+                let mut c = cap(p.len() - 10, 1 + i as u32, 1000 * (1 + i as u32));
+                for (at, page) in c.handle.pages.iter_mut().enumerate().take(shared as usize) {
+                    *page = 1000 + at as u32;
+                }
+                assert!(ix.insert(1, arc(p), c).stored());
+            }
+            assert_eq!(past(&ix, &live[1]), Past::Middle);
+            let evicted = if by_insert {
+                let Insert::Stored { release } =
+                    ix.insert(1, arc(&toks(10 * BLOCK_TOKENS, 3)), cap(10 * BLOCK_TOKENS - 10, 9, 9000))
+                else {
+                    panic!("there is room")
+                };
+                release
+            } else {
+                ix.evict_for_pages(5, 0)
+            };
+            assert_eq!(evicted.iter().map(|h| h.snap).collect::<Vec<_>>(), [0], "the idle conversation gave all the room");
+            assert_eq!((ix.stats.evicted_for_pages, ix.stats.evicted_for_slots), (1, 0));
+            ix.check().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_prompt_that_several_conversations_grow_from_is_not_passed_by_each() {
+        let mut ix = PrefixIndex::new(NS, Limits { snapshot_slots: 16, page_blocks: 1000 });
+        let stem = toks(400, 1);
+        turn(&mut ix, &stem, 0);
+        let branch: Vec<Vec<u32>> = (0..4).map(|i| [&stem[..390], &toks(300, 20 + i)[..]].concat()).collect();
+        for (i, p) in branch.iter().enumerate() {
+            assert_eq!(turn(&mut ix, p, 1 + i as u32), 390);
+        }
+        // the second branch looks like a conversation that went back, so the first is left behind; the third and the fourth mark nothing
+        assert_eq!(branch.iter().map(|p| past(&ix, p)).collect::<Vec<_>>(), [Past::Middle, Past::No, Past::No, Past::No]);
+        // and the next turn of the first takes its mark away
+        let more = [&branch[0][..], &toks(300, 30)[..]].concat();
+        assert_eq!(turn(&mut ix, &more, 9), branch[0].len() - 10);
+        assert_eq!(past(&ix, &more), Past::No);
+    }
+
+    #[test]
+    fn a_cut_where_prompts_branch_off_is_never_passed() {
+        let mut ix = PrefixIndex::new(NS, Limits { snapshot_slots: 16, page_blocks: 1000 });
+        let long = toks(3000, 7);
+        assert!(ix.insert(1, arc(&long), cap(1024, 0, 0)).stored());
+        let of = |ix: &PrefixIndex| ix.entries[&ix.key_of(1, &long, 1024)].past;
+        for i in 0..3 {
+            let p = [&long[..1024], &toks(900, 8 + i)[..]].concat();
+            assert_eq!(turn(&mut ix, &p, 1 + i as u32), 1024);
+            assert_eq!((of(&ix), past(&ix, &p)), (Past::No, Past::No));
+        }
+    }
+
+    /// `agents` at a time, each with ten user turns of six tool steps, one request of a random agent at a time, through the index with `slots`
+    /// snapshot slots; `kept`: the loop's thinking stays in the prompt at the next user message. Returns the requests after an agent's first and those of
+    /// them resumed from the longest prompt of the agent that the request still begins with.
+    fn tool_loops_through_the_index(slots: usize, agents: usize, kept: bool) -> (u64, u64) {
+        let mut ix = PrefixIndex::new(NS, Limits { snapshot_slots: slots, page_blocks: 1_000_000 });
+        let mut free: Vec<u32> = (0..slots as u32).collect();
+        let (mut seed, mut word, mut page, mut total, mut resumed) = (4321u64, 1u64, 0u32, 0u64, 0u64);
+        let mut text = |n: usize| -> Vec<u32> { (0..n).map(|_| (lcg(&mut word) % 50_000) as u32).collect() };
+        // an agent: the prompt of its user turn, the prompt of its step, the length of the last prompt it still begins with, requests done
+        let mut live: Vec<(Vec<u32>, Vec<u32>, usize, usize)> = (0..agents).map(|_| (text(900), vec![], 0, 0)).collect();
+        while !live.is_empty() {
+            let i = lcg(&mut seed) as usize % live.len();
+            let (user, now, stem, done) = &mut live[i];
+            if *done % 7 == 0 {
+                if *done > 0 {
+                    *stem = if kept { now.len() } else { user.len() };
+                    *user = [if kept { &now[..] } else { &user[..] }, &text(400)].concat();
+                }
+                *now = user.clone();
+            } else {
+                *stem = now.len();
+                now.extend(text(500));
+            }
+            let prompt = arc(now);
+            let hit = ix.lookup(7, &prompt);
+            let from = hit.as_ref().map_or(0, |h| h.len);
+            if let Some(h) = &hit {
+                ix.unpin(h.key);
+            }
+            total += (*done > 0) as u64;
+            resumed += (*done > 0 && from == *stem - 10) as u64;
+            if free.is_empty() {
+                free.extend(ix.evict_for_snapshots(1, 0).into_iter().map(|h| h.snap));
+            }
+            page += 1000;
+            let stored = ix.insert(7, prompt.clone(), cap(prompt.len() - 10, free.pop().unwrap(), page));
+            free.extend(stored.into_release().into_iter().map(|h| h.snap));
+            *done += 1;
+            if *done == 70 {
+                live.remove(i);
+            }
+        }
+        ix.check().unwrap();
+        (total, resumed)
+    }
+
+    #[test]
+    fn tool_loops_resume_whether_or_not_the_template_keeps_their_thinking() {
+        for (slots, agents) in [(16, 1), (16, 4), (32, 12), (87, 32)] {
+            for kept in [true, false] {
+                let (total, resumed) = tool_loops_through_the_index(slots, agents, kept);
+                eprintln!("{agents} agents on {slots} slots, thinking kept {kept}: {resumed} of {total}");
+                assert!(
+                    resumed * 100 >= total * 97,
+                    "{agents} agents on {slots} slots, thinking kept {kept}: {resumed} of {total}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1705,6 +1991,25 @@ mod tests {
         // a short window still gets the pages of the minimum reach (4,096 tokens = 16 pages)
         assert_eq!(rule(1000, 1).full_entry_pages(), 16);
         assert_eq!(rule(1_048_576, 1).full_entry_pages(), 4096);
+    }
+
+    /// One snapshot per 4K tokens of the pool where that is more than the slots' count, while they cost at most half of the pool's bytes. The byte sizes are measured ones: KV of a token, a snapshot.
+    #[test]
+    fn a_larger_pool_wants_more_snapshots() {
+        const K: u64 = 1024;
+        const M: u64 = K * K;
+        let wanted = |live_slots, tokens: u64, token_bytes: u64, snap: u64| {
+            WindowRule { window_tokens: 256 * K, live_slots }.pool_wanted_slots(tokens, tokens * token_bytes, snap)
+        };
+        // 64 KiB a token and 187 MiB a snapshot; 30 KiB and 61 MiB; 25 KiB and 153 MiB
+        assert_eq!([wanted(6, 256 * K, 64 * K, 187 * M), wanted(6, 512 * K, 64 * K, 187 * M)], [43, 87]);
+        assert_eq!([wanted(4, 256 * K, 30 * K, 61 * M), wanted(4, 795 * K, 30 * K, 61 * M)], [62, 195]);
+        assert_eq!([wanted(2, 256 * K, 25 * K, 153 * M), wanted(2, 672 * K, 25 * K, 153 * M)], [20, 54]);
+        // 4 KiB a token: snapshots cost more than the pages they cover, and take half of the pool's bytes at most
+        assert_eq!([wanted(1, 256 * K, 4 * K, 153 * M), wanted(1, 1024 * K, 4 * K, 153 * M)], [8, 13]);
+        // a cheap snapshot is held to the tokens, and a pool of no bytes or a snapshot of none asks for nothing more
+        assert_eq!(wanted(1, 1024 * K, 64 * K, M), 256);
+        assert_eq!([wanted(1, 0, 0, 0), wanted(1, 1024 * K, 0, M)], [8, 8]);
     }
 
     #[test]

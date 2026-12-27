@@ -39,7 +39,7 @@ use crate::family::BuildCtx;
 use crate::hostmem;
 use crate::lockstep::{self, BootGate, FollowerConfig, FollowerExit, Rendezvous, TpTimeouts};
 use crate::pack::PackError;
-use crate::plan::{plan_memory_cached_windowed, plan_memory_pool_cached, PlanError};
+use crate::plan::{plan_memory_cached_windowed, MemoryPlan, PlanError};
 use crate::serve::{gib, interactive_prefix_config_from_env, memory_options, ServeOptions, TpOptions};
 use gb_cuda::moe::ExpertOwnership;
 use gb_cuda::nccl::{NcclComm, NcclUniqueId};
@@ -461,6 +461,17 @@ pub struct RankPlan {
     pub priced: super::rank_extras::RankExtras,
 }
 
+impl RankPlan {
+    /// The plan with the `n` snapshot slots its group agreed on ([`group_slots`]: at most this rank's own). The bytes of the others are spare
+    /// again, and the engine's pools say the count the backend is given.
+    pub fn with_group_slots(mut self, n: usize) -> RankPlan {
+        self.spare_bytes += (self.cache.snapshot_slots - n) as u64 * self.cache.snapshot_bytes;
+        self.cache.snapshot_slots = n;
+        self.pools = self.pools.with_snapshot_slots(n);
+        self
+    }
+}
+
 /// Whether a rank (or one node) loads the NextN layer: the same rule as `engine::build_engine`.
 pub fn mtp_wanted(o: &ServeOptions, cfg: &GlmConfig) -> bool {
     // a DFlash2 draft given with `--draft` is the model drafter on every rank's say: rank 0 runs it, and no rank loads the NextN layer
@@ -668,13 +679,12 @@ fn plan_from_splits_with(
     let snapshot_bytes = super::prefix::snapshot_bytes(&cfg, mtp).map_err(ModelError::Config)?;
     // `--prefix-cache pool`: snapshot slots and no pages of their own on every rank (the entries keep the pool's idle pages)
     let plan = if o.prefix_pool {
-        // one slot only, as `engine::plan_for_slots` (the one-slot graph budget prices this mode's graph caches)
-        if o.slots != 1 {
-            Err(PlanError::PoolCacheNeedsOneSlot { slots: o.slots })
-        } else {
-            // `REXL3_GLM_PLAN_PRICE_UNMODELLED=1`: the minimum snapshot slots, none bought from the spare
-            plan_memory_pool_cached(&profile, free, o.floor_bytes, o.slots, kv_cap, vision_reserve, snapshot_bytes, 0, o.max_model_len as u64, !price)
-        }
+        // rank 0's entries also keep the DFlash2 draft's window
+        let drafts = o.tp.as_ref().is_none_or(|t| t.rank == 0) && super::engine::draft_dir_of(o)?.is_some();
+        let draft_window = if drafts { crate::draft::Draft::window_snapshot_bytes() } else { 0 };
+        let (floor, window) = (o.floor_bytes, o.max_model_len as u64);
+        // `REXL3_GLM_PLAN_PRICE_UNMODELLED=1`: the minimum snapshot slots, none bought from the spare
+        rank_pool_plan(&profile, free, floor, o.slots, kv_cap, vision_reserve, snapshot_bytes, draft_window, window, !price)
     } else {
         plan_memory_cached_windowed(
             &profile,
@@ -718,6 +728,29 @@ fn plan_from_splits_with(
         graph_budget,
         priced,
     })
+}
+
+/// A rank's plan of `--prefix-cache pool`. `draft_window`: what each of rank 0's entries keeps besides, the DFlash2 draft's window (0 on every
+/// other rank). The slots are bought at the whole price, and the windows' part of it is then left in the spare: a slot's own bytes are a
+/// fact all ranks share (`GlmFacts::cache_slot_bytes`), and [`build_leader`] takes the windows out of the spare.
+#[allow(clippy::too_many_arguments)]
+pub fn rank_pool_plan(
+    profile: &gb_sched::MemoryProfile,
+    free: u64,
+    floor: u64,
+    slots: usize,
+    kv_cap: u64,
+    vision_reserve: u64,
+    snapshot_bytes: u64,
+    draft_window: u64,
+    window_tokens: u64,
+    buy: bool,
+) -> Result<MemoryPlan, PlanError> {
+    let entry = snapshot_bytes + draft_window;
+    let mut p = super::engine::pool_plan(profile, free, floor, slots, kv_cap, vision_reserve, entry, window_tokens, buy)?;
+    p.cache.snapshot_bytes = snapshot_bytes;
+    p.spare_bytes += p.cache.snapshot_slots as u64 * draft_window;
+    Ok(p)
 }
 
 /// The extras of a rank (`rank_extras`) under the opt-in price (`memory::PRICE_UNMODELLED_ENV`): the RoCE region of this rank's site plan when the transport may come up,
@@ -976,6 +1009,16 @@ pub fn facts_of(cfg: &GlmConfig, ranks: usize, mtp: bool) -> Result<GlmFacts, Mo
         .with_split(split))
 }
 
+/// The snapshot slots of a group's pool-page cache: the fewest any rank can hold (`own`: rank 0's; `links`: the admitted followers). Every
+/// rank builds the count rank 0 forwards, and each buys its own from its own spare, so two nodes with different free memory plan
+/// different counts. `GlmCall::check_facts` has refused a rank that can hold none; a link without its follower's facts is refused here.
+pub fn group_slots(own: usize, links: &[lockstep::Link<GlmCall>]) -> Result<usize, ModelError> {
+    links.iter().try_fold(own, |n, l| match &l.facts {
+        Some(f) => Ok(n.min(f.cache_slots as usize)),
+        None => Err(ModelError::Config(format!("{}: how many snapshot slots this rank can hold is not known", l.peer))),
+    })
+}
+
 /// Rank 0: plans, accepts and gates the followers, makes the communicator, loads its rank, waits for every Ready and builds the engine
 /// around the leader. `listener` was bound by `GlmFamily::build` after [`check_tp_options`].
 pub fn build_leader(
@@ -988,7 +1031,7 @@ pub fn build_leader(
     // rank 0's DFlash2 draft (`--draft`) is loaded before the rank plans, so the plan is made from what is free with it resident, as one
     // node's is (its weights, context rings and scratch; the trunk's tap buffer is allocated with the model)
     let mut draft = load_leader_draft(o)?;
-    let p = plan_rank(o)?;
+    let mut p = plan_rank(o)?;
     if let Some(d) = &draft {
         // the snapshot slots of rank 0 also keep the draft's window: out of what the plan left spare (the slots' own bytes are the
         // group's Hello fact, the same on every rank)
@@ -1041,6 +1084,10 @@ pub fn build_leader(
         gate.family.collective
     );
     let links = lockstep::accept_group(listener, &gate, &t)?;
+    if o.prefix_pool {
+        let n = group_slots(p.cache.snapshot_slots, &links)?;
+        p = p.with_group_slots(n);
+    }
     let topo = TpTopology { rank: tp_o.rank, ranks: tp_o.ranks };
     let t0 = std::time::Instant::now();
     let (dir, floor) = (o.model_dir.clone(), o.floor_bytes);
@@ -1742,6 +1789,11 @@ mod tests {
             }
             assert_eq!(p.mo.kv_blocks, 1_048_576 / 256 + 1, "the window once and the slot's page of rounding");
             assert!(p.kv_admitted.1 >= 1_048_576);
+            // a group that took fewer: one count everywhere, and the bytes of the others are spare
+            let (planned, spare, pages) = (p.cache, p.spare_bytes, *p.pools.kv());
+            let p = p.with_group_slots(2);
+            assert_eq!((p.cache.snapshot_slots, p.pools.cache(), *p.pools.kv()), (2, p.cache, pages));
+            assert_eq!(p.spare_bytes, spare + (planned.snapshot_slots as u64 - 2) * planned.snapshot_bytes);
             // two slots are refused by name
             let mut o2 = o.clone();
             o2.slots = 2;
@@ -1806,7 +1858,7 @@ mod tests {
                     let profile = memory::memory_profile_with(&cfg, &mem_opts, reserve).unwrap();
                     let free = (115u64 << 30) - (off.weight_bytes + off.tower_bytes + off.draft_head_bytes);
                     let snap = super::super::prefix::snapshot_bytes(&cfg, mtp).unwrap();
-                    let want = plan_memory_pool_cached(
+                    let want = super::super::engine::pool_plan(
                         &profile,
                         free,
                         o.floor_bytes,
@@ -1814,7 +1866,6 @@ mod tests {
                         window as u64,
                         off.vision_reserve,
                         snap,
-                        0,
                         window as u64,
                         true,
                     )

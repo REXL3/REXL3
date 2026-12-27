@@ -76,6 +76,9 @@ impl ModelFamily for FlashNextFamily {
         })
     }
 
+    fn kv_tokens_adjustable(&self) -> bool {
+        true
+    }
     fn prefix_cache(&self) -> bool {
         true
     }

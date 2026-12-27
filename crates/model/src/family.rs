@@ -207,7 +207,8 @@ pub const BUILT_COMPONENTS: &[&str] = &[
     // MoE, the dense feed-forward, the MTP drafter on the device and the trunk forward with its prefill, windows and engine. Each kernel
     // is held to its host reference bit for bit with a row-invariance test and a golden in `scripts/gpu_gate.sh`; the forward and the
     // drafter have their own goldens on a synthetic trunk, and both are gated against the reference teacher on the release pack (served
-    // and drafter KL with top-1 agreement; the table is in docs/NEMOCHONK.md). The vision tower is not built.
+    // and drafter KL with top-1 agreement; the table is in docs/NEMOCHONK.md). The vision tower has a row-invariance test and a golden of
+    // its kernels and is held to the reference's states block by block (docs/NEMOCHONK_VISION_CEILING.md).
     "tensor_inventory_nemochonk",
     "wide_residual_s3",
     "gdp_h24_k128_v64",
@@ -217,6 +218,20 @@ pub const BUILT_COMPONENTS: &[&str] = &[
     "dense_relu2_h12288",
     "mtp_nemochonk",
     "forward_nemochonk",
+    "vision_nemochonk",
+    // NemoChonk-Flash-422B-A24B-Preview, the same family at its own sizes on two nodes: the same three gates each, listed with their
+    // tests and figures in docs/NEMOCHONK.md, "Gates of the 422B model". Its vision tower is the 95B model's with a wider adapter, held
+    // to its own reference by `nemochonk_vision::flash_runs_free_within_the_floor`.
+    "tensor_inventory_nemochonk_d5632",
+    "wide_residual_s3_d5632",
+    "gdp_h40_k128_v64",
+    "attention_q32kv1_fp8",
+    "dsa_token_index8_fp8",
+    "latent_moe_top10_l1536",
+    "dense_relu2_h22528",
+    "mtp_nemochonk_d5632",
+    "forward_nemochonk_d5632",
+    "vision_nemochonk_d5632",
 ];
 
 /// Components of `required` that are not built, in the order given.
@@ -436,6 +451,11 @@ pub trait ModelFamily: Sync {
     /// leaving this `false`: the start refuses an explicit non-default value for it by name instead of ignoring the flag. Opt in only when
     /// `build` honours the option (its records, scratch and row budget) and the row-invariance tests cover the widest window.
     fn window_rows_adjustable(&self) -> bool {
+        false
+    }
+    /// Whether the family sizes its KV pool by `ServeOptions::kv_tokens` (`--kv-tokens`). A family whose pool is one full window per slot leaves
+    /// this `false`: the start refuses the flag for it by name instead of ignoring it.
+    fn kv_tokens_adjustable(&self) -> bool {
         false
     }
     /// Whether the family proves the EXL3 format from its tensors instead of from `config.json`. A checkpoint whose config carries no
@@ -1064,6 +1084,28 @@ mod tests {
         assert!(!TOY.window_rows_adjustable());
         assert!(crate::families::qwen::QwenFamily.window_rows_adjustable());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_family_that_fixes_its_kv_pool_refuses_kv_tokens_by_name() {
+        // the toy leaves `kv_tokens_adjustable` at its default: the flag must not be silently ignored, on any start
+        let toy: Vec<&'static dyn ModelFamily> = vec![&TOY];
+        let reg = Registry::new(&toy).unwrap();
+        let dir = dir_with("toy-kv-tokens", TOY_CONFIG);
+        let mut o = ServeOptions::new(dir.clone());
+        o.allow_unvalidated_pack = true; // a toy pack is not on the validated list
+        assert!(crate::serve::start_in(&reg, &o).is_ok());
+        o.kv_tokens = Some(65_536);
+        for e in [
+            crate::serve::start_in(&reg, &o).err().expect("refused").to_string(),
+            crate::serve::preflight_in(&reg, &o).unwrap_err().to_string(),
+        ] {
+            assert!(e.contains("--kv-tokens 65536 is not read by the toy family") && e.contains("drop --kv-tokens"), "{e}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+        // the shipped families that fix their pool
+        let fixed = crate::families::FAMILIES.iter().filter(|f| !f.kv_tokens_adjustable()).map(|f| f.id()).collect::<Vec<_>>();
+        assert_eq!(fixed, ["mimo_v2", "deepseek_v41", "inkling2_loop", "lfm3", "nemochonk"]);
     }
 
     #[test]

@@ -19,12 +19,13 @@
 //! **Prompts.** A prompt call's rows go through [`DeviceMtp::feed_rows`]: only the cache writes, on the device, from the trunk's
 //! hidden rows in place. Rows the host holds still take the host path, with one wait for the device a part.
 
-use super::config::{NemoChonkConfig, DIM};
+use super::config::NemoChonkConfig;
 use super::forward::{
-    bf16_linear, check_buf, check_dsa, check_linear, check_moe, linear, mlp, served_wq_b, shape, DSA_KV, DSA_NORM_EPS, DSA_Q,
-    IDX_Q, MAX_ROWS, R,
+    bf16_linear, check_buf, check_dsa, check_moe, index_q, rank_experts, served_wq_b, shape, MoeBufs, MoeRun, DSA_KV,
+    DSA_NORM_EPS, MAX_ROWS, R,
 };
 use super::mtp::{bf16, rms_plain, KvClass, MtpCursor, MtpOps, Norm, MAX_DEPTH};
+use super::split::{Columns, Gather, Linear, OneRank};
 use super::weights::MtpWeights;
 use gb_cuda::exl3_linear::{Dtype, Exl3Weights};
 use gb_cuda::nck_dsa::{self, BlockTable, DsaInputs, DsaPages, DsaScratch, DsaSelection, IndexerInputs, Rows, Select};
@@ -34,6 +35,7 @@ use gb_cuda::nmc_moe::{Experts, Scratch};
 use gb_cuda::rt::{Block, DevBuf, HostStage, Stream};
 use gb_cuda::wres;
 use gb_engine::Proposal;
+use std::sync::Arc;
 
 fn to_bf16_bits(x: &[f32]) -> Vec<u16> {
     x.iter().map(|&v| (bf16(v).to_bits() >> 16) as u16).collect()
@@ -96,7 +98,24 @@ struct Bufs {
     lin_f32: DevBuf,
 }
 
-/// What a device round ([`DeviceMtp::round`]) holds besides the call buffers: bf16 `[MAX_ROWS][3072]` rows of the step and
+/// The MoE block's buffers among a call's ([`Bufs`]); a macro because the block's input and output are other fields of the same.
+macro_rules! moe_bufs {
+    ($b:expr) => {
+        &mut MoeBufs {
+            logits: &mut $b.logits,
+            pick: &mut $b.pick,
+            weights: &mut $b.weights,
+            z: &mut $b.z,
+            pairs: &mut $b.expert_y,
+            zn: &mut $b.zn,
+            hidden: &mut $b.hidden,
+            hidden_act: &mut $b.hidden_act,
+            lin_ws: &mut $b.lin_ws,
+        }
+    };
+}
+
+/// What a device round ([`DeviceMtp::round`]) holds besides the call buffers: bf16 `[MAX_ROWS][dim]` rows of the step and
 /// the round's i32 / f32 arrays, written in the stream's order.
 struct RoundBufs {
     x0: DevBuf,
@@ -123,8 +142,8 @@ struct RoundBufs {
 }
 
 impl RoundBufs {
-    fn new() -> R<Self> {
-        let row = || DevBuf::zeroed(MAX_ROWS * DIM * 2);
+    fn new(dim: usize) -> R<Self> {
+        let row = || DevBuf::zeroed(MAX_ROWS * dim * 2);
         let idx = || DevBuf::zeroed(MAX_ROWS * 4);
         let zeros = vec![0i32; MAX_ROWS];
         Ok(Self {
@@ -188,31 +207,35 @@ pub struct RoundShape {
 
 /// The MTP block on the device, for `slots` sequences of up to `window` positions.
 pub struct DeviceMtp<'w> {
+    cfg: NemoChonkConfig,
+    /// The rank's exchanges with its peers (none on one node).
+    gather: Arc<dyn Gather>,
     w: &'w MtpWeights,
-    /// The trunk's embedding (BF16 `[vocab][3072]`) and head.
+    /// The trunk's embedding (BF16 `[vocab][dim]`) and head.
     embed: &'w DevBuf,
-    head: &'w Exl3Weights,
+    head: &'w Linear,
     vocab: usize,
     eps: f32,
-    clamp: f32,
-    routed_scale: f32,
     slots: usize,
     /// Positions a slot holds; a slot owns pages `slot * window.div_ceil(256) ..` of the identity table.
     pub(super) window: usize,
     /// Host norm weights: `mtp_norm_e`, `mtp_norm_h`, `attention_norm`, `ffn_norm`, `shortcut_moe_pre_norm`, `mtp_norm`.
+    /// (empty for a block without that shortcut).
     norms: [Vec<f32>; 6],
-    /// The block's own cache pages (FP8 K/V with scales, then indexer keys), identity layout: page `i` of slot `s` is page
-    /// `s * window.div_ceil(256) + i` (prefix-cache snapshots copy a slot's pages).
+    /// The block's own cache pages (K/V rows in the form of [`DeviceMtp::kv_rows`], then indexer keys), identity layout: page `i` of slot `s` is page
+    /// `s * window.div_ceil(256) + i` (prefix-cache snapshots copy a slot's pages). Over the trunk's page pool ([`DeviceMtp::with_table`]):
+    /// the pages the trunk's table names.
     pub(super) kv_pages: DevBuf,
     pub(super) ik_pages: DevBuf,
     table: BlockTable,
-    wq_b: DevBuf,
+    wq_b: Option<DevBuf>,
     experts: Experts,
     expert_scratch: Scratch,
     dsa_scratch: DsaScratch,
     selection: DsaSelection,
     b: Bufs,
     round: RoundBufs,
+    /// The block's own stream, idle between calls: used through [`DeviceMtp::on_own_stream`] only.
     st: Stream,
     /// Pinned host staging for the host path's read-backs: one head row, or `MAX_ROWS` rows of the block's output.
     stage: Block,
@@ -227,37 +250,89 @@ impl<'w> DeviceMtp<'w> {
         cfg: &NemoChonkConfig,
         w: &'w MtpWeights,
         embed: &'w DevBuf,
-        head: &'w Exl3Weights,
+        head: &'w Linear,
         slots: usize,
         window: usize,
     ) -> R<Self> {
+        Self::with_gather(cfg, w, embed, head, slots, window, Arc::new(OneRank::new(cfg)))
+    }
+
+    /// [`DeviceMtp::new`] of one rank of a group ([`super::split`]): `w` and `head` hold the parts `gather.share()` names.
+    pub fn with_gather(
+        cfg: &NemoChonkConfig,
+        w: &'w MtpWeights,
+        embed: &'w DevBuf,
+        head: &'w Linear,
+        slots: usize,
+        window: usize,
+        gather: Arc<dyn Gather>,
+    ) -> R<Self> {
+        Self::with_table(cfg, w, embed, head, slots, window, gather, None)
+    }
+
+    /// [`DeviceMtp::with_gather`] over the trunk's page pool when `pool` is its table ([`super::forward::Forward::pool_table`]): the
+    /// block's rows of a position sit in the page of the same id, and the trunk keeps the table.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_table(
+        cfg: &NemoChonkConfig,
+        w: &'w MtpWeights,
+        embed: &'w DevBuf,
+        head: &'w Linear,
+        slots: usize,
+        window: usize,
+        gather: Arc<dyn Gather>,
+        pool: Option<BlockTable>,
+    ) -> R<Self> {
+        let share = *gather.share();
+        let dim = cfg.geom.dim;
         if slots == 0 || window == 0 {
             return shape(format!("{slots} drafter slots of {window} positions"));
         }
         let d = cfg.mtp.as_ref().map_or(cfg.dsa, |m| m.dsa);
-        if !nck_dsa::supports(d.heads, d.kv_heads, d.head_dim, d.top_k, d.index_heads, d.index_dim) {
+        if !nck_dsa::supports_for(cfg.geom, d.heads, d.kv_heads, d.head_dim, d.top_k, d.index_heads, d.index_dim) {
             return shape(format!("the MTP block's sparse-attention shape {d:?} is not the kernels'"));
         }
-        let vocab = head.n;
-        check_linear("the head", head, DIM, vocab)?;
-        check_buf("the embedding", embed, vocab * DIM * 2)?;
-        check_linear("mtp_linear", &w.linear, 2 * DIM, DIM)?;
-        check_dsa("the MTP block", &w.attention)?;
-        check_moe("the MTP block", &w.moe, cfg)?;
+        let shortcut = cfg.mtp.is_none_or(|m| m.shortcut);
+        if shortcut != w.moe.shortcut_read.is_some() || (!shortcut && cfg.fp8_linears) {
+            return shape(format!(
+                "the MTP block's shortcut read is {} (the configuration: {shortcut}, with FP8 linears {})",
+                w.moe.shortcut_read.is_some(),
+                cfg.fp8_linears
+            ));
+        }
+        let vocab = head.n * share.ranks;
+        head.check("the head", dim, share.head(vocab).len())?;
+        check_buf("the embedding", embed, vocab * dim * 2)?;
+        w.linear.check("mtp_linear", 2 * dim, dim)?;
+        check_dsa("the MTP block", &w.attention, &d, &share)?;
+        check_moe("the MTP block", &w.moe, cfg, &share)?;
         let moe = cfg.moe;
         let norms = [
-            host_f32(&w.norm_e, DIM)?,
-            host_f32(&w.norm_h, DIM)?,
-            host_f32(&w.attention.read.norm, DIM)?,
-            host_f32(&w.moe.read.norm, DIM)?,
-            host_f32(&w.moe.shortcut_read.norm, DIM)?,
-            host_f32(&w.norm_out, DIM)?,
+            host_f32(&w.norm_e, dim)?,
+            host_f32(&w.norm_h, dim)?,
+            host_f32(&w.attention.read.norm, dim)?,
+            host_f32(&w.moe.read.norm, dim)?,
+            match &w.moe.shortcut_read {
+                Some(r) => host_f32(&r.norm, dim)?,
+                None => Vec::new(),
+            },
+            host_f32(&w.norm_out, dim)?,
         ];
         let page_blocks = window.div_ceil(nck_dsa::PAGE);
-        let ids: Vec<i32> = (0..(slots * page_blocks) as i32).collect();
+        let kv_rows = kept_rows(cfg);
+        let table = match pool {
+            Some(t) if (t.slots, t.max_blocks) == (slots, page_blocks) => t,
+            Some(t) => {
+                return shape(format!(
+                    "a table of {} slots of {} pages for a drafter of {slots} of {page_blocks}",
+                    t.slots, t.max_blocks
+                ))
+            }
+            None => BlockTable::from_host(&(0..(slots * page_blocks) as i32).collect::<Vec<_>>(), page_blocks)?,
+        };
         let w1: Vec<&Exl3Weights> = w.moe.expert_w1.iter().collect();
         let w2: Vec<&Exl3Weights> = w.moe.expert_w2.iter().collect();
-        let experts = Experts::new(&w1, &w2, moe.top, cfg.relu2_clamp)?;
+        let experts = rank_experts(&w1, &w2, cfg, &share)?;
         let expert_scratch = Scratch::new(&experts, MAX_ROWS)?;
         let m = &w.moe;
         let a = &w.attention;
@@ -266,57 +341,66 @@ impl<'w> DeviceMtp<'w> {
             .map(|l| l.workspace_bytes(MAX_ROWS))
             .max()
             .unwrap_or(0);
+        let iq = index_q(&d);
         let rows = MAX_ROWS;
         let bf = |n: usize| DevBuf::zeroed(rows * n * 2);
         let b = Bufs {
-            input: bf(DIM)?,
-            cat: bf(2 * DIM)?,
-            out: bf(DIM)?,
-            xq: bf(DIM)?,
-            aq: bf(DSA_Q)?,
+            input: bf(dim)?,
+            cat: bf(2 * dim)?,
+            out: bf(dim)?,
+            xq: bf(dim)?,
+            aq: bf(share.attn_q())?,
             ak: bf(DSA_KV)?,
             av: bf(DSA_KV)?,
-            ao: bf(DSA_Q)?,
-            iq_in: bf(DIM)?,
-            iq: bf(IDX_Q)?,
+            ao: bf(share.whole_width(Columns::AttnOut))?,
+            iq_in: bf(dim)?,
+            iq: bf(iq)?,
             ik: bf(nck_dsa::ID)?,
-            iw: bf(nck_dsa::IH)?,
+            iw: bf(d.index_heads)?,
             hidden: bf(moe.hidden)?,
             hidden_act: bf(moe.hidden)?,
             logits: DevBuf::zeroed((rows * nmc_ffn::EXPERTS * 4).max(rows * vocab * 4))?,
             pick: DevBuf::zeroed(rows * nmc_ffn::TOP_K * 4)?,
             weights: DevBuf::zeroed(rows * nmc_ffn::TOP_K * 4)?,
-            z: bf(nmc_ffn::LATENT)?,
-            expert_y: DevBuf::zeroed(rows * nmc_ffn::TOP_K * nmc_ffn::LATENT * 4)?,
-            zn: bf(nmc_ffn::LATENT)?,
+            z: bf(moe.latent)?,
+            expert_y: DevBuf::zeroed(rows * nmc_ffn::TOP_K * moe.latent * 4)?,
+            zn: bf(moe.latent)?,
             lin_ws: DevBuf::zeroed(ws.max(4))?,
-            lin_f32: DevBuf::zeroed(rows * IDX_Q * 4)?,
+            lin_f32: DevBuf::zeroed(rows * iq * 4)?,
         };
         Ok(Self {
+            cfg: cfg.clone(),
+            gather,
             w,
             embed,
             head,
             vocab,
             eps: cfg.norm_eps,
-            clamp: cfg.relu2_clamp,
-            routed_scale: moe.routed_scale,
             slots,
             window,
             norms,
-            kv_pages: DevBuf::zeroed(slots * page_blocks * nck_dsa::KV_PAGE_BYTES)?,
-            ik_pages: DevBuf::zeroed(slots * page_blocks * nck_dsa::IK_PAGE_BYTES)?,
-            table: BlockTable::from_host(&ids, page_blocks)?,
-            wq_b: served_wq_b("the MTP block", &a.indexer.wq_b, &a.indexer.wq_b_scale)?,
+            kv_pages: DevBuf::zeroed(table.pages * kv_rows.page_bytes())?,
+            ik_pages: DevBuf::zeroed(table.pages * nck_dsa::IK_PAGE_BYTES)?,
+            table,
+            wq_b: match &a.indexer.wq_b_scale {
+                Some(scale) => Some(served_wq_b("the MTP block", &a.indexer.wq_b, scale, iq, dim)?),
+                None => None,
+            },
             experts,
             expert_scratch,
-            dsa_scratch: DsaScratch::new(MAX_ROWS, page_blocks * nck_dsa::PAGE)?,
+            dsa_scratch: DsaScratch::new_for(cfg.geom, share.attn_heads().len(), MAX_ROWS, page_blocks * nck_dsa::PAGE)?,
             selection: DsaSelection::new(MAX_ROWS)?,
             b,
-            round: RoundBufs::new()?,
+            round: RoundBufs::new(dim)?,
             st: Stream::new()?,
-            stage: Block::alloc_mapped_host((vocab * 4).max(MAX_ROWS * DIM * 2))?,
+            stage: Block::alloc_mapped_host((vocab * 4).max(MAX_ROWS * dim * 2))?,
             id: super::graph::next_id(),
         })
+    }
+
+    /// The form of the block's cached K and V rows.
+    pub fn kv_rows(&self) -> nck_dsa::KvRows {
+        kept_rows(&self.cfg)
     }
 
     /// Positions a slot's drafter cache holds.
@@ -356,10 +440,11 @@ impl<'w> DeviceMtp<'w> {
         let ds = &self.dsa_scratch;
         let buffers = bufs.iter().map(|d| d.bytes()).sum::<usize>()
             + Scratch::bytes_for(x.experts, x.topk, x.latent, x.hidden, MAX_ROWS)
-            + [&ds.q8, &ds.wq, &ds.index.buf, &ds.attn.buf, &self.selection.idx, &self.selection.count, &self.wq_b]
+            + [&ds.q8, &ds.wq, &ds.index.buf, &ds.attn.buf, &self.selection.idx, &self.selection.count]
                 .iter()
                 .map(|d| d.bytes())
                 .sum::<usize>()
+            + self.wq_b.as_ref().map_or(0, |d| d.bytes())
             + self.round.device_bufs().iter().map(|d| d.bytes()).sum::<usize>();
         (buffers, self.table.ids.bytes(), self.kv_pages.bytes() + self.ik_pages.bytes())
     }
@@ -372,7 +457,7 @@ impl<'w> DeviceMtp<'w> {
 
     /// One round of drafting on the device: [`super::mtp::draft_round`] for `jobs`, every bit (tokens, margins, cache rows), with
     /// no host step inside it. Queues its work on `st` (the trunk's stream): the catch-up rows' hidden rows are read from
-    /// `hidden` (BF16 rows of 3072) as the stream reaches them. Every job drafts the same depth and the catch-up rows of all jobs
+    /// `hidden` (BF16 rows of the model's width) as the stream reaches them. Every job drafts the same depth and the catch-up rows of all jobs
     /// fit one call (a prefill's longer catch-up goes through `draft_round`). Moves the cursors; [`DeviceMtp::proposals`] reads
     /// the drafts once the stream is done.
     pub fn round(&mut self, st: &Stream, cursors: &mut [MtpCursor], jobs: &[DeviceJob<'_>], hidden: &DevBuf) -> R<RoundShape> {
@@ -412,7 +497,7 @@ impl<'w> DeviceMtp<'w> {
                     p.catch_up.len()
                 ));
             }
-            check_hidden_rows(j.slot, j.hidden_rows, hidden.bytes() / (DIM * 2))?;
+            check_hidden_rows(j.slot, j.hidden_rows, hidden.bytes() / (self.cfg.geom.dim * 2))?;
             let top = p.spec.last().copied().unwrap_or(p.catch_up.end - 1);
             if top >= self.window {
                 return shape(format!("slot {}: a drafter row at position {top} past the window of {}", j.slot, self.window));
@@ -461,29 +546,34 @@ impl<'w> DeviceMtp<'w> {
     pub fn round_kernels(&mut self, st: &Stream, shape: &RoundShape, hidden: &DevBuf) -> R<()> {
         let w = self.w;
         let (eps, vocab, jobs) = (self.eps, self.vocab, shape.streams);
+        let (cfg, gather, dim) = (&self.cfg, &*self.gather, self.cfg.geom.dim);
         for k in 0..shape.depth {
             self.round.rows[k].n_max = shape.n_max[k];
             let n = if k == 0 { shape.catch_up } else { jobs };
             let rb = &mut self.round;
             let b = &mut self.b;
             // [rms(embed(t), mtp_norm_e) ; rms(h, mtp_norm_h)], FP8-rounded, through mtp_linear
-            let e = NormIn::Rows { a: self.embed, stride: DIM, src: Some((&rb.tok, vocab)) };
-            nck_mtp::norm(st, e, &w.norm_e, eps, &mut b.cat, 0, 2 * DIM, n)?;
+            let e = NormIn::Rows { a: self.embed, stride: dim, src: Some((&rb.tok, vocab)) };
+            nck_mtp::norm_for(cfg.geom, st, e, &w.norm_e, eps, &mut b.cat, 0, 2 * dim, n)?;
             let h = match k {
-                0 => NormIn::Rows { a: hidden, stride: DIM, src: Some((&rb.h_idx, rb.h_rows)) },
-                1 => NormIn::Rows { a: &rb.head_in, stride: DIM, src: None },
-                _ => NormIn::Rows { a: &rb.o, stride: DIM, src: None },
+                0 => NormIn::Rows { a: hidden, stride: dim, src: Some((&rb.h_idx, rb.h_rows)) },
+                1 => NormIn::Rows { a: &rb.head_in, stride: dim, src: None },
+                _ => NormIn::Rows { a: &rb.o, stride: dim, src: None },
             };
-            nck_mtp::norm(st, h, &w.norm_h, eps, &mut b.cat, DIM, 2 * DIM, n)?;
-            wres::act_quant(st, &mut b.cat, n, 2 * DIM)?;
-            linear(st, &w.linear, &b.cat, &mut rb.x0, &mut b.lin_ws, n)?;
+            nck_mtp::norm_for(cfg.geom, st, h, &w.norm_h, eps, &mut b.cat, dim, 2 * dim, n)?;
+            if cfg.fp8_linears {
+                wres::act_quant(st, &mut b.cat, n, 2 * dim)?;
+            }
+            w.linear.run(cfg.geom, st, &b.cat, &mut rb.x0, &mut b.lin_ws, n)?;
             // the attention on rms(x0)
-            let x0 = NormIn::Rows { a: &rb.x0, stride: DIM, src: None };
-            nck_mtp::norm(st, x0, &w.attention.read.norm, eps, &mut b.input, 0, DIM, n)?;
+            let x0 = NormIn::Rows { a: &rb.x0, stride: dim, src: None };
+            nck_mtp::norm_for(cfg.geom, st, x0, &w.attention.read.norm, eps, &mut b.input, 0, dim, n)?;
             attention_kernels(
                 st,
                 w,
-                &self.wq_b,
+                cfg,
+                gather,
+                self.wq_b.as_ref(),
                 b,
                 &mut self.kv_pages,
                 &mut self.ik_pages,
@@ -495,37 +585,33 @@ impl<'w> DeviceMtp<'w> {
             )?;
             // s = x0 + A: the shared expert reads q8(rms(s)), the residual keeps bf16(s)
             let sum = NormIn::Sum { a: &rb.x0, b: &b.out, rounded: &mut rb.r1 };
-            nck_mtp::norm(st, sum, &w.moe.read.norm, eps, &mut rb.n2, 0, DIM, n)?;
-            wres::act_quant(st, &mut rb.n2, n, DIM)?;
-            // the routed experts on rms(x0), the shared expert on n2
-            let x0 = NormIn::Rows { a: &rb.x0, stride: DIM, src: None };
-            nck_mtp::norm(st, x0, &w.moe.shortcut_read.norm, eps, &mut b.input, 0, DIM, n)?;
-            let routed = Routed { w: &w.moe, experts: &self.experts, scale: self.routed_scale, eps };
-            routed.run(st, b, &mut self.expert_scratch, n)?;
-            let m = &w.moe;
-            mlp(
-                st,
-                &m.shared_w1,
-                &m.shared_w2,
-                &rb.n2,
-                &mut b.hidden,
-                &mut b.hidden_act,
-                &mut rb.shared,
-                &mut b.lin_ws,
-                n,
-                self.clamp,
-            )?;
+            nck_mtp::norm_for(cfg.geom, st, sum, &w.moe.read.norm, eps, &mut rb.n2, 0, dim, n)?;
+            if cfg.fp8_linears {
+                wres::act_quant(st, &mut rb.n2, n, dim)?;
+            }
+            // the routed experts on rms(x0), or on n2 in a block without the shortcut; the shared expert on n2
+            let routed_in = match &w.moe.shortcut_read {
+                Some(short) => {
+                    let x0 = NormIn::Rows { a: &rb.x0, stride: dim, src: None };
+                    nck_mtp::norm_for(cfg.geom, st, x0, &short.norm, eps, &mut b.input, 0, dim, n)?;
+                    &b.input
+                }
+                None => &rb.n2,
+            };
+            let moe = MoeRun { cfg, m: &w.moe, experts: &self.experts, gather };
+            moe.run(st, routed_in, &rb.n2, moe_bufs!(b), &mut self.expert_scratch, &mut b.out, &mut rb.shared, n)?;
             // o = rms(bf16(routed + shared) + r1, mtp_norm)
             let fin = NormIn::SumThenAdd { a: &b.out, b: &rb.shared, c: &rb.r1 };
-            nck_mtp::norm(st, fin, &w.norm_out, eps, &mut rb.o, 0, DIM, n)?;
+            nck_mtp::norm_for(cfg.geom, st, fin, &w.norm_out, eps, &mut rb.o, 0, dim, n)?;
             // the head on each stream's row; its pick is the next depth's token
             let head_in = if k == 0 {
-                nck_mtp::gather(st, &rb.o, &rb.last, DIM, &mut rb.head_in, jobs)?;
+                nck_mtp::gather(st, &rb.o, &rb.last, dim, &mut rb.head_in, jobs)?;
                 &rb.head_in
             } else {
                 &rb.o
             };
-            self.head.forward_any(head_in, &mut b.logits, jobs, Dtype::BF16, Dtype::F32, &mut b.lin_ws, st)?;
+            self.head.forward(head_in, &mut b.logits, jobs, Dtype::BF16, Dtype::F32, &mut b.lin_ws, st)?;
+            gather.logits(st, &mut b.logits, jobs, vocab)?;
             let (picks, margins) = (&mut rb.picks, &mut rb.margins);
             nck_mtp::argmax(st, &b.logits, vocab, jobs, picks, margins, 1 + k, shape.depth + 1, Some(&mut rb.tok))?;
         }
@@ -537,8 +623,11 @@ impl<'w> DeviceMtp<'w> {
     /// depth-0 kernels on the same inputs, so the cache holds the bits [`super::mtp::step`] leaves over the same rows (the query,
     /// the selection, the attention, the experts and the head of these rows are not run: no state keeps them). Fed row `j` sits
     /// at position `start + j`, reads token `tokens[j]` (the token after it) and its hidden row from `first` (`j == 0`, a row the
-    /// host held) or from row `j - first.is_some()` of `hidden` (BF16 rows of 3072, the trunk's last call). Only queues device
+    /// host held) or from row `j - first.is_some()` of `hidden` (BF16 rows of the model's width, the trunk's last call). `input`, for a
+    /// call with images: the rows that call took in ([`super::forward::Forward::input_rows`]), read in place of the tokens' embeddings, so
+    /// the block sees the image row where the token after a row is an image's cell. Only queues device
     /// work on `st` (the trunk's stream), with one host-to-device copy a part for the part's arrays.
+    #[allow(clippy::too_many_arguments)]
     pub fn feed_rows(
         &mut self,
         st: &Stream,
@@ -547,6 +636,7 @@ impl<'w> DeviceMtp<'w> {
         tokens: &[u32],
         first: Option<&[f32]>,
         hidden: &DevBuf,
+        input: Option<&DevBuf>,
     ) -> R<()> {
         let fed = tokens.len();
         if slot >= self.slots || start + fed > self.window {
@@ -560,11 +650,12 @@ impl<'w> DeviceMtp<'w> {
         if let Some(t) = tokens.iter().find(|&&t| t as usize >= self.vocab) {
             return shape(format!("token {t} is outside the vocabulary of {}", self.vocab));
         }
-        if first.is_some_and(|h| h.len() != DIM) {
-            return shape(format!("a carried hidden row of {} values (the model is {DIM} wide)", first.map_or(0, |h| h.len())));
+        let (cfg, dim) = (&self.cfg, self.cfg.geom.dim);
+        if first.is_some_and(|h| h.len() != dim) {
+            return shape(format!("a carried hidden row of {} values (the model is {dim} wide)", first.map_or(0, |h| h.len())));
         }
         let lead = usize::from(first.is_some());
-        let row = DIM * 2;
+        let row = dim * 2;
         let w = self.w;
         let (eps, vocab) = (self.eps, self.vocab);
         for at in (0..fed).step_by(MAX_ROWS) {
@@ -588,15 +679,22 @@ impl<'w> DeviceMtp<'w> {
                 rb.o.copy_2d_from(carried * row, row, hidden, from * row, row, row, n - carried, st)?;
             }
             let b = &mut self.b;
-            let e = NormIn::Rows { a: self.embed, stride: DIM, src: Some((&rb.tok, vocab)) };
-            nck_mtp::norm(st, e, &w.norm_e, eps, &mut b.cat, 0, 2 * DIM, n)?;
-            let h = NormIn::Rows { a: &rb.o, stride: DIM, src: None };
-            nck_mtp::norm(st, h, &w.norm_h, eps, &mut b.cat, DIM, 2 * DIM, n)?;
-            wres::act_quant(st, &mut b.cat, n, 2 * DIM)?;
-            linear(st, &w.linear, &b.cat, &mut rb.x0, &mut b.lin_ws, n)?;
-            let x0 = NormIn::Rows { a: &rb.x0, stride: DIM, src: None };
-            nck_mtp::norm(st, x0, &w.attention.read.norm, eps, &mut b.input, 0, DIM, n)?;
-            cache_writes(st, w, b, &mut self.kv_pages, &mut self.ik_pages, &self.table, &rb.rows[0], n)?;
+            // the token after fed row `j` is the call's row `j`, or the one after it when no row was carried
+            let taken = input.map(|x| x.slice((at + 1 - lead) * row, n * row));
+            let e = match &taken {
+                Some(x) => NormIn::Rows { a: x, stride: dim, src: None },
+                None => NormIn::Rows { a: self.embed, stride: dim, src: Some((&rb.tok, vocab)) },
+            };
+            nck_mtp::norm_for(cfg.geom, st, e, &w.norm_e, eps, &mut b.cat, 0, 2 * dim, n)?;
+            let h = NormIn::Rows { a: &rb.o, stride: dim, src: None };
+            nck_mtp::norm_for(cfg.geom, st, h, &w.norm_h, eps, &mut b.cat, dim, 2 * dim, n)?;
+            if cfg.fp8_linears {
+                wres::act_quant(st, &mut b.cat, n, 2 * dim)?;
+            }
+            w.linear.run(cfg.geom, st, &b.cat, &mut rb.x0, &mut b.lin_ws, n)?;
+            let x0 = NormIn::Rows { a: &rb.x0, stride: dim, src: None };
+            nck_mtp::norm_for(cfg.geom, st, x0, &w.attention.read.norm, eps, &mut b.input, 0, dim, n)?;
+            cache_writes(st, w, cfg, b, &mut self.kv_pages, &mut self.ik_pages, &self.table, &rb.rows[0], n)?;
         }
         Ok(())
     }
@@ -659,8 +757,20 @@ impl<'w> DeviceMtp<'w> {
             .collect())
     }
 
+    /// The one way onto the block's own stream (the host path's parts; a round and a prompt's rows run on the caller's stream): runs
+    /// `body`, then waits for the stream whether `body` succeeded or not. So **the block's own stream is idle whenever no call of the
+    /// block is running**, after a failed call too, and whoever changes pages between calls (`super::pool`) orders its work on the
+    /// forward's stream alone. What the kernels of `body` read must outlive the call. A failed `body`'s error comes before the wait's.
+    fn on_own_stream<T>(&mut self, body: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        let done = body(self);
+        let idle = self.st.sync();
+        let out = done?;
+        idle?;
+        Ok(out)
+    }
+
     /// Runs `f` over `x` (`[n][width_in]` host rows) in calls of at most [`MAX_ROWS`] rows: uploads a call's rows as BF16 into
-    /// `input`, runs `f(self, first_row, rows)`, reads `width_out` BF16 values a row from `out`.
+    /// `input`, runs `f(self, first_row, rows)` on the block's own stream, reads `width_out` BF16 values a row from `out`.
     fn chunked(
         &mut self,
         x: &[f32],
@@ -669,32 +779,35 @@ impl<'w> DeviceMtp<'w> {
         mut f: impl FnMut(&mut Self, usize, usize) -> R<()>,
     ) -> R<Vec<f32>> {
         let n = x.len() / width_in;
+        let dim = self.cfg.geom.dim;
         let mut out = Vec::with_capacity(n * width_out);
         for at in (0..n).step_by(MAX_ROWS) {
             let rows = MAX_ROWS.min(n - at);
-            let into = if width_in == 2 * DIM { &mut self.b.cat } else { &mut self.b.input };
+            let into = if width_in == 2 * dim { &mut self.b.cat } else { &mut self.b.input };
             into.upload(&to_bf16_bits(&x[at * width_in..(at + rows) * width_in]))?;
-            f(self, at, rows)?;
-            self.st.sync()?;
+            self.on_own_stream(|m| f(m, at, rows))?;
             out.extend(from_bf16_bits(staged::<u16>(&mut self.stage, &self.b.out, 0, rows * width_out)?));
         }
         Ok(out)
     }
 
     fn try_embed_norm(&mut self, tokens: &[u32]) -> R<Vec<f32>> {
-        let row = DIM * 2;
-        let mut out = Vec::with_capacity(tokens.len() * DIM);
+        let dim = self.cfg.geom.dim;
+        let row = dim * 2;
+        let mut out = Vec::with_capacity(tokens.len() * dim);
         for chunk in tokens.chunks(MAX_ROWS) {
-            for (r, &t) in chunk.iter().enumerate() {
-                if t as usize >= self.vocab {
-                    return shape(format!("token {t} is outside the vocabulary of {}", self.vocab));
+            self.on_own_stream(|m| {
+                for (r, &t) in chunk.iter().enumerate() {
+                    if t as usize >= m.vocab {
+                        return shape(format!("token {t} is outside the vocabulary of {}", m.vocab));
+                    }
+                    m.b.input.copy_2d_from(r * row, row, m.embed, t as usize * row, row, row, 1, &m.st)?;
                 }
-                self.b.input.copy_2d_from(r * row, row, self.embed, t as usize * row, row, row, 1, &self.st)?;
-            }
-            self.st.sync()?;
-            let e = from_bf16_bits(staged::<u16>(&mut self.stage, &self.b.input, 0, chunk.len() * DIM)?);
+                Ok(())
+            })?;
+            let e = from_bf16_bits(staged::<u16>(&mut self.stage, &self.b.input, 0, chunk.len() * dim)?);
             let mut n = vec![0f32; e.len()];
-            for (x, o) in e.chunks_exact(DIM).zip(n.chunks_exact_mut(DIM)) {
+            for (x, o) in e.chunks_exact(dim).zip(n.chunks_exact_mut(dim)) {
                 rms_plain(x, &self.norms[0], self.eps, o);
             }
             out.extend(n);
@@ -709,76 +822,69 @@ impl<'w> DeviceMtp<'w> {
             }
         }
         let place: Vec<(i32, i32)> = rows.iter().map(|&(s, p)| (s as i32, p as i32)).collect();
-        self.chunked(x, DIM, DIM, |m, at, n| {
+        let dim = self.cfg.geom.dim;
+        // the queued kernels read a part's arrays: they are kept past the part's wait
+        let mut kept = None;
+        self.chunked(x, dim, dim, |m, at, n| {
             let (slot, pos): (Vec<i32>, Vec<i32>) = place[at..at + n].iter().copied().unzip();
-            let r = Rows::from_host(&slot, &pos)?;
+            let r = kept.insert(Rows::from_host(&slot, &pos)?);
             let (st, b) = (&m.st, &mut m.b);
             attention_kernels(
                 st,
                 m.w,
-                &m.wq_b,
+                &m.cfg,
+                &*m.gather,
+                m.wq_b.as_ref(),
                 b,
                 &mut m.kv_pages,
                 &mut m.ik_pages,
                 &m.table,
                 &mut m.selection,
                 &mut m.dsa_scratch,
-                &r,
+                r,
                 n,
-            )?;
-            // the rows' arrays are read by the queued kernels: wait before they are dropped
-            st.sync()?;
-            Ok(())
-        })
-    }
-
-    /// The router and the routed experts on the shortcut input (the trunk's `routed` step for step), into `out`.
-    fn try_routed(&mut self, shortcut: &[f32]) -> R<Vec<f32>> {
-        self.chunked(shortcut, DIM, DIM, |m, _, n| {
-            let k = Routed { w: &m.w.moe, experts: &m.experts, scale: m.routed_scale, eps: m.eps };
-            k.run(&m.st, &mut m.b, &mut m.expert_scratch, n)
-        })
-    }
-
-    fn try_shared(&mut self, n2: &[f32]) -> R<Vec<f32>> {
-        self.chunked(n2, DIM, DIM, |m, _, n| {
-            let (w, b) = (&m.w.moe, &mut m.b);
-            mlp(
-                &m.st,
-                &w.shared_w1,
-                &w.shared_w2,
-                &b.input,
-                &mut b.hidden,
-                &mut b.hidden_act,
-                &mut b.out,
-                &mut b.lin_ws,
-                n,
-                m.clamp,
             )
         })
     }
 
+    /// The router and the routed experts on their normed input (the trunk's, step for step), into `out`.
+    fn try_routed(&mut self, shortcut: &[f32]) -> R<Vec<f32>> {
+        let dim = self.cfg.geom.dim;
+        self.chunked(shortcut, dim, dim, |m, _, n| {
+            let k = MoeRun { cfg: &m.cfg, m: &m.w.moe, experts: &m.experts, gather: &*m.gather };
+            k.pairs(&m.st, &m.b.input, moe_bufs!(m.b), &mut m.expert_scratch, n)?;
+            // this path runs the shared expert by itself
+            k.combine(&m.st, moe_bufs!(m.b), None, &mut m.b.out, n)
+        })
+    }
+
+    fn try_shared(&mut self, n2: &[f32]) -> R<Vec<f32>> {
+        let dim = self.cfg.geom.dim;
+        self.chunked(n2, dim, dim, |m, _, n| {
+            let k = MoeRun { cfg: &m.cfg, m: &m.w.moe, experts: &m.experts, gather: &*m.gather };
+            k.shared(&m.st, &m.b.input, moe_bufs!(m.b), &mut m.b.out, n)?;
+            m.gather.columns(&m.st, Columns::DenseOut, &mut m.b.out, n)
+        })
+    }
+
     fn try_mtp_linear(&mut self, cat: &[f32]) -> R<Vec<f32>> {
-        self.chunked(cat, 2 * DIM, DIM, |m, _, n| linear(&m.st, &m.w.linear, &m.b.cat, &mut m.b.out, &mut m.b.lin_ws, n))
+        let dim = self.cfg.geom.dim;
+        self.chunked(cat, 2 * dim, dim, |m, _, n| m.w.linear.run(m.cfg.geom, &m.st, &m.b.cat, &mut m.b.out, &mut m.b.lin_ws, n))
     }
 
     /// The head's fp32 logits of each row, its argmax (the lowest id among equal maxima) and the gap to the runner-up.
     fn try_head(&mut self, o: &[f32]) -> R<Vec<(u32, f32)>> {
-        let n = o.len() / DIM;
+        let dim = self.cfg.geom.dim;
+        let n = o.len() / dim;
         let mut out = Vec::with_capacity(n);
         for at in (0..n).step_by(MAX_ROWS) {
             let rows = MAX_ROWS.min(n - at);
-            self.b.input.upload(&to_bf16_bits(&o[at * DIM..(at + rows) * DIM]))?;
-            self.head.forward_any(
-                &self.b.input,
-                &mut self.b.logits,
-                rows,
-                Dtype::BF16,
-                Dtype::F32,
-                &mut self.b.lin_ws,
-                &self.st,
-            )?;
-            self.st.sync()?;
+            self.b.input.upload(&to_bf16_bits(&o[at * dim..(at + rows) * dim]))?;
+            self.on_own_stream(|m| {
+                let b = &mut m.b;
+                m.head.forward(&b.input, &mut b.logits, rows, Dtype::BF16, Dtype::F32, &mut b.lin_ws, &m.st)?;
+                m.gather.logits(&m.st, &mut b.logits, rows, m.vocab)
+            })?;
             // the call's rows only, one at a time through the pinned stage: the buffer holds MAX_ROWS rows (128 MiB)
             for r in 0..rows {
                 out.push(argmax_margin(staged::<f32>(&mut self.stage, &self.b.logits, r * self.vocab * 4, self.vocab)?));
@@ -795,7 +901,9 @@ impl<'w> DeviceMtp<'w> {
 fn attention_kernels(
     st: &Stream,
     w: &MtpWeights,
-    wq_b: &DevBuf,
+    cfg: &NemoChonkConfig,
+    gather: &dyn Gather,
+    wq_b: Option<&DevBuf>,
     b: &mut Bufs,
     kv_pages: &mut DevBuf,
     ik_pages: &mut DevBuf,
@@ -807,26 +915,34 @@ fn attention_kernels(
 ) -> R<()> {
     let a = &w.attention;
     let i = &a.indexer;
-    // q, k, v from the FP8-rounded normed input; the indexer's query from its LayerNorm, FP8-rounded; its key and
+    // q, k, v from the normed input and the indexer's query from its LayerNorm, FP8-rounded in a checkpoint that
+    // quantizes its linears; its key and
     // head weights from the input itself (the trunk's sparse-attention mixer, step for step)
-    b.xq.copy_2d_from(0, DIM * 2, &b.input, 0, DIM * 2, DIM * 2, n, st)?;
-    wres::act_quant(st, &mut b.xq, n, DIM)?;
-    linear(st, &a.wq, &b.xq, &mut b.aq, &mut b.lin_ws, n)?;
-    linear(st, &a.wk, &b.xq, &mut b.ak, &mut b.lin_ws, n)?;
-    linear(st, &a.wv, &b.xq, &mut b.av, &mut b.lin_ws, n)?;
-    nck_dsa::q_norm(st, &b.input, DIM, &i.q_norm_w, &i.q_norm_b, DSA_NORM_EPS, &mut b.iq_in, DIM, n)?;
-    wres::act_quant(st, &mut b.iq_in, n, DIM)?;
-    bf16_linear(st, &b.iq_in, wq_b, &mut b.iq, &mut b.lin_f32, n, IDX_Q)?;
-    bf16_linear(st, &b.input, &i.wk, &mut b.ik, &mut b.lin_f32, n, nck_dsa::ID)?;
-    bf16_linear(st, &b.input, &i.weights_proj, &mut b.iw, &mut b.lin_f32, n, nck_dsa::IH)?;
+    let d = cfg.mtp.map_or(cfg.dsa, |m| m.dsa);
+    let (dim, ih, iq, q) = (cfg.geom.dim, d.index_heads, index_q(&d), gather.share().attn_q());
+    if cfg.fp8_linears {
+        b.xq.copy_2d_from(0, dim * 2, &b.input, 0, dim * 2, dim * 2, n, st)?;
+        wres::act_quant(st, &mut b.xq, n, dim)?;
+    }
+    let xq = if cfg.fp8_linears { &b.xq } else { &b.input };
+    a.wq.run(cfg.geom, st, xq, &mut b.aq, &mut b.lin_ws, n)?;
+    a.wk.run(cfg.geom, st, xq, &mut b.ak, &mut b.lin_ws, n)?;
+    a.wv.run(cfg.geom, st, xq, &mut b.av, &mut b.lin_ws, n)?;
+    nck_dsa::q_norm_for(cfg.geom, st, &b.input, dim, &i.q_norm_w, &i.q_norm_b, DSA_NORM_EPS, &mut b.iq_in, dim, n)?;
+    if cfg.fp8_linears {
+        wres::act_quant(st, &mut b.iq_in, n, dim)?;
+    }
+    bf16_linear(st, &b.iq_in, wq_b.unwrap_or(&i.wq_b), &mut b.iq, &mut b.lin_f32, n, dim, iq)?;
+    bf16_linear(st, &b.input, &i.wk, &mut b.ik, &mut b.lin_f32, n, dim, nck_dsa::ID)?;
+    bf16_linear(st, &b.input, &i.weights_proj, &mut b.iw, &mut b.lin_f32, n, dim, ih)?;
     let inputs = DsaInputs {
-        q: (&b.aq, DSA_Q),
+        q: (&b.aq, q),
         k: (&b.ak, DSA_KV),
         v: (&b.av, DSA_KV),
         indexer: Some(IndexerInputs {
             ik: (&b.ik, nck_dsa::ID),
-            iw: (&b.iw, nck_dsa::IH),
-            iq: (&b.iq, IDX_Q),
+            iw: (&b.iw, ih),
+            iq: (&b.iq, iq),
             ln_w: &i.k_norm_w,
             ln_b: &i.k_norm_b,
             eps: DSA_NORM_EPS,
@@ -834,19 +950,41 @@ fn attention_kernels(
     };
     let pages = DsaPages { kv: kv_pages, ik: Some(ik_pages) };
     let sel = Select::Own(selection);
-    nck_dsa::sublayer(st, pages, table, r, &inputs, sel, dsa_scratch, &mut b.ao, DSA_Q)?;
-    wres::act_quant(st, &mut b.ao, n, DSA_Q)?;
-    linear(st, &a.wo, &b.ao, &mut b.out, &mut b.lin_ws, n)?;
+    nck_dsa::sublayer_as(
+        kept_rows(cfg),
+        cfg.geom,
+        gather.share().attn_heads().len(),
+        st,
+        pages,
+        table,
+        r,
+        &inputs,
+        sel,
+        dsa_scratch,
+        &mut b.ao,
+        q,
+    )?;
+    gather.columns(st, Columns::AttnOut, &mut b.ao, n)?;
+    if cfg.fp8_linears {
+        wres::act_quant(st, &mut b.ao, n, gather.share().whole_width(Columns::AttnOut))?;
+    }
+    a.wo.run(cfg.geom, st, &b.ao, &mut b.out, &mut b.lin_ws, n)?;
     Ok(())
 }
 
+/// The form of the block's cached K and V rows, one for the cache's whole life ([`super::config::MtpShape::kv`]).
+fn kept_rows(cfg: &NemoChonkConfig) -> nck_dsa::KvRows {
+    cfg.mtp.map_or_else(Default::default, |m| m.kv).rows()
+}
+
 /// What [`attention_kernels`] writes into the block's cache for `r`'s rows of `b.input`, and nothing else: k and v from the
-/// FP8-rounded input, the indexer's key from the input, then [`nck_dsa::kv_write`] and [`nck_dsa::ik_write`] as
+/// FP8-rounded input, the indexer's key from the input, then [`nck_dsa::kv_write_as`] and [`nck_dsa::ik_write`] as
 /// [`nck_dsa::sublayer`] runs them (it writes a call's rows before it selects, and the writes read only the row itself).
 #[allow(clippy::too_many_arguments)]
 fn cache_writes(
     st: &Stream,
     w: &MtpWeights,
+    cfg: &NemoChonkConfig,
     b: &mut Bufs,
     kv_pages: &mut DevBuf,
     ik_pages: &mut DevBuf,
@@ -856,36 +994,18 @@ fn cache_writes(
 ) -> R<()> {
     let a = &w.attention;
     let i = &a.indexer;
-    b.xq.copy_2d_from(0, DIM * 2, &b.input, 0, DIM * 2, DIM * 2, n, st)?;
-    wres::act_quant(st, &mut b.xq, n, DIM)?;
-    linear(st, &a.wk, &b.xq, &mut b.ak, &mut b.lin_ws, n)?;
-    linear(st, &a.wv, &b.xq, &mut b.av, &mut b.lin_ws, n)?;
-    bf16_linear(st, &b.input, &i.wk, &mut b.ik, &mut b.lin_f32, n, nck_dsa::ID)?;
-    nck_dsa::kv_write(st, &b.ak, DSA_KV, &b.av, DSA_KV, kv_pages, table, r)?;
+    let dim = cfg.geom.dim;
+    if cfg.fp8_linears {
+        b.xq.copy_2d_from(0, dim * 2, &b.input, 0, dim * 2, dim * 2, n, st)?;
+        wres::act_quant(st, &mut b.xq, n, dim)?;
+    }
+    let xq = if cfg.fp8_linears { &b.xq } else { &b.input };
+    a.wk.run(cfg.geom, st, xq, &mut b.ak, &mut b.lin_ws, n)?;
+    a.wv.run(cfg.geom, st, xq, &mut b.av, &mut b.lin_ws, n)?;
+    bf16_linear(st, &b.input, &i.wk, &mut b.ik, &mut b.lin_f32, n, dim, nck_dsa::ID)?;
+    nck_dsa::kv_write_as(kept_rows(cfg), st, &b.ak, DSA_KV, &b.av, DSA_KV, kv_pages, table, r)?;
     nck_dsa::ik_write(st, &b.ik, nck_dsa::ID, &i.k_norm_w, &i.k_norm_b, DSA_NORM_EPS, ik_pages, table, r)?;
     Ok(())
-}
-
-/// The router and the routed experts of the block on `b.input` (the shortcut rows), into `b.out` (the trunk's `routed` step
-/// for step). Only queues device work.
-struct Routed<'a> {
-    w: &'a super::weights::MoeWeights,
-    experts: &'a Experts,
-    scale: f32,
-    eps: f32,
-}
-
-impl Routed<'_> {
-    fn run(&self, st: &Stream, b: &mut Bufs, scratch: &mut Scratch, n: usize) -> R<()> {
-        let w = self.w;
-        nmc_ffn::router_logits(st, &b.input, &w.gate, &mut b.logits, n)?;
-        nmc_ffn::route(st, &b.logits, &w.router_bias, self.scale, &mut b.pick, &mut b.weights, n)?;
-        linear(st, &w.down, &b.input, &mut b.z, &mut b.lin_ws, n)?;
-        wres::act_quant(st, &mut b.z, n, nmc_ffn::LATENT)?;
-        self.experts.run(&b.z, Dtype::BF16, &b.pick, n, &mut b.expert_y, scratch, st)?;
-        nmc_ffn::combine_norm(st, &b.expert_y, &b.weights, &w.expert_norm, self.eps, &mut b.zn, n)?;
-        linear(st, &w.up, &b.zn, &mut b.out, &mut b.lin_ws, n)
-    }
 }
 
 /// The argmax of a row (the lowest id among equal maxima; NaN never wins) and its gap to the runner-up.
@@ -907,7 +1027,13 @@ pub fn argmax_margin(r: &[f32]) -> (u32, f32) {
 /// engine's backends report a lost device.
 impl MtpOps for DeviceMtp<'_> {
     fn dim(&self) -> usize {
-        DIM
+        self.cfg.geom.dim
+    }
+    fn fp8_linears(&self) -> bool {
+        self.cfg.fp8_linears
+    }
+    fn shortcut(&self) -> bool {
+        self.w.moe.shortcut_read.is_some()
     }
     fn embed_norm(&mut self, tokens: &[u32]) -> Vec<f32> {
         self.try_embed_norm(tokens).unwrap_or_else(|e| panic!("{e}"))
@@ -920,8 +1046,9 @@ impl MtpOps for DeviceMtp<'_> {
             Norm::Shortcut => &self.norms[4],
             Norm::Out => &self.norms[5],
         };
+        let dim = self.cfg.geom.dim;
         let mut out = vec![0f32; x.len()];
-        for (r, o) in x.chunks_exact(DIM).zip(out.chunks_exact_mut(DIM)) {
+        for (r, o) in x.chunks_exact(dim).zip(out.chunks_exact_mut(dim)) {
             rms_plain(r, w, self.eps, o);
         }
         out
@@ -952,7 +1079,7 @@ impl MtpOps for DeviceMtp<'_> {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::super::forward::tests::{dsa_weights, exl3, f32_buf, ids, moe_weights, small, Rng, VOCAB, WINDOW};
+    use super::super::forward::tests::{dim, dsa_weights, exl3, f32_buf, ids, mtp_moe_weights, small, Rng, VOCAB, WINDOW};
     use super::super::forward::Forward;
     use super::super::mtp::{draft_round, DraftJob, MtpCursor};
     use super::super::weights::NemoChonkWeights;
@@ -963,12 +1090,12 @@ pub(super) mod tests {
 
     fn mtp_weights(r: &mut Rng, cfg: &NemoChonkConfig) -> MtpWeights {
         MtpWeights {
-            linear: exl3(r, 2 * DIM, DIM, 4),
-            norm_e: f32_buf(r, DIM, 0.5, 1.5),
-            norm_h: f32_buf(r, DIM, 0.5, 1.5),
-            norm_out: f32_buf(r, DIM, 0.5, 1.5),
+            linear: exl3(r, 2 * dim(), dim(), if dim() == 3072 { 4 } else { 6 }).into(),
+            norm_e: f32_buf(r, dim(), 0.5, 1.5),
+            norm_h: f32_buf(r, dim(), 0.5, 1.5),
+            norm_out: f32_buf(r, dim(), 0.5, 1.5),
             attention: dsa_weights(r),
-            moe: moe_weights(r, cfg),
+            moe: mtp_moe_weights(r, cfg),
         }
     }
 
@@ -990,13 +1117,13 @@ pub(super) mod tests {
     #[test]
     fn a_round_refuses_a_hidden_row_outside_its_buffer() {
         if !gb_cuda::rt::device_available() {
-            eprintln!("SKIP: no CUDA device");
+            eprintln!("no CUDA device: skipping");
             return;
         }
         let (cfg, w, mw) = setup();
         let st = Stream::new().unwrap();
         let mut m = DeviceMtp::new(&cfg, &mw, &w.embed, &w.head, 1, WINDOW).unwrap();
-        let hidden = DevBuf::zeroed(4 * DIM * 2).unwrap();
+        let hidden = DevBuf::zeroed(4 * dim() * 2).unwrap();
         let cursors = [MtpCursor::default()];
         let mut inputs = |rows: &[usize]| {
             let job = DeviceJob { slot: 0, tokens: &[1, 2, 3], hidden_rows: rows, depth: 1 };
@@ -1006,6 +1133,141 @@ pub(super) mod tests {
         let e = inputs(&[0, 4]).unwrap_err().to_string();
         assert!(e.contains("hidden row 4 of a buffer of 4 rows"), "{e}");
         st.sync().unwrap();
+    }
+
+    /// One rank whose exchange fails when it is armed, behind work it queued on the block's stream: long copies, then a mark in host memory
+    /// the test reads without a CUDA call (a call could wait for the stream by itself).
+    struct FailingGather {
+        one: OneRank,
+        armed: std::sync::atomic::AtomicBool,
+        /// What the long copies move, and the word the mark is copied from.
+        work: std::sync::Mutex<(DevBuf, DevBuf)>,
+        mark: Block,
+    }
+
+    impl FailingGather {
+        const HALF: usize = 32 << 20;
+
+        fn new(cfg: &NemoChonkConfig) -> Self {
+            let mark = Block::alloc_mapped_host(4).unwrap();
+            // SAFETY: four bytes of pinned host memory, nothing queued over them
+            unsafe { (mark.host_ptr_at(0) as *mut u32).write_volatile(0) };
+            Self {
+                one: OneRank::new(cfg),
+                armed: false.into(),
+                work: (DevBuf::zeroed(2 * Self::HALF).unwrap(), DevBuf::from_slice(&[1u32]).unwrap()).into(),
+                mark,
+            }
+        }
+
+        fn arm(&self, on: bool) {
+            self.armed.store(on, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        /// Whether the work queued before the failure is done; the next failure marks its own.
+        fn done(&self) -> bool {
+            let word = self.mark.host_ptr_at(0) as *mut u32;
+            // SAFETY: as above; the device writes the word once a failure, and nothing is queued over it once it reads 1
+            unsafe {
+                let done = word.read_volatile() == 1;
+                if done {
+                    word.write_volatile(0);
+                }
+                done
+            }
+        }
+    }
+
+    impl Gather for FailingGather {
+        fn share(&self) -> &super::super::split::Share {
+            self.one.share()
+        }
+        fn columns(&self, st: &Stream, at: Columns, buf: &mut DevBuf, rows: usize) -> R<()> {
+            if !self.armed.load(std::sync::atomic::Ordering::SeqCst) {
+                return self.one.columns(st, at, buf, rows);
+            }
+            let mut work = self.work.lock().unwrap();
+            for i in 0..400 {
+                let (to, from) = if i % 2 == 0 { (0, Self::HALF) } else { (Self::HALF, 0) };
+                work.0.copy_within(to, from, Self::HALF, st)?;
+            }
+            // SAFETY: the mark is pinned and lives as long as the test's gather; the word is four device bytes
+            unsafe { st.memcpy_d2h_async(self.mark.host_ptr_at(0), work.1.ptr(), 4)? };
+            shape("an injected failure".into())
+        }
+        fn routed(
+            &self,
+            st: &Stream,
+            r: super::super::split::Routed<'_>,
+            zn: &mut DevBuf,
+            shared: Option<&mut DevBuf>,
+            rows: usize,
+        ) -> R<()> {
+            self.one.routed(st, r, zn, shared, rows)
+        }
+        fn logits(&self, st: &Stream, logits: &mut DevBuf, rows: usize, vocab: usize) -> R<()> {
+            self.one.logits(st, logits, rows, vocab)
+        }
+        fn scan(&self, rows: usize, keys: usize) -> Option<std::ops::Range<usize>> {
+            self.one.scan(rows, keys)
+        }
+        fn selection(
+            &self,
+            st: &Stream,
+            own: std::ops::Range<usize>,
+            idx: &mut DevBuf,
+            count: &mut DevBuf,
+            rows: usize,
+        ) -> R<()> {
+            self.one.selection(st, own, idx, count, rows)
+        }
+    }
+
+    /// The rule the page pool rests on: a call of the block that fails after its kernels are queued leaves its own stream idle. Its pages
+    /// then go to another slot with a rewrite of the table on the forward's stream alone, and the new holder's rows are the bits of a
+    /// block that never failed.
+    #[test]
+    fn a_failed_call_leaves_the_blocks_stream_idle() {
+        if !gb_cuda::rt::device_available() {
+            eprintln!("no CUDA device: skipping");
+            return;
+        }
+        let (cfg, w, mw) = setup();
+        let st = Stream::new().unwrap();
+        let rows = nck_dsa::PAGE + 40;
+        let x: Vec<f32> = {
+            let mut r = Rng(0x6964_6c65);
+            (0..2 * rows * dim()).map(|_| r.uniform(-0.5, 0.5)).collect()
+        };
+        let (failed_x, next_x) = x.split_at(rows * dim());
+        let run = |fail: bool| {
+            let trunk = Arc::new(OneRank::new(&cfg));
+            let mut f = Forward::with_pages(&cfg, &w, 2, WINDOW, 128, trunk, Some(WINDOW.div_ceil(nck_dsa::PAGE))).unwrap();
+            let gather = Arc::new(FailingGather::new(&cfg));
+            let mut m = DeviceMtp::with_table(&cfg, &mw, &w.embed, &w.head, 2, WINDOW, gather.clone(), f.pool_table()).unwrap();
+            let at = |slot: usize| (0..rows).map(|p| (slot, p)).collect::<Vec<_>>();
+            let held = |f: &Forward, slot: usize| {
+                f.pool.as_ref().unwrap().kv.blocks_of(slot).iter().copied().collect::<std::collections::BTreeSet<_>>()
+            };
+            f.reserve(&st, &[(0, rows)]).unwrap();
+            let pages = held(&f, 0);
+            if fail {
+                gather.arm(true);
+                // the rule by itself: nothing is freed on the way out, and a free may wait for the device in the rule's place
+                let e = m.on_own_stream(|m| m.gather.columns(&m.st, Columns::DenseOut, &mut m.b.out, 1)).unwrap_err().to_string();
+                assert!(gather.done(), "the stream was busy when the failed body returned");
+                assert!(e.contains("an injected failure"), "{e}");
+                let e = m.try_attention(&at(0), failed_x).unwrap_err().to_string();
+                assert!(gather.done(), "the failed call returned with its kernels still queued");
+                assert!(e.contains("an injected failure"), "{e}");
+                gather.arm(false);
+            }
+            f.free_slot(0);
+            f.reserve(&st, &[(1, rows)]).unwrap();
+            assert_eq!(pages, held(&f, 1), "the other slot took other pages");
+            m.try_attention(&at(1), next_x).unwrap().iter().map(|v| v.to_bits()).collect::<Vec<u32>>()
+        };
+        assert!(run(true) == run(false), "the rows of the pages' next holder depend on the call that failed");
     }
 
     fn row_bits(f: &Forward, st: &Stream, row: usize) -> Vec<u32> {
@@ -1020,7 +1282,7 @@ pub(super) mod tests {
 
     fn hidden_rows(f: &Forward, st: &Stream, rows: usize) -> Vec<f32> {
         st.sync().unwrap();
-        from_bf16_bits(&f.hidden().to_vec::<u16>().unwrap()[..rows * DIM])
+        from_bf16_bits(&f.hidden().to_vec::<u16>().unwrap()[..rows * dim()])
     }
 
     /// Greedy serial decode, one row a call after a 128-row-call prompt: the sequence and, per generated token, the bits of the
@@ -1095,8 +1357,8 @@ pub(super) mod tests {
                 let mut host = vec![];
                 let mut idx: Vec<Vec<usize>> = vec![];
                 for &i in &live {
-                    let n = ss[i].pending.len() / DIM;
-                    let at = if upload { host.len() / DIM } else { ss[i].hidden_at.unwrap() };
+                    let n = ss[i].pending.len() / dim();
+                    let at = if upload { host.len() / dim() } else { ss[i].hidden_at.unwrap() };
                     idx.push((at..at + n).collect());
                     host.extend_from_slice(&ss[i].pending);
                 }
@@ -1160,7 +1422,7 @@ pub(super) mod tests {
                 let s = &mut ss[i];
                 s.toks.extend(new);
                 s.rows.extend(rows);
-                s.pending = hid[b * DIM..(b + k) * DIM].to_vec();
+                s.pending = hid[b * dim()..(b + k) * dim()].to_vec();
                 s.hidden_at = Some(b);
                 s.keeps.push(k);
             }
@@ -1195,29 +1457,29 @@ pub(super) mod tests {
     #[test]
     fn the_device_norms_and_argmax_are_the_host_glue_bits() {
         if !gb_cuda::rt::device_available() {
-            eprintln!("SKIP: no CUDA device");
+            eprintln!("no CUDA device: skipping");
             return;
         }
         let st = Stream::new().unwrap();
         let mut r = Rng(0x6e6f_726d);
         let rows = 5;
         let host_bf16 = |n: usize, mag: f32, r: &mut Rng| -> Vec<f32> { (0..n).map(|_| bf16(r.uniform(-mag, mag))).collect() };
-        let w: Vec<f32> = (0..DIM).map(|_| r.uniform(0.5, 1.5)).collect();
+        let w: Vec<f32> = (0..dim()).map(|_| r.uniform(0.5, 1.5)).collect();
         let wd = DevBuf::from_slice(&w).unwrap();
         let eps = 1e-6;
-        let table = host_bf16(9 * DIM, 3.0, &mut r);
-        let a = host_bf16(rows * DIM, 2.0, &mut r);
-        let b = host_bf16(rows * DIM, 2.0, &mut r);
-        let c = host_bf16(rows * DIM, 2.0, &mut r);
+        let table = host_bf16(9 * dim(), 3.0, &mut r);
+        let a = host_bf16(rows * dim(), 2.0, &mut r);
+        let b = host_bf16(rows * dim(), 2.0, &mut r);
+        let c = host_bf16(rows * dim(), 2.0, &mut r);
         let up = |x: &[f32]| DevBuf::from_slice(&to_bf16_bits(x)).unwrap();
         let (td, ad, bd, cd) = (up(&table), up(&a), up(&b), up(&c));
         let src: Vec<i32> = vec![7, 0, 7, 3, 8];
         let sd = DevBuf::from_slice(&src).unwrap();
-        let mut out = DevBuf::zeroed(rows * 2 * DIM * 2).unwrap();
-        let mut aux = DevBuf::zeroed(rows * DIM * 2).unwrap();
+        let mut out = DevBuf::zeroed(rows * 2 * dim() * 2).unwrap();
+        let mut aux = DevBuf::zeroed(rows * dim() * 2).unwrap();
         let rms_rows = |x: &[f32]| -> Vec<f32> {
             let mut o = vec![0f32; x.len()];
-            for (xr, or) in x.chunks_exact(DIM).zip(o.chunks_exact_mut(DIM)) {
+            for (xr, or) in x.chunks_exact(dim()).zip(o.chunks_exact_mut(dim())) {
                 rms_plain(xr, &w, eps, or);
             }
             o
@@ -1225,23 +1487,32 @@ pub(super) mod tests {
         let got = |out: &DevBuf, at: usize, stride: usize| -> Vec<f32> {
             st.sync().unwrap();
             let v = from_bf16_bits(&out.to_vec::<u16>().unwrap());
-            (0..rows).flat_map(|i| v[at + i * stride..at + i * stride + DIM].to_vec()).collect()
+            (0..rows).flat_map(|i| v[at + i * stride..at + i * stride + dim()].to_vec()).collect()
         };
         let bits = |x: &[f32]| x.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
         // gathered rows, into the second half of 2 x 3072 rows
-        nck_mtp::norm(&st, NormIn::Rows { a: &td, stride: DIM, src: Some((&sd, 9)) }, &wd, eps, &mut out, DIM, 2 * DIM, rows)
-            .unwrap();
-        let x: Vec<f32> = src.iter().flat_map(|&i| table[i as usize * DIM..(i as usize + 1) * DIM].to_vec()).collect();
-        assert_eq!(bits(&got(&out, DIM, 2 * DIM)), bits(&rms_rows(&x)), "gathered rows");
+        nck_mtp::norm(
+            &st,
+            NormIn::Rows { a: &td, stride: dim(), src: Some((&sd, 9)) },
+            &wd,
+            eps,
+            &mut out,
+            dim(),
+            2 * dim(),
+            rows,
+        )
+        .unwrap();
+        let x: Vec<f32> = src.iter().flat_map(|&i| table[i as usize * dim()..(i as usize + 1) * dim()].to_vec()).collect();
+        assert_eq!(bits(&got(&out, dim(), 2 * dim())), bits(&rms_rows(&x)), "gathered rows");
         // a + b, with bf16(a + b) kept
-        nck_mtp::norm(&st, NormIn::Sum { a: &ad, b: &bd, rounded: &mut aux }, &wd, eps, &mut out, 0, DIM, rows).unwrap();
+        nck_mtp::norm(&st, NormIn::Sum { a: &ad, b: &bd, rounded: &mut aux }, &wd, eps, &mut out, 0, dim(), rows).unwrap();
         let s: Vec<f32> = a.iter().zip(&b).map(|(x, y)| x + y).collect();
-        assert_eq!(bits(&got(&out, 0, DIM)), bits(&rms_rows(&s)), "a + b");
-        assert_eq!(bits(&got(&aux, 0, DIM)), bits(&s.iter().map(|v| bf16(*v)).collect::<Vec<_>>()), "bf16(a + b)");
+        assert_eq!(bits(&got(&out, 0, dim())), bits(&rms_rows(&s)), "a + b");
+        assert_eq!(bits(&got(&aux, 0, dim())), bits(&s.iter().map(|v| bf16(*v)).collect::<Vec<_>>()), "bf16(a + b)");
         // bf16(a + b) + c
-        nck_mtp::norm(&st, NormIn::SumThenAdd { a: &ad, b: &bd, c: &cd }, &wd, eps, &mut out, 0, DIM, rows).unwrap();
+        nck_mtp::norm(&st, NormIn::SumThenAdd { a: &ad, b: &bd, c: &cd }, &wd, eps, &mut out, 0, dim(), rows).unwrap();
         let f: Vec<f32> = a.iter().zip(&b).zip(&c).map(|((x, y), z)| bf16(x + y) + z).collect();
-        assert_eq!(bits(&got(&out, 0, DIM)), bits(&rms_rows(&f)), "bf16(a + b) + c");
+        assert_eq!(bits(&got(&out, 0, dim())), bits(&rms_rows(&f)), "bf16(a + b) + c");
         // argmax and margin
         let vocab = 70_001;
         let mut l: Vec<f32> = (0..8 * vocab).map(|_| r.uniform(-30.0, 30.0)).collect();
@@ -1277,7 +1548,7 @@ pub(super) mod tests {
     #[test]
     fn a_device_round_equals_the_host_glue_round() {
         if !gb_cuda::rt::device_available() {
-            eprintln!("SKIP: no CUDA device");
+            eprintln!("no CUDA device: skipping");
             return;
         }
         let (cfg, w, mw) = setup();
@@ -1318,11 +1589,11 @@ pub(super) mod tests {
     }
 
     /// The memory plan prices what the drafter allocates, byte for byte: its call buffers and workspaces, its block table a
-    /// slot, and its cache pages at 660 B a token.
+    /// slot, and its cache pages at 660 B a token (1,156 with BF16 rows).
     #[test]
     fn the_priced_drafter_bytes_equal_the_allocated_bytes() {
         if !gb_cuda::rt::device_available() {
-            eprintln!("SKIP: no CUDA device");
+            eprintln!("no CUDA device: skipping");
             return;
         }
         use super::super::memory::{drafter_buffer_lines, drafter_table_bytes_per_slot};
@@ -1334,7 +1605,11 @@ pub(super) mod tests {
             let priced: u64 = lines.iter().map(|l| l.1).sum();
             assert_eq!(buffers as u64, priced, "{slots} slots of {window}: {lines:?}");
             assert_eq!(table as u64, slots as u64 * drafter_table_bytes_per_slot(window as u64));
-            assert_eq!(pages, slots * window.div_ceil(nck_dsa::PAGE) * nck_dsa::PAGE * 660);
+            let token = match m.kv_rows() {
+                nck_dsa::KvRows::Fp8 => 660,
+                nck_dsa::KvRows::Bf16 => 1_156,
+            };
+            assert_eq!(pages, slots * window.div_ceil(nck_dsa::PAGE) * nck_dsa::PAGE * token);
         }
     }
 
@@ -1344,7 +1619,7 @@ pub(super) mod tests {
     #[test]
     fn drafted_decode_equals_serial_decode() {
         if !gb_cuda::rt::device_available() {
-            eprintln!("SKIP: no CUDA device");
+            eprintln!("no CUDA device: skipping");
             return;
         }
         let (cfg, w, mw) = setup();
@@ -1390,7 +1665,7 @@ pub(super) mod tests {
     #[test]
     fn two_streams_drafted_together_get_their_solo_bits() {
         if !gb_cuda::rt::device_available() {
-            eprintln!("SKIP: no CUDA device");
+            eprintln!("no CUDA device: skipping");
             return;
         }
         let (cfg, w, mw) = setup();
@@ -1426,7 +1701,7 @@ pub(super) mod tests {
     #[test]
     fn a_long_catch_up_equals_the_same_rows_fed_over_rounds() {
         if !gb_cuda::rt::device_available() {
-            eprintln!("SKIP: no CUDA device");
+            eprintln!("no CUDA device: skipping");
             return;
         }
         let (cfg, w, mw) = setup();
@@ -1446,7 +1721,7 @@ pub(super) mod tests {
         for step in [2usize, 1, 77, 130, 5, 300, 2, 1_000, 129].iter().cycle() {
             len = (len + step).min(toks.len());
             let start = cur[0].done;
-            let job = DraftJob { slot: 0, tokens: &toks[..len], hidden: &hid[start * DIM..(len - 1) * DIM], depth: DEPTH };
+            let job = DraftJob { slot: 0, tokens: &toks[..len], hidden: &hid[start * dim()..(len - 1) * dim()], depth: DEPTH };
             last = draft_round(&mut m, &mut cur, &[job]).pop().unwrap();
             if len == toks.len() {
                 break;
@@ -1471,7 +1746,7 @@ pub(super) mod tests {
     #[ignore]
     fn golden_nemochonk_mtp_hashes() {
         if !gb_cuda::rt::device_available() {
-            eprintln!("SKIP: no CUDA device");
+            eprintln!("no CUDA device: skipping");
             return;
         }
         let path = std::env::var("REXL3_GOLDEN_OUT").expect("REXL3_GOLDEN_OUT");
@@ -1520,5 +1795,30 @@ pub(super) mod tests {
             );
         }
         std::fs::write(path, out).unwrap();
+    }
+
+    /// [`golden_nemochonk_mtp_hashes`] at the 422B model's widths, against `testdata/gpu/golden_nemochonk_flash_mtp.txt`.
+    #[test]
+    #[ignore]
+    fn golden_nemochonk_flash_mtp_hashes() {
+        crate::families::nemochonk::forward::tests::on_flash(golden_nemochonk_mtp_hashes)
+    }
+
+    use crate::families::nemochonk::forward::tests::also_on_flash;
+    also_on_flash! {
+        a_device_round_equals_the_host_glue_round,
+        the_priced_drafter_bytes_equal_the_allocated_bytes,
+        drafted_decode_equals_serial_decode,
+        two_streams_drafted_together_get_their_solo_bits,
+        a_long_catch_up_equals_the_same_rows_fed_over_rounds,
+    }
+
+    use crate::families::nemochonk::forward::tests::also_on_bf16_rows;
+    also_on_bf16_rows! {
+        a_device_round_equals_the_host_glue_round,
+        the_priced_drafter_bytes_equal_the_allocated_bytes,
+        drafted_decode_equals_serial_decode,
+        two_streams_drafted_together_get_their_solo_bits,
+        a_long_catch_up_equals_the_same_rows_fed_over_rounds,
     }
 }

@@ -2559,13 +2559,7 @@ __global__ void candidate_select_kernel(const float* bscore, uint8_t* mask, int 
     }
     if (tid == 0) {
         thr = rlo;
-        int gt = 0;
-        for (int b = 0; b < n_blocks; ++b) {
-            if (key_of(brow[b]) > rlo) {
-                ++gt;
-            }
-        }
-        above = keep - gt;
+        above = rneed;  // what the radix passes still need at the threshold == keep - count(> threshold)
     }
     __syncthreads();
     const uint32_t t = thr;

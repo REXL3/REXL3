@@ -3128,6 +3128,12 @@ mod gpu_exl3_prefill_arena {
     use gb_exl3::f16::{f16_to_f64, f64_to_f16};
     use gb_exl3::{Bits, Codebook};
 
+    /// `DevBuf::from_slice` and `DevBuf::zeroed` run on the default stream, which a non-blocking stream does not wait for: a small
+    /// upload can still be in flight when they return. Call this between filling a buffer and the launch that reads it.
+    fn setup_landed() {
+        gb_cuda::rt::device_sync().expect("device sync");
+    }
+
     fn synth(k: usize, n: usize, k2: usize, seed: u64) -> Exl3Weights {
         let mut r = Rng(seed);
         let words = k * n * k2 / 32;
@@ -3392,6 +3398,7 @@ mod gpu_exl3_prefill_arena {
                 .collect();
             let run = |w: &[Fp8Weights]| -> Vec<Vec<u16>> {
                 let mut ys: Vec<DevBuf> = shapes.iter().map(|&(_, n)| DevBuf::zeroed(m * n * 2).expect("y")).collect();
+                setup_landed();
                 for _ in 0..3 {
                     for i in 0..shapes.len() {
                         w[i].forward(&xs[i], &mut ys[i], m, Dtype::F16, &st).expect("forward");
@@ -3439,6 +3446,7 @@ mod gpu_exl3_prefill_arena {
         gb_cuda::rt::device_sync().unwrap();
 
         let mut y_full = DevBuf::zeroed(m * n * 2).expect("y");
+        setup_landed();
         w.forward_prefill_with_arena(&xv, &mut y_full, m, Dtype::F16, Some(&mut arena), &st).expect("full arena prefill");
         st.sync().expect("sync");
         assert!(pre.to_vec::<u8>().unwrap().iter().all(|&b| b == 0xA5), "the guard page before the arena was written");
@@ -3449,6 +3457,7 @@ mod gpu_exl3_prefill_arena {
         for &cut in &[1usize, 7, 48, 512] {
             let xcut = DevBuf::from_slice(&xb[..cut * k]).expect("xcut");
             let mut ycut = DevBuf::zeroed(cut * n * 2).expect("ycut");
+            setup_landed();
             w.forward_prefill_with_arena(&xcut, &mut ycut, cut, Dtype::F16, Some(&mut arena), &st).expect("cut prefill");
             st.sync().expect("sync");
             let got = ycut.to_vec::<u16>().unwrap();
@@ -3459,6 +3468,7 @@ mod gpu_exl3_prefill_arena {
         // E4M3 tolerance against the decode-chunked reference
         let mut ws = DevBuf::alloc(w_ref.workspace_bytes(exl3_linear::MAX_DECODE_ROWS).max(256)).expect("ws");
         let mut y_ref = DevBuf::zeroed(m * n * 2).expect("y_ref");
+        setup_landed();
         w_ref.forward_chunked(&xv, &mut y_ref, m, Dtype::F16, Dtype::F16, &mut ws, &st).expect("chunked ref");
         st.sync().expect("sync");
         let reference = y_ref.to_vec::<u16>().unwrap();
@@ -3490,6 +3500,7 @@ mod gpu_exl3_prefill_arena {
         assert!(need_q > 0 && need_q <= need);
         let xq_dev = DevBuf::from_slice(&xb[..qm * k]).expect("xq");
         let mut q_full = DevBuf::zeroed(qm * n * 2).expect("q_full");
+        setup_landed();
         for &do_rot in &[false, true] {
             let rope = QRopeEpilogue { cos: &dcos, sin: &dsin, table_stride: 32, pos0: 0, pos_step: 1, do_rot, row_pos: None };
             let fused = w
@@ -3500,6 +3511,7 @@ mod gpu_exl3_prefill_arena {
             let fused_bits = q_full.to_vec::<u16>().unwrap();
             // unfused chain: forward_prefill_with_arena then q_rope_rot_f16_routed
             let mut q_chain = DevBuf::zeroed(qm * n * 2).expect("q_chain");
+            setup_landed();
             w.forward_prefill_with_arena(&xq_dev, &mut q_chain, qm, Dtype::F16, Some(&mut arena), &st).expect("unfused");
             let rc = q_rope_rot_f16_routed(
                 q_chain.ptr(),
@@ -3523,6 +3535,7 @@ mod gpu_exl3_prefill_arena {
             for &cut in &[1usize, 7, 48] {
                 let xc = DevBuf::from_slice(&xb[..cut * k]).expect("xc");
                 let mut qc = DevBuf::zeroed(cut * n * 2).expect("qc");
+                setup_landed();
                 let rc = w
                     .forward_exl3_qrope_with_arena(&xc, &mut qc, cut, Dtype::F16, &rope, Some(&mut arena), &st)
                     .expect("cut qrope");
@@ -3555,6 +3568,7 @@ mod gpu_exl3_prefill_arena {
         let pxd = DevBuf::from_slice(&px).expect("px");
         let mut a1 = DevBuf::zeroed(16 * pn * 2).expect("a1");
         let mut a2 = DevBuf::zeroed(16 * pn * 2).expect("a2");
+        setup_landed();
         plain.forward_prefill_with_arena(&pxd, &mut a1, 16, Dtype::F16, None, &st).expect("arena path");
         plain.forward_force(&pxd, &mut a2, 16, Dtype::F16, &st).expect("force path");
         st.sync().expect("sync");
@@ -3592,6 +3606,7 @@ mod gpu_exl3_prefill_arena {
         let mut gate = DevBuf::zeroed(rows * inter * 2).expect("gate");
         let mut up = DevBuf::zeroed(rows * inter * 2).expect("up");
         let mut out2 = DevBuf::zeroed(rows * dim * 2).expect("out2");
+        setup_landed();
         Fp8Weights::forward_pair_prefill_with_arena(
             &w1,
             &mut gate,
@@ -3620,4 +3635,52 @@ mod gpu_exl3_prefill_arena {
             "the shared-expert EXL3 projection must have written scratch through sc.ffn_exl3_arena"
         );
     }
+}
+
+// ------------------------------------------------------------------------------------------------ decode overhead
+// The level-1 candidate mask uses the radix passes' residual need as the tie count, not a second scan of every
+// block. Same mask as the host reference, on widths past the 2,048-block limit and with scores coarse enough that
+// many blocks tie at the threshold. GPU test: prints `not run: no device` and returns when there is no GPU.
+#[test]
+fn candidate_mask_matches_host_with_ties() {
+    if !device_available() {
+        eprintln!("not run: no device");
+        return;
+    }
+    const BLOCK: usize = 8;
+    const KEEP: usize = 2048;
+    let st = Stream::new().unwrap();
+    let mut rng = Rng(0x41CA);
+    let mut tied_cases = 0;
+    // 16,384 is exactly the limit (nothing is dropped), 16,392 is one block over it; the rest are deep prompts
+    for width in [16_384usize, 16_392, 20_003, 65_536, 131_072, 262_144] {
+        for rows in [1usize, 5, 8] {
+            // `levels` distinct scores: 6 puts thousands of blocks on the threshold, 0 leaves the scores distinct
+            for levels in [0usize, 6, 200] {
+                let mut score = vec![f32::NEG_INFINITY; rows * width];
+                for r in 0..rows {
+                    let reach = width - rows + r + 1; // ratio 1: row r sees `start_pos + r + 1` positions
+                    for s in &mut score[r * width..r * width + reach] {
+                        let v = rng.uniform(-8.0, 8.0);
+                        // `+ 0.0` turns a rounded -0.0 into +0.0: the two compare equal but have different sort keys
+                        *s = if levels == 0 { v } else { (v * levels as f32 / 16.0).round() + 0.0 };
+                    }
+                }
+                let sd = DevBuf::from_slice(&score).unwrap();
+                let mut bscore = DevBuf::zeroed(rows * width.div_ceil(BLOCK) * 4).unwrap();
+                let mut mask = DevBuf::zeroed(rows * width).unwrap();
+                st.sync().unwrap();
+                candidate_blocks_dev(&sd, &mut bscore, &mut mask, width, rows, width, width - rows, 1, KEEP, BLOCK, &st).unwrap();
+                st.sync().unwrap();
+                let got = mask.to_vec::<u8>().unwrap();
+                for r in 0..rows {
+                    let want = select_candidate_blocks(&score[r * width..(r + 1) * width], width - rows + r + 1, KEEP, BLOCK);
+                    let bad = (0..width).filter(|&i| (got[r * width + i] != 0) != want[i]).count();
+                    assert_eq!(bad, 0, "width={width} rows={rows} levels={levels} row={r}: {bad} mask positions differ");
+                }
+                tied_cases += (levels != 0) as usize;
+            }
+        }
+    }
+    println!("candidate mask equals the host reference; {tied_cases} cases with ties");
 }

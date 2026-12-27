@@ -2636,9 +2636,8 @@ impl Dsv41Model {
                     } else {
                         dsv4_hc.partials_and_collapse(&s.streams, site, pre_src, &mut s.moe_out, rows, &mut s.hc, st)?;
                     }
-                    dsv4_hc.finalize(&s.streams, site, rows, &mut s.hc, st)?;
                     let i = pre_index[&(layer, kind)];
-                    gb_cuda::dsv4_attn::plane_write_dev(s.hc.pre(), 0, &s.pre[i].2, rows, hc * 2, 0, st)?;
+                    dsv4_hc.finalize_into(&s.streams, site, &s.pre[i].2, rows, &mut s.hc, st)?;
                 }
                 Op::HcCollapse { .. } => {
                     // Already collapsed inside the immediately preceding Op::HcMixes pass over s.streams!

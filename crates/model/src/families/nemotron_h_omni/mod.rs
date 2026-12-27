@@ -83,6 +83,9 @@ impl ModelFamily for NemotronOmniFamily {
     fn window_rows_adjustable(&self) -> bool {
         true
     }
+    fn kv_tokens_adjustable(&self) -> bool {
+        true
+    }
     /// The server asks this BEFORE `build` and forces `--prefix-cache` off for a family that says no. The answer is the model type's own
     /// (`snapshot.rs`: snapshot, restore and release, proven cached == uncached in `tests/nemotron_omni_prefix_gpu.rs`): one place to flip.
     fn prefix_cache(&self) -> bool {

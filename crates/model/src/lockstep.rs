@@ -1137,6 +1137,9 @@ pub struct Link<C: FamilyCall = NoCall> {
     pub(crate) rx_ready: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     /// Who is on the other end, for messages.
     pub peer: String,
+    /// The family's facts of the follower's Hello, on a link rank 0 admitted ([`accept_group`], [`admit_links`]): for a fact the ranks do not
+    /// have to share but rank 0 has to choose for all of them (the least any rank can hold). `None` on every other link.
+    pub facts: Option<C::Facts>,
     /// A follower's rendezvous authentication that is still to be finished before its first boot message
     /// ([`Link::finish_auth`]; `None` once done, and on every other link).
     pub(crate) auth: Option<crate::tp_auth::FollowerAuth>,
@@ -1252,6 +1255,7 @@ impl<C: FamilyCall> Link<C> {
             }),
             rx_ready,
             peer,
+            facts: None,
             auth: None,
             _call: PhantomData,
         })
@@ -3727,6 +3731,7 @@ impl<'a, C: FamilyCall> Roster<'a, C> {
                     self.fail_boot(Some(link), &msg);
                     return Err(ModelError::Config(msg));
                 }
+                link.facts = Some(remote.family);
                 self.slots[r - 1] = Some(link);
                 Ok(())
             }
@@ -5164,6 +5169,11 @@ mod tests {
         }
     }
 
+    /// How long a follower waits for rank 0 where the test is about rank 0's refusal: longer than rank 0 can need for the whole group
+    /// (`quick().ready` a link). A follower that gave up first, on a machine that stalled for a few seconds, broke the link, and rank 0
+    /// reported that instead of the difference the test looks for.
+    const PATIENT: Duration = Duration::from_secs(60);
+
     #[test]
     fn the_gate_refuses_a_different_pack_a_family_fact_and_a_smaller_pool_by_name_on_every_link() {
         for ranks in [2usize, 4] {
@@ -5181,7 +5191,7 @@ mod tests {
                             _ => g.slots = 2,
                         }
                     }
-                    followers.push(std::thread::spawn(move || handshake(&mut b, Role::Follower, &g, Duration::from_secs(5))));
+                    followers.push(std::thread::spawn(move || handshake(&mut b, Role::Follower, &g, PATIENT)));
                 }
                 let e = admit_links(leader_ends, &gate(0, ranks), &quick()).unwrap_err().to_string();
                 assert!(e.contains(what) && e.contains(&format!("rank {bad}")), "{what}: {e}");
@@ -5313,7 +5323,7 @@ mod tests {
         let mut g = gate(1, 2);
         g.build = build_fingerprint_of("1.0.0-dev", "k", Some("other"), "f00d", 250_000);
         g.nccl = format!("channels=4,proto=default,lib=23007\n{}", nccl_env_lines(&env(&[("NCCL_IB_TC", "105")]), None, None));
-        let f = std::thread::spawn(move || handshake(&mut b, Role::Follower, &g, Duration::from_secs(5)));
+        let f = std::thread::spawn(move || handshake(&mut b, Role::Follower, &g, PATIENT));
         let mut lg = gate(0, 2);
         lg.build = build_fingerprint_of("1.0.0-dev", "k", Some("e45ae8bce7cb"), "beef", 250_000);
         lg.nccl = format!("channels=4,proto=default,lib=23007\n{}", nccl_env_lines(&env(&[("NCCL_IB_TC", "106")]), None, None));

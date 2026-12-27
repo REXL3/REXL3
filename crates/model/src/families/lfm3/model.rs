@@ -2860,10 +2860,10 @@ impl Lfm3Model {
         Ok(bits.chunks(vocab).map(|r| r.iter().map(|&b| f32::from_bits((b as u32) << 16)).collect()).collect())
     }
 
-    /// Why the last-row `full_row` hook is not served (full logits rows are not kept for generation); the
-    /// `prompt_logprobs` readout is served separately through `Backend::score_rows_supported`.
-    pub fn no_full_rows_reason() -> &'static str {
-        "lfm3: full logits rows are not held"
+    /// Row `row` of the last head pass, widened to f32: the values its top-k was cut from.
+    pub fn head_row(&self, row: usize) -> Result<Vec<f32>, CudaError> {
+        self.stream.sync()?;
+        crate::full_row::read_row(&self.scratch.logits, row, super::head_rows::head_layout(&self.cfg))
     }
 }
 

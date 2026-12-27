@@ -1587,6 +1587,28 @@
       "deprecated": false
     },
     {
+      "name": "REXL3_NCK_DRAFTER_KV",
+      "kind": "env",
+      "default": "fp8",
+      "accepted": [
+        "fp8",
+        "bf16"
+      ],
+      "reader": "crates/model/src/families/nemochonk/config.rs:310",
+      "controls": "REXL3_NCK_DRAFTER_KV",
+      "deprecated": false,
+      "capability": "spec"
+    },
+    {
+      "name": "REXL3_NCK_VISION_NANO",
+      "kind": "env",
+      "default": null,
+      "accepted": null,
+      "reader": "crates/model/src/families/nemochonk/engine.rs:1038",
+      "controls": "REXL3_NCK_VISION_NANO",
+      "deprecated": false
+    },
+    {
       "name": "REXL3_NEMO_",
       "kind": "env",
       "default": null,

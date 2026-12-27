@@ -17,7 +17,8 @@
 //!
 //! JSON in the prompt (tool definitions, call arguments, the settings) is written as Python writes it ([`crate::pyjson`]). Text never
 //! becomes a control token: `[INST]` typed by a user is ordinary text. An image is one `[IMG]` placeholder that
-//! [`ChatFormat::place_images`] expands to its grid of `[IMG]`, `[IMG_BREAK]` and `[IMG_END]`.
+//! [`ChatFormat::place_images`] expands to its grid of `[IMG]`, `[IMG_BREAK]` and `[IMG_END]`; the images of a request are taken in the
+//! order of those placeholders ([`image_order`]), which tool results that arrive out of call order change.
 //!
 //! Known differences from the reference: a tool's `parameters` and a response format's schema are not checked against the JSON Schema
 //! Draft 7 meta-schema here (the reference refuses an invalid one), and audio parts are refused (this tokenizer file declares no audio).
@@ -33,6 +34,7 @@ use crate::tekken::{ImageConfig, Settings, Tekken};
 use crate::template::TemplateError;
 use crate::tokenizer::{StreamDecoder, Tok};
 use crate::tools::{ToolCall, ToolSchemas, ToolSyntax};
+use crate::vision::{self, ImageRef, Limits};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -140,14 +142,21 @@ pub enum Seg {
     /// Text, tokenized on its own.
     Text(String),
     /// One image: a single `[IMG]` until the image's size is known.
-    Image,
+    Image(ImageAt),
+}
+
+/// Where the request has an image: its message and its part of that message's content. The prompt may have the images in another order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ImageAt {
+    pub message: usize,
+    pub part: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 enum Part {
     Text(String),
     Think { text: String, closed: bool },
-    Image,
+    Image(ImageAt),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -236,8 +245,8 @@ fn given<'a>(o: &'a Map<String, Value>, key: &str) -> Option<&'a Value> {
     o.get(key).filter(|v| !v.is_null())
 }
 
-/// One content part of a `role` message (a message kind takes only some part types).
-fn read_part(p: &Value, role: Role) -> R<Part> {
+/// One content part of a `role` message (a message kind takes only some part types). `at` is its place in the request.
+fn read_part(p: &Value, role: Role, at: ImageAt) -> R<Part> {
     let o = p.as_object().ok_or_else(|| format!("a content part must be an object, got {}", kind(p)))?;
     let ty = match o.get("type") {
         None | Some(Value::Null) => return Err("a content part must have a type".into()),
@@ -276,19 +285,22 @@ fn read_part(p: &Value, role: Role) -> R<Part> {
             if !has_url {
                 return Err("an image_url part must have a string url".into());
             }
-            Ok(Part::Image)
+            Ok(Part::Image(at))
         }
         "image" | "input_audio" | "audio_url" => Err(format!("a content part of type `{ty}` is not supported by this model")),
         other => Err(format!("`{other}` is not a content part type")),
     }
 }
 
-/// A message's `content`: a string or a list of parts (`None`: null).
-fn read_content(v: &Value, role: Role) -> R<Option<Content>> {
+/// The `content` of the request's message `message`: a string or a list of parts (`None`: null).
+fn read_content(v: &Value, role: Role, message: usize) -> R<Option<Content>> {
     match v {
         Value::Null => Ok(None),
         Value::String(s) => Ok(Some(Content::Str(s.clone()))),
-        Value::Array(parts) => Ok(Some(Content::Parts(parts.iter().map(|p| read_part(p, role)).collect::<R<_>>()?))),
+        Value::Array(parts) => {
+            let part = |(part, p)| read_part(p, role, ImageAt { message, part });
+            Ok(Some(Content::Parts(parts.iter().enumerate().map(part).collect::<R<_>>()?)))
+        }
         other => Err(format!("{} message content must be a string or a list of parts, got {}", role.name(), kind(other))),
     }
 }
@@ -317,7 +329,7 @@ fn read_call(c: &Value) -> R<Call> {
     Ok(Call { id, name, args })
 }
 
-fn read_message(m: &Value) -> R<Msg> {
+fn read_message(index: usize, m: &Value) -> R<Msg> {
     let o = m.as_object().ok_or("a message must be an object")?;
     let role = match o.get("role").and_then(Value::as_str) {
         Some("user") => Role::User,
@@ -330,7 +342,7 @@ fn read_message(m: &Value) -> R<Msg> {
     if role != Role::Assistant && !o.contains_key("content") {
         return Err(format!("content must be provided for {} messages", role.name()));
     }
-    let content = read_content(o.get("content").unwrap_or(&Value::Null), role)?;
+    let content = read_content(o.get("content").unwrap_or(&Value::Null), role, index)?;
     let required =
         |c: Option<Content>| c.ok_or_else(|| format!("{} message content must be a string or a list of parts", role.name()));
     match role {
@@ -752,13 +764,14 @@ fn push_content(content: &Content, out: &mut Vec<Seg>) {
         Content::Parts(parts) => {
             // a single image after text only goes first
             let n = parts.len();
-            let image_last = n >= 2 && parts[n - 1] == Part::Image && parts[..n - 1].iter().all(|p| matches!(p, Part::Text(_)));
+            let image_last =
+                n >= 2 && matches!(parts[n - 1], Part::Image(_)) && parts[..n - 1].iter().all(|p| matches!(p, Part::Text(_)));
             let order: Vec<&Part> =
                 if image_last { std::iter::once(&parts[n - 1]).chain(&parts[..n - 1]).collect() } else { parts.iter().collect() };
             for p in order {
                 match p {
                     Part::Text(t) => out.push(Seg::Text(t.clone())),
-                    Part::Image => out.push(Seg::Image),
+                    Part::Image(at) => out.push(Seg::Image(*at)),
                     Part::Think { text, closed } => {
                         out.push(Seg::Control(THINK));
                         out.push(Seg::Text(text.clone()));
@@ -772,10 +785,30 @@ fn push_content(content: &Content, out: &mut Vec<Seg>) {
     }
 }
 
+/// The request's messages, each image with its place in the request.
+fn read_messages(messages: &Value) -> R<Vec<Msg>> {
+    let list = messages.as_array().ok_or("messages must be a list")?;
+    list.iter().enumerate().map(|(i, m)| read_message(i, m)).collect()
+}
+
+/// The images of `messages` in the order the prompt has them, by the steps [`layout`] takes: the messages are read, normalized (which puts
+/// tool results in the order of their calls) and their contents written.
+pub fn image_order(messages: &Value) -> R<Vec<ImageAt>> {
+    let mut segs = Vec::new();
+    for m in normalize(read_messages(messages)?) {
+        match &m {
+            Msg::System(c) | Msg::User(c) | Msg::Tool { content: c, .. } | Msg::Assistant { content: Some(c), .. } => {
+                push_content(c, &mut segs)
+            }
+            Msg::Assistant { content: None, .. } => {}
+        }
+    }
+    Ok(segs.iter().filter_map(|s| if let Seg::Image(at) = s { Some(*at) } else { None }).collect())
+}
+
 /// The prompt's pieces in order.
 pub fn layout(request: &Request<'_>, settings: &Settings, mode: Mode) -> R<Vec<Seg>> {
-    let list = request.messages.as_array().ok_or("messages must be a list")?;
-    let mut messages: Vec<Msg> = list.iter().map(read_message).collect::<R<_>>()?;
+    let mut messages = read_messages(request.messages)?;
     match request.continue_final_message {
         None | Some(Value::Bool(false)) => {}
         Some(Value::Bool(true)) => match messages.last_mut() {
@@ -868,7 +901,7 @@ pub fn text_of(segs: &[Seg]) -> String {
         match s {
             Seg::Control(c) => out.push_str(c),
             Seg::Text(t) => out.push_str(t),
-            Seg::Image => out.push_str(IMG),
+            Seg::Image(_) => out.push_str(IMG),
         }
     }
     out
@@ -886,7 +919,7 @@ pub fn ids_of(segs: &[Seg], tekken: &Tekken) -> R<Vec<u32>> {
         match s {
             Seg::Control(c) => ids.push(tekken.special_id(c).ok_or_else(|| format!("tekken.json has no {c} token"))?),
             Seg::Text(t) => ids.extend(tekken.encode(t)),
-            Seg::Image => ids.push(tekken.special_id(IMG).ok_or("tekken.json has no [IMG] token")?),
+            Seg::Image(_) => ids.push(tekken.special_id(IMG).ok_or("tekken.json has no [IMG] token")?),
         }
     }
     Ok(ids)
@@ -1172,7 +1205,7 @@ impl MistralFormat {
             .map(|s| match s {
                 Seg::Control(c) => c.len(),
                 Seg::Text(t) => t.len(),
-                Seg::Image => IMG.len(),
+                Seg::Image(_) => IMG.len(),
             })
             .sum();
         if max_bytes.is_some_and(|max| bytes > max) {
@@ -1236,7 +1269,7 @@ impl ChatFormat for MistralFormat {
                 match s {
                     Seg::Control(c) => ids.push(control(c)?),
                     Seg::Text(t) => ids.extend(tok.encode_data_bounded(t, max_bytes)?),
-                    Seg::Image => ids.push(control(IMG)?),
+                    Seg::Image(_) => ids.push(control(IMG)?),
                 }
             }
             Ok((ids, chat.starts_in_reasoning))
@@ -1311,12 +1344,48 @@ impl ChatFormat for MistralFormat {
         }
     }
 
+    /// Images come in `image_url` parts only. A picture in a part of another type would be left out of the prompt without a word, so it is
+    /// refused here.
+    fn check_media(&self, messages: &Value, allow_images: bool) -> Result<(), ApiError> {
+        crate::api::refuse_media(messages, allow_images)?;
+        for (i, m) in messages.as_array().into_iter().flatten().enumerate() {
+            for (j, p) in m.get("content").and_then(Value::as_array).into_iter().flatten().enumerate() {
+                let holds = |key: &str| p.get(key).is_some_and(|v| !v.is_null());
+                if !self.is_image_part(p) && (holds("image_url") || holds("image")) {
+                    return Err(ApiError::bad(format!(
+                        "messages[{i}].content[{j}]: a picture must be in a part of type `image_url`"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn is_image_part(&self, part: &Value) -> bool {
         part.get("type").and_then(Value::as_str) == Some("image_url")
     }
 
+    /// In the prompt's order, which is not the request's when tool results arrive in another order than their calls: `place_images` gives
+    /// the first placeholder the first image. Each reference keeps the place the request has the image at. A request the layout refuses
+    /// has no order here; it is refused with the layout's own message.
+    fn extract_images(&self, messages: &Value, limits: &Limits) -> Result<Vec<ImageRef>, ApiError> {
+        let mut images = vision::extract_images_with(messages, limits, |p| self.is_image_part(p))?;
+        if images.len() > 1 {
+            if let Ok(order) = image_order(messages) {
+                let place: HashMap<ImageAt, usize> = order.into_iter().zip(0..).collect();
+                images.sort_by_key(|r| place.get(&ImageAt { message: r.message, part: r.part }).copied());
+            }
+        }
+        Ok(images)
+    }
+
     fn image_placeholder(&self, tok: &Tok) -> Result<(u32, &'static str), String> {
         tok.token_to_id(IMG).map(|id| (id, IMG)).ok_or_else(|| "the tokenizer has no [IMG] token".to_string())
+    }
+
+    /// A tokenizer file with image settings is a model's with a tower; whether this pack has one is the family's to say.
+    fn serves_images(&self) -> bool {
+        self.settings.image.is_some()
     }
 
     /// Rows x (columns + 1): every row ends with a break or the end token.
@@ -1534,6 +1603,131 @@ mod tests {
     }
 
     #[test]
+    fn a_tokenizer_file_with_image_settings_serves_images() {
+        assert!(MistralFormat::new(settings()).unwrap().serves_images());
+        assert!(!MistralFormat::new(Settings { image: None, ..settings() }).unwrap().serves_images());
+    }
+
+    /// The door for media: `image_url` parts when the server has a tower, and nothing the prompt would leave out in silence.
+    #[test]
+    fn a_picture_passes_in_an_image_url_part_of_a_server_with_a_tower_only() {
+        let f = MistralFormat::new(settings()).unwrap();
+        let url = "data:image/png;base64,AAAA";
+        let of = |part: Value| json!([{"role": "user", "content": "Hi"}, {"role": "user", "content": [{"type": "text", "text": "a"}, part]}]);
+        let refused = |part: Value, allow: bool| f.check_media(&of(part), allow).unwrap_err().message;
+        for image in [
+            json!({"type": "image_url", "image_url": {"url": url}}),
+            json!({"type": "image_url", "image_url": url}),
+            json!({"type": "image_url", "image_url": {"url": url, "detail": "high"}}),
+        ] {
+            f.check_media(&of(image.clone()), true).unwrap();
+            assert_eq!(f.extract_images(&of(image.clone()), &Default::default()).unwrap().len(), 1);
+            let e = refused(image, false);
+            assert!(e.contains("messages[1].content[1]") && e.contains("started without image support"), "{e}");
+        }
+        for hidden in [
+            json!({"type": "text", "text": "a", "image_url": {"url": url}}),
+            json!({"type": "image", "image": url}),
+            json!({"type": "input_image", "image_url": url}),
+        ] {
+            let e = refused(hidden, true);
+            assert!(e.contains("messages[1].content[1]: a picture must be in a part of type `image_url`"), "{e}");
+        }
+        assert!(refused(json!({"type": "video_url", "video_url": {"url": url}}), true).contains("video_url"));
+        f.check_media(&of(json!({"type": "text", "text": "b", "image": null})), true).unwrap();
+    }
+
+    fn picture(url: &str) -> Value {
+        json!({"type": "image_url", "image_url": {"url": url}})
+    }
+
+    /// The request places of the images in the order the prompt has them, read off the layout of `messages` itself.
+    fn laid_out(messages: &Value) -> Vec<ImageAt> {
+        let request = json!({ "messages": messages });
+        let segs = layout(&Request::from_object(&request), &settings(), Mode::Prompt).unwrap();
+        segs.iter().filter_map(|s| if let Seg::Image(at) = s { Some(*at) } else { None }).collect()
+    }
+
+    fn extracted(messages: &Value) -> Vec<(usize, usize, String)> {
+        let limits = Limits { max_images: 9, ..Limits::default() };
+        let refs = MistralFormat::new(settings()).unwrap().extract_images(messages, &limits).unwrap();
+        refs.into_iter().map(|r| (r.message, r.part, r.url)).collect()
+    }
+
+    /// Tool results are laid out in the order of their calls, so their pictures are taken in that order too: each result keeps its own
+    /// picture, whatever the order the results arrived in, and each picture keeps the place the request has it at.
+    #[test]
+    fn the_pictures_of_tool_results_follow_their_results() {
+        let call = |id: &str| json!({"id": id, "type": "function", "function": {"name": "look", "arguments": "{}"}});
+        let result = |id: &str, parts: Value| json!({"role": "tool", "tool_call_id": id, "content": parts});
+        let head = [json!({"role": "user", "content": [picture("u"), {"type": "text", "text": "Look."}]})];
+        let calls = json!({"role": "assistant", "tool_calls": [call("a1"), call("b2"), call("c3")]});
+        let (a, b, c) = (
+            result("a1", json!([{"type": "text", "text": "the first"}, picture("a")])),
+            result("b2", json!([picture("b"), {"type": "text", "text": "the second"}, picture("bb")])),
+            result("c3", json!("none")),
+        );
+        let of = |results: [&Value; 3]| {
+            let mut m = head.to_vec();
+            m.push(calls.clone());
+            m.extend(results.map(Value::clone));
+            Value::Array(m)
+        };
+        for (messages, want) in [
+            (of([&a, &b, &c]), [(0, 0, "u"), (2, 1, "a"), (3, 0, "b"), (3, 2, "bb")]),
+            (of([&b, &a, &c]), [(0, 0, "u"), (3, 1, "a"), (2, 0, "b"), (2, 2, "bb")]),
+            (of([&c, &b, &a]), [(0, 0, "u"), (4, 1, "a"), (3, 0, "b"), (3, 2, "bb")]),
+        ] {
+            assert_eq!(extracted(&messages), want.map(|(m, p, u)| (m, p, u.to_string())));
+            assert_eq!(image_order(&messages).unwrap(), laid_out(&messages));
+            assert_eq!(laid_out(&messages), want.map(|(message, part, _)| ImageAt { message, part }));
+        }
+        // the calls of two assistant turns in a row are one list, and user turns in a row are one turn
+        let messages = json!([
+            {"role": "user", "content": [picture("u")]},
+            {"role": "user", "content": [{"type": "text", "text": "and"}, picture("v")]},
+            {"role": "assistant", "tool_calls": [call("a1")]},
+            {"role": "assistant", "tool_calls": [call("b2")]},
+            b, a,
+            {"role": "user", "content": [picture("w"), picture("x")]},
+        ]);
+        let urls: Vec<String> = extracted(&messages).into_iter().map(|r| r.2).collect();
+        assert_eq!(urls, ["u", "v", "a", "b", "bb", "w", "x"]);
+        assert_eq!(image_order(&messages).unwrap(), laid_out(&messages));
+    }
+
+    /// Results without an id, with one id twice or with an id nobody called are refused by the layout. The order of their pictures is
+    /// still the one its sort gives them, and a request it cannot read at all keeps the request's order for the refusal to name.
+    #[test]
+    fn a_refused_request_still_names_its_pictures() {
+        let result = |id: Value, url: &str| json!({"role": "tool", "tool_call_id": id, "content": [picture(url)]});
+        let call = |id: &str| json!({"id": id, "type": "function", "function": {"name": "look", "arguments": "{}"}});
+        let of = |results: Vec<Value>| {
+            let mut m = vec![
+                json!({"role": "user", "content": "Look."}),
+                json!({"role": "assistant", "tool_calls": [call("a1"), call("b2")]}),
+            ];
+            m.extend(results);
+            Value::Array(m)
+        };
+        let urls = |m: &Value| extracted(m).into_iter().map(|r| r.2).collect::<Vec<_>>().concat();
+        let id = |s: &str| json!(s);
+        for (messages, want) in [
+            // an unknown id and an absent one after every known one, each in the order of arrival
+            (of(vec![result(id("zz"), "z"), result(Value::Null, "n"), result(id("b2"), "b"), result(id("a1"), "a")]), "abzn"),
+            // two results of one call stay together
+            (of(vec![result(id("b2"), "b"), result(id("a1"), "a"), result(id("b2"), "c")]), "abc"),
+        ] {
+            let request = json!({ "messages": messages });
+            assert!(layout(&Request::from_object(&request), &settings(), Mode::Prompt).is_err());
+            assert_eq!(urls(&messages), want);
+        }
+        let unread = json!([{"role": "user", "content": [picture("a")]}, {"role": "nobody", "content": [picture("b")]}]);
+        assert!(image_order(&unread).is_err());
+        assert_eq!(urls(&unread), "ab");
+    }
+
+    #[test]
     fn an_image_is_a_grid_with_row_breaks() {
         let cfg = settings().image.unwrap();
         // (width, height) -> rows x cols, from the reference
@@ -1553,6 +1747,14 @@ mod tests {
             ((2048, 1536), (42, 55)),
         ] {
             assert_eq!(image_grid(&cfg, w, h).unwrap(), want, "{w}x{h}");
+        }
+        // the preprocessing cuts an image into the grid the prompt gives it, whatever its size
+        let pp = gb_vision::pixtral::Pixtral::new(cfg.max_image_size, 3080).unwrap();
+        for (w, h) in (1..6000usize).step_by(37).flat_map(|w| (1..6000).step_by(61).map(move |h| (w, h))) {
+            let (rows, cols) = image_grid(&cfg, w, h).unwrap();
+            assert_eq!(pp.cells(w, h).unwrap(), (rows, cols), "{w}x{h}");
+            let tokens = image_tokens(rows, cols, 10, 12, 13).len();
+            assert_eq!(gb_vision::pixtral::prompt_tokens(rows, cols), tokens);
         }
         assert_eq!(image_tokens(2, 3, 10, 12, 13), [10, 10, 10, 12, 10, 10, 10, 13]);
         let (ids, spans) = expand_images(&[1, 3, 10, 5, 10, 4], &[(1, 1), (2, 1)], 10, 12, 13).unwrap();

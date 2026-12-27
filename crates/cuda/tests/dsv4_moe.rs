@@ -624,3 +624,36 @@ fn bench_dsv4_hc_mixes_80_calls() {
         eprintln!("bench_dsv4_hc_80calls m={m:4}: total={ms:6.2} ms | per_call={:.3} ms", ms / 80.0);
     }
 }
+
+// The hyper-connection `finalize_into` writes `pre` straight to the caller's per-site buffer instead of a scratch
+// buffer plus a copy. Bit-identical outputs and a short `pre` buffer refused. GPU test: prints `not run: no device`
+// and returns when there is no GPU.
+#[test]
+fn finalize_into_writes_the_bits_finalize_writes() {
+    gpu!();
+    let st = Stream::new().unwrap();
+    let mut rng = Rng(0x41F1);
+    let hc = Dsv4Hc::V41;
+    for rows in [1usize, 5, 16, 65, 128] {
+        let x: Vec<f32> = (0..rows * ROW).map(|_| rng.uniform(-2.0, 2.0)).collect();
+        let fnw: Vec<f32> = (0..NFN * ROW).map(|_| rng.uniform(-0.05, 0.05)).collect();
+        let base: Vec<f32> = (0..NFN).map(|_| rng.uniform(-0.5, 0.5)).collect();
+        let site = HcSite::new(&fnw, &base, &[0.7f32, -1.3, 0.4]).unwrap();
+        let xd = up(&x);
+        let (mut a, mut b) = (HcWork::new(rows).unwrap(), HcWork::new(rows).unwrap());
+        let pre = DevBuf::zeroed(rows * STREAMS * 4).unwrap();
+        gb_cuda::rt::device_sync().unwrap();
+        hc.partials(&xd, &site, rows, &mut a, &st).unwrap();
+        hc.finalize(&xd, &site, rows, &mut a, &st).unwrap();
+        hc.partials(&xd, &site, rows, &mut b, &st).unwrap();
+        hc.finalize_into(&xd, &site, &pre, rows, &mut b, &st).unwrap();
+        st.sync().unwrap();
+        let read = |d: &DevBuf| bits(&d.to_vec::<f32>().unwrap());
+        assert_eq!(read(a.pre()), read(&pre), "pre differs at rows={rows}");
+        assert_eq!(read(a.post()), read(b.post()), "post differs at rows={rows}");
+        assert_eq!(read(a.comb()), read(b.comb()), "comb differs at rows={rows}");
+
+        let short = DevBuf::zeroed(rows * STREAMS * 4 - 4).unwrap();
+        assert!(hc.finalize_into(&xd, &site, &short, rows, &mut b, &st).is_err(), "a short `pre` buffer must be refused");
+    }
+}

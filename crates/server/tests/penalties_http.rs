@@ -21,9 +21,11 @@ fn ids(v: &Value) -> Vec<u64> {
 }
 
 fn body(extra: Value) -> Value {
-    // sampled (keyed, so reproducible) and long enough that the mock's reply meets tokens it already produced
+    // sampled (keyed, so reproducible) and long enough that the mock's reply meets tokens it already produced,
+    // but shorter than the 64 messages a reply may have waiting: the mock takes no time per token, so on a busy machine a longer reply can
+    // fill that queue before it is read and end as a 503
     let mut b =
-        chat(json!({"max_tokens": 96, "temperature": 1.0, "top_k": 64, "top_p": 1.0, "seed": 7, "return_token_ids": true,
+        chat(json!({"max_tokens": 48, "temperature": 1.0, "top_k": 64, "top_p": 1.0, "seed": 7, "return_token_ids": true,
         "messages": [{"role": "user", "content": "say it again and again"}]}));
     for (k, v) in extra.as_object().unwrap() {
         b[k] = v.clone();

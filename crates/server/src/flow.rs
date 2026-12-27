@@ -153,7 +153,16 @@ impl<T: Message> Receiver<T> {
             tokio::select! {
                 biased;
                 _ = wake => {},
-                item = self.rx.recv() => return item.map(|e| { self.held = Some(e._credit); e.value }),
+                item = self.rx.recv() => {
+                    let Some(e) = item else {
+                        // Every sender is gone. The last one may have failed the reply on its way out, after the look above: the reply
+                        // then ends with that reason, not as a producer that vanished.
+                        self.ended = true;
+                        return self.shared.failure.lock().unwrap_or_else(|e| e.into_inner()).clone().map(T::failure);
+                    };
+                    self.held = Some(e._credit);
+                    return Some(e.value);
+                }
             }
         }
     }

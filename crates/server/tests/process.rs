@@ -403,6 +403,22 @@ fn a_kv_pool_below_the_window_is_the_limit_the_binary_reports_and_enforces() {
     assert_eq!(ok.json()["usage"]["completion_tokens"], 50);
 }
 
+/// 100 tokens at a stated 30 s a token: 3,000 s of prefill, past the 1,800 s a request has by default.
+#[test]
+fn a_window_above_524288_gives_a_request_the_longer_default_limit() {
+    let answer = |extra: &[&str]| {
+        let p = Proc::start(&[&["--mock", "vocab=4096,prefill_floor_us=30000000"], extra].concat());
+        http_timeout(p.port, "POST", "/v1/completions", Some(&completion_body(&[5u32; 100], 2, false)), 30 * SEC)
+    };
+    let short = answer(&["--max-model-len", "524288"]);
+    assert_eq!(short.status, 400, "{}", short.body);
+    assert_eq!(short.json()["error"]["code"], "request_deadline_too_short", "{}", short.body);
+    let long = answer(&["--max-model-len", "1048576"]);
+    assert_eq!(long.status, 200, "{}", long.body);
+    let named = answer(&["--max-model-len", "1048576", "--request-timeout", "1900"]);
+    assert_eq!(named.status, 400, "a limit the operator names stays: {}", named.body);
+}
+
 #[test]
 fn loading_sigterm_is_cooperative_joined_and_not_a_clean_exit_racing_boot() {
     for ms in ["boot_ms=60000", "boot_ms=80", "boot_ms=0"] {

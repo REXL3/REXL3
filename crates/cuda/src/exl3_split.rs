@@ -1098,6 +1098,22 @@ impl PlannedExl3 {
         }
     }
 
+    /// [`PlannedExl3::forward_big`] with the blocks in bands of `band` strips ([`Exl3Weights::forward_big_banded`]). The same bits.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_big_banded(
+        &self,
+        x: &DevBuf,
+        y: &mut DevBuf,
+        m: usize,
+        x_dtype: Dtype,
+        y_dtype: Dtype,
+        band: usize,
+        ws: &mut DevBuf,
+        st: &Stream,
+    ) -> Result<(), CudaError> {
+        self.w.big_banded_as(self.plan, x, y, m, x_dtype, y_dtype, band, ws, st)
+    }
+
     /// Big path (any row count) with the parent's plan.
     #[allow(clippy::too_many_arguments)]
     pub fn forward_big(

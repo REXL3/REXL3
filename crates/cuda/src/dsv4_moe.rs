@@ -1203,6 +1203,44 @@ impl Dsv4Hc {
         }
     }
 
+    /// [`Self::finalize`] with `pre` written straight to the caller's per-site buffer.
+    pub fn finalize_into(
+        &self,
+        x: &DevBuf,
+        site: &HcSite,
+        pre_out: &DevBuf,
+        rows: usize,
+        work: &mut HcWork,
+        st: &Stream,
+    ) -> Result<(), CudaError> {
+        if rows == 0 {
+            return Ok(());
+        }
+        if rows > work.max_rows
+            || x.bytes() < rows * ROW * 4
+            || work.part.bytes() < rows * PART_FLOATS_PER_ROW * 4
+            || pre_out.bytes() < rows * STREAMS * 4
+        {
+            return Err(CudaError(1));
+        }
+        unsafe {
+            CudaError::check(ffi::gb_dsv4_hc_finalize(
+                x.ptr(),
+                work.part.ptr(),
+                site.base.ptr(),
+                site.scale.ptr(),
+                pre_out.ptr(),
+                work.post.ptr(),
+                work.comb.ptr(),
+                i(rows)?,
+                self.cfg.rms_eps,
+                self.cfg.hc_eps,
+                self.cfg.sinkhorn_iters,
+                st.raw(),
+            ))
+        }
+    }
+
     /// Reduce the partials, then `pre` / `post` / `comb` (with the 20-iteration Sinkhorn), then collapse the streams.
     pub fn finalize(&self, x: &DevBuf, site: &HcSite, rows: usize, work: &mut HcWork, st: &Stream) -> Result<(), CudaError> {
         if rows == 0 {

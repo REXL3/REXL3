@@ -16,6 +16,9 @@
 //!    **unrounded** sum); the router and routed experts read `rms(x0, shortcut_moe_pre_norm)` (the block's input, not `s`);
 //! 4. `f = bf16(routed + shared) + r1`; the output is `o = rms(f, mtp_norm)`, and the trunk's head turns `o` into logits.
 //!
+//! A checkpoint that does not quantize its linears ([`MtpOps::fp8_linears`]) has no `q8` in 1 and 3, and a model without the MoE
+//! shortcut ([`MtpOps::shortcut`]) gives the routed experts `rms(s, ffn_norm)` too.
+//!
 //! The logits at `P` predict the token at `P + 2`. `rms` is the plain RMS norm ([`rms_plain`]).
 //!
 //! # The chain (settled with the teacher lane, ARCHITECTURE.md section 13)
@@ -30,7 +33,7 @@
 //! every newly committed position with the trunk's own rows ([`MtpCursor::plan`]). Nothing is copied or rolled back: a rejection only
 //! means those positions are rewritten. A row is FP8 (`528 + 132 = 660` bytes a token, [`MTP_KV_ROW_BYTES`]): the reference writes the
 //! block's rows in the model's one cache format whatever `params.json` says (teacher, step 1 on held-out rows, FP8 vs BF16 rows: KL
-//! 2.7e-3, so the formats are not interchangeable and FP8 is the exact one).
+//! 2.7e-3). `config::DrafterKv` can keep BF16 K and V rows instead (1,024 + 132 bytes).
 //!
 //! # Drafts are never output
 //!
@@ -39,7 +42,7 @@
 
 use gb_engine::Proposal;
 
-/// Bytes of one MTP cache row for one token: FP8 K and V with their scales (528) and the FP8 indexer key with its scale (132).
+/// Bytes of one MTP cache row for one token in the default form: FP8 K and V with their scales (528) and the FP8 indexer key with its scale (132).
 pub const MTP_KV_ROW_BYTES: usize = 528 + 132;
 
 /// The deepest chain the drafter runs (`params.json` `mtp.depth`; the profile drafts at most this many tokens a round).
@@ -119,6 +122,14 @@ pub struct StepOut {
 /// - `head` is the trunk's output head and `act_quant` the model's FP8 activation rounding (1 x 32 blocks, power-of-two scales).
 pub trait MtpOps {
     fn dim(&self) -> usize;
+    /// Whether the checkpoint quantizes its linears: their inputs are then FP8-rounded first.
+    fn fp8_linears(&self) -> bool {
+        true
+    }
+    /// Whether the routed experts read `rms(x0, shortcut_moe_pre_norm)`; without the shortcut they read the shared expert's input.
+    fn shortcut(&self) -> bool {
+        true
+    }
     /// `rms(embed(token), mtp_norm_e)` for each token, `[n, dim]`.
     fn embed_norm(&mut self, tokens: &[u32]) -> Vec<f32>;
     /// `rms(x, norm)` row by row.
@@ -158,7 +169,10 @@ pub fn step<O: MtpOps>(ops: &mut O, rows: &[StepRow]) -> Vec<StepOut> {
         cat.extend_from_slice(er);
         cat.extend_from_slice(hr);
     }
-    ops.act_quant(&mut cat, 2 * d);
+    let fp8 = ops.fp8_linears();
+    if fp8 {
+        ops.act_quant(&mut cat, 2 * d);
+    }
     let x0 = ops.mtp_linear(&cat);
     drop(cat);
     let at_in = ops.norm(Norm::Attention, &x0);
@@ -167,9 +181,12 @@ pub fn step<O: MtpOps>(ops: &mut O, rows: &[StepRow]) -> Vec<StepOut> {
     let sum: Vec<f32> = x0.iter().zip(&att).map(|(x, a)| x + a).collect();
     let mut n2 = ops.norm(Norm::Ffn, &sum);
     let r1: Vec<f32> = sum.iter().map(|v| bf16(*v)).collect();
-    ops.act_quant(&mut n2, d);
-    let shortcut = ops.norm(Norm::Shortcut, &x0);
-    let routed = ops.moe_routed(&shortcut);
+    // without the shortcut the routed experts read the norm itself, before any rounding
+    let routed_in = if ops.shortcut() { ops.norm(Norm::Shortcut, &x0) } else { n2.clone() };
+    if fp8 {
+        ops.act_quant(&mut n2, d);
+    }
+    let routed = ops.moe_routed(&routed_in);
     let shared = ops.moe_shared(&n2);
     let fin: Vec<f32> = routed.iter().zip(&shared).zip(&r1).map(|((x, y), r)| bf16(x + y) + r).collect();
     let o = ops.norm(Norm::Out, &fin);

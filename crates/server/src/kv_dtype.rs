@@ -25,19 +25,21 @@ pub const QWEN_FLASH_NEXT: &str = "qwen_flash_next";
 pub const QWEN4_MOE: &str = "qwen4_moe";
 /// The registry id of Inkling-2-Mini (`gb_model::families::inkling2_loop`).
 pub const INKLING2: &str = "inkling2_loop";
+/// The registry id of NemoChonk (`gb_model::families::nemochonk`).
+pub const NEMOCHONK: &str = "nemochonk";
 
 /// The formats each family with a choice accepts, as the usage text and the refusals state them.
 pub const DEEPSEEK_V41_FORMATS: &str = "q4 (the default) or fp16";
 pub const NEMOTRON_FORMATS: &str = "fp16 (the default) or int8";
 
-/// The refusal of `fp8` for a family that is not Nemotron 3.5 (whose own wording is
-/// [`gb_cuda::nemotron_attn::FP8_REJECTED`] and points at its int8 page). `--kv-dtype` is checked before the pack is
-/// read, so the refusal of a format no family serves must not send another family to one family's document.
+/// The refusal of `fp8` for a family that is neither NemoChonk (trained with FP8 cache rows, so fp8 is its exact format)
+/// nor Nemotron 3.5 (whose own wording is [`gb_cuda::nemotron_attn::FP8_REJECTED`] and points at its int8 page), so it
+/// does not send a family to another family's document.
 pub const FP8_REFUSED: &str =
-    "fp8 KV was evaluated and rejected; no family in this build serves an fp8 cache (pass the family's own format: fp16 or \
-     bf16 where it takes one, int8 where it is offered, q4 only through DeepSeek-V4.1)";
+    "fp8 KV was evaluated and rejected for this model; only NemoChonk, which was trained with it, serves an fp8 cache (pass \
+     the family's own format: fp16 or bf16 where it takes one, int8 where it is offered, q4 only through DeepSeek-V4.1)";
 
-/// Whether `value` asks for fp8 (the four spellings the families refuse).
+/// Whether `value` asks for fp8 (four spellings).
 fn fp8_requested(value: &str) -> bool {
     matches!(value.trim().to_ascii_lowercase().as_str(), "fp8" | "e4m3" | "fp8_e4m3" | "fp8e4m3")
 }
@@ -47,6 +49,7 @@ fn fp8_requested(value: &str) -> bool {
 pub enum Fixed {
     Fp16,
     Bf16,
+    Fp8,
 }
 
 impl Fixed {
@@ -55,11 +58,15 @@ impl Fixed {
         match self {
             Fixed::Fp16 => "fp16",
             Fixed::Bf16 => "bf16",
+            Fixed::Fp8 => "fp8",
         }
     }
 
-    /// `fp16` (also `f16` and `half`, the spellings the two families with a choice take for it) or `bf16`.
+    /// `fp16` (also `f16` and `half`, the spellings the two families with a choice take for it), `bf16`, or a spelling of fp8.
     fn parse(value: &str) -> Option<Self> {
+        if fp8_requested(value) {
+            return Some(Fixed::Fp8);
+        }
         match value.trim().to_ascii_lowercase().as_str() {
             "fp16" | "f16" | "half" => Some(Fixed::Fp16),
             "bf16" => Some(Fixed::Bf16),
@@ -79,12 +86,13 @@ impl Fixed {
 ///   cache is not offered through the flag: only `REXL3_KV_DTYPE=q4` selects it, and the boot line says it is unqualified.
 /// * `lfm3`: bf16 K and V pages of the 6 full-attention layers and bf16 sliding-window rings
 ///   (`families::lfm3::backend`, `families::lfm3::memory`).
+/// * `nemochonk`: fp8 K and V rows with power-of-two scales, the rounding the model was trained with (`csrc/nck_attn.cu`).
 ///
 /// `qwen_flash_next` and `qwen4_moe` follow the same rule as `inkling2_loop` (the owner decision on the lossy caches): their
 /// release format is bf16 K and V (`gb_cuda::qfn_kv::QfnKvFmt::Bf16`, forwarding to `csrc/attention.cu` unchanged), and the
 /// experimental int8 and q4 pages of `gb_cuda::qfn_kv` are not offered through the flag either — only
 /// `REXL3_QFN_KV=int8|q4` selects them, for benchmarking and exactness work, and the boot line says they are unqualified.
-pub const FIXED_FORMATS: [(&str, &str, Fixed); 8] = [
+pub const FIXED_FORMATS: [(&str, &str, Fixed); 9] = [
     ("glm5_next", "GLM-5.3", Fixed::Fp16),
     ("qwen3_5", "Qwen3.8", Fixed::Bf16),
     ("qwen_flash_next", "Qwen3.8-Flash-Next", Fixed::Bf16),
@@ -93,10 +101,11 @@ pub const FIXED_FORMATS: [(&str, &str, Fixed); 8] = [
     ("bailing_moe_v3", "Ling-3.1", Fixed::Bf16),
     ("inkling2_loop", "Inkling-2-Mini", Fixed::Bf16),
     ("lfm3", "LFM3", Fixed::Bf16),
+    (NEMOCHONK, "NemoChonk", Fixed::Fp8),
 ];
 
 /// The part of the usage text that states the formats per family.
-pub const USAGE: &str = "--kv-dtype FORMAT (the KV cache's format; a value is accepted when the pack's model family implements it and refused at start otherwise: DeepSeek-V4.1 q4 (the default and the qualified one; a 4-bit compressed plane and indexer keys) or fp16; Nemotron 3.5 fp16 (the default and the qualified one) or int8 (experimental: not qualified, the 1M NIAH, task-level recall and two-node exactness-at-depth checks are pending); one format, which the flag may state and cannot change: GLM-5.3 fp16; Qwen3.8, Qwen3.8-Flash-Next, Qwen4-MoE, MiniCPM-V 4.7, Ling-3.1, LFM3 and Inkling-2-Mini bf16)";
+pub const USAGE: &str = "--kv-dtype FORMAT (the KV cache's format; a value is accepted when the pack's model family implements it and refused at start otherwise: DeepSeek-V4.1 q4 (the default and the qualified one; a 4-bit compressed plane and indexer keys) or fp16; Nemotron 3.5 fp16 (the default and the qualified one) or int8 (experimental: not qualified, the 1M NIAH, task-level recall and two-node exactness-at-depth checks are pending); one format, which the flag may state and cannot change: GLM-5.3 fp16; Qwen3.8, Qwen3.8-Flash-Next, Qwen4-MoE, MiniCPM-V 4.7, Ling-3.1, LFM3 and Inkling-2-Mini bf16; NemoChonk fp8)";
 
 /// What a resolved flag selects: the family's own setting, which the caller exports before anything is built.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,27 +134,23 @@ fn every_family() -> String {
     format!("DeepSeek-V4.1 takes {DEEPSEEK_V41_FORMATS}, Nemotron 3.5 takes {NEMOTRON_FORMATS}, {}", fixed.join(", "))
 }
 
-/// The check the argument parser can make before the pack is read: the value is a format of at least one family. `fp8` keeps
-/// its own refusal, and anything else is refused with every family's formats.
+/// The check the argument parser can make before the pack is read: the value is a format of at least one family. Anything
+/// else is refused with every family's formats.
 pub fn check_spelling(value: &str) -> Result<(), String> {
     if Fixed::parse(value).is_some() {
         return Ok(());
     }
-    if fp8_requested(value) {
-        return Err(format!("--kv-dtype: {FP8_REFUSED}"));
-    }
     match (KvFmt::parse(value), KvDtype::parse(value)) {
         (Ok(_), _) | (_, Ok(_)) => Ok(()),
-        (Err(_), Err(e)) if e == FP8_REJECTED => Err(format!("--kv-dtype: {e}")),
         (Err(_), Err(_)) => Err(format!("--kv-dtype {value}: not a KV cache format ({})", every_family())),
     }
 }
 
 /// Resolves `--kv-dtype value` for the family `family_id` (a `ModelFamily::id`) serving the pack.
 pub fn resolve(family_id: &str, value: &str) -> Result<Selected, String> {
-    // `fp8` is refused for every family: Nemotron 3.5 with its own wording (the one its int8 page quotes), every other
-    // family with the family-neutral wording, so a non-Nemotron refusal does not point at Nemotron's document
-    if fp8_requested(value) {
+    // `fp8` is NemoChonk's own format and refused for every other family: Nemotron 3.5 with its own wording (the one its int8
+    // page quotes), the rest with the family-neutral wording, so a non-Nemotron refusal does not point at Nemotron's document
+    if fp8_requested(value) && family_id != NEMOCHONK {
         return Err(if family_id == NEMOTRON {
             format!("--kv-dtype: {FP8_REJECTED}")
         } else {
@@ -260,6 +265,7 @@ mod tests {
             ("bailing_moe_v3", "Ling-3.1", Fixed::Bf16),
             ("inkling2_loop", "Inkling-2-Mini", Fixed::Bf16),
             ("lfm3", "LFM3", Fixed::Bf16),
+            ("nemochonk", "NemoChonk", Fixed::Fp8),
         ];
         assert_eq!(FIXED_FORMATS, table);
         for (family, name, format) in table {
@@ -276,6 +282,10 @@ mod tests {
         }
         // the spelling of fp16 that the families with a choice take is taken here too
         assert_eq!(resolve("glm5_next", "f16"), Ok(Selected::Fixed(Fixed::Fp16)));
+        // and so is every spelling of NemoChonk's fp8
+        for value in ["fp8", "FP8", "e4m3", "fp8_e4m3", "fp8e4m3"] {
+            assert_eq!(resolve(NEMOCHONK, value), Ok(Selected::Fixed(Fixed::Fp8)), "{value}");
+        }
     }
 
     #[test]
@@ -291,8 +301,8 @@ mod tests {
     }
 
     #[test]
-    fn fp8_is_refused_for_every_family() {
-        for family in [DEEPSEEK_V41, QWEN_FLASH_NEXT, QWEN4_MOE, INKLING2, "glm5_next", "qwen3_5", "mimo_v2"] {
+    fn fp8_is_refused_for_every_family_but_nemochonk() {
+        for family in [DEEPSEEK_V41, QWEN_FLASH_NEXT, QWEN4_MOE, INKLING2, "glm5_next", "qwen3_5", "lfm3", "mimo_v2"] {
             let e = resolve(family, "fp8").unwrap_err();
             assert!(e.contains("evaluated and rejected"), "{family}");
             // a non-Nemotron refusal does not point at Nemotron's int8 page
@@ -302,11 +312,9 @@ mod tests {
         let e = resolve(NEMOTRON, "fp8").unwrap_err();
         assert_eq!(e, format!("--kv-dtype: {FP8_REJECTED}"));
         assert!(e.contains("docs/NEMOTRON_KV_INT8.md"));
-        // the pre-pack spelling check is the same for every family, so it names no family's page
-        let e = check_spelling("fp8").unwrap_err();
-        assert!(e.contains("evaluated and rejected") && !e.contains("NEMOTRON_KV_INT8.md"), "{e}");
-        assert_eq!(e, format!("--kv-dtype: {FP8_REFUSED}"));
-        assert!(check_spelling("e4m3").unwrap_err().contains("evaluated and rejected"));
+        // before the pack is read the value is one some family implements, so the parser keeps it for `resolve`
+        assert_eq!(check_spelling("fp8"), Ok(()));
+        assert_eq!(check_spelling("e4m3"), Ok(()));
     }
 
     #[test]

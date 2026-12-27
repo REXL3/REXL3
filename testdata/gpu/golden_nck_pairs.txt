@@ -1,0 +1,8 @@
+latent 768 rows 1 products 287059a6d1ccc40d b2e750e8d79705d6 combined 0e61ce7ccb08f8f0
+latent 768 rows 4 products f3feff7f46a8353d 19b229af975c0bf0 combined 6b5453302f21163e
+latent 768 rows 128 products 7d2d2b6b0e5c3e6d b6d6d3fe10b8ac53 combined f46a13523e344eab
+latent 768 rows 129 products ed11d33b85541fd1 72bcb063cf56b57a combined b44db433b28680da
+latent 1536 rows 1 products d4e5f9afceb10503 f292ac1791b1c0ad combined d2633845f5e3c78e
+latent 1536 rows 4 products bed21dd0e8492553 ef138e2044968f08 combined de276b784001d6c7
+latent 1536 rows 128 products cc83b2452efad7c8 84d5eec61d7e8f1c combined 79d3887aca276977
+latent 1536 rows 129 products 7ed37b98eae30f88 7125339a92db175c combined d2af4c0c182241a7

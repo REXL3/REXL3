@@ -3,9 +3,9 @@
 // the gap to the runner-up, so a draft round runs with no host step between its parts. The host glue
 // (`gb_model::families::nemochonk::mtp`) is the specification and the test oracle; every value here has its bits.
 //
-//   norm    x per row of 3072, in one of three forms: x = a[src] (bf16; `src` an optional row index into a, e.g. the trunk's
+//   norm    x per row of D (3072 or 5632), in one of three forms: x = a[src] (bf16; `src` an optional row index into a, e.g. the trunk's
 //           hidden rows or an embedding table), x = a + b (bf16 + bf16 in fp32, also writing aux = bf16(x)), or
-//           x = bf16(a + b) + c (fp32). Then var = (((x0^2 + x1^2) + x2^2) + ...) / 3072 summed in order from 0 by one
+//           x = bf16(a + b) + c (fp32). Then var = (((x0^2 + x1^2) + x2^2) + ...) / D summed in order from 0 by one
 //           thread (the host's sequential sum), r = 1 / sqrt(var + eps), out = bf16(bf16(x * r) * w) with w fp32; every
 //           operation is the correctly rounded IEEE one (division, square root and products written as such).
 //   argmax  per row of `vocab` fp32 logits: the largest non-NaN value, the lowest index holding it (index 0 when no value
@@ -20,10 +20,10 @@
 #include <limits.h>
 #include <math.h>
 #include <stdint.h>
+#include <type_traits>
 
 namespace {
 
-constexpr int D = 3072;
 constexpr int NT = 256;
 constexpr int AT = 1024;
 
@@ -38,6 +38,7 @@ __device__ __forceinline__ uint16_t to_bf(float x) {
 }
 
 // mode 0: x = a[src[row] or row]; mode 1: x = a + b, aux = bf16(x); mode 2: x = bf16(a + b) + c
+template <int D>
 __global__ void norm_kernel(int mode, const uint16_t* __restrict__ a, long long a_stride, const int* __restrict__ src,
                             const uint16_t* __restrict__ b, const uint16_t* __restrict__ c, const float* __restrict__ w, float eps,
                             uint16_t* __restrict__ out, long long out_stride, uint16_t* __restrict__ aux) {
@@ -127,15 +128,23 @@ __global__ void argmax_kernel(const float* __restrict__ logits, int vocab, int* 
 
 }  // namespace
 
-// a bf16 rows of stride a_stride (elements); src i32 [rows] or null; b, c bf16 [rows][3072] (modes 1, 2); w f32 [3072];
-// out bf16 rows of stride out_stride; aux bf16 [rows][3072] (mode 1).
-GB_EXPORT int gb_nck_mtp_norm(int mode, const void* a, long long a_stride, const int* src, const void* b, const void* c,
+// a bf16 rows of stride a_stride (elements); src i32 [rows] or null; b, c bf16 [rows][dim] (modes 1, 2); w f32 [dim];
+// out bf16 rows of stride out_stride; aux bf16 [rows][dim] (mode 1); dim 3072 or 5632.
+GB_EXPORT int gb_nck_mtp_norm(int dim, int mode, const void* a, long long a_stride, const int* src, const void* b, const void* c,
                               const float* w, float eps, void* out, long long out_stride, void* aux, int rows, void* stream) {
-    if (rows < 0 || mode < 0 || mode > 2 || a_stride < D || out_stride < D) return (int)cudaErrorInvalidValue;
+    if (rows < 0 || mode < 0 || mode > 2 || a_stride < dim || out_stride < dim) return (int)cudaErrorInvalidValue;
     if (rows == 0) return 0;
     if (!a || !w || !out || (mode >= 1 && !b) || (mode == 1 && !aux) || (mode == 2 && !c)) return (int)cudaErrorInvalidValue;
-    norm_kernel<<<rows, NT, 0, gb_stream(stream)>>>(mode, (const uint16_t*)a, a_stride, src, (const uint16_t*)b, (const uint16_t*)c,
-                                                     w, eps, (uint16_t*)out, out_stride, (uint16_t*)aux);
+    const auto launch = [&](auto d) {
+        norm_kernel<decltype(d)::value><<<rows, NT, 0, gb_stream(stream)>>>(
+            mode, (const uint16_t*)a, a_stride, src, (const uint16_t*)b, (const uint16_t*)c, w, eps, (uint16_t*)out, out_stride,
+            (uint16_t*)aux);
+    };
+    switch (dim) {
+        case 3072: launch(std::integral_constant<int, 3072>{}); break;
+        case 5632: launch(std::integral_constant<int, 5632>{}); break;
+        default: return (int)cudaErrorInvalidValue;
+    }
     return GB_CHECK_LAUNCH();
 }
 

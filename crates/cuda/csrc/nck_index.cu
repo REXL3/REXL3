@@ -3,14 +3,14 @@
 // exact top-2048 selection. Geometry and the FP8 rule: nck_dsa.cuh. Host mirror: crates/cuda/src/nck_dsa.rs, bit for bit.
 //
 // Per row r at position pos (slot s), with k = indexer.wk(x), w = indexer.weights_proj(x), q = indexer.wq_b(LayerNorm_q(x)):
-//   q norm LayerNorm_q(x) = bf16(((x - mean) * (1 / sqrt(var + eps))) * w + b) over 3072, fp32; a thread adds its 8 values left to
-//          right, then the warp butterfly, then the 12 warp sums in order (the input of the wq_b linear)
+//   q norm LayerNorm_q(x) = bf16(((x - mean) * (1 / sqrt(var + eps))) * w + b) over D (3072 or 5632), fp32; a thread adds its 8 values left to
+//          right, then the warp butterfly, then the D / 256 warp sums in order (the input of the wq_b linear)
 //   key    y = bf16(((k - mean) * (1 / sqrt(var + eps))) * ln_w + ln_b)   LayerNorm over 128, fp32, sums below; then the FP8 rule
 //          over the token's 128 values: 128 e4m3 codes + one f32 power-of-two scale ks at position pos of the indexer cache
-//   query  per head h: q8_h = FP8 rule over its 128 values (scale qs_h); w'_h = (w_h * qs_h) * fl32(128^-1/2 * 4^-1/2)
+//   query  per head h: q8_h = FP8 rule over its 128 values (scale qs_h); w'_h = (w_h * qs_h) * fl32(128^-1/2 * IH^-1/2)
 //   score  for every key j in 0..pos, in the reference kernel's form (nck_dsa.cuh): d_h = four chained 32-wide FP8 mma.sync
 //          k-steps from 0, run on tensor cores as the reference does; p01 = fma(relu(d_0), w'_0, relu(d_1) * w'_1), p23 likewise;
-//          S = (p01 * ks_j) + (p23 * ks_j), -0 read as +0
+//          S = (p01 * ks_j) + (p23 * ks_j) (+ p45 * ks_j + p67 * ks_j with 8 heads), -0 read as +0
 //   select the 2048 largest S; ties go to the LOWEST position; the positions are written ascending. A row with pos + 1 <= 2048
 //          gets 0..pos without scoring.
 // Sums of the LayerNorm: lane l of a warp owns values 4l..4l+3, t = ((v0 + v1) + v2) + v3, then the butterfly t += shfl_xor(t, m)
@@ -49,8 +49,9 @@ __device__ __forceinline__ uint32_t pack4(const float (&x)[4], float inv) {
     return nck_e4m3(x[0], inv) | (nck_e4m3(x[1], inv) << 8) | (nck_e4m3(x[2], inv) << 16) | (nck_e4m3(x[3], inv) << 24);
 }
 
-// ---- query input norm: LayerNorm over 3072 with bias (q_input_norm), one block of 384 threads a row, 8 values a thread
-__device__ __forceinline__ float block_sum_3072(float t, float* red) {
+// ---- query input norm: LayerNorm over D with bias (q_input_norm), one block of D / 8 threads a row, 8 values a thread
+template <int NW>
+__device__ __forceinline__ float block_sum_warps(float t, float* red) {
     t = warp_sum(t);
     const int w = threadIdx.x >> 5;
     __syncthreads();
@@ -58,14 +59,15 @@ __device__ __forceinline__ float block_sum_3072(float t, float* red) {
     __syncthreads();
     float s = red[0];
 #pragma unroll
-    for (int i = 1; i < 12; ++i) s = __fadd_rn(s, red[i]);
+    for (int i = 1; i < NW; ++i) s = __fadd_rn(s, red[i]);
     return s;
 }
 
-__global__ __launch_bounds__(384) void nck_q_norm_kernel(const __nv_bfloat16* __restrict__ x, int x_stride, const float* __restrict__ w,
+template <int D>
+__global__ __launch_bounds__(D / 8) void nck_q_norm_kernel(const __nv_bfloat16* __restrict__ x, int x_stride, const float* __restrict__ w,
                                                          const float* __restrict__ b, float eps, __nv_bfloat16* __restrict__ y,
                                                          int y_stride) {
-    __shared__ float red[12];
+    __shared__ float red[D / 256];
     const int r = blockIdx.x, t = threadIdx.x;
     float v[8];
     load4_bf16(x + (size_t)r * x_stride + 8 * t, *reinterpret_cast<float(*)[4]>(v));
@@ -73,14 +75,14 @@ __global__ __launch_bounds__(384) void nck_q_norm_kernel(const __nv_bfloat16* __
     float s = v[0];
 #pragma unroll
     for (int i = 1; i < 8; ++i) s = __fadd_rn(s, v[i]);
-    const float mean = __fdiv_rn(block_sum_3072(s, red), 3072.0f);
+    const float mean = __fdiv_rn(block_sum_warps<D / 256>(s, red), (float)D);
     float d[8], q = 0.0f;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         d[i] = __fsub_rn(v[i], mean);
         q = i ? __fadd_rn(q, __fmul_rn(d[i], d[i])) : __fmul_rn(d[0], d[0]);
     }
-    const float var = __fdiv_rn(block_sum_3072(q, red), 3072.0f);
+    const float var = __fdiv_rn(block_sum_warps<D / 256>(q, red), (float)D);
     const float rstd = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(var, eps)));
     uint32_t o[4];
 #pragma unroll
@@ -129,7 +131,8 @@ __global__ __launch_bounds__(128) void nck_ik_write_kernel(const __nv_bfloat16* 
 }
 
 // ---- query quantisation: one warp per (row, head)
-__global__ __launch_bounds__(128) void nck_iq_quant_kernel(const __nv_bfloat16* __restrict__ q, int q_stride,
+template <int IH>
+__global__ __launch_bounds__(32 * IH) void nck_iq_quant_kernel(const __nv_bfloat16* __restrict__ q, int q_stride,
                                                            const __nv_bfloat16* __restrict__ w, int w_stride, float wscale,
                                                            uint8_t* __restrict__ q8, float* __restrict__ wq, int rows) {
     const int r = blockIdx.x, h = threadIdx.x >> 5, l = threadIdx.x & 31;
@@ -138,8 +141,8 @@ __global__ __launch_bounds__(128) void nck_iq_quant_kernel(const __nv_bfloat16* 
     load4_bf16(q + (size_t)r * q_stride + h * NCK_ID + 4 * l, x);
     const float am = fmaxf(fmaxf(fabsf(x[0]), fabsf(x[1])), fmaxf(fabsf(x[2]), fabsf(x[3])));
     const float s = nck_pow2_scale(warp_max(am));
-    reinterpret_cast<uint32_t*>(q8 + ((size_t)r * NCK_IH + h) * NCK_ID)[l] = pack4(x, nck_inv_scale(s));
-    if (l == 0) wq[(size_t)r * NCK_IH + h] = __fmul_rn(__fmul_rn(__bfloat162float(w[(size_t)r * w_stride + h]), s), wscale);
+    reinterpret_cast<uint32_t*>(q8 + ((size_t)r * IH + h) * NCK_ID)[l] = pack4(x, nck_inv_scale(s));
+    if (l == 0) wq[(size_t)r * IH + h] = __fmul_rn(__fmul_rn(__bfloat162float(w[(size_t)r * w_stride + h]), s), wscale);
 }
 
 __device__ __forceinline__ void cp_async16(void* smem, const void* gmem) {
@@ -152,30 +155,32 @@ constexpr int SG = 4;  // rows a block (not part of the arithmetic)
 constexpr int HB1 = 2048;  // level-1 histogram: key bits 31..21
 constexpr int HB2 = 2048;  // level 2: bits 20..10
 constexpr int HB3 = 1024;  // level 3: bits 9..0
-constexpr int SCORE_SMEM = SG * NCK_IH * NCK_ID + NCK_PAGE * 128 + HB1 * 4 + NCK_PAGE * 4 + SG * NCK_IH * 4 + NCK_IH * NCK_PAGE * 4;
+template <int IH>
+constexpr int SCORE_SMEM = SG * IH * NCK_ID + NCK_PAGE * 128 + HB1 * 4 + NCK_PAGE * 4 + SG * IH * 4 + IH * NCK_PAGE * 4;
 
+template <int IH>
 __global__ __launch_bounds__(256) void nck_score_kernel(const uint8_t* __restrict__ q8, const float* __restrict__ wq,
                                                         const uint8_t* __restrict__ pages, const int* __restrict__ block_table,
                                                         int max_blocks, const int* __restrict__ row_slot, const int* __restrict__ row_pos,
                                                         int rows, uint32_t* __restrict__ keys, int s_stride, uint32_t* __restrict__ hist1) {
-    // dynamic shared memory (47 KB, past the static limit; two blocks an SM): [SG][4][128] query codes, [256][8] uint4 key tile,
-    // [2048] histogram, [256] key scales, [SG][4] head weights, [4][256] head dots of the current row
+    // dynamic shared memory (47 KB with 4 heads, 53 KB with 8, past the static limit): [SG][IH][128] query codes, [256][8] uint4 key tile,
+    // [2048] histogram, [256] key scales, [SG][IH] head weights, [IH][256] head dots of the current row
     extern __shared__ __align__(16) uint8_t sm[];
-    auto qraw = reinterpret_cast<uint8_t(*)[NCK_IH * NCK_ID]>(sm);
-    auto tile = reinterpret_cast<uint4(*)[8]>(sm + SG * NCK_IH * NCK_ID);
-    uint32_t* hist = reinterpret_cast<uint32_t*>(sm + SG * NCK_IH * NCK_ID + NCK_PAGE * 128);
-    float* kscale = reinterpret_cast<float*>(sm + SG * NCK_IH * NCK_ID + NCK_PAGE * 128 + HB1 * 4);
-    auto ws = reinterpret_cast<float(*)[NCK_IH]>(sm + SG * NCK_IH * NCK_ID + NCK_PAGE * 128 + HB1 * 4 + NCK_PAGE * 4);
-    auto dots = reinterpret_cast<float(*)[NCK_PAGE]>(sm + SG * NCK_IH * NCK_ID + NCK_PAGE * 128 + HB1 * 4 + NCK_PAGE * 4 +
-                                                     SG * NCK_IH * 4);
+    auto qraw = reinterpret_cast<uint8_t(*)[IH * NCK_ID]>(sm);
+    auto tile = reinterpret_cast<uint4(*)[8]>(sm + SG * IH * NCK_ID);
+    uint32_t* hist = reinterpret_cast<uint32_t*>(sm + SG * IH * NCK_ID + NCK_PAGE * 128);
+    float* kscale = reinterpret_cast<float*>(sm + SG * IH * NCK_ID + NCK_PAGE * 128 + HB1 * 4);
+    auto ws = reinterpret_cast<float(*)[IH]>(sm + SG * IH * NCK_ID + NCK_PAGE * 128 + HB1 * 4 + NCK_PAGE * 4);
+    auto dots = reinterpret_cast<float(*)[NCK_PAGE]>(sm + SG * IH * NCK_ID + NCK_PAGE * 128 + HB1 * 4 + NCK_PAGE * 4 +
+                                                     SG * IH * 4);
     const int t = threadIdx.x, page = blockIdx.x, r0 = blockIdx.y * SG;
     const int nr = min(SG, rows - r0);
     // the group's query codes (rows that skip this page are staged too: harmless)
-    for (int i = t; i < nr * NCK_IH * NCK_ID / 4; i += 256) {
-        const int rr = i / (NCK_IH * NCK_ID / 4), rem = i % (NCK_IH * NCK_ID / 4);
-        reinterpret_cast<uint32_t*>(qraw[rr])[rem] = reinterpret_cast<const uint32_t*>(q8 + (size_t)(r0 + rr) * NCK_IH * NCK_ID)[rem];
+    for (int i = t; i < nr * IH * NCK_ID / 4; i += 256) {
+        const int rr = i / (IH * NCK_ID / 4), rem = i % (IH * NCK_ID / 4);
+        reinterpret_cast<uint32_t*>(qraw[rr])[rem] = reinterpret_cast<const uint32_t*>(q8 + (size_t)(r0 + rr) * IH * NCK_ID)[rem];
     }
-    if (t < nr * NCK_IH) ws[t / NCK_IH][t % NCK_IH] = wq[(size_t)(r0 + t / NCK_IH) * NCK_IH + t % NCK_IH];
+    if (t < nr * IH) ws[t / IH][t % IH] = wq[(size_t)(r0 + t / IH) * IH + t % IH];
     // tile: the page's keys, 16-byte chunk c of key k at [k][c ^ (k & 7)]
     int cur_slot = -1;
     for (int rr = 0; rr < nr; ++rr) {
@@ -199,8 +204,8 @@ __global__ __launch_bounds__(256) void nck_score_kernel(const uint8_t* __restric
         }
         for (int i = t; i < HB1; i += 256) hist[i] = 0;
         __syncthreads();  // also orders the query staging above and the tile before the first use
-        // The four head dots of every key of the page, on tensor cores: a warp owns 32 keys (four 8-key tiles); A holds the row's
-        // four heads in its rows 0..3 (rows 4..15 zero), B a tile's keys, and the four 32-dim k-steps chain from 0 through C:
+        // The head dots of every key of the page, on tensor cores: a warp owns 32 keys (four 8-key tiles); A holds the row's
+        // heads in its rows 0..IH-1 (the rows after them zero), B a tile's keys, and the four 32-dim k-steps chain from 0 through C:
         // the reference's own instruction sequence, so its bits by construction (the rule: nck_dsa.cuh; held to the host by
         // `mma_step_matches_the_instruction`). Every thread takes part, whatever its own key's position.
         {
@@ -208,8 +213,8 @@ __global__ __launch_bounds__(256) void nck_score_kernel(const uint8_t* __restric
             uint32_t a0[4], a2[4];
 #pragma unroll
             for (int sp = 0; sp < 4; ++sp) {
-                a0[sp] = g < NCK_IH ? *reinterpret_cast<const uint32_t*>(&qraw[rr][g * NCK_ID + sp * 32 + tq * 4]) : 0u;
-                a2[sp] = g < NCK_IH ? *reinterpret_cast<const uint32_t*>(&qraw[rr][g * NCK_ID + sp * 32 + 16 + tq * 4]) : 0u;
+                a0[sp] = g < IH ? *reinterpret_cast<const uint32_t*>(&qraw[rr][g * NCK_ID + sp * 32 + tq * 4]) : 0u;
+                a2[sp] = g < IH ? *reinterpret_cast<const uint32_t*>(&qraw[rr][g * NCK_ID + sp * 32 + 16 + tq * 4]) : 0u;
             }
 #pragma unroll
             for (int nt = 0; nt < 4; ++nt) {
@@ -221,7 +226,7 @@ __global__ __launch_bounds__(256) void nck_score_kernel(const uint8_t* __restric
                     const uint32_t b0 = kw[((2 * sp) ^ (key & 7)) * 4 + tq], b1 = kw[((2 * sp + 1) ^ (key & 7)) * 4 + tq];
                     nck_mma_e4m3(c, a0[sp], 0u, a2[sp], 0u, b0, b1);
                 }
-                if (g < NCK_IH) {  // D row g = head g, columns tq * 2 and tq * 2 + 1 of the tile
+                if (g < IH) {  // D row g = head g, columns tq * 2 and tq * 2 + 1 of the tile
                     dots[g][warp * 32 + nt * 8 + tq * 2] = c[0];
                     dots[g][warp * 32 + nt * 8 + tq * 2 + 1] = c[1];
                 }
@@ -230,9 +235,13 @@ __global__ __launch_bounds__(256) void nck_score_kernel(const uint8_t* __restric
         }
         const float ks = kscale[t];
         if (j <= pos) {
-            const float d[NCK_IH] = {dots[0][t], dots[1][t], dots[2][t], dots[3][t]};
-            const float w4[NCK_IH] = {ws[rr][0], ws[rr][1], ws[rr][2], ws[rr][3]};
-            const uint32_t key = nck_order_key(nck_score(d, w4, ks));
+            float d[IH], hw[IH];
+#pragma unroll
+            for (int h = 0; h < IH; ++h) {
+                d[h] = dots[h][t];
+                hw[h] = ws[rr][h];
+            }
+            const uint32_t key = nck_order_key(nck_score(d, hw, ks));
             keys[(size_t)r * s_stride + j] = key;
             atomicAdd(&hist[key >> 21], 1u);
         }
@@ -309,8 +318,8 @@ __device__ void find_bin(const uint32_t* __restrict__ h, uint32_t need, uint32_t
 
 // ---- scores for many rows (prefill chunks, verify windows): the same instruction sequence as nck_score_kernel (four chained FP8
 // mma.sync m16n8k32 k-steps a key and head from 0, then nck_score), so a key's score is bit-identical whichever kernel computed it
-// (the dispatch is by row count only). A block owns MR = 8 rows and a chunk of `halves` 128-key halves of pages (at most one
-// 4,096-key selection tile; fewer at shallow depth, so that the grid fills the GPU), which it walks in order: the 32 (row, head) pairs are two 16-row A tiles (row 4m + i / 4, head i % 4 at A row i of tile m), a half's 128 keys
+// (the dispatch is by row count only). A block owns MR rows and a chunk of `halves` 128-key halves of pages (at most one
+// 4,096-key selection tile; fewer at shallow depth, so that the grid fills the GPU), which it walks in order: the (row, head) pairs are 16-row A tiles, two for every four heads (row 4m + i / 4, head 4u + i % 4 at A row i of tile (m, u)), a half's 128 keys
 // sixteen 8-key B tiles (two a warp). The next half's key codes are read into registers while the current one is scored. The four
 // head dots of a (row, key) sit in four lanes of the mma's C fragment; three shuffles give each lane the four of one (row, key), so
 // the head combine and the key write need no shared-memory round trip. The level-1 counts (bits 31..21 of every scored key, what
@@ -320,26 +329,34 @@ __device__ void find_bin(const uint32_t* __restrict__ h, uint32_t need, uint32_t
 // v[i] for a lane-dependent i, by selects (no local-memory array)
 __device__ __forceinline__ float pick4(const float (&v)[4], int i) { return i == 0 ? v[0] : i == 1 ? v[1] : i == 2 ? v[2] : v[3]; }
 
-constexpr int MR = 8;         // rows a block (not part of the arithmetic)
+// rows a block (not part of the arithmetic). Eight heads take two A tiles for every four rows: with eight rows the kernel needs 153
+// registers a thread and one block fits an SM, with four rows two do
+template <int IH>
+constexpr int MR_ROWS = IH == 8 ? 4 : 8;
 constexpr int MR_KEYS = 128;  // keys a half
 constexpr int MR_KPAD = MR_KEYS + 8;  // a tile row's stride in words: the B-fragment loads hit 32 different banks
 constexpr int MR_HALVES = TILE / MR_KEYS;  // the most halves a block walks (one selection tile: 16-bit counts suffice)
 constexpr int MR_MIN_ROWS = 16;
-// dynamic shared memory: [MR][4 * 128] query codes | [32][MR_KPAD] key codes | [MR][HB1 / 2] level-1 counts, two 16-bit counts a word
-// (at most 4,096 keys a row a tile) | [128] key scales | [MR][4] head weights | [MR] slots | [MR] positions
-constexpr int MR_SMEM = MR * NCK_IH * NCK_ID + (NCK_ID / 4) * MR_KPAD * 4 + MR * (HB1 / 2) * 4 + MR_KEYS * 4 + MR * NCK_IH * 4 + 2 * MR * 4;
+// dynamic shared memory: [MR][IH * 128] query codes | [32][MR_KPAD] key codes | [MR][HB1 / 2] level-1 counts, two 16-bit counts a word
+// (at most 4,096 keys a row a tile) | [128] key scales | [MR][IH] head weights | [MR] slots | [MR] positions
+template <int IH, int MR = MR_ROWS<IH>>
+constexpr int MR_SMEM = MR * IH * NCK_ID + (NCK_ID / 4) * MR_KPAD * 4 + MR * (HB1 / 2) * 4 + MR_KEYS * 4 + MR * IH * 4 + 2 * MR * 4;
 
+template <int IH>
 __global__ __launch_bounds__(256, 1) void nck_score_mr_kernel(const uint8_t* __restrict__ q8, const float* __restrict__ wq,
                                                            const uint8_t* __restrict__ pages, const int* __restrict__ block_table,
                                                            int max_blocks, const int* __restrict__ row_slot,
                                                            const int* __restrict__ row_pos, int rows, uint32_t* __restrict__ keys,
                                                            int s_stride, uint32_t* __restrict__ hist1, int chunk_halves) {
+    static_assert(IH % 4 == 0, "an A tile holds four heads of four rows");
+    constexpr int MR = MR_ROWS<IH>, MT = MR / 4;
+    constexpr int HT = IH / 4;  // A tiles that hold the heads of the same four rows
     extern __shared__ __align__(16) uint8_t sm[];
-    auto qraw = reinterpret_cast<uint8_t(*)[NCK_IH * NCK_ID]>(sm);
-    auto kt = reinterpret_cast<uint32_t(*)[MR_KPAD]>(sm + MR * NCK_IH * NCK_ID);
-    auto hist = reinterpret_cast<uint32_t(*)[HB1 / 2]>(sm + MR * NCK_IH * NCK_ID + (NCK_ID / 4) * MR_KPAD * 4);
-    float* kscale = reinterpret_cast<float*>(sm + MR * NCK_IH * NCK_ID + (NCK_ID / 4) * MR_KPAD * 4 + MR * (HB1 / 2) * 4);
-    auto ws = reinterpret_cast<float(*)[NCK_IH]>(kscale + MR_KEYS);
+    auto qraw = reinterpret_cast<uint8_t(*)[IH * NCK_ID]>(sm);
+    auto kt = reinterpret_cast<uint32_t(*)[MR_KPAD]>(sm + MR * IH * NCK_ID);
+    auto hist = reinterpret_cast<uint32_t(*)[HB1 / 2]>(sm + MR * IH * NCK_ID + (NCK_ID / 4) * MR_KPAD * 4);
+    float* kscale = reinterpret_cast<float*>(sm + MR * IH * NCK_ID + (NCK_ID / 4) * MR_KPAD * 4 + MR * (HB1 / 2) * 4);
+    auto ws = reinterpret_cast<float(*)[IH]>(kscale + MR_KEYS);
     int* rslot = reinterpret_cast<int*>(ws + MR);
     int* rpos = rslot + MR;
     const int t = threadIdx.x, r0 = blockIdx.x * MR;
@@ -350,28 +367,30 @@ __global__ __launch_bounds__(256, 1) void nck_score_mr_kernel(const uint8_t* __r
         rslot[t] = live ? row_slot[r0 + t] : -1;
         rpos[t] = live ? row_pos[r0 + t] : -1;
     }
-    for (int i = t; i < MR * NCK_IH * NCK_ID / 4; i += 256) {
-        const int rr = i / (NCK_IH * NCK_ID / 4), rem = i % (NCK_IH * NCK_ID / 4);
+    for (int i = t; i < MR * IH * NCK_ID / 4; i += 256) {
+        const int rr = i / (IH * NCK_ID / 4), rem = i % (IH * NCK_ID / 4);
         reinterpret_cast<uint32_t*>(qraw[rr])[rem] =
-            rr < nr ? reinterpret_cast<const uint32_t*>(q8 + (size_t)(r0 + rr) * NCK_IH * NCK_ID)[rem] : 0u;
+            rr < nr ? reinterpret_cast<const uint32_t*>(q8 + (size_t)(r0 + rr) * IH * NCK_ID)[rem] : 0u;
     }
-    if (t < MR * NCK_IH) ws[t / NCK_IH][t % NCK_IH] = (t / NCK_IH) < nr ? wq[(size_t)(r0 + t / NCK_IH) * NCK_IH + t % NCK_IH] : 0.0f;
+    if (t < MR * IH) ws[t / IH][t % IH] = (t / IH) < nr ? wq[(size_t)(r0 + t / IH) * IH + t % IH] : 0.0f;
     for (int i = t; i < MR * (HB1 / 2); i += 256) hist[i / (HB1 / 2)][i % (HB1 / 2)] = 0u;
     __syncthreads();
     const int warp = t >> 5, lane = t & 31, g = lane >> 2, tq = lane & 3;
     const int head = g & 3;  // this lane's head in the C fragment; the (row, key) it combines is its `head`-th of four
-    uint32_t af[2][4][4];
+    uint32_t af[MT][HT][4][4];
 #pragma unroll
-    for (int m = 0; m < 2; ++m)
+    for (int m = 0; m < MT; ++m)
 #pragma unroll
-        for (int sp = 0; sp < 4; ++sp) {
-            const uint8_t* lo = &qraw[4 * m + (g >> 2)][(g & 3) * NCK_ID + sp * 32 + tq * 4];
-            const uint8_t* hi = &qraw[4 * m + 2 + (g >> 2)][(g & 3) * NCK_ID + sp * 32 + tq * 4];
-            af[m][sp][0] = *reinterpret_cast<const uint32_t*>(lo);
-            af[m][sp][1] = *reinterpret_cast<const uint32_t*>(hi);
-            af[m][sp][2] = *reinterpret_cast<const uint32_t*>(lo + 16);
-            af[m][sp][3] = *reinterpret_cast<const uint32_t*>(hi + 16);
-        }
+        for (int u = 0; u < HT; ++u)
+#pragma unroll
+            for (int sp = 0; sp < 4; ++sp) {
+                const uint8_t* lo = &qraw[4 * m + (g >> 2)][(4 * u + (g & 3)) * NCK_ID + sp * 32 + tq * 4];
+                const uint8_t* hi = &qraw[4 * m + 2 + (g >> 2)][(4 * u + (g & 3)) * NCK_ID + sp * 32 + tq * 4];
+                af[m][u][sp][0] = *reinterpret_cast<const uint32_t*>(lo);
+                af[m][u][sp][1] = *reinterpret_cast<const uint32_t*>(hi);
+                af[m][u][sp][2] = *reinterpret_cast<const uint32_t*>(lo + 16);
+                af[m][u][sp][3] = *reinterpret_cast<const uint32_t*>(hi + 16);
+            }
     // the half h of the tile: keys jt + h * 128 .., page (jt + h * 128) / 256 at offset k0
     auto half_page = [&](int slot, int h, int& k0) -> const uint8_t* {
         const int j0 = jt + h * MR_KEYS;
@@ -437,26 +456,37 @@ __global__ __launch_bounds__(256, 1) void nck_score_mr_kernel(const uint8_t* __r
                     bf[sp][1] = kt[sp * 8 + 4 + tq][nb + g];
                 }
 #pragma unroll
-                for (int m = 0; m < 2; ++m) {
-                    float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                for (int m = 0; m < MT; ++m) {
+                    float d[IH];
 #pragma unroll
-                    for (int sp = 0; sp < 4; ++sp)
-                        nck_mma_e4m3(c, af[m][sp][0], af[m][sp][1], af[m][sp][2], af[m][sp][3], bf[sp][0], bf[sp][1]);
-                    // The lanes 16a + 4hh + tq (hh = 0..3) hold the four heads' C entries c[q] of the same keys and rows: q = 2 * upper
-                    // + column (A row g or g + 8, key column tq * 2 or tq * 2 + 1). The lane of head `head` combines entry q = head:
-                    // in round s every lane sends its c[head ^ s] to the lane of head head ^ s (xor 4s), which so receives its own
-                    // entry from head head ^ s.
-                    float got[NCK_IH];
+                    for (int u = 0; u < HT; ++u) {
+                        float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
-                    for (int s = 0; s < NCK_IH; ++s) {
-                        const float v = pick4(c, head ^ s);
-                        got[s] = s ? __shfl_xor_sync(0xffffffffu, v, 4 * s) : v;
+                        for (int sp = 0; sp < 4; ++sp)
+                            nck_mma_e4m3(c, af[m][u][sp][0], af[m][u][sp][1], af[m][u][sp][2], af[m][u][sp][3], bf[sp][0], bf[sp][1]);
+                        // The lanes 16a + 4hh + tq (hh = 0..3) hold the tile's four heads' C entries c[q] of the same keys and rows: q =
+                        // 2 * upper + column (A row g or g + 8, key column tq * 2 or tq * 2 + 1). The lane of head `head` combines entry
+                        // q = head: in round s every lane sends its c[head ^ s] to the lane of head head ^ s (xor 4s), which so receives
+                        // its own entry from head head ^ s. Every tile of the same rows gives a lane the same (row, key).
+                        float got[4];
+#pragma unroll
+                        for (int s = 0; s < 4; ++s) {
+                            const float v = pick4(c, head ^ s);
+                            got[s] = s ? __shfl_xor_sync(0xffffffffu, v, 4 * s) : v;
+                        }
+                        // written out: as a loop over q the compiler emits 80 more instructions, and the 4-head scan of 128 rows took
+                        // 10 to 19 % longer
+                        d[4 * u] = pick4(got, head);
+                        d[4 * u + 1] = pick4(got, head ^ 1);
+                        d[4 * u + 2] = pick4(got, head ^ 2);
+                        d[4 * u + 3] = pick4(got, head ^ 3);
                     }
-                    const float d[NCK_IH] = {pick4(got, head), pick4(got, head ^ 1), pick4(got, head ^ 2), pick4(got, head ^ 3)};
                     const int rr = 4 * m + 2 * (head >> 1) + (g >> 2), kc = nb + tq * 2 + (head & 1), j = j0 + kc;
                     if (rslot[rr] == cur && !(done >> rr & 1) && j <= rpos[rr]) {
-                        const float w4[NCK_IH] = {ws[rr][0], ws[rr][1], ws[rr][2], ws[rr][3]};
-                        const uint32_t key = nck_order_key(nck_score(d, w4, kscale[kc]));
+                        float w[IH];
+#pragma unroll
+                        for (int q = 0; q < IH; ++q) w[q] = ws[rr][q];
+                        const uint32_t key = nck_order_key(nck_score(d, w, kscale[kc]));
                         keys[(size_t)(r0 + rr) * s_stride + j] = key;
                         atomicAdd(&hist[rr][key >> 22], 1u << ((key >> 17) & 16u));
                     }
@@ -655,20 +685,31 @@ GB_EXPORT int gb_nck_ik_write(const void* kw, int kw_stride, const float* ln_w, 
     return GB_CHECK_LAUNCH();
 }
 
-GB_EXPORT int gb_nck_q_norm(const void* x, int x_stride, const float* w, const float* b, float eps, void* y, int y_stride, int rows,
+GB_EXPORT int gb_nck_q_norm(int dim, const void* x, int x_stride, const float* w, const float* b, float eps, void* y, int y_stride, int rows,
                              void* stream) {
     if (rows <= 0) return 0;
-    if (x_stride < 3072 || y_stride < 3072 || x_stride % 8 || y_stride % 8) return (int)cudaErrorInvalidValue;
-    nck_q_norm_kernel<<<rows, 384, 0, gb_stream(stream)>>>((const __nv_bfloat16*)x, x_stride, w, b, eps, (__nv_bfloat16*)y, y_stride);
+    if (x_stride < dim || y_stride < dim || x_stride % 8 || y_stride % 8) return (int)cudaErrorInvalidValue;
+    const __nv_bfloat16* in = (const __nv_bfloat16*)x;
+    __nv_bfloat16* out = (__nv_bfloat16*)y;
+    switch (dim) {
+        case 3072: nck_q_norm_kernel<3072><<<rows, 3072 / 8, 0, gb_stream(stream)>>>(in, x_stride, w, b, eps, out, y_stride); break;
+        case 5632: nck_q_norm_kernel<5632><<<rows, 5632 / 8, 0, gb_stream(stream)>>>(in, x_stride, w, b, eps, out, y_stride); break;
+        default: return (int)cudaErrorInvalidValue;
+    }
     return GB_CHECK_LAUNCH();
 }
 
-GB_EXPORT int gb_nck_iq_quant(const void* q, int q_stride, const void* w, int w_stride, float wscale, void* q8, float* wq, int rows,
+GB_EXPORT int gb_nck_iq_quant(int heads, const void* q, int q_stride, const void* w, int w_stride, float wscale, void* q8, float* wq, int rows,
                               void* stream) {
     if (rows <= 0) return 0;
-    if (q_stride < NCK_IH * NCK_ID || q_stride % 4 || w_stride < NCK_IH) return (int)cudaErrorInvalidValue;
-    nck_iq_quant_kernel<<<rows, 128, 0, gb_stream(stream)>>>((const __nv_bfloat16*)q, q_stride, (const __nv_bfloat16*)w, w_stride, wscale,
-                                                             (uint8_t*)q8, wq, rows);
+    if (q_stride < heads * NCK_ID || q_stride % 4 || w_stride < heads) return (int)cudaErrorInvalidValue;
+    const __nv_bfloat16 *qq = (const __nv_bfloat16*)q, *ww = (const __nv_bfloat16*)w;
+    uint8_t* o = (uint8_t*)q8;
+    switch (heads) {
+        case 4: nck_iq_quant_kernel<4><<<rows, 32 * 4, 0, gb_stream(stream)>>>(qq, q_stride, ww, w_stride, wscale, o, wq, rows); break;
+        case 8: nck_iq_quant_kernel<8><<<rows, 32 * 8, 0, gb_stream(stream)>>>(qq, q_stride, ww, w_stride, wscale, o, wq, rows); break;
+        default: return (int)cudaErrorInvalidValue;
+    }
     return GB_CHECK_LAUNCH();
 }
 
@@ -807,8 +848,10 @@ GB_EXPORT size_t gb_nck_select_ws_bytes(int rows, int s_stride) {
     return (size_t)rows * (((size_t)s_stride + HB1 + HB2 + HB3 + tiles + 1) * 4 + tiles * PTC * 8) + 8;  // + 8: slab alignment
 }
 
-// Scores and selection for `rows` rows. `n_max` bounds every row's pos + 1 (sizes the grid); s_stride >= n_max, a multiple of 4,096.
-GB_EXPORT int gb_nck_index(const void* q8, const float* wq, const void* pages, const int* block_table, int max_blocks, const int* row_slot,
+namespace {
+
+template <int IH>
+int index_heads(const void* q8, const float* wq, const void* pages, const int* block_table, int max_blocks, const int* row_slot,
                            const int* row_pos, int rows, int n_max, int s_stride, void* ws, int* out, int* count, void* stream) {
     if (rows <= 0) return 0;
     if (rows > NCK_MAX_ROWS || n_max <= 0 || s_stride < n_max || s_stride % TILE) return (int)cudaErrorInvalidValue;
@@ -832,21 +875,22 @@ GB_EXPORT int gb_nck_index(const void* q8, const float* wq, const void* pages, c
     const int pages_n = (n_max + NCK_PAGE - 1) / NCK_PAGE;
     const int tiles_n = (n_max + TILE - 1) / TILE;
     // the opt-in is per function and device: set it on every call (a per-process flag would miss a second device)
-    e = cudaFuncSetAttribute(nck_score_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, SCORE_SMEM);
+    e = cudaFuncSetAttribute(nck_score_kernel<IH>, cudaFuncAttributeMaxDynamicSharedMemorySize, SCORE_SMEM<IH>);
     if (e != cudaSuccess) return (int)e;
     if (n_max > NCK_TOPK) {
         if (rows >= MR_MIN_ROWS) {  // same bits as the one-row path; only the speed differs
-            e = cudaFuncSetAttribute(nck_score_mr_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, MR_SMEM);
+            e = cudaFuncSetAttribute(nck_score_mr_kernel<IH>, cudaFuncAttributeMaxDynamicSharedMemorySize, MR_SMEM<IH>);
             if (e != cudaSuccess) return (int)e;
             // halves a block: a whole tile, halved while the grid would hold fewer than 4 blocks an SM's worth of 48 SMs (not part
             // of the arithmetic: a key's bits and a row's counts do not depend on the chunking)
+            constexpr int MR = MR_ROWS<IH>;
             const int groups = (rows + MR - 1) / MR, halves_n = (n_max + MR_KEYS - 1) / MR_KEYS;
             int ch = MR_HALVES;
             while (ch > 1 && groups * ((halves_n + ch - 1) / ch) < 192) ch >>= 1;
-            nck_score_mr_kernel<<<dim3(groups, (halves_n + ch - 1) / ch), 256, MR_SMEM, st>>>(
+            nck_score_mr_kernel<IH><<<dim3(groups, (halves_n + ch - 1) / ch), 256, MR_SMEM<IH>, st>>>(
                 (const uint8_t*)q8, wq, (const uint8_t*)pages, block_table, max_blocks, row_slot, row_pos, rows, keys, s_stride, h1, ch);
         } else {
-            nck_score_kernel<<<dim3(pages_n, (rows + SG - 1) / SG), 256, SCORE_SMEM, st>>>(
+            nck_score_kernel<IH><<<dim3(pages_n, (rows + SG - 1) / SG), 256, SCORE_SMEM<IH>, st>>>(
                 (const uint8_t*)q8, wq, (const uint8_t*)pages, block_table, max_blocks, row_slot, row_pos, rows, keys, s_stride, h1);
         }
         // compacted: two full passes (level 1, compaction) and the finish on the candidates; rows whose candidates overflow a slab
@@ -861,4 +905,17 @@ GB_EXPORT int gb_nck_index(const void* q8, const float* wq, const void* pages, c
     }
     nck_emit_kernel<<<dim3(tiles_n, rows), ST, 0, st>>>(keys, s_stride, row_pos, h1, h2, h3, tc, tiles, out, count, fb);
     return GB_CHECK_LAUNCH();
+}
+
+}  // namespace
+
+// Scores and selection for `rows` rows. `n_max` bounds every row's pos + 1 (sizes the grid); s_stride >= n_max, a multiple of 4,096.
+// `heads`: the indexer's, 4 or 8.
+GB_EXPORT int gb_nck_index(int heads, const void* q8, const float* wq, const void* pages, const int* block_table, int max_blocks, const int* row_slot,
+                           const int* row_pos, int rows, int n_max, int s_stride, void* ws, int* out, int* count, void* stream) {
+    switch (heads) {
+        case 4: return index_heads<4>(q8, wq, pages, block_table, max_blocks, row_slot, row_pos, rows, n_max, s_stride, ws, out, count, stream);
+        case 8: return index_heads<8>(q8, wq, pages, block_table, max_blocks, row_slot, row_pos, rows, n_max, s_stride, ws, out, count, stream);
+        default: return (int)cudaErrorInvalidValue;
+    }
 }

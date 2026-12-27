@@ -10,7 +10,7 @@
 //! * **The drafter** (`mtp`, charged when `opts.mtp`): its one block caches its rows in the trunk's FP8 format, 528 + 132 =
 //!   660 B a token. `params.json` says `mtp/fp8_kv_cache: false`, but the served reference writes this block's rows in the
 //!   model's one cache format; measured on the teacher, step 1 on held-out rows with FP8 rows against BF16 rows differs by a
-//!   KL of 2.7e-3, so FP8 is the format to match.
+//!   KL of 2.7e-3, so FP8 is the default form; with BF16 rows (`config::DrafterKv`) the block keeps 1,024 + 132 B a token.
 //! * **Attention workspaces** (in the scratch term): the indexer's selection keeps, for each row of a call, a score for every
 //!   position the window can hold, three histograms, a count a tile and a fallback flag, and a slab of 1,024 candidates (8 B
 //!   each) a tile: `(stride + 5,120 + tiles + 1) * 4 + tiles * 8,192` bytes with `stride` the window rounded up to 4,096 and
@@ -48,13 +48,19 @@
 //!   [`prefix_snapshot_lines`] and [`prefix_page_lines`]; the store's test compares them with its buffers. With the drafter a page
 //!   also holds the MTP block's 256 positions in the trunk's FP8 format (168,960 B), and a snapshot keeps the drafter's host state
 //!   at the cut, one waiting row and its token (12,292 B, [`prefix_snapshot_host_bytes`]; host memory is the GPU's on a GB10).
-//! * **Vision**: nothing is counted. The tower is declared and not built, so the server refuses images for this family.
+//! * **Vision** ([`image_memory`], when the server serves images): the tower's weights and the working memory of one encode at the largest
+//!   image (`vision`'s own figures: what the load allocates) with the encoder's 1 MiB of pinned memory, and the rows the tower makes of
+//!   an image, BF16 at the model's width, a row a cell: 3,025 rows for the largest image. The boot counts the first two with the weights,
+//!   and the rows of a slot's images with the slot.
 
-use super::config::{DsaShape, NemoChonkConfig, DIM, VOCAB};
+use super::config::{DsaShape, NemoChonkConfig, VOCAB};
 use super::mtp::MAX_DEPTH;
+use super::split::{Columns, Share};
+use crate::error::ModelError;
 use crate::family::MemorySource;
 use crate::kvtables::BLOCK_TOKENS;
-use crate::memory::MemoryOptions;
+use crate::memory::{MemoryOptions, VisionOptions};
+use gb_cuda::nck_geom::Geom;
 use gb_sched::{KvLayerClass, KvLayout, KvPlane, MemoryError, MemoryModel, MemoryProfile, StepShape, VisionMemory};
 
 /// Tokens of a KV page (the paged cache every family shares).
@@ -98,9 +104,23 @@ pub const STEP_GRAPH_CAP: usize = 48;
 
 /// The CUDA graph caches at their cap: the decode calls' graphs and, with the drafter, the fused steps'.
 pub fn graph_cache_lines(with_mtp: bool) -> Vec<(&'static str, u64)> {
-    let mut lines = vec![("decode graphs", DECODE_GRAPH_CAP as u64 * WINDOW_GRAPH_BYTES)];
+    graph_lines(with_mtp, GRAPH_BLOCKS)
+}
+
+/// [`graph_cache_lines`] of a model: a graph grows with its kernels, so with the blocks past the [`GRAPH_BLOCKS`] the figures were
+/// measured for (a cut model is charged the whole figure).
+pub fn graph_cache_lines_of(cfg: &NemoChonkConfig, with_mtp: bool) -> Vec<(&'static str, u64)> {
+    graph_lines(with_mtp, (cfg.blocks.len() as u64).max(GRAPH_BLOCKS))
+}
+
+/// Blocks of the trunk [`WINDOW_GRAPH_BYTES`] and [`STEP_GRAPH_BYTES`] are the graphs of (Nano's).
+pub const GRAPH_BLOCKS: u64 = 40;
+
+fn graph_lines(with_mtp: bool, blocks: u64) -> Vec<(&'static str, u64)> {
+    let of = |cap: usize, bytes: u64| cap as u64 * (bytes * blocks).div_ceil(GRAPH_BLOCKS);
+    let mut lines = vec![("decode graphs", of(DECODE_GRAPH_CAP, WINDOW_GRAPH_BYTES))];
     if with_mtp {
-        lines.push(("fused step graphs", STEP_GRAPH_CAP as u64 * STEP_GRAPH_BYTES));
+        lines.push(("fused step graphs", of(STEP_GRAPH_CAP, STEP_GRAPH_BYTES)));
     }
     lines
 }
@@ -134,68 +154,133 @@ pub fn index_workspace_bytes(rows: u64, max_context: u64) -> u64 {
 /// Bytes of the attention's workspace for a call of `rows` rows: per chunk and query head, a partial sum a value, a max and
 /// a sum, in fp32.
 pub fn attn_workspace_bytes(d: &DsaShape, rows: u64) -> u64 {
+    attn_workspace_bytes_of(d, d.heads, rows)
+}
+
+/// [`attn_workspace_bytes`] of a rank running `heads` of the query heads.
+pub fn attn_workspace_bytes_of(d: &DsaShape, heads: usize, rows: u64) -> u64 {
     let chunks = (d.top_k as u64).div_ceil(ATTN_CHUNK_KEYS);
-    rows.min(DSA_CALL_ROWS) * chunks * d.heads as u64 * (d.head_dim as u64 + 2) * 4
+    rows.min(DSA_CALL_ROWS) * chunks * heads as u64 * (d.head_dim as u64 + 2) * 4
 }
 
 /// Bytes of one Gated DeltaProduct layer's state for one sequence: the fp32 state matrix and the BF16 convolution history.
 pub fn gdp_state_bytes(cfg: &NemoChonkConfig) -> u64 {
-    let g = &cfg.gdp;
-    (g.state_elems() * 4 + (g.conv_taps - 1) * g.conv_channels() * 2) as u64
+    gdp_state_bytes_of(&Share::whole(cfg))
+}
+
+/// [`gdp_state_bytes`] of a rank's heads.
+pub fn gdp_state_bytes_of(s: &Share) -> u64 {
+    (s.state_elems() * 4 + s.history_elems() * 2) as u64
 }
 
 /// Bytes one window row records in one Gated DeltaProduct layer.
 pub fn gdp_record_bytes(cfg: &NemoChonkConfig) -> u64 {
-    let g = &cfg.gdp;
-    let (q, k, v) = (g.heads * g.key_dim, g.heads * g.updates * g.key_dim, g.heads * g.updates * g.value_dim);
-    ((q + k) * 4 + v * 2 + (g.heads + g.heads * g.updates) * 4) as u64
+    gdp_record_bytes_of(&Share::whole(cfg))
+}
+
+/// [`gdp_record_bytes`] of a rank's heads.
+pub fn gdp_record_bytes_of(s: &Share) -> u64 {
+    let heads = s.gdp_heads().len();
+    ((s.q_dim() + s.k_dim()) * 4 + s.v_dim() * 2 + (heads + heads * s.gdp.updates) * 4) as u64
 }
 
 /// Bytes one window row keeps of its pre-convolution input in one Gated DeltaProduct layer, for the commit's replay.
 pub fn gdp_window_input_bytes(cfg: &NemoChonkConfig) -> u64 {
-    (cfg.gdp.conv_channels() * 2) as u64
+    gdp_window_input_bytes_of(&Share::whole(cfg))
+}
+
+/// [`gdp_window_input_bytes`] of a rank's heads.
+pub fn gdp_window_input_bytes_of(s: &Share) -> u64 {
+    (s.conv_dim() * 2) as u64
 }
 
 /// What [`super::forward::Forward::enable_verify`] allocates for windows of `rows` rows, line by line.
 pub fn verify_window_lines(cfg: &NemoChonkConfig, rows: u64) -> Vec<(&'static str, u64)> {
+    verify_window_lines_of(cfg, &Share::whole(cfg), rows)
+}
+
+/// [`verify_window_lines`] of one rank.
+pub fn verify_window_lines_of(cfg: &NemoChonkConfig, s: &Share, rows: u64) -> Vec<(&'static str, u64)> {
     let layers = cfg.gdp_layers() as u64;
     vec![
-        ("gdp window records", layers * rows * gdp_record_bytes(cfg)),
-        ("gdp window inputs", layers * rows * gdp_window_input_bytes(cfg)),
+        ("gdp window records", layers * rows * gdp_record_bytes_of(s)),
+        ("gdp window inputs", layers * rows * gdp_window_input_bytes_of(s)),
         ("commit keep counts", VERIFY_KEEP_BYTES),
     ]
 }
 
-/// The (k, n) of every EXL3 linear the drafter runs: `mtp_linear`, the head, the attention's four, the latent down and up
-/// projections and the shared expert's two.
-fn drafter_linear_shapes(cfg: &NemoChonkConfig, vocab: usize) -> [(usize, usize); 10] {
-    let (q, kv) = (gb_cuda::nck_dsa::NQ * gb_cuda::nck_dsa::HD, gb_cuda::nck_dsa::HD);
-    let m = cfg.moe;
+/// Bytes a row of a call takes in the call buffers whose widths follow the model and the share: the streams, the reads and
+/// updates, the recurrence's projections, the attention's, the feed-forward's hidden rows, and the routed experts' pairs and
+/// staging. The kernels' workspaces are not in it: [`scratch_row_allowance`] scales the measured whole by it.
+fn call_row_bytes(cfg: &NemoChonkConfig, s: &Share) -> u64 {
+    let (dim, m) = (cfg.geom.dim, cfg.moe);
+    let iq = cfg.dsa.index_heads * cfg.dsa.index_dim;
+    // x, the streams, three reads, two updates, the attention's and the indexer's rounded inputs
+    let streams = s.row_elems() + 8 * dim;
+    let gdp = 2 * s.conv_dim() + 2 * s.gdp_out() + s.whole_width(Columns::GdpOut);
+    let attention = s.attn_q() + s.whole_width(Columns::AttnOut) + 2 * iq;
+    let hidden = 2 * cfg.dense_hidden.max(m.hidden) + 2 * m.latent;
+    // the pairs' outputs (fp32), and each pair's staged latent and hidden row (fp16)
+    let pairs = m.top * (2 * m.latent + m.latent + m.hidden);
+    2 * (streams + gdp + attention + hidden + pairs) as u64
+}
+
+/// The scratch allowance a row of a call for a model and a share: [`SCRATCH_ROW_ALLOWANCE`], measured on Nano's forward, times the
+/// ratio of the two call rows ([`call_row_bytes`]), rounded up to 1 KiB. Nano on one node is the measured figure itself;
+/// `forward::tests::flash` holds Flash's forward to its own.
+pub fn scratch_row_allowance(cfg: &NemoChonkConfig, s: &Share) -> u64 {
+    if cfg.geom == Geom::NANO && s.is_whole() {
+        return SCRATCH_ROW_ALLOWANCE;
+    }
+    (SCRATCH_ROW_ALLOWANCE * call_row_bytes(cfg, s)).div_ceil(NANO_CALL_ROW_BYTES).next_multiple_of(1 << 10)
+}
+
+/// [`call_row_bytes`] of Nano on one node, whose buffers [`SCRATCH_ROW_ALLOWANCE`] was measured on.
+const NANO_CALL_ROW_BYTES: u64 = 343_040;
+
+/// The (k, n) of every EXL3 linear the drafter runs on a rank: `mtp_linear`, the head, the attention's four, the latent down and
+/// up projections and the shared expert's two.
+fn drafter_linear_shapes(cfg: &NemoChonkConfig, s: &Share, vocab: usize) -> [(usize, usize); 10] {
+    let (q, kv) = (cfg.dsa.heads * cfg.dsa.head_dim, cfg.dsa.head_dim);
+    let (m, dim) = (cfg.moe, cfg.geom.dim);
     [
-        (2 * DIM, DIM),
-        (DIM, vocab),
-        (DIM, q),
-        (DIM, kv),
-        (DIM, kv),
-        (q, DIM),
-        (DIM, m.latent),
-        (m.latent, DIM),
-        (DIM, m.hidden),
-        (m.hidden, DIM),
+        (2 * dim, dim),
+        (dim, s.head(vocab).len()),
+        (dim, s.attn_q()),
+        (dim, kv),
+        (dim, kv),
+        (q, dim),
+        (dim, m.latent),
+        (m.latent, dim),
+        (dim, m.hidden),
+        (m.hidden, s.ffn_out().len()),
     ]
 }
 
 /// What `mtp_device::DeviceMtp::new` allocates besides its cache pages and its block table, line by line, for a
 /// head of `vocab` outputs and a window of `max_context` positions.
 pub fn drafter_buffer_lines(cfg: &NemoChonkConfig, vocab: u64, max_context: u64) -> Vec<(&'static str, u64)> {
+    drafter_buffer_lines_of(cfg, &Share::whole(cfg), vocab, max_context)
+}
+
+/// [`drafter_buffer_lines`] of one rank.
+pub fn drafter_buffer_lines_of(cfg: &NemoChonkConfig, s: &Share, vocab: u64, max_context: u64) -> Vec<(&'static str, u64)> {
     use gb_cuda::{nck_dsa as nd, nmc_ffn as nf};
     let r = CALL_ROWS;
     let d = cfg.mtp.as_ref().map_or(cfg.dsa, |m| m.dsa);
     let m = cfg.moe;
-    let (dim, q, kv, iq) = (DIM as u64, (nd::NQ * nd::HD) as u64, nd::HD as u64, (nd::IH * nd::ID) as u64);
+    let (dim, q, kv, iq) =
+        (cfg.geom.dim as u64, (d.heads * d.head_dim) as u64, d.head_dim as u64, (d.index_heads * d.index_dim) as u64);
     // input, cat (two rows), out, xq, iq_in; aq, ao; ak, av; iq; ik; iw; hidden, hidden_act; z, zn
-    let bf16_values = 6 * dim + 2 * q + 2 * kv + iq + nd::ID as u64 + nd::IH as u64 + 2 * m.hidden as u64 + 2 * m.latent as u64;
-    let linear_ws = drafter_linear_shapes(cfg, vocab as usize)
+    let bf16_values = 6 * dim
+        + s.attn_q() as u64
+        + q
+        + 2 * kv
+        + iq
+        + (d.index_dim + d.index_heads) as u64
+        + 2 * m.hidden as u64
+        + 2 * m.latent as u64;
+    let linear_ws = drafter_linear_shapes(cfg, s, vocab as usize)
         .iter()
         .map(|&(k, n)| gb_cuda::exl3_linear::linear_workspace_bytes(r as usize, k, n, 2))
         .max()
@@ -206,19 +291,41 @@ pub fn drafter_buffer_lines(cfg: &NemoChonkConfig, vocab: u64, max_context: u64)
         ("drafter activations", r * bf16_values * 2),
         ("drafter logits", (r * nf::EXPERTS as u64 * 4).max(r * vocab * 4)),
         ("drafter router picks and weights", 2 * r * nf::TOP_K as u64 * 4),
-        ("drafter expert outputs", r * (nf::TOP_K * nf::LATENT) as u64 * 4),
+        ("drafter expert outputs", r * (m.top * m.latent) as u64 * 4),
         ("drafter linear workspace", linear_ws),
         ("drafter linear sums", r * iq * 4),
-        ("drafter expert scratch", gb_cuda::nmc_moe::Scratch::bytes_for(m.experts, m.top, m.latent, m.hidden, r as usize) as u64),
-        ("drafter indexer queries", r * (nd::IH * nd::ID) as u64 + r * nd::IH as u64 * 4),
+        (
+            "drafter expert scratch",
+            gb_cuda::nmc_moe::Scratch::bytes_for(s.experts().len(), m.top, m.latent, m.hidden, r as usize) as u64,
+        ),
+        ("drafter indexer queries", r * iq + r * d.index_heads as u64 * 4),
         ("drafter indexer workspace", index_workspace_bytes(r, window).max(4)),
-        ("drafter attention workspace", attn_workspace_bytes(&d, r).max(4)),
+        ("drafter attention workspace", attn_workspace_bytes_of(&d, s.attn_heads().len(), r).max(4)),
         ("drafter selection", r * nd::TOPK as u64 * 4 + r * 4),
-        ("drafter indexer wq_b as served", iq * dim * 2),
+        // a checkpoint without block scales is served as stored: no second copy
+        ("drafter indexer wq_b as served", if cfg.fp8_linears { iq * dim * 2 } else { 0 }),
         // the device round (`DeviceMtp::round`): x0, n2, r1, the shared expert's output, o and the head's input
         ("drafter round rows", 6 * r * dim * 2),
         // its tokens, hidden-row and last-row indices, picks and margins (a window's rows a stream), each depth's slots and positions
         ("drafter round arrays", (3 * r + 2 * (MAX_DEPTH as u64 + 1) * r + 2 * MAX_DEPTH as u64 * r) * 4),
+    ]
+}
+
+/// What a rank allocates once, whatever its calls' rows, that [`RankMemory`] leaves out. Its scratch term prices a row of a call
+/// by how much the buffers grow between two call sizes ([`SCRATCH_ROW_ALLOWANCE`]), and a buffer that is there at both is not in
+/// that figure. A group adds these lines to what it holds back (`tp_boot::rank_extra`); Nano on one node holds its own inside the
+/// blanket its profile was qualified with ([`ACTIVATION_RESERVE`]).
+pub fn fixed_buffer_lines_of(cfg: &NemoChonkConfig, s: &Share, opts: &MemoryOptions) -> Vec<(&'static str, u64)> {
+    use gb_cuda::nmc_moe::{Experts, Scratch};
+    let (m, held) = (cfg.moe, s.experts().len());
+    let banks = cfg.moe_layers() + (opts.mtp && cfg.mtp.is_some()) as usize;
+    vec![
+        // the grouped kernels read a layer's sign vectors from one buffer; the loader's own stay in its arena
+        ("expert banks", (banks * Experts::bytes_for(held, m.latent, m.hidden)) as u64),
+        // held beside the prompt calls' larger one
+        ("decode expert scratch", Scratch::bytes_for_owned(held, m.top, m.latent, m.hidden, CALL_ROWS as usize) as u64),
+        // the forward keeps a call's every row; the scratch term prices the window's
+        ("logits past the window's rows", CALL_ROWS.saturating_sub(opts.window_rows as u64) * VOCAB as u64 * 4),
     ]
 }
 
@@ -230,10 +337,15 @@ pub fn drafter_table_bytes_per_slot(max_context: u64) -> u64 {
 /// What one snapshot slot of the prefix cache's store holds on the device, line by line: every Gated DeltaProduct layer's fp32
 /// state and BF16 convolution history of one sequence.
 pub fn prefix_snapshot_lines(cfg: &NemoChonkConfig) -> Vec<(&'static str, u64)> {
-    let (g, layers) = (&cfg.gdp, cfg.gdp_layers() as u64);
+    prefix_snapshot_lines_of(cfg, &Share::whole(cfg))
+}
+
+/// [`prefix_snapshot_lines`] of one rank.
+pub fn prefix_snapshot_lines_of(cfg: &NemoChonkConfig, s: &Share) -> Vec<(&'static str, u64)> {
+    let layers = cfg.gdp_layers() as u64;
     vec![
-        ("snapshot gdp states", layers * (g.state_elems() * 4) as u64),
-        ("snapshot gdp conv histories", layers * ((g.conv_taps - 1) * g.conv_channels() * 2) as u64),
+        ("snapshot gdp states", layers * (s.state_elems() * 4) as u64),
+        ("snapshot gdp conv histories", layers * (s.history_elems() * 2) as u64),
     ]
 }
 
@@ -241,14 +353,14 @@ pub fn prefix_snapshot_lines(cfg: &NemoChonkConfig) -> Vec<(&'static str, u64)> 
 /// fp32 hidden row; the backend feeds every row of a prompt call but the last) and that row's token.
 pub fn prefix_snapshot_host_bytes(cfg: &NemoChonkConfig, with_mtp: bool) -> u64 {
     if with_mtp && cfg.mtp.is_some() {
-        (DIM * 4 + 4) as u64
+        (cfg.geom.dim * 4 + 4) as u64
     } else {
         0
     }
 }
 
 /// What one page of the prefix cache's store holds, line by line: 256 positions of every sparse-attention layer's KV rows and
-/// indexer keys, in the format the paged cache keeps them, and the MTP block's with `with_mtp` (FP8, as
+/// indexer keys, in the format the paged cache keeps them, and the MTP block's with `with_mtp` (in the form it is kept, as
 /// [`MemoryModel::kv_layout`]).
 pub fn prefix_page_lines(cfg: &NemoChonkConfig, with_mtp: bool) -> Vec<(&'static str, u64)> {
     let (planes, layers) = (dsa_planes(&cfg.dsa), cfg.dsa_layers() as u64);
@@ -259,7 +371,7 @@ pub fn prefix_page_lines(cfg: &NemoChonkConfig, with_mtp: bool) -> Vec<(&'static
         })
         .collect();
     if let (true, Some(m)) = (with_mtp, &cfg.mtp) {
-        let d = DsaShape { fp8_kv: true, fp8_index: true, ..m.dsa };
+        let d = m.dsa_as_kept();
         for p in dsa_planes(&d) {
             let name = if p.name == "kv" { "page drafter kv rows" } else { "page drafter indexer keys" };
             lines.push((name, PAGE_TOKENS * p.elems * p.bytes_per_elem));
@@ -271,25 +383,77 @@ pub fn prefix_page_lines(cfg: &NemoChonkConfig, with_mtp: bool) -> Vec<(&'static
 /// Bytes of one snapshot slot (its device lines and its host state) and of one page of the prefix cache's store: what the boot
 /// sizes the cache with.
 pub fn prefix_unit_bytes(cfg: &NemoChonkConfig, with_mtp: bool) -> (u64, u64) {
-    (sum(&prefix_snapshot_lines(cfg)) + prefix_snapshot_host_bytes(cfg, with_mtp), sum(&prefix_page_lines(cfg, with_mtp)))
+    prefix_unit_bytes_of(cfg, &Share::whole(cfg), with_mtp)
+}
+
+/// [`prefix_unit_bytes`] of one rank. The pages are whole on every rank (each runs its query heads over the whole caches).
+pub fn prefix_unit_bytes_of(cfg: &NemoChonkConfig, s: &Share, with_mtp: bool) -> (u64, u64) {
+    (sum(&prefix_snapshot_lines_of(cfg, s)) + prefix_snapshot_host_bytes(cfg, with_mtp), sum(&prefix_page_lines(cfg, with_mtp)))
 }
 
 fn sum(lines: &[(&str, u64)]) -> u64 {
     lines.iter().map(|l| l.1).sum()
 }
 
+/// The whole model on one node: [`RankMemory`] with everything in the share.
 pub struct NemoChonkMemory<'a> {
     pub cfg: &'a NemoChonkConfig,
     pub opts: MemoryOptions,
 }
 
-impl NemoChonkMemory<'_> {
+impl<'a> NemoChonkMemory<'a> {
+    fn rank(&self) -> RankMemory<'a> {
+        RankMemory { cfg: self.cfg, share: Share::whole(self.cfg), opts: self.opts, exchange_bytes: 0 }
+    }
+}
+
+/// The memory of one rank: what its share of the model costs a token, a slot, a window row and a step's rows, and what its
+/// exchanges with its peers stage. The caches, the streams and the logits are whole on every rank.
+pub struct RankMemory<'a> {
+    pub cfg: &'a NemoChonkConfig,
+    pub share: Share,
+    pub opts: MemoryOptions,
+    /// Bytes of the rank's exchange buffers (0 on one node).
+    pub exchange_bytes: u64,
+}
+
+impl RankMemory<'_> {
     fn drafting(&self) -> bool {
         self.opts.mtp && self.cfg.mtp.is_some()
     }
 }
 
 impl MemoryModel for NemoChonkMemory<'_> {
+    fn family(&self) -> &str {
+        "nemochonk"
+    }
+    fn kv_layout(&self) -> KvLayout {
+        self.rank().kv_layout()
+    }
+    fn recurrent_layers(&self) -> u64 {
+        self.rank().recurrent_layers()
+    }
+    fn state_bytes_per_seq(&self) -> u64 {
+        self.rank().state_bytes_per_seq()
+    }
+    fn window_record_bytes_per_row(&self) -> u64 {
+        self.rank().window_record_bytes_per_row()
+    }
+    fn scratch_bytes(&self, rows: u64) -> u64 {
+        self.rank().scratch_bytes(rows)
+    }
+    fn activation_reserve(&self) -> u64 {
+        self.rank().activation_reserve()
+    }
+    fn drafter_state_bytes_per_slot(&self) -> u64 {
+        self.rank().drafter_state_bytes_per_slot()
+    }
+    fn vision(&self) -> Option<VisionMemory> {
+        self.rank().vision()
+    }
+}
+
+impl MemoryModel for RankMemory<'_> {
     fn family(&self) -> &str {
         "nemochonk"
     }
@@ -302,8 +466,8 @@ impl MemoryModel for NemoChonkMemory<'_> {
         });
         if self.opts.mtp {
             if let Some(m) = &self.cfg.mtp {
-                // FP8 rows whatever params.json says (module doc)
-                let d = DsaShape { fp8_kv: true, fp8_index: true, ..m.dsa };
+                // the format this engine keeps, whatever params.json says (`config::DrafterKv`)
+                let d = m.dsa_as_kept();
                 layout = layout.with(KvLayerClass { name: "mtp", layers: 1, planes: dsa_planes(&d) });
             }
         }
@@ -315,29 +479,34 @@ impl MemoryModel for NemoChonkMemory<'_> {
     }
 
     fn state_bytes_per_seq(&self) -> u64 {
-        self.recurrent_layers() * gdp_state_bytes(self.cfg)
+        self.recurrent_layers() * gdp_state_bytes_of(&self.share)
     }
 
     /// The records and the pre-convolution inputs a window row keeps (`verify_window_lines` per row).
     fn window_record_bytes_per_row(&self) -> u64 {
-        self.recurrent_layers() * (gdp_record_bytes(self.cfg) + gdp_window_input_bytes(self.cfg))
+        self.recurrent_layers() * (gdp_record_bytes_of(&self.share) + gdp_window_input_bytes_of(&self.share))
     }
 
     fn scratch_bytes(&self, rows: u64) -> u64 {
         let attention = if self.cfg.dsa_layers() > 0 {
-            index_workspace_bytes(rows, self.opts.max_context as u64) + attn_workspace_bytes(&self.cfg.dsa, rows)
+            index_workspace_bytes(rows, self.opts.max_context as u64)
+                + attn_workspace_bytes_of(&self.cfg.dsa, self.share.attn_heads().len(), rows)
         } else {
             0
         };
-        let drafter =
-            if self.drafting() { sum(&drafter_buffer_lines(self.cfg, VOCAB as u64, self.opts.max_context as u64)) } else { 0 };
-        let graphs = sum(&graph_cache_lines(self.drafting()));
+        let drafter = if self.drafting() {
+            sum(&drafter_buffer_lines_of(self.cfg, &self.share, VOCAB as u64, self.opts.max_context as u64))
+        } else {
+            0
+        };
+        let graphs = sum(&graph_cache_lines_of(self.cfg, self.drafting()));
         attention
-            + rows * SCRATCH_ROW_ALLOWANCE
+            + rows * scratch_row_allowance(self.cfg, &self.share)
             + self.opts.window_rows as u64 * VOCAB as u64 * 4
             + VERIFY_KEEP_BYTES
             + drafter
             + graphs
+            + self.exchange_bytes
     }
 
     fn activation_reserve(&self) -> u64 {
@@ -354,13 +523,37 @@ impl MemoryModel for NemoChonkMemory<'_> {
         }
     }
 
+    /// `None` also when the tower can not be priced; a boot that serves images asks [`image_memory`] itself, and is refused then.
     fn vision(&self) -> Option<VisionMemory> {
-        None
+        self.opts.vision.and_then(|v| image_memory(self.cfg, &v).ok().flatten())
     }
+}
+
+/// What images take: the tower's weights, one encode's working memory at the largest image the server accepts, and the rows of one such
+/// image. `None` for a pack without a tower.
+pub fn image_memory(cfg: &NemoChonkConfig, o: &VisionOptions) -> Result<Option<VisionMemory>, ModelError> {
+    let Some(v) = &cfg.vision else { return Ok(None) };
+    let side = super::image_preprocessing(v, o.max_image_tokens)?.side_cells();
+    Ok(Some(VisionMemory {
+        weight_bytes: Some(super::vision::weight_region_bytes(&cfg.geom)?),
+        encoder_scratch_bytes: super::vision::scratch_bytes(&cfg.geom, side * side * v.merge * v.merge)?
+            + super::vision_serve::READ_BACK as u64,
+        feature_bytes_per_image: (side * side * cfg.geom.dim * 2) as u64,
+    }))
 }
 
 /// The validated profile of `cfg` at `opts`. Refuses `opts.mtp` for a checkpoint with no drafter block.
 pub fn memory_profile(cfg: &NemoChonkConfig, opts: &MemoryOptions) -> Result<MemoryProfile, MemoryError> {
+    memory_profile_for(cfg, &Share::whole(cfg), 0, opts)
+}
+
+/// [`memory_profile`] of one rank: its `share` of the model and the `exchange_bytes` its exchanges stage.
+pub fn memory_profile_for(
+    cfg: &NemoChonkConfig,
+    share: &Share,
+    exchange_bytes: u64,
+    opts: &MemoryOptions,
+) -> Result<MemoryProfile, MemoryError> {
     if opts.mtp && cfg.mtp.is_none() {
         return Err(MemoryError::Inconsistent(
             "nemochonk: the MTP drafter was asked for and params.json has no `mtp` block".into(),
@@ -371,7 +564,18 @@ pub fn memory_profile(cfg: &NemoChonkConfig, opts: &MemoryOptions) -> Result<Mem
         window_rows: opts.window_rows as u64,
         scratch_rows: (opts.prefill_rows as u64).max(opts.window_rows as u64),
     };
-    MemoryProfile::new(&NemoChonkMemory { cfg, opts: *opts }, shape)
+    MemoryProfile::new(&RankMemory { cfg, share: *share, opts: *opts, exchange_bytes }, shape)
+}
+
+/// What a boot holds back for the call buffers, the workspaces, the window records and the graphs. Nano on one node keeps the
+/// blanket its profile was qualified with ([`ACTIVATION_RESERVE`]). Any other model or share holds back what is modelled when that is
+/// more: Flash's wider rows and its larger window pass the blanket.
+pub fn boot_reserve(cfg: &NemoChonkConfig, share: &Share, profile: &MemoryProfile) -> u64 {
+    if cfg.geom == Geom::NANO && share.is_whole() {
+        ACTIVATION_RESERVE
+    } else {
+        profile.engine_reserve_bytes()
+    }
 }
 
 pub struct NemoChonkMemorySource {
@@ -445,6 +649,13 @@ mod tests {
         // waiting fp32 row of 3,072 and its token on the host a snapshot
         let mtp = memory_profile(&c, &MemoryOptions { mtp: true, ..opts() }).unwrap();
         assert_eq!(sum(&prefix_page_lines(&c, true)), PAGE_TOKENS * mtp.kv_bytes_per_token());
+        // BF16 rows in the drafter alone: 496 B a token more, in the slots and in the store alike
+        let mut wide = c.clone();
+        wide.mtp = wide.mtp.map(|m| super::super::config::MtpShape { kv: super::super::config::DrafterKv::Bf16, ..m });
+        let w = memory_profile(&wide, &MemoryOptions { mtp: true, ..opts() }).unwrap();
+        assert_eq!(w.kv_bytes_per_token(), mtp.kv_bytes_per_token() + 496);
+        assert_eq!(sum(&prefix_page_lines(&wide, true)), PAGE_TOKENS * w.kv_bytes_per_token());
+        assert_eq!(prefix_page_lines(&wide, false), prefix_page_lines(&c, false));
         assert_eq!(prefix_snapshot_host_bytes(&c, true), 3_072 * 4 + 4);
         assert_eq!(prefix_unit_bytes(&c, true), (28_409_856 + 12_292, 1_351_680 + 168_960));
         // a checkpoint without the block prices none of it
@@ -553,5 +764,104 @@ mod tests {
         assert!(memory_profile(&c, &opts()).is_ok());
         let e = memory_profile(&c, &MemoryOptions { mtp: true, ..opts() }).unwrap_err();
         assert!(e.to_string().contains("no `mtp` block"), "{e}");
+    }
+
+    /// Flash on one node, by hand from its shape.
+    #[test]
+    fn flash_by_hand() {
+        use super::super::config::tests::flash;
+        let c = flash();
+        let o = MemoryOptions { max_context: 1_048_576, ..opts() };
+        let p = memory_profile(&c, &o).unwrap();
+        // 12 sparse-attention layers of 528 + 132 B, and the drafter's one
+        assert_eq!(p.kv_bytes_per_token(), 12 * 660);
+        let mtp = MemoryOptions { mtp: true, ..o };
+        assert_eq!(memory_profile(&c, &mtp).unwrap().kv_bytes_per_token(), 13 * 660);
+        // 40 layers x (40 heads x 64 x 128 fp32 + 3 rows of 40 x (128 + 384 + 192) BF16)
+        assert_eq!(gdp_state_bytes(&c), 1_310_720 + 168_960);
+        assert_eq!(p.state_bytes_per_seq(), 40 * 1_479_680);
+        assert_eq!(p.state_bytes_per_seq(), 59_187_200);
+        // q 5,120 and k 15,360 fp32, v 7,680 BF16, 40 decays and 120 betas fp32; the input row 28,160 BF16
+        assert_eq!(gdp_record_bytes(&c), 20_480 * 4 + 7_680 * 2 + 160 * 4);
+        assert_eq!(gdp_window_input_bytes(&c), 56_320);
+        assert_eq!(p.window_record_bytes_per_row(), 40 * 154_240);
+        assert_eq!(prefix_unit_bytes(&c, true), (59_187_200 + 5_632 * 4 + 4, 256 * 13 * 660));
+        // 32 query heads: twice Nano's workspace a row
+        assert_eq!(attn_workspace_bytes(&c.dsa, 1), 2 * 264_192);
+        // 52 blocks against the 40 the graphs were measured on
+        assert_eq!(sum(&graph_cache_lines_of(&c, true)), (24 * 39) * (1 << 20) + 48 * ((32u64 << 20) * 52).div_ceil(40));
+        assert_eq!(sum(&graph_cache_lines_of(&real(), true)), sum(&graph_cache_lines(true)));
+        assert_eq!(drafter_buffer_lines(&c, VOCAB as u64, 262_144).iter().find(|l| l.0.contains("wq_b")).unwrap().1, 0);
+    }
+
+    /// A rank of two: its heads' state, records and workspaces are half, its caches whole, and what it holds back covers its own
+    /// model and its exchanges.
+    #[test]
+    fn a_rank_of_two_is_priced_by_its_share() {
+        use super::super::config::tests::flash;
+        let c = flash();
+        let o = MemoryOptions { mtp: true, max_context: 1_048_576, prefill_rows: 2_048, ..opts() };
+        let whole = memory_profile(&c, &o).unwrap();
+        for rank in 0..2 {
+            let s = Share::of(&c, rank, 2).unwrap();
+            let p = memory_profile_for(&c, &s, 0, &o).unwrap();
+            assert_eq!(p.kv_bytes_per_token(), whole.kv_bytes_per_token());
+            assert_eq!(2 * p.state_bytes_per_seq(), whole.state_bytes_per_seq());
+            assert_eq!(2 * p.window_record_bytes_per_row(), whole.window_record_bytes_per_row());
+            assert_eq!(sum(&prefix_snapshot_lines_of(&c, &s)), p.state_bytes_per_seq());
+            assert_eq!(2 * attn_workspace_bytes_of(&c.dsa, s.attn_heads().len(), 128), attn_workspace_bytes(&c.dsa, 128));
+            assert!(p.scratch_bytes() < whole.scratch_bytes());
+            assert!(scratch_row_allowance(&c, &s) < scratch_row_allowance(&c, &Share::whole(&c)));
+            let staged = memory_profile_for(&c, &s, 128 << 20, &o).unwrap();
+            assert_eq!(staged.scratch_bytes() - p.scratch_bytes(), 128 << 20);
+            assert_eq!(boot_reserve(&c, &s, &p), p.engine_reserve_bytes());
+        }
+    }
+
+    /// What a rank holds whatever its calls' rows, by hand: 37 banks of 256 experts, each expert's two linears with their 1,536 +
+    /// 7,168 signs and an address; 1,280 pairs padded to 16 rows an expert; the logits of 64 of a call's 128 rows.
+    #[test]
+    fn a_ranks_fixed_buffers_by_hand() {
+        use super::super::config::tests::flash;
+        let c = flash();
+        let o = MemoryOptions { mtp: true, ..opts() };
+        assert_eq!(o.window_rows, 64);
+        for rank in 0..2 {
+            let s = Share::of(&c, rank, 2).unwrap();
+            let lines = fixed_buffer_lines_of(&c, &s, &o);
+            let line = |name: &str| lines.iter().find(|l| l.0 == name).unwrap().1;
+            assert_eq!(line("expert banks"), 37 * 2 * 256 * (8 + 8_704 * 2));
+            let rows = 1_280 + 15 * 256;
+            assert!(
+                line("decode expert scratch") > rows * 8_704 * 2 && line("decode expert scratch") < rows * 8_704 * 2 + (1 << 20)
+            );
+            assert_eq!(line("logits past the window's rows"), 64 * 262_144 * 4);
+            assert_eq!(sum(&lines) >> 20, 463);
+            // without the drafter, one bank fewer
+            let bare = fixed_buffer_lines_of(&c, &s, &MemoryOptions { mtp: false, ..o });
+            assert_eq!(sum(&lines) - sum(&bare), 2 * 256 * (8 + 8_704 * 2));
+        }
+    }
+
+    /// The reserve: Nano's is the blanket at every window, as its profile was qualified; Flash's follows its model and covers the
+    /// scratch, the records and the full graph caches at every window.
+    #[test]
+    fn the_reserve_covers_what_flash_allocates_and_leaves_nano_s() {
+        use super::super::config::tests::flash;
+        assert_eq!(call_row_bytes(&real(), &Share::whole(&real())), NANO_CALL_ROW_BYTES);
+        assert_eq!(scratch_row_allowance(&real(), &Share::whole(&real())), SCRATCH_ROW_ALLOWANCE);
+        let mut last = 0;
+        for max_context in [262_144, 524_288, 1_048_576] {
+            let o = MemoryOptions { mtp: true, max_context, prefill_rows: 2_048, ..opts() };
+            let of = |c: &NemoChonkConfig| {
+                let (p, s) = (memory_profile(c, &o).unwrap(), Share::whole(c));
+                (boot_reserve(c, &s, &p), p.scratch_bytes() + p.window_record_bytes())
+            };
+            assert_eq!(of(&real()).0, ACTIVATION_RESERVE);
+            let (held, modelled) = of(&flash());
+            eprintln!("flash reserve at {max_context}: {held} B ({modelled} B modelled)");
+            assert!(held >= modelled && held >= ACTIVATION_RESERVE && held >= last);
+            last = held;
+        }
     }
 }

@@ -149,7 +149,7 @@ impl Backend for ScriptBackend {
         // a decode step of a few milliseconds, as a real one is (as in dsml_stop_flush.rs and stop_in_batch.rs): at full CPU speed a
         // byte-level tool-call script of more than 64 tokens fills the request's bounded reply channel faster than a loaded test
         // machine drains it, and the request ends as backpressure
-        std::thread::sleep(std::time::Duration::from_millis(2));
+        std::thread::sleep(std::time::Duration::from_millis(4));
         let outs = self.inner.step(reqs, candidates);
         outs.into_iter().map(|rows| rows.into_iter().map(|r| self.scripted(r)).collect()).collect()
     }

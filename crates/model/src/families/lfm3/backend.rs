@@ -16,6 +16,7 @@
 
 use super::alloc::SWA_RING_PAGES;
 use super::config::Lfm3Config;
+use super::head_rows::{head_layout, HeadRows};
 use super::memory::kv_plane_page_bytes;
 use super::model::{Lfm3Model, Round, UNDO_ROWS};
 use crate::forward::PrefillPath;
@@ -193,6 +194,8 @@ pub struct Lfm3Backend {
     prefix: Option<PrefixSnapshotStore>,
     /// `prompt_logprobs` readout rows collected by `score_slice`, drained by `take_score_rows`.
     score_rows: Vec<Vec<f32>>,
+    /// The full logits rows a penalised request may read (`Backend::full_row`).
+    head_rows: HeadRows,
 }
 
 fn nan_row(candidates: usize) -> RowOutput {
@@ -215,7 +218,26 @@ pub fn repeated_slots(slots: &[usize]) -> std::collections::BTreeSet<usize> {
 
 impl Lfm3Backend {
     pub fn new(model: Lfm3Model, prefill_chunk: usize) -> Self {
-        Self { model, prefill_chunk: prefill_chunk.clamp(1, 4096), last_error: None, prefix: None, score_rows: Vec::new() }
+        let head_rows = HeadRows::new(model.state.slots, head_layout(&model.cfg));
+        Self {
+            model,
+            prefill_chunk: prefill_chunk.clamp(1, 4096),
+            last_error: None,
+            prefix: None,
+            score_rows: Vec::new(),
+            head_rows,
+        }
+    }
+
+    /// Host copies of full logits rows made since the backend was built (zero while no slot is watched).
+    pub fn full_row_copies(&self) -> u64 {
+        self.head_rows.copies()
+    }
+
+    /// Take the watched rows the next head pass of this step overwrites to the host ([`HeadRows::before_pass`]).
+    fn before_pass(&mut self) -> Result<(), CudaError> {
+        let Self { head_rows, model, .. } = self;
+        head_rows.before_pass(|i| model.head_row(i))
     }
 
     /// Enable tree verification: allocate the tree buffers and the draft's selector lattice capture.
@@ -286,6 +308,7 @@ impl Lfm3Backend {
         path: PrefillPath,
     ) -> Result<Option<RowOutput>, CudaError> {
         let cap = self.model.piece_cap();
+        self.head_rows.begin(0);
         let mut pos = start_pos;
         let mut last = None;
         let mut chunks = tokens.chunks(cap).peekable();
@@ -296,6 +319,8 @@ impl Lfm3Backend {
             self.model.state.seq_lens[slot] = pos + chunk.len();
             self.model.state.pending_rows[slot] = 0;
             if let Some(r) = out {
+                let Self { head_rows, model, .. } = self;
+                head_rows.prompt_ended(slot, || model.head_row(0))?;
                 last = Some(r);
             }
             pos += chunk.len();
@@ -303,13 +328,14 @@ impl Lfm3Backend {
         Ok(last)
     }
 
-    /// One chain-verify or single decode request.
-    fn step_verify(&mut self, slot: usize, first: usize, tokens: &[u32], candidates: usize) -> Vec<RowOutput> {
+    /// One chain-verify request, request `req` of its step.
+    fn step_verify(&mut self, req: usize, slot: usize, first: usize, tokens: &[u32], candidates: usize) -> Vec<RowOutput> {
         let rows = tokens.len();
         self.model.rounds[slot] = None;
         self.model.tree_rounds[slot] = None;
-        match self.model.forward_serial(slot, first, tokens, &[], candidates, true, true) {
+        match self.before_pass().and_then(|()| self.model.forward_serial(slot, first, tokens, &[], candidates, true, true)) {
             Ok(out) => {
+                self.head_rows.wrote(req, slot, rows, 0);
                 self.model.rounds[slot] = Some(Round { first, rows });
                 self.model.state.pending_rows[slot] = rows;
                 out
@@ -321,11 +347,13 @@ impl Lfm3Backend {
         }
     }
 
-    fn step_single(&mut self, slot: usize, first: usize, tok: u32, candidates: usize) -> Vec<RowOutput> {
+    /// One single decode request, request `req` of its step.
+    fn step_single(&mut self, req: usize, slot: usize, first: usize, tok: u32, candidates: usize) -> Vec<RowOutput> {
         self.model.rounds[slot] = None;
         self.model.tree_rounds[slot] = None;
-        match self.model.forward_serial(slot, first, &[tok], &[], candidates, false, false) {
+        match self.before_pass().and_then(|()| self.model.forward_serial(slot, first, &[tok], &[], candidates, false, false)) {
             Ok(out) => {
+                self.head_rows.wrote(req, slot, 1, 0);
                 self.model.state.pending_rows[slot] = 1;
                 out
             }
@@ -520,14 +548,23 @@ impl Backend for Lfm3Backend {
     }
 
     fn full_rows(&self) -> FullRows {
-        FullRows::Unsupported(Lfm3Model::no_full_rows_reason())
+        FullRows::Readable
     }
 
-    fn full_row(&mut self, _at: RowAt) -> FullRow {
-        FullRow::Unsupported(Lfm3Model::no_full_rows_reason())
+    fn full_row(&mut self, at: RowAt) -> FullRow {
+        let got = match at {
+            RowAt::Prefill { slot } => self.head_rows.prompt_row(slot),
+            RowAt::Step { req, row } => {
+                let Self { head_rows, model, .. } = self;
+                head_rows.step_row(req, row, |i| model.head_row(i).map_err(|e| e.to_string()))
+            }
+        };
+        crate::full_row::answer("lfm3", "lfm3: this row is not held", at, got)
     }
 
-    fn watch_full_rows(&mut self, _slot: usize, _on: bool) {}
+    fn watch_full_rows(&mut self, slot: usize, on: bool) {
+        self.head_rows.watch(slot, on);
+    }
 
     /// The teacher-forced `prompt_logprobs` readout: every prompt row's full-vocabulary logits, sliced
     /// at the logits buffer's row cap (`logit_cap`).
@@ -566,6 +603,7 @@ impl Backend for Lfm3Backend {
                 return Err(self.last_error.clone().unwrap_or_else(gb_engine::score::unsupported_backend));
             }
         }
+        self.head_rows.begin(0);
         match self.model.forward_score_rows(slot, done, &prompt[done..end], 1) {
             Ok(rows) => {
                 self.model.state.seq_lens[slot] = end;
@@ -573,6 +611,9 @@ impl Backend for Lfm3Backend {
                 let last = rows.last().cloned().unwrap_or_default();
                 self.score_rows.extend(rows);
                 let row = if end == n { Some(last) } else { None };
+                if let Some(r) = &row {
+                    let _ = self.head_rows.prompt_ended(slot, || Ok::<_, std::convert::Infallible>(r.clone()));
+                }
                 Ok(gb_engine::score::ScoreStep { done: end, row, captured: Vec::new() })
             }
             Err(e) => {
@@ -598,6 +639,7 @@ impl Backend for Lfm3Backend {
             self.latch(format!("lfm3 tree step: {total} rows exceed the {cap}-row tree window"), false);
             return reqs.iter().map(|r| vec![nan_row(candidates); r.tokens.len()]).collect();
         }
+        self.head_rows.begin(reqs.len());
         let slots = self.model.state.slots;
         // One tree request a step (the common round) cannot repeat a slot: skip the per-step sets and their heap.
         let repeated = if reqs.len() > 1 {
@@ -610,7 +652,7 @@ impl Backend for Lfm3Backend {
         let mut seen = std::collections::BTreeSet::new();
         let mut out = Vec::with_capacity(reqs.len());
         let mut base = 0usize;
-        for req in reqs {
+        for (i, req) in reqs.iter().enumerate() {
             let rows = req.tokens.len();
             if rows > 0 && req.slot < slots && check_dup && !seen.insert(req.slot) && repeated.contains(&req.slot) {
                 // one window per slot: two requests on one slot would overwrite its tree round
@@ -627,8 +669,15 @@ impl Backend for Lfm3Backend {
                 continue;
             }
             self.model.tree_rounds[req.slot] = None;
-            match self.model.forward_tree(req.slot, req.first_position as usize, &req.tokens, &req.parents, candidates, base) {
-                Ok(rows_out) => out.push(rows_out),
+            let first = req.first_position as usize;
+            let got = self
+                .before_pass()
+                .and_then(|()| self.model.forward_tree(req.slot, first, &req.tokens, &req.parents, candidates, base));
+            match got {
+                Ok(rows_out) => {
+                    self.head_rows.wrote(i, req.slot, rows, 0);
+                    out.push(rows_out);
+                }
                 Err(e) => {
                     self.latch(format!("lfm3 tree step slot={}: {e}", req.slot), e.is_fatal());
                     out.push(vec![nan_row(candidates); rows]);
@@ -750,6 +799,7 @@ impl Backend for Lfm3Backend {
     }
 
     fn step(&mut self, reqs: &[RowRequest], candidates: usize) -> Vec<Vec<RowOutput>> {
+        self.head_rows.begin(reqs.len());
         let mut out: Vec<Vec<RowOutput>> = vec![Vec::new(); reqs.len()];
         let mut batched: Vec<usize> = Vec::new();
         // one request per slot a step: two rows on one slot would race its conv state and verify round
@@ -786,7 +836,7 @@ impl Backend for Lfm3Backend {
                     out[i] = vec![nan_row(candidates); req.tokens.len()];
                     continue;
                 }
-                out[i] = self.step_verify(slot, first, &req.tokens, candidates);
+                out[i] = self.step_verify(i, slot, first, &req.tokens, candidates);
             } else {
                 batched.push(i);
             }
@@ -799,9 +849,10 @@ impl Backend for Lfm3Backend {
                 self.model.rounds[s] = None;
                 self.model.tree_rounds[s] = None;
             }
-            match self.model.forward_batch_decode(&items, candidates) {
+            match self.before_pass().and_then(|()| self.model.forward_batch_decode(&items, candidates)) {
                 Ok(got) if got.len() == items.len() => {
-                    for (&i, r) in batched.iter().zip(got) {
+                    for (row, (&i, r)) in batched.iter().zip(got).enumerate() {
+                        self.head_rows.wrote(i, reqs[i].slot, 1, row);
                         out[i] = vec![r];
                     }
                 }
@@ -819,7 +870,7 @@ impl Backend for Lfm3Backend {
                 }
             }
         } else if let Some(&i) = batched.first() {
-            out[i] = self.step_single(reqs[i].slot, reqs[i].first_position as usize, reqs[i].tokens[0], candidates);
+            out[i] = self.step_single(i, reqs[i].slot, reqs[i].first_position as usize, reqs[i].tokens[0], candidates);
         }
         out
     }

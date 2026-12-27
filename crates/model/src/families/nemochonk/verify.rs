@@ -18,16 +18,18 @@
 //! A window is one call of at most [`Forward::enable_verify`]'s row count. Between a window and its commit the forward
 //! takes no other call.
 
-use super::forward::{shape, Forward, MAX_ROWS, R};
+use super::forward::{recurrence_of, shape, Forward, MAX_ROWS, R};
 use gb_cuda::gdn::Batch;
-use gb_cuda::gdp::{self, PreInputs, PreWeights, Record};
+use gb_cuda::gdp::{Gdp, PreInputs, PreWeights, Record};
 use gb_cuda::rt::{DevBuf, HostStage, Stream};
 
 /// One Gated DeltaProduct block's window: the recurrence's record and the window's pre-convolution rows (BF16
-/// `[rows][16896]`), until the commit.
+/// `[rows][conv width]`), until the commit.
 pub struct GdpWindow {
     rec: Record,
     qkv: DevBuf,
+    /// Values of a pre-convolution row.
+    conv: usize,
 }
 
 /// The forward's speculative-window state (allocated by [`Forward::enable_verify`]).
@@ -114,6 +116,7 @@ impl SpecState {
 /// verify, `gdp::pre` + `gdp::window` (the state and the convolution history are only read) with the rows kept for the commit.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn recurrence(
+    kernels: Gdp,
     st: &Stream,
     x: &PreInputs<'_>,
     pw: &PreWeights<'_>,
@@ -126,14 +129,14 @@ pub(super) fn recurrence(
 ) -> R<()> {
     let b = batch;
     match window {
-        None => gdp::prefill(st, x, pw, s_pool, conv_pool, b, ws, o)?,
+        None => kernels.prefill(st, x, pw, s_pool, conv_pool, b, ws, o)?,
         Some(w) => {
             if b.rows > w.rec.rows {
                 return shape(format!("a verify window of {} rows; the forward was enabled for {}", b.rows, w.rec.rows));
             }
-            gdp::pre(st, x, pw, conv_pool, b, &mut w.rec)?;
-            gdp::window(st, &w.rec, s_pool, b, o)?;
-            let pitch = gdp::CONV_DIM * 2;
+            kernels.pre(st, x, pw, conv_pool, b, &mut w.rec)?;
+            kernels.window(st, &w.rec, s_pool, b, o)?;
+            let pitch = w.conv * 2;
             w.qkv.copy_2d_from(0, pitch, x.qkv, 0, pitch, pitch, b.rows, st)?;
         }
     }
@@ -151,10 +154,12 @@ impl<'w> Forward<'w> {
         if self.spec.as_ref().is_some_and(SpecState::awaiting) {
             return shape("a verify window awaits its commit".into());
         }
+        let conv = self.share.conv_dim();
+        let kernels = recurrence_of(&self.cfg, &self.share);
         let mut windows = Vec::with_capacity(self.blocks.len());
         for b in &self.blocks {
             windows.push(match b.gdp_pools {
-                Some(_) => Some(GdpWindow { rec: Record::alloc(max_rows)?, qkv: DevBuf::alloc(max_rows * gdp::CONV_DIM * 2)? }),
+                Some(_) => Some(GdpWindow { rec: kernels.record(max_rows)?, qkv: DevBuf::alloc(max_rows * conv * 2)?, conv }),
                 None => None,
             });
         }
@@ -229,10 +234,11 @@ impl<'w> Forward<'w> {
     /// The commit's kernels: every Gated DeltaProduct block replays the kept rows (the keep counts on the device) of the
     /// window run over `batch`. Only queues device work, so a graph can capture it.
     pub(super) fn commit_kernels(&mut self, st: &Stream, batch: &Batch<'_>) -> R<()> {
+        let kernels = recurrence_of(&self.cfg, &self.share);
         let sp = self.spec.as_ref().expect("checked by the caller");
         for (block, w) in self.blocks.iter_mut().zip(&sp.windows) {
             if let (Some((s_pool, conv_pool)), Some(w)) = (block.gdp_pools.as_mut(), w) {
-                gdp::commit(st, &w.rec, &w.qkv, s_pool, conv_pool, batch, &sp.keep)?;
+                kernels.commit(st, &w.rec, &w.qkv, s_pool, conv_pool, batch, &sp.keep)?;
             }
         }
         Ok(())
@@ -275,7 +281,7 @@ mod tests {
         let mut out = Vec::new();
         for b in &f.blocks {
             if let Some((s, c)) = &b.gdp_pools {
-                let (sb, cb) = (gdp::S_SLOT_ELEMS * 4, gdp::CONV_SLOT_ELEMS * 2);
+                let (sb, cb) = (f.share.state_elems() * 4, f.share.history_elems() * 2);
                 out.extend_from_slice(&s.to_vec::<u8>().unwrap()[slot * sb..(slot + 1) * sb]);
                 out.extend_from_slice(&c.to_vec::<u8>().unwrap()[slot * cb..(slot + 1) * cb]);
             }
@@ -330,7 +336,7 @@ mod tests {
     #[test]
     fn a_window_equals_serial_decode_and_commit_keeps_exactly_the_kept_rows() {
         if !gb_cuda::rt::device_available() {
-            eprintln!("SKIP: no CUDA device");
+            eprintln!("no CUDA device: skipping");
             return;
         }
         window_case(41, 4, &[0, 1, 2, 3, 4], 0x7665_7231);
@@ -341,7 +347,7 @@ mod tests {
     #[test]
     fn a_window_across_the_selection_size_equals_serial_decode() {
         if !gb_cuda::rt::device_available() {
-            eprintln!("SKIP: no CUDA device");
+            eprintln!("no CUDA device: skipping");
             return;
         }
         let sel = gb_cuda::nck_dsa::TOPK;
@@ -394,7 +400,7 @@ mod tests {
     #[test]
     fn a_second_window_over_dropped_positions_equals_serial_decode() {
         if !gb_cuda::rt::device_available() {
-            eprintln!("SKIP: no CUDA device");
+            eprintln!("no CUDA device: skipping");
             return;
         }
         reverify_case(41, &[(5, 1, false), (4, 4, false)], 0x7265_7631);
@@ -410,7 +416,7 @@ mod tests {
     #[test]
     fn a_window_of_two_sequences_gives_each_its_own_bits() {
         if !gb_cuda::rt::device_available() {
-            eprintln!("SKIP: no CUDA device");
+            eprintln!("no CUDA device: skipping");
             return;
         }
         let (cfg, w) = small();
@@ -450,7 +456,7 @@ mod tests {
     #[test]
     fn the_priced_window_bytes_equal_the_allocated_bytes() {
         if !gb_cuda::rt::device_available() {
-            eprintln!("SKIP: no CUDA device");
+            eprintln!("no CUDA device: skipping");
             return;
         }
         let (cfg, w) = small();
@@ -467,7 +473,7 @@ mod tests {
     #[test]
     fn calls_out_of_order_are_refused() {
         if !gb_cuda::rt::device_available() {
-            eprintln!("SKIP: no CUDA device");
+            eprintln!("no CUDA device: skipping");
             return;
         }
         let (cfg, w) = small();
@@ -488,5 +494,14 @@ mod tests {
         assert_eq!(f.position(0), 3);
         f.advance(&st, &[4], &[1], &[0]).unwrap();
         assert_eq!(f.position(0), 4);
+    }
+
+    use crate::families::nemochonk::forward::tests::also_on_flash;
+    also_on_flash! {
+        a_window_equals_serial_decode_and_commit_keeps_exactly_the_kept_rows,
+        a_window_across_the_selection_size_equals_serial_decode,
+        a_second_window_over_dropped_positions_equals_serial_decode,
+        a_window_of_two_sequences_gives_each_its_own_bits,
+        the_priced_window_bytes_equal_the_allocated_bytes,
     }
 }

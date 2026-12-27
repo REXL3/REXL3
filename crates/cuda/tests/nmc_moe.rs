@@ -9,6 +9,7 @@ mod common;
 use common::exl3_synth::synth_group;
 use common::*;
 use gb_cuda::exl3_linear::{Dtype, Exl3Weights};
+use gb_cuda::moe_prefill::item_cap;
 use gb_cuda::nmc_ffn::{act, ActIn, ActMode};
 use gb_cuda::nmc_moe::{Experts, Scratch};
 use gb_cuda::{device_available, DevBuf, Stream};
@@ -23,7 +24,7 @@ const CLAMP: f32 = 16.0;
 macro_rules! need_gpu {
     () => {
         if !device_available() {
-            eprintln!("no CUDA device: not run");
+            eprintln!("no CUDA device: skipping");
             return;
         }
     };
@@ -136,7 +137,10 @@ fn fused_activation_equals_the_separate_launches_bit_for_bit() {
         let x = experts(&l);
         let mut s = Scratch::new(&x, 160).unwrap();
         let mut r = Rng(0x6e6d_0001 + si as u64);
-        for (rows, hot) in [(1usize, false), (7, false), (40, true), (130, false)] {
+        // `hot` gives ten experts `rows` pairs each: 1 to 128 rows fill one class of items, two at once, and every remainder; the
+        // separate launches use the scratch's item slots and the fused ones the call's
+        let hot = [1usize, 4, 16, 17, 33, 40, 64, 65, 90, 128].map(|n| (n, true));
+        for (rows, hot) in [(1usize, false), (7, false), (40, false), (130, false)].into_iter().chain(hot) {
             let z = random_z(&mut r, rows);
             let pick = picks(&mut r, rows, x.experts, hot);
             let fused = run(&x, &mut s, &st, &z, &pick);
@@ -151,6 +155,22 @@ fn fused_activation_equals_the_separate_launches_bit_for_bit() {
             assert_eq!(bits(&fused), bits(&want), "shape {si} ({b1}, {b2} bits) rows {rows} hot {hot}");
         }
     }
+}
+
+/// A call's own item slots are never more than its scratch holds, for every row count up to the scratch's.
+#[test]
+fn a_calls_item_slots_fit_its_scratch() {
+    for experts in [1usize, 24, 128, 256, 512] {
+        for max_rows in [1usize, 4, 128, 2048] {
+            let room = item_cap(max_rows * TOPK, experts);
+            for rows in 1..=max_rows {
+                let call = item_cap(rows * TOPK, experts);
+                assert!(call <= room, "{experts} experts: {rows} rows take {call} slots, a {max_rows}-row scratch has {room}");
+            }
+        }
+    }
+    // one row of ten picks, and four, over a rank's 256 experts: a 128-row scratch has 337
+    assert_eq!([1, 4, 128].map(|n| item_cap(n * TOPK, 256)), [13, 51, 337]);
 }
 
 /// A row's output does not depend on the rows beside it, on their number, or on how the experts' rows are grouped.

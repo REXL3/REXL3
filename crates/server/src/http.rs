@@ -1492,9 +1492,6 @@ async fn chat_prompt_mm(
     let (limits, pp) = (v.limits, v.pp.clone());
     let cache = v.cache.clone();
     let encoder = crate::vision_cache::encoder_identity(&*pp, limits.max_tokens_per_image, svc.max_tokens);
-    // everything that changes what the model sees of an image is in the key: its resized pixels and size (`Preprocessed::pixel_hash`) and the
-    // preprocessing's own identity (`ImagePreprocessor::id`, FNV-1a here)
-    let pp_id = pp.id().bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
     let job = crate::preparation::PreparationJob::new((render_body, refs, lease), permit);
     let (ids, in_reasoning, encoded) = tokio::task::spawn_blocking(move || {
         // Job field order destroys input owners before returning byte/concurrency/backlog credit, including error and unwind.
@@ -1559,7 +1556,7 @@ async fn chat_prompt_mm(
                 t1.duration_since(t0).as_secs_f64() * 1e3,
                 t1.elapsed().as_secs_f64() * 1e3
             );
-                let key = gb_sched::image_content_hash(pre.pixel_hash, pre.size.0 as u32, pre.size.1 as u32, pp_id);
+                let key = crate::vision_cache::image_key(&*pp, &ck.content, &pre);
                 cache.insert(ck, enc.tokens, enc.merged, enc.features.clone(), key);
                 out.push((enc, key));
             }

@@ -101,6 +101,9 @@ impl ModelFamily for QwenFamily {
         })
     }
 
+    fn kv_tokens_adjustable(&self) -> bool {
+        true
+    }
     /// Qwen snapshots the GDN state, the conv history, the draft's context window and the KV pages of a prompt (`serve::build_engine`).
     fn prefix_cache(&self) -> bool {
         true

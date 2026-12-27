@@ -101,6 +101,12 @@ impl Pools {
     pub fn cache(&self) -> CacheBudget {
         self.cache
     }
+    /// The same pools with `n` snapshot slots in the cache: a group of nodes takes the count its smallest node can hold. The pages and the
+    /// admission stay the plan's.
+    pub fn with_snapshot_slots(mut self, n: usize) -> Pools {
+        self.cache.snapshot_slots = n;
+        self
+    }
     /// The admission that matches the pool, to read its limits.
     pub fn admission(&self) -> &Admission {
         &self.admission

@@ -20,12 +20,21 @@
 //! rounded IEEE one and the device is tested against it bit for bit; the sigmoid and the tanh may differ from the host's
 //! in the last place, so those are compared numerically.
 //!
+//! Two sets of widths are compiled, those of [`Geom::NANO`] (3072, latent 768) and [`Geom::FLASH`] (5632, latent 1536): the `_for`
+//! functions take the geometry, the plain ones are Nano's. The router's bias is added to the sigmoid (Nano) or to the logit
+//! (Flash): [`BiasSpace`]. Flash's shared expert and dense feed-forward round nothing to FP8 ([`ActMode::mlp_bf16`]); its routed
+//! experts do ([`ActMode::Z`], [`ActMode::expert`]).
+//!
 //! Layouts: `h` bf16 `[rows][3072]`; gate bf16 `[512][3072]`; logits f32 `[rows][512]`; bias f32 `[512]`; picks i32 and
 //! weights f32 `[rows][10]`; expert outputs f32 `[rows][10][768]`; norm weight f32 `[768]`; latent output bf16
 //! `[rows][768]`.
 
+use crate::nck_geom::{self, Geom};
 use crate::rt::{CudaError, DevBuf, Stream};
 
+/// The model widths and the latent widths a kernel is compiled for.
+pub const DIMS: [usize; 2] = [3072, 5632];
+pub const LATENTS: [usize; 2] = [768, 1536];
 /// Model width (the router's input).
 pub const DIM: usize = 3072;
 pub const EXPERTS: usize = 512;
@@ -60,6 +69,19 @@ impl ActMode {
     pub fn mlp(clamp: f32) -> ActMode {
         ActMode { pre_round: true, clamp: Some(clamp), post_round: true, fp8: true }
     }
+    /// [`ActMode::mlp`] of a model whose linears take bf16 inputs: `bf16(relu2c(bf16(a)))`.
+    pub fn mlp_bf16(clamp: f32) -> ActMode {
+        ActMode { fp8: false, ..ActMode::mlp(clamp) }
+    }
+}
+
+/// Where a router's bias is added before the ten largest keys are picked. The weights never see it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BiasSpace {
+    /// `sigmoid(logit) + bias` (Nano).
+    Score,
+    /// `logit + bias` (Flash).
+    Logit,
 }
 
 /// The element type of [`act`]'s input.
@@ -72,8 +94,10 @@ pub enum ActIn {
 mod ffi {
     use core::ffi::c_void;
     crate::launchers! {
-        pub fn gb_nmc_router_logits(h: *const c_void, gate: *const c_void, logits: *mut f32, rows: i32, stream: *mut c_void) -> i32;
+        pub fn gb_nmc_router_logits(dim: i32, h: *const c_void, gate: *const c_void, logits: *mut f32, rows: i32, stream: *mut c_void) -> i32;
+        pub fn gb_nmc_bf16_rows(dim: i32, x: *const c_void, w: *const c_void, y: *mut f32, rows: i32, n: i32, stream: *mut c_void) -> i32;
         pub fn gb_nmc_route(
+            logit_bias: i32,
             logits: *const f32,
             bias: *const f32,
             scale: f32,
@@ -96,6 +120,7 @@ mod ffi {
             stream: *mut c_void,
         ) -> i32;
         pub fn gb_nmc_combine_norm(
+            latent: i32,
             y: *const f32,
             wts: *const f32,
             wn: *const f32,
@@ -113,16 +138,65 @@ fn need(buf: &DevBuf, bytes: usize, what: &str) {
 
 /// `logits[rows][512] = gate . h` in fp32.
 pub fn router_logits(stream: &Stream, h: &DevBuf, gate: &DevBuf, logits: &mut DevBuf, rows: usize) -> Result<(), CudaError> {
-    need(h, rows * DIM * 2, "h");
-    need(gate, EXPERTS * DIM * 2, "gate");
+    router_logits_for(Geom::NANO, stream, h, gate, logits, rows)
+}
+
+/// [`router_logits`] at the geometry's model width.
+pub fn router_logits_for(
+    g: Geom,
+    stream: &Stream,
+    h: &DevBuf,
+    gate: &DevBuf,
+    logits: &mut DevBuf,
+    rows: usize,
+) -> Result<(), CudaError> {
+    nck_geom::check("nmc_ffn::router_logits", "model width", g.dim, &DIMS)?;
+    need(h, rows * g.dim * 2, "h");
+    need(gate, EXPERTS * g.dim * 2, "gate");
     need(logits, rows * EXPERTS * 4, "logits");
     CudaError::check(unsafe {
-        ffi::gb_nmc_router_logits(h.ptr(), gate.ptr(), logits.ptr() as *mut f32, rows as i32, stream.raw())
+        ffi::gb_nmc_router_logits(g.dim as i32, h.ptr(), gate.ptr(), logits.ptr() as *mut f32, rows as i32, stream.raw())
+    })
+}
+
+/// `y[rows][n] = x . w^T` in fp32 for bf16 `x` `[rows][dim]` and `w` `[n][dim]`, any `n`: the router's sums (eight rows a block)
+/// with the bits of [`crate::mla_gated::bf16_linear_f32`], which takes one row a block.
+#[allow(clippy::too_many_arguments)]
+pub fn bf16_rows(
+    stream: &Stream,
+    x: &DevBuf,
+    w: &DevBuf,
+    y: &mut DevBuf,
+    rows: usize,
+    dim: usize,
+    n: usize,
+) -> Result<(), CudaError> {
+    nck_geom::check("nmc_ffn::bf16_rows", "model width", dim, &DIMS)?;
+    need(x, rows * dim * 2, "x");
+    need(w, n * dim * 2, "w");
+    need(y, rows * n * 4, "y");
+    CudaError::check(unsafe {
+        ffi::gb_nmc_bf16_rows(dim as i32, x.ptr(), w.ptr(), y.ptr() as *mut f32, rows as i32, n as i32, stream.raw())
     })
 }
 
 /// The ten experts of every row, largest key first, and their weights.
 pub fn route(
+    stream: &Stream,
+    logits: &DevBuf,
+    bias: &DevBuf,
+    scale: f32,
+    pick: &mut DevBuf,
+    weights: &mut DevBuf,
+    rows: usize,
+) -> Result<(), CudaError> {
+    route_in(BiasSpace::Score, stream, logits, bias, scale, pick, weights, rows)
+}
+
+/// [`route`] with the bias in the space the model adds it in.
+#[allow(clippy::too_many_arguments)]
+pub fn route_in(
+    space: BiasSpace,
     stream: &Stream,
     logits: &DevBuf,
     bias: &DevBuf,
@@ -137,6 +211,7 @@ pub fn route(
     need(weights, rows * TOP_K * 4, "weights");
     CudaError::check(unsafe {
         ffi::gb_nmc_route(
+            (space == BiasSpace::Logit) as i32,
             logits.ptr() as *const f32,
             bias.ptr() as *const f32,
             scale,
@@ -212,12 +287,29 @@ pub fn combine_norm(
     out: &mut DevBuf,
     rows: usize,
 ) -> Result<(), CudaError> {
-    need(y, rows * TOP_K * LATENT * 4, "y");
+    combine_norm_for(Geom::NANO, stream, y, weights, norm, eps, out, rows)
+}
+
+/// [`combine_norm`] at the geometry's latent width.
+#[allow(clippy::too_many_arguments)]
+pub fn combine_norm_for(
+    g: Geom,
+    stream: &Stream,
+    y: &DevBuf,
+    weights: &DevBuf,
+    norm: &DevBuf,
+    eps: f32,
+    out: &mut DevBuf,
+    rows: usize,
+) -> Result<(), CudaError> {
+    nck_geom::check("nmc_ffn::combine_norm", "latent width", g.latent, &LATENTS)?;
+    need(y, rows * TOP_K * g.latent * 4, "y");
     need(weights, rows * TOP_K * 4, "weights");
-    need(norm, LATENT * 4, "norm weight");
-    need(out, rows * LATENT * 2, "output");
+    need(norm, g.latent * 4, "norm weight");
+    need(out, rows * g.latent * 2, "output");
     CudaError::check(unsafe {
         ffi::gb_nmc_combine_norm(
+            g.latent as i32,
             y.ptr() as *const f32,
             weights.ptr() as *const f32,
             norm.ptr() as *const f32,
@@ -231,7 +323,7 @@ pub fn combine_norm(
 
 /// The kernels' arithmetic on the host, operation for operation.
 pub mod reference {
-    use super::{ActMode, ACT_BLOCK, DIM, EXPERTS, LATENT, TOP_K};
+    use super::{ActMode, BiasSpace, ACT_BLOCK, EXPERTS, TOP_K};
     use crate::num::{bf16_to_f32, f32_to_bf16, round_bf16};
 
     /// The 32 lane sums of a warp reduced by the butterfly `p[l] = p[l] + p[l ^ b]`, b = 16, 8, 4, 2, 1.
@@ -252,9 +344,10 @@ pub mod reference {
 
     /// One logit: lane `l` chains `fma(g, x, acc)` over values `256 c + 8 l ..+ 8`, c ascending; then the butterfly.
     pub fn logit(h: &[u16], gate: &[u16]) -> f32 {
-        assert_eq!((h.len(), gate.len()), (DIM, DIM));
+        assert_eq!(h.len(), gate.len());
+        assert_eq!(h.len() % 256, 0);
         let mut p = [0f32; 32];
-        for c in 0..DIM / 256 {
+        for c in 0..h.len() / 256 {
             for (l, acc) in p.iter_mut().enumerate() {
                 for i in c * 256 + l * 8..c * 256 + l * 8 + 8 {
                     *acc = bf16_to_f32(gate[i]).mul_add(bf16_to_f32(h[i]), *acc);
@@ -264,9 +357,10 @@ pub mod reference {
         butterfly(p)
     }
 
-    /// `[rows][512]` logits.
+    /// `[rows][512]` logits; the model width is the gate's.
     pub fn router_logits(h: &[u16], gate: &[u16]) -> Vec<f32> {
-        h.chunks(DIM).flat_map(|row| gate.chunks(DIM).map(move |g| logit(row, g))).collect()
+        let dim = gate.len() / EXPERTS;
+        h.chunks(dim).flat_map(|row| gate.chunks(dim).map(move |g| logit(row, g))).collect()
     }
 
     pub fn sigmoid(x: f32) -> f32 {
@@ -277,10 +371,15 @@ pub mod reference {
     /// order of the IEEE total order (a NaN key is +infinity), the lower expert first among equal keys; and the weights
     /// `(sig / sum) * scale`, the sum taken in rank order from 0.
     pub fn select(sig: &[f32], bias: &[f32], scale: f32) -> ([i32; TOP_K], [f32; TOP_K]) {
-        assert_eq!((sig.len(), bias.len()), (EXPERTS, EXPERTS));
+        select_on(sig, sig, bias, scale)
+    }
+
+    /// [`select`] by the keys `base + bias` (`base` the logits when the bias is in logit space), weights still from `sig`.
+    pub fn select_on(base: &[f32], sig: &[f32], bias: &[f32], scale: f32) -> ([i32; TOP_K], [f32; TOP_K]) {
+        assert_eq!((base.len(), sig.len(), bias.len()), (EXPERTS, EXPERTS, EXPERTS));
         let mut key: Vec<(f32, usize)> = (0..EXPERTS)
             .map(|e| {
-                let k = sig[e] + bias[e];
+                let k = base[e] + bias[e];
                 (if k.is_nan() { f32::INFINITY } else { k }, e)
             })
             .collect();
@@ -300,8 +399,13 @@ pub mod reference {
 
     /// [`select`] from logits, with the host's `exp` in the sigmoid.
     pub fn route(logits: &[f32], bias: &[f32], scale: f32) -> ([i32; TOP_K], [f32; TOP_K]) {
+        route_in(BiasSpace::Score, logits, bias, scale)
+    }
+
+    /// [`route`] with the bias in `space`.
+    pub fn route_in(space: BiasSpace, logits: &[f32], bias: &[f32], scale: f32) -> ([i32; TOP_K], [f32; TOP_K]) {
         let sig: Vec<f32> = logits.iter().map(|l| sigmoid(*l)).collect();
-        select(&sig, bias, scale)
+        select_on(if space == BiasSpace::Logit { logits } else { &sig }, &sig, bias, scale)
     }
 
     /// `x` clamped to +-448 and rounded to the E4M3 grid (3 mantissa bits, ties to even; steps of 2^-9 below 2^-6).
@@ -357,10 +461,10 @@ pub mod reference {
         y.iter().map(|v| f32_to_bf16(*v)).collect()
     }
 
-    /// The sum of squares of 768 values: runs of 8 left to right, 32 runs a warp by the butterfly, the 3 warp sums in
-    /// order.
+    /// The sum of squares of a latent row (768 or 1536 values): runs of 8 left to right, 32 runs a warp by the butterfly, the
+    /// warp sums (3 or 6) in order.
     pub fn sum_sq(z: &[f32]) -> f32 {
-        assert_eq!(z.len(), LATENT);
+        assert_eq!(z.len() % 256, 0);
         let mut total = 0f32;
         for (w, warp) in z.chunks(256).enumerate() {
             let mut p = [0f32; 32];
@@ -377,21 +481,23 @@ pub mod reference {
         total
     }
 
-    /// One token: `y` f32 `[10][768]`, `weights` `[10]`, `norm` `[768]` -> bf16 `[768]`.
+    /// One token: `y` f32 `[10][latent]`, `weights` `[10]`, `norm` `[latent]` -> bf16 `[latent]`.
     pub fn combine_norm(y: &[f32], weights: &[f32], norm: &[f32], eps: f32) -> Vec<u16> {
-        assert_eq!((y.len(), weights.len(), norm.len()), (TOP_K * LATENT, TOP_K, LATENT));
-        let mut z = vec![0f32; LATENT];
+        let latent = norm.len();
+        assert_eq!((y.len(), weights.len()), (TOP_K * latent, TOP_K));
+        let mut z = vec![0f32; latent];
         for (k, w) in weights.iter().enumerate() {
-            for (o, v) in z.iter_mut().zip(&y[k * LATENT..(k + 1) * LATENT]) {
+            for (o, v) in z.iter_mut().zip(&y[k * latent..(k + 1) * latent]) {
                 *o = round_bf16(*o + round_bf16(v * w));
             }
         }
-        let r = 1.0 / (sum_sq(&z) / LATENT as f32 + eps).sqrt();
+        let r = 1.0 / (sum_sq(&z) / latent as f32 + eps).sqrt();
         z.iter().zip(norm).map(|(v, w)| f32_to_bf16(round_bf16(v * r) * w)).collect()
     }
 
     #[cfg(test)]
     mod tests {
+        use super::super::{DIM, LATENT};
         use super::*;
 
         #[test]

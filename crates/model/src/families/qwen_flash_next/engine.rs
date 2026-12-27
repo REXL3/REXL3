@@ -286,8 +286,8 @@ fn warm_word(plan: WarmPlan, mode: WarmMode) -> &'static str {
 /// (`serve::refuse_unbuilt_pool_cache`).
 ///
 /// In pool mode the purchase is on: snapshot slots beyond the minimum come from the spare the KV pool left, less
-/// [`POOL_UNPROVEN_SPARE_BYTES`] (the activation reserve does not prove that free) and the cache margin, up to the window rule's wanted count
-/// (`max(8, 4 x slots)`). A tight box (a spare under that reserve) keeps the minimum two; a generous one holds the entries the streams need.
+/// [`POOL_UNPROVEN_SPARE_BYTES`] (the activation reserve does not prove that free) and the cache margin, up to the wanted count of the pool
+/// ([`gb_sched::prefix::WindowRule::pool_wanted_slots`]). A tight box (a spare under that reserve) keeps the minimum two; a generous one holds the entries the streams need.
 /// The reach is the pool either way.
 #[allow(clippy::too_many_arguments)]
 pub fn plan_for_slots(
@@ -752,8 +752,7 @@ fn plan_boot_from(
     boot::fact("plan_free_gib", format!("{:.1}", gib(free)));
     boot::fact("prefill_contract", prefill_contract);
     boot::fact("kv_dtype", kv_fmt.name().to_string());
-    let kv_tokens_cap = crate::plan::requested_kv_tokens_for_window(o.kv_tokens, o.slots, max_context, o.max_model_len)
-        .map_err(ModelError::Config)?;
+    let kv_tokens_cap = o.requested_kv_tokens(max_context)?;
     let snapshot_bytes = prefix::snapshot_bytes_with(&cfg, with_mtp, draft.is_some());
     // the cache is sized from the window, for `auto` and an explicit `--prefix-cache-mib` alike (`docs/PREFIX_CACHE_SIZING.md` section 5); a
     // pool-page cache (`--prefix-cache pool`) plans its snapshot slots and no pages (`plan_for_slots_with_vision`).

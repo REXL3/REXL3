@@ -46,17 +46,13 @@ fn name(p: &Path) -> String {
     p.file_name().unwrap().to_string_lossy().into_owned()
 }
 
-/// The `[width, height]` of every image part of the request's messages, in order.
-fn image_sizes(request: &Value) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
-    for m in request["messages"].as_array().into_iter().flatten() {
-        for p in m.get("content").and_then(Value::as_array).into_iter().flatten() {
-            if let Some(s) = p.get("_size").and_then(Value::as_array) {
-                out.push((s[0].as_u64().unwrap() as usize, s[1].as_u64().unwrap() as usize));
-            }
-        }
-    }
-    out
+/// The `[width, height]` of every image part of the request's messages, in the order the prompt has the images.
+fn image_sizes(request: &Value) -> Result<Vec<(usize, usize)>, String> {
+    let size = |at: &mistral::ImageAt| {
+        let s = request["messages"][at.message]["content"][at.part]["_size"].as_array().expect("an image part's `_size`");
+        (s[0].as_u64().unwrap() as usize, s[1].as_u64().unwrap() as usize)
+    };
+    Ok(mistral::image_order(&request["messages"])?.iter().map(size).collect())
 }
 
 /// The reference checks a schema against the JSON Schema Draft 7 meta-schema; this engine does not (the module's stated difference).
@@ -68,7 +64,7 @@ fn draft7_refusal(error: &Value) -> bool {
 fn encode(tekken: &Tekken, r: &Value) -> Result<Vec<u32>, String> {
     let mode = if r["mode"] == "finished" { Mode::Finished } else { Mode::Prompt };
     let ids = mistral::encode_request(tekken, &Request::from_object(&r["request"]), mode)?;
-    let sizes = image_sizes(&r["request"]);
+    let sizes = image_sizes(&r["request"])?;
     if sizes.is_empty() {
         return Ok(ids);
     }
@@ -140,7 +136,7 @@ fn the_server_path_gives_the_same_prompt_ids() {
         for r in rows(&f) {
             let req = &r["request"];
             if r["mode"] != "prompt"
-                || !image_sizes(req).is_empty()
+                || mistral::image_order(&req["messages"]).is_ok_and(|v| !v.is_empty())
                 || req.get("continue_final_message").is_some_and(|v| !v.is_null())
             {
                 continue;

@@ -200,6 +200,25 @@ fn parse() -> Result<Args, String> {
     parse_from(std::env::args().skip(1))
 }
 
+/// Above this window one cold prompt takes most of the default time limits, so those left at their defaults are raised.
+const LONG_WINDOW: usize = 524_288;
+const LONG_WINDOW_SECS: u64 = 14_400;
+const REQUEST_SECS: u64 = 1800;
+const QUEUE_SECS: u64 = 300;
+
+fn raise_limits_for_a_long_window(a: &mut Args) {
+    if a.max_model_len > LONG_WINDOW {
+        for limit in [&mut a.request_timeout_secs, &mut a.prefill_budget_secs, &mut a.decision_timeout_secs] {
+            if *limit == REQUEST_SECS {
+                *limit = LONG_WINDOW_SECS;
+            }
+        }
+        if a.queue_timeout_secs == QUEUE_SECS {
+            a.queue_timeout_secs = LONG_WINDOW_SECS;
+        }
+    }
+}
+
 fn parse_from(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut a = Args {
         model: PathBuf::new(),
@@ -250,15 +269,15 @@ fn parse_from(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         verify_pack: false,
         spec_tree: true,
         queue_depth: 64,
-        queue_timeout_secs: 300,
+        queue_timeout_secs: QUEUE_SECS,
         admission_backfill_rounds: None,
-        request_timeout_secs: 1800,
+        request_timeout_secs: REQUEST_SECS,
         write_stall_secs: 30,
         heartbeat_stale_secs: 60,
         loading_budget_secs: 1800,
-        prefill_budget_secs: 1800,
+        prefill_budget_secs: REQUEST_SECS,
         header_read_timeout_secs: 30,
-        decision_timeout_secs: 1800,
+        decision_timeout_secs: REQUEST_SECS,
         shutdown_grace_secs: 8,
         unready_after: 3,
         exit_after: 10,
@@ -616,6 +635,7 @@ fn parse_from(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
     }
     // defaults that follow the window: 16 bytes of rendered prompt per window token (at least 1 MiB), and a reserve that holds one prompt at
     // that cap (`budget::Limits::for_window`); a flag keeps what it names
+    raise_limits_for_a_long_window(&mut a);
     if !rendered_flag {
         a.request_limits.rendered_bytes = gb_server::budget::default_rendered_bytes(a.max_model_len);
     }
@@ -894,10 +914,30 @@ fn print_fingerprints(a: &Args) -> Result<(), String> {
     Ok(())
 }
 
-/// `--plan`: the Inkling-2 loop family's boot plan for the pack (`families::inkling2_loop::bootplan`) with the options the boot
-/// would take, printed and followed by an exit: the pack's bytes by class, the slot plan and the cache at each window and rate.
-fn plan_report(a: &Args) -> Result<String, String> {
-    let o = serve_options(a, None);
+/// The slot the engine publishes its image tower in, when this server takes images: `None` with `--no-vision` or without a GPU. The
+/// per-image token limit defaults to the family's own (a pack the registry cannot read is refused by the preflight, with a reason).
+fn image_slot(a: &mut Args) -> Option<gb_model::serve::VisionSlot> {
+    if !a.vision || a.backend != "cuda" {
+        return None;
+    }
+    if a.max_image_tokens.is_none() {
+        if let Ok(Some(spec)) = gb_model::serve::family_vision(&a.model) {
+            a.max_image_tokens = Some(spec.max_image_tokens);
+        }
+    }
+    Some(Default::default())
+}
+
+/// The options `--plan` prices: the ones this command line would serve with, images included.
+fn plan_options(a: &mut Args) -> gb_model::serve::ServeOptions {
+    let slot = image_slot(a);
+    serve_options(a, slot)
+}
+
+/// `--plan`: the family's boot plan for the pack (`gb_model::serve::boot_plan`) with the options the boot would take, printed and followed
+/// by an exit: the pack's bytes by class, the slot plan and the cache at each window and rate.
+fn plan_report(a: &mut Args) -> Result<String, String> {
+    let o = plan_options(a);
     let q = gb_model::family::PlanQuery { windows: &a.plan_windows, expert_bits: &a.plan_expert_bits, json: a.plan_json };
     gb_model::serve::boot_plan(&o, &q).map_err(|e| e.to_string())
 }
@@ -1046,23 +1086,9 @@ fn apply_family_defaults(a: &mut Args) -> Result<(), String> {
                 a.model_aliases.push(dir_name);
             }
         }
-        if a.max_model_len > 524_288 {
-            if a.request_timeout_secs == 1800 {
-                a.request_timeout_secs = 14_400;
-            }
-            if a.prefill_budget_secs == 1800 {
-                a.prefill_budget_secs = 14_400;
-            }
-            if a.decision_timeout_secs == 1800 {
-                a.decision_timeout_secs = 14_400;
-            }
-            if a.queue_timeout_secs == 300 {
-                a.queue_timeout_secs = 14_400;
-            }
+        if a.max_model_len > LONG_WINDOW {
             if let Some(tp) = &mut a.tp {
-                if tp.peer_timeout < Duration::from_secs(14_400) {
-                    tp.peer_timeout = Duration::from_secs(14_400);
-                }
+                tp.peer_timeout = tp.peer_timeout.max(Duration::from_secs(LONG_WINDOW_SECS));
             }
         }
     }
@@ -1132,7 +1158,7 @@ async fn serve_main() {
     // not the default's: registered before the start line, so the start line, `/metrics` and every reply name the slice this process cuts
     apply_family_defaults(&mut a).unwrap_or_else(|e| fail(&e));
     if a.plan {
-        println!("{}", plan_report(&a).unwrap_or_else(|e| fail(&e)));
+        println!("{}", plan_report(&mut a).unwrap_or_else(|e| fail(&e)));
         return;
     }
     let prefill_rows = gb_model::families::nemotron_h_omni::engine::prefill_rows(&serve_options(&a, None));
@@ -1152,13 +1178,7 @@ async fn serve_main() {
     if let Some(tp) = a.tp.clone().filter(|t| t.is_group() && t.rank > 0) {
         run_tp_follower(&a, tp, term, int).await;
     }
-    let mut vision_slot: Option<gb_model::serve::VisionSlot> = (a.vision && a.backend == "cuda").then(Default::default);
-    // the per-image token limit defaults to the family's own (a pack the registry cannot read is refused by the preflight below, with a reason)
-    if vision_slot.is_some() && a.max_image_tokens.is_none() {
-        if let Ok(Some(spec)) = gb_model::serve::family_vision(&a.model) {
-            a.max_image_tokens = Some(spec.max_image_tokens);
-        }
-    }
+    let mut vision_slot = image_slot(&mut a);
     // the feature cache charges an image's encoding by the family's own row width (`VisionSpec::out_hidden`, at most four bytes a value)
     let vision_out_hidden = match (vision_slot.is_some(), gb_model::serve::family_vision(&a.model)) {
         (true, Ok(Some(spec))) => spec.out_hidden,
@@ -1597,6 +1617,17 @@ mod tests {
     }
 
     #[test]
+    fn the_plan_prices_the_images_the_server_would_take() {
+        let takes = |more: &[&str]| {
+            let line = ["--model", "/m", "--plan"].iter().chain(more).map(|s| s.to_string());
+            plan_options(&mut parse_from(line).unwrap()).vision.is_some()
+        };
+        assert!(takes(&[]), "images are on by default");
+        assert!(!takes(&["--no-vision"]));
+        assert!(!takes(&["--backend", "mock"]), "no GPU, no tower");
+    }
+
+    #[test]
     fn the_plan_flags_parse_windows_and_rates() {
         let a = parse_from(
             ["--model", "/m", "--plan", "--plan-windows", "262144, 131072", "--plan-expert-bpw", "2,2.5"]
@@ -1946,11 +1977,15 @@ mod tests {
         // parsing alone selects nothing for any family
         assert!(std::env::var_os(gb_cuda::dsv4_kvq4::KV_FMT_ENV).is_none());
         assert!(std::env::var_os(gb_cuda::nemotron_attn::KV_DTYPE_ENV).is_none());
-        // a value no family implements, and fp8, are refused by the parser
+        // a value no family implements is refused by the parser
         let e = parse_from(["--model", "/m", "--kv-dtype", "fp32"].into_iter().map(String::from)).err().unwrap();
         assert!(e.starts_with("--kv-dtype fp32: not a KV cache format"), "{e}");
-        let e = parse_from(["--model", "/m", "--kv-dtype", "fp8"].into_iter().map(String::from)).err().unwrap();
-        assert!(e.contains("evaluated and rejected"), "{e}");
+        // fp8 is NemoChonk's format, so it waits for the family too: NemoChonk takes it and exports nothing
+        let a = parse_from(["--model", "/m", "--kv-dtype", "fp8"].into_iter().map(String::from)).unwrap();
+        assert_eq!(a.kv_dtype.as_deref(), Some("fp8"));
+        apply_kv_dtype(gb_server::kv_dtype::NEMOCHONK, "fp8").unwrap();
+        assert!(std::env::var_os(gb_cuda::dsv4_kvq4::KV_FMT_ENV).is_none());
+        assert!(std::env::var_os(gb_cuda::nemotron_attn::KV_DTYPE_ENV).is_none());
         clear_kv_env();
     }
 
@@ -2084,8 +2119,8 @@ mod tests {
             );
             assert!(std::env::var_os(gb_cuda::qfn_kv::KV_FMT_ENV).is_none(), "a refused value selects nothing");
         }
-        // fp8 is refused before the pack is read, with the family-neutral wording
-        let e = parse_from(["--model", "/m", "--kv-dtype", "fp8"].into_iter().map(String::from)).err().unwrap();
+        // fp8 is refused once the family is known, with the family-neutral wording
+        let e = boot_args(&dir, Some("fp8")).err().unwrap();
         assert!(e.contains("evaluated and rejected") && !e.contains("NEMOTRON_KV_INT8.md"), "{e}");
         clear_kv_env();
     }
@@ -2152,6 +2187,20 @@ mod tests {
         assert_eq!(a1m.decision_timeout_secs, 14_400);
         assert_eq!(a1m.queue_timeout_secs, 14_400);
         std::env::remove_var(gb_cuda::dsv4_kvq4::KV_FMT_ENV);
+    }
+
+    #[test]
+    fn a_long_window_raises_the_time_limits_left_at_their_defaults_for_every_family() {
+        let limits = |extra: &[&str]| {
+            let argv = ["--model", "/m"].iter().chain(extra).map(|s| s.to_string());
+            let a = parse_from(argv).unwrap();
+            [a.request_timeout_secs, a.prefill_budget_secs, a.decision_timeout_secs, a.queue_timeout_secs]
+        };
+        assert_eq!(limits(&[]), [1800, 1800, 1800, 300]);
+        assert_eq!(limits(&["--max-model-len", "524288"]), [1800, 1800, 1800, 300]);
+        assert_eq!(limits(&["--max-model-len", "1048576"]), [14_400; 4]);
+        let named = ["--max-model-len", "1048576", "--request-timeout", "7200", "--queue-timeout", "6900"];
+        assert_eq!(limits(&named), [7200, 14_400, 14_400, 6900]);
     }
 
     #[test]

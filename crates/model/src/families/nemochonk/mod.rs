@@ -6,7 +6,7 @@
 //! ([`forward`], with its verify windows in [`verify`]), the MTP drafter ([`mtp`], [`mtp_device`]), and the engine's backend over
 //! them ([`backend`], booted by [`engine`]). `build` boots the pack and the server serves it: every one of
 //! [`REQUIRED_COMPONENTS`] is in `BUILT_COMPONENTS` with its row-invariance test, golden hash and oracle comparison (listed
-//! there). The vision tower is not built, so images are refused by name.
+//! there), and so is the vision tower of both models ([`vision`], [`vision_serve`]).
 //!
 //! **Registered.** The family is in `families::FAMILIES`; its plan names the chat format the server registers for it
 //! (`mistral_v15`, over the Tekken tokenizer).
@@ -31,6 +31,9 @@
 //! weights through the layout (`tensor_inventory_nemochonk`).
 
 pub mod backend;
+#[cfg(test)]
+#[path = "tests/churn.rs"]
+mod churn;
 pub mod config;
 pub mod engine;
 pub mod forward;
@@ -39,14 +42,22 @@ pub mod inventory;
 pub mod memory;
 pub mod mtp;
 pub mod mtp_device;
+pub mod pool;
 pub mod prefix;
+pub mod split;
 pub mod step;
+pub mod tp_arm;
+pub mod tp_boot;
+pub mod tp_runtime;
 pub mod verify;
+pub mod vision;
+pub mod vision_serve;
 pub mod weights;
 
 use crate::error::ModelError;
 use crate::family::{BuildCtx, FamilyError, FamilyPlan, ModelFamily, PlanQuery, VisionSpec};
 use config::NemoChonkConfig;
+use gb_cuda::nck_geom::Geom;
 use gb_engine::ServeEngine;
 use serde_json::Value;
 use std::path::Path;
@@ -57,8 +68,10 @@ pub const CHAT_FORMAT: &str = "mistral_v15";
 /// projection. The first sublayer is a mixer in every trunk, cut or whole, and a pack stores its projection as an EXL3 group;
 /// the published checkpoint stores the same linear as `layers.0.attention.wq.weight`.
 pub const FORMAT_WITNESS: &str = "layers.0.attention.wq.trellis";
-/// The vision tower's name. The tower is not built, so the server refuses images for this family until it is.
+/// The vision tower of the 95B model and of the 422B one, whose adapter ends at another width: gated apart, like the other components. The
+/// server refuses images for a model until its name is in `BUILT_COMPONENTS`.
 pub const VISION_TOWER: &str = "vision_nemochonk";
+pub const VISION_TOWER_FLASH: &str = "vision_nemochonk_d5632";
 /// The drafters this family offers: the checkpoint's own multi-token-prediction block, and the copy drafter.
 pub const DRAFTERS: [&str; 2] = ["mtp", "copy"];
 /// The components the family needs, all in `BUILT_COMPONENTS` (the comment there gives the gates each passed): the pack layout,
@@ -76,6 +89,29 @@ pub const REQUIRED_COMPONENTS: [&str; 9] = [
     "mtp_nemochonk",
     "forward_nemochonk",
 ];
+/// The same nine for the 422B model, whose kernels are other instances with their own gates: 40 recurrence heads, 32 query heads over
+/// the KV head, 8 indexer heads, 1,536-wide experts, a 22,528-wide dense feed-forward, and the layout, drafter and trunk of its shapes.
+/// All in `BUILT_COMPONENTS` (docs/NEMOCHONK.md, "Gates of the 422B model", gives the gates each passed).
+pub const REQUIRED_COMPONENTS_FLASH: [&str; 9] = [
+    "tensor_inventory_nemochonk_d5632",
+    "wide_residual_s3_d5632",
+    "gdp_h40_k128_v64",
+    "attention_q32kv1_fp8",
+    "dsa_token_index8_fp8",
+    "latent_moe_top10_l1536",
+    "dense_relu2_h22528",
+    "mtp_nemochonk_d5632",
+    "forward_nemochonk_d5632",
+];
+
+/// The components a model of this family needs.
+pub fn required_components(cfg: &NemoChonkConfig) -> &'static [&'static str] {
+    if cfg.geom == Geom::NANO {
+        &REQUIRED_COMPONENTS
+    } else {
+        &REQUIRED_COMPONENTS_FLASH
+    }
+}
 
 pub struct NemoChonkFamily;
 
@@ -129,15 +165,58 @@ impl ModelFamily for NemoChonkFamily {
         true
     }
 
+    /// `--prefix-cache pool`: the entries keep the attention pages of the slots' own pool by reference (`pool`), at any slot count, on one
+    /// node and on two.
+    fn prefix_cache_in_pool(&self) -> bool {
+        true
+    }
+
     /// The slots the boot would hold at each window, from the pack's tensor bytes and the memory free now (`engine::boot_plan`).
     fn boot_plan(&self, o: &crate::serve::ServeOptions, q: &PlanQuery<'_>) -> Option<Result<String, ModelError>> {
         Some(engine::boot_plan(o, q))
     }
 
-    fn build(&self, _plan: FamilyPlan, ctx: &BuildCtx<'_>) -> Result<Box<dyn ServeEngine>, ModelError> {
+    /// A plan that names a component outside `BUILT_COMPONENTS` is refused before a byte loads, unless the bring-up override the serve
+    /// layer reads is set (`serve::start` then names every ungated component).
+    fn build(&self, plan: FamilyPlan, ctx: &BuildCtx<'_>) -> Result<Box<dyn ServeEngine>, ModelError> {
+        built(&plan)?;
+        if let Some(t) = ctx.options.tp.as_ref().filter(|t| t.is_group()) {
+            // listening before anything is read, so the follower can connect and be refused by name
+            return Ok(Box::new(tp_boot::build_group(ctx.options, crate::lockstep::listen(&t.peer)?)?));
+        }
         // the loader checks every tensor of the pack against the layout before a byte is read (`inventory::check_dir`)
         Ok(Box::new(engine::build_engine(ctx.options)?))
     }
+
+    fn image_preprocessor(
+        &self,
+        dir: &Path,
+        o: &crate::serve::ServeOptions,
+    ) -> Result<Option<std::sync::Arc<dyn gb_vision::preprocessor::ImagePreprocessor>>, ModelError> {
+        let cfg = NemoChonkConfig::from_dir(dir).map_err(ModelError::Config)?;
+        Ok(match &cfg.vision {
+            Some(v) => Some(std::sync::Arc::new(image_preprocessing(v, o.max_image_tokens)?)),
+            None => None,
+        })
+    }
+
+    /// Two ranks for the Flash geometry; the boot refuses a group of a smaller model by name ([`tp_boot::check`]).
+    fn max_tp_ranks(&self) -> usize {
+        2
+    }
+
+    fn run_follower(&self, plan: FamilyPlan, ctx: &BuildCtx<'_>) -> Result<(), ModelError> {
+        built(&plan)?;
+        tp_boot::follow(ctx)
+    }
+}
+
+/// Refuses a plan with an ungated component, on every rank alike, unless the bring-up override is set.
+fn built(plan: &FamilyPlan) -> Result<(), ModelError> {
+    if !plan.missing_components().is_empty() && std::env::var("REXL3_ALLOW_UNGATED_COMPONENTS").as_deref() != Ok("1") {
+        return Err(plan.not_built("the NemoChonk engine"));
+    }
+    Ok(())
 }
 
 /// Refuses `dir` unless one of its safetensors headers names [`FORMAT_WITNESS`]. Headers only: no tensor data is read. A
@@ -175,16 +254,27 @@ pub fn max_image_tokens(v: &config::VisionShape) -> usize {
     side * side + side
 }
 
+/// The image preprocessing of a server that lets an image take `max_tokens` prompt tokens: an image that would take more is scaled down.
+pub fn image_preprocessing(v: &config::VisionShape, max_tokens: usize) -> Result<gb_vision::pixtral::Pixtral, ModelError> {
+    if (v.patch, v.merge) != (gb_vision::pixtral::PATCH, gb_vision::pixtral::MERGE) {
+        return Err(ModelError::Config(format!(
+            "the tower's {}-pixel patches in squares of {}x{} are not the preprocessing's",
+            v.patch, v.merge, v.merge
+        )));
+    }
+    gb_vision::pixtral::Pixtral::new(v.max_image, max_tokens).map_err(|e| ModelError::Config(e.to_string()))
+}
+
 /// What the family tells the engine core about a checkpoint whose `params.json` has been read. The layer list stays empty: the
 /// core's layer triples have no Gated DeltaProduct mixer and no three-stream residual, and the family keeps its own recipe
 /// ([`NemoChonkConfig::blocks`]), as the looped family does.
 pub fn plan_for(dir: &Path, cfg: NemoChonkConfig) -> FamilyPlan {
     let vision = cfg.vision.as_ref().map(|v| VisionSpec {
-        tower: VISION_TOWER,
+        tower: if cfg.geom == Geom::NANO { VISION_TOWER } else { VISION_TOWER_FLASH },
         patch_size: v.patch,
         merge_size: v.merge,
         temporal_patch_size: 1,
-        out_hidden: config::DIM,
+        out_hidden: cfg.geom.dim,
         image_token_id: v.image_token_id,
         max_image_tokens: max_image_tokens(v),
     });
@@ -194,11 +284,11 @@ pub fn plan_for(dir: &Path, cfg: NemoChonkConfig) -> FamilyPlan {
         dir: dir.to_path_buf(),
         layers: Vec::new(),
         mtp_layers: Vec::new(),
+        required_components: required_components(&cfg).to_vec(),
         memory: Box::new(memory::NemoChonkMemorySource::new(cfg)),
         vision,
         chat_format: CHAT_FORMAT,
         drafters,
-        required_components: REQUIRED_COMPONENTS.to_vec(),
     }
 }
 
@@ -271,7 +361,7 @@ mod tests {
             (v.tower, v.patch_size, v.merge_size, v.out_hidden, v.image_token_id, v.max_image_tokens),
             (VISION_TOWER, 14, 2, 3072, 10, 3080)
         );
-        assert_eq!(plan.unbuilt_vision(), Some(VISION_TOWER));
+        assert_eq!(plan.unbuilt_vision(), None);
         let p = plan.memory_profile(&MemoryOptions { mtp: true, vision: None, ..MemoryOptions::serving_defaults() }).unwrap();
         assert_eq!(p.kv_bytes_per_token(), 5_280 + 660);
         assert_eq!(p.state_bytes_per_seq(), 28_409_856);
@@ -364,15 +454,76 @@ mod tests {
         assert!(e.len() < 4_000, "{}", e.len());
     }
 
+    /// A bring-up pack may keep the MTP block beside a cut trunk only by saying so, and its layout is the cut's plus the block's.
     #[test]
-    fn every_required_component_is_built_and_the_tower_is_not() {
+    fn a_cut_pack_keeps_the_drafter_only_when_it_says_the_block_reads_the_cut() {
+        let flash = include_str!("../../../../../testdata/nemochonk/params_flash.json");
+        let read = |marker: &str| {
+            let config = format!(
+                r#"{{"architectures": ["NemoChonkForCausalLM"], "model_type": "nemochonk", "rexl3_truncated": {marker}}}"#
+            );
+            NemoChonkConfig::from_dir(&dir_with("cut-mtp", &[(PARAMS_FILE, flash), ("config.json", &config)]))
+        };
+        let names = |c: &NemoChonkConfig| -> std::collections::BTreeSet<String> {
+            inventory::layout(c).tensors_at(2).keys().cloned().collect()
+        };
+        let whole = config::NemoChonkConfig::from_json(&serde_json::from_str(flash).unwrap()).unwrap();
+        let plain = read(r#"{"sublayers": 9, "mtp": false, "vision": false}"#).unwrap();
+        let kept = read(r#"{"sublayers": 9, "mtp": true, "vision": false, "mtp_reads_cut": true}"#).unwrap();
+        assert_eq!((kept.sublayers(), kept.truncated_from, kept.mtp, kept.vision), (9, Some(92), whole.mtp, None));
+        let mut want = names(&plain);
+        want.extend(names(&whole).into_iter().filter(|n| n.starts_with("mtp_")));
+        assert_eq!(names(&kept), want);
+        assert!(want.len() > names(&plain).len() + 1000);
+        for (marker, says) in [
+            (r#"{"sublayers": 9, "mtp": true, "vision": false}"#, "keeps the MTP block with 9 of the 92"),
+            (r#"{"sublayers": 9, "mtp": true, "vision": false, "mtp_reads_cut": false}"#, "keeps the MTP block with 9 of the 92"),
+            (r#"{"sublayers": 9, "mtp": false, "vision": false, "mtp_reads_cut": true}"#, "needs `mtp: true` and a cut trunk"),
+            (r#"{"sublayers": 92, "mtp": true, "vision": false, "mtp_reads_cut": true}"#, "needs `mtp: true` and a cut trunk"),
+            (r#"{"sublayers": 9, "mtp": true, "vision": false, "mtp_reads_cut": 1}"#, "`rexl3_truncated/mtp_reads_cut` is 1"),
+        ] {
+            let e = read(marker).unwrap_err();
+            assert!(e.contains(says), "{e}");
+        }
+    }
+
+    /// The 422B model's kernels are other instances than Nano's, so none of Nano's gated names stands for one of them.
+    #[test]
+    fn the_flash_plan_names_its_own_components() {
+        let flash = include_str!("../../../../../testdata/nemochonk/params_flash.json");
+        let dir = dir_with("flash-parts", &[(PARAMS_FILE, flash), ("model.safetensors", &pack_shard())]);
+        let plan = NemoChonkFamily.probe(&dir).unwrap();
+        assert_eq!(plan.required_components, REQUIRED_COMPONENTS_FLASH);
+        let v = plan.vision.clone().unwrap();
+        assert_eq!((v.tower, v.out_hidden, v.max_image_tokens), (VISION_TOWER_FLASH, 5632, 3080));
+        assert_eq!(plan.unbuilt_vision(), None);
+        assert!(REQUIRED_COMPONENTS_FLASH.iter().all(|c| !REQUIRED_COMPONENTS.contains(c)));
+        assert_eq!(plan.missing_components(), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn every_required_component_and_both_towers_are_built() {
         // each name joined BUILT_COMPONENTS with its row-invariance test, golden hash and oracle comparison (the comment there)
         assert_eq!(missing_components(&REQUIRED_COMPONENTS), Vec::<&str>::new());
-        assert!(!BUILT_COMPONENTS.contains(&VISION_TOWER));
+        assert!(BUILT_COMPONENTS.contains(&VISION_TOWER) && BUILT_COMPONENTS.contains(&VISION_TOWER_FLASH));
         let dir = dir_with("build", &[(PARAMS_FILE, PARAMS), ("model.safetensors", &pack_shard())]);
         let plan = NemoChonkFamily.probe(&dir).unwrap();
         assert!(plan.missing_components().is_empty(), "{:?}", plan.missing_components());
         assert!(NemoChonkFamily.prefix_cache(), "the backend snapshots and restores a slot");
+    }
+
+    /// The server's token limit an image bounds its longest side, so an image is scaled down and the tower is sized for no more.
+    #[test]
+    fn the_preprocessing_keeps_to_the_servers_token_limit() {
+        let dir = dir_with("pixels", &[(PARAMS_FILE, PARAMS), ("model.safetensors", &pack_shard())]);
+        let mut o = crate::serve::ServeOptions::new(dir.to_path_buf());
+        for (limit, canvas, tokens) in [(3080, (1540, 1540), 3080), (4096, (1540, 1540), 3080), (1000, (868, 868), 992)] {
+            o.max_image_tokens = limit;
+            let plan = NemoChonkFamily.image_preprocessor(&dir, &o).unwrap().unwrap().plan(4000, 4000).unwrap();
+            assert_eq!((plan.canvas, plan.tokens), (canvas, tokens), "{limit}");
+        }
+        o.max_image_tokens = 1;
+        assert!(NemoChonkFamily.image_preprocessor(&dir, &o).is_err());
     }
 
     #[test]

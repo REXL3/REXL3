@@ -106,7 +106,8 @@ pub struct PrefixStats {
     /// A pool-page cache (`Backend::prefix_pool_room`): the KV pool's pages, all of which its entries may hold while idle (`page_blocks` is 0:
     /// it reserved none of its own). 0 for every other cache.
     pub pool_pages: u64,
-    /// Bytes the entries hold: snapshot slots plus distinct pages.
+    /// Bytes the entries hold of `bytes_budget`: their snapshot slots, plus their distinct pages when the cache reserved pages. The pages a
+    /// pool-page cache's entries refer to are the KV pool's, shared with the live slots: `pages_held` of `pool_pages`, and none of its budget.
     pub bytes_held: u64,
     /// Bytes the backend reserved for the cache.
     pub bytes_budget: u64,
@@ -129,6 +130,8 @@ pub(crate) struct PrefillCache {
     pub prompt: std::sync::Arc<Vec<u32>>,
     /// Cuts still to be taken, ascending (each above the prefill's progress).
     pub cuts: Vec<usize>,
+    /// How many of them the plan asked for, checkpoints not counted.
+    pub planned: usize,
     /// Snapshots taken so far, kept until the prompt is complete and its first token sampled.
     pub pending: Vec<Captured>,
     /// The cuts of `cuts` that are checkpoints (`PrefixConfig::checkpoint_every`): of their snapshots only the latest is kept.
@@ -141,6 +144,9 @@ pub(crate) struct PrefixState {
     pub cfg: PrefixConfig,
     pub budget: CacheBudget,
     pub stats: PrefixStats,
+    /// A pool-page cache: the positions each slot is certain to write next (`Engine::pool_claim`), by slot; 0 for a free slot and for an
+    /// admitted prompt that has not begun.
+    pub claims: Vec<usize>,
 }
 
 impl PrefixState {
@@ -158,7 +164,7 @@ impl PrefixState {
             let overhead_pages = caps.budget.snapshot_bytes.div_ceil(caps.budget.page_bytes.max(1)) as usize;
             index.set_eviction(Eviction::SizeAware { overhead_pages });
         }
-        Self { index, ghost: Ghost::new(caps.namespace, cfg.ghost_blocks), cfg, budget: caps.budget, stats }
+        Self { index, ghost: Ghost::new(caps.namespace, cfg.ghost_blocks), cfg, budget: caps.budget, stats, claims: Vec::new() }
     }
 
     /// The counters with the gauges read from the index now.
@@ -173,8 +179,8 @@ impl PrefixState {
         s.refused_by_value = self.index.stats.refused_by_value;
         s.entries = self.index.len() as u64;
         s.pages_held = self.index.pages_held() as u64;
-        s.bytes_held = self.index.snapshots_held() as u64 * self.budget.snapshot_bytes
-            + self.index.pages_held() as u64 * self.budget.page_bytes;
+        let own_pages = if self.budget.page_blocks > 0 { s.pages_held } else { 0 };
+        s.bytes_held = self.index.snapshots_held() as u64 * self.budget.snapshot_bytes + own_pages * self.budget.page_bytes;
         s
     }
 }

@@ -1,5 +1,5 @@
-//! The pool-page prefix cache (`--prefix-cache pool`) of the three paged families that gained it in PR-B1b: dense Qwen3.8, Nemotron Omni and
-//! MiniCPM-V-4.7. Host only: no GPU, no weights. Each family's memory model comes from its own config under `testdata/`, the planner is
+//! The pool-page prefix cache (`--prefix-cache pool`) of the paged families that keep it at any slot count: dense Qwen3.8, Nemotron Omni,
+//! MiniCPM-V-4.7 and NemoChonk (one rank of NemoChonk-Flash's two, with its MTP block). Host only: no GPU, no weights. Each family's memory model comes from its own config under `testdata/`, the planner is
 //! `plan::plan_memory_pool_cached_reserved` with the purchase on (the call each family's boot makes for this mode), and the engine's pool
 //! room runs on the mock backend.
 //!
@@ -8,7 +8,7 @@
 //!   whole with no pages of its own, the reach is the window, and the boot warns about nothing.
 //! * `every_paged_family_plans_the_pool_at_any_slot_count`: one to 32 slots, with the write-ahead reserve and no cache pages.
 //! * `generous_spare_buys_snapshot_slots_for_each_paged_family_at_eight_and_sixteen_slots`: the same pool with 80 GiB more spare: the
-//!   snapshot slots reach the window rule's wanted count from the spare the minimum plan left, and the pool does not move.
+//!   snapshot slots reach the pool's wanted count (`WindowRule::pool_wanted_slots`) from the spare the minimum plan left, and the pool does not move.
 //! * `concurrent_conversations_evict_the_pool_without_out_of_pages_for_each_family`: conversations that share prefixes, then unrelated
 //!   churn, on a mock pool sized by each family's planner at the same 256 MiB spare. No capture is dropped for want of room, no restore
 //!   fails, every page is accounted for, and no request fails for `OutOfPages`.
@@ -27,6 +27,10 @@ use gb_model::families::minicpmv4_7::config::MiniCpmConfig;
 use gb_model::families::minicpmv4_7::memory as minicpm_memory;
 use gb_model::families::minicpmv4_7::prefix as minicpm_prefix;
 use gb_model::families::minicpmv4_7::MiniCpmFamily;
+use gb_model::families::nemochonk::config::NemoChonkConfig;
+use gb_model::families::nemochonk::memory as nemochonk_memory;
+use gb_model::families::nemochonk::split::Share;
+use gb_model::families::nemochonk::NemoChonkFamily;
 use gb_model::families::nemotron_h_omni::config::OmniConfig;
 use gb_model::families::nemotron_h_omni::memory::NemotronMemory;
 use gb_model::families::nemotron_h_omni::NemotronOmniFamily;
@@ -63,9 +67,10 @@ enum Paged {
     Qwen,
     Nemotron,
     MiniCpm,
+    NemoChonk,
 }
 
-const FAMILIES: [Paged; 3] = [Paged::Qwen, Paged::Nemotron, Paged::MiniCpm];
+const FAMILIES: [Paged; 4] = [Paged::Qwen, Paged::Nemotron, Paged::MiniCpm, Paged::NemoChonk];
 
 /// The family's memory profile at `max_context`, as its boot prices it (the window rows and prefill rows of the shipped serving options),
 /// and the bytes of one snapshot slot (the draft's window included for the dense member, which boots with a draft).
@@ -93,6 +98,16 @@ fn family_profile(f: Paged, max_context: usize) -> (MemoryProfile, u64) {
             .unwrap();
             let opts = MemoryOptions { window_rows: 64, prefill_rows: 64, max_context, mtp: false, vision: None, trees: false };
             (minicpm_memory::memory_profile(&cfg, None, &opts).unwrap(), minicpm_prefix::snapshot_bytes(&cfg))
+        }
+        Paged::NemoChonk => {
+            let cfg = NemoChonkConfig::from_json(
+                &serde_json::from_str(include_str!("../../../testdata/nemochonk/params_flash.json")).unwrap(),
+            )
+            .unwrap();
+            let share = Share::of(&cfg, 0, 2).unwrap();
+            let opts = MemoryOptions { max_context, vision: None, ..MemoryOptions::serving_defaults() };
+            let profile = nemochonk_memory::memory_profile_for(&cfg, &share, 0, &opts).unwrap();
+            (profile, nemochonk_memory::prefix_unit_bytes_of(&cfg, &share, true).0)
         }
     }
 }
@@ -179,15 +194,17 @@ fn every_paged_family_plans_the_pool_at_any_slot_count() {
 }
 
 /// The purchase past the minimum, for each paged family's boot: at eight and sixteen streams a generous box (80 GiB more spare than the
-/// tight pool) buys snapshot slots up to the window rule's wanted count, from the spare the minimum plan left. The pool does not move.
+/// tight pool) buys snapshot slots up to the pool's wanted count, from the spare the minimum plan left. The pool does not move.
 #[test]
 fn generous_spare_buys_snapshot_slots_for_each_paged_family_at_eight_and_sixteen_slots() {
     for f in FAMILIES {
         let (p, snap) = family_profile(f, WINDOW);
         for slots in [8usize, 16] {
             let tag = format!("{f:?} at {slots} slots");
-            let wanted = WindowRule { window_tokens: WINDOW as u64, live_slots: slots }.wanted_slots();
             let pool_pages = WINDOW / PAGE + slots + pool_write_ahead_pages(slots);
+            let rule = WindowRule { window_tokens: WINDOW as u64, live_slots: slots };
+            let wanted = rule.pool_wanted_slots((pool_pages * PAGE) as u64, pool_pages as u64 * p.kv_page_bytes(), snap);
+            assert!(wanted >= 4 * slots as u64, "{tag}: never under the window rule's own count");
             let free = tight_free(&p, snap, slots, pool_pages) + 80 * GIB;
             let minimum =
                 plan_memory_pool_cached(&p, free, FLOOR, slots, WINDOW as u64, 0, snap, 0, WINDOW as u64, false).unwrap();
@@ -345,12 +362,14 @@ fn converse(e: &mut Engine<MockBackend>, streams: usize, turns: usize, user: usi
     checked
 }
 
-/// Unrelated requests, one per entry of `sizes` (the tokens each reserves: prompt plus `max_new`). Their prompts share nothing with the
-/// conversations, so their pages come from the idle entries the conversations left, which the room step evicts.
+/// Unrelated uncached requests, one per entry of `sizes` (the tokens each reserves: prompt plus `max_new`). They share nothing with the
+/// conversations and leave no entry of their own (a capture would take a conversation's snapshot slot, and its pages with it), so the pages
+/// they lack come from the idle entries the conversations left, which the room step evicts. A request claims pages as it writes them, so
+/// `max_new` must keep each one running until all of them have written what they reserved.
 fn churn(e: &mut Engine<MockBackend>, sizes: &[usize], max_new: usize) {
     let mut sent = Vec::new();
     for (s, &size) in sizes.iter().enumerate() {
-        let r = request(toks(7_000 + s as u64, size - max_new), max_new, 9_000 + s as u64);
+        let r = Request { cache: false, ..request(toks(7_000 + s as u64, size - max_new), max_new, 9_000 + s as u64) };
         let id = admit_when_room(e, r.clone());
         sent.push((id, r));
     }
@@ -380,7 +399,7 @@ fn concurrent_conversations_evict_the_pool_without_out_of_pages_for_each_family(
             assert!(sizes.iter().sum::<usize>() <= 4096, "{tag}: the unrelated load fits the admitted budget");
             let (mut e, plan) = pooled(f, slots, 4096);
             assert_eq!(converse(&mut e, streams, 3, user, 16), streams * 3, "{tag}");
-            churn(&mut e, &sizes, 16);
+            churn(&mut e, &sizes, 128);
             let st = e.prefix_stats();
             assert_eq!(
                 (st.no_room, st.restore_failures),
@@ -427,5 +446,6 @@ fn the_paged_families_keep_the_pool_cache_and_deepseek_refuses_it() {
     assert!(QwenFamily.prefix_cache_in_pool());
     assert!(NemotronOmniFamily.prefix_cache_in_pool());
     assert!(MiniCpmFamily.prefix_cache_in_pool());
+    assert!(NemoChonkFamily.prefix_cache_in_pool());
     assert!(!DeepseekV41Family.prefix_cache_in_pool());
 }

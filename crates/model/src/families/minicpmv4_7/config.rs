@@ -796,13 +796,11 @@ impl DSparkConfig {
             bad.push(format!("architecture `{}` (only Qwen3DSparkModel is built)", self.architecture));
         }
         if self.layer_types.len() != self.layers || self.layer_types.iter().any(|t| t != "full_attention") {
-            bad.push(
-                "layer_types: every draft layer must be full_attention (the block is non-causal over the whole context)".into(),
-            );
+            bad.push("layer_types: every draft layer must be full_attention (the engine sets the window the block sees)".into());
         }
         if self.sliding_window.is_some() || self.use_sliding_window {
             bad.push(format!(
-                "sliding_window {:?} / use_sliding_window {} (the draft attends to the whole context)",
+                "sliding_window {:?} / use_sliding_window {} (the engine sets the window itself)",
                 self.sliding_window, self.use_sliding_window
             ));
         }

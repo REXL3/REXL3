@@ -3,6 +3,7 @@
 use core::ffi::c_void;
 use gb_exl3::loadstats::{self, Stage};
 use std::fmt;
+use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CudaError(pub i32);
@@ -240,12 +241,41 @@ pub fn compute_capability() -> Option<(i32, i32)> {
     None
 }
 
+/// How often [`until_memory`] asks again before it gives up: the waits are 10, 20, 40 ... ms, 2.55 s in all (a refused call takes about 0.15 s more).
+pub const CONTEXT_RETRIES: u32 = 8;
+
+/// `ask`, and again after a short wait (`nap`, doubling from 10 ms) while the answer is `cudaErrorMemoryAllocation`, at most [`CONTEXT_RETRIES`]
+/// times. Any other error is returned at once. Also returns how often it asked again.
+pub fn until_memory(
+    mut ask: impl FnMut() -> Result<(), CudaError>,
+    mut nap: impl FnMut(Duration),
+) -> (Result<(), CudaError>, u32) {
+    let mut again = 0;
+    loop {
+        match ask() {
+            Err(e) if e.is_out_of_memory() && again < CONTEXT_RETRIES => {
+                nap(Duration::from_millis(10 << again));
+                again += 1;
+            }
+            r => return (r, again),
+        }
+    }
+}
+
 /// Create the CUDA context now (the first runtime call otherwise pays for it inside the first allocation).
+///
+/// On a device that shares the host's memory the driver can refuse the context with `cudaErrorMemoryAllocation` when a process that held most of
+/// the memory has just ended and page cache fills most of what it left, although the same call succeeds a moment later (docs/EVAL_RESULTS.md,
+/// "The first call of a process"). So this call, and only this one, asks again: an allocation that is refused later is a real shortage and fails at once.
 pub fn init_context() -> Result<(), CudaError> {
     #[cfg(not(gb_no_cuda))]
-    unsafe {
+    {
         // cudaFree(NULL) does no work beyond initialising the runtime and the primary context
-        CudaError::check(ffi::cudaFree(core::ptr::null_mut()))
+        let (r, again) = until_memory(|| CudaError::check(unsafe { ffi::cudaFree(core::ptr::null_mut()) }), std::thread::sleep);
+        if again > 0 {
+            eprintln!("rexl3 level=warn event=cuda_context_retried retries={again} ok={}", r.is_ok());
+        }
+        r
     }
     #[cfg(gb_no_cuda)]
     Err(CudaError(-1))

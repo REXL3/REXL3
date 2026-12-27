@@ -3,15 +3,19 @@
 //! ([`gather`]), so a draft round runs with no host step between its parts. The host glue (`gb_model::families::nemochonk::mtp::rms_plain` and
 //! `mtp_device::argmax_margin`) is the specification; the tests there hold these kernels to it bit for bit.
 
+use crate::nck_geom::{self, Geom};
 use crate::rt::{CudaError, DevBuf, Stream};
 
-/// Model width.
+/// The model widths a norm is compiled for.
+pub const DIMS: [usize; 2] = [3072, 5632];
+/// Model width (Nano).
 pub const DIM: usize = 3072;
 
 mod ffi {
     use core::ffi::c_void;
     crate::launchers! {
         pub fn gb_nck_mtp_norm(
+            dim: i32,
             mode: i32,
             a: *const c_void,
             a_stride: i64,
@@ -49,8 +53,8 @@ fn need_bytes(held: usize, bytes: usize, what: &str) {
 
 /// The sizes of a [`NormIn::Rows`] of `rows` rows: `a_bytes` of `a`, rows `stride` values apart; `src` is the index's bytes and
 /// the rows of `a` its entries may name.
-fn check_rows(a_bytes: usize, stride: usize, src: Option<(usize, usize)>, rows: usize) {
-    assert!(stride >= DIM, "nck_mtp: a row stride of {stride}");
+fn check_rows_for(dim: usize, a_bytes: usize, stride: usize, src: Option<(usize, usize)>, rows: usize) {
+    assert!(stride >= dim, "nck_mtp: a row stride of {stride}");
     let a_rows = match src {
         Some((src_bytes, a_rows)) => {
             need_bytes(src_bytes, rows * 4, "src");
@@ -59,7 +63,7 @@ fn check_rows(a_bytes: usize, stride: usize, src: Option<(usize, usize)>, rows: 
         }
         None => rows,
     };
-    need_bytes(a_bytes, ((a_rows - 1) * stride + DIM) * 2, "a");
+    need_bytes(a_bytes, ((a_rows - 1) * stride + dim) * 2, "a");
 }
 
 /// What a [`norm`] normalises, row by row (every operand bf16 `[rows][3072]` unless said).
@@ -87,33 +91,52 @@ pub fn norm(
     out_stride: usize,
     rows: usize,
 ) -> Result<(), CudaError> {
+    norm_for(Geom::NANO, st, x, w, eps, out, out_at, out_stride, rows)
+}
+
+/// [`norm`] at the geometry's model width (every operand `[rows][dim]`).
+#[allow(clippy::too_many_arguments)]
+pub fn norm_for(
+    g: Geom,
+    st: &Stream,
+    x: NormIn<'_>,
+    w: &DevBuf,
+    eps: f32,
+    out: &mut DevBuf,
+    out_at: usize,
+    out_stride: usize,
+    rows: usize,
+) -> Result<(), CudaError> {
+    nck_geom::check("nck_mtp::norm", "model width", g.dim, &DIMS)?;
+    let dim = g.dim;
     if rows == 0 {
         return Ok(());
     }
-    need(w, DIM * 4, "w");
-    assert!(out_stride >= DIM, "nck_mtp: an output stride of {out_stride}");
-    need(out, (out_at + (rows - 1) * out_stride + DIM) * 2, "out");
+    need(w, dim * 4, "w");
+    assert!(out_stride >= dim, "nck_mtp: an output stride of {out_stride}");
+    need(out, (out_at + (rows - 1) * out_stride + dim) * 2, "out");
     let null = core::ptr::null_mut();
     let (mode, a, a_stride, src, b, c, aux) = match x {
         NormIn::Rows { a, stride, src } => {
-            check_rows(a.bytes(), stride, src.map(|(s, a_rows)| (s.bytes(), a_rows)), rows);
+            check_rows_for(dim, a.bytes(), stride, src.map(|(s, a_rows)| (s.bytes(), a_rows)), rows);
             (0, a.ptr(), stride, src.map_or(core::ptr::null(), |(s, _)| s.ptr() as *const i32), null, null, null)
         }
         NormIn::Sum { a, b, rounded } => {
             for (buf, what) in [(a, "a"), (b, "b"), (&*rounded, "rounded")] {
-                need(buf, rows * DIM * 2, what);
+                need(buf, rows * dim * 2, what);
             }
-            (1, a.ptr(), DIM, core::ptr::null(), b.ptr(), null, rounded.ptr())
+            (1, a.ptr(), dim, core::ptr::null(), b.ptr(), null, rounded.ptr())
         }
         NormIn::SumThenAdd { a, b, c } => {
             for (buf, what) in [(a, "a"), (b, "b"), (c, "c")] {
-                need(buf, rows * DIM * 2, what);
+                need(buf, rows * dim * 2, what);
             }
-            (2, a.ptr(), DIM, core::ptr::null(), b.ptr(), c.ptr(), null)
+            (2, a.ptr(), dim, core::ptr::null(), b.ptr(), c.ptr(), null)
         }
     };
     CudaError::check(unsafe {
         ffi::gb_nck_mtp_norm(
+            dim as i32,
             mode,
             a,
             a_stride as i64,
@@ -186,6 +209,10 @@ pub fn gather(st: &Stream, src: &DevBuf, idx: &DevBuf, width: usize, dst: &mut D
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn check_rows(a_bytes: usize, stride: usize, src: Option<(usize, usize)>, rows: usize) {
+        check_rows_for(DIM, a_bytes, stride, src, rows)
+    }
 
     fn refused(a_bytes: usize, stride: usize, src: Option<(usize, usize)>, rows: usize) -> bool {
         std::panic::catch_unwind(|| check_rows(a_bytes, stride, src, rows)).is_err()

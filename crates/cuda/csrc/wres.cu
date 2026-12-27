@@ -1,5 +1,5 @@
 // gb-nvcc: --fmad=false
-// Wide residual (NemoChonk): three bf16 streams of width 3072 a token; a sublayer reads a learned mix of them through an
+// Wide residual (NemoChonk): three bf16 streams a token, of width D = 3072 (Nano) or 5632 (Flash); a sublayer reads a learned mix of them through an
 // RMS norm and writes its update back with a learned gain and a learned decay per stream. Also the dynamic FP8 activation
 // rounding the model applies to the input of some linears.
 //
@@ -10,10 +10,10 @@
 // Per token (everything is row-local; one arithmetic for decode, verify window and prefill):
 //   write   u = update (+ extra, added in fp32);  x[s] = bf16(fma(u, wf[s], x[s] * rf[s]))
 //   read    m = bf16(fma(f[2], x[2], fma(f[1], x[1], fma(f[0], x[0], 0))))
-//           var = sum(m^2) / 3072;  r = 1 / sqrt(var + eps);  y = bf16((m * r) * w)
+//           var = sum(m^2) / D;  r = 1 / sqrt(var + eps);  y = bf16((m * r) * w)
 //           sum(m^2): a thread owns 8 consecutive values, t = ((((((m0^2 + m1^2) + m2^2) + ...) + m7^2);
 //                     a warp's 32 threads reduce by the butterfly p[l] = p[l] + p[l ^ b] for b = 16, 8, 4, 2, 1;
-//                     the 12 warp sums are added in warp order, ((w0 + w1) + w2) + ... + w11.
+//                     the D / 256 warp sums (12 or 22) are added in warp order, ((w0 + w1) + w2) + ....
 //   fp8     (optional, after a read; also alone) per 32 consecutive values: amax = max |y|;
 //           byte = the biased exponent of fl32(amax * fl32(1/448)), plus one when its mantissa is not zero (a subnormal
 //           product: plus one only past half the smallest normal), at most 254; byte 0 writes zeros;
@@ -25,19 +25,19 @@
 // The arithmetic was agreed with the quantizer's host teacher from a reading of the model vendor's Apache-2.0 reference
 // server (a specification only; no code is taken from it). See THIRD_PARTY_NOTICES.md.
 //
-// streams bf16 [rows][3][3072]; update, extra, y bf16 [rows][3072]; w f32 [3072].
+// streams bf16 [rows][3][D]; update, extra, y bf16 [rows][D]; w f32 [D].
 
 #include "common.cuh"
 #include <cuda_bf16.h>
 
 namespace {
 
-constexpr int D = 3072;   // stream width
 constexpr int NSTR = 3;   // streams
-constexpr int NT = 384;   // threads a block: 12 warps, 8 values a thread
-constexpr int NW = NT / 32;
 constexpr int MAX_READS = 2;
-static_assert(NT * 8 == D, "a thread owns 8 values; 4 neighbouring lanes own one 32-value fp8 block");
+// threads a block for streams D wide: a thread owns 8 values (12 warps at 3072, 22 at 5632), 4 neighbouring lanes one
+// 32-value fp8 block
+template <int D>
+constexpr int THREADS = D / 8;
 
 struct Write {
     const __nv_bfloat16* update;  // nullptr: no write
@@ -106,7 +106,10 @@ __device__ __forceinline__ void act_quant8(float (&y)[8]) {
 }
 
 // One block a row: an optional write, then up to two reads of the (written) streams.
-__global__ void __launch_bounds__(NT) wres_step_kernel(__nv_bfloat16* __restrict__ streams, Write wr, Reads rd) {
+template <int D>
+__global__ void __launch_bounds__(THREADS<D>) wres_step_kernel(__nv_bfloat16* __restrict__ streams, Write wr, Reads rd) {
+    constexpr int NW = THREADS<D> / 32;
+    static_assert(D % 256 == 0 && THREADS<D> <= 1024, "whole warps of 256 values in one block");
     __shared__ float wsum[MAX_READS][NW];
     const size_t row = blockIdx.x;
     const int at = threadIdx.x * 8, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -176,7 +179,8 @@ __global__ void __launch_bounds__(NT) wres_step_kernel(__nv_bfloat16* __restrict
 }
 
 // The embedding row copied into the three streams.
-__global__ void __launch_bounds__(NT) wres_fill_kernel(const __nv_bfloat16* __restrict__ x, __nv_bfloat16* __restrict__ streams) {
+template <int D>
+__global__ void __launch_bounds__(THREADS<D>) wres_fill_kernel(const __nv_bfloat16* __restrict__ x, __nv_bfloat16* __restrict__ streams) {
     const size_t row = blockIdx.x;
     const int at = threadIdx.x * 8;
     const uint4 v = *reinterpret_cast<const uint4*>(x + row * D + at);
@@ -197,9 +201,9 @@ __global__ void __launch_bounds__(128) act_quant_kernel(__nv_bfloat16* __restric
 
 }  // namespace
 
-// `update` null: no write. `extra` null: one update. n_reads 0..2; read k writes y_k with factors f_k (3 floats), weight
-// w_k (f32 [3072]), eps_k, and the fp8 activation rounding when fp8_k != 0.
-GB_EXPORT int gb_wres_step(void* streams, const void* update, const void* extra, const float* wf, const float* rf,
+// `dim` is the stream width, 3072 or 5632. `update` null: no write. `extra` null: one update. n_reads 0..2; read k writes y_k with factors f_k (3 floats), weight
+// w_k (f32 [dim]), eps_k, and the fp8 activation rounding when fp8_k != 0.
+GB_EXPORT int gb_wres_step(int dim, void* streams, const void* update, const void* extra, const float* wf, const float* rf,
                            int n_reads, void* y0, const float* w0, const float* f0, float eps0, int fp8_0, void* y1,
                            const float* w1, const float* f1, float eps1, int fp8_1, int rows, void* stream) {
     if (rows <= 0) return 0;
@@ -223,13 +227,22 @@ GB_EXPORT int gb_wres_step(void* streams, const void* update, const void* extra,
         rd.r[1].y = (__nv_bfloat16*)y1; rd.r[1].w = w1; rd.r[1].eps = eps1; rd.r[1].fp8 = fp8_1;
         for (int s = 0; s < NSTR; ++s) rd.r[1].f[s] = f1[s];
     }
-    wres_step_kernel<<<rows, NT, 0, gb_stream(stream)>>>((__nv_bfloat16*)streams, wr, rd);
+    switch (dim) {
+        case 3072: wres_step_kernel<3072><<<rows, THREADS<3072>, 0, gb_stream(stream)>>>((__nv_bfloat16*)streams, wr, rd); break;
+        case 5632: wres_step_kernel<5632><<<rows, THREADS<5632>, 0, gb_stream(stream)>>>((__nv_bfloat16*)streams, wr, rd); break;
+        default: return (int)cudaErrorInvalidValue;
+    }
     return GB_CHECK_LAUNCH();
 }
 
-GB_EXPORT int gb_wres_fill(const void* x, void* streams, int rows, void* stream) {
+GB_EXPORT int gb_wres_fill(int dim, const void* x, void* streams, int rows, void* stream) {
     if (rows <= 0) return 0;
-    wres_fill_kernel<<<rows, NT, 0, gb_stream(stream)>>>((const __nv_bfloat16*)x, (__nv_bfloat16*)streams);
+    const __nv_bfloat16* in = (const __nv_bfloat16*)x;
+    switch (dim) {
+        case 3072: wres_fill_kernel<3072><<<rows, THREADS<3072>, 0, gb_stream(stream)>>>(in, (__nv_bfloat16*)streams); break;
+        case 5632: wres_fill_kernel<5632><<<rows, THREADS<5632>, 0, gb_stream(stream)>>>(in, (__nv_bfloat16*)streams); break;
+        default: return (int)cudaErrorInvalidValue;
+    }
     return GB_CHECK_LAUNCH();
 }
 

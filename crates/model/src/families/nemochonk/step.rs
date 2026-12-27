@@ -19,22 +19,19 @@
 //! the eager calls in the same order (`commit`, `DeviceMtp::round`, `verify`), bit for bit.
 
 use super::forward::{shape, Forward, R};
-use super::graph::{n_max_bucket, run_split, DecodeGraphs};
+use super::graph::{n_max_bucket, DecodeGraphs, GraphCalls};
 use super::memory::STEP_GRAPH_CAP;
 use super::mtp::{MtpCursor, MAX_DEPTH};
 use super::mtp_device::{DeviceJob, DeviceMtp, RoundShape};
-use crate::graph_cache::GraphLru;
 use gb_cuda::gdn::Batch;
-use gb_cuda::graph::Graph;
 use gb_cuda::nck_dsa;
 use gb_cuda::nck_mtp;
 use gb_cuda::rt::{DevBuf, HostStage, Stream};
 #[cfg(test)]
 use gb_engine::Proposal;
-use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct StepKey {
+pub(super) struct StepKey {
     streams: usize,
     depth: usize,
     catch_up: usize,
@@ -48,27 +45,13 @@ struct StepKey {
 
 /// The step graphs of one forward and one drafter.
 pub struct StepGraphs {
-    graphs: GraphLru<StepKey, Graph>,
+    pub(super) calls: GraphCalls<StepKey>,
     stage: HostStage,
-    pub captures: usize,
-    pub replays: usize,
-    pub capture_time: Duration,
 }
 
 impl StepGraphs {
     pub fn new() -> R<Self> {
-        Ok(Self {
-            graphs: GraphLru::new(STEP_GRAPH_CAP),
-            stage: HostStage::new(),
-            captures: 0,
-            replays: 0,
-            capture_time: Duration::ZERO,
-        })
-    }
-
-    /// Graphs dropped to stay at the cap.
-    pub fn evictions(&self) -> u64 {
-        self.graphs.counters().evictions
+        Ok(Self { calls: GraphCalls::new(STEP_GRAPH_CAP), stage: HostStage::new() })
     }
 }
 
@@ -83,7 +66,7 @@ pub struct StepJob<'a> {
 impl<'w> Forward<'w> {
     /// Embeds the token rows `ids` (i32 on the device) into the call's input: the embedding rows, gathered on the device.
     pub(super) fn embed_device(&mut self, st: &Stream, ids: &DevBuf, rows: usize) -> R<()> {
-        let dim = super::config::DIM;
+        let dim = self.share.geom.dim;
         nck_mtp::gather(st, &self.w.embed, ids, dim, &mut self.work.x, rows)?;
         Ok(())
     }
@@ -167,12 +150,12 @@ impl<'w> Forward<'w> {
                 self.embed_device(st, mtp.window_ids(), rows)?;
                 self.trunk(st, rows, &batch, dsa_rows)
             };
-            run_split(&mut sg.graphs, &mut sg.captures, &mut sg.replays, &mut sg.capture_time, st, key, launches)
+            sg.calls.run(st, key, launches)
         };
         self.spec.as_mut().expect("checked above").set_running(false);
         if let Err(f) = done {
             if !f.launched {
-                // the capture was refused: neither the commit nor the next window ran
+                // neither the commit nor the next window ran
                 self.reopen_window(&lens, &slots, keep);
             }
             return Err(self.graph_failed(f));
@@ -217,6 +200,8 @@ impl<'w> Forward<'w> {
         let rows = jobs.len() * (depth + 1);
         let ids_host: Vec<u32> = vec![0; rows];
         let (row_slot, row_pos) = self.check_call(&ids_host, lens, slots)?;
+        // the window's rows run past every row the round's drafts write
+        self.reserve_rows(st, lens, slots)?;
         g.stage.sync(st)?;
         sg.stage.sync(st)?;
         g.write(st, lens, slots, &row_slot, &row_pos)?;
@@ -261,14 +246,14 @@ mod tests {
     /// `commit`, `DeviceMtp::round`, `verify`.
     fn run(graphed: bool, prompts: &[&[u32]], steps: usize, keep_seed: u64) -> (Lane, Vec<u8>, Vec<u8>, (usize, usize)) {
         let (lane, kv, ik, sg) = run_with(graphed, prompts, steps, keep_seed, &Twist::default());
-        (lane, kv, ik, (sg.captures, sg.replays))
+        (lane, kv, ik, (sg.calls.captures, sg.calls.replays))
     }
 
     /// What a graphed [`run_with`] does besides stepping.
     #[derive(Default)]
     struct Twist {
-        /// The first step's capture is refused once, and the step made again.
-        refuse_first: bool,
+        /// The first step meets this fault; one that ran nothing is made again.
+        first: Option<Fault>,
         /// Every step gets row arrays of its own (the old ones stay allocated).
         new_arrays: bool,
         /// The step graphs held at once.
@@ -291,7 +276,7 @@ mod tests {
         let mut old = vec![];
         let mut sg = StepGraphs::new().unwrap();
         if let Some(cap) = twist.cap {
-            sg.graphs = GraphLru::new(cap);
+            sg.calls = GraphCalls::new(cap);
         }
         let slots = [1usize, 0];
         let n = prompts.len();
@@ -349,13 +334,14 @@ mod tests {
                     if twist.new_arrays {
                         old.push(std::mem::replace(&mut g, DecodeGraphs::new(&f).unwrap()));
                     }
-                    if twist.refuse_first && step == 1 {
-                        let before = f.pos.clone();
-                        fault::set(Fault::Capture);
-                        let e = f.spec_step(&mut g, &mut sg, &mut m, &mut lane.cursors, &st, &keep, &jobs).unwrap_err();
-                        assert!(e.to_string().contains("refused by the test"), "{e}");
-                        assert_eq!(f.pos, before, "a refused step moved a position");
-                        assert!(f.spec.as_ref().unwrap().awaiting(), "the window no longer awaits its commit");
+                    if let (Some(first), 1) = (twist.first, step) {
+                        fault::set(first);
+                        if first == Fault::Argument {
+                            let before = f.pos.clone();
+                            f.spec_step(&mut g, &mut sg, &mut m, &mut lane.cursors, &st, &keep, &jobs).unwrap_err();
+                            assert_eq!(f.pos, before, "a refused step moved a position");
+                            assert!(f.spec.as_ref().unwrap().awaiting(), "the window no longer awaits its commit");
+                        }
                     }
                     let shape = f.spec_step(&mut g, &mut sg, &mut m, &mut lane.cursors, &st, &keep, &jobs).unwrap();
                     st.sync().unwrap();
@@ -402,44 +388,59 @@ mod tests {
         assert!(e.logits == g.logits, "{what}: logits");
         same_proposals(what, &e.proposals, &g.proposals);
         assert!(ekv == gkv && eik == gik, "{what}: the drafter's cache differs");
-        assert_eq!(sg.captures + sg.replays, steps, "{what}");
+        assert_eq!(sg.calls.captures + sg.calls.replays + sg.calls.direct, steps, "{what}");
         sg
     }
 
-    /// A step whose graph capture is refused ran nothing: the window still awaits its commit at the positions before the step,
-    /// and the same step made again gives the eager calls' bits.
+    /// A step that ran nothing leaves the window awaiting its commit at the positions before the step, and the same step made
+    /// again gives the eager calls' bits.
     #[test]
     fn a_refused_step_leaves_the_window_open_and_can_be_made_again() {
         if !gb_cuda::rt::device_available() {
-            eprintln!("SKIP: no CUDA device");
+            eprintln!("no CUDA device: skipping");
             return;
         }
-        twisted_equals_eager("refused once", 6, &Twist { refuse_first: true, ..Twist::default() });
+        let sg = twisted_equals_eager("refused once", 6, &Twist { first: Some(Fault::Argument), ..Twist::default() });
+        assert!(sg.calls.refused.is_empty() && sg.calls.direct == 0);
+    }
+
+    /// A step whose capture the runtime refuses runs its commit, its drafts and its window without a graph, and so does every
+    /// later step of its key, with the eager calls' bits; steps of other keys keep their graphs.
+    #[test]
+    fn a_step_whose_capture_is_refused_runs_without_a_graph() {
+        if !gb_cuda::rt::device_available() {
+            eprintln!("no CUDA device: skipping");
+            return;
+        }
+        let sg =
+            twisted_equals_eager("no graph for the first step", 14, &Twist { first: Some(Fault::Capture), ..Twist::default() });
+        assert_eq!(sg.calls.refused.len(), 1);
+        assert!(sg.calls.direct > 1 && sg.calls.captures > 0, "{} direct, {} captured", sg.calls.direct, sg.calls.captures);
     }
 
     /// A step graph replays only over the row arrays it was captured with: steps over new arrays capture their own graphs.
     #[test]
     fn a_step_graph_belongs_to_its_row_arrays() {
         if !gb_cuda::rt::device_available() {
-            eprintln!("SKIP: no CUDA device");
+            eprintln!("no CUDA device: skipping");
             return;
         }
         let sg = twisted_equals_eager("new arrays every step", 14, &Twist { new_arrays: true, ..Twist::default() });
-        assert_eq!((sg.captures, sg.replays), (14, 0));
+        assert_eq!((sg.calls.captures, sg.calls.replays), (14, 0));
     }
 
     /// The step graphs stay at their cap, and a step whose graph was dropped is captured again with the same bits.
     #[test]
     fn capped_step_graphs_equal_the_eager_calls() {
         if !gb_cuda::rt::device_available() {
-            eprintln!("SKIP: no CUDA device");
+            eprintln!("no CUDA device: skipping");
             return;
         }
-        assert_eq!(StepGraphs::new().unwrap().graphs.capacity(), STEP_GRAPH_CAP);
+        assert_eq!(StepGraphs::new().unwrap().calls.graphs.capacity(), STEP_GRAPH_CAP);
         let sg = twisted_equals_eager("two graphs", 14, &Twist { cap: Some(2), ..Twist::default() });
-        assert_eq!(sg.graphs.len(), 2);
-        assert!(sg.evictions() > 0);
-        assert_eq!(sg.evictions() as usize + 2, sg.captures);
+        assert_eq!(sg.calls.graphs.len(), 2);
+        assert!(sg.calls.evictions() > 0);
+        assert_eq!(sg.calls.evictions() as usize + 2, sg.calls.captures);
     }
 
     /// A step whose launch failed may have run in part: the forward refuses every later call, so no position without its state
@@ -447,7 +448,7 @@ mod tests {
     #[test]
     fn a_failed_step_launch_stops_the_forward() {
         if !gb_cuda::rt::device_available() {
-            eprintln!("SKIP: no CUDA device");
+            eprintln!("no CUDA device: skipping");
             return;
         }
         let (cfg, w, mw) = setup();
@@ -475,7 +476,7 @@ mod tests {
         stopped("spec_step", f.spec_step(&mut g, &mut sg, &mut m, &mut cursors, &st, &[1], &job(&[1, 2, 3])).map(|_| ()));
         stopped("reset_slot", f.reset_slot(&st, 0));
         stopped("enable_verify", f.enable_verify(8));
-        let mut store = super::super::prefix::SnapshotStore::new(&f, 1, 1, false).unwrap();
+        let mut store = super::super::prefix::SnapshotStore::new(&f, 1, 1, None).unwrap();
         stopped("snapshot", f.snapshot(&st, 0, &mut store).map(|_| ()));
         st.sync().unwrap();
     }
@@ -492,7 +493,7 @@ mod tests {
         drop(run_with(true, &[&pa, &pb], 4, 1, &Twist { new_arrays: true, ..Twist::default() }));
         let before = gb_cuda::rt::mem_info().unwrap().0 as i64;
         let (_, _, _, sg) = run_with(true, &[&pa, &pb], steps, 1, &Twist { new_arrays: true, ..Twist::default() });
-        assert_eq!(sg.graphs.len(), steps);
+        assert_eq!(sg.calls.graphs.len(), steps);
         let held = before - gb_cuda::rt::mem_info().unwrap().0 as i64;
         eprintln!("step graphs: {steps} hold {held} B, {} B a graph", held / steps as i64);
     }
@@ -503,7 +504,7 @@ mod tests {
     #[test]
     fn a_graphed_step_equals_the_eager_calls() {
         if !gb_cuda::rt::device_available() {
-            eprintln!("SKIP: no CUDA device");
+            eprintln!("no CUDA device: skipping");
             return;
         }
         let mut r = Rng(0x7374_6570);
@@ -522,5 +523,15 @@ mod tests {
             assert!(replays > 0, "seed {seed:#x}: no replay");
             eprintln!("graphed step, seed {seed:#x}: {steps} steps equal ({captures} captures, {replays} replays)");
         }
+    }
+
+    use crate::families::nemochonk::forward::tests::also_on_flash;
+    also_on_flash! {
+        a_graphed_step_equals_the_eager_calls,
+    }
+
+    use crate::families::nemochonk::forward::tests::also_on_bf16_rows;
+    also_on_bf16_rows! {
+        a_graphed_step_equals_the_eager_calls,
     }
 }

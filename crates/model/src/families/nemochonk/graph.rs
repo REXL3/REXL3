@@ -27,8 +27,10 @@
 //! for as long as it lives, so the cache keeps [`DECODE_GRAPH_CAP`] graphs and drops the least recently used one, once the
 //! stream is done, when a new key arrives. `memory::graph_cache_lines` prices the caches full.
 //!
-//! **A failure.** A capture that is refused ran nothing: the call can be made again. A launch that failed may have run part of
-//! its kernels, so the forward then refuses every later call ([`Forward::graph_failed`]).
+//! **A failure.** A capture the runtime refuses ran nothing and says nothing against the call (device memory may have run out for
+//! the graph), so the call's kernels are queued without a graph, then and at every later call of its shape ([`GraphCalls::run`]).
+//! A launch that failed may have run part of its kernels, so the forward then refuses every later call
+//! ([`Forward::graph_failed`]).
 //!
 //! **The contract** (tests below): every call's logits, the rows after it and the recurrent state are the eager path's,
 //! bit for bit, across the 2,048 boundary, page boundaries and bucket changes, for decode rows, verify windows, commits of
@@ -41,6 +43,9 @@ use gb_cuda::gdn::Batch;
 use gb_cuda::graph::{is_sticky, CaptureError, Graph};
 use gb_cuda::nck_dsa::{self, Rows};
 use gb_cuda::rt::{CudaError, DevBuf, HostStage, Stream};
+use std::collections::HashSet;
+use std::fmt::Debug;
+use std::hash::Hash;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -59,7 +64,7 @@ enum Kind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct Key {
+pub(super) struct Key {
     kind: Kind,
     rows: usize,
     n_seq: usize,
@@ -91,11 +96,7 @@ pub struct DecodeGraphs {
     pub(super) rows: Rows,
     /// The rows and sequences the arrays hold now.
     pub(super) shape: (usize, usize),
-    graphs: GraphLru<Key, Graph>,
-    /// Graphs captured, replays of a graph already held, and the time spent capturing.
-    pub captures: usize,
-    pub replays: usize,
-    pub capture_time: Duration,
+    pub(super) calls: GraphCalls<Key>,
 }
 
 impl DecodeGraphs {
@@ -110,25 +111,8 @@ impl DecodeGraphs {
             slot: DevBuf::zeroed(max * 4)?,
             rows: Rows::from_host(&vec![0; max], &vec![0; max])?,
             shape: (0, 0),
-            graphs: GraphLru::new(DECODE_GRAPH_CAP),
-            captures: 0,
-            replays: 0,
-            capture_time: Duration::ZERO,
+            calls: GraphCalls::new(DECODE_GRAPH_CAP),
         })
-    }
-
-    /// Graphs held.
-    pub fn len(&self) -> usize {
-        self.graphs.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.graphs.is_empty()
-    }
-
-    /// Graphs dropped to stay at the cap.
-    pub fn evictions(&self) -> u64 {
-        self.graphs.counters().evictions
     }
 
     /// Writes the call's row arrays in the stream's order.
@@ -186,9 +170,7 @@ impl<'w> Forward<'w> {
         self.stage_keep(st, keep)?;
         let key = Key { kind: Kind::Commit, rows, n_seq, n_max: 0, spec };
         let batch = Batch { seq_start: &g.seq_start, slot: &g.slot, n_seq, rows, n_slots: self.slots };
-        let launches = || self.commit_kernels(st, &batch);
-        run_split(&mut g.graphs, &mut g.captures, &mut g.replays, &mut g.capture_time, st, key, launches)
-            .map_err(|f| self.graph_failed(f))?;
+        g.calls.run(st, key, || self.commit_kernels(st, &batch)).map_err(|f| self.graph_failed(f))?;
         self.close_window(&slots, keep);
         Ok(())
     }
@@ -221,6 +203,7 @@ impl<'w> Forward<'w> {
     ) -> R<()> {
         self.check_graphs(g)?;
         let (row_slot, row_pos) = self.check_call(ids, lens, slots)?;
+        self.reserve_rows(st, lens, slots)?;
         // a step boundary: the last call's kernels and copies are done before their host copies are reused (a decode loop
         // reads its logits here anyway)
         g.stage.sync(st)?;
@@ -240,11 +223,7 @@ impl<'w> Forward<'w> {
         }
         let batch = Batch { seq_start: &g.seq_start, slot: &g.slot, n_seq, rows, n_slots: self.slots };
         let dsa_rows = if self.dsa.is_some() { Some(&g.rows) } else { None };
-        let done = {
-            let launches = || self.trunk(st, rows, &batch, dsa_rows);
-            run_split(&mut g.graphs, &mut g.captures, &mut g.replays, &mut g.capture_time, st, key, launches)
-        }
-        .map_err(|f| self.graph_failed(f));
+        let done = g.calls.run(st, key, || self.trunk(st, rows, &batch, dsa_rows)).map_err(|f| self.graph_failed(f));
         if verify {
             let sp = self.spec.as_mut().expect("checked by verify_graphed");
             sp.set_running(false);
@@ -259,7 +238,7 @@ impl<'w> Forward<'w> {
     }
 }
 
-/// Why [`run_split`] did not run a call: with `launched` its graph was launched and the launch failed, so part of the kernels may
+/// Why [`GraphCalls::run`] did not run a call: with `launched` its kernels were being queued when one failed, so part of them may
 /// have run; without it nothing ran.
 #[derive(Debug)]
 pub(super) struct GraphFailure {
@@ -267,63 +246,118 @@ pub(super) struct GraphFailure {
     pub(super) launched: bool,
 }
 
-/// Replays the graph of `key`, capturing it first (`launches` queues the call's kernels) when it is not held. A full cache
-/// waits for `st`, which runs every graph it holds, before it drops one. Takes the graphs and the counters alone, so the
-/// capture's closure may borrow the row arrays.
-pub(super) fn run_split<K: std::hash::Hash + Eq + Clone + std::fmt::Debug>(
-    graphs: &mut GraphLru<K, Graph>,
-    captures: &mut usize,
-    replays: &mut usize,
-    capture_time: &mut Duration,
-    st: &Stream,
-    key: K,
-    launches: impl FnOnce() -> R<()>,
-) -> Result<(), GraphFailure> {
-    let nothing_ran = |error: ForwardError| GraphFailure { error, launched: false };
-    if graphs.get(&key).is_some() {
-        *replays += 1;
-    } else {
-        let t = Instant::now();
-        let g = capture(st, &key, launches).map_err(nothing_ran)?;
-        *capture_time += t.elapsed();
-        graphs.make_room(|| st.sync()).map_err(|e| nothing_ran(e.into()))?;
-        graphs.insert(key.clone(), g);
-        *captures += 1;
-    }
-    let done = graphs.peek(&key).expect("held or captured just now").launch(st);
-    #[cfg(test)]
-    let done = if fault::take(fault::Fault::Launch) { Err(CudaError(1)) } else { done };
-    done.map_err(|e| GraphFailure { error: e.into(), launched: true })
+/// The graphs of one kind of call, each under the key that closes its host values, and what was done with them: [`DecodeGraphs`]
+/// and `super::step::StepGraphs` hold one each. Apart from the row arrays, so the captured closure may borrow those.
+pub(super) struct GraphCalls<K> {
+    pub(super) graphs: GraphLru<K, Graph>,
+    /// The keys whose capture the runtime refused: their calls run without a graph for the life of this cache.
+    pub(super) refused: HashSet<K>,
+    /// Graphs captured, replays of a graph already held, calls run without a graph, and the time spent capturing.
+    pub(super) captures: usize,
+    pub(super) replays: usize,
+    pub(super) direct: usize,
+    pub(super) capture_time: Duration,
 }
 
-fn capture<K: std::fmt::Debug>(st: &Stream, key: &K, launches: impl FnOnce() -> R<()>) -> R<Graph> {
-    #[cfg(test)]
-    if fault::take(fault::Fault::Capture) {
-        return shape(format!("{key:?}: a capture refused by the test"));
+impl<K: Hash + Eq + Clone + Debug> GraphCalls<K> {
+    pub(super) fn new(cap: usize) -> Self {
+        Self {
+            graphs: GraphLru::new(cap),
+            refused: HashSet::new(),
+            captures: 0,
+            replays: 0,
+            direct: 0,
+            capture_time: Duration::ZERO,
+        }
     }
-    Graph::capture(st, launches).map_err(|e| capture_error(key, e))
+
+    /// Graphs dropped to stay at the cap.
+    pub(super) fn evictions(&self) -> u64 {
+        self.graphs.counters().evictions
+    }
+
+    /// Queues the call of `key` on `st`: a replay of its graph, captured first (`launches` queues the call's kernels) when it is
+    /// not held. A full cache waits for `st`, which runs every graph it holds, before it drops one. When the runtime refuses the
+    /// capture, `launches` queues the kernels themselves, this time and at every later call of the key: it then runs a second
+    /// time, so it must change nothing on the host that its second run would see.
+    pub(super) fn run(&mut self, st: &Stream, key: K, mut launches: impl FnMut() -> R<()>) -> Result<(), GraphFailure> {
+        let nothing_ran = |error: ForwardError| GraphFailure { error, launched: false };
+        if self.graphs.get(&key).is_some() {
+            self.replays += 1;
+        } else if !self.refused.contains(&key) {
+            let t = Instant::now();
+            let captured = capture(st, &mut launches);
+            self.capture_time += t.elapsed();
+            match captured {
+                Ok(g) => {
+                    self.graphs.make_room(|| st.sync()).map_err(|e| nothing_ran(e.into()))?;
+                    self.graphs.insert(key.clone(), g);
+                    self.captures += 1;
+                }
+                Err(e) => {
+                    let why = runs_without(&key, e).map_err(nothing_ran)?;
+                    eprintln!(
+                        "rexl3 level=warn event=graph_capture_failed family=nemochonk {why} (calls of this shape run without a \
+                         graph): {key:?}"
+                    );
+                    self.refused.insert(key.clone());
+                }
+            }
+        }
+        let graph = self.graphs.peek(&key);
+        self.direct += usize::from(graph.is_none());
+        let done = match graph {
+            Some(g) => g.launch(st).map_err(ForwardError::from),
+            None => launches(),
+        };
+        #[cfg(test)]
+        let done = if fault::take(fault::Fault::Launch) { Err(fault::launch(graph.is_some())) } else { done };
+        done.map_err(|error| GraphFailure { error, launched: true })
+    }
 }
 
-/// The error of a capture that gave no graph. Nothing ran, so a CUDA code is fatal only when it is a sticky device fault: the
-/// call that spoiled the capture returns its code through the closure as often as through the runtime's refusal.
-fn capture_error<K: std::fmt::Debug>(key: &K, e: CaptureError<ForwardError>) -> ForwardError {
+fn capture(st: &Stream, launches: impl FnOnce() -> R<()>) -> Result<Graph, CaptureError<ForwardError>> {
+    let captured = Graph::capture(st, launches);
+    #[cfg(test)]
+    {
+        if fault::take(fault::Fault::Capture) {
+            // as when the recorded kernels find no memory for their graph
+            return Err(CaptureError::Refused(CudaError(2)));
+        }
+        if fault::take(fault::Fault::Argument) {
+            return Err(CaptureError::Closure(CudaError(1).into()));
+        }
+    }
+    captured
+}
+
+/// What a capture that gave no graph says of its call, of which nothing ran: `Ok` with the reason when the runtime refused to
+/// record it, so the kernels can be queued without a graph; `Err` when they can not: a sticky device fault, or an error of the
+/// call itself, which would stop it half way (a launcher returns `INVALID` or a bad launch configuration for arguments it does
+/// not take).
+fn runs_without<K: Debug>(key: &K, e: CaptureError<ForwardError>) -> Result<String, ForwardError> {
     match e {
-        CaptureError::Refused(c) | CaptureError::Closure(ForwardError::Cuda(c)) if is_sticky(c.0) => ForwardError::Cuda(c),
-        CaptureError::Closure(e @ ForwardError::Cuda(_)) => ForwardError::Shape(format!("{key:?}: the capture failed: {e}")),
-        CaptureError::Closure(e) => e,
-        e @ CaptureError::Refused(_) => ForwardError::Shape(format!("{key:?}: {e}")),
+        CaptureError::Refused(c) | CaptureError::Closure(ForwardError::Cuda(c)) if is_sticky(c.0) => Err(ForwardError::Cuda(c)),
+        CaptureError::Closure(e @ ForwardError::Cuda(CudaError(1 | 9))) => shape(format!("{key:?}: {e}")),
+        CaptureError::Closure(e @ ForwardError::Shape(_)) => Err(e),
+        e => Ok(e.to_string()),
     }
 }
 
-/// Failures the tests put into the next graphed call of their thread.
+/// Failures the tests put into the graphed calls of their thread.
 #[cfg(test)]
 pub(super) mod fault {
+    use super::{CudaError, ForwardError};
     use std::cell::Cell;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Fault {
-        /// The next capture is refused.
+        /// The runtime refuses the next capture, after its kernels were recorded.
         Capture,
+        /// The runtime refuses every capture from now on.
+        EveryCapture,
+        /// A launcher refuses an argument of the next capture's call.
+        Argument,
         /// The next launch reports an error after its kernels were queued.
         Launch,
     }
@@ -334,8 +368,24 @@ pub(super) mod fault {
         NEXT.with(|n| n.set(Some(f)));
     }
 
+    pub fn clear() {
+        NEXT.with(|n| n.set(None));
+    }
+
     pub(super) fn take(f: Fault) -> bool {
-        NEXT.with(|n| n.get() == Some(f) && n.replace(None).is_some())
+        NEXT.with(|n| match n.get() {
+            Some(Fault::EveryCapture) => f == Fault::Capture,
+            next => next == Some(f) && n.replace(None).is_some(),
+        })
+    }
+
+    /// The error of a failed launch: a graph's is the runtime's; a call's own kernels may stop at any of the forward's errors.
+    pub(super) fn launch(graph: bool) -> ForwardError {
+        if graph {
+            CudaError(1).into()
+        } else {
+            ForwardError::Shape("a launch refused by the test".into())
+        }
     }
 }
 
@@ -397,13 +447,13 @@ mod tests {
         }
         assert_eq!(graphed.position(0), prompt_len + steps);
         assert!(gdp_state(&graphed, &st) == gdp_state(&eager, &st), "the recurrent state differs (window {window})");
-        assert_eq!((g.captures, g.replays), (want_captures, steps - want_captures), "window {window}");
+        assert_eq!((g.calls.captures, g.calls.replays), (want_captures, steps - want_captures), "window {window}");
     }
 
     #[test]
     fn graphed_decode_equals_eager_decode_across_buckets_and_pages() {
         if !gb_cuda::rt::device_available() {
-            eprintln!("SKIP: no CUDA device");
+            eprintln!("no CUDA device: skipping");
             return;
         }
         // 2,040 .. 2,580: buckets 2,048 and 4,096; pages 2,048, 2,304, 2,560 crossed by replays
@@ -417,25 +467,25 @@ mod tests {
     #[test]
     fn graphed_windows_and_commits_equal_eager() {
         if !gb_cuda::rt::device_available() {
-            eprintln!("SKIP: no CUDA device");
+            eprintln!("no CUDA device: skipping");
             return;
         }
         let g = windows_case(DECODE_GRAPH_CAP);
-        assert!(g.replays > 0, "no graph was replayed");
-        assert_eq!(g.evictions(), 0);
+        assert!(g.calls.replays > 0, "no graph was replayed");
+        assert_eq!(g.calls.evictions(), 0);
     }
 
     /// The same rounds with two graphs held at once: the cap holds, and a graph dropped and captured again gives the same bits.
     #[test]
     fn capped_graphs_equal_eager() {
         if !gb_cuda::rt::device_available() {
-            eprintln!("SKIP: no CUDA device");
+            eprintln!("no CUDA device: skipping");
             return;
         }
         let g = windows_case(2);
-        assert_eq!(g.len(), 2);
-        assert!(g.evictions() > 0);
-        assert_eq!(g.evictions() as usize + 2, g.captures);
+        assert_eq!(g.calls.graphs.len(), 2);
+        assert!(g.calls.evictions() > 0);
+        assert_eq!(g.calls.evictions() as usize + 2, g.calls.captures);
     }
 
     fn windows_case(cap: usize) -> DecodeGraphs {
@@ -446,8 +496,8 @@ mod tests {
         eager.enable_verify(16).unwrap();
         graphed.enable_verify(16).unwrap();
         let mut g = DecodeGraphs::new(&graphed).unwrap();
-        assert_eq!(g.graphs.capacity(), DECODE_GRAPH_CAP);
-        g.graphs = GraphLru::new(cap);
+        assert_eq!(g.calls.graphs.capacity(), DECODE_GRAPH_CAP);
+        g.calls.graphs = GraphLru::new(cap);
         let mut r = Rng(0x6772_6133);
         let (pa, pb) = (ids(&mut r, 2030), ids(&mut r, 2041));
         for f in [&mut eager, &mut graphed] {
@@ -501,28 +551,91 @@ mod tests {
         g
     }
 
-    /// A decode step whose launch failed may have moved the state: its position does not move and the forward takes no more calls.
+    /// A decode step whose launch failed may have moved the state, whether a graph's or the call's own: its position does not
+    /// move and the forward takes no more calls. A call a launcher refuses an argument of ran nothing: the forward goes on.
     #[test]
     fn a_failed_decode_launch_stops_the_forward() {
         if !gb_cuda::rt::device_available() {
-            eprintln!("SKIP: no CUDA device");
+            eprintln!("no CUDA device: skipping");
             return;
         }
         let (cfg, w) = small();
         let st = Stream::new().unwrap();
-        let mut f = Forward::new(&cfg, &w, 1, 4096).unwrap();
-        let mut g = DecodeGraphs::new(&f).unwrap();
-        // a refused capture ran nothing: the call is made again
-        fault::set(fault::Fault::Capture);
-        assert!(f.advance_graphed(&mut g, &st, &[1], &[1], &[0]).is_err());
-        f.advance_graphed(&mut g, &st, &[1], &[1], &[0]).unwrap();
-        fault::set(fault::Fault::Launch);
-        assert!(matches!(f.advance_graphed(&mut g, &st, &[2], &[1], &[0]), Err(ForwardError::Cuda(_))));
-        assert_eq!(f.position(0), 1);
-        for e in [f.advance_graphed(&mut g, &st, &[2], &[1], &[0]), f.advance(&st, &[2], &[1], &[0]), f.reset_slot(&st, 0)] {
-            assert!(e.unwrap_err().to_string().contains("takes no more calls"));
+        for direct in [false, true] {
+            let mut f = Forward::new(&cfg, &w, 1, 4096).unwrap();
+            let mut g = DecodeGraphs::new(&f).unwrap();
+            fault::set(fault::Fault::Argument);
+            assert!(matches!(f.advance_graphed(&mut g, &st, &[1], &[1], &[0]), Err(ForwardError::Shape(_))));
+            assert!(f.position(0) == 0 && g.calls.refused.is_empty() && g.calls.direct == 0);
+            if direct {
+                fault::set(fault::Fault::Capture);
+            }
+            f.advance_graphed(&mut g, &st, &[1], &[1], &[0]).unwrap();
+            assert_eq!((g.calls.captures, g.calls.direct), if direct { (0, 1) } else { (1, 0) });
+            fault::set(fault::Fault::Launch);
+            f.advance_graphed(&mut g, &st, &[2], &[1], &[0]).unwrap_err();
+            assert_eq!(f.position(0), 1);
+            for e in [f.advance_graphed(&mut g, &st, &[2], &[1], &[0]), f.advance(&st, &[2], &[1], &[0]), f.reset_slot(&st, 0)] {
+                assert!(e.unwrap_err().to_string().contains("takes no more calls"));
+            }
+            st.sync().unwrap();
         }
-        st.sync().unwrap();
+    }
+
+    /// A call whose capture the runtime refuses runs without a graph, at once and at every later call of its shape, with the
+    /// eager call's bits: decode rows, windows and their commits, each refused at its first call. Other shapes keep their graphs.
+    #[test]
+    fn a_shape_whose_capture_is_refused_runs_without_a_graph() {
+        if !gb_cuda::rt::device_available() {
+            eprintln!("no CUDA device: skipping");
+            return;
+        }
+        let (cfg, w) = small();
+        let st = Stream::new().unwrap();
+        let mut eager = Forward::new(&cfg, &w, 1, 4096).unwrap();
+        let mut graphed = Forward::new(&cfg, &w, 1, 4096).unwrap();
+        eager.enable_verify(16).unwrap();
+        graphed.enable_verify(16).unwrap();
+        let mut g = DecodeGraphs::new(&graphed).unwrap();
+        let mut r = Rng(0x6772_6135);
+        let prompt = ids(&mut r, 300);
+        run(&mut eager, &st, &prompt, 0, &[128]);
+        run(&mut graphed, &st, &prompt, 0, &[128]);
+        for i in 0..4 {
+            let row = ids(&mut r, 1);
+            if i == 0 {
+                fault::set(fault::Fault::Capture);
+            }
+            eager.advance(&st, &row, &[1], &[0]).unwrap();
+            graphed.advance_graphed(&mut g, &st, &row, &[1], &[0]).unwrap();
+            assert_same(&format!("decode row {i}"), &logits(&graphed, &st, 1), &logits(&eager, &st, 1));
+            let window = ids(&mut r, 4);
+            if i == 0 {
+                fault::set(fault::Fault::Capture);
+            }
+            eager.verify(&st, &window, &[4], &[0]).unwrap();
+            graphed.verify_graphed(&mut g, &st, &window, &[4], &[0]).unwrap();
+            assert_same(&format!("window {i}"), &logits(&graphed, &st, 4), &logits(&eager, &st, 4));
+            if i == 0 {
+                fault::set(fault::Fault::Capture);
+            }
+            eager.commit(&st, &[i + 1]).unwrap();
+            graphed.commit_graphed(&mut g, &st, &[i + 1]).unwrap();
+            assert_eq!(graphed.position(0), eager.position(0));
+            assert!(gdp_state(&graphed, &st) == gdp_state(&eager, &st), "round {i}: the recurrent state differs");
+        }
+        assert_eq!((g.calls.refused.len(), g.calls.direct, g.calls.captures, g.calls.replays), (3, 12, 0, 0));
+        // a window of another width is another shape: it gets its graph
+        for i in 0..2 {
+            let window = ids(&mut r, 3);
+            eager.verify(&st, &window, &[3], &[0]).unwrap();
+            graphed.verify_graphed(&mut g, &st, &window, &[3], &[0]).unwrap();
+            assert_same(&format!("window of three, {i}"), &logits(&graphed, &st, 3), &logits(&eager, &st, 3));
+            eager.commit(&st, &[2]).unwrap();
+            graphed.commit_graphed(&mut g, &st, &[2]).unwrap();
+        }
+        assert!(gdp_state(&graphed, &st) == gdp_state(&eager, &st));
+        assert_eq!((g.calls.refused.len(), g.calls.direct, g.calls.captures, g.calls.replays), (3, 12, 2, 2));
     }
 
     /// Bytes of device-visible memory a verify window's graph and its commit's hold, on the small trunk and on it with parts taken
@@ -582,6 +695,7 @@ mod tests {
     #[test]
     fn graphed_decode_speed_on_a_pack_when_present() {
         let Some(dir) = std::env::var_os("NEMOCHONK_GRAPH_PACK") else {
+            eprintln!("NEMOCHONK_GRAPH_PACK is not set: not run");
             return;
         };
         let steps: usize = std::env::var("NEMOCHONK_GRAPH_STEPS").ok().and_then(|v| v.parse().ok()).unwrap_or(256);
@@ -616,7 +730,7 @@ mod tests {
                 f.reset_slot(&st, 0).unwrap();
                 run(f, &st, &prompt, 0, &[128]);
             }
-            let (captures0, capture_time0) = (g.captures, g.capture_time);
+            let (captures0, capture_time0) = (g.calls.captures, g.calls.capture_time);
             let (mut te, mut tg) = (Duration::ZERO, Duration::ZERO);
             for (i, &t) in rows.iter().enumerate() {
                 let t0 = Instant::now();
@@ -646,32 +760,40 @@ mod tests {
                 1.0 / gr,
                 e / gr,
                 rows.len(),
-                g.captures - captures0,
-                (g.capture_time - capture_time0).as_secs_f64() * 1e3
+                g.calls.captures - captures0,
+                (g.calls.capture_time - capture_time0).as_secs_f64() * 1e3
             );
         }
     }
 
+    /// What the runtime would not record runs without its graph; an argument the call's own launcher refuses, and a device fault,
+    /// do not.
     #[test]
-    fn a_spoiled_capture_is_fatal_only_on_a_sticky_fault() {
-        let of = |e| capture_error(&"step", e);
-        for code in [1, 9, 801, 900, 901, 906, 910] {
-            assert!(matches!(of(CaptureError::Refused(CudaError(code))), ForwardError::Shape(_)), "{code} refused");
-            assert!(matches!(of(CaptureError::Closure(ForwardError::Cuda(CudaError(code)))), ForwardError::Shape(_)), "{code}");
+    fn only_a_capture_the_runtime_refused_runs_without_its_graph() {
+        let of = |e| runs_without(&"step", e);
+        let launch = |code| CaptureError::Closure(ForwardError::Cuda(CudaError(code)));
+        for code in [1, 2, 9, 801, 900, 901, 906, 910] {
+            assert!(of(CaptureError::Refused(CudaError(code))).is_ok(), "{code} refused");
+        }
+        for code in [2, 801, 900, 901, 906, 910] {
+            assert!(of(launch(code)).is_ok(), "{code} from a launch");
+        }
+        for code in [1, 9] {
+            assert!(matches!(of(launch(code)), Err(ForwardError::Shape(why)) if why.contains("step")), "{code} from a launch");
         }
         for code in [700, 719] {
-            assert!(matches!(of(CaptureError::Refused(CudaError(code))), ForwardError::Cuda(c) if c.0 == code), "{code} refused");
-            let closure = CaptureError::Closure(ForwardError::Cuda(CudaError(code)));
-            assert!(matches!(of(closure), ForwardError::Cuda(c) if c.0 == code), "{code}");
+            for e in [CaptureError::Refused(CudaError(code)), launch(code)] {
+                assert!(matches!(of(e), Err(ForwardError::Cuda(c)) if c.0 == code), "{code}");
+            }
         }
         let own = CaptureError::Closure(ForwardError::Shape("a width".into()));
-        assert!(matches!(of(own), ForwardError::Shape(w) if w == "a width"));
+        assert!(matches!(of(own), Err(ForwardError::Shape(w)) if w == "a width"));
     }
 
     #[test]
     fn mixed_or_mismatched_calls_are_refused() {
         if !gb_cuda::rt::device_available() {
-            eprintln!("SKIP: no CUDA device");
+            eprintln!("no CUDA device: skipping");
             return;
         }
         let (cfg, w) = small();
@@ -694,5 +816,11 @@ mod tests {
         assert_eq!(f.position(0), 3);
         f.probe(true);
         assert!(err(f.advance_graphed(&mut g, &st, &[3], &[1], &[0])).contains("probe"));
+    }
+
+    use crate::families::nemochonk::forward::tests::also_on_flash;
+    also_on_flash! {
+        graphed_decode_equals_eager_decode_across_buckets_and_pages,
+        graphed_windows_and_commits_equal_eager,
     }
 }

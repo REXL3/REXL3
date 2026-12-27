@@ -124,8 +124,7 @@ pub const DRAFT_ROUND_MS: &[(usize, f64)] = &[(1, 3.84), (2, 4.21), (3, 4.65), (
 
 /// Extra milliseconds of a round per context token the streams hold: the target's attention reads 20 KiB of K and V a token once a
 /// round (one row: 15.15 ms at 1,024 tokens, 16.04 at 8,192: 0.00012 ms a token; a 16-row window reads it twice: 0.00025). The draft's
-/// own block adds 0.0001 ms a token in rounds that draft (3.47 ms at 1,024, 4.16 at 8,192), which the model has no term for: the
-/// budget is slightly optimistic about drafting at tens of thousands of tokens of context.
+/// own block needs no term: it reads at most [`super::dspark::MAX_VIEW`] keys whatever the context.
 pub const KV_MS_PER_TOKEN: f64 = 0.00012;
 
 /// One-stream verify step on Jetson AGX Orin (sm_87) by rows, measured warm on a 3.74 bpw target. It replaces the one-stream

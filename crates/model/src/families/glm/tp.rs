@@ -141,7 +141,8 @@ pub struct GlmFacts {
     /// appended after the prefill contract only when one of them is not the cache-off default (a Hello with the cache off keeps its bytes).
     pub cache_request: String,
     /// Snapshot slots the rank's plan carved (`CacheBudget::snapshot_slots`; 0: no cache). Rank 0's count is the group's (it forwards
-    /// `EnableSnapshots` of it, and every follower builds exactly that pool); a follower must be able to hold at least as many.
+    /// `EnableSnapshots` of it, and every follower builds exactly that pool); a follower must be able to hold at least as many. Under
+    /// `pool` rank 0 forwards the fewest any rank planned instead (`tp_boot::group_slots`), so a follower need only hold some.
     pub cache_slots: u64,
     /// Bytes of one snapshot slot (`CacheBudget::snapshot_bytes`: `prefix::snapshot_bytes` of the rank's shapes, its own KDA heads under a
     /// split): equal, or the ranks' pools hold different state.
@@ -471,7 +472,7 @@ impl FamilyCall for GlmCall {
                 who,
             ),
             fact_differs("the prefix cache's bytes of one snapshot slot", a.cache_slot_bytes, b.cache_slot_bytes, who),
-            (b.cache_slots < a.cache_slots).then(|| {
+            (b.cache_slots < if a.cache_request == "pool" { a.cache_slots.min(1) } else { a.cache_slots }).then(|| {
                 format!(
                     "the prefix cache's snapshot slots: rank 0 planned {}, rank {who} can hold only {} (pass the same \
                      --prefix-cache-mib to every rank, or free memory on rank {who})",

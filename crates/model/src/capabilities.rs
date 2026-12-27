@@ -230,9 +230,6 @@ const NEMOCHONK_SHAPES: &str =
      vocabulary, 512 routed experts of one width and codebook per projection); the kernels carry it as constants and \
      params.json is refused by field for any other value";
 
-const NEMOCHONK_NO_TOWER: &str =
-    "not servable yet: this build has no NemoChonk vision tower; the pack stores it, and a text-only boot (--no-vision) serves the pack";
-
 /// A family's description without a model, by its registry id. `None` for an id no family has.
 pub fn family(id: &str) -> Option<Capabilities> {
     let w = whole_widths;
@@ -446,8 +443,8 @@ pub fn family(id: &str) -> Option<Capabilities> {
         // (`gb_cuda::nmc_moe`, `nemochonk::weights`), and the other linears are proven on whole widths (the published pack: 5, 6 and
         // 8 bits). Attention covers the Gated DeltaProduct and sparse-attention projections; mlp the dense feed-forwards and the latent
         // projections; residual the stored connection scalars. The kernels carry the one published geometry as constants
-        // (`nemochonk::config` refuses any other by field). The tower is stored in the pack and not built: a text-only boot
-        // (`--no-vision`) serves the pack. The boot also refuses the family until its components are on `BUILT_COMPONENTS`
+        // (`nemochonk::config` refuses any other by field). The tower is stored as it is published.
+        // The boot also refuses the family until its components are on `BUILT_COMPONENTS`
         // (`family.rs`), a gate of its own that this description does not restate.
         "nemochonk" => Capabilities {
             shape_rules: vec![NEMOCHONK_SHAPES],
@@ -464,7 +461,7 @@ pub fn family(id: &str) -> Option<Capabilities> {
                     ("residual", RoleMenu::stored()),
                     ("embed", RoleMenu::stored()),
                     ("norm", RoleMenu::stored()),
-                    ("vision", RoleMenu::stored().none(NEMOCHONK_NO_TOWER)),
+                    ("vision", RoleMenu::stored()),
                 ],
                 no_capture(),
             )

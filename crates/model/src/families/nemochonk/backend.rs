@@ -1,9 +1,10 @@
 //! `gb_engine::Backend` over the NemoChonk trunk ([`Forward`]) and its MTP drafter ([`DeviceMtp`]).
 //!
-//! The trait's methods cannot fail, so an error is logged, answered with NaN candidate rows (the engine's sampler refuses NaN) and
-//! recorded for `Backend::take_error`, which the engine reads after every call. A call the forward refuses (a shape, a slot, a
-//! position) is recoverable: it fails the sequences the call served. A CUDA error, or a panic of the drafter's device half, is fatal
-//! and latched: no later call touches the device.
+//! The trait's methods cannot fail, so an error is logged, answered with NaN candidate rows (the engine's sampler refuses NaN)
+//! and recorded for `Backend::take_error`, which the engine reads after every call. A call the forward refuses (a shape, a slot,
+//! a position) is recoverable: it fails the sequences the call served. Fatal and latched, so that no later call touches the
+//! device: a CUDA error, a panic of the drafter's device half, and whatever leaves the forward unable to go on (kernels of a call
+//! that ran in part, a window whose commit failed).
 //!
 //! **Rows.** A prompt is fed in calls of at most [`MAX_ROWS`] rows (`prefill_slice` runs one call, so the engine can run a decode
 //! round between two); the forward gives a row the same bits however the prompt is cut. A decode step whose requests are all one row
@@ -32,10 +33,12 @@
 //! the slot's state into a [`SnapshotStore`] there (`super::prefix`); `prefix_restore` copies one back. The forward has one arithmetic
 //! for every row count and cut, so every prompt length is one path and no cut grid applies. With the MTP drafter a snapshot also holds
 //! the block's own pages of the prefix and the drafter's host state for the stream, so a restored stream drafts with the block as a
-//! cold prompt's would.
+//! cold prompt's would. With [`NemoChonkBackend::with_pool_prefix_cache`] (`--prefix-cache pool`) the entries keep the attention pages of
+//! the forward's own pool by reference and only the recurrent state is copied (`super::pool`).
 //!
-//! **CUDA graphs.** With [`NemoChonkBackend::with_graphs`] every decode step, verify window and commit is replayed from a graph of
-//! `super::graph` (prompts run eagerly), every bit the eager calls'.
+//! **CUDA graphs.** With [`NemoChonkBackend::with_graphs`] every decode step, verify window and commit is replayed from a graph
+//! of `super::graph` (prompts run eagerly), every bit the eager calls'. A shape whose graph the runtime refuses to record runs
+//! without.
 //!
 //! **Fused speculative steps** (graphs and the MTP drafter both on). A round's commit, the block's next drafts and the next verify
 //! window run as one graph, [`Forward::spec_step`]. `commit_many` then only records the keeps when the window can be fused; the next
@@ -48,15 +51,17 @@
 //! phase-one window is verified at the block's full depth when the engine trims a stream's drafts, so that the next round can
 //! fuse; the engine sees only the rows it asked for. [`FusedStats`] counts the fused, served, discarded and phase-one rounds.
 //!
-//! **Not here yet:** images (the profile is text only; a prompt with images is refused by name).
+//! **Images.** A prompt's image spans carry the tower's rows (`super::vision_serve`), which the forward reads in place of the `[IMG]`
+//! tokens' embeddings, and the drafter in place of the next token's where that token is an image's cell. A span that does not fit the
+//! prompt is refused before anything is touched. A slice that holds no cell is the text slice.
 
-use super::config::DIM;
 use super::forward::{Forward, ForwardError, Head, MAX_ROWS};
 use super::graph::DecodeGraphs;
 use super::mtp::{self, DraftJob, MtpCursor, StepRow};
 use super::mtp_device::DeviceMtp;
 use super::prefix::{DrafterSaved, Snapshot, SnapshotStore};
 use super::step::{StepGraphs, StepJob};
+use super::vision_serve::{self, ImagePart};
 use crate::full_row::{read_row, HostRows, RowDtype, RowLayout};
 use gb_cuda::nemotron_glue::{topk_f32_raw, topk_workspace_bytes};
 use gb_cuda::rt::{CudaError, DevBuf, Stream};
@@ -129,9 +134,11 @@ impl TopK {
 /// The MTP drafter and what it has not seen yet, per slot.
 pub struct Drafter<'w> {
     mtp: DeviceMtp<'w>,
+    /// Width of a hidden row.
+    dim: usize,
     cursors: Vec<MtpCursor>,
-    /// Per slot: the trunk's hidden rows (`DIM` f32 each) of positions `cursors[slot].done ..` the trunk has run, and the token
-    /// at each of those positions. `pending[s].len() == tokens[s].len() * DIM == (trunk position - cursor.done) * DIM`.
+    /// Per slot: the trunk's hidden rows (`dim` f32 each) of positions `cursors[slot].done ..` the trunk has run, and the token
+    /// at each of those positions. `pending[s].len() == tokens[s].len() * dim == (trunk position - cursor.done) * dim`.
     pending: Vec<Vec<f32>>,
     tokens: Vec<Vec<u32>>,
     /// The deepest round (`params.json` `mtp.depth`).
@@ -161,6 +168,7 @@ pub struct DrafterStats {
 impl<'w> Drafter<'w> {
     pub fn new(mtp: DeviceMtp<'w>, slots: usize, depth: usize) -> Self {
         Self {
+            dim: mtp::MtpOps::dim(&mtp),
             mtp,
             cursors: vec![MtpCursor::default(); slots],
             pending: vec![Vec::new(); slots],
@@ -210,7 +218,7 @@ impl<'w> Drafter<'w> {
 
     /// The trunk ran `tokens` of `slot` (in position order) and these are its hidden rows.
     fn push(&mut self, slot: usize, tokens: &[u32], hidden: &[f32]) {
-        debug_assert_eq!(hidden.len(), tokens.len() * DIM);
+        debug_assert_eq!(hidden.len(), tokens.len() * self.dim);
         if self.off[slot] {
             return;
         }
@@ -225,12 +233,13 @@ impl<'w> Drafter<'w> {
             return;
         }
         let done = self.cursors[slot].done;
+        let dim = self.dim;
         let rows: Vec<StepRow> = (0..n - 1)
             .map(|i| StepRow {
                 slot,
                 position: done + i,
                 token: self.tokens[slot][i + 1],
-                h: self.pending[slot][i * DIM..(i + 1) * DIM].to_vec(),
+                h: self.pending[slot][i * dim..(i + 1) * dim].to_vec(),
                 pick: false,
             })
             .collect();
@@ -240,14 +249,21 @@ impl<'w> Drafter<'w> {
         self.cursors[slot].done = done + n - 1;
         self.stats.fed_rows += (n - 1) as u64;
         self.tokens[slot].drain(..n - 1);
-        self.pending[slot].drain(..(n - 1) * DIM);
+        self.pending[slot].drain(..(n - 1) * dim);
     }
 
     /// The trunk ran `tokens` of `slot` (one prompt call) and `hidden` holds their rows: depth 1 over every waiting row but the
     /// last, on the device ([`DeviceMtp::feed_rows`]: the cache bits [`Drafter::feed`] leaves), and the last row read back to
-    /// wait for its next token. Returns `false`, having done nothing, when more than one row already waits on the host (the
-    /// caller then pushes and feeds through the host path).
-    fn feed_call(&mut self, st: &Stream, slot: usize, tokens: &[u32], hidden: &DevBuf) -> Result<bool, ForwardError> {
+    /// wait for its next token. `input` (a call with images): the rows the call took in, for the embedding side. Returns `false`,
+    /// having done nothing, when more than one row already waits on the host (the caller then pushes and feeds through the host path).
+    fn feed_call(
+        &mut self,
+        st: &Stream,
+        slot: usize,
+        tokens: &[u32],
+        hidden: &DevBuf,
+        input: Option<&DevBuf>,
+    ) -> Result<bool, ForwardError> {
         if self.off[slot] {
             return Ok(true);
         }
@@ -262,10 +278,10 @@ impl<'w> Drafter<'w> {
         let first = (waiting == 1).then_some(&self.pending[slot][..]);
         let done = self.cursors[slot].done;
         debug_assert_eq!(next.len(), fed);
-        self.mtp.feed_rows(st, slot, done, &next, first, hidden)?;
-        let mut last = vec![0u16; DIM];
+        self.mtp.feed_rows(st, slot, done, &next, first, hidden, input)?;
+        let mut last = vec![0u16; self.dim];
         st.sync()?;
-        hidden.download_range((n - 1) * DIM * 2, &mut last)?;
+        hidden.download_range((n - 1) * self.dim * 2, &mut last)?;
         self.cursors[slot].done = done + fed;
         self.stats.fed_rows += fed as u64;
         self.tokens[slot] = vec![tokens[n - 1]];
@@ -351,7 +367,8 @@ pub struct FusedStats {
     pub widened: u64,
     /// Why the phase-one rounds did not fuse: no window was open (another call, a prompt slice or a release, settled it, or the
     /// round's commit could not wait); the round asked for other streams than the window's; the window's shape (not graphed, a
-    /// stream with no kept row or another depth); the drafter's books (rows waiting on the host, a stream with the block off).
+    /// stream with no kept row or another depth, or one whose next full window would pass the last position it may hold); the
+    /// drafter's books (rows waiting on the host, a stream with the block off).
     pub settled: u64,
     pub other_streams: u64,
     pub shape: u64,
@@ -403,6 +420,12 @@ pub struct NemoChonkBackend<'w> {
     score_host: Vec<f32>,
     error: Option<BackendError>,
     fatal: Option<BackendError>,
+    /// The page pool's rows nobody may write again, for its tests.
+    #[cfg(test)]
+    frozen: Option<watch::Frozen>,
+    /// Every error recorded, also those a caller took: drafting errors cost a round its drafts and nothing else, so only the log has them.
+    #[cfg(test)]
+    recorded: Vec<String>,
 }
 
 impl<'w> NemoChonkBackend<'w> {
@@ -438,6 +461,10 @@ impl<'w> NemoChonkBackend<'w> {
             score_host: Vec::new(),
             error: None,
             fatal: None,
+            #[cfg(test)]
+            frozen: None,
+            #[cfg(test)]
+            recorded: Vec::new(),
             f,
         })
     }
@@ -445,6 +472,11 @@ impl<'w> NemoChonkBackend<'w> {
     /// Device bytes this backend allocates beside the forward and the drafter (the top-k buffers).
     pub fn own_bytes(&self) -> usize {
         self.topk.bytes()
+    }
+
+    /// The width of the model's rows.
+    pub fn dim(&self) -> usize {
+        self.f.share.geom.dim
     }
 
     pub fn has_drafter(&self) -> bool {
@@ -467,12 +499,27 @@ impl<'w> NemoChonkBackend<'w> {
             snapshot_slots: snapshots,
             page_blocks: pages,
             snapshot_bytes: SnapshotStore::snapshot_bytes(&self.f),
-            page_bytes: SnapshotStore::page_bytes(&self.f, self.drafter.is_some()),
+            page_bytes: SnapshotStore::page_bytes(&self.f, self.drafter.as_ref().map(|d| d.mtp.kv_rows())),
         };
         if snapshots == 0 || pages == 0 {
             return Err(Self::request(format!("a prefix cache of {snapshots} snapshots and {pages} pages")));
         }
-        let store = SnapshotStore::new(&self.f, snapshots, pages, self.drafter.is_some())?;
+        if self.f.pooled() {
+            return Err(Self::request("a prefix cache with pages of its own over a page pool".into()));
+        }
+        let store = SnapshotStore::new(&self.f, snapshots, pages, self.drafter.as_ref().map(|d| d.mtp.kv_rows()))?;
+        self.prefix = Some((namespace, budget, store));
+        Ok(self)
+    }
+
+    /// Turns the pool-page prefix cache on (`--prefix-cache pool`, `super::pool`): `budget.snapshot_slots` snapshot slots, allocated now, and
+    /// no pages of its own. The forward must have been built over a pool ([`Forward::with_pages`]).
+    pub fn with_pool_prefix_cache(mut self, namespace: u64, budget: CacheBudget) -> Result<Self, ForwardError> {
+        crate::kvtables::refuse_own_pages(&budget).map_err(|e| Self::request(e.to_string()))?;
+        if budget.snapshot_slots == 0 {
+            return Err(Self::request("a prefix cache of no snapshots".into()));
+        }
+        let store = SnapshotStore::pooled(&self.f, budget.snapshot_slots)?;
         self.prefix = Some((namespace, budget, store));
         Ok(self)
     }
@@ -490,7 +537,7 @@ impl<'w> NemoChonkBackend<'w> {
     /// Turns the fused speculative steps off (`false`) or back on (with graphs and the drafter): the phase-one path alone, for
     /// comparisons.
     pub fn set_fused_steps(&mut self, on: bool) -> Result<(), ForwardError> {
-        self.settle()?;
+        self.try_settle()?;
         self.step_graphs = if on && self.graphs.is_some() && self.drafter.is_some() { Some(StepGraphs::new()?) } else { None };
         Ok(())
     }
@@ -515,13 +562,12 @@ impl<'w> NemoChonkBackend<'w> {
         &mut self,
         slot: usize,
         prompt: &[u32],
+        images: &[ImageSpan],
         done: usize,
         candidates: usize,
         cuts: &[usize],
     ) -> Result<CutStep, ForwardError> {
-        if done >= prompt.len() {
-            return Err(Self::request(format!("a slice at {done} of a prompt of {} tokens", prompt.len())));
-        }
+        let (end, parts) = self.slice_plan(prompt, images, done, cuts)?;
         if done == 0 {
             self.begin(slot)?;
         } else {
@@ -530,25 +576,23 @@ impl<'w> NemoChonkBackend<'w> {
         if self.f.position(slot) != done {
             return Err(Self::request(format!("slot {slot} holds {} rows; the slice starts at {done}", self.f.position(slot))));
         }
-        let mut end = (done + self.slice_rows()).min(prompt.len());
-        if let Some(&c) = cuts.iter().find(|&&c| c > done && c <= end) {
-            end = c;
-        }
         let want = (end == prompt.len()).then_some(candidates);
-        let row = self.prompt_call(slot, &prompt[done..end], want)?;
+        let row = self.prompt_call(slot, &prompt[done..end], want, &parts)?;
         let mut captured = Vec::new();
         if cuts.contains(&end) {
             if let Some((_, _, store)) = self.prefix.as_mut() {
                 if let Some(s) = self.f.snapshot(&self.st, slot, store)? {
                     if let Some((d, v)) = self.drafter.as_ref().and_then(|d| d.save(slot).map(|v| (d, v))) {
                         if let Err(e) = store.save_mtp(&self.st, &d.mtp, slot, &s, v) {
-                            store.release(&s).expect("taken from this store just now");
+                            self.f.release_snapshot(store, &s).expect("taken from this store just now");
                             return Err(e);
                         }
                     }
                     captured.push(Captured { len: end, handle: PrefixHandle { snap: s.snap, pages: s.pages } });
                 }
             }
+            #[cfg(test)]
+            captured.iter().for_each(|c| self.freeze(c));
         }
         Ok(CutStep { step: PrefillStep { done: end, row }, captured })
     }
@@ -559,9 +603,9 @@ impl<'w> NemoChonkBackend<'w> {
             return Err(Self::request("this backend has no prefix cache".into()));
         };
         let s = Snapshot { snap: handle.snap, pages: handle.pages.clone() };
-        self.f.restore(&self.st, slot, store, &s, len)?;
+        let copies = self.f.restore(&self.st, slot, store, &s, len)?;
         if let Some(d) = self.drafter.as_mut() {
-            match store.load_mtp(&self.st, &mut d.mtp, slot, &s)? {
+            match store.load_mtp(&self.st, &mut d.mtp, slot, &s, &copies)? {
                 Some(saved) => d.load(slot, saved),
                 None => d.restored(slot),
             }
@@ -574,12 +618,14 @@ impl<'w> NemoChonkBackend<'w> {
     }
 
     fn record(&mut self, what: &str, e: &ForwardError) {
-        let fatal = matches!(e, ForwardError::Cuda(_));
+        let fatal = matches!(e, ForwardError::Cuda(_)) || self.f.poisoned;
         self.record_msg(format!("{what}: {e}"), fatal);
     }
 
     fn record_msg(&mut self, message: String, fatal: bool) {
         eprintln!("rexl3 level={} event=backend_error family=nemochonk {message}", if fatal { "fatal" } else { "error" });
+        #[cfg(test)]
+        self.recorded.push(message.clone());
         if fatal {
             self.fatal.get_or_insert(BackendError::fatal(message));
         } else if self.error.is_none() {
@@ -620,13 +666,23 @@ impl<'w> NemoChonkBackend<'w> {
             return Ok(Vec::new());
         }
         self.st.sync()?;
-        let mut raw = vec![0u16; rows * DIM];
+        let mut raw = vec![0u16; rows * self.f.share.geom.dim];
         self.f.hidden().download_range(0, &mut raw)?;
         Ok(widen_bf16(&raw))
     }
 
+    /// [`NemoChonkBackend::try_settle`] for the call `what`; `false` when it failed. That is fatal whatever the error: the
+    /// forward takes no other call before this commit, and the same commit would fail again.
+    fn settle(&mut self, what: &str) -> bool {
+        let done = self.try_settle();
+        if let Err(e) = &done {
+            self.record_msg(format!("{what}: settling the last window: {e}"), true);
+        }
+        done.is_ok()
+    }
+
     /// Settles an open window: one commit for every sequence in it, keep 0 for a sequence the engine did not commit.
-    fn settle(&mut self) -> Result<(), ForwardError> {
+    fn try_settle(&mut self) -> Result<(), ForwardError> {
         if self.fused.is_some() {
             self.discard_fused()?;
         }
@@ -637,9 +693,9 @@ impl<'w> NemoChonkBackend<'w> {
             _ => self.f.commit(&self.st, &keep)?,
         }
         if let Some(d) = self.drafter.as_mut() {
-            let mut base = 0;
+            let (mut base, dim) = (0, d.dim);
             for ((&slot, &n), &k) in w.slots.iter().zip(&w.lens).zip(&keep) {
-                d.push(slot, &w.ids[base..base + k], &w.hidden[base * DIM..(base + k) * DIM]);
+                d.push(slot, &w.ids[base..base + k], &w.hidden[base * dim..(base + k) * dim]);
                 base += n;
             }
         }
@@ -657,7 +713,8 @@ impl<'w> NemoChonkBackend<'w> {
 
     /// The keeps and the depth when the recorded window can be fused with this round's drafting (module doc): the window ran from a
     /// graph and every keep is in; the round asks for exactly its streams, in its order; each stream's window was the block's full
-    /// depth and the block has seen every row before it; `None` leaves the round to the phase-one path.
+    /// depth and the block has seen every row before it, and the next window of that depth fits every stream's context window (a stream
+    /// at its last rows is drafted by the phase-one path, as deep as fits); an `Err` leaves the round to the phase-one path.
     fn fuse_plan(&self, reqs: &[ProposeRequest]) -> Result<(Vec<usize>, usize), Unfused> {
         let d = match self.drafter.as_ref() {
             Some(d) if self.fusing() && !self.dead() => d,
@@ -677,6 +734,10 @@ impl<'w> NemoChonkBackend<'w> {
             if k == 0 || r.max == 0 || r.tokens.len() != pos + k + 1 || d.depth.min(d.mtp.max_depth(r.tokens.len())) != depth {
                 return Err(Unfused::Shape);
             }
+            // the step verifies the last token and `depth` drafts after it, at positions `pos + k ..= pos + k + depth`
+            if r.tokens.len() + depth > self.f.window {
+                return Err(Unfused::Shape);
+            }
             if d.off[slot] || !d.pending[slot].is_empty() || d.cursors[slot].done != pos {
                 return Err(Unfused::Books);
             }
@@ -694,10 +755,10 @@ impl<'w> NemoChonkBackend<'w> {
     ) -> Result<Vec<Option<Proposal>>, ForwardError> {
         let w = self.window.take().expect("checked by fuse_plan");
         let mut last_kept = Vec::with_capacity(reqs.len());
-        let mut base = 0;
+        let (mut base, dim) = (0, self.f.share.geom.dim);
         for (&n, &k) in w.lens.iter().zip(&keep) {
             let r = base + k - 1;
-            last_kept.push((w.ids[r], w.hidden[r * DIM..(r + 1) * DIM].to_vec()));
+            last_kept.push((w.ids[r], w.hidden[r * dim..(r + 1) * dim].to_vec()));
             base += n;
         }
         let jobs: Vec<StepJob> = reqs.iter().map(|r| StepJob { slot: r.slot, tokens: r.tokens, depth }).collect();
@@ -793,14 +854,8 @@ impl<'w> NemoChonkBackend<'w> {
     fn enter(&mut self, what: &str) -> bool {
         self.last.clear();
         self.advanced.clear();
-        if self.dead() {
-            return false;
-        }
-        if let Err(e) = self.settle() {
-            self.record(&format!("{what}: settling the last window"), &e);
-            return false;
-        }
-        !self.dead()
+        // feeding the drafter a settled window's rows may end the backend too
+        !self.dead() && self.settle(what) && !self.dead()
     }
 
     /// The candidates of logits rows `first..first + rows` of the last trunk call.
@@ -855,6 +910,8 @@ impl<'w> NemoChonkBackend<'w> {
     /// Empties `slot` for a prompt that starts at position 0.
     fn begin(&mut self, slot: usize) -> Result<(), ForwardError> {
         self.check_slot(slot)?;
+        #[cfg(test)]
+        self.thaw_slot(slot);
         self.f.reset_slot(&self.st, slot)?;
         if let Some(d) = self.drafter.as_mut() {
             d.begin(slot);
@@ -865,15 +922,30 @@ impl<'w> NemoChonkBackend<'w> {
 
     /// One trunk call over `tokens` of `slot`'s prompt at the slot's position; the drafter takes the rows. Returns the candidates of
     /// the call's last row when `want` asks for them.
-    fn prompt_call(&mut self, slot: usize, tokens: &[u32], want: Option<usize>) -> Result<Option<RowOutput>, ForwardError> {
+    fn prompt_call(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+        want: Option<usize>,
+        images: &[ImagePart<'_>],
+    ) -> Result<Option<RowOutput>, ForwardError> {
         // the head on the last row only, and only when the call's row is asked for (its logits at row 0)
         let head = if want.is_some() { Head::Last } else { Head::Skip };
-        self.f.advance_with(&self.st, tokens, &[tokens.len()], &[slot], head)?;
+        self.f.advance_images(&self.st, tokens, &[tokens.len()], &[slot], head, images)?;
         let n = tokens.len();
+        if !images.is_empty() && self.drafter.as_ref().is_some_and(|d| d.tokens[slot].len() > 1) {
+            // the host path knows tokens only: the rows that wait there (text) are fed first, all but the last, so the image's rows
+            // take the device path
+            self.guarded("feeding the drafter", |b| b.drafter.as_mut().expect("checked").feed(slot, 2));
+            if self.dead() {
+                return Err(Self::request("the drafter failed".into()));
+            }
+        }
         if self.drafter.is_some() {
             let on_device = {
+                let input = (!images.is_empty()).then(|| self.f.input_rows());
                 let d = self.drafter.as_mut().expect("checked");
-                d.feed_call(&self.st, slot, tokens, self.f.hidden())?
+                d.feed_call(&self.st, slot, tokens, self.f.hidden(), input)?
             };
             if !on_device {
                 let hidden = self.hidden_rows(n)?;
@@ -889,6 +961,33 @@ impl<'w> NemoChonkBackend<'w> {
         let logits = self.f.logits();
         self.prompt_rows.keep(slot, 0, logits, 0, &self.st)?;
         Ok(Some(row))
+    }
+
+    /// Where the slice of `prompt` that starts at `done` ends, and the image rows it takes; every refusal of a slice's prompt or images.
+    fn slice_plan<'a>(
+        &self,
+        prompt: &[u32],
+        images: &'a [ImageSpan],
+        done: usize,
+        cuts: &[usize],
+    ) -> Result<(usize, Vec<ImagePart<'a>>), ForwardError> {
+        if done >= prompt.len() {
+            return Err(Self::request(format!("a slice at {done} of a prompt of {} tokens", prompt.len())));
+        }
+        let end = vision_serve::slice_end(done, prompt.len(), self.slice_rows(), cuts);
+        Ok((end, vision_serve::image_parts(prompt, images, self.dim(), done, end)?))
+    }
+
+    /// The image rows the slice of `prompt` at `done` takes, read back for the other ranks of a group.
+    pub fn slice_images(
+        &self,
+        prompt: &[u32],
+        images: &[ImageSpan],
+        done: usize,
+        cuts: &[usize],
+    ) -> Result<Vec<vision_serve::SliceImage>, ForwardError> {
+        let (end, _) = self.slice_plan(prompt, images, done, cuts)?;
+        vision_serve::slice_images(prompt, images, self.dim(), done, end)
     }
 
     /// Rows of one prefill call.
@@ -916,15 +1015,20 @@ impl<'w> NemoChonkBackend<'w> {
         let mut last = None;
         for (i, part) in tokens.chunks(rows).enumerate() {
             let is_last = (i + 1) * rows >= tokens.len();
-            last = self.prompt_call(slot, part, is_last.then_some(candidates))?;
+            last = self.prompt_call(slot, part, is_last.then_some(candidates), &[])?;
         }
         Ok(last.expect("the last call asked for its row"))
     }
 
-    fn try_slice(&mut self, slot: usize, prompt: &[u32], done: usize, candidates: usize) -> Result<PrefillStep, ForwardError> {
-        if done >= prompt.len() {
-            return Err(Self::request(format!("a slice at {done} of a prompt of {} tokens", prompt.len())));
-        }
+    fn try_slice(
+        &mut self,
+        slot: usize,
+        prompt: &[u32],
+        images: &[ImageSpan],
+        done: usize,
+        candidates: usize,
+    ) -> Result<PrefillStep, ForwardError> {
+        let (end, parts) = self.slice_plan(prompt, images, done, &[])?;
         if done == 0 {
             self.begin(slot)?;
         } else {
@@ -933,9 +1037,8 @@ impl<'w> NemoChonkBackend<'w> {
         if self.f.position(slot) != done {
             return Err(Self::request(format!("slot {slot} holds {} rows; the slice starts at {done}", self.f.position(slot))));
         }
-        let end = (done + self.slice_rows()).min(prompt.len());
         let want = (end == prompt.len()).then_some(candidates);
-        let row = self.prompt_call(slot, &prompt[done..end], want)?;
+        let row = self.prompt_call(slot, &prompt[done..end], want, &parts)?;
         Ok(PrefillStep { done: end, row })
     }
 
@@ -1019,7 +1122,7 @@ impl<'w> NemoChonkBackend<'w> {
                 let hidden = self.hidden_rows(rows)?;
                 let d = self.drafter.as_mut().expect("checked");
                 for (k, &s) in slots.iter().enumerate() {
-                    d.push(s, &ids[k..k + 1], &hidden[k * DIM..(k + 1) * DIM]);
+                    d.push(s, &ids[k..k + 1], &hidden[k * d.dim..(k + 1) * d.dim]);
                 }
                 let fed = slots.clone();
                 self.guarded("feeding the drafter", |b| {
@@ -1119,7 +1222,7 @@ impl Backend for NemoChonkBackend<'_> {
     }
     fn quiesce(&mut self) -> Result<(), String> {
         if !self.dead() {
-            self.settle().map_err(|e| e.to_string())?;
+            self.try_settle().map_err(|e| e.to_string())?;
         }
         self.st.sync().map_err(|e| e.to_string())
     }
@@ -1200,6 +1303,20 @@ impl Backend for NemoChonkBackend<'_> {
             }
         }
     }
+    /// Every row of cells ends with a token of its own.
+    fn image_span_tokens(&self, merged: (usize, usize)) -> usize {
+        vision_serve::span_tokens(merged)
+    }
+    fn prefill_mm(&mut self, slot: usize, start: u64, tokens: &[u32], images: &[ImageSpan], candidates: usize) -> RowOutput {
+        if images.is_empty() {
+            return self.prefill(slot, start, tokens, candidates);
+        }
+        if start != 0 {
+            self.record_msg(format!("prefill of slot {slot}: a prompt with images is prefilled from its start"), false);
+            return nan_row(candidates);
+        }
+        vision_serve::prefill_by_slices(|done| self.prefill_slice(slot, tokens, images, done, candidates))
+    }
     fn prefill_slice(
         &mut self,
         slot: usize,
@@ -1212,11 +1329,7 @@ impl Backend for NemoChonkBackend<'_> {
         if !self.enter("prefill") {
             return failed;
         }
-        if !images.is_empty() {
-            self.record_msg(format!("prefill of slot {slot}: this NemoChonk profile serves text only (no vision tower)"), false);
-            return failed;
-        }
-        match self.try_slice(slot, prompt, done, candidates) {
+        match self.try_slice(slot, prompt, images, done, candidates) {
             Ok(s) => s,
             Err(e) => {
                 self.record(&format!("prefill of slot {slot}"), &e);
@@ -1262,9 +1375,7 @@ impl Backend for NemoChonkBackend<'_> {
             return;
         }
         if self.window_complete() {
-            if let Err(e) = self.settle() {
-                self.record(&format!("commit of slot {slot}"), &e);
-            }
+            self.settle(&format!("commit of slot {slot}"));
         }
     }
     fn commit_many(&mut self, commits: &[(usize, usize)]) -> Vec<Option<BackendError>> {
@@ -1281,14 +1392,19 @@ impl Backend for NemoChonkBackend<'_> {
         // next round can fuse waits for it: every other call settles it first
         let defer = self.fusing() && self.window_complete() && self.window.as_ref().is_some_and(|w| w.graphed);
         if !self.dead() && !defer {
-            if let Err(e) = self.settle() {
-                self.record("commit", &e);
-            }
+            self.settle("commit");
         }
         answers
     }
     fn release(&mut self, slot: usize) {
-        if !self.enter("release") {
+        let entered = self.enter("release");
+        if !self.dead() {
+            // over a page pool the slot's pages are the next request's, or an entry's alone
+            #[cfg(test)]
+            self.thaw_slot(slot);
+            self.f.free_slot(slot);
+        }
+        if !entered {
             return;
         }
         if slot < self.slots {
@@ -1321,6 +1437,18 @@ impl Backend for NemoChonkBackend<'_> {
         }
         let positions: Vec<usize> =
             reqs.iter().map(|r| if r.slot < self.slots { self.f.position(r.slot) } else { usize::MAX }).collect();
+        // the round's rows run up to its depth past the trunk's position: over a page pool they need their pages first
+        let depth = self.drafter.as_ref().map_or(0, |d| d.depth);
+        let want: Vec<(usize, usize)> = reqs
+            .iter()
+            .zip(&positions)
+            .filter(|(r, _)| r.slot < self.slots)
+            .map(|(r, &p)| (r.slot, p + r.max.min(depth)))
+            .collect();
+        if let Err(e) = self.f.reserve(&self.st, &want) {
+            self.record("drafting: the pages of the round", &e);
+            return vec![None; reqs.len()];
+        }
         let out = self
             .guarded("drafting", |b| b.drafter.as_mut().expect("checked").round(reqs, &positions))
             .unwrap_or_else(|| vec![None; reqs.len()]);
@@ -1345,21 +1473,26 @@ impl Backend for NemoChonkBackend<'_> {
         out
     }
     fn graph_counters(&self) -> gb_engine::GraphTelemetry {
-        match self.graphs.as_ref() {
-            Some(g) => gb_engine::GraphTelemetry::Counted(gb_engine::GraphCounters {
-                replays: g.replays as u64,
-                captures: g.captures as u64,
-                eager_windows: self.eager_steps,
-                capture_ms: g.capture_time.as_secs_f64() * 1e3,
-                // the fused speculative steps: their graphs' replays and captures, and the block's rounds that ran the phase-one way
-                draft_replays: self.step_graphs.as_ref().map_or(0, |sg| sg.replays as u64),
-                draft_captures: self.step_graphs.as_ref().map_or(0, |sg| sg.captures as u64),
-                draft_eager: self.fused_stats.phase_one,
-                evictions: g.evictions() + self.step_graphs.as_ref().map_or(0, StepGraphs::evictions),
-                ..Default::default()
-            }),
-            None => gb_engine::GraphTelemetry::NoGraphs,
+        let Some(g) = self.graphs.as_ref().map(|g| &g.calls) else { return gb_engine::GraphTelemetry::NoGraphs };
+        let mut c = gb_engine::GraphCounters {
+            replays: g.replays as u64,
+            captures: g.captures as u64,
+            eager_windows: self.eager_steps + g.direct as u64,
+            capture_failures: g.refused.len() as u64,
+            evictions: g.evictions(),
+            capture_ms: g.capture_time.as_secs_f64() * 1e3,
+            // the block's rounds that ran the phase-one way
+            draft_eager: self.fused_stats.phase_one,
+            ..Default::default()
+        };
+        if let Some(steps) = self.step_graphs.as_ref().map(|sg| &sg.calls) {
+            c.draft_replays = steps.replays as u64;
+            c.draft_captures = steps.captures as u64;
+            c.draft_eager += steps.direct as u64;
+            c.capture_failures += steps.refused.len() as u64;
+            c.evictions += steps.evictions();
         }
+        gb_engine::GraphTelemetry::Counted(c)
     }
     fn prefix_store(&self) -> gb_engine::PrefixStore {
         gb_engine::PrefixStore::from_caps(
@@ -1375,7 +1508,15 @@ impl Backend for NemoChonkBackend<'_> {
         self.prefix.as_ref().map_or(0, |p| p.2.free_snapshots())
     }
     fn prefix_free_pages(&self) -> gb_engine::FreePages {
-        gb_engine::FreePages::from_count(self.prefix.as_ref().map(|p| p.2.free_pages()), "no prefix cache at this boot")
+        let store = self.prefix.as_ref().map(|p| &p.2);
+        if store.is_some_and(SnapshotStore::is_pooled) {
+            // a capture shares its slot's pages, so it is never short of them: a count would evict entries for nothing
+            return gb_engine::FreePages::from_count(None, "the entries keep the KV pool's pages");
+        }
+        gb_engine::FreePages::from_count(store.map(SnapshotStore::free_pages), "no prefix cache at this boot")
+    }
+    fn prefix_pool_room(&self) -> Option<gb_engine::PoolRoom> {
+        self.prefix.as_ref().filter(|p| p.2.is_pooled()).and_then(|_| self.f.pool_room())
     }
     /// The slot starts over from the snapshot (its state copied in, position `len`). On an error the slot is left empty and the text
     /// returned: the engine drops the entry and prefills cold from 0.
@@ -1396,11 +1537,13 @@ impl Backend for NemoChonkBackend<'_> {
         if self.dead() {
             return;
         }
+        #[cfg(test)]
+        self.thaw(&handle.pages);
         let Some((_, _, store)) = self.prefix.as_mut() else {
             self.record_msg("prefix release: this backend has no prefix cache".into(), false);
             return;
         };
-        if let Err(e) = store.release(&Snapshot { snap: handle.snap, pages: handle.pages }) {
+        if let Err(e) = self.f.release_snapshot(store, &Snapshot { snap: handle.snap, pages: handle.pages }) {
             self.record("prefix release", &e);
         }
     }
@@ -1418,11 +1561,7 @@ impl Backend for NemoChonkBackend<'_> {
         if !self.enter("prefill") {
             return failed();
         }
-        if !images.is_empty() {
-            self.record_msg(format!("prefill of slot {slot}: this NemoChonk profile serves text only (no vision tower)"), false);
-            return failed();
-        }
-        match self.try_slice_cuts(slot, prompt, done, candidates, cuts) {
+        match self.try_slice_cuts(slot, prompt, images, done, candidates, cuts) {
             Ok(s) => s,
             Err(e) => {
                 self.record(&format!("prefill of slot {slot}"), &e);
@@ -1481,3 +1620,7 @@ pub fn push_row_records(rec: &mut RowRecords, logits: &[f32], vocab: usize, chos
 #[cfg(test)]
 #[path = "tests/backend.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tests/watch.rs"]
+mod watch;

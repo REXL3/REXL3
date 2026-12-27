@@ -654,22 +654,30 @@ GB_EXPORT int gb_moe_router_select(const void* logits, const void* sig, const vo
 // Hy4 decode fast router logits (F16 x, K = 3072, E = 512, rows <= 8): vectorized row-invariant kernel
 // `hy4_router_logits_fast_kernel` (2-warp K-split, 128 blocks on every row count).
 GB_EXPORT int gb_hy4_router_logits_fast(const void* x, const void* gate, void* logits, int rows, void* stream) {
-    if (rows < 1 || rows > 8 || !x || !gate || !logits) return (int)cudaErrorInvalidValue;
+    if (rows < 1 || rows > 64 || !x || !gate || !logits) return (int)cudaErrorInvalidValue;
     cudaStream_t st = gb_stream(stream);
     const __half* xh = static_cast<const __half*>(x);
     const half* g = static_cast<const half*>(gate);
     half* l = static_cast<half*>(logits);
-    if (rows == 1) return launch_hy4_router_logits_fast<1>(xh, g, l, rows, st);
-    if (rows == 2) return launch_hy4_router_logits_fast<2>(xh, g, l, rows, st);
-    if (rows <= 4) return launch_hy4_router_logits_fast<4>(xh, g, l, rows, st);
-    return launch_hy4_router_logits_fast<8>(xh, g, l, rows, st);
+    for (int off = 0; off < rows; off += 8) {
+        const int r = (rows - off < 8) ? (rows - off) : 8;
+        const __half* xr = xh + (size_t)off * 3072;
+        half* lr = l + (size_t)off * 512;
+        int rc = 0;
+        if (r == 1) rc = launch_hy4_router_logits_fast<1>(xr, g, lr, r, st);
+        else if (r == 2) rc = launch_hy4_router_logits_fast<2>(xr, g, lr, r, st);
+        else if (r <= 4) rc = launch_hy4_router_logits_fast<4>(xr, g, lr, r, st);
+        else rc = launch_hy4_router_logits_fast<8>(xr, g, lr, r, st);
+        if (rc != 0) return rc;
+    }
+    return 0;
 }
 
 // Hy4 decode fused selection (`hy4_route_select_fast_kernel` arithmetic + fp32/fp16 weights in one launch): ungrouped only
-// (topk_group == n_group), E == 512, topk <= 16, rows <= 8, fp16 logits, fp32 bias. `wts16` may be null.
+// (topk_group == n_group), E == 512, topk <= 16, fp16 logits, fp32 bias. `wts16` may be null.
 GB_EXPORT int gb_hy4_router_select_fused(const void* logits, const void* bias, void* pick, void* wts, void* wts16, float scale,
                                          int rows, int n_group, int topk_group, int topk, void* stream) {
-    if (rows < 1 || rows > 8 || topk < 1 || topk > 16 || n_group < 1 || n_group != topk_group || !logits || !bias || !pick || !wts)
+    if (rows < 1 || rows > 8192 || topk < 1 || topk > 16 || n_group < 1 || n_group != topk_group || !logits || !bias || !pick || !wts)
         return (int)cudaErrorInvalidValue;
     hy4_router_select_fused_kernel<<<(unsigned)rows, 256, 0, gb_stream(stream)>>>(
         static_cast<const half*>(logits), static_cast<const float*>(bias), static_cast<int*>(pick), static_cast<float*>(wts),

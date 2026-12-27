@@ -102,6 +102,39 @@ mod ffi {
             chain: i32,
             stream: *mut c_void,
         ) -> i32;
+        pub fn gb_b300_moe_pf_tcgen05(
+            x: *const c_void,
+            x_dtype: i32,
+            toff: *const c_void,
+            cnt: *const c_void,
+            spair: *const c_void,
+            tg: *const c_void,
+            tu: *const c_void,
+            td: *const c_void,
+            suh_g: *const c_void,
+            suh_u: *const c_void,
+            svh_g: *const c_void,
+            svh_u: *const c_void,
+            suh_d: *const c_void,
+            svh_d: *const c_void,
+            xs_g_ws: *mut c_void,
+            xs_g_bytes: usize,
+            xs_u_ws: *mut c_void,
+            xs_u_bytes: usize,
+            xd_ws: *mut c_void,
+            xd_bytes: usize,
+            y: *mut c_void,
+            rows: i32,
+            topk: i32,
+            k: i32,
+            n: i32,
+            bits_gu: i32,
+            bits_d: i32,
+            codebook: i32,
+            e: i32,
+            limit: f32,
+            stream: *mut c_void,
+        ) -> i32;
     }
 }
 
@@ -313,6 +346,68 @@ impl MoeExperts {
         unsafe {
             s.run_plan(s.pick.ptr(), rows, experts, st)?;
             mark("plan")?;
+            // B300 (sm_10x) fast path for large prefill chunks (rows >= 2500): coalesced 5-bit EXL3 unpack + fused rot_in
+            // + cublasLt strided-batched tcgen05 (algo 66, F32 out). Reuses xs_g/xs_u/xd with zero extra VRAM.
+            if rows * d.topk >= 180 * d.experts
+                && hidden == 1536
+                && inter == 1536
+                && self.bits_gu == 5
+                && self.bits_d == 5
+                && cb == 2
+            {
+                let rc = ffi::gb_b300_moe_pf_tcgen05(
+                    x.ptr(),
+                    x_dtype as i32,
+                    s.plan_toff.ptr(),
+                    s.plan_cnt.ptr(),
+                    s.spair.ptr(),
+                    self.gate_ptrs.ptr(),
+                    self.up_ptrs.ptr(),
+                    self.down_ptrs.ptr(),
+                    self.suh_g.ptr(),
+                    self.suh_u.ptr(),
+                    self.svh_g.ptr(),
+                    self.svh_u.ptr(),
+                    self.suh_d.ptr(),
+                    self.svh_d.ptr(),
+                    s.xs_g.ptr(),
+                    s.xs_g.bytes(),
+                    s.xs_u.ptr(),
+                    s.xs_u.bytes(),
+                    s.xd.ptr(),
+                    s.xd.bytes(),
+                    s.y_pairs.ptr(),
+                    rows as i32,
+                    topk,
+                    hidden,
+                    inter,
+                    self.bits_gu as i32,
+                    self.bits_d as i32,
+                    cb,
+                    experts,
+                    d.limit,
+                    st.raw(),
+                );
+                if rc == 0 {
+                    mark("gate_up")?;
+                    mark("down")?;
+                    check(pf::gb_moe_pf_combine_f32(
+                        s.y_pairs.ptr(),
+                        s.pick.ptr(),
+                        s.wts_f32.ptr() as *const c_void,
+                        shared.map_or(core::ptr::null(), |b| b.ptr() as *const c_void),
+                        out.ptr(),
+                        rows as i32,
+                        topk,
+                        hidden,
+                        experts,
+                        st.raw(),
+                    ))?;
+                    return mark("combine");
+                } else if rc > 0 {
+                    check(rc)?;
+                }
+            }
             check(ffi::gb_glm_p2m_rotate(
                 x.ptr(),
                 x_dtype as i32,

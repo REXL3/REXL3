@@ -493,7 +493,7 @@ impl MoeRouter {
     /// vectorized 2-warp K-split kernel (`gb_hy4_router_logits_fast`): the same bits at m = 1 and m = 8.
     pub fn logits_hy4_decode(&self, x: &DevBuf, rows: usize, logits: &mut DevBuf, st: &Stream) -> Result<(), CudaError> {
         if rows == 0
-            || rows > 8
+            || rows > 64
             || self.hidden != 3072
             || self.experts != 512
             || x.bytes() < rows * 3072 * 2
@@ -707,6 +707,10 @@ pub fn default_plan(k: usize, n: usize, bits: usize, mats: usize) -> Result<(usi
 
 /// Whether the fused Hy4 decode chain serves this layer and plan: a SHAPE-ONLY guard (hidden == inter == 1536 and the
 /// (2, 4) plan for both projections). It never looks at the row count: every window 1..=128 takes the same kernels.
+fn default_fused_decode() -> bool {
+    !(!crate::rt::device_is_integrated() && matches!(crate::rt::compute_capability(), Some((10, 0 | 3))))
+}
+
 fn fused_hy4_decode_shape(d: &MoeDims, plans: ((usize, usize), (usize, usize))) -> bool {
     d.hidden == 1536 && d.inter == 1536 && plans.0 == (2, 4) && plans.1 == (2, 4)
 }
@@ -990,7 +994,7 @@ impl MoeExperts {
                 own: None,
                 bits_u: bg,
                 split_gu: false,
-                fused_decode: true,
+                fused_decode: default_fused_decode(),
                 bands: vec![band],
             });
         }
@@ -1074,7 +1078,7 @@ impl MoeExperts {
             own: None,
             bits_u: b0.bits_gu,
             split_gu: false,
-            fused_decode: true,
+            fused_decode: default_fused_decode(),
             bands,
         })
     }
@@ -1222,7 +1226,7 @@ impl MoeExperts {
                 own: None,
                 bits_u: bg,
                 split_gu: false,
-                fused_decode: true,
+                fused_decode: default_fused_decode(),
                 bands: vec![band],
             });
         }
@@ -1305,7 +1309,7 @@ impl MoeExperts {
             own: None,
             bits_u: b0.bits_gu,
             split_gu: false,
-            fused_decode: true,
+            fused_decode: default_fused_decode(),
             bands,
         })
     }
@@ -1392,7 +1396,7 @@ impl MoeExperts {
             own: None,
             bits_u: lay.bits_gu,
             split_gu: false,
-            fused_decode: true,
+            fused_decode: default_fused_decode(),
             bands: vec![band],
         })
     }

@@ -48,7 +48,11 @@
 
 #include <type_traits>
 
+#include <cublasLt.h>
+#include <algorithm>
+#include <cstdlib>
 #include "common.cuh"
+#include "cuda_caps.cuh"
 #include "exl3_linear_decode.cuh"
 
 using namespace gbx;
@@ -533,7 +537,8 @@ __global__ void __launch_bounds__(kSliceThreads) slices_kernel(const int* __rest
 // Slices at most for `sorted_rows` padded sorted rows over E experts (one partial slice an expert). CHAIN slices hold
 // kChainGroups * kChainMT tiles (24 tiles: three BM = 128 groups), the legacy path kGroups * kMT (BM = 64).
 long long slice_cap(long long sorted_rows, int E, bool chain) {
-    return sorted_rows / (16 * (chain ? kChainGroups * kChainMT : kGroups * kMT)) + E;
+    const int grps = (chain && gbx_cuda::is_sm_10x()) ? 1 : (chain ? kChainGroups : kGroups);
+    return sorted_rows / (16 * grps * (chain ? kChainMT : kMT)) + E;
 }
 
 template <int K2, int MATS, bool SPLIT, int MT, int ST, int NW, bool CHAIN, int KBK = 64>
@@ -632,9 +637,14 @@ GB_EXPORT long long gb_fn_pf_slice_entries(long long sorted_rows, int E, int cha
 GB_EXPORT int gb_fn_pf_slices(const void* toff, const void* cnt, void* slices, int E, int chain, void* stream) {
     if (E < 1 || E > kSliceThreads || !toff || !cnt || !slices) return (int)cudaErrorInvalidValue;
     cudaStream_t st = gb_stream(stream);
-    if (chain)
-        slices_kernel<kChainGroups * kChainMT><<<1, kSliceThreads, 0, st>>>(static_cast<const int*>(toff), static_cast<const int*>(cnt),
-                                                                             static_cast<int4*>(slices), E);
+    if (chain) {
+        if (gbx_cuda::is_sm_10x())
+            slices_kernel<kChainMT><<<1, kSliceThreads, 0, st>>>(static_cast<const int*>(toff), static_cast<const int*>(cnt),
+                                                                 static_cast<int4*>(slices), E);
+        else
+            slices_kernel<kChainGroups * kChainMT><<<1, kSliceThreads, 0, st>>>(static_cast<const int*>(toff), static_cast<const int*>(cnt),
+                                                                                 static_cast<int4*>(slices), E);
+    }
     else
         slices_kernel<kGroups * kMT><<<1, kSliceThreads, 0, st>>>(static_cast<const int*>(toff), static_cast<const int*>(cnt),
                                                                   static_cast<int4*>(slices), E);
@@ -671,4 +681,384 @@ GB_EXPORT int gb_fn_pf_down(const void* ad, const void* td, const void* slices, 
                  K / 16 / (4 * sk), 0.f};
     const bool ch = chain != 0;
     return dispatch<1>(bits, sk > 1, ch, a, slice_cap(sorted_rows, E, ch), gb_stream(stream));
+}
+
+
+// ==============================================================================
+// B300 (sm_10x) High-Throughput Prefill MoE via Coalesced EXL3 Unpack + Fused rot_in
+// + cublasLt Strided-Batched tcgen05 (algo 66, F16xF16 -> F32, splitK=1, ws=0).
+// ==============================================================================
+namespace b300_moe_pf {
+
+template <int K2, int CB>
+__global__ void unpack_exl3_fast_kernel(
+    const uint64_t* __restrict__ t_ptrs, const int* __restrict__ active_eids,
+    half* __restrict__ W_out, int num_e, int K, int N) {
+    constexpr int TW = tile_words<K2>();
+    const int tiles_n = N >> 4;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int e_local = blockIdx.z, kt = blockIdx.y;
+    const int nt0 = blockIdx.x * 16 + warp * 4;
+    if (e_local >= num_e || nt0 >= tiles_n) return;
+    const int e = active_eids[e_local];
+    const uint32_t* Tbase = reinterpret_cast<const uint32_t*>(t_ptrs[e]) + ((size_t)kt * tiles_n + nt0) * TW;
+    int lword, boff;
+    lane_start<K2>(lane, lword, boff);
+    const int w0 = lword, w1 = (lword + 1) % TW, w2 = (lword + 2) % TW;
+    __shared__ __align__(16) uint32_t s_raw[4][160];
+    __shared__ __align__(16) uint32_t s_out[4][16][8];
+    *reinterpret_cast<uint4*>(&s_raw[warp][lane * 4]) = __ldg(reinterpret_cast<const uint4*>(Tbase) + lane);
+    if (lane < 8) *reinterpret_cast<uint4*>(&s_raw[warp][128 + lane * 4]) = __ldg(reinterpret_cast<const uint4*>(Tbase) + 32 + lane);
+    __syncwarp();
+    const int c0 = lane >> 2, r2 = lane & 3, c = lane >> 1, half_k = lane & 1;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t* tb = &s_raw[warp][j * TW];
+        uint32_t w[3] = {tb[w0], tb[w1], tb[w2]};
+        uint32_t b0[2], b1[2];
+        decode_lane_at<K2, CB>(w, boff, b0, b1);
+        s_out[warp][c0][r2] = b0[0];
+        s_out[warp][c0][r2 + 4] = b0[1];
+        s_out[warp][c0 + 8][r2] = b1[0];
+        s_out[warp][c0 + 8][r2 + 4] = b1[1];
+        __syncwarp();
+        half* dst = W_out + ((size_t)e_local * N + (nt0 + j) * 16 + c) * K + kt * 16 + half_k * 8;
+        *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(&s_out[warp][c][half_k * 4]);
+        __syncwarp();
+    }
+}
+
+__global__ void rot_gather_chunk_kernel(
+    const void* __restrict__ x, int x_dtype, const int* __restrict__ spair,
+    const half* __restrict__ suh, const int* __restrict__ eids,
+    const int* __restrict__ row0_arr, const int* __restrict__ cnt_arr,
+    half* __restrict__ a_pad, int num_e, int n_pad, int K, int topk) {
+    const int e_local = blockIdx.z;
+    const int nb = blockIdx.x;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int r = blockIdx.y * 8 + warp;
+    if (e_local >= num_e || r >= n_pad) return;
+    const int col0 = nb * 128;
+    half* dst = a_pad + ((size_t)e_local * n_pad + r) * K + col0 + lane * 4;
+    if (r >= cnt_arr[e_local]) {
+        *reinterpret_cast<uint2*>(dst) = make_uint2(0, 0);
+        return;
+    }
+    const int srow = row0_arr[e_local] + r;
+    const int p = spair[srow];
+    if (p < 0) {
+        *reinterpret_cast<uint2*>(dst) = make_uint2(0, 0);
+        return;
+    }
+    const int tok = p / topk;
+    const int e = eids[e_local];
+    float xv[4];
+    if (x_dtype == 0) {
+        const uint2 xu = __ldg(reinterpret_cast<const uint2*>(static_cast<const half*>(x) + (size_t)tok * K + col0 + lane * 4));
+        const half* xh = reinterpret_cast<const half*>(&xu);
+        xv[0] = __half2float(xh[0]); xv[1] = __half2float(xh[1]);
+        xv[2] = __half2float(xh[2]); xv[3] = __half2float(xh[3]);
+    } else if (x_dtype == 2) {
+        const float4 xf = __ldg(reinterpret_cast<const float4*>(static_cast<const float*>(x) + (size_t)tok * K + col0 + lane * 4));
+        xv[0] = xf.x; xv[1] = xf.y; xv[2] = xf.z; xv[3] = xf.w;
+    } else {
+        const uint2 xu = __ldg(reinterpret_cast<const uint2*>(static_cast<const uint16_t*>(x) + (size_t)tok * K + col0 + lane * 4));
+        const uint16_t* xb = reinterpret_cast<const uint16_t*>(&xu);
+        for (int j = 0; j < 4; ++j) { uint32_t u = (uint32_t)xb[j] << 16; xv[j] = *reinterpret_cast<const float*>(&u); }
+    }
+    const uint2 su = __ldg(reinterpret_cast<const uint2*>(suh + (size_t)e * K + col0 + lane * 4));
+    const half* sh = reinterpret_cast<const half*>(&su);
+    xv[0] *= __half2float(sh[0]); xv[1] *= __half2float(sh[1]);
+    xv[2] *= __half2float(sh[2]); xv[3] *= __half2float(sh[3]);
+    fwht128(xv, lane);
+    half out_h[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) out_h[j] = __float2half_rn(xv[j] * HAD_SCALE);
+    *reinterpret_cast<uint2*>(dst) = *reinterpret_cast<uint2*>(out_h);
+}
+
+__global__ void epilogue_gu_chunk_kernel(
+    const float* __restrict__ yg, const float* __restrict__ yu,
+    const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
+    const int* __restrict__ eids, const int* __restrict__ cnt_arr,
+    half* __restrict__ ad_pad, int num_e, int n_pad, int N, float limit) {
+    const int e_local = blockIdx.z, nb = blockIdx.x;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int r = blockIdx.y * 8 + warp;
+    if (e_local >= num_e || r >= n_pad) return;
+    const int col0 = nb * 128;
+    const size_t y_off = ((size_t)e_local * n_pad + r) * N + col0 + lane * 4;
+    if (r >= cnt_arr[e_local]) {
+        *reinterpret_cast<uint2*>(ad_pad + y_off) = make_uint2(0, 0);
+        return;
+    }
+    const int e = eids[e_local];
+    const float4 g4 = *reinterpret_cast<const float4*>(yg + y_off);
+    const float4 u4 = *reinterpret_cast<const float4*>(yu + y_off);
+    float vg[4] = {g4.x, g4.y, g4.z, g4.w}, vu[4] = {u4.x, u4.y, u4.z, u4.w};
+    fwht128(vg, lane);
+    fwht128(vu, lane);
+    const uint2 sg_u = __ldg(reinterpret_cast<const uint2*>(svh_g + (size_t)e * N + col0 + lane * 4));
+    const uint2 su_u = __ldg(reinterpret_cast<const uint2*>(svh_u + (size_t)e * N + col0 + lane * 4));
+    const uint2 sd_u = __ldg(reinterpret_cast<const uint2*>(suh_d + (size_t)e * N + col0 + lane * 4));
+    const half* sg = reinterpret_cast<const half*>(&sg_u);
+    const half* su = reinterpret_cast<const half*>(&su_u);
+    const half* sd = reinterpret_cast<const half*>(&sd_u);
+    float vd[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float gg = vg[j] * HAD_SCALE * __half2float(sg[j]);
+        float u = vu[j] * HAD_SCALE * __half2float(su[j]);
+        float xx = silu_f(gg);
+        if (limit > 0.0f) { xx = fminf(xx, limit); u = fminf(fmaxf(u, -limit), limit); }
+        vd[j] = (xx * u) * __half2float(sd[j]);
+    }
+    fwht128(vd, lane);
+    half out_h[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) out_h[j] = __float2half_rn(vd[j] * HAD_SCALE);
+    *reinterpret_cast<uint2*>(ad_pad + y_off) = *reinterpret_cast<uint2*>(out_h);
+}
+
+__global__ void epilogue_down_chunk_kernel(
+    const float* __restrict__ yd, const half* __restrict__ svh_d,
+    const int* __restrict__ eids, const int* __restrict__ row0_arr, const int* __restrict__ cnt_arr,
+    const int* __restrict__ spair, float* __restrict__ y, int num_e, int n_pad, int K) {
+    const int e_local = blockIdx.z, nb = blockIdx.x;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int r = blockIdx.y * 8 + warp;
+    if (e_local >= num_e || r >= cnt_arr[e_local]) return;
+    const int p = spair[row0_arr[e_local] + r];
+    if (p < 0) return;
+    const int e = eids[e_local], col0 = nb * 128;
+    const float4 d4 = *reinterpret_cast<const float4*>(yd + ((size_t)e_local * n_pad + r) * K + col0 + lane * 4);
+    float v[4] = {d4.x, d4.y, d4.z, d4.w};
+    fwht128(v, lane);
+    const uint2 sd_u = __ldg(reinterpret_cast<const uint2*>(svh_d + (size_t)e * K + col0 + lane * 4));
+    const half* sd = reinterpret_cast<const half*>(&sd_u);
+    float4 out4 = make_float4(
+        v[0] * HAD_SCALE * __half2float(sd[0]),
+        v[1] * HAD_SCALE * __half2float(sd[1]),
+        v[2] * HAD_SCALE * __half2float(sd[2]),
+        v[3] * HAD_SCALE * __half2float(sd[3]));
+    __stcs(reinterpret_cast<float4*>(y + (size_t)p * K + col0 + lane * 4), out4);
+}
+
+struct MoeLtState {
+    cublasLtHandle_t lt = nullptr;
+    cublasLtMatmulDesc_t desc = nullptr;
+    cublasLtMatrixLayout_t la = nullptr, lb = nullptr, lc = nullptr;
+    cublasLtMatmulAlgo_t algo = {};
+    int* d_meta = nullptr;
+    int* h_meta_pin = nullptr;
+    int cur_k = 0, cur_n = 0;
+    bool ready = false;
+};
+
+MoeLtState& lt_state() {
+    static thread_local MoeLtState s;
+    return s;
+}
+
+bool ensure_lt(MoeLtState& s, int K, int N) {
+    if (s.ready && s.cur_k == K && s.cur_n == N) return true;
+    if (!s.lt && cublasLtCreate(&s.lt) != CUBLAS_STATUS_SUCCESS) return false;
+    if (s.desc) cublasLtMatmulDescDestroy(s.desc);
+    if (s.la) cublasLtMatrixLayoutDestroy(s.la);
+    if (s.lb) cublasLtMatrixLayoutDestroy(s.lb);
+    if (s.lc) cublasLtMatrixLayoutDestroy(s.lc);
+    s.desc = nullptr; s.la = s.lb = s.lc = nullptr; s.ready = false;
+    if (cublasLtMatmulDescCreate(&s.desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) return false;
+    cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
+    cublasLtMatmulDescSetAttribute(s.desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
+    cublasLtMatmulDescSetAttribute(s.desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
+    if (cublasLtMatrixLayoutCreate(&s.la, CUDA_R_16F, K, N, K) != CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatrixLayoutCreate(&s.lb, CUDA_R_16F, K, 256, K) != CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatrixLayoutCreate(&s.lc, CUDA_R_32F, N, 256, N) != CUBLAS_STATUS_SUCCESS) return false;
+    int b0 = 32;
+    int64_t sa = (int64_t)N * K, sb = (int64_t)K * 256, sc = (int64_t)N * 256;
+    cublasLtMatrixLayoutSetAttribute(s.la, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &b0, sizeof(b0));
+    cublasLtMatrixLayoutSetAttribute(s.lb, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &b0, sizeof(b0));
+    cublasLtMatrixLayoutSetAttribute(s.lc, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &b0, sizeof(b0));
+    cublasLtMatrixLayoutSetAttribute(s.la, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &sa, sizeof(sa));
+    cublasLtMatrixLayoutSetAttribute(s.lb, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &sb, sizeof(sb));
+    cublasLtMatrixLayoutSetAttribute(s.lc, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &sc, sizeof(sc));
+    cublasLtMatmulPreference_t pref = nullptr;
+    if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) return false;
+    size_t zero_ws = 0;
+    cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &zero_ws, sizeof(zero_ws));
+    cublasLtMatmulHeuristicResult_t hres[8]; int found = 0;
+    cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(s.lt, s.desc, s.la, s.lb, s.lc, s.lc, pref, 8, hres, &found);
+    cublasLtMatmulPreferenceDestroy(pref);
+    if (hs != CUBLAS_STATUS_SUCCESS || found == 0) return false;
+    int pick = -1;
+    for (int i = 0; i < found; ++i) {
+        uint32_t id = 0, sk = 0, red = 0; size_t sz = 0;
+        cublasLtMatmulAlgoConfigGetAttribute(&hres[i].algo, CUBLASLT_ALGO_CONFIG_ID, &id, sizeof(id), &sz);
+        cublasLtMatmulAlgoConfigGetAttribute(&hres[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sk, sizeof(sk), &sz);
+        cublasLtMatmulAlgoConfigGetAttribute(&hres[i].algo, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, &red, sizeof(red), &sz);
+        if (sk == 1 && red == CUBLASLT_REDUCTION_SCHEME_NONE && hres[i].workspaceSize == 0) {
+            if (id == 66) { pick = i; break; }
+            if (pick < 0) pick = i;
+        }
+    }
+    if (pick < 0) return false;
+    s.algo = hres[pick].algo;
+    if (!s.d_meta && cudaMalloc(&s.d_meta, 3 * 512 * sizeof(int)) != cudaSuccess) return false;
+    if (!s.h_meta_pin && cudaHostAlloc(&s.h_meta_pin, 5 * 512 * sizeof(int), cudaHostAllocDefault) != cudaSuccess) return false;
+    s.cur_k = K; s.cur_n = N; s.ready = true;
+    return true;
+}
+
+bool run_lt_batch(MoeLtState& s, int n_e, int n_pad, int K, int N, const half* A, const half* B, float* C, cudaStream_t st) {
+    uint64_t n64 = (uint64_t)n_pad;
+    int64_t sb = (int64_t)K * n_pad, sc = (int64_t)N * n_pad;
+    if (cublasLtMatrixLayoutSetAttribute(s.la, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &n_e, sizeof(n_e)) != CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatrixLayoutSetAttribute(s.lb, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &n_e, sizeof(n_e)) != CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatrixLayoutSetAttribute(s.lc, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &n_e, sizeof(n_e)) != CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatrixLayoutSetAttribute(s.lb, CUBLASLT_MATRIX_LAYOUT_COLS, &n64, sizeof(n64)) != CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatrixLayoutSetAttribute(s.lc, CUBLASLT_MATRIX_LAYOUT_COLS, &n64, sizeof(n64)) != CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatrixLayoutSetAttribute(s.lb, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &sb, sizeof(sb)) != CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatrixLayoutSetAttribute(s.lc, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &sc, sizeof(sc)) != CUBLAS_STATUS_SUCCESS)
+        return false;
+    const float alpha = 1.0f, beta = 0.0f;
+    return cublasLtMatmul(s.lt, s.desc, &alpha, A, s.la, B, s.lb, &beta, C, s.lc, C, s.lc, &s.algo, nullptr, 0, st) == CUBLAS_STATUS_SUCCESS;
+}
+
+}  // namespace b300_moe_pf
+
+GB_EXPORT int gb_b300_moe_pf_tcgen05(
+    const void* x, int x_dtype, const void* toff, const void* cnt, const void* spair,
+    const void* tg, const void* tu, const void* td,
+    const void* suh_g, const void* suh_u, const void* svh_g, const void* svh_u,
+    const void* suh_d, const void* svh_d,
+    void* xs_g_ws, size_t xs_g_bytes, void* xs_u_ws, size_t xs_u_bytes, void* xd_ws, size_t xd_bytes,
+    void* y, int rows, int topk, int K, int N, int bits_gu, int bits_d, int codebook, int E, float limit, void* stream) {
+    if (!gbx_cuda::is_sm_10x()) return -1;
+    if ((long long)rows * topk < 180LL * E || K != 1536 || N != 1536 || bits_gu != 5 || bits_d != 5 || codebook != CB_MUL1 || E < 1 || E > 512)
+        return -1;
+    static int env_on = -1;
+    if (env_on < 0) {
+        const char* v = getenv("REXL3_B300_MOE_PF");
+        env_on = (v && (v[0] == '0' || v[0] == 'f' || v[0] == 'F')) ? 0 : 1;
+    }
+    if (!env_on) return -1;
+
+    constexpr int CH = 32;
+    const size_t w_bytes = ((size_t)CH * N * K * sizeof(half) + 255) & ~size_t(255);
+    if (xs_g_bytes <= w_bytes) return -1;
+    const size_t apad_avail = xs_g_bytes - w_bytes;
+    const size_t max_npad_a = apad_avail / ((size_t)CH * K * sizeof(half));
+    const size_t max_npad_y = std::min(xs_u_bytes, xd_bytes) / ((size_t)CH * N * sizeof(float));
+    const int max_npad = (int)std::min(max_npad_a, max_npad_y);
+    if (max_npad < 64) return -1;
+
+    b300_moe_pf::MoeLtState& s = b300_moe_pf::lt_state();
+    if (!b300_moe_pf::ensure_lt(s, K, N)) return -1;
+    cudaStream_t st = gb_stream(stream);
+
+    int* h_toff = s.h_meta_pin;
+    int* h_cnt = s.h_meta_pin + 512;
+    cudaError_t ce = cudaMemcpyAsync(h_toff, toff, (size_t)E * sizeof(int), cudaMemcpyDeviceToHost, st);
+    if (ce != cudaSuccess) return (int)ce;
+    ce = cudaMemcpyAsync(h_cnt, cnt, (size_t)E * sizeof(int), cudaMemcpyDeviceToHost, st);
+    if (ce != cudaSuccess) return (int)ce;
+    ce = cudaStreamSynchronize(st);
+    if (ce != cudaSuccess) return (int)ce;
+
+    int act[512]; int n_act = 0;
+    for (int e = 0; e < E; ++e) if (h_cnt[e] > 0) act[n_act++] = e;
+    if (n_act == 0) return 0;
+    std::sort(act, act + n_act, [&](int a, int b) { return h_cnt[a] > h_cnt[b]; });
+    const int max_c = (h_cnt[act[0]] + 15) & ~15;
+    if (max_c > max_npad) return -1;
+
+    int* h_eids = s.h_meta_pin + 2 * 512;
+    int* h_row0 = s.h_meta_pin + 3 * 512;
+    int* h_ecnt = s.h_meta_pin + 4 * 512;
+    for (int i = 0; i < n_act; ++i) {
+        const int e = act[i];
+        h_eids[i] = e;
+        h_row0[i] = h_toff[e] * 16;
+        h_ecnt[i] = h_cnt[e];
+    }
+    int* d_eids = s.d_meta;
+    int* d_row0 = s.d_meta + 512;
+    int* d_ecnt = s.d_meta + 2 * 512;
+    ce = cudaMemcpyAsync(d_eids, h_eids, (size_t)n_act * sizeof(int), cudaMemcpyHostToDevice, st);
+    if (ce != cudaSuccess) return (int)ce;
+    ce = cudaMemcpyAsync(d_row0, h_row0, (size_t)n_act * sizeof(int), cudaMemcpyHostToDevice, st);
+    if (ce != cudaSuccess) return (int)ce;
+    ce = cudaMemcpyAsync(d_ecnt, h_ecnt, (size_t)n_act * sizeof(int), cudaMemcpyHostToDevice, st);
+    if (ce != cudaSuccess) return (int)ce;
+
+    half* d_w = static_cast<half*>(xs_g_ws);
+    half* d_apad = reinterpret_cast<half*>(static_cast<unsigned char*>(xs_g_ws) + w_bytes);
+    float* d_y0 = static_cast<float*>(xs_u_ws);
+    float* d_y1 = static_cast<float*>(xd_ws);
+
+    for (int base = 0; base < n_act; base += CH) {
+        const int n_e = (n_act - base < CH) ? (n_act - base) : CH;
+        const int n_pad = (h_ecnt[base] + 15) & ~15;
+        const int* ce_p = d_eids + base;
+        const int* cr_p = d_row0 + base;
+        const int* cc_p = d_ecnt + base;
+        b300_moe_pf::unpack_exl3_fast_kernel<10, CB_MUL1><<<dim3(N / 256, K / 16, n_e), 128, 0, st>>>(
+            static_cast<const uint64_t*>(tg), ce_p, d_w, n_e, K, N);
+        b300_moe_pf::rot_gather_chunk_kernel<<<dim3(K / 128, (n_pad + 7) / 8, n_e), 256, 0, st>>>(
+            x, x_dtype, static_cast<const int*>(spair), static_cast<const half*>(suh_g),
+            ce_p, cr_p, cc_p, d_apad, n_e, n_pad, K, topk);
+        if (!b300_moe_pf::run_lt_batch(s, n_e, n_pad, K, N, d_w, d_apad, d_y0, st)) return -1;
+
+        b300_moe_pf::unpack_exl3_fast_kernel<10, CB_MUL1><<<dim3(N / 256, K / 16, n_e), 128, 0, st>>>(
+            static_cast<const uint64_t*>(tu), ce_p, d_w, n_e, K, N);
+        b300_moe_pf::rot_gather_chunk_kernel<<<dim3(K / 128, (n_pad + 7) / 8, n_e), 256, 0, st>>>(
+            x, x_dtype, static_cast<const int*>(spair), static_cast<const half*>(suh_u),
+            ce_p, cr_p, cc_p, d_apad, n_e, n_pad, K, topk);
+        if (!b300_moe_pf::run_lt_batch(s, n_e, n_pad, K, N, d_w, d_apad, d_y1, st)) return -1;
+
+        b300_moe_pf::epilogue_gu_chunk_kernel<<<dim3(N / 128, (n_pad + 7) / 8, n_e), 256, 0, st>>>(
+            d_y0, d_y1, static_cast<const half*>(svh_g), static_cast<const half*>(svh_u), static_cast<const half*>(suh_d),
+            ce_p, cc_p, d_apad, n_e, n_pad, N, limit);
+
+        b300_moe_pf::unpack_exl3_fast_kernel<10, CB_MUL1><<<dim3(K / 256, N / 16, n_e), 128, 0, st>>>(
+            static_cast<const uint64_t*>(td), ce_p, d_w, n_e, N, K);
+        if (!b300_moe_pf::run_lt_batch(s, n_e, n_pad, N, K, d_w, d_apad, d_y0, st)) return -1;
+
+        b300_moe_pf::epilogue_down_chunk_kernel<<<dim3(K / 128, (n_pad + 7) / 8, n_e), 256, 0, st>>>(
+            d_y0, static_cast<const half*>(svh_d), ce_p, cr_p, cc_p,
+            static_cast<const int*>(spair), static_cast<float*>(y), n_e, n_pad, K);
+    }
+    return GB_CHECK_LAUNCH();
+}
+
+GB_EXPORT int gb_b300_moe_pf_prewarm(void* stream) {
+    if (!gbx_cuda::is_sm_10x()) return 0;
+    cudaFuncAttributes attr = {};
+    (void)cudaFuncGetAttributes(&attr, slices_kernel<kChainMT>);
+    (void)cudaFuncGetAttributes(&attr, gemm_kernel<10, 2, false, kChainMT, kChainST, 16, true, kChainBK>);
+    (void)cudaFuncGetAttributes(&attr, gemm_kernel<10, 1, false, kChainMT, kChainST, 8, true, kChainBK>);
+    (void)cudaFuncGetAttributes(&attr, b300_moe_pf::unpack_exl3_fast_kernel<10, CB_MUL1>);
+    (void)cudaFuncGetAttributes(&attr, b300_moe_pf::rot_gather_chunk_kernel);
+    (void)cudaFuncGetAttributes(&attr, b300_moe_pf::epilogue_gu_chunk_kernel);
+    (void)cudaFuncGetAttributes(&attr, b300_moe_pf::epilogue_down_chunk_kernel);
+    b300_moe_pf::MoeLtState& s = b300_moe_pf::lt_state();
+    if (b300_moe_pf::ensure_lt(s, 1536, 1536)) {
+        void* tmp = nullptr;
+        const size_t w_sz = 1536ULL * 1536ULL * sizeof(half);
+        const size_t a_sz = 1536ULL * 16ULL * sizeof(half);
+        const size_t y_sz = 1536ULL * 16ULL * sizeof(float);
+        const size_t tot = w_sz + a_sz + y_sz + 1024;
+        if (cudaMalloc(&tmp, tot) == cudaSuccess) {
+            cudaStream_t st = gb_stream(stream);
+            (void)cudaMemsetAsync(tmp, 0, tot, st);
+            half* d_w = static_cast<half*>(tmp);
+            half* d_a = reinterpret_cast<half*>(static_cast<unsigned char*>(tmp) + ((w_sz + 255) & ~size_t(255)));
+            float* d_y = reinterpret_cast<float*>(reinterpret_cast<unsigned char*>(d_a) + ((a_sz + 255) & ~size_t(255)));
+            (void)b300_moe_pf::run_lt_batch(s, 1, 16, 1536, 1536, d_w, d_a, d_y, st);
+            (void)cudaStreamSynchronize(st);
+            (void)cudaFree(tmp);
+        }
+    }
+    return 0;
 }

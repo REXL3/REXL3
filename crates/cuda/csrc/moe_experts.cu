@@ -29,6 +29,7 @@
 #include <stdint.h>
 
 #include "common.cuh"
+#include "cuda_caps.cuh"
 #include "exl3_linear_decode.cuh"
 #include "pdl.cuh"
 
@@ -259,7 +260,13 @@ __device__ __forceinline__ void step_lane_words(const uint32_t (&raw)[step_regs<
 // whose pdl_wait() returns (group complete, writes visible) before its pdl_trigger() admits this grid, so ucount is final and
 // nothing this grid waits for writes it.
 template <int K2, int CB, int WK, int NJ = 8>
-__global__ void __launch_bounds__(WK * 32, NJ == 4 ? (WK <= 4 ? 4 : 2) : (WK <= 4 ? 3 : 2)) moe_gemv_kernel(
+__global__ void __launch_bounds__(WK * 32,
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 1030)
+    (K2 == 10 && NJ == 4 && WK == 4) ? 6 : (NJ == 4 ? (WK <= 4 ? 4 : 2) : (WK <= 4 ? 3 : 2))
+#else
+    NJ == 4 ? (WK <= 4 ? 4 : 2) : (WK <= 4 ? 3 : 2)
+#endif
+) moe_gemv_kernel(
     const half* __restrict__ X0, const half* __restrict__ X1, const uint64_t* __restrict__ TP0,
     const uint64_t* __restrict__ TP1, const int* __restrict__ uids, const int* __restrict__ ucount,
     const int* __restrict__ mcount, const int* __restrict__ members, float* __restrict__ Z, int K, int N, int P, int SK) {
@@ -316,34 +323,67 @@ __global__ void __launch_bounds__(WK * 32, NJ == 4 ? (WK <= 4 ? 4 : 2) : (WK <= 
                     for (int c = 0; c < 4; ++c) acc[i][h][c] = 0.f;
 
             const uint32_t* tile = tiles + (size_t)kt0 * stride_k;
-            constexpr bool PF = K2 <= 12;
-            constexpr int SR = step_regs<K2, NJ>();
-            uint32_t cur[PF ? SR : 1], nxt[PF ? SR : 1];
-            if constexpr (PF) load_step_at<K2, NJ>(tile, lane, wstart, cur);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 1030)
+            if constexpr (K2 == 10 && NJ == 4) {
+                // B300 (sm_10x) 0-ULP 4-tile __ldg MLP path: drops SHFL.IDX + prefetch regs (116 -> <=80 regs, 24 warps/SM).
+                const int w0 = wstart[0], w1 = wstart[1], w2 = wstart[2];
 #pragma unroll 1
-            for (int i = 0; i < per_warp; ++i) {
-                const int kt = kt0 + i;
-                uint32_t a[4];
-                a[0] = __ldg(reinterpret_cast<const uint32_t*>(x0 + kt * 16 + 2 * t));
-                a[1] = __ldg(reinterpret_cast<const uint32_t*>(x1 + kt * 16 + 2 * t));
-                a[2] = __ldg(reinterpret_cast<const uint32_t*>(x0 + kt * 16 + 2 * t + 8));
-                a[3] = __ldg(reinterpret_cast<const uint32_t*>(x1 + kt * 16 + 2 * t + 8));
-                if constexpr (PF) {
-                    if (i + 1 < per_warp) load_step_at<K2, NJ>(tile + (size_t)(i + 1) * stride_k, lane, wstart, nxt);
-                }
+                for (int i = 0; i < per_warp; ++i) {
+                    const int kt = kt0 + i;
+                    uint32_t a[4];
+                    a[0] = __ldg(reinterpret_cast<const uint32_t*>(x0 + kt * 16 + 2 * t));
+                    a[1] = __ldg(reinterpret_cast<const uint32_t*>(x1 + kt * 16 + 2 * t));
+                    a[2] = __ldg(reinterpret_cast<const uint32_t*>(x0 + kt * 16 + 2 * t + 8));
+                    a[3] = __ldg(reinterpret_cast<const uint32_t*>(x1 + kt * 16 + 2 * t + 8));
+                    const uint32_t* row_t = tile + (size_t)i * stride_k;
+                    uint32_t ws[NJ][3];
 #pragma unroll
-                for (int j = 0; j < NJ; ++j) {
-                    uint32_t w[LW];
-                    if constexpr (PF) step_lane_words<K2, NJ>(cur, j, lane, prev, wstart, w);
-                    else ldg_lane_words_at<K2>(tile + (size_t)i * stride_k + j * TW, lword, w);
-                    uint32_t b0[2], b1[2];
-                    decode_lane_at<K2, CB>(w, boff, b0, b1);
-                    mma16816(acc[j][0], a, b0);
-                    mma16816(acc[j][1], a, b1);
-                }
-                if constexpr (PF) {
+                    for (int j = 0; j < NJ; ++j) {
+                        const uint32_t* tj = row_t + j * TW;
+                        ws[j][0] = __ldg(tj + w0);
+                        ws[j][1] = __ldg(tj + w1);
+                        ws[j][2] = __ldg(tj + w2);
+                    }
 #pragma unroll
-                    for (int q = 0; q < SR; ++q) cur[q] = nxt[q];
+                    for (int j = 0; j < NJ; ++j) {
+                        uint32_t b0[2], b1[2];
+                        decode_lane_at<K2, CB>(ws[j], boff, b0, b1);
+                        mma16816(acc[j][0], a, b0);
+                        mma16816(acc[j][1], a, b1);
+                    }
+                }
+            } else
+#endif
+            {
+                constexpr bool PF = K2 <= 12;
+                constexpr int SR = step_regs<K2, NJ>();
+                uint32_t cur[PF ? SR : 1], nxt[PF ? SR : 1];
+                if constexpr (PF) load_step_at<K2, NJ>(tile, lane, wstart, cur);
+#pragma unroll 1
+                for (int i = 0; i < per_warp; ++i) {
+                    const int kt = kt0 + i;
+                    uint32_t a[4];
+                    a[0] = __ldg(reinterpret_cast<const uint32_t*>(x0 + kt * 16 + 2 * t));
+                    a[1] = __ldg(reinterpret_cast<const uint32_t*>(x1 + kt * 16 + 2 * t));
+                    a[2] = __ldg(reinterpret_cast<const uint32_t*>(x0 + kt * 16 + 2 * t + 8));
+                    a[3] = __ldg(reinterpret_cast<const uint32_t*>(x1 + kt * 16 + 2 * t + 8));
+                    if constexpr (PF) {
+                        if (i + 1 < per_warp) load_step_at<K2, NJ>(tile + (size_t)(i + 1) * stride_k, lane, wstart, nxt);
+                    }
+#pragma unroll
+                    for (int j = 0; j < NJ; ++j) {
+                        uint32_t w[LW];
+                        if constexpr (PF) step_lane_words<K2, NJ>(cur, j, lane, prev, wstart, w);
+                        else ldg_lane_words_at<K2>(tile + (size_t)i * stride_k + j * TW, lword, w);
+                        uint32_t b0[2], b1[2];
+                        decode_lane_at<K2, CB>(w, boff, b0, b1);
+                        mma16816(acc[j][0], a, b0);
+                        mma16816(acc[j][1], a, b1);
+                    }
+                    if constexpr (PF) {
+#pragma unroll
+                        for (int q = 0; q < SR; ++q) cur[q] = nxt[q];
+                    }
                 }
             }
 
@@ -503,14 +543,23 @@ __global__ void __launch_bounds__(32 * kMaxTopK) down_combine_kernel(
 // partials are ever written or read. Every operation order (tile order in the warp, warp sum, split sum, FWHT,
 // scales, SiLU / clamps, slot sum + shared last) is the old chain's.
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__device__ __forceinline__ void moe_cp_async16(void* smem_ptr, const void* glob_ptr) {
+    const uint32_t s = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(s), "l"(glob_ptr));
+}
+#endif
+
 // One warp's K-slice of a 16-row pass: acc[NJ][2][4] += x @ tile over this warp's `per_warp` tiles, with the old
 // moe_gemv_kernel's exact load, prefetch, decode and mma order (--fmad=false, one mma per tile and column pair).
+// For 5-bit (K2 == 10, NJ == 4) on sm_80+, stages 4 contiguous 40-word tiles (640 B = 40 x 16 B) via a 2-stage
+// cp.async.cg SMEM double-buffer, eliminating 24 SHFL.IDX instructions/step and dropping register pressure (0-ULP).
 template <int K2, int CB, int NJ>
 __device__ __forceinline__ void gemv_fused_acc(const half* __restrict__ x0, const half* __restrict__ x1,
                                                const uint32_t* __restrict__ tiles, int per_warp, int kt0,
                                                long long stride_k, int lane, int t, int lword, int boff,
                                                const int (&wstart)[lane_words<K2>()], bool prev,
-                                               float (&acc)[NJ][2][4]) {
+                                               float (&acc)[NJ][2][4], uint32_t* k10_smem_warp = nullptr) {
     constexpr int TW = tile_words<K2>();
 #pragma unroll
     for (int i = 0; i < NJ; ++i)
@@ -519,6 +568,44 @@ __device__ __forceinline__ void gemv_fused_acc(const half* __restrict__ x0, cons
 #pragma unroll
             for (int c = 0; c < 4; ++c) acc[i][h][c] = 0.f;
     const uint32_t* tile = tiles + (size_t)kt0 * stride_k;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    if constexpr (K2 == 10 && NJ == 4) {
+        if (k10_smem_warp != nullptr && per_warp > 0) {
+            auto issue = [&](int buf, const uint32_t* src) {
+                uint32_t* dst = k10_smem_warp + buf * 160;
+                moe_cp_async16(dst + lane * 4, src + lane * 4);
+                if (lane < 8) moe_cp_async16(dst + 128 + lane * 4, src + 128 + lane * 4);
+                asm volatile("cp.async.commit_group;\n" ::);
+            };
+            issue(0, tile);
+            int buf = 0;
+#pragma unroll 1
+            for (int i = 0; i < per_warp; ++i) {
+                if (i + 1 < per_warp) issue(buf ^ 1, tile + (size_t)(i + 1) * stride_k);
+                if (i + 1 < per_warp) asm volatile("cp.async.wait_group 1;\n" ::);
+                else                  asm volatile("cp.async.wait_group 0;\n" ::);
+                __syncwarp();
+                const int kt = kt0 + i;
+                uint32_t a[4];
+                a[0] = __ldg(reinterpret_cast<const uint32_t*>(x0 + kt * 16 + 2 * t));
+                a[1] = __ldg(reinterpret_cast<const uint32_t*>(x1 + kt * 16 + 2 * t));
+                a[2] = __ldg(reinterpret_cast<const uint32_t*>(x0 + kt * 16 + 2 * t + 8));
+                a[3] = __ldg(reinterpret_cast<const uint32_t*>(x1 + kt * 16 + 2 * t + 8));
+                const uint32_t* sb = k10_smem_warp + buf * 160;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const uint32_t w[3] = {sb[j * TW + wstart[0]], sb[j * TW + wstart[1]], sb[j * TW + wstart[2]]};
+                    uint32_t b0[2], b1[2];
+                    decode_lane_at<10, CB>(w, boff, b0, b1);
+                    mma16816(acc[j][0], a, b0);
+                    mma16816(acc[j][1], a, b1);
+                }
+                buf ^= 1;
+            }
+            return;
+        }
+    }
+#endif
     constexpr bool PF = K2 <= 12;
     constexpr int SR = step_regs<K2, NJ>();
     uint32_t cur[PF ? SR : 1], nxt[PF ? SR : 1];
@@ -614,6 +701,7 @@ __global__ void __launch_bounds__(WK * 32, 2) moe_gateup_fused_kernel(
     __shared__ __align__(16) float red[WK * 4 * (NJ * 16)];          // 8 KiB at WK = 8, NJ = 4
     __shared__ __align__(16) float gstage[16 * 128];                 // 8 KiB
     __shared__ __align__(16) float ustage[16 * 128];                 // 8 KiB
+    __shared__ __align__(16) uint32_t k10_smem[K2 == 10 && NJ == 4 ? WK : 1][K2 == 10 && NJ == 4 ? 320 : 1];
     __shared__ int rows_sh[16];
 
     const int nb = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -656,7 +744,8 @@ __global__ void __launch_bounds__(WK * 32, 2) moe_gateup_fused_kernel(
             for (int half = 0; half < 2; ++half) {
                 float acc[NJ][2][4];
                 gemv_fused_acc<K2, CB, NJ>(x0, x1, tiles + (size_t)half * NJ * tile_words<K2>(), per_warp, kt0,
-                                           stride_k, lane, t, lword, boff, wstart, prev, acc);
+                                           stride_k, lane, t, lword, boff, wstart, prev, acc,
+                                           (K2 == 10 && NJ == 4) ? k10_smem[warp] : nullptr);
                 reduce_pass_to_stage<WK, NJ>(acc, red, stage, half * 64, rem, warp, g, t);
             }
         }
@@ -723,6 +812,7 @@ __global__ void __launch_bounds__(WK * 32, 2) moe_down_fused_kernel(
     pdl_trigger();
     __shared__ __align__(16) float red[WK * 4 * (NJ * 16)];          // 8 KiB at WK = 8, NJ = 4
     __shared__ __align__(16) float ostage[16 * 128];                 // 8 KiB
+    __shared__ __align__(16) uint32_t k10_smem[K2 == 10 && NJ == 4 ? WK : 1][K2 == 10 && NJ == 4 ? 320 : 1];
     __shared__ int rows_sh[16];
 
     const int nb = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -760,7 +850,8 @@ __global__ void __launch_bounds__(WK * 32, 2) moe_down_fused_kernel(
         for (int half = 0; half < 2; ++half) {
             float acc[NJ][2][4];
             gemv_fused_acc<K2, CB, NJ>(x0, x1, tiles + (size_t)half * NJ * tile_words<K2>(), per_warp, kt0,
-                                       stride_k, lane, t, lword, boff, wstart, prev, acc);
+                                       stride_k, lane, t, lword, boff, wstart, prev, acc,
+                                       (K2 == 10 && NJ == 4) ? k10_smem[warp] : nullptr);
             reduce_pass_to_stage<WK, NJ>(acc, red, ostage, half * 64, rem, warp, g, t);
         }
         float sv[4];
@@ -843,7 +934,8 @@ int launch_gemv(const half* X0, const half* X1, const uint64_t* TP0, const uint6
     // Persistent expert dimension: grid.z = min(umax, 64); each block strides `u += gridDim.z` over ucount[0] distinct
     // experts, so the launch no longer carries ~umax - ucount no-op CTAs (bit-identical: the grouping only decides which
     // block runs which expert, never how).
-    const dim3 grid((unsigned)(N / (NJ * 16)), (unsigned)(mats * SK), (unsigned)(umax < 64 ? umax : 64));
+    const int gz = gbx_cuda::is_sm_10x() ? umax : (umax < 64 ? umax : 64);
+    const dim3 grid((unsigned)(N / (NJ * 16)), (unsigned)(mats * SK), (unsigned)gz);
     return gbp_pdl::launch_pdl(gbp_pdl::on(gbp_pdl::kMoe), moe_gemv_kernel<K2, CB, WK, NJ>, grid, dim3(WK * 32), 0, st, X0, X1, TP0, TP1,
                                uids, ucount, mcount, members, Z, K, N, P, SK);
 }

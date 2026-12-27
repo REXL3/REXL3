@@ -506,9 +506,12 @@ impl<'a> Loader<'a> {
 // ------------------------------------------------------------------------------------------------------------ the files
 
 /// A page-aligned host buffer (the memory `O_DIRECT` reads need), zero-filled, freed on drop.
+/// On discrete PCIe GPUs (`!device_is_integrated()`), uses pinned `cudaHostAlloc` memory so `cudaMemcpyAsync`
+/// overlaps true DMA across worker streams instead of serializing through a synchronous pageable bounce copy.
 struct AlignedBuf {
     ptr: *mut u8,
     cap: usize,
+    pinned: bool,
 }
 
 unsafe impl Send for AlignedBuf {}
@@ -516,12 +519,27 @@ unsafe impl Send for AlignedBuf {}
 impl AlignedBuf {
     fn new(cap: usize) -> Self {
         let layout = Layout::from_size_align(cap.max(PAGE), PAGE).expect("a valid staging layout");
+        if !crate::rt::device_is_integrated() {
+            if let Ok(ptr) = crate::rt::host_alloc_pinned(layout.size()) {
+                if (ptr as usize) % PAGE == 0 {
+                    // SAFETY: `ptr` is valid for `layout.size()` bytes allocated by `cudaHostAlloc`.
+                    unsafe {
+                        std::ptr::write_bytes(ptr, 0, layout.size());
+                    }
+                    return Self { ptr, cap: layout.size(), pinned: true };
+                }
+                // SAFETY: `ptr` came from `host_alloc_pinned`.
+                unsafe {
+                    crate::rt::host_free_pinned(ptr);
+                }
+            }
+        }
         // SAFETY: the layout has a non-zero size
         let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
         if ptr.is_null() {
             std::alloc::handle_alloc_error(layout);
         }
-        Self { ptr, cap: layout.size() }
+        Self { ptr, cap: layout.size(), pinned: false }
     }
     fn slice(&mut self) -> &mut [u8] {
         // SAFETY: `ptr` points at `cap` initialised bytes owned by this buffer
@@ -531,8 +549,15 @@ impl AlignedBuf {
 
 impl Drop for AlignedBuf {
     fn drop(&mut self) {
-        // SAFETY: allocated in `new` with the same layout
-        unsafe { std::alloc::dealloc(self.ptr, Layout::from_size_align(self.cap, PAGE).expect("a valid staging layout")) }
+        if self.pinned {
+            // SAFETY: allocated in `new` with `host_alloc_pinned`.
+            unsafe {
+                crate::rt::host_free_pinned(self.ptr);
+            }
+        } else {
+            // SAFETY: allocated in `new` with the same layout
+            unsafe { std::alloc::dealloc(self.ptr, Layout::from_size_align(self.cap, PAGE).expect("a valid staging layout")) }
+        }
     }
 }
 

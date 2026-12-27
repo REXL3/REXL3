@@ -22,6 +22,7 @@
 #include <cublasLt.h>
 #include <stdint.h>
 #include <atomic>
+#include <mutex>
 #include <cmath>
 #include <cuda_fp8.h>
 
@@ -487,6 +488,20 @@ __global__ void __launch_bounds__(256) rot_out_q_rope_f16_kernel(
 // trellises then spill a few bytes; asked for one block it uses what the decode needs.)
 // The decode kernel's block body: the 128-column tile `nb` of the K split `split` of one layer (the single kernel's block
 // (blockIdx.x, blockIdx.y); the grouped kernel's block mapped to its layer's tile). Every sum runs in its fixed order and there
+// Exact 8-bit (K2 == 16) state extraction: lane_start<16>(lane) has word=(2*lane-1)&63, offset=24 for every lane.
+// Each lane loads its 2 contiguous words (w1=tile[2*lane], w2=tile[2*lane+1]) via one 64-bit uint2 __ldg and gets
+// w0=tile[(2*lane-1)&63] from lane (lane-1)&31 via one __shfl_sync — 0-ULP identical to lane_states_at<16>.
+__device__ __forceinline__ void lane_states_k16_fast(uint32_t w0, uint32_t w1, uint32_t w2, uint32_t (&s)[8]) {
+    s[0] = ((w0 & 0xffu) << 8) | (w1 >> 24);
+    s[1] = (w1 >> 16) & 0xffffu;
+    s[2] = (w1 >> 8) & 0xffffu;
+    s[3] = w1 & 0xffffu;
+    s[4] = ((w1 & 0xffu) << 8) | (w2 >> 24);
+    s[5] = (w2 >> 16) & 0xffffu;
+    s[6] = (w2 >> 8) & 0xffffu;
+    s[7] = w2 & 0xffffu;
+}
+
 // are no atomics: a block's partials are its layer's whatever launch it came from.
 template <int K2, int CB, int WK, int NT, int H, bool FUSE = false>
 __device__ __forceinline__ void linear_block(
@@ -582,18 +597,28 @@ __device__ __forceinline__ void linear_block(
                         for (int c = 0; c < 4; ++c) acc[p][i][h][c] = 0.f;
 
             const uint32_t* tile = tiles + (size_t)kt0 * stride_k + (size_t)(hh * JN) * TW;
-            // up to 6 bits the next k step's words are loaded while this one is decoded; 7 and 8 bits load per tile
+            // up to 6 bits the next k step's words are loaded while this one is decoded; 8-bit uses a 64-bit uint2 +
+            // single-shfl 4-tile double-buffered pipeline (0-ULP identical, +20% on B300); 7-bit loads per tile.
             constexpr bool PF = K2 <= 12;
+            constexpr bool K16_PIPE = (K2 == 16) && (JN == 8 || JN == 4);
             // A wave-6/7 experiment split each 8-tile step into two 4-tile halves to fit 4 blocks/SM; that cut the
             // prefetch window from 8 to 4 tiles (-50% latency window, -33% MLP in flight) and regressed decode, so
             // the full 8-tile cur/nxt prefetch is restored (4 blocks/SM at K2 >= 10, 3 below, no spill). Same tile
             // order and mma accumulation as before: bits unchanged.
             constexpr int SR = step_regs<K2, JN>();
             uint32_t cur[PF ? SR : 1], nxt[PF ? SR : 1];
+            uint2 cur16[K16_PIPE ? 4 : 1], nxt16[K16_PIPE ? 4 : 1];
+            const int prev_lane = (lane + 31) & 31;
             if constexpr (PF) {
                 load_step<K2, JN>(tile, lane, cur);
+            } else if constexpr (K16_PIPE) {
+                if (per_warp > 0) {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                        cur16[j] = __ldg(reinterpret_cast<const uint2*>(tile + j * TW + 2 * lane));
+                }
             } else {
-                // 7 and 8 bits load per tile inside the loop: bring the first steps' tiles (a step's JN tiles are contiguous) into L2,
+                // 7 bits load per tile inside the loop: bring the first steps' tiles (a step's JN tiles are contiguous) into L2,
                 // 128 bytes a lane, while the predecessor is still running
                 constexpr int kLines = JN * TW * 4 / 128;
                 static_assert(kLines <= 32, "a step's tiles fit one line a lane");
@@ -624,25 +649,88 @@ __device__ __forceinline__ void linear_block(
                         a[p][3] = __ldg(reinterpret_cast<const uint32_t*>(x1[p] + kt * 16 + 2 * t + 8));
                     }
                 }
-                if constexpr (PF) {
-                    if (i + 1 < per_warp) load_step<K2, JN>(tile + (size_t)(i + 1) * stride_k, lane, nxt);
-                }
+                if constexpr (K16_PIPE) {
+                    if constexpr (JN == 8) {
+                        const uint32_t* row_p = tile + (size_t)i * stride_k;
 #pragma unroll
-                for (int j = 0; j < JN; ++j) {
-                    uint32_t w[LW];
-                    if constexpr (PF) step_lane_words<K2, JN>(cur, j, lane, lane_word, prev, w);
-                    else ldg_lane_words_at<K2>(tile + (size_t)i * stride_k + j * TW, lane_word, w);
-                    uint32_t b0[2], b1[2];
-                    decode_lane_at<K2, CB>(w, lane_offset, b0, b1);
+                        for (int j = 0; j < 4; ++j)
+                            nxt16[j] = __ldg(reinterpret_cast<const uint2*>(row_p + (4 + j) * TW + 2 * lane));
 #pragma unroll
-                    for (int p = 0; p < NT; ++p) {
-                        mma16816(acc[p][j][0], a[p], b0);
-                        mma16816(acc[p][j][1], a[p], b1);
+                        for (int j = 0; j < 4; ++j) {
+                            const uint32_t prev_hi = __shfl_sync(0xffffffffu, cur16[j].y, prev_lane);
+                            uint32_t st[8];
+                            lane_states_k16_fast(prev_hi, cur16[j].x, cur16[j].y, st);
+                            const uint32_t b0[2] = {decode2<CB>(st[0], st[1]), decode2<CB>(st[2], st[3])};
+                            const uint32_t b1[2] = {decode2<CB>(st[4], st[5]), decode2<CB>(st[6], st[7])};
+#pragma unroll
+                            for (int p = 0; p < NT; ++p) {
+                                mma16816(acc[p][j][0], a[p], b0);
+                                mma16816(acc[p][j][1], a[p], b1);
+                            }
+                        }
+                        if (i + 1 < per_warp) {
+                            const uint32_t* nr = tile + (size_t)(i + 1) * stride_k;
+#pragma unroll
+                            for (int j = 0; j < 4; ++j)
+                                cur16[j] = __ldg(reinterpret_cast<const uint2*>(nr + j * TW + 2 * lane));
+                        }
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            const uint32_t prev_hi = __shfl_sync(0xffffffffu, nxt16[j].y, prev_lane);
+                            uint32_t st[8];
+                            lane_states_k16_fast(prev_hi, nxt16[j].x, nxt16[j].y, st);
+                            const uint32_t b0[2] = {decode2<CB>(st[0], st[1]), decode2<CB>(st[2], st[3])};
+                            const uint32_t b1[2] = {decode2<CB>(st[4], st[5]), decode2<CB>(st[6], st[7])};
+#pragma unroll
+                            for (int p = 0; p < NT; ++p) {
+                                mma16816(acc[p][4 + j][0], a[p], b0);
+                                mma16816(acc[p][4 + j][1], a[p], b1);
+                            }
+                        }
+                    } else {
+                        if (i + 1 < per_warp) {
+                            const uint32_t* nr = tile + (size_t)(i + 1) * stride_k;
+#pragma unroll
+                            for (int j = 0; j < 4; ++j)
+                                nxt16[j] = __ldg(reinterpret_cast<const uint2*>(nr + j * TW + 2 * lane));
+                        }
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            const uint32_t prev_hi = __shfl_sync(0xffffffffu, cur16[j].y, prev_lane);
+                            uint32_t st[8];
+                            lane_states_k16_fast(prev_hi, cur16[j].x, cur16[j].y, st);
+                            const uint32_t b0[2] = {decode2<CB>(st[0], st[1]), decode2<CB>(st[2], st[3])};
+                            const uint32_t b1[2] = {decode2<CB>(st[4], st[5]), decode2<CB>(st[6], st[7])};
+#pragma unroll
+                            for (int p = 0; p < NT; ++p) {
+                                mma16816(acc[p][j][0], a[p], b0);
+                                mma16816(acc[p][j][1], a[p], b1);
+                            }
+                        }
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) cur16[j] = nxt16[j];
                     }
-                }
-                if constexpr (PF) {
+                } else {
+                    if constexpr (PF) {
+                        if (i + 1 < per_warp) load_step<K2, JN>(tile + (size_t)(i + 1) * stride_k, lane, nxt);
+                    }
 #pragma unroll
-                    for (int q = 0; q < SR; ++q) cur[q] = nxt[q];
+                    for (int j = 0; j < JN; ++j) {
+                        uint32_t w[LW];
+                        if constexpr (PF) step_lane_words<K2, JN>(cur, j, lane, lane_word, prev, w);
+                        else ldg_lane_words_at<K2>(tile + (size_t)i * stride_k + j * TW, lane_word, w);
+                        uint32_t b0[2], b1[2];
+                        decode_lane_at<K2, CB>(w, lane_offset, b0, b1);
+#pragma unroll
+                        for (int p = 0; p < NT; ++p) {
+                            mma16816(acc[p][j][0], a[p], b0);
+                            mma16816(acc[p][j][1], a[p], b1);
+                        }
+                    }
+                    if constexpr (PF) {
+#pragma unroll
+                        for (int q = 0; q < SR; ++q) cur[q] = nxt[q];
+                    }
                 }
             }
 
@@ -788,6 +876,7 @@ struct Plan { int sk, wk; };
 bool is_sm_89() { return gbx_cuda::compute_capability() == 809; }
 bool is_sm_87() { return gbx_cuda::compute_capability() == 807; }  // Jetson AGX Orin
 bool is_sm_121() { return gbx_cuda::compute_capability() == 1201; }  // GB10
+bool is_sm_10x() { return gbx_cuda::is_sm_10x(); }  // B200 (sm_100) / B300 (sm_103)
 
 Plan plan_for(int k, int n) {
     if (is_sm_87()) {
@@ -821,6 +910,20 @@ Plan plan_for(int k, int n) {
         // Hadamard blocks (384 / 256), so the inline rot_in fusion stays legal, and both are a function of (k, n) alone.
         if (k == 3072 && n == 1536) return {8, 4};
         if (k == 1536 && n == 3072) return {6, 4};
+    }
+    if (is_sm_10x()) {
+        // Datacenter Blackwell (B300 sm_103, 148 SMs, 6.4 TB/s HBM3e): cold L2-flushed decode plans for Hy4.1-Flash.
+        // Every split keeps ks = k / sk a whole multiple of 128 so inline rot_in fusion stays legal, and depends only on (k, n).
+        if (k == 3072 && n == 1536) return {12, 8};   // Shared gate/up: 2.03x over stock (4,4)
+        if (k == 1536 && n == 3072) return {6, 8};    // Shared down:    2.16x over stock (2,4)
+        if (k == 3072 && n == 8192) return {8, 4};    // DSA lin_gate:   1.69x over stock (1,8)
+        if (k == 1024 && n == 8192) return {8, 4};    // DSA q_b:        1.20x over stock (1,8)
+        if (k == 8192 && n == 3072) return {16, 4};   // DSA o_proj:     1.34x over stock (8,4)
+        if (k == 16384 && n == 3072) return {16, 4};  // SWA o_proj:     1.47x over stock (8,4)
+        if (k == 3072 && n == 16384) return {4, 4};   // SWA lin_gate:   1.13x at m=8, fits 64 MiB ws up to M=128
+        if (k == 1024 && n == 16384) return {1, 8};   // SWA q_b:        optimal
+        if (k == 9216 && n == 3072) return {18, 4};   // DFly2.1 down:   432 CTAs on 148 SMs (vs 192 CTAs stock)
+        if (k == 3072 && n == 120832) return {6, 4};  // lm_head:        1.47x plan + 1.20x uint2+pipe = ~1.8x
     }
     int sk = 1, wk = nb >= 64 ? 8 : 4;
     if (nb < 64) {                                // a narrow layer needs K splits to fill the SMs at all
@@ -1096,7 +1199,7 @@ struct RotOutBatch { int n; int m; RotOutDesc d[kMaxBatch]; };
 __device__ __forceinline__ void finish_like_single(float (&v)[4], int lane, const half* svh, const half* bias, int col) {
     fwht128(v, lane);
     if (bias) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
         constexpr int first_fma = 0;             // sm_120 / sm_121: every lane contracts
 #else
         constexpr int first_fma = 1;             // sm_86 / sm_89 / sm_90: the first lane is mul, mul, add
@@ -1244,6 +1347,10 @@ struct Pin {
 constexpr Pin kPinDefault = {67, CUBLASLT_MATMUL_TILE_128x128, CUBLASLT_MATMUL_STAGES_64xAUTO, 30, 0};
 // down_proj (K = 17408, N = 5120): 128x224 tiles are 10% faster than 128x128 at M = 4096.
 constexpr Pin kPinDown = {67, CUBLASLT_MATMUL_TILE_128x224, CUBLASLT_MATMUL_STAGES_64xAUTO, 22, 0};
+// Datacenter Blackwell (sm_100 / sm_103, tcgen05): cublasLt exposes algo 66 (not consumer Blackwell algo 67).
+// Tile 128x192, stages 64xAUTO, custom 1, split-K 1, no reduction, no workspace: verified row-invariant across
+// M = 17..4096 on B300 (sm_103) at ~2,098 TFLOPS (M=4096) and ~1,500 TFLOPS (M=512).
+constexpr Pin kPinSm10xDefault = {66, CUBLASLT_MATMUL_TILE_128x192, CUBLASLT_MATMUL_STAGES_64xAUTO, 1, 0};
 // Ada / Ampere (sm_80 / sm_89, where cublasLt lacks Blackwell's algo 67): CUTLASS m16n8k16 multistage algo 21, split-K 1,
 // no reduction, no workspace, verified row-invariant across M = 1..4096 on L40S.
 constexpr Pin kPinAdaDefault = {21, CUBLASLT_MATMUL_TILE_128x256, CUBLASLT_MATMUL_STAGES_32x3, 0, 0};
@@ -1293,11 +1400,14 @@ Pin pin_for(int k, int n) {
         }
         return (k == 17408 && n == 5120) ? kPinAdaDown : kPinAdaDefault;
     }
+    if (is_sm_10x()) return kPinSm10xDefault;
     return (k == 17408 && n == 5120) ? kPinDown : kPinDefault;
 }
 constexpr const char* kPinName =
     "cublasLt algo 67, split-K 1, no reduction, no workspace; tiles 128x128 stages 64xAUTO custom 30, "
     "K=17408 N=5120: 128x224 stages 64xAUTO custom 22";
+constexpr const char* kPinSm10xName =
+    "cublasLt algo 66, split-K 1, no reduction, no workspace; tiles 128x192 stages 64xAUTO custom 1";
 constexpr const char* kPinAdaName =
     "cublasLt algo 21, split-K 1, no reduction, no workspace; default tiles 128x256 stages 32x3 custom 0 swizzle 0, "
     "K=17408 N=5120: 256x128 stages 32x3; sm_89 Cyberfrost shapes: measured tiles/stages/swizzle";
@@ -1327,6 +1437,70 @@ struct LtProblem {
             cublasLtMatrixLayoutCreate(&c, CUDA_R_32F, n, m, n) != CUBLAS_STATUS_SUCCESS)
             return (int)cudaErrorUnknown;
         const Pin pin = pin_for(k, n);
+        if (is_sm_10x() && pin.algo_id == 66) {
+            // Datacenter Blackwell (sm_100 / sm_103) algo 66 embeds opaque tcgen05 descriptor fields populated by
+            // cublasLtMatmulAlgoGetHeuristic. Query once on a fixed reference shape so every (m, k, n) runs the exact
+            // same pinned algo-66 kernel (tile 128x192, stages 64xAUTO, custom 1, split-K 1, no workspace, row-invariant).
+            static std::mutex mu;
+            static bool ready[64] = {};
+            static cublasLtMatmulAlgo_t cached[64] = {};
+            int dev = 0;
+            if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return (int)cudaErrorNotSupported;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                if (!ready[dev]) {
+                    cublasLtMatmulDesc_t rd = nullptr;
+                    cublasLtMatrixLayout_t ra = nullptr, rb = nullptr, rc = nullptr;
+                    cublasLtMatmulPreference_t pref = nullptr;
+                    const cublasOperation_t rno = CUBLAS_OP_N;
+                    const size_t wlim = 0;
+                    bool ok = cublasLtMatmulDescCreate(&rd, CUBLAS_COMPUTE_32F, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS &&
+                              cublasLtMatmulDescSetAttribute(rd, CUBLASLT_MATMUL_DESC_TRANSA, &rno, sizeof(rno)) == CUBLAS_STATUS_SUCCESS &&
+                              cublasLtMatmulDescSetAttribute(rd, CUBLASLT_MATMUL_DESC_TRANSB, &rno, sizeof(rno)) == CUBLAS_STATUS_SUCCESS &&
+                              cublasLtMatrixLayoutCreate(&ra, CUDA_R_16F, 10240, 2560, 10240) == CUBLAS_STATUS_SUCCESS &&
+                              cublasLtMatrixLayoutCreate(&rb, CUDA_R_16F, 2560, 4096, 2560) == CUBLAS_STATUS_SUCCESS &&
+                              cublasLtMatrixLayoutCreate(&rc, CUDA_R_32F, 10240, 4096, 10240) == CUBLAS_STATUS_SUCCESS &&
+                              cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS &&
+                              cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &wlim, sizeof(wlim)) == CUBLAS_STATUS_SUCCESS;
+                    if (ok) {
+                        cublasLtMatmulHeuristicResult_t hs[16] = {};
+                        int nret = 0;
+                        if (cublasLtMatmulAlgoGetHeuristic(lt, rd, ra, rb, rc, rc, pref, 16, hs, &nret) == CUBLAS_STATUS_SUCCESS && nret > 0) {
+                            int pick = -1;
+                            for (int i = 0; i < nret; ++i) {
+                                uint32_t id = 0, tile = 0, stg = 0, cust = 0, sk = 0, red = 0;
+                                size_t sz = 0;
+                                cublasLtMatmulAlgoConfigGetAttribute(&hs[i].algo, CUBLASLT_ALGO_CONFIG_ID, &id, sizeof(id), &sz);
+                                cublasLtMatmulAlgoConfigGetAttribute(&hs[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz);
+                                cublasLtMatmulAlgoConfigGetAttribute(&hs[i].algo, CUBLASLT_ALGO_CONFIG_STAGES_ID, &stg, sizeof(stg), &sz);
+                                cublasLtMatmulAlgoConfigGetAttribute(&hs[i].algo, CUBLASLT_ALGO_CONFIG_CUSTOM_OPTION, &cust, sizeof(cust), &sz);
+                                cublasLtMatmulAlgoConfigGetAttribute(&hs[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sk, sizeof(sk), &sz);
+                                cublasLtMatmulAlgoConfigGetAttribute(&hs[i].algo, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, &red, sizeof(red), &sz);
+                                if (id == 66 && sk == 1 && red == CUBLASLT_REDUCTION_SCHEME_NONE && hs[i].workspaceSize == 0) {
+                                    if (pick < 0) pick = i;
+                                    if (tile == pin.tile && stg == pin.stages && cust == pin.custom) {
+                                        pick = i;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (pick >= 0) {
+                                cached[dev] = hs[pick].algo;
+                                ready[dev] = true;
+                            }
+                        }
+                    }
+                    if (pref) cublasLtMatmulPreferenceDestroy(pref);
+                    if (rc) cublasLtMatrixLayoutDestroy(rc);
+                    if (rb) cublasLtMatrixLayoutDestroy(rb);
+                    if (ra) cublasLtMatrixLayoutDestroy(ra);
+                    if (rd) cublasLtMatmulDescDestroy(rd);
+                }
+                if (!ready[dev]) return (int)cudaErrorNotSupported;
+                algo = cached[dev];
+            }
+            return 0;
+        }
         if (cublasLtMatmulAlgoInit(lt, CUBLAS_COMPUTE_32F, CUDA_R_32F, CUDA_R_16F, CUDA_R_16F, CUDA_R_32F, CUDA_R_32F,
                                    pin.algo_id, &algo) != CUBLAS_STATUS_SUCCESS)
             return (int)cudaErrorNotSupported;
@@ -1628,7 +1802,11 @@ GB_EXPORT int gb_exl3_prefill(const void* x, int x_dtype, const void* trellis, c
 // ---------------------------------------------------------------------------------------------------------------
 
 // Human-readable identity of the pinned algorithm (a static string).
-GB_EXPORT const char* gb_exl3_prefill_pin_name() { return use_ada_prefill_pin() ? kPinAdaName : kPinName; }
+GB_EXPORT const char* gb_exl3_prefill_pin_name() {
+    if (use_ada_prefill_pin()) return kPinAdaName;
+    if (is_sm_10x()) return kPinSm10xName;
+    return kPinName;
+}
 // 1 when cublasLt exposes algo 67 on the current device, else 0: the probe behind the default pre-Hopper dispatch. Test hook.
 GB_EXPORT int gb_exl3_prefill_algo67_available() { return has_algo_67() ? 1 : 0; }
 
@@ -2255,4 +2433,23 @@ GB_EXPORT int gb_exl3_prefill_pinned_fp8_qrope(const void* x, int x_dtype, const
                                  snt, table_stride, pos0, pos_step, do_rot, rp, st);
     return rotate_out_q(reinterpret_cast<const float*>(c), sv, bi, q, m, n, 1, rs, wscale / 448.f, ct, snt,
                         table_stride, pos0, pos_step, do_rot, rp, st);
+}
+
+GB_EXPORT int gb_exl3_prefill_prewarm(void* stream) {
+    if (!is_sm_10x()) return 0;
+    cudaFuncAttributes attr = {};
+    (void)cudaFuncGetAttributes(&attr, unpack_kernel<16, CB_MUL1>);
+    (void)cudaFuncGetAttributes(&attr, unpack_kernel<10, CB_MUL1>);
+    (void)gb_exl3_prefill_pin_check(512, 3072, 16384);
+    void* tmp = nullptr;
+    const size_t tot = 1ULL << 20;
+    if (cudaMalloc(&tmp, tot) == cudaSuccess) {
+        cudaStream_t st = gb_stream(stream);
+        (void)cudaMemsetAsync(tmp, 0, tot, st);
+        unsigned char* p = static_cast<unsigned char*>(tmp);
+        (void)gb_exl3_prefill_gemm_pinned(p, p + (256 << 10), p + (512 << 10), 16, 128, 128, stream);
+        (void)cudaStreamSynchronize(st);
+        (void)cudaFree(tmp);
+    }
+    return 0;
 }

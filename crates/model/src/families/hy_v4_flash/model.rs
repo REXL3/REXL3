@@ -40,8 +40,9 @@ pub fn run_admission_through_l01(
 }
 
 use super::alloc::{
-    index_batches, swa_ring_stride, topk_fast_fits, DflySnapshots, LayerState, Scratch, State, DECODE_MOE_ROWS,
-    IHC_FAST_MAX_ROWS, INDEX_BATCH_ROWS, MLA_DECODE_MAX_ROWS, MLA_INNER_ROWS, MLA_SPLITS, MLA_SPLIT_MAX_ROWS, SELECTION_STRIDE,
+    ihc_fast_max_rows, index_batches, mla_splits_for_device, swa_ring_stride, topk_fast_fits, DflySnapshots, LayerState, Scratch,
+    State, DECODE_MOE_ROWS, INDEX_BATCH_ROWS, MLA_DECODE_MAX_ROWS, MLA_INNER_ROWS, MLA_SPLITS, MLA_SPLIT_MAX_ROWS,
+    SELECTION_STRIDE,
 };
 use super::config::HyV4FlashConfig;
 use super::device::HcWeights;
@@ -61,6 +62,40 @@ fn fast_mla() -> bool {
 /// `nkeys` — keeps every row on the identical split path and merge order at every position `p`, in serial (rows = 1) and
 /// speculative verify (rows = 2..8) alike, so the per-row result is bit-identical across row counts.
 const SWA_DECODE_SPLIT: i32 = 4;
+
+fn swa_decode_split() -> i32 {
+    static SPLIT: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *SPLIT.get_or_init(|| {
+        let cap = mla_splits_for_device() as i32;
+        if let Some(v) = std::env::var("REXL3_HY4_SWA_SPLIT").ok().and_then(|s| s.trim().parse::<i32>().ok()) {
+            if matches!(v, 1 | 2 | 4 | 8 | 16) && v <= cap {
+                return v;
+            }
+        }
+        if !gb_cuda::rt::device_is_integrated() && matches!(gb_cuda::rt::compute_capability(), Some((10, 0 | 3))) {
+            cap
+        } else {
+            SWA_DECODE_SPLIT
+        }
+    })
+}
+
+fn sparse_decode_split() -> i32 {
+    static SPLIT: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *SPLIT.get_or_init(|| {
+        let cap = mla_splits_for_device() as i32;
+        if let Some(v) = std::env::var("REXL3_HY4_SPARSE_SPLIT").ok().and_then(|s| s.trim().parse::<i32>().ok()) {
+            if matches!(v, 1 | 2 | 4 | 8 | 16) && v <= cap {
+                return v;
+            }
+        }
+        if !gb_cuda::rt::device_is_integrated() && matches!(gb_cuda::rt::compute_capability(), Some((10, 0 | 3))) {
+            cap
+        } else {
+            MLA_SPLITS as i32
+        }
+    })
+}
 /// Blackwell programmatic dependent launch (GB10/P1000): a launch may start while its predecessor still runs, reading the
 /// predecessor's writes only after `pdl_wait`. Default 0 on Hy4 (Wave-25 head-to-head A/B: PDL=0 beat PDL=7 on 5/5
 /// prompts with bit-identical output); `REXL3_GLM_PDL` (0..7) overrides. Speed only — the kernel bits do not depend on it.
@@ -130,6 +165,17 @@ fn fast_topk() -> bool {
 fn fast_ihc() -> bool {
     true
 }
+/// 2-stream CUDA Graph overlap for `linear_gate` (overlaps kv_write/MLA) and `shared_experts` (overlaps routed MoE) on
+/// discrete Blackwell (`sm_10x`). Lossless (0-ULP identical to sequential); disable with `REXL3_B300_OVERLAP=0`.
+fn b300_overlap_enabled() -> bool {
+    if !gb_cuda::b300_fp8::is_discrete_sm10x() {
+        return false;
+    }
+    !matches!(
+        std::env::var("REXL3_B300_OVERLAP").ok().as_deref().map(str::trim),
+        Some("0" | "false" | "off" | "no" | "FALSE" | "OFF" | "NO")
+    )
+}
 /// Adaptive DFly2 draft count: each slot's accept estimate picks its draft count.
 fn adaptive_k() -> bool {
     true
@@ -166,13 +212,13 @@ unsafe fn topk_group_step(
     part_vals: *mut u8,
     part_ids: *mut u8,
     rows: usize,
-    total_rows: usize,
+    _total_rows: usize,
     vocab: usize,
     count: usize,
     stream: &Stream,
 ) -> Result<(), String> {
     unsafe {
-        if fast_topk() && topk_fast_fits(total_rows, vocab, count) {
+        if fast_topk() && topk_fast_fits(rows, vocab, count) {
             hy4::topk_f32_fast(logits, ids, vals, part_vals, part_ids, rows as i32, vocab as i32, count as i32, stream)
         } else {
             hy4::topk_f32(logits, ids, vals, rows as i32, vocab as i32, count as i32, stream)
@@ -218,7 +264,7 @@ unsafe fn ihc_mix_step(
     stream: &Stream,
 ) -> Result<(), String> {
     unsafe {
-        if fast_ihc() && rows <= IHC_FAST_MAX_ROWS {
+        if fast_ihc() && rows <= ihc_fast_max_rows() {
             hy4::ihc_fast(
                 x,
                 hc.fn_.ptr().cast(),
@@ -257,7 +303,7 @@ unsafe fn ihc_mix_step(
 /// Whether the fused accumulate + mix path ([`ihc_accum_mix_step`]) covers a batch: prefill rows on the two-row smem
 /// kernel (`rows >= 9`, hidden == 3072) or decode rows (`rows <= IHC_FAST_MAX_ROWS`) on the fused accum + part kernel.
 fn ihc_can_fuse(rows: usize, hidden: usize) -> bool {
-    fast_ihc() && (rows <= IHC_FAST_MAX_ROWS || (rows >= 9 && hidden == 3072))
+    fast_ihc() && (rows <= ihc_fast_max_rows() || (rows >= 9 && hidden == 3072))
 }
 
 /// `x += post * y` followed by one iHC mix of `hc` (`out`, `post`), fused into the fewest launches that stay 0-ULP
@@ -300,7 +346,7 @@ unsafe fn ihc_accum_mix_step(
         }
         .map_err(|e| e.to_string());
     }
-    if fast_ihc() && rows <= IHC_FAST_MAX_ROWS {
+    if fast_ihc() && rows <= ihc_fast_max_rows() {
         unsafe {
             hy4::ihc_accum_part(x, y, post, hc.fn_.ptr().cast(), part, rows as i32, hidden as i32, stream)
                 .map_err(|e| e.to_string())?;
@@ -333,6 +379,26 @@ fn trace_nan() -> bool {
 /// JSON commit/engram/expert telemetry lines on stderr, off in serving.
 fn profile_telemetry() -> bool {
     false
+}
+
+/// Opt-in per-stage GPU/host timing breakdown (`REXL3_HY4_STAGE_PROF=1`), off by default (zero overhead when off).
+fn stage_prof_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| matches!(std::env::var("REXL3_HY4_STAGE_PROF").ok().as_deref(), Some("1" | "on" | "true")))
+}
+
+#[derive(Default)]
+struct StageProf {
+    engram_host_us: f64,
+    engram_gpu_us: f64,
+    ihc_us: f64,
+    attn_us: f64,
+    shared_us: f64,
+    lat_route_us: f64,
+    moe_us: f64,
+    lat_up_comb_us: f64,
+    dense0_us: f64,
+    tail_us: f64,
 }
 /// Distinct routed experts named by a routing pick block (`rows x top_k` ids out of the 512 routed experts). Negative ids are empty picks.
 fn unique_routed_experts(pick: &[i32]) -> usize {
@@ -602,6 +668,7 @@ struct Window<'a> {
     tel: bool,
     submit_us: u128,
     expert_counts: Vec<(usize, usize)>,
+    prof: Option<StageProf>,
 }
 
 /// How a window's segments run: eagerly, replayed from its shape's graphs, or captured as they run (the shape's second sighting).
@@ -620,6 +687,9 @@ pub struct Hy4Model {
     pub snapshots: DflySnapshots,
     pub engram: Arc<EngramStore>,
     pub stream: Stream,
+    pub stream_aux: Stream,
+    pub ev_fork: gb_cuda::rt::Event,
+    pub ev_join: gb_cuda::rt::Event,
     pub histories: Vec<Vec<u32>>,
     pub committed: Vec<usize>,
     /// (slot, first_pos, rows) of the last speculative verify (2..=DECODE_MOE_ROWS rows, one slot). commit() rolls back from it.
@@ -634,6 +704,8 @@ pub struct Hy4Model {
     pub snaps: super::prefix::Hy4SnapPool,
     /// The next prefill chunk's Engram admission, started while the current chunk runs: `(slot, next_pos, next_len, prefetch)`.
     pub next_prefetch: Option<(usize, u64, usize, StagedPrefetch)>,
+    /// Multi-GPU TP+EP communicator (None for single-GPU runs).
+    pub tp: Option<Arc<super::tp::Hy4TpComm>>,
 }
 
 impl Hy4Model {
@@ -649,6 +721,11 @@ impl Hy4Model {
         let slots = state.slots;
         let snapshots = DflySnapshots::alloc(slots, cfg.hidden)?;
         let stream = Stream::new_nonblocking().map_err(|e| e.to_string())?;
+        let stream_aux = Stream::new_nonblocking().map_err(|e| e.to_string())?;
+        let ev_fork = gb_cuda::rt::Event::new().map_err(|e| e.to_string())?;
+        let ev_join = gb_cuda::rt::Event::new().map_err(|e| e.to_string())?;
+        hy4::prewarm_b300(&stream);
+        let _ = gb_cuda::b300_fp8::prewarm(&stream);
         Ok(Self {
             histories: vec![Vec::new(); slots],
             committed: vec![0; slots],
@@ -658,6 +735,7 @@ impl Hy4Model {
             graphs: GraphCache::new(),
             snaps: super::prefix::Hy4SnapPool::default(),
             next_prefetch: None,
+            tp: None,
             cfg,
             weights,
             state,
@@ -665,6 +743,9 @@ impl Hy4Model {
             snapshots,
             engram,
             stream,
+            stream_aux,
+            ev_fork,
+            ev_join,
         })
     }
 
@@ -680,6 +761,11 @@ impl Hy4Model {
         super::alloc::same_prefill_chunk(state.chunk, scratch.chunk)?;
         init_pdl()?;
         let stream = Stream::new_nonblocking().map_err(|e| e.to_string())?;
+        let stream_aux = Stream::new_nonblocking().map_err(|e| e.to_string())?;
+        let ev_fork = gb_cuda::rt::Event::new().map_err(|e| e.to_string())?;
+        let ev_join = gb_cuda::rt::Event::new().map_err(|e| e.to_string())?;
+        hy4::prewarm_b300(&stream);
+        let _ = gb_cuda::b300_fp8::prewarm(&stream);
         Ok(Self {
             histories: vec![Vec::new(); slots],
             committed: vec![0; slots],
@@ -689,6 +775,7 @@ impl Hy4Model {
             graphs: GraphCache::new(),
             snaps: super::prefix::Hy4SnapPool::default(),
             next_prefetch: None,
+            tp: None,
             cfg,
             weights,
             state,
@@ -696,7 +783,15 @@ impl Hy4Model {
             snapshots,
             engram,
             stream,
+            stream_aux,
+            ev_fork,
+            ev_join,
         })
+    }
+
+    pub fn with_tp(mut self, tp: Arc<super::tp::Hy4TpComm>) -> Self {
+        self.tp = Some(tp);
+        self
     }
 
     pub fn begin_prefill(&mut self, slot: usize) {
@@ -777,43 +872,61 @@ impl Hy4Model {
         Ok(())
     }
 
-    fn gated(&mut self, mlp: &GatedMlp, rows: usize, f32_out: bool) -> Result<(), String> {
-        let h = self.cfg.hidden;
+    fn run_gated_on(
+        mlp: &GatedMlp,
+        h: usize,
+        s: &mut Scratch,
+        rows: usize,
+        f32_out: bool,
+        use_aux: bool,
+        stream: &Stream,
+    ) -> Result<(), String> {
         let i = mlp.intermediate;
-        let s = &mut self.scratch;
-        // Decode and verify windows (1..=16 rows): gate and up are two EXL3 linears of the same K, N, width and
-        // input, so run them as one batched launch (`exl3_split::forward_batch`): one input rotation for both,
-        // one grouped decode GEMM (same plan/width), one final rotation. A layer's bits are its own `forward`'s
-        // (the batch contract), so this is bit-exact. Prefill (rows >= 128) keeps the glm_p2/pinned paths and
-        // rows 17..127 keep the per-linear chunked path.
-        let mut fused = false;
-        if rows > 0 && rows <= gb_cuda::exl3_split::BATCH_MAX_ROWS {
-            if let (super::device::Linear::Exl3(g), super::device::Linear::Exl3(u)) = (&mlp.gate, &mlp.up) {
-                let need = gb_cuda::exl3_split::batch_workspace_bytes(&[g, u], rows);
-                if g.k == h && g.n == i && u.k == h && u.n == i && g.k2() % 2 == 0 && u.k2() % 2 == 0 && s.ws.bytes() >= need {
-                    let dt = gb_cuda::exl3_linear::Dtype::F16;
-                    let xs = [&s.norm, &s.norm];
-                    let mut ys = [&mut s.a, &mut s.b];
-                    gb_cuda::exl3_split::forward_batch(&[g, u], &xs, &mut ys, rows, dt, dt, true, &s.ws, &self.stream)
-                        .map_err(|e| e.to_string())?;
-                    fused = true;
-                }
+        let ws = if use_aux { &mut s.ws_aux } else { &mut s.ws };
+        let c_buf = if use_aux { &mut s.c_aux } else { &mut s.c };
+        // Blackwell B300 native FP8 fused gate + up + SwiGLU (1 fused launch + epilogue -> c_buf)
+        let mut swiglu_done = false;
+        if let (super::device::Linear::Fp8B300(g), super::device::Linear::Fp8B300(u)) = (&mlp.gate, &mlp.up) {
+            if g.k == h && g.n == i && u.k == h && u.n == i {
+                gb_cuda::b300_fp8::gate_up_swiglu(g, u, &s.norm, gb_cuda::exl3_linear::Dtype::F16, c_buf, rows, 0.0, ws, stream)
+                    .map_err(|e| e.to_string())?;
+                swiglu_done = true;
             }
         }
-        if !fused {
-            mlp.gate.forward(&s.norm, &mut s.a, rows, h, i, false, &mut s.ws, &self.stream)?;
-            mlp.up.forward(&s.norm, &mut s.b, rows, h, i, false, &mut s.ws, &self.stream)?;
-        }
-        unsafe {
-            hy4::swiglu(s.a.ptr().cast(), s.b.ptr().cast(), s.c.ptr().cast(), rows * i, &self.stream)
-                .map_err(|e| e.to_string())?;
+        if !swiglu_done {
+            let mut fused = false;
+            if rows > 0 && rows <= gb_cuda::exl3_split::BATCH_MAX_ROWS {
+                if let (super::device::Linear::Exl3(g), super::device::Linear::Exl3(u)) = (&mlp.gate, &mlp.up) {
+                    let need = gb_cuda::exl3_split::batch_workspace_bytes(&[g, u], rows);
+                    if g.k == h && g.n == i && u.k == h && u.n == i && g.k2() % 2 == 0 && u.k2() % 2 == 0 && ws.bytes() >= need {
+                        let dt = gb_cuda::exl3_linear::Dtype::F16;
+                        let xs = [&s.norm, &s.norm];
+                        let mut ys = [&mut s.a, &mut s.b];
+                        gb_cuda::exl3_split::forward_batch(&[g, u], &xs, &mut ys, rows, dt, dt, true, ws, stream)
+                            .map_err(|e| e.to_string())?;
+                        fused = true;
+                    }
+                }
+            }
+            if !fused {
+                mlp.gate.forward(&s.norm, &mut s.a, rows, h, i, false, ws, stream)?;
+                mlp.up.forward(&s.norm, &mut s.b, rows, h, i, false, ws, stream)?;
+            }
+            unsafe {
+                hy4::swiglu(s.a.ptr().cast(), s.b.ptr().cast(), c_buf.ptr().cast(), rows * i, stream)
+                    .map_err(|e| e.to_string())?;
+            }
         }
         if f32_out {
-            mlp.down.forward(&s.c, &mut s.f32a, rows, i, h, true, &mut s.ws, &self.stream)?;
+            mlp.down.forward(c_buf, &mut s.f32a, rows, i, h, true, ws, stream)?;
         } else {
-            mlp.down.forward(&s.c, &mut s.a, rows, i, h, false, &mut s.ws, &self.stream)?;
+            mlp.down.forward(c_buf, &mut s.a, rows, i, h, false, ws, stream)?;
         }
         Ok(())
+    }
+
+    fn gated(&mut self, mlp: &GatedMlp, rows: usize, f32_out: bool) -> Result<(), String> {
+        Self::run_gated_on(mlp, self.cfg.hidden, &mut self.scratch, rows, f32_out, false, &self.stream)
     }
 
     fn attention(
@@ -895,7 +1008,7 @@ impl Hy4Model {
             } else {
                 (std::ptr::null_mut(), std::ptr::null_mut())
             };
-            if fast_indexer() && single_slot {
+            if fast_indexer() {
                 unsafe {
                     // The projection scratch is the idx_q buffer: idle until index_select rewrites it later in this layer.
                     let proj: *mut u8 = if fast_idx_proj() && rows <= 8 { s.idx_q.ptr().cast() } else { std::ptr::null_mut() };
@@ -943,7 +1056,7 @@ impl Hy4Model {
                             n as i32,
                             h as i32,
                             self.state.capacity as i32,
-                            fast_idx_score_tc() && rows >= 16,
+                            single_slot && fast_idx_score_tc() && rows >= 16,
                             &self.stream,
                         )
                         .map_err(|e| e.to_string())?;
@@ -1044,7 +1157,14 @@ impl Hy4Model {
         // The gate projection is independent of the indexer (it reads `s.norm` and writes `s.gate`, which is a subview of
         // the same pool slot as `s.b`). `s.b` holds the normalised `q_a` rows the indexer reads above, so the gate write
         // runs here, after `index_select` is done with `s.b` and before attention reads `s.gate` in `uvt_gate`.
-        w.gate.forward(&s.norm, &mut s.gate, rows, h, qwidth, false, &mut s.ws, &self.stream)?;
+        let overlap_gate = b300_overlap_enabled() && rows <= 64 && s.ws_aux.bytes() >= (32 << 20);
+        if overlap_gate {
+            gb_cuda::graph::fork(&self.stream, &self.stream_aux, &self.ev_fork).map_err(|e| e.to_string())?;
+            w.gate.forward(&s.norm, &mut s.gate, rows, h, qwidth, false, &mut s.ws_aux, &self.stream_aux)?;
+        } else {
+            w.gate.forward(&s.norm, &mut s.gate, rows, h, qwidth, false, &mut s.ws, &self.stream)?;
+        }
+        let mut gate_joined = !overlap_gate;
         let (q4, bf, window): (*mut u8, *mut u8, i32) = match &mut self.state.layers[l] {
             LayerState::Sparse { kv, .. } => (kv.ptr().cast(), std::ptr::null_mut(), 0),
             LayerState::Swa { kv } => (std::ptr::null_mut(), kv.ptr().cast(), self.cfg.sliding_window as i32),
@@ -1133,30 +1253,67 @@ impl Hy4Model {
                         )
                         .map_err(|e| e.to_string())?;
                     } else if sparse && fast_mla_sparse_flash() {
-                        // Wave 4: the 16-head shared-latent sparse flash (one dequant per key per block, not per head). Wave 6 runs
-                        // its <= 48 KiB static-smem variant.
-                        let sparse_flash = if fast_mla_sparse_v2() { hy4::mla_sparse_flash_v2 } else { hy4::mla_sparse_flash };
-                        sparse_flash(
-                            s.q.ptr().cast::<u8>().add(q_off).cast(),
-                            s.mla_ql.ptr().cast(),
-                            w.sinks.ptr().cast(),
-                            cs.ptr().cast(),
-                            sn.ptr().cast(),
-                            s.slots.ptr().cast::<u8>().add(slot_off).cast(),
-                            s.positions.ptr().cast::<u8>().add(pos_off).cast(),
-                            q4,
-                            sel_ptr,
-                            meta_ptr,
-                            s.mla_ov.ptr().cast(),
-                            std::ptr::null_mut(),
-                            chunk_rows as i32,
-                            w.heads as i32,
-                            self.state.capacity as i32,
-                            SELECTION_STRIDE as i32,
-                            1,
-                            &self.stream,
-                        )
-                        .map_err(|e| e.to_string())?;
+                        let s0 = slots.first().copied().unwrap_or(-1);
+                        let single_slot_attn = s0 >= 0 && slots.iter().all(|&sl| sl == s0);
+                        let nkv =
+                            if single_slot_attn && min_pos >= 0 { (min_pos as usize + rows).min(self.state.capacity) } else { 0 };
+                        let use_f16kv = single_slot_attn
+                            && fast_mla_sparse_v2()
+                            && chunk_rows >= 256
+                            && nkv > 0
+                            && (w.heads % 32 == 0)
+                            && s.ws.bytes() >= nkv * 576 * 2
+                            && !gb_cuda::rt::device_is_integrated()
+                            && matches!(gb_cuda::rt::compute_capability(), Some((10, 0 | 3)));
+                        if use_f16kv {
+                            hy4::mla_sparse_flash_v3_f16kv(
+                                s.q.ptr().cast::<u8>().add(q_off).cast(),
+                                s.mla_ql.ptr().cast(),
+                                w.sinks.ptr().cast(),
+                                cs.ptr().cast(),
+                                sn.ptr().cast(),
+                                s.positions.ptr().cast::<u8>().add(pos_off).cast(),
+                                q4,
+                                sel_ptr,
+                                meta_ptr,
+                                s.mla_ov.ptr().cast(),
+                                s.ws.ptr().cast(),
+                                chunk_rows as i32,
+                                w.heads as i32,
+                                self.state.capacity as i32,
+                                SELECTION_STRIDE as i32,
+                                s0,
+                                nkv as i32,
+                                &self.stream,
+                            )
+                            .map_err(|e| e.to_string())?;
+                        } else {
+                            // Wave 4: the 16-head shared-latent sparse flash (one dequant per key per block, not per head). Wave 6 runs
+                            // its <= 48 KiB static-smem variant.
+                            let sparse_flash =
+                                if fast_mla_sparse_v2() { hy4::mla_sparse_flash_v2 } else { hy4::mla_sparse_flash };
+                            sparse_flash(
+                                s.q.ptr().cast::<u8>().add(q_off).cast(),
+                                s.mla_ql.ptr().cast(),
+                                w.sinks.ptr().cast(),
+                                cs.ptr().cast(),
+                                sn.ptr().cast(),
+                                s.slots.ptr().cast::<u8>().add(slot_off).cast(),
+                                s.positions.ptr().cast::<u8>().add(pos_off).cast(),
+                                q4,
+                                sel_ptr,
+                                meta_ptr,
+                                s.mla_ov.ptr().cast(),
+                                std::ptr::null_mut(),
+                                chunk_rows as i32,
+                                w.heads as i32,
+                                self.state.capacity as i32,
+                                SELECTION_STRIDE as i32,
+                                1,
+                                &self.stream,
+                            )
+                            .map_err(|e| e.to_string())?;
+                        }
                     } else {
                         hy4::mla_attn(
                             s.q.ptr().cast::<u8>().add(q_off).cast(),
@@ -1180,6 +1337,10 @@ impl Hy4Model {
                             &self.stream,
                         )
                         .map_err(|e| e.to_string())?;
+                    }
+                    if !gate_joined {
+                        gb_cuda::graph::join(&self.stream, &self.stream_aux, &self.ev_join).map_err(|e| e.to_string())?;
+                        gate_joined = true;
                     }
                     hy4::mla_uvt_gate_fast(
                         s.mla_ov.ptr().cast(),
@@ -1224,10 +1385,14 @@ impl Hy4Model {
                     w.heads as i32,
                     self.state.capacity as i32,
                     SELECTION_STRIDE as i32,
-                    MLA_SPLITS as i32,
+                    sparse_decode_split(),
                     &self.stream,
                 )
                 .map_err(|e| e.to_string())?;
+                if !gate_joined {
+                    gb_cuda::graph::join(&self.stream, &self.stream_aux, &self.ev_join).map_err(|e| e.to_string())?;
+                    gate_joined = true;
+                }
                 hy4::mla_uvt_gate(
                     s.mla_ov.ptr().cast(),
                     w.uvt.ptr().cast(),
@@ -1289,12 +1454,16 @@ impl Hy4Model {
                         w.heads as i32,
                         window,
                         ring_stride,
-                        SWA_DECODE_SPLIT,
+                        swa_decode_split(),
                         &self.stream,
                     )
                     .map_err(|e| e.to_string())?;
                     // Rows 1..=8: gb_hy4_mla_uvt_gate dispatches the 4-column uint2-load decode gate kernel
                     // (hy4_mla_uvt_gate_decode_kernel<ROWS>, 8 K-splits, fixed left-to-right merge).
+                    if !gate_joined {
+                        gb_cuda::graph::join(&self.stream, &self.stream_aux, &self.ev_join).map_err(|e| e.to_string())?;
+                        gate_joined = true;
+                    }
                     hy4::mla_uvt_gate(
                         s.mla_ov.ptr().cast(),
                         w.uvt.ptr().cast(),
@@ -1332,6 +1501,10 @@ impl Hy4Model {
                         &self.stream,
                     )
                     .map_err(|e| e.to_string())?;
+                    if !gate_joined {
+                        gb_cuda::graph::join(&self.stream, &self.stream_aux, &self.ev_join).map_err(|e| e.to_string())?;
+                        gate_joined = true;
+                    }
                     hy4::mla_decode_uvt_fast(
                         s.mla_ql.ptr().cast(),
                         w.uvt.ptr().cast(),
@@ -1346,6 +1519,10 @@ impl Hy4Model {
                     .map_err(|e| e.to_string())?;
                 }
             } else {
+                if !gate_joined {
+                    gb_cuda::graph::join(&self.stream, &self.stream_aux, &self.ev_join).map_err(|e| e.to_string())?;
+                    gate_joined = true;
+                }
                 hy4::mla(
                     s.q.ptr().cast(),
                     w.uk.ptr().cast(),
@@ -1372,7 +1549,20 @@ impl Hy4Model {
                 .map_err(|e| e.to_string())?;
             }
         }
-        w.o.forward(&s.attn, &mut s.b, rows, qwidth, h, false, &mut s.ws, &self.stream)?;
+        if !gate_joined {
+            gb_cuda::graph::join(&self.stream, &self.stream_aux, &self.ev_join).map_err(|e| e.to_string())?;
+        }
+        if external.is_none() {
+            if let Some(tp) = self.tp.as_ref() {
+                w.o.forward(&s.attn, &mut s.f32a, rows, qwidth, h, true, &mut s.ws, &self.stream)?;
+                tp.allreduce_sum_f32_to_f16(&mut s.f32a, &mut s.b, rows * h, &self.stream)
+                    .map_err(|e| format!("hy4 tp attn o_proj allreduce: {e}"))?;
+            } else {
+                w.o.forward(&s.attn, &mut s.b, rows, qwidth, h, false, &mut s.ws, &self.stream)?;
+            }
+        } else {
+            w.o.forward(&s.attn, &mut s.b, rows, qwidth, h, false, &mut s.ws, &self.stream)?;
+        }
         unsafe {
             hy4::rmsnorm(s.b.ptr().cast(), w.post_norm.ptr().cast(), s.a.ptr().cast(), rows as i32, h as i32, 1e-5, &self.stream)
                 .map_err(|e| e.to_string())?;
@@ -1541,49 +1731,62 @@ impl Hy4Model {
                 }
             }
         }
-        let reuse = match self.next_prefetch.take() {
-            Some((slot, pos, len, p))
-                if commit_prefill
-                    && reqs.len() == 1
-                    && slot == reqs[0].slot
-                    && pos == reqs[0].first_position
-                    && len == rows
-                    && p.matches(&row_lists) =>
-            {
-                Some(p)
-            }
-            _ => None,
-        };
+        let use_gpu_engram = self.engram.has_gpu();
         let t_submit = tel.then(Instant::now);
-        let mut prefetch = match reuse {
-            Some(p) => p,
-            None => self.engram.start_staged_prefetch(row_lists)?,
+        let mut prefetch: Option<StagedPrefetch> = if use_gpu_engram {
+            self.next_prefetch = None;
+            let per_table = rows * 16;
+            let mut flat_ids = Vec::with_capacity(4 * per_table);
+            for list in &row_lists {
+                flat_ids.extend(list.iter().map(|&idx| idx as u32));
+            }
+            self.scratch.stage.upload(&mut self.scratch.engram_row_ids, &flat_ids, &self.stream).map_err(|e| e.to_string())?;
+            None
+        } else {
+            let reuse = match self.next_prefetch.take() {
+                Some((slot, pos, len, p))
+                    if commit_prefill
+                        && reqs.len() == 1
+                        && slot == reqs[0].slot
+                        && pos == reqs[0].first_position
+                        && len == rows
+                        && p.matches(&row_lists) =>
+                {
+                    Some(p)
+                }
+                _ => None,
+            };
+            let p = match reuse {
+                Some(p) => p,
+                None => self.engram.start_staged_prefetch(row_lists)?,
+            };
+            // Pipelining: start the next prefill chunk's Engram admission now, so its reads overlap this chunk's layers.
+            if commit_prefill && reqs.len() == 1 {
+                if let Some(next) = next_tokens.filter(|n| !n.is_empty()) {
+                    let r = &reqs[0];
+                    let mut next_lists = vec![Vec::new(); 4];
+                    for j in 0..next.len() {
+                        for table in 0..4 {
+                            let layer = self.cfg.engram.zero_based_layers()[table];
+                            let lookup = &self.weights.layers[layer].engram.as_ref().unwrap().lookup;
+                            next_lists[table].extend(super::engram::ngram_rows_from_parts(
+                                &self.cfg.engram,
+                                table,
+                                lookup,
+                                &self.histories[r.slot],
+                                r.tokens,
+                                next,
+                                j,
+                            )?);
+                        }
+                    }
+                    let np = self.engram.start_staged_prefetch(next_lists)?;
+                    self.next_prefetch = Some((r.slot, r.first_position + r.tokens.len() as u64, next.len(), np));
+                }
+            }
+            Some(p)
         };
         let submit_us = t_submit.map_or(0, |t| t.elapsed().as_micros());
-        // Pipelining: start the next prefill chunk's Engram admission now, so its reads overlap this chunk's layers.
-        if commit_prefill && reqs.len() == 1 {
-            if let Some(next) = next_tokens.filter(|n| !n.is_empty()) {
-                let r = &reqs[0];
-                let mut next_lists = vec![Vec::new(); 4];
-                for j in 0..next.len() {
-                    for table in 0..4 {
-                        let layer = self.cfg.engram.zero_based_layers()[table];
-                        let lookup = &self.weights.layers[layer].engram.as_ref().unwrap().lookup;
-                        next_lists[table].extend(super::engram::ngram_rows_from_parts(
-                            &self.cfg.engram,
-                            table,
-                            lookup,
-                            &self.histories[r.slot],
-                            r.tokens,
-                            next,
-                            j,
-                        )?);
-                    }
-                }
-                let p = self.engram.start_staged_prefetch(next_lists)?;
-                self.next_prefetch = Some((r.slot, r.first_position + r.tokens.len() as u64, next.len(), p));
-            }
-        }
         // Every per-window input is uploaded before the first segment: a graph replay reads these buffers and nothing from the host.
         self.scratch.stage.upload(&mut self.scratch.ids, &ids, &self.stream).map_err(|e| e.to_string())?;
         self.scratch.stage.upload(&mut self.scratch.slots, &slots, &self.stream).map_err(|e| e.to_string())?;
@@ -1603,8 +1806,21 @@ impl Hy4Model {
             tel,
             submit_us,
             expert_counts: Vec::new(),
+            prof: stage_prof_enabled().then(StageProf::default),
         };
+        let t_fwd = win.prof.is_some().then(Instant::now);
         self.run_segments(&mut prefetch, &mut win, key)?;
+        if let (Some(t0), Some(pr)) = (t_fwd, win.prof.as_ref()) {
+            let _ = self.stream.sync();
+            let tot = t0.elapsed().as_secs_f64() * 1e3;
+            eprintln!(
+                "[hy4_prof] rows={} reqs={} total={:.2}ms | eng_host={:.2} eng_gpu={:.2} ihc={:.2} attn={:.2} dense0={:.2} shared={:.2} lat_rt={:.2} moe={:.2} lat_up={:.2} tail={:.2}",
+                win.rows, reqs.len(), tot,
+                pr.engram_host_us / 1e3, pr.engram_gpu_us / 1e3, pr.ihc_us / 1e3, pr.attn_us / 1e3,
+                pr.dense0_us / 1e3, pr.shared_us / 1e3, pr.lat_route_us / 1e3, pr.moe_us / 1e3,
+                pr.lat_up_comb_us / 1e3, pr.tail_us / 1e3
+            );
+        }
         self.graphs.note_forward();
         if tel && !win.expert_counts.is_empty() {
             eprintln!("{}", verify_experts_event(rows, &win.expert_counts));
@@ -1623,15 +1839,25 @@ impl Hy4Model {
         need_output: bool,
         min_pos: i32,
     ) -> Option<GraphKey> {
-        if !self.graphs.enabled() || profile_telemetry() || trace_nan() {
+        if !self.graphs.enabled() || profile_telemetry() || stage_prof_enabled() || trace_nan() {
             return None;
         }
         graphs::window_key(rows, reqs.first()?.slot, reqs.len(), commit_prefill, need_output, candidates, min_pos)
     }
 
     /// Runs the segments of one forward in order: each segment's host boundary, then its launches, eager or through the graph cache.
-    fn run_segments(&mut self, prefetch: &mut StagedPrefetch, win: &mut Window<'_>, key: Option<GraphKey>) -> Result<(), String> {
-        let plan = graphs::plan(&win.engram_layers, self.cfg.layers);
+    /// When Engram tables are GPU-resident, there are zero host joins so all 42 layers collapse into ONE unified CUDA graph!
+    fn run_segments(
+        &mut self,
+        prefetch: &mut Option<StagedPrefetch>,
+        win: &mut Window<'_>,
+        key: Option<GraphKey>,
+    ) -> Result<(), String> {
+        let plan = if prefetch.is_none() {
+            graphs::plan(&[], self.cfg.layers)
+        } else {
+            graphs::plan(&win.engram_layers, self.cfg.layers)
+        };
         let drive = match key {
             None => Drive::Eager,
             Some(k) => match self.graphs.sighting(k) {
@@ -1670,7 +1896,7 @@ impl Hy4Model {
     fn run_plan(
         &mut self,
         plan: &[Segment],
-        prefetch: &mut StagedPrefetch,
+        prefetch: &mut Option<StagedPrefetch>,
         win: &mut Window<'_>,
         drive: Drive,
         built: &mut Vec<Graph>,
@@ -1738,17 +1964,25 @@ impl Hy4Model {
     /// The host work before segment `seg`: join its Engram table and queue the copy of the normalised rows. The join is per table, right before
     /// its Engram layer: its reads sit behind the earlier tables' reads on each FIFO worker, so the wait never covers another table's reads.
     /// Never captured.
-    fn boundary(&mut self, seg: &Segment, prefetch: &mut StagedPrefetch, win: &Window<'_>) -> Result<(), String> {
+    fn boundary(&mut self, seg: &Segment, prefetch: &mut Option<StagedPrefetch>, win: &mut Window<'_>) -> Result<(), String> {
         let Some(table) = seg.join else { return Ok(()) };
+        let Some(pf) = prefetch.as_mut() else { return Ok(()) };
         let layer = seg.layers.start;
         let lw: *const LayerWeights = &self.weights.layers[layer];
         let lw = unsafe { &*lw };
-        let t_join = win.tel.then(Instant::now);
-        let values = prefetch.join_table(table)?;
-        if let Some(t) = t_join {
-            eprintln!("{}", engram_gather_event(layer, win.rows, win.submit_us, t.elapsed().as_micros()));
+        let t_join = (win.tel || win.prof.is_some()).then(Instant::now);
+        let values = pf.join_table(table)?;
+        if win.tel {
+            if let Some(t) = t_join {
+                eprintln!("{}", engram_gather_event(layer, win.rows, win.submit_us, t.elapsed().as_micros()));
+            }
         }
-        self.engram_upload(lw.engram.as_ref().unwrap(), &values)
+        let r = self.engram_upload(lw.engram.as_ref().unwrap(), &values);
+        if let (Some(pr), Some(t)) = (win.prof.as_mut(), t_join) {
+            let _ = self.stream.sync();
+            pr.engram_host_us += t.elapsed().as_secs_f64() * 1e6;
+        }
+        r
     }
 
     /// The GPU launches of one segment: embed and the stream init (the first segment), its layers, and the tail (the last segment).
@@ -1782,7 +2016,17 @@ impl Hy4Model {
             mixed = self.layer_gpu(l, win, mixed, next)?;
         }
         if seg.tail {
+            let t0 = if win.prof.is_some() {
+                let _ = self.stream.sync();
+                Some(Instant::now())
+            } else {
+                None
+            };
             self.tail_gpu(win)?;
+            if let (Some(pr), Some(t)) = (win.prof.as_mut(), t0) {
+                let _ = self.stream.sync();
+                pr.tail_us += t.elapsed().as_secs_f64() * 1e6;
+            }
         }
         Ok(())
     }
@@ -1824,10 +2068,44 @@ impl Hy4Model {
         let slots = win.slots;
         let min_pos = win.min_pos;
         debug_assert!(!mixed || engram_table_at_layer(&win.engram_layers, l).is_none());
-        if engram_table_at_layer(&win.engram_layers, l).is_some() {
-            self.engram_gpu(layer.engram.as_ref().unwrap(), rows)?;
+        let prof_on = win.prof.is_some();
+        if let Some(table_idx) = engram_table_at_layer(&win.engram_layers, l) {
+            let t0 = if prof_on {
+                let _ = self.stream.sync();
+                Some(Instant::now())
+            } else {
+                None
+            };
+            let ew = layer.engram.as_ref().unwrap();
+            if let Some(gt) = self.engram.gpu_table(table_idx) {
+                let ids_off = table_idx * rows * 16 * 4;
+                unsafe {
+                    hy4::engram_gather_norm(
+                        gt.q.ptr().cast(),
+                        gt.scale.ptr().cast(),
+                        gt.scale_is_f32,
+                        ew.lookup_norms_dev.ptr().cast(),
+                        self.scratch.engram_row_ids.ptr_at(ids_off).cast(),
+                        self.scratch.engram.ptr().cast(),
+                        rows as i32,
+                        &self.stream,
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+            }
+            self.engram_gpu(ew, rows)?;
+            if let (Some(pr), Some(t)) = (win.prof.as_mut(), t0) {
+                let _ = self.stream.sync();
+                pr.engram_gpu_us += t.elapsed().as_secs_f64() * 1e6;
+            }
         }
         if !mixed {
+            let t0 = if prof_on {
+                let _ = self.stream.sync();
+                Some(Instant::now())
+            } else {
+                None
+            };
             unsafe {
                 ihc_mix_step(
                     self.scratch.streams.ptr().cast(),
@@ -1840,20 +2118,48 @@ impl Hy4Model {
                     &self.stream,
                 )?;
             }
+            if let (Some(pr), Some(t)) = (win.prof.as_mut(), t0) {
+                let _ = self.stream.sync();
+                pr.ihc_us += t.elapsed().as_secs_f64() * 1e6;
+            }
         }
-        self.attention(l, &layer.attention, rows, anchors, slots, None, min_pos)?;
-        unsafe {
-            ihc_accum_mix_step(
-                self.scratch.streams.ptr().cast(),
-                self.scratch.a.ptr().cast(),
-                self.scratch.post.ptr().cast(),
-                &layer.mlp_hc,
-                self.scratch.norm.ptr().cast(),
-                self.scratch.ihc_part.ptr().cast(),
-                rows,
-                self.cfg.hidden,
-                &self.stream,
-            )?;
+        {
+            let t0 = if prof_on {
+                let _ = self.stream.sync();
+                Some(Instant::now())
+            } else {
+                None
+            };
+            self.attention(l, &layer.attention, rows, anchors, slots, None, min_pos)?;
+            if let (Some(pr), Some(t)) = (win.prof.as_mut(), t0) {
+                let _ = self.stream.sync();
+                pr.attn_us += t.elapsed().as_secs_f64() * 1e6;
+            }
+        }
+        {
+            let t0 = if prof_on {
+                let _ = self.stream.sync();
+                Some(Instant::now())
+            } else {
+                None
+            };
+            unsafe {
+                ihc_accum_mix_step(
+                    self.scratch.streams.ptr().cast(),
+                    self.scratch.a.ptr().cast(),
+                    self.scratch.post.ptr().cast(),
+                    &layer.mlp_hc,
+                    self.scratch.norm.ptr().cast(),
+                    self.scratch.ihc_part.ptr().cast(),
+                    rows,
+                    self.cfg.hidden,
+                    &self.stream,
+                )?;
+            }
+            if let (Some(pr), Some(t)) = (win.prof.as_mut(), t0) {
+                let _ = self.stream.sync();
+                pr.ihc_us += t.elapsed().as_secs_f64() * 1e6;
+            }
         }
         // Fuse the tail accumulate with the next layer's attn_hc mix when the next layer runs in this segment and has no
         // Engram step of its own before its mix (an Engram layer updates the streams first, so it must mix itself).
@@ -1865,23 +2171,84 @@ impl Hy4Model {
         };
         match &layer.ffn {
             FfnWeights::Dense { mlp, post_norm } => {
-                self.gated(mlp, rows, false)?;
-                unsafe {
-                    hy4::rmsnorm(
-                        self.scratch.a.ptr().cast(),
-                        post_norm.ptr().cast(),
-                        self.scratch.b.ptr().cast(),
-                        rows as i32,
-                        self.cfg.hidden as i32,
-                        1e-5,
+                let t0 = if prof_on {
+                    let _ = self.stream.sync();
+                    Some(Instant::now())
+                } else {
+                    None
+                };
+                if self.tp.is_some() {
+                    self.gated(mlp, rows, true)?;
+                    let tp = self.tp.as_ref().unwrap();
+                    tp.allreduce_sum_f32_to_f16(
+                        &mut self.scratch.f32a,
+                        &mut self.scratch.c,
+                        rows * self.cfg.hidden,
                         &self.stream,
                     )
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| format!("hy4 tp dense ffn allreduce: {e}"))?;
+                    unsafe {
+                        hy4::rmsnorm(
+                            self.scratch.c.ptr().cast(),
+                            post_norm.ptr().cast(),
+                            self.scratch.b.ptr().cast(),
+                            rows as i32,
+                            self.cfg.hidden as i32,
+                            1e-5,
+                            &self.stream,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
+                } else {
+                    self.gated(mlp, rows, false)?;
+                    unsafe {
+                        hy4::rmsnorm(
+                            self.scratch.a.ptr().cast(),
+                            post_norm.ptr().cast(),
+                            self.scratch.b.ptr().cast(),
+                            rows as i32,
+                            self.cfg.hidden as i32,
+                            1e-5,
+                            &self.stream,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
+                }
+                if let (Some(pr), Some(t)) = (win.prof.as_mut(), t0) {
+                    let _ = self.stream.sync();
+                    pr.dense0_us += t.elapsed().as_secs_f64() * 1e6;
                 }
             }
             FfnWeights::Moe { router, router_bias, experts, shared, latent_down, latent_up, combine_norm } => {
-                self.gated(shared, rows, true)?;
+                let overlap_shared = b300_overlap_enabled()
+                    && !prof_on
+                    && rows <= self.scratch.moe_decode_max_rows
+                    && rows <= 64
+                    && self.scratch.ws_aux.bytes() >= (32 << 20)
+                    && self.scratch.c_aux.bytes() >= rows * shared.intermediate * 2;
+                if overlap_shared {
+                    gb_cuda::graph::fork(&self.stream, &self.stream_aux, &self.ev_fork).map_err(|e| e.to_string())?;
+                    Self::run_gated_on(shared, self.cfg.hidden, &mut self.scratch, rows, true, true, &self.stream_aux)?;
+                } else {
+                    let t0 = if prof_on {
+                        let _ = self.stream.sync();
+                        Some(Instant::now())
+                    } else {
+                        None
+                    };
+                    self.gated(shared, rows, true)?;
+                    if let (Some(pr), Some(t)) = (win.prof.as_mut(), t0) {
+                        let _ = self.stream.sync();
+                        pr.shared_us += t.elapsed().as_secs_f64() * 1e6;
+                    }
+                }
                 {
+                    let t_lr = if prof_on {
+                        let _ = self.stream.sync();
+                        Some(Instant::now())
+                    } else {
+                        None
+                    };
                     let s = &mut self.scratch;
                     latent_down.forward(
                         &s.norm,
@@ -1897,7 +2264,7 @@ impl Hy4Model {
                     // (`hy4_router_logits_fast_kernel`, 2-warp K-split, gate read once for the whole batch); every other
                     // shape and larger window keeps `MoeRouter::logits`.
                     let hy4_fast_router =
-                        rows <= 8 && self.cfg.hidden == 3072 && self.cfg.moe.experts == 512 && self.cfg.moe.top_k == 16;
+                        rows <= 64 && self.cfg.hidden == 3072 && self.cfg.moe.experts == 512 && self.cfg.moe.top_k == 16;
                     if hy4_fast_router {
                         router
                             .logits_hy4_decode(&s.norm, rows, &mut s.moe_prefill.logits, &self.stream)
@@ -1907,7 +2274,7 @@ impl Hy4Model {
                             .logits(&s.norm, gb_cuda::exl3_linear::Dtype::F16, rows, &mut s.moe_prefill.logits, &self.stream)
                             .map_err(|e| e.to_string())?;
                     }
-                    if rows <= DECODE_MOE_ROWS {
+                    if rows <= s.moe_decode_max_rows {
                         let mut route_fused = false;
                         if fast_route() {
                             let moe = &self.cfg.moe;
@@ -1977,27 +2344,72 @@ impl Hy4Model {
                             s.moe_decode.pick.download_range(0, &mut host).map_err(|e| e.to_string())?;
                             win.expert_counts.push((l, unique_routed_experts(&host)));
                         }
-                        if !route_fused {
-                            gb_cuda::moe_prefill::wts_f32_to_f16(
-                                &s.moe_prefill.wts_f32,
-                                &mut s.moe_decode.wts,
-                                rows * self.cfg.moe.top_k,
-                                &self.stream,
-                            )
-                            .map_err(|e| e.to_string())?;
+                        match experts {
+                            super::device::Hy4MoeExperts::Exl3(ex) => {
+                                if !route_fused {
+                                    gb_cuda::moe_prefill::wts_f32_to_f16(
+                                        &s.moe_prefill.wts_f32,
+                                        &mut s.moe_decode.wts,
+                                        rows * self.cfg.moe.top_k,
+                                        &self.stream,
+                                    )
+                                    .map_err(|e| e.to_string())?;
+                                }
+                                if let (Some(pr), Some(t)) = (win.prof.as_mut(), t_lr) {
+                                    let _ = self.stream.sync();
+                                    pr.lat_route_us += t.elapsed().as_secs_f64() * 1e6;
+                                }
+                                let t_moe = if prof_on {
+                                    let _ = self.stream.sync();
+                                    Some(Instant::now())
+                                } else {
+                                    None
+                                };
+                                ex.run(
+                                    &s.latent,
+                                    gb_cuda::exl3_linear::Dtype::F16,
+                                    rows,
+                                    None,
+                                    &mut s.f32b,
+                                    &mut s.moe_decode,
+                                    false,
+                                    &self.stream,
+                                )
+                                .map_err(|e| e.to_string())?;
+                                if let (Some(pr), Some(t)) = (win.prof.as_mut(), t_moe) {
+                                    let _ = self.stream.sync();
+                                    pr.moe_us += t.elapsed().as_secs_f64() * 1e6;
+                                }
+                            }
+                            super::device::Hy4MoeExperts::Fp8B300(fp8) => {
+                                if let (Some(pr), Some(t)) = (win.prof.as_mut(), t_lr) {
+                                    let _ = self.stream.sync();
+                                    pr.lat_route_us += t.elapsed().as_secs_f64() * 1e6;
+                                }
+                                let t_moe = if prof_on {
+                                    let _ = self.stream.sync();
+                                    Some(Instant::now())
+                                } else {
+                                    None
+                                };
+                                fp8.run_decode_f32_wts(
+                                    &s.latent,
+                                    gb_cuda::exl3_linear::Dtype::F16,
+                                    rows,
+                                    None,
+                                    &mut s.f32b,
+                                    &s.moe_prefill.wts_f32,
+                                    &mut s.moe_decode,
+                                    &mut s.ws,
+                                    &self.stream,
+                                )
+                                .map_err(|e| e.to_string())?;
+                                if let (Some(pr), Some(t)) = (win.prof.as_mut(), t_moe) {
+                                    let _ = self.stream.sync();
+                                    pr.moe_us += t.elapsed().as_secs_f64() * 1e6;
+                                }
+                            }
                         }
-                        experts
-                            .run(
-                                &s.latent,
-                                gb_cuda::exl3_linear::Dtype::F16,
-                                rows,
-                                None,
-                                &mut s.f32b,
-                                &mut s.moe_decode,
-                                false,
-                                &self.stream,
-                            )
-                            .map_err(|e| e.to_string())?;
                     } else {
                         if fast_route() {
                             unsafe {
@@ -2032,11 +2444,46 @@ impl Hy4Model {
                                 .map_err(|e| e.to_string())?;
                             }
                         }
+                        if let (Some(pr), Some(t)) = (win.prof.as_mut(), t_lr) {
+                            let _ = self.stream.sync();
+                            pr.lat_route_us += t.elapsed().as_secs_f64() * 1e6;
+                        }
+                        let t_moe = if prof_on {
+                            let _ = self.stream.sync();
+                            Some(Instant::now())
+                        } else {
+                            None
+                        };
                         // Ring-fed cp.async MoE prefill for uniform-width Mul1 layers (and per-band over mixed-width
                         // bands); the proven grouped kernels remain the fallback whenever any guard fails.
-                        if experts.ring_prefill(&s.moe_prefill) {
-                            experts
-                                .run_prefill_ring_f32_wts(
+                        match experts {
+                            super::device::Hy4MoeExperts::Exl3(ex) => {
+                                if ex.ring_prefill(&s.moe_prefill) {
+                                    ex.run_prefill_ring_f32_wts(
+                                        &s.latent,
+                                        gb_cuda::exl3_linear::Dtype::F16,
+                                        rows,
+                                        None,
+                                        &mut s.f32b,
+                                        &mut s.moe_prefill,
+                                        &self.stream,
+                                    )
+                                    .map_err(|e| e.to_string())?;
+                                } else {
+                                    ex.run_prefill_f32_wts(
+                                        &s.latent,
+                                        gb_cuda::exl3_linear::Dtype::F16,
+                                        rows,
+                                        None,
+                                        &mut s.f32b,
+                                        &mut s.moe_prefill,
+                                        &self.stream,
+                                    )
+                                    .map_err(|e| e.to_string())?;
+                                }
+                            }
+                            super::device::Hy4MoeExperts::Fp8B300(fp8) => {
+                                fp8.run_prefill_f32_wts(
                                     &s.latent,
                                     gb_cuda::exl3_linear::Dtype::F16,
                                     rows,
@@ -2046,23 +2493,32 @@ impl Hy4Model {
                                     &self.stream,
                                 )
                                 .map_err(|e| e.to_string())?;
-                        } else {
-                            experts
-                                .run_prefill_f32_wts(
-                                    &s.latent,
-                                    gb_cuda::exl3_linear::Dtype::F16,
-                                    rows,
-                                    None,
-                                    &mut s.f32b,
-                                    &mut s.moe_prefill,
-                                    &self.stream,
-                                )
-                                .map_err(|e| e.to_string())?;
+                            }
+                        }
+                        if let (Some(pr), Some(t)) = (win.prof.as_mut(), t_moe) {
+                            let _ = self.stream.sync();
+                            pr.moe_us += t.elapsed().as_secs_f64() * 1e6;
                         }
                     }
-                    unsafe {
-                        hy4::cast_f32_f16(s.f32b.ptr().cast(), s.latent.ptr().cast(), rows * self.cfg.moe.latent, &self.stream)
+                    let t_up = if prof_on {
+                        let _ = self.stream.sync();
+                        Some(Instant::now())
+                    } else {
+                        None
+                    };
+                    if let Some(tp) = self.tp.as_ref() {
+                        tp.allreduce_sum_f32_to_f16(&mut s.f32b, &mut s.latent, rows * self.cfg.moe.latent, &self.stream)
+                            .map_err(|e| format!("hy4 tp moe allreduce: {e}"))?;
+                    } else {
+                        unsafe {
+                            hy4::cast_f32_f16(
+                                s.f32b.ptr().cast(),
+                                s.latent.ptr().cast(),
+                                rows * self.cfg.moe.latent,
+                                &self.stream,
+                            )
                             .map_err(|e| e.to_string())?;
+                        }
                     }
                     latent_up.forward(
                         &s.latent,
@@ -2074,6 +2530,9 @@ impl Hy4Model {
                         &mut s.ws,
                         &self.stream,
                     )?;
+                    if overlap_shared {
+                        gb_cuda::graph::join(&self.stream, &self.stream_aux, &self.ev_join).map_err(|e| e.to_string())?;
+                    }
                     unsafe {
                         hy4::combine(
                             s.f32a.ptr().cast(),
@@ -2086,6 +2545,10 @@ impl Hy4Model {
                             &self.stream,
                         )
                         .map_err(|e| e.to_string())?;
+                    }
+                    if let (Some(pr), Some(t)) = (win.prof.as_mut(), t_up) {
+                        let _ = self.stream.sync();
+                        pr.lat_up_comb_us += t.elapsed().as_secs_f64() * 1e6;
                     }
                 }
             }
@@ -2160,18 +2623,16 @@ impl Hy4Model {
                 self.snapshots.hidden[slot]
                     .copy_from_at(0, &self.scratch.norm, 0, self.cfg.hidden * 2, &self.stream)
                     .map_err(|e| e.to_string())?;
-                self.weights
-                    .lm_head
-                    .forward_chunked(
-                        &self.scratch.norm,
-                        &mut self.scratch.logits,
-                        1,
-                        gb_cuda::exl3_linear::Dtype::F16,
-                        gb_cuda::exl3_linear::Dtype::F32,
-                        &mut self.scratch.ws,
-                        &self.stream,
-                    )
-                    .map_err(|e| e.to_string())?;
+                self.weights.lm_head.forward(
+                    &self.scratch.norm,
+                    &mut self.scratch.logits,
+                    1,
+                    self.cfg.hidden,
+                    self.cfg.vocab,
+                    true,
+                    &mut self.scratch.ws,
+                    &self.stream,
+                )?;
                 unsafe {
                     topk_step(
                         self.scratch.logits.ptr().cast(),
@@ -2212,18 +2673,16 @@ impl Hy4Model {
                         .head_norm
                         .copy_from_at(0, &self.scratch.norm, first * h * 2, n * h * 2, &self.stream)
                         .map_err(|e| e.to_string())?;
-                    self.weights
-                        .lm_head
-                        .forward_chunked(
-                            &self.scratch.head_norm,
-                            &mut self.scratch.logits,
-                            n,
-                            gb_cuda::exl3_linear::Dtype::F16,
-                            gb_cuda::exl3_linear::Dtype::F32,
-                            &mut self.scratch.ws,
-                            &self.stream,
-                        )
-                        .map_err(|e| e.to_string())?;
+                    self.weights.lm_head.forward(
+                        &self.scratch.head_norm,
+                        &mut self.scratch.logits,
+                        n,
+                        h,
+                        vocab,
+                        true,
+                        &mut self.scratch.ws,
+                        &self.stream,
+                    )?;
                     let ids = self.scratch.top_ids.ptr_at(first * cand * 4).cast::<u8>();
                     let vals = self.scratch.top_vals.ptr_at(first * cand * 4).cast::<u8>();
                     unsafe {
@@ -2541,18 +3000,7 @@ impl Hy4Model {
                     )
                     .map_err(|e| e.to_string())?;
                 }
-                self.weights
-                    .lm_head
-                    .forward_chunked(
-                        &s_.norm,
-                        &mut s_.logits,
-                        1,
-                        gb_cuda::exl3_linear::Dtype::F16,
-                        gb_cuda::exl3_linear::Dtype::F32,
-                        &mut s_.ws,
-                        &self.stream,
-                    )
-                    .map_err(|e| e.to_string())?;
+                self.weights.lm_head.forward(&s_.norm, &mut s_.logits, 1, h, self.cfg.vocab, true, &mut s_.ws, &self.stream)?;
                 unsafe {
                     topk_step(
                         s_.logits.ptr().cast(),
@@ -2954,18 +3402,7 @@ impl Hy4Model {
                             )
                             .map_err(|e| e.to_string())?;
                         }
-                        self.weights
-                            .lm_head
-                            .forward_chunked(
-                                &sc.norm,
-                                &mut sc.logits,
-                                1,
-                                gb_cuda::exl3_linear::Dtype::F16,
-                                gb_cuda::exl3_linear::Dtype::F32,
-                                &mut sc.ws,
-                                &self.stream,
-                            )
-                            .map_err(|e| e.to_string())?;
+                        self.weights.lm_head.forward(&sc.norm, &mut sc.logits, 1, h, vocab, true, &mut sc.ws, &self.stream)?;
                         unsafe {
                             hy4::argmax_f32(
                                 sc.logits.ptr().cast(),
@@ -3023,18 +3460,16 @@ impl Hy4Model {
                     sc.head_norm
                         .copy_from_at(0, &sc.dfly_h, slot_offset * h * 2, key.count * h * 2, &self.stream)
                         .map_err(|e| e.to_string())?;
-                    self.weights
-                        .lm_head
-                        .forward_chunked(
-                            &sc.head_norm,
-                            &mut sc.logits,
-                            key.count,
-                            gb_cuda::exl3_linear::Dtype::F16,
-                            gb_cuda::exl3_linear::Dtype::F32,
-                            &mut sc.ws,
-                            &self.stream,
-                        )
-                        .map_err(|e| e.to_string())?;
+                    self.weights.lm_head.forward(
+                        &sc.head_norm,
+                        &mut sc.logits,
+                        key.count,
+                        h,
+                        vocab,
+                        true,
+                        &mut sc.ws,
+                        &self.stream,
+                    )?;
                 }
                 for s in 0..key.count {
                     let row = slot_offset + s;

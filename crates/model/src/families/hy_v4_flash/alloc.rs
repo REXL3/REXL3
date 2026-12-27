@@ -13,6 +13,16 @@ pub const PREFILL_CHUNK_MAX: usize = 8192;
 /// The auto ladder: the first chunk whose build bytes fit above the floor is used (8192, 4096, 2048, 1024, 512).
 pub const PREFILL_CHUNK_LADDER: [usize; 5] = [8192, 4096, 2048, 1024, 512];
 pub const DECODE_MOE_ROWS: usize = 16;
+
+/// Max rows routed through `moe_decode` (16-row MMA tiles) before switching to prefill `fn_moe_prefill` (BM = 128).
+/// On discrete sm_10x (B300), lifting this to 64 keeps concurrent decode/verify steps (17..64 rows) off the padded BM=128 path (~1.8x faster).
+pub fn moe_decode_max_rows() -> usize {
+    if !gb_cuda::rt::device_is_integrated() && matches!(gb_cuda::rt::compute_capability(), Some((10, 0 | 3))) {
+        64
+    } else {
+        DECODE_MOE_ROWS
+    }
+}
 pub const SELECTION_STRIDE: usize = 2_176;
 /// Rows of one inner prefill MLA sub-chunk (`mla_uk` -> attention -> `mla_uvt_gate`): the scratch `mla_ql`/`mla_ov` hold.
 /// `mla_ql` holds this many fp16 rows when `hy4_mla_q16` is active (rows >= 16, heads % 32 == 0, sm_80+) and half as
@@ -33,17 +43,33 @@ pub const TOPK_PART_BYTES: usize = DECODE_MOE_ROWS * TOPK_SLICES * TOPK_MAX_K * 
 pub const IHC_SLICES: usize = 32;
 /// Floats per (row, slice) of the iHC partials: ms, eight projection dots, padding.
 pub const IHC_PART_STRIDE: usize = 16;
+/// Largest decode batch the two-stage iHC mix serves on GB10; the legacy kernel serves the rest.
+pub const IHC_FAST_MAX_ROWS: usize = 8;
+/// Runtime iHC fast-path row ceiling: lifted to 64 on discrete sm_10x (B300) for concurrent decode/verify.
+pub fn ihc_fast_max_rows() -> usize {
+    if !gb_cuda::rt::device_is_integrated() && matches!(gb_cuda::rt::compute_capability(), Some((10, 0 | 3))) {
+        64
+    } else {
+        IHC_FAST_MAX_ROWS
+    }
+}
 /// Bytes of the iHC partial sums: rows x slices x stride x 4.
 pub const IHC_PART_BYTES: usize = DECODE_MOE_ROWS * IHC_SLICES * IHC_PART_STRIDE * 4;
 /// Splits of the decode sparse flash (`gb_hy4_mla_sparse_flash` with nsplit = MLA_SPLITS) and the rows it serves.
 pub const MLA_SPLITS: usize = 8;
+/// Runtime split capacity for `Scratch::mla_split`: 16 on discrete sm_10x (B300, 160 SMs) so SWA/sparse decode
+/// keep the SM array saturated even under TP4 (16 heads/rank), while keeping GB10 at the pinned 8 splits.
+pub fn mla_splits_for_device() -> usize {
+    if !gb_cuda::rt::device_is_integrated() && matches!(gb_cuda::rt::compute_capability(), Some((10, 0 | 3))) {
+        16
+    } else {
+        MLA_SPLITS
+    }
+}
 pub const MLA_SPLIT_MAX_ROWS: usize = 8;
 
 /// Bytes of the DFly2.1 device early-stop gate (`Scratch::dfly_gate`): u32 active, f32 cum_prod, padded to 16 B.
 pub const DFLY_GATE_BYTES: usize = 16;
-
-/// Largest decode batch the two-stage iHC mix serves; the legacy kernel serves the rest.
-pub const IHC_FAST_MAX_ROWS: usize = 8;
 
 /// Rows the indexer scores in one `index_select` launch. A forward's rows go through the indexer in pieces of at most this many
 /// (see [`index_batches`]), so `scores` and the `idx_q` projection stay this size however wide the prefill chunk is.
@@ -236,6 +262,18 @@ pub fn forward_workspace_bytes(cfg: &HyV4FlashConfig, chunk: usize) -> usize {
     glm_p2_workspace_need(chunk, max_k).max(LINEAR_WORKSPACE_BASE)
 }
 
+/// Device-aware workspace size: on discrete sm_10x (B300), sizes `ws` for the pinned cublasLt prefill path across
+/// every dense linear shape (and F16-KV sparse flash staging) while keeping `forward_workspace_bytes` byte-identical for GB10.
+pub fn forward_workspace_bytes_for_device(cfg: &HyV4FlashConfig, chunk: usize) -> usize {
+    let base = forward_workspace_bytes(cfg, chunk);
+    if !gb_cuda::rt::device_is_integrated() && matches!(gb_cuda::rt::compute_capability(), Some((10, 0 | 3))) {
+        let pinned_need = prefill_linear_shapes(cfg).iter().map(|&(k, n)| prefill_scratch_need(chunk, k, n)).max().unwrap_or(0);
+        pinned_need.max(base)
+    } else {
+        base
+    }
+}
+
 /// Bytes of the one shared scratch pool that backs the mutually exclusive attention/MLP/Engram/f32 row buffers
 /// (`q`, `gate`, `attn`, `a`, `b`, `c`, `f32a`, `f32b`, `eng_k`, `eng_v`). Every one of them is a `DevBuf::subview` of this
 /// pool, so `Scratch` allocates it once and `memory::chunk_scratch_bytes` prices the same pool:
@@ -374,7 +412,12 @@ pub struct Scratch {
     pub argmax_vals: DevBuf,
     pub argmax_ids: DevBuf,
     pub engram: DevBuf,
+    /// Per-window flat `[4, rows * 16]` u32 row indices for GPU-resident Engram gather (`gb_hy4_engram_gather_norm`).
+    pub engram_row_ids: DevBuf,
     pub ws: DevBuf,
+    /// Auxiliary workspace & SwiGLU buffer for 2-stream CUDA Graph overlap on discrete sm_10x (0 B on GB10).
+    pub ws_aux: DevBuf,
+    pub c_aux: DevBuf,
     pub eng_k: DevBuf,
     pub eng_v: DevBuf,
     pub mla_ql: DevBuf,
@@ -405,6 +448,7 @@ pub struct Scratch {
     pub lc_conf_in: DevBuf,
     pub moe_prefill: PrefillScratch,
     pub moe_decode: MoeScratch,
+    pub moe_decode_max_rows: usize,
     pub sigmoid: SigmoidTable,
     pub stage: HostStage,
     /// The single allocation backing the attention/MLP/Engram/f32 subviews (`q`, `gate`, `attn`, `a`, `b`, `c`, `f32a`,
@@ -439,8 +483,9 @@ impl Scratch {
         } else {
             (0, 0, 0)
         };
-        let mla_split = DevBuf::zeroed_view(MLA_SPLIT_MAX_ROWS * cfg.swa_heads.max(cfg.heads) * MLA_SPLITS * 514 * 4)
-            .map_err(|e| e.to_string())?;
+        let mla_split =
+            DevBuf::zeroed_view(MLA_SPLIT_MAX_ROWS * cfg.swa_heads.max(cfg.heads) * mla_splits_for_device() * 514 * 4)
+                .map_err(|e| e.to_string())?;
         let mla_gnorm = mla_split.subview(0, MLA_DECODE_MAX_ROWS * cfg.swa_heads.max(cfg.heads) * 4);
         // One shared pool for the mutually exclusive attention/MLP/Engram/f32 row buffers, priced by
         // `shared_scratch_pool_bytes` (the same formula `memory::chunk_scratch_bytes` uses).
@@ -483,7 +528,7 @@ impl Scratch {
             head_norm: z(DECODE_MOE_ROWS * h * 2)?,
             topk_part_vals: z(TOPK_PART_BYTES)?,
             topk_part_ids: z(TOPK_PART_BYTES)?,
-            ihc_part: z(IHC_PART_BYTES)?,
+            ihc_part: z(ihc_fast_max_rows().max(DECODE_MOE_ROWS) * IHC_SLICES * IHC_PART_STRIDE * 4)?,
             indices: z(r * SELECTION_STRIDE * 4)?,
             meta: z(r * 2 * 4)?,
             scores: z(ir * capacity.div_ceil(4) * 4)?,
@@ -493,7 +538,10 @@ impl Scratch {
             argmax_vals: z(256 * 4)?,
             argmax_ids: z(256 * 4)?,
             engram: z(r * 16 * 96 * 2)?,
-            ws: z(forward_workspace_bytes(cfg, chunk))?,
+            engram_row_ids: z(4 * r * 16 * 4)?,
+            ws: z(forward_workspace_bytes_for_device(cfg, chunk))?,
+            ws_aux: z(if gb_cuda::b300_fp8::is_discrete_sm10x() { 32 << 20 } else { 0 })?,
+            c_aux: z(if gb_cuda::b300_fp8::is_discrete_sm10x() { 64 * 16_384 * 2 } else { 0 })?,
             eng_k: eng_k_view,
             eng_v: eng_v_view,
             mla_ql: z(MLA_INNER_ROWS * cfg.swa_heads * 512 * 2)?,
@@ -517,7 +565,8 @@ impl Scratch {
                 p.use_parallel_plan(true);
                 p
             },
-            moe_decode: MoeScratch::new(&dims, DECODE_MOE_ROWS).map_err(|e| e.to_string())?,
+            moe_decode: MoeScratch::new(&dims, moe_decode_max_rows()).map_err(|e| e.to_string())?,
+            moe_decode_max_rows: moe_decode_max_rows(),
             sigmoid: SigmoidTable::new().map_err(|e| e.to_string())?,
             stage: HostStage::new(),
             _shared_pool: shared_pool,

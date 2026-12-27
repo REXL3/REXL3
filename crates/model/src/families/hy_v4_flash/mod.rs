@@ -24,6 +24,9 @@ pub mod role_config;
 pub mod roles;
 #[cfg(test)]
 mod rollback_sim;
+pub mod tp;
+pub mod tp_boot;
+pub mod tp_runtime;
 pub mod vision;
 #[cfg(test)]
 mod wave4_sim;
@@ -98,7 +101,20 @@ impl ModelFamily for HyV4FlashFamily {
         if !plan.missing_components().is_empty() {
             return Err(plan.not_built("the HY4-Flash sm_121 serving engine"));
         }
+        if let Some(t) = ctx.options.tp.as_ref().filter(|t| t.is_group()) {
+            tp::check_tp_plain(ctx.options)?;
+            let listener = crate::lockstep::listen(&t.peer)?;
+            return Ok(Box::new(crate::families::hy_v4_flash::engine::build_engine_group(ctx.options, listener)?));
+        }
         Ok(Box::new(crate::families::hy_v4_flash::engine::build_engine(ctx.options)?))
+    }
+
+    fn max_tp_ranks(&self) -> usize {
+        4
+    }
+
+    fn run_follower(&self, plan: FamilyPlan, ctx: &BuildCtx<'_>) -> Result<(), ModelError> {
+        tp_boot::follow(plan, ctx)
     }
 }
 

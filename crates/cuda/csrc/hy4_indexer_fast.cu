@@ -287,7 +287,7 @@ extern "C" __global__ void hy4_idx_proj_finish_kernel(
 extern "C" __global__ void hy4_idx_tail_update_kernel(
     void* current, const void* idx_cur, const void* slots, const void* pos, int rows, int cap) {
     int c = threadIdx.x; if (c >= 128) return;
-    int start = (rows > 4) ? (rows - 4) : 0;
+    int start = (rows > 512) ? (rows - 4) : 0;
     for (int r = start; r < rows; r++) {
         int s = ((const int*)slots)[r];
         int p = ((const int*)pos)[r];
@@ -308,17 +308,16 @@ extern "C" __global__ void hy4_idx_pool_kernel(
     if (p < 0 || p >= cap) return;
     if ((p & 3) != 3) return;
 
-    bool contiguous = (r >= 3) && (((const int*)slots)[r] == ((const int*)slots)[r-3]) && (((const int*)pos)[r-3] == p - 3);
-
+    // Multi-slot exact lookup: hy4_idx_tail_update_kernel runs AFTER this kernel, so current[s*4 + j]
+    // still holds every slot's unmodified pre-step members while idx_cur[4 + r - off] holds any predecessor
+    // member computed in this batch for the same slot and position.
     int idx_row_member[4];
     for (int j = 0; j < 4; j++) {
-        if (r < 3) {
-            if (j < (3 - r)) idx_row_member[j] = j;
-            else idx_row_member[j] = 1 + r + j;
-        } else if (contiguous) {
-            idx_row_member[j] = 1 + r + j;
+        const int off = 3 - j;
+        if (r >= off && ((const int*)slots)[r - off] == s && ((const int*)pos)[r - off] == p - off) {
+            idx_row_member[j] = 4 + r - off;
         } else {
-            idx_row_member[j] = -1; // fallback current
+            idx_row_member[j] = -1;
         }
     }
 

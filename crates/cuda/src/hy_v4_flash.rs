@@ -78,8 +78,14 @@ crate::launchers! {
     pub fn gb_hy4_fusion(e:*mut c_void,f:*const c_void,gate:*const c_void,hidden:c_int,stream:*mut c_void)->c_int;
     pub fn gb_hy4_engram(x:*mut c_void,m:*const c_void,kw:*const c_void,kb:*const c_void,vw:*const c_void,vb:*const c_void,nk:*const c_void,nq:*const c_void,pre:*const c_void,per:*const c_void,alive:*const c_void,rows:c_int,hidden:c_int,stream:*mut c_void)->c_int;
     pub fn gb_hy4_engram_epilogue(x:*mut c_void,eng_k:*const c_void,eng_v:*const c_void,kb:*const c_void,vb:*const c_void,nk:*const c_void,nq:*const c_void,pre:*const c_void,per:*const c_void,alive:*const c_void,rows:c_int,hidden:c_int,stream:*mut c_void)->c_int;
+    pub fn gb_hy4_engram_gather_norm(table_q:*const c_void,table_scale:*const c_void,scale_is_f32:c_int,gammas:*const c_void,row_ids:*const c_void,out_f16:*mut c_void,rows:c_int,stream:*mut c_void)->c_int;
     /// `out [rows] = sigmoid(h [rows, hidden] . w [hidden] + b)`: the DFly confidence head over fp16 trunk rows (wave 5).
     pub fn gb_hy4_dfly_conf(h:*const c_void,w:*const c_void,b:*const c_void,out:*mut c_void,rows:c_int,hidden:c_int,stream:*mut c_void)->c_int;
+    pub fn gb_hy4_mla_sparse_flash_v3_f16kv(q:*const c_void,ql:*const c_void,sinks:*const c_void,cs:*const c_void,sn:*const c_void,pos:*const c_void,q4:*const c_void,sel:*const c_void,meta:*const c_void,ov:*mut c_void,k_f16_ws:*mut c_void,rows:c_int,heads:c_int,cap:c_int,sel_stride:c_int,slot:c_int,nkv:c_int,stream:*mut c_void)->c_int;
+    pub fn gb_hy4_lt_prewarm(stream:*mut c_void)->c_int;
+    pub fn gb_exl3_prefill_prewarm(stream:*mut c_void)->c_int;
+    pub fn gb_bf16_lt_prewarm(stream:*mut c_void)->c_int;
+    pub fn gb_b300_moe_pf_prewarm(stream:*mut c_void)->c_int;
 }
 
 #[inline]
@@ -1357,6 +1363,33 @@ pub unsafe fn engram_epilogue(
     )
 }
 /// `out [rows] = sigmoid(h [rows, hidden] . w + b)` for the DFly confidence head (`h` fp16, `w` and `b` bf16, `out` f32). Asynchronous on `stream`.
+/// GPU-resident Engram gather + E4M3 dequant + BF16 round + per-head RMSNorm -> F16 (0-ULP to CPU dequant + normalise).
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn engram_gather_norm(
+    table_q: *const u8,
+    table_scale: *const u8,
+    scale_is_f32: bool,
+    gammas: *const u8,
+    row_ids: *const u8,
+    out_f16: *mut u8,
+    rows: i32,
+    stream: &Stream,
+) -> Result<()> {
+    done(
+        gb_hy4_engram_gather_norm(
+            table_q.cast(),
+            table_scale.cast(),
+            i32::from(scale_is_f32),
+            gammas.cast(),
+            row_ids.cast(),
+            out_f16.cast(),
+            rows,
+            stream.raw(),
+        ),
+        stream,
+    )
+}
+
 pub unsafe fn dfly_conf(
     h: *const u8,
     w: *const u8,
@@ -1367,4 +1400,62 @@ pub unsafe fn dfly_conf(
     stream: &Stream,
 ) -> Result<()> {
     done(gb_hy4_dfly_conf(h.cast(), w.cast(), b.cast(), out.cast(), rows, hidden, stream.raw()), stream)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn mla_sparse_flash_v3_f16kv(
+    q: *const u8,
+    ql: *const u8,
+    sinks: *const u8,
+    cs: *const u8,
+    sn: *const u8,
+    pos: *const u8,
+    q4: *const u8,
+    sel: *const u8,
+    meta: *const u8,
+    ov: *mut u8,
+    k_f16_ws: *mut u8,
+    rows: i32,
+    heads: i32,
+    cap: i32,
+    sel_stride: i32,
+    slot: i32,
+    nkv: i32,
+    stream: &Stream,
+) -> Result<()> {
+    done(
+        gb_hy4_mla_sparse_flash_v3_f16kv(
+            q.cast(),
+            ql.cast(),
+            sinks.cast(),
+            cs.cast(),
+            sn.cast(),
+            pos.cast(),
+            q4.cast(),
+            sel.cast(),
+            meta.cast(),
+            ov.cast(),
+            k_f16_ws.cast(),
+            rows,
+            heads,
+            cap,
+            sel_stride,
+            slot,
+            nkv,
+            stream.raw(),
+        ),
+        stream,
+    )
+}
+
+/// Pre-warm Blackwell (sm_10x) cublasLt handles & plans at boot so the first prefill pays no lazy JIT/heuristic spike.
+pub fn prewarm_b300(stream: &Stream) {
+    if !crate::rt::device_is_integrated() && matches!(crate::rt::compute_capability(), Some((10, 0 | 3))) {
+        unsafe {
+            let _ = gb_hy4_lt_prewarm(stream.raw());
+            let _ = gb_exl3_prefill_prewarm(stream.raw());
+            let _ = gb_bf16_lt_prewarm(stream.raw());
+            let _ = gb_b300_moe_pf_prewarm(stream.raw());
+        }
+    }
 }

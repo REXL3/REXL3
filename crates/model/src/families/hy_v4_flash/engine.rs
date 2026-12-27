@@ -17,6 +17,153 @@ use gb_sched::{Admission, ModelMemory};
 use std::sync::Arc;
 
 pub type Hy4Engine = Engine<Hy4Backend>;
+pub type Hy4GroupEngine = Engine<Hy4Backend<super::tp_runtime::Hy4TpLeader>>;
+
+pub(crate) struct RankPlan {
+    pub cfg: HyV4FlashConfig,
+    pub ck: gb_exl3::checkpoint::Checkpoint,
+    pub shard: Option<super::tp::Hy4ShardTable>,
+    pub slots: usize,
+    pub chunk: usize,
+    pub admission: Admission,
+}
+
+pub(crate) fn plan_rank(
+    o: &ServeOptions,
+    tp: Option<&crate::serve::TpOptions>,
+) -> Result<(RankPlan, super::tp_runtime::BootGate), ModelError> {
+    gb_cuda::rt::init_context().map_err(|e| ModelError::Config(e.to_string()))?;
+    let cfg = HyV4FlashConfig::from_dir(&o.model_dir).map_err(ModelError::Config)?;
+    let shard = match tp {
+        Some(t) => Some(super::tp::Hy4ShardTable::for_config(super::tp_boot::topology(t), &cfg).map_err(ModelError::Config)?),
+        None => None,
+    };
+    let ck = scan(&o.model_dir, false).map_err(|e| ModelError::Pack(PackError::Io(e.to_string())))?;
+    let inv = crate::families::hy_v4_flash::inventory::PackInventory::from_checkpoint(&o.model_dir)
+        .map_err(|e| ModelError::Config(format!("pack inventory: {e}")))?;
+    let raw_weights_bytes: u64 = inv.primary.values().map(|t| t.bytes).sum();
+    drop(inv);
+    let ranks = tp.map_or(1, |t| t.ranks) as u64;
+    let weights_bytes = if ranks > 1 {
+        // Sharded weights scale down by 1/ranks; reserve ~6 GiB for replicated tensors.
+        (raw_weights_bytes / ranks).saturating_add(6u64 << 30)
+    } else {
+        raw_weights_bytes
+    };
+
+    let mem_opts = memory_options(o, o.drafting);
+    let source = crate::families::hy_v4_flash::memory::HyV4FlashMemorySource(cfg.clone());
+    let (cuda_free, _) = gb_cuda::rt::mem_info().unwrap_or((0, 0));
+    evict_safetensors_page_cache(&o.model_dir);
+    let host = hostmem::MemInfo::read();
+    let engram_plane = crate::families::hy_v4_flash::memory::engram_lru_plane_bytes(engram_cache_bytes() as u64);
+    let free = hostmem::planning_free(cuda_free as u64, host.as_ref()).saturating_sub(weights_bytes).saturating_sub(engram_plane);
+    let slots = if !o.slots_auto { o.slots.max(1) } else { 1 };
+    let candidates = crate::families::hy_v4_flash::alloc::prefill_chunk_candidates(
+        crate::families::hy_v4_flash::alloc::requested_prefill_chunk_of_process(),
+    );
+    let budget = free.saturating_sub(o.floor_bytes);
+    let chunk = crate::families::hy_v4_flash::alloc::first_fitting(&candidates, |chunk| {
+        crate::families::hy_v4_flash::memory::prefill_chunk_fits(&cfg, chunk, slots, o.max_model_len, budget)
+    })
+    .map_err(ModelError::Config)?;
+    let profile = source.profile_for_chunk(&mem_opts, chunk).map_err(|e| ModelError::Config(e.to_string()))?;
+    let mm = ModelMemory::from_profile(&profile, 0, 0);
+    let admission = Admission::new(free, o.floor_bytes, mm, slots)
+        .map_err(|e| ModelError::Config(e.to_string()))?
+        .with_max_context(o.max_model_len as u64);
+    let facts = super::tp_runtime::Hy4Facts::of(o, chunk);
+    let gate = super::tp_runtime::gate_of(o, slots, chunk, facts)?;
+    Ok((RankPlan { cfg, ck, shard, slots, chunk, admission }, gate))
+}
+
+pub(crate) fn load_rank_rt_parts(
+    o: &ServeOptions,
+    cfg: HyV4FlashConfig,
+    ck: gb_exl3::checkpoint::Checkpoint,
+    shard: Option<super::tp::Hy4ShardTable>,
+    slots: usize,
+    chunk: usize,
+    comm: Option<Arc<super::tp::Hy4TpComm>>,
+) -> Result<super::tp_runtime::Hy4Rt, ModelError> {
+    let engram = Arc::new(
+        EngramStore::open_with_rows(&o.model_dir, cfg.engram.table_rows, engram_cache_bytes()).map_err(ModelError::Config)?,
+    );
+    let weights = DeviceWeights::load_sharded(&o.model_dir, &ck, &cfg, shard.as_ref()).map_err(ModelError::Config)?;
+    drop(ck);
+    let state = State::alloc(&cfg, slots, o.max_model_len, chunk).map_err(ModelError::Config)?;
+    let scratch = Scratch::alloc(&cfg, o.max_model_len, chunk).map_err(ModelError::Config)?;
+    let snapshots = DflySnapshots::alloc(slots, cfg.hidden).map_err(ModelError::Config)?;
+    if let Err(e) = engram.try_load_gpu(&o.model_dir, cfg.engram.table_rows) {
+        eprintln!("rexl3 level=warn event=hy4_engram_gpu_failed error={e:?} fallback=cpu_pread");
+    }
+    let mut model = Hy4Model::with_slots(cfg, weights, state, scratch, snapshots, engram, slots).map_err(ModelError::Config)?;
+    if let Some(c) = comm {
+        model = model.with_tp(c);
+    }
+    let drafting = o.drafting && o.spec.uses_mtp();
+    Ok(super::tp_runtime::Hy4Rt::new(model, drafting))
+}
+
+pub(crate) fn load_rank_rt(
+    o: &ServeOptions,
+    plan: RankPlan,
+    slots: usize,
+    chunk: usize,
+    comm: Option<Arc<super::tp::Hy4TpComm>>,
+) -> Result<super::tp_runtime::Hy4Rt, ModelError> {
+    load_rank_rt_parts(o, plan.cfg, plan.ck, plan.shard, slots, chunk, comm)
+}
+
+pub fn build_engine_group(o: &ServeOptions, listener: std::net::TcpListener) -> Result<Hy4GroupEngine, ModelError> {
+    let tp =
+        o.tp.as_ref()
+            .filter(|t| t.is_group() && t.rank == 0)
+            .ok_or_else(|| ModelError::Config("hy_v4_flash group build needs --tp-ranks 2|4 --tp-rank 0".into()))?;
+    super::tp::check_tp_plain(o)?;
+    let (plan, gate) = plan_rank(o, Some(tp))?;
+    let RankPlan { cfg, ck, shard, slots, chunk, admission } = plan;
+    let max_draft_tokens = cfg.dfly.max_draft_tokens();
+    let drafting = o.drafting && o.spec.uses_mtp();
+    eprintln!(
+        "rexl3 event=hy4_tp_leader_plan ranks={} slots={} max_context={} chunk={} drafting={drafting}",
+        tp.ranks, slots, o.max_model_len, chunk
+    );
+    let t = super::tp_boot::timeouts(tp);
+    let links = crate::lockstep::accept_group(&listener, &gate, &t)?;
+    let topo = super::tp_boot::topology(tp);
+    let t0 = std::time::Instant::now();
+    let leader = super::tp_runtime::boot_leader_group(
+        links,
+        &gate,
+        &t,
+        |rv| super::tp_boot::make_comm(topo, rv),
+        move |comm| load_rank_rt_parts(o, cfg, ck, shard, slots, chunk, Some(comm)),
+    )?;
+    eprintln!("rexl3 event=hy4_tp_leader_ready ranks={} boot_s={:.1}", tp.ranks, t0.elapsed().as_secs_f64());
+    leader.on_group_lost(Box::new(super::tp_boot::abort_group_comm));
+    leader.on_comm_health(Arc::new(super::tp_boot::group_comm_health));
+    let backend = Hy4Backend::new(super::tp_runtime::Hy4TpLeader::new(leader), drafting);
+    let make: Box<dyn Fn() -> Box<dyn gb_engine::Drafter>> = if drafting {
+        Box::new(move || Box::new(Hy4DflyDrafter::new(max_draft_tokens)) as Box<dyn gb_engine::Drafter>)
+    } else {
+        Box::new(|| Box::new(gb_engine::NoDrafts) as Box<dyn gb_engine::Drafter>)
+    };
+    let pools = gb_sched::Pools::hand_derived("hy4_flash tp group admission plan", gb_sched::KvPoolSpec::unsized_(), admission);
+    let engine = gb_engine::EngineBuilder::new(
+        backend,
+        pools,
+        EngineConfig {
+            max_rows: crate::families::hy_v4_flash::alloc::MAX_ROWS,
+            max_drafts: if drafting { max_draft_tokens } else { 0 },
+            cost: gb_sched::CostModel::from_table(vec![(1, 1.0), (crate::families::hy_v4_flash::alloc::MAX_ROWS, 1.0)]),
+            drafting,
+        },
+        make,
+    )
+    .build();
+    Ok(engine)
+}
 
 /// A real (non-`NoDrafts`) drafter used for 5-step DFly2 speculative decoding.
 /// The DFly2 model path itself runs through `Hy4Backend::propose`; this drafter
@@ -87,14 +234,19 @@ pub fn build_engine(o: &ServeOptions) -> Result<Hy4Engine, ModelError> {
 
     let weights = DeviceWeights::load(&o.model_dir, &ck, &cfg).map_err(ModelError::Config)?;
     drop(ck);
-    evict_safetensors_page_cache(&o.model_dir);
-    #[cfg(target_os = "linux")]
-    unsafe {
-        libc::malloc_trim(0);
+    if gb_cuda::rt::device_is_integrated() {
+        evict_safetensors_page_cache(&o.model_dir);
+        #[cfg(target_os = "linux")]
+        unsafe {
+            libc::malloc_trim(0);
+        }
     }
     let state = State::alloc(&cfg, slots, o.max_model_len, chunk).map_err(ModelError::Config)?;
     let scratch = Scratch::alloc(&cfg, o.max_model_len, chunk).map_err(ModelError::Config)?;
     let snapshots = DflySnapshots::alloc(slots, cfg.hidden).map_err(ModelError::Config)?;
+    if let Err(e) = engram.try_load_gpu(&o.model_dir, cfg.engram.table_rows) {
+        eprintln!("rexl3 level=warn event=hy4_engram_gpu_failed error={e:?} fallback=cpu_pread");
+    }
     let model =
         Hy4Model::with_slots(cfg.clone(), weights, state, scratch, snapshots, engram, slots).map_err(ModelError::Config)?;
 

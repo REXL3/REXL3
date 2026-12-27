@@ -1,6 +1,11 @@
 // gb-nvcc: --fmad=false
 #include "common.cuh"
+#include "cuda_caps.cuh"
+#include <cublasLt.h>
+#include <cuda_bf16.h>
 #include <cmath>
+#include <cstdlib>
+#include <mutex>
 
 namespace {
 
@@ -1124,6 +1129,183 @@ static void launch_bf16_gemv(const __half* xh, const u16* wb, void* y, int m, in
     }
 }
 
+// Datacenter Blackwell (sm_100 / sm_103) pinned cuBLASLt BF16xBF16->F32 path for Hy4 m >= 9 (2.1x-4.8x faster
+// than legacy mma.sync prefill kernels across m = 12..4096; row-invariant via fixed ref-M=4096 splitK=1 algo).
+namespace {
+
+__global__ void bf16_lt_f16_to_bf16_k(const __half* __restrict__ in, __nv_bfloat16* __restrict__ out, size_t n) {
+    const size_t idx4 = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (idx4 + 3 < n) {
+        const uint2 v = *reinterpret_cast<const uint2*>(in + idx4);
+        const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&v.x));
+        const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&v.y));
+        const __nv_bfloat162 b0 = __floats2bfloat162_rn(f0.x, f0.y);
+        const __nv_bfloat162 b1 = __floats2bfloat162_rn(f1.x, f1.y);
+        uint2 o;
+        o.x = *reinterpret_cast<const u32*>(&b0);
+        o.y = *reinterpret_cast<const u32*>(&b1);
+        *reinterpret_cast<uint2*>(out + idx4) = o;
+    } else {
+        for (size_t j = idx4; j < n && j < idx4 + 4; ++j)
+            out[j] = __float2bfloat16_rn(__half2float(in[j]));
+    }
+}
+
+__global__ void bf16_lt_f32_to_f16_k(const float* __restrict__ in, __half* __restrict__ out, size_t n) {
+    const size_t idx4 = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (idx4 + 3 < n) {
+        const float4 v = *reinterpret_cast<const float4*>(in + idx4);
+        const __half2 h0 = __floats2half2_rn(v.x, v.y);
+        const __half2 h1 = __floats2half2_rn(v.z, v.w);
+        uint2 o;
+        o.x = *reinterpret_cast<const u32*>(&h0);
+        o.y = *reinterpret_cast<const u32*>(&h1);
+        *reinterpret_cast<uint2*>(out + idx4) = o;
+    } else {
+        for (size_t j = idx4; j < n && j < idx4 + 4; ++j)
+            out[j] = __float2half_rn(in[j]);
+    }
+}
+
+struct Bf16LtPlan {
+    int k = 0, n = 0;
+    bool valid = false;
+    cublasLtMatmulDesc_t desc = nullptr;
+    cublasLtMatrixLayout_t a = nullptr, b = nullptr, c = nullptr;
+    cublasLtMatmulAlgo_t algo{};
+};
+
+struct Bf16LtState {
+    static constexpr int kMaxPlans = 32;
+    cublasLtHandle_t lt = nullptr;
+    Bf16LtPlan plans[kMaxPlans];
+    int n_plans = 0;
+    void* xb = nullptr;
+    size_t xb_bytes = 0;
+    void* yf32 = nullptr;
+    size_t yf32_bytes = 0;
+};
+
+static bool bf16_lt_legacy_forced() {
+    static const bool forced = []() {
+        const char* v = std::getenv("REXL3_BF16_LEGACY");
+        return v && (v[0] == '1' || v[0] == 'y' || v[0] == 't');
+    }();
+    return forced;
+}
+
+static bool bf16_lt_try_run(const void* x, const void* w, void* y, int m, int k, int n, int y_f32, cudaStream_t st) {
+    if (!gbx_cuda::is_sm_10x() || bf16_lt_legacy_forced()) return false;
+    if (m < 9 || (k & 7) != 0 || (n & 7) != 0) return false;
+    static std::mutex mu;
+    static Bf16LtState states[16];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;
+
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    const bool capturing = (cudaStreamIsCapturing(st, &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone);
+
+    std::lock_guard<std::mutex> lk(mu);
+    Bf16LtState& S = states[dev];
+    if (!S.lt) {
+        if (capturing) return false;
+        if (cublasLtCreate(&S.lt) != CUBLAS_STATUS_SUCCESS) {
+            S.lt = nullptr;
+            return false;
+        }
+    }
+    const size_t need_xb = (size_t)m * (size_t)k * sizeof(__nv_bfloat16);
+    const size_t need_y32 = y_f32 ? 0 : (size_t)m * (size_t)n * sizeof(float);
+    if (need_xb > S.xb_bytes || need_y32 > S.yf32_bytes) {
+        if (capturing) return false;
+        if (need_xb > S.xb_bytes) {
+            size_t alloc_sz = need_xb < (64ULL << 20) ? (64ULL << 20) : need_xb;
+            void* p = nullptr;
+            if (cudaMalloc(&p, alloc_sz) != cudaSuccess) return false;
+            if (S.xb) cudaFree(S.xb);
+            S.xb = p;
+            S.xb_bytes = alloc_sz;
+        }
+        if (need_y32 > S.yf32_bytes) {
+            size_t alloc_sz = need_y32 < (128ULL << 20) ? (128ULL << 20) : need_y32;
+            void* p = nullptr;
+            if (cudaMalloc(&p, alloc_sz) != cudaSuccess) return false;
+            if (S.yf32) cudaFree(S.yf32);
+            S.yf32 = p;
+            S.yf32_bytes = alloc_sz;
+        }
+    }
+
+    Bf16LtPlan* plan = nullptr;
+    for (int i = 0; i < S.n_plans; ++i) {
+        if (S.plans[i].k == k && S.plans[i].n == n) {
+            plan = &S.plans[i];
+            break;
+        }
+    }
+    if (!plan) {
+        if (capturing || S.n_plans >= Bf16LtState::kMaxPlans) return false;
+        plan = &S.plans[S.n_plans++];
+        plan->k = k;
+        plan->n = n;
+        plan->valid = false;
+        const cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
+        const size_t wlim = 0;
+        cublasLtMatmulPreference_t pref = nullptr;
+        bool ok = cublasLtMatmulDescCreate(&plan->desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS &&
+                  cublasLtMatmulDescSetAttribute(plan->desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT)) == CUBLAS_STATUS_SUCCESS &&
+                  cublasLtMatmulDescSetAttribute(plan->desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN)) == CUBLAS_STATUS_SUCCESS &&
+                  cublasLtMatrixLayoutCreate(&plan->a, CUDA_R_16BF, k, n, k) == CUBLAS_STATUS_SUCCESS &&
+                  cublasLtMatrixLayoutCreate(&plan->b, CUDA_R_16BF, k, 4096, k) == CUBLAS_STATUS_SUCCESS &&
+                  cublasLtMatrixLayoutCreate(&plan->c, CUDA_R_32F, n, 4096, n) == CUBLAS_STATUS_SUCCESS &&
+                  cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS &&
+                  cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &wlim, sizeof(wlim)) == CUBLAS_STATUS_SUCCESS;
+        if (ok) {
+            cublasLtMatmulHeuristicResult_t hs[8] = {};
+            int nret = 0;
+            if (cublasLtMatmulAlgoGetHeuristic(S.lt, plan->desc, plan->a, plan->b, plan->c, plan->c, pref, 8, hs, &nret) == CUBLAS_STATUS_SUCCESS && nret > 0) {
+                for (int i = 0; i < nret; ++i) {
+                    uint32_t sk = 0, red = 0;
+                    size_t sz = 0;
+                    cublasLtMatmulAlgoConfigGetAttribute(&hs[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sk, sizeof(sk), &sz);
+                    cublasLtMatmulAlgoConfigGetAttribute(&hs[i].algo, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, &red, sizeof(red), &sz);
+                    if (sk == 1 && red == CUBLASLT_REDUCTION_SCHEME_NONE && hs[i].workspaceSize == 0) {
+                        plan->algo = hs[i].algo;
+                        plan->valid = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (pref) cublasLtMatmulPreferenceDestroy(pref);
+    }
+    if (!plan->valid) return false;
+
+    const uint64_t cols = (uint64_t)m;
+    if (cublasLtMatrixLayoutSetAttribute(plan->b, CUBLASLT_MATRIX_LAYOUT_COLS, &cols, sizeof(cols)) != CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatrixLayoutSetAttribute(plan->c, CUBLASLT_MATRIX_LAYOUT_COLS, &cols, sizeof(cols)) != CUBLAS_STATUS_SUCCESS)
+        return false;
+
+    const size_t el_in = (size_t)m * (size_t)k;
+    const int blk_in = (int)(((el_in + 3) / 4 + 255) / 256);
+    bf16_lt_f16_to_bf16_k<<<blk_in, 256, 0, st>>>(static_cast<const __half*>(x), static_cast<__nv_bfloat16*>(S.xb), el_in);
+
+    void* c_out = y_f32 ? y : S.yf32;
+    const float alpha = 1.0f, beta = 0.0f;
+    if (cublasLtMatmul(S.lt, plan->desc, &alpha, w, plan->a, S.xb, plan->b, &beta, c_out, plan->c, c_out, plan->c,
+                       &plan->algo, nullptr, 0, st) != CUBLAS_STATUS_SUCCESS)
+        return false;
+
+    if (!y_f32) {
+        const size_t el_out = (size_t)m * (size_t)n;
+        const int blk_out = (int)(((el_out + 3) / 4 + 255) / 256);
+        bf16_lt_f32_to_f16_k<<<blk_out, 256, 0, st>>>(static_cast<const float*>(S.yf32), static_cast<__half*>(y), el_out);
+    }
+    return true;
+}
+
+}  // namespace
+
 // The shared dispatch. `allow_gemv` admits the m <= 8 warp GEMV; without it the call runs the dispatch that shipped before wave 5,
 // so the DSv4 and Bailing Moe V3 callers keep their bits across the m = 8 -> 9 boundary.
 static int bf16_linear_dispatch(const void* x, const void* w, void* y, int m, int k, int n, int y_f32, void* stream, bool allow_gemv,
@@ -1155,6 +1337,9 @@ static int bf16_linear_dispatch(const void* x, const void* w, void* y, int m, in
     // once per M tile. 128-wide n tiles (q_a N=1024, latent_down N=1536, latent_up N=3072, L0/Engram N=3072..13824)
     // take the BN=128, BK=32, 48 KiB 3-stage / 2-CTA-per-SM kernel; shapes whose n is not a multiple of 128 (kv_a
     // N=576 = 4*128 + 64) keep the BN=64 kernel.
+    if (allow_gemv && m >= 9 && active == nullptr && bf16_lt_try_run(x, w, y, m, k, n, y_f32, gb_stream(stream))) {
+        return GB_CHECK_LAUNCH();
+    }
     if (m >= 9 && (k % 32) == 0 && (n % 128) == 0) {
         const dim3 g((unsigned)(((m + 127) / 128) * (n / 128)));
         bf16_mma_prefill_128_k<<<g, 256, 0, gb_stream(stream)>>>((const __half*)x, (const u16*)w, y, m, k, n, y_f32);
@@ -1244,4 +1429,20 @@ GB_EXPORT int gb_bf16_linear_gate_up_swiglu_gated(const void* x, const void* w_g
     bf16_gemv_gate_up_swiglu_k<<<g, 256, 0, gb_stream(stream)>>>((const __half*)x, (const u16*)w_gate, (const u16*)w_up, (__half*)y, k, n,
                                                                  (const unsigned*)active);
     return GB_CHECK_LAUNCH();
+}
+
+GB_EXPORT int gb_bf16_lt_prewarm(void* stream) {
+    if (!gbx_cuda::is_sm_10x()) return 0;
+    cudaStream_t st = gb_stream(stream);
+    void* tmp = nullptr;
+    const size_t bytes = 16ULL << 20;
+    if (cudaMalloc(&tmp, bytes) != cudaSuccess) return 0;
+    (void)cudaMemsetAsync(tmp, 0, bytes, st);
+    const int shapes[][2] = {{3072, 1024}, {3072, 576}, {3072, 1536}, {1536, 3072}, {3072, 256}, {3072, 128}};
+    for (auto& sh : shapes) {
+        (void)bf16_lt_try_run(tmp, tmp, tmp, 16, sh[0], sh[1], 0, st);
+    }
+    (void)cudaStreamSynchronize(st);
+    (void)cudaFree(tmp);
+    return 0;
 }

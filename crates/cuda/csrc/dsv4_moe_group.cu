@@ -577,7 +577,7 @@ constexpr int GROUP_MIN_SLOTS = 1024;  // below this the single block is already
 __device__ int g_group_chunk[GROUP_MAX_CHUNKS * MAX_EXPERTS];
 
 // One block per chunk: histogram of picks[c0, c1) over the experts, written as a full n_exp row of the scratch.
-__global__ void __launch_bounds__(1024) group_chunk_hist_k(const int* __restrict__ picks, int* __restrict__ scratch,
+__global__ void __launch_bounds__(1024) group_chunk_hist_k(const int* __restrict__ picks,
                                                           int slots, int n_exp, int chunk) {
     gbp_pdl::pdl_wait();  // picks is the router's output
     extern __shared__ int sh[];
@@ -591,7 +591,7 @@ __global__ void __launch_bounds__(1024) group_chunk_hist_k(const int* __restrict
         if (e >= 0 && e < n_exp) atomicAdd(&sh[e], 1);
     }
     __syncthreads();
-    int* dst = scratch + (size_t)blockIdx.x * n_exp;
+    int* dst = g_group_chunk + (size_t)blockIdx.x * n_exp;
     for (int e = t; e < n_exp; e += nt) dst[e] = sh[e];
     gbp_pdl::pdl_trigger();
 }
@@ -600,7 +600,7 @@ __global__ void __launch_bounds__(1024) group_chunk_hist_k(const int* __restrict
 // i.e. the first packed position of that expert in that chunk), then the same `active_e` tile list the single block
 // builds. The band decomposition of that list is parallel here, but it is the same tiling predicate in the same order:
 // band b = 0..NB-2 is the target_mt = NB-1-b band of the serial loop, band NB-1 is its trailing rem 1..8 pass.
-__global__ void __launch_bounds__(1024) group_prefix_k(int* __restrict__ scratch, int* __restrict__ counts,
+__global__ void __launch_bounds__(1024) group_prefix_k(int* __restrict__ counts,
                                                       int* __restrict__ offsets, int* __restrict__ active_e,
                                                       int* __restrict__ n_active, int n_exp, int step_r, int e_lo,
                                                       int e_hi, int nchunks) {
@@ -614,7 +614,7 @@ __global__ void __launch_bounds__(1024) group_prefix_k(int* __restrict__ scratch
     for (int e = t; e < n_exp; e += nt) {
         int acc = 0;
         for (int b = 0; b < nchunks; ++b) {
-            int* p = scratch + (size_t)b * n_exp + e;
+            int* p = g_group_chunk + (size_t)b * n_exp + e;
             const int c = *p;
             *p = acc;  // exclusive prefix over the chunks, ascending: this chunk's first position for expert e
             acc += c;
@@ -704,7 +704,6 @@ __global__ void __launch_bounds__(1024) group_prefix_k(int* __restrict__ scratch
 // One block per chunk: the stable scatter. Expert e's slots of this chunk go to
 // offsets[e] + (how many of e's slots sit in the earlier chunks), in ascending slot order.
 __global__ void __launch_bounds__(1024) group_place_k(const int* __restrict__ picks, const u16* __restrict__ wts,
-                                                       const int* __restrict__ scratch,
                                                        const int* __restrict__ offsets, int* __restrict__ perm,
                                                        int* __restrict__ pinv, u16* __restrict__ wpack,
                                                        int* __restrict__ slot_e, int slots, int n_exp, int chunk,
@@ -717,7 +716,7 @@ __global__ void __launch_bounds__(1024) group_place_k(const int* __restrict__ pi
     const int c0 = b * chunk;
     const int c1 = min(slots, c0 + chunk);
     const int n = c1 - c0;
-    const int* base = scratch + (size_t)b * n_exp;
+    const int* base = g_group_chunk + (size_t)b * n_exp;
     for (int e = t; e < n_exp; e += nt) cur[e] = offsets[e] + base[e];
     for (int j = t; j < n; j += nt) {
         sp[j] = picks[c0 + j];
@@ -768,10 +767,10 @@ static void group_fast_launch(const int* picks, const u16* wts, int* counts, int
                      nchunks <= GROUP_MAX_CHUNKS && sh2 <= 48u * 1024u;
     if (par) {
         gbp_pdl::launch_pdl(pdl_dsv4(), group_chunk_hist_k, dim3((unsigned)nchunks), dim3(threads), sh1, st, picks,
-                            g_group_chunk, slots, n_exp, chunk);
-        group_prefix_k<<<1, dim3(threads), sh2, st>>>(g_group_chunk, counts, offsets, active_e, n_active, n_exp, step_r,
+                            slots, n_exp, chunk);
+        group_prefix_k<<<1, dim3(threads), sh2, st>>>(counts, offsets, active_e, n_active, n_exp, step_r,
                                                      e_lo, e_hi, nchunks);
-        group_place_k<<<dim3((unsigned)nchunks), dim3(threads), sh3, st>>>(picks, wts, g_group_chunk, offsets, perm,
+        group_place_k<<<dim3((unsigned)nchunks), dim3(threads), sh3, st>>>(picks, wts, offsets, perm,
                                                                             pinv, wpack, slot_e, slots, n_exp, chunk,
                                                                             nchunks);
         return;

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cmath>
+#include "cuda_caps.cuh"
 
 #define HY4_CHECK(x) do { cudaError_t e=(x); if(e!=cudaSuccess) return (int)e; } while(0)
 #define HI __float2half_rn
@@ -1596,11 +1597,153 @@ extern "C" cudaError_t gb_hy4_kv_write(const void*kv,const void*norm,const void*
 extern "C" cudaError_t gb_hy4_mla(const void*q,const void*uk,const void*uvt,const void*gate,const void*sinks,const void*cs,const void*sn,const void*slots,const void*pos,const void*q4,const void*bf,const void*sel,const void*meta,void*out,int rows,int heads,int cap,int window,int sel_stride,int ring_stride,void*stream){
  if(ring_stride<=0 || (window>0 && ring_stride<window)) return cudaErrorInvalidValue;
  hy4_mla_kernel<<<dim3(rows,heads),256,0,(cudaStream_t)stream>>>((const __half*)q,(const __half*)uk,(const __half*)uvt,(const __half*)gate,(const float*)sinks,(const float*)cs,(const float*)sn,(const int*)slots,(const int*)pos,(const uint8_t*)q4,(const __half*)bf,(const int*)sel,(const int*)meta,(__half*)out,rows,heads,cap,window,sel_stride,ring_stride);return cudaGetLastError();}
+template<int ROWS>
+__global__ void __launch_bounds__(256) hy4_mla_decode_uk_b300_kernel(
+ const __half* __restrict__ q, const __half* __restrict__ uk, float* __restrict__ ql, int heads){
+ constexpr int KS = 8, LANES = 32, CB = 128, K_PER = 24;
+ const int tid = threadIdx.x, h = blockIdx.y;
+ if(h >= heads) return;
+ const int ks = tid >> 5, ln = tid & 31;
+ const int bn = blockIdx.x * CB;
+ const int c = bn + ln * 4;
+ __shared__ __align__(16) float sQ[ROWS][192];
+ for(int idx = tid; idx < ROWS * 48; idx += 256){
+  const int r = idx / 48, g = idx % 48;
+  const uint2 v = __ldg(reinterpret_cast<const uint2*>(q + ((size_t)(r * heads + h)) * 256) + g);
+  __half2 h01, h23; *reinterpret_cast<unsigned*>(&h01) = v.x; *reinterpret_cast<unsigned*>(&h23) = v.y;
+  const float2 f01 = __half22float2(h01), f23 = __half22float2(h23);
+  sQ[r][g * 4 + 0] = f01.x; sQ[r][g * 4 + 1] = f01.y;
+  sQ[r][g * 4 + 2] = f23.x; sQ[r][g * 4 + 3] = f23.y;
+ }
+ __syncthreads();
+ float acc[ROWS][4];
+ #pragma unroll
+ for(int r = 0; r < ROWS; ++r){ acc[r][0] = 0.0f; acc[r][1] = 0.0f; acc[r][2] = 0.0f; acc[r][3] = 0.0f; }
+ const int d0 = ks * K_PER;
+ const __half* uk_h = uk + ((size_t)h * 192 + d0) * 512 + c;
+ #pragma unroll 4
+ for(int k = 0; k < K_PER; ++k){
+  const uint2 wv = __ldg(reinterpret_cast<const uint2*>(uk_h + (size_t)k * 512));
+  __half2 w01, w23; *reinterpret_cast<unsigned*>(&w01) = wv.x; *reinterpret_cast<unsigned*>(&w23) = wv.y;
+  const float2 f01 = __half22float2(w01), f23 = __half22float2(w23);
+  #pragma unroll
+  for(int r = 0; r < ROWS; ++r){
+   const float qv = sQ[r][d0 + k];
+   acc[r][0] = fmaf(qv, f01.x, acc[r][0]);
+   acc[r][1] = fmaf(qv, f01.y, acc[r][1]);
+   acc[r][2] = fmaf(qv, f23.x, acc[r][2]);
+   acc[r][3] = fmaf(qv, f23.y, acc[r][3]);
+  }
+ }
+ __shared__ __align__(16) float sPart[KS][ROWS][CB];
+ #pragma unroll
+ for(int r = 0; r < ROWS; ++r){
+  *reinterpret_cast<float4*>(&sPart[ks][r][ln * 4]) = make_float4(acc[r][0], acc[r][1], acc[r][2], acc[r][3]);
+ }
+ __syncthreads();
+ for(int idx = tid; idx < ROWS * LANES; idx += 256){
+  const int r = idx >> 5, l = idx & 31;
+  float4 s = *reinterpret_cast<const float4*>(&sPart[0][r][l * 4]);
+  #pragma unroll
+  for(int k = 1; k < KS; ++k){
+   const float4 p = *reinterpret_cast<const float4*>(&sPart[k][r][l * 4]);
+   s.x += p.x; s.y += p.y; s.z += p.z; s.w += p.w;
+  }
+  *reinterpret_cast<float4*>(ql + ((size_t)(r * heads + h)) * 512 + bn + l * 4) = s;
+ }
+}
+
+// TP4/small-head B300 uk decode: CB=64 (grid = (8, heads) -> 64-128 CTAs for heads=8/16!), 128 threads (8 K-splits x 16 lanes),
+// exact same 8 K-split sum order as hy4_mla_decode_uk_b300_kernel (0-ULP identical!).
+template<int ROWS>
+__global__ void __launch_bounds__(128) hy4_mla_decode_uk_b300_cb64_kernel(
+ const __half* __restrict__ q, const __half* __restrict__ uk, float* __restrict__ ql, int heads){
+ constexpr int KS = 8, LANES = 16, CB = 64, K_PER = 24;
+ const int tid = threadIdx.x, h = blockIdx.y;
+ if(h >= heads) return;
+ const int ks = tid >> 4, ln = tid & 15;
+ const int bn = blockIdx.x * CB;
+ const int c = bn + ln * 4;
+ __shared__ __align__(16) float sQ[ROWS][192];
+ for(int idx = tid; idx < ROWS * 48; idx += 128){
+  const int r = idx / 48, g = idx % 48;
+  const uint2 v = __ldg(reinterpret_cast<const uint2*>(q + ((size_t)(r * heads + h)) * 256) + g);
+  __half2 h01, h23; *reinterpret_cast<unsigned*>(&h01) = v.x; *reinterpret_cast<unsigned*>(&h23) = v.y;
+  const float2 f01 = __half22float2(h01), f23 = __half22float2(h23);
+  sQ[r][g * 4 + 0] = f01.x; sQ[r][g * 4 + 1] = f01.y;
+  sQ[r][g * 4 + 2] = f23.x; sQ[r][g * 4 + 3] = f23.y;
+ }
+ __syncthreads();
+ float acc[ROWS][4];
+ #pragma unroll
+ for(int r = 0; r < ROWS; ++r){ acc[r][0] = 0.0f; acc[r][1] = 0.0f; acc[r][2] = 0.0f; acc[r][3] = 0.0f; }
+ const int d0 = ks * K_PER;
+ const __half* uk_h = uk + ((size_t)h * 192 + d0) * 512 + c;
+ #pragma unroll 4
+ for(int k = 0; k < K_PER; ++k){
+  const uint2 wv = __ldg(reinterpret_cast<const uint2*>(uk_h + (size_t)k * 512));
+  __half2 w01, w23; *reinterpret_cast<unsigned*>(&w01) = wv.x; *reinterpret_cast<unsigned*>(&w23) = wv.y;
+  const float2 f01 = __half22float2(w01), f23 = __half22float2(w23);
+  #pragma unroll
+  for(int r = 0; r < ROWS; ++r){
+   const float qv = sQ[r][d0 + k];
+   acc[r][0] = fmaf(qv, f01.x, acc[r][0]);
+   acc[r][1] = fmaf(qv, f01.y, acc[r][1]);
+   acc[r][2] = fmaf(qv, f23.x, acc[r][2]);
+   acc[r][3] = fmaf(qv, f23.y, acc[r][3]);
+  }
+ }
+ __shared__ __align__(16) float sPart[KS][ROWS][CB];
+ #pragma unroll
+ for(int r = 0; r < ROWS; ++r){
+  *reinterpret_cast<float4*>(&sPart[ks][r][ln * 4]) = make_float4(acc[r][0], acc[r][1], acc[r][2], acc[r][3]);
+ }
+ __syncthreads();
+ for(int idx = tid; idx < ROWS * LANES; idx += 128){
+  const int r = idx >> 4, l = idx & 15;
+  float4 s = *reinterpret_cast<const float4*>(&sPart[0][r][l * 4]);
+  #pragma unroll
+  for(int k = 1; k < KS; ++k){
+   const float4 p = *reinterpret_cast<const float4*>(&sPart[k][r][l * 4]);
+   s.x += p.x; s.y += p.y; s.z += p.z; s.w += p.w;
+  }
+  *reinterpret_cast<float4*>(ql + ((size_t)(r * heads + h)) * 512 + bn + l * 4) = s;
+ }
+}
+
 extern "C" cudaError_t gb_hy4_mla_decode_uk(const void*q,const void*uk,void*ql,int rows,int heads,void*stream){
  if(rows<=0) return cudaSuccess;
  if(rows>8||heads<=0) return cudaErrorInvalidValue;
  const __half*qh=(const __half*)q; const __half*ukh=(const __half*)uk; float*qlf=(float*)ql;
  cudaStream_t st=(cudaStream_t)stream;
+ if(gbx_cuda::is_sm_10x()){
+  if(heads<=16){
+   switch(rows){
+    case 1: hy4_mla_decode_uk_b300_cb64_kernel<1><<<dim3(8,heads),128,0,st>>>(qh,ukh,qlf,heads); break;
+    case 2: hy4_mla_decode_uk_b300_cb64_kernel<2><<<dim3(8,heads),128,0,st>>>(qh,ukh,qlf,heads); break;
+    case 3: hy4_mla_decode_uk_b300_cb64_kernel<3><<<dim3(8,heads),128,0,st>>>(qh,ukh,qlf,heads); break;
+    case 4: hy4_mla_decode_uk_b300_cb64_kernel<4><<<dim3(8,heads),128,0,st>>>(qh,ukh,qlf,heads); break;
+    case 5: hy4_mla_decode_uk_b300_cb64_kernel<5><<<dim3(8,heads),128,0,st>>>(qh,ukh,qlf,heads); break;
+    case 6: hy4_mla_decode_uk_b300_cb64_kernel<6><<<dim3(8,heads),128,0,st>>>(qh,ukh,qlf,heads); break;
+    case 7: hy4_mla_decode_uk_b300_cb64_kernel<7><<<dim3(8,heads),128,0,st>>>(qh,ukh,qlf,heads); break;
+    case 8: hy4_mla_decode_uk_b300_cb64_kernel<8><<<dim3(8,heads),128,0,st>>>(qh,ukh,qlf,heads); break;
+    default: return cudaErrorInvalidValue;
+   }
+   return cudaGetLastError();
+  }
+  switch(rows){
+   case 1: hy4_mla_decode_uk_b300_kernel<1><<<dim3(4,heads),256,0,st>>>(qh,ukh,qlf,heads); break;
+   case 2: hy4_mla_decode_uk_b300_kernel<2><<<dim3(4,heads),256,0,st>>>(qh,ukh,qlf,heads); break;
+   case 3: hy4_mla_decode_uk_b300_kernel<3><<<dim3(4,heads),256,0,st>>>(qh,ukh,qlf,heads); break;
+   case 4: hy4_mla_decode_uk_b300_kernel<4><<<dim3(4,heads),256,0,st>>>(qh,ukh,qlf,heads); break;
+   case 5: hy4_mla_decode_uk_b300_kernel<5><<<dim3(4,heads),256,0,st>>>(qh,ukh,qlf,heads); break;
+   case 6: hy4_mla_decode_uk_b300_kernel<6><<<dim3(4,heads),256,0,st>>>(qh,ukh,qlf,heads); break;
+   case 7: hy4_mla_decode_uk_b300_kernel<7><<<dim3(4,heads),256,0,st>>>(qh,ukh,qlf,heads); break;
+   case 8: hy4_mla_decode_uk_b300_kernel<8><<<dim3(4,heads),256,0,st>>>(qh,ukh,qlf,heads); break;
+   default: return cudaErrorInvalidValue;
+  }
+  return cudaGetLastError();
+ }
  switch(rows){
   case 1: hy4_mla_decode_uk_kernel<1><<<dim3(8,heads),64,0,st>>>(qh,ukh,qlf,heads); break;
   case 2: hy4_mla_decode_uk_kernel<2><<<dim3(8,heads),64,0,st>>>(qh,ukh,qlf,heads); break;
@@ -1874,4 +2017,76 @@ for(int k=0;k<12;k++){
 extern "C" cudaError_t gb_hy4_engram_epilogue(void*x,const void*eng_k,const void*eng_v,const void*kb,const void*vb,const void*nk,const void*nq,const void*pre,const void*per,const void*alive,int rows,int hidden,void*stream){
  hy4_engram_epilogue_kernel<<<dim3(rows,4),256,0,(cudaStream_t)stream>>>((float*)x,(const float*)eng_k,(const float*)eng_v,(const __nv_bfloat16*)kb,(const __nv_bfloat16*)vb,(const float*)nk,(const float*)nq,(const __nv_bfloat16*)pre,(const __nv_bfloat16*)per,(const int*)alive,rows,hidden);
  return cudaGetLastError();
+}
+
+// GPU-resident Engram gather + E4M3 dequant + BF16 round + per-head RMSNorm -> F16.
+// Bit-for-bit equivalent to Rust `engram::dequant_row` + `engram::normalise_engram_bf16`.
+__device__ __forceinline__ float hy4_e4m3_to_f32(uint8_t bits) {
+    const float sign = (bits & 0x80u) ? -1.0f : 1.0f;
+    const int exp = (int)((bits >> 3) & 0x0Fu);
+    const int man = (int)(bits & 0x07u);
+    if (exp == 0) {
+        return sign * ((float)man * 0.125f * 0.015625f);
+    }
+    if (exp == 15 && man == 7) {
+        return __int_as_float(0x7fc00000);
+    }
+    const float mant = 1.0f + (float)man * 0.125f;
+    return sign * ldexpf(mant, exp - 7);
+}
+
+__device__ __forceinline__ uint16_t hy4_f32_to_bf16_rn(float x) {
+    const uint32_t bits = __float_as_uint(x);
+    if ((bits & 0x7fffffffu) > 0x7f800000u) return (uint16_t)((bits >> 16) | 0x0040u);
+    const uint32_t rounding = 0x7fffu + ((bits >> 16) & 1u);
+    return (uint16_t)((bits + rounding) >> 16);
+}
+
+extern "C" __global__ void hy4_engram_gather_norm_kernel(
+    const uint8_t* __restrict__ table_q,
+    const void* __restrict__ table_scale,
+    int scale_is_f32,
+    const float* __restrict__ gammas,
+    const uint32_t* __restrict__ row_ids,
+    __half* __restrict__ out_f16,
+    int rows) {
+    const int r = blockIdx.x;
+    const int h = blockIdx.y;
+    const int j = threadIdx.x;  // 0..95 (3 warps)
+    if (r >= rows || h >= 16 || j >= 96) return;
+
+    const uint32_t rid = row_ids[(size_t)r * 16 + h];
+    float scale;
+    if (scale_is_f32) {
+        scale = static_cast<const float*>(table_scale)[rid];
+    } else {
+        const uint16_t sb = static_cast<const uint16_t*>(table_scale)[rid];
+        scale = __uint_as_float((uint32_t)sb << 16);
+    }
+    const uint8_t q = table_q[(size_t)rid * 96 + j];
+    const uint16_t bf = hy4_f32_to_bf16_rn(hy4_e4m3_to_f32(q) * scale);
+    const float x = __uint_as_float((uint32_t)bf << 16);
+
+    float sq = x * x;
+    const int lane = j & 31;
+    const int warp = j >> 5;
+    for (int d = 16; d > 0; d >>= 1) sq += __shfl_down_sync(0xffffffffu, sq, d);
+    __shared__ float wsum[3];
+    if (lane == 0) wsum[warp] = sq;
+    __syncthreads();
+    const float ms = (wsum[0] + wsum[1] + wsum[2]) / 96.0f;
+    const float rstd = 1.0f / sqrtf(ms + 1.1920929e-7f);
+    const float y = x * rstd * gammas[h * 96 + j];
+    out_f16[((size_t)r * 16 + h) * 96 + j] = __float2half_rn(y);
+}
+
+extern "C" cudaError_t gb_hy4_engram_gather_norm(
+    const void* table_q, const void* table_scale, int scale_is_f32,
+    const void* gammas, const void* row_ids, void* out_f16, int rows, void* stream) {
+    if (rows <= 0) return cudaSuccess;
+    hy4_engram_gather_norm_kernel<<<dim3((unsigned)rows, 16), 96, 0, (cudaStream_t)stream>>>(
+        static_cast<const uint8_t*>(table_q), table_scale, scale_is_f32,
+        static_cast<const float*>(gammas), static_cast<const uint32_t*>(row_ids),
+        static_cast<__half*>(out_f16), rows);
+    return cudaGetLastError();
 }

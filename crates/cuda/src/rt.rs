@@ -133,6 +133,7 @@ mod ffi {
         pub fn cudaEventDestroy(e: *mut c_void) -> i32;
         pub fn cudaStreamDestroy(s: *mut c_void) -> i32;
         pub fn cudaStreamSynchronize(s: *mut c_void) -> i32;
+        pub fn cudaStreamWaitEvent(s: *mut c_void, e: *mut c_void, flags: u32) -> i32;
         pub fn cudaDeviceSynchronize() -> i32;
         pub fn cudaMemGetInfo(free: *mut usize, total: *mut usize) -> i32;
         pub fn cudaDeviceGetAttribute(v: *mut i32, attr: i32, dev: i32) -> i32;
@@ -1066,6 +1067,19 @@ impl Stream {
         #[cfg(gb_no_cuda)]
         Err(CudaError(-1))
     }
+
+    /// Make this stream wait for `event` without blocking the host (capturable inside a CUDA graph).
+    pub fn wait_event(&self, event: &Event) -> Result<(), CudaError> {
+        #[cfg(not(gb_no_cuda))]
+        unsafe {
+            CudaError::check(ffi::cudaStreamWaitEvent(self.0, event.raw(), 0))
+        }
+        #[cfg(gb_no_cuda)]
+        {
+            let _ = event;
+            Err(CudaError(-1))
+        }
+    }
 }
 
 impl Drop for Stream {
@@ -1352,3 +1366,28 @@ pub fn sm_count() -> usize {
 pub fn device_is_integrated() -> bool {
     integrated_memory()
 }
+
+/// Page-locked host staging memory (`cudaHostAllocDefault`) for async PCIe DMA on discrete GPUs.
+#[cfg(not(gb_no_cuda))]
+pub(crate) fn host_alloc_pinned(bytes: usize) -> Result<*mut u8, CudaError> {
+    let mut p: *mut core::ffi::c_void = core::ptr::null_mut();
+    // SAFETY: cudaHostAlloc writes `p` on success; flags = 0 (cudaHostAllocDefault).
+    unsafe {
+        CudaError::check(ffi::cudaHostAlloc(&mut p, bytes.max(1), 0))?;
+    }
+    Ok(p.cast())
+}
+
+#[cfg(gb_no_cuda)]
+pub(crate) fn host_alloc_pinned(_bytes: usize) -> Result<*mut u8, CudaError> {
+    Err(CudaError(35))
+}
+
+/// Free memory allocated by [`host_alloc_pinned`].
+#[cfg(not(gb_no_cuda))]
+pub(crate) unsafe fn host_free_pinned(ptr: *mut u8) {
+    let _ = ffi::cudaFreeHost(ptr.cast());
+}
+
+#[cfg(gb_no_cuda)]
+pub(crate) unsafe fn host_free_pinned(_ptr: *mut u8) {}

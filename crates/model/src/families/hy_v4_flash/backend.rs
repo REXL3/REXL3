@@ -1,21 +1,22 @@
 //! `gb_engine::Backend` adapter for the CUDA model.
-use super::model::{ForwardRow, Hy4Model};
+use super::model::Hy4Model;
 use super::prefix;
+use super::tp_runtime::Hy4Runtime;
 use gb_engine::{
     Backend, BackendError, CacheBudget, Captured, CutStep, FreePages, FullRow, FullRows, GraphCounters, GraphTelemetry,
     ImageSpan, PrefillStep, PrefixCaps, PrefixHandle, PrefixStore, RowAt, RowLimit, RowOutput, StepBudgetSource,
 };
 
-pub struct Hy4Backend {
-    pub model: Hy4Model,
+pub struct Hy4Backend<R: Hy4Runtime = Hy4Model> {
+    pub model: R,
     error: Option<BackendError>,
     pub drafting: bool,
     /// The prefix cache's namespace and physical size, when the cache is on (`with_prefix_cache`).
     prefix: Option<PrefixCaps>,
 }
 
-impl Hy4Backend {
-    pub fn new(model: Hy4Model, drafting: bool) -> Self {
+impl<R: Hy4Runtime> Hy4Backend<R> {
+    pub fn new(model: R, drafting: bool) -> Self {
         Self { model, error: None, drafting, prefix: None }
     }
 
@@ -53,15 +54,8 @@ impl Hy4Backend {
         if start == 0 {
             self.model.begin_prefill(slot);
         }
-        let row = ForwardRow { slot, first_position: start, tokens };
-        match self.model.forward_ext_with_next(&[row], candidates, true, need_output, next) {
-            Ok(mut rows) => {
-                if need_output {
-                    rows.remove(0).pop()
-                } else {
-                    None
-                }
-            }
+        match self.model.prefill_ext_with_next(slot, start, tokens, candidates, need_output, next) {
+            Ok(row) => row,
             Err(e) => {
                 self.fail(e, ());
                 Some(Self::bad_row())
@@ -70,7 +64,7 @@ impl Hy4Backend {
     }
 }
 
-impl Hy4Backend {
+impl<R: Hy4Runtime> Hy4Backend<R> {
     /// Snapshots `slot` at `len` when the model can take one, and returns the capture: `None` when no slot is free, the host has no room
     /// above the floor, or the copy failed (a skipped snapshot is not an error; the prompt still completes).
     fn snapshot_at(&mut self, slot: usize, len: usize) -> Option<Captured> {
@@ -89,15 +83,15 @@ impl Hy4Backend {
     }
 }
 
-impl Backend for Hy4Backend {
+impl<R: Hy4Runtime> Backend for Hy4Backend<R> {
     fn vocab_size(&self) -> usize {
-        self.model.cfg.vocab
+        self.model.vocab_size()
     }
     fn take_error(&mut self) -> Option<BackendError> {
         self.error.take()
     }
     fn quiesce(&mut self) -> Result<(), String> {
-        self.model.stream.sync().map_err(|e| e.to_string())
+        self.model.quiesce()
     }
 
     fn prefill(&mut self, slot: usize, start: u64, tokens: &[u32], candidates: usize) -> RowOutput {
@@ -124,9 +118,7 @@ impl Backend for Hy4Backend {
     }
 
     fn step(&mut self, reqs: &[gb_engine::RowRequest], candidates: usize) -> Vec<Vec<RowOutput>> {
-        let rows: Vec<ForwardRow> =
-            reqs.iter().map(|r| ForwardRow { slot: r.slot, first_position: r.first_position, tokens: &r.tokens }).collect();
-        match self.model.forward(&rows, candidates, false) {
+        match self.model.step(reqs, candidates) {
             Ok(out) => out,
             Err(e) => self.fail(e, reqs.iter().map(|r| vec![Self::bad_row(); r.tokens.len()]).collect()),
         }
@@ -145,7 +137,7 @@ impl Backend for Hy4Backend {
         if !self.drafting || max == 0 {
             return None;
         }
-        match self.model.propose(slot, tokens, max.min(self.model.cfg.dfly.max_draft_tokens())) {
+        match self.model.propose(slot, tokens, max.min(self.model.max_draft_tokens())) {
             Ok(tokens) => Some(tokens),
             Err(e) => self.fail(e, None),
         }

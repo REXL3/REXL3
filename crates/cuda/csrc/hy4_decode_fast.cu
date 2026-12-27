@@ -1,3 +1,4 @@
+#include "cuda_caps.cuh"
 // HY4-Flash decode fast paths (Track B): argmax, extend_dfly, route_select_fast.
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
@@ -506,11 +507,265 @@ extern "C" __global__ void hy4_topk_stage2_kernel(const float* part_vals, const 
     }
 }
 
+__device__ __forceinline__ uint32_t hy4_flt_order_key(float f) {
+    if (isnan(f)) return 0u; // NaN loses to every finite/-Inf value, matching hy4_topk_beats
+    uint32_t u = __float_as_uint(f);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+// B300 4-pass MSB->LSB radix top-k stage 1 (replaces 64 serial passes x 128 barriers -> ~7x faster).
+// Static smem: ~11.5 KiB. Exact tie-breaking identical to hy4_topk_beats (including hy4_lane_rank).
+__global__ void __launch_bounds__(256) hy4_topk_radix_s1_kernel(
+    const float* __restrict__ x, float* __restrict__ part_vals, int* __restrict__ part_ids,
+    int vocab, int count, int chunk) {
+    const int slice = blockIdx.x;
+    const int r = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31, warp = tid >> 5;
+    const int lo = slice * chunk;
+    int n = vocab - lo;
+    if (n < 0) n = 0;
+    if (n > chunk) n = chunk;
+    const float* row = x + (size_t)r * vocab + lo;
+    float* pv = part_vals + ((size_t)r * HY4_TOPK_SLICES + slice) * HY4_TOPK_MAX_K;
+    int* pi = part_ids + ((size_t)r * HY4_TOPK_SLICES + slice) * HY4_TOPK_MAX_K;
+    const float NEG = -__int_as_float(0x7f800000);
+
+    __shared__ float sval[HY4_TOPK_MAX_CHUNK];
+    __shared__ unsigned char taken[HY4_TOPK_MAX_CHUNK];
+    __shared__ int hist[256];
+    __shared__ uint32_t sh_prefix;
+    __shared__ int sh_rem, sh_out_cnt;
+    __shared__ float out_v[HY4_TOPK_MAX_K];
+    __shared__ int out_i[HY4_TOPK_MAX_K];
+    __shared__ float wv[8];
+    __shared__ int wi[8], win_j;
+
+    for (int j = tid; j < n; j += 256) {
+        sval[j] = __ldg(row + j);
+        taken[j] = 0;
+    }
+    if (tid == 0) { sh_prefix = 0u; sh_rem = (n < count ? n : count); sh_out_cnt = 0; }
+    __syncthreads();
+
+    if (n > 0) {
+        for (int pass = 0; pass < 4; ++pass) {
+            const int shift = 24 - pass * 8;
+            const uint32_t mask = (pass == 0) ? 0u : (0xFFFFFFFFu << (shift + 8));
+            hist[tid] = 0;
+            __syncthreads();
+            const uint32_t pfx = sh_prefix;
+            for (int j = tid; j < n; j += 256) {
+                uint32_t k = hy4_flt_order_key(sval[j]);
+                if ((k & mask) == pfx) atomicAdd(&hist[(k >> shift) & 255u], 1);
+            }
+            __syncthreads();
+            if (tid == 0) {
+                int rem = sh_rem;
+                for (int b = 255; b >= 0; --b) {
+                    int c = hist[b];
+                    if (rem <= c) { sh_prefix = pfx | ((uint32_t)b << shift); sh_rem = rem; break; }
+                    rem -= c;
+                }
+            }
+            __syncthreads();
+        }
+        const uint32_t thresh = sh_prefix;
+        for (int j = tid; j < n; j += 256) {
+            if (hy4_flt_order_key(sval[j]) > thresh) {
+                int pos = atomicAdd(&sh_out_cnt, 1);
+                if (pos < count) { out_v[pos] = sval[j]; out_i[pos] = lo + j; }
+                taken[j] = 1;
+            }
+        }
+        __syncthreads();
+        const int need = (n < count ? n : count);
+        while (sh_out_cnt < need) {
+            float bv = NEG; int bi = -1;
+            for (int j = tid; j < n; j += 256) {
+                if (!taken[j] && hy4_flt_order_key(sval[j]) == thresh && hy4_topk_beats(sval[j], lo + j, bv, bi)) {
+                    bv = sval[j]; bi = lo + j;
+                }
+            }
+            for (int d = 16; d > 0; d >>= 1) {
+                float ov = __shfl_down_sync(0xffffffffu, bv, d);
+                int oi = __shfl_down_sync(0xffffffffu, bi, d);
+                if (hy4_topk_beats(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+            }
+            if (lane == 0) { wv[warp] = bv; wi[warp] = bi; }
+            __syncthreads();
+            if (warp == 0) {
+                float cv = (lane < 8) ? wv[lane] : NEG;
+                int ci = (lane < 8) ? wi[lane] : -1;
+                for (int d = 16; d > 0; d >>= 1) {
+                    float ov = __shfl_down_sync(0xffffffffu, cv, d);
+                    int oi = __shfl_down_sync(0xffffffffu, ci, d);
+                    if (hy4_topk_beats(ov, oi, cv, ci)) { cv = ov; ci = oi; }
+                }
+                if (lane == 0) {
+                    int pos = sh_out_cnt;
+                    out_v[pos] = cv;
+                    out_i[pos] = ci;
+                    win_j = (ci >= 0) ? (ci - lo) : -1;
+                    sh_out_cnt = pos + 1;
+                }
+            }
+            __syncthreads();
+            if (tid == 0 && win_j >= 0) taken[win_j] = 1;
+            __syncthreads();
+            if (win_j < 0) break;
+        }
+    }
+    if (tid < count) {
+        const int cnt = sh_out_cnt;
+        pv[tid] = (tid < cnt) ? out_v[tid] : NEG;
+        pi[tid] = (tid < cnt) ? out_i[tid] : -1;
+    }
+}
+
+// B300 4-pass MSB->LSB radix + 64-element bitonic sort top-k stage 2.
+// Static smem: ~34.6 KiB (<= 48 KiB limit; cid[t] = -1 marks taken, keys computed on the fly!).
+__global__ void __launch_bounds__(256) hy4_topk_radix_s2_kernel(
+    const float* __restrict__ part_vals, const int* __restrict__ part_ids,
+    int* __restrict__ ids, float* __restrict__ vals, int count) {
+    const int r = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31, warp = tid >> 5;
+    const int ncand = HY4_TOPK_SLICES * count;
+    const float NEG = -__int_as_float(0x7f800000);
+    const float* pv = part_vals + (size_t)r * HY4_TOPK_SLICES * HY4_TOPK_MAX_K;
+    const int* pi = part_ids + (size_t)r * HY4_TOPK_SLICES * HY4_TOPK_MAX_K;
+
+    __shared__ float cval[HY4_TOPK_SLICES * HY4_TOPK_MAX_K];
+    __shared__ int cid[HY4_TOPK_SLICES * HY4_TOPK_MAX_K];
+    __shared__ int hist[256];
+    __shared__ uint32_t sh_prefix;
+    __shared__ int sh_rem, sh_out_cnt;
+    __shared__ float sv[64];
+    __shared__ int si[64];
+    __shared__ float wv[8];
+    __shared__ int wi[8], wt[8], win_t;
+
+    for (int t = tid; t < ncand; t += 256) {
+        const int sl = t / count;
+        const int k = t - sl * count;
+        cval[t] = pv[sl * HY4_TOPK_MAX_K + k];
+        cid[t] = pi[sl * HY4_TOPK_MAX_K + k];
+    }
+    if (tid == 0) { sh_prefix = 0u; sh_rem = count; sh_out_cnt = 0; }
+    __syncthreads();
+
+    for (int pass = 0; pass < 4; ++pass) {
+        const int shift = 24 - pass * 8;
+        const uint32_t mask = (pass == 0) ? 0u : (0xFFFFFFFFu << (shift + 8));
+        hist[tid] = 0;
+        __syncthreads();
+        const uint32_t pfx = sh_prefix;
+        for (int t = tid; t < ncand; t += 256) {
+            if (cid[t] >= 0) {
+                uint32_t k = hy4_flt_order_key(cval[t]);
+                if ((k & mask) == pfx) atomicAdd(&hist[(k >> shift) & 255u], 1);
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int rem = sh_rem;
+            int found = 0;
+            for (int b = 255; b >= 0; --b) {
+                int c = hist[b];
+                if (rem <= c) { sh_prefix = pfx | ((uint32_t)b << shift); sh_rem = rem; found = 1; break; }
+                rem -= c;
+            }
+            if (!found) { sh_prefix = pfx; sh_rem = 0; }
+        }
+        __syncthreads();
+    }
+    const uint32_t thresh = sh_prefix;
+    for (int t = tid; t < ncand; t += 256) {
+        int id = cid[t];
+        if (id >= 0 && hy4_flt_order_key(cval[t]) > thresh) {
+            int pos = atomicAdd(&sh_out_cnt, 1);
+            if (pos < count) { sv[pos] = cval[t]; si[pos] = id; }
+            cid[t] = -1;
+        }
+    }
+    __syncthreads();
+    while (sh_out_cnt < count) {
+        float bv = NEG; int bi = -1, bt = -1;
+        for (int t = tid; t < ncand; t += 256) {
+            int id = cid[t];
+            if (id >= 0 && hy4_flt_order_key(cval[t]) == thresh && hy4_topk_beats(cval[t], id, bv, bi)) {
+                bv = cval[t]; bi = id; bt = t;
+            }
+        }
+        for (int d = 16; d > 0; d >>= 1) {
+            float ov = __shfl_down_sync(0xffffffffu, bv, d);
+            int oi = __shfl_down_sync(0xffffffffu, bi, d);
+            int ot = __shfl_down_sync(0xffffffffu, bt, d);
+            if (hy4_topk_beats(ov, oi, bv, bi)) { bv = ov; bi = oi; bt = ot; }
+        }
+        if (lane == 0) { wv[warp] = bv; wi[warp] = bi; wt[warp] = bt; }
+        __syncthreads();
+        if (warp == 0) {
+            float cv = (lane < 8) ? wv[lane] : NEG;
+            int ci = (lane < 8) ? wi[lane] : -1;
+            int ct = (lane < 8) ? wt[lane] : -1;
+            for (int d = 16; d > 0; d >>= 1) {
+                float ov = __shfl_down_sync(0xffffffffu, cv, d);
+                int oi = __shfl_down_sync(0xffffffffu, ci, d);
+                int ot = __shfl_down_sync(0xffffffffu, ct, d);
+                if (hy4_topk_beats(ov, oi, cv, ci)) { cv = ov; ci = oi; ct = ot; }
+            }
+            if (lane == 0) {
+                int pos = sh_out_cnt;
+                sv[pos] = (ci >= 0) ? cv : NEG;
+                si[pos] = ci;
+                win_t = ct;
+                sh_out_cnt = pos + 1;
+            }
+        }
+        __syncthreads();
+        if (tid == 0 && win_t >= 0) cid[win_t] = -1;
+        __syncthreads();
+        if (win_t < 0) break;
+    }
+    if (tid < 64 && tid >= sh_out_cnt) { sv[tid] = NEG; si[tid] = -1; }
+    __syncthreads();
+    for (int k = 2; k <= 64; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            if (tid < 64) {
+                int ixj = tid ^ j;
+                if (ixj > tid) {
+                    bool asc = ((tid & k) == 0);
+                    bool b = hy4_topk_beats(sv[ixj], si[ixj], sv[tid], si[tid]);
+                    if (asc ? b : !b) {
+                        float tv = sv[tid]; sv[tid] = sv[ixj]; sv[ixj] = tv;
+                        int ti = si[tid]; si[tid] = si[ixj]; si[ixj] = ti;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+    if (tid < count) {
+        const int id = si[tid];
+        ids[r * count + tid] = id;
+        vals[r * count + tid] = (id >= 0) ? sv[tid] : NEG;
+    }
+}
+
 extern "C" cudaError_t gb_hy4_topk_fast(const void* x, void* ids, void* vals, void* part_vals, void* part_ids, int rows, int vocab, int count, void* stream) {
     if (rows <= 0) return cudaSuccess;
     const int chunk = (vocab + HY4_TOPK_SLICES - 1) / HY4_TOPK_SLICES;
     if (rows > HY4_TOPK_MAX_ROWS || vocab <= 0 || count < 1 || count > HY4_TOPK_MAX_K || chunk > HY4_TOPK_MAX_CHUNK) {
         return cudaErrorInvalidValue;
+    }
+    if (gbx_cuda::is_sm_10x()) {
+        hy4_topk_radix_s1_kernel<<<dim3(HY4_TOPK_SLICES, rows), 256, 0, (cudaStream_t)stream>>>((const float*)x, (float*)part_vals, (int*)part_ids, vocab, count, chunk);
+        cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) return e;
+        hy4_topk_radix_s2_kernel<<<rows, 256, 0, (cudaStream_t)stream>>>((const float*)part_vals, (const int*)part_ids, (int*)ids, (float*)vals, count);
+        return cudaGetLastError();
     }
     hy4_topk_stage1_kernel<<<dim3(HY4_TOPK_SLICES, rows), 256, 0, (cudaStream_t)stream>>>((const float*)x, (float*)part_vals, (int*)part_ids, vocab, count, chunk);
     cudaError_t e = cudaGetLastError();
@@ -528,7 +783,7 @@ extern "C" cudaError_t gb_hy4_topk_fast(const void* x, void* ids, void* vals, vo
 // so it is bit-identical to the legacy accumulate.
 #define HY4_IHC_SLICES 32
 #define HY4_IHC_PART_STRIDE 16
-#define HY4_IHC_MAX_ROWS 16
+#define HY4_IHC_MAX_ROWS 64
 
 extern "C" __global__ void hy4_ihc_part_kernel(const float* x, const float* fn, float* part, int rows, int hidden) {
     const int slice = blockIdx.x;

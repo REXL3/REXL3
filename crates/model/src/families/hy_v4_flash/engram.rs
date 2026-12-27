@@ -13,7 +13,7 @@ use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
 pub const ENGRAM_ROW_BYTES: usize = 96;
@@ -1109,6 +1109,16 @@ impl Pending {
     }
 }
 
+/// One Engram sidecar table resident in GPU HBM (F8_E4M3 rows + BF16/F32 scales).
+pub struct GpuEngramTable {
+    pub q: gb_cuda::rt::DevBuf,
+    pub scale: gb_cuda::rt::DevBuf,
+    pub scale_is_f32: bool,
+}
+// Safety: GpuEngramTable holds immutable read-only device buffers initialized once at load.
+unsafe impl Send for GpuEngramTable {}
+unsafe impl Sync for GpuEngramTable {}
+
 pub struct EngramStore {
     tables: Vec<Arc<dyn RowSource>>,
     pool: ReadPool,
@@ -1116,6 +1126,8 @@ pub struct EngramStore {
     caches: Arc<Vec<RowCache>>,
     transport: Transport,
     shard_handles: usize,
+    /// Optional GPU-resident copies of all 4 Engram sidecar tables (populated on high-VRAM discrete GPUs like B300).
+    gpu_tables: OnceLock<Vec<GpuEngramTable>>,
 }
 
 impl EngramStore {
@@ -1162,7 +1174,91 @@ impl EngramStore {
         let shard_handles = if transport == Transport::Pread { handles.len() } else { 0 };
         // Table `t` gets its weight of the budget, and that share is split across the table's shards.
         let caches: Vec<RowCache> = ENGRAM_CACHE_WEIGHTS.iter().map(|&w| RowCache::with_budget(cache_budget / 100 * w)).collect();
-        Ok(Self { tables, pool: ReadPool::new(threads)?, caches: Arc::new(caches), transport, shard_handles })
+        Ok(Self {
+            tables,
+            pool: ReadPool::new(threads)?,
+            caches: Arc::new(caches),
+            transport,
+            shard_handles,
+            gpu_tables: OnceLock::new(),
+        })
+    }
+
+    /// Whether all 4 Engram tables are resident in GPU HBM.
+    pub fn has_gpu(&self) -> bool {
+        self.gpu_tables.get().is_some()
+    }
+
+    /// The GPU-resident table for slot `0..4`, if loaded.
+    pub fn gpu_table(&self, slot: usize) -> Option<&GpuEngramTable> {
+        self.gpu_tables.get().and_then(|v| v.get(slot))
+    }
+
+    /// Loads all 4 Engram sidecar tables into GPU HBM via the pinned parallel loader when VRAM permits.
+    /// Controlled by `REXL3_ENGRAM_GPU` (`auto` default: enabled on discrete GPUs with >= table_bytes + 32 GiB free;
+    /// `1`/`on`/`true` forces on with 8 GiB margin; `0`/`off`/`false` disables).
+    pub fn try_load_gpu(&self, dir: &Path, rows: [usize; 4]) -> Result<bool, String> {
+        if self.gpu_tables.get().is_some() {
+            return Ok(true);
+        }
+        let env = std::env::var("REXL3_ENGRAM_GPU").ok();
+        let mode = env.as_deref().map(str::trim).unwrap_or("auto").to_ascii_lowercase();
+        let force_on = matches!(mode.as_str(), "1" | "on" | "true" | "yes");
+        let force_off = matches!(mode.as_str(), "0" | "off" | "false" | "no");
+        if force_off {
+            return Ok(false);
+        }
+        if !force_on && gb_cuda::rt::device_is_integrated() {
+            return Ok(false);
+        }
+        let mut locs = Vec::with_capacity(4);
+        let mut total_bytes: usize = 0;
+        for slot in 0..4 {
+            let shard = if slot < 2 { 1 } else { 2 };
+            let layer = ENGRAM_LAYERS[slot];
+            let path = dir.join(format!("engram-0000{shard}-of-00002.safetensors"));
+            let (q, scale, scale_is_f32) = sidecar_locs(&path, layer, rows[slot])?;
+            total_bytes = total_bytes.saturating_add(q.bytes).saturating_add(scale.bytes);
+            locs.push((q, scale, scale_is_f32));
+        }
+        let margin: usize = if force_on { 8usize << 30 } else { 32usize << 30 };
+        let Ok((free_vram, _)) = gb_cuda::rt::mem_info() else {
+            return Ok(false);
+        };
+        if free_vram < total_bytes.saturating_add(margin) {
+            eprintln!(
+                "hy4 engram gpu: skipped (need {:.2} GiB + {:.0} GiB margin, free {:.2} GiB)",
+                total_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                margin as f64 / (1024.0 * 1024.0 * 1024.0),
+                free_vram as f64 / (1024.0 * 1024.0 * 1024.0)
+            );
+            return Ok(false);
+        }
+        let arena = gb_cuda::arena::Arena::new(64 << 20);
+        let mut loader = gb_cuda::loader::Loader::new();
+        let mut gpu_tables = Vec::with_capacity(4);
+        for (q_loc, s_loc, scale_is_f32) in locs {
+            let q_buf = arena.alloc(q_loc.bytes).map_err(|e| format!("engram gpu alloc q: {e}"))?;
+            let s_buf = arena.alloc(s_loc.bytes).map_err(|e| format!("engram gpu alloc scale: {e}"))?;
+            let q_fid = loader.file(&q_loc.path);
+            let s_fid = loader.file(&s_loc.path);
+            loader
+                .copy_file(&q_buf, q_fid, q_loc.offset, q_loc.bytes, gb_cuda::loader::Xform::None)
+                .map_err(|e| format!("engram gpu queue q: {e}"))?;
+            loader
+                .copy_file(&s_buf, s_fid, s_loc.offset, s_loc.bytes, gb_cuda::loader::Xform::None)
+                .map_err(|e| format!("engram gpu queue scale: {e}"))?;
+            gpu_tables.push(GpuEngramTable { q: q_buf, scale: s_buf, scale_is_f32 });
+        }
+        let rep = loader.run(&gb_cuda::loader::Options::from_env()).map_err(|e| format!("engram gpu loader: {e}"))?;
+        let gib = rep.bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        let gbps = if rep.seconds > 0.0 { (rep.bytes as f64 / 1e9) / rep.seconds } else { 0.0 };
+        eprintln!(
+            "rexl3 event=hy4_engram_gpu resident=true gib={:.2} load_s={:.2} gbps={:.1} workers={}",
+            gib, rep.seconds, gbps, rep.workers
+        );
+        let _ = self.gpu_tables.set(gpu_tables);
+        Ok(true)
     }
 
     pub fn transport(&self) -> Transport {

@@ -48,6 +48,7 @@ impl Stubbed for i64 {
 
 pub mod arena;
 pub mod attention;
+pub mod b300_fp8;
 pub mod bf16_linear;
 pub mod dflash2;
 pub mod dsa;
@@ -124,6 +125,7 @@ pub mod qsa;
 pub mod roce;
 pub mod rt;
 pub mod state_digest;
+pub mod tp_p2p;
 pub mod tree;
 pub mod vision;
 pub mod wres;

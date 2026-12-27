@@ -95,6 +95,14 @@ pub const SHAPE_LIMIT: usize = 16;
 /// the sparse regime.
 pub const PROPOSE_TRUNK_LIMIT: usize = 48;
 
+fn propose_trunk_limit() -> usize {
+    if !gb_cuda::rt::device_is_integrated() && matches!(gb_cuda::rt::compute_capability(), Some((10, 0 | 3))) {
+        256
+    } else {
+        PROPOSE_TRUNK_LIMIT
+    }
+}
+
 /// Seen and eager entries one shape cache keeps. They hold no device memory, but their key space grows with the slots and the uptime, so
 /// the map is bounded (the eviction order is in [`ShapeCache`]).
 pub const UNREADY_LIMIT: usize = 256;
@@ -683,7 +691,7 @@ impl GraphCache {
             propose_on: on && propose_enabled_by_env(),
             cap,
             shapes: ShapeCache::new(SHAPE_LIMIT),
-            trunk: Stage::new("trunk", PROPOSE_TRUNK_LIMIT),
+            trunk: Stage::new("trunk", propose_trunk_limit()),
             tail: Stage::new("tail", DRAFT_MAX),
             stats: GraphStats::default(),
             forwards: 0,
@@ -697,7 +705,7 @@ impl GraphCache {
             propose_on: false,
             cap: None,
             shapes: ShapeCache::new(SHAPE_LIMIT),
-            trunk: Stage::new("trunk", PROPOSE_TRUNK_LIMIT),
+            trunk: Stage::new("trunk", propose_trunk_limit()),
             tail: Stage::new("tail", DRAFT_MAX),
             stats: GraphStats::default(),
             forwards: 0,

@@ -310,8 +310,10 @@ class WorkflowStructureTest(unittest.TestCase):
             self.assertIn(name, steps)
         # Lint and tests report even after an earlier failure, but only with the base harness and toolchain in place.
         self.assertEqual(steps.count("if: ${{ !cancelled() && steps.overlay.outcome == 'success' && steps.toolchain.outcome == 'success' }}"), 2)
-        # Wall-clock-bound and absent-fixture tests are skipped from the base's list, never from the candidate's.
-        self.assertIn("< <(grep -v -E '^[[:space:]]*(#|$)' ../base/tools/community_cpu_skips.txt)", steps)
+        # Wall-clock-bound and absent-fixture tests are skipped from the list the base's overlay tool wrote: the base's own,
+        # or a maintainer's (tools/test_community_cpu_overlay.py). The author comes from the event, through the environment.
+        self.assertIn('--author "$PR_AUTHOR" --skips-out skips.txt', steps)
+        self.assertIn('done < ../skips.txt', steps)
         self.assertIn('cargo test --locked --workspace --no-fail-fast -- "${skips[@]}"', steps)
         self.assertNotIn('candidate/tools/community_cpu_skips', body)
         # Only base tools run as Python; the candidate is only built and tested by cargo.
@@ -319,7 +321,7 @@ class WorkflowStructureTest(unittest.TestCase):
             self.assertIn('base/tools/', call)
         for line in body.splitlines():
             if '${{ github.event.pull_request' in line:
-                self.assertRegex(line.strip(), r'^(REXL3_COMMIT: |group: )', line)
+                self.assertRegex(line.strip(), r'^(REXL3_COMMIT: |group: |PR_AUTHOR: \$\{\{ github\.event\.pull_request\.user\.login \}\}$)', line)
 
 if __name__ == '__main__':
     unittest.main()

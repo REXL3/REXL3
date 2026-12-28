@@ -199,6 +199,57 @@ fn repeated_warm_shares_one_worker_and_stays_idempotent() {
 }
 
 #[test]
+fn background_warm_returns_at_once_and_reads_every_byte() {
+    let (dir, table, len) = open_large();
+    let h = table.warm_background();
+    assert!(h.done().is_none(), "the background warm must not block its caller");
+    h.wait().unwrap();
+    assert_eq!(h.bytes_read(), len, "every byte of the mmap file must be read");
+    assert!(Arc::ptr_eq(&h, &table.warm()), "one worker a table, whichever mode started it");
+    assert!(gb_engine::boot::progress_all().iter().any(|p| p.task == WARM_TASK && p.total > 0), "no progress counter");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn background_warm_steps_aside_while_a_request_reads_the_table_and_stops_with_the_table() {
+    let (dir, table, len) = open_large();
+    // a request-time read in flight: the worker reads at most one chunk per YIELD_MAX
+    let reading = Reader::new();
+    let h = table.warm_background();
+    std::thread::sleep(YIELD_MAX / 2);
+    assert!(h.bytes_read() <= 2 * WARM_CHUNK as u64, "read {} bytes while a request read the table", h.bytes_read());
+    // the engine shuts down: dropping the table ends the worker at its next chunk
+    drop(table);
+    let err = h.wait().unwrap_err();
+    assert!(err.contains("stopped"), "{err}");
+    assert!(h.bytes_read() < len);
+    drop(reading);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_deferred_warm_starts_once_and_never_for_a_dropped_table() {
+    let (dir, table, len) = open_small("defer");
+    assert!(start_deferred_warm().is_none(), "nothing registered, nothing starts");
+    defer_background_warm(Some(&table));
+    assert!(table.warm.get().is_none(), "registering must not start the read");
+    let h = start_deferred_warm().expect("the registered warm starts");
+    assert!(start_deferred_warm().is_none(), "a second start is a no-op");
+    h.wait().unwrap();
+    assert_eq!(h.bytes_read(), len);
+    // a boot that fails between the two steps drops its table: nothing is kept alive, nothing starts
+    let (dir2, cfg, _) = write_ngram_file(SMALL_ROWS, "defer-drop");
+    let gone = Arc::new(NgramTable::open(&dir2, &cfg).unwrap());
+    defer_background_warm(Some(&gone));
+    drop(gone);
+    assert!(start_deferred_warm().is_none());
+    defer_background_warm(None);
+    assert!(start_deferred_warm().is_none(), "no PLE stage registers nothing");
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(dir2);
+}
+
+#[test]
 fn a_long_gather_on_several_threads_equals_the_one_thread_gather() {
     let (dir, table, _) = open_large();
     let per = table.heads * table.words;

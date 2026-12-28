@@ -238,7 +238,8 @@ pub struct ServeOptions {
     /// Longest context accepted (prompt + generation).
     pub max_model_len: usize,
     /// KV tokens to provide across all sequences. Defaults to one full-length context; up to `slots` full contexts is honored, and
-    /// more is refused by name at boot. DeepSeek-V4.1 and Inkling-2 fix their pool from `slots` and `max_model_len` and refuse it.
+    /// more is refused by name at boot unless the prefix cache lives in the pool ([`ServeOptions::requested_kv_tokens`]). A family
+    /// that fixes its pool from `slots` and `max_model_len` refuses it (`ModelFamily::kv_tokens_adjustable`).
     pub kv_tokens: Option<usize>,
     /// Co-tenancy headroom (`--kv-headroom-tokens`, default 0): KV tokens planned ON TOP of the pool `kv_tokens` gives (one context by default),
     /// so that while one request holds a whole context the others still find pages. One request is still limited to the context; the planner
@@ -457,6 +458,17 @@ impl ServeOptions {
             tp: None,
         }
     }
+
+    /// The KV pool the plan is asked for, in tokens, by a family whose context is `max_context`
+    /// ([`crate::plan::requested_kv_tokens_for_window`]). Past `slots` full contexts a pool has pages no sequence can use, which is refused,
+    /// unless they are the prefix cache's: a pool-page cache lives in the pages the sequences leave idle, so `--kv-tokens` is its size.
+    pub fn requested_kv_tokens(&self, max_context: usize) -> Result<u64, ModelError> {
+        match self.kv_tokens {
+            Some(asked) if self.prefix_pool => Ok(asked as u64),
+            asked => crate::plan::requested_kv_tokens_for_window(asked, self.slots, max_context, self.max_model_len)
+                .map_err(ModelError::Config),
+        }
+    }
 }
 
 /// `MemAvailable` from /proc/meminfo, in bytes: the figure every memory plan is sized from (`crate::hostmem`).
@@ -546,8 +558,10 @@ pub const UNVALIDATED_PACK_WARNING: &str =
 /// target (and the draft, when one is given) opened for their headers ([`Pack::open`], as `--print-fingerprints` does), fingerprinted
 /// and checked against the validated list ([`check_packs`]); with `--verify-pack`, their files against their checksums
 /// ([`verify_packs`]). A pack outside the list is refused by its directory and fingerprint unless `--allow-unvalidated-pack` is given,
-/// and is then served and reported as unvalidated (the warning line, the boot facts, `/v1/models`).
-pub fn check_pack_dirs(o: &ServeOptions) -> Result<(), ModelError> {
+/// and is then served and reported as unvalidated (the warning line, the boot facts, `/v1/models`). Returns the packs it opened, which
+/// [`start_in`] hands to the family ([`crate::family::ModelFamily::build_scanned`]) so that a family can build from this scan instead of
+/// scanning the same headers again.
+pub fn check_pack_dirs(o: &ServeOptions) -> Result<ScannedPacks, ModelError> {
     let open = |d: &Path| Pack::open(d).map_err(|e| ModelError::Config(format!("{}: {e}", d.display())));
     let target = open(&o.model_dir)?;
     let draft = match &o.draft_dir {
@@ -562,7 +576,23 @@ pub fn check_pack_dirs(o: &ServeOptions) -> Result<(), ModelError> {
     if o.verify_pack {
         verify_packs(o, &target, draft.as_ref())?;
     }
-    Ok(())
+    Ok(ScannedPacks { target, draft })
+}
+
+/// The pack gate's scan of a boot's packs ([`check_pack_dirs`]): the target in `--model`, and the draft in `--draft` when one was given,
+/// each as [`Pack::open`] returns it.
+pub struct ScannedPacks {
+    pub target: Pack,
+    pub draft: Option<Pack>,
+}
+
+impl std::fmt::Debug for ScannedPacks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScannedPacks")
+            .field("target", &self.target.ck.root)
+            .field("draft", &self.draft.as_ref().map(|d| &d.ck.root))
+            .finish()
+    }
 }
 
 /// What the pack gate decided for a target (and a draft): the target's validated name, and how the draft was validated.
@@ -690,12 +720,35 @@ pub fn verify_packs(o: &ServeOptions, target: &Pack, draft: Option<&Pack>) -> Re
     let mut unverified = 0usize;
     let packs = std::iter::once((&o.model_dir, target)).chain(o.draft_dir.as_ref().zip(draft));
     for (dir, pack) in packs {
-        let pins: Vec<(&str, u32)> = crate::fingerprint::pinned_shards(&crate::fingerprint::fingerprint(&pack.ck))
-            .iter()
-            .map(|&(n, _, c)| (n, c))
-            .collect();
-        let v = crate::verify::verify_pack(dir, &pins, &pack.shard_files())
-            .map_err(|e| ModelError::Config(format!("--verify-pack: {}: {e}", dir.display())))?;
+        let fp = crate::fingerprint::fingerprint(&pack.ck);
+        let sets = crate::fingerprint::pinned_shard_sets(&fp);
+        let shards = pack.shard_files();
+        let v = if sets.len() <= 1 {
+            let pins: Vec<(&str, u32)> = sets.first().map(|s| s.iter().map(|&(n, _, c)| (n, c)).collect()).unwrap_or_default();
+            crate::verify::verify_pack(dir, &pins, &shards)
+        } else {
+            let mut last_err = None;
+            let mut matched = None;
+            for s in sets {
+                let pins: Vec<(&str, u32)> = s.iter().map(|&(n, _, c)| (n, c)).collect();
+                match crate::verify::verify_pack(dir, &pins, &shards) {
+                    Ok(ok) => {
+                        matched = Some(ok);
+                        break;
+                    }
+                    Err(e) => {
+                        if last_err.is_none() {
+                            last_err = Some(e);
+                        }
+                    }
+                }
+            }
+            match matched {
+                Some(ok) => Ok(ok),
+                None => Err(last_err.expect("non-empty shard sets")),
+            }
+        }
+        .map_err(|e| ModelError::Config(format!("--verify-pack: {}: {e}", dir.display())))?;
         for w in &v.warnings {
             eprintln!("rexl3 level=warn event=verify_pack pack={} {w}", dir.display());
         }
@@ -749,6 +802,24 @@ pub fn memory_options(o: &ServeOptions, mtp: bool) -> MemoryOptions {
     }
 }
 
+/// `rexl3-serve --plan`: the boot plan of the pack in `o.model_dir`, from the family that recognises it
+/// ([`crate::family::ModelFamily::boot_plan`]). A family with no plan is refused by name.
+pub fn boot_plan(o: &ServeOptions, q: &crate::family::PlanQuery<'_>) -> Result<String, ModelError> {
+    boot_plan_in(Registry::global(), o, q)
+}
+
+/// [`boot_plan`] against a given registry.
+pub fn boot_plan_in(registry: &Registry, o: &ServeOptions, q: &crate::family::PlanQuery<'_>) -> Result<String, ModelError> {
+    let (family, _) = registry.probe(&o.model_dir)?;
+    family.boot_plan(o, q).unwrap_or_else(|| {
+        Err(ModelError::Config(format!(
+            "--plan: the {} family has no boot plan; start the server without --plan and read its boot events for the slots and \
+             memory it holds",
+            family.id()
+        )))
+    })
+}
+
 /// The vision component the family of the pack at `dir` declares (the server asks it for the default `--max-image-tokens` before it starts anything).
 pub fn family_vision(dir: &std::path::Path) -> Result<Option<crate::family::VisionSpec>, ModelError> {
     let (_, plan) = Registry::global().probe(dir)?;
@@ -780,6 +851,7 @@ pub fn preflight(o: &ServeOptions) -> Result<&'static str, ModelError> {
 pub fn preflight_in(registry: &Registry, o: &ServeOptions) -> Result<&'static str, ModelError> {
     let (family, plan) = registry.probe(&o.model_dir)?;
     refuse_unsupported_window(family, o)?;
+    refuse_unread_kv_tokens(family, o)?;
     family.refuse_knobs()?;
     if plan.missing_components().is_empty() || ungated_override(plan.family, &plan.missing_components()) {
         refuse_unbuilt_vision(&plan, o)?;
@@ -835,6 +907,15 @@ fn refuse_unsupported_window(family: &dyn crate::family::ModelFamily, o: &ServeO
     Ok(())
 }
 
+/// `--kv-tokens` is refused by name for a family whose KV pool is one full window per slot (`ModelFamily::kv_tokens_adjustable`).
+fn refuse_unread_kv_tokens(family: &dyn crate::family::ModelFamily, o: &ServeOptions) -> Result<(), ModelError> {
+    if family.kv_tokens_adjustable() {
+        return Ok(());
+    }
+    let pool = format!("one full window per slot (--slots {} x --max-model-len {})", o.slots, o.max_model_len);
+    crate::plan::refuse_kv_tokens_fixed(o.kv_tokens, &format!("the {} family", family.id()), &pool).map_err(ModelError::Config)
+}
+
 /// `--prefix-cache pool` is refused by name for a family whose backend does not keep cache entries in its KV pool's idle pages
 /// (`ModelFamily::prefix_cache_in_pool`), and for a cache that is off or sized in MiB (a pool cache has no size of its own): a flag that
 /// silently ran another cache would let an operator believe the window's memory is not doubled when it is.
@@ -869,6 +950,19 @@ fn refuse_unbuilt_vision(plan: &crate::family::FamilyPlan, o: &ServeOptions) -> 
     }
 }
 
+/// The process's first GPU call, for every family: the one that asks again when the driver refuses memory it could have
+/// (`gb_cuda::rt::init_context`), made here so that no family's own first call or loader thread meets the refusal instead. Any other error (no
+/// device, a build without CUDA) is left to the family, which names what it needs. Nothing asks the driver before it, not even whether there is
+/// a device: that question would turn the refusal into "no device". A stop that came in during the waits wins over the refusal.
+fn open_device() -> Result<(), ModelError> {
+    let opened = gb_cuda::rt::init_context();
+    boot::checkpoint();
+    match opened {
+        Err(e) if e.is_out_of_memory() => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
 /// Start the engine of the pack at `o.model_dir`: the registry picks the family from the pack's config, the family probes and
 /// builds. The one place the backend type is erased: the engine comes back as `Box<dyn ServeEngine>`. Runs on the engine thread.
 pub fn start(o: &ServeOptions) -> Result<Box<dyn ServeEngine>, ModelError> {
@@ -884,12 +978,13 @@ pub fn start_in(registry: &Registry, o: &ServeOptions) -> Result<Box<dyn ServeEn
     let missing = plan.missing_components();
     refuse_unsupported_window(family, o)?;
     family.refuse_knobs()?;
+    refuse_unread_kv_tokens(family, o)?;
     refuse_unbuilt_pool_cache(family, o)?;
     refuse_unbuilt_vision(&plan, o)?;
     refuse_unoffered_drafter(&plan, o)?;
     refuse_tensor_parallel(family, o, 0)?;
     // the validated list (and `--verify-pack`): before the family binds, plans or reads a byte of weights
-    check_pack_dirs(o)?;
+    let scanned = check_pack_dirs(o)?;
     // a family that cannot snapshot and restore a prompt never gets a cache, whatever the flags say
     let mut opts = o.clone();
     let effective = effective_prefix_cache(family.prefix_cache(), o.prefix_cache);
@@ -898,7 +993,9 @@ pub fn start_in(registry: &Registry, o: &ServeOptions) -> Result<Box<dyn ServeEn
     }
     opts.prefix_cache = effective;
     boot::checkpoint();
-    let engine = family.build(plan, &BuildCtx { options: &opts })?;
+    open_device()?;
+    // the family builds from the gate's scan (or drops it first: `ModelFamily::build_scanned`)
+    let engine = family.build_scanned(plan, &BuildCtx { options: &opts }, scanned)?;
     boot_checkpoint()?;
     if !missing.is_empty() && !ungated_override(id, &missing) {
         drop(engine);
@@ -981,6 +1078,7 @@ pub fn start_follower_in(registry: &Registry, o: &ServeOptions) -> Result<(), Mo
     let (family, plan) = registry.probe(&o.model_dir)?;
     refuse_tensor_parallel(family, o, 1)?;
     family.refuse_knobs()?;
+    refuse_unread_kv_tokens(family, o)?;
     refuse_unbuilt_pool_cache(family, o)?;
     refuse_unbuilt_vision(&plan, o)?;
     // every rank checks its own pack against the list, as rank 0 does (the group's flags are one list: `rexl3-cluster` serve.flags)
@@ -990,6 +1088,7 @@ pub fn start_follower_in(registry: &Registry, o: &ServeOptions) -> Result<(), Mo
     let mut opts = o.clone();
     opts.prefix_cache = effective_prefix_cache(family.prefix_cache(), o.prefix_cache);
     boot::checkpoint();
+    open_device()?;
     family.run_follower(plan, &BuildCtx { options: &opts })
 }
 
@@ -1018,6 +1117,16 @@ pub type QwenEngine = Engine<QwenBackend>;
 
 /// Build the Qwen3.5/3.8 engine: what `families::qwen::QwenFamily::build` wraps.
 pub fn build_engine(o: &ServeOptions) -> Result<QwenEngine, ModelError> {
+    build_engine_from(o, None)
+}
+
+/// [`build_engine`] from the pack gate's scan of the target in `o.model_dir` (and of the draft in `o.draft_dir`), the boot's path
+/// (`ModelFamily::build_scanned`): the packs are not scanned again.
+pub fn build_engine_scanned(o: &ServeOptions, scanned: ScannedPacks) -> Result<QwenEngine, ModelError> {
+    build_engine_from(o, Some(scanned))
+}
+
+fn build_engine_from(o: &ServeOptions, scanned: Option<ScannedPacks>) -> Result<QwenEngine, ModelError> {
     check_options(o)?;
     crate::shapes::check_driver(&gb_cuda::rt::versions()).map_err(ModelError::Config)?;
     loadstats::set_component(Component::Scan);
@@ -1028,7 +1137,10 @@ pub fn build_engine(o: &ServeOptions) -> Result<QwenEngine, ModelError> {
     crate::shapes::check_target(&cfg).map_err(ModelError::Config)?;
     // the family's memory model, validated before a single weight is read: a config that prices a token at zero bytes stops here
     let profile = qwen::memory_profile(&cfg, &memory_options(o, false)).map_err(|e| ModelError::Config(e.to_string()))?;
-    let pack = Pack::open(&o.model_dir)?;
+    let (pack, mut gate_draft) = match scanned {
+        Some(s) => (s.target, s.draft),
+        None => (Pack::open(&o.model_dir)?, None),
+    };
     let mut draft_geom = crate::draft::DraftGeom::QWEN38;
     let dpack = match (o.drafting, &o.draft_dir) {
         (true, Some(dir)) => {
@@ -1051,10 +1163,15 @@ pub fn build_engine(o: &ServeOptions) -> Result<QwenEngine, ModelError> {
                     )))
                 }
             }
-            Some(Pack::open(dir)?)
+            // the pack gate opened this draft (`--draft`) already
+            match gate_draft.take() {
+                Some(d) => Some(d),
+                None => Some(Pack::open(dir)?),
+            }
         }
         _ => None,
     };
+    drop(gate_draft);
     boot::mark("packs_scanned", None);
     check_packs(&o.model_dir, &pack, dpack.as_ref(), o.allow_unvalidated_pack)?;
     boot::mark("packs_checked", None);
@@ -1542,6 +1659,20 @@ fn prefix_config_over(base: PrefixConfig, var: &dyn Fn(&str) -> Option<String>) 
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_pool_page_cache_may_ask_for_more_pages_than_the_slots_can_hold() {
+        let mut o = ServeOptions::new(PathBuf::new());
+        (o.slots, o.max_model_len) = (2, 262_144);
+        assert_eq!(o.requested_kv_tokens(262_144).unwrap(), 262_144, "one context by default");
+        o.kv_tokens = Some(688_128);
+        let refused = o.requested_kv_tokens(262_144).unwrap_err().to_string();
+        assert!(refused.contains("--kv-tokens 688128 is more than --slots 2"), "{refused}");
+        o.prefix_pool = true;
+        assert_eq!(o.requested_kv_tokens(262_144).unwrap(), 688_128, "the pages past two contexts are the cache's");
+        o.kv_tokens = None;
+        assert_eq!(o.requested_kv_tokens(262_144).unwrap(), 262_144);
+    }
+
+    #[test]
     fn the_long_prefill_policy_is_off_by_default_and_read_strictly() {
         use gb_engine::Eviction;
         let from = |vars: &[(&str, &str)]| {
@@ -1596,19 +1727,20 @@ mod tests {
         assert_eq!(super::prefix_config_from(&|_| None).unwrap(), gb_engine::PrefixConfig::default());
     }
 
-    /// `--prefix-cache pool` starts only a family that built it (GLM, Qwen3.8-Flash-Next, Qwen4-MoE, dense Qwen3.8, Nemotron and MiniCPM), and
-    /// only with the cache on and no MiB size; off, it is never in the way.
+    /// `--prefix-cache pool` starts only a family that built it (GLM, Qwen3.8-Flash-Next, Qwen4-MoE, dense Qwen3.8, Nemotron, MiniCPM and
+    /// NemoChonk), and only with the cache on and no MiB size; off, it is never in the way.
     #[test]
     fn the_pool_page_cache_is_refused_by_name_where_it_is_not_built() {
         use crate::family::ModelFamily;
         use PrefixCacheOption::*;
-        let built: [&dyn ModelFamily; 6] = [
+        let built: [&dyn ModelFamily; 7] = [
             &crate::families::glm::GlmFamily,
             &crate::families::qwen_flash_next::FlashNextFamily,
             &crate::families::qwen4_moe::Qwen4MoeFamily,
             &crate::families::qwen::QwenFamily,
             &crate::families::nemotron_h_omni::NemotronOmniFamily,
             &crate::families::minicpmv4_7::MiniCpmFamily,
+            &crate::families::nemochonk::NemoChonkFamily,
         ];
         let unbuilt = crate::families::deepseek_v41::DeepseekV41Family;
         let mut o = ServeOptions::new("/m".into());
@@ -2003,7 +2135,8 @@ mod tests {
         assert!(check_packs(&dir, &pack, None, false).unwrap_err().to_string().contains("smoke run that did not pass"));
         std::fs::remove_dir_all(dir).unwrap();
         // the listed path is first and unchanged: every validated target keeps its name with or without a receipt beside it
-        for (name, t, d) in crate::fingerprint::VALIDATED.iter().chain(crate::fingerprint::VALIDATED_MINICPMV4_7) {
+        use crate::fingerprint::{VALIDATED, VALIDATED_LFM3, VALIDATED_MINICPMV4_7};
+        for (name, t, d) in VALIDATED.iter().chain(VALIDATED_MINICPMV4_7).chain(VALIDATED_LFM3) {
             assert_eq!(pack_verdict(t, None).unwrap().pack, crate::fingerprint::validated_pack(t, None).unwrap());
             let ok: Result<&'static crate::draft::DraftGeom, String> = Ok(&crate::draft::DraftGeom::QWEN38);
             assert_eq!(pack_verdict(t, Some((d, &ok))).unwrap().pack, *name);
@@ -2037,14 +2170,24 @@ mod tests {
         let e = check_pack_dirs(&o).unwrap_err().to_string();
         assert!(e.contains("nonexistent"), "{e}");
         std::fs::remove_dir_all(dir).unwrap();
-        // both start paths check the pack after the cheap refusals and before the family builds anything
+        // both start paths check the pack after the cheap refusals, then make the first GPU call (the one that asks again), then let the family build
         let code = include_str!("serve.rs").split("#[cfg(test)]").next().unwrap();
         for (start, build) in
-            [("pub fn start_in(", "family.build(plan"), ("pub fn start_follower_in(", "family.run_follower(plan")]
+            [("pub fn start_in(", "family.build_scanned(plan"), ("pub fn start_follower_in(", "family.run_follower(plan")]
         {
             let body = &code[code.find(start).unwrap()..];
             let (check, built) = (body.find("check_pack_dirs(o)?").unwrap(), body.find(build).unwrap());
             assert!(check < built, "{start} builds before it checks the pack");
+            let opened = body.find("open_device()?;").unwrap();
+            assert!(check < opened && opened < built, "{start} must open the device between the pack check and the build");
+        }
+    }
+
+    #[test]
+    fn a_missing_device_is_left_to_the_family_to_name() {
+        // without a device (or in a build without CUDA) the first call fails with another error than a refusal of memory
+        if !gb_cuda::rt::device_available() {
+            assert!(open_device().is_ok());
         }
     }
 

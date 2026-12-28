@@ -494,8 +494,7 @@ pub fn plan_serving_with_cache(
     // the pool: `--kv-tokens` (up to `--slots` full contexts, one context by default; past that refused by name), plus the co-tenancy
     // headroom asked for (`--kv-headroom-tokens`, 0 by default). A single request stays limited to the context
     // (`Admission::request_limit` is the smaller of the two), so the headroom only ever seats OTHER requests
-    let base_cap = crate::plan::requested_kv_tokens_for_window(o.kv_tokens, o.slots, max_context, o.max_model_len)
-        .map_err(ModelError::Config)?;
+    let base_cap = o.requested_kv_tokens(max_context)?;
     let headroom = o.kv_headroom_tokens as u64;
     let kv_tokens_cap = base_cap
         .checked_add(headroom)

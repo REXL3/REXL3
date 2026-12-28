@@ -5,9 +5,11 @@ pub mod bailing_moe_v3;
 pub mod deepseek_v41;
 pub mod glm;
 pub mod inkling2;
+pub mod lfm3;
 pub mod mimo;
 pub mod minicpm5;
 pub mod minicpmv;
+pub mod mistral;
 pub mod nemotron_omni;
 pub mod qwen;
 pub mod qwen4;
@@ -26,4 +28,6 @@ pub const BUILTIN: &[FormatEntry] = &[
     bailing_moe_v3::ENTRY,
     inkling2::ENTRY,
     qwen4::ENTRY,
+    mistral::ENTRY,
+    lfm3::ENTRY,
 ];

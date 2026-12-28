@@ -7,9 +7,13 @@
 // rows share a launch: decode, a verify window and prefill run the same arithmetic.
 //
 //   logits  l[e] = gate[e] . h in fp32, h and gate bf16. A lane owns 8 consecutive values of every 256 (lane L: values
-//           256 c + 8 L .. + 8, c = 0..11) and chains acc = fma(g, x, acc) over its 96 values in increasing order from 0;
+//           256 c + 8 L .. + 8, c = 0 .. D / 256) and chains acc = fma(g, x, acc) over them in increasing order from 0;
 //           the 32 lane sums reduce by the butterfly p[L] = p[L] + p[L ^ b], b = 16, 8, 4, 2, 1.
-//   route   key[e] = sigmoid(l[e]) + bias[e], sigmoid(x) = 1 / (1 + exp(-x)); a NaN key counts as +infinity. The ten
+//   linear  the model's small bf16 linears (`gb_nmc_bf16_rows`): the logits' sums for any number n of outputs, y f32 [rows][n].
+//           The sum of one output is that of mla_gated.cu's one-row kernel, bit for bit: the same chain in every lane, and lane
+//           0 of the butterfly adds the same pairs as its reduction by __shfl_down_sync.
+//   route   key[e] = sigmoid(l[e]) + bias[e] (the bias in score space) or l[e] + bias[e] (in logit space),
+//           sigmoid(x) = 1 / (1 + exp(-x)); a NaN key counts as +infinity. The ten
 //           largest keys win, in decreasing key order (IEEE total order), the lower expert first among equal keys.
 //           weight[k] = (s[k] / (s[0] + s[1] + ... + s[9])) * scale with s the winners' sigmoids (no bias), summed in
 //           rank order from 0.
@@ -20,9 +24,9 @@
 //           a = e4m3(a * 2^(127 - byte)) * 2^(byte - 127), e4m3 = clamp to +-448, round to 3 mantissa bits (ties to even),
 //           steps of 2^-9 below 2^-6. The output is bf16; an FP8-rounded value is exact in it.
 //   combine z = 0; for rank k = 0..9: z = bf16(z + bf16(y[k] * weight[k])) (y fp32, the expert outputs of the token);
-//           var = sum(z^2) / 768; r = 1 / sqrt(var + eps); out = bf16(bf16(z * r) * w).
+//           var = sum(z^2) / LAT; r = 1 / sqrt(var + eps); out = bf16(bf16(z * r) * w).
 //           sum(z^2): a thread owns 8 consecutive values, t = (((z0^2 + z1^2) + z2^2) + ...) + z7^2; a warp's 32 threads
-//           reduce by the butterfly above; the 3 warp sums are added in order, (w0 + w1) + w2.
+//           reduce by the butterfly above; the LAT / 256 warp sums (3 or 6) are added in order, (w0 + w1) + w2 ....
 // The file is compiled with --fmad=false: the compiler fuses nothing; the one written fma (the logits chain) is the
 // engine's choice of order for a sum the model does not fix.
 //
@@ -30,8 +34,9 @@
 // activation. The arithmetic was agreed with the quantizer's host teacher from a reading of the model vendor's Apache-2.0
 // reference server (a specification only; no code is taken from it). See THIRD_PARTY_NOTICES.md.
 //
-// h bf16 [rows][3072]; gate bf16 [512][3072]; logits f32 [rows][512]; bias f32 [512]; pick i32 [rows][10];
-// weights f32 [rows][10]; y f32 [rows][10][768]; norm weight f32 [768]; combine output bf16 [rows][768].
+// The model width D is 3072 or 5632 and the latent width LAT 768 or 1536 (NemoChonk Nano, Flash), both template parameters.
+// h bf16 [rows][D]; gate bf16 [512][D]; logits f32 [rows][512]; bias f32 [512]; pick i32 [rows][10];
+// weights f32 [rows][10]; y f32 [rows][10][LAT]; norm weight f32 [LAT]; combine output bf16 [rows][LAT].
 
 #include "common.cuh"
 #include "nmc_act.cuh"
@@ -39,12 +44,10 @@
 
 namespace {
 
-constexpr int D = 3072;     // model width
 constexpr int NE = 512;     // experts
 constexpr int TOPK = 10;    // experts a token
-constexpr int LAT = 768;    // latent width
 constexpr int LOGIT_RB = 8; // rows a block of the logits kernel carries
-static_assert(D % 256 == 0 && LAT % 256 == 0 && NE % 32 == 0 && TOPK <= 32, "the lane layouts below");
+static_assert(NE % 32 == 0 && TOPK <= 32, "the lane layouts below");
 
 __device__ __forceinline__ float rbf(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
 
@@ -84,35 +87,53 @@ __device__ __forceinline__ float butterfly(float t) {
 
 // ------------------------------------------------------------------------------------------------------------ router
 
-// A warp per expert, 8 experts a block; a block carries up to LOGIT_RB rows so the gate is read once for them.
-__global__ void __launch_bounds__(256) router_logits_kernel(const __nv_bfloat16* __restrict__ h,
-                                                            const __nv_bfloat16* __restrict__ gate,
-                                                            float* __restrict__ logits, int rows) {
+// y[rows][n] = x . w^T in fp32 for bf16 x [rows][D] and w [n][D]. A warp per output, 8 outputs a block; a block carries up to
+// LOGIT_RB rows so the weights are read once for them. n need not be a multiple of 8: a warp past the last output leaves whole.
+template <int D>
+__device__ __forceinline__ void rows_dot(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w,
+                                         float* __restrict__ y, int rows, int n) {
+    static_assert(D % 256 == 0, "a lane owns 8 of every 256 values");
     const int lane = threadIdx.x & 31, e = blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (e >= n) return;
     const int r0 = blockIdx.y * LOGIT_RB, nr = min(LOGIT_RB, rows - r0);
-    const __nv_bfloat16* g = gate + (size_t)e * D;
+    const __nv_bfloat16* g = w + (size_t)e * D;
     float acc[LOGIT_RB];
 #pragma unroll
     for (int r = 0; r < LOGIT_RB; ++r) acc[r] = 0.0f;
     for (int c = 0; c < D / 256; ++c) {
         const int at = c * 256 + lane * 8;
-        float w[8];
-        load8(g + at, w);
+        float wv[8];
+        load8(g + at, wv);
 #pragma unroll
         for (int r = 0; r < LOGIT_RB; ++r) {
             if (r < nr) {
-                float x[8];
-                load8(h + (size_t)(r0 + r) * D + at, x);
+                float xv[8];
+                load8(x + (size_t)(r0 + r) * D + at, xv);
 #pragma unroll
-                for (int i = 0; i < 8; ++i) acc[r] = __fmaf_rn(w[i], x[i], acc[r]);
+                for (int i = 0; i < 8; ++i) acc[r] = __fmaf_rn(wv[i], xv[i], acc[r]);
             }
         }
     }
 #pragma unroll
     for (int r = 0; r < LOGIT_RB; ++r) {
         const float t = butterfly(acc[r]);
-        if (lane == 0 && r < nr) logits[(size_t)(r0 + r) * NE + e] = t;
+        if (lane == 0 && r < nr) y[(size_t)(r0 + r) * n + e] = t;
     }
+}
+
+template <int D>
+__global__ void __launch_bounds__(256) router_logits_kernel(const __nv_bfloat16* __restrict__ h,
+                                                            const __nv_bfloat16* __restrict__ gate,
+                                                            float* __restrict__ logits, int rows) {
+    rows_dot<D>(h, gate, logits, rows, NE);
+}
+
+// The same sums for any number of outputs, under its own name so that a trace tells it from the router.
+template <int D>
+__global__ void __launch_bounds__(256) bf16_rows_kernel(const __nv_bfloat16* __restrict__ x,
+                                                        const __nv_bfloat16* __restrict__ w,
+                                                        float* __restrict__ y, int rows, int n) {
+    rows_dot<D>(x, w, y, rows, n);
 }
 
 __device__ __forceinline__ float sigmoid_f(float x) { return 1.0f / (1.0f + expf(-x)); }
@@ -125,6 +146,8 @@ __device__ __forceinline__ unsigned key_code(float k) {
 
 // A warp per row. Lane L holds experts L + 32 j. A candidate is (key code, ~id) as one 64-bit number, so the largest
 // candidate is the largest key and, among equal keys, the lowest id; a taken candidate becomes 0 (no live one is 0).
+// LOGIT_BIAS: the bias is added to the logit, not to its sigmoid. The weights are the unbiased sigmoids either way.
+template <bool LOGIT_BIAS>
 __global__ void __launch_bounds__(32) route_kernel(const float* __restrict__ logits, const float* __restrict__ bias,
                                                    float scale, int* __restrict__ pick, float* __restrict__ wts) {
     const size_t row = blockIdx.x;
@@ -134,7 +157,8 @@ __global__ void __launch_bounds__(32) route_kernel(const float* __restrict__ log
 #pragma unroll
     for (int j = 0; j < NE / 32; ++j) {
         const int id = lane + 32 * j;
-        cand[j] = ((unsigned long long)key_code(sigmoid_f(lg[id]) + bias[id]) << 32) | (unsigned long long)(~(unsigned)id);
+        const float key = LOGIT_BIAS ? lg[id] + bias[id] : sigmoid_f(lg[id]) + bias[id];
+        cand[j] = ((unsigned long long)key_code(key) << 32) | (unsigned long long)(~(unsigned)id);
     }
     int my_id = 0;
     float my_sig = 0.0f;
@@ -153,7 +177,7 @@ __global__ void __launch_bounds__(32) route_kernel(const float* __restrict__ log
             if (cand[j] == best) cand[j] = 0;
         if (lane == k) {
             my_id = (int)(~(unsigned)best);
-            my_sig = sigmoid_f(lg[my_id]);  // the expression of the key: the same bits
+            my_sig = sigmoid_f(lg[my_id]);  // in score space the expression of the key: the same bits
         }
     }
     float sum = 0.0f;
@@ -200,10 +224,12 @@ __global__ void __launch_bounds__(128) act_kernel(const T* __restrict__ in, __nv
 
 // ----------------------------------------------------------------------------------------------------------- combine
 
-// A block per token: 96 threads, 8 latent values each.
+// A block per token: LAT / 8 threads (96 or 192), 8 latent values each.
+template <int LAT>
 __global__ void __launch_bounds__(LAT / 8) combine_norm_kernel(const float* __restrict__ y, const float* __restrict__ wts,
                                                                const float* __restrict__ wn, float eps,
                                                                __nv_bfloat16* __restrict__ out) {
+    static_assert(LAT % 256 == 0, "whole warps of 256 values");
     __shared__ float wsum[LAT / 256];
     const size_t row = blockIdx.x;
     const int at = threadIdx.x * 8, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -235,17 +261,39 @@ __global__ void __launch_bounds__(LAT / 8) combine_norm_kernel(const float* __re
 
 }  // namespace
 
-GB_EXPORT int gb_nmc_router_logits(const void* h, const void* gate, float* logits, int rows, void* stream) {
+GB_EXPORT int gb_nmc_router_logits(int dim, const void* h, const void* gate, float* logits, int rows, void* stream) {
     if (rows <= 0) return 0;
-    router_logits_kernel<<<dim3(NE / 8, (rows + LOGIT_RB - 1) / LOGIT_RB), 256, 0, gb_stream(stream)>>>(
-        (const __nv_bfloat16*)h, (const __nv_bfloat16*)gate, logits, rows);
+    const dim3 grid(NE / 8, (rows + LOGIT_RB - 1) / LOGIT_RB);
+    const __nv_bfloat16 *x = (const __nv_bfloat16*)h, *g = (const __nv_bfloat16*)gate;
+    switch (dim) {
+        case 3072: router_logits_kernel<3072><<<grid, 256, 0, gb_stream(stream)>>>(x, g, logits, rows); break;
+        case 5632: router_logits_kernel<5632><<<grid, 256, 0, gb_stream(stream)>>>(x, g, logits, rows); break;
+        default: return (int)cudaErrorInvalidValue;
+    }
     return GB_CHECK_LAUNCH();
 }
 
-GB_EXPORT int gb_nmc_route(const float* logits, const float* bias, float scale, int* pick, float* wts, int rows,
+GB_EXPORT int gb_nmc_bf16_rows(int dim, const void* x, const void* w, float* y, int rows, int n, void* stream) {
+    if (rows < 0 || n < 1) return (int)cudaErrorInvalidValue;
+    if (rows == 0) return 0;
+    const dim3 grid((n + 7) / 8, (rows + LOGIT_RB - 1) / LOGIT_RB);
+    const __nv_bfloat16 *a = (const __nv_bfloat16*)x, *b = (const __nv_bfloat16*)w;
+    switch (dim) {
+        case 3072: bf16_rows_kernel<3072><<<grid, 256, 0, gb_stream(stream)>>>(a, b, y, rows, n); break;
+        case 5632: bf16_rows_kernel<5632><<<grid, 256, 0, gb_stream(stream)>>>(a, b, y, rows, n); break;
+        default: return (int)cudaErrorInvalidValue;
+    }
+    return GB_CHECK_LAUNCH();
+}
+
+// `logit_bias` != 0: the keys are logit + bias; else sigmoid(logit) + bias.
+GB_EXPORT int gb_nmc_route(int logit_bias, const float* logits, const float* bias, float scale, int* pick, float* wts, int rows,
                            void* stream) {
     if (rows <= 0) return 0;
-    route_kernel<<<rows, 32, 0, gb_stream(stream)>>>(logits, bias, scale, pick, wts);
+    if (logit_bias)
+        route_kernel<true><<<rows, 32, 0, gb_stream(stream)>>>(logits, bias, scale, pick, wts);
+    else
+        route_kernel<false><<<rows, 32, 0, gb_stream(stream)>>>(logits, bias, scale, pick, wts);
     return GB_CHECK_LAUNCH();
 }
 
@@ -264,9 +312,13 @@ GB_EXPORT int gb_nmc_act(const void* in, int in_f32, void* out, int rows, int wi
     return GB_CHECK_LAUNCH();
 }
 
-GB_EXPORT int gb_nmc_combine_norm(const float* y, const float* wts, const float* wn, float eps, void* out, int rows,
+GB_EXPORT int gb_nmc_combine_norm(int latent, const float* y, const float* wts, const float* wn, float eps, void* out, int rows,
                                   void* stream) {
     if (rows <= 0) return 0;
-    combine_norm_kernel<<<rows, LAT / 8, 0, gb_stream(stream)>>>(y, wts, wn, eps, (__nv_bfloat16*)out);
+    switch (latent) {
+        case 768: combine_norm_kernel<768><<<rows, 768 / 8, 0, gb_stream(stream)>>>(y, wts, wn, eps, (__nv_bfloat16*)out); break;
+        case 1536: combine_norm_kernel<1536><<<rows, 1536 / 8, 0, gb_stream(stream)>>>(y, wts, wn, eps, (__nv_bfloat16*)out); break;
+        default: return (int)cudaErrorInvalidValue;
+    }
     return GB_CHECK_LAUNCH();
 }

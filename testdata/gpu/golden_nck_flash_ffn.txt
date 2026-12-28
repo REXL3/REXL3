@@ -1,0 +1,18 @@
+rows 1 residual streams dbb81f268ce5f135 bf16 read 89b555442e39ebc8 fp8 read 3525aee4353ba20e
+rows 1 router logits af657b9ece46100b pick c1498ad2243d5fa5 weights e100f6cb994bb5e0
+rows 1 combine 511f6e10d142dfe1
+rows 1 drafter norm a17cbe73d9ee76bc
+rows 1 activation 22528 fp8 false af749f5b34634b0c
+rows 1 activation 7168 fp8 true 1b05c340bf0992c4
+rows 4 residual streams 9023cebe46c5fcfe bf16 read f5a1795ff5f78e81 fp8 read fed5ee61270ef689
+rows 4 router logits 02e701ee9e10f404 pick 18b31adf3ed99e32 weights e8788ae3b740b64d
+rows 4 combine e63c761d86344b66
+rows 4 drafter norm 5177e7113c7abd9a
+rows 4 activation 22528 fp8 false 1fdf10fcc87b29aa
+rows 4 activation 7168 fp8 true 9e7e695d7762fa90
+rows 33 residual streams f2a214071fc9881a bf16 read 446e04895f23e701 fp8 read 2bcb89972cb36fc7
+rows 33 router logits 44eaf31bc0591c3c pick 371637cf38e80f6b weights acf5433c38284d17
+rows 33 combine 69491852c45752d9
+rows 33 drafter norm 89c6caa9b410d552
+rows 33 activation 22528 fp8 false ec4b6225f906196f
+rows 33 activation 7168 fp8 true 5dc01c074f78f402

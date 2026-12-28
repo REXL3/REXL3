@@ -158,9 +158,64 @@ impl KvTables {
         }
     }
 
+    /// Start `slot`, which must be empty, over a prefix whose pages other holders keep, the slot writing positions `first_write ..` from now
+    /// on: the pages below the one that holds `first_write` by reference, a fresh page in the place of each of the rest. Returns the
+    /// `(from, to)` pages whose rows the caller must copy before anything reads them. For a prefix of `len` tokens whose every layer has
+    /// run all of it, `first_write` is `len`: the full pages are shared and a partial last page is copied. Atomic: on failure nothing
+    /// changes and the slot stays empty.
+    pub fn adopt_prefix(
+        &mut self,
+        slot: usize,
+        pages: &[BlockId],
+        first_write: usize,
+    ) -> Result<Vec<(BlockId, BlockId)>, KvError> {
+        if pages.len() > self.max_blocks {
+            return Err(KvError::ContextTooLong {
+                slot,
+                tokens: pages.len() * BLOCK_TOKENS,
+                max: self.max_blocks * BLOCK_TOKENS,
+            });
+        }
+        let (shared, copied) = pages.split_at(pages.len().min(first_write / BLOCK_TOKENS));
+        // the free pages first: nothing below can fail, and a page shared here is held, so never one of them
+        let Some(fresh) = self.pool.alloc(copied.len()) else {
+            return Err(KvError::OutOfPages { slot, needed: copied.len(), free: self.pool.free_blocks() });
+        };
+        self.handed_out(&fresh);
+        self.adopt_shared(slot, shared);
+        self.tables[slot].extend_from_slice(&fresh);
+        Ok(copied.iter().copied().zip(fresh).collect())
+    }
+
     /// References held on `block` (all slots and entries).
     pub fn refcount(&self, block: BlockId) -> u32 {
         self.pool.refcount(block)
+    }
+
+    /// Checks the books against every holder there is: the slots' tables and `entries`, the page lists taken with
+    /// [`KvTables::retain_prefix`] and not released. Each page must have as many references as it has holders, no holder may name a page
+    /// twice, and the pages nobody holds must be the free ones, so free and referenced pages together are the pool. `Err` names what is
+    /// off (a leak, or a page freed under a holder). For the tests of the families whose prefix cache shares pages.
+    pub fn audit<'a>(&'a self, entries: impl IntoIterator<Item = &'a [BlockId]>) -> Result<(), String> {
+        let mut holders = vec![0u32; self.total_blocks()];
+        for (i, pages) in self.tables.iter().map(Vec::as_slice).chain(entries).enumerate() {
+            let mut seen = std::collections::BTreeSet::new();
+            for &b in pages {
+                let n = holders.get_mut(b as usize).ok_or_else(|| format!("holder {i}: page {b} is not the pool's"))?;
+                if !seen.insert(b) {
+                    return Err(format!("holder {i} names page {b} twice"));
+                }
+                *n += 1;
+            }
+        }
+        if let Some(b) = (0..holders.len()).find(|&b| holders[b] != self.refcount(b as BlockId)) {
+            return Err(format!("page {b} has {} references and {} holders", self.refcount(b as BlockId), holders[b]));
+        }
+        let unheld = holders.iter().filter(|&&n| n == 0).count();
+        if unheld != self.free_blocks() {
+            return Err(format!("{} pages are free and {unheld} have no holder", self.free_blocks()));
+        }
+        Ok(())
     }
 
     /// Give back every page of `slot`.
@@ -233,6 +288,58 @@ mod tests {
         // the sequence ends: everything is back
         t.release(1);
         assert_eq!(t.free_blocks(), 8);
+    }
+
+    /// A prefix is adopted whole or not at all: the pages below the first position the slot writes are shared, each of the rest gets a fresh
+    /// page, and a pool that cannot give them leaves the slot empty and every page as it was.
+    #[test]
+    fn a_prefix_is_adopted_whole_or_not_at_all() {
+        let mut t = KvTables::new(8, 3, 4);
+        t.ensure(0, 700).unwrap();
+        let kept = t.retain_prefix(0, 3);
+        t.release(0);
+        // the positions a prefix of 700 tokens may be written from: past it, inside its last page, on a page boundary, a page behind
+        for (first_write, shared) in [(768, 3), (700, 2), (512, 2), (511, 1), (0, 0)] {
+            let free = t.free_blocks();
+            let copies = t.adopt_prefix(1, &kept, first_write).unwrap();
+            let now = t.blocks_of(1).to_vec();
+            assert_eq!((now.len(), &now[..shared]), (3, &kept[..shared]), "written from {first_write}");
+            assert_eq!(copies, kept[shared..].iter().copied().zip(now[shared..].iter().copied()).collect::<Vec<_>>());
+            assert!(copies.iter().all(|&(from, to)| from != to && t.refcount(to) == 1));
+            assert_eq!(t.free_blocks(), free - copies.len());
+            assert_eq!(t.audit([kept.as_slice()]), Ok(()));
+            t.release(1);
+        }
+        // one page free: two copies are refused with nothing taken and nothing shared, one copy fits
+        t.ensure(2, 4 * 256).unwrap();
+        let free = t.free_blocks();
+        assert_eq!(free, 1);
+        assert_eq!(t.adopt_prefix(1, &kept, 511), Err(KvError::OutOfPages { slot: 1, needed: 2, free }));
+        assert_eq!((t.blocks_of(1).len(), t.free_blocks(), t.refcount(kept[0])), (0, free, 1));
+        assert_eq!(t.audit([kept.as_slice()]), Ok(()));
+        assert_eq!(t.adopt_prefix(1, &kept, 512).unwrap().len(), 1);
+        t.release(1);
+        let long = [kept.as_slice(), t.blocks_of(2)].concat();
+        assert_eq!(t.adopt_prefix(1, &long, 0), Err(KvError::ContextTooLong { slot: 1, tokens: 7 * 256, max: 4 * 256 }));
+        assert_eq!((t.blocks_of(1).len(), t.free_blocks()), (0, free));
+    }
+
+    #[test]
+    fn an_audit_finds_a_leak_and_a_page_freed_under_its_holder() {
+        let mut t = KvTables::new(6, 2, 4);
+        t.ensure(0, 600).unwrap();
+        let kept = t.retain_prefix(0, 2);
+        t.adopt_shared(1, &kept[..1]);
+        assert_eq!(t.audit([kept.as_slice()]), Ok(()));
+        assert!(t.audit([]).unwrap_err().contains("references"), "an entry nobody remembers");
+        assert!(t.audit([kept.as_slice(), &kept[..1]]).unwrap_err().contains("holders"), "an entry whose reference is gone");
+        assert!(t.audit([&[kept[0], kept[0]][..]]).unwrap_err().contains("twice"));
+        assert!(t.audit([&[9][..]]).unwrap_err().contains("not the pool's"));
+        t.release(0);
+        t.release(1);
+        assert_eq!(t.audit([kept.as_slice()]), Ok(()));
+        t.release_pages(&kept);
+        assert_eq!((t.audit([]), t.free_blocks()), (Ok(()), 6));
     }
 
     #[test]

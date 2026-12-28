@@ -1,0 +1,16 @@
+bits 2 2 rows 1 y 0126906f97fb588d upper half's y 08ce551f040dc449
+bits 2 2 rows 4 y 0e584b52148f0b5e upper half's y 31d68180619c3566
+bits 2 2 rows 33 y 37d720fb5e749fcb upper half's y f8b312b18a26fa3e
+bits 2 2 rows 300 y f8bd71ff768a6f03 upper half's y ab8a6b1af8b8a41f
+bits 3 2 rows 1 y 5172e2a5e25036ba upper half's y 4beb557312bf368c
+bits 3 2 rows 4 y d96cca9305919500 upper half's y 910a9fe570ac5c84
+bits 3 2 rows 33 y 114c2efc1dd2702f upper half's y 32a4f1a33c1a6145
+bits 3 2 rows 300 y f255c785b5323122 upper half's y b2a2f597b340243d
+bits 2 3 rows 1 y 26df1863986fa8ca upper half's y b19ae6a631d71f5c
+bits 2 3 rows 4 y 4164a53a59a3cadc upper half's y 227f948d9722bc04
+bits 2 3 rows 33 y 397aabd306824806 upper half's y 376a804138d2035a
+bits 2 3 rows 300 y e25c837aa0561a8a upper half's y 6bb1be4f0921f867
+bits 3 3 rows 1 y b562177bc983ca3b upper half's y 0269a82dd3620f55
+bits 3 3 rows 4 y ecec8a16cdecf5a0 upper half's y 4ced595de68d3db0
+bits 3 3 rows 33 y 7d2181f81d5eabd3 upper half's y 55ebe2a91b040107
+bits 3 3 rows 300 y b633c6d5229dcf95 upper half's y b95cd5dbe929ed66

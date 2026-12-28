@@ -116,6 +116,9 @@ impl ModelFamily for BailingFamily {
         Ok(Some(std::sync::Arc::new(vision_serve::preprocessor(o.max_image_tokens))))
     }
 
+    fn kv_tokens_adjustable(&self) -> bool {
+        true
+    }
     /// The Bailing family proves snapshot/restore (the 63 KDA slot states, the 10 MLA page caches and the MTP
     /// drafter's host state), so `--prefix-cache` may be enabled for it.
     fn prefix_cache(&self) -> bool {

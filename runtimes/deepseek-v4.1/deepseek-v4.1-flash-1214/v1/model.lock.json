@@ -1,0 +1,109 @@
+{
+ "schema": "rexl3.model-lock.v1",
+ "packs": {
+  "target": {
+   "repo": "vcruz305/DSV4.1-Flash-1214-SAGE-REXL3-1.55bpw",
+   "revision": "943a30c66b391db14b70bf01efdeffde23d45a90",
+   "fingerprint": "sha256:4d93b2794cae39f8e04f2a22cfe1ce1785388564ade300d0cf4fe5ee43c7a79d",
+   "license": "see the upstream model card and LICENSE in the pack",
+   "files": {
+    "chat_template.jinja": {
+     "sha256": "fdcec095c496ddd4f7bf5272d906814a2f59c781a9a5075feefa6eae337b9910",
+     "bytes": 17077
+    },
+    "config.json": {
+     "sha256": "01cc765883a9cf8abad04434eb15a14d3cee01301acb0bd777a2a9d1b7011edb",
+     "bytes": 3169
+    },
+    "engram_token_map.u32": {
+     "sha256": "c60a86322ec17b4142bfef3c57a8d81fb428550cdf487f88a4320cb59fe46481",
+     "bytes": 517120
+    },
+    "generation_config.json": {
+     "sha256": "63708eb2508cb94999c79cc8f96b4f23168623d123881bf46bc67cd0f2b97802",
+     "bytes": 190
+    },
+    "model-00001-of-00017.safetensors": {
+     "sha256": "536fb014c448554ce5ce80736e0eb4418fd6cbad440c9ac081eafb90b0ec6eb5",
+     "bytes": 8494759500
+    },
+    "model-00002-of-00017.safetensors": {
+     "sha256": "aef210f7a2b63a3cdc4946652c6767dfc27bcea83d945d8c83e416d4c5be4d51",
+     "bytes": 8500085640
+    },
+    "model-00003-of-00017.safetensors": {
+     "sha256": "36fd9b023fa43b4d368026def6ee8612188c477cc784f31179759c2dcc2dc4ea",
+     "bytes": 8495730572
+    },
+    "model-00004-of-00017.safetensors": {
+     "sha256": "793ad9ac9bb8f687e861dc4704be8157235cfe7e5aa21a9103094991a6c1550f",
+     "bytes": 8498306544
+    },
+    "model-00005-of-00017.safetensors": {
+     "sha256": "d9d47b61693656faf1cf37e3b4fde455deb98e1729ed001bd0d591fc26bd296c",
+     "bytes": 8499835824
+    },
+    "model-00006-of-00017.safetensors": {
+     "sha256": "4f533e90f10af6208889933b933d76bf70cd7cd6a4f8313a7b69d6e5c4c68de8",
+     "bytes": 8500972264
+    },
+    "model-00007-of-00017.safetensors": {
+     "sha256": "b488759f95d1871a4f3406e0f7cc4497735fee082cdbc07c4f1b18f593a72cca",
+     "bytes": 8500520652
+    },
+    "model-00008-of-00017.safetensors": {
+     "sha256": "836690eb5b87b50aa01a116d2fc296a42fb276b6373115b2cd4c0404c17df067",
+     "bytes": 8498910884
+    },
+    "model-00009-of-00017.safetensors": {
+     "sha256": "8a85947c3266bd315a76edb42625c0019c8a172fddc40ce1703fbe3d1c342769",
+     "bytes": 8500582144
+    },
+    "model-00010-of-00017.safetensors": {
+     "sha256": "13aa858ff13c0e02613e1374f5666d4b05fdc257ec9540f5f472f3bcc0b806f5",
+     "bytes": 8496298744
+    },
+    "model-00011-of-00017.safetensors": {
+     "sha256": "ff326940be7144d29f01467c4db479b75f9d010f63f412944fec85459b15496b",
+     "bytes": 8500989376
+    },
+    "model-00012-of-00017.safetensors": {
+     "sha256": "a3156ae8dad443d3ada10dc737910564a52d2f0b0c35f40ba0911b3a704cf1e1",
+     "bytes": 8499273988
+    },
+    "model-00013-of-00017.safetensors": {
+     "sha256": "cf921346880def0d6ae881d150543c8a75837dd9b1427279c2b00c13709a60fe",
+     "bytes": 8494573788
+    },
+    "model-00014-of-00017.safetensors": {
+     "sha256": "853f646a24bda612b5f9b3c04311456b91367d5c9b9f0a04dd151cc10e67fb3e",
+     "bytes": 3419388788
+    },
+    "model-00015-of-00017.safetensors": {
+     "sha256": "be66f379809f55438aca71dc7115e8a2646ea18a74336dd0365a7ffc1d82af9a",
+     "bytes": 3279056136
+    },
+    "model-00016-of-00017.safetensors": {
+     "sha256": "d2f2b00b1913d0c508acee1c04051c648ce9dcf4e0328702fc5f0ed4d14dc7bf",
+     "bytes": 101535150936
+    },
+    "model-00017-of-00017.safetensors": {
+     "sha256": "56f2a0e34e77d02ced3a9a25569283b1836dd0480faeb5c26811d9fdb70e9ead",
+     "bytes": 101537926640
+    },
+    "model.safetensors.index.json": {
+     "sha256": "05ca48bd16aa75c3c1924e83fce62c5216713072e1a85b45b5e59c653842ec0e",
+     "bytes": 14618660
+    },
+    "tokenizer.json": {
+     "sha256": "c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b",
+     "bytes": 6367257
+    },
+    "tokenizer_config.json": {
+     "sha256": "6ac8c8dc065ed118161d02dd532749ae3f52c243deac27872134fae2f50d8547",
+     "bytes": 801
+    }
+   }
+  }
+ }
+}

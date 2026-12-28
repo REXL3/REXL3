@@ -516,6 +516,7 @@ fn probe_mtp_gpu_chain() {
             conf_proj: if last { Some(DevBuf::zeroed((5120 + 256) * 2).unwrap()) } else { None },
             conf_bias: if last { Some(DevBuf::zeroed(4).unwrap()) } else { None },
             lm_head: None,
+            lm_head_bf16: None,
             lm_head_exl3: if last {
                 Some(
                     Exl3Weights::from_dims(
@@ -1182,14 +1183,14 @@ fn probe_moe_prefill_breakdown() {
     }
     let refs: Vec<&[Exl3Weights]> = exps.iter().map(|g| g.as_slice()).collect();
     let descs = build_expert_descs(&refs, h, inter).unwrap().unwrap();
-    let mut sc = MoeScratch::new(512, topk, h, inter, n_exp).unwrap();
-    let hidden_in = DevBuf::zeroed(512 * h * 2).unwrap();
-    let mut shared_f16 = DevBuf::zeroed(512 * h * 2).unwrap();
-    let mut moe_out = DevBuf::zeroed(512 * h * 4).unwrap();
-    let wts = DevBuf::from_slice(&vec![0x3c00u16; 512 * topk]).unwrap();
+    let mut sc = MoeScratch::new(4096, topk, h, inter, n_exp).unwrap();
+    let hidden_in = DevBuf::zeroed(4096 * h * 2).unwrap();
+    let mut shared_f16 = DevBuf::zeroed(4096 * h * 2).unwrap();
+    let mut moe_out = DevBuf::zeroed(4096 * h * 4).unwrap();
+    let wts = DevBuf::from_slice(&vec![0x3c00u16; 4096 * topk]).unwrap();
 
     for (label, skew) in [("uniform", false), ("skewed_real", true)] {
-        for &m in &[128usize, 256, 512] {
+        for &m in &[128usize, 256, 512, 4096] {
             let mut picks_host = Vec::with_capacity(m * topk);
             for r in 0..m {
                 for k in 0..topk {

@@ -1,6 +1,7 @@
 //! The pool-page prefix cache at engine level on the CPU mock in its GLM shape (`MockBackend::with_pool_prefix_cache`): the entries keep the KV
 //! pool's IDLE pages (no pages of their own, `page_blocks == 0`), and the engine's room step (`Engine::pool_room`) evicts them, least recently used
-//! first and never a pinned one, only for the pages a live sequence may still claim beyond what it holds, the pages a hit shares with it credited.
+//! first and never a pinned one, only for the pages a live sequence is about to write beyond what it holds, the pages a hit shares with it
+//! credited.
 //!
 //! The pool here is what the planner gives one slot: the window's pages plus the slot's one page of rounding (`plan_memory_pool_cached`). The
 //! mock panics on a page the pool cannot give, so a room step that keeps too little fails these tests at once, and one that evicts too much
@@ -123,6 +124,9 @@ fn no_leaks(e: &Engine<MockBackend>) {
     assert_eq!(e.backend.pages_in_use(), st.pages_held as usize, "pages in use vs held by the index");
     assert_eq!(e.backend.free_pages() + e.backend.pages_in_use(), POOL_PAGES, "the pool's pages are all accounted for");
     assert_eq!(e.backend.snapshots_in_use(), st.entries as usize);
+    // the budget is what the boot reserved, the snapshot slots: the pages the entries refer to are the KV pool's and none of it
+    let snapshot = st.bytes_budget / st.snapshot_slots;
+    assert_eq!(st.bytes_held, st.entries * snapshot, "{st:?}");
 }
 
 fn end_cut(total: usize) -> usize {
@@ -241,4 +245,173 @@ fn a_long_conversation_resumes_every_turn_from_its_last_entry() {
         }
     }
     assert!(cases >= 5, "{cases} turns");
+}
+
+/// Two conversations taking turns on one slot, each request naming a length limit of `limit` tokens (the rest of the window when `None`, as
+/// a client that sends a huge `max_tokens` gets) and stopping after a few: the tokens each turn after the first took from the cache.
+fn alternating(limit: Option<usize>) -> Vec<(usize, usize)> {
+    let mut e = pooled(8);
+    let mut texts = [toks(21, 700), toks(22, 700)];
+    let mut hits = Vec::new();
+    for turn in 0..4 {
+        for (who, text) in texts.iter_mut().enumerate() {
+            let short = reference(&greedy(text.clone(), 8));
+            let stop = *short.tokens.last().unwrap();
+            let max_new = limit.unwrap_or(WINDOW - text.len());
+            let r = Request { stop: vec![stop], ..greedy(text.clone(), max_new) };
+            let before = e.prefix_stats().tokens_saved;
+            let out = one(&mut e, r.clone());
+            same(&out, &reference(&r)).unwrap();
+            no_leaks(&e);
+            if turn > 0 {
+                hits.push((text.len(), (e.prefix_stats().tokens_saved - before) as usize));
+            }
+            text.extend(&out.tokens);
+            text.extend(toks(100 + 10 * turn as u64 + who as u64, 40));
+        }
+    }
+    hits
+}
+
+/// What a request MAY generate must not cost another conversation its entry: only the pages it does write may.
+#[test]
+fn a_huge_length_limit_does_not_evict_the_other_conversation() {
+    let named = alternating(Some(64));
+    let huge = alternating(None);
+    eprintln!("limit 64: {named:?}\nlimit = window: {huge:?}");
+    assert!(named.iter().all(|&(_, hit)| hit > 0), "{named:?}");
+    assert_eq!(huge, named);
+}
+
+/// Twelve short conversations taking turns with 16 snapshot slots, and pages to spare: a slot each is enough, because the entry a turn has
+/// resumed from is the first to go once that turn has stored its own. Every later turn resumes, with the uncached reply.
+#[test]
+fn many_short_conversations_need_a_snapshot_each_and_not_one_a_turn() {
+    let mut e = pooled_streams(4, 16);
+    let mut chats: Vec<Vec<u32>> = (0..12).map(|i| toks(300 + i, 200)).collect();
+    for turn in 0..4u64 {
+        for (who, text) in chats.iter_mut().enumerate() {
+            let r = greedy(text.clone(), 8);
+            let out = one(&mut e, r.clone());
+            same(&out, &reference(&r)).unwrap_or_else(|m| panic!("turn {turn} of {who}: {m}"));
+            assert!(turn == 0 || out.cached_tokens > 0, "turn {turn} of {who} found nothing: {:?}", e.prefix_stats());
+            text.extend(&out.tokens);
+            text.extend(toks(1000 + 100 * turn + who as u64, 60));
+        }
+    }
+    let st = e.prefix_stats();
+    assert_eq!((st.hits, st.evicted_for_pages), (36, 0), "{st:?}");
+    assert!(st.evicted_for_slots > 0, "the slots ran out, or this shows nothing: {st:?}");
+}
+
+/// `slots` streams over the pool the planner gives them: each slot's window, its page of rounding, and a page for the write-ahead.
+fn pooled_streams(slots: usize, snapshot_slots: usize) -> Engine<MockBackend> {
+    let pages = slots * POOL_PAGES + 1;
+    let b = MockBackend::new(VOCAB, slots, Fault::None).with_glm_shape().with_pool_prefix_cache(
+        snapshot_slots,
+        pages,
+        PrefixFault::None,
+    );
+    let mm = ModelMemory {
+        weights_bytes: 1 << 30,
+        kv_bytes_per_token: 12_000,
+        state_bytes_per_slot: 141 << 20,
+        activation_reserve: 1 << 30,
+    };
+    let a = Admission::new(64 << 30, 6 << 30, mm, slots).unwrap();
+    let a = a.with_max_context(WINDOW as u64).with_kv_tokens((slots * WINDOW) as u64);
+    Engine::new(b, a, engine_config(), no_native_drafter()).with_prefix_cache(policy())
+}
+
+/// Requests admitted together each resume from their own entry: one that has not begun claims nothing, so the first to begin does not evict
+/// for it the entry it is about to use.
+#[test]
+fn requests_admitted_together_each_keep_the_entry_they_resume_from() {
+    let mut e = pooled_streams(4, 16);
+    let mut texts: Vec<Vec<u32>> = (0..4).map(|i| toks(40 + i, 2600)).collect();
+    for t in &mut texts {
+        let out = one(&mut e, greedy(t.clone(), 8));
+        t.extend(out.tokens);
+        t.extend(toks(t.len() as u64, 40));
+    }
+    let before = e.prefix_stats();
+    let ids: Vec<u64> = texts.iter().map(|t| e.submit_deferred(greedy(t.clone(), WINDOW - t.len())).unwrap()).collect();
+    while e.prefix_stats().lookups < before.lookups + 4 {
+        e.step().unwrap();
+    }
+    assert_eq!(e.prefix_stats().hits, before.hits + 4, "{:?}", e.prefix_stats());
+    e.run().unwrap();
+    let outs = e.take_outputs();
+    for (t, id) in texts.iter().zip(ids) {
+        let out = outs.iter().find(|o| o.id == id).unwrap();
+        assert_eq!(
+            out.tokens,
+            reference(&greedy(t.clone(), WINDOW - t.len())).tokens,
+            "to the end of the window, beside three others"
+        );
+    }
+}
+
+/// Streams that come, grow, stop and are cancelled at random, every length limit the whole rest of the window: the mock panics on a page the
+/// pool cannot give, every reply is the uncached one, and at the end every page is free or an entry's.
+fn random_streams(seed: u64, slots: usize, steps: usize) {
+    let mut e = pooled_streams(slots, 4 * slots);
+    let mut rng = toks(900 + seed, 8 * steps).into_iter().map(|t| t as usize);
+    let mut texts: Vec<Vec<u32>> =
+        (0..2 * slots as u64).map(|i| toks(1000 * seed + i, 1500 + (331 * i as usize) % 1700)).collect();
+    let mut live: Vec<(u64, usize, Request)> = Vec::new();
+    for _ in 0..steps {
+        let who = rng.next().unwrap() % texts.len();
+        let room = WINDOW - texts[who].len();
+        if live.len() < slots && live.iter().all(|l| l.1 != who) {
+            // about every fourth request runs long, the others stop early on a token of their own reply
+            let long = rng.next().unwrap() % 4 == 0;
+            let stop = if long { vec![] } else { vec![*reference(&greedy(texts[who].clone(), 20)).tokens.last().unwrap()] };
+            let r = Request { stop, ..greedy(texts[who].clone(), if long { room.min(700) } else { room }) };
+            live.push((e.submit_deferred(r.clone()).unwrap(), who, r));
+        }
+        e.step().unwrap();
+        if rng.next().unwrap() % 40 == 0 && !live.is_empty() {
+            let (id, _, _) = live.swap_remove(rng.next().unwrap() % live.len());
+            e.cancel(id);
+        }
+        for out in e.take_outputs() {
+            let Some(at) = live.iter().position(|l| l.0 == out.id) else { continue };
+            let (_, who, r) = live.swap_remove(at);
+            assert_eq!(out.tokens, reference(&r).tokens, "seed {seed}");
+            texts[who].extend(&out.tokens);
+            texts[who].extend(toks(out.id, 30));
+            if texts[who].len() + 200 > WINDOW {
+                texts[who].truncate(1500);
+            }
+        }
+    }
+    e.run().unwrap();
+    let st = e.prefix_stats();
+    assert_eq!(e.backend.pages_in_use(), st.pages_held as usize, "pages no slot and no entry holds");
+    eprintln!(
+        "{slots} slots, seed {seed}: {} hits of {} lookups, {} entries evicted for pages",
+        st.hits, st.lookups, st.evicted_for_pages
+    );
+    assert!(st.hits > 5 && st.evicted_for_pages > 5, "the run must reach both: {st:?}");
+}
+
+#[test]
+fn random_streams_with_huge_limits_never_run_out_of_pages_at_two_slots() {
+    random_streams(1, 2, 600);
+}
+
+#[test]
+fn random_streams_with_huge_limits_never_run_out_of_pages_at_four_slots() {
+    random_streams(2, 4, 240);
+}
+
+#[test]
+fn random_streams_with_huge_limits_never_run_out_of_pages_at_four_slots_again() {
+    random_streams(3, 4, 240);
+}
+
+#[test]
+fn random_streams_with_huge_limits_never_run_out_of_pages_at_eight_slots() {
+    random_streams(4, 8, 240);
 }

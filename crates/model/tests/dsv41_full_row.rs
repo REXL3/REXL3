@@ -392,7 +392,9 @@ fn the_model_keeps_the_prompt_row_at_the_head_that_wrote_it() {
     assert_eq!(ex.matches("prompt_rows.keep(").count(), 1, "kept once, at the leaf");
     let lm = &model[model.find("Op::LmHead => {").unwrap()..];
     let lm = &lm[..lm.find("if let Some(t0) = t_op").unwrap()];
-    assert!(lm.contains("Head::LastRow => 1") && lm.contains("s.head_out.subview(0,") && lm.contains("s.head_out.ptr()"));
+    // both head formats write through this one view, which starts at row 0
+    assert!(lm.contains("Head::LastRow => 1") && lm.contains("let mut yv = s.head_out.subview(0,"));
+    assert!(lm.contains("dev.head.logits(&xv, &mut yv,") && !lm.contains("head_out.ptr"));
     for f in ["    pub fn propose_mtp_sampled(", "    pub fn propose_mtp("] {
         assert!(!body(model, f).contains("head_out"), "{f} writes no head output");
     }

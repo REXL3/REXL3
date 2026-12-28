@@ -8,10 +8,11 @@ pub mod vision;
 use crate::api::ApiError;
 use crate::chat_data::DataPolicy;
 use crate::chat_format::{render_normalized, ChatFormat, FormatEntry, RenderedChat};
+use crate::reasoning_caps::{ReasoningCapabilities, TemplateVar, ThinkingSwitch};
 use crate::template::{ChatTemplate, TemplateError};
 use crate::tokenizer::Tok;
 use crate::tools::ToolSyntax;
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 use std::path::Path;
 use vision::GlmImageGeometry;
 
@@ -66,6 +67,33 @@ impl ChatFormat for GlmFormat {
         ENTRY.id
     }
 
+    /// The fields a request could always send ([`ReasoningCapabilities::legacy`]), each with what the pack's own template does with it.
+    /// Two templates are served: GLM-5.3's always opens a reasoning block and reads an effort (`low`, `high`, anything else is its
+    /// `max`); RED-SNOW's opens a block only for `enable_thinking: true` and reads no effort. What a template does not read stays
+    /// accepted, so a request renders as it did before the family declared its controls.
+    fn reasoning_capabilities(&self) -> Option<ReasoningCapabilities> {
+        let reads = self.template.variables();
+        let effort = TemplateVar::one_of("reasoning_effort", &["low", "medium", "high", "xhigh"]).choice();
+        let hi = json!([{"role": "user", "content": "hi"}]);
+        Some(ReasoningCapabilities {
+            switch: Some(ThinkingSwitch { var: "enable_thinking".into(), closes_block: reads.contains("enable_thinking") }),
+            template_thinks_by_default: self.render(&hi, &Map::new()).is_ok_and(|r| r.starts_in_reasoning),
+            variables: vec![
+                TemplateVar::boolean("preserve_thinking").inert(),
+                if reads.contains("reasoning_effort") {
+                    effort.default_value("max".into())
+                } else {
+                    effort.inert_with_note("reasoning_effort has no effect for this model: its chat template does not read it")
+                },
+            ],
+            ..ReasoningCapabilities::legacy()
+        })
+    }
+
+    fn chat_template(&self) -> Option<&ChatTemplate> {
+        Some(&self.template)
+    }
+
     fn render(&self, messages: &Value, kwargs: &Map<String, Value>) -> Result<RenderedChat, TemplateError> {
         if messages.as_array().is_some_and(|m| m.is_empty()) {
             // the Qwen template raises for this itself; the GLM template renders a prompt with no turn, and HF refuses before rendering
@@ -78,7 +106,6 @@ impl ChatFormat for GlmFormat {
         Ok(RenderedChat { text, starts_in_reasoning })
     }
 
-    /// Every GLM prompt ends with `<think>` (no newline), and no template switch closes it.
     fn render_bounded(
         &self,
         messages: &Value,
@@ -88,6 +115,7 @@ impl ChatFormat for GlmFormat {
         crate::template::with_render_limit(max_bytes, || self.render(messages, kwargs))
     }
 
+    /// An open block is `<think>` with no newline after it.
     fn starts_in_reasoning(&self, prompt: &str) -> bool {
         prompt.ends_with("<think>")
     }

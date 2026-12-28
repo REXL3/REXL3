@@ -654,9 +654,7 @@ impl ReasoningSupport {
     pub fn for_format(format: &dyn crate::chat_format::ChatFormat, tok: &crate::tokenizer::Tok, unverified: bool) -> Self {
         let template = format.chat_template();
         let messages = json!([{"role": "user", "content": "hi"}]);
-        let probe = |k: &Map<String, Value>| {
-            format.render(&messages, k).map(|r| format.prompt_asks_reasoning(&r)).map_err(|e| e.to_string())
-        };
+        let probe = |k: &Map<String, Value>| format.probe_asks_reasoning(&messages, k).map_err(|e| e.to_string());
         let token_id = |t: &str| tok.token_to_id(t);
         let facts = TemplateFacts {
             reads: template.map(|t| t.variables()),

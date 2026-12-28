@@ -149,6 +149,48 @@ fn big_linear_equals_the_decode_path_on_the_glm_shapes() {
     eprintln!("{total} rows of 10 GLM shapes bit-identical to the decode path");
 }
 
+/// The order the blocks run in (bands of strips) changes no bit: every width, layers of four and of eight warps a block, bands of one strip,
+/// of some, with a narrower last one, and of more strips than the layer has, for a layer stored whole and for one run with a parent's plan.
+#[test]
+fn bands_of_strips_do_not_change_bits() {
+    gpu!();
+    let st = Stream::new().unwrap();
+    for bits in 1..=8usize {
+        for (i, (k, n, parent)) in
+            [(1024usize, 1408usize, 1408usize), (1024, 8448, 8448), (2048, 1408, 16384)].into_iter().enumerate()
+        {
+            let w = synth(k, parent, bits, Codebook::Mul1, i == 0, 900 + (bits * 10 + i) as u64);
+            let cut = w.select_strips_planned(&[(0, n / 128)]).unwrap();
+            let mut r = Rng(950 + (bits * 10 + i) as u64);
+            for rows in [1usize, 65, 700] {
+                let x = DevBuf::from_slice(&input(&mut r, rows, k, Dtype::BF16)).unwrap();
+                let mut ws = DevBuf::zeroed(w.big_workspace_bytes(rows)).unwrap();
+                let mut run = |band: usize| {
+                    let mut y = DevBuf::zeroed(rows * n * 4).unwrap();
+                    y.memset_async(0xCD, &st).unwrap();
+                    if parent == n {
+                        w.forward_big_banded(&x, &mut y, rows, Dtype::BF16, Dtype::F32, band, &mut ws, &st).unwrap();
+                    } else {
+                        cut.forward_big_banded(&x, &mut y, rows, Dtype::BF16, Dtype::F32, band, &mut ws, &st).unwrap();
+                    }
+                    dl(&y, &st)
+                };
+                let want = run(0);
+                for band in [1usize, 4, 8, 1000] {
+                    same(&format!("{k}x{n} of {parent}, {bits}-bit, {rows} rows, bands of {band}"), &run(band), &want, n, 4);
+                }
+                let mut y = DevBuf::zeroed(rows * n * 4).unwrap();
+                if parent == n {
+                    w.forward_big(&x, &mut y, rows, Dtype::BF16, Dtype::F32, &mut ws, &st).unwrap();
+                } else {
+                    cut.forward_big(&x, &mut y, rows, Dtype::BF16, Dtype::F32, &mut ws, &st).unwrap();
+                }
+                same("the default order", &dl(&y, &st), &want, n, 4);
+            }
+        }
+    }
+}
+
 /// Every width and codebook, with a bias, for the three input and output types.
 #[test]
 fn big_linear_equals_the_decode_path_for_every_width_codebook_and_dtype() {

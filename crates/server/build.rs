@@ -8,7 +8,7 @@ use std::process::Command;
 /// can check it. In order, the stamp is:
 ///
 /// 1. `REXL3_COMMIT` from the environment, when set and not blank;
-/// 2. the HEAD of the git checkout whose top level IS this workspace (with `-dirty` when tracked files differ). A git repository that only
+/// 2. the full 40-digit HEAD of the git checkout whose top level IS this workspace (with `-dirty` when tracked files differ). A git repository that only
 ///    encloses the workspace (an export unpacked inside some other checkout) is not this source, and its commit is never taken;
 /// 3. the `.rexl3_commit` file of an export (the workspace root's, then the crate's);
 /// 4. `unknown`, with a build warning.
@@ -72,7 +72,7 @@ pub mod stamp {
                         root.display()
                     ));
                 }
-                match ours.then(|| git_in(root, &["rev-parse", "--short=12", "HEAD"])).flatten() {
+                match ours.then(|| git_in(root, &["rev-parse", "HEAD"])).flatten() {
                     Some(c) => {
                         if let Some(dir) = git_in(root, &["rev-parse", "--absolute-git-dir"]) {
                             for f in ["HEAD", "index", "packed-refs", "refs/heads"] {

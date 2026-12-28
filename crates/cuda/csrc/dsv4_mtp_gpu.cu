@@ -651,22 +651,51 @@ __global__ void __launch_bounds__(256) router_k(const __half* __restrict__ x, co
     }
 }
 
+// 4 warps/CTA (= 32 CTAs for 128 experts on 48 SMs, 2x higher SM utilization) + uint4 vectorized 8-element bf16/f16 dot.
 template <int ROWS>
-__global__ void __launch_bounds__(256) router_rows_k(const __half* __restrict__ x, const u16* __restrict__ gate,
+__global__ void __launch_bounds__(128) router_rows_k(const __half* __restrict__ x, const u16* __restrict__ gate,
                                                      float* __restrict__ logits, int rows, int dim, int experts, float temp) {
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    const int e = blockIdx.x * 8 + warp;
+    const int e = blockIdx.x * 4 + warp;
     if (e >= experts) return;
     const u16* gr = gate + (size_t)e * dim;
     float acc[ROWS];
 #pragma unroll
     for (int r = 0; r < ROWS; ++r) acc[r] = 0.0f;
-    for (int i = lane; i < dim; i += 32) {
-        const float g = bf2f(__ldg(gr + i));
+    if ((dim & 7) == 0) {
+        for (int i = lane * 8; i < dim; i += 256) {
+            const uint4 gw = __ldg(reinterpret_cast<const uint4*>(gr + i));
+            const float g0 = bf2f(gw.x & 0xFFFFu), g1 = bf2f(gw.x >> 16);
+            const float g2 = bf2f(gw.y & 0xFFFFu), g3 = bf2f(gw.y >> 16);
+            const float g4 = bf2f(gw.z & 0xFFFFu), g5 = bf2f(gw.z >> 16);
+            const float g6 = bf2f(gw.w & 0xFFFFu), g7 = bf2f(gw.w >> 16);
 #pragma unroll
-        for (int r = 0; r < ROWS; ++r) {
-            if (r < rows) {
-                acc[r] = fmaf(__half2float(__ldg(x + (size_t)r * dim + i)), g, acc[r]);
+            for (int r = 0; r < ROWS; ++r) {
+                if (r < rows) {
+                    const uint4 xv = __ldg(reinterpret_cast<const uint4*>(x + (size_t)r * dim + i));
+                    const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&xv.x));
+                    const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&xv.y));
+                    const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&xv.z));
+                    const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&xv.w));
+                    acc[r] = fmaf(f0.x, g0, acc[r]);
+                    acc[r] = fmaf(f0.y, g1, acc[r]);
+                    acc[r] = fmaf(f1.x, g2, acc[r]);
+                    acc[r] = fmaf(f1.y, g3, acc[r]);
+                    acc[r] = fmaf(f2.x, g4, acc[r]);
+                    acc[r] = fmaf(f2.y, g5, acc[r]);
+                    acc[r] = fmaf(f3.x, g6, acc[r]);
+                    acc[r] = fmaf(f3.y, g7, acc[r]);
+                }
+            }
+        }
+    } else {
+        for (int i = lane; i < dim; i += 32) {
+            const float g = bf2f(__ldg(gr + i));
+#pragma unroll
+            for (int r = 0; r < ROWS; ++r) {
+                if (r < rows) {
+                    acc[r] = fmaf(__half2float(__ldg(x + (size_t)r * dim + i)), g, acc[r]);
+                }
             }
         }
     }
@@ -1021,16 +1050,17 @@ GB_EXPORT int gb_dsv4_mtp_logits(const void* x, const uint8_t* w, const uint8_t*
 GB_EXPORT int gb_dsv4_mtp_router(const void* x, const u16* gate, float* logits, int rows, int dim, int experts,
                                  float temp, void* stream) {
     if (!x || !gate || !logits || rows <= 0 || dim <= 0 || experts <= 0) return ERR_INVALID;
-    const int yt = (experts + 7) / 8;
+    const int yt4 = (experts + 3) / 4;
+    const int yt8 = (experts + 7) / 8;
     cudaStream_t st = gb_stream(stream);
     if (rows == 1) {
-        router_rows_k<1><<<yt, 256, 0, st>>>((const __half*)x, gate, logits, rows, dim, experts, temp);
+        router_rows_k<1><<<yt4, 128, 0, st>>>((const __half*)x, gate, logits, rows, dim, experts, temp);
     } else if (rows <= 5) {
-        router_rows_k<5><<<yt, 256, 0, st>>>((const __half*)x, gate, logits, rows, dim, experts, temp);
+        router_rows_k<5><<<yt4, 128, 0, st>>>((const __half*)x, gate, logits, rows, dim, experts, temp);
     } else if (rows <= 8) {
-        router_rows_k<8><<<yt, 256, 0, st>>>((const __half*)x, gate, logits, rows, dim, experts, temp);
+        router_rows_k<8><<<yt4, 128, 0, st>>>((const __half*)x, gate, logits, rows, dim, experts, temp);
     } else {
-        router_k<<<dim3(rows, yt), 256, 0, st>>>((const __half*)x, gate, logits, dim, experts, temp);
+        router_k<<<dim3(rows, yt8), 256, 0, st>>>((const __half*)x, gate, logits, dim, experts, temp);
     }
     return GB_CHECK_LAUNCH();
 }
@@ -1242,6 +1272,96 @@ __global__ void tap_mean_bf16_k(const float* __restrict__ streams,
     const float m = 0.25f * ((sr[d] + sr[dim + d]) + (sr[2 * dim + d] + sr[3 * dim + d]));
     const __nv_bfloat16 b = __float2bfloat16_rn(m);
     taps_bf16[(size_t)r * (n_taps * dim) + (size_t)tap_idx * dim + d] = *reinterpret_cast<const u16*>(&b);
+}
+
+__global__ void fp8_col_slice_copy_k(const uint8_t* __restrict__ src_w,
+                                     const uint8_t* __restrict__ src_s,
+                                     uint8_t* __restrict__ dst_w,
+                                     uint8_t* __restrict__ dst_s,
+                                     int n,
+                                     int k_full,
+                                     int k0,
+                                     int k_len) {
+    const size_t total_w = (size_t)n * (size_t)k_len;
+    const size_t i = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (i + 3 < total_w) {
+        const int r = (int)(i / (size_t)k_len);
+        const int c = (int)(i % (size_t)k_len);
+        *reinterpret_cast<uint32_t*>(dst_w + i) =
+            *reinterpret_cast<const uint32_t*>(src_w + (size_t)r * (size_t)k_full + (size_t)(k0 + c));
+    }
+    const int nt = n / 32, kt_full = k_full / 32, kt0 = k0 / 32, kt_len = k_len / 32;
+    const size_t total_s = (size_t)nt * (size_t)kt_len;
+    const size_t si = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (si < total_s) {
+        const int nr = (int)(si / (size_t)kt_len);
+        const int kc = (int)(si % (size_t)kt_len);
+        dst_s[si] = src_s[(size_t)nr * (size_t)kt_full + (size_t)(kt0 + kc)];
+    }
+}
+
+// Per-rank half-vocab top-512 extractor for TP2 sharded DSpark `lm_head_exl3`:
+// 128 threads scan `half_vocab` f16 logits -> 512 packed `(global_id: i32, val: f32)` pairs per row (4,096 B/row = 20 KiB
+// for 5 rows vs 646 KiB full-vocab swap!).
+__global__ void __launch_bounds__(128) mtp_topk_candidates_half_f16_k(const __half* __restrict__ logits_half,
+                                                                      uint2* __restrict__ out_pairs,
+                                                                      int half_vocab,
+                                                                      int vocab_base) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const __half* lr = logits_half + (size_t)row * (size_t)half_vocab;
+    float bv0 = -INFINITY, bv1 = -INFINITY, bv2 = -INFINITY, bv3 = -INFINITY;
+    int bi0 = 0, bi1 = 0, bi2 = 0, bi3 = 0;
+    for (int v = tid; v < half_vocab; v += 128) {
+        const float x = __half2float(__ldg(lr + v));
+        if (x > bv3) {
+            if (x > bv0) {
+                bv3 = bv2; bi3 = bi2;
+                bv2 = bv1; bi2 = bi1;
+                bv1 = bv0; bi1 = bi0;
+                bv0 = x;   bi0 = v;
+            } else if (x > bv1) {
+                bv3 = bv2; bi3 = bi2;
+                bv2 = bv1; bi2 = bi1;
+                bv1 = x;   bi1 = v;
+            } else if (x > bv2) {
+                bv3 = bv2; bi3 = bi2;
+                bv2 = x;   bi2 = v;
+            } else {
+                bv3 = x;   bi3 = v;
+            }
+        }
+    }
+    uint2* dst = out_pairs + (size_t)row * 512 + tid * 4;
+    dst[0] = make_uint2((uint32_t)(vocab_base + bi0), __float_as_uint(bv0));
+    dst[1] = make_uint2((uint32_t)(vocab_base + bi1), __float_as_uint(bv1));
+    dst[2] = make_uint2((uint32_t)(vocab_base + bi2), __float_as_uint(bv2));
+    dst[3] = make_uint2((uint32_t)(vocab_base + bi3), __float_as_uint(bv3));
+}
+
+// Scatter merged `[r0_pairs (512), r1_pairs (512)]` per walk row into `cand_ids [walk_rows, 1024]` and sparse base
+// entries in `logits [walk_rows, vocab]` (5,120 floats written instead of 646,400 -> 126x less write bandwidth!).
+__global__ void __launch_bounds__(256) mtp_scatter_cand_logits_k(const uint2* __restrict__ r0_pairs,
+                                                                 const uint2* __restrict__ r1_pairs,
+                                                                 int* __restrict__ cand_ids,
+                                                                 float* __restrict__ logits,
+                                                                 int vocab) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const uint2* src = (tid < 128) ? (r0_pairs + (size_t)row * 512 + tid * 4)
+                                   : (r1_pairs + (size_t)row * 512 + (tid - 128) * 4);
+    int* cid_row = cand_ids + (size_t)row * 1024 + tid * 4;
+    float* log_row = logits + (size_t)row * (size_t)vocab;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint2 p = src[j];
+        const int id = (int)p.x;
+        const float val = __uint_as_float(p.y);
+        cid_row[j] = id;
+        if ((unsigned)id < (unsigned)vocab) {
+            log_row[id] = val;
+        }
+    }
 }
 
 __global__ void __launch_bounds__(256) mtp_topk_candidates_4_k(const float* __restrict__ logits,
@@ -1766,6 +1886,116 @@ GB_EXPORT int gb_dsv4_mtp_markov_walk_keyed_bf16_params(void* logits, int* ids, 
             conf ? (conf + k) : nullptr,
             p,
             (unsigned long long)k);
+    }
+    return GB_CHECK_LAUNCH();
+}
+
+GB_EXPORT int gb_dsv4_fp8_col_slice_copy(const void* src_w, const void* src_s, void* dst_w, void* dst_s,
+                                         int n, int k_full, int k0, int k_len, void* stream) {
+    if (!src_w || !src_s || !dst_w || !dst_s || n <= 0 || k_full <= 0 || k_len <= 0 || k0 < 0 || k0 + k_len > k_full) {
+        return ERR_INVALID;
+    }
+    if ((n % 32) != 0 || (k_full % 32) != 0 || (k0 % 32) != 0 || (k_len % 32) != 0) return ERR_INVALID;
+    const size_t n4 = ((size_t)n * (size_t)k_len + 3) / 4;
+    const unsigned blocks = (unsigned)((n4 + 255) / 256);
+    fp8_col_slice_copy_k<<<blocks, 256, 0, gb_stream(stream)>>>(
+        static_cast<const uint8_t*>(src_w),
+        static_cast<const uint8_t*>(src_s),
+        static_cast<uint8_t*>(dst_w),
+        static_cast<uint8_t*>(dst_s),
+        n, k_full, k0, k_len);
+    return GB_CHECK_LAUNCH();
+}
+
+GB_EXPORT int gb_dsv4_mtp_topk_candidates_half_f16(const void* logits_half, void* out_pairs,
+                                                   int walk_rows, int half_vocab, int vocab_base, void* stream) {
+    if (!logits_half || !out_pairs || walk_rows <= 0 || half_vocab < 512) return ERR_INVALID;
+    mtp_topk_candidates_half_f16_k<<<(unsigned)walk_rows, 128, 0, gb_stream(stream)>>>(
+        static_cast<const __half*>(logits_half),
+        static_cast<uint2*>(out_pairs),
+        half_vocab,
+        vocab_base);
+    return GB_CHECK_LAUNCH();
+}
+
+GB_EXPORT int gb_dsv4_mtp_scatter_cand_logits(const void* r0_pairs, const void* r1_pairs,
+                                              void* cand_ids_ws, void* logits,
+                                              int walk_rows, int vocab, void* stream) {
+    if (!r0_pairs || !r1_pairs || !cand_ids_ws || !logits || walk_rows <= 0 || vocab < 1024) return ERR_INVALID;
+    mtp_scatter_cand_logits_k<<<(unsigned)walk_rows, 256, 0, gb_stream(stream)>>>(
+        static_cast<const uint2*>(r0_pairs),
+        static_cast<const uint2*>(r1_pairs),
+        static_cast<int*>(cand_ids_ws),
+        static_cast<float*>(logits),
+        vocab);
+    return GB_CHECK_LAUNCH();
+}
+
+GB_EXPORT int gb_dsv4_mtp_markov_walk_precand_bf16(void* logits, int* ids, const void* embed, const void* head,
+                                                   void* cand_ids_ws, void* cand_scores_ws,
+                                                   int walk_rows, int vocab, int rank, void* stream) {
+    if (!logits || !ids || !embed || !head || !cand_ids_ws || !cand_scores_ws) return ERR_INVALID;
+    if (walk_rows <= 0 || vocab < 1024 || rank != 256) return ERR_INVALID;
+    cudaStream_t st = gb_stream(stream);
+    float* log_f = static_cast<float*>(logits);
+    int* cand_ids = static_cast<int*>(cand_ids_ws);
+    float* cand_scores = static_cast<float*>(cand_scores_ws);
+    for (int k = 0; k < walk_rows; ++k) {
+        markov_bias_cand_bf16_4_k<<<32, 256, 0, st>>>(
+            log_f + (size_t)k * vocab, ids + k,
+            static_cast<const u16*>(embed), static_cast<const u16*>(head),
+            cand_ids + (size_t)k * 1024, cand_scores, vocab);
+        argmax_cand_1024_k<<<1, 256, 0, st>>>(cand_scores, cand_ids + (size_t)k * 1024, ids + k + 1);
+    }
+    return GB_CHECK_LAUNCH();
+}
+
+GB_EXPORT int gb_dsv4_mtp_markov_walk_precand_keyed_bf16(void* logits, int* ids, float* conf,
+                                                         const void* embed, const void* head,
+                                                         void* cand_ids_ws, void* cand_scores_ws,
+                                                         int walk_rows, int vocab, int rank,
+                                                         int cand_k, unsigned long long seed,
+                                                         double temperature, double top_p, double min_p,
+                                                         unsigned long long base_pos, void* stream) {
+    if (!logits || !ids || !embed || !head || !cand_ids_ws || !cand_scores_ws) return ERR_INVALID;
+    if (walk_rows <= 0 || vocab < 1024 || rank != 256 || cand_k < 1) return ERR_INVALID;
+    cudaStream_t st = gb_stream(stream);
+    float* log_f = static_cast<float*>(logits);
+    int* cand_ids = static_cast<int*>(cand_ids_ws);
+    float* cand_scores = static_cast<float*>(cand_scores_ws);
+    for (int k = 0; k < walk_rows; ++k) {
+        markov_bias_cand_bf16_4_k<<<32, 256, 0, st>>>(
+            log_f + (size_t)k * vocab, ids + k,
+            static_cast<const u16*>(embed), static_cast<const u16*>(head),
+            cand_ids + (size_t)k * 1024, cand_scores, vocab);
+        keyed_cand_1024_k<<<1, 256, 0, st>>>(
+            cand_scores, cand_ids + (size_t)k * 1024, ids + k + 1,
+            conf ? (conf + k) : nullptr, cand_k, seed, temperature, top_p, min_p,
+            base_pos + (unsigned long long)k);
+    }
+    return GB_CHECK_LAUNCH();
+}
+
+GB_EXPORT int gb_dsv4_mtp_markov_walk_precand_keyed_bf16_params(void* logits, int* ids, float* conf,
+                                                                const void* embed, const void* head,
+                                                                void* cand_ids_ws, void* cand_scores_ws,
+                                                                int walk_rows, int vocab, int rank,
+                                                                const void* params, void* stream) {
+    if (!logits || !ids || !embed || !head || !cand_ids_ws || !cand_scores_ws || !params) return ERR_INVALID;
+    if (walk_rows <= 0 || vocab < 1024 || rank != 256) return ERR_INVALID;
+    const Dsv4MtpRoundParams* p = (const Dsv4MtpRoundParams*)params;
+    cudaStream_t st = gb_stream(stream);
+    float* log_f = static_cast<float*>(logits);
+    int* cand_ids = static_cast<int*>(cand_ids_ws);
+    float* cand_scores = static_cast<float*>(cand_scores_ws);
+    for (int k = 0; k < walk_rows; ++k) {
+        markov_bias_cand_bf16_4_k<<<32, 256, 0, st>>>(
+            log_f + (size_t)k * vocab, ids + k,
+            static_cast<const u16*>(embed), static_cast<const u16*>(head),
+            cand_ids + (size_t)k * 1024, cand_scores, vocab);
+        keyed_cand_1024_params_k<<<1, 256, 0, st>>>(
+            cand_scores, cand_ids + (size_t)k * 1024, ids + k + 1,
+            conf ? (conf + k) : nullptr, p, (unsigned long long)k);
     }
     return GB_CHECK_LAUNCH();
 }

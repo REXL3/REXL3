@@ -19,6 +19,9 @@ attestations" below).
 
 ## Grouped releases
 
+Once `CONTRIBUTING.md` section 11 is in force, a release takes `main` as it stands and does not test again what its
+recorded results still cover. The ceremony below does not change.
+
 A release is cut from an explicitly agreed group of models listed in the release manifest
 (`releases/v<X.Y.Z>/manifest.json`). v0.1.0's current manifest holds the five already-sealed
 models: Qwen3.8-27B, Qwen3.8-Flash-Next, GLM-5.3-Flash, Nemotron-3.5-Super-VL and
@@ -107,7 +110,7 @@ A `release/v<X.Y.Z>` branch is opened by a maintainer only (CONTRIBUTING.md sect
   entries must name trees fully authenticated in this PR's verification run.
 - The corresponding engine snapshot and build identity (`crates/`, `testdata/`, `Cargo.toml`,
   `Cargo.lock`, `SOURCE_BUILD.md`, `SOURCE_IDENTITY.json` and the related source metadata) for the
-  unified `engine-v<X.Y.Z>-<8hex>` dev release.
+  unified `engine-v<X.Y.Z>-<8hex>` dev release, with the `NOTICE` and `THIRD_PARTY_NOTICES.md` of that source.
 - It deletes the consumed `changes/unreleased/*.md` fragments. `runtimes/templates/APPROVED.json`
   and unrelated tool/workflow changes are outside release scope.
 

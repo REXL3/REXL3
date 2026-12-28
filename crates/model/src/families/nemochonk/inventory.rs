@@ -1,7 +1,7 @@
 //! The NemoChonk pack layout (`tensor_inventory_nemochonk`): every tensor a pack of one model holds, declared once from its
 //! `params.json` ([`layout`]), and the closed-world check of a pack directory against it ([`check_dir`]).
 //!
-//! The names are the source checkpoint's (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, consolidated form), with one rewrite: a
+//! The names are the source checkpoint's (`mistralai/NemoChonk-Nano-95B-A7B-Preview` and `mistralai/NemoChonk-Flash-422B-A24B-Preview`, consolidated form), with one rewrite: a
 //! quantized linear `<name>.weight` (`[n, k]`, with its `.qscale_weight` or `.weight_scale` when the source is block-scaled)
 //! becomes the EXL3 linear `<name>` (`k -> n`). What is quantized and what is stored as the source has it is the quantizer's
 //! NemoChonk rule (ARCHITECTURE.md section 12, the pack writer's `rexl3.pack-layout.v1` document):
@@ -19,9 +19,10 @@
 //!
 //! A truncated pack (`config.json` `rexl3_truncated`, [`super::config`]) declares only its blocks; every later sublayer, the
 //! drafter and (when the marker says so) the tower are absent rules, so a pack with more than it says is refused by name. The
-//! vision tower, when a pack has it, is claimed as a whole and not checked: the engine does not build the tower yet.
+//! vision tower, when a pack has it, is claimed as a whole here, so a text-only boot does not depend on it; [`check_vision`] checks
+//! its tensors one by one when the tower is loaded.
 
-use super::config::{FfnKind, MixerKind, NemoChonkConfig, DIM, VOCAB};
+use super::config::{FfnKind, MixerKind, NemoChonkConfig, VOCAB};
 use crate::pack_layout::{Dtype, Entry, PackLayout, Rule};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -30,7 +31,8 @@ use std::path::Path;
 pub const RECIPE: &str = "nemochonk EXL3: routed experts, GDP, sparse attention, shared and dense feed-forwards, latent projections, mtp_linear and head as EXL3; everything else as stored";
 
 /// Inputs per block scale of the source's block-scaled BF16 linears (`params.json` `quantization.block_size_in`; one row per
-/// block, `block_size_out` 1): the indexer's `wq_b.qscale_weight` is `[512, 3072 / 32]`.
+/// block, `block_size_out` 1): the indexer's `wq_b.qscale_weight` is `[outputs, dim / 32]`. A checkpoint without the block has no
+/// such tensor.
 pub const SOURCE_SCALE_BLOCK: usize = 32;
 
 /// The vision tower's and its adapter's tensor prefixes in the source checkpoint.
@@ -38,6 +40,62 @@ pub const VISION_PREFIXES: [&str; 4] = ["vision_encoder.", "patch_merger.", "pre
 
 /// The tensors of a pack directory: name -> (dtype, shape), from every `*.safetensors` file's header.
 pub type Tensors = BTreeMap<String, (String, Vec<usize>)>;
+
+/// The 276 tensors of the vision tower, the patch merger and the adapter to a text model of width `dim`, all BF16: name and shape.
+pub fn vision_tensors(dim: usize) -> Vec<(String, Vec<usize>)> {
+    let (w, inter) = (gb_cuda::pixtral_vision::HIDDEN, gb_cuda::pixtral_vision::INTER);
+    let mut v = vec![
+        ("vision_encoder.patch_conv.weight".to_string(), vec![w, 3, 14, 14]),
+        ("vision_encoder.ln_pre.weight".to_string(), vec![w]),
+    ];
+    for l in 0..super::vision::LAYERS {
+        for (name, shape) in [
+            ("attention.wq", vec![w, w]),
+            ("attention.wk", vec![w, w]),
+            ("attention.wv", vec![w, w]),
+            ("attention.wo", vec![w, w]),
+            ("feed_forward.w1", vec![inter, w]),
+            ("feed_forward.w2", vec![w, inter]),
+            ("feed_forward.w3", vec![inter, w]),
+            ("attention_norm", vec![w]),
+            ("ffn_norm", vec![w]),
+        ] {
+            v.push((format!("vision_encoder.transformer.layers.{l}.{name}.weight"), shape));
+        }
+    }
+    v.extend([
+        ("pre_mm_projector_norm.weight".to_string(), vec![w]),
+        ("patch_merger.merging_layer.weight".to_string(), vec![w, 4 * w]),
+        ("vision_language_adapter.w_in.weight".to_string(), vec![dim, w]),
+        ("vision_language_adapter.w_out.weight".to_string(), vec![dim, dim]),
+    ]);
+    v
+}
+
+/// The tower's tensors of a scanned pack against [`vision_tensors`]: each present, BF16 and of its shape, and nothing else under
+/// [`VISION_PREFIXES`]. A refusal names the first [`FINDINGS_NAMED`] findings.
+pub fn check_vision(ck: &gb_exl3::checkpoint::Checkpoint, dim: usize) -> Result<(), String> {
+    let want: BTreeMap<String, Vec<usize>> = vision_tensors(dim).into_iter().collect();
+    let mut errors = Vec::new();
+    for (name, shape) in &want {
+        match ck.plain.get(name) {
+            None => errors.push(format!("{name} is missing")),
+            Some(e) if e.dtype != "BF16" || e.shape != *shape => {
+                errors.push(format!("{name} is {} {:?}, not BF16 {shape:?}", e.dtype, e.shape))
+            }
+            Some(_) => {}
+        }
+    }
+    let ours = |n: &&String| VISION_PREFIXES.iter().any(|p| n.starts_with(p));
+    let extra = ck.plain.keys().chain(ck.groups.keys()).chain(ck.bad.keys()).filter(ours).filter(|n| !want.contains_key(*n));
+    errors.extend(extra.map(|n| format!("{n} is not a tensor of the tower")));
+    if errors.is_empty() {
+        return Ok(());
+    }
+    let more = errors.len().saturating_sub(FINDINGS_NAMED);
+    errors.truncate(FINDINGS_NAMED);
+    Err(format!("{}{}", errors.join("; "), if more > 0 { format!("; ... and {more} more findings") } else { String::new() }))
+}
 
 struct Decl(Vec<Entry>);
 
@@ -64,19 +122,22 @@ impl Decl {
     }
 
     /// One sparse-attention layer under `l` (`layers.<i>` or `mtp_layers.0`); `proj` is the role of its quantized linears.
-    fn dsa(&mut self, l: &str, d: &super::config::DsaShape, proj: &'static str) {
+    fn dsa(&mut self, l: &str, c: &NemoChonkConfig, d: &super::config::DsaShape, proj: &'static str) {
+        let dim = c.geom.dim;
         let (q, kv) = (d.heads * d.head_dim, d.kv_heads * d.head_dim);
-        self.exl3(proj, format!("{l}.attention.wq"), DIM, q);
-        self.exl3(proj, format!("{l}.attention.wk"), DIM, kv);
-        self.exl3(proj, format!("{l}.attention.wv"), DIM, kv);
-        self.exl3(proj, format!("{l}.attention.wo"), q, DIM);
+        self.exl3(proj, format!("{l}.attention.wq"), dim, q);
+        self.exl3(proj, format!("{l}.attention.wk"), dim, kv);
+        self.exl3(proj, format!("{l}.attention.wv"), dim, kv);
+        self.exl3(proj, format!("{l}.attention.wo"), q, dim);
         let iq = d.index_heads * d.index_dim;
         let i = format!("{l}.attention.indexer");
-        self.bf16("indexer", format!("{i}.wq_b.weight"), &[iq, DIM]);
-        self.stored("indexer", format!("{i}.wq_b.qscale_weight"), "F32", &[iq, DIM / SOURCE_SCALE_BLOCK]);
-        self.bf16("indexer", format!("{i}.wk.weight"), &[d.index_dim, DIM]);
-        self.bf16("indexer", format!("{i}.weights_proj.weight"), &[d.index_heads, DIM]);
-        for (n, w) in [("k_norm", d.index_dim), ("q_input_norm", DIM)] {
+        self.bf16("indexer", format!("{i}.wq_b.weight"), &[iq, dim]);
+        if c.fp8_linears {
+            self.stored("indexer", format!("{i}.wq_b.qscale_weight"), "F32", &[iq, dim / SOURCE_SCALE_BLOCK]);
+        }
+        self.bf16("indexer", format!("{i}.wk.weight"), &[d.index_dim, dim]);
+        self.bf16("indexer", format!("{i}.weights_proj.weight"), &[d.index_heads, dim]);
+        for (n, w) in [("k_norm", d.index_dim), ("q_input_norm", dim)] {
             self.bf16("indexer", format!("{i}.{n}.weight"), &[w]);
             self.bf16("indexer", format!("{i}.{n}.bias"), &[w]);
         }
@@ -85,32 +146,35 @@ impl Decl {
     /// The latent mixture of experts under `l` (the mixer's sublayer, where the source keeps it); `mtp` names the drafter's
     /// quantized linears `mtp` as the writer does.
     fn moe(&mut self, l: &str, c: &NemoChonkConfig, mtp: bool) {
-        let m = &c.moe;
+        let (m, dim) = (&c.moe, c.geom.dim);
         let (expert, latent, shared) = if mtp { ("mtp", "mtp", "mtp") } else { ("expert", "latent_proj", "shared_expert") };
         for e in 0..m.experts {
             self.exl3(expert, format!("{l}.experts.{e}.w1"), m.latent, m.hidden);
             self.exl3(expert, format!("{l}.experts.{e}.w2"), m.hidden, m.latent);
         }
-        self.bf16("router", format!("{l}.gate.weight"), &[m.experts, DIM]);
+        self.bf16("router", format!("{l}.gate.weight"), &[m.experts, dim]);
         self.stored("router", format!("{l}.router_biases"), "F32", &[m.experts]);
-        self.exl3(latent, format!("{l}.routed_expert_down_proj"), DIM, m.latent);
-        self.exl3(latent, format!("{l}.routed_expert_up_proj"), m.latent, DIM);
+        self.exl3(latent, format!("{l}.routed_expert_down_proj"), dim, m.latent);
+        self.exl3(latent, format!("{l}.routed_expert_up_proj"), m.latent, dim);
         self.bf16("norm", format!("{l}.routed_expert_norm.weight"), &[m.latent]);
-        self.exl3(shared, format!("{l}.shared_experts.w1"), DIM, m.hidden);
-        self.exl3(shared, format!("{l}.shared_experts.w2"), m.hidden, DIM);
-        self.bf16("norm", format!("{l}.shortcut_moe_pre_norm.weight"), &[DIM]);
-        self.bf16("norm", format!("{l}.ffn_norm.weight"), &[DIM]);
+        self.exl3(shared, format!("{l}.shared_experts.w1"), dim, m.hidden);
+        self.exl3(shared, format!("{l}.shared_experts.w2"), m.hidden, dim);
+        // the drafter's block has the routed experts' own read only in a model with that shortcut
+        if !mtp || c.mtp.is_some_and(|m| m.shortcut) {
+            self.bf16("norm", format!("{l}.shortcut_moe_pre_norm.weight"), &[dim]);
+        }
+        self.bf16("norm", format!("{l}.ffn_norm.weight"), &[dim]);
     }
 }
 
 /// The pack layout of the model `cfg` describes (a truncated trunk declares only its own blocks).
 pub fn layout(cfg: &NemoChonkConfig) -> PackLayout {
     let mut d = Decl(Vec::new());
-    let g = &cfg.gdp;
+    let (g, dim) = (&cfg.gdp, cfg.geom.dim);
     for b in &cfg.blocks {
         let l = format!("layers.{}", b.mixer_sublayer);
         d.connection(&format!("{l}.attention_connection"));
-        d.bf16("norm", format!("{l}.attention_norm.weight"), &[DIM]);
+        d.bf16("norm", format!("{l}.attention_norm.weight"), &[dim]);
         match b.mixer {
             MixerKind::Gdp => {
                 let (q, k, v, o) = (
@@ -120,11 +184,11 @@ pub fn layout(cfg: &NemoChonkConfig) -> PackLayout {
                     g.heads * g.value_dim,
                 );
                 for (n, out) in [("wq", q), ("wk", k), ("wv", v), ("wo_gate", o)] {
-                    d.exl3("gdp_proj", format!("{l}.attention.{n}"), DIM, out);
+                    d.exl3("gdp_proj", format!("{l}.attention.{n}"), dim, out);
                 }
-                d.exl3("gdp_proj", format!("{l}.attention.wo"), o, DIM);
-                d.bf16("gdp_small", format!("{l}.attention.w_decay.weight"), &[g.heads, DIM]);
-                d.bf16("gdp_small", format!("{l}.attention.w_beta.weight"), &[g.heads * g.updates, DIM]);
+                d.exl3("gdp_proj", format!("{l}.attention.wo"), o, dim);
+                d.bf16("gdp_small", format!("{l}.attention.w_decay.weight"), &[g.heads, dim]);
+                d.bf16("gdp_small", format!("{l}.attention.w_beta.weight"), &[g.heads * g.updates, dim]);
                 for (n, ch) in [("q", q), ("k", k), ("v", v)] {
                     d.bf16("gdp_small", format!("{l}.attention.{n}_conv1d.weight"), &[ch, g.conv_taps]);
                 }
@@ -132,16 +196,16 @@ pub fn layout(cfg: &NemoChonkConfig) -> PackLayout {
                 d.bf16("gdp_small", format!("{l}.attention.decay.A_log"), &[g.heads]);
                 d.bf16("gdp_small", format!("{l}.attention.decay.dt_bias"), &[g.heads]);
             }
-            MixerKind::Dsa => d.dsa(&l, &cfg.dsa, "dsa_proj"),
+            MixerKind::Dsa => d.dsa(&l, cfg, &cfg.dsa, "dsa_proj"),
         }
         match b.ffn {
             None => {}
             Some((FfnKind::Dense, f)) => {
                 let f = format!("layers.{f}");
-                d.exl3("mlp", format!("{f}.ffn.ffn.w1"), DIM, cfg.dense_hidden);
-                d.exl3("mlp", format!("{f}.ffn.ffn.w2"), cfg.dense_hidden, DIM);
+                d.exl3("mlp", format!("{f}.ffn.ffn.w1"), dim, cfg.dense_hidden);
+                d.exl3("mlp", format!("{f}.ffn.ffn.w2"), cfg.dense_hidden, dim);
                 d.connection(&format!("{f}.ffn_connection"));
-                d.bf16("norm", format!("{f}.ffn_norm.weight"), &[DIM]);
+                d.bf16("norm", format!("{f}.ffn_norm.weight"), &[dim]);
             }
             Some((FfnKind::LatentMoe, _)) => {
                 d.moe(&l, cfg, false);
@@ -157,20 +221,20 @@ pub fn layout(cfg: &NemoChonkConfig) -> PackLayout {
     }
     match &cfg.mtp {
         Some(m) => {
-            d.dsa("mtp_layers.0", &m.dsa, "mtp");
+            d.dsa("mtp_layers.0", cfg, &m.dsa, "mtp");
             d.moe("mtp_layers.0", cfg, true);
-            d.bf16("norm", "mtp_layers.0.attention_norm.weight".into(), &[DIM]);
-            d.exl3("mtp", "mtp_linear".into(), 2 * DIM, DIM);
+            d.bf16("norm", "mtp_layers.0.attention_norm.weight".into(), &[dim]);
+            d.exl3("mtp", "mtp_linear".into(), 2 * dim, dim);
             for n in ["mtp_norm", "mtp_norm_e", "mtp_norm_h"] {
-                d.bf16("norm", format!("{n}.weight"), &[DIM]);
+                d.bf16("norm", format!("{n}.weight"), &[dim]);
             }
         }
         None => d.absent("mtp_".into(), "the pack has no MTP block (`rexl3_truncated` says `mtp: false`)"),
     }
-    d.bf16("final_norm", "norm.weight".into(), &[DIM]);
+    d.bf16("final_norm", "norm.weight".into(), &[dim]);
     d.bf16("final_norm", "wide_residual_readout.read_logit".into(), &[super::config::STREAMS]);
-    d.bf16("embedding", "tok_embeddings.weight".into(), &[VOCAB, DIM]);
-    d.exl3("head", "output".into(), DIM, VOCAB);
+    d.bf16("embedding", "tok_embeddings.weight".into(), &[VOCAB, dim]);
+    d.exl3("head", "output".into(), dim, VOCAB);
     match &cfg.vision {
         Some(_) => {
             for p in VISION_PREFIXES {
@@ -244,7 +308,7 @@ pub fn check_dir(dir: &Path, cfg: &NemoChonkConfig) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::config::tests::real;
+    use super::super::config::tests::{flash, real};
     use super::super::config::Truncation;
     use super::*;
     use sha2::{Digest, Sha256};
@@ -286,6 +350,37 @@ mod tests {
     }
 
     #[test]
+    fn the_tower_is_checked_tensor_by_tensor() {
+        use gb_exl3::checkpoint::{Checkpoint, Entry};
+        let entry = |shape: Vec<usize>| Entry { file: String::new(), dtype: "BF16".into(), shape, offsets: (0, 0) };
+        let good = |dim: usize| {
+            let mut ck = Checkpoint::default();
+            for (name, shape) in vision_tensors(dim) {
+                ck.plain.insert(name, entry(shape));
+            }
+            ck
+        };
+        for dim in [3072, 5632] {
+            let ck = good(dim);
+            assert_eq!(ck.plain.len(), 276);
+            check_vision(&ck, dim).unwrap();
+        }
+        // Nano's adapter in a pack of Flash's width, a missing tensor, another dtype, one tensor too many
+        let e = check_vision(&good(3072), 5632).unwrap_err();
+        assert!(e.contains("vision_language_adapter.w_in.weight") && e.contains("vision_language_adapter.w_out.weight"), "{e}");
+        let mut ck = good(3072);
+        ck.plain.remove("vision_encoder.transformer.layers.29.ffn_norm.weight");
+        ck.plain.get_mut("patch_merger.merging_layer.weight").unwrap().dtype = "F16".into();
+        ck.plain.insert("vision_encoder.ln_post.weight".into(), entry(vec![2048]));
+        let e = check_vision(&ck, 3072).unwrap_err();
+        for name in
+            ["layers.29.ffn_norm.weight is missing", "merging_layer.weight is F16", "ln_post.weight is not a tensor of the tower"]
+        {
+            assert!(e.contains(name), "{name}: {e}");
+        }
+    }
+
+    #[test]
     fn a_truncated_pack_refuses_what_it_says_it_left_out() {
         let l = layout(&trunc7());
         let good = l.tensors_at(4);
@@ -309,10 +404,43 @@ mod tests {
         assert!(e.contains("layers.5.router_biases") && e.contains("layers.5.gate.weight"), "{e}");
     }
 
+    #[test]
+    fn flash_s_layouts_are_the_pack_writers() {
+        // the pack writer's `rexl3.pack-layout.v1` documents of the checkpoint (39,544 tensors, 274 of them the vision tower's,
+        // which this layout claims by prefix) and of its nine-sublayer bring-up cut, hashed as above
+        let whole = layout(&flash());
+        let mut doc = tensors_sha(&whole);
+        assert_eq!(doc, (39268, "f16f4bef28449772cfcc2509fde5b952ef634c1244b3263b8c683538806cc3de".into()));
+        doc = tensors_sha(&layout(&flash().cut(&Truncation { sublayers: 9, mtp: false, vision: false }).unwrap()));
+        assert_eq!(doc, (2173, "4d9defdc86ea10b43bf061d1c50ff549d0e74f39bb2077da063c8d803ea27ab0".into()));
+        // routed experts 36 x 512 x 2, GDP 40 x 5, attention 12 x 4, dense 4 x 2, shared and latent 36 x 2 each, the head, and the
+        // drafter's
+        assert_eq!(whole.counts().0, 36 * 1024 + 200 + 48 + 8 + 72 + 72 + 1 + (1024 + 4 + 2 + 2 + 1));
+        // what only a checkpoint with FP8 linears, or with the drafter's shortcut, has
+        let t = whole.tensors_at(2);
+        assert!(!t.keys().any(|n| n.ends_with("qscale_weight")));
+        assert!(!t.contains_key("mtp_layers.0.shortcut_moe_pre_norm.weight"));
+        assert!(t.contains_key("layers.5.shortcut_moe_pre_norm.weight"));
+    }
+
+    /// A written pack of any cut, when `NEMOCHONK_PACK` names its directory (headers only).
+    #[test]
+    fn a_written_pack_passes_when_present() {
+        let Some(dir) = std::env::var_os("NEMOCHONK_PACK") else {
+            eprintln!("NEMOCHONK_PACK is not set: not run");
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        let cfg = NemoChonkConfig::from_dir(&dir).unwrap();
+        check_dir(&dir, &cfg).unwrap();
+        eprintln!("{}: {} sublayers of dim {}", dir.display(), cfg.sublayers(), cfg.geom.dim);
+    }
+
     /// The seven-sublayer bring-up pack the quantizer wrote, when `NEMOCHONK_TRUNC7_PACK` names its directory (headers only).
     #[test]
     fn the_written_bring_up_pack_passes_when_present() {
         let Some(dir) = std::env::var_os("NEMOCHONK_TRUNC7_PACK") else {
+            eprintln!("NEMOCHONK_TRUNC7_PACK is not set: not run");
             return;
         };
         let dir = std::path::PathBuf::from(dir);

@@ -471,6 +471,7 @@ fn bytes_of<T: Copy>(v: &[T]) -> &[u8] {
 }
 
 /// Regenerate: REXL3_GOLDEN_WRITE=1 cargo test --release -p gb-cuda --test nck_attn golden_nck_attn_hashes -- --ignored
+/// The gate: REXL3_GOLDEN_OUT=<file> with the same command writes the hashes to <file> instead of comparing them.
 #[test]
 #[ignore]
 fn golden_nck_attn_hashes() {
@@ -491,6 +492,12 @@ fn golden_nck_attn_hashes() {
             fnv64(&kv.pages.to_vec::<u8>().unwrap()),
             fnv64(bytes_of(&out))
         );
+    }
+    // the GPU gate (`scripts/gpu_gate.sh`) runs this with REXL3_GOLDEN_OUT and diffs the file it names against the committed one;
+    // run by hand, the test compares itself
+    if let Ok(out) = std::env::var("REXL3_GOLDEN_OUT") {
+        std::fs::write(&out, &text).unwrap_or_else(|e| panic!("{out}: {e}"));
+        return;
     }
     let (path, want) = common::golden::check_file("golden_nck_attn.txt", &text);
     assert_eq!(text, want, "golden {}", path.display());

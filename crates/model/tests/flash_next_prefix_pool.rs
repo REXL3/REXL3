@@ -6,7 +6,7 @@
 //!   minimum two. The bytes are this profile's bf16 pool, not a 24 GB card's: the 262,144-token window does not fit a 24 GB card in bf16,
 //!   and the smaller KV format is a separate change.
 //! * `generous_spare_buys_snapshot_slots_to_the_wanted_count_at_eight_and_sixteen_slots`: the same pool with 80 GiB more spare. The purchase
-//!   reaches the window rule's wanted count (32 snapshot slots at eight slots, 64 at sixteen), the pool and its reach do not change, and the
+//!   reaches the wanted count of the pool (`WindowRule::pool_wanted_slots`: at least 32 snapshot slots at eight slots, 64 at sixteen), the pool and its reach do not change, and the
 //!   purchase is exactly what it takes from the spare.
 //! * `concurrent_streams_share_and_evict_the_pool_without_running_it_dry`: conversations that share prefixes, on the pool the planner sizes for
 //!   their slot count, give the tokens of uncached runs, with no page the pool cannot give, no capture dropped for want of room, and every
@@ -129,10 +129,11 @@ fn generous_spare_buys_snapshot_slots_to_the_wanted_count_at_eight_and_sixteen_s
         let (p, snap) = profile(dir, WINDOW);
         for slots in [8usize, 16] {
             let tag = format!("{dir} at {slots} slots");
-            let wanted = WindowRule { window_tokens: WINDOW as u64, live_slots: slots }.wanted_slots();
-            assert_eq!(wanted, (4 * slots as u64).max(8), "{tag}: the window rule's wanted count");
             // the tight pool, with the spare a generous box has left after it
             let pool_pages = WINDOW / PAGE + slots + pool_write_ahead_pages(slots);
+            let rule = WindowRule { window_tokens: WINDOW as u64, live_slots: slots };
+            let wanted = rule.pool_wanted_slots((pool_pages * PAGE) as u64, pool_pages as u64 * p.kv_page_bytes(), snap);
+            assert!(wanted >= 4 * slots as u64, "{tag}: never under the window rule's own count");
             let free = free_for(&p, snap, slots, pool_pages) - SPARE + GENEROUS;
             let plan =
                 plan_for_slots(&p, free, FLOOR, slots, WINDOW as u64, CacheRequest::Off, snap, WINDOW as u64, true).unwrap();

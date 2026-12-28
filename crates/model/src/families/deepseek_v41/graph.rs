@@ -85,7 +85,7 @@
 //! First sighting of a key runs eagerly (warming the kernels' lazy setup), the second captures, every later one
 //! replays. A capture that fails for any non-sticky reason is logged with its reason, marks the key eager for the rest
 //! of the process, and the segment is re-run eagerly; only a sticky device error is returned as a launch error. The
-//! cache is bounded ([`GRAPH_LIMIT`], 512) and evicts its least-recently-replayed graph — after a stream drain, so no
+//! cache is bounded ([`default_limit`]) and evicts its least-recently-replayed graph — after a stream drain, so no
 //! `cudaGraphExecDestroy` can race a queued launch — rather than silently starving the widths an adaptive MTP schedule
 //! visits.
 
@@ -93,22 +93,36 @@ use super::config::DeepseekV41Config;
 use gb_cuda::graph::Graph;
 use std::collections::HashMap;
 
-/// The switch: `0` / `off` / `false` / `no` is off, unset is **off** (this family's graphs are opt-in, unlike the Qwen
-/// window cache's).
+/// The switch: `1` / `true` / `yes` / `on` or unset is **on**, anything else is off.
 pub const ENV: &str = "REXL3_DSV41_GRAPH";
-/// Capture a graph with the tensor-parallel collectives inside it (`REXL3_DSV41_GRAPH=1` alone refuses TP).
+/// Lets a cache built with a group already attached capture the collectives. The served model builds its cache before the group is
+/// attached, so a two-node group has its graphs on without this switch.
 pub const ENV_TP: &str = "REXL3_DSV41_GRAPH_TP";
 
-/// Instantiated graphs kept at once. A decode step is three segments; keys are `(seg, rows, head, phase, slot, bits,
-/// wb)`.
-///
-/// The adaptive MTP verifier walks `rows = 1..=8` ([`GRAPH_MAX_ROWS`]), and every step shape is three segment graphs: a
-/// serial decode plus eight verify widths is 27 keys before the compressor phase, the sequence slot and the indexer
-/// bucket multiply them. 256 left an adaptive schedule that visits all eight widths inside one phase with no headroom
-/// and no way out (a full cache refused to capture and re-warmed eagerly for the rest of the process), which is the
-/// eager MTP tax the graphs exist to remove. 512 holds every width at every phase for a realistic slot count; the LRU
-/// eviction below is the backstop.
+/// The most instantiated graphs ever kept at once, whatever the slot count ([`default_limit`]) or the switch says.
 pub const GRAPH_LIMIT: usize = 512;
+
+/// Segments of a decode step: the runs between the Engram ops.
+const STEP_SEGMENTS: usize = 3;
+
+/// The graphs kept at once: one length bucket's whole set, every segment at every width ([`GRAPH_MAX_ROWS`]) and compressor phase, for
+/// each sequence slot. One sequence on this model is 48.
+///
+/// A sequence that outgrows its bucket needs a new set. A larger cache keeps the old ones for a sequence that comes back to that length,
+/// but recording them again costs about a millisecond each, while keeping them holds host and driver memory: a varied session with 192
+/// allowed ran a tight box down to 0.76 GiB free. 48 and 96 record the same graphs, over a 7,000-token reply too, at the same speed.
+fn default_limit(lcm: usize, slots: usize) -> usize {
+    (STEP_SEGMENTS * GRAPH_MAX_ROWS * lcm * slots.max(1)).min(GRAPH_LIMIT)
+}
+
+/// `REXL3_DSV41_GRAPH_LIMIT`: the graphs kept at once, `1..=512`, in place of [`default_limit`]. It changes which steps replay, never
+/// their results.
+pub const ENV_LIMIT: &str = "REXL3_DSV41_GRAPH_LIMIT";
+
+/// The limit `v` asks for: a whole number in `1..=GRAPH_LIMIT`, else `default`.
+fn limit_from(v: Option<&str>, default: usize) -> usize {
+    v.and_then(|v| v.trim().parse().ok()).filter(|n| (1..=GRAPH_LIMIT).contains(n)).unwrap_or(default)
+}
 
 /// The widest `rows` a decode step may take and still be captured: 1 is serial decode, `2..=8` is MTP verify (the
 /// drafter's `block_size` — and so the trunk verify width — is at most eight rows).
@@ -122,8 +136,8 @@ fn env_on(name: &str) -> bool {
     matches!(std::env::var(name).as_deref(), Ok("1" | "true" | "yes" | "on"))
 }
 
-/// `REXL3_DSV41_GRAPH`: on / off when set (`None` when unset). Unset means **on** for a single rank; a
-/// tensor-parallel group has to opt in (`REXL3_DSV41_GRAPH_TP=1`) because its captures must stay in lockstep across ranks.
+/// `REXL3_DSV41_GRAPH`: on / off when set (`None` when unset). Unset means **on**, in a tensor-parallel group
+/// too (see [`ENV_TP`]).
 fn env_requested() -> Option<bool> {
     std::env::var(ENV).ok().map(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"))
 }
@@ -228,6 +242,8 @@ pub struct TrunkGraphs {
     max_ratio: usize,
     topk: usize,
     slots: HashMap<Key, Slot>,
+    /// Instantiated graphs kept at once ([`ENV_LIMIT`]).
+    limit: usize,
     /// Monotone step counter the LRU timestamps are taken from (one bump a decode step).
     lru_tick: u64,
     /// The drafter's round-graph shapes seen so far, for the `/metrics` draft counters ([`Self::note_draft_shape`]).
@@ -268,12 +284,12 @@ impl Params {
 }
 
 impl TrunkGraphs {
-    pub fn new(cfg: &DeepseekV41Config, layers: usize, tp_active: bool, tp_capturable: bool) -> Self {
-        Self::with_params(Params::of(cfg, layers), tp_active, tp_capturable)
+    pub fn new(cfg: &DeepseekV41Config, layers: usize, slots: usize, tp_active: bool, tp_capturable: bool) -> Self {
+        Self::with_params(Params::of(cfg, layers), slots, tp_active, tp_capturable)
     }
 
     /// [`Self::new`] over an explicit [`Params`].
-    pub fn with_params(p: Params, tp_active: bool, tp_capturable: bool) -> Self {
+    pub fn with_params(p: Params, slots: usize, tp_active: bool, tp_capturable: bool) -> Self {
         let env = env_requested();
         let tp_ok = env_on(ENV_TP);
         let mut lcm = 1usize;
@@ -306,6 +322,7 @@ impl TrunkGraphs {
             max_ratio,
             topk: p.topk.max(1),
             slots: HashMap::new(),
+            limit: limit_from(std::env::var(ENV_LIMIT).ok().as_deref(), default_limit(lcm, slots)),
             stats: Stats::default(),
             lru_tick: 0,
             draft_seen: HashMap::new(),
@@ -340,7 +357,7 @@ impl TrunkGraphs {
             self.lcm,
             self.max_ratio,
             self.topk,
-            GRAPH_LIMIT
+            self.limit
         )
     }
 
@@ -396,13 +413,13 @@ impl TrunkGraphs {
 
     /// Room for one more instantiated graph.
     pub fn has_room(&self) -> bool {
-        self.ready_len() < GRAPH_LIMIT
+        self.ready_len() < self.limit
     }
 
     /// Make room by dropping the least-recently-replayed graph, or report that there is none to drop.
     ///
     /// A `cudaGraphExecDestroy` of a graph that a queued launch may still be executing is not a thing to gamble on, so
-    /// this drains `st` first: the eviction happens at most once per [`GRAPH_LIMIT`] distinct keys, so one stream drain
+    /// this drains `st` first: an eviction only ever makes way for a capture, so one stream drain
     /// there is cheaper than a stale-graph fault. The evicted key reverts to `Seen`, so its shape re-warms and captures
     /// again instead of starving for the rest of the process.
     pub fn evict_lru(&mut self, st: &gb_cuda::rt::Stream) -> bool {
@@ -570,11 +587,8 @@ pub fn ineligible(graphs: &TrunkGraphs, step: &Step) -> Option<&'static str> {
     if step.rows == 0 || step.rows > GRAPH_MAX_ROWS {
         return Some("rows outside 1..=8");
     }
-    if !graphs.saturated(step.pos, step.rows) {
-        return Some("compressed plane not saturated");
-    }
-    if !graphs.window_full(step.pos) {
-        return Some("window ring not full");
+    if step.pos < 2 {
+        return Some("pos < 2");
     }
     if gb_cuda::dsv4_attn::step_baked() {
         return Some("a launch site baked a position-derived value (see dsv4_attn::note_baked_pos_value)");
@@ -583,8 +597,19 @@ pub fn ineligible(graphs: &TrunkGraphs, step: &Step) -> Option<&'static str> {
 }
 
 /// The key of `seg` for `step`. `wb` is the step's compressed-length bucket (`gb_cuda::dsv4_attn::step_wb`), the same
-/// value every layer of the segment sizes its indexer grid for.
+/// value every layer of the segment sizes its indexer grid for. Below saturation, two sentinel `wb` buckets separate the
+/// fill-all (`pos + rows <= topk`, `wb = 254`) and half-fill/half-index (`topk < pos + rows <= max_ratio * topk`,
+/// `wb = 253`) regimes cleanly so short-context prompts (`pos = 2..1023`) capture and replay CUDA graphs identically.
 pub fn key_for(graphs: &TrunkGraphs, seg: u8, step: &Step, wb: u8) -> Key {
+    let eff_wb = if !graphs.saturated(step.pos, step.rows) {
+        if step.pos + step.rows.max(1) <= graphs.topk {
+            254
+        } else {
+            253
+        }
+    } else {
+        wb
+    };
     Key {
         seg,
         rows: step.rows as u16,
@@ -592,7 +617,7 @@ pub fn key_for(graphs: &TrunkGraphs, seg: u8, step: &Step, wb: u8) -> Key {
         phase: graphs.phase(step.pos),
         slot: (step.slot % 32) as u16,
         bits: step.bits,
-        wb,
+        wb: eff_wb,
     }
 }
 
@@ -769,7 +794,20 @@ mod tests {
     }
 
     fn graphs() -> TrunkGraphs {
-        TrunkGraphs::with_params(params(), false, true)
+        TrunkGraphs::with_params(params(), 1, false, true)
+    }
+
+    #[test]
+    fn the_graph_limit_is_one_length_buckets_set_a_slot() {
+        assert_eq!(default_limit(2, 1), 48, "three segments, eight widths, two phases");
+        assert_eq!(default_limit(2, 4), 192);
+        assert_eq!((default_limit(2, 0), default_limit(64, 32)), (48, GRAPH_LIMIT));
+        for (v, want) in [(None, 48), (Some("96"), 96), (Some(" 1 "), 1), (Some("512"), 512)] {
+            assert_eq!(limit_from(v, 48), want, "{v:?}");
+        }
+        for v in ["0", "513", "-1", "many", ""] {
+            assert_eq!(limit_from(Some(v), 48), 48, "{v:?} is refused");
+        }
     }
 
     #[test]
@@ -813,7 +851,7 @@ mod tests {
         // ratios whose lcm is 72: 8 and 9 (nothing in the pack today, but the refusal is what keeps a truncated phase
         // from keying one graph to two different compressor launch lists)
         let wide = Params { ratios: vec![8, 9], win: 128, topk: 512 };
-        let g = TrunkGraphs::with_params(wide, false, true);
+        let g = TrunkGraphs::with_params(wide, 1, false, true);
         if env_requested() != Some(false) {
             assert!(!g.on, "lcm 72 > 64 refuses the graphs");
             assert_eq!(g.off, Off::Phase, "refused by name, not truncated");
@@ -914,7 +952,7 @@ mod tests {
         assert!(g.on, "unset REXL3_DSV41_GRAPH now means on for a single rank");
         assert_eq!(g.off, Off::Unset);
         // a TP group still has to opt in
-        let tp = TrunkGraphs::with_params(params(), true, true);
+        let tp = TrunkGraphs::with_params(params(), 1, true, true);
         assert!(!tp.on);
         assert_eq!(tp.off, Off::Tp);
         // and an explicit off reports no graphs at all

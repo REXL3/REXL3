@@ -17,6 +17,7 @@ use super::memory;
 use super::model::WINDOW_ROWS;
 use super::spec::SpecRig;
 use crate::error::ModelError;
+use crate::plan::{prefix_reach_tokens, prefix_reach_warning, CacheRequest};
 use crate::serve::{gib, ServeOptions};
 use gb_engine::{BudgetPolicy, Drafter, Engine, EngineConfig, NoDrafts};
 use gb_sched::{CostModel, DraftCost, ModelMemory, RoundCost, StepCost};
@@ -199,15 +200,40 @@ pub fn engine_from(loaded: LoadedModel, o: &ServeOptions) -> Result<Engine<MiniC
         } else {
             backend.with_prefix_cache(plan.memory.cache, fingerprint)?
         };
+        // a pool-page cache reaches the whole pool (`prefix_reach_tokens`), and no reach warning is due for it
+        let reach = prefix_reach_tokens(&plan.memory, o.prefix_pool);
         eprintln!(
-            "rexl3 event=prefix_cache_plan family=minicpm5_moe entries={} pages={} gib={:.2} mode={}",
+            "rexl3 event=prefix_cache_plan entries={} pages={} gib={:.2} spare_gib={:.1} reach_tokens={} window={} mode={}",
             plan.memory.cache.snapshot_slots,
             plan.memory.cache.page_blocks,
-            plan.memory.cache.bytes() as f64 / (1u64 << 30) as f64,
+            gib(plan.memory.cache.bytes()),
+            gib(plan.memory.spare_bytes),
+            reach,
+            o.max_model_len,
             if o.prefix_pool { "pool" } else { "region" }
         );
+        gb_engine::boot::fact(
+            "prefix_cache",
+            format!("{} entries, {:.2} GiB", plan.memory.cache.snapshot_slots, gib(plan.memory.cache.bytes())),
+        );
+        gb_engine::boot::fact("prefix_cache_reach_tokens", reach.to_string());
+        if o.prefix_pool {
+            gb_engine::boot::fact("prefix_cache_mode", "pool");
+        }
+        if let Some(note) = prefix_reach_warning(reach, o.prefix_pool, o.max_model_len as u64) {
+            eprintln!(
+                "rexl3 level=warn event=prefix_cache_reach reach_tokens={reach} window={} note=\"{note}\"",
+                o.max_model_len
+            );
+        }
     } else {
-        eprintln!("rexl3 event=prefix_cache_plan family=minicpm5_moe entries=0 reason=off_or_no_spare");
+        // the request was `Off`, or `Auto` on a box with no spare memory: say which, so an operator is not left guessing
+        let why = match o.prefix_cache.request() {
+            CacheRequest::Off => "off",
+            _ => "no spare memory for two entries after the KV pool (pass --prefix-cache-mib to carve one out of it)",
+        };
+        eprintln!("rexl3 event=prefix_cache_plan entries=0 reason=\"{why}\" spare_gib={:.1}", gib(plan.memory.spare_bytes));
+        gb_engine::boot::fact("prefix_cache", why);
     }
 
     let mm = ModelMemory::from_profile(&plan.profile, 0, 0);

@@ -1,0 +1,16 @@
+{
+  "approvals": {
+    "deepseek-v4.1/deepseek-v4.1-flash-1214-tp2/v1": {
+      "approval_sha256": "fb0de13b44a78741705e2b457b5af3272e56b4488a2995fd8c11eabd5f928a1e",
+      "approve_tag": "engine-v0.1.6-1e9a390d",
+      "binary_sha256": "c569d99a85238bd715e0a5b5a994a018aa17e61400f55ba06a6b93286cd06a0e",
+      "profiles": [
+        "dsv41-1214-2.84-tp2-1m"
+      ],
+      "runtime_id": "dsv41-flash-1214-sage-2.84",
+      "source_commit": "1e9a390d13a331532966f54b563ee381bec0f27c",
+      "source_tree": "0442b0b6d39cf95d24a315bb80ae14e26086c3cf"
+    }
+  },
+  "schema": "rexl3.approval-registry.v1"
+}

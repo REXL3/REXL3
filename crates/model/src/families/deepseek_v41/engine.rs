@@ -65,17 +65,16 @@ pub(super) const STEP_MS: &[(usize, f64)] = &[(1, 1.0), (super::model::WINDOW_RO
 /// `--prefill-chunk` overrides keep full chunks up to `MAX_ROWS` (4,096).
 pub const ADMISSION_CHUNK_ROWS: usize = 512;
 
-/// Candidate chunk rows the single-node auto-sizer tries, largest first: the CLI default (4,096) down to the
-/// tight-fit floor ([`ADMISSION_CHUNK_ROWS`]).
+/// Candidate chunk rows the single-node auto-sizer tries, largest first, down to the tight-fit floor ([`ADMISSION_CHUNK_ROWS`]).
+/// 4,096 rows cost 0.73 GiB of scratch over 2,048 and, once no chunk waits for the engram table's reads, read a prompt 5-7% sooner on one
+/// GB10 (16K to 252K tokens): the experts' weights are unpacked once a chunk, for twice the rows.
 pub const AUTO_CHUNK_ROWS: [usize; 4] = [4096, 2048, 1024, 512];
 
-/// Free bytes admission must still report after pricing a candidate chunk for the single-node auto-sizer to take it:
-/// `5.75 GiB`. Measured on 121 GiB GB10 hosts across 4× `gb10_baseline` + 8× consecutive `262K` NIAH qualification
-/// probes, booting `1.55bpw` at `chunk_rows = 4096` with `5.45–5.65 GiB` admission free dipped to `0.42–0.76 GiB`
-/// `MemAvailable` under sustained 262K context sweeps; `5.75 GiB` keeps `1214` at 262K (`5.88 GiB` free) on the full
-/// `4,096` while stepping `1.55bpw` (`5.45–5.65 GiB` at 4,096; `6.50 GiB` at 2,048) cleanly to `2,048` (`+730 MiB`
-/// headroom) with bit-identical E4M3 MLA+shared numerics across every chunk width.
-pub const SINGLE_NODE_AUTO_CHUNK_MIN_FREE: u64 = 23 << 28; // 5.75 GiB
+/// Bytes admission must still report free, the prefix cache's own bytes included, for the single-node auto-sizer to take a candidate chunk.
+///
+/// The same host differs by about 0.4 GiB of free memory between boots (a desktop session, page tables), so the floor sits well clear of
+/// what a pack's candidates report rather than between two of them: a boot must not pick another chunk than the last one did.
+pub const SINGLE_NODE_AUTO_CHUNK_MIN_FREE: u64 = 3 << 29; // 1.5 GiB
 
 /// Rows of one prefill chunk this rank's model is built at on the explicit paths, and the rows a caller that has no
 /// admission to consult ([`request_for`] with no pack) prices: an explicit `--prefill-chunk` override and every rank of
@@ -113,13 +112,16 @@ fn pick_auto_chunk_rows(
     for rows in AUTO_CHUNK_ROWS {
         let mut req = request_for_kv(window_bytes, o, device, rows, kv)?;
         req.vision_feature_bytes = planned_vision_feature_bytes(cfg, o, req.slots);
+        req.prefix_cache_bytes = planned_prefix_cache_bytes(cfg, o, &req);
         let slab = match slab_limit {
             Some(b) => b.min(probe.expert_bytes),
             None => plan::largest_slab(probe, cfg, &req),
         };
         req.expert_slab_bytes = slab;
         let Ok(admission) = plan::admit(probe, cfg, &req) else { continue };
-        if admission.streamed_expert_bytes == 0 && admission.free_bytes >= SINGLE_NODE_AUTO_CHUNK_MIN_FREE {
+        if admission.streamed_expert_bytes == 0
+            && admission.free_bytes + admission.prefix_cache_bytes >= SINGLE_NODE_AUTO_CHUNK_MIN_FREE
+        {
             return Ok(rows);
         }
     }
@@ -296,13 +298,31 @@ pub fn floor_for(o: &ServeOptions) -> u64 {
 
 /// Whether the prefix cache runs. `Off` and `Mib(0)` never. `On` (`--prefix-cache on`) and `Mib(n)` always: the operator required a
 /// cache, and a snapshot that does not fit is skipped when it is taken (`Dsv41Model::can_snapshot_prefix`), not by running the whole
-/// process without a cache because admission left little free. Only `Auto`, the default, still needs 2 GiB free after admission.
+/// process without a cache because admission left little free. Only `Auto`, the default, still needs 2 GiB free after admission,
+/// the cache's own bytes included.
 fn prefix_cache_enabled(asked: crate::serve::PrefixCacheOption, free_bytes: u64) -> bool {
     use crate::serve::PrefixCacheOption as P;
     match asked {
         P::Off | P::Mib(0) => false,
         P::Auto => free_bytes >= (2 << 30),
         P::On | P::Mib(_) => true,
+    }
+}
+
+/// What admission charges for the prefix cache's host pool: 0 when it is off.
+fn planned_prefix_cache_bytes(cfg: &DeepseekV41Config, o: &ServeOptions, req: &AdmissionRequest) -> u64 {
+    match o.prefix_cache {
+        crate::serve::PrefixCacheOption::Off | crate::serve::PrefixCacheOption::Mib(0) => 0,
+        _ if super::snap_disk::asked_bytes().is_some() => super::snap_disk::HOST_BYTES,
+        asked => plan::prefix_cache_bytes(cfg, req.kv, req.context, req.slots, explicit_prefix_bytes(asked)),
+    }
+}
+
+/// The cache size `--prefix-cache <MiB>` names.
+fn explicit_prefix_bytes(asked: crate::serve::PrefixCacheOption) -> Option<u64> {
+    match asked {
+        crate::serve::PrefixCacheOption::Mib(n) if n > 0 => Some((n as u64) << 20),
+        _ => None,
     }
 }
 
@@ -328,6 +348,7 @@ pub fn admit_pack(
     let prefill_rows = resolve_chunk_rows(cfg, Some(&probe), o, device, window_bytes, limits.expert_slab_bytes, kv)?;
     let mut req0 = request_for_kv(window_bytes, o, device, prefill_rows, kv)?;
     req0.vision_feature_bytes = planned_vision_feature_bytes(cfg, o, req0.slots);
+    req0.prefix_cache_bytes = planned_prefix_cache_bytes(cfg, o, &req0);
     let slab = match limits.expert_slab_bytes {
         Some(b) => b.min(probe.expert_bytes),
         None => plan::largest_slab(&probe, cfg, &req0),
@@ -446,12 +467,7 @@ fn scan_and_admit(
     .map_err(ModelError::Config)?;
     super::spec::SpecLearn::parse(gb_cuda::dsv4_moe::runtime_env("REXL3_DSV41_SPEC_LEARN").as_deref())
         .map_err(ModelError::Config)?;
-    if window_rows < o.slots {
-        return Err(ModelError::Config(format!(
-            "REXL3_DSV41_WINDOW_ROWS={window_rows}: the verify window would hold fewer rows than the server's {} slots (sequences share the window's rows), which would cut serving capacity to {window_rows} concurrent sequences",
-            o.slots
-        )));
-    }
+    check_slots(window_rows, o.slots)?;
     let mut cfg = DeepseekV41Config::from_dir(&o.model_dir).map_err(ModelError::Config)?;
     if o.vision.is_none() {
         cfg.vision = None;
@@ -477,7 +493,28 @@ fn scan_and_admit(
     // ---- a tensor-parallel group: this rank's split table FIRST, fail-closed by name on a config whose counts do
     // not divide, before the pack is scanned or priced.
     let shard = match tp_group {
-        Some(t) => Some(super::tp_boot::shard_table_for(t, &cfg, o)?),
+        Some(t) => {
+            let mut st = super::tp_boot::shard_table_for(t, &cfg, o)?;
+            let bal_mode = std::env::var("REXL3_DSV41_TP_EXPERT_BALANCE").unwrap_or_else(|_| "0".to_string());
+            if bal_mode != "0" && !st.interleaved_trunk && st.topo.ranks == 2 {
+                let layer_bytes: Vec<Vec<u64>> =
+                    w.layers.iter().map(|l| l.experts.experts.iter().map(|ex| ex.record_bytes()).collect()).collect();
+                let (balanced, max_imbal) = if bal_mode == "global" {
+                    st.with_sage_balanced_masks(&layer_bytes)
+                } else {
+                    st.with_group_balanced_masks(&layer_bytes, 8)
+                };
+                eprintln!(
+                    "rexl3 event=dsv41_tp_balance mode={} rank={} layers={} max_layer_imbalance_mib={:.4}",
+                    bal_mode,
+                    balanced.topo.rank,
+                    layer_bytes.len(),
+                    max_imbal as f64 / (1024.0 * 1024.0)
+                );
+                st = balanced;
+            }
+            Some(st)
+        }
         None => None,
     };
     let (_plan, admission) = admit_pack(&cfg, &w, o, limits, shard.as_ref())?;
@@ -738,7 +775,7 @@ fn evict_safetensors_page_cache(model_dir: &std::path::Path, include_engram: boo
 
 /// Best-effort glibc heap trim after a large load/evict (`malloc_trim` is glibc-only; no-op on macOS).
 #[cfg(not(target_os = "macos"))]
-fn trim_heap() {
+pub(super) fn trim_heap() {
     // SAFETY: `malloc_trim` only releases free heap pages; it takes no pointers and cannot invalidate live allocations.
     unsafe {
         libc::malloc_trim(0);
@@ -746,7 +783,7 @@ fn trim_heap() {
 }
 
 #[cfg(target_os = "macos")]
-fn trim_heap() {}
+pub(super) fn trim_heap() {}
 
 /// Hand the process's own transient host pages back to the box: `malloc_trim` for the glibc arenas the per-tensor reads and the
 /// loader's staging buffers were freed into, drop page cache on non-engram safetensors shards, then a device sync.
@@ -830,10 +867,11 @@ pub fn build_group_limited(
 /// term — this is the accounting of what was admitted).
 fn admission_line(admission: &plan::Admission) -> String {
     format!(
-        "rexl3 event=dsv41_admission resident_gib={:.3} mtp_experts_gib={:.3} slab_gib={:.3} streamed_gib={:.3} kv_gib={:.3} scratch_gib={:.3} \
-         planes_gib={:.3} rope_gib={:.3} reserve_gib={:.3} headroom_gib={:.3} context={} total_gib={:.3} free_gib={:.3} chunk_rows={}",
+        "rexl3 event=dsv41_admission resident_gib={:.3} mtp_experts_gib={:.3} workspaces_gib={:.3} slab_gib={:.3} streamed_gib={:.3} kv_gib={:.3} scratch_gib={:.3} \
+         planes_gib={:.3} rope_gib={:.3} reserve_gib={:.3} headroom_gib={:.3} prefix_cache_gib={:.3} context={} total_gib={:.3} free_gib={:.3} chunk_rows={}",
         gib(admission.resident_bytes),
         gib(admission.mtp_expert_bytes),
+        gib(admission.workspace_bytes),
         gib(admission.expert_slab_bytes),
         gib(admission.streamed_expert_bytes),
         gib(admission.kv_bytes),
@@ -844,6 +882,7 @@ fn admission_line(admission: &plan::Admission) -> String {
         gib(admission.rope_bytes),
         gib(admission.runtime_reserve_bytes),
         gib(admission.headroom_bytes),
+        gib(admission.prefix_cache_bytes),
         admission.context,
         gib(admission.total_bytes),
         gib(admission.free_bytes),
@@ -1001,7 +1040,8 @@ fn load_rank(
     )?;
     let _ = mem_mark("model_built");
     mem_check(
-        admission.total_bytes.saturating_sub(admission.expert_slab_bytes).saturating_sub(admission.expert_window_bytes),
+        // the prefix cache is charged but not built yet: it fills while serving
+        admission.total_bytes - admission.expert_slab_bytes - admission.expert_window_bytes - admission.prefix_cache_bytes,
         admitted_at,
     );
     // ---- the vision tower, when images are served: its weights were loaded with everything else (they are plain
@@ -1173,10 +1213,12 @@ fn load_rank(
     // stay comparable with the prediction; the *real* headroom at ready is the `stage=ready` mark, which is what `dsv41_slab` reports.
     let mut req = request_for_rows(win_bytes, o, admission.device_bytes, admission.prefill_rows)?;
     req.vision_feature_bytes = vision_features;
+    req.prefix_cache_bytes = planned_prefix_cache_bytes(cfg, o, &req);
     req.expert_slab_bytes = layout.slab_bytes;
     req.runtime_reserve_bytes = Some(0);
     let needed_dev = plan2.resident_bytes
         + plan2.mtp_expert_bytes
+        + plan2.workspace_bytes
         + layout.slab_bytes
         + layout.window_bytes
         + plan::attn_planes_bytes(cfg, req.context, req.slots, req.kv)
@@ -1187,7 +1229,9 @@ fn load_rank(
     req.device_bytes = req.device_bytes.max(needed_dev);
     let final_admission = plan::admit(&plan2, cfg, &req).map_err(|e| ModelError::Config(e.to_string()))?;
     let _ = mem_mark("ready");
-    mem_check(final_admission.total_bytes, admitted_at);
+    // the reserve is a prediction of exactly what this line compares, so it belongs on the plan's side
+    let reserve = plan::runtime_reserve_for(final_admission.allocated_bytes);
+    mem_check(final_admission.total_bytes - final_admission.prefix_cache_bytes + reserve, admitted_at);
     // the group's model: the rank's combine arms over the communicator, one exchange a site — the step from here on is
     // the group's, byte-identical to the single-node one at every combine
     if let (Some(comm), Some(table)) = (comm, shard_ref) {
@@ -1224,6 +1268,22 @@ pub fn refuse_spec_tree_from(env: impl Fn(&str) -> Option<String>) -> Result<(),
              profile enables it."
         ))),
     }
+}
+
+/// Every sequence of a step needs a row, so a server takes at most as many slots as its window has rows.
+fn check_slots(window_rows: usize, slots: usize) -> Result<(), ModelError> {
+    if slots <= window_rows {
+        return Ok(());
+    }
+    let most = super::model::WINDOW_ROWS;
+    Err(ModelError::Config(if window_rows < most {
+        format!("REXL3_DSV41_WINDOW_ROWS={window_rows} holds fewer sequences than --slots {slots}: raise it (at most {most}) or lower --slots")
+    } else {
+        format!(
+            "--slots {slots}: DeepSeek-V4.1 serves at most {most} at once, because a wider step runs kernels that round differently and a \
+             reply would depend on the other streams"
+        )
+    }))
 }
 
 /// A KV format's short name, for this file's refusals.
@@ -1274,10 +1334,16 @@ fn finish_engine<R: super::tp_runtime::Dsv41Runtime>(
     };
     let chunk_rows = rt.chunk_rows();
     let mut backend = Dsv41Backend::new(rt).with_spec(o.spec, drafting).with_chunk(chunk_rows);
-    let cache_on = prefix_cache_enabled(o.prefix_cache, final_admission.free_bytes);
+    let cache_on = prefix_cache_enabled(o.prefix_cache, final_admission.free_bytes + final_admission.prefix_cache_bytes);
     if cache_on {
+        super::snap_disk::check().map_err(ModelError::Config)?;
         let ns = super::backend::prefix_namespace(target_fp, final_admission.kv.fmt().name(), backend.m.has_mtp());
-        backend = backend.with_default_prefix_cache(ns);
+        // a group's ranks take the size the plan gives them all; a single node may grow into memory it measures free now
+        let is_group = o.tp.as_ref().is_some_and(|t| t.is_group());
+        let spare = crate::serve::mem_available()
+            .filter(|_| !is_group)
+            .map(|a| a.saturating_sub(super::backend::PREFIX_CACHE_KEEP_FREE_BYTES));
+        backend = backend.with_sized_prefix_cache(ns, explicit_prefix_bytes(o.prefix_cache), spare, final_admission.slots);
     }
     let mm = gb_sched::ModelMemory {
         weights_bytes: 0,
@@ -1491,6 +1557,16 @@ mod tests {
     /// the knob and says why, while unset, empty and `0` boot exactly as before. The refusal is read off an injected
     /// environment, so the cases do not race one another or the process's own environment.
     #[test]
+    fn slots_past_the_window_are_refused_by_the_switch_that_set_them() {
+        let most = super::super::model::WINDOW_ROWS;
+        assert!(check_slots(most, most).is_ok() && check_slots(4, 4).is_ok());
+        let flag = check_slots(most, most + 1).unwrap_err().to_string();
+        assert!(flag.contains(&format!("--slots {}", most + 1)) && !flag.contains("REXL3_DSV41_WINDOW_ROWS"), "{flag}");
+        let env = check_slots(4, 5).unwrap_err().to_string();
+        assert!(env.contains("REXL3_DSV41_WINDOW_ROWS=4"), "{env}");
+    }
+
+    #[test]
     fn the_spec_tree_knob_is_refused_by_name_and_zero_still_boots() {
         let from = |v: Option<&str>| refuse_spec_tree_from(|_| v.map(str::to_string));
         for v in [None, Some(""), Some("0"), Some(" 0 ")] {
@@ -1588,6 +1664,7 @@ mod tests {
             items: Vec::new(),
             resident_bytes: gib_f(8.700),
             mtp_expert_bytes: gib_f(2.389),
+            workspace_bytes: gib_f(0.032),
             expert_bytes: gib_f(98.318),
             sidecar_bytes: 0,
             expert_budget_bytes: 0,
@@ -1614,13 +1691,12 @@ mod tests {
             o.prefill_chunk = chunk;
             o
         };
-        // 121 GiB, both contract contexts: full 4,096-row chunk with every routed expert resident and >= 5.75 GiB free
-        assert_eq!(SINGLE_NODE_AUTO_CHUNK_MIN_FREE, 23 << 28, "the single-node auto chunk floor is 5.75 GiB");
+        // 121 GiB, both contract contexts: the largest candidate with every routed expert resident and the floor kept
         for ctx in [262_144usize, 1_048_576] {
             let o = mk(ctx, 4096);
             assert!(auto_chunk_rows(&o), "single node at the CLI default chunk is auto-sized");
             let rows = resolve_chunk_rows(&cfg, Some(&probe), &o, 121 << 30, 0, None, kv).unwrap();
-            assert_eq!(rows, 4096, "121 GiB at {ctx}: the full 4,096-row chunk fits with all experts resident");
+            assert_eq!(rows, 4096, "121 GiB at {ctx}: the largest candidate fits with all experts resident");
             let mut req = request_for_kv(0, &o, 121 << 30, rows, kv).unwrap();
             req.vision_feature_bytes = planned_vision_feature_bytes(&cfg, &o, req.slots);
             req.expert_slab_bytes = probe.expert_bytes;
@@ -1642,9 +1718,13 @@ mod tests {
         let (t4096, t2048, t1024, t512) = (total(4096), total(2048), total(1024), total(512));
         assert!(t4096 > t2048 && t2048 > t1024 && t1024 > t512, "smaller chunks must price smaller scratch");
         let floor = SINGLE_NODE_AUTO_CHUNK_MIN_FREE;
-        for (rows, device) in
-            [(4096usize, t4096 + floor), (2048, t4096 + floor - 1), (1024, t2048 + floor - 1), (512, t1024 + floor - 1)]
-        {
+        for (rows, device) in [
+            (4096usize, 1 << 40),
+            (4096, t4096 + floor),
+            (2048, t4096 + floor - 1),
+            (1024, t2048 + floor - 1),
+            (512, t1024 + floor - 1),
+        ] {
             assert_eq!(
                 resolve_chunk_rows(&cfg, Some(&probe), &o, device, 0, None, kv).unwrap(),
                 rows,
@@ -1655,7 +1735,6 @@ mod tests {
         assert_eq!(resolve_chunk_rows(&cfg, Some(&probe), &o, t512 + floor - 1, 0, None, kv).unwrap(), ADMISSION_CHUNK_ROWS);
         // NEVER trade expert residency for chunk size: a slab below the full expert set streams at every candidate, so
         // even an enormous device falls back to the tight-fit floor instead of picking 4,096
-        assert_eq!(resolve_chunk_rows(&cfg, Some(&probe), &o, 1 << 40, 0, None, kv).unwrap(), 4096);
         assert_eq!(
             resolve_chunk_rows(&cfg, Some(&probe), &o, 1 << 40, 0, Some(probe.expert_bytes - (1 << 20)), kv).unwrap(),
             ADMISSION_CHUNK_ROWS,
@@ -1677,6 +1756,24 @@ mod tests {
             assert!(!auto_chunk_rows(&o), "chunk {chunk} must not be auto-sized");
             assert_eq!(chunk_rows_for(&o), want.clamp(1, gb_cuda::dsv4_attn::MAX_ROWS));
             assert_eq!(resolve_chunk_rows(&cfg, None, &o, 121 << 30, 0, None, kv).unwrap(), want);
+        }
+    }
+
+    /// What one GB10 gave admission over twelve recorded boots runs from 115.37 to 116.95 GiB (a login screen up or not, page tables, other
+    /// processes), and 118.86 on an older image. The chunk must not depend on which of them a boot meets, for either pack.
+    #[test]
+    fn the_auto_chunk_is_the_same_in_every_host_state_a_boot_was_seen_in() {
+        let cfg = real();
+        let gib_f = |g: f64| (g * (1u64 << 30) as f64) as u64;
+        // the 1.55 bpw pack's own terms, from its boot log
+        let smaller = LoadPlan { resident_bytes: gib_f(7.631), expert_bytes: gib_f(98.483), ..synthetic_probe() };
+        let mut o = options();
+        (o.slots, o.slots_auto, o.max_model_len, o.vision, o.kv_tokens, o.prefill_chunk) = (1, false, 262_144, None, None, 4096);
+        for (name, probe) in [("1.55 bpw", &smaller), ("larger trunk", &synthetic_probe())] {
+            for admitted in [115.366, 115.434, 116.249, 116.53, 116.595, 116.619, 116.729, 116.796, 116.947, 117.57, 118.857] {
+                let rows = resolve_chunk_rows(&cfg, Some(probe), &o, gib_f(admitted), 0, None, KvQuant::Q4).unwrap();
+                assert_eq!(rows, 4096, "{name} at {admitted} GiB: the pick moved with the host's free memory");
+            }
         }
     }
 
@@ -1752,7 +1849,7 @@ mod tests {
                 gib(a.runtime_reserve_bytes),
                 short_by as f64 / (1u64 << 30) as f64,
             );
-            // the slab is the largest that fits: nothing is left over but the flooring of the 0.4% reserve
+            // the slab is the largest that fits: nothing is left over but the flooring of the 1.5% reserve
             assert!(a.total_bytes <= device && device - a.total_bytes < 1 << 20, "{} of {device}", a.total_bytes);
             // every expert is not resident: a tail streams through the window at both formats
             assert!(a.streamed_expert_bytes > 0);
@@ -2067,6 +2164,7 @@ mod engram_loc_tests {
             items: Vec::new(),
             resident_bytes: 18 << 30,
             mtp_expert_bytes: 3 << 30,
+            workspace_bytes: 0,
             expert_bytes: 10 << 30,
             sidecar_bytes: 0,
             expert_budget_bytes: 10 << 30,

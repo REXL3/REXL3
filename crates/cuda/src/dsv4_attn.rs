@@ -1952,6 +1952,24 @@ mod ffi {
                 pos_delta: i32,
                 stream: *mut c_void,
             ) -> i32;
+            /// [`gb_dsv4_indexer_tc`]'s scores, bit for bit, with `block_rows` rows a block (4 or 8): f16 queries, no mask, the
+            /// position given by the host. `-1`: the device cannot, and nothing was launched.
+            #[allow(clippy::too_many_arguments)]
+            pub fn gb_dsv4_indexer_tc_rows(
+                q: *const c_void,
+                index_k: *const c_void,
+                w: *const f32,
+                score: *mut f32,
+                rows: i32,
+                n_pos: i32,
+                scale: f32,
+                start_pos: i32,
+                ratio: i32,
+                fmt: i32,
+                key_row: i32,
+                block_rows: i32,
+                stream: *mut c_void,
+            ) -> i32;
             /// `topk` best positions per row, ascending, `+ val_offset`, `-1` past the count, written at `col_offset`.
             pub fn gb_dsv4_topk_select(
                 score: *const f32,
@@ -2793,7 +2811,10 @@ impl MlaDsv4 {
             (qh, Fp8Weights::new(qh * d, ql, pack.wq_b.0, pack.wq_b.1)?)
         };
         let wkv = Fp8Weights::new(d, cfg.dim, pack.wkv.0, pack.wkv.1)?;
-        let wo_a = Fp8Packed::new(cfg.o_groups * cfg.o_lora, cfg.o_in_per_group(), pack.wo_a.0, pack.wo_a.1)?;
+        // `wo_a` may carry all `o_groups` (single-rank) or only this rank's pre-sliced `groups_local` (TP2 load-time
+        // sharding, freeing 671 MB/rank of unused rows); infer row count from `pack.wo_a.0.len()`.
+        let woa_rows = if pack.wo_a.0.is_empty() { cfg.o_groups * cfg.o_lora } else { pack.wo_a.0.len() / cfg.o_in_per_group() };
+        let wo_a = Fp8Packed::new(woa_rows, cfg.o_in_per_group(), pack.wo_a.0, pack.wo_a.1)?;
         let wo_b = if pack.wo_b.0.is_empty() {
             Fp8Weights::new(32, 32, &[0u8; 1024], &[127u8; 1])?
         } else {
@@ -4027,7 +4048,20 @@ impl MlaDsv4 {
         prefill: bool,
         st: &Stream,
     ) -> Result<(), CudaError> {
-        self.forward_slot_to_o(x, n, start_pos, seq_slot, planes, shared, skip_compress, ced_replay_tail, scratch, prefill, st)?;
+        self.forward_slot_to_o(
+            x,
+            n,
+            start_pos,
+            seq_slot,
+            planes,
+            shared,
+            skip_compress,
+            ced_replay_tail,
+            scratch,
+            prefill,
+            None,
+            st,
+        )?;
         let arena_on = prefill && scratch.mla_exl3_prefill;
         let arena = if arena_on { scratch.mla_exl3_arena.as_mut() } else { None };
         self.o_proj(&scratch.o, &mut scratch.olora, out, n, prefill, arena, st)
@@ -4051,6 +4085,7 @@ impl MlaDsv4 {
         ced_replay_tail: bool,
         scratch: &mut Dsv4Scratch,
         prefill: bool,
+        select: Option<&mut SelectSplit<'_>>,
         st: &Stream,
     ) -> Result<(), CudaError> {
         let cfg = self.cfg.clone();
@@ -4231,9 +4266,17 @@ impl MlaDsv4 {
                     let masks = use_mask || (self.layer_id == cfg.candidate_source_layer && need_cand && n_pos > 0);
                     let mask_cap = index_mask_cap(n, mask_rows, masks);
                     let score_cap = (scratch.score.bytes() / (n_pos.max(1) * 4)).max(1).min(n);
-                    let mut r0 = 0usize;
-                    while r0 < n {
-                        let chunk = (n - r0).min(score_cap).min(mask_cap);
+                    // A group's prefill: each rank scores and selects its own share of the rows and the finished rows are swapped
+                    // below. A row's scores do not depend on the other rows of its call, so the selection is the one a rank
+                    // computing every row gets. The candidate source publishes a mask later layers read for EVERY row, and a mask
+                    // staged for fewer rows than the call is reused from row 0, so those calls keep all their rows.
+                    let select = select.filter(|_| {
+                        let whole_mask = !masks || (use_mask && mask_rows >= n);
+                        prefill && whole_mask && n >= SELECT_SPLIT_ROWS && n_pos >= SELECT_SPLIT_POS
+                    });
+                    let (mut r0, r_end) = select.as_ref().map_or((0, n), |s| s.share(n));
+                    while r0 < r_end {
+                        let chunk = (r_end - r0).min(score_cap).min(mask_cap);
                         let cand_row = if mask_rows >= n { r0 } else { 0 };
                         let q_slice = scratch.index_q.subview(r0 * iq * 2, chunk * iq * 2);
                         let w_slice = scratch.index_w.subview(r0 * ix.heads * 4, chunk * ix.heads * 4);
@@ -4372,6 +4415,12 @@ impl MlaDsv4 {
                         }
                         r0 += chunk;
                     }
+                    if let Some(split) = select {
+                        let bytes = n * sel.sel_stride * 4;
+                        let rows =
+                            if n <= PLANE_ROWS { sel.topk.slice(0, bytes) } else { scratch.oq.slice(topk_stage_off, bytes) };
+                        (split.swap)(&rows, n, sel.sel_stride * 4)?;
+                    }
                 }
             }
             // the published compressed half is `index_topk` wide whatever the sequence length (model.py:579)
@@ -4508,7 +4557,14 @@ impl MlaDsv4 {
             &scratch.oq
         };
         let scale = 1.0 / (d as f32).sqrt();
-        let idx_len = win_slots + n_cmp;
+        let idx_len = if !step_pos().is_null() && ratio > 0 && !no_dsa {
+            // Decode with GPU-side step_pos: pass constant `win_slots + index_topk` (640) so short-context steps
+            // (`pos < 1024`) keep a fixed launch geometry for CUDA graph capture; `window_idxs_kernel` pads unfilled
+            // slots with `-1` and `compact_idxs_kernel` + `attn_q4_tc_kernel` skip trailing `-1` tiles identically.
+            win_slots + cfg.index_topk
+        } else {
+            win_slots + n_cmp
+        };
         let compact_ptr = scratch.compact_idxs.ptr() as *mut i32;
         // Wide calls stage the published selection in scratch.oq; compact that same source, not the stale plane.
         let staged_topk;
@@ -4662,8 +4718,9 @@ impl MlaDsv4 {
             olora_compact.bytes() >= n * groups_local * o_lora * 2,
             "olora_compact must hold {n} rows of {groups_local} groups"
         );
-        let w_off = g0 * o_lora * o_in;
-        let s_off = g0 * (o_lora / 32) * ktiles;
+        let pre_sliced = self.wo_a.w.bytes() == groups_local * o_lora * o_in;
+        let w_off = if pre_sliced { 0 } else { g0 * o_lora * o_in };
+        let s_off = if pre_sliced { 0 } else { g0 * (o_lora / 32) * ktiles };
         let rc = unsafe {
             ffi::gb_dsv4_woa_grouped(
                 o_compact.ptr(),
@@ -4849,6 +4906,37 @@ pub fn n_pos_bucket(n_pos: usize) -> (usize, u8) {
 }
 
 // --- the kernels the device forward needs, as small helpers over the launchers
+
+/// The shortest prefill chunk, and the fewest compressed positions, whose index selection a group splits: below either the swap costs
+/// about what the scoring does.
+pub const SELECT_SPLIT_ROWS: usize = 512;
+/// See [`SELECT_SPLIT_ROWS`].
+pub const SELECT_SPLIT_POS: usize = 8192;
+
+/// How a rank of a two-rank group shares a prefill chunk's index selection: it selects for its own rows ([`Self::share`]) and `swap`
+/// brings the peer's.
+pub struct SelectSplit<'a> {
+    pub rank: usize,
+    /// `(selection, rows, row_bytes)`: send this rank's share of the rows, receive the other's in place.
+    pub swap: &'a mut dyn FnMut(&DevBuf, usize, usize) -> Result<(), CudaError>,
+}
+
+impl SelectSplit<'_> {
+    /// The `[from, to)` rows of `n` this rank selects for: rank 0 the first half (the longer one when `n` is odd), rank 1 the rest.
+    pub fn share(&self, n: usize) -> (usize, usize) {
+        select_share(self.rank, n)
+    }
+}
+
+/// [`SelectSplit::share`] for either rank.
+pub fn select_share(rank: usize, n: usize) -> (usize, usize) {
+    let mid = n.div_ceil(2);
+    if rank == 0 {
+        (0, mid)
+    } else {
+        (mid, n)
+    }
+}
 
 /// Rows one indexer `index_score`/`topk` launch may carry, from the mask buffer's row capacity.
 ///
@@ -5394,6 +5482,122 @@ pub fn prefill_fill_rows(start_pos: usize, n: usize, ratio: usize, topk: usize, 
 // Each wrapper has its launcher's exact signature and picks the `*_step` entry point when [`step_pos`] is non-null. The
 // call sites in `MlaDsv4::forward_slot_to_o` use these, so the eager decode step and a graphed replay enqueue the same
 // launches; a prefill (no block installed) runs the scalar launchers unchanged.
+
+/// `gb_dsv4_indexer_tc` over q4 keys and f16 queries (32 heads of 128), the length and position given by the host.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn indexer_tc_q4(
+    q: &DevBuf,
+    index_k: &DevBuf,
+    w: &DevBuf,
+    mask: *const u8,
+    mask_stride: usize,
+    score: &DevBuf,
+    rows: usize,
+    n_pos: usize,
+    scale: f32,
+    start_pos: usize,
+    ratio: usize,
+    key_row: usize,
+    st: &Stream,
+) -> Result<(), CudaError> {
+    // Eight rows a block unless a mask leaves most of the keys out; the bits are the same either way.
+    if mask.is_null() && indexer_tc_block_rows(q, index_k, w, score, rows, n_pos, scale, start_pos, ratio, key_row, 8, st)? {
+        return Ok(());
+    }
+    CudaError::check(unsafe {
+        ffi::gb_dsv4_indexer_tc(
+            q.ptr(),
+            index_k.ptr(),
+            w.ptr() as *const f32,
+            mask,
+            mask_stride as i32,
+            score.ptr() as *mut f32,
+            rows as i32,
+            n_pos as i32,
+            32,
+            128,
+            scale,
+            start_pos as i32,
+            ratio as i32,
+            1,
+            key_row as i32,
+            0,
+            std::ptr::null(),
+            0,
+            st.raw(),
+        )
+    })
+}
+
+/// The prefill's unmasked index scores (32 heads of 128, f16 queries) with `block_rows` rows a block: 1, 4 or 8, every one the same bits.
+/// `key_row` is a q4 key's bytes, 0 for f16 keys. `Ok(false)`: this device cannot run that many, and nothing was launched.
+#[allow(clippy::too_many_arguments)]
+pub fn indexer_tc_block_rows(
+    q: &DevBuf,
+    index_k: &DevBuf,
+    w: &DevBuf,
+    score: &DevBuf,
+    rows: usize,
+    n_pos: usize,
+    scale: f32,
+    start_pos: usize,
+    ratio: usize,
+    key_row: usize,
+    block_rows: usize,
+    st: &Stream,
+) -> Result<bool, CudaError> {
+    let (w, score, fmt) = (w.ptr() as *const f32, score.ptr() as *mut f32, (key_row > 0) as i32);
+    let (rows, n_pos, start_pos, ratio, key_row) = (rows as i32, n_pos as i32, start_pos as i32, ratio as i32, key_row as i32);
+    // SAFETY: the caller's buffers hold `rows` queries and weights, `n_pos` keys and `rows * n_pos` scores.
+    let rc = unsafe {
+        if block_rows == 1 {
+            let (mask, step) = (std::ptr::null(), std::ptr::null());
+            ffi::gb_dsv4_indexer_tc(
+                q.ptr(),
+                index_k.ptr(),
+                w,
+                mask,
+                0,
+                score,
+                rows,
+                n_pos,
+                32,
+                128,
+                scale,
+                start_pos,
+                ratio,
+                fmt,
+                key_row,
+                0,
+                step,
+                0,
+                st.raw(),
+            )
+        } else {
+            let (q, k) = (q.ptr(), index_k.ptr());
+            ffi::gb_dsv4_indexer_tc_rows(
+                q,
+                k,
+                w,
+                score,
+                rows,
+                n_pos,
+                scale,
+                start_pos,
+                ratio,
+                fmt,
+                key_row,
+                block_rows as i32,
+                st.raw(),
+            )
+        }
+    };
+    if rc == -1 {
+        return Ok(false);
+    }
+    CudaError::check(rc).map(|_| true)
+}
 
 /// `gb_dsv4_index_score`, with the length and position read on the device when a block is installed.
 #[allow(clippy::too_many_arguments)]

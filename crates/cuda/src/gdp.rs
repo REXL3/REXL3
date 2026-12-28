@@ -22,6 +22,11 @@
 //!   or the commit folded into the next window ([`window_owed`]);
 //! * [`prefill`] of n rows, cut into calls anywhere.
 //!
+//! The kernels are built for three head counts, and [`Gdp`] is the handle that carries one with the model's decay bound:
+//! [`Gdp::NANO`] (24 heads), [`Gdp::FLASH`] (40 heads, the log decay bounded below by -20) and [`Gdp::slice`] of the latter
+//! (20 heads, one of two ranks'). Nothing is reduced across heads, so a slice's heads have the bits they have in the whole
+//! call. The free functions of this module are [`Gdp::NANO`]'s; the shapes below are for its 24 heads.
+//!
 //! [`reference`] is the same arithmetic on the host (no device needed); the device kernels are tested bit for bit against it
 //! from a shared record, and numerically against an f64 expression of the formulas.
 //!
@@ -109,15 +114,9 @@ pub struct Record {
 }
 
 impl Record {
+    /// A record of [`Gdp::NANO`]'s 24 heads ([`Gdp::record`] for another head count).
     pub fn alloc(rows: usize) -> Result<Self, CudaError> {
-        Ok(Self {
-            rows,
-            q: DevBuf::alloc(rows * Q_DIM * 4)?,
-            k: DevBuf::alloc(rows * K_DIM * 4)?,
-            v: DevBuf::alloc(rows * V_DIM * 2)?,
-            g_decay: DevBuf::alloc(rows * HEADS * 4)?,
-            beta: DevBuf::alloc(rows * HEADS * UPDATES * 4)?,
-        })
+        Gdp::NANO.record(rows)
     }
 }
 
@@ -186,6 +185,8 @@ mod ffi {
     use core::ffi::c_void;
     crate::launchers! {
         pub fn gb_gdp_pre(
+            heads: i32,
+            floor: *const f32,
             qkv: *const c_void,
             a: *const c_void,
             b: *const c_void,
@@ -205,6 +206,7 @@ mod ffi {
             stream: *mut c_void,
         ) -> i32;
         pub fn gb_gdp_window(
+            heads: i32,
             q: *const f32,
             k: *const f32,
             v: *const c_void,
@@ -219,6 +221,7 @@ mod ffi {
             stream: *mut c_void,
         ) -> i32;
         pub fn gb_gdp_window_owed(
+            heads: i32,
             q: *const f32,
             k: *const f32,
             v: *const c_void,
@@ -241,6 +244,7 @@ mod ffi {
             stream: *mut c_void,
         ) -> i32;
         pub fn gb_gdp_commit_state(
+            heads: i32,
             k: *const f32,
             v: *const c_void,
             g: *const f32,
@@ -253,6 +257,7 @@ mod ffi {
             stream: *mut c_void,
         ) -> i32;
         pub fn gb_gdp_commit_conv(
+            heads: i32,
             qkv: *const c_void,
             conv_pool: *mut c_void,
             seq_start: *const i32,
@@ -261,8 +266,10 @@ mod ffi {
             n_seq: i32,
             stream: *mut c_void,
         ) -> i32;
-        pub fn gb_gdp_prefill_workspace_bytes(rows: i32) -> usize;
+        pub fn gb_gdp_prefill_workspace_bytes(heads: i32, rows: i32) -> usize;
         pub fn gb_gdp_prefill(
+            heads: i32,
+            floor: *const f32,
             qkv: *const c_void,
             a: *const c_void,
             b: *const c_void,
@@ -281,6 +288,7 @@ mod ffi {
             stream: *mut c_void,
         ) -> i32;
         pub fn gb_gdp_out_norm(
+            heads: i32,
             o: *const c_void,
             gate: *const c_void,
             w: *const f32,
@@ -296,21 +304,421 @@ fn need(buf: &DevBuf, bytes: usize, what: &str) {
     assert!(buf.bytes() >= bytes, "gdp: {what} holds {} bytes, needs {bytes}", buf.bytes());
 }
 
-fn check_inputs(x: &PreInputs, rows: usize) {
-    need(x.qkv, rows * CONV_DIM * 2, "qkv");
-    need(x.a, rows * HEADS * 2, "a");
-    need(x.b, rows * HEADS * UPDATES * 2, "b");
+/// The head count and the decay bound the kernels run with: the handle every entry point hangs off.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Gdp {
+    /// 24, 40 or 20; every call refuses any other.
+    pub heads: usize,
+    /// The lower bound of the log decay (`-exp(A_log) * softplus(decay + dt_bias)`), if the model has one.
+    pub decay_floor: Option<f32>,
 }
 
-fn check_pre_weights(w: &PreWeights) {
-    need(w.conv_w, CONV_DIM * CONV_TAPS * 2, "conv_w");
-    need(w.a_log, HEADS * 4, "a_log");
-    need(w.dt_bias, HEADS * 4, "dt_bias");
-}
+impl Gdp {
+    /// The head counts the kernels are built for.
+    pub const BUILT_HEADS: [usize; 3] = [24, 40, 20];
+    pub const NANO: Gdp = Gdp { heads: HEADS, decay_floor: None };
+    pub const FLASH: Gdp = Gdp { heads: 40, decay_floor: Some(-20.0) };
 
-fn check_batch(b: &Batch) {
-    need(b.seq_start, (b.n_seq + 1) * 4, "seq_start");
-    need(b.slot, b.n_seq * 4, "slot");
+    /// The same arithmetic over `heads` of the heads (a rank's).
+    pub const fn slice(self, heads: usize) -> Gdp {
+        Gdp { heads, decay_floor: self.decay_floor }
+    }
+
+    pub const fn q_dim(&self) -> usize {
+        self.heads * KEY_DIM
+    }
+    pub const fn k_dim(&self) -> usize {
+        self.heads * UPDATES * KEY_DIM
+    }
+    pub const fn v_dim(&self) -> usize {
+        self.heads * UPDATES * VALUE_DIM
+    }
+    /// Width of the core output and of the gate.
+    pub const fn out_dim(&self) -> usize {
+        self.heads * VALUE_DIM
+    }
+    /// Conv channels of a row: `[q | k | v]`.
+    pub const fn conv_dim(&self) -> usize {
+        self.q_dim() + self.k_dim() + self.v_dim()
+    }
+    /// f32 elements of one slot of the S pool.
+    pub const fn s_slot_elems(&self) -> usize {
+        self.heads * VALUE_DIM * KEY_DIM
+    }
+    /// bf16 elements of one slot of the conv pool.
+    pub const fn conv_slot_elems(&self) -> usize {
+        CONV_STATE_ROWS * self.conv_dim()
+    }
+    /// Bytes of one row of a [`Record`].
+    pub const fn record_row_bytes(&self) -> usize {
+        (self.q_dim() + self.k_dim()) * 4 + self.v_dim() * 2 + self.heads * (1 + UPDATES) * 4
+    }
+
+    /// A record of `rows` rows of these heads.
+    pub fn record(&self, rows: usize) -> Result<Record, CudaError> {
+        Ok(Record {
+            rows,
+            q: DevBuf::alloc(rows * self.q_dim() * 4)?,
+            k: DevBuf::alloc(rows * self.k_dim() * 4)?,
+            v: DevBuf::alloc(rows * self.v_dim() * 2)?,
+            g_decay: DevBuf::alloc(rows * self.heads * 4)?,
+            beta: DevBuf::alloc(rows * self.heads * UPDATES * 4)?,
+        })
+    }
+
+    fn floor_ptr(&self) -> *const f32 {
+        self.decay_floor.as_ref().map_or(core::ptr::null(), |f| f as *const f32)
+    }
+
+    fn check_heads(&self, kernel: &str) -> Result<(), CudaError> {
+        crate::nck_geom::check(kernel, "GDP head count", self.heads, &Self::BUILT_HEADS)
+    }
+
+    /// The head count is built and `rec` holds its rows at this head count.
+    fn check(&self, rec: &Record, kernel: &str) -> Result<(), CudaError> {
+        self.check_heads(kernel)?;
+        need(&rec.q, rec.rows * self.q_dim() * 4, "record q");
+        need(&rec.k, rec.rows * self.k_dim() * 4, "record k");
+        need(&rec.v, rec.rows * self.v_dim() * 2, "record v");
+        need(&rec.g_decay, rec.rows * self.heads * 4, "record decay");
+        need(&rec.beta, rec.rows * self.heads * UPDATES * 4, "record beta");
+        Ok(())
+    }
+
+    fn check_inputs(&self, x: &PreInputs, rows: usize) {
+        need(x.qkv, rows * self.conv_dim() * 2, "qkv");
+        need(x.a, rows * self.heads * 2, "a");
+        need(x.b, rows * self.heads * UPDATES * 2, "b");
+    }
+
+    fn check_pre_weights(&self, w: &PreWeights) {
+        need(w.conv_w, self.conv_dim() * CONV_TAPS * 2, "conv_w");
+        need(w.a_log, self.heads * 4, "a_log");
+        need(w.dt_bias, self.heads * 4, "dt_bias");
+    }
+
+    fn check_batch(&self, b: &Batch) {
+        need(b.seq_start, (b.n_seq + 1) * 4, "seq_start");
+        need(b.slot, b.n_seq * 4, "slot");
+    }
+
+    /// Conv + SiLU, l2norm of q and k, and the gates for every row of the batch. Reads (never writes) `conv_pool`; fills `rec`
+    /// (`rec.rows >= batch.rows`).
+    pub fn pre(
+        &self,
+        stream: &Stream,
+        x: &PreInputs,
+        w: &PreWeights,
+        conv_pool: &DevBuf,
+        batch: &Batch<'_>,
+        rec: &mut Record,
+    ) -> Result<(), CudaError> {
+        assert!(rec.rows >= batch.rows, "gdp::pre: record has {} rows, batch {}", rec.rows, batch.rows);
+        self.check(rec, "gdp::pre")?;
+        self.check_inputs(x, batch.rows);
+        self.check_pre_weights(w);
+        self.check_batch(batch);
+        need(conv_pool, batch.n_slots * self.conv_slot_elems() * 2, "conv pool");
+        let rc = unsafe {
+            ffi::gb_gdp_pre(
+                self.heads as i32,
+                self.floor_ptr(),
+                x.qkv.ptr(),
+                x.a.ptr(),
+                x.b.ptr(),
+                w.conv_w.ptr(),
+                w.a_log.ptr() as *const f32,
+                w.dt_bias.ptr() as *const f32,
+                conv_pool.ptr(),
+                batch.seq_start.ptr() as *const i32,
+                batch.slot.ptr() as *const i32,
+                batch.n_seq as i32,
+                batch.rows as i32,
+                rec.q.ptr() as *mut f32,
+                rec.k.ptr() as *mut f32,
+                rec.v.ptr(),
+                rec.g_decay.ptr() as *mut f32,
+                rec.beta.ptr() as *mut f32,
+                stream.raw(),
+            )
+        };
+        CudaError::check(rc)
+    }
+
+    /// The recurrence over every sequence's rows from its committed state, which is read and never written. `o` bf16
+    /// `[rows, heads, 64]`.
+    pub fn window(
+        &self,
+        stream: &Stream,
+        rec: &Record,
+        s_pool: &DevBuf,
+        batch: &Batch<'_>,
+        o: &mut DevBuf,
+    ) -> Result<(), CudaError> {
+        self.window_tiled(stream, rec, s_pool, batch, o, WindowTile::Auto)
+    }
+
+    /// [`Gdp::window`] with the kernel's tile chosen by the caller (benchmarks and the tile-invariance test).
+    pub fn window_tiled(
+        &self,
+        stream: &Stream,
+        rec: &Record,
+        s_pool: &DevBuf,
+        batch: &Batch<'_>,
+        o: &mut DevBuf,
+        tile: WindowTile,
+    ) -> Result<(), CudaError> {
+        assert!(rec.rows >= batch.rows, "gdp::window: record has {} rows, batch {}", rec.rows, batch.rows);
+        self.check(rec, "gdp::window")?;
+        self.check_batch(batch);
+        need(s_pool, batch.n_slots * self.s_slot_elems() * 4, "S pool");
+        need(o, batch.rows * self.out_dim() * 2, "o");
+        let rc = unsafe {
+            ffi::gb_gdp_window(
+                self.heads as i32,
+                rec.q.ptr() as *const f32,
+                rec.k.ptr() as *const f32,
+                rec.v.ptr(),
+                rec.g_decay.ptr() as *const f32,
+                rec.beta.ptr() as *const f32,
+                s_pool.ptr() as *const f32,
+                batch.seq_start.ptr() as *const i32,
+                batch.slot.ptr() as *const i32,
+                batch.n_seq as i32,
+                o.ptr(),
+                tile.arg(),
+                stream.raw(),
+            )
+        };
+        CudaError::check(rc)
+    }
+
+    /// [`Gdp::window`] that first replays the commit the previous window still owes into `s_pool` (one read and one write of the
+    /// state a round instead of the window's read plus the commit's read and write). Equal, bit for bit, to
+    /// [`Gdp::commit_state`] of the owed rows followed by [`Gdp::window`].
+    pub fn window_owed(
+        &self,
+        stream: &Stream,
+        rec: &Record,
+        owed: &Owed<'_>,
+        s_pool: &mut DevBuf,
+        batch: &Batch<'_>,
+        o: &mut DevBuf,
+    ) -> Result<(), CudaError> {
+        assert!(rec.rows >= batch.rows, "gdp::window_owed: record has {} rows, batch {}", rec.rows, batch.rows);
+        self.check(rec, "gdp::window_owed")?;
+        self.check_batch(batch);
+        need(s_pool, batch.n_slots * self.s_slot_elems() * 4, "S pool");
+        need(o, batch.rows * self.out_dim() * 2, "o");
+        self.check(owed.rec, "gdp::window_owed")?;
+        need(owed.row0, batch.n_seq * 4, "owed row0");
+        need(owed.len, batch.n_seq * 4, "owed len");
+        need(owed.keep, batch.n_seq * 4, "owed keep");
+        let rc = unsafe {
+            ffi::gb_gdp_window_owed(
+                self.heads as i32,
+                rec.q.ptr() as *const f32,
+                rec.k.ptr() as *const f32,
+                rec.v.ptr(),
+                rec.g_decay.ptr() as *const f32,
+                rec.beta.ptr() as *const f32,
+                s_pool.ptr() as *mut f32,
+                batch.seq_start.ptr() as *const i32,
+                batch.slot.ptr() as *const i32,
+                batch.n_seq as i32,
+                o.ptr(),
+                owed.rec.k.ptr() as *const f32,
+                owed.rec.v.ptr(),
+                owed.rec.g_decay.ptr() as *const f32,
+                owed.rec.beta.ptr() as *const f32,
+                owed.row0.ptr() as *const i32,
+                owed.len.ptr() as *const i32,
+                owed.keep.ptr() as *const i32,
+                owed.rec.rows as i32,
+                WindowTile::Auto.arg(),
+                stream.raw(),
+            )
+        };
+        CudaError::check(rc)
+    }
+
+    /// Replays the first `keep[i]` rows (i32 `[n_seq]`) of each sequence into the S pool.
+    pub fn commit_state(
+        &self,
+        stream: &Stream,
+        rec: &Record,
+        s_pool: &mut DevBuf,
+        batch: &Batch<'_>,
+        keep: &DevBuf,
+    ) -> Result<(), CudaError> {
+        assert!(rec.rows >= batch.rows, "gdp::commit_state: record has {} rows, batch {}", rec.rows, batch.rows);
+        self.check(rec, "gdp::commit_state")?;
+        self.check_batch(batch);
+        need(s_pool, batch.n_slots * self.s_slot_elems() * 4, "S pool");
+        need(keep, batch.n_seq * 4, "keep");
+        let rc = unsafe {
+            ffi::gb_gdp_commit_state(
+                self.heads as i32,
+                rec.k.ptr() as *const f32,
+                rec.v.ptr(),
+                rec.g_decay.ptr() as *const f32,
+                rec.beta.ptr() as *const f32,
+                s_pool.ptr() as *mut f32,
+                batch.seq_start.ptr() as *const i32,
+                batch.slot.ptr() as *const i32,
+                keep.ptr() as *const i32,
+                batch.n_seq as i32,
+                stream.raw(),
+            )
+        };
+        CudaError::check(rc)
+    }
+
+    /// Advances the conv history by the first `keep[i]` pre-conv rows (`qkv`, as given to [`Gdp::pre`]) of each sequence.
+    pub fn commit_conv(
+        &self,
+        stream: &Stream,
+        qkv: &DevBuf,
+        conv_pool: &mut DevBuf,
+        batch: &Batch<'_>,
+        keep: &DevBuf,
+    ) -> Result<(), CudaError> {
+        self.check_heads("gdp::commit_conv")?;
+        self.check_batch(batch);
+        need(qkv, batch.rows * self.conv_dim() * 2, "qkv");
+        need(conv_pool, batch.n_slots * self.conv_slot_elems() * 2, "conv pool");
+        need(keep, batch.n_seq * 4, "keep");
+        let rc = unsafe {
+            ffi::gb_gdp_commit_conv(
+                self.heads as i32,
+                qkv.ptr(),
+                conv_pool.ptr(),
+                batch.seq_start.ptr() as *const i32,
+                batch.slot.ptr() as *const i32,
+                keep.ptr() as *const i32,
+                batch.n_seq as i32,
+                stream.raw(),
+            )
+        };
+        CudaError::check(rc)
+    }
+
+    /// [`Gdp::commit_state`] and [`Gdp::commit_conv`]: accept the first `keep[i]` rows of each sequence's window.
+    pub fn commit(
+        &self,
+        stream: &Stream,
+        rec: &Record,
+        qkv: &DevBuf,
+        s_pool: &mut DevBuf,
+        conv_pool: &mut DevBuf,
+        batch: &Batch<'_>,
+        keep: &DevBuf,
+    ) -> Result<(), CudaError> {
+        self.commit_state(stream, rec, s_pool, batch, keep)?;
+        self.commit_conv(stream, qkv, conv_pool, batch, keep)
+    }
+
+    /// Bytes of the workspace a [`Gdp::prefill`] of `rows` rows needs: one compact record, 1,440 bytes a head and row (the bf16 conv output of
+    /// q and k, a norm a unit, v, the gates), each part rounded up to 256 bytes. The chain normalises q and k while it stages
+    /// them, with `pre`'s own operations, so the bits are those of a [`Record`].
+    pub fn prefill_workspace_bytes(&self, rows: usize) -> usize {
+        unsafe { ffi::gb_gdp_prefill_workspace_bytes(self.heads as i32, rows as i32) }
+    }
+
+    /// Runs whole sequences: every row advances the state and the conv history. `o` bf16 `[rows, heads, 64]`. Bit-identical to
+    /// the serial decode path over the same rows, however the rows are cut into calls.
+    pub fn prefill(
+        &self,
+        stream: &Stream,
+        x: &PreInputs,
+        w: &PreWeights,
+        s_pool: &mut DevBuf,
+        conv_pool: &mut DevBuf,
+        batch: &Batch<'_>,
+        ws: &mut DevBuf,
+        o: &mut DevBuf,
+    ) -> Result<(), CudaError> {
+        self.prefill_tiled(stream, x, w, s_pool, conv_pool, batch, ws, o, ChainTile::Auto)
+    }
+
+    /// [`Gdp::prefill`] with the chain kernel's tile chosen by the caller (benchmarks and the tile-invariance test).
+    #[allow(clippy::too_many_arguments)]
+    pub fn prefill_tiled(
+        &self,
+        stream: &Stream,
+        x: &PreInputs,
+        w: &PreWeights,
+        s_pool: &mut DevBuf,
+        conv_pool: &mut DevBuf,
+        batch: &Batch<'_>,
+        ws: &mut DevBuf,
+        o: &mut DevBuf,
+        tile: ChainTile,
+    ) -> Result<(), CudaError> {
+        self.check_heads("gdp::prefill")?;
+        self.check_inputs(x, batch.rows);
+        self.check_pre_weights(w);
+        self.check_batch(batch);
+        need(o, batch.rows * self.out_dim() * 2, "o");
+        need(ws, self.prefill_workspace_bytes(batch.rows), "workspace");
+        need(s_pool, batch.n_slots * self.s_slot_elems() * 4, "S pool");
+        need(conv_pool, batch.n_slots * self.conv_slot_elems() * 2, "conv pool");
+        let rc = unsafe {
+            ffi::gb_gdp_prefill(
+                self.heads as i32,
+                self.floor_ptr(),
+                x.qkv.ptr(),
+                x.a.ptr(),
+                x.b.ptr(),
+                w.conv_w.ptr(),
+                w.a_log.ptr() as *const f32,
+                w.dt_bias.ptr() as *const f32,
+                s_pool.ptr() as *mut f32,
+                conv_pool.ptr(),
+                batch.seq_start.ptr() as *const i32,
+                batch.slot.ptr() as *const i32,
+                batch.n_seq as i32,
+                batch.rows as i32,
+                ws.ptr(),
+                o.ptr(),
+                tile.arg(),
+                stream.raw(),
+            )
+        };
+        CudaError::check(rc)
+    }
+
+    /// The output gate and group norm: `y = (t / sqrt(mean(t^2) + eps)) * w` with `t = o * silu(gate)`, per row and head over
+    /// the 64 values. `o`, `gate`, `y` bf16 `[rows, heads * 64]` (`y` must not alias the inputs), `w` f32 `[heads * 64]`.
+    pub fn out_norm(
+        &self,
+        stream: &Stream,
+        o: &DevBuf,
+        gate: &DevBuf,
+        w: &DevBuf,
+        eps: f32,
+        y: &mut DevBuf,
+        rows: usize,
+    ) -> Result<(), CudaError> {
+        self.check_heads("gdp::out_norm")?;
+        need(o, rows * self.out_dim() * 2, "o");
+        need(gate, rows * self.out_dim() * 2, "gate");
+        need(w, self.out_dim() * 4, "norm weight");
+        need(y, rows * self.out_dim() * 2, "y");
+        let rc = unsafe {
+            ffi::gb_gdp_out_norm(
+                self.heads as i32,
+                o.ptr(),
+                gate.ptr(),
+                w.ptr() as *const f32,
+                eps,
+                y.ptr(),
+                rows as i32,
+                stream.raw(),
+            )
+        };
+        CudaError::check(rc)
+    }
 }
 
 /// Conv + SiLU, l2norm of q and k, and the gates for every row of the batch. Reads (never writes) `conv_pool`; fills `rec`
@@ -323,39 +731,13 @@ pub fn pre(
     batch: &Batch<'_>,
     rec: &mut Record,
 ) -> Result<(), CudaError> {
-    assert!(rec.rows >= batch.rows, "gdp::pre: record has {} rows, batch {}", rec.rows, batch.rows);
-    check_inputs(x, batch.rows);
-    check_pre_weights(w);
-    check_batch(batch);
-    need(conv_pool, batch.n_slots * CONV_SLOT_ELEMS * 2, "conv pool");
-    let rc = unsafe {
-        ffi::gb_gdp_pre(
-            x.qkv.ptr(),
-            x.a.ptr(),
-            x.b.ptr(),
-            w.conv_w.ptr(),
-            w.a_log.ptr() as *const f32,
-            w.dt_bias.ptr() as *const f32,
-            conv_pool.ptr(),
-            batch.seq_start.ptr() as *const i32,
-            batch.slot.ptr() as *const i32,
-            batch.n_seq as i32,
-            batch.rows as i32,
-            rec.q.ptr() as *mut f32,
-            rec.k.ptr() as *mut f32,
-            rec.v.ptr(),
-            rec.g_decay.ptr() as *mut f32,
-            rec.beta.ptr() as *mut f32,
-            stream.raw(),
-        )
-    };
-    CudaError::check(rc)
+    Gdp::NANO.pre(stream, x, w, conv_pool, batch, rec)
 }
 
 /// The recurrence over every sequence's rows from its committed state, which is read and never written. `o` bf16
 /// `[rows, 24, 64]`.
 pub fn window(stream: &Stream, rec: &Record, s_pool: &DevBuf, batch: &Batch<'_>, o: &mut DevBuf) -> Result<(), CudaError> {
-    window_tiled(stream, rec, s_pool, batch, o, WindowTile::Auto)
+    Gdp::NANO.window(stream, rec, s_pool, batch, o)
 }
 
 /// [`window`] with the kernel's tile chosen by the caller (benchmarks and the tile-invariance test).
@@ -367,27 +749,7 @@ pub fn window_tiled(
     o: &mut DevBuf,
     tile: WindowTile,
 ) -> Result<(), CudaError> {
-    assert!(rec.rows >= batch.rows, "gdp::window: record has {} rows, batch {}", rec.rows, batch.rows);
-    check_batch(batch);
-    need(s_pool, batch.n_slots * S_SLOT_ELEMS * 4, "S pool");
-    need(o, batch.rows * OUT_DIM * 2, "o");
-    let rc = unsafe {
-        ffi::gb_gdp_window(
-            rec.q.ptr() as *const f32,
-            rec.k.ptr() as *const f32,
-            rec.v.ptr(),
-            rec.g_decay.ptr() as *const f32,
-            rec.beta.ptr() as *const f32,
-            s_pool.ptr() as *const f32,
-            batch.seq_start.ptr() as *const i32,
-            batch.slot.ptr() as *const i32,
-            batch.n_seq as i32,
-            o.ptr(),
-            tile.arg(),
-            stream.raw(),
-        )
-    };
-    CudaError::check(rc)
+    Gdp::NANO.window_tiled(stream, rec, s_pool, batch, o, tile)
 }
 
 /// [`window`] that first replays the commit the previous window still owes into `s_pool` (one read and one write of the
@@ -401,38 +763,7 @@ pub fn window_owed(
     batch: &Batch<'_>,
     o: &mut DevBuf,
 ) -> Result<(), CudaError> {
-    assert!(rec.rows >= batch.rows, "gdp::window_owed: record has {} rows, batch {}", rec.rows, batch.rows);
-    check_batch(batch);
-    need(s_pool, batch.n_slots * S_SLOT_ELEMS * 4, "S pool");
-    need(o, batch.rows * OUT_DIM * 2, "o");
-    need(owed.row0, batch.n_seq * 4, "owed row0");
-    need(owed.len, batch.n_seq * 4, "owed len");
-    need(owed.keep, batch.n_seq * 4, "owed keep");
-    let rc = unsafe {
-        ffi::gb_gdp_window_owed(
-            rec.q.ptr() as *const f32,
-            rec.k.ptr() as *const f32,
-            rec.v.ptr(),
-            rec.g_decay.ptr() as *const f32,
-            rec.beta.ptr() as *const f32,
-            s_pool.ptr() as *mut f32,
-            batch.seq_start.ptr() as *const i32,
-            batch.slot.ptr() as *const i32,
-            batch.n_seq as i32,
-            o.ptr(),
-            owed.rec.k.ptr() as *const f32,
-            owed.rec.v.ptr(),
-            owed.rec.g_decay.ptr() as *const f32,
-            owed.rec.beta.ptr() as *const f32,
-            owed.row0.ptr() as *const i32,
-            owed.len.ptr() as *const i32,
-            owed.keep.ptr() as *const i32,
-            owed.rec.rows as i32,
-            WindowTile::Auto.arg(),
-            stream.raw(),
-        )
-    };
-    CudaError::check(rc)
+    Gdp::NANO.window_owed(stream, rec, owed, s_pool, batch, o)
 }
 
 /// Replays the first `keep[i]` rows (i32 `[n_seq]`) of each sequence into the S pool.
@@ -443,25 +774,7 @@ pub fn commit_state(
     batch: &Batch<'_>,
     keep: &DevBuf,
 ) -> Result<(), CudaError> {
-    assert!(rec.rows >= batch.rows, "gdp::commit_state: record has {} rows, batch {}", rec.rows, batch.rows);
-    check_batch(batch);
-    need(s_pool, batch.n_slots * S_SLOT_ELEMS * 4, "S pool");
-    need(keep, batch.n_seq * 4, "keep");
-    let rc = unsafe {
-        ffi::gb_gdp_commit_state(
-            rec.k.ptr() as *const f32,
-            rec.v.ptr(),
-            rec.g_decay.ptr() as *const f32,
-            rec.beta.ptr() as *const f32,
-            s_pool.ptr() as *mut f32,
-            batch.seq_start.ptr() as *const i32,
-            batch.slot.ptr() as *const i32,
-            keep.ptr() as *const i32,
-            batch.n_seq as i32,
-            stream.raw(),
-        )
-    };
-    CudaError::check(rc)
+    Gdp::NANO.commit_state(stream, rec, s_pool, batch, keep)
 }
 
 /// Advances the conv history by the first `keep[i]` pre-conv rows (`qkv`, as given to [`pre`]) of each sequence.
@@ -472,22 +785,7 @@ pub fn commit_conv(
     batch: &Batch<'_>,
     keep: &DevBuf,
 ) -> Result<(), CudaError> {
-    check_batch(batch);
-    need(qkv, batch.rows * CONV_DIM * 2, "qkv");
-    need(conv_pool, batch.n_slots * CONV_SLOT_ELEMS * 2, "conv pool");
-    need(keep, batch.n_seq * 4, "keep");
-    let rc = unsafe {
-        ffi::gb_gdp_commit_conv(
-            qkv.ptr(),
-            conv_pool.ptr(),
-            batch.seq_start.ptr() as *const i32,
-            batch.slot.ptr() as *const i32,
-            keep.ptr() as *const i32,
-            batch.n_seq as i32,
-            stream.raw(),
-        )
-    };
-    CudaError::check(rc)
+    Gdp::NANO.commit_conv(stream, qkv, conv_pool, batch, keep)
 }
 
 /// [`commit_state`] and [`commit_conv`]: accept the first `keep[i]` rows of each sequence's window.
@@ -500,15 +798,14 @@ pub fn commit(
     batch: &Batch<'_>,
     keep: &DevBuf,
 ) -> Result<(), CudaError> {
-    commit_state(stream, rec, s_pool, batch, keep)?;
-    commit_conv(stream, qkv, conv_pool, batch, keep)
+    Gdp::NANO.commit(stream, rec, qkv, s_pool, conv_pool, batch, keep)
 }
 
 /// Bytes of the workspace a [`prefill`] of `rows` rows needs: one compact record, 34,560 bytes a row (the bf16 conv output of
 /// q and k, a norm a unit, v, the gates), each part rounded up to 256 bytes. The chain normalises q and k while it stages
 /// them, with `pre`'s own operations, so the bits are those of a [`Record`].
 pub fn prefill_workspace_bytes(rows: usize) -> usize {
-    unsafe { ffi::gb_gdp_prefill_workspace_bytes(rows as i32) }
+    Gdp::NANO.prefill_workspace_bytes(rows)
 }
 
 /// Runs whole sequences: every row advances the state and the conv history. `o` bf16 `[rows, 24, 64]`. Bit-identical to
@@ -523,7 +820,7 @@ pub fn prefill(
     ws: &mut DevBuf,
     o: &mut DevBuf,
 ) -> Result<(), CudaError> {
-    prefill_tiled(stream, x, w, s_pool, conv_pool, batch, ws, o, ChainTile::Auto)
+    Gdp::NANO.prefill(stream, x, w, s_pool, conv_pool, batch, ws, o)
 }
 
 /// [`prefill`] with the chain kernel's tile chosen by the caller (benchmarks and the tile-invariance test).
@@ -539,34 +836,7 @@ pub fn prefill_tiled(
     o: &mut DevBuf,
     tile: ChainTile,
 ) -> Result<(), CudaError> {
-    check_inputs(x, batch.rows);
-    check_pre_weights(w);
-    check_batch(batch);
-    need(o, batch.rows * OUT_DIM * 2, "o");
-    need(ws, prefill_workspace_bytes(batch.rows), "workspace");
-    need(s_pool, batch.n_slots * S_SLOT_ELEMS * 4, "S pool");
-    need(conv_pool, batch.n_slots * CONV_SLOT_ELEMS * 2, "conv pool");
-    let rc = unsafe {
-        ffi::gb_gdp_prefill(
-            x.qkv.ptr(),
-            x.a.ptr(),
-            x.b.ptr(),
-            w.conv_w.ptr(),
-            w.a_log.ptr() as *const f32,
-            w.dt_bias.ptr() as *const f32,
-            s_pool.ptr() as *mut f32,
-            conv_pool.ptr(),
-            batch.seq_start.ptr() as *const i32,
-            batch.slot.ptr() as *const i32,
-            batch.n_seq as i32,
-            batch.rows as i32,
-            ws.ptr(),
-            o.ptr(),
-            tile.arg(),
-            stream.raw(),
-        )
-    };
-    CudaError::check(rc)
+    Gdp::NANO.prefill_tiled(stream, x, w, s_pool, conv_pool, batch, ws, o, tile)
 }
 
 /// The output gate and group norm: `y = (t / sqrt(mean(t^2) + eps)) * w` with `t = o * silu(gate)`, per row and head over
@@ -580,12 +850,7 @@ pub fn out_norm(
     y: &mut DevBuf,
     rows: usize,
 ) -> Result<(), CudaError> {
-    need(o, rows * OUT_DIM * 2, "o");
-    need(gate, rows * OUT_DIM * 2, "gate");
-    need(w, OUT_DIM * 4, "norm weight");
-    need(y, rows * OUT_DIM * 2, "y");
-    let rc = unsafe { ffi::gb_gdp_out_norm(o.ptr(), gate.ptr(), w.ptr() as *const f32, eps, y.ptr(), rows as i32, stream.raw()) };
-    CudaError::check(rc)
+    Gdp::NANO.out_norm(stream, o, gate, w, eps, y, rows)
 }
 
 /// The GDP arithmetic on the host, op for op what the kernels do: f32, the same reduction tree, fused multiply-adds where
@@ -653,30 +918,45 @@ pub mod reference {
         pub fn rows(&self) -> usize {
             self.g.len() / HEADS
         }
+
+        /// Heads `h0..h0 + heads` of a record of `all` heads.
+        pub fn heads_of(&self, all: usize, h0: usize, heads: usize) -> HostRecord {
+            fn cut<T: Copy>(v: &[T], all: usize, h0: usize, heads: usize, width: usize) -> Vec<T> {
+                v.chunks(all * width).flat_map(|r| r[h0 * width..(h0 + heads) * width].iter().copied()).collect()
+            }
+            HostRecord {
+                q: cut(&self.q, all, h0, heads, KEY_DIM),
+                k: cut(&self.k, all, h0, heads, UPDATES * KEY_DIM),
+                v: cut(&self.v, all, h0, heads, UPDATES * VALUE_DIM),
+                g: cut(&self.g, all, h0, heads, 1),
+                beta: cut(&self.beta, all, h0, heads, UPDATES),
+            }
+        }
     }
 
-    /// Conv + SiLU of one sequence's rows, rounded to bf16 once: `[rows, 16896]`. fp32 products accumulated oldest tap
-    /// first; `conv_state` bf16 `[3, 16896]` (oldest first) stands in for the rows before the first.
+    /// Conv + SiLU of one sequence's rows, rounded to bf16 once: `[rows, channels]`, the channels taken from the state's length. fp32 products accumulated oldest tap
+    /// first; `conv_state` bf16 `[3, channels]` (oldest first) stands in for the rows before the first.
     pub fn conv_silu(qkv: &[u16], conv_w: &[u16], conv_state: &[u16]) -> Vec<u16> {
-        let rows = qkv.len() / CONV_DIM;
-        assert_eq!(qkv.len(), rows * CONV_DIM);
-        assert_eq!(conv_w.len(), CONV_DIM * CONV_TAPS);
-        assert_eq!(conv_state.len(), CONV_SLOT_ELEMS);
+        let conv_dim = conv_state.len() / CONV_STATE_ROWS;
+        let rows = qkv.len() / conv_dim;
+        assert_eq!(qkv.len(), rows * conv_dim);
+        assert_eq!(conv_w.len(), conv_dim * CONV_TAPS);
+        assert_eq!(conv_state.len(), CONV_STATE_ROWS * conv_dim);
         let x = |t: isize, ch: usize| -> f32 {
             if t >= 0 {
-                bf16_to_f32(qkv[t as usize * CONV_DIM + ch])
+                bf16_to_f32(qkv[t as usize * conv_dim + ch])
             } else {
-                bf16_to_f32(conv_state[(3 + t) as usize * CONV_DIM + ch])
+                bf16_to_f32(conv_state[(3 + t) as usize * conv_dim + ch])
             }
         };
-        let mut c = vec![0u16; rows * CONV_DIM];
+        let mut c = vec![0u16; rows * conv_dim];
         for t in 0..rows {
-            for ch in 0..CONV_DIM {
+            for ch in 0..conv_dim {
                 let mut acc = 0f32;
                 for j in 0..CONV_TAPS {
                     acc += x(t as isize - 3 + j as isize, ch) * bf16_to_f32(conv_w[ch * CONV_TAPS + j]);
                 }
-                c[t * CONV_DIM + ch] = f32_to_bf16(acc / (1.0 + (-acc).exp()));
+                c[t * conv_dim + ch] = f32_to_bf16(acc / (1.0 + (-acc).exp()));
             }
         }
         c
@@ -693,48 +973,64 @@ pub mod reference {
         dt_bias: &[f32],
         conv_state: &[u16],
     ) -> HostRecord {
-        let rows = a.len() / HEADS;
-        assert_eq!(qkv.len(), rows * CONV_DIM);
-        assert_eq!(b.len(), rows * HEADS * UPDATES);
+        pre_for(Gdp::NANO, qkv, a, b, conv_w, a_log, dt_bias, conv_state)
+    }
+
+    /// [`pre`] at `gdp`'s head count and decay bound.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pre_for(
+        gdp: Gdp,
+        qkv: &[u16],
+        a: &[u16],
+        b: &[u16],
+        conv_w: &[u16],
+        a_log: &[f32],
+        dt_bias: &[f32],
+        conv_state: &[u16],
+    ) -> HostRecord {
+        let rows = a.len() / gdp.heads;
+        assert_eq!(qkv.len(), rows * gdp.conv_dim());
+        assert_eq!(b.len(), rows * gdp.heads * UPDATES);
         let conv = conv_silu(qkv, conv_w, conv_state);
         let mut r = HostRecord {
-            q: vec![0.0; rows * Q_DIM],
-            k: vec![0.0; rows * K_DIM],
-            v: vec![0; rows * V_DIM],
-            g: vec![0.0; rows * HEADS],
-            beta: vec![0.0; rows * HEADS * UPDATES],
+            q: vec![0.0; rows * gdp.q_dim()],
+            k: vec![0.0; rows * gdp.k_dim()],
+            v: vec![0; rows * gdp.v_dim()],
+            g: vec![0.0; rows * gdp.heads],
+            beta: vec![0.0; rows * gdp.heads * UPDATES],
         };
         for t in 0..rows {
-            let c: Vec<f32> = conv[t * CONV_DIM..(t + 1) * CONV_DIM].iter().map(|&x| bf16_to_f32(x)).collect();
+            let c: Vec<f32> = conv[t * gdp.conv_dim()..(t + 1) * gdp.conv_dim()].iter().map(|&x| bf16_to_f32(x)).collect();
             // q and k: units of 128 channels, l2-normalised
-            for unit in 0..(Q_DIM + K_DIM) / KEY_DIM {
+            for unit in 0..(gdp.q_dim() + gdp.k_dim()) / KEY_DIM {
                 let seg = &c[unit * KEY_DIM..(unit + 1) * KEY_DIM];
                 let mut sq = [0f32; KEY_DIM];
                 for i in 0..KEY_DIM {
                     sq[i] = seg[i] * seg[i];
                 }
                 let nrm = (tree_sum(&sq) + L2_EPS).sqrt();
-                if unit < HEADS {
+                if unit < gdp.heads {
                     for i in 0..KEY_DIM {
-                        r.q[(t * HEADS + unit) * KEY_DIM + i] = (seg[i] / nrm) * Q_SCALE;
+                        r.q[(t * gdp.heads + unit) * KEY_DIM + i] = (seg[i] / nrm) * Q_SCALE;
                     }
                 } else {
-                    let ku = unit - HEADS;
+                    let ku = unit - gdp.heads;
                     for i in 0..KEY_DIM {
-                        r.k[(t * HEADS * UPDATES + ku) * KEY_DIM + i] = seg[i] / nrm;
+                        r.k[(t * gdp.heads * UPDATES + ku) * KEY_DIM + i] = seg[i] / nrm;
                     }
                 }
             }
-            for i in 0..V_DIM {
-                r.v[t * V_DIM + i] = f32_to_bf16(c[Q_DIM + K_DIM + i]);
+            for i in 0..gdp.v_dim() {
+                r.v[t * gdp.v_dim() + i] = f32_to_bf16(c[gdp.q_dim() + gdp.k_dim() + i]);
             }
-            for h in 0..HEADS {
-                let av = bf16_to_f32(a[t * HEADS + h]) + dt_bias[h];
+            for h in 0..gdp.heads {
+                let av = bf16_to_f32(a[t * gdp.heads + h]) + dt_bias[h];
                 let sp = if av > 20.0 { av } else { av.exp().ln_1p() };
-                r.g[t * HEADS + h] = (-a_log[h].exp() * sp).exp();
+                let ld = -a_log[h].exp() * sp;
+                r.g[t * gdp.heads + h] = gdp.decay_floor.map_or(ld, |f| if ld < f { f } else { ld }).exp();
                 for j in 0..UPDATES {
-                    let bv = bf16_to_f32(b[(t * HEADS + h) * UPDATES + j]);
-                    r.beta[(t * HEADS + h) * UPDATES + j] = 1.0 / (1.0 + (-bv).exp());
+                    let bv = bf16_to_f32(b[(t * gdp.heads + h) * UPDATES + j]);
+                    r.beta[(t * gdp.heads + h) * UPDATES + j] = 1.0 / (1.0 + (-bv).exp());
                 }
             }
         }
@@ -744,10 +1040,15 @@ pub mod reference {
     /// One token (record row `row`) on one slot's state `s` (`[24][64][128]`): the decay, the three updates, and the
     /// output `[24][64]` in bf16.
     pub fn token(s: &mut [f32], rec: &HostRecord, row: usize) -> Vec<u16> {
-        assert_eq!(s.len(), S_SLOT_ELEMS);
-        let mut o = vec![0u16; OUT_DIM];
-        for h in 0..HEADS {
-            let rh = row * HEADS + h;
+        token_for(Gdp::NANO, s, rec, row)
+    }
+
+    /// [`token`] at `gdp`'s head count.
+    pub fn token_for(gdp: Gdp, s: &mut [f32], rec: &HostRecord, row: usize) -> Vec<u16> {
+        assert_eq!(s.len(), gdp.s_slot_elems());
+        let mut o = vec![0u16; gdp.out_dim()];
+        for h in 0..gdp.heads {
+            let rh = row * gdp.heads + h;
             let g = rec.g[rh];
             let q = &rec.q[rh * KEY_DIM..(rh + 1) * KEY_DIM];
             for r in 0..VALUE_DIM {
@@ -773,17 +1074,16 @@ pub mod reference {
 
     /// The conv history after `n` more pre-conv rows: the last 3 rows of `concat(old, qkv[..n])`.
     pub fn conv_commit(old: &[u16], qkv: &[u16], n: usize) -> Vec<u16> {
-        assert_eq!(old.len(), CONV_SLOT_ELEMS);
         let mut all = old.to_vec();
-        all.extend_from_slice(&qkv[..n * CONV_DIM]);
-        all[all.len() - CONV_SLOT_ELEMS..].to_vec()
+        all.extend_from_slice(&qkv[..n * (old.len() / CONV_STATE_ROWS)]);
+        all[all.len() - old.len()..].to_vec()
     }
 
     /// The output gate and group norm of [`super::out_norm`] (host `exp` in the SiLU, so compared numerically).
     pub fn out_norm(o: &[u16], gate: &[u16], w: &[f32], eps: f32) -> Vec<u16> {
         assert_eq!(o.len(), gate.len());
-        assert_eq!(o.len() % OUT_DIM, 0);
-        assert_eq!(w.len(), OUT_DIM);
+        assert_eq!(o.len() % w.len(), 0);
+        assert_eq!(w.len() % VALUE_DIM, 0);
         let mut y = vec![0u16; o.len()];
         for g0 in (0..o.len()).step_by(VALUE_DIM) {
             let mut t = [0f32; VALUE_DIM];
@@ -797,7 +1097,7 @@ pub mod reference {
             }
             let nrm = (butterfly(p) * (1.0 / VALUE_DIM as f32) + eps).sqrt();
             for i in 0..VALUE_DIM {
-                y[g0 + i] = f32_to_bf16((t[i] / nrm) * w[g0 % OUT_DIM + i]);
+                y[g0 + i] = f32_to_bf16((t[i] / nrm) * w[g0 % w.len() + i]);
             }
         }
         y

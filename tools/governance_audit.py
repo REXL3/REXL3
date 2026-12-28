@@ -65,7 +65,13 @@ def check_releases(repo_root, repo, token, releases=None):
     return problems
 
 
-def check_merged_prs(repo_root, repo, token, owners, *, since=None, pulls=None, reviews_for=None):
+def check_merged_prs(repo_root, repo, token, owners, *, since=None, pulls=None, reviews_for=None, merger_for=None):
+    """Every merge into main in the window has a non-author maintainer's approval or an incident record.
+
+    Once tested updates are on (`updates/main.json` in repo_root), a maintainer's own `engine/<topic>` pull request may be
+    merged by either maintainer without one: then the person who merged it must be a maintainer. Release and model
+    pull requests, and pull requests by anyone else, keep needing the approval."""
+    updates_on = (repo_root / 'updates/main.json').is_file()
     if since is None:
         since = days_ago(14)
     if pulls is None:
@@ -94,6 +100,11 @@ def check_merged_prs(repo_root, repo, token, owners, *, since=None, pulls=None, 
         reviews = reviews_for(number) if reviews_for is not None else fetch_reviews(repo, number, token)
         approved = any(r.get('state') == 'APPROVED' and r.get('user', {}).get('login') not in (None, author)
                        and r.get('user', {}).get('login') in owners for r in reviews)
+        if (not approved and updates_on and author in owners
+                and str((pull.get('head') or {}).get('ref') or '').startswith('engine/')):
+            merger = (merger_for(number) if merger_for is not None else
+                      (api_json(f'/repos/{repo}/pulls/{number}', token).get('merged_by') or {}).get('login'))
+            approved = merger in owners
         if not approved and not incident_covers(incidents, number):
             problems.append(f'PR #{number} merged without an approving review by a non-author maintainer and is not listed in an incident record')
     return problems

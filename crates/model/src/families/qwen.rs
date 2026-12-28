@@ -101,6 +101,9 @@ impl ModelFamily for QwenFamily {
         })
     }
 
+    fn kv_tokens_adjustable(&self) -> bool {
+        true
+    }
     /// Qwen snapshots the GDN state, the conv history, the draft's context window and the KV pages of a prompt (`serve::build_engine`).
     fn prefix_cache(&self) -> bool {
         true
@@ -120,6 +123,21 @@ impl ModelFamily for QwenFamily {
             return Ok(Box::new(crate::families::minicpmv4_7::engine::build_engine(ctx.options)?));
         }
         let engine: crate::serve::QwenEngine = crate::serve::build_engine(ctx.options)?;
+        Ok(Box::new(engine))
+    }
+
+    /// The boot's build: the Qwen3.8 engine from the pack gate's scan, which it would otherwise repeat (the MiniCPM-V path scans its own).
+    fn build_scanned(
+        &self,
+        plan: FamilyPlan,
+        ctx: &BuildCtx<'_>,
+        scanned: crate::serve::ScannedPacks,
+    ) -> Result<Box<dyn ServeEngine>, ModelError> {
+        if !plan.missing_components().is_empty() || is_qwen3_5_moe(&plan.dir) {
+            drop(scanned);
+            return self.build(plan, ctx);
+        }
+        let engine: crate::serve::QwenEngine = crate::serve::build_engine_scanned(ctx.options, scanned)?;
         Ok(Box::new(engine))
     }
 

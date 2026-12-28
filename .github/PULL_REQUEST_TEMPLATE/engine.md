@@ -6,6 +6,9 @@
 
 <!-- What changes, why, and which part of production it touches: tools, workflows, policy, docs, templates. Scope: anything except `runtimes/*/*/v*/**` and `runtimes/templates/APPROVALS.json` (CONTRIBUTING.md section 3). -->
 
+<!-- A new model that is not validated yet: put this line at the top of the description, outside any comment (CONTRIBUTING.md section 11.3):
+This PR is experimental and may encounter bugs and or issues as it has not gone through our full validation suite. -->
+
 ## How it was checked
 
 Run on this head commit (SHA: ), with `umask 022`; paste the output:

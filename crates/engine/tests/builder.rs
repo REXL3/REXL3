@@ -116,6 +116,15 @@ fn a_pool_and_a_store_that_disagree_are_a_warning_and_the_engine_is_built() {
         Box::new(|| Box::new(NoDrafts)),
     );
     assert!(b.findings().is_empty(), "{:?}", b.findings());
+    // a group of nodes that took fewer slots than this one planned: the pools say the count the backend was given
+    let group = CacheBudget { snapshot_slots: 2, ..cache };
+    let b = EngineBuilder::new(
+        backend().with_prefix_cache(group, PrefixFault::None),
+        planned(cache).with_snapshot_slots(2),
+        cfg(),
+        Box::new(|| Box::new(NoDrafts)),
+    );
+    assert!(b.findings().is_empty(), "{:?}", b.findings());
     let by_hand = Pools::for_tests(Admission::new(1 << 24, 0, mm(), 2).unwrap());
     let b = EngineBuilder::new(
         backend().with_prefix_cache(cache, PrefixFault::None),

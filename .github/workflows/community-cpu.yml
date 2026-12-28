@@ -7,7 +7,9 @@ name: community-cpu
 # (community-intake, from the protected base), which fails any outside pull request that touches `.github/`. The
 # toolchain, build settings and every existing test and fixture are taken from the protected base by
 # base/tools/community_cpu_overlay.py before anything builds; it also writes empty stand-ins for the few binary
-# fixtures the public tree leaves out but the source includes at compile time. The pull request's own Cargo manifests
+# fixtures the public tree leaves out but the source includes at compile time. A maintainer's pull request (an owner in
+# the base's CODEOWNERS) keeps its own tests and settings, because an engine update changes them together with the code;
+# the run lists the ones it changes. The pull request's own Cargo manifests
 # still decide which crates and test targets are built (a manifest change is flagged by the intake check for a
 # maintainer to read), and unit tests inside source files are its own: a pass here is evidence, not proof that no test
 # was weakened.
@@ -75,10 +77,13 @@ jobs:
           persist-credentials: false
       - name: Take toolchain, settings, tests and fixtures from the base
         id: overlay
+        env:
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
         run: |
           set -euo pipefail
           umask 022
-          python3 -B -E -s base/tools/community_cpu_overlay.py --base base --candidate candidate
+          python3 -B -E -s base/tools/community_cpu_overlay.py --base base --candidate candidate \
+            --author "$PR_AUTHOR" --skips-out skips.txt
       - name: Pinned toolchain (from the base)
         id: toolchain
         working-directory: candidate
@@ -99,13 +104,13 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- --cap-lints warn
       - name: CPU workspace tests
         if: ${{ !cancelled() && steps.overlay.outcome == 'success' && steps.toolchain.outcome == 'success' }}
-        # Tests bound by wall-clock time or reading a fixture the public tree leaves out are skipped here (the list comes
-        # from the base); see that file.
+        # Tests bound by wall-clock time or reading a fixture the public tree leaves out are skipped here
+        # (tools/community_cpu_skips.txt of the base, or of a maintainer's pull request; the overlay step wrote it).
         working-directory: candidate
         env:
           REXL3_COMMIT: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
           skips=()
-          while read -r name; do skips+=(--skip "$name"); done < <(grep -v -E '^[[:space:]]*(#|$)' ../base/tools/community_cpu_skips.txt)
+          while read -r name; do skips+=(--skip "$name"); done < ../skips.txt
           cargo test --locked --workspace --no-fail-fast -- "${skips[@]}"

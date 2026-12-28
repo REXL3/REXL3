@@ -524,20 +524,33 @@ fn http2_is_not_spoken_and_the_attempt_leaves_nothing_open() {
 #[test]
 fn a_huge_max_tokens_is_clamped_to_the_window_and_the_reply_ends_at_length() {
     let _g = serial();
+    const WINDOW: usize = 256;
+    // the room the prompt leaves. The mock answers at once and the engine never waits for the reader, so a reply of more than
+    // `flow::CAPACITY` messages, its end included, is failed `503` whenever a busy machine does not run the reader in time
+    const NEW: usize = 40;
+    const _: () = assert!(NEW < gb_server::flow::CAPACITY);
     let s = start(Opts {
-        max_model_len: 256,
-        kv_tokens: 256,
+        max_model_len: WINDOW,
+        kv_tokens: WINDOW,
         slots: 2,
         mock: MockOptions { vocab: 4096, ..Default::default() },
         ..Opts::default()
     });
+    let ask = |letters: usize, mt: &Value| {
+        chat(
+            s.port,
+            json!({"messages": [{"role": "user", "content": "x".repeat(letters)}], "max_tokens": mt, "temperature": 0.0}),
+        )
+    };
+    let used = |r: &Reply, k: &str| r.json()["usage"][k].as_u64().unwrap() as usize;
+    // the mock's tokenizer has a token a byte: one letter more is one token more
+    let around = used(&ask(1, &json!(1)), "prompt_tokens") - 1;
     for mt in [json!(1_000_000), json!(u64::MAX), json!(1e30), json!(1.0e19), json!(9007199254740993u64)] {
-        let r = chat(s.port, json!({"max_tokens": mt.clone(), "temperature": 0.0}));
+        let r = ask(WINDOW - NEW - around, &mt);
         assert_eq!(r.status, 200, "max_tokens {mt}: {}", r.body);
-        let v = r.json();
-        assert_eq!(v["choices"][0]["finish_reason"], "length", "{mt}");
-        let (p, c) = (v["usage"]["prompt_tokens"].as_u64().unwrap(), v["usage"]["completion_tokens"].as_u64().unwrap());
-        assert_eq!(p + c, 256, "max_tokens {mt} ran to the window and no further");
+        assert_eq!(r.json()["choices"][0]["finish_reason"], "length", "{mt}");
+        let got = (used(&r, "prompt_tokens"), used(&r, "completion_tokens"));
+        assert_eq!(got, (WINDOW - NEW, NEW), "max_tokens {mt} ran to the window and no further");
     }
     // a value that is not a count at all is a 400, not a clamp
     for mt in [json!(0), json!(-5), json!(0.5), json!("many"), json!([5]), json!({"n": 5})] {

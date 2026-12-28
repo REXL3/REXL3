@@ -115,6 +115,12 @@ impl ModelFamily for MiniCpm5MoeFamily {
         true
     }
 
+    /// `--kv-tokens` sizes the shared KV pool (`boot::plan_boot` reads `ServeOptions::kv_tokens` through
+    /// `requested_kv_tokens_for_window`); a family that left this false would refuse the flag the planner already honours.
+    fn kv_tokens_adjustable(&self) -> bool {
+        true
+    }
+
     fn build(&self, plan: FamilyPlan, ctx: &BuildCtx<'_>) -> Result<Box<dyn ServeEngine>, ModelError> {
         if !plan.missing_components().is_empty() {
             return Err(plan.not_built("MiniCPM5-MoE engine"));

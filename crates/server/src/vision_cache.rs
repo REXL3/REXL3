@@ -43,6 +43,26 @@ pub fn digest(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
+/// The name of an image in the engine's prompt cache (`gb_engine::ImageSpan::key`): two images that share it would share cached state, so
+/// it covers everything that changes what the model sees. `content` is the digest of the bytes the image arrived as.
+///
+/// A family that is [named by those bytes](gb_vision::preprocessor::ImagePreprocessor::named_by_bytes) gets the first 64 bits of a SHA-256
+/// over the digest, the size after preprocessing and the preprocessing's identity. Every other family gets `gb_sched::image_content_hash`
+/// of the resized pixels' hash, the size and the identity (FNV-1a).
+pub fn image_key(pp: &dyn gb_vision::preprocessor::ImagePreprocessor, content: &[u8; 32], pre: &gb_vision::Preprocessed) -> u64 {
+    let (width, height) = (pre.size.0 as u32, pre.size.1 as u32);
+    if pp.named_by_bytes() {
+        let mut named = content.to_vec();
+        named.extend_from_slice(&width.to_le_bytes());
+        named.extend_from_slice(&height.to_le_bytes());
+        named.extend_from_slice(pp.id().as_bytes());
+        let d = digest(&named);
+        return u64::from_le_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]]);
+    }
+    let id = pp.id().bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+    gb_sched::image_content_hash(pre.pixel_hash, width, height, id)
+}
+
 /// The identity of the encoder behind a request: the preprocessing (its family, and its `id`, which carries the parameters), the
 /// most tokens one image may occupy, and the tower's own token limit (its scratch size). FNV-1a over that text. One server is one
 /// model, so the value is constant for the life of a cache.
@@ -56,8 +76,8 @@ pub struct CachedImage {
     pub tokens: usize,
     pub merged: (usize, usize),
     pub features: Arc<dyn Any + Send + Sync>,
-    /// `gb_sched::image_content_hash` of the image, from the encode that filled the entry. A hit reuses it, so the engine's prefix
-    /// cache sees the same identity each time the image comes back.
+    /// [`image_key`] of the image, from the encode that filled the entry. A hit reuses it, so the engine's prefix cache sees the same
+    /// identity each time the image comes back.
     pub image_key: u64,
     bytes: u64,
 }
@@ -323,6 +343,9 @@ mod tests {
         assert!(feature_memory_refusal(&feature(
             "the memory for image features is in use (0 MiB free of 512 MiB, this image needs 8 MiB); retry shortly"
         )));
+        // NemoChonk's own refusal, as its encoder makes it
+        let budget = gb_model::serve::FeatureBudget::new(8 << 20);
+        assert!(feature_memory_refusal(&gb_model::families::nemochonk::vision_serve::no_room(&budget, 9 << 20)));
         assert!(!feature_memory_refusal(&feature("the Prefill side waited 5 s for the lent prefill scratch; retry shortly")));
         assert!(!feature_memory_refusal(&feature("head busy")));
         assert!(!feature_memory_refusal(&ModelError::Request("image feature".into())), "only Busy is a capacity refusal");
@@ -379,6 +402,65 @@ mod tests {
         let held = c.peek(&key(2)).unwrap();
         assert!(Arc::ptr_eq(&held.features, &first) && held.image_key == 2);
         assert_eq!(c.stats().bytes, cost(10, 8));
+    }
+
+    /// Pictures whose pixels hash alike (which can be made on purpose, the pixel hash being FNV-1a) have different names in the prompt
+    /// cache where the family names them by their bytes; the size and the preprocessing are in the name too.
+    #[test]
+    fn a_name_from_the_bytes_does_not_rest_on_the_pixel_hash() {
+        use gb_vision::preprocessor::ImagePreprocessor;
+        let pre = |size: (usize, usize), pixel_hash| gb_vision::Preprocessed {
+            size,
+            grid: (1, size.1 / 14, size.0 / 14),
+            patches: Vec::new(),
+            patch_dim: 588,
+            pixel_hash,
+        };
+        let pp = |side| gb_vision::pixtral::Pixtral::new(side, 4096).unwrap();
+        let named = image_key(&pp(1540), &digest(b"a"), &pre((56, 28), 7));
+        assert_eq!(named, image_key(&pp(1540), &digest(b"a"), &pre((56, 28), 7)));
+        // the first eight bytes of sha256(sha256("a"), 56, 28 as little-endian u32, the id), computed apart from this code
+        assert_eq!(pp(1540).id(), "pixtral-v1:side1540p14m2");
+        assert_eq!(named, 0xe16337093896adbd);
+        for other in [
+            image_key(&pp(1540), &digest(b"b"), &pre((56, 28), 7)),
+            image_key(&pp(1540), &digest(b"a"), &pre((28, 56), 7)),
+            image_key(&pp(1120), &digest(b"a"), &pre((56, 28), 7)),
+        ] {
+            assert_ne!(named, other);
+        }
+    }
+
+    /// The names other families' images have had since they were first served.
+    #[test]
+    fn every_other_family_keeps_the_name_of_its_pixels() {
+        use gb_vision::preprocessor::ImagePreprocessor;
+        let families: [Box<dyn ImagePreprocessor>; 6] = [
+            Box::new(gb_vision::Preprocessing::qwen38()),
+            Box::new(gb_vision::glm::GlmPreprocessing::default()),
+            Box::new(gb_vision::dsv4::Dsv4Preprocessing::pack_defaults(4096)),
+            Box::new(gb_vision::bailing_vl::BailingVlPreprocessing::air_vl()),
+            Box::new(crate::vision::Inkling2Preprocessing::new([0.5; 3], [0.5; 3], 1024).unwrap()),
+            Box::new(gb_model::families::lfm3::vision::Lfm3VisionPreprocessing::lfm3_vl_2b()),
+        ];
+        for pp in families {
+            let pre = gb_vision::Preprocessed {
+                size: (640, 480),
+                grid: (1, 30, 40),
+                patches: Vec::new(),
+                patch_dim: 588,
+                pixel_hash: 0x1234_5678_9abc_def0,
+            };
+            let id = pp.id().bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+            for content in [digest(b"a"), digest(b"b")] {
+                assert_eq!(
+                    image_key(&*pp, &content, &pre),
+                    gb_sched::image_content_hash(0x1234_5678_9abc_def0, 640, 480, id),
+                    "{}",
+                    pp.family()
+                );
+            }
+        }
     }
 
     #[test]

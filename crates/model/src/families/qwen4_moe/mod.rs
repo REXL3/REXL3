@@ -100,6 +100,9 @@ impl ModelFamily for Qwen4MoeFamily {
         Some(Qwen4MoeConfig::from_json(config).and_then(|c| c.check_shapes().and_then(|()| inventory::layout(&c))))
     }
 
+    fn kv_tokens_adjustable(&self) -> bool {
+        true
+    }
     /// The engine's prefix cache is Flash-Next's (snapshot and restore of the GDN state, the paged KV, the indexer pools and the
     /// draft ring at this member's widths); on the release pack a cache hit gives the cold reply token for token.
     fn prefix_cache(&self) -> bool {

@@ -205,10 +205,10 @@ impl Server {
 
 pub fn start(o: Opts) -> Server {
     let d = o.dir.clone().unwrap_or_else(unstoppable_dir);
-    let tok = Arc::new(Tok::from_dir(&d).unwrap());
-    // the folder's `config.json` selects the chat format, as it does in the server
+    // the folder's `config.json` selects the chat format, and the format its tokenizer file, as they do in the server
     let format: Arc<dyn ChatFormat> =
         o.format.clone().unwrap_or_else(|| FormatRegistry::builtin().open(&d, None).unwrap().into());
+    let tok = Arc::new(if format.uses_tekken() { Tok::from_dir_tekken(&d) } else { Tok::from_dir(&d) }.unwrap());
     let vocab = tok.vocab;
     let fatal: Arc<Mutex<Vec<FatalInfo>>> = Default::default();
     let hook = fatal.clone();

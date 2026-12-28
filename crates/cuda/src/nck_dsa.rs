@@ -14,14 +14,20 @@
 //! Every output of a row is a function of that row's own inputs and of the cache, so decode, a verify window and prefill share
 //! one arithmetic; [`reference`] is the same arithmetic on the host and the device is tested against it bit for bit.
 //!
+//! Sizes: the plain functions are for NemoChonk Nano (16 query heads, 4 indexer heads, width 3072). The `_for` functions take the
+//! [`Geom`] (Flash: 32 query heads, 8 indexer heads, width 5632), and the attention an explicit head count, 32 or 16: nothing is
+//! shared between query heads, so a rank's 16 of 32 have the bits of the whole call. With 8 indexer heads the pairs' parts of
+//! a score are added left to right: `((p01 * ks + p23 * ks) + p45 * ks) + p67 * ks`.
+//!
 //! Pages: one block table (`[slot][max_blocks]` i32) maps 256 positions to a page. Indexer page: `[256][128]` e4m3 keys then `[256]`
 //! f32 scales ([`IK_PAGE_BYTES`] = 33,792, 132 bytes a token). The KV page of the attention uses the same table ([`KV_PAGE_BYTES`]).
 
-use crate::rt::{CudaError, DevBuf, Stream};
+use crate::nck_geom::{self, Geom};
+use crate::rt::{CudaError, DevBuf, HostStage, Stream};
 
 /// Tokens a cache page.
 pub const PAGE: usize = 256;
-/// Indexer heads and head dim.
+/// Indexer heads (Nano) and head dim.
 pub const IH: usize = 4;
 pub const ID: usize = 128;
 /// Keys a sparse row attends to.
@@ -33,6 +39,34 @@ pub const IK_PAGE_BYTES: usize = PAGE * (ID + 4);
 /// Bytes of a KV row (FP8 K, FP8 V, four f32 scales) and of a KV page.
 pub const KV_ROW: usize = 528;
 pub const KV_PAGE_BYTES: usize = PAGE * KV_ROW;
+/// The same of a cache kept in BF16: 256 K then 256 V values, no scales.
+pub const KV_ROW_BF16: usize = 1024;
+pub const KV_PAGE_BYTES_BF16: usize = PAGE * KV_ROW_BF16;
+
+/// What a cache's K/V rows are kept in. One cache holds one kind for its whole life: the caller passes the same kind to every
+/// write and read of it. A page buffer too small for the kind is refused; rows written as one kind and read as the other are not
+/// detected. The indexer's keys are FP8 beside either kind. A BF16 row reads as an FP8 row whose four scales are 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvRows {
+    Fp8,
+    Bf16,
+}
+
+impl KvRows {
+    pub const fn row_bytes(self) -> usize {
+        match self {
+            KvRows::Fp8 => KV_ROW,
+            KvRows::Bf16 => KV_ROW_BF16,
+        }
+    }
+    pub const fn page_bytes(self) -> usize {
+        PAGE * self.row_bytes()
+    }
+    /// [`bytes_per_token`] of a class kept so: the row, and the FP8 indexer key when the class runs its own indexer.
+    pub const fn bytes_per_token(self, own_indexer: bool) -> usize {
+        self.row_bytes() + if own_indexer { ID + 4 } else { 0 }
+    }
+}
 /// Score-key tile of the selection; a row's score stride is a multiple of it.
 pub const SELECT_TILE: usize = 4096;
 /// The indexer's query and key amax are not floored: the served reference's config reader writes
@@ -41,6 +75,16 @@ pub const SELECT_TILE: usize = 4096;
 pub const INDEXER_AMAX_FLOOR: f32 = 0.0;
 /// `fl32(128^-1/2 * 4^-1/2)`, the indexer's head-weight scale.
 pub const WEIGHTS_SCALE: f32 = f32::from_bits(0x3d35_04f3);
+
+/// Indexer head counts, attention head counts and model widths the kernels are compiled for.
+pub const INDEX_HEADS: [usize; 2] = [4, 8];
+pub const ATTN_HEADS: [usize; 2] = [16, 32];
+pub const DIMS: [usize; 2] = [3072, 5632];
+
+/// `fl32(128^-1/2 * heads^-1/2)`: [`WEIGHTS_SCALE`] for 4 indexer heads, 0.03125 for 8.
+pub fn weights_scale(index_heads: usize) -> f32 {
+    ((ID as f64).powf(-0.5) * (index_heads as f64).powf(-0.5)) as f32
+}
 
 /// True when a row at `pos` runs the indexer (its own context is longer than [`TOPK`]).
 pub fn row_sparse(pos: usize) -> bool {
@@ -102,6 +146,14 @@ impl Rows {
         let max_slot = slots.iter().map(|&s| s as usize).max().unwrap();
         Ok(Self { slot: DevBuf::from_slice(slots)?, pos: DevBuf::from_slice(pos)?, n: pos.len(), n_max, max_slot })
     }
+
+    /// The rows `at` of these, a view that must not outlive them. `n_max` and `max_slot` stay the whole call's: bounds, which the
+    /// kernels size their grids by.
+    pub fn part(&self, at: core::ops::Range<usize>) -> core::mem::ManuallyDrop<Rows> {
+        let view = |b: &DevBuf| core::mem::ManuallyDrop::into_inner(b.slice(at.start * 4, at.len() * 4));
+        let (slot, pos) = (view(&self.slot), view(&self.pos));
+        core::mem::ManuallyDrop::new(Rows { slot, pos, n: at.len(), n_max: self.n_max, max_slot: self.max_slot })
+    }
 }
 
 /// The block table: `[slots][max_blocks]` i32 page ids.
@@ -112,6 +164,8 @@ pub struct BlockTable {
     pub slots: usize,
     /// Pages the table addresses (largest id + 1): a page buffer must hold this many.
     pub pages: usize,
+    /// Of a [`BlockTable::pooled`] table, the page its unmapped entries name: the last of `pages`, one past the pool's own.
+    pub guard: Option<usize>,
 }
 
 impl BlockTable {
@@ -124,7 +178,38 @@ impl BlockTable {
             return refuse("a negative page id in the block table".into());
         }
         let pages = ids.iter().map(|&i| i as usize + 1).max().unwrap();
-        Ok(Self { ids: DevBuf::from_slice(ids)?, max_blocks, slots: ids.len() / max_blocks, pages })
+        Ok(Self { ids: DevBuf::from_slice(ids)?, max_blocks, slots: ids.len() / max_blocks, pages, guard: None })
+    }
+
+    /// A table over a pool of `pages` pages shared by every slot, with nothing mapped yet ([`BlockTable::write`] maps it). Its device
+    /// address never changes, so a captured graph reads whatever was written last. **The page buffers hold one page more**
+    /// ([`BlockTable::pages`]), the guard: every unmapped entry names it and no slot can. No kernel reads an entry past a row's own
+    /// position; one that did, or a write to a page nobody took, would land there and not in another sequence's rows.
+    pub fn pooled(slots: usize, max_blocks: usize, pages: usize) -> Result<Self, CudaError> {
+        if slots == 0 || max_blocks == 0 || pages == 0 {
+            return refuse(format!("a block table of {slots} slots of {max_blocks} blocks over {pages} pages"));
+        }
+        let ids = DevBuf::from_slice(&vec![pages as i32; slots * max_blocks])?;
+        Ok(Self { ids, max_blocks, slots, pages: pages + 1, guard: Some(pages) })
+    }
+
+    /// A second handle to the same device table: what is written through one is read through both.
+    pub fn alias(&self) -> Self {
+        Self { ids: self.ids.subview(0, self.ids.bytes()), ..*self }
+    }
+
+    /// Rewrites the whole table of a pool in `st`'s order, an unmapped entry (-1) as the guard page. Refuses a table whose slots own their
+    /// pages, another shape and an id outside the pool (the guard's too), with nothing written.
+    pub fn write(&mut self, stage: &mut HostStage, ids: &[i32], st: &Stream) -> Result<(), CudaError> {
+        let Some(guard) = self.guard else { return refuse("a rewrite of a table whose slots own their pages".into()) };
+        if ids.len() != self.slots * self.max_blocks {
+            return refuse(format!("{} ids for a table of {} slots of {}", ids.len(), self.slots, self.max_blocks));
+        }
+        if let Some(bad) = ids.iter().find(|&&i| i < -1 || i >= guard as i32) {
+            return refuse(format!("page {bad} in a table over a pool of {guard} pages"));
+        }
+        let mapped: Vec<i32> = ids.iter().map(|&i| if i < 0 { guard as i32 } else { i }).collect();
+        stage.upload(&mut self.ids, &mapped, st)
     }
 }
 
@@ -185,6 +270,7 @@ mod ffi {
             stream: *mut c_void,
         ) -> i32;
         pub fn gb_nck_q_norm(
+            dim: i32,
             x: *const c_void,
             x_stride: i32,
             w: *const f32,
@@ -196,6 +282,7 @@ mod ffi {
             stream: *mut c_void,
         ) -> i32;
         pub fn gb_nck_iq_quant(
+            heads: i32,
             q: *const c_void,
             q_stride: i32,
             w: *const c_void,
@@ -208,7 +295,8 @@ mod ffi {
         ) -> i32;
         pub fn gb_nck_mma_probe(a: *const c_void, bt: *const c_void, c: *const f32, d: *mut f32, n: i32, stream: *mut c_void) -> i32;
         pub fn gb_nck_select_ws_bytes(rows: i32, s_stride: i32) -> usize;
-        pub fn gb_nck_kv_write(
+        pub fn gb_nck_kv_write_as(
+            row_bytes: i32,
             k: *const c_void,
             k_stride: i32,
             v: *const c_void,
@@ -221,8 +309,11 @@ mod ffi {
             rows: i32,
             stream: *mut c_void,
         ) -> i32;
-        pub fn gb_nck_attn_ws_bytes(rows: i32) -> usize;
+        pub fn gb_nck_attn_ws_bytes(heads: i32, rows: i32) -> usize;
         pub fn gb_nck_attn(
+            row_bytes: i32,
+            heads: i32,
+            heads_a_block: i32,
             q: *const c_void,
             q_stride: i32,
             pages: *const c_void,
@@ -238,6 +329,7 @@ mod ffi {
             stream: *mut c_void,
         ) -> i32;
         pub fn gb_nck_index(
+            heads: i32,
             q8: *const c_void,
             wq: *const f32,
             pages: *const c_void,
@@ -332,12 +424,32 @@ pub fn q_norm(
     y_stride: usize,
     rows: usize,
 ) -> Result<(), CudaError> {
-    need(x, ((rows - 1) * x_stride + DIM) * 2, "x")?;
-    need(y, ((rows - 1) * y_stride + DIM) * 2, "y")?;
-    need(w, DIM * 4, "w")?;
-    need(b, DIM * 4, "b")?;
+    q_norm_for(Geom::NANO, stream, x, x_stride, w, b, eps, y, y_stride, rows)
+}
+
+/// [`q_norm`] at the geometry's model width.
+#[allow(clippy::too_many_arguments)]
+pub fn q_norm_for(
+    g: Geom,
+    stream: &Stream,
+    x: &DevBuf,
+    x_stride: usize,
+    w: &DevBuf,
+    b: &DevBuf,
+    eps: f32,
+    y: &mut DevBuf,
+    y_stride: usize,
+    rows: usize,
+) -> Result<(), CudaError> {
+    nck_geom::check("nck_dsa::q_norm", "model width", g.dim, &DIMS)?;
+    let dim = g.dim;
+    need(x, ((rows - 1) * x_stride + dim) * 2, "x")?;
+    need(y, ((rows - 1) * y_stride + dim) * 2, "y")?;
+    need(w, dim * 4, "w")?;
+    need(b, dim * 4, "b")?;
     CudaError::check(unsafe {
         ffi::gb_nck_q_norm(
+            dim as i32,
             x.ptr(),
             x_stride as i32,
             w.ptr() as *const f32,
@@ -364,17 +476,36 @@ pub fn iq_quant(
     wq: &mut DevBuf,
     rows: usize,
 ) -> Result<(), CudaError> {
-    need(q, ((rows - 1) * q_stride + IH * ID) * 2, "q")?;
-    need(w, ((rows - 1) * w_stride + IH) * 2, "w")?;
-    need(q8, rows * IH * ID, "q8")?;
-    need(wq, rows * IH * 4, "wq")?;
+    iq_quant_for(Geom::NANO, stream, q, q_stride, w, w_stride, q8, wq, rows)
+}
+
+/// [`iq_quant`] with the geometry's indexer heads: `q8` `[rows][heads][128]`, `wq` `[rows][heads]`.
+#[allow(clippy::too_many_arguments)]
+pub fn iq_quant_for(
+    g: Geom,
+    stream: &Stream,
+    q: &DevBuf,
+    q_stride: usize,
+    w: &DevBuf,
+    w_stride: usize,
+    q8: &mut DevBuf,
+    wq: &mut DevBuf,
+    rows: usize,
+) -> Result<(), CudaError> {
+    nck_geom::check("nck_dsa::iq_quant", "indexer head count", g.index_heads, &INDEX_HEADS)?;
+    let heads = g.index_heads;
+    need(q, ((rows - 1) * q_stride + heads * ID) * 2, "q")?;
+    need(w, ((rows - 1) * w_stride + heads) * 2, "w")?;
+    need(q8, rows * heads * ID, "q8")?;
+    need(wq, rows * heads * 4, "wq")?;
     CudaError::check(unsafe {
         ffi::gb_nck_iq_quant(
+            heads as i32,
             q.ptr(),
             q_stride as i32,
             w.ptr(),
             w_stride as i32,
-            WEIGHTS_SCALE,
+            weights_scale(heads),
             q8.ptr(),
             wq.ptr() as *mut f32,
             rows as i32,
@@ -396,6 +527,25 @@ pub fn index(
     out: &mut DevBuf,
     count: &mut DevBuf,
 ) -> Result<(), CudaError> {
+    index_for(Geom::NANO, stream, q8, wq, pages, table, rows, ws, out, count)
+}
+
+/// [`index`] with the geometry's indexer heads.
+#[allow(clippy::too_many_arguments)]
+pub fn index_for(
+    g: Geom,
+    stream: &Stream,
+    q8: &DevBuf,
+    wq: &DevBuf,
+    pages: &DevBuf,
+    table: &BlockTable,
+    rows: &Rows,
+    ws: &mut IndexWorkspace,
+    out: &mut DevBuf,
+    count: &mut DevBuf,
+) -> Result<(), CudaError> {
+    nck_geom::check("nck_dsa::index", "indexer head count", g.index_heads, &INDEX_HEADS)?;
+    let heads = g.index_heads;
     if rows.n > ws.rows || rows.n_max > ws.s_stride {
         return refuse(format!(
             "index: {} rows to position {} in a workspace of {} rows, {}",
@@ -403,12 +553,13 @@ pub fn index(
         ));
     }
     check_paged(rows, table, pages, IK_PAGE_BYTES, "index pages")?;
-    need(q8, rows.n * IH * ID, "q8")?;
-    need(wq, rows.n * IH * 4, "wq")?;
+    need(q8, rows.n * heads * ID, "q8")?;
+    need(wq, rows.n * heads * 4, "wq")?;
     need(out, rows.n * TOPK * 4, "out")?;
     need(count, rows.n * 4, "count")?;
     CudaError::check(unsafe {
         ffi::gb_nck_index(
+            heads as i32,
             q8.ptr(),
             wq.ptr() as *const f32,
             pages.ptr(),
@@ -427,7 +578,7 @@ pub fn index(
     })
 }
 
-/// Attention heads, head dim and the positions of an attention chunk.
+/// Attention heads (Nano), head dim and the positions of an attention chunk.
 pub const NQ: usize = 16;
 pub const HD: usize = 256;
 pub const ATTN_CHUNK: usize = 128;
@@ -445,14 +596,31 @@ pub fn kv_write(
     table: &BlockTable,
     rows: &Rows,
 ) -> Result<(), CudaError> {
+    kv_write_as(KvRows::Fp8, stream, k, k_stride, v, v_stride, pages, table, rows)
+}
+
+/// [`kv_write`] into a cache kept as `kind`; a BF16 row is the values as they came.
+#[allow(clippy::too_many_arguments)]
+pub fn kv_write_as(
+    kind: KvRows,
+    stream: &Stream,
+    k: &DevBuf,
+    k_stride: usize,
+    v: &DevBuf,
+    v_stride: usize,
+    pages: &mut DevBuf,
+    table: &BlockTable,
+    rows: &Rows,
+) -> Result<(), CudaError> {
     if k_stride < HD || v_stride < HD {
         return refuse(format!("kv_write: k / v strides {k_stride} / {v_stride} < {HD}"));
     }
-    check_paged(rows, table, pages, KV_PAGE_BYTES, "kv_write pages")?;
+    check_paged(rows, table, pages, kind.page_bytes(), "kv_write pages")?;
     need(k, ((rows.n - 1) * k_stride + HD) * 2, "k")?;
     need(v, ((rows.n - 1) * v_stride + HD) * 2, "v")?;
     CudaError::check(unsafe {
-        ffi::gb_nck_kv_write(
+        ffi::gb_nck_kv_write_as(
+            kind.row_bytes() as i32,
             k.ptr(),
             k_stride as i32,
             v.ptr(),
@@ -468,7 +636,7 @@ pub fn kv_write(
     })
 }
 
-/// Scratch of the attention: per row 16 chunks x 16 heads of 256 partial sums, a max and a sum.
+/// Scratch of the attention: per row 16 chunks x the heads of 256 partial sums, a max and a sum.
 pub struct AttnWorkspace {
     pub buf: DevBuf,
     pub rows: usize,
@@ -476,10 +644,18 @@ pub struct AttnWorkspace {
 
 impl AttnWorkspace {
     pub fn bytes_for(rows: usize) -> usize {
-        unsafe { ffi::gb_nck_attn_ws_bytes(rows as i32) }
+        Self::bytes_for_heads(NQ, rows)
+    }
+    pub fn bytes_for_heads(heads: usize, rows: usize) -> usize {
+        unsafe { ffi::gb_nck_attn_ws_bytes(heads as i32, rows as i32) }
     }
     pub fn new(rows: usize) -> Result<Self, CudaError> {
-        Ok(Self { buf: DevBuf::alloc(Self::bytes_for(rows).max(4))?, rows })
+        Self::new_for(NQ, rows)
+    }
+    /// For calls of `heads` query heads.
+    pub fn new_for(heads: usize, rows: usize) -> Result<Self, CudaError> {
+        nck_geom::check("nck_dsa::attn", "query head count", heads, &ATTN_HEADS)?;
+        Ok(Self { buf: DevBuf::alloc(Self::bytes_for_heads(heads, rows).max(4))?, rows })
     }
 }
 
@@ -499,16 +675,105 @@ pub fn attn(
     out: &mut DevBuf,
     out_stride: usize,
 ) -> Result<(), CudaError> {
+    attn_for(NQ, stream, q, q_stride, pages, table, rows, idx, count, ws, out, out_stride)
+}
+
+/// [`attn`] with `heads` query heads (32, or a rank's 16): `q` and `out` hold `heads` x 256 values a row first; `ws` from
+/// [`AttnWorkspace::new_for`] of the same head count.
+#[allow(clippy::too_many_arguments)]
+pub fn attn_for(
+    heads: usize,
+    stream: &Stream,
+    q: &DevBuf,
+    q_stride: usize,
+    pages: &DevBuf,
+    table: &BlockTable,
+    rows: &Rows,
+    idx: &DevBuf,
+    count: &DevBuf,
+    ws: &mut AttnWorkspace,
+    out: &mut DevBuf,
+    out_stride: usize,
+) -> Result<(), CudaError> {
+    attn_as(KvRows::Fp8, heads, stream, q, q_stride, pages, table, rows, idx, count, ws, out, out_stride)
+}
+
+/// [`attn_for`] over a cache kept as `kind`; the workspace is the same for either.
+#[allow(clippy::too_many_arguments)]
+pub fn attn_as(
+    kind: KvRows,
+    heads: usize,
+    stream: &Stream,
+    q: &DevBuf,
+    q_stride: usize,
+    pages: &DevBuf,
+    table: &BlockTable,
+    rows: &Rows,
+    idx: &DevBuf,
+    count: &DevBuf,
+    ws: &mut AttnWorkspace,
+    out: &mut DevBuf,
+    out_stride: usize,
+) -> Result<(), CudaError> {
+    attn_tiled(kind, heads, AttnTile::Heads4, stream, q, q_stride, pages, table, rows, idx, count, ws, out, out_stride)
+}
+
+/// Query heads that share a block of the attention and its one read of the selected K/V rows. Never a bit of the result.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AttnTile {
+    #[default]
+    Heads4,
+    Heads16,
+}
+
+impl AttnTile {
+    /// The faster one for a call of `rows` rows, over 16 heads (a rank of Flash) or 32, both kinds of row (docs/NEMOCHONK_FLASH_CEILING.md).
+    /// The callers that name no tile keep four heads a block.
+    pub fn for_rows(rows: usize) -> AttnTile {
+        if rows >= 4 {
+            AttnTile::Heads16
+        } else {
+            AttnTile::Heads4
+        }
+    }
+}
+
+/// [`attn_as`] with the kernel's tile chosen by the caller (benchmarks and the tile-invariance test).
+#[allow(clippy::too_many_arguments)]
+pub fn attn_tiled(
+    kind: KvRows,
+    heads: usize,
+    tile: AttnTile,
+    stream: &Stream,
+    q: &DevBuf,
+    q_stride: usize,
+    pages: &DevBuf,
+    table: &BlockTable,
+    rows: &Rows,
+    idx: &DevBuf,
+    count: &DevBuf,
+    ws: &mut AttnWorkspace,
+    out: &mut DevBuf,
+    out_stride: usize,
+) -> Result<(), CudaError> {
+    nck_geom::check("nck_dsa::attn", "query head count", heads, &ATTN_HEADS)?;
     if rows.n > ws.rows {
         return refuse(format!("attn: {} rows in a workspace of {}", rows.n, ws.rows));
     }
-    check_paged(rows, table, pages, KV_PAGE_BYTES, "attn pages")?;
-    need(q, ((rows.n - 1) * q_stride + NQ * HD) * 2, "q")?;
+    need(&ws.buf, AttnWorkspace::bytes_for_heads(heads, rows.n), "attn workspace")?;
+    check_paged(rows, table, pages, kind.page_bytes(), "attn pages")?;
+    need(q, ((rows.n - 1) * q_stride + heads * HD) * 2, "q")?;
     need(idx, rows.n * TOPK * 4, "idx")?;
     need(count, rows.n * 4, "count")?;
-    need(out, ((rows.n - 1) * out_stride + NQ * HD) * 2, "out")?;
+    need(out, ((rows.n - 1) * out_stride + heads * HD) * 2, "out")?;
     CudaError::check(unsafe {
         ffi::gb_nck_attn(
+            kind.row_bytes() as i32,
+            heads as i32,
+            match tile {
+                AttnTile::Heads4 => 4,
+                AttnTile::Heads16 => 16,
+            },
             q.ptr(),
             q_stride as i32,
             pages.ptr(),
@@ -537,10 +802,23 @@ pub fn supports(heads: usize, kv_heads: usize, head_dim: usize, top_k: usize, in
     (heads, kv_heads, head_dim, top_k, index_heads, index_dim) == SHAPE
 }
 
+/// [`supports`] for a geometry: its query and indexer heads, the rest as [`SHAPE`].
+pub fn supports_for(
+    g: Geom,
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    top_k: usize,
+    index_heads: usize,
+    index_dim: usize,
+) -> bool {
+    (heads, kv_heads, head_dim, top_k, index_heads, index_dim) == (g.attn_heads, 1, HD, TOPK, g.index_heads, ID)
+}
+
 /// Bytes a token of one KV class: the 528-byte FP8 K/V row, plus the 132-byte FP8 indexer key when the class runs its own
 /// indexer (660 B a token; the MTP block's class is one of these).
 pub fn bytes_per_token(own_indexer: bool) -> usize {
-    KV_ROW + if own_indexer { ID + 4 } else { 0 }
+    KvRows::Fp8.bytes_per_token(own_indexer)
 }
 
 /// One KV class's pages: a trunk sparse-attention sublayer's or the MTP block's. `kv` holds [`KV_PAGE_BYTES`] a page, `ik`
@@ -592,11 +870,16 @@ pub struct DsaScratch {
 
 impl DsaScratch {
     pub fn new(rows: usize, max_context: usize) -> Result<Self, CudaError> {
+        Self::new_for(Geom::NANO, NQ, rows, max_context)
+    }
+
+    /// For [`sublayer_for`] calls of this geometry with `heads` query heads.
+    pub fn new_for(g: Geom, heads: usize, rows: usize, max_context: usize) -> Result<Self, CudaError> {
         Ok(Self {
-            q8: DevBuf::alloc(rows * IH * ID)?,
-            wq: DevBuf::alloc(rows * IH * 4)?,
+            q8: DevBuf::alloc(rows * g.index_heads * ID)?,
+            wq: DevBuf::alloc(rows * g.index_heads * 4)?,
             index: IndexWorkspace::new(rows, max_context)?,
-            attn: AttnWorkspace::new(rows)?,
+            attn: AttnWorkspace::new_for(heads, rows)?,
         })
     }
 }
@@ -632,6 +915,46 @@ pub fn sublayer(
     out: &mut DevBuf,
     out_stride: usize,
 ) -> Result<(), CudaError> {
+    sublayer_for(Geom::NANO, NQ, stream, pages, table, rows, inputs, select, scratch, out, out_stride)
+}
+
+/// [`sublayer`] at the geometry's indexer heads with `heads` query heads (32, or a rank's 16 of them, over the whole KV and
+/// index): `inputs.q` and `out` hold `heads` x 256 values a row first, `iw` the indexer's head weights, `iq` its heads x 128.
+#[allow(clippy::too_many_arguments)]
+pub fn sublayer_for(
+    g: Geom,
+    heads: usize,
+    stream: &Stream,
+    pages: DsaPages<'_>,
+    table: &BlockTable,
+    rows: &Rows,
+    inputs: &DsaInputs<'_>,
+    select: Select<'_>,
+    scratch: &mut DsaScratch,
+    out: &mut DevBuf,
+    out_stride: usize,
+) -> Result<(), CudaError> {
+    sublayer_as(KvRows::Fp8, g, heads, stream, pages, table, rows, inputs, select, scratch, out, out_stride)
+}
+
+/// [`sublayer_for`] in a class whose K/V rows are kept as `kind` (`pages.kv` holds [`KvRows::page_bytes`] a page).
+#[allow(clippy::too_many_arguments)]
+pub fn sublayer_as(
+    kind: KvRows,
+    g: Geom,
+    heads: usize,
+    stream: &Stream,
+    pages: DsaPages<'_>,
+    table: &BlockTable,
+    rows: &Rows,
+    inputs: &DsaInputs<'_>,
+    select: Select<'_>,
+    scratch: &mut DsaScratch,
+    out: &mut DevBuf,
+    out_stride: usize,
+) -> Result<(), CudaError> {
+    nck_geom::check("nck_dsa::sublayer", "query head count", heads, &ATTN_HEADS)?;
+    nck_geom::check("nck_dsa::sublayer", "indexer head count", g.index_heads, &INDEX_HEADS)?;
     // everything a call needs is checked before it writes a row
     let own = match &select {
         Select::Own(_) => match (inputs.indexer.as_ref(), pages.ik) {
@@ -641,23 +964,37 @@ pub fn sublayer(
         },
         Select::Shared(_) => None,
     };
-    kv_write(stream, inputs.k.0, inputs.k.1, inputs.v.0, inputs.v.1, &mut *pages.kv, table, rows)?;
+    kv_write_as(kind, stream, inputs.k.0, inputs.k.1, inputs.v.0, inputs.v.1, &mut *pages.kv, table, rows)?;
     let sel: &DsaSelection = match (select, own) {
         (Select::Own(sel), Some((ix, ik))) => {
             ik_write(stream, ix.ik.0, ix.ik.1, ix.ln_w, ix.ln_b, ix.eps, &mut *ik, table, rows)?;
-            iq_quant(stream, ix.iq.0, ix.iq.1, ix.iw.0, ix.iw.1, &mut scratch.q8, &mut scratch.wq, rows.n)?;
-            index(stream, &scratch.q8, &scratch.wq, &*ik, table, rows, &mut scratch.index, &mut sel.idx, &mut sel.count)?;
+            iq_quant_for(g, stream, ix.iq.0, ix.iq.1, ix.iw.0, ix.iw.1, &mut scratch.q8, &mut scratch.wq, rows.n)?;
+            index_for(g, stream, &scratch.q8, &scratch.wq, &*ik, table, rows, &mut scratch.index, &mut sel.idx, &mut sel.count)?;
             sel
         }
         (Select::Shared(sel), _) => sel,
         (Select::Own(_), None) => unreachable!(),
     };
-    attn(stream, inputs.q.0, inputs.q.1, &*pages.kv, table, rows, &sel.idx, &sel.count, &mut scratch.attn, out, out_stride)
+    attn_as(
+        kind,
+        heads,
+        stream,
+        inputs.q.0,
+        inputs.q.1,
+        &*pages.kv,
+        table,
+        rows,
+        &sel.idx,
+        &sel.count,
+        &mut scratch.attn,
+        out,
+        out_stride,
+    )
 }
 
 /// The indexer arithmetic on the host, operation for operation what the kernels do.
 pub mod reference {
-    use super::{ID, IH, TOPK, WEIGHTS_SCALE};
+    use super::{weights_scale, ID, IH, TOPK};
 
     /// e4m3 value of a code (exact).
     pub fn e4m3_decode(c: u8) -> f32 {
@@ -751,10 +1088,10 @@ pub mod reference {
         (core::array::from_fn(|i| quant(y[i], inv)), s)
     }
 
-    /// The query-input LayerNorm of one row (3072 bf16 values as f32): bf16 outputs as f32.
+    /// The query-input LayerNorm of one row (3072 or 5632 bf16 values as f32): bf16 outputs as f32.
     pub fn q_norm(x: &[f32], w: &[f32], b: &[f32], eps: f32) -> Vec<f32> {
         let block = |f: &dyn Fn(usize) -> f32| -> f32 {
-            let warps: Vec<f32> = (0..12)
+            let warps: Vec<f32> = (0..x.len() / 256)
                 .map(|wp| {
                     warp_sum(core::array::from_fn(|l| {
                         let t = 32 * wp + l;
@@ -768,36 +1105,41 @@ pub mod reference {
                 .collect();
             warps[1..].iter().fold(warps[0], |a, &x| a + x)
         };
-        let mean = block(&|i| x[i]) / 3072.0;
+        let mean = block(&|i| x[i]) / x.len() as f32;
         let d: Vec<f32> = x.iter().map(|&v| v - mean).collect();
-        let var = block(&|i| d[i] * d[i]) / 3072.0;
+        let var = block(&|i| d[i] * d[i]) / x.len() as f32;
         let rstd = 1.0 / (var + eps).sqrt();
-        (0..3072).map(|i| crate::num::round_bf16(((d[i] * rstd) * w[i]) + b[i])).collect()
+        (0..x.len()).map(|i| crate::num::round_bf16(((d[i] * rstd) * w[i]) + b[i])).collect()
     }
 
     /// The FP8 queries and scaled head weights of one row (`q` the 512 bf16 values, `w` the 4 head weights, as f32).
     pub fn iq_row(q: &[f32], w: &[f32]) -> ([u8; IH * ID], [f32; IH]) {
-        let mut q8 = [0u8; IH * ID];
-        let mut wq = [0f32; IH];
-        for h in 0..IH {
+        let (q8, wq) = iq_row_for(IH, q, w);
+        (q8.try_into().unwrap(), wq.try_into().unwrap())
+    }
+
+    /// [`iq_row`] with `heads` indexer heads.
+    pub fn iq_row_for(heads: usize, q: &[f32], w: &[f32]) -> (Vec<u8>, Vec<f32>) {
+        let mut q8 = vec![0u8; heads * ID];
+        let mut wq = vec![0f32; heads];
+        for h in 0..heads {
             let v = &q[h * ID..(h + 1) * ID];
             let s = pow2_scale(v.iter().fold(0f32, |a, &x| a.max(x.abs())));
             let inv = inv_scale(s);
             for i in 0..ID {
                 q8[h * ID + i] = quant(v[i], inv);
             }
-            wq[h] = (w[h] * s) * WEIGHTS_SCALE;
+            wq[h] = (w[h] * s) * weights_scale(heads);
         }
         (q8, wq)
     }
 
-    /// The score of one key.
+    /// The score of one key; the indexer heads are those of `wq`.
     pub fn score(q8: &[u8], wq: &[f32], k8: &[u8], ks: f32) -> f32 {
         let relu = |d: f32| if d > 0.0 { d } else { 0.0 };
-        let d: Vec<f32> = (0..IH).map(|h| relu(mma_dot(&q8[h * ID..(h + 1) * ID], k8))).collect();
-        let p01 = d[0].mul_add(wq[0], d[1] * wq[1]);
-        let p23 = d[2].mul_add(wq[2], d[3] * wq[3]);
-        p01 * ks + p23 * ks
+        let d: Vec<f32> = (0..wq.len()).map(|h| relu(mma_dot(&q8[h * ID..(h + 1) * ID], k8))).collect();
+        let part = |h: usize| d[h].mul_add(wq[h], d[h + 1] * wq[h + 1]) * ks;
+        (2..wq.len()).step_by(2).fold(part(0), |s, h| s + part(h))
     }
 
     /// `a . b` of e4m3 codes in the reference kernel's form: four chained FP8 MMA k-steps of 32 from 0, each as the instruction
@@ -917,18 +1259,36 @@ pub mod reference {
         row
     }
 
+    /// The 1,024-byte row of a cache kept in BF16: K then V, as they came.
+    pub fn kv_row_bf16(k: &[u16], v: &[u16]) -> Vec<u8> {
+        [k, v].into_iter().flat_map(|x| x[..256].iter().flat_map(|b| b.to_le_bytes())).collect()
+    }
+
+    /// Value `i` of a row of either kind before its scale (K 0..256, V 256..512); the kinds differ in length.
+    fn row_value(row: &[u8], i: usize) -> f32 {
+        match row.len() {
+            super::KV_ROW => e4m3_decode(row[i]),
+            super::KV_ROW_BF16 => crate::num::bf16_to_f32(u16::from_le_bytes([row[2 * i], row[2 * i + 1]])),
+            n => panic!("a K/V row of {n} bytes"),
+        }
+    }
+
+    /// Scale `k` of a row (K's two halves, then V's); a BF16 row has none and reads as 1.
     fn row_scale(row: &[u8], k: usize) -> f32 {
+        if row.len() == super::KV_ROW_BF16 {
+            return 1.0;
+        }
         f32::from_le_bytes(row[512 + 4 * k..516 + 4 * k].try_into().unwrap())
     }
 
     /// One row's attention output (bf16 values as f32, `[16][256]`) from its query (`[16][256]`, bf16 values as f32) and the
-    /// 528-byte rows of its selected positions, in list order.
+    /// rows of its selected positions (528-byte FP8 or 1,024-byte BF16 ones), in list order.
     /// The chunk partials of one row's attention, `[head][chunk]` = (m, l, acc[256]), as the partial kernel writes them.
     pub fn attention_parts(q: &[f32], rows: &[&[u8]]) -> Vec<Vec<(f32, f32, Vec<f32>)>> {
-        use super::{ATTN_CHUNK, HD, NQ};
+        use super::{ATTN_CHUNK, HD};
         let cl = f32::from_bits(0x3db8_aa3b);
-        let mut all = Vec::with_capacity(NQ);
-        for h in 0..NQ {
+        let mut all = Vec::with_capacity(q.len() / HD);
+        for h in 0..q.len() / HD {
             let qh = &q[h * HD..(h + 1) * HD];
             let mut parts = Vec::new();
             for chunk in rows.chunks(ATTN_CHUNK) {
@@ -938,7 +1298,7 @@ pub mod reference {
                         let mut d = [0f32; 2];
                         for (half, dh) in d.iter_mut().enumerate() {
                             for i in 0..128 {
-                                *dh = qh[half * 128 + i].mul_add(e4m3_decode(row[half * 128 + i]), *dh);
+                                *dh = qh[half * 128 + i].mul_add(row_value(row, half * 128 + i), *dh);
                             }
                         }
                         ((d[0] * row_scale(row, 0)) + (d[1] * row_scale(row, 1))) * cl
@@ -955,7 +1315,7 @@ pub mod reference {
                 for (j, row) in chunk.iter().enumerate() {
                     let pb = [crate::num::round_bf16(p[j] * row_scale(row, 2)), crate::num::round_bf16(p[j] * row_scale(row, 3))];
                     for (i, a) in acc.iter_mut().enumerate() {
-                        *a = pb[i / 128].mul_add(e4m3_decode(row[256 + i]), *a);
+                        *a = pb[i / 128].mul_add(row_value(row, 256 + i), *a);
                     }
                 }
                 parts.push((m, l, acc));
@@ -967,8 +1327,8 @@ pub mod reference {
 
     /// One row's attention output (bf16 values as f32): the partials merged in chunk order.
     pub fn attention(q: &[f32], rows: &[&[u8]]) -> Vec<f32> {
-        use super::{HD, NQ};
-        let mut out = vec![0f32; NQ * HD];
+        use super::HD;
+        let mut out = vec![0f32; q.len()];
         for (h, parts) in attention_parts(q, rows).iter().enumerate() {
             let mm = parts.iter().fold(f32::NEG_INFINITY, |a, p| a.max(p.0));
             let mut ll = 0f32;

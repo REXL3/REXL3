@@ -6,9 +6,19 @@
 //! FP8 rounding of `csrc/nmc_act.cuh` are applied where the linear's sums are still in registers, then the second linear's input
 //! rotation, so the 4,096-wide intermediate is never written as fp32.
 //!
-//! **One path for every row count.** Decode (one row, or a verify window) and prefill run these same launches, so a row's bits
-//! do not depend on the rows beside it by construction of the grouped kernels (each row's sums are its own chains whatever the
-//! grouping: `csrc/exl3_grouped.cuh`), which `tests/nmc_moe.rs` checks at every row count.
+//! **One arithmetic for every row count.** Decode (one row, or a verify window) and prefill run the same kernels' arithmetic, so a
+//! row's bits do not depend on the rows beside it by construction of the grouped kernels (each row's sums are its own chains whatever
+//! the grouping: `csrc/exl3_grouped.cuh`), which `tests/nmc_moe.rs` checks at every row count.
+//!
+//! **The plan above 64 rows.** A call of more than [`PARALLEL_PLAN_ROWS`] rows (a prompt call) plans with the shared parallel planner
+//! (`gb_moe_pf_plan_parallel`: the same sorted order and items as `gb_moe_pf_plan`, counted over many blocks), where the
+//! single-block plan scans every pick once per expert (about 1.3 ms of a 2,048-row layer call on a GB10). Decode, verify windows
+//! and the graphs keep the single-block plan and its one launch. `tests/nmc_moe.rs` checks the two plans' outputs bit for bit.
+//!
+//! **The launches are as large as the call.** The plan sorts the pairs into items (one expert, up to four 16-row tiles) of three
+//! classes, each with room for what this call's pairs can fill ([`item_cap`]), whatever row count the scratch was made for. A launch
+//! starts its blocks for every slot of a class, and a block without an item still costs time: with the slots of a 128-row scratch,
+//! one row of a 256-expert share spent about a third of its expert time in launches that had no item.
 //!
 //! **What is stored between the linears.** The activation's output is rounded to the FP8 grid, scaled by the second linear's
 //! input scale, rotated, and stored as fp16 (the path's contract for a second linear's input). `tests/nmc_moe.rs` checks the
@@ -18,14 +28,25 @@
 //! `y` is fp32 `[rows * topk][latent]` at the pair index, the layout [`crate::nmc_ffn::combine_norm`] reads. Every pick must
 //! name an expert: the `y` of a pick outside `[0, experts)` is not written.
 
+//!
+//! **A rank's share of the experts.** [`Experts::new_owned`] holds the weights of some of the layer's experts and takes the same
+//! global picks: the picks are remapped to its own experts (`csrc/moe_owned.cu`), the kernels above run unchanged on them, and every
+//! pair of an expert it does not hold gets `-0.0`. `x + -0.0 == x` for every x, so the fp32 sum of the ranks' `y` buffers is the
+//! whole layer's `y` bit for bit (docs/CLUSTER_FAMILY_PORTING.md 3.5); the combine ([`crate::nmc_ffn::combine_norm_for`]) follows it.
+
 use crate::exl3_linear::{Dtype, Exl3Weights};
 use crate::moe::default_plan;
+use crate::moe_owned::{ffi as own_ffi, ExpertOwnership, OwnedMap};
 use crate::moe_prefill::{ffi as pf, item_cap, padded_rows};
 use crate::rt::{CudaError, DevBuf, Stream};
 
 const INVALID: CudaError = CudaError(1);
 /// The most rows one call takes (the plan kernel's bound).
 pub const MAX_ROWS: usize = crate::moe_prefill::MAX_ROWS;
+/// Calls of more rows than this plan with the parallel planner.
+pub const PARALLEL_PLAN_ROWS: usize = 64;
+/// Picks a block of the shared parallel planner counts (`csrc/moe_prefill.cu` `kPlanChunk`).
+const PLAN_CHUNK: usize = crate::moe_prefill::PLAN_CHUNK;
 
 mod ffi {
     use core::ffi::c_void;
@@ -49,6 +70,15 @@ mod ffi {
             stream: *mut c_void,
         ) -> i32;
     }
+}
+
+/// Which planner a call runs (both give the same plan).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Plan {
+    /// `gb_moe_pf_plan`: one block, one launch
+    Single,
+    /// `gb_moe_pf_plan_parallel`: many blocks, four launches
+    Parallel,
 }
 
 fn codebook_code(cb: gb_exl3::Codebook) -> i32 {
@@ -107,6 +137,7 @@ impl Proj {
 
 /// The routed experts of one layer. The trellises stay in the [`Exl3Weights`] they came from, which must outlive this.
 pub struct Experts {
+    /// the experts held here (the layer's, or a rank's share: [`Experts::ownership`])
     pub experts: usize,
     pub topk: usize,
     /// the experts' input and output width
@@ -117,6 +148,8 @@ pub struct Experts {
     pub clamp: f32,
     w1: Proj,
     w2: Proj,
+    /// `None`: every expert of the layer, picks taken as they are
+    owned: Option<OwnedMap>,
 }
 
 impl Experts {
@@ -131,7 +164,40 @@ impl Experts {
         let copies = Stream::new()?;
         let (a, b) = (Proj::new(w1, latent, hidden, &copies)?, Proj::new(w2, hidden, latent, &copies)?);
         copies.sync()?;
-        Ok(Self { experts: e, topk, latent, hidden, clamp, w1: a, w2: b })
+        Ok(Self { experts: e, topk, latent, hidden, clamp, w1: a, w2: b, owned: None })
+    }
+
+    /// The device bytes [`Experts::new`] allocates beside the weights it is given: a projection's trellis addresses, and its
+    /// experts' sign vectors side by side, which the loader's copies stay besides.
+    pub fn bytes_for(experts: usize, latent: usize, hidden: usize) -> usize {
+        2 * experts * (8 + (latent + hidden) * 2)
+    }
+
+    /// The device bytes this bank holds beside its weights ([`Experts::bytes_for`]), without a rank's map of its experts.
+    pub fn own_bytes(&self) -> usize {
+        [&self.w1, &self.w2].iter().map(|p| p.ptrs.bytes() + p.suh.bytes() + p.svh.bytes()).sum()
+    }
+
+    /// The experts `own` names, of a layer of `own.experts`: `w1[l]` and `w2[l]` are those of global expert `own.owned()[l]`.
+    /// [`Experts::run`] then takes the layer's global picks and writes the whole pair buffer: this rank's pairs, and `-0.0` in the
+    /// others. Refuses an ownership of no experts or of another count than the weights'.
+    pub fn new_owned(
+        w1: &[&Exl3Weights],
+        w2: &[&Exl3Weights],
+        topk: usize,
+        clamp: f32,
+        own: ExpertOwnership,
+    ) -> Result<Self, CudaError> {
+        if own.local() != w1.len() || own.experts > 1024 {
+            return Err(INVALID);
+        }
+        let local_of = DevBuf::from_slice(&own.local_of())?;
+        Ok(Self { owned: Some(OwnedMap { own, local_of }), ..Self::new(w1, w2, topk, clamp)? })
+    }
+
+    /// The share this holds, when it was built with [`Experts::new_owned`].
+    pub fn ownership(&self) -> Option<&ExpertOwnership> {
+        self.owned.as_ref().map(|m| &m.own)
     }
 
     /// `(bits of w1, bits of w2)`.
@@ -140,6 +206,7 @@ impl Experts {
     }
 
     /// `z`: `[rows][latent]` of `z_dtype`; `pick`: i32 `[rows][topk]`; `y`: fp32 `[rows * topk][latent]`. Asynchronous on `st`.
+    /// More than [`PARALLEL_PLAN_ROWS`] rows plan with the parallel planner; the bits are those of [`Experts::run_single_plan`].
     #[allow(clippy::too_many_arguments)]
     pub fn run(
         &self,
@@ -151,6 +218,38 @@ impl Experts {
         s: &mut Scratch,
         st: &Stream,
     ) -> Result<(), CudaError> {
+        let plan = if rows > PARALLEL_PLAN_ROWS { Plan::Parallel } else { Plan::Single };
+        self.launch(z, z_dtype, pick, rows, y, s, st, plan)
+    }
+
+    /// [`Experts::run`] with the single-block plan at every row count (the launches a call of at most [`PARALLEL_PLAN_ROWS`] rows makes),
+    /// for the tests and the benches.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_single_plan(
+        &self,
+        z: &DevBuf,
+        z_dtype: Dtype,
+        pick: &DevBuf,
+        rows: usize,
+        y: &mut DevBuf,
+        s: &mut Scratch,
+        st: &Stream,
+    ) -> Result<(), CudaError> {
+        self.launch(z, z_dtype, pick, rows, y, s, st, Plan::Single)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch(
+        &self,
+        z: &DevBuf,
+        z_dtype: Dtype,
+        pick: &DevBuf,
+        rows: usize,
+        y: &mut DevBuf,
+        s: &mut Scratch,
+        st: &Stream,
+        plan: Plan,
+    ) -> Result<(), CudaError> {
         let p = rows * self.topk;
         if rows == 0
             || rows > s.max_rows
@@ -161,20 +260,57 @@ impl Experts {
         {
             return Err(INVALID);
         }
-        let (e, topk, cap) = (self.experts as i32, self.topk as i32, s.cap as i32);
+        // the item slots this call can fill, not the scratch's: a launch starts blocks for every slot, used or not
+        let (e, topk, cap) = (self.experts as i32, self.topk as i32, item_cap(p, self.experts) as i32);
         let (k, n) = (self.latent as i32, self.hidden as i32);
+        let pick = match (&self.owned, &s.pick_local) {
+            (Some(m), Some(local)) => {
+                CudaError::check(unsafe {
+                    own_ffi::gb_moe_own_remap(
+                        pick.ptr(),
+                        m.local_of.ptr(),
+                        local.ptr(),
+                        y.ptr(),
+                        p as i32,
+                        k,
+                        m.own.experts as i32,
+                        st.raw(),
+                    )
+                })?;
+                local
+            }
+            (None, _) => pick,
+            (Some(_), None) => return Err(INVALID),
+        };
         unsafe {
-            CudaError::check(pf::gb_moe_pf_plan(
-                pick.ptr(),
-                s.spair.ptr(),
-                s.items.ptr(),
-                s.nitems.ptr(),
-                rows as i32,
-                topk,
-                e,
-                cap,
-                st.raw(),
-            ))?;
+            match plan {
+                Plan::Single => CudaError::check(pf::gb_moe_pf_plan(
+                    pick.ptr(),
+                    s.spair.ptr(),
+                    s.items.ptr(),
+                    s.nitems.ptr(),
+                    rows as i32,
+                    topk,
+                    e,
+                    cap,
+                    st.raw(),
+                ))?,
+                Plan::Parallel => CudaError::check(pf::gb_moe_pf_plan_parallel(
+                    pick.ptr(),
+                    s.spair.ptr(),
+                    s.items.ptr(),
+                    s.nitems.ptr(),
+                    s.hist.ptr(),
+                    s.toff.ptr(),
+                    s.cnt.ptr(),
+                    s.cls.ptr(),
+                    rows as i32,
+                    topk,
+                    e,
+                    cap,
+                    st.raw(),
+                ))?,
+            }
             // one matrix: the rotation's two slots are given the same scale and the same output
             CudaError::check(pf::gb_moe_pf_rot_in(
                 z.ptr(),
@@ -248,6 +384,7 @@ impl Experts {
     ) -> Result<(), CudaError> {
         let p = rows * self.topk;
         if rows == 0
+            || self.owned.is_some()
             || rows > s.max_rows
             || !s.fits(self)
             || zp.bytes() < p * self.latent * z_dtype.size()
@@ -322,6 +459,7 @@ impl Experts {
 /// Scratch of [`Experts::run`] for up to `max_rows` rows of one layer shape. Its contents on entry never matter.
 pub struct Scratch {
     max_rows: usize,
+    /// item slots a class at `max_rows` rows (a call uses the first ones, as many as its own rows can fill)
     cap: usize,
     shape: (usize, usize, usize, usize),
     spair: DevBuf,
@@ -329,6 +467,14 @@ pub struct Scratch {
     nitems: DevBuf,
     xs: DevBuf,
     xd: DevBuf,
+    /// the parallel planner's workspaces: block histograms `[ceil(pairs / PLAN_CHUNK) * experts]`, tile offsets, pair counts and
+    /// class offsets `[experts]`, `[experts]`, `[3 * experts]`
+    hist: DevBuf,
+    toff: DevBuf,
+    cnt: DevBuf,
+    cls: DevBuf,
+    /// a rank's local picks `[max_rows * topk]` i32, for [`Experts::new_owned`]
+    pick_local: Option<DevBuf>,
 }
 
 impl Scratch {
@@ -336,7 +482,17 @@ impl Scratch {
     pub fn bytes_for(experts: usize, topk: usize, latent: usize, hidden: usize, max_rows: usize) -> usize {
         let p = max_rows * topk;
         let s = padded_rows(p, experts);
-        s * 4 + 3 * item_cap(p, experts) * 16 + 16 + s * latent * 2 + s * hidden * 2
+        s * 4 + 3 * item_cap(p, experts) * 16 + 16 + s * latent * 2 + s * hidden * 2 + Self::plan_bytes(experts, p)
+    }
+
+    /// Bytes [`Scratch::new`] allocates for a rank's share of `local` experts ([`Experts::new_owned`]).
+    pub fn bytes_for_owned(local: usize, topk: usize, latent: usize, hidden: usize, max_rows: usize) -> usize {
+        Self::bytes_for(local, topk, latent, hidden, max_rows) + max_rows * topk * 4
+    }
+
+    /// The parallel planner's workspaces for `p` pairs.
+    fn plan_bytes(experts: usize, p: usize) -> usize {
+        (p.div_ceil(PLAN_CHUNK) * experts + 5 * experts) * 4
     }
 
     pub fn new(x: &Experts, max_rows: usize) -> Result<Self, CudaError> {
@@ -354,6 +510,11 @@ impl Scratch {
             nitems: DevBuf::zeroed(16)?,
             xs: DevBuf::zeroed(s * x.latent * 2)?,
             xd: DevBuf::zeroed(s * x.hidden * 2)?,
+            hist: DevBuf::zeroed(p.div_ceil(PLAN_CHUNK) * x.experts * 4)?,
+            toff: DevBuf::zeroed(x.experts * 4)?,
+            cnt: DevBuf::zeroed(x.experts * 4)?,
+            cls: DevBuf::zeroed(3 * x.experts * 4)?,
+            pick_local: x.owned.is_some().then(|| DevBuf::zeroed(p * 4)).transpose()?,
         })
     }
 

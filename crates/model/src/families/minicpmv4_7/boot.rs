@@ -292,8 +292,7 @@ pub fn plan_boot_with_on(
         )));
     }
     let free = planning_free - resident;
-    let cap = crate::plan::requested_kv_tokens_for_window(o.kv_tokens, o.slots, max_context, o.max_model_len)
-        .map_err(ModelError::Config)?;
+    let cap = o.requested_kv_tokens(max_context)?;
     // the tower's reserve (E5b): one workspace and the features of the images a slot may hold, which move with the slot count
     let images = crate::serve::memory_options(o, false).vision;
     // the prefix cache (E6b): an explicit size is carved out before the KV pool is sized, `auto` takes at most half of what the pool

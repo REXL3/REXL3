@@ -40,6 +40,13 @@ pub trait ImagePreprocessor: Send + Sync + fmt::Debug {
 
     /// Resize, normalise and patchify. `plan(img.width, img.height)` describes the result without running this.
     fn preprocess(&self, img: &Rgb) -> Result<Preprocessed, VisionError>;
+
+    /// Whether the prompt cache names this family's images by the SHA-256 of the bytes they arrived as, instead of by the 64-bit
+    /// `Preprocessed::pixel_hash` of what the tower sees. FNV-1a is not a cryptographic hash: two pictures that share one can be made on
+    /// purpose. A family that already serves keeps the names its users' caches were built with.
+    fn named_by_bytes(&self) -> bool {
+        false
+    }
 }
 
 impl ImagePreprocessor for Preprocessing {

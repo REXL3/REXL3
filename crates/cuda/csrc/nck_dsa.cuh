@@ -3,6 +3,7 @@
 //
 // Pages. Every cache is paged by 256 tokens through one block table ([slot][max_blocks] i32, a physical page id per 256 positions).
 //   KV page       256 rows of 528 bytes: [K e4m3 0..127 | K e4m3 128..255 | V e4m3 0..127 | V e4m3 128..255 | f32 sK0 sK1 sV0 sV1]
+//                 (a cache kept in BF16: 256 rows of 1,024 bytes, [K bf16 0..255 | V bf16 0..255])
 //   indexer page  [256][128] e4m3 keys, then [256] f32 scales (33,792 bytes), so key loads stay 16-byte aligned
 //
 // FP8 scale rule (KV rows per 128 values, indexer keys per token, indexer queries per head):
@@ -16,13 +17,14 @@
 #include "common.cuh"
 #include <cuda_fp8.h>
 
+// Query heads (one KV head) are a template parameter: 16 (NemoChonk Nano; one of two ranks of Flash) or 32 (Flash). So are the
+// indexer heads: 4 (Nano) or 8 (Flash).
 #define NCK_PAGE 256                                  // tokens per page
 #define NCK_HD 256                                    // attention head dim (q, k, v)
-#define NCK_NQ 16                                     // query heads (one KV head)
 #define NCK_KV_ROW 528                                // bytes per KV row
 #define NCK_KV_PAGE_BYTES (NCK_PAGE * NCK_KV_ROW)     // 135,168
+#define NCK_KV_ROW_BF16 1024                          // bytes per KV row of a cache kept in BF16: K 256, V 256, no scales
 #define NCK_ID 128                                    // indexer head dim
-#define NCK_IH 4                                      // indexer heads
 #define NCK_IK_PAGE_BYTES (NCK_PAGE * (NCK_ID + 4))   // 33,792
 #define NCK_TOPK 2048                                 // selected keys per sparse row
 #define NCK_MAX_ROWS 128                              // rows per call
@@ -58,7 +60,8 @@ __device__ __forceinline__ void nck_fp8x4(uint32_t w, float (&f)[4]) {
 //   E = the largest of each nonzero product's exponent sum e_q + e_k (the leading bit of 1.m x 1.m; a subnormal e4m3 counts as
 //   exponent 1) and the accumulator's exponent; every product and the accumulator truncated toward zero to a multiple of
 //   2^(E - 25); the exact sum rounded to fp32 toward zero.
-// Then p01 = fma(relu(d_0), w'_0, relu(d_1) * w'_1), p23 likewise; S = (p01 * ks) + (p23 * ks), round to nearest.
+// Then p01 = fma(relu(d_0), w'_0, relu(d_1) * w'_1), p23 likewise; S = (p01 * ks) + (p23 * ks), round to nearest; with eight
+// heads p45 * ks and p67 * ks are added after them, left to right.
 
 // One FP8 mma.sync m16n8k32 (e4m3 x e4m3, f32 accumulate in place): the reference's instruction, the only place the score kernels
 // issue it. It needs sm_89 or later; the launchers refuse a build below that (nck_have_fp8_mma), and the device code traps rather
@@ -84,13 +87,18 @@ inline bool nck_have_fp8_mma() {
 #endif
 }
 
-// S from the four head dots, the folded head weights and the key scale.
-__device__ __forceinline__ float nck_score(const float (&d)[4], const float (&w)[4], float ks) {
-    const float r0 = d[0] > 0.0f ? d[0] : 0.0f, r1 = d[1] > 0.0f ? d[1] : 0.0f;
-    const float r2 = d[2] > 0.0f ? d[2] : 0.0f, r3 = d[3] > 0.0f ? d[3] : 0.0f;
-    const float p01 = __fmaf_rn(r0, w[0], __fmul_rn(r1, w[1]));
-    const float p23 = __fmaf_rn(r2, w[2], __fmul_rn(r3, w[3]));
-    return __fadd_rn(__fmul_rn(p01, ks), __fmul_rn(p23, ks));
+// S from the head dots, the folded head weights and the key scale.
+template <int IH>
+__device__ __forceinline__ float nck_score(const float (&d)[IH], const float (&w)[IH], float ks) {
+    static_assert(IH % 2 == 0, "heads are taken in pairs");
+    float s = 0.0f;
+#pragma unroll
+    for (int h = 0; h < IH; h += 2) {
+        const float r0 = d[h] > 0.0f ? d[h] : 0.0f, r1 = d[h + 1] > 0.0f ? d[h + 1] : 0.0f;
+        const float p = __fmul_rn(__fmaf_rn(r0, w[h], __fmul_rn(r1, w[h + 1])), ks);
+        s = h ? __fadd_rn(s, p) : p;
+    }
+    return s;
 }
 
 // 2^x for x <= 0, from correctly rounded fp32 operations only (so the host computes the same bits):

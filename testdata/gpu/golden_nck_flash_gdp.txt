@@ -1,0 +1,22 @@
+heads 40 window [1] q 5b02867561671980 k f5e2b1ce6d37bc87 v 546f51d0b1e90ce0 g f319f39a7f294957 beta 52e05125419e1738 o a27e14f400abd477
+heads 40 commit [1] s 4a04d87debc45338 conv b125df93dd6e560d
+heads 40 window [4] q 14dbb7158144efe3 k 53b024a9b1e7166e v e3c6cc9fa9e50692 g 6524c44ca77fc5bd beta 83d118eb63af66ad o ba92825b86a124e1
+heads 40 commit [3] s 6d624006c030b257 conv 608b0d74e02f930d
+heads 40 window [8, 3, 1] q 9e34a57b4f6f3250 k db53d0d8e3ade11d v 4bd2fa4ad471fa27 g 21796cb5a879c3de beta 36adfffd7c48e7cf o b490778a863de189
+heads 40 commit [2, 3, 0] s 8f485f5ad09cf385 conv b5d2a558f267d2a1
+heads 40 window [5, 16, 2, 7] q f07875c7751ac2c7 k 737c81bbdab226b0 v cfd12f7cc5dd3a70 g 599fc4d8f8fdb39d beta 728dca3ad50166d5 o aba7b1d7cf57419b
+heads 40 commit [5, 1, 2, 7] s ab5a62d361768dd4 conv 79988b65bf20514c
+heads 40 prefill [300] o fe4bf34e0ccd001f s 94633d5e4c38ea92 conv 953307c0db02411e
+heads 40 prefill [173, 127] o 260dd9c827ba7dbc s 7b0f5cd0b86a8270 conv 863189c079f9c20a
+heads 40 out norm 56e660747a274901
+heads 20 window [1] q e846b21cc73175e7 k dea93bfaaff90bc1 v b8cfdc6fb9ce05fa g 9c2fb1c4196bace5 beta f55086b7283712a1 o dc82a87767a2fc42
+heads 20 commit [1] s 994a7cfe29d1e2dc conv 27a214e74d8a855b
+heads 20 window [4] q 4b3315f353a8ca49 k 61f1f1187fed4c01 v ef06334fe9270aab g bb9d00ced792aba4 beta a9084ae440ffdc71 o 5d71425bd02024e3
+heads 20 commit [3] s a973f48055d5e901 conv 55df757d488fd8e1
+heads 20 window [8, 3, 1] q 7e9a44accbc3234a k ddc3353ff8b35df1 v c41f86e71427548c g 168124a429371239 beta de87de07170fee14 o 8d56e4b4e1641d3d
+heads 20 commit [2, 3, 0] s 902c6ecc8f20e336 conv 5dcb00b9832b9c6e
+heads 20 window [5, 16, 2, 7] q 6163e21166104da7 k 56d23267c09f3508 v 7cd088636028c25e g ffd55fd18e6e0c16 beta 8afdc178b9036c6a o b0f1cbef7bd0e416
+heads 20 commit [5, 1, 2, 7] s 05d487bc7276973b conv 9c70dc1f4de7ccd9
+heads 20 prefill [300] o d9543d6b3465e59d s f3632b2badc7b5d6 conv e67a803559b6028a
+heads 20 prefill [173, 127] o f78d65fd2bf4f61b s abe58ffa368e9201 conv 23d8f31e3bfc1453
+heads 20 out norm 68268ed3b73771c2

@@ -741,6 +741,11 @@ pub fn rot_dev(
     CudaError::check(rc)
 }
 
+thread_local! {
+    /// The host's copy of [`set_step_attn`], read by [`index_score_raw_dev`] to pick its kernel.
+    static STEP_ATTN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Mark the attention calls that follow as decode/verify **steps** (`rows` 1..=8) rather than prefill chunks.
 ///
 /// Only the split-KV arm of [`attn_dev`] reads it. A split divides the key list across `blockIdx.z` with a count that
@@ -749,6 +754,7 @@ pub fn rot_dev(
 /// whatever chunk it was cut into, because the q4 planes feed the prefix cache — and a prefill chunk's key list is
 /// only known once the chunk is assembled, so prefill never takes the arm.
 pub fn set_step_attn(on: bool) {
+    STEP_ATTN.with(|s| s.set(on));
     unsafe {
         ffi::gb_dsv4_kvq4_set_step(i32::from(on));
     }
@@ -943,6 +949,26 @@ pub fn index_score_raw_dev(
             )
         };
         return CudaError::check(rc);
+    }
+    // Prefill scores q4 keys on tensor cores (`gb_dsv4_indexer_tc`). The choice is the call's MODE and never its width:
+    // the two kernels sum in different orders, so a width rule would give a chunk's short tail other bits than the same
+    // rows get inside a wide chunk, and the selection feeds the prefix cache. Decode steps keep the scalar kernel.
+    if fmt == KvFmt::Q4 && n_heads == 32 && dim == 128 && !STEP_ATTN.with(|s| s.get()) {
+        return crate::dsv4_attn::indexer_tc_q4(
+            q,
+            index_k,
+            w,
+            mask_ptr,
+            mask_stride,
+            score,
+            rows,
+            n_pos,
+            scale,
+            start_pos,
+            ratio,
+            fmt.row_bytes(dim, 0),
+            st,
+        );
     }
     let rc = unsafe {
         ffi::gb_dsv4_kvq4_index_score(

@@ -7,6 +7,13 @@
       "successor": "c40cf25cc3148bae95ac27483505c883840bf8a7",
       "reason": "The repository history was rewritten after the v0.1.0 seal. Its one commit holds all 24 locked files with the same size and SHA-256 (checked by the reporter and by the maintainers). The DeepSeek-V4.1 v1 trees are sealed and keep the old pin; v2 pins the successor.",
       "reference": "REXL3/REXL3#128, docs/packs/deepseek-v4.1-flash-1017.md"
+    },
+    {
+      "repo": "vcruz305/CYBER-FROST-3.8-SAGE-REXL3-3.35bpw",
+      "revision": "33be4227ff69c85cbb94f940abe7f22ad3b504e1",
+      "successor": "fe6008ce66aa1969906409db280d44e8d977803c",
+      "reason": "The pinned commit no longer exists on Hugging Face. The successor holds all 27 locked files with the same size and SHA-256 (every file checked by the maintainers, without a login). The CYBER-FROST-3.8 v1, v2 and v3 trees are sealed and keep the old pin.",
+      "reference": "docs/packs/cyber-frost-3.8.md"
     }
   ]
 }

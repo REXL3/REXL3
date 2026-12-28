@@ -49,8 +49,36 @@ mod ffi {
             workspace_bytes: usize,
             stream: *mut c_void,
         ) -> i32;
+        #[allow(clippy::too_many_arguments)]
+        pub fn gb_exl3_linear_big_banded(
+            x: *const c_void,
+            x_dtype: i32,
+            trellis: *const c_void,
+            stride_n: i32,
+            suh: *const c_void,
+            svh: *const c_void,
+            bias: *const c_void,
+            y: *mut c_void,
+            y_dtype: i32,
+            m: i32,
+            k: i32,
+            n: i32,
+            bits: i32,
+            codebook: i32,
+            sk: i32,
+            wk: i32,
+            band: i32,
+            workspace: *mut c_void,
+            workspace_bytes: usize,
+            stream: *mut c_void,
+        ) -> i32;
     }
 }
+
+/// Strips a band for [`Exl3Weights::forward_big_banded`], measured on a GB10 over the linears one of two ranks of NemoChonk Flash holds (5 bits,
+/// all layers, us a row, six alternated rounds): 4,096 rows 642-691 in the default order and 339-340 in these bands, 2,048 rows
+/// 394-406 / 343-348, 1,024 rows 370-377 / 348-354, 129 to 512 rows no slower beyond the spread (`docs/NEMOCHONK_FLASH_CEILING.md`). No caller uses it by default.
+pub const PROMPT_BAND: usize = 16;
 
 const INVALID: CudaError = CudaError(1);
 
@@ -95,6 +123,81 @@ impl Exl3Weights {
     /// Workspace for `m` rows of [`Exl3Weights::forward_big`].
     pub fn big_workspace_bytes(&self, m: usize) -> usize {
         big_workspace_bytes(m, self.k, self.n, self.bits)
+    }
+
+    /// [`Exl3Weights::forward_big`] with the blocks run in bands of `band` 128-column strips (0: one strip after another). The same bits: the
+    /// order decides only how often the input and the weights are read (`csrc/exl3_big.cu`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_big_banded(
+        &self,
+        x: &DevBuf,
+        y: &mut DevBuf,
+        m: usize,
+        x_dtype: Dtype,
+        y_dtype: Dtype,
+        band: usize,
+        ws: &mut DevBuf,
+        st: &Stream,
+    ) -> Result<(), CudaError> {
+        self.big_banded_as((0, 0), x, y, m, x_dtype, y_dtype, band, ws, st)
+    }
+
+    /// The banded call with a plan `(sk, wk)`; `(0, 0)` is the shape's own.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn big_banded_as(
+        &self,
+        plan: (usize, usize),
+        x: &DevBuf,
+        y: &mut DevBuf,
+        m: usize,
+        x_dtype: Dtype,
+        y_dtype: Dtype,
+        band: usize,
+        ws: &mut DevBuf,
+        st: &Stream,
+    ) -> Result<(), CudaError> {
+        if self.k2 % 2 != 0 {
+            return Err(CudaError(1));
+        }
+        if m == 0
+            || m > i32::MAX as usize / 128
+            || band > 4096
+            || x.bytes() < m * self.k * x_dtype.size()
+            || y.bytes() < m * self.n * y_dtype.size()
+            || ws.bytes() < self.big_workspace_bytes(m)
+        {
+            return Err(INVALID);
+        }
+        #[cfg(not(gb_no_cuda))]
+        unsafe {
+            CudaError::check(ffi::gb_exl3_linear_big_banded(
+                x.ptr(),
+                x_dtype as i32,
+                self.trellis.ptr(),
+                self.n as i32,
+                self.suh.ptr(),
+                self.svh.ptr(),
+                self.bias.as_ref().map_or(core::ptr::null(), |b| b.ptr() as *const _),
+                y.ptr(),
+                y_dtype as i32,
+                m as i32,
+                self.k as i32,
+                self.n as i32,
+                self.bits as i32,
+                codebook_code(self.codebook),
+                plan.0 as i32,
+                plan.1 as i32,
+                band as i32,
+                ws.ptr(),
+                ws.bytes(),
+                st.raw(),
+            ))
+        }
+        #[cfg(gb_no_cuda)]
+        {
+            let _ = (plan, ws, st);
+            Err(CudaError(-1))
+        }
     }
 
     /// y [m, n] = layer(x [m, k]) for any m >= 1, each row bit for bit what the decode path ([`Exl3Weights::forward`]) gives it. Asynchronous

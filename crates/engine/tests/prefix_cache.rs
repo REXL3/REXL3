@@ -287,6 +287,60 @@ fn nested_cuts_of_one_prompt_share_their_strict_page_budget() {
     assert_eq!(one(&mut e, greedy(prompt, 8)).cached_tokens, 1024);
 }
 
+/// A cache of `bud` whose page store really runs out, prompts read 256 tokens at a time.
+fn small_steps(bud: CacheBudget) -> Engine<MockBackend> {
+    let b = mock(Some(256), Some((bud, PrefixFault::None))).with_strict_cache_pages();
+    Engine::new(b, admission(), engine_config(), drafter()).with_prefix_cache(policy())
+}
+
+/// Four prompts of `lens` tokens read at the same time, a slice of each in turn, over a cache that `fill` older prompts of 300 tokens are in:
+/// what the cache says of them, and the tokens the next turn of the last one read resumed from.
+fn read_together(mut e: Engine<MockBackend>, fill: u64, lens: [usize; 4]) -> (gb_engine::PrefixStats, usize) {
+    for i in 0..fill {
+        one(&mut e, greedy(toks(200 + i, 300), 4));
+    }
+    let full = e.prefix_stats();
+    assert_eq!((full.entries, full.no_room), (fill, 0), "{full:?}");
+    let prompts: Vec<Vec<u32>> = lens.iter().zip(300..).map(|(&n, i)| toks(i, n)).collect();
+    let ids: Vec<u64> = prompts.iter().map(|p| e.submit_deferred(greedy(p.clone(), 8)).unwrap()).collect();
+    e.run().unwrap();
+    let outs = e.take_outputs();
+    for (p, id) in prompts.iter().zip(ids) {
+        let out = outs.iter().find(|o| o.id == id).unwrap();
+        assert_eq!(out.tokens, one(&mut plain_engine(Some(256)), greedy(p.clone(), 8)).tokens);
+    }
+    no_leaks(&e).unwrap();
+    let s = e.prefix_stats();
+    let next = prompts[3].iter().copied().chain(toks(400, 90)).collect();
+    (s, one(&mut e, greedy(next, 8)).cached_tokens)
+}
+
+/// Every prompt finds the same free snapshot slot when it is planned, and the first to take it left the others none: their next turns came
+/// back to a cache that never heard of them, and nothing counted it.
+#[test]
+fn prompts_read_together_over_a_full_cache_each_keep_their_state() {
+    let (s, resumed) = read_together(small_steps(budget(8)), 8, [1500, 1600, 1700, 1800]);
+    assert_eq!((s.inserts, s.evictions, s.no_room, s.entries), (8 + 4, 4, 0, 8), "{s:?}");
+    assert_eq!(resumed, 1800 - TAIL);
+}
+
+/// The same with slots to spare and the page store full: eight entries hold 16 of its 30 pages, the four prompts need 27.
+#[test]
+fn prompts_read_together_over_a_full_page_store_each_keep_their_state() {
+    let bud = CacheBudget { snapshot_slots: 16, page_blocks: 30, ..budget(16) };
+    let (s, resumed) = read_together(small_steps(bud), 8, [1500, 1600, 1700, 1800]);
+    assert_eq!((s.inserts, s.no_room), (8 + 4, 0), "{s:?}");
+    assert_eq!(resumed, 1800 - TAIL);
+}
+
+/// Each prompt's cut falls one slice before its last, so its snapshot waits for a whole round of the others: two prompts hold both slots of
+/// this cache, nothing is left to evict for the other two, and their cuts are counted.
+#[test]
+fn a_cut_that_got_no_slot_is_counted() {
+    let (s, _) = read_together(small_steps(budget(2)), 2, [6 * 256 + 4; 4]);
+    assert_eq!((s.inserts, s.no_room), (2 + 2, 2), "{s:?}");
+}
+
 /// Prompts that share an 800-token system prompt, each followed by 2,000 tokens of its own: the end cut is past the cache's reach and the
 /// shared cut is not.
 fn shared_system_prompt_queries() -> Vec<Request> {

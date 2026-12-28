@@ -1,0 +1,6 @@
+grid 2 x 2 rope b99252be40e25b9f attention 26996ac737d30d34
+grid 16 x 16 rope 61e19281c4af8cd2 attention 4f55f1b28ab97513
+grid 22 x 34 rope c79ef09a93c3fc85 attention 856ff6c15c339a78
+grid 36 x 46 rope 3eb31e49e2d5cac6 attention 7725bbaad20e77d1
+rows 1 gated 8908121865de4a71
+rows 130 gated 7ed78bc587455d19

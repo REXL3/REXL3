@@ -50,10 +50,14 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
 "#;
 
 fn fake_bin(dir: &Path) -> PathBuf {
-    let p = dir.join("fake-serve");
-    std::fs::write(&p, FAKE).unwrap();
+    let (text, p) = (dir.join("fake-serve.py"), dir.join("fake-serve"));
+    std::fs::write(&text, FAKE).unwrap();
     use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&text, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // `cp` writes the file that is run, so this process never has it open for writing. If it did, a child started by another
+    // test at that moment would inherit the open file, and running it would fail with "Text file busy".
+    let copied = std::process::Command::new("cp").arg("-p").arg(&text).arg(&p).status().unwrap();
+    assert!(copied.success(), "cp: {copied}");
     p
 }
 

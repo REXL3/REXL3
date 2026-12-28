@@ -81,27 +81,28 @@ fn a_request_that_can_never_fit_is_refused_at_once_instead_of_waiting() {
 
 #[test]
 fn queued_requests_are_admitted_in_arrival_order() {
-    // mutation: `lp.queue.pop_front()` -> `pop_back()` in runtime::admit and the order reverses
+    // mutation: `lp.queue.remove(at)` -> `lp.queue.remove(queued - 1)` in runtime::admit and the last to arrive is served first
     let s = start(Opts { slots: 1, mock: slow(5), ..Default::default() });
     let hog = hog(&s);
-    let done: std::sync::Arc<std::sync::Mutex<Vec<usize>>> = Default::default();
-    let mut threads = Vec::new();
+    let mut waiting = std::collections::VecDeque::new();
     for i in 0..4 {
-        let (port, done) = (s.port, done.clone());
-        threads.push(std::thread::spawn(move || {
-            let r =
-                http_timeout(port, "POST", "/v1/completions", Some(&completion_body(&[10 + i as u32, 2, 3], 8, false)), 60 * SEC);
-            assert_eq!(r.status, 200, "{}", r.body);
-            done.lock().unwrap().push(i);
-        }));
+        let body = chat_body(json!({"stream": true, "max_tokens": 3000, "return_token_ids": true}));
+        waiting.push_back(Conn::post(s.port, "/v1/chat/completions", &body));
         // each arrives only after the previous one is queued, so "arrival order" is unambiguous
-        s.wait(10 * SEC, "the request to queue", |s| s.metric(|m| &m.queued) == i as u64 + 1);
+        s.wait(10 * SEC, "the request to queue", |s| s.metric(|m| &m.queued) == i + 1);
     }
-    drop(hog); // the slot frees: the queue drains one request at a time
-    for t in threads {
-        t.join().unwrap();
+    drop(hog);
+    // One slot, and every request holds it until its client goes away: the one that streams tokens is the one that was admitted. Reading
+    // the order from when each client's thread woke up failed on a busy machine.
+    for i in 0..4 {
+        let mut next = waiting.pop_front().unwrap();
+        assert!(next.read_until(10 * SEC, |t| t.contains("\"token_ids\":[")), "request {i} was not served next: {}", next.text());
+        for later in &mut waiting {
+            let early = later.read_until(Duration::from_millis(10), |t| t.contains("\"token_ids\":["));
+            assert!(!early, "a later request got tokens before request {i} ended: {}", later.text());
+        }
+        drop(next); // the slot frees: the queue admits one request
     }
-    assert_eq!(*done.lock().unwrap(), vec![0, 1, 2, 3]);
 }
 
 #[test]
@@ -293,7 +294,8 @@ fn too_many_consecutive_step_errors_declare_the_engine_failed() {
 #[test]
 fn a_fatal_error_answers_every_request_with_an_error_and_never_a_normal_finish() {
     // mutation: skip `fail_everything` in runtime::die and the replies end some other way (or never)
-    let faults = Faults { fatal_at_step: Some(8), ..Default::default() };
+    // 400 ms of steps before the failure: on a busy machine all three requests must have been accepted by then
+    let faults = Faults { fatal_at_step: Some(40), ..Default::default() };
     let s = start(Opts { mock: MockOptions { step_ms: 10, vocab: 4096, faults, ..Default::default() }, ..Default::default() });
     let mut streams: Vec<Conn> = (0..2)
         .map(|_| {

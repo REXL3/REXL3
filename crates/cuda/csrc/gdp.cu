@@ -1,10 +1,13 @@
 // gb-nvcc: --fmad=false
 // Gated DeltaProduct (GDP) mixer kernels: a gated delta rule with three Householder-style updates per token.
-// Shape (NemoChonk-Nano-95B-A7B): 24 heads, key dim 128, value dim 64, 3 updates per token, causal conv kernel 4 over
-// 16896 channels laid out [q 24x128 | k 24x3x128 | v 24x3x64] (k and v head-major, then update).
+// Shape: H heads, key dim 128, value dim 64, 3 updates per token, causal conv kernel 4 over H * 704 channels laid out
+// [q Hx128 | k Hx3x128 | v Hx3x64] (k and v head-major, then update). H is a template parameter: 24 (NemoChonk Nano), 40
+// (NemoChonk Flash) and 20 (one of two ranks' heads of Flash). Nothing is reduced across heads, so a call over a subset of
+// the heads gives those heads the bits of the call over all of them. The byte counts below are for 24 heads.
 //
 // Per token and head, on the state S [64 value rows][128 keys] (fp32):
-//   S = S * g                                   (g = exp(log decay), once, folded into the first update)
+//   S = S * g                                   (g = exp(log decay), once, folded into the first update; a model with a
+//                                                lower bound on its log decay takes max(log decay, bound))
 //   for j in 0..3:  e = (v_j - S k_j) * beta_j;  S = S + e k_j^T
 //   o = S q                                     (read once, after the third update)
 // q and each k_j are l2-normalised in fp32 (x / sqrt(sum x^2 + 1e-6)); q is then scaled by 128^-0.5. They stay fp32.
@@ -32,28 +35,36 @@
 //   conv bf16 [slots][3][16896]                               101,376 bytes a slot (last 3 pre-conv rows, oldest first)
 // Sequences: seq_start i32 [n_seq + 1] (row offsets), slot i32 [n_seq]. Slots within one launch that writes the pools
 // (commit, prefill, a window with an owed commit) must be distinct.
+#include <type_traits>
+
 #include "common.cuh"
 
 namespace {
 
-constexpr int H = 24;                         // heads (query/key heads == value heads)
 constexpr int DK = 128;                       // key dim
 constexpr int DV = 64;                        // value dim
 constexpr int NS = 3;                         // updates per token
-constexpr int QD = H * DK;                    // 3072
-constexpr int KD = H * NS * DK;               // 9216
-constexpr int VD = H * NS * DV;               // 4608
-constexpr int OD = H * DV;                    // 1536: the core output and the gate
-constexpr int CONV = QD + KD + VD;            // 16896
 constexpr int KEEP = 3;                       // conv history rows
-constexpr int NUNITS = CONV / 128;            // 132 units of 128 channels: 24 q, 72 k, 36 v
-constexpr int Q_UNITS = QD / 128;             // 24
-constexpr int K_UNITS = KD / 128;             // 72
 constexpr size_t S_HEAD = (size_t)DV * DK;    // floats of one head's state
-constexpr size_t S_SLOT = (size_t)H * S_HEAD;
+
+// The widths that follow from the head count.
+template <int HEADS>
+struct Shape {
+    static constexpr int H = HEADS;                     // heads (query/key heads == value heads)
+    static constexpr int QD = H * DK;                   // 3072 | 5120 | 2560   (24 | 40 | 20 heads)
+    static constexpr int KD = H * NS * DK;              // 9216 | 15360 | 7680
+    static constexpr int VD = H * NS * DV;              // 4608 | 7680 | 3840
+    static constexpr int OD = H * DV;                   // 1536 | 2560 | 1280: the core output and the gate
+    static constexpr int CONV = QD + KD + VD;           // 16896 | 28160 | 14080
+    static constexpr int NUNITS = CONV / 128;           // 132 | 220 | 110 units of 128 channels: H q, 3 H k, 1.5 H v
+    static constexpr int Q_UNITS = QD / 128;
+    static constexpr int K_UNITS = KD / 128;
+    static constexpr size_t S_SLOT = (size_t)H * S_HEAD;
+    static_assert(CONV % 256 == 0 && H % 4 == 0, "the conv commit takes 256 channels a block, the output norm 4 heads");
+};
+static_assert(Shape<24>::CONV == 16896 && Shape<40>::CONV == 28160 && Shape<20>::CONV == 14080, "the models' conv channels");
 constexpr float Q_SCALE = 0.08838834764831845f;  // 128^-0.5
 constexpr float L2_EPS = 1e-6f;
-static_assert(CONV == 16896 && NUNITS % 4 == 0 && CONV % 256 == 0, "the pre kernel takes 4 units a block, the conv commit 256 channels");
 static_assert(DK == 128 && DV % 8 == 0, "a warp lane owns 4 keys; value rows tile by 2, 4 or 8 a warp");
 
 __device__ __forceinline__ void load4(const __nv_bfloat16* p, float (&x)[4]) {
@@ -111,13 +122,20 @@ __device__ __forceinline__ int find_seq(const int* __restrict__ seq_start, int n
 // reads and writes) and costs a 4-row window 50%, so a block takes one row.
 constexpr int PRE_ROWS = 1;
 
+// FLOORED: the log decay is bounded below by `floor`.
+template <int HEADS, bool FLOORED>
 __global__ void __launch_bounds__(128) pre_kernel(
         const __nv_bfloat16* __restrict__ qkv, const __nv_bfloat16* __restrict__ a, const __nv_bfloat16* __restrict__ b,
         const __nv_bfloat16* __restrict__ conv_w, const float* __restrict__ a_log, const float* __restrict__ dt_bias,
         const __nv_bfloat16* __restrict__ conv_pool, const int* __restrict__ seq_start, const int* __restrict__ slot,
         int n_seq, float* __restrict__ q, float* __restrict__ k, __nv_bfloat16* __restrict__ v, float* __restrict__ g,
-        float* __restrict__ beta, __nv_bfloat16* __restrict__ cqk, float* __restrict__ nrms, int rows) {
+        float* __restrict__ beta, __nv_bfloat16* __restrict__ cqk, float* __restrict__ nrms, int rows, float floor) {
+    using D = Shape<HEADS>;
+    constexpr int H = D::H, QD = D::QD, KD = D::KD, VD = D::VD, CONV = D::CONV, Q_UNITS = D::Q_UNITS, K_UNITS = D::K_UNITS;
     const int unit = blockIdx.y * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if constexpr (D::NUNITS % 4 != 0) {
+        if (unit >= D::NUNITS) return;  // the last block's warps past the last unit
+    }
     // a block walks PRE_ROWS rows of its 4 units (each row is independent; the walk only saves block launches)
     for (int row = blockIdx.x * PRE_ROWS, end = min(rows, row + PRE_ROWS); row < end; ++row) {
         const int seq = find_seq(seq_start, n_seq, row);
@@ -160,7 +178,9 @@ __global__ void __launch_bounds__(128) pre_kernel(
                 if (lane == 0) {
                     const float av = __bfloat162float(a[(size_t)row * H + unit]) + dt_bias[unit];
                     const float sp = av > 20.0f ? av : log1pf(expf(av));
-                    g[(size_t)row * H + unit] = expf(-expf(a_log[unit]) * sp);
+                    float ld = -expf(a_log[unit]) * sp;
+                    if constexpr (FLOORED) ld = ld < floor ? floor : ld;
+                    g[(size_t)row * H + unit] = expf(ld);
                 }
             } else {
                 const int ku = unit - Q_UNITS;  // head * 3 + update
@@ -180,7 +200,7 @@ __global__ void __launch_bounds__(128) pre_kernel(
 // The decode-path token (window and commit replay): the routine that advances state. A warp holds R value rows, lane l
 // the keys 4l..4l+3 of each.
 // ---------------------------------------------------------------------------------------------------------------
-template <int R>
+template <int H, int R>
 struct RowIn {
     float q[4], k[NS][4], v[NS][R], g, beta[NS];
 
@@ -203,8 +223,8 @@ struct RowIn {
     }
 };
 
-template <int R>
-__device__ __forceinline__ void token(float (&s)[R][4], const RowIn<R>& in) {
+template <int H, int R>
+__device__ __forceinline__ void token(float (&s)[R][4], const RowIn<H, R>& in) {
 #pragma unroll
     for (int j = 0; j < NS; ++j) {
         float mem[R];
@@ -281,7 +301,7 @@ struct Owed {
 // committed state back, and goes on with this window from it (a sequence with no rows this round still gets its owed
 // rows replayed, so an empty window never drops a commit). Each thread stores exactly the floats it loaded and no two
 // blocks share a (slot, head, value row), so the in-place store cannot race. R (value rows a warp) only changes occupancy.
-template <int R>
+template <int H, int R>
 __global__ void __launch_bounds__(32 * W_STEP) window_kernel(
         const float* __restrict__ q, const float* __restrict__ k, const __nv_bfloat16* __restrict__ v,
         const float* __restrict__ g, const float* __restrict__ beta, float* __restrict__ S,
@@ -293,26 +313,26 @@ __global__ void __launch_bounds__(32 * W_STEP) window_kernel(
     const int owed0 = ow.keep ? ow.row0[seq] : 0;
     const int n = ow.keep && owed0 >= 0 ? min(max(ow.keep[seq], 0), min(ow.len[seq], ow.rows - owed0)) : 0;
     if (end <= begin && n <= 0) return;
-    float* base = S + (size_t)slot[seq] * S_SLOT + (size_t)head * S_HEAD;
+    float* base = S + (size_t)slot[seq] * Shape<H>::S_SLOT + (size_t)head * S_HEAD;
     float s[R][4];
     load_state<R>(s, base, value0, lane);
     if (n > 0) {
-        RowIn<R> nx;
+        RowIn<H, R> nx;
         nx.load(nullptr, ow.k, ow.v, ow.g, ow.beta, owed0, head, value0, lane);
         for (int j = 0; j < n; ++j) {
-            const RowIn<R> in = nx;
+            const RowIn<H, R> in = nx;
             if (j + 1 < n) nx.load(nullptr, ow.k, ow.v, ow.g, ow.beta, owed0 + j + 1, head, value0, lane);
-            token<R>(s, in);
+            token<H, R>(s, in);
         }
         store_state<R>(base, s, value0, lane);
     }
     if (end <= begin) return;
-    RowIn<R> next;
+    RowIn<H, R> next;
     next.load(q, k, v, g, beta, begin, head, value0, lane);
     for (int row = begin; row < end; ++row) {
-        const RowIn<R> in = next;
+        const RowIn<H, R> in = next;
         if (row + 1 < end) next.load(q, k, v, g, beta, row + 1, head, value0, lane);
-        token<R>(s, in);
+        token<H, R>(s, in);
         float out[R];
         readout<R>(s, in.q, out);
         if (lane < R) {
@@ -325,7 +345,7 @@ __global__ void __launch_bounds__(32 * W_STEP) window_kernel(
 }
 
 // commit (state): replay the first keep rows of each sequence with the same token(), writing S back in place.
-template <int R>
+template <int H, int R>
 __global__ void __launch_bounds__(32 * W_STEP) commit_kernel(
         const float* __restrict__ k, const __nv_bfloat16* __restrict__ v, const float* __restrict__ g,
         const float* __restrict__ beta, float* S, const int* __restrict__ seq_start, const int* __restrict__ slot,
@@ -336,24 +356,26 @@ __global__ void __launch_bounds__(32 * W_STEP) commit_kernel(
     const int begin = seq_start[seq], len = seq_start[seq + 1] - begin;
     const int n = min(max(keep[seq], 0), len);
     if (n <= 0) return;
-    float* base = S + (size_t)slot[seq] * S_SLOT + (size_t)head * S_HEAD;
+    float* base = S + (size_t)slot[seq] * Shape<H>::S_SLOT + (size_t)head * S_HEAD;
     float s[R][4];
     load_state<R>(s, base, value0, lane);
-    RowIn<R> next;
+    RowIn<H, R> next;
     next.load(nullptr, k, v, g, beta, begin, head, value0, lane);
     for (int j = 0; j < n; ++j) {
-        const RowIn<R> in = next;
+        const RowIn<H, R> in = next;
         if (j + 1 < n) next.load(nullptr, k, v, g, beta, begin + j + 1, head, value0, lane);
-        token<R>(s, in);
+        token<H, R>(s, in);
     }
     store_state<R>(base, s, value0, lane);
 }
 
 // commit (conv): new history = last 3 rows of concat(old 3 rows, the sequence's first keep pre-conv rows). One thread owns
 // one (sequence, channel): it reads every source value before writing. keep == nullptr: all rows of the sequence (prefill).
+template <int HEADS>
 __global__ void __launch_bounds__(256) conv_commit_kernel(
         const __nv_bfloat16* __restrict__ qkv, __nv_bfloat16* conv_pool, const int* __restrict__ seq_start,
         const int* __restrict__ slot, const int* __restrict__ keep) {
+    constexpr int CONV = Shape<HEADS>::CONV;
     const int seq = blockIdx.y, ch = blockIdx.x * 256 + threadIdx.x;
     const int begin = seq_start[seq], len = seq_start[seq + 1] - begin;
     const int n = keep ? min(max(keep[seq], 0), len) : len;
@@ -375,11 +397,13 @@ __global__ void __launch_bounds__(256) conv_commit_kernel(
 // arithmetic is token()'s and readout()'s, op for op (see the header): levels m >= TPR of the butterfly run inside the
 // thread, levels m < TPR with shuffles. ROWS, TPR and STEPS only trade shared memory, registers and occupancy.
 // ---------------------------------------------------------------------------------------------------------------
-template <int ROWS, int TPR, int STEPS>
+template <int HEADS, int ROWS, int TPR, int STEPS>
 __global__ void __launch_bounds__(TPR * ROWS) chain_kernel(
         const __nv_bfloat16* __restrict__ cqk, const float* __restrict__ nrms, const __nv_bfloat16* __restrict__ v,
         const float* __restrict__ g, const float* __restrict__ beta, float* __restrict__ S,
         const int* __restrict__ seq_start, const int* __restrict__ slot, __nv_bfloat16* __restrict__ o) {
+    using D = Shape<HEADS>;
+    constexpr int H = D::H, QD = D::QD, KD = D::KD, Q_UNITS = D::Q_UNITS, K_UNITS = D::K_UNITS;
     constexpr int NT = TPR * ROWS;   // threads a block
     constexpr int J = 32 / TPR;      // lanes (float4s of a key row) a thread owns: lane TPR * j + part
     static_assert(NT % 32 == 0 && (TPR & (TPR - 1)) == 0 && TPR <= 32 && DV % ROWS == 0, "whole warps; a power-of-two split of the lanes");
@@ -393,7 +417,7 @@ __global__ void __launch_bounds__(TPR * ROWS) chain_kernel(
     if (W <= 0) return;
     const int row0 = blockIdx.y * ROWS, lrow = threadIdx.x / TPR, row = row0 + lrow, part = threadIdx.x % TPR;
     float s[4 * J];
-    float* sp = S + (size_t)slot[seq] * S_SLOT + ((size_t)head * DV + row) * DK;
+    float* sp = S + (size_t)slot[seq] * Shape<H>::S_SLOT + ((size_t)head * DV + row) * DK;
 #pragma unroll
     for (int j = 0; j < J; ++j) {
         const float4 t = *reinterpret_cast<const float4*>(sp + 4 * (TPR * j + part));
@@ -492,11 +516,12 @@ constexpr int PF_STEPS = 16;  // rows staged in shared memory a round
 //   t = o * (z * sigmoid(z));  y = (t / sqrt(mean(t^2) + eps)) * w        fp32, one rounding to bf16
 // One warp per (row, head), 2 values a lane; the mean's sum is lane (t0^2 + t1^2) then the butterfly. Row-local.
 // ---------------------------------------------------------------------------------------------------------------
+template <int H>
 __global__ void __launch_bounds__(128) out_norm_kernel(
         const __nv_bfloat16* __restrict__ o, const __nv_bfloat16* __restrict__ gate, const float* __restrict__ w, float eps,
         __nv_bfloat16* __restrict__ y) {
     const int row = blockIdx.x, head = blockIdx.y * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
-    const size_t at = (size_t)row * OD + head * DV + lane * 2;
+    const size_t at = (size_t)row * Shape<H>::OD + head * DV + lane * 2;
     const __nv_bfloat162 o2 = *reinterpret_cast<const __nv_bfloat162*>(o + at);
     const __nv_bfloat162 z2 = *reinterpret_cast<const __nv_bfloat162*>(gate + at);
     const float z0 = __low2float(z2), z1 = __high2float(z2);
@@ -513,40 +538,62 @@ constexpr size_t align256(size_t x) { return (x + 255) & ~(size_t)255; }
 // The prefill workspace is one compact record: the bf16 conv output of q and k with a norm a unit, v bf16, g, beta fp32.
 struct PrefillWs {
     size_t cqk, nrms, v, g, beta, total;
-    explicit PrefillWs(size_t rows) {
-        cqk = 0;
-        nrms = cqk + align256(rows * (QD + KD) * 2);
-        v = nrms + align256(rows * (Q_UNITS + K_UNITS) * 4);
-        g = v + align256(rows * VD * 2);
-        beta = g + align256(rows * H * 4);
-        total = beta + align256(rows * H * NS * 4);
+    template <int HEADS>
+    static PrefillWs of(size_t rows) {
+        using D = Shape<HEADS>;
+        PrefillWs w;
+        w.cqk = 0;
+        w.nrms = w.cqk + align256(rows * (D::QD + D::KD) * 2);
+        w.v = w.nrms + align256(rows * (D::Q_UNITS + D::K_UNITS) * 4);
+        w.g = w.v + align256(rows * D::VD * 2);
+        w.beta = w.g + align256(rows * D::H * 4);
+        w.total = w.beta + align256(rows * D::H * NS * 4);
+        return w;
     }
 };
 
+// `f` called with the head count as a constant, for the head counts the kernels are built for.
+template <class F>
+int with_heads(int heads, F&& f) {
+    switch (heads) {
+        case 24: return f(std::integral_constant<int, 24>{});
+        case 40: return f(std::integral_constant<int, 40>{});
+        case 20: return f(std::integral_constant<int, 20>{});
+        default: return (int)cudaErrorInvalidValue;
+    }
+}
+
+template <int H>
 int launch_pre(const __nv_bfloat16* qkv, const __nv_bfloat16* a, const __nv_bfloat16* b, const __nv_bfloat16* conv_w,
                const float* a_log, const float* dt_bias, const __nv_bfloat16* conv_pool, const int* seq_start,
                const int* slot, int n_seq, int rows, float* q, float* k, __nv_bfloat16* v, float* g, float* beta,
-               __nv_bfloat16* cqk, float* nrms, cudaStream_t st) {
+               __nv_bfloat16* cqk, float* nrms, const float* floor, cudaStream_t st) {
     if (rows <= 0 || n_seq <= 0) return 0;
-    pre_kernel<<<dim3((rows + PRE_ROWS - 1) / PRE_ROWS, NUNITS / 4), 128, 0, st>>>(
-        qkv, a, b, conv_w, a_log, dt_bias, conv_pool, seq_start, slot, n_seq, q, k, v, g, beta, cqk, nrms, rows);
+    const dim3 grid((rows + PRE_ROWS - 1) / PRE_ROWS, (Shape<H>::NUNITS + 3) / 4);
+    if (floor)
+        pre_kernel<H, true><<<grid, 128, 0, st>>>(
+            qkv, a, b, conv_w, a_log, dt_bias, conv_pool, seq_start, slot, n_seq, q, k, v, g, beta, cqk, nrms, rows, *floor);
+    else
+        pre_kernel<H, false><<<grid, 128, 0, st>>>(
+            qkv, a, b, conv_w, a_log, dt_bias, conv_pool, seq_start, slot, n_seq, q, k, v, g, beta, cqk, nrms, rows, 0.0f);
     return GB_CHECK_LAUNCH();
 }
 
 // `tile`: value rows a warp. 0 picks the default; 2, 4 and 8 are the built tiles. The tile never changes a bit.
+template <int H>
 int launch_window(const float* q, const float* k, const __nv_bfloat16* v, const float* g, const float* beta, float* S,
                   const int* seq_start, const int* slot, int n_seq, __nv_bfloat16* o, const Owed& ow, int tile,
                   cudaStream_t st) {
     switch (tile) {
         case 0:
         case 2:
-            window_kernel<2><<<dim3(DV / (2 * W_STEP), H, n_seq), 32 * W_STEP, 0, st>>>(q, k, v, g, beta, S, seq_start, slot, o, ow);
+            window_kernel<H, 2><<<dim3(DV / (2 * W_STEP), H, n_seq), 32 * W_STEP, 0, st>>>(q, k, v, g, beta, S, seq_start, slot, o, ow);
             break;
         case 4:
-            window_kernel<4><<<dim3(DV / (4 * W_STEP), H, n_seq), 32 * W_STEP, 0, st>>>(q, k, v, g, beta, S, seq_start, slot, o, ow);
+            window_kernel<H, 4><<<dim3(DV / (4 * W_STEP), H, n_seq), 32 * W_STEP, 0, st>>>(q, k, v, g, beta, S, seq_start, slot, o, ow);
             break;
         case 8:
-            window_kernel<8><<<dim3(DV / (8 * W_STEP), H, n_seq), 32 * W_STEP, 0, st>>>(q, k, v, g, beta, S, seq_start, slot, o, ow);
+            window_kernel<H, 8><<<dim3(DV / (8 * W_STEP), H, n_seq), 32 * W_STEP, 0, st>>>(q, k, v, g, beta, S, seq_start, slot, o, ow);
             break;
         default:
             return (int)cudaErrorInvalidValue;
@@ -556,60 +603,113 @@ int launch_window(const float* q, const float* k, const __nv_bfloat16* v, const 
 
 }  // namespace
 
-GB_EXPORT int gb_gdp_pre(const void* qkv, const void* a, const void* b, const void* conv_w, const float* a_log,
+// Every entry point takes the head count (24, 40 or 20). `floor`: the lower bound of the log decay, null for none.
+GB_EXPORT int gb_gdp_pre(int heads, const float* floor, const void* qkv, const void* a, const void* b, const void* conv_w, const float* a_log,
                          const float* dt_bias, const void* conv_pool, const int* seq_start, const int* slot, int n_seq,
                          int rows, float* q, float* k, void* v, float* g, float* beta, void* stream) {
-    return launch_pre((const __nv_bfloat16*)qkv, (const __nv_bfloat16*)a, (const __nv_bfloat16*)b,
-                      (const __nv_bfloat16*)conv_w, a_log, dt_bias, (const __nv_bfloat16*)conv_pool, seq_start, slot,
-                      n_seq, rows, q, k, (__nv_bfloat16*)v, g, beta, nullptr, nullptr, gb_stream(stream));
+    return with_heads(heads, [&](auto h) {
+        return launch_pre<decltype(h)::value>(
+            (const __nv_bfloat16*)qkv, (const __nv_bfloat16*)a, (const __nv_bfloat16*)b, (const __nv_bfloat16*)conv_w, a_log,
+            dt_bias, (const __nv_bfloat16*)conv_pool, seq_start, slot, n_seq, rows, q, k, (__nv_bfloat16*)v, g, beta, nullptr,
+            nullptr, floor, gb_stream(stream));
+    });
 }
 
-GB_EXPORT int gb_gdp_window(const float* q, const float* k, const void* v, const float* g, const float* beta,
+GB_EXPORT int gb_gdp_window(int heads, const float* q, const float* k, const void* v, const float* g, const float* beta,
                             const float* S, const int* seq_start, const int* slot, int n_seq, void* o, int tile,
                             void* stream) {
     if (n_seq <= 0) return 0;
     const Owed none{nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0};
-    return launch_window(q, k, (const __nv_bfloat16*)v, g, beta, const_cast<float*>(S), seq_start, slot, n_seq,
-                         (__nv_bfloat16*)o, none, tile, gb_stream(stream));
+    return with_heads(heads, [&](auto h) {
+        return launch_window<decltype(h)::value>(q, k, (const __nv_bfloat16*)v, g, beta, const_cast<float*>(S), seq_start,
+                                                 slot, n_seq, (__nv_bfloat16*)o, none, tile, gb_stream(stream));
+    });
 }
 
 // gb_gdp_window plus the commit the previous window still owes (see Owed): S is read and, for a sequence with owed rows,
 // written. The owed record is the previous window's (k, v, g, beta, as gb_gdp_pre filled them).
-GB_EXPORT int gb_gdp_window_owed(const float* q, const float* k, const void* v, const float* g, const float* beta,
+GB_EXPORT int gb_gdp_window_owed(int heads, const float* q, const float* k, const void* v, const float* g, const float* beta,
                                  float* S, const int* seq_start, const int* slot, int n_seq, void* o,
                                  const float* owed_k, const void* owed_v, const float* owed_g, const float* owed_beta,
                                  const int* owed_row0, const int* owed_len, const int* owed_keep, int owed_rows, int tile,
                                  void* stream) {
     if (n_seq <= 0) return 0;
     const Owed ow{owed_k, (const __nv_bfloat16*)owed_v, owed_g, owed_beta, owed_row0, owed_len, owed_keep, owed_rows};
-    return launch_window(q, k, (const __nv_bfloat16*)v, g, beta, S, seq_start, slot, n_seq, (__nv_bfloat16*)o, ow, tile,
-                         gb_stream(stream));
+    return with_heads(heads, [&](auto h) {
+        return launch_window<decltype(h)::value>(q, k, (const __nv_bfloat16*)v, g, beta, S, seq_start, slot, n_seq,
+                                                 (__nv_bfloat16*)o, ow, tile, gb_stream(stream));
+    });
 }
 
-GB_EXPORT int gb_gdp_commit_state(const float* k, const void* v, const float* g, const float* beta, float* S,
+GB_EXPORT int gb_gdp_commit_state(int heads, const float* k, const void* v, const float* g, const float* beta, float* S,
                                   const int* seq_start, const int* slot, const int* keep, int n_seq, void* stream) {
     if (n_seq <= 0) return 0;
-    commit_kernel<2><<<dim3(DV / (2 * W_STEP), H, n_seq), 32 * W_STEP, 0, gb_stream(stream)>>>(
-        k, (const __nv_bfloat16*)v, g, beta, S, seq_start, slot, keep);
-    return GB_CHECK_LAUNCH();
+    return with_heads(heads, [&](auto h) {
+        constexpr int H = decltype(h)::value;
+        commit_kernel<H, 2><<<dim3(DV / (2 * W_STEP), H, n_seq), 32 * W_STEP, 0, gb_stream(stream)>>>(
+            k, (const __nv_bfloat16*)v, g, beta, S, seq_start, slot, keep);
+        return GB_CHECK_LAUNCH();
+    });
 }
 
-GB_EXPORT int gb_gdp_commit_conv(const void* qkv, void* conv_pool, const int* seq_start, const int* slot,
+GB_EXPORT int gb_gdp_commit_conv(int heads, const void* qkv, void* conv_pool, const int* seq_start, const int* slot,
                                  const int* keep, int n_seq, void* stream) {
     if (n_seq <= 0) return 0;
-    conv_commit_kernel<<<dim3(CONV / 256, n_seq), 256, 0, gb_stream(stream)>>>(
-        (const __nv_bfloat16*)qkv, (__nv_bfloat16*)conv_pool, seq_start, slot, keep);
-    return GB_CHECK_LAUNCH();
+    return with_heads(heads, [&](auto h) {
+        constexpr int H = decltype(h)::value;
+        conv_commit_kernel<H><<<dim3(Shape<H>::CONV / 256, n_seq), 256, 0, gb_stream(stream)>>>(
+            (const __nv_bfloat16*)qkv, (__nv_bfloat16*)conv_pool, seq_start, slot, keep);
+        return GB_CHECK_LAUNCH();
+    });
 }
 
-GB_EXPORT size_t gb_gdp_prefill_workspace_bytes(int rows) { return PrefillWs((size_t)(rows > 0 ? rows : 0)).total; }
+// 0 for a head count no kernel is built for.
+GB_EXPORT size_t gb_gdp_prefill_workspace_bytes(int heads, int rows) {
+    size_t total = 0;
+    with_heads(heads, [&](auto h) {
+        total = PrefillWs::of<decltype(h)::value>((size_t)(rows > 0 ? rows : 0)).total;
+        return 0;
+    });
+    return total;
+}
 
 namespace {
 
-template <int ROWS, int TPR>
+template <int H, int ROWS, int TPR>
 int launch_chain(const __nv_bfloat16* q, const float* k, const __nv_bfloat16* v, const float* g, const float* beta, float* S,
                  const int* seq_start, const int* slot, int n_seq, __nv_bfloat16* o, cudaStream_t st) {
-    chain_kernel<ROWS, TPR, PF_STEPS><<<dim3(H, DV / ROWS, n_seq), TPR * ROWS, 0, st>>>(q, k, v, g, beta, S, seq_start, slot, o);
+    chain_kernel<H, ROWS, TPR, PF_STEPS><<<dim3(H, DV / ROWS, n_seq), TPR * ROWS, 0, st>>>(q, k, v, g, beta, S, seq_start, slot, o);
+    return GB_CHECK_LAUNCH();
+}
+
+template <int H>
+int prefill_heads(const float* floor, const void* qkv, const void* a, const void* b, const void* conv_w, const float* a_log,
+                             const float* dt_bias, float* S, void* conv_pool, const int* seq_start, const int* slot,
+                             int n_seq, int rows, void* workspace, void* o, int tile, void* stream) {
+    if (rows <= 0 || n_seq <= 0) return 0;
+    if (tile == 0) tile = n_seq < 4 ? 3208 : 6404;
+    cudaStream_t st = gb_stream(stream);
+    const PrefillWs w = PrefillWs::of<H>((size_t)rows);
+    char* ws = (char*)workspace;
+    float *k = (float*)(ws + w.nrms), *g = (float*)(ws + w.g), *beta = (float*)(ws + w.beta);
+    __nv_bfloat16 *q = (__nv_bfloat16*)(ws + w.cqk), *v = (__nv_bfloat16*)(ws + w.v), *oo = (__nv_bfloat16*)o;
+    switch (tile) {
+        case 1604: case 6404: case 1608: case 3208: break;
+        default: return (int)cudaErrorInvalidValue;
+    }
+    int rc = launch_pre<H>((const __nv_bfloat16*)qkv, (const __nv_bfloat16*)a, (const __nv_bfloat16*)b,
+                        (const __nv_bfloat16*)conv_w, a_log, dt_bias, (const __nv_bfloat16*)conv_pool, seq_start, slot,
+                        n_seq, rows, nullptr, nullptr, v, g, beta, q, k, floor, st);
+    if (rc) return rc;
+    switch (tile) {
+        case 1604: rc = launch_chain<H, 16, 4>(q, k, v, g, beta, S, seq_start, slot, n_seq, oo, st); break;
+        case 6404: rc = launch_chain<H, 64, 4>(q, k, v, g, beta, S, seq_start, slot, n_seq, oo, st); break;
+        case 1608: rc = launch_chain<H, 16, 8>(q, k, v, g, beta, S, seq_start, slot, n_seq, oo, st); break;
+        default: rc = launch_chain<H, 32, 8>(q, k, v, g, beta, S, seq_start, slot, n_seq, oo, st); break;
+    }
+    if (rc) return rc;
+    conv_commit_kernel<H><<<dim3(Shape<H>::CONV / 256, n_seq), 256, 0, st>>>(
+        (const __nv_bfloat16*)qkv, (__nv_bfloat16*)conv_pool, seq_start, slot, nullptr);
     return GB_CHECK_LAUNCH();
 }
 
@@ -619,41 +719,23 @@ int launch_chain(const __nv_bfloat16* q, const float* k, const __nv_bfloat16* v,
 // chain's block: 0 the default, else value rows a block * 100 + threads a value row (1604, 6404, 1608, 3208). The tile
 // never changes a bit. A block stages its head's q and k from the compact record (the bf16 conv output divided by the
 // unit's norm, pre's own operations), so a head's values are normalised once a block of the head: twice with 32-row
-// blocks, which fill every SM for one sequence and measured fastest on a GB10; once with 64-row blocks (24 a sequence).
-GB_EXPORT int gb_gdp_prefill(const void* qkv, const void* a, const void* b, const void* conv_w, const float* a_log,
+// blocks, which fill every SM for one sequence and measured fastest on a GB10; once with 64-row blocks (H a sequence).
+GB_EXPORT int gb_gdp_prefill(int heads, const float* floor, const void* qkv, const void* a, const void* b, const void* conv_w, const float* a_log,
                              const float* dt_bias, float* S, void* conv_pool, const int* seq_start, const int* slot,
                              int n_seq, int rows, void* workspace, void* o, int tile, void* stream) {
-    if (rows <= 0 || n_seq <= 0) return 0;
-    if (tile == 0) tile = n_seq < 4 ? 3208 : 6404;
-    cudaStream_t st = gb_stream(stream);
-    const PrefillWs w((size_t)rows);
-    char* ws = (char*)workspace;
-    float *k = (float*)(ws + w.nrms), *g = (float*)(ws + w.g), *beta = (float*)(ws + w.beta);
-    __nv_bfloat16 *q = (__nv_bfloat16*)(ws + w.cqk), *v = (__nv_bfloat16*)(ws + w.v), *oo = (__nv_bfloat16*)o;
-    switch (tile) {
-        case 1604: case 6404: case 1608: case 3208: break;
-        default: return (int)cudaErrorInvalidValue;
-    }
-    int rc = launch_pre((const __nv_bfloat16*)qkv, (const __nv_bfloat16*)a, (const __nv_bfloat16*)b,
-                        (const __nv_bfloat16*)conv_w, a_log, dt_bias, (const __nv_bfloat16*)conv_pool, seq_start, slot,
-                        n_seq, rows, nullptr, nullptr, v, g, beta, q, k, st);
-    if (rc) return rc;
-    switch (tile) {
-        case 1604: rc = launch_chain<16, 4>(q, k, v, g, beta, S, seq_start, slot, n_seq, oo, st); break;
-        case 6404: rc = launch_chain<64, 4>(q, k, v, g, beta, S, seq_start, slot, n_seq, oo, st); break;
-        case 1608: rc = launch_chain<16, 8>(q, k, v, g, beta, S, seq_start, slot, n_seq, oo, st); break;
-        default: rc = launch_chain<32, 8>(q, k, v, g, beta, S, seq_start, slot, n_seq, oo, st); break;
-    }
-    if (rc) return rc;
-    conv_commit_kernel<<<dim3(CONV / 256, n_seq), 256, 0, st>>>((const __nv_bfloat16*)qkv, (__nv_bfloat16*)conv_pool,
-                                                                seq_start, slot, nullptr);
-    return GB_CHECK_LAUNCH();
+    return with_heads(heads, [&](auto h) {
+        return prefill_heads<decltype(h)::value>(floor, qkv, a, b, conv_w, a_log, dt_bias, S, conv_pool, seq_start, slot, n_seq,
+                                                 rows, workspace, o, tile, stream);
+    });
 }
 
-// y = group_rms(o * silu(gate)) * w, bf16 [rows, 1536]; w f32 [1536]. `y` may not alias `o` or `gate`.
-GB_EXPORT int gb_gdp_out_norm(const void* o, const void* gate, const float* w, float eps, void* y, int rows, void* stream) {
+// y = group_rms(o * silu(gate)) * w, bf16 [rows, H * 64]; w f32 [H * 64]. `y` may not alias `o` or `gate`.
+GB_EXPORT int gb_gdp_out_norm(int heads, const void* o, const void* gate, const float* w, float eps, void* y, int rows, void* stream) {
     if (rows <= 0) return 0;
-    out_norm_kernel<<<dim3(rows, H / 4), 128, 0, gb_stream(stream)>>>(
-        (const __nv_bfloat16*)o, (const __nv_bfloat16*)gate, w, eps, (__nv_bfloat16*)y);
-    return GB_CHECK_LAUNCH();
+    return with_heads(heads, [&](auto h) {
+        constexpr int H = decltype(h)::value;
+        out_norm_kernel<H><<<dim3(rows, H / 4), 128, 0, gb_stream(stream)>>>(
+            (const __nv_bfloat16*)o, (const __nv_bfloat16*)gate, w, eps, (__nv_bfloat16*)y);
+        return GB_CHECK_LAUNCH();
+    });
 }

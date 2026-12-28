@@ -1,16 +1,21 @@
 //! `params.json` of a NemoChonk checkpoint, read and validated.
 //!
-//! The checkpoint is in Mistral's layout: `params.json` beside the weights, and no `config.json`. This family serves one
-//! geometry, and its kernels carry that geometry as compile-time constants, so the reader is closed: every field a kernel depends
-//! on must hold the value the kernel was built for, and a field that would switch on an operation the engine does not have
-//! (a positional encoding, low-rank attention, KV sharing, a residual discount) must be absent or `null`. A refusal names the
-//! field, what it holds and what was expected. Fields the engine never reads (initialisation scales, training-time settings) are
-//! not checked.
+//! The checkpoint is in Mistral's layout: `params.json` beside the weights, and no `config.json`. This family serves two
+//! geometries, NemoChonk-Nano-95B and NemoChonk-Flash-422B, and its kernels carry each as compile-time constants, so the reader is
+//! closed: `dim` picks the geometry's [`Table`], every field a kernel depends on must hold that table's value, and a field that
+//! would switch on an operation the engine does not have (a positional encoding, low-rank attention, KV sharing, a residual
+//! discount) must be absent or `null`. A refusal names the field, what it holds and what was expected. A file that mixes the two
+//! models' values is refused like any other. Fields the engine never reads (initialisation scales, training-time settings) are not
+//! checked.
+//!
+//! Four differences are not sizes, and the config carries each as a fact: [`NemoChonkConfig::fp8_linears`],
+//! [`NemoChonkConfig::bias_space`], [`NemoChonkConfig::decay_floor`] and [`MtpShape::shortcut`].
 //!
 //! The layer pattern is one character a sublayer: `M` a Gated DeltaProduct mixer, `*` sparse attention with its own indexer,
 //! `E` a latent mixture-of-experts feed-forward, `-` a dense feed-forward. A mixer starts a block and the feed-forward that
 //! follows it, if any, belongs to that block; the tensors of both are named by the sublayer's index.
 
+use gb_cuda::nck_geom::Geom;
 use serde_json::Value;
 use std::path::Path;
 
@@ -26,12 +31,18 @@ pub use crate::family::PARAMS_FILE;
 /// the one other key read, and any other key is refused.
 pub const TRUNCATE_KEY: &str = "rexl3_truncated";
 
+/// The marker's optional key for a bring-up pack that keeps the MTP block beside a cut trunk: `true` states that the block reads the cut
+/// trunk's last hidden row, not the model's ([`NemoChonkConfig::cut_with_drafter`]). Its drafts mean nothing as text; the trunk still
+/// checks each one, so the drafter's code runs on real weights before a whole pack exists.
+pub const MTP_READS_CUT: &str = "mtp_reads_cut";
+
 /// The `rexl3_truncated` marker of a pack's `config.json`: what of the source model the pack holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Truncation {
     /// The trunk's first this-many sublayers ([`NemoChonkConfig::truncated`]).
     pub sublayers: usize,
-    /// Whether the pack holds the MTP block. Only a whole trunk can: the block reads the last sublayer's hidden state.
+    /// Whether the pack holds the MTP block. Only a whole trunk can ([`MTP_READS_CUT`] is the stated exception): the block reads the last
+    /// sublayer's hidden state.
     pub mtp: bool,
     /// Whether the pack holds the vision tower and its adapter.
     pub vision: bool,
@@ -41,8 +52,8 @@ impl Truncation {
     /// Read the marker. All three keys are required: a pack writer states each part, so a missing key is not read as a default.
     pub fn from_json(v: &Value) -> Result<Self, String> {
         let o = v.as_object().ok_or_else(|| format!("`{TRUNCATE_KEY}` is {v}: expected an object"))?;
-        if let Some(k) = o.keys().find(|k| !["sublayers", "mtp", "vision", "note"].contains(&k.as_str())) {
-            return Err(format!("`{TRUNCATE_KEY}`: unknown key `{k}` (read: sublayers, mtp, vision, note)"));
+        if let Some(k) = o.keys().find(|k| !["sublayers", "mtp", "vision", "note", MTP_READS_CUT].contains(&k.as_str())) {
+            return Err(format!("`{TRUNCATE_KEY}`: unknown key `{k}` (read: sublayers, mtp, vision, note, {MTP_READS_CUT})"));
         }
         let field = |k: &str| o.get(k).ok_or_else(|| format!("`{TRUNCATE_KEY}`: no `{k}`"));
         let flag =
@@ -53,15 +64,65 @@ impl Truncation {
     }
 }
 
-/// Width of a residual stream.
-pub const DIM: usize = 3072;
 /// Residual streams a token carries.
 pub const STREAMS: usize = 3;
-/// Sublayers of the trunk (characters of the pattern).
-pub const SUBLAYERS: usize = 72;
-/// Blocks of the trunk (mixers).
-pub const BLOCKS: usize = 40;
 pub const VOCAB: usize = 262_144;
+
+/// Where a router adds its load-balancing bias to pick the experts. The weights of the picked experts never see the bias: they are
+/// the sigmoids of the logits either way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BiasSpace {
+    /// `sigmoid(logit) + bias`.
+    Score,
+    /// `logit + bias`.
+    Logit,
+}
+
+/// Everything in which the two served models differ. All other checked fields hold one value for both.
+struct Table {
+    geom: Geom,
+    /// Sublayers with `M`, `*`, `E` and `-` counts of the pattern.
+    sublayers: usize,
+    counts: [usize; 4],
+    index_heads: usize,
+    /// The checkpoint has a `quantization` block: weights and inputs of the linears are FP8 values.
+    fp8_linears: bool,
+    bias_space: BiasSpace,
+    decay_floor: Option<f32>,
+    mtp_shortcut: bool,
+}
+
+const NANO: Table = Table {
+    geom: Geom::NANO,
+    sublayers: 72,
+    counts: [32, 8, 28, 4],
+    index_heads: 4,
+    fp8_linears: true,
+    bias_space: BiasSpace::Score,
+    decay_floor: None,
+    mtp_shortcut: true,
+};
+
+const FLASH: Table = Table {
+    geom: Geom::FLASH,
+    sublayers: 92,
+    counts: [40, 12, 36, 4],
+    index_heads: 8,
+    fp8_linears: false,
+    bias_space: BiasSpace::Logit,
+    decay_floor: Some(-20.0),
+    mtp_shortcut: false,
+};
+
+/// The table `dim` names.
+fn table(root: &Value) -> Result<&'static Table, String> {
+    let v = at(root, "dim");
+    let dim = v.and_then(Value::as_u64);
+    [&NANO, &FLASH]
+        .into_iter()
+        .find(|t| dim == Some(t.geom.dim as u64))
+        .ok_or_else(|| format!("`dim` is {}: this engine is built for {} and {}", show(v), NANO.geom.dim, FLASH.geom.dim))
+}
 
 /// The token mixer of a block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,6 +187,49 @@ pub struct DsaShape {
     pub fp8_index: bool,
 }
 
+/// The format the drafter's cached K and V rows are kept in. Both checkpoints say `mtp/fp8_kv_cache: false`; FP8 is this engine's
+/// default, the smaller cache (528 B a token against 1,024). It can cost accepted drafts and never a token: the trunk checks every
+/// draft. Measured so far as the KL of the first draft step between the two forms: 2.7e-3 for the 95B model (`memory`), 1.6e-2 on nine
+/// sublayers of the 422B one, where the reference with another summation order moves by as much (1.7e-2). Acceptance with each on the
+/// whole 422B model is not measured yet.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DrafterKv {
+    /// FP8 codes with an f32 scale for every 128 values, as the trunk's rows.
+    #[default]
+    Fp8,
+    /// BF16 values, as the checkpoint states.
+    Bf16,
+}
+
+/// The environment switch that names the drafter's cache format at boot: `fp8` (the default) or `bf16`.
+pub const DRAFTER_KV_SWITCH: &str = "REXL3_NCK_DRAFTER_KV";
+
+impl DrafterKv {
+    /// The format a value of [`DRAFTER_KV_SWITCH`] names; unset is the default and any other value is refused.
+    pub fn parse(v: Option<&str>) -> Result<Self, String> {
+        match v {
+            None | Some("fp8") => Ok(DrafterKv::Fp8),
+            Some("bf16") => Ok(DrafterKv::Bf16),
+            Some(v) => Err(format!("{DRAFTER_KV_SWITCH}={v:?} must be fp8 or bf16")),
+        }
+    }
+
+    /// The cache kernels' form of these rows.
+    pub fn rows(self) -> gb_cuda::nck_dsa::KvRows {
+        match self {
+            DrafterKv::Fp8 => gb_cuda::nck_dsa::KvRows::Fp8,
+            DrafterKv::Bf16 => gb_cuda::nck_dsa::KvRows::Bf16,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            DrafterKv::Fp8 => "fp8",
+            DrafterKv::Bf16 => "bf16",
+        }
+    }
+}
+
 /// The latent mixture of experts.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MoeShape {
@@ -141,7 +245,20 @@ pub struct MoeShape {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MtpShape {
     pub depth: usize,
+    /// The routed experts read the block's input before the attention (as the trunk's do); without it they read what the shared
+    /// expert reads, the normed state after the attention.
+    pub shortcut: bool,
+    /// The attention as the checkpoint states it.
     pub dsa: DsaShape,
+    /// How this engine keeps its cached K and V rows, whatever [`MtpShape::dsa`] says.
+    pub kv: DrafterKv,
+}
+
+impl MtpShape {
+    /// The attention with the cache as this engine keeps it ([`MtpShape::kv`]).
+    pub fn dsa_as_kept(&self) -> DsaShape {
+        DsaShape { fp8_kv: self.kv == DrafterKv::Fp8, fp8_index: true, ..self.dsa }
+    }
 }
 
 /// The vision tower, as far as the plan needs it.
@@ -158,6 +275,15 @@ pub struct VisionShape {
 /// A validated `params.json`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NemoChonkConfig {
+    /// The sizes the kernels are compiled for.
+    pub geom: Geom,
+    /// The checkpoint quantizes its linears: their weights are FP8 values with a scale a block of 32 inputs, and what they read is
+    /// rounded to FP8 the same way. `false` leaves both BF16. The routed experts, the indexer's queries and keys and the cached K
+    /// and V rows are FP8 in both models.
+    pub fp8_linears: bool,
+    pub bias_space: BiasSpace,
+    /// The least value of a GDP head's log decay, if it has one.
+    pub decay_floor: Option<f32>,
     pub blocks: Vec<Block>,
     pub gdp: GdpShape,
     pub dsa: DsaShape,
@@ -171,7 +297,7 @@ pub struct NemoChonkConfig {
     pub relu2_clamp: f32,
     pub mtp: Option<MtpShape>,
     pub vision: Option<VisionShape>,
-    /// `Some(72)` for a truncated trunk: the sublayers of the model it was cut from.
+    /// `Some(n)` for a truncated trunk: the sublayers of the model it was cut from.
     pub truncated_from: Option<usize>,
 }
 
@@ -181,7 +307,9 @@ impl NemoChonkConfig {
         let path = dir.join(PARAMS_FILE);
         let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let root: Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-        let cfg = Self::from_json(&root).map_err(|e| format!("{PARAMS_FILE}: {e}"))?;
+        let mut cfg = Self::from_json(&root).map_err(|e| format!("{PARAMS_FILE}: {e}"))?;
+        let kv = DrafterKv::parse(std::env::var(DRAFTER_KV_SWITCH).ok().as_deref())?;
+        cfg.mtp = cfg.mtp.map(|m| MtpShape { kv, ..m });
         let pack = dir.join("config.json");
         if !pack.exists() {
             return Ok(cfg);
@@ -192,7 +320,12 @@ impl NemoChonkConfig {
             None | Some(Value::Null) => Ok(cfg),
             Some(v) => {
                 let t = Truncation::from_json(v).map_err(|e| format!("config.json: {e}"))?;
-                cfg.cut(&t).map_err(|e| format!("config.json: {e}"))
+                let reads_cut = match v.get(MTP_READS_CUT) {
+                    None => false,
+                    Some(b) => b.as_bool().ok_or_else(|| format!("config.json: `{TRUNCATE_KEY}/{MTP_READS_CUT}` is {b}"))?,
+                };
+                let cut = if reads_cut { cfg.cut_with_drafter(&t) } else { cfg.cut(&t) };
+                cut.map_err(|e| format!("config.json: {e}"))
             }
         }
     }
@@ -224,6 +357,20 @@ impl NemoChonkConfig {
         Ok(c)
     }
 
+    /// The model as a marker with [`MTP_READS_CUT`] states it: [`Self::cut`], with the MTP block kept beside the cut trunk.
+    pub fn cut_with_drafter(self, t: &Truncation) -> Result<Self, String> {
+        let mtp = self.mtp;
+        if !t.mtp || t.sublayers == self.sublayers() {
+            return Err(format!("`{TRUNCATE_KEY}/{MTP_READS_CUT}` is true: it needs `mtp: true` and a cut trunk"));
+        }
+        if mtp.is_none() {
+            return Err(format!("`{TRUNCATE_KEY}/mtp` is true and params.json has no `mtp` block"));
+        }
+        let mut c = self.cut(&Truncation { mtp: false, ..*t })?;
+        c.mtp = mtp;
+        Ok(c)
+    }
+
     /// The model cut after its first `sublayers` sublayers: the embedding, those blocks, then the final readout and the
     /// head. A bring-up shape (a pack of the first blocks boots and decodes before the full pack exists); its output is
     /// not the model's. The cut must fall between two blocks, and the drafter, which reads the full trunk's last hidden
@@ -246,7 +393,7 @@ impl NemoChonkConfig {
         Ok(self)
     }
 
-    /// Sublayers of this trunk (72, or fewer for a truncated pack).
+    /// Sublayers of this trunk (72 or 92, or fewer for a truncated pack).
     pub fn sublayers(&self) -> usize {
         self.blocks.iter().map(|b| 1 + b.ffn.is_some() as usize).sum()
     }
@@ -255,15 +402,16 @@ impl NemoChonkConfig {
         if !root.is_object() {
             return Err("not a JSON object".into());
         }
+        let t = table(root)?;
+        let geom = t.geom;
         // the trunk's widths, which the kernels carry as constants
         for (k, want) in [
-            ("dim", DIM),
-            ("n_layers", SUBLAYERS),
+            ("n_layers", t.sublayers),
             ("vocab_size", VOCAB),
-            ("n_heads", 16),
+            ("n_heads", geom.attn_heads),
             ("n_kv_heads", 1),
             ("head_dim", 256),
-            ("hidden_dim", 12288),
+            ("hidden_dim", geom.dense_hidden),
         ] {
             expect_usize(root, k, want)?;
         }
@@ -280,9 +428,14 @@ impl NemoChonkConfig {
             "yarn",
             "kv_sharing",
             "residual/residual_discount",
-            "gdp/decay/lower_bound",
         ] {
             expect_null(root, k)?;
+        }
+        match t.decay_floor {
+            None => expect_null(root, "gdp/decay/lower_bound")?,
+            Some(f) => {
+                expect_f32(root, "gdp/decay/lower_bound", f)?;
+            }
         }
         for k in ["tied_embeddings", "ssmax_scaling", "lerope", "dsa/ssmax_scaling", "residual/wide_residual/wide_embedding"] {
             expect_bool(root, k, false)?;
@@ -294,12 +447,13 @@ impl NemoChonkConfig {
             ("gdp/output_gate", "mamba2"),
             ("gdp/decay/activation", "softplus"),
             ("moe/renorm_strategy", "NORMALIZED_SIGMOID"),
-            ("moe/router_bias_space", "score"),
-            // the FP8 rounding of weights and activations: E4M3 values, one power-of-two scale for every 32 inputs
-            ("quantization/qformat_weight", "fp8_e4m3"),
-            ("quantization/qformat_act", "fp8_e4m3"),
-            ("quantization/qscheme_weight", "BLOCK"),
-            ("quantization/qscheme_act", "BLOCK"),
+            (
+                "moe/router_bias_space",
+                match t.bias_space {
+                    BiasSpace::Score => "score",
+                    BiasSpace::Logit => "logit",
+                },
+            ),
         ] {
             expect_str(root, k, want)?;
         }
@@ -309,17 +463,15 @@ impl NemoChonkConfig {
             "moe/shortcut_moe_pos1",
             "moe/use_load_balancing_bias",
             "dsa/match_nope",
-            "quantization/qdynamic_act",
-            "quantization/use_ue8m0_for_qscales",
-            "quantization/quantize_attn_projections",
-            "quantization/quantize_indexer_q_projection",
         ] {
             expect_bool(root, k, true)?;
         }
-        expect_bool(root, "quantization/quantize_kv_a", false)?;
+        if t.fp8_linears {
+            check_quantization(root)?;
+        } else {
+            expect_null(root, "quantization")?;
+        }
         for (k, want) in [
-            ("quantization/block_size_in", 32),
-            ("quantization/block_size_out", 1),
             ("moe/route_every_n", 1),
             ("moe/first_k_dense_replace", 0),
             ("moe/num_expert_groups", 1),
@@ -334,7 +486,7 @@ impl NemoChonkConfig {
         let max_forget = expect_f32(root, "residual/wide_residual/retention/max_forget", 0.1)?;
         let relu2_clamp = expect_f32(root, "squared_relu_tanh_clamp_scale", 16.0)?;
 
-        let gdp = GdpShape { heads: 24, key_dim: 128, value_dim: 64, updates: 3, conv_taps: 4 };
+        let gdp = GdpShape { heads: geom.gdp_heads, key_dim: 128, value_dim: 64, updates: 3, conv_taps: 4 };
         for (k, want) in [
             ("gdp/n_qk_heads", gdp.heads),
             ("gdp/n_v_heads", gdp.heads),
@@ -346,8 +498,9 @@ impl NemoChonkConfig {
             expect_usize(root, k, want)?;
         }
 
-        let dsa = dsa_shape(root, "dsa", true)?;
-        let moe = MoeShape { experts: 512, top: 10, latent: 768, hidden: 4096, shared: 1, routed_scale: 3.16 };
+        let dsa = dsa_shape(root, "dsa", t, true)?;
+        let moe =
+            MoeShape { experts: 512, top: 10, latent: geom.latent, hidden: geom.expert_hidden, shared: 1, routed_scale: 3.16 };
         for (k, want) in [
             ("moe/num_experts", moe.experts),
             ("moe/num_experts_per_tok", moe.top),
@@ -363,6 +516,7 @@ impl NemoChonkConfig {
             .and_then(Value::as_str)
             .ok_or_else(|| format!("`hybrid_layer_pattern` is {}: expected a string", show(at(root, "hybrid_layer_pattern"))))?;
         let blocks = blocks_of(pattern)?;
+        check_counts(t, &blocks)?;
         check_sharing(root, &blocks)?;
 
         let max_context = get_usize(root, "max_position_embeddings")?;
@@ -375,7 +529,11 @@ impl NemoChonkConfig {
             Some(_) => {
                 expect_usize(root, "mtp/n_layers", 1)?;
                 expect_bool(root, "mtp/is_moe", true)?;
-                expect_bool(root, "mtp/shortcut_moe", true)?;
+                if t.mtp_shortcut {
+                    expect_bool(root, "mtp/shortcut_moe", true)?;
+                } else {
+                    expect_null(root, "mtp/shortcut_moe")?;
+                }
                 expect_str(root, "mtp/nope", "nope")?;
                 expect_str(root, "mtp/norm_strategy", "megatron")?;
                 expect_str(root, "mtp/target_activation_layers", "-1")?;
@@ -386,7 +544,12 @@ impl NemoChonkConfig {
                 if depth == 0 || depth > 8 {
                     return Err(format!("`mtp/depth` is {depth}: expected 1 to 8"));
                 }
-                Some(MtpShape { depth, dsa: dsa_shape(root, "mtp/dsa", false)? })
+                Some(MtpShape {
+                    depth,
+                    shortcut: t.mtp_shortcut,
+                    dsa: dsa_shape(root, "mtp/dsa", t, false)?,
+                    kv: DrafterKv::default(),
+                })
             }
         };
 
@@ -410,11 +573,15 @@ impl NemoChonkConfig {
         };
 
         Ok(Self {
+            geom,
+            fp8_linears: t.fp8_linears,
+            bias_space: t.bias_space,
+            decay_floor: t.decay_floor,
             blocks,
             gdp,
             dsa,
             moe,
-            dense_hidden: 12288,
+            dense_hidden: geom.dense_hidden,
             max_context,
             norm_eps,
             max_forget,
@@ -448,8 +615,30 @@ pub fn claims(root: &Value) -> bool {
         && root.get("dsa").is_some_and(Value::is_object)
 }
 
-/// The blocks a pattern describes. The pattern must be the one the engine's schedule was built for in its counts (32 `M`, 8 `*`,
-/// 28 `E`, 4 `-`), and well formed: it starts with a mixer and no two feed-forwards are adjacent.
+/// The FP8 rounding of a quantized checkpoint's weights and activations: E4M3 values, one power-of-two scale for every 32 inputs.
+fn check_quantization(root: &Value) -> Result<(), String> {
+    for (k, want) in [
+        ("quantization/qformat_weight", "fp8_e4m3"),
+        ("quantization/qformat_act", "fp8_e4m3"),
+        ("quantization/qscheme_weight", "BLOCK"),
+        ("quantization/qscheme_act", "BLOCK"),
+    ] {
+        expect_str(root, k, want)?;
+    }
+    for k in [
+        "quantization/qdynamic_act",
+        "quantization/use_ue8m0_for_qscales",
+        "quantization/quantize_attn_projections",
+        "quantization/quantize_indexer_q_projection",
+    ] {
+        expect_bool(root, k, true)?;
+    }
+    expect_bool(root, "quantization/quantize_kv_a", false)?;
+    expect_usize(root, "quantization/block_size_in", 32)?;
+    expect_usize(root, "quantization/block_size_out", 1)
+}
+
+/// The blocks a pattern describes. It must be well formed: it starts with a mixer and no two feed-forwards are adjacent.
 pub fn blocks_of(pattern: &str) -> Result<Vec<Block>, String> {
     let mut blocks: Vec<Block> = Vec::new();
     for (i, c) in pattern.chars().enumerate() {
@@ -467,21 +656,26 @@ pub fn blocks_of(pattern: &str) -> Result<Vec<Block>, String> {
             other => return Err(format!("`hybrid_layer_pattern`: unknown sublayer `{other}` at {i}")),
         }
     }
+    Ok(blocks)
+}
+
+/// The pattern must be the one the engine's schedule was built for in its counts of `M`, `*`, `E` and `-`.
+fn check_counts(t: &Table, blocks: &[Block]) -> Result<(), String> {
     let count = |f: &dyn Fn(&Block) -> bool| blocks.iter().filter(|b| f(b)).count();
-    let found = (
-        pattern.chars().count(),
+    let found = [
         count(&|b| b.mixer == MixerKind::Gdp),
         count(&|b| b.mixer == MixerKind::Dsa),
         count(&|b| matches!(b.ffn, Some((FfnKind::LatentMoe, _)))),
         count(&|b| matches!(b.ffn, Some((FfnKind::Dense, _)))),
-    );
-    if found != (SUBLAYERS, 32, 8, 28, 4) {
+    ];
+    let (n, [m, a, e, d], [wm, wa, we, wd]) = (found.iter().sum::<usize>(), found, t.counts);
+    if n != t.sublayers || found != t.counts {
         return Err(format!(
-            "`hybrid_layer_pattern`: {} sublayers with {} M, {} *, {} E and {} - (expected {SUBLAYERS} with 32, 8, 28 and 4)",
-            found.0, found.1, found.2, found.3, found.4
+            "`hybrid_layer_pattern`: {n} sublayers with {m} M, {a} *, {e} E and {d} - (expected {} with {wm}, {wa}, {we} and {wd})",
+            t.sublayers
         ));
     }
-    Ok(blocks)
+    Ok(())
 }
 
 /// `dsa.sharing` lists one entry a sublayer: `full` (the layer scores its own selection) exactly at the attention sublayers and
@@ -490,8 +684,9 @@ fn check_sharing(root: &Value, blocks: &[Block]) -> Result<(), String> {
     let v = at(root, "dsa/sharing");
     let s = v.and_then(Value::as_str).ok_or_else(|| format!("`dsa/sharing` is {}: expected a string", show(v)))?;
     let entries: Vec<&str> = s.split(',').collect();
-    if entries.len() != SUBLAYERS {
-        return Err(format!("`dsa/sharing` has {} entries: expected {SUBLAYERS}", entries.len()));
+    let sublayers = blocks.iter().map(|b| 1 + b.ffn.is_some() as usize).sum::<usize>();
+    if entries.len() != sublayers {
+        return Err(format!("`dsa/sharing` has {} entries: expected {sublayers}", entries.len()));
     }
     for (i, e) in entries.iter().enumerate() {
         let attention = blocks.iter().any(|b| b.mixer == MixerKind::Dsa && b.mixer_sublayer == i);
@@ -503,9 +698,17 @@ fn check_sharing(root: &Value, blocks: &[Block]) -> Result<(), String> {
     Ok(())
 }
 
-fn dsa_shape(root: &Value, path: &str, fp8_kv: bool) -> Result<DsaShape, String> {
-    let d =
-        DsaShape { heads: 16, kv_heads: 1, head_dim: 256, top_k: 2048, index_heads: 4, index_dim: 128, fp8_kv, fp8_index: true };
+fn dsa_shape(root: &Value, path: &str, t: &Table, fp8_kv: bool) -> Result<DsaShape, String> {
+    let d = DsaShape {
+        heads: t.geom.attn_heads,
+        kv_heads: 1,
+        head_dim: 256,
+        top_k: 2048,
+        index_heads: t.index_heads,
+        index_dim: 128,
+        fp8_kv,
+        fp8_index: true,
+    };
     expect_usize(root, &format!("{path}/topk"), d.top_k)?;
     expect_usize(root, &format!("{path}/n_heads"), d.index_heads)?;
     expect_usize(root, &format!("{path}/head_dim"), d.index_dim)?;
@@ -576,7 +779,21 @@ fn expect_f32(root: &Value, path: &str, want: f32) -> Result<f32, String> {
 pub(crate) mod tests {
     use super::*;
 
+    /// The published sizes of NemoChonk-Nano, by hand.
+    const SUBLAYERS: usize = 72;
+    const BLOCKS: usize = 40;
+
     pub const PARAMS: &str = include_str!("../../../../../testdata/nemochonk/params.json");
+    pub const PARAMS_FLASH: &str = include_str!("../../../../../testdata/nemochonk/params_flash.json");
+
+    pub fn root_flash() -> Value {
+        serde_json::from_str(PARAMS_FLASH).unwrap()
+    }
+
+    /// NemoChonk-Flash as published.
+    pub fn flash() -> NemoChonkConfig {
+        NemoChonkConfig::from_json(&root_flash()).expect("the fixture is the published params.json")
+    }
 
     pub fn root() -> Value {
         serde_json::from_str(PARAMS).unwrap()
@@ -588,7 +805,10 @@ pub(crate) mod tests {
 
     /// `root` with the value at `path` replaced (or removed for `None`).
     fn with(path: &str, value: Option<Value>) -> Value {
-        let mut r = root();
+        edit(root(), path, value)
+    }
+
+    fn edit(mut r: Value, path: &str, value: Option<Value>) -> Value {
         let (parents, leaf) = match path.rsplit_once('/') {
             Some((p, l)) => (p.split('/').collect::<Vec<_>>(), l),
             None => (Vec::new(), path),
@@ -782,6 +1002,94 @@ pub(crate) mod tests {
         r.as_object_mut().unwrap().remove("mtp");
         let e = NemoChonkConfig::from_json(&r).unwrap().cut(&Truncation { sublayers: 72, mtp: true, vision: false });
         assert!(e.unwrap_err().contains("no `mtp` block"));
+    }
+
+    #[test]
+    fn flash_s_params_give_fifty_two_blocks_by_hand() {
+        let c = flash();
+        assert_eq!(c.geom, Geom::FLASH);
+        assert_eq!(real().geom, Geom::NANO);
+        assert_eq!((c.sublayers(), c.blocks.len()), (92, 52));
+        assert_eq!((c.gdp_layers(), c.dsa_layers(), c.moe_layers(), c.dense_layers()), (40, 12, 36, 4));
+        let attention: Vec<usize> = c.blocks.iter().filter(|b| b.mixer == MixerKind::Dsa).map(|b| b.mixer_sublayer).collect();
+        assert_eq!(attention, [5, 12, 19, 26, 33, 40, 47, 56, 63, 70, 77, 84]);
+        assert_eq!(c.blocks[51], Block { mixer: MixerKind::Gdp, mixer_sublayer: 90, ffn: Some((FfnKind::Dense, 91)) });
+        assert_eq!((c.gdp.heads, c.gdp.conv_channels(), c.gdp.state_elems()), (40, 28_160, 327_680));
+        assert_eq!((c.dsa.heads, c.dsa.head_dim, c.dsa.index_heads, c.dsa.index_dim, c.dsa.top_k), (32, 256, 8, 128, 2048));
+        assert_eq!((c.moe.experts, c.moe.top, c.moe.latent, c.moe.hidden, c.dense_hidden), (512, 10, 1536, 7168, 22528));
+        assert_eq!(c.max_context, 1_048_576);
+        let v = c.vision.unwrap();
+        assert_eq!((v.layers, v.hidden, v.patch, v.merge, v.max_image, v.image_token_id), (30, 2048, 14, 2, 1540, 10));
+    }
+
+    #[test]
+    fn the_two_models_differ_in_four_facts_beside_their_sizes() {
+        let facts = |c: &NemoChonkConfig| (c.fp8_linears, c.bias_space, c.decay_floor, c.mtp.unwrap().shortcut);
+        assert_eq!(facts(&real()), (true, BiasSpace::Score, None, true));
+        assert_eq!(facts(&flash()), (false, BiasSpace::Logit, Some(-20.0), false));
+        for c in [real(), flash()] {
+            let m = c.mtp.unwrap();
+            assert_eq!(m.kv, DrafterKv::Fp8, "the default");
+            assert_eq!(m.dsa_as_kept(), DsaShape { fp8_kv: true, ..m.dsa }, "the drafter's KV rows are the one difference");
+            assert_eq!(MtpShape { kv: DrafterKv::Bf16, ..m }.dsa_as_kept(), m.dsa, "BF16 rows are what the checkpoint states");
+        }
+        assert_eq!(flash().mtp.unwrap().depth, 3);
+        assert!(flash().dsa.fp8_kv && flash().dsa.fp8_index && !flash().mtp.unwrap().dsa.fp8_kv);
+    }
+
+    #[test]
+    fn the_drafter_s_cache_format_is_a_named_choice() {
+        assert_eq!(DrafterKv::parse(None), Ok(DrafterKv::Fp8));
+        for f in [DrafterKv::Fp8, DrafterKv::Bf16] {
+            assert_eq!(DrafterKv::parse(Some(f.name())), Ok(f));
+        }
+        for v in ["", "FP8", "1", "fp16"] {
+            assert!(DrafterKv::parse(Some(v)).unwrap_err().contains(DRAFTER_KV_SWITCH), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn flash_is_as_closed_as_nano() {
+        use serde_json::json;
+        let nano = root();
+        for (path, value, needle) in [
+            // each of Nano's values in a file that says it is Flash
+            ("n_heads", json!(16), "`n_heads` is 16"),
+            ("n_layers", json!(72), "`n_layers` is 72"),
+            ("hidden_dim", json!(12288), "`hidden_dim` is 12288"),
+            ("gdp/n_qk_heads", json!(24), "`gdp/n_qk_heads` is 24"),
+            ("dsa/n_heads", json!(4), "`dsa/n_heads` is 4"),
+            ("mtp/dsa/n_heads", json!(4), "`mtp/dsa/n_heads` is 4"),
+            ("moe/expert_latent_dim", json!(768), "`moe/expert_latent_dim` is 768"),
+            ("moe/expert_hidden_dim", json!(4096), "`moe/expert_hidden_dim` is 4096"),
+            ("moe/router_bias_space", json!("score"), "`moe/router_bias_space` is \"score\""),
+            ("gdp/decay/lower_bound", Value::Null, "`gdp/decay/lower_bound` is null"),
+            ("gdp/decay/lower_bound", json!(-5.0), "`gdp/decay/lower_bound` is -5.0"),
+            ("mtp/shortcut_moe", json!(true), "`mtp/shortcut_moe` is true"),
+            ("quantization", nano["quantization"].clone(), "`quantization` is {"),
+            ("dim", nano["dim"].clone(), "`n_layers` is 92"),
+            // and fields both models share
+            ("dsa/topk", json!(1024), "`dsa/topk` is 1024"),
+            ("moe/shortcut_moe_pos1", json!(false), "`moe/shortcut_moe_pos1` is false"),
+            ("yarn", json!({"factor": 4}), "`yarn` is"),
+            ("dim", json!(4096), "`dim` is 4096"),
+        ] {
+            let e = NemoChonkConfig::from_json(&edit(root_flash(), path, Some(value))).expect_err(path);
+            assert!(e.contains(needle), "{path}: {e}");
+        }
+        let e =
+            NemoChonkConfig::from_json(&edit(root_flash(), "hybrid_layer_pattern", Some(nano["hybrid_layer_pattern"].clone())));
+        assert!(e.unwrap_err().contains("72 sublayers with 32 M, 8 *, 28 E and 4 - (expected 92 with 40, 12, 36 and 4)"));
+    }
+
+    #[test]
+    fn flash_s_nine_sublayer_cut_holds_every_kind_of_block() {
+        // `M-M-M*EME`
+        let c = flash().cut(&Truncation { sublayers: 9, mtp: false, vision: false }).unwrap();
+        assert_eq!((c.sublayers(), c.truncated_from, c.mtp, c.vision), (9, Some(92), None, None));
+        assert_eq!((c.gdp_layers(), c.dsa_layers(), c.moe_layers(), c.dense_layers()), (4, 1, 2, 2));
+        assert_eq!(c.blocks[4], Block { mixer: MixerKind::Gdp, mixer_sublayer: 7, ffn: Some((FfnKind::LatentMoe, 8)) });
+        assert!(flash().truncated(8).is_err());
     }
 
     #[test]

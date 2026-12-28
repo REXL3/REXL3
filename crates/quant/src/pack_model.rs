@@ -204,7 +204,7 @@ fn plan(job: &Job) -> Result<(Vec<Planned>, Vec<Linear>), Vec<String>> {
             return true;
         }
         for (suffix, dtype, shape) in
-            [("trellis", "I16", tr.clone()), ("suh", "F16", vec![k]), ("svh", "F16", vec![n]), ("mul1", "I32", vec![])]
+            [("suh", "F16", vec![k]), ("svh", "F16", vec![n]), ("mul1", "I32", vec![]), ("trellis", "I16", tr.clone())]
         {
             let t = format!("{name}.{suffix}");
             match (part.dtype(&t), part.shape(&t)) {
@@ -348,6 +348,15 @@ fn shard_name(i: usize, n: usize) -> String {
     format!("model-{:05}-of-{:05}.safetensors", i + 1, n)
 }
 
+/// Say `false` wherever the config ties the output head to the embedding table (the top level and the text model's own config).
+fn untie(config: &mut Value) {
+    for at in ["", "/text_config"] {
+        if let Some(tie) = config.pointer_mut(at).and_then(|c| c.get_mut("tie_word_embeddings")) {
+            *tie = Value::Bool(false);
+        }
+    }
+}
+
 /// The facts of the pack's `quantization_config`: what the family reads (`quant_method`) and what the quantizer did.
 fn quantization_config(linears: &[Linear], parts: &Path, layout: &Layout) -> Value {
     let (mut bits_sum, mut params) = (0f64, 0f64);
@@ -418,7 +427,8 @@ pub fn write(job: &Job) -> Result<PathBuf, String> {
             weight_map.insert(t.name.clone(), json!(fname));
         }
         let mut h = serde_json::to_vec(&Value::Object(header)).expect("json");
-        while h.len() % 8 != 0 {
+        // the data section starts on a 64-byte boundary (8 bytes of length, then the header), as the families' checks ask
+        while (8 + h.len()) % 64 != 0 {
             h.push(b' ');
         }
         let path = tmp.join(&fname);
@@ -456,6 +466,10 @@ pub fn write(job: &Job) -> Result<PathBuf, String> {
     let mut config = read_json(&job.source_dir.join("config.json"))?;
     let obj = config.as_object_mut().ok_or("config.json is not an object")?;
     obj.insert("quantization_config".into(), quantization_config(&linears, job.parts, job.layout));
+    // a pack that holds a head of its own is not tied, whatever the source was: the config says what the pack is
+    if linears.iter().any(|(name, ..)| name.rsplit('.').next().is_some_and(|m| crate::inventory::HEAD_NAMES.contains(&m))) {
+        untie(&mut config);
+    }
     std::fs::write(tmp.join("config.json"), serde_json::to_string_pretty(&config).expect("json") + "\n")
         .map_err(|e| e.to_string())?;
     let mut side = Vec::new();
@@ -536,7 +550,7 @@ mod tests {
             None,
         )
         .unwrap();
-        std::fs::write(src.join("config.json"), r#"{"model_type": "toy", "architectures": ["Toy"]}"#).unwrap();
+        std::fs::write(src.join("config.json"), r#"{"model_type": "toy", "architectures": ["Toy"], "tie_word_embeddings": true, "text_config": {"tie_word_embeddings": true}}"#).unwrap();
         std::fs::write(src.join("tokenizer.json"), "{}").unwrap();
         std::fs::write(src.join("chat_template.jinja"), "{{ messages }}").unwrap();
         let parts = d.join("parts");
@@ -596,11 +610,25 @@ mod tests {
         let shards: std::collections::BTreeSet<&str> =
             index["weight_map"].as_object().unwrap().values().filter_map(Value::as_str).collect();
         assert!(shards.len() > 1, "{shards:?}");
+        // each shard's data starts on a 64-byte boundary, and a linear's parts lie suh, svh, mul1, trellis with nothing between
+        for f in &shards {
+            let b = std::fs::read(dir.join(f)).unwrap();
+            let n = u64::from_le_bytes(b[..8].try_into().unwrap()) as usize;
+            assert_eq!((8 + n) % 64, 0, "{f}");
+            let h: Value = serde_json::from_slice(&b[8..8 + n]).unwrap();
+            let at = |t: &str| h[t]["data_offsets"].as_array().map(|o| (o[0].as_u64().unwrap(), o[1].as_u64().unwrap()));
+            for l in ["a.q", "lm_head"] {
+                let parts: Vec<_> = ["suh", "svh", "mul1", "trellis"].iter().filter_map(|x| at(&format!("{l}.{x}"))).collect();
+                assert!(parts.windows(2).all(|w| w[0].1 == w[1].0), "{l} in {f}: {parts:?}");
+            }
+        }
         let cfg = read_json(&dir.join("config.json")).unwrap();
         assert_eq!(cfg["quantization_config"]["quant_method"], "exl3");
         assert_eq!(cfg["quantization_config"]["bits"], 5.0);
         assert_eq!(cfg["quantization_config"]["head_bits"], 6);
         assert_eq!(cfg["model_type"], "toy");
+        // the source ties its head; the pack has one of its own
+        assert_eq!((&cfg["tie_word_embeddings"], &cfg["text_config"]["tie_word_embeddings"]), (&json!(false), &json!(false)));
         assert!(dir.join("tokenizer.json").is_file() && dir.join("chat_template.jinja").is_file());
         let rep = read_json(&dir.join("rexl3-pack.json")).unwrap();
         assert_eq!((rep["linears"].clone(), rep["rounded_conversions"].clone()), (json!(2), json!({})));

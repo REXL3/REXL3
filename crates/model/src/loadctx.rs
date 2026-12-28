@@ -14,6 +14,7 @@ use crate::error::ModelError;
 use crate::pack::Pack;
 use gb_cuda::arena::Arena;
 use gb_cuda::exl3_linear::Exl3Weights;
+use gb_cuda::exl3_split::{cut_trellis_runs, cut_vector_runs, PlannedExl3};
 use gb_cuda::fp8_linear::{pack_bf16, Fp8Weights, TILE as FP8_TILE};
 use gb_cuda::loader::{LoadError, Loader, Options, Report, Xform};
 use gb_cuda::DevBuf;
@@ -260,6 +261,83 @@ impl<'p> LoadCtx<'p> {
             None => None,
         };
         Ok(Exl3Weights::from_parts(g, trellis, suh, svh, bias)?)
+    }
+
+    /// The output columns `cols` (whole 128-column strips) of an EXL3 group, reading the group's input scales and only the kept
+    /// strips' bytes: what a rank of a tensor-parallel group holds of a matrix it computes in part. The device bytes are those of
+    /// [`Exl3Weights::select_strips_planned`] on the whole group. The result runs with the whole matrix's plan, never its own.
+    pub fn group_cols(&mut self, pack: &'p Pack, prefix: &str, cols: std::ops::Range<usize>) -> Result<PlannedExl3, ModelError> {
+        let parts = pack.ck.group_parts(prefix).map_err(io_err)?;
+        let g = parts.group;
+        let k2 = Exl3Weights::k2_of(g)?;
+        let (k, n, kept) = (g.k, g.n, cols.len());
+        let refuse = |why: &str| ModelError::Config(format!("{prefix}: columns {cols:?} of {k} x {n}: {why}"));
+        if g.bias || k2 % 2 != 0 {
+            return Err(refuse("a cut takes a whole bit width and no bias"));
+        }
+        if cols.start % 128 != 0 || cols.end % 128 != 0 || cols.is_empty() {
+            return Err(refuse("not whole 128-column strips"));
+        }
+        let strips = [(cols.start / 128, cols.end / 128)];
+        let (Some(runs), Some(scales)) = (cut_trellis_runs(k, n, k2 / 2, &strips), cut_vector_runs(n, &strips)) else {
+            return Err(refuse("outside the matrix"));
+        };
+        if parts.trellis.nbytes() as usize != (k / 16) * (n / 16) * 16 * k2 {
+            return Err(refuse("the trellis is not the shape's size"));
+        }
+        let len = (k / 16) * (kept / 16) * 16 * k2;
+        let w = if self.mode == LoadMode::Serial {
+            let g = pack.group(prefix)?;
+            // views of a block, which a planned cut shares
+            let up = |v: &[u16]| -> Result<DevBuf, ModelError> {
+                let mut b = DevBuf::zeroed_view(v.len() * 2)?;
+                b.upload(v)?;
+                Ok(b)
+            };
+            let mut t = vec![0u16; len / 2];
+            for &(src, dst, bytes) in &runs {
+                for (d, s) in t[dst / 2..][..bytes / 2].iter_mut().zip(&g.trellis[src / 2..]) {
+                    *d = *s as u16;
+                }
+            }
+            let f16s = |v: &[f64]| v.iter().map(|&x| f64_to_f16(x)).collect::<Vec<_>>();
+            Exl3Weights::from_dims_k2(
+                k,
+                kept,
+                k2,
+                g.group.codebook,
+                up(&t)?,
+                up(&f16s(&g.suh))?,
+                up(&f16s(&g.svh[cols.clone()]))?,
+                None,
+            )?
+        } else {
+            let trellis = self.buffer(len)?;
+            let (path, off) = pack.ck.tensor_location(parts.trellis).map_err(io_err)?;
+            let file = self.loader.file(&path);
+            for (src, dst, bytes) in runs {
+                self.loader.copy_file(&trellis.subview(dst, bytes), file, off + src as u64, bytes, Xform::None)?;
+            }
+            let suh = self.scale(pack, parts.in_scales, k)?;
+            let svh = self.buffer(kept * 2)?;
+            let e = parts.out_scales;
+            if e.dtype == "F16" && e.nbytes() as usize == n * 2 {
+                let (path, off) = pack.ck.tensor_location(e).map_err(io_err)?;
+                let file = self.loader.file(&path);
+                for (src, dst, bytes) in scales {
+                    self.loader.copy_file(&svh.subview(dst, bytes), file, off + src as u64, bytes, Xform::CanonF16)?;
+                }
+            } else {
+                let cols = cols.clone();
+                self.loader.copy_compute(&svh, kept * 2, move || {
+                    let f = pack.ck.read_scale(e)?;
+                    let kept = f.get(cols.clone()).ok_or_else(|| io::Error::other("a scale vector shorter than its matrix"))?;
+                    Ok(bytes_of_u16(&kept.iter().map(|&x| f64_to_f16(x)).collect::<Vec<_>>()))
+                })?;
+            }
+            Exl3Weights::from_dims_k2(k, kept, k2, g.codebook, trellis, suh, svh, None)?
+        };
+        Ok(PlannedExl3::of_loaded_cut(&w, n)?)
     }
 
     /// A scale vector of `n` fp16 values: fp16 in the file is mapped through the canonicalising table (what the serial

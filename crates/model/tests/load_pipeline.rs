@@ -398,3 +398,68 @@ fn real_packs_load_byte_identically_both_ways() {
         assert_same_buffers("vision tower", &s.weight_buffers(), &p.weight_buffers());
     }
 }
+
+/// A rank's column cut read straight from the pack is the same strips of the whole matrix (`Exl3Weights::select_strips_planned`),
+/// buffer by buffer and with the whole matrix's plan, in both load modes, for fp16 scales (NaN patterns included) and packed signs.
+/// What cannot be cut is refused with the matrix's name.
+#[test]
+fn a_column_cut_is_the_whole_groups_strips() {
+    if !gpu() {
+        return;
+    }
+    let dir = tmp("cols");
+    let mut rng = Rng(11);
+    let mut ts = group(&mut rng, "m.awk", 384, 1024, 12, Scales::Awkward, None);
+    ts.extend(group(&mut rng, "m.signs", 256, 512, 10, Scales::Signs, None));
+    ts.extend(group(&mut rng, "m.bias", 128, 256, 8, Scales::Random, Some("F16")));
+    ts.extend(group(&mut rng, "m.half", 128, 256, 5, Scales::Random, None));
+    std::fs::write(dir.join("a.safetensors"), safetensors(&ts)).unwrap();
+    let pack = Pack::open(&dir).unwrap();
+    let modes = [
+        (LoadMode::Serial, options(1, 1, 4096, DirectMode::Never)),
+        (LoadMode::Pipeline, options(3, 2, 5000, DirectMode::Never)),
+        (LoadMode::Pipeline, options(4, 2, 1 << 20, DirectMode::Auto)),
+    ];
+    for (mode, o) in modes {
+        for (name, cols) in
+            [("m.awk", 0..512), ("m.awk", 512..1024), ("m.awk", 128..384), ("m.signs", 256..512), ("m.signs", 0..128)]
+        {
+            same_cut(&pack, name, cols, mode, o.clone());
+        }
+        let mut ctx = LoadCtx::with_options(mode, o.clone());
+        for (name, cols) in [("m.awk", 0..100), ("m.awk", 0..0), ("m.awk", 896..1152), ("m.bias", 0..128), ("m.half", 0..128)] {
+            let e = ctx.group_cols(&pack, name, cols.clone()).err().unwrap_or_else(|| panic!("{name} {cols:?} was not refused"));
+            assert!(e.to_string().contains(name), "{e}");
+        }
+    }
+}
+
+fn same_cut(pack: &Pack, name: &str, cols: std::ops::Range<usize>, mode: LoadMode, o: Options) {
+    let mut ctx = LoadCtx::with_options(mode, o);
+    let whole = ctx.group(pack, name).unwrap();
+    let cut = ctx.group_cols(pack, name, cols.clone()).unwrap();
+    ctx.finish().unwrap();
+    let strips = (cols.start / 128, cols.end / 128);
+    // the serial loader's whole matrix is an allocation of its own; the strips copy takes either
+    let want = whole.select_strips_planned(&[strips]).unwrap();
+    assert_eq!((cut.w.k, cut.w.n, cut.w.k2, cut.plan), (want.w.k, want.w.n, want.w.k2, want.plan), "{name} {cols:?}");
+    for ((part, g), (_, w)) in cut.w.buffers().into_iter().zip(want.w.buffers()) {
+        assert!(download(g) == download(w), "{mode:?} {name} {cols:?}: {part} differs");
+    }
+}
+
+/// The same on a real pack: both halves of each matrix `REXL3_CUT_GROUPS` names (comma separated) in the pack `REXL3_CUT_PACK`.
+#[test]
+fn a_real_packs_column_cuts_are_the_whole_groups_strips() {
+    let (Some(dir), Ok(names)) = (std::env::var_os("REXL3_CUT_PACK"), std::env::var("REXL3_CUT_GROUPS")) else {
+        return;
+    };
+    let pack = Pack::open(Path::new(&dir)).unwrap();
+    for name in names.split(',') {
+        let n = pack.group_meta(name).unwrap().n;
+        for (cols, mode) in [(0..n / 2, LoadMode::Pipeline), (n / 2..n, LoadMode::Pipeline), (n / 2..n, LoadMode::Serial)] {
+            same_cut(&pack, name, cols, mode, Options::from_env());
+        }
+        eprintln!("{name}: both halves of {n} columns are the whole matrix's bytes");
+    }
+}

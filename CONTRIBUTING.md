@@ -129,7 +129,7 @@ model lock of one pack stand for the other.
 | `model/<model>-approval` | legacy standalone registration of one dev approval (merges first; see the note below) | `runtimes/templates/approvals/<family>/<model>.json`, `runtimes/templates/APPROVALS.json` |
 | `model/<model>` | bring one validated model into prod; no registry edits | `runtimes/<family>/<model>/**`, `docs/packs/<model>.md`, `changes/unreleased/<model>.md` |
 | `engine/<topic>` | universal production changes: tools, workflows, policy, docs, templates | anything except `runtimes/*/*/v*/**`, `runtimes/templates/APPROVALS.json` and `runtimes/templates/approvals/**` |
-| `release/v<X.Y.Z>` | single-PR product cut, opened by a maintainer only | release manifest/notes, `CHANGELOG.md`, consumed fragment deletions, promoted `runtimes/<family>/<model>/**`, modular/top-level anchors, `docs/packs/**`, and the corresponding engine source under `crates/`, `testdata/` and the listed source-metadata files |
+| `release/v<X.Y.Z>` | single-PR product cut, opened by a maintainer only | release manifest/notes, `CHANGELOG.md`, consumed fragment deletions, promoted `runtimes/<family>/<model>/**`, modular/top-level anchors, `docs/packs/**`, and the corresponding engine source under `crates/`, `testdata/` and the listed source-metadata files, with the `NOTICE` and `THIRD_PARTY_NOTICES.md` that belong to it |
 
 - A release scope is an explicitly agreed group of models listed in the release manifest. v0.1.0's
   current manifest holds the five already-sealed models (section 2). The normal cut is one
@@ -242,7 +242,8 @@ no-op, never workflow-level path or branch filters):
 - `pr-rules`: title (above), branch name, path scope per branch type, `changes/unreleased/` fragment
   present for `model/*` and for `engine/*` PRs that change behavior (tools/workflows), not for DOCS-only.
 - `model-completeness`: runs `tools/check_model_branch.py` for `model/<model>` PRs; no-op success otherwise.
-- `local-validation`: section 4; no-op success for non-model PRs and `model/*-approval` PRs.
+- `local-validation`: section 4. Every `release/*` and `model/*` PR, and any change under `runtimes/templates/`, also
+  needs the other maintainer's approval of the current head to pass it. No-op success for every other PR.
 - `community-import-only`: section 10.1; fails, by design, an outside PR that changes engine source (imported into the
   development repository, never merged here); passes maintainers' PRs and outside PRs without engine paths.
 - `license/cla`: the CLA bot's status (section 10); updates when the contributor signs.
@@ -589,7 +590,7 @@ family that has not been qualified does not become a supported profile by being 
 |---|---|---|---|
 | 0. Intake (`community-intake`) | from the protected base | no | title, template sections, linked issue for large diffs, maintainer-only paths, size and scope labels; flags any change to a build script (`build.rs`), a procedural-macro crate or a dependency (`Cargo.toml`, `Cargo.lock`) for a maintainer to read before anything builds it on our hardware |
 | 1. Static (`community-intake`) | from the protected base | no | change class, foreign licence headers, `THIRD_PARTY_NOTICES.md` for third-party files, the `No ported code` attestation, no edit to an existing test or fixture (a test change is its own `TEST:` pull request that changes only tests, which a maintainer reviews) |
-| 2. CPU build and tests (`community-cpu`) | a GitHub-hosted runner, no secrets, read-only token | yes | `cargo fmt --check`, `clippy`, the CPU workspace tests on your change merged into the base, with the toolchain, formatting rules and every existing test and fixture taken from the base (your `Cargo.toml` files and in-source unit tests stay yours; manifest changes are read by a maintainer) |
+| 2. CPU build and tests (`community-cpu`) | a GitHub-hosted runner, no secrets, read-only token | yes | `cargo fmt --check`, `clippy`, the CPU workspace tests on your change merged into the base, with the toolchain, formatting rules and every existing test and fixture taken from the base (your `Cargo.toml` files and in-source unit tests stay yours; manifest changes are read by a maintainer). A maintainer's own pull request keeps its tests and settings, and the run lists the ones it changes |
 | 3. Receipt (`community-intake`) | from the protected base | no | a GPU receipt, when you include one, is well formed and names this pull request's head commit; in this first stage a receipt is optional evidence and never a pass |
 | 4. Maintainer GPU run | our hardware | yes | only after a maintainer has read the change and chosen to run it; until the isolated per-run container is in place, only for pull requests from holders of the contributor role (section 10.4) |
 
@@ -660,13 +661,17 @@ The record is written by the maintainers only. A pull request from outside that 
 | Docs, tools | None |
 | Server only | The gate without its two long-context stages, on one model |
 | One model's own code | The full gate on that model |
-| Code some models share | The full gate on those models, a short check on every other model that can reach it |
+| Code some models share | The full gate on those models, four at most, and a short check on every other model that can reach it |
 | Code every model uses | The full gate on four representative models, a short check on the rest |
 | A new model or a new pack | The full gate and the quality suite |
 
 The full gate is the GB10 gate with exact output and the prefix cache checked at the profile's whole window. The short
 check starts the model and checks prefill. The quality suite of a fix may finish after the merge; it finishes before
-the next release. For a new model or pack it finishes before the merge.
+the next release. For a new model or pack it finishes before the merge. `updates/main.json` lists the quality runs that
+are still open, and the update check holds a `release/` pull request until each has its report.
+
+When more than four models share the changed code, the representative models among them come first, then one model of
+each family not covered yet.
 
 Pull requests that build on each other are tested once, on the last of them, when they touch the same model.
 

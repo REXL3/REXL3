@@ -14,6 +14,11 @@
 // mma keeps rows apart, so the group a row falls in, how many rows the call has and what the other rows hold change no bit. This file is
 // compiled with the flags of exl3_linear.cu (no --fmad=false) so that `finish` compiles as it does there.
 //
+// The order the blocks run in is no part of the arithmetic, and it decides how often the input and the weights are read from memory. By default
+// every group of one strip runs before the next strip: the weights of a strip are read once, the input of the whole call once a strip (and
+// sweep). In bands of `band` strips (gb_exl3_linear_big_banded) the strips of a band run together for one group after another: the
+// input is read once a band, the weights of a strip once for the groups that run at one time.
+//
 // Derived from csrc/exl3_linear.cu (its header names the TensorFold kernel it was ported from: MIT, pinned 9cd52ab, over ExLlamaV3's decode, MIT,
 // Copyright (c) 2025 Turboderp; see THIRD_PARTY_NOTICES.md). The tile decode is csrc/exl3_linear_decode.cuh.
 
@@ -102,13 +107,14 @@ __global__ void __launch_bounds__(128) rot_in_frag_kernel(const void* __restrict
 constexpr int kTiles = 4;                                    // 16-row tiles that share a decode: a 64-row group
 
 // Block (group of up to 64 rows, 128-column strip). The group index runs fastest so that the blocks that read one strip's weights run together.
-template <int WK, int K2, int CB, int H, int PD, int AP>
+// BAND: in bands of `band` strips instead (the file header).
+template <int WK, int K2, int CB, int H, int PD, int AP, bool BAND>
 // stride_k: words between tile rows of T ((N / 16) * TW for a layer stored whole; a column strip of a wider parent read in place passes its
 // parent's, with T, svh and bias at the strip's first block: gb_exl3_linear_big_ex).
 __global__ void __launch_bounds__(WK * 32, 1) big_kernel(const uint32_t* __restrict__ xf, const uint32_t* __restrict__ T,
                                                          const half* __restrict__ svh, const half* __restrict__ bias,
                                                          void* __restrict__ y, int y_dtype, int M, int K, int N, int SK,
-                                                         int stride_n) {
+                                                         int stride_n, int band) {
     constexpr int NT = kTiles;
     constexpr int TW = tile_words<K2>();
     constexpr int RC = (8 / H) * 16;
@@ -116,7 +122,13 @@ __global__ void __launch_bounds__(WK * 32, 1) big_kernel(const uint32_t* __restr
     float* red = smem;                                       // WK * 8 * RC floats
     float* stage = smem + WK * 8 * RC;                       // 16 NT * 128 floats
 
-    const int m0 = blockIdx.x * 16 * NT, nb = blockIdx.y;
+    int2 banded = {0, 0};                                    // (group, strip) of this block in bands
+    if constexpr (BAND) {
+        const int G = gridDim.x, at = blockIdx.y * G + blockIdx.x, b = at / (band * G);
+        const int width = min(band, (int)gridDim.y - b * band), in = at - b * band * G;  // the last band may be narrower
+        banded = make_int2(in / width, b * band + in % width);
+    }
+    const int m0 = BAND ? banded.x * 16 * NT : blockIdx.x * 16 * NT, nb = BAND ? banded.y : blockIdx.y;
     const int nt = min(NT, (M - m0 + 15) >> 4);
     const int rows = min(16 * nt, M - m0);
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -166,15 +178,15 @@ bool shape_ok(int k, int n, int bits, int codebook) {
 
 bool dtype_ok(int d) { return d >= 0 && d <= 2; }
 
-template <int WK, int K2, int CB, int PD, int AP>
+template <int WK, int K2, int CB, int PD, int AP, bool BAND>
 int launch_big_pa(const uint32_t* xf, const uint32_t* T, const half* svh, const half* bias, void* y, int y_dtype, int M, int K, int N, int SK,
-                  long long stride_n, cudaStream_t st) {
+                  long long stride_n, int band, cudaStream_t st) {
     constexpr int H = sweeps_of<K2, CB>(kTiles);
     constexpr int RC = (8 / H) * 16;
     const size_t smem = ((size_t)WK * 8 * RC + (size_t)16 * kTiles * 128) * sizeof(float);
     const dim3 grid((unsigned)((M + 16 * kTiles - 1) / (16 * kTiles)), (unsigned)(N / 128));
-    big_kernel<WK, K2, CB, H, PD, AP><<<grid, WK * 32, smem, st>>>(xf, T, svh, bias, y, y_dtype, M, K, N, SK,
-                                                                  (int)stride_n);
+    big_kernel<WK, K2, CB, H, PD, AP, BAND><<<grid, WK * 32, smem, st>>>(xf, T, svh, bias, y, y_dtype, M, K, N, SK,
+                                                                  (int)stride_n, band);
     return GB_CHECK_LAUNCH();
 }
 
@@ -182,9 +194,13 @@ int launch_big_pa(const uint32_t* xf, const uint32_t* T, const half* svh, const 
 // on the GB10 at 2,048 rows: KDA qkv 7.0 -> 6.3 ms, MLA o 6.0 -> 4.8, the shared expert's gate/up 0.95 -> 0.78); the other widths keep the plain loop.
 template <int WK, int K2, int CB>
 int launch_big(const uint32_t* xf, const uint32_t* T, const half* svh, const half* bias, void* y, int y_dtype, int M, int K, int N, int SK,
-               long long stride_n, cudaStream_t st) {
+               long long stride_n, int band, cudaStream_t st) {
     constexpr bool tuned = (K2 == 4 || K2 == 6 || K2 == 8) && CB == 2;
-    return launch_big_pa<WK, K2, CB, tuned ? 2 : 1, tuned ? 1 : 0>(xf, T, svh, bias, y, y_dtype, M, K, N, SK, stride_n, st);
+    if constexpr (CB == 2) {                                 // the bands are built for the MUL1 codebook; the others keep the default order
+        if (band > 0)
+            return launch_big_pa<WK, K2, CB, tuned ? 2 : 1, tuned ? 1 : 0, true>(xf, T, svh, bias, y, y_dtype, M, K, N, SK, stride_n, band, st);
+    }
+    return launch_big_pa<WK, K2, CB, tuned ? 2 : 1, tuned ? 1 : 0, false>(xf, T, svh, bias, y, y_dtype, M, K, N, SK, stride_n, 0, st);
 }
 
 #define GB_BIG_FOR_CB(X, K2) X(K2, 0) X(K2, 1) X(K2, 2)
@@ -233,8 +249,8 @@ GB_EXPORT int gb_exl3_linear_big(const void* x, int x_dtype, const void* trellis
     const half* B = static_cast<const half*>(bias);
 #define GB_L(K2_, CB_)                                                                                                   \
     if (2 * bits == K2_ && codebook == CB_) {                                                                            \
-        if (p.wk == 8) return launch_big<8, K2_, CB_>(xf, T, S, B, y, y_dtype, m, k, n, p.sk, n, st);                    \
-        return launch_big<4, K2_, CB_>(xf, T, S, B, y, y_dtype, m, k, n, p.sk, n, st);                                   \
+        if (p.wk == 8) return launch_big<8, K2_, CB_>(xf, T, S, B, y, y_dtype, m, k, n, p.sk, n, 0, st);                 \
+        return launch_big<4, K2_, CB_>(xf, T, S, B, y, y_dtype, m, k, n, p.sk, n, 0, st);                                \
     }
     GB_BIG_FOR_ALL(GB_L)
 #undef GB_L
@@ -244,10 +260,11 @@ GB_EXPORT int gb_exl3_linear_big(const void* x, int x_dtype, const void* trellis
 // gb_exl3_linear_big with the plan (sk, wk) (0, 0: plan_for(k, n)) and the trellis rows stride_n columns wide: a column strip of a wider
 // parent read in place (stride_n = the parent's N, trellis / svh / bias at the strip's first 128-column block) with the parent's plan gives
 // the parent's columns bit for bit, as the decode path's gb_exl3_linear_ex does (lane E, the TP splits; exl3_linear.cu).
-GB_EXPORT int gb_exl3_linear_big_ex(const void* x, int x_dtype, const void* trellis, int stride_n, const void* suh, const void* svh,
-                                    const void* bias, void* y, int y_dtype, int m, int k, int n, int bits, int codebook, int sk, int wk,
-                                    void* workspace, size_t workspace_bytes, void* stream) {
-    if (m < 1 || !shape_ok(k, n, bits, codebook) || !dtype_ok(x_dtype) || !dtype_ok(y_dtype) || !x || !trellis || !suh || !svh || !y ||
+// gb_exl3_linear_big_banded: the same with the blocks in bands of `band` strips (0: the default order). The bits do not depend on it.
+GB_EXPORT int gb_exl3_linear_big_banded(const void* x, int x_dtype, const void* trellis, int stride_n, const void* suh, const void* svh,
+                                        const void* bias, void* y, int y_dtype, int m, int k, int n, int bits, int codebook, int sk, int wk,
+                                        int band, void* workspace, size_t workspace_bytes, void* stream) {
+    if (band < 0 || band > 4096 || m < 1 || !shape_ok(k, n, bits, codebook) || !dtype_ok(x_dtype) || !dtype_ok(y_dtype) || !x || !trellis || !suh || !svh || !y ||
         !workspace || workspace_bytes < xf_bytes(m, k) || stride_n < n || stride_n % 128)
         return (int)cudaErrorInvalidValue;
     const Plan p = (sk == 0 && wk == 0) ? plan_for(k, n) : Plan{sk, wk};
@@ -265,10 +282,17 @@ GB_EXPORT int gb_exl3_linear_big_ex(const void* x, int x_dtype, const void* trel
     const half* B = static_cast<const half*>(bias);
 #define GB_L(K2_, CB_)                                                                                                   \
     if (2 * bits == K2_ && codebook == CB_) {                                                                            \
-        if (p.wk == 8) return launch_big<8, K2_, CB_>(xf, T, S, B, y, y_dtype, m, k, n, p.sk, stride_n, st);             \
-        return launch_big<4, K2_, CB_>(xf, T, S, B, y, y_dtype, m, k, n, p.sk, stride_n, st);                            \
+        if (p.wk == 8) return launch_big<8, K2_, CB_>(xf, T, S, B, y, y_dtype, m, k, n, p.sk, stride_n, band, st);       \
+        return launch_big<4, K2_, CB_>(xf, T, S, B, y, y_dtype, m, k, n, p.sk, stride_n, band, st);                      \
     }
     GB_BIG_FOR_ALL(GB_L)
 #undef GB_L
     return (int)cudaErrorInvalidValue;
+}
+
+GB_EXPORT int gb_exl3_linear_big_ex(const void* x, int x_dtype, const void* trellis, int stride_n, const void* suh, const void* svh,
+                                    const void* bias, void* y, int y_dtype, int m, int k, int n, int bits, int codebook, int sk, int wk,
+                                    void* workspace, size_t workspace_bytes, void* stream) {
+    return gb_exl3_linear_big_banded(x, x_dtype, trellis, stride_n, suh, svh, bias, y, y_dtype, m, k, n, bits, codebook, sk, wk, 0, workspace,
+                                     workspace_bytes, stream);
 }

@@ -538,6 +538,23 @@ async fn metrics(State(s): State<Arc<AppState>>) -> String {
             .filter_map(|p| p.gib.map(|gb| (format!("{{phase=\"{}\"}}", p.name), format!("{gb:.3}"))))
             .collect::<Vec<_>>(),
     );
+    // only once a background task reported (the default text is unchanged for an engine that runs none)
+    let background = gb_engine::boot::progress_all();
+    if !background.is_empty() {
+        let task = |p: &gb_engine::boot::Progress| format!("{{task=\"{}\"}}", label(p.task));
+        put(
+            "rexl3_background_done_bytes_total",
+            "counter",
+            "Bytes a background task after ready has processed (the n-gram table warm: bytes read into the page cache).",
+            &background.iter().map(|p| (task(p), p.done.to_string())).collect::<Vec<_>>(),
+        );
+        put(
+            "rexl3_background_total_bytes",
+            "gauge",
+            "Bytes a background task after ready processes in all (done equals this when it completed).",
+            &background.iter().map(|p| (task(p), p.total.to_string())).collect::<Vec<_>>(),
+        );
+    }
     let rows = gb_model::loadstats::snapshot();
     let cell = |r: &gb_model::loadstats::Row| format!("{{component=\"{}\",stage=\"{}\"}}", r.component.name(), r.stage.name());
     put(
@@ -1383,7 +1400,8 @@ fn chat_prompt(s: &AppState, body: &Value) -> Result<(Vec<u32>, bool), ApiError>
         return Err(ApiError::bad("messages must be a list"));
     }
     s.format.check_media(messages, s.vision.is_some())?;
-    let kwargs = s.reasoning(body)?.kwargs;
+    let mut kwargs = s.reasoning(body)?.kwargs;
+    s.format.request_kwargs(body, &mut kwargs);
     if let Some(encoded) = s.format.encode_chat(&s.tok, messages, &kwargs, s.request_budget.limits.rendered_bytes) {
         return encoded;
     }
@@ -1474,9 +1492,6 @@ async fn chat_prompt_mm(
     let (limits, pp) = (v.limits, v.pp.clone());
     let cache = v.cache.clone();
     let encoder = crate::vision_cache::encoder_identity(&*pp, limits.max_tokens_per_image, svc.max_tokens);
-    // everything that changes what the model sees of an image is in the key: its resized pixels and size (`Preprocessed::pixel_hash`) and the
-    // preprocessing's own identity (`ImagePreprocessor::id`, FNV-1a here)
-    let pp_id = pp.id().bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
     let job = crate::preparation::PreparationJob::new((render_body, refs, lease), permit);
     let (ids, in_reasoning, encoded) = tokio::task::spawn_blocking(move || {
         // Job field order destroys input owners before returning byte/concurrency/backlog credit, including error and unwind.
@@ -1541,7 +1556,7 @@ async fn chat_prompt_mm(
                 t1.duration_since(t0).as_secs_f64() * 1e3,
                 t1.elapsed().as_secs_f64() * 1e3
             );
-                let key = gb_sched::image_content_hash(pre.pixel_hash, pre.size.0 as u32, pre.size.1 as u32, pp_id);
+                let key = crate::vision_cache::image_key(&*pp, &ck.content, &pre);
                 cache.insert(ck, enc.tokens, enc.merged, enc.features.clone(), key);
                 out.push((enc, key));
             }

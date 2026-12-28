@@ -3,6 +3,7 @@
 use core::ffi::c_void;
 use gb_exl3::loadstats::{self, Stage};
 use std::fmt;
+use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CudaError(pub i32);
@@ -139,6 +140,9 @@ mod ffi {
         pub fn cudaRuntimeGetVersion(v: *mut i32) -> i32;
         pub fn cudaDriverGetVersion(v: *mut i32) -> i32;
         pub fn cublasGetProperty(kind: i32, v: *mut i32) -> i32;
+        /// `cudaGraphUpload(cudaGraphExec_t graphExec, cudaStream_t stream)`: pre-uploads an instantiated graph's
+        /// kernel-node metadata to the device so its first launch does not pay for it.
+        pub fn cudaGraphUpload(graph_exec: *mut c_void, stream: *mut c_void) -> i32;
     }
 }
 
@@ -237,12 +241,41 @@ pub fn compute_capability() -> Option<(i32, i32)> {
     None
 }
 
+/// How often [`until_memory`] asks again before it gives up: the waits are 10, 20, 40 ... ms, 2.55 s in all (a refused call takes about 0.15 s more).
+pub const CONTEXT_RETRIES: u32 = 8;
+
+/// `ask`, and again after a short wait (`nap`, doubling from 10 ms) while the answer is `cudaErrorMemoryAllocation`, at most [`CONTEXT_RETRIES`]
+/// times. Any other error is returned at once. Also returns how often it asked again.
+pub fn until_memory(
+    mut ask: impl FnMut() -> Result<(), CudaError>,
+    mut nap: impl FnMut(Duration),
+) -> (Result<(), CudaError>, u32) {
+    let mut again = 0;
+    loop {
+        match ask() {
+            Err(e) if e.is_out_of_memory() && again < CONTEXT_RETRIES => {
+                nap(Duration::from_millis(10 << again));
+                again += 1;
+            }
+            r => return (r, again),
+        }
+    }
+}
+
 /// Create the CUDA context now (the first runtime call otherwise pays for it inside the first allocation).
+///
+/// On a device that shares the host's memory the driver can refuse the context with `cudaErrorMemoryAllocation` when a process that held most of
+/// the memory has just ended and page cache fills most of what it left, although the same call succeeds a moment later (docs/EVAL_RESULTS.md,
+/// "The first call of a process"). So this call, and only this one, asks again: an allocation that is refused later is a real shortage and fails at once.
 pub fn init_context() -> Result<(), CudaError> {
     #[cfg(not(gb_no_cuda))]
-    unsafe {
+    {
         // cudaFree(NULL) does no work beyond initialising the runtime and the primary context
-        CudaError::check(ffi::cudaFree(core::ptr::null_mut()))
+        let (r, again) = until_memory(|| CudaError::check(unsafe { ffi::cudaFree(core::ptr::null_mut()) }), std::thread::sleep);
+        if again > 0 {
+            eprintln!("rexl3 level=warn event=cuda_context_retried retries={again} ok={}", r.is_ok());
+        }
+        r
     }
     #[cfg(gb_no_cuda)]
     Err(CudaError(-1))
@@ -1036,6 +1069,31 @@ impl Stream {
             Err(CudaError(-1))
         }
     }
+    /// Queue a host-to-device copy of `height` rows of `width` bytes, `src_pitch` bytes apart on the host and contiguous at `dst`.
+    ///
+    /// # Safety
+    /// As [`Self::memcpy_h2d_async`]: both ranges must be valid, and the host rows unchanged until the copy has completed.
+    pub unsafe fn memcpy_h2d_2d_async(
+        &self,
+        dst: *mut c_void,
+        src: *const u8,
+        src_pitch: usize,
+        width: usize,
+        height: usize,
+    ) -> Result<(), CudaError> {
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
+        #[cfg(not(gb_no_cuda))]
+        {
+            CudaError::check(ffi::cudaMemcpy2DAsync(dst, width, src as *const c_void, src_pitch, width, height, H2D, self.0))
+        }
+        #[cfg(gb_no_cuda)]
+        {
+            let _ = (dst, src, src_pitch, H2D);
+            Err(CudaError(-1))
+        }
+    }
     /// Queue a device-to-host copy of `bytes` bytes from the device address `src` to `dst`. `dst` must be
     /// pinned host memory (a [`Block::alloc_mapped_host`] block): pageable host memory is invalid for an async
     /// D2H copy. The caller records an event after the copies and waits on it (see the decode round's read-back
@@ -1073,6 +1131,37 @@ impl Drop for Stream {
         #[cfg(not(gb_no_cuda))]
         unsafe {
             ffi::cudaStreamDestroy(self.0);
+        }
+    }
+}
+
+/// The instantiated graph handle under the runtime layer's name: the same type as [`crate::graph::Graph`],
+/// so an upload through this name reaches any graph the capture API returned.
+pub use crate::graph::Graph as CudaGraph;
+
+impl CudaGraph {
+    /// `cudaGraphUpload`: upload this instantiated graph's command-processor metadata on `stream` now, so the
+    /// first [`Self::launch`] does not pay for it (a freshly instantiated graph's upload cost; on the GB10 it is
+    /// worth moving to boot). Call once right after capture/instantiate, on the stream the graph will replay on;
+    /// the graph stays replayable as before. A no-op returning `Ok(())` in a stub build.
+    pub fn upload(&self, stream: &Stream) -> Result<(), CudaError> {
+        #[cfg(not(gb_no_cuda))]
+        unsafe {
+            // `Graph` is a private single `*mut c_void` field (`exec`, the `cudaGraphExec_t` handle). Its layout
+            // is verified here at compile time, and the handle is read through its pointer representation since
+            // the field is private to `graph.rs`. Size and alignment both equal a pointer's, so the single field
+            // lies at offset 0.
+            const _: () = {
+                assert!(core::mem::size_of::<CudaGraph>() == core::mem::size_of::<*mut c_void>());
+                assert!(core::mem::align_of::<CudaGraph>() == core::mem::align_of::<*mut c_void>());
+            };
+            let exec = *(self as *const CudaGraph as *const *mut c_void);
+            CudaError::check(ffi::cudaGraphUpload(exec, stream.raw()))
+        }
+        #[cfg(gb_no_cuda)]
+        {
+            let _ = stream;
+            Ok(())
         }
     }
 }

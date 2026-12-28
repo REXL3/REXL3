@@ -259,3 +259,46 @@ async fn forwarded_equals_direct() {
     assert_eq!(direct_ct, forwarded_ct);
     assert_eq!(direct_bytes, forwarded_bytes, "forwarded response bytes must equal direct bytes");
 }
+
+/// A mock backend that serves `/v1/decisions` without changing the shared chat `spawn_backend` helper.
+async fn spawn_decision_backend() -> Mock {
+    let hits: Arc<Mutex<HashMap<String, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+    let h = hits.clone();
+    let app = Router::new().route("/health", get(|| async { axum::Json(serde_json::json!({"status": "ok"})) })).route(
+        "/v1/decisions",
+        post(move || {
+            let hits = h.clone();
+            async move {
+                *hits.lock().unwrap().entry("/v1/decisions".to_string()).or_insert(0) += 1;
+                axum::Json(serde_json::json!({"model":"m","answers":{},"usage":{"input_tokens":1,"output_tokens":0}}))
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    Mock { url: format!("http://{addr}"), hits }
+}
+
+/// `/v1/decisions` uses the same generic reverse-proxy dataplane as chat: body bytes, status, content type, in-flight
+/// accounting and backend header all belong to the backend's answer.
+#[tokio::test]
+async fn decisions_posts_are_forwarded_to_backends() {
+    let backend = spawn_decision_backend().await;
+    let router = spawn_router(vec![Backend::new(backend.url.clone())]).await;
+    let payload = serde_json::json!({
+        "input": "GPU memory",
+        "questions": [{
+            "id": "topic",
+            "type": "choice",
+            "question": "Which?",
+            "options": [{"name": "option0"}, {"name": "option1"}]
+        }]
+    });
+    let resp = client().post(format!("{router}/v1/decisions")).json(&payload).send().await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(resp.headers().get("x-rexl3-backend").is_some());
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["usage"]["output_tokens"], serde_json::json!(0));
+    assert_eq!(backend.count("/v1/decisions"), 1);
+}

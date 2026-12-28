@@ -4,17 +4,24 @@
 //! has them, `inventory::ngram_file`, else the coded table), validates its metadata,
 //! and keeps the rows on the host; `gather(history, 2, output)` returns interleaved u16 words
 //! for the PLE device decoder. `row_ids` is pure and shared by the oracle test. `warm` streams
-//! the whole file on a completion-tracked worker: readiness waits for its successful completion
-//! (`finish_warm` / `warm_preflight`) before serving, so cold mapped-table faults never hit the
-//! first decode rounds. The file's pages are reclaimable page cache, not an anonymous/device
-//! reservation, so the memory plan never deducts the table twice.
+//! the whole file on a completion-tracked worker. Before ready (`REXL3_NGRAM_WARM=1`), readiness
+//! waits for its successful completion (`finish_warm` / `warm_preflight`), so cold mapped-table
+//! faults never hit the first decode rounds. In the background (`background`, or `auto` when the
+//! plan leaves room), the boot registers the table ([`defer_background_warm`]) and the same worker
+//! starts only after the last boot allocation ([`start_deferred_warm`]): it never delays ready, it
+//! steps aside while a request reads the table (a gather or its read-ahead), it stops when the table is dropped, and it reports
+//! progress and completion as log events and a `/metrics` counter. The file's pages are reclaimable
+//! page cache, not an anonymous/device reservation, so the memory plan never deducts the table
+//! twice; only pages are touched, so no output changes. Qwen4-MoE keeps its own warm behind
+//! readiness, started by its load ([`warm_background`]).
 
 use super::{config::FlashNextConfig, inventory};
 use serde_json::Value;
 use std::{
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
-    sync::{Arc, Mutex, OnceLock},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    sync::{Arc, Mutex, OnceLock, Weak},
+    time::{Duration, Instant},
 };
 
 /// Flash-Next's row width, for the tests (the table reads its own from the config: `FlashNextConfig::geom`).
@@ -24,6 +31,13 @@ const RING: usize = 128;
 /// Bytes faulted per read of the warm worker: small enough that progress and cancellation stay
 /// responsive, large enough that a 36 GiB table streams with few syscalls.
 const WARM_CHUNK: usize = 1 << 20;
+/// The longest a background warm steps aside for request-time table reads before it reads its next chunk anyway (so a
+/// stream of back-to-back prompt chunks cannot starve it).
+const YIELD_MAX: Duration = Duration::from_millis(50);
+/// How often (in bytes read) a background warm logs its progress.
+const PROGRESS_EVERY: u64 = 4 << 30;
+/// The task name of the warm's `/metrics` progress counter.
+pub const WARM_TASK: &str = "ngram_warm";
 
 /// Completion state of the n-gram warm worker. `done` flips only after every byte of the file is
 /// read (or an error ended the read); [`WarmHandle::wait`] never returns before that.
@@ -31,11 +45,17 @@ pub struct WarmHandle {
     done: AtomicBool,
     result: Mutex<Option<Result<(), String>>>,
     read: AtomicU64,
+    /// Set when the table is dropped (the engine shuts down): the worker ends at its next chunk.
+    stop: AtomicBool,
 }
 
 impl WarmHandle {
     fn new() -> Self {
-        Self { done: AtomicBool::new(false), result: Mutex::new(None), read: AtomicU64::new(0) }
+        Self { done: AtomicBool::new(false), result: Mutex::new(None), read: AtomicU64::new(0), stop: AtomicBool::new(false) }
+    }
+    /// Ask the worker to end at its next chunk (it then finishes with an error saying it was stopped).
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Release);
     }
     /// A handle that already failed (test-only): the same completion state a real read error
     /// produces, so the gate's propagation can be checked without a GPU or a large file.
@@ -71,21 +91,90 @@ impl WarmHandle {
     }
 }
 
-/// Sequentially fault/read the whole file on the warm worker and record the outcome.
-fn warm_read(path: PathBuf, total: u64, h: &WarmHandle) -> Result<(), String> {
+/// Request-time reads of the table in flight ([`NgramTable::gather`], [`NgramTable::readahead`]). A background warm steps aside while any runs.
+static TABLE_READERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts one request-time reader of the table while it lives.
+struct Reader;
+impl Reader {
+    fn new() -> Self {
+        TABLE_READERS.fetch_add(1, Ordering::AcqRel);
+        Reader
+    }
+}
+impl Drop for Reader {
+    fn drop(&mut self) {
+        TABLE_READERS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Wait (at most [`YIELD_MAX`]) while a request reads the table. Returns how long it waited.
+fn step_aside() -> Duration {
+    let start = Instant::now();
+    while TABLE_READERS.load(Ordering::Acquire) > 0 && start.elapsed() < YIELD_MAX {
+        std::thread::sleep(Duration::from_micros(500));
+    }
+    start.elapsed()
+}
+
+/// `MemAvailable`, `MemFree` and `Cached` in GiB, for the progress events (the warm's pages count as available and cached).
+fn meminfo_words() -> String {
+    match crate::hostmem::MemInfo::read() {
+        Some(m) => format!(
+            "mem_available_gib={:.1} mem_free_gib={:.1} cached_gib={:.1}",
+            m.available as f64 / (1u64 << 30) as f64,
+            m.free as f64 / (1u64 << 30) as f64,
+            m.cached as f64 / (1u64 << 30) as f64
+        ),
+        None => "mem_available_gib=unknown".into(),
+    }
+}
+
+/// Sequentially fault/read the whole file on the warm worker and record the outcome. In the `background`, the worker steps
+/// aside while a request reads the table, publishes its progress counter, and logs every [`PROGRESS_EVERY`] bytes.
+fn warm_read(path: PathBuf, total: u64, h: &WarmHandle, background: bool) -> Result<(), String> {
     use std::io::Read;
     let mut file = std::fs::File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut buf = vec![0u8; WARM_CHUNK];
     let mut read = 0u64;
+    let (start, mut yielded, mut logged) = (Instant::now(), Duration::ZERO, 0u64);
     loop {
+        if h.stop.load(Ordering::Acquire) {
+            return Err(format!("{}: warm stopped after {read} of {total} bytes", path.display()));
+        }
+        if background {
+            yielded += step_aside();
+        }
         match file.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
                 read += n as u64;
                 h.read.store(read.min(total), Ordering::Relaxed);
+                if background {
+                    gb_engine::boot::progress(WARM_TASK, read.min(total), total);
+                    if read - logged >= PROGRESS_EVERY {
+                        logged = read;
+                        eprintln!(
+                            "rexl3 event=qwen_ngram_warm mode=background state=progress bytes={read} of={total} secs={:.3} yielded_secs={:.3} {}",
+                            start.elapsed().as_secs_f64(),
+                            yielded.as_secs_f64(),
+                            meminfo_words()
+                        );
+                    }
+                }
             }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e) => return Err(format!("{}: {e}", path.display())),
         }
+    }
+    if background {
+        eprintln!(
+            "rexl3 event=qwen_ngram_warm mode=background state=done bytes={read} secs={:.3} yielded_secs={:.3} {}",
+            start.elapsed().as_secs_f64(),
+            yielded.as_secs_f64(),
+            meminfo_words()
+        );
+        gb_engine::boot::mark("ngram_background_warmed", Some(read as f64 / (1u64 << 30) as f64));
     }
     Ok(())
 }
@@ -386,6 +475,7 @@ impl NgramTable {
         }
         let per = self.heads * self.words;
         let out = &mut out[..n * per];
+        let _reading = Reader::new();
         // A long gather (a prompt chunk) reads its rows on several threads: a row the page cache does not hold is a page fault served by
         // the disk, one at a time on one thread, so a cold table's chunk was latency-bound; the threads overlap the faults. Each thread
         // fills its own positions' rows with the same bytes, so the result is the one-thread gather's.
@@ -415,6 +505,8 @@ impl NgramTable {
         }
         let table = Arc::clone(self);
         let spawned = std::thread::Builder::new().name("ngram-readahead".into()).spawn(move || {
+            // a request's read of the table: a background warm steps aside for it as for the gather
+            let _reading = Reader::new();
             let n = history.len() - 2;
             let span = n.div_ceil(READAHEAD_THREADS);
             std::thread::scope(|sc| {
@@ -487,20 +579,82 @@ impl NgramTable {
     /// repeated calls share one worker and its handle. The returned handle's [`WarmHandle::wait`]
     /// reports success or the explicit read failure; readiness waits on it before serving.
     pub fn warm(self: &Arc<Self>) -> Arc<WarmHandle> {
+        self.start_warm(false)
+    }
+
+    /// [`Self::warm`] for a server that is already serving (or about to): the same one worker, stepping aside while a
+    /// request reads the table and reporting its progress. Nothing waits for it; it ends when the file is read or the
+    /// table is dropped. If a warm already started, its handle is returned.
+    pub fn warm_background(self: &Arc<Self>) -> Arc<WarmHandle> {
+        self.start_warm(true)
+    }
+
+    fn start_warm(&self, background: bool) -> Arc<WarmHandle> {
         self.warm
             .get_or_init(|| {
                 let path = self.path.clone();
                 let total = self.map.len as u64;
                 let h = Arc::new(WarmHandle::new());
                 let hw = Arc::clone(&h);
+                if background {
+                    gb_engine::boot::progress(WARM_TASK, 0, total);
+                    eprintln!("rexl3 event=qwen_ngram_warm mode=background state=start bytes=0 of={total} {}", meminfo_words());
+                }
                 std::thread::Builder::new()
                     .name("qwen-ngram-warm".into())
-                    .spawn(move || hw.finish(warm_read(path, total, &hw)))
+                    .spawn(move || {
+                        let out = warm_read(path, total, &hw, background);
+                        match (background, &out) {
+                            // the engine shut down while the table was read: not a fault
+                            (true, Err(_)) if hw.stop.load(Ordering::Acquire) => {
+                                eprintln!("rexl3 event=qwen_ngram_warm mode=background state=stopped bytes={}", hw.bytes_read())
+                            }
+                            // a background warm that ends early changes no output: the table is read on demand as before
+                            (true, Err(e)) => eprintln!(
+                                "rexl3 level=warn event=qwen_ngram_warm mode=background state=ended bytes={} error=\"{e}\"",
+                                hw.bytes_read()
+                            ),
+                            _ => {}
+                        }
+                        hw.finish(out)
+                    })
                     .expect("spawn the n-gram warm worker");
                 h
             })
             .clone()
     }
+}
+
+impl Drop for NgramTable {
+    fn drop(&mut self) {
+        // the worker reads through its own file handle; a running one is told to end at its next chunk
+        if let Some(h) = self.warm.get() {
+            h.stop();
+        }
+    }
+}
+
+/// The table a boot will warm in the background, registered before its last allocations ([`defer_background_warm`]) and
+/// started after them ([`start_deferred_warm`]). Weak: a boot that fails before the start keeps no table alive.
+static DEFERRED: Mutex<Option<Weak<NgramTable>>> = Mutex::new(None);
+static DEFERRED_SET: AtomicBool = AtomicBool::new(false);
+
+/// Register `table` for a background warm that starts at [`start_deferred_warm`]. `None` (no PLE stage) registers nothing.
+pub fn defer_background_warm(table: Option<&Arc<NgramTable>>) {
+    if let Some(t) = table {
+        *DEFERRED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(t));
+        DEFERRED_SET.store(true, Ordering::Release);
+    }
+}
+
+/// Start the registered background warm, once: the boot calls this after its last allocation (the end of the engine's
+/// build). Returns the worker's handle when one started.
+pub fn start_deferred_warm() -> Option<Arc<WarmHandle>> {
+    if !DEFERRED_SET.swap(false, Ordering::AcqRel) {
+        return None;
+    }
+    let table = DEFERRED.lock().unwrap_or_else(|e| e.into_inner()).take()?.upgrade()?;
+    Some(table.warm_background())
 }
 
 /// Start the completion-tracked warm worker when `warm` is on. Off bypasses without touching the
@@ -552,6 +706,10 @@ pub fn warm_background(warm: bool, table: Option<&Arc<NgramTable>>) -> Option<Ar
                     h.bytes_read(),
                     start.elapsed().as_secs_f64()
                 )
+            }
+            // the engine shut down while the table was read (`Drop for NgramTable`): not a fault
+            Err(_) if h.stop.load(Ordering::Acquire) => {
+                eprintln!("rexl3 event=qwen_ngram_warm stopped bytes={} background=1", h.bytes_read())
             }
             Err(e) => eprintln!("rexl3 level=error event=qwen_ngram_warm failed background=1 error=\"{e}\""),
         })

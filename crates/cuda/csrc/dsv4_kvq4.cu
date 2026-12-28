@@ -15,6 +15,7 @@
 // and every dot product accumulates in f32 in index order.
 #include "common.cuh"
 #include "dsv4_round_params.cuh"
+#include "exl3_mma.cuh"
 
 namespace {
 
@@ -757,7 +758,17 @@ __device__ __forceinline__ void unpack_q4_lane16_to_u4(uint2 w, float s, float t
     dst4[1] = make_uint4(h_words[4], h_words[5], h_words[6], h_words[7]);
 }
 
-template <int FMT_WIN, int FMT_CMP, int H_GROUPS = 2, int SPLIT = 0>
+/// Bytes of a q4 row the attention stages: 224 of nibbles, 14 group exponents and padding, 64 f16 rope dims.
+constexpr int ATTN_Q4_ROW = 368;
+/// Bytes a staged key gets: a q4 row, or an fp16 row where the window is fp16.
+template <int FMT_WIN>
+constexpr int ATTN_STAGE_ROW = FMT_WIN == 1 ? ATTN_Q4_ROW : 1024;
+template <int FMT_WIN>
+constexpr int ATTN_AHEAD_BYTES = 2 * 16 * ATTN_STAGE_ROW<FMT_WIN>;
+
+/// `AHEAD` (selected keys q4, a warp a key): a tile's 16 keys, as stored, are copied to shared memory while the tile before it is computed, so
+/// a block no longer waits for DRAM once a tile. The arithmetic and its order are the other form's: the same bits.
+template <int FMT_WIN, int FMT_CMP, int H_GROUPS = 2, int SPLIT = 0, int AHEAD = 0>
 // The split form always launches at least `rows * n_heads / 32 * n_split` CTAs, so it asks for one block per SM
 // and spends the freed registers on the accumulators instead of spilling.
 __global__ void __launch_bounds__(H_GROUPS * 128, (SPLIT == 1) ? 1 : ((H_GROUPS == 2) ? 2 : 1))
@@ -778,6 +789,9 @@ __global__ void __launch_bounds__(H_GROUPS * 128, (SPLIT == 1) ? 1 : ((H_GROUPS 
     // bank-conflict-free stride for a 128-bit access.
     __shared__ __align__(16) float sm_s[H_GROUPS][4][2][32][4];
     __shared__ __align__(16) uint4 sm_qa7[THREADS];
+
+    static_assert(AHEAD == 0 || (FMT_CMP == 1 && WARPS == 16 && SPLIT == 0), "the ahead form reads q4 selected keys, a warp a key");
+    extern __shared__ __align__(16) unsigned char attn_ahead[];  // [2 stages][16 keys][ATTN_STAGE_ROW], AHEAD only
 
     const int r = blockIdx.x;
     const int h_cta = blockIdx.y * (H_GROUPS * 16);
@@ -844,7 +858,6 @@ __global__ void __launch_bounds__(H_GROUPS * 128, (SPLIT == 1) ? 1 : ((H_GROUPS 
 
     const int* row = idx + (size_t)r * idx_stride;
     const int len = min(idx_len, idx_stride);
-    const uint32_t group_mask = 0xFu << (g * 4);
     const uint32_t sm_kv_lane = static_cast<uint32_t>(__cvta_generic_to_shared(&sm_kv[lane & 15][d_base + ((lane >> 4) << 3)]));
     // Split-KV: fixed 256-key buckets `[z * 256, (z + 1) * 256)` (the last bucket absorbs any tail above `n_split * 256`).
     // Because bucket boundaries depend only on the key index `j` and never on the batch-wide `len = start_pos + rows`,
@@ -857,7 +870,35 @@ __global__ void __launch_bounds__(H_GROUPS * 128, (SPLIT == 1) ? 1 : ((H_GROUPS 
         j_hi = (z + 1 == n_split) ? len : min(len, (z + 1) << 8);
     }
 
+    const auto stage_row = [&](int j_base) { return attn_ahead + (((j_base >> 4) & 1) * 16 + warp) * ATTN_STAGE_ROW<FMT_WIN>; };
+    const auto key_of = [&](int j_base) { return j_base + warp < j_hi ? __ldg(row + j_base + warp) : -1; };  // this warp's key of a tile
+    const auto stage_ahead = [&](int j_base, int t_idx) {
+        if (t_idx >= 0) {
+            unsigned char* to = stage_row(j_base) + 16 * lane;
+            if (FMT_WIN == 0 && t_idx < split) {
+                const uint8_t* p = static_cast<const uint8_t*>(kv_win) + (size_t)t_idx * 1024 + 16 * lane;
+                gbm::cp_async16(to, p);
+                gbm::cp_async16(to + 512, p + 512);
+            } else if (lane < ATTN_Q4_ROW / 16) {
+                const uint8_t* p = t_idx < split ? static_cast<const uint8_t*>(kv_win) + (size_t)t_idx * win_row
+                                                 : static_cast<const uint8_t*>(kv_cmp) + (size_t)(t_idx - split) * cmp_row;
+                gbm::cp_async16(to, p + 16 * lane);
+            }
+        }
+        gbm::cp_commit();
+    };
+    // the list is read two tiles ahead and the keys one: neither read is waited for
+    int t_ahead = -1;
+    if constexpr (AHEAD == 1) {
+        stage_ahead(j_lo, key_of(j_lo));
+        t_ahead = key_of(j_lo + 16);
+    }
+
     for (int j_base = j_lo; j_base < j_hi; j_base += 16) {
+        if constexpr (AHEAD == 1) {
+            stage_ahead(j_base + 16, t_ahead);
+            t_ahead = key_of(j_base + 32);
+        }
         const int j_lane = j_base + (lane & 15);
         const int t_lane = (j_lane < len) ? __ldg(row + j_lane) : -1;
         const uint32_t valid_mask = __ballot_sync(0xFFFFFFFFu, t_lane >= 0) & 0xFFFFu;
@@ -865,6 +906,28 @@ __global__ void __launch_bounds__(H_GROUPS * 128, (SPLIT == 1) ? 1 : ((H_GROUPS 
             continue;
         }
         // Step 1: Cooperatively load & dequantize up to 16 keys into sm_kv[16][520]
+        if constexpr (AHEAD == 1) {
+            gbm::cp_wait<1>();
+            __syncwarp();
+            uint4* dst4 = reinterpret_cast<uint4*>(&sm_kv[warp][i0]);
+            if ((valid_mask >> warp) & 1u) {
+                const unsigned char* p = stage_row(j_base);
+                if (FMT_WIN == 0 && __shfl_sync(0xFFFFFFFFu, t_lane, warp) < split) {
+                    const uint4* src4 = reinterpret_cast<const uint4*>(p + 2 * i0);
+                    dst4[0] = src4[0];
+                    dst4[1] = src4[1];
+                } else if (is_nope) {
+                    unpack_q4_lane16_to_u4(*reinterpret_cast<const uint2*>(p + (i0 >> 1)), e8m0v(p[224 + (i0 >> 5)]), tab_val, dst4);
+                } else {
+                    const uint4* src4 = reinterpret_cast<const uint4*>(p + (ATTN_Q4_ROW - 128) + 32 * k_rope);
+                    dst4[0] = src4[0];
+                    dst4[1] = src4[1];
+                }
+            } else {
+                dst4[0] = make_uint4(0u, 0u, 0u, 0u);
+                dst4[1] = make_uint4(0u, 0u, 0u, 0u);
+            }
+        } else
 #pragma unroll
         for (int kk = warp; kk < 16; kk += WARPS) {
             const int t_idx = __shfl_sync(0xFFFFFFFFu, t_lane, kk);
@@ -979,13 +1042,14 @@ __global__ void __launch_bounds__(H_GROUPS * 128, (SPLIT == 1) ? 1 : ((H_GROUPS 
             sc_hi[3] = v3 ? (f1.w * scale) : -INFINITY;
         }
 
-        // Step 3: Online softmax across the 16 keys (4 threads t=0..3 per head g)
+        // Step 3: Online softmax across the 16 keys (4 threads t=0..3 per head g; an exchange by 1 or 2 stays inside the four, and a
+        // constant mask spares the check a varying one compiles to: 7% of the kernel)
         float bmax_lo = fmaxf(fmaxf(sc_lo[0], sc_lo[1]), fmaxf(sc_lo[2], sc_lo[3]));
         float bmax_hi = fmaxf(fmaxf(sc_hi[0], sc_hi[1]), fmaxf(sc_hi[2], sc_hi[3]));
-        bmax_lo = fmaxf(bmax_lo, __shfl_xor_sync(group_mask, bmax_lo, 1));
-        bmax_lo = fmaxf(bmax_lo, __shfl_xor_sync(group_mask, bmax_lo, 2));
-        bmax_hi = fmaxf(bmax_hi, __shfl_xor_sync(group_mask, bmax_hi, 1));
-        bmax_hi = fmaxf(bmax_hi, __shfl_xor_sync(group_mask, bmax_hi, 2));
+        bmax_lo = fmaxf(bmax_lo, __shfl_xor_sync(0xFFFFFFFFu, bmax_lo, 1));
+        bmax_lo = fmaxf(bmax_lo, __shfl_xor_sync(0xFFFFFFFFu, bmax_lo, 2));
+        bmax_hi = fmaxf(bmax_hi, __shfl_xor_sync(0xFFFFFFFFu, bmax_hi, 1));
+        bmax_hi = fmaxf(bmax_hi, __shfl_xor_sync(0xFFFFFFFFu, bmax_hi, 2));
 
         const float m_next_lo = fmaxf(m_lo, bmax_lo);
         const float m_next_hi = fmaxf(m_hi, bmax_hi);
@@ -1002,10 +1066,10 @@ __global__ void __launch_bounds__(H_GROUPS * 128, (SPLIT == 1) ? 1 : ((H_GROUPS 
         }
         float psum_lo = (p_lo[0] + p_lo[1]) + (p_lo[2] + p_lo[3]);
         float psum_hi = (p_hi[0] + p_hi[1]) + (p_hi[2] + p_hi[3]);
-        psum_lo += __shfl_xor_sync(group_mask, psum_lo, 1);
-        psum_lo += __shfl_xor_sync(group_mask, psum_lo, 2);
-        psum_hi += __shfl_xor_sync(group_mask, psum_hi, 1);
-        psum_hi += __shfl_xor_sync(group_mask, psum_hi, 2);
+        psum_lo += __shfl_xor_sync(0xFFFFFFFFu, psum_lo, 1);
+        psum_lo += __shfl_xor_sync(0xFFFFFFFFu, psum_lo, 2);
+        psum_hi += __shfl_xor_sync(0xFFFFFFFFu, psum_hi, 1);
+        psum_hi += __shfl_xor_sync(0xFFFFFFFFu, psum_hi, 2);
 
         l_lo = l_lo * c_lo + psum_lo;
         l_hi = l_hi * c_hi + psum_hi;
@@ -1389,6 +1453,18 @@ GB_EXPORT int gb_dsv4_kvq4_set_step(int on) {
     return 0;
 }
 
+/// Whether the device gives a block the ahead form's shared memory (past 48 KiB it has to be asked for); without it the plain form runs.
+template <int FMT_WIN>
+static bool attn_ahead_fits() {
+    static const bool ok = [] {
+        const bool fits = cudaFuncSetAttribute(attn_q4_tc_kernel<FMT_WIN, 1, 4, 0, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                               ATTN_AHEAD_BYTES<FMT_WIN>) == cudaSuccess;
+        if (!fits) cudaGetLastError();
+        return fits;
+    }();
+    return ok;
+}
+
 GB_EXPORT int gb_dsv4_kvq4_attn(const void* q, const void* kv_win, const void* kv_cmp, int split, const float* sink,
                                 const int* idx, int idx_stride, int idx_len, void* out, int rows, int n_heads,
                                 int head_dim, int fmt_win, int fmt_cmp, int win_row, int cmp_row, float scale,
@@ -1460,8 +1536,16 @@ GB_EXPORT int gb_dsv4_kvq4_attn(const void* q, const void* kv_win, const void* k
             attn_q4_tc_kernel<0, 0, 4><<<grid, 512, 0, gb_stream(stream)>>>(
                 q, kv_win, kv_cmp, split, sink, idx, idx_stride, idx_len, out, n_heads, head_dim, nope, win_row, cmp_row,
                 scale, dtype);
+        } else if (fmt_win == 0 && fmt_cmp == 1 && cmp_row == ATTN_Q4_ROW && attn_ahead_fits<0>()) {
+            attn_q4_tc_kernel<0, 1, 4, 0, 1><<<grid, 512, ATTN_AHEAD_BYTES<0>, gb_stream(stream)>>>(
+                q, kv_win, kv_cmp, split, sink, idx, idx_stride, idx_len, out, n_heads, head_dim, nope, win_row, cmp_row,
+                scale, dtype);
         } else if (fmt_win == 0 && fmt_cmp == 1) {
             attn_q4_tc_kernel<0, 1, 4><<<grid, 512, 0, gb_stream(stream)>>>(
+                q, kv_win, kv_cmp, split, sink, idx, idx_stride, idx_len, out, n_heads, head_dim, nope, win_row, cmp_row,
+                scale, dtype);
+        } else if (fmt_win == 1 && fmt_cmp == 1 && win_row == ATTN_Q4_ROW && cmp_row == ATTN_Q4_ROW && attn_ahead_fits<1>()) {
+            attn_q4_tc_kernel<1, 1, 4, 0, 1><<<grid, 512, ATTN_AHEAD_BYTES<1>, gb_stream(stream)>>>(
                 q, kv_win, kv_cmp, split, sink, idx, idx_stride, idx_len, out, n_heads, head_dim, nope, win_row, cmp_row,
                 scale, dtype);
         } else if (fmt_win == 1 && fmt_cmp == 1) {

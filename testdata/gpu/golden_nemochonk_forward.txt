@@ -1,0 +1,10 @@
+case 0 prompt 41 logits 8928be59d24b096e hidden bd79bac3a6774ab6
+case 0 decode 0 token 967 logits 8bb34e0839b1b368 hidden e7eb5010f5cbb979
+case 0 decode 1 token 2508 logits 28c65f5e008473f3 hidden 1a3d775e7c1796c9
+case 0 decode 2 token 1822 logits 926c39b94e4f9fba hidden f3029f3f82c3a933
+case 0 decode 3 token 309 logits a5246d38f975f9ed hidden e01dd663bef59063
+case 1 prompt 2300 logits 48e8cff96418f971 hidden b8a605e5fa1e17d8
+case 1 decode 0 token 289 logits 1c38edb3b6dae1bc hidden 15e60cdcdb2ce7a7
+case 1 decode 1 token 637 logits af000ca70166867e hidden c23483b67206f0de
+case 1 decode 2 token 111 logits f19360db4b1f1da0 hidden c43c04c5613280cc
+case 1 decode 3 token 371 logits 8f1a7b90d4b4af75 hidden 33a6925e40019b20

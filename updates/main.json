@@ -1,0 +1,548 @@
+{
+  "base_digest": "0bc113739996f0d7cd2d6e8662a14b662c943e19bbf9459136a9ed5c9bbcaf6e",
+  "base_release": "v0.1.6",
+  "engine_commit": "83d41aa9f8bafb6bdf14b424b056233c8e4472b5",
+  "engine_digest": "cfc197068d7f7df17d26a82a02fe6e5bfabefcf4b3c00e9256405b227a42ebf2",
+  "models": [
+    {
+      "approval_sha256": "109a3e216d8ea4fe895583843e183832d2120531b286b052bdcbc8af8d1e9b75",
+      "runtime_id": "cyberfrost-3.8-sage-rexl3-3.35",
+      "version": "v4"
+    },
+    {
+      "approval_sha256": "cfa58915b08b09456d01a26697c37b6389919f140b5bb49c1d01c754cb588ca1",
+      "runtime_id": "dsv41-flash-1017-sage-1.55",
+      "version": "v4"
+    },
+    {
+      "approval_sha256": "d8689fde1d77fe135407f0cdd9f0e241213e3830baddfdd03f337e216ed7fe0d",
+      "runtime_id": "dsv41-flash-1017-sage-rexl3-1.55",
+      "version": "v4"
+    },
+    {
+      "approval_sha256": "faa62d79a1921b5aa7c19e0bda3f713012a72024238a84b9df3afde96c40e927",
+      "runtime_id": "dsv41-flash-1214-defused-sage-1.55",
+      "version": "v1"
+    },
+    {
+      "approval_sha256": "1cbf9eaac5dcf7f77f0ce822d96c6e8fdfbc27b178f92bb3aa3648c016fe7e86",
+      "runtime_id": "dsv41-flash-1214-sage-1.55",
+      "version": "v1"
+    },
+    {
+      "approval_sha256": "6e6076c7aff6f745399305e2f89afe7a8f1c2e218e25cb17ffd5e6e8d1f94430",
+      "runtime_id": "dsv41-flash-1214-sage-2.84",
+      "version": "v2"
+    },
+    {
+      "approval_sha256": "656a7b9f340b8d54c5074f112fc775a61242cb2d2643f53777582a4b52374dfd",
+      "runtime_id": "glm53-flash-sage-2.25",
+      "version": "v5"
+    },
+    {
+      "approval_sha256": "f0c4fcafb721437c7ab3b98753eeb27f22a3970b3e33b56490f4d17d937dcad5",
+      "runtime_id": "glm53-flash-tp2-sage-2.25",
+      "version": "v4"
+    },
+    {
+      "approval_sha256": "970e1d7ba2ec816b04d72ada14a36349507f8a9e73afdb9b9e4068fe371585be",
+      "runtime_id": "inkling2-mini-sage-4.23",
+      "version": "v2"
+    },
+    {
+      "approval_sha256": "6548ef3106c0b259616449eaf6b1846de114d129546a53ed3556560e5d7e7482",
+      "runtime_id": "lfm3-1.7b-sage-rexl3-8.00",
+      "version": "v1"
+    },
+    {
+      "approval_sha256": "6d3485807537639b1dc2b494bde4fae362e4feb751197aa4dcc8e88d60347e4c",
+      "runtime_id": "lfm3-vl-2b-sage-rexl3-8.00",
+      "version": "v1"
+    },
+    {
+      "approval_sha256": "e0914999ec3ae4f18080fd9af23ac527a0413143cf721b8c236625aa90effec1",
+      "runtime_id": "ling31-flash-1019-sage-1.51",
+      "version": "v4"
+    },
+    {
+      "approval_sha256": "5632971dd225360c3a6f54d74165d7cd49aead9b06d2ad1713ce9620cc8e5685",
+      "runtime_id": "minicpmv47-35b-a3b-rexl3-sage-6.08",
+      "version": "v5"
+    },
+    {
+      "approval_sha256": "1ec52fecfc261020060795194c326f6bd4ec8eed76f9828c513026ae8b5e7fdc",
+      "runtime_id": "nemochonk-flash-422b-a24b-tp2-sage-rexl3-2.72",
+      "version": "v1"
+    },
+    {
+      "approval_sha256": "ac703cf683f53ab033b6551deb255f76066adb8cb2478628d3dedba533140d8f",
+      "runtime_id": "nemochonk-nano-95b-a7b-sage-rexl3-5.06",
+      "version": "v1"
+    },
+    {
+      "approval_sha256": "ef594a783a92a5481f09bc2d8e68db2ca1e04d8124f33ad1652cad4e996c80bb",
+      "runtime_id": "nemotron35-super-vl-sage-3.85",
+      "version": "v5"
+    },
+    {
+      "approval_sha256": "a19897d77ee573c0b06c737f02dfbaa9d6f4a920110737a5fcd9f57985963020",
+      "runtime_id": "qwen38-27b-dflash2-exl3-4.00",
+      "version": "v8"
+    },
+    {
+      "approval_sha256": "ab499aecc43fb8fcc2a9c07f41c2210479f31279b9d32cc9310aded21709df13",
+      "runtime_id": "qwen38-flash-next-sage-rexl3-3.67",
+      "version": "v7"
+    },
+    {
+      "approval_sha256": "6db4cc3ccb4963192c3beb49440c1d0a5fca329c6afc27f120066092e539a3ee",
+      "runtime_id": "qwen4-35b-a3b-sage-rexl3-5.89",
+      "version": "v2"
+    },
+    {
+      "approval_sha256": "1b5658975d4ab316f65edb4617c9a9650d70ac740a6d3fb743da558c747adf76",
+      "runtime_id": "redsnow-5.3-flash-tp2-sage-4.91",
+      "version": "v4"
+    }
+  ],
+  "older": {
+    "v0.1.6": {
+      "models": [
+        {
+          "approval_sha256": "101fcbc2e8bfb1b4927b456121a2b95727eab4a0d65f438f90934ccaef270fde",
+          "runtime_id": "cyberfrost-3.8-sage-rexl3-3.35",
+          "version": "v3"
+        },
+        {
+          "approval_sha256": "29bc28329f5042864383a906545668e0ce45fdf22c85311ec59ca7d7d544a292",
+          "runtime_id": "dsv41-flash-1017-sage-1.55",
+          "version": "v4"
+        },
+        {
+          "approval_sha256": "cdcd43314d95d2815a7e1de4aa03de1d8dd2d788f1b115d159962fecb1472a0c",
+          "runtime_id": "dsv41-flash-1017-sage-rexl3-1.55",
+          "version": "v4"
+        },
+        {
+          "approval_sha256": "5f6a02c541b33b390d0dae97456ccadc17dfa06b8b0fbbfce9a1a2748e824810",
+          "runtime_id": "dsv41-flash-1214-defused-sage-1.55",
+          "version": "v1"
+        },
+        {
+          "approval_sha256": "ed4024690e6af3dea2e6cc016ffc552557faedab95b195d0165a8b941ab36805",
+          "runtime_id": "dsv41-flash-1214-sage-1.55",
+          "version": "v1"
+        },
+        {
+          "approval_sha256": "035eacfdd23304ebbd42c171177b3e06d7eebfbd4a47c2ce4edce2a2aefb18be",
+          "runtime_id": "dsv41-flash-1214-sage-2.84",
+          "version": "v1"
+        },
+        {
+          "approval_sha256": "4b271c19c9111ba11259cc30437c3754e4bdafc10803bf664f044682e25735ec",
+          "runtime_id": "glm53-flash-sage-2.25",
+          "version": "v5"
+        },
+        {
+          "approval_sha256": "6601b92de809e35a7a1b9d6c061891159d4aa4846dda0ba507a8c33105e8e053",
+          "runtime_id": "glm53-flash-tp2-sage-2.25",
+          "version": "v4"
+        },
+        {
+          "approval_sha256": "a98a91814279b80d076c3708b209ae781ede34c8e8133a3b08547102ffc7d099",
+          "runtime_id": "inkling2-mini-sage-4.23",
+          "version": "v2"
+        },
+        {
+          "approval_sha256": "7d8bcaa066a2f38d1f4b691249aaec094081d2f62d65f97352a4234f7be29f0e",
+          "runtime_id": "ling31-flash-1019-sage-1.51",
+          "version": "v4"
+        },
+        {
+          "approval_sha256": "559c198479d18d5d52de739ff5c5624d5e82c2d818d490a8e2b7a1e1fdc0ef49",
+          "runtime_id": "minicpmv47-35b-a3b-rexl3-sage-6.08",
+          "version": "v4"
+        },
+        {
+          "approval_sha256": "6aa21d02f5bb0cee52f93c199c13e022a1aadb068995cf642e22a1658c798d29",
+          "runtime_id": "nemotron35-super-vl-sage-3.85",
+          "version": "v5"
+        },
+        {
+          "approval_sha256": "2ce291325e0df954b92e119cca6bd57691148726db9a2cdc8eb71f3ac1016f1f",
+          "runtime_id": "qwen38-27b-dflash2-exl3-4.00",
+          "version": "v7"
+        },
+        {
+          "approval_sha256": "110e85b3091c90c1bde8edcb58202c01635773c89b240a7b346c55c647f8f268",
+          "runtime_id": "qwen38-flash-next-sage-rexl3-3.67",
+          "version": "v6"
+        },
+        {
+          "approval_sha256": "4d4dc39c06112faad04977c4006bfd5a848c430878c34b8817935baf860eace3",
+          "runtime_id": "qwen4-35b-a3b-sage-rexl3-5.89",
+          "version": "v2"
+        },
+        {
+          "approval_sha256": "e1989a07db78e0084b3f017f2a986d7b4cdb794572eb908a70c237d101ec3a72",
+          "runtime_id": "redsnow-5.3-flash-tp2-sage-4.91",
+          "version": "v4"
+        }
+      ],
+      "runtimes": {
+        "bytes": 7736020,
+        "sha256": "9cbfce2b6d0a31324b8ad40cf7536eab91072df9baf3f2709c4f4903ed671a2f"
+      }
+    }
+  },
+  "quality": {
+    "cyberfrost-3.8-dflash-single-262k": "c031b1c5cdedc496586c482ad1172cdc185268521c63ca1b5552e32475244e2b",
+    "cyberfrost-3.8-single-262k": "cd1e4c0ef2f32ee97b890ce7a7b9023e8dc8994c52ffc15430a6ec587ccbbfab",
+    "dsv41-single-262k": null,
+    "glm53-flash-tp2-1m": null,
+    "inkling2-mini-single-262k": null,
+    "lfm3-1.7b-single-262k": "0c4cedfb234423b7a1c5a5b829db89fabed34ab0ee99a30bd1d6fea81dc28c54",
+    "lfm3-vl-2b-single-128k": "0e63e5d2897277664babe42c2049f304177d552f757815131fb3dc7c27de84ff",
+    "minicpmv47-single-262k": null,
+    "nemochonk-flash-tp2-1m": "627f3adc5abb12d9828f4d22b93145f06ee0f03d92066e9fc606325b47c34317",
+    "nemochonk-flash-tp2-262k": "4511d3553d0805e82231a9f2a74e9ed643f8781d8da3611137a46d8693a13783",
+    "nemochonk-nano-single-262k": "bae9e902bc8cb09a4c260f5123ce0119971f385eafa09089a38c595334100b70",
+    "nemotron35-super-vl-single-1m": null,
+    "qwen38-flash-next-single-262k": null,
+    "qwen38-flash-next-single-262k-mtp": null,
+    "qwen38-single-262k": null,
+    "qwen4-35b-a3b-single-262k": null
+  },
+  "reason": "Four new models, two-node start fixed, every model on one engine build",
+  "receipts": [
+    {
+      "baseline": "PASS",
+      "binary-sha256": "721d323520b35849910d5e06d5e2165c3f1e343de028e5df079899a026367d84",
+      "build": "PASS",
+      "choice": "cyberfrost-3.8-dflash-single-262k",
+      "decode_tok_s": "60.91395327000453",
+      "gate-version": "1.15.0",
+      "head": "83d41aa9f8bafb6bdf14b424b056233c8e4472b5",
+      "operator": "am423",
+      "prefill_tok_s_100": "1111.9149731156126",
+      "prefill_tok_s_50": "1177.0374760381337",
+      "result-sha256": "858d44157c92c8ae2b7b2f2478c63fc4579e19fb7a7a3b29b68d4a4a039bcdc1",
+      "runtime": "cyberfrost-3.8-dflash2-sage-rexl3-3.35",
+      "scope": "behavioral",
+      "tree": "0644d4665025e4aaf37b15cd3e01678dca3c3d2c",
+      "wall-clock": "28m31s"
+    },
+    {
+      "baseline": "PASS",
+      "binary-sha256": "721d323520b35849910d5e06d5e2165c3f1e343de028e5df079899a026367d84",
+      "build": "PASS",
+      "choice": "dsv41-single-262k",
+      "decode_tok_s": "34.274680198471046",
+      "gate-version": "1.15.0",
+      "head": "83d41aa9f8bafb6bdf14b424b056233c8e4472b5",
+      "operator": "am423",
+      "prefill_tok_s_100": "2286.917497502997",
+      "prefill_tok_s_50": "2427.9648680391383",
+      "result-sha256": "89747a63ecbf4e9686070eafc84efeaca0de4074dc0437100501667a2e966839",
+      "runtime": "dsv41-flash-1017-sage-1.55",
+      "scope": "behavioral",
+      "tree": "0644d4665025e4aaf37b15cd3e01678dca3c3d2c",
+      "wall-clock": "25m45s"
+    },
+    {
+      "baseline": "PASS",
+      "binary-sha256": "721d323520b35849910d5e06d5e2165c3f1e343de028e5df079899a026367d84",
+      "build": "PASS",
+      "choice": "glm53-flash-tp2-1m",
+      "decode_tok_s": "57.33024091696641",
+      "gate-version": "1.15.0",
+      "head": "83d41aa9f8bafb6bdf14b424b056233c8e4472b5",
+      "operator": "am423",
+      "prefill_tok_s_100": "952.2052562403038",
+      "prefill_tok_s_50": "1095.475742595743",
+      "result-sha256": "35e92768dc3aba1ecd3b2730e7f70f447e5fabd4ef8106c3f0a61d417b16ba35",
+      "runtime": "glm53-flash-tp2-sage-2.25",
+      "scope": "behavioral",
+      "topology": "tp2",
+      "tree": "0644d4665025e4aaf37b15cd3e01678dca3c3d2c",
+      "wall-clock": "49m35s"
+    },
+    {
+      "baseline": "PASS",
+      "binary-sha256": "721d323520b35849910d5e06d5e2165c3f1e343de028e5df079899a026367d84",
+      "build": "PASS",
+      "choice": "inkling2-mini-single-262k",
+      "decode_tok_s": "56.90564623934352",
+      "gate-version": "1.15.0",
+      "head": "83d41aa9f8bafb6bdf14b424b056233c8e4472b5",
+      "operator": "am423",
+      "prefill_tok_s_100": "1579.937159665109",
+      "prefill_tok_s_50": "1595.805552565273",
+      "result-sha256": "b4ef3f8bb377254d92062cdb89862f94e112357bc0fe30cbadb8e1fe7831e74d",
+      "runtime": "inkling2-mini-sage-4.23",
+      "scope": "behavioral",
+      "tree": "0644d4665025e4aaf37b15cd3e01678dca3c3d2c",
+      "wall-clock": "27m07s"
+    },
+    {
+      "baseline": "PASS",
+      "binary-sha256": "721d323520b35849910d5e06d5e2165c3f1e343de028e5df079899a026367d84",
+      "build": "PASS",
+      "choice": "lfm3-1.7b-single-262k",
+      "decode_tok_s": "428.14803621186564",
+      "gate-version": "1.15.0",
+      "head": "83d41aa9f8bafb6bdf14b424b056233c8e4472b5",
+      "operator": "am423",
+      "prefill_tok_s_100": "4203.746437314224",
+      "prefill_tok_s_50": "5048.842011219977",
+      "result-sha256": "e41341452e03d86885589f2d403a071a29bed39a631059be4e87a79e7e4c46cd",
+      "runtime": "lfm3-1.7b-sage-rexl3-8.00",
+      "scope": "behavioral",
+      "tree": "0644d4665025e4aaf37b15cd3e01678dca3c3d2c",
+      "wall-clock": "23m12s"
+    },
+    {
+      "baseline": "PASS",
+      "binary-sha256": "721d323520b35849910d5e06d5e2165c3f1e343de028e5df079899a026367d84",
+      "build": "PASS",
+      "choice": "lfm3-vl-2b-single-128k",
+      "decode_tok_s": "446.3665231858174",
+      "gate-version": "1.15.0",
+      "head": "83d41aa9f8bafb6bdf14b424b056233c8e4472b5",
+      "operator": "am423",
+      "prefill_tok_s_100": "7880.016167765354",
+      "prefill_tok_s_50": "9149.41018476092",
+      "result-sha256": "a81d2d6a0027c38e4b06d285a1bef9a8ffd1226fbd05b8c355df181e9b602e73",
+      "runtime": "lfm3-vl-2b-sage-rexl3-8.00",
+      "scope": "behavioral",
+      "tree": "0644d4665025e4aaf37b15cd3e01678dca3c3d2c",
+      "wall-clock": "22m09s"
+    },
+    {
+      "baseline": "PASS",
+      "binary-sha256": "721d323520b35849910d5e06d5e2165c3f1e343de028e5df079899a026367d84",
+      "build": "PASS",
+      "choice": "minicpmv47-single-262k",
+      "decode_tok_s": "114.03233451423837",
+      "gate-version": "1.15.0",
+      "head": "83d41aa9f8bafb6bdf14b424b056233c8e4472b5",
+      "operator": "am423",
+      "prefill_tok_s_100": "1920.7976729636773",
+      "prefill_tok_s_50": "2764.798179388915",
+      "result-sha256": "7cddc2688ae440efd4a18fcefee25141a1e1b36bd3397843ffb35e33b1c0b230",
+      "runtime": "minicpmv47-35b-a3b-rexl3-sage-6.08",
+      "scope": "behavioral",
+      "tree": "0644d4665025e4aaf37b15cd3e01678dca3c3d2c",
+      "wall-clock": "24m56s"
+    },
+    {
+      "baseline": "PASS",
+      "binary-sha256": "721d323520b35849910d5e06d5e2165c3f1e343de028e5df079899a026367d84",
+      "build": "PASS",
+      "choice": "nemochonk-flash-tp2-1m",
+      "decode_tok_s": "34.703634073949836",
+      "gate-version": "1.15.0",
+      "head": "83d41aa9f8bafb6bdf14b424b056233c8e4472b5",
+      "operator": "am423",
+      "prefill_tok_s_100": "778.3745984842587",
+      "prefill_tok_s_50": "877.1955692043429",
+      "result-sha256": "b60ab5d59d5f1f9e2c2df0d99c140a10a19c76a8c16436c04331b34d74febedd",
+      "runtime": "nemochonk-flash-422b-a24b-tp2-1m-sage-rexl3-2.72",
+      "scope": "behavioral",
+      "topology": "tp2",
+      "tree": "0644d4665025e4aaf37b15cd3e01678dca3c3d2c",
+      "wall-clock": "55m55s"
+    },
+    {
+      "baseline": "PASS",
+      "binary-sha256": "721d323520b35849910d5e06d5e2165c3f1e343de028e5df079899a026367d84",
+      "build": "PASS",
+      "choice": "nemochonk-flash-tp2-262k",
+      "decode_tok_s": "34.72873404467048",
+      "gate-version": "1.15.0",
+      "head": "83d41aa9f8bafb6bdf14b424b056233c8e4472b5",
+      "operator": "am423",
+      "prefill_tok_s_100": "938.2318915894789",
+      "prefill_tok_s_50": "970.1412762270845",
+      "result-sha256": "258de6fa17fcf8af65fc958c1b7cf70088cd85ee9e8ca93ae33b7d729a98ccf5",
+      "runtime": "nemochonk-flash-422b-a24b-tp2-sage-rexl3-2.72",
+      "scope": "behavioral",
+      "topology": "tp2",
+      "tree": "0644d4665025e4aaf37b15cd3e01678dca3c3d2c",
+      "wall-clock": "30m24s"
+    },
+    {
+      "baseline": "PASS",
+      "binary-sha256": "721d323520b35849910d5e06d5e2165c3f1e343de028e5df079899a026367d84",
+      "build": "PASS",
+      "choice": "nemochonk-nano-single-262k",
+      "decode_tok_s": "55.59040831905886",
+      "gate-version": "1.15.0",
+      "head": "83d41aa9f8bafb6bdf14b424b056233c8e4472b5",
+      "operator": "am423",
+      "prefill_tok_s_100": "1694.3094478991288",
+      "prefill_tok_s_50": "1787.266318998574",
+      "result-sha256": "090babe4d9954d15360a4f3cf50e1cb18b1bb631405af9d0899504841bbc0b46",
+      "runtime": "nemochonk-nano-95b-a7b-sage-rexl3-5.06",
+      "scope": "behavioral",
+      "tree": "0644d4665025e4aaf37b15cd3e01678dca3c3d2c",
+      "wall-clock": "26m50s"
+    },
+    {
+      "baseline": "PASS",
+      "binary-sha256": "721d323520b35849910d5e06d5e2165c3f1e343de028e5df079899a026367d84",
+      "build": "PASS",
+      "choice": "nemotron35-super-vl-single-1m",
+      "decode_tok_s": "51.23613636777445",
+      "gate-version": "1.15.0",
+      "head": "83d41aa9f8bafb6bdf14b424b056233c8e4472b5",
+      "operator": "am423",
+      "prefill_tok_s_100": "589.1026819255637",
+      "prefill_tok_s_50": "879.5572538210982",
+      "result-sha256": "9d03f7532824f8a1f1d6385c144423574f3bf935d7970ecf434e7d8538088a85",
+      "runtime": "nemotron35-super-vl-sage-3.85",
+      "scope": "behavioral",
+      "tree": "0644d4665025e4aaf37b15cd3e01678dca3c3d2c",
+      "wall-clock": "62m23s"
+    },
+    {
+      "baseline": "PASS",
+      "binary-sha256": "721d323520b35849910d5e06d5e2165c3f1e343de028e5df079899a026367d84",
+      "build": "PASS",
+      "choice": "qwen38-flash-next-single-262k-mtp",
+      "decode_tok_s": "62.010799975647",
+      "gate-version": "1.15.0",
+      "head": "83d41aa9f8bafb6bdf14b424b056233c8e4472b5",
+      "operator": "am423",
+      "prefill_tok_s_100": "1119.8652939832666",
+      "prefill_tok_s_50": "1172.1442196521784",
+      "result-sha256": "28ea427379345b8c180fa4733afb83de621b324dab48f809957468e5dfa09cc7",
+      "runtime": "qwen38-flash-next-mtp-sage-rexl3-3.67",
+      "scope": "behavioral",
+      "tree": "0644d4665025e4aaf37b15cd3e01678dca3c3d2c",
+      "wall-clock": "28m15s"
+    },
+    {
+      "baseline": "PASS",
+      "binary-sha256": "721d323520b35849910d5e06d5e2165c3f1e343de028e5df079899a026367d84",
+      "build": "PASS",
+      "choice": "qwen38-flash-next-single-262k",
+      "decode_tok_s": "58.68005736142688",
+      "gate-version": "1.15.0",
+      "head": "83d41aa9f8bafb6bdf14b424b056233c8e4472b5",
+      "operator": "am423",
+      "prefill_tok_s_100": "1114.2416982071936",
+      "prefill_tok_s_50": "1160.4736486149284",
+      "result-sha256": "22d199cbfedfedbc5fd2ee4d15dd901b9134a0df9cadbbd109178f094fd0ca7a",
+      "runtime": "qwen38-flash-next-sage-rexl3-3.67",
+      "scope": "behavioral",
+      "tree": "0644d4665025e4aaf37b15cd3e01678dca3c3d2c",
+      "wall-clock": "28m23s"
+    },
+    {
+      "baseline": "PASS",
+      "binary-sha256": "721d323520b35849910d5e06d5e2165c3f1e343de028e5df079899a026367d84",
+      "build": "PASS",
+      "choice": "qwen38-single-262k",
+      "decode_tok_s": "58.96864556257567",
+      "gate-version": "1.15.0",
+      "head": "83d41aa9f8bafb6bdf14b424b056233c8e4472b5",
+      "operator": "am423",
+      "prefill_tok_s_100": "635.896784819204",
+      "prefill_tok_s_50": "835.7632918974482",
+      "result-sha256": "b767956aa723873ee1af6f64e38652ad82fdd542c232975dfa8de20907d8a8e1",
+      "runtime": "qwen38-27b-dflash2-exl3-4.00",
+      "scope": "behavioral",
+      "tree": "0644d4665025e4aaf37b15cd3e01678dca3c3d2c",
+      "wall-clock": "32m15s"
+    },
+    {
+      "baseline": "PASS",
+      "binary-sha256": "721d323520b35849910d5e06d5e2165c3f1e343de028e5df079899a026367d84",
+      "build": "PASS",
+      "choice": "qwen4-35b-a3b-single-262k",
+      "decode_tok_s": "99.73200586249177",
+      "gate-version": "1.15.0",
+      "head": "83d41aa9f8bafb6bdf14b424b056233c8e4472b5",
+      "operator": "am423",
+      "prefill_tok_s_100": "2301.4627879445857",
+      "prefill_tok_s_50": "2479.96724079615",
+      "result-sha256": "261ee9391d3496959e605e15e148fc322b166627601536893e7cfd6ee4d87124",
+      "runtime": "qwen4-35b-a3b-sage-rexl3-5.89",
+      "scope": "behavioral",
+      "tree": "0644d4665025e4aaf37b15cd3e01678dca3c3d2c",
+      "wall-clock": "25m08s"
+    },
+    {
+      "baseline": "PASS",
+      "binary-sha256": "721d323520b35849910d5e06d5e2165c3f1e343de028e5df079899a026367d84",
+      "build": "PASS",
+      "choice": "cyberfrost-3.8-single-262k",
+      "decode_tok_s": "62.533710589995025",
+      "gate-version": "1.15.0",
+      "head": "83d41aa9f8bafb6bdf14b424b056233c8e4472b5",
+      "operator": "am423",
+      "prefill_tok_s_100": "1105.8842406570498",
+      "prefill_tok_s_50": "1163.4583971920003",
+      "result-sha256": "93a5bca6df20e92e8905b191eeffc1be5576c176c08802be08604581f49c29d6",
+      "runtime": "cyberfrost-3.8-sage-rexl3-3.35",
+      "scope": "behavioral",
+      "tree": "0644d4665025e4aaf37b15cd3e01678dca3c3d2c",
+      "wall-clock": "28m37s"
+    }
+  ],
+  "runtimes": {
+    "bytes": 7525098,
+    "sha256": "be55cc62dc975950b173cba0d7d62f15230e97eea6f5b00bac798c2d532cc435"
+  },
+  "schema": "rexl3.main-build.v1",
+  "tests": {
+    "fast_gate": [],
+    "full_gate": [
+      "cyberfrost-3.8-dflash-single-262k",
+      "cyberfrost-3.8-single-262k",
+      "lfm3-1.7b-single-262k",
+      "lfm3-vl-2b-single-128k",
+      "nemochonk-flash-tp2-1m",
+      "nemochonk-flash-tp2-262k",
+      "nemochonk-nano-single-262k",
+      "minicpmv47-single-262k",
+      "qwen38-flash-next-single-262k",
+      "qwen38-flash-next-single-262k-mtp",
+      "qwen38-single-262k",
+      "qwen4-35b-a3b-single-262k",
+      "nemotron35-super-vl-single-1m",
+      "glm53-flash-tp2-1m",
+      "dsv41-single-262k",
+      "inkling2-mini-single-262k"
+    ],
+    "short_check": [
+      "dsv41-1214-2.84-tp2-1m",
+      "dsv41-1214-defused-single-262k",
+      "dsv41-1214-single-262k",
+      "dsv41-tp2-1m",
+      "glm53-flash-2.48-dflash-single",
+      "glm53-flash-single",
+      "inkling2-mini-sm86-dflash-single-64k",
+      "inkling2-mini-sm86-single-64k",
+      "ling31-single-262k",
+      "qwen4-35b-a3b-single-262k-mtp",
+      "redsnow-tp2-512k"
+    ],
+    "short_check_reports": {
+      "dsv41-1214-2.84-tp2-1m": "82cc9e74c8fa9bae17233d5724f90afab3396da156d00eb15e1ed40fc7c85730",
+      "dsv41-1214-defused-single-262k": "1bacd596d78d9df7a43d574ebc4d761a8d365e27e0aadbb38db0ffbfe712ddda",
+      "dsv41-1214-single-262k": "25447bc2b86e53a686cd370d62ff0ec1940d18658188e47e310993cc4268c8eb",
+      "dsv41-tp2-1m": "6dfa946b9d87092d1b448fd88f58f2dfd6d79c3513f56e0fc17bfa5f864aa444",
+      "glm53-flash-single": "db95ea1abd549193802c9c33b6ad189b7c48784647f1ef76f2d42ee31d445cfa",
+      "ling31-single-262k": "9a50c41b421ca08f726c55489e74527aab6697b31e8b170a4d986738a7e5952d",
+      "qwen4-35b-a3b-single-262k-mtp": "897647e6e1a4731947257c6b26255bcce7e81fb83ddff76a0922f52dfd472838",
+      "redsnow-tp2-512k": "198be4c378c21cb82589b34536d1494fcb4b533186877dea472c8f23b58b9060"
+    },
+    "waived": {
+      "glm53-flash-2.48-dflash-single": "No passing result on this build: our memory guard stopped its start, because it leaves less memory free than we allow in a test. The default choice glm53-flash-single passed; v0.1.6 stays available for this one.",
+      "inkling2-mini-sm86-dflash-single-64k": "Not run on this build: it needs a 24 GiB graphics card, not a GB10. The GB10 choice inkling2-mini-single-262k passed.",
+      "inkling2-mini-sm86-single-64k": "Not run on this build: it needs a 24 GiB graphics card, not a GB10. The GB10 choice inkling2-mini-single-262k passed."
+    }
+  }
+}

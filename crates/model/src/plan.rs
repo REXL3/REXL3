@@ -660,8 +660,9 @@ pub const POOL_UNPROVEN_SPARE_BYTES: u64 = 4 << 30;
 
 /// [`plan_memory_pool_cached`] with `unproven_spare_bytes` of the spare kept out of the purchase as well as the cache margin. The purchase is
 /// `min(room / snapshot_bytes, wanted - 2)` snapshot slots, `room` being the spare less `unproven_spare_bytes` and the cache margin, so a spare
-/// at or under that reserve buys nothing (the minimum two) and a generous one reaches the window rule's wanted count (`max(8, 4 x slots)`,
-/// 32 at eight slots and 64 at sixteen). The KV pool is the same at every spare: the purchase only takes memory the pool does not need.
+/// at or under that reserve buys nothing (the minimum two) and a generous one reaches the wanted count ([`WindowRule::pool_wanted_slots`]:
+/// `max(8, 4 x slots)`, more for a pool that holds more conversations than that). With no reserve the count stays `max(8, 4 x slots)`. The KV
+/// pool is the same at every spare: the purchase only takes memory the pool does not need.
 #[allow(clippy::too_many_arguments)]
 pub fn plan_memory_pool_cached_reserved(
     profile: &MemoryProfile,
@@ -712,7 +713,16 @@ pub fn plan_memory_pool_cached_reserved(
         let needed = plan.state_bytes_per_slot * slots as u64 + (slots + reserve + 1) as u64 * plan.block_bytes;
         return Err(PlanError::NoRoom { allocatable, needed });
     }
-    let wanted = if buy_from_spare { WindowRule { window_tokens, live_slots: slots }.wanted_slots() } else { base };
+    let rule = WindowRule { window_tokens, live_slots: slots };
+    let wanted = if !buy_from_spare {
+        base
+    } else if unproven_spare_bytes == 0 {
+        // nothing of the spare is held back for what the boot allocates past its plan: no more than the window rule's few
+        rule.wanted_slots()
+    } else {
+        let (tokens, bytes) = ((plan.kv_blocks * BLOCK_TOKENS) as u64, plan.kv_blocks as u64 * plan.block_bytes);
+        rule.pool_wanted_slots(tokens, bytes, snapshot_bytes)
+    };
     let room = plan.spare_bytes.saturating_sub(unproven_spare_bytes.saturating_add(cache_margin_bytes(plan.spare_bytes)));
     let more = (room / snapshot_bytes).min(wanted.saturating_sub(base));
     plan.cache =
@@ -927,6 +937,16 @@ mod tests {
         QwenConfig::from_json(&serde_json::from_str(QWEN_CONFIG).unwrap()).unwrap()
     }
 
+    /// The snapshot slots the rule wants for the KV pool of `plan`.
+    fn pool_wanted(plan: &MemoryPlan, window_tokens: u64, live_slots: usize) -> u64 {
+        let pages = plan.kv_blocks as u64;
+        WindowRule { window_tokens, live_slots }.pool_wanted_slots(
+            pages * BLOCK_TOKENS as u64,
+            pages * plan.block_bytes,
+            plan.cache.snapshot_bytes,
+        )
+    }
+
     fn qwen_profile() -> MemoryProfile {
         qwen::memory_profile(&real_qwen(), &MemoryOptions::serving_defaults()).unwrap()
     }
@@ -1039,6 +1059,11 @@ mod tests {
         let roomy = plan_memory_pool_cached(&p, 60 * GIB, 4 * GIB, 1, window, 0, snap, 0, window, true).unwrap();
         let wanted = WindowRule { window_tokens: window, live_slots: 1 }.wanted_slots();
         assert_eq!(roomy.cache.snapshot_slots as u64, wanted);
+        // the count grows with the pool only for a plan that holds back a reserve of the spare
+        let reserve = POOL_UNPROVEN_SPARE_BYTES;
+        let held = plan_memory_pool_cached_reserved(&p, 60 * GIB, 4 * GIB, 1, window, 0, snap, 0, window, true, reserve).unwrap();
+        assert_eq!((held.cache.snapshot_slots, pool_wanted(&held, window, 1), wanted), (64, 64, 8));
+        assert_eq!(held.kv_blocks, roomy.kv_blocks);
         assert_eq!(roomy.cache.page_blocks, 0);
         assert!(roomy.planned_bytes(1) + 4 * GIB <= 60 * GIB);
         // not buying from the spare (`REXL3_GLM_PLAN_PRICE_UNMODELLED=1`): exactly the minimum slots on any box, the same KV pool, and the
@@ -1135,14 +1160,17 @@ mod tests {
 
     /// The purchase past the minimum: a spare at or under the unproven reserve and the cache margin buys nothing, then one more slot per snapshot's
     /// worth of spare, up to the wanted count. The KV pool and the page count do not move, the purchase is exactly what it takes from the spare, and
-    /// a generous box reaches the wanted count (32 at eight slots, 64 at sixteen).
+    /// a generous box reaches the wanted count (64: one per 4,096 tokens of the window's pool).
     #[test]
     fn the_pool_cache_buys_snapshot_slots_past_the_unproven_reserve_up_to_the_wanted_count() {
         let p = qwen_profile();
         let snap = 70 << 20;
         let window = 262_144u64;
         for slots in [1usize, 2, 8, 16] {
-            let wanted = WindowRule { window_tokens: window, live_slots: slots }.wanted_slots();
+            let whole = plan_memory_pool_cached(&p, 80 * GIB, 4 * GIB, slots, window, 0, snap, 0, window, false).unwrap();
+            let wanted = pool_wanted(&whole, window, slots);
+            // one per 4,096 tokens; the slots' rounding pages (one each) are tokens of the pool too, and sixteen of them make one more
+            assert_eq!(wanted, 64 + slots as u64 / 16, "{slots} slots");
             let mut last = 0u64;
             let mut grants = 0;
             for g in 8..=80u64 {

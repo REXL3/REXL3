@@ -7,7 +7,7 @@
 //! changed layer width or an edited model config does.
 //!
 //! This release serves the packs on its validated list only: the (target, draft) pairs of [`VALIDATED`] (Qwen) and
-//! [`VALIDATED_MINICPMV4_7`], GLM-5.3-Flash with its published DFlash2 draft ([`VALIDATED_GLM53_DRAFT`]), Qwen3.8-Flash-Next with its 4.00 bpw DFlash2 draft ([`VALIDATED_FLASH_NEXT_DRAFT`]), and the packs validated without a draft of [`VALIDATED_TEXT`] (GLM, MiMo, and the three Nemotron 3.5 Super VL
+//! [`VALIDATED_MINICPMV4_7`], the LFM3 pairs of [`VALIDATED_LFM3`], GLM-5.3-Flash with its published DFlash2 draft ([`VALIDATED_GLM53_DRAFT`]), Qwen3.8-Flash-Next with its 4.00 bpw DFlash2 draft ([`VALIDATED_FLASH_NEXT_DRAFT`]), and the packs validated without a draft of [`VALIDATED_TEXT`] (GLM, MiMo, and the three Nemotron 3.5 Super VL
 //! packs of v0.1.2), the shards of the pinned packs in [`VALIDATED_SHARDS`]; anything else is refused unless the operator passes
 //! `--allow-unvalidated-pack`, and is then reported as unvalidated. A fingerprint names a pack's form, not its bytes (a matrix re-encoded at
 //! the same width keeps it): `--verify-pack` checks the bytes against the pinned CRC-32s.
@@ -50,6 +50,24 @@ pub const VALIDATED_MINICPMV4_7: &[ValidatedPair] = &[
         "sha256:7731abc818a30cd7636af7d72de016d21371c3f5c5c46e5ab38121e602bdf5ab",
     ),
 ];
+
+/// The LFM3 packs with their DFlash2 drafts, as (name, target fingerprint, draft fingerprint): LFM3-1.7B (text) and LFM3-VL-2B (text and
+/// images), each with the draft pack its model card names. A drafted reply equals the serial one, so a target booted without its draft is
+/// validated too ([`validated`]). The fingerprints were computed by this code on the published packs
+/// (`vcruz305/LFM3-1.7B-SAGE-REXL3-8.00bpw` at revision b8d527ce with `vcruz305/LFM3-1.7B-DFlash2-EXL3-4bpw-h3-bidir` at c066c1e6;
+/// `vcruz305/LFM3-VL-2B-SAGE-REXL3-8.00bpw` at 1c528f74 with `vcruz305/LFM3-VL-2B-DFlash2-EXL3-6bpw-h4-bidir` at 0ba10c5c), and the
+/// shards are pinned in [`VALIDATED_SHARDS`]. "Validated" rests on both pairs serving drafted == serial and cached == cold on a GB10 at
+/// their full windows (262,144 and 128,000 tokens, 4 slots); no release gate has run on them yet.
+pub const VALIDATED_LFM3: &[ValidatedPair] = &[
+    ("LFM3-1.7B-SAGE-REXL3-8.00bpw + LFM3-1.7B-DFlash2-EXL3-4bpw-h3-bidir", LFM3_1_7B_8_00_FP, LFM3_1_7B_DFLASH2_4_FP),
+    ("LFM3-VL-2B-SAGE-REXL3-8.00bpw + LFM3-VL-2B-DFlash2-EXL3-6bpw-h4-bidir", LFM3_VL_2B_8_00_FP, LFM3_VL_2B_DFLASH2_6_FP),
+];
+
+/// The fingerprints of the four packs of [`VALIDATED_LFM3`].
+pub const LFM3_1_7B_8_00_FP: &str = "sha256:2341f0963c341e7f347af714c9aa73a4910a82ab489e370b4f4718ef9d9313c7";
+pub const LFM3_1_7B_DFLASH2_4_FP: &str = "sha256:a08e1015f49e17fdcb11864b293b56195348abd4cc2a609eb9bad7937c1021ae";
+pub const LFM3_VL_2B_8_00_FP: &str = "sha256:c496408744fd4583c58d8d8791f0b6d40a956b695cef078466139443c2fa58c8";
+pub const LFM3_VL_2B_DFLASH2_6_FP: &str = "sha256:5697d272bd1cad410b7069fbc0237b4fd0abd1747b4b25834d19efa2c1d2d91e";
 
 /// GLM-5.3-Flash with the DFlash2 draft, as (name, target fingerprint, draft fingerprint): the 2.25 bpw target of [`VALIDATED_TEXT`] with the
 /// published `incoai/GLM-5.3-Flash-DFlash2` checkpoint as downloaded (revision 6cc6c481eee930a5139619ed919f78726371adbc, bf16; the draft is
@@ -149,6 +167,15 @@ pub const DSV41_SAGE_155: &str = "vcruz305/DSV4.1-Flash-1017-SAGE-EXL3-1.55bpw";
 pub const DSV41_SAGE_155_FP: &str = "sha256:5aaff81ca01e970f9372bcf4c5f0fd578296b9dd879cfc543673a321882e4e26";
 pub const DSV41_SAGE_REXL3_155: &str = "vcruz305/DSV4.1-Flash-1017-SAGE-REXL3-1.55bpw";
 pub const DSV41_SAGE_REXL3_155_FP: &str = "sha256:c34045423c126e40d051943ff46bd57a67c07350d8b1743ed5185415db61351c";
+/// DeepSeek-V4.1-Flash-1214 SAGE REXL3 1.55bpw (standard and DEFUSED share the same canonical
+/// form fingerprint; both packs' shard CRC-32 tables are pinned in [`VALIDATED_SHARDS`]).
+/// SAGE is our own mixed-precision quantization method for EXL3. The method is not published.
+pub const DSV41_1214_SAGE_155: &str = "vcruz305/DSV4.1-Flash-1214-SAGE-REXL3-1.55bpw";
+pub const DSV41_1214_SAGE_155_FP: &str = "sha256:4d93b2794cae39f8e04f2a22cfe1ce1785388564ade300d0cf4fe5ee43c7a79d";
+/// DeepSeek-V4.1-Flash-1214 SAGE REXL3 2.84bpw (two-node TP2 pack, 27 shards).
+/// SAGE is our own mixed-precision quantization method for EXL3. The method is not published.
+pub const DSV41_1214_SAGE_284: &str = "vcruz305/DSV4.1-Flash-1214-SAGE-REXL3-2.84bpw";
+pub const DSV41_1214_SAGE_284_FP: &str = "sha256:864328d09fed9c0daa3ec09672ce73eef753f16750bfc7eb71f14f17b415601b";
 /// The DSV4.1-Flash SAGE r0b0t 1.60bpw max-performance pack (2026-10-21): r0b0tlab's extension of vcruz305's SAGE 1.62bpw EXL3 quant
 /// of DeepSeek-V4.1-Flash-1017 (4-bit EXL3 head, trunk wq_b/wo_b/shared_experts, and 3-bit EXL3 routed expert outlier replacement;
 /// 1.60 bpw routed experts, 100% resident experts on single-rank).
@@ -195,6 +222,22 @@ pub const QFN367_FP: &str = "sha256:62ecf4e03140257f7bfde6b691710a12dfdf6d45ffaa
 pub const QWEN4_35B_A3B: &str = "Qwen4-35B-A3B-EXL3-5.89bpw-SAGE-REXL3";
 pub const QWEN4_35B_A3B_FP: &str = "sha256:fed297a81456a060ce038076bba32a931678c1e05a87bb7eccafb5ebe4d9bf49";
 
+/// NemoChonk-Nano-95B-A7B-Preview at 5.06 bits/parameter average, quantized by REXL3 from mistralai/NemoChonk-Nano-95B-A7B-Preview at
+/// revision 9cd610c3 (routed experts 5/5 bits, the rest at the family's fixed widths; the MTP block and the BF16 vision tower are in the
+/// pack, served text-only). Its MTP head is inside the pack, so it is served without `--draft` and is an entry of [`VALIDATED_TEXT`].
+/// Computed by this code (`rexl3-serve --print-fingerprints`) on the local pack whose eight weight shards are pinned in
+/// [`VALIDATED_SHARDS`].
+pub const NEMOCHONK_NANO_5_06: &str = "NemoChonk-Nano-95B-A7B-Preview-EXL3-5.06bpw-SAGE-REXL3";
+pub const NEMOCHONK_NANO_5_06_FP: &str = "sha256:72339846b03c1aaf381eeae3c83f7aa4ce7d562381ca53173a2c6309626f034a";
+
+/// NemoChonk-Flash-422B-A24B-Preview at 2.72 bits/parameter average, quantized by REXL3 from
+/// mistralai/NemoChonk-Flash-422B-A24B-Preview at revision 5941d164 (routed experts at 2 and 3 bits, the trunk, the head and the MTP
+/// block at 5, the latent projections at 8; the BF16 vision tower is in the pack, served text-only). Its MTP head is inside the pack, so
+/// it is served without `--draft` and is an entry of [`VALIDATED_TEXT`]. It needs two nodes. Computed by this code
+/// (`rexl3-serve --print-fingerprints`) on the local pack whose eighteen weight shards are pinned in [`VALIDATED_SHARDS`].
+pub const NEMOCHONK_FLASH_2_72: &str = "NemoChonk-Flash-422B-A24B-Preview-EXL3-2.72bpw-SAGE-REXL3";
+pub const NEMOCHONK_FLASH_2_72_FP: &str = "sha256:ef4ec740ef24c680098c21b79141ae160d268d0271970acd8556cfb3368088ce";
+
 /// Packs validated without a draft: (name, target fingerprint). GLM-5.3-Flash's serial text forward is validated against the ExLlamaV3
 /// oracle (`docs/GLM53.md`, "Whole-model oracle and tolerances") and against itself (a window equals the serial steps, bit for bit). The
 /// Nemotron packs are here although they are not text-only: the serve path asks this list for every pack booted without `--draft`
@@ -210,6 +253,8 @@ pub const VALIDATED_TEXT: &[ValidatedText] = &[
     (DSV41_R0B0T, DSV41_R0B0T_FP),
     (DSV41_SAGE_155, DSV41_SAGE_155_FP),
     (DSV41_SAGE_REXL3_155, DSV41_SAGE_REXL3_155_FP),
+    (DSV41_1214_SAGE_155, DSV41_1214_SAGE_155_FP),
+    (DSV41_1214_SAGE_284, DSV41_1214_SAGE_284_FP),
     ("Ling-3.1-flash-1019-EXL3-SAGE-1.51bpw (text)", "sha256:84c8b957a7268a0a721ea81280dadf96fa803d3ce2231991c2f0f6f1df6f2547"),
     ("vcruz305/Ornith-1.5-122B-EXL3-SAGE-2.58bpw", "sha256:e1c56961f37d8d4a7ade0f24368dd1f2950b8dffdd93b792746350f0828f62e3"),
     // RED-SNOW-5.3-FLASH 2.49bpw (2026-10-25): a GLM-5.3-Flash derivative (`glm5_next`, one MTP layer in the pack, mixed-width experts),
@@ -238,6 +283,8 @@ pub const VALIDATED_TEXT: &[ValidatedText] = &[
     (INKLING2_MINI_SAGE_4_23, INKLING2_MINI_SAGE_4_23_FP),
     (QFN367, QFN367_FP),
     (QWEN4_35B_A3B, QWEN4_35B_A3B_FP),
+    (NEMOCHONK_NANO_5_06, NEMOCHONK_NANO_5_06_FP),
+    (NEMOCHONK_FLASH_2_72, NEMOCHONK_FLASH_2_72_FP),
 ];
 
 /// The name of the text-only pack with this fingerprint, if this release was validated on it.
@@ -564,6 +611,61 @@ pub const VALIDATED_SHARDS: &[(&str, &[PinnedShard])] = &[
             ("model-00004-of-00004.safetensors", "0cc4211df4f219da560f717710f555b88d40f3049082cf89c748568259f24a6e", 0xa41a0bdc),
         ],
     ),
+    // The LFM3 pairs of VALIDATED_LFM3: one weight shard a pack. SHA-256 column = the Hugging Face LFS object ids of the published files,
+    // matched by sha256sum of the local bytes, which the CRC-32s were taken from (zlib.crc32).
+    (LFM3_1_7B_8_00_FP, &[("model.safetensors", "fa5e30006815d7ed34fc0294d229a3c9a64bfa60faeb8aff0b482a2825595b6e", 0x8560becc)]),
+    (
+        LFM3_1_7B_DFLASH2_4_FP,
+        &[("model.safetensors", "9486900afd4cdf5710a2a6d6d8caab153a0e0178812cf35f58065cce1fc49ffd", 0xd62b26aa)],
+    ),
+    (
+        LFM3_VL_2B_8_00_FP,
+        &[("model.safetensors", "7b829087ac4c92e088e5b9e923cb3421757867f787ec0502abcac4db1bd8f4e9", 0xaad405fa)],
+    ),
+    (
+        LFM3_VL_2B_DFLASH2_6_FP,
+        &[("model.safetensors", "03b58ef10314db47acc6c9fca6b59af739c9cd774660d2cc73eb470d4d17fe9f", 0xafa22a63)],
+    ),
+    // NemoChonk-Nano-95B-A7B-Preview 5.06bpw SAGE-REXL3: the eight weight shards. SHA-256 column = sha256sum of the local pack's bytes,
+    // equal to the Hugging Face LFS object ids of the uploaded files; the CRC-32 taken from the same bytes (zlib.crc32).
+    (
+        NEMOCHONK_NANO_5_06_FP,
+        &[
+            ("model-00001-of-00008.safetensors", "8026e797822563a272c8118feb6b2660b18152ef8680d2df611c88c26743e882", 0xd26258f4),
+            ("model-00002-of-00008.safetensors", "12194f53aeec0c8ff6f0b3eb7d13ed306609f8814a238b7353f3c3e50276f7d2", 0xc0064136),
+            ("model-00003-of-00008.safetensors", "afa99b6e4bfed663d242a6b5a77e088d491e582397abfa079c5c8abc6cd26c67", 0xbd44c6b7),
+            ("model-00004-of-00008.safetensors", "0b9f42e4fb58bf620fb204552ccffd391d229df72de6723e978f41608613a35a", 0xbf76e6ab),
+            ("model-00005-of-00008.safetensors", "c646ad2236dac11dcf090d09a17c3b14fc82723cf5b94d5b1525262da9256c69", 0xa2299e57),
+            ("model-00006-of-00008.safetensors", "e0185397e4d93c4bdc3c04eead1bd76db8b1f2e3c5df1b9df7b48eee5ce88657", 0x6c24affc),
+            ("model-00007-of-00008.safetensors", "bdc7340687c8d11c280b5bd8a3dcbe2df16ab3accdd4c913e57b63a4eca17240", 0x304ec20b),
+            ("model-00008-of-00008.safetensors", "23fb6b669e7997e0c89243acb628342daa2ae4e1372b60e870f9d3505d320b5b", 0x42770c5a),
+        ],
+    ),
+    // NemoChonk-Flash-422B-A24B-Preview 2.72bpw SAGE-REXL3: the eighteen weight shards. SHA-256 column = sha256sum of the local pack's
+    // bytes, equal to the Hugging Face LFS object ids of the uploaded files; the CRC-32 taken from the same bytes (zlib.crc32).
+    (
+        NEMOCHONK_FLASH_2_72_FP,
+        &[
+            ("model-00001-of-00018.safetensors", "447de56f69145100b6833157d59e60ec5c9d459979080fa51ca9c5796be0be29", 0x63479c4a),
+            ("model-00002-of-00018.safetensors", "1d6807bf01acdc4ffffc64f9c8df0c01a71b7133b3630914e10fb509b9e2077d", 0x0d20c7e3),
+            ("model-00003-of-00018.safetensors", "b1f98d9c8444860f830d210cb24c23a9182051d5f57ee1759bed9aa003caf019", 0x6c543dda),
+            ("model-00004-of-00018.safetensors", "4ada927829c38ffb2a2919b8f90d9713e8f08289f31dc21192b397e7540d0e3b", 0x871e3ed8),
+            ("model-00005-of-00018.safetensors", "95d1309ce151b61ae64bba0f3b0c0adab3c50b5080f5cf482e209dacf9779d60", 0x04eb076b),
+            ("model-00006-of-00018.safetensors", "a04c857c63712d68a94e43d5efe0ecb9125432b4f0446c13f21bc23c5eeef36d", 0xe3c24f56),
+            ("model-00007-of-00018.safetensors", "904cca11ddf461842ef60ec5144baeecddb8bbe26dce9c4b27d741fb6187d56f", 0x1961e32f),
+            ("model-00008-of-00018.safetensors", "040570083e16fe2a022b4edd5089a9ddd6d08ee52450db250e738dcd1ea2a511", 0x6c5e301b),
+            ("model-00009-of-00018.safetensors", "1a49b8ec464f6d2c12894e2a924f23a68612c1fe604f94389cdb246c8b2739d8", 0x54ce3968),
+            ("model-00010-of-00018.safetensors", "4c95b04814bac89b632c55833647d1291f01bc2c1bf632cdcc0de0a813024e18", 0xf2c4d97f),
+            ("model-00011-of-00018.safetensors", "3a6b016c2d41bfac5016b6b69e377be2d30a4add8b0821a3da38b3fafab1d965", 0x516d74d8),
+            ("model-00012-of-00018.safetensors", "e6a0704e023d8f64d58acdbd40f296823e9ff3dba23643ee0e53c0ee567a908a", 0xdcea24d3),
+            ("model-00013-of-00018.safetensors", "6145947c3375bbb30c69130099a0aa26db20705b7a6470b167b3d5c0e3a4ac75", 0x31118f09),
+            ("model-00014-of-00018.safetensors", "4b4377655401966627852f1f80043f41afb8b73d7e0bae7dd9b2dbb8afd8e714", 0xb15217a2),
+            ("model-00015-of-00018.safetensors", "87b2e0ed63ff16b75955489df93da811c67e6d16c1a9b55dea05a15c45d705f2", 0x4c288a56),
+            ("model-00016-of-00018.safetensors", "13aa0aac4eb659abaeb37ae1a37eb7c08caa5d308f15dd8a97701e6f11b4f50b", 0x25507f12),
+            ("model-00017-of-00018.safetensors", "e3828bbad928ae65f0daee132dd1e338ff06a081634cd443db7d9f987235ff64", 0x72c5d7cd),
+            ("model-00018-of-00018.safetensors", "d9ef605e0aa501ea4f33553b6adca9229af83f780b6798f25b0e48a9000594aa", 0xedf88063),
+        ],
+    ),
     // RED-SNOW-5.3-FLASH 4.91bpw: the 36 shards of vcruz305's pack at revision f6b8963784254095a54944f2963b2925fcf4b199. SHA-256 column = the
     // Hugging Face LFS object ids of the published files, matched by sha256sum of the bytes of two node copies on 2026-11-08 before the
     // CRC-32 was taken from those bytes (all 43 locked files matched).
@@ -608,7 +710,97 @@ pub const VALIDATED_SHARDS: &[(&str, &[PinnedShard])] = &[
             ("model-00036-of-00036.safetensors", "4facffc0fc9ef862403f1cb9c3e9a20e3ab29a6a7335791eb04c611ef4b05e4c", 0xa9fc8b86),
         ],
     ),
+    // DeepSeek-V4.1-Flash-1214 SAGE REXL3 1.55bpw (rev 943a30c66b391db14b70bf01efdeffde23d45a90, 17 shards).
+    (
+        DSV41_1214_SAGE_155_FP,
+        &[
+            ("model-00001-of-00017.safetensors", "536fb014c448554ce5ce80736e0eb4418fd6cbad440c9ac081eafb90b0ec6eb5", 0x0e532370),
+            ("model-00002-of-00017.safetensors", "aef210f7a2b63a3cdc4946652c6767dfc27bcea83d945d8c83e416d4c5be4d51", 0xa4523737),
+            ("model-00003-of-00017.safetensors", "36fd9b023fa43b4d368026def6ee8612188c477cc784f31179759c2dcc2dc4ea", 0xb79747b4),
+            ("model-00004-of-00017.safetensors", "793ad9ac9bb8f687e861dc4704be8157235cfe7e5aa21a9103094991a6c1550f", 0xf6008240),
+            ("model-00005-of-00017.safetensors", "d9d47b61693656faf1cf37e3b4fde455deb98e1729ed001bd0d591fc26bd296c", 0x91e4a7ab),
+            ("model-00006-of-00017.safetensors", "4f533e90f10af6208889933b933d76bf70cd7cd6a4f8313a7b69d6e5c4c68de8", 0xca4551fe),
+            ("model-00007-of-00017.safetensors", "b488759f95d1871a4f3406e0f7cc4497735fee082cdbc07c4f1b18f593a72cca", 0x51891bc4),
+            ("model-00008-of-00017.safetensors", "836690eb5b87b50aa01a116d2fc296a42fb276b6373115b2cd4c0404c17df067", 0xa881eee9),
+            ("model-00009-of-00017.safetensors", "8a85947c3266bd315a76edb42625c0019c8a172fddc40ce1703fbe3d1c342769", 0x79b6b674),
+            ("model-00010-of-00017.safetensors", "13aa858ff13c0e02613e1374f5666d4b05fdc257ec9540f5f472f3bcc0b806f5", 0xab3af3c4),
+            ("model-00011-of-00017.safetensors", "ff326940be7144d29f01467c4db479b75f9d010f63f412944fec85459b15496b", 0x22ab1124),
+            ("model-00012-of-00017.safetensors", "a3156ae8dad443d3ada10dc737910564a52d2f0b0c35f40ba0911b3a704cf1e1", 0x2c0286ed),
+            ("model-00013-of-00017.safetensors", "cf921346880def0d6ae881d150543c8a75837dd9b1427279c2b00c13709a60fe", 0xe894ceb4),
+            ("model-00014-of-00017.safetensors", "853f646a24bda612b5f9b3c04311456b91367d5c9b9f0a04dd151cc10e67fb3e", 0xb85f2384),
+            ("model-00015-of-00017.safetensors", "be66f379809f55438aca71dc7115e8a2646ea18a74336dd0365a7ffc1d82af9a", 0x5ca0bac4),
+            ("model-00016-of-00017.safetensors", "d2f2b00b1913d0c508acee1c04051c648ce9dcf4e0328702fc5f0ed4d14dc7bf", 0x9eadac18),
+            ("model-00017-of-00017.safetensors", "56f2a0e34e77d02ced3a9a25569283b1836dd0480faeb5c26811d9fdb70e9ead", 0x1b844ca0),
+        ],
+    ),
+    // DeepSeek-V4.1-Flash-1214 DEFUSED SAGE REXL3 1.55bpw (rev b821e5adfb46fbc26477c213deae54d89f50c221, 17 shards).
+    (
+        DSV41_1214_SAGE_155_FP,
+        &[
+            ("model-00001-of-00017.safetensors", "536fb014c448554ce5ce80736e0eb4418fd6cbad440c9ac081eafb90b0ec6eb5", 0x0e532370),
+            ("model-00002-of-00017.safetensors", "aef210f7a2b63a3cdc4946652c6767dfc27bcea83d945d8c83e416d4c5be4d51", 0xa4523737),
+            ("model-00003-of-00017.safetensors", "36fd9b023fa43b4d368026def6ee8612188c477cc784f31179759c2dcc2dc4ea", 0xb79747b4),
+            ("model-00004-of-00017.safetensors", "793ad9ac9bb8f687e861dc4704be8157235cfe7e5aa21a9103094991a6c1550f", 0xf6008240),
+            ("model-00005-of-00017.safetensors", "8d5d5498eb8e07c95730c6d0bfffd71ee4d203ceb89c3a3913265120c868cd04", 0xeb6d0c6f),
+            ("model-00006-of-00017.safetensors", "8b2c481e8576d907a82aea8ea17c482c29fd0ad434b2fb1239d0abc6d68b8f3f", 0x7202354a),
+            ("model-00007-of-00017.safetensors", "4f3fe2641672e33855dc2907406f020a61fa76ee5a4b5293b8340728ec702008", 0xda2efe36),
+            ("model-00008-of-00017.safetensors", "0c780a009a86effe50efdfaf5c27676ee3fceeae7ec08166b8d05d4591532b28", 0x474bec68),
+            ("model-00009-of-00017.safetensors", "352806c6d18dd7fd0c341336dfa96725072b3b0115fcc3ca02632ab4806ab4ca", 0x69b786ea),
+            ("model-00010-of-00017.safetensors", "01fa71acc6df2aca014a4fa8dca73a8e7a445db7c1ec3b40d6569ecd4278324b", 0xa4d1cf00),
+            ("model-00011-of-00017.safetensors", "53ca622e9df723c95b6fad3157d8b0ba26210acb37284f8f12ef7b9d859ccda9", 0x086c7bf6),
+            ("model-00012-of-00017.safetensors", "255c297cf21a569257a0ef7324e5c43ab8cfd1ec85671764f18b1fe944e47371", 0xd2aaa3c4),
+            ("model-00013-of-00017.safetensors", "d723349f2fb0abb4b00d1d19da7df517533876f7eb589a8fb5860300a4ef6b83", 0x77cf26c8),
+            ("model-00014-of-00017.safetensors", "fcd9685fb9c3992e532fac6bff03473381705220d2335ff22e3abb66f573734a", 0x0ba338f0),
+            ("model-00015-of-00017.safetensors", "42f5b1418c283e439ec0bc053794d4fb5b5a7bd8afcead652035e7ef7c863211", 0x02c590a8),
+            ("model-00016-of-00017.safetensors", "d2f2b00b1913d0c508acee1c04051c648ce9dcf4e0328702fc5f0ed4d14dc7bf", 0x9eadac18),
+            ("model-00017-of-00017.safetensors", "56f2a0e34e77d02ced3a9a25569283b1836dd0480faeb5c26811d9fdb70e9ead", 0x1b844ca0),
+        ],
+    ),
+    // DeepSeek-V4.1-Flash-1214 SAGE REXL3 2.84bpw (rev a75f74da3903ce55c50e5c3a22592492a5dc86b2, 27 shards).
+    (
+        DSV41_1214_SAGE_284_FP,
+        &[
+            ("model-00001-of-00027.safetensors", "5980976af63acd3f8c24ff4a074cd0e4f53148eb281e2ade8925fa4e53d80747", 0xa23a8232),
+            ("model-00002-of-00027.safetensors", "4925b80b622d333e6c4244eb4720bd4b0e392f922419a9f5b25b27d30000fab2", 0x8122abb4),
+            ("model-00003-of-00027.safetensors", "af1e93950c59daceb7b957a8069049f7c6656c3f6dcc2afbc5fe08c5d28defc3", 0xb527957e),
+            ("model-00004-of-00027.safetensors", "14daae7f6b18003318754d772d7e8717d30961226296f8e03127f7290702b9d1", 0x9ebe27f0),
+            ("model-00005-of-00027.safetensors", "be9b7c840bf8a682fe9a34dbcb55e4dc27c1b0a3f7f028302a5341563492e195", 0x9b075393),
+            ("model-00006-of-00027.safetensors", "38c2f0928c3a1aa10f46d7f0bea89fb9e8412712e130b514fef44ec48abde0ba", 0xa4280d2a),
+            ("model-00007-of-00027.safetensors", "a84c4db8e9c83a6646dde776a8611e208ea7f37de5b5d6102381362d33c34831", 0x21b0af20),
+            ("model-00008-of-00027.safetensors", "6b4b7133bb6759aeaadba13b744e9f326fd8b8512ee152617426b7e9a2eac9f0", 0x2c5d48f0),
+            ("model-00009-of-00027.safetensors", "45f94a20feb5d2e1564f50f646ed0c140c56968d8948c12dc64fc694d37ba57a", 0x8a18fb8e),
+            ("model-00010-of-00027.safetensors", "9903ad4e43d8c881dae9502a4fb4161f78273ff0fc30e0be362455f509a40adf", 0xa0034b86),
+            ("model-00011-of-00027.safetensors", "13ef071af3617de62dc14b4f9ffc7d205baaa7a46721a5b73a122cd24ef3074f", 0x0c1b6837),
+            ("model-00012-of-00027.safetensors", "f11ea4319668b199daedcc560c65f59e3def872e642a4a146d469c0c045347d0", 0x1da488c5),
+            ("model-00013-of-00027.safetensors", "66c5b7060b09708a6f336b5a0e5881d44bd7bd4a0ccf5ac26d4300a3b0aee71b", 0x80c6dce3),
+            ("model-00014-of-00027.safetensors", "6dc4de985d6a129be84cfab9a6488b20f9eb9f912b92467c213ea375a5515ff0", 0x2f1bdd4f),
+            ("model-00015-of-00027.safetensors", "077da577a8c960a00e69b3f6a0362bbc6488b49eadcca1ce7fa4afbee4f310fa", 0x91a46793),
+            ("model-00016-of-00027.safetensors", "82dc221a706a9940d747c58e328491925510adb3614aba5345af9e53e350e301", 0xdab5c64f),
+            ("model-00017-of-00027.safetensors", "3e1bd7f877c52a4b725e41f3217dc8de98b161dbd47e8e8b4fd3189c8aad4fbe", 0xd61330b5),
+            ("model-00018-of-00027.safetensors", "dfde1113d957c37a879b150d777af8ec1fcb82e8894b4a7464ba793c11cd7f9e", 0x2dc08007),
+            ("model-00019-of-00027.safetensors", "aab645427d2255e6dc7bd99de9deabf80afd345ff1fe93e8f6dba5bcc91bbfba", 0xfa3634a6),
+            ("model-00020-of-00027.safetensors", "56c0a1b1f5b8c9e18be9617b1edb6096003add58f7c2e9cb515ae02d3b6d6aa8", 0x38f8278a),
+            ("model-00021-of-00027.safetensors", "d7337b4c08043e68ac4252662c23ae9f6d8411662d80147aa591bfb564966a2a", 0xca09e001),
+            ("model-00022-of-00027.safetensors", "d0ce7f7583228a268cbf0dc2f93b395fb454c5a45e9ce37c55153d50b918a3f7", 0xf91987b4),
+            ("model-00023-of-00027.safetensors", "b75554e0d3354fec57678287fa63fad24ef265a271a7a071b8fbecd5bf03b3af", 0x8d7f43bf),
+            ("model-00024-of-00027.safetensors", "ec3229eab78df8287a973cac0d7a620306abac80931d51be1d97756d1667e078", 0xa8998fb7),
+            ("model-00025-of-00027.safetensors", "1f6b59428800f303ac793b9d865d6ec95525afde6cb8a90d16f3b1fae90aca4a", 0x8d5c4122),
+            ("model-00026-of-00027.safetensors", "d2f2b00b1913d0c508acee1c04051c648ce9dcf4e0328702fc5f0ed4d14dc7bf", 0x9eadac18),
+            ("model-00027-of-00027.safetensors", "56f2a0e34e77d02ced3a9a25569283b1836dd0480faeb5c26811d9fdb70e9ead", 0x1b844ca0),
+        ],
+    ),
 ];
+
+/// Every pinned shard table registered for this fingerprint (multiple packs can share a canonical form fingerprint).
+pub fn pinned_shard_sets(fingerprint: &str) -> Vec<&'static [PinnedShard]> {
+    VALIDATED_SHARDS
+        .iter()
+        .chain(VALIDATED_GLM53_DRAFT_SHARDS)
+        .chain(VALIDATED_FLASH_NEXT_DRAFT_SHARDS)
+        .filter(|(f, _)| *f == fingerprint)
+        .map(|(_, s)| *s)
+        .collect()
+}
 
 /// The pinned shards of the pack with this fingerprint (empty for a pack that is not validated).
 pub fn pinned_shards(fingerprint: &str) -> &'static [PinnedShard] {
@@ -687,10 +879,10 @@ pub fn fingerprint(ck: &Checkpoint) -> String {
 
 /// The validated pair a target and draft fingerprint belong to. A target served without a draft matches on the target.
 pub fn validated(target: &str, draft: Option<&str>) -> Option<&'static str> {
-    let mut pairs = VALIDATED.iter().chain(VALIDATED_MINICPMV4_7);
+    let mut pairs = VALIDATED.iter().chain(VALIDATED_MINICPMV4_7).chain(VALIDATED_LFM3);
     match draft {
         Some(x) => pairs.chain(VALIDATED_GLM53_DRAFT).chain(VALIDATED_FLASH_NEXT_DRAFT).find(|(_, t, d)| *t == target && *d == x),
-        // a pair's target booted without its draft (the Qwen and MiniCPM pairs; the GLM target is a text entry of its own, so its pair
+        // a pair's target booted without its draft (the Qwen, MiniCPM and LFM3 pairs; the GLM target is a text entry of its own, so its pair
         // with the DFlash2 draft never names a GLM boot without `--draft`)
         None => pairs.find(|(_, t, _)| *t == target),
     }
@@ -936,7 +1128,7 @@ mod tests {
         }
         // every pin block belongs to a listed pack: an orphan block is a stale paste
         for (fp, _) in VALIDATED_SHARDS {
-            let listed = VALIDATED.iter().chain(VALIDATED_MINICPMV4_7).any(|(_, t, d)| t == fp || d == fp)
+            let listed = VALIDATED.iter().chain(VALIDATED_MINICPMV4_7).chain(VALIDATED_LFM3).any(|(_, t, d)| t == fp || d == fp)
                 || VALIDATED_TEXT.iter().any(|(_, t)| t == fp);
             assert!(listed, "{fp} is pinned but no entry lists it");
         }
@@ -1161,6 +1353,99 @@ mod tests {
         );
         assert_eq!(VALIDATED_TEXT.iter().filter(|(_, fp)| *fp == QWEN4_35B_A3B_FP).count(), 1);
         assert!(VALIDATED.iter().all(|(_, target, draft)| *target != QWEN4_35B_A3B_FP && *draft != QWEN4_35B_A3B_FP));
+    }
+
+    #[test]
+    fn the_lfm3_targets_with_their_dflash2_drafts_are_named_pairs_with_pinned_shards() {
+        assert_eq!(VALIDATED_LFM3.len(), 2);
+        for (name, t, d) in VALIDATED_LFM3 {
+            assert!(is_fingerprint(t) && is_fingerprint(d) && t != d, "{name}");
+            assert_eq!(validated_pack(t, Some(d)), Some(*name));
+            assert_eq!(validation_line(t, Some(d)), format!("validated {name}"));
+            // the target alone is the same pack; a draft alone is not a target
+            assert_eq!(validated_pack(t, None), Some(*name));
+            assert_eq!(validated_pack(d, None), None);
+            for fp in [t, d] {
+                assert_eq!(pinned_shards(fp).len(), 1, "{name}: {fp}");
+                assert_eq!(pinned_shards(fp)[0].0, "model.safetensors");
+                assert_eq!(pinned_shard_sets(fp).len(), 1, "{name}: {fp} is pinned once");
+            }
+        }
+        // the text draft beside the VL target (and the reverse) is no listed pair
+        assert_eq!(validated_pack(LFM3_VL_2B_8_00_FP, Some(LFM3_1_7B_DFLASH2_4_FP)), None);
+        assert_eq!(validated_pack(LFM3_1_7B_8_00_FP, Some(LFM3_VL_2B_DFLASH2_6_FP)), None);
+        assert_eq!(
+            pinned_shards(LFM3_1_7B_8_00_FP)[0],
+            ("model.safetensors", "fa5e30006815d7ed34fc0294d229a3c9a64bfa60faeb8aff0b482a2825595b6e", 0x8560becc)
+        );
+        assert_eq!(
+            pinned_shards(LFM3_VL_2B_8_00_FP)[0],
+            ("model.safetensors", "7b829087ac4c92e088e5b9e923cb3421757867f787ec0502abcac4db1bd8f4e9", 0xaad405fa)
+        );
+        // no other family's list names one of these packs
+        for (_, t, d) in
+            VALIDATED.iter().chain(VALIDATED_MINICPMV4_7).chain(VALIDATED_GLM53_DRAFT).chain(VALIDATED_FLASH_NEXT_DRAFT)
+        {
+            assert!(VALIDATED_LFM3.iter().all(|(_, lt, ld)| ![lt, ld].contains(&t) && ![lt, ld].contains(&d)));
+        }
+    }
+
+    #[test]
+    fn the_nemochonk_nano_5_06_pack_is_validated_and_all_eight_shards_are_pinned() {
+        assert!(is_fingerprint(NEMOCHONK_NANO_5_06_FP));
+        assert_eq!(validated_text(NEMOCHONK_NANO_5_06_FP), Some(NEMOCHONK_NANO_5_06));
+        assert_eq!(validated_pack(NEMOCHONK_NANO_5_06_FP, None), Some(NEMOCHONK_NANO_5_06));
+        assert_eq!(validation_line(NEMOCHONK_NANO_5_06_FP, None), format!("validated {NEMOCHONK_NANO_5_06}"));
+        // served with its own MTP head: no draft makes a pair with it
+        assert_eq!(validated_pack(NEMOCHONK_NANO_5_06_FP, Some("sha256:draft")), None);
+
+        let pins = pinned_shards(NEMOCHONK_NANO_5_06_FP);
+        assert_eq!(pins.len(), 8);
+        for (index, (name, sha, _)) in pins.iter().enumerate() {
+            assert_eq!(*name, format!("model-{:05}-of-00008.safetensors", index + 1));
+            assert_eq!(sha.len(), 64);
+            assert!(sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        }
+        assert_eq!(
+            pins[0],
+            ("model-00001-of-00008.safetensors", "8026e797822563a272c8118feb6b2660b18152ef8680d2df611c88c26743e882", 0xd26258f4)
+        );
+        assert_eq!(
+            pins[7],
+            ("model-00008-of-00008.safetensors", "23fb6b669e7997e0c89243acb628342daa2ae4e1372b60e870f9d3505d320b5b", 0x42770c5a)
+        );
+        assert_eq!(VALIDATED_TEXT.iter().filter(|(_, fp)| *fp == NEMOCHONK_NANO_5_06_FP).count(), 1);
+        assert!(VALIDATED.iter().all(|(_, target, draft)| *target != NEMOCHONK_NANO_5_06_FP && *draft != NEMOCHONK_NANO_5_06_FP));
+    }
+
+    #[test]
+    fn the_nemochonk_flash_2_72_pack_is_validated_and_all_eighteen_shards_are_pinned() {
+        assert!(is_fingerprint(NEMOCHONK_FLASH_2_72_FP));
+        assert_eq!(validated_text(NEMOCHONK_FLASH_2_72_FP), Some(NEMOCHONK_FLASH_2_72));
+        assert_eq!(validated_pack(NEMOCHONK_FLASH_2_72_FP, None), Some(NEMOCHONK_FLASH_2_72));
+        assert_eq!(validation_line(NEMOCHONK_FLASH_2_72_FP, None), format!("validated {NEMOCHONK_FLASH_2_72}"));
+        // served with its own MTP head: no draft makes a pair with it
+        assert_eq!(validated_pack(NEMOCHONK_FLASH_2_72_FP, Some("sha256:draft")), None);
+
+        let pins = pinned_shards(NEMOCHONK_FLASH_2_72_FP);
+        assert_eq!(pins.len(), 18);
+        for (index, (name, sha, _)) in pins.iter().enumerate() {
+            assert_eq!(*name, format!("model-{:05}-of-00018.safetensors", index + 1));
+            assert_eq!(sha.len(), 64);
+            assert!(sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        }
+        assert_eq!(
+            pins[0],
+            ("model-00001-of-00018.safetensors", "447de56f69145100b6833157d59e60ec5c9d459979080fa51ca9c5796be0be29", 0x63479c4a)
+        );
+        assert_eq!(
+            pins[17],
+            ("model-00018-of-00018.safetensors", "d9ef605e0aa501ea4f33553b6adca9229af83f780b6798f25b0e48a9000594aa", 0xedf88063)
+        );
+        assert_eq!(VALIDATED_TEXT.iter().filter(|(_, fp)| *fp == NEMOCHONK_FLASH_2_72_FP).count(), 1);
+        assert!(VALIDATED
+            .iter()
+            .all(|(_, target, draft)| *target != NEMOCHONK_FLASH_2_72_FP && *draft != NEMOCHONK_FLASH_2_72_FP));
     }
 
     #[test]

@@ -21,8 +21,8 @@ use crate::loadstats::{self, Component};
 use crate::memory::VisionOptions;
 use crate::pack::PackError;
 use crate::plan::{
-    choose_slots, largest_viable_slots, plan_memory_cached_windowed, plan_memory_pool_cached, CacheRequest, MemoryPlan,
-    PlanError, SlotChoice, MIN_TOKENS_PER_SLOT,
+    choose_slots, largest_viable_slots, plan_memory_cached_windowed, plan_memory_pool_cached_reserved, CacheRequest, MemoryPlan,
+    PlanError, SlotChoice, MIN_TOKENS_PER_SLOT, POOL_UNPROVEN_SPARE_BYTES,
 };
 use crate::serve::{allocation_error, gib, interactive_prefix_config_from_env, mem_available, memory_options, ServeOptions};
 use gb_engine::{boot, Drafter, Engine, EngineConfig, NoDrafts};
@@ -119,6 +119,47 @@ fn refusal_text(
     }
 }
 
+/// The plan of `--prefix-cache pool`, of one node and of each rank of a group: the cache's entries keep the pool's idle pages, so it plans
+/// snapshot slots and no pages of its own. One slot only: the one-slot CUDA graph budget (`GraphBudget::for_boot`) prices this mode's graph
+/// caches, and no other count has one.
+///
+/// With `buy`, the window rule's few snapshots (8) come from whatever spare there is. More of them, up to what the pool can keep
+/// (`WindowRule::pool_wanted_slots`), come only from what stays free past [`POOL_UNPROVEN_SPARE_BYTES`]: a GLM boot allocates past its plan,
+/// and a tight rank (RED-SNOW at 524,288 tokens: under 4 GiB spare) needs that room. The KV pool is the same either way.
+#[allow(clippy::too_many_arguments)]
+pub fn pool_plan(
+    profile: &MemoryProfile,
+    free: u64,
+    floor: u64,
+    slots: usize,
+    kv_tokens_cap: u64,
+    vision_reserve: u64,
+    snapshot_bytes: u64,
+    window_tokens: u64,
+    buy: bool,
+) -> Result<MemoryPlan, PlanError> {
+    if slots != 1 {
+        return Err(PlanError::PoolCacheNeedsOneSlot { slots });
+    }
+    let past = |reserve| {
+        plan_memory_pool_cached_reserved(
+            profile,
+            free,
+            floor,
+            slots,
+            kv_tokens_cap,
+            vision_reserve,
+            snapshot_bytes,
+            0,
+            window_tokens,
+            buy,
+            reserve,
+        )
+    };
+    let (few, many) = (past(0)?, past(POOL_UNPROVEN_SPARE_BYTES)?);
+    Ok(if many.cache.snapshot_slots > few.cache.snapshot_slots { many } else { few })
+}
+
 /// The engine's plan for `slots` slots. The features of the images in flight (`vision`: the tower is loaded) are the one vision cost that is not allocated
 /// up front: they are held back from the pool, and they grow with the slots (every slot may hold a request of several images), so each candidate
 /// slot count has its own reserve.
@@ -139,26 +180,10 @@ fn plan_for_slots(
         Some(v) => profile.vision_reserve_bytes(0, v.concurrent_images(slots))?,
         None => 0,
     };
-    // `--prefix-cache pool`: the cache's entries keep the pool's idle pages, so it plans snapshot slots and no pages of its own. One slot
-    // only: the one-slot CUDA graph budget (`GraphBudget::for_boot`) prices this mode's graph caches, and no other count has one.
     if pool {
-        if slots != 1 {
-            return Err(PlanError::PoolCacheNeedsOneSlot { slots });
-        }
         // `REXL3_GLM_PLAN_PRICE_UNMODELLED=1`: the minimum snapshot slots, none bought from the spare
         let buy = !memory::price_unmodelled().map_err(|e| PlanError::Memory(gb_sched::MemoryError::Inconsistent(e)))?;
-        return plan_memory_pool_cached(
-            profile,
-            free,
-            floor,
-            slots,
-            kv_tokens_cap,
-            features,
-            snapshot_bytes,
-            0,
-            window_tokens,
-            buy,
-        );
+        return pool_plan(profile, free, floor, slots, kv_tokens_cap, features, snapshot_bytes, window_tokens, buy);
     }
     // the cache is sized from the window, for `auto` and an explicit `--prefix-cache-mib` alike: the pages of one full window before anything else
     // (`docs/PREFIX_CACHE_SIZING.md` section 5)

@@ -20,6 +20,7 @@ pub mod listen;
 pub mod observability;
 pub mod prefix_metrics;
 pub mod preparation;
+pub mod pyjson;
 pub mod reasoning;
 pub mod reasoning_caps;
 pub mod reasoning_controls;

@@ -206,6 +206,7 @@ def check_pr_rules(repo, pr, title, head_ref, token, files=None):
     source_files = {
         '.rexl3_commit', 'Cargo.lock', 'Cargo.toml', 'SOURCE_BUILD.md',
         'SOURCE_IDENTITY.json', 'rustfmt.toml', 'tools/switch_registry.json',
+        'NOTICE', 'THIRD_PARTY_NOTICES.md',
     }
     for item in files:
         path = item['filename']

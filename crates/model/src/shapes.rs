@@ -176,6 +176,10 @@ impl DraftConfig {
             head_cols: 0,
             head_valid: 0,
             select_softcap: 0.0,
+            block_size: crate::draft::BLOCK,
+            rope_neox: true,
+            sliding_window: Some(gb_cuda::dflash2::DraftCtxLayout::WINDOW),
+            arch: "DFlash2DraftModel",
         };
         for known in crate::draft::DraftGeom::KNOWN {
             let mut candidate = geom;

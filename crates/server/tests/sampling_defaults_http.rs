@@ -58,7 +58,9 @@ fn server(full_rows: bool, defaults: Option<ModeDefaults>) -> Server {
 
 /// A sampled chat request (keyed: the same request is the same reply) with `extra` merged in; no sampling field unless `extra` has one.
 fn body(thinking: bool, extra: Value) -> Value {
-    let mut b = json!({"model": "mock", "max_tokens": 64, "seed": 11, "return_token_ids": true,
+    // shorter than the 64 messages a reply may have waiting: the mock takes no time per token, so on a busy machine a longer reply can
+    // fill that queue before it is read and end as a 503
+    let mut b = json!({"model": "mock", "max_tokens": 48, "seed": 11, "return_token_ids": true,
         "messages": [{"role": "user", "content": "say it again and again"}],
         "chat_template_kwargs": {"enable_thinking": thinking}});
     for (k, v) in extra.as_object().unwrap() {
@@ -165,7 +167,7 @@ fn a_packs_generation_config_sets_min_p_and_a_served_top_k() {
         let silent = ids(&s, body(thinking, json!({})));
         let spelled = ids(&s, body(thinking, json!({"temperature": 1.0, "top_p": 1.0, "top_k": 0, "min_p": 0.005})));
         assert_eq!(silent, spelled, "thinking {thinking}: the pack's values are the defaults");
-        assert_eq!(silent.len(), 64);
+        assert_eq!(silent.len(), 48);
     }
 }
 

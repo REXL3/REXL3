@@ -10,9 +10,7 @@ use gb_model::families::deepseek_v41::config::SUPPORTED_COMPRESS_RATIOS;
 use gb_model::families::deepseek_v41::device::{fast_moe_enabled, slot_trellis_bytes, Exl3Slot};
 use gb_model::families::deepseek_v41::inventory::{MtpExpertFormat, PackInventory, Row};
 use gb_model::families::deepseek_v41::memory::{memory_profile, DeepseekV41MemorySource};
-use gb_model::families::deepseek_v41::plan::{
-    attn_planes_bytes, estimated_snapshot_bytes, kv_bytes_per_token, snapshot_bytes, SNAPSHOT_REF_TOKENS,
-};
+use gb_model::families::deepseek_v41::plan::{attn_planes_bytes, kv_bytes_per_token, snapshot_bytes};
 use gb_model::families::deepseek_v41::DeepseekV41Config;
 use gb_model::family::MemorySource;
 use gb_model::memory::MemoryOptions;
@@ -146,15 +144,13 @@ fn a_q4_cache_is_two_point_four_times_under_fp16_at_262k_and_1m_in_both_models()
     }
 }
 
-/// **A q4 prefix-cache snapshot is reserved at the q4 row's bytes.** The per-slot reservation the boot hands the cache budget is
-/// `snapshot_bytes` at the reference prefix, not a flat 8 MiB: 4.4 MiB at q4 against 12.5 MiB at fp16, from the source layers'
-/// entries and keys alone.
+/// **A q4 prefix-cache snapshot is priced at the q4 row's bytes**: 4.4 MiB at q4 against 12.5 MiB at fp16 for 4,096 tokens, from the
+/// source layers' entries and keys alone.
 #[test]
 fn a_q4_prefix_snapshot_is_priced_at_the_q4_row() {
     let c = cfg();
-    let q4 = estimated_snapshot_bytes(&c, KvQuant::Q4);
-    let f16 = estimated_snapshot_bytes(&c, KvQuant::F16);
-    assert_eq!(SNAPSHOT_REF_TOKENS, 4_096);
+    let q4 = snapshot_bytes(&c, 4_096, KvQuant::Q4);
+    let f16 = snapshot_bytes(&c, 4_096, KvQuant::F16);
     // 4 source layers (2, 8, 14 at ratio 2, 20 at ratio 1): 2048 entries x 3 + 4096 x 1, at 368 + 80 B / 1,024 + 256 B
     assert_eq!(q4, (2_048 * 3 + 4_096) * (368 + 80));
     assert_eq!(f16, (2_048 * 3 + 4_096) * (1_024 + 256));

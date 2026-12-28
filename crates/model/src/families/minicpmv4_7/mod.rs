@@ -161,6 +161,9 @@ impl ModelFamily for MiniCpmFamily {
         true
     }
 
+    fn kv_tokens_adjustable(&self) -> bool {
+        true
+    }
     /// Snapshot and restore of text prompts are proven cached == uncached on the real pack (`tests/minicpmv4_7_prefix.rs`, section 14
     /// of the plan), and of image and video prompts too (E5b, `crates/server/tests/minicpmv4_7_mm.rs`, section 12): the serve starter
     /// keeps the operator's `--prefix-cache` request, and `build` plans the cache's bytes with the pool.

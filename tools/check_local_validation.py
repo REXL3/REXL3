@@ -4,9 +4,10 @@
 Attaches a commit status named `local-validation` to the PR head SHA. A model PR passes only when an
 APPROVED review by a maintainer other than the PR author carries a LOCAL-VALIDATION v1 block for the
 current head. The result re-evaluates when the head changes (pull_request_target synchronize) and when
-a review is submitted or dismissed (pull_request_review). Non-model PRs and model/*-approval PRs get
-a no-op success status. Code and policy come from the protected base revision only; the PR's data is
-read through the GitHub REST API and never executed.
+a review is submitted or dismissed (pull_request_review). Every release/* and model/* PR, and any change to the
+approval registry (runtimes/templates/), also needs the other maintainer's approval of the current head, whatever
+the branch ruleset asks for. Other PRs get a no-op success status. Code and policy come from the protected base
+revision only; the PR's data is read through the GitHub REST API and never executed.
 """
 import argparse
 import json
@@ -91,6 +92,27 @@ def maintainers(path):
     return owners
 
 
+def approved(reviews, author, owners, head_sha):
+    """The latest review of a maintainer other than the author approves this exact head. A comment does not replace it."""
+    latest = {}  # reviews come oldest first
+    for review in reviews:
+        if review.get('state') in ('APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'):
+            latest[(review.get('user') or {}).get('login')] = review
+    return any(review['state'] == 'APPROVED' and review.get('commit_id') == head_sha
+               for login, review in latest.items() if login in owners and login != author)
+
+
+def all_reviews(repo, pr, token):
+    reviews = []
+    page = 1
+    while True:
+        batch = api_json(f'/repos/{repo}/pulls/{pr}/reviews?per_page=100&page={page}', token)
+        reviews.extend(batch)
+        if len(batch) < 100:
+            return reviews
+        page += 1
+
+
 def check_local_validation(repo, pr, head_sha, token, owners, pr_files=None, pr_doc=None):
     if pr_files is None:
         pr_files = changed_files(repo, pr, token)
@@ -101,22 +123,20 @@ def check_local_validation(repo, pr, head_sha, token, owners, pr_files=None, pr_
     author = pr_doc.get('user', {}).get('login')
     folders = model_folders(pr_files)
     branch = pr_doc.get('head', {}).get('ref', '')
+    two_person = (branch.startswith(('release/', 'model/'))
+                  or any(item['filename'].startswith('runtimes/templates/') for item in pr_files))
+    reviews = all_reviews(repo, pr, token) if two_person or folders else []
+    if two_person and not approved(reviews, author, owners, head_sha):
+        return ('failure', "needs the other maintainer's approval of the current head")
     if not folders:
-        return ('success', 'not a model PR (no model folders)')
+        return ('success', 'approved by the other maintainer; no model folders' if two_person
+                else 'not a model PR (no model folders)')
     if len(folders) > 1 and not branch.startswith('release/v'):
         return ('success', 'not a single-model or release PR')
     if branch.startswith('model/') and branch.endswith('-approval'):
         return ('success', 'model approval registration PR')
     expected = {f'{family}/{model}' for family, model in folders}
-    # Reviews: only APPROVED reviews by a maintainer other than the author.
-    reviews = []
-    page = 1
-    while True:
-        batch = api_json(f'/repos/{repo}/pulls/{pr}/reviews?per_page=100&page={page}', token)
-        reviews.extend(batch)
-        if len(batch) < 100:
-            break
-        page += 1
+    # Only APPROVED reviews by a maintainer other than the author.
     covered = set()
     for review in reviews:
         if review.get('state') != 'APPROVED' or review.get('commit_id') != head_sha:
@@ -173,6 +193,10 @@ def main(argv=None):
     try:
         owners = maintainers(__import__('pathlib').Path(codeowners))
         state, description = check_local_validation(repo, pr, head_sha, token, owners)
+        if os.environ.get('REXL3_READ_ONLY') == 'true':
+            # A review on a fork's pull request: the token cannot set the status, so the job's own result is the answer.
+            print(f'{state.upper()} {description} (status not written: read-only token)')
+            return 0 if state == 'success' else 1
         set_status(repo, head_sha, token, state, description)
         print(f'{state.upper()} {description}')
     except (ValueError, KeyError, TypeError, OSError) as error:

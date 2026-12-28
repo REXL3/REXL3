@@ -1143,7 +1143,7 @@ fn moe_experts_resident_tp_and_interleave_o_halves_are_bit_identical_to_single_r
             &mut moe_1,
             &desc_r1,
             2..4,
-            |y1, _yp1, bytes, s| {
+            |y1, _yp1, _off, bytes, s| {
                 s.sync()?;
                 y1.download_range(0, &mut r1_y_bytes[..bytes])
             },
@@ -1163,7 +1163,7 @@ fn moe_experts_resident_tp_and_interleave_o_halves_are_bit_identical_to_single_r
             &mut moe_0,
             &desc_r0,
             0..2,
-            |y0, yp0, bytes, s| {
+            |y0, yp0, _off, bytes, s| {
                 s.sync()?;
                 y0.download_range(0, &mut r0_y_bytes[..bytes])?;
                 unsafe { s.memcpy_h2d_async(yp0.ptr(), r1_y_bytes.as_ptr(), bytes) }
@@ -1186,7 +1186,7 @@ fn moe_experts_resident_tp_and_interleave_o_halves_are_bit_identical_to_single_r
             &mut moe_1,
             &desc_r1,
             2..4,
-            |_y1, yp1, bytes, s| unsafe { s.memcpy_h2d_async(yp1.ptr(), r0_y_bytes.as_ptr(), bytes) },
+            |_y1, yp1, _off, bytes, s| unsafe { s.memcpy_h2d_async(yp1.ptr(), r0_y_bytes.as_ptr(), bytes) },
             &mut y_peer_1,
             rows,
             false,

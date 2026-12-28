@@ -114,6 +114,61 @@ class OverlayTests(unittest.TestCase):
     def test_no_absent_list_writes_nothing(self):
         self.assertEqual(ov.stand_ins(self.base, self.cand), [])
 
+    def write(self, root, rel, text):
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+    def run_cli(self, author):
+        """Runs the command as the workflow does; returns the test names it says to skip."""
+        out = Path(self.tmp.name) / 'skips.txt'
+        self.assertEqual(ov.main(['--base', str(self.base), '--candidate', str(self.cand), '--author', author,
+                                  '--skips-out', str(out)]), 0)
+        return out.read_text().split()
+
+    def update(self):
+        """A pull request that changes a test with its code, removes one, and brings its own lists."""
+        self.write(self.base, ov.CODEOWNERS, '# @not-an-owner\n* @Maintainer-A @maintainer-b\n')
+        self.write(self.base, ov.SKIP_LIST, '# slow\nold_slow_test\n')
+        self.write(self.base, ov.ABSENT_LIST, 'testdata/old.bin\n')
+        self.write(self.cand, ov.CODEOWNERS, '* @outsider\n')
+        self.write(self.cand, ov.SKIP_LIST, 'new_slow_test\n')
+        self.write(self.cand, ov.ABSENT_LIST, 'testdata/new.bin\n')
+        self.write(self.cand, 'crates/a/tests/a.rs', '#[test] fn a() { new_name(); }\n')
+        (self.cand / 'tools/test_x.py').unlink()
+
+    def test_a_maintainers_pull_request_keeps_its_own_tests_and_lists(self):
+        self.update()
+        self.assertEqual(ov.differing(self.base, self.cand), [('crates/a/tests/a.rs', 'changed'),
+                                                              ('tools/test_x.py', 'removed')])
+        for author in ('maintainer-a', 'Maintainer-B'):
+            self.assertEqual(self.run_cli(author), ['new_slow_test'])
+        self.assertIn('new_name', (self.cand / 'crates/a/tests/a.rs').read_text())
+        self.assertFalse((self.cand / 'tools/test_x.py').exists())
+        self.assertTrue((self.cand / 'testdata/new.bin').is_file())
+        self.assertFalse((self.cand / 'testdata/old.bin').exists())
+
+    def test_anyone_else_gets_the_tests_and_lists_of_the_base(self):
+        # `outsider` is an owner only in the pull request's own CODEOWNERS, `not-an-owner` only in a comment.
+        for author in ('outsider', 'not-an-owner', 'maintainer', ''):
+            self.update()
+            self.assertEqual(self.run_cli(author), ['old_slow_test'], author)
+            self.assertNotIn('new_name', (self.cand / 'crates/a/tests/a.rs').read_text(), author)
+            self.assertTrue((self.cand / 'tools/test_x.py').is_file(), author)
+            self.assertTrue((self.cand / 'testdata/old.bin').is_file(), author)
+            self.assertFalse((self.cand / 'testdata/new.bin').exists(), author)
+
+    def test_without_codeowners_nobody_is_a_maintainer(self):
+        self.write(self.cand, 'crates/a/tests/a.rs', '#[test] fn a() {}\n')
+        self.assertEqual(self.run_cli('maintainer-a'), [])
+        self.assertIn('assert!(true)', (self.cand / 'crates/a/tests/a.rs').read_text())
+
+    def test_a_skip_line_that_is_no_test_name_is_refused(self):
+        for bad in ('--ignored', 'a b', 'x;y', '$(id)'):
+            self.write(self.base, ov.SKIP_LIST, bad + '\n')
+            with self.assertRaises(ov.Refused, msg=bad):
+                ov.skip_names(self.base)
+
     def test_cli_refuses_missing_folders(self):
         self.assertEqual(ov.main(['--base', str(self.base / 'nope'), '--candidate', str(self.cand)]), 2)
 

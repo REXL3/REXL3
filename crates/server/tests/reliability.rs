@@ -106,21 +106,24 @@ fn nonstream_deadline_is_a_structured_504() {
 fn readiness_uses_a_legitimate_prefill_budget_but_detects_a_decode_wedge() {
     let s = start(Opts {
         heartbeat_stale: Duration::from_millis(30),
-        prefill_budget: Duration::from_secs(2),
-        mock: MockOptions { prefill_ms: 200, step_ms: 200, ..Default::default() },
+        prefill_budget: Duration::from_secs(20),
+        mock: MockOptions { prefill_ms: 1500, step_ms: 200, ..Default::default() },
         ..Default::default()
     });
     let c = Conn::post(s.port, "/v1/completions", &completion_body(&[1, 2, 3], 100, true));
-    s.wait(Duration::from_secs(1), "admitted", |s| s.metric(|m| &m.requests) == 1);
+    s.wait(Duration::from_secs(10), "admitted", |s| s.metric(|m| &m.requests) == 1);
     std::thread::sleep(Duration::from_millis(70));
     assert_eq!(http(s.port, "GET", "/health/ready", None).0, 200, "legitimate prefill is not a wedge");
-    std::thread::sleep(Duration::from_millis(210));
-    let r = http(s.port, "GET", "/health/ready", None);
-    assert_eq!(r.0, 503);
-    assert!(r.1.contains("wedged"));
+    // every decode step takes 200 ms with 30 ms allowed: asked again and again, one answer falls into the late part of a step. One look
+    // after a fixed sleep could fall just after a step ended.
+    s.wait(Duration::from_secs(10), "the decode to start", |s| s.metric(|m| &m.active) == 1 && s.metric(|m| &m.prefilling) == 0);
+    s.wait(Duration::from_secs(10), "a late decode step to read as wedged", |s| {
+        let r = http(s.port, "GET", "/health/ready", None);
+        r.0 == 503 && r.1.contains("wedged")
+    });
     assert_eq!(http(s.port, "GET", "/health/live", None).0, 200);
     drop(c);
-    s.wait(Duration::from_secs(2), "dropped wedge reply cleanup", |s| s.in_flight() == 0);
+    s.wait(Duration::from_secs(10), "dropped wedge reply cleanup", |s| s.in_flight() == 0);
 }
 
 #[test]
@@ -211,7 +214,8 @@ fn preparation_clock_is_not_reset_and_the_blocking_worker_owns_its_lifetime() {
             self.inner.tool_syntax()
         }
     }
-    let s = start(Opts { request_timeout: Duration::from_millis(200), ..Default::default() });
+    // the request must reach the render worker before its own time limit ends, also on a busy machine; the waits only bound a failure
+    let s = start(Opts { request_timeout: Duration::from_secs(1), ..Default::default() });
     let entered = Arc::new(AtomicBool::new(false));
     let finished = Arc::new(AtomicBool::new(false));
     let (release, resume) = std::sync::mpsc::channel();
@@ -244,12 +248,12 @@ fn preparation_clock_is_not_reset_and_the_blocking_worker_owns_its_lifetime() {
         axum::serve(listener, gb_server::http::router(state)).await.unwrap();
     });
     let c = Conn::post(port, "/v1/chat/completions", &chat_body(json!({"max_tokens":100})));
-    s.wait(Duration::from_secs(1), "barrier-controlled render worker", |_| entered.load(Ordering::Acquire));
-    let r = c.finish(Duration::from_secs(2));
+    s.wait(Duration::from_secs(10), "barrier-controlled render worker", |_| entered.load(Ordering::Acquire));
+    let r = c.finish(Duration::from_secs(10));
     // Release first even when the assertion fails: never strand a blocking fixture worker.
     let retained = !finished.load(Ordering::Acquire);
     release.send(()).unwrap();
-    s.wait(Duration::from_secs(1), "preparation worker quiesced", |_| finished.load(Ordering::Acquire));
+    s.wait(Duration::from_secs(10), "preparation worker quiesced", |_| finished.load(Ordering::Acquire));
     assert_eq!(r.status, 504, "{}", r.body);
     assert_eq!(r.json()["error"]["type"], "request_timeout");
     assert!(retained, "dropping the HTTP await did not pretend the worker had stopped");

@@ -124,6 +124,13 @@ pub trait ChatFormat: Send + Sync {
         rendered.starts_in_reasoning
     }
 
+    /// The load-time probe itself: render `messages` and say whether the prompt asks the model to reason. The default reads the
+    /// rendered text ([`ChatFormat::prompt_asks_reasoning`]). A format whose prompt is built from pieces, where text that spells a
+    /// control token is not one, answers from the pieces.
+    fn probe_asks_reasoning(&self, messages: &Value, kwargs: &Map<String, Value>) -> Result<bool, TemplateError> {
+        self.render(messages, kwargs).map(|r| self.prompt_asks_reasoning(&r))
+    }
+
     /// The reader of this family's reply, for a family whose reply structure (reasoning blocks, answer blocks, tool calls) is carried by
     /// special tokens, which `skip_special_tokens` removes before any text splitter could see them. When it returns one, the server feeds
     /// a chat reply's generated token ids to it instead of decoding them and splitting the text at the reasoning markers; its `content`
@@ -132,6 +139,11 @@ pub trait ChatFormat: Send + Sync {
     fn reply_reader(&self, _tok: &Tok, _start: ReplyStart) -> Option<Box<dyn ReplyReader>> {
         None
     }
+
+    /// Request fields beyond the messages, the tools and the reasoning controls that this family's prompt depends on, copied from the
+    /// request body into the kwargs its renderer reads. The default copies nothing. (A family whose reference writes the response
+    /// format's schema into the prompt takes `response_format` here.)
+    fn request_kwargs(&self, _body: &Value, _kwargs: &mut Map<String, Value>) {}
 
     /// How the family writes tool calls in its reply.
     fn tool_syntax(&self) -> ToolSyntax;

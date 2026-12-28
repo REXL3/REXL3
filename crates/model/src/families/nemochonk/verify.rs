@@ -18,16 +18,18 @@
 //! A window is one call of at most [`Forward::enable_verify`]'s row count. Between a window and its commit the forward
 //! takes no other call.
 
-use super::forward::{shape, Forward, MAX_ROWS, R};
-use gb_cuda::gdn::BatchBuf;
-use gb_cuda::gdp::{self, PreInputs, PreWeights, Record};
-use gb_cuda::rt::{DevBuf, Stream};
+use super::forward::{recurrence_of, shape, Forward, MAX_ROWS, R};
+use gb_cuda::gdn::Batch;
+use gb_cuda::gdp::{Gdp, PreInputs, PreWeights, Record};
+use gb_cuda::rt::{DevBuf, HostStage, Stream};
 
 /// One Gated DeltaProduct block's window: the recurrence's record and the window's pre-convolution rows (BF16
-/// `[rows][16896]`), until the commit.
+/// `[rows][conv width]`), until the commit.
 pub struct GdpWindow {
     rec: Record,
     qkv: DevBuf,
+    /// Values of a pre-convolution row.
+    conv: usize,
 }
 
 /// The forward's speculative-window state (allocated by [`Forward::enable_verify`]).
@@ -40,7 +42,14 @@ pub struct SpecState {
     /// The window awaiting its commit: the sequences' row counts and slots, in call order.
     open: Option<(Vec<usize>, Vec<usize>)>,
     /// i32 `[MAX_ROWS]`: the kept rows of each sequence, for the commit kernels.
-    keep: DevBuf,
+    pub(super) keep: DevBuf,
+    /// The keep counts' host copies, written in the stream's order (no wait at the commit); released at the next verify.
+    pub(super) stage: HostStage,
+    /// This allocation of the window state among the process's (graphs captured over it replay only on it).
+    pub(super) id: u64,
+    /// The open window was run by a captured graph (`super::graph`): its row arrays are the graph's, so only the graph's
+    /// commit takes it.
+    pub(super) graphed: bool,
 }
 
 impl SpecState {
@@ -67,6 +76,36 @@ impl SpecState {
         self.running
     }
 
+    /// Marks a verify as inside the trunk (`super::graph` runs the trunk itself).
+    pub(super) fn set_running(&mut self, on: bool) {
+        self.running = on;
+    }
+
+    /// Opens the window just run, for its commit.
+    pub(super) fn open_window(&mut self, lens: &[usize], slots: &[usize], graphed: bool) {
+        self.open = Some((lens.to_vec(), slots.to_vec()));
+        self.graphed = graphed;
+    }
+
+    /// The rows a window may hold.
+    pub(super) fn max_rows(&self) -> usize {
+        self.max_rows
+    }
+
+    /// The open window's sequences (row counts and slots), after checking `keep` against them, and whether a graph ran it.
+    pub(super) fn check_keep(&self, keep: &[usize]) -> R<(Vec<usize>, Vec<usize>, bool)> {
+        let Some((lens, slots)) = self.open.as_ref() else {
+            return shape("commit with no verify window".into());
+        };
+        if keep.len() != lens.len() {
+            return shape(format!("{} keep counts for a window of {} sequences", keep.len(), lens.len()));
+        }
+        if let Some(i) = (0..keep.len()).find(|&i| keep[i] > lens[i]) {
+            return shape(format!("sequence {i} keeps {} of its {} rows", keep[i], lens[i]));
+        }
+        Ok((lens.clone(), slots.clone(), self.graphed))
+    }
+
     /// Whether a window waits for its commit (the forward takes no other call).
     pub(super) fn awaiting(&self) -> bool {
         self.open.is_some()
@@ -77,26 +116,27 @@ impl SpecState {
 /// verify, `gdp::pre` + `gdp::window` (the state and the convolution history are only read) with the rows kept for the commit.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn recurrence(
+    kernels: Gdp,
     st: &Stream,
     x: &PreInputs<'_>,
     pw: &PreWeights<'_>,
     s_pool: &mut DevBuf,
     conv_pool: &mut DevBuf,
-    batch: &BatchBuf,
+    batch: &Batch<'_>,
     ws: &mut DevBuf,
     o: &mut DevBuf,
     window: Option<&mut GdpWindow>,
 ) -> R<()> {
-    let b = batch.view();
+    let b = batch;
     match window {
-        None => gdp::prefill(st, x, pw, s_pool, conv_pool, &b, ws, o)?,
+        None => kernels.prefill(st, x, pw, s_pool, conv_pool, b, ws, o)?,
         Some(w) => {
             if b.rows > w.rec.rows {
                 return shape(format!("a verify window of {} rows; the forward was enabled for {}", b.rows, w.rec.rows));
             }
-            gdp::pre(st, x, pw, conv_pool, &b, &mut w.rec)?;
-            gdp::window(st, &w.rec, s_pool, &b, o)?;
-            let pitch = gdp::CONV_DIM * 2;
+            kernels.pre(st, x, pw, conv_pool, b, &mut w.rec)?;
+            kernels.window(st, &w.rec, s_pool, b, o)?;
+            let pitch = w.conv * 2;
             w.qkv.copy_2d_from(0, pitch, x.qkv, 0, pitch, pitch, b.rows, st)?;
         }
     }
@@ -110,17 +150,30 @@ impl<'w> Forward<'w> {
         if max_rows == 0 || max_rows > MAX_ROWS {
             return shape(format!("a verify window of {max_rows} rows; a call takes 1 to {MAX_ROWS}"));
         }
+        self.check_sound()?;
         if self.spec.as_ref().is_some_and(SpecState::awaiting) {
             return shape("a verify window awaits its commit".into());
         }
+        let conv = self.share.conv_dim();
+        let kernels = recurrence_of(&self.cfg, &self.share);
         let mut windows = Vec::with_capacity(self.blocks.len());
         for b in &self.blocks {
             windows.push(match b.gdp_pools {
-                Some(_) => Some(GdpWindow { rec: Record::alloc(max_rows)?, qkv: DevBuf::alloc(max_rows * gdp::CONV_DIM * 2)? }),
+                Some(_) => Some(GdpWindow { rec: kernels.record(max_rows)?, qkv: DevBuf::alloc(max_rows * conv * 2)?, conv }),
                 None => None,
             });
         }
-        self.spec = Some(SpecState { max_rows, windows, running: false, open: None, keep: DevBuf::zeroed(MAX_ROWS * 4)? });
+        let keep = DevBuf::zeroed(MAX_ROWS * 4)?;
+        self.spec = Some(SpecState {
+            max_rows,
+            windows,
+            running: false,
+            open: None,
+            keep,
+            stage: HostStage::new(),
+            graphed: false,
+            id: super::graph::next_id(),
+        });
         Ok(())
     }
 
@@ -136,12 +189,14 @@ impl<'w> Forward<'w> {
         if ids.len() > sp.max_rows {
             return shape(format!("a verify window of {} rows; the forward was enabled for {}", ids.len(), sp.max_rows));
         }
+        // the last commit's keep copies are done once the stream is (`advance` waits for it next)
+        sp.stage.sync(st)?;
         sp.running = true;
         let done = self.advance(st, ids, lens, slots);
         let sp = self.spec.as_mut().expect("set above");
         sp.running = false;
         if done.is_ok() {
-            sp.open = Some((lens.to_vec(), slots.to_vec()));
+            sp.open_window(lens, slots, false);
         }
         done
     }
@@ -149,34 +204,63 @@ impl<'w> Forward<'w> {
     /// Keeps the first `keep[i]` rows (0 to all) of sequence `i` of the last [`Forward::verify`] (its order) and drops the
     /// rest: the kept rows enter the recurrent state and the convolution history and the position moves by them.
     pub fn commit(&mut self, st: &Stream, keep: &[usize]) -> R<()> {
+        self.check_sound()?;
         let Some(sp) = self.spec.as_mut() else {
             return shape("commit before enable_verify".into());
         };
-        let Some((lens, slots)) = sp.open.as_ref() else {
-            return shape("commit with no verify window".into());
-        };
-        if keep.len() != lens.len() {
-            return shape(format!("{} keep counts for a window of {} sequences", keep.len(), lens.len()));
+        let (_, slots, graphed) = sp.check_keep(keep)?;
+        if graphed {
+            return shape("a window run by a graph is committed by the graph (commit_graphed)".into());
         }
-        if let Some(i) = (0..keep.len()).find(|&i| keep[i] > lens[i]) {
-            return shape(format!("sequence {i} keeps {} of its {} rows", keep[i], lens[i]));
-        }
+        self.stage_keep(st, keep)?;
+        let held = self.held.take().expect("a verify window holds its call's rows");
+        let done = self.commit_kernels(st, &held.0.view());
+        // the commit's kernels read the row arrays after this returns
+        self.held = Some(held);
+        done?;
+        self.close_window(&slots, keep);
+        Ok(())
+    }
+
+    /// Writes the keep counts into the device row the commit kernels read, in the stream's order: after the window's
+    /// kernels and the last commit's, with no wait.
+    pub(super) fn stage_keep(&mut self, st: &Stream, keep: &[usize]) -> R<()> {
+        let sp = self.spec.as_mut().expect("checked by the caller");
         let k: Vec<i32> = keep.iter().map(|&k| k as i32).collect();
-        // the window's kernels may still run, and the last commit's kernels may still read the counts
-        st.sync()?;
-        sp.keep.upload(&k)?;
-        let (batch, _) = self.held.as_ref().expect("a verify window holds its call's rows");
-        let b = batch.view();
+        sp.stage.upload(&mut sp.keep, &k, st)?;
+        Ok(())
+    }
+
+    /// The commit's kernels: every Gated DeltaProduct block replays the kept rows (the keep counts on the device) of the
+    /// window run over `batch`. Only queues device work, so a graph can capture it.
+    pub(super) fn commit_kernels(&mut self, st: &Stream, batch: &Batch<'_>) -> R<()> {
+        let kernels = recurrence_of(&self.cfg, &self.share);
+        let sp = self.spec.as_ref().expect("checked by the caller");
         for (block, w) in self.blocks.iter_mut().zip(&sp.windows) {
             if let (Some((s_pool, conv_pool)), Some(w)) = (block.gdp_pools.as_mut(), w) {
-                gdp::commit(st, &w.rec, &w.qkv, s_pool, conv_pool, &b, &sp.keep)?;
+                kernels.commit(st, &w.rec, &w.qkv, s_pool, conv_pool, batch, &sp.keep)?;
             }
         }
+        Ok(())
+    }
+
+    /// Moves the positions by the kept rows and closes the window.
+    pub(super) fn close_window(&mut self, slots: &[usize], keep: &[usize]) {
         for (&s, &n) in slots.iter().zip(keep) {
             self.pos[s] += n;
         }
+        let sp = self.spec.as_mut().expect("checked by the caller");
         sp.open = None;
-        Ok(())
+        sp.graphed = false;
+    }
+
+    /// Undoes [`Forward::close_window`] of a graphed window whose commit did not run: the positions move back and the window
+    /// awaits its commit again.
+    pub(super) fn reopen_window(&mut self, lens: &[usize], slots: &[usize], keep: &[usize]) {
+        for (&s, &n) in slots.iter().zip(keep) {
+            self.pos[s] -= n;
+        }
+        self.spec.as_mut().expect("checked by the caller").open_window(lens, slots, true);
     }
 }
 
@@ -197,7 +281,7 @@ mod tests {
         let mut out = Vec::new();
         for b in &f.blocks {
             if let Some((s, c)) = &b.gdp_pools {
-                let (sb, cb) = (gdp::S_SLOT_ELEMS * 4, gdp::CONV_SLOT_ELEMS * 2);
+                let (sb, cb) = (f.share.state_elems() * 4, f.share.history_elems() * 2);
                 out.extend_from_slice(&s.to_vec::<u8>().unwrap()[slot * sb..(slot + 1) * sb]);
                 out.extend_from_slice(&c.to_vec::<u8>().unwrap()[slot * cb..(slot + 1) * cb]);
             }
@@ -252,7 +336,7 @@ mod tests {
     #[test]
     fn a_window_equals_serial_decode_and_commit_keeps_exactly_the_kept_rows() {
         if !gb_cuda::rt::device_available() {
-            eprintln!("SKIP: no CUDA device");
+            eprintln!("no CUDA device: skipping");
             return;
         }
         window_case(41, 4, &[0, 1, 2, 3, 4], 0x7665_7231);
@@ -263,7 +347,7 @@ mod tests {
     #[test]
     fn a_window_across_the_selection_size_equals_serial_decode() {
         if !gb_cuda::rt::device_available() {
-            eprintln!("SKIP: no CUDA device");
+            eprintln!("no CUDA device: skipping");
             return;
         }
         let sel = gb_cuda::nck_dsa::TOPK;
@@ -316,7 +400,7 @@ mod tests {
     #[test]
     fn a_second_window_over_dropped_positions_equals_serial_decode() {
         if !gb_cuda::rt::device_available() {
-            eprintln!("SKIP: no CUDA device");
+            eprintln!("no CUDA device: skipping");
             return;
         }
         reverify_case(41, &[(5, 1, false), (4, 4, false)], 0x7265_7631);
@@ -332,7 +416,7 @@ mod tests {
     #[test]
     fn a_window_of_two_sequences_gives_each_its_own_bits() {
         if !gb_cuda::rt::device_available() {
-            eprintln!("SKIP: no CUDA device");
+            eprintln!("no CUDA device: skipping");
             return;
         }
         let (cfg, w) = small();
@@ -372,7 +456,7 @@ mod tests {
     #[test]
     fn the_priced_window_bytes_equal_the_allocated_bytes() {
         if !gb_cuda::rt::device_available() {
-            eprintln!("SKIP: no CUDA device");
+            eprintln!("no CUDA device: skipping");
             return;
         }
         let (cfg, w) = small();
@@ -389,7 +473,7 @@ mod tests {
     #[test]
     fn calls_out_of_order_are_refused() {
         if !gb_cuda::rt::device_available() {
-            eprintln!("SKIP: no CUDA device");
+            eprintln!("no CUDA device: skipping");
             return;
         }
         let (cfg, w) = small();
@@ -410,5 +494,14 @@ mod tests {
         assert_eq!(f.position(0), 3);
         f.advance(&st, &[4], &[1], &[0]).unwrap();
         assert_eq!(f.position(0), 4);
+    }
+
+    use crate::families::nemochonk::forward::tests::also_on_flash;
+    also_on_flash! {
+        a_window_equals_serial_decode_and_commit_keeps_exactly_the_kept_rows,
+        a_window_across_the_selection_size_equals_serial_decode,
+        a_second_window_over_dropped_positions_equals_serial_decode,
+        a_window_of_two_sequences_gives_each_its_own_bits,
+        the_priced_window_bytes_equal_the_allocated_bytes,
     }
 }

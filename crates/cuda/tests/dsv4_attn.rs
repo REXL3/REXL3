@@ -920,6 +920,219 @@ fn topk_length_is_a_parameter_not_a_constant() {
     }
 }
 
+/// The device select over long rows (the one-pass path from 16,384 positions, and the full select it falls back to) is the host's
+/// selection in the device's order: the positions above the k-th value ascending, then the ties ascending; `-inf` becomes -1.
+#[test]
+fn the_device_topk_selects_exactly_over_long_rows() {
+    if !gb_cuda::device_available() {
+        eprintln!("not run: no device");
+        return;
+    }
+    let st = gb_cuda::Stream::new().unwrap();
+    let mut rng = Rng(0x70_9c_5e_1e_c7);
+    for (n, ks) in
+        [(4096usize, &[512usize][..]), (16_383, &[512]), (16_384, &[512, 64, 1]), (70_001, &[512, 513]), (400_003, &[512, 7])]
+    {
+        let mut rows: Vec<Vec<f32>> = Vec::new();
+        rows.push(rng.vec(n, 0.0, 1.0)); // distinct
+        rows.push(rng.vec(n, 0.0, 1.0).iter().map(|x| (x * 50.0).floor() / 50.0).collect()); // thousands of ties: the full select
+        rows.push((0..n).map(|i| if i % (n / 700) == 3 { 2.0 } else { (i % 97) as f32 * 1e-3 }).collect()); // more ties at the top than k
+        rows.push(vec![0.25; n]); // constant
+        rows.push(vec![f32::NEG_INFINITY; n]);
+        let mut v = rng.vec(n, -1.0, 1.0); // a causal tail out of reach
+        v[n * 2 / 3..].fill(f32::NEG_INFINITY);
+        rows.push(v);
+        let mut v = vec![f32::NEG_INFINITY; n]; // fewer reachable positions than k
+        for i in 0..300 {
+            v[(i * 37) % n] = i as f32;
+        }
+        rows.push(v);
+        let mut v = rng.vec(n, 0.0, 1e-3); // everything that matters in one short run
+        for (j, x) in rng.vec(600, 1.0, 2.0).into_iter().enumerate() {
+            v[n / 2 + j] = x;
+        }
+        rows.push(v);
+        rows.push((0..n).map(|i| i as f32).collect());
+        rows.push((0..n).map(|i| -((i / 2) as f32)).collect()); // ties in pairs, zeros of one sign
+        let flat: Vec<f32> = rows.iter().flatten().copied().collect();
+        let score = gb_cuda::DevBuf::from_slice(&flat).unwrap();
+        for &k in ks {
+            let (col, val, stride) = (5usize, 128i32, 5 + k + 3);
+            let out = gb_cuda::DevBuf::from_slice(&vec![-7i32; rows.len() * stride]).unwrap();
+            let rc = gb_cuda::dsv4_attn::topk_select_routed(
+                score.ptr() as *const f32,
+                out.ptr() as *mut i32,
+                rows.len() as i32,
+                n as i32,
+                k as i32,
+                col as i32,
+                val,
+                stride as i32,
+                1,
+                st.raw(),
+            );
+            assert_eq!(rc, 0);
+            st.sync().unwrap();
+            let got: Vec<i32> = out.to_vec().unwrap();
+            for (r, row) in rows.iter().enumerate() {
+                let picked = topk_indices(row, k);
+                let kth = picked.iter().map(|&i| row[i]).fold(f32::INFINITY, f32::min);
+                let slot = |i: &usize| if row[*i] == f32::NEG_INFINITY { -1 } else { *i as i32 + val };
+                let (above, ties): (Vec<usize>, Vec<usize>) = picked.iter().partition(|&&i| row[i] > kth);
+                let want: Vec<i32> = above.iter().chain(&ties).map(slot).collect();
+                let line = &got[r * stride..(r + 1) * stride];
+                assert!(line[col..col + k] == want[..], "row {r} of {n} positions, k = {k}: the selection differs");
+                assert!(line[..col].iter().chain(&line[col + k..]).all(|&x| x == -7), "row {r}: wrote outside its slots");
+            }
+        }
+    }
+}
+
+/// `rows` f16 query rows of 32 heads of 128, their weights, and `n` q4 keys (64 nibble bytes, 4 group exponents, padding to 80).
+fn index_inputs(rng: &mut Rng, rows: usize, n: usize) -> [gb_cuda::DevBuf; 4] {
+    // f16 values of either sign from 2^-3 to 4, straight from their bits
+    let mut f16s = |n: usize| -> Vec<u16> {
+        let v = rng.vec(n, 0.0, 1.0);
+        v.iter().map(|x| (gb_cuda::state_digest::mix64(x.to_bits() as u64) as u16 & 0x97ff) + 0x3000).collect()
+    };
+    let (q, keys) = (f16s(rows * 32 * 128), f16s(n * 128));
+    let mut q4 = vec![0u8; n * 80];
+    for (row, vals) in q4.chunks_exact_mut(80).zip(keys.chunks_exact(128)) {
+        for (b, v) in row[..64].iter_mut().zip(vals) {
+            *b = (v ^ (v >> 8)) as u8;
+        }
+        for (b, v) in row[64..68].iter_mut().zip(&vals[64..]) {
+            // mostly near 1, and now and then a scale whose values leave the f16 normals
+            *b = if v & 0x1f0 == 0 { [90, 112, 113, 114, 140][(v & 15) as usize % 5] } else { 124 + (v & 3) as u8 };
+        }
+    }
+    // the same keys as f16: a sign, at most two significant bits and a power of two
+    let f16_of = |x: f32| -> u16 {
+        let (sign, a) = ((x.to_bits() >> 16) as u16 & 0x8000, x.abs());
+        sign | if a < f32::powi(2.0, -14) { (a * f32::powi(2.0, 24)) as u16 } else { ((a.to_bits() >> 13) - (112 << 10)) as u16 }
+    };
+    let value = |nibble: u8, scale: u8| {
+        let a = [0.0f32, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0][nibble as usize & 7] * f32::powi(2.0, scale as i32 - 127);
+        f16_of(if nibble & 8 != 0 { -a } else { a })
+    };
+    let same: Vec<u16> = q4
+        .chunks_exact(80)
+        .flat_map(|row| (0..128).map(|i| value(row[i / 2] >> (4 * (i % 2)) & 15, row[64 + i / 32])).collect::<Vec<_>>())
+        .collect();
+    let w = rng.vec(rows * 32, 0.5, 0.25);
+    let up = |r: Result<gb_cuda::DevBuf, _>| r.unwrap();
+    [
+        up(gb_cuda::DevBuf::from_slice(&q)),
+        up(gb_cuda::DevBuf::from_slice(&q4)),
+        up(gb_cuda::DevBuf::from_slice(&same)),
+        up(gb_cuda::DevBuf::from_slice(&w)),
+    ]
+}
+
+/// **How many rows share a block is no part of a score.** Whole and partial row groups, key tiles and spans, rows whose reach ends inside
+/// a tile, before the last tile and past the buffer: 4 and 8 rows a block give the one-row kernel's bits, `-inf` included.
+#[test]
+fn index_scores_do_not_depend_on_the_rows_a_block_holds() {
+    if !gb_cuda::device_available() {
+        return;
+    }
+    let st = gb_cuda::Stream::new().unwrap();
+    let mut rng = Rng(0x1d_c0_7e);
+    for (rows, n, start, ratio) in [
+        (1usize, 1usize, 0usize, 1usize),
+        (3, 70, 60, 1),
+        (8, 1024, 2047, 2),
+        (13, 1025, 0, 1),
+        (64, 3000, 5000, 2),
+        (37, 5003, 9_000, 2),
+        (130, 4096, 100_000, 2),
+    ] {
+        let [q, q4, f16k, w] = index_inputs(&mut rng, rows, n);
+        let mut first: Option<Vec<u32>> = None;
+        for (keys, key_row) in [(&q4, 80usize), (&f16k, 0)] {
+            let run = |block_rows: usize| -> Option<Vec<u32>> {
+                let out = gb_cuda::DevBuf::from_slice(&vec![7.0f32; rows * n + 9]).unwrap();
+                let ran = gb_cuda::dsv4_attn::indexer_tc_block_rows(
+                    &q, keys, &w, &out, rows, n, 0.31, start, ratio, key_row, block_rows, &st,
+                );
+                ran.unwrap().then(|| {
+                    st.sync().unwrap();
+                    out.to_vec::<f32>().unwrap().iter().map(|x| x.to_bits()).collect()
+                })
+            };
+            let want = run(1).unwrap();
+            assert!(want[..rows * n].iter().all(|&b| b != 7.0f32.to_bits()), "every score is written");
+            assert!(want[rows * n..].iter().all(|&b| b == 7.0f32.to_bits()), "and nothing past them");
+            assert!(first.get_or_insert_with(|| want.clone()) == &want, "q4 keys score as their own f16 values");
+            for block_rows in [4, 8] {
+                let got = run(block_rows).expect("a GB10 block holds 8 rows");
+                let bad = got.iter().zip(&want).position(|(a, b)| a != b);
+                assert_eq!(bad, None, "rows {rows}, keys {n}, start {start}, key row {key_row}, {block_rows} rows a block");
+            }
+        }
+    }
+}
+
+/// What the rows a block holds are worth, over a prefill chunk's half (2,048 rows) in slices as the attention cuts them.
+#[test]
+fn index_score_block_rows_microbench() {
+    if !gb_cuda::device_available() {
+        return;
+    }
+    let st = gb_cuda::Stream::new().unwrap();
+    let mut rng = Rng(0xbe_9c_42);
+    for (rows, n) in [(2048usize, 16_384usize), (512, 65_536), (128, 262_144)] {
+        let [q, q4, _, w] = index_inputs(&mut rng, rows, n);
+        let out = gb_cuda::DevBuf::zeroed(rows * n * 4).unwrap();
+        let tflop = (rows * n * 32 * 128 * 2) as f64 / 1e12;
+        let ms = [1usize, 4, 8].map(|block_rows| {
+            (0..6).fold(f64::MAX, |best, _| {
+                st.sync().unwrap();
+                let t = std::time::Instant::now();
+                let ran =
+                    gb_cuda::dsv4_attn::indexer_tc_block_rows(&q, &q4, &w, &out, rows, n, 0.31, 2 * n, 2, 80, block_rows, &st);
+                assert!(ran.unwrap());
+                st.sync().unwrap();
+                best.min(t.elapsed().as_secs_f64() * 1e3)
+            })
+        });
+        let rate = ms.map(|m| tflop / m * 1e3);
+        eprintln!("index scores, {rows} rows x {n} keys, 1/4/8 rows a block: {ms:.2?} ms, {rate:.1?} TFLOP/s");
+    }
+}
+
+/// What the one-pass select saves: k = 512 takes it, k = 513 the full select over the same rows.
+#[test]
+fn topk_one_pass_microbench() {
+    if !gb_cuda::device_available() {
+        return;
+    }
+    let st = gb_cuda::Stream::new().unwrap();
+    let mut rng = Rng(0xbe_9c_41);
+    for n in [32_768usize, 131_072, 524_288] {
+        const ROWS: usize = 256;
+        let base = rng.vec(n + ROWS * 64, 0.0, 1.0);
+        let flat: Vec<f32> = (0..ROWS).flat_map(|r| base[r * 64..r * 64 + n].to_vec()).collect();
+        let score = gb_cuda::DevBuf::from_slice(&flat).unwrap();
+        let out = gb_cuda::DevBuf::zeroed(ROWS * 640 * 4).unwrap();
+        let mut us = [0.0f64; 2];
+        for (w, k) in [(0usize, 513i32), (1, 512)] {
+            for rep in 0..6 {
+                st.sync().unwrap();
+                let t = std::time::Instant::now();
+                let (s, o) = (score.ptr() as *const f32, out.ptr() as *mut i32);
+                assert_eq!(gb_cuda::dsv4_attn::topk_select_routed(s, o, ROWS as i32, n as i32, k, 0, 0, 640, 1, st.raw()), 0);
+                st.sync().unwrap();
+                let e = t.elapsed().as_secs_f64() * 1e6;
+                if rep == 1 || (rep > 1 && e < us[w]) {
+                    us[w] = e;
+                }
+            }
+        }
+        eprintln!("topk over {ROWS} rows of {n}: full {:.0} us, one pass {:.0} us ({:.2}x)", us[0], us[1], us[0] / us[1]);
+    }
+}
+
 // ------------------------------------------------------------------------------------------------ 4. candidates
 
 #[test]
@@ -2915,6 +3128,12 @@ mod gpu_exl3_prefill_arena {
     use gb_exl3::f16::{f16_to_f64, f64_to_f16};
     use gb_exl3::{Bits, Codebook};
 
+    /// `DevBuf::from_slice` and `DevBuf::zeroed` run on the default stream, which a non-blocking stream does not wait for: a small
+    /// upload can still be in flight when they return. Call this between filling a buffer and the launch that reads it.
+    fn setup_landed() {
+        gb_cuda::rt::device_sync().expect("device sync");
+    }
+
     fn synth(k: usize, n: usize, k2: usize, seed: u64) -> Exl3Weights {
         let mut r = Rng(seed);
         let words = k * n * k2 / 32;
@@ -3147,6 +3366,51 @@ mod gpu_exl3_prefill_arena {
         let _ = MAX_ROWS;
     }
 
+    /// Projections of different shapes over ONE [`DecodeWorkspace`], enqueued back to back on one stream without a sync, give
+    /// the bits each gives over its own workspace, and the shared buffer is as large as the largest needs.
+    #[test]
+    fn projections_sharing_a_decode_workspace_keep_their_bits() {
+        if !device_available() {
+            println!("not run: no device");
+            return;
+        }
+        let st = Stream::new_nonblocking().expect("stream");
+        let shapes = [(1280usize, 2048usize), (5120, 2304), (2304, 5120)];
+        let ws = gb_cuda::fp8_linear::DecodeWorkspace::default();
+        let seed = |i: usize| 0x7a51 + i as u64;
+        let own: Vec<_> =
+            shapes.iter().enumerate().map(|(i, &(k, n))| Fp8Weights::from_exl3(synth(k, n, 4, seed(i))).expect("own")).collect();
+        let shared: Vec<_> = shapes
+            .iter()
+            .enumerate()
+            .map(|(i, &(k, n))| Fp8Weights::from_exl3_in(synth(k, n, 4, seed(i)), &ws).expect("shared"))
+            .collect();
+        let need = |k, n| exl3_linear::linear_workspace_bytes(exl3_linear::MAX_DECODE_ROWS, k, n, 2).max(256);
+        assert_eq!(ws.bytes(), shapes.iter().map(|&(k, n)| need(k, n)).max().unwrap());
+        let mut r = Rng(0x77);
+        for m in [1usize, 5, 8, 40] {
+            let xs: Vec<DevBuf> = shapes
+                .iter()
+                .map(|&(k, _)| {
+                    let v: Vec<u16> = (0..m * k).map(|_| f64_to_f16(r.uniform(-1.0, 1.0) as f64)).collect();
+                    DevBuf::from_slice(&v).expect("x")
+                })
+                .collect();
+            let run = |w: &[Fp8Weights]| -> Vec<Vec<u16>> {
+                let mut ys: Vec<DevBuf> = shapes.iter().map(|&(_, n)| DevBuf::zeroed(m * n * 2).expect("y")).collect();
+                setup_landed();
+                for _ in 0..3 {
+                    for i in 0..shapes.len() {
+                        w[i].forward(&xs[i], &mut ys[i], m, Dtype::F16, &st).expect("forward");
+                    }
+                }
+                st.sync().expect("sync");
+                ys.iter().map(|y| y.to_vec::<u16>().expect("read")).collect()
+            };
+            assert_eq!(run(&own), run(&shared), "m = {m}");
+        }
+    }
+
     /// `forward_prefill_with_arena` and `forward_exl3_qrope_with_arena` take the E4M3 arm for every `m >= 1` (no
     /// threshold), are bit-identical across chunk cuts `m = 1, 7, 48, 512, 1024`, match `forward_chunked` within
     /// E4M3 tolerance, leave poisoned guard bytes untouched, and the non-EXL3 path equals `forward_force` bit-for-bit.
@@ -3182,6 +3446,7 @@ mod gpu_exl3_prefill_arena {
         gb_cuda::rt::device_sync().unwrap();
 
         let mut y_full = DevBuf::zeroed(m * n * 2).expect("y");
+        setup_landed();
         w.forward_prefill_with_arena(&xv, &mut y_full, m, Dtype::F16, Some(&mut arena), &st).expect("full arena prefill");
         st.sync().expect("sync");
         assert!(pre.to_vec::<u8>().unwrap().iter().all(|&b| b == 0xA5), "the guard page before the arena was written");
@@ -3192,6 +3457,7 @@ mod gpu_exl3_prefill_arena {
         for &cut in &[1usize, 7, 48, 512] {
             let xcut = DevBuf::from_slice(&xb[..cut * k]).expect("xcut");
             let mut ycut = DevBuf::zeroed(cut * n * 2).expect("ycut");
+            setup_landed();
             w.forward_prefill_with_arena(&xcut, &mut ycut, cut, Dtype::F16, Some(&mut arena), &st).expect("cut prefill");
             st.sync().expect("sync");
             let got = ycut.to_vec::<u16>().unwrap();
@@ -3202,6 +3468,7 @@ mod gpu_exl3_prefill_arena {
         // E4M3 tolerance against the decode-chunked reference
         let mut ws = DevBuf::alloc(w_ref.workspace_bytes(exl3_linear::MAX_DECODE_ROWS).max(256)).expect("ws");
         let mut y_ref = DevBuf::zeroed(m * n * 2).expect("y_ref");
+        setup_landed();
         w_ref.forward_chunked(&xv, &mut y_ref, m, Dtype::F16, Dtype::F16, &mut ws, &st).expect("chunked ref");
         st.sync().expect("sync");
         let reference = y_ref.to_vec::<u16>().unwrap();
@@ -3233,6 +3500,7 @@ mod gpu_exl3_prefill_arena {
         assert!(need_q > 0 && need_q <= need);
         let xq_dev = DevBuf::from_slice(&xb[..qm * k]).expect("xq");
         let mut q_full = DevBuf::zeroed(qm * n * 2).expect("q_full");
+        setup_landed();
         for &do_rot in &[false, true] {
             let rope = QRopeEpilogue { cos: &dcos, sin: &dsin, table_stride: 32, pos0: 0, pos_step: 1, do_rot, row_pos: None };
             let fused = w
@@ -3243,6 +3511,7 @@ mod gpu_exl3_prefill_arena {
             let fused_bits = q_full.to_vec::<u16>().unwrap();
             // unfused chain: forward_prefill_with_arena then q_rope_rot_f16_routed
             let mut q_chain = DevBuf::zeroed(qm * n * 2).expect("q_chain");
+            setup_landed();
             w.forward_prefill_with_arena(&xq_dev, &mut q_chain, qm, Dtype::F16, Some(&mut arena), &st).expect("unfused");
             let rc = q_rope_rot_f16_routed(
                 q_chain.ptr(),
@@ -3266,6 +3535,7 @@ mod gpu_exl3_prefill_arena {
             for &cut in &[1usize, 7, 48] {
                 let xc = DevBuf::from_slice(&xb[..cut * k]).expect("xc");
                 let mut qc = DevBuf::zeroed(cut * n * 2).expect("qc");
+                setup_landed();
                 let rc = w
                     .forward_exl3_qrope_with_arena(&xc, &mut qc, cut, Dtype::F16, &rope, Some(&mut arena), &st)
                     .expect("cut qrope");
@@ -3298,6 +3568,7 @@ mod gpu_exl3_prefill_arena {
         let pxd = DevBuf::from_slice(&px).expect("px");
         let mut a1 = DevBuf::zeroed(16 * pn * 2).expect("a1");
         let mut a2 = DevBuf::zeroed(16 * pn * 2).expect("a2");
+        setup_landed();
         plain.forward_prefill_with_arena(&pxd, &mut a1, 16, Dtype::F16, None, &st).expect("arena path");
         plain.forward_force(&pxd, &mut a2, 16, Dtype::F16, &st).expect("force path");
         st.sync().expect("sync");
@@ -3335,6 +3606,7 @@ mod gpu_exl3_prefill_arena {
         let mut gate = DevBuf::zeroed(rows * inter * 2).expect("gate");
         let mut up = DevBuf::zeroed(rows * inter * 2).expect("up");
         let mut out2 = DevBuf::zeroed(rows * dim * 2).expect("out2");
+        setup_landed();
         Fp8Weights::forward_pair_prefill_with_arena(
             &w1,
             &mut gate,
@@ -3363,4 +3635,52 @@ mod gpu_exl3_prefill_arena {
             "the shared-expert EXL3 projection must have written scratch through sc.ffn_exl3_arena"
         );
     }
+}
+
+// ------------------------------------------------------------------------------------------------ decode overhead
+// The level-1 candidate mask uses the radix passes' residual need as the tie count, not a second scan of every
+// block. Same mask as the host reference, on widths past the 2,048-block limit and with scores coarse enough that
+// many blocks tie at the threshold. GPU test: prints `not run: no device` and returns when there is no GPU.
+#[test]
+fn candidate_mask_matches_host_with_ties() {
+    if !device_available() {
+        eprintln!("not run: no device");
+        return;
+    }
+    const BLOCK: usize = 8;
+    const KEEP: usize = 2048;
+    let st = Stream::new().unwrap();
+    let mut rng = Rng(0x41CA);
+    let mut tied_cases = 0;
+    // 16,384 is exactly the limit (nothing is dropped), 16,392 is one block over it; the rest are deep prompts
+    for width in [16_384usize, 16_392, 20_003, 65_536, 131_072, 262_144] {
+        for rows in [1usize, 5, 8] {
+            // `levels` distinct scores: 6 puts thousands of blocks on the threshold, 0 leaves the scores distinct
+            for levels in [0usize, 6, 200] {
+                let mut score = vec![f32::NEG_INFINITY; rows * width];
+                for r in 0..rows {
+                    let reach = width - rows + r + 1; // ratio 1: row r sees `start_pos + r + 1` positions
+                    for s in &mut score[r * width..r * width + reach] {
+                        let v = rng.uniform(-8.0, 8.0);
+                        // `+ 0.0` turns a rounded -0.0 into +0.0: the two compare equal but have different sort keys
+                        *s = if levels == 0 { v } else { (v * levels as f32 / 16.0).round() + 0.0 };
+                    }
+                }
+                let sd = DevBuf::from_slice(&score).unwrap();
+                let mut bscore = DevBuf::zeroed(rows * width.div_ceil(BLOCK) * 4).unwrap();
+                let mut mask = DevBuf::zeroed(rows * width).unwrap();
+                st.sync().unwrap();
+                candidate_blocks_dev(&sd, &mut bscore, &mut mask, width, rows, width, width - rows, 1, KEEP, BLOCK, &st).unwrap();
+                st.sync().unwrap();
+                let got = mask.to_vec::<u8>().unwrap();
+                for r in 0..rows {
+                    let want = select_candidate_blocks(&score[r * width..(r + 1) * width], width - rows + r + 1, KEEP, BLOCK);
+                    let bad = (0..width).filter(|&i| (got[r * width + i] != 0) != want[i]).count();
+                    assert_eq!(bad, 0, "width={width} rows={rows} levels={levels} row={r}: {bad} mask positions differ");
+                }
+                tied_cases += (levels != 0) as usize;
+            }
+        }
+    }
+    println!("candidate mask equals the host reference; {tied_cases} cases with ties");
 }

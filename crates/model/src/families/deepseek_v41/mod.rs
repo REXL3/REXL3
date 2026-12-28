@@ -37,6 +37,8 @@ pub mod memory;
 pub mod model;
 pub mod ops;
 pub mod plan;
+pub mod snap_disk;
+pub mod snap_pages;
 pub mod spec;
 pub mod tp;
 pub mod tp_arm;

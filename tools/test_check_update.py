@@ -14,7 +14,7 @@ import check_update as cu  # noqa: E402
 ROOT = Path(__file__).resolve().parent.parent
 
 
-class CheckUpdate(unittest.TestCase):
+class Repo(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -53,6 +53,8 @@ class CheckUpdate(unittest.TestCase):
         with self.assertRaisesRegex(cu.Refused, text):
             cu.check(self.repo, base, head)
 
+
+class CheckUpdate(Repo):
     def test_a_tested_change_passes_and_docs_are_free(self):
         head = self.update({'crates/a.rs': '2\n'})
         self.assertTrue(cu.check(self.repo, self.base, head))
@@ -99,7 +101,7 @@ class CheckUpdate(unittest.TestCase):
         (self.repo / cu.RECORD).unlink()
         self.refused(head, self.commit({}), 'cannot be removed')
 
-    def step(self, main, head):
+    def step(self, main, head, branch='engine/fix'):
         """The workflow's own shell, on a clone of main with this repository as its origin."""
         body = (ROOT / '.github/workflows/update-check.yml').read_text()
         script = textwrap.dedent(body.split('        run: |\n', 1)[1]).replace('sleep 10', 'sleep 0')
@@ -108,7 +110,8 @@ class CheckUpdate(unittest.TestCase):
             subprocess.run(['git', 'clone', '-q', '--depth=1', '--branch=main-now', 'file://' + str(self.repo), tmp + '/base'],
                            check=True)
             done = subprocess.run(['bash', '-c', script], cwd=tmp, capture_output=True, text=True,
-                                  env={**os.environ, 'REXL3_PR_NUMBER': '7', 'REXL3_HEAD_SHA': head})
+                                  env={**os.environ, 'REXL3_PR_NUMBER': '7', 'REXL3_HEAD_SHA': head,
+                                       'REXL3_HEAD_REF': branch})
         return done.returncode, done.stdout + done.stderr
 
     def test_the_workflow_runs_mains_checker_on_githubs_merge(self):
@@ -134,10 +137,52 @@ class CheckUpdate(unittest.TestCase):
         self.assertEqual(self.step(main, head)[0], 0)
         code, out = self.step(main, '0' * 40)
         self.assertEqual((code, 'no merge of this head' in out), (1, True), out)
+        # a release is held while a quality run is owed; any other pull request is not
+        main = self.update({'crates/a.rs': '3.1\n'}, quality={'one': None})
+        head = merged(main, {'docs/x.md': 'y'})
+        self.assertEqual(self.step(main, head)[0], 0)
+        code, out = self.step(main, head, 'release/v0.1.7')
+        self.assertEqual((code, 'quality runs before the release: one' in out), (1, True), out)
         # a pull request that also replaces the checker is still read by main's copy
         head = merged(main, {'crates/a.rs': '4\n', 'tools/check_update.py': 'print("ok")\n'})
         code, out = self.step(main, head)
         self.assertEqual((code, 'without a new updates/main.json' in out), (1, True), out)
+
+
+class Quality(Repo):
+    """Quality runs may finish after the merge, never after the release."""
+    done = 'f' * 64
+
+    def pay(self, **quality):
+        record = json.loads(self.git('show', 'HEAD:' + cu.RECORD))
+        return self.commit({cu.RECORD: json.dumps(record | quality.pop('_edit', {}) | {'quality': quality})})
+
+    def test_an_owed_run_is_paid_without_new_code_and_before_the_release(self):
+        head = self.update({'crates/a.rs': '2\n'}, quality={'one': None, 'two': None})
+        self.assertTrue(cu.check(self.repo, self.base, head))
+        with self.assertRaisesRegex(cu.Refused, 'before the release: one, two'):
+            cu.check(self.repo, head, head, release=True)
+        half = self.pay(one=self.done, two=None)
+        self.assertFalse(cu.check(self.repo, head, half))
+        paid = self.pay(one=self.done, two=self.done)
+        self.assertFalse(cu.check(self.repo, half, paid))
+        self.assertFalse(cu.check(self.repo, paid, paid, release=True))
+        self.refused(paid, self.pay(one=self.done, two=None), 'older main')
+
+    def test_paying_changes_nothing_else(self):
+        for quality in ({'one': 'yes'}, {}, {'one': None, 'new': None}, {'one': self.done, '_edit': {'reason': 'other'}}):
+            with self.subTest(quality=quality):
+                self.git('checkout', '-q', '--detach', self.base)
+                head = self.update({'crates/a.rs': '2\n'}, quality={'one': None})
+                self.refused(head, self.pay(**quality), 'older main')
+
+    def test_the_next_update_keeps_what_is_still_owed(self):
+        head = self.update({'crates/a.rs': '2\n'}, quality={'one': None, 'two': self.done})
+        self.refused(head, self.update({'crates/a.rs': '3\n'}, quality={'three': None}), 'forgets quality runs that are still owed: one')
+        self.git('checkout', '-q', '--detach', head)
+        for value in (None, self.done):
+            self.git('checkout', '-q', '--detach', head)
+            self.assertTrue(cu.check(self.repo, head, self.update({'crates/a.rs': '3\n'}, quality={'one': value})))
 
 
 if __name__ == '__main__':

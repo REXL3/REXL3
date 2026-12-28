@@ -196,6 +196,48 @@ fn digest_tracks_only_the_actual_mtp_one_ahead_qsa_pool_entry() {
     assert_eq!(qsa_pools_digest(&changed_excluded, len, true, &blocks), baseline);
 }
 
+/// One node's in-chunk plan (`prefix::chunk_plan`), walked over a whole prompt for many cut sets and chunk grids: the slices
+/// are the grid's own (only a cut past `MAX_CHUNK_CUTS` of one chunk ends a slice early), every planned cut is taken exactly
+/// once (inside a chunk or at a slice's end), and a cut inside a chunk is strictly inside it.
+#[test]
+fn the_in_chunk_plan_walks_the_grid_and_takes_every_cut_once() {
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    for _ in 0..2000 {
+        let chunk = [1usize, 7, 256, 512, 1024, 4096][next(6)];
+        let total = 2 + next(20_000);
+        let mut cuts: Vec<usize> = (0..next(12)).map(|_| 1 + next(total - 1)).collect();
+        cuts.sort_unstable();
+        cuts.dedup();
+        let (mut done, mut taken) = (0usize, Vec::new());
+        while done < total {
+            let (end, inner) = prefix::chunk_plan(done, total, chunk, &cuts);
+            let grid_end = prefix::slice_end(done, total, chunk, &[]);
+            assert!(end > done && end <= grid_end, "slice {done}..{end} leaves the grid's {grid_end}");
+            assert!(inner.len() <= prefix::MAX_CHUNK_CUTS);
+            assert!(inner.windows(2).all(|w| w[0] < w[1]));
+            assert!(inner.iter().all(|&c| c > done && c < end), "a cut of {inner:?} is not inside {done}..{end}");
+            if end < grid_end {
+                // only a fifth cut of the chunk ends it early, and the slice then ends on that cut
+                assert_eq!(inner.len(), prefix::MAX_CHUNK_CUTS);
+                assert!(cuts.contains(&end));
+            }
+            taken.extend(inner);
+            if end < total && cuts.contains(&end) {
+                taken.push(end);
+            }
+            done = end;
+        }
+        let want: Vec<usize> = cuts.iter().copied().filter(|&c| c < total).collect();
+        assert_eq!(taken, want, "chunk {chunk}, total {total}, cuts {cuts:?}");
+    }
+}
+
 /// Donor's cut may be on the chunk grid, off the page grid, or inside the
 /// natural 1024-row slice. The suffix grid differs from the donor's.
 #[test]
@@ -223,6 +265,21 @@ fn cached_logits_and_full_state_equal_cold_at_grid_off_grid_and_mid_slice_cuts()
             }
             assert!(done < prompt.len());
         };
+        // The donor's slice may have run past the cut (a snapshot is taken inside the chunk): the state at the cut is that of a
+        // prefill whose grid ends a slice there.
+        m.end_slot(0);
+        let s = prefix::slice_with_cuts(
+            &mut m,
+            &mut a,
+            SliceRequest { slot: 0, prompt, done: 0, candidates: 32, cuts: &[], chunk: cut },
+        )
+        .unwrap();
+        assert_eq!(s.end, cut);
+        // The donor's MTP row AT the cut holds the donor's next token, so a snapshot does not keep it: the resumed slot owes that row
+        // and its first chunk writes it (the final digests below compare it with the cold run's).
+        if let Some(done) = m.mtp_done.get_mut(&0) {
+            assert_eq!(std::mem::replace(done, cut - 1), cut);
+        }
         let at_cut = digest(&mut m, 0, cut);
         prefix::restore(&mut m, &a, 1, &handle, cut).unwrap();
         // Host n-gram history is restored from the prompt at the beginning of the suffix slice.
@@ -230,6 +287,7 @@ fn cached_logits_and_full_state_equal_cold_at_grid_off_grid_and_mid_slice_cuts()
         let hist: Vec<i32> = prompt[from..cut].iter().map(|&x| x as i32).collect();
         m.ple_tok.store(1, from, &hist);
         assert_eq!(digest(&mut m, 1, cut), at_cut, "state at cut {cut}");
+        done = cut;
         let warm = loop {
             let s = prefix::slice_with_cuts(
                 &mut m,
@@ -293,8 +351,9 @@ fn backend_prefix_restore_then_ordinary_suffix_matches_cold_without_manual_ple_s
         let mut done = 0;
         let handle = loop {
             let step = b.prefill_slice_cuts(0, prompt, &[], done, 32, &[cut]);
-            assert!(step.step.row.is_none(), "cut prefix must not produce final logits");
             done = step.step.done;
+            // a snapshot inside the prompt's last chunk comes with the prompt's row, any other without one
+            assert_eq!(step.step.row.is_some(), done == total, "only the prompt's last slice gives candidates");
             if let Some(captured) = step.captured.into_iter().next() {
                 assert_eq!(captured.len, cut);
                 break captured.handle;

@@ -208,8 +208,8 @@ impl Admission {
         self.kv_in_use = self.kv_in_use.saturating_add(tokens); // tokens <= the pool's tokens when it is declared
         Ok(slot)
     }
-    /// The live slots and the tokens each was admitted for (prompt + max new tokens): what a slot may still claim pages for. The engine's
-    /// pool-page prefix cache keeps that many pages free for them (`Engine::pool_room`).
+    /// The live slots and the tokens each was admitted for (prompt + max new tokens): the most a slot can ever claim pages for. The
+    /// engine's pool-page prefix cache bounds what it keeps free for a slot by it (`Engine::pool_room`).
     pub fn reserved(&self) -> impl Iterator<Item = (usize, u64)> + '_ {
         self.slots.iter().enumerate().filter_map(|(i, s)| s.map(|(_, tokens)| (i, tokens)))
     }

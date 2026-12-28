@@ -47,7 +47,7 @@ pub fn render(s: &PrefixStats) -> String {
         &mut out,
         "rexl3_prefix_cache_evictions_total",
         c,
-        "Entries evicted (least recently used first, a prefix hit at least twice last).",
+        "Entries evicted (least recently used first, a prefix hit at least twice last; for a snapshot slot, those their conversation has passed before all others).",
         s.evictions,
     );
     put(
@@ -96,7 +96,13 @@ pub fn render(s: &PrefixStats) -> String {
             s.pool_pages,
         );
     }
-    put(&mut out, "rexl3_prefix_cache_bytes", g, "Bytes the entries hold (snapshot slots plus distinct pages).", s.bytes_held);
+    put(
+        &mut out,
+        "rexl3_prefix_cache_bytes",
+        g,
+        "Bytes of the cache's budget the entries hold (snapshot slots, plus distinct pages when the cache reserved pages).",
+        s.bytes_held,
+    );
     put(&mut out, "rexl3_prefix_cache_budget_bytes", g, "Bytes reserved for the cache at boot.", s.bytes_budget);
     put(&mut out, "rexl3_prefix_cache_hit_ratio", g, "Hits per lookup since boot.", format!("{:.6}", s.hit_rate()));
     out

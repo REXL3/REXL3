@@ -41,6 +41,7 @@ pub mod polish;
 pub mod predict;
 pub mod sense;
 pub mod source;
+pub mod splice;
 pub mod teacher;
 pub mod validate;
 

@@ -1,0 +1,59 @@
+{
+  "schema": "rexl3.architectures.v1",
+  "architectures": {
+    "sm_80": {
+      "compute_capability": "8.0",
+      "status": "unverified",
+      "notes": "Ampere (A100, A800). Compiles with nvcc 13.0.88; no serving run recorded yet."
+    },
+    "sm_86": {
+      "compute_capability": "8.6",
+      "status": "unverified",
+      "reference_host": "GeForce RTX 3090 (24 GiB), Ubuntu, driver 595",
+      "notes": "Ampere (GeForce RTX 30xx, RTX A6000). Compiles with nvcc 13.0.88; one run recorded: the reference host serves the Inkling-2-Mini pack on the stock engine, with no qualification receipt."
+    },
+    "sm_89": {
+      "compute_capability": "8.9",
+      "status": "unverified",
+      "notes": "Ada (GeForce RTX 40xx, L40S, RTX 6000 Ada). Compiles with nvcc 13.0.88; no serving run recorded yet."
+    },
+    "sm_90": {
+      "compute_capability": "9.0",
+      "status": "unverified",
+      "notes": "Hopper (H100, H200). Compiles with nvcc 13.0.88; no serving run recorded yet."
+    },
+    "sm_100": {
+      "compute_capability": "10.0",
+      "status": "unverified",
+      "notes": "Blackwell datacenter (B200, GB200). Compiles with nvcc 13.0.88; no serving run recorded yet."
+    },
+    "sm_120": {
+      "compute_capability": "12.0",
+      "status": "unverified",
+      "notes": "Blackwell GeForce (RTX 50xx). Compiles with nvcc 13.0.88; no serving run recorded yet."
+    },
+    "sm_121": {
+      "compute_capability": "12.1",
+      "status": "supported",
+      "reference_host": "NVIDIA GB10 (DGX Spark), Ubuntu 24.04 ARM64, driver 580",
+      "qualified_by": "the GB10 build and baseline gates and the nine-gate chain of every sealed release",
+      "notes": "The reference platform: the default of REXL3_CUDA_ARCH and the card the release gates run on."
+    }
+  },
+  "hosts": {
+    "x86_64": {
+      "status": "unverified",
+      "notes": "AMD64 and Intel 64 hosts. The installer has an Ubuntu 24.04 adapter for it; no install or doctor run on an x86_64 host is recorded yet."
+    },
+    "aarch64": {
+      "status": "supported",
+      "notes": "NVIDIA Grace (the GB10). The installer's reviewed adapter is Ubuntu 24.04 (DGX OS 7)."
+    }
+  },
+  "others": {
+    "amd": {
+      "status": "unsupported",
+      "reason": "REXL3's kernels are CUDA C++ compiled by nvcc; there is no HIP or ROCm path, so an AMD GPU cannot run it."
+    }
+  }
+}

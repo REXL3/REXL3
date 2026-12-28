@@ -35,6 +35,13 @@ checked against that revision's `NOTICE` and license files first.
   the replay kernel) and `src/tensorfold/cuda/kernels/gdn_prefill.cu` (the prefill `chain_kernel`); the conv, silu, l2norm
   and gating prep is a CUDA rewrite of the Triton `_gdn_pre` in `src/tensorfold/families/qwen3_5/cuda/glue.py`. `crates/cuda/src/gdn.rs` and
   `crates/cuda/tests/gdn.rs` are REXL3's own wrappers and tests for it.
+- `crates/cuda/csrc/gdp.cu` (the Gated DeltaProduct mixer of NemoChonk): the kernel layout follows `gdn.cu` above (a warp per group of
+  value rows, the committed state read-only in a window, the replay commit, the prefill chain with the state in registers), so the
+  parts of TensorFold that `gdn.cu` ports stand behind it as well. Its arithmetic (three delta-rule updates a token, the l2norm, the
+  gates, the output norm) is written from the model's published parameters and from a reading of Mistral's reference implementation,
+  used only as a specification: the vLLM fork `mistral/Mistral5-NemoChonk-Preview` (Apache-2.0, commit `16916ca`; its
+  `mistral_large5/nvidia/gdp*.py` and the `flash_linear_attention` recurrent form it vendors). No code from the fork is included.
+  `crates/cuda/src/gdp.rs` and `crates/cuda/tests/gdp.rs` are REXL3's own wrappers, host reference and tests.
 - `crates/cuda/csrc/attention.cu`, `crates/cuda/src/attention.rs`: paged KV cache and attention. The prefill kernel is
   a CUDA port of `src/tensorfold/cuda/kernels/prefill_attention.cu` (staging, swizzle, mma tile structure; ATen wrapper and
   the Triton-matching arithmetic removed), the mma / ldmatrix / cp.async helpers come from
@@ -233,6 +240,13 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## NemoChonk feed-forward kernels (`crates/cuda/csrc/nmc_ffn.cu`)
+
+`crates/cuda/csrc/nmc_ffn.cu` and `crates/cuda/src/nmc_ffn.rs` (the mixture-of-experts router, the tanh-clamped squared ReLU with its
+roundings, and the expert combine with the latent norm of NemoChonk) are written from the model's published parameters and from a
+reading of Mistral's reference implementation, used only as a specification: the vLLM fork `mistral/Mistral5-NemoChonk-Preview`
+(Apache-2.0, commit `16916ca`). No code from it is included.
+
 ## Image preprocessing (`crates/vision`)
 
 - The preprocessing pipeline (convert to RGB over white, `qwen2_smart_resize`, float32 normalization and the block-major patch
@@ -388,11 +402,41 @@ ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 POSSIBILITY OF SUCH DAMAGE.
 ```
 
+## NemoChonk wide residual (`crates/cuda/csrc/wres.cu`)
+
+`crates/cuda/csrc/wres.cu` and `crates/cuda/src/wres.rs` (the wide residual and the FP8 activation rounding of NemoChonk) are written
+from the model's published parameters and from a reading of Mistral's reference implementation, used only as a specification: the vLLM
+fork `mistral/Mistral5-NemoChonk-Preview` (Apache-2.0, commit `16916ca`). No code from it is included.
+
 ## Rust dependencies (crates.io)
 
 The binaries link crates from crates.io, each under its own licence (the licence ids named by the manifests of the linked crates: MIT, Apache-2.0, Unicode-3.0, ISC, Zlib, Unlicense, BSD-3-Clause, 0BSD, BSD-2-Clause, BSL-1.0, CDLA-Permissive-2.0). Their licence and notice files, verbatim from the checksum-verified package archive of every package in `Cargo.lock`, are in `sbom/DEPENDENCY_NOTICES.md`; the inventory (version, SPDX expression, archive sha256) is `sbom/cargo.cdx.json`. A distributed binary or image carries `sbom/DEPENDENCY_NOTICES.md` with it. `tools/dependency_notices.py` regenerates both from `Cargo.lock`, and CI checks that the committed copies match.
 
 Structured output (`response_format`, `crates/server/src/structured.rs`) uses the `llguidance` and `toktrie` crates (Microsoft, MIT, https://github.com/guidance-ai/llguidance) as unmodified dependencies, with the `lark` feature only; their licence text is in `sbom/DEPENDENCY_NOTICES.md` with the other crates.
+
+## NemoChonk sparse attention and indexer (`crates/cuda/csrc/nck_*.cu`)
+
+`crates/cuda/csrc/nck_dsa.cuh`, `nck_index.cu`, `nck_attn.cu` and `crates/cuda/src/nck_dsa.rs` (NemoChonk's FP8 KV and indexer-key
+rows, lightning indexer, top-2048 selection and 16/1/256 sparse multi-query attention) are written from the model's published
+parameters and from a reading of Mistral's reference implementation, used only as a specification: the vLLM fork
+`mistral/Mistral5-NemoChonk-Preview` (Apache-2.0, commit `16916ca`). No code from it is included.
+The indexer score's arithmetic order (four chained FP8 MMA k-steps of 32, heads combined in pairs with one fused
+multiply-add, then times the key scale) and the host's model of the MMA's accumulation follow the measured behaviour of that fork's DeepGEMM `sm120_fp8_mqa_logits` kernel
+(the vLLM DeepGEMM fork, MIT, pin `462baad0`), run as a black box and read as a specification; no code from it is included.
+
+## Tekken tokenizer and Mistral chat format (`crates/server/src/tekken.rs`, `pyjson.rs`, `formats/mistral.rs`)
+
+Written for this repository from the behaviour of three references; no code from them is included:
+
+- **mistral_common** (Mistral AI, Apache-2.0, https://github.com/mistralai/mistral-common), release `2.0.0rc1`: the `tekken.json`
+  file format, the request normalization and validation rules, and the v15 instruct layout. The differential test
+  (`crates/server/tests/tekken_tokenizer.rs`, `mistral_chat.rs`) compares token ids with its output.
+- **tiktoken** (OpenAI, MIT, https://github.com/openai/tiktoken), release `0.14.0`: the byte-pair merge order that
+  `mistral_common` tokenizes text with.
+- **vLLM**, the model authors' serving fork (Apache-2.0, https://github.com/mistral/Mistral5-NemoChonk-Preview, commit `16916ca`):
+  which request fields reach the tokenizer, and how a reply's `[THINK]` and `[TOOL_CALLS]` tokens are read.
+
+The Unicode class tables of the split pattern come from the `regex-syntax` crate, an unmodified dependency (see "Rust dependencies").
 
 ## Not code sources
 
@@ -425,6 +469,13 @@ weights. They keep the licence of the model they come from, not this repository'
   (<https://huggingface.co/tencent/Hy4-flash/blob/main/LICENSE>), which adds commercial terms for large model-as-a-service businesses. The
   licence text is reproduced verbatim in `crates/quant/testdata/hy_v4_flash/LICENSE.tencent-hy-1.0.txt`, and
   `crates/quant/testdata/hy_v4_flash/NOTICE.md` states for each file where it comes from and what was changed.
+
+- `testdata/nemochonk/params.json`: the unchanged `params.json` of `mistralai/NemoChonk-Nano-95B-A7B-Preview` at revision
+  `9cd610c3f4de49ebdaed5ca745acee74757713d6`, under the Mistral 5 Ecosystem Open-Weight License (the `LICENSE.md` of that repository),
+  a modified MIT licence which requires a separate commercial licence for model-as-a-service businesses and for groups above a revenue
+  threshold. The licence text is reproduced verbatim in `testdata/nemochonk/LICENSE.mistral-5-ecosystem.md`, and
+  `testdata/nemochonk/NOTICE.md` states for each file where it comes from and what was changed.
+  `testdata/nemochonk/config.json` is this project's own (the two names a pack's `config.json` carries).
 
 ## Dev evals: datasets and graders (not included)
 

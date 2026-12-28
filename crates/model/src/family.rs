@@ -195,6 +195,43 @@ pub const BUILT_COMPONENTS: &[&str] = &[
     "inkling2_routed_moe",
     "inkling2_dspark_drafter",
     "vision_inkling2",
+    // LFM3-1.7B / LFM3-VL-2B (`families::lfm3`): hybrid 13-conv / 6-full-attention / 5-sliding-attention trunk, the 14-layer
+    // vision tower and projector, the prefix rewind and the tree verify (`lfm3_ops.cu`, `dflash2.cu`, `families::lfm3::*`)
+    "lfm3_forward",
+    "lfm3_conv7",
+    "lfm3_gqa_gated",
+    "lfm3_tree_verify",
+    "vision_lfm3",
+    // NemoChonk-Nano-95B-A7B-Preview (`families::nemochonk`, docs/NEMOCHONK.md): the pack layout checked before a byte loads, the
+    // three residual streams, the Gated DeltaProduct mixer, the FP8 sparse attention over one KV head and its token indexer, the latent
+    // MoE, the dense feed-forward, the MTP drafter on the device and the trunk forward with its prefill, windows and engine. Each kernel
+    // is held to its host reference bit for bit with a row-invariance test and a golden in `scripts/gpu_gate.sh`; the forward and the
+    // drafter have their own goldens on a synthetic trunk, and both are gated against the reference teacher on the release pack (served
+    // and drafter KL with top-1 agreement; the table is in docs/NEMOCHONK.md). The vision tower has a row-invariance test and a golden of
+    // its kernels and is held to the reference's states block by block (docs/NEMOCHONK_VISION_CEILING.md).
+    "tensor_inventory_nemochonk",
+    "wide_residual_s3",
+    "gdp_h24_k128_v64",
+    "attention_q16kv1_fp8",
+    "dsa_token_index_fp8",
+    "latent_moe_top10_l768",
+    "dense_relu2_h12288",
+    "mtp_nemochonk",
+    "forward_nemochonk",
+    "vision_nemochonk",
+    // NemoChonk-Flash-422B-A24B-Preview, the same family at its own sizes on two nodes: the same three gates each, listed with their
+    // tests and figures in docs/NEMOCHONK.md, "Gates of the 422B model". Its vision tower is the 95B model's with a wider adapter, held
+    // to its own reference by `nemochonk_vision::flash_runs_free_within_the_floor`.
+    "tensor_inventory_nemochonk_d5632",
+    "wide_residual_s3_d5632",
+    "gdp_h40_k128_v64",
+    "attention_q32kv1_fp8",
+    "dsa_token_index8_fp8",
+    "latent_moe_top10_l1536",
+    "dense_relu2_h22528",
+    "mtp_nemochonk_d5632",
+    "forward_nemochonk_d5632",
+    "vision_nemochonk_d5632",
 ];
 
 /// Components of `required` that are not built, in the order given.
@@ -303,6 +340,14 @@ impl FamilyPlan {
     }
 }
 
+/// What `rexl3-serve --plan` asks a family for besides the options: the windows to plan (empty: `--max-model-len`), the expert rates
+/// to plan the pack at (empty: the pack's own) and whether the answer is JSON.
+pub struct PlanQuery<'a> {
+    pub windows: &'a [usize],
+    pub expert_bits: &'a [f64],
+    pub json: bool,
+}
+
 /// What `build` is given besides the plan.
 pub struct BuildCtx<'a> {
     pub options: &'a ServeOptions,
@@ -355,8 +400,26 @@ pub trait ModelFamily: Sync {
     fn refuse_knobs(&self) -> Result<(), ModelError> {
         Ok(())
     }
+    /// `rexl3-serve --plan`: the boot plan of the pack in `o.model_dir` (what the boot would hold and how many slots fit), printed
+    /// without loading a weight. **`None` unless a family builds one**: the server then refuses `--plan` for the family by name
+    /// ([`crate::serve::boot_plan`]).
+    fn boot_plan(&self, _o: &ServeOptions, _q: &PlanQuery<'_>) -> Option<Result<String, ModelError>> {
+        None
+    }
     /// Start this family's engine from a plan it produced. Runs on the engine thread (the CUDA context lives where it is used).
     fn build(&self, plan: FamilyPlan, ctx: &BuildCtx<'_>) -> Result<Box<dyn ServeEngine>, ModelError>;
+    /// [`ModelFamily::build`] given the pack gate's scan of the target and the draft (`serve::check_pack_dirs`), the boot's path. A family
+    /// that would open the same packs again builds from `scanned` instead. The default drops the scan before it builds, so a family that
+    /// does not take it holds no second scan's memory while it builds.
+    fn build_scanned(
+        &self,
+        plan: FamilyPlan,
+        ctx: &BuildCtx<'_>,
+        scanned: crate::serve::ScannedPacks,
+    ) -> Result<Box<dyn ServeEngine>, ModelError> {
+        drop(scanned);
+        self.build(plan, ctx)
+    }
     /// The family's image preprocessing for a server limited to `o.max_image_tokens` tokens an image: decode, canvas and token count, patch
     /// layout (`gb_vision::preprocessor::ImagePreprocessor`). `None` for a family with no vision component the server can feed.
     fn image_preprocessor(
@@ -388,6 +451,11 @@ pub trait ModelFamily: Sync {
     /// leaving this `false`: the start refuses an explicit non-default value for it by name instead of ignoring the flag. Opt in only when
     /// `build` honours the option (its records, scratch and row budget) and the row-invariance tests cover the widest window.
     fn window_rows_adjustable(&self) -> bool {
+        false
+    }
+    /// Whether the family sizes its KV pool by `ServeOptions::kv_tokens` (`--kv-tokens`). A family whose pool is one full window per slot leaves
+    /// this `false`: the start refuses the flag for it by name instead of ignoring it.
+    fn kv_tokens_adjustable(&self) -> bool {
         false
     }
     /// Whether the family proves the EXL3 format from its tensors instead of from `config.json`. A checkpoint whose config carries no
@@ -905,6 +973,8 @@ mod tests {
                 "bailing_moe_v3",
                 "inkling2_loop",
                 "qwen4_moe",
+                "lfm3",
+                "nemochonk",
                 "toy"
             ]
         );
@@ -937,6 +1007,18 @@ mod tests {
             }
         }
         assert_eq!(tokens.len(), 5);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn plan_is_refused_by_name_for_a_family_without_one() {
+        let one: Vec<&'static dyn ModelFamily> = vec![&TOY];
+        let reg = Registry::new(&one).unwrap();
+        let dir = dir_with("toy-plan", TOY_CONFIG);
+        let o = ServeOptions::new(dir.clone());
+        let q = PlanQuery { windows: &[], expert_bits: &[], json: false };
+        let e = crate::serve::boot_plan_in(&reg, &o, &q).unwrap_err().to_string();
+        assert!(e.contains("--plan: the toy family has no boot plan"), "{e}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1002,6 +1084,28 @@ mod tests {
         assert!(!TOY.window_rows_adjustable());
         assert!(crate::families::qwen::QwenFamily.window_rows_adjustable());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_family_that_fixes_its_kv_pool_refuses_kv_tokens_by_name() {
+        // the toy leaves `kv_tokens_adjustable` at its default: the flag must not be silently ignored, on any start
+        let toy: Vec<&'static dyn ModelFamily> = vec![&TOY];
+        let reg = Registry::new(&toy).unwrap();
+        let dir = dir_with("toy-kv-tokens", TOY_CONFIG);
+        let mut o = ServeOptions::new(dir.clone());
+        o.allow_unvalidated_pack = true; // a toy pack is not on the validated list
+        assert!(crate::serve::start_in(&reg, &o).is_ok());
+        o.kv_tokens = Some(65_536);
+        for e in [
+            crate::serve::start_in(&reg, &o).err().expect("refused").to_string(),
+            crate::serve::preflight_in(&reg, &o).unwrap_err().to_string(),
+        ] {
+            assert!(e.contains("--kv-tokens 65536 is not read by the toy family") && e.contains("drop --kv-tokens"), "{e}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+        // the shipped families that fix their pool
+        let fixed = crate::families::FAMILIES.iter().filter(|f| !f.kv_tokens_adjustable()).map(|f| f.id()).collect::<Vec<_>>();
+        assert_eq!(fixed, ["mimo_v2", "deepseek_v41", "inkling2_loop", "lfm3", "nemochonk"]);
     }
 
     #[test]
@@ -1071,7 +1175,9 @@ mod tests {
                 ("deepseek_v41", true),
                 ("bailing_moe_v3", true),
                 ("inkling2_loop", true),
-                ("qwen4_moe", true)
+                ("qwen4_moe", true),
+                ("lfm3", true),
+                ("nemochonk", true)
             ],
             "a family says true only when its snapshot and restore are proven cached == uncached (a new family starts at false; Flash-Next's bitwise GPU gate remains separate)"
         );
@@ -1250,7 +1356,9 @@ mod tests {
                 "deepseek_v41",
                 "bailing_moe_v3",
                 "inkling2_loop",
-                "qwen4_moe"
+                "qwen4_moe",
+                "lfm3",
+                "nemochonk"
             ]
         );
     }

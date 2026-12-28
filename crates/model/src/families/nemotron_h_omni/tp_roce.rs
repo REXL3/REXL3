@@ -776,6 +776,29 @@ impl RoceTp {
         Some(ZeroCopySwap { site, bytes, halves })
     }
 
+    /// [`RoceComm::split_swap`] on the step's largest site; `None` when the policy keeps messages of that size off RoCE, or the array fits
+    /// a single exchange (a plain swap serves). Both ranks answer alike: the policy and the sites are part of the boot fingerprint.
+    #[allow(clippy::too_many_arguments)]
+    pub fn split_swap(
+        &self,
+        src: &DevBuf,
+        dst: &mut DevBuf,
+        split: &DevBuf,
+        own: std::ops::Range<usize>,
+        rows: usize,
+        row_bytes: usize,
+        st: &Stream,
+    ) -> Option<Result<usize, CudaError>> {
+        let caps = self.roce.site_caps();
+        let cap = self.user_sites[SiteUser::Step as usize].iter().map(|&i| caps[i]).max()?;
+        if rows * row_bytes <= cap || cap < self.roce.config().bulk_min {
+            return None;
+        }
+        let site = self.route(cap)?;
+        self.count(SiteUser::Step, "split_swap", cap, true);
+        Some(self.roce.split_swap(site, src, dst, split, own, rows, row_bytes, st))
+    }
+
     /// Publish this rank's half of `z` and wait for the peer's (one block, no staging, no copy-out: `Mode::None`).
     pub fn publish_swap(&self, z: &ZeroCopySwap, st: &Stream) -> Result<(), CudaError> {
         self.count(SiteUser::PartSwap, "zc_swap", z.bytes, true);

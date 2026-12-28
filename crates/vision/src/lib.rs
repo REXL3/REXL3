@@ -16,6 +16,7 @@ pub mod layout;
 pub mod minicpmv;
 pub mod nemotron;
 pub mod nemotron_video;
+pub mod pixtral;
 pub mod posemb;
 pub mod preprocessor;
 pub mod resample;

@@ -1,12 +1,13 @@
 //! The MiniCPM-V-4.7 DSpark draft's block forward, stand-alone (E4a of `docs/MINICPMV4_7_INTEGRATION_PLAN.md`): stage-by-stage
 //! against the torch oracle (`tools/minicpm_v47/dspark_ref.py dump`), row invariance, chunk invariance, determinism, rollback ==
-//! replay, the visibility bound, the confidence chain and the Markov walk against host mirrors, plan == allocation, and the
-//! timing lane (`--ignored`).
+//! replay, the visibility bound, the confidence chain and the Markov walk against host mirrors, plan == allocation, the attention
+//! window deep in a context, and the timing lane (`--ignored`).
 //!
 //! Needs a device and, by environment (every test skips with `not run: ...` without them):
 //!   * `REXL3_DSPARK_DIR`: the draft the engine runs: an EXL3 draft pack (`.../draft-packs/dspark-6.00bpw`) or the bf16 checkpoint
 //!     (`.../dspark-hf`: the dense cuBLAS reference path); default the 6.0 bpw pack;
 //!   * `REXL3_DSPARK_TARGET_DIR`: the bf16 target checkpoint (its embedding table and lm_head); default `.../hf`;
+//!   * `REXL3_DSPARK_PACK`: the target's EXL3 pack, for its `lm_head` and embedding (with the draft, all the window's tests need);
 //!   * `REXL3_DSPARK_ORACLE`: a directory of oracle dumps (default `~/projects/minicpm-dspark/oracle`; made by
 //!     `dspark_ref.py dump --out-dir`). Dumps whose manifest names another draft than `REXL3_DSPARK_DIR` are ignored.
 //!
@@ -18,8 +19,8 @@ use gb_cuda::dspark::confidence_host;
 use gb_cuda::{device_available, DevBuf, Stream};
 use gb_model::families::minicpmv4_7::config::{DSparkConfig, MiniCpmConfig};
 use gb_model::families::minicpmv4_7::dspark::{
-    compare_with_plan, CtxDump, DenseTarget, DraftModel, DraftOptions, Head, HeadKind, Proposal, ProposeReq, StageDump,
-    WeightKind, BLOCK, HIDDEN, RANK,
+    attn_view, compare_with_plan, CtxDump, DenseTarget, DraftModel, DraftOptions, Head, HeadKind, Proposal, ProposeReq,
+    StageDump, WeightKind, BLOCK, HIDDEN, RANK,
 };
 use gb_model::families::minicpmv4_7::memory::allocations;
 use gb_sampling::Sampling;
@@ -36,14 +37,21 @@ fn home() -> PathBuf {
     PathBuf::from(std::env::var_os("HOME").expect("HOME"))
 }
 
+fn draft_dir() -> PathBuf {
+    std::env::var_os("REXL3_DSPARK_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home().join("models/minicpm-v-4.7-35b-a3b/draft-packs/dspark-6.00bpw"))
+}
+
 fn dirs() -> Option<(PathBuf, PathBuf, PathBuf)> {
     if !device_available() {
         eprintln!("not run: no CUDA device");
         return None;
     }
-    let m = home().join("models/minicpm-v-4.7-35b-a3b");
-    let draft = std::env::var_os("REXL3_DSPARK_DIR").map(PathBuf::from).unwrap_or_else(|| m.join("draft-packs/dspark-6.00bpw"));
-    let target = std::env::var_os("REXL3_DSPARK_TARGET_DIR").map(PathBuf::from).unwrap_or_else(|| m.join("hf"));
+    let draft = draft_dir();
+    let target = std::env::var_os("REXL3_DSPARK_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home().join("models/minicpm-v-4.7-35b-a3b/hf"));
     let oracle = std::env::var_os("REXL3_DSPARK_ORACLE")
         .map(PathBuf::from)
         .unwrap_or_else(|| home().join("projects/minicpm-dspark/oracle"));
@@ -317,8 +325,8 @@ fn stages_match_the_torch_oracle() {
 
 #[test]
 fn plan_equals_allocation() {
-    let Some((draft, _target, _)) = dirs() else { return };
-    let tcfg = MiniCpmConfig::from_dir(&home().join("models/minicpm-v-4.7-35b-a3b/hf")).expect("target config");
+    let Some((draft, target, _)) = dirs() else { return };
+    let tcfg = MiniCpmConfig::from_dir(&target).expect("target config");
     let dcfg = DSparkConfig::from_dir(&draft).unwrap();
     for pages in [1usize, 17, 64] {
         let kv = gb_model::families::minicpmv4_7::dspark::DraftKv::new(2, pages, 8).unwrap();
@@ -738,6 +746,191 @@ fn the_exl3_head_never_proposes_a_pad_id() {
         100.0 * agree as f64 / total as f64,
         total / BLOCK
     );
+}
+
+// ----------------------------------------------------------------------------------------------------- the attention window
+
+const TAP_ROW: usize = TAPS.len() * HIDDEN;
+
+/// The draft in its serving shape, behind the target pack's EXL3 head and embedding. The checks below compare the draft with itself, so
+/// the tap rows are made here ([`noise`]) and no oracle is needed.
+struct DeepRig {
+    dm: DraftModel,
+    embed: DevBuf,
+    head: gb_cuda::exl3_linear::Exl3Weights,
+    st: Stream,
+}
+
+impl DeepRig {
+    fn new(slots: usize, streams: usize) -> Option<Self> {
+        if !device_available() {
+            eprintln!("not run: no CUDA device");
+            return None;
+        }
+        let draft = draft_dir();
+        if !draft.join("config.json").exists() {
+            eprintln!("not run: no draft directory at {}", draft.display());
+            return None;
+        }
+        let Some((embed, head)) = load_exl3_target() else {
+            eprintln!("not run: no target pack (REXL3_DSPARK_PACK)");
+            return None;
+        };
+        let cfg = DSparkConfig::from_dir(&draft).expect("draft config");
+        let head_kind = HeadKind::Exl3 { bits: head.bits };
+        let opts = DraftOptions { pages: 128, head_stride: head.n, head: head_kind, ..options(slots, streams) };
+        let (dm, _) = DraftModel::new(&cfg, &draft, opts).expect("draft");
+        if dm.weight_kind() == WeightKind::Dense {
+            eprintln!("not run: the dense draft's GEMM is not row invariant");
+            return None;
+        }
+        Some(Self { dm, embed, head, st: Stream::new().unwrap() })
+    }
+
+    /// Slot `slot` anew on pages of its own, holding the context rows `taps`.
+    fn fill(&mut self, slot: usize, taps: &[u16]) {
+        let rows = taps.len() / TAP_ROW;
+        self.dm.begin_slot(slot, &blocks_for(rows + BLOCK, (slot * 32) as u32)).unwrap();
+        self.dm.ingest_taps(slot, 0, rows, &DevBuf::from_slice(taps).unwrap(), 0, &self.st).unwrap();
+        self.st.sync().unwrap();
+    }
+
+    /// A round over `slots` at their committed lengths, every stage read back (never a graph).
+    fn round(&mut self, slots: &[usize]) -> Run {
+        let g = greedy();
+        let reqs: Vec<ProposeReq> =
+            slots.iter().map(|&slot| ProposeReq { slot, anchor: 1000, p: self.dm.len(slot), sampling: &g }).collect();
+        let mut dump = StageDump::default();
+        let head = Head::Exl3 { w: &self.head, valid: VOCAB };
+        let props = self.dm.propose_debug(&self.embed, &head, &reqs, 64, &self.st, Some(&mut dump)).unwrap();
+        Run { props, dump }
+    }
+
+    /// The round the server runs: a captured graph.
+    fn served_round(&mut self, slots: &[usize]) -> Vec<Proposal> {
+        let g = greedy();
+        let reqs: Vec<ProposeReq> =
+            slots.iter().map(|&slot| ProposeReq { slot, anchor: 1000, p: self.dm.len(slot), sampling: &g }).collect();
+        self.dm.propose(&self.embed, &Head::Exl3 { w: &self.head, valid: VOCAB }, &reqs, 64, &self.st).unwrap()
+    }
+}
+
+/// `rows` tap rows of fixed noise, bf16 of size 0.5 to 2 and either sign; another `seed`, other rows.
+fn noise(rows: usize, seed: u64) -> Vec<u16> {
+    let mut out = Vec::with_capacity(rows * TAP_ROW);
+    let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    while out.len() < rows * TAP_ROW {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        out.extend((0..4).map(|i| ((z >> (16 * i)) as u16 & 0x80ff) | 0x3f00));
+    }
+    out
+}
+
+/// Where the window starts: no bit of a round depends on a context row before the view's first page, and the first row of that page
+/// is seen. A context of 2,303 rows is seen from its first row, one of 2,304 is not.
+#[test]
+fn a_block_sees_its_window_and_nothing_older() {
+    let Some(mut r) = DeepRig::new(2, 1) else { return };
+    for (p, start) in [(2303, 0), (2304, 256), (5000, 2816)] {
+        assert_eq!(attn_view(&blocks_for(p + BLOCK, 0), p).1, start, "a block at {p}");
+        let taps = noise(p, 1);
+        r.fill(0, &taps);
+        let whole = r.round(&[0]);
+        if start > 0 {
+            let mut older = noise(start, 2);
+            older.extend_from_slice(&taps[start * TAP_ROW..]);
+            r.fill(1, &older);
+            same_bits(&whole, 0, &r.round(&[1]), 0, &format!("{p} rows, all before {start} replaced"));
+        }
+        let mut first = taps.clone();
+        first[start * TAP_ROW..(start + 1) * TAP_ROW].copy_from_slice(&noise(1, 3));
+        r.fill(1, &first);
+        let other = r.round(&[1]);
+        assert!(stage_row(&whole.dump, 0).0 != stage_row(&other.dump, 0).0, "{p} rows: the round does not see row {start}");
+    }
+}
+
+/// Streams of one round have views of their own: a deep one and two short ones, in any order, give what each gives alone. Direct
+/// rounds first, then the served ones, which replay one graph over all three.
+#[test]
+fn deep_and_short_streams_share_a_round() {
+    let Some(mut r) = DeepRig::new(3, 3) else { return };
+    for (slot, rows) in [(0, 5000), (1, 300), (2, 2100)] {
+        r.fill(slot, &noise(rows, 10 + slot as u64));
+    }
+    let alone: Vec<Run> = (0..3).map(|s| r.round(&[s])).collect();
+    for order in [[0, 1, 2], [2, 0, 1], [1, 2, 0]] {
+        let run = r.round(&order);
+        for (i, &s) in order.iter().enumerate() {
+            same_bits(&alone[s], 0, &run, i, &format!("slot {s} in the round {order:?}"));
+        }
+    }
+    for order in [[0, 1, 2], [2, 0, 1], [1, 2, 0], [0, 1, 2]] {
+        for (got, &s) in r.served_round(&order).iter().zip(&order) {
+            assert_eq!(*got, alone[s].props[0], "slot {s} in the served round {order:?}");
+        }
+    }
+}
+
+/// A rollback over the edge where the window leaves a page brings that page back, and the replay takes it away again.
+#[test]
+fn a_rollback_over_a_page_edge_restores_the_earlier_view() {
+    let Some(mut r) = DeepRig::new(2, 1) else { return };
+    let taps = noise(2310, 20);
+    r.fill(0, &taps);
+    let before = r.round(&[0]);
+    r.dm.rollback(0, 2300).unwrap();
+    let back = r.round(&[0]);
+    r.fill(1, &taps[..2300 * TAP_ROW]);
+    same_bits(&back, 0, &r.round(&[1]), 0, "rolled back to 2,300 rows == a slot that never held more");
+    r.dm.ingest_taps(0, 2300, 10, &DevBuf::from_slice(&taps).unwrap(), 2300, &r.st).unwrap();
+    same_bits(&before, 0, &r.round(&[0]), 0, "replayed to 2,310 rows == the first round");
+}
+
+/// What a prefix-cache restore does to the draft: a slot takes over the pages and the length of rows another slot wrote.
+#[test]
+fn a_slot_on_shared_pages_drafts_what_the_writer_of_the_rows_drafts() {
+    let Some(mut r) = DeepRig::new(2, 1) else { return };
+    r.fill(0, &noise(5000, 30));
+    let writer = r.round(&[0]);
+    r.dm.begin_slot(1, &blocks_for(5000 + BLOCK, 0)).unwrap();
+    r.dm.adopt_len(1, 5000).unwrap();
+    same_bits(&writer, 0, &r.round(&[1]), 0, "restored == written");
+}
+
+/// The served round replays a captured graph. Rounds at other depths replay the same one on other pages, so it must read each
+/// round's own view; from a full window on, every depth shares one graph.
+#[test]
+fn the_captured_block_reads_the_view_of_its_own_round() {
+    let Some(mut r) = DeepRig::new(2, 1) else { return };
+    if std::env::var("REXL3_DSPARK_GRAPH").is_ok_and(|v| v == "0") {
+        eprintln!("not run: REXL3_DSPARK_GRAPH=0 runs the block without graphs");
+        return;
+    }
+    let taps = noise(7600, 40);
+    let mut graphs = Vec::new();
+    for p in [300, 2303, 2304, 2600, 5000, 7600] {
+        r.fill(0, &taps[..p * TAP_ROW]);
+        let direct = r.round(&[0]);
+        for pass in ["first", "second"] {
+            assert_eq!(r.served_round(&[0]), direct.props, "{p} rows, {pass} served round");
+        }
+        graphs.push(r.dm.graph_count());
+    }
+    assert_eq!(graphs, [1, 2, 2, 2, 2, 2], "graphs captured after each depth");
+    // two depths of one graph in turn, with no direct round in between that could leave the right view behind
+    r.fill(0, &taps[..2304 * TAP_ROW]);
+    r.fill(1, &noise(5000, 41));
+    let direct = [r.round(&[0]).props, r.round(&[1]).props];
+    assert_ne!(direct[0], direct[1], "the two slots must draft differently for this to show anything");
+    for slot in [0, 1, 0, 1] {
+        assert_eq!(r.served_round(&[slot]), direct[slot], "slot {slot}, served in turn");
+    }
+    assert_eq!(r.dm.graph_count(), 2, "both depths replay the graph that was there");
 }
 
 // ----------------------------------------------------------------------------------------------------- timing

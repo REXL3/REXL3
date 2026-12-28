@@ -12,8 +12,13 @@
 //!   norms K per head with `k_norm`, rotates it at position `p` and stores K and V in its page.
 //! * **Block.** 15 rows `[anchor, mask x 14]` at positions `P .. P + 14`, `P` = the committed length (the number of positions whose
 //!   taps exist: the anchor is the last sampled token, which the target has not processed). Rows are the TARGET's embedding rows
-//!   (the mask id 248,076 is a row of its table). Each row writes its K/V at its true position and sees every key in `[0, P + 15)`:
-//!   the block is NON-causal and every row's visibility bound is `P + 14`.
+//!   (the mask id 248,076 is a row of its table). Each row writes its K/V at its true position and sees every key from the start of
+//!   the window to `P + 14`: the block is NON-causal and all of its rows see the same keys.
+//! * **Window.** A block attends over the last [`ATTN_WINDOW`] context rows, rounded out to whole pages, and over itself
+//!   ([`attn_view`]). The checkpoint declares full attention, which is the same thing up to 2,303 context rows; past that the whole
+//!   context costs the draft its accuracy and its speed (section 18 of the plan has the measurements). The window is the page table
+//!   and the bound the attention reads, nothing else: rows keep their true positions in the rotary, and context rows are written for
+//!   every position, so the pages a prefix snapshot shares are complete.
 //! * **Layer.** pre-norm Qwen3 layer with plain-gamma norms (`y = x / rms * w`), q/k per-head norms, rotary over the whole 256-wide
 //!   head (theta 1e7, rotate-half pairs `(d, d + 128)`, one-dimensional positions: `glue::attn_prep` at rotary 256), 8 query /
 //!   2 KV heads, silu MLP 6,144.
@@ -73,6 +78,28 @@ pub const CHUNK_ROWS: usize = 128;
 /// Attention chunk of the decode kernel (`CHUNK` in attention.cu): the window is `ceil(context / 512)` chunks and only that count
 /// reaches the kernel, so a window rounded up to whole chunks is the same launch as the exact window (and one graph serves all of it).
 const ATTN_CHUNK: usize = 512;
+
+/// Context rows a block sees: the last this many before it, and the rest of the page the first of them is in. The size the DFlash2
+/// drafts declare. Half of it loses short texts it has to recite; twice and four times it were slower on every text of 64,000 tokens
+/// and more (section 18 of the plan).
+pub const ATTN_WINDOW: usize = 2048;
+/// Keys the widest block sees: the window, the rest of its first page and the block.
+pub const MAX_VIEW: usize = ATTN_WINDOW + PAGE_TOKENS as usize - 1 + BLOCK;
+/// Pages the widest block sees.
+const VIEW_PAGES: usize = MAX_VIEW.div_ceil(PAGE_TOKENS as usize);
+
+/// What a block with its anchor at position `p` attends over: the pages of its slot's list `blocks` that hold the window and the
+/// block, and the position the first of them starts at. `blocks` must reach position `p + 14`.
+pub fn attn_view(blocks: &[u32], p: usize) -> (&[u32], usize) {
+    let page = PAGE_TOKENS as usize;
+    let first = p.saturating_sub(ATTN_WINDOW) / page;
+    (&blocks[first..(p + BLOCK).div_ceil(page)], first * page)
+}
+
+/// Keys the block's attention is sized for when a slot holds at most `max_context` context rows.
+fn view_cap(max_context: usize) -> usize {
+    (max_context + BLOCK).min(MAX_VIEW)
+}
 
 /// The attention window a captured block is keyed on: `max_ctx` rounded up to whole decode-kernel chunks, capped at `ctx_cap`.
 pub fn graph_attn_window(max_ctx: usize, ctx_cap: usize) -> usize {
@@ -317,12 +344,15 @@ impl Weights {
 
 // ------------------------------------------------------------------------------------------------------------ the KV pool
 
-/// The draft's paged K/V: five layers' pages (`AttnShape::Q8Kv2`) addressed by one block table with a row per slot. Page ids are the
+/// The draft's paged K/V: five layers' pages (`AttnShape::Q8Kv2`) addressed by block tables with a row per slot. Page ids are the
 /// engine's (the target's page ids), so the pool holds `pages` pages exactly like the target's.
 pub struct DraftKv {
     pub layers: Vec<PagedKv>,
     pub pages: usize,
+    /// Every page of every slot: where rows are written.
     table: BlockTable,
+    /// The pages the running round's blocks attend over ([`attn_view`]), rewritten every round.
+    view: BlockTable,
     slot_blocks: Vec<Vec<u32>>,
 }
 
@@ -334,7 +364,8 @@ impl DraftKv {
         let layers = (0..LAYERS).map(|_| PagedKv::with_shape(pages, ATTN)).collect::<Result<Vec<_>, _>>()?;
         let slot_blocks = vec![Vec::new(); slots];
         let table = BlockTable::from_host(&slot_blocks, max_blocks)?;
-        Ok(Self { layers, pages, table, slot_blocks })
+        let view = BlockTable::from_host(&slot_blocks, max_blocks.min(VIEW_PAGES))?;
+        Ok(Self { layers, pages, table, view, slot_blocks })
     }
 
     /// Bytes of every K and V buffer.
@@ -487,7 +518,7 @@ pub struct DraftOptions {
     pub max_streams: usize,
     /// Most tap rows one chunk of `ingest_taps` takes (longer inputs are cut into chunks of this size).
     pub max_ctx_rows: usize,
-    /// Positions the attention workspace is sized for.
+    /// Context rows a slot may hold.
     pub max_context: usize,
     /// Blocks per slot of the table (the engine's `max_blocks`); `max_context + 15` must fit.
     pub max_blocks: usize,
@@ -717,7 +748,7 @@ fn block_forward(
             )?;
         }
         attention::kv_write(&bk.k2, &bk.v, &bk.kv_rows, &kv.table, &mut kv.layers[l], rows, st)?;
-        attention::attn_decode(&bk.q2, &kv.layers[l], &kv.table, &bk.att_rows, rows, &mut bk.att, max_ctx, &mut bk.attn_ws, st)?;
+        attention::attn_decode(&bk.q2, &kv.layers[l], &kv.view, &bk.att_rows, rows, &mut bk.att, max_ctx, &mut bk.attn_ws, st)?;
         lin_rows(&layer.o, &bk.att, &mut bk.o, rows, sc, st)?;
         // x = bf16(o + x) is the residual after attention; h = post_attention_layernorm(x)
         unsafe {
@@ -909,7 +940,7 @@ impl DraftModel {
             g: z(rows * INTERMEDIATE * 2)?,
             u: z(rows * INTERMEDIATE * 2)?,
             sw: z(rows * INTERMEDIATE * 2)?,
-            attn_ws: z(attention::decode_workspace_bytes_for(ATTN, rows, opts.max_context + BLOCK))?,
+            attn_ws: z(attention::decode_workspace_bytes_for(ATTN, rows, view_cap(opts.max_context)))?,
             logits: z(rows * hs * 2)?,
             logits16: z(if dense_head { rows * hs * 2 } else { 16 })?,
             head_xh: z(if dense_head { rows * HIDDEN * 2 } else { 16 })?,
@@ -1002,6 +1033,11 @@ impl DraftModel {
         self.w.kind
     }
 
+    /// Captured graphs of the block forward: one per round shape and attention window met so far.
+    pub fn graph_count(&self) -> usize {
+        self.graphs.len()
+    }
+
     /// Bytes of the weights (EXL3 trellis and scales or dense fp16, norms, Markov tables, confidence head).
     pub fn weight_bytes(&self) -> usize {
         self.w.bytes()
@@ -1051,8 +1087,8 @@ impl DraftModel {
         Ok(())
     }
 
-    /// Roll the committed length of `slot` back to `len` rows. Exact and free: rows past `len` are never read (every block row's
-    /// bound is `P + 14` with `P` the new committed length, and the block rewrites `P ..= P + 14` before its attention), and the
+    /// Roll the committed length of `slot` back to `len` rows. Exact and free: rows past `len` are never read (a block sees nothing
+    /// past `P + 14` with `P` the new committed length, and it rewrites `P ..= P + 14` before its attention), and the
     /// replay of the same taps rewrites the same bits.
     pub fn rollback(&mut self, slot: usize, len: usize) -> Result<(), ModelError> {
         match self.len.get(slot) {
@@ -1404,13 +1440,20 @@ impl DraftModel {
         let rows = n * BLOCK;
         let mask = self.cfg.mask_token_id as i32;
         let (mut ids, mut pos, mut kv_slot, mut att_pos) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut views = vec![Vec::new(); self.opts.slots];
+        let mut max_ctx = 0;
         for r in reqs {
+            // the attention finds a key by its place in the view; everything else keeps the row's own position
+            let (pages, start) = attn_view(&self.kv.slot_blocks[r.slot], r.p);
+            views[r.slot] = pages.to_vec();
+            let keys = r.p + BLOCK - start;
+            max_ctx = max_ctx.max(keys);
             ids.push(r.anchor as i32);
             ids.extend(std::iter::repeat_n(mask, BLOCK - 1));
             for j in 0..BLOCK {
                 pos.push((r.p + j) as i32);
                 kv_slot.push(r.slot as i32);
-                att_pos.push((r.p + BLOCK - 1) as i32); // every row sees the whole block: the bound is the last row's position
+                att_pos.push((keys - 1) as i32); // every row sees the whole block: the bound is the last row's place
             }
         }
         let anchors: Vec<i32> = reqs.iter().map(|r| r.anchor as i32).collect();
@@ -1426,15 +1469,15 @@ impl DraftModel {
                 pad: 0,
             })
             .collect();
-        let max_ctx = reqs.iter().map(|r| r.p).max().unwrap_or(0) + BLOCK;
 
-        let ctx_cap = self.opts.max_context + BLOCK;
+        let ctx_cap = view_cap(self.opts.max_context);
         let Self { cfg, w, kv, sc, bk, poison_pad, graphs, use_graphs, refusals, .. } = self;
         bk.ids.upload(&ids)?;
         bk.pos.upload(&pos)?;
         bk.anchors.upload(&anchors)?;
         bk.kv_rows.upload(&kv_slot, &pos)?;
         bk.att_rows.upload(&kv_slot, &att_pos)?;
+        kv.view.upload(&views)?;
         bk.walk.upload(&walks)?;
         let rd = |b: &DevBuf, n: usize| -> Result<Vec<u16>, ModelError> {
             let mut v = vec![0u16; n];

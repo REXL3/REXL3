@@ -158,6 +158,9 @@ impl ModelFamily for GlmFamily {
         image_preprocessor(dir, o)
     }
 
+    fn kv_tokens_adjustable(&self) -> bool {
+        true
+    }
     /// GLM snapshots the KDA state and conv history, the indexer's ring tail, the NextN drafter's carry and the KV pages of a prompt (`engine::build_engine`,
     /// `prefix.rs`; proven cached == uncached by `crates/model/tests/glm_prefix.rs` and `glm_prefix_engine.rs`, evidence in `docs/GLM53.md` "Prefix cache").
     fn prefix_cache(&self) -> bool {

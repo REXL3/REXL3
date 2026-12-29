@@ -379,18 +379,21 @@ impl gb_vision::preprocessor::ImagePreprocessor for Inkling2Preprocessing {
         let resized = gb_vision::resize::bicubic_rgb(&img.data, img.width, img.height, cw, ch);
         let p = self.native_patch;
         let (gh, gw) = (plan.grid.1, plan.grid.2); // native patch grid
+        let normalized: [[u16; 256]; 3] = std::array::from_fn(|c| {
+            // Round each possible byte once using this channel's statistics.
+            std::array::from_fn(|byte| gb_vision::f32_to_f16_bits((byte as f32 / 255.0 - self.mean[c]) / self.std[c]))
+        });
         let mut patches = Vec::with_capacity(gh * gw * INKLING2_PATCH_DIM);
         for pr in 0..gh {
             for pc in 0..gw {
                 for dy in 0..p {
-                    for dx in 0..p {
-                        let y = pr * p + dy;
-                        let x = pc * p + dx;
-                        let at = (y * cw + x) * 3;
-                        for c in 0..3 {
-                            let v = (resized[at + c] as f32 / 255.0 - self.mean[c]) / self.std[c];
-                            patches.push(gb_vision::f32_to_f16_bits(v));
-                        }
+                    let start = ((pr * p + dy) * cw + pc * p) * 3;
+                    for rgb in resized[start..start + p * 3].chunks_exact(3) {
+                        patches.extend_from_slice(&[
+                            normalized[0][rgb[0] as usize],
+                            normalized[1][rgb[1] as usize],
+                            normalized[2][rgb[2] as usize],
+                        ]);
                     }
                 }
             }
@@ -435,6 +438,27 @@ pub fn family_image_preprocessor(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn inkling2_normalizes_every_byte_per_channel_in_native_patch_order() {
+        use gb_vision::preprocessor::ImagePreprocessor;
+
+        let pp = Inkling2Preprocessing::new([0.1, 0.5, 0.85], [0.2, 0.35, 0.7], 2).unwrap();
+        let (width, height) = (80, 40);
+        let data = (0..width * height * 3).map(|i| i as u8).collect();
+        let img = gb_vision::Rgb { width, height, data };
+        let out = pp.preprocess(&img).unwrap();
+        assert_eq!(out.size, (width, height));
+        assert_eq!(out.patches.len(), img.data.len());
+        let p = INKLING2_NATIVE_PATCH;
+        for (i, &byte) in img.data.iter().enumerate() {
+            let (x, y, c) = (i / 3 % width, i / 3 / width, i % 3);
+            let patch = (y / p) * (width / p) + x / p;
+            let offset = patch * INKLING2_PATCH_DIM + (y % p * p + x % p) * 3 + c;
+            let value = (byte as f32 / 255.0 - pp.mean[c]) / pp.std[c];
+            assert_eq!(out.patches[offset], gb_vision::f32_to_f16_bits(value));
+        }
+    }
 
     #[test]
     fn with_max_images_scales_the_aggregate_budget_and_leaves_the_rest_alone() {

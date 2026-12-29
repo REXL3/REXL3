@@ -624,6 +624,8 @@ Shared engine changes are their own pull request, separate from family work.
   maintainer review and approval. The role gives no write access: contributors still open pull requests from a fork.
   Until the isolated per-run container is in place, only their pull requests are run on our GPUs (layer 4 in
   section 10.3). A maintainer grants or removes the role.
+- **Project board.** A maintainer can also give a holder of the contributor role write access to the project board, which
+  is not public. [docs/BOARD.md](docs/BOARD.md) says how to use it and who changes what.
 - **Stale rule:** a pull request or issue waiting on its author for 21 days without a reply is closed with a note that
   it can be reopened at any time. Waiting on a maintainer never makes it stale.
 - Triage automation labels, de-duplicates and summarises. It never runs submitted code, never approves or merges, and

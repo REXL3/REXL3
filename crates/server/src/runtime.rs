@@ -960,6 +960,33 @@ mod admission_tests {
     }
 
     #[test]
+    fn a_cancel_run_counts_each_live_ticket_once_and_stops_at_drain() {
+        let mut pool = Pool::new(4096, 1);
+        let mut lp = Loop::default();
+        let m = Metrics::default();
+        lp.queue.push_back(queued(1, 10, 1));
+        admit(&mut pool, &mut lp, &m, Backfill::default());
+        let (out, mut reply) = oneshot::channel();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut score = queued(3, 1, 0);
+        score.score = Some((ScoreRequest { prompt: vec![1], cache: false, all_rows: false }, None, out, deadline));
+        lp.queue.extend([queued(2, 10, 1), score, queued(4, 10, 1), queued(5, 10, 1)]);
+
+        let mut cmds: Vec<_> = (100..150).map(Cmd::Cancel).collect();
+        cmds.extend([Cmd::Cancel(1), Cmd::Cancel(3), Cmd::Cancel(5), Cmd::Cancel(1), Cmd::Drain { deadline }, Cmd::Cancel(2)]);
+        let mut cmds = cmds.into_iter();
+        cancel_run(&mut pool, &mut lp, &m, 3, &mut cmds);
+
+        assert!(matches!(cmds.next(), Some(Cmd::Drain { .. })));
+        assert_eq!(tickets(&lp), [2, 4]);
+        assert!(matches!(reply.try_recv(), Err(oneshot::error::TryRecvError::Closed)));
+        assert!(!pool.busy());
+        assert!(lp.admitted.is_empty() && lp.streams.is_empty());
+        assert_eq!(m.cancelled.load(Ordering::Relaxed), 3);
+        assert_eq!(m.decisions_cancelled.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
     fn default_policy_holds_the_line_behind_a_blocked_128k_head() {
         let (mut pool, _running, mut lp) = blocked_head();
         let before = pool.admitted.len();
@@ -1022,6 +1049,50 @@ mod admission_tests {
         admit(&mut pool, &mut lp, &Metrics::default(), policy);
         assert_eq!(pool.admitted[before..].to_vec(), vec![39_488, 131_072], "the head goes once its room is free");
         assert_eq!(tickets(&lp), vec![3]);
+    }
+
+    #[test]
+    fn a_cancel_burst_closes_queued_and_admitted_replies_in_command_order() {
+        use std::future::Future;
+        use std::task::{Context, Wake, Waker};
+
+        struct Notice(Ticket, Arc<Mutex<Vec<Ticket>>>);
+        impl Wake for Notice {
+            fn wake(self: Arc<Self>) {
+                self.1.lock().unwrap().push(self.0);
+            }
+        }
+
+        let mut pool = Pool::new(4096, 1);
+        let mut lp = Loop::default();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let mut replies = Vec::new();
+        for ticket in [1, 2, 3] {
+            let (out, mut reply) = oneshot::channel();
+            let waker = Waker::from(Arc::new(Notice(ticket, order.clone())));
+            assert!(std::pin::Pin::new(&mut reply).poll(&mut Context::from_waker(&waker)).is_pending());
+            replies.push(reply);
+            if ticket == 2 {
+                let id = pool.submit_deferred(request(1, 0)).unwrap();
+                lp.admitted.insert(ticket, id);
+                lp.scores.insert(id, ScoreStream { ticket, out, deadline, charged: 0 });
+            } else {
+                let mut q = queued(ticket, 1, 0);
+                q.score = Some((ScoreRequest { prompt: vec![1], cache: false, all_rows: false }, None, out, deadline));
+                lp.queue.push_back(q);
+            }
+        }
+        lp.queue.extend((4..260).rev().map(|t| queued(t, 1, 1)));
+        let mut cmds = vec![Cmd::Cancel(2), Cmd::Cancel(3), Cmd::Cancel(1)];
+        cmds.extend((300..400).map(Cmd::Cancel));
+        cmds.extend([Cmd::Drain { deadline }, Cmd::Cancel(5)]);
+        let mut cmds = cmds.into_iter();
+        cancel_run(&mut pool, &mut lp, &Metrics::default(), 3, &mut cmds);
+
+        assert_eq!(*order.lock().unwrap(), [3, 2, 1]);
+        assert!(matches!(cmds.next(), Some(Cmd::Drain { .. })));
+        assert!(lp.queue.iter().map(|q| q.ticket).eq((4..260).rev()));
     }
 
     #[test]
@@ -1137,13 +1208,15 @@ fn run(engine: &mut dyn ServeEngine, rx: &Receiver<Cmd>, lp: &mut Loop, m: &Metr
         while let Ok(c) = rx.try_recv() {
             cmds.push(c);
         }
-        for c in cmds {
+        let mut cmds = cmds.into_iter();
+        while let Some(c) = cmds.next() {
             match c {
                 Cmd::Shutdown => {
                     engine.abort_all();
                     fail_everything(lp, SeqError::new(FailKind::Shutdown, "the server is shutting down"));
                     return Exit::Stopped;
                 }
+                Cmd::Cancel(t) if batch_cancels(&lp.queue, t, cmds.as_slice()) => cancel_run(engine, lp, m, t, &mut cmds),
                 Cmd::Cancel(t) => cancel(engine, lp, m, t),
                 Cmd::Drain { deadline } => start_drain(lp, m, deadline),
                 Cmd::Submit { ticket, deadline, req, events, ack } => {
@@ -1571,14 +1644,85 @@ fn expire_queue(lp: &mut Loop, m: &Metrics, cfg: &RuntimeConfig) {
     }
 }
 
+// Small queues and short runs are cheaper to scan. A head removal is already constant time.
+fn batch_cancels(queue: &VecDeque<Queued>, first: Ticket, rest: &[Cmd]) -> bool {
+    const MIN_BATCH: usize = 32;
+    queue.len() >= 128
+        && rest.len() >= MIN_BATCH - 1
+        && queue[0].ticket != first
+        && rest[..MIN_BATCH - 1].iter().all(|c| matches!(c, Cmd::Cancel(_)))
+}
+
+/// Put queued cancellations at the front in command order, followed by survivors in FIFO order.
+/// Nothing is dropped yet: a queued sender must close at its turn, even between two engine cancellations.
+/// Scratch is bounded by the queue, not by the number of stale or duplicate commands in the inbox.
+fn order_cancellations(queue: &mut VecDeque<Queued>, first: Ticket, rest: &[Cmd]) {
+    // Tickets can be submitted out of order. Sort only the compact index, never the requests.
+    let mut positions: Vec<_> = queue.iter().enumerate().map(|(i, q)| (q.ticket, i)).collect();
+    positions.sort_unstable();
+    let mut dest = vec![usize::MAX; queue.len()];
+    let mut next = 0;
+    let adjacent = rest.iter().map_while(|cmd| match cmd {
+        Cmd::Cancel(t) => Some(*t),
+        _ => None,
+    });
+    for ticket in std::iter::once(first).chain(adjacent) {
+        if let Ok(i) = positions.binary_search_by_key(&ticket, |&(t, _)| t) {
+            let slot = &mut dest[positions[i].1];
+            if *slot == usize::MAX {
+                *slot = next;
+                next += 1;
+            }
+        }
+    }
+    for slot in &mut dest {
+        if *slot == usize::MAX {
+            *slot = next;
+            next += 1;
+        }
+    }
+    // Each swap puts one request in its final position.
+    for i in 0..dest.len() {
+        while dest[i] != i {
+            let j = dest[i];
+            queue.swap(i, j);
+            dest.swap(i, j);
+        }
+    }
+}
+
+fn cancel_run(engine: &mut dyn ServeEngine, lp: &mut Loop, m: &Metrics, first: Ticket, cmds: &mut std::vec::IntoIter<Cmd>) {
+    order_cancellations(&mut lp.queue, first, cmds.as_slice());
+    let mut ticket = first;
+    loop {
+        if lp.queue.front().is_some_and(|q| q.ticket == ticket) {
+            cancel_queued(lp.queue.pop_front().unwrap(), m);
+        } else {
+            cancel_admitted(engine, lp, m, ticket);
+        }
+        let Some(&Cmd::Cancel(next)) = cmds.as_slice().first() else { break };
+        ticket = next;
+        cmds.next();
+    }
+}
+
 fn cancel(engine: &mut dyn ServeEngine, lp: &mut Loop, m: &Metrics, ticket: Ticket) {
     if let Some(at) = lp.queue.iter().position(|q| q.ticket == ticket) {
-        let q = lp.queue.remove(at).unwrap();
-        if q.score.is_some() {
-            m.decisions_cancelled.fetch_add(1, Ordering::Relaxed);
-        }
-        m.cancelled.fetch_add(1, Ordering::Relaxed);
-    } else if let Some(id) = lp.admitted.remove(&ticket) {
+        cancel_queued(lp.queue.remove(at).unwrap(), m);
+    } else {
+        cancel_admitted(engine, lp, m, ticket);
+    }
+}
+
+fn cancel_queued(q: Queued, m: &Metrics) {
+    if q.score.is_some() {
+        m.decisions_cancelled.fetch_add(1, Ordering::Relaxed);
+    }
+    m.cancelled.fetch_add(1, Ordering::Relaxed);
+}
+
+fn cancel_admitted(engine: &mut dyn ServeEngine, lp: &mut Loop, m: &Metrics, ticket: Ticket) {
+    if let Some(id) = lp.admitted.remove(&ticket) {
         if lp.scores.remove(&id).is_some() {
             m.decisions_cancelled.fetch_add(1, Ordering::Relaxed);
         }
@@ -1602,7 +1746,7 @@ fn reap_closed(engine: &mut dyn ServeEngine, lp: &mut Loop, m: &Metrics) {
     });
     let score_gone: Vec<Ticket> = lp.scores.values().filter(|s| s.out.is_closed()).map(|s| s.ticket).collect();
     for t in score_gone {
-        cancel(engine, lp, m, t);
+        cancel_admitted(engine, lp, m, t);
     }
     m.cancelled.fetch_add((before - lp.queue.len()) as u64, Ordering::Relaxed);
     let gone: Vec<(u64, Ticket)> = lp.streams.iter().filter(|(_, s)| s.tx.is_closed()).map(|(id, s)| (*id, s.ticket)).collect();

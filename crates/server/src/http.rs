@@ -865,30 +865,64 @@ fn error_event(e: &SeqError) -> Value {
 struct StopMatcher {
     stops: Vec<String>,
     held: String,
+    keep: usize,
 }
 
 impl StopMatcher {
     fn new(stops: Vec<String>) -> Self {
-        Self { stops, held: String::new() }
+        let keep = stops.iter().map(String::len).max().unwrap_or(0).saturating_sub(1);
+        Self { stops, held: String::new(), keep }
     }
+
+    fn first_match(&self, old_len: usize) -> Option<usize> {
+        self.stops
+            .iter()
+            .filter_map(|stop| {
+                if stop.len() > self.held.len() {
+                    return None;
+                }
+                let Some((&last, prefix)) = stop.as_bytes().split_last() else { return Some(0) };
+                // No match ended in the previous push. Only starts that reach a new byte are candidates.
+                let mut start = old_len.saturating_sub(prefix.len());
+                // Direct checks avoid preparing a substring search on every token. Longer stops
+                // cost more to prepare, but cap the number of comparisons even for those.
+                if self.held.len() - old_len <= stop.len().clamp(8, 32) {
+                    return self.held.as_bytes()[start..]
+                        .windows(stop.len())
+                        .position(|w| w[prefix.len()] == last && w == stop.as_bytes())
+                        .map(|i| start + i);
+                }
+                // Keep linear substring search for large chunks, even on repetitive input.
+                while !self.held.is_char_boundary(start) {
+                    start += 1;
+                }
+                self.held[start..].find(stop.as_str()).map(|i| start + i)
+            })
+            .min()
+    }
+
     /// Returns (text safe to emit, whether a stop string matched).
     fn push(&mut self, text: &str) -> (String, bool) {
         if self.stops.is_empty() {
             return (text.to_string(), false);
         }
+        let old_len = self.held.len();
         self.held.push_str(text);
-        if let Some(cut) = self.stops.iter().filter_map(|s| self.held.find(s.as_str())).min() {
-            let out = self.held[..cut].to_string();
-            self.held.clear();
-            return (out, true);
+        if let Some(cut) = self.first_match(old_len) {
+            self.held.truncate(cut);
+            return (self.finish(), true);
         }
-        let keep = self.stops.iter().map(|s| s.len().saturating_sub(1)).max().unwrap_or(0).min(self.held.len());
-        let mut cut = self.held.len() - keep;
+        let mut cut = self.held.len().saturating_sub(self.keep);
         while !self.held.is_char_boundary(cut) {
             cut += 1;
         }
+        if cut > self.keep {
+            // Return the large allocation rather than retaining it for the rest of the reply.
+            let rest = self.held.split_off(cut);
+            return (std::mem::replace(&mut self.held, rest), false);
+        }
         let out = self.held[..cut].to_string();
-        self.held = self.held[cut..].to_string();
+        self.held.drain(..cut);
         (out, false)
     }
     fn finish(&mut self) -> String {
@@ -2789,6 +2823,33 @@ mod tests {
                 Some(w) => assert_eq!(&got, w, "rounds of {round}"),
             }
         }
+    }
+
+    #[test]
+    fn stop_strings_choose_the_earliest_start_not_the_first_end_or_list_entry() {
+        // The five-byte stop's search window starts inside the held α.
+        for stops in [["aab終!", "ab", "never"], ["ab", "never", "aab終!"]] {
+            for tail in ["b終!".to_string(), format!("b終!{}", "x".repeat(64))] {
+                let mut m = StopMatcher::new(stops.into_iter().map(String::from).collect());
+                assert_eq!(m.push("αααaaa"), ("αα".into(), false));
+                assert_eq!(m.push(&tail), ("αa".into(), true));
+                assert!(m.finish().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn stop_strings_hold_back_whole_characters_until_a_match_or_finish() {
+        let mut m = StopMatcher::new(vec!["終終".into(), "終x".into()]);
+        assert_eq!(m.push("αβ終"), ("α".into(), false));
+        assert_eq!(m.push(""), (String::new(), false));
+        assert_eq!(m.push("y終"), ("β終".into(), false));
+        assert_eq!(m.finish(), "y終");
+
+        // A longer partial match must not delay a stop that completed in this push.
+        let mut m = StopMatcher::new(vec!["ab終!".into(), "b終".into()]);
+        assert_eq!(m.push("ab"), (String::new(), false));
+        assert_eq!(m.push("終"), ("a".into(), true));
     }
 
     #[test]

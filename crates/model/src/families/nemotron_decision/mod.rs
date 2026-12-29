@@ -90,6 +90,11 @@ impl ModelFamily for NemotronDecisionFamily {
         &[MODEL_TYPE]
     }
 
+    /// The read pool is sized by `--kv-tokens` (`engine::plan_for`).
+    fn kv_tokens_adjustable(&self) -> bool {
+        true
+    }
+
     /// A decision checkpoint is not an autoregressive chat model and cannot use prefix-cache reuse across independently
     /// masked bidirectional reads.
     fn prefix_cache(&self) -> bool {

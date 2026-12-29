@@ -146,6 +146,8 @@ pub struct ToolSplitter {
     syntax: ToolSyntax,
     buf: String,
     in_call: bool,
+    /// A DSML rewrite can expose a marker whose turn in the ordered passes has already gone by.
+    recheck_dsml: bool,
     closed: bool,
     /// The most calls one reply may carry (`parallel_tool_calls: false` is 1); `None` is no cap.
     max_calls: Option<usize>,
@@ -252,7 +254,16 @@ impl ToolSplitter {
 
     /// A splitter for a family's own markers and block syntax.
     pub fn with_syntax(schemas: ToolSchemas, syntax: ToolSyntax) -> Self {
-        Self { schemas, syntax, buf: String::new(), in_call: false, closed: false, max_calls: None, n_calls: 0 }
+        Self {
+            schemas,
+            syntax,
+            buf: String::new(),
+            in_call: false,
+            recheck_dsml: false,
+            closed: false,
+            max_calls: None,
+            n_calls: 0,
+        }
     }
 
     /// Close the splitter once its first call completes (`parallel_tool_calls: false`): later text, and any later call, is dropped,
@@ -281,8 +292,19 @@ impl ToolSplitter {
             return (String::new(), Vec::new());
         }
         let ToolSyntax { open, close, parse } = self.syntax;
+        // An unfinished call was already searched up to the previous chunk boundary. Overlap by the
+        // longest possible marker so a split close, DSML wrapper or alias is still seen.
+        let mut start = 0;
+        if self.in_call && !self.recheck_dsml {
+            let overlap = if open == DSML_OPEN { close.len().max("</｜DSML｜ function_calls>".len()) } else { close.len() };
+            start = self.buf.len().saturating_sub(overlap);
+            while !self.buf.is_char_boundary(start) {
+                start += 1;
+            }
+        }
+        self.recheck_dsml = false;
         self.buf.push_str(text);
-        if open == DSML_OPEN {
+        if open == DSML_OPEN && self.buf[start..].contains('<') {
             for cw in [
                 "</｜DSML｜ calls>",
                 "</｜DSML｜calls>",
@@ -294,8 +316,8 @@ impl ToolSplitter {
                 "</function_calls>",
                 "</calls>",
             ] {
-                if let Some(pos) = self.buf.find(cw) {
-                    self.buf.truncate(pos);
+                if let Some(pos) = self.buf[start..].find(cw) {
+                    self.buf.truncate(start + pos);
                     self.closed = true;
                     break;
                 }
@@ -320,8 +342,11 @@ impl ToolSplitter {
                 "</call>",
                 "</calls>",
             ] {
-                if self.buf.contains(w) {
+                if self.buf[start..].contains(w) {
                     self.buf = self.buf.replace(w, "");
+                    // Removal can join text across `start`, both for later passes and the next push.
+                    start = 0;
+                    self.recheck_dsml = true;
                 }
             }
             for (from, to) in [
@@ -336,15 +361,17 @@ impl ToolSplitter {
                 ("</｜DSML｜parameter>", "</｜DSML｜ parameter>"),
                 ("</parameter>", "</｜DSML｜ parameter>"),
             ] {
-                if self.buf.contains(from) {
+                if self.buf[start..].contains(from) {
                     self.buf = self.buf.replace(from, to);
+                    start = 0;
+                    self.recheck_dsml = true;
                 }
             }
         }
         let (mut out, mut calls) = (String::new(), Vec::new());
         loop {
             if self.in_call {
-                let Some(e) = self.buf.find(close) else {
+                let Some(offset) = self.buf[start..].find(close) else {
                     if self.closed && self.syntax.open == DSML_OPEN {
                         let call = (self.syntax.parse)(&self.buf, &self.schemas);
                         self.buf.clear();
@@ -356,6 +383,8 @@ impl ToolSplitter {
                     }
                     break;
                 };
+                let e = start + offset;
+                start = 0;
                 let block: String = self.buf[..e].to_string();
                 self.buf = self.buf[e + close.len()..].to_string();
                 self.in_call = false;
@@ -585,6 +614,32 @@ mod tests {
             assert_eq!(serde_json::from_str::<Value>(&one[0].arguments).unwrap(), json!({"city": "Paris"}));
             assert!(closed && !text.contains("Lyon"), "step {step}: {text:?}");
         }
+    }
+
+    #[test]
+    fn dsml_wrapper_removal_can_expose_an_earlier_close_on_the_next_push() {
+        let mut sp = ToolSplitter::with_syntax(schemas(), DSML_TOOL_SYNTAX);
+        assert_eq!(sp.push("<｜DSML｜ invoke name=\"get_weather\">"), Default::default());
+        // Removing </call> forms a container close after the pass that recognizes it.
+        let nested = format!("</｜DSML｜ function_ca</call>lls>{}", "界".repeat(20));
+        assert_eq!(sp.push(&nested), Default::default());
+        assert!(!sp.is_closed());
+        let (text, calls) = sp.push("x");
+        assert!(sp.is_closed());
+        assert!(text.is_empty());
+        assert_eq!(calls, [ToolCall { name: "get_weather".into(), arguments: "{}".into() }]);
+    }
+
+    #[test]
+    fn a_pending_call_recognizes_split_unicode_markers() {
+        let syntax = ToolSyntax { open: "開始", close: "終了", parse: parse_call };
+        let mut sp = ToolSplitter::with_syntax(schemas(), syntax);
+        assert_eq!(sp.push("開始<function=get_weather><parameter=city>"), Default::default());
+        assert_eq!(sp.push("東京都心部"), Default::default());
+        assert_eq!(sp.push("</parameter>終"), Default::default());
+        let (text, calls) = sp.push("了後");
+        assert_eq!(text, "後");
+        assert_eq!(calls, [ToolCall { name: "get_weather".into(), arguments: r#"{"city":"東京都心部"}"#.into() }]);
     }
 
     #[test]

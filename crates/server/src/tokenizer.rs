@@ -615,6 +615,24 @@ impl Tok {
         }
     }
 
+    /// Can the tail alone prove that the full decode ends in U+FFFD?
+    fn byte_level_pending(&self, pending: &[u32], skip_special: bool) -> bool {
+        // Enough for four replacement characters even with one id per byte.
+        const PROBE: usize = 12;
+        if pending.len() <= PROBE || self.toks.is_some() {
+            return false;
+        }
+        let Model::Hf(t) = &self.inner else { return false };
+        if !matches!(t.get_decoder(), Some(tokenizers::decoders::DecoderWrapper::ByteLevel(_))) {
+            return false;
+        }
+        // ByteLevel concatenates independently mapped pieces, then decodes UTF-8 lossily. Prepending bytes can
+        // absorb at most three leading continuation bytes, each a U+FFFD in isolation. Count decoded bytes, not
+        // ids: skipped, empty and unknown tokens contribute nothing.
+        let tail = self.decode(&pending[pending.len() - PROBE..], skip_special);
+        tail.len() > 3 * '\u{FFFD}'.len_utf8() && tail.ends_with('\u{FFFD}')
+    }
+
     /// The id of a token by its spelling. For a tekken pack: a control token's spelling (`[INST]`), else the byte piece that is
     /// exactly this text.
     pub fn token_to_id(&self, t: &str) -> Option<u32> {
@@ -700,6 +718,7 @@ pub struct StreamDecoder {
     ids: Vec<u32>,
     prefix: usize,
     read: usize,
+    probe_tail: bool,
     skip_special: bool,
     toks_st: Option<ffi::toks_stream>,
     toks_failed: bool,
@@ -707,7 +726,7 @@ pub struct StreamDecoder {
 
 impl StreamDecoder {
     pub fn new(skip_special: bool) -> Self {
-        Self { ids: Vec::new(), prefix: 0, read: 0, skip_special, toks_st: None, toks_failed: false }
+        Self { ids: Vec::new(), prefix: 0, read: 0, probe_tail: false, skip_special, toks_st: None, toks_failed: false }
     }
 
     /// Add tokens; returns the new text that is safe to show (possibly empty).
@@ -722,9 +741,16 @@ impl StreamDecoder {
             }
         }
         self.ids.extend_from_slice(new);
+        if self.probe_tail && tok.byte_level_pending(&self.ids[self.read..], self.skip_special) {
+            return String::new();
+        }
         let before = tok.decode(&self.ids[self.prefix..self.read], self.skip_special);
         let after = tok.decode(&self.ids[self.prefix..], self.skip_special);
-        if after.len() > before.len() && !after.ends_with('\u{FFFD}') {
+        let replacement = after.ends_with('\u{FFFD}');
+        // A hint only: probe next time if we held back at least a byte per id. Long runs of skipped ids
+        // rarely contribute enough bytes to prove anything about the tail.
+        self.probe_tail = replacement && after.len().saturating_sub(before.len()) >= self.ids.len() - self.read;
+        if after.len() > before.len() && !replacement {
             let piece = after[before.len()..].to_string();
             self.prefix = self.read.saturating_sub(5);
             self.read = self.ids.len();
@@ -747,11 +773,38 @@ impl StreamDecoder {
         let after = tok.decode(&self.ids[self.prefix..], self.skip_special);
         self.prefix = self.ids.len();
         self.read = self.ids.len();
+        self.probe_tail = false;
         if after.len() > before.len() {
             after[before.len()..].to_string()
         } else {
             String::new()
         }
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+
+    #[test]
+    fn byte_level_holds_replacements_but_releases_a_scalar_across_skipped_ids() {
+        let mut tok = Tok::from_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mock_model")).unwrap();
+        tok.toks = None;
+        let skip = tok.token_to_id("<|im_end|>").unwrap();
+        let mut d = StreamDecoder::new(true);
+        let replacements = tok.encode(&"\u{FFFD}".repeat(16)).unwrap();
+        for id in &replacements {
+            assert_eq!(d.push(&tok, &[*id]), "");
+        }
+        let scalar = tok.encode("𐍈").unwrap();
+        assert_eq!(d.push(&tok, &scalar[..1]), "");
+        // Decoding the tail alone sees three replacements. The lead byte outside it completes all three.
+        let mut rest = [skip, u32::MAX].repeat(16);
+        rest.extend_from_slice(&scalar[1..]);
+        assert_eq!(d.push(&tok, &rest), format!("{}𐍈", "\u{FFFD}".repeat(16)));
+        assert_eq!(d.push(&tok, &replacements), "");
+        assert_eq!(d.finish(&tok), "\u{FFFD}".repeat(16));
+        assert_eq!(d.finish(&tok), "");
     }
 }
 

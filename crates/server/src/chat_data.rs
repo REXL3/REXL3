@@ -78,20 +78,37 @@ impl ControlText {
 
     /// Append text in which the given spellings are control tokens and everything else is data.
     pub fn data_with_controls(&mut self, text: &str, controls: &[&str]) {
-        let mut rest = text;
-        while !rest.is_empty() {
-            let hit = controls
-                .iter()
-                .filter(|c| !c.is_empty())
-                .filter_map(|c| rest.find(*c).map(|at| (at, *c)))
-                .min_by(|a, b| a.0.cmp(&b.0).then(b.1.len().cmp(&a.1.len())));
-            let Some((at, spelling)) = hit else {
-                self.data(rest);
+        let offset = self.text.len();
+        self.data(text);
+        let Some(first) = controls.iter().find_map(|s| s.chars().next()) else { return };
+
+        // Visit candidate starts once, taking the longest match and skipping starts inside it.
+        let mut end = 0;
+        let mut mark = |at: usize| {
+            if at < end {
                 return;
-            };
-            self.data(&rest[..at]);
-            self.control(spelling);
-            rest = &rest[at + spelling.len()..];
+            }
+            let rest = &text[at..];
+            let mut len = 0;
+            for &s in controls {
+                if s.len() > len && rest.starts_with(s) {
+                    len = s.len();
+                }
+            }
+            if len > 0 {
+                end = at + len;
+                self.controls.push(offset + at..offset + end);
+            }
+        };
+        // Grounding spellings all start with '<': skip ordinary prose in a single search.
+        if controls.iter().all(|s| s.is_empty() || s.starts_with(first)) {
+            for (at, _) in text.match_indices(first) {
+                mark(at);
+            }
+        } else {
+            for (at, _) in text.char_indices() {
+                mark(at);
+            }
         }
     }
 
@@ -628,6 +645,18 @@ mod tests {
         let messages = json!([{"role": "user", "content": "  a < b, c > d  "}]);
         let r = render_protected(&template, &sp(), &DataPolicy::default(), &messages, &Map::new()).unwrap();
         assert_eq!(r, Protected::Plain("<|im_start|>user\na < b, c > d<|im_end|>\n".into()));
+    }
+
+    #[test]
+    fn data_with_controls_uses_leftmost_longest_within_each_append() {
+        let mut ct = ControlText::new();
+        ct.control("<s>");
+        ct.data_with_controls("é", &[""]);
+        ct.data_with_controls("ééxyzééx", &["", "é", "éé", "ééx", "éxyz"]);
+        ct.data_with_controls("éxyz", &["é", "éx", "xyz", "z"]);
+        assert_eq!(ct.text(), "<s>éééxyzééxéxyz");
+        assert_eq!(ct.controls().collect::<Vec<_>>(), ["<s>", "ééx", "ééx", "éx", "z"]);
+        assert_eq!(ct.data_runs(), ["é", "yz", "y"]);
     }
 
     #[test]

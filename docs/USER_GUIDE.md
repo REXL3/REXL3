@@ -20,6 +20,7 @@ then keep the recipe's `KNOWN_ISSUES.md` beside you.
 | --- | --- | --- |
 | [README](../README.md) | Front page: what REXL3 is, the released models, the shortest path | What the project is |
 | This guide | The whole journey: install, API cookbook, operations, troubleshooting | How to run any recipe |
+| [docs/SERVER.md](SERVER.md) | The server's own options and routes | Starting `rexl3-serve` yourself |
 | [docs/PROMOTION.md](PROMOTION.md) | How a recipe is sealed and promoted into this repository | Maintainers |
 | [CONTRIBUTING.md](../CONTRIBUTING.md) | Rules for changing this repository | Contributors |
 | The bundle's own `README.md`, `docs/SETUP.md`, `docs/TROUBLESHOOTING.md` | The exact command reference inside each release archive | **Wins over this guide** for that release |

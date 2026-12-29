@@ -671,7 +671,7 @@ the next release. For a new model or pack it finishes before the merge. `updates
 are still open, and the update check holds a `release/` pull request until each has its report.
 
 When more than four models share the changed code, the representative models among them come first, then one model of
-each family not covered yet.
+each family not covered yet. A deprecated profile gets the short check and owes no quality suite (section 11.7).
 
 Pull requests that build on each other are tested once, on the last of them, when they touch the same model.
 
@@ -714,3 +714,58 @@ Its sealed runtime tree joins `runtimes/` with the next release; until then user
 
 A security fix stays private until its pull request opens and merges, together, with its tested build ready
 (`SECURITY.md`).
+
+### 11.7 How a profile leaves
+
+A profile is announced, kept through a notice period, then left out of new builds. Its last release stays installable
+and its weights stay online. The tools for this section come with v0.1.7, so no profile leaves before the release after
+it.
+
+| State | In new builds | Tests on each update | Fixes |
+|---|---|---|---|
+| Active | Yes | Section 11.2 | All |
+| Deprecated: listed in `updates/leaving.json` | Yes, with a date and a named replacement | The short check; the full gate only when its own code or settings change; no quality suite | Wrong output, crashes, security |
+| Retired: its entry there has the day it `left` | No | None | None, security included |
+
+1. **Propose.** Either maintainer opens a public issue with the reason, the replacement, the last release and the end
+   date.
+2. **Listen.** The issue stays open for a week, so people who use the profile can object.
+3. **Agree.** Both maintainers say yes in the issue.
+4. **Announce.** On one day the profile gets its entry in `updates/leaving.json` and a mark in the model table, and its
+   Hugging Face card names the replacement (`new_version`). Release notes list it under "Leaving" until it is gone.
+5. **Wait.** The notice period is at least one release and at least 30 days, whichever ends later.
+6. **Make its last release.** The last version that holds the profile must be a release, because the updater cannot
+   install an older build of `main`.
+7. **Retire.** The pull request of the next build fills in `last_release` and `left`, and its build has the profile no
+   more. `tested-engine` refuses a build that loses a profile in any other way.
+8. **Clean up.** Its examples, recipes and test copies go. Its engine code goes in a pull request of its own, once no
+   other profile uses it.
+
+Until step 7, taking the profile off the list undoes everything. After that it comes back the way a new model does
+(section 11.3).
+
+One of these reasons is enough:
+
+- A replacement covers the same use (machines, context length, memory) and has passed the same tests.
+- The profile cannot be made correct, or its licence or source is gone.
+- It costs test time, and nobody objects while the issue is open.
+
+Low downloads alone do not count. If nothing replaces the profile, the notice says so.
+
+Special cases:
+
+- **Urgent removal.** A security problem, wrong output that cannot be fixed or a licence problem can skip the notice
+  period. The entry says why under `urgent`, and so do the release notes.
+- **Same name, new pack.** A better pack may keep the name if it needs no more memory or machines and offers at least
+  the same context length. Otherwise it gets a new name and the old one is deprecated. A retired name is never given to
+  something else.
+- **One profile of a model that stays.** Removing it changes the model's sealed files, so it happens in an update that
+  tests that model anyway. If it is the default, the same notice names the new default.
+- **A profile that shared code is tested on.** Another one takes its place first.
+
+Three things stay for good: installed versions keep working, the weights stay on Hugging Face while an installable
+release names them, and the sealed records under `runtimes/` stay as they are.
+
+Every notice names the profile and its runtime id, the reason, the last release and the end date. For the replacement
+it gives the runtime id, profile name, port, download size and the model name for requests. The fields of an entry are
+described in `tools/check_update.py`.

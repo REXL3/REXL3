@@ -200,7 +200,7 @@
     "cyberfrost-3.8-single-262k": "cd1e4c0ef2f32ee97b890ce7a7b9023e8dc8994c52ffc15430a6ec587ccbbfab",
     "dsv41-single-262k": null,
     "glm53-flash-tp2-1m": null,
-    "inkling2-mini-single-262k": null,
+    "inkling2-mini-single-262k": "d439407a53bafc83353dc58b9564c78adb2ae3a26827bd3053baacd36d17959c",
     "lfm3-1.7b-single-262k": "0c4cedfb234423b7a1c5a5b829db89fabed34ab0ee99a30bd1d6fea81dc28c54",
     "lfm3-vl-2b-single-128k": "0e63e5d2897277664babe42c2049f304177d552f757815131fb3dc7c27de84ff",
     "minicpmv47-single-262k": null,
@@ -208,10 +208,10 @@
     "nemochonk-flash-tp2-262k": "4511d3553d0805e82231a9f2a74e9ed643f8781d8da3611137a46d8693a13783",
     "nemochonk-nano-single-262k": "bae9e902bc8cb09a4c260f5123ce0119971f385eafa09089a38c595334100b70",
     "nemotron35-super-vl-single-1m": null,
-    "qwen38-flash-next-single-262k": null,
-    "qwen38-flash-next-single-262k-mtp": null,
-    "qwen38-single-262k": null,
-    "qwen4-35b-a3b-single-262k": null
+    "qwen38-flash-next-single-262k": "a73e7dca26d46843d3ab0addcf4e2d23e2dbfc3a1027ba02e52cff31a3611e22",
+    "qwen38-flash-next-single-262k-mtp": "7f1646198e731fd4138103ebf6ca3b0826a96222d5f733a298e06fcef3cbc5cc",
+    "qwen38-single-262k": "fc81331497be45e7228bbb8f9a9ca437c2d8bf32c26e472298494fb4476ef919",
+    "qwen4-35b-a3b-single-262k": "ddae8178e288c39f6d0497fd3278ad9dc5e5d5a3845141c14ac5473c5a82a4b2"
   },
   "reason": "Four new models, two-node start fixed, every model on one engine build",
   "receipts": [

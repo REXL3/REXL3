@@ -363,23 +363,48 @@ pub fn write(v: &PyJson, out: &mut String) {
 
 /// A string literal with `ensure_ascii=False`: only `"`, `\` and the characters below U+0020 are escaped.
 pub fn write_str(s: &str, out: &mut String) {
-    use std::fmt::Write;
+    out.reserve(s.len() + 2);
     out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
+    let mut start = 0;
+    let mut escape = |offset: usize, bytes: &[u8]| {
+        for (i, &b) in bytes.iter().enumerate() {
+            let prefix = match b {
+                b'"' => "\\\"",
+                b'\\' => "\\\\",
+                b'\n' => "\\n",
+                b'\r' => "\\r",
+                b'\t' => "\\t",
+                8 => "\\b",
+                12 => "\\f",
+                0..=0x1f => "\\u",
+                _ => continue,
+            };
+            // A block can split a character, but an escape is always a single ASCII byte.
+            let end = offset + i;
+            if start < end {
+                out.push_str(&s[start..end]);
             }
-            c => out.push(c),
+            start = end + 1;
+            out.push_str(prefix);
+            if prefix == "\\u" {
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                out.push_str("00");
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 15) as usize] as char);
+            }
+        }
+    };
+
+    // A fixed-size, non-short-circuiting scan can vectorize. Leave plain runs spanning blocks intact until the next escape.
+    const BLOCK: usize = 64;
+    let (blocks, tail) = s.as_bytes().as_chunks::<BLOCK>();
+    for (i, block) in blocks.iter().enumerate() {
+        if block.iter().fold(false, |seen, &b| seen | (b < 0x20) | (b == b'"') | (b == b'\\')) {
+            escape(i * BLOCK, block);
         }
     }
+    escape(blocks.len() * BLOCK, tail);
+    out.push_str(&s[start..]);
     out.push('"');
 }
 
@@ -494,6 +519,32 @@ mod tests {
         assert_eq!(round(r#""\u00e9\n\"q\" </s> \u2028 \b\f\r\u001f""#), "\"é\\n\\\"q\\\" </s> \u{2028} \\b\\f\\r\\u001f\"");
         // a lone surrogate is U+FFFD (the tokenizer's reading of it)
         assert_eq!(round(r#""\ud83d x \ude00 \ud83d\u0041""#), "\"\u{FFFD} x \u{FFFD} \u{FFFD}A\"");
+    }
+
+    #[test]
+    fn writing_across_byte_boundaries_keeps_utf8_and_appends_exact_escapes() {
+        let controls: String = ('\0'..='\u{1f}').collect();
+        let escaped = concat!(
+            r"\u0000\u0001\u0002\u0003\u0004\u0005\u0006\u0007\b\t\n\u000b\f\r\u000e\u000f",
+            r"\u0010\u0011\u0012\u0013\u0014\u0015\u0016\u0017\u0018\u0019\u001a\u001b\u001c\u001d\u001e\u001f"
+        );
+        for n in 0..=128 {
+            let plain = "a".repeat(n);
+            let mut out = String::from("prefix:");
+            write_str("", &mut out);
+            write_str(&format!("{plain}é日𝄞\"\\{controls}/\u{7f}\u{2028}{plain}"), &mut out);
+            assert_eq!(out, format!("prefix:\"\"\"{plain}é日𝄞\\\"\\\\{escaped}/\u{7f}\u{2028}{plain}\""));
+        }
+    }
+
+    #[test]
+    fn an_isolated_escape_in_a_long_string_is_not_skipped() {
+        let plain = "漢字".repeat(50);
+        for c in '\0'..='\u{7f}' {
+            let s = format!("{plain}{c}{plain}");
+            let expected = serde_json::to_string(&s).unwrap();
+            assert_eq!(dumps(&PyJson::Str(s)), expected);
+        }
     }
 
     #[test]

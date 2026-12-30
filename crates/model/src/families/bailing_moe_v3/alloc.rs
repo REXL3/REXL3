@@ -32,6 +32,10 @@ pub fn moe_kc(hidden: usize) -> usize {
 pub const MAX_CANDIDATES: usize = 64;
 /// Committed trunk hidden rows kept per slot for MTP drafting (a device ring per slot).
 pub const CAP_TAPS: usize = 8192;
+/// Rows of a decode / verify window whose split-key attention should run in ONE pass over the block table's chunks: the MTP window's
+/// widest (`max_drafts` 3 + the anchor). The parts beyond the workspace's own are lent by the prefill MoE's per-call scratch
+/// (`BailingModel::split_lent`), so this costs no memory. Changes time only, never a bit.
+pub const SPLIT_PASS_ROWS: usize = 4;
 /// Rows of one `kda::Record` kept per KDA layer for decode/verify windows. A window runs at most `MAX_ROWS` rows (the
 /// verify window of `WINDOW_ROWS` plus its drafts, one per row): the commit replays accepted prefixes from these records,
 /// so each KDA layer must keep its own. Prefill uses the ONE shared prefill record instead.

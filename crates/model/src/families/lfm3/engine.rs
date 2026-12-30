@@ -1,7 +1,7 @@
 //! Build a ready-to-serve [`gb_engine::Engine`] around [`super::backend::Lfm3Backend`].
 
 use super::alloc::{Scratch, State};
-use super::backend::{namespace_of, prefix_snapshot_bytes, Lfm3Backend, PREFIX_CAP_TOKENS};
+use super::backend::{namespace_of, pool_snapshot_bytes, prefix_snapshot_bytes, Lfm3Backend, PREFIX_CAP_TOKENS};
 use super::config::Lfm3Config;
 use super::device::DeviceWeights;
 use super::dflash2::{self, ABSORB_ROWS, DRAFTS};
@@ -10,17 +10,21 @@ use super::memory::{
     kv_page_bytes, memory_profile_with_draft, state_bytes_per_seq, tree_window_bytes, vision_feature_bytes, vision_scratch_bytes,
 };
 use super::model::{Lfm3Model, PIECE_ROWS};
+use super::pool::{PagePool, GUARD_PAGES};
 use super::vision::{Lfm3ImageEncoder, Lfm3VisionTower, PREPROCESS_FACTOR};
 use super::weights::Lfm3Weights;
 use crate::draft::DraftReq;
 use crate::error::ModelError;
 use crate::hostmem;
 use crate::memory::MemoryOptions;
-use crate::plan::{choose_slots, largest_viable_slots, MemoryPlan, PlanError, SlotChoice, MIN_TOKENS_PER_SLOT};
+use crate::plan::{
+    choose_slots, largest_viable_slots, pool_snapshot_purchase, MemoryPlan, PlanError, SlotChoice, MIN_TOKENS_PER_SLOT,
+    POOL_UNPROVEN_SPARE_BYTES,
+};
 use crate::serve::{FeatureBudget, PrefixCacheOption, ServeOptions, VisionService};
 use gb_engine::StepBudget;
 use gb_engine::{BudgetPolicy, Drafter, Engine, EngineConfig, NoDrafts, TreeConfig};
-use gb_sched::prefix::CacheBudget;
+use gb_sched::prefix::{CacheBudget, WindowRule, MIN_CACHE_SNAPSHOT_SLOTS};
 use gb_sched::{Admission, CostModel, DraftCost, ModelMemory, Pools, RoundCost, StepCost};
 use gb_spec::CopyDrafter;
 
@@ -121,6 +125,8 @@ pub struct RoundCalibration {
     pub tree_verify16_ms: Option<f64>,
     pub tree_verify24_ms: Option<f64>,
     pub tree_verify32_ms: Option<f64>,
+    pub tree_verify48_ms: Option<f64>,
+    pub tree_verify64_ms: Option<f64>,
     pub boot_ms: f64,
 }
 
@@ -182,11 +188,11 @@ pub fn round_cost_from(cal: Option<RoundCalibration>) -> RoundCost {
     let t32 = t32_measured.max(t24);
     let t8 = fallback(8).min(t16).max(0.01);
     let t1 = fallback(1).min(t8).max(0.01);
-    // the NT = 4 bucket (`linear_kernel<16,2,4,4,2>`, 33..=48 rows): twice the measured NT = 2 -> NT = 3
-    // step above `t32`, so `plan_trees` never jumps into 48 rows for a price the kernel does not honor
-    let p48 = (t32 + (t32 - t24) * 2.0).max(0.01);
-    // every bucket edge is a point: flat inside a bucket (9..=16, 17..=24, 25..=32) so the
-    // scheduler's row budget sees the `16 -> 17` and `24 -> 25` cliffs exactly
+    // Use measured 48- and 64-row tree windows when calibrated at boot (fused 64-row path),
+    // falling back to the conservative shape estimate when unmeasured.
+    let p48 = c.tree_verify48_ms.map_or_else(|| (t32 + (t32 - t24) * 2.0).max(0.01), |ms| ms.max(t32).max(0.01));
+    let p64 = c.tree_verify64_ms.map_or_else(|| (t32 * shape_64).max(p48).max(0.01), |ms| ms.max(p48).max(0.01));
+    // every bucket edge is a point: flat inside a bucket (9..=16, 17..=24, 25..=32, 33..=48, 49..=64)
     let tree_rows: Vec<(usize, f64)> = vec![
         (1, t1),
         (8, t8),
@@ -198,7 +204,8 @@ pub fn round_cost_from(cal: Option<RoundCalibration>) -> RoundCost {
         (32, t32),
         (33, p48),
         (48, p48),
-        (64, (t32 * shape_64).max(0.01)),
+        (49, p64),
+        (64, p64),
     ];
     let verify = StepCost::from_grid(step_grid(&chain_rows, STREAM_MS));
     let tree_verify = Some(StepCost::from_grid(step_grid(&tree_rows, TREE_STREAM_MS)));
@@ -253,7 +260,7 @@ pub fn calibrate_round(model: &mut Lfm3Model, candidates: usize) -> Option<Round
     let cand = candidates.clamp(1, 64);
     let t0 = std::time::Instant::now();
     let vocab = model.vocab_size().max(2000) as u32;
-    let toks: Vec<u32> = (0..32u32).map(|i| 1000 + (i * 7919) % (vocab - 1000)).collect();
+    let toks: Vec<u32> = (0..64u32).map(|i| 1000 + (i * 7919) % (vocab - 1000)).collect();
     let mut best_d1 = f64::INFINITY;
     let mut best_d15 = f64::INFINITY;
     let mut best_v1 = f64::INFINITY;
@@ -263,6 +270,8 @@ pub fn calibrate_round(model: &mut Lfm3Model, candidates: usize) -> Option<Round
     let mut best_t16 = f64::INFINITY;
     let mut best_t24 = f64::INFINITY;
     let mut best_t32 = f64::INFINITY;
+    let mut best_t48 = f64::INFINITY;
+    let mut best_t64 = f64::INFINITY;
     // draft timings: absorb an 8-token context once, then time 1- and 15-pick rounds
     if model.clear_slot(0).is_err() {
         return None;
@@ -377,6 +386,35 @@ pub fn calibrate_round(model: &mut Lfm3Model, candidates: usize) -> Option<Round
                 }
             }
         }
+        // Pre-warm and time the 48- and 64-row buckets (fused 64-row path) when the tree window holds them.
+        for (rows, slot_best) in [(48usize, &mut best_t48), (64usize, &mut best_t64)] {
+            if model.tree_cap() < rows || model.logit_cap() < rows {
+                continue;
+            }
+            let parents: Vec<i32> = (0..rows as i32).map(|i| i - 1).collect();
+            if model.clear_slot(0).is_ok() && model.forward_serial(0, 0, &toks[..8], &[], cand, false, false).is_ok() {
+                model.state.seq_lens[0] = 8;
+                let _ = model.quiesce();
+                let _ = model.forward_tree(0, 8, &toks[..rows], &parents, cand, 0);
+                let _ = model.quiesce();
+                for _ in 0..3 {
+                    if model.clear_slot(0).is_err() {
+                        break;
+                    }
+                    if model.forward_serial(0, 0, &toks[..8], &[], cand, false, false).is_err() {
+                        break;
+                    }
+                    model.state.seq_lens[0] = 8;
+                    model.quiesce().ok()?;
+                    let t = std::time::Instant::now();
+                    if model.forward_tree(0, 8, &toks[..rows], &parents, cand, 0).is_err() {
+                        break;
+                    }
+                    model.quiesce().ok()?;
+                    *slot_best = slot_best.min(t.elapsed().as_secs_f64() * 1e3);
+                }
+            }
+        }
         // Pre-warm the DFlash2 draft's own graphs with the serving buffers: every draft width
         // the scheduler asks for (`want` 1..=DRAFTS) and every accepted path length the draft
         // absorbs as a graph (`keep` 1..=block, 16). They sit in the draft's own caches, separate
@@ -421,6 +459,8 @@ pub fn calibrate_round(model: &mut Lfm3Model, candidates: usize) -> Option<Round
         tree_verify16_ms: best_t16.is_finite().then_some(best_t16),
         tree_verify24_ms: best_t24.is_finite().then_some(best_t24),
         tree_verify32_ms: best_t32.is_finite().then_some(best_t32),
+        tree_verify48_ms: best_t48.is_finite().then_some(best_t48),
+        tree_verify64_ms: best_t64.is_finite().then_some(best_t64),
         boot_ms: t0.elapsed().as_secs_f64() * 1e3,
     })
 }
@@ -515,9 +555,32 @@ pub fn prefix_plan_off_line(reason: &str) -> String {
     format!("rexl3 event=lfm3_prefix_plan entries=0 reason=\"{reason}\"")
 }
 
+/// The line of a pool-page cache (`--prefix-cache pool`): the entries the plan granted of those the rule wants for the pool, and the
+/// pages they share with the live slots.
+pub fn pool_plan_line(plan: &MemoryPlan, slots: usize, max_ctx: usize) -> String {
+    let (granted, bytes) = (plan.cache.snapshot_slots, plan.cache.bytes() as usize);
+    let wanted = pool_wanted(slots, max_ctx, plan.kv_blocks, plan.block_bytes, plan.cache.snapshot_bytes);
+    let cap = State::pages_for(max_ctx) * crate::kvtables::BLOCK_TOKENS;
+    format!("{} mode=pool pool_pages={} wanted={wanted}", prefix_plan_line(granted, cap, bytes), plan.kv_blocks)
+}
+
+/// The snapshots the rule wants for a pool of `pages` pages (`WindowRule::pool_wanted_slots`).
+fn pool_wanted(slots: usize, max_ctx: usize, pages: usize, page_bytes: u64, snapshot_bytes: u64) -> u64 {
+    let rule = WindowRule { window_tokens: max_ctx as u64, live_slots: slots };
+    rule.pool_wanted_slots((pages * crate::kvtables::BLOCK_TOKENS) as u64, pages as u64 * page_bytes, snapshot_bytes)
+}
+
+/// What a pool-page cache adds to the boot's budget: bytes taken once (the least snapshots a cache is and the pool's guard page) and
+/// bytes a slot (its page past the window, [`PagePool::pages`]).
+pub fn pool_terms(cfg: &Lfm3Config, snapshot_bytes: u64) -> (u64, u64) {
+    let page = kv_page_bytes(cfg);
+    (MIN_CACHE_SNAPSHOT_SLOTS * snapshot_bytes + GUARD_PAGES as u64 * page, page)
+}
+
 /// The LFM3 boot's byte budget at a candidate slot count: what is fixed whatever `slots` is (the scratch, the tree
 /// window, the vision rows and encoder scratch, the prefix arena and the activation reserve) and what one slot costs
 /// (its full-attention KV pages, SWA rings, conv state and block tables, plus the image features a slot may hold).
+/// With a pool-page prefix cache, [`pool_terms`] are in both.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BootBudget {
     /// Bytes the boot may spend above the floor: the planning free memory after the resident weights and draft.
@@ -527,6 +590,8 @@ pub struct BootBudget {
     /// Bytes one sequence slot costs (`State::planned_bytes(cfg, 1, max_ctx)` plus its vision feature rows).
     pub per_slot: u64,
     pub max_ctx: usize,
+    /// Bytes of one snapshot of a pool-page prefix cache; `None`: the cache, if any, has an arena of its own in `fixed`.
+    pub pool_snapshot: Option<u64>,
 }
 
 impl BootBudget {
@@ -540,6 +605,10 @@ impl BootBudget {
 /// `state_bytes_per_slot` is the target's per-slot state (the DFlash2 draft ring is resident with the draft), and the
 /// free memory left after the fixed allocations and the slots' state is the spare. [`PlanError::NoRoom`] when the boot
 /// does not fit `room`.
+///
+/// With a pool-page prefix cache the slots' windows are one pool ([`PagePool::pages`]) and `cache` is its snapshots: the least two, which
+/// `fixed` has paid for, and as many more as the spare pays for past [`POOL_UNPROVEN_SPARE_BYTES`], up to what the rule wants
+/// ([`pool_snapshot_purchase`]).
 pub fn plan_slots(b: &BootBudget, cfg: &Lfm3Config, slots: usize) -> Result<MemoryPlan, PlanError> {
     if slots == 0 {
         return Err(PlanError::NoSlots);
@@ -555,16 +624,28 @@ pub fn plan_slots(b: &BootBudget, cfg: &Lfm3Config, slots: usize) -> Result<Memo
         .checked_mul(super::memory::kv_bytes_per_token(cfg))
         .and_then(|kv| kv.checked_add(slot_state))
         .ok_or(PlanError::Overflow("admission capacity"))?;
+    let windows = slots.checked_mul(pages).ok_or(PlanError::Overflow("kv blocks"))?;
+    let (page_bytes, spare) = (kv_page_bytes(cfg), b.room - need);
+    let (kv_blocks, cache, bought) = match b.pool_snapshot {
+        None => (windows, CacheBudget::NONE, 0),
+        Some(snapshot_bytes) => {
+            let pool = PagePool::pages(slots, pages);
+            let wanted = pool_wanted(slots, b.max_ctx, pool, page_bytes, snapshot_bytes);
+            let more = pool_snapshot_purchase(spare, POOL_UNPROVEN_SPARE_BYTES, snapshot_bytes, wanted);
+            let snapshot_slots = (MIN_CACHE_SNAPSHOT_SLOTS + more) as usize;
+            (pool, CacheBudget { snapshot_slots, page_blocks: 0, snapshot_bytes, page_bytes }, more * snapshot_bytes)
+        }
+    };
     Ok(MemoryPlan {
-        kv_blocks: slots.checked_mul(pages).ok_or(PlanError::Overflow("kv blocks"))?,
-        block_bytes: kv_page_bytes(cfg),
+        kv_blocks,
+        block_bytes: page_bytes,
         state_bytes_per_slot: state_bytes_per_seq(cfg),
         kv_tokens,
         admit_bytes,
         engine_reserve_bytes: b.fixed,
         vision_reserve_bytes: 0,
-        cache: CacheBudget::NONE,
-        spare_bytes: b.room - need,
+        cache,
+        spare_bytes: spare - bought,
         wq_budget_bytes: 0,
         draft_bytes: 0,
     })
@@ -595,23 +676,35 @@ fn tree_config() -> Result<TreeConfig, ModelError> {
     if std::env::var("REXL3_TREE_NODES").is_err() {
         tcfg.max_nodes = LFM3_DEFAULT_TREE_NODES;
     }
-    Ok(tree_config_from(tcfg, std::env::var("REXL3_TREE_COPY").ok().as_deref()))
+    Ok(tree_config_from(
+        tcfg,
+        std::env::var("REXL3_TREE_COPY").ok().as_deref(),
+        std::env::var("REXL3_COPY_BYPASS_MIN_MATCH").ok().as_deref(),
+    ))
 }
 
 /// LFM3's default tree node cap when `REXL3_TREE_NODES` is unset (Wave 20: 31 beat 63 by +28 tok/s on math and
 /// +17 tok/s on code_edit). An explicit `REXL3_TREE_NODES` still wins.
 const LFM3_DEFAULT_TREE_NODES: usize = 31;
 
-/// [`tree_config`] without the env read: `copy_env` is the raw `REXL3_TREE_COPY` value (`None` when unset).
-fn tree_config_from(mut tcfg: TreeConfig, copy_env: Option<&str>) -> TreeConfig {
+/// LFM3's default AnchorCopy draft-bypass threshold when `REXL3_COPY_BYPASS_MIN_MATCH` is unset and copy is active.
+const LFM3_DEFAULT_COPY_BYPASS_MIN_MATCH: usize = 8;
+
+/// [`tree_config`] without the env read: `copy_env` is the raw `REXL3_TREE_COPY` value and `bypass_env` is the raw
+/// `REXL3_COPY_BYPASS_MIN_MATCH` value (`None` when unset).
+fn tree_config_from(mut tcfg: TreeConfig, copy_env: Option<&str>, bypass_env: Option<&str>) -> TreeConfig {
     if copy_env.is_none_or(|v| v.trim().is_empty()) {
         tcfg.copy_min_match = 5;
     }
     // The anchor copy branch hangs straight off the root, so one copy branch can accept a whole copied line/block in one verify
-    // round: allow chains of 32 tokens (past the copy table's 24 columns; `copy_q` clamps its column, the probability only falls),
-    // capped by the widest verify window a tree can ever carry (`max_rows - 1` = 63 rows past the anchor).
+    // round: scale max_copy with max_nodes (32 at t31, 63 at t63), capped by the widest verify window (`max_rows - 1` = 63).
     if tcfg.copy_min_match > 0 {
-        tcfg.max_copy = tcfg.max_copy.max(32).min(63);
+        tcfg.max_copy = tcfg.max_copy.max(tcfg.max_nodes.max(32)).min(63);
+        if bypass_env.is_none_or(|v| v.trim().is_empty()) {
+            tcfg.copy_bypass_min_match = LFM3_DEFAULT_COPY_BYPASS_MIN_MATCH;
+        }
+    } else {
+        tcfg.copy_bypass_min_match = 0;
     }
     tcfg.fixed_block_depth = Some(DRAFTS);
     // LFM3's 15-level bidirectional diffusion DFlash2 lattice is sharper than Qwen3.8's 7-level causal lattice
@@ -730,16 +823,23 @@ pub fn build_engine(o: &ServeOptions) -> Result<Engine<Lfm3Backend>, ModelError>
     let prefix_free = room.saturating_sub(
         fixed_before_prefix.saturating_add(State::planned_bytes(&cfg, 1, max_ctx)).saturating_add(vision_feature_per_slot),
     );
-    let prefix = prefix_shape(prefix_request(o), &cfg, with_draft, draft_ring, max_ctx, Some(prefix_free))?;
-    let arena_bytes = prefix.map_or(0u64, |(_, _, b)| b as u64);
+    // With `--prefix-cache pool` the entries' pages are the slots' own: the least snapshots are paid for here and the rest out of the spare.
+    let pool_snapshot = o.prefix_pool.then(|| pool_snapshot_bytes(&cfg, draft_ring));
+    let (pool_once, pool_a_slot) = pool_snapshot.map_or((0, 0), |s| pool_terms(&cfg, s));
+    let region = match pool_snapshot {
+        Some(_) => None,
+        None => prefix_shape(prefix_request(o), &cfg, with_draft, draft_ring, max_ctx, Some(prefix_free))?,
+    };
+    let region_bytes = region.map_or(0u64, |(_, _, b)| b as u64);
 
     // The slot count: the default (`--slots` not given: `slots_auto`) is the most that fit; an explicit `--slots N`
     // is granted as asked or refused by name.
     let budget = BootBudget {
         room,
-        fixed: fixed_before_prefix.saturating_add(arena_bytes),
-        per_slot: State::planned_bytes(&cfg, 1, max_ctx).saturating_add(vision_feature_per_slot),
+        fixed: fixed_before_prefix.saturating_add(region_bytes).saturating_add(pool_once),
+        per_slot: State::planned_bytes(&cfg, 1, max_ctx).saturating_add(vision_feature_per_slot).saturating_add(pool_a_slot),
         max_ctx,
+        pool_snapshot,
     };
     let kv_cap = (requested_slots as u64).saturating_mul(max_ctx as u64);
     let choice = choose_boot_slots(&budget, &cfg, requested_slots, o.slots_auto).map_err(|e| {
@@ -770,10 +870,14 @@ pub fn build_engine(o: &ServeOptions) -> Result<Engine<Lfm3Backend>, ModelError>
             crate::serve::gib(room)
         );
     }
+    gb_engine::boot::fact("slots", slots.to_string());
 
     // Allocate: the state at the granted slot count, the scratch (with the tree window when trees are wanted), the
     // model, the draft, the tree buffers and the prefix arena.
-    let state = State::alloc(&cfg, slots, max_ctx)?;
+    let (state, pool_extra) = match pool_snapshot {
+        Some(_) => (State::alloc_pooled(&cfg, slots, max_ctx)?, State::pool_extra_bytes(&cfg, slots, max_ctx)),
+        None => (State::alloc(&cfg, slots, max_ctx)?, 0),
+    };
     let scratch = Scratch::alloc(&cfg, scratch_rows, want_trees)?;
     let scratch_bytes = scratch.total_bytes;
     let mut model = Lfm3Model::new(cfg.clone(), dev_weights, state, scratch)?;
@@ -784,7 +888,10 @@ pub fn build_engine(o: &ServeOptions) -> Result<Engine<Lfm3Backend>, ModelError>
     if want_trees {
         backend = backend.with_trees()?;
     }
-    if let Some((ns, cap, bytes)) = prefix {
+    if pool_snapshot.is_some() {
+        backend = backend.with_pool_prefix_cache(&cfg, choice.plan.cache.snapshot_slots).map_err(ModelError::Config)?;
+        eprintln!("{}", pool_plan_line(&choice.plan, slots, max_ctx));
+    } else if let Some((ns, cap, bytes)) = region {
         backend = backend.with_prefix_cache(&cfg, ns, cap).map_err(ModelError::Config)?;
         eprintln!("{}", prefix_plan_line(ns, cap, bytes));
         let _ = namespace_of(&cfg, cap, draft_ring);
@@ -800,13 +907,15 @@ pub fn build_engine(o: &ServeOptions) -> Result<Engine<Lfm3Backend>, ModelError>
     }
 
     // Admission: every allocation the boot makes is up front (the state's pages and rings, the scratch, the tree
-    // window, the prefix arena, the vision scratch and feature rows, and the activation reserve), so the capacity the
+    // window, the prefix arena, the pool's own pages, the vision scratch and feature rows, and the activation reserve), so the capacity the
     // admission hands out is the state of the granted slots. The draft's ring is resident with the draft and sits in
     // `weights_bytes`.
     let vision_features_total = vision_feature_per_slot.saturating_mul(slots as u64);
     let fixed_alloc = scratch_bytes
         .saturating_add(tree_bytes)
-        .saturating_add(arena_bytes)
+        .saturating_add(region_bytes)
+        .saturating_add(choice.plan.cache.bytes())
+        .saturating_add(pool_extra)
         .saturating_add(vision_scratch)
         .saturating_add(vision_features_total)
         .saturating_add(reserve);
@@ -849,7 +958,7 @@ pub fn build_engine(o: &ServeOptions) -> Result<Engine<Lfm3Backend>, ModelError>
         let ms_or_na = |v: Option<f64>| v.map_or_else(|| "na".to_string(), |ms| format!("{ms:.2}"));
         eprintln!(
             "rexl3 event=round_calibration family=lfm3 draft1_ms={:.2} draft15_ms={:.2} verify1_ms={:.2} verify8_ms={:.2} \
-             verify16_ms={:.2} verify32_ms={:.2} tree_verify16_ms={} tree_verify24_ms={} tree_verify32_ms={} boot_ms={:.0}",
+             verify16_ms={:.2} verify32_ms={:.2} tree_verify16_ms={} tree_verify24_ms={} tree_verify32_ms={} tree_verify48_ms={} tree_verify64_ms={} boot_ms={:.0}",
             c.draft1_ms,
             c.draft15_ms,
             c.verify1_ms,
@@ -859,6 +968,8 @@ pub fn build_engine(o: &ServeOptions) -> Result<Engine<Lfm3Backend>, ModelError>
             ms_or_na(c.tree_verify16_ms),
             ms_or_na(c.tree_verify24_ms),
             ms_or_na(c.tree_verify32_ms),
+            ms_or_na(c.tree_verify48_ms),
+            ms_or_na(c.tree_verify64_ms),
             c.boot_ms
         );
     }
@@ -877,7 +988,7 @@ pub fn build_engine(o: &ServeOptions) -> Result<Engine<Lfm3Backend>, ModelError>
     if want_trees {
         engine = engine.with_trees(tree_config()?);
     }
-    if prefix.is_some() {
+    if region.is_some() || pool_snapshot.is_some() {
         engine = engine.with_prefix_cache(crate::serve::prefix_config_from_env_with(gb_sched::prefix::CutPolicy::interactive())?);
     }
     let _ = StepBudget::GB10_QWEN;
@@ -926,6 +1037,8 @@ mod tests {
             tree_verify16_ms: None,
             tree_verify24_ms: None,
             tree_verify32_ms: None,
+            tree_verify48_ms: None,
+            tree_verify64_ms: None,
             boot_ms: 0.0,
         };
         let c = round_cost_from(Some(cal));
@@ -978,6 +1091,8 @@ mod tests {
             tree_verify16_ms: None,
             tree_verify24_ms: None,
             tree_verify32_ms: None,
+            tree_verify48_ms: None,
+            tree_verify64_ms: None,
             boot_ms: 0.0,
         };
         let c = round_cost_from(Some(cal));
@@ -1006,6 +1121,8 @@ mod tests {
             tree_verify16_ms: Some(9.82),
             tree_verify24_ms: Some(10.65),
             tree_verify32_ms: Some(11.87),
+            tree_verify48_ms: None,
+            tree_verify64_ms: None,
             boot_ms: 0.0,
         };
         let c = round_cost_from(Some(cal));
@@ -1061,6 +1178,8 @@ mod tests {
             tree_verify16_ms: Some(9.05),
             tree_verify24_ms: Some(10.4),
             tree_verify32_ms: Some(10.66),
+            tree_verify48_ms: None,
+            tree_verify64_ms: None,
             boot_ms: 0.0,
         };
         let c = round_cost_from(Some(cal));
@@ -1153,7 +1272,7 @@ mod tests {
         let room_4090 = 10 * GIB;
         // the activation reserve (5 GiB) plus the scratch and the 64-row tree window
         let fixed = 5 * GIB + Scratch::planned_bytes(&c, 256, true);
-        let b = BootBudget { room: room_4090, fixed, per_slot, max_ctx };
+        let b = BootBudget { room: room_4090, fixed, per_slot, max_ctx, pool_snapshot: None };
         let choice = choose_boot_slots(&b, &c, 8, true).unwrap();
         assert!(choice.requested == 8 && choice.shrunk(), "the default eight slots shrink: {choice:?}");
         assert_eq!(choice.slots, 1, "10 GiB holds one 3 GiB slot and the 5 GiB reserve, not two");
@@ -1181,6 +1300,47 @@ mod tests {
         assert!(matches!(choose_boot_slots(&none, &c, 8, true), Err(PlanError::NoRoom { .. })));
     }
 
+    /// `--prefix-cache pool` at the profile's four slots and full window, with the draft's ring in every snapshot.
+    #[test]
+    fn a_pool_cache_shares_the_windows_and_buys_its_snapshots_from_the_spare() {
+        let c = real();
+        let max_ctx = c.max_position_embeddings;
+        let ring = super::super::memory::drafter_ring_bytes_per_slot(&c);
+        let snapshot = pool_snapshot_bytes(&c, ring);
+        assert_eq!(snapshot, 340_787_200 + 5_562_368, "the draft's ring, the sliding windows and the short-conv states: no page");
+        let fixed = 5 * GIB + Scratch::planned_bytes(&c, 1024, true);
+        let budget = |room: u64| {
+            let (once, a_slot) = pool_terms(&c, snapshot);
+            let per_slot = State::planned_bytes(&c, 1, max_ctx) + a_slot;
+            BootBudget { room, fixed: fixed + once, per_slot, max_ctx, pool_snapshot: Some(snapshot) }
+        };
+
+        // no byte to spare: the least two snapshots, and every slot's window is still there
+        let need = budget(0).total(4).unwrap();
+        let tight = plan_slots(&budget(need), &c, 4).unwrap();
+        assert_eq!((tight.cache.snapshot_slots, tight.cache.page_blocks, tight.spare_bytes), (2, 0, 0));
+        assert_eq!((tight.kv_blocks, tight.kv_tokens), (PagePool::pages(4, 1024), 4 * max_ctx as u64));
+        assert!(matches!(plan_slots(&budget(need - 1), &c, 4), Err(PlanError::NoRoom { .. })));
+        let boot = State::planned_bytes(&c, 4, max_ctx) + State::pool_extra_bytes(&c, 4, max_ctx) + 2 * snapshot;
+        assert_eq!(need, fixed + boot, "the budget is what the boot allocates");
+        // the first 4 GiB of spare may be memory the boot takes past its plan: they buy nothing
+        assert_eq!(plan_slots(&budget(need + POOL_UNPROVEN_SPARE_BYTES), &c, 4).unwrap().cache.snapshot_slots, 2);
+
+        // a GB10: as many as half the pool's bytes pay for, in less memory than the two windows of a region cache
+        let roomy = plan_slots(&budget(need + 60 * GIB), &c, 4).unwrap();
+        assert_eq!(roomy.cache.snapshot_slots, 18);
+        assert_eq!((roomy.kv_blocks, roomy.spare_bytes), (tight.kv_blocks, 60 * GIB - 16 * snapshot));
+        assert!(roomy.cache.bytes() < 2 * prefix_snapshot_bytes(&c, max_ctx, ring));
+        let line = pool_plan_line(&roomy, 4, max_ctx);
+        let bytes = 18 * snapshot;
+        assert_eq!(
+            line,
+            format!(
+                "rexl3 event=lfm3_prefix_plan entries=18 cap_tokens=262144 bytes={bytes} mode=pool pool_pages=4100 wanted=18"
+            )
+        );
+    }
+
     #[test]
     fn a_vl_boot_prices_the_vision_rows_per_slot_and_its_scratch_once() {
         let c = real_vl();
@@ -1192,7 +1352,8 @@ mod tests {
         assert_eq!(scratch, 486_539_264, "16,384 patch rows x 29,696 B (vision::Scratch::bytes)");
         assert_eq!(scratch, 4096 * 4 * 29_696);
         let per_slot = State::planned_bytes(&c, 1, max_ctx) + feat;
-        let b = BootBudget { room: 25 * GIB, fixed: 5 * GIB + Scratch::planned_bytes(&c, 256, false), per_slot, max_ctx };
+        let fixed = 5 * GIB + Scratch::planned_bytes(&c, 256, false);
+        let b = BootBudget { room: 25 * GIB, fixed, per_slot, max_ctx, pool_snapshot: None };
         // per-slot: 1.5 GiB of pages (128,000 tokens) + the state + 4 images' feature rows
         assert_eq!(State::planned_bytes(&c, 1, max_ctx), 128_000 * 12_288 + 5_562_368 + 2 * 500 * 4);
         assert_eq!(per_slot, State::planned_bytes(&c, 1, max_ctx) + 64 * 1024 * 1024);
@@ -1236,9 +1397,28 @@ mod tests {
 
     #[test]
     fn tree_config_reads_the_tree_knobs_and_defaults_copy_to_five_on_the_fixed_block() {
-        let base = tree_config_from(TreeConfig::default(), None);
+        let base = tree_config_from(TreeConfig::default(), None, None);
         assert_eq!(base.copy_min_match, 5, "unset REXL3_TREE_COPY: the copy branch is on at 5 tokens");
-        assert_eq!(base.max_copy, 32, "the anchor copy branch allows a 32-token copy chain in one verify round");
+        assert_eq!(base.copy_bypass_min_match, 8, "unset REXL3_COPY_BYPASS_MIN_MATCH: LFM3 defaults to 8");
+        assert_eq!(
+            tree_config_from(TreeConfig::default(), None, Some("0")).copy_bypass_min_match,
+            0,
+            "REXL3_COPY_BYPASS_MIN_MATCH=0 turns bypass off"
+        );
+        assert_eq!(
+            tree_config_from(TreeConfig::default(), Some("0"), None).copy_bypass_min_match,
+            0,
+            "copy off disables bypass too"
+        );
+        assert_eq!(
+            base.max_copy,
+            TreeConfig::default().max_nodes.max(32).min(63),
+            "max_copy scales with max_nodes up to 63 (32 at 31-node default, 63 at 63-node window)"
+        );
+        let t31 = tree_config_from(TreeConfig { max_nodes: 31, ..TreeConfig::default() }, None, None);
+        assert_eq!(t31.max_copy, 32, "31-node tree keeps 32-token copy chain");
+        let t63 = tree_config_from(TreeConfig { max_nodes: 63, ..TreeConfig::default() }, None, None);
+        assert_eq!(t63.max_copy, 63, "63-node tree allows 63-token copy chain");
         assert_eq!(base.fixed_block_depth, Some(DRAFTS));
         assert_eq!(
             base.bucket_sizes,
@@ -1247,23 +1427,23 @@ mod tests {
         );
         assert!(TreeConfig::default().bucket_sizes.is_empty(), "other families keep the empty default");
         assert_eq!(DRAFTS, 15, "LFM3 DFlash2 computes a fixed 15-level (16-row) block");
-        assert_eq!(tree_config_from(TreeConfig::default(), Some("0")).copy_min_match, 0, "REXL3_TREE_COPY=0 turns it off");
+        assert_eq!(tree_config_from(TreeConfig::default(), Some("0"), None).copy_min_match, 0, "REXL3_TREE_COPY=0 turns it off");
         assert_eq!(
-            tree_config_from(TreeConfig::default(), Some("0")).max_copy,
+            tree_config_from(TreeConfig::default(), Some("0"), None).max_copy,
             gb_spec::tree::MAX_COPY,
             "no copy branch: max_copy stays the tree default"
         );
-        let long = tree_config_from(TreeConfig { max_copy: 100, ..TreeConfig::default() }, None);
+        let long = tree_config_from(TreeConfig { max_copy: 100, ..TreeConfig::default() }, None, None);
         assert_eq!(long.max_copy, 63, "a copy chain never asks for more than max_rows - 1 = 63 rows");
-        let pinned = tree_config_from(TreeConfig { copy_min_match: 4, ..TreeConfig::default() }, Some("4"));
+        let pinned = tree_config_from(TreeConfig { copy_min_match: 4, ..TreeConfig::default() }, Some("4"), None);
         assert_eq!(pinned.copy_min_match, 4, "an explicit REXL3_TREE_COPY wins over the LFM3 default");
         assert_eq!(
-            tree_config_from(TreeConfig { copy_min_match: 3, ..TreeConfig::default() }, Some("3")).copy_min_match,
+            tree_config_from(TreeConfig { copy_min_match: 3, ..TreeConfig::default() }, Some("3"), None).copy_min_match,
             3,
             "an explicit 3 is honored"
         );
         assert_eq!(
-            tree_config_from(TreeConfig { copy_min_match: 6, ..TreeConfig::default() }, Some("6")).copy_min_match,
+            tree_config_from(TreeConfig { copy_min_match: 6, ..TreeConfig::default() }, Some("6"), None).copy_min_match,
             6,
             "an explicit 6 is honored"
         );
@@ -1281,7 +1461,7 @@ mod tests {
                 }
             }
         }
-        let keys = ["REXL3_TREE_NODES", "REXL3_TREE_BRANCH", "REXL3_TREE_COPY"];
+        let keys = ["REXL3_TREE_NODES", "REXL3_TREE_BRANCH", "REXL3_TREE_COPY", "REXL3_COPY_BYPASS_MIN_MATCH"];
         let _guard = EnvGuard(keys.iter().map(|&k| (k, std::env::var(k).ok())).collect());
         std::env::set_var("REXL3_TREE_NODES", "15");
         std::env::remove_var("REXL3_TREE_BRANCH");

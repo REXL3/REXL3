@@ -5,7 +5,7 @@ use crate::api::{self, ApiError};
 use crate::chat_data::ControlText;
 use crate::chat_format::{ChatFormat, EncodedRef, FormatEntry, Placed, RenderedChat};
 use crate::reasoning_caps::{AliasTable, EffortLevel, Markers, ReasoningCapabilities, TemplateVar, ThinkingSwitch};
-use crate::template::TemplateError;
+use crate::template::{python_json, TemplateError};
 use crate::tokenizer::Tok;
 use crate::tools::{ToolSyntax, DSML_TOOL_SYNTAX};
 use gb_model::families::deepseek_v41::vision::num_image_tokens;
@@ -165,7 +165,7 @@ fn tool_name(tool: &Map<String, Value>) -> String {
 }
 
 /// The tool block of the system prompt: the instructions (their DSML and reasoning markers are control tokens) and the tool schemas
-/// (data).
+/// (data, in Python's JSON spelling: the reference writes them, and the argument values below, with `json.dumps`).
 fn render_tools(tools: &[Value]) -> ControlText {
     let mut schemas = Vec::with_capacity(tools.len());
     for t in tools {
@@ -183,7 +183,7 @@ fn render_tools(tools: &[Value]) -> ControlText {
         }
         fn_obj.remove("namespace");
         fn_obj.insert("name".into(), Value::String(name));
-        schemas.push(serde_json::to_string(&Value::Object(fn_obj)).unwrap_or_default());
+        schemas.push(python_json(&Value::Object(fn_obj)));
     }
     let schemas_str = schemas.join("\n");
     let mut out = ControlText::new();
@@ -232,7 +232,7 @@ fn render_calls(calls: &[Value]) -> ControlText {
         for (k, v) in &args {
             let (is_str, val_str) = match v {
                 Value::String(s) => ("true", s.clone()),
-                other => ("false", serde_json::to_string(other).unwrap_or_default()),
+                other => ("false", python_json(other)),
             };
             let mut p = ControlText::new();
             p.data("<");

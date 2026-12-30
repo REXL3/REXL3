@@ -17,6 +17,7 @@ use gb_model::families::qwen_flash_next::memory::counted_vision_reserve;
 use gb_model::family::{Registry, BUILT_COMPONENTS};
 use gb_model::forward::{Candidates, PrefillPath};
 use gb_model::memory::{MemoryOptions, VisionOptions};
+use gb_model::mrope::Run;
 use gb_model::rows::RowBatch;
 use gb_model::serve::ServeOptions;
 use gb_model::vision;
@@ -149,11 +150,33 @@ fn flash_next_config_agrees_with_the_qwen38_preprocessor_and_mrope_sections() {
 #[derive(Debug, Clone, PartialEq)]
 enum Call {
     Begin(usize),
+    /// The prompt's image runs, as `(start, rows, cols)`.
+    Runs(usize, Vec<(usize, usize, usize)>),
     Delta(usize, i32),
-    Chunk { first: usize, rows: usize, rope3: Option<Vec<i32>>, splices: Vec<(usize, usize, usize, u32)>, want: bool },
-    Mtp { first: usize, len: usize, next: Option<u32>, rope3: Option<Vec<i32>>, splices: Vec<(usize, usize, usize, u32)> },
-    TextChunk { first: usize, rows: usize, want: bool },
-    TextMtp { first: usize, len: usize, next: Option<u32> },
+    Chunk {
+        first: usize,
+        rows: usize,
+        rope3: Option<Vec<i32>>,
+        splices: Vec<(usize, usize, usize, u32)>,
+        want: bool,
+    },
+    Mtp {
+        first: usize,
+        len: usize,
+        next: Option<u32>,
+        rope3: Option<Vec<i32>>,
+        splices: Vec<(usize, usize, usize, u32)>,
+    },
+    TextChunk {
+        first: usize,
+        rows: usize,
+        want: bool,
+    },
+    TextMtp {
+        first: usize,
+        len: usize,
+        next: Option<u32>,
+    },
 }
 
 type Log = Arc<Mutex<Vec<Call>>>;
@@ -188,6 +211,10 @@ impl FlashNextRuntime for Recorder {
     fn end_slot(&mut self, _slot: usize) {}
     fn set_rope_delta(&mut self, slot: usize, delta: i32) {
         self.log.lock().unwrap().push(Call::Delta(slot, delta));
+    }
+    fn set_image_runs(&mut self, slot: usize, runs: &[Run]) {
+        assert!(runs.iter().all(|r| r.tokens == r.rows * r.cols));
+        self.log.lock().unwrap().push(Call::Runs(slot, runs.iter().map(|r| (r.start, r.rows, r.cols)).collect()));
     }
     fn prefill_chunk(&mut self, b: &RowBatch, _path: PrefillPath, want: Option<usize>) -> Result<Option<Candidates>, ModelError> {
         self.log.lock().unwrap().push(Call::TextChunk { first: b.positions[0] as usize, rows: b.rows, want: want.is_some() });
@@ -287,8 +314,11 @@ fn flash_next_backend_multimodal_prefill_chunks_mrope_splices_and_rope_delta() {
     let (mut be, log) = backend(4, 2);
     assert_eq!(drive(&mut be, &p, &spans, 4), vec![(4, false), (8, false), (10, true)]);
     assert!(be.take_error().is_none());
+    // each slice names the whole prompt's images again before its rows run
+    let runs = || Call::Runs(0, vec![(2, 2, 3)]);
     let expected = vec![
         Call::Begin(0),
+        runs(),
         Call::Delta(0, 0),
         Call::Chunk {
             first: 0,
@@ -304,6 +334,7 @@ fn flash_next_backend_multimodal_prefill_chunks_mrope_splices_and_rope_delta() {
             rope3: Some(vec![1, 1, 1, 2, 2, 2, 2, 2, 3, 2, 2, 4]),
             splices: vec![(1, 0, 3, 7)],
         },
+        runs(),
         Call::Delta(0, -2),
         Call::Chunk {
             first: 4,
@@ -319,6 +350,7 @@ fn flash_next_backend_multimodal_prefill_chunks_mrope_splices_and_rope_delta() {
             rope3: Some(vec![2, 3, 2, 2, 3, 3, 2, 3, 4, 5, 5, 5]),
             splices: vec![(0, 3, 3, 7)],
         },
+        runs(),
         Call::Delta(0, -3),
         Call::Chunk { first: 8, rows: 2, rope3: None, splices: vec![], want: true },
         Call::Mtp { first: 8, len: 2, next: None, rope3: None, splices: vec![] },
@@ -341,6 +373,7 @@ fn flash_next_backend_multimodal_prefill_chunks_mrope_splices_and_rope_delta() {
         *log.lock().unwrap(),
         vec![
             Call::Begin(0),
+            Call::Runs(0, vec![(1, 2, 2), (6, 1, 1)]),
             Call::Delta(0, 0),
             Call::Chunk {
                 first: 0,
@@ -354,7 +387,7 @@ fn flash_next_backend_multimodal_prefill_chunks_mrope_splices_and_rope_delta() {
         "two images: positions continue across the text between them, and generation resumes at 6"
     );
 
-    // Text-only prompts take the text path, unchanged: no multimodal call and no rope delta.
+    // Text-only prompts take the text path, unchanged: no multimodal call, no image runs and no rope delta.
     let p: Vec<u32> = (0..10).map(|i| 10 + i).collect();
     let (mut be, log) = backend(4, 2);
     assert_eq!(drive(&mut be, &p, &[], 4), vec![(4, false), (8, false), (10, true)]);
@@ -412,9 +445,10 @@ fn flash_next_backend_rejects_malformed_image_spans_and_skips_prefix_cuts_on_ima
 
 /// M3 (reviewer's restore-before-image question): a snapshot the engine restores is text-only, so an image prompt resumed at
 /// `done > 0` continues through `prefill_slice_mm`. `run_chunk_mm` recomputes the slot's rope delta from the whole-prompt layout
-/// before every chunk, so after a restore (which resets the delta through `begin_slot`) the resumed slice takes exactly the rope,
-/// splices and delta a cold run from zero would for the same chunks. This pins that: the tail of a cold run's call log equals the
-/// log of a slice driven from `done = 4`, with the first call being the recomputed `set_rope_delta` (not a carried-over zero).
+/// before every chunk, and each slice names the prompt's image runs, so after a restore (which resets both through `begin_slot`) the
+/// resumed slice takes exactly the rope, splices and delta a cold run from zero would for the same chunks. This pins that: the tail of a
+/// cold run's call log equals the log of a slice driven from `done = 4`, which starts with the runs and the recomputed `set_rope_delta`
+/// (not a carried-over zero).
 #[test]
 fn restore_before_image_equals_a_cold_run_tail() {
     let spans = [image(2, (2, 3), 7)];
@@ -433,8 +467,9 @@ fn restore_before_image_equals_a_cold_run_tail() {
     let resumed_log = resumed_log.lock().unwrap().clone();
     // the resumed slice is the cold run's tail from the chunk at 4 on: identical delta, rope3 and splice order
     let tail = cold_log.iter().position(|c| matches!(c, Call::Chunk { first: 4, .. })).unwrap();
-    assert_eq!(resumed_log, cold_log[tail - 1..].to_vec());
-    assert_eq!(resumed_log[0], Call::Delta(0, -2), "the resumed chunk recomputes the image chunk's rope delta");
+    assert_eq!(resumed_log, cold_log[tail - 2..].to_vec());
+    assert_eq!(resumed_log[0], Call::Runs(0, vec![(2, 2, 3)]), "the resumed slice names the prompt's images");
+    assert_eq!(resumed_log[1], Call::Delta(0, -2), "the resumed chunk recomputes the image chunk's rope delta");
     assert!(!resumed_log.iter().any(|c| matches!(c, Call::Begin(_))), "a resumed slice does not begin the slot again");
 }
 

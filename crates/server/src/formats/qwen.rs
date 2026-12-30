@@ -28,7 +28,9 @@ pub const ENTRY: FormatEntry = FormatEntry {
 
 fn open(dir: &Path) -> Result<Box<dyn ChatFormat>, String> {
     let src = std::fs::read_to_string(dir.join("chat_template.jinja")).map_err(|e| format!("chat_template.jinja: {e}"))?;
-    Ok(Box::new(QwenFormat::new(&src).map_err(|e| e.to_string())?))
+    let mut f = QwenFormat::new(&src).map_err(|e| e.to_string())?;
+    f.template.read_special_tokens(dir)?;
+    Ok(Box::new(f))
 }
 
 /// What stays a control token inside message data: the reasoning block and tool-call markers of an assistant message a client sends

@@ -103,22 +103,24 @@ fn mini_tok() -> (Dir, Tok) {
 #[test]
 fn a_model_is_matched_by_architecture_then_model_type() {
     let r = FormatRegistry::builtin();
-    assert_eq!(
-        r.ids(),
-        vec![
-            "qwen",
-            "glm5_next",
-            "mimo",
-            "nemotron_omni",
-            "minicpmv",
-            "deepseek_v41",
-            "bailing_moe_v3",
-            "inkling2",
-            "qwen4",
-            "mistral_v15",
-            "lfm3"
-        ]
-    );
+    // Every format shipped so far stays registered. A family added later brings its own tests and needs no entry here
+    // (`FormatRegistry::with` refuses an id or a name that is claimed twice).
+    let ids = r.ids();
+    for known in [
+        "qwen",
+        "glm5_next",
+        "mimo",
+        "nemotron_omni",
+        "minicpmv",
+        "deepseek_v41",
+        "bailing_moe_v3",
+        "inkling2",
+        "qwen4",
+        "mistral_v15",
+        "lfm3",
+    ] {
+        assert!(ids.contains(&known), "the chat format `{known}` is no longer registered: {ids:?}");
+    }
     assert_eq!(r.for_config(&json_fixture("qwen38_config_head.json")).unwrap().id, "qwen");
     assert_eq!(r.for_config(&json_fixture("glm53_config_head.json")).unwrap().id, "glm5_next");
     // model_type alone, and as the fallback when the architecture is one nobody registered
@@ -212,7 +214,7 @@ impl ChatFormat for ToyFormat {
         "</reason>"
     }
     fn tool_syntax(&self) -> ToolSyntax {
-        ToolSyntax { open: "[[call]]", close: "[[/call]]", parse: toy_parse }
+        ToolSyntax { open: "[[call]]", close: "[[/call]]", parse: toy_parse, bare: None }
     }
     fn is_image_part(&self, part: &Value) -> bool {
         part.get("type").and_then(|t| t.as_str()) == Some("pic")
@@ -238,23 +240,9 @@ fn a_new_family_works_through_the_lookup_without_touching_shared_code() {
     assert!(FormatRegistry::builtin().open(dir.path(), None).err().unwrap().contains("ToyForCausalLM"));
     // ... one registration makes it a first-class format, found by architecture and by id
     let reg = FormatRegistry::builtin().with(TOY).unwrap();
-    assert_eq!(
-        reg.ids(),
-        vec![
-            "qwen",
-            "glm5_next",
-            "mimo",
-            "nemotron_omni",
-            "minicpmv",
-            "deepseek_v41",
-            "bailing_moe_v3",
-            "inkling2",
-            "qwen4",
-            "mistral_v15",
-            "lfm3",
-            "toy"
-        ]
-    );
+    let mut want = FormatRegistry::builtin().ids();
+    want.push("toy");
+    assert_eq!(reg.ids(), want, "one registration adds one format, after the shipped ones");
     let f = reg.open(dir.path(), None).unwrap();
     assert_eq!(f.id(), "toy");
     assert_eq!(reg.open(dir.path(), Some("toy")).unwrap().id(), "toy");

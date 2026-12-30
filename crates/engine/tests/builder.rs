@@ -83,7 +83,7 @@ fn the_declaration_line_names_each_answer() {
     let b = EngineBuilder::new(backend(), planned(CacheBudget::NONE), cfg(), Box::new(|| Box::new(NoDrafts)));
     assert_eq!(
         b.declared().line(),
-        "step_budget=borrowed:qwen graphs=none prefix=off(mock built without a prefix cache) free_pages=not_reported(the loose mock pool never runs out) full_rows=unsupported(mock: full rows off (--mock full_rows=1))"
+        "step_budget=borrowed:qwen graphs=none prefix=off(mock built without a prefix cache) free_pages=not_reported(the loose mock pool never runs out) full_rows=unsupported(mock: full rows off (--mock full_rows=0))"
     );
     assert!(b.findings().is_empty());
 }

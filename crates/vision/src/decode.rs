@@ -10,6 +10,9 @@ fn bad(m: impl Into<String>) -> VisionError {
 
 /// Decoded images may not exceed this many pixels before any resize (a decompression-bomb guard).
 pub const MAX_DECODED_PIXELS: usize = 1 << 26;
+/// The longest side of an image we decode. Resizing builds a table as long as the side it shrinks (16 bytes a pixel): an image of the pixel
+/// limit that is one pixel wide would take 1 GiB for it, on top of its pixels. JPEG and WebP have lower limits of their own.
+pub const MAX_DECODED_SIDE: usize = 1 << 16;
 
 /// Standard base64 (RFC 4648, `=` padding optional, whitespace ignored).
 pub fn base64_decode(s: &str) -> Result<Vec<u8>, VisionError> {
@@ -65,6 +68,14 @@ pub fn decode(bytes: &[u8]) -> Result<Rgb, VisionError> {
     }
 }
 
+/// Whether an image of this size, as its header gives it, is decoded at all.
+pub(crate) fn check_size(w: usize, h: usize) -> Result<(), VisionError> {
+    if w == 0 || h == 0 || w.max(h) > MAX_DECODED_SIDE || w * h > MAX_DECODED_PIXELS {
+        return Err(VisionError::Unsupported(format!("{w}x{h} exceeds the decoded size limit")));
+    }
+    Ok(())
+}
+
 fn decode_png(bytes: &[u8]) -> Result<Rgb, VisionError> {
     let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
     // expand palettes and low bit depths, and strip 16-bit samples to 8 (Pillow keeps the high byte)
@@ -75,9 +86,7 @@ fn decode_png(bytes: &[u8]) -> Result<Rgb, VisionError> {
         return Err(VisionError::Unsupported("animated images are not supported".into()));
     }
     let (w, h) = (info.width as usize, info.height as usize);
-    if w == 0 || h == 0 || w.checked_mul(h).is_none_or(|p| p > MAX_DECODED_PIXELS) {
-        return Err(VisionError::Unsupported(format!("{w}x{h} exceeds the decoded size limit")));
-    }
+    check_size(w, h)?;
     let mut buf = vec![0u8; reader.output_buffer_size().ok_or_else(|| bad("png: size overflow"))?];
     let fr = reader.next_frame(&mut buf).map_err(|e| bad(format!("png: {e}")))?;
     let data = &buf[..fr.buffer_size()];

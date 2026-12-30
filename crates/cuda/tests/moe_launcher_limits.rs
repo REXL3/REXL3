@@ -185,6 +185,7 @@ extern "C" {
         routed_limit: f32,
         shared_limit: f32,
         routed_scaling: f32,
+        post_silu: i32,
     ) -> i32;
     fn gb_fmoe_forward_pairs(
         x: *const c_void,
@@ -303,6 +304,7 @@ extern "C" {
         routed_limit: f32,
         shared_limit: f32,
         routed_scaling: f32,
+        post_silu: i32,
         hidden: *const c_void,
         norm_w: *const f32,
         norm_out: *mut c_void,
@@ -333,44 +335,56 @@ fn present(slot: &mut [u64; 4]) -> *mut c_void {
 /// (rows, top_k) past 768 entries with the shared expert, each inside the per-argument limits (rows <= 64, top_k <= 16).
 const PAST_ROUTE_CAPACITY: [(i32, i32); 4] = [(60, 12), (46, 16), (64, 12), (64, 16)];
 
-/// One decode launch of `t` rows over `ne` routed experts at `top_k`, with `ws` as the workspace argument.
+/// One decode launch of `t` rows over `ne` routed experts at `top_k`, with `ws` as the workspace argument and `more` after the shared ones.
+macro_rules! decode_launch {
+    ($f:expr, $t:expr, $ne:expr, $top_k:expr, $ws:expr $(, $more:expr)*) => {{
+        let mut gate = [0u64; 4];
+        let p = null::<u64>();
+        unsafe {
+            $f(
+                    null(),
+                    null(),
+                    0,
+                    present(&mut gate),
+                    p,
+                    p,
+                    p,
+                    p,
+                    p,
+                    p,
+                    p,
+                    p,
+                    p,
+                    null(),
+                    null_mut(),
+                    $t,
+                    $ne,
+                    $top_k,
+                    H,
+                    I,
+                    KC,
+                    64,
+                    $ws,
+                    null_mut(),
+                    null(),
+                    0,
+                    0,
+                    0.0,
+                    0.0,
+                    1.0,
+                $($more,)*
+            )
+        }
+    }};
+}
+
 fn decode_shape(f: Decode, t: i32, ne: i32, top_k: i32, ws: *mut c_void) -> i32 {
-    let mut gate = [0u64; 4];
-    let p = null::<u64>();
-    unsafe {
-        f(
-            null(),
-            null(),
-            0,
-            present(&mut gate),
-            p,
-            p,
-            p,
-            p,
-            p,
-            p,
-            p,
-            p,
-            p,
-            null(),
-            null_mut(),
-            t,
-            ne,
-            top_k,
-            H,
-            I,
-            KC,
-            64,
-            ws,
-            null_mut(),
-            null(),
-            0,
-            0,
-            0.0,
-            0.0,
-            1.0,
-        )
-    }
+    decode_launch!(f, t, ne, top_k, ws)
+}
+
+/// The Ling launcher, without the SiLU of Ling-3.2-Air's blocks.
+fn ling_decode_shape(t: i32, ne: i32, top_k: i32, ws: *mut c_void) -> i32 {
+    decode_launch!(gb_ling_fmoe_forward, t, ne, top_k, ws, 0)
 }
 
 /// One pairs decode launch (`own` present) of `t` rows over `ne` routed experts at `top_k`, with `ws` as the workspace argument.
@@ -416,7 +430,7 @@ fn the_ling_decode_launcher_refuses_more_route_entries_than_its_shared_arrays_ho
     for (t, top_k) in PAST_ROUTE_CAPACITY {
         assert!(t * (top_k + 1) > 768 && t <= 64 && top_k <= 16);
         assert_eq!(
-            decode_shape(gb_ling_fmoe_forward, t, 64, top_k, present(&mut ws)),
+            ling_decode_shape(t, 64, top_k, present(&mut ws)),
             INVALID,
             "gb_ling_fmoe_forward: {t} rows at top-{top_k} is {} route entries",
             t * (top_k + 1)
@@ -559,6 +573,7 @@ fn ling_prefill(ne: i32, n_group: i32) -> i32 {
             0.0,
             0.0,
             1.0,
+            0,
             null(),
             null(),
             null_mut(),

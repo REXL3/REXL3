@@ -32,7 +32,9 @@ pub const ROLE_END: &str = "<|role_end|>";
 
 fn open(dir: &Path) -> Result<Box<dyn ChatFormat>, String> {
     let src = std::fs::read_to_string(dir.join("chat_template.jinja")).map_err(|e| format!("chat_template.jinja: {e}"))?;
-    Ok(Box::new(BailingFormat::new(&src).map_err(|e| e.to_string())?))
+    let mut f = BailingFormat::new(&src).map_err(|e| e.to_string())?;
+    f.template.read_special_tokens(dir)?;
+    Ok(Box::new(f))
 }
 
 pub struct BailingFormat {
@@ -122,7 +124,7 @@ impl ChatFormat for BailingFormat {
     }
 
     fn tool_syntax(&self) -> ToolSyntax {
-        ToolSyntax { open: "<tool_call>", close: "</tool_call>", parse: super::glm::tools::parse_call }
+        ToolSyntax { open: "<tool_call>", close: "</tool_call>", parse: super::glm::tools::parse_call, bare: None }
     }
 
     fn check_media(&self, messages: &Value, allow_images: bool) -> Result<(), ApiError> {

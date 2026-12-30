@@ -1545,7 +1545,7 @@ GB_EXPORT int gb_exl3_rotate_in_n(const void* const* x, int x_dtype, const void*
 // gb_exl3_linear_ex uses above 16 rows): xh[i] [ceil(m/16)*16, k] fp16; bit for bit n calls of the fragment form.
 GB_EXPORT int gb_exl3_rotate_in_frag_n(const void* const* x, int x_dtype, const void* const* suh, void* const* xh, int n,
                                        int m, int k, void* stream) {
-    if (n < 1 || n > kMaxBatch || m < 1 || m > 32 || k <= 0 || k % 128 || !dtype_ok(x_dtype)) return (int)cudaErrorInvalidValue;
+    if (n < 1 || n > kMaxBatch || m < 1 || m > 64 || k <= 0 || k % 128 || !dtype_ok(x_dtype)) return (int)cudaErrorInvalidValue;
     RotInBatch b;
     b.n = n;
     b.k = k;
@@ -1895,7 +1895,7 @@ GB_EXPORT int gb_exl3_linear_prerotated_plan(const void* xh, const void* trellis
                                              const void* bias, void* y, int y_dtype, int m, int k, int n, int bits,
                                              int codebook, int sk, int wk, void* workspace, size_t workspace_bytes,
                                              void* stream) {
-    if (m < 1 || m > 32 || !shape_ok(k, n, bits, codebook) || !dtype_ok(y_dtype) || !xh || !trellis || !svh ||
+    if (m < 1 || m > 64 || !shape_ok(k, n, bits, codebook) || !dtype_ok(y_dtype) || !xh || !trellis || !svh ||
         !y || !workspace || stride_n < n || stride_n % 128 || !plan_ok(k, sk, wk))
         return (int)cudaErrorInvalidValue;
     if (sk > 1 && workspace_bytes < align256((size_t)sk * m * n * sizeof(float))) return (int)cudaErrorInvalidValue;
@@ -1909,7 +1909,7 @@ GB_EXPORT int gb_exl3_linear_prerotated_plan(const void* xh, const void* trellis
 }
 
 // n independent layers of one K and one width in ONE launch of the decode kernel's blocks (linear_grouped_kernel):
-// 1 <= m <= 32 (NT = 1 over rot_in_n's row-major input up to 16 rows; NT = 2 over rot_in_frag_n's fragment layout
+// 1 <= m <= 64 (NT = 1 over rot_in_n's row-major input up to 16 rows; NT = 2..4 over rot_in_frag_n's fragment layout
 // above), the plan (sk, wk) explicit, and zm = sk > 1. With sk == 1 every block rotates and stores its rows itself
 // straight into y (no Z partials, no gb_exl3_rotate_out_sk_n); with sk > 1 the partials go to z[i] [sk][m][n_i] and
 // nothing is finished. Every block runs the single launch's block body for its (layer, 128-column tile, K split) with
@@ -1943,7 +1943,7 @@ int launch_linear_grouped_nt2(const LinGroup& g, const dim3& grid, int rh, int c
 int linear_grouped_impl(const void* const* xh, const void* const* trellis, const int* ns, const void* const* svh,
                         const void* const* bias, void* const* y, void* const* z, int n, int m, int k, int bits,
                         int codebook, int sk, int wk, int y_dtype, int zm, bool plan_from_shape, void* stream) {
-    if (n < 1 || n > kMaxGrouped || m < 1 || m > 32 || !shape_ok(k, 128, bits, codebook) || !dtype_ok(y_dtype) || !ns ||
+    if (n < 1 || n > kMaxGrouped || m < 1 || m > 64 || !shape_ok(k, 128, bits, codebook) || !dtype_ok(y_dtype) || !ns ||
         !plan_ok(k, sk, wk) || (zm && !z))
         return (int)cudaErrorInvalidValue;
     LinGroup g;
@@ -1968,7 +1968,7 @@ int linear_grouped_impl(const void* const* xh, const void* const* trellis, const
     }
     const dim3 grid((unsigned)tiles, (unsigned)sk);
     const int rh = m < 8 ? m : 8;
-    const int nt = m <= 16 ? 1 : 2;
+    const int nt = group_tiles(m);
     const int ctas = tiles * sk;
     cudaStream_t st = gb_stream(stream);
 #define GB_G(K2_, CB_)                                                                                                    \
@@ -1977,8 +1977,16 @@ int linear_grouped_impl(const void* const* xh, const void* const* trellis, const
             if (wk == 4) return launch_linear_grouped<K2_, CB_, 4, 1, 1>(g, grid, rh, st);                                \
             return launch_linear_grouped<K2_, CB_, 8, 1, 1>(g, grid, rh, st);                                             \
         }                                                                                                                 \
-        if (wk == 4) return launch_linear_grouped_nt2<K2_, CB_, 4>(g, grid, rh, ctas, st);                                 \
-        return launch_linear_grouped_nt2<K2_, CB_, 8>(g, grid, rh, ctas, st);                                             \
+        if (nt == 2) {                                                                                                    \
+            if (wk == 4) return launch_linear_grouped_nt2<K2_, CB_, 4>(g, grid, rh, ctas, st);                            \
+            return launch_linear_grouped_nt2<K2_, CB_, 8>(g, grid, rh, ctas, st);                                         \
+        }                                                                                                                 \
+        if (nt == 3) {                                                                                                    \
+            if (wk == 4) return launch_linear_grouped<K2_, CB_, 4, 3, 2>(g, grid, rh, st);                                \
+            return launch_linear_grouped<K2_, CB_, 8, 3, 2>(g, grid, rh, st);                                             \
+        }                                                                                                                 \
+        if (wk == 4) return launch_linear_grouped<K2_, CB_, 4, 4, 2>(g, grid, rh, st);                                    \
+        return launch_linear_grouped<K2_, CB_, 8, 4, 2>(g, grid, rh, st);                                                 \
     }
     GB_EXL3_FOR_ALL(GB_G)
 #undef GB_G

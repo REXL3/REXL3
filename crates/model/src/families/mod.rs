@@ -12,6 +12,7 @@ pub mod glm;
 pub mod inkling2_loop;
 pub mod lfm3;
 pub mod mimo;
+pub mod minicpm5_moe;
 pub mod minicpmv4_7;
 pub mod nemochonk;
 pub mod nemotron_h_omni;
@@ -33,4 +34,5 @@ pub static FAMILIES: &[&'static dyn ModelFamily] = &[
     &qwen4_moe::Qwen4MoeFamily,
     &lfm3::Lfm3Family,
     &nemochonk::NemoChonkFamily,
+    &minicpm5_moe::MiniCpm5MoeFamily,
 ];

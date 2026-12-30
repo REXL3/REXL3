@@ -12,7 +12,7 @@ use gb_model::hostmem::{
     memory_view_exact_line, memory_view_exact_line_on, memory_view_line, memory_view_line_on, planning_free, planning_free_on,
     MemInfo,
 };
-use gb_model::serve::{floor_bytes_for_device, TpOptions, DISCRETE_MEMORY_FLOOR};
+use gb_model::serve::{floor_bytes_for_device, floor_for_device_class, TpOptions, DISCRETE_MEMORY_FLOOR};
 
 const GIB: u64 = 1 << 30;
 
@@ -43,8 +43,18 @@ fn a_discrete_device_plans_from_the_smaller_of_the_device_and_the_host() {
 fn a_discrete_device_uses_its_default_floor_but_keeps_an_explicit_override() {
     assert_eq!(floor_bytes_for_device(8 * GIB, false), DISCRETE_MEMORY_FLOOR);
     assert_eq!(floor_bytes_for_device(8 * GIB, true), 8 * GIB);
+    // the boot's floor by device class (`serve::boot_floor_bytes`, applied by `start_in` and `start_follower_in`; one test with the
+    // env cases below, because they share the process environment): a discrete card keeps the 0.5 GiB device floor, the GB10 and a
+    // box with no device keep the floor as given (8 GiB by default)
+    assert_eq!(floor_for_device_class(8 * GIB, true, false), DISCRETE_MEMORY_FLOOR);
+    assert_eq!(floor_for_device_class(8 * GIB, true, true), 8 * GIB);
+    assert_eq!(floor_for_device_class(8 * GIB, false, false), 8 * GIB);
+    // the 3090 case: 4.7 GiB planned from the card leaves 4.2 GiB above the floor, where the 8 GiB floor left nothing
+    let plan = (4.7 * GIB as f64) as u64;
+    assert!(plan.saturating_sub(floor_for_device_class(8 * GIB, true, false)) > 4 * GIB);
     std::env::set_var("REXL3_MEMORY_FLOOR_GIB", "2.5");
     assert_eq!(floor_bytes_for_device((5 * GIB) / 2, false), (5 * GIB) / 2);
+    assert_eq!(floor_for_device_class((5 * GIB) / 2, true, false), (5 * GIB) / 2);
     std::env::remove_var("REXL3_MEMORY_FLOOR_GIB");
 }
 

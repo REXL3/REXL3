@@ -20,7 +20,7 @@
 //! [`ERR_NO_LIBRARY`], a bad argument [`ERR_BAD_ARGUMENT`]. None of them is in `CudaError::is_fatal`'s retryable list, so all fail closed.
 //! The message goes to stderr when it happens (the code alone does not carry NCCL's text).
 
-use crate::rt::{CudaError, DevBuf, Stream};
+use crate::rt::{roce_code, CudaError, DevBuf, Stream};
 use core::ffi::c_void;
 use std::sync::Mutex;
 
@@ -59,9 +59,10 @@ pub fn error_name(code: i32) -> Option<&'static str> {
 /// A code that says "a collective could not finish", which is what a lost peer looks like from the rank that stayed: an NCCL result
 /// (1 unhandled CUDA error, 2 system error, 3 internal error, 4 invalid argument, 5 invalid usage, 6 remote error, 7 in progress),
 /// the loopback group's failed peer ([`ERR_PEER`]) or an aborted communicator ([`ERR_ABORTED`], what every collective returns after the
-/// group's abort hook ran). A missing library and an argument this binding refused before launching anything are not.
+/// group's abort hook ran; the direct link's is [`roce_code::ERR_ABORTED`]). A missing library and an argument this binding refused
+/// before launching anything are not.
 pub fn is_collective_failure(code: i32) -> bool {
-    (NCCL_ERROR_BASE + 1..=NCCL_ERROR_BASE + 7).contains(&code) || code == ERR_PEER || code == ERR_ABORTED
+    (NCCL_ERROR_BASE + 1..=NCCL_ERROR_BASE + 7).contains(&code) || [ERR_PEER, ERR_ABORTED, roce_code::ERR_ABORTED].contains(&code)
 }
 
 /// What a poll of `ncclCommGetAsyncError` means: the call's own result `rc` and the async result `r` it wrote. `ncclSuccess` (0) and
@@ -959,6 +960,14 @@ mod tests {
         }
         for c in [ERR_NO_LIBRARY, ERR_BAD_ARGUMENT, ERR_PEER, ERR_ABORTED] {
             assert!(CudaError(c).is_fatal(), "{c}");
+        }
+        // the direct link's codes: the exchange it refuses once it has given up is a collective that could not finish, the others are not
+        assert!(is_collective_failure(roce_code::ERR_ABORTED));
+        for c in [roce_code::ERR_UNAVAILABLE, roce_code::ERR_BAD_ARGUMENT, roce_code::ERR_SETUP] {
+            assert!(!is_collective_failure(c), "{c}");
+        }
+        for c in [roce_code::ERR_UNAVAILABLE, roce_code::ERR_BAD_ARGUMENT, roce_code::ERR_ABORTED, roce_code::ERR_SETUP] {
+            assert!(CudaError(c).is_fatal() && CudaError(c).name().contains("RoCE"), "{}", CudaError(c));
         }
     }
 

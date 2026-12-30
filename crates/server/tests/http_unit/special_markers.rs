@@ -48,6 +48,7 @@ fn special_marked_reasoning_and_tool_tokens_still_split_when_skip_special_is_on(
             stop: StopMatcher::new(Vec::new()),
             tools: Some(crate::tools::ToolSplitter::with_syntax(schemas.clone(), crate::tools::FUNCTION_BLOCK_TOOL_SYNTAX)),
             reader: None,
+            calls_only: false,
             reasoning_close_marker: Some((close_think_id, "</think>".into())),
             tool_open_marker: Some((open_tool_id, "<tool_call>".into())),
             tool_close_marker: Some((close_tool_id, "</tool_call>".into())),

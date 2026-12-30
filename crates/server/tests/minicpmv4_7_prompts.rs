@@ -22,7 +22,7 @@ use gb_vision::minicpmv::{Downsample as VisionDownsample, MiniCpmPreprocessing};
 use gb_vision::Preprocessed;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 fn home() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap())
@@ -70,14 +70,16 @@ fn data_url(dir: &Path, name: &str) -> String {
     format!("data:image/png;base64,{}", b64(&std::fs::read(dir.join(name)).unwrap()))
 }
 
-/// The tower's place: the crop plan of the preprocessing for the image's size, as host features.
+/// The tower's place: the crop plan of the preprocessing for the image's size, as host features. It keeps the name each picture came with.
 struct HostEncoder {
     image: MiniCpmPreprocessing,
     video: MiniCpmPreprocessing,
+    names: Arc<Mutex<Vec<u64>>>,
 }
 
 impl ImageEncoder for HostEncoder {
     fn encode(&mut self, p: &Preprocessed) -> Result<EncodedImage, ModelError> {
+        self.names.lock().unwrap().push(p.pixel_hash);
         for pp in [&self.image, &self.video] {
             let Ok(plan) = pp.plan(p.size.0, p.size.1) else { continue };
             if p.grid == (1, plan.grid.0, plan.grid.1) && p.patches.len() == plan.total_patches * p.patch_dim {
@@ -105,6 +107,7 @@ struct Rig {
     format: MiniCpmFormat,
     tok: Tok,
     svc: VisionService,
+    names: Arc<Mutex<Vec<u64>>>,
     limits: Limits,
 }
 
@@ -114,10 +117,12 @@ fn rig(e: &Env, image: MiniCpmPreprocessing, video: MiniCpmPreprocessing) -> Rig
     format
         .enable_video(&VideoOptions { max_frames: 128, max_tokens: 16384, pruning_rate: 0.0, require_square_grid: false })
         .unwrap();
+    let names: Arc<Mutex<Vec<u64>>> = Arc::default();
     Rig {
         format,
         tok: Tok::from_dir(&e.pack).unwrap(),
-        svc: VisionService::new(Box::new(HostEncoder { image, video }), 4096),
+        svc: VisionService::new(Box::new(HostEncoder { image, video, names: names.clone() }), 4096),
+        names,
         limits: Limits::default(),
     }
 }
@@ -199,6 +204,13 @@ fn the_prompt_of_every_case_is_the_processors_token_for_token() {
             assert_eq!(ing.ids[s.start], 248_078, "{name}: a span starts at its <image> marker");
             assert_ne!(s.key, 0);
         }
+        // the encoder, which keeps a cache of its own, knew every picture and frame by its name in the prompt cache
+        let set = |v: Vec<u64>| v.into_iter().collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            set(std::mem::take(&mut *r.names.lock().unwrap())),
+            set(ing.images.iter().map(|s| s.key).collect()),
+            "{name}: the names"
+        );
         // every pad token of the prompt is inside a span
         let total_pads = ing.ids.iter().filter(|&&t| t == pad).count();
         let in_spans: usize =

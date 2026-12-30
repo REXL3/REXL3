@@ -150,7 +150,7 @@ fn denied(message: &str) -> ApiError {
     ApiError::bad(message)
 }
 fn fetch_timeout() -> ApiError {
-    ApiError::status(504, "request_timeout", "image URL fetch timed out")
+    ApiError::status(504, "request_timeout", "image URL fetch timed out").with_code("request_timeout")
 }
 fn oversize() -> ApiError {
     ApiError::status(413, "invalid_request_error", "image URL exceeds encoded byte limit")
@@ -418,13 +418,9 @@ mod tests {
             413
         );
         let response = b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 4\r\nConnection: close\r\n\r\n1234";
-        assert_eq!(
-            get_fixture(response.to_vec(), Duration::from_millis(150), 10, Duration::from_millis(50), true)
-                .await
-                .unwrap_err()
-                .status,
-            504
-        );
+        let late =
+            get_fixture(response.to_vec(), Duration::from_millis(150), 10, Duration::from_millis(50), true).await.unwrap_err();
+        assert_eq!((late.status, late.body()["error"]["code"].as_str()), (504, Some("request_timeout")));
     }
     #[tokio::test]
     async fn private_dns_and_literal_targets_never_dial() {

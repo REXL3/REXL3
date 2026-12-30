@@ -1,28 +1,34 @@
 //! Constrained greedy decoding through the engine on the Flash-Next backend. A greedy request whose rule refuses the argmax must commit
-//! the highest-logit ALLOWED token, not the lowest-id allowed token the rule falls back to, and an unconstrained greedy request must
-//! keep the device argmax gather. The runtime is a host stand-in: every window and prefill answers from one candidate table.
+//! the highest-logit ALLOWED token, one of the candidates or not, and an unconstrained greedy request must keep the device argmax gather.
+//! The runtime is a host stand-in: every window and prefill answers from one candidate table, and every full row is the row it was cut from.
 use gb_engine::{Drafter, Engine, EngineConfig, NoDrafts, Request, TokenConstraint, Verdict};
 use gb_model::error::ModelError;
 use gb_model::families::qwen_flash_next::backend::{FlashNextBackend, FlashNextRuntime};
 use gb_model::forward::{Candidates, PrefillPath};
+use gb_model::full_row::{HostRows, RowDtype, RowLayout};
 use gb_model::rows::RowBatch;
 use gb_sampling::Sampling;
 use gb_sched::{Admission, CostModel, ModelMemory};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-const VOCAB: usize = 42;
+/// Twice the candidates a constrained row brings.
+const VOCAB: usize = 128;
 
-/// The candidate table every row sees, sorted by (value DESC, id ASC): token 0 is the argmax (logit 9.0), then token 2 (5.0), then
-/// token 1 (4.0), then the rest, all below 3.0. Of the tokens {1, 2} the best is 2, and the lowest-id one is 1.
-fn table(rows: usize, count: usize) -> Candidates {
-    let order: Vec<usize> = [0, 2, 1].into_iter().chain(3..VOCAB).collect();
-    let logit = |t: usize| match t {
+/// The logits of every row: token 0 is the argmax (9.0), then token 2 (5.0), then token 1 (4.0), then the rest, all below 3.0 and falling
+/// with their id.
+fn logit(t: usize) -> f32 {
+    match t {
         0 => 9.0,
         2 => 5.0,
         1 => 4.0,
         t => 3.0 - t as f32 * 0.01,
-    };
+    }
+}
+
+/// The candidate table every row sees, sorted by (value DESC, id ASC). Of the tokens {1, 2} the best is 2, and the lowest-id one is 1.
+fn table(rows: usize, count: usize) -> Candidates {
+    let order: Vec<usize> = [0, 2, 1].into_iter().chain(3..VOCAB).collect();
     let mut ids = Vec::with_capacity(rows * count);
     let mut vals = Vec::with_capacity(rows * count);
     for _ in 0..rows {
@@ -37,6 +43,7 @@ fn table(rows: usize, count: usize) -> Candidates {
 /// A runtime whose every answer comes from [`table`]. The device gather packs column 0 of each row, and every gather ask is counted.
 struct TableRuntime {
     gathers: Arc<AtomicUsize>,
+    rows: HostRows,
 }
 
 impl FlashNextRuntime for TableRuntime {
@@ -50,6 +57,15 @@ impl FlashNextRuntime for TableRuntime {
         Ok(())
     }
     fn end_slot(&mut self, _: usize) {}
+    fn host_rows(&self) -> Option<&HostRows> {
+        Some(&self.rows)
+    }
+    fn host_rows_mut(&mut self) -> Option<&mut HostRows> {
+        Some(&mut self.rows)
+    }
+    fn window_row(&mut self, _: usize) -> Result<Vec<f32>, ModelError> {
+        Ok((0..VOCAB).map(logit).collect())
+    }
     fn prefill_chunk(&mut self, _: &RowBatch, _: PrefillPath, want: Option<usize>) -> Result<Option<Candidates>, ModelError> {
         Ok(want.map(|count| table(1, count)))
     }
@@ -78,19 +94,19 @@ impl FlashNextRuntime for TableRuntime {
     }
 }
 
-/// The first token is forced to 5. After it, the argmax (token 0) is refused, tokens 1 and 2 are allowed, and the rule's own fallback
-/// is the lowest-id allowed token, 1.
-#[derive(Default)]
-struct RefuseArgmax {
+/// The first token is forced to 5. After it only `allowed` may follow.
+struct Only {
+    allowed: &'static [u32],
     committed: usize,
 }
 
-impl TokenConstraint for RefuseArgmax {
+impl TokenConstraint for Only {
     fn verdict(&mut self, _path: &[u32], ids: &[u32]) -> Result<Verdict, String> {
         if self.committed == 0 {
             return Ok(Verdict::Forced(5));
         }
-        Ok(Verdict::Allowed { keep: ids.iter().map(|&t| t == 1 || t == 2).collect(), otherwise: Some(1) })
+        let more = self.allowed.iter().any(|t| !ids.contains(t));
+        Ok(Verdict::Allowed { keep: ids.iter().map(|t| self.allowed.contains(t)).collect(), more })
     }
     fn commit(&mut self, _token: u32) -> Result<(), String> {
         self.committed += 1;
@@ -108,7 +124,8 @@ fn run(constraint: Option<Box<dyn TokenConstraint>>) -> (Vec<u32>, usize) {
     };
     let admission = Admission::new(64 << 30, 6 << 30, mm, 8).unwrap();
     let gathers = Arc::new(AtomicUsize::new(0));
-    let backend = FlashNextBackend::with_runtime(TableRuntime { gathers: gathers.clone() }, 64, 0, true);
+    let rows = HostRows::new(8, RowLayout { dtype: RowDtype::F32, stride: VOCAB, valid: VOCAB });
+    let backend = FlashNextBackend::with_runtime(TableRuntime { gathers: gathers.clone(), rows }, 64, 0, true);
     let make: Box<dyn Fn() -> Box<dyn Drafter>> = Box::new(|| Box::new(NoDrafts) as Box<dyn Drafter>);
     let cfg =
         EngineConfig { max_rows: 8, max_drafts: 7, cost: CostModel::from_table(vec![(1, 70.0), (8, 90.0)]), drafting: false };
@@ -132,9 +149,15 @@ fn run(constraint: Option<Box<dyn TokenConstraint>>) -> (Vec<u32>, usize) {
 
 #[test]
 fn constrained_greedy_commits_the_highest_logit_allowed_token_not_the_lowest_id() {
-    let (tokens, gathers) = run(Some(Box::new(RefuseArgmax::default())));
+    let (tokens, gathers) = run(Some(Box::new(Only { allowed: &[1, 2], committed: 0 })));
     assert_eq!(tokens, vec![5, 2], "the forced token, then the best allowed one (logit 5.0 beats token 1's 4.0)");
     assert_eq!(gathers, 0, "a constrained request must not take the device argmax gather");
+}
+
+#[test]
+fn an_allowed_token_that_is_no_candidate_is_read_from_the_full_row() {
+    let (tokens, _) = run(Some(Box::new(Only { allowed: &[120, 100], committed: 0 })));
+    assert_eq!(tokens, vec![5, 100], "the forced token, then the better of two tokens below the 64 candidates");
 }
 
 #[test]

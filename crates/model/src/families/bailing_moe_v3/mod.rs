@@ -431,26 +431,19 @@ pub(crate) mod tests {
             .any(|p| matches!(p, Problem::Shape { name, .. } if name == "model.layers.0.attention.b_proj.weight")));
     }
 
-    /// The 24-shard stub pack (written by the pack subagent): headers only, no payload. Every real tensor name, shape, dtype and
-    /// group parse is read from the shards' headers and mapped; a header-only stub has no data bytes, so the payload-scanning
-    /// `scan` cannot price its groups (offsets run past the short files) — the header path is the ground truth here.
+    /// The headers of the real pack's 24 shards, without their payload (`LING31_STUB_PACK`): every tensor name, shape, dtype and group
+    /// parse is read from them and mapped. Such files have no data bytes, so the payload-scanning `scan` cannot price their groups; the
+    /// header path is the ground truth here. `the_synthetic_pack_maps_with_zero_problems` makes the same claim on generated headers.
     #[test]
+    #[ignore = "needs the headers of the real pack's 24 shards: LING31_STUB_PACK"]
     fn the_stub_pack_scans_and_maps_with_zero_problems() {
-        let dir = std::env::var("LING31_STUB_PACK")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|_| std::env::temp_dir().join("ling31_stub_pack"));
+        let dir = std::path::PathBuf::from(std::env::var("LING31_STUB_PACK").expect("LING31_STUB_PACK names the folder"));
         let shards: Vec<_> = std::fs::read_dir(&dir)
-            .map(|rd| {
-                rd.filter_map(|e| e.ok())
-                    .map(|e| e.path())
-                    .filter(|p| p.extension().is_some_and(|x| x == "safetensors"))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        if shards.len() != 24 {
-            eprintln!("not run: expected 24 stub shards, found {}", shards.len());
-            return;
-        }
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == "safetensors"))
+            .collect();
+        assert_eq!(shards.len(), 24, "shards in {}", dir.display());
         let cfg = BailingConfig::from_dir(&dir).unwrap();
         let mut headers: BTreeMap<String, Value> = BTreeMap::new();
         for shard in &shards {

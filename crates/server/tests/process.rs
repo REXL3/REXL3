@@ -168,7 +168,7 @@ fn ended_as_an_error(body: &str, needle: &str) {
 #[test]
 fn a_panic_on_the_engine_thread_ends_the_process_non_zero_and_closes_the_port() {
     // mutation: delete the catch_unwind in runtime::spawn_with and the process keeps listening with a dead engine
-    let mut p = Proc::start(&["--mock", "step_ms=10,panic_step=6,vocab=4096"]);
+    let mut p = Proc::start(&["--mock", "step_ms=30,panic_step=6,vocab=4096"]);
     let mut c = long_stream(p.port);
     let status = p.wait_exit(10 * SEC).unwrap_or_else(|| panic!("the process did not exit after an engine panic:\n{}", p.log()));
     assert_eq!(status.code(), Some(101), "{}", p.log());
@@ -181,7 +181,7 @@ fn a_panic_on_the_engine_thread_ends_the_process_non_zero_and_closes_the_port() 
 #[test]
 fn a_fatal_backend_error_ends_the_process_with_70_and_every_stream_gets_an_error() {
     // mutation: ignore a fatal step error in runtime::run (`Err(e) if e.is_fatal()`) and the process stays up
-    let mut p = Proc::start(&["--mock", "step_ms=10,fatal_step=6,vocab=4096"]);
+    let mut p = Proc::start(&["--mock", "step_ms=30,fatal_step=6,vocab=4096"]);
     let mut streams = [long_stream(p.port), long_stream(p.port)];
     let status = p.wait_exit(10 * SEC).unwrap_or_else(|| panic!("the process did not exit after a fatal error:\n{}", p.log()));
     assert_eq!(status.code(), Some(70), "{}", p.log());
@@ -358,6 +358,74 @@ fn replies_that_finish_inside_the_grace_period_finish_normally() {
     let status = p.wait_exit(5 * SEC).unwrap_or_else(|| panic!("still running:\n{}", p.log()));
     assert_eq!(status.code(), Some(0), "{}", p.log());
     assert!(signalled.elapsed() < 4 * SEC, "it drained in {:?}; the reply took under 2 s", signalled.elapsed());
+}
+
+// ------------------------------------------------------------------------------------------------ the request log
+
+/// The `event=request` lines in the log once there are `n` of them, as `(id, end, the whole line)`.
+fn request_lines(p: &Proc, n: usize) -> Vec<(String, String, String)> {
+    let word = |l: &str, k: &str| {
+        l.split_whitespace().find_map(|w| w.strip_prefix(k)).unwrap_or_else(|| panic!("no {k} in {l}")).to_string()
+    };
+    let t0 = Instant::now();
+    loop {
+        let log = p.log();
+        let lines: Vec<&str> = log.lines().filter(|l| l.contains("event=request ")).collect();
+        if lines.len() >= n {
+            return lines.iter().map(|l| (word(l, "id="), word(l, "end="), l.to_string())).collect();
+        }
+        assert!(t0.elapsed() < 10 * SEC, "{} of {n} request lines:\n{log}", lines.len());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn ask(port: u16, id: &str, extra: serde_json::Value) -> common::Reply {
+    let mut body = json!({"messages": [{"role": "user", "content": "violet harbour"}], "temperature": 0, "max_tokens": 12});
+    body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    let headers = [("content-type", "application/json"), ("x-request-id", id)];
+    common::raw(port, "POST", "/v1/chat/completions", &headers, body.to_string().as_bytes(), 10 * SEC)
+}
+
+#[test]
+fn log_requests_writes_one_line_for_every_admitted_generation_and_never_its_text() {
+    // mutations: leave the switch off at boot, or write the line where the reply ends instead of when the request is dropped (the client
+    // that left is then missing), or give the line the request's body
+    let mut p = Proc::start(&["--log-requests", "--mock", "step_ms=5,vocab=4096"]);
+    let whole = ask(p.port, "job-1", json!({}));
+    assert_eq!((whole.status, whole.header("x-request-id")), (200, Some("job-1")));
+    let usage = whole.json()["usage"].clone();
+    let got = request_lines(&p, 1);
+    assert_eq!((got[0].0.as_str(), got[0].1.as_str()), ("job-1", "length"));
+    for (name, value) in [("prompt_tokens", &usage["prompt_tokens"]), ("completion_tokens", &usage["completion_tokens"])] {
+        assert!(got[0].2.contains(&format!(" {name}={value} ")), "{name} {value}: {}", got[0].2);
+    }
+    assert!(!got[0].2.contains("ttft_ms=none"), "{}", got[0].2);
+
+    // refused before the engine: the http line has its status, there is no generation to report
+    assert_eq!(ask(p.port, "job-2", json!({"max_tokens": -1})).status, 400);
+    // a client that goes away in the middle of its reply
+    let left = long_stream(p.port);
+    assert_eq!(request_lines(&p, 1).len(), 1, "a running reply has no line yet:\n{}", p.log());
+    drop(left);
+    let got = request_lines(&p, 2);
+    assert_eq!((got.len(), got[1].1.as_str()), (2, "client_left"));
+    assert!(!got[1].2.contains(" completion_tokens=0 "), "{}", got[1].2);
+
+    let log = p.log();
+    assert!(log.contains("event=http ") && log.contains("status=400") && log.contains("id=job-2"), "{log}");
+    assert!(!log.contains("violet"), "the log holds a prompt's text:\n{log}");
+    p.sigterm();
+    assert!(p.wait_exit(10 * SEC).is_some());
+}
+
+#[test]
+fn without_log_requests_a_generation_writes_no_line_of_its_own() {
+    let mut p = Proc::start(&["--mock", "step_ms=5,vocab=4096"]);
+    assert_eq!(ask(p.port, "job-1", json!({})).status, 200);
+    p.sigterm();
+    assert!(p.wait_exit(10 * SEC).is_some());
+    let log = p.log();
+    assert!(log.contains("id=job-1") && !log.contains("event=request "), "{log}");
 }
 
 // ------------------------------------------------------------------------------------------------ startup validation

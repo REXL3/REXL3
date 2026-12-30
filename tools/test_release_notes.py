@@ -72,6 +72,30 @@ class NotesTest(unittest.TestCase):
         self.assertIn(f'qwen3.8/qwen3.8-27b v1 carries forward its previously sealed approval at commit `{HEX40}`', notes)
         self.assertIn('engine release `engine-v0.1.1-99999999`', notes)
 
+    def test_profiles_that_leave_are_listed_until_they_are_gone(self):
+        self.template.write_text(self.template.read_text().replace('## Supported models', '{{LEAVING}}\n\n## Supported models'))
+        manifest_ = n.validate_manifest(manifest(), VERSION)
+        fragments = n.parse_fragments(self.fragments)
+
+        def notes(**edit):
+            entry = {'runtime_id': 'example-7b', 'reason': 'Another one does the same', 'use': {'profile': 'example-8b-single', 'runtime_id': 'example-8b',
+                     'why': 'same memory, twice the context'}, 'issue': 7, 'announced': '2027-01-01', 'announced_after': 'v0.0.8', 'until': '2027-03-01',
+                     'last_release': None, 'left': None, 'urgent': None} | edit
+            write(self.root, 'updates/leaving.json', encoded({'schema': 'rexl3.leaving.v1', 'profiles': {'example-7b-single': entry} if edit != {'none': 1} else {}}))
+            return n.render(self.template.read_text(), VERSION, manifest_, fragments, repo_root=self.root)
+        plain = n.render(self.template.read_text(), VERSION, manifest_, fragments, repo_root=self.root)
+        self.assertNotIn('Leaving', plain)
+        self.assertIn('Faster.\n\n## Supported models', plain)
+        self.assertEqual(notes(none=1), plain)
+        self.assertIn('## Leaving\n\n- `example-7b-single` stays in releases until at least 2027-03-01. Use `example-8b-single` instead: same memory, twice the '
+                      'context. Reason: Another one does the same (#7).\n\n## Supported models', notes(use={'profile': 'example-8b-single', 'runtime_id': 'example-8b',
+                                                                                                         'why': 'same memory, twice the context'}))
+        gone = {'left': '2027-03-02', 'last_release': 'v0.0.9'}
+        self.assertNotIn('Leaving', notes(**gone))                        # it left before the last release: said already
+        write(self.root, 'releases/v0.0.9/manifest.json', b'{}')
+        self.assertIn('- `example-7b-single` is not in this release. Its last release is v0.0.9, which stays installable. Nothing replaces it. '
+                      'Reason: Its licence was withdrawn (#7).', notes(**gone, use=None, urgent='Its licence was withdrawn'))
+
     def test_repeat_assembly_is_idempotent(self):
         n.assemble(str(self.root), VERSION)
         before = (self.root / f'releases/{VERSION}/NOTES.md').read_bytes()

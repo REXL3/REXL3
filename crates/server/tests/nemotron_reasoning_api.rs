@@ -208,7 +208,7 @@ impl ServeEngine for Script {
     }
     fn step(&mut self) -> Result<bool, gb_engine::StepError> {
         // a step takes time, as the mock's `step_ms` does: a zero-time engine outruns the 64-message reply channel on a long script
-        std::thread::sleep(Duration::from_millis(1));
+        std::thread::sleep(Duration::from_millis(3));
         let mut still = Vec::new();
         for (id, reply, pos, req) in std::mem::take(&mut self.live) {
             let t = reply[pos];
@@ -423,11 +423,19 @@ fn tools_render_in_the_templates_format_and_tool_choice_none_hides_them() {
     let none = text(&s, &render(&s, json!({"tools": weather(), "tool_choice": "none"})));
     assert!(!none.contains("<tools>"), "{none}");
     assert_eq!(none, text(&s, &render(&s, json!({}))));
+    // forcing is served (`tool_choice_forced.rs`): the template is the same as `auto`'s, and the reply is tool calls only, never text (here
+    // the mock is cut by max_tokens before it completes a call); a malformed form is still refused by name
     for forced in [json!("required"), json!({"type": "function", "function": {"name": "get_weather"}})] {
+        let forced_text = text(&s, &render(&s, json!({"tools": weather(), "tool_choice": forced.clone()})));
+        assert_eq!(forced_text, with, "forcing changes the prompt");
         let r = post(&s, "/v1/chat/completions", &chat_body(json!({"tools": weather(), "tool_choice": forced})));
-        assert_eq!(r.status, 400, "{}", r.body);
-        assert!(r.body.contains("tool_choice"));
+        assert_eq!(r.status, 200, "{}", r.body);
+        let v: Value = serde_json::from_str(&r.body).unwrap();
+        assert!(v["choices"][0]["message"]["content"].as_str().is_none_or(str::is_empty), "{}", r.body);
     }
+    let r = post(&s, "/v1/chat/completions", &chat_body(json!({"tools": weather(), "tool_choice": "any"})));
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert!(r.body.contains("tool_choice"));
 }
 
 #[test]

@@ -1856,7 +1856,7 @@ pub fn swiglu_rot_in_frag(
     frag_layout: bool,
     st: &Stream,
 ) -> Result<(), CudaError> {
-    if hidden == 0 || hidden % 128 != 0 || (frag_layout && rows > 32) {
+    if hidden == 0 || hidden % 128 != 0 || (frag_layout && rows > 64) {
         return Err(CudaError(1));
     }
     if rows == 0 {
@@ -1898,7 +1898,7 @@ pub fn rmsnorm_rot_in(
     frag_layout: bool,
     st: &Stream,
 ) -> Result<(), CudaError> {
-    if rows == 0 || rows > 32 || dim == 0 || dim % 128 != 0 || dim > 16384 || !(eps > 0.0) || frag_layout != (rows > 16) {
+    if rows == 0 || rows > 64 || dim == 0 || dim % 128 != 0 || dim > 16384 || !(eps > 0.0) || frag_layout != (rows > 16) {
         return Err(CudaError(1));
     }
     let m_rows = if frag_layout { rows.div_ceil(16) * 16 } else { rows };
@@ -1942,7 +1942,7 @@ pub fn rmsnorm_add_norm_rot_in(
 ) -> Result<(), CudaError> {
     let n_out = suhs.len();
     if rows == 0
-        || rows > 32
+        || rows > 64
         || dim == 0
         || dim % 128 != 0
         || dim > 16384
@@ -2019,7 +2019,7 @@ pub fn gate_mul_rot_in(
     frag_layout: bool,
     st: &Stream,
 ) -> Result<(), CudaError> {
-    if rows == 0 || rows > 32 || heads == 0 || hidden == 0 || head_dim != 128 || frag_layout != (rows > 16) {
+    if rows == 0 || rows > 64 || heads == 0 || hidden == 0 || head_dim != 128 || frag_layout != (rows > 16) {
         return Err(CudaError(1));
     }
     let m_rows = if frag_layout { rows.div_ceil(16) * 16 } else { rows };
@@ -2063,7 +2063,7 @@ pub fn conv7_tree_rot_in(
     frag_layout: bool,
     st: &Stream,
 ) -> Result<(), CudaError> {
-    if rows == 0 || rows > 32 || channels == 0 || channels % 128 != 0 || state_slots == 0 || frag_layout != (rows > 16) {
+    if rows == 0 || rows > 64 || channels == 0 || channels % 128 != 0 || state_slots == 0 || frag_layout != (rows > 16) {
         return Err(CudaError(1));
     }
     let m_rows = if frag_layout { rows.div_ceil(16) * 16 } else { rows };
@@ -2116,7 +2116,7 @@ pub fn conv7_forward_rot_in(
     let _ = y_unused;
     if n_seq != 1
         || rows == 0
-        || rows > 32
+        || rows > 64
         || channels == 0
         || channels % 512 != 0
         || state_slots == 0

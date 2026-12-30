@@ -705,6 +705,112 @@ fn the_arms_combine_disjoint_halves_bit_for_bit_over_the_loopback_pair() {
     assert_eq!(m1, Ok("rank 1: both combines bit-for-bit".to_string()), "{m1:?}");
 }
 
+/// The whole rows behind a split head: each rank holds its half of every row packed at the front of its head output and stale values
+/// behind it; after the exchange both hold the single-rank rows bit for bit. Skips without a device.
+#[test]
+fn the_split_heads_rows_gather_whole_on_both_ranks_over_the_loopback_pair() {
+    if !gb_cuda::device_available() {
+        eprintln!("no CUDA device: skipping the gather of the split head's rows");
+        return;
+    }
+    let cfg = real();
+    let (rows, vocab) = (3usize, cfg.vocab);
+    let half = vocab / 2;
+    let whole = std::sync::Arc::new(f16_buffer(rows * vocab));
+    let (c0, c1) = LoopbackGroup::pair();
+    let run = |comm: gb_model::families::nemotron_h_omni::tp_comm::LoopbackComm, whole: std::sync::Arc<Vec<u16>>| {
+        let table = ShardTable::for_config(comm.topology(), &real()).unwrap();
+        std::thread::spawn(move || -> Result<(), String> {
+            let rank = comm.topology().rank;
+            let st = gb_cuda::Stream::new().map_err(|e| e.to_string())?;
+            let o_total = splits::Q_HEADS * splits::HEAD_DIM;
+            let comm = std::sync::Arc::new(comm) as std::sync::Arc<dyn TpComm>;
+            let mut arms = gb_model::families::deepseek_v41::tp_arm::TpArms::new(comm, table, rows, o_total)
+                .map_err(|e| format!("rank {rank}: {e}"))?;
+            let mut held = vec![0x7BFFu16; rows * vocab]; // the largest f16 wherever this rank's head wrote nothing
+            for r in 0..rows {
+                held[r * half..(r + 1) * half].copy_from_slice(&whole[r * vocab + rank * half..][..half]);
+            }
+            let mut head = gb_cuda::DevBuf::zeroed_view(held.len() * 2).map_err(|e| e.to_string())?;
+            head.upload(&held).map_err(|e| e.to_string())?;
+            arms.lm_head_gather_full(&mut head, rows, half, &st).map_err(|e| format!("rank {rank}: {e}"))?;
+            st.sync().map_err(|e| e.to_string())?;
+            let got: Vec<u16> = head.to_vec().map_err(|e| e.to_string())?;
+            match got.iter().zip(whole.iter()).position(|(g, w)| g != w) {
+                Some(i) => {
+                    Err(format!("rank {rank}: row {} id {}: got {:#06x} want {:#06x}", i / vocab, i % vocab, got[i], whole[i]))
+                }
+                None => Ok(()),
+            }
+        })
+    };
+    let (r0, r1) = (run(c0, whole.clone()), run(c1, whole));
+    assert_eq!(r0.join().expect("rank 0 panicked"), Ok(()));
+    assert_eq!(r1.join().expect("rank 1 panicked"), Ok(()));
+}
+
+/// The prefill `olora` exchange in two halves on a side stream, as a prompt chunk runs it, over a loopback pair: every rank's result is the
+/// single-rank buffer bit for bit, the same as the exchange in one piece, and it sends f16, not a rounded form.
+#[test]
+fn the_pipelined_olora_exchange_is_bit_exact_over_the_loopback_pair() {
+    if !gb_cuda::device_available() {
+        eprintln!("no CUDA device: skipping the pipelined olora exchange");
+        return;
+    }
+    let cfg = real();
+    let (c0, c1) = LoopbackGroup::pair();
+    let (t0, t1) = (ShardTable::for_config(c0.topology(), &cfg).unwrap(), ShardTable::for_config(c1.topology(), &cfg).unwrap());
+    let (half, groups, lora) = (320usize, 8usize, 1024usize);
+    let (rows, total) = (2 * half, groups * lora);
+    let run = |comm: std::sync::Arc<gb_model::families::nemotron_h_omni::tp_comm::LoopbackComm>,
+               table: ShardTable,
+               whole: std::sync::Arc<Vec<u16>>| {
+        std::thread::spawn(move || -> Result<(), String> {
+            let e = |e: gb_cuda::CudaError| e.to_string();
+            let (st, side) = (gb_cuda::Stream::new().map_err(e)?, gb_cuda::Stream::new().map_err(e)?);
+            let (g0, g_local) = table.o_group_range(groups);
+            let (start, local) = (g0 * lora, g_local * lora);
+            let mut arms =
+                gb_model::families::deepseek_v41::tp_arm::TpArms::new(comm as std::sync::Arc<dyn TpComm>, table, rows, total)
+                    .map_err(|e| e.to_string())?;
+            let mine: Vec<u16> = (0..rows * local).map(|i| whole[i / local * total + start + i % local]).collect();
+            let mut own = gb_cuda::DevBuf::zeroed_view(mine.len() * 2).map_err(e)?;
+            own.upload(&mine).map_err(e)?;
+            let part = |i: usize| own.subview(i * half * local * 2, half * local * 2);
+            if !arms.can_olora_pipe(half, groups, lora) {
+                return Err("the two halves do not fit".into());
+            }
+            for i in 0..2 {
+                arms.olora_pipe_swap(&part(i), half, groups, lora, i, &side).map_err(|e| e.to_string())?;
+            }
+            side.sync().map_err(e)?;
+            let bytes = arms.exchanged_bytes;
+            let mut got = Vec::new();
+            for i in 0..2 {
+                let d = arms.olora_pipe_place(&part(i), i * half, half, groups, lora, i, &st).map_err(|e| e.to_string())?;
+                st.sync().map_err(e)?;
+                got.extend(d.to_vec::<u16>().map_err(e)?);
+            }
+            if got != *whole {
+                return Err("the two halves differ from the whole".into());
+            }
+            let one = arms.olora_gather(&own, 0, rows, groups, lora, &st).map_err(|e| e.to_string())?;
+            st.sync().map_err(e)?;
+            if one.to_vec::<u16>().map_err(e)? != *whole {
+                return Err("the exchange in one piece differs from the whole".into());
+            }
+            if bytes != (rows * local * 2) as u64 || arms.exchanged_bytes != 2 * bytes {
+                return Err(format!("{bytes} then {} bytes sent, not f16 values", arms.exchanged_bytes));
+            }
+            Ok(())
+        })
+    };
+    let whole = std::sync::Arc::new(f16_buffer(rows * total));
+    let (r0, r1) = (run(std::sync::Arc::new(c0), t0, whole.clone()), run(std::sync::Arc::new(c1), t1, whole));
+    assert_eq!(r0.join().expect("rank 0 panicked"), Ok(()), "rank 0");
+    assert_eq!(r1.join().expect("rank 1 panicked"), Ok(()), "rank 1");
+}
+
 // ------------------------------------------------------------------ lane 3: the follower runtime (the wire)
 
 use gb_cuda::dsv4_kvq4::KvFmt;
@@ -724,6 +830,7 @@ fn the_score_calls_round_trip_on_the_wire() {
         Dsv41Call::ScoreRows { slot: 2, start: 4096, tokens: (0..64).map(|i| i * 3 % 5000).collect() },
         Dsv41Call::NextChunk { slot: 1, tokens: vec![128_000, 5, 0] },
         Dsv41Call::NextChunk { slot: 0, tokens: Vec::new() },
+        Dsv41Call::HeadRow { row: 15 },
     ];
     for c in &calls {
         let mut e = lockstep::Enc::new();
@@ -750,6 +857,10 @@ fn the_boot_facts_name_every_arithmetic_knob_that_differs() {
         cache_slots: 32,
         split_swap: true,
         split_select: true,
+        prefill_fp8: false,
+        decode_fp8: false,
+        prompt_fp8: false,
+        transport: "auto".into(),
         prefix_disk_gib: 0,
         prefix_disk_refusal: String::new(),
     };
@@ -764,6 +875,10 @@ fn the_boot_facts_name_every_arithmetic_knob_that_differs() {
     other.spec = "auto".into();
     other.split_swap = false;
     other.split_select = false;
+    other.prefill_fp8 = true;
+    other.decode_fp8 = true;
+    other.prompt_fp8 = true;
+    other.transport = "nccl".into();
     other.prefix_disk_gib = 32;
     let why = Dsv41Call::check_facts(&leader, &other, 1).join("; ");
     for needle in [
@@ -775,6 +890,10 @@ fn the_boot_facts_name_every_arithmetic_knob_that_differs() {
         "--spec",
         "REXL3_DSV41_SPLIT_SWAP",
         "REXL3_DSV41_SPLIT_SELECT",
+        "REXL3_DSV41_TP_PREFILL_FP8",
+        "REXL3_DSV41_TP_DECODE_FP8",
+        "REXL3_DSV41_FP8_PREFILL",
+        "REXL3_TP_TRANSPORT",
         "REXL3_DSV41_PREFIX_DISK_GIB",
     ] {
         assert!(why.contains(needle), "names {needle}: {why}");
@@ -784,6 +903,33 @@ fn the_boot_facts_name_every_arithmetic_knob_that_differs() {
     full.prefix_disk_refusal = "the filesystem has 1 bytes free".into();
     assert_eq!(Dsv41Call::check_facts(&leader, &full, 1), vec!["rank 1: the filesystem has 1 bytes free".to_string()]);
     assert_eq!(Dsv41Call::check_facts(&full, &leader, 1), vec!["rank 0: the filesystem has 1 bytes free".to_string()]);
+}
+
+/// The transport fact differs whenever two ranks would send an exchange another way, and only then: an in-place prompt exchange and its
+/// staged form use different sites, so a rank with `REXL3_ROCE_ZERO_COPY=0` alone would wait for a message its peer sends elsewhere.
+#[test]
+fn the_transport_fact_names_every_switch_that_moves_an_exchange() {
+    let fact = |vars: &[(&str, &str)]| {
+        gb_model::families::deepseek_v41::tp_boot::transport_fact_from(|k| {
+            vars.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
+        })
+    };
+    let unset = fact(&[]);
+    for same in [("REXL3_TP_TRANSPORT", "auto"), ("REXL3_ROCE_ZERO_COPY", "1"), ("REXL3_ROCE_ZERO_COPY", "on")] {
+        assert_eq!(fact(&[same]), unset, "{same:?} is the default");
+    }
+    assert_eq!(fact(&[("REXL3_ROCE_ZERO_COPY", "0")]), fact(&[("REXL3_ROCE_ZERO_COPY", "off")]));
+    for other in [
+        ("REXL3_TP_TRANSPORT", "roce"),
+        ("REXL3_TP_TRANSPORT", "nccl"),
+        ("REXL3_ROCE_ZERO_COPY", "0"),
+        ("REXL3_ROCE_MAX_BYTES", "1048576"),
+        ("REXL3_ROCE_MIN_BYTES", "4096"),
+    ] {
+        assert_ne!(fact(&[other]), unset, "{other:?} moves an exchange");
+    }
+    // without RoCE its switches move nothing
+    assert_eq!(fact(&[("REXL3_TP_TRANSPORT", "nccl"), ("REXL3_ROCE_ZERO_COPY", "0")]), fact(&[("REXL3_TP_TRANSPORT", "nccl")]));
 }
 
 /// The gate's `model_options` is rank 0's geometry exactly — the follower is BUILT with the leader's slots, KV pages,
@@ -808,6 +954,10 @@ fn the_gate_carries_rank0s_model_options_for_the_follower() {
             cache_slots: 32,
             split_swap: true,
             split_select: true,
+            prefill_fp8: false,
+            decode_fp8: false,
+            prompt_fp8: false,
+            transport: "auto".into(),
             prefix_disk_gib: 0,
             prefix_disk_refusal: String::new(),
         },
@@ -849,7 +999,7 @@ struct RecordingRt {
     commits: Vec<(usize, usize)>,
     flushes: usize,
     scores: Vec<(usize, usize, usize)>,
-    /// What `prefill_logits_last_row` returns (the digest the follower answers with).
+    /// What `prefill_logits_last_row` and `head_row` return (the digest the follower answers with).
     logits: Vec<f32>,
 }
 
@@ -934,6 +1084,12 @@ impl Dsv41Runtime for RecordingRt {
         self.scores.push((slot, start, tokens.len()));
         Ok(self.logits.chunks(8).map(<[f32]>::to_vec).collect())
     }
+    fn head_row(&mut self, _row: usize) -> Result<Vec<f32>, gb_model::error::ModelError> {
+        Ok(self.logits.clone())
+    }
+    fn head_is_split(&self) -> bool {
+        true
+    }
     fn propose_mtp(
         &mut self,
         _slot: usize,
@@ -994,38 +1150,47 @@ fn a_follower_replays_the_leaders_calls_in_lockstep() {
     assert!(matches!(out, Ok(lockstep::FollowerExit::Shutdown(_))), "{out:?}");
 }
 
-/// A follower whose arithmetic diverges (another score answer) is a LOST GROUP naming the call: the digest is the
+/// A follower whose arithmetic diverges (another score answer, another whole row) is a LOST GROUP naming the call: the digest is the
 /// exactness gate of the runtime, never widened.
 #[test]
 fn a_divergent_follower_is_a_lost_group_naming_the_call() {
-    let (ll, fl) = Link::pair(std::time::Duration::from_secs(10)).unwrap();
-    let follower = std::thread::spawn(move || {
-        let rt = RecordingRt { logits: vec![0.5f32; 8], ..Default::default() }; // DIFFERENT logits
-        let cfg = gb_model::families::deepseek_v41::tp_runtime::FollowerConfig::new(lockstep::TpTimeouts {
-            ready: std::time::Duration::from_secs(20),
-            hang_exit: None,
-            ..Default::default()
-        })
-        .with_rank(1);
-        gb_model::families::deepseek_v41::tp_runtime::run_follower(rt, fl, cfg)
-    });
-    let t = lockstep::TpTimeouts { ready: std::time::Duration::from_secs(20), hang_exit: None, ..Default::default() };
-    let mut leader = gb_model::families::deepseek_v41::tp_runtime::TpLeader::start(
-        RecordingRt { logits: vec![0.25f32; 8], ..Default::default() },
-        ll,
-        t,
-    );
-    // The follower's ack can race the leader's local result: divergence either fails this call directly or returns
-    // rank 0's answer and is reported by settle. Both paths must name the call that diverged.
-    let e = match Dsv41Runtime::prefill_logits_last_row(&mut leader, 0, 0, &[1]) {
-        Ok(ok) => {
-            assert_eq!(ok.len(), 8, "the leader's own logits are returned");
-            leader.settle(leader.last_seq()).unwrap_err().to_string()
-        }
-        Err(e) => e.to_string(),
-    };
-    assert!(e.contains("score_last_row"), "names the call that diverged: {e}");
-    let _ = follower.join();
+    type Read = fn(
+        &mut gb_model::families::deepseek_v41::tp_runtime::TpLeader<RecordingRt>,
+    ) -> Result<Vec<f32>, gb_model::error::ModelError>;
+    let reads: [(&str, Read); 2] = [
+        ("score_last_row", |l| Dsv41Runtime::prefill_logits_last_row(l, 0, 0, &[1])),
+        ("head_row", |l| Dsv41Runtime::head_row(l, 0)),
+    ];
+    for (call, read) in reads {
+        let (ll, fl) = Link::pair(std::time::Duration::from_secs(10)).unwrap();
+        let follower = std::thread::spawn(move || {
+            let rt = RecordingRt { logits: vec![0.5f32; 8], ..Default::default() }; // DIFFERENT logits
+            let cfg = gb_model::families::deepseek_v41::tp_runtime::FollowerConfig::new(lockstep::TpTimeouts {
+                ready: std::time::Duration::from_secs(20),
+                hang_exit: None,
+                ..Default::default()
+            })
+            .with_rank(1);
+            gb_model::families::deepseek_v41::tp_runtime::run_follower(rt, fl, cfg)
+        });
+        let t = lockstep::TpTimeouts { ready: std::time::Duration::from_secs(20), hang_exit: None, ..Default::default() };
+        let mut leader = gb_model::families::deepseek_v41::tp_runtime::TpLeader::start(
+            RecordingRt { logits: vec![0.25f32; 8], ..Default::default() },
+            ll,
+            t,
+        );
+        // The follower's ack can race the leader's local result: divergence either fails this call directly or returns
+        // rank 0's answer and is reported by settle. Both paths must name the call that diverged.
+        let e = match read(&mut leader) {
+            Ok(ok) => {
+                assert_eq!(ok.len(), 8, "the leader's own logits are returned");
+                leader.settle(leader.last_seq()).unwrap_err().to_string()
+            }
+            Err(e) => e.to_string(),
+        };
+        assert!(e.contains(call), "names the call that diverged: {e}");
+        let _ = follower.join();
+    }
 }
 
 /// The leader refuses the DSpark drafting by name at the runtime seam (the boot's `check_tp_plain` already refused
@@ -1416,6 +1581,291 @@ impl Dsv41Runtime for ChainRt {
     }
 }
 
+/// One rank of the model with the head's own discipline (`Dsv41Model`): on two ranks each head run writes this rank's half of a row and
+/// leaves in the other half what an earlier run left there, the candidates are cut from both halves, and the first read of a whole row
+/// fetches the peer's half of every row the run wrote. One rank alone writes whole rows.
+struct HalfHeadRt {
+    rank: usize,
+    ranks: usize,
+    reduce: Arc<Allreduce>,
+    /// The tokens each slot holds, and those of its last window.
+    slots: Vec<Vec<u32>>,
+    window: Vec<Vec<u32>>,
+    head: Vec<Vec<f32>>,
+    /// Rows of the last head run that hold this rank's half alone.
+    split: Option<usize>,
+    rows: gb_model::full_row::HostRows,
+}
+
+const HALF_VOCAB: usize = 512;
+const HALF_SLOTS: usize = 3;
+const HALF_ROWS: usize = 8;
+
+impl HalfHeadRt {
+    fn new(rank: usize, ranks: usize, reduce: Arc<Allreduce>) -> HalfHeadRt {
+        let layout =
+            gb_model::full_row::RowLayout { dtype: gb_model::full_row::RowDtype::F16, stride: HALF_VOCAB, valid: HALF_VOCAB };
+        HalfHeadRt {
+            rank,
+            ranks,
+            reduce,
+            slots: vec![Vec::new(); HALF_SLOTS],
+            window: vec![Vec::new(); HALF_SLOTS],
+            // a value no head writes, above every logit: a row read half would be sampled from it
+            head: vec![vec![99.0; HALF_VOCAB]; HALF_ROWS],
+            split: None,
+            rows: gb_model::full_row::HostRows::new(HALF_SLOTS, layout),
+        }
+    }
+
+    /// Runs the head after each of `texts` (row `r` after `texts[r]`): exact f16 values, with ties, that depend on every token.
+    fn run_head(&mut self, texts: &[Vec<u32>]) {
+        let half = HALF_VOCAB / self.ranks;
+        for (row, text) in self.head.iter_mut().zip(texts) {
+            let h = text.iter().fold(7u64, |h, &t| gb_cuda::state_digest::mix64(h ^ u64::from(t)));
+            for v in self.rank * half..(self.rank + 1) * half {
+                row[v] = (gb_cuda::state_digest::mix64(h ^ (v as u64) << 32) % 1024) as f32 / 64.0 - 8.0;
+            }
+        }
+        self.split = (self.ranks > 1).then_some(texts.len());
+    }
+
+    /// The first `n` rows whole, from both ranks' halves: an exchange that ends only when the peer comes to it too.
+    fn whole(&self, n: usize) -> Result<Vec<Vec<f32>>, gb_model::error::ModelError> {
+        if self.split.is_none() {
+            return Ok(self.head[..n].to_vec());
+        }
+        let half = HALF_VOCAB / self.ranks;
+        let mine = |v: usize| v / half == self.rank;
+        let send = |(v, x): (usize, &f32)| if mine(v) { u64::from(x.to_bits()) } else { 0 };
+        let sent = self.head[..n].iter().flat_map(|r| r.iter().enumerate().map(send)).collect();
+        let sum = self.reduce.reduce(self.rank, sent)?;
+        Ok(sum.chunks(HALF_VOCAB).map(|r| r.iter().map(|&b| f32::from_bits(b as u32)).collect()).collect())
+    }
+
+    fn candidates(&self, n: usize, count: usize) -> Result<Candidates, gb_model::error::ModelError> {
+        let (mut ids, mut vals) = (Vec::new(), Vec::new());
+        for row in self.whole(n)? {
+            let mut order: Vec<usize> = (0..HALF_VOCAB).collect();
+            order.sort_by(|&a, &b| row[b].total_cmp(&row[a]).then(a.cmp(&b)));
+            ids.extend(order[..count].iter().map(|&v| v as i32));
+            vals.extend(order[..count].iter().map(|&v| row[v]));
+        }
+        Ok(Candidates { rows: n, count, ids, vals })
+    }
+}
+
+impl gb_model::families::deepseek_v41::tree::TreeRoundHost for HalfHeadRt {
+    fn tree_path_window(&mut self, _t: &[u32], _p: u64, _c: usize) -> Result<Vec<gb_engine::RowOutput>, String> {
+        Err("no trees on this mock".into())
+    }
+    fn tree_commit_window(&mut self, _i: usize, _r: usize, _w: &[u32]) -> Result<(), String> {
+        Err("no trees on this mock".into())
+    }
+    fn tree_drop_round(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+impl Dsv41Runtime for HalfHeadRt {
+    fn vocab_size(&self) -> usize {
+        HALF_VOCAB
+    }
+    fn has_mtp(&self) -> bool {
+        false
+    }
+    fn chunk_rows(&self) -> usize {
+        8
+    }
+    fn max_context(&self) -> usize {
+        1024
+    }
+    fn begin_slot(&mut self, slot: usize) -> Result<(), gb_model::error::ModelError> {
+        self.slots[slot].clear();
+        self.rows.forget(slot);
+        Ok(())
+    }
+    fn end_slot(&mut self, slot: usize) {
+        self.slots[slot].clear();
+        self.rows.forget(slot);
+    }
+    /// As `Dsv41Model::prefill_chunk_ex`: a rank with a whole head keeps a watched slot's row, one with half of it leaves that to the leader.
+    fn prefill_chunk(
+        &mut self,
+        slot: usize,
+        start: usize,
+        tokens: &[u32],
+        want: Option<usize>,
+    ) -> Result<Option<Candidates>, gb_model::error::ModelError> {
+        self.slots[slot].truncate(start);
+        self.slots[slot].extend_from_slice(tokens);
+        let Some(count) = want else { return Ok(None) };
+        self.run_head(&[self.slots[slot].clone()]);
+        let c = self.candidates(1, count)?;
+        if !self.head_is_split() {
+            let row = self.head[0].clone();
+            self.rows.keep_with(slot, 0, || Ok::<_, gb_model::error::ModelError>(row))?;
+        }
+        Ok(Some(c))
+    }
+    fn window_candidates(
+        &mut self,
+        b: &gb_model::rows::RowBatch,
+        count: usize,
+    ) -> Result<Candidates, gb_model::error::ModelError> {
+        let mut texts = Vec::with_capacity(b.rows);
+        for i in 0..b.n_seq() {
+            let slot = b.seq_slot[i] as usize;
+            let mut text = self.slots[slot].clone();
+            self.window[slot].clear();
+            for r in b.seq_rows(i) {
+                text.push(b.ids[r] as u32);
+                self.window[slot].push(b.ids[r] as u32);
+                texts.push(text.clone());
+            }
+        }
+        self.run_head(&texts);
+        self.candidates(b.rows, count)
+    }
+    fn commit(&mut self, slot: usize, keep: usize) {
+        let w = std::mem::take(&mut self.window[slot]);
+        self.slots[slot].extend_from_slice(&w[..keep.min(w.len())]);
+    }
+    fn flush(&mut self) -> Result<(), gb_model::error::ModelError> {
+        Ok(())
+    }
+    fn prefill_logits_last_row(&mut self, _s: usize, _st: usize, _t: &[u32]) -> Result<Vec<f32>, gb_model::error::ModelError> {
+        Err(gb_model::error::ModelError::NotBuilt("no scores on this mock".into()))
+    }
+    fn prefill_logits_rows(&mut self, _s: usize, _st: usize, _t: &[u32]) -> Result<Vec<Vec<f32>>, gb_model::error::ModelError> {
+        Err(gb_model::error::ModelError::NotBuilt("no scores on this mock".into()))
+    }
+    fn propose_mtp(
+        &mut self,
+        _slot: usize,
+        _tokens: &[u32],
+        _max: usize,
+    ) -> Result<Option<gb_model::families::deepseek_v41::model::DraftRound>, gb_model::error::ModelError> {
+        Ok(None)
+    }
+    fn head_row(&mut self, row: usize) -> Result<Vec<f32>, gb_model::error::ModelError> {
+        if let Some(n) = self.split {
+            let whole = self.whole(n)?;
+            self.head[..n].clone_from_slice(&whole);
+            self.split = None;
+        }
+        Ok(self.head[row].clone())
+    }
+    fn head_is_split(&self) -> bool {
+        self.split.is_some()
+    }
+    fn host_rows(&self) -> Option<&gb_model::full_row::HostRows> {
+        Some(&self.rows)
+    }
+    fn host_rows_mut(&mut self) -> Option<&mut gb_model::full_row::HostRows> {
+        Some(&mut self.rows)
+    }
+}
+
+/// Drafts the replies it was told, every fifth token wrong, so that verify windows have several rows and end early.
+struct Known(Vec<(Vec<u32>, Vec<u32>)>);
+
+impl gb_engine::Drafter for Known {
+    fn propose(&mut self, tokens: &[u32], _: &gb_sampling::Sampling, max: usize) -> Vec<u32> {
+        let knows = |(p, r): &&(Vec<u32>, Vec<u32>)| tokens.starts_with(p) && r.starts_with(&tokens[p.len()..]);
+        let Some((p, r)) = self.0.iter().find(knows) else { return Vec::new() };
+        let from = tokens.len() - p.len();
+        let draft = r[from..].iter().take(max).enumerate();
+        draft.map(|(i, &t)| if (from + i) % 5 == 4 { (t + 1) % HALF_VOCAB as u32 } else { t }).collect()
+    }
+}
+
+/// Sampling penalties read whole rows. On two ranks that each compute half of the head's columns, a row is whole only after an exchange,
+/// so the leader and its follower read it together: the replies, drafted ones too, are those of one rank with a whole head. A leader that
+/// read alone would wait for its follower for ever, and a prompt's row kept before the exchange would be half stale.
+#[test]
+fn replies_with_penalties_are_the_same_on_two_ranks_that_each_compute_half_of_the_head() {
+    fn engine<R: Dsv41Runtime>(rt: R, known: Vec<(Vec<u32>, Vec<u32>)>) -> gb_engine::Engine<Dsv41Backend<R>> {
+        let mm =
+            gb_sched::ModelMemory { weights_bytes: 0, kv_bytes_per_token: 1, state_bytes_per_slot: 0, activation_reserve: 0 };
+        let adm = gb_sched::Admission::new(1 << 40, 0, mm, HALF_SLOTS).unwrap().with_max_context(1024).with_kv_tokens(4096);
+        let cfg = gb_engine::EngineConfig {
+            max_rows: HALF_ROWS,
+            max_drafts: 3,
+            cost: gb_sched::CostModel::from_table(vec![(1, 1.0), (HALF_ROWS, 1.0)]),
+            drafting: !known.is_empty(),
+        };
+        let backend = Dsv41Backend::new(rt).with_spec(SpecMode::None, false);
+        gb_engine::Engine::new(backend, adm, cfg, Box::new(move || Box::new(Known(known.clone())) as Box<dyn gb_engine::Drafter>))
+    }
+    fn replies<R: Dsv41Runtime>(
+        e: &mut gb_engine::Engine<Dsv41Backend<R>>,
+        prompts: &[Vec<u32>],
+        temperature: f64,
+        p: &gb_engine::Penalties,
+    ) -> Vec<Vec<u32>> {
+        let ask = |(i, prompt): (usize, &Vec<u32>)| gb_engine::Request {
+            prompt: prompt.clone(),
+            sampling: gb_sampling::Sampling { seed: 5 + i as u64, temperature, top_k: 20, top_p: 1.0, min_p: 0.0 },
+            max_new: 24,
+            stop: vec![],
+            draft: true,
+            images: vec![],
+            cache: false,
+        };
+        let ids: Vec<u64> = prompts
+            .iter()
+            .enumerate()
+            .map(|r| e.submit_deferred_with_penalties(ask(r), None, None, Some(p.clone())).unwrap())
+            .collect();
+        e.run().unwrap();
+        assert!(e.take_failed().is_empty(), "a reply failed");
+        let mut outs = e.take_outputs();
+        outs.sort_by_key(|o| ids.iter().position(|&i| i == o.id));
+        outs.into_iter().map(|o| o.tokens).collect()
+    }
+    let prompts: Vec<Vec<u32>> =
+        [5usize, 19, 12].iter().enumerate().map(|(i, &n)| (0..n as u32).map(|t| t * 7 % 40 + i as u32).collect()).collect();
+    let penalties = [
+        // a value that raises tokens takes the whole row of every token, the prompt's own last row first
+        ("repetition 0.7", gb_engine::Penalties::new(0.0, 0.0, 0.7, vec![]).unwrap()),
+        // most candidates pushed out of reach: the reply is found outside them
+        ("heavy bias", gb_engine::Penalties::new(0.0, 0.0, 1.0, (0..480).map(|t| (t, -100.0)).collect()).unwrap()),
+        ("presence 1.5", gb_engine::Penalties::new(1.5, 0.0, 1.05, vec![]).unwrap()),
+    ];
+    for (name, p) in &penalties {
+        for temperature in [0.0, 1.0] {
+            let mut one = engine(HalfHeadRt::new(0, 1, Arc::default()), Vec::new());
+            let serial = replies(&mut one, &prompts, temperature, p);
+            assert!(serial.iter().all(|r| r.len() == 24), "{name}: {serial:?}");
+            for drafts in [false, true] {
+                let what = format!("{name}, temperature {temperature}, drafts {drafts}");
+                let known = if drafts { prompts.iter().cloned().zip(serial.iter().cloned()).collect() } else { Vec::new() };
+                let reduce = Arc::new(Allreduce::default());
+                let (ll, fl) = Link::pair(Duration::from_secs(10)).unwrap();
+                let t = lockstep::TpTimeouts { ready: Duration::from_secs(30), hang_exit: None, ..Default::default() };
+                let (fr, ft) = (reduce.clone(), t.clone());
+                let follower =
+                    std::thread::spawn(move || run_follower(HalfHeadRt::new(1, 2, fr), fl, FollowerConfig::new(ft).with_rank(1)));
+                let mut two = engine(TpLeader::start(HalfHeadRt::new(0, 2, reduce), ll, t), known);
+                assert_eq!(replies(&mut two, &prompts, temperature, p), serial, "{what}");
+                let read = two.penalty_stats().fallbacks;
+                let least = match (*name, temperature > 0.0) {
+                    ("repetition 0.7", _) => 3 * 24,
+                    ("heavy bias", true) => 1,
+                    _ => 0,
+                };
+                assert!(read >= least, "{what}: {read} whole rows read, expected {least} or more");
+                assert_eq!(two.backend.full_row_copies(), 3, "{what}: the leader kept each prompt's last row once");
+                assert!(two.backend.m.barrier().is_ok(), "{what}: {:?}", two.backend.m.failure());
+                drop(two);
+                let end = follower.join().unwrap();
+                assert!(matches!(end, Ok(lockstep::FollowerExit::Shutdown(_))), "{what}: {end:?}");
+            }
+        }
+    }
+}
+
 /// The family's default pool, in slots.
 const POOL: usize = gb_model::families::deepseek_v41::model::DEFAULT_PREFIX_SNAPSHOTS;
 
@@ -1709,6 +2159,10 @@ fn a_follower_pool_smaller_than_the_leaders_is_refused_at_the_boot() {
         cache_slots: slots,
         split_swap: true,
         split_select: true,
+        prefill_fp8: false,
+        decode_fp8: false,
+        prompt_fp8: false,
+        transport: "auto".into(),
         prefix_disk_gib: 0,
         prefix_disk_refusal: String::new(),
     };

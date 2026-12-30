@@ -692,19 +692,18 @@ pub fn chat_template_kwargs_base(body: &Value) -> Result<Map<String, Value>, Api
         Some(Value::Object(m)) => m.clone(),
         Some(_) => return Err(ApiError::bad("chat_template_kwargs must be an object")),
     };
-    match body.get("tool_choice") {
-        None | Some(Value::Null) => {}
-        Some(Value::String(c)) if c == "auto" || c == "none" => {}
-        Some(_) => {
-            return Err(ApiError::bad(
-                "tool_choice must be \"auto\" or \"none\"; forcing a specific or any tool (\"required\" or a function object) is not supported by this server",
-            ))
-        }
-    }
+    // auto, none, required or a function in `tools` (`tool_choice::ToolChoice`); every other form is a 400 naming the field. The template
+    // sees every tool whatever is forced: the forcing is the reply's grammar (`tool_choice`), not a different prompt.
+    crate::tool_choice::ToolChoice::parse(body)?;
     let tools_off = body.get("tool_choice").and_then(|c| c.as_str()) == Some("none");
     if let Some(t) = body.get("tools") {
         if !t.is_null() && !tools_off {
-            kw.insert("tools".into(), t.clone());
+            let mut tools = t.clone();
+            // `strict` says how the reply is held (`strict_tools`): the model reads the same prompt with and without it
+            for f in tools.as_array_mut().into_iter().flatten().filter_map(|t| t.get_mut("function")?.as_object_mut()) {
+                f.remove("strict");
+            }
+            kw.insert("tools".into(), tools);
         }
     }
     Ok(kw)
@@ -858,15 +857,19 @@ mod tool_choice_tests {
     use super::*;
 
     #[test]
-    fn tool_choice_auto_and_none_are_supported_and_forcing_is_refused() {
+    fn tool_choice_auto_none_and_forcing_keep_the_tools_and_other_forms_are_refused() {
         let tools = json!([{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {}}}}]);
         let auto = chat_template_kwargs(&json!({"tools": tools, "tool_choice": "auto"})).unwrap();
         assert!(auto.contains_key("tools"));
         let none = chat_template_kwargs(&json!({"tools": tools, "tool_choice": "none"})).unwrap();
         assert!(!none.contains_key("tools"), "tool_choice none hides the tools from the model");
         for forced in [json!("required"), json!({"type": "function", "function": {"name": "f"}})] {
-            let e = chat_template_kwargs(&json!({"tools": tools, "tool_choice": forced})).unwrap_err();
-            assert!(e.message.contains("tool_choice"), "{}", e.message);
+            let kw = chat_template_kwargs(&json!({"tools": tools, "tool_choice": forced})).unwrap();
+            assert_eq!(kw["tools"], tools, "a forced reply's template sees every tool");
+        }
+        for bad in [json!("any"), json!({"type": "function", "function": {"name": "g"}}), json!(1)] {
+            let e = chat_template_kwargs(&json!({"tools": tools, "tool_choice": bad})).unwrap_err();
+            assert_eq!(e.param.as_deref(), Some("tool_choice"), "{}", e.message);
         }
     }
 }

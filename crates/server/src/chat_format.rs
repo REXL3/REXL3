@@ -140,9 +140,16 @@ pub trait ChatFormat: Send + Sync {
         None
     }
 
+    /// For a family whose model writes its own reasoning block (no prompt ends inside one): the tokens that mark the blocks of its reply, so
+    /// that a reply held to a `response_format` may still reason before its answer (`structured::GrammarRule::with_own_blocks`). `None` (the
+    /// default): the prompt opens the block, or the model has none.
+    fn own_blocks(&self, _tok: &Tok) -> Option<crate::structured::OwnBlocks> {
+        None
+    }
+
     /// Request fields beyond the messages, the tools and the reasoning controls that this family's prompt depends on, copied from the
-    /// request body into the kwargs its renderer reads. The default copies nothing. (A family whose reference writes the response
-    /// format's schema into the prompt takes `response_format` here.)
+    /// request body into the kwargs its renderer reads. The default copies nothing. A family whose reference writes the response
+    /// format's schema into the prompt takes `response_format` here; the server then adds no line of its own about it (`format_line`).
     fn request_kwargs(&self, _body: &Value, _kwargs: &mut Map<String, Value>) {}
 
     /// How the family writes tool calls in its reply.

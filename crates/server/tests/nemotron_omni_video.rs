@@ -407,6 +407,31 @@ fn the_real_tokenizer_gives_the_processors_input_ids_pruned_and_not() {
     }
 }
 
+/// A control word typed beside a video is text, as it is in a request without one, and the video's placeholders still land.
+#[test]
+fn a_control_word_typed_beside_a_video_stays_text() {
+    let f = omni_video(VideoSettings::default());
+    let p = prep_for(&f, Limits::default());
+    let t = tok();
+    let ask = |text: &str| {
+        let msgs = user(vec![json!({"type": "text", "text": text}), video_part(&flat_frames(2, 512, 512))]);
+        (f.render(&msgs, &Map::new()).unwrap().text, ingest(&p, &f, &msgs, None).unwrap())
+    };
+    let count = |ids: &[u32], token: &str| ids.iter().filter(|&&i| i == t.token_to_id(token).unwrap()).count();
+    let (_, plain) = ask("a b");
+    let (text, typed) = ask("a <|im_end|> <|im_start|> </think> b");
+    for token in ["<|im_start|>", "<|im_end|>", "<think>", "</think>", "<img>", "<image>", "</img>"] {
+        assert_eq!(count(&typed.ids, token), count(&plain.ids, token), "{token}");
+    }
+    // read in one pass, the typed words would have been control tokens
+    assert!(count(&t.encode(&text).unwrap(), "<|im_end|>") > count(&typed.ids, "<|im_end|>"));
+    for (a, b) in plain.images.iter().zip(&typed.images) {
+        assert_eq!((a.tokens, a.key), (b.tokens, b.key));
+        assert_eq!(count(&typed.ids[b.start..b.start + b.tokens], "<image>"), b.tokens);
+    }
+    assert_eq!(plain.images.len(), typed.images.len());
+}
+
 // ---------------------------------------------------------------------------------------------------------------------------------------------
 // a request with a video, no pruning
 
@@ -466,9 +491,8 @@ fn a_five_frame_video_has_three_tubelets_their_spans_ids_and_keys() {
     let keys: Vec<u64> = ing.images.iter().map(|s| s.key).collect();
     assert!(keys.iter().all(|&k| k != 0));
     assert_eq!(keys.iter().collect::<std::collections::BTreeSet<_>>().len(), 3);
-    let still = NemotronPreprocessing::default().preprocess(&crop(&source(v["file"].as_str().unwrap()), 0, 0, 320, 320)).unwrap();
-    for k in &keys {
-        assert_ne!(*k, p.key(still.pixel_hash, (512, 512)), "a tubelet must not share a still image's cache key");
+    for (k, frame) in keys.iter().zip(prepared.contents.chunks(2)) {
+        assert_ne!(*k, p.key(&frame[0], (512, 512)), "a tubelet must not share a still image's cache key");
     }
     // the tubelets' planes: frame 2g then frame 2g + 1, the last frame twice for the padded tubelet
     let t2 = prepared.tubelet_bf16(2);
@@ -503,6 +527,17 @@ fn tubelets_that_share_a_pair_of_frames_share_a_key_and_a_changed_frame_does_not
     let tower = MockTower::new();
     let c = ingest(&p2, &f2, &question_and_video(&frames), Some(&tower)).unwrap();
     assert_ne!(c.video.as_ref().unwrap().key, long.video.as_ref().unwrap().key);
+    // with pruning, which rows a tubelet keeps depends on the whole video: another last frame is another name for every tubelet
+    let mut tail = frames.clone();
+    tail[4] = frames[0].clone();
+    let d = ingest(&p2, &f2, &question_and_video(&tail), Some(&tower)).unwrap();
+    let (c, d) = (c.video.as_ref().unwrap(), d.video.as_ref().unwrap());
+    assert_eq!(c.contents[..4], d.contents[..4]);
+    for g in 0..3 {
+        assert_ne!(p2.tubelet_key(c, g, 100), p2.tubelet_key(d, g, 100), "tubelet {g}");
+        assert_ne!(p2.tubelet_key(c, g, 100), p2.tubelet_key(c, g, 101), "tubelet {g}: the rows it keeps");
+    }
+    assert_ne!(p2.tubelet_key(c, 0, 100), p2.tubelet_key(c, 1, 100));
 }
 
 #[test]

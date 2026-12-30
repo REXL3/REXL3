@@ -426,14 +426,33 @@ impl Scratch {
         Self::ffn_shared_bytes(cfg, rows) - (rows * cfg.moe.intermediate * 2) as u64
     }
 
+    /// The arena one EXL3 projection of `k` inputs and `n` outputs needs to read prompts in the arithmetic this process
+    /// chose ([`prompts_read_in_fp8`]): room for [`gb_cuda::fp8_linear::EXACT_PREFILL_MIN_ROWS`] rows in fp16, for the whole
+    /// chunk in FP8 (0 where the device or the width has no FP8 arm).
+    fn prompt_arena_bytes(rows: usize, k: usize, n: usize) -> usize {
+        if !prompts_read_in_fp8() {
+            gb_cuda::exl3_linear::prefill_scratch_bytes(gb_cuda::fp8_linear::EXACT_PREFILL_MIN_ROWS, k, n)
+        } else if k <= gb_cuda::exl3_linear::MAX_FP8_K && gb_cuda::exl3_linear::prefill_fp8_ok() {
+            gb_cuda::exl3_linear::prefill_fp8_scratch_bytes(rows, k, n)
+        } else {
+            0
+        }
+    }
+
+    /// The floor under the shared expert's prefill arena ([`Dsv4Scratch::ffn_exl3_arena`]): its widest projection must take
+    /// one arithmetic at every chunk width. Adds nothing from 512 rows on.
+    fn ffn_min_arena_bytes(cfg: &DeepseekV41Config, rows: usize) -> usize {
+        let (h, inter) = (cfg.hidden, cfg.moe.intermediate);
+        Self::prompt_arena_bytes(rows, h, inter).max(Self::prompt_arena_bytes(rows, inter, h))
+    }
+
     /// Minimum backing bytes for the shared MoE arena so its tail past `Dsv4Scratch::shared_prefix_bytes` always fits
-    /// MLA's widest EXL3 E4M3 prefill scratch (`wq_b`, `wo_b`, `wq_a`, `wkv`, `indexer.wq_b`) at every chunk width —
-    /// including `256` and `512` where `wq_b`'s constant `k * n` dequant buffer (~40 MiB) otherwise outgrows the
-    /// linearly shrinking MoE tail and flips `mla_exl3_prefill` from E4M3 FP8 (`4096`/`2048`/`1024`) back to FP16
-    /// (`512`/`256`), breaking `chunked == whole` and cross-host bit-identity. Costs `0` bytes for `rows >= 1024`,
-    /// ~`34 MiB` at `rows = 512`, and ~`57 MiB` at `rows = 256`; `0` on devices without E4M3 cublasLt.
+    /// MLA's widest EXL3 prefill scratch (`wq_b`, `wo_b`, `wq_a`, `wkv`, `indexer.wq_b`) at every chunk width —
+    /// including `256` and `512` where `wq_b`'s constant `k * n` weight buffer otherwise outgrows the linearly shrinking
+    /// MoE tail: the projection would then leave the pinned GEMM for the decode kernel, whose rounding differs, and break
+    /// `chunked == whole` and cross-host bit-identity. Costs `0` bytes for `rows >= 1024`.
     fn moe_min_arena_bytes(cfg: &DeepseekV41Config, rows: usize, max_context: usize) -> usize {
-        if rows == 0 || !gb_cuda::exl3_linear::prefill_fp8_ok() {
+        if rows == 0 {
             return 0;
         }
         let Ok(dcfg) = super::device::dsv4_config(cfg) else {
@@ -446,12 +465,7 @@ impl Scratch {
             (cfg.o_groups * cfg.o_lora_rank, cfg.hidden),
             (cfg.q_lora_rank, cfg.indexer.n_heads * cfg.indexer.head_dim),
         ];
-        let mla_need = shapes
-            .into_iter()
-            .filter(|&(k, _)| k <= gb_cuda::exl3_linear::MAX_FP8_K)
-            .map(|(k, n)| gb_cuda::exl3_linear::prefill_fp8_scratch_bytes(rows, k, n))
-            .max()
-            .unwrap_or(0);
+        let mla_need = shapes.into_iter().map(|(k, n)| Self::prompt_arena_bytes(rows, k, n)).max().unwrap_or(0);
         if mla_need == 0 {
             return 0;
         }
@@ -477,7 +491,10 @@ impl Scratch {
             min_arena,
         );
         let dsv4 = match super::device::dsv4_config(cfg) {
-            Ok(d) => gb_cuda::dsv4_attn::Dsv4Scratch::own_bytes(&d, rows, max_context, moe_bytes as usize) as u64,
+            Ok(d) => {
+                let ffn_arena = Self::ffn_min_arena_bytes(cfg, rows);
+                gb_cuda::dsv4_attn::Dsv4Scratch::own_bytes(&d, rows, max_context, moe_bytes as usize, ffn_arena) as u64
+            }
             Err(_) => 0,
         };
         r * 4
@@ -515,7 +532,8 @@ impl Scratch {
         }
         let min_arena = Self::moe_min_arena_bytes(cfg, rows, max_context);
         let moe = gb_cuda::dsv4_moe::MoeScratch::new_with_min_arena(rows, k, h, inter, e, min_arena)?;
-        let dsv4 = Dsv4Scratch::new_with_shared_block(&dcfg, rows, max_context, Some(moe.arena_block()))?;
+        let ffn_arena = Self::ffn_min_arena_bytes(cfg, rows);
+        let dsv4 = Dsv4Scratch::new_with_shared_block(&dcfg, rows, max_context, Some(moe.arena_block()), ffn_arena)?;
         // `gate`, `act` and `logits` in one block: `act` overwrites `gate` in place (elementwise swiglu) and `logits`
         // reuses the same bytes at the layer's router, which runs before the shared expert writes `gate`
         // (see `ffn_shared_bytes` for the ordering proof).
@@ -725,12 +743,12 @@ pub struct Dsv41Model {
     /// When `Some(rows_out)`, the last forward wrote vocab-sharded `[rows_out, vocab / 2]` f16 logits into `s.head_out`
     /// (`REXL3_DSV41_TP_SPLIT` `lm` mode); `candidates_of` swaps local top-K (~2 KiB), while `head_row`/`head_rows` materialize full logits on demand.
     head_out_sharded: Option<usize>,
-    /// Process-wide FP8-prefill latches, computed once in [`Self::new`] from `s.rows` (the widest chunk), the device's
-    /// [`gb_cuda::exl3_linear::prefill_fp8_ok`] and each aliased arena's bytes. Never per chunk: a short trailing chunk
-    /// must take the same arithmetic as a 4,096-row one (chunk-grid and prefix-cache invariance).
-    mla_fp8_prefill: bool,
-    shared_fp8_prefill: bool,
-    engram_fp8_prefill: bool,
+    /// Whether each part's EXL3 projections read prompts over its aliased arena, in the arithmetic [`prompts_read_in_fp8`]
+    /// chose: computed once in [`Self::new`] from `s.rows` (the widest chunk) and the arena's bytes. Never per chunk: a
+    /// short trailing chunk must take the same arithmetic as a 4,096-row one (chunk-grid and prefix-cache invariance).
+    mla_arena_prefill: bool,
+    shared_arena_prefill: bool,
+    engram_arena_prefill: bool,
     /// Byte offset in the MoE arena where the Engram `wkv` prefill scratch may start: `engram_in` and `engram_kv` are
     /// views at the arena's start, so the scratch takes the free tail past them (`0` when they do not alias the arena).
     engram_arena_off: usize,
@@ -886,8 +904,33 @@ impl TopkStage {
 /// consumer (the engine's plain verify round) ignores it.
 pub type DraftRound = (Vec<u32>, Vec<f32>, Option<gb_spec::tree::Lattice>);
 
+/// Whether the opt-in `REXL3_DSV41_FP8_PREFILL` switch string rounds prompts to FP8: only an explicit `1`, `on` or `true` does.
+fn fp8_prompts_switch_on(v: Option<&str>) -> bool {
+    matches!(v.map(str::trim), Some("1") | Some("on") | Some("true"))
+}
+
+/// Whether a layer's EXL3 projections (`wq_b`, `wo_b` and the shared expert's three) read prompts rounded to FP8 E4M3 instead of
+/// in fp16 (`REXL3_DSV41_FP8_PREFILL`, off unless asked for). The other projections are the model's own FP8 weights and run as
+/// stored. Read once: a prompt's chunks, its prefix-cache cuts and both ranks' halves must take one arithmetic, and
+/// admission prices the scratch of the one that runs.
+pub(crate) fn prompts_read_in_fp8() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| fp8_prompts_switch_on(std::env::var("REXL3_DSV41_FP8_PREFILL").ok().as_deref()))
+}
+
+/// The field the server's `system_fingerprint` carries when this process does not read DeepSeek-V4.1's prompts at the default precision:
+/// `dsv41pffp8` under `REXL3_DSV41_FP8_PREFILL=1`, `None` for fp16. The rounding changes what the model answers.
+pub fn fingerprint_suffix() -> Option<String> {
+    suffix_for(prompts_read_in_fp8())
+}
+
+/// [`fingerprint_suffix`] for a given setting (pure, for the tests).
+pub fn suffix_for(prompts_in_fp8: bool) -> Option<String> {
+    prompts_in_fp8.then(|| "dsv41pffp8".to_string())
+}
+
 impl Dsv41Model {
-    pub fn new(cfg: DeepseekV41Config, dev: Dsv41Device, o: &ModelOptions) -> Result<Self, ModelError> {
+    pub fn new(cfg: DeepseekV41Config, mut dev: Dsv41Device, o: &ModelOptions) -> Result<Self, ModelError> {
         let layers = dev.layers.len();
         if o.layers != layers {
             return Err(ModelError::Config(format!("a model of {} layers over weights of {layers}", o.layers)));
@@ -946,17 +989,30 @@ impl Dsv41Model {
         } else {
             (DevBuf::zeroed(eg_in_b)?, DevBuf::zeroed(eg_kv_b)?, 0)
         };
-        // ---- the FP8 EXL3 prefill latches: one decision per process, from the widest chunk and the aliased arenas.
-        let fp8_ok = gb_cuda::exl3_linear::prefill_fp8_ok();
+        // ---- the EXL3 prefill latches: one decision per process, from the widest chunk and the aliased arenas.
+        let fp8 = prompts_read_in_fp8();
+        for l in &mut dev.layers {
+            let (mla, shared) = (&mut l.mla, &mut l.shared);
+            for w in [&mut mla.wq_a, &mut mla.wkv, &mut mla.wq_b, &mut mla.wo_b, &mut shared.w1, &mut shared.w2, &mut shared.w3] {
+                w.set_prefill_fp8(fp8);
+            }
+            if let Some(ix) = &mut mla.indexer {
+                ix.wq_b.set_prefill_fp8(fp8);
+            }
+        }
+        for e in &mut dev.engram {
+            e.wkv.set_prefill_fp8(fp8);
+        }
+        let arm_ok = !fp8 || gb_cuda::exl3_linear::prefill_fp8_ok();
         let mla_need = dev
             .layers
             .iter()
             .map(|l| {
                 let m = &l.mla;
-                let idx = m.indexer.as_ref().map_or(0, |ix| ix.wq_b.prefill_fp8_scratch_bytes_if_exl3(rows));
+                let idx = m.indexer.as_ref().map_or(0, |ix| ix.wq_b.prefill_arena_bytes_if_exl3(rows));
                 [&m.wq_a, &m.wkv, &m.wq_b, &m.wo_b]
                     .iter()
-                    .map(|w| w.prefill_fp8_scratch_bytes_if_exl3(rows))
+                    .map(|w| w.prefill_arena_bytes_if_exl3(rows))
                     .max()
                     .unwrap_or(0)
                     .max(idx)
@@ -964,27 +1020,32 @@ impl Dsv41Model {
             .max()
             .unwrap_or(0);
         let mla_bytes = s.dsv4.mla_exl3_arena.as_ref().map_or(0, |b| b.bytes());
-        let mla_fp8_prefill = fp8_ok && mla_need > 0 && mla_bytes >= mla_need;
+        let mla_arena_prefill = arm_ok && mla_need > 0 && mla_bytes >= mla_need;
         debug_assert!(
-            !(fp8_ok && mla_need > 0) || mla_fp8_prefill,
+            !(arm_ok && mla_need > 0) || mla_arena_prefill,
             "MLA aliased arena ({mla_bytes} B) smaller than mla_need ({mla_need} B) at rows={rows}: chunk-grid invariance would break"
         );
         let shared_need = dev
             .layers
             .iter()
             .flat_map(|l| [&l.shared.w1, &l.shared.w3, &l.shared.w2])
-            .map(|w| w.prefill_fp8_scratch_bytes_if_exl3(rows))
+            .map(|w| w.prefill_arena_bytes_if_exl3(rows))
             .max()
             .unwrap_or(0);
         let shared_bytes = s.dsv4.ffn_exl3_arena.bytes();
-        let shared_fp8_prefill = fp8_ok && shared_need > 0 && shared_bytes >= shared_need;
-        let engram_need = dev.engram.iter().map(|e| e.wkv.prefill_fp8_scratch_bytes_if_exl3(rows)).max().unwrap_or(0);
+        let shared_arena_prefill = arm_ok && shared_need > 0 && shared_bytes >= shared_need;
+        debug_assert!(
+            !(arm_ok && shared_need > 0) || shared_arena_prefill,
+            "the shared expert's arena ({shared_bytes} B) smaller than its need ({shared_need} B) at rows={rows}: chunk-grid invariance would break"
+        );
+        let engram_need = dev.engram.iter().map(|e| e.wkv.prefill_arena_bytes_if_exl3(rows)).max().unwrap_or(0);
         let engram_bytes = arena_bytes.saturating_sub(engram_arena_off);
-        let engram_fp8_prefill = fp8_ok && engram_need > 0 && engram_bytes >= engram_need;
-        s.dsv4.mla_exl3_prefill = mla_fp8_prefill;
+        let engram_arena_prefill = arm_ok && engram_need > 0 && engram_bytes >= engram_need;
+        s.dsv4.mla_exl3_prefill = mla_arena_prefill;
         eprintln!(
-            "rexl3 event=dsv41_fp8_prefill rows={rows} mla={mla_fp8_prefill} mla_mib={:.1} shared={shared_fp8_prefill} \
-             shared_mib={:.1} engram={engram_fp8_prefill} engram_mib={:.1}",
+            "rexl3 event=dsv41_prompt_arena rows={rows} prompts={} attention={mla_arena_prefill} attention_mib={:.1} \
+             shared={shared_arena_prefill} shared_mib={:.1} engram={engram_arena_prefill} engram_mib={:.1}",
+            if fp8 { "fp8" } else { "fp16" },
             mla_bytes as f64 / 1048576.0,
             shared_bytes as f64 / 1048576.0,
             engram_bytes as f64 / 1048576.0,
@@ -1072,9 +1133,9 @@ impl Dsv41Model {
             slices: crate::families::glm::profile_slices::SliceProfiler::from_env_key("REXL3_DSV41_PROFILE_SLICES")?,
             topk_stage: None,
             head_out_sharded: None,
-            mla_fp8_prefill,
-            shared_fp8_prefill,
-            engram_fp8_prefill,
+            mla_arena_prefill,
+            shared_arena_prefill,
+            engram_arena_prefill,
             engram_arena_off,
             cfg,
             dev,
@@ -1104,8 +1165,8 @@ impl Dsv41Model {
                 l.index, l.mla.q_heads
             )));
         }
-        let total = table.q_heads * table.head_dim;
-        let arms = TpArms::new(comm, table, self.s.rows, total)?;
+        let olora = self.dev.layers.iter().map(|l| l.mla.cfg.o_groups * l.mla.cfg.o_lora).max().unwrap_or(0);
+        let arms = TpArms::new(comm, table, self.s.rows, olora)?;
         if nextn_sharded {
             let mtp = self.dev.mtp_gpu.as_mut().unwrap();
             let comm_sum = std::sync::Arc::clone(arms.comm());
@@ -2337,15 +2398,15 @@ impl Dsv41Model {
             window_valid_at,
             ced_tail,
             graphs,
-            shared_fp8_prefill,
-            engram_fp8_prefill,
+            shared_arena_prefill,
+            engram_arena_prefill,
             engram_arena_off,
-            mla_fp8_prefill,
+            mla_arena_prefill,
             ..
         } = self;
-        let mla_fp8_prefill = *mla_fp8_prefill;
-        let shared_fp8_prefill = *shared_fp8_prefill;
-        let engram_fp8_prefill = *engram_fp8_prefill;
+        let mla_arena_prefill = *mla_arena_prefill;
+        let shared_arena_prefill = *shared_arena_prefill;
+        let engram_arena_prefill = *engram_arena_prefill;
         let engram_arena_off = *engram_arena_off;
         let (hc, h, inter) = (cfg.hc.mult, cfg.hidden, cfg.moe.intermediate);
         let limit = cfg.swiglu_limit as f32;
@@ -2559,7 +2620,7 @@ impl Dsv41Model {
                         // The MoE arena is idle during Engram; its tail past `engram_in`/`engram_kv` is the aliased
                         // EXL3 prefill scratch (latched at build from the widest chunk, so every chunk takes it alike).
                         let blk = s.moe.arena_block().clone();
-                        let mut arena = if engram_fp8_prefill && blk.bytes() > engram_arena_off {
+                        let mut arena = if engram_arena_prefill && blk.bytes() > engram_arena_off {
                             Some(DevBuf::view(&blk, engram_arena_off, blk.bytes() - engram_arena_off))
                         } else {
                             None
@@ -2836,25 +2897,32 @@ impl Dsv41Model {
                                 let local_olora = g_local * l.mla.cfg.o_lora;
                                 let o_a = s.dsv4.o.subview(0, half * local_o * 2);
                                 let o_b = s.dsv4.o.subview(half * local_o * 2, half * local_o * 2);
-                                let mut olora_a = s.dsv4.olora.subview(0, half * local_olora * 2);
-                                let mut olora_b = s.dsv4.olora.subview(half * local_olora * 2, half * local_olora * 2);
+                                // each half's `wo_a` output: this rank's half of the transport's own memory, or the scratch when the
+                                // exchange is staged (rounded, or not over RoCE)
+                                let (groups, lora) = (l.mla.cfg.o_groups, l.mla.cfg.o_lora);
+                                let part = half * local_olora * 2;
+                                let mut olora_a =
+                                    tp.olora_pipe_out(half, groups, lora, 0).unwrap_or_else(|| s.dsv4.olora.subview(0, part));
                                 let mut sub_a = s.sub_out.subview(0, half * h * 2);
                                 let mut sub_b = s.sub_out.subview(half * h * 2, half * h * 2);
-                                let arena_on = mla_fp8_prefill;
-                                // Half A: wo_a + quant -> launch RoCE swap(A) on shared_stream
+                                let arena_on = mla_arena_prefill;
+                                // Half A: wo_a -> launch RoCE swap(A) on shared_stream
                                 l.mla.woa_local(&o_a, &mut olora_a, half, g0, g_local, true, st)?;
                                 tp.olora_pipe_quant(&olora_a, half, l.mla.cfg.o_groups, l.mla.cfg.o_lora, 0, st)?;
                                 gb_cuda::graph::fork(st, shared_stream, ev_hidden_ready)?;
-                                tp.olora_pipe_swap(half, l.mla.cfg.o_groups, l.mla.cfg.o_lora, 0, shared_stream)?;
-                                // Half B: wo_a + quant concurrently on main stream while RoCE swap(A) runs!
+                                shared_forked = true;
+                                tp.olora_pipe_swap(&olora_a, half, l.mla.cfg.o_groups, l.mla.cfg.o_lora, 0, shared_stream)?;
+                                // Half B: wo_a concurrently on main stream while RoCE swap(A) runs!
+                                let mut olora_b =
+                                    tp.olora_pipe_out(half, groups, lora, 1).unwrap_or_else(|| s.dsv4.olora.subview(part, part));
                                 l.mla.woa_local(&o_b, &mut olora_b, half, g0, g_local, true, st)?;
                                 tp.olora_pipe_quant(&olora_b, half, l.mla.cfg.o_groups, l.mla.cfg.o_lora, 1, st)?;
                                 // Join swap(A) -> launch RoCE swap(B) on shared_stream
                                 gb_cuda::graph::join(st, shared_stream, ev_shared_done)?;
                                 gb_cuda::graph::fork(st, shared_stream, ev_hidden_ready)?;
-                                tp.olora_pipe_swap(half, l.mla.cfg.o_groups, l.mla.cfg.o_lora, 1, shared_stream)?;
-                                // Half A: dequant + wo_b concurrently on main stream while RoCE swap(B) runs!
-                                let full_a = tp.olora_pipe_dequant(0, half, l.mla.cfg.o_groups, l.mla.cfg.o_lora, 0, st)?;
+                                tp.olora_pipe_swap(&olora_b, half, l.mla.cfg.o_groups, l.mla.cfg.o_lora, 1, shared_stream)?;
+                                // Half A: wo_b concurrently on main stream while RoCE swap(B) runs!
+                                let full_a = tp.olora_pipe_place(&olora_a, 0, half, l.mla.cfg.o_groups, l.mla.cfg.o_lora, 0, st)?;
                                 l.mla.wob_proj(
                                     &full_a,
                                     &mut sub_a,
@@ -2863,9 +2931,10 @@ impl Dsv41Model {
                                     if arena_on { s.dsv4.mla_exl3_arena.as_mut() } else { None },
                                     st,
                                 )?;
-                                // Join swap(B) -> Half B: dequant + wo_b
+                                // Join swap(B) -> Half B: wo_b
                                 gb_cuda::graph::join(st, shared_stream, ev_shared_done)?;
-                                let full_b = tp.olora_pipe_dequant(half, half, l.mla.cfg.o_groups, l.mla.cfg.o_lora, 1, st)?;
+                                shared_forked = false;
+                                let full_b = tp.olora_pipe_place(&olora_b, half, half, l.mla.cfg.o_groups, l.mla.cfg.o_lora, 1, st)?;
                                 l.mla.wob_proj(
                                     &full_b,
                                     &mut sub_b,
@@ -2881,7 +2950,7 @@ impl Dsv41Model {
                                     tp.wob_split_decode(wo_b, &s.dsv4.olora, rows, &mut s.sub_out, st)?;
                                 } else {
                                     let olora_full = tp.olora_gather(&s.dsv4.olora, 0, rows, l.mla.cfg.o_groups, l.mla.cfg.o_lora, st)?;
-                                    let arena_on = mode == Mode::Prefill && mla_fp8_prefill;
+                                    let arena_on = mode == Mode::Prefill && mla_arena_prefill;
                                     l.mla.wob_proj(
                                         &olora_full,
                                         &mut s.sub_out,
@@ -2934,7 +3003,7 @@ impl Dsv41Model {
                             l.mla.woa_local(&s.dsv4.o, &mut s.dsv4.olora, n_i, g0, g_local, mode == Mode::Prefill, st)?;
                             let olora_full =
                                 tp.olora_gather(&s.dsv4.olora, rr.start, n_i, l.mla.cfg.o_groups, l.mla.cfg.o_lora, st)?;
-                            let arena_on = mode == Mode::Prefill && mla_fp8_prefill;
+                            let arena_on = mode == Mode::Prefill && mla_arena_prefill;
                             l.mla.wob_proj(
                                 &olora_full,
                                 &mut s.dsv4.out,
@@ -3013,13 +3082,13 @@ impl Dsv41Model {
                     let use_side = !nan_probe && !timing;
                     shared_split_active = false;
                     shared_deferred_prefill = false;
-                    // On TP2 prefill with fast resident MoE + FP8 E4M3 swap, defer `shared_experts` until
+                    // On TP2 prefill with fast resident MoE, defer `shared_experts` until
                     // `Op::MoeExperts` starts `roce_bulk_k` on `shared_stream`: then `grouped_gemm` gets 100% of
                     // DRAM/TCs AND `shared_experts` runs on 46 SMs concurrently with the 2-SM RoCE NIC wait!
                     if mode == Mode::Prefill
                         && use_side
                         && l.experts.fast_desc.is_some()
-                        && tp.as_ref().is_some_and(|t| t.use_moe_part() && super::tp_arm::prefill_fp8_on())
+                        && tp.as_ref().is_some_and(|t| t.use_moe_part())
                     {
                         shared_deferred_prefill = true;
                         continue;
@@ -3060,7 +3129,7 @@ impl Dsv41Model {
                     // The shared expert's EXL3 prefill arm reads its scratch from the Dsv4-owned block's tail
                     // (`ffn_exl3_arena`, strictly past `win_stage + topk_stage`), never from the MoE arena the routed
                     // block uses concurrently and never from `sub_out`, which is the model's separate output buffer.
-                    let ffn_on = mode == Mode::Prefill && shared_fp8_prefill;
+                    let ffn_on = mode == Mode::Prefill && shared_arena_prefill;
                     let pair_out = if mode == Mode::Prefill {
                         gb_cuda::fp8_linear::Fp8Weights::forward_pair_prefill_with_arena(
                             &l.shared.w1,
@@ -3165,7 +3234,7 @@ impl Dsv41Model {
                         let stats = if let (Some(tp), Some(desc)) = (tp.as_mut(), experts.fast_desc.as_ref()) {
                             if tp.use_moe_part() && shared_deferred_prefill {
                                 shared_deferred_prefill = false;
-                                let ffn_on = shared_fp8_prefill;
+                                let ffn_on = shared_arena_prefill;
                                 let gate = &mut s.gate;
                                 let up = &mut s.up;
                                 let act = &mut s.act;
@@ -3587,8 +3656,11 @@ impl Dsv41Model {
         match want {
             Some(n) => {
                 let c = self.candidates_of(1, n).map_err(|e| at("the candidates", e))?;
-                // the prompt's head row (row 0 of a `LastRow` head) for a watched slot, before the burst's next prompt writes it
-                self.prompt_rows.keep(slot, 0, &self.s.head_out, 0, &self.stream)?;
+                // the prompt's head row (row 0 of a `LastRow` head) for a watched slot, before the burst's next prompt writes it. A rank
+                // with a split head holds half of it: the leader reads the whole row with a call every rank joins (`TpLeader`)
+                if !self.head_is_split() {
+                    self.prompt_rows.keep(slot, 0, &self.s.head_out, 0, &self.stream)?;
+                }
                 Ok(Some(c))
             }
             None => Ok(None),
@@ -4006,14 +4078,26 @@ impl Dsv41Model {
         Ok(())
     }
 
-    /// Row `row` of the last head output (`head_out`), widened to f32 exactly: the values `candidates_of` cut its top-k from. A read of
-    /// the buffer, never a second head run; valid until the next forward that runs the head (the DSpark draft round does not).
-    pub fn head_row(&mut self, row: usize) -> Result<Vec<f32>, ModelError> {
-        if let Some(n_sh) = self.head_out_sharded.take() {
-            if let Some(tp) = self.tp.as_mut() {
-                tp.lm_head_gather_full(&mut self.s.head_out, n_sh, self.cfg.vocab / 2, &self.stream)?;
-            }
+    /// Whether the last head output holds only this rank's half of each row (`REXL3_DSV41_TP_SPLIT` `lm`). A whole row then takes an
+    /// exchange with the peer: every rank of the group makes the same [`Self::head_row`] call, or the one that does waits for ever.
+    pub fn head_is_split(&self) -> bool {
+        self.head_out_sharded.is_some() && self.tp.is_some()
+    }
+
+    /// Fetch the peer's half of every row of a split head output, once for each forward: from then on the rows are whole on this rank.
+    fn gather_head(&mut self) -> Result<(), ModelError> {
+        if let (Some(rows), Some(tp)) = (self.head_out_sharded, self.tp.as_mut()) {
+            tp.lm_head_gather_full(&mut self.s.head_out, rows, self.cfg.vocab / 2, &self.stream)?;
+            self.head_out_sharded = None;
         }
+        Ok(())
+    }
+
+    /// Row `row` of the last head output (`head_out`), widened to f32 exactly: the values `candidates_of` cut its top-k from. A read of
+    /// the buffer, never a second head run; valid until the next forward that runs the head (the DSpark draft round does not). On a rank
+    /// of a group see [`Self::head_is_split`].
+    pub fn head_row(&mut self, row: usize) -> Result<Vec<f32>, ModelError> {
+        self.gather_head()?;
         let layout = head_layout(self.cfg.vocab);
         let held = self.s.head_out.bytes() / layout.row_bytes();
         if row >= held {
@@ -4023,13 +4107,10 @@ impl Dsv41Model {
         Ok(crate::full_row::read_row(&self.s.head_out, row, layout)?)
     }
 
-    /// The first `rows` rows of the head's f16 output as f32 (the head writes them; see [`Head`]).
+    /// The first `rows` rows of the head's f16 output as f32 (the head writes them; see [`Head`]). Read by the score calls alone, which
+    /// every rank of a group makes.
     fn head_rows(&mut self, rows: usize, vocab: usize) -> Result<Vec<f32>, ModelError> {
-        if let Some(n_sh) = self.head_out_sharded.take() {
-            if let Some(tp) = self.tp.as_mut() {
-                tp.lm_head_gather_full(&mut self.s.head_out, n_sh, self.cfg.vocab / 2, &self.stream)?;
-            }
-        }
+        self.gather_head()?;
         self.stream.sync()?;
         let n = rows * vocab;
         assert!(n * 2 <= self.s.head_out.bytes(), "head_out holds {} B, asked for {n} f16 rows", self.s.head_out.bytes());
@@ -4818,6 +4899,18 @@ mod tests {
 
     const CONFIG: &str = include_str!("../../../../../testdata/deepseek_v41/config.json");
 
+    #[test]
+    fn prompts_are_exact_unless_fp8_is_asked_for() {
+        for v in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("fp8"), Some("2")] {
+            assert!(!fp8_prompts_switch_on(v), "{v:?} reads prompts in fp16");
+        }
+        for v in ["1", "on", "true", " 1 "] {
+            assert!(fp8_prompts_switch_on(Some(v)), "{v:?} rounds prompts to FP8");
+        }
+        assert_eq!(suffix_for(false), None, "the default adds nothing to the fingerprint");
+        assert_eq!(suffix_for(true).as_deref(), Some("dsv41pffp8"), "a client can tell the rounded prompts apart");
+    }
+
     /// The n-gram splice on an 8-token context at the default depth (7 drafts, a 2-draft confident prefix): the prefix
     /// ends in `(t6, t7, d0, d1)`, which equals `t0..t4`, but only 4 tokens follow position 0 where 5 are needed. The splice
     /// leaves the drafts alone; it used to try position 0 anyway and read `tokens[8]`, a panic of the engine thread.
@@ -5295,7 +5388,13 @@ mod tests {
                 );
                 assert_eq!(
                     s.dsv4_own_bytes(),
-                    gb_cuda::dsv4_attn::Dsv4Scratch::own_bytes(&dcfg, rows, ctx, s.moe.bytes() as usize) as u64,
+                    gb_cuda::dsv4_attn::Dsv4Scratch::own_bytes(
+                        &dcfg,
+                        rows,
+                        ctx,
+                        s.moe.bytes() as usize,
+                        Scratch::ffn_min_arena_bytes(&cfg, rows)
+                    ) as u64,
                     "rows {rows} ctx {ctx}: the attention scratch's own allocation must equal own_bytes"
                 );
                 assert!(

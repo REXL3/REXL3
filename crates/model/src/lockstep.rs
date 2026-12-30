@@ -1364,6 +1364,20 @@ impl<C: FamilyCall> Link<C> {
         (self.set_rx_timeout)(None);
     }
 
+    /// Why the peer left, when it said so: reads what still waits on this link (at most `wait`) up to an Abort or a Bye and returns its
+    /// text. For a step of the boot that failed because the peer is gone: the write or the collective that failed is the symptom.
+    fn last_words(&mut self, wait: Duration) -> Option<String> {
+        let deadline = Instant::now() + wait;
+        loop {
+            let left = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())?;
+            match self.recv(Some(left)) {
+                Ok((_, Msg::Abort(why) | Msg::Bye(why))) => return Some(why),
+                Ok(_) => {}
+                Err(_) => return None,
+            }
+        }
+    }
+
     /// Wakes everything blocked on this link and makes its reads and writes fail.
     pub fn close(&self) {
         (self.close)();
@@ -1470,10 +1484,15 @@ pub fn candidates_digest(c: &Candidates) -> u64 {
 /// The communicator's abort: run when the group is lost, on a thread that may be left behind (it can block).
 pub type AbortHook = Box<dyn Fn() + Send>;
 
-/// The communicator's health, polled by the watchdog every [`TpTimeouts::health_poll`]: `Some(why)` when the collective has failed
-/// asynchronously (NCCL's `ncclCommGetAsyncError`), which loses the group with `why`. Must return at once (it runs on the watchdog
-/// thread) and must not take a lock a stuck collective holds.
+/// The communicator's health: `Some(why)` when the collective has failed asynchronously (an exchange of the direct link that timed out,
+/// NCCL's `ncclCommGetAsyncError`), which loses the group with `why`. Every rank asks after each shared step, before the step's result
+/// is used, and its watchdog asks every [`TpTimeouts::health_poll`]. Must return at once (a step waits for it) and must not take a lock
+/// a stuck collective holds.
 pub type HealthProbe = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
+/// How long a rank that finds a link closed waits for the words the peer left on it, before it settles for the symptom
+/// ([`Shared::hear_out`], [`Link::last_words`]). They were written before the link was closed, so they are normally there already.
+const LAST_WORDS: Duration = Duration::from_secs(1);
 
 /// What the leader holds of its own result of one command until every follower has met it.
 pub(crate) struct LocalResult {
@@ -1800,15 +1819,60 @@ impl Shared {
         self.t0.elapsed().as_millis() as u64
     }
 
-    /// Polls the health probe when `every` has passed since the last poll: `Some(why)` is an asynchronous failure of the collective.
+    /// Asks the health probe: `Some(why)` is an asynchronous failure of the collective.
+    ///
+    /// An exchange between the ranks that fails does not fail the call it ran in: on the direct link its kernels skip the peer's part,
+    /// the ones behind them compute on what the buffer held, and nothing in the call's result says so. The watchdog alone would find out
+    /// up to [`TpTimeouts::health_poll`] later, with the step's tokens on their way to the client. So every rank asks here after each
+    /// shared step, before anybody uses the result ([`TpLeader::run_local`], the follower's loop).
+    fn health_now(&self) -> Option<String> {
+        let probe = self.health.lock().unwrap_or_else(|p| p.into_inner()).clone()?;
+        probe().map(|why| format!("an exchange between the nodes failed: {why}"))
+    }
+
+    /// The watchdog's [`Shared::health_now`]: asks when `every` has passed since it last did.
     fn poll_health(&self, every: Duration) -> Option<String> {
         let now = self.now_ms();
         if now.saturating_sub(self.health_at.load(Ordering::Relaxed)) < every.as_millis() as u64 {
             return None;
         }
         self.health_at.store(now, Ordering::Relaxed);
-        let probe = self.health.lock().unwrap_or_else(|p| p.into_inner()).clone()?;
-        probe()
+        self.health_now()
+    }
+
+    /// Latches the collective's own failure (`why`, the health probe's) as the group's loss and logs it, unless a loss is latched
+    /// already. What follows from the loss is the caller's: [`Shared::after_failure`] on the leader, a follower's own exit.
+    fn latch_comm_failure(&self, rank: usize, why: &str) {
+        let mut l = self.ledger.lock().unwrap_or_else(|p| p.into_inner());
+        if l.failed.is_none() {
+            eprintln!("rexl3 level=error event=tp_comm_async_error rank={rank} reason=\"{why}\"");
+            l.fail(why.to_string());
+        }
+    }
+
+    /// A write to follower `rank` failed with `e`: loses the group, by the follower's own reason when it gave one.
+    fn write_failed(&self, rank: usize, what: &str, seq: u64, e: &io::Error) {
+        if self.stop.load(Ordering::Relaxed) {
+            return;
+        }
+        self.hear_out(rank, e);
+        let left = &self.peers[rank - 1].left;
+        left.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(|| format!("a write failed: {e}"));
+        self.fail_rank(rank, format!("sending {what} (call {seq}) to rank {rank} failed: {e}"));
+    }
+
+    /// A follower that leaves says why (its last answer, its Bye) and closes its end right behind that, so a write to it can fail before
+    /// this rank's reader has come to those words. Gives the reader until the end of the stream (at most [`LAST_WORDS`]) to lose the
+    /// group with them; "Broken pipe" tells nobody what went wrong there. A write that timed out has a peer that does not drain, not one
+    /// that left: nothing is coming.
+    fn hear_out(&self, rank: usize, e: &io::Error) {
+        if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) {
+            return;
+        }
+        let (peer, t0) = (&self.peers[rank - 1], Instant::now());
+        while self.failure().is_none() && !peer.reader_done.load(Ordering::Acquire) && t0.elapsed() < LAST_WORDS {
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     fn now_us(&self) -> u64 {
@@ -2227,8 +2291,9 @@ impl<R: LockstepRuntime> TpLeader<R> {
         *self.shared.abort_hook.lock().unwrap_or_else(|p| p.into_inner()) = Some(hook);
     }
 
-    /// Registers the communicator's health probe: the watchdog polls it every [`TpTimeouts::health_poll`] and loses the group with its
-    /// text when it reports an asynchronous failure (the collective fabric failed while the command link may still be healthy).
+    /// Registers the communicator's health probe: asked after each shared step and by the watchdog every [`TpTimeouts::health_poll`], it
+    /// loses the group with its text when it reports an asynchronous failure (the collective fabric failed while the command link may
+    /// still be healthy).
     pub fn on_comm_health(&self, probe: HealthProbe) {
         *self.shared.health.lock().unwrap_or_else(|p| p.into_inner()) = Some(probe);
     }
@@ -2342,9 +2407,7 @@ impl<R: LockstepRuntime> TpLeader<R> {
                             ps.last_tx.store(self.shared.now_ms(), Ordering::Relaxed);
                         }
                         Err(e) => {
-                            if !self.shared.stop.load(Ordering::Relaxed) {
-                                *ps.left.lock().unwrap_or_else(|p| p.into_inner()) = Some(format!("a write failed: {e}"));
-                            }
+                            self.shared.write_failed(rank, what, seq, &e);
                             return Err((rank, e.to_string()));
                         }
                     }
@@ -2392,13 +2455,18 @@ impl<R: LockstepRuntime> TpLeader<R> {
         Ok(seq)
     }
 
-    /// Runs the local half of a command, with the call marked in flight for the watchdog.
+    /// Runs the local half of a command, with the call marked in flight for the watchdog, and asks the communicator's health before
+    /// anybody sees the result: what the caller then settles is a lost group's ([`TpLeader::guard`]), whatever `f` returned.
     pub fn run_local<T>(&mut self, f: impl FnOnce(&mut R) -> T) -> T {
         self.shared.call_since.store(self.shared.now_ms() + 1, Ordering::Relaxed);
         crate::hosttrace::mark("local_begin", self.seq);
         let r = f(&mut self.inner);
         crate::hosttrace::mark("local_end", self.seq);
         self.shared.call_since.store(0, Ordering::Relaxed);
+        if let Some(why) = self.shared.health_now() {
+            self.shared.latch_comm_failure(0, &why);
+            self.shared.after_failure();
+        }
         r
     }
 
@@ -2853,10 +2921,7 @@ fn leader_writer(
                 peer.last_tx.store(shared.now_ms(), Ordering::Relaxed);
             }
             Err(e) => {
-                if !shared.stop.load(Ordering::Relaxed) {
-                    *peer.left.lock().unwrap_or_else(|p| p.into_inner()) = Some(format!("a write failed: {e}"));
-                    shared.fail_rank(rank, format!("sending {} (call {}) to rank {rank} failed: {e}", out.what, out.seq));
-                }
+                shared.write_failed(rank, out.what, out.seq, &e);
                 return;
             }
         }
@@ -2913,12 +2978,7 @@ fn leader_watchdog<C: FamilyCall>(shared: Arc<Shared>, paths: Vec<PingPath>, t: 
                             drop(w);
                             match r {
                                 Ok(()) => p.last_tx.store(shared.now_ms(), Ordering::Relaxed),
-                                Err(e) => {
-                                    if !shared.stop.load(Ordering::Relaxed) {
-                                        *p.left.lock().unwrap_or_else(|x| x.into_inner()) = Some(format!("a write failed: {e}"));
-                                        shared.fail_rank(p.rank, format!("sending ping (call 0) to rank {} failed: {e}", p.rank));
-                                    }
-                                }
+                                Err(e) => shared.write_failed(p.rank, "ping", 0, &e),
                             }
                         }
                     }
@@ -2941,8 +3001,8 @@ fn leader_watchdog<C: FamilyCall>(shared: Arc<Shared>, paths: Vec<PingPath>, t: 
         // the collective fabric failed on its own (the pings above travel on the command link, which can stay up)
         if shared.failure().is_none() {
             if let Some(why) = shared.poll_health(t.health_poll) {
-                eprintln!("rexl3 level=error event=tp_comm_async_error rank=0 reason=\"{why}\"");
-                shared.fail(why);
+                shared.latch_comm_failure(0, &why);
+                shared.after_failure();
             }
         }
         // a call that cannot finish because the group is lost
@@ -2993,7 +3053,7 @@ pub struct FollowerConfig {
     /// from a deep idle state, with cold caches, on the path of the first collective of every window (`docs/NEMOTRON_TP.md` 17).
     /// Zero: park at once, as before. Only latency, never what is computed.
     pub spin: Duration,
-    /// The communicator's health probe, polled by the follower's watchdog every [`TpTimeouts::health_poll`] ([`HealthProbe`]).
+    /// The communicator's health probe, asked after each command and by the follower's watchdog ([`HealthProbe`]).
     pub health: Option<HealthProbe>,
 }
 
@@ -3155,7 +3215,7 @@ pub fn run_follower<R: LockstepRuntime>(
     };
     // the watchdog: a leader that went silent, and a call that can no longer finish
     let watch = {
-        let (shared, close, t, hook) = (shared.clone(), close.clone(), cfg.timeouts.clone(), hook.clone());
+        let (shared, tx, close, t, hook) = (shared.clone(), tx.clone(), close.clone(), cfg.timeouts.clone(), hook.clone());
         std::thread::Builder::new()
             .name("tp-follower-watch".into())
             .spawn(move || {
@@ -3177,12 +3237,13 @@ pub fn run_follower<R: LockstepRuntime>(
                     // the collective fabric failed on its own while the leader's pings still arrive: the group is lost all the same
                     if shared.lost_at.load(Ordering::Relaxed) == 0 {
                         if let Some(why) = shared.poll_health(t.health_poll) {
-                            eprintln!("rexl3 level=error event=tp_comm_async_error rank={rank} reason=\"{why}\"");
+                            shared.latch_comm_failure(rank, &why);
                             shared.lost_at.store(shared.now_ms() + 1, Ordering::Relaxed);
-                            shared.ledger.lock().unwrap_or_else(|p| p.into_inner()).fail(why.clone());
                             if let Some(after) = t.hang_exit {
-                                exit_backstop(rank, after.min(Duration::from_secs(5)), why);
+                                exit_backstop(rank, after.min(Duration::from_secs(5)), why.clone());
                             }
+                            // rank 0 may not have met the failure yet, and a closed link tells it nothing
+                            tell_why::<R::Call>(&tx, &why);
                             if let Some(h) = hook.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
                                 h();
                             }
@@ -3279,9 +3340,17 @@ pub fn run_follower<R: LockstepRuntime>(
                 crate::hosttrace::mark(name, seq);
                 shared.call_since.store(shared.now_ms() + 1, Ordering::Relaxed);
                 crate::hosttrace::mark("apply_begin", seq);
-                let applied = state.apply(&mut rt, msg, seq);
+                let mut applied = state.apply(&mut rt, msg, seq);
                 crate::hosttrace::mark("apply_end", seq);
                 shared.call_since.store(0, Ordering::Relaxed);
+                // rank 0 asks the same after its own half: this rank's answer must not vouch for a step whose exchange failed
+                if let Some(why) = shared.health_now() {
+                    shared.latch_comm_failure(rank, &why);
+                    shared.lost_at.store(shared.now_ms() + 1, Ordering::Relaxed);
+                    if applied.is_ok() {
+                        applied = Err(ModelError::StateLost(why));
+                    }
+                }
                 shared.peer_applied.store(seq, Ordering::Relaxed);
                 state.stats.applied += 1;
                 let (class, text) = match applied {
@@ -3296,7 +3365,9 @@ pub fn run_follower<R: LockstepRuntime>(
                     }
                 };
                 if !reply(seq, &Msg::Ack(class, text.clone())) {
-                    break Ok(FollowerExit::LeaderLost("the leader's connection failed while acknowledging".into()));
+                    // a loss latched before (the reader's, the watchdog's) is the reason the link is gone
+                    let why = shared.failure().unwrap_or_else(|| "the leader's connection failed while acknowledging".into());
+                    break Ok(FollowerExit::LeaderLost(why));
                 }
                 crate::hosttrace::mark("acked", seq);
                 shared.active();
@@ -3350,6 +3421,18 @@ pub fn run_follower<R: LockstepRuntime>(
     drop(ev_rx);
     let _ = reader.join();
     result
+}
+
+/// Tells the other end why this rank is about to close the link, if the link's write half is free (a writer stuck on the socket is not
+/// waited for: a pong or an ack takes microseconds).
+fn tell_why<C: FamilyCall>(tx: &Mutex<Box<dyn Write + Send>>, why: &str) {
+    for _ in 0..20 {
+        if let Ok(mut w) = tx.try_lock() {
+            let _ = write_frame(&mut **w, 0, &Msg::<C>::Abort(why.to_string()));
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 struct FollowerState {
@@ -3431,7 +3514,9 @@ pub fn handshake<C: FamilyCall>(
             return Err(ModelError::Config(format!("tensor-parallel hello: {why} (both ranks must run the same build)")));
         }
         Err(e) if timed_out(&e) => {
-            return Err(ModelError::Config(format!("tensor-parallel hello: no answer from the peer within {timeout:?}")));
+            let why = format!("no answer from the peer within {timeout:?}");
+            link.refuse(&why);
+            return Err(ModelError::Config(format!("tensor-parallel hello: {why}")));
         }
         Err(e) => return Err(ModelError::Config(format!("tensor-parallel hello: {e}"))),
     };
@@ -3485,6 +3570,17 @@ fn abort_links<C: FamilyCall>(links: &mut [Link<C>], why: &str) {
     for l in links.iter_mut() {
         let _ = l.send(0, &Msg::Abort(why.to_string()));
         (l.close_write)();
+    }
+}
+
+/// Rank 0's own step of the boot failed with `e`, which may be no more than what a missing follower looks like from here (a
+/// communicator without its other half, a vote that was not answered). A follower that gave up said why on its link: that comes first.
+fn follower_reason<C: FamilyCall>(links: &mut [Link<C>], e: ModelError) -> ModelError {
+    let each = LAST_WORDS / links.len().max(1) as u32;
+    let said = links.iter_mut().enumerate().find_map(|(i, l)| Some((i + 1, l.last_words(each)?)));
+    match said {
+        Some((rank, why)) => ModelError::Config(format!("rank {rank} gave up the boot: {why} (rank 0: {e})")),
+        None => e,
     }
 }
 
@@ -3727,7 +3823,10 @@ impl<'a, C: FamilyCall> Roster<'a, C> {
             }
             None => {
                 if let Err(e) = link.send(0, &Msg::Hello(self.local.clone())) {
-                    let msg = format!("tensor-parallel hello: sending rank 0's hello to rank {r}: {e}");
+                    let msg = match link.last_words(LAST_WORDS) {
+                        Some(why) => format!("rank {r} gave up the boot: {why}"),
+                        None => format!("tensor-parallel hello: sending rank 0's hello to rank {r}: {e}"),
+                    };
                     self.fail_boot(Some(link), &msg);
                     return Err(ModelError::Config(msg));
                 }
@@ -3899,8 +3998,12 @@ impl<C: FamilyCall> Rendezvous<'_, C> {
             (Role::Leader, Some(b)) => {
                 let n = self.links.len();
                 for (i, l) in self.links.iter_mut().enumerate() {
-                    l.send(0, &Msg::CommInit(b.clone()))
-                        .map_err(|e| ModelError::Config(format!("rendezvous: sending the bootstrap to rank {}: {e}", i + 1)))?;
+                    if let Err(e) = l.send(0, &Msg::CommInit(b.clone())) {
+                        return Err(ModelError::Config(match l.last_words(LAST_WORDS) {
+                            Some(why) => format!("rank {} gave up the boot: {why}", i + 1),
+                            None => format!("rendezvous: sending the bootstrap to rank {}: {e}", i + 1),
+                        }));
+                    }
                 }
                 let deadline = Instant::now() + self.timeout;
                 let mut acked = vec![false; n];
@@ -4075,6 +4178,7 @@ where
         match make_comm(&mut rv) {
             Ok(c) => c,
             Err(e) => {
+                let e = follower_reason(&mut links, e);
                 abort_links(&mut links, &e.to_string());
                 return Err(e);
             }
@@ -4083,6 +4187,7 @@ where
     let model = match load(comm) {
         Ok(m) => m,
         Err(e) => {
+            let e = follower_reason(&mut links, e);
             abort_links(&mut links, &format!("rank 0 failed to load its shard: {e}"));
             return Err(e);
         }
@@ -4163,7 +4268,14 @@ where
 {
     let _guard = BootGuard::arm(local.rank as usize, "follower boot", t.ready + BOOT_SLACK);
     let leader = handshake(&mut link, Role::Follower, local, t.ready)?;
-    let comm = make_comm(&mut Rendezvous::pair(&mut link, Role::Follower, t.ready))?;
+    let comm = match make_comm(&mut Rendezvous::pair(&mut link, Role::Follower, t.ready)) {
+        Ok(c) => c,
+        Err(e) => {
+            // rank 0 is waiting for this rank's half and sees only that it does not come
+            link.refuse(&e.to_string());
+            return Err(e);
+        }
+    };
     let model = match load(&leader, comm) {
         Ok(m) => m,
         Err(e) => {
@@ -4384,6 +4496,9 @@ mod tests {
         /// What the aborted `window_candidates` returns: this CUDA error code (a collective that the communicator's abort cut short),
         /// or, with `None`, the toy's own text.
         abort_with: Option<i32>,
+        /// An exchange fails under this rank's windows: they raise this flag (what the rank's health probe reads) and compute on without
+        /// the peer's part, as the direct link's kernels do.
+        breaks: Option<Arc<AtomicBool>>,
         counters: BTreeMap<u32, u64>,
         /// What this rank answers a cache call: its digest, or an error (`Some(true)`: fatal), after sleeping `cache_sleep` (cut short
         /// by `abort`).
@@ -4402,6 +4517,7 @@ mod tests {
                 window_sleep: Duration::ZERO,
                 abort: None,
                 abort_with: None,
+                breaks: None,
                 counters: BTreeMap::new(),
                 cache_digest: 5,
                 cache_error: None,
@@ -4481,6 +4597,10 @@ mod tests {
                     });
                 }
                 std::thread::sleep(left.min(Duration::from_millis(2)));
+            }
+            if let Some(broken) = &self.breaks {
+                broken.store(true, Ordering::SeqCst);
+                self.skew = 1.0;
             }
             self.note("window_candidates", format!("slots={:?} rows={} count={count}", b.seq_slot, b.rows));
             Ok(self.cands(b, count))
@@ -4929,14 +5049,10 @@ mod tests {
         assert!(text.contains("window_candidates (call"), "{text}");
         assert!(text.contains("CUDA error 20103 (communicator aborted)"), "{text}");
         assert!(!text.contains("unrecognised"), "{text}");
-        // the latched reason, the status and the exit class are the group's own: only the returned text names the collective.
-        // Two leader threads can notice the dead peer first and latch it, and both blame rank 1: its reader sees the stream end,
-        // or the watchdog's next ping (every 100 ms here, so one may fall on the kill) fails to write with a broken pipe
+        // the latched reason, the status and the exit class are the group's own: only the returned text names the collective. It is the
+        // reader's (the end of the stream), also when the watchdog's next ping (every 100 ms here) meets the closed link first
         let why = g.leader().failure().expect("the group must be lost");
-        assert!(
-            why.starts_with("the connection to rank 1 failed") || why.starts_with("sending ping (call 0) to rank 1 failed"),
-            "{why}"
-        );
+        assert!(why.starts_with("the connection to rank 1 failed"), "{why}");
         assert!(!why.contains("20103"), "{why}");
         assert_eq!(g.leader().group_status().lost_rank, Some(1));
         assert!(matches!(g.leader().flush(), Err(e) if e.is_fatal()));
@@ -4998,6 +5114,9 @@ mod tests {
         // an NCCL result of the collective itself is named too (ncclRemoteError)
         let t = lost_peer_error(cuda(20_006), Some(why), Some(1), "flush (call 4)").to_string();
         assert!(t.contains("peer rank 1 was lost") && t.contains("CUDA error 20006 (ncclRemoteError)"), "{t}");
+        // so is an exchange the direct link refused once it had given up
+        let t = lost_peer_error(cuda(gb_cuda::roce::ERR_ABORTED), Some(why), Some(1), "flush (call 4)").to_string();
+        assert!(t.contains("peer rank 1 was lost") && t.contains("CUDA error 21003 (RoCE transport aborted)"), "{t}");
         // not latched before the result: the error is this rank's own and is what loses the group, so it is returned as it was
         assert!(matches!(lost_peer_error(cuda(ERR_ABORTED), None, None, "x"), ModelError::Cuda(c) if c.0 == ERR_ABORTED));
         // not a collective's code: a device fault stays a device fault, whatever else is lost
@@ -5399,12 +5518,282 @@ mod tests {
         let r = f.join().unwrap();
         assert!(matches!(&r, Ok(FollowerExit::LeaderLost(w)) if w.contains("ncclSystemError")), "{r:?}");
         assert!(aborted.load(Ordering::SeqCst));
-        // the leader sees the follower's link end at once (no 15 s silence)
+        // the leader is told at once (no 15 s silence), and why: a closed link alone would say nothing
         let t1 = Instant::now();
         while leader.failure().is_none() && t1.elapsed() < Duration::from_secs(2) {
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(leader.failure().is_some_and(|w| w.contains("rank 1")), "{:?}", leader.failure());
+        let why = leader.failure().expect("the leader must lose the group");
+        assert!(why.contains("rank 1") && why.contains("fabric down (ncclSystemError)"), "{why}");
+    }
+
+    /// The probe of `rank`'s communicator: healthy until `broken`.
+    fn probe(rank: usize, broken: &Arc<AtomicBool>) -> HealthProbe {
+        let broken = broken.clone();
+        Arc::new(move || broken.load(Ordering::SeqCst).then(|| format!("roce rank {rank}: a wait timed out")))
+    }
+
+    #[test]
+    fn a_step_whose_exchange_failed_gives_no_result_and_the_reason_is_the_link() {
+        // the watchdogs poll an hour from now: only the question after the step can find it. It fails under a window of rank 0, then of
+        // rank 1; the other rank has nothing to report
+        let t = || TpTimeouts { health_poll: Duration::from_secs(3600), peer: Duration::from_secs(30), ..quick() };
+        for at in [0usize, 1] {
+            let broken = [0, 1].map(|_| Arc::new(AtomicBool::new(false)));
+            let toy = |rank: usize| {
+                let mut m = Toy::new(Log::default());
+                m.breaks = (rank == at).then(|| broken[rank].clone());
+                // rank 0 is the slower one: rank 1's answer, whose digest is another, is already in when it has its own
+                m.window_sleep = Duration::from_millis(if rank == 0 { 100 } else { 0 });
+                m
+            };
+            let (a, b) = Link::<ToyCall>::pair(Duration::from_secs(2)).unwrap();
+            let mut cfg = FollowerConfig::new(t()).with_rank(1);
+            cfg.health = Some(probe(1, &broken[1]));
+            let follower = toy(1);
+            let f = std::thread::spawn(move || run_follower(follower, b, cfg));
+            let mut leader = TpLeader::lead_group(toy(0), vec![a], t());
+            leader.on_comm_health(probe(0, &broken[0]));
+            leader.begin_slot(0).unwrap();
+            let r = leader.window_candidates(&batch(&[(0, 0, vec![7, 8])]), 4);
+            if at == 0 {
+                let e = r.expect_err("candidates computed without the peer's part were given out");
+                assert!(e.is_fatal() && e.to_string().contains("an exchange between the nodes failed"), "{e}");
+            }
+            let t0 = Instant::now();
+            while leader.failure().is_none() && t0.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let why = leader.failure().expect("the group must be lost");
+            assert!(why.contains(&format!("an exchange between the nodes failed: roce rank {at}: a wait timed out")), "{why}");
+            assert!(!why.contains("diverged"), "{why}");
+            assert!(matches!(leader.flush(), Err(e) if e.is_fatal()));
+            drop(leader);
+            let end = f.join().unwrap();
+            assert!(!matches!(end, Ok(FollowerExit::Shutdown(_))), "{end:?}");
+            if at == 1 {
+                assert!(matches!(&end, Err(e) if e.to_string().contains("roce rank 1: a wait timed out")), "{end:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_call_the_failed_link_refused_names_the_link_and_keeps_the_code() {
+        // the transport gave up under one exchange and refuses the step's next: the bare code says nothing of why
+        let broken = Arc::new(AtomicBool::new(true));
+        let mut m = Toy::new(Log::default());
+        (m.window_sleep, m.abort, m.abort_with) =
+            (Duration::from_secs(20), Some(broken.clone()), Some(gb_cuda::roce::ERR_ABORTED));
+        let (a, b) = Link::<ToyCall>::pair(Duration::from_secs(2)).unwrap();
+        let f = std::thread::spawn(move || run_follower(Toy::new(Log::default()), b, FollowerConfig::new(quick())));
+        let mut leader = TpLeader::lead_group(m, vec![a], TpTimeouts { health_poll: Duration::from_secs(3600), ..quick() });
+        leader.on_comm_health(probe(0, &broken));
+        let e = leader.window_candidates(&batch(&[(0, 0, vec![7, 8])]), 4).unwrap_err();
+        let text = e.to_string();
+        assert!(e.is_fatal() && text.contains("an exchange between the nodes failed: roce rank 0: a wait timed out"), "{text}");
+        assert!(
+            text.contains("window_candidates (call 1)") && text.contains("CUDA error 21003 (RoCE transport aborted)"),
+            "{text}"
+        );
+        drop(leader);
+        let _ = f.join().unwrap();
+    }
+
+    #[test]
+    fn a_family_that_registers_the_abort_registers_the_probe_too() {
+        // without a probe a failed exchange is a step like any other: GLM and Flash-Next had none before v0.1.7
+        fn files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() && p.file_name().is_some_and(|n| n != "tests") {
+                    files(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    out.push(p);
+                }
+            }
+        }
+        let mut sources = Vec::new();
+        files(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/families"), &mut sources);
+        let mut seen = 0;
+        for p in sources {
+            let src = std::fs::read_to_string(&p).unwrap();
+            for (abort, probe) in
+                [("leader.on_group_lost(", "leader.on_comm_health("), ("fc.abort_hook = Some(", "fc.health = Some(")]
+            {
+                let n = src.matches(abort).count();
+                assert_eq!(n, src.matches(probe).count(), "{}: `{abort}` without `{probe}`", p.display());
+                seen += n;
+            }
+        }
+        assert!(seen >= 10, "five families register both, on both roles; found {seen}");
+    }
+
+    // ------------------------------------------------------------------------------------------------- a peer's own reason
+
+    /// A stream whose reads come late: a machine that does not get to its reader thread.
+    struct LateReads(std::os::unix::net::UnixStream);
+
+    impl Read for LateReads {
+        fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+            let n = self.0.read(b)?;
+            std::thread::sleep(Duration::from_millis(40));
+            Ok(n)
+        }
+    }
+    impl Write for LateReads {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            self.0.write(b)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.0.flush()
+        }
+    }
+    impl Duplex for LateReads {
+        fn try_clone_stream(&self) -> io::Result<Self> {
+            self.0.try_clone().map(LateReads)
+        }
+        fn shutdown_both(&self) {
+            self.0.shutdown_both()
+        }
+        fn shutdown_write(&self) {
+            self.0.shutdown_write()
+        }
+        fn set_read_timeout_of(&self, t: Option<Duration>) -> io::Result<()> {
+            self.0.set_read_timeout(t)
+        }
+        fn set_write_timeout_of(&self, t: Option<Duration>) -> io::Result<()> {
+            self.0.set_write_timeout(t)
+        }
+        fn describe_peer(&self) -> String {
+            "a late peer".into()
+        }
+    }
+
+    #[test]
+    fn a_send_to_a_follower_that_left_fails_with_what_the_follower_said() {
+        // rank 1 answers its first command with a fatal error, says goodbye and is gone; rank 0 writes to the closed link long before its
+        // reader has come to those words. With one follower the engine thread writes, with three each has a writer; `idle`: a ping meets
+        // the closed link, not a command
+        for (ranks, idle) in [(2usize, false), (4, false), (2, true)] {
+            let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
+            let mut links = vec![Link::<ToyCall>::new(LateReads(a), Duration::from_secs(2)).unwrap()];
+            let mut b = Link::<ToyCall>::new(b, Duration::from_secs(2)).unwrap();
+            let gone = std::thread::spawn(move || {
+                let seq = loop {
+                    match b.recv(Some(Duration::from_secs(20))).unwrap() {
+                        (seq, m) if m.is_command() => break seq,
+                        _ => {}
+                    }
+                };
+                let why = "begin_slot: the device is gone".to_string();
+                b.send(seq, &Msg::Ack(Class::Err { kind: 2, fatal: true }, why.clone())).unwrap();
+                b.send(0, &Msg::Bye(why)).unwrap();
+                b.close();
+            });
+            let mut others = Vec::new();
+            for rank in 2..ranks {
+                let (a, b) = Link::<ToyCall>::pair(Duration::from_secs(2)).unwrap();
+                let cfg = FollowerConfig::new(quick()).with_rank(rank);
+                others.push(std::thread::spawn(move || run_follower(Toy::new(Log::default()), b, cfg)));
+                links.push(a);
+            }
+            let mut leader = TpLeader::lead_group(Toy::new(Log::default()), links, quick());
+            let _ = leader.begin_slot(0);
+            gone.join().unwrap();
+            let t0 = Instant::now();
+            let why = loop {
+                if let Some(why) = leader.failure() {
+                    break why;
+                }
+                assert!(t0.elapsed() < Duration::from_secs(10), "{ranks} ranks, idle={idle}: the group was not lost");
+                if !idle {
+                    if let Err(e) = leader.flush() {
+                        assert!(e.to_string().contains("the device is gone"), "{ranks} ranks: {e}");
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            assert!(why.contains("the device is gone") && !why.contains("sending"), "{ranks} ranks, idle={idle}: {why}");
+            assert_eq!(leader.group_status().lost_rank, Some(1));
+            drop(leader);
+            for o in others {
+                let _ = o.join().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_follower_that_gives_up_the_boot_is_named_with_its_reason() {
+        let pair = || Link::<ToyCall>::pair(Duration::from_secs(2)).unwrap();
+        let config = |s: &str| ModelError::Config(s.into());
+        // before rank 0's Hello: the answer meets a closed link
+        let (a, mut b) = pair();
+        b.send(0, &Msg::Hello(gate(1, 2))).unwrap();
+        b.send(0, &Msg::Abort("no answer from the peer within 5s".into())).unwrap();
+        b.close();
+        let e = admit_links(vec![a], &gate(0, 2), &quick()).unwrap_err().to_string();
+        assert!(e.contains("rank 1 gave up the boot: no answer from the peer"), "{e}");
+        // before the communicator's bootstrap
+        let (a, mut b) = pair();
+        let gone = std::thread::spawn(move || {
+            b.send(0, &Msg::Hello(gate(1, 2))).unwrap();
+            assert!(matches!(b.recv(Some(Duration::from_secs(20))), Ok((_, Msg::Hello(_)))));
+            b.send(0, &Msg::Abort("the driver does not answer".into())).unwrap();
+            b.close();
+        });
+        let mut links = admit_links(vec![a], &gate(0, 2), &quick()).unwrap();
+        gone.join().unwrap();
+        let e = Rendezvous::group(&mut links, Duration::from_secs(5)).exchange(Some(vec![1])).unwrap_err().to_string();
+        assert!(e.contains("rank 1 gave up the boot: the driver does not answer"), "{e}");
+        // in its own half of the communicator (`at` 0) or of the load (1): rank 0's half fails for want of it
+        for at in [0, 1] {
+            let (a, b) = pair();
+            let f = std::thread::spawn(move || {
+                let comm = |rv: &mut Rendezvous<'_, ToyCall>| {
+                    rv.exchange(None)?;
+                    if at == 0 {
+                        Err(ModelError::Config("no RDMA device on this node".into()))
+                    } else {
+                        Ok(())
+                    }
+                };
+                boot_follower::<Toy, _, _>(b, &gate(1, 2), &quick(), comm, |_, _| {
+                    Err(ModelError::Config("no memory for the shard".into()))
+                })
+                .map(|_| ())
+            });
+            let links = admit_links(vec![a], &gate(0, 2), &quick()).unwrap();
+            let comm = |rv: &mut Rendezvous<'_, ToyCall>| {
+                rv.exchange(Some(vec![1]))?;
+                if at == 0 {
+                    Err(config("ncclCommInitRank failed"))
+                } else {
+                    Ok(())
+                }
+            };
+            let e =
+                boot_leader_group::<Toy, _, _>(links, &gate(0, 2), &quick(), comm, |_| Err(config("the vote was not answered")))
+                    .map(|_| ())
+                    .unwrap_err()
+                    .to_string();
+            let (theirs, mine) = [
+                ("no RDMA device on this node", "ncclCommInitRank failed"),
+                ("no memory for the shard", "the vote was not answered"),
+            ][at];
+            assert!(e.contains("rank 1 gave up the boot") && e.contains(theirs) && e.contains(mine), "{e}");
+            assert!(f.join().unwrap().is_err());
+        }
+        // a boot that fails on rank 0 alone keeps its own error, and its kind
+        let (a, b) = pair();
+        let f = std::thread::spawn(move || {
+            boot_follower::<Toy, _, _>(b, &gate(1, 2), &quick(), |rv| rv.exchange(None), |_, _| Ok(Toy::new(Log::default())))
+                .map(|_| ())
+        });
+        let links = admit_links(vec![a], &gate(0, 2), &quick()).unwrap();
+        let oom = |_| Err(ModelError::Cuda(gb_cuda::CudaError(2)));
+        let e = boot_leader_group::<Toy, _, _>(links, &gate(0, 2), &quick(), |rv| rv.exchange(Some(vec![1])), oom).map(|_| ());
+        assert!(matches!(&e, Err(ModelError::Cuda(c)) if c.0 == 2), "{e:?}");
+        let _ = f.join().unwrap();
     }
 
     #[test]

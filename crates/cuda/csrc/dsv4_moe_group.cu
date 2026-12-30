@@ -1954,8 +1954,10 @@ __global__ void scatter_tp_k(const __half* __restrict__ shared,
     }
 }
 
-__global__ void interleave_o_halves_k(const uint4* __restrict__ left,
-                                      const uint4* __restrict__ right,
+// `left` / `right` may be halves of a RoCE site, which the NIC writes: no `__restrict__` on them, so that the loads stay
+// ordinary ones and not the read-only cache's (docs/ROCE_GATHER.md, "Loads").
+__global__ void interleave_o_halves_k(const uint4* left,
+                                      const uint4* right,
                                       uint4* __restrict__ dst,
                                       int rows,
                                       int half_u4) {
@@ -2155,8 +2157,9 @@ __global__ void scatter_local_f16_sh16_k(const __half* __restrict__ shared_parti
 
 // Deterministic symmetric finalize for f16 partial swap: always computes `f32(r0) + f32(r1)` (+ optional `f32(shared)`)
 // in fixed rank0 -> rank1 order on both ranks, storing both `moe_out_f32` and `shared_out_f16` (s.sub_out).
-__global__ void finalize_moe_part_f16_k(const __half* __restrict__ r0_f16,
-                                        const __half* __restrict__ r1_f16,
+// `r0_f16` / `r1_f16` may be halves of a RoCE site: no `__restrict__`, as in `interleave_o_halves_k`.
+__global__ void finalize_moe_part_f16_k(const __half* r0_f16,
+                                        const __half* r1_f16,
                                         __half* __restrict__ shared_out_f16,
                                         float* __restrict__ moe_out_f32,
                                         size_t count,

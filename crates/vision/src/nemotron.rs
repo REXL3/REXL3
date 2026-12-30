@@ -452,7 +452,7 @@ impl NemotronPreprocessing {
     }
 
     /// A stable identity of everything that changes the model input: the family, every numeric parameter (the floats as their bits), the resize kernel.
-    /// Part of an image's cache key (`sched::image_content_hash`); bump the version suffix when the semantics change.
+    /// Part of an image's name in the server's prompt cache (`vision_cache::image_name`); bump the version suffix when the semantics change.
     pub fn identity(&self) -> String {
         let bits = |a: &[f32; 3]| a.iter().map(|v| format!("{:08x}", v.to_bits())).collect::<Vec<_>>().join(",");
         format!(

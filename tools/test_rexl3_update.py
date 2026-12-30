@@ -3,6 +3,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import pty
 import subprocess
 import sys
 import tempfile
@@ -26,11 +27,13 @@ class UpdateTest(unittest.TestCase):
         (self.mirror / 'updates').mkdir()
         self.release('v1.0.0')
 
-    def files(self, build, version, broken=None, FILES=FILES):
-        """A runtimes archive of two models, the second with a cluster binary, and its native files."""
+    def files(self, build, version, broken=None, FILES=FILES, profiles=None):
+        """A runtimes archive of two models, the second with a cluster binary, and its native files. `profiles`: {model: its profiles}."""
         native = {'rexl3-serve': b'\x7fELF serve ' + build, 'rexl3-cluster': b'\x7fELF cluster ' + build}
-        entries, rows = [], []
-        for rid in (ONE, TWO):
+        entries, rows, given = [], [], FILES
+        for rid in profiles or (ONE, TWO):
+            if profiles:
+                FILES = given | {'profile.json': (json.dumps({'runtime_id': rid, 'profiles': dict.fromkeys(profiles[rid], {})}).encode(), 0o644)}
             bundle = make_tar([(name, data, mode) for name, (data, mode) in FILES.items()])
             approval = json.dumps({
                 'schema': 'rexl3.update-approval.v1', 'runtime_id': rid, 'version': 3,
@@ -42,10 +45,10 @@ class UpdateTest(unittest.TestCase):
             rows.append({'runtime_id': rid, 'version': 'v3', 'approval_sha256': sha(approval)})
         return make_tar(entries), rows, {n + '-x': d for n, d in native.items()}
 
-    def release(self, tag):
-        archive, rows, native = self.files(tag.encode(), tag)
+    def release(self, tag, profiles=None):
+        archive, rows, native = self.files(tag.encode(), tag, profiles=profiles)
         folder = self.mirror / 'releases' / tag
-        folder.mkdir(parents=True)
+        folder.mkdir(parents=True, exist_ok=True)
         name = f'rexl3-runtimes-{tag}.tar.gz'
         for asset, data in {name: archive, **native}.items():
             (folder / asset).write_bytes(data)
@@ -53,8 +56,8 @@ class UpdateTest(unittest.TestCase):
             'archive': name, 'sha256': sha(archive), 'bytes': len(archive)}}))
         (self.mirror / 'latest').write_text(tag + '\n')
 
-    def main(self, build, base='v1.0.0', broken=None, **edit):
-        archive, rows, native = self.files(build, base, broken)
+    def main(self, build, base='v1.0.0', broken=None, profiles=None, **edit):
+        archive, rows, native = self.files(build, base, broken, profiles=profiles)
         for data in (archive, *native.values()):
             (self.mirror / 'blobs' / sha(data)).write_bytes(data)
         (self.mirror / 'updates/main.json').write_text(json.dumps({
@@ -62,8 +65,8 @@ class UpdateTest(unittest.TestCase):
             'runtimes': {'sha256': sha(archive), 'bytes': len(archive)}} | edit))
         return 'main-' + sha(archive)[:12]
 
-    def run_(self, *args, code=0, script=SCRIPT):
-        done = subprocess.run(['bash', str(script), *args, '--root', str(self.root), '--mirror', self.mirror.as_uri()],
+    def run_(self, *args, code=0, script=SCRIPT, stdin=subprocess.DEVNULL):
+        done = subprocess.run(['bash', str(script), *args, '--root', str(self.root), '--mirror', self.mirror.as_uri()], stdin=stdin,
                               capture_output=True, text=True, timeout=60, env={**os.environ, 'XDG_DATA_HOME': str(self.dir / 'xdg')})
         self.assertEqual(done.returncode, code, done.stdout + done.stderr)
         self.assertEqual([p for p in self.root.glob('.*')], [], 'nothing temporary stays behind')
@@ -158,6 +161,88 @@ class UpdateTest(unittest.TestCase):
             self.main(b'fix', older=bad)
             self.run_('install', 'v1.0.0', code=5)
             self.assertFalse((self.root / 'current').exists())
+
+    def leaving(self, **edit):
+        """The public list with one profile of the first model on it."""
+        entry = {'runtime_id': ONE, 'reason': 'Another one does the same', 'use': {'profile': 'two-pair', 'runtime_id': TWO, 'why': 'same memory, twice the context'},
+                 'issue': 7, 'announced': '2027-01-01', 'announced_after': 'v0.9.0', 'until': '2027-03-01', 'last_release': None, 'left': None, 'urgent': None}
+        (self.mirror / 'updates/leaving.json').write_text(json.dumps({'schema': 'rexl3.leaving.v1', 'profiles': {'one-single': entry | edit}}))
+
+    def state(self, rid, profile=None):
+        """What the launcher leaves behind: on the machine that started `profile`, or on the second of two machines."""
+        folder = self.dir / 'xdg/rexl3' / rid
+        if profile:
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / 'instance.json').write_text(json.dumps({'profile': profile, 'phase': 'stopped'}))
+        else:
+            (folder / 'cluster-runs/0123').mkdir(parents=True)
+
+    def in_use(self):
+        return Path(os.readlink(self.root / 'current')).name
+
+    def test_a_profile_that_leaves_is_named_with_what_to_use_instead(self):
+        self.leaving()
+        self.release('v1.0.0', {ONE: ['one-single'], TWO: ['two-pair']})
+        for args in (('install', 'latest'), ('install', 'latest'), ('check',)):
+            self.assertIn('rexl3-update: LEAVING: one-single stays in releases until at least March 1, 2027.\n'
+                          '  Use two-pair instead: same memory, twice the context.\n', self.run_(*args))
+        self.leaving(use=None)
+        self.assertIn('  Nothing replaces it: Another one does the same.\n', self.run_('check'))
+        self.main(b'fix', profiles={TWO: ['two-pair']})
+        self.assertNotIn('one-single', self.run_('install', 'main'))        # not in this version, and not listed as left either
+
+    def test_losing_a_profile_that_ran_here_needs_a_yes(self):
+        self.release('v1.0.0', {ONE: ['one-single'], TWO: ['two-pair']})
+        self.run_('install', 'latest')
+        name = self.main(b'fix', profiles={TWO: ['two-pair']})
+        self.leaving(left='2027-03-02', last_release='v1.0.0')
+        notice = ('rexl3-update: NOT IN THIS VERSION: one-single. Its last release is v1.0.0.\n  To keep it:  bash rexl3-update.sh install v1.0.0\n'
+                  '  To move on:  use two-pair\n')
+        self.assertIn(notice.replace('THIS VERSION', 'NEWER VERSIONS'), self.run_('check'))
+        for state in ((ONE, 'one-single'), (ONE,)):
+            with self.subTest(state=state):
+                self.state(*state)
+                said = self.run_('install', 'main', code=3)
+                self.assertIn(notice, said)
+                self.assertIn('ASK_FIRST: one-single has run on this machine.', said)
+                self.assertEqual(self.in_use(), 'v1.0.0')
+                for answer, code, then in ((b'n\n', 3, 'v1.0.0'), (b'\x04', 3, 'v1.0.0'), (b'y\n', 0, name)):
+                    ours, theirs = pty.openpty()
+                    os.write(ours, answer)
+                    self.assertIn('Switch anyway? [y/N]', self.run_('install', 'main', code=code, stdin=theirs))
+                    os.close(ours)
+                    os.close(theirs)
+                    self.assertEqual(self.in_use(), then)
+                self.assertNotIn('one-single', self.run_('install', 'main') + self.run_('check'))     # said once, not for ever
+                self.assertNotIn('one-single', self.run_('install', 'v1.0.0'))
+                self.assertIn(notice, self.run_('install', 'main', '--yes'))
+                self.assertEqual(self.in_use(), name)
+                self.run_('install', 'v1.0.0')
+                subprocess.run(['rm', '-r', str(self.dir / 'xdg')], check=True)
+
+    def test_one_that_never_ran_here_is_only_named(self):
+        self.release('v1.0.0', {ONE: ['one-single', 'one-other'], TWO: ['two-pair']})
+        self.run_('install', 'latest')
+        self.leaving(left='2027-03-02', last_release='v1.0.0')
+        self.state(ONE, 'one-other')
+        name = self.main(b'fix', profiles={ONE: ['one-other'], TWO: ['two-pair']})
+        self.assertIn('NOT IN THIS VERSION: one-single', self.run_('install', 'main'))
+        self.assertEqual(self.in_use(), name)
+        self.run_('install', 'v1.0.0')
+        self.leaving(left='2027-01-02', urgent='Its licence was withdrawn', use=None)
+        self.assertIn('NOT IN THIS VERSION: one-single. No release holds it.\n  Nothing replaces it: Another one does the same.\n', self.run_('install', 'main'))
+
+    def test_a_list_that_cannot_be_read_stops_nothing(self):
+        self.release('v1.0.0', {ONE: ['one-single'], TWO: ['two-pair']})
+        path = self.mirror / 'updates/leaving.json'
+        for text in ('{', '[]', '{"schema": "rexl3.leaving.v2"}', '{"schema": "rexl3.leaving.v1", "profiles": {"x": {}}}'):
+            path.write_text(text)
+            self.assertIn('NOTE: the list of leaving profiles cannot be read', self.run_('install', 'latest'))
+        for edit in ({'reason': 'a\x1b[2Jb'}, {'last_release': '; rm -rf'}, {'until': 'soon'}, {'use': {'profile': '../x', 'why': 'y'}}):
+            self.leaving(**edit)
+            self.assertIn('NOTE: the list of leaving profiles cannot be read', self.run_('check'))
+        path.unlink()
+        self.assertNotIn('NOTE', self.run_('check'))
 
     def test_main_is_never_older_than_the_latest_release(self):
         self.main(b'fix')

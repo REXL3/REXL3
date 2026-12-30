@@ -2,15 +2,16 @@
 // QSA: the sparse-attention indexer of Qwen3.8-Flash-Next full-attention layers. Original REXL3 code, Victor Cruz.
 //
 // Every token is projected (by an EXL3 linear, outside) to 4 indexer query heads and one raw key of 128. Each complete
-// 4-token block of raw keys is mean-pooled, RMS-normed and roped at the block's start. A query at position p keeps the
+// 4-token block of raw keys is mean-pooled, RMS-normed and roped at the position of the block's first token. A query at position p keeps the
 // 512 complete blocks (of the (p + 1) / 4 it can see) with the highest score sum_h relu(q_h . k_block) / sqrt(128), plus
 // the incomplete block it sits in; it attends to those tokens only. Up to position 2050 that is every block, so dense
 // attention is the same function there.
 //
-//   gb_qsa_stage   qk bf16 [rows][640] -> q f16 [rows][4][128] (RMS norm * w1, rope at the row position) and the raw
-//                  keys f16 [rows][128]
+//   gb_qsa_stage   qk bf16 [rows][640] -> q f16 [rows][4][128] (RMS norm * w1, rope at the row's position: `positions` [rows], or
+//                  `pos3` [rows][3] (T, H, W) for a batch with image rows) and the raw keys f16 [rows][128]
 //   gb_qsa_pool    each row whose position ends a block pools the block's 4 raw keys (rows of this batch, or the slot's
-//                  raw ring for earlier positions) into the paged pool plane: f16 mean, RMS norm * w1, rope at the start
+//                  raw ring for earlier positions) into the paged pool plane: f16 mean, RMS norm * w1, rope at `block_pos`
+//                  [rows][3], the (T, H, W) of the block's first token
 //   gb_qsa_ring    the last `ring` raw keys of each sequence into its slot's ring (indexed by position mod ring)
 //   gb_qsa_scores  scores f32 [rows][nb_cap] of every block a row can see (other entries untouched)
 //   gb_qsa_topk    per row: the selected blocks in ascending order, and their count
@@ -90,14 +91,18 @@ __device__ __forceinline__ float inv_freq(float theta, int i) {
     return (float)qsa_pow((double)theta, -(double)(2 * i) / (double)RD);
 }
 
-// rope one 128-dim vector held one element per thread (d = threadIdx.x) through `sh`; result rounded to f16
-__device__ __forceinline__ float rope_elem(float x, int d, int pos, const float* inv, float* sh) {
+// The part of a (T, H, W) position rope pair i turns by: the interleaved sections 11, 11, 10, as the main attention's (glue.cu, attn_prep_k).
+// For text the three parts are one number, so the angle has the same bits as with a plain position.
+__device__ __forceinline__ int mrope_axis(int i) { return (i % 3 == 1 && i < 33) ? 1 : ((i % 3 == 2 && i < 30) ? 2 : 0); }
+
+// rope one 128-dim vector held one element per thread (d = threadIdx.x) through `sh` at the position `at` [3]; result rounded to f16
+__device__ __forceinline__ float rope_elem(float x, int d, const int* at, const float* inv, float* sh) {
     sh[d] = x;
     __syncthreads();
     float o = x;
     if (d < RD) {
         const int i = d % (RD / 2);
-        const float ang = (float)pos * inv[i];
+        const float ang = (float)at[mrope_axis(i)] * inv[i];
         const float c = cosf(ang), s = sinf(ang);
         o = d < RD / 2 ? x * c - sh[d + RD / 2] * s : x * c + sh[d - RD / 2] * s;
     }
@@ -117,10 +122,10 @@ __device__ __forceinline__ float block_sum128(float v, float* red) {
 constexpr int ROWS_PER_CTA = 8;
 
 // grid ceil(rows / ROWS_PER_CTA), block 160: warps 0..3 the query heads, warp 4 the raw key. All rows in a CTA share
-// the 32 inverse frequencies, avoiding a slow FP64 polynomial for every query head on Ada.
+// the 32 inverse frequencies, avoiding a slow FP64 polynomial for every query head on Ada. `pos3` null: every row turns at `positions`.
 __global__ void __launch_bounds__(160) stage_k(const uint16_t* __restrict__ qk, const float* __restrict__ qw,
-                                               const int* __restrict__ positions, __half* __restrict__ q,
-                                               __half* __restrict__ kraw, int rows, float eps, float theta) {
+                                               const int* __restrict__ positions, const int* __restrict__ pos3,
+                                               __half* __restrict__ q, __half* __restrict__ kraw, int rows, float eps, float theta) {
     __shared__ float s_inv[RD / 2];
     const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
     if (threadIdx.x < RD / 2) s_inv[lane] = inv_freq(theta, lane);
@@ -145,7 +150,7 @@ __global__ void __launch_bounds__(160) stage_k(const uint16_t* __restrict__ qk, 
 #pragma unroll
         for (int j = 0; j < 4; ++j) x[j] = rh((x[j] * inv) * qw[lane + 32 * j]);
         // rope pair (lane, lane + 32) sits in this lane as x[0], x[1]
-        const float ang = (float)positions[r] * s_inv[lane];
+        const float ang = (float)(pos3 ? pos3[(size_t)r * 3 + mrope_axis(lane)] : positions[r]) * s_inv[lane];
         const float c = cosf(ang), s = sinf(ang);
         const float a = x[0], b = x[1];
         x[0] = rh(a * c - b * s);
@@ -159,9 +164,10 @@ __global__ void __launch_bounds__(160) stage_k(const uint16_t* __restrict__ qk, 
 // grid ceil(rows / ROWS_PER_CTA), block 128 (one thread per dim). Inverse frequencies are shared by all pooled rows.
 __global__ void __launch_bounds__(DK) pool_k(const __half* __restrict__ kraw, const __half* __restrict__ ring,
                                              const float* __restrict__ kw, const int* __restrict__ positions,
-                                             const int* __restrict__ seq_start, const int* __restrict__ seq_slot,
-                                             int n_seq, const int* __restrict__ table, int max_blocks,
-                                             __half* __restrict__ pool, int rows, int ring_len, float eps, float theta) {
+                                             const int* __restrict__ block_pos, const int* __restrict__ seq_start,
+                                             const int* __restrict__ seq_slot, int n_seq, const int* __restrict__ table,
+                                             int max_blocks, __half* __restrict__ pool, int rows, int ring_len, float eps,
+                                             float theta) {
     __shared__ float red[4], sh[DK], s_inv[RD / 2];
     const int d = threadIdx.x;
     if (d < RD / 2) s_inv[d] = inv_freq(theta, d);
@@ -185,7 +191,7 @@ __global__ void __launch_bounds__(DK) pool_k(const __half* __restrict__ kraw, co
         const float inv = 1.0f / sqrtf(ss / (float)DK + eps);
         const float y = rh((m * inv) * kw[d]);
         const int j = p / CR;
-        const float o = rope_elem(y, d, j * CR, s_inv, sh);
+        const float o = rope_elem(y, d, block_pos + (size_t)r * 3, s_inv, sh);
         const int page = table[(size_t)slot * max_blocks + j / PB];
         pool[((size_t)page * PB + j % PB) * DK + d] = __float2half_rn(o);
     }
@@ -471,24 +477,24 @@ __global__ void __launch_bounds__(D) merge_k(const float* __restrict__ part_o, c
 
 }  // namespace qsa
 
-GB_EXPORT int gb_qsa_stage(const void* qk, const void* qw, const int* positions, void* q, void* kraw, int rows, float eps,
-                           float theta, void* stream) {
+GB_EXPORT int gb_qsa_stage(const void* qk, const void* qw, const int* positions, const int* pos3, void* q, void* kraw, int rows,
+                           float eps, float theta, void* stream) {
     if (rows < 0) return (int)cudaErrorInvalidValue;
     if (rows == 0) return 0;
     const int blocks = (rows + qsa::ROWS_PER_CTA - 1) / qsa::ROWS_PER_CTA;
-    qsa::stage_k<<<blocks, 160, 0, gb_stream(stream)>>>((const uint16_t*)qk, (const float*)qw, positions, (__half*)q,
+    qsa::stage_k<<<blocks, 160, 0, gb_stream(stream)>>>((const uint16_t*)qk, (const float*)qw, positions, pos3, (__half*)q,
                                                         (__half*)kraw, rows, eps, theta);
     return GB_CHECK_LAUNCH();
 }
 
-GB_EXPORT int gb_qsa_pool(const void* kraw, const void* ring, const void* kw, const int* positions, const int* seq_start,
-                          const int* seq_slot, int n_seq, const int* table, int max_blocks, void* pool, int rows,
-                          int ring_len, float eps, float theta, void* stream) {
-    if (rows < 0 || n_seq <= 0 || ring_len < qsa::CR) return (int)cudaErrorInvalidValue;
+GB_EXPORT int gb_qsa_pool(const void* kraw, const void* ring, const void* kw, const int* positions, const int* block_pos,
+                          const int* seq_start, const int* seq_slot, int n_seq, const int* table, int max_blocks, void* pool,
+                          int rows, int ring_len, float eps, float theta, void* stream) {
+    if (rows < 0 || n_seq <= 0 || ring_len < qsa::CR || !block_pos) return (int)cudaErrorInvalidValue;
     if (rows == 0) return 0;
     const int blocks = (rows + qsa::ROWS_PER_CTA - 1) / qsa::ROWS_PER_CTA;
     qsa::pool_k<<<blocks, qsa::DK, 0, gb_stream(stream)>>>((const __half*)kraw, (const __half*)ring, (const float*)kw,
-                                                           positions, seq_start, seq_slot, n_seq, table, max_blocks,
+                                                           positions, block_pos, seq_start, seq_slot, n_seq, table, max_blocks,
                                                            (__half*)pool, rows, ring_len, eps, theta);
     return GB_CHECK_LAUNCH();
 }

@@ -1824,25 +1824,30 @@ __global__ void __launch_bounds__(256, 2)
     }
     woa_cp_async_wait<0>();
 
-    const size_t out_stride = (size_t)groups * (size_t)o_lora;
-    __half* y = static_cast<__half*>(out) + (size_t)g * (size_t)o_lora;
+    // The tile goes out through shared memory in 16-byte pieces, a warp two rows' 256 contiguous bytes at a time (the ring is
+    // free now and exactly one output tile large). `out` may be the network transport's host-mapped memory, which the L2 does not
+    // cache: a warp's eight 16-byte segments, one per row, then each cost a DRAM write of their own.
+    static_assert(STAGES * A_STAGE_HALVES >= BM * BN, "the activation ring holds one output tile");
+    __half* tile = &sa_ring[0][0];
+    __syncthreads();
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt) {
-        const int r0 = m0 + mt * 16 + g_lane;
-        const int r1 = r0 + 8;
+        __half* t0 = tile + (mt * 16 + g_lane) * BN + warp * 16 + 2 * t;
 #pragma unroll
         for (int nt = 0; nt < 2; ++nt) {
-            const int col = n_warp + nt * 8 + 2 * t;
-            if (col < o_lora) {
-                if (r0 < rows) {
-                    *reinterpret_cast<__half2*>(y + (size_t)r0 * out_stride + col) =
-                        __floats2half2_rn(acc[mt][nt][0], acc[mt][nt][1]);
-                }
-                if (r1 < rows) {
-                    *reinterpret_cast<__half2*>(y + (size_t)r1 * out_stride + col) =
-                        __floats2half2_rn(acc[mt][nt][2], acc[mt][nt][3]);
-                }
-            }
+            *reinterpret_cast<__half2*>(t0 + nt * 8) = __floats2half2_rn(acc[mt][nt][0], acc[mt][nt][1]);
+            *reinterpret_cast<__half2*>(t0 + 8 * BN + nt * 8) = __floats2half2_rn(acc[mt][nt][2], acc[mt][nt][3]);
+        }
+    }
+    __syncthreads();
+    const size_t out_stride = (size_t)groups * (size_t)o_lora;
+    __half* y = static_cast<__half*>(out) + (size_t)g * (size_t)o_lora + n0;
+#pragma unroll
+    for (int i = 0; i < BM * BN / 8 / 256; ++i) {
+        const int at = i * 256 + tid;
+        const int r = at / (BN / 8), c = at % (BN / 8) * 8;
+        if (m0 + r < rows) {
+            *reinterpret_cast<uint4*>(y + (size_t)(m0 + r) * out_stride + c) = *reinterpret_cast<const uint4*>(tile + r * BN + c);
         }
     }
 }

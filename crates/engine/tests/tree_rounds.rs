@@ -200,7 +200,7 @@ fn config(drafting: bool, max_rows: usize) -> EngineConfig {
 }
 
 fn mock(trees: bool, faults: Faults) -> MockBackend {
-    let m = MockBackend::new(VOCAB, SLOTS, Fault::None).with_deep_state().with_faults(faults);
+    let m = MockBackend::new(VOCAB, SLOTS, Fault::None).with_deep_state().with_full_rows().with_faults(faults);
     if trees {
         m.with_trees()
     } else {
@@ -664,6 +664,7 @@ fn constrained_tree_rounds_equal_serial_decoding() {
     }
     let rules: Vec<_> =
         (0..reqs.len()).map(|i| gb_engine::mock::MockRule::new(VOCAB, 1, 25 + (i % 4) * 19, (i % 3 == 1).then_some(9))).collect();
+    // a state that depends on the path: a row judged on another branch shows up as a diverged reply
     let serial: Vec<_> = reqs
         .iter()
         .zip(&rules)
@@ -674,6 +675,13 @@ fn constrained_tree_rounds_equal_serial_decoding() {
         .collect();
     let (mut e, seen) = tree_engine(true, 64, false, true);
     let drafted = run_constrained(&mut e, &reqs, &rules);
+    // and without that state, the reply of a decoder over the whole vocabulary
+    let (plain, lattices) = Lat::new(MockBackend::new(VOCAB, SLOTS, Fault::None).with_trees().with_full_rows(), false);
+    let (mut e, _) = tree_engine_on(plain, lattices.clone(), true, 64, TreeConfig::default());
+    for (i, d) in run_constrained(&mut e, &reqs, &rules).iter().enumerate() {
+        assert_eq!(d.tokens, rules[i].clone().reference(&reqs[i]), "request {i}: drafted (trees) != the whole vocabulary");
+    }
+    assert!(lattices.borrow().branched > 0, "no branching tree was verified against the whole vocabulary");
     let mut accepted = 0;
     for (i, (s, d)) in serial.iter().zip(&drafted).enumerate() {
         assert_eq!(s.tokens, d.tokens, "request {i}: drafted (trees) != serial");
@@ -711,7 +719,7 @@ fn penalised_tree_rounds_equal_serial_decoding() {
         // raising values: every node reads its full row
         gb_engine::Penalties::new(-1.0, -0.5, 0.8, vec![(5, 4.0)]).unwrap(),
     ] {
-        let backend = || Lat::new(mock(true, Faults::default()).with_full_rows(), false);
+        let backend = || Lat::new(mock(true, Faults::default()), false);
         let serial: Vec<_> = reqs
             .iter()
             .map(|r| {
@@ -757,7 +765,7 @@ fn uncapped_tree_rounds_equal_serial_decoding() {
     ] {
         let reqs: Vec<Request> =
             base.iter().map(|r| Request { sampling: Sampling { top_k: 56, top_p, min_p, ..r.sampling }, ..r.clone() }).collect();
-        let backend = || Lat::new(mock(true, Faults::default()).with_full_rows(), false);
+        let backend = || Lat::new(mock(true, Faults::default()), false);
         let serial: Vec<_> = reqs
             .iter()
             .map(|r| {

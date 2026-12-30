@@ -35,7 +35,8 @@ impl BuildInfo {
     /// no such field.
     ///
     /// A process serving DeepSeek-V4.1 whose cache is the q4 plane (`--kv-dtype q4`, `REXL3_DSV41_KV`)
-    /// carries `kvq4`; an f16 DSV4.1 process has no such field.
+    /// carries `kvq4`; an f16 DSV4.1 process has no such field. One that reads prompts in FP8 (`REXL3_DSV41_FP8_PREFILL=1`) carries
+    /// `dsv41pffp8` last (`families::deepseek_v41::model::fingerprint_suffix`); the default, fp16, adds nothing.
     ///
     /// A process serving Qwen3.8-Flash-Next or Qwen4-35B-A3B carries `kvi8` for the int8 pages or `kvq4` for the q4 ones
     /// (`REXL3_QFN_KV=int8|q4`, the experimental override; `--kv-dtype` takes bf16 only) and nothing for bf16; a process serving
@@ -60,6 +61,12 @@ impl BuildInfo {
         if let Some(l) = gb_model::families::bailing_moe_v3::contract::fingerprint_suffix() {
             s.push('_');
             s.push_str(&l);
+        }
+        if matches!(serving_family(), None | Some(crate::kv_dtype::DEEPSEEK_V41)) {
+            if let Some(d) = gb_model::families::deepseek_v41::model::fingerprint_suffix() {
+                s.push('_');
+                s.push_str(&d);
+            }
         }
         s
     }

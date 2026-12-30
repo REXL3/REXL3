@@ -43,24 +43,54 @@ pub fn digest(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
-/// The name of an image in the engine's prompt cache (`gb_engine::ImageSpan::key`): two images that share it would share cached state, so
-/// it covers everything that changes what the model sees. `content` is the digest of the bytes the image arrived as.
-///
-/// A family that is [named by those bytes](gb_vision::preprocessor::ImagePreprocessor::named_by_bytes) gets the first 64 bits of a SHA-256
-/// over the digest, the size after preprocessing and the preprocessing's identity. Every other family gets `gb_sched::image_content_hash`
-/// of the resized pixels' hash, the size and the identity (FNV-1a).
-pub fn image_key(pp: &dyn gb_vision::preprocessor::ImagePreprocessor, content: &[u8; 32], pre: &gb_vision::Preprocessed) -> u64 {
-    let (width, height) = (pre.size.0 as u32, pre.size.1 as u32);
-    if pp.named_by_bytes() {
-        let mut named = content.to_vec();
-        named.extend_from_slice(&width.to_le_bytes());
-        named.extend_from_slice(&height.to_le_bytes());
-        named.extend_from_slice(pp.id().as_bytes());
-        let d = digest(&named);
-        return u64::from_le_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]]);
+/// What this start of the server puts into every [`name`] and no client can know: four outputs of the standard library's keyed hasher, whose
+/// 128-bit key comes from the operating system's random source. A prompt cache that outlives the process would have to keep them.
+fn start_key() -> &'static [u8; 32] {
+    static KEY: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| {
+        use std::hash::{BuildHasher, RandomState};
+        let mut key = [0u8; 32];
+        for (i, part) in key.chunks_exact_mut(8).enumerate() {
+            part.copy_from_slice(&RandomState::new().hash_one(i).to_le_bytes());
+        }
+        key
+    })
+}
+
+/// A name in the engine's prompt cache (`gb_engine::ImageSpan::key`) for what `parts` describe. Two spans that share a name share cached state,
+/// and the cache can't compare the pictures themselves, so nobody may be able to make two pictures of one name: it is 64 bits of a SHA-256
+/// over this start's key and the parts, each behind its length. Never 0, which a span uses for "unknown".
+pub fn name(parts: &[&[u8]]) -> u64 {
+    name_under(start_key(), parts)
+}
+
+fn name_under(key: &[u8; 32], parts: &[&[u8]]) -> u64 {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(key);
+    for p in parts {
+        h.update((p.len() as u64).to_le_bytes());
+        h.update(p);
     }
-    let id = pp.id().bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
-    gb_sched::image_content_hash(pre.pixel_hash, width, height, id)
+    let d = h.finalize();
+    u64::from_le_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]]).max(1)
+}
+
+/// The [`name`] of an image: everything that changes what the model sees of it. That is the digest of the bytes it arrived as, its `size`
+/// after preprocessing, and the preprocessing's identity (`ImagePreprocessor::id`).
+pub fn image_name(id: &str, content: &[u8; 32], size: (usize, usize)) -> u64 {
+    name(&[b"image", content, &(size.0 as u64).to_le_bytes(), &(size.1 as u64).to_le_bytes(), id.as_bytes()])
+}
+
+/// Gives an image that `pp` preprocessed its [`image_name`], in the place of its pixel hash, before the encoder sees it: a cache behind the
+/// encoder (MiniCPM-V's keeps the rows of the last pictures) then knows the image by the same name as the prompt cache.
+pub fn name_image(
+    pp: &dyn gb_vision::preprocessor::ImagePreprocessor,
+    content: &[u8; 32],
+    pre: &mut gb_vision::Preprocessed,
+) -> u64 {
+    pre.pixel_hash = image_name(&pp.id(), content, pre.size);
+    pre.pixel_hash
 }
 
 /// The identity of the encoder behind a request: the preprocessing (its family, and its `id`, which carries the parameters), the
@@ -76,7 +106,7 @@ pub struct CachedImage {
     pub tokens: usize,
     pub merged: (usize, usize),
     pub features: Arc<dyn Any + Send + Sync>,
-    /// [`image_key`] of the image, from the encode that filled the entry. A hit reuses it, so the engine's prefix cache sees the same
+    /// [`image_name`] of the image, from the encode that filled the entry. A hit reuses it, so the engine's prefix cache sees the same
     /// identity each time the image comes back.
     pub image_key: u64,
     bytes: u64,
@@ -404,63 +434,62 @@ mod tests {
         assert_eq!(c.stats().bytes, cost(10, 8));
     }
 
-    /// Pictures whose pixels hash alike (which can be made on purpose, the pixel hash being FNV-1a) have different names in the prompt
-    /// cache where the family names them by their bytes; the size and the preprocessing are in the name too.
+    /// Every family's images are named by the bytes they arrived as, not by the hash of their pixels: pictures with one pixel hash can be
+    /// made on purpose, the pixel hash being FNV-1a. The size and the preprocessing are in the name too.
     #[test]
-    fn a_name_from_the_bytes_does_not_rest_on_the_pixel_hash() {
+    fn a_name_rests_on_the_bytes_the_size_and_the_preprocessing_and_not_on_the_pixel_hash() {
         use gb_vision::preprocessor::ImagePreprocessor;
-        let pre = |size: (usize, usize), pixel_hash| gb_vision::Preprocessed {
-            size,
-            grid: (1, size.1 / 14, size.0 / 14),
-            patches: Vec::new(),
-            patch_dim: 588,
-            pixel_hash,
-        };
-        let pp = |side| gb_vision::pixtral::Pixtral::new(side, 4096).unwrap();
-        let named = image_key(&pp(1540), &digest(b"a"), &pre((56, 28), 7));
-        assert_eq!(named, image_key(&pp(1540), &digest(b"a"), &pre((56, 28), 7)));
-        // the first eight bytes of sha256(sha256("a"), 56, 28 as little-endian u32, the id), computed apart from this code
-        assert_eq!(pp(1540).id(), "pixtral-v1:side1540p14m2");
-        assert_eq!(named, 0xe16337093896adbd);
-        for other in [
-            image_key(&pp(1540), &digest(b"b"), &pre((56, 28), 7)),
-            image_key(&pp(1540), &digest(b"a"), &pre((28, 56), 7)),
-            image_key(&pp(1120), &digest(b"a"), &pre((56, 28), 7)),
-        ] {
-            assert_ne!(named, other);
-        }
-    }
-
-    /// The names other families' images have had since they were first served.
-    #[test]
-    fn every_other_family_keeps_the_name_of_its_pixels() {
-        use gb_vision::preprocessor::ImagePreprocessor;
-        let families: [Box<dyn ImagePreprocessor>; 6] = [
+        let families: [Box<dyn ImagePreprocessor>; 7] = [
             Box::new(gb_vision::Preprocessing::qwen38()),
             Box::new(gb_vision::glm::GlmPreprocessing::default()),
             Box::new(gb_vision::dsv4::Dsv4Preprocessing::pack_defaults(4096)),
             Box::new(gb_vision::bailing_vl::BailingVlPreprocessing::air_vl()),
+            Box::new(gb_vision::pixtral::Pixtral::new(1540, 4096).unwrap()),
             Box::new(crate::vision::Inkling2Preprocessing::new([0.5; 3], [0.5; 3], 1024).unwrap()),
             Box::new(gb_model::families::lfm3::vision::Lfm3VisionPreprocessing::lfm3_vl_2b()),
         ];
-        for pp in families {
-            let pre = gb_vision::Preprocessed {
-                size: (640, 480),
-                grid: (1, 30, 40),
-                patches: Vec::new(),
-                patch_dim: 588,
-                pixel_hash: 0x1234_5678_9abc_def0,
+        let pre = |size: (usize, usize), pixel_hash| gb_vision::Preprocessed {
+            size,
+            grid: (1, 30, 40),
+            patches: Vec::new(),
+            patch_dim: 588,
+            pixel_hash,
+        };
+        let (a, b) = (digest(b"a"), digest(b"b"));
+        let mut names = std::collections::BTreeSet::new();
+        for pp in &families {
+            let name = |content: &[u8; 32], size, pixel_hash| {
+                let mut image = pre(size, pixel_hash);
+                let name = name_image(&**pp, content, &mut image);
+                assert_eq!(image, pre(size, name), "{}: the encoder gets the name and the image as it was", pp.family());
+                name
             };
-            let id = pp.id().bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
-            for content in [digest(b"a"), digest(b"b")] {
-                assert_eq!(
-                    image_key(&*pp, &content, &pre),
-                    gb_sched::image_content_hash(0x1234_5678_9abc_def0, 640, 480, id),
-                    "{}",
-                    pp.family()
-                );
+            let named = name(&a, (640, 480), 7);
+            assert_eq!(named, name(&a, (640, 480), 8), "{}: the pixel hash is not in the name", pp.family());
+            assert_ne!(named, name(&b, (640, 480), 7), "{}: other bytes, one pixel hash", pp.family());
+            for shape in [(480, 640), (640, 448), (608, 480)] {
+                assert_ne!(named, name(&a, shape, 7), "{}: another shape, {shape:?}", pp.family());
             }
+            names.insert(named);
         }
+        assert_eq!(names.len(), families.len(), "one picture under seven preprocessings has seven names");
+    }
+
+    /// Without this start's key nobody can work out a name, and so no two pictures of one name.
+    #[test]
+    fn a_name_needs_the_key_of_this_start() {
+        let parts: [&[u8]; 2] = [b"image", b"a"];
+        let (one, other) = ([1u8; 32], [2u8; 32]);
+        assert_eq!(name_under(&one, &parts), name_under(&one, &parts));
+        assert_ne!(name_under(&one, &parts), name_under(&other, &parts));
+        assert_eq!(name(&parts), name_under(start_key(), &parts), "one key for the life of the process");
+        assert_ne!(*start_key(), [0u8; 32]);
+        assert!(start_key().chunks_exact(8).collect::<std::collections::BTreeSet<_>>().len() == 4, "four independent words");
+        // the parts are told apart: moving a byte from one to the next is another name
+        assert_ne!(name_under(&one, &[b"ab", b"c"]), name_under(&one, &[b"a", b"bc"]));
+        assert_ne!(name_under(&one, &[b"ab"]), name_under(&one, &[b"ab", b""]));
+        // the first eight bytes of sha256(32 x 0x01, 5 as little-endian u64, "image", 1, "a"), computed apart from this code
+        assert_eq!(name_under(&one, &parts), 0xb124_56c9_71d5_b8b0);
     }
 
     #[test]

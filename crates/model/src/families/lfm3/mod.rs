@@ -16,11 +16,11 @@ pub mod config;
 pub mod device;
 pub mod dflash2;
 pub mod engine;
-pub mod head_rows;
 pub mod inventory;
 pub mod memory;
 pub mod model;
 pub mod plan;
+pub mod pool;
 pub mod vision;
 pub mod weights;
 
@@ -51,6 +51,11 @@ impl ModelFamily for Lfm3Family {
     /// The backend snapshots the 6 full-attention KV caches, the 5 sliding-window rings, the 13
     /// short-conv states and (when loaded) the DFlash2 context ring (`backend::Lfm3Backend::with_prefix_cache`).
     fn prefix_cache(&self) -> bool {
+        true
+    }
+
+    /// The entries can share the pages of the slots' windows instead ([`pool`], `backend::Lfm3Backend::with_pool_prefix_cache`).
+    fn prefix_cache_in_pool(&self) -> bool {
         true
     }
 

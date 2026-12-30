@@ -72,6 +72,13 @@ pub fn abort_group_comm() {
     }
 }
 
+/// The communicator's health as every rank asks it after a step and the lockstep watchdog polls it (`TpComm::async_error`), `None`
+/// before a communicator exists.
+pub fn group_comm_health() -> Option<String> {
+    let c = GROUP_COMM.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    c.and_then(|c| c.async_error())
+}
+
 /// The communicator (`NcclTp`), bootstrapped over the rendezvous: rank 0 offers the unique id and the flags byte, every follower checks it
 /// before it acknowledges, nobody joins a communicator another rank refused.
 pub fn make_comm(topo: TpTopology, rv: &mut Rendezvous<'_>) -> Result<Arc<dyn TpComm>, ModelError> {
@@ -208,6 +215,7 @@ pub fn build_leader(
         },
     )?;
     leader.on_group_lost(Box::new(abort_group_comm));
+    leader.on_comm_health(Arc::new(group_comm_health));
     boot::mark("tp_group_ready", None);
     eprintln!("rexl3 event=tp_group_ready family=qwen_flash_next ranks={} boot_s={:.1}", tp_o.ranks, t0.elapsed().as_secs_f64());
     let engine = finish_engine(o, p, |_, _| {
@@ -273,6 +281,7 @@ pub fn follow(ctx: &BuildCtx<'_>) -> Result<(), ModelError> {
     let mut fc = FollowerConfig::new(t).with_rank(tp_o.rank);
     fc.stop = crate::serve::follower_stop_flag();
     fc.abort_hook = Some(Box::new(abort_group_comm));
+    fc.health = Some(Arc::new(group_comm_health));
     let rank = tp_o.rank;
     fc.on_progress = Some(Box::new(move |s| {
         eprintln!(

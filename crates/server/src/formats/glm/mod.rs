@@ -24,6 +24,7 @@ pub const ENTRY: FormatEntry = FormatEntry { id: "glm5_next", names: &["Glm5Next
 fn open(dir: &Path) -> Result<Box<dyn ChatFormat>, String> {
     let src = std::fs::read_to_string(dir.join("chat_template.jinja")).map_err(|e| format!("chat_template.jinja: {e}"))?;
     let mut f = GlmFormat::new(&src).map_err(|e| e.to_string())?;
+    f.template.read_special_tokens(dir)?;
     if let Ok(t) = std::fs::read_to_string(dir.join("processor_config.json")) {
         let cfg: Value = serde_json::from_str(&t).map_err(|e| format!("processor_config.json: {e}"))?;
         f.image = GlmImageGeometry::from_processor_config(&cfg)?;
@@ -137,7 +138,7 @@ impl ChatFormat for GlmFormat {
     }
 
     fn tool_syntax(&self) -> ToolSyntax {
-        ToolSyntax { open: "<tool_call>", close: "</tool_call>", parse: tools::parse_call }
+        ToolSyntax { open: "<tool_call>", close: "</tool_call>", parse: tools::parse_call, bare: None }
     }
 
     /// GLM opens a new turn with a single role token. `generation_config.json`'s eos already ends the reply on `<|user|>` and

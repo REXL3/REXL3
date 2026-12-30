@@ -28,7 +28,7 @@ pub trait ImagePreprocessor: Send + Sync + fmt::Debug {
     fn family(&self) -> &'static str;
 
     /// A stable identity of everything that changes the model input: the family, the reference profile and every numeric parameter. Part of an
-    /// image's cache key (`sched::image_content_hash(pixel_hash, w, h, preprocessing_id)`): bump its version suffix when the semantics change.
+    /// image's name in the server's prompt cache (`vision_cache::image_name`): bump its version suffix when the semantics change.
     fn id(&self) -> String;
 
     /// PNG, JPEG or WebP bytes to 8-bit RGB with the family's alpha handling and orientation rules; every other format is refused.
@@ -40,13 +40,6 @@ pub trait ImagePreprocessor: Send + Sync + fmt::Debug {
 
     /// Resize, normalise and patchify. `plan(img.width, img.height)` describes the result without running this.
     fn preprocess(&self, img: &Rgb) -> Result<Preprocessed, VisionError>;
-
-    /// Whether the prompt cache names this family's images by the SHA-256 of the bytes they arrived as, instead of by the 64-bit
-    /// `Preprocessed::pixel_hash` of what the tower sees. FNV-1a is not a cryptographic hash: two pictures that share one can be made on
-    /// purpose. A family that already serves keeps the names its users' caches were built with.
-    fn named_by_bytes(&self) -> bool {
-        false
-    }
 }
 
 impl ImagePreprocessor for Preprocessing {

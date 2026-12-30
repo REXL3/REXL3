@@ -2,7 +2,7 @@
 
 use super::super::vision_serve::{image_parts, slice_end, slice_images, span_ids, span_tokens, ImageFeatures, ImageRows};
 use super::*;
-use crate::lockstep::{run_follower, FollowerConfig, FollowerExit, TpLeader, TpTimeouts};
+use crate::lockstep::{run_follower, FollowerConfig, FollowerExit, HealthProbe, TpLeader, TpTimeouts};
 use gb_engine::StepBudgetSource;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -464,7 +464,8 @@ fn image_rows_the_device_does_not_give_end_the_group() {
     assert!(!matches!(h.join().unwrap(), Ok(FollowerExit::Shutdown(_))));
 }
 
-/// A call whose exchange failed answers nothing, on the rank that finds out: the backend's rows look like any others.
+/// A call whose exchange failed answers nothing, on the rank that finds out: the backend's rows look like any others. The watchdogs poll
+/// an hour from now, so the question behind the call finds it.
 #[test]
 fn a_failed_exchange_ends_the_group_before_the_calls_result_is_used() {
     use crate::families::nemotron_h_omni::tp::TpComm;
@@ -472,15 +473,20 @@ fn a_failed_exchange_ends_the_group_before_the_calls_result_is_used() {
     for at in [0, 1] {
         let comms = LoopbackGroup::pair_with_timeout(Duration::from_secs(5));
         let (fabric, other) = (Arc::new(comms.0), comms.1);
-        let watch = |rank: usize| {
+        let watch = |rank: usize| -> HealthProbe {
             let c = fabric.clone();
-            move || if rank == at { c.async_error() } else { None }
+            Arc::new(move || if rank == at { c.async_error() } else { None })
         };
+        let t = || TpTimeouts { health_poll: Duration::from_secs(3600), ..timeouts() };
         let (l0, l1) = (Log::default(), Log::default());
         let (a, b) = Link::pair(Duration::from_secs(5)).unwrap();
-        let follower = Rank::new(Mock::new(&l1)).watched(watch(1));
-        let h = std::thread::spawn(move || run_follower(follower, b, FollowerConfig::new(timeouts())));
-        let mut g = Group::new(TpLeader::lead_group(Rank::new(Mock::new(&l0)).watched(watch(0)), vec![a], timeouts()));
+        let mut cfg = FollowerConfig::new(t());
+        cfg.health = Some(watch(1));
+        let follower = Rank::new(Mock::new(&l1));
+        let h = std::thread::spawn(move || run_follower(follower, b, cfg));
+        let leader = TpLeader::lead_group(Rank::new(Mock::new(&l0)), vec![a], t());
+        leader.on_comm_health(watch(0));
+        let mut g = Group::new(leader);
         let one = [row(0, 0, &[3])];
         assert!(g.step(&one, 2)[0][0].values.iter().all(|v| v.is_finite()));
         assert!(g.take_error().is_none(), "a healthy transport is no error");
@@ -490,11 +496,11 @@ fn a_failed_exchange_ends_the_group_before_the_calls_result_is_used() {
             // the very call: its rows never reach the engine
             assert!(g.step(&one, 2)[0][0].values.iter().all(|v| v.is_nan()));
             let e = g.take_error().unwrap();
-            assert!(e.fatal && e.message.contains("an exchange between the ranks failed: NCCL reports"), "{e:?}");
+            assert!(e.fatal && e.message.contains("an exchange between the nodes failed: NCCL reports"), "{e:?}");
         } else {
             // the follower refuses the call and says so; rank 0 learns it with the acknowledgement
             let why = until_lost(&mut g);
-            assert!(why.contains("an exchange between the ranks failed"), "{why}");
+            assert!(why.contains("an exchange between the nodes failed"), "{why}");
         }
         drop(g);
         let _ = h.join().unwrap();

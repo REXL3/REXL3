@@ -533,7 +533,10 @@ original bundle and profile first, and `reset-state` only after you have proved 
 remains.
 
 **Updating and rolling back.** From v0.1.6 on, `rexl3-update.sh` installs a release or the latest `main`, switches
-between installed versions and goes back; "Stay up to date" in the [README](../README.md) shows the commands. By hand,
+between installed versions and goes back; "Stay up to date" in the [README](../README.md) shows the commands. A
+profile that is going to leave stays in releases for at least one release and 30 days after its notice. Meanwhile the
+updater names it, its date and what to use instead, and it asks before a switch would lose one that ran on your
+machine. The last release that holds it stays installable. By hand,
 treat a new version as a new installation: stop the old bundle, extract
 the new archive into a **new** directory after verifying it (section 4.3), repeat 4.5 to 4.9, and keep
 the old bundle and its approval file so you can roll back by launching the old exact artifact the same

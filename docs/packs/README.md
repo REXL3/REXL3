@@ -36,6 +36,7 @@ New models in the build of `main` that [`updates/main.json`](../../updates/main.
 | NemoChonk-Flash-422B-A24B-Preview (two nodes) | [nemochonk-flash-422b-a24b.md](nemochonk-flash-422b-a24b.md) |
 | LFM3-1.7B | [lfm3-1.7b.md](lfm3-1.7b.md) |
 | LFM3-VL-2B | [lfm3-vl-2b.md](lfm3-vl-2b.md) |
+| MiniCPM5-15B-A2.5B | [minicpm5-15b-a2.5b.md](minicpm5-15b-a2.5b.md) |
 
 ## Rules for a sheet
 

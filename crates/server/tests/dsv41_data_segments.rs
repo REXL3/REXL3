@@ -72,18 +72,6 @@ fn server_cases() -> Vec<Case> {
     out
 }
 
-/// The tool schemas of the system prompt: the server writes them as compact JSON where the reference's `to_json` writes `", "` and
-/// `": "` separators. That difference predates this test and is outside what it checks, so a case with tools is compared around
-/// the schema lines.
-fn without_schemas(text: &str) -> String {
-    const HEAD: &str = "### Available Tool Schemas\n\n";
-    const TAIL: &str = "\n\nYou MUST strictly follow";
-    match (text.find(HEAD), text.find(TAIL)) {
-        (Some(h), Some(t)) => format!("{}{}", &text[..h + HEAD.len()], &text[t..]),
-        _ => text.to_string(),
-    }
-}
-
 #[test]
 fn the_prompt_and_its_control_tokens_match_the_reference() {
     let cases = server_cases();
@@ -91,13 +79,8 @@ fn the_prompt_and_its_control_tokens_match_the_reference() {
     for (name, want, _, messages, kw) in cases {
         let (got, _) = deepseek_v41::control_text(&messages, &kw).unwrap_or_else(|e| panic!("{name}: {e}"));
         let spelled = |c: &ControlText| c.controls().map(str::to_string).collect::<Vec<_>>();
-        if kw.contains_key("tools") {
-            assert_eq!(without_schemas(got.text()), without_schemas(want.text()), "{name}: text");
-            assert_eq!(spelled(&got), spelled(&want), "{name}: control tokens");
-        } else {
-            assert_eq!(got.text(), want.text(), "{name}: text");
-            assert_eq!(got.control_ranges(), want.control_ranges(), "{name}: control tokens {:?}", spelled(&got));
-        }
+        assert_eq!(got.text(), want.text(), "{name}: text");
+        assert_eq!(got.control_ranges(), want.control_ranges(), "{name}: control tokens {:?}", spelled(&got));
     }
 }
 
@@ -148,9 +131,6 @@ fn the_ids_equal_the_reference_tokenize_prompt() {
     let fmt = DeepseekV41Format;
     for (name, want_text, want, messages, kw) in server_cases() {
         assert_eq!(chat_data::encode(&tok, &want_text, MAX).unwrap(), want, "{name}: encoder");
-        if kw.contains_key("tools") {
-            continue; // the schema lines differ (`without_schemas`)
-        }
         let (got, _) = fmt.encode_chat(&tok, &messages, &kw, MAX).expect("the format encodes in segments").unwrap();
         assert_eq!(got, want, "{name}");
     }

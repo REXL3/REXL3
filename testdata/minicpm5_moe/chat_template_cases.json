@@ -1,0 +1,723 @@
+{
+ "about": "MiniCPM5 chat template (openbmb/MiniCPM5-15B-A2.5B chat_template.jinja, Apache-2.0) and reference renders from Python Jinja2 under the HF chat-template environment, bos_token <s>, add_generation_prompt true.",
+ "jinja2": "3.1.6",
+ "template_sha256": "f921403fdf57b3c8ee5bfef4c8ede0260a80c89e1e4f51b2bf13f5fbdf707a55",
+ "template": "{{- bos_token }}{%- if tools %}\n    {%- set tool_definitions %}\n        {{- \"# Tools\\n\\nYou are provided with function signatures within <tools></tools> XML tags:\\n<tools>\" }}\n        {%- for tool in tools %}\n            {{- \"\\n\" }}\n            {{- tool | tojson(ensure_ascii=False) }}\n        {%- endfor %}\n        {{- '\\n</tools>\\n\\nTool usage guidelines:\\n- You may call zero or more functions. If no function calls are needed, just answer normally and do not include any <function ... </function>.\\n- When calling a function, return an XML object within <function ... </function> using:\\n<function name=\"function-name\"><param name=\"param-name\">param-value</param></function>\\n- param-value may be multi-line. If it contains <, & or newline characters, wrap it in a CDATA block: <param name=\"param-name\"><![CDATA[...multi-line value...]]></param>' }}\n    {%- endset %}\n    \n    {{- '<|im_start|>system\\n' }}\n    {%- if messages[0].role == 'system' %}\n        {%- if '<tool_def_sep>' in messages[0].content %}\n            {{- messages[0].content.replace('<tool_def_sep>', tool_definitions) }}\n        {%- else %}\n            {{- messages[0].content + '\\n\\n' + tool_definitions }}\n        {%- endif %}\n    {%- else %}\n        {{- tool_definitions.lstrip() }}\n    {%- endif %}\n    {{- '<|im_end|>\\n' }}\n{%- else %}\n    {%- if messages[0].role == 'system' %}\n        {{- '<|im_start|>system\\n' + messages[0].content + '<|im_end|>\\n' }}\n    {%- endif %}\n{%- endif %}\n{%- set ns = namespace(multi_step_tool=true, last_query_index=messages|length - 1) %}\n{%- for message in messages[::-1] %}\n    {%- set index = (messages|length - 1) - loop.index0 %}\n    {%- if ns.multi_step_tool and message.role == \"user\" and message.content is string and not(message.content.startswith('<tool_response>') and message.content.endswith('</tool_response>')) %}\n        {%- set ns.multi_step_tool = false %}\n        {%- set ns.last_query_index = index %}\n    {%- endif %}\n{%- endfor %}\n{%- for message in messages %}\n    {%- if message.content is string %}\n        {%- set content = message.content %}\n    {%- else %}\n        {%- set content = '' %}\n    {%- endif %}\n    {%- if (message.role == \"user\") or (message.role == \"system\" and not loop.first) %}\n        {{- '<|im_start|>' + message.role + '\\n' + content + '<|im_end|>' + '\\n' }}\n    {%- elif message.role == \"assistant\" %}\n        {%- set reasoning_content = '' %}\n        {%- if message.reasoning_content is string %}\n            {%- set reasoning_content = message.reasoning_content %}\n        {%- else %}\n            {%- if '</think>' in content %}\n                {%- set reasoning_content = content.split('</think>')[0].rstrip('\\n').split('<think>')[-1].lstrip('\\n') %}\n                {%- set content = content.split('</think>')[-1].lstrip('\\n') %}\n            {%- endif %}\n        {%- endif %}\n        \n        {%- if reasoning_content %}\n            {{- '<|im_start|>' + message.role + '\\n<think>\\n' + reasoning_content.strip('\\n') + '\\n</think>\\n\\n' + content.lstrip('\\n') }}\n        {%- elif '<think>' not in content and '</think>' not in content %}\n            {{- '<|im_start|>' + message.role + '\\n<think>\\n\\n</think>\\n\\n' + content.lstrip('\\n') }}\n        {%- else %}\n            {{- '<|im_start|>' + message.role + '\\n' + content }}\n        {%- endif %}\n        \n        {%- if message.tool_calls %}\n            {%- for tool_call in message.tool_calls %}\n                {%- if (loop.first and content) or (not loop.first) %}\n                    {{- '\\n' }}\n                {%- endif %}\n                {%- if tool_call.function %}\n                    {%- set tool_call = tool_call.function %}\n                {%- endif %}\n                {{- '<function name=\"' ~ tool_call.name ~ '\">' }}\n                {%- if tool_call.arguments is mapping %}\n                    {%- set args_dict = tool_call.arguments %}\n                    {%- for param_name, param_value in args_dict.items() %}\n                        {%- if param_value is string %}\n                            {%- set val_str = param_value %}\n                        {%- else %}\n                            {%- set val_str = param_value | tojson(ensure_ascii=False) %}\n                        {%- endif %}\n                        {{- '<param name=\"' ~ param_name ~ '\">' }}\n                        {%- if '<' in val_str or '&' in val_str or '\\n' in val_str %}\n                            {{- '<![CDATA[' + val_str + ']]>' }}\n                        {%- else %}\n                            {{- val_str }}\n                        {%- endif %}\n                        {{- '</param>' }}\n                    {%- endfor %}\n                {%- elif tool_call.arguments is string and tool_call.arguments | trim %}\n                    {{- raise_exception(\"tool_call.arguments must be a dict/mapping, got a string \u2014 please json.loads() it before calling apply_chat_template.\") }}\n                {%- endif %}\n                {{- '</function>' }}\n            {%- endfor %}\n        {%- endif %}\n        {{- '<|im_end|>\\n' }}\n    {%- elif message.role == \"tool\" %}\n        {%- if loop.first or (messages[loop.index0 - 1].role != \"tool\") %}\n            {{- '<|im_start|>user' }}\n        {%- endif %}\n        {{- '\\n<tool_response>\\n' }}\n        {%- if message.content is string %}\n            {{- content }}\n        {%- else %}\n            {{- message.content | tojson(ensure_ascii=False) }}\n        {%- endif %}\n        {{- '\\n</tool_response>' }}\n        {%- if loop.last or (messages[loop.index0 + 1].role != \"tool\") %}\n            {{- '<|im_end|>\\n' }}\n        {%- endif %}\n    {%- endif %}\n{%- endfor %}\n{%- if add_generation_prompt %}\n    {{- '<|im_start|>assistant\\n' }}\n    {%- if enable_thinking is defined and enable_thinking is false %}\n        {{- '<think>\\n\\n</think>\\n\\n' }}\n    {%- else %}\n        {{- '<think>\\n' }}\n    {%- endif %}\n{%- endif %}\n",
+ "cases": [
+  {
+   "name": "system_user",
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are a helpful assistant."
+    },
+    {
+     "role": "user",
+     "content": "Hello!"
+    }
+   ],
+   "kwargs": {},
+   "rendered": "<s><|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nHello!<|im_end|>\n<|im_start|>assistant\n<think>\n"
+  },
+  {
+   "name": "user_only",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    }
+   ],
+   "kwargs": {},
+   "rendered": "<s><|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>\n"
+  },
+  {
+   "name": "thinking_on_explicit",
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be brief."
+    },
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "kwargs": {
+    "enable_thinking": true
+   },
+   "rendered": "<s><|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n"
+  },
+  {
+   "name": "thinking_off",
+   "messages": [
+    {
+     "role": "system",
+     "content": "Be brief."
+    },
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "kwargs": {
+    "enable_thinking": false
+   },
+   "rendered": "<s><|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+  },
+  {
+   "name": "multi_turn_past_reasoning",
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are a helpful assistant."
+    },
+    {
+     "role": "user",
+     "content": "What is 2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "2 + 2 = 4.",
+     "reasoning_content": "\nSimple arithmetic: 2+2 is 4.\n"
+    },
+    {
+     "role": "user",
+     "content": "And times 3?"
+    },
+    {
+     "role": "assistant",
+     "content": "That is 12.",
+     "reasoning_content": "4 times 3 is 12."
+    },
+    {
+     "role": "user",
+     "content": "Thanks."
+    }
+   ],
+   "kwargs": {},
+   "rendered": "<s><|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>\nSimple arithmetic: 2+2 is 4.\n</think>\n\n2 + 2 = 4.<|im_end|>\n<|im_start|>user\nAnd times 3?<|im_end|>\n<|im_start|>assistant\n<think>\n4 times 3 is 12.\n</think>\n\nThat is 12.<|im_end|>\n<|im_start|>user\nThanks.<|im_end|>\n<|im_start|>assistant\n<think>\n"
+  },
+  {
+   "name": "past_reasoning_inline_think",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Pick a colour."
+    },
+    {
+     "role": "assistant",
+     "content": "<think>\nBlue is calm.\n</think>\n\nBlue."
+    },
+    {
+     "role": "user",
+     "content": "Why?"
+    }
+   ],
+   "kwargs": {},
+   "rendered": "<s><|im_start|>user\nPick a colour.<|im_end|>\n<|im_start|>assistant\n<think>\nBlue is calm.\n</think>\n\nBlue.<|im_end|>\n<|im_start|>user\nWhy?<|im_end|>\n<|im_start|>assistant\n<think>\n"
+  },
+  {
+   "name": "past_assistant_without_reasoning",
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are a helpful assistant."
+    },
+    {
+     "role": "user",
+     "content": "Hello"
+    },
+    {
+     "role": "assistant",
+     "content": "Hi! How can I help?"
+    },
+    {
+     "role": "user",
+     "content": "Tell me a joke."
+    }
+   ],
+   "kwargs": {},
+   "rendered": "<s><|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nHi! How can I help?<|im_end|>\n<|im_start|>user\nTell me a joke.<|im_end|>\n<|im_start|>assistant\n<think>\n"
+  },
+  {
+   "name": "past_assistant_without_reasoning_thinking_off",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    },
+    {
+     "role": "assistant",
+     "content": "Hi!"
+    },
+    {
+     "role": "user",
+     "content": "Bye"
+    }
+   ],
+   "kwargs": {
+    "enable_thinking": false
+   },
+   "rendered": "<s><|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nHi!<|im_end|>\n<|im_start|>user\nBye<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+  },
+  {
+   "name": "tools_call_two_tool_responses",
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are a weather bot."
+    },
+    {
+     "role": "user",
+     "content": "Weather in Paris and Tokyo for 2 days?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "reasoning_content": "Two cities: call the tool twice.",
+     "tool_calls": [
+      {
+       "id": "call_0",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Paris",
+         "days": 2
+        }
+       }
+      },
+      {
+       "id": "call_1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Tokyo",
+         "days": 2
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_0",
+     "content": "Paris: 18\u00b0C, sunny"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_1",
+     "content": "Tokyo: 22\u00b0C, rain"
+    }
+   ],
+   "kwargs": {
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city. Gives \u00b0C.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "days": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "run_code",
+       "description": "Run a snippet.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "code": {
+          "type": "string"
+         },
+         "timeout": {
+          "type": "number"
+         },
+         "strict": {
+          "type": "boolean"
+         },
+         "env": {
+          "type": "object"
+         },
+         "args": {
+          "type": "array"
+         }
+        }
+       }
+      }
+     }
+    ]
+   },
+   "rendered": "<s><|im_start|>system\nYou are a weather bot.\n\n# Tools\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather for a city. Gives \u00b0C.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"run_code\", \"description\": \"Run a snippet.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"code\": {\"type\": \"string\"}, \"timeout\": {\"type\": \"number\"}, \"strict\": {\"type\": \"boolean\"}, \"env\": {\"type\": \"object\"}, \"args\": {\"type\": \"array\"}}}}}\n</tools>\n\nTool usage guidelines:\n- You may call zero or more functions. If no function calls are needed, just answer normally and do not include any <function ... </function>.\n- When calling a function, return an XML object within <function ... </function> using:\n<function name=\"function-name\"><param name=\"param-name\">param-value</param></function>\n- param-value may be multi-line. If it contains <, & or newline characters, wrap it in a CDATA block: <param name=\"param-name\"><![CDATA[...multi-line value...]]></param><|im_end|>\n<|im_start|>user\nWeather in Paris and Tokyo for 2 days?<|im_end|>\n<|im_start|>assistant\n<think>\nTwo cities: call the tool twice.\n</think>\n\n<function name=\"get_weather\"><param name=\"city\">Paris</param><param name=\"days\">2</param></function>\n<function name=\"get_weather\"><param name=\"city\">Tokyo</param><param name=\"days\">2</param></function><|im_end|>\n<|im_start|>user\n<tool_response>\nParis: 18\u00b0C, sunny\n</tool_response>\n<tool_response>\nTokyo: 22\u00b0C, rain\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+  },
+  {
+   "name": "tools_after_tool_results_answered",
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are a weather bot."
+    },
+    {
+     "role": "user",
+     "content": "Weather in Paris?"
+    },
+    {
+     "role": "assistant",
+     "content": "Let me check.",
+     "tool_calls": [
+      {
+       "id": "call_0",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Paris"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_0",
+     "content": "Paris: 18\u00b0C"
+    },
+    {
+     "role": "assistant",
+     "content": "It is 18\u00b0C in Paris.",
+     "reasoning_content": "The tool says 18."
+    },
+    {
+     "role": "user",
+     "content": "And Rome?"
+    }
+   ],
+   "kwargs": {
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city. Gives \u00b0C.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "days": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "run_code",
+       "description": "Run a snippet.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "code": {
+          "type": "string"
+         },
+         "timeout": {
+          "type": "number"
+         },
+         "strict": {
+          "type": "boolean"
+         },
+         "env": {
+          "type": "object"
+         },
+         "args": {
+          "type": "array"
+         }
+        }
+       }
+      }
+     }
+    ]
+   },
+   "rendered": "<s><|im_start|>system\nYou are a weather bot.\n\n# Tools\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather for a city. Gives \u00b0C.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"run_code\", \"description\": \"Run a snippet.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"code\": {\"type\": \"string\"}, \"timeout\": {\"type\": \"number\"}, \"strict\": {\"type\": \"boolean\"}, \"env\": {\"type\": \"object\"}, \"args\": {\"type\": \"array\"}}}}}\n</tools>\n\nTool usage guidelines:\n- You may call zero or more functions. If no function calls are needed, just answer normally and do not include any <function ... </function>.\n- When calling a function, return an XML object within <function ... </function> using:\n<function name=\"function-name\"><param name=\"param-name\">param-value</param></function>\n- param-value may be multi-line. If it contains <, & or newline characters, wrap it in a CDATA block: <param name=\"param-name\"><![CDATA[...multi-line value...]]></param><|im_end|>\n<|im_start|>user\nWeather in Paris?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nLet me check.\n<function name=\"get_weather\"><param name=\"city\">Paris</param></function><|im_end|>\n<|im_start|>user\n<tool_response>\nParis: 18\u00b0C\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\nThe tool says 18.\n</think>\n\nIt is 18\u00b0C in Paris.<|im_end|>\n<|im_start|>user\nAnd Rome?<|im_end|>\n<|im_start|>assistant\n<think>\n"
+  },
+  {
+   "name": "tools_no_system",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Weather in Oslo?"
+    }
+   ],
+   "kwargs": {
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city. Gives \u00b0C.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "days": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "rendered": "<s><|im_start|>system\n# Tools\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather for a city. Gives \u00b0C.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}\n</tools>\n\nTool usage guidelines:\n- You may call zero or more functions. If no function calls are needed, just answer normally and do not include any <function ... </function>.\n- When calling a function, return an XML object within <function ... </function> using:\n<function name=\"function-name\"><param name=\"param-name\">param-value</param></function>\n- param-value may be multi-line. If it contains <, & or newline characters, wrap it in a CDATA block: <param name=\"param-name\"><![CDATA[...multi-line value...]]></param><|im_end|>\n<|im_start|>user\nWeather in Oslo?<|im_end|>\n<|im_start|>assistant\n<think>\n"
+  },
+  {
+   "name": "tools_tool_def_sep",
+   "messages": [
+    {
+     "role": "system",
+     "content": "Rules first.\n<tool_def_sep>\nRules after."
+    },
+    {
+     "role": "user",
+     "content": "Run it."
+    }
+   ],
+   "kwargs": {
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "run_code",
+       "description": "Run a snippet.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "code": {
+          "type": "string"
+         },
+         "timeout": {
+          "type": "number"
+         },
+         "strict": {
+          "type": "boolean"
+         },
+         "env": {
+          "type": "object"
+         },
+         "args": {
+          "type": "array"
+         }
+        }
+       }
+      }
+     }
+    ]
+   },
+   "rendered": "<s><|im_start|>system\nRules first.\n# Tools\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"run_code\", \"description\": \"Run a snippet.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"code\": {\"type\": \"string\"}, \"timeout\": {\"type\": \"number\"}, \"strict\": {\"type\": \"boolean\"}, \"env\": {\"type\": \"object\"}, \"args\": {\"type\": \"array\"}}}}}\n</tools>\n\nTool usage guidelines:\n- You may call zero or more functions. If no function calls are needed, just answer normally and do not include any <function ... </function>.\n- When calling a function, return an XML object within <function ... </function> using:\n<function name=\"function-name\"><param name=\"param-name\">param-value</param></function>\n- param-value may be multi-line. If it contains <, & or newline characters, wrap it in a CDATA block: <param name=\"param-name\"><![CDATA[...multi-line value...]]></param>\nRules after.<|im_end|>\n<|im_start|>user\nRun it.<|im_end|>\n<|im_start|>assistant\n<think>\n"
+  },
+  {
+   "name": "tools_thinking_off",
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are a bot."
+    },
+    {
+     "role": "user",
+     "content": "Oslo?"
+    }
+   ],
+   "kwargs": {
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city. Gives \u00b0C.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "days": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     }
+    ],
+    "enable_thinking": false
+   },
+   "rendered": "<s><|im_start|>system\nYou are a bot.\n\n# Tools\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather for a city. Gives \u00b0C.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}\n</tools>\n\nTool usage guidelines:\n- You may call zero or more functions. If no function calls are needed, just answer normally and do not include any <function ... </function>.\n- When calling a function, return an XML object within <function ... </function> using:\n<function name=\"function-name\"><param name=\"param-name\">param-value</param></function>\n- param-value may be multi-line. If it contains <, & or newline characters, wrap it in a CDATA block: <param name=\"param-name\"><![CDATA[...multi-line value...]]></param><|im_end|>\n<|im_start|>user\nOslo?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+  },
+  {
+   "name": "cdata_and_typed_values",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Run this."
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "call_0",
+       "type": "function",
+       "function": {
+        "name": "run_code",
+        "arguments": {
+         "code": "if a < b && c:\n    print(\"x\")",
+         "timeout": 2.5,
+         "strict": true,
+         "env": {
+          "PATH": "/bin",
+          "N": 1
+         },
+         "args": [
+          "-v",
+          "<in>"
+         ],
+         "note": "plain text",
+         "amp": "R&D"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_0",
+     "content": {
+      "stdout": "x",
+      "code": 0
+     }
+    }
+   ],
+   "kwargs": {
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city. Gives \u00b0C.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "days": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "run_code",
+       "description": "Run a snippet.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "code": {
+          "type": "string"
+         },
+         "timeout": {
+          "type": "number"
+         },
+         "strict": {
+          "type": "boolean"
+         },
+         "env": {
+          "type": "object"
+         },
+         "args": {
+          "type": "array"
+         }
+        }
+       }
+      }
+     }
+    ]
+   },
+   "rendered": "<s><|im_start|>system\n# Tools\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather for a city. Gives \u00b0C.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"run_code\", \"description\": \"Run a snippet.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"code\": {\"type\": \"string\"}, \"timeout\": {\"type\": \"number\"}, \"strict\": {\"type\": \"boolean\"}, \"env\": {\"type\": \"object\"}, \"args\": {\"type\": \"array\"}}}}}\n</tools>\n\nTool usage guidelines:\n- You may call zero or more functions. If no function calls are needed, just answer normally and do not include any <function ... </function>.\n- When calling a function, return an XML object within <function ... </function> using:\n<function name=\"function-name\"><param name=\"param-name\">param-value</param></function>\n- param-value may be multi-line. If it contains <, & or newline characters, wrap it in a CDATA block: <param name=\"param-name\"><![CDATA[...multi-line value...]]></param><|im_end|>\n<|im_start|>user\nRun this.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<function name=\"run_code\"><param name=\"code\"><![CDATA[if a < b && c:\n    print(\"x\")]]></param><param name=\"timeout\">2.5</param><param name=\"strict\">true</param><param name=\"env\">{\"PATH\": \"/bin\", \"N\": 1}</param><param name=\"args\"><![CDATA[[\"-v\", \"<in>\"]]]></param><param name=\"note\">plain text</param><param name=\"amp\"><![CDATA[R&D]]></param></function><|im_end|>\n<|im_start|>user\n<tool_response>\n{\"stdout\": \"x\", \"code\": 0}\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+  },
+  {
+   "name": "tool_call_without_function_wrapper",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Weather?"
+    },
+    {
+     "role": "assistant",
+     "content": "Checking.",
+     "tool_calls": [
+      {
+       "name": "get_weather",
+       "arguments": {
+        "city": "Lima"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_0",
+     "content": "Lima: 20C"
+    }
+   ],
+   "kwargs": {
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city. Gives \u00b0C.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "days": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "rendered": "<s><|im_start|>system\n# Tools\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather for a city. Gives \u00b0C.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}\n</tools>\n\nTool usage guidelines:\n- You may call zero or more functions. If no function calls are needed, just answer normally and do not include any <function ... </function>.\n- When calling a function, return an XML object within <function ... </function> using:\n<function name=\"function-name\"><param name=\"param-name\">param-value</param></function>\n- param-value may be multi-line. If it contains <, & or newline characters, wrap it in a CDATA block: <param name=\"param-name\"><![CDATA[...multi-line value...]]></param><|im_end|>\n<|im_start|>user\nWeather?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nChecking.\n<function name=\"get_weather\"><param name=\"city\">Lima</param></function><|im_end|>\n<|im_start|>user\n<tool_response>\nLima: 20C\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+  },
+  {
+   "name": "mid_conversation_system",
+   "messages": [
+    {
+     "role": "system",
+     "content": "First system."
+    },
+    {
+     "role": "user",
+     "content": "parts are joined\nby newlines"
+    },
+    {
+     "role": "assistant",
+     "content": "Ok."
+    },
+    {
+     "role": "system",
+     "content": "Second system."
+    },
+    {
+     "role": "user",
+     "content": "Go on."
+    }
+   ],
+   "kwargs": {},
+   "rendered": "<s><|im_start|>system\nFirst system.<|im_end|>\n<|im_start|>user\nparts are joined\nby newlines<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nOk.<|im_end|>\n<|im_start|>system\nSecond system.<|im_end|>\n<|im_start|>user\nGo on.<|im_end|>\n<|im_start|>assistant\n<think>\n"
+  },
+  {
+   "name": "tool_content_list",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Weather?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "call_0",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Kyiv"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_0",
+     "content": [
+      {
+       "type": "text",
+       "text": "Kyiv: 5C"
+      }
+     ]
+    }
+   ],
+   "kwargs": {
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Weather for a city. Gives \u00b0C.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "days": {
+          "type": "integer"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "rendered": "<s><|im_start|>system\n# Tools\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather for a city. Gives \u00b0C.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}\n</tools>\n\nTool usage guidelines:\n- You may call zero or more functions. If no function calls are needed, just answer normally and do not include any <function ... </function>.\n- When calling a function, return an XML object within <function ... </function> using:\n<function name=\"function-name\"><param name=\"param-name\">param-value</param></function>\n- param-value may be multi-line. If it contains <, & or newline characters, wrap it in a CDATA block: <param name=\"param-name\"><![CDATA[...multi-line value...]]></param><|im_end|>\n<|im_start|>user\nWeather?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<function name=\"get_weather\"><param name=\"city\">Kyiv</param></function><|im_end|>\n<|im_start|>user\n<tool_response>\n[{\"type\": \"text\", \"text\": \"Kyiv: 5C\"}]\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n"
+  }
+ ]
+}

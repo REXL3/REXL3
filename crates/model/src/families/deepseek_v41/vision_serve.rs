@@ -55,8 +55,8 @@ pub struct Dsv41ImageFeatures {
     pub tokens: usize,
     /// The merged grid (rows, columns); `tokens == merged.0 * merged.1`.
     pub merged: (usize, usize),
-    /// The image's cache-key material (`sched::image_content_hash` of the pixel hash, the canvas and the
-    /// preprocessing's id): what the engine's `ImageSpan::key` carries.
+    /// What the rows were made from ([`image_key`]), for tests and tools. The prefix cache keys a prefix that contains
+    /// these rows by `ImageSpan::key`, the server's name for the image.
     pub key: u64,
     /// The share of the feature budget this image holds until it is dropped.
     pub permit: Option<FeaturePermit>,
@@ -77,8 +77,8 @@ pub fn preprocessing_key(id: &str) -> u64 {
     h
 }
 
-/// The cache-key material of an image: its canvas (`pixel_hash`), the canvas size, and the preprocessing that made
-/// it — the same ingredients the server keys the prefix cache with.
+/// One value for an image's canvas (`Preprocessed::pixel_hash`: the server's name for the image, or the hash of the
+/// canvas pixels where no server named it), the canvas size, and the preprocessing that made it.
 pub fn image_key(pixel_hash: u64, canvas: (usize, usize), preprocessing_key: u64) -> u64 {
     gb_sched::image_content_hash(pixel_hash, canvas.0 as u32, canvas.1 as u32, preprocessing_key)
 }

@@ -16,7 +16,9 @@ pub const ENTRY: FormatEntry = FormatEntry { id: "mimo", names: &["MiMoV2ForCaus
 
 fn open(dir: &Path) -> Result<Box<dyn ChatFormat>, String> {
     let src = std::fs::read_to_string(dir.join("chat_template.jinja")).map_err(|e| format!("chat_template.jinja: {e}"))?;
-    Ok(Box::new(MiMoFormat::new(&src).map_err(|e| e.to_string())?))
+    let mut f = MiMoFormat::new(&src).map_err(|e| e.to_string())?;
+    f.template.read_special_tokens(dir)?;
+    Ok(Box::new(f))
 }
 
 pub struct MiMoFormat {

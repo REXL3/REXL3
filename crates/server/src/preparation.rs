@@ -71,7 +71,7 @@ impl Drop for CancelOnDrop {
     }
 }
 pub fn timeout_error() -> ApiError {
-    ApiError::status(504, "request_timeout", "request preparation deadline exceeded")
+    ApiError::status(504, "request_timeout", "request preparation deadline exceeded").with_code("request_timeout")
 }
 fn overload() -> ApiError {
     ApiError::status(503, "server_overloaded", "image preparation capacity exhausted").retry_after(5)

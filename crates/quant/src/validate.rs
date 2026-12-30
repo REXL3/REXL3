@@ -15,8 +15,8 @@
 //! 3. the receipt `rexl3-local-validation.json` in the pack folder (schema [`RECEIPT_SCHEMA`], `docs/LOCAL_VALIDATION.md`): the
 //!    target's and the draft's fingerprints (`BIN --print-fingerprints`), the family and its capability hash
 //!    (`BIN --capabilities --model PACK`), the smoke's result, the engine (`BIN --version`) and the quality record;
-//! 4. the local plan `local-plan.json` in `--out` (schema [`PLAN_SCHEMA`], `tools/local_profile.py`): the window and the slots of
-//!    the smoke boot's own memory plan on this device (its `kv_plan` line and `/v1/models` `max_model_len`), one node.
+//! 4. the local plan `local-plan.json` in `--out` (schema [`PLAN_SCHEMA`], `tools/local_profile.py`): the window
+//!    (`/v1/models` `max_model_len`) and the slots ([`plan_slots`]) the smoke boot served on this device, one node.
 //!
 //! The receipt is written only when the smoke passed and the quality was measured or its absence stated; a failed smoke writes
 //! the receipt with `smoke.passed: false`, which the engine refuses, so the failure is on record beside the pack. Before the
@@ -287,8 +287,9 @@ impl Drop for Server {
     }
 }
 
-/// The slots of the boot's memory plan: the `slots` boot fact (a label of `/metrics` `rexl3_engine_info`, set by every family that
-/// sizes its slots at boot), else the generic planner's `kv_plan` line.
+/// The slots this boot serves: the `slots` boot fact (a label of `/metrics` `rexl3_engine_info`), else the generic planner's `kv_plan`
+/// line, else the count a `slots_shrunk` line granted, else the `rexl3_slots_total` gauge: the count the server was started with, which a
+/// family that said none of these did not change.
 pub fn plan_slots(metrics: &str, log: &str) -> Option<usize> {
     let fact = metrics.lines().find_map(|l| {
         let labels = l.strip_prefix("rexl3_engine_info{")?.split("} ").next()?;
@@ -297,15 +298,22 @@ pub fn plan_slots(metrics: &str, log: &str) -> Option<usize> {
             .find_map(|kv| kv.trim_start_matches(',').strip_prefix("slots=\""))
             .and_then(|v| v.trim_end_matches('"').parse().ok())
     });
-    fact.or_else(|| kv_plan_slots(log))
+    let gauge = || metrics.lines().find_map(|l| l.strip_prefix("rexl3_slots_total ")?.trim().parse().ok());
+    fact.or_else(|| kv_plan_slots(log)).or_else(|| log_count(log, "slots_shrunk", "granted=")).or_else(gauge)
 }
 
 /// The slots of the boot's memory plan, from its `kv_plan` line.
 pub fn kv_plan_slots(log: &str) -> Option<usize> {
+    log_count(log, "kv_plan", "slots=")
+}
+
+/// The number after `field` in the last `event=<event>` line of a server's log.
+fn log_count(log: &str, event: &str, field: &str) -> Option<usize> {
+    let event = format!("event={event}");
     log.lines()
-        .rfind(|l| l.contains("event=kv_plan"))?
+        .rfind(|l| l.split_whitespace().any(|w| w == event))?
         .split_whitespace()
-        .find_map(|w| w.strip_prefix("slots="))
+        .find_map(|w| w.strip_prefix(field))
         .and_then(|v| v.parse().ok())
 }
 
@@ -420,7 +428,7 @@ pub fn local_plan(window: usize, slots: usize, node: &str) -> Value {
         "window": window,
         "slots": slots,
         "nodes": 1,
-        "source": format!("the smoke boot's own memory plan on {node} (its slots boot fact, else its kv_plan line, and /v1/models max_model_len), at the serving defaults"),
+        "source": format!("the smoke boot on {node}: the slots it served and its /v1/models max_model_len, at the serving defaults"),
     })
 }
 
@@ -582,6 +590,13 @@ mod tests {
         assert_eq!(plan_slots("rexl3_engine_info{slots=\"2\",kv_tokens=\"1\"} 1\n", ""), Some(2));
         assert_eq!(plan_slots("rexl3_engine_info{kv_slots=\"9\"} 1\n", log), Some(4));
         assert_eq!(kv_plan_slots("nothing"), None);
+        // a family without a boot fact and a kv_plan line: what it granted when it could not hold the default, else the gauge
+        let gauge = "# HELP rexl3_slots_total x\n# TYPE rexl3_slots_total gauge\nrexl3_slots_total 8\n";
+        let shrunk = "rexl3 level=warn event=slots_shrunk requested=8 granted=3 max_ctx=262144 reason=\"x\" (pass --slots N to pin the count)\n";
+        assert_eq!(plan_slots(gauge, shrunk), Some(3));
+        assert_eq!(plan_slots(gauge, "nothing"), Some(8));
+        assert_eq!(plan_slots("rexl3_slots_total_other 5\n", "nothing"), None);
+        assert_eq!(plan_slots("", ""), None);
         let p = local_plan(262_144, 4, "this device");
         assert_eq!((p["schema"].clone(), p["nodes"].clone()), (json!(PLAN_SCHEMA), json!(1)));
     }

@@ -1,7 +1,8 @@
 use super::*;
 use crate::families::qwen_flash_next::backend::FlashNextBackend;
+use crate::full_row::{HostRows, RowDtype, RowLayout};
 use crate::lockstep::{FamilyCall, FollowerConfig};
-use gb_engine::{Backend, ProposeRequest, RowRequest};
+use gb_engine::{Backend, FullRow, FullRows, ProposeRequest, RowAt, RowRequest};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -13,11 +14,15 @@ struct Rec {
     log: Log,
     skew: bool,
     dflash: bool,
+    /// The first token of the last window, and the prompt rows kept: a row of this runtime is its fed token in every column.
+    window: Vec<i32>,
+    kept: HostRows,
 }
 
 impl Rec {
     fn new(log: Log) -> Self {
-        Rec { log, skew: false, dflash: false }
+        let kept = HostRows::new(4, RowLayout { dtype: RowDtype::Bf16, stride: 42, valid: 42 });
+        Rec { log, skew: false, dflash: false, window: Vec::new(), kept }
     }
     fn note(&self, s: String) {
         self.log.lock().unwrap().push(s);
@@ -44,6 +49,10 @@ impl FlashNextRuntime for Rec {
     }
     fn prefill_chunk(&mut self, b: &RowBatch, path: PrefillPath, want: Option<usize>) -> Result<Option<Candidates>, ModelError> {
         self.note(format!("prefill {:?} {:?} {path:?} {want:?}", b.positions, b.ids));
+        if want.is_some() {
+            let row = vec![*b.ids.last().unwrap() as f32; 42];
+            self.kept.keep_with(b.seq_slot[0] as usize, 0, || Ok::<_, ModelError>(row))?;
+        }
         Ok(want.map(|w| {
             let last = RowBatch::from_requests(&[RowRequest {
                 slot: b.seq_slot[0] as usize,
@@ -58,7 +67,17 @@ impl FlashNextRuntime for Rec {
     }
     fn window_candidates(&mut self, b: &RowBatch, count: usize) -> Result<Candidates, ModelError> {
         self.note(format!("window {:?} {:?} {count}", b.positions, b.ids));
+        self.window = b.ids.clone();
         Ok(self.cands(b, count))
+    }
+    fn window_row(&mut self, row: usize) -> Result<Vec<f32>, ModelError> {
+        Ok(vec![self.window[row] as f32; 42])
+    }
+    fn host_rows(&self) -> Option<&HostRows> {
+        Some(&self.kept)
+    }
+    fn host_rows_mut(&mut self) -> Option<&mut HostRows> {
+        Some(&mut self.kept)
     }
     fn window_candidates_dv(&mut self, b: &RowBatch, count: usize) -> Result<Option<Candidates>, ModelError> {
         self.note(format!("window_dv {:?} {:?} {count}", b.positions, b.ids));
@@ -167,6 +186,32 @@ fn the_follower_replays_rank_zeros_calls_exactly_and_they_are_the_single_node_ba
     assert_eq!(l1, model_calls, "the follower replays every model call, and none of the draft's");
     assert!(single.iter().any(|c| c.starts_with("dflash_draft")), "the session drafted");
     assert!(l1.iter().any(|c| c.starts_with("window_dv")), "the gathered window reached the follower");
+}
+
+/// The leader of a group reads whole rows (sampling penalties, replies held to a format) from its own head: a watched slot's prompt row and
+/// every row of the last step, without a call that the follower would have to make.
+#[test]
+fn rank_zero_reads_its_own_whole_rows() {
+    let (follower, leader) = (Log::default(), Log::default());
+    let (mut be, h) = group(Rec::new(follower.clone()), Rec::new(leader.clone()));
+    assert!(matches!(be.full_rows(), FullRows::Readable));
+    be.watch_full_rows(1, true);
+    for (slot, last) in [(0, 40), (1, 41)] {
+        be.prefill(slot, 0, &[7, last], 3);
+    }
+    be.step(&[(0, vec![3]), (1, vec![5, 6])].map(|(slot, tokens)| RowRequest { slot, tokens, first_position: 2 }), 3);
+    let calls = leader.lock().unwrap().len();
+    let mut row = |at| match be.full_row(at) {
+        FullRow::Row(v) => Some((v.len(), v[0])),
+        FullRow::Unsupported(_) => None,
+    };
+    assert_eq!(row(RowAt::Prefill { slot: 1 }), Some((42, 41.0)));
+    assert_eq!([0, 1].map(|j| row(RowAt::Step { req: 1, row: j })), [Some((42, 5.0)), Some((42, 6.0))]);
+    assert_eq!((row(RowAt::Prefill { slot: 0 }), row(RowAt::Step { req: 0, row: 0 })), (None, None), "slot 0 is not watched");
+    assert_eq!(leader.lock().unwrap().len(), calls);
+    drop(be);
+    h.join().unwrap();
+    assert_eq!(*follower.lock().unwrap(), *leader.lock().unwrap());
 }
 
 #[test]

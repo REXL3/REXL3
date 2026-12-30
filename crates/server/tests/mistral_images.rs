@@ -92,17 +92,14 @@ impl ImagePreprocessor for OneHash {
     fn preprocess(&self, img: &Rgb) -> Result<Preprocessed, VisionError> {
         Ok(Preprocessed { pixel_hash: 7, ..self.0.preprocess(img)? })
     }
-    fn named_by_bytes(&self) -> bool {
-        self.0.named_by_bytes()
-    }
 }
 
-/// Encodes a picture to its first sample, which tells one plain picture from another.
-struct FirstSample(Arc<Mutex<usize>>);
+/// Encodes a picture to its first sample, which tells one plain picture from another, and keeps the name each picture came with.
+struct FirstSample(Arc<Mutex<Vec<u64>>>);
 
 impl ImageEncoder for FirstSample {
     fn encode(&mut self, pre: &Preprocessed) -> Result<EncodedImage, ModelError> {
-        *self.0.lock().unwrap() += 1;
+        self.0.lock().unwrap().push(pre.pixel_hash);
         let (rows, cols) = (pre.grid.1 / 2, pre.grid.2 / 2);
         Ok(EncodedImage { tokens: rows * (cols + 1), merged: (rows, cols), features: Arc::new(pre.patches[0]) })
     }
@@ -184,13 +181,13 @@ impl Backend for Recorder {
 struct Rig {
     server: common::Server,
     seen: Requests,
-    encodes: Arc<Mutex<usize>>,
+    encodes: Arc<Mutex<Vec<u64>>>,
     _pack: Pack,
 }
 
 fn rig(tag: &str) -> Rig {
     let pack = Pack::new(tag);
-    let (seen, encodes) = (Requests::default(), Arc::new(Mutex::new(0)));
+    let (seen, encodes) = (Requests::default(), Arc::new(Mutex::new(Vec::new())));
     let slot = Arc::new(OnceLock::new());
     slot.set(Arc::new(VisionService::new(Box::new(FirstSample(encodes.clone())), 4096))).unwrap();
     let vision = VisionHandle {
@@ -281,8 +278,13 @@ fn each_tool_result_keeps_its_own_picture() {
             assert_eq!(seen, want, "{tag}, {path}");
             keys.push(got.iter().map(|s| s.key).collect::<Vec<_>>());
         }
-        assert_eq!(*rig.encodes.lock().unwrap(), 2, "only the first request encodes");
         // the two pictures have one pixel hash here, and still two names, the same ones each time
         assert!(keys.iter().all(|k| *k == keys[0]) && keys[0][0] != keys[0][1], "{keys:?}");
+        // the encoder, which may keep a cache of its own, knew them by the same names
+        let mut encoded = rig.encodes.lock().unwrap().clone();
+        assert_eq!(encoded.len(), 2, "only the first request encodes");
+        encoded.sort();
+        keys[0].sort();
+        assert_eq!(encoded, keys[0]);
     }
 }

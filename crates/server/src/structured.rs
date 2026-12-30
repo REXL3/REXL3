@@ -6,13 +6,18 @@
 //! or when nothing but the end is allowed. Inside the reasoning block nothing is constrained: the rule starts at the family's one-token
 //! reasoning close (a reasoning budget's forced close counts). Special tokens are never allowed inside the JSON.
 //!
+//! A model that writes its own reasoning block (its prompt never ends inside one) may open it before the answer, once, as its reply's first
+//! tokens ([`OwnBlocks`]): the reply reasons exactly when the model would, and a reply that starts with the answer is held to the grammar
+//! from its first token.
+//!
 //! **Exactness.** The rule's state is a pure function of the committed tokens (the llguidance matcher's state after consuming them), so
 //! drafted == serial and cached == cold hold as the engine's constraint module explains. llguidance's limits are counted in work units,
 //! never in time, so a mask never depends on how fast the host is.
 //!
-//! **Where no candidate is allowed.** The engine samples from the backend's top 64 candidates. When none of them is one the grammar allows,
-//! the rule commits its own deterministic choice: the end of the reply when the grammar is complete, otherwise the lowest token id the
-//! grammar allows. The count is reported (`rexl3_structured_tokens_total{kind="fallback"}`).
+//! **The model chooses every value.** The backend returns a row's 64 most likely tokens. When too few of them are ones the grammar allows,
+//! the engine reads the whole row and samples the most likely of all the allowed tokens (`gb_engine::constraint::choose`), so the reply is
+//! what a mask over the whole vocabulary gives. The rule never picks a value itself. The count of such rows is reported
+//! (`rexl3_structured_full_rows_total`).
 //!
 //! **Compiled grammars are cached.** A [`GrammarEnv`] keeps the compiled start state of up to [`GRAMMAR_CACHE_ENTRIES`] grammars, and of
 //! up to [`GRAMMAR_CACHE_SCHEMA_BYTES`] of canonical schema text, least recently used out first. A request's grammar is looked up by its
@@ -27,7 +32,7 @@ use crate::api::ApiError;
 use crate::field_policy::bad;
 use gb_engine::{TokenConstraint, Verdict};
 use llguidance::api::TopLevelGrammar;
-use llguidance::toktrie::{ApproximateTokEnv, TokEnv, TokRxInfo, TokTrie};
+use llguidance::toktrie::{ApproximateTokEnv, SimpleVob, TokEnv, TokRxInfo, TokTrie};
 use llguidance::{Matcher, ParserFactory};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -48,7 +53,7 @@ static NEXT_ENV: AtomicU64 = AtomicU64::new(1);
 pub struct GrammarEnv {
     factory: ParserFactory,
     /// Token ids the tokenizer knows; the model's logits may have more columns (padding), which are never allowed.
-    trie_vocab: u32,
+    pub(crate) trie_vocab: u32,
     /// This environment's identity in the cache keys: its factory is never shared with another environment.
     id: u64,
     /// The compiled grammars of this environment, by [`GrammarKey`].
@@ -78,6 +83,11 @@ impl GrammarEnv {
         Ok(Self { factory, trie_vocab: words.len() as u32, id, cache })
     }
 
+    /// The tokens' bytes, shared.
+    pub(crate) fn tok_env(&self) -> TokEnv {
+        self.factory.tok_env().clone()
+    }
+
     /// The bytes token `id` stands for (special tokens with the marker prefix).
     pub fn token_bytes(&self, id: u32) -> Vec<u8> {
         self.factory.tok_env().tok_trie().token(id).to_vec()
@@ -94,21 +104,52 @@ impl GrammarEnv {
         counters: &Counters,
     ) -> Result<Option<Matcher>, ApiError> {
         let Some(key) = GrammarKey::new(self.id, format, close) else { return Ok(None) };
+        self.cached(key, counters, || match format.grammar() {
+            Some(grammar) => self.compile(grammar, param),
+            None => Err(bad(param, "a text reply has no grammar")),
+        })
+        .map(Some)
+    }
+
+    /// The matcher of a reply's tool calls, from the same cache: `tool_choice::grammar` or `strict_tools::grammar` writes `lark`, and `head`
+    /// is the most bytes one of its calls writes before the first value (`tool_choice::head_bytes`), which the admission walk goes through
+    /// first.
+    pub fn matcher_for_calls(
+        &self,
+        lark: String,
+        head: usize,
+        close: Option<u32>,
+        param: &str,
+        counters: &Counters,
+    ) -> Result<Matcher, ApiError> {
+        let key = GrammarKey { env: self.id, kind: "tool_calls", schema: lark.clone().into_bytes(), layout: LAYOUT, close };
+        let steps = head.min(ADMISSION_HEAD) + ADMISSION_STEPS;
+        self.cached(key, counters, || self.compile_walking(TopLevelGrammar::from_lark(lark), param, steps))
+    }
+
+    fn cached(
+        &self,
+        key: GrammarKey,
+        counters: &Counters,
+        compile: impl FnOnce() -> Result<Matcher, ApiError>,
+    ) -> Result<Matcher, ApiError> {
         let t0 = Instant::now();
         let matcher = self.cache.get_or_compile(key, counters, || {
             counters.grammar_compiles.fetch_add(1, Relaxed);
-            match format.grammar() {
-                Some(grammar) => self.compile(grammar, param),
-                None => Err(bad(param, "a text reply has no grammar")),
-            }
+            compile()
         });
         counters.grammar_setup_ns.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
-        matcher.map(Some)
+        matcher
     }
 
     /// Compile `grammar` into a matcher at its start state; a grammar llguidance refuses, or one whose start breaks its limits (see
     /// [`GrammarEnv::admit`]), is a 400 on `param`.
     pub fn compile(&self, grammar: TopLevelGrammar, param: &str) -> Result<Matcher, ApiError> {
+        self.compile_walking(grammar, param, ADMISSION_STEPS)
+    }
+
+    /// [`GrammarEnv::compile`] with an admission walk of `steps` tokens.
+    fn compile_walking(&self, grammar: TopLevelGrammar, param: &str, steps: usize) -> Result<Matcher, ApiError> {
         // llguidance recurses once per schema property, so the compile runs on a thread with [`COMPILE_STACK_BYTES`] of stack, not on
         // the caller's (a Tokio blocking thread has 2 MiB, and a flat schema of about 10,000 enum properties overflows that and aborts).
         let compiled = std::thread::scope(|scope| {
@@ -120,7 +161,7 @@ impl GrammarEnv {
                     let mut m = Matcher::new(Ok(parser));
                     match m.get_error() {
                         Some(e) => Err(e.to_string()),
-                        None => self.admit(&mut m).map(|()| m),
+                        None => self.admit(&mut m, steps).map(|()| m),
                     }
                 })
                 .map(|worker| worker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
@@ -131,20 +172,25 @@ impl GrammarEnv {
         compiled.map_err(|e| bad(param, format!("{param}: {}", short(&e))))
     }
 
-    /// The admission walk: from the start of a reply, take the lowest-id text token the grammar allows, [`ADMISSION_STEPS`] times at
-    /// most, reading the mask before each token and after the last, then roll the walk back to the start state. llguidance checks its
-    /// limits (items per row, items per mask) as it builds each row and mask. A schema whose start, or first rows, break them fails on
-    /// the first decode step as an engine error, which is an HTTP 500; it is the client's schema that breaks them, so the walk refuses
-    /// it here, before the request is queued, as a 400 naming `response_format`. The walk follows one path: a limit broken only on
-    /// another branch of the grammar still fails while decoding.
-    fn admit(&self, m: &mut Matcher) -> Result<(), String> {
+    /// The admission walk: from the start of a reply, take the lowest-id token the grammar allows (never the end of the reply; a control
+    /// token where the grammar names one), `most` times at most, reading the mask before each token and after the last, then
+    /// roll the walk back to the start state. llguidance checks its limits (items per row, items per mask) as it builds each row and mask. A
+    /// schema whose start, or first rows, break them fails on the first decode step as an engine error, which is an HTTP 500; it is the
+    /// client's schema that breaks them, so the walk refuses it here, before the request is queued, as a 400 naming the field it came in.
+    /// The walk follows one path: a limit broken only on another branch of the grammar still fails while decoding.
+    fn admit(&self, m: &mut Matcher, most: usize) -> Result<(), String> {
         let mut steps = 0;
+        let trie = self.factory.tok_env().tok_trie();
         loop {
             let mask = m.compute_mask_or_eos().map_err(|e| e.to_string())?;
-            if steps == ADMISSION_STEPS {
+            if steps == most {
                 break;
             }
-            let Some(t) = (0..self.trie_vocab).find(|&t| mask.is_allowed(t) && self.is_text_token(t)) else { break };
+            let Some(t) =
+                (0..self.trie_vocab).find(|&t| mask.is_allowed(t) && t != trie.eos_token() && !trie.token(t).is_empty())
+            else {
+                break;
+            };
             m.consume_token(t).map_err(|e| e.to_string())?;
             steps += 1;
         }
@@ -152,11 +198,6 @@ impl GrammarEnv {
             m.rollback(steps).map_err(|e| e.to_string())?;
         }
         Ok(())
-    }
-
-    /// Whether token `t` is text: not empty, and not a special token (which llguidance marks with a prefix byte).
-    fn is_text_token(&self, t: u32) -> bool {
-        self.factory.tok_env().tok_trie().token(t).first().is_some_and(|&b| b != TokTrie::SPECIAL_TOKEN_MARKER)
     }
 }
 
@@ -374,6 +415,9 @@ impl CacheState {
 /// Tokens the admission walk takes from the start of a reply (see [`GrammarEnv::admit`]).
 const ADMISSION_STEPS: usize = 32;
 
+/// The most tokens it takes before those to reach the first value of a tool call.
+const ADMISSION_HEAD: usize = 256;
+
 fn short(s: &str) -> String {
     let line = s.lines().next().unwrap_or(s);
     line.chars().take(400).collect()
@@ -481,8 +525,8 @@ pub struct Counters {
     pub filtered: AtomicU64,
     /// Tokens committed because the grammar allowed only them (no sampling).
     pub forced: AtomicU64,
-    /// Rows where no candidate was allowed and the grammar's own choice was committed.
-    pub fallback: AtomicU64,
+    /// Rows read in full because too few of their candidates were allowed (each is one of `filtered`).
+    pub full_rows: AtomicU64,
     /// Nanoseconds spent computing masks and advancing the grammar on the engine thread.
     pub grammar_ns: AtomicU64,
     /// Structured requests whose compiled grammar was in the cache.
@@ -505,19 +549,25 @@ impl Counters {
         let g = |a: &AtomicU64| a.load(Relaxed);
         let _ = writeln!(
             out,
-            "# HELP rexl3_structured_requests_total Chat requests served under a response_format grammar.\n\
+            "# HELP rexl3_structured_requests_total Chat requests served under a grammar (response_format, a forced tool_choice, or strict tools).\n\
              # TYPE rexl3_structured_requests_total counter\nrexl3_structured_requests_total {}",
             g(&self.requests)
         );
         let _ = writeln!(
             out,
-            "# HELP rexl3_structured_tokens_total Constrained rows by how the grammar decided them: filtered candidates, forced (one token \
-             allowed) or fallback (no candidate allowed; the grammar's own token).\n# TYPE rexl3_structured_tokens_total counter\n\
+            "# HELP rexl3_structured_tokens_total Constrained rows by how the grammar decided them: filtered (the model chose among the \
+             allowed tokens) or forced (one token allowed). fallback stays 0: no token is chosen without the model.\n\
+             # TYPE rexl3_structured_tokens_total counter\n\
              rexl3_structured_tokens_total{{kind=\"filtered\"}} {}\nrexl3_structured_tokens_total{{kind=\"forced\"}} {}\n\
-             rexl3_structured_tokens_total{{kind=\"fallback\"}} {}",
+             rexl3_structured_tokens_total{{kind=\"fallback\"}} 0",
             g(&self.filtered),
-            g(&self.forced),
-            g(&self.fallback)
+            g(&self.forced)
+        );
+        let _ = writeln!(
+            out,
+            "# HELP rexl3_structured_full_rows_total Filtered rows whose most likely tokens held too few allowed ones, so the whole row was \
+             read.\n# TYPE rexl3_structured_full_rows_total counter\nrexl3_structured_full_rows_total {}",
+            g(&self.full_rows)
         );
         let _ = writeln!(
             out,
@@ -559,15 +609,146 @@ impl Counters {
     }
 }
 
+/// The blocks a model writes itself around its answer, by token id: what a constrained reply may carry besides the constrained text
+/// ([`GrammarRule::with_own_blocks`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OwnBlocks {
+    /// The tokens that open the reasoning block, in order. Empty: the reply cannot open one.
+    pub think: Vec<u32>,
+    /// The tokens that open the answer, in order. Empty: the answer has no opening.
+    pub answer: Vec<u32>,
+    /// The tokens, besides the reasoning close, at which the reply's reader ends the reasoning block. They are refused inside it: the text
+    /// after one would reach the answer unconstrained.
+    pub breaks: Vec<u32>,
+}
+
+/// Where a constrained reply is: a pure function of its committed tokens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    /// Before the answer, in a family whose model writes its own blocks: the first `matched` tokens of a block's opening have been written.
+    /// `think`, `answer`: which openings those tokens still fit. With none written the answer may also start without an opening.
+    Lead { think: bool, answer: bool, matched: usize },
+    /// Inside the reasoning block: free, up to the close.
+    Thinking,
+    /// The constrained part.
+    Answer,
+}
+
+/// What one token does to a reply's phase.
+enum Step {
+    To(Phase),
+    /// The token belongs to the constrained part: the grammar judges it.
+    Grammar,
+    /// The rule never allows the token here.
+    Refused,
+}
+
+/// What may follow at one point of a reply.
+pub(crate) enum Next {
+    /// Any token.
+    Any,
+    /// Any token but these.
+    AnyBut(Vec<u32>),
+    /// One token.
+    One(u32),
+    /// The grammar's tokens and the few `beside` them (a block's opening, the end of a complete reply); no id is in both.
+    Among { grammar: SimpleVob, beside: Vec<u32> },
+}
+
+impl Next {
+    fn allows(&self, t: u32) -> bool {
+        match self {
+            Self::Any => true,
+            Self::AnyBut(out) => !out.contains(&t),
+            Self::One(one) => t == *one,
+            Self::Among { grammar, beside } => ((t as usize) < grammar.len() && grammar.is_allowed(t)) || beside.contains(&t),
+        }
+    }
+
+    /// Call `each` for every token below `vocab` that may follow, once.
+    pub(crate) fn each(&self, vocab: usize, each: &mut dyn FnMut(u32)) {
+        match self {
+            Self::Among { grammar, beside } => {
+                let mut below = |t: u32| {
+                    if (t as usize) < vocab {
+                        each(t)
+                    }
+                };
+                grammar.iter_set_entries(|t| below(t as u32));
+                beside.iter().for_each(|&t| below(t));
+            }
+            _ => (0..vocab as u32).filter(|&t| self.allows(t)).for_each(each),
+        }
+    }
+
+    /// The verdict on the candidates `ids`, which are distinct.
+    pub(crate) fn verdict(&self, ids: &[u32]) -> Verdict {
+        let keep = || ids.iter().map(|&t| self.allows(t)).collect::<Vec<bool>>();
+        match self {
+            Self::Any => Verdict::Free,
+            Self::AnyBut(out) if !ids.iter().any(|t| out.contains(t)) => Verdict::Free,
+            Self::AnyBut(_) => Verdict::Allowed { keep: keep(), more: true },
+            Self::One(t) => Verdict::Forced(*t),
+            Self::Among { grammar, beside } => {
+                let keep = keep();
+                let more = held(grammar) + beside.len() > keep.iter().filter(|&&k| k).count();
+                Verdict::Allowed { keep, more }
+            }
+        }
+    }
+}
+
+/// How many ids `mask` holds. The library may keep a mark of its own past the last id; it is not one.
+fn held(mask: &SimpleVob) -> usize {
+    mask.num_set() - (mask.len()..mask.as_slice().len() * 32).filter(|&i| mask.get(i)).count()
+}
+
+/// What the grammar allows next, and `open`, the block tokens allowed beside it. `stops`: the reply's stop ids.
+pub(crate) fn next_in_grammar(m: &mut Matcher, stops: &[u32], trie_vocab: u32, open: Vec<u32>) -> Result<Next, String> {
+    let accepting = m.is_accepting().map_err(|e| failed(&e))?;
+    let mut grammar = m.compute_mask_or_eos().map_err(|e| failed(&e))?;
+    // every stop id (not only the first): any of them ends the reply, so none may come from the mask; they are allowed exactly when the
+    // grammar is complete
+    for &t in stops.iter().chain(&open).filter(|&&t| t < trie_vocab) {
+        grammar.disallow_token(t);
+    }
+    // the tokens (other than the end) the grammar allows here: none means only the end, one means that token
+    Ok(match held(&grammar) {
+        0 if accepting || m.is_stopped() => {
+            Next::One(*stops.first().ok_or_else(|| "the reply has no end-of-turn token".to_string())?)
+        }
+        0 => return Err("the grammar allows no token and is not complete".into()),
+        1 if !accepting && open.is_empty() => Next::One(grammar.first_bit_set().expect("one is set") as u32),
+        _ => {
+            let mut beside = open;
+            if accepting {
+                beside.extend(stops);
+                beside.sort_unstable();
+                beside.dedup();
+            }
+            Next::Among { grammar, beside }
+        }
+    })
+}
+
+/// An error of the grammar library, on one line.
+pub(crate) fn failed(e: &impl std::fmt::Display) -> String {
+    format!("grammar: {}", short(&e.to_string()))
+}
+
 /// The engine-side rule of one structured reply ([`TokenConstraint`]).
 pub struct GrammarRule {
     m: Matcher,
-    /// Whether the constrained part has started (false while the reply is inside its reasoning block).
-    active: bool,
-    /// The reasoning close token that starts it.
+    phase: Phase,
+    /// The path the last verdict was asked about and what may follow it. The engine asks again when it reads the row in full.
+    judged: Option<(Vec<u32>, Next)>,
+    /// The reasoning close token that ends [`Phase::Thinking`].
     close: Option<u32>,
+    own: OwnBlocks,
     /// The reply's stop ids: allowed exactly when the grammar is complete.
     stops: Vec<u32>,
+    /// The tokens at the end of the prompt from the line on that names the format ([`TokenConstraint::prompt_tail`]).
+    prompt_tail: usize,
     trie_vocab: u32,
     counters: Arc<Counters>,
 }
@@ -583,96 +764,163 @@ impl GrammarRule {
         counters: Arc<Counters>,
     ) -> Self {
         counters.requests.fetch_add(1, Relaxed);
-        Self { m: matcher, active: !in_reasoning, close, stops, trie_vocab: env.trie_vocab, counters }
+        let phase = if in_reasoning { Phase::Thinking } else { Phase::Answer };
+        let (own, trie_vocab) = (OwnBlocks::default(), env.trie_vocab);
+        Self { m: matcher, phase, judged: None, close, own, stops, prompt_tail: 0, trie_vocab, counters }
     }
 
-    /// Consume the active part of `path`; returns (active after it, tokens consumed) so the caller can roll back.
-    fn enter(&mut self, path: &[u32]) -> Result<(bool, usize), String> {
-        let mut active = self.active;
+    /// The line that names the format of this reply (`format_line`) starts `tokens` tokens before the end of the prompt.
+    pub fn with_prompt_tail(mut self, tokens: usize) -> Self {
+        self.prompt_tail = tokens;
+        self
+    }
+
+    /// For a model that writes its own blocks: the reply may open its reasoning block first (free up to the close, and only one), and may
+    /// open its answer. Nothing is forced: the model decides, and a reply that starts with the answer is constrained from its first token.
+    /// Without a one-token close no reasoning block is allowed, since its end could not be told.
+    pub fn with_own_blocks(mut self, own: OwnBlocks) -> Self {
+        self.own = own;
+        if self.phase == Phase::Answer {
+            self.phase = self.lead(self.close.is_some());
+        }
+        self
+    }
+
+    /// The phase before the answer: a lead when some block may open, else the answer itself.
+    fn lead(&self, think: bool) -> Phase {
+        let (think, answer) = (think && !self.own.think.is_empty(), !self.own.answer.is_empty());
+        if think || answer {
+            Phase::Lead { think, answer, matched: 0 }
+        } else {
+            Phase::Answer
+        }
+    }
+
+    fn step(&self, phase: Phase, t: u32) -> Step {
+        match phase {
+            Phase::Answer => Step::Grammar,
+            Phase::Thinking if Some(t) == self.close => Step::To(self.lead(false)),
+            Phase::Thinking if self.own.breaks.contains(&t) => Step::Refused,
+            Phase::Thinking => Step::To(Phase::Thinking),
+            Phase::Lead { think, answer, matched } => {
+                let think = think && self.own.think.get(matched) == Some(&t);
+                let answer = answer && self.own.answer.get(matched) == Some(&t);
+                let matched = matched + 1;
+                match (think, answer) {
+                    (true, _) if matched == self.own.think.len() => Step::To(Phase::Thinking),
+                    (_, true) if matched == self.own.answer.len() => Step::To(Phase::Answer),
+                    (false, false) if matched == 1 => Step::Grammar,
+                    (false, false) => Step::Refused,
+                    _ => Step::To(Phase::Lead { think, answer, matched }),
+                }
+            }
+        }
+    }
+
+    /// The block tokens a lead allows next: the reasoning opening's, then the answer opening's (once when they are the same).
+    fn openings(&self, think: bool, answer: bool, matched: usize) -> Vec<u32> {
+        let mut v = Vec::new();
+        v.extend(self.own.think.get(matched).filter(|_| think));
+        v.extend(self.own.answer.get(matched).filter(|_| answer));
+        v.dedup();
+        v
+    }
+
+    /// Follow `path` from the committed state; returns (the phase after it, the tokens the grammar consumed) so the caller can roll back.
+    fn enter(&mut self, path: &[u32]) -> Result<(Phase, usize), String> {
+        let mut phase = self.phase;
         let mut n = 0;
         for &t in path {
-            if !active {
-                active = Some(t) == self.close;
-                continue;
-            }
-            if self.stops.contains(&t) || t >= self.trie_vocab {
+            let refused = match self.step(phase, t) {
+                Step::To(p) => {
+                    phase = p;
+                    continue;
+                }
+                Step::Grammar => self.stops.contains(&t) || t >= self.trie_vocab,
+                Step::Refused => true,
+            };
+            if refused {
                 let _ = self.m.rollback(n);
                 return Err(format!("token {t} inside a verify path is not one the grammar allows"));
             }
             if let Err(e) = self.m.consume_token(t) {
                 let _ = self.m.rollback(n);
-                return Err(format!("grammar: {}", short(&e.to_string())));
+                return Err(failed(&e));
             }
+            phase = Phase::Answer;
             n += 1;
         }
-        Ok((active, n))
+        Ok((phase, n))
     }
 
-    fn judge(&mut self, ids: &[u32]) -> Result<Verdict, String> {
-        let accepting = self.m.is_accepting().map_err(|e| format!("grammar: {}", short(&e.to_string())))?;
-        let mask = self.m.compute_mask_or_eos().map_err(|e| format!("grammar: {}", short(&e.to_string())))?;
-        let eos = self.stops.first().copied();
-        // every stop id (not only the first): any of them ends the reply, so none may come from the mask; they are allowed below exactly
-        // when the grammar is complete
-        let allowed = |t: u32| t < self.trie_vocab && !self.stops.contains(&t) && mask.is_allowed(t);
-        // the tokens (other than the end) the grammar allows here: none means only the end, one means that token
-        let mut first = None;
-        let mut more = false;
-        mask.iter_set_entries(|i| {
-            let t = i as u32;
-            if allowed(t) {
-                if first.is_none() {
-                    first = Some(t);
-                } else {
-                    more = true;
-                }
-            }
-        });
-        let end = || eos.ok_or_else(|| "the reply has no end-of-turn token".to_string());
-        match (first, more) {
-            (None, _) if accepting || self.m.is_stopped() => {
-                self.counters.forced.fetch_add(1, Relaxed);
-                return Ok(Verdict::Forced(end()?));
-            }
-            (None, _) => return Err("the grammar allows no token and is not complete".into()),
-            (Some(t), false) if !accepting => {
-                self.counters.forced.fetch_add(1, Relaxed);
-                return Ok(Verdict::Forced(t));
-            }
-            _ => {}
+    /// What may follow after `path`: the last verdict's when it was asked about the same path.
+    fn next_after(&mut self, path: &[u32]) -> Result<Next, String> {
+        if let Some((_, next)) = self.judged.take_if(|(at, _)| at == path) {
+            return Ok(next);
         }
-        let keep: Vec<bool> = ids.iter().map(|&t| allowed(t) || (accepting && self.stops.contains(&t))).collect();
-        if keep.iter().any(|&k| k) {
-            self.counters.filtered.fetch_add(1, Relaxed);
-        } else {
-            self.counters.fallback.fetch_add(1, Relaxed);
-        }
-        let otherwise = if accepting { end()? } else { first.expect("checked above") };
-        Ok(Verdict::Allowed { keep, otherwise: Some(otherwise) })
+        let (phase, n) = self.enter(path)?;
+        let next = self.next_at(phase);
+        self.m.rollback(n).map_err(|e| failed(&e))?;
+        next
+    }
+
+    /// What may follow at `phase`.
+    fn next_at(&mut self, phase: Phase) -> Result<Next, String> {
+        Ok(match phase {
+            Phase::Answer => return next_in_grammar(&mut self.m, &self.stops, self.trie_vocab, Vec::new()),
+            Phase::Thinking if self.own.breaks.is_empty() => Next::Any,
+            Phase::Thinking => Next::AnyBut(self.own.breaks.clone()),
+            Phase::Lead { think, answer, matched } => match (matched, self.openings(think, answer, matched)) {
+                (0, open) => return next_in_grammar(&mut self.m, &self.stops, self.trie_vocab, open),
+                (_, open) if open.len() == 1 => Next::One(open[0]),
+                // inside an opening that two blocks share: only their next tokens
+                (_, open) => Next::Among { grammar: SimpleVob::new(), beside: open },
+            },
+        })
     }
 }
 
 impl TokenConstraint for GrammarRule {
+    fn prompt_tail(&self) -> usize {
+        self.prompt_tail
+    }
+
     fn verdict(&mut self, path: &[u32], ids: &[u32]) -> Result<Verdict, String> {
         let t0 = Instant::now();
-        let (active, n) = self.enter(path)?;
-        let r = if active { self.judge(ids) } else { Ok(Verdict::Free) };
-        let back = self.m.rollback(n).map_err(|e| format!("grammar: {}", short(&e.to_string())));
+        let next = self.next_after(path)?;
+        match next {
+            Next::One(_) => self.counters.forced.fetch_add(1, Relaxed),
+            Next::Among { .. } => self.counters.filtered.fetch_add(1, Relaxed),
+            Next::Any | Next::AnyBut(_) => 0,
+        };
+        let verdict = next.verdict(ids);
+        self.judged = Some((path.to_vec(), next));
         self.counters.grammar_ns.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
-        back?;
-        r
+        Ok(verdict)
+    }
+
+    fn each_allowed(&mut self, path: &[u32], vocab: usize, each: &mut dyn FnMut(u32)) -> Result<(), String> {
+        let t0 = Instant::now();
+        self.next_after(path)?.each(vocab, each);
+        self.counters.full_rows.fetch_add(1, Relaxed);
+        self.counters.grammar_ns.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+        Ok(())
     }
 
     fn valid_prefix(&mut self, drafts: &[u32]) -> usize {
         let t0 = Instant::now();
-        let mut active = self.active;
+        let mut phase = self.phase;
         let mut consumed = 0;
         let mut k = 0;
         for &t in drafts {
-            if !active {
-                active = Some(t) == self.close;
-                k += 1;
-                continue;
+            match self.step(phase, t) {
+                Step::To(p) => {
+                    phase = p;
+                    k += 1;
+                    continue;
+                }
+                Step::Grammar => phase = Phase::Answer,
+                Step::Refused => break,
             }
             if self.stops.contains(&t) {
                 // the end is a valid draft when the grammar is complete; nothing follows it
@@ -699,9 +947,14 @@ impl TokenConstraint for GrammarRule {
     }
 
     fn commit(&mut self, token: u32) -> Result<(), String> {
-        if !self.active {
-            self.active = Some(token) == self.close;
-            return Ok(());
+        self.judged = None;
+        match self.step(self.phase, token) {
+            Step::To(p) => {
+                self.phase = p;
+                return Ok(());
+            }
+            Step::Grammar => self.phase = Phase::Answer,
+            Step::Refused => return Err(format!("token {token} is not one the grammar allows")),
         }
         if self.stops.contains(&token) {
             return Ok(());
@@ -710,7 +963,7 @@ impl TokenConstraint for GrammarRule {
             return Err(format!("token {token} is not one the grammar allows"));
         }
         let t0 = Instant::now();
-        let r = self.m.consume_token(token).map_err(|e| format!("grammar: {}", short(&e.to_string())));
+        let r = self.m.consume_token(token).map_err(|e| failed(&e));
         self.counters.grammar_ns.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
         r
     }
@@ -749,15 +1002,27 @@ mod tests {
         (0..264).collect()
     }
 
-    /// Drive `rule` greedily over a preference order: at each step the first id of `prefer` the verdict keeps.
+    /// Every id [`TokenConstraint::each_allowed`] gives after `path`, in order, for a row of `vocab` logits.
+    fn allowed(r: &mut GrammarRule, path: &[u32], vocab: usize) -> Vec<u32> {
+        let mut v = Vec::new();
+        r.each_allowed(path, vocab, &mut |t| v.push(t)).unwrap();
+        v.sort_unstable();
+        v
+    }
+
+    /// Drive `rule` greedily over a preference order: at each step the first id of `prefer` the verdict keeps, else the lowest id the rule
+    /// allows.
     fn drive(r: &mut GrammarRule, prefer: &[u32], max: usize) -> Vec<u32> {
         let mut out = Vec::new();
         for _ in 0..max {
             let t = match r.verdict(&[], prefer).unwrap() {
                 Verdict::Free => prefer[0],
                 Verdict::Forced(t) => t,
-                Verdict::Allowed { keep, otherwise } => {
-                    prefer.iter().zip(&keep).find(|(_, &k)| k).map(|(&t, _)| t).unwrap_or_else(|| otherwise.unwrap())
+                Verdict::Allowed { keep, more } => {
+                    prefer.iter().zip(&keep).find(|(_, &k)| k).map(|(&t, _)| t).unwrap_or_else(|| {
+                        assert!(more, "no token is allowed");
+                        allowed(r, &[], 264)[0]
+                    })
                 }
             };
             r.commit(t).unwrap();
@@ -791,6 +1056,246 @@ mod tests {
         assert_eq!(r.verdict(&[], &all()).unwrap(), Verdict::Free);
         r.commit(262).unwrap();
         assert_ne!(r.verdict(&[], &all()).unwrap(), Verdict::Free);
+    }
+
+    /// The vocabulary of [`env`] and the control tokens of a model that writes its own blocks.
+    const CLOSE: u32 = 262;
+    const END: u32 = 263;
+    const THINK: u32 = 264;
+    const CALLS: u32 = 265;
+    const MODEL: u32 = 266;
+    const TEXT: u32 = 267;
+
+    fn own_env() -> GrammarEnv {
+        let e = env();
+        let mut words: Vec<Vec<u8>> = (0..264).map(|t| e.token_bytes(t)).collect();
+        for w in ["<think>", "<calls>", "<model>", "<text>"] {
+            words.push([b"\xFF", w.as_bytes()].concat());
+        }
+        GrammarEnv::from_words(words, END).unwrap()
+    }
+
+    /// One opening token, no answer opening, a token that ends the block for the reader (the `mistral_v15` shape).
+    fn one_token() -> OwnBlocks {
+        OwnBlocks { think: vec![THINK], answer: vec![], breaks: vec![CALLS] }
+    }
+
+    /// Both blocks open with a shared token and one of their own (the `inkling2` shape).
+    fn two_tokens() -> OwnBlocks {
+        OwnBlocks { think: vec![MODEL, THINK], answer: vec![MODEL, TEXT], breaks: vec![MODEL, TEXT, CALLS] }
+    }
+
+    fn own_rule_of(grammar: TopLevelGrammar, in_reasoning: bool, close: Option<u32>, own: OwnBlocks) -> GrammarRule {
+        let e = own_env();
+        let m = e.compile(grammar, "response_format").unwrap();
+        GrammarRule::new(m, &e, in_reasoning, close, vec![END], Default::default()).with_own_blocks(own)
+    }
+
+    fn own_rule(own: OwnBlocks) -> GrammarRule {
+        own_rule_of(schema().grammar().unwrap(), false, Some(CLOSE), own)
+    }
+
+    fn own_all() -> Vec<u32> {
+        (0..268).collect()
+    }
+
+    /// The ids a verdict over the whole vocabulary keeps.
+    fn kept(v: Verdict) -> Vec<u32> {
+        kept_of(v, &own_all())
+    }
+
+    /// The ids a verdict on the candidates `shown` keeps.
+    fn kept_of(v: Verdict, shown: &[u32]) -> Vec<u32> {
+        match v {
+            Verdict::Allowed { keep, .. } => shown.iter().zip(keep).filter(|(_, k)| *k).map(|(&t, _)| t).collect(),
+            Verdict::Forced(t) => vec![t],
+            Verdict::Free => shown.to_vec(),
+        }
+    }
+
+    fn bytes(s: &str) -> Vec<u32> {
+        s.bytes().map(u32::from).collect()
+    }
+
+    /// What the grammar alone allows first.
+    fn json_start() -> Vec<u32> {
+        kept(own_rule(OwnBlocks::default()).verdict(&[], &own_all()).unwrap())
+    }
+
+    #[test]
+    fn a_model_that_opens_its_own_reasoning_may_do_so_before_the_json() {
+        let mut r = own_rule(one_token());
+        let start = json_start();
+        assert!(!start.is_empty() && start.iter().all(|&t| t < CLOSE), "{start:?}");
+        // the opening or the JSON, also where neither is a candidate
+        assert_eq!(kept(r.verdict(&[], &own_all()).unwrap()), [start.clone(), vec![THINK]].concat());
+        let none = Verdict::Allowed { keep: vec![false; 3], more: true };
+        assert_eq!(r.verdict(&[], &[b'S' as u32, CALLS, END]).unwrap(), none);
+        assert_eq!(allowed(&mut r, &[], 268), [start.clone(), vec![THINK]].concat());
+        // free inside the block, then the grammar from its first token: no second block
+        for t in [THINK, b'x' as u32, THINK, b'{' as u32] {
+            r.commit(t).unwrap();
+            assert_eq!(r.verdict(&[], &bytes("any text")).unwrap(), Verdict::Free);
+        }
+        r.commit(CLOSE).unwrap();
+        assert_eq!(kept(r.verdict(&[], &own_all()).unwrap()), start);
+        assert_eq!(r.valid_prefix(&[THINK]), 0);
+        assert!(r.commit(THINK).is_err());
+    }
+
+    #[test]
+    fn a_reply_that_starts_with_the_answer_opens_no_reasoning_later() {
+        for first in [b'{' as u32, b'\n' as u32] {
+            let mut r = own_rule(one_token());
+            assert_eq!(r.valid_prefix(&[first, THINK]), 1);
+            r.commit(first).unwrap();
+            assert!(!kept(r.verdict(&[], &own_all()).unwrap()).contains(&THINK));
+        }
+        // a reply whose block the prompt opened is free from the start and has no opening of its own
+        let mut r = own_rule_of(schema().grammar().unwrap(), true, Some(CLOSE), one_token());
+        assert_eq!(r.verdict(&[], &bytes("x")).unwrap(), Verdict::Free);
+        assert_eq!(kept(r.verdict(&[CLOSE], &own_all()).unwrap()), json_start());
+        // without a one-token close the block's end could not be told: none is allowed
+        let mut r = own_rule_of(schema().grammar().unwrap(), false, None, one_token());
+        assert_eq!(kept(r.verdict(&[], &own_all()).unwrap()), json_start());
+    }
+
+    #[test]
+    fn a_token_that_ends_the_block_for_the_reader_is_refused_inside_it() {
+        let mut r = own_rule(one_token());
+        r.commit(THINK).unwrap();
+        assert_eq!(r.verdict(&[], &bytes("xyz")).unwrap(), Verdict::Free);
+        let v = r.verdict(&[], &[CALLS, b'x' as u32, CLOSE, END]).unwrap();
+        assert_eq!(v, Verdict::Allowed { keep: vec![false, true, true, true], more: true });
+        assert_eq!(r.valid_prefix(&[b'x' as u32, CALLS, b'y' as u32]), 1);
+        assert!(r.verdict(&[CALLS], &own_all()).is_err());
+        assert!(r.commit(CALLS).is_err());
+    }
+
+    #[test]
+    fn an_opening_beside_a_single_json_token_is_not_overruled_by_it() {
+        let one = || TopLevelGrammar::from_lark("start: \"{\"".into());
+        let mut plain = own_rule_of(one(), false, Some(CLOSE), OwnBlocks::default());
+        assert_eq!(plain.verdict(&[], &own_all()).unwrap(), Verdict::Forced(b'{' as u32));
+        let mut r = own_rule_of(one(), false, Some(CLOSE), one_token());
+        assert_eq!(kept(r.verdict(&[], &own_all()).unwrap()), [b'{' as u32, THINK]);
+        assert_eq!(r.verdict(&[THINK, CLOSE], &own_all()).unwrap(), Verdict::Forced(b'{' as u32));
+    }
+
+    #[test]
+    fn openings_of_two_tokens_are_followed_token_by_token() {
+        let start = json_start();
+        let mut r = own_rule(two_tokens());
+        let at = |r: &mut GrammarRule, path: &[u32]| kept(r.verdict(path, &own_all()).unwrap());
+        // a block or the bare answer; inside the shared opening only the two blocks
+        assert_eq!(at(&mut r, &[]), [start.clone(), vec![MODEL]].concat());
+        assert_eq!(at(&mut r, &[MODEL]), [THINK, TEXT]);
+        let v = r.verdict(&[MODEL], &[b'n' as u32]).unwrap();
+        assert_eq!(v, Verdict::Allowed { keep: vec![false], more: true });
+        assert_eq!(allowed(&mut r, &[MODEL], 268), [THINK, TEXT]);
+        assert_eq!(at(&mut r, &[MODEL, TEXT]), start);
+        // (not even a token the JSON could start with)
+        assert_eq!((r.valid_prefix(&[MODEL, b'n' as u32]), r.valid_prefix(&[MODEL, b'{' as u32])), (1, 1));
+        assert!(r.verdict(&[MODEL, b'{' as u32], &own_all()).is_err());
+        // after the reasoning: the answer, with or without its opening, and no second reasoning block
+        let thought = [MODEL, THINK, b'x' as u32, CLOSE];
+        assert_eq!(at(&mut r, &thought), [start.clone(), vec![MODEL]].concat());
+        assert_eq!(r.verdict(&[&thought[..], &[MODEL]].concat(), &own_all()).unwrap(), Verdict::Forced(TEXT));
+        assert_eq!(at(&mut r, &[&thought[..], &[MODEL, TEXT]].concat()), start);
+        assert_eq!(r.valid_prefix(&[&thought[..], &[MODEL, THINK]].concat()), thought.len() + 1);
+    }
+
+    /// The rule's state is a function of the committed tokens alone: what may follow is the same however they are split into committed tokens
+    /// and a drafted path, and judging a path leaves the committed state alone. This is what makes a drafted reply the serial one.
+    #[test]
+    fn a_drafted_path_is_judged_as_the_committed_tokens_are() {
+        let json = bytes("{\"ok\": true}");
+        let whole = |head: &[u32]| [head, &json].concat();
+        let x = b'x' as u32;
+        for (own, replies) in [
+            (one_token(), vec![whole(&[]), whole(&[THINK, x, x, CLOSE]), whole(&[THINK, CLOSE, b'\n' as u32])]),
+            (
+                two_tokens(),
+                vec![
+                    whole(&[]),
+                    whole(&[MODEL, TEXT]),
+                    whole(&[MODEL, THINK, x, CLOSE, MODEL, TEXT]),
+                    whole(&[MODEL, THINK, CLOSE]),
+                ],
+            ),
+        ] {
+            for reply in replies {
+                let mut r = own_rule(own.clone());
+                // judged[end]: what may follow the first `end` tokens, once for every number of them committed (the last: all of them)
+                let mut judged: Vec<Vec<Verdict>> = vec![Vec::new(); reply.len() + 1];
+                for committed in 0..=reply.len() {
+                    assert_eq!(r.valid_prefix(&reply[committed..]), reply.len() - committed, "{reply:?} from {committed}");
+                    for end in committed..=reply.len() {
+                        judged[end].push(r.verdict(&reply[committed..end], &own_all()).unwrap());
+                    }
+                    if let Some(&t) = reply.get(committed) {
+                        r.commit(t).unwrap();
+                    }
+                }
+                for (end, verdicts) in judged.iter().enumerate() {
+                    let serial = verdicts.last().unwrap();
+                    assert!(verdicts.iter().all(|v| v == serial), "{reply:?} at {end}: {verdicts:?}");
+                    match reply.get(end) {
+                        Some(t) => assert!(kept(serial.clone()).contains(t), "{reply:?} at {end}: {serial:?}"),
+                        None => assert_eq!(*serial, Verdict::Forced(END)),
+                    }
+                }
+            }
+        }
+    }
+
+    /// What a row read in full may take is what a verdict over the whole vocabulary keeps, each token once and none past the logits' width,
+    /// whether the rule was just asked about the same path or not. A verdict says `more` whenever it was not shown all of it, and only then
+    /// where the grammar judges (inside a reasoning block it does not count).
+    #[test]
+    fn a_row_read_in_full_offers_what_a_verdict_over_the_whole_vocabulary_keeps() {
+        let x = b'x' as u32;
+        let reply = |head: &[u32]| [head, &bytes("{\"ok\": true}")].concat();
+        let (mut whole, mut part) = (0, 0);
+        for (own, replies) in [
+            (OwnBlocks::default(), vec![reply(&[])]),
+            (one_token(), vec![reply(&[THINK, x, CLOSE])]),
+            (two_tokens(), vec![reply(&[MODEL, THINK, x, CLOSE, MODEL, TEXT]), reply(&[MODEL, TEXT])]),
+        ] {
+            for reply in replies {
+                let mut r = own_rule(own.clone());
+                for end in 0..=reply.len() {
+                    let path = &reply[..end];
+                    let everything = kept(r.verdict(path, &own_all()).unwrap());
+                    assert_eq!(allowed(&mut r, path, 268), everything, "{reply:?} at {end}, just judged");
+                    let _ = r.verdict(&[], &own_all()).unwrap();
+                    assert_eq!(allowed(&mut r, path, 268), everything, "{reply:?} at {end}, judged elsewhere");
+                    let below: Vec<u32> = everything.iter().copied().filter(|&t| t < 200).collect();
+                    assert_eq!(allowed(&mut r, path, 200), below, "{reply:?} at {end}, 200 logits");
+                    for shown in [own_all(), everything.clone(), everything[1..].to_vec(), bytes("{\n tfe"), vec![THINK, END]] {
+                        if let Verdict::Allowed { keep, more } = r.verdict(path, &shown).unwrap() {
+                            let unseen = everything.iter().any(|t| !shown.contains(t));
+                            let free = everything.contains(&x);
+                            assert!(more == unseen || (free && more), "{reply:?} at {end}: more={more}, shown {shown:?}");
+                            assert_eq!(keep, shown.iter().map(|t| everything.contains(t)).collect::<Vec<_>>());
+                            whole += usize::from(!more);
+                            part += usize::from(more);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(whole > 20 && part > 20, "{whole} verdicts saw every allowed token, {part} did not");
+    }
+
+    #[test]
+    fn a_row_judged_before_a_commit_is_not_offered_after_it() {
+        let mut r = rule(&schema(), false);
+        let before = kept_of(r.verdict(&[], &all()).unwrap(), &all());
+        r.commit(b'{' as u32).unwrap();
+        let after = allowed(&mut r, &[], 264);
+        assert_ne!(after, before);
+        assert_eq!(after, kept_of(r.verdict(&[], &all()).unwrap(), &all()));
     }
 
     #[test]

@@ -26,9 +26,11 @@
 //! The placeholders are single characters that are not white space, so `trim`, `strip`, `split`, `startswith` and equality behave as
 //! they would on the original text, except where the template searches for a spelling that was replaced, which then is not found:
 //! a spelling in message data is not structure.
+//! A template that looks into the text of a tool call's argument to decide how to write it says so
+//! ([`ChatTemplate::writes_arguments_by`]): such an argument is replaced as a whole.
 
 use crate::api::ApiError;
-use crate::template::{ChatTemplate, TemplateError};
+use crate::template::{python_json, ChatTemplate, TemplateError};
 use crate::tokenizer::Tok;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -118,6 +120,24 @@ impl ControlText {
 
     pub fn into_text(self) -> String {
         self.text
+    }
+
+    /// The prompt with the text at `at`, which holds no part of a control token, replaced by `with`.
+    pub fn replaced(&self, at: Range<usize>, with: &ControlText) -> ControlText {
+        debug_assert!(self.controls.iter().all(|r| r.end <= at.start || r.start >= at.end), "{at:?} cuts a control token");
+        let piece = |from: usize, to: usize| ControlText {
+            text: self.text[from..to].to_string(),
+            controls: self
+                .controls
+                .iter()
+                .filter(|r| r.start >= from && r.end <= to)
+                .map(|r| r.start - from..r.end - from)
+                .collect(),
+        };
+        let mut out = piece(0, at.start);
+        out.append(with);
+        out.append(&piece(at.end, self.text.len()));
+        out
     }
 
     /// The control tokens, in order, as spelled.
@@ -399,7 +419,41 @@ impl<'a> Shield<'a> {
         Ok(())
     }
 
-    fn message(&mut self, m: &mut Value, policy: &DataPolicy) -> Result<(), TemplateError> {
+    /// Tool calls for a template that looks into the text of their arguments ([`ChatTemplate::writes_arguments_by`]): an argument that
+    /// holds something to replace is replaced as a whole, by a placeholder for what the template writes for it. The field names of a call
+    /// stay: the template finds the call by them (`function` is also the end of the control token `<function`).
+    fn calls(&mut self, v: &mut Value, keep: &[&str], written: fn(&str) -> String) -> Result<(), TemplateError> {
+        match v {
+            Value::Array(list) => list.iter_mut().try_for_each(|call| self.calls(call, keep, written)),
+            Value::Object(call) => {
+                let mut out = Map::new();
+                for (k, mut x) in std::mem::take(call) {
+                    match (k.as_str(), &mut x) {
+                        ("function", x) => self.calls(x, keep, written)?,
+                        ("arguments", Value::Object(arguments)) => {
+                            let mut whole = Map::new();
+                            for (k, v) in std::mem::take(arguments) {
+                                let text = v.as_str().map_or_else(|| python_json(&v), str::to_string);
+                                let v = match self.string(&text, keep)? {
+                                    Some(_) => Value::String(self.placeholder(&written(&text))?.to_string()),
+                                    None => v,
+                                };
+                                whole.insert(self.string(&k, keep)?.unwrap_or(k), v);
+                            }
+                            *arguments = whole;
+                        }
+                        (_, x) => self.value(x, keep)?,
+                    }
+                    out.insert(k, x);
+                }
+                *call = out;
+                Ok(())
+            }
+            other => self.value(other, keep),
+        }
+    }
+
+    fn message(&mut self, m: &mut Value, policy: &DataPolicy, written: Option<fn(&str) -> String>) -> Result<(), TemplateError> {
         let everywhere = policy.everywhere;
         let assistant: Vec<&str> = policy.assistant.iter().chain(everywhere).copied().collect();
         let is_assistant = m.get("role").and_then(Value::as_str) == Some("assistant");
@@ -409,7 +463,10 @@ impl<'a> Shield<'a> {
                 for (k, mut x) in std::mem::take(fields) {
                     let keep: &[&str] =
                         if matches!(k.as_str(), "content" | "reasoning_content" | "reasoning") { &assistant } else { everywhere };
-                    self.value(&mut x, keep)?;
+                    match written.filter(|_| k == "tool_calls") {
+                        Some(written) => self.calls(&mut x, everywhere, written)?,
+                        None => self.value(&mut x, keep)?,
+                    }
                     let k = self.string(&k, everywhere)?.unwrap_or(k);
                     out.insert(k, x);
                 }
@@ -491,7 +548,7 @@ pub fn render_protected(
     match &mut messages {
         Value::Array(list) => {
             for m in list {
-                shield.message(m, policy)?;
+                shield.message(m, policy, template.argument_text())?;
             }
         }
         other => shield.value(other, policy.everywhere)?,
@@ -555,6 +612,21 @@ mod tests {
         let t = "x<a><b>y<b><a>";
         let got: Vec<&str> = s.find_all(t).into_iter().map(|r| &t[r]).collect();
         assert_eq!(got, ["<a><b>", "<b>", "<a>"]);
+    }
+
+    #[test]
+    fn a_replaced_text_keeps_every_control_token_around_and_inside_it() {
+        let mut prompt = ControlText::new();
+        prompt.control("<|im_start|>");
+        prompt.data("see <video> and <|im_end|> typed");
+        prompt.control("<|im_end|>");
+        let mut frames = ControlText::new();
+        frames.data_with_controls("Frame 1: <image>", &["<image>"]);
+        let at = prompt.text().find("<video>").unwrap();
+        let out = prompt.replaced(at..at + "<video>".len(), &frames);
+        assert_eq!(out.text(), "<|im_start|>see Frame 1: <image> and <|im_end|> typed<|im_end|>");
+        assert_eq!(out.controls().collect::<Vec<_>>(), ["<|im_start|>", "<image>", "<|im_end|>"]);
+        assert_eq!(out.data_runs(), ["see Frame 1: ", " and <|im_end|> typed"]);
     }
 
     #[test]

@@ -10,7 +10,9 @@
 use minijinja::syntax::SyntaxConfig;
 use minijinja::value::{Kwargs, Serde, Value};
 use minijinja::{Environment, Error, ErrorKind};
-use serde_json::{Map, Value as Json};
+use serde_json::{json, Map, Value as Json};
+use std::borrow::Cow;
+use std::path::Path;
 
 /// The steps one render may take (minijinja's fuel: about one unit per instruction the template executes, loop iterations
 /// included). The output of a render is bounded in bytes, but a template can loop without writing anything, and a render holds one
@@ -18,6 +20,9 @@ use serde_json::{Map, Value as Json};
 /// largest prompts the server admits (10,000 messages, 64 tools) cost the shipped templates a few million steps; this is ten
 /// times that or more, and is spent in about a second.
 pub const RENDER_FUEL: u64 = 50_000_000;
+
+/// The names under which a HuggingFace tokenizer hands its special tokens to its chat template (`special_tokens_map`).
+const SPECIAL_TOKENS: [&str; 7] = ["bos_token", "eos_token", "unk_token", "sep_token", "pad_token", "cls_token", "mask_token"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TemplateError {
@@ -300,6 +305,12 @@ impl LimitedText {
 pub struct ChatTemplate {
     env: Environment<'static>,
     source: String,
+    /// The tokenizer's special tokens the template reads, by name ([`ChatTemplate::read_special_tokens`]).
+    special_tokens: Map<String, Json>,
+    /// [`ChatTemplate::writes_arguments_by`].
+    argument_text: Option<fn(&str) -> String>,
+    /// [`ChatTemplate::string_roles`].
+    string_roles: Vec<&'static str>,
 }
 
 impl ChatTemplate {
@@ -326,8 +337,8 @@ impl ChatTemplate {
                 Ok(())
             }
         }
-        let mut ctx = kwargs.clone();
-        ctx.insert("messages".into(), messages.clone());
+        let mut ctx = self.context(kwargs);
+        ctx.insert("messages".into(), self.joined_text_parts(messages).into_owned());
         ctx.insert("add_generation_prompt".into(), Json::Bool(true));
         let tpl = self.env.get_template("chat").map_err(|e| TemplateError::Render(e.to_string()))?;
         let mut out = Bounded { out: Vec::new(), limit };
@@ -366,7 +377,112 @@ impl ChatTemplate {
             Ok(Value::from_safe_string(text))
         });
         env.add_template_owned("chat", source.to_string()).map_err(|e| TemplateError::Render(e.to_string()))?;
-        Ok(Self { env, source: source.to_string() })
+        let mut template =
+            Self { env, source: source.to_string(), special_tokens: Map::new(), argument_text: None, string_roles: Vec::new() };
+        template.string_roles = template.roles_that_need_a_string();
+        Ok(template)
+    }
+
+    /// The roles whose text this template loses when a client sends `content` as a list of text parts, although it reads the same text sent
+    /// as a string: it refuses the message, or writes nothing in its place. [`ChatTemplate::render`] joins such lists. Most templates have
+    /// none. Found when the template is loaded, by a trial conversation for each role.
+    pub fn string_roles(&self) -> &[&'static str] {
+        &self.string_roles
+    }
+
+    fn roles_that_need_a_string(&self) -> Vec<&'static str> {
+        const PROBE: &str = "text part probe";
+        let reaches = |role: &str, content: Json| {
+            let mut trial = json!([
+                {"role": "system", "content": "s"},
+                {"role": "user", "content": "u"},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "f", "arguments": {}}}]},
+                {"role": "tool", "tool_call_id": "call_1", "name": "f", "content": "t"},
+                {"role": "assistant", "content": "a"},
+                {"role": "user", "content": "u"},
+            ]);
+            // the last message of the role: templates shorten earlier replies
+            if let Some(message) = trial.as_array_mut().into_iter().flatten().rev().find(|m| m["role"] == role) {
+                message["content"] = content;
+            }
+            self.render(&trial, true, &Map::new()).is_ok_and(|text| text.contains(PROBE))
+        };
+        ["system", "user", "assistant", "tool"]
+            .into_iter()
+            .filter(|role| reaches(role, json!(PROBE)) && !reaches(role, json!([{"type": "text", "text": PROBE}])))
+            .collect()
+    }
+
+    /// `messages` with each list of text parts that the template would lose ([`ChatTemplate::string_roles`]) as one string, a line for each
+    /// part. A list that holds anything else is left to the template.
+    fn joined_text_parts<'a>(&self, messages: &'a Json) -> Cow<'a, Json> {
+        let text = |part: &Json| match part.get("type").and_then(Json::as_str) {
+            None | Some("text" | "input_text" | "output_text") => part.get("text").and_then(Json::as_str).map(str::to_string),
+            _ => None,
+        };
+        let joined = |message: &Json| -> Option<String> {
+            let role = message.get("role")?.as_str()?;
+            let parts = message.get("content")?.as_array().filter(|_| self.string_roles.contains(&role))?;
+            Some(parts.iter().map(text).collect::<Option<Vec<String>>>()?.join("\n"))
+        };
+        let texts: Vec<Option<String>> = messages.as_array().into_iter().flatten().map(joined).collect();
+        if texts.iter().all(Option::is_none) {
+            return Cow::Borrowed(messages);
+        }
+        let mut messages = messages.clone();
+        for (message, text) in messages.as_array_mut().into_iter().flatten().zip(texts) {
+            if let Some(text) = text {
+                message["content"] = Json::String(text);
+            }
+        }
+        Cow::Owned(messages)
+    }
+
+    /// Give the template the special tokens it reads by name (`{{ bos_token }}`, `{{ eos_token }}`), from the tokenizer's settings in the
+    /// pack folder `dir`, as `transformers` does. A name the tokenizer does not set stays undefined and renders as nothing, there and here.
+    /// A template that reads none of them needs no such file, and none is opened.
+    pub fn read_special_tokens(&mut self, dir: &Path) -> Result<(), String> {
+        let read = self.variables();
+        let names: Vec<&str> = SPECIAL_TOKENS.into_iter().filter(|n| read.contains(*n)).collect();
+        if names.is_empty() {
+            return Ok(());
+        }
+        let config = json_file(dir, "tokenizer_config.json")?.unwrap_or_default();
+        // an older pack keeps the tokens in a file of their own, which wins there
+        let older = match config.contains_key("added_tokens_decoder") {
+            true => Map::new(),
+            false => json_file(dir, "special_tokens_map.json")?.unwrap_or_default(),
+        };
+        for name in names {
+            // a token is its text, or an object with its text and how it is matched
+            let token = match older.get(name).or_else(|| config.get(name)) {
+                None | Some(Json::Null) => continue,
+                Some(Json::Object(token)) => token.get("content"),
+                other => other,
+            };
+            let text = token.and_then(Json::as_str).ok_or_else(|| format!("the tokenizer's {name} is not a token"))?;
+            self.special_tokens.insert(name.to_string(), Json::from(text));
+        }
+        Ok(())
+    }
+
+    /// For a template that looks into the text of a tool call's argument to decide how to write it (a CDATA section when the text holds
+    /// `<`): `text` returns what the template writes. Protected message data hides such characters from the template
+    /// (`chat_data::render_protected`), which then hands it the written form.
+    pub fn writes_arguments_by(mut self, text: fn(&str) -> String) -> Self {
+        self.argument_text = Some(text);
+        self
+    }
+
+    pub(crate) fn argument_text(&self) -> Option<fn(&str) -> String> {
+        self.argument_text
+    }
+
+    /// What the template reads besides the messages: the request's variables and the tokenizer's special tokens, which no request replaces.
+    fn context(&self, kwargs: &Map<String, Json>) -> Map<String, Json> {
+        let mut ctx = kwargs.clone();
+        ctx.extend(self.special_tokens.clone());
+        ctx
     }
 
     /// Render `messages` (OpenAI-style JSON) with the template. `kwargs` become top-level template variables
@@ -392,11 +508,8 @@ impl ChatTemplate {
         add_generation_prompt: bool,
         kwargs: &Map<String, Json>,
     ) -> Result<String, TemplateError> {
-        let mut ctx = Map::new();
-        for (k, v) in kwargs {
-            ctx.insert(k.clone(), v.clone());
-        }
-        ctx.insert("messages".into(), messages.clone());
+        let mut ctx = self.context(kwargs);
+        ctx.insert("messages".into(), self.joined_text_parts(messages).into_owned());
         ctx.insert("add_generation_prompt".into(), Json::Bool(add_generation_prompt));
         let tpl = self.env.get_template("chat").map_err(|e| TemplateError::Render(e.to_string()))?;
         let result = if let Some(limit) = current_render_limit() {
@@ -420,6 +533,16 @@ impl ChatTemplate {
             _ => TemplateError::Render(format!("{e:#}")),
         })
     }
+}
+
+/// The JSON object in the file `name` of `dir`; `None` when there is no such file.
+fn json_file(dir: &Path, name: &str) -> Result<Option<Map<String, Json>>, String> {
+    let text = match std::fs::read_to_string(dir.join(name)) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{name}: {e}")),
+    };
+    serde_json::from_str(&text).map(Some).map_err(|e| format!("{name}: {e}"))
 }
 
 /// Identifiers a Jinja template reads before (or without) assigning them, by a lexical scan of its `{{ }}` and `{% %}` tags: string

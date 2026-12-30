@@ -52,17 +52,27 @@ impl RowRecords {
     pub fn from_rows(rows: &[Vec<f32>], prompt: &[u32]) -> Self {
         let mut out = Self::new(rows.first().map_or(0, |r| r.len().min(RECORD_TOP)));
         for (i, row) in rows.iter().enumerate() {
-            let peak = row.iter().fold(f64::NEG_INFINITY, |a, &v| a.max(v as f64));
-            let lse = if peak.is_finite() { peak + row.iter().map(|&v| (v as f64 - peak).exp()).sum::<f64>().ln() } else { peak };
-            out.lse.push(lse as f32);
-            out.chosen.push(prompt.get(i + 1).and_then(|&t| row.get(t as usize)).copied().unwrap_or(f32::NEG_INFINITY));
-            let mut order: Vec<u32> = (0..row.len() as u32).collect();
-            order.sort_by(|&a, &b| row[b as usize].total_cmp(&row[a as usize]).then(a.cmp(&b)));
-            order.truncate(out.k);
-            out.top_logits.extend(order.iter().map(|&t| row[t as usize]));
-            out.top_ids.extend(order);
+            out.push_row(row, prompt.get(i + 1).copied());
         }
         out
+    }
+    /// Append the record of one full row, reduced on the host in f64; `next` is the prompt token the row predicts, `None` after the last. For a
+    /// backend whose rows come back in full: reduced one at a time they need no more memory than the block they came in, while a prompt's rows kept
+    /// together take 4 bytes a token of the vocabulary each.
+    pub fn push_row(&mut self, row: &[f32], next: Option<u32>) {
+        let peak = row.iter().fold(f64::NEG_INFINITY, |a, &v| a.max(v as f64));
+        let lse = if peak.is_finite() { peak + row.iter().map(|&v| (v as f64 - peak).exp()).sum::<f64>().ln() } else { peak };
+        self.lse.push(lse as f32);
+        self.chosen.push(next.and_then(|t| row.get(t as usize)).copied().unwrap_or(f32::NEG_INFINITY));
+        let by_rank = |a: &u32, b: &u32| row[*b as usize].total_cmp(&row[*a as usize]).then(a.cmp(b));
+        let mut order: Vec<u32> = (0..row.len() as u32).collect();
+        if self.k < order.len() {
+            order.select_nth_unstable_by(self.k, by_rank);
+            order.truncate(self.k);
+        }
+        order.sort_unstable_by(by_rank);
+        self.top_logits.extend(order.iter().map(|&t| row[t as usize]));
+        self.top_ids.extend(order);
     }
 }
 pub struct ScoreStep {

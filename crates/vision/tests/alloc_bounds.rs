@@ -7,7 +7,7 @@
 //! blocking pool, with no global limit on how many requests do so at once): a decoded image costs at most `BYTES_PER_PIXEL` bytes of peak heap
 //! per pixel of the limit (`decode::MAX_DECODED_PIXELS`), and an image over the limit costs nothing but its header. PNG, JPEG and WebP.
 
-use gb_vision::decode::{self, MAX_DECODED_PIXELS};
+use gb_vision::decode::{self, MAX_DECODED_PIXELS, MAX_DECODED_SIDE};
 use gb_vision::rgb_decode::{decode_rgb, AlphaPolicy};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -224,8 +224,15 @@ fn lossless(w: u32, h: u32, alpha: bool) -> Vec<u8> {
 
 #[test]
 fn decode_bombs_are_refused_before_they_are_allocated_and_the_rest_is_bounded() {
-    // 1. a PNG whose header promises 4 billion pixels: refused at the header
-    for (w, h) in [(65536u32, 65536u32), (0x7fff_ffff, 0x7fff_ffff), (MAX_DECODED_PIXELS as u32 / 8192 + 1, 8192)] {
+    // 1. a PNG whose header promises 4 billion pixels: refused at the header. So are one pixel wide at the pixel limit, whose resize table
+    // alone would be 1 GiB, and a side one over the limit
+    for (w, h) in [
+        (65536u32, 65536u32),
+        (0x7fff_ffff, 0x7fff_ffff),
+        (MAX_DECODED_PIXELS as u32 / 8192 + 1, 8192),
+        (1, MAX_DECODED_PIXELS as u32),
+        (MAX_DECODED_SIDE as u32 + 1, 1),
+    ] {
         let b = png(w, h, 1, &[]);
         let (r, peak, secs) = peak_of(|| decode::decode(&b));
         show(&format!("png header {w}x{h}"), peak, secs, "refused");
@@ -245,6 +252,18 @@ fn decode_bombs_are_refused_before_they_are_allocated_and_the_rest_is_bounded() 
     assert_eq!(r.map(|i| (i.width, i.height)), Ok((side, side)));
     assert!(peak <= BYTES_PER_PIXEL * MAX_DECODED_PIXELS, "peak {} MiB over {} bytes a pixel", peak / MIB, BYTES_PER_PIXEL);
     assert!(secs < 30.0, "{secs} s");
+
+    // the longest side decodes, and shrinking it (to 5,334 rows of 42 pixels here) costs a table of 16 bytes a pixel, 1 MiB, and one
+    // intermediate of 42 x 65,536 pixels, 8 MiB
+    let long = png(1, MAX_DECODED_SIDE as u32, MAX_DECODED_SIDE * 2, &[]);
+    let img = decode::decode(&long).unwrap();
+    assert_eq!((img.width, img.height), (1, MAX_DECODED_SIDE));
+    let pp = gb_vision::dsv4::Dsv4Preprocessing::pack_defaults(256);
+    let (r, peak, secs) = peak_of(|| gb_vision::preprocessor::ImagePreprocessor::preprocess(&pp, &img));
+    show("resizing 1 x 65536 (DeepSeek, 256 tokens)", peak, secs, "resized");
+    let r = r.unwrap();
+    assert!(r.size.1 < MAX_DECODED_SIDE / 8, "it was shrunk: {:?}", r.size);
+    assert!(peak < 16 * MIB, "{} MiB", peak / MIB);
 
     // 3. an IDAT that inflates to far more than the image holds (a 64 x 64 image, 512 MiB of zeros): bounded by the image, not by the stream
     let bomb = png(64, 64, 512 * MIB, &[]);

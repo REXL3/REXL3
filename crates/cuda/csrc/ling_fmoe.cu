@@ -2382,6 +2382,16 @@ GB_EXPORT size_t gb_ling_fmoep_workspace_bytes(int max_tokens, int top_k, int NE
     return p_layout(nullptr, max_tokens, top_k, NE, H, I).total;
 }
 
+// Where the prefill workspace's per-call scratch starts: everything from `xd` on (the rotated and down-projected entries and the fp32
+// down outputs) is written before it is read in every call and carries nothing between calls, unlike the head (the expert counters,
+// which the group path keeps at zero between calls, and the index arrays). A decode window, which never runs the prefill MoE, may lend
+// the bytes from here to the end to another kernel of its own (the split attention's parts).
+GB_EXPORT size_t gb_ling_fmoep_scratch_offset(int max_tokens, int top_k, int NE, int H, int I) {
+    if (max_tokens < 1 || top_k < 1 || NE < 1) return 0;
+    const PWs w = p_layout(reinterpret_cast<char*>(256), max_tokens, top_k, NE, H, I);
+    return (size_t)(reinterpret_cast<char*>(w.xd) - reinterpret_cast<char*>(256));
+}
+
 // Prefill MoE: out [T][H] bf16 from x [T][H] bf16, router logits [T][NE] (bf16 or fp32, `logits_f32`) and the
 // shared expert gated by sigmoid(shared_gate [T] bf16). Same tables as gb_fmoe_forward (ktab holds K2, 2..16).
 // T <= max_tokens, NE <= 512, top_k <= 16, H % 256 == 0, I % 128 == 0. Routing and SwiGLU clamps as

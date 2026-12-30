@@ -128,11 +128,6 @@ fn budget_for(
 /// The backend over the model surface a single rank or a group leader shares ([`Dsv41Runtime`]): the plain
 /// [`Dsv41Model`] on one node, the lockstep leader on rank 0 of a tensor-parallel group (every state-changing call
 /// below is forwarded to the followers and applied on both ranks — the backend is the same code either way).
-struct ScoreSlot {
-    all_rows: bool,
-    records: Option<gb_engine::score::RowRecords>,
-}
-
 pub struct Dsv41Backend<R: Dsv41Runtime = Dsv41Model> {
     pub m: R,
     /// The first recoverable error since `take_error` last ran.
@@ -141,10 +136,8 @@ pub struct Dsv41Backend<R: Dsv41Runtime = Dsv41Model> {
     fatal: Option<BackendError>,
     /// Rows of one prefill slice.
     chunk: usize,
-    /// Score requests in flight by slot. Single-node all-rows requests carry compact records; TP keeps full rows below.
-    scores: std::collections::BTreeMap<usize, ScoreSlot>,
-    /// Original TP full-row readout, retained separately because the trait's legacy getter has no slot argument.
-    score_rows: Vec<Vec<f32>>,
+    /// Score requests in flight by slot: the compact records of an all-rows request, `None` for a last-row one.
+    scores: std::collections::BTreeMap<usize, Option<gb_engine::score::RowRecords>>,
     spec: SpecMode,
     drafting: bool,
     /// The tree round `step_tree` planned and verified, until its `commit_path` (or the next round, or the
@@ -267,7 +260,6 @@ impl<R: Dsv41Runtime> Dsv41Backend<R> {
             fatal: None,
             chunk,
             scores: Default::default(),
-            score_rows: Vec::new(),
             spec: SpecMode::Auto,
             drafting: false,
             tree: None,
@@ -587,8 +579,8 @@ fn engram_ahead() -> bool {
 
 impl<R: Dsv41Runtime> Backend for Dsv41Backend<R> {
     /// A step's rows are read from the head output (`head_out`, f16; the DSpark draft round writes buffers of its own); a prompt's last
-    /// row and a tree step's rows are kept on the host as their head writes them. On a two-node group all of it is the leader's own
-    /// (the `lm_head` is replicated): nothing is forwarded.
+    /// row and a tree step's rows are kept on the host as their head writes them. On a two-node group each rank computes half of the
+    /// head, so the leader reads a row together with its follower (`Dsv41Call::HeadRow`) and keeps the rows for both.
     fn full_rows(&self) -> gb_engine::FullRows {
         if self.m.host_rows().is_some() {
             gb_engine::FullRows::Readable
@@ -654,7 +646,7 @@ impl<R: Dsv41Runtime> Backend for Dsv41Backend<R> {
     }
 
     fn score_rows_supported(&self) -> bool {
-        // Single-node requests return compact records; a TP group keeps the original full-row readout. Both read out in 64-row
+        // Every readout returns compact records: reduced on the device by one node, on the host by a TP group. Both read out in 64-row
         // tiles, so a build whose chunk cannot hold one refuses the readout (`readout_refusal`); generation is unchanged.
         self.score_rows_refusal().is_none()
     }
@@ -664,23 +656,15 @@ impl<R: Dsv41Runtime> Backend for Dsv41Backend<R> {
     }
 
     fn score_begin(&mut self, slot: usize, all_rows: bool) {
-        if all_rows {
-            self.score_rows.clear();
-        }
-        let records = (all_rows && self.m.row_records_supported())
-            .then(|| gb_engine::score::RowRecords::new(gb_engine::score::RECORD_TOP.min(self.m.vocab_size())));
-        self.scores.insert(slot, ScoreSlot { all_rows, records });
-    }
-
-    fn take_score_rows(&mut self) -> Vec<Vec<f32>> {
-        std::mem::take(&mut self.score_rows)
+        let records = all_rows.then(|| gb_engine::score::RowRecords::new(gb_engine::score::RECORD_TOP.min(self.m.vocab_size())));
+        self.scores.insert(slot, records);
     }
 
     fn take_score_records(&mut self, slot: usize) -> Option<gb_engine::score::RowRecords> {
-        self.scores.remove(&slot).and_then(|s| s.records)
+        self.scores.remove(&slot).flatten()
     }
 
-    /// One score slice. A per-slot all-rows request appends compact device records; a last-row request reads only the
+    /// One score slice. A per-slot all-rows request appends compact records; a last-row request reads only the
     /// prompt's final full row for decisions scoring.
     fn score_slice(
         &mut self,
@@ -695,10 +679,10 @@ impl<R: Dsv41Runtime> Backend for Dsv41Backend<R> {
         self.settle();
         let n = prompt.len();
         let cuts = if self.prefix.is_some() { cuts } else { &[] };
-        let Some(score) = self.scores.get(&slot) else {
+        let Some(records) = self.scores.get(&slot) else {
             return Err(gb_engine::score::unsupported_backend());
         };
-        let all_rows = score.all_rows;
+        let all_rows = records.is_some();
         if all_rows {
             // Defence in depth: the engine refuses such a request at validation, before any slot is reserved.
             if let Some(why) = self.score_rows_refusal() {
@@ -748,17 +732,25 @@ impl<R: Dsv41Runtime> Backend for Dsv41Backend<R> {
                         let end = (at + super::model::HEAD_ROWS).min(seg_end);
                         let chosen: Vec<i32> = (at..end).map(|i| prompt.get(i + 1).map_or(-1, |&t| t as i32)).collect();
                         let need_last_logits = seg_end == n && end == seg_end;
-                        let rec = self.scores.get_mut(&slot).and_then(|s| s.records.as_mut()).expect("single-node records");
+                        let rec = self.scores.get_mut(&slot).and_then(Option::as_mut).expect("a readout's records");
                         let last = self.m.prefill_record_rows(slot, at, &prompt[at..end], &chosen, need_last_logits, rec)?;
                         rows_out.push(last);
                         at = end;
                     }
                 } else if all_rows {
-                    // Preserve the TP group's original served path: every row comes back in full for host f64 reduction.
+                    // A TP group returns every row in full (half a MiB each). Reduce each tile here: a prompt's rows kept together would take
+                    // 15 GiB at 30,000 tokens.
                     let mut at = cur;
                     while at < seg_end {
                         let end = (at + super::model::HEAD_ROWS).min(seg_end);
-                        rows_out.extend(self.m.prefill_logits_rows(slot, at, &prompt[at..end])?);
+                        let mut rows = self.m.prefill_logits_rows(slot, at, &prompt[at..end])?;
+                        let rec = self.scores.get_mut(&slot).and_then(Option::as_mut).expect("a readout's records");
+                        for (i, row) in rows.iter().enumerate() {
+                            rec.push_row(row, prompt.get(at + i + 1).copied());
+                        }
+                        if end == n {
+                            rows_out.extend(rows.pop());
+                        }
                         at = end;
                     }
                 } else if seg_end == n {
@@ -793,9 +785,6 @@ impl<R: Dsv41Runtime> Backend for Dsv41Backend<R> {
         };
         match run(&mut taken, &mut captured) {
             Ok(rows) => {
-                if all_rows && !self.m.row_records_supported() {
-                    self.score_rows.extend(rows.iter().cloned());
-                }
                 let last = rows.last().cloned().unwrap_or_default();
                 Ok(gb_engine::score::ScoreStep { done: slice_end, row: (slice_end == n).then_some(last), captured })
             }
@@ -1116,12 +1105,8 @@ impl<R: Dsv41Runtime> Backend for Dsv41Backend<R> {
     }
 
     fn release(&mut self, slot: usize) {
-        // A cancelled or failed TP readout leaves its rows in the shared vector: drop them once no other TP readout is in flight
-        // (concurrent TP readouts still share the vector; a per-slot map is the follow-up).
-        let tp_readout = self.scores.remove(&slot).is_some_and(|s| s.all_rows && s.records.is_none());
-        if tp_readout && !self.scores.values().any(|s| s.all_rows && s.records.is_none()) {
-            self.score_rows.clear();
-        }
+        // a cancelled or failed readout leaves its records behind
+        self.scores.remove(&slot);
         if slot == 0 {
             self.tree = None;
         }

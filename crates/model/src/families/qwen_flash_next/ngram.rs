@@ -3,7 +3,9 @@
 //! `NgramTable::open(dir, cfg)` mmaps only the n-gram safetensors file (the stored rows when the pack
 //! has them, `inventory::ngram_file`, else the coded table), validates its metadata,
 //! and keeps the rows on the host; `gather(history, 2, output)` returns interleaved u16 words
-//! for the PLE device decoder. `row_ids` is pure and shared by the oracle test. `warm` streams
+//! for the PLE device decoder. Rows that are not in memory are read from the disk side by side: a prompt
+//! chunk's by several threads, a reply step's by asking for all of them before the first is copied
+//! (`request_rows`). `row_ids` is pure and shared by the oracle test. `warm` streams
 //! the whole file on a completion-tracked worker. Before ready (`REXL3_NGRAM_WARM=1`), readiness
 //! waits for its successful completion (`finish_warm` / `warm_preflight`), so cold mapped-table
 //! faults never hit the first decode rounds. In the background (`background`, or `auto` when the
@@ -263,6 +265,10 @@ const READAHEAD_THREADS: usize = 8;
 /// Set while a read-ahead worker runs (one table a process).
 static READAHEAD_BUSY: AtomicBool = AtomicBool::new(false);
 
+/// Rows [`NgramTable::request_rows`] asked for on this thread.
+#[cfg(test)]
+thread_local!(static ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
 /// Heads a gather keeps its row ids on the stack for. Every Flash-Next and Qwen4-MoE table has 16 (`(ngram_size - 1) * heads_per_ngram`); a
 /// wider table gets one buffer hoisted above the gather's loop, so it allocates once per gather, never per position.
 const STACK_HEADS: usize = 32;
@@ -481,6 +487,7 @@ impl NgramTable {
         // fills its own positions' rows with the same bytes, so the result is the one-thread gather's.
         let threads = if n >= GATHER_PARALLEL_FROM { GATHER_THREADS } else { 1 };
         if threads == 1 {
+            self.request_rows(history, ctx);
             return self.gather_rows(history, ctx, 0, out);
         }
         let span = n.div_ceil(threads);
@@ -550,6 +557,52 @@ impl NgramTable {
         std::hint::black_box(sink);
     }
 
+    /// Asks Linux (`MADV_WILLNEED`) to start reading the pages under the rows of `history`'s positions (after `ctx` context tokens) and
+    /// returns without waiting for them. The rows of a reply step (16 a position) lie all over the table: copied one after another, each row
+    /// that is not in memory waits for the disk alone, about 0.25 ms on a GB10's drive; asked for together, the waits overlap. Only advice
+    /// is given: nothing is copied here, and a request the kernel turns down costs no more than the wait it would have saved. Once the whole
+    /// table has been read into memory ([`Self::warm`]) nothing is asked. Returns how many rows were asked for.
+    fn request_rows(&self, history: &[u32], ctx: usize) -> usize {
+        if self.warm.get().is_some_and(|h| matches!(h.done(), Some(Ok(())))) {
+            return 0;
+        }
+        // SAFETY: a query of a system constant.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize;
+        let row_bytes = self.words * 2;
+        let mut on_stack = [0i64; STACK_HEADS];
+        let mut hoisted = Vec::new();
+        let ids = self.id_buffer(&mut on_stack, &mut hoisted);
+        let mut asked = 0;
+        for q in ctx..history.len() {
+            if self.row_ids(history[q], history[q - 1], history[q - 2], ids).is_err() {
+                break; // the gather that follows reports it
+            }
+            for &id in ids.iter() {
+                let at = self.base + id as usize * row_bytes;
+                if at + row_bytes > self.map.len {
+                    continue;
+                }
+                let start = at / page * page;
+                // SAFETY: `start..at + row_bytes` lies in this live, page-aligned mapping, and the advice changes no byte of it.
+                unsafe { libc::madvise(self.map.ptr.add(start).cast_mut().cast(), at + row_bytes - start, libc::MADV_WILLNEED) };
+                asked += 1;
+            }
+        }
+        #[cfg(test)]
+        ASKED.with(|n| n.set(n.get() + asked));
+        asked
+    }
+
+    /// The buffer a position's row ids go into: on the stack for a table of up to [`STACK_HEADS`] heads, else `hoisted`, allocated once.
+    fn id_buffer<'a>(&self, on_stack: &'a mut [i64; STACK_HEADS], hoisted: &'a mut Vec<i64>) -> &'a mut [i64] {
+        if self.heads <= STACK_HEADS {
+            &mut on_stack[..self.heads]
+        } else {
+            hoisted.resize(self.heads, 0);
+            &mut hoisted[..]
+        }
+    }
+
     /// The rows of positions `first..first + out.len() / (heads * words)` (after `ctx` context tokens of `history`) into `out`. One buffer of
     /// row ids serves the whole gather (on the stack for a table of up to [`STACK_HEADS`] heads), so no position allocates, and each row's
     /// words go in through [`copy_row_words`].
@@ -558,12 +611,7 @@ impl NgramTable {
         let row_bytes = self.words * 2;
         let mut on_stack = [0i64; STACK_HEADS];
         let mut hoisted = Vec::new();
-        let ids: &mut [i64] = if self.heads <= STACK_HEADS {
-            &mut on_stack[..self.heads]
-        } else {
-            hoisted.resize(self.heads, 0);
-            &mut hoisted[..]
-        };
+        let ids = self.id_buffer(&mut on_stack, &mut hoisted);
         for (p, dst) in out.chunks_exact_mut(self.heads * self.words).enumerate() {
             let q = first + p + ctx;
             self.row_ids(history[q], history[q - 1], history[q - 2], ids)?;

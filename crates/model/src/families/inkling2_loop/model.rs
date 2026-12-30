@@ -219,18 +219,23 @@ pub struct Inkling2Model {
     /// The zero-replay rollback buffers, allocated by [`Inkling2Model::enable_round_rewind`] (a drafting backend). `None`: no
     /// verify round records its windows.
     pub round_rewind: Option<RoundRewind>,
-    /// The logits rows kept on the host for slots whose request reads full rows (`HostRows::watch`): entry `(slot, 0)` is the
-    /// finished prompt's last row, `(slot, 1 + r)` row `r` of the slot's request in the last step (each pass of a step overwrites the
-    /// head buffer, so a watched slot's rows are downloaded as its passes emit them). A slot nobody watches costs nothing.
-    pub host_rows: crate::full_row::HostRows,
-    /// While a watched request's passes run (`begin_stash` .. `end_stash`): its slot and the next step row.
-    stash_cursor: Option<(usize, usize)>,
+    /// The head's rows a request may still read: every pass writes `scratch.logits` anew, so the rows of a watched slot go to the host
+    /// before the next pass does, and the last pass's rows are read from the buffer. A slot nobody watches costs nothing.
+    pub head_rows: crate::head_rows::HeadRows,
+    /// The request whose passes run now, its index in the step and its slot ([`Inkling2Model::begin_request`]).
+    request: Option<(usize, usize)>,
 }
 
 /// How the head's rows sit in `scratch.logits`: f32 at the padded head width, the first `unpadded_vocab` columns the vocabulary
 /// (the softcap and the top-k read those).
 pub fn head_layout(cfg: &Inkling2Config) -> crate::full_row::RowLayout {
     crate::full_row::RowLayout { dtype: crate::full_row::RowDtype::F32, stride: cfg.lm_head_width(), valid: cfg.unpadded_vocab }
+}
+
+/// Row `i` of the head's output, widened to f32: the values its top-k was cut from.
+fn read_head(scratch: &Scratch, stream: &Stream, cfg: &Inkling2Config, i: usize) -> Result<Vec<f32>, CudaError> {
+    stream.sync()?;
+    crate::full_row::read_row(&scratch.logits, i, head_layout(cfg))
 }
 
 /// `REXL3_INKLING2_ROUTE_CENSUS=1`: the fast MoE path counts the distinct experts among a visit's router picks ([`route_census_line`]).
@@ -410,7 +415,7 @@ impl Inkling2Model {
         if let (Some(ds_w), Some(ds_sc)) = (weights.dspark.as_ref(), dspark_scratch.as_mut()) {
             dspark::build_fold(&cfg, ds_w, &weights.unembed, ds_sc, &mut scratch.exl3_ws, &stream)?;
         }
-        let host_rows = crate::full_row::HostRows::new(state.slots, head_layout(&cfg));
+        let head_rows = crate::head_rows::HeadRows::new(state.slots, head_layout(&cfg));
         Ok(Self {
             cfg,
             schedule,
@@ -436,8 +441,8 @@ impl Inkling2Model {
             decode_graphs: GraphLru::new(GRAPH_CACHE_CAP),
             decode_graph_refused: HashSet::new(),
             round_rewind: None,
-            host_rows,
-            stash_cursor: None,
+            head_rows,
+            request: None,
         })
     }
 
@@ -588,39 +593,31 @@ impl Inkling2Model {
         piece_cap_for(self.scratch.max_rows)
     }
 
-    /// The passes that run until [`Inkling2Model::end_stash`] are `slot`'s request of this step: when `slot` is watched, their emitted
-    /// rows are kept on the host, in order (the slot's last step rows forgotten first). Nothing happens for a slot nobody watches.
-    pub fn begin_stash(&mut self, slot: usize) {
-        if self.host_rows.watched(slot) {
-            self.host_rows.forget_from(slot, 1);
-            self.stash_cursor = Some((slot, 0));
-        }
+    /// The passes that run until [`Inkling2Model::end_request`] are those of request `req` of this step, for `slot`.
+    pub fn begin_request(&mut self, req: usize, slot: usize) {
+        self.request = Some((req, slot));
     }
 
-    pub fn end_stash(&mut self) {
-        self.stash_cursor = None;
+    pub fn end_request(&mut self) {
+        self.request = None;
     }
 
-    /// Keep the `out_rows` rows the pass just emitted (rows `0..out_rows` of `scratch.logits`) as the open request's next step rows.
-    /// Outside [`Inkling2Model::begin_stash`] of a watched slot (a prompt pass, a rollback replay, a neutral request) nothing happens.
-    fn stash_emitted(&mut self, out_rows: usize) -> Result<(), CudaError> {
-        let Some((slot, next)) = self.stash_cursor else { return Ok(()) };
-        for i in 0..out_rows {
-            self.host_rows.keep(slot, 1 + next + i, &self.scratch.logits, i, &self.stream)?;
-        }
-        self.stash_cursor = Some((slot, next + out_rows));
-        Ok(())
+    /// A pass is about to write the head's output: the rows in it that a request may still read go to the host.
+    fn before_head(&mut self) -> Result<(), CudaError> {
+        let Self { head_rows, scratch, stream, cfg, .. } = self;
+        head_rows.before_pass(|i| read_head(scratch, stream, cfg, i))
+    }
+
+    /// Row `row` of request `req` of the last step.
+    pub fn step_row(&self, req: usize, row: usize) -> Result<Vec<f32>, String> {
+        let fetch = |i| read_head(&self.scratch, &self.stream, &self.cfg, i).map_err(|e| e.to_string());
+        self.head_rows.step_row(req, row, fetch)
     }
 
     /// Keep the last pass's row 0 (a prompt's last row) as `slot`'s finished prompt row, when `slot` is watched.
     pub fn keep_prompt_row(&mut self, slot: usize) -> Result<(), CudaError> {
-        self.host_rows.keep(slot, 0, &self.scratch.logits, 0, &self.stream)?;
-        Ok(())
-    }
-
-    /// Drop `slot`'s kept rows (its sequence ended or restarted).
-    pub fn forget_rows(&mut self, slot: usize) {
-        self.host_rows.forget(slot);
+        let Self { head_rows, scratch, stream, cfg, .. } = self;
+        head_rows.prompt_ended(slot, || read_head(scratch, stream, cfg, 0))
     }
 
     /// The head's f32 logits of the last `rows` emitted rows of the last pass, padded columns dropped: `[rows][unpadded_vocab]`.
@@ -1079,6 +1076,9 @@ impl Inkling2Model {
         // 1-5. Embedding, every layer, the head. An emitting decode pass of up to `GRAPH_MAX_ROWS` rows with no images replays its captured
         // graph: after the uploads above, its only host work is the launch and the two top-k downloads below. A prompt pass always runs
         // eagerly (the graphs hold the decode arithmetic and are keyed without the kind).
+        if emit {
+            self.before_head()?;
+        }
         if kind == PassKind::Decode && images.is_empty() && emit && rows <= GRAPH_MAX_ROWS {
             self.decode_pass_graphed(slot, start_pos, rows, k_cand, all_rows)?;
         } else {
@@ -1100,7 +1100,9 @@ impl Inkling2Model {
         }
         self.mark_absorbed(slot, start_pos, rows);
         let out_rows = if all_rows { rows } else { 1 };
-        self.stash_emitted(out_rows)?;
+        if let Some((req, slot)) = self.request {
+            self.head_rows.wrote(req, slot, out_rows, 0);
+        }
         self.stage.sync(&self.stream)?;
 
         let mut ids_host = vec![0i32; out_rows * k_cand];
@@ -2003,6 +2005,7 @@ impl Inkling2Model {
         put(stage, &mut self.scratch.token_ids, &tok_i32, st)?;
         put(stage, &mut self.scratch.positions, &pos_i32, st)?;
         put(stage, &mut self.scratch.slot_ids, &slot_i32, st)?;
+        self.before_head()?;
         self.row_slots = true;
         let ran = self.decode_pass_graphed(BATCH_KEY_SLOT, 0, n, k_cand, true);
         self.row_slots = false;
@@ -2012,14 +2015,6 @@ impl Inkling2Model {
             self.state.pending_rows[slot] = 1;
         }
         self.batched_passes[n] += 1;
-        // row i of the batched pass is the one row of `rows[i]`'s slot: a watched slot's step row 0
-        if self.host_rows.any() {
-            for (i, &(slot, _, _)) in rows.iter().enumerate() {
-                if self.host_rows.keep(slot, 1, &self.scratch.logits, i, &self.stream)? {
-                    self.host_rows.forget_from(slot, 2);
-                }
-            }
-        }
         self.stage.sync(&self.stream)?;
         let mut ids_host = vec![0i32; n * k_cand];
         let mut vals_host = vec![0f32; n * k_cand];

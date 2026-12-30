@@ -4,7 +4,7 @@
 //!                 [--served-model-name NAME] [--backend mock|cuda] [--slots 8] [--spec auto|mtp|copy|none] [--no-drafts] [--allow-unvalidated-pack]
 //!                 [--chat-format ID] [--verify-pack] [--no-spec-tree] [--queue-depth 64] [--queue-timeout 300] [--shutdown-grace 8]
 //!                 [--header-read-timeout 30] [--body-read-timeout 30] [--allowed-host NAME ...] [--api-key-file PATH]
-//!                 [--allow-keyless-network-bind]
+//!                 [--allow-keyless-network-bind] [--log-requests]
 //!                 [--prefix-cache on|off|pool] [--prefix-cache-mib N]
 //!                 [--tp-ranks N --tp-rank 0..N-1 --tp-peer HOST:PORT]
 //!     rexl3-serve --version
@@ -63,6 +63,8 @@ struct Args {
     api_key_file: Option<PathBuf>,
     /// `--allow-keyless-network-bind`: serve on a non-loopback `--host` without an API key (refused otherwise).
     allow_keyless_network_bind: bool,
+    /// `--log-requests`: one line in the log when a generation ends: its id, how it ended, tokens and times (`observability::RequestLine`).
+    log_requests: bool,
     draft: Option<PathBuf>,
     host: String,
     port: u16,
@@ -227,6 +229,7 @@ fn parse_from(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         allowed_hosts: Vec::new(),
         api_key_file: None,
         allow_keyless_network_bind: false,
+        log_requests: false,
         draft: None,
         host: "127.0.0.1".into(),
         port: 8889,
@@ -300,6 +303,7 @@ fn parse_from(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--allowed-host" => a.allowed_hosts.push(val("--allowed-host")?),
             "--api-key-file" => a.api_key_file = Some(PathBuf::from(val("--api-key-file")?)),
             "--allow-keyless-network-bind" => a.allow_keyless_network_bind = true,
+            "--log-requests" => a.log_requests = true,
             "--max-body-mib" => a.request_limits.body_bytes = mib(&val(&k)?, &k)?,
             "--max-total-request-mib" => a.request_limits.total_bytes = mib(&val(&k)?, &k)?,
             "--max-rendered-prompt-mib" => {
@@ -1126,7 +1130,7 @@ async fn serve_main() {
             if !e.is_empty() {
                 eprintln!("error: {e}");
             }
-            eprintln!("usage: rexl3-serve --model DIR [--draft DIR] [--port 8889] [--host 127.0.0.1] [--allowed-host NAME ...] [--body-read-timeout 30] [--api-key-file PATH] [--allow-keyless-network-bind] [--max-model-len N] [--served-model-name NAME] [--backend mock|cuda] [--slots N (default 8; fewer when the box holds fewer, unless the flag is given)] [--spec auto|mtp|copy|none] [--no-drafts] [--default-max-tokens N (0 = whole window)] [--default-thinking off|template (default off: a request that names neither enable_thinking nor reasoning_effort does not think; template: the chat template's own default)] [--default-reasoning-effort LEVEL (a request that names no effort and does not turn thinking off gets this level; a request that names an effort or sets enable_thinking false keeps its own)] [--reasoning-unverified (offer declared reasoning controls the template check refuses)] [--sampling-defaults FILE (the profile's per-mode sampling defaults, runtimes/SCHEMA.md)] [--kv-tokens N] [--kv-headroom-tokens N (0)] [--prefill-chunk N] [--window-rows N (up to 128)] [--no-vision] [{kv}] [--max-image-tokens N] [--max-images-per-request N (default 4)] [--no-video] [--max-video-frames N (32)] [--max-video-tokens N (4096)] [--video-pruning-rate Q (0 = off)] [--video-evs-strict] [--chat-format ID] [--allow-unvalidated-pack] [--intervention DIR (refused: not applied in this build)] [--verify-pack] [--no-spec-tree] [--prefix-cache on|off|pool] [--prefix-cache-mib N] [--tp-ranks N (2 or more) --tp-rank 0..N-1 --tp-peer HOST:PORT (rank 0's rendezvous address, the same on every rank; REXL3_TP_RANKS, REXL3_TP_RANK, REXL3_TP_PEER) [--tp-connect-timeout SECS (default 900)] [--tp-ready-timeout SECS (default 1800)] [--tp-peer-timeout SECS (default 15)]] [--queue-depth N] [--queue-timeout SECS] [--admission-backfill-rounds N (strict FIFO when omitted)] [--request-timeout SECS (default 1800)] [--write-stall SECS (default 30)] [--heartbeat-stale-secs SECS (default 60)] [--loading-budget SECS (default 1800)] [--prefill-budget SECS (default 1800)] [--header-read-timeout SECS (default 30)] [--shutdown-grace SECS] [--unready-after N] [--exit-after N] [--mock SPEC (test only)]", kv = gb_server::kv_dtype::USAGE);
+            eprintln!("usage: rexl3-serve --model DIR [--draft DIR] [--port 8889] [--host 127.0.0.1] [--allowed-host NAME ...] [--body-read-timeout 30] [--api-key-file PATH] [--allow-keyless-network-bind] [--log-requests (one line per finished generation: id, end, tokens, times; never text)] [--max-model-len N] [--served-model-name NAME] [--backend mock|cuda] [--slots N (default 8; fewer when the box holds fewer, unless the flag is given)] [--spec auto|mtp|copy|none] [--no-drafts] [--default-max-tokens N (0 = whole window)] [--default-thinking off|template (default off: a request that names neither enable_thinking nor reasoning_effort does not think; template: the chat template's own default)] [--default-reasoning-effort LEVEL (a request that names no effort and does not turn thinking off gets this level; a request that names an effort or sets enable_thinking false keeps its own)] [--reasoning-unverified (offer declared reasoning controls the template check refuses)] [--sampling-defaults FILE (the profile's per-mode sampling defaults, runtimes/SCHEMA.md)] [--kv-tokens N] [--kv-headroom-tokens N (0)] [--prefill-chunk N] [--window-rows N (up to 128)] [--no-vision] [{kv}] [--max-image-tokens N] [--max-images-per-request N (default 4)] [--no-video] [--max-video-frames N (32)] [--max-video-tokens N (4096)] [--video-pruning-rate Q (0 = off)] [--video-evs-strict] [--chat-format ID] [--allow-unvalidated-pack] [--intervention DIR (refused: not applied in this build)] [--verify-pack] [--no-spec-tree] [--prefix-cache on|off|pool] [--prefix-cache-mib N] [--tp-ranks N (2 or more) --tp-rank 0..N-1 --tp-peer HOST:PORT (rank 0's rendezvous address, the same on every rank; REXL3_TP_RANKS, REXL3_TP_RANK, REXL3_TP_PEER) [--tp-connect-timeout SECS (default 900)] [--tp-ready-timeout SECS (default 1800)] [--tp-peer-timeout SECS (default 15)]] [--queue-depth N] [--queue-timeout SECS] [--admission-backfill-rounds N (strict FIFO when omitted)] [--request-timeout SECS (default 1800)] [--write-stall SECS (default 30)] [--heartbeat-stale-secs SECS (default 60)] [--loading-budget SECS (default 1800)] [--prefill-budget SECS (default 1800)] [--header-read-timeout SECS (default 30)] [--shutdown-grace SECS] [--unready-after N] [--exit-after N] [--mock SPEC (test only)]", kv = gb_server::kv_dtype::USAGE);
             eprintln!("       Resource defaults: --max-body-mib 64 --max-total-request-mib 128 --max-json-nodes 300000 --max-json-depth 128 --max-rendered-prompt-mib (16 bytes per --max-model-len token, at least 1; 4 for 262144) --preparation-concurrency 2 --preparation-queue 64 --processing-reserve-mib (2048, or the price of one prompt at the rendered cap, 448 bytes a byte, when that is more); --model-alias NAME (repeatable). TLS/auth belongs at the loopback proxy, not a secret argv flag.");
             eprintln!("image flags: --image-urls off|on (default off; security review required); --image-url-max-bytes N (10485760 max); --image-url-connect-timeout SEC (10); --image-url-total-timeout SEC (30); --image-preparation-bytes N (2147483648); --image-retained-bytes N (134217728); --image-preparation-workers N (2); --image-preparation-backlog N (64); --image-preparation-wait SEC (300); --image-preparation-deadline SEC (1800); --max-images-per-request N (4; scales the retained credits when --image-retained-bytes is omitted); --vision-cache-mib N (256; 0 turns the image feature cache off)");
             eprintln!("       rexl3-serve --version");
@@ -1265,6 +1269,7 @@ async fn serve_main() {
     let bound = listener.local_addr().map(|x| x.to_string()).unwrap_or(addr);
     let (handle, engine_thread) = start_engine(&a, tok.vocab, vision_slot.clone()).unwrap_or_else(|e| fail(&e));
     handle.metrics.observability.slots.store(a.slots as u64, std::sync::atomic::Ordering::Relaxed);
+    handle.metrics.observability.log_requests.store(a.log_requests, std::sync::atomic::Ordering::Relaxed);
     let reply_stop = gb_server::http::reply_stop_set(&tok, &*format);
     // the sampling defaults: the profile's per mode (`--sampling-defaults`), then the pack's generation_config.json, then built-in
     let defaults = GenDefaults::from_dir(&a.model).with_mode(a.sampling_defaults.as_ref().map(|(_, d)| d.clone()));

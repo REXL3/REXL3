@@ -63,6 +63,7 @@ pub const MAX_VIDEO_FRAMES: usize = 128;
 fn open(dir: &Path) -> Result<Box<dyn ChatFormat>, String> {
     let src = std::fs::read_to_string(dir.join("chat_template.jinja")).map_err(|e| format!("chat_template.jinja: {e}"))?;
     let mut f = MiniCpmFormat::new(&src).map_err(|e| e.to_string())?;
+    f.template.read_special_tokens(dir)?;
     // the preprocessing the server and the encoder both use (images), and the frames' (video): known to the format so that a video
     // request can be prepared and encoded in one place
     // a pack folder without `preprocessor_config.json` serves text: the error of a bad option still surfaces (the family's own
@@ -273,10 +274,6 @@ fn render_view(messages: &Value) -> Value {
         }
     }
     m
-}
-
-fn fnv_str(s: &str) -> u64 {
-    s.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
 }
 
 // ---------------------------------------------------------------------------------------------------------------- format
@@ -630,8 +627,6 @@ impl VideoIngress for MiniCpmFormat {
             features: Arc<dyn std::any::Any + Send + Sync>,
             key: u64,
         }
-        let id_of = |p: &MiniCpmPreprocessing| fnv_str(&ImagePreprocessor::id(p));
-        let (image_id, video_id) = (id_of(&pp.image), id_of(&pp.video));
         let mut total_bytes = 0usize;
         let mut video_tokens = 0usize;
         let mut pictures: Vec<Done> = Vec::new(); // images
@@ -657,8 +652,9 @@ impl VideoIngress for MiniCpmFormat {
                         ),
                     ));
                 }
-                let (frame_pp, key_id) = if is_video { (&pp.video, video_id) } else { (&pp.image, image_id) };
-                let pre = vision::prepare_bytes(r, &bytes, limits, &**frame_pp, work)?;
+                let frame_pp = if is_video { &pp.video } else { &pp.image };
+                let mut pre = vision::prepare_bytes(r, &bytes, limits, &**frame_pp, work)?;
+                let key = crate::vision_cache::name_image(&**frame_pp, &crate::vision_cache::digest(&bytes), &mut pre);
                 if is_video {
                     let tokens = frame_pp.plan(pre.size.0, pre.size.1).map_or(0, |p| p.total_tokens);
                     video_tokens = video_tokens.saturating_add(tokens);
@@ -677,7 +673,6 @@ impl VideoIngress for MiniCpmFormat {
                 .map_err(|e| check().err().unwrap_or_else(|| encode_error(r, e)))?;
                 let layout = layout_of(&*enc.features)
                     .ok_or_else(|| ApiError::bad("the image encoder returned features this chat format does not know"))?;
-                let key = gb_sched::image_content_hash(pre.pixel_hash, pre.size.0 as u32, pre.size.1 as u32, key_id);
                 group.push(Done { layout, features: enc.features, key });
             }
             if is_video {
@@ -969,12 +964,11 @@ mod tests {
     }
 
     #[test]
-    fn fnv_names_a_preprocessing_the_way_the_image_path_of_the_server_does() {
-        // http.rs: `pp.id().bytes().fold(0xcbf29ce484222325, |h, b| (h ^ b).wrapping_mul(0x100000001b3))`
-        assert_eq!(fnv_str(""), 0xcbf2_9ce4_8422_2325);
-        assert_ne!(fnv_str("a"), fnv_str("b"));
-        let a = MiniCpmPreprocessing::minicpmv47();
-        let b = a.clone().with_max_slice_nums(1).unwrap();
-        assert_ne!(fnv_str(&ImagePreprocessor::id(&a)), fnv_str(&ImagePreprocessor::id(&b)), "slices are part of the key");
+    fn a_frame_and_a_picture_of_the_same_bytes_have_different_names() {
+        let image = MiniCpmPreprocessing::minicpmv47();
+        let video = image.clone().with_max_slice_nums(1).unwrap();
+        let content = crate::vision_cache::digest(b"a");
+        let named = |p: &MiniCpmPreprocessing| crate::vision_cache::image_name(&ImagePreprocessor::id(p), &content, (448, 448));
+        assert_ne!(named(&image), named(&video), "the slice limit is part of the name");
     }
 }

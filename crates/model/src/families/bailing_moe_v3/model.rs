@@ -74,6 +74,8 @@ pub struct WindowGraphKey {
     pub count: usize,
 }
 
+/// The most host memory a restore from the spill store reads pages into at a time, before it waits for their copies to the device.
+const RESTORE_STAGE_BYTES: usize = 16 << 20;
 const RMS_EPS: f32 = 1e-6;
 const KDA_LOWER: f32 = -5.0;
 /// bf16 bits of 30.0: `sigmoid(30) == 1.0` exactly in fp32, the shared expert's unweighted add.
@@ -663,6 +665,11 @@ pub struct BailingModel {
     /// runs the scalar `mla_gated` kernels; P2 the tensor-core `ling_mla_attn` kernels for prefill, verify,
     /// decode and L72 alike (the arithmetic is a property of the model, not of the call type).
     pub mla_contract: PrefillContract,
+    /// The region of `s.moe_pws` (offset, bytes) a decode / verify window lends its split attention for the (row, chunk) parts: the
+    /// prefill MoE's per-call scratch (`ling_fmoe::prefill_scratch_offset` on), idle in a window, sized for `alloc::SPLIT_PASS_ROWS`
+    /// rows a pass at the table's width (or what the region holds). `None` when the workspace's own slots already run that many rows a
+    /// pass (a narrow table) or the region holds no more. No memory of its own: the plan is unchanged.
+    pub split_lent: Option<(usize, usize)>,
 }
 
 impl BailingModel {
@@ -761,6 +768,32 @@ impl BailingModel {
         let free_blocks: Vec<u32> = (0..n_pages as u32).rev().collect();
         let s = Scratch::new(&cfg, prefill_rows)?;
         let head_rows = crate::full_row::HostRows::new(slots, head_layout(&cfg));
+        // the split attention's parts for SPLIT_PASS_ROWS rows a pass at this table's width, lent by the prefill MoE's per-call scratch
+        // (idle in a decode / verify window) when the workspace's own slots hold fewer
+        let split_lent = {
+            let want = ling_mla_attn::split_parts_bytes_for(alloc::SPLIT_PASS_ROWS, n_pages);
+            let own = ling_mla_attn::SPLIT_WS_SLOTS * ling_mla_attn::SPLIT_SLOT_BYTES;
+            let ffn = &cfg.ffn;
+            let off = gb_cuda::ling_fmoe::prefill_scratch_offset(
+                prefill_rows,
+                ffn.experts_per_token,
+                ffn.routed_experts,
+                cfg.hidden,
+                ffn.moe_intermediate,
+            );
+            let room = s.moe_pws.bytes().saturating_sub(off);
+            let bytes = want.min(room) / ling_mla_attn::SPLIT_SLOT_BYTES * ling_mla_attn::SPLIT_SLOT_BYTES;
+            let lent = (want > own && bytes > own && off > 0).then_some((off, bytes));
+            if let Some((_, b)) = lent {
+                let chunks = (n_pages * 256).div_ceil(ling_mla_attn::SPLIT_KEYS);
+                eprintln!(
+                    "rexl3 level=info event=ling31_split_lent rows_a_pass={} chunks={chunks} lent_mib={:.1} note=\"the verify window's split attention parts live in the prefill MoE's per-call scratch; no memory of their own\"",
+                    (b / ling_mla_attn::SPLIT_SLOT_BYTES / chunks).min(ling_mla_attn::SPLIT_WS_SLOTS),
+                    b as f64 / (1u64 << 20) as f64
+                );
+            }
+            lent
+        };
         // the bf16 embedding table (1.20 GiB for Ling-3.1): where the GPU reads pageable memory (the GB10), the shard's own bytes in
         // place, so it takes no device memory and its pages stay reclaimable page cache, and the host gathers the rows a step needs
         // (`embed_rows_in_place`); elsewhere a device copy of the same bytes, gathered by `glue::embed`. Either way a row is the same
@@ -877,6 +910,7 @@ impl BailingModel {
             snaps: None,
             spill: None,
             mla_contract: contract::current(),
+            split_lent,
         })
     }
 
@@ -1264,15 +1298,16 @@ impl BailingModel {
             let np = self.slot_pages[slot].len();
             for c in &self.mla_caches {
                 let cbb = MlaGatedCache::block_bytes(c.dtype) as usize;
-                let mut page = vec![0u8; cbb];
-                for i in 0..np {
-                    store.read_exact_into(&mut page).map_err(|err| ModelError::Request(format!("spill restore pages: {err}")))?;
-                    let p = self.slot_pages[slot][i] as usize;
-                    unsafe {
-                        self.stream
-                            .memcpy_h2d_async(c.buf.ptr_at(p * cbb), page.as_ptr(), cbb)
-                            .map_err(|e| ModelError::Config(format!("mla spill restore: {e}")))?;
-                    }
+                let mut stage = vec![0u8; cbb * (RESTORE_STAGE_BYTES / cbb).clamp(1, np.max(1))];
+                for pages in self.slot_pages[slot].chunks(stage.len() / cbb) {
+                    let queued = stage.chunks_exact_mut(cbb).zip(pages).try_for_each(|(page, &p)| {
+                        store.read_exact_into(page).map_err(|err| ModelError::Request(format!("spill restore pages: {err}")))?;
+                        unsafe { self.stream.memcpy_h2d_async(c.buf.ptr_at(p as usize * cbb), page.as_ptr(), cbb) }
+                            .map_err(|e| ModelError::Config(format!("mla spill restore: {e}")))
+                    });
+                    // the queued copies read `stage`: they end before the next pages are read into it, and before an error frees it
+                    self.stream.sync().map_err(|e| ModelError::Config(format!("mla spill restore sync: {e}")))?;
+                    queued?;
                 }
             }
             // KDA states, in the pools' order
@@ -1282,6 +1317,10 @@ impl BailingModel {
                     .read_exact_into(&mut len_buf)
                     .map_err(|err| ModelError::Request(format!("spill restore kda len: {err}")))?;
                 let slen = u64::from_le_bytes(len_buf) as usize;
+                let (want_s, want_conv) = self.pools[ord].slot_state_lens();
+                if slen != want_s {
+                    return Err(ModelError::Request(format!("spill restore kda: {slen} state values, not {want_s}")));
+                }
                 let mut raw = vec![0u8; slen * 4];
                 store.read_exact_into(&mut raw).map_err(|err| ModelError::Request(format!("spill restore kda s: {err}")))?;
                 let s: Vec<f32> = raw.chunks_exact(4).map(|ch| f32::from_le_bytes(ch.try_into().unwrap())).collect();
@@ -1295,6 +1334,9 @@ impl BailingModel {
                     .read_exact_into(&mut clen_buf)
                     .map_err(|err| ModelError::Request(format!("spill restore kda conv len: {err}")))?;
                 let clen = u64::from_le_bytes(clen_buf) as usize;
+                if clen != want_conv {
+                    return Err(ModelError::Request(format!("spill restore kda: {clen} history values, not {want_conv}")));
+                }
                 let mut craw = vec![0u8; clen * 2];
                 store.read_exact_into(&mut craw).map_err(|err| ModelError::Request(format!("spill restore kda conv: {err}")))?;
                 let conv: Vec<u16> = craw.chunks_exact(2).map(|ch| u16::from_le_bytes(ch.try_into().unwrap())).collect();
@@ -1309,10 +1351,11 @@ impl BailingModel {
                     .read_exact_into(&mut tlen_buf)
                     .map_err(|err| ModelError::Request(format!("spill restore taps len: {err}")))?;
                 let tlen = u64::from_le_bytes(tlen_buf) as usize;
-                let bytes = tlen * 2;
-                if bytes > self.dev_taps[slot].bytes() {
-                    return Err(ModelError::Request(format!("spill restore taps of {bytes} B exceed the ring")));
+                let ring = self.dev_taps[slot].bytes();
+                if tlen > ring / 2 {
+                    return Err(ModelError::Request(format!("spill restore: {tlen} tap values exceed the ring of {ring} B")));
                 }
+                let bytes = tlen * 2;
                 let mut traw = vec![0u8; bytes];
                 store.read_exact_into(&mut traw).map_err(|err| ModelError::Request(format!("spill restore taps: {err}")))?;
                 let taps: Vec<u16> = traw.chunks_exact(2).map(|ch| u16::from_le_bytes(ch.try_into().unwrap())).collect();
@@ -1321,6 +1364,8 @@ impl BailingModel {
                         .memcpy_h2d_async(self.dev_taps[slot].ptr(), taps.as_ptr() as *const u8, bytes)
                         .map_err(|e| ModelError::Config(format!("taps spill upload: {e}")))?;
                 }
+                // `taps` is freed at the end of this block
+                self.stream.sync().map_err(|e| ModelError::Config(format!("taps spill sync: {e}")))?;
                 let mut abuf = [0u8; 8];
                 store.read_exact_into(&mut abuf).map_err(|err| ModelError::Request(format!("spill restore absorbed: {err}")))?;
                 let absorbed = u64::from_le_bytes(abuf) as usize;
@@ -1339,6 +1384,9 @@ impl BailingModel {
                     .map_err(|err| ModelError::Request(format!("spill restore last_out len: {err}")))?;
                 let llen = u64::from_le_bytes(lbuf) as usize;
                 let last_out = if pbuf[0] == 1 {
+                    if llen > ring / 2 {
+                        return Err(ModelError::Request(format!("spill restore last_out: {llen} values exceed the tap ring")));
+                    }
                     let mut lraw = vec![0u8; llen * 2];
                     store
                         .read_exact_into(&mut lraw)
@@ -1560,6 +1608,7 @@ impl BailingModel {
         gated: &mut DevBuf,
         pair: bool,
         split_ws: Option<&mut DevBuf>,
+        split_lent: Option<ling_mla_attn::LentParts<'_>>,
         dense_suh: Option<&DevBuf>,
         dense_xh: Option<&mut DevBuf>,
         st: &Stream,
@@ -1571,8 +1620,8 @@ impl BailingModel {
             // a decode / verify call (`split_ws` is its partials buffer) runs the split-key attention; prefill keeps the walk kernels
             PrefillContract::P2 => match split_ws {
                 Some(ws) => ling_mla_attn::mla_gated_rows_tc_split_rope(
-                    x, q, kv, norm_w, cos, sin, rope, w, cache, table, ri, rows, q_lat, q_rot, o_lat, gated, ws, dense_suh,
-                    dense_xh, st,
+                    x, q, kv, norm_w, cos, sin, rope, w, cache, table, ri, rows, q_lat, q_rot, o_lat, gated, ws, split_lent,
+                    dense_suh, dense_xh, st,
                 ),
                 None => ling_mla_attn::mla_gated_rows_tc_prerot_rope(
                     x, q, kv, norm_w, cos, sin, rope, w, cache, table, ri, rows, q_lat, q_rot, o_lat, gated, pair, dense_suh,
@@ -2990,6 +3039,17 @@ impl BailingModel {
                         &mut self.s.gated,
                         pair,
                         if prefill { None } else { Some(&mut self.s.attn_ws) },
+                        // a window never runs the prefill MoE: its per-call scratch holds the split attention's parts, so the rows
+                        // of a verify window share one pass over a wide table (`split_lent`)
+                        if prefill {
+                            None
+                        } else {
+                            self.split_lent.map(|(offset, bytes)| ling_mla_attn::LentParts {
+                                buf: &self.s.moe_pws,
+                                offset,
+                                bytes,
+                            })
+                        },
                         if dense_rot { Some(&ml.dense.suh) } else { None },
                         dense_xh.as_mut(),
                         st,

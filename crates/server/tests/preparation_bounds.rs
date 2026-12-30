@@ -34,7 +34,9 @@ async fn weighted_credit_and_backlog_survive_future_drop() {
 #[test]
 fn deadline_and_cancel_are_cooperative() {
     let w = RequestWork::new(Duration::ZERO);
-    assert_eq!(w.check().unwrap_err().status, 504);
+    let late = w.check().unwrap_err();
+    // the same code as a deadline that passes in the queue or in the engine, never the status number
+    assert_eq!((late.status, late.body()["error"]["code"].as_str()), (504, Some("request_timeout")));
     assert_eq!(RequestWork::new(Duration::MAX).check().unwrap_err().status, 504);
     let w = RequestWork::new(Duration::from_secs(5));
     w.cancel();

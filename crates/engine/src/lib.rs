@@ -154,7 +154,7 @@ enum Failure {
     Backend(String),
     /// The backend refused the request by configuration in a call that served it: not retryable ([`BackendError::refused`]).
     Refused(String),
-    /// Its token constraint ([`TokenConstraint`]) failed it: no allowed token and no fallback, or the rule's own error.
+    /// Its token constraint ([`TokenConstraint`]) failed it: no token it allows can be said, or the rule's own error.
     Constraint(String),
     /// Its penalties' exact fallback had no usable full logits row ([`penalty`]).
     Penalty(String),
@@ -175,6 +175,8 @@ impl From<constraint::ConstraintError> for Failure {
         match e {
             constraint::ConstraintError::Sampling(e) => Failure::Sampling(e),
             constraint::ConstraintError::Rule(m) => Failure::Constraint(m),
+            // the request is fine, the runtime failed it: a backend error, not a refusal of the request
+            constraint::ConstraintError::Row(m) => Failure::Backend(format!("constraint: {m}")),
         }
     }
 }
@@ -277,7 +279,7 @@ pub enum RowAt {
 }
 
 /// Whether a backend can read a full logits row back ([`Backend::full_rows`]): what admission asks before it accepts a request that needs
-/// one (sampling penalties, which the cut of candidates cannot always answer exactly).
+/// one (sampling penalties, no `top_k` cutoff, a token constraint: the cut of candidates cannot always answer them exactly).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FullRows {
     /// [`Backend::full_row`] answers [`FullRow::Row`] for every [`RowAt`] the engine is allowed to ask for.
@@ -295,6 +297,26 @@ pub enum FullRow {
     /// No row: the backend cannot read rows back ([`FullRows::Unsupported`]), or this row is no longer held. The engine fails the
     /// sequence that needed it, never approximates.
     Unsupported(&'static str),
+}
+
+impl FullRow {
+    /// The logits, checked to be the row the candidates `ids` and `values` were cut from: another row would silently change the reply. `Err`
+    /// says what is wrong with it.
+    pub(crate) fn logits_of(self, ids: &[u32], values: &[f32], vocab: usize) -> Result<Vec<f32>, String> {
+        let logits = match self {
+            FullRow::Row(v) => v,
+            FullRow::Unsupported(why) => return Err(format!("the backend did not return the row's full logits: {why}")),
+        };
+        if logits.len() != vocab {
+            return Err(format!("the full logits row has {} values for a vocabulary of {vocab}", logits.len()));
+        }
+        // equal values: a device's top-k may name a -0.0 of the row 0.0
+        let same = |(&id, v): (&u32, &f32)| logits.get(id as usize) == Some(v);
+        match ids.iter().zip(values).find(|&c| !same(c)) {
+            Some((id, _)) => Err(format!("the full logits row disagrees with the candidates at token {id}")),
+            None => Ok(logits),
+        }
+    }
 }
 
 /// What the engine needs from a model runtime.
@@ -395,9 +417,10 @@ pub trait Backend {
     /// call into the backend). Required; a backend that cannot answers [`FullRow::Unsupported`] with the same reason as [`Backend::full_rows`].
     fn full_row(&mut self, at: RowAt) -> FullRow;
     /// Whether `slot`'s request will read full rows ([`Backend::full_row`]): the engine says `true` when it admits a request with
-    /// sampling penalties, before the slot's first prefill (cold, restored from the prefix cache, or a full hit), and `false` when it
-    /// releases the slot. A backend keeps rows past their buffer's next write only for such slots, so a request without penalties
-    /// costs nothing and takes exactly the path it took before; a backend answers [`FullRow::Unsupported`] for a slot not watched.
+    /// sampling penalties, no `top_k` cutoff or a token constraint, before the slot's first prefill (cold, restored from the prefix cache,
+    /// or a full hit), and `false` when it releases the slot. A backend keeps rows past their buffer's next write only for such slots, so any
+    /// other request costs nothing and takes exactly the path it took before; a backend answers [`FullRow::Unsupported`] for a slot not
+    /// watched.
     /// Required: a backend that reads no full rows (or wraps one that does) must still answer, so that no wrapper drops the call.
     fn watch_full_rows(&mut self, slot: usize, on: bool);
     /// Whether [`Backend::step_tree`] verifies real trees (a backend that does not keeps the default `false` and only ever gets chains).
@@ -721,8 +744,8 @@ pub struct ImageSpan {
     /// The merged patch grid (rows, columns) the encoder produced: one encoder row per cell.
     pub merged: (usize, usize),
     pub features: std::sync::Arc<dyn std::any::Any + Send + Sync>,
-    /// The image's identity for the prefix cache: a hash of everything that decides its encoder output (the preprocessed pixels, their size, the
-    /// preprocessing's id: `sched::image_content_hash`). Two spans with the same key must carry the same features. **0 means unknown: a request
+    /// The image's identity for the prefix cache: a name for everything that decides its encoder output (the image, its size, the
+    /// preprocessing's id), of which no client can make two for one value. Two spans with the same key must carry the same features. **0 means unknown: a request
     /// with such a span is never cached.**
     pub key: u64,
 }
@@ -1129,6 +1152,8 @@ pub struct TreeConfig {
     /// the next real ranked candidates instead of leaving dummy zero rows. Empty (`&[]`, the default) leaves the
     /// allocation exactly as `plan_trees` chose it.
     pub bucket_sizes: &'static [usize],
+    /// Shortest AnchorCopy match (in tokens) that skips GPU `draft_batch` on greedy rounds (`0` disables).
+    pub copy_bypass_min_match: usize,
 }
 
 impl Default for TreeConfig {
@@ -1140,6 +1165,7 @@ impl Default for TreeConfig {
             max_copy: gb_spec::tree::MAX_COPY,
             fixed_block_depth: None,
             bucket_sizes: &[],
+            copy_bypass_min_match: 0,
         }
     }
 }
@@ -1268,6 +1294,68 @@ pub struct Engine<B: Backend> {
     budget_clip: bool,
     budget_stats: BudgetStats,
     penalty_stats: PenaltyStats,
+}
+
+/// Sample one row under a request's own rules: its penalties (or no `top_k` cutoff), its token constraint, both, or neither. `path` holds the
+/// drafts the row stands behind. `full` reads the row's full logits back; a request without rules never asks for it.
+#[allow(clippy::too_many_arguments)]
+fn sample_row(
+    penalty: Option<&PenaltyRule>,
+    rule: Option<&mut (dyn TokenConstraint + 'static)>,
+    path: &[u32],
+    row: &RowOutput,
+    own: usize,
+    vocab: usize,
+    position: u64,
+    sampling: &Sampling,
+    full: impl FnOnce() -> FullRow,
+    stats: &mut PenaltyStats,
+) -> Result<u32, Failure> {
+    match (penalty, rule) {
+        (None, None) => try_choose(&row.values, &row.ids, position, sampling).map_err(Failure::Sampling),
+        (None, Some(c)) => constraint::choose(c, path, row, own, vocab, position, sampling, full).map_err(Failure::from),
+        (Some(p), None) => p.choose(path, row, own, vocab, position, sampling, full, stats).map_err(Failure::from),
+        (Some(p), Some(c)) => {
+            p.choose_constrained(c, path, row, own, vocab, position, sampling, full, stats).map_err(Failure::from)
+        }
+    }
+}
+
+/// Sample the rows of request `i` of the last step, sequence `s`'s verify window: `tokens` with their `parents` (`None`: a chain), row `j` at
+/// `position(j)`. Without rules every row is sampled. Under a rule the rows are sampled lazily along the accepted path, each at the state its
+/// own root path reached, never a sibling's ([`constraint::walk_with`]).
+#[allow(clippy::too_many_arguments)]
+fn sample_window<B: Backend>(
+    s: &mut Seq,
+    i: usize,
+    rows: &[RowOutput],
+    tokens: &[u32],
+    parents: Option<&[i32]>,
+    position: impl Fn(usize) -> u64,
+    vocab: usize,
+    backend: &mut B,
+    stats: &mut PenaltyStats,
+) -> Result<Vec<u32>, Failure> {
+    let own = s.candidates(vocab);
+    let Seq { penalty, constraint: rule, req, .. } = s;
+    let ruled = penalty.is_some() || rule.is_some();
+    let mut sample = |path: &[u32], j: usize| {
+        let full = || backend.full_row(RowAt::Step { req: i, row: j });
+        let rule = rule.as_deref_mut();
+        sample_row(penalty.as_ref(), rule, path, &rows[j], own, vocab, position(j), &req.sampling, full, stats)
+    };
+    if !ruled {
+        return (0..rows.len()).map(|j| sample(&[], j)).collect();
+    }
+    let chain: Vec<i32>;
+    let parents = match parents {
+        Some(p) => p,
+        None => {
+            chain = (0..tokens.len() as i32).map(|j| j - 1).collect();
+            &chain
+        }
+    };
+    constraint::walk_with(tokens, parents, rows.len(), &req.stop, sample)
 }
 
 struct Prefilling {
@@ -1636,8 +1724,8 @@ impl<B: Backend> Engine<B> {
     }
 
     /// [`Engine::submit_deferred_with_budget`] with a token constraint ([`TokenConstraint`]): every token the reply commits, the first
-    /// included, is one the rule allows (or the rule's own choice where it allows none of the candidates). Drafting stays on; see the
-    /// `constraint` module for why the reply is still byte-identical to serial decoding.
+    /// included, is the one the sampler picks among all the tokens the rule allows. Drafting stays on; see the `constraint` module for why
+    /// the reply is still byte-identical to serial decoding.
     pub fn submit_deferred_constrained(
         &mut self,
         req: Request,
@@ -1672,6 +1760,18 @@ impl<B: Backend> Engine<B> {
         }
     }
 
+    /// Whether this engine holds a reply to a token constraint ([`TokenConstraint`]): only on a backend that reads a full logits row back
+    /// ([`Backend::full_rows`]), since a row whose candidates hold too few allowed tokens is read in full ([`constraint::choose`]). Pure.
+    pub fn validate_constraint(&self) -> Result<(), SubmitError> {
+        match self.backend.full_rows() {
+            FullRows::Readable => Ok(()),
+            FullRows::Unsupported(why) => Err(SubmitError::Invalid(format!(
+                "a reply held to a format (response_format, a forced tool_choice) is not supported by this runtime yet: its token \
+                 constraint needs the backend's full logits row ({why})"
+            ))),
+        }
+    }
+
     /// [`Engine::submit_deferred_with_penalties`] that also samples with no `top_k` cutoff when `uncapped` (`gb_sampling::uncapped`):
     /// every row is answered as the keyed sampler answers the WHOLE logits row with `top_k` 0, from the 64 candidates when min_p's
     /// floor proves they hold every kept token, else from the full row read back ([`penalty::PenaltyRule`]). `req.sampling.top_k` stays
@@ -1679,8 +1779,8 @@ impl<B: Backend> Engine<B> {
     ///
     /// `uncapped` is dropped, so the request takes exactly the path of one without it, where it cannot change a token: at temperature
     /// 0 (the argmax is candidate 0), with `top_p` on and `min_p` off (the cumulative cut is not certifiable and nothing reads the row),
-    /// and with a token constraint (not served uncapped yet: the constraint judges the 64 candidates). Refused on a backend without
-    /// full rows ([`Engine::validate_uncapped`]).
+    /// and with a token constraint (not served uncapped yet: it samples from the best allowed tokens up to the capped `top_k`). Refused on a
+    /// backend without full rows ([`Engine::validate_uncapped`]), as a token constraint is ([`Engine::validate_constraint`]).
     pub fn submit_deferred_with_rules(
         &mut self,
         req: Request,
@@ -1697,11 +1797,14 @@ impl<B: Backend> Engine<B> {
         if uncapped {
             self.validate_uncapped()?;
         }
+        if constraint.is_some() {
+            self.validate_constraint()?;
+        }
         self.validate(&req)?;
         self.would_admit(&req)?;
         let tokens = Self::tokens_of(&req)?;
         let slot = self.admission.admit(tokens)?;
-        if penalties.is_some() || uncapped {
+        if penalties.is_some() || uncapped || constraint.is_some() {
             // before the slot's first prefill, prefix restore or full hit: the backend keeps this slot's rows from now on
             self.backend.watch_full_rows(slot, true);
             self.full_row_slots.insert(slot);
@@ -1852,14 +1955,11 @@ impl<B: Backend> Engine<B> {
         // whose restore is exact at any cut (Flash-Next scrubs the copied partial page).
         let align = st.cfg.cut_align.max(1);
         let fit = |c: usize| outside_images(c, images, min_cut, hit_len).map(|c| gb_sched::prefix::align_down(c, align));
-        let mut cuts = gb_sched::prefix::plan_cuts_with(
-            &st.cfg.policy,
-            total,
-            hit_len,
-            ghost,
-            &|l| st.index.contains(path, &prompt, l),
-            &fit,
-        );
+        // a line about this reply alone stays outside the end cut, like the generation prompt after it (`TokenConstraint::prompt_tail`)
+        let own_tail = p.constraint.as_ref().map_or(0, |c| c.prompt_tail());
+        let policy = CutPolicy { tail: st.cfg.policy.tail.saturating_add(own_tail), ..st.cfg.policy };
+        let mut cuts =
+            gb_sched::prefix::plan_cuts_with(&policy, total, hit_len, ghost, &|l| st.index.contains(path, &prompt, l), &fit);
         cuts.retain(|&c| !st.index.contains(path, &prompt, c));
         if !cuts.is_empty() {
             // a cut past the cache's reach (more pages than the whole region holds, which `PrefixIndex::insert` would refuse) is skipped
@@ -1903,7 +2003,7 @@ impl<B: Backend> Engine<B> {
         let every = st.cfg.checkpoint_every;
         let mut rolling = Vec::new();
         if every > 0 && total.saturating_sub(hit_len) > every {
-            let end = total.saturating_sub(st.cfg.policy.tail);
+            let end = total.saturating_sub(policy.tail);
             let mut c = (hit_len / every + 1) * every;
             while c < end {
                 // no index probe per checkpoint (each would hash the prompt up to it: quadratic in the prompt); a checkpoint that is stored
@@ -2225,39 +2325,11 @@ impl<B: Backend> Engine<B> {
         // the penalties' history at the first token is the prompt alone
         let penalty = (p.penalties.is_some() || p.uncapped)
             .then(|| PenaltyRule::with_uncapped(p.penalties.take(), p.uncapped, &p.req.prompt));
-        let first: Result<u32, Failure> = match (p.constraint.as_mut(), &penalty) {
-            (Some(c), None) => constraint::choose(c.as_mut(), &[], &row, own, position, &p.req.sampling).map_err(Failure::from),
-            (Some(c), Some(r)) => {
-                let (backend, slot) = (&mut self.backend, p.slot);
-                r.choose_constrained(
-                    c.as_mut(),
-                    &[],
-                    &row,
-                    own,
-                    vocab,
-                    position,
-                    &p.req.sampling,
-                    || backend.full_row(RowAt::Prefill { slot }),
-                    &mut self.penalty_stats,
-                )
-                .map_err(Failure::from)
-            }
-            (None, Some(r)) => {
-                let (backend, slot) = (&mut self.backend, p.slot);
-                r.choose(
-                    &[],
-                    &row,
-                    own,
-                    vocab,
-                    position,
-                    &p.req.sampling,
-                    || backend.full_row(RowAt::Prefill { slot }),
-                    &mut self.penalty_stats,
-                )
-                .map_err(Failure::from)
-            }
-            (None, None) => try_choose(&row.values, &row.ids, position, &p.req.sampling).map_err(Failure::Sampling),
-        };
+        let (backend, slot) = (&mut self.backend, p.slot);
+        let full = || backend.full_row(RowAt::Prefill { slot });
+        let rule = p.constraint.as_deref_mut();
+        let first =
+            sample_row(penalty.as_ref(), rule, &[], &row, own, vocab, position, &p.req.sampling, full, &mut self.penalty_stats);
         let first = match first {
             // a budget of 0 thinking tokens forces the close as the first token (index 0 is always committed alone)
             Ok(t) => match p.budget {
@@ -2864,43 +2936,7 @@ impl<B: Backend> Engine<B> {
             .enumerate()
             .map(|(i, ((s, rows), req))| {
                 let base = s.tokens.len() as u64;
-                let own = s.candidates(vocab);
-                if let Some(r) = s.penalty.as_ref() {
-                    let parents: Vec<i32> = (0..req.tokens.len() as i32).map(|i| i - 1).collect();
-                    let mut rule = s.constraint.as_mut();
-                    return constraint::walk_with(&req.tokens, &parents, rows.len(), &s.req.stop, |path, j| {
-                        let full = || backend.full_row(RowAt::Step { req: i, row: j });
-                        let (at, sampling) = (base + j as u64, &s.req.sampling);
-                        match rule.as_mut() {
-                            Some(c) => {
-                                r.choose_constrained(c.as_mut(), path, &rows[j], own, vocab, at, sampling, full, penalty_stats)
-                            }
-                            None => r.choose(path, &rows[j], own, vocab, at, sampling, full, penalty_stats),
-                        }
-                    })
-                    .map_err(Failure::from);
-                }
-                match s.constraint.as_mut() {
-                    None => rows
-                        .iter()
-                        .enumerate()
-                        .map(|(j, r)| try_choose(&r.values, &r.ids, base + j as u64, &s.req.sampling).map_err(Failure::Sampling))
-                        .collect(),
-                    Some(c) => {
-                        let parents: Vec<i32> = (0..req.tokens.len() as i32).map(|i| i - 1).collect();
-                        constraint::walk(
-                            c.as_mut(),
-                            &req.tokens,
-                            &parents,
-                            rows,
-                            own,
-                            |j| base + j as u64,
-                            &s.req.sampling,
-                            &s.req.stop,
-                        )
-                        .map_err(Failure::from)
-                    }
-                }
+                sample_window(s, i, rows, &req.tokens, None, |j| base + j as u64, vocab, backend, penalty_stats)
             })
             .collect();
         let mut still = Vec::with_capacity(self.active.len());
@@ -3062,10 +3098,40 @@ impl<B: Backend> Engine<B> {
                 }
             })
             .collect();
-        // the draft runs its whole block for every stream that may draft: the tree search needs every level
-        let asks: Vec<usize> = (0..n).filter(|&i| maxes[i] > 0).collect();
+        // Pre-probe AnchorCopy on CPU (<15 us) before launching GPU draft_batch: when a greedy stream already
+        // has a long, high-confidence verbatim suffix match in its prompt/history (match_len >= copy_bypass_min),
+        // the AnchorCopy chain out-ranks DFlash-2's branches in the top-N tree cut anyway — so skip the GPU draft pass
+        // for that stream (commit_path absorbs accepted target taps independently of draft_batch, keeping ring state exact).
+        let copy_bypass_min = tcfg.copy_bypass_min_match;
+        let mut pre_anchors: Vec<(usize, Vec<u32>)> = vec![(0, Vec::new()); n];
+        let mut copy_bypass: Vec<bool> = vec![false; n];
+        let bypass_min_cont = tcfg.max_nodes.min(16);
+        if tcfg.copy_min_match > 0 {
+            for (i, s) in self.active.iter_mut().enumerate() {
+                if maxes[i] == 0 {
+                    continue;
+                }
+                let cd = s.copy.get_or_insert_with(|| CopyDrafter::new(tcfg.copy_min_match, tcfg.max_copy));
+                let anchor = cd.propose_after(&s.tokens, &[], tcfg.max_copy);
+                if anchor.1.len() >= 3 {
+                    let left = s.req.max_new - s.generated();
+                    if copy_bypass_min > 0
+                        && s.mode == Mode::Greedy
+                        && anchor.0 >= copy_bypass_min
+                        && anchor.1.len() >= bypass_min_cont.min(left.saturating_sub(1).max(1))
+                    {
+                        copy_bypass[i] = true;
+                    }
+                    pre_anchors[i] = anchor;
+                }
+            }
+        }
+        // the draft runs its whole block for every non-bypassed stream that may draft
+        let asks: Vec<usize> = (0..n).filter(|&i| maxes[i] > 0 && !copy_bypass[i]).collect();
         let t_draft = Instant::now();
-        let native = {
+        let native = if asks.is_empty() {
+            Vec::new()
+        } else {
             let reqs: Vec<ProposeRequest> = asks
                 .iter()
                 .map(|&i| {
@@ -3076,7 +3142,9 @@ impl<B: Backend> Engine<B> {
                 .collect();
             self.backend.draft_batch(&reqs)
         };
-        self.backend_fault()?;
+        if !asks.is_empty() {
+            self.backend_fault()?;
+        }
         let mut proposals: Vec<Proposal> = vec![Proposal::default(); n];
         for (&i, d) in asks.iter().zip(native) {
             let s = &mut self.active[i];
@@ -3089,7 +3157,11 @@ impl<B: Backend> Engine<B> {
         }
         let draft_ns = t_draft.elapsed().as_nanos() as u64;
         let t_plan = Instant::now();
-        let spent_draft_ms = self.round_cost.draft_ms(asks.len(), proposals.iter().map(|p| p.tokens.len()).sum());
+        let spent_draft_ms = if asks.is_empty() {
+            0.0
+        } else {
+            self.round_cost.draft_ms(asks.len(), proposals.iter().map(|p| p.tokens.len()).sum())
+        };
         // the trees and the probability of each node: the search's raw path number through the frozen calibration (a chain from a
         // drafter without a lattice takes the conditional-acceptance curve of the stream), scaled by how this stream has done
         let priors = self.priors();
@@ -3105,10 +3177,7 @@ impl<B: Backend> Engine<B> {
             tree_nodes: usize,
             from_lattice: bool,
         }
-        // the copy continuations of each stream (needs its copy index, so before the immutable pass below): the TAIL branch hung off the
-        // end of the draft's picks (`propose_after` the committed context and the picks) and the ANCHOR branch hanging straight off the
-        // root (`propose_after` the committed context alone: the continuation of the longest earlier match of the context's own suffix —
-        // on code editing, structured JSON, RAG and repetitive spans it lands at depth 1 without waiting for the draft's picks to match).
+        // the copy continuations of each stream: reuse `pre_anchors` computed above and compute TAIL branch for lattice streams.
         struct CopyPlans {
             tail: (usize, Vec<u32>),
             anchor: (usize, Vec<u32>),
@@ -3118,22 +3187,18 @@ impl<B: Backend> Engine<B> {
                 .iter_mut()
                 .enumerate()
                 .map(|(i, s)| {
-                    let none = || CopyPlans { tail: (0, Vec::new()), anchor: (0, Vec::new()) };
+                    let anchor = std::mem::take(&mut pre_anchors[i]);
+                    if copy_bypass[i] {
+                        return CopyPlans { tail: (0, Vec::new()), anchor };
+                    }
                     match &proposals[i].lattice {
                         Some(_) if maxes[i] > 0 && !proposals[i].tokens.is_empty() => {
                             let cd = s.copy.get_or_insert_with(|| CopyDrafter::new(tcfg.copy_min_match, tcfg.max_copy));
-                            // a continuation shorter than 3 tokens is not worth a branch
                             let tail = cd.propose_after(&s.tokens, &proposals[i].tokens, tcfg.max_copy);
                             let tail = if tail.1.len() >= 3 { tail } else { (0, Vec::new()) };
-                            let anchor = cd.propose_after(&s.tokens, &[], tcfg.max_copy);
-                            let anchor = if anchor.1.len() >= 3 { anchor } else { (0, Vec::new()) };
-                            if tail.1.is_empty() && anchor.1.is_empty() {
-                                none()
-                            } else {
-                                CopyPlans { tail, anchor }
-                            }
+                            CopyPlans { tail, anchor }
                         }
-                        _ => none(),
+                        _ => CopyPlans { tail: (0, Vec::new()), anchor: (0, Vec::new()) },
                     }
                 })
                 .collect()
@@ -3152,6 +3217,25 @@ impl<B: Backend> Engine<B> {
                     copied: vec![],
                     tree_nodes: 0,
                     from_lattice: false,
+                }
+            } else if copy_bypass[i] {
+                let (am, acont) = &copies[i].anchor;
+                let left = s.req.max_new - s.generated();
+                let k = acont.len().min(tcfg.max_nodes).min(left.saturating_sub(1)).min(self.cfg.max_rows.saturating_sub(1));
+                let mut model = Vec::with_capacity(k);
+                let mut p_cum = 1.0f64;
+                for j in 0..k {
+                    p_cum *= gb_spec::tree::copy_q(*am, j);
+                    model.push(p_cum);
+                }
+                let probs = model.clone();
+                Cand {
+                    tree: DraftTree::chain(&acont[..k]),
+                    model,
+                    probs,
+                    copied: vec![true; k],
+                    tree_nodes: k,
+                    from_lattice: true,
                 }
             } else if let Some(l) = &p.lattice {
                 let keyed = (s.req.sampling.temperature > 0.0).then_some((&s.req.sampling, s.tokens.len() as u64));
@@ -3265,43 +3349,9 @@ impl<B: Backend> Engine<B> {
             .zip(&reqs)
             .enumerate()
             .map(|(i, ((s, rows), req))| {
-                let base = s.tokens.len() as u64;
-                let depth = req.depths();
-                let own = s.candidates(vocab);
-                if let Some(r) = s.penalty.as_ref() {
-                    let mut rule = s.constraint.as_mut();
-                    return constraint::walk_with(&req.tokens, &req.parents, rows.len(), &s.req.stop, |path, j| {
-                        let full = || backend.full_row(RowAt::Step { req: i, row: j });
-                        let (at, sampling) = (base + depth[j] as u64, &s.req.sampling);
-                        match rule.as_mut() {
-                            Some(c) => {
-                                r.choose_constrained(c.as_mut(), path, &rows[j], own, vocab, at, sampling, full, penalty_stats)
-                            }
-                            None => r.choose(path, &rows[j], own, vocab, at, sampling, full, penalty_stats),
-                        }
-                    })
-                    .map_err(Failure::from);
-                }
-                match s.constraint.as_mut() {
-                    None => rows
-                        .iter()
-                        .enumerate()
-                        .map(|(j, r)| {
-                            try_choose(&r.values, &r.ids, base + depth[j] as u64, &s.req.sampling).map_err(Failure::Sampling)
-                        })
-                        .collect(),
-                    Some(c) => constraint::walk(
-                        c.as_mut(),
-                        &req.tokens,
-                        &req.parents,
-                        rows,
-                        own,
-                        |j| base + depth[j] as u64,
-                        &s.req.sampling,
-                        &s.req.stop,
-                    )
-                    .map_err(Failure::from),
-                }
+                let (base, depth) = (s.tokens.len() as u64, req.depths());
+                let at = |j: usize| base + depth[j] as u64;
+                sample_window(s, i, rows, &req.tokens, Some(&req.parents), at, vocab, backend, penalty_stats)
             })
             .collect();
         let mut still = Vec::with_capacity(n);
@@ -3544,6 +3594,10 @@ pub trait ServeEngine {
             Some(f) => Err(SubmitError::Invalid(format!("{f} is not supported by this engine"))),
         }
     }
+    /// Whether this engine holds a reply to a token constraint ([`TokenConstraint`]). Pure. The default enforces none.
+    fn validate_constraint(&self) -> Result<(), SubmitError> {
+        Err(SubmitError::Invalid("this engine does not enforce a token constraint".into()))
+    }
     /// Whether this engine samples with no `top_k` cutoff exactly. The default does not.
     fn validate_uncapped(&self) -> Result<(), SubmitError> {
         Err(SubmitError::Invalid("uncapped_top_k is not supported by this engine".into()))
@@ -3691,6 +3745,9 @@ impl<B: Backend> ServeEngine for Engine<B> {
     ) -> Result<u64, SubmitError> {
         Engine::submit_deferred_with_penalties(self, req, budget, constraint, penalties)
     }
+    fn validate_constraint(&self) -> Result<(), SubmitError> {
+        Engine::validate_constraint(self)
+    }
     fn validate_uncapped(&self) -> Result<(), SubmitError> {
         Engine::validate_uncapped(self)
     }
@@ -3832,6 +3889,8 @@ mod tree_block_tests {
     struct Seen {
         /// One entry per draft round: the ask of each stream in it.
         asks: Vec<Vec<usize>>,
+        /// One entry per draft round: the slots passed to `propose_batch_scored`.
+        draft_slots: Vec<Vec<usize>>,
         /// One entry per tree window: the deepest row depth verified in it.
         depths: Vec<usize>,
         /// One entry per tree window: the nodes (rows past the anchor) verified in it.
@@ -3891,7 +3950,11 @@ mod tree_block_tests {
             self.inner.release(slot)
         }
         fn propose_batch_scored(&mut self, reqs: &[ProposeRequest]) -> Vec<Option<Proposal>> {
-            self.seen.borrow_mut().asks.push(reqs.iter().map(|r| r.max).collect());
+            {
+                let mut s = self.seen.borrow_mut();
+                s.asks.push(reqs.iter().map(|r| r.max).collect());
+                s.draft_slots.push(reqs.iter().map(|r| r.slot).collect());
+            }
             reqs.iter()
                 .map(|r| {
                     let (chain, l) = lattice(r.tokens, r.max.max(1), self.wrong);
@@ -4209,5 +4272,75 @@ mod tree_block_tests {
         let stats = e.spec_stats();
         let trees = &stats.trees[0];
         assert!(trees.copy_verified > 0, "the copy nodes were part of the capped tree");
+    }
+
+    #[test]
+    fn copy_bypass_skips_gpu_draft_for_copying_stream_while_sibling_drafts() {
+        // Two concurrent greedy streams: stream A repeats a 10-token suffix of its prompt with a >= 24-token
+        // continuation (matching AnchorCopy with match_len >= 8), while stream B has no repeated suffix and
+        // must keep drafting through `propose_batch_scored`.
+        let make_copy_req = || {
+            let mut prompt: Vec<u32> = (10..20u32).collect();
+            prompt.extend(20..52u32);
+            prompt.extend(10..20u32);
+            Request {
+                sampling: Sampling { seed: 11, temperature: 0.0, top_k: 1, top_p: 1.0, min_p: 0.0 },
+                prompt,
+                max_new: 32,
+                stop: vec![],
+                draft: true,
+                images: vec![],
+                cache: true,
+            }
+        };
+        let make_plain_req = || Request {
+            sampling: Sampling { seed: 19, temperature: 0.0, top_k: 1, top_p: 1.0, min_p: 0.0 },
+            prompt: vec![7, 13, 29, 41, 53],
+            max_new: 32,
+            stop: vec![],
+            draft: true,
+            images: vec![],
+            cache: true,
+        };
+
+        let run_pair = |bypass_min: usize| {
+            let tcfg = TreeConfig {
+                copy_min_match: 4,
+                max_copy: 32,
+                max_nodes: 31,
+                fixed_block_depth: Some(7),
+                copy_bypass_min_match: bypass_min,
+                ..TreeConfig::default()
+            };
+            let (mut eng, seen) = engine(false, tcfg);
+            let id_copy = eng.submit(make_copy_req()).unwrap();
+            let id_plain = eng.submit(make_plain_req()).unwrap();
+            eng.run().unwrap();
+            let mut out_copy = Vec::new();
+            let mut out_plain = Vec::new();
+            for o in eng.take_outputs() {
+                if o.id == id_copy {
+                    out_copy = o.tokens;
+                } else if o.id == id_plain {
+                    out_plain = o.tokens;
+                }
+            }
+            let slots = seen.borrow().draft_slots.clone();
+            (out_copy, out_plain, slots)
+        };
+
+        let (copy_off_a, copy_off_b, slots_off) = run_pair(0);
+        let (copy_on_a, copy_on_b, slots_on) = run_pair(8);
+
+        assert_eq!(copy_on_a, copy_off_a, "copying stream tokens must be exact under copy_bypass");
+        assert_eq!(copy_on_b, copy_off_b, "sibling drafting stream tokens must be exact under copy_bypass");
+        assert!(
+            slots_off.first().is_some_and(|s| s.len() == 2 && s.contains(&0) && s.contains(&1)),
+            "without bypass both streams draft together on round 1: {slots_off:?}"
+        );
+        assert!(
+            slots_on.first().is_some_and(|s| s == &[1]),
+            "expected slot 0 to bypass GPU draft while sibling slot 1 drafts on round 1, got {slots_on:?}"
+        );
     }
 }

@@ -23,17 +23,22 @@
 # changes. For a two-node model run the same command on both nodes, with the same folder, before starting it; its site
 # file then needs no `binary_dir`. A site file that names one still points to the old version after an update: remove the field.
 #
-# --mirror URL (https:// or file://) reads URL/latest, URL/releases/<tag>/..., URL/updates/main.json and
-# URL/blobs/<sha256> instead; that mirror is then the root of trust. --root DIR replaces ~/rexl3.
+# A profile that is going to leave is announced first, in updates/leaving.json on the public main branch. `check` and `install` name
+# it and what to use instead. When a switch would lose one that ran on this machine, `install` asks first. --yes is the answer
+# where nobody can type one.
 #
-# Exit codes: 0 done; 2 usage; 3 refused (running server, missing tool, unexpected folder); 4 download failed;
-# 5 a check failed.
+# --mirror URL (https:// or file://) reads URL/latest, URL/releases/<tag>/..., URL/updates/main.json, URL/updates/leaving.json
+# and URL/blobs/<sha256> instead; that mirror is then the root of trust. --root DIR replaces ~/rexl3.
+#
+# Exit codes: 0 done; 2 usage; 3 refused (running server, missing tool, unexpected folder, no yes to losing a profile);
+# 4 download failed; 5 a check failed.
 set -euo pipefail
 umask 022
 command -v python3 >/dev/null 2>&1 || { echo 'rexl3-update: MISSING_TOOL: python3 3.11 or later is required' >&2; exit 3; }
 HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 PROGRAM=$(cat <<'PY'
 import argparse, fcntl, filecmp, hashlib, json, os, re, subprocess, sys, tarfile, tempfile
+from datetime import date
 from pathlib import Path
 
 RAW = 'https://raw.githubusercontent.com/REXL3/REXL3'
@@ -46,6 +51,7 @@ ASSET = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,199}')
 TAG = re.compile(r'v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)')
 MAX_ARCHIVE = 256 * 1024**2     # rexl3-install.sh's own limit
 MAX_BINARY = 4 * 1024**3
+STATE = Path(os.environ.get('XDG_DATA_HOME') or Path.home() / '.local/share') / 'rexl3'     # where the launcher keeps its state
 
 
 class Stop(Exception):
@@ -204,6 +210,37 @@ def main_build(source, latest):
     return Version('main-' + data['runtimes']['sha256'][:12], manifest, None, data['reason'])
 
 
+def read_leaving(source):
+    """{profile: its entry} of the profiles that leave or have left. The list only informs: when it cannot be read, nothing stops."""
+    try:
+        data = source.json(f'{source.mirror or RAW + "/main"}/updates/leaving.json', missing_ok=True)
+        if data is None:
+            return {}
+        need(data['schema'] == 'rexl3.leaving.v1', 'a form this script does not know; get the newest rexl3-update.sh')
+        for name, item in data['profiles'].items():
+            use, last = item['use'] or {'profile': name, 'why': name}, item['last_release']
+            need(all(RID.fullmatch(word) for word in (name, item['runtime_id'], use['profile']))
+                 and all(0 < len(line) <= 200 and line.isprintable() for line in (item['reason'], use['why']))
+                 and (last is None or TAG.fullmatch(last)) and date.fromisoformat(item['until']), 'invalid entry')
+        return data['profiles']
+    except (Stop, AttributeError, KeyError, TypeError, ValueError) as error:
+        say('NOTE: the list of leaving profiles cannot be read, so none is named: ' + (str(error) if isinstance(error, Stop) else type(error).__name__))
+        return {}
+
+
+def tell(name, item, where='THIS VERSION'):
+    """The notice on one profile: until when it stays, or how to keep it, and what to use instead."""
+    use, last, until = item['use'], item['last_release'], date.fromisoformat(item['until'])
+    if not item['left']:
+        say(f'LEAVING: {name} stays in releases until at least {until:%B} {until.day}, {until.year}.')
+        print(f"  Use {use['profile']} instead: {use['why']}." if use else f"  Nothing replaces it: {item['reason']}.")
+        return
+    say(f'NOT IN {where}: {name}.' + (f' Its last release is {last}.' if last else ' No release holds it.'))
+    if last:
+        print(f'  To keep it:  bash rexl3-update.sh install {last}')
+    print(f"  To move on:  use {use['profile']}" if use else f"  Nothing replaces it: {item['reason']}.")
+
+
 def binaries(archive, models):
     """The native files the models' approvals name. Each approval is the one the manifest lists."""
     found = {}
@@ -249,6 +286,26 @@ class Home:
                  f'{folder} is not the {rid} of {version.name}; move that folder away and run this again', 3)
         return left
 
+    def profiles(self, name):
+        """{profile: its model} of an installed version."""
+        found = {}
+        for path in sorted((self.root / name).glob('*/profile.json')) if name else ():
+            try:
+                found |= dict.fromkeys(json.loads(path.read_text(encoding='utf-8'))['profiles'], path.parent.name)
+            except (KeyError, OSError, TypeError, ValueError):
+                continue
+        return found
+
+    def ran(self, profile, rid, name):
+        """Whether `profile` ran on this machine. The launcher records only the last profile it started of a model, and on the second of
+        two machines only the folders of its runs. So when the version `name` has none of the model, any run of it counts."""
+        state = STATE / rid
+        try:
+            last = json.loads((state / 'instance.json').read_text(encoding='utf-8')).get('profile')
+        except (AttributeError, OSError, ValueError):
+            last = None
+        return last == profile or (not (self.root / name / rid).exists() and (last is not None or any((state / 'cluster-runs').glob('*'))))
+
     def share(self, name, rid):
         """Every model of a version runs the same native files, so keep one copy: a model just installed gets hard links to
         the files of one installed before it, when they are equal byte for byte. An older model's folder is never touched."""
@@ -266,15 +323,14 @@ class Home:
 
     def refuse_running(self):
         """The launcher holds instance.lock for as long as a server runs."""
-        base = Path(os.environ.get('XDG_DATA_HOME') or Path.home() / '.local/share') / 'rexl3'
-        for lock in base.rglob('instance.lock') if base.is_dir() else ():
+        for lock in STATE.rglob('instance.lock') if STATE.is_dir() else ():
             if lock.is_symlink():
                 continue
             with lock.open('rb') as stream:
                 try:
                     fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
-                    raise Stop(3, f'SERVER_RUNNING: {lock.relative_to(base).parts[0]} is running. Stop it with ./launch.sh stop in the '
+                    raise Stop(3, f'SERVER_RUNNING: {lock.relative_to(STATE).parts[0]} is running. Stop it with ./launch.sh stop in the '
                                   'folder it was started from, then run this again; what was downloaded is kept.')
 
     def switch(self, name):
@@ -311,7 +367,26 @@ def fetch(source, home, version, here):
     need(not left, f"INSTALL_INCOMPLETE: {', '.join(left)}; the version in use has not changed", 5)
 
 
-def install(want, source, home, here):
+def name_leaving(source, home, have, name, yes):
+    """Name the profiles of the version `name` that leave, and those of `have` that it lacks. Losing one that ran here needs a yes."""
+    was, now, lost = home.profiles(have), home.profiles(name), []
+    for profile, item in read_leaving(source).items():
+        if item['left'] and profile in was and profile not in now:
+            tell(profile, item)
+            lost += [profile] if home.ran(profile, was[profile], name) else []
+        elif not item['left'] and profile in now:
+            tell(profile, item)
+    if lost and not yes:
+        text = ' and '.join(lost) + (' has' if len(lost) == 1 else ' have') + ' run on this machine.'
+        need(sys.stdin and sys.stdin.isatty(), f'ASK_FIRST: {text} The version in use has not changed; what was downloaded is kept. Add --yes to switch.', 3)
+        try:
+            answer = input(f'rexl3-update: {text} Switch anyway? [y/N] ')
+        except EOFError:
+            answer = ''
+        need(answer.strip().lower() in ('y', 'yes'), 'the version in use has not changed; what was downloaded is kept', 3)
+
+
+def install(want, source, home, here, yes):
     if want == 'main':
         latest = source.latest()
         version = main_build(source, latest)
@@ -322,6 +397,7 @@ def install(want, source, home, here):
         version = release(source, source.latest() if want == 'latest' else want)
     have = home.current()
     fetch(source, home, version, here)
+    name_leaving(source, home, have, version.name, yes)
     if have == version.name:
         say(f'{have} is already the version in use')
         return
@@ -338,6 +414,10 @@ def check(source, home):
     print(f'latest release:  {latest}' + (' (in use)' if have and have.partition('-')[0] == latest else ''))
     print('latest main:     ' + (f'{build.name}: {build.note}' + (' (in use)' if have == build.name else '') if build
                                  else 'nothing newer than the latest release'))
+    was = home.profiles(have)
+    for profile, item in read_leaving(source).items():
+        if profile in was:
+            tell(profile, item, 'NEWER VERSIONS')
 
 
 def main():
@@ -345,6 +425,7 @@ def main():
     parser.add_argument('--here', required=True, help=argparse.SUPPRESS)
     parser.add_argument('command', choices=('check', 'install'))
     parser.add_argument('version', nargs='?', help='latest, main or a release such as v0.1.6')
+    parser.add_argument('--yes', action='store_true', help='switch even when a profile that ran on this machine is not in the version')
     parser.add_argument('--mirror')
     parser.add_argument('--root', default=str(Path.home() / 'rexl3'))
     args = parser.parse_args()
@@ -360,7 +441,7 @@ def main():
         if args.command == 'check':
             check(source, home)
         else:
-            install(args.version, source, home, args.here)
+            install(args.version, source, home, args.here, args.yes)
         return 0
     except Stop as error:
         print(f'rexl3-update: {error}', file=sys.stderr)

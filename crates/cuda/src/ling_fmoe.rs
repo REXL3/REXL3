@@ -50,6 +50,7 @@ mod ffi {
             suh_p2: *const c_void, xh_p2: *mut c_void,
         ) -> i32;
         pub fn gb_ling_fmoep_workspace_bytes(max_tokens: i32, top_k: i32, ne: i32, h: i32, i: i32) -> usize;
+        pub fn gb_ling_fmoep_scratch_offset(max_tokens: i32, top_k: i32, ne: i32, h: i32, i: i32) -> usize;
         pub fn gb_ling_fmoep_forward_with_epilogue(
             x: *const c_void, logits: *const c_void, logits_f32: i32, shared_gate: *const c_void,
             g_t: *const u64, g_su: *const u64, g_sv: *const u64,
@@ -350,6 +351,13 @@ pub fn forward_with_router(
 /// Workspace bytes for up to `max_tokens` rows of a prefill call (the same layout as [`fmoe::prefill_workspace_bytes`]).
 pub fn prefill_workspace_bytes(max_tokens: usize, top_k: usize, ne: usize, h: usize, i: usize) -> usize {
     unsafe { ffi::gb_ling_fmoep_workspace_bytes(max_tokens as i32, top_k as i32, ne as i32, h as i32, i as i32) }
+}
+
+/// The byte offset in a [`prefill_workspace_bytes`] workspace from which every byte is per-call scratch (written before it is read in
+/// every call, nothing carried between calls; the head before it holds the expert counters the group router keeps at zero between
+/// calls). A decode window, which never runs the prefill MoE, may lend `offset..end` to another kernel on the same stream.
+pub fn prefill_scratch_offset(max_tokens: usize, top_k: usize, ne: usize, h: usize, i: usize) -> usize {
+    unsafe { ffi::gb_ling_fmoep_scratch_offset(max_tokens as i32, top_k as i32, ne as i32, h as i32, i as i32) }
 }
 
 /// The post-MoE fused epilogue of [`prefill_with_epilogue`]: the combine launch's last pass runs the residual add

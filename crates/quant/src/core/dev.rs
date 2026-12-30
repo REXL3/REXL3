@@ -121,7 +121,9 @@ pub struct Gpu {
 }
 
 impl Gpu {
+    /// Opens the current device. A GPU this build's kernels cannot run on is refused by name (`crate::arch`).
     pub fn new(mode: MathMode) -> Result<Gpu> {
+        crate::arch::usable()?;
         let stream = Stream::new()?;
         let blas = cublas::Handle::new(&stream, mode)?;
         let workspace = DevBuf::alloc(CUBLAS_WORKSPACE_BYTES)?;

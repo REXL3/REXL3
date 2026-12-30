@@ -1,7 +1,7 @@
 //! FNV-1a 64: the one hash behind the pixel hash of a canvas, the cache key of a preprocessing, and the oracles of the tests.
 //!
-//! Every FNV-1a in this crate goes through [`fnv1a64_update`], so the offset basis and the prime are written once. The server keys an
-//! image by `pixel_hash` and by [`PreprocessKey`] of its preprocessor (`image_content_hash(pixel_hash, w, h, key.get())`).
+//! Every FNV-1a in this crate goes through [`fnv1a64_update`], so the offset basis and the prime are written once. FNV-1a tells inputs apart
+//! where nobody tries to make two of one value: the server names a client's image otherwise (`vision_cache::image_name`).
 
 use crate::preprocessor::ImagePreprocessor;
 

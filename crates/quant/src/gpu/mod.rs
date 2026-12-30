@@ -19,6 +19,10 @@ pub enum GpuError {
     Cuda(i32),
     /// Built without CUDA.
     NoCuda,
+    /// This host has no GPU the CUDA driver can use.
+    NoDevice,
+    /// The GPU cannot run the kernels of this build (`crate::arch`).
+    OtherGpu { built: &'static str, device: (i32, i32) },
 }
 
 impl fmt::Display for GpuError {
@@ -29,6 +33,11 @@ impl fmt::Display for GpuError {
             GpuError::Info(i) => write!(f, "factorization info {i}"),
             GpuError::Cuda(e) => write!(f, "CUDA error {e}"),
             GpuError::NoCuda => write!(f, "built without CUDA"),
+            GpuError::NoDevice => write!(f, "no CUDA device: rexl3-quant needs an NVIDIA GPU and its driver"),
+            GpuError::OtherGpu { built, device: (major, minor) } => write!(
+                f,
+                "this rexl3-quant is built for {built} GPUs; this one has compute capability {major}.{minor} and cannot run it"
+            ),
         }
     }
 }

@@ -102,9 +102,38 @@ fn bytes_of<T: Copy>(v: &[T]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
 }
 
+/// One image of a sequence: its first placeholder's cache index and its merged grid.
+#[derive(Clone, Copy)]
+struct Image {
+    start: usize,
+    rows: usize,
+    cols: usize,
+}
+
+impl Image {
+    fn end(&self) -> usize {
+        self.start + self.rows * self.cols
+    }
+}
+
+/// The (T, H, W) rope position of the token at cache index `t` (the model's `mrope::Layout`, for at most one image): text advances the
+/// three together, the image's tokens lie on its grid, and the text after it goes on `max(rows, cols)` past the image's first position.
+fn triple(image: Option<Image>, t: usize) -> [i32; 3] {
+    match image {
+        Some(i) if t >= i.end() => [(i.start + i.rows.max(i.cols) + t - i.end()) as i32; 3],
+        Some(i) if t >= i.start => {
+            let k = t - i.start;
+            [i.start as i32, (i.start + k / i.cols) as i32, (i.start + k % i.cols) as i32]
+        }
+        _ => [t as i32; 3],
+    }
+}
+
 /// Sequences with paged KV and the indexer planes filled the way the model fills them (stage, pool, ring per chunk).
 struct Rig {
     slots: usize,
+    /// Per slot: its image, if it has one.
+    images: Vec<Option<Image>>,
     table: BlockTable,
     tables: Vec<Vec<u32>>,
     kv: PagedKv,
@@ -121,6 +150,11 @@ struct Rig {
 
 impl Rig {
     fn new(lens: &[usize], seed: u64, chunk: usize, st: &Stream) -> Self {
+        Self::with_images(lens, &vec![None; lens.len()], seed, chunk, st)
+    }
+
+    /// The same rows (the same `seed`) with the positions of a prompt with an image in the slots that have one.
+    fn with_images(lens: &[usize], images: &[Option<Image>], seed: u64, chunk: usize, st: &Stream) -> Self {
         let slots = lens.len();
         let max_ctx = lens.iter().max().unwrap() + 64;
         let max_blocks = max_ctx.div_ceil(BLOCK_TOKENS);
@@ -152,6 +186,7 @@ impl Rig {
             .collect();
         let mut rig = Rig {
             slots,
+            images: images.to_vec(),
             table,
             tables,
             kv,
@@ -181,25 +216,43 @@ impl Rig {
         let pos: Vec<i32> = (at..at + n).map(|p| p as i32).collect();
         let pos = DevBuf::from_slice(&pos).unwrap();
         let (ss, sl) = (DevBuf::from_slice(&[0i32, n as i32]).unwrap(), DevBuf::from_slice(&[s as i32]).unwrap());
+        let rows: Vec<(usize, usize)> = (at..at + n).map(|p| (s, p)).collect();
+        let (rope, pos3) = self.turns(&rows);
+        let starts: Vec<i32> = (at..at + n).flat_map(|p| triple(self.images[s], p / CR * CR)).collect();
+        let starts = DevBuf::from_slice(&starts).unwrap();
         let mut q = DevBuf::zeroed(n * N_HEADS * DK * 2).unwrap();
         let mut kraw = DevBuf::zeroed(n * DK * 2).unwrap();
-        qsa::stage(&qk, &self.qw, &pos, &mut q, &mut kraw, n, EPS, THETA, st).unwrap();
+        qsa::stage(&qk, &self.qw, &rope, pos3.as_ref(), &mut q, &mut kraw, n, EPS, THETA, st).unwrap();
         let seqs = qsa::Seqs { positions: &pos, seq_start: &ss, seq_slot: &sl, n_seq: 1, rows: n };
-        qsa::pool(&kraw, &self.ring, &self.kw, &seqs, &self.table, &mut self.pool, self.pages, self.slots, RING, EPS, THETA, st)
-            .unwrap();
+        let (table, pages, slots) = (&self.table, self.pages, self.slots);
+        qsa::pool(&kraw, &self.ring, &self.kw, &seqs, &starts, table, &mut self.pool, pages, slots, RING, EPS, THETA, st).unwrap();
         qsa::ring_store(&kraw, &mut self.ring, &seqs, self.slots, RING, st).unwrap();
         st.sync().unwrap();
     }
 
+    /// The rope positions of a batch as the model hands them to `stage`: one number a row, and the three-part ones only when a row of the
+    /// batch lies in an image.
+    fn turns(&self, rows: &[(usize, usize)]) -> (DevBuf, Option<DevBuf>) {
+        let all: Vec<[i32; 3]> = rows.iter().map(|&(s, p)| triple(self.images[s], p)).collect();
+        let inside = rows.iter().any(|&(s, p)| self.images[s].is_some_and(|i| p >= i.start && p < i.end()));
+        let plain: Vec<i32> = all.iter().map(|t| t[0]).collect();
+        let three = inside.then(|| DevBuf::from_slice(&all.concat()).unwrap());
+        (DevBuf::from_slice(&plain).unwrap(), three)
+    }
+
     /// Indexer queries (f16 bits) of the given rows, from `stage` run on exactly those rows.
     fn queries(&self, rows: &[(usize, usize)], st: &Stream) -> Vec<u16> {
+        let (rope, pos3) = self.turns(rows);
+        self.queries_at(rows, &rope, pos3.as_ref(), st)
+    }
+
+    fn queries_at(&self, rows: &[(usize, usize)], rope: &DevBuf, pos3: Option<&DevBuf>, st: &Stream) -> Vec<u16> {
         let qk: Vec<u16> = rows.iter().flat_map(|&(s, p)| self.qk[s][p * QK..(p + 1) * QK].iter().copied()).collect();
-        let pos: Vec<i32> = rows.iter().map(|&(_, p)| p as i32).collect();
-        let (qk, pos) = (DevBuf::from_slice(&qk).unwrap(), DevBuf::from_slice(&pos).unwrap());
+        let qk = DevBuf::from_slice(&qk).unwrap();
         let n = rows.len();
         let mut q = DevBuf::zeroed(n * N_HEADS * DK * 2).unwrap();
         let mut kraw = DevBuf::zeroed(n * DK * 2).unwrap();
-        qsa::stage(&qk, &self.qw, &pos, &mut q, &mut kraw, n, EPS, THETA, st).unwrap();
+        qsa::stage(&qk, &self.qw, rope, pos3, &mut q, &mut kraw, n, EPS, THETA, st).unwrap();
         st.sync().unwrap();
         q.to_vec::<u16>().unwrap()
     }
@@ -252,11 +305,18 @@ impl Rig {
 
 // ---- CPU reference ----------------------------------------------------------------------------------------------------
 
-fn rope(x: &mut [f32], pos: usize) {
+/// Rope at a (T, H, W) position: pair `i` turns by H for i = 1, 4, .., 31, by W for i = 2, 5, .., 29 and by T otherwise (the reference's
+/// interleaved sections 11, 11, 10).
+fn rope(x: &mut [f32], pos: [i32; 3]) {
     let half = 32;
     for i in 0..half {
         let inv = (THETA as f64).powf(-((2 * i) as f64) / 64.0) as f32;
-        let (sn, cs) = (pos as f32 * inv).sin_cos();
+        let part = match i % 3 {
+            1 if i < 33 => pos[1],
+            2 if i < 30 => pos[2],
+            _ => pos[0],
+        };
+        let (sn, cs) = (part as f32 * inv).sin_cos();
         let (a, b) = (x[i], x[i + half]);
         x[i] = a * cs - b * sn;
         x[i + half] = b * cs + a * sn;
@@ -279,8 +339,20 @@ fn ref_pool_key(rig: &Rig, kw: &[f32], s: usize, j: usize) -> Vec<f32> {
     }
     let m: Vec<f32> = m.iter().map(|v| v * 0.25).collect();
     let mut y = rms(&m, kw);
-    rope(&mut y, j * CR);
+    rope(&mut y, triple(rig.images[s], j * CR));
     y
+}
+
+/// The four query heads of the row at cache index `p` of slot `s`, `[4 * 128]`.
+fn ref_query(rig: &Rig, qw: &[f32], s: usize, p: usize) -> Vec<f32> {
+    (0..N_HEADS)
+        .flat_map(|h| {
+            let x: Vec<f32> = rig.qk[s][p * QK + h * DK..][..DK].iter().map(|&v| bf2f(v)).collect();
+            let mut y = rms(&x, qw);
+            rope(&mut y, triple(rig.images[s], p));
+            y
+        })
+        .collect()
 }
 
 fn ref_scores(rig: &Rig, plane: &[u16], q: &[u16], r: usize, s: usize, p: usize) -> Vec<f32> {
@@ -430,6 +502,94 @@ fn qsa_rows_are_invariant() {
     }
 }
 
+/// Slot 0 a prompt with a wide image across the end of the dense range, slot 1 text, slot 2 a tall image early in a long prompt.
+const IMAGES: [Option<Image>; 3] =
+    [Some(Image { start: 1_501, rows: 23, cols: 41 }), None, Some(Image { start: 102, rows: 61, cols: 38 })];
+
+fn worst(got: &[f32], want: &[f32]) -> f32 {
+    got.iter().zip(want).map(|(a, b)| (a - b).abs() / (1.0 + b.abs())).fold(0.0, f32::max)
+}
+
+/// In a prompt with an image a query turns at its row's own (T, H, W) and a pooled key at the one of its block's first token, also for the
+/// blocks that begin inside the image and end in the text after it.
+#[test]
+#[ignore]
+fn an_image_prompt_turns_as_the_cpu_reference() {
+    let Some(st) = gpu() else { return };
+    let rig = Rig::with_images(&LENS, &IMAGES, 7, 97, &st);
+    let (kw, qw): (Vec<f32>, Vec<f32>) = (rig.kw.to_vec().unwrap(), rig.qw.to_vec().unwrap());
+    let plane: Vec<u16> = rig.pool.to_vec().unwrap();
+    let (mut keys, mut queries) = (0f32, 0f32);
+    for (s, &len) in LENS.iter().enumerate() {
+        for j in (0..len / CR).step_by(3) {
+            keys = keys.max(worst(&rig.pool_key(&plane, s, j), &ref_pool_key(&rig, &kw, s, j)));
+        }
+        let rows: Vec<(usize, usize)> = (0..len).step_by(11).map(|p| (s, p)).collect();
+        let q = rig.queries(&rows, &st);
+        for (r, &(s, p)) in rows.iter().enumerate() {
+            let got: Vec<f32> = q[r * N_HEADS * DK..(r + 1) * N_HEADS * DK].iter().map(|&h| f16_to_f32(h)).collect();
+            queries = queries.max(worst(&got, &ref_query(&rig, &qw, s, p)));
+        }
+    }
+    eprintln!("image prompts: pool keys worst relative error {keys:e}, queries {queries:e}");
+    assert!(keys < 4e-3, "pooled keys off by {keys}");
+    assert!(queries < 4e-3, "queries off by {queries}");
+    // the image moves both: the same rows at the positions of a text prompt are something else
+    let text = Rig::new(&LENS, 7, 97, &st);
+    let other: Vec<u16> = text.pool.to_vec().unwrap();
+    for (s, image) in IMAGES.iter().enumerate() {
+        let same = |j: usize| rig.pool_key(&plane, s, j) == text.pool_key(&other, s, j);
+        let Some(i) = image else {
+            assert!((0..LENS[s] / CR).all(same), "slot {s}: text keeps the bits of its cache indices");
+            continue;
+        };
+        assert!((0..i.start / CR).all(same), "slot {s}: the blocks before the image keep the bits of their cache indices");
+        let moved = (i.start.div_ceil(CR)..LENS[s] / CR).filter(|&j| !same(j)).count();
+        assert!(moved > (LENS[s] - i.end()) / CR, "slot {s}: only {moved} blocks from the image on turn elsewhere");
+    }
+}
+
+/// How an image prompt is cut into chunks changes neither a pooled key nor a row's queries, selection or attention: the chunk grid moves
+/// with the load of the server, so a difference here is a reply that changes when other requests run.
+#[test]
+#[ignore]
+fn an_image_prompt_leaves_the_same_bits_in_any_chunking() {
+    let Some(st) = gpu() else { return };
+    let whole = Rig::with_images(&LENS, &IMAGES, 7, 9_000, &st);
+    let plane = whole.pool.to_vec::<u16>().unwrap();
+    for chunk in [1_024usize, 97, 5] {
+        let cut = Rig::with_images(&LENS, &IMAGES, 7, chunk, &st);
+        assert!(cut.pool.to_vec::<u16>().unwrap() == plane, "the pool plane depends on chunks of {chunk}");
+    }
+    let mut rows: Vec<(usize, usize)> = (2_430..2_460).map(|p| (0, p)).collect();
+    rows.extend((2_400..2_440).map(|p| (2, p)));
+    rows.extend([(1, 4_100), (2, 8_999)]);
+    let q = whole.queries(&rows, &st);
+    let qm = main_queries(rows.len(), 99);
+    let (_, sel, sel_n, _) = whole.select(&rows, &q, &st);
+    let out = whole.attend(&rows, &qm, &sel, &sel_n, qsa::WINDOW_PARTS, &st);
+    for (r, &row) in rows.iter().enumerate() {
+        let q1 = whole.queries(&[row], &st);
+        assert_eq!(q1[..], q[r * N_HEADS * DK..(r + 1) * N_HEADS * DK], "row {row:?} queries");
+        let (_, sel1, n1, _) = whole.select(&[row], &q1, &st);
+        assert_eq!(n1[0], sel_n[r], "row {row:?} selection size");
+        assert_eq!(sel1[..n1[0] as usize], sel[r * TOPK..r * TOPK + n1[0] as usize], "row {row:?} selection");
+        let o1 = whole.attend(&[row], &qm[r * N_Q_HEADS * HEAD_DIM..][..N_Q_HEADS * HEAD_DIM], &sel1, &n1, qsa::WINDOW_PARTS, &st);
+        assert_eq!(o1[..], out[r * N_Q_HEADS * HEAD_DIM..(r + 1) * N_Q_HEADS * HEAD_DIM], "row {row:?} attention");
+    }
+    // text through the three-part positions is text through the plain ones, bit for bit
+    let text: Vec<(usize, usize)> = (0..300).map(|i| (1, i * 13)).collect();
+    let (plain, none) = whole.turns(&text);
+    assert!(none.is_none());
+    let three: Vec<i32> = text.iter().flat_map(|&(_, p)| [p as i32; 3]).collect();
+    let three = DevBuf::from_slice(&three).unwrap();
+    assert_eq!(
+        whole.queries_at(&text, &plain, None, &st),
+        whole.queries_at(&text, &plain, Some(&three), &st),
+        "T = H = W is the plain position"
+    );
+}
+
 /// Golden hashes of the QSA kernels on synthetic data (pool planes, selections, attention).
 ///     REXL3_GOLDEN_OUT=golden_qsa.txt cargo test --release -p gb-cuda --test qsa golden_qsa_hashes -- --ignored
 #[test]
@@ -543,13 +703,15 @@ fn qsa_ada_142_sm_benchmark() {
         let stage_qk = DevBuf::from_slice(&stage_qk).unwrap();
         let (mut stage_q, mut kraw) = (DevBuf::zeroed(rows * N_HEADS * DK * 2).unwrap(), DevBuf::zeroed(rows * DK * 2).unwrap());
         bench(&st, &format!("rows={rows} pos0={pos0} stage"), iters, || {
-            qsa::stage(&stage_qk, &rig.qw, &pos, &mut stage_q, &mut kraw, rows, EPS, THETA, &st).unwrap();
+            qsa::stage(&stage_qk, &rig.qw, &pos, None, &mut stage_q, &mut kraw, rows, EPS, THETA, &st).unwrap();
         });
+        let starts: Vec<i32> = (pos0..pos0 + rows).flat_map(|p| [(p / CR * CR) as i32; 3]).collect();
+        let starts = DevBuf::from_slice(&starts).unwrap();
         let (ss, sl) = (DevBuf::from_slice(&[0i32, rows as i32]).unwrap(), DevBuf::from_slice(&[0i32]).unwrap());
         let seqs = qsa::Seqs { positions: &pos, seq_start: &ss, seq_slot: &sl, n_seq: 1, rows };
         bench(&st, &format!("rows={rows} pos0={pos0} pool"), iters, || {
-            qsa::pool(&kraw, &rig.ring, &rig.kw, &seqs, &rig.table, &mut rig.pool, rig.pages, rig.slots, RING, EPS, THETA, &st)
-                .unwrap();
+            let (table, pages, slots) = (&rig.table, rig.pages, rig.slots);
+            qsa::pool(&kraw, &rig.ring, &rig.kw, &seqs, &starts, table, &mut rig.pool, pages, slots, RING, EPS, THETA, &st).unwrap();
         });
         bench(&st, &format!("rows={rows} pos0={pos0} ring"), iters, || {
             qsa::ring_store(&kraw, &mut rig.ring, &seqs, rig.slots, RING, &st).unwrap();

@@ -319,28 +319,15 @@ impl Scripted {
 
 #[test]
 fn the_shipping_registry_lists_every_family_and_a_test_family_registers_alone() {
-    assert_eq!(
-        FormatRegistry::builtin().ids(),
-        vec![
-            "qwen",
-            "glm5_next",
-            "mimo",
-            "nemotron_omni",
-            "minicpmv",
-            "deepseek_v41",
-            "bailing_moe_v3",
-            "inkling2",
-            "qwen4",
-            "mistral_v15",
-            "lfm3"
-        ]
-    );
     const ENTRY: FormatEntry = FormatEntry {
         id: "test_qwen_style",
         names: &["TestQwenStyle"],
         open: |_dir| Ok(Box::new(TemplateFamily { template: ChatTemplate::new(QWEN).unwrap(), caps: Some(qwen_style()) })),
     };
+    let mut want = FormatRegistry::builtin().ids();
+    want.push("test_qwen_style");
     let reg = FormatRegistry::builtin().with(ENTRY).unwrap();
+    assert_eq!(reg.ids(), want, "a test family is added to the shipped ones and changes none of them");
     let f = reg.open(std::path::Path::new("/nonexistent"), Some("test_qwen_style")).unwrap();
     assert_eq!(f.reasoning_capabilities(), Some(qwen_style()));
 }

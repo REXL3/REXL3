@@ -944,6 +944,25 @@ pub fn prefill_scratch_bytes(m: usize, k: usize, n: usize) -> usize {
     }
 }
 
+/// Rows a launch takes when `m` rows of a K x N layer run through the pinned prefill over `bytes` of scratch
+/// ([`Exl3Weights::forward_prefill_pinned_sliced`]): `m` when all of them fit, else equal slices that do. 0 when no row fits.
+pub fn pinned_slice_rows(bytes: usize, m: usize, k: usize, n: usize) -> usize {
+    // [`prefill_scratch_bytes`], each of its three sections rounded up to 256 bytes
+    let up = |b: usize| b.div_ceil(256) * 256;
+    if m == 0 || k == 0 || n == 0 {
+        return 0;
+    }
+    if up(m * k * 2) + up(k * n * 2) + up(m * n * 4) <= bytes {
+        return m;
+    }
+    let most = bytes.saturating_sub(k * n * 2 + 3 * 256) / (k * 2 + n * 4);
+    if most == 0 {
+        0
+    } else {
+        m.div_ceil(m.div_ceil(most))
+    }
+}
+
 /// Bytes of scratch for the E4M3 prefill path with `m` rows of a K x N layer: the same four steps with W_q and the
 /// rotated input quantized to E4M3, the GEMM result stored as bf16 rather than fp32 ([`prefill_fp8_c_bf16`]), and the
 /// GEMM problem padded to a fixed minimum row width for row invariance (`xq` and `c` are sized for the padded rows).
@@ -1770,7 +1789,7 @@ impl Exl3Weights {
             }
             // the kernel reads whole 16-row tiles above 16 rows
             let xh_rows = if m > 16 { m.div_ceil(16) * 16 } else { m };
-            if m < 1 || m > 32 || xh.bytes() < xh_rows * self.k * 2 || y.bytes() < m * self.n * 2 {
+            if m < 1 || m > 64 || xh.bytes() < xh_rows * self.k * 2 || y.bytes() < m * self.n * 2 {
                 return Err(INVALID);
             }
             let need = self.workspace_bytes_plan(m, sk);
@@ -2068,6 +2087,70 @@ impl Exl3Weights {
                 scratch,
                 st,
             )
+        }
+    }
+
+    /// [`Exl3Weights::forward_prefill_pinned_any`] with its own input and output dtypes, over a scratch that may be too small for
+    /// `m` rows at once: W_q is decoded once and the rows run in slices of [`pinned_slice_rows`]. The pinned GEMM is row
+    /// invariant, so the bits are those of one call over all `m` rows. A half-integer width takes the `Mul1` codebook only.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_prefill_pinned_sliced(
+        &self,
+        x: &DevBuf,
+        y: &mut DevBuf,
+        m: usize,
+        x_dtype: Dtype,
+        y_dtype: Dtype,
+        scratch: &mut DevBuf,
+        st: &Stream,
+    ) -> Result<(), CudaError> {
+        self.check_io(x, y, m, x_dtype, y_dtype)?;
+        let rows = pinned_slice_rows(scratch.bytes(), m, self.k, self.n);
+        if rows == 0 || (self.k2 % 2 != 0 && self.codebook != Codebook::Mul1) {
+            return Err(INVALID);
+        }
+        #[cfg(not(gb_no_cuda))]
+        {
+            let xh_bytes = |rows: usize| (rows * self.k * 2).div_ceil(256) * 256;
+            let w_at = xh_bytes(rows);
+            let mut w = scratch.slice(w_at, self.k * self.n * 2);
+            if self.k2 % 2 == 0 {
+                self.reconstruct(&mut w, st)?;
+            } else {
+                crate::fmoe::unpack(&self.trellis, &mut w, self.k, self.n, self.k2, st)?;
+            }
+            let mut r = 0;
+            while r < m {
+                let now = rows.min(m - r);
+                // a call's scratch is [rotated input][W_q][GEMM result]: a shorter last slice starts further in, so that its
+                // W_q section still falls on the decoded one and its result never overwrites it
+                let at = w_at - xh_bytes(now);
+                unsafe {
+                    CudaError::check(ffi::gb_exl3_prefill_pinned_with_w(
+                        x.ptr_at(r * self.k * x_dtype.size()),
+                        x_dtype as i32,
+                        w.ptr(),
+                        self.suh.ptr(),
+                        self.svh.ptr(),
+                        self.bias_ptr(),
+                        y.ptr_at(r * self.n * y_dtype.size()),
+                        y_dtype as i32,
+                        now as i32,
+                        self.k as i32,
+                        self.n as i32,
+                        scratch.ptr_at(at),
+                        scratch.bytes() - at,
+                        st.raw(),
+                    ))?;
+                }
+                r += now;
+            }
+            Ok(())
+        }
+        #[cfg(gb_no_cuda)]
+        {
+            let _ = st;
+            Err(CudaError(-1))
         }
     }
 
@@ -3455,6 +3538,33 @@ mod tests {
     use gb_exl3::f16::f16_to_f64;
     use gb_exl3::{codebook, forward, unpack, Bits};
     use std::path::PathBuf;
+
+    /// The slices of the exact prefill: all rows when they fit, else equal slices whose scratch does, 0 when not one row fits.
+    #[test]
+    fn pinned_slices_fit_their_scratch() {
+        let up = |b: usize| b.div_ceil(256) * 256;
+        let need = |m: usize, k: usize, n: usize| up(m * k * 2) + up(k * n * 2) + up(m * n * 4);
+        for (k, n) in [(1280usize, 32768usize), (8192, 5120), (5120, 2304), (2304, 5120), (128, 128)] {
+            for m in [1usize, 7, 256, 2048, 4096] {
+                assert_eq!(pinned_slice_rows(need(m, k, n), m, k, n), m, "({k}, {n}) at its own scratch");
+                assert_eq!(pinned_slice_rows(k * n * 2, m, k, n), 0, "({k}, {n}) with room for W_q alone");
+                for have in [1usize, 100, 255, 256, 1736, 4000] {
+                    let bytes = need(have, k, n);
+                    let rows = pinned_slice_rows(bytes, m, k, n);
+                    assert!(rows <= m && need(rows.max(1), k, n) <= bytes, "({k}, {n}) m={m} have={have}: {rows}");
+                    // never more slices than one over the least possible
+                    assert!(
+                        (rows == 0 && have < 8) || m.div_ceil(rows.max(1)) <= m.div_ceil(have) + 1,
+                        "({k}, {n}) m={m} have={have}: {rows}"
+                    );
+                }
+            }
+        }
+        // the live servers' arenas: 561.8 MiB at 4,096 rows and 282.6 MiB at 2,048 take the widest projection in two slices
+        assert_eq!(pinned_slice_rows(700 << 20, 4096, 1280, 32768), 4096, "with room to spare");
+        assert_eq!(pinned_slice_rows(561 << 20, 4096, 1280, 32768), 2048);
+        assert_eq!(pinned_slice_rows(282 << 20, 2048, 1280, 32768), 1024);
+    }
 
     /// The prefill dispatch model against the crossovers a GB10 measured at 4 bits (`m6_exl3_prefill_bench`): the shipped
     /// 16K prompt's chunk at 4,096 rows must take the pinned path on all four DeepSeek-V4.1 projections, a verify window

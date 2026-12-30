@@ -116,7 +116,7 @@ fn a_passing_smoke_writes_the_receipt_505_reads_and_the_plan_506_reads() {
         (p["schema"].clone(), p["window"].clone(), p["slots"].clone(), p["nodes"].clone()),
         (json!("rexl3.local-plan.v1"), json!(32768), json!(3), json!(1))
     );
-    assert!(p["source"].as_str().unwrap().contains("slots boot fact"));
+    assert!(p["source"].as_str().unwrap().contains("the slots it served"));
     // a port another process holds is refused before anything is served
     let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let e = run(&dir, &pack, held.local_addr().unwrap().port()).unwrap_err();

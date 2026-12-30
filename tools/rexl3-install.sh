@@ -24,10 +24,14 @@
 # downloaded is executed. DIR (default ~/rexl3/<tag>/<runtime-id>) must not exist. The approval, the
 # manifest and the bundle archive are kept in DIR.release/ for updates, rollback and bug reports.
 #
-# Requires bash, curl, Python 3.11+ and coreutils (Ubuntu 24.04 has them). Run it as your normal user.
+# Requires bash, curl, Python 3.11+ and coreutils (Ubuntu 24.04 has them). Run it as your normal user:
+# it never uses sudo. It refuses a host that is not Linux, and, before any large download, a host whose
+# machine type (uname -m) differs from the one the engine binaries are built for (the -linux-<arch>-
+# part of their asset names). The GPU, driver and packages are checked by the bundle's doctor.
 # Read it before you run it, and check its SHA-256 against the release notes ("Assets and checksums").
 #
-# Exit codes: 0 installed; 2 usage; 3 a missing tool or an existing destination; 4 a download failed;
+# Exit codes: 0 installed; 2 usage; 3 a missing tool, an existing destination or an unsupported host;
+# 4 a download failed;
 # 5 a check failed (hash, size, record or archive member).
 #
 # --mirror URL (an https:// or file:// directory) replaces both sources: the release manifest is read from
@@ -104,6 +108,9 @@ parse_args() {
 
 preflight() {
     [ "$(id -u)" != 0 ] || die 3 'RUN_AS_NORMAL_USER: run the installer as your normal user, not as root or with sudo'
+    local os
+    os=$(uname -s)
+    [ "$os" = Linux ] || die 3 "UNSUPPORTED_HOST: REXL3 releases run on Linux (Ubuntu 24.04); this host is $os"
     command -v curl >/dev/null 2>&1 || die 3 'MISSING_TOOL: curl is required (sudo apt-get install curl)'
     command -v python3 >/dev/null 2>&1 || die 3 'MISSING_TOOL: python3 3.11 or later is required'
     python3 -I -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' \
@@ -141,6 +148,19 @@ fetch() {
     curl --fail --silent --show-error --location --proto "$PROTO" --proto-redir '=https' \
         --connect-timeout 20 --retry 3 --max-time "$4" --max-filesize "$3" \
         --output "$2" -- "$1" || die 4 "DOWNLOAD_FAILED: $1 (check the tag and runtime id, and your network)"
+}
+
+# host_matches_binaries: every engine binary whose asset name says -linux-<arch>-sm<N> must match uname -m.
+host_matches_binaries() {
+    local machine asset _sha _bytes path
+    machine=$(uname -m)
+    while IFS=$'\t' read -r asset _sha _bytes path; do
+        [ "$asset" != bundle ] || continue
+        if [[ "$asset" =~ -linux-([A-Za-z0-9_]+)-sm[0-9]+$ ]] && [ "${BASH_REMATCH[1]}" != "$machine" ]; then
+            die 3 "UNSUPPORTED_HOST: the engine binary $path ($asset) is built for ${BASH_REMATCH[1]}; this host is $machine. Nothing was downloaded past the approval"
+        fi
+    done < "$WORK/assets.tsv"
+    say "HOST_OK $(uname -s) $machine"
 }
 
 # check KIND ...: the verifier below, run with an isolated interpreter (no site, no cwd on the path).
@@ -468,6 +488,7 @@ main() {
     fi
     check approval "$WORK/approval.json" "$approval_sha" "$RUNTIME_ID" "$version" "$WORK/assets.tsv" || exit 5
     say "APPROVAL_OK $stem-approval.json sha256 $approval_sha"
+    host_matches_binaries
 
     # 3. Each asset the approval names: download to a private name, check size and SHA-256.
     mkdir -m 0700 "$WORK/assets"
@@ -516,8 +537,8 @@ main() {
 Next, as your normal user (never with sudo):
 
   cd '$DEST'
-  ./launch.sh --yes install-deps                    # pinned system packages and a private Python environment
-  ./launch.sh doctor                                # read-only checks; must exit 0
+  ./launch.sh --yes install-deps                    # asks for sudo, for the pinned system packages only
+  ./launch.sh doctor                                # read-only checks of the GPU, driver and packages; must exit 0
   ./launch.sh print-command                         # the exact command, including the profile's port
   ./launch.sh --yes setup --accept-model-download   # downloads and verifies the pinned model
   ./launch.sh verify                                # re-checks the bundle and the model

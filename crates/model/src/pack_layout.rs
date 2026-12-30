@@ -39,6 +39,8 @@ pub enum Dtype {
     /// BF16 or F16, written BF16 (a tensor the checkpoint ships in BF16 and the loader also takes in F16); a refusal names F16, as
     /// [`Dtype::Half`]'s does.
     Bf16OrF16,
+    /// F32 or BF16, written F32 (a tensor computed in fp32 that a pack may keep in the checkpoint's BF16 and widen on load).
+    F32OrBf16,
 }
 
 impl Dtype {
@@ -48,6 +50,7 @@ impl Dtype {
             Dtype::Half { allow_bf16 } => d == "F16" || (*allow_bf16 && d == "BF16"),
             Dtype::Float => matches!(d, "BF16" | "F16" | "F32"),
             Dtype::Bf16OrF16 => matches!(d, "BF16" | "F16"),
+            Dtype::F32OrBf16 => matches!(d, "F32" | "BF16"),
         }
     }
 
@@ -59,6 +62,7 @@ impl Dtype {
             Dtype::Half { allow_bf16: true } => vec!["F16", "BF16"],
             Dtype::Float => vec!["BF16", "F16", "F32"],
             Dtype::Bf16OrF16 => vec!["BF16", "F16"],
+            Dtype::F32OrBf16 => vec!["F32", "BF16"],
         }
     }
 
@@ -69,6 +73,7 @@ impl Dtype {
             Dtype::Half { .. } => Some("F16"),
             Dtype::Float => None,
             Dtype::Bf16OrF16 => Some("BF16"),
+            Dtype::F32OrBf16 => Some("F32"),
         }
     }
 
@@ -77,6 +82,7 @@ impl Dtype {
             Dtype::Exactly(x) => x.to_string(),
             Dtype::Half { .. } | Dtype::Bf16OrF16 => "F16".into(),
             Dtype::Float => "a floating-point tensor".into(),
+            Dtype::F32OrBf16 => "F32 or BF16".into(),
         }
     }
 }
@@ -275,7 +281,7 @@ impl PackLayout {
     /// as its stored weight and bias; a claimed prefix adds nothing.
     pub fn tensors_at(&self, bits: usize) -> Tensors {
         let mut t = Tensors::new();
-        let mut exl3 = |t: &mut Tensors, name: &str, k: usize, n: usize| {
+        let exl3 = |t: &mut Tensors, name: &str, k: usize, n: usize| {
             t.insert(format!("{name}.trellis"), ("I16".into(), vec![k / 16, n / 16, 16 * bits]));
             t.insert(format!("{name}.suh"), ("F16".into(), vec![k]));
             t.insert(format!("{name}.svh"), ("F16".into(), vec![n]));
@@ -401,6 +407,16 @@ pub fn for_model(dir: &std::path::Path) -> Result<PackLayout, String> {
     let family = if path.exists() || !dir.join(crate::family::PARAMS_FILE).exists() {
         let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let root: Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        // The MiniCPM5 DSpark draft is a stand-alone `Qwen3DSparkModel` checkpoint, not a target-family pack. Recognize its
+        // flat config before family detection (no target family claims the draft architecture) and export its own layout.
+        let is_minicpm5_dspark = root["architectures"][0].as_str() == Some("Qwen3DSparkModel")
+            && root["num_target_layers"].as_u64() == Some(28)
+            && root["projector_type"].as_str() == Some("dspark");
+        if is_minicpm5_dspark {
+            return crate::families::minicpm5_moe::dspark::DSparkConfig::from_json(&root)
+                .map(|dc| crate::families::minicpm5_moe::inventory::draft_layout(&dc))
+                .map_err(|e| format!("{}: {e}", dir.display()));
+        }
         registry.detect(&root)
     } else {
         registry.detect_params(dir)

@@ -91,9 +91,9 @@ pub struct MockOptions {
     /// Refuse the `prompt_logprobs` readout by name, as a build whose `--prefill-chunk` is below one 64-row tile does
     /// (`Backend::score_rows_refusal`): the reason names `--prefill-chunk`.
     pub small_chunk_readout: bool,
-    /// Read full logits rows back (`Backend::full_row`), as the sampling penalties' exact fallback needs. Off: the mock refuses
-    /// penalised requests, as a backend without the readback does.
-    pub full_rows: bool,
+    /// Do not read full logits rows back (`Backend::full_row`): the mock refuses sampling penalties and replies held to a format, as a
+    /// backend without the readback does.
+    pub no_full_rows: bool,
     /// Answer the readout the two-node way: full rows in one backend-wide vector that `release` drops unless the slot was
     /// taken first (`MockBackend::with_tp_score_rows`).
     pub tp_rows: bool,
@@ -106,8 +106,8 @@ impl MockOptions {
     /// `prefix_cache` (entries of a prefix cache), `graphs` (1: report graph-cache counters), `prefill_floor_us` (a prefill floor a token),
     /// `last_row_only` (1: score the prompt's last row only, refusing `prompt_logprobs`), `compact_rows` (1: answer the
     /// readout in the compact form), `readout_only` (1: serve the readout but not last-row scoring), `small_chunk_readout`
-    /// (1: refuse the readout by name, as a prefill chunk below one tile does), `full_rows` (1: read full logits rows back,
-    /// so sampling penalties are served), `tp_rows` (1: answer the readout with full rows from one backend-wide vector).
+    /// (1: refuse the readout by name, as a prefill chunk below one tile does), `full_rows` (0: do not read full logits rows back,
+    /// so sampling penalties and held formats are refused), `tp_rows` (1: answer the readout with full rows from one backend-wide vector).
     pub fn parse(spec: &str) -> Result<Self, String> {
         let mut o = Self::default();
         for kv in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
@@ -138,7 +138,7 @@ impl MockOptions {
                 "compact_rows" => o.compact_rows = n != 0,
                 "readout_only" => o.readout_only = n != 0,
                 "small_chunk_readout" => o.small_chunk_readout = n != 0,
-                "full_rows" => o.full_rows = n != 0,
+                "full_rows" => o.no_full_rows = n == 0,
                 "tp_rows" => o.tp_rows = n != 0,
                 _ => return Err(format!("--mock: unknown option `{k}`")),
             }
@@ -173,7 +173,7 @@ impl MockOptions {
         if self.readout_only {
             b = b.with_readout_only();
         }
-        if self.full_rows {
+        if !self.no_full_rows {
             b = b.with_full_rows();
         }
         if self.tp_rows {
@@ -1120,12 +1120,12 @@ impl Backend for MockBackend {
         if self.full_rows {
             crate::FullRows::Readable
         } else {
-            crate::FullRows::Unsupported("mock: full rows off (--mock full_rows=1)")
+            crate::FullRows::Unsupported("mock: full rows off (--mock full_rows=0)")
         }
     }
     fn full_row(&mut self, at: crate::RowAt) -> crate::FullRow {
         if !self.full_rows {
-            return crate::FullRow::Unsupported("mock: full rows off (--mock full_rows=1)");
+            return crate::FullRow::Unsupported("mock: full rows off (--mock full_rows=0)");
         }
         let slot = match at {
             crate::RowAt::Step { req, .. } => self.last_step_slots.get(req).copied(),
@@ -1556,8 +1556,8 @@ impl Drafter for ChainDrafter {
 /// - before `free_until` is committed (a stand-in for a reasoning close token), anything goes ([`crate::Verdict::Free`]);
 /// - `n == stop_at`: only `stop` ([`crate::Verdict::Forced`]);
 /// - `n % 11 == 5`: only `forced` ([`crate::Verdict::Forced`]);
-/// - `n % 7 == 3`: only ids `>= vocab - 4` (rarely among the candidates: the fallback `vocab - 1` is then committed);
-/// - otherwise: ids with `(id + prev) % 3 == 0`, fallback `3 - prev % 3` when none is a candidate.
+/// - `n % 7 == 3`: only ids `>= vocab - 4` (rarely among the candidates: the row is then read in full);
+/// - otherwise: ids with `(id + prev) % 3 == 0`.
 #[derive(Clone, Debug)]
 pub struct MockRule {
     pub vocab: u32,
@@ -1569,7 +1569,7 @@ pub struct MockRule {
     pub committed: Vec<u32>,
     /// Whether `free_until` has been committed (or there is none).
     pub active: bool,
-    /// Rows judged, for the tests' vacuity checks: forced, fallen back, filtered.
+    /// Rows for the tests' vacuity checks: forced, read in full ([`crate::TokenConstraint::each_allowed`]), judged on their candidates.
     pub calls: std::sync::Arc<std::sync::Mutex<[u64; 3]>>,
 }
 
@@ -1587,29 +1587,26 @@ impl MockRule {
         }
     }
 
-    /// (allowed(id), fallback) at index `n` after `prev`, or the forced token.
-    fn at(&self, n: usize, prev: u32) -> Result<u32, (u32, u32, u32)> {
+    /// The one token index `n` allows, where it allows only one.
+    fn only(&self, n: usize) -> Option<u32> {
         if n == self.stop_at {
-            Ok(self.stop)
-        } else if n % 11 == 5 {
-            Ok(self.forced)
-        } else if n % 7 == 3 {
-            Err((0, 0, 0)) // narrow band
+            Some(self.stop)
         } else {
-            Err((1, prev % 3, 3 - prev % 3))
+            (n % 11 == 5).then_some(self.forced)
         }
     }
 
-    fn allows(&self, n: usize, prev: u32, t: u32) -> bool {
-        match self.at(n, prev) {
-            Ok(f) => t == f,
-            Err((0, ..)) => t >= self.vocab - 4,
-            Err((_, p, _)) => (t + p) % 3 == 0,
+    /// Whether token `t` may stand at index `n` after `prev`.
+    pub fn allows(&self, n: usize, prev: u32, t: u32) -> bool {
+        match self.only(n) {
+            Some(f) => t == f,
+            None if n % 7 == 3 => t >= self.vocab - 4,
+            None => (t + prev) % 3 == 0,
         }
     }
 
     /// The rule's state after the committed tokens plus `path`: (active, index, prev).
-    fn state(&self, path: &[u32]) -> (bool, usize, u32) {
+    pub fn state(&self, path: &[u32]) -> (bool, usize, u32) {
         let mut active = self.active;
         let mut n = self.committed.len();
         let mut prev = self.committed.last().copied().unwrap_or(0);
@@ -1623,6 +1620,30 @@ impl MockRule {
         }
         (active, n, prev)
     }
+
+    /// The reply to `r` under this rule by a decoder that sees the WHOLE vocabulary of [`mock_logits`]: at every step the tokens the rule
+    /// allows, then the best of them up to the request's candidate count, then the keyed sampler. No candidate cut before the rule, no
+    /// readback, no draft: what the engine's constrained replies must equal.
+    pub fn reference(mut self, r: &crate::Request) -> Vec<u32> {
+        let own = crate::constraint::candidates_for(&r.sampling, true, self.vocab as usize);
+        let (mut ctx, mut reply) = (r.prompt.clone(), Vec::new());
+        while reply.len() < r.max_new {
+            let (active, n, prev) = self.state(&[]);
+            let row = (0u32..).zip(mock_logits(&ctx, self.vocab as usize));
+            let mut allowed: Vec<(u32, f32)> = row.filter(|&(t, _)| !active || self.allows(n, prev, t)).collect();
+            allowed.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            allowed.truncate(own);
+            let (ids, values): (Vec<u32>, Vec<f32>) = allowed.into_iter().unzip();
+            let t = gb_sampling::try_choose(&values, &ids, ctx.len() as u64, &r.sampling).expect("the rule allows some token");
+            crate::TokenConstraint::commit(&mut self, t).expect("the token it was asked for");
+            ctx.push(t);
+            reply.push(t);
+            if r.stop.contains(&t) {
+                break;
+            }
+        }
+        reply
+    }
 }
 
 impl crate::TokenConstraint for MockRule {
@@ -1635,23 +1656,21 @@ impl crate::TokenConstraint for MockRule {
         if !active {
             return Ok(crate::Verdict::Free);
         }
-        let mut calls = self.calls.lock().unwrap();
-        match self.at(n, prev) {
-            Ok(t) => {
-                calls[0] += 1;
-                Ok(crate::Verdict::Forced(t))
-            }
-            Err((kind, _, fb)) => {
-                let keep: Vec<bool> = ids.iter().map(|&t| self.allows(n, prev, t)).collect();
-                if keep.iter().any(|&k| k) {
-                    calls[2] += 1;
-                } else {
-                    calls[1] += 1;
-                }
-                let otherwise = if kind == 0 { self.vocab - 1 } else { fb };
-                Ok(crate::Verdict::Allowed { keep, otherwise: Some(otherwise) })
-            }
+        if let Some(t) = self.only(n) {
+            self.calls.lock().unwrap()[0] += 1;
+            return Ok(crate::Verdict::Forced(t));
         }
+        self.calls.lock().unwrap()[2] += 1;
+        let keep: Vec<bool> = ids.iter().map(|&t| self.allows(n, prev, t)).collect();
+        let more = (0..self.vocab).filter(|&t| self.allows(n, prev, t)).count() > keep.iter().filter(|&&k| k).count();
+        Ok(crate::Verdict::Allowed { keep, more })
+    }
+
+    fn each_allowed(&mut self, path: &[u32], vocab: usize, each: &mut dyn FnMut(u32)) -> Result<(), String> {
+        self.calls.lock().unwrap()[1] += 1;
+        let (_, n, prev) = self.state(path);
+        (0..vocab as u32).filter(|&t| self.allows(n, prev, t)).for_each(each);
+        Ok(())
     }
 
     fn valid_prefix(&mut self, drafts: &[u32]) -> usize {
@@ -1672,13 +1691,7 @@ impl crate::TokenConstraint for MockRule {
             }
             return Ok(());
         }
-        // a fallback is always allowed; anything else must pass the rule
-        let fallback = match self.at(n, prev) {
-            Ok(_) => None,
-            Err((0, ..)) => Some(self.vocab - 1),
-            Err((_, _, fb)) => Some(fb),
-        };
-        if !self.allows(n, prev, t) && Some(t) != fallback {
+        if !self.allows(n, prev, t) {
             return Err(format!("token {t} is not allowed at index {n}"));
         }
         self.committed.push(t);

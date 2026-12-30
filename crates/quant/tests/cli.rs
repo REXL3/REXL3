@@ -17,6 +17,18 @@ fn help_and_unknown_commands() {
 }
 
 #[test]
+fn the_version_names_the_release_and_the_commit() {
+    let out = run(&["--version"]);
+    assert!(out.status.success());
+    let line = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
+    let (version, commit) = line.strip_prefix("rexl3-quant ").and_then(|l| l.split_once(" commit=")).expect(&line);
+    assert_eq!(version, env!("CARGO_PKG_VERSION"));
+    let hex = commit.strip_suffix("-dirty").unwrap_or(commit);
+    assert!(hex == "unknown" || hex.len() == 40 && hex.bytes().all(|b| b.is_ascii_hexdigit()), "{line}");
+    assert_eq!(String::from_utf8_lossy(&run(&["info"]).stdout).lines().next(), Some(line.as_str()));
+}
+
+#[test]
 fn info_reports_the_libraries_or_the_stub_build() {
     let out = run(&["info"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -26,6 +38,33 @@ fn info_reports_the_libraries_or_the_stub_build() {
     }
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(stdout.contains("cusolver "), "{stdout}");
+}
+
+#[test]
+fn info_says_whether_this_build_fits_the_gpu() {
+    let out = run(&["info"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().find(|l| l.starts_with("gpu")).unwrap_or_else(|| panic!("no gpu line:\n{text}"));
+    match gb_cuda::rt::compute_capability() {
+        None => assert_eq!(line, "gpu: none that CUDA can use"),
+        Some((major, minor)) => {
+            assert!(line.starts_with(&format!("gpu compute capability {major}.{minor}: this build is for ")), "{line}");
+            let runs = gb_quant::arch::fit(gb_cuda::rt::versions().arch, (major, minor)) != gb_quant::arch::Fit::Foreign;
+            assert_eq!(out.status.success(), runs, "{line}: {}", String::from_utf8_lossy(&out.stderr));
+        }
+    }
+}
+
+/// Every command that opens the device names what is wrong with it, instead of a CUDA error number.
+#[test]
+fn a_command_that_needs_a_gpu_says_when_there_is_none_it_can_use() {
+    let Err(why) = gb_quant::arch::usable() else {
+        assert!(gb_quant::core::dev::Gpu::new(gb_quant::gpu::cublas::MathMode::Pedantic).is_ok());
+        return;
+    };
+    let out = run(&["parity", "--dump", "d"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains(&why.to_string()), "{}", String::from_utf8_lossy(&out.stderr));
 }
 
 #[test]
@@ -183,6 +222,33 @@ fn decode_and_validate_check_their_arguments_before_any_work() {
     assert_eq!(run(&port).status.code(), Some(2));
 }
 
+/// A release has the program in `bin/` and its Python helpers in `tools/generic_capture`: `validate` takes them from there in any folder,
+/// and says that they are missing before it decodes a pack.
+#[test]
+fn validate_finds_the_kl_check_beside_the_program() {
+    let top = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("quant-release-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&top);
+    std::fs::create_dir_all(top.join("bin")).unwrap();
+    let program = top.join("bin/rexl3-quant");
+    std::fs::hard_link(env!("CARGO_BIN_EXE_rexl3-quant"), &program).unwrap();
+    let validate = || {
+        let mut c = Command::new(&program);
+        c.current_dir("/")
+            .args(["validate", "--pack", "/nonexistent-rexl3-pack", "--serve", "/nonexistent-rexl3-serve", "--out"])
+            .arg(top.join("out"));
+        let out = c.args(["--model", "m", "--inventory", "i", "--rows", "r", "--reference", "x"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let missing = validate();
+    assert!(missing.contains("no KL check at tools/generic_capture/kl_check.py"), "{missing}");
+    std::fs::create_dir_all(top.join("tools/generic_capture")).unwrap();
+    std::fs::write(top.join("tools/generic_capture/kl_check.py"), "").unwrap();
+    let found = validate();
+    assert!(found.contains("/nonexistent-rexl3-") && !found.contains("KL check"), "{found}");
+    std::fs::remove_dir_all(&top).unwrap();
+}
+
 #[test]
 fn auto_refuses_incomplete_arguments_before_any_work_and_dry_run_prints_the_stages() {
     let base = std::env::temp_dir().join(format!("rexl3-auto-cli-{}", std::process::id()));
@@ -309,5 +375,11 @@ fn auto_refuses_incomplete_arguments_before_any_work_and_dry_run_prints_the_stag
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("AUTO_CONFIRMATION_REQUIRED"));
     assert!(!work.exists());
+    if let Err(why) = gb_quant::arch::usable() {
+        let out = run(&[&ok[..], &["--yes"]].concat());
+        assert_eq!(out.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&out.stderr).contains(&why.to_string()), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(!work.exists(), "a host that cannot run it writes nothing");
+    }
     let _ = std::fs::remove_dir_all(&base);
 }

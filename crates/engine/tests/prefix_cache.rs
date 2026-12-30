@@ -54,7 +54,7 @@ fn budget(units: usize) -> CacheBudget {
 }
 
 fn mock(slice: Option<usize>, cache: Option<(CacheBudget, PrefixFault)>) -> MockBackend {
-    let b = MockBackend::new(VOCAB, SLOTS, Fault::None).with_path_dependent_state().with_native_draft();
+    let b = MockBackend::new(VOCAB, SLOTS, Fault::None).with_path_dependent_state().with_native_draft().with_full_rows();
     let b = match cache {
         Some((bud, fault)) => b.with_prefix_cache(bud, fault),
         None => b.with_paged_kv(SLOTS * 64),
@@ -1125,4 +1125,50 @@ fn a_constrained_cached_reply_equals_the_constrained_cold_reply() {
         hits += (warm.cached_tokens > 0) as u32;
     }
     assert!(hits >= 2, "the shared prefix was not served from the cache ({hits} hits)");
+}
+
+/// [`gb_engine::mock::MockRule`], whose prompt ends with `tail` tokens that only tell the model about it.
+struct Told {
+    rule: gb_engine::mock::MockRule,
+    tail: usize,
+}
+
+impl gb_engine::TokenConstraint for Told {
+    fn verdict(&mut self, path: &[u32], ids: &[u32]) -> Result<gb_engine::Verdict, String> {
+        self.rule.verdict(path, ids)
+    }
+    fn each_allowed(&mut self, path: &[u32], vocab: usize, each: &mut dyn FnMut(u32)) -> Result<(), String> {
+        self.rule.each_allowed(path, vocab, each)
+    }
+    fn commit(&mut self, token: u32) -> Result<(), String> {
+        self.rule.commit(token)
+    }
+    fn prompt_tail(&self) -> usize {
+        self.tail
+    }
+}
+
+#[test]
+fn the_next_turn_resumes_before_what_the_prompt_said_about_the_rule() {
+    // turn 1 is a talk and a line about the reply's format; turn 2 repeats the talk, without the line
+    let (talk, line) = (toks(51, 700), toks(52, 90));
+    let turn = |tail: usize, checkpoint_every: usize| {
+        let mut e = Engine::new(mock(None, Some((budget(8), PrefixFault::None))), admission(), engine_config(), drafter())
+            .with_prefix_cache(PrefixConfig { checkpoint_every, ..policy() });
+        let mut first = greedy([&talk[..], &line[..]].concat(), 40);
+        first.stop = vec![1];
+        let rule = Told { rule: gb_engine::mock::MockRule::new(VOCAB, 1, 20, None), tail };
+        let id = e.submit_deferred_constrained(first, None, Some(Box::new(rule))).unwrap();
+        e.run().unwrap();
+        let reply = e.take_outputs().into_iter().find(|o| o.id == id).unwrap().tokens;
+        let second = greedy([&talk[..], &reply[..], &toks(53, 30)[..]].concat(), 40);
+        let warm = one(&mut e, second.clone());
+        same_reply(&warm, &reference(&second, None)).unwrap();
+        no_leaks(&e).unwrap();
+        warm.cached_tokens
+    };
+    assert_eq!(turn(line.len(), 0), talk.len() - TAIL, "as after a prompt without the line");
+    assert_eq!(turn(0, 0), 0, "the cut lies in the line, which turn 2 does not have");
+    // the checkpoints of a long prompt stop there too: none is taken in the line
+    assert_eq!(turn(line.len(), 128), talk.len() - TAIL);
 }

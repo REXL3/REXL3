@@ -6,8 +6,8 @@
 //!   cargo test --release -p gb-model --test qwen4_moe_forward -- --nocapture --test-threads=1
 //! ```
 //!
-//! **Self-consistency** (the pack alone): a tiled prefill leaves the same bits in any chunk grid, and a window of several rows
-//! equals the same rows decoded one at a time. These say the engine is one function of the tokens; they say nothing about whether
+//! **Self-consistency** (the pack alone): a tiled prefill leaves the same bits in any chunk grid, with and without an image in the
+//! prompt, and a window of several rows equals the same rows decoded one at a time. These say the engine is one function of the tokens; they say nothing about whether
 //! it is the model's function.
 //!
 //! **Against the reference** (`REXL3_QWEN4_ORACLE`: one or more safetensors files of one row each, as the quantization lane's
@@ -22,11 +22,13 @@
 //! `REXL3_QWEN4_PROMPT` (1031, the synthetic prompt of the self-consistency tests), `REXL3_QWEN4_ORACLE_PREFILL_UPTO` (positions
 //! from here on run as decode windows of `REXL3_QWEN4_ORACLE_WIN` = 8 rows; default: all prefill).
 
-use gb_engine::RowRequest;
+use gb_engine::{Backend, ImageSpan, RowOutput, RowRequest};
+use gb_model::families::qwen_flash_next::backend::FlashNextBackend;
 use gb_model::families::qwen_flash_next::config::{FlashNextConfig, Geom, Member};
 use gb_model::families::qwen_flash_next::model::{FlashNextModel, ModelOptions, WINDOW_ROWS};
 use gb_model::forward::{Candidates, PrefillPath};
 use gb_model::rows::RowBatch;
+use gb_model::vision::ImageFeatures;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -129,6 +131,74 @@ fn a_tiled_prefill_leaves_the_same_bits_in_any_chunk_grid() {
         }
         eprintln!("ran: {total} tokens, identical bits in the last row and the window after it on 5 grids");
     }
+}
+
+/// Self-consistency with an image across the end of the dense range (2,048 positions) and text after it: the last row, the windows after it
+/// and the MTP head's drafts do not depend on the grid the prompt was cut into. The server cuts prompts smaller while other replies are being
+/// written, so a difference here is a reply that changes when other requests run. The image's features are noise: the trunk is the same
+/// function of them as of a tower's.
+#[test]
+fn an_image_prompt_leaves_the_same_bits_in_any_chunk_grid() {
+    let Some(dir) = real() else { return };
+    let config: Value = serde_json::from_str(CONFIG).unwrap();
+    let m = FlashNextModel::load(&dir, real_opts()).unwrap();
+    let (vocab, hidden, chunk) = (m.vocab_size(), m.cfg.hidden, m.opts.prefill_rows);
+    let mut b = FlashNextBackend::new(m, chunk, 4);
+    let (start, grid, total) = (700usize, (40usize, 47usize), 2_900usize);
+    let tokens = grid.0 * grid.1;
+    let mut prompt = synthetic_prompt(total, vocab);
+    prompt[start..start + tokens].fill(config["image_token_id"].as_u64().unwrap() as u32);
+    // bf16 noise in about [-0.03, 0.03], the size of a token embedding's elements
+    let noise: Vec<u16> = (0..(tokens * hidden) as u64)
+        .map(|i| {
+            let x = i.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(23).wrapping_mul(0xBF58_476D_1CE4_E5B9) >> 40;
+            (((x as f32 / (1u64 << 24) as f32 - 0.5) * 0.06).to_bits() >> 16) as u16
+        })
+        .collect();
+    let features = ImageFeatures { buf: gb_cuda::DevBuf::from_slice(&noise).unwrap(), tokens };
+    let images = [ImageSpan { start, tokens, merged: grid, features: std::sync::Arc::new(features), key: 1 }];
+
+    // the last row of the prompt and of 16 one-token windows after it, and the drafts the head makes before each window
+    let mut run = |rows: Option<usize>| -> (Vec<RowOutput>, Vec<Vec<u32>>) {
+        b.set_prefill_row_limit(rows);
+        let (mut done, mut out, mut drafts) = (0usize, Vec::new(), Vec::new());
+        while done < total {
+            let step = b.prefill_slice(0, &prompt, &images, done, 8);
+            assert!(b.take_error().is_none(), "a slice at {done}");
+            done = step.done;
+            out.extend(step.row);
+        }
+        assert_eq!(out.len(), 1, "one row, after the last slice");
+        let mut history = prompt.clone();
+        for _ in 0..16 {
+            history.push(out.last().unwrap().ids[0]);
+            drafts.push(b.m.mtp_propose(0, &history, 3).unwrap());
+            let row =
+                RowRequest { slot: 0, tokens: history[history.len() - 1..].to_vec(), first_position: history.len() as u64 - 1 };
+            out.push(b.step(&[row], 8).remove(0).remove(0));
+            assert!(b.take_error().is_none(), "a window at {}", history.len() - 1);
+            b.commit(0, 1);
+        }
+        (out, drafts)
+    };
+    let (whole, whole_drafts) = run(None);
+    assert!(whole.iter().all(|r| r.values.iter().all(|v| v.is_finite())));
+    assert!(whole_drafts.iter().any(|d| !d.is_empty()), "the head drafts after an image");
+    for rows in [512usize, 257, 97] {
+        let (cut, drafts) = run(Some(rows));
+        for (i, (a, c)) in whole.iter().zip(&cut).enumerate() {
+            assert!(
+                a.bits_eq(c),
+                "chunks of {rows}: row {i} after the prompt differs from chunks of {chunk}: {:?} {:?}",
+                a.ids,
+                c.ids
+            );
+        }
+        assert_eq!(whole_drafts, drafts, "chunks of {rows}: the head drafts something else");
+    }
+    eprintln!(
+        "ran: {total} tokens with an image of {tokens}, identical bits in the last row, 16 windows and their drafts on 4 grids"
+    );
 }
 
 /// Self-consistency: one window of `n` rows is the same function as `n` one-row windows.

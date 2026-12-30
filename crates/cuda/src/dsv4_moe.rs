@@ -2289,7 +2289,7 @@ pub fn moe_experts_resident_tp_reduced_f16<J, S>(
 ) -> Result<MoeStats, CudaError>
 where
     J: FnMut(&Stream) -> Result<(), CudaError>,
-    S: FnMut(&DevBuf, &mut DevBuf, usize, &Stream) -> Result<(), CudaError>,
+    S: FnMut(&DevBuf, &mut DevBuf, usize, &mut DevBuf, &Stream) -> Result<(), CudaError>,
 {
     let (e_lo, e_hi, e_stride) = own_spec;
     let mask_ptr = own_mask.map_or(core::ptr::null(), |m| m.as_ptr());
@@ -2377,7 +2377,7 @@ where
             st.raw(),
         ))?;
     }
-    swap_part_f16(part_own_f16, part_peer_f16, bytes_f16, st)?;
+    swap_part_f16(part_own_f16, part_peer_f16, bytes_f16, shared_f16, st)?;
     let (r0_ptr, r1_ptr) =
         if rank == 0 { (part_own_f16.ptr(), part_peer_f16.ptr()) } else { (part_peer_f16.ptr(), part_own_f16.ptr()) };
     let add_shared = i32::from(shared_partial_f32.is_none());

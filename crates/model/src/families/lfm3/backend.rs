@@ -4,24 +4,27 @@
 //!   rows, single- and batched multi-slot decode passes, and speculative chain verify rounds
 //!   whose short-conv rollback is a zero-replay `conv7_rewind` (`Lfm3Model::commit_round`).
 //! * **Exact tree verify** (`supports_trees() == true`): `step_tree` runs one tree window per
-//!   request through the exact tree kernels (`conv7_tree`, mode-2 tree KV, path-table GQA);
+//!   request, all in one pass when they fit it, through the exact tree kernels (`conv7_tree`, mode-2 tree KV, path-table GQA);
 //!   `commit_tree_path` folds the accepted root-to-leaf path into the committed conv state, KV
 //!   caches and (with a drafter) the DFlash2 context ring.
 //! * **DFlash2 multi-stream drafting**: `draft_batch` / `propose_batch_scored` drive the
 //!   shared [`crate::draft::Draft`] at [`super::dflash2::GEOM`] over all ready streams in one
 //!   round and pass through the captured selector [`crate::draft::Lattice`] for tree rounds.
-//! * **Prefix cache** (`with_prefix_cache`): a region cache. Each snapshot slot holds the 6
+//! * **Prefix cache**, one of two. A region cache (`with_prefix_cache`): each snapshot slot holds the 6
 //!   full-attention KV layers' pages, the 5 sliding-window rings (whole 512-token rings), the
-//!   13 short-conv states, and (when a drafter is loaded) its context ring.
+//!   13 short-conv states, and (when a drafter is loaded) its context ring. A pool-page cache
+//!   (`with_pool_prefix_cache`, `--prefix-cache pool`): the KV layers' pages stay where they are and the
+//!   snapshot holds references to them ([`super::pool`]), so only the rest is copied.
 
 use super::alloc::SWA_RING_PAGES;
 use super::config::Lfm3Config;
-use super::head_rows::{head_layout, HeadRows};
 use super::memory::kv_plane_page_bytes;
-use super::model::{Lfm3Model, Round, UNDO_ROWS};
+use super::model::{head_layout, Lfm3Model, Round, UNDO_ROWS};
 use crate::forward::PrefillPath;
+use crate::head_rows::HeadRows;
 use gb_cuda::rt::{CudaError, DevBuf};
 use gb_engine::prefix::{CacheBudget, Captured, PrefixCaps, PrefixHandle};
+use gb_engine::score::RowRecords;
 use gb_engine::{
     Backend, BackendError, CutStep, FreePages, FullRow, FullRows, GraphTelemetry, ImageSpan, PrefillStep, PrefixStore, Proposal,
     ProposeRequest, RowAt, RowLimit, RowOutput, RowRequest, StepBudgetSource, TreeRequest,
@@ -76,7 +79,13 @@ pub fn conv_snapshot_bytes(cfg: &Lfm3Config) -> u64 {
 /// Bytes of one prefix-cache snapshot slot: full-attention KV + sliding rings + conv states +
 /// the drafter's whole context ring (`draft_ring` bytes).
 pub fn prefix_snapshot_bytes(cfg: &Lfm3Config, cap_tokens: usize, draft_ring: u64) -> u64 {
-    full_kv_snapshot_bytes(cfg, cap_tokens) + swa_snapshot_bytes(cfg) + conv_snapshot_bytes(cfg) + draft_ring
+    full_kv_snapshot_bytes(cfg, cap_tokens) + pool_snapshot_bytes(cfg, draft_ring)
+}
+
+/// Bytes of one snapshot slot of a pool-page cache: what every row rewrites, the sliding rings, the conv states and the drafter's
+/// whole context ring. The full-attention pages are the pool's.
+pub fn pool_snapshot_bytes(cfg: &Lfm3Config, draft_ring: u64) -> u64 {
+    swa_snapshot_bytes(cfg) + conv_snapshot_bytes(cfg) + draft_ring
 }
 
 /// The namespace of the prefix cache's snapshots (FNV-1a over the layout and active prefill
@@ -118,14 +127,18 @@ struct PrefixSnapshotStore {
     arena: DevBuf,
     snap_bytes: usize,
     cap_tokens: usize,
+    /// Pages of each full-attention plane a slot of the arena has room for; 0 for a pool-page cache, whose pages are not in it.
     cap_pages: usize,
     free: Vec<u32>,
     len_of: Vec<Option<usize>>,
+    /// A pool-page cache: the pages of the KV pool each snapshot holds a reference to.
+    held: Option<Vec<Vec<u32>>>,
     caps: PrefixCaps,
 }
 
 /// Copy `slot`'s snapshot parts to/from `arena` at `base` (`to_arena` = save, else restore),
-/// walking every buffer in a fixed order: 6 full-attention K/V page runs, 5 sliding-window
+/// walking every buffer in a fixed order: 6 full-attention K/V page runs (none with `cap_pages` 0:
+/// the entry holds the pool's pages), 5 sliding-window
 /// K/V rings, 13 short-conv states, then the (optional) DFlash2 context ring at the end.
 #[allow(clippy::too_many_arguments)]
 fn move_snapshot(
@@ -152,7 +165,7 @@ fn move_snapshot(
         }
     };
     // 6 full-attention layers: K then V, cap_pages pages reserved per plane
-    for fi in 0..cfg.full_attn_count() {
+    for fi in (0..cfg.full_attn_count()).filter(|_| cap_pages > 0) {
         let n = pages * plane;
         mv(arena, &mut state.full_k[fi], slot * full_slot, n, off)?;
         off += cap_pages * plane;
@@ -192,8 +205,8 @@ pub struct Lfm3Backend {
     pub prefill_chunk: usize,
     last_error: Option<BackendError>,
     prefix: Option<PrefixSnapshotStore>,
-    /// `prompt_logprobs` readout rows collected by `score_slice`, drained by `take_score_rows`.
-    score_rows: Vec<Vec<f32>>,
+    /// The compact records of the `prompt_logprobs` readouts in flight, by slot (`score_slice` appends, `take_score_records` takes).
+    records: std::collections::BTreeMap<usize, RowRecords>,
     /// The full logits rows a penalised request may read (`Backend::full_row`).
     head_rows: HeadRows,
 }
@@ -224,7 +237,7 @@ impl Lfm3Backend {
             prefill_chunk: prefill_chunk.clamp(1, 4096),
             last_error: None,
             prefix: None,
-            score_rows: Vec::new(),
+            records: Default::default(),
             head_rows,
         }
     }
@@ -249,9 +262,9 @@ impl Lfm3Backend {
     /// Give this backend a prefix cache of `slots` snapshots, each holding prefixes of up to
     /// `cap_tokens` tokens (whole 256-token pages, at most [`PREFIX_CAP_TOKENS`] and the model's
     /// context length).
-    pub fn with_prefix_cache(mut self, cfg: &Lfm3Config, slots: usize, cap_tokens: usize) -> Result<Self, String> {
-        if slots == 0 {
-            return Err("the prefix cache needs at least one snapshot slot".into());
+    pub fn with_prefix_cache(self, cfg: &Lfm3Config, slots: usize, cap_tokens: usize) -> Result<Self, String> {
+        if self.model.state.pool.is_some() {
+            return Err("a prefix cache with pages of its own over a page pool".into());
         }
         let max_cap = cfg.max_position_embeddings.min(PREFIX_CAP_TOKENS);
         if cap_tokens == 0 || cap_tokens % PAGE != 0 || cap_tokens > max_cap {
@@ -259,21 +272,57 @@ impl Lfm3Backend {
                 "the prefix cache cap is {cap_tokens} tokens: it must be a whole number of {PAGE}-token pages and at most {max_cap}"
             ));
         }
-        let ring = self.model.dflash.as_ref().map_or(0u64, |d| d.draft.slot_ring_bytes() as u64);
-        let snap_bytes = prefix_snapshot_bytes(cfg, cap_tokens, ring) as usize;
+        let snap_bytes = prefix_snapshot_bytes(cfg, cap_tokens, self.draft_ring());
+        self.with_store(cfg, slots, cap_tokens, cap_tokens / PAGE, snap_bytes)
+    }
+
+    /// Give this backend a pool-page prefix cache of `slots` snapshots (`--prefix-cache pool`, [`super::pool`]): prefixes of up to the
+    /// whole window, their full-attention pages held by reference in the pool the state was built with ([`super::alloc::State::alloc_pooled`]).
+    pub fn with_pool_prefix_cache(self, cfg: &Lfm3Config, slots: usize) -> Result<Self, String> {
+        if self.model.state.pool.is_none() {
+            return Err("a pool-page prefix cache over slots that own their pages".into());
+        }
+        let (window, snap_bytes) = (self.model.state.max_pages * PAGE, pool_snapshot_bytes(cfg, self.draft_ring()));
+        let mut b = self.with_store(cfg, slots, window, 0, snap_bytes)?;
+        if let Some(store) = b.prefix.as_mut() {
+            store.held = Some(vec![Vec::new(); slots]);
+        }
+        Ok(b)
+    }
+
+    /// Bytes of the drafter's context ring of one slot.
+    fn draft_ring(&self) -> u64 {
+        self.model.dflash.as_ref().map_or(0, |d| d.draft.slot_ring_bytes() as u64)
+    }
+
+    fn with_store(
+        mut self,
+        cfg: &Lfm3Config,
+        slots: usize,
+        cap_tokens: usize,
+        cap_pages: usize,
+        snap_bytes: u64,
+    ) -> Result<Self, String> {
+        if slots == 0 {
+            return Err("the prefix cache needs at least one snapshot slot".into());
+        }
+        let snap_bytes = snap_bytes as usize;
         let arena = DevBuf::zeroed(slots * snap_bytes)
             .map_err(|e| format!("the prefix cache arena ({slots} snapshots of {snap_bytes} bytes): {e}"))?;
         // the arena's zeroing went on the legacy default stream: land it before a snapshot copy on the model's stream
         gb_cuda::rt::device_sync().map_err(|e| format!("the prefix cache arena: {e}"))?;
-        let budget = CacheBudget { snapshot_slots: slots, page_blocks: 0, snapshot_bytes: snap_bytes as u64, page_bytes: 0 };
-        let caps = PrefixCaps { namespace: namespace_of(cfg, cap_tokens, ring), budget };
+        // the bytes of a page matter to the index only where its entries hold pages
+        let page_bytes = if cap_pages == 0 { super::memory::kv_page_bytes(cfg) } else { 0 };
+        let budget = CacheBudget { snapshot_slots: slots, page_blocks: 0, snapshot_bytes: snap_bytes as u64, page_bytes };
+        let caps = PrefixCaps { namespace: namespace_of(cfg, cap_tokens, self.draft_ring()), budget };
         self.prefix = Some(PrefixSnapshotStore {
             arena,
             snap_bytes,
             cap_tokens,
-            cap_pages: cap_tokens / PAGE,
+            cap_pages,
             free: (0..slots as u32).rev().collect(),
             len_of: vec![None; slots],
+            held: None,
             caps,
         });
         Ok(self)
@@ -444,11 +493,18 @@ impl Lfm3Backend {
         let base = id as usize * store.snap_bytes;
         let cap_pages = store.cap_pages;
         let cfg = model.cfg.clone();
-        let r = move_snapshot(model, &cfg, slot, len, cap_pages, &mut store.arena, base, true);
+        let r = move_snapshot(model, &cfg, slot, len, cap_pages, &mut store.arena, base, true).and_then(|()| {
+            let (Some(held), Some(pool)) = (store.held.as_mut(), model.state.pool.as_mut()) else { return Ok(Vec::new()) };
+            held[id as usize] = pool.retain(slot, len).map_err(|e| {
+                eprintln!("lfm3: page pool: {e}");
+                CudaError(1)
+            })?;
+            Ok(held[id as usize].clone())
+        });
         match r {
-            Ok(()) => {
+            Ok(pages) => {
                 store.len_of[id as usize] = Some(len);
-                Ok(Some(Captured { len, handle: PrefixHandle { snap: id, pages: Vec::new() } }))
+                Ok(Some(Captured { len, handle: PrefixHandle { snap: id, pages } }))
             }
             Err(e) => {
                 store.free.push(id);
@@ -458,12 +514,25 @@ impl Lfm3Backend {
     }
 
     fn free_snapshot(&mut self, snap: u32) {
-        if let Some(store) = self.prefix.as_mut() {
+        let Self { prefix, model, .. } = self;
+        if let Some(store) = prefix.as_mut() {
             if let Some(l) = store.len_of.get_mut(snap as usize) {
                 if l.take().is_some() {
                     store.free.push(snap);
+                    if let (Some(held), Some(pool)) = (store.held.as_mut(), model.state.pool.as_mut()) {
+                        pool.release(&std::mem::take(&mut held[snap as usize]));
+                    }
                 }
             }
+        }
+    }
+
+    /// Checks who holds which page of the pool: the slots and the snapshots ([`super::pool::PagePool::audit`]). For the tests.
+    pub fn audit_pool(&self) -> Result<(), String> {
+        let held = self.prefix.as_ref().and_then(|s| s.held.as_ref());
+        match (self.model.state.pool.as_ref(), held) {
+            (Some(pool), Some(held)) => pool.audit(held.iter().map(Vec::as_slice)),
+            _ => Err("no page pool".into()),
         }
     }
 
@@ -566,20 +635,21 @@ impl Backend for Lfm3Backend {
         self.head_rows.watch(slot, on);
     }
 
-    /// The teacher-forced `prompt_logprobs` readout: every prompt row's full-vocabulary logits, sliced
+    /// The teacher-forced `prompt_logprobs` readout: every prompt row reduced on the device to its log-probability record, sliced
     /// at the logits buffer's row cap (`logit_cap`).
     fn score_rows_supported(&self) -> bool {
         true
     }
 
-    fn score_begin(&mut self, _slot: usize, all_rows: bool) {
+    fn score_begin(&mut self, slot: usize, all_rows: bool) {
+        self.records.remove(&slot);
         if all_rows {
-            self.score_rows.clear();
+            self.records.insert(slot, RowRecords::new(gb_engine::score::RECORD_TOP.min(self.model.vocab_size())));
         }
     }
 
-    fn take_score_rows(&mut self) -> Vec<Vec<f32>> {
-        std::mem::take(&mut self.score_rows)
+    fn take_score_records(&mut self, slot: usize) -> Option<RowRecords> {
+        self.records.remove(&slot)
     }
 
     fn score_slice(
@@ -589,7 +659,7 @@ impl Backend for Lfm3Backend {
         done: usize,
         _cuts: &[usize],
     ) -> Result<gb_engine::score::ScoreStep, BackendError> {
-        if slot >= self.model.state.slots {
+        if slot >= self.model.state.slots || !self.records.contains_key(&slot) {
             return Err(gb_engine::score::unsupported_backend());
         }
         let n = prompt.len();
@@ -604,19 +674,23 @@ impl Backend for Lfm3Backend {
             }
         }
         self.head_rows.begin(0);
-        match self.model.forward_score_rows(slot, done, &prompt[done..end], 1) {
-            Ok(rows) => {
+        let chosen: Vec<i32> = (done..end).map(|i| prompt.get(i + 1).map_or(-1, |&t| t as i32)).collect();
+        let Self { model, records, .. } = self;
+        let rec = records.get_mut(&slot).expect("checked above");
+        let read = model
+            .forward_row_records(slot, done, &prompt[done..end], &chosen, rec)
+            .and_then(|()| (end == n).then(|| model.head_row(end - done - 1)).transpose());
+        match read {
+            Ok(row) => {
                 self.model.state.seq_lens[slot] = end;
                 self.model.state.pending_rows[slot] = 0;
-                let last = rows.last().cloned().unwrap_or_default();
-                self.score_rows.extend(rows);
-                let row = if end == n { Some(last) } else { None };
                 if let Some(r) = &row {
                     let _ = self.head_rows.prompt_ended(slot, || Ok::<_, std::convert::Infallible>(r.clone()));
                 }
                 Ok(gb_engine::score::ScoreStep { done: end, row, captured: Vec::new() })
             }
             Err(e) => {
+                self.records.remove(&slot);
                 self.latch(format!("lfm3 score slice slot={slot} done={done}: {e}"), e.is_fatal());
                 Err(self.last_error.clone().unwrap_or_else(gb_engine::score::unsupported_backend))
             }
@@ -650,6 +724,39 @@ impl Backend for Lfm3Backend {
         };
         let check_dup = !repeated.is_empty();
         let mut seen = std::collections::BTreeSet::new();
+        // Fast batched multi-stream tree verify when >= 2 valid, distinct-slot requests fit in one window.
+        let parents_valid = |parents: &[i32]| -> bool {
+            parents.first() == Some(&-1) && parents[1..].iter().enumerate().all(|(i, &p)| p >= 0 && (p as usize) <= i)
+        };
+        let all_valid = reqs.len() >= 2
+            && !check_dup
+            && total > 0
+            && total <= self.model.batch_tree_cap()
+            && reqs.iter().all(|r| {
+                !r.tokens.is_empty() && r.tokens.len() == r.parents.len() && r.slot < slots && parents_valid(&r.parents)
+            });
+        if all_valid {
+            for r in reqs {
+                self.model.tree_rounds[r.slot] = None;
+            }
+            let batch_reqs: Vec<(usize, usize, &[u32], &[i32])> =
+                reqs.iter().map(|r| (r.slot, r.first_position as usize, r.tokens.as_slice(), r.parents.as_slice())).collect();
+            match self.model.forward_tree_batch(&batch_reqs, candidates) {
+                Ok(rows_out) => {
+                    // one pass wrote every request's rows, each from the base row of its own window
+                    for (i, r) in reqs.iter().enumerate() {
+                        if let Some(at) = self.model.tree_rounds[r.slot].as_ref().map(|t| t.base_row) {
+                            self.head_rows.wrote(i, r.slot, r.tokens.len(), at);
+                        }
+                    }
+                    return rows_out;
+                }
+                Err(e) => {
+                    self.latch(format!("lfm3 batched tree step ({} streams, {total} rows): {e}", reqs.len()), e.is_fatal());
+                    return reqs.iter().map(|r| vec![nan_row(candidates); r.tokens.len()]).collect();
+                }
+            }
+        }
         let mut out = Vec::with_capacity(reqs.len());
         let mut base = 0usize;
         for (i, req) in reqs.iter().enumerate() {
@@ -876,6 +983,7 @@ impl Backend for Lfm3Backend {
     }
 
     fn release(&mut self, slot: usize) {
+        self.records.remove(&slot);
         self.model.release(slot);
     }
 
@@ -926,7 +1034,11 @@ impl Backend for Lfm3Backend {
     }
 
     fn prefix_free_pages(&self) -> FreePages {
-        FreePages::NotReported("lfm3 prefix snapshots own a contiguous arena")
+        FreePages::NotReported("lfm3 prefix snapshots own a contiguous arena, or hold the KV pool's pages")
+    }
+
+    fn prefix_pool_room(&self) -> Option<gb_engine::PoolRoom> {
+        self.prefix.as_ref().filter(|p| p.held.is_some()).and(self.model.state.pool.as_ref()).map(|p| p.room())
     }
 
     fn prefix_restore(&mut self, slot: usize, handle: &PrefixHandle, len: usize) -> Result<(), String> {
@@ -943,8 +1055,18 @@ impl Backend for Lfm3Backend {
         let base = id * store.snap_bytes;
         let cap_pages = store.cap_pages;
         let cfg = model.cfg.clone();
-        move_snapshot(model, &cfg, slot, len, cap_pages, &mut store.arena, base, false)
-            .map_err(|e| format!("prefix restore slot={slot}: {e}"))?;
+        let shared = match &store.held {
+            Some(held) => model.adopt_pages(slot, &held[id], len),
+            None => Ok(()),
+        };
+        let done = shared.and_then(|()| {
+            move_snapshot(model, &cfg, slot, len, cap_pages, &mut store.arena, base, false).map_err(|e| e.to_string())
+        });
+        if let Err(e) = done {
+            // the engine reads the prompt from its start instead: nothing of the entry may stay in the slot
+            let _ = model.clear_slot(slot);
+            return Err(format!("prefix restore slot={slot}: {e}"));
+        }
         model.state.seq_lens[slot] = len;
         model.state.pending_rows[slot] = 0;
         model.state.dflash_absorbed[slot] = len;

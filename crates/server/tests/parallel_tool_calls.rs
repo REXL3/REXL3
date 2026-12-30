@@ -203,15 +203,27 @@ fn parameter_keys_in_any_order_still_equal() {
 }
 
 #[test]
-fn bare_function_blocks_without_tool_call_are_not_calls() {
+fn bare_function_blocks_of_offered_functions_are_calls() {
+    // The block without its `<tool_call>` wrapper (REXL3/REXL3#216): the name is one the request offers, so both are calls, in order.
     let s = gate_schemas();
-    let text = format!(
-        "<function=add>\n<parameter=a>\n2\n</parameter>\n<parameter=b>\n3\n</parameter>\n</function>\n<function=add>\n<parameter=a>\n10.5\n</parameter>\n<parameter=b>\n0.25\n</parameter>\n</function>"
-    );
-    let (out, calls) = run(&s, &text, 1000);
-    assert!(calls.is_empty());
-    assert!(out.contains("<function=add>"));
-    assert!(!gate_good(&calls));
+    let text = "<function=add>\n<parameter=a>\n2\n</parameter>\n<parameter=b>\n3\n</parameter>\n</function>\n<function=add>\n<parameter=a>\n10.5\n</parameter>\n<parameter=b>\n0.25\n</parameter>\n</function>";
+    for chunk in [1usize, 3, 7, 1000] {
+        let (out, calls) = run(&s, text, chunk);
+        assert!(gate_good(&calls), "chunk {chunk}: {calls:?}");
+        assert!(!out.contains("<function="), "chunk {chunk}: {out:?}");
+    }
+}
+
+#[test]
+fn bare_function_blocks_of_other_names_are_not_calls() {
+    // Without the wrapper only an offered name makes a call: anything else is text the reader wants to see, as written.
+    let s = gate_schemas();
+    let text = "<function=subtract>\n<parameter=a>\n2\n</parameter>\n</function>";
+    for chunk in [1usize, 3, 7, 1000] {
+        let (out, calls) = run(&s, text, chunk);
+        assert!(calls.is_empty(), "chunk {chunk}: {calls:?}");
+        assert_eq!(out, text, "chunk {chunk}");
+    }
 }
 
 #[test]

@@ -36,6 +36,7 @@ use super::weights::WeightMap;
 use crate::error::ModelError;
 use crate::forward::{Candidates, Mode, PrefillPath};
 use crate::kvtables::{KvTables, BLOCK_TOKENS};
+use crate::mrope;
 use crate::pack::Pack;
 use crate::rows::RowBatch;
 use gb_cuda::attention::{self, AttnShape, BlockTable, RowIndex};
@@ -198,6 +199,16 @@ fn put_table(stage: &mut HostStage, table: &mut BlockTable, tables: &[Vec<u32>],
 /// too ([`FlashNextModel::prepare_batch`] uploads them as `rope_pos`), so the two rotate in the same frame wherever a delta applies.
 fn rope_positions(positions: &[i32], row_slot: &[i32], delta: &[i32]) -> Vec<i32> {
     positions.iter().zip(row_slot).map(|(&p, &sl)| p + delta.get(sl as usize).copied().unwrap_or(0)).collect()
+}
+
+/// The (T, H, W) rope position of the first token of the indexer block each row sits in (`[rows * 3]`): where the pooled key of that block
+/// turns (`qsa::pool`), whichever rows it was written with. It comes from the slot's own layout and not from the batch, because a block's
+/// first token may lie in an earlier one, and a delta alone cannot name the position of a token inside an image. For text it is the block
+/// start's cache index, three times.
+fn block_positions(positions: &[i32], row_slot: &[i32], layouts: &[mrope::Layout]) -> Vec<i32> {
+    let first = |p: i32| p as usize / qsa::CR * qsa::CR;
+    let at = |(&p, &sl): (&i32, &i32)| layouts.get(sl as usize).map_or([first(p) as i32; 3], |l| l.at(first(p)));
+    positions.iter().zip(row_slot).flat_map(at).collect()
 }
 
 /// Per GDN (linear-attention) layer, in layer order: the delta-rule state `S` (f32 `[slots][48][128][128]`) and the conv
@@ -493,10 +504,16 @@ pub struct FlashNextModel {
     rope_pos: DevBuf,
     /// Per-row (T, H, W) RoPE positions of an image chunk (`prefill_chunk_mm`, `[rows * 3]`), read only while `use_mrope` is set.
     pos3: DevBuf,
+    /// Per-row (T, H, W) RoPE position of the first token of the row's indexer block (`block_positions`, `[rows * 3]`), for every batch.
+    block_pos: DevBuf,
     /// The RoPE positions of the draft chain's steps `1..k` (`mtp_propose`); `mtp_chain` copies one at a time into `rope_pos`.
     chain_rope_pos: DevBuf,
+    /// The same steps' `block_pos`, copied the same way.
+    chain_block_pos: DevBuf,
     /// The M-RoPE delta of each slot: a text row at cache index `i` is rotated at `i + delta` (zero until an image prompt sets it).
     rope_delta: Vec<i32>,
+    /// Where each slot's images sit (`set_image_runs`), for the positions of tokens outside the batch; empty for text.
+    layouts: Vec<mrope::Layout>,
     /// Set only for the duration of an image chunk's forward (`with_mrope`): attention then rotates by `pos3`, not `rope_pos`.
     use_mrope: bool,
     seq_start: DevBuf,
@@ -776,14 +793,19 @@ fn check_opts(opts: &ModelOptions) -> Result<(), ModelError> {
     Ok(())
 }
 
+/// Whether the opt-in `REXL3_QWEN4_FP8_PREFILL` switch string turns the E4M3 prefill arm on: only an explicit `1`, `on` or
+/// `true` does. The model was released in bf16, so an unset environment reads prompts through the exact fp16 pinned GEMM.
+fn qwen4_prefill_fp8_switch_on(v: Option<&str>) -> bool {
+    matches!(v.map(str::trim), Some("1") | Some("on") | Some("true"))
+}
+
 /// Whether the Qwen4-MoE member takes the E4M3 prefill arm ([`Exl3Weights::forward_prefill_pinned_fp8`]) on this
-/// device: the member gate, the opt-out switch (`REXL3_QWEN4_FP8_PREFILL=0`), and the device probe
+/// device: the member gate, the opt-in switch (`REXL3_QWEN4_FP8_PREFILL=1|on|true`, default off), and the device probe
 /// ([`prefill_fp8_ok`]). It is a property of the process, never of a chunk, so a prompt's Tiled chunks and its prefix
 /// cache namespace do not depend on how the prompt is split.
 pub(crate) fn qwen4_prefill_fp8_enabled(member: super::config::Member) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let on =
-        *ON.get_or_init(|| !matches!(std::env::var("REXL3_QWEN4_FP8_PREFILL").as_deref(), Ok("0") | Ok("off") | Ok("false")));
+    let on = *ON.get_or_init(|| qwen4_prefill_fp8_switch_on(std::env::var("REXL3_QWEN4_FP8_PREFILL").ok().as_deref()));
     member == super::config::Member::Qwen4Moe && on && gb_cuda::exl3_linear::prefill_fp8_ok()
 }
 
@@ -795,7 +817,7 @@ fn qwen4_prefill_fp8(member: super::config::Member, wt: &Exl3Weights) -> bool {
 }
 
 /// One EXL3 linear of a trunk batch: the decode GEMV for a window and for the prefill of a short prompt, the pinned
-/// fixed-algorithm GEMM for every chunk of a longer one (E4M3 for the Qwen4-MoE member from [`qwen4_prefill_fp8`]).
+/// fixed-algorithm GEMM for every chunk of a longer one (E4M3 for the Qwen4-MoE member where [`qwen4_prefill_fp8`] opts in).
 /// The choice is the mode's and the member's, never `m`'s (see [`PrefillPath`]).
 /// Measured EXL3 decode `(sk, wk)` overrides for Qwen4-35B-A3B (`(0, 0)` = default `plan_for`).
 /// Keeps Flash-Next and all other families on their exact default plans; row-count invariant per shape.
@@ -1405,8 +1427,11 @@ impl FlashNextModel {
             positions: DevBuf::zeroed(rows * 4)?,
             rope_pos: DevBuf::zeroed(rows * 4)?,
             pos3: DevBuf::zeroed(rows * 3 * 4)?,
+            block_pos: DevBuf::zeroed(rows * 3 * 4)?,
             chain_rope_pos: DevBuf::zeroed(WINDOW_ROWS * 4)?,
+            chain_block_pos: DevBuf::zeroed(WINDOW_ROWS * 3 * 4)?,
             rope_delta: vec![0; slots],
+            layouts: vec![mrope::Layout::default(); slots],
             use_mrope: false,
             seq_start: DevBuf::zeroed((slots + 1) * 4)?,
             seq_slot: DevBuf::zeroed(slots * 4)?,
@@ -1577,6 +1602,7 @@ impl FlashNextModel {
         self.mtp_owed.remove(&slot);
         self.pending.remove(&slot);
         self.rope_delta[slot] = 0;
+        self.layouts[slot] = mrope::Layout::default();
         self.dflash_begin(slot);
         self.stack.clear();
         self.mixed_rows = 0;
@@ -1605,6 +1631,7 @@ impl FlashNextModel {
         self.stack.retain(|s| s.slot != slot);
         if slot < self.opts.slots {
             self.rope_delta[slot] = 0;
+            self.layouts[slot] = mrope::Layout::default();
             self.kv_tab.release(slot);
             self.table_dirty = true;
         }
@@ -1615,6 +1642,14 @@ impl FlashNextModel {
     pub fn set_rope_delta(&mut self, slot: usize, delta: i32) {
         if let Some(d) = self.rope_delta.get_mut(slot) {
             *d = delta;
+        }
+    }
+
+    /// The image runs of the whole prompt in `slot`, set before its first row runs and kept while it generates; a text-only sequence has
+    /// none. A step turns the pooled key of an indexer block at the position of the block's first token, which these say for every token.
+    pub fn set_image_runs(&mut self, slot: usize, runs: &[mrope::Run]) {
+        if let Some(l) = self.layouts.get_mut(slot) {
+            *l = mrope::Layout::new(runs);
         }
     }
 
@@ -2356,6 +2391,8 @@ impl FlashNextModel {
         let delta = self.delta_of(slot);
         let rope: Vec<i32> = pos.iter().map(|&p| p + delta).collect();
         put(&mut self.stage, &mut self.chain_rope_pos, &rope, &self.stream)?;
+        let blocks = block_positions(&pos, &vec![slot as i32; k], &self.layouts);
+        put(&mut self.stage, &mut self.chain_block_pos, &blocks, &self.stream)?;
         let live = end + k;
         let src_row = st.row0 + (start - st.pos0);
         let key = ChainKey::for_chain(&b, src_row, k, AttnGrid::cover(live, self.opts.max_context), self.graph_features());
@@ -2426,7 +2463,9 @@ impl FlashNextModel {
             &self.positions,
             &self.rope_pos,
             &self.pos3,
+            &self.block_pos,
             &self.chain_rope_pos,
+            &self.chain_block_pos,
             &self.seq_start,
             &self.seq_slot,
             &self.keep,
@@ -2559,11 +2598,13 @@ impl FlashNextModel {
         }
         // the RoPE position of each row: its cache index plus its slot's delta (zero for text-only sequences, so the same bits)
         let rope = rope_positions(&b.positions, &b.row_slot, &self.rope_delta);
+        let blocks = block_positions(&b.positions, &b.row_slot, &self.layouts);
         // in the stream's order (`put`): the first kernel that reads an array sees this step's bytes
         let (stage, st) = (&mut self.stage, &self.stream);
         put(stage, &mut self.ids, &b.ids, st)?;
         put(stage, &mut self.positions, &b.positions, st)?;
         put(stage, &mut self.rope_pos, &rope, st)?;
+        put(stage, &mut self.block_pos, &blocks, st)?;
         put(stage, &mut self.seq_start, &b.seq_start, st)?;
         put(stage, &mut self.seq_slot, &b.seq_slot, st)?;
         put(stage, &mut self.rowidx.slot, &b.row_slot, st)?;
@@ -2582,10 +2623,9 @@ impl FlashNextModel {
     ///
     /// Image rows are not masked. The n-gram table is hashed over the raw token ids, so an `<|image_pad|>` placeholder is a
     /// token like any other: n-grams made wholly of placeholders, and n-grams that straddle text and an image, are looked up
-    /// and their rows are added at the image rows (after `apply_splices`, on top of the tower features). Dense Qwen3.8 has no
-    /// n-gram stage, so there is no precedent to copy; the reference's processor was not available to confirm whether it masks
-    /// the embedding at image positions. That is the shipped behaviour, pinned by
-    /// `ngram::tests::image_placeholders_participate_in_the_ngram_stage_like_any_token`.
+    /// and their rows are added at the image rows (after `apply_splices`, on top of the tower features). The reference does the
+    /// same: transformers' `Qwen4MoeModel` hands the raw `input_ids` to the stage beside the spliced embeddings, and masks only
+    /// padding. `ngram::tests::image_placeholders_participate_in_the_ngram_stage_like_any_token` pins it.
     fn prepare_ple(&mut self, b: &RowBatch) -> Result<(), ModelError> {
         let w = Arc::clone(&self.w);
         let Some(p) = &w.ple else { return Ok(()) };
@@ -3114,13 +3154,14 @@ impl FlashNextModel {
                             &mut self.prefill_ws,
                             side,
                         )?;
-                        // The indexer's query rope turns at `rope_pos` (the M-RoPE position attention uses), so the two agree on
-                        // relative distance; the pool/ring/scores/topk/attend below stay on `positions`, the cache index that
-                        // addresses the paged pool plane. For text-only rows delta is 0, so `rope_pos == positions` bit for bit.
+                        // The indexer's queries turn at the positions attention uses (`rope_pos`, or `pos3` in an image chunk) and a
+                        // pooled key at its block's first token (`block_pos`), as in the reference; the pool/ring/scores/topk/attend
+                        // below are addressed by `positions`, the cache index. For text all of them are the cache index, bit for bit.
                         qsa::stage(
                             &self.qsa_qk,
                             &ix.q_norm,
                             &self.rope_pos,
+                            self.use_mrope.then_some(&self.pos3),
                             &mut self.qsa_q,
                             &mut self.qsa_kraw,
                             rows,
@@ -3140,6 +3181,7 @@ impl FlashNextModel {
                             &self.qsa_ring[plane],
                             &ix.k_norm,
                             &seqs,
+                            &self.block_pos,
                             &self.table,
                             &mut self.qsa_pool[plane],
                             pages,
@@ -3268,6 +3310,7 @@ impl FlashNextModel {
                             &self.qsa_qk,
                             &ix.q_norm,
                             &self.rope_pos,
+                            self.use_mrope.then_some(&self.pos3),
                             &mut self.qsa_q,
                             &mut self.qsa_kraw,
                             rows,
@@ -3287,6 +3330,7 @@ impl FlashNextModel {
                             &self.qsa_ring[plane],
                             &ix.k_norm,
                             &seqs,
+                            &self.block_pos,
                             &self.table,
                             &mut self.qsa_pool[plane],
                             pages,
@@ -3930,6 +3974,7 @@ impl FlashNextModel {
                     &self.qsa_qk,
                     &ix.q_norm,
                     &self.rope_pos,
+                    self.use_mrope.then_some(&self.pos3),
                     &mut self.qsa_q,
                     &mut self.qsa_kraw,
                     rows,
@@ -3949,6 +3994,7 @@ impl FlashNextModel {
                     &self.qsa_ring[plane],
                     &ix.k_norm,
                     &seqs,
+                    &self.block_pos,
                     &self.table,
                     &mut self.qsa_pool[plane],
                     pages,
@@ -3995,9 +4041,10 @@ impl FlashNextModel {
                 seq_start: &mut self.seq_start,
             };
             mtpk::stage(io, &self.drafts_dev, &self.chain_pos, j, &self.stream)?;
-            // this step's RoPE position (the cache index plus the slot's delta), copied on the device from the one `mtp_propose` staged:
-            // the step's attention reads `rope_pos[0]`, and a captured chain replays the copy with the rest
+            // this step's RoPE position (the cache index plus the slot's delta) and its indexer block's, copied on the device from the ones
+            // `mtp_propose` staged: the step reads `rope_pos[0]` and `block_pos[0..3]`, and a captured chain replays the copies with the rest
             self.rope_pos.copy_range_from(0, &self.chain_rope_pos, j * 4, 4, &self.stream)?;
+            self.block_pos.copy_range_from(0, &self.chain_block_pos, j * 12, 12, &self.stream)?;
             // the host-side view of the step: only its shape and position are read on the host
             let b1 = RowBatch::from_requests(&[RowRequest { slot, first_position: (p0 + j) as u64, tokens: vec![0] }]);
             self.mtp_body(&b1, StackSrc::Head(prev_rows - 1), Mode::Window, j, &[])?;
@@ -4897,6 +4944,16 @@ mod tests {
     }
 
     #[test]
+    fn the_fp8_prefill_switch_is_opt_in_and_parses_only_one_on_true() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("yes")] {
+            assert!(!qwen4_prefill_fp8_switch_on(off), "{off:?} keeps the exact fp16 prefill");
+        }
+        for on in ["1", "on", "true", " 1 "] {
+            assert!(qwen4_prefill_fp8_switch_on(Some(on)), "{on:?} opts in");
+        }
+    }
+
+    #[test]
     fn the_grouped_route_representation_is_the_coopmk_route_without_the_shared_slot() {
         // The grouped path routes with the same kernel as CoopMK (`moe_topk_softmax`) but without the shared-gate slot
         // (the shared expert runs separately), so its output is `rows * top_k` entries and the scratch's arrays hold:
@@ -4970,6 +5027,40 @@ mod tests {
         // two slots keep their own deltas; a slot index past the array is text
         assert_eq!(rope_positions(&pos, &[0, 1, 0, 1], &[0, 2]), vec![0, 3, 2, 5]);
         assert_eq!(rope_positions(&pos, &[0, 9], &[0]), vec![0, 1]);
+    }
+
+    /// A pooled key turns at its block's first token, whose position the slot's layout names even when that token ran in an earlier batch or
+    /// lies inside an image. Text keeps the block start's cache index, the number the kernel used before images could move it.
+    #[test]
+    fn block_positions_name_the_first_token_of_each_rows_block_whatever_batch_it_ran_in() {
+        let text = [mrope::Layout::default()];
+        let pos: Vec<i32> = (0..11).collect();
+        let starts = |p: &[i32], l: &[mrope::Layout]| -> Vec<[i32; 3]> {
+            block_positions(p, &vec![0; p.len()], l).chunks(3).map(|c| [c[0], c[1], c[2]]).collect()
+        };
+        let want: Vec<[i32; 3]> = [0, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8].map(|p| [p; 3]).to_vec();
+        assert_eq!(starts(&pos, &text), want, "text: the block start's cache index");
+        assert_eq!(starts(&pos, &[]), want, "a slot past the layouts is text");
+
+        // an image of 5 x 6 tokens at 6, in a prompt of 50 tokens that goes on for ten generated ones
+        let runs = [mrope::Run { start: 6, tokens: 30, rows: 5, cols: 6 }];
+        let (all, next) = mrope::positions(50, &runs);
+        let l = [mrope::Layout::new(&runs)];
+        let at = |t: usize| all.get(t).copied().unwrap_or([next + t as i32 - 50; 3]);
+        let whole = starts(&(0..60).collect::<Vec<i32>>(), &l);
+        for (p, got) in whole.iter().enumerate() {
+            assert_eq!(*got, at(p / 4 * 4), "row {p}");
+        }
+        assert_eq!(whole[11], [6, 6, 8], "the block 8..12 starts inside the image, at its row 0 and column 2");
+        assert_ne!(whole[11], [8; 3], "which is not its cache index");
+        // however the rows are cut into batches, each row gets the same answer
+        for cut in [1usize, 3, 7, 33] {
+            let parts: Vec<[i32; 3]> = (0..60).collect::<Vec<i32>>().chunks(cut).flat_map(|c| starts(c, &l)).collect();
+            assert_eq!(parts, whole, "batches of {cut}");
+        }
+        // two slots in one batch keep their own layouts
+        let two = [mrope::Layout::default(), l[0].clone()];
+        assert_eq!(block_positions(&[11, 11], &[0, 1], &two), vec![8, 8, 8, 6, 6, 8]);
     }
 }
 

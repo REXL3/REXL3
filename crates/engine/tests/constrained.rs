@@ -1,10 +1,11 @@
 //! Constrained sampling through the engine on the CPU mock (`gb_engine::constraint`): with a token rule on, a drafted reply is byte for
-//! byte the serial reply, every committed token is one the rule allows (or its own fallback), the rule's forced and fallback tokens are
-//! committed as such, a reasoning stand-in leaves the reply free until its close token, and a rule that fails ends only its own sequence.
+//! byte the serial reply, and both are the reply of a decoder that takes the allowed tokens from the whole vocabulary first
+//! (`MockRule::reference`), the rule's forced tokens are committed as such, a reasoning stand-in leaves the reply free until its close token,
+//! and a rule that fails ends only its own sequence.
 //! Tree rounds are covered in `tree_rounds.rs` and the prefix cache in `prefix_cache.rs`.
 
 use gb_engine::mock::{ChainDrafter, Fault, MockBackend, MockRule};
-use gb_engine::{Drafter, Engine, EngineConfig, FinishReason, Output, Request, TokenConstraint, Verdict};
+use gb_engine::{Drafter, Engine, EngineConfig, FinishReason, Output, Request, SubmitError, TokenConstraint, Verdict};
 use gb_sampling::Sampling;
 use gb_sched::{Admission, CostModel, ModelMemory};
 
@@ -26,12 +27,11 @@ fn engine(drafting: bool) -> Engine<MockBackend> {
     let make: Box<dyn Fn() -> Box<dyn Drafter>> =
         Box::new(|| Box::new(ChainDrafter { vocab: VOCAB, corrupt_every: 5 }) as Box<dyn Drafter>);
     let cost = CostModel::from_table(vec![(1, 70.0), (16, 74.0), (32, 110.0), (64, 190.0)]);
-    Engine::new(
-        MockBackend::new(VOCAB, SLOTS, Fault::None),
-        admission(),
-        EngineConfig { max_rows: 64, max_drafts: 7, cost, drafting },
-        make,
-    )
+    Engine::new(mock(), admission(), EngineConfig { max_rows: 64, max_drafts: 7, cost, drafting }, make)
+}
+
+fn mock() -> MockBackend {
+    MockBackend::new(VOCAB, SLOTS, Fault::None).with_full_rows()
 }
 
 fn requests(n: usize) -> Vec<Request> {
@@ -77,7 +77,7 @@ fn obeys(mut rule: MockRule, tokens: &[u32]) -> Result<(), String> {
 }
 
 #[test]
-fn constrained_drafted_replies_equal_serial_replies_and_obey_the_rule() {
+fn constrained_replies_drafted_or_serial_are_the_whole_vocabularys() {
     let reqs = requests(12);
     let rules: Vec<Option<MockRule>> = (0..reqs.len()).map(|i| Some(rule(i))).collect();
     // the reference: each request alone on a serial engine
@@ -94,6 +94,7 @@ fn constrained_drafted_replies_equal_serial_replies_and_obey_the_rule() {
     let drafted = run(&mut engine(true), &mixed, &mixed_rules);
     let (mut accepted, mut stops) = (0, 0);
     for (i, (s, d)) in serial.iter().zip(&drafted).enumerate() {
+        assert_eq!(s.tokens, rule(i).reference(&reqs[i]), "request {i}: serial != the whole vocabulary under the rule");
         assert_eq!(s.tokens, d.tokens, "request {i}: drafted != serial");
         assert_eq!(s.finish, d.finish, "request {i}");
         obeys(rule(i), &d.tokens).unwrap_or_else(|e| panic!("request {i}: {e}"));
@@ -119,7 +120,7 @@ fn every_verdict_kind_is_exercised_and_the_free_block_is_left_alone() {
         let c = c.lock().unwrap();
         [a[0] + c[0], a[1] + c[1], a[2] + c[2]]
     });
-    assert!(total.iter().all(|&n| n > 0), "forced / fallback / filtered rows: {total:?}");
+    assert!(total.iter().all(|&n| n > 0), "rows forced / read in full / judged: {total:?}");
     // request 2 starts free: up to its close token 9 the reply is what the unconstrained engine gives
     let free = run(&mut engine(false), &reqs[2..3], &[None]).remove(0);
     let close = free.tokens.iter().position(|&t| t == 9);
@@ -129,35 +130,53 @@ fn every_verdict_kind_is_exercised_and_the_free_block_is_left_alone() {
 }
 
 #[test]
-fn a_rule_that_refuses_every_candidate_fails_its_sequence_alone() {
-    struct Nothing;
+fn a_rule_that_refuses_every_token_fails_its_sequence_alone() {
+    struct Nothing(bool);
     impl TokenConstraint for Nothing {
         fn verdict(&mut self, path: &[u32], ids: &[u32]) -> Result<Verdict, String> {
-            // the first token is free, the second has no allowed candidate and no fallback
-            Ok(if path.is_empty() && ids.len() == 1 {
-                Verdict::Free
-            } else {
-                Verdict::Allowed { keep: vec![false; ids.len()], otherwise: None }
-            })
+            // the first token is free, nothing may follow it
+            self.0 |= !path.is_empty();
+            Ok(if self.0 { Verdict::Allowed { keep: vec![false; ids.len()], more: true } } else { Verdict::Free })
         }
         fn commit(&mut self, _: u32) -> Result<(), String> {
+            self.0 = true;
             Ok(())
         }
     }
     let reqs = requests(3);
     let mut e = engine(true);
-    let bad = e.submit_deferred_constrained(reqs[0].clone(), None, Some(Box::new(Nothing))).unwrap();
+    let bad = e.submit_deferred_constrained(reqs[0].clone(), None, Some(Box::new(Nothing(false)))).unwrap();
     let ok: Vec<u64> = reqs[1..].iter().map(|r| e.submit_deferred(r.clone()).unwrap()).collect();
     e.run().unwrap();
     let failed = e.take_failed();
     assert_eq!(failed.len(), 1);
     assert_eq!(failed[0].0, bad);
-    assert!(failed[0].1.contains("constraint"), "{}", failed[0].1);
+    assert!(failed[0].1.contains("constraint leaves no token"), "{}", failed[0].1);
     let outs = e.take_outputs();
     for (id, r) in ok.iter().zip(&reqs[1..]) {
         let o = outs.iter().find(|o| o.id == *id).unwrap();
         assert_eq!(o.tokens, run(&mut engine(false), std::slice::from_ref(r), &[None]).remove(0).tokens);
     }
+}
+
+/// A row whose candidates hold too few allowed tokens is read in full, so a runtime that cannot read one refuses a constrained request by name
+/// before it reserves anything, and serves every other request.
+#[test]
+fn a_backend_without_full_rows_refuses_a_constraint() {
+    let make: Box<dyn Fn() -> Box<dyn Drafter>> = Box::new(|| Box::new(gb_engine::NoDrafts) as Box<dyn Drafter>);
+    let cost = CostModel::from_table(vec![(1, 70.0), (16, 74.0)]);
+    let cfg = EngineConfig { max_rows: 16, max_drafts: 0, cost, drafting: false };
+    let mut e = Engine::new(MockBackend::new(VOCAB, SLOTS, Fault::None), admission(), cfg, make);
+    let r = requests(1).remove(0);
+    for refused in [e.validate_constraint(), e.submit_deferred_constrained(r.clone(), None, Some(Box::new(rule(0)))).map(drop)] {
+        match refused {
+            Err(SubmitError::Invalid(m)) => assert!(m.contains("response_format") && m.contains("full logits row"), "{m}"),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+    assert!(!gb_engine::ServeEngine::busy(&e), "the refused request left something behind");
+    let free = run(&mut e, std::slice::from_ref(&r), &[None]).remove(0);
+    assert_eq!(free.tokens, run(&mut engine(false), &[r], &[None]).remove(0).tokens);
 }
 
 #[test]
@@ -211,6 +230,7 @@ fn an_engine_that_cannot_constrain_refuses_the_rule() {
     let r = requests(1).remove(0);
     let e = gb_engine::ServeEngine::submit_deferred_constrained(&mut Plain, r, None, Some(Box::new(rule(0)))).unwrap_err();
     assert!(e.to_string().contains("token constraint"), "{e}");
+    assert_eq!(gb_engine::ServeEngine::validate_constraint(&Plain), Err(e));
 }
 
 /// A drafter that proposes the serial reply itself (the stop token included): every draft is right, so a verify window runs through the
@@ -244,12 +264,7 @@ fn drafts_that_run_through_the_stop_token_keep_the_constrained_reply_exact() {
     assert!(serial.iter().all(|o| o.finish == Some(FinishReason::Stop)), "every serial reply must end on its stop");
     let cost = CostModel::from_table(vec![(1, 70.0), (16, 74.0), (32, 110.0), (64, 190.0)]);
     let make: Box<dyn Fn() -> Box<dyn Drafter>> = Box::new(move || Box::new(Oracle(full.clone())) as Box<dyn Drafter>);
-    let mut e = Engine::new(
-        MockBackend::new(VOCAB, SLOTS, Fault::None),
-        admission(),
-        EngineConfig { max_rows: 64, max_drafts: 7, cost, drafting: true },
-        make,
-    );
+    let mut e = Engine::new(mock(), admission(), EngineConfig { max_rows: 64, max_drafts: 7, cost, drafting: true }, make);
     let drafted = run(&mut e, &reqs, &rules);
     for (i, (s, d)) in serial.iter().zip(&drafted).enumerate() {
         assert_eq!(s.tokens, d.tokens, "request {i}: drafted != serial");

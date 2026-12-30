@@ -12,7 +12,10 @@ mod common;
 
 use common::{http, sse, Opts};
 use gb_engine::mock::MockBackend;
-use gb_engine::{Backend, Drafter, Engine, EngineConfig, ImageSpan, NoDrafts, PrefillStep, RowOutput, RowRequest, ServeEngine};
+use gb_engine::{
+    Backend, Drafter, Engine, EngineConfig, FullRow, FullRows, ImageSpan, NoDrafts, PrefillStep, RowAt, RowOutput, RowRequest,
+    ServeEngine,
+};
 use gb_sched::{Admission, CostModel, ModelMemory};
 use gb_server::chat_format::{ChatFormat, FormatRegistry, ReplyStart};
 use gb_server::http::reply_stop_set;
@@ -100,33 +103,33 @@ struct ScriptBackend {
     inner: MockBackend,
     script: Vec<u32>,
     at: usize,
+    /// The row given out last, the only one the engine can ask for in full (nothing is drafted here).
+    last: RowOutput,
 }
 
 impl ScriptBackend {
     fn scripted(&mut self, fallback: RowOutput) -> RowOutput {
-        if self.at < self.script.len() {
-            let t = self.script[self.at];
-            self.at += 1;
-            RowOutput { ids: vec![t], values: vec![30.0] }
-        } else {
-            fallback
-        }
+        self.last = match self.script.get(self.at) {
+            Some(&t) => RowOutput { ids: vec![t], values: vec![30.0] },
+            None => fallback,
+        };
+        self.at += 1;
+        self.last.clone()
     }
 }
 
 impl Backend for ScriptBackend {
-    gb_engine::plain_hooks!(
-        set_prefill_row_limit,
-        step_budget,
-        graph_counters,
-        take_error,
-        prefix_store,
-        prefix_free_pages,
-        full_row
-    );
+    gb_engine::plain_hooks!(set_prefill_row_limit, step_budget, graph_counters, take_error, prefix_store, prefix_free_pages);
     fn vocab_size(&self) -> usize {
         self.inner.vocab_size()
     }
+    fn full_rows(&self) -> FullRows {
+        FullRows::Readable
+    }
+    fn full_row(&mut self, _: RowAt) -> FullRow {
+        common::whole_row(self.vocab_size(), &self.last)
+    }
+    fn watch_full_rows(&mut self, _slot: usize, _on: bool) {}
     fn prefill(&mut self, slot: usize, start: u64, tokens: &[u32], candidates: usize) -> RowOutput {
         let r = self.inner.prefill(slot, start, tokens, candidates);
         self.scripted(r)
@@ -171,8 +174,8 @@ fn server_emitting(script: Vec<u32>) -> common::Server {
     let make = Arc::new(move || {
         let mm = ModelMemory { weights_bytes: 0, kv_bytes_per_token: 1024, state_bytes_per_slot: 1 << 20, activation_reserve: 0 };
         let admission = Admission::new(1u64 << 30, 0, mm, 1).unwrap();
-        let backend =
-            ScriptBackend { inner: MockBackend::new(vocab, 1, gb_engine::mock::Fault::None), script: script.clone(), at: 0 };
+        let inner = MockBackend::new(vocab, 1, gb_engine::mock::Fault::None);
+        let backend = ScriptBackend { inner, script: script.clone(), at: 0, last: RowOutput { ids: vec![], values: vec![] } };
         let engine = Engine::new(
             backend,
             admission,
@@ -268,6 +271,48 @@ fn thinking_then_the_answer_splits_the_same_way_when_streamed() {
     let usage = usage_of(&chunks);
     assert_eq!(usage["completion_tokens"], script.len(), "{usage}");
     assert_eq!(usage["completion_tokens_details"]["reasoning_tokens"], 22, "{usage}");
+}
+
+/// A reply held to a schema: the model may think first, as it does in any reply, and its answer is the JSON alone.
+#[test]
+fn a_json_reply_may_think_first_and_its_answer_is_the_json_alone() {
+    const THOUGHT: &str = "17*20=340, 17*3=51.";
+    const JSON: &str = "{\"product\": 391}";
+    let held = |extra: Value| {
+        let schema = json!({"type": "object", "properties": {"product": {"type": "integer"}}, "required": ["product"],
+            "additionalProperties": false});
+        let mut b = json!({"response_format": {"type": "json_schema", "json_schema": {"name": "a", "schema": schema}}});
+        extra.as_object().unwrap().iter().for_each(|(k, v)| b[k] = v.clone());
+        b
+    };
+    let (thought, json) = (text(THOUGHT), text(JSON));
+    let (think, answer, end): (&[u32], &[u32], &[u32]) = (&[MODEL, THINKING], &[MODEL, TEXT], &[END, END_SAMPLING]);
+    for (script, reasoning) in [
+        (ids(&[think, &thought, &[END], answer, &json, end]), THOUGHT),
+        (ids(&[think, &thought, &[END], &json, end]), THOUGHT),
+        (ids(&[answer, &json, end]), ""),
+        (ids(&[&json, end]), ""),
+    ] {
+        let (r, c, v) = complete(script.clone(), held(json!({})));
+        assert_eq!((r.as_deref().unwrap_or_default(), c.as_deref()), (reasoning, Some(JSON)), "{v}");
+        assert_eq!(v["choices"][0]["finish_reason"], "stop", "{v}");
+        let (r, c, _) = stream(script, held(json!({})));
+        assert_eq!((r.as_str(), c.as_str()), (reasoning, JSON), "streamed");
+    }
+    // a marker that would end the reasoning for the reader is not taken inside it, and no second block opens after it
+    for script in [
+        ids(&[think, &thought, &[INVOKE_JSON], &thought, &[END], answer, &json, end]),
+        ids(&[think, &thought, &[MODEL], &thought, &[END], answer, &json, end]),
+        ids(&[think, &thought, &[END, MODEL, THINKING], &json, end]),
+    ] {
+        let (_, c, v) = complete(script, held(json!({})));
+        assert_eq!(c.as_deref(), Some(JSON), "{v}");
+    }
+    // the raw text has no reasoning field to hold a block: it is the JSON alone
+    let raw = held(json!({"skip_special_tokens": false}));
+    let (r, c, v) = complete(ids(&[&json, end]), raw);
+    assert_eq!(r, None, "{v}");
+    assert!(c.as_deref().unwrap_or_default().starts_with(JSON), "{v}");
 }
 
 #[test]

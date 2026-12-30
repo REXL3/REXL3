@@ -17,6 +17,7 @@ pub mod fingerprint;
 pub mod forward;
 pub mod full_row;
 pub mod graph_cache;
+pub mod head_rows;
 pub mod hostmem;
 pub mod hosttrace;
 pub mod intervention;

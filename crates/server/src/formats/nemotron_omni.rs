@@ -82,6 +82,7 @@ pub fn reasoning_capabilities() -> ReasoningCapabilities {
 fn open(dir: &Path) -> Result<Box<dyn ChatFormat>, String> {
     let src = std::fs::read_to_string(dir.join("chat_template.jinja")).map_err(|e| format!("chat_template.jinja: {e}"))?;
     let mut f = OmniFormat::new(&src).map_err(|e| e.to_string())?;
+    f.template.read_special_tokens(dir)?;
     // the image processor's parameters, when the folder has them: a text-only folder does not need them, a wrong one is refused here
     if ["preprocessor_config.json", "processor_config.json"].iter().any(|n| dir.join(n).is_file()) {
         let p = NemotronPreprocessing::from_dir(dir).map_err(|e| e.to_string())?;
@@ -261,6 +262,13 @@ pub fn expand_text(text: &str, counts: &[usize]) -> Result<String, ApiError> {
     Ok(out)
 }
 
+/// What stays a control token inside message data: the reasoning block, the tool-call markup and the grounding marks of an assistant message a
+/// client sends back as generated, and `<image>` everywhere, since a typed `<image>` is where the template puts an image of the message.
+pub const DATA_POLICY: crate::chat_data::DataPolicy = crate::chat_data::DataPolicy {
+    assistant: &["<think>", "</think>", "<tool_call>", "</tool_call>", "<ref>", "</ref>", "<box>", "</box>", "<quad>", "</quad>"],
+    everywhere: &[IMAGE_TOKEN],
+};
+
 impl ChatFormat for OmniFormat {
     fn id(&self) -> &'static str {
         ENTRY.id
@@ -279,6 +287,22 @@ impl ChatFormat for OmniFormat {
         max_bytes: usize,
     ) -> Result<RenderedChat, TemplateError> {
         crate::template::with_render_limit(max_bytes, || self.render(messages, kwargs))
+    }
+
+    /// Message data is encoded as text (`chat_data`): a request with no control-token spelling in it encodes as before.
+    fn encode_chat(
+        &self,
+        tok: &Tok,
+        messages: &Value,
+        kwargs: &Map<String, Value>,
+        max_bytes: usize,
+    ) -> Option<Result<(Vec<u32>, bool), ApiError>> {
+        if messages.as_array().is_some_and(|m| m.is_empty()) {
+            return Some(self.render(messages, kwargs).map(|_| (Vec::new(), false)).map_err(crate::chat_data::template_error));
+        }
+        Some(crate::chat_data::encode_template_chat(tok, &self.template, &DATA_POLICY, messages, kwargs, max_bytes, |t| {
+            self.starts_in_reasoning(t)
+        }))
     }
 
     /// A thinking prompt ends with an open `<think>` and not a closed empty block.

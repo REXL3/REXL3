@@ -5,7 +5,8 @@
 //!
 //! * [`Dsv41Call`]: the commands beyond the core calls — the two score readouts (`prefill_logits_last_row` /
 //!   `prefill_logits_rows`), which write KV and run the combine arms like every prefill, so a follower must replay
-//!   them and prove its logits byte-equal by digest;
+//!   them and prove its logits byte-equal by digest; and `HeadRow`, the read of one whole row of a head that each rank computed
+//!   half of (what sampling penalties read): an exchange, so a leader that read alone would wait for its follower for ever;
 //! * [`Dsv41Facts`]: the boot facts the ranks must agree on — every environment knob that changes this family's
 //!   arithmetic (`--kv-dtype`, `REXL3_DSV41_MOE_TOPP`, `REXL3_DSV41_CED_REPLAY`, the engram sidecar variables,
 //!   `--spec`) and the prefix cache's request and snapshot pool, compared in the Hello before any weight is read;
@@ -72,6 +73,7 @@ pub const K_PREFIX_ENABLE: u8 = 41;
 pub const K_NEXT_CHUNK: u8 = 42;
 pub const K_PREFIX_SPARE: u8 = 43;
 pub const K_DRAFT_ROUND: u8 = 44;
+pub const K_HEAD_ROW: u8 = 45;
 
 /// Wire representation of one [`super::vision_serve::Dsv41Splice`]: `(rows, tokens, merged_h, merged_w, types, src, dst, n)`.
 pub type WireSplice = (Vec<f32>, u32, u32, u32, Vec<i8>, u32, u32, u32);
@@ -131,6 +133,9 @@ pub enum Dsv41Call {
         seed: u64,
         max: u32,
     },
+    /// [`Dsv41Runtime::head_row`] of a split head output: the ranks exchange their halves and read row `row` whole. Sent only while the
+    /// head output is split ([`Dsv41Runtime::head_is_split`]): after the first read of a step the leader holds every row of it.
+    HeadRow { row: u32 },
 }
 
 /// What the DSV4.1 ranks must agree on, beyond the shared geometry: the environment switches that change this
@@ -164,6 +169,14 @@ pub struct Dsv41Facts {
     pub split_swap: bool,
     /// Whether the ranks share a prefill chunk's index selection (`REXL3_DSV41_SPLIT_SELECT`).
     pub split_select: bool,
+    /// Whether a prefill chunk's partial results cross rounded to FP8 (`REXL3_DSV41_TP_PREFILL_FP8`): the message sizes differ.
+    pub prefill_fp8: bool,
+    /// The same for a decode step (`REXL3_DSV41_TP_DECODE_FP8`).
+    pub decode_fp8: bool,
+    /// Whether prompts are read with weights rounded to FP8 (`REXL3_DSV41_FP8_PREFILL`): both ranks run the same attention rows.
+    pub prompt_fp8: bool,
+    /// Which path each exchange takes ([`super::tp_boot::transport_fact`]).
+    pub transport: String,
     /// The prefix snapshots' disk arena in GiB, 0 for memory (`REXL3_DSV41_PREFIX_DISK_GIB`).
     pub prefix_disk_gib: u64,
     /// Why this rank cannot keep its snapshots on disk ([`super::snap_disk::room`]), empty when it can or was not asked to.
@@ -189,6 +202,10 @@ impl Dsv41Facts {
             },
             split_swap: super::tp_arm::split_swap_on(),
             split_select: super::tp_arm::split_select_on(),
+            prefill_fp8: super::tp_arm::prefill_fp8_on(),
+            decode_fp8: super::tp_arm::decode_fp8_on(),
+            prompt_fp8: super::model::prompts_read_in_fp8(),
+            transport: super::tp_boot::transport_fact(),
             prefix_disk_gib: super::snap_disk::asked_gib().unwrap_or(u64::MAX),
             prefix_disk_refusal: match o.prefix_cache {
                 crate::serve::PrefixCacheOption::Off | crate::serve::PrefixCacheOption::Mib(0) => String::new(),
@@ -217,6 +234,7 @@ impl lockstep::FamilyCall for Dsv41Call {
             Dsv41Call::PrefixSpare => K_PREFIX_SPARE,
             Dsv41Call::NextChunk { .. } => K_NEXT_CHUNK,
             Dsv41Call::DraftRound { .. } => K_DRAFT_ROUND,
+            Dsv41Call::HeadRow { .. } => K_HEAD_ROW,
         }
     }
 
@@ -236,6 +254,7 @@ impl lockstep::FamilyCall for Dsv41Call {
             Dsv41Call::PrefixSpare => "prefix_spare",
             Dsv41Call::NextChunk { .. } => "next_chunk",
             Dsv41Call::DraftRound { .. } => "draft_round",
+            Dsv41Call::HeadRow { .. } => "head_row",
         }
     }
 
@@ -317,6 +336,7 @@ impl lockstep::FamilyCall for Dsv41Call {
                 e.u64(*seed);
                 e.u32(*max);
             }
+            Dsv41Call::HeadRow { row } => e.u32(*row),
         }
     }
 
@@ -395,6 +415,7 @@ impl lockstep::FamilyCall for Dsv41Call {
                 seed: d.u64("draft seed")?,
                 max: d.u32("draft max")?,
             },
+            K_HEAD_ROW => Dsv41Call::HeadRow { row: d.u32("head row")? },
             _ => return Ok(None),
         }))
     }
@@ -413,6 +434,10 @@ impl lockstep::FamilyCall for Dsv41Call {
         e.u64(f.cache_slots);
         e.bool(f.split_swap);
         e.bool(f.split_select);
+        e.bool(f.prefill_fp8);
+        e.bool(f.decode_fp8);
+        e.bool(f.prompt_fp8);
+        e.str(&f.transport);
         e.u64(f.prefix_disk_gib);
         e.str(&f.prefix_disk_refusal);
     }
@@ -434,6 +459,10 @@ impl lockstep::FamilyCall for Dsv41Call {
             cache_slots: d.u64("prefix cache snapshot slots")?,
             split_swap: d.bool("split swap setting")?,
             split_select: d.bool("split select setting")?,
+            prefill_fp8: d.bool("prefill exchange rounding")?,
+            decode_fp8: d.bool("decode exchange rounding")?,
+            prompt_fp8: d.bool("prompt rounding")?,
+            transport: d.str("exchange transport")?,
             prefix_disk_gib: d.u64("prefix cache disk size")?,
             prefix_disk_refusal: d.str("prefix cache disk refusal")?,
         })
@@ -481,6 +510,30 @@ impl lockstep::FamilyCall for Dsv41Call {
                 "the index selection split (REXL3_DSV41_SPLIT_SELECT; pass the same to every rank)",
                 leader.split_select,
                 follower.split_select,
+                who,
+            ),
+            lockstep::fact_differs(
+                "the rounded prefill exchange (REXL3_DSV41_TP_PREFILL_FP8; pass the same to every rank)",
+                leader.prefill_fp8,
+                follower.prefill_fp8,
+                who,
+            ),
+            lockstep::fact_differs(
+                "the rounded decode exchange (REXL3_DSV41_TP_DECODE_FP8; pass the same to every rank)",
+                leader.decode_fp8,
+                follower.decode_fp8,
+                who,
+            ),
+            lockstep::fact_differs(
+                "reading prompts in FP8 (REXL3_DSV41_FP8_PREFILL; pass the same to every rank)",
+                leader.prompt_fp8,
+                follower.prompt_fp8,
+                who,
+            ),
+            lockstep::fact_differs(
+                "the exchange transport (REXL3_TP_TRANSPORT and REXL3_ROCE_*; pass the same to every rank)",
+                &leader.transport,
+                &follower.transport,
                 who,
             ),
             lockstep::fact_differs(
@@ -704,6 +757,11 @@ pub trait Dsv41Runtime: super::tree::TreeRoundHost {
     fn head_row(&mut self, _row: usize) -> Result<Vec<f32>, ModelError> {
         Err(ModelError::NotBuilt("this DeepSeek-V4.1 runtime keeps no logits rows".into()))
     }
+    /// Whether the last head output holds only this rank's half of each row, so that [`Self::head_row`] exchanges it with the peer and
+    /// every rank has to make the call. Such a runtime keeps no prompt row by itself: the leader does ([`TpLeader`]).
+    fn head_is_split(&self) -> bool {
+        false
+    }
     /// The rows the runtime keeps on the host for the slots whose request reads full rows (`None`: it keeps none, and full rows
     /// cannot be read: `Backend::full_rows`).
     fn host_rows(&self) -> Option<&crate::full_row::HostRows> {
@@ -738,6 +796,9 @@ impl Dsv41Runtime for Dsv41Model {
     }
     fn head_row(&mut self, row: usize) -> Result<Vec<f32>, ModelError> {
         Dsv41Model::head_row(self, row)
+    }
+    fn head_is_split(&self) -> bool {
+        Dsv41Model::head_is_split(self)
     }
     fn host_rows(&self) -> Option<&crate::full_row::HostRows> {
         Some(&self.prompt_rows)
@@ -1183,6 +1244,10 @@ impl<R: Dsv41Runtime> lockstep::LockstepRuntime for Dsv41Rt<R> {
                 let r = self.inner.propose_mtp_sampled_core(slot as usize, seq_len as usize, anchor, &sampling, max as usize)?;
                 Ok(lockstep::CallReply::digest(draft_round_digest(&r)))
             }
+            Dsv41Call::HeadRow { row } => {
+                let v = self.inner.head_row(row as usize)?;
+                Ok(lockstep::CallReply::digest(logits_digest(&v)))
+            }
         }
     }
 }
@@ -1206,6 +1271,19 @@ impl<R: Dsv41Runtime> TpLeader<R> {
         if let Some(least) = answers.and_then(|a| a.into_iter().min()) {
             self.inner_mut().follower_spare = Some((least, used));
         }
+    }
+
+    /// Keeps the prompt row behind `c` for a watched `slot`, before the burst's next prompt writes the head again. A model with a whole
+    /// head does so itself; each rank of a split one wrote half of the row, so the leader reads it whole here, together with its followers.
+    fn keep_prompt_row(&mut self, slot: usize, c: Option<Candidates>) -> Result<Option<Candidates>, ModelError> {
+        let m = self.inner().model();
+        if c.is_some() && m.head_is_split() && m.host_rows().is_some_and(|h| h.watched(slot)) {
+            let row = Dsv41Runtime::head_row(self, 0)?;
+            if let Some(h) = self.inner_mut().model_mut().host_rows_mut() {
+                h.keep_with(slot, 0, || Ok::<_, ModelError>(row))?;
+            }
+        }
+        Ok(c)
     }
 }
 
@@ -1248,10 +1326,17 @@ impl<R: Dsv41Runtime> Dsv41Runtime for TpLeader<R> {
     fn graph_telemetry(&self) -> gb_engine::GraphTelemetry {
         self.inner().model().graph_telemetry()
     }
-    /// The leader reads its own rows: the `lm_head` is replicated, so every rank's head output holds the whole row and no call is
-    /// forwarded (the follower is never watched and keeps nothing).
+    /// A row of a split head output is read by every rank, since each holds half of it, and the followers prove theirs equal; a row the
+    /// leader already holds whole is read here alone. The followers' slots are never watched, so only the leader keeps rows.
     fn head_row(&mut self, row: usize) -> Result<Vec<f32>, ModelError> {
-        self.inner_mut().model_mut().head_row(row)
+        if !self.inner().model().head_is_split() {
+            return self.inner_mut().model_mut().head_row(row);
+        }
+        self.guard()?;
+        self.forward_call(Dsv41Call::HeadRow { row: row as u32 }, |m, _| m.inner.head_row(row), |v| logits_digest(v))
+    }
+    fn head_is_split(&self) -> bool {
+        self.inner().model().head_is_split()
     }
     fn host_rows(&self) -> Option<&crate::full_row::HostRows> {
         self.inner().model().host_rows()
@@ -1465,7 +1550,8 @@ impl<R: Dsv41Runtime> Dsv41Runtime for TpLeader<R> {
         want: Option<usize>,
     ) -> Result<Option<Candidates>, ModelError> {
         let b = prefill_batch(slot, start, tokens);
-        lockstep::TpLeader::prefill_chunk(self, &b, want)
+        let c = lockstep::TpLeader::prefill_chunk(self, &b, want)?;
+        self.keep_prompt_row(slot, c)
     }
 
     fn prefill_chunk_ex(
@@ -1487,14 +1573,15 @@ impl<R: Dsv41Runtime> Dsv41Runtime for TpLeader<R> {
             want: want.unwrap_or(0) as u32,
             for_snapshot,
         };
-        self.forward_call(
+        let c = self.forward_call(
             call,
             |m, _| m.inner.prefill_chunk_ex(slot, start, tokens, want, for_snapshot),
             |c| match c {
                 Some(c) => logits_digest(&c.vals),
                 None => 0,
             },
-        )
+        )?;
+        self.keep_prompt_row(slot, c)
     }
 
     fn prefill_chunk_mm(
@@ -1528,14 +1615,15 @@ impl<R: Dsv41Runtime> Dsv41Runtime for TpLeader<R> {
             span_emb,
             splices: wire_splices,
         };
-        self.forward_call(
+        let c = self.forward_call(
             call,
             |m, _| m.inner.prefill_chunk_mm(slot, start, tokens, want, splices),
             |c| match c {
                 Some(c) => logits_digest(&c.vals),
                 None => 0,
             },
-        )
+        )?;
+        self.keep_prompt_row(slot, c)
     }
 
     fn window_candidates(&mut self, b: &RowBatch, candidates: usize) -> Result<Candidates, ModelError> {

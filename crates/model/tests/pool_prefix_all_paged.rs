@@ -23,6 +23,7 @@ use gb_engine::mock::{Fault, MockBackend, PrefixFault};
 use gb_engine::{CutPolicy, Drafter, Engine, EngineConfig, NoDrafts, Output, PoolRoom, PrefixConfig, Request};
 use gb_model::config::QwenConfig;
 use gb_model::families::deepseek_v41::DeepseekV41Family;
+use gb_model::families::lfm3::Lfm3Family;
 use gb_model::families::minicpmv4_7::config::MiniCpmConfig;
 use gb_model::families::minicpmv4_7::memory as minicpm_memory;
 use gb_model::families::minicpmv4_7::prefix as minicpm_prefix;
@@ -447,5 +448,6 @@ fn the_paged_families_keep_the_pool_cache_and_deepseek_refuses_it() {
     assert!(NemotronOmniFamily.prefix_cache_in_pool());
     assert!(MiniCpmFamily.prefix_cache_in_pool());
     assert!(NemoChonkFamily.prefix_cache_in_pool());
+    assert!(Lfm3Family.prefix_cache_in_pool());
     assert!(!DeepseekV41Family.prefix_cache_in_pool());
 }

@@ -242,7 +242,7 @@ fn patches(samples: &[f32], rows: usize, cols: usize, workers: usize) -> Vec<u16
 
 /// `Preprocessed::pixel_hash`: FNV-1a over the canvas size and over the hash of every row of cells, which are hashed on up to `workers`
 /// threads. The value does not depend on how many ran. It tells two inputs of the tower apart in tests and logs; the prompt cache does not
-/// use it ([`ImagePreprocessor::named_by_bytes`]).
+/// use it.
 fn content_hash(patches: &[u16], (rows, cols): (usize, usize), workers: usize) -> u64 {
     let per = patches.len() / rows;
     let mut hashes = vec![0u64; rows];
@@ -288,10 +288,6 @@ impl ImagePreprocessor for Pixtral {
             patch_dim: PATCH_DIM,
             pixel_hash,
         })
-    }
-
-    fn named_by_bytes(&self) -> bool {
-        true
     }
 }
 

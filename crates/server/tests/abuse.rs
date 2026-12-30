@@ -241,7 +241,7 @@ fn a_connection_that_stalls_holds_nothing_but_itself() {
     let r = chat(s.port, json!({"max_tokens": 4}));
     assert_eq!(r.status, 200, "{}", r.body);
     assert!(t.elapsed() < SECS(20), "two requests took {:?} with 52 stalled connections open", t.elapsed());
-    assert_eq!(s.in_flight(), 0);
+    s.wait(SECS(10), "the engine to give the one real request back", |s| s.in_flight() == 0);
     assert_eq!(s.metric(|m| &m.requests), 1, "only the one real request reached the engine");
     drop(stalled);
     s.wait(SECS(60), "the stalled connections to be released", |s| established_on(s.port) == 0);
@@ -643,7 +643,9 @@ fn a_completion_prompt_of_token_ids_is_exact_or_refused() {
 #[test]
 fn every_refusal_the_api_makes_has_the_error_shape() {
     let _g = serial();
-    let s = start(small_pool());
+    // a runtime that reads no full logits rows: it also refuses penalties and replies held to a format
+    let mock = MockOptions { vocab: 4096, no_full_rows: true, ..Default::default() };
+    let s = start(Opts { mock, ..small_pool() });
     let chat_to = |b: Value| post_json(s.port, "/v1/chat/completions", &b);
     let m = || json!([{"role": "user", "content": "hi"}]);
     let refusals: Vec<(&str, Reply)> = vec![
@@ -661,6 +663,7 @@ fn every_refusal_the_api_makes_has_the_error_shape() {
         ("seed negative", chat_to(json!({"messages": m(), "seed": -3}))),
         ("stop of the wrong type", chat_to(json!({"messages": m(), "stop": 5}))),
         ("tool_choice required", chat_to(json!({"messages": m(), "tool_choice": "required"}))),
+        ("response_format", chat_to(json!({"messages": m(), "response_format": {"type": "json_object"}}))),
         ("chat_template_kwargs not an object", chat_to(json!({"messages": m(), "chat_template_kwargs": [1]}))),
         (
             "an image without image support",

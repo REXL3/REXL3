@@ -1,0 +1,1708 @@
+{
+  "schema": "rexl3.models.v1",
+  "source_digest": "sha256:69661a03074d2a60848ed1f877b4c87ce50c3d9bed90d6a0a9500212712567f0",
+  "generated_by": "tools/gen_models.py",
+  "runtimes": [
+    {
+      "runtime_id": "dsv41-flash-1017-sage-1.55",
+      "folder": "runtimes/deepseek-v4.1/deepseek-v4.1-flash-1017",
+      "family": "deepseek-v4.1",
+      "engine_family": "deepseek_v41",
+      "model": "DeepSeek-V4.1-Flash-1017",
+      "architectures": [
+        "DeepseekV41ForCausalLM"
+      ],
+      "packs": {
+        "target": {
+          "repo": "vcruz305/DSV4.1-Flash-1017-SAGE-REXL3-1.55bpw",
+          "revision": "c40cf25cc3148bae95ac27483505c883840bf8a7",
+          "license": "see the upstream model card and LICENSE in the pack",
+          "bytes": 320275894170,
+          "role": "target",
+          "profiles": [
+            "dsv41-single-262k",
+            "dsv41-single-262k-fp8-prompts"
+          ]
+        }
+      },
+      "default_profile": "dsv41-single-262k",
+      "profiles": [
+        {
+          "name": "dsv41-single-262k",
+          "runtime_id": "dsv41-flash-1017-sage-1.55",
+          "default": true,
+          "kind": "single",
+          "http_port": 8940,
+          "max_model_len": 262144,
+          "slots": 1,
+          "speculation": "auto",
+          "draft_pack": false,
+          "packs": [
+            "target"
+          ],
+          "download_bytes": 320275894170,
+          "kv_dtype": "q4",
+          "memory_floor_gib": null,
+          "default_reasoning": "off",
+          "capabilities": {
+            "text": true,
+            "sse": true,
+            "reasoning": true,
+            "tools": true,
+            "images": false,
+            "video": false,
+            "audio": false,
+            "json_schema": true,
+            "prefix_cache": true
+          },
+          "readiness_timeout_s": 900
+        },
+        {
+          "name": "dsv41-single-262k-fp8-prompts",
+          "runtime_id": "dsv41-flash-1017-sage-1.55-fp8-prompts",
+          "default": false,
+          "kind": "single",
+          "http_port": 8940,
+          "max_model_len": 262144,
+          "slots": 1,
+          "speculation": "auto",
+          "draft_pack": false,
+          "packs": [
+            "target"
+          ],
+          "download_bytes": 320275894170,
+          "kv_dtype": "q4",
+          "memory_floor_gib": null,
+          "default_reasoning": "off",
+          "capabilities": {
+            "text": true,
+            "sse": true,
+            "reasoning": true,
+            "tools": true,
+            "images": false,
+            "video": false,
+            "audio": false,
+            "json_schema": true,
+            "prefix_cache": true
+          },
+          "readiness_timeout_s": 900
+        }
+      ]
+    },
+    {
+      "runtime_id": "dsv41-flash-1017-sage-rexl3-1.55",
+      "folder": "runtimes/deepseek-v4.1/deepseek-v4.1-flash-1017-tp2",
+      "family": "deepseek-v4.1",
+      "engine_family": "deepseek_v41",
+      "model": "DeepSeek-V4.1-Flash-1017 (TP2)",
+      "architectures": [
+        "DeepseekV41ForCausalLM"
+      ],
+      "packs": {
+        "target": {
+          "repo": "vcruz305/DSV4.1-Flash-1017-SAGE-REXL3-1.55bpw",
+          "revision": "c40cf25cc3148bae95ac27483505c883840bf8a7",
+          "license": "see the upstream model card and LICENSE in the pack",
+          "bytes": 320275894170,
+          "role": "target",
+          "profiles": [
+            "dsv41-tp2-1m",
+            "dsv41-tp2-1m-fp8-prompts"
+          ]
+        }
+      },
+      "default_profile": "dsv41-tp2-1m",
+      "profiles": [
+        {
+          "name": "dsv41-tp2-1m",
+          "runtime_id": "dsv41-flash-1017-sage-rexl3-1.55",
+          "default": true,
+          "kind": "two-node",
+          "http_port": 8940,
+          "max_model_len": 1048576,
+          "slots": 1,
+          "speculation": "auto",
+          "draft_pack": false,
+          "packs": [
+            "target"
+          ],
+          "download_bytes": 320275894170,
+          "kv_dtype": "q4",
+          "memory_floor_gib": null,
+          "default_reasoning": "off",
+          "capabilities": {
+            "text": true,
+            "sse": true,
+            "reasoning": true,
+            "tools": true,
+            "images": false,
+            "video": false,
+            "audio": false,
+            "json_schema": true,
+            "prefix_cache": true
+          },
+          "readiness_timeout_s": 900
+        },
+        {
+          "name": "dsv41-tp2-1m-fp8-prompts",
+          "runtime_id": "dsv41-flash-1017-sage-rexl3-1.55-fp8-prompts",
+          "default": false,
+          "kind": "two-node",
+          "http_port": 8940,
+          "max_model_len": 1048576,
+          "slots": 1,
+          "speculation": "auto",
+          "draft_pack": false,
+          "packs": [
+            "target"
+          ],
+          "download_bytes": 320275894170,
+          "kv_dtype": "q4",
+          "memory_floor_gib": null,
+          "default_reasoning": "off",
+          "capabilities": {
+            "text": true,
+            "sse": true,
+            "reasoning": true,
+            "tools": true,
+            "images": false,
+            "video": false,
+            "audio": false,
+            "json_schema": true,
+            "prefix_cache": true
+          },
+          "readiness_timeout_s": 900
+        }
+      ]
+    },
+    {
+      "runtime_id": "dsv41-flash-1214-sage-1.55",
+      "folder": "runtimes/deepseek-v4.1/deepseek-v4.1-flash-1214",
+      "family": "deepseek-v4.1",
+      "engine_family": "deepseek_v41",
+      "model": "DeepSeek-V4.1-Flash-1214",
+      "architectures": [
+        "DeepseekV41ForCausalLM"
+      ],
+      "packs": {
+        "target": {
+          "repo": "vcruz305/DSV4.1-Flash-1214-SAGE-REXL3-1.55bpw",
+          "revision": "943a30c66b391db14b70bf01efdeffde23d45a90",
+          "license": "see the upstream model card and LICENSE in the pack",
+          "bytes": 320273886694,
+          "role": "target",
+          "profiles": [
+            "dsv41-1214-single-262k",
+            "dsv41-1214-single-262k-fp8-prompts"
+          ]
+        }
+      },
+      "default_profile": "dsv41-1214-single-262k",
+      "profiles": [
+        {
+          "name": "dsv41-1214-single-262k",
+          "runtime_id": "dsv41-flash-1214-sage-1.55",
+          "default": true,
+          "kind": "single",
+          "http_port": 8940,
+          "max_model_len": 262144,
+          "slots": 1,
+          "speculation": "auto",
+          "draft_pack": false,
+          "packs": [
+            "target"
+          ],
+          "download_bytes": 320273886694,
+          "kv_dtype": "q4",
+          "memory_floor_gib": null,
+          "default_reasoning": "off",
+          "capabilities": {
+            "text": true,
+            "sse": true,
+            "reasoning": true,
+            "tools": true,
+            "images": false,
+            "video": false,
+            "audio": false,
+            "json_schema": true,
+            "prefix_cache": true
+          },
+          "readiness_timeout_s": 900
+        },
+        {
+          "name": "dsv41-1214-single-262k-fp8-prompts",
+          "runtime_id": "dsv41-flash-1214-sage-1.55-fp8-prompts",
+          "default": false,
+          "kind": "single",
+          "http_port": 8940,
+          "max_model_len": 262144,
+          "slots": 1,
+          "speculation": "auto",
+          "draft_pack": false,
+          "packs": [
+            "target"
+          ],
+          "download_bytes": 320273886694,
+          "kv_dtype": "q4",
+          "memory_floor_gib": null,
+          "default_reasoning": "off",
+          "capabilities": {
+            "text": true,
+            "sse": true,
+            "reasoning": true,
+            "tools": true,
+            "images": false,
+            "video": false,
+            "audio": false,
+            "json_schema": true,
+            "prefix_cache": true
+          },
+          "readiness_timeout_s": 900
+        }
+      ]
+    },
+    {
+      "runtime_id": "dsv41-flash-1214-defused-sage-1.55",
+      "folder": "runtimes/deepseek-v4.1/deepseek-v4.1-flash-1214-defused",
+      "family": "deepseek-v4.1",
+      "engine_family": "deepseek_v41",
+      "model": "DeepSeek-V4.1-Flash-1214-DEFUSED",
+      "architectures": [
+        "DeepseekV41ForCausalLM"
+      ],
+      "packs": {
+        "target": {
+          "repo": "vcruz305/DSV4.1-Flash-1214-DEFUSED-SAGE-REXL3-1.55bpw",
+          "revision": "b821e5adfb46fbc26477c213deae54d89f50c221",
+          "license": "see the upstream model card and LICENSE in the pack",
+          "bytes": 320273886694,
+          "role": "target",
+          "profiles": [
+            "dsv41-1214-defused-single-262k",
+            "dsv41-1214-defused-single-262k-fp8-prompts"
+          ]
+        }
+      },
+      "default_profile": "dsv41-1214-defused-single-262k",
+      "profiles": [
+        {
+          "name": "dsv41-1214-defused-single-262k",
+          "runtime_id": "dsv41-flash-1214-defused-sage-1.55",
+          "default": true,
+          "kind": "single",
+          "http_port": 8940,
+          "max_model_len": 262144,
+          "slots": 1,
+          "speculation": "auto",
+          "draft_pack": false,
+          "packs": [
+            "target"
+          ],
+          "download_bytes": 320273886694,
+          "kv_dtype": "q4",
+          "memory_floor_gib": null,
+          "default_reasoning": "off",
+          "capabilities": {
+            "text": true,
+            "sse": true,
+            "reasoning": true,
+            "tools": true,
+            "images": false,
+            "video": false,
+            "audio": false,
+            "json_schema": true,
+            "prefix_cache": true
+          },
+          "readiness_timeout_s": 900
+        },
+        {
+          "name": "dsv41-1214-defused-single-262k-fp8-prompts",
+          "runtime_id": "dsv41-flash-1214-defused-sage-1.55-fp8-prompts",
+          "default": false,
+          "kind": "single",
+          "http_port": 8940,
+          "max_model_len": 262144,
+          "slots": 1,
+          "speculation": "auto",
+          "draft_pack": false,
+          "packs": [
+            "target"
+          ],
+          "download_bytes": 320273886694,
+          "kv_dtype": "q4",
+          "memory_floor_gib": null,
+          "default_reasoning": "off",
+          "capabilities": {
+            "text": true,
+            "sse": true,
+            "reasoning": true,
+            "tools": true,
+            "images": false,
+            "video": false,
+            "audio": false,
+            "json_schema": true,
+            "prefix_cache": true
+          },
+          "readiness_timeout_s": 900
+        }
+      ]
+    },
+    {
+      "runtime_id": "dsv41-flash-1214-sage-2.84",
+      "folder": "runtimes/deepseek-v4.1/deepseek-v4.1-flash-1214-tp2",
+      "family": "deepseek-v4.1",
+      "engine_family": "deepseek_v41",
+      "model": "DeepSeek-V4.1-Flash-1214 2.84bpw (TP2)",
+      "architectures": [
+        "DeepseekV41ForCausalLM"
+      ],
+      "packs": {
+        "target": {
+          "repo": "vcruz305/DSV4.1-Flash-1214-SAGE-REXL3-2.84bpw",
+          "revision": "a75f74da3903ce55c50e5c3a22592492a5dc86b2",
+          "license": "see the upstream model card and LICENSE in the pack",
+          "bytes": 411328707558,
+          "role": "target",
+          "profiles": [
+            "dsv41-1214-2.84-tp2-1m",
+            "dsv41-1214-2.84-tp2-1m-fp8-prompts"
+          ]
+        }
+      },
+      "default_profile": "dsv41-1214-2.84-tp2-1m",
+      "profiles": [
+        {
+          "name": "dsv41-1214-2.84-tp2-1m",
+          "runtime_id": "dsv41-flash-1214-sage-2.84",
+          "default": true,
+          "kind": "two-node",
+          "http_port": 8940,
+          "max_model_len": 1048576,
+          "slots": 1,
+          "speculation": "auto",
+          "draft_pack": false,
+          "packs": [
+            "target"
+          ],
+          "download_bytes": 411328707558,
+          "kv_dtype": "q4",
+          "memory_floor_gib": null,
+          "default_reasoning": "off",
+          "capabilities": {
+            "text": true,
+            "sse": true,
+            "reasoning": true,
+            "tools": true,
+            "images": false,
+            "video": false,
+            "audio": false,
+            "json_schema": true,
+            "prefix_cache": true
+          },
+          "readiness_timeout_s": 900
+        },
+        {
+          "name": "dsv41-1214-2.84-tp2-1m-fp8-prompts",
+          "runtime_id": "dsv41-flash-1214-sage-2.84-fp8-prompts",
+          "default": false,
+          "kind": "two-node",
+          "http_port": 8940,
+          "max_model_len": 1048576,
+          "slots": 1,
+          "speculation": "auto",
+          "draft_pack": false,
+          "packs": [
+            "target"
+          ],
+          "download_bytes": 411328707558,
+          "kv_dtype": "q4",
+          "memory_floor_gib": null,
+          "default_reasoning": "off",
+          "capabilities": {
+            "text": true,
+            "sse": true,
+            "reasoning": true,
+            "tools": true,
+            "images": false,
+            "video": false,
+            "audio": false,
+            "json_schema": true,
+            "prefix_cache": true
+          },
+          "readiness_timeout_s": 900
+        }
+      ]
+    },
+    {
+      "runtime_id": "glm53-flash-sage-2.25",
+      "folder": "runtimes/glm-5.3/glm-5.3-flash",
+      "family": "glm-5.3",
+      "engine_family": "glm",
+      "model": "GLM-5.3-Flash",
+      "architectures": [
+        "Glm5NextForConditionalGeneration"
+      ],
+      "packs": {
+        "draft": {
+          "repo": "incoai/GLM-5.3-Flash-DFlash2",
+          "revision": "6cc6c481eee930a5139619ed919f78726371adbc",
+          "license": "Apache-2.0 \u2014 Inco AI, incoai/GLM-5.3-Flash-DFlash2, https://www.apache.org/licenses/LICENSE-2.0; Apache-2.0 since revision 6cc6c481 (2026-11-10); the engine converts the published weights in memory at load and writes nothing to disk",
+          "bytes": 2342171073,
+          "role": "draft",
+          "profiles": [
+            "glm53-flash-2.48-dflash-single"
+          ]
+        },
+        "sage-2.48": {
+          "repo": "vcruz305/GLM-5.3-Flash-SAGE-REXL3-2.48bpw",
+          "revision": "7d0de24624020fc4f07923572be2cef591a4d1ed",
+          "license": "MIT (base model zai-org/GLM-5.3-Flash; see LICENSE and the model card of the pack)",
+          "bytes": 106796822242,
+          "role": "target",
+          "profiles": [
+            "glm53-flash-2.48-dflash-single"
+          ]
+        },
+        "target": {
+          "repo": "r0b0tlab/GLM-5.3-Flash-EXL3-SAGE-2.25bpw",
+          "revision": "b3194b87af5665bd8b1dd6316c99a48607fc137d",
+          "license": "MIT (base model zai-org/GLM-5.3-Flash; see LICENSE and the model card of the pack)",
+          "bytes": 98519480006,
+          "role": "target",
+          "profiles": [
+            "glm53-flash-single"
+          ]
+        }
+      },
+      "default_profile": "glm53-flash-single",
+      "profiles": [
+        {
+          "name": "glm53-flash-2.48-dflash-single",
+          "runtime_id": "glm53-flash-dflash2-sage-rexl3-2.48",
+          "default": false,
+          "kind": "single",
+          "http_port": 8950,
+          "max_model_len": 262144,
+          "slots": 1,
+          "speculation": "auto",
+          "draft_pack": true,
+          "packs": [
+            "sage-2.48",
+            "draft"
+          ],
+          "download_bytes": 109138993315,
+          "kv_dtype": null,
+          "memory_floor_gib": 0.5,
+          "default_reasoning": "off",
+          "capabilities": {
+            "text": true,
+            "sse": true,
+            "reasoning": true,
+            "tools": true,
+            "images": true,
+            "video": false,
+            "audio": false,
+            "json_schema": true,
+            "prefix_cache": true
+          },
+          "readiness_timeout_s": 900
+        },
+        {
+          "name": "glm53-flash-single",
+          "runtime_id": "glm53-flash-sage-2.25",
+          "default": true,
+          "kind": "single",
+          "http_port": 8950,
+          "max_model_len": 262144,
+          "slots": 1,
+          "speculation": "auto",
+          "draft_pack": false,
+          "packs": [
+            "target"
+          ],
+          "download_bytes": 98519480006,
+          "kv_dtype": null,
+          "memory_floor_gib": 4.0,
+          "default_reasoning": "off",
+          "capabilities": {
+            "text": true,
+            "sse": true,
+            "reasoning": true,
+            "tools": true,
+            "images": true,
+            "video": false,
+            "audio": false,
+            "json_schema": true,
+            "prefix_cache": true
+          },
+          "readiness_timeout_s": 900
+        }
+      ]
+    },
+    {
+      "runtime_id": "glm53-flash-tp2-sage-2.25",
+      "folder": "runtimes/glm-5.3/glm-5.3-flash-tp2",
+      "family": "glm-5.3",
+      "engine_family": "glm",
+      "model": "GLM-5.3-Flash (TP2)",
+      "architectures": [
+        "Glm5NextForConditionalGeneration"
+      ],
+      "packs": {
+        "target": {
+          "repo": "r0b0tlab/GLM-5.3-Flash-EXL3-SAGE-2.25bpw",
+          "revision": "b3194b87af5665bd8b1dd6316c99a48607fc137d",
+          "license": "MIT (base model zai-org/GLM-5.3-Flash; see LICENSE and the model card of the pack)",
+          "bytes": 98519480006,
+          "role": "target",
+          "profiles": [
+            "glm53-flash-tp2-1m"
+          ]
+        }
+      },
+      "default_profile": "glm53-flash-tp2-1m",
+      "profiles": [
+        {
+          "name": "glm53-flash-tp2-1m",
+          "runtime_id": "glm53-flash-tp2-sage-2.25",
+          "default": true,
+          "kind": "two-node",
+          "http_port": 8950,
+          "max_model_len": 1048576,
+          "slots": 1,
+          "speculation": "auto",
+          "draft_pack": false,
+          "packs": [
+            "target"
+          ],
+          "download_bytes": 98519480006,
+          "kv_dtype": null,
+          "memory_floor_gib": 4.0,
+          "default_reasoning": "off",
+          "capabilities": {
+            "text": true,
+            "sse": true,
+            "reasoning": true,
+            "tools": true,
+            "images": true,
+            "video": false,
+            "audio": false,
+            "json_schema": true,
+            "prefix_cache": true
+          },
+          "readiness_timeout_s": 900
+        }
+      ]
+    },
+    {
+      "runtime_id": "redsnow-5.3-flash-sage-2.49",
+      "folder": "runtimes/glm-5.3/red-snow-5.3-flash",
+      "family": "glm-5.3",
+      "engine_family": "glm",
+      "model": "RED-SNOW-5.3-Flash",
+      "architectures": [
+        "Glm5NextForConditionalGeneration"
+      ],
+      "packs": {
+        "target": {
+          "repo": "vcruz305/RED-SNOW-5.3-FLASH-EXL3-SAGE-2.49bpw",
+          "revision": "071adefe6c1c8de379d76977985811b7d4385454",
+          "license": "MIT (model card metadata of the pack; base model Blackfrost-AI/RED-SNOW-5.3-FLASH-BF16; see LICENSE in the pack)",
+          "bytes": 104540694577,
+          "role": "target",
+          "profiles": [
+            "redsnow-single"
+          ]
+        }
+      },
+      "default_profile": "redsnow-single",
+      "profiles": [
+        {
+          "name": "redsnow-single",
+          "runtime_id": "redsnow-5.3-flash-sage-2.49",
+          "default": true,
+          "kind": "single",
+          "http_port": 8951,
+          "max_model_len": 262144,
+          "slots": 1,
+          "speculation": "auto",
+          "draft_pack": false,
+          "packs": [
+            "target"
+          ],
+          "download_bytes": 104540694577,
+          "kv_dtype": null,
+          "memory_floor_gib": 4.0,
+          "default_reasoning": "off",
+          "capabilities": {
+            "text": true,
+            "sse": true,
+            "reasoning": true,
+            "tools": true,
+            "images": false,
+            "video": false,
+            "audio": false,
+            "json_schema": true,
+            "prefix_cache": true
+          },
+          "readiness_timeout_s": 900
+        }
+      ]
+    },
+    {
+      "runtime_id": "redsnow-5.3-flash-tp2-sage-4.91",
+      "folder": "runtimes/glm-5.3/red-snow-5.3-flash-tp2",
+      "family": "glm-5.3",
+      "engine_family": "glm",
+      "model": "RED-SNOW-5.3-Flash (TP2)",
+      "architectures": [
+        "Glm5NextForConditionalGeneration"
+      ],
+      "packs": {
+        "target": {
+          "repo": "vcruz305/RED-SNOW-5.3-FLASH-EXL3-SAGE-4.91bpw",
+          "revision": "f6b8963784254095a54944f2963b2925fcf4b199",
+          "license": "MIT (model card metadata and LICENSE of the pack; base model Blackfrost-AI/RED-SNOW-5.3-FLASH-BF16, MIT; its base zai-org/GLM-5.3-Flash, MIT)",
+          "bytes": 199538523078,
+          "role": "target",
+          "profiles": [
+            "redsnow-tp2-512k"
+          ]
+        }
+      },
+      "default_profile": "redsnow-tp2-512k",
+      "profiles": [
+        {
+          "name": "redsnow-tp2-512k",
+          "runtime_id": "redsnow-5.3-flash-tp2-sage-4.91",
+          "default": true,
+          "kind": "two-node",
+          "http_port": 8952,
+          "max_model_len": 524288,
+          "slots": 1,
+          "speculation": "auto",
+          "draft_pack": false,
+          "packs": [
+            "target"
+          ],
+          "download_bytes": 199538523078,
+          "kv_dtype": null,
+          "memory_floor_gib": 2.0,
+          "default_reasoning": "off",
+          "capabilities": {
+            "text": true,
+            "sse": true,
+            "reasoning": true,
+            "tools": true,
+            "images": true,
+            "video": false,
+            "audio": false,
+            "json_schema": true,
+            "prefix_cache": true
+          },
+          "readiness_timeout_s": 900
+        }
+      ]
+    },
+    {
+      "runtime_id": "inkling2-mini-sage-4.23",
+      "folder": "runtimes/inkling-2/inkling-2-mini",
+      "family": "inkling-2",
+      "engine_family": "inkling2_loop",
+      "model": "Inkling-2-Mini",
+      "architectures": [
+        "Inkling2LoopForConditionalGeneration"
+      ],
+      "packs": {
+        "draft": {
+          "repo": "r0b0tlab/Inkling-2-Mini-DFlash2-EXL3-4.00bpw-SAGE-REXL3",
+          "revision": "cb45a3285a600bd37f0642ce13a00bb1ec9d0b69",
+          "license": "Apache-2.0 (pack LICENSE; the draft is incoai/Inkling-2-Mini-DFlash2, Apache-2.0, as quantized by REXL3)",
+          "bytes": 423411474,
+          "role": "draft",
+          "profiles": [
+            "inkling2-mini-sm86-dflash-single-64k"
+          ]
+        },
+        "target": {
+          "repo": "REXL3/Inkling-2-Mini-EXL3-4.23bpw-SAGE-REXL3",
+          "revision": "852fd50d1a8449fa89554f1dde4c2d0583234493",
+          "license": "Apache-2.0 (pack LICENSE and NOTICE; base model thinkingmachines/Inkling-2-Mini, Apache-2.0, revision ed40e7da625f594fc9c4990f5f66be24873c22d7)",
+          "bytes": 15538124547,
+          "role": "target",
+          "profiles": [
+            "inkling2-mini-single-262k",
+            "inkling2-mini-sm86-dflash-single-64k",
+            "inkling2-mini-sm86-single-64k"
+          ]
+        }
+      },
+      "default_profile": "inkling2-mini-single-262k",
+      "profiles": [
+        {
+          "name": "inkling2-mini-single-262k",
+          "runtime_id": "inkling2-mini-sage-4.23",
+          "default": true,
+          "kind": "single",
+          "http_port": 8961,
+          "max_model_len": 262144,
+          "slots": 1,
+          "speculation": "auto",
+          "draft_pack": false,
+          "packs": [
+            "target"
+          ],
+          "download_bytes": 15538124547,
+          "kv_dtype": null,
+          "memory_floor_gib": null,
+          "default_reasoning": "off",
+          "capabilities": {
+            "text": true,
+            "sse": true,
+            "reasoning": true,
+            "tools": true,
+            "images": true,
+            "video": false,
+            "audio": false,
+            "json_schema": true,
+            "prefix_cache": true
+          },
+          "readiness_timeout_s": 900
+        },
+        {
+          "name": "inkling2-mini-sm86-dflash-single-64k",
+          "runtime_id": "inkling2-mini-sm86-dflash2-sage-4.23",
+          "default": false,
+          "kind": "single",
+          "http_port": 8963,
+          "max_model_len": 65536,
+          "slots": 1,
+          "speculation": "auto",
+          "draft_pack": true,
+          "packs": [
+            "target",
+            "draft"
+          ],
+          "download_bytes": 15961536021,
+          "kv_dtype": null,
+          "memory_floor_gib": null,
+          "default_reasoning": "off",
+          "capabilities": {
+            "text": true,
+            "sse": true,
+            "reasoning": true,
+            "tools": true,
+            "images": true,
+            "video": false,
+            "audio": false,
+            "json_schema": true,
+            "prefix_cache": true
+          },
+          "readiness_timeout_s": 900
+        },
+        {
+          "name": "inkling2-mini-sm86-single-64k",
+          "runtime_id": "inkling2-mini-sm86-sage-4.23",
+          "default": false,
+          "kind": "single",
+          "http_port": 8962,
+          "max_model_len": 65536,
+          "slots": 1,
+          "speculation": "auto",
+          "draft_pack": false,
+          "packs": [
+            "target"
+          ],
+          "download_bytes": 15538124547,
+          "kv_dtype": null,
+          "memory_floor_gib": null,
+          "default_reasoning": "off",
+          "capabilities": {
+            "text": true,
+            "sse": true,
+            "reasoning": true,
+            "tools": true,
+            "images": true,
+            "video": false,
+            "audio": false,
+            "json_schema": true,
+            "prefix_cache": true
+          },
+          "readiness_timeout_s": 900
+        }
+      ]
+    },
+    {
+      "runtime_id": "lfm3-1.7b-sage-rexl3-8.00",
+      "folder": "runtimes/lfm3/lfm3-1.7b",
+      "family": "lfm3",
+      "engine_family": "lfm3",
+      "model": "LFM3-1.7B",
+      "architectures": [
+        "Lfm3ForCausalLM"
+      ],
+      "packs": {
+        "draft": {
+          "repo": "vcruz305/LFM3-1.7B-DFlash2-EXL3-4bpw-h3-bidir",
+          "revision": "c066c1e6ddfb7258aefaa5fac450c18d2186bb01",
+          "license": "LFM Open License v1.0 (pack LICENSE; source draft LiquidAI/LFM3-1.7B-DFlash2, revision 2e5428869729d8afd7824b06d88c531d06593a92). Commercial use is licensed only to a legal entity with annual revenue below 10 million USD (section 5).",
+          "bytes": 383378811,
+          "role": "draft",
+          "profiles": [
+            "lfm3-1.7b-single-262k"
+          ]
+        },
+        "target": {
+          "repo": "vcruz305/LFM3-1.7B-SAGE-REXL3-8.00bpw",
+          "revision": "b8d527ce572bf227e8c1bb42e53ab8646a10d231",
+          "license": "LFM Open License v1.0 (pack LICENSE; base model LiquidAI/LFM3-1.7B, revision f72dfe953f534820b0cbbbff63b003fd2d43ced5). Commercial use is licensed only to a legal entity with annual revenue below 10 million USD (section 5).",
+          "bytes": 2274124778,
+          "role": "target",
+          "profiles": [
+            "lfm3-1.7b-single-262k"
+          ]
+        }
+      },
+      "default_profile": "lfm3-1.7b-single-262k",
+      "profiles": [
+        {
+          "name": "lfm3-1.7b-single-262k",
+          "runtime_id": "lfm3-1.7b-sage-rexl3-8.00",
+          "default": true,
+          "kind": "single",
+          "http_port": 8966,
+          "max_model_len": 262144,
+          "slots": 4,
+          "speculation": "auto",
+          "draft_pack": true,
+          "packs": [
+            "target",
+            "draft"
+          ],
+          "download_bytes": 2657503589,
+          "kv_dtype": null,
+          "memory_floor_gib": null,
+          "default_reasoning": "effort:on",
+          "capabilities": {
+            "text": true,
+            "sse": true,
+            "reasoning": true,
+            "tools": true,
+            "images": false,
+            "video": false,
+            "audio": false,
+            "json_schema": true,
+            "prefix_cache": true
+          },
+          "readiness_timeout_s": 300
+        }
+      ]
+    },
+    {
+      "runtime_id": "lfm3-vl-2b-sage-rexl3-8.00",
+      "folder": "runtimes/lfm3/lfm3-vl-2b",
+      "family": "lfm3",
+      "engine_family": "lfm3",
+      "model": "LFM3-VL-2B",
+      "architectures": [
+        "Lfm3VlForConditionalGeneration"
+      ],
+      "packs": {
+        "draft": {
+          "repo": "vcruz305/LFM3-VL-2B-DFlash2-EXL3-6bpw-h4-bidir",
+          "revision": "0ba10c5c806737c0c30fe610e2160749e93000fa",
+          "license": "LFM Open License v1.0 (pack LICENSE; source draft LiquidAI/LFM3-VL-2B-DFlash2, revision dcde2473c3979cbdc00417ed5d2db6ff97759b40). Commercial use is licensed only to a legal entity with annual revenue below 10 million USD (section 5).",
+          "bytes": 481682876,
+          "role": "draft",
+          "profiles": [
+            "lfm3-vl-2b-single-128k"
+          ]
+        },
+        "target": {
+          "repo": "vcruz305/LFM3-VL-2B-SAGE-REXL3-8.00bpw",
+          "revision": "1c528f74795d94f059126e7396e22c4416e495c8",
+          "license": "LFM Open License v1.0 (pack LICENSE; base model LiquidAI/LFM3-VL-2B, revision f0d0e1df7bbbfad5bee7ea013f07ab1e9045645e). Commercial use is licensed only to a legal entity with annual revenue below 10 million USD (section 5).",
+          "bytes": 2652916401,
+          "role": "target",
+          "profiles": [
+            "lfm3-vl-2b-single-128k"
+          ]
+        }
+      },
+      "default_profile": "lfm3-vl-2b-single-128k",
+      "profiles": [
+        {
+          "name": "lfm3-vl-2b-single-128k",
+          "runtime_id": "lfm3-vl-2b-sage-rexl3-8.00",
+          "default": true,
+          "kind": "single",
+          "http_port": 8967,
+          "max_model_len": 128000,
+          "slots": 4,
+          "speculation": "auto",
+          "draft_pack": true,
+          "packs": [
+            "target",
+            "draft"
+          ],
+          "download_bytes": 3134599277,
+          "kv_dtype": null,
+          "memory_floor_gib": null,
+          "default_reasoning": "effort:on",
+          "capabilities": {
+            "text": true,
+            "sse": true,
+            "reasoning": true,
+            "tools": true,
+            "images": true,
+            "video": false,
+            "audio": false,
+            "json_schema": true,
+            "prefix_cache": true
+          },
+          "readiness_timeout_s": 300
+        }
+      ]
+    },
+    {
+      "runtime_id": "ling31-flash-1019-sage-1.51",
+      "folder": "runtimes/ling-3.1/ling-3.1-flash-1019",
+      "family": "ling-3.1",
+      "engine_family": "bailing_moe_v3",
+      "model": "Ling-3.1-Flash-1019",
+      "architectures": [
+        "BailingMoeV3ForCausalLM"
+      ],
+      "packs": {
+        "target": {
+          "repo": "vcruz305/Ling-3.1-flash-1019-EXL3-SAGE-1.51bpw",
+          "revision": "437b03e6ddcc8b1ed653619aa8f266bbeeecd084",
+          "license": "MIT (model card metadata of the pack repository; base model inclusionAI/Ling-3.1-flash-1019)",
+          "bytes": 115473028099,
+          "role": "target",
+          "profiles": [
+            "ling31-single-262k"
+          ]
+        }
+      },
+      "default_profile": "ling31-single-262k",
+      "profiles": [
+        {
+          "name": "ling31-single-262k",
+          "runtime_id": "ling31-flash-1019-sage-1.51",
+          "default": true,
+          "kind": "single",
+          "http_port": 8889,
+          "max_model_len": 262144,
+          "slots": 1,
+          "speculation": "mtp",
+          "draft_pack": false,
+          "packs": [
+            "target"
+          ],
+          "download_bytes": 115473028099,
+          "kv_dtype": null,
+          "memory_floor_gib": 1.5,
+          "default_reasoning": "effort:on",
+          "capabilities": {
+            "text": true,
+            "sse": true,
+            "reasoning": true,
+            "tools": true,
+            "images": false,
+            "video": false,
+            "audio": false,
+            "json_schema": true,
+            "prefix_cache": true
+          },
+          "readiness_timeout_s": 600
+        }
+      ]
+    },
+    {
+      "runtime_id": "minicpmv47-35b-a3b-rexl3-sage-6.08",
+      "folder": "runtimes/minicpm-v-4.7/minicpm-v-4.7-35b-a3b",
+      "family": "minicpm-v-4.7",
+      "engine_family": "minicpmv4_7",
+      "model": "MiniCPM-V-4.7-35B-A3B",
+      "architectures": [
+        "MiniCPMV4_7ForConditionalGeneration"
+      ],
+      "packs": {
+        "draft": {
+          "repo": "r0b0tlab/MiniCPM-V-4.7-35B-A3B-DSpark-EXL3-6.00bpw",
+          "revision": "e1ea1a3045277ea69a108b4d477983affae0f3c1",
+          "license": "Apache-2.0 (model card metadata of the pack repository)",
+          "bytes": 451237371,
+          "role": "draft",
+          "profiles": [
+            "minicpmv47-single-262k"
+          ]
+        },
+        "target": {
+          "repo": "r0b0tlab/MiniCPM-V-4.7-35B-A3B-EXL3-6.08bpw-REXL3-SAGE",
+          "revision": "25b7aa3361dd8e319c7503ebc002947ceb1fd290",
+          "license": "Apache-2.0 (model card metadata of the pack repository)",
+          "bytes": 28355721292,
+          "role": "target",
+          "profiles": [
+            "minicpmv47-single-262k"
+          ]
+        }
+      },
+      "default_profile": "minicpmv47-single-262k",
+      "profiles": [
+        {
+          "name": "minicpmv47-single-262k",
+          "runtime_id": "minicpmv47-35b-a3b-rexl3-sage-6.08",
+          "default": true,
+          "kind": "single",
+          "http_port": 8889,
+          "max_model_len": 262144,
+          "slots": 4,
+          "speculation": "auto",
+          "draft_pack": true,
+          "packs": [
+            "target",
+            "draft"
+          ],
+          "download_bytes": 28806958663,
+          "kv_dtype": null,
+          "memory_floor_gib": null,
+          "default_reasoning": "off",
+          "capabilities": {
+            "text": true,
+            "sse": true,
+            "reasoning": true,
+            "tools": true,
+            "images": true,
+            "video": false,
+            "audio": false,
+            "json_schema": true,
+            "prefix_cache": true
+          },
+          "readiness_timeout_s": 600
+        }
+      ]
+    },
+    {
+      "runtime_id": "minicpm5-15b-a2.5b-rexl3-sage-8.00",
+      "folder": "runtimes/minicpm5/minicpm5-15b-a2.5b",
+      "family": "minicpm5",
+      "engine_family": "minicpm5_moe",
+      "model": "MiniCPM5-15B-A2.5B",
+      "architectures": [
+        "MiniCPM5MoEForCausalLM"
+      ],
+      "packs": {
+        "draft": {
+          "repo": "r0b0tlab/MiniCPM5-15B-A2.5B-DSpark-EXL3-8.00bpw-SAGE-REXL3",
+          "revision": "b879f9de082941d0edca1d3ae52fbd5b2d9993cc",
+          "license": "Apache-2.0 (base model openbmb/MiniCPM5-15B-A2.5B-DSpark)",
+          "bytes": 496042195,
+          "role": "draft",
+          "profiles": [
+            "minicpm5-single-262k"
+          ]
+        },
+        "target": {
+          "repo": "r0b0tlab/MiniCPM5-15B-A2.5B-EXL3-8.00bpw-SAGE-REXL3",
+          "revision": "4aba1d130fc27b1b044cf7a5023226bb83f17fb3",
+          "license": "Apache-2.0 (base model openbmb/MiniCPM5-15B-A2.5B @ 7fb38b9e)",
+          "bytes": 15368114184,
+          "role": "target",
+          "profiles": [
+            "minicpm5-single-262k"
+          ]
+        }
+      },
+      "default_profile": "minicpm5-single-262k",
+      "profiles": [
+        {
+          "name": "minicpm5-single-262k",
+          "runtime_id": "minicpm5-15b-a2.5b-rexl3-sage-8.00",
+          "default": true,
+          "kind": "single",
+          "http_port": 8970,
+          "max_model_len": 262144,
+          "slots": 4,
+          "speculation": "auto",
+          "draft_pack": true,
+          "packs": [
+            "target",
+            "draft"
+          ],
+          "download_bytes": 15864156379,
+          "kv_dtype": null,
+          "memory_floor_gib": null,
+          "default_reasoning": "template",
+          "capabilities": {
+            "text": true,
+            "sse": true,
+            "reasoning": true,
+            "tools": true,
+            "images": false,
+            "video": false,
+            "audio": false,
+            "json_schema": true,
+            "prefix_cache": true
+          },
+          "readiness_timeout_s": 600
+        }
+      ]
+    },
+    {
+      "runtime_id": "nemochonk-flash-422b-a24b-tp2-sage-rexl3-2.72",
+      "folder": "runtimes/nemochonk/nemochonk-flash-422b-a24b",
+      "family": "nemochonk",
+      "engine_family": "nemochonk",
+      "model": "NemoChonk-Flash-422B-A24B-Preview (two nodes)",
+      "architectures": [
+        "NemoChonkForCausalLM"
+      ],
+      "packs": {
+        "target": {
+          "repo": "r0b0tlab/NemoChonk-Flash-422B-A24B-Preview-EXL3-2.72bpw-SAGE-REXL3",
+          "revision": "2b8d64b10c12ebd4ee12f74a7cd5973d947bc365",
+          "license": "Mistral 5 Ecosystem Open-Weight License (LICENSE.md in the pack, unchanged; source model mistralai/NemoChonk-Flash-422B-A24B-Preview)",
+          "bytes": 154512323723,
+          "role": "target",
+          "profiles": [
+            "nemochonk-flash-tp2-1m",
+            "nemochonk-flash-tp2-262k"
+          ]
+        }
+      },
+      "default_profile": "nemochonk-flash-tp2-262k",
+      "profiles": [
+        {
+          "name": "nemochonk-flash-tp2-1m",
+          "runtime_id": "nemochonk-flash-422b-a24b-tp2-1m-sage-rexl3-2.72",
+          "default": false,
+          "kind": "two-node",
+          "http_port": 8976,
+          "max_model_len": 1048576,
+          "slots": 2,
+          "speculation": "auto",
+          "draft_pack": false,
+          "packs": [
+            "target"
+          ],
+          "download_bytes": 154512323723,
+          "kv_dtype": null,
+          "memory_floor_gib": null,
+          "default_reasoning": "effort:high",
+          "capabilities": {
+            "text": true,
+            "sse": true,
+            "reasoning": true,
+            "tools": true,
+            "images": false,
+            "video": false,
+            "audio": false,
+            "json_schema": true,
+            "prefix_cache": true
+          },
+          "readiness_timeout_s": 900
+        },
+        {
+          "name": "nemochonk-flash-tp2-262k",
+          "runtime_id": "nemochonk-flash-422b-a24b-tp2-sage-rexl3-2.72",
+          "default": true,
+          "kind": "two-node",
+          "http_port": 8976,
+          "max_model_len": 262144,
+          "slots": 4,
+          "speculation": "auto",
+          "draft_pack": false,
+          "packs": [
+            "target"
+          ],
+          "download_bytes": 154512323723,
+          "kv_dtype": null,
+          "memory_floor_gib": null,
+          "default_reasoning": "effort:high",
+          "capabilities": {
+            "text": true,
+            "sse": true,
+            "reasoning": true,
+            "tools": true,
+            "images": true,
+            "video": false,
+            "audio": false,
+            "json_schema": true,
+            "prefix_cache": true
+          },
+          "readiness_timeout_s": 900
+        }
+      ]
+    },
+    {
+      "runtime_id": "nemochonk-nano-95b-a7b-sage-rexl3-5.06",
+      "folder": "runtimes/nemochonk/nemochonk-nano-95b-a7b",
+      "family": "nemochonk",
+      "engine_family": "nemochonk",
+      "model": "NemoChonk-Nano-95B-A7B-Preview",
+      "architectures": [
+        "NemoChonkForCausalLM"
+      ],
+      "packs": {
+        "target": {
+          "repo": "r0b0tlab/NemoChonk-Nano-95B-A7B-Preview-EXL3-5.06bpw-SAGE-REXL3",
+          "revision": "2d3d9a01dd697c5f75c14dea0ce492c852cd5aa4",
+          "license": "Mistral 5 Ecosystem Open-Weight License (LICENSE.md in the pack, unchanged; source model mistralai/NemoChonk-Nano-95B-A7B-Preview)",
+          "bytes": 67218666311,
+          "role": "target",
+          "profiles": [
+            "nemochonk-nano-single-262k"
+          ]
+        }
+      },
+      "default_profile": "nemochonk-nano-single-262k",
+      "profiles": [
+        {
+          "name": "nemochonk-nano-single-262k",
+          "runtime_id": "nemochonk-nano-95b-a7b-sage-rexl3-5.06",
+          "default": true,
+          "kind": "single",
+          "http_port": 8975,
+          "max_model_len": 262144,
+          "slots": 8,
+          "speculation": "auto",
+          "draft_pack": false,
+          "packs": [
+            "target"
+          ],
+          "download_bytes": 67218666311,
+          "kv_dtype": null,
+          "memory_floor_gib": null,
+          "default_reasoning": "effort:high",
+          "capabilities": {
+            "text": true,
+            "sse": true,
+            "reasoning": true,
+            "tools": true,
+            "images": true,
+            "video": false,
+            "audio": false,
+            "json_schema": true,
+            "prefix_cache": true
+          },
+          "readiness_timeout_s": 600
+        }
+      ]
+    },
+    {
+      "runtime_id": "nemotron35-super-vl-sage-3.85",
+      "folder": "runtimes/nemotron-3.5/nemotron-3.5-super-vl",
+      "family": "nemotron-3.5",
+      "engine_family": "nemotron_h_omni",
+      "model": "Nemotron-3.5-Super-VL",
+      "architectures": [
+        "NemotronH_Omni_Reasoning_V3"
+      ],
+      "packs": {
+        "target": {
+          "repo": "vcruz305/Nemotron-Super-VL-EXL3-3.85bpw",
+          "revision": "3963815246eda892a4c3b88e18d0d1c39288c8e0",
+          "license": "NVIDIA Open Model License (base model card metadata of the pack repository)",
+          "bytes": 59920288788,
+          "role": "target",
+          "profiles": [
+            "nemotron35-super-vl-single-1m"
+          ]
+        }
+      },
+      "default_profile": "nemotron35-super-vl-single-1m",
+      "profiles": [
+        {
+          "name": "nemotron35-super-vl-single-1m",
+          "runtime_id": "nemotron35-super-vl-sage-3.85",
+          "default": true,
+          "kind": "single",
+          "http_port": 9100,
+          "max_model_len": 1048576,
+          "slots": 16,
+          "speculation": "auto",
+          "draft_pack": false,
+          "packs": [
+            "target"
+          ],
+          "download_bytes": 59920288788,
+          "kv_dtype": null,
+          "memory_floor_gib": null,
+          "default_reasoning": "effort:xhigh",
+          "capabilities": {
+            "text": true,
+            "sse": true,
+            "reasoning": true,
+            "tools": true,
+            "images": true,
+            "video": false,
+            "audio": false,
+            "json_schema": true,
+            "prefix_cache": true
+          },
+          "readiness_timeout_s": 600
+        }
+      ]
+    },
+    {
+      "runtime_id": "cyberfrost-3.8-sage-rexl3-3.35",
+      "folder": "runtimes/qwen3.8/cyber-frost-3.8",
+      "family": "qwen3.8",
+      "engine_family": "qwen_flash_next",
+      "model": "CYBER-FROST 3.8",
+      "architectures": [
+        "Qwen4ExpForConditionalGeneration"
+      ],
+      "packs": {
+        "draft": {
+          "repo": "r0b0tlab/Qwen3.8-Flash-Next-DFlash2-EXL3-4.00bpw",
+          "revision": "846786415744bf40a70f6c274d1ff3a7c1fe64ee",
+          "license": "Apache-2.0 (model card metadata of the pack repository)",
+          "bytes": 518601403,
+          "role": "draft",
+          "profiles": [
+            "cyberfrost-3.8-dflash-single-262k"
+          ]
+        },
+        "target": {
+          "repo": "vcruz305/CYBER-FROST-3.8-SAGE-REXL3-3.35bpw",
+          "revision": "fe6008ce66aa1969906409db280d44e8d977803c",
+          "license": "Qwen Community License 1.0 (the pack repository LICENSE)",
+          "bytes": 95849986806,
+          "role": "target",
+          "profiles": [
+            "cyberfrost-3.8-dflash-single-262k",
+            "cyberfrost-3.8-single-262k"
+          ]
+        }
+      },
+      "default_profile": "cyberfrost-3.8-single-262k",
+      "profiles": [
+        {
+          "name": "cyberfrost-3.8-dflash-single-262k",
+          "runtime_id": "cyberfrost-3.8-dflash2-sage-rexl3-3.35",
+          "default": false,
+          "kind": "single",
+          "http_port": 8899,
+          "max_model_len": 262144,
+          "slots": 2,
+          "speculation": "auto",
+          "draft_pack": true,
+          "packs": [
+            "target",
+            "draft"
+          ],
+          "download_bytes": 96368588209,
+          "kv_dtype": null,
+          "memory_floor_gib": null,
+          "default_reasoning": "effort:low",
+          "capabilities": {
+            "text": true,
+            "sse": true,
+            "reasoning": true,
+            "tools": true,
+            "images": true,
+            "video": false,
+            "audio": false,
+            "json_schema": true,
+            "prefix_cache": true
+          },
+          "readiness_timeout_s": 600
+        },
+        {
+          "name": "cyberfrost-3.8-single-262k",
+          "runtime_id": "cyberfrost-3.8-sage-rexl3-3.35",
+          "default": true,
+          "kind": "single",
+          "http_port": 8899,
+          "max_model_len": 262144,
+          "slots": 2,
+          "speculation": "mtp",
+          "draft_pack": false,
+          "packs": [
+            "target"
+          ],
+          "download_bytes": 95849986806,
+          "kv_dtype": null,
+          "memory_floor_gib": null,
+          "default_reasoning": "effort:low",
+          "capabilities": {
+            "text": true,
+            "sse": true,
+            "reasoning": true,
+            "tools": true,
+            "images": true,
+            "video": false,
+            "audio": false,
+            "json_schema": true,
+            "prefix_cache": true
+          },
+          "readiness_timeout_s": 600
+        }
+      ]
+    },
+    {
+      "runtime_id": "qwen38-27b-dflash2-exl3-4.00",
+      "folder": "runtimes/qwen3.8/qwen3.8-27b",
+      "family": "qwen3.8",
+      "engine_family": "qwen",
+      "model": "Qwen3.8-27B",
+      "architectures": [
+        "Qwen3_5ForConditionalGeneration"
+      ],
+      "packs": {
+        "draft": {
+          "repo": "r0b0tlab/Qwen3.8-27B-DFlash2-EXL3-4.00bpw",
+          "revision": "265b5240592907d2d55ff0dc4d5f66569692604d",
+          "license": "Apache-2.0 (model card metadata of the pack repository)",
+          "bytes": 1254702082,
+          "role": "draft",
+          "profiles": [
+            "qwen38-single-262k"
+          ]
+        },
+        "target": {
+          "repo": "r0b0tlab/Qwen3.8-27B-EXL3-4.00bpw",
+          "revision": "3f1771b8c21f83cbb8e82169559ced9f38ca04e5",
+          "license": "Apache-2.0 (model card metadata of the pack repository)",
+          "bytes": 16533404065,
+          "role": "target",
+          "profiles": [
+            "qwen38-single-262k"
+          ]
+        }
+      },
+      "default_profile": "qwen38-single-262k",
+      "profiles": [
+        {
+          "name": "qwen38-single-262k",
+          "runtime_id": "qwen38-27b-dflash2-exl3-4.00",
+          "default": true,
+          "kind": "single",
+          "http_port": 8889,
+          "max_model_len": 262144,
+          "slots": 6,
+          "speculation": "auto",
+          "draft_pack": true,
+          "packs": [
+            "target",
+            "draft"
+          ],
+          "download_bytes": 17788106147,
+          "kv_dtype": null,
+          "memory_floor_gib": null,
+          "default_reasoning": "effort:low",
+          "capabilities": {
+            "text": true,
+            "sse": true,
+            "reasoning": true,
+            "tools": true,
+            "images": true,
+            "video": false,
+            "audio": false,
+            "json_schema": true,
+            "prefix_cache": true
+          },
+          "readiness_timeout_s": 600
+        }
+      ]
+    },
+    {
+      "runtime_id": "qwen38-flash-next-sage-rexl3-3.67",
+      "folder": "runtimes/qwen3.8/qwen3.8-flash-next",
+      "family": "qwen3.8",
+      "engine_family": "qwen_flash_next",
+      "model": "Qwen3.8-Flash-Next",
+      "architectures": [
+        "Qwen4ExpForConditionalGeneration"
+      ],
+      "packs": {
+        "draft": {
+          "repo": "r0b0tlab/Qwen3.8-Flash-Next-DFlash2-EXL3-4.00bpw",
+          "revision": "846786415744bf40a70f6c274d1ff3a7c1fe64ee",
+          "license": "Apache-2.0 (model card metadata of the pack repository)",
+          "bytes": 518601403,
+          "role": "draft",
+          "profiles": [
+            "qwen38-flash-next-single-262k"
+          ]
+        },
+        "target": {
+          "repo": "r0b0tlab/Qwen3.8-Flash-Next-EXL3-3.67bpw-SAGE-REXL3",
+          "revision": "8bb1b4d966de862ef52c783e42b35a97c74b51eb",
+          "license": "Qwen Community License 1.0 (the source model's LICENSE, carried in the pack)",
+          "bytes": 113518563225,
+          "role": "target",
+          "profiles": [
+            "qwen38-flash-next-single-262k",
+            "qwen38-flash-next-single-262k-mtp"
+          ]
+        }
+      },
+      "default_profile": "qwen38-flash-next-single-262k",
+      "profiles": [
+        {
+          "name": "qwen38-flash-next-single-262k",
+          "runtime_id": "qwen38-flash-next-sage-rexl3-3.67",
+          "default": true,
+          "kind": "single",
+          "http_port": 8899,
+          "max_model_len": 262144,
+          "slots": 16,
+          "speculation": "auto",
+          "draft_pack": true,
+          "packs": [
+            "target",
+            "draft"
+          ],
+          "download_bytes": 114037164628,
+          "kv_dtype": null,
+          "memory_floor_gib": null,
+          "default_reasoning": "effort:xhigh",
+          "capabilities": {
+            "text": true,
+            "sse": true,
+            "reasoning": true,
+            "tools": true,
+            "images": false,
+            "video": false,
+            "audio": false,
+            "json_schema": true,
+            "prefix_cache": true
+          },
+          "readiness_timeout_s": 600
+        },
+        {
+          "name": "qwen38-flash-next-single-262k-mtp",
+          "runtime_id": "qwen38-flash-next-mtp-sage-rexl3-3.67",
+          "default": false,
+          "kind": "single",
+          "http_port": 8899,
+          "max_model_len": 262144,
+          "slots": 2,
+          "speculation": "mtp",
+          "draft_pack": false,
+          "packs": [
+            "target"
+          ],
+          "download_bytes": 113518563225,
+          "kv_dtype": null,
+          "memory_floor_gib": null,
+          "default_reasoning": "effort:xhigh",
+          "capabilities": {
+            "text": true,
+            "sse": true,
+            "reasoning": true,
+            "tools": true,
+            "images": false,
+            "video": false,
+            "audio": false,
+            "json_schema": true,
+            "prefix_cache": true
+          },
+          "readiness_timeout_s": 600
+        }
+      ]
+    },
+    {
+      "runtime_id": "qwen4-35b-a3b-sage-rexl3-5.89",
+      "folder": "runtimes/qwen4/qwen4-35b-a3b",
+      "family": "qwen4",
+      "engine_family": "qwen4_moe",
+      "model": "Qwen4-35B-A3B",
+      "architectures": [
+        "Qwen4MoeForConditionalGeneration"
+      ],
+      "packs": {
+        "draft": {
+          "repo": "r0b0tlab/Qwen4-35B-A3B-DFlash2-EXL3-4.00bpw",
+          "revision": "fad58cd4ad9a9d36df83f04cf2077ca9fad99bab",
+          "license": "Apache-2.0 (LICENSE and model card of the pack repository; source draft RadixArk/Qwen4-35B-A3B-Dflash2, Apache-2.0 since its revision 162f0a55, weights from cb9d9b21)",
+          "bytes": 405463449,
+          "role": "draft",
+          "profiles": [
+            "qwen4-35b-a3b-single-262k"
+          ]
+        },
+        "target": {
+          "repo": "r0b0tlab/Qwen4-35B-A3B-EXL3-5.89bpw-SAGE-REXL3",
+          "revision": "45369ceca7638c7ebb7e40c6642cb63e6ad2ad7d",
+          "license": "Apache-2.0 (model card metadata of the pack repository; source model Qwen/Qwen4-35B-A3B @ c06f0c19)",
+          "bytes": 90654610581,
+          "role": "target",
+          "profiles": [
+            "qwen4-35b-a3b-single-262k",
+            "qwen4-35b-a3b-single-262k-mtp"
+          ]
+        }
+      },
+      "default_profile": "qwen4-35b-a3b-single-262k-mtp",
+      "profiles": [
+        {
+          "name": "qwen4-35b-a3b-single-262k",
+          "runtime_id": "qwen4-35b-a3b-sage-rexl3-5.89",
+          "default": false,
+          "kind": "single",
+          "http_port": 8965,
+          "max_model_len": 262144,
+          "slots": 16,
+          "speculation": "auto",
+          "draft_pack": true,
+          "packs": [
+            "target",
+            "draft"
+          ],
+          "download_bytes": 91060074030,
+          "kv_dtype": null,
+          "memory_floor_gib": null,
+          "default_reasoning": "effort:high",
+          "capabilities": {
+            "text": true,
+            "sse": true,
+            "reasoning": true,
+            "tools": true,
+            "images": true,
+            "video": false,
+            "audio": false,
+            "json_schema": true,
+            "prefix_cache": true
+          },
+          "readiness_timeout_s": 600
+        },
+        {
+          "name": "qwen4-35b-a3b-single-262k-mtp",
+          "runtime_id": "qwen4-35b-a3b-mtp-sage-rexl3-5.89",
+          "default": true,
+          "kind": "single",
+          "http_port": 8965,
+          "max_model_len": 262144,
+          "slots": 16,
+          "speculation": "mtp",
+          "draft_pack": false,
+          "packs": [
+            "target"
+          ],
+          "download_bytes": 90654610581,
+          "kv_dtype": null,
+          "memory_floor_gib": null,
+          "default_reasoning": "effort:high",
+          "capabilities": {
+            "text": true,
+            "sse": true,
+            "reasoning": true,
+            "tools": true,
+            "images": true,
+            "video": false,
+            "audio": false,
+            "json_schema": true,
+            "prefix_cache": true
+          },
+          "readiness_timeout_s": 600
+        }
+      ]
+    }
+  ]
+}

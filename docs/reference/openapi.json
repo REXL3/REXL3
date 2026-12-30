@@ -1,0 +1,3015 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "rexl3-serve HTTP API",
+    "version": "same-commit",
+    "summary": "The OpenAI-compatible HTTP API of rexl3-serve.",
+    "description": "Describes the routes, request bodies, replies and errors of the `rexl3-serve` built from the same commit as this file. One model per server. Unknown paths answer `404` with `no such route: <METHOD> <path>`; every `POST` needs `Content-Type: application/json`.",
+    "license": {
+      "name": "AGPL-3.0-only",
+      "identifier": "AGPL-3.0-only"
+    }
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:{port}",
+      "description": "A single-node server listens on loopback. Take the port from the launcher's READY line.",
+      "variables": {
+        "port": {
+          "default": "8000",
+          "description": "The port the profile pins."
+        }
+      }
+    }
+  ],
+  "security": [
+    {
+      "apiKey": []
+    }
+  ],
+  "tags": [
+    {
+      "name": "generation",
+      "description": "Chat and plain completions."
+    },
+    {
+      "name": "tokens",
+      "description": "Token ids without generating."
+    },
+    {
+      "name": "scoring",
+      "description": "Label scores without generating."
+    },
+    {
+      "name": "server",
+      "description": "The model and the metrics."
+    },
+    {
+      "name": "health",
+      "description": "Liveness and readiness; no API key."
+    }
+  ],
+  "paths": {
+    "/v1/chat/completions": {
+      "post": {
+        "operationId": "createChatCompletion",
+        "summary": "Answer a conversation",
+        "tags": [
+          "generation"
+        ],
+        "description": "Renders the conversation with the model's chat template and generates a reply, streamed or not. Thinking, tools and images depend on the model and profile.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChatCompletionRequest"
+              },
+              "example": {
+                "messages": [
+                  {
+                    "role": "user",
+                    "content": "In two sentences, what is a hash table?"
+                  }
+                ],
+                "max_tokens": 512
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The reply.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/X-Request-Id"
+              },
+              "X-Rexl3-Note": {
+                "$ref": "#/components/headers/X-Rexl3-Note"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatCompletion"
+                }
+              },
+              "text/event-stream": {
+                "schema": {
+                  "type": "string",
+                  "description": "Server-sent events. Each `data:` line holds one JSON `ChatCompletionChunk`; the stream ends with `data: [DONE]`. While there is nothing to send, a `: keep-alive` comment every 15 seconds. A stream that fails part way ends with one `Error` event and closes without `[DONE]`: treat a stream without `[DONE]` as incomplete."
+                },
+                "x-rexl3-events": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/ChatCompletionChunk"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "const": "[DONE]"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "408": {
+            "$ref": "#/components/responses/BodyTimeout"
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "429": {
+            "$ref": "#/components/responses/Overloaded"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerError"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/Timeout"
+          }
+        }
+      }
+    },
+    "/v1/chat/completions/render": {
+      "post": {
+        "operationId": "renderChatCompletion",
+        "summary": "Token ids of a chat request",
+        "tags": [
+          "tokens"
+        ],
+        "description": "Renders a chat request through the model's template and tokenizer as `/v1/chat/completions` would, and returns the prompt's token ids. Nothing is generated. Takes the chat request body.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChatCompletionRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The prompt's token ids.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/X-Request-Id"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RenderResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "408": {
+            "$ref": "#/components/responses/BodyTimeout"
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "429": {
+            "$ref": "#/components/responses/Overloaded"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerError"
+          },
+          "504": {
+            "$ref": "#/components/responses/Timeout"
+          }
+        }
+      }
+    },
+    "/v1/completions": {
+      "post": {
+        "operationId": "createCompletion",
+        "summary": "Complete a plain prompt",
+        "tags": [
+          "generation"
+        ],
+        "description": "Generates a continuation of the prompt, used as it is with no chat template. With `prompt_logprobs` (or `top_logprobs`, `logprobs`) above 0 it instead returns the prompt's log-probabilities and generates nothing.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CompletionRequest"
+              },
+              "example": {
+                "prompt": "The capital of France is",
+                "max_tokens": 16,
+                "temperature": 0
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The completion, or the prompt log-probability readout.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/X-Request-Id"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Completion"
+                }
+              },
+              "text/event-stream": {
+                "schema": {
+                  "type": "string",
+                  "description": "Server-sent events. Each `data:` line holds one JSON `CompletionChunk`; the stream ends with `data: [DONE]`. While there is nothing to send, a `: keep-alive` comment every 15 seconds. A stream that fails part way ends with one `Error` event and closes without `[DONE]`: treat a stream without `[DONE]` as incomplete."
+                },
+                "x-rexl3-events": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/CompletionChunk"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "const": "[DONE]"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "408": {
+            "$ref": "#/components/responses/BodyTimeout"
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "429": {
+            "$ref": "#/components/responses/Overloaded"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerError"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/Timeout"
+          }
+        }
+      }
+    },
+    "/v1/decisions": {
+      "post": {
+        "operationId": "scoreDecisions",
+        "summary": "Score closed-answer questions",
+        "tags": [
+          "scoring"
+        ],
+        "description": "Scores the labels of each question (a choice among options, a level on a scale, yes or no) at the answer position after a closed chat prompt, without generating text. Some model families only; the others answer `400`. The whole request is bounded by `--decision-timeout`.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DecisionsRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "One answer per question.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/X-Request-Id"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DecisionsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "408": {
+            "$ref": "#/components/responses/BodyTimeout"
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "429": {
+            "$ref": "#/components/responses/Overloaded"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerError"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/Timeout"
+          }
+        }
+      }
+    },
+    "/tokenize": {
+      "post": {
+        "operationId": "tokenize",
+        "summary": "Token ids of a text",
+        "tags": [
+          "tokens"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TokenizeRequest"
+              },
+              "example": {
+                "text": "hello world"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The token ids.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/X-Request-Id"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TokenizeResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "408": {
+            "$ref": "#/components/responses/BodyTimeout"
+          },
+          "413": {
+            "$ref": "#/components/responses/TooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "429": {
+            "$ref": "#/components/responses/Overloaded"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerError"
+          },
+          "504": {
+            "$ref": "#/components/responses/Timeout"
+          }
+        }
+      }
+    },
+    "/v1/models": {
+      "get": {
+        "operationId": "listModels",
+        "summary": "The served model",
+        "tags": [
+          "server"
+        ],
+        "description": "A list with the one model this server serves: its id, windows, pack checks and thinking controls.",
+        "responses": {
+          "200": {
+            "description": "The model list.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/X-Request-Id"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelList"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          }
+        }
+      }
+    },
+    "/metrics": {
+      "get": {
+        "operationId": "metrics",
+        "summary": "Prometheus metrics",
+        "tags": [
+          "server"
+        ],
+        "description": "Prometheus text format. Every name starts with `rexl3_`; each metric's `# HELP` line says what it counts.",
+        "responses": {
+          "200": {
+            "description": "The metrics.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/X-Request-Id"
+              }
+            },
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          }
+        }
+      }
+    },
+    "/health/live": {
+      "get": {
+        "operationId": "healthLive",
+        "summary": "Liveness",
+        "tags": [
+          "health"
+        ],
+        "security": [],
+        "description": "`200` `{\"status\": \"ok\"}` while the process is up. Never needs the API key.",
+        "responses": {
+          "200": {
+            "description": "The process is up.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/X-Request-Id"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Health"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          }
+        }
+      }
+    },
+    "/health/ready": {
+      "get": {
+        "operationId": "healthReady",
+        "summary": "Readiness",
+        "description": "`200` while the engine is up and ready, `503` otherwise. Never needs the API key.",
+        "tags": [
+          "health"
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Ready.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/X-Request-Id"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Health"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Not ready; `status` says why.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/X-Request-Id"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Health"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          }
+        }
+      }
+    },
+    "/health": {
+      "get": {
+        "operationId": "health",
+        "summary": "Readiness (same as /health/ready)",
+        "description": "The same answer as `/health/ready`.",
+        "tags": [
+          "health"
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Ready.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/X-Request-Id"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Health"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Not ready; `status` says why.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/X-Request-Id"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Health"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          }
+        }
+      }
+    },
+    "/v1/health": {
+      "get": {
+        "operationId": "healthV1",
+        "summary": "Readiness (same as /health/ready)",
+        "description": "The same answer as `/health/ready`.",
+        "tags": [
+          "health"
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Ready.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/X-Request-Id"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Health"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Not ready; `status` says why.",
+            "headers": {
+              "X-Request-Id": {
+                "$ref": "#/components/headers/X-Request-Id"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Health"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "apiKey": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Enforced only when the server was started with `--api-key-file`: then every route except the health routes needs `Authorization: Bearer <key>`. Without a key file no route needs it."
+      }
+    },
+    "schemas": {
+      "ChatCompletionRequest": {
+        "type": "object",
+        "description": "A chat request. A field sent as `null` counts as absent. Any other field is refused with `400`, `unsupported request field: <name>`.",
+        "required": [
+          "messages"
+        ],
+        "properties": {
+          "model": {
+            "type": "string",
+            "description": "The model id from `GET /v1/models` (or an alias the operator configured), 1 to 256 bytes. May be left out. Another name: `404` `model_not_found`.",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "messages": {
+            "type": "array",
+            "description": "The conversation, 1 to 10000 turns.",
+            "minItems": 1,
+            "maxItems": 10000,
+            "items": {
+              "$ref": "#/components/schemas/ChatMessage"
+            }
+          },
+          "max_completion_tokens": {
+            "type": "integer",
+            "description": "The same as `max_tokens`; wins when both are sent. Both are checked.",
+            "minimum": 1
+          },
+          "max_tokens": {
+            "type": "integer",
+            "description": "New tokens the reply may have. Default `--default-max-tokens` (16384), always cut to the room left in the window.",
+            "minimum": 1
+          },
+          "temperature": {
+            "type": "number",
+            "description": "Sampling temperature, at least 0. `0` is greedy. Default: the model's `generation_config.json`, else 1.0.",
+            "minimum": 0
+          },
+          "top_p": {
+            "type": "number",
+            "description": "Nucleus cutoff, 0 to 1. Default: the model's `generation_config.json`, else 0.95.",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "min_p": {
+            "type": "number",
+            "description": "Minimum probability relative to the most likely token, 0 to 1. Default 0.",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "top_k": {
+            "type": "integer",
+            "description": "Candidate count. 0 or a negative value means no cutoff, served as 56 candidates; a value above 56 is served as 56. Default: the model's `generation_config.json`, else 20."
+          },
+          "uncapped_top_k": {
+            "type": "boolean",
+            "description": "No top_k cutoff, exactly: each token is sampled as if the whole vocabulary were the candidates (rows whose min_p floor the 64 candidates cannot prove, and every row without min_p and top_p, read the whole logits row, which is slower). Send with top_k left out, 0 or -1; a positive top_k beside it is a 400. Ignored at temperature 0, with top_p but no min_p, and with response_format. Refused on a runtime that cannot read a whole row back. Default false.",
+            "default": false
+          },
+          "seed": {
+            "type": "integer",
+            "description": "Seed of the sampler's random numbers. Without one the server derives a fixed seed from the prompt, so the same request gives the same reply.",
+            "minimum": 0
+          },
+          "stop": {
+            "description": "Text that ends the reply. A string or a list of at most 16 strings, each at most 1024 bytes. Empty strings are dropped. The stop text is not returned.",
+            "oneOf": [
+              {
+                "type": "string",
+                "maxLength": 1024
+              },
+              {
+                "type": "array",
+                "maxItems": 16,
+                "items": {
+                  "type": "string",
+                  "maxLength": 1024
+                }
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "stream": {
+            "type": "boolean",
+            "description": "Send the reply as server-sent events. Default `false`."
+          },
+          "stream_options": {
+            "type": "object",
+            "description": "Streaming options. Only `include_usage` is accepted.",
+            "additionalProperties": false,
+            "properties": {
+              "include_usage": {
+                "type": "boolean",
+                "description": "End the stream with a chunk that has empty `choices` and the `usage` object. Default `false`."
+              }
+            }
+          },
+          "tools": {
+            "type": "array",
+            "description": "Tools the model may call: at most 64, at most 1 MiB serialized. The limits apply even with `tool_choice` `none`.",
+            "maxItems": 64,
+            "items": {
+              "$ref": "#/components/schemas/Tool"
+            }
+          },
+          "tool_choice": {
+            "description": "`auto` (the default): the model decides. `none` hides the tools from the model for this request. `required` makes the reply one or more tool calls, a function object exactly one call of that function: the reply is held token by token to the model's own call format, with every required parameter and typed values, and no text comes with the calls. A model that reasons still reasons first. `GET /v1/models` lists the forms a model takes as `tool_choice`. Refused with `400` and `param` `tool_choice`: any other form, a function that is not in `tools`, a forced call without tools, and a forced call on a model whose call format has no grammar (Inkling-2). A forced call together with JSON output is refused with `param` `response_format`.",
+            "oneOf": [
+              {
+                "enum": [
+                  "auto",
+                  "none",
+                  "required",
+                  null
+                ]
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type",
+                  "function"
+                ],
+                "properties": {
+                  "type": {
+                    "const": "function"
+                  },
+                  "function": {
+                    "type": "object",
+                    "required": [
+                      "name"
+                    ],
+                    "properties": {
+                      "name": {
+                        "type": "string",
+                        "description": "A function of `tools`."
+                      }
+                    },
+                    "additionalProperties": false
+                  }
+                },
+                "additionalProperties": false
+              }
+            ]
+          },
+          "parallel_tool_calls": {
+            "type": "boolean",
+            "description": "`true`, null or absent: every call the reply makes is returned. `false`: the reply ends at its first complete tool call."
+          },
+          "chat_template_kwargs": {
+            "type": "object",
+            "description": "Variables for the model's chat template, such as `enable_thinking` and `reasoning_effort`. Only the variables this model's template reads are accepted; `GET /v1/models` lists them under `reasoning`. `tools` is not accepted here."
+          },
+          "reasoning_effort": {
+            "type": "string",
+            "description": "Top-level effort level, on models that offer it (see `reasoning.request_fields` in `GET /v1/models`). Elsewhere it is refused by name; set the effort in `chat_template_kwargs` instead."
+          },
+          "max_reasoning_tokens": {
+            "type": "integer",
+            "description": "A thinking budget in tokens, on models that offer it (see `reasoning.budget` in `GET /v1/models`). Elsewhere it is refused by name.",
+            "minimum": 0
+          },
+          "response_format": {
+            "type": "object",
+            "description": "`{\"type\": \"text\"}` (the default), `{\"type\": \"json_object\"}` or `{\"type\": \"json_schema\", \"json_schema\": {\"name\", \"schema\", \"description\"?, \"strict\"?}}`. With JSON output the reply's content is a JSON value the schema accepts (every schema is enforced in full whatever `strict` says), enforced token by token: each token is the one the model picks among all the tokens the schema allows; speculative decoding and the prefix cache stay on and the reply is byte-identical to `\"draft\": false` and `\"prefix_cache\": false`. A reply that starts in a reasoning block is free until the reasoning closes. The server tells the model about a `json_schema`: it ends the conversation with a line that names the schema, which counts as prompt tokens. Refused with `400` and `param` `response_format`: any other type or field, a schema that is not an object or cannot be compiled, an `x-guidance` key, structured output together with `tools` unless `tool_choice` is `\"none\"`. `GET /v1/models` lists the served types as `response_format`.",
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "text",
+                  "json_object",
+                  "json_schema"
+                ]
+              },
+              "json_schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64
+                  },
+                  "schema": {
+                    "type": "object"
+                  },
+                  "description": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "strict": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "name",
+                  "schema"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "additionalProperties": false
+          },
+          "prefix_cache": {
+            "type": "boolean",
+            "description": "`false` skips the prefix cache for this request: nothing is looked up or stored. Default `true`."
+          },
+          "draft": {
+            "type": "boolean",
+            "description": "`false` turns speculative decoding off for this request. The reply is the same; only speed changes. Default `true`."
+          },
+          "skip_special_tokens": {
+            "type": "boolean",
+            "description": "Leave special tokens out of the text. Default `true`."
+          },
+          "return_token_ids": {
+            "type": "boolean",
+            "description": "Add the generated token ids to the reply: `choices[0].token_ids`, or `token_ids` beside the delta of a stream chunk. Default `false`."
+          },
+          "logprobs": {
+            "description": "Log-probabilities of generated tokens are not served. On this endpoint only `false` or 0: anything that asks for them is refused with `400`, `logprobs/prompt_logprobs are served by /v1/completions (a teacher-forced prompt readout), not by chat completions`.",
+            "enum": [
+              false,
+              0,
+              null
+            ]
+          },
+          "top_logprobs": {
+            "description": "Only 0 on this endpoint. Above 0 (or `true`) it is refused as `logprobs` is; `false` is refused with `top_logprobs must be an integer from 0 to 20`.",
+            "enum": [
+              0,
+              null
+            ]
+          },
+          "prompt_logprobs": {
+            "description": "Only 0 on this endpoint. Above 0 (or `true`) it is refused as `logprobs` is; `false` is refused with `prompt_logprobs must be an integer from 0 to 20`.",
+            "enum": [
+              0,
+              null
+            ]
+          },
+          "n": {
+            "description": "Choices per request. Only 1: `n > 1 is not supported by this server`.",
+            "enum": [
+              1,
+              null
+            ]
+          },
+          "presence_penalty": {
+            "description": "-2 to 2 (vLLM semantics): subtracted once from every token already generated (thinking included); a negative value raises them. Refused with `400` naming the field on a runtime that cannot apply penalties exactly yet; 0 is always accepted. See docs/REQUEST_CONTRACT.md, \"Sampling penalties\".",
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": -2,
+            "maximum": 2
+          },
+          "frequency_penalty": {
+            "description": "-2 to 2 (vLLM semantics): subtracted once per generated occurrence of a token; a negative value raises it. Refused with `400` naming the field on a runtime that cannot apply penalties exactly yet; 0 is always accepted.",
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": -2,
+            "maximum": 2
+          },
+          "repetition_penalty": {
+            "description": "Above 0, up to 2 (vLLM semantics): divides a positive logit, multiplies a negative one, for every token of the prompt or the reply; below 1 raises them. Refused with `400` naming the field on a runtime that cannot apply penalties exactly yet; 1 is always accepted.",
+            "type": [
+              "number",
+              "null"
+            ],
+            "exclusiveMinimum": 0,
+            "maximum": 2
+          },
+          "logit_bias": {
+            "description": "Token id strings to biases from -100 to 100, at most 1,024 tokens, added to the logits before the penalties; an empty object or all zeros is always accepted.",
+            "oneOf": [
+              {
+                "type": "object",
+                "maxProperties": 1024,
+                "propertyNames": {
+                  "pattern": "^[0-9]+$"
+                },
+                "additionalProperties": {
+                  "type": "number",
+                  "minimum": -100,
+                  "maximum": 100
+                }
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "user": {
+            "description": "Accepted and ignored.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "metadata": {
+            "type": "object",
+            "description": "Accepted and ignored."
+          },
+          "store": {
+            "type": "boolean",
+            "description": "Accepted and ignored."
+          },
+          "service_tier": {
+            "description": "Accepted and ignored.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "x-rexl3-refused-fields": [
+          "audio",
+          "best_of",
+          "echo",
+          "function_call",
+          "functions",
+          "grammar",
+          "guided_json",
+          "guided_regex",
+          "modalities",
+          "prediction",
+          "prompt",
+          "suffix",
+          "verbosity"
+        ]
+      },
+      "CompletionRequest": {
+        "type": "object",
+        "description": "A plain completion request. A field sent as `null` counts as absent. Any other field is refused with `400`, `unsupported request field: <name>`.",
+        "required": [
+          "prompt"
+        ],
+        "properties": {
+          "model": {
+            "type": "string",
+            "description": "The model id from `GET /v1/models` (or an alias the operator configured), 1 to 256 bytes. May be left out. Another name: `404` `model_not_found`.",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "prompt": {
+            "description": "The prompt, used as it is with no chat template: a string, or a non-empty list of token ids (integers from 0 to 4294967295). A list that holds exactly one such list is also accepted.",
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 4294967295
+                }
+              },
+              {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 1,
+                "items": {
+                  "type": "array",
+                  "minItems": 1,
+                  "items": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 4294967295
+                  }
+                }
+              }
+            ]
+          },
+          "max_completion_tokens": {
+            "type": "integer",
+            "description": "The same as `max_tokens`; wins when both are sent. Both are checked.",
+            "minimum": 1
+          },
+          "max_tokens": {
+            "type": "integer",
+            "description": "New tokens the reply may have. Default `--default-max-tokens` (16384), always cut to the room left in the window.",
+            "minimum": 1
+          },
+          "temperature": {
+            "type": "number",
+            "description": "Sampling temperature, at least 0. `0` is greedy. Default: the model's `generation_config.json`, else 1.0.",
+            "minimum": 0
+          },
+          "top_p": {
+            "type": "number",
+            "description": "Nucleus cutoff, 0 to 1. Default: the model's `generation_config.json`, else 0.95.",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "min_p": {
+            "type": "number",
+            "description": "Minimum probability relative to the most likely token, 0 to 1. Default 0.",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "top_k": {
+            "type": "integer",
+            "description": "Candidate count. 0 or a negative value means no cutoff, served as 56 candidates; a value above 56 is served as 56. Default: the model's `generation_config.json`, else 20."
+          },
+          "uncapped_top_k": {
+            "type": "boolean",
+            "description": "No top_k cutoff, exactly: each token is sampled as if the whole vocabulary were the candidates (rows whose min_p floor the 64 candidates cannot prove, and every row without min_p and top_p, read the whole logits row, which is slower). Send with top_k left out, 0 or -1; a positive top_k beside it is a 400. Ignored at temperature 0, with top_p but no min_p, and with response_format. Refused on a runtime that cannot read a whole row back. Default false.",
+            "default": false
+          },
+          "seed": {
+            "type": "integer",
+            "description": "Seed of the sampler's random numbers. Without one the server derives a fixed seed from the prompt, so the same request gives the same reply.",
+            "minimum": 0
+          },
+          "stop": {
+            "description": "Text that ends the reply. A string or a list of at most 16 strings, each at most 1024 bytes. Empty strings are dropped. The stop text is not returned.",
+            "oneOf": [
+              {
+                "type": "string",
+                "maxLength": 1024
+              },
+              {
+                "type": "array",
+                "maxItems": 16,
+                "items": {
+                  "type": "string",
+                  "maxLength": 1024
+                }
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "stream": {
+            "type": "boolean",
+            "description": "Send the reply as server-sent events. Default `false`."
+          },
+          "stream_options": {
+            "type": "object",
+            "description": "Streaming options. Only `include_usage` is accepted.",
+            "additionalProperties": false,
+            "properties": {
+              "include_usage": {
+                "type": "boolean",
+                "description": "End the stream with a chunk that has empty `choices` and the `usage` object. Default `false`."
+              }
+            }
+          },
+          "prefix_cache": {
+            "type": "boolean",
+            "description": "`false` skips the prefix cache for this request: nothing is looked up or stored. Default `true`."
+          },
+          "draft": {
+            "type": "boolean",
+            "description": "`false` turns speculative decoding off for this request. The reply is the same; only speed changes. Default `true`."
+          },
+          "skip_special_tokens": {
+            "type": "boolean",
+            "description": "Leave special tokens out of the text. Default `true`."
+          },
+          "return_token_ids": {
+            "description": "Only `false` here: `return_token_ids is supported only by chat completions`.",
+            "enum": [
+              false,
+              null
+            ]
+          },
+          "response_format": {
+            "type": "object",
+            "description": "Only `{\"type\": \"text\"}`. JSON output is served by chat completions: `json_object` and `json_schema` are refused here with `400`: `response_format json_object and json_schema are served by chat completions only`.",
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "text"
+                ]
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "additionalProperties": false
+          },
+          "prompt_logprobs": {
+            "description": "`k` from 0 to 20 (`true` means 1; `false` is refused). Above 0: one pass over the prompt that returns, for each prompt token, its log-probability and the `k` most likely tokens at that position. Nothing is generated and the prefix cache is not used. Model families that do not serve it answer `400`.",
+            "oneOf": [
+              {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 20
+              },
+              {
+                "const": true
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "top_logprobs": {
+            "description": "The same `k` as `prompt_logprobs`, read when `prompt_logprobs` is absent. `true` means 1; `false` is refused.",
+            "oneOf": [
+              {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 20
+              },
+              {
+                "const": true
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "logprobs": {
+            "description": "The same `k` as `prompt_logprobs`, read when both others are absent. `true` means 1, `false` means 0. Log-probabilities of generated tokens are not served.",
+            "oneOf": [
+              {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 20
+              },
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "n": {
+            "description": "Choices per request. Only 1: `n > 1 is not supported by this server`.",
+            "enum": [
+              1,
+              null
+            ]
+          },
+          "presence_penalty": {
+            "description": "-2 to 2 (vLLM semantics): subtracted once from every token already generated (thinking included); a negative value raises them. Refused with `400` naming the field on a runtime that cannot apply penalties exactly yet; 0 is always accepted. See docs/REQUEST_CONTRACT.md, \"Sampling penalties\".",
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": -2,
+            "maximum": 2
+          },
+          "frequency_penalty": {
+            "description": "-2 to 2 (vLLM semantics): subtracted once per generated occurrence of a token; a negative value raises it. Refused with `400` naming the field on a runtime that cannot apply penalties exactly yet; 0 is always accepted.",
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": -2,
+            "maximum": 2
+          },
+          "repetition_penalty": {
+            "description": "Above 0, up to 2 (vLLM semantics): divides a positive logit, multiplies a negative one, for every token of the prompt or the reply; below 1 raises them. Refused with `400` naming the field on a runtime that cannot apply penalties exactly yet; 1 is always accepted.",
+            "type": [
+              "number",
+              "null"
+            ],
+            "exclusiveMinimum": 0,
+            "maximum": 2
+          },
+          "logit_bias": {
+            "description": "Token id strings to biases from -100 to 100, at most 1,024 tokens, added to the logits before the penalties; an empty object or all zeros is always accepted.",
+            "oneOf": [
+              {
+                "type": "object",
+                "maxProperties": 1024,
+                "propertyNames": {
+                  "pattern": "^[0-9]+$"
+                },
+                "additionalProperties": {
+                  "type": "number",
+                  "minimum": -100,
+                  "maximum": 100
+                }
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "user": {
+            "description": "Accepted and ignored.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "metadata": {
+            "type": "object",
+            "description": "Accepted and ignored."
+          },
+          "store": {
+            "type": "boolean",
+            "description": "Accepted and ignored."
+          },
+          "service_tier": {
+            "description": "Accepted and ignored.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "x-rexl3-refused-fields": [
+          "audio",
+          "best_of",
+          "chat_template_kwargs",
+          "echo",
+          "function_call",
+          "functions",
+          "grammar",
+          "guided_json",
+          "guided_regex",
+          "max_reasoning_tokens",
+          "messages",
+          "modalities",
+          "parallel_tool_calls",
+          "prediction",
+          "reasoning_effort",
+          "suffix",
+          "tool_choice",
+          "tools",
+          "verbosity"
+        ]
+      },
+      "TokenizeRequest": {
+        "type": "object",
+        "description": "Text to encode. Other fields are ignored.",
+        "properties": {
+          "model": {
+            "type": "string",
+            "description": "The model id from `GET /v1/models` (or an alias the operator configured), 1 to 256 bytes. May be left out. Another name: `404` `model_not_found`.",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "text": {
+            "type": "string",
+            "description": "The text. Encoded as a prompt would be: special-token text becomes special tokens, and no beginning-of-text token is added."
+          },
+          "prompt": {
+            "type": "string",
+            "description": "Read in place of `text` when `text` is absent."
+          },
+          "add_bos": {
+            "type": "boolean",
+            "description": "Accepted for compatibility; has no effect."
+          }
+        },
+        "additionalProperties": true
+      },
+      "DecisionsRequest": {
+        "type": "object",
+        "description": "Closed-answer questions about one input. Any other field is refused with `400`, `unknown field \"<name>\"`.",
+        "required": [
+          "input",
+          "questions"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "model": {
+            "type": "string",
+            "description": "The model id from `GET /v1/models` (or an alias the operator configured), 1 to 256 bytes. May be left out. Another name: `404` `model_not_found`.",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "input": {
+            "description": "The text the questions are about. An object or a list is used as its JSON text. Must not be blank.",
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "object"
+              },
+              {
+                "type": "array"
+              }
+            ]
+          },
+          "questions": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 10000,
+            "items": {
+              "$ref": "#/components/schemas/DecisionQuestion"
+            },
+            "description": "1 to 10000 questions, each scored separately."
+          },
+          "temperature": {
+            "type": "number",
+            "description": "Temperature of the label probabilities, at least 0. Default 1.",
+            "minimum": 0
+          },
+          "chat_template_kwargs": {
+            "type": "object",
+            "description": "Only `enable_thinking`, and only `false`: a scored answer needs a closed reasoning block.",
+            "additionalProperties": false,
+            "properties": {
+              "enable_thinking": {
+                "const": false
+              }
+            }
+          },
+          "prompt_format_version": {
+            "description": "Only 1.",
+            "const": 1
+          },
+          "return_prompt_token_ids": {
+            "type": "boolean",
+            "description": "Add each question's prompt token ids and label token ids to its answer. Default `false`."
+          }
+        }
+      },
+      "DecisionQuestion": {
+        "description": "One closed-answer question. Its `type` selects the shape; other fields are refused.",
+        "oneOf": [
+          {
+            "type": "object",
+            "title": "choice",
+            "required": [
+              "id",
+              "type",
+              "question",
+              "options"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string",
+                "description": "The question's id: not blank, unique within the request. The answer is keyed by it."
+              },
+              "question": {
+                "type": "string",
+                "description": "The question, not blank. For `yes_no`, the statement to judge."
+              },
+              "type": {
+                "const": "choice"
+              },
+              "options": {
+                "type": "array",
+                "minItems": 2,
+                "maxItems": 26,
+                "items": {
+                  "$ref": "#/components/schemas/DecisionOption"
+                },
+                "description": "2 to 26 options, labelled A, B, ... in the prompt."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "title": "score",
+            "required": [
+              "id",
+              "type",
+              "question",
+              "levels"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string",
+                "description": "The question's id: not blank, unique within the request. The answer is keyed by it."
+              },
+              "question": {
+                "type": "string",
+                "description": "The question, not blank. For `yes_no`, the statement to judge."
+              },
+              "type": {
+                "const": "score"
+              },
+              "levels": {
+                "type": "array",
+                "minItems": 2,
+                "maxItems": 10,
+                "items": {
+                  "type": "string"
+                },
+                "description": "2 to 10 level descriptions, labelled 0, 1, ... in the prompt."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "title": "yes_no",
+            "required": [
+              "id",
+              "type",
+              "question"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string",
+                "description": "The question's id: not blank, unique within the request. The answer is keyed by it."
+              },
+              "question": {
+                "type": "string",
+                "description": "The question, not blank. For `yes_no`, the statement to judge."
+              },
+              "type": {
+                "const": "yes_no"
+              },
+              "yes": {
+                "type": "string",
+                "description": "Optional text describing a yes."
+              },
+              "no": {
+                "type": "string",
+                "description": "Optional text describing a no."
+              }
+            }
+          }
+        ]
+      },
+      "DecisionOption": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "The option's name: not blank, no line breaks, unique within the question (compared case-insensitively). The answer is keyed by it."
+          },
+          "description": {
+            "type": "string",
+            "description": "An optional description shown after the name."
+          }
+        }
+      },
+      "ChatMessage": {
+        "type": "object",
+        "description": "One turn of the conversation. Keys other than these are not refused; they reach the model's chat template as they are.",
+        "required": [
+          "role"
+        ],
+        "properties": {
+          "role": {
+            "type": "string",
+            "description": "Who wrote the turn.",
+            "enum": [
+              "system",
+              "user",
+              "assistant",
+              "tool"
+            ]
+          },
+          "content": {
+            "description": "The text of the turn, or a list of content parts. Required except on an `assistant` turn, where it may be absent or null (a turn that only calls tools).",
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/ContentPart"
+                }
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "name": {
+            "type": "string",
+            "description": "An optional name for the author of the turn."
+          },
+          "tool_call_id": {
+            "type": "string",
+            "description": "On a `tool` turn: the `id` of the tool call this result answers."
+          },
+          "reasoning_content": {
+            "type": "string",
+            "description": "On an `assistant` turn: the thinking of an earlier reply, passed back. What the template does with it is the model's own."
+          },
+          "reasoning": {
+            "type": "string",
+            "description": "The same as `reasoning_content`, under the other common name."
+          },
+          "tool_calls": {
+            "type": "array",
+            "description": "On an `assistant` turn only: the tool calls an earlier reply made. At most 64. Each needs `function.name` (a string) and `function.arguments` (a JSON object, or a string that holds one).",
+            "maxItems": 64,
+            "items": {
+              "$ref": "#/components/schemas/ToolCall"
+            }
+          }
+        },
+        "additionalProperties": true
+      },
+      "ContentPart": {
+        "type": "object",
+        "description": "One part of a turn's content. Image parts work only on a profile that accepts images; video and audio parts are refused with `400`.",
+        "required": [
+          "type"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "description": "`text`, or `image_url` (also accepted as `image` and `input_image`). `video`, `video_url`, `input_video` and `input_audio` are refused.",
+            "enum": [
+              "text",
+              "image_url",
+              "image",
+              "input_image",
+              "video",
+              "video_url",
+              "input_video",
+              "input_audio"
+            ]
+          },
+          "text": {
+            "type": "string",
+            "description": "The text of a `text` part."
+          },
+          "image_url": {
+            "type": "object",
+            "description": "The image of an `image_url` part.",
+            "properties": {
+              "url": {
+                "type": "string",
+                "description": "A base64 data URI, `data:image/<type>;base64,<data>`. PNG, JPEG and WebP. Remote `https://` URLs are refused unless the server was started with `--image-urls on`."
+              }
+            },
+            "required": [
+              "url"
+            ]
+          }
+        },
+        "additionalProperties": true
+      },
+      "Tool": {
+        "type": "object",
+        "description": "A function the model may call. The server never runs it.",
+        "required": [
+          "type",
+          "function"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "type": {
+            "type": "string",
+            "description": "Must be `function`.",
+            "enum": [
+              "function"
+            ]
+          },
+          "function": {
+            "type": "object",
+            "required": [
+              "name"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string",
+                "description": "1 to 64 bytes, unique within the request.",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "description": {
+                "type": "string",
+                "description": "What the tool does, for the model."
+              },
+              "parameters": {
+                "type": "object",
+                "description": "A JSON Schema of the arguments. It tells the model the arguments. It binds the calls of a function marked `strict`, and those of a forced `tool_choice`."
+              },
+              "response": {
+                "type": "object",
+                "description": "An optional schema of the return value, passed to the chat template as documentation."
+              },
+              "strict": {
+                "description": "`true`: the arguments of every call to this function fit its `parameters`. The model decides whether to call; once it opens a call, the call is held token by token. `parameters` that cannot be held, and a model whose call format has no grammar (Inkling-2), are refused with `400` and `param` `tools`.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "ToolCall": {
+        "type": "object",
+        "description": "One tool call the model made.",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The call's id, `call_<hex>`. Send it back as `tool_call_id` with the result."
+          },
+          "type": {
+            "type": "string",
+            "description": "Always `function`.",
+            "enum": [
+              "function"
+            ]
+          },
+          "function": {
+            "type": "object",
+            "required": [
+              "name",
+              "arguments"
+            ],
+            "properties": {
+              "name": {
+                "type": "string",
+                "description": "The tool's name."
+              },
+              "arguments": {
+                "description": "The arguments: a JSON object as a string in replies. In a request, an object or a string that holds one.",
+                "oneOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "object"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "required": [
+          "function"
+        ]
+      },
+      "ChatCompletion": {
+        "type": "object",
+        "required": [
+          "id",
+          "object",
+          "created",
+          "model",
+          "choices",
+          "usage"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The reply's id."
+          },
+          "created": {
+            "type": "integer",
+            "description": "Unix time in seconds."
+          },
+          "model": {
+            "type": "string",
+            "description": "The model name the request used."
+          },
+          "system_fingerprint": {
+            "type": "string",
+            "description": "The server build."
+          },
+          "object": {
+            "const": "chat.completion"
+          },
+          "choices": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 1,
+            "items": {
+              "type": "object",
+              "properties": {
+                "index": {
+                  "const": 0
+                },
+                "message": {
+                  "type": "object",
+                  "properties": {
+                    "role": {
+                      "const": "assistant"
+                    },
+                    "content": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "The answer. `null` when the reply is only tool calls."
+                    },
+                    "reasoning_content": {
+                      "type": "string",
+                      "description": "The thinking, present when the model thought."
+                    },
+                    "reasoning": {
+                      "type": "string",
+                      "description": "The same text as `reasoning_content`."
+                    },
+                    "tool_calls": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/ToolCall"
+                      },
+                      "description": "The tool calls, when there are any."
+                    }
+                  }
+                },
+                "finish_reason": {
+                  "type": "string",
+                  "description": "`stop`: the model finished or hit a `stop` string. `length`: cut off by the token limit or the window. `tool_calls`: the reply ended after calling tools.",
+                  "enum": [
+                    "stop",
+                    "length",
+                    "tool_calls"
+                  ]
+                },
+                "token_ids": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer"
+                  },
+                  "description": "The generated token ids, with `return_token_ids`."
+                }
+              }
+            }
+          },
+          "usage": {
+            "$ref": "#/components/schemas/Usage"
+          },
+          "prompt_tokens_count": {
+            "type": "integer",
+            "description": "Tokens in the prompt (the same as `usage.prompt_tokens`)."
+          }
+        }
+      },
+      "ChatCompletionChunk": {
+        "type": "object",
+        "description": "One `data:` event of a chat stream. The first chunk has `delta` `{\"role\": \"assistant\", \"content\": \"\"}`; the last chunk before `[DONE]` has an empty `delta` and the `finish_reason`; with `include_usage` a chunk with empty `choices` and `usage` follows it.",
+        "required": [
+          "id",
+          "object",
+          "created",
+          "model",
+          "choices"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The reply's id."
+          },
+          "created": {
+            "type": "integer",
+            "description": "Unix time in seconds."
+          },
+          "model": {
+            "type": "string",
+            "description": "The model name the request used."
+          },
+          "system_fingerprint": {
+            "type": "string",
+            "description": "The server build."
+          },
+          "object": {
+            "const": "chat.completion.chunk"
+          },
+          "choices": {
+            "type": "array",
+            "maxItems": 1,
+            "items": {
+              "type": "object",
+              "properties": {
+                "index": {
+                  "const": 0
+                },
+                "delta": {
+                  "type": "object",
+                  "properties": {
+                    "role": {
+                      "const": "assistant"
+                    },
+                    "content": {
+                      "type": "string",
+                      "description": "A piece of the answer."
+                    },
+                    "reasoning_content": {
+                      "type": "string",
+                      "description": "A piece of the thinking."
+                    },
+                    "reasoning": {
+                      "type": "string",
+                      "description": "The same text as `reasoning_content`."
+                    },
+                    "tool_calls": {
+                      "type": "array",
+                      "description": "One complete tool call, with its `index` in the reply.",
+                      "items": {
+                        "allOf": [
+                          {
+                            "$ref": "#/components/schemas/ToolCall"
+                          },
+                          {
+                            "type": "object",
+                            "properties": {
+                              "index": {
+                                "type": "integer",
+                                "description": "The call's position among the reply's calls."
+                              }
+                            }
+                          }
+                        ]
+                      }
+                    }
+                  }
+                },
+                "finish_reason": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "enum": [
+                    "stop",
+                    "length",
+                    "tool_calls",
+                    null
+                  ]
+                },
+                "token_ids": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer"
+                  },
+                  "description": "Token ids behind this chunk, with `return_token_ids`."
+                }
+              }
+            }
+          },
+          "usage": {
+            "$ref": "#/components/schemas/Usage"
+          }
+        }
+      },
+      "Completion": {
+        "type": "object",
+        "required": [
+          "id",
+          "object",
+          "created",
+          "model",
+          "choices",
+          "usage"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The reply's id."
+          },
+          "created": {
+            "type": "integer",
+            "description": "Unix time in seconds."
+          },
+          "model": {
+            "type": "string",
+            "description": "The model name the request used."
+          },
+          "system_fingerprint": {
+            "type": "string",
+            "description": "The server build."
+          },
+          "object": {
+            "const": "text_completion"
+          },
+          "choices": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 1,
+            "items": {
+              "type": "object",
+              "properties": {
+                "index": {
+                  "const": 0
+                },
+                "text": {
+                  "type": "string",
+                  "description": "The generated text. Empty for a prompt log-probability readout."
+                },
+                "finish_reason": {
+                  "type": "string",
+                  "enum": [
+                    "stop",
+                    "length"
+                  ]
+                },
+                "logprobs": {
+                  "$ref": "#/components/schemas/PromptLogprobsTable"
+                }
+              }
+            }
+          },
+          "usage": {
+            "$ref": "#/components/schemas/Usage"
+          },
+          "prompt_logprobs": {
+            "type": "array",
+            "description": "With `prompt_logprobs` above 0: one entry per prompt position. Position 0 has no earlier token, so its values are null.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "position": {
+                  "type": "integer",
+                  "description": "The position in the prompt."
+                },
+                "token_id": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "description": "The prompt token at this position."
+                },
+                "logprob": {
+                  "type": [
+                    "number",
+                    "null"
+                  ],
+                  "description": "Its log-probability given the tokens before it, over the full vocabulary."
+                },
+                "top_ids": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer"
+                  },
+                  "description": "The `k` most likely token ids at this position."
+                },
+                "top_logprobs": {
+                  "type": "array",
+                  "items": {
+                    "type": "number"
+                  },
+                  "description": "Their log-probabilities, in the same order."
+                }
+              }
+            }
+          }
+        }
+      },
+      "CompletionChunk": {
+        "type": "object",
+        "description": "One `data:` event of a completion stream. The last chunk before `[DONE]` has empty `text` and the `finish_reason`; with `include_usage` a chunk with empty `choices` and `usage` follows it.",
+        "required": [
+          "id",
+          "object",
+          "created",
+          "model",
+          "choices"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The reply's id."
+          },
+          "created": {
+            "type": "integer",
+            "description": "Unix time in seconds."
+          },
+          "model": {
+            "type": "string",
+            "description": "The model name the request used."
+          },
+          "system_fingerprint": {
+            "type": "string",
+            "description": "The server build."
+          },
+          "object": {
+            "const": "text_completion"
+          },
+          "choices": {
+            "type": "array",
+            "maxItems": 1,
+            "items": {
+              "type": "object",
+              "properties": {
+                "index": {
+                  "const": 0
+                },
+                "text": {
+                  "type": "string",
+                  "description": "A piece of the text."
+                },
+                "finish_reason": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "enum": [
+                    "stop",
+                    "length",
+                    null
+                  ]
+                }
+              }
+            }
+          },
+          "usage": {
+            "$ref": "#/components/schemas/Usage"
+          }
+        }
+      },
+      "PromptLogprobsTable": {
+        "type": "object",
+        "description": "With `prompt_logprobs` above 0: the same readout in the column form OpenAI clients read. Entry 0 of each list is null.",
+        "properties": {
+          "tokens": {
+            "type": "array",
+            "items": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "token_ids": {
+            "type": "array",
+            "items": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "token_logprobs": {
+            "type": "array",
+            "items": {
+              "type": [
+                "number",
+                "null"
+              ]
+            }
+          },
+          "top_logprobs": {
+            "type": "array",
+            "items": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "additionalProperties": {
+                "type": "number"
+              }
+            },
+            "description": "Per position: token id (as a string) to log-probability."
+          },
+          "text_offset": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            },
+            "description": "Byte offset of each token's text."
+          }
+        }
+      },
+      "Usage": {
+        "type": "object",
+        "description": "Token counts of the request.",
+        "required": [
+          "prompt_tokens",
+          "completion_tokens",
+          "total_tokens"
+        ],
+        "properties": {
+          "prompt_tokens": {
+            "type": "integer",
+            "description": "Tokens in the prompt."
+          },
+          "completion_tokens": {
+            "type": "integer",
+            "description": "Tokens generated, thinking included."
+          },
+          "total_tokens": {
+            "type": "integer",
+            "description": "The sum of the two."
+          },
+          "prompt_tokens_details": {
+            "type": "object",
+            "properties": {
+              "cached_tokens": {
+                "type": "integer",
+                "description": "Prompt tokens served from the prefix cache (not prefilled for this request)."
+              }
+            }
+          },
+          "completion_tokens_details": {
+            "type": "object",
+            "properties": {
+              "reasoning_tokens": {
+                "type": "integer",
+                "description": "Completion tokens spent thinking."
+              }
+            }
+          },
+          "spec": {
+            "type": "object",
+            "description": "Speculative decoding counters. Zero when no drafting ran.",
+            "properties": {
+              "drafted": {
+                "type": "integer",
+                "description": "Tokens drafted."
+              },
+              "accepted": {
+                "type": "integer",
+                "description": "Drafted tokens accepted."
+              },
+              "rounds": {
+                "type": "integer",
+                "description": "Verify rounds."
+              }
+            }
+          }
+        }
+      },
+      "ModelList": {
+        "type": "object",
+        "required": [
+          "object",
+          "data"
+        ],
+        "properties": {
+          "object": {
+            "const": "list"
+          },
+          "data": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 1,
+            "items": {
+              "$ref": "#/components/schemas/Model"
+            }
+          }
+        }
+      },
+      "Model": {
+        "type": "object",
+        "required": [
+          "id",
+          "object",
+          "created",
+          "owned_by",
+          "max_model_len"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The model id to send as `model`."
+          },
+          "object": {
+            "const": "model"
+          },
+          "created": {
+            "type": "integer",
+            "description": "Unix time of this answer, in seconds."
+          },
+          "owned_by": {
+            "const": "rexl3"
+          },
+          "max_model_len": {
+            "type": "integer",
+            "description": "The window a request must fit in: prompt, thinking and answer together. The smaller of the configured window and what the memory plan holds for one request."
+          },
+          "configured_max_model_len": {
+            "type": "integer",
+            "description": "The window the server was started with."
+          },
+          "kv_pool_tokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "The KV cache the server planned, in tokens."
+          },
+          "prefix_cache_reach_tokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "The longest prompt prefix the prefix cache can serve; null when the family does not report it."
+          },
+          "pack_validated": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "How the model pack was checked at start-up."
+          },
+          "pack_warning": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The start-up warning of a pack served without validation; null otherwise."
+          },
+          "draft_validated": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "How the draft pack was checked; null without one."
+          },
+          "reasoning": {
+            "$ref": "#/components/schemas/ReasoningCapabilities"
+          },
+          "response_format": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The `response_format` types chat completions serve: text, json_object and json_schema; text alone when the model's runtime cannot read full logits rows back."
+          },
+          "strict_tools": {
+            "type": "boolean",
+            "description": "Whether a function may be marked `strict`: true when this model's tool-call format has a grammar and its runtime reads full logits rows back."
+          },
+          "tool_choice": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The `tool_choice` forms this model takes: auto and none always; required and function (a named function) when its tool-call format has a grammar and the model's runtime reads full logits rows back."
+          },
+          "sampling": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The sampling request fields this server applies: temperature, top_p, top_k, min_p and seed always; presence_penalty, frequency_penalty, repetition_penalty and logit_bias when the model's runtime can apply them exactly (it reads full logits rows back)."
+          },
+          "sampling_defaults": {
+            "type": "object",
+            "description": "What a request that sends no sampling field gets, per reply kind: `thinking` (a chat reply that starts in a reasoning block), `non_thinking` (any other chat reply) and `completions` (`/v1/completions`, which takes no mode defaults). Each value comes from the profile's per-mode defaults (the model card, `--sampling-defaults`), else the pack's `generation_config.json`, else the built-in value. `source` names the card (`repo`, `revision`, `quote`), or is null when the profile has no per-mode defaults.",
+            "properties": {
+              "thinking": {
+                "type": "object",
+                "properties": {
+                  "temperature": {
+                    "type": "number"
+                  },
+                  "top_p": {
+                    "type": "number"
+                  },
+                  "min_p": {
+                    "type": "number"
+                  },
+                  "presence_penalty": {
+                    "type": "number"
+                  },
+                  "frequency_penalty": {
+                    "type": "number"
+                  },
+                  "repetition_penalty": {
+                    "type": "number"
+                  },
+                  "top_k": {
+                    "type": "integer",
+                    "description": "As served: at most 56."
+                  }
+                }
+              },
+              "non_thinking": {
+                "type": "object",
+                "properties": {
+                  "temperature": {
+                    "type": "number"
+                  },
+                  "top_p": {
+                    "type": "number"
+                  },
+                  "min_p": {
+                    "type": "number"
+                  },
+                  "presence_penalty": {
+                    "type": "number"
+                  },
+                  "frequency_penalty": {
+                    "type": "number"
+                  },
+                  "repetition_penalty": {
+                    "type": "number"
+                  },
+                  "top_k": {
+                    "type": "integer",
+                    "description": "As served: at most 56."
+                  }
+                }
+              },
+              "completions": {
+                "type": "object",
+                "properties": {
+                  "temperature": {
+                    "type": "number"
+                  },
+                  "top_p": {
+                    "type": "number"
+                  },
+                  "min_p": {
+                    "type": "number"
+                  },
+                  "presence_penalty": {
+                    "type": "number"
+                  },
+                  "frequency_penalty": {
+                    "type": "number"
+                  },
+                  "repetition_penalty": {
+                    "type": "number"
+                  },
+                  "top_k": {
+                    "type": "integer",
+                    "description": "As served: at most 56."
+                  }
+                }
+              },
+              "source": {
+                "type": [
+                  "object",
+                  "null"
+                ],
+                "properties": {
+                  "repo": {
+                    "type": "string"
+                  },
+                  "revision": {
+                    "type": "string"
+                  },
+                  "quote": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "ReasoningCapabilities": {
+        "type": "object",
+        "description": "The model's thinking controls, as checked against its chat template at start-up.",
+        "properties": {
+          "reasons": {
+            "type": "boolean",
+            "description": "Whether the model thinks at all."
+          },
+          "source": {
+            "type": "string",
+            "description": "Where the description came from.",
+            "enum": [
+              "declared",
+              "inferred",
+              "legacy"
+            ]
+          },
+          "verdict": {
+            "type": "string",
+            "description": "The result of the start-up check."
+          },
+          "markers": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "The text that opens and closes a thinking block, and their token ids."
+          },
+          "controls": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "The `chat_template_kwargs` controls with their types. The switch has `role` `switch` and `closes_block`."
+          },
+          "accepted_inert": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Template variables accepted that change nothing."
+          },
+          "levels": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "The effort levels, in order."
+          },
+          "default": {
+            "type": "object",
+            "description": "What a request that names no thinking setting gets: `template_thinks`, `server` (`off`, `template` or `effort`), `thinks`, and `effort` when a default level is set."
+          },
+          "budget": {
+            "type": "object",
+            "description": "`supported`: whether `max_reasoning_tokens` works; `refusal`: why not."
+          },
+          "request_fields": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Every field a request may use for thinking."
+          },
+          "aliases": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "The alias tables that map request fields to controls."
+          }
+        }
+      },
+      "Health": {
+        "type": "object",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "description": "`ok` when ready. Otherwise `loading`, `wedged`, `group_lost`, or the engine state (`draining`, `degraded`, `failed`)."
+          },
+          "tensor_parallel": {
+            "type": "object",
+            "description": "On the leader of a two-node server only: the state of the group.",
+            "properties": {
+              "ranks": {
+                "type": "integer",
+                "description": "Ranks in the group."
+              },
+              "state": {
+                "type": "string",
+                "description": "`up` or `lost`.",
+                "enum": [
+                  "up",
+                  "lost"
+                ]
+              },
+              "lost": {
+                "description": "Why the group was lost; null while it is up."
+              },
+              "lost_rank": {
+                "description": "The rank that was lost; null while the group is up."
+              },
+              "commands_sent": {
+                "type": "integer",
+                "description": "Commands the leader has sent."
+              },
+              "settled": {
+                "description": "Whether every follower has caught up."
+              },
+              "per_rank": {
+                "type": "array",
+                "items": {
+                  "type": "object"
+                },
+                "description": "Per follower: `rank`, `state`, `connected`, `acked_seq`, `applied_seq`, `lag_commands`, `last_frame_age_ms`, `ping_rtt_us`, `acks`, `diverged`, `queued_frames`, `left`."
+              }
+            }
+          }
+        }
+      },
+      "RenderResponse": {
+        "type": "object",
+        "required": [
+          "token_ids",
+          "count"
+        ],
+        "properties": {
+          "token_ids": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            },
+            "description": "The prompt's token ids."
+          },
+          "count": {
+            "type": "integer",
+            "description": "How many."
+          }
+        }
+      },
+      "TokenizeResponse": {
+        "type": "object",
+        "required": [
+          "tokens",
+          "count",
+          "model"
+        ],
+        "properties": {
+          "tokens": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            },
+            "description": "The token ids."
+          },
+          "count": {
+            "type": "integer",
+            "description": "How many."
+          },
+          "model": {
+            "type": "string",
+            "description": "The served model id."
+          }
+        }
+      },
+      "DecisionsResponse": {
+        "type": "object",
+        "required": [
+          "object",
+          "model",
+          "prompt_format_version",
+          "answers",
+          "usage"
+        ],
+        "properties": {
+          "object": {
+            "const": "decisions"
+          },
+          "model": {
+            "type": "string",
+            "description": "The served model id."
+          },
+          "prompt_format_version": {
+            "const": 1
+          },
+          "answers": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/DecisionAnswer"
+            },
+            "description": "One answer per question, keyed by question id."
+          },
+          "usage": {
+            "$ref": "#/components/schemas/Usage"
+          }
+        }
+      },
+      "DecisionAnswer": {
+        "type": "object",
+        "required": [
+          "type",
+          "probabilities",
+          "label_mass"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "description": "The question's type.",
+            "enum": [
+              "choice",
+              "score",
+              "yes_no"
+            ]
+          },
+          "probabilities": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "number"
+            },
+            "description": "Label probabilities, softmax over the labels' logits only, keyed by option name, level index (`0`, `1`, ...) or `yes`/`no`."
+          },
+          "label_mass": {
+            "type": "number",
+            "description": "The probability the full vocabulary gives the labels together, at most 1."
+          },
+          "choice": {
+            "type": "string",
+            "description": "For `choice`: the most likely option's name (the first wins a tie)."
+          },
+          "score": {
+            "type": "number",
+            "description": "For `score`: the expected level index."
+          },
+          "prompt_token_ids": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            },
+            "description": "With `return_prompt_token_ids`."
+          },
+          "label_token_ids": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "description": "With `return_prompt_token_ids`: each label's token id."
+          }
+        }
+      },
+      "Error": {
+        "type": "object",
+        "description": "Every error, and the last event of a stream that failed part way.",
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "type": "object",
+            "required": [
+              "message",
+              "type",
+              "code"
+            ],
+            "properties": {
+              "message": {
+                "type": "string",
+                "description": "What was wrong, in words."
+              },
+              "type": {
+                "type": "string",
+                "description": "The class of error.",
+                "enum": [
+                  "invalid_request_error",
+                  "payload_too_large",
+                  "request_timeout",
+                  "server_overloaded",
+                  "server_error",
+                  "service_unavailable",
+                  "server_shutting_down"
+                ]
+              },
+              "code": {
+                "description": "A machine-readable code where one is defined; otherwise the HTTP status as a number.",
+                "oneOf": [
+                  {
+                    "type": "string",
+                    "enum": [
+                      "context_length_exceeded",
+                      "invalid_api_key",
+                      "model_not_found",
+                      "request_timeout",
+                      "request_deadline_too_short"
+                    ]
+                  },
+                  {
+                    "type": "integer"
+                  }
+                ]
+              },
+              "param": {
+                "type": "string",
+                "description": "The request field the error is about, when the server names one."
+              }
+            }
+          }
+        }
+      }
+    },
+    "responses": {
+      "BadRequest": {
+        "description": "A refused or malformed field (the message names it; `param` names it when the server sets one), body that is not JSON or whose `Content-Length` does not match, a prompt that does not fit the window (`code` `context_length_exceeded`), or a prompt whose prefill cannot finish before its deadline (`code` `request_deadline_too_short`).",
+        "headers": {
+          "X-Request-Id": {
+            "$ref": "#/components/headers/X-Request-Id"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "Unauthorized": {
+        "description": "An API key is configured and the request has no key, a wrong one, another scheme, or two `Authorization` headers (`code` `invalid_api_key`). Answered before the body is read, and without an `X-Request-Id` header.",
+        "headers": {
+          "WWW-Authenticate": {
+            "$ref": "#/components/headers/WWW-Authenticate"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "Forbidden": {
+        "description": "The request was addressed to a host name this server does not answer to. Answered before the body is read, and without an `X-Request-Id` header.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "NotFound": {
+        "description": "Unknown model (`code` `model_not_found`).",
+        "headers": {
+          "X-Request-Id": {
+            "$ref": "#/components/headers/X-Request-Id"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "MethodNotAllowed": {
+        "description": "The path exists but not with this method.",
+        "headers": {
+          "X-Request-Id": {
+            "$ref": "#/components/headers/X-Request-Id"
+          },
+          "Allow": {
+            "$ref": "#/components/headers/Allow"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "BodyTimeout": {
+        "description": "The request body stalled or arrived too slowly (`type` `request_timeout`).",
+        "headers": {
+          "X-Request-Id": {
+            "$ref": "#/components/headers/X-Request-Id"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "TooLarge": {
+        "description": "A size limit: request body (`--max-body-mib`, 64 MiB by default), JSON values or depth, messages, tools, images, or the rendered prompt.",
+        "headers": {
+          "X-Request-Id": {
+            "$ref": "#/components/headers/X-Request-Id"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "UnsupportedMediaType": {
+        "description": "A `POST` without `Content-Type: application/json` (or another `application/*+json` type).",
+        "headers": {
+          "X-Request-Id": {
+            "$ref": "#/components/headers/X-Request-Id"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "Overloaded": {
+        "description": "The request queue is full, or the server's request memory budget is busy (`type` `server_overloaded`).",
+        "headers": {
+          "X-Request-Id": {
+            "$ref": "#/components/headers/X-Request-Id"
+          },
+          "Retry-After": {
+            "$ref": "#/components/headers/Retry-After"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "ServerError": {
+        "description": "The engine failed this request (`type` `server_error`).",
+        "headers": {
+          "X-Request-Id": {
+            "$ref": "#/components/headers/X-Request-Id"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "Unavailable": {
+        "description": "The engine is loading (`service_unavailable`, `Retry-After: 5`), has stopped (`service_unavailable`), is shutting down (`server_shutting_down`), or the request waited too long for a slot or its stream could not keep up (`server_overloaded`; `Retry-After: 5` after a queue wait). On the scoring paths (`/v1/decisions`, prompt log-probabilities) also `server_error` when the score engine stopped.",
+        "headers": {
+          "X-Request-Id": {
+            "$ref": "#/components/headers/X-Request-Id"
+          },
+          "Retry-After": {
+            "$ref": "#/components/headers/Retry-After"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "Timeout": {
+        "description": "The request passed its end-to-end deadline (`--request-timeout`; `type` and `code` `request_timeout`).",
+        "headers": {
+          "X-Request-Id": {
+            "$ref": "#/components/headers/X-Request-Id"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      }
+    },
+    "headers": {
+      "X-Request-Id": {
+        "description": "On every response except a `401` or `403` of the API key or host check. The request's id: the client's own `X-Request-Id` (1 to 64 letters, digits, `.`, `_` or `-`), or one the server made. The server's log line carries the same id.",
+        "schema": {
+          "type": "string"
+        }
+      },
+      "Retry-After": {
+        "description": "Seconds to wait before retrying.",
+        "schema": {
+          "type": "integer"
+        }
+      },
+      "WWW-Authenticate": {
+        "description": "Always `Bearer`.",
+        "schema": {
+          "type": "string",
+          "const": "Bearer"
+        }
+      },
+      "Allow": {
+        "description": "The methods the path has.",
+        "schema": {
+          "type": "string"
+        }
+      },
+      "X-Rexl3-Note": {
+        "description": "Present when the server did something the request did not ask for, for example `enable_thinking: false` sent to a model that cannot turn thinking off.",
+        "schema": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}

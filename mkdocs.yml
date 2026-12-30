@@ -1,0 +1,74 @@
+# The REXL3 documentation site (MkDocs Material). Built from docs/, but only from the public site pages:
+# docs/index.md and the user/, technical/ and reference/ folders. Everything else under docs/ is a dated maintainer
+# record and is excluded. Build: tools/docs_site/build.sh (pinned requirements, strict mode).
+site_name: REXL3
+site_description: Exact, OpenAI-compatible serving of EXL3 models on NVIDIA GB10.
+site_url: https://rexl3.github.io/REXL3/
+repo_url: https://github.com/REXL3/REXL3
+repo_name: REXL3/REXL3
+edit_uri: ""
+copyright: REXL3 is AGPL-3.0-only. Model weights keep their own licences.
+
+docs_dir: docs
+exclude_docs: |
+  /*
+  !/index.md
+  !/user/
+  !/technical/
+  !/reference/
+
+theme:
+  name: material
+  features:
+    - content.code.copy
+    - navigation.sections
+    - navigation.top
+    - navigation.footer
+    - search.highlight
+    - search.suggest
+    - toc.follow
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+
+plugins:
+  - search
+
+hooks:
+  - tools/docs_site/hooks.py
+
+extra:
+  version:
+    provider: mike
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: false
+  - pymdownx.inlinehilite
+  - pymdownx.superfences
+
+validation:
+  nav:
+    omitted_files: info
+    not_found: warn
+    absolute_links: warn
+  links:
+    not_found: warn
+    anchors: warn
+    absolute_links: warn
+    unrecognized_links: warn

@@ -172,6 +172,18 @@ pub struct Compile<'a> {
     pub object: &'a Path,
 }
 
+/// The nvcc architecture arguments for `arch`: a plain `sm_<N>` keeps the exact `-arch=sm_<N>` it always used; the
+/// architecture-specific modifier form `sm_<N>a` (e.g. `sm_121a`, `sm_120a`) must be passed as
+/// `-gencode arch=compute_<N>a,code=sm_<N>a`. nvcc 13 drops the `a` from `-arch=sm_<N>a` (rejecting the architecture's
+/// `a`-only `mma.sync.aligned.kind::mxf4nvf4`), whereas the `-gencode` form keeps `compute_<N>a` / `sm_<N>a` and
+/// compiles and runs those instructions.
+fn arch_args(arch: &str) -> Vec<String> {
+    match arch.strip_prefix("sm_").filter(|rest| rest.ends_with('a')) {
+        Some(rest) => vec!["-gencode".to_string(), format!("arch=compute_{rest},code=sm_{rest}")],
+        None => vec![format!("-arch={arch}")],
+    }
+}
+
 impl Compile<'_> {
     /// Runs nvcc. Returns whether it succeeded.
     ///
@@ -186,7 +198,7 @@ impl Compile<'_> {
         if let Ok(joined) = env::join_paths(paths) {
             cmd.env("PATH", joined);
         }
-        cmd.args(self.flags).arg(format!("-arch={}", self.arch)).args(self.extra);
+        cmd.args(self.flags).args(arch_args(self.arch)).args(self.extra);
         // nvcc names kept intermediate files after the source; its default temporary names carry its process id, and the
         // host compiler copies that name into the object.
         let keep = self.object.with_extension("nvcc-keep");
@@ -201,5 +213,22 @@ impl Compile<'_> {
         let ok = cmd.status().expect("run nvcc").success();
         let _ = fs::remove_dir_all(&keep);
         ok
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::arch_args;
+
+    #[test]
+    fn plain_sm_arch_keeps_the_exact_minus_arch_flag() {
+        assert_eq!(arch_args("sm_121"), vec!["-arch=sm_121".to_string()]);
+        assert_eq!(arch_args("sm_89"), vec!["-arch=sm_89".to_string()]);
+    }
+
+    #[test]
+    fn an_a_suffix_arch_is_passed_as_gencode_with_compute_and_code() {
+        assert_eq!(arch_args("sm_121a"), vec!["-gencode".to_string(), "arch=compute_121a,code=sm_121a".to_string()]);
+        assert_eq!(arch_args("sm_120a"), vec!["-gencode".to_string(), "arch=compute_120a,code=sm_120a".to_string()]);
     }
 }

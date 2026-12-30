@@ -237,6 +237,25 @@ mod ffi {
             row_pos: *const i32,
             stream: *mut c_void,
         ) -> i32;
+        /// Fused `rot_out_wide` + residual add + `rmsnorm` over a 4096-column row: `hidden` is updated in place and
+        /// `norm_out` is written, bit-identical to the three unfused launches. `c` is bf16 or fp32 (`c_dtype`), `bias`
+        /// and `rs` may be null.
+        #[allow(clippy::too_many_arguments)]
+        pub fn gb_exl3_rot_out_wide_add_rmsnorm(
+            c: *const c_void,
+            c_dtype: i32,
+            svh: *const c_void,
+            bias: *const c_void,
+            hidden: *mut c_void,
+            norm_w: *const c_void,
+            norm_out: *mut c_void,
+            rs: *const c_void,
+            wscale: f32,
+            m: i32,
+            n: i32,
+            eps: f32,
+            stream: *mut c_void,
+        ) -> i32;
         #[allow(clippy::too_many_arguments)]
         pub fn gb_exl3_prefill_pinned_fp8_qrope(
             x: *const c_void,
@@ -316,6 +335,49 @@ mod ffi {
             codebook: i32,
             scratch: *mut c_void,
             scratch_bytes: usize,
+            stream: *mut c_void,
+        ) -> i32;
+        /// Fused E4M3/NVFP4 prefill + `rot_out_wide_add_rmsnorm` (`n == 4096`): `hidden[r] = bf16(bf16(hidden[r]) +
+        /// bf16(rot_out(W@rot_in(x))[r]))`, `norm_out[r] = bf16((hidden[r] * inv) * norm_w)`.
+        #[allow(clippy::too_many_arguments)]
+        pub fn gb_exl3_prefill_pinned_fp8_add_rmsnorm(
+            x: *const c_void,
+            x_dtype: i32,
+            trellis: *const c_void,
+            suh: *const c_void,
+            svh: *const c_void,
+            bias: *const c_void,
+            hidden: *mut c_void,
+            norm_w: *const c_void,
+            norm_out: *mut c_void,
+            eps: f32,
+            m: i32,
+            k: i32,
+            n: i32,
+            k2: i32,
+            codebook: i32,
+            scratch: *mut c_void,
+            scratch_bytes: usize,
+            stream: *mut c_void,
+        ) -> i32;
+        /// Raw prefill GEMM for the fused KDA rot_out epilogue: `y_raw` `[m_pad, n]` BF16 (`m_pad` = `m` rounded
+        /// up to 16) is the unrotated `W @ rot_in(x)` result (no svh/bias epilogue), rows `0..m-1` valid. `m` is
+        /// any `m >= 256`; `bits` is the whole bit width (`k2 / 2`); NVFP4 operands; returns
+        /// `cudaErrorNotSupported` outside its shape guards so the caller falls back.
+        #[allow(clippy::too_many_arguments)]
+        pub fn gb_exl3_linear_fp8_raw_out(
+            x: *const c_void,
+            x_dtype: i32,
+            trellis: *const c_void,
+            suh: *const c_void,
+            y_raw: *mut c_void,
+            m: i32,
+            k: i32,
+            n: i32,
+            bits: i32,
+            codebook: i32,
+            workspace: *mut c_void,
+            workspace_bytes: usize,
             stream: *mut c_void,
         ) -> i32;
         /// [`gb_exl3_prefill_pinned`] over the bf16 SwiGLU of `gate` and `up`: the input rotation consumes
@@ -961,6 +1023,74 @@ pub fn prefill_fp8_scratch_bytes(m: usize, k: usize, n: usize) -> usize {
     }
 }
 
+/// Shape and buffer-size guards for [`Exl3Weights::forward_prefill_pinned_fp8_add_rmsnorm`], mirroring the C launcher:
+/// `n == 4096`, `x_dtype` F16 or BF16, `x` holding `[m, k]`, `hidden` and `norm_out` holding `[m, n]` BF16, `norm_w`
+/// holding `[n]` BF16, and `scratch` at least [`prefill_fp8_scratch_bytes`]`(m, k, n)`. Split out so tests cover the
+/// guards without a device.
+#[allow(clippy::too_many_arguments)]
+fn fp8_add_rmsnorm_shape_ok(
+    n: usize,
+    x_dtype: Dtype,
+    m: usize,
+    k: usize,
+    x_bytes: usize,
+    hidden_bytes: usize,
+    norm_w_bytes: usize,
+    norm_out_bytes: usize,
+    scratch_bytes: usize,
+) -> bool {
+    n == 4096
+        && matches!(x_dtype, Dtype::F16 | Dtype::BF16)
+        && m >= 1
+        && k > 0
+        && k % 128 == 0
+        && x_bytes >= m * k * x_dtype.size()
+        && hidden_bytes >= m * n * 2
+        && norm_w_bytes >= n * 2
+        && norm_out_bytes >= m * n * 2
+        && scratch_bytes >= prefill_fp8_scratch_bytes(m, k, n)
+}
+
+/// Row count of [`Exl3Weights::forward_fp8_raw_out`]'s BF16 destination: `m` rounded up to the NVFP4 GEMM's 16-row
+/// tile (`fp8_m_pad` in `csrc/exl3_linear.cu`; the caller's `m >= 256` keeps it at or above that function's 256-row
+/// floor). The launcher writes the padded rows too, so `y_raw` must hold `[fp8_raw_out_rows(m), n]` BF16 even when
+/// `m` is not a multiple of 16. `None` when the rounding overflows `usize`, so a guard fails closed.
+fn fp8_raw_out_rows(m: usize) -> Option<usize> {
+    m.checked_add(15).map(|v| v & !15)
+}
+
+/// Shape and buffer-size guards for [`Exl3Weights::forward_fp8_raw_out`], mirroring the C launcher: BF16 `x`, any
+/// `m >= 256` (not only multiples of 16), `k` and `n` multiples of 128, even `k2` in `2..=16`, `x` holding `[m, k]`,
+/// `suh` holding `[k]` fp16, and `y_raw` holding `[fp8_raw_out_rows(m), n]` BF16. The padded-row check fails closed so
+/// a non-multiple-of-16 `m` can never write past `y_raw`. Split out so tests cover the guard without a device.
+#[allow(clippy::too_many_arguments)]
+fn fp8_raw_out_shape_ok(
+    x_dtype: Dtype,
+    m: usize,
+    k: usize,
+    n: usize,
+    k2: usize,
+    x_bytes: usize,
+    y_bytes: usize,
+    suh_bytes: usize,
+) -> bool {
+    let x_needed = m.checked_mul(k).and_then(|v| v.checked_mul(x_dtype.size()));
+    let y_needed = fp8_raw_out_rows(m).and_then(|rows| rows.checked_mul(n)).and_then(|v| v.checked_mul(2));
+    let suh_needed = k.checked_mul(2);
+    matches!(x_dtype, Dtype::BF16)
+        && m >= 256
+        && k > 0
+        && n > 0
+        && k % 128 == 0
+        && n % 128 == 0
+        && k2 >= 2
+        && k2 <= 16
+        && k2 % 2 == 0
+        && x_needed.is_some_and(|need| x_bytes >= need)
+        && y_needed.is_some_and(|need| y_bytes >= need)
+        && suh_needed.is_some_and(|need| suh_bytes >= need)
+}
+
 /// Bytes of scratch for the fused SwiGLU FFN ([`Exl3Weights::forward_prefill_pinned_ffn`]) with `m` rows,
 /// `hidden` = w1.k = w3.k = w2.n and `inter` = w1.n = w3.n = w2.k: the fp16 rotated input, the fp16 `W_q`, and both
 /// fp32 GEMM outputs `c_gate` / `c_up` (`[m, max(hidden, inter)]` each; the gate / up / act planes never hit DRAM).
@@ -1110,6 +1240,63 @@ pub fn rotate_out_q(
     #[cfg(gb_no_cuda)]
     {
         let _ = (c, svh, bias, q, rope, st, m, n);
+        Err(CudaError(-1))
+    }
+}
+
+/// One launch replacing the prefill `attn.o` epilogue's three memory-bound kernels over a `4096`-column row:
+/// `rot_out_wide` (bf16 store) -> `ew_vec_k<OpAdd>` into `hidden` -> `rmsnorm_k<false>` into `norm_out`. `hidden` is
+/// updated in place; `bias` and `rs` are optional. Bit-identical to the unfused chain (same rounding and reduction
+/// order), and deletes ~252 MB of DRAM traffic per layer at `m = 4096`.
+#[allow(clippy::too_many_arguments)]
+pub fn rot_out_wide_add_rmsnorm(
+    c: &DevBuf,
+    c_dtype: Dtype,
+    svh: &DevBuf,
+    bias: Option<&DevBuf>,
+    hidden: &mut DevBuf,
+    norm_w: &DevBuf,
+    norm_out: &mut DevBuf,
+    rs: Option<&DevBuf>,
+    wscale: f32,
+    m: usize,
+    n: usize,
+    eps: f32,
+    st: &Stream,
+) -> Result<(), CudaError> {
+    let csz = c_dtype.size();
+    if m == 0
+        || n != 4096
+        || !matches!(c_dtype, Dtype::BF16 | Dtype::F32)
+        || c.bytes() < m * n * csz
+        || hidden.bytes() < m * n * 2
+        || norm_w.bytes() < n * 2
+        || norm_out.bytes() < m * n * 2
+        || rs.is_some_and(|r| r.bytes() < m * 4)
+    {
+        return Err(INVALID);
+    }
+    #[cfg(not(gb_no_cuda))]
+    unsafe {
+        CudaError::check(ffi::gb_exl3_rot_out_wide_add_rmsnorm(
+            c.ptr(),
+            c_dtype as i32,
+            svh.ptr(),
+            bias.map_or(core::ptr::null(), |b| b.ptr()),
+            hidden.ptr(),
+            norm_w.ptr(),
+            norm_out.ptr(),
+            rs.map_or(core::ptr::null(), |r| r.ptr()),
+            wscale,
+            m as i32,
+            n as i32,
+            eps,
+            st.raw(),
+        ))
+    }
+    #[cfg(gb_no_cuda)]
+    {
+        let _ = (c, c_dtype, svh, bias, hidden, norm_w, norm_out, rs, wscale, st, m, n, eps);
         Err(CudaError(-1))
     }
 }
@@ -1980,6 +2167,122 @@ impl Exl3Weights {
         st: &Stream,
     ) -> Result<(), CudaError> {
         self.forward_prefill_pinned_fp8_io(x, y, m, dtype, dtype, scratch, st)
+    }
+
+    /// Fused E4M3/NVFP4 prefill + `rot_out_wide_add_rmsnorm` for an `n == 4096` projection: the same four steps, scratch
+    /// and bits as [`Exl3Weights::forward_prefill_pinned_fp8`] followed by the fused residual-add/norm epilogue
+    /// (`gb_exl3_rot_out_wide_add_rmsnorm`), except the GEMM's `c` plane is finished straight into `hidden` / `norm_out`
+    /// by `rot_out_wide_add_rmsnorm_kernel` — the intermediate never round-trips DRAM. `x` is F16 (KDA `kda.o`) or BF16
+    /// (`csa.o`) `[m, k]`; `hidden` is BF16 `[m, n]` updated in place; `norm_out` is BF16 `[m, n]`; `norm_w` is BF16 `[n]`.
+    /// `scratch` needs [`prefill_fp8_scratch_bytes`]`(m, k, n)`. The launcher answers `cudaErrorNotSupported` when
+    /// `n != 4096`; the Rust guard fails closed with `INVALID` there, and a stub build returns `CudaError(-1)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_prefill_pinned_fp8_add_rmsnorm(
+        &self,
+        x: &DevBuf,
+        x_dtype: Dtype,
+        hidden: &mut DevBuf,
+        norm_w: &DevBuf,
+        norm_out: &mut DevBuf,
+        m: usize,
+        eps: f32,
+        scratch: &mut DevBuf,
+        st: &Stream,
+    ) -> Result<(), CudaError> {
+        if !fp8_add_rmsnorm_shape_ok(
+            self.n,
+            x_dtype,
+            m,
+            self.k,
+            x.bytes(),
+            hidden.bytes(),
+            norm_w.bytes(),
+            norm_out.bytes(),
+            scratch.bytes(),
+        ) {
+            return Err(INVALID);
+        }
+        #[cfg(not(gb_no_cuda))]
+        unsafe {
+            CudaError::check(ffi::gb_exl3_prefill_pinned_fp8_add_rmsnorm(
+                x.ptr(),
+                x_dtype as i32,
+                self.trellis.ptr(),
+                self.suh.ptr(),
+                self.svh.ptr(),
+                self.bias_ptr(),
+                hidden.ptr(),
+                norm_w.ptr(),
+                norm_out.ptr(),
+                eps,
+                m as i32,
+                self.k as i32,
+                self.n as i32,
+                self.k2 as i32,
+                codebook_code(self.codebook),
+                scratch.ptr(),
+                scratch.bytes(),
+                st.raw(),
+            ))
+        }
+        #[cfg(gb_no_cuda)]
+        {
+            let _ = (eps, scratch, st, hidden, norm_w, norm_out);
+            Err(CudaError(-1))
+        }
+    }
+
+    /// Raw prefill GEMM for the fused KDA prefill `rot_out` path (`gb_exl3_linear_fp8_raw_out`): `y_raw` is BF16
+    /// `[fp8_raw_out_rows(m), n]`, whose first `m` rows are the unrotated GEMM result `W @ rot_in(x)` — no `svh`
+    /// scale / Hadamard / bias epilogue, so the consumer (`ling_kda_fused::prefill_prep_gate_fgg_rot`) rotates it in
+    /// registers and the three `rot_out` DRAM passes disappear. Shape guards mirror the C launcher: any `m >= 256`
+    /// (not only multiples of 16), `k` and `n` multiples of 128, even `k2` (the C ABI's `bits` is `k2 / 2`), BF16
+    /// `x`, `y_raw` at least `[fp8_raw_out_rows(m), n]` BF16 (the launcher writes the padded rows too, so an
+    /// un-sized buffer fails closed here rather than writing past it), and `ws` at least
+    /// [`prefill_fp8_scratch_bytes`]`(m, k, n)`; the launcher may still answer `cudaErrorNotSupported` (NVFP4
+    /// off / refused shape), in which case the caller falls back to the standard prefill arm. A stub build
+    /// returns `CudaError(-1)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_fp8_raw_out(
+        x: &DevBuf,
+        x_dtype: Dtype,
+        trellis: &DevBuf,
+        suh: &DevBuf,
+        y_raw: &mut DevBuf,
+        m: usize,
+        k: usize,
+        n: usize,
+        k2: usize,
+        codebook: i32,
+        ws: &mut DevBuf,
+        st: &Stream,
+    ) -> Result<(), CudaError> {
+        if !fp8_raw_out_shape_ok(x_dtype, m, k, n, k2, x.bytes(), y_raw.bytes(), suh.bytes()) {
+            return Err(INVALID);
+        }
+        #[cfg(not(gb_no_cuda))]
+        unsafe {
+            CudaError::check(ffi::gb_exl3_linear_fp8_raw_out(
+                x.ptr(),
+                x_dtype as i32,
+                trellis.ptr(),
+                suh.ptr(),
+                y_raw.ptr(),
+                m as i32,
+                k as i32,
+                n as i32,
+                (k2 / 2) as i32,
+                codebook,
+                ws.ptr(),
+                ws.bytes(),
+                st.raw(),
+            ))
+        }
+        #[cfg(gb_no_cuda)]
+        {
+            let _ = (codebook, trellis, ws, st);
+            Err(CudaError(-1))
+        }
     }
 
     /// The Q projection's prefill arm with the query's second transform folded into the epilogue: `q [m, n]` is the fp16
@@ -5401,6 +5704,63 @@ mod plan_tests {
         assert_eq!(linear_plan_workspace_bytes(16, k, n, 1), xh);
         assert_eq!(linear_plan_workspace_bytes(0, k, n, 1), 0);
         assert_eq!(linear_plan_workspace_bytes(m, k, n, 0), 0);
+    }
+
+    /// `forward_fp8_raw_out`'s shape guards: any `m >= 256` is accepted, not only multiples of 16, and `y_raw` must
+    /// hold the 16-row-padded GEMM destination `[fp8_raw_out_rows(m), n]` BF16 so the launcher's `[m_pad, n]` write
+    /// never runs past the buffer (an exact `[m, n]` buffer fails closed when `m % 16 != 0`). Pure guard logic, so it
+    /// runs in a stub (`REXL3_NO_CUDA=1`) build too.
+    #[test]
+    fn fp8_raw_out_accepts_non_multiple_of_16_rows_with_a_padded_y_raw() {
+        let (k, n, k2) = (4096usize, 8192usize, 8usize);
+        for &m in &[256usize, 257, 513, 3961, 4612, 5406, 6144] {
+            let rows = fp8_raw_out_rows(m).unwrap();
+            assert_eq!(rows, m.div_ceil(16) * 16, "m={m}");
+            assert!(rows >= m && rows - m < 16, "m={m} padded rows {rows}");
+            assert_eq!(fp8_raw_out_rows(rows), Some(rows), "m={m} padded row count is a fixed point");
+            let ok = fp8_raw_out_shape_ok(Dtype::BF16, m, k, n, k2, m * k * 2, rows * n * 2, k * 2);
+            assert!(ok, "m={m} with a padded y_raw must be accepted");
+            if rows > m {
+                let unpadded = fp8_raw_out_shape_ok(Dtype::BF16, m, k, n, k2, m * k * 2, m * n * 2, k * 2);
+                assert!(!unpadded, "m={m}: an unpadded [m, n] y_raw must be refused, not overwritten");
+            }
+        }
+        // Every other launcher guard still refuses the shapes the NVFP4 arm cannot take.
+        let m = 4612usize;
+        let rows = fp8_raw_out_rows(m).unwrap();
+        let (xb, yb, sb) = (m * k * 2, rows * n * 2, k * 2);
+        assert!(fp8_raw_out_shape_ok(Dtype::BF16, m, k, n, k2, xb, yb, sb));
+        assert!(!fp8_raw_out_shape_ok(Dtype::F16, m, k, n, k2, xb, yb, sb));
+        assert!(!fp8_raw_out_shape_ok(Dtype::F32, m, k, n, k2, m * k * 4, yb, sb));
+        assert!(!fp8_raw_out_shape_ok(Dtype::BF16, 255, k, n, k2, 255 * k * 2, fp8_raw_out_rows(255).unwrap() * n * 2, sb));
+        assert!(!fp8_raw_out_shape_ok(Dtype::BF16, m, k + 64, n, k2, m * (k + 64) * 2, yb, sb));
+        assert!(!fp8_raw_out_shape_ok(Dtype::BF16, m, k, n + 64, k2, xb, rows * (n + 64) * 2, sb));
+        assert!(!fp8_raw_out_shape_ok(Dtype::BF16, m, k, n, 0, xb, yb, sb));
+        assert!(!fp8_raw_out_shape_ok(Dtype::BF16, m, k, n, 18, xb, yb, sb));
+        assert!(!fp8_raw_out_shape_ok(Dtype::BF16, m, k, n, 7, xb, yb, sb));
+        assert!(!fp8_raw_out_shape_ok(Dtype::BF16, m, k, n, k2, xb - 1, yb, sb));
+        assert!(!fp8_raw_out_shape_ok(Dtype::BF16, m, k, n, k2, xb, yb - 1, sb));
+        assert!(!fp8_raw_out_shape_ok(Dtype::BF16, m, k, n, k2, xb, yb, sb - 1));
+        // Overflow-sized requests fail closed instead of wrapping past the size checks.
+        assert!(!fp8_raw_out_shape_ok(Dtype::BF16, usize::MAX, k, n, k2, usize::MAX, usize::MAX, sb));
+    }
+
+    /// `forward_prefill_pinned_fp8_add_rmsnorm`'s shape guards: `n == 4096`, F16 or BF16 `x`, and buffers that hold the
+    /// `x` / `hidden` / `norm_w` / `norm_out` planes. Pure guard logic, so it runs in a stub (`REXL3_NO_CUDA=1`) build too.
+    #[test]
+    fn fp8_add_rmsnorm_shape_guards() {
+        let (m, k, n) = (513usize, 4096usize, 4096usize);
+        let (xb, hb, wb, ob, sb) = (m * k * 2, m * n * 2, n * 2, m * n * 2, 1usize << 20);
+        assert!(fp8_add_rmsnorm_shape_ok(n, Dtype::BF16, m, k, xb, hb, wb, ob, sb));
+        assert!(fp8_add_rmsnorm_shape_ok(n, Dtype::F16, m, k, m * k * 2, hb, wb, ob, sb));
+        assert!(!fp8_add_rmsnorm_shape_ok(n, Dtype::F32, m, k, m * k * 4, hb, wb, ob, sb));
+        assert!(!fp8_add_rmsnorm_shape_ok(8192, Dtype::F16, m, k, m * k * 2, hb, wb, ob, sb));
+        assert!(!fp8_add_rmsnorm_shape_ok(n, Dtype::F16, 0, k, xb, 0, wb, 0, sb));
+        assert!(!fp8_add_rmsnorm_shape_ok(n, Dtype::F16, m, k + 64, m * (k + 64) * 2, hb, wb, ob, sb));
+        assert!(!fp8_add_rmsnorm_shape_ok(n, Dtype::F16, m, k, xb - 1, hb, wb, ob, sb));
+        assert!(!fp8_add_rmsnorm_shape_ok(n, Dtype::F16, m, k, xb, hb - 1, wb, ob, sb));
+        assert!(!fp8_add_rmsnorm_shape_ok(n, Dtype::F16, m, k, xb, hb, wb - 1, ob, sb));
+        assert!(!fp8_add_rmsnorm_shape_ok(n, Dtype::F16, m, k, xb, hb, wb, ob - 1, sb));
     }
 
     #[cfg(gb_no_cuda)]

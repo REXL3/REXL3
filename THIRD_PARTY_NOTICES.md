@@ -477,6 +477,12 @@ weights. They keep the licence of the model they come from, not this repository'
   `testdata/nemochonk/NOTICE.md` states for each file where it comes from and what was changed.
   `testdata/nemochonk/config.json` is this project's own (the two names a pack's `config.json` carries).
 
+- `testdata/ling33/config.json` and `testdata/ling33/chat_template.jinja`: the unchanged files of
+  `inclusionAI/Ling-3.3-flash` at revision `074dfaeb977591ddd9a86e813f3426e76ac070cc`, MIT.
+  `testdata/ling33/dspark_config.json`: the unchanged draft configuration of
+  `inclusionAI/Ling-3.3-flash-DSpark` at revision `75169994ab632375fed7c84011b090390ab04abc`, MIT.
+  The files keep the licence of the repositories they come from, not this repository's.
+
 ## Dev evals: datasets and graders (not included)
 
 `evals/dev/` (docs/DEV_EVALS.md) commits only item ids, parts, content sha256 and, per dataset, the source, revision, file sha256 and

@@ -25,7 +25,7 @@ pub fn engine_options(opts: &MemoryOptions) -> MemoryOptions {
 }
 
 pub fn memory_profile(cfg: &BailingConfig, opts: &MemoryOptions) -> Result<MemoryProfile, MemoryError> {
-    if opts.mtp && !cfg.has_mtp() {
+    if opts.mtp && !cfg.has_mtp() && cfg.dspark.is_none() {
         return Err(MemoryError::Inconsistent(
             "bailing_moe_v3: speculation with the pack's MTP head was asked for but the pack has no NextN layer".into(),
         ));
@@ -48,17 +48,26 @@ impl MemoryModel for BailingMemory<'_> {
     }
 
     /// Gated MLA: per token, per layer, fp16 latent `kv_lora_rank` + fp16 rope `qk_rope_head_dim`. 9 trunk layers, plus the
-    /// MTP layer's own cache when it drafts.
+    /// MTP layer's own cache when it drafts. A Ling-3.3 CSA pack adds the 9 pooled indexer planes (`128 x 2 / 4 = 64 B` per
+    /// token per layer, 576 B a token in all).
     fn kv_layout(&self) -> KvLayout {
         let trunk = self.cfg.mla_layers().len() as u64;
-        let layers = trunk + if self.opts.mtp { 1 } else { 0 };
+        let layers = trunk + if self.opts.mtp && self.cfg.has_mtp() { 1 } else { 0 };
         let latent = self.cfg.mla.kv_lora_rank as u64;
         let rope = self.cfg.mla.qk_rope_head_dim as u64;
-        KvLayout::new().with(KvLayerClass {
+        let mut layout = KvLayout::new().with(KvLayerClass {
             name: "mla_gated",
             layers,
             planes: vec![KvPlane::per_token("latent", latent, 2), KvPlane::per_token("rope", rope, 2)],
-        })
+        });
+        if let Some(c) = &self.cfg.csa {
+            layout = layout.with(KvLayerClass {
+                name: "csa_indexer",
+                layers: trunk,
+                planes: vec![KvPlane::pooled("indexer_k", c.head_dim as u64, c.compress_ratio as u64, 2)],
+            });
+        }
+        layout
     }
 
     fn recurrent_layers(&self) -> u64 {
@@ -79,9 +88,10 @@ impl MemoryModel for BailingMemory<'_> {
     }
 
     /// Every buffer of a forward for a prefill chunk of `rows` rows (`AllocPlan::scratch_items`), the shared prefill KDA record and the
-    /// KDA workspace included.
+    /// KDA workspace included. A speculating DSpark pack adds its draft scratch.
     fn scratch_bytes(&self, rows: u64) -> u64 {
-        AllocPlan::scratch_items(self.cfg, alloc::prefill_chunk_for(rows as usize)).iter().map(|i| i.bytes).sum()
+        let dspark = self.opts.mtp && self.cfg.dspark.is_some();
+        AllocPlan::scratch_items_with(self.cfg, alloc::prefill_chunk_for(rows as usize), dspark).iter().map(|i| i.bytes).sum()
     }
 
     fn activation_reserve(&self) -> u64 {
@@ -89,9 +99,13 @@ impl MemoryModel for BailingMemory<'_> {
     }
 
     /// Nothing: the MTP head's latent cache is per token (the 10th layer in every page), its buffers for a call are in the scratch,
-    /// and its tap rings and draft head are allocated after the plan (`engine::post_alloc_reserve_bytes`).
+    /// and its tap rings and draft head are allocated after the plan (`engine::post_alloc_reserve_bytes`). A DSpark draft
+    /// contributes its 3-layer SWA-2048 K/V cache and the target tap rings at `target_layer_ids` per slot.
     fn drafter_state_bytes_per_slot(&self) -> u64 {
-        0
+        match (&self.cfg.dspark, self.opts.mtp) {
+            (Some(d), true) => alloc::dspark_state_bytes_per_slot(d),
+            _ => 0,
+        }
     }
 
     /// The VL variant's vision tower (`vision.rs`): the weights exactly from the config (the 333 bf16 tensors), the encoder's

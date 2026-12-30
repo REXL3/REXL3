@@ -266,6 +266,46 @@ mod ffi {
             skip_rot_in: i32,
             lin_cnt: *mut core::ffi::c_void,
             ) -> i32;
+        pub fn gb_ling_silu_mul_clamp_linear_add_rmsnorm_ext(
+            g: *const core::ffi::c_void,
+            u: *const core::ffi::c_void,
+            trellis: *const core::ffi::c_void,
+            suh: *const core::ffi::c_void,
+            svh: *const core::ffi::c_void,
+            hidden: *const core::ffi::c_void,
+            norm_w: *const core::ffi::c_void,
+            hidden_out: *mut core::ffi::c_void,
+            y: *mut core::ffi::c_void,
+            m: i32,
+            k: i32,
+            n: i32,
+            k2: i32,
+            codebook: i32,
+            dim: i32,
+            eps: f32,
+            workspace: *mut core::ffi::c_void,
+            workspace_bytes: usize,
+            stream: *mut core::ffi::c_void,
+            suh_p0: *const core::ffi::c_void,
+            suh_p1: *const core::ffi::c_void,
+            suh_p2: *const core::ffi::c_void,
+            xh_p0: *mut core::ffi::c_void,
+            xh_p1: *mut core::ffi::c_void,
+            xh_p2: *mut core::ffi::c_void,
+            skip_rot_in: i32,
+            lin_cnt: *mut core::ffi::c_void,
+            swiglu_limit: f32,
+            post_silu: i32,
+            ) -> i32;
+        pub fn gb_ling_swiglu_clamp_bf16(
+            g: *const core::ffi::c_void,
+            u: *const core::ffi::c_void,
+            out: *mut core::ffi::c_void,
+            n: i64,
+            swiglu_limit: f32,
+            post_silu: i32,
+            stream: *mut core::ffi::c_void,
+            ) -> i32;
         pub fn gb_ling_norm_rot_in_single(
             x: *const core::ffi::c_void,
             res: *const core::ffi::c_void,
@@ -537,6 +577,7 @@ pub fn linear_add_rmsnorm(
         || hidden_out.bytes() < m * dim * 2
         || y.bytes() < m * dim * 2
         || ws.bytes() < crate::exl3_linear::linear_workspace_bytes(m, k, n, k2 / 2)
+        || ws.bytes() < ling_linear_workspace_bytes(m, k, n)
     {
         return Err(INVALID);
     }
@@ -753,11 +794,11 @@ pub fn pair_supported(k2: usize, codebook: i32) -> bool {
     codebook == 2 && matches!(k2, 5 | 6 | 7 | 8 | 10 | 12)
 }
 
-/// Whether `dispatch_triple` instantiates `(qkv, f, g)`: the qkv and f/g widths of the Ling-3.1 pack (7,6), (6,6), (7,7) and of
-/// the Ling-3.2 pack at 5 and 6 bits (10,10), (12,10), (12,12). `f` and `g` must share their width. Anything else falls back to
-/// the separate EXL3 launches at the call site.
+/// Whether `dispatch_triple` instantiates `(qkv, f, g)`: the qkv and f/g widths of the Ling-3.1 pack (7,6), (6,6), (7,7),
+/// the Ling-3.3 KDA at 4 bits (8,8) and of the Ling-3.2 pack at 5 and 6 bits (10,10), (12,10), (12,12). `f` and `g` must
+/// share their width. Anything else falls back to the separate EXL3 launches at the call site.
 pub fn triple_supported(k2_qkv: usize, k2_f: usize, k2_g: usize, codebook: i32) -> bool {
-    codebook == 2 && k2_f == k2_g && matches!((k2_qkv, k2_f), (7, 6) | (6, 6) | (7, 7) | (10, 10) | (12, 10) | (12, 12))
+    codebook == 2 && k2_f == k2_g && matches!((k2_qkv, k2_f), (7, 6) | (6, 6) | (7, 7) | (8, 8) | (10, 10) | (12, 10) | (12, 12))
 }
 
 /// The split-K and warp-K plan `plan_for` in `ling_kda_proj_fused.cu` picks for one `[k -> n]` projection: `(sk, wk)`. The same
@@ -782,7 +823,28 @@ pub fn plan_for(k: usize, n: usize) -> (usize, usize) {
             break;
         }
     }
+    // Non-power-of-two K split: the halving ladder drops a K whose 128-wide k-blocks divide by 5 (the shared
+    // expert's down_proj K = 1280 -> 10 k-blocks) all the way to SK = 2 (64 CTAs on 48 SMs). Take SK = 5 when it
+    // divides K/16 evenly over 5 x wk workers (>= 4 k-tiles each) and the reduced plan still under-fills the SM
+    // target; SK = 10 overflows the existing 2.42 MB `ws` at the 16-row window.
+    if sk == 2 && wk == 4 && nb * sk < BLOCKS && kt % (5 * wk) == 0 && kt / (5 * wk) >= 4 {
+        sk = 5;
+    }
     (sk, wk)
+}
+
+/// Bytes the fused single-projection path (`linear_add_rmsnorm` / `silu_mul_linear_add_rmsnorm_ext`) needs in `ws`
+/// for `m` rows of a `k` x `n` projection with the `ling_kda_proj_fused.cu` plan: the rotated input plus, when the
+/// plan splits K, the `sk` fp32 partials. Mirrors the C launcher's `xf + z` check (the fused plan differs from
+/// `exl3_linear::plan_for` for the K = 1280 shared-down shape, where SK = 5 needs more partials than the exl3 plan).
+pub fn ling_linear_workspace_bytes(m: usize, k: usize, n: usize) -> usize {
+    if m == 0 {
+        return 0;
+    }
+    let xf = (m.div_ceil(16) * 16 * k * 2 + 255) & !255;
+    let (sk, _) = plan_for(k, n);
+    let z = if sk > 1 { (sk * m * n * 4 + 255) & !255 } else { 0 };
+    xf + z
 }
 
 /// Whether the gate/up pair may carry the SwiGLU down-rotation epilogue (`fused_decode_pair_ext` with `down_suh`). The C launcher
@@ -1172,6 +1234,7 @@ pub fn silu_mul_linear_add_rmsnorm_ext(
         || hidden_out.bytes() < m * dim * 2
         || y.bytes() < m * dim * 2
         || ws.bytes() < crate::exl3_linear::linear_workspace_bytes(m, k, n, k2 / 2)
+        || ws.bytes() < ling_linear_workspace_bytes(m, k, n)
     {
         return Err(INVALID);
     }
@@ -1238,12 +1301,121 @@ pub fn silu_mul_linear_add_rmsnorm(
     )
 }
 
+/// [`silu_mul_linear_add_rmsnorm_ext`] with the shared expert's SwiGLU clamp (`swiglu_limit > 0`): `post_silu` picks
+/// min(silu(g), L) * clamp(u, -L, L) (Ling-3.2 / VL) or silu(min(g, L)) * clamp(u, -L, L) (Ling-3.1 / flat), the exact
+/// `ling_fmoe.cu` limit math on the bf16 `glue::swiglu` element; `swiglu_limit <= 0` runs the unclamped kernel. The
+/// MoE shared-expert decode site of `bailing_moe_v3` (clamped layers included). `ws` needs
+/// [`ling_linear_workspace_bytes`] (`m`, `k`, `n`) bytes. `hidden_out` may alias `hidden`.
+/// The shared-expert shape (`k = 1280`, `n = dim = 4096`, `m <= 8`, `k2` 10 or 12) takes the zero-split
+/// `REXL3_LING_SHARED_NOSPLIT` path (default on, `= 0` rolls back to the SK = 5 split plan): one 32-CTA kernel
+/// (`ling_shared_down_nosplit_kernel`) over its own smem-staged SwiGLU+had128 input (no global partials, no
+/// per-column atomics, no dirty `ws` L2 writeback) plus a per-row parallel rmsnorm+prerot launch. `skip_rot_in`
+/// is ignored on that shape because the kernel rotates from `g`/`u`/`suh` itself.
+#[allow(clippy::too_many_arguments)]
+pub fn silu_mul_clamp_linear_add_rmsnorm_ext(
+    g: &DevBuf,
+    u: &DevBuf,
+    trellis: &DevBuf,
+    suh: &DevBuf,
+    svh: &DevBuf,
+    hidden: &DevBuf,
+    norm_w: &DevBuf,
+    hidden_out: &mut DevBuf,
+    y: &mut DevBuf,
+    m: usize,
+    k: usize,
+    n: usize,
+    k2: usize,
+    codebook: i32,
+    dim: usize,
+    eps: f32,
+    ws: &mut DevBuf,
+    prerot: &Prerot<'_>,
+    skip_rot_in: bool,
+    lin_cnt: Option<&DevBuf>,
+    swiglu_limit: f32,
+    post_silu: bool,
+    st: &Stream,
+) -> Result<(), CudaError> {
+    if m == 0
+        || m > 64
+        || g.bytes() < m * k * 2
+        || u.bytes() < m * k * 2
+        || hidden.bytes() < m * dim * 2
+        || norm_w.bytes() < dim * 4
+        || hidden_out.bytes() < m * dim * 2
+        || y.bytes() < m * dim * 2
+        || ws.bytes() < crate::exl3_linear::linear_workspace_bytes(m, k, n, k2 / 2)
+        || ws.bytes() < ling_linear_workspace_bytes(m, k, n)
+    {
+        return Err(INVALID);
+    }
+    let rc = unsafe {
+        ffi::gb_ling_silu_mul_clamp_linear_add_rmsnorm_ext(
+            g.ptr(),
+            u.ptr(),
+            trellis.ptr(),
+            suh.ptr(),
+            svh.ptr(),
+            hidden.ptr(),
+            norm_w.ptr(),
+            hidden_out.ptr(),
+            y.ptr(),
+            m as i32,
+            k as i32,
+            n as i32,
+            k2 as i32,
+            codebook,
+            dim as i32,
+            eps,
+            ws.ptr(),
+            ws.bytes(),
+            st.raw(),
+            prerot.suh0.map_or(core::ptr::null(), |d| d.ptr()),
+            prerot.suh1.map_or(core::ptr::null(), |d| d.ptr()),
+            prerot.suh2.map_or(core::ptr::null(), |d| d.ptr()),
+            prerot.xh0.as_ref().map_or(core::ptr::null_mut(), |d| d.ptr()),
+            prerot.xh1.as_ref().map_or(core::ptr::null_mut(), |d| d.ptr()),
+            prerot.xh2.as_ref().map_or(core::ptr::null_mut(), |d| d.ptr()),
+            skip_rot_in as i32,
+            lin_cnt.map_or(core::ptr::null_mut(), |d| d.ptr()),
+            swiglu_limit,
+            post_silu as i32,
+        )
+    };
+    CudaError::check(rc)
+}
+
+/// Clamped elementwise SwiGLU over `n` bf16 elements: `out = bf16(swiglu(g, u))` with the `ling_fmoe.cu` limit math
+/// ([`silu_mul_clamp_linear_add_rmsnorm_ext`]); `swiglu_limit <= 0` is `glue::swiglu` bit for bit. `out` may alias `g`
+/// or `u`. The dense shared-expert prefill SwiGLU site of `bailing_moe_v3`.
+pub fn swiglu_clamp_bf16(
+    g: &DevBuf,
+    u: &DevBuf,
+    out: &mut DevBuf,
+    n: usize,
+    swiglu_limit: f32,
+    post_silu: bool,
+    st: &Stream,
+) -> Result<(), CudaError> {
+    if n == 0 {
+        return Ok(());
+    }
+    if n > i64::MAX as usize || g.bytes() < n * 2 || u.bytes() < n * 2 || out.bytes() < n * 2 {
+        return Err(INVALID);
+    }
+    let rc = unsafe {
+        ffi::gb_ling_swiglu_clamp_bf16(g.ptr(), u.ptr(), out.ptr(), n as i64, swiglu_limit, post_silu as i32, st.raw())
+    };
+    CudaError::check(rc)
+}
+
 /// The trunk `lm_head`'s input norm fused with its input rotation: `h = bf16(hidden + res)` and
 /// `y = rmsnorm(h; norm_w)` with the exact `glue::add_rmsnorm` math (writing both), then the exact
 /// `ling_rot_in_kernel` math of `suh` into `xh` (fp16 `[m, k]`). Bit-identical per element to
 /// `glue::add_rmsnorm` + the rot_in launch of `Exl3Weights::k2_forward`; [`linear_prerot`] then runs the
 /// head's linear on `xh` (no rot_in launch). The last-layer post-MoE site of `bailing_moe_v3` and the P2
-/// prefill norm sites of the trunk (k = dim = 4096, rows <= 4096). `res == None` runs plain rmsnorm.
+/// prefill norm sites of the trunk (k = dim = 4096, rows <= 8192). `res == None` runs plain rmsnorm.
 #[allow(clippy::too_many_arguments)]
 pub fn norm_rot_in_single(
     x: &DevBuf,
@@ -1259,7 +1431,7 @@ pub fn norm_rot_in_single(
     st: &Stream,
 ) -> Result<(), CudaError> {
     if m == 0
-        || m > 4096
+        || m > 8192
         || dim == 0
         || dim > 4096
         || dim % 8 != 0
@@ -1357,7 +1529,7 @@ pub fn ling_p2_gemm_prerot(
 /// projection: one launch runs the exact `glue::rmsnorm_k<false>` math (writing `y`) and rotates the normalised
 /// row by `suh` into `xh` (fp16 `[m, k]`, `k == dim`) with the exact `ling_rot_in_kernel` math — bit-identical
 /// per element to `glue::rmsnorm` + the `gb_glm_p2_rotate` launch `glm_p2::ling_linear_parts` runs. The P2
-/// q_a -> q_b step of `bailing_moe_v3` (dim = q_lora_rank <= 1536, rows <= 4096). `xh` needs `rows * k * 2`
+/// q_a -> q_b step of `bailing_moe_v3` (dim = q_lora_rank <= 1536, rows <= 8192). `xh` needs `rows * k * 2`
 /// bytes. Returns `Err` for a shape the fusion does not cover: the caller falls back to the separate launches.
 #[allow(clippy::too_many_arguments)]
 pub fn rmsnorm_rot_in(
@@ -1372,7 +1544,7 @@ pub fn rmsnorm_rot_in(
     st: &Stream,
 ) -> Result<(), CudaError> {
     if m == 0
-        || m > 4096
+        || m > 8192
         || dim == 0
         || dim > 1536
         || dim % 8 != 0
@@ -1396,7 +1568,7 @@ pub fn rmsnorm_rot_in(
 /// computes the exact `glue::ew_vec_k<OpSwiglu>` element (silu_f(g) * u rounded to bf16) and rotates it by
 /// `suh` into `xh` (fp16 `[m, k]`) with the exact `ling_rot_in_kernel` math — bit-identical per element to
 /// `glue::swiglu` + the `gb_glm_p2_rotate` launch `glm_p2::ling_linear_parts` runs. The P2 dense FFN down_proj
-/// step of `bailing_moe_v3` (k = dense_intermediate <= 10240, rows <= 4096). `xh` needs `rows * k * 2` bytes.
+/// step of `bailing_moe_v3` (k = dense_intermediate <= 10240, rows <= 8192). `xh` needs `rows * k * 2` bytes.
 #[allow(clippy::too_many_arguments)]
 pub fn silu_mul_rot_in(
     g: &DevBuf,
@@ -1408,7 +1580,7 @@ pub fn silu_mul_rot_in(
     st: &Stream,
 ) -> Result<(), CudaError> {
     if m == 0
-        || m > 4096
+        || m > 8192
         || k == 0
         || k % 128 != 0
         || g.bytes() < m * k * 2
@@ -1582,6 +1754,8 @@ mod dispatch_table_tests {
         assert!(!pair_supported(8, 0) && !single_supported(7, 1) && !triple_supported(7, 6, 7, 2));
         // the Ling-3.2 widths are in the tables
         assert!(triple_supported(10, 10, 10, 2) && triple_supported(12, 10, 10, 2) && triple_supported(12, 12, 12, 2));
+        // the Ling-3.3 KDA triple (4-bit qkv/f/g) is in the table (f/g must match, codebook 2)
+        assert!(triple_supported(8, 8, 8, 2) && !triple_supported(8, 8, 8, 0) && !triple_supported(8, 8, 10, 2));
         assert!(pair_supported(12, 2) && single_supported(16, 2));
     }
 
@@ -1635,5 +1809,16 @@ mod dispatch_table_tests {
         assert!(!triple_plan_ok(2560, 12288, 4096, 4096));
         // the MLA direct q (2560 -> 6144, 48 column blocks) is narrow too: it splits K 4 ways at 4 warps
         assert_eq!(plan_for(2560, 6144), (4, 4));
+        // the Ling-3.3 shared expert's down_proj (K = 1280 = 10 x 128-wide k-blocks): the power-of-two ladder fell
+        // to SK = 2 (32 x 2 = 64 CTAs on 48 SMs); the non-power-of-two SK = 5 plan fills 32 x 5 = 160 CTAs.
+        assert_eq!(plan_for(1280, 4096), (5, 4));
+        // the shared gate/up pair (K = 4096 -> I = 1280, 10 column strips) keeps its 8-way split
+        assert_eq!(plan_for(4096, 1280), (8, 4));
+        // SK = 5 workspace fits the dense down_proj's `ws` at the 16-row window (2.42 MB on Ling-3.3)
+        use super::ling_linear_workspace_bytes;
+        let shared = ling_linear_workspace_bytes(16, 1280, 4096);
+        let dense = ling_linear_workspace_bytes(16, 10240, 4096);
+        assert_eq!(shared, 40960 + 1310720, "SK = 5 partials at 16 rows (5 * 16 * 4096 * 4)");
+        assert!(shared <= dense, "shared {shared} vs dense {dense}");
     }
 }

@@ -15,6 +15,7 @@ pub mod config;
 pub mod contract;
 pub mod counters;
 pub mod device;
+pub mod dspark;
 pub mod engine;
 pub mod inventory;
 pub mod load;
@@ -28,11 +29,11 @@ pub mod vision_device;
 pub mod vision_serve;
 pub mod weights;
 
-pub use bind::{LayoutError, Problem};
-pub use config::{BailingConfig, Variant};
+pub use bind::{map_dspark, LayoutError, Problem};
+pub use config::{BailingConfig, CsaIndexerConfig, LingDsparkConfig, Variant};
 pub use inventory::{GroupInfo, PackInventory, TensorInfo};
 pub use plan::{ItemPart, LoadItem, LoadPlan, PlanTotals, ReadExtent, Region, RegionKind};
-pub use weights::{BailingWeights, Xform};
+pub use weights::{BailingWeights, CsaWeights, DSparkProj, DSparkWeights, IndexerWeights, Xform};
 
 use crate::error::ModelError;
 use crate::family::{BuildCtx, FamilyError, FamilyPlan, ModelFamily};
@@ -82,7 +83,16 @@ impl ModelFamily for BailingFamily {
 
     fn probe(&self, dir: &Path) -> Result<FamilyPlan, FamilyError> {
         let cfg = BailingConfig::from_dir(dir).map_err(FamilyError::Config)?;
-        let drafters = if MTP_BUILT && cfg.has_mtp() { vec!["mtp", "copy"] } else { vec!["copy"] };
+        let mut drafters: Vec<&'static str> = Vec::new();
+        // The external Ling-3.3 DSpark draft (`dspark_config` + a draft index on disk): offered alongside the target's
+        // own NextN layer when present, so a `num_nextn_predict_layers = 0` Ling-3.3 pack drafts with DSpark.
+        if cfg.dspark.is_some() && dspark::draft_dir(dir).is_some() {
+            drafters.push("dspark");
+        }
+        if MTP_BUILT && cfg.has_mtp() {
+            drafters.push("mtp");
+        }
+        drafters.push("copy");
         Ok(FamilyPlan {
             family: self.id(),
             dir: dir.to_path_buf(),

@@ -17,6 +17,43 @@ attestations" below).
   the first eight lowercase hex digits of the sealed approval's full source commit.
 - No model ever gets its own release or release candidate.
 
+## A release that copies the tested build on main
+
+This is the normal release since v0.1.7 (`CONTRIBUTING.md` section 11.5). Every model on `main` was already tested on one engine
+build and installs with `rexl3-update.sh install main`. The release gives that build a version number: it seals and tests nothing
+again, and it needs no development release. The sections below on groups, tiers, freezes, sealed trees and registry anchors
+describe releases up to v0.1.6 and do not apply to it. The ceremony does.
+
+The manifest has the top-level key `main_build`, the SHA-256 of `updates/main.json`. With it:
+
+- `engine` holds `dev_commit`, `dev_tree`, `artifacts` and the one entry of `source_archives`. There is no `engine_release_tag`.
+- `artifacts` names every other file of the release with its SHA-256: the server, the cluster program, `rexl3-install.sh`,
+  `rexl3-update.sh`, and the quantizer archive with its `.sha256` file.
+- `runtime_assets` is the runtimes archive of the build under its release name, byte for byte. It holds each model's approval and
+  bundle. A bundle holds the launcher as source, so there is no separate wrapper source.
+- `models` lists the build's models with their versions and approval hashes. None is `carried_forward`, and there is no `evidence_assets`.
+
+The release pull request changes only `releases/v<X.Y.Z>/`, `CHANGELOG.md` and the consumed fragments. It is opened when the last
+change to `updates/main.json` has merged, because the manifest names that exact record.
+
+`tools/cut_release.py` refuses unless all of this holds:
+
+- The checkout is the merge commit of the release pull request, without local changes.
+- `updates/main.json` there has the SHA-256 in the manifest, and owes no quality run.
+- The engine source at that commit is the source that was tested, and every gate receipt passed on `dev_commit` and its server.
+- The models, approvals and runtimes archive are the ones of the record, and both scripts are the ones in `tools/`.
+- The folder given with `--files` holds exactly the files the manifest names, and every approval, bundle and server in the
+  runtimes archive fits the others.
+
+```bash
+python3 tools/cut_release.py --version vX.Y.Z --files DIR            # dry run: checks everything, writes nothing
+python3 tools/cut_release.py --version vX.Y.Z --files DIR --publish  # the maintainer's step 4 below
+python3 tools/cut_release.py --version vX.Y.Z --verify               # afterwards, in a checkout of the tag
+```
+
+The other steps of "The cut_release ceremony" stay as they are: the other maintainer's approval of the exact head, the tag ruleset,
+and the attestation.
+
 ## Grouped releases
 
 Once `CONTRIBUTING.md` section 11 is in force, a release takes `main` as it stands and does not test again what its

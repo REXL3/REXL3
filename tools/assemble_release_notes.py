@@ -21,12 +21,12 @@ try:
     from . import release_evidence as e
     from . import model_layout as m
     from .check_update import LEAVING, TAG, leaving, order
-    from .release_manifest import validate_manifest, evidence_published, manifest_approvals, runtimes_unified
+    from .release_manifest import main_build, validate_manifest, evidence_published, manifest_approvals, runtimes_unified
 except ImportError:
     import release_evidence as e
     import model_layout as m
     from check_update import LEAVING, TAG, leaving, order
-    from release_manifest import validate_manifest, evidence_published, manifest_approvals, runtimes_unified
+    from release_manifest import main_build, validate_manifest, evidence_published, manifest_approvals, runtimes_unified
 
 FRAGMENT_HEADINGS = {
     'Highlights': 'HIGHLIGHTS',
@@ -106,6 +106,7 @@ def held_evidence(manifest, repo_root):
 
 def supported_models_table(manifest, repo_root=None):
     held = held_evidence(manifest, repo_root)
+    build = 'test results in `updates/main.json`' if main_build(manifest) is not None else None
     rows = ['| Model | Architecture | Pack | Context | Speculative decoding | Prefix cache | Vision | Evidence |',
             '| --- | --- | --- | --- | --- | --- | --- | --- |']
     for item in manifest['models']:
@@ -113,7 +114,7 @@ def supported_models_table(manifest, repo_root=None):
                     f"{item.get('pack_format','')} | {item.get('context','')} | "
                     f"{item.get('speculative_decoding','')} | {item.get('prefix_cache','')} | "
                     f"{item.get('vision','')} | "
-                    f"{item.get('evidence','') if held is None else EVIDENCE_NOT_PUBLISHED} |")
+                    f"{build or (item.get('evidence','') if held is None else EVIDENCE_NOT_PUBLISHED)} |")
     return '\n'.join(rows)
 
 
@@ -125,11 +126,12 @@ def assets_section(manifest, repo_root=None):
         lines.append(f'- `{name}` sha256 `{digest}`')
     for name, record in sorted((manifest['engine'].get('source_archives') or {}).items()):
         lines.append(f"- `{name}` sha256 `{record['sha256']}` ({record['bytes']} bytes): engine corresponding source, "
-                     'published once for every model whose sealed approval names this digest')
+                     + ('the source of every program in this release' if main_build(manifest) is not None else
+                        'published once for every model whose sealed approval names this digest'))
     if unified is not None:
         lines.append(f"- `{unified['archive']}` sha256 `{unified['sha256']}` ({unified['bytes']} bytes): every "
-                     "model's sealed approval, runtime bundle and wrapper corresponding source, published as "
-                     'one release asset')
+                     + ("model's approval and runtime bundle; a bundle holds the launcher as source" if main_build(manifest) is not None
+                        else "model's sealed approval, runtime bundle and wrapper corresponding source, published as one release asset"))
     for item in manifest['models']:
         line = f"- {item['family']}/{item['model']} {item['version']}: approval sha256 `{item['approval_sha256']}`"
         if unified is not None:
@@ -149,6 +151,10 @@ def assets_section(manifest, repo_root=None):
 
 def provenance_section(manifest, repo_root=None):
     engine = manifest['engine']
+    if main_build(manifest) is not None:
+        return (f'- Every model runs on one engine, built from dev commit `{engine["dev_commit"]}` tree `{engine["dev_tree"]}`.\n'
+                '- This release is a copy of the tested build on `main`. `updates/main.json` at this tag holds its gate receipts and the '
+                f'digests of its quality reports; its SHA-256 is `{main_build(manifest)}`.')
     lines = [f'- Engine dev commit `{engine["dev_commit"]}` tree `{engine["dev_tree"]}`; '
              f'dev engine release tag `{engine["engine_release_tag"]}`.']
     root = Path(repo_root) if repo_root is not None else None

@@ -615,19 +615,12 @@ impl GrammarRule {
         // every stop id (not only the first): any of them ends the reply, so none may come from the mask; they are allowed below exactly
         // when the grammar is complete
         let allowed = |t: u32| t < self.trie_vocab && !self.stops.contains(&t) && mask.is_allowed(t);
-        // the tokens (other than the end) the grammar allows here: none means only the end, one means that token
-        let mut first = None;
-        let mut more = false;
-        mask.iter_set_entries(|i| {
-            let t = i as u32;
-            if allowed(t) {
-                if first.is_none() {
-                    first = Some(t);
-                } else {
-                    more = true;
-                }
-            }
-        });
+        // Set bits come in id order: the first non-stop is the fallback, a second rules out a forced token.
+        // The iterator scans backing words, so exclude padding beyond the logical mask and vocabulary.
+        let limit = mask.len().min(self.trie_vocab as usize);
+        let mut choices = mask.iter().take_while(|&t| (t as usize) < limit).filter(|t| !self.stops.contains(t));
+        let first = choices.next();
+        let more = choices.next().is_some();
         let end = || eos.ok_or_else(|| "the reply has no end-of-turn token".to_string());
         match (first, more) {
             (None, _) if accepting || self.m.is_stopped() => {
@@ -842,6 +835,27 @@ mod tests {
             Verdict::Allowed { keep, .. } => assert_eq!(keep, vec![false, false, true]),
             v => panic!("{v:?}"),
         }
+    }
+
+    #[test]
+    fn sparse_choices_skip_stops_and_fall_back_in_token_order() {
+        let mut words: Vec<_> = (0..=255u8).map(|b| vec![b]).collect();
+        words.extend((256..4096).map(|i| format!("word{i}").into_bytes()));
+        words.push(b"{\"".to_vec());
+        words.push(b"\xFF<eot>".to_vec());
+        let e = GrammarEnv::from_words(words, 4097).unwrap();
+        let m = e.compile(ResponseFormat::JsonObject.grammar().unwrap(), "response_format").unwrap();
+        // Both leading whitespace tokens are stops. The two remaining choices are far apart.
+        let open = b'{' as u32;
+        let mut r = GrammarRule::new(m, &e, false, None, vec![4097, 10, 32], Default::default());
+        let ids = [4096, 4098, u32::MAX, 32, 10, 4097];
+        assert_eq!(
+            r.verdict(&[], &ids).unwrap(),
+            Verdict::Allowed { keep: vec![true, false, false, false, false, false], otherwise: Some(open) }
+        );
+        assert_eq!(r.verdict(&[open, b'}' as u32], &ids).unwrap(), Verdict::Forced(4097));
+        r.stops.push(open);
+        assert_eq!(r.verdict(&[], &ids).unwrap(), Verdict::Forced(4096));
     }
 
     #[test]

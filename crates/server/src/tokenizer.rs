@@ -634,6 +634,17 @@ impl Tok {
         })
     }
 
+    /// Added-token spellings and ids, as `tokenizer.json` or `tekken.json` declares them. Decision-protocol prompt
+    /// construction uses the spellings both as control-injection protection and to find the checkpoint's state separator token.
+    pub fn added_tokens(&self) -> Vec<(String, u32)> {
+        let mut out: Vec<(String, u32)> = match &self.inner {
+            Model::Hf(t) => t.get_added_vocabulary().get_vocab().iter().map(|(s, &id)| (s.clone(), id)).collect(),
+            Model::Tekken(t) => t.specials().map(|(s, id)| (s.to_string(), id)).collect(),
+        };
+        out.sort();
+        out
+    }
+
     pub fn has_toks(&self) -> bool {
         self.toks.is_some()
     }

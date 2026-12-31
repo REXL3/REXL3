@@ -38,6 +38,8 @@ In scope:
 | `main` | yes: fixes land here first |
 | The latest release (`v<X.Y.Z>`) | yes, until the next release |
 | Older releases | no: upgrade to the latest release |
+| A deprecated profile (`CONTRIBUTING.md`, section 11.7) | yes, until it leaves |
+| A retired profile | no: move to the replacement its notice names |
 
 A fix ships as a new release that carries a new version of each affected runtime; the old version is withdrawn as described in
 `docs/PROMOTION.md`.

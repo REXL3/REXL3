@@ -68,11 +68,12 @@ FOREIGN_LICENCE = (
     ('MIT', re.compile(r'Permission is hereby granted, free of charge|SPDX-License-Identifier:\s*MIT\b')),
     ('Apache-2.0', re.compile(r'Licensed under the Apache License|SPDX-License-Identifier:\s*Apache-2\.0')),
     ('BSD-3-Clause', re.compile(r'Redistribution and use in source and binary forms|SPDX-License-Identifier:\s*BSD-3-Clause')),
+    ('OpenMDW-1.1', re.compile(r'OpenMDW License Agreement, version 1\.1|SPDX-License-Identifier:\s*OpenMDW-1\.1\b')),
     ('GPL/LGPL', re.compile(r'GNU (?:Lesser )?General Public License|SPDX-License-Identifier:\s*L?GPL')),
-    ('other SPDX', re.compile(r'SPDX-License-Identifier:\s*(?!AGPL-3\.0|MIT\b|Apache-2\.0|BSD-3-Clause|L?GPL)\S+')),
+    ('other SPDX', re.compile(r'SPDX-License-Identifier:\s*(?!AGPL-3\.0|MIT\b|Apache-2\.0|BSD-3-Clause|OpenMDW-1\.1\b|L?GPL)\S+')),
     ('copyright notice', re.compile(r'(?i)copyright\s+(?:\(c\)|©)')),
 )
-ALLOWED_FOREIGN = {'MIT', 'Apache-2.0', 'BSD-3-Clause', 'copyright notice'}
+ALLOWED_FOREIGN = {'MIT', 'Apache-2.0', 'BSD-3-Clause', 'OpenMDW-1.1', 'copyright notice'}
 RECEIPT_FIELDS = {
     'head': re.compile(r'^[0-9a-f]{40}$'), 'submitter': re.compile(r'^[A-Za-z0-9-]{1,39}$'),
     'runtime': re.compile(r'^[A-Za-z0-9][A-Za-z0-9._/-]*$'), 'class': re.compile(r'^[a-z0-9]+(?:-[a-z0-9]+)*$'),
@@ -284,7 +285,7 @@ def evaluate(pr, files, maintainers):
     if malformed:
         licence_fail.append('unexpected patch or line count from the API: ' + ', '.join(sorted(malformed)))
     if disallowed:
-        licence_fail.append('licence not accepted for ported code (MIT, Apache-2.0, BSD-3-Clause only): '
+        licence_fail.append('licence not accepted for ported code (MIT, Apache-2.0, BSD-3-Clause, OpenMDW-1.1 only): '
                             + ', '.join(sorted(disallowed)))
     if licence_fail:
         out('FAIL', 1, 'licence-headers', '; '.join(licence_fail))

@@ -209,6 +209,17 @@ class IntakeTests(unittest.TestCase):
         self.assertEqual(status(by_name, 'file-list'), 'FAIL')
         self.assertNotIn('file-list', run(pr(changed_files=1), [file('docs/a.md')])[0])
 
+    def test_openmdw_is_accepted_with_a_notice(self):
+        notices = file('THIRD_PARTY_NOTICES.md', status='modified')
+        for line in ('// SPDX-License-Identifier: OpenMDW-1.1', 'OpenMDW License Agreement, version 1.1 (OpenMDW-1.1)'):
+            mdw = file('crates/a/x.rs', patch=f'+{line}\n')
+            self.assertEqual(status(run(files=[mdw])[0], 'licence-headers'), 'PASS', line)
+            self.assertEqual(status(run(files=[mdw])[0], 'third-party-notices'), 'FAIL', line)
+            self.assertEqual(status(run(files=[mdw, notices])[0], 'third-party-notices'), 'PASS', line)
+        for other in ('OpenMDW-1.0', 'OpenMDW-1.10', 'CC-BY-NC-4.0'):
+            refused = file('crates/a/y.rs', patch=f'+// SPDX-License-Identifier: {other}\n')
+            self.assertEqual(status(run(files=[refused, notices])[0], 'licence-headers'), 'FAIL', other)
+
     def test_foreign_licence_needs_notice_and_gpl_is_refused(self):
         mit = file('crates/a/x.rs', patch='+// SPDX-License-Identifier: MIT\n+fn x() {}\n')
         self.assertEqual(status(run(files=[mit])[0], 'third-party-notices'), 'FAIL')

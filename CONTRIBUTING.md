@@ -519,8 +519,9 @@ branch, review and check rules above.
 ## 8. Licences, attribution, secrets
 
 - This repository is AGPL-3.0-only (`LICENSE`, `NOTICE`); contributions are accepted under the same
-  licence. Only MIT, Apache-2.0 and BSD-3-Clause code may be copied or re-expressed here, with
-  attribution; AGPL, GPL and non-commercial code is ideas only.
+  licence. Only MIT, Apache-2.0, BSD-3-Clause and OpenMDW-1.1 code may be copied or re-expressed
+  here, with attribution; OpenMDW-1.1 material also keeps a copy of its agreement and its notices of
+  origin. AGPL, GPL and non-commercial code is ideas only.
 - Tools copied from the dev repository stay byte-identical to the dev commit named in the commit
   message, except the adaptations that message states. Fix them in dev first, then re-copy.
 - A runtime release archive contains AGPL-licensed binaries. Anyone who distributes one must also
@@ -574,7 +575,7 @@ family that has not been qualified does not become a supported profile by being 
   grants the project a licence that includes the right to license your contribution under other terms. The CLA check
   (`license/cla`) reports the status on every pull request and updates as soon as you sign; a pull request merges only once it passes.
 - **No ported code.** Write your own code. Code copied, ported or translated from another project is accepted only
-  from MIT, Apache-2.0 or BSD-3-Clause sources, with the file listed and attributed in `THIRD_PARTY_NOTICES.md` in the
+  from MIT, Apache-2.0, BSD-3-Clause or OpenMDW-1.1 sources, with the file listed and attributed in `THIRD_PARTY_NOTICES.md` in the
   same pull request. The template's `No ported code` line is your attestation; CI checks licence headers and notices,
   not where code came from.
 - **AI tools** may be used; you are responsible for reviewing everything you submit, as the contributor licence

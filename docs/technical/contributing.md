@@ -31,8 +31,8 @@ Reading a receipt shows the receipt block field by field.
 - **Always on.** Speculative decoding and the prefix cache are always on. Vision is on unless it is proven not to fit.
 - **Evidence, not claims.** An exit code of 0 is not a pass: show that the checks ran and what they found. Every speed
   figure carries its method: the command, the commit, the data and the number of runs.
-- **Licences.** REXL3 is AGPL-3.0-only, and contributions are accepted under the same licence. Only MIT, Apache-2.0
-  and BSD-3-Clause code may be ported or re-expressed, with attribution in `THIRD_PARTY_NOTICES.md`.
+- **Licences.** REXL3 is AGPL-3.0-only, and contributions are accepted under the same licence. Only MIT, Apache-2.0,
+  BSD-3-Clause and OpenMDW-1.1 code may be ported or re-expressed, with attribution in `THIRD_PARTY_NOTICES.md`.
 - **No secrets** in commits, descriptions or documents.
 
 ## What a good report or proposal contains

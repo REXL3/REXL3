@@ -14,7 +14,7 @@ Issue: <!-- `#N` of the issue this addresses; required when the diff is larger t
 
 <!-- Required on every PR. The intake check reads the line below; keep its wording and tick it. -->
 
-- [ ] No ported code: nothing in this PR is copied, ported or translated from another project, except files listed in `THIRD_PARTY_NOTICES.md` under MIT, Apache-2.0 or BSD-3-Clause with their attribution
+- [ ] No ported code: nothing in this PR is copied, ported or translated from another project, except files listed in `THIRD_PARTY_NOTICES.md` under MIT, Apache-2.0, BSD-3-Clause or OpenMDW-1.1 with their attribution
 
 <!-- The contributor licence agreement is signed once, through the bot comment on your first PR; the check reports it. -->
 

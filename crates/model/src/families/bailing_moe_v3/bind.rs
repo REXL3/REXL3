@@ -9,7 +9,7 @@
 //! The same walk places every leaf: it opens the regions (see `plan::RegionKind`) and gives each tensor its offset, 256-byte
 //! aligned, in the order of the walk; the routed experts of a layer are laid out as a bank (`ExpertBank`).
 
-use super::config::{BailingConfig, KdaConfig, VisionConfig};
+use super::config::{BailingConfig, KdaConfig, LingDsparkConfig, VisionConfig};
 use super::inventory::{GroupInfo, PackInventory, TensorInfo};
 use super::plan::{Region, RegionKind};
 use super::weights::*;
@@ -146,6 +146,42 @@ impl<'a> Binder<'a> {
         self.plain_x(name, dtype, shape, Xform::None, region, category)
     }
 
+    /// Claim a plain 16-bit tensor that the pack may store as either BF16 or F16 (the Ling-3.3 CSA `w_kc` / `w_vc` and the
+    /// indexer tensors are F16 on disk in the published pack while the CSA kernels read BF16). Both are 2 bytes, but an F16
+    /// source is converted to BF16 (round-to-nearest-even) on load, so the device buffer is always true BF16.
+    fn plain_f16_bf16(&mut self, name: &str, shape: &[usize], region: RegionId, category: Category) -> PlainTensor {
+        let dtype = PlainDtype::Bf16;
+        let bytes = shape.iter().product::<usize>() as u64 * dtype.size();
+        let mut out = PlainTensor {
+            name: name.to_string(),
+            dtype,
+            shape: shape.to_vec(),
+            bytes,
+            xform: Xform::None,
+            dst_bytes: bytes,
+            src: Src { file: 0, offset: 0 },
+            dst: Dst::NONE,
+            category,
+        };
+        let Some((key, t)) = self.inv.plain.get_key_value(name) else {
+            self.problems.push(Problem::Missing { name: name.to_string(), group: false });
+            return out;
+        };
+        self.used_plain.insert(key.as_str());
+        if t.dtype != "BF16" && t.dtype != "F16" {
+            self.problems.push(Problem::Dtype { name: name.to_string(), want: "BF16 or F16", got: t.dtype.clone() });
+        } else if t.shape != shape {
+            self.problems.push(Problem::Shape { name: name.to_string(), want: shape.to_vec(), got: t.shape.clone() });
+        } else {
+            out.dtype = PlainDtype::Bf16;
+            out.xform = if t.dtype == "F16" { Xform::F16ToBf16 } else { Xform::None };
+            out.dst_bytes = out.xform.dst_bytes(bytes);
+            out.src = src(t);
+            out.dst = self.place(region, out.dst_bytes);
+        }
+        out
+    }
+
     /// Claim a plain tensor without placing it (no region, no destination): for sources that feed a fused slot (`CatQkvConv`).
     fn claim_plain(&mut self, name: &str, dtype: PlainDtype, shape: &[usize], category: Category) -> PlainTensor {
         let bytes = shape.iter().product::<usize>() as u64 * dtype.size();
@@ -280,21 +316,66 @@ impl<'a> Binder<'a> {
             },
             None => MlaQProj::Direct { q_proj: self.group(&format!("{a}q_proj"), h, heads * qk, Some(region), cat) },
         };
+        let kv_a_proj_with_mqa = self.group(&format!("{a}kv_a_proj_with_mqa"), h, m.kv_a_group_n(), Some(region), cat);
+        // kv_a_layernorm.weight stays BF16 on the GPU: kv_prep_kernel<T> reads norm_w as T (bf16), not f32.
+        let kv_a_layernorm = self.plain(&format!("{a}kv_a_layernorm.weight"), Bf16, &[kv_rank], region, cat);
+        let g_proj = self.plain(&format!("{a}g_proj.weight"), Bf16, &[heads, h], region, cat);
+        let dense = self.group(&format!("{a}dense"), heads * v, h, Some(region), cat);
+        if !self.cfg.is_csa() {
+            return MlaWeights {
+                q,
+                kv_a_proj_with_mqa,
+                kv_a_layernorm,
+                kv_b_proj: self.plain_x(
+                    &format!("{a}kv_b_proj.weight"),
+                    F16,
+                    &[heads * (nope + v), kv_rank],
+                    Xform::PackKvB,
+                    region,
+                    cat,
+                ),
+                g_proj,
+                dense,
+                csa: None,
+            };
+        }
+        // Ling-3.3 CSA: no `kv_b_proj`; the absorbed `w_kc` / `w_vc` and the 7-tensor pooled indexer replace it.
+        let csa_cfg = self.cfg.csa.expect("is_csa() implies a CSA indexer config");
+        let idx_head_dim = csa_cfg.head_dim;
+        let idx_heads = csa_cfg.n_heads;
+        let idx_ratio = csa_cfg.compress_ratio;
+        let idx_q_rank = m.q_lora_rank.unwrap_or(h);
+        let w_kc = self.plain_f16_bf16(&format!("{a}w_kc"), &[heads, nope, kv_rank], region, cat);
+        let w_vc = self.plain_f16_bf16(&format!("{a}w_vc"), &[heads, kv_rank, v], region, cat);
+        let i = format!("{a}indexer.");
+        let indexer = IndexerWeights {
+            wq_b: self.plain_f16_bf16(&format!("{i}wq_b.weight"), &[h, idx_q_rank], region, cat),
+            wk: self.plain_f16_bf16(&format!("{i}wk.weight"), &[idx_head_dim, h], region, cat),
+            wk_gate: self.plain_f16_bf16(&format!("{i}wk_gate.weight"), &[idx_head_dim, h], region, cat),
+            wk_gate_ape: self.plain_f16_bf16(&format!("{i}wk_gate_ape"), &[idx_ratio, idx_head_dim], region, cat),
+            weights_proj: self.plain_f16_bf16(&format!("{i}weights_proj.weight"), &[idx_heads, h], region, cat),
+            k_norm_weight: self.plain_f16_bf16(&format!("{i}k_norm.weight"), &[idx_head_dim], region, cat),
+            k_norm_bias: self.plain_f16_bf16(&format!("{i}k_norm.bias"), &[idx_head_dim], region, cat),
+        };
+        let placeholder = PlainTensor {
+            name: format!("{a}kv_b_proj.weight"),
+            dtype: F16,
+            shape: vec![],
+            bytes: 0,
+            xform: Xform::PackKvB,
+            dst_bytes: 0,
+            src: Src { file: 0, offset: 0 },
+            dst: Dst::NONE,
+            category: cat,
+        };
         MlaWeights {
             q,
-            kv_a_proj_with_mqa: self.group(&format!("{a}kv_a_proj_with_mqa"), h, m.kv_a_group_n(), Some(region), cat),
-            // kv_a_layernorm.weight stays BF16 on the GPU: kv_prep_kernel<T> reads norm_w as T (bf16), not f32.
-            kv_a_layernorm: self.plain(&format!("{a}kv_a_layernorm.weight"), Bf16, &[kv_rank], region, cat),
-            kv_b_proj: self.plain_x(
-                &format!("{a}kv_b_proj.weight"),
-                F16,
-                &[heads * (nope + v), kv_rank],
-                Xform::PackKvB,
-                region,
-                cat,
-            ),
-            g_proj: self.plain(&format!("{a}g_proj.weight"), Bf16, &[heads, h], region, cat),
-            dense: self.group(&format!("{a}dense"), heads * v, h, Some(region), cat),
+            kv_a_proj_with_mqa,
+            kv_a_layernorm,
+            kv_b_proj: placeholder,
+            g_proj,
+            dense,
+            csa: Some(CsaWeights { w_kc, w_vc, indexer }),
         }
     }
 
@@ -624,5 +705,244 @@ impl BailingWeights {
             }
         }
         Ok(BailingWeights { files: inv.files.clone(), regions, embed_tokens, final_norm, lm_head, layers, mtp, vision })
+    }
+}
+
+// ------------------------------------------------------------------------------------------- DSpark draft binder (Ling-3.3)
+
+/// Map a DSpark draft inventory onto [`DSparkWeights`], supporting both the released plain BF16 bundle and an EXL3-quantized
+/// draft. Each 2-D projection is an EXL3 group when the inventory carries `prefix.trellis`, otherwise a plain BF16 tensor
+/// `prefix.weight`. Fail-closed: every tensor of the inventory must be claimed exactly once.
+pub fn map_dspark(inv: &PackInventory, d: &LingDsparkConfig) -> Result<DSparkWeights, LayoutError> {
+    let mut b =
+        DSparkBinder { inv, d, problems: vec![], used_plain: BTreeSet::new(), used_groups: BTreeSet::new(), regions: vec![] };
+    for (prefix, why) in &inv.refused {
+        b.problems.push(Problem::Refused { prefix: prefix.clone(), why: why.clone() });
+    }
+    for issue in inv.issues.iter().filter(|i| !is_benign_issue(i)) {
+        b.problems.push(Problem::HeaderIssue(issue.clone()));
+    }
+    let gcat = Category::Head;
+    let global = b.region(RegionKind::Global);
+    let taps = d.target_layer_ids.len();
+    let target_proj = b.plain_bf16("dspark.target_proj.weight", &[d.hidden, taps * d.hidden], global, gcat);
+    let target_norm = b.plain_bf16("dspark.target_norm.weight", &[d.hidden], global, gcat);
+    let markov_w1 = b.plain_bf16("dspark.markov_head.markov_w1.weight", &[d.vocab, d.markov_rank], global, gcat);
+    let markov_w2 = b.plain_bf16("dspark.markov_head.markov_w2.weight", &[d.vocab, d.markov_rank], global, gcat);
+    let confidence_proj = b.plain_bf16("dspark.confidence_head.proj.weight", &[1, d.confidence_in()], global, gcat);
+    let confidence_bias = b.plain_bf16("dspark.confidence_head.proj.bias", &[1], global, gcat);
+    let final_layernorm = b.plain_bf16("dspark.final_layernorm.weight", &[d.hidden], global, gcat);
+
+    let mut layers = Vec::with_capacity(d.layers);
+    for i in 0..d.layers {
+        let l = format!("dspark.layers.{i}.");
+        let cat = Category::Decoder;
+        let region = b.region(RegionKind::Trunk(i));
+        let input_layernorm = b.plain_bf16(&format!("{l}input_layernorm.weight"), &[d.hidden], region, cat);
+        let post_attention_layernorm = b.plain_bf16(&format!("{l}post_attention_layernorm.weight"), &[d.hidden], region, cat);
+        let a = format!("{l}attention.");
+        let kda_a = d.q_lora_rank;
+        let attention = DSparkMlaWeights {
+            q_a_proj: b.proj(&format!("{a}q_a_proj"), d.hidden, kda_a, Some(region), cat),
+            q_a_layernorm: b.plain_bf16(&format!("{a}q_a_layernorm.weight"), &[kda_a], region, cat),
+            q_b_proj: b.proj(&format!("{a}q_b_proj"), kda_a, d.q_out(), Some(region), cat),
+            kv_a_proj_with_mqa: b.proj_dims(
+                &format!("{a}kv_a_proj_with_mqa"),
+                d.hidden,
+                d.kv_lora_rank + d.qk_rope_head_dim,
+                (d.kv_lora_rank + d.qk_rope_head_dim).div_ceil(128) * 128,
+                Some(region),
+                cat,
+            ),
+            kv_a_layernorm: b.plain_bf16(&format!("{a}kv_a_layernorm.weight"), &[d.kv_lora_rank], region, cat),
+            kv_b_proj: b.proj(
+                &format!("{a}kv_b_proj"),
+                d.kv_lora_rank,
+                d.heads * (d.qk_nope_head_dim + d.v_head_dim),
+                Some(region),
+                cat,
+            ),
+            dense: b.proj(&format!("{a}dense"), d.heads * d.v_head_dim, d.hidden, Some(region), cat),
+            g_proj: b.plain_proj(&format!("{a}g_proj"), d.hidden, d.heads, Some(region), cat),
+        };
+        let m = format!("{l}mlp.");
+        let router = b.plain_bf16(&format!("{m}gate.weight"), &[d.routed_experts, d.hidden], region, cat);
+        let expert_bias = b.plain_bf16_f32(&format!("{m}gate.expert_bias"), &[d.routed_experts], region, cat);
+        let eregion = b.region(RegionKind::Experts(i));
+        let rcat = Category::RoutedExpert;
+        let mut experts = Vec::with_capacity(d.routed_experts);
+        for e in 0..d.routed_experts {
+            let p = format!("{m}experts.{e}.");
+            experts.push(DSparkGatedMlp {
+                gate_proj: b.proj(&format!("{p}gate_proj"), d.hidden, d.moe_intermediate, Some(eregion), rcat),
+                up_proj: b.proj(&format!("{p}up_proj"), d.hidden, d.moe_intermediate, Some(eregion), rcat),
+                down_proj: b.proj(&format!("{p}down_proj"), d.moe_intermediate, d.hidden, Some(eregion), rcat),
+            });
+        }
+        let s = format!("{m}shared_experts.");
+        let shared = DSparkGatedMlp {
+            gate_proj: b.proj(&format!("{s}gate_proj"), d.hidden, d.moe_intermediate, Some(region), cat),
+            up_proj: b.proj(&format!("{s}up_proj"), d.hidden, d.moe_intermediate, Some(region), cat),
+            down_proj: b.proj(&format!("{s}down_proj"), d.moe_intermediate, d.hidden, Some(region), cat),
+        };
+        layers.push(DSparkLayerWeights {
+            index: i,
+            input_layernorm,
+            post_attention_layernorm,
+            attention,
+            mlp: DSparkMlpWeights { router, expert_bias, experts, shared },
+        });
+    }
+    for name in inv.plain.keys().filter(|n| !b.used_plain.contains(n.as_str())) {
+        b.problems.push(Problem::Unexpected { name: name.clone(), group: false });
+    }
+    for name in inv.groups.keys().filter(|n| !b.used_groups.contains(n.as_str())) {
+        b.problems.push(Problem::Unexpected { name: name.clone(), group: true });
+    }
+    if !b.problems.is_empty() {
+        return Err(LayoutError { problems: b.problems });
+    }
+    let mut regions = b.regions;
+    for r in &mut regions {
+        r.bytes = align_up(r.bytes);
+    }
+    Ok(DSparkWeights {
+        files: inv.files.clone(),
+        regions,
+        target_proj,
+        target_norm,
+        markov_w1,
+        markov_w2,
+        confidence_proj,
+        confidence_bias,
+        final_layernorm,
+        layers,
+    })
+}
+
+struct DSparkBinder<'a> {
+    inv: &'a PackInventory,
+    d: &'a LingDsparkConfig,
+    problems: Vec<Problem>,
+    used_plain: BTreeSet<&'a str>,
+    used_groups: BTreeSet<&'a str>,
+    regions: Vec<Region>,
+}
+
+impl<'a> DSparkBinder<'a> {
+    fn region(&mut self, kind: RegionKind) -> RegionId {
+        let id = self.regions.len() as RegionId;
+        self.regions.push(Region { id, kind, bytes: 0 });
+        id
+    }
+    fn place(&mut self, region: RegionId, bytes: u64) -> Dst {
+        let r = &mut self.regions[region as usize];
+        let offset = align_up(r.bytes);
+        r.bytes = offset + bytes;
+        Dst { region, offset }
+    }
+    fn plain_bf16(&mut self, name: &str, shape: &[usize], region: RegionId, category: Category) -> PlainTensor {
+        self.plain_typed(name, PlainDtype::Bf16, shape, region, category)
+    }
+    fn plain_bf16_f32(&mut self, name: &str, shape: &[usize], region: RegionId, category: Category) -> PlainTensor {
+        self.plain_typed(name, PlainDtype::F32, shape, region, category)
+    }
+    fn plain_typed(
+        &mut self,
+        name: &str,
+        dtype: PlainDtype,
+        shape: &[usize],
+        region: RegionId,
+        category: Category,
+    ) -> PlainTensor {
+        let bytes = shape.iter().product::<usize>() as u64 * dtype.size();
+        let mut out = PlainTensor {
+            name: name.to_string(),
+            dtype,
+            shape: shape.to_vec(),
+            bytes,
+            xform: Xform::None,
+            dst_bytes: bytes,
+            src: Src { file: 0, offset: 0 },
+            dst: Dst::NONE,
+            category,
+        };
+        let Some((key, t)) = self.inv.plain.get_key_value(name) else {
+            self.problems.push(Problem::Missing { name: name.to_string(), group: false });
+            return out;
+        };
+        self.used_plain.insert(key.as_str());
+        if t.dtype != dtype.name() {
+            self.problems.push(Problem::Dtype { name: name.to_string(), want: dtype.name(), got: t.dtype.clone() });
+        } else if t.shape != shape {
+            self.problems.push(Problem::Shape { name: name.to_string(), want: shape.to_vec(), got: t.shape.clone() });
+        } else {
+            out.src = src(t);
+            out.dst = self.place(region, out.dst_bytes);
+        }
+        out
+    }
+    /// Bind a 2-D projection: EXL3 when the inventory has the group `prefix`, else plain BF16 `prefix.weight`.
+    fn proj(&mut self, prefix: &str, k: usize, n: usize, region: Option<RegionId>, category: Category) -> DSparkProj {
+        self.proj_dims(prefix, k, n, n, region, category)
+    }
+    /// As [`DSparkBinder::proj`], with a distinct group N: `kv_a_proj_with_mqa` is `576` plain BF16 but padded to `640` in
+    /// an EXL3 group (the Hadamard blocks need multiples of 128).
+    fn proj_dims(
+        &mut self,
+        prefix: &str,
+        k: usize,
+        n_plain: usize,
+        n_group: usize,
+        region: Option<RegionId>,
+        category: Category,
+    ) -> DSparkProj {
+        if let Some((key, g)) = self.inv.groups.get_key_value(prefix) {
+            self.used_groups.insert(key.as_str());
+            let none = Exl3Part { bytes: 0, src: Src { file: 0, offset: 0 }, dst: Dst::NONE };
+            let mut out = Exl3Linear {
+                prefix: prefix.to_string(),
+                k,
+                n: n_group,
+                bits: gb_exl3::Bits::from_twice(2).expect("2 is a width"),
+                codebook: gb_exl3::Codebook::Mul1,
+                trellis: none,
+                suh: none,
+                svh: none,
+                marker: None,
+                category,
+            };
+            if (g.k, g.n) != (k, n_group) {
+                self.problems.push(Problem::GroupShape { prefix: prefix.to_string(), want: (k, n_group), got: (g.k, g.n) });
+                return DSparkProj::Exl3(out);
+            }
+            if let Some(why) = unsupported(g) {
+                self.problems.push(Problem::Unsupported { prefix: prefix.to_string(), why });
+                return DSparkProj::Exl3(out);
+            }
+            let part = |t: &TensorInfo| Exl3Part { bytes: t.bytes, src: src(t), dst: Dst::NONE };
+            out.bits = g.bits;
+            out.codebook = g.codebook;
+            out.trellis = part(&g.trellis);
+            out.suh = part(&g.in_scale);
+            out.svh = part(&g.out_scale);
+            out.marker = g.marker.as_ref().map(|m| (src(m), m.bytes));
+            if let Some(r) = region {
+                out.trellis.dst = self.place(r, out.trellis.bytes);
+                out.suh.dst = self.place(r, out.suh.bytes);
+                out.svh.dst = self.place(r, out.svh.bytes);
+            }
+            DSparkProj::Exl3(out)
+        } else {
+            let name = format!("{prefix}.weight");
+            let r = region.unwrap_or_else(|| self.region(RegionKind::Global));
+            DSparkProj::Plain(self.plain_bf16(&name, &[n_plain, k], r, category))
+        }
+    }
+    /// A projection that stays plain BF16 even in a quantized draft (the 64-head `g_proj` is not a Hadamard multiple).
+    fn plain_proj(&mut self, prefix: &str, k: usize, n: usize, region: Option<RegionId>, category: Category) -> DSparkProj {
+        let name = format!("{prefix}.weight");
+        let r = region.unwrap_or_else(|| self.region(RegionKind::Global));
+        DSparkProj::Plain(self.plain_bf16(&name, &[n, k], r, category))
     }
 }

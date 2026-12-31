@@ -72,6 +72,9 @@ pub enum Xform {
     None,
     /// bf16 widened to fp32 (an RMSNorm gamma).
     Bf16ToF32,
+    /// fp16 narrowed to bf16 (round-to-nearest-even) on load: the Ling-3.3 `w_kc` / `w_vc` and indexer tensors are F16 on
+    /// disk in the published pack but the CSA kernels read BF16.
+    F16ToBf16,
     /// `kv_b_proj` fp16 `[heads * (nope + v), kv_lora_rank]` split per head and packed into `W_UK` and transposed `W_UV` for the MLA
     /// kernels (`gb_cuda::mla::pack_kv_b`): the same number of bytes, `uk` first, then `uvt`.
     PackKvB,
@@ -84,7 +87,7 @@ impl Xform {
     pub fn dst_bytes(self, src_bytes: u64) -> u64 {
         match self {
             Xform::Bf16ToF32 => src_bytes * 2,
-            Xform::None | Xform::PackKvB | Xform::CatQkvConv => src_bytes,
+            Xform::None | Xform::F16ToBf16 | Xform::PackKvB | Xform::CatQkvConv => src_bytes,
         }
     }
 }
@@ -181,7 +184,52 @@ impl MlaQProj {
     }
 }
 
-/// Gated MLA (9 trunk layers + the MTP layer; 7 + the MTP layer for Ling-3.2).
+/// The Ling-3.3 CSA indexer of one attention layer (`attention.indexer.*`): 7 plain bf16/f16 tensors, bound as stored.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IndexerWeights {
+    /// `wq_b`: `[hidden, q_lora_rank]` (`[4096, 1536]`).
+    pub wq_b: PlainTensor,
+    /// `wk`: `[index_head_dim, hidden]` (`[128, 4096]`).
+    pub wk: PlainTensor,
+    /// `wk_gate`: `[index_head_dim, hidden]`.
+    pub wk_gate: PlainTensor,
+    /// `wk_gate_ape`: `[compress_ratio, index_head_dim]` (`[4, 128]`).
+    pub wk_gate_ape: PlainTensor,
+    /// `weights_proj`: `[index_n_heads, hidden]` (`[32, 4096]`).
+    pub weights_proj: PlainTensor,
+    /// `k_norm.weight`: `[index_head_dim]`.
+    pub k_norm_weight: PlainTensor,
+    /// `k_norm.bias`: `[index_head_dim]`.
+    pub k_norm_bias: PlainTensor,
+}
+
+impl IndexerWeights {
+    pub fn plain_tensors(&self) -> Vec<&PlainTensor> {
+        vec![&self.wq_b, &self.wk, &self.wk_gate, &self.wk_gate_ape, &self.weights_proj, &self.k_norm_weight, &self.k_norm_bias]
+    }
+}
+
+/// The Ling-3.3 CSA attention weights: the absorbed `w_kc` / `w_vc` projections and the pooled indexer. Replaces the legacy
+/// dense Gated MLA `kv_b_proj` on the 9 CSA layers; `g_proj`, `dense`, `q` and `kv_a` are shared with the legacy path.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CsaWeights {
+    /// `w_kc`: `[heads, qk_nope_head_dim, kv_lora_rank]` (`[64, 128, 512]`) bf16.
+    pub w_kc: PlainTensor,
+    /// `w_vc`: `[heads, kv_lora_rank, v_head_dim]` (`[64, 512, 128]`) bf16.
+    pub w_vc: PlainTensor,
+    pub indexer: IndexerWeights,
+}
+
+impl CsaWeights {
+    pub fn plain_tensors(&self) -> Vec<&PlainTensor> {
+        let mut v = vec![&self.w_kc, &self.w_vc];
+        v.extend(self.indexer.plain_tensors());
+        v
+    }
+}
+
+/// Gated MLA (9 trunk layers + the MTP layer; 7 + the MTP layer for Ling-3.2). On a Ling-3.3 CSA pack `csa` is `Some` and
+/// `kv_b_proj` is a zero-byte placeholder (no `kv_b_proj` tensor exists in the pack); on the legacy packs `csa` is `None`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MlaWeights {
     pub q: MlaQProj,
@@ -189,12 +237,15 @@ pub struct MlaWeights {
     pub kv_a_proj_with_mqa: Exl3Linear,
     /// bf16 `[kv_lora_rank]`.
     pub kv_a_layernorm: PlainTensor,
-    /// fp16 `[heads x (qk_nope_head_dim + v_head_dim), kv_lora_rank]` (packed into `W_UK` / `W_UV`).
+    /// fp16 `[heads x (qk_nope_head_dim + v_head_dim), kv_lora_rank]` (packed into `W_UK` / `W_UV`). Placeholder (0 bytes,
+    /// `Dst::NONE`) on a CSA layer.
     pub kv_b_proj: PlainTensor,
     /// bf16 `[heads, hidden]` head-wise sigmoid gate.
     pub g_proj: PlainTensor,
     /// `[heads x v_head_dim -> hidden]`.
     pub dense: Exl3Linear,
+    /// The Ling-3.3 CSA weights (`w_kc`, `w_vc`, indexer); `None` on the legacy dense Gated MLA.
+    pub csa: Option<CsaWeights>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -411,7 +462,7 @@ pub enum Leaf<'a> {
 
 impl BailingWeights {
     /// Visit every leaf (a plain tensor, an EXL3 group, or a fused conv1d) exactly once.
-    pub fn visit(&self, f: &mut impl FnMut(Leaf<'_>)) {
+    pub fn visit(&self, f: &mut dyn FnMut(Leaf<'_>)) {
         f(Leaf::Plain(&self.embed_tokens));
         f(Leaf::Plain(&self.final_norm));
         f(Leaf::Exl3(&self.lm_head));
@@ -434,7 +485,7 @@ impl BailingWeights {
 }
 
 impl BailingLayerWeights {
-    fn visit<'a>(&'a self, f: &mut impl FnMut(Leaf<'a>)) {
+    fn visit<'a>(&'a self, f: &mut dyn FnMut(Leaf<'a>)) {
         f(Leaf::Plain(&self.input_layernorm));
         f(Leaf::Plain(&self.post_attention_layernorm));
         match &self.mixer {
@@ -460,7 +511,14 @@ impl BailingLayerWeights {
                 }
                 f(Leaf::Exl3(&m.kv_a_proj_with_mqa));
                 f(Leaf::Plain(&m.kv_a_layernorm));
-                f(Leaf::Plain(&m.kv_b_proj));
+                match &m.csa {
+                    None => f(Leaf::Plain(&m.kv_b_proj)),
+                    Some(c) => {
+                        for t in c.plain_tensors() {
+                            f(Leaf::Plain(t));
+                        }
+                    }
+                }
                 f(Leaf::Plain(&m.g_proj));
                 f(Leaf::Exl3(&m.dense));
             }
@@ -493,6 +551,146 @@ impl BailingLayerWeights {
         match &self.ffn {
             FfnWeights::Moe(m) => m.experts.experts.len() * 3 + if m.shared.is_some() { 3 } else { 0 },
             _ => 0,
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------- DSpark draft weights (Ling-3.3)
+
+/// One DSpark draft linear: a plain BF16 tensor (the released `Ling-3.3-flash-dspark` bundle) or an EXL3 group (a quantized
+/// draft). Both bind the same logical `[n, k]` projection.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DSparkProj {
+    Plain(PlainTensor),
+    Exl3(Exl3Linear),
+}
+
+impl DSparkProj {
+    pub fn bytes(&self) -> u64 {
+        match self {
+            DSparkProj::Plain(t) => t.dst_bytes,
+            DSparkProj::Exl3(g) => g.weight_bytes(),
+        }
+    }
+    fn visit<'a>(&'a self, f: &mut dyn FnMut(Leaf<'a>)) {
+        match self {
+            DSparkProj::Plain(t) => f(Leaf::Plain(t)),
+            DSparkProj::Exl3(g) => f(Leaf::Exl3(g)),
+        }
+    }
+}
+
+/// One DSpark gated MLP (shared expert or one routed expert).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DSparkGatedMlp {
+    pub gate_proj: DSparkProj,
+    pub up_proj: DSparkProj,
+    pub down_proj: DSparkProj,
+}
+
+impl DSparkGatedMlp {
+    fn visit<'a>(&'a self, f: &mut dyn FnMut(Leaf<'a>)) {
+        self.gate_proj.visit(f);
+        self.up_proj.visit(f);
+        self.down_proj.visit(f);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DSparkMlaWeights {
+    pub q_a_proj: DSparkProj,
+    pub q_a_layernorm: PlainTensor,
+    pub q_b_proj: DSparkProj,
+    pub kv_a_proj_with_mqa: DSparkProj,
+    pub kv_a_layernorm: PlainTensor,
+    pub kv_b_proj: DSparkProj,
+    pub dense: DSparkProj,
+    pub g_proj: DSparkProj,
+}
+
+impl DSparkMlaWeights {
+    fn visit<'a>(&'a self, f: &mut dyn FnMut(Leaf<'a>)) {
+        self.q_a_proj.visit(f);
+        f(Leaf::Plain(&self.q_a_layernorm));
+        self.q_b_proj.visit(f);
+        self.kv_a_proj_with_mqa.visit(f);
+        f(Leaf::Plain(&self.kv_a_layernorm));
+        self.kv_b_proj.visit(f);
+        self.dense.visit(f);
+        self.g_proj.visit(f);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DSparkMlpWeights {
+    pub router: PlainTensor,
+    pub expert_bias: PlainTensor,
+    pub experts: Vec<DSparkGatedMlp>,
+    pub shared: DSparkGatedMlp,
+}
+
+impl DSparkMlpWeights {
+    fn visit<'a>(&'a self, f: &mut dyn FnMut(Leaf<'a>)) {
+        f(Leaf::Plain(&self.router));
+        f(Leaf::Plain(&self.expert_bias));
+        for e in &self.experts {
+            e.visit(f);
+        }
+        self.shared.visit(f);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DSparkLayerWeights {
+    pub index: usize,
+    pub input_layernorm: PlainTensor,
+    pub post_attention_layernorm: PlainTensor,
+    pub attention: DSparkMlaWeights,
+    pub mlp: DSparkMlpWeights,
+}
+
+impl DSparkLayerWeights {
+    fn visit<'a>(&'a self, f: &mut dyn FnMut(Leaf<'a>)) {
+        f(Leaf::Plain(&self.input_layernorm));
+        f(Leaf::Plain(&self.post_attention_layernorm));
+        self.attention.visit(f);
+        self.mlp.visit(f);
+    }
+}
+
+/// The typed description of the external DSpark draft (`dspark/model.safetensors.index.json` or
+/// `draft_model.safetensors.index.json`): 3 Gated-MLA + SWA-2048 + MoE layers, the 3-tap `target_proj` / `target_norm`, the
+/// Markov head and the confidence head. Supports plain BF16 and EXL3-quantized drafts (each 2-D projection may be either).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DSparkWeights {
+    pub files: Vec<String>,
+    pub regions: Vec<Region>,
+    pub target_proj: PlainTensor,
+    pub target_norm: PlainTensor,
+    pub markov_w1: PlainTensor,
+    pub markov_w2: PlainTensor,
+    pub confidence_proj: PlainTensor,
+    pub confidence_bias: PlainTensor,
+    pub final_layernorm: PlainTensor,
+    pub layers: Vec<DSparkLayerWeights>,
+}
+
+impl DSparkWeights {
+    /// Total device bytes of every leaf (sum of the placed regions, no sidecar).
+    pub fn weight_bytes(&self) -> u64 {
+        self.regions.iter().map(|r| r.bytes).sum()
+    }
+
+    pub fn visit(&self, f: &mut dyn FnMut(Leaf<'_>)) {
+        f(Leaf::Plain(&self.target_proj));
+        f(Leaf::Plain(&self.target_norm));
+        f(Leaf::Plain(&self.markov_w1));
+        f(Leaf::Plain(&self.markov_w2));
+        f(Leaf::Plain(&self.confidence_proj));
+        f(Leaf::Plain(&self.confidence_bias));
+        f(Leaf::Plain(&self.final_layernorm));
+        for l in &self.layers {
+            l.visit(f);
         }
     }
 }

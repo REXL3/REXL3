@@ -15,12 +15,240 @@ use crate::hostmem;
 use crate::pack::PackError;
 use crate::plan::{CacheRequest, MemoryPlan};
 use crate::serve::{gib, memory_options, ServeOptions, VisionService};
-use gb_engine::{boot, Drafter, Engine, EngineConfig, NoDrafts};
+use gb_engine::score::{RowRecords, ScoreStep};
+use gb_engine::{
+    boot, Backend, BackendError, CutStep, Drafter, Engine, EngineConfig, FreePages, FullRow, FullRows, GraphTelemetry, ImageSpan,
+    NoDrafts, PrefillStep, PrefixHandle, PrefixStore, Proposal, ProposeRequest, RowAt, RowLimit, RowOutput, RowRequest,
+    StepBudgetSource, TreeRequest,
+};
+use gb_sampling::Sampling;
 use gb_sched::{CostModel, MemoryProfile, ModelMemory};
 use std::sync::Arc;
 
 /// The Bailing engine, before its type is erased.
-pub type BailingEngine = Engine<BailingBackend>;
+pub type BailingEngine = Engine<BailingCopyBackend>;
+
+/// The Bailing backend plus the verbatim suffix copy continuation (`REXL3_DSPARK_COPY`, see [`super::dspark::SuffixCopy`]).
+///
+/// The engine hands a backend's `propose` the sequence's full token history, but the DSpark drafter (`dspark.rs`) is called
+/// through `model.rs` with only the anchor token and the committed count. This thin wrapper is the one place in the family
+/// that sees `tokens` on a draft call (`propose` receives `tokens: &[u32]`), so it extends the DSpark proposal with up to
+/// the engine's `max_drafts` ceiling of verbatim tokens continuing an earlier occurrence of the draft's suffix in the prompt
+/// + generated history. The host cost is ~0.02 ms; every added token is verified by the target trunk exactly like a DSpark
+/// draft, so acceptance stays 100% lossless.
+pub struct BailingCopyBackend {
+    inner: BailingBackend,
+    copy: Option<Vec<super::dspark::SuffixCopy>>,
+}
+
+impl BailingCopyBackend {
+    fn reset_copy(&mut self, slot: usize) {
+        if let Some(v) = self.copy.as_mut() {
+            if let Some(c) = v.get_mut(slot) {
+                c.reset();
+            }
+        }
+    }
+}
+
+impl Backend for BailingCopyBackend {
+    fn set_prefill_row_limit(&mut self, rows: Option<usize>) -> RowLimit {
+        self.inner.set_prefill_row_limit(rows)
+    }
+    fn step_budget(&self) -> StepBudgetSource {
+        self.inner.step_budget()
+    }
+    fn quiesce(&mut self) -> Result<(), String> {
+        self.inner.quiesce()
+    }
+    fn score_rows_supported(&self) -> bool {
+        self.inner.score_rows_supported()
+    }
+    fn score_begin(&mut self, slot: usize, all_rows: bool) {
+        self.inner.score_begin(slot, all_rows);
+    }
+    fn take_score_records(&mut self, slot: usize) -> Option<RowRecords> {
+        self.inner.take_score_records(slot)
+    }
+    fn score_slice(&mut self, slot: usize, prompt: &[u32], done: usize, cuts: &[usize]) -> Result<ScoreStep, BackendError> {
+        self.inner.score_slice(slot, prompt, done, cuts)
+    }
+    fn vocab_size(&self) -> usize {
+        self.inner.vocab_size()
+    }
+    fn full_rows(&self) -> FullRows {
+        self.inner.full_rows()
+    }
+    fn full_row(&mut self, at: RowAt) -> FullRow {
+        self.inner.full_row(at)
+    }
+    fn watch_full_rows(&mut self, slot: usize, on: bool) {
+        self.inner.watch_full_rows(slot, on);
+    }
+    fn take_error(&mut self) -> Option<BackendError> {
+        self.inner.take_error()
+    }
+    fn prefill(&mut self, slot: usize, start: u64, tokens: &[u32], candidates: usize) -> RowOutput {
+        if start == 0 {
+            self.reset_copy(slot);
+        }
+        self.inner.prefill(slot, start, tokens, candidates)
+    }
+    fn prefill_piece(&mut self, slot: usize, start: u64, tokens: &[u32], total: usize, candidates: usize) -> RowOutput {
+        if start == 0 {
+            self.reset_copy(slot);
+        }
+        self.inner.prefill_piece(slot, start, tokens, total, candidates)
+    }
+    fn step(&mut self, reqs: &[RowRequest], candidates: usize) -> Vec<Vec<RowOutput>> {
+        self.inner.step(reqs, candidates)
+    }
+    fn commit(&mut self, slot: usize, keep: usize) {
+        self.inner.commit(slot, keep);
+    }
+    fn supports_trees(&self) -> bool {
+        self.inner.supports_trees()
+    }
+    fn step_tree(&mut self, reqs: &[TreeRequest], candidates: usize) -> Vec<Vec<RowOutput>> {
+        self.inner.step_tree(reqs, candidates)
+    }
+    fn step_tree_verified(&mut self, reqs: &[TreeRequest], candidates: usize, greedy: &[bool]) -> Vec<Vec<RowOutput>> {
+        self.inner.step_tree_verified(reqs, candidates, greedy)
+    }
+    fn commit_path(&mut self, slot: usize, path: &[usize]) {
+        self.inner.commit_path(slot, path);
+    }
+    fn release(&mut self, slot: usize) {
+        self.inner.release(slot);
+        self.reset_copy(slot);
+    }
+    fn propose(&mut self, slot: usize, tokens: &[u32], sampling: &Sampling, max: usize) -> Option<Vec<u32>> {
+        let native = self.inner.propose(slot, tokens, sampling, max);
+        let Some(copy) = self.copy.as_mut() else { return native };
+        let mut draft = native.unwrap_or_default();
+        if draft.len() > max {
+            draft.truncate(max);
+        }
+        if draft.len() < max {
+            if let Some(c) = copy.get_mut(slot) {
+                let extra = c.continuation(tokens, &draft, max - draft.len());
+                draft.extend(extra);
+            }
+        }
+        if draft.is_empty() {
+            None
+        } else {
+            Some(draft)
+        }
+    }
+    /// `propose` for a whole speculative round: the inner backend batches DSpark's `lm_head` across the active slots
+    /// (one read of the 483 MiB head instead of one per slot), and this wrapper applies the same verbatim suffix copy
+    /// continuation per stream that `propose` appends. A single active stream keeps the exact single-slot path.
+    fn propose_batch(&mut self, reqs: &[ProposeRequest]) -> Vec<Option<Vec<u32>>> {
+        let mut natives = self.inner.propose_batch(reqs);
+        let Some(copy) = self.copy.as_mut() else { return natives };
+        for (i, r) in reqs.iter().enumerate() {
+            let native = natives[i].take();
+            let mut draft = native.unwrap_or_default();
+            if draft.len() > r.max {
+                draft.truncate(r.max);
+            }
+            if draft.len() < r.max {
+                if let Some(c) = copy.get_mut(r.slot) {
+                    let extra = c.continuation(r.tokens, &draft, r.max - draft.len());
+                    draft.extend(extra);
+                }
+            }
+            natives[i] = if draft.is_empty() { None } else { Some(draft) };
+        }
+        natives
+    }
+    /// Scored proposal for the tree round: forwards the inner backend's `Proposal` (keeping the DSpark top-4
+    /// `Lattice` intact) and applies the same optional verbatim suffix copy continuation to the tokens only.
+    fn propose_batch_scored(&mut self, reqs: &[ProposeRequest]) -> Vec<Option<Proposal>> {
+        let mut natives = self.inner.propose_batch_scored(reqs);
+        let Some(copy) = self.copy.as_mut() else { return natives };
+        for (i, r) in reqs.iter().enumerate() {
+            let Some(p) = natives[i].as_mut() else { continue };
+            let mut draft = std::mem::take(&mut p.tokens);
+            if draft.len() > r.max {
+                draft.truncate(r.max);
+            }
+            if draft.len() < r.max {
+                if let Some(c) = copy.get_mut(r.slot) {
+                    let extra = c.continuation(r.tokens, &draft, r.max - draft.len());
+                    draft.extend(extra);
+                }
+            }
+            p.tokens = draft;
+            if p.tokens.is_empty() {
+                natives[i] = None;
+            }
+        }
+        natives
+    }
+    fn prefix_store(&self) -> PrefixStore {
+        self.inner.prefix_store()
+    }
+    fn prefix_cut_align(&self) -> usize {
+        self.inner.prefix_cut_align()
+    }
+    fn prefix_path(&self, total: usize) -> Option<u32> {
+        self.inner.prefix_path(total)
+    }
+    fn prefix_free_snapshots(&self) -> usize {
+        self.inner.prefix_free_snapshots()
+    }
+    fn prefix_restore(&mut self, slot: usize, handle: &PrefixHandle, len: usize) -> Result<(), String> {
+        let r = self.inner.prefix_restore(slot, handle, len);
+        if r.is_ok() {
+            self.reset_copy(slot);
+        }
+        r
+    }
+    fn prefix_release(&mut self, handle: PrefixHandle) {
+        self.inner.prefix_release(handle);
+    }
+    fn prefill_slice(
+        &mut self,
+        slot: usize,
+        prompt: &[u32],
+        images: &[ImageSpan],
+        done: usize,
+        candidates: usize,
+    ) -> PrefillStep {
+        if done == 0 {
+            self.reset_copy(slot);
+        }
+        self.inner.prefill_slice(slot, prompt, images, done, candidates)
+    }
+    fn prefill_slice_cuts(
+        &mut self,
+        slot: usize,
+        prompt: &[u32],
+        images: &[ImageSpan],
+        done: usize,
+        candidates: usize,
+        cuts: &[usize],
+    ) -> CutStep {
+        if done == 0 {
+            self.reset_copy(slot);
+        }
+        self.inner.prefill_slice_cuts(slot, prompt, images, done, candidates, cuts)
+    }
+    fn prefill_mm(&mut self, slot: usize, start: u64, tokens: &[u32], images: &[ImageSpan], candidates: usize) -> RowOutput {
+        if start == 0 {
+            self.reset_copy(slot);
+        }
+        self.inner.prefill_mm(slot, start, tokens, images, candidates)
+    }
+    fn graph_counters(&self) -> GraphTelemetry {
+        self.inner.graph_counters()
+    }
+    fn prefix_free_pages(&self) -> FreePages {
+        self.inner.prefix_free_pages()
+    }
+}
 
 fn cost_model(with_mtp: bool) -> CostModel {
     let rows = super::alloc::WINDOW_ROWS;
@@ -38,6 +266,9 @@ pub fn build_engine(o: &ServeOptions) -> Result<BailingEngine, ModelError> {
     boot::fact("ling_contract", c.id().to_string());
     let cfg = BailingConfig::from_dir(&o.model_dir).map_err(ModelError::Config)?;
     let with_mtp = o.drafting && o.spec.uses_mtp() && cfg.has_mtp();
+    // Ling-3.3 external DSpark draft: loaded when the pack ships `dspark_config` + a draft index on disk and the run
+    // asks to speculate (`--spec auto|mtp`). Kept alongside a target's own NextN layer when both are present.
+    let with_dspark = o.drafting && o.spec.uses_mtp() && cfg.dspark.is_some() && super::dspark::draft_dir(&o.model_dir).is_some();
 
     let ck = gb_exl3::checkpoint::scan(&o.model_dir, false).map_err(|e| ModelError::Pack(PackError::Io(e.to_string())))?;
     let inv = PackInventory::from_checkpoint(&ck).map_err(|e| ModelError::Config(format!("pack inventory: {e}")))?;
@@ -49,6 +280,13 @@ pub fn build_engine(o: &ServeOptions) -> Result<BailingEngine, ModelError> {
     boot::fact("target_layers", cfg.layers.len().to_string());
     let target_fp = crate::fingerprint::fingerprint(&ck);
     boot::fact("target_fingerprint", target_fp.clone());
+    // Drop any safetensors page cache left by an earlier boot/benchmark (and the draft subdir) before the plan reads
+    // `MemAvailable`: on unified memory those pages compete with the 105.6 GiB pack's CUDA regions (DeepSeek-V4.1's
+    // `evict_safetensors_page_cache` pattern). The scan above read only headers; this also covers a warm cache from before.
+    super::load::evict_pack_page_cache(&o.model_dir);
+    if let Some(draft_dir) = super::dspark::draft_dir(&o.model_dir) {
+        super::load::evict_pack_page_cache(&draft_dir);
+    }
     // The scan's records are done with once the pack is mapped: drop them and hand the freed heap back before `MemAvailable` is read
     // (`release_freed_heap`), so the plan is sized from the memory the box really has.
     drop(inv);
@@ -70,14 +308,18 @@ pub fn build_engine(o: &ServeOptions) -> Result<BailingEngine, ModelError> {
         h.available = h.available.saturating_sub(weights_bytes);
     }
     let cuda_free = (cuda_free as u64).saturating_sub(weights_bytes);
+    let requested_slots = o.slots.max(1);
+    // Unified-memory (`integrated`) multi-slot boots need more OS headroom than the single-slot 1 GiB floor: see
+    // `family_floor_bytes_slots` (the `--slots 2` / `--slots 4` Linux OOM-killer fix on 1x DGX Spark).
+    let integrated = hostmem::device_integrated();
     // main's helper, unchanged (`hostmem::planning_free_exact`): this family plans from the host's MemAvailable to the byte. The
     // device-aware form (`planning_free_exact_on`) is identical on an integrated GB10 and changes the plan on a discrete card,
     // which is outside this change and untested on such a device.
-    let free = hostmem::planning_free_exact(cuda_free, host.as_ref()).saturating_sub(BOOT_OVERHEAD_BYTES);
-    let requested_slots = o.slots.max(1);
+    let free =
+        hostmem::planning_free_exact(cuda_free, host.as_ref()).saturating_sub(boot_overhead_bytes(integrated, requested_slots));
     let in_place = super::load::embed_in_place();
     let kv_tokens_cap = o.kv_tokens.unwrap_or(o.max_model_len) as u64;
-    let floor_bytes = family_floor_bytes(o.floor_bytes);
+    let floor_bytes = family_floor_bytes_slots(o.floor_bytes, requested_slots, integrated);
     let snapshot_bytes = super::backend::snapshot_fixed_bytes(&cfg, with_mtp);
     // The spill store (NVMe prefix cache): probed before the plan so the planner sizes the cache from the disk quota
     // (`--prefix-cache-mib` when given, else `min(free_disk / 4, 64 GiB)`) and prices only its staging buffer in RAM.
@@ -98,7 +340,10 @@ pub fn build_engine(o: &ServeOptions) -> Result<BailingEngine, ModelError> {
         None
     };
     let requested_window = o.max_model_len as u64;
-    let base = memory_options(o, with_mtp);
+    // The family's `MemoryOptions::mtp` means "speculating": DSpark is an external draft with no trunk NextN layer
+    // (`with_mtp == false` on Ling-3.3), so it must still turn on the drafter state/scratch pricing in the profile.
+    let speculating = with_mtp || with_dspark;
+    let base = memory_options(o, speculating);
     let at = |rows: usize| profile_at(&cfg, &base, rows);
     let inputs = PlanInputs {
         cfg: &cfg,
@@ -112,7 +357,7 @@ pub fn build_engine(o: &ServeOptions) -> Result<BailingEngine, ModelError> {
         snapshot_bytes,
         window_tokens: requested_window,
         in_place,
-        with_mtp,
+        with_mtp: speculating,
         spill: spill.clone(),
     };
     let fit = plan_boot_to_fit(&inputs, FIT_MIN_WINDOW_TOKENS).map_err(|e| ModelError::Config(e.to_string()))?;
@@ -194,7 +439,26 @@ pub fn build_engine(o: &ServeOptions) -> Result<BailingEngine, ModelError> {
     // `page_blocks` are not device pages here but the host budget of those copies: one plan page is exactly one 256-token copy (the
     // test `one_plan_page_is_one_mla_copy_of_256_tokens`). Adding them to the pool, as before, allocated device pages nothing used.
     let kv_tokens = plan.kv_blocks * 256;
-    let model = BailingModel::new(cfg.clone(), dev, loaded.embedding, slots, kv_tokens, with_mtp, mem_opts.prefill_rows)?;
+    let mut model = BailingModel::new(cfg.clone(), dev, loaded.embedding, slots, kv_tokens, with_mtp, mem_opts.prefill_rows)?;
+    // Load the DSpark draft (BF16 or EXL3) and attach it to the model when speculating with it.
+    if with_dspark {
+        if let Some(dcfg) = cfg.dspark.as_ref() {
+            let w = super::dspark::LingDsparkWeights::from_dir(&o.model_dir, dcfg)
+                .map_err(ModelError::Config)?
+                .ok_or_else(|| ModelError::Config("dspark: no draft index found after probe".into()))?;
+            let regions = super::load::load_dspark(&o.model_dir, &w, &mut |_, _| {})?
+                .ok_or_else(|| ModelError::Config("dspark: no draft regions loaded".into()))?;
+            let dev = w.build_device(regions, &model.stream).map_err(ModelError::Config)?;
+            let drafter = super::dspark::LingDsparkDrafter::new(dev, slots, super::dspark::ConfidencePolicy::default())
+                .map_err(ModelError::Config)?;
+            model.attach_dspark(drafter)?;
+            eprintln!(
+                "rexl3 event=dspark_loaded layers={} block_size={} swa_window={} taps={:?}",
+                dcfg.layers, dcfg.block_size, dcfg.swa_window_size, dcfg.target_layer_ids
+            );
+        }
+    }
+    let drafting = with_mtp || with_dspark;
     boot::fact("prefill_rows", model.prefill_rows.to_string());
     let avail_after_model = hostmem::MemInfo::read().map(|h| h.available);
 
@@ -255,15 +519,64 @@ pub fn build_engine(o: &ServeOptions) -> Result<BailingEngine, ModelError> {
     let pools = plan.pools(mm, slots, window_tokens as usize).map_err(|e| ModelError::Config(e.to_string()))?;
 
     let make: Box<dyn Fn() -> Box<dyn Drafter>> = Box::new(|| Box::new(NoDrafts) as Box<dyn Drafter>);
-    // Multi-draft MTP+PLD default (tuned on GB10): 3 drafts max (d0 + up to 2 chained).
-    let max_drafts = 3usize;
+    // Draft ceiling and copy continuation. The DSpark block is `REXL3_DSPARK_BLOCK` (1..=16, default the pack's 5); the
+    // engine's `max_drafts` must allow the wider block so the draft's proposal is never truncated back to 5. The verbatim
+    // suffix copy continuation (`REXL3_DSPARK_COPY`, opt-in: off unless explicitly set, see `dspark_copy_enabled`) extends a
+    // proposal to `REXL3_DSPARK_COPY_MAX` (default 15) total drafts from the full prompt + generated history. `model.rs`
+    // keeps its fused/graphed decode profile for `rows <= 8`: drafts <= 7, i.e. `REXL3_DSPARK_BLOCK=7` (T = 8 verify rows);
+    // the copy continuation is not auto-enabled there because its 15-draft ceiling pushes verify windows past 8 rows (the
+    // Wave-10 block-7 regression).
+    let cfg_block = cfg.dspark.as_ref().map_or(super::dspark::DEFAULT_BLOCK, |d| d.block_size);
+    let dspark_block = if with_dspark { super::dspark::dspark_effective_block(cfg_block) } else { 0 };
+    let copy_on = with_dspark && !with_mtp && super::dspark::dspark_copy_enabled(cfg_block);
+    let copy_total = if copy_on { super::dspark::dspark_copy_total() } else { 0 };
+    // Opt-in 2-block in-distribution chain (`REXL3_DSPARK_CHAIN`, default off): the engine must allow `2 * b` drafts
+    // (10 on the released block-5 bundle) so `propose_with_target_embed`'s second block is never truncated back to 5.
+    let chain_on = with_dspark && !with_mtp && super::dspark::dspark_chain_enabled();
+    let chain_total = if chain_on { super::dspark::chained_max_drafts(dspark_block) } else { 0 };
+    let max_drafts =
+        if with_dspark { dspark_block.max(copy_total).max(chain_total).min(super::dspark::MAX_BLOCK) } else { 3usize };
+    let copy = if copy_on {
+        let min_match = super::dspark::dspark_copy_min_match();
+        boot::fact("dspark_copy", format!("min_match={min_match} max_total={copy_total}"));
+        Some((0..slots.max(1)).map(|_| super::dspark::SuffixCopy::new(min_match)).collect())
+    } else {
+        None
+    };
+    if with_dspark {
+        boot::fact("dspark_block", dspark_block.to_string());
+        boot::fact("dspark_max_drafts", max_drafts.to_string());
+        if chain_on {
+            boot::fact(
+                "dspark_chain",
+                format!("blocks=2 block={dspark_block} max_total={chain_total} conf={:.2}", super::dspark::dspark_chain_conf()),
+            );
+        }
+    }
+    let backend = BailingCopyBackend { inner: backend, copy };
     let engine = gb_engine::EngineBuilder::new(
         backend,
         pools,
-        EngineConfig { max_rows: super::alloc::WINDOW_ROWS, max_drafts, cost: cost_model(with_mtp), drafting: with_mtp },
+        EngineConfig { max_rows: super::alloc::WINDOW_ROWS, max_drafts, cost: cost_model(drafting), drafting },
         make,
     )
     .build();
+    // Native tree verification (`REXL3_DSPARK_TREE=1`, opt-in, default 0): one anchor + <= 7 drafted nodes = <= 8
+    // verify rows (LOW8 5-CTA). `supports_trees` is already false when the env is 0, so the linear path is untouched.
+    let engine = if with_dspark && super::dspark::dspark_tree_mode() > 0 {
+        let tree_max_nodes = super::dspark::dspark_tree_max_nodes();
+        boot::fact("dspark_tree", format!("max_nodes={tree_max_nodes} mode={}", super::dspark::dspark_tree_mode()));
+        engine.with_trees(gb_engine::TreeConfig {
+            policy: gb_spec::tree::Policy { edge: 1.0, ..gb_spec::tree::Policy::default() },
+            max_nodes: tree_max_nodes,
+            copy_min_match: 3,
+            max_copy: 12,
+            fixed_block_depth: Some(dspark_block),
+            ..gb_engine::TreeConfig::default()
+        })
+    } else {
+        engine
+    };
     // The Ling-3.2-Air tower becomes the server's image encoder once the engine is allocated: the plan held back the tower's fp16
     // weights, its encoder workspace at the token cap and a feature buffer per image in flight (`vision_reserve_gib` on the
     // `ling31_plan` line, from `MemoryProfile::vision_reserve_bytes`). The 333 tensors are read from the pack's shards now, so the
@@ -375,7 +688,14 @@ pub fn prefix_config() -> Result<gb_engine::PrefixConfig, ModelError> {
 /// (`plan::plan_memory_cached_windowed`), so the reserve is exact whenever the window caps the pool and never short when memory does.
 pub fn post_alloc_reserve_bytes(cfg: &BailingConfig, slots: usize, with_mtp: bool, in_place: bool, kv_tokens_cap: u64) -> u64 {
     let pool_pages = (kv_tokens_cap as usize).div_ceil(crate::kvtables::BLOCK_TOKENS) + slots;
-    AllocPlan::post_alloc_items(cfg, slots, pool_pages, with_mtp, in_place).iter().map(|i| i.bytes).sum()
+    // The DSpark per-slot state (`drafter_state_bytes_per_slot`) and its block scratch (`dspark_scratch_bytes`) are
+    // already priced by `MemoryProfile::state_bytes_per_slot` / `scratch_bytes`; exclude their `AllocPlan` twins here so
+    // the boot plan does not hold them twice (at `--slots 4` that was 0.26 GiB of phantom headroom).
+    AllocPlan::post_alloc_items(cfg, slots, pool_pages, with_mtp, in_place)
+        .iter()
+        .filter(|i| !matches!(i.name, "dspark_state" | "dspark_post_scratch"))
+        .map(|i| i.bytes)
+        .sum()
 }
 
 /// This family's floor: 1.0 GiB when `floor_bytes` is still the 8 GiB Qwen/GLM default (the 106 GiB pack leaves ~6-10 GiB on a single
@@ -386,6 +706,50 @@ pub fn family_floor_bytes(floor_bytes: u64) -> u64 {
         1 << 30
     } else {
         floor_bytes
+    }
+}
+
+/// Unified-memory safety floor for a multi-slot boot: 3.0 GiB of planned OS headroom **on top of** the
+/// [`BOOT_OVERHEAD_BYTES`] holdback (5.0 GiB total holdback against the measured 3.04 GiB worst-case unpriced drop on
+/// 1x DGX Spark => >= 1.96 GiB real `after_plan_avail_gib` on both `--slots 2` and `--slots 4`).
+///
+/// The 121 GiB DGX Spark holds the 105.6 GiB Ling-3.3-Flash-1.60bpw weights plus the KV pool, vision reserve and
+/// per-slot KDA/DSpark/CSA-indexer state. At `--slots 2` and `--slots 4` the old 1 GiB floor left the process at the
+/// Linux OOM killer (`dmesg`: `Killed process rexl3-serve`, even `sshd`). Wave 15's live receipt on
+/// 1x DGX Spark (GB10) measured a 4.16 GiB unpriced drop: `weights_drop_gib=107.60` vs `weights_planned_gib=105.63`
+/// (+1.97 GiB unpriced CUDA VMM) and `model_drop_gib=10.06` vs `model_planned_gib=7.87` (+2.19 GiB unpriced
+/// vision/graph/scratch). 1.125 GiB of that model drop was the CSA indexer's `wk`+`wkg` feature planes, now priced
+/// explicitly in `post_alloc_items` (`csa_indexer_feature_planes`), so the residual unpriced drop is 1.07 GiB (3.04 GiB
+/// total with the weights' 1.97 GiB). The earlier 2.0 GiB floor + 2.0 GiB overhead = 4.0 GiB total holdback was LESS
+/// than the real drop, so `--slots 2 --kv-tokens 262144` still planned chunk 1024, ran out of RAM and killed `sshd`.
+/// Requiring >= 3.0 GiB floor + 2.0 GiB boot overhead = 5.0 GiB total holdback makes the chunk planner step
+/// 4096 -> 2048/1024/512 before it will touch the 262,144-token window (and boot-to-fit trim the window when even 512
+/// does not fit). A single-slot boot keeps its 1 GiB floor plus the boot overhead and `chunk = 4096 @ 262K` plan
+/// untouched; a discrete GPU has its own VRAM and keeps the operator's floor.
+pub const UNIFIED_MULTISLOT_FLOOR_BYTES: u64 = 3 << 30;
+
+/// The unpriced host overhead holdback taken out of `MemAvailable` before planning: [`BOOT_OVERHEAD_BYTES`] on every
+/// boot, integrated or discrete, single- or multi-slot. The measured real unpriced drop on a unified-memory GB10 is
+/// 4.16 GiB worst case (Wave-15 `W15_NO_ATOMIC` `ling31_spend`: +1.97 GiB on the weights, +2.19 GiB on the model),
+/// 1.125 GiB of which the plan now prices as `csa_indexer_feature_planes` (residual model drop 1.07 GiB, 3.04 GiB
+/// total), independent of `slots`, so it is always subtracted before planning; the multi-slot floor
+/// ([`UNIFIED_MULTISLOT_FLOOR_BYTES`]) sits on top of it, never replacing it (folding a 3 GiB floor over a 0 GiB
+/// overhead was still 3 GiB total against a 2.76-4.16 GiB drop and left `--slots 2` at
+/// `after_plan_avail_gib = -0.03` or killed `sshd`).
+pub fn boot_overhead_bytes(integrated: bool, slots: usize) -> u64 {
+    let _ = (integrated, slots);
+    BOOT_OVERHEAD_BYTES
+}
+
+/// [`family_floor_bytes`] with the unified-memory multi-slot headroom: at least [`UNIFIED_MULTISLOT_FLOOR_BYTES`]
+/// when `slots >= 2` on an `integrated` device, the family/operator floor otherwise. An explicit
+/// `REXL3_MEMORY_FLOOR_GIB` above 2 GiB is honored as-is.
+pub fn family_floor_bytes_slots(floor_bytes: u64, slots: usize, integrated: bool) -> u64 {
+    let base = family_floor_bytes(floor_bytes);
+    if integrated && slots.max(1) >= 2 {
+        base.max(UNIFIED_MULTISLOT_FLOOR_BYTES)
+    } else {
+        base
     }
 }
 
@@ -436,10 +800,16 @@ pub fn plan_after_weights(
 pub const BOOT_OVERHEAD_BYTES: u64 = 2048 << 20;
 
 /// The prefill chunks the planner chooses between, widest first. The boot never plans a chunk wider than `--prefill-chunk` asked for (the
-/// default 4096 is a ceiling), and never automatically selects one below 1,024. That is a memory-planning floor, not an
+/// default 4096 is a ceiling), and never automatically selects one below 1,024 for a single slot. That is a memory-planning floor, not an
 /// exactness limit: the fp32 router (#253, 47a29e7a) made prefill chunking row-invariant down to the shipped 512-row setting.
-/// An operator who asks for 512 gets 512 and nothing narrower.
+/// An operator who asks for 512 gets 512 and nothing narrower. A unified-memory multi-slot boot (`--slots 2` / `--slots 4`)
+/// additionally tries the 512-row step ([`MULTISLOT_STEP_CHUNK`]) so it can keep the full 262,144-token KV pool under the
+/// 3.0 GiB multi-slot floor (on top of the 2.0 GiB boot overhead) before boot-to-fit reduces the window.
 pub const PLAN_CHUNKS: [usize; 3] = [4096, 2048, 1024];
+
+/// The narrowest automatic chunk step a multi-slot boot may take (the 512-row shipped prefill setting) before touching
+/// the 262,144-token KV window. Appended to [`chunk_candidates`] by [`plan_boot`] when `slots >= 2`.
+pub const MULTISLOT_STEP_CHUNK: usize = 512;
 
 /// The chunks to try for a request of `requested` rows, widest first: the request itself (clamped and snapped as the model does), then every
 /// [`PLAN_CHUNKS`] entry narrower than it.
@@ -711,12 +1081,18 @@ fn judge(inp: &PlanInputs, chunk: usize) -> Result<Result<Chosen, Rejected>, Mod
     Ok(Ok(Chosen { chunk, mem_opts, profile, plan, free, reserve }))
 }
 
-/// The plan a boot runs with. Every chunk of [`chunk_candidates`] is planned (at most the requested one, at least 1,024 when the request is
-/// wider); a chunk fits when its plan holds the whole window in the KV pool and, when a prefix cache is requested, at least two cache entries.
+/// The plan a boot runs with. Every chunk of [`chunk_candidates`] (plus [`MULTISLOT_STEP_CHUNK`] when `slots >= 2`) is
+/// planned (at most the requested one, at least 512 for a multi-slot boot); a chunk fits when its plan holds the whole window in the KV pool and, when a prefix cache is requested, at least two cache entries.
 /// Of those that fit the boot takes the widest whose cache reaches the whole window, else the one that reaches furthest ([`pick_by_reach`]). When
 /// none fits the error names each chunk and the exact figure that refused it.
 pub fn plan_boot(inp: &PlanInputs) -> Result<Planned, PlanRefused> {
-    let candidates = chunk_candidates(inp.base.prefill_rows);
+    let mut candidates = chunk_candidates(inp.base.prefill_rows);
+    // A multi-slot boot gets the extra 512-row step so it can hold the full 262,144-token window under the unified
+    // 3.0 GiB headroom floor (on top of the 2.0 GiB boot overhead); single-slot planning is byte-identical to before
+    // (its candidates stop at 1,024).
+    if inp.slots.max(1) >= 2 && candidates.last().is_some_and(|&c| c > MULTISLOT_STEP_CHUNK) {
+        candidates.push(MULTISLOT_STEP_CHUNK);
+    }
     let requested_chunk = candidates[0];
     let refusal = |tried: Vec<Rejected>, pool_holds: Option<u64>, cache_requested: bool, options: bool| PlanRefused {
         free: inp.free_after_weights,
@@ -838,6 +1214,59 @@ pub fn mtp_allowed(o: &ServeOptions) -> bool {
     matches!(o.spec, gb_spec::SpecMode::Auto | gb_spec::SpecMode::Mtp) && o.drafting
 }
 
+/// Whether a round may take the speculative TREE path (`REXL3_DSPARK_TREE`): the tree mode must be on, exactly ONE
+/// stream active, the request greedy (`temp == 0.0`, so the target argmax is the sampled token), and the KDA/CSA tree
+/// kernel hooks linked. Anything else keeps the existing linear path untouched.
+pub fn tree_round_eligible(tree_mode: u8, active: usize, greedy: bool, kernels_ready: bool) -> bool {
+    tree_mode > 0 && active == 1 && greedy && kernels_ready
+}
+
+/// What one verified tree round committed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TreeRoundOutcome {
+    /// The tokens the target argmax walk emitted (root included; the last one is the bonus/verified token).
+    pub emitted: Vec<u32>,
+    /// The accepted window path (row indices, root first), as committed.
+    pub win_path: Vec<usize>,
+    /// Number of nodes verified (the tree's node count).
+    pub tree_nodes: usize,
+}
+
+/// Run ONE single-slot greedy speculative TREE round: `dspark_propose_tree` -> `forward_tree_window` ->
+/// `accept_spec_tree` -> `commit_tree_window`, feeding the accepted tokens back for the drafter's next tap.
+///
+/// Returns `Ok(None)` whenever the caller must keep the EXACT EXISTING linear path: the tree mode is off, the round is
+/// not eligible (more than one active stream, non-greedy sampling), the proposal came back a linear chain
+/// (`!tree.is_branching()`), or the KDA/CSA tree kernel hooks are not linked (`Model::tree_kernels_ready`). The linear
+/// path is therefore never changed by this driver.
+pub fn spec_tree_round(
+    model: &mut BailingModel,
+    slot: usize,
+    tokens: &[u32],
+    max: usize,
+    active: usize,
+    greedy: bool,
+) -> Result<Option<TreeRoundOutcome>, ModelError> {
+    let mode = super::dspark::dspark_tree_mode();
+    if !tree_round_eligible(mode, active, greedy, model.tree_kernels_ready()) {
+        return Ok(None);
+    }
+    let Some(tree) = model.dspark_propose_tree(slot, tokens, max)? else {
+        return Ok(None);
+    };
+    if !tree.is_branching() {
+        return Ok(None);
+    }
+    let base_pos = tokens.len().saturating_sub(1);
+    let argmax = match model.forward_tree_window(slot, base_pos, &tree) {
+        Ok(a) => a,
+        Err(_) => return Ok(None),
+    };
+    let (emitted, win_path) = super::dspark::accept_spec_tree(&tree, &argmax);
+    model.commit_tree_window(slot, base_pos, &win_path)?;
+    Ok(Some(TreeRoundOutcome { emitted, win_path, tree_nodes: tree.len() }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -924,6 +1353,159 @@ mod tests {
     fn the_floor_is_the_one_the_profile_asks_for() {
         assert_eq!(family_floor_bytes(3 * GIB), 3 * GIB, "REXL3_MEMORY_FLOOR_GIB=3");
         assert_eq!(family_floor_bytes(8 << 30), GIB, "the 8 GiB server default becomes this family's 1 GiB");
+        // Unified-memory multi-slot headroom: 3 GiB floor on top of the 2 GiB boot overhead for slots >= 2 on an integrated
+        // device (5 GiB total holdback against the 3.04 GiB worst-case W15 unpriced drop: 1.97 weights + 1.07 model,
+        // the CSA feature planes being priced), 1 GiB for one slot, discrete unchanged.
+        assert_eq!(family_floor_bytes_slots(8 << 30, 1, true), GIB);
+        assert_eq!(family_floor_bytes_slots(8 << 30, 2, true), UNIFIED_MULTISLOT_FLOOR_BYTES);
+        assert_eq!(family_floor_bytes_slots(8 << 30, 4, true), UNIFIED_MULTISLOT_FLOOR_BYTES);
+        assert_eq!(family_floor_bytes_slots(1536 << 20, 4, true), UNIFIED_MULTISLOT_FLOOR_BYTES, "below 3 GiB clamps up");
+        assert_eq!(family_floor_bytes_slots(4 * GIB, 4, true), 4 * GIB, "an explicit 4 GiB floor is honored");
+        assert_eq!(family_floor_bytes_slots(5 * GIB, 4, true), 5 * GIB, "an explicit floor above 4 GiB is honored");
+        assert_eq!(family_floor_bytes_slots(8 << 30, 4, false), GIB, "a discrete GPU keeps the operator floor");
+        assert_eq!(UNIFIED_MULTISLOT_FLOOR_BYTES, 3 * GIB);
+        assert_eq!(boot_overhead_bytes(true, 1), BOOT_OVERHEAD_BYTES);
+        assert_eq!(boot_overhead_bytes(true, 2), BOOT_OVERHEAD_BYTES, "the 2 GiB overhead still applies on unified multi-slot");
+        assert_eq!(boot_overhead_bytes(true, 4), BOOT_OVERHEAD_BYTES, "the multi-slot floor sits on top, never replaces it");
+        assert_eq!(boot_overhead_bytes(false, 4), BOOT_OVERHEAD_BYTES, "discrete keeps the 2 GiB overhead");
+        assert_eq!(
+            boot_overhead_bytes(true, 2) + UNIFIED_MULTISLOT_FLOOR_BYTES,
+            5 * GIB,
+            "5 GiB total holdback beats the 3.04 GiB W15 worst-case unpriced drop with 1.96 GiB real free left"
+        );
+    }
+
+    /// Exact itemized boot allocation on 1x DGX Spark (GB10) at the Wave-15 `ling31_spend` receipt
+    /// (`plan_avail_gib=118.67`, `weights_planned_gib=105.63`, `weights_drop_gib=107.60`, `model_planned_gib=7.87`,
+    /// `model_drop_gib=10.06` => 4.16 GiB unpriced drop, 1.125 GiB of it the now-planned CSA feature planes): `--slots 1`
+    /// stays `chunk = 4096 @ 262K`, `--slots 2` boots `chunk = 1024 @ 262K`, `--slots 4` boot-to-fit grants the widest
+    /// safe window at `chunk = 512`, and every multi-slot boot leaves >= 1.8 GiB REAL `after_plan_avail_gib` (never
+    /// tripping the Linux OOM killer).
+    #[test]
+    fn spark_multislot_boot_itemizes_every_byte_and_keeps_six_gib_holdback() {
+        use crate::families::bailing_moe_v3::{engine, memory};
+        use crate::memory::MemoryOptions;
+        const GIB: u64 = 1 << 30;
+        let c = BailingConfig::from_json(
+            &serde_json::from_str(include_str!("../../../../../testdata/ling33/dspark_config.json")).unwrap(),
+        )
+        .unwrap();
+        let base = memory::engine_options(&MemoryOptions {
+            max_context: 262_144,
+            prefill_rows: 4096,
+            mtp: true,
+            vision: Some(crate::memory::VisionOptions::SERVER_DEFAULT),
+            ..MemoryOptions::serving_defaults()
+        });
+        let profile_at = |rows: usize| {
+            let mem = memory::engine_options(&MemoryOptions { prefill_rows: rows, ..base });
+            let p = memory::memory_profile(&c, &mem).map_err(|e| crate::error::ModelError::Config(e.to_string()))?;
+            Ok((mem, p))
+        };
+        // The measured 1x DGX Spark (GB10) Wave-15 `ling31_spend` line.
+        let plan_avail = (11_867 * GIB) / 100; // 118.67 GiB MemAvailable at plan
+        let weights_planned = (10_563 * GIB) / 100; // 105.63 GiB priced device weights
+        let weights_drop = (10_760 * GIB) / 100; // 107.60 GiB real drop on load (+1.97 GiB unpriced CUDA VMM)
+        let unpriced_model_drop = (107 * GIB) / 100; // 1.07 GiB unpriced vision/graph/scratch drop (the 1.125 GiB CSA feature planes are planned)
+        let expected = [(1usize, 4096usize, true), (2, 1024, true), (4, 512, false)];
+        for (slots, want_chunk, keeps_262k) in expected {
+            let free_after_weights =
+                plan_avail.saturating_sub(weights_planned).saturating_sub(engine::boot_overhead_bytes(true, slots));
+            let floor = engine::family_floor_bytes_slots(8 << 30, slots, true);
+            let inputs = engine::PlanInputs {
+                cfg: &c,
+                base,
+                profile_at: &profile_at,
+                free_after_weights,
+                floor_bytes: floor,
+                slots,
+                kv_tokens_cap: 262_144,
+                cache: crate::plan::CacheRequest::Off,
+                snapshot_bytes: super::super::backend::snapshot_fixed_bytes(&c, false),
+                window_tokens: 262_144,
+                in_place: true,
+                with_mtp: true,
+                spill: None,
+            };
+            let fit =
+                engine::plan_boot_to_fit(&inputs, engine::FIT_MIN_WINDOW_TOKENS).unwrap_or_else(|e| panic!("slots {slots}: {e}"));
+            let p = fit.plan;
+            let ch = &p.chosen;
+            eprintln!(
+                "slots={slots} chunk={} window={} kv_tokens={} headroom={:.3} GiB",
+                ch.chunk,
+                fit.granted,
+                ch.plan.kv_tokens,
+                ch.free as f64 / GIB as f64 - ch.plan.planned_bytes(slots) as f64 / GIB as f64
+            );
+            assert_eq!(ch.chunk, want_chunk, "slots {slots} chunk ladder 4096->2048->1024->512");
+            if keeps_262k {
+                assert_eq!(fit.granted, 262_144, "slots {slots} keeps the full window");
+            } else {
+                assert!(fit.granted >= engine::FIT_MIN_WINDOW_TOKENS, "slots {slots} grants a safe window");
+            }
+            assert_eq!(ch.plan.kv_tokens, fit.granted, "slots {slots} pool holds the granted window");
+            let vision_reserve = ch.plan.vision_reserve_bytes;
+            let state = ch.profile.state_bytes_per_slot() * slots as u64;
+            let kv = ch.plan.kv_blocks as u64 * ch.plan.block_bytes;
+            // the chosen plan's own post-alloc reserve: it shrinks with the granted window's KV pool
+            let reserve = ch.reserve;
+            let total = ch.plan.planned_bytes(slots) + reserve;
+            assert_eq!(
+                total,
+                state
+                    + kv
+                    + ch.profile.engine_reserve_bytes()
+                    + vision_reserve
+                    + ch.plan.cache.bytes()
+                    + ch.plan.wq_budget_bytes
+                    + ch.plan.draft_bytes
+                    + reserve,
+                "slots {slots}: planned bytes are itemized"
+            );
+            let headroom = free_after_weights - total;
+            let window_records = ch.profile.engine_reserve_bytes().saturating_sub(ch.profile.scratch_bytes());
+            eprintln!(
+                "SPARK121.68 slots={slots} chunk={} kv_tokens={} | weights=105.600 GiB scratch={:.3} window_records={:.3} engine_reserve={:.3} state/slot={:.3} state={:.3} kv_pages={} kv={:.3} vision_reserve={:.3} post_alloc={:.3} total_after_weights={:.3} floor={:.1} spare={:.3} headroom={:.3} GiB",
+                ch.chunk,
+                ch.plan.kv_tokens,
+                ch.profile.scratch_bytes() as f64 / GIB as f64,
+                window_records as f64 / GIB as f64,
+                ch.profile.engine_reserve_bytes() as f64 / GIB as f64,
+                ch.profile.state_bytes_per_slot() as f64 / GIB as f64,
+                state as f64 / GIB as f64,
+                ch.plan.kv_blocks,
+                kv as f64 / GIB as f64,
+                vision_reserve as f64 / GIB as f64,
+                reserve as f64 / GIB as f64,
+                total as f64 / GIB as f64,
+                floor as f64 / GIB as f64,
+                ch.plan.spare_bytes as f64 / GIB as f64,
+                headroom as f64 / GIB as f64,
+            );
+            assert!(
+                headroom >= floor,
+                "slots {slots}: headroom {:.3} below floor {:.3}",
+                headroom as f64 / GIB as f64,
+                floor as f64 / GIB as f64
+            );
+            // REAL `after_plan_avail_gib`: start from the real post-weights MemAvailable (`plan_avail - weights_drop`), take
+            // the itemized plan and add the measured 1.17 GiB unpriced model drop.
+            let real_after_plan =
+                plan_avail.saturating_sub(weights_drop).saturating_sub(total).saturating_sub(unpriced_model_drop);
+            eprintln!("  real_after_plan_avail={:.3} GiB", real_after_plan as f64 / GIB as f64);
+            if slots >= 2 {
+                assert!(
+                    real_after_plan >= (18 * GIB) / 10,
+                    "slots {slots}: real after-plan avail {:.3} GiB < 1.8 GiB",
+                    real_after_plan as f64 / GIB as f64
+                );
+            } else {
+                // `--slots 1` is unchanged: 2.0 GiB boot overhead + 1.0 GiB floor leaves ~1.09 GiB real free at the
+                // Wave-15 GB10 receipt (`after_plan_avail_gib=1.00`), which is safe for the single-slot boot.
+                assert!(real_after_plan > 0, "slots 1 stays above zero real free");
+            }
+        }
     }
 
     // ---- the boot planner on the measured figures
@@ -1033,11 +1615,86 @@ mod tests {
     fn the_chunk_candidates_are_the_request_then_the_narrower_planned_chunks() {
         assert_eq!(chunk_candidates(4096), vec![4096, 2048, 1024], "the shipped default is a ceiling");
         assert_eq!(chunk_candidates(0), vec![4096, 2048, 1024], "0 asks for the default");
-        assert_eq!(chunk_candidates(8192), vec![4096, 2048, 1024], "a request past the widest chunk is that chunk");
+        assert_eq!(chunk_candidates(8192), vec![8192, 4096, 2048, 1024], "8192 is an honored operator ceiling");
         assert_eq!(chunk_candidates(2048), vec![2048, 1024]);
         assert_eq!(chunk_candidates(1024), vec![1024]);
         assert_eq!(chunk_candidates(512), vec![512], "narrower than the planned range: the operator's choice, never narrowed");
         assert_eq!(chunk_candidates(3000), vec![2992, 2048, 1024], "snapped to the KDA grid, then the narrower planned chunks");
+    }
+
+    /// `--prefill-chunk 8192` on 1x DGX Spark (121.68 GiB usable, 105.6 GiB Ling-3.3-Flash-1.60bpw pack, 262,144-token window,
+    /// VLM + DSpark): the full window plans at chunk 8192 with >= 1 GiB spare, and as RAM tightens the planner walks the ladder
+    /// `8192 -> 4096 -> 2048 -> 1024` (and `512` at two slots) one rung at a time. The shipped default stays 4096.
+    #[test]
+    fn prefill_chunk_8192_plans_262k_on_spark_and_steps_down_when_ram_is_tighter() {
+        use crate::families::bailing_moe_v3::{engine, memory};
+        use crate::memory::MemoryOptions;
+        const SPARK_1X_BYTES: u64 = 121 * GIB + 697_438_699;
+        const PACK_1_60BPW_BYTES: u64 = (1056 * GIB) / 10;
+        let c = BailingConfig::from_json(
+            &serde_json::from_str(include_str!("../../../../../testdata/ling33/dspark_config.json")).unwrap(),
+        )
+        .unwrap();
+        let base = memory::engine_options(&MemoryOptions {
+            max_context: 262_144,
+            prefill_rows: 8192,
+            mtp: true,
+            vision: Some(crate::memory::VisionOptions::SERVER_DEFAULT),
+            ..MemoryOptions::serving_defaults()
+        });
+        assert_eq!(base.prefill_rows, 8192, "the operator ceiling 8192 survives engine_options");
+        assert_eq!(super::super::alloc::prefill_chunk_for(0), 4096, "the shipped default stays 4096");
+        let profile_at = |rows: usize| {
+            let mem = memory::engine_options(&MemoryOptions { prefill_rows: rows, ..base });
+            let p = memory::memory_profile(&c, &mem).map_err(|e| crate::error::ModelError::Config(e.to_string()))?;
+            Ok((mem, p))
+        };
+        let inputs = |free: u64, slots: usize| engine::PlanInputs {
+            cfg: &c,
+            base,
+            profile_at: &profile_at,
+            free_after_weights: free,
+            floor_bytes: engine::family_floor_bytes_slots(8 << 30, slots, true),
+            slots,
+            kv_tokens_cap: 262_144,
+            cache: crate::plan::CacheRequest::Off,
+            snapshot_bytes: super::super::backend::snapshot_fixed_bytes(&c, false),
+            window_tokens: 262_144,
+            in_place: true,
+            with_mtp: true,
+            spill: None,
+        };
+        let spark_free = SPARK_1X_BYTES.saturating_sub(PACK_1_60BPW_BYTES).saturating_sub(engine::BOOT_OVERHEAD_BYTES);
+        let p = engine::plan_boot(&inputs(spark_free, 1)).unwrap();
+        assert_eq!(p.requested_chunk, 8192, "8192 is the requested ceiling, not clamped back to 4096");
+        assert_eq!(p.chosen.chunk, 8192, "the Spark fits the widest chunk");
+        assert_eq!(p.chosen.plan.kv_tokens, 262_144, "the full 262,144-token window fits at chunk 8192");
+        assert!(
+            p.chosen.plan.spare_bytes >= GIB,
+            "chunk 8192 @ 262K keeps >= 1.0 GiB spare, got {:.3} GiB",
+            p.chosen.plan.spare_bytes as f64 / GIB as f64
+        );
+        // Tighten RAM one byte under each chosen plan's floor+total: the planner steps to the next rung of the ladder.
+        for slots in [1usize, 2] {
+            let mut free = spark_free;
+            let mut cur_chunk = engine::plan_boot(&inputs(free, slots)).unwrap().chosen.chunk;
+            let floor = engine::family_floor_bytes_slots(8 << 30, slots, true);
+            while cur_chunk > 1024 || (slots >= 2 && cur_chunk > 512) {
+                let want = match cur_chunk {
+                    8192 => 4096,
+                    4096 => 2048,
+                    2048 => 1024,
+                    _ => 512,
+                };
+                let cur = engine::plan_boot(&inputs(free, slots)).unwrap().chosen;
+                free = cur.plan.planned_bytes(slots) + cur.reserve + floor - 1;
+                let next = engine::plan_boot(&inputs(free, slots)).unwrap();
+                assert_eq!(next.chosen.chunk, want, "slots {slots}: step down from {cur_chunk} to chunk {want}");
+                assert_eq!(next.chosen.plan.kv_tokens, 262_144, "slots {slots}: the full window survives at chunk {want}");
+                assert!(next.rejected.iter().any(|r| r.chunk > want), "slots {slots}: the wider chunks were tried and refused");
+                cur_chunk = want;
+            }
+        }
     }
 
     #[test]
@@ -1489,6 +2146,120 @@ mod tests {
         assert_eq!((e.window, e.fit_minimum), (131_072, None));
     }
 
+    /// Wave-15 `W15_NO_ATOMIC` worst case (conservative `plan_avail = 117.49 GiB`, `weights_drop = 107.60 GiB` vs
+    /// `weights_planned = 105.63 GiB` => +1.97 GiB, `unpriced_model_drop = 1.07 GiB` after the 1.125 GiB CSA feature
+    /// planes are planned: 3.04 GiB total unpriced drop): the 5.0 GiB holdback (`3.0 GiB`
+    /// [`UNIFIED_MULTISLOT_FLOOR_BYTES`] + `2.0 GiB` [`BOOT_OVERHEAD_BYTES`]) guarantees `>= 1.80 GiB` REAL
+    /// `after_plan_avail_gib` on every multi-slot boot that is granted, and any explicit request that cannot fit under
+    /// that holdback fails closed with `Err` (never boots into the Linux OOM killer that took `sshd`).
+    #[test]
+    fn wave15_worst_case_multislot_holds_six_gib_and_fails_closed() {
+        use crate::families::bailing_moe_v3::{engine, memory};
+        use crate::memory::MemoryOptions;
+        const GIB: u64 = 1 << 30;
+        let c = BailingConfig::from_json(
+            &serde_json::from_str(include_str!("../../../../../testdata/ling33/dspark_config.json")).unwrap(),
+        )
+        .unwrap();
+        let base = memory::engine_options(&MemoryOptions {
+            max_context: 262_144,
+            prefill_rows: 4096,
+            mtp: true,
+            vision: Some(crate::memory::VisionOptions::SERVER_DEFAULT),
+            ..MemoryOptions::serving_defaults()
+        });
+        let profile_at = |rows: usize| {
+            let mem = memory::engine_options(&MemoryOptions { prefill_rows: rows, ..base });
+            let p = memory::memory_profile(&c, &mem).map_err(|e| crate::error::ModelError::Config(e.to_string()))?;
+            Ok((mem, p))
+        };
+        let weights_planned = (10_563 * GIB) / 100;
+        let weights_drop = (10_760 * GIB) / 100;
+        let unpriced_model_drop = (107 * GIB) / 100;
+        let inputs_at = |plan_avail: u64, slots: usize| engine::PlanInputs {
+            cfg: &c,
+            base,
+            profile_at: &profile_at,
+            free_after_weights: plan_avail
+                .saturating_sub(weights_planned)
+                .saturating_sub(engine::boot_overhead_bytes(true, slots)),
+            floor_bytes: engine::family_floor_bytes_slots(8 << 30, slots, true),
+            slots,
+            kv_tokens_cap: 262_144,
+            cache: crate::plan::CacheRequest::Off,
+            snapshot_bytes: super::super::backend::snapshot_fixed_bytes(&c, false),
+            window_tokens: 262_144,
+            in_place: true,
+            with_mtp: true,
+            spill: None,
+        };
+        let real_after = |plan_avail: u64, slots: usize, ch: &Chosen| {
+            plan_avail
+                .saturating_sub(weights_drop)
+                .saturating_sub(ch.plan.planned_bytes(slots) + ch.reserve)
+                .saturating_sub(unpriced_model_drop)
+        };
+
+        // Conservative worst case: plan_avail 117.49 GiB (1.18 GiB below the live 118.67 GiB receipt).
+        let worst = (11_749 * GIB) / 100;
+        // slots 1: floor 1 GiB + 2 GiB overhead, untouched, chunk 4096 at the full 262,144-token window.
+        let i1 = inputs_at(worst, 1);
+        assert_eq!(engine::boot_overhead_bytes(true, 1), engine::BOOT_OVERHEAD_BYTES);
+        assert_eq!(i1.floor_bytes, GIB);
+        let p1 = engine::plan_boot(&i1).unwrap();
+        assert_eq!(p1.chosen.chunk, 4096, "--slots 1 stays at chunk 4096");
+        assert_eq!(p1.chosen.plan.kv_tokens, 262_144, "--slots 1 keeps the full window");
+        // slots 2: boot-to-fit steps to chunk 512 and trims the window to what 6 GiB holdback allows, leaving >= 1.8 GiB real.
+        let i2 = inputs_at(worst, 2);
+        assert_eq!(i2.floor_bytes, engine::UNIFIED_MULTISLOT_FLOOR_BYTES);
+        assert_eq!(i2.floor_bytes, 3 * GIB);
+        let fit2 = engine::plan_boot_to_fit(&i2, engine::FIT_MIN_WINDOW_TOKENS).unwrap();
+        assert_eq!(fit2.plan.chosen.chunk, 512, "--slots 2 steps down to chunk 512");
+        assert!(fit2.granted >= engine::FIT_MIN_WINDOW_TOKENS && fit2.granted < 262_144);
+        assert_eq!(fit2.plan.chosen.plan.kv_tokens, fit2.granted);
+        let ch2 = &fit2.plan.chosen;
+        assert!(
+            i2.free_after_weights - (ch2.plan.planned_bytes(2) + ch2.reserve) >= engine::UNIFIED_MULTISLOT_FLOOR_BYTES,
+            "slots 2 keeps >= 3.0 GiB planned headroom on top of the 2.0 GiB boot overhead"
+        );
+        let real2 = real_after(worst, 2, ch2);
+        assert!(real2 >= (18 * GIB) / 10, "slots 2 real after-plan avail {:.3} GiB < 1.80 GiB", real2 as f64 / GIB as f64);
+        // Explicit `--slots 2 --kv-tokens 262144` at this worst case cannot hold the full window under the 6 GiB holdback:
+        // `plan_boot` refuses cleanly with Err naming the floor and a usable window, instead of booting into an OOM.
+        let why = engine::plan_boot(&i2).err().expect("an impossible full-window request must fail closed");
+        assert_eq!(why.floor, 3 * GIB);
+        let text = why.to_string();
+        assert!(text.contains("floor_gib=3.0"), "{text}");
+        assert!(text.contains("below the 262144-token window"), "{text}");
+        assert!(text.contains("free host memory"), "{text}");
+        // slots 4: at the conservative 117.49 GiB the fixed per-slot state + CSA indexer + vision reserve leaves only ~19K
+        // KV tokens (below the 131,072-token minimum), so boot-to-fit fails closed by name instead of OOMing the node.
+        let i4 = inputs_at(worst, 4);
+        let e4 = engine::plan_boot_to_fit(&i4, engine::FIT_MIN_WINDOW_TOKENS)
+            .err()
+            .expect("slots 4 cannot hold the 131072-token minimum at 117.49 GiB under the 5 GiB holdback");
+        assert_eq!(e4.floor, 3 * GIB);
+        assert_eq!(e4.fit_minimum, Some(engine::FIT_MIN_WINDOW_TOKENS));
+        assert!(e4.to_string().contains("No smaller window down to the 131072-token minimum fits either"), "{e4}");
+
+        // At the live Wave-15 GB10 receipt (118.67 GiB) every multi-slot boot fits and keeps >= 1.8 GiB real free:
+        // slots 2 at chunk 1024 @ 262K, slots 4 boot-to-fit at chunk 512 on the widest safe window above the minimum.
+        let live = (11_867 * GIB) / 100;
+        let l2 = inputs_at(live, 2);
+        let p2 = engine::plan_boot(&l2).unwrap();
+        assert_eq!(p2.chosen.chunk, 1024, "--slots 2 at the live receipt uses chunk 1024");
+        assert_eq!(p2.chosen.plan.kv_tokens, 262_144);
+        let live2 = real_after(live, 2, &p2.chosen);
+        assert!(live2 >= (18 * GIB) / 10, "slots 2 live real free {:.3} GiB < 1.80", live2 as f64 / GIB as f64);
+        let l4 = inputs_at(live, 4);
+        let fit4 = engine::plan_boot_to_fit(&l4, engine::FIT_MIN_WINDOW_TOKENS).unwrap();
+        assert_eq!(fit4.plan.chosen.chunk, 512);
+        assert_eq!(fit4.plan.chosen.plan.kv_tokens, fit4.granted);
+        assert!(fit4.granted >= engine::FIT_MIN_WINDOW_TOKENS && fit4.granted <= 262_144);
+        let live4 = real_after(live, 4, &fit4.plan.chosen);
+        assert!(live4 >= (18 * GIB) / 10, "slots 4 live real after-plan avail {:.3} GiB < 1.80 GiB", live4 as f64 / GIB as f64);
+    }
+
     #[test]
     fn the_inputs_at_a_window_move_the_pool_with_it() {
         with_shipped_inputs(8 * GIB, SHIPPED_FLOOR, |i| {
@@ -1496,5 +2267,15 @@ mod tests {
             assert_eq!((w.window_tokens, w.kv_tokens_cap), (200_704, 200_704));
             assert_eq!((w.free_after_weights, w.floor_bytes, w.slots), (i.free_after_weights, i.floor_bytes, i.slots));
         });
+    }
+
+    #[test]
+    fn tree_round_is_eligible_only_for_one_greedy_slot_with_kernels_and_mode() {
+        assert!(!tree_round_eligible(0, 1, true, true), "REXL3_DSPARK_TREE=0 (default): off");
+        assert!(tree_round_eligible(1, 1, true, true));
+        assert!(tree_round_eligible(2, 1, true, true));
+        assert!(!tree_round_eligible(1, 2, true, true), "C > 1 keeps the batched linear path");
+        assert!(!tree_round_eligible(1, 1, false, true), "sampled rounds keep the linear path");
+        assert!(!tree_round_eligible(1, 1, true, false), "no linked tree kernels: linear fallback");
     }
 }

@@ -82,7 +82,7 @@ impl ChatFormat for BailingFormat {
         }
         // The Air-VL pack's template accepts only `{"type": "image"}` parts and raises on OpenAI's `image_url` (and `input_image`).
         // The pixels are read from the request itself (`extract_images`), so each image part reaches the template as a bare image part.
-        let messages = image_parts_as_image(messages, |p| self.is_image_part(p));
+        let messages = normalize_for_template(messages, |p| self.is_image_part(p));
         let text = crate::chat_format::render_normalized(&self.template, &messages, kwargs)?;
         let starts_in_reasoning = self.starts_in_reasoning(&text);
         Ok(RenderedChat { text, starts_in_reasoning })
@@ -112,7 +112,8 @@ impl ChatFormat for BailingFormat {
         if messages.as_array().is_some_and(|m| m.is_empty()) {
             return Some(self.render(messages, kwargs).map(|_| (Vec::new(), false)).map_err(crate::chat_data::template_error));
         }
-        Some(crate::chat_data::encode_template_chat(tok, &self.template, &DATA_POLICY, messages, kwargs, max_bytes, |t| {
+        let messages = normalize_for_template(messages, |p| self.is_image_part(p));
+        Some(crate::chat_data::encode_template_chat(tok, &self.template, &DATA_POLICY, &messages, kwargs, max_bytes, |t| {
             self.starts_in_reasoning(t)
         }))
     }
@@ -163,6 +164,78 @@ fn image_parts_as_image(messages: &Value, is_image: impl Fn(&Value) -> bool) -> 
         }
     }
     Cow::Owned(out)
+}
+
+/// Messages prepared for the template: consecutive tool responses ordered by the preceding assistant's `tool_call_id`s,
+/// and OpenAI image parts rewritten to `{"type": "image"}`. Borrowed unchanged when nothing needs rewriting.
+fn normalize_for_template(messages: &Value, is_image: impl Fn(&Value) -> bool) -> Cow<'_, Value> {
+    match tool_results_in_call_order(messages) {
+        Cow::Borrowed(m) => image_parts_as_image(m, is_image),
+        Cow::Owned(m) => match image_parts_as_image(&m, is_image) {
+            Cow::Owned(v) => Cow::Owned(v),
+            Cow::Borrowed(_) => Cow::Owned(m),
+        },
+    }
+}
+
+/// The Ling-3.3 template batches consecutive tool responses into one `OBSERVATION` block and reorders them by
+/// `tool_call` id using a Python list method (`result_ids.index(call_id)`) the template engine does not provide.
+/// Order the responses the same way here (a complete one-to-one match of the preceding assistant's calls) so the
+/// template renders the batch without reaching for the unsupported method. Already-ordered batches are untouched.
+fn tool_results_in_call_order(messages: &Value) -> Cow<'_, Value> {
+    let Some(list) = messages.as_array() else { return Cow::Borrowed(messages) };
+    let mut out: Option<Vec<Value>> = None;
+    // The Ling-3.3 template refuses to reorder a batch whose rendered responses carry media placeholders (it keeps the
+    // placeholders aligned with the payloads collected before rendering); mirror that so an out-of-order media response
+    // batch stays in the order the template expects.
+    fn has_media_marker(v: &Value) -> bool {
+        match v {
+            Value::String(s) => s.contains("<|image_pad|>") || s.contains("<|video_pad|>"),
+            Value::Array(a) => a.iter().any(has_media_marker),
+            Value::Object(o) => o.values().any(has_media_marker),
+            _ => false,
+        }
+    }
+    let mut i = 0;
+    while i < list.len() {
+        let m = &list[i];
+        if m.get("role").and_then(Value::as_str) != Some("assistant") {
+            i += 1;
+            continue;
+        }
+        let calls = m.get("tool_calls").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
+        let call_ids: Vec<&str> = calls.iter().filter_map(|c| c.get("id").and_then(Value::as_str)).collect();
+        let mut end = i + 1;
+        while end < list.len() && list[end].get("role").and_then(Value::as_str) == Some("tool") {
+            end += 1;
+        }
+        let run = &list[i + 1..end];
+        if run.len() > 1 && call_ids.len() == calls.len() && call_ids.len() == run.len() {
+            let result_ids: Vec<&str> = run.iter().filter_map(|r| r.get("tool_call_id").and_then(Value::as_str)).collect();
+            let unique = |ids: &[&str]| {
+                let mut seen = std::collections::BTreeSet::new();
+                ids.iter().all(|id| !id.is_empty() && seen.insert(*id))
+            };
+            let media_clean = run.iter().all(|r| !has_media_marker(r.get("content").unwrap_or(&Value::Null)));
+            let same_set = result_ids.len() == run.len()
+                && media_clean
+                && unique(&call_ids)
+                && unique(&result_ids)
+                && call_ids.iter().all(|id| result_ids.contains(id));
+            if same_set && call_ids != result_ids {
+                let base = out.get_or_insert_with(|| list.clone());
+                for (slot, id) in call_ids.iter().enumerate() {
+                    let found = run.iter().find(|r| r.get("tool_call_id").and_then(Value::as_str) == Some(*id)).unwrap();
+                    base[i + 1 + slot] = found.clone();
+                }
+            }
+        }
+        i = end;
+    }
+    match out {
+        Some(v) => Cow::Owned(Value::Array(v)),
+        None => Cow::Borrowed(messages),
+    }
 }
 
 #[cfg(test)]
@@ -319,6 +392,81 @@ mod tests {
 
     /// The Ling-3.2-Air pack's `config.json` (`testdata/ling32_air`), as the pack ships it.
     const AIR_VL_CONFIG: &str = include_str!("../../../../testdata/ling32_air/config.json");
+
+    /// The Ling-3.3-flash `chat_template.jinja` (`testdata/ling33`), as the pack ships it.
+    const LING33_JINJA: &str = include_str!("../../../../testdata/ling33/chat_template.jinja");
+
+    fn fmt33() -> BailingFormat {
+        BailingFormat::new(LING33_JINJA).unwrap()
+    }
+
+    #[test]
+    fn ling33_thinking_defaults_on_and_off_closes_cleanly() {
+        let f = fmt33();
+        let msgs = serde_json::json!([
+            { "role": "system", "content": "You are a helpful assistant." },
+            { "role": "user", "content": "Hi" },
+        ]);
+        // No enable_thinking kwarg: the Ling-3.3 template defaults to thinking on.
+        let mut kwargs = Map::new();
+        kwargs.insert("add_generation_prompt".into(), Value::Bool(true));
+        let on = f.render(&msgs, &kwargs).unwrap();
+        assert!(on.text.contains("detailed thinking on<|role_end|>"), "{}", on.text);
+        assert!(on.starts_in_reasoning, "{}", on.text);
+        assert!(on.text.ends_with("<role>ASSISTANT</role>\n<think>"), "{}", on.text);
+
+        kwargs.insert("enable_thinking".into(), Value::Bool(false));
+        let off = f.render(&msgs, &kwargs).unwrap();
+        assert!(off.text.contains("detailed thinking off<|role_end|>"), "{}", off.text);
+        assert!(!off.starts_in_reasoning, "{}", off.text);
+        assert!(off.text.ends_with("<role>ASSISTANT</role>\n<think></think>"), "{}", off.text);
+    }
+
+    #[test]
+    fn ling33_consecutive_tool_responses_batch_and_order_by_tool_call_id() {
+        let f = fmt33();
+        // The assistant issued two calls (c1 then c2); the client sent the results back in reverse order. The template
+        // batches consecutive tool messages into ONE <role>OBSERVATION</role> block and reorders them by tool_call_id.
+        let msgs = serde_json::json!([
+            { "role": "system", "content": "You are a helpful assistant." },
+            { "role": "user", "content": "Weather in SF and NYC?" },
+            { "role": "assistant", "content": "", "tool_calls": [
+                { "id": "c1", "function": { "name": "get_weather", "arguments": { "city": "San Francisco" } } },
+                { "id": "c2", "function": { "name": "get_weather", "arguments": { "city": "New York" } } },
+            ] },
+            { "role": "tool", "tool_call_id": "c2", "content": "NYC 55F" },
+            { "role": "tool", "tool_call_id": "c1", "content": "SF 72F" },
+            { "role": "user", "content": "Thanks!" },
+        ]);
+        let mut kwargs = Map::new();
+        kwargs.insert("add_generation_prompt".into(), Value::Bool(true));
+        let r = f.render(&msgs, &kwargs).unwrap();
+        let t = &r.text;
+        assert_eq!(t.matches("<role>OBSERVATION</role>").count(), 1, "{t}");
+        assert_eq!(t.matches("<tool_response>").count(), 2, "{t}");
+        let observation = t.split("<role>OBSERVATION</role>").nth(1).unwrap();
+        let observation = observation.split("<|role_end|>").next().unwrap();
+        let sf = observation.find("SF 72F").unwrap();
+        let nyc = observation.find("NYC 55F").unwrap();
+        assert!(sf < nyc, "ordered by preceding tool_call ids: {observation}");
+    }
+
+    #[test]
+    fn ling33_vlm_openai_image_url_rewrites_and_renders_vision_pads() {
+        let f = fmt33();
+        let msgs = serde_json::json!([
+            { "role": "system", "content": "You are a helpful assistant." },
+            { "role": "user", "content": [
+                image_url("AAAA"),
+                { "type": "text", "text": "what is in this photo?" },
+            ] },
+        ]);
+        let mut kwargs = Map::new();
+        kwargs.insert("add_generation_prompt".into(), Value::Bool(true));
+        let r = f.render(&msgs, &kwargs).unwrap();
+        assert!(r.text.contains("<|vision_start|><|image_pad|><|vision_end|>"), "{}", r.text);
+        assert!(r.text.contains("what is in this photo?"), "{}", r.text);
+    }
 
     #[test]
     fn the_air_vl_names_resolve_to_this_format() {

@@ -10,7 +10,7 @@
 //! The fused KDA conv1d (`CatQkvConv`) is three items into one slot: the three source tensors are read at their own offsets and
 //! written back to back at the fused slot.
 
-use super::weights::{BailingWeights, Leaf, RegionId, Xform, ALIGN};
+use super::weights::{BailingWeights, DSparkWeights, Leaf, RegionId, Xform, ALIGN};
 use gb_exl3::budget::{Bytes, Category};
 use std::collections::BTreeMap;
 
@@ -120,11 +120,27 @@ impl BailingWeights {
     /// The plan that loads this tree: one item per tensor and per uploaded part of every group, in (shard, offset) order, after
     /// checking it is internally consistent ([`LoadPlan::validate`]).
     pub fn load_plan(&self) -> Result<LoadPlan, String> {
+        build_load_plan(&self.files, &self.regions, |leaf| self.visit(leaf))
+    }
+}
+
+impl DSparkWeights {
+    /// The plan that loads the DSpark draft: the same machinery as the target pack (plain tensors and EXL3 groups).
+    pub fn load_plan(&self) -> Result<LoadPlan, String> {
+        build_load_plan(&self.files, &self.regions, |leaf| self.visit(leaf))
+    }
+}
+
+fn build_load_plan(
+    files: &[String],
+    regions: &[Region],
+    walk: impl FnOnce(&mut dyn FnMut(Leaf<'_>)),
+) -> Result<LoadPlan, String> {
+    {
         let mut items = Vec::new();
         let mut markers = Vec::new();
         let mut skipped = Bytes::default();
-        let mut bad: Vec<String> = Vec::new();
-        self.visit(&mut |leaf| match leaf {
+        let mut visit = |leaf: Leaf<'_>| match leaf {
             Leaf::Plain(t) => {
                 if t.dst.region == RegionId::MAX {
                     // a sidecar-only source (the embedding): no device item
@@ -182,13 +198,12 @@ impl BailingWeights {
                     });
                 }
             }
-        });
-        if !bad.is_empty() {
-            return Err(bad.join("; "));
-        }
+        };
+        walk(&mut visit);
+        drop(visit);
         items.sort_by(|a, b| (a.file, a.offset).cmp(&(b.file, b.offset)));
         markers.sort_by(|a, b| (a.file, a.offset).cmp(&(b.file, b.offset)));
-        let plan = LoadPlan { files: self.files.clone(), regions: self.regions.clone(), items, skipped, markers };
+        let plan = LoadPlan { files: files.to_vec(), regions: regions.to_vec(), items, skipped, markers };
         plan.validate()?;
         Ok(plan)
     }

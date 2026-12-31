@@ -513,10 +513,36 @@ pub fn floor_bytes_for_device(floor: u64, integrated: bool) -> u64 {
     }
 }
 
+/// The widest prefill chunk the shared decode/attention kernels honour: every family unless its own prefill kernels take
+/// a wider chunk ([`prefill_chunk_cap`]).
+fn kernel_prefill_chunk_cap() -> usize {
+    gb_cuda::attention::MAX_PREFILL_ROWS.min(gb_cuda::gdn::PREFILL_MAX_ROWS)
+}
+
+/// The widest `--prefill-chunk` the named family honours: the shared kernel cap, or the family's own ceiling when its
+/// prefill rows run on its own kernels. Ling-3.3 (`bailing_moe_v3`) takes up to `alloc::HARD_PREFILL_CHUNK` (8,192 rows)
+/// through the shared prefill arena; its default stays 4,096, and every other family keeps the shared 4,096-row cap.
+pub fn prefill_chunk_cap(family_id: &str) -> usize {
+    match family_id {
+        "bailing_moe_v3" => crate::families::bailing_moe_v3::alloc::max_prefill_chunk(),
+        _ => kernel_prefill_chunk_cap(),
+    }
+}
+
 /// Refuse settings the kernels cannot honour, before any weight is loaded: an over-wide prefill chunk used to pass startup
 /// and then trip an assert on the engine thread at the first long prompt, leaving a server that answers "engine has shut down".
+/// This is the family-agnostic kernel cap; a boot whose family is known checks [`check_options_for`] instead.
 pub fn check_options(o: &ServeOptions) -> Result<(), ModelError> {
-    let max_chunk = gb_cuda::attention::MAX_PREFILL_ROWS.min(gb_cuda::gdn::PREFILL_MAX_ROWS);
+    check_options_for_cap(o, kernel_prefill_chunk_cap())
+}
+
+/// [`check_options`] at a family's own prefill chunk ceiling ([`prefill_chunk_cap`]): a boot probes its pack first so
+/// Ling-3.3's `--prefill-chunk 8192` is accepted while the shipped default and every other family stay at 4,096.
+pub fn check_options_for(family_id: &str, o: &ServeOptions) -> Result<(), ModelError> {
+    check_options_for_cap(o, prefill_chunk_cap(family_id))
+}
+
+fn check_options_for_cap(o: &ServeOptions, max_chunk: usize) -> Result<(), ModelError> {
     if o.prefill_chunk == 0 || o.prefill_chunk > max_chunk {
         return Err(ModelError::Config(format!("--prefill-chunk must be between 1 and {max_chunk}, got {}", o.prefill_chunk)));
     }
@@ -972,9 +998,9 @@ pub fn start(o: &ServeOptions) -> Result<Box<dyn ServeEngine>, ModelError> {
 /// [`start`] against a given registry.
 pub fn start_in(registry: &Registry, o: &ServeOptions) -> Result<Box<dyn ServeEngine>, ModelError> {
     refuse_unapplied_intervention(o)?;
-    check_options(o)?;
     let (family, plan) = registry.probe(&o.model_dir)?;
     let id = plan.family;
+    check_options_for(family.id(), o)?;
     let missing = plan.missing_components();
     refuse_unsupported_window(family, o)?;
     family.refuse_knobs()?;
@@ -1074,8 +1100,8 @@ pub fn start_follower(o: &ServeOptions) -> Result<(), ModelError> {
 /// [`start_follower`] against a given registry.
 pub fn start_follower_in(registry: &Registry, o: &ServeOptions) -> Result<(), ModelError> {
     refuse_unapplied_intervention(o)?;
-    check_options(o)?;
     let (family, plan) = registry.probe(&o.model_dir)?;
+    check_options_for(family.id(), o)?;
     refuse_tensor_parallel(family, o, 1)?;
     family.refuse_knobs()?;
     refuse_unread_kv_tokens(family, o)?;
@@ -1938,6 +1964,26 @@ mod tests {
         assert!(check_options(&o).unwrap_err().to_string().contains("--prefill-chunk"));
         o.prefill_chunk = 0;
         assert!(check_options(&o).is_err());
+    }
+
+    #[test]
+    fn ling33_takes_prefill_chunk_8192_while_the_shared_kernel_cap_stays_4096() {
+        let mut o = ServeOptions::new(std::path::PathBuf::from("/nonexistent"));
+        let cap = gb_cuda::attention::MAX_PREFILL_ROWS.min(gb_cuda::gdn::PREFILL_MAX_ROWS);
+        assert_eq!(cap, 4096, "the shared kernels keep their 4096-row cap");
+        assert_eq!(prefill_chunk_cap("bailing_moe_v3"), 8192);
+        assert_eq!(prefill_chunk_cap("qwen"), cap);
+        o.prefill_chunk = 8192;
+        let e = check_options(&o).unwrap_err().to_string();
+        assert!(e.contains(&format!("must be between 1 and {cap}, got 8192")), "{e}");
+        assert!(check_options_for("bailing_moe_v3", &o).is_ok(), "--prefill-chunk 8192 is a Ling-3.3 boot");
+        o.prefill_chunk = 8193;
+        let e = check_options_for("bailing_moe_v3", &o).unwrap_err().to_string();
+        assert!(e.contains("must be between 1 and 8192, got 8193"), "{e}");
+        o.prefill_chunk = 0;
+        assert!(check_options_for("bailing_moe_v3", &o).is_err(), "0 is still refused");
+        o.prefill_chunk = 4096;
+        assert!(check_options(&o).is_ok(), "the default stays valid everywhere");
     }
 
     #[test]

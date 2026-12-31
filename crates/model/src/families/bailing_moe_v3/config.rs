@@ -103,6 +103,212 @@ impl MlaConfig {
     }
 }
 
+/// The CSA indexer of a Ling-3.3 attention layer (`index_n_heads` and friends). Present only on the Ling-3.3-flash family;
+/// `None` on the legacy Ling-3.1 / Ling-3.2 packs (which use the dense Gated MLA `kv_b_proj`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CsaIndexerConfig {
+    /// `index_n_heads` (32).
+    pub n_heads: usize,
+    /// `index_head_dim` (128): the width of one indexer key/query head.
+    pub head_dim: usize,
+    /// `index_topk` (2048): the tokens each CSA layer keeps.
+    pub topk: usize,
+    /// `index_compress_ratio` (4): tokens pooled into one indexer entry.
+    pub compress_ratio: usize,
+    /// `index_weighted_pooling` (true): pool the 4-token blocks with learned per-head weights.
+    pub weighted_pooling: bool,
+    /// `index_k_norm_eps` (1e-6): the indexer key LayerNorm epsilon.
+    pub k_norm_eps: f32,
+    /// `indexer_rope_interleave` (true): adjacent-pair rotation on the indexer query/key.
+    pub rope_interleave: bool,
+}
+
+impl CsaIndexerConfig {
+    /// Indexer KV bytes per token per CSA layer: one `head_dim` f16 key per `compress_ratio` tokens
+    /// (`128 * 2 / 4 = 64 B/token/layer`).
+    pub fn kv_bytes_per_token_per_layer(&self) -> u64 {
+        (self.head_dim as u64 * 2) / (self.compress_ratio as u64)
+    }
+}
+
+/// The external DSpark draft (`LingV3ForCausalLMDSparkMLA`, `dspark_config`). Three Gated-MLA + SWA-2048 + MoE layers over the
+/// target's hidden stream, tapping target layers `[55, 63, 71]` (the last three CSA layers), with a Markov head and a optional
+/// confidence head. Present only when the checkpoint ships `dspark_config` (the `Ling-3.3-flash-dspark` bundle).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LingDsparkConfig {
+    pub layers: usize,
+    pub heads: usize,
+    pub num_target_layers: usize,
+    pub target_layer_ids: Vec<usize>,
+    pub block_size: usize,
+    pub mask_token_id: u32,
+    pub swa_window_size: usize,
+    pub markov_rank: usize,
+    pub confidence_head_with_markov: bool,
+    pub confidence_head_pre_norm: bool,
+    pub routed_experts: usize,
+    pub experts_per_token: usize,
+    pub kv_heads: usize,
+    pub q_lora_rank: usize,
+    pub kv_lora_rank: usize,
+    pub qk_nope_head_dim: usize,
+    pub qk_rope_head_dim: usize,
+    pub v_head_dim: usize,
+    /// Target text hidden width (`4096`; the draft's own `hidden_size` is the target's).
+    pub hidden: usize,
+    /// Target MoE intermediate width (`1280`).
+    pub moe_intermediate: usize,
+    /// Target vocabulary (`157184`): the Markov head's `[vocab, markov_rank]` shape.
+    pub vocab: usize,
+}
+
+impl LingDsparkConfig {
+    pub fn qk_head_dim(&self) -> usize {
+        self.qk_nope_head_dim + self.qk_rope_head_dim
+    }
+    pub fn q_out(&self) -> usize {
+        self.heads * self.qk_head_dim()
+    }
+    /// Per-layer latent+rope KV bytes per token (fp16), `(kv_lora_rank + qk_rope_head_dim) * 2`.
+    pub fn kv_bytes_per_token_per_layer(&self) -> u64 {
+        ((self.kv_lora_rank + self.qk_rope_head_dim) * 2) as u64
+    }
+    /// The 3-layer SWA-2048 K/V cache of one sequence slot (`3 * 2048 * 1152 = 7,077,888 B`, ~6.75 MiB).
+    pub fn swa_kv_bytes_per_slot(&self) -> u64 {
+        self.layers as u64 * self.swa_window_size as u64 * self.kv_bytes_per_token_per_layer()
+    }
+    /// The confidence head's input width (`hidden + markov_rank = 4352`).
+    pub fn confidence_in(&self) -> usize {
+        self.hidden + self.markov_rank
+    }
+    pub fn is_valid(&self) -> Result<(), String> {
+        if self.layers == 0 {
+            return Err("dspark_config: num_hidden_layers must be positive".into());
+        }
+        if self.target_layer_ids.len() != self.layers {
+            return Err(format!(
+                "dspark_config: target_layer_ids has {} entries but there are {} layers",
+                self.target_layer_ids.len(),
+                self.layers
+            ));
+        }
+        if !self.target_layer_ids.windows(2).all(|w| w[0] < w[1]) {
+            return Err("dspark_config: target_layer_ids must be strictly ascending".into());
+        }
+        if let Some(&m) = self.target_layer_ids.iter().max() {
+            if m >= self.num_target_layers {
+                return Err(format!(
+                    "dspark_config: target_layer_ids names layer {m}, the target has {}",
+                    self.num_target_layers
+                ));
+            }
+        }
+        if self.block_size < 2 || self.swa_window_size == 0 || self.markov_rank == 0 {
+            return Err("dspark_config: block_size / swa_window_size / markov_rank must be positive".into());
+        }
+        if self.routed_experts == 0 || self.experts_per_token == 0 || self.experts_per_token > self.routed_experts {
+            return Err("dspark_config: experts / experts_per_token are inconsistent".into());
+        }
+        if self.kv_lora_rank == 0 || self.qk_rope_head_dim == 0 || self.heads == 0 {
+            return Err("dspark_config: attention widths must be positive".into());
+        }
+        if (self.mask_token_id as usize) >= self.vocab {
+            return Err(format!(
+                "dspark_config: mask_token_id {} is outside the {}-id vocabulary",
+                self.mask_token_id, self.vocab
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn from_json_root(root: &Value) -> Result<Self, String> {
+        let (top, pre) = match root.get("dspark_config") {
+            Some(v) if v.is_object() => (v, "config.json dspark_config"),
+            _ => (root, "dspark config.json"),
+        };
+        let t = root.get("text_config").filter(|x| x.is_object()).unwrap_or(root);
+        let uo = |o: &Value, k: &str| -> Result<Option<usize>, String> {
+            match o.get(k) {
+                None | Some(Value::Null) => Ok(None),
+                Some(_) => o
+                    .get(k)
+                    .and_then(Value::as_u64)
+                    .map(|x| x as usize)
+                    .map(Some)
+                    .ok_or_else(|| format!("{pre}: `{k}` must be a non-negative integer")),
+            }
+        };
+        let u = |o: &Value, k: &str| -> Result<usize, String> { uo(o, k)?.ok_or_else(|| format!("{pre}: missing `{k}`")) };
+        let hidden = uo(t, "hidden_size")?
+            .or(uo(root, "hidden_size")?)
+            .or(uo(top, "hidden_size")?)
+            .ok_or_else(|| format!("{pre}: target `hidden_size` is required"))?;
+        let moe_intermediate = uo(t, "moe_intermediate_size")?
+            .or(uo(root, "moe_intermediate_size")?)
+            .or(uo(top, "moe_intermediate_size")?)
+            .unwrap_or(1280);
+        let vocab = uo(t, "vocab_size")?
+            .or(uo(root, "vocab_size")?)
+            .or(uo(top, "vocab_size")?)
+            .ok_or_else(|| format!("{pre}: target `vocab_size` is required"))?;
+        let num_target_layers = uo(top, "num_target_layers")?
+            .or_else(|| uo(t, "num_hidden_layers").ok().flatten())
+            .ok_or_else(|| format!("{pre}: missing `num_target_layers`"))?;
+        let target_layer_ids = top
+            .get("target_layer_ids")
+            .and_then(Value::as_array)
+            .ok_or_else(|| format!("{pre}: `target_layer_ids` must be a list"))?
+            .iter()
+            .map(|x| x.as_u64().map(|x| x as usize).ok_or_else(|| format!("{pre}: target_layer_ids must be integers")))
+            .collect::<Result<Vec<_>, _>>()?;
+        let confidence_head_with_markov = top
+            .get("confidence_head_with_markov")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| format!("{pre}: `confidence_head_with_markov` must be true or false"))?;
+        let confidence_head_pre_norm = top
+            .get("confidence_head_pre_norm")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| format!("{pre}: `confidence_head_pre_norm` must be true or false"))?;
+        if let Some(qc) = top.get("quantization_config").filter(|v| !v.is_null()) {
+            return Err(format!("{pre}: the draft `quantization_config` must be null (the pack is BF16 or EXL3), found {qc}"));
+        }
+        if let Some(a) = top.get("attention_type") {
+            if a.as_str() != Some("mla") {
+                return Err(format!("{pre}: attention_type {a} is not `mla`"));
+            }
+        }
+        let cfg = Self {
+            layers: u(top, "num_hidden_layers")?,
+            heads: u(top, "num_attention_heads")?,
+            num_target_layers,
+            target_layer_ids,
+            block_size: u(top, "block_size")?,
+            mask_token_id: top
+                .get("mask_token_id")
+                .and_then(Value::as_u64)
+                .and_then(|x| u32::try_from(x).ok())
+                .ok_or_else(|| format!("{pre}: `mask_token_id` must be a 32-bit unsigned integer"))?,
+            swa_window_size: u(top, "swa_window_size")?,
+            markov_rank: u(top, "markov_rank")?,
+            confidence_head_with_markov,
+            confidence_head_pre_norm,
+            routed_experts: u(top, "num_experts")?,
+            experts_per_token: u(top, "num_experts_per_tok")?,
+            kv_heads: u(top, "num_key_value_heads")?,
+            q_lora_rank: u(top, "q_lora_rank")?,
+            kv_lora_rank: u(top, "kv_lora_rank")?,
+            qk_nope_head_dim: u(top, "qk_nope_head_dim")?,
+            qk_rope_head_dim: u(top, "qk_rope_head_dim")?,
+            v_head_dim: u(top, "v_head_dim")?,
+            hidden,
+            moe_intermediate,
+            vocab,
+        };
+        cfg.is_valid()?;
+        Ok(cfg)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct KdaConfig {
     pub heads: usize,
@@ -207,6 +413,10 @@ pub struct BailingConfig {
     pub tokens: Option<ImageTokens>,
     /// The vision tower's config. `None` for the flat variant.
     pub vision: Option<VisionConfig>,
+    /// The CSA indexer of the Ling-3.3 attention layers (`index_*`). `None` on Ling-3.1 / Ling-3.2 packs.
+    pub csa: Option<CsaIndexerConfig>,
+    /// The external DSpark draft config (`dspark_config`). `None` when the checkpoint ships no draft.
+    pub dspark: Option<LingDsparkConfig>,
     /// `lm_head` EXL3 bits: [`DEFAULT_LM_HEAD_BITS`] until the pack is mapped; `BailingPack` sets the pack's own width.
     pub lm_head_bits: usize,
 }
@@ -218,6 +428,20 @@ impl BailingConfig {
 
     pub fn has_vision(&self) -> bool {
         self.vision.is_some()
+    }
+
+    /// Whether the attention layers are Ling-3.3 CSA (pooled indexer) rather than dense Gated MLA.
+    pub fn is_csa(&self) -> bool {
+        self.csa.is_some()
+    }
+
+    /// The CSA (Gated MLA + indexer) trunk layer indices.
+    pub fn csa_layers(&self) -> Vec<usize> {
+        if self.is_csa() {
+            self.mla_layers()
+        } else {
+            vec![]
+        }
     }
 
     /// The MLA query is a direct projection (no LoRA pair).
@@ -352,16 +576,48 @@ impl BailingConfig {
         }
         let n = u("num_hidden_layers")?;
         let first_dense = opt_u("first_k_dense_replace")?.unwrap_or(DEFAULT_FFN_DENSE);
-        let layer_group = u("layer_group_size")?;
-        if layer_group == 0 {
-            return Err(format!("{pre}: `layer_group_size` must be positive"));
-        }
+        // `layer_group_size` is either the legacy integer (Ling-3.1 / 3.2: every g-th layer is Gated MLA) or the Ling-3.3
+        // per-layer mask (72 entries: 1 = KDA, 0 = CSA/Gated MLA).
+        let flat_mask: Option<Vec<bool>> = match t.get("layer_group_size") {
+            Some(Value::Number(_)) => {
+                let g = u("layer_group_size")?;
+                if g == 0 {
+                    return Err(format!("{pre}: `layer_group_size` must be positive"));
+                }
+                None
+            }
+            Some(Value::Array(a)) => {
+                let mut mask = Vec::with_capacity(a.len());
+                for x in a {
+                    let v = x.as_u64().ok_or_else(|| format!("{pre}: `layer_group_size` must be a list of 0/1 integers"))?;
+                    match v {
+                        0 => mask.push(false),
+                        1 => mask.push(true),
+                        other => {
+                            return Err(format!("{pre}: `layer_group_size` entry {other} is not 0 (CSA) or 1 (KDA)"));
+                        }
+                    }
+                }
+                if mask.len() != n {
+                    return Err(format!("{pre}: `layer_group_size` has {} entries; expected one per layer ({n})", mask.len()));
+                }
+                Some(mask)
+            }
+            _ => return Err(format!("{pre}: `layer_group_size` must be an integer or a list of 0/1 integers")),
+        };
+        let layer_group = match &flat_mask {
+            None => u("layer_group_size")?,
+            Some(_) => 1,
+        };
 
         // ---- layer recipe
         let mut layers = Vec::with_capacity(n);
         for i in 0..n {
-            let mixer =
-                if (i + 1) % layer_group == 0 { Mixer::MlaDsa { indexer: crate::family::IndexerMode::Full } } else { Mixer::Kda };
+            let is_kda = match &flat_mask {
+                Some(m) => m[i],
+                None => !((i + 1) % layer_group == 0),
+            };
+            let mixer = if is_kda { Mixer::Kda } else { Mixer::MlaDsa { indexer: crate::family::IndexerMode::Full } };
             let ffn = if i < first_dense { Ffn::Dense } else { Ffn::Moe };
             layers.push(LayerSpec { mixer, ffn, residual: Residual::Plain });
         }
@@ -474,6 +730,61 @@ impl BailingConfig {
             ));
         }
         refuse_if_true("use_mla_nope", "the no-RoPE MLA variant is not implemented")?;
+
+        // ---- CSA indexer (Ling-3.3): present when `index_n_heads` is
+        let csa = match t.get("index_n_heads") {
+            None | Some(Value::Null) => None,
+            Some(_) => {
+                if let Some(kt) = t.get("index_k_norm_type") {
+                    if kt.as_str() != Some("LayerNorm") {
+                        return Err(format!("{pre}: `index_k_norm_type` {kt} is not `LayerNorm`"));
+                    }
+                }
+                let opt_bool = |k: &str, default: bool| -> Result<bool, String> {
+                    match t.get(k) {
+                        None | Some(Value::Null) => Ok(default),
+                        Some(_) => b(k),
+                    }
+                };
+                let c = CsaIndexerConfig {
+                    n_heads: u("index_n_heads")?,
+                    head_dim: u("index_head_dim")?,
+                    topk: u("index_topk")?,
+                    compress_ratio: u("index_compress_ratio")?,
+                    weighted_pooling: opt_bool("index_weighted_pooling", false)?,
+                    k_norm_eps: match t.get("index_k_norm_eps") {
+                        None | Some(Value::Null) => 1e-6,
+                        Some(_) => f("index_k_norm_eps")? as f32,
+                    },
+                    rope_interleave: opt_bool("indexer_rope_interleave", true)?,
+                };
+                if c.n_heads == 0 || c.head_dim == 0 || c.topk == 0 || c.compress_ratio == 0 {
+                    return Err(format!("{pre}: `index_*` widths must be positive"));
+                }
+                if (c.head_dim as u64 * 2) % c.compress_ratio as u64 != 0 {
+                    return Err(format!(
+                        "{pre}: `index_head_dim` ({} x 2 B) must divide evenly by `index_compress_ratio` ({})",
+                        c.head_dim, c.compress_ratio
+                    ));
+                }
+                if !c.k_norm_eps.is_finite() || c.k_norm_eps <= 0.0 {
+                    return Err(format!("{pre}: `index_k_norm_eps` must be positive"));
+                }
+                Some(c)
+            }
+        };
+        if csa.is_some() {
+            // every indexer config is only meaningful on a pack that actually has CSA layers (the mask's 0 entries)
+            let has_csa_layer = layers.iter().any(|l| matches!(l.mixer, Mixer::MlaDsa { .. }));
+            if !has_csa_layer {
+                return Err(format!("{pre}: the config has an indexer but no CSA attention layer"));
+            }
+        } else if flat_mask.is_some() {
+            // the per-layer mask form marks CSA layers (`0`); without `index_*` their tensors cannot be bound
+            if layers.iter().any(|l| matches!(l.mixer, Mixer::MlaDsa { .. })) {
+                return Err(format!("{pre}: `layer_group_size` marks a CSA layer but the config has no `index_n_heads`"));
+            }
+        }
 
         // ---- FFN / routing
         let moe_intermediate = u("moe_intermediate_size")?;
@@ -620,8 +931,13 @@ impl BailingConfig {
             Variant::Flat => (None, None, None),
             Variant::Vl => {
                 let rope_half = mla.qk_rope_head_dim / 2;
-                let section = match root.get("mrope_section") {
-                    None | Some(Value::Null) => DEFAULT_MROPE_SECTION,
+                // `mrope_section` sits at the top level on Ling-3.2-air but under `text_config` on Ling-3.3-flash; accept both.
+                let mrope = match root.get("mrope_section") {
+                    Some(v) if !v.is_null() => Some(v),
+                    _ => t.get("mrope_section").filter(|v| !v.is_null()),
+                };
+                let section = match mrope {
+                    None => DEFAULT_MROPE_SECTION,
                     Some(v) => {
                         let a =
                             v.as_array().filter(|a| a.len() == 3).ok_or("config.json: `mrope_section` must be a list of 3")?;
@@ -672,6 +988,12 @@ impl BailingConfig {
             }
         };
 
+        // ---- external DSpark draft (`dspark_config`)
+        let dspark = match root.get("dspark_config") {
+            None | Some(Value::Null) => None,
+            Some(_) => Some(LingDsparkConfig::from_json_root(root)?),
+        };
+
         Ok(Self {
             variant,
             hidden,
@@ -691,6 +1013,8 @@ impl BailingConfig {
             mrope_section,
             tokens,
             vision,
+            csa,
+            dspark,
             lm_head_bits: DEFAULT_LM_HEAD_BITS,
         })
     }
@@ -699,7 +1023,18 @@ impl BailingConfig {
         let path = dir.join("config.json");
         let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let root: Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-        Self::from_json(&root)
+        let mut cfg = Self::from_json(&root)?;
+        // Ling-3.3-flash ships the draft config in `dspark/config.json` rather than embedding `dspark_config` in the root
+        // `config.json`: pick it up here so `from_dir` sees the whole checkpoint.
+        if cfg.dspark.is_none() {
+            let dpath = dir.join("dspark").join("config.json");
+            if dpath.is_file() {
+                let dtext = std::fs::read_to_string(&dpath).map_err(|e| format!("{}: {e}", dpath.display()))?;
+                let droot: Value = serde_json::from_str(&dtext).map_err(|e| format!("{}: {e}", dpath.display()))?;
+                cfg.dspark = Some(LingDsparkConfig::from_json_root(&droot).map_err(|e| format!("{}: {e}", dpath.display()))?);
+            }
+        }
+        Ok(cfg)
     }
 }
 

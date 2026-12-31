@@ -12,8 +12,8 @@ use crate::forward::Candidates;
 use crate::rows::RowBatch;
 use gb_engine::score::{RowRecords, ScoreStep};
 use gb_engine::{
-    Backend, BackendError, CacheBudget, Captured, CutStep, ImageSpan, PrefillStep, PrefixCaps, PrefixHandle, RowOutput,
-    RowRequest,
+    Backend, BackendError, CacheBudget, Captured, CutStep, ImageSpan, PrefillStep, PrefixCaps, PrefixHandle, Proposal,
+    ProposeRequest, RowOutput, RowRequest, TreeRequest,
 };
 use gb_sampling::Sampling;
 use std::collections::BTreeMap;
@@ -745,6 +745,58 @@ impl Backend for BailingBackend {
         self.model.commit(slot, keep);
     }
 
+    /// Whether this backend verifies real speculative trees (`REXL3_DSPARK_TREE > 0` with a DSpark drafter). Off by
+    /// default so every round keeps the exact linear path until the tree kernels are live-verified.
+    fn supports_trees(&self) -> bool {
+        super::dspark::dspark_tree_mode() > 0 && self.model.dspark.is_some() && self.model.tree_kernels_ready()
+    }
+
+    /// One tree window: a chain delegates to [`Self::step`] (100% graphed); a branching tree (one request, `<= 8`
+    /// rows) runs the KDA/CSA tree kernels through [`BailingModel::tree_window_candidates`].
+    fn step_tree(&mut self, reqs: &[TreeRequest], candidates: usize) -> Vec<Vec<RowOutput>> {
+        if reqs.iter().all(TreeRequest::is_chain) {
+            let chains: Vec<RowRequest> = reqs
+                .iter()
+                .map(|r| RowRequest { slot: r.slot, tokens: r.tokens.clone(), first_position: r.first_position })
+                .collect();
+            return self.step(&chains, candidates);
+        }
+        if reqs.len() != 1 || self.dead() {
+            self.record("tree step", &crate::error::ModelError::Request("one branching tree request per step".into()), false);
+            return reqs.iter().map(|r| vec![nan_row(candidates); r.tokens.len()]).collect();
+        }
+        let req = &reqs[0];
+        let rows = req.tokens.len();
+        match self.model.tree_window_candidates(req, candidates) {
+            Ok(c) => {
+                let n = candidates.min(c.count);
+                let out = (0..rows)
+                    .map(|r| RowOutput {
+                        ids: c.ids[r * c.count..r * c.count + n].iter().map(|&x| x as u32).collect(),
+                        values: c.vals[r * c.count..r * c.count + n].to_vec(),
+                    })
+                    .collect();
+                vec![out]
+            }
+            Err(e) => {
+                self.record("tree step", &e, false);
+                vec![vec![nan_row(candidates); rows]]
+            }
+        }
+    }
+
+    fn step_tree_verified(&mut self, reqs: &[TreeRequest], candidates: usize, greedy: &[bool]) -> Vec<Vec<RowOutput>> {
+        assert_eq!(reqs.len(), greedy.len(), "step_tree_verified: flags and requests differ in length");
+        let c = if !greedy.is_empty() && greedy.iter().all(|&g| g) { 1 } else { candidates };
+        self.step_tree(reqs, c)
+    }
+
+    fn commit_path(&mut self, slot: usize, path: &[usize]) {
+        if let Err(e) = self.model.commit_tree_path(slot, path) {
+            self.record(&format!("tree commit of slot {slot}"), &e, false);
+        }
+    }
+
     fn release(&mut self, slot: usize) {
         self.records.remove(&slot); // a readout that was cancelled or failed leaves its records behind
         self.drop_slot(slot);
@@ -753,8 +805,19 @@ impl Backend for BailingBackend {
     }
 
     fn propose(&mut self, slot: usize, tokens: &[u32], _sampling: &Sampling, max: usize) -> Option<Vec<u32>> {
-        if !self.with_mtp || self.dead() {
+        if !self.with_mtp && self.model.dspark.is_none() || self.dead() {
             return None;
+        }
+        if !self.with_mtp {
+            // Ling-3.3 DSpark drafter (when no NextN layer is built): propose a block after `tokens`.
+            return match self.model.dspark_propose(slot, tokens, max) {
+                Ok(Some(d)) if !d.is_empty() => Some(d),
+                Ok(_) => None,
+                Err(e) => {
+                    self.record(&format!("DSpark draft of slot {slot}"), &e, false);
+                    None
+                }
+            };
         }
         match self.model.mtp_propose(slot, tokens, max.min(8)) {
             Ok(Some(d)) => Some(d),
@@ -764,6 +827,44 @@ impl Backend for BailingBackend {
                 None
             }
         }
+    }
+
+    /// `propose` for every active stream of a speculative round: with the DSpark drafter (no L72 NextN layer) the
+    /// whole batch shares ONE target `lm_head` read (`BailingModel::dspark_propose_batch`, zero extra VRAM), and a
+    /// single active stream (or `REXL3_DSPARK_BATCH_HEAD=0`) keeps the exact single-slot captured path.
+    fn propose_batch(&mut self, reqs: &[ProposeRequest]) -> Vec<Option<Vec<u32>>> {
+        if reqs.is_empty() {
+            return Vec::new();
+        }
+        if self.with_mtp || self.model.dspark.is_none() || self.dead() {
+            return reqs.iter().map(|r| self.propose(r.slot, r.tokens, r.sampling, r.max)).collect();
+        }
+        let asks: Vec<super::model::DSparkAsk<'_>> =
+            reqs.iter().map(|r| super::model::DSparkAsk { slot: r.slot, tokens: r.tokens, max: r.max }).collect();
+        match self.model.dspark_propose_batch(&asks) {
+            Ok(out) => out.into_iter().map(|d| d.filter(|v| !v.is_empty())).collect(),
+            Err(e) => {
+                self.record("DSpark batch draft", &e, false);
+                reqs.iter().map(|r| self.propose(r.slot, r.tokens, r.sampling, r.max)).collect()
+            }
+        }
+    }
+
+    /// DSpark single-slot tree proposal: when trees are enabled and one stream asks, return a `Proposal` carrying
+    /// the top-4 `gb_spec::tree::Lattice` built from the SAME `lm_head` readout (0 extra head cost); otherwise keep
+    /// the exact existing `propose_batch` behaviour.
+    fn propose_batch_scored(&mut self, reqs: &[ProposeRequest]) -> Vec<Option<Proposal>> {
+        if reqs.len() == 1 && self.supports_trees() && !self.with_mtp && !self.dead() {
+            let r = &reqs[0];
+            match self.model.dspark_propose_lattice(r.slot, r.tokens, r.max) {
+                Ok(Some((tokens, accept, lattice))) => {
+                    return vec![Some(Proposal { tokens, accept, lattice, ..Default::default() })];
+                }
+                Ok(None) => {}
+                Err(e) => self.record(&format!("DSpark lattice draft of slot {}", r.slot), &e, false),
+            }
+        }
+        self.propose_batch(reqs).into_iter().map(|o| o.map(|tokens| Proposal { tokens, ..Default::default() })).collect()
     }
 
     fn prefix_store(&self) -> gb_engine::PrefixStore {

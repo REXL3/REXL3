@@ -330,7 +330,7 @@ fn run(o: &Owned, inp: &Inputs, t: usize, limits: (f32, f32), post_silu: bool, s
         &x,
         &logits,
         fmoe::LogitsDtype::Bf16,
-        &sg,
+        Some(&sg),
         &o.tables(),
         &mut prefill,
         shape,

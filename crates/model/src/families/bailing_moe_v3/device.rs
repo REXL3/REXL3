@@ -39,7 +39,7 @@ impl Lin {
             svh: self.svh.subview(0, self.svh.bytes()),
         }
     }
-    fn new(r: &Regions, p: &Exl3Linear) -> Result<Self, String> {
+    pub(crate) fn new(r: &Regions, p: &Exl3Linear) -> Result<Self, String> {
         let part = |x: &Exl3Part| -> Result<DevBuf, String> {
             let b = r.bufs.get(&x.dst.region).ok_or_else(|| format!("{}: missing region {}", p.prefix, x.dst.region))?;
             Ok(b.subview(x.dst.offset as usize, x.bytes as usize))
@@ -140,7 +140,7 @@ impl Lin {
 }
 
 /// A plain tensor view, honoring the load-time `Xform` (a widened norm is fp32; everything else keeps the pack's bytes).
-fn plain_view(r: &Regions, t: &PlainTensor) -> Result<DevBuf, String> {
+pub(crate) fn plain_view(r: &Regions, t: &PlainTensor) -> Result<DevBuf, String> {
     let b = r.bufs.get(&t.dst.region).ok_or_else(|| format!("{}: missing region {}", t.name, t.dst.region))?;
     if b.bytes() < t.dst.offset as usize + t.dst_bytes as usize {
         return Err(format!("{}: region too small", t.name));
@@ -152,7 +152,7 @@ fn plain_view(r: &Regions, t: &PlainTensor) -> Result<DevBuf, String> {
 fn part_ptrs(r: &Regions, p: &Exl3Linear, what: &str) -> Result<[u64; 3], String> {
     let part = |x: &Exl3Part| -> Result<u64, String> {
         let b = r.bufs.get(&x.dst.region).ok_or_else(|| format!("{what}: missing region {}", x.dst.region))?;
-        Ok((b.ptr_at(x.dst.offset as usize) as u64))
+        Ok(b.ptr_at(x.dst.offset as usize) as u64)
     };
     Ok([part(&p.trellis)?, part(&p.suh)?, part(&p.svh)?])
 }
@@ -208,12 +208,44 @@ pub enum MlaQ {
     Direct { q_proj: Lin },
 }
 
+/// The Ling-3.3 CSA indexer's device weights: the 7 plain BF16 tensors of `attention.indexer.*`, viewed as stored.
+pub struct CsaIndexerDevice {
+    /// `wq_b`: `[hidden, q_lora_rank]`.
+    pub wq_b: DevBuf,
+    /// `wk`: `[index_head_dim, hidden]`.
+    pub wk: DevBuf,
+    /// `wk_gate`: `[index_head_dim, hidden]`.
+    pub wk_gate: DevBuf,
+    /// `wk_gate_ape`: `[compress_ratio, index_head_dim]`.
+    pub wk_gate_ape: DevBuf,
+    /// `weights_proj`: `[index_n_heads, hidden]`.
+    pub weights_proj: DevBuf,
+    /// `k_norm.weight` / `k_norm.bias`: `[index_head_dim]`.
+    pub k_norm_weight: DevBuf,
+    pub k_norm_bias: DevBuf,
+}
+
+/// The Ling-3.3 CSA attention weights of one layer: the absorbed `w_kc`/`w_vc` projections plus the pooled indexer.
+/// Replaces the legacy dense Gated MLA `kv_b_proj` (which is a zero-byte placeholder on a CSA pack).
+pub struct CsaDevice {
+    /// `w_kc`: `[heads, qk_nope_head_dim, kv_lora_rank]` bf16.
+    pub w_kc: DevBuf,
+    /// `w_vc`: `[heads, kv_lora_rank, v_head_dim]` bf16.
+    pub w_vc: DevBuf,
+    pub indexer: CsaIndexerDevice,
+    /// The indexer's small per-layer weights (bf16 `k_norm` weight/bias, f32 `wk_gate_ape` and rotary `inv_freq`),
+    /// built once at load time from the device tensors so the forward never uploads them per call.
+    pub indexer_weights: gb_cuda::ling_csa::IndexerWeights,
+}
+
 pub struct MlaDevice {
     pub q: MlaQ,
     pub kv_a: Lin,
     pub kv_a_norm: DevBuf,
     pub w: MlaGatedWeights,
     pub dense: Lin,
+    /// The Ling-3.3 CSA weights on a CSA layer (`cfg.is_csa()`); `None` on the legacy dense Gated MLA.
+    pub csa: Option<CsaDevice>,
 }
 
 impl MlaDevice {
@@ -369,11 +401,41 @@ fn mixer_device(cfg: &BailingConfig, r: &Regions, m: &MixerWeights) -> Result<Mi
             }))
         }
         MixerWeights::Mla(ml) => {
-            let kv_b = plain_view(r, &ml.kv_b_proj)?;
-            let half = cfg.mla.heads * cfg.mla.qk_nope_head_dim * cfg.mla.kv_lora_rank * 2;
-            let uk = kv_b.subview(0, half);
-            let uvt = kv_b.subview(half, half);
             let g = plain_view(r, &ml.g_proj)?;
+            // On a Ling-3.3 CSA layer `kv_b_proj` is a zero-byte placeholder (no tensor exists in the pack): use the
+            // `g_proj` view as the placeholder's storage so `w` stays a valid (unused) `MlaGatedWeights`, and build the
+            // CSA `w_kc`/`w_vc` + indexer views instead.
+            let (uk, uvt, csa) = match &ml.csa {
+                Some(c) => {
+                    let w_kc = plain_view(r, &c.w_kc)?;
+                    let w_vc = plain_view(r, &c.w_vc)?;
+                    let ix = &c.indexer;
+                    let idx = CsaIndexerDevice {
+                        wq_b: plain_view(r, &ix.wq_b)?,
+                        wk: plain_view(r, &ix.wk)?,
+                        wk_gate: plain_view(r, &ix.wk_gate)?,
+                        wk_gate_ape: plain_view(r, &ix.wk_gate_ape)?,
+                        weights_proj: plain_view(r, &ix.weights_proj)?,
+                        k_norm_weight: plain_view(r, &ix.k_norm_weight)?,
+                        k_norm_bias: plain_view(r, &ix.k_norm_bias)?,
+                    };
+                    // Built ONCE here (the indexer's 3 small weight tensors and its rotary frequencies): the forward's
+                    // `append`/`pool_update` read the device-resident `IndexerWeights`, never a per-call upload.
+                    let indexer_weights = gb_cuda::ling_csa::IndexerWeights::from_device(
+                        &idx.k_norm_weight,
+                        &idx.k_norm_bias,
+                        &idx.wk_gate_ape,
+                        cfg.mla.rope_theta as f32,
+                    )
+                    .map_err(|e| format!("{}: csa indexer weights: {e}", ix.wk_gate_ape.name))?;
+                    (g.subview(0, 0), g.subview(0, 0), Some(CsaDevice { w_kc, w_vc, indexer: idx, indexer_weights }))
+                }
+                None => {
+                    let kv_b = plain_view(r, &ml.kv_b_proj)?;
+                    let half = cfg.mla.heads * cfg.mla.qk_nope_head_dim * cfg.mla.kv_lora_rank * 2;
+                    (kv_b.subview(0, half), kv_b.subview(half, half), None)
+                }
+            };
             let wmla = MlaGatedWeights {
                 heads: cfg.mla.heads,
                 hidden: cfg.hidden,
@@ -396,6 +458,7 @@ fn mixer_device(cfg: &BailingConfig, r: &Regions, m: &MixerWeights) -> Result<Mi
                 kv_a_norm: plain_view(r, &ml.kv_a_layernorm)?,
                 w: wmla,
                 dense: Lin::new(r, &ml.dense)?,
+                csa,
             }))
         }
     }

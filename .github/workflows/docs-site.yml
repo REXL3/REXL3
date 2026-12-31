@@ -1,0 +1,90 @@
+name: docs-site
+# The documentation site (mkdocs.yml, tools/docs_site/). Every pull request and main push builds it in strict mode, so
+# a broken link, missing anchor or broken hook fails before merge. Publishing runs only on the public repository, for
+# a release tag: it deploys that tag's site under its version with mike, points `latest` at it, and copies its
+# llms.txt and llms-full.txt to the site root. Nothing here enables GitHub Pages or changes repository settings.
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+concurrency:
+  group: docs-site-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  build:
+    name: docs-site
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the site (strict)
+        run: tools/docs_site/build.sh "$RUNNER_TEMP/site"
+      - name: Build again and compare the generated agent files
+        run: |
+          tools/docs_site/build.sh "$RUNNER_TEMP/site2" >/dev/null
+          for f in llms.txt llms-full.txt; do cmp "$RUNNER_TEMP/site/$f" "$RUNNER_TEMP/site2/$f"; done
+          (cd "$RUNNER_TEMP/site" && find . -name '*.md' -type f | sort | xargs sha256sum) > "$RUNNER_TEMP/a"
+          (cd "$RUNNER_TEMP/site2" && find . -name '*.md' -type f | sort | xargs sha256sum) > "$RUNNER_TEMP/b"
+          cmp "$RUNNER_TEMP/a" "$RUNNER_TEMP/b"
+
+  publish:
+    name: docs-site-publish
+    needs: build
+    if: github.repository == 'REXL3/REXL3' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    concurrency:
+      group: docs-site-publish
+      cancel-in-progress: false
+    env:
+      VERSION: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Deploy this release's site with mike
+        env:
+          REXL3_DOCS_VERSION: ${{ github.ref_name }}
+          REXL3_DOCS_FORBID_PENDING: '1'
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # mike pushes the built site to the gh-pages branch. The token is in this step's environment only, never on disk.
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader
+          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          export GIT_CONFIG_VALUE_0
+          case "$VERSION" in v[0-9]*.[0-9]*.[0-9]*) ;; *) echo "not a release tag: $VERSION" >&2; exit 1 ;; esac
+          tools/docs_site/build.sh "$RUNNER_TEMP/check" >/dev/null
+          VENV=$(ls -d "$HOME/.cache/rexl3-docs-site"/*/ | head -n1)
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          NO_MKDOCS_2_WARNING=1 "$VENV/bin/mike" deploy --push --update-aliases "$VERSION" latest
+          NO_MKDOCS_2_WARNING=1 "$VENV/bin/mike" set-default --push latest
+      - name: Copy the release's agent index files to the site root
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The token is in this step's environment only, never on disk.
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader
+          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          export GIT_CONFIG_VALUE_0
+          git fetch origin gh-pages
+          git worktree add "$RUNNER_TEMP/pages" origin/gh-pages
+          cd "$RUNNER_TEMP/pages"
+          cp "$VERSION/llms.txt" "$VERSION/llms-full.txt" .
+          git add llms.txt llms-full.txt
+          if ! git diff --cached --quiet; then
+            git commit -m "Root llms.txt and llms-full.txt from $VERSION"
+            git push origin HEAD:gh-pages
+          fi

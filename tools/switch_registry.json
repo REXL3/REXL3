@@ -102,6 +102,15 @@
       "deprecated": false
     },
     {
+      "name": "REXL3_COPY_BYPASS_MIN_MATCH",
+      "kind": "env",
+      "default": null,
+      "accepted": null,
+      "reader": "crates/model/src/costs.rs:266",
+      "controls": "REXL3_COPY_BYPASS_MIN_MATCH",
+      "deprecated": false
+    },
+    {
       "name": "REXL3_COSTS_WIDE",
       "kind": "env",
       "default": null,
@@ -231,7 +240,7 @@
       "kind": "env",
       "default": null,
       "accepted": null,
-      "reader": "crates/model/src/families/deepseek_v41/model.rs:2510",
+      "reader": "crates/model/src/families/deepseek_v41/model.rs:4165",
       "controls": "REXL3_DSV41_CED_REPLAY",
       "deprecated": false
     },
@@ -258,7 +267,7 @@
       "kind": "env",
       "default": null,
       "accepted": null,
-      "reader": "crates/model/src/families/deepseek_v41/model.rs:2643",
+      "reader": "crates/model/src/families/deepseek_v41/model.rs:4381",
       "controls": "REXL3_DSV41_DUMP_HIDDEN",
       "deprecated": false
     },
@@ -335,6 +344,24 @@
       "deprecated": false
     },
     {
+      "name": "REXL3_DSV41_FP8_PREFILL",
+      "kind": "env",
+      "default": "0",
+      "accepted": "1 | on | true",
+      "reader": "crates/model/src/families/deepseek_v41/model.rs:918",
+      "controls": "REXL3_DSV41_FP8_PREFILL",
+      "deprecated": false,
+      "lossy": {
+        "exact": [
+          "0"
+        ],
+        "accepted": {
+          "1": "how DeepSeek-V4.1 read prompts up to v0.1.6, offered by name beside the exact choice (choices ending in -fp8-prompts)"
+        },
+        "accepted_in": "-fp8-prompts$"
+      }
+    },
+    {
       "name": "REXL3_DSV41_FORWARD_RESERVE_GIB",
       "kind": "env",
       "default": null,
@@ -395,7 +422,15 @@
       "accepted": "fp16|q4",
       "reader": "crates/cuda/src/dsv4_kvq4.rs:164",
       "controls": "kv_dtype_dsv41",
-      "deprecated": false
+      "deprecated": false,
+      "lossy": {
+        "exact": [
+          "fp16"
+        ],
+        "accepted": {
+          "q4": "the 4-bit cache DeepSeek-V4.1 is served with (docs/technical/model-families.md)"
+        }
+      }
     },
     {
       "name": "REXL3_DSV41_MOE_DUMP",
@@ -443,7 +478,7 @@
       "kind": "env",
       "default": null,
       "accepted": "1/0",
-      "reader": "crates/model/src/families/deepseek_v41/model.rs:2336",
+      "reader": "crates/model/src/families/deepseek_v41/model.rs:3806",
       "controls": "dsv41_mtp_sched",
       "deprecated": false,
       "capability": "spec"
@@ -453,7 +488,7 @@
       "kind": "env",
       "default": "0.38",
       "accepted": "float 0..1",
-      "reader": "crates/model/src/families/deepseek_v41/model.rs:2266",
+      "reader": "crates/model/src/families/deepseek_v41/model.rs:3737",
       "controls": "dsv41_mtp_threshold",
       "deprecated": false,
       "capability": "spec"
@@ -472,7 +507,7 @@
       "kind": "env",
       "default": null,
       "accepted": null,
-      "reader": "crates/model/src/families/deepseek_v41/model.rs:1414",
+      "reader": "crates/model/src/families/deepseek_v41/model.rs:2372",
       "controls": "REXL3_DSV41_OP_NAN",
       "deprecated": false
     },
@@ -481,7 +516,7 @@
       "kind": "env",
       "default": null,
       "accepted": null,
-      "reader": "crates/model/src/families/deepseek_v41/model.rs:1410",
+      "reader": "crates/model/src/families/deepseek_v41/model.rs:2367",
       "controls": "REXL3_DSV41_OP_TIMING",
       "deprecated": false
     },
@@ -519,7 +554,7 @@
       "kind": "env",
       "default": null,
       "accepted": "1=check every shared snapshot page against the live rows at each capture and log the capture (diagnostic)",
-      "reader": "crates/model/src/families/deepseek_v41/model.rs:230",
+      "reader": "crates/model/src/families/deepseek_v41/model.rs:319",
       "controls": "dsv41_prefix_verify",
       "deprecated": false
     },
@@ -528,7 +563,7 @@
       "kind": "env",
       "default": null,
       "accepted": null,
-      "reader": "crates/model/src/families/deepseek_v41/model.rs:399",
+      "reader": "crates/model/src/families/deepseek_v41/model.rs:1072",
       "controls": "REXL3_DSV41_PROFILE_SLICES",
       "deprecated": false
     },
@@ -569,7 +604,7 @@
       "kind": "env",
       "default": "1",
       "accepted": "0=off (every rank selects for every row of a prefill chunk); any other value=on; the same on every rank",
-      "reader": "crates/model/src/families/deepseek_v41/tp_arm.rs:61",
+      "reader": "crates/model/src/families/deepseek_v41/tp_arm.rs:228",
       "controls": "dsv41_split_select",
       "deprecated": false
     },
@@ -578,7 +613,7 @@
       "kind": "env",
       "default": "1",
       "accepted": "0=off (whole routed-expert outputs cross between the ranks); any other value=on; the same on every rank",
-      "reader": "crates/model/src/families/deepseek_v41/tp_arm.rs:68",
+      "reader": "crates/model/src/families/deepseek_v41/tp_arm.rs:235",
       "controls": "dsv41_split_swap",
       "deprecated": false
     },
@@ -587,7 +622,7 @@
       "kind": "env",
       "default": null,
       "accepted": null,
-      "reader": "crates/model/src/families/deepseek_v41/model.rs:2182",
+      "reader": "crates/model/src/families/deepseek_v41/model.rs:3610",
       "controls": "REXL3_DSV41_STEP_TIMING",
       "deprecated": false
     },
@@ -596,9 +631,14 @@
       "kind": "env",
       "default": "0",
       "accepted": "1 compresses decode wo_b and moe_part swaps to row-scaled FP8 E4M3; 0 keeps exact f16",
-      "reader": "crates/model/src/families/deepseek_v41/tp_arm.rs:54",
+      "reader": "crates/model/src/families/deepseek_v41/tp_arm.rs:139",
       "controls": "dsv41_tp_decode_fp8",
-      "deprecated": false
+      "deprecated": false,
+      "lossy": {
+        "exact": [
+          "0"
+        ]
+      }
     },
     {
       "name": "REXL3_DSV41_TP_EXPERT_BALANCE",
@@ -630,18 +670,23 @@
     {
       "name": "REXL3_DSV41_TP_PREFILL_FP8",
       "kind": "env",
-      "default": "1",
-      "accepted": "0=exact f16 prefill swaps; any other value=row-scaled FP8 E4M3 prefill swaps",
-      "reader": "crates/model/src/families/deepseek_v41/tp_arm.rs:47",
+      "default": "0",
+      "accepted": "1 rounds the prefill olora and moe_part swaps to row-scaled FP8 E4M3; 0 keeps exact f16",
+      "reader": "crates/model/src/families/deepseek_v41/tp_arm.rs:49",
       "controls": "dsv41_tp_prefill_fp8",
-      "deprecated": false
+      "deprecated": false,
+      "lossy": {
+        "exact": [
+          "0"
+        ]
+      }
     },
     {
       "name": "REXL3_DSV41_TP_SPLIT",
       "kind": "env",
       "default": "0xf",
       "accepted": "bitmask/tokens controlling TP2 split arms (mla, moe, lm, nextn)",
-      "reader": "crates/model/src/families/deepseek_v41/tp_arm.rs:65",
+      "reader": "crates/model/src/families/deepseek_v41/tp_arm.rs:162",
       "controls": "dsv41_tp_split",
       "deprecated": false
     },
@@ -1234,7 +1279,8 @@
       "reader": "crates/model/src/families/inkling2_loop/dflash2.rs:246",
       "controls": "REXL3_INKLING_DFLASH2_Q4_DIR",
       "deprecated": false,
-      "capability": "spec"
+      "capability": "spec",
+      "lossy": "a test reads it: the folder of a draft pack"
     },
     {
       "name": "REXL3_KERNEL_HASH",
@@ -1261,7 +1307,13 @@
       "accepted": "fp16|int8 (Nemotron); bf16|fp16|q4 (Inkling-2-Mini, q4 experimental and unqualified)",
       "reader": "crates/cuda/src/nemotron_attn.rs:114",
       "controls": "kv_dtype",
-      "deprecated": false
+      "deprecated": false,
+      "lossy": {
+        "exact": [
+          "fp16",
+          "bf16"
+        ]
+      }
     },
     {
       "name": "REXL3_LFM3_ATTN_MODE",
@@ -1289,7 +1341,12 @@
       "accepted": "1 | on | true",
       "reader": "crates/model/src/families/lfm3/model.rs:300",
       "controls": "REXL3_LFM3_FP8_PREFILL",
-      "deprecated": false
+      "deprecated": false,
+      "lossy": {
+        "exact": [
+          "0"
+        ]
+      }
     },
     {
       "name": "REXL3_LING32_FIXTURE_DIR",
@@ -1597,7 +1654,8 @@
       "reader": "crates/model/src/families/nemochonk/config.rs:310",
       "controls": "REXL3_NCK_DRAFTER_KV",
       "deprecated": false,
-      "capability": "spec"
+      "capability": "spec",
+      "lossy": "the draft's own cache: a draft only proposes tokens, the model's own pass decides every one"
     },
     {
       "name": "REXL3_NCK_VISION_NANO",
@@ -2111,7 +2169,12 @@
       "accepted": "bf16|int8|q4 (Qwen3.8-Flash-Next and Qwen4-35B-A3B; int8 and q4 experimental and unqualified); set by --kv-dtype",
       "reader": "crates/cuda/src/qfn_kv.rs:61",
       "controls": "kv_dtype",
-      "deprecated": false
+      "deprecated": false,
+      "lossy": {
+        "exact": [
+          "bf16"
+        ]
+      }
     },
     {
       "name": "REXL3_QSA",
@@ -2134,11 +2197,16 @@
     {
       "name": "REXL3_QWEN4_FP8_PREFILL",
       "kind": "env",
-      "default": "1",
-      "accepted": "0|off|false=off (force fp16 pinned prefill), unset/any other value=on",
+      "default": "0",
+      "accepted": "1 | on | true",
       "reader": "crates/model/src/families/qwen_flash_next/model.rs:769",
       "controls": "REXL3_QWEN4_FP8_PREFILL",
-      "deprecated": false
+      "deprecated": false,
+      "lossy": {
+        "exact": [
+          "0"
+        ]
+      }
     },
     {
       "name": "REXL3_QWEN_DIR",
@@ -3121,7 +3189,17 @@
       "required": false,
       "gate_bypass": false,
       "deprecated": false,
-      "contract": true
+      "contract": true,
+      "lossy": {
+        "exact": [
+          "fp16",
+          "bf16"
+        ],
+        "accepted": {
+          "q4": "the 4-bit cache DeepSeek-V4.1 is served with (docs/technical/model-families.md)"
+        },
+        "accepted_in": "deepseek|dsv41"
+      }
     },
     {
       "name": "--kv-headroom-tokens",
@@ -3157,6 +3235,19 @@
       "reader": "crates/server/src/main.rs:386",
       "controls": "timeouts",
       "boolean": false,
+      "repeatable": false,
+      "required": false,
+      "gate_bypass": false,
+      "deprecated": false
+    },
+    {
+      "name": "--log-requests",
+      "kind": "flag",
+      "default": null,
+      "accepted": null,
+      "reader": "crates/server/src/main.rs:306",
+      "controls": "log_requests",
+      "boolean": true,
       "repeatable": false,
       "required": false,
       "gate_bypass": false,

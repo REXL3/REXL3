@@ -87,6 +87,23 @@ pub const SPLIT_CNT_BYTES: usize = 2 * SPLIT_WS_SLOTS * 4;
 /// The workspace [`attend_split`] needs (allocate once, reuse for every layer of a step; the memory plan counts it).
 pub const SPLIT_WS_BYTES: usize = SPLIT_WS_SLOTS * SPLIT_SLOT_BYTES + SPLIT_CNT_BYTES;
 
+/// Bytes of parts in which `rows` rows of a block table of `max_blocks` pages run in ONE pass of the split attention (`rows x chunks`
+/// slots). With its own workspace the launcher runs `SPLIT_WS_SLOTS / chunks` rows a pass: a 262,144-token table (256 chunks) runs one row
+/// a pass, so the rows of a verify window, which read the same keys, run one after another and each reads them again.
+pub fn split_parts_bytes_for(rows: usize, max_blocks: usize) -> usize {
+    rows.max(1) * (max_blocks * mla_gated::BLOCK_TOKENS).div_ceil(SPLIT_KEYS).max(1) * SPLIT_SLOT_BYTES
+}
+
+/// A buffer the caller lends the split attention for its (row, chunk) parts: `bytes` bytes from `offset` of `buf`, idle while the call
+/// runs (a scratch region of another kernel on the same stream). Every part a call combines is written by the same call, so the region's
+/// contents never matter; the counters stay in the workspace.
+#[derive(Clone, Copy)]
+pub struct LentParts<'a> {
+    pub buf: &'a DevBuf,
+    pub offset: usize,
+    pub bytes: usize,
+}
+
 mod ffi {
     use core::ffi::c_void;
     crate::launchers! {
@@ -152,6 +169,23 @@ mod ffi {
             rows: i32,
             ws: *mut c_void,
             ws_bytes: usize,
+            heads: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        pub fn gb_ling_mla_attend_split_wide_tc(
+            q_lat: *const c_void,
+            q_rot: *const c_void,
+            cache: *const c_void,
+            block_table: *const i32,
+            max_blocks: i32,
+            row_slot: *const i32,
+            row_pos: *const i32,
+            out: *mut c_void,
+            rows: i32,
+            ws: *mut c_void,
+            ws_bytes: usize,
+            parts: *mut c_void,
+            parts_bytes: usize,
             heads: i32,
             stream: *mut c_void,
         ) -> i32;
@@ -401,6 +435,29 @@ pub fn attend_split_from(
     heads: usize,
     stream: &Stream,
 ) -> Result<(), CudaError> {
+    attend_split_lent(q_lat, q_rot, cache, table, first_block, rows, o_lat, ws, None, n_rows, heads, stream)
+}
+
+/// [`attend_split_from`] with its parts in a lent buffer ([`LentParts`]) when one is given and holds more than the workspace's own
+/// [`SPLIT_WS_SLOTS`] slots: more rows a pass at a wide table, the same bits (each row is combined on its own whatever pass it runs in).
+#[allow(clippy::too_many_arguments)]
+pub fn attend_split_lent(
+    q_lat: &DevBuf,
+    q_rot: &DevBuf,
+    cache: &MlaGatedCache,
+    table: &BlockTable,
+    first_block: usize,
+    rows: &RowIndex,
+    o_lat: &mut DevBuf,
+    ws: &mut DevBuf,
+    lent: Option<LentParts<'_>>,
+    n_rows: usize,
+    heads: usize,
+    stream: &Stream,
+) -> Result<(), CudaError> {
+    if let Some(l) = &lent {
+        assert!(l.offset + l.bytes <= l.buf.bytes(), "lent parts past the end of their buffer");
+    }
     assert!(first_block < table.max_blocks.max(1), "window starts at block {first_block} of {}", table.max_blocks);
     assert_eq!(cache.dtype, Dtype::BF16, "the LP2 attention is bf16 only");
     assert!(n_rows <= rows.rows);
@@ -413,8 +470,10 @@ pub fn attend_split_from(
         "a block table of {} pages spans more than {SPLIT_WS_SLOTS} chunks of {SPLIT_KEYS} keys",
         table.max_blocks
     );
+    let (parts, parts_bytes) =
+        lent.map_or((core::ptr::null_mut(), 0), |l| (unsafe { (l.buf.ptr() as *mut u8).add(l.offset) } as *mut c_void, l.bytes));
     let rc = unsafe {
-        ffi::gb_ling_mla_attend_split_tc(
+        ffi::gb_ling_mla_attend_split_wide_tc(
             q_lat.ptr(),
             q_rot.ptr(),
             cache.buf.ptr(),
@@ -426,6 +485,8 @@ pub fn attend_split_from(
             n_rows as i32,
             ws.ptr(),
             ws.bytes(),
+            parts,
+            parts_bytes,
             heads as i32,
             stream.raw(),
         )
@@ -672,8 +733,8 @@ pub fn mla_gated_rows_tc_split(
     stream: &Stream,
 ) -> Result<(), CudaError> {
     mla_gated_rows_tc_split_rope(
-        x, q, kv, norm_w, cos, sin, None, w, cache, table, rows, n_rows, q_lat, q_rot, o_lat, gated, ws, dense_suh, dense_xh,
-        stream,
+        x, q, kv, norm_w, cos, sin, None, w, cache, table, rows, n_rows, q_lat, q_rot, o_lat, gated, ws, None, dense_suh,
+        dense_xh, stream,
     )
 }
 
@@ -698,6 +759,7 @@ pub fn mla_gated_rows_tc_split_rope(
     o_lat: &mut DevBuf,
     gated: &mut DevBuf,
     ws: &mut DevBuf,
+    lent: Option<LentParts<'_>>,
     dense_suh: Option<&DevBuf>,
     dense_xh: Option<&mut DevBuf>,
     stream: &Stream,
@@ -705,7 +767,7 @@ pub fn mla_gated_rows_tc_split_rope(
     assert_eq!(w.dtype, cache.dtype, "weights and cache must share one dtype");
     check_bf16(w);
     mla_prep_absorb_rope_rope(q, kv, norm_w, cos, sin, rope, rows, table, cache, w, q_lat, q_rot, n_rows, stream)?;
-    attend_split(q_lat, q_rot, cache, table, rows, o_lat, ws, n_rows, w.heads, stream)?;
+    attend_split_lent(q_lat, q_rot, cache, table, 0, rows, o_lat, ws, lent, n_rows, w.heads, stream)?;
     expand_gated(o_lat, x, w, gated, n_rows, dense_suh, dense_xh, stream)
 }
 

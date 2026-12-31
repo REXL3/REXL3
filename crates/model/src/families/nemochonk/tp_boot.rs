@@ -85,7 +85,7 @@ pub fn abort_group_comm() {
     }
 }
 
-/// What the communicator recorded of a failed exchange: asked after every call ([`Rank::watched`]) and by the watchdog.
+/// What the communicator recorded of a failed exchange: asked after every call and by the watchdog ([`lockstep::HealthProbe`]).
 pub fn group_comm_health() -> Option<String> {
     group_comm().and_then(|c| c.async_error())
 }
@@ -529,7 +529,7 @@ pub fn build_group(o: &ServeOptions, listener: std::net::TcpListener) -> Result<
         |comm| {
             let l = load_rank(o, &cfg, comm)?;
             parts = Some((l.slots, l.profile, l.plan, l.verify_rows, l.max_drafts, l.tower));
-            Ok(Rank::new(l.backend).watched(group_comm_health))
+            Ok(Rank::new(l.backend))
         },
     )?;
     leader.on_group_lost(Box::new(abort_group_comm));
@@ -585,7 +585,7 @@ pub fn follow(ctx: &BuildCtx<'_>) -> Result<(), ModelError> {
         &gate,
         &t,
         |rv| make_comm(topo, rv),
-        |_, comm| Ok(Rank::new(load_rank(o, &cfg, comm)?.backend).watched(group_comm_health)),
+        |_, comm| Ok(Rank::new(load_rank(o, &cfg, comm)?.backend)),
     )?;
     boot::mark("tp_follower_ready", None);
     eprintln!("rexl3 event=tp_follower_ready rank={}", tp.rank);

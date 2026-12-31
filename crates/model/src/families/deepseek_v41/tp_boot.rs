@@ -68,6 +68,44 @@ pub fn shard_table_for(
 pub const ROCE_SITES: [usize; 11] =
     [32 << 10, 64 << 10, 128 << 10, 256 << 10, 512 << 10, 1 << 20, 2 << 20, 4 << 20, 8 << 20, 16 << 20, 24 << 20];
 
+/// The prefill's own two sites, for a 4,096-row slice, each written and read in place by the kernels on either side of the exchange
+/// ([`super::tp_arm`], "Prefill exchanges in place"): the first half of the rows' `olora` (2,048 x 8 KiB), and the second half's or the
+/// routed experts' partial sums (4,096 x 10 KiB). 4 x 56 MiB = 224 MiB of pinned memory a rank.
+pub const ROCE_SITE_PREFILL_FIRST: usize = 16 << 20;
+pub const ROCE_SITE_PREFILL_SECOND: usize = 40 << 20;
+
+/// The sites a rank registers, the same on both.
+pub fn roce_site_plan() -> crate::families::nemotron_h_omni::tp_roce::SitePlan {
+    use crate::families::nemotron_h_omni::tp_roce::{SitePlan, SiteUser};
+    SitePlan::step(&ROCE_SITES)
+        .with(SiteUser::PrefillGather, &[ROCE_SITE_PREFILL_FIRST])
+        .with(SiteUser::PartSwap, &[ROCE_SITE_PREFILL_SECOND])
+        .with_sum_max(8 << 20)
+}
+
+/// What two ranks must share so that every exchange takes the same path on both: the transport asked for, its size rule, the sites, and
+/// whether prefill exchanges run in place. The last one belongs here for this family: an in-place exchange has a site of its own, and its
+/// staged form goes in steps through the step sites, so a rank that staged while the other did not would wait at another site.
+pub fn transport_fact() -> String {
+    transport_fact_from(|k| std::env::var(k).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty()))
+}
+
+/// [`transport_fact`] from a variable lookup (an empty value counts as unset).
+pub fn transport_fact_from(var: impl Fn(&str) -> Option<String>) -> String {
+    use crate::families::nemotron_h_omni::tp_roce::{policy_fingerprint_from_vars, TRANSPORT_ENV, ZERO_COPY_ENV};
+    let transport = var(TRANSPORT_ENV).unwrap_or_else(|| "auto".into());
+    if transport == "nccl" {
+        return transport;
+    }
+    // the switch's spellings as `tp_roce::zero_copy_setting` reads them; one it refuses fails the boot there
+    let in_place = match var(ZERO_COPY_ENV).as_deref() {
+        None | Some("1" | "on") => "1".into(),
+        Some("0" | "off") => "0".into(),
+        Some(other) => format!("invalid({other})"),
+    };
+    format!("{transport},{},in_place={in_place},sites={}", policy_fingerprint_from_vars(&var), roce_site_plan().fact())
+}
+
 /// Exports `NCCL_MAX_NCHANNELS=4` when it is not set: NCCL's own tuning is 3 to 10 times slower on the two-node fabric
 /// (`docs/NEMOTRON_TP.md` section 10.3) and a group whose ranks run different channel counts runs the slower schedule
 /// on all of them. Idempotent. Called before the gate is made (the gate compares the effective value:
@@ -169,13 +207,13 @@ pub fn make_comm(topo: TpTopology, rv: &mut Rendezvous<'_>) -> Result<Arc<dyn Tp
         t0.elapsed().as_secs_f64(),
         gb_cuda::nccl::nccl_environment().join(" ")
     );
-    use crate::families::nemotron_h_omni::tp_roce::{self, Connected, RoceTp, SitePlan, Transport};
+    use crate::families::nemotron_h_omni::tp_roce::{self, Connected, RoceTp, Transport};
     let setting = tp_roce::transport(Transport::Auto).map_err(ModelError::Config)?;
     let comm: Arc<dyn TpComm> = match setting {
         Transport::Nccl => Arc::new(comm),
         Transport::Roce | Transport::Auto => {
             let t1 = std::time::Instant::now();
-            let plan = SitePlan::step(&ROCE_SITES).with_sum_max(8 << 20);
+            let plan = roce_site_plan();
             let strict = setting == Transport::Roce;
             let up = RoceTp::connect_over_nccl_soft(comm, &plan, strict).map_err(|e| {
                 ModelError::Config(format!("rank {}: the RoCE transport (REXL3_TP_TRANSPORT={}): {e}", topo.rank, setting.name()))

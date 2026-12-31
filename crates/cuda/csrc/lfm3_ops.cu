@@ -1731,20 +1731,81 @@ __global__ void __launch_bounds__(TREE_MMA_NT, 3) gqa_attn_tree_mma_k(
                                   scale, mA, lA, mB, lB, acc);
                     __syncthreads();
                 } else {
-                    for (int i = 0; i < 16; ++i) {
-                        const int r = r0 + i;
-                        if (r >= rows || s_p[i] < 0 || s_lo[i] > blk0 + TREE_MMA_BLOCK - 1 || s_ub[i] < blk0) continue;
+                    // Fast shared-chain path for deep trees/copy chains (depth > 16): if all active rows in this
+                    // 16-row tile share the exact same ancestor nodes across blk0..blk0+15 (e.g. a linear AnchorCopy
+                    // chain), load sK/sV ONCE from the deepest active row and execute a single MMA tile instead of 16!
+                    int deep_i = -1;
+                    bool same_tree_blk = (uniform_slot >= 0 && tree_mode && path_table != nullptr);
+                    if (same_tree_blk) {
+                        int deep_ub = -1;
+                        for (int i = 0; i < 16; ++i) {
+                            const int r = r0 + i;
+                            if (r < rows && s_p[i] >= 0 && s_lo[i] <= blk0 + TREE_MMA_BLOCK - 1 && s_ub[i] >= blk0) {
+                                if (s_ub[i] > deep_ub) {
+                                    deep_ub = s_ub[i];
+                                    deep_i = i;
+                                }
+                            }
+                        }
+                        if (deep_i >= 0) {
+                            const int* ref_path = path_table + (size_t)(r0 + deep_i) * PATH_STRIDE;
+                            for (int i = 0; i < 16 && same_tree_blk; ++i) {
+                                const int r = r0 + i;
+                                if (i == deep_i || r >= rows || s_p[i] < 0 || s_lo[i] > blk0 + TREE_MMA_BLOCK - 1 ||
+                                    s_ub[i] < blk0)
+                                    continue;
+                                const int* cur_path = path_table + (size_t)r * PATH_STRIDE;
+                                const int j0 = blk0 > eff_ctx ? blk0 : eff_ctx;
+                                const int j1 = s_ub[i] < blk0 + TREE_MMA_BLOCK - 1 ? s_ub[i] : blk0 + TREE_MMA_BLOCK - 1;
+                                for (int j = j0; j <= j1; ++j) {
+                                    const int d = j - eff_ctx;
+                                    if (d >= PATH_STRIDE || cur_path[d] != ref_path[d]) {
+                                        same_tree_blk = false;
+                                        break;
+                                    }
+                                }
+                            }
+                        } else {
+                            same_tree_blk = false;
+                        }
+                    }
+                    if (same_tree_blk && deep_i >= 0) {
+                        int min_lo = blk0 + TREE_MMA_BLOCK - 1;
+                        for (int i = 0; i < 16; ++i) {
+                            const int r = r0 + i;
+                            if (r < rows && s_p[i] >= 0 && s_lo[i] <= blk0 + TREE_MMA_BLOCK - 1 && s_ub[i] >= blk0) {
+                                if (s_lo[i] < min_lo) min_lo = s_lo[i];
+                            }
+                        }
                         tree_block_load_row(sK, sV, s_kvalid, k_cache, v_cache, block_table, slots, tree_k, tree_v,
-                                            path_table, r, rows, g, kv_heads, max_pages, n_slots, ring, blk0, eff_ctx,
-                                            s_p[i], s_lo[i], tree_mode, t);
+                                            path_table, r0 + deep_i, rows, g, kv_heads, max_pages, n_slots, ring, blk0,
+                                            eff_ctx, s_p[deep_i], min_lo, tree_mode, t);
                         __syncthreads();
-                        const bool useA = (rowA == i);
-                        const bool useB = (rowB == i);
+                        const bool useA = r0 + rowA < rows && s_p[rowA] >= 0 && s_lo[rowA] <= blk0 + TREE_MMA_BLOCK - 1 &&
+                                          s_ub[rowA] >= blk0;
+                        const bool useB = r0 + rowB < rows && s_p[rowB] >= 0 && s_lo[rowB] <= blk0 + TREE_MMA_BLOCK - 1 &&
+                                          s_ub[rowB] >= blk0;
                         const int rloA = useA ? s_lo[rowA] : 1, rpA = useA ? s_ub[rowA] : 0;
                         const int rloB = useB ? s_lo[rowB] : 1, rpB = useB ? s_ub[rowB] : 0;
                         tree_mma_tile(sQ[warp], sK, sV, s_kvalid, blk0, 0, rpA, rloA, rpB, rloB, rowA, rowB, lane, mt,
                                       tid, scale, mA, lA, mB, lB, acc);
                         __syncthreads();
+                    } else {
+                        for (int i = 0; i < 16; ++i) {
+                            const int r = r0 + i;
+                            if (r >= rows || s_p[i] < 0 || s_lo[i] > blk0 + TREE_MMA_BLOCK - 1 || s_ub[i] < blk0) continue;
+                            tree_block_load_row(sK, sV, s_kvalid, k_cache, v_cache, block_table, slots, tree_k, tree_v,
+                                                path_table, r, rows, g, kv_heads, max_pages, n_slots, ring, blk0, eff_ctx,
+                                                s_p[i], s_lo[i], tree_mode, t);
+                            __syncthreads();
+                            const bool useA = (rowA == i);
+                            const bool useB = (rowB == i);
+                            const int rloA = useA ? s_lo[rowA] : 1, rpA = useA ? s_ub[rowA] : 0;
+                            const int rloB = useB ? s_lo[rowB] : 1, rpB = useB ? s_ub[rowB] : 0;
+                            tree_mma_tile(sQ[warp], sK, sV, s_kvalid, blk0, 0, rpA, rloA, rpB, rloB, rowA, rowB, lane, mt,
+                                          tid, scale, mA, lA, mB, lB, acc);
+                            __syncthreads();
+                        }
                     }
                 }
             }
@@ -2735,7 +2796,7 @@ __global__ void __launch_bounds__(NORM_NT) rmsnorm_norm_rot_in_k(
                 h[k] = rbf(r[k] + n);
                 ss2 = ss2 + h[k] * h[k];
             }
-            store_bf16x8(rr + 8 * b, h);
+            if (row < rows) store_bf16x8(rr + 8 * b, h);
             store_bf16x8(sn + 8 * b, h);
         }
         ss2 = block_sum<NORM_NT>(ss2, sm);
@@ -3889,13 +3950,13 @@ GB_EXPORT int gb_lfm3_kv_commit_path_all(const void* k_row_ptrs, const void* v_r
 // Fused SwiGLU + EXL3 rotate-in: out = rot_in(bf16(silu(gate) * up)) in the layout `forward_plan_prerotated` reads.
 // gate / up bf16 [rows, hidden], suh fp16 [hidden] (the w2 layer's scale vector), hidden a multiple of 128.
 // frag_layout 0: xh_out fp16 [rows, hidden] row-major (1..16 rows); 1: xh_out fp16 in rot_in_frag's mma A-fragment
-// layout, ceil(rows/16) 16-row tiles (rows <= 32). Bit-for-bit glue::swiglu followed by gb_exl3_rotate_in(_frag).
+// layout, ceil(rows/16) 16-row tiles (rows <= 64). Bit-for-bit glue::swiglu followed by gb_exl3_rotate_in(_frag).
 GB_EXPORT int gb_lfm3_swiglu_rot_in_frag(const void* gate, const void* up, const void* suh, void* xh_out, int rows,
                                          int hidden, int frag_layout, void* stream) {
     if (rows < 0 || hidden <= 0 || (hidden & 127) != 0 || (frag_layout != 0 && frag_layout != 1)) return ERR_INVALID;
     if (rows == 0) return 0;
     if (gate == nullptr || up == nullptr || suh == nullptr || xh_out == nullptr) return ERR_INVALID;
-    if (frag_layout != 0 && rows > 32) return ERR_INVALID;
+    if (frag_layout != 0 && rows > 64) return ERR_INVALID;
     const int m_rows = frag_layout != 0 ? ((rows + 15) & ~15) : rows;
     const int nblk = hidden / 128;
     const dim3 grid((unsigned)m_rows, (unsigned)((nblk + 3) / 4));
@@ -3905,11 +3966,11 @@ GB_EXPORT int gb_lfm3_swiglu_rot_in_frag(const void* gate, const void* up, const
 }
 
 // Fused RMSNorm (no residual add) + EXL3 rotate-in for n_out = 1: normed = bf16((x * inv) * gamma),
-// xh_out = rot_in(bf16(normed * suh)) in frag_layout's layout (0: row-major, rows <= 16; 1: mma A-fragment, rows <= 32).
+// xh_out = rot_in(bf16(normed * suh)) in frag_layout's layout (0: row-major, rows <= 16; 1: mma A-fragment, rows <= 64).
 // Bits equal gb_lfm3_rmsnorm followed by gb_exl3_rotate_in(_frag) bit for bit. dim a multiple of 128, dim <= 16384.
 GB_EXPORT int gb_lfm3_rmsnorm_rot_in(const void* x, const void* gamma, const void* suh, void* xh_out, int rows, int dim,
                                      float eps, int frag_layout, void* stream) {
-    if (rows <= 0 || rows > 32 || dim <= 0 || (dim & 127) != 0 || dim > 16384 || !(eps > 0.0f) ||
+    if (rows <= 0 || rows > 64 || dim <= 0 || (dim & 127) != 0 || dim > 16384 || !(eps > 0.0f) ||
         (frag_layout != 0 && frag_layout != 1))
         return ERR_INVALID;
     if (x == nullptr || gamma == nullptr || suh == nullptr || xh_out == nullptr) return ERR_INVALID;
@@ -3923,12 +3984,12 @@ GB_EXPORT int gb_lfm3_rmsnorm_rot_in(const void* x, const void* gamma, const voi
 // Fused post-norm residual add + RMSNorm + EXL3 rotate-in for n_out = 1..3 weight inputs (in_proj / (w1, w3) / (q, k, v)
 // / lm_head). resid = bf16(bf16(resid) + bf16(rmsnorm(x, gamma1))); normed = bf16((resid * inv2) * gamma2) (written to
 // `normed` when non-null); xh[o] = rot_in(bf16(normed * suh[o])). Bit for bit gb_lfm3_rmsnorm_add_norm followed by
-// gb_exl3_rotate_in(_frag) for each suh. dim a multiple of 128, dim <= 16384; rows 1..32.
+// gb_exl3_rotate_in(_frag) for each suh. dim a multiple of 128, dim <= 16384; rows 1..64.
 GB_EXPORT int gb_lfm3_rmsnorm_add_norm_rot_in(const void* x, const void* gamma1, void* resid, const void* gamma2,
                                               void* normed, int n_out, const void* suh0, const void* suh1, const void* suh2,
                                               void* xh0, void* xh1, void* xh2, int rows, int dim, float eps,
                                               int frag_layout, void* stream) {
-    if (rows <= 0 || rows > 32 || dim <= 0 || (dim & 127) != 0 || dim > 16384 || !(eps > 0.0f) || n_out < 1 ||
+    if (rows <= 0 || rows > 64 || dim <= 0 || (dim & 127) != 0 || dim > 16384 || !(eps > 0.0f) || n_out < 1 ||
         n_out > 3 || (frag_layout != 0 && frag_layout != 1))
         return ERR_INVALID;
     if (x == nullptr || gamma1 == nullptr || resid == nullptr || gamma2 == nullptr) return ERR_INVALID;
@@ -3945,11 +4006,11 @@ GB_EXPORT int gb_lfm3_rmsnorm_add_norm_rot_in(const void* x, const void* gamma1,
 
 // Fused attention output gate + EXL3 rotate-in for o_proj: attn_out bf16 [rows, heads, 128] scaled per head by
 // bf16(sigmoid(dot(h_in[r], gate_proj[h]))) (identical to gb_lfm3_attn_head_gate), then rotated with suh into xh_out
-// (frag_layout 0: row-major, rows <= 16; 1: mma A-fragment, rows <= 32). head_dim must be 128.
+// (frag_layout 0: row-major, rows <= 16; 1: mma A-fragment, rows <= 64). head_dim must be 128.
 GB_EXPORT int gb_lfm3_gate_mul_rot_in(const void* h_in, const void* gate_proj, const void* attn_out, const void* suh,
                                       void* xh_out, int rows, int heads, int hidden, int head_dim, int frag_layout,
                                       void* stream) {
-    if (rows <= 0 || rows > 32 || heads <= 0 || hidden <= 0 || head_dim != 128 || (frag_layout != 0 && frag_layout != 1))
+    if (rows <= 0 || rows > 64 || heads <= 0 || hidden <= 0 || head_dim != 128 || (frag_layout != 0 && frag_layout != 1))
         return ERR_INVALID;
     if (h_in == nullptr || gate_proj == nullptr || attn_out == nullptr || suh == nullptr || xh_out == nullptr) return ERR_INVALID;
     const int m_rows = frag_layout != 0 ? ((rows + 15) & ~15) : rows;
@@ -3961,11 +4022,11 @@ GB_EXPORT int gb_lfm3_gate_mul_rot_in(const void* h_in, const void* gate_proj, c
 }
 
 // Fused exact tree conv + EXL3 rotate-in for out_proj: bits equal gb_lfm3_conv7_tree followed by
-// gb_exl3_rotate_in(_frag) on y with `suh`. channels a multiple of 128; rows 1..32; frag_layout as above.
+// gb_exl3_rotate_in(_frag) on y with `suh`. channels a multiple of 128; rows 1..64; frag_layout as above.
 GB_EXPORT int gb_lfm3_conv7_tree_rot_in(const void* bcx, const void* weight, const void* committed_state, const void* parents,
                                         const void* suh, void* xh_out, int rows, int channels, int slot, int state_slots,
                                         int frag_layout, void* stream) {
-    if (rows <= 0 || rows > 32 || channels <= 0 || (channels & 127) != 0 || state_slots <= 0 ||
+    if (rows <= 0 || rows > 64 || channels <= 0 || (channels & 127) != 0 || state_slots <= 0 ||
         (frag_layout != 0 && frag_layout != 1))
         return ERR_INVALID;
     if (bcx == nullptr || weight == nullptr || committed_state == nullptr || parents == nullptr || suh == nullptr ||
@@ -3981,12 +4042,12 @@ GB_EXPORT int gb_lfm3_conv7_tree_rot_in(const void* bcx, const void* weight, con
 }
 
 // Fused chain conv (one sequence, uint2 path) + EXL3 rotate-in for out_proj: state / undo arithmetic bit for bit
-// gb_lfm3_conv7_forward (n_seq = 1), y rotated in-register into xh_out. channels a multiple of 512; rows 1..32.
+// gb_lfm3_conv7_forward (n_seq = 1), y rotated in-register into xh_out. channels a multiple of 512; rows 1..64.
 GB_EXPORT int gb_lfm3_conv7_forward_rot_in(const void* bcx, const void* weight, void* state, void* undo_buf,
                                            const void* slots, const void* row_seq_off, const void* row_seq_len,
                                            const void* suh, void* xh_out, int rows, int channels, int state_slots,
                                            int frag_layout, void* stream) {
-    if (rows <= 0 || rows > 32 || channels <= 0 || (channels & 511) != 0 || state_slots <= 0 ||
+    if (rows <= 0 || rows > 64 || channels <= 0 || (channels & 511) != 0 || state_slots <= 0 ||
         (frag_layout != 0 && frag_layout != 1))
         return ERR_INVALID;
     if (bcx == nullptr || weight == nullptr || state == nullptr || slots == nullptr || row_seq_off == nullptr ||

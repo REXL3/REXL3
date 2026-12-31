@@ -418,7 +418,12 @@ impl Pool {
             st.memcpy_h2d_async(self.parity.ptr_at(slot * 4), (&parity as *const i32) as *const u8, 4)?;
             st.memcpy_h2d_async(self.conv.ptr_at(slot * cb), conv.as_ptr() as *const u8, cb)?;
         }
-        Ok(())
+        // the copies read the caller's memory and this call's own `parity`: neither has to outlive the call
+        st.sync()
+    }
+    /// How many values of a slot [`Pool::restore_slot_state`] takes: `(s, conv)`.
+    pub fn slot_state_lens(&self) -> (usize, usize) {
+        (2 * self.dims.s_buf_elems(), self.dims.conv_slot_elems())
     }
     /// Both buffers of a slot (current first is NOT guaranteed): f32 `[2][heads][128][128]`.
     pub fn read_both(&self, slot: usize) -> Result<Vec<f32>, CudaError> {

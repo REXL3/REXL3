@@ -15,6 +15,7 @@ use crate::api::{self, ApiError};
 use crate::chat_format::{render_normalized, ChatFormat, FormatEntry, RenderedChat, ReplyReader, ReplyStart};
 use crate::reasoning::Split;
 use crate::reasoning_caps::{AliasTable, EffortLevel, Markers, ReasoningCapabilities, TemplateVar};
+use crate::structured::OwnBlocks;
 use crate::template::{ChatTemplate, TemplateError};
 use crate::tokenizer::{StreamDecoder, Tok};
 use crate::tools::{ToolCall, ToolSchemas, ToolSyntax};
@@ -106,7 +107,9 @@ pub fn reasoning_capabilities() -> ReasoningCapabilities {
 
 fn open(dir: &Path) -> Result<Box<dyn ChatFormat>, String> {
     let src = std::fs::read_to_string(dir.join("chat_template.jinja")).map_err(|e| format!("chat_template.jinja: {e}"))?;
-    Ok(Box::new(Inkling2Format::new(&src).map_err(|e| e.to_string())?))
+    let mut f = Inkling2Format::new(&src).map_err(|e| e.to_string())?;
+    f.template.read_special_tokens(dir)?;
+    Ok(Box::new(f))
 }
 
 /// Replace every `{% generation %}` and `{% endgeneration %}` tag (with or without `-` whitespace control) by a comment that keeps the
@@ -228,11 +231,20 @@ impl ChatFormat for Inkling2Format {
         InklingReply::new(tok, start).map(|r| Box::new(r) as Box<dyn ReplyReader>)
     }
 
+    /// The model opens each block itself: its reasoning with `<|message_model|><|content_thinking|>`, its answer with
+    /// `<|message_model|><|content_text|>`. Every marker but the close ends a reasoning block for [`InklingReply`].
+    fn own_blocks(&self, tok: &Tok) -> Option<OwnBlocks> {
+        let ids = Ids::of(tok)?;
+        let answer = vec![ids.model, tok.token_to_id(CONTENT_TEXT)?];
+        let breaks = [ids.model, ids.thinking, ids.tool_json].into_iter().chain(ids.text).collect();
+        Some(OwnBlocks { think: vec![ids.model, ids.thinking], answer, breaks })
+    }
+
     /// A tool call is `<|content_invoke_tool_json|>{"name": ..., "args": {...}}<|end_message|>`. The model writes the function's name
     /// before the marker (`<|message_model|>NAME<|content_invoke_tool_json|>`); the reply reader drops that header and hands the
     /// splitter the call block with its markers (the call's name is the JSON's).
     fn tool_syntax(&self) -> ToolSyntax {
-        ToolSyntax { open: CONTENT_INVOKE_TOOL_JSON, close: END_MESSAGE, parse: parse_invoke }
+        ToolSyntax { open: CONTENT_INVOKE_TOOL_JSON, close: END_MESSAGE, parse: parse_invoke, bare: None }
     }
 
     /// The generated role tokens that open a new turn end the reply. The ids come from the tokenizer by name.

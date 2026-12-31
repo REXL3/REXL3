@@ -149,7 +149,7 @@ fn bad_requests_get_clear_errors() {
     for (name, body, needle) in [
         ("n=2", chat(json!({"n": 2})), "n > 1"),
         ("logprobs", chat(json!({"logprobs": true})), "logprobs"),
-        ("penalty", chat(json!({"presence_penalty": 0.5})), "presence_penalty"),
+        ("penalty", chat(json!({"presence_penalty": 2.5})), "presence_penalty"),
         ("min_p", chat(json!({"min_p": 1.5})), "min_p"),
         ("max_tokens 0", chat(json!({"max_tokens": 0})), "positive integer"),
         ("no messages", json!({"model": "mock"}), "messages is required"),

@@ -8,7 +8,7 @@ use gb_engine::mock::MockOptions;
 use serde_json::{json, Value};
 
 fn server(full_rows: bool) -> common::Server {
-    start(Opts { mock: MockOptions { vocab: 4096, full_rows, ..Default::default() }, ..Default::default() })
+    start(Opts { mock: MockOptions { vocab: 4096, no_full_rows: !full_rows, ..Default::default() }, ..Default::default() })
 }
 
 fn reply(port: u16, body: Value) -> (u16, Value) {

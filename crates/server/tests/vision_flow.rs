@@ -162,6 +162,7 @@ fn deadline_does_not_release_blocking_worker_credits_or_encode_next_image() {
     s.wait(Duration::from_secs(3), "encoder entered", |_| calls.load(Ordering::SeqCst) == 1);
     let r = t.join().unwrap();
     assert_eq!(r.status, 504, "{}", r.body);
+    assert_eq!(r.json()["error"]["code"], "request_timeout");
     assert!(gate.active_bytes() > 0, "spawn_blocking still holds decoded input/output");
     barrier.store(true, Ordering::SeqCst);
     s.wait(Duration::from_secs(2), "worker credit return", |_| gate.active_bytes() == 0);

@@ -50,7 +50,7 @@ fn card() -> ModeDefaults {
 fn server(full_rows: bool, defaults: Option<ModeDefaults>) -> Server {
     start(Opts {
         dir: Some(qwen_dir()),
-        mock: MockOptions { vocab: 4096, full_rows, ..Default::default() },
+        mock: MockOptions { vocab: 4096, no_full_rows: !full_rows, ..Default::default() },
         sampling_defaults: defaults,
         ..Default::default()
     })
@@ -150,11 +150,7 @@ fn min_p_dir() -> PathBuf {
 #[test]
 fn a_packs_generation_config_sets_min_p_and_a_served_top_k() {
     // mutation: leave `min_p` at 0.0 in `GenDefaults::sampling`, or take the file's `top_k` unserved in `from_generation_config`
-    let s = start(Opts {
-        dir: Some(min_p_dir()),
-        mock: MockOptions { vocab: 4096, full_rows: true, ..Default::default() },
-        ..Default::default()
-    });
+    let s = start(Opts { dir: Some(min_p_dir()), mock: MockOptions { vocab: 4096, ..Default::default() }, ..Default::default() });
     let (st, b) = http(s.port, "GET", "/v1/models", None);
     assert_eq!(st, 200, "{b}");
     let d = serde_json::from_str::<Value>(&b).unwrap()["data"][0]["sampling_defaults"].clone();
@@ -197,7 +193,7 @@ fn a_penalty_default_refuses_the_boot_on_a_runtime_without_penalties() {
     // mutation: drop the `require_penalties` check from the engine thread's boot
     let s = start(Opts {
         dir: Some(qwen_dir()),
-        mock: MockOptions { vocab: 4096, full_rows: false, ..Default::default() },
+        mock: MockOptions { vocab: 4096, no_full_rows: true, ..Default::default() },
         sampling_defaults: Some(card()),
         boot_may_fail: true,
         ..Default::default()

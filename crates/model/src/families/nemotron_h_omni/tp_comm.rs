@@ -426,16 +426,15 @@ impl TpComm for NcclTp {
         self.aux.as_deref().map(|a| a as &dyn TpComm)
     }
 
-    /// `ncclCommGetAsyncError` ([`NcclComm::async_error`]), named.
+    /// `ncclCommGetAsyncError` ([`NcclComm::async_error`]) of this communicator and the side branches' ([`TpComm::aux`]), named.
     fn async_error(&self) -> Option<String> {
-        self.comm.async_error().map(|code| {
-            format!(
-                "NCCL reports an asynchronous error on rank {}'s communicator: {} (code {code}; the collective fabric failed under a \
-                 collective, the command link may still be up)",
-                self.topo.rank,
-                nccl::error_name(code).unwrap_or("unknown NCCL result")
-            )
-        })
+        let code = self.comm.async_error().or_else(|| self.aux.as_ref()?.comm.async_error())?;
+        Some(format!(
+            "NCCL reports an asynchronous error on rank {}'s communicator: {} (code {code}; the collective fabric failed under a \
+             collective, the command link may still be up)",
+            self.topo.rank,
+            nccl::error_name(code).unwrap_or("unknown NCCL result")
+        ))
     }
 }
 
@@ -902,9 +901,14 @@ impl TpComm for LoopbackComm {
         }
     }
 
-    /// The injected error ([`LoopbackComm::inject_async_error`]), named as the NCCL group names a real one.
+    /// The error injected ([`LoopbackComm::inject_async_error`]) into this group or its [`TpComm::aux`], named as the NCCL group names a
+    /// real one.
     fn async_error(&self) -> Option<String> {
-        let code = self.shared.async_error.load(std::sync::atomic::Ordering::Acquire);
+        let read = |c: &LoopbackComm| c.shared.async_error.load(std::sync::atomic::Ordering::Acquire);
+        let code = match read(self) {
+            0 => self.aux.as_deref().map_or(0, read),
+            c => c,
+        };
         (code != 0).then(|| {
             format!(
                 "NCCL reports an asynchronous error on rank {}'s communicator: {} (code {code}; loopback injection)",
@@ -968,6 +972,14 @@ mod tests {
     use super::*;
     use gb_cuda::device_available;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn an_error_of_the_second_communicator_is_reported_too() {
+        let (a, b) = LoopbackGroup::pair_with_aux();
+        assert_eq!(a.async_error(), None);
+        b.aux.as_ref().expect("a pair with aux").inject_async_error(nccl::NCCL_ERROR_BASE + 6);
+        assert!(a.async_error().is_some_and(|e| e.contains("ncclRemoteError")), "{:?}", a.async_error());
+    }
 
     #[test]
     fn config_defaults_to_one_rank_and_parses_a_pair() {

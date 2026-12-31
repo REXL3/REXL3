@@ -9,7 +9,8 @@ use gb_model::forward::Candidates;
 use gb_model::rows::RowBatch;
 
 /// A runtime whose all-rows readout holds `HEAD_ROWS` rows, as the model's head does, and answers row `r` of a
-/// readout with `[position, token]`, so a stitched readout shows where every row came from.
+/// readout with `[position, token, 0 ...]`, so a stitched readout shows where every row came from. `compact` false is a
+/// tensor-parallel group: every row comes back in full.
 struct HeadRt {
     chunk: usize,
     compact: bool,
@@ -68,7 +69,16 @@ impl Dsv41Runtime for HeadRt {
             return Err(ModelError::Request(format!("{} rows through a head of {}", tokens.len(), HEAD_ROWS)));
         }
         self.reads.push((start, tokens.len()));
-        Ok(tokens.iter().enumerate().map(|(i, &t)| vec![(start + i) as f32, t as f32]).collect())
+        Ok(tokens
+            .iter()
+            .enumerate()
+            .map(|(i, &t)| {
+                let mut row = vec![0.0f32; 32];
+                row[0] = (start + i) as f32;
+                row[1] = t as f32;
+                row
+            })
+            .collect())
     }
     fn row_records_supported(&self) -> bool {
         self.compact
@@ -167,7 +177,13 @@ fn an_all_rows_score_reads_a_long_prompt_out_in_pieces_of_the_head() {
 
 #[test]
 fn concurrent_slots_keep_their_own_compact_records() {
-    let mut b = Dsv41Backend::new(HeadRt { chunk: 128, compact: true, reads: Vec::new(), last_row_reads: Vec::new() });
+    for compact in [true, false] {
+        two_readouts_at_once(compact);
+    }
+}
+
+fn two_readouts_at_once(compact: bool) {
+    let mut b = Dsv41Backend::new(HeadRt { chunk: 128, compact, reads: Vec::new(), last_row_reads: Vec::new() });
     let prompts: Vec<Vec<u32>> = (0..2).map(|slot| (0..150u32).map(|i| slot * 100_000 + i * 11 + 3).collect()).collect();
     b.score_begin(0, true);
     b.score_begin(1, true);
@@ -198,19 +214,36 @@ fn concurrent_slots_keep_their_own_compact_records() {
     }
 }
 
+/// A tensor-parallel group returns every row in full. The backend reduces each tile as it arrives and keeps only the records: a
+/// prompt's rows kept together would take the vocabulary's four bytes a token each.
 #[test]
-fn a_runtime_without_compact_records_keeps_the_full_row_readout() {
+fn a_group_reduces_each_tile_of_full_rows_and_keeps_none_of_them() {
     let mut b = Dsv41Backend::new(HeadRt { chunk: 128, compact: false, reads: Vec::new(), last_row_reads: Vec::new() });
     assert!(b.score_rows_supported());
     let prompt: Vec<u32> = (0..150u32).map(|i| i * 7 + 1).collect();
     b.score_begin(0, true);
-    let mut done = 0;
+    let (mut done, mut last) = (0, None);
     while done < prompt.len() {
-        done = b.score_slice(0, &prompt, done, &[]).unwrap().done;
+        let step = b.score_slice(0, &prompt, done, &[]).unwrap();
+        (done, last) = (step.done, step.row);
     }
-    let want: Vec<Vec<f32>> = prompt.iter().enumerate().map(|(i, &t)| vec![i as f32, t as f32]).collect();
-    assert_eq!(b.take_score_rows(), want, "TP full rows must retain their original contents and order");
-    assert!(b.take_score_records(0).is_none(), "TP does not fabricate compact records");
+    let rows: Vec<Vec<f32>> = prompt
+        .iter()
+        .enumerate()
+        .map(|(i, &t)| {
+            let mut row = vec![0.0f32; 32];
+            row[0] = i as f32;
+            row[1] = t as f32;
+            row
+        })
+        .collect();
+    assert_eq!(last.as_ref(), rows.last(), "the prompt's last row comes back in full");
+    assert_eq!(
+        b.take_score_records(0),
+        Some(gb_engine::score::RowRecords::from_rows(&rows, &prompt)),
+        "one record a row, in order"
+    );
+    assert!(b.take_score_rows().is_empty(), "no full rows are kept");
     assert_eq!(b.m.reads, vec![(0, 64), (64, 64), (128, 22)]);
 }
 
@@ -325,15 +358,16 @@ fn a_one_row_final_tile_is_its_own_piece_at_the_served_chunk() {
     }
 }
 
-/// A cancelled TP readout (full rows, no compact records) leaves no rows in the backend's shared vector once it is
-/// released with no other TP readout in flight: the next readout must not inherit them.
+/// A cancelled readout leaves nothing behind once its slot is released: the next readout must not inherit its records.
 #[test]
-fn a_cancelled_tp_readout_leaves_no_rows_behind() {
-    let mut b = Dsv41Backend::new(HeadRt { chunk: 64, compact: false, reads: Vec::new(), last_row_reads: Vec::new() });
-    let prompt: Vec<u32> = (0..200u32).map(|i| i * 7 + 1).collect();
-    b.score_begin(0, true);
-    let step = b.score_slice(0, &prompt, 0, &[]).unwrap();
-    assert!(step.done < prompt.len(), "one slice leaves the readout in flight");
-    b.release(0);
-    assert!(b.take_score_rows().is_empty(), "a cancelled TP readout must not leave rows in the shared vector");
+fn a_cancelled_readout_leaves_no_records_behind() {
+    for compact in [true, false] {
+        let mut b = Dsv41Backend::new(HeadRt { chunk: 64, compact, reads: Vec::new(), last_row_reads: Vec::new() });
+        let prompt: Vec<u32> = (0..200u32).map(|i| i * 7 + 1).collect();
+        b.score_begin(0, true);
+        let step = b.score_slice(0, &prompt, 0, &[]).unwrap();
+        assert!(step.done < prompt.len(), "one slice leaves the readout in flight");
+        b.release(0);
+        assert!(b.take_score_records(0).is_none(), "compact {compact}: a cancelled readout must not leave records");
+    }
 }

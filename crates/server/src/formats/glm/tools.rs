@@ -54,20 +54,20 @@ pub fn parse_call(block: &str, schemas: &ToolSchemas) -> Option<ToolCall> {
 
 /// JSON kinds a schema admits, as bits.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-struct Kinds(u8);
+pub(crate) struct Kinds(u8);
 
 impl Kinds {
-    const NULL: u8 = 1;
-    const BOOL: u8 = 2;
-    const INTEGER: u8 = 4;
-    const NUMBER: u8 = 8;
-    const STRING: u8 = 16;
-    const ARRAY: u8 = 32;
-    const OBJECT: u8 = 64;
+    pub(crate) const NULL: u8 = 1;
+    pub(crate) const BOOL: u8 = 2;
+    pub(crate) const INTEGER: u8 = 4;
+    pub(crate) const NUMBER: u8 = 8;
+    pub(crate) const STRING: u8 = 16;
+    pub(crate) const ARRAY: u8 = 32;
+    pub(crate) const OBJECT: u8 = 64;
     /// The schema (or part of it) says nothing about the type.
-    const UNKNOWN: u8 = 128;
+    pub(crate) const UNKNOWN: u8 = 128;
 
-    fn has(self, bit: u8) -> bool {
+    pub(crate) fn has(self, bit: u8) -> bool {
         self.0 & bit != 0
     }
     fn only_string(self) -> bool {
@@ -78,7 +78,7 @@ impl Kinds {
 /// The kinds `schema` admits: `type` (a name or a list of names), `anyOf` / `oneOf` / `allOf` (their union), `enum` and `const` (the
 /// kinds of the listed values, when there is no `type`), `$ref` into the function's `$defs`, and the shape keywords (`properties`,
 /// `items`). Anything that says nothing counts as unknown.
-fn kinds(schema: &Value, root: &Value, depth: usize) -> Kinds {
+pub(crate) fn kinds(schema: &Value, root: &Value, depth: usize) -> Kinds {
     let unknown = Kinds(Kinds::UNKNOWN);
     if depth > 8 {
         return unknown;
@@ -139,6 +139,20 @@ fn kinds(schema: &Value, root: &Value, depth: usize) -> Kinds {
         }
     }
     Kinds(if k == 0 { Kinds::UNKNOWN } else { k })
+}
+
+/// Whether a schema admits a value of `v`'s kind, or says nothing about the kind.
+pub(crate) fn admits(schema: &Value, root: &Value, v: &Value) -> bool {
+    let bit = match v {
+        Value::Null => Kinds::NULL,
+        Value::Bool(_) => Kinds::BOOL,
+        Value::Number(n) if n.is_i64() || n.is_u64() => Kinds::INTEGER | Kinds::NUMBER,
+        Value::Number(_) => Kinds::NUMBER,
+        Value::String(_) => Kinds::STRING,
+        Value::Array(_) => Kinds::ARRAY,
+        Value::Object(_) => Kinds::OBJECT,
+    };
+    kinds(schema, root, 0).has(bit | Kinds::UNKNOWN)
 }
 
 /// The value of an argument written as `raw`, from the parameter's declared schema.

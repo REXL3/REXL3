@@ -1645,10 +1645,10 @@ mod tests {
         // (it used to be: "only the leader consumes the head's results")
         let toks = [1u32, 2];
         let asks = [DraftAsk { slot: 0, tokens: &toks, depth: 2 }];
-        for (kind, fatal) in [
-            (ModelError::Request("head scratch".into()), false),
-            (ModelError::Busy("head busy".into()), false),
-            (ModelError::StateLost("device".into()), true),
+        for kind in [
+            ModelError::Request("head scratch".into()),
+            ModelError::Busy("head busy".into()),
+            ModelError::StateLost("device".into()),
         ] {
             let (log_l, log_f) = (Log::default(), Log::default());
             let mut f = Mock::new(log_f);
@@ -1657,12 +1657,11 @@ mod tests {
             leader.begin_slot(0).unwrap();
             let _ = leader.mtp_draft(&asks, &[None]);
             let r = leader.barrier();
-            assert!(matches!(&r, Err(e) if e.is_fatal()), "fatal={fatal}: {r:?}");
+            assert!(matches!(&r, Err(e) if e.is_fatal()), "{r:?}");
+            // also of a rank whose error is fatal, which answers and leaves: the leader may meet the closed link while it sends the
+            // barrier, and hears that answer out first
             let why = leader.failure().unwrap();
-            // a rank with a fatal error of its own answers and leaves: the leader may meet the closed link while it sends the barrier,
-            // before it has read that answer, and then the reason is the send that failed
-            let left = fatal && why.contains("sending barrier");
-            assert!((why.contains("mtp_draft") || left) && why.contains("rank 1"), "{why}");
+            assert!(why.contains("mtp_draft") && why.contains("rank 1"), "{why}");
             assert_eq!(leader.stats().tolerated, 0);
             drop(leader);
             let _ = t.join();

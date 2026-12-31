@@ -2827,7 +2827,7 @@ fn swiglu_rot_in_frag_is_bit_identical_to_swiglu_then_exl3_forward() {
     let hidden = 512usize;
     let mut rng = Rng::new(0x51a7_9e3d_0b2c_4f61);
     let suh_f16: Vec<u16> = (0..hidden).map(|_| f32_to_f16_bits(0.5 + rng.f32() * 0.5)).collect();
-    for &rows in &[1usize, 16, 24, 32] {
+    for &rows in &[1usize, 16, 24, 32, 33, 48, 49, 64] {
         let gate = rng.bf16s(rows * hidden);
         let up = rng.bf16s(rows * hidden);
         let act = swiglu_host(&gate, &up, rows * hidden);
@@ -3126,7 +3126,7 @@ fn rmsnorm_rot_in_is_0_ulp_bit_identical() {
     let mut rng = Rng::new(0x7a11_b0c5_1234_9e01);
     let gamma = rng.bf16s(dim);
     let suh = f16_vec(&mut rng, dim);
-    for &rows in &[1usize, 16, 24, 32] {
+    for &rows in &[1usize, 16, 24, 32, 33, 48, 49, 64] {
         let frag = rows > 16;
         let x = rng.bf16s(rows * dim);
         let normed = rmsnorm_host(&x, &gamma, rows, dim, RMS_EPS);
@@ -3145,7 +3145,7 @@ fn rmsnorm_add_norm_rot_in_is_0_ulp_bit_identical() {
     let gamma1 = rng.bf16s(dim);
     let gamma2 = rng.bf16s(dim);
     let suhs_all = [f16_vec(&mut rng, dim), f16_vec(&mut rng, dim), f16_vec(&mut rng, dim)];
-    for &rows in &[1usize, 16, 24, 32] {
+    for &rows in &[1usize, 16, 24, 32, 33, 48, 49, 64] {
         let frag = rows > 16;
         let x = rng.bf16s(rows * dim);
         let resid = rng.bf16s(rows * dim);
@@ -3176,7 +3176,7 @@ fn gate_mul_rot_in_is_0_ulp_bit_identical() {
     let mut rng = Rng::new(0x7a13_b0c5_9abc_9e03);
     let gate_proj = rng.bf16s(heads * hidden);
     let suh = f16_vec(&mut rng, q_dim);
-    for &rows in &[1usize, 16, 24, 32] {
+    for &rows in &[1usize, 16, 24, 32, 33, 48, 49, 64] {
         let frag = rows > 16;
         let h_in = rng.bf16s(rows * hidden);
         let attn_out = rng.bf16s(rows * q_dim);
@@ -3196,7 +3196,7 @@ fn conv7_tree_rot_in_is_0_ulp_bit_identical() {
     let cstate = rng.bf16s(CONV_STATE * channels);
     let weight = rng.bf16s(channels * CONV_K);
     let suh = f16_vec(&mut rng, channels);
-    for &rows in &[1usize, 16, 24, 32] {
+    for &rows in &[1usize, 16, 24, 32, 33, 48, 49, 64] {
         let frag = rows > 16;
         let bcx = rng.bf16s(rows * 3 * channels);
         let parents = chain_parents(rows);
@@ -3217,7 +3217,7 @@ fn conv7_forward_rot_in_is_0_ulp_bit_identical_and_matches_tree() {
     let suh = f16_vec(&mut rng, channels);
     let slots = [0i32];
     let off = [0i32];
-    for &rows in &[1usize, 16, 24, 32] {
+    for &rows in &[1usize, 16, 24, 32, 33, 48, 49, 64] {
         let frag = rows > 16;
         let bcx = rng.bf16s(rows * 3 * channels);
         let len = [rows as i32];

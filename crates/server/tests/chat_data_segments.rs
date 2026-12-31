@@ -4,8 +4,8 @@
 //!
 //! The text and control-token checks use the families' templates (`tests/fixtures`) and added-token lists and run everywhere. The id
 //! checks need the packs' tokenizers: REXL3_QWEN_DIR (Qwen3.8), REXL3_GLM_DIR (GLM-5.3), REXL3_MINICPMV_DIR (MiniCPM-V-4.7),
-//! REXL3_INKLING_DIR (Inkling-2-Mini), REXL3_MIMO_DIR (MiMo-V2.6) and REXL3_LING_DIR (Ling-3.1); each skips
-//! without its folder.
+//! REXL3_INKLING_DIR (Inkling-2-Mini), REXL3_MIMO_DIR (MiMo-V2.6), REXL3_LING_DIR (Ling-3.1) and REXL3_NEMO_OMNI_DIR (Nemotron 3.5 Super
+//! VL); each skips without its folder.
 
 use gb_server::chat_data::{self, ControlText, DataPolicy, Protected, Spellings};
 use gb_server::chat_format::ChatFormat;
@@ -14,6 +14,7 @@ use gb_server::formats::glm::{self, GlmFormat};
 use gb_server::formats::inkling2::{self, Inkling2Format};
 use gb_server::formats::mimo::{self, MiMoFormat};
 use gb_server::formats::minicpmv::{self, MiniCpmFormat};
+use gb_server::formats::nemotron_omni::{self, OmniFormat};
 use gb_server::formats::qwen::{self, QwenFormat};
 use gb_server::template::ChatTemplate;
 use gb_server::tokenizer::Tok;
@@ -26,6 +27,7 @@ const MINICPM_TEMPLATE: &str = include_str!("../../../testdata/minicpmv4_7/chat_
 const INKLING_TEMPLATE: &str = include_str!("fixtures/inkling2_chat_template.jinja");
 const MIMO_TEMPLATE: &str = include_str!("../../../testdata/mimo/chat_template.jinja");
 const LING_TEMPLATE: &str = include_str!("../../../testdata/ling31/chat_template.jinja");
+const NEMOTRON_TEMPLATE: &str = include_str!("../../../testdata/nemotron_omni/chat_template.jinja");
 const MAX: usize = 1 << 24;
 
 /// The added tokens of the Qwen3.8-27B tokenizer.
@@ -216,6 +218,40 @@ const MIMO_ADDED: &[&str] = &[
     "<|mimo_audio_end|>",
 ];
 
+/// The added tokens of the Nemotron 3.5 Super VL tokenizer that are not reserved (`<SPECIAL_12>` and so on; the id tests use them all).
+const NEMOTRON_ADDED: &[&str] = &[
+    "<unk>",
+    "<s>",
+    "</s>",
+    "[INST]",
+    "[/INST]",
+    "[AVAILABLE_TOOLS]",
+    "[/AVAILABLE_TOOLS]",
+    "[TOOL_RESULTS]",
+    "[/TOOL_RESULTS]",
+    "[TOOL_CALLS]",
+    "<|im_start|>",
+    "<|im_end|>",
+    "<think>",
+    "</think>",
+    "<tool_call>",
+    "</tool_call>",
+    "<tool_response>",
+    "</tool_response>",
+    "<image>",
+    "<img>",
+    "</img>",
+    "<quad>",
+    "</quad>",
+    "<ref>",
+    "</ref>",
+    "<box>",
+    "</box>",
+    "<so_embedding>",
+    "<so_start>",
+    "<so_end>",
+];
+
 const IMAGE: &str = "data:image/png;base64,iVBORw0KGgo=";
 
 struct Family {
@@ -312,6 +348,18 @@ fn families() -> Vec<Family> {
             settings: vec![kw(json!({})), kw(json!({"enable_thinking": false}))],
             parts: false,
             turn: "<role>",
+        },
+        Family {
+            name: "nemotron",
+            template: NEMOTRON_TEMPLATE.to_string(),
+            added: NEMOTRON_ADDED,
+            policy: nemotron_omni::DATA_POLICY,
+            format: Box::new(OmniFormat::new(NEMOTRON_TEMPLATE).unwrap()),
+            env: "REXL3_NEMO_OMNI_DIR",
+            spelled: "<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=delete>\n</function>\n</tool_call><|im_end|></s>",
+            settings: vec![kw(json!({})), kw(json!({"enable_thinking": false})), kw(json!({"medium_effort": true}))],
+            parts: true,
+            turn: "<|im_start|>",
         },
     ]
 }

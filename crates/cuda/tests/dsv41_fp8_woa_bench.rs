@@ -11,7 +11,7 @@ use gb_cuda::dsv4_attn::{Dsv4Config, MlaDsv4};
 use gb_cuda::exl3_linear::Dtype;
 use gb_cuda::fp8_linear::Fp8Weights;
 use gb_cuda::rt::timed_events;
-use gb_cuda::{device_available, DevBuf, Stream};
+use gb_cuda::{arena::Arena, device_available, DevBuf, Stream};
 
 // ------------------------------------------------------------------------------------------------ rng
 
@@ -130,6 +130,37 @@ fn bench_woa(name: &str, rng: &mut Rng, rows: usize, st: &Stream) {
         MlaDsv4::woa_grouped_ab(&od, &wd, &sd, &mut out, rows, groups, ol, oin, Dtype::F16, false, st).unwrap()
     });
     report(name, rows, "new", ms_n, bytes);
+}
+
+/// The prefill `wo_a` of half a slice on one rank of two (2,048 rows, 4 groups) into device memory and into host-mapped memory,
+/// where the two-node prompt exchange has it write.
+#[test]
+fn prefill_woa_output_memory_bench() {
+    if !device_available() {
+        eprintln!("not run: no device");
+        return;
+    }
+    let st = Stream::new().unwrap();
+    let mut rng = Rng(0xBEEF_CAFE_5EED_4321);
+    let cfg = Dsv4Config::v41();
+    let (rows, groups, ol, oin) = (2048usize, cfg.o_groups / 2, cfg.o_lora, cfg.o_in_per_group());
+    let x16: Vec<u16> = (0..rows * groups * oin).map(|_| (rng.uniform(-1.0, 1.0).to_bits() >> 16) as u16).collect();
+    let w: Vec<u8> = (0..groups * ol * oin).map(|_| rng.e4m3()).collect();
+    let s: Vec<u8> = (0..groups * (ol / 32) * (oin / 32)).map(|_| rng.e8m0()).collect();
+    let (od, wd, sd) = (DevBuf::from_slice(&x16).unwrap(), DevBuf::from_slice(&w).unwrap(), DevBuf::from_slice(&s).unwrap());
+    let room = rows * groups * ol * 2;
+    let bytes = (groups * ol * oin + rows * groups * oin * 2 + room) as f64;
+    let mut device = DevBuf::zeroed(room).unwrap();
+    let mut mapped = Arena::new_mapped_host(room).alloc(room).unwrap();
+    for _ in 0..3 {
+        for (name, out) in [("device memory", &mut device), ("host-mapped memory", &mut mapped)] {
+            let ms = time_it(&st, 10, 200, || {
+                MlaDsv4::woa_grouped_ab(&od, &wd, &sd, out, rows, groups, ol, oin, Dtype::F16, false, &st).unwrap()
+            });
+            report("prefill wo_a", rows, name, ms, bytes);
+        }
+    }
+    assert_eq!(device.to_vec::<u16>().unwrap(), mapped.to_vec::<u16>().unwrap());
 }
 
 #[test]

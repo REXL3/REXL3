@@ -48,8 +48,8 @@ fn preferred(prop: &str) -> Vec<u32> {
     format!("{{\"{prop}\": true}}").bytes().map(u32::from).chain([END]).collect()
 }
 
-/// Drive `rule` greedily for at most `max` steps: at each step the first id of `prefer` the verdict allows. Returns every verdict and every
-/// committed token, so two rules are equal exactly when they reply the same way.
+/// Drive `rule` greedily for at most `max` steps: at each step the first id of `prefer` the verdict allows, else the lowest id the rule
+/// allows. Returns every verdict and every committed token, so two rules are equal exactly when they reply the same way.
 fn drive(rule: &mut GrammarRule, prefer: &[u32], max: usize) -> (Vec<Verdict>, Vec<u32>) {
     let (mut verdicts, mut tokens) = (Vec::new(), Vec::new());
     for _ in 0..max {
@@ -57,12 +57,13 @@ fn drive(rule: &mut GrammarRule, prefer: &[u32], max: usize) -> (Vec<Verdict>, V
         let token = match &verdict {
             Verdict::Free => prefer[0],
             Verdict::Forced(t) => *t,
-            Verdict::Allowed { keep, otherwise } => prefer
-                .iter()
-                .zip(keep.iter().copied())
-                .find(|&(_, k)| k)
-                .map(|(&t, _)| t)
-                .unwrap_or_else(|| otherwise.expect("an allowed set with nothing to commit")),
+            Verdict::Allowed { keep, .. } => {
+                prefer.iter().zip(keep.iter().copied()).find(|&(_, k)| k).map(|(&t, _)| t).unwrap_or_else(|| {
+                    let mut lowest = END;
+                    rule.each_allowed(&[], END as usize + 1, &mut |t| lowest = lowest.min(t)).expect("the allowed tokens");
+                    lowest
+                })
+            }
         };
         rule.commit(token).expect("the commit");
         verdicts.push(verdict);
@@ -319,7 +320,9 @@ const VOCAB: usize = 4096;
 
 fn server() -> common::Server {
     let make = Arc::new(|| {
-        let mock = MockOptions { vocab: VOCAB, prefix_cache: 8, ..Default::default() };
+        // a step takes time, as a model's does: an engine that takes none is 64 messages ahead of the reply's reader before a busy machine
+        // runs that reader, and the server then ends the reply (`flow::CAPACITY`)
+        let mock = MockOptions { vocab: VOCAB, prefix_cache: 8, step_ms: 3, ..Default::default() };
         let mm = ModelMemory { weights_bytes: 0, kv_bytes_per_token: 1024, state_bytes_per_slot: 1 << 20, activation_reserve: 0 };
         let admission = Admission::new((1u64 << 20) * 1024 + 8 * (1 << 20), 0, mm, 8).unwrap();
         let engine = Engine::new(

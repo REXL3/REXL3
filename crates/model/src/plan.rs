@@ -658,6 +658,13 @@ pub fn plan_memory_pool_cached(
 /// it (`docs/PREFIX_CACHE.md`). Four GiB covers that with room to spare, and a tight 24 GB box has less than that to spend.
 pub const POOL_UNPROVEN_SPARE_BYTES: u64 = 4 << 30;
 
+/// The snapshot slots a pool-page cache buys past the least it is planned with ([`gb_sched::prefix::MIN_CACHE_SNAPSHOT_SLOTS`]): what
+/// `spare_bytes` pays for, less `unproven_spare_bytes` and the cache margin, up to `wanted` slots in all.
+pub fn pool_snapshot_purchase(spare_bytes: u64, unproven_spare_bytes: u64, snapshot_bytes: u64, wanted: u64) -> u64 {
+    let room = spare_bytes.saturating_sub(unproven_spare_bytes.saturating_add(cache_margin_bytes(spare_bytes)));
+    (room / snapshot_bytes.max(1)).min(wanted.saturating_sub(gb_sched::prefix::MIN_CACHE_SNAPSHOT_SLOTS))
+}
+
 /// [`plan_memory_pool_cached`] with `unproven_spare_bytes` of the spare kept out of the purchase as well as the cache margin. The purchase is
 /// `min(room / snapshot_bytes, wanted - 2)` snapshot slots, `room` being the spare less `unproven_spare_bytes` and the cache margin, so a spare
 /// at or under that reserve buys nothing (the minimum two) and a generous one reaches the wanted count ([`WindowRule::pool_wanted_slots`]:
@@ -723,8 +730,7 @@ pub fn plan_memory_pool_cached_reserved(
         let (tokens, bytes) = ((plan.kv_blocks * BLOCK_TOKENS) as u64, plan.kv_blocks as u64 * plan.block_bytes);
         rule.pool_wanted_slots(tokens, bytes, snapshot_bytes)
     };
-    let room = plan.spare_bytes.saturating_sub(unproven_spare_bytes.saturating_add(cache_margin_bytes(plan.spare_bytes)));
-    let more = (room / snapshot_bytes).min(wanted.saturating_sub(base));
+    let more = pool_snapshot_purchase(plan.spare_bytes, unproven_spare_bytes, snapshot_bytes, wanted);
     plan.cache =
         CacheBudget { snapshot_slots: (base + more) as usize, page_blocks: 0, snapshot_bytes, page_bytes: plan.block_bytes };
     plan.spare_bytes -= more * snapshot_bytes;

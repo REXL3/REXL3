@@ -7,7 +7,7 @@
 //! changed layer width or an edited model config does.
 //!
 //! This release serves the packs on its validated list only: the (target, draft) pairs of [`VALIDATED`] (Qwen) and
-//! [`VALIDATED_MINICPMV4_7`], the LFM3 pairs of [`VALIDATED_LFM3`], GLM-5.3-Flash with its published DFlash2 draft ([`VALIDATED_GLM53_DRAFT`]), Qwen3.8-Flash-Next with its 4.00 bpw DFlash2 draft ([`VALIDATED_FLASH_NEXT_DRAFT`]), and the packs validated without a draft of [`VALIDATED_TEXT`] (GLM, MiMo, and the three Nemotron 3.5 Super VL
+//! [`VALIDATED_MINICPMV4_7`], the LFM3 pairs of [`VALIDATED_LFM3`], the MiniCPM5 pair of [`VALIDATED_MINICPM5`], GLM-5.3-Flash with its published DFlash2 draft ([`VALIDATED_GLM53_DRAFT`]), Qwen3.8-Flash-Next with its 4.00 bpw DFlash2 draft ([`VALIDATED_FLASH_NEXT_DRAFT`]), and the packs validated without a draft of [`VALIDATED_TEXT`] (GLM, MiMo, and the three Nemotron 3.5 Super VL
 //! packs of v0.1.2), the shards of the pinned packs in [`VALIDATED_SHARDS`]; anything else is refused unless the operator passes
 //! `--allow-unvalidated-pack`, and is then reported as unvalidated. A fingerprint names a pack's form, not its bytes (a matrix re-encoded at
 //! the same width keeps it): `--verify-pack` checks the bytes against the pinned CRC-32s.
@@ -68,6 +68,15 @@ pub const LFM3_1_7B_8_00_FP: &str = "sha256:2341f0963c341e7f347af714c9aa73a4910a
 pub const LFM3_1_7B_DFLASH2_4_FP: &str = "sha256:a08e1015f49e17fdcb11864b293b56195348abd4cc2a609eb9bad7937c1021ae";
 pub const LFM3_VL_2B_8_00_FP: &str = "sha256:c496408744fd4583c58d8d8791f0b6d40a956b695cef078466139443c2fa58c8";
 pub const LFM3_VL_2B_DFLASH2_6_FP: &str = "sha256:5697d272bd1cad410b7069fbc0237b4fd0abd1747b4b25834d19efa2c1d2d91e";
+
+/// The MiniCPM5-15B-A2.5B pack with its DSpark draft, as (name, target fingerprint, draft PACK fingerprint), as for
+/// [`VALIDATED_MINICPMV4_7`]. The target served without `--draft` is validated by its own fingerprint. One entry a shipped pair, each
+/// pack's shards pinned in [`VALIDATED_SHARDS`].
+pub const VALIDATED_MINICPM5: &[ValidatedPair] = &[(
+    "MiniCPM5-15B-A2.5B-EXL3-8.00bpw-SAGE-REXL3 + MiniCPM5-15B-A2.5B-DSpark-EXL3-8.00bpw-SAGE-REXL3",
+    "sha256:96441eed3d1676eb68665a8df017b9da126cfb2aa191f87197201a9c8bf4e15e",
+    "sha256:df2d0e2fc13b27a005ae89da08bf456387a05d895402b451c4804a6fa709c96a",
+)];
 
 /// GLM-5.3-Flash with the DFlash2 draft, as (name, target fingerprint, draft fingerprint): the 2.25 bpw target of [`VALIDATED_TEXT`] with the
 /// published `incoai/GLM-5.3-Flash-DFlash2` checkpoint as downloaded (revision 6cc6c481eee930a5139619ed919f78726371adbc, bf16; the draft is
@@ -305,6 +314,18 @@ pub type PinnedShard = (&'static str, &'static str, u32);
 /// `rexl3-serve --print-crc32`. The packs ship no `crc32.txt`. A shard of the two r0b0tlab revisions with the same name is the same file:
 /// e3857098 dropped b546ce51's bf16 head experts (`model-00005` and `model-00008`) and added `model-head4-00001-of-00001.safetensors`.
 pub const VALIDATED_SHARDS: &[(&str, &[PinnedShard])] = &[
+    // MiniCPM5-15B-A2.5B: the target and its DSpark draft (VALIDATED_MINICPM5).
+    (
+        "sha256:96441eed3d1676eb68665a8df017b9da126cfb2aa191f87197201a9c8bf4e15e",
+        &[
+            ("model-00001-of-00002.safetensors", "3b91bb341a330867efb96d1d034ced6c620548b7bb0d097d1e8c934b90728a04", 0x4bfee161),
+            ("model-00002-of-00002.safetensors", "c6ef3173e72f514813eed887c12c9b5f641359e6b1785a20f3c9217505518726", 0x23d2f1c5),
+        ],
+    ),
+    (
+        "sha256:df2d0e2fc13b27a005ae89da08bf456387a05d895402b451c4804a6fa709c96a",
+        &[("model-00001-of-00001.safetensors", "4ed408335f4d626c5627e934d30160f52c71f8608fca720c51806b49078ec5fe", 0x64ee5e20)],
+    ),
     // DSV4.1-Flash SAGE (T1.2): the 17 shards of vcruz305's pack. SHA-256 column = the Hugging Face LFS object ids of the
     // published files (repo tree API, 2026-10-20), matched by sha256sum of the anonymized host-b local bytes before the CRC-32 was taken.
     (
@@ -879,10 +900,10 @@ pub fn fingerprint(ck: &Checkpoint) -> String {
 
 /// The validated pair a target and draft fingerprint belong to. A target served without a draft matches on the target.
 pub fn validated(target: &str, draft: Option<&str>) -> Option<&'static str> {
-    let mut pairs = VALIDATED.iter().chain(VALIDATED_MINICPMV4_7).chain(VALIDATED_LFM3);
+    let mut pairs = VALIDATED.iter().chain(VALIDATED_MINICPMV4_7).chain(VALIDATED_LFM3).chain(VALIDATED_MINICPM5);
     match draft {
         Some(x) => pairs.chain(VALIDATED_GLM53_DRAFT).chain(VALIDATED_FLASH_NEXT_DRAFT).find(|(_, t, d)| *t == target && *d == x),
-        // a pair's target booted without its draft (the Qwen, MiniCPM and LFM3 pairs; the GLM target is a text entry of its own, so its pair
+        // a pair's target booted without its draft (the Qwen, MiniCPM, LFM3 and MiniCPM5 pairs; the GLM target is a text entry of its own, so its pair
         // with the DFlash2 draft never names a GLM boot without `--draft`)
         None => pairs.find(|(_, t, _)| *t == target),
     }
@@ -1003,7 +1024,11 @@ mod tests {
         let fps: std::collections::BTreeSet<&str> = rows.iter().map(|(_, f)| *f).collect();
         assert_eq!(fps.len(), 3, "three distinct fingerprints");
         // the other families' rows stay theirs: no pair names a Nemotron fingerprint, no other text row has one, one pin block each
-        assert!(VALIDATED.iter().chain(VALIDATED_MINICPMV4_7).all(|(_, t, d)| !fps.contains(t) && !fps.contains(d)));
+        assert!(VALIDATED
+            .iter()
+            .chain(VALIDATED_MINICPMV4_7)
+            .chain(VALIDATED_MINICPM5)
+            .all(|(_, t, d)| !fps.contains(t) && !fps.contains(d)));
         assert_eq!(
             VALIDATED_TEXT.iter().filter(|(_, f)| fps.contains(f)).count(),
             3,
@@ -1128,9 +1153,36 @@ mod tests {
         }
         // every pin block belongs to a listed pack: an orphan block is a stale paste
         for (fp, _) in VALIDATED_SHARDS {
-            let listed = VALIDATED.iter().chain(VALIDATED_MINICPMV4_7).chain(VALIDATED_LFM3).any(|(_, t, d)| t == fp || d == fp)
-                || VALIDATED_TEXT.iter().any(|(_, t)| t == fp);
+            let mut pairs = VALIDATED.iter().chain(VALIDATED_MINICPMV4_7).chain(VALIDATED_LFM3).chain(VALIDATED_MINICPM5);
+            let listed = pairs.any(|(_, t, d)| t == fp || d == fp) || VALIDATED_TEXT.iter().any(|(_, t)| t == fp);
             assert!(listed, "{fp} is pinned but no entry lists it");
+        }
+    }
+
+    #[test]
+    fn every_minicpm5_entry_is_validated_well_formed_pinned_and_its_own() {
+        for (name, t, d) in VALIDATED_MINICPM5 {
+            assert!(is_fingerprint(t) && is_fingerprint(d) && t != d, "{name}: {t} {d}");
+            // validated as a pair and by its target alone; another draft, the draft alone, or the roles swapped are not
+            assert_eq!(validated_pack(t, Some(d)), Some(*name));
+            assert_eq!(validated_pack(t, None), Some(*name));
+            assert_eq!(validated_pack(t, Some("sha256:other")), None);
+            assert_eq!(validated_pack(d, None), None, "a draft pack is not a servable target");
+            assert_eq!(validated_pack(d, Some(t)), None);
+            for fp in [t, d] {
+                assert!(!pinned_shards(fp).is_empty(), "{name}: {fp} has no pinned shard digests (VALIDATED_SHARDS)");
+            }
+            assert_eq!(VALIDATED_MINICPM5.iter().filter(|(n, _, _)| n == name).count(), 1, "{name} is listed twice");
+            // no other family's entry names either pack
+            let mut others = VALIDATED
+                .iter()
+                .chain(VALIDATED_MINICPMV4_7)
+                .chain(VALIDATED_LFM3)
+                .chain(VALIDATED_GLM53_DRAFT)
+                .chain(VALIDATED_FLASH_NEXT_DRAFT)
+                .flat_map(|(_, x, y)| [x, y]);
+            assert!(others.all(|f| f != t && f != d), "{name}: another family lists one of its packs");
+            assert!(VALIDATED_TEXT.iter().all(|(_, x)| x != t && x != d));
         }
     }
 

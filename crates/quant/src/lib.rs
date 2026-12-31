@@ -16,6 +16,7 @@
 
 pub mod advanced;
 pub mod alloc;
+pub mod arch;
 pub mod auto;
 pub mod bank;
 pub mod bench;
@@ -44,6 +45,9 @@ pub mod source;
 pub mod splice;
 pub mod teacher;
 pub mod validate;
+
+/// The version of this build and the commit it was made from, as `rexl3-quant --version` and the first line of `info` print them.
+pub const VERSION_LINE: &str = concat!("rexl3-quant ", env!("CARGO_PKG_VERSION"), " commit=", env!("REXL3_COMMIT"));
 
 /// The pack name suffix of this quantizer's output.
 pub const PACK_SUFFIX: &str = "-SAGE-REXL3";

@@ -10,8 +10,9 @@
 //! directly, because the engine samples them before it calls the backend again. A prompt's last row is not: the engine samples a
 //! burst's prompts after one `prefill_slices` call that may run the head once per prompt, so a family downloads a finished prompt's
 //! last row to the host as the head writes it, into [`HostRows`], and only for a slot whose request reads full rows (the engine says
-//! which at admission, `Backend::watch_full_rows`). A family whose step runs several head passes keeps its step rows the same way.
-//! Nothing is planned or reserved on the device, and a slot nobody watches makes no copy.
+//! which at admission, `Backend::watch_full_rows`). A family whose step runs several head passes keeps the step rows
+//! that a later pass overwrites the same way ([`crate::head_rows`]). Nothing is planned or reserved on the device, and a slot nobody
+//! watches makes no copy.
 use gb_cuda::rt::{CudaError, DevBuf, Stream};
 
 /// The element type of a head's logits rows.

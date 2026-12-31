@@ -91,7 +91,8 @@ impl FlashNextMemory<'_> {
             + (c.indexer_heads * c.indexer_head_dim) as u64 * 2 // indexer queries
             + c.indexer_head_dim as u64 * 2 // raw keys
             + topk_blocks(c) * 4 + 4; // selections and their counts
-        let index = 4 * 4; // ids, positions, row slot and row position (i32)
+                                      // ids, positions, row slot and row position; the rope position; the (T, H, W) of the row and of its indexer block (all i32)
+        let index = (4 + 1 + 3 + 3) * 4;
         let mtp = if self.opts.mtp {
             hc * h * 4 + hc * h * 2 + h * 2 + hc * h * 2 + h * 2 // the head's stream stack, its inputs and projections
         } else {
@@ -382,13 +383,13 @@ mod tests {
         let m = FlashNextMemory { cfg: &c, opts: opts() };
         // per row: streams 40,960 + 40,960 + 32 + 1,280; mixers 15,360 + 12,288 + 24,576 + 12,288 + 192 + 3,072 + 24,576;
         // MoE 1,024 + 88 + 14,080 + 3,840 + 5,120 + 2; PLE 1,632 + 5,120 + 20,480 + 5,120 + 16 + 20,480;
-        // QSA 1,280 + 1,024 + 256 + 2,052; index 16; MTP 40,960 + 20,480 + 5,120 + 20,480 + 5,120
+        // QSA 1,280 + 1,024 + 256 + 2,052; index 44; MTP 40,960 + 20,480 + 5,120 + 20,480 + 5,120
         let per_row = (40_960 + 40_960 + 32 + 1_280)
             + (15_360 + 12_288 + 24_576 + 12_288 + 192 + 3_072 + 24_576)
             + (1_024 + 88 + 14_080 + 3_840 + 5_120 + 2)
             + (1_632 + 5_120 + 20_480 + 5_120 + 16 + 20_480)
             + (1_280 + 1_024 + 256 + 2_052)
-            + 16
+            + 44
             + (40_960 + 20_480 + 5_120 + 20_480 + 5_120);
         assert_eq!(m.scratch_bytes_per_row(), per_row);
         // a 4,096-row prefill chunk at 262,144 tokens: rows x per row + 64-row logits and candidates + sequence arrays + the score
@@ -492,7 +493,7 @@ mod tests {
         // without the MTP layer the same settings model 4.59 GB, under the blanket: every format still plans the blanket
         let no_mtp = MemoryOptions { mtp: false, ..o };
         let m = FlashNextMemory { cfg: &c, opts: no_mtp };
-        assert_eq!(m.modelled_activation_reserve(), 4_926_474_240, "the modelled figure stays under the blanket");
+        assert_eq!(m.modelled_activation_reserve(), 4_926_703_616, "the modelled figure stays under the blanket");
         for fmt in [QfnKvFmt::Bf16, QfnKvFmt::Int8, QfnKvFmt::Q4] {
             assert_eq!(m.activation_reserve_with(fmt), ACTIVATION_RESERVE, "{fmt:?}");
         }
@@ -519,13 +520,13 @@ mod tests {
             // the modelled figure is the same in every format (the workspaces do not depend on the cache) and under the blanket
             assert!(modelled.iter().all(|&m| m == modelled[0] && m <= ACTIVATION_RESERVE), "{modelled:?}");
         }
-        // the modelled part of the widest of those settings: scratch 180,372,480 at 65,536 tokens, the window records, the dense
+        // the modelled part of the widest of those settings: scratch 180,386,816 at 65,536 tokens, the window records, the dense
         // partials of 16 rows x 24 heads x 128 chunks, and the QSA partials of 512 rows x 24 heads, plus the cushion
         let m = FlashNextMemory {
             cfg: &c,
             opts: MemoryOptions { prefill_rows: 512, window_rows: 16, max_context: 65_536, mtp: false, ..opts() },
         };
-        let modelled = 512 * 257_214 + 48_678_912 + 16 * 1_488_384 + 16 * 24 * 128 * 1032 + 512 * 24 * 1032;
+        let modelled = 512 * 257_242 + 48_678_912 + 16 * 1_488_384 + 16 * 24 * 128 * 1032 + 512 * 24 * 1032;
         assert_eq!(m.modelled_activation_reserve(), modelled + (1536 << 20));
         for fmt in [QfnKvFmt::Bf16, QfnKvFmt::Int8, QfnKvFmt::Q4] {
             assert_eq!(m.activation_reserve_with(fmt), ACTIVATION_RESERVE, "{fmt:?}");

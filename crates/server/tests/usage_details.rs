@@ -2,9 +2,9 @@
 //! chat or plain completion. The cached count is 0 until a prefix cache supplies prompt tokens; the reasoning count is the number of
 //! reply tokens through the token that closes the thought.
 //!
-//! The mock model "continues the latest earlier occurrence of the last bigram", so a user message that holds `<think>\nab cd</think>`
+//! The mock model "continues the latest earlier occurrence of the last bigram", so an earlier reply that holds `<think>\nab cd</think>`
 //! makes it repeat that thought after the generation prompt's own `<think>\n`: the reply is `a b _ c d </think> ...`, with a known
-//! position of the closing token.
+//! position of the closing token. (In a user's message the markers would be ordinary text.)
 
 mod common;
 
@@ -24,9 +24,13 @@ fn thinking_chat(extra: Value) -> Value {
     let mut b = chat_body(json!({
         "max_tokens": 12,
         "return_token_ids": true,
-        "chat_template_kwargs": {"enable_thinking": true}
+        "chat_template_kwargs": {"enable_thinking": true, "truncate_history_thinking": false}
     }));
-    b["messages"] = json!([{"role": "user", "content": "<think>\nab cd</think>\nxyz"}]);
+    b["messages"] = json!([
+        {"role": "user", "content": "q"},
+        {"role": "assistant", "content": "<think>\nab cd</think>\nxyz"},
+        {"role": "user", "content": "go on"},
+    ]);
     for (k, v) in extra.as_object().unwrap() {
         b[k] = v.clone();
     }

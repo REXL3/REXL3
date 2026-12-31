@@ -54,6 +54,94 @@ class Repo(unittest.TestCase):
             cu.check(self.repo, base, head)
 
 
+class Leaving(Repo):
+    """updates/leaving.json: a profile is announced, stays for the notice period, and only then is in no build."""
+    def entry(self, **edit):
+        return {'runtime_id': 'm', 'reason': 'Another one does the same', 'use': {'profile': 'new', 'runtime_id': 'n', 'why': 'same memory'}, 'issue': 7,
+                'announced': '2027-01-01', 'announced_after': 'v0.1.8', 'until': '2027-02-01', 'last_release': None, 'left': None, 'urgent': None} | edit
+
+    def listed(self, **profiles):
+        return {cu.LEAVING: json.dumps({'schema': 'rexl3.leaving.v1', 'profiles': profiles})}
+
+    def build(self, text, more=None, **profiles):
+        """A tested build that holds these models: {runtime id: its profiles}."""
+        return self.update({'crates/a.rs': text, **(more or {})}, models=[{'runtime_id': rid} for rid in profiles], profiles=profiles)
+
+    def releases(self, *tags, models=('m', 'n')):
+        return {f'releases/{tag}/manifest.json': json.dumps({'models': [{'runtime_id': rid} for rid in models]}) for tag in tags}
+
+    def test_an_announcement_alone_is_checked(self):
+        self.assertFalse(cu.check(self.repo, self.base, self.commit(self.listed(old=self.entry()))))
+        self.assertFalse(cu.check(self.repo, self.base, self.commit(self.listed(old=self.entry(use=None)))))
+        for edit, text in (({'until': '2027-01-30'}, 'at least 30 days'), ({'until': 'February'}, 'a day looks like'), ({'until': '2027-02-30'}, 'old: day .*range'),
+                           ({'reason': 'a\x1b[2Jb'}, 'one printable line'), ({'issue': 0}, '`issue`'), ({'announced_after': '0.1.8'}, 'not a release'),
+                           ({'runtime_id': '../x'}, 'not the name'), ({'extra': 1}, 'needs exactly'), ({'use': {'profile': 'old', 'runtime_id': 'm', 'why': 'x'}}, 'leaving too'),
+                           ({'use': 'new'}, '`use` needs'), ({'left': '2027-01-31', 'last_release': 'v0.1.9'}, '`left` is before'), ({'left': '2027-02-01'}, 'newer than'),
+                           ({'left': '2027-02-01', 'last_release': 'v0.1.8'}, 'newer than')):
+            with self.subTest(edit=edit), self.assertRaisesRegex(cu.Refused, text):
+                cu.check(self.repo, self.base, self.commit(self.listed(old=self.entry(**edit))))
+        self.refused(self.base, self.commit({cu.LEAVING: '{"schema": "x"}'}), 'unknown form')
+        self.refused(self.base, self.commit({cu.LEAVING: '{'}), cu.LEAVING + ' is not JSON')
+
+    def test_no_profile_leaves_a_build_unannounced(self):
+        first = self.build('2\n', m=['old', 'kept'], n=['new'])
+        self.refused(first, self.build('3\n', m=['kept'], n=['new']), 'drops what .* does not show as left: old$')
+        self.git('checkout', '-qb', 'whole', first)
+        self.refused(first, self.build('3\n', n=['new']), 'does not show as left: kept, old$')
+        self.git('checkout', '-qb', 'announced', first)
+        told = self.commit(self.listed(old=self.entry()))
+        self.refused(told, self.build('3\n', m=['kept'], n=['new']), 'does not show as left: old$')
+        self.git('checkout', '-qb', 'left', told)
+        left = self.listed(old=self.entry(left='2027-02-01', last_release='v0.1.9'))
+        gone = self.build('3\n', {**left, **self.releases('v0.1.9')}, m=['kept'], n=['new'])
+        self.assertTrue(cu.check(self.repo, told, gone))
+        # It stays on the list, unless a build holds it again.
+        self.refused(gone, self.commit(self.listed()), 'must keep the profiles that left: old')
+        self.assertTrue(cu.check(self.repo, gone, self.build('4\n', m=['kept', 'old'], n=['new'])))
+
+    def test_a_profile_that_left_is_in_no_build(self):
+        first = self.build('2\n', m=['old', 'kept'])
+        left = {**self.listed(old=self.entry(left='2027-02-01', last_release='v0.1.9')), **self.releases('v0.1.9')}
+        self.refused(first, self.commit(left), 'the build still holds them: old')
+        self.refused(first, self.build('3\n', left, m=['old', 'kept']), 'the build still holds them: old')
+
+    def test_the_named_releases_are_the_real_ones(self):
+        base = self.build('2\n', self.releases('v0.1.8', 'v0.1.10'), m=['old'], n=['new'])
+        self.refused(base, self.commit(self.listed(old=self.entry())), 'is the latest release, v0.1.10')
+        told = self.commit(self.listed(old=self.entry(announced_after='v0.1.10')))
+        self.assertFalse(cu.check(self.repo, base, told))
+        left = self.listed(old=self.entry(announced_after='v0.1.10', left='2027-02-01', last_release='v0.1.11'))
+        self.refused(told, self.build('3\n', left, n=['new']), 'v0.1.11 does not hold it')
+        self.git('checkout', '-qb', 'held', told)
+        self.assertTrue(cu.check(self.repo, told, self.build('3\n', {**left, **self.releases('v0.1.11')}, n=['new'])))
+
+    def test_an_urgent_one_skips_the_notice(self):
+        first = self.build('2\n', m=['old'], n=['new'])
+        now = self.entry(urgent='Its licence was withdrawn', until='2027-01-01', left='2027-01-01', use=None)
+        self.assertTrue(cu.check(self.repo, first, self.build('3\n', self.listed(old=now), n=['new'])))
+
+    def test_a_record_from_before_it_named_profiles_counts_by_model(self):
+        first = self.update({'crates/a.rs': '2\n'}, models=[{'runtime_id': 'm'}, {'runtime_id': 'n'}])
+        self.refused(first, self.build('3\n', n=['new']), 'does not show as left: m$')
+        self.git('checkout', '-qb', 'left', first)
+        left = {**self.listed(old=self.entry(left='2027-02-01', last_release='v0.1.9')), **self.releases('v0.1.9')}
+        self.refused(first, self.commit(left), 'the build still holds them: old')
+        self.assertTrue(cu.check(self.repo, first, self.build('3\n', n=['new'])))
+        self.refused(self.git('rev-parse', 'HEAD'), self.update({'crates/a.rs': '4\n'}, models=[{'runtime_id': 'n'}]), 'no longer names its profiles')
+
+    def test_a_record_names_the_profiles_of_each_model(self):
+        self.refused(self.base, self.update({'crates/a.rs': '2\n'}, models=[{'runtime_id': 'm'}], profiles={}), 'profiles of each of its models')
+
+    def test_it_owes_no_quality_run(self):
+        first = self.update({'crates/a.rs': '2\n'}, models=[{'runtime_id': 'm'}], profiles={'m': ['old', 'kept']}, quality={'old': None, 'kept': None})
+        told = self.commit(self.listed(old=self.entry()))
+        with self.assertRaisesRegex(cu.Refused, 'before the release: kept$'):
+            cu.check(self.repo, first, told, release=True)
+        without = {'models': [{'runtime_id': 'm'}], 'profiles': {'m': ['old', 'kept']}}
+        self.assertTrue(cu.check(self.repo, told, self.update({'crates/a.rs': '3\n'}, quality={'kept': None}, **without)))
+        self.refused(self.git('rev-parse', 'HEAD'), self.update({'crates/a.rs': '4\n'}, quality={}, **without), 'forgets quality runs that are still owed: kept$')
+
+
 class CheckUpdate(Repo):
     def test_a_tested_change_passes_and_docs_are_free(self):
         head = self.update({'crates/a.rs': '2\n'})

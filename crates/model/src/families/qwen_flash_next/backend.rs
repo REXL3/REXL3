@@ -45,6 +45,9 @@ pub trait FlashNextRuntime {
     /// The rope delta of `slot`: a row at cache index `i` of that slot is rotated at position `i + delta` (text after an image
     /// continues at a smaller position than its index). Text-only slots keep 0.
     fn set_rope_delta(&mut self, _slot: usize, _delta: i32) {}
+    /// The image runs of the whole prompt in `slot`, given after `begin_slot` and before the rows of each slice. A row's step can need the
+    /// position of a token outside its batch (the first token of its indexer block), which the rows' own `rope3` cannot say.
+    fn set_image_runs(&mut self, _slot: usize, _runs: &[mrope::Run]) {}
     /// [`FlashNextRuntime::prefill_chunk`] for a chunk with image rows: `rope3` holds the (T, H, W) rope position of each row
     /// (`[rows * 3]`, `None` for a chunk of text) and `splices` overwrite the placeholder rows with encoder output.
     fn prefill_chunk_mm(
@@ -216,6 +219,9 @@ impl FlashNextRuntime for FlashNextModel {
     }
     fn set_rope_delta(&mut self, slot: usize, delta: i32) {
         self.set_rope_delta(slot, delta)
+    }
+    fn set_image_runs(&mut self, slot: usize, runs: &[mrope::Run]) {
+        self.set_image_runs(slot, runs)
     }
     fn prefill_chunk_mm(
         &mut self,
@@ -618,6 +624,7 @@ impl<M: FlashNextRuntime> FlashNextBackend<M> {
             self.m.begin_slot(slot)?;
             self.spec_begin(slot);
         }
+        self.m.set_image_runs(slot, &runs);
         self.m.flush()?;
         // The DFlash2 draft stays enabled on an image prompt (it is not refused or disarmed): it drafts at cache-index positions
         // with its own rope and never sees `rope_pos`, so its frame can differ from attention's M-RoPE after an image. Every block

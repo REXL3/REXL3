@@ -554,6 +554,16 @@ impl<R: FlashNextRuntime> FlashNextRuntime for TpLeader<R> {
         self.settle(self.last_seq())?;
         Ok(a)
     }
+    // every rank computes the whole head, so rank 0 reads its own rows and no call crosses the wire (a follower's slots are never watched)
+    fn window_row(&mut self, row: usize) -> Result<Vec<f32>, ModelError> {
+        self.inner_mut().model_mut().window_row(row)
+    }
+    fn host_rows(&self) -> Option<&crate::full_row::HostRows> {
+        self.inner().model().host_rows()
+    }
+    fn host_rows_mut(&mut self) -> Option<&mut crate::full_row::HostRows> {
+        self.inner_mut().model_mut().host_rows_mut()
+    }
     // the draft is rank 0's alone (module doc): its calls never cross the wire
     fn has_dflash(&self) -> bool {
         self.inner().model().has_dflash()

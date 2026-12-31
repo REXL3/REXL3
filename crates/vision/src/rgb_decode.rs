@@ -20,7 +20,7 @@
 //! `docs/VISION.md`). WebP goes through `webp::decode` with the same policy (alpha as libwebp delivers it, un-premultiplied; EXIF
 //! orientation applied). Animated PNG and WebP, GIF, BMP and the rest are refused, as for Qwen.
 
-use crate::decode::MAX_DECODED_PIXELS;
+use crate::decode::check_size;
 use crate::{Rgb, VisionError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,9 +118,7 @@ fn decode_png(bytes: &[u8], policy: AlphaPolicy) -> Result<Rgb, VisionError> {
         return Err(VisionError::Unsupported("animated images are not supported".into()));
     }
     let (w, h) = (info.width as usize, info.height as usize);
-    if w == 0 || h == 0 || w.checked_mul(h).is_none_or(|p| p > MAX_DECODED_PIXELS) {
-        return Err(VisionError::Unsupported(format!("{w}x{h} exceeds the decoded size limit")));
-    }
+    check_size(w, h)?;
     let mut buf = vec![0u8; reader.output_buffer_size().ok_or_else(|| bad("png: size overflow"))?];
     let fr = reader.next_frame(&mut buf).map_err(|e| bad(format!("png: {e}")))?;
     let data = &buf[..fr.buffer_size()];

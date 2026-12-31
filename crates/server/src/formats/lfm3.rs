@@ -110,7 +110,9 @@ pub fn strip_generation_tags(src: &str) -> String {
 
 fn open(dir: &Path) -> Result<Box<dyn ChatFormat>, String> {
     let src = std::fs::read_to_string(dir.join("chat_template.jinja")).map_err(|e| format!("chat_template.jinja: {e}"))?;
-    Ok(Box::new(Lfm3Format::new(&src).map_err(|e| e.to_string())?))
+    let mut f = Lfm3Format::new(&src).map_err(|e| e.to_string())?;
+    f.template.read_special_tokens(dir)?;
+    Ok(Box::new(f))
 }
 
 /// The reasoning controls of the LFM3 template: `enable_thinking` (default true; false closes the block in the generation prompt) and

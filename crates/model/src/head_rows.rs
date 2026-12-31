@@ -1,30 +1,26 @@
-//! Which full logits row answers `Backend::full_row` for LFM3: the sampling penalties' exact fallback reads it.
+//! Which full logits row answers `Backend::full_row` for a family whose step runs several head passes (LFM3, Inkling-2-Mini): the sampling
+//! penalties' exact fallback and the replies held to a format read it.
 //!
-//! The head writes every pass's rows at the start of one buffer (`Scratch::logits`, bf16). A step runs one pass per tree or verify
-//! window and one for the one-row requests together, so a pass overwrites the rows of the one before it, while the engine samples
-//! only after the whole step. [`HeadRows`] records which rows the buffer holds. Before a pass overwrites them, the rows of a
-//! *watched* slot (`Backend::watch_full_rows`: its request has penalties) go to the host; the last pass's rows stay in the buffer
-//! and are downloaded only if the engine asks. A prompt's last row goes to the host as its pass ends, because the engine samples a
-//! burst of prompts after all of them ran. While no slot is watched nothing is recorded or copied.
-use super::config::Lfm3Config;
-use crate::full_row::{HostRows, RowDtype, RowLayout};
-
-/// The head's logits rows: bf16, unpadded.
-pub fn head_layout(cfg: &Lfm3Config) -> RowLayout {
-    RowLayout { dtype: RowDtype::Bf16, stride: cfg.vocab, valid: cfg.vocab }
-}
+//! The head writes every pass's rows at the start of one buffer. A step runs a pass for each verify window and one for the one-row requests
+//! together, so a pass overwrites the rows of the one before it, while the engine samples only after the whole step. [`HeadRows`] records
+//! which rows the buffer holds. Before a pass overwrites them, the rows of a *watched* slot (`Backend::watch_full_rows`: its request may read
+//! them) go to the host; the last pass's rows stay in the buffer and are downloaded only if the engine asks. A prompt's last row goes to
+//! the host as its pass ends, because the engine samples a burst of prompts after all of them ran. While no slot is watched nothing is
+//! recorded or copied.
+use crate::full_row::{HostRows, RowLayout};
 
 /// The host entry of a prompt's last row; row `j` of a step's request is entry `STEP + j`.
 const PROMPT: usize = 0;
 const STEP: usize = 1;
 
-/// One request of the last step.
+/// One request of the last step and the `rows` rows it wrote so far.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct StepReq {
     slot: usize,
     rows: usize,
-    /// The buffer row of its first row while the buffer still holds them; `None` once they went to the host.
-    at: Option<usize>,
+    /// Its rows from `held` on are still in the buffer, the first of them at buffer row `at`; the rows before went to the host.
+    held: usize,
+    at: usize,
 }
 
 /// See the module documentation.
@@ -62,18 +58,20 @@ impl HeadRows {
     /// A pass is about to overwrite the buffer: `fetch(row)` reads a buffer row, for the watched slots' rows still in it.
     pub fn before_pass<E>(&mut self, mut fetch: impl FnMut(usize) -> Result<Vec<f32>, E>) -> Result<(), E> {
         for r in self.reqs.iter_mut().flatten() {
-            let Some(at) = r.at.take() else { continue };
-            for j in 0..r.rows {
-                self.host.keep_with(r.slot, STEP + j, || fetch(at + j))?;
+            for j in r.held..r.rows {
+                self.host.keep_with(r.slot, STEP + j, || fetch(r.at + j - r.held))?;
             }
+            r.held = r.rows;
         }
         Ok(())
     }
 
-    /// Request `req` of this step wrote `rows` rows of `slot`, the first at buffer row `at`.
+    /// The last pass wrote `rows` rows of `slot`, request `req` of this step, the first at buffer row `at`. A request that needs several
+    /// passes wrote its next rows.
     pub fn wrote(&mut self, req: usize, slot: usize, rows: usize, at: usize) {
         if let Some(r) = self.reqs.get_mut(req) {
-            *r = Some(StepReq { slot, rows, at: Some(at) });
+            let held = r.map_or(0, |r| r.rows);
+            *r = Some(StepReq { slot, rows: held + rows, held, at });
         }
     }
 
@@ -101,9 +99,10 @@ impl HeadRows {
         if row >= r.rows {
             return Err(format!("no row {row} of request {req} in the last step"));
         }
-        match r.at {
-            Some(at) => fetch(at + row),
-            None => self.host.get(r.slot, STEP + row),
+        if row >= r.held {
+            fetch(r.at + row - r.held)
+        } else {
+            self.host.get(r.slot, STEP + row)
         }
     }
 }
@@ -111,6 +110,7 @@ impl HeadRows {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::full_row::RowDtype;
 
     fn rows(slots: usize) -> HeadRows {
         HeadRows::new(slots, RowLayout { dtype: RowDtype::Bf16, stride: 1, valid: 1 })
@@ -157,6 +157,30 @@ mod tests {
         assert!(read(&h, &buf, 0, 0).unwrap_err().contains("did not ask"), "slot 0 is not watched");
         assert!(read(&h, &buf, 3, 3).unwrap_err().contains("no row 3"));
         assert!(read(&h, &buf, 4, 0).unwrap_err().contains("no request 4"));
+    }
+
+    /// A request too long for one pass runs in pieces: the earlier pieces' rows are on the host, the last piece's in the buffer.
+    #[test]
+    fn a_request_of_several_passes_reads_back_whole() {
+        let mut h = rows(2);
+        h.watch(1, true);
+        h.begin(2);
+        let mut buf = vec![f32::NAN; 4];
+        let mut next = 0;
+        for (req, slot, n, copied) in [(1, 1, 4, 0), (1, 1, 4, 4), (1, 1, 3, 8), (0, 0, 2, 11)] {
+            h.before_pass(|i| Ok::<_, String>(vec![buf[i]])).unwrap();
+            buf.fill(f32::NAN);
+            for b in buf.iter_mut().take(n) {
+                *b = next as f32;
+                next += 1;
+            }
+            h.wrote(req, slot, n, 0);
+            assert_eq!(h.copies(), copied, "a piece is copied when the next pass runs");
+        }
+        for j in 0..11 {
+            assert_eq!(read(&h, &buf, 1, j), Ok(j as f32));
+        }
+        assert!(read(&h, &buf, 1, 11).is_err());
     }
 
     #[test]

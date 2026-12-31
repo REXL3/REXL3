@@ -150,10 +150,20 @@ class InstallScriptTest(unittest.TestCase):
         self.home.mkdir()
         self.release = Release(self.tmp / 'release')
         self.dest = self.home / 'rexl3' / TAG / RID
+        self.uname_shim()
+
+    def uname_shim(self, system='Linux', machine='aarch64'):
+        """A fake uname, so the host checks see the host a test names, whatever machine runs the suite."""
+        self.uname_dir = self.tmp / 'uname-shim'
+        self.uname_dir.mkdir(exist_ok=True)
+        (self.uname_dir / 'uname').write_text(
+            '#!/usr/bin/env bash\n'
+            f'case "$1" in -s) echo {system} ;; -m) echo {machine} ;; *) echo "uname shim: $*" >&2; exit 1 ;; esac\n')
+        (self.uname_dir / 'uname').chmod(0o755)
 
     def run_script(self, *args, release=None, path_prefix=None):
         release = release or self.release
-        path = os.environ.get('PATH', '/usr/bin:/bin')
+        path = f"{self.uname_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}"
         env = {
             'PATH': f'{path_prefix}:{path}' if path_prefix else path,
             'HOME': str(self.home),
@@ -193,7 +203,7 @@ class InstallScriptTest(unittest.TestCase):
         self.assertEqual(kept, sorted(['manifest.json', f'{STEM}-approval.json', f'{STEM}-bundle.tar.gz']))
         self.assertEqual(self.leftovers(), sorted([RID, f'{RID}.release']))
         out = result.stdout
-        for line in ('APPROVAL_OK', 'BUNDLE_OK', 'BINARY_OK bin/rexl3-serve', 'ARCHIVE_VERIFIED_AND_EXTRACTED',
+        for line in ('APPROVAL_OK', 'HOST_OK Linux aarch64', 'BUNDLE_OK', 'BINARY_OK bin/rexl3-serve', 'ARCHIVE_VERIFIED_AND_EXTRACTED',
                      './launch.sh --yes install-deps', './launch.sh doctor',
                      './launch.sh --yes setup --accept-model-download', './launch.sh verify',
                      './launch.sh --yes start'):
@@ -582,6 +592,31 @@ class InstallScriptTest(unittest.TestCase):
         result = self.run_script(path_prefix=str(shim))
         self.assert_refused(result, 3, 'PUBLISH_FAILED')
         self.assertFalse((self.dest.parent / f'{RID}.release').exists())
+
+    def test_non_linux_host_is_refused_before_any_download(self):
+        self.uname_shim(system='Darwin', machine='arm64')
+        self.release.write()
+        result = self.run_script()
+        self.assert_refused(result, 3, 'UNSUPPORTED_HOST: REXL3 releases run on Linux')
+        self.assertNotIn('downloading', result.stdout)
+
+    def test_host_of_another_machine_type_is_refused_before_the_bundle(self):
+        self.uname_shim(machine='x86_64')
+        self.release.write()
+        result = self.run_script()
+        self.assert_refused(result, 3, 'is built for aarch64; this host is x86_64')
+        self.assertIn('APPROVAL_OK', result.stdout)
+        self.assertNotIn(f'downloading {STEM}-bundle.tar.gz', result.stdout)
+        self.assertNotIn(f'downloading {SERVE_ASSET}', result.stdout)
+
+    def test_binary_name_without_a_machine_type_is_not_judged_by_it(self):
+        self.uname_shim(machine='x86_64')
+        data = self.release.binaries['bin/rexl3-serve'][1]
+        self.release.binaries['bin/rexl3-serve'] = ('rexl3-serve-9.8.7-0123abcd', data)
+        self.release.write()
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('HOST_OK Linux x86_64', result.stdout)
 
     def test_mirror_must_be_https_or_file(self):
         self.release.write()

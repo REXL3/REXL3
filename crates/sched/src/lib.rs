@@ -313,9 +313,9 @@ fn mix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-/// A hash that names an image to the cache: the pixel bytes' hash plus everything that changes what the
-/// model sees (decoded size, resize and normalisation parameters). Two images that differ in any of these
-/// must never share cached state.
+/// Mixes a hash of an image with everything else that changes what the model sees (decoded size, resize and
+/// normalisation parameters). It tells images apart as well as `pixel_hash` does and no better, so the server names
+/// a client's image to the cache otherwise (`gb_server::vision_cache::image_name`).
 pub fn image_content_hash(pixel_hash: u64, width: u32, height: u32, preprocessing: u64) -> u64 {
     let h = mix64(pixel_hash ^ 0xA076_1D64_78BD_642F);
     let h = mix64(h ^ ((width as u64) << 32 | height as u64));

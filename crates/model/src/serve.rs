@@ -478,8 +478,8 @@ pub fn mem_available() -> Option<u64> {
 
 /// The `MemAvailable` floor a boot keeps: 8 GiB unless `REXL3_MEMORY_FLOOR_GIB` names another (fractions allowed, e.g. `0.5` or
 /// `2.5`). A value that does not parse, or one under 0.25 GiB, is refused loudly rather than silently replaced: the floor is what
-/// keeps the box out of swap and the OOM killer, so a typo must not become "no floor". This is the unified-memory default; a family on
-/// a discrete GPU calls [`floor_bytes_for_device`], which keeps an explicit override and lowers the default to
+/// keeps the box out of swap and the OOM killer, so a typo must not become "no floor". This is the unified-memory default; on a discrete
+/// GPU the boot's entry points apply [`floor_bytes_for_device`] (`boot_floor_bytes`), which keeps an explicit override and lowers the default to
 /// [`DISCRETE_MEMORY_FLOOR`] (the device has its own VRAM; [ host's `MemAvailable` is not a bound it must keep out of).
 pub fn floor_bytes_from_env() -> u64 {
     const DEFAULT: u64 = 8 << 30;
@@ -508,6 +508,29 @@ pub fn floor_bytes_for_device(floor: u64, integrated: bool) -> u64 {
         floor
     } else if !integrated {
         DISCRETE_MEMORY_FLOOR
+    } else {
+        floor
+    }
+}
+
+/// The floor a boot keeps once the device is known: [`floor_bytes_for_device`] on a discrete GPU (the 0.5 GiB
+/// [`DISCRETE_MEMORY_FLOOR`] unless `REXL3_MEMORY_FLOOR_GIB` says otherwise), the floor as given on a unified-memory
+/// device (the GB10's 8 GiB) and when no device answers (stub builds, tests). Both entry points ([`start_in`],
+/// [`start_follower_in`]) apply it before the family plans, so every family's plan, admission and allocation checks keep
+/// the same floor.
+fn boot_floor_bytes(floor: u64) -> u64 {
+    let f = floor_for_device_class(floor, gb_cuda::device_available(), crate::hostmem::device_integrated());
+    if f != floor {
+        eprintln!("rexl3 event=memory_floor source=discrete_device floor_gib={:.2}", f as f64 / (1u64 << 30) as f64);
+    }
+    f
+}
+
+/// [`boot_floor_bytes`]'s decision as a pure function: a discrete device (present, not integrated) gets
+/// [`floor_bytes_for_device`]; anything else keeps `floor`.
+pub fn floor_for_device_class(floor: u64, device_present: bool, integrated: bool) -> u64 {
+    if device_present && !integrated {
+        floor_bytes_for_device(floor, false)
     } else {
         floor
     }
@@ -987,6 +1010,7 @@ pub fn start_in(registry: &Registry, o: &ServeOptions) -> Result<Box<dyn ServeEn
     let scanned = check_pack_dirs(o)?;
     // a family that cannot snapshot and restore a prompt never gets a cache, whatever the flags say
     let mut opts = o.clone();
+    opts.floor_bytes = boot_floor_bytes(o.floor_bytes);
     let effective = effective_prefix_cache(family.prefix_cache(), o.prefix_cache);
     if effective != o.prefix_cache {
         eprintln!("rexl3 level=warn event=prefix_cache_unavailable family={id} (the prefix cache is off for this family)");
@@ -1086,6 +1110,7 @@ pub fn start_follower_in(registry: &Registry, o: &ServeOptions) -> Result<(), Mo
     // as `start_in` does: a family that cannot snapshot never gets a cache. A family that can plans the one the flags ask for on every rank,
     // and the boot gate refuses ranks that were asked for different things (`NemoFacts::cache_request`)
     let mut opts = o.clone();
+    opts.floor_bytes = boot_floor_bytes(o.floor_bytes);
     opts.prefix_cache = effective_prefix_cache(family.prefix_cache(), o.prefix_cache);
     boot::checkpoint();
     open_device()?;
@@ -2371,6 +2396,14 @@ mod tests {
             "the Qwen plan no longer counts the features of the images in flight for a loaded tower"
         );
         assert!(!code.contains("COUNTED_VISION_RESERVE"), "the zero reserve is back");
+    }
+
+    #[test]
+    fn both_entry_points_apply_the_device_floor_before_the_family_plans() {
+        // the GPU boots cannot run here: pin that `start_in` and `start_follower_in` both replace the floor with the device class's
+        // (`boot_floor_bytes`) on the options the family builds from, so no family plans a discrete card with the 8 GiB unified floor
+        let code = include_str!("serve.rs").split("#[cfg(test)]").next().unwrap();
+        assert_eq!(code.matches("opts.floor_bytes = boot_floor_bytes(o.floor_bytes);").count(), 2);
     }
 
     #[test]

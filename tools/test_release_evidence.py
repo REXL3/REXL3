@@ -1261,6 +1261,33 @@ class PathNormalisedSameBuildEpochs(CarryRulesAtTheVerifier):
         with self.assertRaises(ValueError):
             self.validate(self._write_json('merged-flag/summary.json', merged_flag), ident2)
 
+    def test_the_declared_observation_itself_is_checked(self):
+        merged, secondary, ident = self._split_epochs()
+        ref = secondary['identity_receipt']
+        observed = e.load_json(self.root / ref['path'])
+
+        def pinned(name, **changes):
+            path = self._write_json(name, dict(observed, **changes))
+            return {'path': name, 'sha256': sha(path.read_bytes())}
+
+        changed_later = pinned('later/observation.json')
+        self._write_json('later/observation.json', dict(observed, note='changed after it was pinned'))
+        # A launch the choice admits that still differs from the first one once its folders are taken out.
+        ranks = [dict(rank, env={'SHLVL': '2'}) for rank in observed['ranks']]
+        resolved = dict(observed['resolved_config'], ranks=[{k: rank[k] for k in ('rank', 'argv', 'env')} for rank in ranks])
+        other_launch = pinned('other/observation.json', ranks=ranks, resolved_config=resolved,
+                              effective_profile_digest=e.canonical_digest(resolved))
+        for name, refs, pattern in (
+                ('changed after pinning', [changed_later], 'additional identity receipt hash drift'),
+                ('another launch', [other_launch], 'differs after path normalisation'),
+                ('a server that never became ready', [pinned('unready/observation.json', ranks=[
+                    dict(rank, ready=False) for rank in observed['ranks']])], 'owned ready process identity required'),
+                ('named twice', [ref, ref], 'duplicate additional_identity_receipts entry'),
+                ('empty', [], 'must be a non-empty list'),
+                ('another key', [dict(ref, note='x')], 'invalid additional_identity_receipts entry')):
+            with self.subTest(name), self.assertRaisesRegex(ValueError, pattern):
+                self.validate(self._write_json('declared/summary.json', dict(merged, additional_identity_receipts=refs)), ident)
+
     def test_receipt_files_packs_additional_identity_receipts(self):
         merged, secondary, _ = self._split_epochs()
         merged['additional_identity_receipts'] = [secondary['identity_receipt']]

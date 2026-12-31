@@ -477,6 +477,11 @@ weights. They keep the licence of the model they come from, not this repository'
   `testdata/nemochonk/NOTICE.md` states for each file where it comes from and what was changed.
   `testdata/nemochonk/config.json` is this project's own (the two names a pack's `config.json` carries).
 
+- `testdata/minicpm5_moe/` (`config.json`, `chat_template.jinja`, `tensor_inventory.tsv`): taken from, or read out of,
+  `openbmb/MiniCPM5-15B-A2.5B` at revision `060a32668a2363f99451509bac436c103e7c5268`, under the Apache License 2.0 (its model card).
+  The licence text is in `testdata/minicpm5_moe/LICENSE.apache-2.0`, and `testdata/minicpm5_moe/NOTICE.md` states for each file where it
+  comes from and what was changed.
+
 ## Dev evals: datasets and graders (not included)
 
 `evals/dev/` (docs/DEV_EVALS.md) commits only item ids, parts, content sha256 and, per dataset, the source, revision, file sha256 and

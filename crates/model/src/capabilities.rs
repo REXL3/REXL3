@@ -225,6 +225,7 @@ const MINICPM_SHAPES: &str =
     "(hidden, moe_intermediate) is one the MoE kernels are built for ((2560, 640), (2048, 512) or (3072, 1024)), \
      and every (K, N) has a decode plan and a pinned prefill GEMM; a boot refuses any other shape by name";
 
+const MINICPM5_CONTEXT_CAP: &str = "runtime context (--max-model-len) is capped at 262,144 tokens (verified NIAH recall ceiling)";
 const NEMOCHONK_SHAPES: &str =
     "the published NemoChonk-Nano geometry (hidden 3072, 3 residual streams, 72 sublayers in 40 blocks, a 262,144-token \
      vocabulary, 512 routed experts of one width and codebook per projection); the kernels carry it as constants and \
@@ -323,6 +324,25 @@ pub fn family(id: &str) -> Option<Capabilities> {
                 )
             }
         }
+        // whole widths with `mul1` (`minicpm5_moe::weights::check_widths`, the closed-world bind before any payload is read);
+        // the router is stored fp32, the norms and the embedding stored BF16; text-only, no vision role at all
+        "minicpm5_moe" => Capabilities {
+            shape_rules: vec![MINICPM_SHAPES, MINICPM5_CONTEXT_CAP],
+            ..base(
+                "minicpm5_moe",
+                vec![
+                    ("attention", RoleMenu::quantized(w())),
+                    ("mlp", RoleMenu::quantized(w())),
+                    ("expert", RoleMenu::quantized(w())),
+                    ("shared_expert", RoleMenu::quantized(w())),
+                    ("head", RoleMenu::quantized(w())),
+                    ("router", RoleMenu::stored()),
+                    ("embed", RoleMenu::stored()),
+                    ("norm", RoleMenu::stored()),
+                ],
+                no_capture(),
+            )
+        },
         // every group whole widths (`glm::bind` `unsupported`); a tower is BF16 or EXL3 at one whole width (`vision_bits`)
         "glm5_next" => base(
             "glm5_next",
@@ -782,7 +802,7 @@ mod tests {
     #[test]
     fn a_family_without_an_engine_and_an_unknown_architecture_are_not_servable_yet() {
         for c in all() {
-            assert_eq!(c.servable, c.family != "mimo_v2", "{}", c.family);
+            assert_eq!(c.servable, !matches!(c.family.as_str(), "mimo_v2"), "{}", c.family);
             assert_eq!(c.reason.is_none(), c.servable, "{}", c.family);
         }
         assert!(family("mimo_v2").unwrap().reason.unwrap().starts_with(NOT_SERVABLE));

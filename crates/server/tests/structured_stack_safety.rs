@@ -168,6 +168,31 @@ fn flat_448_kib_enum_schema_is_refused_as_a_400() {
     assert!(message.contains("items"), "{message}");
 }
 
+/// Such a schema (smaller here, 2,100 properties) as the value of a tool's parameter, or as the arguments of a tool whose syntax writes them
+/// as one JSON object, in a reply forced to call that tool: the walk goes through the call's name first, so it is refused in the same way,
+/// naming `tool_choice`.
+#[test]
+fn a_flat_enum_schema_of_a_forced_tool_is_refused_as_a_400() {
+    use gb_server::tool_choice::{grammar, head_bytes, Layout, Tool};
+    let mut words: Vec<Vec<u8>> = (0..=255u8).map(|b| vec![b]).collect();
+    words.extend([&b"\xFF<eot>"[..], b"\xFF[TOOL_CALLS]", b"\xFF[ARGS]"].map(|w| w.to_vec()));
+    let env = GrammarEnv::from_words(words, 256).expect("grammar engine");
+    let of = |params: Value| vec![Tool::new("write_the_settings_of_the_current_project", params)];
+    let value = json!({"type": "object", "properties": {"settings": flat_enum_schema(96 * KIB)}, "required": ["settings"]});
+    for (layout, tools) in [
+        // the layout that writes the most text before a value
+        (Layout::Dsml, of(value)),
+        (Layout::Mistral { calls: 257, args: 258 }, of(flat_enum_schema(96 * KIB))),
+    ] {
+        let lark = grammar(layout, &tools, true);
+        let Err(e) = env.matcher_for_calls(lark, head_bytes(&tools), None, "tool_choice", &Default::default()) else {
+            panic!("{layout:?}: admitted")
+        };
+        assert_eq!((e.status, e.param.as_deref()), (400, Some("tool_choice")), "{layout:?}: {}", e.message);
+        assert!(e.message.contains("items"), "{layout:?}: {}", e.message);
+    }
+}
+
 /// The same flat enums with every property required read one property at a time: within llguidance's limits, so they still compile.
 #[test]
 fn flat_448_kib_required_enum_schema_still_compiles() {

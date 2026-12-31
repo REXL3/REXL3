@@ -174,6 +174,7 @@ pub fn body_too_slow(timeout: Duration) -> ApiError {
             timeout.as_secs()
         ),
     )
+    .with_code("request_timeout")
 }
 
 /// The tokenizer stage's share of the processing reserve. Tokenizing a prompt costs [`TOKENIZER_BYTES_PER_RENDERED_BYTE`] bytes of memory per

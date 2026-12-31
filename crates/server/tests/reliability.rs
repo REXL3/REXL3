@@ -16,7 +16,7 @@ fn liveness_remains_http_responsive_while_readiness_drains() {
 
 #[test]
 fn reading_clients_stream_exactly_the_nonstreamed_tokens() {
-    let s = start(Opts { mock: MockOptions { step_ms: 1, ..Default::default() }, ..Default::default() });
+    let s = start(Opts { mock: MockOptions { step_ms: 3, ..Default::default() }, ..Default::default() });
     let a = http(s.port, "POST", "/v1/chat/completions", Some(&chat_body(json!({"max_tokens": 256, "return_token_ids": true}))));
     let b = http(
         s.port,
@@ -256,6 +256,7 @@ fn preparation_clock_is_not_reset_and_the_blocking_worker_owns_its_lifetime() {
     s.wait(Duration::from_secs(10), "preparation worker quiesced", |_| finished.load(Ordering::Acquire));
     assert_eq!(r.status, 504, "{}", r.body);
     assert_eq!(r.json()["error"]["type"], "request_timeout");
+    assert_eq!(r.json()["error"]["code"], "request_timeout");
     assert!(retained, "dropping the HTTP await did not pretend the worker had stopped");
     assert_eq!(s.metric(|m| &m.requests), 0, "an expired preparation must never submit new engine work");
     assert_eq!(s.metric(|m| &m.request_timeouts), 1);

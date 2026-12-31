@@ -20,7 +20,7 @@ use crate::error::ModelError;
 use crate::serve::{EncodedImage, FeatureBudget, ImageEncoder, LeasedFeatures};
 use gb_cuda::mcv_vision as mv;
 use gb_cuda::{DevBuf, Stream};
-use gb_vision::minicpmv::{Downsample, MiniCpmPreprocessing, ResizeProfile, PATCH_DIM, PATCH_SIZE};
+use gb_vision::minicpmv::{Downsample, MiniCpmPreprocessing, ResizeProfile, PATCH_DIM, PATCH_SIZE, SCALE_RESOLUTION};
 use gb_vision::Preprocessed;
 use std::collections::HashMap;
 use std::path::Path;
@@ -80,6 +80,12 @@ fn env_choice(key: &str) -> Option<String> {
 pub fn image_preprocessing(dir: &Path) -> Result<MiniCpmPreprocessing, ModelError> {
     let cfg = super::config::MiniCpmConfig::from_dir(dir).map_err(ModelError::Config)?;
     let mut p = MiniCpmPreprocessing::from_dir(dir).map_err(|e| ModelError::Config(e.to_string()))?;
+    if (p.patch_size, p.scale_resolution) != (PATCH_SIZE, SCALE_RESOLUTION) {
+        return Err(ModelError::Config(format!(
+            "preprocessor_config.json: patch_size {} and scale_resolution {}; the vision tower takes {PATCH_SIZE} and {SCALE_RESOLUTION}",
+            p.patch_size, p.scale_resolution
+        )));
+    }
     p = p.with_downsample(match cfg.vision.downsample_mode {
         super::config::DownsampleMode::X16 => Downsample::X16,
         super::config::DownsampleMode::X4 => Downsample::X4,
@@ -359,8 +365,8 @@ impl MiniCpmTower {
 /// request using it ends.
 pub const FEATURE_CACHE_ENV: &str = "REXL3_MINICPM_FEATURE_CACHE_MIB";
 
-/// What decides an image's feature rows: its resized pixels and geometry (`Preprocessed::pixel_hash` hashes the thumbnail's and the
-/// refined image's bytes and the crop geometry), the original size and slice grid, the preprocessing's whole identity (backend, scale,
+/// What decides an image's feature rows: its resized pixels and geometry (`Preprocessed::pixel_hash`: the server's name for the image, or
+/// the preprocessor's hash of the crops where no server named it), the original size and slice grid, the preprocessing's whole identity (backend, scale,
 /// patch, `max_slice_nums`, normalisation: `MiniCpmPreprocessing::id`) and, spelled out because it also changes the rows, the
 /// downsample mode and the slice limit. Two images with equal keys have equal feature rows; a key that left one of these out would
 /// serve rows of another image or of another mode (`feature_key_sensitivity`).
@@ -641,6 +647,26 @@ mod tests {
 
     fn pre_of(mode: Downsample, slices: usize) -> MiniCpmPreprocessing {
         MiniCpmPreprocessing::minicpmv47().with_downsample(mode).with_max_slice_nums(slices).unwrap()
+    }
+
+    /// A folder whose geometry the tower can't take is refused when it is read, not after the pixel work of every image.
+    #[test]
+    fn a_geometry_the_tower_cannot_take_is_refused_at_boot() {
+        let dir = std::env::temp_dir().join(format!("rexl3-minicpm-geometry-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), super::super::config::tests::MINICPM_CONFIG).unwrap();
+        let open = |processor: &str| {
+            std::fs::write(dir.join("preprocessor_config.json"), processor).unwrap();
+            image_preprocessing(&dir)
+        };
+        assert!(open("{}").is_ok(), "the class defaults are the tower's");
+        assert_eq!(open(r#"{"patch_size": 14, "scale_resolution": 448, "max_slice_nums": 36}"#).unwrap().max_slice_nums, 36);
+        for (bad, named) in [(r#"{"patch_size": 16}"#, "patch_size 16"), (r#"{"scale_resolution": 896}"#, "scale_resolution 896")]
+        {
+            let e = open(bad).unwrap_err().to_string();
+            assert!(e.contains(named) && e.contains("takes 14 and 448"), "{e}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn image(hash: u64) -> Preprocessed {

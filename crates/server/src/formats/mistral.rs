@@ -30,6 +30,7 @@ use crate::chat_format::{ChatFormat, EncodedRef, FormatEntry, Placed, RenderedCh
 use crate::pyjson::{self, LoadError, PyJson};
 use crate::reasoning::Split;
 use crate::reasoning_caps::{AliasTable, EffortLevel, Markers, ReasoningCapabilities, TemplateVar};
+use crate::structured::OwnBlocks;
 use crate::tekken::{ImageConfig, Settings, Tekken};
 use crate::template::TemplateError;
 use crate::tokenizer::{StreamDecoder, Tok};
@@ -55,8 +56,8 @@ const TOOLS: &str = "[AVAILABLE_TOOLS]";
 const TOOLS_END: &str = "[/AVAILABLE_TOOLS]";
 const RESULTS: &str = "[TOOL_RESULTS]";
 const RESULTS_END: &str = "[/TOOL_RESULTS]";
-const CALLS: &str = "[TOOL_CALLS]";
-const ARGS: &str = "[ARGS]";
+pub const CALLS: &str = "[TOOL_CALLS]";
+pub const ARGS: &str = "[ARGS]";
 const SYSTEM: &str = "[SYSTEM_PROMPT]";
 const SYSTEM_END: &str = "[/SYSTEM_PROMPT]";
 const THINK: &str = "[THINK]";
@@ -1000,7 +1001,7 @@ pub fn expand_images(
 /// so text that only spells `[TOOL_CALLS]` is never read as a call.
 const MARK: char = '\u{FFFE}';
 const CALL_OPEN: &str = "\u{FFFE}[TOOL_CALLS]";
-const CALL_ARGS: &str = "\u{FFFE}[ARGS]";
+pub(crate) const CALL_ARGS: &str = "\u{FFFE}[ARGS]";
 const CALL_CLOSE: &str = "\u{FFFE}[/TOOL_CALLS]";
 
 /// The inside of one call as [`MistralReply`] writes it: `name`, the `[ARGS]` mark, the arguments as JSON. A model that leaves the
@@ -1016,13 +1017,14 @@ pub fn parse_call(block: &str, schemas: &ToolSchemas) -> Option<ToolCall> {
     }
     let args = args.trim();
     let args = if args.is_empty() { "{}" } else { args };
-    if !serde_json::from_str::<Value>(args).is_ok_and(|v| v.is_object()) {
+    // any JSON object: read as a `Value`, one with a number beyond a double's range would not be
+    if !args.starts_with('{') || serde_json::from_str::<serde::de::IgnoredAny>(args).is_err() {
         return None;
     }
     Some(ToolCall { name: schemas.resolve_name(name).unwrap_or_else(|| name.to_string()), arguments: args.to_string() })
 }
 
-pub const TOOL_SYNTAX: ToolSyntax = ToolSyntax { open: CALL_OPEN, close: CALL_CLOSE, parse: parse_call };
+pub const TOOL_SYNTAX: ToolSyntax = ToolSyntax { open: CALL_OPEN, close: CALL_CLOSE, parse: parse_call, bare: None };
 
 /// Reads a reply from its token ids: `[THINK]` to `[/THINK]` is reasoning, `[TOOL_CALLS]name[ARGS]json` is a call (it runs to the next
 /// `[TOOL_CALLS]` or the end of the reply, and ends an open reasoning block), everything else is content.
@@ -1331,6 +1333,12 @@ impl ChatFormat for MistralFormat {
             return None;
         }
         MistralReply::new(tok, start).map(|r| Box::new(r) as Box<dyn ReplyReader>)
+    }
+
+    /// The model opens its `[THINK]` block itself; its answer has no opening. The reader ends the block at `[TOOL_CALLS]` too
+    /// ([`MistralReply`]).
+    fn own_blocks(&self, tok: &Tok) -> Option<OwnBlocks> {
+        Some(OwnBlocks { think: vec![tok.token_to_id(THINK)?], answer: Vec::new(), breaks: vec![tok.token_to_id(CALLS)?] })
     }
 
     fn tool_syntax(&self) -> ToolSyntax {

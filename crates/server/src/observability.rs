@@ -11,10 +11,10 @@ use gb_sched::pages::KV_PAGE_TOKENS;
 use std::{
     fmt::Write,
     sync::{
-        atomic::{AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
         Arc, Mutex,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 pub const CODES: [&str; 14] = ["200", "201", "204", "400", "401", "403", "404", "405", "413", "415", "429", "500", "503", "504"];
@@ -31,10 +31,13 @@ pub const ROUTES: &[&str] = &[
     "/v1/decisions",
     "other",
 ];
-#[derive(Clone, Copy)]
-pub struct Arrival(pub Instant);
+/// When a request came in, and its id (`x-request-id`, as its response and the log carry it).
+#[derive(Clone)]
+pub struct Arrival(pub Instant, pub Arc<str>);
 #[derive(Default)]
 pub struct Observability {
+    /// `--log-requests`: every generation writes one line when it ends ([`RequestLine`]).
+    pub log_requests: AtomicBool,
     /// What `response_format` grammars have cost (`structured::Counters`); shared with each request's rule.
     pub structured: std::sync::Arc<crate::structured::Counters>,
     pub http_entered: AtomicU64,
@@ -280,6 +283,69 @@ pub fn safe_id(value: Option<&str>) -> String {
     let n = NEXT.fetch_add(1, Relaxed);
     format!("req-{n:016x}")
 }
+
+/// What the log says about one admitted generation when it ends, whichever way it ends (`--log-requests`): the request's id, fixed
+/// words and numbers, never text. Dropping it writes the line, so a reply whose client went away is logged as well.
+pub struct RequestLine {
+    on: bool,
+    arrival: Arrival,
+    prompt: usize,
+    images: usize,
+    /// From the request's arrival to its first tokens.
+    pub first: Option<Duration>,
+    /// The reply's tokens so far, and those of them spent reasoning.
+    pub reply: usize,
+    pub reasoning: usize,
+    /// Prompt tokens the prefix cache supplied.
+    pub cached: usize,
+    pub drafted: u64,
+    pub accepted: u64,
+    /// The reply's `finish_reason`, or the kind of its failure. Until either is known, it is the client that left.
+    pub end: &'static str,
+}
+impl RequestLine {
+    pub fn new(on: bool, arrival: Arrival, prompt: usize, images: usize) -> Self {
+        Self {
+            on,
+            arrival,
+            prompt,
+            images,
+            first: None,
+            reply: 0,
+            reasoning: 0,
+            cached: 0,
+            drafted: 0,
+            accepted: 0,
+            end: "client_left",
+        }
+    }
+    fn text(&self, total: Duration) -> String {
+        let ms = |d: Duration| format!("{:.1}", d.as_secs_f64() * 1000.0);
+        format!(
+            "rexl3 event=request ts={} id={} end={} prompt_tokens={} cached_tokens={} images={} completion_tokens={} reasoning_tokens={} \
+             drafted={} accepted={} ttft_ms={} total_ms={}",
+            crate::api::now(),
+            self.arrival.1,
+            self.end,
+            self.prompt,
+            self.cached,
+            self.images,
+            self.reply,
+            self.reasoning,
+            self.drafted,
+            self.accepted,
+            self.first.map_or_else(|| "none".into(), ms),
+            ms(total),
+        )
+    }
+}
+impl Drop for RequestLine {
+    fn drop(&mut self) {
+        if self.on {
+            eprintln!("{}", self.text(self.arrival.0.elapsed()));
+        }
+    }
+}
 fn route(path: &str) -> &'static str {
     match path {
         "/health" => "/health",
@@ -297,7 +363,7 @@ fn route(path: &str) -> &'static str {
 }
 pub async fn middleware(State(s): State<Arc<AppState>>, mut req: Request, next: Next) -> Response {
     let at = Instant::now();
-    let id = safe_id(req.headers().get("x-request-id").and_then(|v| v.to_str().ok()));
+    let id: Arc<str> = safe_id(req.headers().get("x-request-id").and_then(|v| v.to_str().ok())).into();
     let path = route(req.uri().path()); // never log unknown user-controlled path or query
     let method = match req.method().as_str() {
         "GET" => "GET",
@@ -308,7 +374,7 @@ pub async fn middleware(State(s): State<Arc<AppState>>, mut req: Request, next: 
     };
     let m = &s.handle.metrics.observability;
     m.http_entered.fetch_add(1, Relaxed);
-    req.extensions_mut().insert(Arrival(at));
+    req.extensions_mut().insert(Arrival(at, id.clone()));
     let mut response = next.run(req).await;
     let status = response.status().as_u16().to_string();
     let i = CODES.iter().position(|c| *c == status).unwrap_or(CODES.len());
@@ -375,6 +441,26 @@ mod tests {
             assert!(id.starts_with("req-"));
         }
         assert_eq!(route("/secret-user-text"), "other");
+    }
+
+    #[test]
+    fn a_request_line_holds_the_id_fixed_words_and_numbers() {
+        let mut l = RequestLine::new(false, Arrival(Instant::now(), "job-7".into()), 1200, 2);
+        let after = |l: &RequestLine| l.text(Duration::from_micros(2_500_400)).split_once(" id=").unwrap().1.to_string();
+        assert_eq!(
+            after(&l),
+            "job-7 end=client_left prompt_tokens=1200 cached_tokens=0 images=2 completion_tokens=0 reasoning_tokens=0 drafted=0 \
+             accepted=0 ttft_ms=none total_ms=2500.4",
+            "a request that has no token yet"
+        );
+        (l.first, l.reply, l.reasoning, l.cached) = (Some(Duration::from_millis(310)), 96, 40, 1024);
+        (l.drafted, l.accepted, l.end) = (60, 51, "tool_calls");
+        assert_eq!(
+            after(&l),
+            "job-7 end=tool_calls prompt_tokens=1200 cached_tokens=1024 images=2 completion_tokens=96 reasoning_tokens=40 drafted=60 \
+             accepted=51 ttft_ms=310.0 total_ms=2500.4"
+        );
+        assert!(l.text(Duration::ZERO).starts_with("rexl3 event=request ts="));
     }
 
     #[test]

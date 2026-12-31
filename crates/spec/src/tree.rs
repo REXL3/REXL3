@@ -282,7 +282,7 @@ pub const MAX_COPY: usize = crate::measured_copy::COPY_Q[0].len();
 /// The most tokens one copy chain may carry in a tree. Past the calibrated table's width [`MAX_COPY`] the chain is priced by
 /// `copy_q`'s clamp (its last column), so a long high-confidence match can still accept a whole copied line or block in one verify
 /// round; the tree never carries more copied tokens than the copy slice handed to [`with_copies`].
-pub const MAX_COPY_CHAIN: usize = 32;
+pub const MAX_COPY_CHAIN: usize = 63;
 
 /// The probability that the `k`-th (0-based) token of a copy chain, produced by a match of `match_len` tokens, equals the target's, given the
 /// chain's tokens before it did (`measured_copy`).
@@ -1105,7 +1105,7 @@ mod tests {
             node = j as i32;
         }
         // tokens past MAX_COPY_CHAIN are not carried
-        let long: Vec<u32> = (0..40).map(|i| 900_000 + i).collect();
+        let long: Vec<u32> = (0..70).map(|i| 900_000 + i).collect();
         let (m2, p2, _) = with_copies(&t, &l, None, &pol, Mode::Greedy, None, Some(AnchorCopy { copy: &long, match_len: 30 }));
         assert_valid_tree(&m2, &p2);
         assert_eq!(m2.len(), t.len() + MAX_COPY_CHAIN);

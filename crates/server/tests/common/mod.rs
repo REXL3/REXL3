@@ -3,7 +3,7 @@
 #![allow(dead_code)]
 
 use gb_engine::mock::MockOptions;
-use gb_engine::{Drafter, Engine, EngineConfig, NoDrafts, ServeEngine};
+use gb_engine::{Drafter, Engine, EngineConfig, FullRow, NoDrafts, RowOutput, ServeEngine};
 use gb_sched::{Admission, CostModel, ModelMemory};
 use gb_server::api::GenDefaults;
 use gb_server::chat_format::{ChatFormat, FormatRegistry};
@@ -52,6 +52,14 @@ pub fn qwen_fixture_dir() -> PathBuf {
         dir
     })
     .clone()
+}
+
+/// The full logits row of a scripted backend whose candidates are `cut`: every other token ranks below them, the lowest id first.
+pub fn whole_row(vocab: usize, cut: &RowOutput) -> FullRow {
+    let low = cut.values.iter().copied().fold(0.0, f32::min) - 1.0;
+    let mut row: Vec<f32> = (0..vocab).map(|t| low - t as f32 / 1000.0).collect();
+    cut.ids.iter().zip(&cut.values).for_each(|(&t, &v)| row[t as usize] = v);
+    FullRow::Row(row)
 }
 
 fn assemble(name: &str, eos: Option<u32>) -> PathBuf {

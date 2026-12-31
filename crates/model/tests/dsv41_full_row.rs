@@ -1,4 +1,5 @@
-//! DeepSeek-V4.1 full-row readback (`Backend::full_row`, the sampling penalties' exact fallback), one node and the two-node leader.
+//! DeepSeek-V4.1 full-row readback (`Backend::full_row`, the sampling penalties' exact fallback) on one node. A two-node group, where each
+//! rank computes half of the head, is in `dsv41_tp.rs`; what the model does for it is pinned here on its source.
 //!
 //! CPU tests (run everywhere): the backend over a runtime that keeps a host head output (`head_out`) the way the model keeps its
 //! device one: a prompt's `LastRow` head writes row 0, a window's `AllRows` head writes row `r` at row `r`, and every head run writes
@@ -390,6 +391,9 @@ fn the_model_keeps_the_prompt_row_at_the_head_that_wrote_it() {
     let (cand, keep) = (leaf.find("self.candidates_of(1, n)").unwrap(), leaf.find("self.prompt_rows.keep(").unwrap());
     assert!(cand < keep, "kept after the head and its top-k");
     assert_eq!(ex.matches("prompt_rows.keep(").count(), 1, "kept once, at the leaf");
+    // a rank that computed half of the head holds half a row beside stale values: it keeps none, the leader reads the row whole
+    let whole = leaf.find("if !self.head_is_split() {").expect("the leaf asks whether its row is whole");
+    assert!(whole < keep && !leaf[whole..keep].contains('}'), "only a whole row is kept");
     let lm = &model[model.find("Op::LmHead => {").unwrap()..];
     let lm = &lm[..lm.find("if let Some(t0) = t_op").unwrap()];
     // both head formats write through this one view, which starts at row 0
@@ -400,6 +404,12 @@ fn the_model_keeps_the_prompt_row_at_the_head_that_wrote_it() {
     }
     let hr = body(model, "    pub fn head_row(");
     assert!(hr.contains("read_row(&self.s.head_out") && !hr.contains("forward("));
+    // both readers of whole rows fetch the peer's half first, and nothing else exchanges it
+    for reader in [hr, body(model, "    fn head_rows(")] {
+        let fetch = reader.find("self.gather_head()?;").expect("a reader of whole rows fetches the peer's half");
+        assert!(fetch < reader.find("self.s.head_out").unwrap());
+    }
+    assert_eq!(model.matches("lm_head_gather_full(").count(), 1);
 }
 
 #[test]

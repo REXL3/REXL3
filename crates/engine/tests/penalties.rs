@@ -562,7 +562,8 @@ fn penalties_are_refused_by_field_and_never_reach_a_backend_without_the_readback
     assert!(e.submit_deferred_with_penalties(r, None, None, Some(Penalties::default())).is_ok());
 }
 
-/// A backend whose readback returns another row: the fallback refuses it and fails the sequence alone (it never re-ranks the cut).
+/// A backend whose readback returns another row: the penalties' fallback and the token constraint refuse it and fail their sequences alone
+/// (they never answer from the cut), as failures of the backend, not of the request.
 #[test]
 fn a_wrong_full_row_fails_the_sequence_alone() {
     struct Wrong(MockBackend);
@@ -606,13 +607,32 @@ fn a_wrong_full_row_fails_the_sequence_alone() {
     let reqs = requests(3, 9);
     let bad = e.submit_deferred_with_penalties(reqs[0].clone(), None, None, Some(heavy_bias())).unwrap();
     let good = e.submit_deferred(reqs[1].clone()).unwrap();
+    // one token is allowed, and never one of the candidates
+    let held = e.submit_deferred_constrained(reqs[2].clone(), None, Some(Box::new(Rare))).unwrap();
     e.run().unwrap();
-    let failed = e.take_failed();
-    assert_eq!(failed.len(), 1, "{failed:?}");
-    assert_eq!(failed[0].0, bad);
-    assert!(failed[0].1.contains("disagrees"), "{}", failed[0].1);
+    let mut failed = e.take_failed();
+    failed.sort();
+    assert_eq!(failed.iter().map(|f| f.0).collect::<Vec<_>>(), [bad, held], "{failed:?}");
+    assert!(failed[0].1.starts_with("sampling penalties: ") && failed[0].1.contains("disagrees"), "{}", failed[0].1);
+    assert!(failed[1].1.starts_with("constraint: ") && failed[1].1.contains("disagrees"), "{}", failed[1].1);
     let outs = e.take_outputs();
     assert!(outs.iter().any(|o| o.id == good), "the unpenalised neighbour finished");
+}
+
+/// Admits one token, and says it is not among the candidates (so every row is read in full).
+struct Rare;
+
+impl TokenConstraint for Rare {
+    fn verdict(&mut self, _: &[u32], ids: &[u32]) -> Result<Verdict, String> {
+        Ok(Verdict::Allowed { keep: vec![false; ids.len()], more: true })
+    }
+    fn each_allowed(&mut self, _: &[u32], _: usize, each: &mut dyn FnMut(u32)) -> Result<(), String> {
+        each(VOCAB as u32 - 1);
+        Ok(())
+    }
+    fn commit(&mut self, _: u32) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// The full row is read inside its window ([`gb_engine::RowAt`]): before the next call into the backend, drafting included. The mock
@@ -636,19 +656,19 @@ fn every_full_row_is_read_before_the_backend_drafts_again() {
     }
 }
 
-/// Admits only even ids (the rule's own choice where none of the candidates is: token 0), whatever the path.
+/// Admits only even ids, whatever the path.
 struct Even;
 
 impl TokenConstraint for Even {
     fn verdict(&mut self, _: &[u32], ids: &[u32]) -> Result<Verdict, String> {
-        Ok(Verdict::Allowed { keep: ids.iter().map(|&i| i % 2 == 0).collect(), otherwise: Some(0) })
+        Ok(Verdict::Allowed { keep: ids.iter().map(|&i| i % 2 == 0).collect(), more: true })
     }
     fn commit(&mut self, _: u32) -> Result<(), String> {
         Ok(())
     }
 }
 
-/// [`oracle`] under [`Even`]: the 64 most likely tokens of the whole PENALISED row, then the constraint's filter, then the keyed sampler.
+/// [`oracle`] under [`Even`]: the even tokens of the whole PENALISED row, the 64 most likely of them, then the keyed sampler.
 fn oracle_even(r: &Request, p: &Penalties) -> Vec<u32> {
     let mut ctx = r.prompt.clone();
     let mut gen: Vec<u32> = Vec::new();
@@ -659,9 +679,10 @@ fn oracle_even(r: &Request, p: &Penalties) -> Vec<u32> {
             let c = gen.iter().filter(|&&g| g == t).count() as u32;
             *v = penalised(*v, p, p.bias(t), c > 0 || r.prompt.contains(&t), c);
         }
-        let (ids, vals) = top_candidates(&l, 64);
-        let (kid, kval): (Vec<u32>, Vec<f32>) = ids.iter().zip(&vals).filter(|(&i, _)| i % 2 == 0).map(|(&i, &v)| (i, v)).unzip();
-        let t = if kid.is_empty() { 0 } else { try_choose(&kval, &kid, ctx.len() as u64, &r.sampling).unwrap() };
+        let even: Vec<f32> = l.into_iter().step_by(2).collect();
+        let (ids, vals) = top_candidates(&even, 64);
+        let ids: Vec<u32> = ids.into_iter().map(|i| i * 2).collect();
+        let t = try_choose(&vals, &ids, ctx.len() as u64, &r.sampling).unwrap();
         gen.push(t);
         ctx.push(t);
         if r.stop.contains(&t) {
@@ -684,19 +705,19 @@ fn run_constrained<B: Backend>(e: &mut Engine<B>, reqs: &[Request], p: &Penaltie
     outs
 }
 
-/// Penalties together with a token constraint: the constraint judges the 64 most likely tokens of the penalised row, read from the full
-/// row every time, so the reply equals the full-vocabulary decoder's under the same rule, drafted or not, and the full row is read for
-/// every penalised row.
+/// Penalties together with a token constraint: the reply equals the full-vocabulary decoder's under the same rule, drafted or not, whether the
+/// candidates answered a row or it was read in full. The rows the candidates prove are never read.
 #[test]
 fn penalties_and_a_constraint_together_equal_the_full_vocabulary_decoder() {
     let reqs = requests(6, 37);
+    let mut rows = (0, 0);
     for (name, p) in configs() {
         let mut serial = engine_on(mock(false), false);
         let mut drafted = engine_on(mock(false), true);
         let a = run_constrained(&mut serial, &reqs, &p);
         let b = run_constrained(&mut drafted, &reqs, &p);
         let stats = serial.penalty_stats();
-        assert_eq!(stats.fallbacks, stats.rows, "{name}: a constrained penalised row skipped the full row");
+        rows = (rows.0 + stats.rows, rows.1 + stats.fallbacks);
         for ((r, x), y) in reqs.iter().zip(&a).zip(&b) {
             let want = oracle_even(r, &p);
             assert_eq!(x.tokens, want, "{name}: serial");
@@ -704,6 +725,7 @@ fn penalties_and_a_constraint_together_equal_the_full_vocabulary_decoder() {
             assert!(x.tokens.iter().all(|t| t % 2 == 0), "{name}: an odd token was committed");
         }
     }
+    assert!(rows.1 > 0 && rows.1 < rows.0 * 2 / 3, "of {} rows {} were read in full", rows.0, rows.1);
 }
 
 /// Values that raise tokens never take the cut: every row is recomputed from the full row, so the reply is the full-vocabulary decoder's

@@ -1516,9 +1516,24 @@ constexpr int64_t SPLIT_WS_BYTES = SPLIT_WS_SLOTS * SPLIT_SLOT_BYTES;
 // row x 2 head groups; the per-pass row count never exceeds SPLIT_WS_SLOTS / chunks <= 320)
 constexpr int64_t SPLIT_CNT_BYTES = 2 * SPLIT_WS_SLOTS * sizeof(int);
 constexpr int64_t SPLIT_WS_TOTAL_BYTES = SPLIT_WS_BYTES + SPLIT_CNT_BYTES;
+// The (row, chunk) parts of a call: the workspace's own SPLIT_WS_SLOTS slots, or, when the caller lends a larger buffer (`parts`, a scratch
+// buffer idle while a decode window runs), as many slots as it holds. More slots let more rows of a wide table share a pass: the rows of a
+// verify window, which read the same keys, then run together instead of one pass after another. Every slot a call combines is written by
+// the same call, so the lent buffer needs no initialization; the counters stay in `ws` (they must start at 0). No bit moves: each row is
+// combined on its own whatever pass it runs in.
+struct SplitParts {
+    float* o;
+    float2* ml;
+    int slots;
+};
+static inline SplitParts split_parts(void* ws, void* parts, size_t parts_bytes) {
+    const int lent = parts ? (int)(parts_bytes / (size_t)SPLIT_SLOT_BYTES) : 0;
+    if (lent > SPLIT_WS_SLOTS) return SplitParts{(float*)parts, (float2*)((char*)parts + (int64_t)lent * SPLIT_SLOT_O * 4), lent};
+    return SplitParts{(float*)ws, (float2*)((char*)ws + (int64_t)SPLIT_WS_SLOTS * SPLIT_SLOT_O * 4), SPLIT_WS_SLOTS};
+}
 int attend_split_launch(const void* q_lat, const void* q_rot, const void* cache, const int* table, int max_blocks,
                         const int* row_slot, const int* row_pos, void* out, int rows, void* ws, size_t ws_bytes,
-                        int nh, cudaStream_t s) {
+                        void* parts, size_t parts_bytes, int nh, cudaStream_t s) {
     if (nh <= 0 || nh > kMaxHeads || nh % (MT * HT) != 0) return (int)cudaErrorInvalidValue;
     // the chunk grid spans every page of the table (the launch is graph-captured once and replayed as positions grow; a chunk past a row's
     // last key exits at once)
@@ -1526,13 +1541,15 @@ int attend_split_launch(const void* q_lat, const void* q_rot, const void* cache,
     if (max_chunks > SPLIT_WS_SLOTS || ws == nullptr || ws_bytes < (size_t)SPLIT_WS_TOTAL_BYTES) return (int)cudaErrorInvalidValue;
     const cudaError_t cfg = cudaFuncSetAttribute(attn_split_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kAttnSmemBytes);
     if (cfg != cudaSuccess) return (int)cfg;
-    float* part_o = (float*)ws;
-    float2* part_ml = (float2*)((char*)ws + (int64_t)SPLIT_WS_SLOTS * SPLIT_SLOT_O * 4);
+    const SplitParts sp = split_parts(ws, parts, parts_bytes);
+    float* part_o = sp.o;
+    float2* part_ml = sp.ml;
     // the fused combine's self-resetting per-(row, 32-head group) counters. The workspace is allocated zeroed
     // (`DevBuf::zeroed`), and each pass's last block leaves its counters at 0, so re-entrant calls need no
     // per-call memset.
     int* split_cnt = (int*)((char*)ws + (int64_t)SPLIT_WS_BYTES);
-    const int per_pass = SPLIT_WS_SLOTS / max_chunks;  // >= 1
+    // >= 1; never more rows than the counters hold (2 a row, SPLIT_WS_SLOTS rows)
+    const int per_pass = min(sp.slots / max_chunks, SPLIT_WS_SLOTS);
     for (int base = 0; base < rows; base += per_pass) {
         const int n = rows - base < per_pass ? rows - base : per_pass;
         const dim3 grid(n, nh / (MT * HT), max_chunks);
@@ -1550,15 +1567,16 @@ int attend_split_launch(const void* q_lat, const void* q_rot, const void* cache,
 // so the A/B bit test pins the fused kernel against it. Same operands and semantics as `attend_split_launch`.
 int attend_split_ref_launch(const void* q_lat, const void* q_rot, const void* cache, const int* table, int max_blocks,
                             const int* row_slot, const int* row_pos, void* out, int rows, void* ws, size_t ws_bytes,
-                            int nh, cudaStream_t s) {
+                            void* parts, size_t parts_bytes, int nh, cudaStream_t s) {
     if (nh <= 0 || nh > kMaxHeads || nh % (MT * HT) != 0) return (int)cudaErrorInvalidValue;
     const int max_chunks = (max_blocks * PAGE + SPLIT_KEYS - 1) / SPLIT_KEYS;
     if (max_chunks > SPLIT_WS_SLOTS || ws == nullptr || ws_bytes < (size_t)SPLIT_WS_TOTAL_BYTES) return (int)cudaErrorInvalidValue;
     const cudaError_t cfg = cudaFuncSetAttribute(attn_split_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kAttnSmemBytes);
     if (cfg != cudaSuccess) return (int)cfg;
-    float* part_o = (float*)ws;
-    float2* part_ml = (float2*)((char*)ws + (int64_t)SPLIT_WS_SLOTS * SPLIT_SLOT_O * 4);
-    const int per_pass = SPLIT_WS_SLOTS / max_chunks;  // >= 1
+    const SplitParts sp = split_parts(ws, parts, parts_bytes);
+    float* part_o = sp.o;
+    float2* part_ml = sp.ml;
+    const int per_pass = min(sp.slots / max_chunks, SPLIT_WS_SLOTS);  // >= 1
     for (int base = 0; base < rows; base += per_pass) {
         const int n = rows - base < per_pass ? rows - base : per_pass;
         const dim3 grid(n, nh / (MT * HT), max_chunks);
@@ -1671,7 +1689,19 @@ GB_EXPORT int gb_ling_mla_attend_split_tc(const void* q_lat, const void* q_rot, 
     if (rows < 1 || max_blocks <= 0 || heads <= 0 || heads > kMaxHeads || heads % (MT * HT) != 0)
         return (int)cudaErrorInvalidValue;
     return attend_split_launch(q_lat, q_rot, cache, block_table, max_blocks, row_slot, row_pos, out, rows, ws, ws_bytes,
-                               heads, gb_stream(stream));
+                               nullptr, 0, heads, gb_stream(stream));
+}
+
+// gb_ling_mla_attend_split_tc with a lent parts buffer (`parts`, `parts_bytes`; see `split_parts`): the same bits, more rows a pass when the
+// buffer holds more than SPLIT_WS_SLOTS slots. `ws` still holds the counters.
+GB_EXPORT int gb_ling_mla_attend_split_wide_tc(const void* q_lat, const void* q_rot, const void* cache,
+                                               const int* block_table, int max_blocks, const int* row_slot,
+                                               const int* row_pos, void* out, int rows, void* ws, size_t ws_bytes,
+                                               void* parts, size_t parts_bytes, int heads, void* stream) {
+    if (rows < 1 || max_blocks <= 0 || heads <= 0 || heads > kMaxHeads || heads % (MT * HT) != 0)
+        return (int)cudaErrorInvalidValue;
+    return attend_split_launch(q_lat, q_rot, cache, block_table, max_blocks, row_slot, row_pos, out, rows, ws, ws_bytes,
+                               parts, parts_bytes, heads, gb_stream(stream));
 }
 
 // Test-only reference: the pre-fusion two-launch split+combine sequence (the A/B bit test pins the fused
@@ -1683,7 +1713,7 @@ GB_EXPORT int gb_ling_mla_attend_split_ref_tc(const void* q_lat, const void* q_r
     if (rows < 1 || max_blocks <= 0 || heads <= 0 || heads > kMaxHeads || heads % (MT * HT) != 0)
         return (int)cudaErrorInvalidValue;
     return attend_split_ref_launch(q_lat, q_rot, cache, block_table, max_blocks, row_slot, row_pos, out, rows, ws, ws_bytes,
-                                   heads, gb_stream(stream));
+                                   nullptr, 0, heads, gb_stream(stream));
 }
 GB_EXPORT size_t gb_ling_mla_split_ws_bytes() { return (size_t)SPLIT_WS_TOTAL_BYTES; }
 GB_EXPORT int gb_ling_mla_split_keys() { return SPLIT_KEYS; }

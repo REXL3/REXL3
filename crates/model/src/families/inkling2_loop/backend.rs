@@ -153,8 +153,6 @@ struct PrefixStore {
 
 pub struct Inkling2Backend {
     pub model: Inkling2Model,
-    /// The slot of each request of the last `step`, in its order: where [`Inkling2Backend::step_row`] finds a step row's kept logits.
-    last_slots: Vec<usize>,
     pub prefill_chunk: usize,
     last_error: Option<BackendError>,
     /// Per slot: the speculative round in flight, when its recurrent state was saved (only rounds with drafts have one).
@@ -349,7 +347,6 @@ impl Inkling2Backend {
             prefill_chunk: prefill_chunk.clamp(1, MAX_ROWS),
             last_error: None,
             rounds: vec![None; slots],
-            last_slots: Vec::new(),
             round_buf: None,
             prefix: None,
             records: std::collections::BTreeMap::new(),
@@ -372,6 +369,7 @@ impl Inkling2Backend {
             self.model.state.clear_slot(slot, &self.model.cfg, &self.model.stream).map_err(|e| format!("clear slot: {e}"))?;
         }
         self.rounds[slot] = None;
+        self.model.head_rows.begin(0);
         // one device pass a slice, so the scratch logits hold every row of it
         let end = (done + self.prefill_chunk.min(self.model.piece_cap())).min(n);
         self.model
@@ -444,8 +442,8 @@ impl Inkling2Backend {
         Ok(self)
     }
 
-    /// One request as its own device pass (the per-request path of [`Backend::step`]).
-    fn step_one(&mut self, req: &RowRequest, candidates: usize) -> Vec<RowOutput> {
+    /// Request `index` of a step as its own device pass (the per-request path of [`Backend::step`]).
+    fn step_one(&mut self, index: usize, req: &RowRequest, candidates: usize) -> Vec<RowOutput> {
         let slot = req.slot;
         let first = req.first_position as usize;
         self.rounds[slot] = None;
@@ -471,14 +469,12 @@ impl Inkling2Backend {
             }
             self.rounds[slot] = Some(Round { first, tokens: req.tokens.clone(), candidates, rewind });
         }
-        self.model.begin_stash(slot);
+        self.model.begin_request(index, slot);
         let ran = self.model.forward_slot(slot, first, &req.tokens, &[], candidates, true, PassKind::Decode);
-        self.model.end_stash();
+        self.model.end_request();
         match ran {
             Ok(rows) => rows,
             Err(e) => {
-                // a failed pass's rows are never read
-                self.model.host_rows.forget_from(slot, 1);
                 self.latch(format!("inkling2 step slot={slot}: {e}"), e.is_fatal());
                 vec![Self::nan_row(candidates); req.tokens.len()]
             }
@@ -575,21 +571,9 @@ impl Inkling2Backend {
 }
 
 impl Inkling2Backend {
-    /// The full logits of row `row` of request `req` of the last `step` (softcapped, as its top-k read them), widened to f32. Each pass
-    /// of a step overwrites the head buffer, so they are read from the row stash the passes filled.
-    pub fn step_row(&mut self, req: usize, row: usize) -> Result<Vec<f32>, String> {
-        let slot = *self.last_slots.get(req).ok_or_else(|| format!("no request {req} in the last step"))?;
-        self.model.host_rows.get(slot, 1 + row)
-    }
-
-    /// The full logits of the last prompt row of `slot`'s finished prefill, widened to f32 (kept only for a watched slot).
-    pub fn prefill_row(&mut self, slot: usize) -> Result<Vec<f32>, String> {
-        self.model.host_rows.get(slot, 0)
-    }
-
     /// Host copies of logits rows made since the backend was built (zero while no slot is watched).
     pub fn full_row_copies(&self) -> u64 {
-        self.model.host_rows.copies()
+        self.model.head_rows.copies()
     }
 }
 
@@ -598,20 +582,14 @@ impl Backend for Inkling2Backend {
         gb_engine::FullRows::Readable
     }
     fn watch_full_rows(&mut self, slot: usize, on: bool) {
-        self.model.host_rows.watch(slot, on);
+        self.model.head_rows.watch(slot, on);
     }
     fn full_row(&mut self, at: gb_engine::RowAt) -> gb_engine::FullRow {
         let got = match at {
-            gb_engine::RowAt::Step { req, row } => self.step_row(req, row),
-            gb_engine::RowAt::Prefill { slot } => self.prefill_row(slot),
+            gb_engine::RowAt::Step { req, row } => self.model.step_row(req, row),
+            gb_engine::RowAt::Prefill { slot } => self.model.head_rows.prompt_row(slot),
         };
-        match got {
-            Ok(v) => gb_engine::FullRow::Row(v),
-            Err(why) => {
-                eprintln!("rexl3 event=full_row_unavailable family=inkling2_loop at={at:?} reason={why:?}");
-                gb_engine::FullRow::Unsupported("inkling2_loop: this row is no longer held")
-            }
-        }
+        crate::full_row::answer("inkling2_loop", "inkling2_loop: this row is no longer held", at, got)
     }
     /// Not supported (the engine prints the reason at boot): this backend slices prefill by a rule of its own.
     fn set_prefill_row_limit(&mut self, _rows: Option<usize>) -> gb_engine::RowLimit {
@@ -671,7 +649,7 @@ impl Backend for Inkling2Backend {
     }
 
     fn prefill_mm(&mut self, slot: usize, start: u64, tokens: &[u32], images: &[ImageSpan], candidates: usize) -> RowOutput {
-        self.model.forget_rows(slot);
+        self.model.head_rows.begin(0);
         if start == 0 {
             let _ = self.model.state.clear_slot(slot, &self.model.cfg, &self.model.stream);
         }
@@ -687,7 +665,7 @@ impl Backend for Inkling2Backend {
                         if let Some(r) = rows.pop() {
                             last = r;
                             if let Err(e) = self.model.keep_prompt_row(slot) {
-                                self.latch(format!("inkling2 prompt row stash slot={slot}: {e}"), true);
+                                self.latch(format!("inkling2 prompt row slot={slot}: {e}"), true);
                             }
                         }
                     }
@@ -710,7 +688,7 @@ impl Backend for Inkling2Backend {
         done: usize,
         candidates: usize,
     ) -> PrefillStep {
-        self.model.forget_rows(slot);
+        self.model.head_rows.begin(0);
         if done == 0 {
             let _ = self.model.state.clear_slot(slot, &self.model.cfg, &self.model.stream);
         }
@@ -723,7 +701,7 @@ impl Backend for Inkling2Backend {
                 let row = if end == prompt.len() { rows.pop() } else { None };
                 if row.is_some() {
                     if let Err(e) = self.model.keep_prompt_row(slot) {
-                        self.latch(format!("inkling2 prompt row stash slot={slot}: {e}"), true);
+                        self.latch(format!("inkling2 prompt row slot={slot}: {e}"), true);
                     }
                 }
                 PrefillStep { done: end, row }
@@ -739,10 +717,7 @@ impl Backend for Inkling2Backend {
     /// [`BATCH_MAX_SLOTS`] ([`batch_groups`], [`Inkling2Model::decode_rows`]), reading the weights once for the group; every other
     /// request (a verify round, a lone decode step) runs as its own pass, as before. Each slot's rows are the same bits either way.
     fn step(&mut self, reqs: &[RowRequest], candidates: usize) -> Vec<Vec<RowOutput>> {
-        self.last_slots.clear();
-        if self.model.host_rows.any() {
-            self.last_slots.extend(reqs.iter().map(|r| r.slot));
-        }
+        self.model.head_rows.begin(reqs.len());
         let mut out: Vec<Option<Vec<RowOutput>>> = vec![None; reqs.len()];
         if self.batch_decode {
             // a row past the slot's positions is refused by its own pass (it must not fail the group)
@@ -755,7 +730,8 @@ impl Backend for Inkling2Backend {
                 }
                 match self.model.decode_rows(&rows, candidates) {
                     Ok(got) => {
-                        for (&i, r) in group.iter().zip(got) {
+                        for (row, (&i, r)) in group.iter().zip(got).enumerate() {
+                            self.model.head_rows.wrote(i, reqs[i].slot, 1, row);
                             out[i] = Some(vec![r]);
                         }
                     }
@@ -769,7 +745,7 @@ impl Backend for Inkling2Backend {
                 }
             }
         }
-        reqs.iter().zip(out).map(|(req, o)| o.unwrap_or_else(|| self.step_one(req, candidates))).collect()
+        reqs.iter().zip(out).enumerate().map(|(i, (req, o))| o.unwrap_or_else(|| self.step_one(i, req, candidates))).collect()
     }
 
     fn commit(&mut self, slot: usize, keep: usize) {
@@ -815,7 +791,7 @@ impl Backend for Inkling2Backend {
     fn release(&mut self, slot: usize) {
         self.rounds[slot] = None;
         // the slot's next request says for itself whether it reads full rows
-        self.model.host_rows.watch(slot, false);
+        self.model.head_rows.watch(slot, false);
         self.model.release(slot);
         if self.batch_decode && self.model.state.slots > 1 {
             // the batched passes so far by slot count (index n = n slots in one pass): shows a served run batched at all
@@ -950,7 +926,7 @@ impl Backend for Inkling2Backend {
         if self.prefix.is_none() {
             return CutStep { step: self.prefill_slice(slot, prompt, images, done, candidates), captured: Vec::new() };
         }
-        self.model.forget_rows(slot);
+        self.model.head_rows.begin(0);
         if done == 0 {
             let _ = self.model.state.clear_slot(slot, &self.model.cfg, &self.model.stream);
         }
@@ -976,7 +952,7 @@ impl Backend for Inkling2Backend {
                         if last_row.is_some() {
                             // kept before a capture at the prompt's end runs
                             if let Err(e) = self.model.keep_prompt_row(slot) {
-                                self.latch(format!("inkling2 prompt row stash slot={slot}: {e}"), true);
+                                self.latch(format!("inkling2 prompt row slot={slot}: {e}"), true);
                             }
                         }
                     }

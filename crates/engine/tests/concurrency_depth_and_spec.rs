@@ -84,6 +84,15 @@ macro_rules! forward_to_mock {
             self.log.borrow_mut().push(Call::Limit(rows));
             self.inner.set_prefill_row_limit(rows)
         }
+        fn full_rows(&self) -> gb_engine::FullRows {
+            self.inner.full_rows()
+        }
+        fn full_row(&mut self, at: gb_engine::RowAt) -> gb_engine::FullRow {
+            self.inner.full_row(at)
+        }
+        fn watch_full_rows(&mut self, slot: usize, on: bool) {
+            self.inner.watch_full_rows(slot, on)
+        }
         fn prefill(&mut self, slot: usize, start: u64, tokens: &[u32], candidates: usize) -> RowOutput {
             self.inner.prefill(slot, start, tokens, candidates)
         }
@@ -144,7 +153,7 @@ impl Plain {
 }
 
 impl Backend for Plain {
-    gb_engine::plain_hooks!(step_budget, graph_counters, prefix_store, prefix_free_pages, full_row);
+    gb_engine::plain_hooks!(step_budget, graph_counters, prefix_store, prefix_free_pages);
     forward_to_mock!();
 }
 
@@ -168,7 +177,7 @@ impl Batched {
 }
 
 impl Backend for Batched {
-    gb_engine::plain_hooks!(step_budget, graph_counters, prefix_store, prefix_free_pages, full_row);
+    gb_engine::plain_hooks!(step_budget, graph_counters, prefix_store, prefix_free_pages);
     forward_to_mock!();
 
     fn draft_batch(&mut self, reqs: &[ProposeRequest]) -> Vec<Option<Proposal>> {
@@ -686,7 +695,7 @@ enum Ruled {
     RefusesCommit(usize),
 }
 
-/// The rule's counters its rows are judged by (`MockRule::calls`: forced, fallen back, filtered).
+/// The rule's counters its rows are judged by (`MockRule::calls`: forced, read in full, judged on their candidates).
 type Judged = std::sync::Arc<std::sync::Mutex<[u64; 3]>>;
 
 /// Samples freely, and refuses the commit of its `at`-th token.
@@ -764,11 +773,15 @@ fn boxed(s: &Stream) -> (Request, Option<Box<dyn TokenConstraint>>, Option<Judge
 /// The reply of the stream alone on a serial engine without drafts: the reference its concurrent reply must equal.
 fn serial_constrained(s: &Stream) -> Vec<u32> {
     let (req, rule, _) = boxed(s);
-    let mut e = engine(MockBackend::new(VOCAB, 1, Fault::None), 1, PrefillPolicy::Serial, false);
+    let mut e = engine(MockBackend::new(VOCAB, 1, Fault::None).with_full_rows(), 1, PrefillPolicy::Serial, false);
     let id = e.submit_deferred_constrained(Request { draft: false, ..req }, None, rule).unwrap();
     e.run().unwrap();
     assert!(e.take_failed().is_empty(), "stream {}: the serial reference failed", s.i);
-    e.take_outputs().into_iter().find(|o| o.id == id).expect("the serial request finished").tokens
+    let reply = e.take_outputs().into_iter().find(|o| o.id == id).expect("the serial request finished").tokens;
+    if s.ruled == Ruled::Mock {
+        assert_eq!(reply, mock_rule(s.i, s.stop_at).reference(&s.req), "stream {}: serial != the whole vocabulary", s.i);
+    }
+    reply
 }
 
 /// What one combined run saw: the replies of the streams that finished (submission order), the streams that failed, the calls the probe saw
@@ -815,7 +828,7 @@ fn combined<B: Backend>(e: &mut Engine<B>, log: &Log, specs: &[Stream]) -> Combi
 fn combined_on(batched: bool, specs: &[Stream]) -> Combined {
     let slots = specs.len() + 1;
     let log: Log = Rc::default();
-    let mock = MockBackend::new(VOCAB, slots, Fault::None).with_prefill_slice(CHUNK).with_native_draft();
+    let mock = MockBackend::new(VOCAB, slots, Fault::None).with_prefill_slice(CHUNK).with_native_draft().with_full_rows();
     if batched {
         let mut e = engine(Batched::new(mock, &log), slots, PrefillPolicy::Serial, true);
         combined(&mut e, &log, specs)
@@ -848,12 +861,12 @@ fn per_request_token_constraints_reply_as_their_serial_replies_beside_sliced_pre
                     obeys(mock_rule(s.i, s.stop_at), &run.outs[k].tokens).unwrap_or_else(|e| panic!("{label}: stream {k}: {e}"));
                 }
             }
-            // the rules were consulted on forced, fallen-back and filtered rows, and drafts were accepted under them
+            // the rules forced tokens, judged rows and read some in full, and drafts were accepted under them
             let judged = run.judged.iter().fold([0u64; 3], |a, c| {
                 let c = c.lock().unwrap();
                 [a[0] + c[0], a[1] + c[1], a[2] + c[2]]
             });
-            assert!(judged.iter().all(|&n| n > 0), "{label}: forced / fallback / filtered rows {judged:?}");
+            assert!(judged.iter().all(|&n| n > 0), "{label}: rows forced / read in full / judged {judged:?}");
             let (drafted, accepted) = run.outs.iter().fold((0u64, 0u64), |a, o| (a.0 + o.drafted, a.1 + o.accepted));
             assert!(
                 drafted > 0 && accepted > 0,

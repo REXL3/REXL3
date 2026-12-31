@@ -489,3 +489,39 @@ fn a_generation_beside_an_all_rows_readout_equals_its_solo_run() {
         "the generation equals its solo reply"
     );
 }
+
+/// One row at a time gives the records a full sort of every row gives: the top entries by logit, ties by the lower token id, also with
+/// `-inf` entries, a row shorter than the record, and a next token that is missing or outside the row.
+#[test]
+fn a_row_pushed_alone_is_ranked_like_a_full_sort() {
+    use gb_engine::score::{RowRecords, RECORD_TOP};
+    let mut x = 9u64;
+    let mut next = || {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (x >> 40) as u32
+    };
+    for len in [1usize, 5, RECORD_TOP, RECORD_TOP + 1, 300] {
+        // few distinct values, so most of them tie
+        let mut row: Vec<f32> = (0..len).map(|_| (next() % 7) as f32 * 0.5 - 1.0).collect();
+        if len > 3 {
+            row[2] = f32::NEG_INFINITY;
+        }
+        let k = len.min(RECORD_TOP);
+        let mut want: Vec<u32> = (0..len as u32).collect();
+        want.sort_by(|&a, &b| row[b as usize].total_cmp(&row[a as usize]).then(a.cmp(&b)));
+        want.truncate(k);
+        for token in [Some(0u32), Some(len as u32 - 1), Some(len as u32), None] {
+            let mut rec = RowRecords::new(k);
+            rec.push_row(&row, token);
+            assert_eq!(rec.top_ids, want, "len {len}");
+            assert_eq!(rec.top_logits, want.iter().map(|&t| row[t as usize]).collect::<Vec<_>>(), "len {len}");
+            let own = token.and_then(|t| row.get(t as usize)).copied().unwrap_or(f32::NEG_INFINITY);
+            assert_eq!(rec.chosen, [own], "len {len} token {token:?}");
+            let sum: f64 = row.iter().map(|&v| (v as f64).exp()).sum();
+            assert!((rec.lse[0] as f64 - sum.ln()).abs() < 1e-6, "len {len}: {} against {}", rec.lse[0], sum.ln());
+        }
+    }
+    let mut nan = RowRecords::new(2);
+    nan.push_row(&[0.0, f32::NAN, 1.0], Some(0));
+    assert!(!nan.lse[0].is_finite(), "a row with a NaN has no finite normaliser, so the server refuses it");
+}

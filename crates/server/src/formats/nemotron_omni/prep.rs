@@ -2,9 +2,9 @@
 //! needs no GPU, in one place the vision tower sits behind.
 //!
 //! For one image: decode (`image.convert("RGB")`: alpha dropped), the tile and its token count from the size alone (refused before any pixel work
-//! when it exceeds the per-image limit), the float32 canvas the processor makes (`gb_vision::nemotron`), and the content key the prefix cache
-//! uses (`sched::image_content_hash` over the canvas hash, the canvas size and the preprocessing's identity: the same value `http.rs` computes
-//! for the other families). For a request: the images in template order, the rendered and tokenized prompt, the `<img>` + `<image>` x N +
+//! when it exceeds the per-image limit), the float32 canvas the processor makes (`gb_vision::nemotron`), and the name the prefix cache
+//! knows it by (`vision_cache::image_name` over the bytes it arrived as, the canvas size and the preprocessing's identity, as `http.rs` names
+//! the other families' images). For a request: the images in template order, the rendered and tokenized prompt, the `<img>` + `<image>` x N +
 //! `</img>` expansion, and one [`gb_engine::ImageSpan`] per image.
 //!
 //! **Where the model plugs in.** [`NemotronEncoder`] is the one seam: it takes a [`PreparedImage`] (float32 `[3][H][W]`, the grid, the key) and
@@ -16,6 +16,7 @@
 use super::video::{self, VideoRef, VideoSettings, VIDEO_TAG};
 use super::{OmniFormat, IMAGE_TOKEN, SCRATCH};
 use crate::api::ApiError;
+use crate::chat_data::{ControlText, Protected};
 use crate::chat_format::ChatFormat;
 use crate::preparation::RequestWork;
 use crate::tokenizer::Tok;
@@ -52,7 +53,7 @@ pub struct PreparedImage {
     pub tokens: usize,
     /// FNV-1a over the canvas size and the bytes of `pixels` (`gb_vision::nemotron::canvas_hash`).
     pub pixel_hash: u64,
-    /// `ImageSpan::key`: `image_content_hash(pixel_hash, canvas, preprocessing id)`, never 0.
+    /// `ImageSpan::key`: [`NemotronImagePrep::key`], never 0.
     pub key: u64,
 }
 
@@ -117,20 +118,13 @@ pub fn encode_error(r: &ImageRef, e: ModelError) -> ApiError {
 pub struct NemotronImagePrep {
     pre: Arc<NemotronPreprocessing>,
     limits: Limits,
-    /// FNV-1a of the preprocessing's `identity()`, as `http.rs` computes `pp_id`.
-    id_key: u64,
     /// Video input (limits, pruning), when on: `ingest` then takes a request with a video part.
     video: Option<Arc<VideoSettings>>,
 }
 
-fn fnv_str(s: &str) -> u64 {
-    s.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
-}
-
 impl NemotronImagePrep {
     pub fn new(pre: Arc<NemotronPreprocessing>, limits: Limits) -> Self {
-        let id_key = fnv_str(&pre.identity());
-        Self { pre, limits, id_key, video: None }
+        Self { pre, limits, video: None }
     }
 
     /// The parameters the format read from the model folder, or `None` when it had none. The format's video settings (`OmniFormat::with_video`)
@@ -175,9 +169,9 @@ impl NemotronImagePrep {
         Ok(t)
     }
 
-    /// The cache key of a canvas: what `http.rs` computes as `image_content_hash(pixel_hash, w, h, pp_id)` (0 reads as "unknown", so never 0).
-    pub fn key(&self, pixel_hash: u64, canvas: (usize, usize)) -> u64 {
-        gb_sched::image_content_hash(pixel_hash, canvas.0 as u32, canvas.1 as u32, self.id_key).max(1)
+    /// The name in the prompt cache of an image on a canvas (`vision_cache::image_name`). `content` is the digest of the bytes it arrived as.
+    pub fn key(&self, content: &[u8; 32], canvas: (usize, usize)) -> u64 {
+        crate::vision_cache::image_name(&self.id(), content, canvas)
     }
 
     /// Decode and preprocess one image of a request that carries `n_images` of them, under the limits: bytes, then the tile and its tokens
@@ -210,7 +204,7 @@ impl NemotronImagePrep {
         check()?;
         debug_assert_eq!((p.w_patches, p.h_patches, p.tokens), (plan.w_patches, plan.h_patches, plan.tokens));
         let canvas = p.canvas();
-        let key = self.key(p.pixel_hash, canvas);
+        let key = self.key(&crate::vision_cache::digest(bytes), canvas);
         Ok(PreparedImage {
             source: (img.width, img.height),
             canvas,
@@ -288,8 +282,9 @@ impl NemotronImagePrep {
             }
             prepared.push(Arc::new(self.prepare(r, &bytes, n, work)?));
         }
-        let rendered = format.render_bounded(messages, kwargs, RENDER_LIMIT_BYTES).map_err(|e| ApiError::bad(e.to_string()))?;
-        let ids = tok.encode_bounded(&rendered.text, RENDER_LIMIT_BYTES)?;
+        let (ids, starts_in_reasoning) = format
+            .encode_chat(tok, messages, kwargs, RENDER_LIMIT_BYTES)
+            .ok_or_else(|| ApiError::bad("the chat format encodes no chat"))??;
         let mut features: Vec<Arc<dyn Any + Send + Sync>> = Vec::with_capacity(n);
         for (r, p) in refs.iter().zip(&prepared) {
             features.push(match encoder {
@@ -299,7 +294,7 @@ impl NemotronImagePrep {
             });
         }
         let (ids, images) = self.assemble(format, tok, &ids, &prepared, features)?;
-        Ok(Ingested { ids, starts_in_reasoning: rendered.starts_in_reasoning, images, prepared, video: None })
+        Ok(Ingested { ids, starts_in_reasoning, images, prepared, video: None })
     }
 }
 
@@ -315,7 +310,9 @@ pub struct PreparedVideo {
     pub source: (usize, usize),
     /// One label per tubelet (`Frame 1 and frame 2: `).
     pub labels: Vec<String>,
-    /// The video's content key (never 0): the frames' canvas hashes in order, the canvas, the preprocessing and the video settings.
+    /// The digest of the bytes each frame arrived as, in order.
+    pub contents: Vec<[u8; 32]>,
+    /// The video's name in the prompt cache (never 0): the frames' digests in order, the canvas, the preprocessing and the video settings.
     pub key: u64,
 }
 
@@ -374,10 +371,6 @@ pub trait NemotronVideoEncoder: Send + Sync {
     fn encode_video(&self, video: &PreparedVideo, keep: Option<KeepRows<'_>>) -> Result<EncodedVideo, ModelError>;
 }
 
-fn fnv_bytes(h: u64, bytes: &[u8]) -> u64 {
-    bytes.iter().fold(h, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
-}
-
 /// What a vision error says, without its "unsupported image:" lead (the request part and the frame are named instead).
 fn vision_message(e: VisionError) -> String {
     match e {
@@ -387,8 +380,8 @@ fn vision_message(e: VisionError) -> String {
 }
 
 impl NemotronImagePrep {
-    fn video_id_key(&self, v: &VideoSettings) -> u64 {
-        fnv_str(&format!("{}|{}", self.pre.identity(), v.config.identity()))
+    fn video_id(&self, v: &VideoSettings) -> String {
+        format!("{}|{}", self.pre.identity(), v.config.identity())
     }
 
     /// The plan of a video of `frames` frames of `width` x `height`, from the size alone, within the limits: the per-image token limit for the
@@ -437,6 +430,7 @@ impl NemotronImagePrep {
         let mut builder = VideoBuilder::new(&self.pre);
         let mut total = 0usize;
         let mut source = (0, 0);
+        let mut contents = Vec::with_capacity(n);
         for (k, url) in r.frames.iter().enumerate() {
             check()?;
             let fref = ImageRef { message: r.message, part: r.part, url: url.clone() };
@@ -463,6 +457,7 @@ impl NemotronImagePrep {
             }
             let img =
                 self.pre.decode(&bytes).map_err(|e| ApiError::bad(format!("{at}: frame {}: {}", k + 1, vision_message(e))))?;
+            contents.push(crate::vision_cache::digest(&bytes));
             drop(bytes);
             check()?;
             if k == 0 {
@@ -480,31 +475,27 @@ impl NemotronImagePrep {
         let plan = self.plan_video(source.0, source.1, n)?;
         let labels = frame_labels(n, &r.metadata).map_err(|e| ApiError::bad(format!("{at}: {}", vision_message(e))))?;
         let (cw, ch) = pre.canvas();
-        let key = gb_sched::image_content_hash(pre.pixel_hash, cw as u32, ch as u32, self.video_id_key(&v)).max(1);
-        Ok(PreparedVideo { pre, plan, source, labels, key })
+        let size = [(cw as u64).to_le_bytes(), (ch as u64).to_le_bytes()];
+        let key =
+            crate::vision_cache::name(&[b"video", contents.as_flattened(), size.as_flattened(), self.video_id(&v).as_bytes()]);
+        Ok(PreparedVideo { pre, plan, source, labels, contents, key })
     }
 
-    /// The identity of tubelet `g`'s features. Without pruning they are a function of its two frames alone (so two videos that share a pair of
-    /// frames share it, and a video with frames appended keeps its first tubelets' keys); with pruning they depend on the whole video, which
-    /// the video's key covers. Never equal to a still image's key: the marker differs and the image path's hash is over one canvas.
+    /// The name in the prompt cache of tubelet `g`'s features. Without pruning they are a function of its two frames alone (so two videos that
+    /// share a pair of frames share it, and a video with frames appended keeps its first tubelets' keys); with pruning they depend on the whole
+    /// video, which the video's key covers. Never a still image's name: the first part differs.
     pub fn tubelet_key(&self, video: &PreparedVideo, g: usize, kept: usize) -> u64 {
         let v = self.video.as_ref();
-        let pruned = v.is_some_and(|v| v.config.pruning()) && video.tubelets() > 1;
-        let mut h = 0xcbf2_9ce4_8422_2325u64;
-        if pruned {
-            h = fnv_bytes(h, b"nemotron-tubelet-evs-v1");
-            h = fnv_bytes(h, &video.key.to_le_bytes());
-            h = fnv_bytes(h, &(g as u64).to_le_bytes());
-            h = fnv_bytes(h, &(kept as u64).to_le_bytes());
-        } else {
-            h = fnv_bytes(h, b"nemotron-tubelet-v1");
-            let [a, b] = gb_vision::nemotron_video::tubelet_frame_indices(video.pre.frames.len(), g);
-            h = fnv_bytes(h, &video.pre.frame_hashes[a].to_le_bytes());
-            h = fnv_bytes(h, &video.pre.frame_hashes[b].to_le_bytes());
-        }
+        let id = v.map_or_else(|| self.id(), |v| self.video_id(v));
         let (cw, ch) = video.pre.canvas();
-        let id = v.map_or(self.id_key, |v| self.video_id_key(v));
-        gb_sched::image_content_hash(h, cw as u32, ch as u32, id).max(1)
+        let size = [(cw as u64).to_le_bytes(), (ch as u64).to_le_bytes()];
+        let size = size.as_flattened();
+        if v.is_some_and(|v| v.config.pruning()) && video.tubelets() > 1 {
+            let of = [video.key.to_le_bytes(), (g as u64).to_le_bytes(), (kept as u64).to_le_bytes()];
+            return crate::vision_cache::name(&[b"pruned tubelet", of.as_flattened(), size, id.as_bytes()]);
+        }
+        let [a, b] = gb_vision::nemotron_video::tubelet_frame_indices(video.contents.len(), g);
+        crate::vision_cache::name(&[b"tubelet", &video.contents[a], &video.contents[b], size, id.as_bytes()])
     }
 
     /// The ingress of a request with a video: fetch and prepare the frames under the limits, render and check the prompt (exactly one
@@ -552,8 +543,13 @@ impl NemotronImagePrep {
             ));
         }
         // the prompt: exactly one `<video>` (the part's, or the one typed in a text part), no image placeholder beside it
-        let rendered = format.render_bounded(messages, kwargs, render_limit).map_err(|e| ApiError::bad(e.to_string()))?;
-        let text = &rendered.text;
+        // message data is kept apart from the control tokens, as `encode_chat` does it for a request without a video
+        let template = format.chat_template().ok_or_else(|| ApiError::bad("the chat format has no template"))?;
+        let rendered = crate::template::with_render_limit(render_limit, || {
+            crate::chat_data::render_protected(template, tok.control_spellings(), &super::DATA_POLICY, messages, kwargs)
+        })
+        .map_err(crate::chat_data::template_error)?;
+        let text = rendered.text();
         if text.contains(SCRATCH) {
             return Err(ApiError::bad(format!(
                 "the literal text {SCRATCH} is not allowed in messages that carry a video (the processor turns it into an image token)"
@@ -633,8 +629,17 @@ impl NemotronImagePrep {
             None => vec![tokens; tubelets],
         };
         // the text: one `<image>` per tubelet after its label; the id expansion makes each the `<img>` + k x `<image>` + `</img>` chunk
-        let single = text.replacen(VIDEO_TAG, &video::one_placeholder_per_tubelet(&prepared.labels), 1);
-        let ids = tok.encode_bounded(&single, render_limit)?;
+        let run = video::one_placeholder_per_tubelet(&prepared.labels);
+        let single = match &rendered {
+            Protected::Plain(text) => Protected::Plain(text.replacen(VIDEO_TAG, &run, 1)),
+            Protected::Marked(prompt) => {
+                let at = text.find(VIDEO_TAG).expect("counted above");
+                let mut tubelets = ControlText::new();
+                tubelets.data_with_controls(&run, &[IMAGE_TOKEN]);
+                Protected::Marked(prompt.replaced(at..at + VIDEO_TAG.len(), &tubelets))
+            }
+        };
+        let ids = single.encode(tok, render_limit)?;
         let (ids, spans) = format.expand_images(tok, &ids, &counts)?;
         let merged_full = prepared.plan.tile.merged();
         let mut images = Vec::with_capacity(tubelets);
@@ -656,7 +661,7 @@ impl NemotronImagePrep {
         }
         Ok(Ingested {
             ids,
-            starts_in_reasoning: rendered.starts_in_reasoning,
+            starts_in_reasoning: format.starts_in_reasoning(text),
             images,
             prepared: Vec::new(),
             video: Some(prepared),

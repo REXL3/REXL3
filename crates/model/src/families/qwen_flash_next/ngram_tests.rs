@@ -270,6 +270,97 @@ fn a_long_gather_on_several_threads_equals_the_one_thread_gather() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// The pages under the rows of `history`'s positions (after two context tokens): how many are in memory, and how many there are. Asks
+/// Linux (`mincore`), so no page is touched.
+fn pages_in_memory(table: &NgramTable, history: &[u32]) -> (usize, usize) {
+    // SAFETY: a query of a system constant.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+    let row_bytes = table.words * 2;
+    let mut ids = vec![0i64; table.heads];
+    let mut pages = std::collections::BTreeSet::new();
+    for q in 2..history.len() {
+        table.row_ids(history[q], history[q - 1], history[q - 2], &mut ids).unwrap();
+        for &id in &ids {
+            let at = table.base + id as usize * row_bytes;
+            pages.extend(at / page..=(at + row_bytes - 1) / page);
+        }
+    }
+    let held = pages.iter().filter(|&&p| {
+        let mut state = 0u8;
+        // SAFETY: page `p` holds bytes of a row, so it lies in the table's live mapping; one page writes one byte of state.
+        let rc = unsafe { libc::mincore(table.map.ptr.add(p * page).cast_mut().cast(), 1, (&mut state as *mut u8).cast()) };
+        assert_eq!(rc, 0, "mincore: {}", std::io::Error::last_os_error());
+        state & 1 == 1
+    });
+    (held.count(), pages.len())
+}
+
+#[test]
+fn the_rows_of_a_reply_step_come_into_memory_once_they_are_asked_for() {
+    use std::os::fd::AsRawFd;
+    let (dir, cfg, _) = write_ngram_file(26_000, "ask");
+    // the file is on the disk, and Linux forgets its copy of it (a file system that lives in memory keeps it: then only the rows are compared)
+    let file = std::fs::File::open(dir.join(inventory::NGRAM_FILE)).unwrap();
+    file.sync_all().unwrap();
+    // SAFETY: advice about an open file.
+    unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+    let table = NgramTable::open(&dir, &cfg).unwrap();
+    // a step of 8 positions after two context tokens
+    let history: Vec<u32> = (0..10u32).map(|i| i.wrapping_mul(2_654_435_761) % 151_000 + 3).collect();
+    let (before, all) = pages_in_memory(&table, &history);
+    if before == all {
+        eprintln!("this file system keeps every page in memory");
+    }
+    assert_eq!(table.request_rows(&history, 2), 8 * table.heads, "every row of the step is asked for");
+    let start = Instant::now();
+    while pages_in_memory(&table, &history).0 < all {
+        assert!(start.elapsed() < Duration::from_secs(60), "asked for {all} pages, {:?} came", pages_in_memory(&table, &history));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // the gather then copies the file's own bytes
+    let per = table.heads * table.words;
+    let mut got = vec![0u16; 8 * per];
+    table.gather(&history, 2, &mut got).unwrap();
+    let bytes = std::fs::read(dir.join(inventory::NGRAM_FILE)).unwrap();
+    let mut ids = vec![0i64; table.heads];
+    for (p, rows) in got.chunks_exact(per).enumerate() {
+        table.row_ids(history[p + 2], history[p + 1], history[p], &mut ids).unwrap();
+        for (&id, row) in ids.iter().zip(rows.chunks_exact(table.words)) {
+            let at = table.base + id as usize * table.words * 2;
+            let want: Vec<u16> =
+                bytes[at..at + table.words * 2].chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+            assert_eq!(row, want, "position {p}, row {id}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn only_a_short_gather_of_a_table_that_was_not_read_whole_asks_for_its_rows() {
+    let (dir, table, _) = open_small("asked");
+    let per = table.heads * table.words;
+    let history: Vec<u32> = (0..2 + GATHER_PARALLEL_FROM as u32).map(|i| i.wrapping_mul(2_654_435_761) % 151_000 + 3).collect();
+    let mut out = vec![0u16; GATHER_PARALLEL_FROM * per];
+    let mut asked_by = |table: &NgramTable, positions: usize| {
+        ASKED.with(|n| n.set(0));
+        table.gather(&history[..2 + positions], 2, &mut out).unwrap();
+        ASKED.with(|n| n.get())
+    };
+    assert_eq!(asked_by(&table, 0), 0);
+    assert_eq!(asked_by(&table, 1), table.heads);
+    assert_eq!(asked_by(&table, GATHER_PARALLEL_FROM - 1), (GATHER_PARALLEL_FROM - 1) * table.heads);
+    assert_eq!(asked_by(&table, GATHER_PARALLEL_FROM), 0, "a long gather overlaps its reads with its threads");
+    table.warm().wait().unwrap();
+    assert_eq!(asked_by(&table, 4), 0, "the whole table has been read into memory");
+    let _ = std::fs::remove_dir_all(dir);
+    // a table whose read ended early is still asked for its rows
+    let (dir, table, _) = open_small("asked-after-a-failed-read");
+    std::fs::remove_file(dir.join(inventory::NGRAM_FILE)).unwrap();
+    assert!(table.warm().wait().is_err());
+    assert_eq!(asked_by(&table, 4), 4 * table.heads);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn a_read_ahead_returns_at_once_touches_only_pages_and_drops_a_second_call_or_a_short_history() {
     let (dir, table, _) = open_large();
@@ -402,8 +493,8 @@ fn background_warm_failure_is_recorded_and_not_returned_to_the_loader() {
 
 /// M2 (reviewer's n-gram/image question): the PLE stage hashes the raw token ids, so an `<|image_pad|>` placeholder takes part in
 /// n-grams exactly like a text token. Nothing masks it: `TokContext` keeps the id verbatim, a triple containing it hashes to a real
-/// row id, and a gather over a prompt whose rows are placeholders returns those rows (not the zero/sentinel a mask would give). This
-/// pins the shipped behaviour against the reference, which was not available to confirm. Pairs with `model.rs`'s `prepare_ple` doc.
+/// row id, and a gather over a prompt whose rows are placeholders returns those rows (not the zero/sentinel a mask would give), as in
+/// the reference (transformers' `qwen4_moe`: the stage takes the raw `input_ids`). Pairs with `model.rs`'s `prepare_ple` doc.
 #[test]
 fn image_placeholders_participate_in_the_ngram_stage_like_any_token() {
     // the Flash-Next pack's `image_token_id` (`testdata/qwen_flash_next/config.json`)

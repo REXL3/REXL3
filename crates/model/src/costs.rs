@@ -254,7 +254,8 @@ pub fn spec_learn_from_env() -> Result<bool, ModelError> {
 }
 
 /// `REXL3_TREE_NODES` (most nodes one stream's draft tree is searched to, 1..=63), `REXL3_TREE_BRANCH` (children expanded under a node,
-/// 1..=8) and `REXL3_TREE_COPY` (shortest match of the copy branch, 0 for none, else 2..=16) tune `--spec-tree` for measurements; unset keeps
+/// 1..=8), `REXL3_TREE_COPY` (shortest match of the copy branch, 0 for none, else 2..=16) and `REXL3_COPY_BYPASS_MIN_MATCH` (shortest
+/// anchor-copy match that skips GPU drafting on greedy rounds, 0 for off, else 2..=32) tune `--spec-tree` for measurements; unset keeps
 /// the defaults (`TreeConfig::default`). The search's other constants (edge, noise and scale weights) are not knobs: the calibration table is
 /// only valid for them.
 pub fn tree_config_from_env() -> Result<gb_engine::TreeConfig, ModelError> {
@@ -262,10 +263,16 @@ pub fn tree_config_from_env() -> Result<gb_engine::TreeConfig, ModelError> {
         std::env::var("REXL3_TREE_NODES").ok().as_deref(),
         std::env::var("REXL3_TREE_BRANCH").ok().as_deref(),
         std::env::var("REXL3_TREE_COPY").ok().as_deref(),
+        std::env::var("REXL3_COPY_BYPASS_MIN_MATCH").ok().as_deref(),
     )
 }
 
-fn parse_tree_config(nodes: Option<&str>, branch: Option<&str>, copy: Option<&str>) -> Result<gb_engine::TreeConfig, ModelError> {
+fn parse_tree_config(
+    nodes: Option<&str>,
+    branch: Option<&str>,
+    copy: Option<&str>,
+    copy_bypass: Option<&str>,
+) -> Result<gb_engine::TreeConfig, ModelError> {
     let mut cfg = gb_engine::TreeConfig::default();
     let num = |name: &str, v: &str, lo: usize, hi: usize| -> Result<usize, ModelError> {
         v.trim()
@@ -282,6 +289,9 @@ fn parse_tree_config(nodes: Option<&str>, branch: Option<&str>, copy: Option<&st
     }
     if let Some(v) = copy.filter(|v| !v.trim().is_empty()) {
         cfg.copy_min_match = if v.trim() == "0" { 0 } else { num("REXL3_TREE_COPY", v, 2, 16)? };
+    }
+    if let Some(v) = copy_bypass.filter(|v| !v.trim().is_empty()) {
+        cfg.copy_bypass_min_match = if v.trim() == "0" { 0 } else { num("REXL3_COPY_BYPASS_MIN_MATCH", v, 2, 32)? };
     }
     Ok(cfg)
 }
@@ -305,20 +315,25 @@ mod tests {
             d.copy_min_match, 0,
             "the copy branch is off by default (docs/TREE_DRAFTING.md section 10): REXL3_TREE_COPY=4 turns it on"
         );
-        assert_eq!(parse_tree_config(None, None, None).unwrap(), d);
-        assert_eq!(parse_tree_config(Some(""), Some(" "), Some("")).unwrap(), d);
-        let c = parse_tree_config(Some("24"), Some("3"), Some("4")).unwrap();
-        assert_eq!((c.max_nodes, c.policy.branch, c.copy_min_match), (24, 3, 4));
-        assert_eq!(parse_tree_config(None, None, Some("0")).unwrap().copy_min_match, 0);
+        assert_eq!(d.copy_bypass_min_match, 0, "copy bypass is off by default for non-LFM3 families");
+        assert_eq!(parse_tree_config(None, None, None, None).unwrap(), d);
+        assert_eq!(parse_tree_config(Some(""), Some(" "), Some(""), Some("")).unwrap(), d);
+        let c = parse_tree_config(Some("24"), Some("3"), Some("4"), Some("10")).unwrap();
+        assert_eq!((c.max_nodes, c.policy.branch, c.copy_min_match, c.copy_bypass_min_match), (24, 3, 4, 10));
+        assert_eq!(parse_tree_config(None, None, Some("0"), None).unwrap().copy_min_match, 0);
+        assert_eq!(parse_tree_config(None, None, None, Some("0")).unwrap().copy_bypass_min_match, 0);
         assert_eq!((c.policy.edge, c.policy.noise, c.policy.scale), (d.policy.edge, d.policy.noise, d.policy.scale));
         for bad in ["0", "64", "-1", "x", "1.5"] {
-            assert!(parse_tree_config(Some(bad), None, None).is_err(), "{bad}");
+            assert!(parse_tree_config(Some(bad), None, None, None).is_err(), "{bad}");
         }
         for bad in ["0", "9", "x"] {
-            assert!(parse_tree_config(None, Some(bad), None).is_err(), "{bad}");
+            assert!(parse_tree_config(None, Some(bad), None, None).is_err(), "{bad}");
         }
         for bad in ["1", "17", "x"] {
-            assert!(parse_tree_config(None, None, Some(bad)).is_err(), "{bad}");
+            assert!(parse_tree_config(None, None, Some(bad), None).is_err(), "{bad}");
+        }
+        for bad in ["1", "33", "-1", "x"] {
+            assert!(parse_tree_config(None, None, None, Some(bad)).is_err(), "{bad}");
         }
     }
 

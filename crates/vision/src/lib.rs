@@ -131,7 +131,9 @@ pub struct Preprocessed {
     /// fp16 bit patterns, row-major `[grid.0 * grid.1 * grid.2, patch_dim]`.
     pub patches: Vec<u16>,
     pub patch_dim: usize,
-    /// FNV-1a over the resized RGB bytes and the size: equal for equal model inputs.
+    /// FNV-1a over the resized RGB bytes and the size: equal for equal model inputs. It tells inputs apart in tests and logs, and is no name
+    /// to keep a client's image under, since two images of one value can be made: the server puts a name of its own here before the
+    /// encoder sees the image (`vision_cache::name_image`).
     pub pixel_hash: u64,
 }
 

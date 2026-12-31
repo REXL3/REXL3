@@ -281,6 +281,54 @@ fn a_call_wider_than_the_workspace_batch_gives_the_same_bits() {
 
 #[cfg(not(gb_no_cuda))]
 #[test]
+fn lent_parts_run_more_rows_a_pass_with_the_same_bits() {
+    // a 1,280-page table is 320 chunks: the workspace's own 320 slots run one row a pass; a lent buffer of 2, 4 and 6 rows' slots runs that
+    // many rows a pass. The lent buffer starts full of NaN bit patterns (its contents must never matter) and sits at an offset inside a
+    // larger buffer (the model lends a region of the prefill MoE's scratch). The same rows, the same bits as the workspace's own parts.
+    let mut f = Fixture::new(5);
+    let idx = [4usize, 5, 8, 13, 2, 9];
+    let tabs: Vec<Vec<u32>> = f.tables.clone();
+    let table = BlockTable::from_host(&tabs, 1280).unwrap();
+    let slots: Vec<i32> = idx.iter().map(|&i| BANK[i].0).collect();
+    let pos: Vec<i32> = idx.iter().map(|&i| BANK[i].1).collect();
+    let ri = RowIndex::from_host(&slots, &pos).unwrap();
+    let ql: Vec<u16> = idx.iter().flat_map(|&i| f.q_lat[i].iter().copied()).collect();
+    let qr: Vec<u16> = idx.iter().flat_map(|&i| f.q_rot[i].iter().copied()).collect();
+    let q_lat = DevBuf::from_slice(&ql).unwrap();
+    let q_rot = DevBuf::from_slice(&qr).unwrap();
+    let n = idx.len();
+    let run = |f: &mut Fixture, lent: Option<tc::LentParts<'_>>| -> Vec<u16> {
+        let mut o = DevBuf::alloc(n * ROW_LAT * 2).unwrap();
+        o.upload(&vec![0x7fc1u16; n * ROW_LAT]).unwrap();
+        tc::attend_split_lent(&q_lat, &q_rot, &f.cache, &table, 0, &ri, &mut o, &mut f.ws, lent, n, 64, &f.st).unwrap();
+        f.st.sync().unwrap();
+        let mut got = vec![0u16; n * ROW_LAT];
+        o.download(&mut got).unwrap();
+        got
+    };
+    let base = run(&mut f, None);
+    for rows in [2usize, 4, 6] {
+        let bytes = tc::split_parts_bytes_for(rows, 1280);
+        assert_eq!(bytes / tc::SPLIT_SLOT_BYTES / 320, rows);
+        let off = 4096;
+        let buf = DevBuf::from_slice(&vec![0x7fc1_7fc1u32; (off + bytes) / 4 + 1]).unwrap();
+        let got = run(&mut f, Some(tc::LentParts { buf: &buf, offset: off, bytes }));
+        for k in 0..n {
+            bit_eq(
+                &got[k * ROW_LAT..(k + 1) * ROW_LAT],
+                &base[k * ROW_LAT..(k + 1) * ROW_LAT],
+                &format!("{rows} rows a pass, row {k}"),
+            );
+        }
+        // a lent region no larger than the workspace's own is not used: the same bits again
+        let small = DevBuf::from_slice(&vec![0x7fc1_7fc1u32; tc::SPLIT_WS_SLOTS * tc::SPLIT_SLOT_BYTES / 4]).unwrap();
+        let got = run(&mut f, Some(tc::LentParts { buf: &small, offset: 0, bytes: small.bytes() }));
+        assert_eq!(got, base, "a lent region of the workspace's own size");
+    }
+}
+
+#[cfg(not(gb_no_cuda))]
+#[test]
 fn the_chunk_grid_width_does_not_change_a_bit() {
     // the launch spans every page of the table; a CUDA graph captured at one width replays at every position. Widths 40 / 80 / 320
     // pages are 10 / 20 / 80 chunk planes (320 pages is the workspace's 80-chunk edge for a 4-row batch).

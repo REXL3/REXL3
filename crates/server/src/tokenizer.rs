@@ -624,6 +624,12 @@ impl Tok {
         }
     }
 
+    /// The id of a control token by its spelling: a token that `skip_special_tokens` removes from the text. `None` for a token that is
+    /// text.
+    pub fn control_id(&self, t: &str) -> Option<u32> {
+        self.token_to_id(t).filter(|&id| self.decode(&[id], true).is_empty())
+    }
+
     /// The spellings of the added tokens: what a one-pass encode recognizes as a token wherever it appears.
     pub fn control_spellings(&self) -> &crate::chat_data::Spellings {
         self.spellings.get_or_init(|| match &self.inner {

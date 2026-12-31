@@ -30,7 +30,7 @@
 //! (NaN) scale byte, so a bad checkpoint fails at load, named, and never as a silent NaN in a model's activations.
 
 use crate::exl3_linear::Dtype;
-use crate::rt::{CudaError, DevBuf, Stream};
+use crate::rt::{host_mem_available_bytes, CudaError, DevBuf, Stream};
 
 /// Rows above which [`Fp8Weights::forward`] takes the prefill shape (32 rows per block).
 pub const MAX_DECODE_ROWS: usize = 16;
@@ -210,7 +210,13 @@ pub struct Fp8Weights {
     n: usize,
     k: usize,
     exl3: Option<(crate::exl3_linear::Exl3Weights, DecodeWorkspace)>,
+    /// Whether an EXL3 group's prefill may round to E4M3 ([`Fp8Weights::set_prefill_fp8`]).
+    prefill_fp8: bool,
 }
+
+/// Rows the exact arena prefill must have room for before it runs at all ([`Fp8Weights::forward_prefill_with_arena`]). A
+/// constant, so that whether a projection takes that arm never depends on the rows of a call.
+pub const EXACT_PREFILL_MIN_ROWS: usize = 256;
 
 /// The decode scratch of one or more EXL3 projections ([`crate::exl3_linear::Exl3Weights::forward_chunked`]). A clone is the
 /// same buffer. Its contents do not outlive a call, so projections whose calls are ordered on ONE stream can share one;
@@ -289,18 +295,6 @@ fn prefill_arena_fits(need: usize, reclaimed: usize, avail_bytes: Option<u64>, f
     };
     let budget = avail.saturating_add(reclaimed as u64);
     budget >= (need as u64).saturating_add(floor as u64)
-}
-
-#[cfg(target_os = "linux")]
-fn host_mem_available_bytes() -> Option<u64> {
-    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let kib = meminfo.lines().find(|l| l.starts_with("MemAvailable:"))?.split_whitespace().nth(1)?.parse::<u64>().ok()?;
-    Some(kib.saturating_mul(1024))
-}
-
-#[cfg(not(target_os = "linux"))]
-fn host_mem_available_bytes() -> Option<u64> {
-    None
 }
 
 /// Latch [`PREFILL_ARENA`] once at model init for the widest EXL3 prefill shape `max_need`.
@@ -395,7 +389,7 @@ impl Fp8Weights {
     pub fn from_exl3_in(exl: crate::exl3_linear::Exl3Weights, ws: &DecodeWorkspace) -> Result<Self, Fp8Error> {
         let (k, n) = (exl.k, exl.n);
         ws.reserve(exl.workspace_bytes(crate::exl3_linear::MAX_DECODE_ROWS).max(256))?;
-        Ok(Self { w: DevBuf::alloc(16)?, s: DevBuf::alloc(16)?, n, k, exl3: Some((exl, ws.clone())) })
+        Ok(Self { w: DevBuf::alloc(16)?, s: DevBuf::alloc(16)?, n, k, exl3: Some((exl, ws.clone())), prefill_fp8: false })
     }
 
     /// Borrow the underlying [`crate::exl3_linear::Exl3Weights`] when this weight was constructed via [`Self::from_exl3`].
@@ -416,6 +410,7 @@ impl Fp8Weights {
             n: n_len,
             k: self.k,
             exl3: None,
+            prefill_fp8: self.prefill_fp8,
         })
     }
 
@@ -437,7 +432,7 @@ impl Fp8Weights {
         if let Some(i) = s.iter().position(|&b| b == 0xFF) {
             return Err(Fp8Error::ScaleNotFinite { n_tile: i / kt, k_tile: i % kt, bits: 0xFF });
         }
-        Ok(Self { w: DevBuf::from_slice(w)?, s: DevBuf::from_slice(s)?, n, k, exl3: None })
+        Ok(Self { w: DevBuf::from_slice(w)?, s: DevBuf::from_slice(s)?, n, k, exl3: None, prefill_fp8: false })
     }
 
     /// Wrap pre-allocated device weight `[n, k]` and scale `[n/32, k/32]` buffers (e.g. from the load arena).
@@ -455,7 +450,7 @@ impl Fp8Weights {
         if s.bytes() < s_need {
             return Err(Fp8Error::BufferTooSmall { what: "scale", need: s_need, have: s.bytes() });
         }
-        Ok(Self { w, s, n, k, exl3: None })
+        Ok(Self { w, s, n, k, exl3: None, prefill_fp8: false })
     }
 
     /// The device weight and scale buffers (for parity checks / buffer inventories).
@@ -503,10 +498,11 @@ impl Fp8Weights {
 
     /// The EXL3 arm of the dense paths:
     /// - On decode/verify (`force_mma == false`), always runs `exl.forward_chunked` (row-invariant across `m = 1..=8`).
-    /// - On prefill (`force_mma == true`), takes the row-invariant E4M3 pinned prefill arm (`forward_prefill_pinned_fp8`)
-    ///   for **every** `m >= 1` whenever the process-latched [`PREFILL_ARENA`] is enabled, or `forward_chunked` for
-    ///   **every** `m >= 1` when disabled. The row count `m` never switches precision, so chunking a prompt (e.g.
-    ///   `4096` vs `512`) or splitting at a prefix-cache cut (e.g. `520 + 48` vs `568`) stays bit-identical.
+    /// - On prefill (`fp8 == true`: a prefill call on a projection set to FP8 by [`Fp8Weights::set_prefill_fp8`]), takes the
+    ///   row-invariant E4M3 pinned prefill arm (`forward_prefill_pinned_fp8`) for **every** `m >= 1` whenever the
+    ///   process-latched [`PREFILL_ARENA`] is enabled, or `forward_chunked` for **every** `m >= 1` when disabled. The row
+    ///   count `m` never switches precision, so chunking a prompt (e.g. `4096` vs `512`) or splitting at a prefix-cache cut
+    ///   (e.g. `520 + 48` vs `568`) stays bit-identical.
     #[allow(clippy::too_many_arguments)]
     fn forward_exl3(
         exl: &crate::exl3_linear::Exl3Weights,
@@ -516,10 +512,10 @@ impl Fp8Weights {
         m: usize,
         dtype: Dtype,
         y_dtype: Dtype,
-        force_mma: bool,
+        fp8: bool,
         st: &Stream,
     ) -> Result<(), Fp8Error> {
-        if force_mma && dtype == y_dtype && exl.k <= crate::exl3_linear::MAX_FP8_K && crate::exl3_linear::prefill_fp8_ok() {
+        if fp8 && dtype == y_dtype && exl.k <= crate::exl3_linear::MAX_FP8_K && crate::exl3_linear::prefill_fp8_ok() {
             let need = crate::exl3_linear::prefill_fp8_scratch_bytes(m, exl.k, exl.n);
             let mut arena = prefill_arena(need);
             if let PrefillArenaState::Enabled(buf) = &mut *arena {
@@ -547,7 +543,7 @@ impl Fp8Weights {
     /// The Q projection's prefill arm with the query's second transform folded into the epilogue
     /// ([`crate::exl3_linear::Exl3Weights::forward_prefill_pinned_fp8_qrope`]): `q [m, n]` comes out as the fp16 query
     /// after `rot_out` **and** `q_rope_rot_f16`, so the `[m, n]` intermediate the unfused pair wrote and read back is gone.
-    /// `Ok(false)` means this call did not take the arm (not EXL3, not eligible, or the process-latched arena is disabled)
+    /// `Ok(false)` means this call did not take the arm (not EXL3, exact, not eligible, or the process-latched arena is disabled)
     /// and the caller should run its unfused chain; every other outcome is final. Bit-identical to that chain for every `m >= 1`.
     pub fn forward_exl3_qrope(
         &self,
@@ -560,7 +556,7 @@ impl Fp8Weights {
     ) -> Result<bool, Fp8Error> {
         let Some((exl, _ws)) = &self.exl3 else { return Ok(false) };
         self.check_io(x, q, m, dtype)?;
-        if !crate::exl3_linear::prefill_fp8_ok() {
+        if !self.prefill_fp8 || !crate::exl3_linear::prefill_fp8_ok() {
             return Ok(false);
         }
         if exl.k > crate::exl3_linear::MAX_FP8_K || exl.n % 512 != 0 || rope.table_stride != 32 {
@@ -588,17 +584,36 @@ impl Fp8Weights {
         }
     }
 
+    /// Which arithmetic an EXL3 group's prefill runs in: `false` (a new weight's) keeps W_q and the input in fp16, `true` rounds
+    /// both to E4M3. A model that lets its user choose FP8 sets it on every projection at build, before it sizes its arenas.
+    pub fn set_prefill_fp8(&mut self, on: bool) {
+        self.prefill_fp8 = on;
+    }
+
+    /// The arena [`Fp8Weights::forward_prefill_with_arena`] needs to take calls of up to `m` rows of this projection in the
+    /// arithmetic [`Fp8Weights::set_prefill_fp8`] chose, or 0 when it never uses one. The exact arm runs in slices, so its
+    /// need does not grow with `m`.
+    pub fn prefill_arena_bytes_if_exl3(&self, m: usize) -> usize {
+        if self.prefill_fp8 {
+            return self.prefill_fp8_scratch_bytes_if_exl3(m);
+        }
+        self.exl3.as_ref().map_or(0, |(exl, _)| exl.prefill_scratch_bytes(EXACT_PREFILL_MIN_ROWS))
+    }
+
     /// The explicit-arena prefill arm: `y [m, n] = layer(x [m, k])`, fp16 out, asynchronous on `st`.
     ///
     /// * A plain FP8/BF16 projection (`self.exl3.is_none()`) delegates to [`Fp8Weights::forward_force`] — the same
     ///   tensor-core arithmetic the prefill path always ran (`force_mma`, so a row's bits do not depend on `m`).
-    /// * An EXL3 group takes the E4M3 pinned prefill arm ([`crate::exl3_linear::Exl3Weights::forward_prefill_pinned_fp8_io`])
-    ///   for **every** `m >= 1` whenever `arena` holds [`prefill_fp8_scratch_bytes_if_exl3`] at `m`, on a device
-    ///   [`crate::exl3_linear::prefill_fp8_ok`] accepts. There is no row threshold and no host-memory probe: the caller
-    ///   latched the arena at model build, so a short trailing chunk takes the same path as a wide one and a prompt is
-    ///   bit-invariant across chunk grids and prefix-cache cuts. Otherwise (no arena, or too small for `m`) it falls
-    ///   back deterministically to [`crate::exl3_linear::Exl3Weights::forward_chunked`] with this projection's own
-    ///   workspace, never growing a global arena.
+    /// * An EXL3 group takes the fp16 pinned prefill arm ([`crate::exl3_linear::Exl3Weights::forward_prefill_pinned_sliced`])
+    ///   for **every** `m >= 1` whenever `arena` holds [`EXACT_PREFILL_MIN_ROWS`] rows of it. There is no row threshold and
+    ///   no host-memory probe: the caller latched the arena at model build, so a short trailing chunk takes the same path as
+    ///   a wide one and a prompt is bit-invariant across chunk grids and prefix-cache cuts. Otherwise (no arena, or a
+    ///   smaller one) it falls back deterministically to [`crate::exl3_linear::Exl3Weights::forward_chunked`] with this
+    ///   projection's own workspace, never growing a global arena.
+    /// * With [`Fp8Weights::set_prefill_fp8`]`(true)` it takes the E4M3 pinned arm instead
+    ///   ([`crate::exl3_linear::Exl3Weights::forward_prefill_pinned_fp8_io`]), for every `m >= 1` whenever `arena` holds
+    ///   [`Fp8Weights::prefill_fp8_scratch_bytes_if_exl3`] at `m`, on a device [`crate::exl3_linear::prefill_fp8_ok`] accepts,
+    ///   and the same fallback otherwise.
     ///
     /// `x_dtype` may be `F16` or `BF16`; the output is always fp16 (the dtype `forward` writes for an EXL3 group).
     pub fn forward_prefill_with_arena(
@@ -613,6 +628,14 @@ impl Fp8Weights {
         let Some((exl, ws)) = &self.exl3 else {
             return self.forward_force(x, y, m, x_dtype, st);
         };
+        if !self.prefill_fp8 {
+            if let Some(buf) = arena.filter(|b| b.bytes() >= exl.prefill_scratch_bytes(EXACT_PREFILL_MIN_ROWS)) {
+                self.check_io(x, y, m, x_dtype)?;
+                exl.forward_prefill_pinned_sliced(x, y, m, x_dtype, Dtype::F16, buf, st)?;
+                return Ok(());
+            }
+            return ws.forward(exl, x, y, m, x_dtype, Dtype::F16, st);
+        }
         if matches!(x_dtype, Dtype::F16 | Dtype::BF16)
             && exl.k <= crate::exl3_linear::MAX_FP8_K
             && crate::exl3_linear::prefill_fp8_ok()
@@ -630,8 +653,8 @@ impl Fp8Weights {
     /// [`Fp8Weights::forward_exl3_qrope`] over an explicit arena: the Q projection's E4M3 prefill arm with the query's
     /// second transform folded into the epilogue, for **every** `m >= 1` while `arena` holds the scratch at `m` on a
     /// device [`crate::exl3_linear::prefill_fp8_ok`] accepts (no row threshold, no host-memory probe). `Ok(true)` means
-    /// the fused arm ran and `q` is final; `Ok(false)` means it did not (not EXL3, `dtype` not fp16, a shape the epilogue
-    /// does not take, or no arena large enough) and the caller runs its unfused chain. Bit-identical to that chain.
+    /// the fused arm ran and `q` is final; `Ok(false)` means it did not (not EXL3, exact prefill, `dtype` not fp16, a shape
+    /// the epilogue does not take, or no arena large enough) and the caller runs its unfused chain. Bit-identical to that chain.
     pub fn forward_exl3_qrope_with_arena(
         &self,
         x: &DevBuf,
@@ -643,7 +666,7 @@ impl Fp8Weights {
         st: &Stream,
     ) -> Result<bool, Fp8Error> {
         let Some((exl, _ws)) = &self.exl3 else { return Ok(false) };
-        if dtype != Dtype::F16 || !crate::exl3_linear::prefill_fp8_ok() {
+        if !self.prefill_fp8 || dtype != Dtype::F16 || !crate::exl3_linear::prefill_fp8_ok() {
             return Ok(false);
         }
         if exl.k > crate::exl3_linear::MAX_FP8_K || exl.n % 512 != 0 || rope.table_stride != 32 {
@@ -699,7 +722,7 @@ impl Fp8Weights {
     ) -> Result<(), Fp8Error> {
         self.check_io(x, y, m, x_dtype)?;
         if let Some((exl, ws_mu)) = &self.exl3 {
-            return Self::forward_exl3(exl, ws_mu, x, y, m, x_dtype, Dtype::F16, force_mma, st);
+            return Self::forward_exl3(exl, ws_mu, x, y, m, x_dtype, Dtype::F16, force_mma && self.prefill_fp8, st);
         }
         #[cfg(not(gb_no_cuda))]
         unsafe {

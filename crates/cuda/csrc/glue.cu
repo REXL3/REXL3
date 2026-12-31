@@ -86,6 +86,17 @@ __global__ void embed_scalar_k(const u16* table, const int* ids, u16* out, int d
     const u16* src = table + (size_t)(unsigned)id * dim;
     for (int d = threadIdx.x; d < dim; d += blockDim.x) out[(size_t)row * dim + d] = ok ? src[d] : (u16)0;
 }
+// The same from a table at an ODD byte address (a shard read in place: GLM's RED-SNOW 4.91 bpw table starts 3 mod 8, where the scalar
+// kernel's 2-byte loads are misaligned): each value's two bytes are read one by one and assembled into the very u16 the scalar kernel
+// loads, so every row is the aligned kernels' bit for bit. Only launched for a table neither of them takes.
+__global__ void embed_bytes_k(const unsigned char* table, const int* ids, u16* out, int dim, int vocab) {
+    const int row = blockIdx.x;
+    const int id = ids[row];
+    const bool ok = (unsigned)id < (unsigned)vocab;
+    const unsigned char* src = table + (size_t)(unsigned)id * dim * 2;
+    for (int d = threadIdx.x; d < dim; d += blockDim.x)
+        out[(size_t)row * dim + d] = ok ? (u16)((u32)src[2 * d] | ((u32)src[2 * d + 1] << 8)) : (u16)0;
+}
 
 // ---------------------------------------------------------------------------------------------------- rmsnorm
 
@@ -760,10 +771,14 @@ __global__ void scatter_rows_scalar_k(const u16* src, const int* idx, u16* dst, 
 GB_EXPORT int gb_embed(const void* table, const int* ids, void* out, int rows, int dim, int vocab, void* stream) {
     if (rows < 0 || dim <= 0 || vocab < 0) return ERR_INVALID;
     if (rows == 0) return 0;
+    // a 16-byte-aligned table takes the vector kernel and a 2-byte-aligned one the scalar kernel, as always; an odd address (a shard read in
+    // place, the DFlash2 draft's gather from GLM's in-place embedding) the byte one. `out` is the caller's device buffer (2-byte aligned).
     if (dim % 8 == 0 && aligned16(table) && aligned16(out))
         embed_vec_k<<<rows, 128, 0, gb_stream(stream)>>>((const u16*)table, ids, (u16*)out, dim, vocab);
-    else
+    else if (((uintptr_t)table & 1) == 0)
         embed_scalar_k<<<rows, 128, 0, gb_stream(stream)>>>((const u16*)table, ids, (u16*)out, dim, vocab);
+    else
+        embed_bytes_k<<<rows, 128, 0, gb_stream(stream)>>>((const unsigned char*)table, ids, (u16*)out, dim, vocab);
     return GB_CHECK_LAUNCH();
 }
 

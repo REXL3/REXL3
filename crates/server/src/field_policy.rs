@@ -318,12 +318,13 @@ pub fn validate_tools(tools: Option<&Value>) -> Result<(), ApiError> {
         // BFCL supplies optional return-schema documentation. It is passed
         // verbatim to the family template, not enforced as an output schema.
         // Existing request node/depth/render and serialized-tool byte bounds
-        // cover it; unknown function fields and strict execution stay refused.
+        // cover it; unknown function fields stay refused.
         if f.get("response").is_some_and(|v| !v.is_null() && !v.is_object()) {
             return Err(bad("tools", "function.response must be an object"));
         }
-        if f.get("strict").is_some_and(|v| !v.is_null() && v != &Value::Bool(false)) {
-            return Err(bad("tools", "strict tool schemas are not supported"));
+        // true: the calls are held to `parameters` (`strict_tools`, which also names what of a schema it cannot hold)
+        if f.get("strict").is_some_and(|v| !v.is_null() && !v.is_boolean()) {
+            return Err(bad("tools", "function.strict must be a boolean"));
         }
         if t.as_object().is_none_or(|o| o.keys().any(|k| !["type", "function"].contains(&k.as_str())))
             || f.keys().any(|k| !["name", "description", "parameters", "response", "strict"].contains(&k.as_str()))
@@ -366,14 +367,17 @@ mod tests {
     }
 
     #[test]
-    fn malformed_return_docs_unknown_fields_and_strict_execution_stay_refused() {
+    fn malformed_return_docs_unknown_fields_and_a_strict_mark_that_is_no_boolean_stay_refused() {
         for response in [json!("not a schema"), json!(42), json!(true), json!([])] {
             let tools = json!([{"type":"function","function":{"name":"f","response":response}}]);
             assert!(validate_tools(Some(&tools)).is_err());
         }
-        for extra in [json!({"name":"f","execute":true}), json!({"name":"f","response":{},"strict":true})] {
+        for extra in [json!({"name":"f","execute":true}), json!({"name":"f","response":{},"strict":"yes"})] {
             let tools = json!([{"type":"function","function":extra}]);
             assert!(validate_tools(Some(&tools)).is_err());
+        }
+        for strict in [json!(true), json!(false), Value::Null] {
+            validate_tools(Some(&json!([{"type":"function","function":{"name":"f","strict":strict}}]))).unwrap();
         }
     }
 }

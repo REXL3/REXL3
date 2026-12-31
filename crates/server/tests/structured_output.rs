@@ -15,13 +15,15 @@ const VOCAB: usize = 4096;
 
 /// A server whose engine drafts (a chain drafter that is right most of the time) and keeps a prefix cache.
 fn server() -> common::Server {
-    server_with(false)
+    server_with(true)
 }
 
-/// [`server`], with the mock reading full logits rows back when `full_rows` (the sampling penalties need it).
+/// [`server`], whose mock reads full logits rows back only when `full_rows`.
 fn server_with(full_rows: bool) -> common::Server {
     let make = Arc::new(move || {
-        let mock = MockOptions { vocab: VOCAB, prefix_cache: 8, full_rows, ..Default::default() };
+        // a step takes time, as a model's does: an engine that takes none is 64 messages ahead of the reply's reader before a busy machine
+        // runs that reader, and the server then ends the reply (`flow::CAPACITY`)
+        let mock = MockOptions { vocab: VOCAB, prefix_cache: 8, no_full_rows: !full_rows, step_ms: 3, ..Default::default() };
         let mm = ModelMemory { weights_bytes: 0, kv_bytes_per_token: 1024, state_bytes_per_slot: 1 << 20, activation_reserve: 0 };
         let admission = Admission::new((1u64 << 20) * 1024 + 8 * (1 << 20), 0, mm, 8).unwrap();
         let engine = Engine::new(
@@ -91,14 +93,17 @@ fn a_json_schema_reply_is_valid_and_drafted_equals_serial_and_cached_equals_cold
         cold["prefix_cache"] = json!(false);
         assert_eq!(content(&ask(s.port, cold)), content(&drafted), "temperature {temperature}: cached != cold");
     }
-    let m = |kind: &str| {
-        let (_, text) = http(s.port, "GET", "/metrics", None);
-        let line = format!("rexl3_structured_tokens_total{{kind=\"{kind}\"}} ");
-        text.lines().find_map(|l| l.strip_prefix(&line)).unwrap_or("0").parse::<u64>().unwrap()
-    };
-    assert!(m("forced") > 0 && m("filtered") + m("fallback") > 0, "the grammar never acted");
     let (_, text) = http(s.port, "GET", "/metrics", None);
-    assert!(text.contains("rexl3_structured_requests_total 9"), "{text}");
+    let m = |name: &str| {
+        let value = text.lines().find_map(|l| l.strip_prefix(name)).unwrap_or_else(|| panic!("no {name} in {text}"));
+        value.trim().parse::<u64>().unwrap()
+    };
+    let (forced, filtered) =
+        (m("rexl3_structured_tokens_total{kind=\"forced\"}"), m("rexl3_structured_tokens_total{kind=\"filtered\"}"));
+    let full = m("rexl3_structured_full_rows_total ");
+    assert!(forced > 0 && filtered >= full && full > 0, "{forced} forced, {filtered} filtered, {full} read in full");
+    assert_eq!(m("rexl3_structured_tokens_total{kind=\"fallback\"}"), 0);
+    assert_eq!(m("rexl3_structured_requests_total "), 9);
 }
 
 #[test]
@@ -108,6 +113,30 @@ fn the_served_response_formats_are_advertised() {
     assert_eq!(status, 200);
     let v: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(v["data"][0]["response_format"], json!(["text", "json_object", "json_schema"]));
+}
+
+/// Which allowed token a reply takes is the model's choice among all of them, so a runtime that cannot read a whole row refuses a held reply
+/// before it is queued, says so in `/v1/models`, and serves everything else.
+#[test]
+fn a_runtime_without_full_rows_refuses_a_held_reply_by_name() {
+    let s = server_with(false);
+    let (_, text) = http(s.port, "GET", "/v1/models", None);
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!((&v["data"][0]["response_format"], &v["data"][0]["tool_choice"]), (&json!(["text"]), &json!(["auto", "none"])));
+    let tools = json!([{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}]);
+    for held in [
+        json!({"response_format": schema()}),
+        json!({"response_format": {"type": "json_object"}}),
+        json!({"tools": tools, "tool_choice": "required"}),
+    ] {
+        let (status, text) = http(s.port, "POST", "/v1/chat/completions", Some(&chat_body(held.clone())));
+        assert_eq!(status, 400, "{held}: {text}");
+        assert!(text.contains("response_format, a forced tool_choice") && text.contains("full logits row"), "{held}: {text}");
+    }
+    for free in [json!({"response_format": {"type": "text"}}), json!({"tools": tools})] {
+        let (status, text) = http(s.port, "POST", "/v1/chat/completions", Some(&chat_body(free.clone())));
+        assert_eq!(status, 200, "{free}: {text}");
+    }
 }
 
 #[test]
@@ -244,7 +273,7 @@ fn the_grammar_starts_at_the_reasoning_close_and_the_reply_stays_exact() {
 /// reply drafted or not and cached or not.
 #[test]
 fn penalties_with_a_json_object_keep_the_reply_valid_and_exact() {
-    let s = server_with(true);
+    let s = server();
     let ask_obj = |extra: Value| -> Value {
         let mut body = chat_body(json!({"max_tokens": 96, "temperature": 1.0, "seed": 5, "return_token_ids": true,
             "response_format": {"type": "json_object"}}));

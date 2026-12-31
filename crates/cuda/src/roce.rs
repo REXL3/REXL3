@@ -25,16 +25,7 @@ use core::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// `CudaError` code base of this module's errors (an `NCCL_ERROR_BASE`-style band of its own).
-pub const ROCE_ERROR_BASE: i32 = 21_000;
-/// The transport is not built (no `<infiniband/verbs.h>` on the build host), `libibverbs.so.1` is missing, or no RDMA device opened.
-pub const ERR_UNAVAILABLE: i32 = ROCE_ERROR_BASE + 1;
-/// An argument this binding refuses before launching anything (a size above the site's cap, a site that does not exist, ...).
-pub const ERR_BAD_ARGUMENT: i32 = ROCE_ERROR_BASE + 2;
-/// The transport was aborted ([`RoceComm::abort`]) or recorded an error ([`RoceComm::async_error`]): every later exchange fails.
-pub const ERR_ABORTED: i32 = ROCE_ERROR_BASE + 3;
-/// Setup failed (registration, queue pairs, the peer's blob).
-pub const ERR_SETUP: i32 = ROCE_ERROR_BASE + 4;
+pub use crate::rt::roce_code::{error_name, ERR_ABORTED, ERR_BAD_ARGUMENT, ERR_SETUP, ERR_UNAVAILABLE, ROCE_ERROR_BASE};
 
 /// Header words (byte offsets into the region), as `roce_abi.h`.
 const H_ABORT: usize = 64;

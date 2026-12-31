@@ -8,6 +8,31 @@ use std::time::Duration;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CudaError(pub i32);
 
+/// The codes the direct link between two nodes makes, a band of its own; the module of that link re-exports them. They stand beside
+/// [`CudaError`] because every error is named here, also for a model that never opens the link.
+pub mod roce_code {
+    pub const ROCE_ERROR_BASE: i32 = 21_000;
+    /// The transport is not built (no `<infiniband/verbs.h>` on the build host), `libibverbs.so.1` is missing, or no RDMA device opened.
+    pub const ERR_UNAVAILABLE: i32 = ROCE_ERROR_BASE + 1;
+    /// An argument the binding refuses before launching anything (a size above the site's cap, a site that does not exist, ...).
+    pub const ERR_BAD_ARGUMENT: i32 = ROCE_ERROR_BASE + 2;
+    /// The transport was aborted (`RoceComm::abort`) or recorded an error (`RoceComm::async_error`): every later exchange fails.
+    pub const ERR_ABORTED: i32 = ROCE_ERROR_BASE + 3;
+    /// Setup failed (registration, queue pairs, the peer's blob).
+    pub const ERR_SETUP: i32 = ROCE_ERROR_BASE + 4;
+
+    /// The name of a code of this band, `None` for any other.
+    pub fn error_name(code: i32) -> Option<&'static str> {
+        Some(match code {
+            ERR_UNAVAILABLE => "RoCE transport not available",
+            ERR_BAD_ARGUMENT => "bad argument to a RoCE exchange",
+            ERR_ABORTED => "RoCE transport aborted",
+            ERR_SETUP => "RoCE transport setup failed",
+            _ => return None,
+        })
+    }
+}
+
 impl CudaError {
     pub fn check(rc: i32) -> Result<(), CudaError> {
         if rc == 0 {
@@ -45,7 +70,8 @@ impl CudaError {
 
     /// The `cudaError_t` name of the codes this engine can meet in practice, for logs. The codes the NCCL binding makes
     /// (`crate::nccl::NCCL_ERROR_BASE` and up: a collective's result, an aborted communicator, a peer that failed) are named by
-    /// [`crate::nccl::error_name`], so a collective's failure never reads "unrecognised".
+    /// [`crate::nccl::error_name`] and the direct link's by [`roce_code::error_name`], so a collective's failure never reads
+    /// "unrecognised".
     pub fn name(&self) -> &'static str {
         match self.0 {
             1 => "cudaErrorInvalidValue",
@@ -82,7 +108,7 @@ impl CudaError {
             910 => "cudaErrorGraphExecUpdateFailure",
             999 => "cudaErrorUnknown",
             -1 => "no CUDA in this build",
-            c => crate::nccl::error_name(c).unwrap_or("unrecognised CUDA error"),
+            c => crate::nccl::error_name(c).or_else(|| roce_code::error_name(c)).unwrap_or("unrecognised CUDA error"),
         }
     }
 }
@@ -242,18 +268,20 @@ pub fn compute_capability() -> Option<(i32, i32)> {
 }
 
 /// How often [`until_memory`] asks again before it gives up: the waits are 10, 20, 40 ... ms, 2.55 s in all (a refused call takes about 0.15 s more).
-pub const CONTEXT_RETRIES: u32 = 8;
+pub const MEMORY_RETRIES: u32 = 8;
 
-/// `ask`, and again after a short wait (`nap`, doubling from 10 ms) while the answer is `cudaErrorMemoryAllocation`, at most [`CONTEXT_RETRIES`]
-/// times. Any other error is returned at once. Also returns how often it asked again.
+/// `ask`, and again after a short wait (`nap`, doubling from 10 ms) while the answer is `cudaErrorMemoryAllocation` and `spare` says the memory is
+/// there, at most [`MEMORY_RETRIES`] times. A real shortage (no `spare` memory) and any other error are returned at once. Also returns how often it
+/// asked again.
 pub fn until_memory(
     mut ask: impl FnMut() -> Result<(), CudaError>,
+    mut spare: impl FnMut() -> bool,
     mut nap: impl FnMut(Duration),
 ) -> (Result<(), CudaError>, u32) {
     let mut again = 0;
     loop {
         match ask() {
-            Err(e) if e.is_out_of_memory() && again < CONTEXT_RETRIES => {
+            Err(e) if e.is_out_of_memory() && again < MEMORY_RETRIES && spare() => {
                 nap(Duration::from_millis(10 << again));
                 again += 1;
             }
@@ -266,12 +294,13 @@ pub fn until_memory(
 ///
 /// On a device that shares the host's memory the driver can refuse the context with `cudaErrorMemoryAllocation` when a process that held most of
 /// the memory has just ended and page cache fills most of what it left, although the same call succeeds a moment later (docs/EVAL_RESULTS.md,
-/// "The first call of a process"). So this call, and only this one, asks again: an allocation that is refused later is a real shortage and fails at once.
+/// "The first call of a process"). So this call asks again whatever the host reports; later ones do so by [`take_memory`].
 pub fn init_context() -> Result<(), CudaError> {
     #[cfg(not(gb_no_cuda))]
     {
         // cudaFree(NULL) does no work beyond initialising the runtime and the primary context
-        let (r, again) = until_memory(|| CudaError::check(unsafe { ffi::cudaFree(core::ptr::null_mut()) }), std::thread::sleep);
+        let (r, again) =
+            until_memory(|| CudaError::check(unsafe { ffi::cudaFree(core::ptr::null_mut()) }), || true, std::thread::sleep);
         if again > 0 {
             eprintln!("rexl3 level=warn event=cuda_context_retried retries={again} ok={}", r.is_ok());
         }
@@ -279,6 +308,36 @@ pub fn init_context() -> Result<(), CudaError> {
     }
     #[cfg(gb_no_cuda)]
     Err(CudaError(-1))
+}
+
+/// What the kernel says a new allocation can have (`MemAvailable`: free memory and the page cache it can take back), `None` where it does not say.
+#[cfg(target_os = "linux")]
+pub(crate) fn host_mem_available_bytes() -> Option<u64> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kib = meminfo.lines().find(|l| l.starts_with("MemAvailable:"))?.split_whitespace().nth(1)?.parse::<u64>().ok()?;
+    Some(kib.saturating_mul(1024))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn host_mem_available_bytes() -> Option<u64> {
+    None
+}
+
+/// Runs `ask`, the driver call `call` that takes `bytes` of memory (0 when only the driver knows), and asks again when the driver refuses memory the
+/// host has.
+///
+/// On a device that shares the host's memory (GB10) a refusal need not be a shortage: page cache may hold what is asked for, and the driver may not
+/// get it back in time (docs/EVAL_RESULTS.md, "A refusal after the first call"). `MemAvailable` counts the page cache the kernel can take back, so it
+/// tells the two apart: a request it does not cover fails at once, and so does every refusal of a device with memory of its own. A call that is given
+/// its memory costs nothing extra.
+#[cfg(not(gb_no_cuda))]
+fn take_memory(call: &str, bytes: usize, ask: impl FnMut() -> Result<(), CudaError>) -> Result<(), CudaError> {
+    let spare = || integrated_memory() && host_mem_available_bytes().is_some_and(|free| free >= bytes as u64);
+    let (r, again) = until_memory(ask, spare, std::thread::sleep);
+    if again > 0 {
+        eprintln!("rexl3 level=warn event=cuda_memory_retried call={call} bytes={bytes} retries={again} ok={}", r.is_ok());
+    }
+    r
 }
 
 /// `cudaProfilerStart`: opens the capture range of `nsys profile --capture-range=cudaProfilerApi` (a no-op without nvcc, so tests that mark a range still build in CI).
@@ -388,7 +447,7 @@ impl Block {
         unsafe {
             let mut p = core::ptr::null_mut();
             let _t = loadstats::timer(Stage::Malloc, bytes as u64);
-            CudaError::check(ffi::cudaMalloc(&mut p, bytes.max(1)))?;
+            take_memory("cudaMalloc", bytes, || CudaError::check(ffi::cudaMalloc(&mut p, bytes.max(1))))?;
             Ok(Self {
                 ptr: p,
                 bytes,
@@ -413,7 +472,7 @@ impl Block {
             let (mut h, mut d) = (core::ptr::null_mut(), core::ptr::null_mut());
             let _t = loadstats::timer(Stage::Pin, bytes as u64);
             // cudaHostAllocMapped = 2
-            CudaError::check(ffi::cudaHostAlloc(&mut h, bytes.max(1), 2))?;
+            take_memory("cudaHostAlloc", bytes, || CudaError::check(ffi::cudaHostAlloc(&mut h, bytes.max(1), 2)))?;
             if let Err(e) = CudaError::check(ffi::cudaHostGetDevicePointer(&mut d, h, 0)) {
                 ffi::cudaFreeHost(h);
                 return Err(e);
@@ -637,7 +696,7 @@ impl DevBuf {
             let mut p = core::ptr::null_mut();
             // cudaMalloc(0) returns a null pointer; keep one byte so every buffer has a real address
             let _t = loadstats::timer(Stage::Malloc, bytes as u64);
-            CudaError::check(ffi::cudaMalloc(&mut p, bytes.max(1)))?;
+            take_memory("cudaMalloc", bytes, || CudaError::check(ffi::cudaMalloc(&mut p, bytes.max(1))))?;
             Ok(Self { ptr: p, bytes, owner: None })
         }
         #[cfg(gb_no_cuda)]
@@ -1034,7 +1093,7 @@ impl Stream {
         #[cfg(not(gb_no_cuda))]
         unsafe {
             let mut s = core::ptr::null_mut();
-            CudaError::check(ffi::cudaStreamCreate(&mut s))?;
+            take_memory("cudaStreamCreate", 0, || CudaError::check(ffi::cudaStreamCreate(&mut s)))?;
             Ok(Self(s))
         }
         #[cfg(gb_no_cuda)]
@@ -1046,7 +1105,7 @@ impl Stream {
         #[cfg(not(gb_no_cuda))]
         unsafe {
             let mut s = core::ptr::null_mut();
-            CudaError::check(ffi::cudaStreamCreateWithFlags(&mut s, 1))?;
+            take_memory("cudaStreamCreateWithFlags", 0, || CudaError::check(ffi::cudaStreamCreateWithFlags(&mut s, 1)))?;
             Ok(Self(s))
         }
         #[cfg(gb_no_cuda)]

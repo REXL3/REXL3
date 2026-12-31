@@ -4,7 +4,7 @@
 use crate::api::{self, ApiError, GenDefaults, Params};
 use crate::chat_format::ChatFormat;
 use crate::flow::{channel_with_failure, FailureHook, Message, Receiver};
-use crate::observability::{Arrival, SseOutcome};
+use crate::observability::{Arrival, RequestLine, SseOutcome};
 use crate::reasoning::{ReasoningCount, ReasoningSplitter};
 use crate::runtime::{CancelGuard, DoneInfo, EngineHandle, FailKind, GenRequest, Refusal, SeqError, SeqMsg};
 use crate::template::TemplateError;
@@ -426,7 +426,8 @@ fn prefix_cache_reach_tokens() -> Option<u64> {
 async fn models(State(s): State<Arc<AppState>>) -> Json<Value> {
     // `max_model_len` is what a client decides whether a prompt fits on: the smaller of the configured window and what the memory plan can hold
     // for one request. The window as configured stays visible beside it, and so does the pool the limit came from.
-    Json(json!({"object": "list", "data": [{
+    let held = s.handle.metrics.constraints_applied();
+    let mut list = json!({"object": "list", "data": [{
         "id": s.model_name, "object": "model", "created": api::now(), "owned_by": "rexl3",
         "max_model_len": s.handle.metrics.effective_limit(s.max_model_len),
         "configured_max_model_len": s.max_model_len,
@@ -446,7 +447,20 @@ async fn models(State(s): State<Arc<AppState>>) -> Json<Value> {
         "sampling": sampling_fields(s.handle.metrics.penalties_applied()),
         // what a request that sends no sampling field gets, per reply kind, and the model card the profile's defaults come from
         "sampling_defaults": s.defaults.effective(),
-    }]}))
+        // the tool_choice forms this model serves (`tool_choice`): forcing needs a grammar for its tool-call syntax, and a held reply
+        "tool_choice": if held && forced_layout(&s).is_some() {
+            json!(["auto", "none", "required", "function"])
+        } else {
+            json!(["auto", "none"])
+        },
+        // whether a function may be marked `"strict": true` (`strict_tools`): the same two conditions
+        "strict_tools": held && forced_layout(&s).is_some(),
+    }]});
+    if !held {
+        // a backend that reads no full logits rows back holds a reply to nothing
+        list["data"][0]["response_format"] = json!(["text"]);
+    }
+    Json(list)
 }
 
 /// The sampling request fields a server applies (`/v1/models` `sampling`): the keyed sampler's always, the penalties and
@@ -934,6 +948,8 @@ struct ReplyText {
     /// A family that marks its reply structure with special tokens reads reasoning and content from the ids
     /// (`ChatFormat::reply_reader`); it then takes the place of the decoder, the reasoning splitter and the reasoning count.
     reader: Option<Box<dyn crate::chat_format::ReplyReader>>,
+    /// A forced `tool_choice`: the reply is its calls, so what is still held at its end (a call that `max_tokens` cut) is not its text.
+    calls_only: bool,
     /// Structural control markers whose tokens may be marked `special: true` in a family's
     /// tokenizer (e.g. Qwen4's `</think>`, `<tool_call>`, `</tool_call>`). When
     /// `skip_special_tokens` strips such a token to `""`, feeding its marker text into the
@@ -1009,6 +1025,9 @@ impl ReplyText {
             let (v, c) = t.finish();
             visible.push_str(&v);
             calls.extend(c);
+        }
+        if self.calls_only {
+            visible.clear();
         }
         self.calls += calls.len();
         round.calls = calls;
@@ -1151,6 +1170,7 @@ async fn start(
     constraint: crate::runtime::SharedConstraint,
     reader: Option<Box<dyn crate::chat_format::ReplyReader>>,
     penalties: Option<gb_engine::Penalties>,
+    calls_only: bool,
 ) -> Result<Started, ApiError> {
     let plen = prompt.len();
     if plen == 0 {
@@ -1173,6 +1193,7 @@ async fn start(
         sampling.seed = gb_sampling::seed_for(&prompt, 0); // same conversation, same reply
     }
     let (tx, mut rx) = channel_with_failure::<SeqMsg>(Some(failure_hook.clone()));
+    let n_images = images.len();
     let req = GenRequest {
         prompt,
         sampling,
@@ -1190,6 +1211,8 @@ async fn start(
     s.handle.metrics.observability.preprocessing.record(submit_at.duration_since(arrival.0));
     let ticket = s.handle.submit_until(req, tx, deadline).await.map_err(|r| refusal_error(r, s.max_model_len))?;
     let guard = CancelGuard::new(s.handle.clone(), ticket);
+    let line =
+        RequestLine::new(s.handle.metrics.observability.log_requests.load(Ordering::Relaxed), arrival.clone(), plen, n_images);
     let (otx, orx) = channel_with_failure::<Out>(Some(failure_hook.clone()));
     let tok = s.tok.clone();
     let format = s.format.clone();
@@ -1200,6 +1223,8 @@ async fn start(
     let want_ids = p.return_token_ids;
     let stall = s.handle.write_stall;
     tokio::spawn(async move {
+        // the whole record moves in here: used only by its fields, the block would copy those and `start` would drop (and write) it at once
+        let mut line = line;
         let tool_split = tools.map(|t| {
             let split = format.tool_splitter(t);
             if one_tool_call {
@@ -1225,6 +1250,7 @@ async fn start(
             stop: StopMatcher::new(stops),
             tools: tool_split,
             reader,
+            calls_only,
             reasoning_close_marker,
             tool_open_marker,
             tool_close_marker,
@@ -1242,6 +1268,7 @@ async fn start(
                 m = rx.recv() => m,
                 _ = tokio::time::sleep_until(deadline.into()) => {
                     handle.cancel(ticket);
+                    line.end = FailKind::RequestTimeout.word();
                     otx.fail(SeqError { kind: FailKind::RequestTimeout, message: "the request deadline expired".into() });
                     return;
                 },
@@ -1260,10 +1287,14 @@ async fn start(
                     } else {
                         o.ttft.record(now.duration_since(arrival.0));
                         o.submit_ttft.record(now.duration_since(submit_at));
+                        line.first = Some(now.duration_since(arrival.0));
                     }
                     last_batch = Some(now);
-                    let Some(round) = reply.read(&tok, &ids) else {
+                    let round = reply.read(&tok, &ids);
+                    (line.reply, line.reasoning) = (reply.tokens, reply.reasoning_tokens());
+                    let Some(round) = round else {
                         handle.cancel(ticket);
+                        line.end = FailKind::Backpressure.word();
                         otx.fail(SeqError {
                             kind: FailKind::Backpressure,
                             message: "the response text budget was exceeded".into(),
@@ -1315,6 +1346,8 @@ async fn start(
             }
         }
         let (n_tokens, n_calls) = (reply.tokens, reply.calls);
+        // a reply that has neither a finish reason nor an error was cancelled, and with no stop string only its client leaving does that
+        let left = !stopped_by_string && info.as_ref().is_some_and(|d| d.finish.is_none() && d.error.is_none());
         let (finish, error, d) = match info {
             Some(d) if stopped_by_string => {
                 (api::finish_with_calls("stop", n_calls), None, DoneInfo { finish: None, error: None, ..d })
@@ -1338,9 +1371,15 @@ async fn start(
             ),
         };
         let usage = api::usage_json(plen, n_tokens, d.drafted, d.accepted, d.rounds, d.cached_tokens, reply.reasoning_tokens());
+        (line.reply, line.reasoning) = (n_tokens, reply.reasoning_tokens());
+        (line.cached, line.drafted, line.accepted) = (d.cached_tokens, d.drafted, d.accepted);
+        let end = error.as_ref().map_or(finish, |e| e.kind.word());
         if otx.send_wait(Out::Done { finish, usage, error }, deadline, stall).await.is_err() {
             handle.cancel(ticket);
         } else {
+            if !left {
+                line.end = end;
+            }
             handle.metrics.observability.e2e.record(arrival.0.elapsed());
         }
     });
@@ -1389,6 +1428,22 @@ fn sse_response(
         },
     );
     Sse::new(stream).keep_alive(KeepAlive::new().interval(keepalive).text("keep-alive")).into_response()
+}
+
+/// Put the line that names the schema of the reply (`format_line`) at the end of the request's conversation, before anything reads its
+/// messages, and return the line's tokens. There is none without a schema, and none for a model whose own chat format writes the schema into
+/// the prompt. The request is changed in place: its messages may hold images of many megabytes.
+fn tell_schema(s: &AppState, request: &mut ApiJson) -> Vec<u32> {
+    crate::tokenizer::off_workers(|| {
+        let mut own = serde_json::Map::new();
+        s.format.request_kwargs(&request.0, &mut own);
+        let line = crate::format_line::of(&request.0).filter(|_| !own.contains_key("response_format"));
+        let Some(line) = line else { return Vec::new() };
+        if let Some(messages) = Arc::make_mut(&mut request.0).get_mut("messages") {
+            crate::format_line::add(messages, &line);
+        }
+        s.tok.encode(&line).unwrap_or_default()
+    })
 }
 
 fn chat_prompt(s: &AppState, body: &Value) -> Result<(Vec<u32>, bool), ApiError> {
@@ -1537,7 +1592,8 @@ async fn chat_prompt_mm(
                     out.push((hit.encoded(), hit.image_key));
                     continue;
                 }
-                let pre = crate::vision::prepare_bytes(r, &bytes, &limits, &*pp, Some(&work))?;
+                let mut pre = crate::vision::prepare_bytes(r, &bytes, &limits, &*pp, Some(&work))?;
+                let key = crate::vision_cache::name_image(&*pp, &ck.content, &mut pre);
                 let t1 = std::time::Instant::now();
                 work.check()?;
                 let enc = crate::vision_cache::encode_relieving(&cache, &svc, &pre, &|| {
@@ -1556,7 +1612,6 @@ async fn chat_prompt_mm(
                 t1.duration_since(t0).as_secs_f64() * 1e3,
                 t1.elapsed().as_secs_f64() * 1e3
             );
-                let key = crate::vision_cache::image_key(&*pp, &ck.content, &pre);
                 cache.insert(ck, enc.tokens, enc.merged, enc.features.clone(), key);
                 out.push((enc, key));
             }
@@ -1812,8 +1867,9 @@ async fn tokenize(
 async fn render(
     State(s): State<Arc<AppState>>,
     Extension(RequestDeadline(deadline, _)): Extension<RequestDeadline>,
-    request: ApiJson,
+    mut request: ApiJson,
 ) -> Response {
+    tell_schema(&s, &mut request);
     let work = crate::preparation::RequestWork::new(deadline.saturating_duration_since(Instant::now()));
     let _cancel = crate::preparation::CancelOnDrop(work.clone());
     match prepare_text(&s, &request.0, request.1.clone(), &work).await {
@@ -1838,53 +1894,114 @@ fn with_note(mut response: Response, note: Option<String>) -> Response {
     response
 }
 
-/// The token rule of a chat request's `response_format` (`structured`): empty for text. Compiled here, before the request is queued, so
-/// a schema the grammar engine cannot take is a 400 that names it.
+/// The call syntax that forced and strict tool calls are held to on this server; `None`: there is no grammar for the model's syntax.
+fn forced_layout(s: &AppState) -> Option<crate::tool_choice::Layout> {
+    crate::tool_choice::Layout::of(&s.format.tool_syntax(), &|marker| s.tok.control_id(marker))
+}
+
+/// The token rule of a chat request: its `tool_choice` grammar when it forces tool calls (`tool_choice`), the rule of its calls when it
+/// offers strict tools (`strict_tools`), else its `response_format` grammar (`structured`), else none. Compiled here, before the request is
+/// queued, so a grammar the engine cannot take is a 400 that names the field. With it, the calls of a reply that is read by them.
 fn structured_rule(
     s: &AppState,
     body: &Value,
     in_reasoning: bool,
     with_tools: bool,
-) -> Result<crate::runtime::SharedConstraint, ApiError> {
+    one_call: bool,
+    skip_special: bool,
+    prompt_tail: usize,
+) -> Result<(crate::runtime::SharedConstraint, Option<Arc<crate::strict_tools::Calls>>), ApiError> {
     use crate::field_policy::bad;
     use crate::structured::{GrammarRule, ResponseFormat};
+    use crate::tool_choice::ToolChoice;
     let format = ResponseFormat::parse(body)?;
-    if matches!(format, ResponseFormat::Text) {
+    let choice = ToolChoice::parse(body)?;
+    let strict = with_tools && crate::strict_tools::asked(body);
+    let text = matches!(format, ResponseFormat::Text);
+    let param = match choice.forces() {
+        true => "tool_choice",
+        false if strict && text => "tools",
+        false => "response_format",
+    };
+    if choice.forces() && !text {
+        return Err(bad(
+            "response_format",
+            "response_format json_object or json_schema together with a forced tool_choice is not supported",
+        ));
+    }
+    if !choice.forces() && text && !strict {
         return Ok(Default::default());
     }
-    if with_tools {
+    if with_tools && !text {
         return Err(bad(
             "response_format",
             "response_format json_object or json_schema together with tools is not supported; send tool_choice \"none\" or no tools",
         ));
     }
+    let failed = |e: String| ApiError::status(500, "server_error", format!("structured output: {e}"));
+    let counters = s.handle.metrics.observability.structured.clone();
     let close = s.reasoning_caps.close_id;
+    // the calls the reply may or, forced, must make, in the model's own syntax
+    let calls = match choice.forces() || strict {
+        false => None,
+        true => {
+            let why = match choice.forces() {
+                true => "tool_choice required or a named function is not supported for this model's tool-call syntax",
+                false => "a strict function is not supported for this model's tool-call syntax; leave out strict or send false",
+            };
+            let layout = forced_layout(s).ok_or_else(|| bad(param, why))?;
+            Some(crate::strict_tools::Calls { layout, tools: crate::tool_choice::allowed_tools(body, &choice, layout)? })
+        }
+    };
+    // text with calls in it: the rule waits for them
+    if let Some(calls) = calls.as_ref().filter(|_| !choice.forces()) {
+        let env = s.tok.grammar_env().map_err(failed)?;
+        let lark = crate::strict_tools::grammar(calls.layout, &calls.tools, one_call);
+        let matcher = env.matcher_for_calls(lark, crate::tool_choice::head_bytes(&calls.tools), None, param, &counters)?;
+        let start = crate::strict_tools::Start {
+            in_reasoning,
+            close: (s.reasoning_caps.close().to_string(), close),
+            skip_special,
+            stops: s.reply_stop.clone(),
+        };
+        let rule = crate::strict_tools::CallRule::new(matcher, &env, &calls, start, counters);
+        return Ok((crate::runtime::SharedConstraint::new(Box::new(rule)), calls.read_by()));
+    }
     if in_reasoning && close.is_none() {
         return Err(bad(
-            "response_format",
+            param,
             "this model's reply starts in a reasoning block with no one-token close, so the structured part cannot be told apart; \
              turn thinking off for this request",
         ));
     }
-    let env = s.tok.grammar_env().map_err(|e| ApiError::status(500, "server_error", format!("structured output: {e}")))?;
-    let counters = s.handle.metrics.observability.structured.clone();
-    let Some(matcher) = env.matcher_for(&format, close, "response_format", &counters)? else { return Ok(Default::default()) };
-    Ok(crate::runtime::SharedConstraint::new(Box::new(GrammarRule::new(
-        matcher,
-        &env,
-        in_reasoning,
-        close,
-        s.reply_stop.clone(),
-        counters,
-    ))))
+    let env = s.tok.grammar_env().map_err(failed)?;
+    let matcher = match &calls {
+        Some(c) => {
+            let lark = crate::tool_choice::grammar(c.layout, &c.tools, one_call);
+            env.matcher_for_calls(lark, crate::tool_choice::head_bytes(&c.tools), close, param, &counters)?
+        }
+        None => match env.matcher_for(&format, close, param, &counters)? {
+            Some(m) => m,
+            None => return Ok(Default::default()),
+        },
+    };
+    let mut rule =
+        GrammarRule::new(matcher, &env, in_reasoning, close, s.reply_stop.clone(), counters).with_prompt_tail(prompt_tail);
+    // A model that writes its own reasoning block may still open it before the constrained part. Only where the reply is read from its ids:
+    // a client that asked for the raw text (`skip_special_tokens: false`) gets no reasoning field, and its content is held to that part alone.
+    if let Some(own) = skip_special.then(|| s.format.own_blocks(&s.tok)).flatten() {
+        rule = rule.with_own_blocks(own);
+    }
+    Ok((crate::runtime::SharedConstraint::new(Box::new(rule)), calls.and_then(|c| c.read_by())))
 }
 
 async fn chat(
     State(s): State<Arc<AppState>>,
     Extension(RequestDeadline(deadline, failure_hook)): Extension<RequestDeadline>,
     Extension(arrival): Extension<Arrival>,
-    request: ApiJson,
+    mut request: ApiJson,
 ) -> Response {
+    let schema_line = tell_schema(&s, &mut request);
     // Keep Value and its lease together on every early refusal: tuple fields drop in declaration order (Value before lease).
     let body = &request.0;
     let lease = request.1.clone();
@@ -1947,20 +2064,34 @@ async fn chat(
         Ok(x) => x,
         Err(e) => return err(e),
     };
-    let tool_schemas = crate::tools::ToolSchemas::from_request(body);
+    let mut tool_schemas = crate::tools::ToolSchemas::from_request(body);
+    // both already checked: `tool_choice` with the template kwargs, `parallel_tool_calls` with the other fields
+    // (`field_policy::validate_fields_with`; absent or null means true)
+    let choice = crate::tool_choice::ToolChoice::parse(body).unwrap_or(crate::tool_choice::ToolChoice::Auto);
+    let one_tool_call = choice.calls_once() || !crate::field_policy::boolean(body, "parallel_tool_calls", true).unwrap_or(true);
+    let forced_calls = choice.forces();
+    let strict = tool_schemas.is_some() && crate::strict_tools::asked(body);
     // a grammar is compiled (and, on the first one, the tokenizer's grammar view built) on a blocking thread: it is CPU work of up to a second
-    let constraint = if body.get("response_format").is_some_and(|f| !f.is_null()) {
-        let (st, b, tools) = (s.clone(), body.clone(), tool_schemas.is_some());
-        match tokio::task::spawn_blocking(move || structured_rule(&st, &b, in_reasoning, tools)).await {
-            Ok(Ok(c)) => c,
+    let constraint = if forced_calls || strict || body.get("response_format").is_some_and(|f| !f.is_null()) {
+        let (st, b, tools, skip_special) = (s.clone(), body.clone(), tool_schemas.is_some(), p.skip_special);
+        let prompt_tail = crate::format_line::prompt_tail(&ids, &schema_line);
+        match tokio::task::spawn_blocking(move || {
+            structured_rule(&st, &b, in_reasoning, tools, one_tool_call, skip_special, prompt_tail)
+        })
+        .await
+        {
+            Ok(Ok((constraint, calls))) => {
+                if let Some(t) = tool_schemas.as_mut() {
+                    t.strict = calls;
+                }
+                constraint
+            }
             Ok(Err(e)) => return err(e),
             Err(e) => return err(ApiError::status(500, "server_error", format!("structured output: {e}"))),
         }
     } else {
         Default::default()
     };
-    // already type-checked with the other fields (`field_policy::validate_fields_with`); absent or null means true
-    let one_tool_call = !crate::field_policy::boolean(body, "parallel_tool_calls", true).unwrap_or(true);
     // a family whose reply structure is in special tokens reads the chat reply from its ids (`ChatFormat::reply_reader`)
     let reader = s.format.reply_reader(
         &s.tok,
@@ -1970,6 +2101,9 @@ async fn chat(
             tools: tool_schemas.is_some(),
         },
     );
+    // a forced reply is its calls. The one exception is a client that asked for the raw text (`skip_special_tokens: false`) of a model
+    // whose calls are control tokens: no call is read from that text, so it is returned, as with `auto`
+    let calls_only = forced_calls && (p.skip_special || !forced_layout(&s).is_some_and(crate::tool_choice::Layout::by_id));
     drop(request);
     drop(lease);
     let Started { mut rx, plen, guard, failure_hook } = match start(
@@ -1985,6 +2119,7 @@ async fn chat(
         constraint,
         reader,
         penalties,
+        calls_only,
     )
     .await
     {
@@ -2402,6 +2537,7 @@ async fn completions(
         // a completion is the raw text: no reply reader
         None,
         penalties,
+        false,
     )
     .await
     {
@@ -2682,6 +2818,7 @@ mod tests {
             stop: StopMatcher::new(stops.iter().map(|s| s.to_string()).collect()),
             tools: None,
             reader: None,
+            calls_only: false,
             reasoning_close_marker: None,
             tool_open_marker: None,
             tool_close_marker: None,

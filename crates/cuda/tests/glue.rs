@@ -1693,3 +1693,71 @@ fn glm_embedding_gathers_from_a_table_at_any_byte_address_match_the_aligned_copy
     let _ = std::fs::remove_file(&path);
     eprintln!("GLM embedding gathers from tables at any byte address == the aligned copy, bit for bit ({cases} cases)");
 }
+
+/// `glue::embed` (the DFlash2 draft's gather from the TARGET's table, `Draft::propose_batch`) from a table at an ODD byte address equals
+/// the aligned device copy bit for bit. GLM's embedding read in place (`REXL3_GLM_EMBED_IN_PLACE=1`) starts 3 mod 8 (the RED-SNOW 4.91 bpw
+/// pack's in-page offset 3,563), where the scalar kernel's 2-byte loads were misaligned (CUDA error 716 on the first drafted request); the
+/// odd views now take the byte kernel. Device views at offsets 1, 3 and 11 and a read-only file mapping at the pack's in-page offset; a
+/// decode row, one draft block (8 rows), a batch of blocks; a width that is not a multiple of 8; ids out of range give zero rows.
+#[test]
+fn embed_from_a_table_at_an_odd_byte_address_matches_the_aligned_copy() {
+    gpu!();
+    let st = Stream::new().unwrap();
+    let mut rng = Rng(29);
+    for &(vocab, dim) in &[(1024usize, 4096usize), (300, 100)] {
+        let table = rand_bf16(&mut rng, vocab * dim);
+        let tbytes: Vec<u8> = table.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let copy = up(&table);
+        let mut odd: Vec<(String, DevBuf, Option<std::sync::Arc<gb_cuda::rt::Block>>)> = Vec::new();
+        for off in [1usize, 3, 11] {
+            let base = DevBuf::zeroed_view(off + tbytes.len() + 64).unwrap();
+            let mut v = base.subview(off, tbytes.len());
+            v.upload(&tbytes).unwrap();
+            assert_eq!(v.ptr() as usize % 2, 1);
+            odd.push((format!("device view at +{off}"), v, None));
+        }
+        let path = std::env::temp_dir().join(format!("rexl3-embed-odd-address-{}-{dim}.bin", std::process::id()));
+        if gb_cuda::rt::pageable_memory_access() {
+            let offset = 4096 + 3563u64;
+            let mut bytes: Vec<u8> = (0..offset).map(|i| (i % 251) as u8).collect();
+            bytes.extend(&tbytes);
+            bytes.extend((0..999).map(|i| (i % 7) as u8));
+            std::fs::write(&path, &bytes).unwrap();
+            let block = std::sync::Arc::new(gb_cuda::rt::Block::map_file_readonly(&path, offset, tbytes.len()).unwrap());
+            let v = DevBuf::view(&block, 0, tbytes.len());
+            assert_eq!(v.ptr() as usize % 8, 3);
+            odd.push(("file mapping at the pack's in-page offset".into(), v, Some(block)));
+        } else {
+            eprintln!("the device does not read pageable memory: the file-mapping case is skipped");
+        }
+        for rows in [1usize, 8, 64] {
+            let mut ids: Vec<i32> = (0..rows).map(|_| (rng.next_u64() % vocab as u64) as i32).collect();
+            ids[0] = (vocab - 1) as i32;
+            if rows > 4 {
+                ids[1] = 0;
+                ids[2] = -1;
+                ids[3] = vocab as i32;
+            }
+            let di = up(&ids);
+            let want = zeros(rows * dim * 2);
+            unsafe { glue::embed(cp(&copy), cp(&di), mp(&want), rows, dim, vocab, &st).unwrap() };
+            st.sync().unwrap();
+            let want = dl::<u16>(&want);
+            for (r, &id) in ids.iter().enumerate() {
+                let row = &want[r * dim..(r + 1) * dim];
+                if (0..vocab as i32).contains(&id) {
+                    assert_eq!(row, &table[id as usize * dim..(id as usize + 1) * dim], "dim={dim} rows={rows} id={id}");
+                } else {
+                    assert!(row.iter().all(|&v| v == 0), "dim={dim} rows={rows} id={id} must be zeros");
+                }
+            }
+            for (name, t, _) in &odd {
+                let got = zeros(rows * dim * 2);
+                unsafe { glue::embed(cp(t), cp(&di), mp(&got), rows, dim, vocab, &st).unwrap() };
+                st.sync().unwrap();
+                assert_eq!(dl::<u16>(&got), want, "{name}, dim={dim}, {rows} rows: differs from the aligned copy");
+            }
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+}

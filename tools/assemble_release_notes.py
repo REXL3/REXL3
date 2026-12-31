@@ -7,7 +7,7 @@ Fragments use only the headings they need; each heading maps to a template secti
 `<slug>.md` file with a lowercase kebab-case slug (changes/unreleased/README.md); that README itself holds
 the fragment rules and is not a fragment. The Supported models table, Assets and checksums, and
 Provenance are generated from
-releases/v<X.Y.Z>/manifest.json (schema rexl3.release-manifest.v1). Writes
+releases/v<X.Y.Z>/manifest.json (schema rexl3.release-manifest.v1), and Leaving from updates/leaving.json. Writes
 releases/v<X.Y.Z>/NOTES.md and prepends the CHANGELOG.md entry. Never edits anything else.
 """
 import argparse
@@ -20,10 +20,12 @@ import sys
 try:
     from . import release_evidence as e
     from . import model_layout as m
+    from .check_update import LEAVING, TAG, leaving, order
     from .release_manifest import validate_manifest, evidence_published, manifest_approvals, runtimes_unified
 except ImportError:
     import release_evidence as e
     import model_layout as m
+    from check_update import LEAVING, TAG, leaving, order
     from release_manifest import validate_manifest, evidence_published, manifest_approvals, runtimes_unified
 
 FRAGMENT_HEADINGS = {
@@ -182,10 +184,30 @@ def provenance_section(manifest, repo_root=None):
     return '\n'.join(lines)
 
 
+def leaving_section(version, repo_root=None):
+    """The profiles that leave, and those the release before still had. Empty when there are none."""
+    root = Path(repo_root or '.')
+    if not (root / LEAVING).is_file():
+        return ''
+    earlier = [path.name for path in (root / 'releases').glob('v*') if TAG.fullmatch(path.name) and order(path.name) < order(version)]
+    lines = []
+    for name, item in sorted(leaving((root / LEAVING).read_text(encoding='utf-8')).items()):
+        use, last = item['use'], item['last_release']
+        if item['left'] and (not last or last != max(earlier, key=order, default=None)):
+            continue
+        first = (f"`{name}` is not in this release. Its last release is {last}, which stays installable." if item['left']
+                 else f"`{name}` stays in releases until at least {item['until']}.")
+        lines.append(f"- {first} " + (f"Use `{use['profile']}` instead: {use['why']}." if use else 'Nothing replaces it.')
+                     + f" Reason: {item['urgent'] or item['reason']} (#{item['issue']}).")
+    return '\n'.join(['## Leaving', '', *lines]) if lines else ''
+
+
 def render(template_text, version, manifest, fragments, repo_root=None):
     for placeholder in FRAGMENT_HEADINGS.values():
         body = '\n'.join(fragments[placeholder]).strip()
         template_text = template_text.replace('{{' + placeholder + '}}', body or 'None.')
+    section = leaving_section(version, repo_root)
+    template_text = template_text.replace('{{LEAVING}}\n\n', section and section + '\n\n')
     template_text = template_text.replace('{{VERSION}}', version)
     template_text = template_text.replace('{{SUPPORTED_MODELS}}', supported_models_table(manifest, repo_root))
     template_text = template_text.replace('{{ASSETS}}', assets_section(manifest, repo_root))

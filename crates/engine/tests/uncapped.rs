@@ -282,8 +282,8 @@ fn only_effective_uncapped_requests_watch_their_slot() {
     }
 }
 
-/// A constraint that allows everything: the flag is dropped with a token constraint (not served uncapped yet), so the slot is never
-/// watched and the reply is today's.
+/// A constraint that allows everything: the flag is dropped with a token constraint (not served uncapped yet), so the reply is the capped
+/// one. The slot is watched for the constraint alone, once.
 struct Free;
 impl TokenConstraint for Free {
     fn verdict(&mut self, _path: &[u32], _ids: &[u32]) -> Result<Verdict, String> {
@@ -306,7 +306,10 @@ fn a_constrained_request_drops_the_flag() {
     }
     e.run().unwrap();
     assert!(e.take_failed().is_empty());
-    assert_eq!(watches.load(Ordering::Relaxed), 0);
+    let mut outs = e.take_outputs();
+    outs.sort_by_key(|o| o.id);
+    assert_eq!(outs.iter().map(|o| o.tokens.clone()).collect::<Vec<_>>(), reqs.iter().map(capped_oracle).collect::<Vec<_>>());
+    assert_eq!(watches.load(Ordering::Relaxed), reqs.len() as u64);
     assert_eq!(e.penalty_stats().uncapped_rows, 0);
 }
 

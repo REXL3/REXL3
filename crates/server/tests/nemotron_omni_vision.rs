@@ -91,10 +91,6 @@ fn tok() -> Tok {
     Tok::from_dir(&model_dir()).unwrap()
 }
 
-fn fnv(s: &str) -> u64 {
-    s.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
-}
-
 fn prep(limits: Limits) -> NemotronImagePrep {
     NemotronImagePrep::new(Arc::new(NemotronPreprocessing::default()), limits)
 }
@@ -278,11 +274,11 @@ fn a_request_with_two_images_has_the_expected_ids_spans_and_keys() {
     assert!(ing.images[0].start + 256 < ing.images[1].start, "in prompt order, not overlapping");
     assert_eq!(ing.ids.len(), tok.encode(&rendered.text).unwrap().len() + 256 + 285 + 2 * 2 - 2);
 
-    // the keys: image_content_hash(canvas hash, canvas size, the preprocessing's id), the value http.rs computes for the other families
-    let pp_id = fnv(&NemotronPreprocessing::default().identity());
-    for (sp, prepared) in ing.images.iter().zip(&ing.prepared) {
-        let want =
-            gb_sched::image_content_hash(prepared.pixel_hash, prepared.canvas.0 as u32, prepared.canvas.1 as u32, pp_id).max(1);
+    // the names: over the bytes each image arrived as, its canvas size and the preprocessing's id, as http.rs names the other families' images
+    let id = NemotronPreprocessing::default().identity();
+    for ((sp, prepared), file) in ing.images.iter().zip(&ing.prepared).zip(["check_512x512.png", "rgba_200x150.png"]) {
+        let bytes = std::fs::read(testdata().join("vision").join(file)).unwrap();
+        let want = gb_server::vision_cache::image_name(&id, &gb_server::vision_cache::digest(&bytes), prepared.canvas);
         assert_eq!(sp.key, want);
         assert_eq!(prepared.key, want);
         assert_ne!(sp.key, 0);
@@ -314,8 +310,8 @@ fn the_same_image_twice_has_one_key_and_a_changed_preprocessing_another() {
     let b = p2.ingest(&f, &tok, &msgs, IngestOptions::default(), |r| data_uri(r, p2.limits())).unwrap();
     assert_ne!(a.images[0].key, b.images[0].key);
     assert_ne!(p.id(), p2.id());
-    // and the same pixels in another shape are another key, by the size in the hash
-    assert_ne!(p.key(a.prepared[0].pixel_hash, (512, 512)), p.key(a.prepared[0].pixel_hash, (256, 1024)));
+    // and the same bytes in another shape are another key, by the size in the name
+    assert_ne!(p.key(&[7; 32], (512, 512)), p.key(&[7; 32], (256, 1024)));
 }
 
 #[test]
@@ -556,17 +552,18 @@ fn a_webp_image_is_ingested_like_a_png_of_its_pixels_whatever_the_declared_type(
                 .unwrap_or_else(|e| panic!("{name}: {e:?}"))
         };
         let want = ingest(uri("image/png", &png));
+        let mut keys = std::collections::HashSet::new();
         for mime in ["image/webp", "image/png", "application/octet-stream"] {
             let got = ingest(uri(mime, &webp));
             assert_eq!(got.ids, want.ids, "{name} as {mime}");
             let (a, b) = (&got.prepared[0], &want.prepared[0]);
-            assert_eq!(
-                (a.source, a.canvas, a.tokens, a.pixel_hash, a.key),
-                (b.source, b.canvas, b.tokens, b.pixel_hash, b.key),
-                "{name}"
-            );
+            assert_eq!((a.source, a.canvas, a.tokens, a.pixel_hash), (b.source, b.canvas, b.tokens, b.pixel_hash), "{name}");
             assert_eq!(a.pixels, b.pixels, "{name}: the tower's input");
+            keys.insert(a.key);
         }
+        // the cache knows an image by the bytes of its file: one name whatever the declared type, another one for the PNG
+        assert_eq!(keys.len(), 1, "{name}");
+        assert!(!keys.contains(&want.prepared[0].key), "{name}");
     }
 }
 

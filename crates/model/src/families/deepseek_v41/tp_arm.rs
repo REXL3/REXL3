@@ -41,10 +41,95 @@ use std::sync::Arc;
 /// Max rows handled by the decode-path K-split / strip-split TP buffers (`1..=16`, covering all decode + MTP verify windows).
 pub const SPLIT_DECODE_MAX_ROWS: usize = 16;
 
-/// Whether prefill (`rows > 16`) compresses `olora_gather` (`32 -> 16 MiB`) and `moe_part` (`40 -> 20 MiB`) to
-/// per-row-scaled FP8 E4M3 across the RoCE link (default ON; `REXL3_DSV41_TP_PREFILL_FP8=0` keeps exact f16).
+/// Whether prefill (`rows > 16`) rounds `olora_gather` (`32 -> 16 MiB`) and `moe_part` (`40 -> 20 MiB`) to
+/// per-row-scaled FP8 E4M3 for the RoCE link (default OFF; opt-in via `REXL3_DSV41_TP_PREFILL_FP8=1`). The exact f16
+/// exchange sends twice the bytes, but beside the GPU's work: `wo_a`/`wo_b` of the other half of the rows
+/// ([`TpArms::olora_pipe_swap`]) and the shared expert ([`TpArms::moe_fast_reduced_overlap`]).
 pub fn prefill_fp8_on() -> bool {
-    std::env::var("REXL3_DSV41_TP_PREFILL_FP8").ok().as_deref() != Some("0")
+    std::env::var("REXL3_DSV41_TP_PREFILL_FP8").ok().as_deref() == Some("1")
+}
+
+/// The longest single swap: the transport's largest step site (`tp_boot::ROCE_SITES`).
+const MAX_SWAP: usize = 24 << 20;
+
+/// Swaps `bytes` of `own` and `peer`, each from its byte `at`, in steps of at most [`MAX_SWAP`], and counts them.
+fn swap_in_steps(
+    comm: &dyn TpComm,
+    own: &DevBuf,
+    peer: &mut DevBuf,
+    (own_at, peer_at): (usize, usize),
+    bytes: usize,
+    (exchanged_bytes, exchanges): (&mut u64, &mut u64),
+    st: &Stream,
+) -> Result<(), CudaError> {
+    let mut off = 0usize;
+    while off < bytes {
+        let step = (bytes - off).min(MAX_SWAP);
+        comm.swap_bytes(own, own_at + off, step, peer, peer_at + off, step, st)?;
+        *exchanged_bytes += step as u64;
+        *exchanges += 1;
+        off += step;
+    }
+    Ok(())
+}
+
+/// Which of the prefill's two sites an exchange uses ("Prefill exchanges in place").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrefillSite {
+    First,
+    Second,
+}
+
+/// Prefill exchanges in place. Over RoCE the producing kernel writes this rank's bytes into the transport's registered memory and the
+/// consuming kernel reads the peer's there, so the exchange itself is one block that publishes and waits. The staged form copies on both
+/// sides while the link runs, and beside compute that slows both (`docs/ROCE_GATHER.md`, section 5).
+///
+/// Two sites, because a site's halves are reused (`docs/ROCE_GATHER.md`, "Slot reuse"): exchange `n` of a site may be written only after
+/// this rank's wait of exchange `n - 1` there, and published only after its reads of `n - 1`. The first half's `olora` has a site of its
+/// own; the second half's, written while the first is on the link, shares the other with the routed experts' partial sums, which
+/// follow it on the main stream.
+struct InPlace {
+    sent: Reserved,
+    /// `[rank 0's, rank 1's]`
+    halves: [DevBuf; 2],
+}
+
+/// The exchange an [`InPlace`] reserved: `bytes` a rank at `site`.
+#[derive(Clone, Copy, Debug)]
+struct Reserved {
+    site: usize,
+    bytes: usize,
+}
+
+impl InPlace {
+    /// Reserves the next exchange of `bytes` a rank at `site`; `None`: use the staged swap (no RoCE, in-place exchanges switched off
+    /// (`REXL3_ROCE_ZERO_COPY=0`), a size the policy sends elsewhere, too small for the bulk path or larger than the site). Both ranks
+    /// decide alike: every input is in the boot gate ([`super::tp_boot::transport_fact`]).
+    fn reserve(comm: &dyn TpComm, site: PrefillSite, bytes: usize) -> Option<InPlace> {
+        use crate::families::nemotron_h_omni::tp_roce::SiteUser;
+        let rt = comm.roce_tp()?;
+        let roce = rt.roce();
+        if !rt.zero_copy() || bytes < roce.config().bulk_min || !rt.policy().uses(bytes) {
+            return None;
+        }
+        let user = match site {
+            PrefillSite::First => SiteUser::PrefillGather,
+            PrefillSite::Second => SiteUser::PartSwap,
+        };
+        let id = *super::tp_boot::roce_site_plan().ids()[user as usize].first()?;
+        if bytes > *roce.site_caps().get(id)? {
+            return None;
+        }
+        Some(InPlace { sent: Reserved { site: id, bytes }, halves: roce.next_halves(id)? })
+    }
+}
+
+impl Reserved {
+    /// Sends this rank's half and waits for the peer's, on `st`.
+    fn publish(self, comm: &dyn TpComm, st: &Stream) -> Result<(), CudaError> {
+        let rt = comm.roce_tp().ok_or(CudaError(1))?;
+        rt.roce().exchange(self.site, None, None, self.bytes, self.bytes, 0, gb_cuda::roce::Mode::None, st)
+    }
 }
 
 /// Whether decode compresses `wo_b` and `moe_part` swaps to per-row-scaled FP8 E4M3 across the RoCE link
@@ -127,6 +212,12 @@ pub struct TpArms {
     /// Decode-only staging buffers for N-sharded `engram.wkv` (`16 * 12800 * 2` = 400 KiB each).
     engram_own: DevBuf,
     engram_peer: DevBuf,
+    /// The `olora` halves in flight in the transport's memory, by slot (empty: staged in `o_peer`).
+    olora_pipe: [Option<InPlace>; 2],
+    /// Whether `event=dsv41_prefill_exchange` has named the form of this rank's prefill exchanges.
+    pipe_logged: bool,
+    /// Exchanges made in place ([`InPlace`]).
+    pub in_place: u64,
     /// Bytes this rank put through the collective, and how many exchanges it issued (the boot log's `event=dsv41_tp`).
     pub exchanged_bytes: u64,
     pub exchanges: u64,
@@ -158,12 +249,15 @@ impl TpArms {
             ));
         }
         let split_bits = tp_split_from_env();
-        let local = table.o_row_range().len();
         let h = super::tp::splits::HIDDEN;
         // `zeroed_view`, not `zeroed`: the full-width staging buffer is cut into per-step subviews at every `o_gather`
         // (`subview` works only on a view into a block — the device-gated arm test caught this: the first gather panicked
         // with "subview of a buffer that is not a view into a block"). The same one `cudaMalloc` and the same memset.
         let mk = |bytes: usize| DevBuf::zeroed_view(bytes.max(1)).map_err(|e| ModelError::Config(format!("the TP staging: {e}")));
+        // the widest user of either staging buffer: a step's `o_rows_total` values, the routed experts' f16 partial sums, or half the head's
+        // logits ([`Self::lm_head_gather_full`])
+        let head = rows_cap.min(super::model::HEAD_ROWS) * super::tp::splits::VOCAB;
+        let staging = |row: usize| (rows_cap * row.max(h) * 2).max(head);
         let y_peer_bytes = if split_bits & SPLIT_MOE_PART != 0 { 1 } else { rows_cap * 12 * h * 2 };
         let dec_row_f32 = SPLIT_DECODE_MAX_ROWS * h * 4;
         let dec_row_f16 = SPLIT_DECODE_MAX_ROWS * h * 2;
@@ -171,8 +265,8 @@ impl TpArms {
             comm,
             table,
             split_bits,
-            o_full: mk(rows_cap * o_rows_total * 2)?,
-            o_peer: mk(rows_cap * local * 2)?,
+            o_full: mk(staging(o_rows_total))?,
+            o_peer: mk(staging(o_rows_total / 2))?,
             y_peer: mk(y_peer_bytes)?,
             wo_z: mk(4 * dec_row_f32)?,
             wo_sum: mk(dec_row_f32)?,
@@ -188,6 +282,9 @@ impl TpArms {
             fp8_own: mk(rows_cap * (h + 4))?,
             engram_own: mk(SPLIT_DECODE_MAX_ROWS * (5 * h / 2) * 2)?,
             engram_peer: mk(SPLIT_DECODE_MAX_ROWS * (5 * h / 2) * 2)?,
+            olora_pipe: [None, None],
+            pipe_logged: false,
+            in_place: 0,
             exchanged_bytes: 0,
             exchanges: 0,
         })
@@ -344,7 +441,6 @@ impl TpArms {
                 self.o_full.bytes()
             )));
         }
-        const MAX_SWAP: usize = 24 << 20;
         let packed_bytes = rows * local + rows * 4;
         if rows > SPLIT_DECODE_MAX_ROWS
             && prefill_fp8_on()
@@ -397,24 +493,32 @@ impl TpArms {
         Ok(dst)
     }
 
-    /// Whether 2-stage pipelined prefill `olora` E4M3 gather (`half_rows` per slot) fits both slots in `fp8_own`/`o_peer`.
+    /// Bytes of one slot of the pipelined `olora` gather as it goes over the link, and the slots' distance.
+    fn olora_pipe_slot(half_rows: usize, local: usize) -> (usize, usize) {
+        let bytes = if prefill_fp8_on() { half_rows * (local + 4) } else { half_rows * local * 2 };
+        (bytes, (bytes + 255) & !255)
+    }
+
+    /// Whether the 2-stage pipelined prefill `olora` gather (`half_rows` rows a slot) fits: both slots in `o_peer` (and rounded, in `fp8_own`).
     pub fn can_olora_pipe(&self, half_rows: usize, o_groups: usize, o_lora: usize) -> bool {
-        if !prefill_fp8_on() || half_rows == 0 {
+        if half_rows == 0 {
             return false;
         }
         let total = o_groups * o_lora;
         let (g0, g_local) = self.table.o_group_range(o_groups);
         let local = g_local * o_lora;
         let mine_start = g0 * o_lora;
-        let peer_start = if mine_start == 0 { local } else { 0 };
-        let stride = (half_rows * local + half_rows * 4 + 255) & !255;
-        mine_start != peer_start
-            && 2 * stride <= self.fp8_own.bytes()
+        let (_, stride) = Self::olora_pipe_slot(half_rows, local);
+        (mine_start == 0 || mine_start == local)
+            && 2 * local == total
+            && (local & 7) == 0
+            && (!prefill_fp8_on() || 2 * stride <= self.fp8_own.bytes())
             && 2 * stride <= self.o_peer.bytes()
             && (2 * half_rows) * total * 2 <= self.o_full.bytes()
     }
 
-    /// Stage 1 of pipelined `olora` gather: quantize `olora_half` (`[half_rows, local]` f16) into `fp8_own` slot `slot` (0 or 1).
+    /// Stage 1 of the pipelined `olora` gather: rounds `olora_half` (`[half_rows, local]` f16) into `fp8_own` slot `slot` (0 or 1). Nothing to
+    /// do for the exact exchange, which sends `olora_half` itself.
     pub fn olora_pipe_quant(
         &mut self,
         olora_half: &DevBuf,
@@ -424,47 +528,69 @@ impl TpArms {
         slot: usize,
         st: &Stream,
     ) -> Result<(), ModelError> {
-        let (_, g_local) = self.table.o_group_range(o_groups);
-        let local = g_local * o_lora;
-        let packed = half_rows * local + half_rows * 4;
-        let stride = (packed + 255) & !255;
-        let mut dst = self.fp8_own.subview(slot * stride, packed);
+        if !prefill_fp8_on() {
+            return Ok(());
+        }
+        let local = self.table.o_group_range(o_groups).1 * o_lora;
+        let (bytes, stride) = Self::olora_pipe_slot(half_rows, local);
+        let mut dst = self.fp8_own.subview(slot * stride, bytes);
         gb_cuda::dsv4_moe::quant_f16_to_e4m3_row(olora_half, &mut dst, half_rows, local, st)?;
         Ok(())
     }
 
-    /// Stage 2 of pipelined `olora` gather: swap `fp8_own` slot `slot` <-> `o_peer` slot `slot` on `comm_st` (runs
-    /// concurrently with GPU compute on the main stream!).
+    /// Where `wo_a` of half `slot` writes when the exchange runs in place: this rank's half of the transport's memory, until
+    /// [`Self::olora_pipe_place`]. `None`: the caller's own buffer. Slot 0's exchange is issued before slot 1's is reserved.
+    pub fn olora_pipe_out(&mut self, half_rows: usize, o_groups: usize, o_lora: usize, slot: usize) -> Option<DevBuf> {
+        self.olora_pipe[slot] = None;
+        let bytes = half_rows * self.table.o_group_range(o_groups).1 * o_lora * 2;
+        let site = if slot == 0 { PrefillSite::First } else { PrefillSite::Second };
+        let z = if prefill_fp8_on() { None } else { InPlace::reserve(&*self.comm, site, bytes) };
+        if !std::mem::replace(&mut self.pipe_logged, true) {
+            eprintln!(
+                "rexl3 event=dsv41_prefill_exchange rank={} dtype={} form={} rows={} bytes={bytes}",
+                self.table.topo.rank,
+                if prefill_fp8_on() { "fp8" } else { "f16" },
+                if z.is_some() { "in_place" } else { "staged" },
+                2 * half_rows,
+            );
+        }
+        let z = z?;
+        let out = z.halves[self.table.topo.rank].subview(0, bytes);
+        self.olora_pipe[slot] = Some(z);
+        Some(out)
+    }
+
+    /// Stage 2 of the pipelined `olora` gather: swaps slot `slot` with the peer's into `o_peer` on `comm_st`, beside the main stream's work.
+    /// `olora_half` must stay unwritten until the slot is placed ([`Self::olora_pipe_place`]).
     pub fn olora_pipe_swap(
         &mut self,
+        olora_half: &DevBuf,
         half_rows: usize,
         o_groups: usize,
         o_lora: usize,
         slot: usize,
         comm_st: &Stream,
     ) -> Result<(), ModelError> {
-        const MAX_SWAP: usize = 24 << 20;
-        let (_, g_local) = self.table.o_group_range(o_groups);
-        let local = g_local * o_lora;
-        let packed = half_rows * local + half_rows * 4;
-        let stride = (packed + 255) & !255;
-        let base = slot * stride;
-        let mut off = 0usize;
-        while off < packed {
-            let step = (packed - off).min(MAX_SWAP);
-            self.comm
-                .swap_bytes(&self.fp8_own, base + off, step, &mut self.o_peer, base + off, step, comm_st)
-                .map_err(|e| ModelError::Config(format!("the pipelined olora fp8 swap: {e}")))?;
-            self.exchanged_bytes += step as u64;
+        let local = self.table.o_group_range(o_groups).1 * o_lora;
+        let (bytes, stride) = Self::olora_pipe_slot(half_rows, local);
+        if let Some(z) = &self.olora_pipe[slot] {
+            z.sent.publish(&*self.comm, comm_st).map_err(|e| ModelError::Config(format!("the pipelined olora exchange: {e}")))?;
+            self.exchanged_bytes += z.sent.bytes as u64;
             self.exchanges += 1;
-            off += step;
+            self.in_place += 1;
+            return Ok(());
         }
-        Ok(())
+        let (own, own_at) = if prefill_fp8_on() { (&self.fp8_own, slot * stride) } else { (olora_half, 0) };
+        let count = (&mut self.exchanged_bytes, &mut self.exchanges);
+        swap_in_steps(&*self.comm, own, &mut self.o_peer, (own_at, slot * stride), bytes, count, comm_st)
+            .map_err(|e| ModelError::Config(format!("the pipelined olora exchange: {e}")))
     }
 
-    /// Stage 3 of pipelined `olora` gather: dequantize & interleave slot `slot` into `o_full[row0..row0+half_rows]`.
-    pub fn olora_pipe_dequant(
+    /// Stage 3 of the pipelined `olora` gather: interleaves this rank's half of slot `slot` and the peer's into `o_full[row0..row0 + half_rows]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn olora_pipe_place(
         &mut self,
+        olora_half: &DevBuf,
         row0: usize,
         half_rows: usize,
         o_groups: usize,
@@ -475,16 +601,23 @@ impl TpArms {
         let total = o_groups * o_lora;
         let (g0, g_local) = self.table.o_group_range(o_groups);
         let local = g_local * o_lora;
-        let mine_start = g0 * o_lora;
-        let packed = half_rows * local + half_rows * 4;
-        let stride = (packed + 255) & !255;
-        let own_v = self.fp8_own.subview(slot * stride, packed);
-        let peer_v = self.o_peer.subview(slot * stride, packed);
+        let (bytes, stride) = Self::olora_pipe_slot(half_rows, local);
         let mut dst = self.o_full.subview(row0 * total * 2, half_rows * total * 2);
-        if mine_start == 0 {
-            gb_cuda::dsv4_moe::dequant_interleave_e4m3_to_f16(&own_v, &peer_v, &mut dst, half_rows, local, st)?;
+        if let Some(z) = self.olora_pipe[slot].take() {
+            let me = self.table.topo.rank;
+            let (lo, hi) = if g0 == 0 { (me, 1 - me) } else { (1 - me, me) };
+            gb_cuda::dsv4_moe::interleave_o_halves(&z.halves[lo], &z.halves[hi], &mut dst, half_rows, local, st)?;
+            return Ok(dst);
+        }
+        let peer_v = self.o_peer.subview(slot * stride, bytes);
+        if prefill_fp8_on() {
+            let own_v = self.fp8_own.subview(slot * stride, bytes);
+            let (lo, hi) = if g0 == 0 { (&own_v, &peer_v) } else { (&peer_v, &own_v) };
+            gb_cuda::dsv4_moe::dequant_interleave_e4m3_to_f16(lo, hi, &mut dst, half_rows, local, st)?;
+        } else if g0 == 0 {
+            gb_cuda::dsv4_moe::interleave_o_halves(olora_half, &peer_v, &mut dst, half_rows, local, st)?;
         } else {
-            gb_cuda::dsv4_moe::dequant_interleave_e4m3_to_f16(&peer_v, &own_v, &mut dst, half_rows, local, st)?;
+            gb_cuda::dsv4_moe::interleave_o_halves(&peer_v, olora_half, &mut dst, half_rows, local, st)?;
         }
         Ok(dst)
     }
@@ -501,7 +634,6 @@ impl TpArms {
     ) -> Result<(), gb_cuda::rt::CudaError> {
         let own_v = buf.subview(own_off, bytes);
         let mut peer_v = buf.subview(peer_off, bytes);
-        const MAX_SWAP: usize = 24 << 20;
         let mut off = 0usize;
         while off < bytes {
             let step = (bytes - off).min(MAX_SWAP);
@@ -660,7 +792,6 @@ impl TpArms {
         let comm = &self.comm;
         let exchanged_bytes = &mut self.exchanged_bytes;
         let exchanges = &mut self.exchanges;
-        const MAX_SWAP: usize = 24 << 20;
         let h = super::tp::splits::HIDDEN;
         let packed_e4m3 = rows * h + rows * 4;
         let use_e4m3 = ((gemm_only && !shared_split && prefill_fp8_on())
@@ -716,7 +847,63 @@ impl TpArms {
             )
             .map_err(ModelError::from);
         }
-        // Fallback if e4m3 wasn't used (e.g. PREFILL_FP8=0): run deferred shared now on `st` if present.
+        let bytes_f16 = rows * h * 2;
+        if let Some((comm_st, ev_fork, ev_join, run_shared)) = overlap_shared
+            .as_mut()
+            .filter(|_| gemm_only && !shared_split && bytes_f16 <= self.o_full.bytes().min(self.o_peer.bytes()))
+        {
+            // the exact exchange: the shared expert runs on the main stream while the partial sums cross the link, in place when it can
+            let mut z = InPlace::reserve(&**comm, PrefillSite::Second, bytes_f16);
+            let sent = z.as_ref().map(|z| z.sent);
+            self.in_place += u64::from(sent.is_some());
+            let (own, peer) = match &mut z {
+                Some(z) => {
+                    let [r0, r1] = &mut z.halves;
+                    if rank == 0 {
+                        (r0, r1)
+                    } else {
+                        (r1, r0)
+                    }
+                }
+                None => (&mut self.o_full, &mut self.o_peer),
+            };
+            return gb_cuda::dsv4_moe::moe_experts_resident_tp_reduced_f16(
+                s,
+                descs,
+                own_spec,
+                own_mask.as_ref(),
+                rank,
+                join_shared,
+                None,
+                own,
+                peer,
+                |own_buf, peer_buf, total_bytes, sh_out, stream| {
+                    gb_cuda::graph::fork(stream, comm_st, ev_fork)?;
+                    let count = (&mut *exchanged_bytes, &mut *exchanges);
+                    match sent {
+                        Some(sent) => {
+                            *count.0 += total_bytes as u64;
+                            *count.1 += 1;
+                            sent.publish(&**comm, comm_st)?;
+                        }
+                        None => swap_in_steps(&**comm, own_buf, peer_buf, (0, 0), total_bytes, count, comm_st)?,
+                    }
+                    run_shared(sh_out, stream)?;
+                    gb_cuda::graph::join(stream, comm_st, ev_join)
+                },
+                rows,
+                gemm_only,
+                hidden_in,
+                shared_f16,
+                picks,
+                wts,
+                moe_out_f32,
+                limit,
+                st,
+            )
+            .map_err(ModelError::from);
+        }
+        // no room for either exchange beside the shared expert: run it now, then the plain step
         if let Some((_, _, _, run_shared)) = overlap_shared.as_mut() {
             run_shared(shared_f16, st)?;
         }
@@ -766,7 +953,6 @@ impl TpArms {
         let comm = &self.comm;
         let exchanged_bytes = &mut self.exchanged_bytes;
         let exchanges = &mut self.exchanges;
-        const MAX_SWAP: usize = 24 << 20;
         let h = super::tp::splits::HIDDEN;
         let packed_e4m3 = rows * h + rows * 4;
         let use_e4m3 = ((gemm_only && !shared_split && prefill_fp8_on())
@@ -821,7 +1007,7 @@ impl TpArms {
                 sp,
                 &mut self.o_full,
                 &mut self.o_peer,
-                |own_buf, peer_buf, total_bytes, stream| {
+                |own_buf, peer_buf, total_bytes, _sh_out, stream| {
                     let mut off = 0usize;
                     while off < total_bytes {
                         let step = (total_bytes - off).min(MAX_SWAP);
@@ -935,7 +1121,8 @@ impl TpArms {
     }
 
     /// Materialize full `[rows, vocab]` f16 logits in `head_out` from the local `[rows, half_vocab]` half
-    /// (used only by rare full-logit readers `head_row` / `head_rows`; decode `candidates_of` uses [`Self::topk_swap`]).
+    /// (used only by rare full-logit readers `head_row` / `head_rows`; decode `candidates_of` uses [`Self::topk_swap`]). A collective:
+    /// the peer has to run it too, for the same rows.
     pub fn lm_head_gather_full(
         &mut self,
         head_out: &mut DevBuf,

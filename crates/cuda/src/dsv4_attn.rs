@@ -2385,7 +2385,8 @@ pub struct Dsv4Scratch {
     /// `olora`, `out` and `compact_idxs` are views of it (with `oq`'s candidate/block-score staging continuing past
     /// `cand_off`), and it never overlaps [`mla_exl3_arena`](Self::mla_exl3_arena) or the MoE arena. It starts strictly
     /// past `[0, cand_off)` — the window staging and the published `topk_stage` that reader layers read out of `oq`
-    /// after `MoeShared` has run — so the shared expert's EXL3 prefill projection can never clobber a selection.
+    /// after `MoeShared` has run — so the shared expert's EXL3 prefill projection can never clobber a selection. It holds
+    /// at least the `min_ffn_arena` bytes its constructor was given.
     pub ffn_exl3_arena: DevBuf,
     /// Process-wide latch set by the model: whether EXL3 prefill projections should use [`Self::mla_exl3_arena`] as
     /// their scratch. Computed once at build from `scratch.max_rows` and each projection's widest needs, never per
@@ -2494,13 +2495,12 @@ impl Dsv4Scratch {
     /// Bytes the scratch owns outright when `shared_block_bytes` is the byte length of the shared block the caller
     /// passes to [`Self::new_with_shared_block`] (the MoE arena on the model, `0` when none): the unified Dsv4-owned
     /// block (`oq_olora` + `out` + `compact_idxs`, each 4,096-aligned) plus `qr`, `kv` and the `q/o/aux` block only in
-    /// the fallback branches where the shared block cannot hold them. [`Self::bytes`] is the unaliased sum; this is what
-    /// the model's `Scratch::bytes_for` must charge so admission and the allocation agree to the byte.
-    pub fn own_bytes(cfg: &Dsv4Config, rows: usize, max_seq: usize, shared_block_bytes: usize) -> usize {
-        let align4k = |n: usize| (n + 4095) & !4095;
-        let (qr_b, kv_b, qo_b, oq_olora_b, _, _, _, out_b) = Self::layout(cfg, rows, max_seq);
-        let compact_b = rows * (cfg.window + cfg.index_topk) * 4;
-        let own_total = align4k(oq_olora_b) + align4k(out_b) + align4k(compact_b);
+    /// the fallback branches where the shared block cannot hold them. The block is at least large enough for an
+    /// [`Self::ffn_exl3_arena`] of `min_ffn_arena` bytes. [`Self::bytes`] is the unaliased sum; this is what the model's
+    /// `Scratch::bytes_for` must charge so admission and the allocation agree to the byte.
+    pub fn own_bytes(cfg: &Dsv4Config, rows: usize, max_seq: usize, shared_block_bytes: usize, min_ffn_arena: usize) -> usize {
+        let (qr_b, kv_b, qo_b, _, _, _, _, _) = Self::layout(cfg, rows, max_seq);
+        let own_total = Self::own_block_bytes(cfg, rows, max_seq, min_ffn_arena);
         let total_shared = Self::shared_prefix_bytes(cfg, rows, max_seq);
         let extra = if shared_block_bytes > total_shared {
             0
@@ -2512,13 +2512,22 @@ impl Dsv4Scratch {
         own_total + extra
     }
 
+    /// The Dsv4-owned block: `oq_olora`, `out` and `compact_idxs`, each 4,096-aligned, or what a tail of `min_ffn_arena` bytes past
+    /// the published selection needs when that is more (a narrow chunk).
+    fn own_block_bytes(cfg: &Dsv4Config, rows: usize, max_seq: usize, min_ffn_arena: usize) -> usize {
+        let align4k = |n: usize| (n + 4095) & !4095;
+        let (_, _, _, oq_olora_b, _, _, cand_off, out_b) = Self::layout(cfg, rows, max_seq);
+        let compact_b = rows * (cfg.window + cfg.index_topk) * 4;
+        (align4k(oq_olora_b) + align4k(out_b) + align4k(compact_b)).max(cand_off + align4k(min_ffn_arena))
+    }
+
     pub fn bytes(cfg: &Dsv4Config, rows: usize, max_seq: usize) -> usize {
         let (qr_b, kv_b, qo_b, oq_olora_b, _, _, _, out_b) = Self::layout(cfg, rows, max_seq);
         qr_b + kv_b + qo_b + oq_olora_b + out_b + rows * (cfg.window + cfg.index_topk) * 4
     }
 
     pub fn new(cfg: &Dsv4Config, rows: usize, max_seq: usize) -> Result<Self, CudaError> {
-        Self::new_with_shared_block(cfg, rows, max_seq, None)
+        Self::new_with_shared_block(cfg, rows, max_seq, None, 0)
     }
 
     pub fn new_with_shared_block(
@@ -2526,6 +2535,7 @@ impl Dsv4Scratch {
         rows: usize,
         max_seq: usize,
         shared_blk: Option<&std::sync::Arc<crate::rt::Block>>,
+        min_ffn_arena: usize,
     ) -> Result<Self, CudaError> {
         let hd = |n: usize| n * 2;
         let align4k = |n: usize| (n + 4095) & !4095;
@@ -2536,12 +2546,11 @@ impl Dsv4Scratch {
         let total_shared = qo_aligned + qr_aligned + kv_aligned;
         let out_aligned = align4k(out_b);
         let compact_b = rows * (cfg.window + cfg.index_topk) * 4;
-        let compact_aligned = align4k(compact_b);
         // One Dsv4-owned allocation: `oq_olora`, `out` and `compact_idxs` are 4,096-aligned views of this block (a
         // single `cudaMalloc`, never a second allocation for each). Only the tail past `cand_off` is the shared
         // expert's EXL3 prefill arena: `[0, cand_off)` holds the window stage and the published `topk_stage` a reader
         // layer reads back from `oq` after `MoeShared`, so it must stay untouched.
-        let own_total = align4k(oq_olora_b) + out_aligned + compact_aligned;
+        let own_total = Self::own_block_bytes(cfg, rows, max_seq, min_ffn_arena);
         debug_assert_eq!(cand_off % 4096, 0, "the ffn arena starts on a 4,096-byte boundary past the published selection");
         let own_blk = DevBuf::zeroed_view(own_total)?.block().expect("zeroed_view has a block").clone();
         let oq_view = DevBuf::view(&own_blk, 0, oq_olora_b);
@@ -6207,6 +6216,24 @@ mod scratch_layout_tests {
         let total_shared = align4k(qo_b) + align4k(qr_b) + align4k(kv_b);
         let compact_b = rows * (cfg.window + cfg.index_topk) * 4;
         let own_total = align4k(oq_olora_b) + align4k(out_b) + align4k(compact_b);
-        assert_eq!(Dsv4Scratch::own_bytes(&cfg, rows, max_seq, total_shared), own_total + qr_b + kv_b);
+        assert_eq!(Dsv4Scratch::own_bytes(&cfg, rows, max_seq, total_shared, 0), own_total + qr_b + kv_b);
+    }
+
+    /// A floor under the shared expert's arena costs nothing at the chunks a server picks by itself (512 rows and more), and
+    /// exactly the missing bytes at a narrower one. The floor here is what 256 rows of `w2` (2,304 to 5,120) read in fp16 with.
+    #[test]
+    fn a_floor_under_the_ffn_arena_adds_only_the_missing_bytes() {
+        let cfg = Dsv4Config::v41();
+        let floor = 256 * 2304 * 2 + 2304 * 5120 * 2 + 256 * 5120 * 4;
+        for max_seq in [262_144usize, 1_048_576] {
+            for (rows, adds) in [(32usize, true), (128, true), (512, false), (1024, false), (2048, false), (4096, false)] {
+                let cand_off = Dsv4Scratch::layout(&cfg, rows, max_seq).6;
+                let free = Dsv4Scratch::own_bytes(&cfg, rows, max_seq, usize::MAX, 0);
+                let floored = Dsv4Scratch::own_bytes(&cfg, rows, max_seq, usize::MAX, floor);
+                assert_eq!(floored > free, adds, "{rows} rows, {max_seq} tokens: {free} -> {floored} B");
+                assert_eq!(floored, free.max(cand_off + ((floor + 4095) & !4095)), "{rows} rows, {max_seq} tokens");
+                assert!(floored - cand_off >= floor, "{rows} rows, {max_seq} tokens: the arena holds the floor");
+            }
+        }
     }
 }

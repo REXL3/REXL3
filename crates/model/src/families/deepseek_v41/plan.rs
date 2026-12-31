@@ -1564,7 +1564,7 @@ mod tests {
             vision_feature_bytes: vision,
             ..AdmissionRequest::at_121_gib(1_048_576, bank)
         };
-        // a 121 GiB Spark: 14,700 of 15,360 experts resident, 4.44 GiB streamed (the 1.5% reserve took 1.3 GiB of it) — where F1's 12.48 GiB used to put a
+        // a 121 GiB Spark: 14,694 of 15,360 experts resident, 4.48 GiB streamed (the 1.5% reserve took 1.3 GiB of it) — where F1's 12.48 GiB used to put a
         // 15.25 GiB tail on NVMe at 580-700 ms a token
         let slab = largest_slab(&p, &c, &at(121 * GIB));
         let a = admit(&p, &c, &AdmissionRequest { expert_slab_bytes: slab, ..at(121 * GIB) }).unwrap();
@@ -1575,15 +1575,10 @@ mod tests {
         // (vs 0 in a stub build)
         // +1.25 MiB out-of-place `compact_idxs` (512 * 640 * 4 B) from #411
         // +256 B `chosen_dev` (`HEAD_ROWS * 4`) for compact prompt_logprobs readout
-        let (expected_streamed, expected_experts, expected_old_experts) = if gb_cuda::rt::kernels_built()
-            && gb_cuda::exl3_linear::prefill_fp8_ok()
-            && gb_cuda::exl3_linear::prefill_fp8_c_bf16()
-        {
-            // +34.23 MiB floored MoE arena at rows=512 so MLA's aliased EXL3 E4M3 prefill stays chunk-grid invariant
-            (4_765_825_073u64, 14_700u64, 12_846u64)
-        } else if gb_cuda::rt::kernels_built() {
-            // derived from the other two, not observed: every GB10 takes the arm above
-            (4_729_929_502u64, 14_705u64, 12_851u64)
+        let (expected_streamed, expected_experts, expected_old_experts) = if gb_cuda::rt::kernels_built() {
+            // the floor under the shared arena: at 512 rows the widest attention projection (1,280 x 32,768) needs 118,095,872 B past
+            // the shared prefix to read prompts in fp16 (`Scratch::moe_min_arena_bytes`; in FP8 it was 77,467,648 B, 6 experts more)
+            (4_806_462_297u64, 14_694u64, 12_840u64)
         } else {
             (4_725_562_708u64, 14_706u64, 12_852u64)
         };

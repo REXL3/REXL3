@@ -5,18 +5,16 @@
 //! The pool plane is f16 `[n_pages][64][128]`, paged with the KV cache's block table (page `table[slot][4 j / 256]`
 //! holds block `j` at `j % 64`). The raw-key ring is f16 `[slots][ring][128]`, indexed by position mod `ring`.
 //!
-//! Two position arrays reach the indexer and they are not the same number:
+//! Two kinds of position reach the indexer and they are not the same number:
 //! - **cache index** (`positions`, the slot-relative token index): addresses the paged pool plane, the raw-key ring and the
 //!   per-row block count (`(position + 1) / 4`). `pool`, `ring_store`, `scores`, `topk` and `attend` read it, and they must,
 //!   because those launches index the KV cache itself.
-//! - **RoPE position** (`rope_pos`, the M-RoPE position attention rotates at): what `stage` turns the query heads by, so the
-//!   indexer's query and the main attention agree on relative distance. For a text-only sequence it equals the cache index
-//!   (delta 0, bit for bit); after an image the reference's M-RoPE T section lags the token count, so it is smaller.
-//!
-//! Pooled block keys are roped at their own block start's cache index (`pool_k`), so a query after an image agrees with the
-//! attention for blocks that lie before the image (their rope position is their cache index) and differs from it by the image's
-//! position compression for blocks that lie after it. Selection is a coarse top-512 proxy anyway and is exact (dense) up to
-//! [`SPARSE_FROM`]; the residual only matters past the dense range with an image in the context.
+//! - **RoPE position**: what a vector is turned by, the model's own rule (`Qwen4ExpTextQSAIndexer` in transformers): a query head turns
+//!   at its row's position, as the main attention's does, and a pooled block key at the position of the block's first token. For text
+//!   both are the cache index, bit for bit. In a prompt with images they are the (T, H, W) of the interleaved M-RoPE: `stage` takes the
+//!   rows' as `pos3`, and `pool` the block starts' as `starts`, which a caller derives from the whole prompt's layout, because a block's
+//!   first token may lie in an earlier batch. So a block's key, a row's query and with them the selected tokens never depend on how the
+//!   prompt was cut into batches.
 #![allow(clippy::too_many_arguments)]
 
 use crate::attention::{AttnShape, BlockTable, PagedKv, BLOCK_TOKENS, HEAD_DIM, N_Q_HEADS};
@@ -48,12 +46,12 @@ fn need(b: &DevBuf, bytes: usize, what: &str) -> Result<(), CudaError> {
 pub(crate) mod ffi {
     use core::ffi::c_void;
     crate::launchers! {
-        pub fn gb_qsa_stage(qk: *const c_void, qw: *const c_void, positions: *const c_void, q: *mut c_void,
-                            kraw: *mut c_void, rows: i32, eps: f32, theta: f32, stream: *mut c_void) -> i32;
+        pub fn gb_qsa_stage(qk: *const c_void, qw: *const c_void, positions: *const c_void, pos3: *const c_void,
+                            q: *mut c_void, kraw: *mut c_void, rows: i32, eps: f32, theta: f32, stream: *mut c_void) -> i32;
         pub fn gb_qsa_pool(kraw: *const c_void, ring: *const c_void, kw: *const c_void, positions: *const c_void,
-                           seq_start: *const c_void, seq_slot: *const c_void, n_seq: i32, table: *const c_void,
-                           max_blocks: i32, pool: *mut c_void, rows: i32, ring_len: i32, eps: f32, theta: f32,
-                           stream: *mut c_void) -> i32;
+                           block_pos: *const c_void, seq_start: *const c_void, seq_slot: *const c_void, n_seq: i32,
+                           table: *const c_void, max_blocks: i32, pool: *mut c_void, rows: i32, ring_len: i32, eps: f32,
+                           theta: f32, stream: *mut c_void) -> i32;
         pub fn gb_qsa_ring(kraw: *const c_void, ring: *mut c_void, positions: *const c_void, seq_start: *const c_void,
                            seq_slot: *const c_void, n_seq: i32, rows: i32, ring_len: i32, stream: *mut c_void) -> i32;
         pub fn gb_qsa_scores(q: *const c_void, pool: *const c_void, table: *const c_void, max_blocks: i32,
@@ -86,11 +84,13 @@ pub struct Seqs<'a> {
     pub rows: usize,
 }
 
-/// Query heads (normed, roped at each row's position) and raw keys from the indexer projection `qk` (bf16 `[rows][640]`).
+/// Query heads (normed, roped at each row's position) and raw keys from the indexer projection `qk` (bf16 `[rows][640]`). A row turns at
+/// `positions` (i32 `[rows]`), or at its (T, H, W) in `pos3` (i32 `[rows][3]`) when the batch has image rows.
 pub fn stage(
     qk: &DevBuf,
     qw: &DevBuf,
     positions: &DevBuf,
+    pos3: Option<&DevBuf>,
     q: &mut DevBuf,
     kraw: &mut DevBuf,
     rows: usize,
@@ -101,19 +101,27 @@ pub fn stage(
     need(qk, rows * QK * 2, "qsa stage qk")?;
     need(qw, DK * 4, "qsa stage q norm")?;
     need(positions, rows * 4, "qsa stage positions")?;
+    if let Some(p3) = pos3 {
+        need(p3, rows * 3 * 4, "qsa stage pos3")?;
+    }
+    let p3 = pos3.map_or(std::ptr::null(), |b| b.ptr().cast_const());
     need(q, rows * N_HEADS * DK * 2, "qsa stage q")?;
     let qp = q.ptr();
     need(kraw, rows * DK * 2, "qsa stage kraw")?;
     let kp = kraw.ptr();
-    CudaError::check(unsafe { ffi::gb_qsa_stage(qk.ptr(), qw.ptr(), positions.ptr(), qp, kp, rows as i32, eps, theta, st.raw()) })
+    CudaError::check(unsafe {
+        ffi::gb_qsa_stage(qk.ptr(), qw.ptr(), positions.ptr(), p3, qp, kp, rows as i32, eps, theta, st.raw())
+    })
 }
 
-/// Pool every block a row of the batch completes into `pool` (f16 `[pages][64][128]`, `pages` of the KV cache).
+/// Pool every block a row of the batch completes into `pool` (f16 `[pages][64][128]`, `pages` of the KV cache). `starts` (i32
+/// `[rows][3]`) is the (T, H, W) rope position of the first token of the block each row sits in; it is read for the rows that complete one.
 pub fn pool(
     kraw: &DevBuf,
     ring: &DevBuf,
     kw: &DevBuf,
     b: &Seqs<'_>,
+    starts: &DevBuf,
     table: &BlockTable,
     pool: &mut DevBuf,
     pages: usize,
@@ -127,6 +135,7 @@ pub fn pool(
     need(ring, slots * ring_len * DK * 2, "qsa pool ring")?;
     need(kw, DK * 4, "qsa pool k norm")?;
     need(b.positions, b.rows * 4, "qsa pool positions")?;
+    need(starts, b.rows * 3 * 4, "qsa pool block starts")?;
     need(b.seq_start, (b.n_seq + 1) * 4, "qsa pool seq_start")?;
     need(b.seq_slot, b.n_seq * 4, "qsa pool seq_slot")?;
     need(pool, pages * PAGE_BLOCKS * DK * 2, "qsa pool plane")?;
@@ -137,6 +146,7 @@ pub fn pool(
             ring.ptr(),
             kw.ptr(),
             b.positions.ptr(),
+            starts.ptr(),
             b.seq_start.ptr(),
             b.seq_slot.ptr(),
             b.n_seq as i32,

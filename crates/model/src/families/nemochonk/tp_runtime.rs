@@ -646,30 +646,17 @@ pub struct Rank<B> {
     b: B,
     /// The follower's copy of the slots' texts (rank 0's is the [`Group`]'s).
     texts: Texts,
-    /// The failure the ranks' transport has recorded, if any ([`Rank::watched`]).
-    failed: Box<dyn Fn() -> Option<String> + Send>,
 }
 
 impl<B: RankBackend> Rank<B> {
     pub fn new(b: B) -> Self {
-        Self { b, texts: Texts::default(), failed: Box::new(|| None) }
+        Self { b, texts: Texts::default() }
     }
 
-    /// Asks `failed` after every call what the ranks' transport recorded. An exchange that fails ends without the peer's part,
-    /// and the kernels behind it compute on whatever its buffer held; nothing in the call's own result says so. The watchdog asks
-    /// the same twice a second ([`lockstep::TpLeader::on_comm_health`]), which is late for a step: its tokens would be sampled
-    /// and sent.
-    pub fn watched(mut self, failed: impl Fn() -> Option<String> + Send + 'static) -> Self {
-        self.failed = Box::new(failed);
-        self
-    }
-
-    /// Runs one call on the backend and takes the error it left. A fatal one ends the group, and so does an exchange that failed.
+    /// Runs one call on the backend and takes the error it left. A fatal one ends the group, and so does an exchange that failed: its
+    /// kernels leave no error, so the lockstep module asks the communicator behind every call ([`lockstep::HealthProbe`]).
     fn run<T: Digest>(&mut self, f: impl FnOnce(&mut B) -> T) -> Result<Done<T>, ModelError> {
         let out = f(&mut self.b);
-        if let Some(why) = (self.failed)() {
-            return Err(ModelError::StateLost(format!("an exchange between the ranks failed: {why}")));
-        }
         let error = self.b.take_error();
         if let Some(e) = error.as_ref().filter(|e| e.fatal) {
             return Err(ModelError::StateLost(e.message.clone()));

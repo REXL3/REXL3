@@ -473,7 +473,7 @@ fn tcp_stalled_and_trickled_bodies_give_their_reservation_back_and_a_body_in_pie
     assert_eq!(post(&s, "/v1/chat/completions", chat_body(json!({"max_tokens":1}))).status, 200);
     for c in &mut stalled {
         let r = read_response(c);
-        assert!(r.starts_with("HTTP/1.1 408"), "{r}");
+        assert!(r.starts_with("HTTP/1.1 408") && r.contains("\"code\":\"request_timeout\""), "{r}");
         assert!(r.contains("request_timeout") && r.contains("--body-read-timeout"), "{r}");
     }
     // a trickle (a byte every 300 ms, never silent for the timeout) is cut once the head start is over

@@ -18,6 +18,7 @@ use super::memory::{
     drafter_ring_bytes_per_slot, kv_page_bytes, kv_plane_page_bytes, logit_rows, scratch_planned_bytes, state_bytes_per_seq,
     tree_table_bytes, tree_window_bytes,
 };
+use super::pool::{PagePool, GUARD_PAGES};
 use gb_cuda::rt::{CudaError, DevBuf, Stream};
 
 pub use super::memory::{PAGE_TOKENS, SWA_RING_PAGES, SWA_RING_TOKENS, TAPS};
@@ -68,11 +69,14 @@ pub struct State {
     pub slots: usize,
     pub max_ctx: usize,
     pub max_pages: usize,
-    /// Full-attention K/V pools (6 layers each, BF16, `max_pages` pages a slot).
+    /// Full-attention K/V pools (6 layers each, BF16, `max_pages` pages a slot; of a shared pool [`PagePool::pages`] and the guard page).
     pub full_k: Vec<DevBuf>,
     pub full_v: Vec<DevBuf>,
     /// Block table for the full-attention layers, i32 `[slots, max_pages]`.
     pub full_block_table: DevBuf,
+    /// Who holds which page of a pool the slots and the prefix cache share (`--prefix-cache pool`, [`super::pool`]); `None`: every slot owns
+    /// `max_pages` pages and the table never changes.
+    pub pool: Option<PagePool>,
     /// Sliding-window K/V rings (5 layers each, BF16, 2 ring pages a slot).
     pub swa_k: Vec<DevBuf>,
     pub swa_v: Vec<DevBuf>,
@@ -117,10 +121,28 @@ impl State {
         Self::modelled_bytes(cfg, slots, max_ctx, false) + Self::block_table_bytes(slots, max_ctx)
     }
 
+    /// Bytes [`State::alloc_pooled`] holds beyond [`State::planned_bytes`]: the pool's pages past the slots' windows
+    /// ([`PagePool::pages`]) and its guard page.
+    pub fn pool_extra_bytes(cfg: &Lfm3Config, slots: usize, max_ctx: usize) -> u64 {
+        let max_pages = Self::pages_for(max_ctx);
+        (PagePool::pages(slots, max_pages) - slots * max_pages + GUARD_PAGES) as u64 * kv_page_bytes(cfg)
+    }
+
+    /// Every slot owns its window's pages.
     pub fn alloc(cfg: &Lfm3Config, slots: usize, max_ctx: usize) -> Result<Self, CudaError> {
+        Self::alloc_with(cfg, slots, max_ctx, false)
+    }
+
+    /// The slots' windows are one pool the prefix cache's entries share ([`super::pool`]).
+    pub fn alloc_pooled(cfg: &Lfm3Config, slots: usize, max_ctx: usize) -> Result<Self, CudaError> {
+        Self::alloc_with(cfg, slots, max_ctx, true)
+    }
+
+    fn alloc_with(cfg: &Lfm3Config, slots: usize, max_ctx: usize, pooled: bool) -> Result<Self, CudaError> {
         let max_pages = Self::pages_for(max_ctx);
         let plane_page = kv_plane_page_bytes(cfg) as usize;
-        let full_layer_bytes = slots * max_pages * plane_page;
+        let pages = if pooled { PagePool::pages(slots, max_pages) + GUARD_PAGES } else { slots * max_pages };
+        let full_layer_bytes = pages * plane_page;
         let mut full_k = Vec::with_capacity(cfg.full_attn_count());
         let mut full_v = Vec::with_capacity(cfg.full_attn_count());
         for _ in 0..cfg.full_attn_count() {
@@ -143,6 +165,9 @@ impl State {
                 swa_bt[s * max_pages + p] = (s * SWA_RING_PAGES + (p % SWA_RING_PAGES)) as i32;
             }
         }
+        if pooled {
+            full_bt = PagePool::empty_table(slots, max_pages);
+        }
         let full_block_table = DevBuf::from_slice(&full_bt)?;
         let swa_block_table = DevBuf::from_slice(&swa_bt)?;
 
@@ -160,7 +185,11 @@ impl State {
             + islands(&conv_state)
             + full_block_table.bytes() as u64
             + swa_block_table.bytes() as u64;
-        debug_assert_eq!(total_bytes, Self::planned_bytes(cfg, slots, max_ctx), "State allocation differs from planned bytes");
+        debug_assert_eq!(
+            total_bytes,
+            Self::planned_bytes(cfg, slots, max_ctx) + if pooled { Self::pool_extra_bytes(cfg, slots, max_ctx) } else { 0 },
+            "State allocation differs from planned bytes"
+        );
         Ok(Self {
             slots,
             max_ctx,
@@ -168,6 +197,7 @@ impl State {
             full_k,
             full_v,
             full_block_table,
+            pool: pooled.then(|| PagePool::new(slots, max_pages)),
             swa_k,
             swa_v,
             swa_block_table,
@@ -179,7 +209,8 @@ impl State {
         })
     }
 
-    /// Clear `slot`'s short-convolution histories, DFlash2 context ring and sequence counters (called on new prompt / release).
+    /// Clear `slot`'s short-convolution histories, DFlash2 context ring and sequence counters (called on new prompt / release), and give
+    /// back its pages of a shared pool.
     pub fn clear_slot(&mut self, slot: usize, cfg: &Lfm3Config, st: &Stream) -> Result<(), CudaError> {
         if slot >= self.slots {
             return Err(CudaError(1));
@@ -187,6 +218,9 @@ impl State {
         self.seq_lens[slot] = 0;
         self.pending_rows[slot] = 0;
         self.dflash_absorbed[slot] = 0;
+        if let Some(p) = self.pool.as_mut() {
+            p.free_slot(slot);
+        }
         let conv_stride = cfg.conv_l_cache.saturating_sub(1) * cfg.hidden * 2;
         let z_conv = vec![0u8; conv_stride];
         for b in &self.conv_state {

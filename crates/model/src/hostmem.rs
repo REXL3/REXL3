@@ -305,7 +305,7 @@ pub fn allocation_refusal(
             gib(floor)
         )
     } else {
-        "the host still reports enough, so the driver refused memory the kernel says it can reclaim; run tools/alloc_probe.cu to check that cudaMalloc still takes the page cache back".to_string()
+        "the host still reports enough, so the driver refused memory the kernel says it can reclaim, also when it was asked again for 2.5 s: start once more, and if it happens every time run tools/alloc_probe.cu to check that cudaMalloc still takes the page cache back".to_string()
     };
     format!(
         "could not allocate {what} ({:.2} GiB planned): {err}; MemAvailable was {:.1} GiB when the plan was made and is {:.1} GiB now (MemFree {:.1}, cache {:.1}): {cause}; free memory on this box, or start with fewer --slots or a smaller --kv-tokens",

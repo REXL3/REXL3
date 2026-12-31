@@ -21,8 +21,8 @@ use crate::loadstats::{self, Component};
 use crate::memory::VisionOptions;
 use crate::pack::PackError;
 use crate::plan::{
-    choose_slots, largest_viable_slots, plan_memory_cached_windowed, plan_memory_pool_cached_reserved, CacheRequest, MemoryPlan,
-    PlanError, SlotChoice, MIN_TOKENS_PER_SLOT, POOL_UNPROVEN_SPARE_BYTES,
+    choose_slots, largest_viable_slots, plan_memory_cached_windowed, plan_memory_pool_cached_reserved, pool_snapshot_purchase,
+    CacheRequest, MemoryPlan, PlanError, SlotChoice, MIN_TOKENS_PER_SLOT,
 };
 use crate::serve::{allocation_error, gib, interactive_prefix_config_from_env, mem_available, memory_options, ServeOptions};
 use gb_engine::{boot, Drafter, Engine, EngineConfig, NoDrafts};
@@ -119,13 +119,18 @@ fn refusal_text(
     }
 }
 
+/// What one node's pool-page cache keeps free of the spare, beyond the cache margin, when it buys more than the window rule's few snapshots. A
+/// start on one node allocates less than it plans (`docs/PREFIX_CACHE.md`, "The pool-page cache"), so it needs a quarter of a rank's reserve.
+pub const ONE_NODE_UNPROVEN_SPARE_BYTES: u64 = 1 << 30;
+
 /// The plan of `--prefix-cache pool`, of one node and of each rank of a group: the cache's entries keep the pool's idle pages, so it plans
 /// snapshot slots and no pages of its own. One slot only: the one-slot CUDA graph budget (`GraphBudget::for_boot`) prices this mode's graph
 /// caches, and no other count has one.
 ///
 /// With `buy`, the window rule's few snapshots (8) come from whatever spare there is. More of them, up to what the pool can keep
-/// (`WindowRule::pool_wanted_slots`), come only from what stays free past [`POOL_UNPROVEN_SPARE_BYTES`]: a GLM boot allocates past its plan,
-/// and a tight rank (RED-SNOW at 524,288 tokens: under 4 GiB spare) needs that room. The KV pool is the same either way.
+/// (`WindowRule::pool_wanted_slots`), come only from what stays free past `unproven` bytes: [`POOL_UNPROVEN_SPARE_BYTES`] for a rank of a
+/// group, whose boot allocates past its plan (RED-SNOW at 524,288 tokens: under 4 GiB spare), and [`ONE_NODE_UNPROVEN_SPARE_BYTES`] for one
+/// node. The KV pool is the same either way.
 #[allow(clippy::too_many_arguments)]
 pub fn pool_plan(
     profile: &MemoryProfile,
@@ -137,6 +142,7 @@ pub fn pool_plan(
     snapshot_bytes: u64,
     window_tokens: u64,
     buy: bool,
+    unproven: u64,
 ) -> Result<MemoryPlan, PlanError> {
     if slots != 1 {
         return Err(PlanError::PoolCacheNeedsOneSlot { slots });
@@ -156,8 +162,47 @@ pub fn pool_plan(
             reserve,
         )
     };
-    let (few, many) = (past(0)?, past(POOL_UNPROVEN_SPARE_BYTES)?);
+    let (few, many) = (past(0)?, past(unproven)?);
     Ok(if many.cache.snapshot_slots > few.cache.snapshot_slots { many } else { few })
+}
+
+/// The saved states one node's pool-page cache wants whatever they cost. The window rule's count takes at most half of the pool's bytes, and a
+/// DFlash2 draft's window makes each of GLM's states a quarter larger: a pool of 294,912 tokens held the pages of ten conversations and nine states.
+pub const ONE_NODE_POOL_STATES: u64 = 16;
+
+/// How many more states one node buys for a plan that holds `held` of them and leaves `spare_bytes`: up to [`ONE_NODE_POOL_STATES`] in all, and
+/// only from what the reserve ([`ONE_NODE_UNPROVEN_SPARE_BYTES`] and the cache margin) leaves of the spare before any state was bought.
+fn one_node_more_states(held: u64, spare_bytes: u64, snapshot_bytes: u64) -> u64 {
+    let bought = held.saturating_sub(gb_sched::prefix::MIN_CACHE_SNAPSHOT_SLOTS);
+    let spare = spare_bytes.saturating_add(bought.saturating_mul(snapshot_bytes));
+    pool_snapshot_purchase(spare, ONE_NODE_UNPROVEN_SPARE_BYTES, snapshot_bytes, ONE_NODE_POOL_STATES).saturating_sub(bought)
+}
+
+/// [`pool_plan`] for one node: where the window rule wants fewer than [`ONE_NODE_POOL_STATES`] states, the spare buys more
+/// ([`one_node_more_states`]). `rounded_off` is the free memory that rounding to a GiB leaves out of `free`: it counts here as spare, or two starts
+/// that read 13.9 and 14.1 GiB would keep eight states and thirteen. The KV pool is the same.
+#[allow(clippy::too_many_arguments)]
+pub fn one_node_pool_plan(
+    profile: &MemoryProfile,
+    free: u64,
+    floor: u64,
+    slots: usize,
+    kv_tokens_cap: u64,
+    vision_reserve: u64,
+    snapshot_bytes: u64,
+    window_tokens: u64,
+    buy: bool,
+    rounded_off: u64,
+) -> Result<MemoryPlan, PlanError> {
+    let unproven = ONE_NODE_UNPROVEN_SPARE_BYTES;
+    let mut plan =
+        pool_plan(profile, free, floor, slots, kv_tokens_cap, vision_reserve, snapshot_bytes, window_tokens, buy, unproven)?;
+    if buy {
+        let more = one_node_more_states(plan.cache.snapshot_slots as u64, plan.spare_bytes + rounded_off, snapshot_bytes);
+        plan.cache.snapshot_slots += more as usize;
+        plan.spare_bytes -= more * snapshot_bytes;
+    }
+    Ok(plan)
 }
 
 /// The engine's plan for `slots` slots. The features of the images in flight (`vision`: the tower is loaded) are the one vision cost that is not allocated
@@ -175,6 +220,7 @@ fn plan_for_slots(
     snapshot_bytes: u64,
     window_tokens: u64,
     pool: bool,
+    rounded_off: u64,
 ) -> Result<MemoryPlan, PlanError> {
     let features = match vision {
         Some(v) => profile.vision_reserve_bytes(0, v.concurrent_images(slots))?,
@@ -183,7 +229,18 @@ fn plan_for_slots(
     if pool {
         // `REXL3_GLM_PLAN_PRICE_UNMODELLED=1`: the minimum snapshot slots, none bought from the spare
         let buy = !memory::price_unmodelled().map_err(|e| PlanError::Memory(gb_sched::MemoryError::Inconsistent(e)))?;
-        return pool_plan(profile, free, floor, slots, kv_tokens_cap, features, snapshot_bytes, window_tokens, buy);
+        return one_node_pool_plan(
+            profile,
+            free,
+            floor,
+            slots,
+            kv_tokens_cap,
+            features,
+            snapshot_bytes,
+            window_tokens,
+            buy,
+            rounded_off,
+        );
     }
     // the cache is sized from the window, for `auto` and an explicit `--prefix-cache-mib` alike: the pages of one full window before anything else
     // (`docs/PREFIX_CACHE_SIZING.md` section 5)
@@ -388,6 +445,7 @@ pub fn build_engine(o: &ServeOptions) -> Result<GlmEngine, ModelError> {
     // the unified-memory rule above on the GB10; a discrete GPU plans from the smaller of its free bytes and MemAvailable
     let integrated = hostmem::device_integrated();
     let free = hostmem::planning_free_on(cuda_free, host.as_ref(), integrated);
+    let rounded_off = hostmem::planning_free_exact_on(cuda_free, host.as_ref(), integrated).saturating_sub(free);
     eprintln!("{}", hostmem::memory_view_line_on(cuda_free, host.as_ref(), o.floor_bytes, integrated));
     // what the KV pool and the cache are planned from: the free memory less what is still to be allocated outside them (the draft head)
     let room = free.saturating_sub(draft_head);
@@ -413,6 +471,7 @@ pub fn build_engine(o: &ServeOptions) -> Result<GlmEngine, ModelError> {
             snapshot_bytes,
             o.max_model_len as u64,
             o.prefix_pool,
+            rounded_off,
         )
     };
     // the slot count: the one asked for, or (the default, `--slots` not given) the most the box holds; an explicit count is never changed
@@ -822,6 +881,30 @@ mod tests {
         assert!(super::super::model::row_records_refusal_for(false, false).is_none());
     }
 
+    /// GLM-5.3-Flash with its DFlash2 draft and a pool of 294,912 tokens on a GB10 with 121.7 GiB: 2.9 GiB spare beside nine states of 181 MiB.
+    #[test]
+    fn one_node_buys_the_states_of_ten_conversations_from_the_spare_its_reserve_leaves() {
+        const GIB: u64 = 1 << 30;
+        let (state, least) = (189_579_264, gb_sched::prefix::MIN_CACHE_SNAPSHOT_SLOTS);
+        let more = one_node_more_states(9, 29 * GIB / 10, state);
+        assert!((4..=6).contains(&more), "{more}");
+        // the same count, however many of them the plan already holds
+        for held in least..=9 {
+            let spare = 29 * GIB / 10 + (9 - held) * state;
+            assert_eq!(held + one_node_more_states(held, spare, state), 9 + more, "{held} held");
+        }
+        // never more than sixteen in all, none from what the reserve keeps free, none taken away from a plan that holds more
+        assert_eq!(one_node_more_states(9, 100 * GIB, state), 7);
+        assert_eq!(one_node_more_states(least, ONE_NODE_UNPROVEN_SPARE_BYTES, state), 0);
+        assert_eq!((one_node_more_states(8, 0, state), one_node_more_states(23, 100 * GIB, state)), (0, 0));
+        for tenth in 0..200 {
+            let (spare, kept) =
+                (tenth * GIB / 10, ONE_NODE_UNPROVEN_SPARE_BYTES + gb_sched::prefix::cache_margin_bytes(tenth * GIB / 10));
+            let more = one_node_more_states(least, spare, state);
+            assert!(more == 0 || spare - more * state >= kept, "{more} states from {spare} bytes");
+        }
+    }
+
     /// The draft head's plan is its parts at the default vocabulary (555 strips: the 512 prefix strips, the numeric block, the last strip): the
     /// strip copy's own size function (`Exl3Weights::select_strips_bytes`, tested against the copy on a GPU in `gb-cuda`'s `exl3_split.rs`), the
     /// decode workspace at 128 rows, the fp16 logits and the column map.
@@ -868,7 +951,7 @@ mod tests {
     /// The engine's plan for a given count at a given free memory, as `build_engine` makes it.
     fn plan_at(free: u64) -> impl Fn(usize) -> Result<MemoryPlan, PlanError> {
         let (profile, vision) = shipped();
-        move |slots| plan_for_slots(&profile, vision, free, FLOOR, CAP, slots, CacheRequest::Off, 0, CAP, false)
+        move |slots| plan_for_slots(&profile, vision, free, FLOOR, CAP, slots, CacheRequest::Off, 0, CAP, false, 0)
     }
 
     /// `--prefix-cache pool` is one slot in GLM: its graph caches are priced by the one-slot CUDA graph budget (`GraphBudget::for_boot`), so a
@@ -880,7 +963,8 @@ mod tests {
             return;
         }
         let (profile, vision) = shipped();
-        let at = |slots| plan_for_slots(&profile, vision, 115 << 30, FLOOR, CAP, slots, CacheRequest::Off, 70 << 20, CAP, true);
+        let at =
+            |slots| plan_for_slots(&profile, vision, 115 << 30, FLOOR, CAP, slots, CacheRequest::Off, 70 << 20, CAP, true, 0);
         assert_eq!(at(2).unwrap_err(), PlanError::PoolCacheNeedsOneSlot { slots: 2 });
         assert_eq!(at(1).unwrap().cache.page_blocks, 0, "one slot is the pool GLM plans, with no pages of its own");
     }

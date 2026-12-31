@@ -108,6 +108,20 @@ pub enum FailKind {
     Backpressure,
 }
 
+impl FailKind {
+    /// The word the request log uses (`observability::RequestLine`).
+    pub fn word(self) -> &'static str {
+        match self {
+            FailKind::Engine => "engine_error",
+            FailKind::QueueTimeout => "queue_timeout",
+            FailKind::Shutdown => "shutdown",
+            FailKind::EngineDown => "engine_down",
+            FailKind::RequestTimeout => "request_timeout",
+            FailKind::Backpressure => "backpressure",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SeqError {
     pub kind: FailKind,
@@ -229,6 +243,8 @@ pub struct Metrics {
     decision_score_supported: std::sync::atomic::AtomicBool,
     /// Whether the engine applies non-neutral sampling penalties (its backend reads full logits rows back): set once at boot.
     penalties_applied: std::sync::atomic::AtomicBool,
+    /// Whether the engine holds a reply to a token constraint (its backend reads full logits rows back): set once at boot.
+    constraints_applied: std::sync::atomic::AtomicBool,
     pub observability: crate::observability::Observability,
     /// Requests admitted to the engine (they got a slot).
     pub requests: AtomicU64,
@@ -294,13 +310,18 @@ impl Metrics {
     pub fn request_limit(&self) -> Option<u64> {
         Some(self.request_limit.load(Ordering::Acquire)).filter(|&n| n > 0)
     }
-    /// The limit a client should plan against: the engine's, never above the configured `window`; the window until the engine has said.
     /// Whether this server applies non-neutral sampling penalties (`presence_penalty`, `frequency_penalty`, `repetition_penalty`,
     /// `logit_bias`): its backend reads full logits rows back. False until the engine is built.
     pub fn penalties_applied(&self) -> bool {
         self.penalties_applied.load(Ordering::Acquire)
     }
+    /// Whether this server holds a reply to a format (`response_format`, a forced `tool_choice`): its backend reads full logits rows back.
+    /// False until the engine is built.
+    pub fn constraints_applied(&self) -> bool {
+        self.constraints_applied.load(Ordering::Acquire)
+    }
 
+    /// The limit a client should plan against: the engine's, never above the configured `window`; the window until the engine has said.
     pub fn effective_limit(&self, window: usize) -> usize {
         self.request_limit().map_or(window, |n| (n as usize).min(window))
     }
@@ -730,6 +751,7 @@ pub fn spawn_with(make: Box<dyn FnOnce() -> Box<dyn ServeEngine> + Send>, cfg: R
                 *m.score_rows_refusal.lock().unwrap_or_else(|e| e.into_inner()) = engine.score_rows_refusal();
                 m.decision_score_supported.store(engine.decision_score_supported(), Ordering::Release);
                 m.penalties_applied.store(penalties.is_ok(), Ordering::Release);
+                m.constraints_applied.store(engine.validate_constraint().is_ok(), Ordering::Release);
                 snapshot(engine.as_ref(), &m);
                 m.set_request_limit(engine.request_limit()); // before the server turns ready: no accepted request sees the window alone
                 gb_engine::boot::mark("ready", None);
@@ -1406,7 +1428,11 @@ fn enqueue(
     if let Some(e) = penalties.as_ref().and_then(|p| engine.validate_penalties(p).err()) {
         return refuse(ack, Refusal::Rejected(e));
     }
-    // and so is a request for no top_k cutoff on an engine that cannot serve it exactly (where the cutoff could change a token)
+    // and so is a reply held to a format on an engine that cannot choose among all the allowed tokens
+    if let Some(e) = constraint.as_ref().and_then(|_| engine.validate_constraint().err()) {
+        return refuse(ack, Refusal::Rejected(e));
+    }
+    // and a request for no top_k cutoff on an engine that cannot serve it exactly (where the cutoff could change a token)
     if uncapped && constraint.is_none() && gb_sampling::uncapped::applies(&req.sampling) {
         if let Err(e) = engine.validate_uncapped() {
             return refuse(ack, Refusal::Rejected(e));

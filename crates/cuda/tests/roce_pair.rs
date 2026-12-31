@@ -34,11 +34,15 @@
 //! (h) two users of ONE size class (lane T, per-user site lists): a transport with two 8 MiB sites, user A's zero-copy swaps on one
 //!     stream and user B's standalone swaps on another, interleaved differently on the two ranks, every byte checked (each user's
 //!     site keeps its own order and parity; `site_for_among` picks within a user's ids).
+//! (i) the DeepSeek-V4.1 prompt slice's exchanges: two in-place halves on two sites, then an in-place sum twice their size at the
+//!     second one, published on a side stream while the main one writes and reads the halves; four layers of two sizes queued with
+//!     no host wait between them, so every reuse of a half is ordered by the streams alone, every byte checked.
 #![allow(clippy::needless_range_loop)]
 
-use gb_cuda::graph::Graph;
+use gb_cuda::graph::{fork, join, spin, Graph};
 use gb_cuda::nccl::{NcclComm, NcclUniqueId};
 use gb_cuda::roce::{self, RoceComm, RoceConfig};
+use gb_cuda::rt::Event;
 use gb_cuda::{device_available, CudaError, DevBuf, Stream};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -744,6 +748,65 @@ fn roce_pair_against_nccl_graphs_and_failures() {
             "roce_pair rank {rank}: (h) two users of one size class (8 MiB sites {site_a} / {site_b}): {K} zero-copy + {K} standalone swaps of \
              6 MiB on two streams, interleaved differently on the two ranks: every byte right"
         );
+    }
+
+    // ---- (i) the DeepSeek-V4.1 prompt slice's exchanges in place: two sites, one of them with two sizes, two streams ----------------
+    {
+        const MIB: usize = 1 << 20;
+        // (bytes of an `olora` half, bytes of the partial sums) a layer: a full slice, a short last one, and full ones again
+        const LAYERS: [(usize, usize); 4] =
+            [(16 * MIB, 40 * MIB), (2 * MIB, 5 * MIB), (16 * MIB, 40 * MIB), (16 * MIB, 40 * MIB)];
+        let rc = transport_caps(rank, &cfg, &mut side, &[16 * MIB, 40 * MIB]);
+        let (first, second) = (0, 1);
+        let total: usize = LAYERS.iter().map(|&(h, s)| 2 * h + s).sum();
+        let mine = bytes_of(&words(0xD5E0 + rank as u64, total / 4), total);
+        let theirs = bytes_of(&words(0xD5E0 + (1 - rank) as u64, total / 4), total);
+        let send = ck(DevBuf::from_slice(&mine), "upload");
+        let mut got = ck(DevBuf::zeroed(total), "out");
+        let wire = ck(Stream::new_nonblocking(), "side stream");
+        let (ready, done) = (ck(Event::new(), "event"), ck(Event::new(), "event"));
+        ck(gb_cuda::rt::device_sync(), "sync");
+        side.barrier();
+        let publish = |site: usize, bytes: usize| {
+            ck(fork(&st, &wire, &ready), "fork");
+            ck(rc.exchange(site, None, None, bytes, bytes, 0, roce::Mode::None, &wire), "publish");
+        };
+        let mut at = 0;
+        for (layer, (half, sum)) in LAYERS.into_iter().enumerate() {
+            // the ranks take turns at being late, so that each waits for the other's halves
+            if (layer + rank) % 2 == 0 {
+                ck(spin(&st, 8_000_000), "spin");
+            }
+            let (a_at, b_at, s_at) = (at, at + half, at + 2 * half);
+            at += 2 * half + sum;
+            let mut a = rc.next_halves(first).expect("the first half's site");
+            ck(a[rank].copy_range_from(0, &send, a_at, half, &st), "write half A");
+            publish(first, half);
+            // half B is written while A is on the link, and A is read while B is
+            let mut b = rc.next_halves(second).expect("the second half's site");
+            ck(b[rank].copy_range_from(0, &send, b_at, half, &st), "write half B");
+            ck(join(&st, &wire, &done), "join A");
+            publish(second, half);
+            ck(got.copy_range_from(a_at, &a[1 - rank], 0, half, &st), "read half A");
+            ck(join(&st, &wire, &done), "join B");
+            ck(got.copy_range_from(b_at, &b[1 - rank], 0, half, &st), "read half B");
+            // the sums reuse B's site at once
+            let mut sums = rc.next_halves(second).expect("the sums' site");
+            ck(sums[rank].copy_range_from(0, &send, s_at, sum, &st), "write the sums");
+            publish(second, sum);
+            ck(join(&st, &wire, &done), "join the sums");
+            ck(got.copy_range_from(s_at, &sums[1 - rank], 0, sum, &st), "read the sums");
+        }
+        ck(st.sync(), "sync");
+        if let Some(e) = rc.async_error() {
+            panic!("rank {rank}: {e}");
+        }
+        let r: Vec<u8> = ck(got.to_vec(), "download");
+        assert!(r == theirs, "rank {rank}: (i) a byte of the in-place prompt exchanges is wrong");
+        let k = LAYERS.len() as u64;
+        assert_eq!(ck(rc.site_sequences(), "site sequences"), vec![k, 2 * k], "rank {rank}: the sites' device sequences");
+        side.barrier();
+        eprintln!("roce_pair rank {rank}: (i) {} in-place exchanges of {k} prompt layers on two sites: every byte right", 3 * k);
     }
     side.barrier();
     eprintln!("roce_pair rank {rank}: PASS");

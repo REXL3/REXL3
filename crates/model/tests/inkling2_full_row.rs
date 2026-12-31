@@ -3,9 +3,10 @@
 //!
 //! GPU test (`#[ignore]`, needs `REXL3_INKLING2_DIR` and a CUDA device; run with `-- --ignored --nocapture`). A step of this family runs
 //! several passes (a batched pass for the one-row requests, then one pass per other request, a long one in pieces), each overwriting the
-//! head buffer, so a watched slot's rows are downloaded to the host as its passes emit them. Slots 1-3 are watched
-//! (`Backend::watch_full_rows`, as the engine does for a penalised request); slot 0 is a neutral request in the same bursts and steps:
-//! its reads are refused and it makes no host copy (the copy count is exactly one per watched prompt and per watched step row).
+//! head buffer, so a watched slot's rows are downloaded to the host before the next pass of the step overwrites them; the last pass's rows
+//! are read from the buffer. Slots 1-3 are watched (`Backend::watch_full_rows`, as the engine does for a penalised request or one held to
+//! a format); slot 0 is a neutral request in the same bursts and steps: its reads are refused and it makes no host copy (the copy count is
+//! exactly one per watched prompt and per watched step row that a later pass overwrote).
 //! Covered, at 64 candidates:
 //! * prompt last rows: four prompts in ONE `prefill_slices` call, read after it;
 //! * one-row decode steps at C=4 (the batched pass) and C=1 (the per-request pass);
@@ -56,6 +57,31 @@ fn ids(seed: u64, n: usize, vocab: u32) -> Vec<u32> {
             1000 + (x % u64::from(vocab - 2000)) as u32
         })
         .collect()
+}
+
+/// A pass that wrote the head's output without looking first would destroy rows a request may still read, on a step nobody tests.
+#[test]
+fn every_pass_that_writes_the_head_first_keeps_the_rows_in_it() {
+    let model = include_str!("../src/families/inkling2_loop/model.rs");
+    let body = |start: &str| {
+        let rest = &model[model.find(start).unwrap_or_else(|| panic!("{start} not found"))..];
+        let end = ["\n    pub fn ", "\n    fn "].iter().filter_map(|p| rest[1..].find(p)).min().unwrap();
+        &rest[..end + 1]
+    };
+    // `head_body` writes it; it runs in a decode pass (a captured graph, or eagerly) and in the eager pass of `forward_piece`
+    assert_eq!(model.matches(".head_body(").count(), 3);
+    assert_eq!(model.matches("decode_pass_graphed(").count(), 3, "defined, and run by the two passes below");
+    for (pass, keep) in [
+        ("    fn forward_piece(", "if emit {\n            self.before_head()?;"),
+        ("    pub fn decode_rows(", "self.before_head()?;"),
+    ] {
+        let b = body(pass);
+        let first = ["decode_pass_graphed(", ".head_body("].iter().filter_map(|w| b.find(w)).min().unwrap();
+        assert!(
+            b.find(keep).unwrap_or_else(|| panic!("{pass} keeps nothing")) < first,
+            "{pass} writes the head before it keeps its rows"
+        );
+    }
 }
 
 #[test]
@@ -131,7 +157,6 @@ fn full_row_matches_device_candidates() {
                 refusals += 1;
                 continue;
             }
-            want_copies += 1;
             let full =
                 check(be.full_row(RowAt::Step { req: i, row: 0 }), &out[i][0], vocab, &format!("decode round {round}, slot {s}"));
             ties += ties_in_top(&full, CAND);
@@ -167,7 +192,6 @@ fn full_row_matches_device_candidates() {
                     refusals += 1;
                     continue;
                 }
-                want_copies += 1;
                 let full = check(
                     be.full_row(RowAt::Step { req: i, row: j }),
                     cand,
@@ -178,6 +202,9 @@ fn full_row_matches_device_candidates() {
                 checked += 1;
             }
         }
+        // one pass a window, in the requests' order: all but the last one's rows were overwritten
+        want_copies += 5 * active[..active.len() - 1].iter().filter(|&&s| s != NEUTRAL).count() as u64;
+        assert_eq!(be.full_row_copies(), want_copies, "host copies after verify round {round}");
         for (i, &s) in active.iter().enumerate() {
             be.commit(s, 1);
             assert!(be.take_error().is_none(), "rollback of slot {s} failed");
@@ -188,7 +215,7 @@ fn full_row_matches_device_candidates() {
     assert_eq!(
         be.full_row_copies(),
         want_copies,
-        "host copies: one per watched prompt and watched step row, none for the neutral slot"
+        "host copies: one per watched prompt and per watched step row a later pass overwrote, none for the neutral slot"
     );
     eprintln!(
         "inkling2 full rows: {checked} rows matched (vocab {vocab}, top-{CAND}; {ties} tied neighbours in those tops); dspark {has_ds}; \

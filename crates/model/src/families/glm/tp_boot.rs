@@ -102,6 +102,13 @@ pub fn abort_group_comm() {
     }
 }
 
+/// The communicator's health as every rank asks it after a step and the lockstep watchdog polls it (`TpComm::async_error`), `None`
+/// before a communicator exists.
+pub fn group_comm_health() -> Option<String> {
+    let c = GROUP_COMM.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    c.and_then(|c| c.async_error())
+}
+
 /// The flags byte rank 0 appends to the NCCL unique id, checked by every follower before it acknowledges: the expert rule
 /// (`1` = `ExpertOwnership::range`, the only one built). A rank that would own other experts never joins.
 const FLAG_RANGE: u8 = 1;
@@ -747,7 +754,9 @@ pub fn rank_pool_plan(
     buy: bool,
 ) -> Result<MemoryPlan, PlanError> {
     let entry = snapshot_bytes + draft_window;
-    let mut p = super::engine::pool_plan(profile, free, floor, slots, kv_cap, vision_reserve, entry, window_tokens, buy)?;
+    let unproven = crate::plan::POOL_UNPROVEN_SPARE_BYTES;
+    let mut p =
+        super::engine::pool_plan(profile, free, floor, slots, kv_cap, vision_reserve, entry, window_tokens, buy, unproven)?;
     p.cache.snapshot_bytes = snapshot_bytes;
     p.spare_bytes += p.cache.snapshot_slots as u64 * draft_window;
     Ok(p)
@@ -1119,6 +1128,7 @@ pub fn build_leader(
         },
     )?;
     leader.on_group_lost(Box::new(abort_group_comm));
+    leader.on_comm_health(Arc::new(group_comm_health));
     boot::mark("tp_group_ready", None);
     eprintln!("rexl3 event=tp_group_ready family=glm ranks={} boot_s={:.1}", tp_o.ranks, t0.elapsed().as_secs_f64());
     // speculation as one node runs it (`engine::build_engine`): the backend's drafters with drafting on and a drafting `--spec`
@@ -1300,6 +1310,7 @@ pub fn follow(ctx: &BuildCtx<'_>) -> Result<(), ModelError> {
     let mut fc = FollowerConfig::new(t).with_rank(tp_o.rank);
     fc.stop = crate::serve::follower_stop_flag();
     fc.abort_hook = Some(Box::new(abort_group_comm));
+    fc.health = Some(Arc::new(group_comm_health));
     let rank = tp_o.rank;
     fc.on_progress = Some(Box::new(move |s| {
         eprintln!(
@@ -1868,6 +1879,7 @@ mod tests {
                         snap,
                         window as u64,
                         true,
+                        crate::plan::POOL_UNPROVEN_SPARE_BYTES,
                     )
                     .unwrap();
                     assert_eq!(off.free_after_weights, free, "{tag}");

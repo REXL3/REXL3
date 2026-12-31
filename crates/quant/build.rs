@@ -15,6 +15,11 @@ use std::{env, fs};
 #[path = "../cuda/kernel_build.rs"]
 mod kernel_build;
 
+/// The server's build script, for its commit stamp only: both programs of one build name the same commit.
+#[allow(dead_code)]
+#[path = "../server/build.rs"]
+mod server_build;
+
 /// gb-cuda's base flags (crates/cuda/build.rs); per-file additions come from the file's first line.
 const NVCC_FLAGS: &[&str] = &["-c", "-O3", "--std=c++17", "-Xcompiler", "-fPIC", "-lineinfo", "-I", "csrc"];
 
@@ -70,7 +75,24 @@ fn find_cuda() -> Option<PathBuf> {
         .find(|p| p.join("bin/nvcc").exists())
 }
 
+/// Stamps the commit this build is made from into the binary as `REXL3_COMMIT`.
+fn stamp_commit() {
+    for v in ["REXL3_COMMIT", "REXL3_BUILD_COMMIT"] {
+        println!("cargo:rerun-if-env-changed={v}");
+    }
+    println!("cargo:rerun-if-changed=../server/build.rs");
+    let crate_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let set = |name: &str| env::var(name).ok();
+    let (commit, wrong_name) = (set("REXL3_COMMIT"), set("REXL3_BUILD_COMMIT"));
+    let s = server_build::stamp::stamp(&crate_dir.join("../.."), &crate_dir, commit.as_deref(), wrong_name.as_deref());
+    for f in &s.rerun {
+        println!("cargo:rerun-if-changed={}", f.display());
+    }
+    println!("cargo:rustc-env=REXL3_COMMIT={}", s.commit);
+}
+
 fn main() {
+    stamp_commit();
     println!("cargo::rustc-check-cfg=cfg(gb_quant_no_cuda)");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=csrc");

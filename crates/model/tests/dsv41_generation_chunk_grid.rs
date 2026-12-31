@@ -188,24 +188,27 @@ fn scratch_price_charges_the_aliased_dsv4_own_block_at_every_chunk_depth() {
         let base_moe =
             MoeScratch::bytes_for(rows, cfg.moe.experts_per_token, cfg.hidden, cfg.moe.intermediate, cfg.moe.routed_experts)
                 as usize;
-        // When E4M3 cublasLt is available, `Scratch` floors the shared MoE arena to `shared_prefix_bytes + mla_need`
-        // so `mla_exl3_prefill` stays chunk-grid invariant at small chunks (`+0 B` at `rows >= 1024`).
-        let floor = if gb_cuda::exl3_linear::prefill_fp8_ok() {
-            let wq_b = gb_cuda::exl3_linear::prefill_fp8_scratch_bytes(rows, cfg.q_lora_rank, cfg.heads * cfg.head_dim);
-            if wq_b > 0 {
-                align4k(Dsv4Scratch::shared_prefix_bytes(&dcfg, rows, ctx) + wq_b)
-            } else {
-                0
-            }
-        } else {
-            0
-        };
+        // `Scratch` floors the shared MoE arena to `shared_prefix_bytes` plus the scratch the widest query projection reads
+        // prompts with, and the Dsv4-owned block to the shared expert's, so both keep one arithmetic at small chunks
+        // (`+0 B` at `rows >= 1024`; a stub build has no scratch to hold).
+        let exact =
+            |k: usize, n: usize| gb_cuda::exl3_linear::prefill_scratch_bytes(gb_cuda::fp8_linear::EXACT_PREFILL_MIN_ROWS, k, n);
+        let wq_b = exact(cfg.q_lora_rank, cfg.heads * cfg.head_dim);
+        let floor = if wq_b > 0 { align4k(Dsv4Scratch::shared_prefix_bytes(&dcfg, rows, ctx) + wq_b) } else { 0 };
+        let ffn = exact(cfg.hidden, cfg.moe.intermediate).max(exact(cfg.moe.intermediate, cfg.hidden));
         let moe = base_moe.max(floor);
+        let base_own = Dsv4Scratch::own_bytes(&dcfg, rows, ctx, base_moe, 0);
+        let floored_own = Dsv4Scratch::own_bytes(&dcfg, rows, ctx, moe, ffn);
         if rows >= 1024 {
             assert_eq!(moe, base_moe, "rows {rows} ctx {ctx}: MLA arena floor must add 0 bytes at wide chunks");
+            assert_eq!(floored_own, base_own, "rows {rows} ctx {ctx}: the shared expert's floor must add 0 bytes at wide chunks");
+        } else if rows == 512 {
+            assert_eq!(
+                Dsv4Scratch::own_bytes(&dcfg, rows, ctx, base_moe, ffn),
+                base_own,
+                "the shared expert's floor adds nothing at 512"
+            );
         }
-        let base_own = Dsv4Scratch::own_bytes(&dcfg, rows, ctx, base_moe);
-        let floored_own = Dsv4Scratch::own_bytes(&dcfg, rows, ctx, moe);
         let want_total = (want as i64 + (moe as i64 - base_moe as i64) + (floored_own as i64 - base_own as i64)) as u64;
         assert_eq!(Scratch::bytes_for(&cfg, rows, ctx), want_total, "rows {rows} ctx {ctx}: the aliased scratch price moved");
         // explicit expected `own_bytes` from the geometry: the Dsv4-owned block (`oq_olora` + `out` + `compact_idxs`,
@@ -238,7 +241,7 @@ fn scratch_price_charges_the_aliased_dsv4_own_block_at_every_chunk_depth() {
             own_block + qo_b + hd(rows * dcfg.q_lora) + hd(rows * dcfg.head_dim)
         };
         assert_eq!(
-            Dsv4Scratch::own_bytes(&dcfg, rows, ctx, moe),
+            Dsv4Scratch::own_bytes(&dcfg, rows, ctx, moe, 0),
             want_own,
             "rows {rows} ctx {ctx}: own_bytes must equal the explicit block-plus-fallback geometry"
         );

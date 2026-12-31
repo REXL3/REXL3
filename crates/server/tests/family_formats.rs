@@ -171,33 +171,60 @@ fn nemochonk_probe_dir() -> PathBuf {
     dir
 }
 
+/// Every folder under `testdata/` that holds a `config.json`, by name.
+fn config_folders() -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(fixture(""))
+        .expect("the testdata folder")
+        .map(|e| e.unwrap())
+        .filter(|e| e.path().join("config.json").is_file())
+        .map(|e| e.file_name().into_string().expect("a plain folder name"))
+        .collect();
+    names.sort();
+    names
+}
+
+/// A family added later is found through its own folder under `testdata/`, so it needs no edit here. Only a family whose probe reads more
+/// than a small folder can hold needs a `*_probe_dir` above.
 #[test]
 fn every_shipped_family_names_a_registered_chat_format() {
     let registry = Registry::global();
-    assert_eq!(registry.families().len(), 12, "a new family needs a config fixture dir listed in this test");
     let formats = FormatRegistry::builtin();
-    for dir in [
-        "qwen38",
-        "glm53",
-        "qwen_flash_next",
-        "mimo",
-        "nemotron_omni",
-        "minicpmv4_7",
-        "deepseek_v41",
-        "ling31-flash-1019",
-        "inkling2_loop",
-        "qwen4_moe",
-        "lfm3",
-        "nemochonk",
-    ] {
-        let path = match dir {
-            "nemotron_omni" => nemotron_probe_dir(),
-            "inkling2_loop" => inkling2_probe_dir(),
-            "lfm3" => lfm3_probe_dir(),
-            "nemochonk" => nemochonk_probe_dir(),
-            _ => fixture(dir),
+    // these must probe
+    let mut folders: Vec<(String, PathBuf, bool)> = [
+        ("qwen38", fixture("qwen38")),
+        ("glm53", fixture("glm53")),
+        ("qwen_flash_next", fixture("qwen_flash_next")),
+        ("mimo", fixture("mimo")),
+        ("nemotron_omni", nemotron_probe_dir()),
+        ("minicpmv4_7", fixture("minicpmv4_7")),
+        ("deepseek_v41", fixture("deepseek_v41")),
+        ("ling31-flash-1019", fixture("ling31-flash-1019")),
+        ("inkling2_loop", inkling2_probe_dir()),
+        ("qwen4_moe", fixture("qwen4_moe")),
+        ("lfm3", lfm3_probe_dir()),
+        ("nemochonk", nemochonk_probe_dir()),
+    ]
+    .into_iter()
+    .map(|(name, path)| (name.to_string(), path, true))
+    .collect();
+    // the others are found; some are fixtures of other tests and no whole model, so one that does not probe is only reported
+    for name in config_folders() {
+        if !folders.iter().any(|(known, ..)| *known == name) {
+            folders.push((name.clone(), fixture(&name), false));
+        }
+    }
+    let mut reached = std::collections::BTreeSet::new();
+    let mut refused = Vec::new();
+    for (dir, path, must_probe) in folders {
+        let (family, plan) = match registry.probe(&path) {
+            Ok(found) => found,
+            Err(e) if must_probe => panic!("{dir}: {e}"),
+            Err(e) => {
+                refused.push(format!("testdata/{dir}: {e}"));
+                continue;
+            }
         };
-        let (family, plan) = registry.probe(&path).unwrap_or_else(|e| panic!("{dir}: {e}"));
+        reached.insert(family.id());
         assert!(
             formats.by_id(plan.chat_format).is_ok(),
             "family {} names the chat format `{}`, which the server does not register",
@@ -210,4 +237,10 @@ fn every_shipped_family_names_a_registered_chat_format() {
             assert!(family.prefix_cache(), "Flash-Next prefix hooks must be wired");
         }
     }
+    let missing: Vec<_> = registry.families().iter().map(|f| f.id()).filter(|id| !reached.contains(id)).collect();
+    assert!(
+        missing.is_empty(),
+        "no fixture reaches the families {missing:?}: add testdata/<family>/ with a config.json its probe accepts. Folders that do not \
+         probe: {refused:#?}"
+    );
 }

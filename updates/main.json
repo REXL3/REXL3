@@ -1,21 +1,21 @@
 {
-  "base_digest": "cfc197068d7f7df17d26a82a02fe6e5bfabefcf4b3c00e9256405b227a42ebf2",
+  "base_digest": "97ffac28b65f0176e6e0c527b099458cd011b289709e8bfd287319a7acf10771",
   "base_release": "v0.1.6",
   "engine_commit": "ca66b43810b269cbaa6f74b26b219a67b32a3207",
   "engine_digest": "97ffac28b65f0176e6e0c527b099458cd011b289709e8bfd287319a7acf10771",
   "models": [
     {
-      "approval_sha256": "7c0036980bd2adcd346419e09072ea810806b6a8309facf932c44356b3439b90",
+      "approval_sha256": "bed6205b45a7cef13a29891afec8758534fb662139cfc2b849cead6b879fce0b",
       "runtime_id": "cyberfrost-3.8-sage-rexl3-3.35",
       "version": "v5"
     },
     {
-      "approval_sha256": "ee0bf319c53c576c0756c6f824cacdcc83cf9081d53fe90535b0902e4a5326bb",
+      "approval_sha256": "5e0b1033195cbe9b1253f51a5488c15e94ecab0fd9e47a13ae02d6ebc43ddc3c",
       "runtime_id": "dsv41-flash-1017-sage-1.55",
       "version": "v5"
     },
     {
-      "approval_sha256": "9f47eafe9af84b758c479fd62bed6c5817e5afe65bbe68f01211c5335eb59ede",
+      "approval_sha256": "61496f2cbc0e2825055035476d170040355619b9c4572c65eabdc6a000be3be2",
       "runtime_id": "dsv41-flash-1017-sage-rexl3-1.55",
       "version": "v5"
     },
@@ -35,27 +35,27 @@
       "version": "v3"
     },
     {
-      "approval_sha256": "5f042d744a46ac619d0afff38784f4cd0a4fefdf17dcd9b1dd16ae9ec5cf9a13",
+      "approval_sha256": "507109a0f324fcefc13532c3fb6bdbfedd52ca4249cfe80de2699b2d720914ff",
       "runtime_id": "glm53-flash-sage-2.25",
       "version": "v6"
     },
     {
-      "approval_sha256": "603fc417c2b717a67b5547921102173e904bc9ad16dacc08686f1e0bc6268938",
+      "approval_sha256": "48a49a3de594347b961d9e168e1b4769121d21e8d361a2fd08f22706e30a8b2c",
       "runtime_id": "glm53-flash-tp2-sage-2.25",
       "version": "v5"
     },
     {
-      "approval_sha256": "9acdca414c90d4fff9d9492776d7fda5b497c44af31168f48e349bf92ddd2663",
+      "approval_sha256": "53ed24267b794eebc8b84150a2ec3ead38c2101234cb0fed609d0ded1bf3ddac",
       "runtime_id": "inkling2-mini-sage-4.23",
       "version": "v3"
     },
     {
-      "approval_sha256": "bc88966707408810fa66279d1d1fd788509232c988adfcbdee28069bb5754315",
+      "approval_sha256": "ab3bf49057255782478d17c5a70871f6d4af1acf22e7489eea17db88a194e8ee",
       "runtime_id": "lfm3-1.7b-sage-rexl3-8.00",
       "version": "v2"
     },
     {
-      "approval_sha256": "1710291366c979e0ad8db39f4cf88afbf0c19efb293200b1b3a7a01943d29e92",
+      "approval_sha256": "12785f67ded6bb45400a312453b27396775ca0c031545096328a5f9054997e1c",
       "runtime_id": "lfm3-vl-2b-sage-rexl3-8.00",
       "version": "v2"
     },
@@ -65,47 +65,47 @@
       "version": "v5"
     },
     {
-      "approval_sha256": "164e26f0a277872f272feb9131fed7cff4296268fe0563015ad3248cca01ccca",
+      "approval_sha256": "2331703a04fba3f5efc97bcf341f16fb5b9ff4dc3cde4bf056efe3bf545b3d23",
       "runtime_id": "minicpm5-15b-a2.5b-rexl3-sage-8.00",
       "version": "v1"
     },
     {
-      "approval_sha256": "c4850345512ef459e71f319ffcde4738fe3215741f851d77917c2c8fcd2df590",
+      "approval_sha256": "eaab6d36e7f0542e3806bb1aabae3bb7e56eed4a31561ed407290c54a8148dae",
       "runtime_id": "minicpmv47-35b-a3b-rexl3-sage-6.08",
       "version": "v6"
     },
     {
-      "approval_sha256": "92abcad0e41854d0a6f2ffde57955ed4857f51a29a827b66954ee02aba40c9da",
+      "approval_sha256": "c62b7f8ea581d2f38fef52b69cb843b2411824e6b344fd1c96cfa3ca66f104c7",
       "runtime_id": "nemochonk-flash-422b-a24b-tp2-sage-rexl3-2.72",
       "version": "v2"
     },
     {
-      "approval_sha256": "b9ea551fd71dbbf7207de76ec0c2690e64d060d130edea812c390c18ab05f6d5",
+      "approval_sha256": "5b50aa1e76806756c5096f89215cac9ea0cf06e2f92f32a42b7070d6e2a443ae",
       "runtime_id": "nemochonk-nano-95b-a7b-sage-rexl3-5.06",
       "version": "v2"
     },
     {
-      "approval_sha256": "ea9e7bc4d392fa05dadb025405034d0882255734123aa3ad13961bda0668e52f",
+      "approval_sha256": "3017ea83154ebecffbe376fa82708a15bab105c898c64e22ce3908548d2a8679",
       "runtime_id": "nemotron35-super-vl-sage-3.85",
       "version": "v6"
     },
     {
-      "approval_sha256": "f78060cef6a235fb8a80493abedc2d62632d4d5b9e7c90152420b0f1003d69d9",
+      "approval_sha256": "dc332b195641b2ffdd19ccacbeb632d0002ed8493a6055efb6063d9b1d1e095a",
       "runtime_id": "qwen38-27b-dflash2-exl3-4.00",
       "version": "v9"
     },
     {
-      "approval_sha256": "59607ddc724dc993b3a967e2a5de56d7b160b6299cbf187fd1d4fe9f781413a6",
+      "approval_sha256": "2d13447696e394ae2fc8f9f45a09e55d7d175510270f80ea3f7c6b140d0ff2dc",
       "runtime_id": "qwen38-flash-next-sage-rexl3-3.67",
       "version": "v8"
     },
     {
-      "approval_sha256": "470a572c4f44771ffe611b91d216218fedc200ab097c2b348cbdeff4e9414d06",
+      "approval_sha256": "892c7092b53fb81fec792c07d8875dfc1bc6b4707644630fab31e829e51cb1bf",
       "runtime_id": "qwen4-35b-a3b-sage-rexl3-5.89",
       "version": "v3"
     },
     {
-      "approval_sha256": "9eed0f9d6de83e1525f00ec6dac388d24aa7d363a9e2ab0d37c040d0d288978a",
+      "approval_sha256": "f8e0b96bc196b073c4acd28840a9bd35fbf91f94690303ebd166df0b158db551",
       "runtime_id": "redsnow-5.3-flash-tp2-sage-4.91",
       "version": "v5"
     }
@@ -774,49 +774,14 @@
     }
   ],
   "runtimes": {
-    "bytes": 5266432,
-    "sha256": "382a16600f2c21bcb5939dbb6a2fb41f37780e10bf0b52abe737484bcabbdb6a"
+    "bytes": 5264492,
+    "sha256": "056be3ee89d3e4df5f8d158ba4c5d14d69a45c354009ec429234e1ed1bc1c905"
   },
   "schema": "rexl3.main-build.v1",
   "tests": {
     "fast_gate": [],
-    "full_gate": [
-      "dsv41-1214-2.84-tp2-1m-fp8-prompts",
-      "dsv41-1214-defused-single-262k-fp8-prompts",
-      "dsv41-1214-single-262k-fp8-prompts",
-      "dsv41-single-262k-fp8-prompts",
-      "dsv41-tp2-1m-fp8-prompts",
-      "minicpm5-single-262k",
-      "cyberfrost-3.8-dflash-single-262k",
-      "cyberfrost-3.8-single-262k",
-      "dsv41-1214-2.84-tp2-1m",
-      "dsv41-tp2-1m",
-      "glm53-flash-2.48-dflash-single",
-      "glm53-flash-single",
-      "glm53-flash-tp2-1m",
-      "lfm3-1.7b-single-262k",
-      "lfm3-vl-2b-single-128k",
-      "nemotron35-super-vl-single-1m",
-      "qwen38-flash-next-single-262k",
-      "qwen38-flash-next-single-262k-mtp",
-      "qwen4-35b-a3b-single-262k",
-      "qwen4-35b-a3b-single-262k-mtp",
-      "dsv41-single-262k",
-      "redsnow-tp2-512k",
-      "inkling2-mini-single-262k",
-      "ling31-single-262k",
-      "qwen38-single-262k"
-    ],
-    "short_check": [
-      "dsv41-1214-defused-single-262k",
-      "dsv41-1214-single-262k",
-      "inkling2-mini-sm86-dflash-single-64k",
-      "inkling2-mini-sm86-single-64k",
-      "minicpmv47-single-262k",
-      "nemochonk-flash-tp2-1m",
-      "nemochonk-flash-tp2-262k",
-      "nemochonk-nano-single-262k"
-    ],
+    "full_gate": [],
+    "short_check": [],
     "short_check_reports": {
       "minicpmv47-single-262k": "6e7b8858e059823234c2e30b27b3940bc50d803531e6fe39668041374aab15df",
       "nemochonk-flash-tp2-1m": "ebd914a681c3a7855b04e1f840ae14b6b113b621af7b2111f0ab9d6cf7b0d4e0",

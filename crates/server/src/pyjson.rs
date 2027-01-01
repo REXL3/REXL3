@@ -48,7 +48,7 @@ const INT_MAX_DIGITS: usize = 4300;
 
 /// `json.loads(text)`.
 pub fn loads(text: &str) -> Result<PyJson, LoadError> {
-    let mut p = Parser { s: text.as_bytes(), i: 0 };
+    let mut p = Parser { text, s: text.as_bytes(), i: 0 };
     p.space();
     let v = p.value(0)?;
     p.space();
@@ -59,6 +59,7 @@ pub fn loads(text: &str) -> Result<PyJson, LoadError> {
 }
 
 struct Parser<'a> {
+    text: &'a str,
     s: &'a [u8],
     i: usize,
 }
@@ -233,6 +234,28 @@ impl Parser<'_> {
         Ok(v)
     }
 
+    /// Bytes before the next quote, escape or forbidden control character.
+    fn string_run(s: &[u8]) -> Result<usize, LoadError> {
+        let special = |&b: &u8| (b == b'"') | (b == b'\\') | (b < 0x20);
+        let mut rest = s;
+        // Short keys and closely spaced escapes need only a few byte checks.
+        if let Some((head, tail)) = rest.split_first_chunk::<8>() {
+            if let Some(at) = head.iter().position(special) {
+                return Ok(at);
+            }
+            rest = tail;
+            // Test whole blocks without short-circuiting so the compiler can vectorize the comparisons.
+            while let Some((block, tail)) = rest.split_first_chunk::<64>() {
+                if block.iter().fold(false, |found, b| found | special(b)) {
+                    break;
+                }
+                rest = tail;
+            }
+        }
+        let at = rest.iter().position(special).ok_or(LoadError::Invalid)?;
+        Ok(s.len() - rest.len() + at)
+    }
+
     /// A string, after its opening quote. A control character below U+0020 is refused (Python's strict mode). An escaped surrogate
     /// pair is one character; a lone surrogate, which a Python string can hold and the tokenizer then encodes as U+FFFD, is read as
     /// U+FFFD here.
@@ -240,14 +263,11 @@ impl Parser<'_> {
         let mut out = String::new();
         loop {
             let start = self.i;
-            while let Some(&b) = self.s.get(self.i) {
-                if b == b'"' || b == b'\\' || b < 0x20 {
-                    break;
-                }
-                self.i += 1;
+            self.i += Self::string_run(&self.s[start..])?;
+            // Both ends border ASCII syntax; only the internal scan can split a UTF-8 character.
+            if self.i != start {
+                out.push_str(&self.text[start..self.i]);
             }
-            // the input is a `&str` and the run ends at an ASCII byte, so it is whole characters
-            out.push_str(std::str::from_utf8(&self.s[start..self.i]).map_err(|_| LoadError::Invalid)?);
             match self.s.get(self.i) {
                 Some(b'"') => {
                     self.i += 1;
@@ -494,6 +514,19 @@ mod tests {
         assert_eq!(round(r#""\u00e9\n\"q\" </s> \u2028 \b\f\r\u001f""#), "\"é\\n\\\"q\\\" </s> \u{2028} \\b\\f\\r\\u001f\"");
         // a lone surrogate is U+FFFD (the tokenizer's reading of it)
         assert_eq!(round(r#""\ud83d x \ude00 \ud83d\u0041""#), "\"\u{FFFD} x \u{FFFD} \u{FFFD}A\"");
+    }
+
+    #[test]
+    fn string_boundaries_preserve_utf8_and_reject_raw_controls() {
+        for n in 0..=136 {
+            let prefix = "x".repeat(n);
+            let tail = "界".repeat(32);
+            let text = format!(r#""{prefix}𝄞\n{tail}\ud834\udd1e""#);
+            assert_eq!(loads(&text), Ok(PyJson::Str(format!("{prefix}𝄞\n{tail}𝄞"))));
+            for control in ['\0', '\n', '\u{1f}'] {
+                assert_eq!(loads(&format!("\"{prefix}{control}{tail}\"")), Err(LoadError::Invalid));
+            }
+        }
     }
 
     #[test]

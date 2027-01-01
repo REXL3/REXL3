@@ -982,6 +982,33 @@ mod admission_tests {
     }
 
     #[test]
+    fn score_expiry_notifies_only_due_scores_and_preserves_mixed_fifo() {
+        let score = |ticket, deadline| {
+            let (out, rx) = oneshot::channel();
+            let req = ScoreRequest { prompt: vec![1], cache: false, all_rows: false };
+            (Queued { score: Some((req, None, out, deadline)), deadline, ..queued(ticket, 0, 0) }, rx)
+        };
+        let now = Instant::now();
+        let (due, mut first) = score(2, now);
+        let (live, mut pending) = score(3, now + Duration::from_secs(3600));
+        let (also_due, mut second) = score(4, now);
+        let mut lp = Loop::default();
+        // The generation deadline is handled by expire_requests, not expire_scores.
+        lp.queue.extend([Queued { deadline: now, ..queued(1, 1, 1) }, due, live, also_due, queued(5, 1, 1)]);
+        let mut pool = Pool::new(4096, 2);
+        let m = Metrics::default();
+        expire_scores(&mut pool, &mut lp, &m);
+        assert_eq!(tickets(&lp), [1, 3, 5]);
+        for rx in [&mut first, &mut second] {
+            let error = rx.try_recv().unwrap().unwrap_err();
+            assert_eq!(error, SeqError::new(FailKind::RequestTimeout, "decision request deadline exceeded"));
+        }
+        assert_eq!(pending.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        assert_eq!(m.decisions_cancelled.load(Ordering::Relaxed), 2);
+        assert_eq!(m.request_timeouts.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
     fn default_policy_holds_the_line_behind_a_blocked_128k_head() {
         let (mut pool, _running, mut lp) = blocked_head();
         let before = pool.admitted.len();
@@ -1354,24 +1381,26 @@ fn enqueue_score(
     let _ = ack.send(Ok(()));
 }
 fn expire_scores(engine: &mut dyn ServeEngine, lp: &mut Loop, m: &Metrics) {
-    let now = Instant::now();
-    let mut keep = VecDeque::new();
-    for q in lp.queue.drain(..) {
-        if q.score.as_ref().is_some_and(|s| now >= s.3) {
-            m.decisions_cancelled.fetch_add(1, Ordering::Relaxed);
-            q.fail(SeqError::new(FailKind::RequestTimeout, "decision request deadline exceeded"));
-        } else {
-            keep.push_back(q);
-        }
+    #[cold]
+    fn timeout(out: oneshot::Sender<Result<Scored, SeqError>>, m: &Metrics) {
+        m.decisions_cancelled.fetch_add(1, Ordering::Relaxed);
+        let _ = out.send(Err(SeqError::new(FailKind::RequestTimeout, "decision request deadline exceeded")));
     }
-    lp.queue = keep;
+
+    let now = Instant::now();
+    lp.queue.retain_mut(|q| {
+        if q.score.as_ref().is_none_or(|s| now < s.3) {
+            return true;
+        }
+        timeout(q.score.take().unwrap().2, m);
+        false
+    });
     let ids: Vec<u64> = lp.scores.iter().filter(|(_, s)| now >= s.deadline).map(|(id, _)| *id).collect();
     for id in ids {
         let s = lp.scores.remove(&id).unwrap();
         lp.admitted.remove(&s.ticket);
         engine.cancel(id);
-        m.decisions_cancelled.fetch_add(1, Ordering::Relaxed);
-        let _ = s.out.send(Err(SeqError::new(FailKind::RequestTimeout, "decision request deadline exceeded")));
+        timeout(s.out, m);
     }
 }
 

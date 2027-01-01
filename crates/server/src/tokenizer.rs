@@ -700,8 +700,8 @@ fn off_workers_in<R>(gate: &Gate, f: impl FnOnce() -> R) -> R {
     }
 }
 
-/// Turns a growing token list into text pieces without splitting a multi-byte character: uses `toks_stream` when
-/// `toks` is active (zero-allocation state machine), falling back to prefix-window re-decoding when not.
+/// Turns a growing token list into text pieces without splitting a multi-byte character. Uses `toks_stream` when
+/// `toks` is active, holds only unprinted ids for Tekken, and re-decodes a prefix window for other tokenizers.
 pub struct StreamDecoder {
     ids: Vec<u32>,
     prefix: usize,
@@ -727,6 +727,33 @@ impl StreamDecoder {
                 self.toks_failed = true;
             }
         }
+        if let Some(tekken) = tok.tekken() {
+            // Tekken joins nonempty byte pieces; even a skipped control ends a run. A new character can therefore
+            // need at most three earlier ids. Check just this tail before decoding a possibly long held run:
+            // as before, even a literal U+FFFD holds the entire piece until more text arrives or we finish.
+            if new.is_empty() {
+                return String::new();
+            }
+            let start = self.ids.len().saturating_sub(3);
+            let tail = if self.ids.is_empty() {
+                tekken.decode(new, self.skip_special)
+            } else {
+                self.ids.extend_from_slice(new);
+                tekken.decode(&self.ids[start..], self.skip_special)
+            };
+            if tail.ends_with('\u{FFFD}') {
+                if self.ids.is_empty() {
+                    self.ids.extend_from_slice(new);
+                }
+                return String::new();
+            }
+            if tail.is_empty() {
+                return tail;
+            }
+            let piece = if start == 0 { tail } else { tekken.decode(&self.ids, self.skip_special) };
+            self.ids.clear();
+            return piece;
+        }
         self.ids.extend_from_slice(new);
         let before = tok.decode(&self.ids[self.prefix..self.read], self.skip_special);
         let after = tok.decode(&self.ids[self.prefix..], self.skip_special);
@@ -748,6 +775,11 @@ impl StreamDecoder {
                     return piece;
                 }
             }
+        }
+        if let Some(tekken) = tok.tekken() {
+            let rest = tekken.decode(&self.ids, self.skip_special);
+            self.ids.clear();
+            return rest;
         }
         let before = tok.decode(&self.ids[self.prefix..self.read], self.skip_special);
         let after = tok.decode(&self.ids[self.prefix..], self.skip_special);
@@ -838,6 +870,40 @@ mod gate_tests {
         let (hf, tekken) = (Tok::from_dir(&empty).err().unwrap(), Tok::from_dir_tekken(&empty).err().unwrap());
         std::fs::remove_dir_all(&empty).unwrap();
         assert!(hf.contains("tokenizer.json") && tekken.contains("tekken.json"), "{hf} / {tekken}");
+    }
+
+    #[test]
+    fn tekken_holds_the_whole_piece_until_its_last_character_is_ready() {
+        let dir = std::env::temp_dir().join(format!("rexl3-tok-stream-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("tekken.json"), crate::tekken::toy_file()).unwrap();
+        std::fs::write(dir.join("generation_config.json"), "{\"eos_token_id\": 2}").unwrap();
+        let tok = Tok::from_dir_tekken(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let mut d = StreamDecoder::new(true);
+        let bytes = |s: &str| s.bytes().map(|b| 4 + u32::from(b)).collect::<Vec<_>>();
+        assert_eq!(d.push(&tok, &bytes("abc\u{FFFD}")), "");
+        assert_eq!(d.push(&tok, &[4 + 0x80]), "");
+        for id in bytes("𐍈").into_iter().take(3) {
+            assert_eq!(d.push(&tok, &[id]), "");
+        }
+        assert_eq!(d.push(&tok, &[4 + 0x88, 1]), "abc\u{FFFD}\u{FFFD}𐍈");
+        // A skipped control or an unknown id still separates two byte runs.
+        for boundary in [1, u32::MAX] {
+            assert_eq!(d.push(&tok, &[4 + 0xC3, boundary, 4 + 0xA9]), "");
+            assert_eq!(d.push(&tok, &[1; 8]), "");
+            assert_eq!(d.push(&tok, &[4 + 256]), "\u{FFFD}\u{FFFD}ab");
+        }
+        assert_eq!(d.push(&tok, &[4 + 0xC3]), "");
+        assert_eq!(d.finish(&tok), "\u{FFFD}");
+        assert_eq!(d.finish(&tok), "");
+        assert_eq!(d.push(&tok, &[4 + 0xA9, 4 + 257]), "\u{FFFD}abc");
+
+        let mut raw = StreamDecoder::new(false);
+        assert_eq!(raw.push(&tok, &bytes("\u{FFFD}\u{FFFD}")), "");
+        assert_eq!(raw.push(&tok, &[1]), "\u{FFFD}\u{FFFD}<s>");
+        assert_eq!(raw.finish(&tok), "");
     }
 
     /// A pack's `tekken.json` is served by the tekken tokenizer through the same `Tok` every other pack gets.

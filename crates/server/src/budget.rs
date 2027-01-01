@@ -406,6 +406,9 @@ pub fn validate_json(bytes: &[u8], max_nodes: usize, max_depth: usize) -> Result
     }
     Ok(s.nodes)
 }
+
+const STRING_BLOCK: usize = 128;
+
 struct Scanner<'a> {
     b: &'a [u8],
     at: usize,
@@ -438,14 +441,43 @@ impl Scanner<'_> {
             false
         }
     }
+    // Both reductions run over the whole block so the compiler can vectorize them. Bytes above
+    // ASCII are ordinary here: serde_json checks UTF-8 after admission.
+    fn plain_string_block(block: &[u8; STRING_BLOCK]) -> bool {
+        let mut special = false;
+        let mut lowest = u8::MAX;
+        for &b in block {
+            special |= (b == b'"') | (b == b'\\');
+            lowest = lowest.min(b);
+        }
+        !special && lowest >= 32
+    }
     fn string(&mut self) -> Result<(), ApiError> {
         if !self.eat(b'"') {
             return Err(self.bad());
         }
-        while let Some(&c) = self.b.get(self.at) {
+        // Keep short strings (especially object keys) on the scalar path.
+        let mut end = self.at + STRING_BLOCK;
+        while self.at < self.b.len() {
+            if self.string_part(end.min(self.b.len()))? {
+                return Ok(());
+            }
+            let start = self.at;
+            while self.b[self.at..].first_chunk().is_some_and(Self::plain_string_block) {
+                self.at += STRING_BLOCK;
+            }
+            // If we couldn't skip even one block, finish this string scalar instead of
+            // repeatedly probing escape-heavy input. Otherwise handle the next block in order.
+            end = if self.at == start { self.b.len() } else { self.at + STRING_BLOCK };
+        }
+        Err(self.bad())
+    }
+    // Returns true at the closing quote. An escape starting before `end` must be consumed in full.
+    fn string_part(&mut self, end: usize) -> Result<bool, ApiError> {
+        while let Some(&c) = self.b[..end].get(self.at) {
             self.at += 1;
             match c {
-                b'"' => return Ok(()),
+                b'"' => return Ok(true),
                 0..=31 => return Err(self.bad()),
                 b'\\' => {
                     let c = *self.b.get(self.at).ok_or_else(|| self.bad())?;
@@ -466,7 +498,7 @@ impl Scanner<'_> {
                 _ => {}
             }
         }
-        Err(self.bad())
+        Ok(false)
     }
     fn value(&mut self, depth: usize) -> Result<(), ApiError> {
         self.ws();
@@ -572,5 +604,25 @@ impl std::io::Write for BoundedWriter {
     }
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_json;
+
+    #[test]
+    fn long_strings_keep_escape_and_control_checks_across_blocks() {
+        let tail = "文字".repeat(48);
+        for offset in 0..=512 {
+            let prefix = "x".repeat(offset);
+            let text = format!(r#"{{"{prefix}\"{tail}":["{prefix}\u001f{tail}",0]}}"#);
+            assert_eq!(validate_json(text.as_bytes(), 5, 2).unwrap(), 5);
+            assert_eq!(validate_json(text.as_bytes(), 4, 2).unwrap_err().status, 413);
+            for bad in ["\0", "\x1f", "\\u001z", "\\x"] {
+                let invalid = format!("\"{prefix}{bad}{tail}\"");
+                assert_eq!(validate_json(invalid.as_bytes(), 1, 0).unwrap_err().status, 400);
+            }
+        }
     }
 }

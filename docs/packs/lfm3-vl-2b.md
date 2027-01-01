@@ -1,6 +1,6 @@
 # Pack sheet: `lfm3-vl-2b-sage-rexl3-8.00`
 
-Checked against version `v1` in the build of `main` that [`updates/main.json`](../../updates/main.json) names (engine commit `83d41aa9f8ba`). It is in no release yet; `rexl3-update.sh install main` installs it.
+Checked against version `v1` in the build of `main` that [`updates/main.json`](../../updates/main.json) names (engine commit `83d41aa9f8ba`). Release v0.1.7 has it as version `v2`.
 
 ## 1. Identity
 

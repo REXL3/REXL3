@@ -1,5 +1,7 @@
 # Pack sheet: `qwen38-flash-next-sage-rexl3-3.67`
 
+**Release v0.1.7 ships version `v8` of this model**, on the engine of every other model. It thinks by default, at effort `xhigh`. The [release notes](https://github.com/REXL3/REXL3/releases/tag/v0.1.7) list what changed; the rest of this sheet describes the version named next.
+
 Checked against model version `v5` in release `v0.1.4` (source commit `5dc1d10c4cee`, engine release `engine-v0.1.4-5dc1d10c`, bundle asset `qwen38-flash-next-sage-rexl3-3.67-v5-bundle.tar.gz`, sealed approval sha256 `c063152035071cb4f5b1292256aecc10ee60f77af53c03672e74fe8fd443366c`). Version 5 serves a new pack: the 3.67 bpw SAGE-REXL3 quantization replaces the 3.05 bpw pack (`turboderp/Qwen3.8-Flash-Next-exl3`, runtime id `qwen38-flash-next-exl3-3.05`) that versions 2 to 4 serve. Those versions stay in the tree unchanged. Two choices are approved and part of the release: the default, `qwen38-flash-next-single-262k` (the DFlash2 draft, 16 slots), and `qwen38-flash-next-single-262k-mtp` (the pack's own MTP head, 2 slots).
 
 ## 1. Identity

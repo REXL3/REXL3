@@ -1,5 +1,7 @@
 # Pack sheet: `dsv41-flash-1017-sage-1.55`
 
+**Release v0.1.7 ships version `v5` of this model**, on the engine of every other model. The [release notes](https://github.com/REXL3/REXL3/releases/tag/v0.1.7) list what changed; the rest of this sheet describes the version named next.
+
 Checked against model version `v4` in release `v0.1.5` (source commit `5b710c61554e`, engine release `engine-v0.1.5-5b710c61`, bundle `dsv41-flash-1017-sage-1.55-v4-bundle.tar.gz` inside the release archive `rexl3-runtimes-v0.1.5.tar.gz`, sealed approval sha256 `c3a21d48a8cc713b56d1307f9e0c38ce3ff0707039f6527ab2719e34e8d62145`). Version 4 serves the same pack (revision `c40cf25c`), model lock and server arguments as version 3. Its profile no longer sets `REXL3_DSV41_FAST_MOE`, because the v0.1.5 engine runs the grouped MoE path by default (section 2). Replies differ from version 3 for the same request and seed (v0.1.5 release notes, "Breaking changes"). The approval covers the single-node profile `dsv41-single-262k`; the two-node profile of this pack is its own runtime entry, `deepseek-v4.1-flash-1017-tp2`, with its own sheet ([deepseek-v4.1-flash-1017-tp2](deepseek-v4.1-flash-1017-tp2.md)).
 
 ## 1. Identity

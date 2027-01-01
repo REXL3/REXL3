@@ -1,5 +1,7 @@
 # Pack sheet: `qwen4-35b-a3b-sage-rexl3-5.89`
 
+**Release v0.1.7 ships version `v3` of this model**, on the engine of every other model. It reads images, keeps the prompt cache in the shared context memory, reads prompts exactly, and serves `tool_choice` `required` and named functions. The [release notes](https://github.com/REXL3/REXL3/releases/tag/v0.1.7) list what changed; the rest of this sheet describes the version named next.
+
 Checked against model version `v1` in release `v0.1.4` (source commit `5dc1d10c4cee`, engine release `engine-v0.1.4-5dc1d10c`, bundle asset `qwen4-35b-a3b-sage-rexl3-5.89-v1-bundle.tar.gz`, sealed approval sha256 `071e0454ce06ce2dcc53894ae2ad78eceaf402f470047c045eaf184e2c79b4c9`). Version 1 is the first version of this runtime and is new in `v0.1.4`. Two choices are approved and part of the release: the default, `qwen4-35b-a3b-single-262k-mtp` (the pack's own MTP head), and `qwen4-35b-a3b-single-262k` (the DFlash2 draft).
 
 ## 1. Identity

@@ -1,5 +1,7 @@
 # Pack sheet: `dsv41-flash-1214-defused-sage-1.55`
 
+**Release v0.1.7 ships version `v2` of this model**, on the engine of every other model. The [release notes](https://github.com/REXL3/REXL3/releases/tag/v0.1.7) list what changed; the rest of this sheet describes the version named next.
+
 Checked against model version `v1` in release `v0.1.6` (source commit `1e9a390d13a3`, engine release `engine-v0.1.6-1e9a390d`, bundle `dsv41-flash-1214-defused-sage-1.55-v1-bundle.tar.gz` inside the unified release archive `rexl3-runtimes-v0.1.6.tar.gz`, sealed approval sha256 `ca501ec19cfd5cac9aedca358ee57aa699fe1b12affb58a4e5101ea2b4a43228`).
 
 ## 1. Identity

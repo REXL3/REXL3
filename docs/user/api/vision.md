@@ -53,9 +53,9 @@ No released profile accepts video or audio.
 An image also uses tokens of the window. A model family can resize images in its own way; the refusal names the limit
 that applied.
 
-**Inkling-2-Mini shrinks every image to at most 256 tokens** instead of refusing it. A 1920 x 1080 screenshot is read at
-640 x 360, so small text in it is lost. Crop the image to the part that matters, or use a model that keeps more, such as
-Qwen4-35B-A3B or GLM-5.3-Flash.
+**Inkling-2-Mini cannot read text in images in v0.1.7.** It sees colours, shapes and positions, but not words, whatever their size. The fix comes
+with the next update; until then, use another model for images with text. It also shrinks every image to at most 256 tokens instead of refusing it: a
+1920 x 1080 screenshot is read at 640 x 360.
 
 Other refusals, quoted:
 

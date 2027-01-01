@@ -1,5 +1,7 @@
 # Pack sheet: `dsv41-flash-1017-sage-rexl3-1.55`
 
+**Release v0.1.7 ships version `v5` of this model**, on the engine of every other model. The [release notes](https://github.com/REXL3/REXL3/releases/tag/v0.1.7) list what changed; the rest of this sheet describes the version named next.
+
 Checked against model version `v3` in release `v0.1.4` (source commit `5dc1d10c4cee`, engine release `engine-v0.1.4-5dc1d10c`, bundle asset `dsv41-flash-1017-sage-rexl3-1.55-v3-bundle.tar.gz`, sealed approval sha256 `b7f27e0b7622e6d29bdf3453e1ca0c369a8f4adde548ad9148d80fc5b9351f5a`). Version 3 serves the same pack (revision `c40cf25c`) and profile as version 2. It declares structured output (`json_schema`), and its recipe declares vision off with a reason instead of carrying a dated exception (section 3).
 
 ## 1. Identity

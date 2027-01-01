@@ -1,5 +1,7 @@
 # Pack sheet: `qwen38-27b-dflash2-exl3-4.00`
 
+**Release v0.1.7 ships version `v9` of this model**, on the engine of every other model. The [release notes](https://github.com/REXL3/REXL3/releases/tag/v0.1.7) list what changed; the rest of this sheet describes the version named next.
+
 Checked against model version `v6` in release `v0.1.4` (source commit `5dc1d10c4cee`, engine release `engine-v0.1.4-5dc1d10c`, bundle asset `qwen38-27b-dflash2-exl3-4.00-v6-bundle.tar.gz`, sealed approval sha256 `79060b8902d459ed1619705d10979313c5d127c50c24795176853df5107819ab`). Version 6 serves the same packs and profile as versions 3 to 5. It adds the model card's per-mode sampling values (`--sampling-defaults`) and declares structured output (`json_schema`).
 
 ## 1. Identity

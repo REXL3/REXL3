@@ -1,5 +1,7 @@
 # Pack sheet: `inkling2-mini-sage-4.23`
 
+**Release v0.1.7 ships version `v3` of this model**, on the engine of every other model. The [release notes](https://github.com/REXL3/REXL3/releases/tag/v0.1.7) list what changed; the rest of this sheet describes the version named next.
+
 Checked against model version `v1` in release `v0.1.4` (source commit `5dc1d10c4cee`, engine release `engine-v0.1.4-5dc1d10c`, bundle asset `inkling2-mini-sage-4.23-v1-bundle.tar.gz`, sealed approval sha256 `1ccc320825bcd4ae2c6b1bb7943bab8a6115a18589bbdf3241abae12e55223e5`). Version 1 is the first version of this runtime and is new in `v0.1.4`. One choice is approved and part of the release: the default, `inkling2-mini-single-262k`.
 
 ## 1. Identity

@@ -5,6 +5,11 @@
     python3 tools/cut_release.py --version v0.1.0 --publish  # create tag + draft release, verify, publish
     python3 tools/cut_release.py --version v0.1.0 --verify    # confirm the published release matches main
 
+A release that copies the tested build on main (`main_build` in its manifest, docs/RELEASING.md) takes its files from a
+local folder instead of a development release. The dry run checks that folder too when it is given:
+
+    python3 tools/cut_release.py --version v0.1.7 --files DIR [--publish]
+
 Gates (all run in every mode): the release PR is merged with an approving review by a non-author
 maintainer; the manifest is valid and consistent with main; NOTES.md and the CHANGELOG entry exist;
 the tag is absent; immutable releases are enabled. --publish additionally requires the tag ruleset to
@@ -27,13 +32,15 @@ import urllib.request
 try:
     from . import release_evidence as e
     from . import model_layout as m
-    from .release_manifest import (validate_manifest, shared_engine_sources, shared_source_name, SOURCE_ARCHIVES,
+    from . import release_build as b
+    from .release_manifest import (validate_manifest, main_build, shared_engine_sources, shared_source_name, SOURCE_ARCHIVES,
                                    evidence_published, runtimes_unified, runtime_asset_members,
                                    build_unified_runtimes_archive, verify_unified_runtimes_archive)
 except ImportError:
     import release_evidence as e
     import model_layout as m
-    from release_manifest import (validate_manifest, shared_engine_sources, shared_source_name, SOURCE_ARCHIVES,
+    import release_build as b
+    from release_manifest import (validate_manifest, main_build, shared_engine_sources, shared_source_name, SOURCE_ARCHIVES,
                                   evidence_published, runtimes_unified, runtime_asset_members,
                                   build_unified_runtimes_archive, verify_unified_runtimes_archive)
 
@@ -173,6 +180,9 @@ def check_local_main(repo_root, version, token=None, api=None):
     changelog = root / 'CHANGELOG.md'
     if not changelog.is_file() or version not in changelog.read_text(encoding='utf-8'):
         raise ValueError('CHANGELOG.md has no entry for ' + version)
+    if main_build(manifest) is not None:
+        b.check(root, manifest)
+        return manifest
     registry = e.load_registry(root / 'runtimes/templates/APPROVALS.json')
     for item in manifest['models']:
         folder = root / 'runtimes' / item['family'] / item['model']
@@ -273,7 +283,11 @@ def model_assets(manifest, repo_root=None):
     of the per-model approval, bundle and wrapper-source assets (its engine source per model, shared or
     per-model, and its evidence archives when published are unchanged). The set is then fixed whatever
     the model count. A manifest without the key is unchanged.
+
+    A manifest with ``main_build`` names every file itself (tools/release_build.py).
     """
+    if main_build(manifest) is not None:
+        return set(b.files(manifest))
     kinds = ('bundle', 'source', 'engine-source', 'evidence')
     if not evidence_published(manifest):
         kinds = kinds[:-1]
@@ -573,7 +587,7 @@ def hashlib_hex(data):
 def upload_assets(api, repo, release_id, work, manifest, repo_root=None):
     expected = model_assets(manifest, repo_root)
     uploaded = set()
-    for path in sorted(work.iterdir()):
+    for path in sorted(Path(work).iterdir()):
         if not path.is_file() or path.name == 'approval.json':
             continue
         if path.name not in expected:
@@ -623,6 +637,12 @@ def verify_published(api, repo, version, merge_commit, manifest, *, draft_ok=Fal
         asset = assets[name]
         if asset.get('size') != record['bytes'] or asset.get('digest') not in (None, 'sha256:' + record['sha256']):
             raise ValueError('published engine source differs from the manifest: ' + name)
+    if main_build(manifest) is not None:
+        def download(asset):
+            return api.download(f'/repos/{repo}/releases/assets/{asset["id"]}')
+        b.check_published(assets, manifest, download)
+        b.check_archive(download(assets[manifest['runtime_assets']['archive']]), manifest)
+        return release
     unified = runtimes_unified(manifest)
     if unified is not None:
         e.require(repo_root is not None, 'unified runtime assets need the production tree')
@@ -637,7 +657,7 @@ def verify_published(api, repo, version, merge_commit, manifest, *, draft_ok=Fal
     return release
 
 
-def cut(api, repo, version, mode, repo_root='.'):
+def cut(api, repo, version, mode, repo_root='.', files=None):
     m.product_version(version)
     if mode == 'verify':
         # --verify confirms the published release matches the manifest and the lock is restored.
@@ -647,6 +667,8 @@ def cut(api, repo, version, mode, repo_root='.'):
         pull, merge_commit = release_pr(api, repo, version,
                                         maintainers(Path(repo_root) / '.github/CODEOWNERS'))
         manifest = check_local_main(repo_root, version, api=api)
+        if main_build(manifest) is not None:
+            b.at_commit(repo_root, merge_commit)
         published = verify_published(api, repo, version, merge_commit, manifest, repo_root=repo_root)
         print(f'VERIFIED {version} id={published["id"]} tag={version} commit={merge_commit}')
         return 0
@@ -656,15 +678,25 @@ def cut(api, repo, version, mode, repo_root='.'):
                                     maintainers(Path(repo_root) / '.github/CODEOWNERS'))
     immutable_releases(api, repo)
     manifest = check_local_main(repo_root, version, api=api)
+    e.require(files is None or main_build(manifest) is not None, '--files is for a release that copies the tested build on main')
+    if main_build(manifest) is not None:
+        b.at_commit(repo_root, merge_commit)
+        e.require(mode != 'stage-runtime-assets', 'the runtimes archive of this release is the one of the build on main')
+        e.require(files is not None or mode != 'publish', '--publish needs --files DIR with the files the manifest names')
+        if files is not None:
+            print(f'FILES_OK {len(b.stage(files, manifest))} files in {files} are the ones the manifest names')
+        if mode == 'dry':
+            print(f"MAIN_BUILD the release copies the tested build of {len(manifest['models'])} models on engine {manifest['engine']['dev_commit']}")
     if mode == 'dry':
-        if not evidence_published(manifest):
+        if main_build(manifest) is None and not evidence_published(manifest):
             print('EVIDENCE_ON_DEV_RELEASE the manifest keeps the per-model evidence archives on the development '
                   'release: --publish verifies each one against its sealed approval and does not upload it')
         unified = runtimes_unified(manifest)
-        if unified is not None:
+        if unified is not None and main_build(manifest) is None:
             print(f"UNIFIED_RUNTIME_ASSETS the manifest packs {len(manifest['models'])} models' approvals, bundles "
                   f"and wrapper sources into {unified['archive']} ({unified['bytes']} bytes, sha256 {unified['sha256']})")
-        print(f'DRY_RUN_OK would tag {version} at {merge_commit} and publish the release with the verified dev assets')
+        print(f'DRY_RUN_OK would tag {version} at {merge_commit} and publish the release with '
+              + ('the files the manifest names' if main_build(manifest) is not None else 'the verified dev assets'))
         return 0
     if mode == 'stage-runtime-assets':
         work = download_dev_assets(api, manifest, repo_root, stage_unified=True)
@@ -677,7 +709,7 @@ def cut(api, repo, version, mode, repo_root='.'):
             shutil.rmtree(work, ignore_errors=True)
         return 0
     # --publish: create the tag (ruleset must currently allow exactly this tag), draft release, upload, verify, publish.
-    work = download_dev_assets(api, manifest, repo_root)
+    work = files if main_build(manifest) is not None else download_dev_assets(api, manifest, repo_root)
     created = api.post(f'/repos/{repo}/git/refs',
                        {'ref': 'refs/tags/' + version, 'sha': merge_commit})
     if created is None:
@@ -704,6 +736,7 @@ def main(argv=None):
     parser.add_argument('--verify', action='store_true')
     parser.add_argument('--stage-runtime-assets', action='store_true',
                         help='download and verify dev assets, build rexl3-runtimes-<version>.tar.gz and print its manifest block')
+    parser.add_argument('--files', metavar='DIR', help='for a release with `main_build`: the folder that holds exactly the files its manifest names')
     parser.add_argument('--token')
     args = parser.parse_args(argv)
     token = args.token or os.environ.get('GH_TOKEN')
@@ -718,7 +751,7 @@ def main(argv=None):
             else 'stage-runtime-assets' if args.stage_runtime_assets else 'dry')
     try:
         api = Api(token, args.repo)
-        return cut(api, args.repo, args.version, mode, repo_root=args.repo_root)
+        return cut(api, args.repo, args.version, mode, repo_root=args.repo_root, files=args.files)
     except (ValueError, OSError, KeyError, TypeError) as error:
         print('CUT_REFUSED: ' + str(error), file=sys.stderr)
         return 2

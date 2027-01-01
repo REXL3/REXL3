@@ -17,7 +17,8 @@ checkout of the release tag (read as data). It refuses unless:
   downloaded bytes have the SHA-256 that the release commit names for it: the manifest's approval hash,
   the sealed approval's bundle, wrapper-source, engine-source and evidence records, the approval's
   engine binaries, the manifest's engine artifacts and shared engine-source archives. GitHub's own
-  asset digest, when present, must agree too.
+  asset digest, when present, must agree too. For a release that copies the tested build on main (`main_build`), the
+  manifest itself names every digest and is held to updates/main.json at that commit (tools/release_build.py).
 
 It then writes one `<sha256>  <asset name>` line per asset, sorted by name, the subjects file the
 attestation step signs. What an attestation made from it proves, and what it does not, is in
@@ -36,14 +37,16 @@ import urllib.parse
 try:
     from . import cut_release as c
     from . import model_layout as m
+    from . import release_build as b
     from . import release_evidence as e
-    from .release_manifest import (SOURCE_ARCHIVES, evidence_published, shared_source_name, runtimes_unified,
+    from .release_manifest import (SOURCE_ARCHIVES, main_build, evidence_published, shared_source_name, runtimes_unified,
                                    runtime_asset_members, verify_unified_runtimes_archive)
 except ImportError:
     import cut_release as c
     import model_layout as m
+    import release_build as b
     import release_evidence as e
-    from release_manifest import (SOURCE_ARCHIVES, evidence_published, shared_source_name, runtimes_unified,
+    from release_manifest import (SOURCE_ARCHIVES, main_build, evidence_published, shared_source_name, runtimes_unified,
                                   runtime_asset_members, verify_unified_runtimes_archive)
 
 # A subjects-file line is `<hex>  <name>`; a name outside this set could not be written safely.
@@ -54,6 +57,11 @@ ARCHIVE_KINDS = (('bundle', 'bundle'), ('source', 'source_asset'), ('engine-sour
 
 def expected_digests(manifest, repo_root):
     """{published asset name: sha256} named by the release commit for every asset of the release."""
+    if main_build(manifest) is not None:
+        named = b.files(manifest)
+        for name in named:
+            e.require(ASSET_NAME.fullmatch(name), 'unsafe release asset name: ' + repr(name))
+        return named
     root = Path(repo_root)
     expected = {}
 
@@ -142,7 +150,8 @@ def release_subjects(api, repo, version, repo_root, release_commit, main_commit)
     manifest = c.check_local_main(repo_root, version)
     expected = expected_digests(manifest, repo_root)
     unified = runtimes_unified(manifest)
-    members = runtime_asset_members(manifest, repo_root) if unified is not None else None
+    build = main_build(manifest) is not None
+    members = runtime_asset_members(manifest, repo_root) if unified is not None and not build else None
     assets = release.get('assets')
     e.require(isinstance(assets, list), 'release has no asset list')
     published = {asset.get('name'): asset for asset in assets if isinstance(asset, dict)}
@@ -162,6 +171,8 @@ def release_subjects(api, repo, version, repo_root, release_commit, main_commit)
             # The outer bytes are the manifest's; every member must still be a sealed file.
             e.require(len(data) == unified['bytes'], 'runtime archive size differs from the manifest: ' + name)
             verify_unified_runtimes_archive(data, members)
+        if build and name == unified['archive']:
+            b.check_archive(data, manifest)
         subjects.append((name, digest))
     return subjects
 

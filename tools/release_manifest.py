@@ -73,9 +73,13 @@ RUNTIME_ASSETS_NAME = re.compile(r'rexl3-runtimes-v[0-9]+\.[0-9]+\.[0-9]+\.tar\.
 # A unified archive member is a flat release asset basename: no directory, no dotfile, no traversal,
 # matching rexl3-install.sh's ASSET alphabet exactly.
 MEMBER_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,254}\Z')
+# Optional top-level `main_build`: the SHA-256 of updates/main.json at the release commit. The release is then a named copy
+# of that tested build (CONTRIBUTING.md section 11.5, tools/release_build.py): no model is sealed again, no development
+# release is involved, and the manifest itself gives the SHA-256 of every published file.
+MAIN_BUILD = 'main_build'
 # Every top-level key a manifest may carry. The set is closed so that a misspelt `evidence_assets` is
 # refused instead of ignored: an ignored switch would publish the archives, and a release is immutable.
-TOP_LEVEL_KEYS = frozenset(('schema', 'version', 'engine', 'models', 'notes', EVIDENCE_ASSETS, RUNTIME_ASSETS))
+TOP_LEVEL_KEYS = frozenset(('schema', 'version', 'engine', 'models', 'notes', EVIDENCE_ASSETS, RUNTIME_ASSETS, MAIN_BUILD))
 
 
 def evidence_published(manifest):
@@ -121,6 +125,26 @@ def runtimes_unified(manifest):
     e.require(type(record['bytes']) is int and 0 < record['bytes'] <= MAX_RUNTIMES_ARCHIVE_BYTES,
               'invalid runtime assets size')
     return record
+
+
+def main_build(manifest):
+    """The SHA-256 of updates/main.json when the release is a copy of that build, or None for a release of sealed models."""
+    if MAIN_BUILD not in manifest:
+        return None
+    e.full_hash(manifest[MAIN_BUILD])
+    return manifest[MAIN_BUILD]
+
+
+def validate_main_build(doc):
+    """What a manifest with `main_build` must and must not carry."""
+    main_build(doc)
+    engine, sources = doc['engine'], doc['engine'].get(SOURCE_ARCHIVES) or {}
+    e.require(RUNTIME_ASSETS in doc, f'{MAIN_BUILD} needs {RUNTIME_ASSETS}')
+    e.require(EVIDENCE_ASSETS not in doc, f'{MAIN_BUILD} has no sealed evidence archives, so no {EVIDENCE_ASSETS}')
+    e.require('engine_release_tag' not in engine, f'{MAIN_BUILD} takes nothing from a development release, so no engine_release_tag')
+    e.require(len(sources) == 1 and next(iter(sources)).endswith(f"-{engine['dev_commit'][:8]}.tar.gz"),
+              f'{MAIN_BUILD} needs the one engine source archive of dev_commit')
+    e.require(not any('carried_forward' in item for item in doc['models']), f'{MAIN_BUILD} carries no model forward: all run on its one engine')
 
 
 def member_name(name):
@@ -275,10 +299,11 @@ def validate_manifest(doc, version):
     e.require(isinstance(engine, dict), 'manifest engine required')
     e.require(EVIDENCE_ASSETS not in engine, f'{EVIDENCE_ASSETS} is a top-level manifest key, not an engine key')
     e.require(RUNTIME_ASSETS not in engine, f'{RUNTIME_ASSETS} is a top-level manifest key, not an engine key')
-    e.require(all(key in engine for key in ENGINE_KEYS), 'incomplete manifest engine')
+    build = main_build(doc)
+    e.require(all(key in engine for key in ENGINE_KEYS if build is None or key != 'engine_release_tag'), 'incomplete manifest engine')
     e.full_hash(engine['dev_commit'], e.HEX40)
     e.full_hash(engine['dev_tree'], e.HEX40)
-    e.require(isinstance(engine['engine_release_tag'], str) and engine['engine_release_tag'], 'engine release tag required')
+    e.require(build is not None or (isinstance(engine['engine_release_tag'], str) and engine['engine_release_tag']), 'engine release tag required')
     artifacts = engine['artifacts']
     e.require(isinstance(artifacts, dict) and artifacts, 'engine artifact digests required')
     for name, digest in artifacts.items():
@@ -300,7 +325,7 @@ def validate_manifest(doc, version):
     # The primary engine release tag names the engine dev commit: its eight-hex commit
     # suffix must be exactly the dev_commit prefix, so the tag cannot name a different
     # commit than the manifest's engine source.
-    e.require(engine['dev_commit'].startswith(engine['engine_release_tag'][-8:]),
+    e.require(build is not None or engine['dev_commit'].startswith(engine['engine_release_tag'][-8:]),
               'engine dev_commit prefix must match the engine release tag commit')
     runtimes_unified(doc)
     models = doc.get('models')
@@ -331,6 +356,8 @@ def validate_manifest(doc, version):
         e.require(pair not in seen, 'duplicate (family, model) entry: ' + '/'.join(pair))
         seen.add(pair)
     e.require(isinstance(doc.get('notes'), str) and doc['notes'].strip(), 'manifest notes required')
+    if build is not None:
+        validate_main_build(doc)
     return doc
 
 

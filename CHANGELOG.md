@@ -1,5 +1,115 @@
 # Changelog
 
+## [v0.1.7] - 2027-01-01
+
+- **21 models on one new engine.** MiniCPM5-15B-A2.5B, two NemoChonk models and two LFM3 models are new since v0.1.6. Every model runs on
+  the same server file, so a whole version takes about 0.5 GB.
+- **Images on two more models.** Qwen4-35B-A3B and CYBER-FROST-3.8 read images now.
+- **Tools and JSON.** `tool_choice` `required` and named functions are served, strict tools get arguments that fit their schema, and every
+  value in a JSON reply is the model's own.
+- **The quantizer is a download.** `rexl3-quant` turns a model from Hugging Face into an EXL3 pack that REXL3 serves on the same GB10.
+- **One command updates everything:** `bash rexl3-update.sh install latest`.
+- **Before you update:** Qwen3.8-Flash-Next and Nemotron-3.5-Super-VL think by default now. Raise a small `max_tokens`, or turn thinking off.
+
+
+- The `community-cpu` check now runs a maintainer's pull request with the tests that pull request brings. It ran the older tests of `main` against the new code, so an engine update could not compile there and the check was red for reasons that said nothing about the change. Every other pull request still runs with the tests, fixtures and settings of `main` (#271).
+
+- Added four models. NemoChonk-Nano-95B-A7B-Preview runs on one GB10 with 262,144 tokens and 8 requests at once.
+  NemoChonk-Flash-422B-A24B-Preview runs on two GB10s with 262,144 tokens, or with 1,048,576 tokens and text only.
+  LFM3-1.7B (262,144 tokens) and LFM3-VL-2B (128,000 tokens) run on one GB10 at more than 400 tokens a second for one
+  request. Nano, Flash at 262,144 tokens and LFM3-VL-2B read images. Their licences limit commercial use: read them
+  before you use a model for work (#269).
+- Every model of v0.1.6 now runs on one engine build; 13 of the 16 were on the engine of v0.1.5 (#269).
+- Qwen3.8-27B, Qwen3.8-Flash-Next, CYBER-FROST-3.8 and MiniCPM-V-4.7 keep the prompt cache in idle KV memory, and two
+  requests that fill the window fit at once. Qwen3.8-27B remembers 87 conversations instead of 48, and MiniCPM-V-4.7 up to 125
+  short ones, fewer than before. The server holds about 17 GiB less with MiniCPM-V-4.7, 12 GiB less with Qwen3.8-Flash-Next's
+  default choice and 8 GiB less with Qwen3.8-27B. It holds more with CYBER-FROST-3.8 (1.3 and 2.1 GiB) and with
+  Qwen3.8-Flash-Next's MTP choice (4.2 GiB) (#269).
+- MiniCPM-V-4.7 keeps its speed in long conversations: 59 to 125 tokens a second at 141,000 tokens on one GB10, where it had
+  25 to 29. Its draft model now reads the last 2,048 tokens instead of the whole conversation (#269).
+- DeepSeek-V4.1 decodes a little faster and no longer does two pieces of needless work for every token. Contributed by @vcruz305 (#269).
+- The launcher accepts the one copy of the server that `rexl3-update.sh` keeps for all models of a version, and a
+  two-node site file no longer needs `binary_dir` when both nodes have the same version (#269).
+
+- **A profile leaves with notice.** It is announced, stays for at least one release and 30 days, and then is in no new build. Its last
+  release stays installable. `CONTRIBUTING.md` section 11.7 has the rule, `updates/leaving.json` the list; it is empty today.
+- `rexl3-update.sh check` and `install` name a profile that is leaving and what to use instead. When a switch would lose one that ran on
+  this machine, `install` asks first; `--yes` answers where nobody can type.
+
+- A release is now a copy of the tested build on `main`, with the same models, server and settings. It also brings `rexl3-update.sh`
+  and the quantizer. The cutting tool refuses a release that differs from the tested build in any file (#302).
+
+- One command now updates REXL3: `rexl3-update.sh check` shows what is new, `install latest` or `install v<X.Y.Z>` stays
+  on releases, and `install main` brings tested fixes and new models before the next release. It holds every model, never
+  stops a running server, goes back to any installed version, and downloads weights only when a pack changes. The README
+  section "Stay up to date" has the steps (#260).
+
+- Added MiniCPM5-15B-A2.5B on one GB10: 262,144 tokens, 4 requests at once, thinking, tools and JSON, 108 tokens a second for one
+  request. Contributed by @jwaynelowry (#252, #296).
+- Qwen4-35B-A3B and CYBER-FROST-3.8 read images: up to 4 in a request, each up to 4,096 tokens (#296).
+- `tool_choice` `required` and a named function are served, and a tool marked `"strict": true` gets only arguments that fit its schema.
+  Inkling-2-Mini refuses both by name. `parallel_tool_calls` is accepted (#296).
+- A chat request with a `json_schema` tells the model its schema in one line at the end of the prompt. NemoChonk and Inkling-2-Mini may
+  think before a JSON answer; allow for the reasoning in `max_tokens` (#296).
+- Every DeepSeek-V4.1 entry has a second choice that reads prompts in FP8, named like the default with `-fp8-prompts` at the end. It
+  reads a prompt 13 to 19 % faster (#296).
+- GLM-5.3-Flash goes on from the prompt cache when ten conversations take turns: the first token of a later turn comes after 1.2 to 1.4
+  seconds instead of 15 to 20 (#296).
+- Four agents with 115,000 tokens each run at once on Qwen4-35B-A3B. On later turns the first token comes after 3.3 seconds instead of 7
+  to 8. When such prompts arrive at the same moment, the first reply starts later than before (#296).
+- Replies with new text are written 20 to 24 % faster on Qwen3.8-Flash-Next and CYBER-FROST-3.8 (#296).
+- LFM3-1.7B answers four requests at once at 769 tokens a second instead of 308. Contributed by @marco-jeffrey (#254, #296).
+- LFM3-1.7B keeps up to 18 prompts in the cache instead of two, LFM3-VL-2B up to 16 (#296).
+- Ling-3.1-Flash writes faster in long conversations: 26.6 tokens a second instead of 23.5 at 118,000 tokens (#296).
+- The launcher checks a model many times faster: GLM-5.3-Flash in 11 seconds instead of 148. A machine that is ready is checked once,
+  which saves 4.6 seconds in front of every start (#296).
+- `"log_requests": true` in a site file writes one line to the server's log for each finished request, never its text (#296).
+- `rexl3-quant encode --cold shrink` encodes experts that saw few calibration rows. Contributed by @jwaynelowry (#261, #296).
+
+
+- The daily pack check accepts the version of `CYBER-FROST-3.8` that replaced the one the sealed v1, v2 and v3 trees pin. The old version no longer exists on Hugging Face; the new one holds the same 27 files (#270).
+
+- `./launch.sh start` works for two-node models. The launcher refused two settings that the server gives itself, waited
+  until its time limit and then stopped a server that was up and answering (#269).
+- CYBER-FROST-3.8 can be downloaded again. Hugging Face no longer serves the revision it named; the new one has the same
+  files (#269).
+- Prompts that are read at the same time all stay in the prompt cache. All but the first to finish could be lost, and the
+  next turn of those conversations started from the beginning (#269).
+- A request with a very large `max_tokens` no longer empties the prompt cache (#269).
+- After a prompt-cache hit, Qwen3.8-Flash-Next, CYBER-FROST-3.8 and Qwen4-35B-A3B draft as well as after a new prompt.
+  Replies were right before, only slower. Reported by @Blackwellboy (#177, #269).
+- DeepSeek-V4.1 packs with a BF16 output head answer correctly; every reply was noise. The released packs were not affected.
+  Reported by @Blackwellboy (#227, #269).
+- Two prompts of a million tokens sent together no longer end with a 504. The time limits left at their defaults are now
+  14,400 seconds for every window above 524,288 tokens (#269).
+- A start right after another large GPU program has ended no longer fails with `CUDA error 2` although memory is free: the
+  server asks the driver again for up to 2.55 seconds (#269).
+- A reply that runs out of time always ends with that reason (#269).
+- `/v1/models` says what GLM-5.3-Flash and RED-SNOW-5.3-Flash really do with thinking: GLM always thinks, and RED-SNOW does not
+  read `reasoning_effort` (#269).
+
+- **The known issues of 17 models no longer say "not qualified yet" about a tested model.** Each `KNOWN_ISSUES.md` now
+  says which tests the model passed and names the record that lists them. The server, settings, defaults and packs are
+  the same as before (#303).
+
+- Every value in a JSON reply is the model's own. Where the format allowed none of the model's 64 most likely tokens, the server took
+  another one, so a reply could be valid JSON with a wrong value (#289, #296).
+- Two-node DeepSeek-V4.1 serves sampling penalties, `logit_bias` and `uncapped_top_k` again. In v0.1.6 such a request could fail or stop
+  the pair (#296).
+- A failed link between two nodes no longer lets wrong text out: every model asks the link before it uses a step's result (#296).
+- The chat prompts of RED-SNOW-5.3-Flash and DeepSeek-V4.1 are the ones their own code builds. RED-SNOW's lacked a token after
+  earlier replies, and DeepSeek's spelled tool definitions differently (#296).
+- A tool call without the outer `<tool_call>` tag is read as a call. Reported by @justincasey (#216, #296).
+- Text sent to Ling-3.1-Flash as a list of parts reaches the model; a tool's result sent that way was left out (#296).
+- Control words typed in a message to Nemotron-3.5-Super-VL stay text (#296).
+- `prompt_logprobs` no longer fills the memory on LFM3 and two-node DeepSeek-V4.1 (#296).
+- A server start asks the driver again when it refuses memory for a moment, for every request of memory (#296).
+- `setup` names a model revision that Hugging Face no longer has, and says why a second node could not be reached over SSH.
+  The first was reported by @Blackwellboy (#128, #296).
+
+
+- Models: deepseek-v4.1/deepseek-v4.1-flash-1017 v5, deepseek-v4.1/deepseek-v4.1-flash-1017-tp2 v5, deepseek-v4.1/deepseek-v4.1-flash-1214 v2, deepseek-v4.1/deepseek-v4.1-flash-1214-defused v2, deepseek-v4.1/deepseek-v4.1-flash-1214-tp2 v3, glm-5.3/glm-5.3-flash v6, glm-5.3/glm-5.3-flash-tp2 v5, glm-5.3/red-snow-5.3-flash-tp2 v5, inkling-2/inkling-2-mini v3, lfm3/lfm3-1.7b v2, lfm3/lfm3-vl-2b v2, ling-3.1/ling-3.1-flash-1019 v5, minicpm-v-4.7/minicpm-v-4.7-35b-a3b v6, minicpm5/minicpm5-15b-a2.5b v1, nemochonk/nemochonk-flash-422b-a24b v2, nemochonk/nemochonk-nano-95b-a7b v2, nemotron-3.5/nemotron-3.5-super-vl v6, qwen3.8/cyber-frost-3.8 v5, qwen3.8/qwen3.8-27b v9, qwen3.8/qwen3.8-flash-next v8, qwen4/qwen4-35b-a3b v3.
+
 ## [v0.1.6] - 2026-12-26
 
 - **Three new DeepSeek-V4.1-Flash-1214 runtimes on canonical engine `0.1.6-1e9a390d` (all 10 gates including fresh Q200 measured directly on `1e9a390d`, 0 carried gates):**

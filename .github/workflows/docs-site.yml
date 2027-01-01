@@ -2,13 +2,20 @@ name: docs-site
 # The documentation site (mkdocs.yml, tools/docs_site/). Every pull request and main push builds it in strict mode, so
 # a broken link, missing anchor or broken hook fails before merge. Publishing runs only on the public repository, for
 # a release tag: it deploys that tag's site under its version with mike, points `latest` at it, and copies its
-# llms.txt and llms-full.txt to the site root. Nothing here enables GitHub Pages or changes repository settings.
+# llms.txt and llms-full.txt to the site root. A maintainer can also publish the newest release tag by hand, from main
+# (gh workflow run docs-site.yml --ref main -f tag=vX.Y.Z), when the tag's own run failed.
+# Nothing here enables GitHub Pages or changes repository settings.
 on:
   pull_request:
   push:
     branches: [main]
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Publish the site of this release tag (vX.Y.Z), from main only; empty builds without publishing
+        required: false
+        type: string
 permissions:
   contents: read
 defaults:
@@ -39,7 +46,9 @@ jobs:
   publish:
     name: docs-site-publish
     needs: build
-    if: github.repository == 'REXL3/REXL3' && startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      github.repository == 'REXL3/REXL3' && ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
+      || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.tag != ''))
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -48,15 +57,16 @@ jobs:
       group: docs-site-publish
       cancel-in-progress: false
     env:
-      VERSION: ${{ github.ref_name }}
+      VERSION: ${{ inputs.tag || github.ref_name }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
           fetch-depth: 0
           persist-credentials: false
       - name: Deploy this release's site with mike
         env:
-          REXL3_DOCS_VERSION: ${{ github.ref_name }}
+          REXL3_DOCS_VERSION: ${{ inputs.tag || github.ref_name }}
           REXL3_DOCS_FORBID_PENDING: '1'
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -65,8 +75,11 @@ jobs:
           GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
           export GIT_CONFIG_VALUE_0
           case "$VERSION" in v[0-9]*.[0-9]*.[0-9]*) ;; *) echo "not a release tag: $VERSION" >&2; exit 1 ;; esac
+          newest=$(git tag -l 'v[0-9]*' | sort -V | tail -n1)
+          [ "$VERSION" = "$newest" ] || { echo "$VERSION is not the newest release tag ($newest): latest would go back" >&2; exit 1; }
           tools/docs_site/build.sh "$RUNNER_TEMP/check" >/dev/null
           VENV=$(ls -d "$HOME/.cache/rexl3-docs-site"/*/ | head -n1)
+          export PATH="${VENV%/}/bin:$PATH" # mike starts mkdocs by its name
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           NO_MKDOCS_2_WARNING=1 "$VENV/bin/mike" deploy --push --update-aliases "$VERSION" latest

@@ -12,7 +12,8 @@
 //!   token needs the last row's logits);
 //! * entries are evicted least recently used first, pinned entries never.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
 use std::sync::Arc;
 
 /// A KV page id (an index into the backend's block pool).
@@ -423,18 +424,23 @@ impl PrefixIndex {
         if matches!(self.eviction, Eviction::SizeAware { .. }) {
             return self.credit_victims().into_iter().next();
         }
+        self.scan_lru(for_slot).map(|(key, _)| key)
+    }
+
+    /// Count eligible entries during selection so a batch can reserve just enough space for the remaining victims.
+    fn scan_lru(&self, for_slot: bool) -> Option<(EntryKey, usize)> {
+        let mut count = 0;
+        let (_, &key) = self.lru_candidates(for_slot).inspect(|_| count += 1).min_by_key(|&(rank, _)| rank)?;
+        Some((key, count))
+    }
+
+    fn lru_candidates(&self, for_slot: bool) -> impl Iterator<Item = ((Past, bool, u64), &EntryKey)> {
         let live = 8 * self.limits.snapshot_slots as u64;
-        self.entries
-            .iter()
-            .filter(|(_, e)| e.pins == 0)
-            .min_by_key(|(_, e)| {
-                (
-                    if for_slot { e.past } else { Past::No },
-                    e.hits >= SHARED_HITS && self.clock.saturating_sub(e.last_use) <= live,
-                    e.last_use,
-                )
-            })
-            .map(|(&k, _)| k)
+        self.entries.iter().filter(|(_, e)| e.pins == 0).map(move |(k, e)| {
+            let past = if for_slot { e.past } else { Past::No };
+            let shared = e.hits >= SHARED_HITS && self.clock.saturating_sub(e.last_use) <= live;
+            ((past, shared, e.last_use), k)
+        })
     }
 
     /// The unpinned entries in the order [`Eviction::SizeAware`] evicts them: least credit first, the least recently used among equals.
@@ -449,10 +455,12 @@ impl PrefixIndex {
     /// least credit, and the inflation rises to its credit.
     fn evict(&mut self, for_slot: bool) -> Option<PrefixHandle> {
         let k = self.lru_victim(for_slot)?;
-        if let Some(e) = self.entries.get(&k) {
-            if matches!(self.eviction, Eviction::SizeAware { .. }) {
-                self.inflation = self.inflation.max(e.credit);
-            }
+        self.evict_key(k)
+    }
+
+    fn evict_key(&mut self, k: EntryKey) -> Option<PrefixHandle> {
+        if matches!(self.eviction, Eviction::SizeAware { .. }) {
+            self.inflation = self.inflation.max(self.entries[&k].credit);
         }
         self.drop_entry(k)
     }
@@ -510,19 +518,7 @@ impl PrefixIndex {
     /// pinned ones are left. Returns the handles to release. (`snapshots_held() + pending + free_now == limits.snapshot_slots` is the
     /// engine's accounting; this only says how many to drop.)
     pub fn evict_for_snapshots(&mut self, need: usize, free_now: usize) -> Vec<PrefixHandle> {
-        let mut out = Vec::new();
-        let mut free = free_now;
-        while free < need {
-            match self.evict(true) {
-                Some(h) => {
-                    self.stats.evicted_for_slots += 1;
-                    out.push(h);
-                    free += 1;
-                }
-                None => break,
-            }
-        }
-        out
+        self.evict_batch(true, need.saturating_sub(free_now))
     }
 
     /// Make `need` pages free given that the backend reports `free_now` free: evicts LRU entries until it is so, or until only pinned ones
@@ -530,17 +526,64 @@ impl PrefixIndex {
     /// entry that only shared pages frees none. (`pages_held() + pending + free_now == limits.page_blocks` is the engine's accounting; this
     /// only says how many to drop.)
     pub fn evict_for_pages(&mut self, need: usize, free_now: usize) -> Vec<PrefixHandle> {
+        self.evict_batch(false, need.saturating_sub(free_now))
+    }
+
+    fn evict_batch(&mut self, for_slot: bool, mut missing: usize) -> Vec<PrefixHandle> {
         let mut out = Vec::new();
-        let mut free = free_now;
-        while free < need {
-            let before = self.pages_held();
-            match self.evict(false) {
-                Some(h) => {
-                    self.stats.evicted_for_pages += 1;
-                    out.push(h);
-                    free += before.saturating_sub(self.pages_held());
+        if missing == 0 {
+            return out;
+        }
+        let mut enough_after = |index: &mut Self, key| {
+            let before = index.pages_held();
+            out.push(index.evict_key(key).expect("selected victim"));
+            if for_slot {
+                index.stats.evicted_for_slots += 1;
+                missing -= 1;
+            } else {
+                index.stats.evicted_for_pages += 1;
+                missing = missing.saturating_sub(before - index.pages_held());
+            }
+            missing == 0
+        };
+
+        // Dropping entries changes neither the clock nor the surviving entries' ranks (inflation affects future credits).
+        if matches!(self.eviction, Eviction::SizeAware { .. }) {
+            for key in self.credit_victims() {
+                if enough_after(self, key) {
+                    break;
                 }
-                None => break,
+            }
+            return out;
+        }
+
+        let Some((key, count)) = self.scan_lru(for_slot) else { return out };
+        if enough_after(self, key) || count == 1 {
+            return out;
+        }
+        // Only build the remaining order if one victim wasn't enough. Keep up to eight ranks on the stack (256 bytes).
+        const INLINE: usize = 8;
+        let remaining = count - 1;
+        let rest = self.lru_candidates(for_slot).map(|(rank, &k)| (rank, k));
+        if remaining <= INLINE {
+            let mut keys = [None; INLINE];
+            for (slot, candidate) in keys.iter_mut().zip(rest) {
+                *slot = Some(candidate);
+            }
+            keys[..remaining].sort_unstable();
+            for (_, key) in keys.into_iter().flatten() {
+                if enough_after(self, key) {
+                    break;
+                }
+            }
+        } else {
+            let mut keys = Vec::with_capacity(remaining);
+            keys.extend(rest.map(Reverse));
+            let mut heap = BinaryHeap::from(keys);
+            while let Some(Reverse((_, key))) = heap.pop() {
+                if enough_after(self, key) {
+                    break;
+                }
             }
         }
         out

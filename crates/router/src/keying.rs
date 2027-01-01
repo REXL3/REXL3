@@ -113,13 +113,36 @@ pub fn prefix_key(body: &[u8], cap: usize) -> Option<u64> {
     let mut de = serde_json::Deserializer::from_slice(body);
     // The error is expected: the visitors abort after the first user message, and a truncated body ends mid-token. What
     // was captured before that is what counts.
-    let _ = serde::Deserializer::deserialize_map(&mut de, Top(&cell));
+    let _ = serde::Deserializer::deserialize_map(&mut de, Top(&cell, body));
     let mut c = cell.into_inner();
     c.commit_message(); // a message cut off by the end of a truncated body still contributes its text so far
     (c.committed > 0).then(|| mix64(c.hash))
 }
 
-struct Top<'a>(&'a Cell);
+// The first string in a prompt must start either directly after the colon or inside a still-open
+// array. Check the span up to the next quote for every possible prompt, including duplicates.
+// No need to validate numbers or require complete JSON: without another quote there can't be
+// any more text. Only Unicode escapes can hide the ASCII letters of a field name.
+fn no_prefix_text(body: &[u8]) -> bool {
+    let Ok(body) = std::str::from_utf8(body) else { return false };
+    let mut after_prompt = false;
+    for part in body.split_inclusive('"') {
+        let Some(span) = part.strip_suffix('"') else { break };
+        if span == "messages" || span.split('\\').skip(1).any(|escape| escape.starts_with('u')) {
+            return false;
+        }
+        if after_prompt {
+            let opens = span.matches('[').count();
+            if opens == 0 || span.matches(']').count() < opens {
+                return false;
+            }
+        }
+        after_prompt = span == "prompt";
+    }
+    true
+}
+
+struct Top<'a>(&'a Cell, &'a [u8]);
 
 impl<'de> Visitor<'de> for Top<'_> {
     type Value = ();
@@ -127,10 +150,12 @@ impl<'de> Visitor<'de> for Top<'_> {
         f.write_str("a request object")
     }
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        // Probe only once, and only for completions: chat histories still stop at the first user.
+        let mut body = Some(self.1);
         while let Some(key) = map.next_key::<String>()? {
             match key.as_str() {
                 "messages" => map.next_value_seed(Messages(self.0))?,
-                "prompt" => map.next_value_seed(PromptText(self.0))?,
+                "prompt" => map.next_value_seed(PromptText(self.0, body.take()))?,
                 _ => {
                     map.next_value::<IgnoredAny>()?;
                 }
@@ -282,7 +307,7 @@ impl<'de> Visitor<'de> for Part<'_> {
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
         while let Some(key) = map.next_key::<String>()? {
             match key.as_str() {
-                "text" => map.next_value_seed(PromptText(self.0))?,
+                "text" => map.next_value_seed(PromptText(self.0, None))?,
                 "type" => {
                     if let Ok(t) = map.next_value::<String>() {
                         if t != "text" {
@@ -306,7 +331,7 @@ impl<'de> Visitor<'de> for Part<'_> {
 }
 
 /// A completion `prompt` (string or list of strings; token-id lists are ignored) or a text part's `text`.
-struct PromptText<'a>(&'a Cell);
+struct PromptText<'a>(&'a Cell, Option<&'a [u8]>);
 
 impl<'de> DeserializeSeed<'de> for PromptText<'_> {
     type Value = ();
@@ -328,7 +353,10 @@ impl<'de> Visitor<'de> for PromptText<'_> {
         Ok(())
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-        while let Some(()) = seq.next_element_seed(PromptText(self.0))? {}
+        if self.1.is_some_and(no_prefix_text) {
+            return Err(A::Error::custom("done"));
+        }
+        while let Some(()) = seq.next_element_seed(PromptText(self.0, None))? {}
         Ok(())
     }
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
@@ -386,6 +414,21 @@ mod tests {
         assert!(q.is_some());
         let r = prefix_key(br#"{"prompt":"another one"}"#, 1024);
         assert_ne!(p, r);
+    }
+
+    #[test]
+    fn token_lists_do_not_hide_later_prefix_text() {
+        let text = key(r#"{"prompt":"late"}"#);
+        assert_eq!(key(r#"{"model":"m","prompt":[[1,2],[3]],"max_tokens":8}"#), None);
+        assert_eq!(key(r#"{"prompt":[[1,2],["late",3]]}"#), text);
+        assert_eq!(key(r#"{"prompt":[[1,2],"late""#), text);
+        assert_eq!(key(r#"{"prompt":[1,2],"prompt":"late"}"#), text);
+        assert_eq!(key(r#"{"prompt":[1,2],"pr\u006fmpt":"late"}"#), text);
+        assert_eq!(key(r#"{"prompt":[1,],"prompt":"late"}"#), None);
+        assert_eq!(key(r#"{"prompt":"late","prompt":[1,2"#), text);
+        let chat = key(r#"{"messages":[{"role":"user","content":"late"}]}"#);
+        assert_eq!(key(r#"{"prompt":[1,2],"messages":[{"role":"user","content":"late"}]}"#), chat);
+        assert_eq!(key(r#"{"prompt":[1,2],"mess\u0061ges":[{"role":"user","content":"late"}]}"#), chat);
     }
 
     #[test]

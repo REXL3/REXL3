@@ -508,7 +508,9 @@ fn wording(input: &str, question: &Map<String, Value>) -> Result<Wording, ApiErr
                             && !s.chars().any(|c| c == '\n' || c == '\r' || c.is_control())
                     })
                     .ok_or_else(|| ApiError::bad("option names must not be blank or contain line breaks"))?;
-                let folded = decision_casefold::fold(name.trim());
+                let trimmed = name.trim();
+                // Full Unicode folding maps only A-Z on ASCII input. Keep one key space for both paths.
+                let folded = if trimmed.is_ascii() { trimmed.to_ascii_lowercase() } else { decision_casefold::fold(trimmed) };
                 if !seen.insert(folded) {
                     return Err(ApiError::bad(format!("option name {name:?} repeats another name")));
                 }
@@ -632,6 +634,18 @@ fn optional_text(value: Option<&Value>, field: &str) -> Result<Option<String>, A
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn choice_duplicates_use_trimmed_full_folding_before_description_validation() {
+        for (first, second) in [(" Yes ", "YES"), ("STRASSE", "Straße"), ("K", "\u{2003}K ")] {
+            let q = json!({
+                "type": "choice", "question": "Which?",
+                "options": [{"name": first}, {"name": second, "description": 3}]
+            });
+            let error = wording("x", q.as_object().unwrap()).unwrap_err();
+            assert_eq!(error.message, format!("option name {second:?} repeats another name"));
+        }
+    }
 
     /// An optional text sent as `null` reads as absent: a choice option's `description`, and a yes/no question's `yes` and
     /// `no`, give the same wording as the field left out. A wrong type is still refused, naming its own field (it always said

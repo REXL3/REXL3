@@ -202,6 +202,8 @@ pub fn encode(tok: &Tok, prompt: &ControlText, max_bytes: usize) -> Result<Vec<u
 pub struct Spellings {
     /// By first character, longest first.
     by_first: HashMap<char, Vec<String>>,
+    /// UTF-8 lead bytes of spelling starts and placeholders, when they fit the block scan.
+    starts: Option<[u8; 4]>,
     /// Every proper, non-empty prefix of a spelling.
     prefixes: HashSet<String>,
     /// Every proper, non-empty suffix of a spelling.
@@ -249,51 +251,85 @@ impl Spellings {
         for list in by_first.values_mut() {
             list.sort_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
         }
-        Self { by_first, prefixes, suffixes, longest, ids: HashMap::new() }
+        // Plane 15 lies entirely within the UTF-8 block starting with F3.
+        let mut bytes = [0xf3; 4];
+        let mut n = 1;
+        for c in by_first.keys() {
+            let b = c.encode_utf8(&mut [0; 4]).as_bytes()[0];
+            if !bytes.contains(&b) {
+                if n < bytes.len() {
+                    bytes[n] = b;
+                }
+                n += 1;
+            }
+        }
+        let starts = (n <= bytes.len()).then_some(bytes);
+        Self { by_first, starts, prefixes, suffixes, longest, ids: HashMap::new() }
     }
 
-    /// The longest spelling that starts `text`.
-    fn at<'a>(&'a self, text: &str) -> Option<&'a str> {
-        let first = text.chars().next()?;
-        self.by_first.get(&first)?.iter().find(|s| text.starts_with(s.as_str())).map(String::as_str)
+    /// A fixed-width reduction lets the compiler compare bytes in parallel. Only UTF-8 lead bytes can
+    /// match, so a hit is a character boundary even if the block itself splits a character.
+    fn next_start(bytes: &[u8], starts: [u8; 4]) -> Option<usize> {
+        let [a, b, c, d] = starts;
+        let candidate = |&x: &u8| (x == a) | (x == b) | (x == c) | (x == d);
+        let (blocks, _) = bytes.as_chunks::<32>();
+        let skipped = blocks.iter().take_while(|block| !block.iter().fold(false, |hit, x| hit | candidate(x))).count() * 32;
+        bytes[skipped..].iter().position(candidate).map(|i| skipped + i)
+    }
+
+    /// Non-overlapping spellings and placeholder characters, in byte order. No spelling contains a placeholder,
+    /// so a match can never straddle one, even when restoring a rendered template.
+    fn matches<'a>(&'a self, text: &'a str) -> impl Iterator<Item = (Range<usize>, Option<char>)> + 'a {
+        let mut pos = 0;
+        std::iter::from_fn(move || {
+            while pos < text.len() {
+                if let Some(starts) = self.starts {
+                    let bytes = &text.as_bytes()[pos..];
+                    if !starts.contains(&bytes[0]) {
+                        pos += Self::next_start(bytes, starts)?;
+                    }
+                }
+                let start = pos;
+                let rest = &text[start..];
+                let c = rest.chars().next().expect("lead byte");
+                if is_placeholder_range(c) {
+                    pos += c.len_utf8();
+                    return Some((start..pos, Some(c)));
+                }
+                if let Some(list) = self.by_first.get(&c) {
+                    if let Some(s) = list.iter().find(|s| rest.starts_with(s.as_str())) {
+                        pos += s.len();
+                        return Some((start..pos, None));
+                    }
+                }
+                pos += c.len_utf8();
+            }
+            None
+        })
     }
 
     /// Every spelling in `text`, leftmost first and longest at a position, not overlapping (how an added-token split finds them).
     pub fn find_all(&self, text: &str) -> Vec<Range<usize>> {
-        let mut out = Vec::new();
-        let mut pos = 0;
-        while pos < text.len() {
-            let rest = &text[pos..];
-            let c = rest.chars().next().expect("pos is on a char boundary");
-            match self.by_first.get(&c).and_then(|_| self.at(rest)) {
-                Some(s) => {
-                    out.push(pos..pos + s.len());
-                    pos += s.len();
-                }
-                None => pos += c.len_utf8(),
-            }
-        }
-        out
+        self.matches(text).filter_map(|(r, placeholder)| placeholder.is_none().then_some(r)).collect()
     }
 
     /// The byte length of the longest end of `s` that is the start of a spelling (0 when none is).
     fn open_tail(&self, s: &str) -> usize {
-        let floor = s.len().saturating_sub(self.longest);
-        s.char_indices()
-            .map(|(i, _)| i)
-            .filter(|&i| i >= floor)
-            .find(|&i| self.prefixes.contains(&s[i..]))
-            .map_or(0, |i| s.len() - i)
+        let mut floor = s.len().saturating_sub(self.longest);
+        while !s.is_char_boundary(floor) {
+            floor += 1;
+        }
+        let end = &s[floor..];
+        end.char_indices().find(|&(i, _)| self.prefixes.contains(&end[i..])).map_or(0, |(i, _)| end.len() - i)
     }
 
     /// The byte length of the longest start of `s` that is the end of a spelling (0 when none is).
     fn open_head(&self, s: &str) -> usize {
-        let ceil = self.longest.min(s.len());
-        let mut ends: Vec<usize> = s.char_indices().map(|(i, _)| i).skip(1).take_while(|&i| i <= ceil).collect();
-        if s.len() <= ceil {
-            ends.push(s.len());
+        let mut ceil = self.longest.min(s.len());
+        while !s.is_char_boundary(ceil) {
+            ceil -= 1;
         }
-        ends.into_iter().rev().find(|&i| self.suffixes.contains(&s[..i])).unwrap_or(0)
+        s[..ceil].char_indices().rev().map(|(i, c)| i + c.len_utf8()).find(|&i| self.suffixes.contains(&s[..i])).unwrap_or(0)
     }
 }
 
@@ -352,45 +388,30 @@ impl<'a> Shield<'a> {
         let tail = sp.open_tail(&s[..body_end]);
         let head = sp.open_head(s);
         let (head, tail) = if head + tail > body_end { (head.min(body_end), 0) } else { (head, tail) };
-        let middle = head..body_end - tail;
+        let middle = &s[head..body_end - tail];
         let mut out = String::new();
-        let mut changed = false;
         if head > 0 {
             out.push(self.placeholder(&s[..head])?);
-            changed = true;
         }
-        let mut pos = middle.start;
-        let mut plain = pos;
-        while pos < middle.end {
-            let rest = &s[pos..middle.end];
-            let c = rest.chars().next().expect("char boundary");
-            if is_placeholder_range(c) {
-                out.push_str(&s[plain..pos]);
-                out.push(self.placeholder(&s[pos..pos + c.len_utf8()])?);
-                pos += c.len_utf8();
-                plain = pos;
-                changed = true;
+        let mut plain = head;
+        for (r, placeholder) in sp.matches(middle) {
+            let found = &middle[r.clone()];
+            if placeholder.is_none() && keep.contains(&found) {
                 continue;
             }
-            match sp.at(rest) {
-                Some(found) if !keep.contains(&found) => {
-                    out.push_str(&s[plain..pos]);
-                    out.push(self.placeholder(found)?);
-                    pos += found.len();
-                    plain = pos;
-                    changed = true;
-                }
-                Some(found) => pos += found.len(),
-                None => pos += c.len_utf8(),
-            }
+            out.push_str(&s[plain..head + r.start]);
+            out.push(self.placeholder(found)?);
+            plain = head + r.end;
         }
-        out.push_str(&s[plain..middle.end]);
+        if plain == 0 && tail == 0 {
+            return Ok(None);
+        }
+        out.push_str(&s[plain..body_end - tail]);
         if tail > 0 {
-            out.push(self.placeholder(&s[middle.end..body_end])?);
-            changed = true;
+            out.push(self.placeholder(&s[body_end - tail..body_end])?);
         }
         out.push_str(&s[body_end..]);
-        Ok(changed.then_some(out))
+        Ok(Some(out))
     }
 
     fn value(&mut self, v: &mut Value, keep: &[&str]) -> Result<(), TemplateError> {
@@ -482,27 +503,20 @@ impl<'a> Shield<'a> {
     fn restore(&self, rendered: &str) -> ControlText {
         let mut out = ControlText::new();
         let mut plain = 0;
-        let flush = |out: &mut ControlText, piece: &str| {
-            let mut cursor = 0;
-            for r in self.spellings.find_all(piece) {
-                out.data(&piece[cursor..r.start]);
-                out.control(&piece[r.clone()]);
-                cursor = r.end;
+        for (r, placeholder) in self.spellings.matches(rendered) {
+            if let Some(c) = placeholder {
+                let k = (c as u32 - PLACEHOLDER_BASE) as usize;
+                // a placeholder-range character that is not one of ours came from the template itself: text
+                let Some(original) = self.table.get(k) else { continue };
+                out.data(&rendered[plain..r.start]);
+                out.data(original);
+            } else {
+                out.data(&rendered[plain..r.start]);
+                out.control(&rendered[r.clone()]);
             }
-            out.data(&piece[cursor..]);
-        };
-        for (i, c) in rendered.char_indices() {
-            if !is_placeholder_range(c) {
-                continue;
-            }
-            let k = (c as u32 - PLACEHOLDER_BASE) as usize;
-            // a placeholder-range character that is not one of ours came from the template itself: text
-            let Some(original) = self.table.get(k) else { continue };
-            flush(&mut out, &rendered[plain..i]);
-            out.data(original);
-            plain = i + c.len_utf8();
+            plain = r.end;
         }
-        flush(&mut out, &rendered[plain..]);
+        out.data(&rendered[plain..]);
         out
     }
 }
@@ -604,6 +618,33 @@ mod tests {
 
     fn sp() -> Spellings {
         Spellings::new(["<|im_start|>", "<|im_end|>", "<think>", "</think>", "<tool_call>", "</tool_call>", "<|image_pad|>"])
+    }
+
+    #[test]
+    fn lead_bytes_are_only_candidates_and_can_cross_block_edges() {
+        let sp = Spellings::new(["", "界", "界界", "男", "\u{ffffe}", "\u{f0000}界"]);
+        for padding in 30..=34 {
+            let text = format!("{}申界界男\u{ffffd}\u{ffffe}!", "x".repeat(padding));
+            let hits: Vec<_> = sp.find_all(&text).into_iter().map(|r| &text[r]).collect();
+            assert_eq!(hits, ["界界", "男", "\u{ffffe}"]);
+            let mut sh = Shield::new(&sp);
+            let encoded = sh.string(&text, &["界界", "\u{ffffd}"]).unwrap().unwrap();
+            assert_eq!(sh.table, ["男", "\u{ffffd}", "\u{ffffe}"]);
+            let restored = sh.restore(&encoded);
+            assert_eq!(restored.text(), text);
+            assert_eq!(restored.controls().collect::<Vec<_>>(), ["界界"]);
+        }
+    }
+
+    #[test]
+    fn many_starts_and_open_ends_preserve_trimmed_boundaries() {
+        let sp = Spellings::new(["a", "b", "c", "d", "e", "界ab", "bc界"]);
+        let mut sh = Shield::new(&sp);
+        let text = "ab🌐edc界a\u{3000}\t";
+        let encoded = sh.string(text, &["d"]).unwrap().unwrap();
+        assert_eq!(sh.table, ["ab", "e", "c", "界a"]);
+        assert!(encoded.ends_with("\u{3000}\t"));
+        assert_eq!(sh.restore(&encoded).text(), text);
     }
 
     #[test]

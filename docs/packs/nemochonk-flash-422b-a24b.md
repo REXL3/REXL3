@@ -1,6 +1,6 @@
 # Pack sheet: `nemochonk-flash-422b-a24b-tp2-sage-rexl3-2.72`
 
-Checked against version `v1` in the build of `main` that [`updates/main.json`](../../updates/main.json) names (engine commit `83d41aa9f8ba`). It is in no release yet; `rexl3-update.sh install main` installs it.
+Checked against version `v1` in the build of `main` that [`updates/main.json`](../../updates/main.json) names (engine commit `83d41aa9f8ba`). Release v0.1.7 has it as version `v2`.
 
 ## 1. Identity
 

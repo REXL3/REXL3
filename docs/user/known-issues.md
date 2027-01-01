@@ -16,6 +16,14 @@ Each entry starts with what happens, in bold. The text after it says who is affe
 can do, starts that advice with "What to do". An entry that affects several models is listed once, at the top, with every
 model it affects.
 
+## Corrections since v0.1.7
+
+- **Inkling-2-Mini cannot read text in images, whatever its size.** The entries below speak of small text only. The cause is not the image size:
+  the engine passes the image's features through a step meant for text. In a test with generated images, none of 15 questions about words, lines
+  and tables was answered correctly; colours and positions were. Who is affected: anyone who sends Inkling images with text; the model may state
+  words it did not read. What to do: use another model that reads images, such as Qwen4-35B-A3B or GLM-5.3-Flash. The fix is made and comes with
+  the next update.
+
 ## Known issues by model
 
 <!-- BEGIN GENERATED: known-issues -->

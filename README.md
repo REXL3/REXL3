@@ -8,15 +8,15 @@ REXL3 runs large language models on your own **NVIDIA GB10** machine (DGX Spark 
 **OpenAI-compatible API**. It is an inference engine of its own, written in Rust with CUDA kernels, for models quantized
 in the EXL3 format.
 
-- **Large models on one machine, larger ones on two.** 17 models, with context windows of up to 1,048,576 tokens.
+- **Large models on one machine, larger ones on two.** 18 models, with context windows of up to 1,048,576 tokens.
 - **Fast replies, the same text.** Every model drafts ahead (speculative decoding). A drafted reply is byte for byte the
   one the model writes without drafts, and every release is tested for it.
 - **Long conversations continue quickly.** The engine keeps the state of earlier prompts and reads only what is new.
 - **Tested as a whole.** A model comes as a recipe: its weights, settings, launcher and engine are pinned by SHA-256 and
   were tested together on a GB10, at the full context window.
 
-The latest release is [v0.1.6](https://github.com/REXL3/REXL3/releases/tag/v0.1.6). The tested build of `main` is newer and
-has four more models. The steps below install either one.
+The latest release is [v0.1.7](https://github.com/REXL3/REXL3/releases/tag/v0.1.7). It adds five models, images on two more,
+forced tool calls, and the quantizer as a download.
 
 [Install](#install-and-start-a-model) · [Models](#models) · [What the server does](#what-the-server-does) ·
 [Updates](#stay-up-to-date) · [Two machines](#two-machines) · [Your own pack](#run-your-own-pack) ·
@@ -43,7 +43,7 @@ bash rexl3-update.sh install latest
 ```
 
 This installs the latest release; `install main` installs the newest tested build of `main`. A version holds every model,
-without the weights: a download of 0.5 to 0.9 GB. Every file is checked against its SHA-256 before it is used.
+without the weights: a download of about 0.5 GB. Every file is checked against its SHA-256 before it is used.
 
 Now choose a model from the [table below](#models), by its runtime id:
 
@@ -84,15 +84,16 @@ download includes the draft model where the default profile uses one.
 
 | Model | Context (tokens) | Images | Download | Runtime id | Port |
 | --- | --- | --- | --- | --- | --- |
-| [LFM3-1.7B](docs/packs/lfm3-1.7b.md) ¹ | 262,144 | no | 2.5 GiB | `lfm3-1.7b-sage-rexl3-8.00` | 8966 |
-| [LFM3-VL-2B](docs/packs/lfm3-vl-2b.md) ¹ | 128,000 | yes | 2.9 GiB | `lfm3-vl-2b-sage-rexl3-8.00` | 8967 |
+| [LFM3-1.7B](docs/packs/lfm3-1.7b.md) | 262,144 | no | 2.5 GiB | `lfm3-1.7b-sage-rexl3-8.00` | 8966 |
+| [LFM3-VL-2B](docs/packs/lfm3-vl-2b.md) | 128,000 | yes | 2.9 GiB | `lfm3-vl-2b-sage-rexl3-8.00` | 8967 |
 | [Inkling-2-Mini](docs/packs/inkling-2-mini.md) | 262,144 | yes | 14.5 GiB | `inkling2-mini-sage-4.23` | 8961 |
+| [MiniCPM5-15B-A2.5B](docs/packs/minicpm5-15b-a2.5b.md) | 262,144 | no | 14.8 GiB | `minicpm5-15b-a2.5b-rexl3-sage-8.00` | 8970 |
 | [Qwen3.8-27B](docs/packs/qwen3.8-27b.md) | 262,144 | yes | 16.6 GiB | `qwen38-27b-dflash2-exl3-4.00` | 8889 |
 | [MiniCPM-V-4.7-35B-A3B](docs/packs/minicpm-v-4.7-35b-a3b.md) | 262,144 | yes | 26.8 GiB | `minicpmv47-35b-a3b-rexl3-sage-6.08` | 8889 |
 | [Nemotron-3.5-Super-VL](docs/packs/nemotron-3.5-super-vl.md) | 1,048,576 | yes | 55.8 GiB | `nemotron35-super-vl-sage-3.85` | 9100 |
-| [NemoChonk-Nano-95B-A7B-Preview](docs/packs/nemochonk-nano-95b-a7b.md) ¹ | 262,144 | yes | 62.6 GiB | `nemochonk-nano-95b-a7b-sage-rexl3-5.06` | 8975 |
-| [Qwen4-35B-A3B](docs/packs/qwen4-35b-a3b.md) | 262,144 | no | 84.4 GiB | `qwen4-35b-a3b-sage-rexl3-5.89` | 8965 |
-| [CYBER-FROST-3.8](docs/packs/cyber-frost-3.8.md) | 262,144 | no | 89.3 GiB | `cyberfrost-3.8-sage-rexl3-3.35` | 8899 |
+| [NemoChonk-Nano-95B-A7B-Preview](docs/packs/nemochonk-nano-95b-a7b.md) | 262,144 | yes | 62.6 GiB | `nemochonk-nano-95b-a7b-sage-rexl3-5.06` | 8975 |
+| [Qwen4-35B-A3B](docs/packs/qwen4-35b-a3b.md) | 262,144 | yes | 84.4 GiB | `qwen4-35b-a3b-sage-rexl3-5.89` | 8965 |
+| [CYBER-FROST-3.8](docs/packs/cyber-frost-3.8.md) | 262,144 | yes | 89.3 GiB | `cyberfrost-3.8-sage-rexl3-3.35` | 8899 |
 | [GLM-5.3-Flash](docs/packs/glm-5.3-flash.md) | 262,144 | yes | 91.8 GiB | `glm53-flash-sage-2.25` | 8950 |
 | [Qwen3.8-Flash-Next](docs/packs/qwen3.8-flash-next.md) | 262,144 | no | 106.2 GiB | `qwen38-flash-next-sage-rexl3-3.67` | 8899 |
 | [Ling-3.1-Flash-1019](docs/packs/ling-3.1-flash-1019.md) | 262,144 | no | 107.5 GiB | `ling31-flash-1019-sage-1.51` | 8889 |
@@ -105,12 +106,10 @@ download includes the draft model where the default profile uses one.
 | Model | Context (tokens) | Images | Download, each machine | Runtime id | Port |
 | --- | --- | --- | --- | --- | --- |
 | [GLM-5.3-Flash](docs/packs/glm-5.3-flash-tp2.md) | 1,048,576 | yes | 91.8 GiB | `glm53-flash-tp2-sage-2.25` | 8950 |
-| [NemoChonk-Flash-422B-A24B-Preview](docs/packs/nemochonk-flash-422b-a24b.md) ¹ | 262,144, or 1,048,576 without images | yes | 143.9 GiB | `nemochonk-flash-422b-a24b-tp2-sage-rexl3-2.72` | 8976 |
+| [NemoChonk-Flash-422B-A24B-Preview](docs/packs/nemochonk-flash-422b-a24b.md) | 262,144, or 1,048,576 without images | yes | 143.9 GiB | `nemochonk-flash-422b-a24b-tp2-sage-rexl3-2.72` | 8976 |
 | [RED-SNOW-5.3-Flash](docs/packs/red-snow-5.3-flash-tp2.md) | 524,288 | yes | 185.8 GiB | `redsnow-5.3-flash-tp2-sage-4.91` | 8952 |
 | [DeepSeek-V4.1-Flash-1017](docs/packs/deepseek-v4.1-flash-1017-tp2.md) | 1,048,576 | no | 298.3 GiB | `dsv41-flash-1017-sage-rexl3-1.55` | 8940 |
 | [DeepSeek-V4.1-Flash-1214](docs/packs/deepseek-v4.1-flash-1214-tp2.md) | 1,048,576 | no | 383.1 GiB | `dsv41-flash-1214-sage-2.84` | 8940 |
-
-¹ In the build of `main`, not in v0.1.6: `bash rexl3-update.sh install main`.
 
 - **Some models have a second profile**, another way to draft or another context window. The sheet lists them; add
   `--profile <name>` to `setup` and `start`.
@@ -126,7 +125,7 @@ download includes the draft model where the default profile uses one.
 | --- | --- |
 | **Chat and completions** | `/v1/chat/completions` and `/v1/completions`, streamed or whole |
 | **Thinking** | Returned apart from the answer, in `reasoning_content`. A request turns it on or off, or sets the effort, in `chat_template_kwargs` |
-| **Tools and JSON** | Tool calls with `tool_choice` `auto` or `none`; `response_format` with `json_object` or `json_schema` |
+| **Tools and JSON** | Tool calls with `tool_choice` `auto`, `none`, `required` or a named function (Inkling-2-Mini: only the first two); strict tools; `response_format` with `json_object` or `json_schema` |
 | **Images** | As base64 data in the request, not as an address on the web |
 | **Sampling** | Temperature, top-p, top-k, min-p and seed; the penalties and `logit_bias` where `/v1/models` lists them |
 | **Prompt cache** | On by default. `usage.prompt_tokens_details.cached_tokens` says how much of a prompt was reused; the reply is the same as without |
@@ -136,9 +135,8 @@ download includes the draft model where the default profile uses one.
 
 Before it loads a weight, the engine plans the memory from what is free, and refuses a configuration that does not fit.
 
-**Not supported:** a forced tool call (`tool_choice` `required` or a named function), more than one reply per request (`n`),
-`logprobs` in chat, audio and video. Such a request is refused with a message that names the field. The server has no TLS
-either: to offer it across a network, put a proxy with TLS in front.
+**Not supported:** more than one reply per request (`n`), `logprobs` in chat, audio and video. Such a request is refused with
+a message that names the field. The server has no TLS either: to offer it across a network, put a proxy with TLS in front.
 
 ## Stay up to date
 
@@ -186,6 +184,10 @@ rexl3-serve --model <folder> [--draft <folder>] --max-model-len 262144 --allow-u
 `--allow-unvalidated-pack` is needed for a pack that we have not tested; without it the server starts only the packs it knows
 by their fingerprint. [docs/SERVER.md](docs/SERVER.md) explains the options for drafts, the prompt cache, memory, thinking,
 images and two machines.
+
+To make a pack from a model on Hugging Face, download the quantizer from the
+[release](https://github.com/REXL3/REXL3/releases/latest) (`rexl3-quant-….tar.gz`). It runs on the same GB10;
+[Quantize a checkpoint](docs/user/quantize-to-serve.md) goes through each step.
 
 EXL3 packs hold weights in 1 to 8 bits each, mixed as the pack's maker chose. SAGE is our own mixed-precision quantization
 method for EXL3. The method is not published.

@@ -1,5 +1,7 @@
 # Pack sheet: `glm53-flash-tp2-sage-2.25`
 
+**Release v0.1.7 ships version `v5` of this model**, on the engine of every other model. The [release notes](https://github.com/REXL3/REXL3/releases/tag/v0.1.7) list what changed; the rest of this sheet describes the version named next.
+
 Checked against model version `v1` (sealed approval `approve-glm53-flash-tp2-sage-2.25-1`, source commit `75031112ba12`, engine `0.1.1`, bundle archive `glm53-flash-tp2-sage-2.25-1.tar.gz`), brought in by #145. This version ships in product release `v0.1.1`.
 
 ## 1. Identity

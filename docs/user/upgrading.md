@@ -37,6 +37,14 @@ Never extract a new bundle over one that is running, and never copy launcher rec
 
 Read every section from the release after yours up to the release you install.
 
+### v0.1.7
+
+- **Qwen3.8-Flash-Next and Nemotron-3.5-Super-VL think by default.** Raise a small `max_tokens`, or send
+  `chat_template_kwargs: {"enable_thinking": false}`.
+- **Qwen4-35B-A3B and DeepSeek-V4.1 read prompts exactly.** Until now they rounded them to FP8, which changed some answers, so the
+  same request and seed can give another reply. Each DeepSeek entry keeps the faster FP8 reading as its `-fp8-prompts` choice.
+- **A timeout while a request is prepared or received** has the code `request_timeout`, no longer a number.
+
 ### v0.1.6
 
 Nothing to change.

@@ -1,5 +1,7 @@
 # Pack sheet: `minicpmv47-35b-a3b-rexl3-sage-6.08`
 
+**Release v0.1.7 ships version `v6` of this model**, on the engine of every other model. The [release notes](https://github.com/REXL3/REXL3/releases/tag/v0.1.7) list what changed; the rest of this sheet describes the version named next.
+
 Checked against model version `v3` in release `v0.1.4` (source commit `5dc1d10c4cee`, engine release `engine-v0.1.4-5dc1d10c`, bundle asset `minicpmv47-35b-a3b-rexl3-sage-6.08-v3-bundle.tar.gz`, sealed approval sha256 `42f0ce7bdc2f801fbe95b89e7c78edd6aac2d2294ff46d27cac88136a1361650`). Version 3 serves the same packs and profile as versions 1 (v0.1.1, v0.1.2) and 2 (v0.1.3). It adds the model card's sampling values for replies that do not think (`--sampling-defaults`) and declares structured output (`json_schema`).
 
 ## 1. Identity

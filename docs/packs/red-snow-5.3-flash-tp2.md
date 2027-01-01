@@ -1,5 +1,7 @@
 # Pack sheet: `redsnow-5.3-flash-tp2-sage-4.91`
 
+**Release v0.1.7 ships version `v5` of this model**, on the engine of every other model. The [release notes](https://github.com/REXL3/REXL3/releases/tag/v0.1.7) list what changed; the rest of this sheet describes the version named next.
+
 Checked against model version `v3` in release `v0.1.4` (source commit `5dc1d10c4cee`, engine release `engine-v0.1.4-5dc1d10c`, bundle asset `redsnow-5.3-flash-tp2-sage-4.91-v3-bundle.tar.gz`, sealed approval sha256 `79cae548a2255f1b688541aa62228e67551175560e93a320a2276a6870405f9a`). Version 3 serves the same pack (revision `f6b89637`) and profile as versions 1 and 2. It declares structured output (`json_schema`).
 
 ## 1. Identity

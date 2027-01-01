@@ -1,5 +1,7 @@
 # Pack sheet: `nemotron35-super-vl-sage-3.85`
 
+**Release v0.1.7 ships version `v6` of this model**, on the engine of every other model. It thinks by default, at effort `xhigh`. The [release notes](https://github.com/REXL3/REXL3/releases/tag/v0.1.7) list what changed; the rest of this sheet describes the version named next.
+
 Checked against version 2 (dev approval `approve-nemotron35-super-vl-sage-3.85-2`, source commit `75031112ba12`, engine release `engine-v0.1.1-75031112`, archive `nemotron35-super-vl-sage-3.85-2.tar.gz`). Version 1 (release `v0.1.0`, engine commit `799fa750f8eb`) stays in the tree unchanged. The runtime files of the two versions are identical (`profile.json`, `model.lock.json`, `KNOWN_ISSUES.md`); version 2 is the same pack and profile requalified on the v0.1.1 engine.
 
 ## 1. Identity

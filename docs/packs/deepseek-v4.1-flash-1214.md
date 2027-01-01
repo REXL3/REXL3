@@ -1,5 +1,7 @@
 # Pack sheet: `dsv41-flash-1214-sage-1.55`
 
+**Release v0.1.7 ships version `v2` of this model**, on the engine of every other model. It keeps the prompt cache in memory, no longer on disk, and reads prompts exactly; the choice ending in `-fp8-prompts` reads them faster in FP8. The [release notes](https://github.com/REXL3/REXL3/releases/tag/v0.1.7) list what changed; the rest of this sheet describes the version named next.
+
 Checked against model version `v1` in release `v0.1.6` (source commit `1e9a390d13a3`, engine release `engine-v0.1.6-1e9a390d`, bundle `dsv41-flash-1214-sage-1.55-v1-bundle.tar.gz` inside the unified release archive `rexl3-runtimes-v0.1.6.tar.gz`, sealed approval sha256 `36ce377d8ad9e8cc8d42a04425b951eb8ff1dcaaf0c3eb9892724ce32a276f5c`).
 
 ## 1. Identity

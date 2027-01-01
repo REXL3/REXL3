@@ -1,5 +1,7 @@
 # Pack sheet: `cyberfrost-3.8-sage-rexl3-3.35`
 
+**Release v0.1.7 ships version `v5` of this model**, on the engine of every other model. It reads images, keeps the prompt cache in the shared context memory, and serves `tool_choice` `required` and named functions. The [release notes](https://github.com/REXL3/REXL3/releases/tag/v0.1.7) list what changed; the rest of this sheet describes the version named next.
+
 Checked against model version `v1` in release `v0.1.3` (source commit `0c8bc43cf373`, engine release `engine-v0.1.3-0c8bc43c`, bundle asset `cyberfrost-3.8-sage-rexl3-3.35-v1-bundle.tar.gz`, sealed approval sha256 `981d35c9f774737ea9d24b5dba53e9416da1f0d7c157502e309bcea65f39b108`). Version 1 is the first version of this runtime and is new in `v0.1.3`. One choice is approved and part of the release: the default, `cyberfrost-3.8-single-262k`.
 
 ## 1. Identity

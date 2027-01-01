@@ -1,5 +1,7 @@
 # Pack sheet: `glm53-flash-sage-2.25`
 
+**Release v0.1.7 ships version `v6` of this model**, on the engine of every other model. The [release notes](https://github.com/REXL3/REXL3/releases/tag/v0.1.7) list what changed; the rest of this sheet describes the version named next.
+
 Checked against version 2 (dev approval `approve-glm53-flash-sage-2.25-2`, source commit `75031112ba12`, engine release `engine-v0.1.1-75031112`, archive `glm53-flash-sage-2.25-2.tar.gz`). Version 2 holds the single-node profile `glm53-flash-single` only, under the runtime's current id `glm53-flash-sage-2.25` (renamed on dev from `glm53-flash-2.25bpw-sm121`). Version 1 (release `v0.1.0`, engine commit `799fa750f8eb`, approval `approve-glm53-flash-2.25bpw-sm121-1`) stays in the tree unchanged under the earlier id, with both the single-node and the two-node profile; production accepts it under the current id through the reviewed alias for `glm53-flash-single`. The two-node profile now ships as its own runtime unit, `glm-5.3/glm-5.3-flash-tp2` (runtime `glm53-flash-tp2-sage-2.25`), with its own pack sheet.
 
 ## 1. Identity

@@ -150,17 +150,24 @@ pub fn parse_call(block: &str, schemas: &ToolSchemas) -> Option<ToolCall> {
         return None;
     }
     let body = &rest[end + 1..];
-    let body = body.split(FUNCTION_CLOSE).next().unwrap_or(body);
     let mut args = Map::new();
     let mut cur = body;
     while let Some(p) = cur.find("<parameter=") {
+        // a `</function>` before the next parameter ends the call, so later argument text is not read
+        if cur.find(FUNCTION_CLOSE).is_some_and(|f| f < p) {
+            break;
+        }
         let after = &cur[p + "<parameter=".len()..];
         let Some(close) = after.find('>') else { break };
         let key = after[..close].trim().to_string();
         let val_start = &after[close + 1..];
         let (val, next) = match val_start.find("</parameter>") {
             Some(e) => (&val_start[..e], &val_start[e + "</parameter>".len()..]),
-            None => (val_start, ""), // an unterminated value runs to the end of the block
+            None => match val_start.find(FUNCTION_CLOSE) {
+                // a value without its closing tag still ends at the function close
+                Some(e) => (&val_start[..e], ""),
+                None => (val_start, ""), // an unterminated value runs to the end of the block
+            },
         };
         // the template puts exactly one newline on each side of the value
         let val = val.strip_prefix('\n').unwrap_or(val);

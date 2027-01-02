@@ -246,6 +246,97 @@ pub const FUNCTION_BLOCK_TOOL_SYNTAX: ToolSyntax =
 pub const DSML_OPEN: &str = "<｜DSML｜ invoke";
 pub const DSML_CLOSE: &str = "</｜DSML｜ invoke>";
 
+/// What closes the whole block of DSML calls, in every spelling read.
+const DSML_BLOCK_CLOSES: [&str; 9] = [
+    "</｜DSML｜ calls>",
+    "</｜DSML｜calls>",
+    "</｜DSML｜ tool_calls>",
+    "</｜DSML｜tool_calls>",
+    "</｜DSML｜ function_calls>",
+    "</｜DSML｜function_calls>",
+    "</tool calls>",
+    "</function_calls>",
+    "</calls>",
+];
+
+/// Tags around the calls that carry nothing.
+const DSML_DROPPED: [&str; 10] = [
+    "<｜DSML｜ calls>",
+    "<｜DSML｜calls>",
+    "<｜DSML｜ tool_calls>",
+    "<｜DSML｜tool_calls>",
+    "<｜DSML｜ function_calls>",
+    "<｜DSML｜function_calls>",
+    "<tool calls>",
+    "<function_calls>",
+    "</call>",
+    "</calls>",
+];
+
+/// Other spellings of the call and parameter tags, and the one the parser reads.
+const DSML_ALIASES: [(&str, &str); 10] = [
+    ("<｜DSML｜invoke", "<｜DSML｜ invoke"),
+    ("<invoke ", "<｜DSML｜ invoke "),
+    ("<tool ", "<｜DSML｜ invoke "),
+    ("</｜DSML｜invoke>", "</｜DSML｜ invoke>"),
+    ("</invoke>", "</｜DSML｜ invoke>"),
+    ("</tool>", "</｜DSML｜ invoke>"),
+    ("<｜DSML｜parameter", "<｜DSML｜ parameter"),
+    ("<parameter ", "<｜DSML｜ parameter "),
+    ("</｜DSML｜parameter>", "</｜DSML｜ parameter>"),
+    ("</parameter>", "</｜DSML｜ parameter>"),
+];
+
+/// Rewrite the DSML tags of `part` to the spelling the parser reads; true when the block of calls closes in it (the text ends there).
+/// With `marked_only`, tags without the `｜DSML｜` marker are left as they are.
+fn normalize_dsml_part(part: &str, marked_only: bool) -> (String, bool) {
+    let read = |tag: &str| !marked_only || tag.contains("｜DSML｜");
+    let mut text = part.to_string();
+    let mut closed = false;
+    if let Some(at) = DSML_BLOCK_CLOSES.iter().filter(|t| read(t)).find_map(|t| text.find(t)) {
+        text.truncate(at);
+        closed = true;
+    }
+    let dropped = DSML_DROPPED.iter().chain(&DSML_BLOCK_CLOSES).map(|t| (*t, ""));
+    for (from, to) in dropped.chain(DSML_ALIASES).filter(|(t, _)| read(t)) {
+        if text.contains(from) {
+            text = text.replace(from, to);
+        }
+    }
+    (text, closed)
+}
+
+/// Rewrite the DSML tags of `text` to the spelling the parser reads; true when the block of calls closes in it (the text ends there).
+/// `in_call`: `text` begins inside a call. The value of a parameter that a call opens with a `｜DSML｜` tag is the argument's own text:
+/// until its closing tag, only tags that carry the marker are read as tags.
+fn normalize_dsml(text: &str, mut in_call: bool) -> (String, bool) {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    loop {
+        let value = ["<｜DSML｜ parameter", "<｜DSML｜parameter"]
+            .iter()
+            .filter_map(|t| rest.find(t))
+            .min()
+            .and_then(|at| rest[at..].find('>').map(|gt| at + gt + 1));
+        let (head, closed) = normalize_dsml_part(&rest[..value.unwrap_or(rest.len())], false);
+        out.push_str(&head);
+        let Some(value) = value.filter(|_| !closed) else { return (out, closed) };
+        rest = &rest[value..];
+        in_call = match (head.rfind(DSML_OPEN), head.rfind(DSML_CLOSE)) {
+            (None, None) => in_call,
+            (open, close) => open > close,
+        };
+        if !in_call {
+            continue;
+        }
+        let end = ["</｜DSML｜ parameter>", "</｜DSML｜parameter>", "</parameter>"].iter().filter_map(|t| rest.find(t)).min();
+        let (value, closed) = normalize_dsml_part(&rest[..end.unwrap_or(rest.len())], true);
+        out.push_str(&value);
+        let Some(end) = end.filter(|_| !closed) else { return (out, closed) };
+        rest = &rest[end..];
+    }
+}
+
 /// DeepSeek-V4.1 DSML tool syntax (`<｜DSML｜ calls><｜DSML｜ invoke name="..."><｜DSML｜ parameter name="..." string="true|false">...`).
 pub const DSML_TOOL_SYNTAX: ToolSyntax = ToolSyntax { open: DSML_OPEN, close: DSML_CLOSE, parse: parse_dsml_call, bare: None };
 
@@ -292,11 +383,7 @@ pub fn parse_minicpm5_call(block: &str, schemas: &ToolSchemas) -> Option<ToolCal
 }
 
 pub fn parse_dsml_call(raw_block: &str, schemas: &ToolSchemas) -> Option<ToolCall> {
-    let norm_block = raw_block
-        .replace("<parameter ", "<｜DSML｜ parameter ")
-        .replace("</parameter>", "</｜DSML｜ parameter>")
-        .replace("<｜DSML｜parameter", "<｜DSML｜ parameter")
-        .replace("</｜DSML｜parameter>", "</｜DSML｜ parameter>");
+    let (norm_block, _) = normalize_dsml(raw_block, true);
     let block = norm_block.as_str();
     let name_pos = block.find("name=\"")?;
     let after_name = &block[name_pos + "name=\"".len()..];
@@ -719,63 +806,9 @@ impl ToolSplitter {
         let ToolSyntax { open, close, parse, bare } = self.syntax;
         self.buf.push_str(text);
         if open == DSML_OPEN {
-            for cw in [
-                "</｜DSML｜ calls>",
-                "</｜DSML｜calls>",
-                "</｜DSML｜ tool_calls>",
-                "</｜DSML｜tool_calls>",
-                "</｜DSML｜ function_calls>",
-                "</｜DSML｜function_calls>",
-                "</tool calls>",
-                "</function_calls>",
-                "</calls>",
-            ] {
-                if let Some(pos) = self.buf.find(cw) {
-                    self.buf.truncate(pos);
-                    self.closed = true;
-                    break;
-                }
-            }
-            for w in [
-                "<｜DSML｜ calls>",
-                "</｜DSML｜ calls>",
-                "<｜DSML｜calls>",
-                "</｜DSML｜calls>",
-                "<｜DSML｜ tool_calls>",
-                "</｜DSML｜ tool_calls>",
-                "<｜DSML｜tool_calls>",
-                "</｜DSML｜tool_calls>",
-                "<｜DSML｜ function_calls>",
-                "</｜DSML｜ function_calls>",
-                "<｜DSML｜function_calls>",
-                "</｜DSML｜function_calls>",
-                "<tool calls>",
-                "</tool calls>",
-                "<function_calls>",
-                "</function_calls>",
-                "</call>",
-                "</calls>",
-            ] {
-                if self.buf.contains(w) {
-                    self.buf = self.buf.replace(w, "");
-                }
-            }
-            for (from, to) in [
-                ("<｜DSML｜invoke", "<｜DSML｜ invoke"),
-                ("<invoke ", "<｜DSML｜ invoke "),
-                ("<tool ", "<｜DSML｜ invoke "),
-                ("</｜DSML｜invoke>", "</｜DSML｜ invoke>"),
-                ("</invoke>", "</｜DSML｜ invoke>"),
-                ("</tool>", "</｜DSML｜ invoke>"),
-                ("<｜DSML｜parameter", "<｜DSML｜ parameter"),
-                ("<parameter ", "<｜DSML｜ parameter "),
-                ("</｜DSML｜parameter>", "</｜DSML｜ parameter>"),
-                ("</parameter>", "</｜DSML｜ parameter>"),
-            ] {
-                if self.buf.contains(from) {
-                    self.buf = self.buf.replace(from, to);
-                }
-            }
+            let (buf, closed) = normalize_dsml(&self.buf, self.in_call.is_some());
+            self.buf = buf;
+            self.closed = closed;
         }
         let (mut out, mut calls) = (String::new(), Vec::new());
         loop {
